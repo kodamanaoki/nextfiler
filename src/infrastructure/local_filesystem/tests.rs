@@ -1402,8 +1402,8 @@ fn test_list_directory_inside_lone_surrogate_directory() {
     std::fs::write(dir.join("child.txt"), "x").expect("Failed to create child");
 
     let fs = LocalFileSystem::new();
-    let items = collect_directory(&fs, &dir)
-        .unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", dir, e));
+    let items =
+        collect_directory(&fs, &dir).unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", dir, e));
 
     let names: Vec<&str> = items
         .iter()

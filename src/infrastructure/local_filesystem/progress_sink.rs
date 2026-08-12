@@ -273,7 +273,11 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(None, None, Some(ProgressSink::get_item_display(psiitem.ok())));
+        self.notify_progress(
+            None,
+            None,
+            Some(ProgressSink::get_item_display(psiitem.ok())),
+        );
         Ok(())
     }
 
@@ -298,7 +302,11 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(None, None, Some(ProgressSink::get_item_display(psiitem.ok())));
+        self.notify_progress(
+            None,
+            None,
+            Some(ProgressSink::get_item_display(psiitem.ok())),
+        );
         Ok(())
     }
 
@@ -317,7 +325,11 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 
     fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(None, None, Some(ProgressSink::get_item_display(psiitem.ok())));
+        self.notify_progress(
+            None,
+            None,
+            Some(ProgressSink::get_item_display(psiitem.ok())),
+        );
         Ok(())
     }
 
