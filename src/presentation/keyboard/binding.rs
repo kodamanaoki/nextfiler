@@ -1410,4 +1410,246 @@ mod tests {
             assert!(!clash, "chord {:?} は scope 専用と Any が競合", bs.chord);
         }
     }
+
+    /// 空きキーの文書化（#1381）。
+    ///
+    /// `docs/specs/operations/keyboard.md` の「既定で空いているキー」節は、既定表を変えるたびに
+    /// 古びる種類の一覧なので、**表の中身を実装から導出した集合と突き合わせる**。手で書いた
+    /// 一覧が実装から離れたら落ちる。
+    mod free_keys {
+        use super::*;
+        use crate::presentation::keyboard::key_mapping;
+        use std::collections::BTreeSet;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BACK, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_TAB, VK_UP,
+        };
+
+        const DOC: &str = include_str!("../../../docs/specs/operations/keyboard.md");
+
+        /// 文書化の対象にする chord の帯（**修飾なし** と **`Shift` 併用**）。
+        ///
+        /// `Ctrl` 段・`Alt` 段は帯ごと事情が違い、chord 単位で「空き」を列挙しても読者の役に
+        /// 立たないため定義域から外して散文で説明する（keyboard.md の
+        /// 「`Ctrl` 段・`Alt` 段」）——`Ctrl`+英字は 26 文字とも恒久予約、`Ctrl` 専用の割当は
+        /// そのキーに非 `Ctrl` 束縛が無いと [`intercept_in_view`] に拾われず届かない、
+        /// `Alt`+英字はメニューバーのニーモニックを奪う、といった具合。
+        fn domain() -> Vec<Chord> {
+            let keys = (0x41..=0x5Au16) // A-Z
+                .chain(0x30..=0x39u16) // 0-9
+                .chain(VK_F1.0..=VK_F1.0 + 11) // F1-F12（parse は F24 まで受けるが実キーの範囲で）
+                .chain([
+                    VK_SPACE.0,
+                    VK_DELETE.0,
+                    VK_INSERT.0,
+                    VK_HOME.0,
+                    VK_END.0,
+                    VK_PRIOR.0,
+                    VK_NEXT.0,
+                    VK_LEFT.0,
+                    VK_RIGHT.0,
+                    VK_UP.0,
+                    VK_DOWN.0,
+                    VK_TAB.0,
+                    VK_RETURN.0,
+                    VK_ESCAPE.0,
+                    VK_BACK.0,
+                ])
+                // chord に書ける記号はこの 4 種だけ（`parse::key_to_vk`）。
+                .chain([KEY_BACKSLASH, KEY_COLON, KEY_CARET, KEY_SLASH]);
+            keys.flat_map(|k| [Chord::plain(k), Chord::shift(k)])
+                .collect()
+        }
+
+        /// 定義域の chord は必ずこの 5 つのどれか 1 つに入る（[`classify`] が全射）。
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Class {
+            /// 既定表が使っている。
+            Bound,
+            /// [`parse::is_reserved`] が弾く（設定に書くと起動時に警告が出る）。
+            Reserved,
+            /// 予約表に載らないが、束縛テーブルより手前で経路が切れるので**割り当てても効かない**。
+            Unreachable,
+            /// 完全一致の束縛は無いが、修飾フォールバックで別のコマンドへ落ちる。
+            Fallback,
+            /// 完全に空き。
+            Free,
+        }
+
+        /// 束縛テーブルより手前で経路が切れるキーか。
+        ///
+        /// [`is_navigation_key`](key_mapping::is_navigation_key) に載るキーは
+        /// `ListViewKeyHandler` が**修飾を見ずに**コントロール既定へ素通しさせる。`F10` は
+        /// Windows がメニューバー起動キーとして `WM_SYSKEYDOWN` で配送するため、`Alt` 非押下の
+        /// `WM_SYSKEYDOWN` を既定処理へ委ねる `process_keydown` の手前で終わる。**`Shift+F10`
+        /// も同じく `WM_SYSKEYDOWN`**（`KF_ALTDOWN` は立たない）で、`F9` / `Shift+F9` が
+        /// `WM_KEYDOWN` で届くのと対照的——実測で確かめた。
+        ///
+        /// `Ctrl` / `Alt` 併用はここでは判定しない——タブ操作（`Ctrl+PageUp` 等）と履歴移動
+        /// （`Alt+←`）はそれぞれ `GlobalKeyHandler` / `intercept_alt_in_view` が別途拾うため、
+        /// 同じ vkey でも到達性が違う。
+        fn is_unreachable_key(vkey: u16) -> bool {
+            key_mapping::is_navigation_key(vkey) || vkey == VK_F10.0
+        }
+
+        fn classify(chord: Chord) -> Class {
+            if BINDINGS.iter().any(|b| b.chord == chord) {
+                Class::Bound
+            } else if parse::is_reserved(chord) {
+                Class::Reserved
+            } else if is_unreachable_key(chord.key) {
+                Class::Unreachable
+            } else if command_for(chord, Scope::List).is_some()
+                || command_for(chord, Scope::Tree).is_some()
+            {
+                Class::Fallback
+            } else {
+                Class::Free
+            }
+        }
+
+        fn classified(class: Class) -> BTreeSet<String> {
+            domain()
+                .into_iter()
+                .filter(|&c| classify(c) == class)
+                .map(parse::format_chord)
+                .collect()
+        }
+
+        /// keyboard.md のマーカー区間から、表の **2 列目**に並ぶ chord を拾う。
+        ///
+        /// 列を絞るのは、1 列目の帯名と 3 列目の説明にもバッククォート付きの chord
+        /// （`Alt+←` 等）が現れるため。拾った件数と集合の要素数が一致することも見る——
+        /// 同じ chord を 2 行に書くと集合側では消えてしまい、突合が緩む。
+        fn documented(section: &str) -> BTreeSet<String> {
+            let begin = format!("<!-- free-keys:{section} -->");
+            let end = format!("<!-- /free-keys:{section} -->");
+            let body = DOC
+                .split_once(&begin)
+                .unwrap_or_else(|| panic!("keyboard.md に {begin} が無い"))
+                .1
+                .split_once(&end)
+                .unwrap_or_else(|| panic!("keyboard.md に {end} が無い"))
+                .0;
+            let mut set = BTreeSet::new();
+            let mut listed = 0;
+            for line in body.lines().filter(|l| l.trim_start().starts_with('|')) {
+                let Some(cell) = line.split('|').nth(2) else {
+                    continue;
+                };
+                // "`F` / `H`" → ["F", "H"]（奇数番目のセグメントがバッククォートの中身）。
+                for token in cell.split('`').skip(1).step_by(2) {
+                    let chord = parse::parse_chord(token).unwrap_or_else(|e| {
+                        panic!("keyboard.md({section}) の '{token}' をパースできない: {e}")
+                    });
+                    set.insert(parse::format_chord(chord));
+                    listed += 1;
+                }
+            }
+            assert!(
+                !set.is_empty(),
+                "keyboard.md({section}) の表から chord を 1 つも拾えなかった（表の書式が変わった？）"
+            );
+            assert_eq!(
+                set.len(),
+                listed,
+                "keyboard.md({section}) の表に同じ chord が 2 度書かれている"
+            );
+            set
+        }
+
+        fn assert_documented(section: &str, class: Class) {
+            let documented = documented(section);
+            let derived = classified(class);
+            let missing: Vec<_> = derived.difference(&documented).collect();
+            let extra: Vec<_> = documented.difference(&derived).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "keyboard.md の「{section}」表が {class:?} の実態と食い違う\n\
+                 表に無い: {missing:?}\n表にだけ有る: {extra:?}"
+            );
+        }
+
+        /// 定義域の全 chord がちょうど 1 つの分類に入る（#1544 の教訓: 除外ルールを持つ突合は
+        /// 「捨てた行が黙って消える」形で破れるので、全件が分類に入る等式でガードする）。
+        ///
+        /// [`classify`] は `else if` の連鎖なので分類自体は一意になる。ここで見るのは
+        /// **分類の総数が定義域と一致すること**——`domain` に重複を書き込んだり、分類を
+        /// 増やして [`assert_documented`] の呼び出しを足し忘れたりするとここで落ちる。
+        #[test]
+        fn every_chord_in_the_domain_is_classified() {
+            let domain = domain();
+            let total: usize = [
+                Class::Bound,
+                Class::Reserved,
+                Class::Unreachable,
+                Class::Fallback,
+                Class::Free,
+            ]
+            .into_iter()
+            .map(|c| classified(c).len())
+            .sum();
+            let unique: BTreeSet<String> =
+                domain.iter().copied().map(parse::format_chord).collect();
+            assert_eq!(
+                domain.len(),
+                unique.len(),
+                "domain() に重複した chord がある"
+            );
+            assert_eq!(
+                total,
+                domain.len(),
+                "分類の合計が定義域と一致しない（分類から漏れた chord がある）"
+            );
+        }
+
+        /// 表 1「完全に空いているキー」。
+        #[test]
+        fn free_keys_are_documented() {
+            assert_documented("free", Class::Free);
+        }
+
+        /// 表 2「割り当てられるが、いまは別のコマンドが動くキー」。
+        #[test]
+        fn fallback_keys_are_documented() {
+            assert_documented("fallback", Class::Fallback);
+        }
+
+        /// 表 3「空いて見えるが、割り当てても効かないキー」。
+        #[test]
+        fn unreachable_keys_are_documented() {
+            assert_documented("unreachable", Class::Unreachable);
+        }
+
+        /// 既定表が [`Class::Unreachable`] のキーを掴んでいない。
+        ///
+        /// 掴むと「表に載っているのに無反応」になる（#1044 で `F5` が
+        /// [`is_navigation_key`](key_mapping::is_navigation_key) 側にあり更新が効かなかったのと
+        /// 同じ形）。`Ctrl` / `Alt` 併用の束縛は別経路で拾われるので対象外。
+        #[test]
+        fn no_default_binding_lands_on_an_unreachable_key() {
+            for bnd in BINDINGS {
+                if bnd.chord.ctrl || bnd.chord.alt {
+                    continue;
+                }
+                assert!(
+                    !is_unreachable_key(bnd.chord.key),
+                    "既定束縛 {:?} は束縛テーブルまで届かないキーに載っている",
+                    bnd.chord
+                );
+            }
+        }
+
+        /// #1379 の棚卸しで数えた「`Shift`+英字は 18 個割り当てられる」が今も成り立つ。
+        ///
+        /// 表 1 と表 2 に分かれて載るので、どちらか片方だけを見ていると数が変わったことに
+        /// 気付けない。keyboard.md の本文もこの 18 という数を書いている。
+        #[test]
+        fn eighteen_shift_alpha_chords_remain_assignable() {
+            let assignable = (0x41..=0x5Au16)
+                .map(Chord::shift)
+                .filter(|&c| matches!(classify(c), Class::Free | Class::Fallback))
+                .count();
+            assert_eq!(assignable, 18, "Shift+英字の割当可能数が変わった");
+        }
+    }
 }
