@@ -786,7 +786,10 @@ impl AddressBarOperation for MockAddressBar {
     }
     fn add_history(&self, _: &str) {}
     fn select_all(&self) {
-        *self.selection.lock().unwrap() = (0, self.text_len_utf16());
+        // `path` と `selection` を同時に握らない（`delete_word_backwards` と逆順に取ると
+        // デッドロックの余地が残る）。長さを先に確定させてからロックを取り直す。
+        let len = self.text_len_utf16();
+        *self.selection.lock().unwrap() = (0, len);
     }
     fn apply_font(&self, _: HFONT) {}
     fn set_item_height(&self, _: i32, _: i32) {}
@@ -797,15 +800,19 @@ impl AddressBarOperation for MockAddressBar {
     /// 削除後のキャレット位置も本番（`EM_SETSEL(from, from)`）に合わせる。
     fn delete_word_backwards(&self) {
         let (start, end) = self.selection();
-        let mut path = self.path.lock().unwrap();
-        let text: Vec<u16> = path.encode_utf16().collect();
-        let Some((from, to)) = word_delete_range(&text, start, end) else {
-            return;
+        let caret = {
+            let mut path = self.path.lock().unwrap();
+            let text: Vec<u16> = path.encode_utf16().collect();
+            let Some((from, to)) = word_delete_range(&text, start, end) else {
+                return;
+            };
+            let mut kept = text[..from].to_vec();
+            kept.extend_from_slice(&text[to..]);
+            *path = String::from_utf16_lossy(&kept);
+            from
         };
-        let mut kept = text[..from].to_vec();
-        kept.extend_from_slice(&text[to..]);
-        *path = String::from_utf16_lossy(&kept);
-        *self.selection.lock().unwrap() = (from, from);
+        // `path` を離してから `selection` を取る（`select_all` と握る順序を交差させない）。
+        *self.selection.lock().unwrap() = (caret, caret);
     }
 }
 

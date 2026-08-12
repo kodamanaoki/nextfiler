@@ -612,6 +612,30 @@ mod tests {
 
     /// `EM_GETSEL` が返す位置がテキスト長を超えていても範囲外アクセスにしない
     /// （マーク記法では書けないので直接呼ぶ）。
+    /// `MockAddressBar` が保持する選択範囲が、本物の `EM_GETSEL` / `EM_SETSEL` と同じ役割を
+    /// 果たすこと（#1547）。`set_path` は選択を落としてキャレットを末尾へ、`select_all` は
+    /// 全体を選び、`delete_word_backwards` はその選択を読んで**選択部分だけ**を消す。
+    ///
+    /// モックが選択を無視して「常にキャレット末尾」のままだと、全選択して打ち直す経路の
+    /// テストが本番と別の筋道を通ってしまう。
+    #[test]
+    fn the_mock_tracks_the_selection_like_the_real_edit_control() {
+        use crate::presentation::components::specs::AddressBarOperation;
+        use crate::tests::mocks::MockAddressBar;
+
+        let ab = MockAddressBar::new();
+        ab.set_path("C:\\Users\\kodam");
+        assert_eq!(ab.selection(), (14, 14), "書き込み直後は選択なし・末尾");
+
+        ab.select_all();
+        assert_eq!(ab.selection(), (0, 14));
+
+        // 全選択のまま Ctrl+Backspace を打つと、手前の語まで巻き込まず選択だけが消える。
+        ab.delete_word_backwards();
+        assert_eq!(ab.path(), "");
+        assert_eq!(ab.selection(), (0, 0));
+    }
+
     #[test]
     fn clamps_positions_beyond_the_text() {
         let text: Vec<u16> = "C:\\Users".encode_utf16().collect();
