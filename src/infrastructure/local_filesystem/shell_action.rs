@@ -110,13 +110,22 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> Result<(), AppError> {
     // SAFETY: `hwnd` は呼び出し元のウィンドウか None。`pszrootpath` に PCWSTR::null() を渡すのは
     //         「全ドライブ」を意味する正規の指定（ドキュメント通り）。この API は同期実行で、
     //         確認ダイアログを自前で出すため UI スレッドから呼ぶ。
-    unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) }.map_err(|e| {
-        AppError::Io(std::io::Error::other(format!(
+    match unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) } {
+        Ok(()) => Ok(()),
+        // 確認ダイアログで「いいえ」を選んだだけ。**失敗ではない**ので通知もしない
+        // （ここを素通しにすると、キャンセルするたび「入出力エラー」のモーダルが出る）。
+        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => Ok(()),
+        Err(e) => Err(AppError::Io(std::io::Error::other(format!(
             "Failed to empty Recycle Bin: {}",
             e
-        )))
-    })
+        )))),
+    }
 }
+
+/// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`。`SHEmptyRecycleBin` の確認ダイアログでユーザーが
+/// 「いいえ」を選んだときに返る（#1326）。
+const HRESULT_FROM_WIN32_ERROR_CANCELLED: windows::core::HRESULT =
+    windows::core::HRESULT(0x800704C7u32 as i32);
 
 /// ごみ箱シェル名前空間を列挙して全項目を集める（#1326）。
 ///
