@@ -282,7 +282,7 @@ impl FileOperationController {
             }
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
-                .get_current_fs(),
+            .get_current_fs(),
         };
         Some((items, fs))
     }
@@ -299,7 +299,7 @@ impl FileOperationController {
                 .collect(),
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
-                .get_selected_items(),
+            .get_selected_items(),
         }
     }
 
