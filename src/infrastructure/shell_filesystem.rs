@@ -8,11 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::System::SystemServices::{
-    SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_READONLY,
-    SFGAO_SYSTEM,
+    SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_SYSTEM,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
@@ -26,12 +25,8 @@ use windows::core::PCWSTR;
 /// 無効化する問い合わせビットや、`SFGAO_HASSUBFOLDER` のように解決が高価なビットが混ざるうえ、
 /// `GetAttributes` は**マスクに含めたビットしか返さない**ため、マスクを広げること自体が
 /// 「使わないビットが `attributes` に紛れ込む」経路になる（#1564）。
-const SFGAO_QUERY_MASK: u32 = SFGAO_FOLDER.0
-    | SFGAO_HIDDEN.0
-    | SFGAO_READONLY.0
-    | SFGAO_SYSTEM.0
-    | SFGAO_ENCRYPTED.0
-    | SFGAO_COMPRESSED.0;
+const SFGAO_QUERY_MASK: u32 =
+    SFGAO_FOLDER.0 | SFGAO_HIDDEN.0 | SFGAO_SYSTEM.0 | SFGAO_ENCRYPTED.0 | SFGAO_COMPRESSED.0;
 
 /// シェルの `SFGAO_*` を [`FileItem::attributes`](crate::domain::file_system::FileItem::attributes)
 /// の契約である `FILE_ATTRIBUTE_*` へ写す（#1564）。
@@ -41,17 +36,22 @@ const SFGAO_QUERY_MASK: u32 = SFGAO_FOLDER.0
 /// 入れると `FileItem::is_hidden()` が全件 true になり、隠しファイル非表示（#835）のフィルタで
 /// 一覧が丸ごと消える。これがごみ箱が常に 0 項目だった原因。
 ///
-/// 対応の付くビットだけを写し、残りは落とす。`SFGAO_LINK`（`.lnk` ショートカット）は
-/// **`FILE_ATTRIBUTE_REPARSE_POINT` ではない**ので写さない。写すと再帰走査の reparse ガード
-/// （#1402）が誤爆する。
+/// **同名・同義に見えても、意味が違うものは写さない。** 写さないと決めたもの:
+///
+/// - `SFGAO_LINK`（`.lnk` ショートカット）は `FILE_ATTRIBUTE_REPARSE_POINT` ではない。写すと
+///   再帰走査の reparse ガード（#1402）が誤爆する。
+/// - `SFGAO_READONLY` は `FILE_ATTRIBUTE_READONLY` ではない。シェルの契約では、フォルダーに
+///   対する `SFGAO_READONLY` は「その中に新規項目を作れない」という名前空間上の能力であり、
+///   Microsoft のドキュメントも両者を混同しないよう明記している。写すと実体が読み取り専用で
+///   ない項目まで属性欄（`PreviewController::attributes_text`）に「読み取り専用」と出る。
+///   シェル項目の実ファイル属性が要るようになったら `PKEY_FileAttributes` から取る。
 fn sfgao_to_file_attributes(sfgao: u32) -> u32 {
     const PAIRS: [(
         SFGAO_FLAGS,
         windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
-    ); 6] = [
+    ); 5] = [
         (SFGAO_FOLDER, FILE_ATTRIBUTE_DIRECTORY),
         (SFGAO_HIDDEN, FILE_ATTRIBUTE_HIDDEN),
-        (SFGAO_READONLY, FILE_ATTRIBUTE_READONLY),
         (SFGAO_SYSTEM, FILE_ATTRIBUTE_SYSTEM),
         (SFGAO_ENCRYPTED, FILE_ATTRIBUTE_ENCRYPTED),
         (SFGAO_COMPRESSED, FILE_ATTRIBUTE_COMPRESSED),
@@ -459,11 +459,22 @@ mod tests {
     }
 
     #[test]
+    fn shell_readonly_does_not_become_a_file_attribute() {
+        // SFGAO_READONLY はフォルダーに対しては「その中に新規項目を作れない」という
+        // 名前空間上の能力で、FILE_ATTRIBUTE_READONLY とは別物（シェルの契約）。
+        // 写すと `PreviewController::attributes_text` が 0x1 を拾って、実体が読み取り専用で
+        // ない項目まで「読み取り専用」と表示する。
+        const SFGAO_READONLY_BIT: u32 = 0x4_0000;
+        assert_eq!(sfgao_to_file_attributes(SFGAO_READONLY_BIT), 0);
+        // 問い合わせマスクからも外れている（残っていると変換対象との等式が崩れる）。
+        assert_eq!(SFGAO_QUERY_MASK & SFGAO_READONLY_BIT, 0);
+    }
+
+    #[test]
     fn attribute_bits_are_mapped_to_their_file_attribute_counterparts() {
         // 期待値は windows crate の定数ではなく生の数値で書く（両者が同じ表から来ると
         // ビットを取り違えても等式が成立してしまう）。
         assert!(item_with(SFGAO_HIDDEN.0).is_hidden(), "HIDDEN");
-        assert_eq!(sfgao_to_file_attributes(SFGAO_READONLY.0), 0x1);
         assert_eq!(sfgao_to_file_attributes(SFGAO_SYSTEM.0), 0x4);
         assert_eq!(sfgao_to_file_attributes(SFGAO_FOLDER.0), 0x10);
         assert_eq!(sfgao_to_file_attributes(SFGAO_COMPRESSED.0), 0x800);
