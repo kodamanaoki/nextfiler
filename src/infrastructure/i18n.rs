@@ -395,6 +395,35 @@ mod tests {
         }
     }
 
+    /// サービス名を差し込まなければならないメッセージ（キー, 必須変数）。
+    ///
+    /// `auth-dialog-*` は元々 SharePoint 固定の文言で、どのクラウドのログインでも
+    /// 「SharePoint ログイン / Microsoft のログイン画面」と出ていた（#1515）。
+    const SERVICE_DEPENDENT_MESSAGES: &[(&str, &str)] = &[
+        ("auth-dialog-title", "service"),
+        ("auth-dialog-description", "service"),
+    ];
+
+    /// [`SERVICE_DEPENDENT_MESSAGES`] が全ロケールで変数を参照し続けていることを検証する。
+    ///
+    /// [`shared_messages_have_identical_variables`] は「ロケール間で一致」しか見ないため、
+    /// 全ロケールを揃って固定文言へ戻す退行は拾えない。
+    #[test]
+    fn service_dependent_messages_reference_their_variable() {
+        for locale in locales() {
+            let entries = catalog_for(&locale).entries;
+            for (key, variable) in SERVICE_DEPENDENT_MESSAGES {
+                let variables = entries
+                    .get(*key)
+                    .unwrap_or_else(|| panic!("{locale}: {key} が無い"));
+                assert!(
+                    variables.contains(*variable),
+                    "{locale}: {key} が {{${variable}}} を参照していない（サービス名が固定文言に戻っている）: {variables:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn shared_messages_have_identical_variables() {
         let reference = catalog_for(REFERENCE_LOCALE).entries;

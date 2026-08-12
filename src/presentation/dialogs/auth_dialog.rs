@@ -1,3 +1,5 @@
+use crate::application::navigator::service_display_label;
+use crate::domain::auth::ServiceType;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
@@ -39,6 +41,9 @@ struct AuthDialogState {
     owned_font: Option<HFONT>,
     cancelled: bool,
     dpi: u32,
+    /// 認証対象サービスの表示ラベル（"Google Drive" 等）。タイトルは [`AuthWaitDialog::show`]
+    /// 本体で、説明文は [`DialogHandler::on_create`] で解決されるため、状態として持ち回る。
+    service_label: String,
 }
 
 impl DialogHandler for AuthDialogState {
@@ -59,7 +64,10 @@ impl DialogHandler for AuthDialogState {
 
         // 説明テキスト
         let _ = ControlBuilder::new(window, dpi)
-            .text(&crate::fl!("auth-dialog-description"))
+            .text(&crate::fl!(
+                "auth-dialog-description",
+                service = self.service_label.clone()
+            ))
             .rect(TEXT_MARGIN_X, DESCRIPTION_Y, TEXT_WIDTH, DESCRIPTION_H)
             .id(ID_DESCRIPTION)
             .build();
@@ -218,8 +226,13 @@ pub struct AuthWaitDialog;
 
 impl AuthWaitDialog {
     /// 認証待機ダイアログを表示（モーダル）
+    ///
+    /// - `service`: 認証対象サービス。タイトルと説明文にサービス名を差し込む（#1515。
+    ///   渡さなかった頃は SharePoint 固定文言が全サービスで出ていた）。表示名は統合スキーム
+    ///   レジストリの [`service_display_label`]（表示の単一ソース）から引く。
+    ///
     /// 戻り値: true=正常クローズ, false=キャンセル/タイムアウト
-    pub fn show<F>(parent: HWND, h_font: HFONT, on_created: F) -> bool
+    pub fn show<F>(parent: HWND, h_font: HFONT, service: ServiceType, on_created: F) -> bool
     where
         F: FnOnce(HWND),
     {
@@ -228,6 +241,12 @@ impl AuthWaitDialog {
             if d == 0 { BASE_DPI } else { d }
         };
 
+        // `service_display_label` はクラウド以外で `None`。`ServiceType` は全バリアントが
+        // クラウドなので現状ここは常に `Some` だが、ロケール非依存の `brand_name` へ倒して
+        // 空タイトルにはしない。
+        let service_label =
+            service_display_label(service).unwrap_or_else(|| service.brand_name().to_string());
+
         let state = Rc::new(RefCell::new(AuthDialogState {
             window: HWND::default(),
             _parent: parent,
@@ -235,10 +254,11 @@ impl AuthWaitDialog {
             owned_font: None,
             cancelled: false,
             dpi,
+            service_label: service_label.clone(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
-        let title = crate::fl!("auth-dialog-title");
+        let title = crate::fl!("auth-dialog-title", service = service_label);
 
         let handle = DialogHelper::register_and_create_window(WindowCreateParams {
             parent,
