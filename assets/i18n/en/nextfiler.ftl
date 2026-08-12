@@ -58,7 +58,7 @@ toast-compare-needs-dual = Folder comparison requires the dual-pane view
 toast-compare-marked = Marked {$count} differing item(s)
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
-menu-file-properties = Properties(&A)
+menu-file-properties = Change Attributes(&A)
 menu-create-shortcut = Create Shortcut(&S)
 menu-shell-more = More(&W)
 menu-dir = Directory(&D)
@@ -396,7 +396,7 @@ op-duplicate-title = Duplicate
 op-copy-title = Copy to...
 op-move-title = Move to...
 
-dialog-property-title = Properties: {$filename}
+dialog-property-title = Change Attributes: {$filename}
 dialog-property-readonly = Read-only
 dialog-property-hidden = Hidden
 dialog-property-system = System
