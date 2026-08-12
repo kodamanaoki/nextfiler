@@ -24,6 +24,10 @@
 //! できない。仕込む前に [`Fixture::new`] が 3 つの目印がどれも存在しないことを確かめている
 //! （材料が主張どおりに組めていないまま緑になるのを防ぐ。#1572）。
 //!
+//! 測っているのは**同一ボリュームのローカル NTFS どうし**だけである（`TempDir` の下で完結する）。
+//! ボリュームをまたぐ転送は検証環境に第 2 のローカルボリュームが無く測れていないため、ここでは
+//! 何も主張しない（#1589）。
+//!
 //! さらに、目印は `BUILTIN\*`（`S-1-5-32-*`）**以外**の well-known SID から採る。BUILTIN は
 //! マシンローカルのエイリアスで、どれが存在するかは環境によって違う——実測で Windows 11 Home
 //! には `Power Users`（`S-1-5-32-547`）が無く、`icacls` が「No mapping between account names
@@ -31,6 +35,7 @@
 //! 定義する固定値なので、どの Windows でも解決できる。
 
 use super::*;
+use crate::infrastructure::com_scope::ComScope;
 use crate::infrastructure::process_launch::to_wide;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,7 +53,6 @@ use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{PCWSTR, PWSTR};
 
 /// 転送元の親フォルダーに置く継承 ACE の目印（Everyone）。宛先へ引き継がれてはいけない。
@@ -66,25 +70,6 @@ const INHERITED_ACE_FLAG: u8 = 0x10;
 /// ファイルの DACL に現れるのはこの 2 種だけで、どちらも SID の位置は同じ。
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
 const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
-
-struct ComGuard;
-
-impl ComGuard {
-    fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        ComGuard
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
 
 /// DACL の 1 エントリ。権限の中身（アクセスマスク）は見ない——ここで確かめたいのは
 /// 「誰の ACE が残ったか / 誰から降ってきたか」だけなので、SID と継承フラグで足りる。
@@ -344,7 +329,7 @@ fn file_id(path: &Path) -> u64 {
 /// 引き継がれない。
 #[test]
 fn copy_applies_destination_inheritance_and_drops_source_aces() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let src = fx.src_file("a.txt");
     grant_explicit(&src, EXPLICIT_SID);
@@ -381,7 +366,7 @@ fn copy_applies_destination_inheritance_and_drops_source_aces() {
 /// ことなので、事故としてはこちらの方が直接的である。
 #[test]
 fn copy_of_a_protected_folder_loses_the_inheritance_block() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let src = fx.src_dir("private");
     grant_explicit(&src, EXPLICIT_SID);
@@ -425,7 +410,7 @@ fn copy_of_a_protected_folder_loses_the_inheritance_block() {
 /// 複製（同じ親フォルダーへの別名コピー）もコピーと同じ扱いになる。
 #[test]
 fn duplicate_applies_the_parents_inheritance_and_drops_explicit_aces() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let src = fx.src_file("a.txt");
     grant_explicit(&src, EXPLICIT_SID);
@@ -451,7 +436,7 @@ fn duplicate_applies_the_parents_inheritance_and_drops_explicit_aces() {
 /// 張り直す。緩すぎる明示 ACE が制限の厳しい場所へ紛れ込む経路になる。
 #[test]
 fn same_volume_move_carries_explicit_aces_and_reinherits_from_the_destination() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let src = fx.src_file("a.txt");
     grant_explicit(&src, EXPLICIT_SID);
@@ -482,7 +467,7 @@ fn same_volume_move_carries_explicit_aces_and_reinherits_from_the_destination() 
 /// いるのはこれ（#1338）。
 #[test]
 fn same_volume_move_keeps_a_protected_folders_inheritance_block() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let src = fx.src_dir("private");
     grant_explicit(&src, EXPLICIT_SID);
@@ -519,7 +504,7 @@ fn same_volume_move_keeps_a_protected_folders_inheritance_block() {
 /// 管理者権限が要り、この検証環境では材料を作れない。
 #[test]
 fn copy_creates_a_new_object_while_same_volume_move_keeps_the_same_one() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
 
     let copied_src = fx.src_file("c.txt");
