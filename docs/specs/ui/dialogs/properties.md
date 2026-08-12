@@ -32,7 +32,27 @@ A / T はいずれも**複数選択**（`get_selected_file_items`、選択なし
 - ローカルファイルシステムなど、シェル操作可能な FS でのみ機能する
 - 表示内容・タブ構成は OS のプロパティシートに準ずる（全般・セキュリティ・詳細など）
 
-### 2.1 どの FS で開くか（入口ごと）
+### 2.1 起動 API（`ShellExecuteEx` + IDList）
+
+プロパティシートは **`ShellExecuteW` では開けない**（#1514）。`properties` verb はコンテキスト
+メニューハンドラー（`IContextMenu`）経由でしか起動できず、その経路に入るにはアイテムの IDList が
+必要という Win32 の仕様による。同一環境での実測でも `ShellExecuteW(hwnd, "properties", …)` は
+**31（`SE_ERR_NOASSOC`）** を返し、`ShellExecuteEx` + `SEE_MASK_INVOKEIDLIST` はプロパティ
+シートの表示まで成功した。
+
+実装は `infrastructure/local_filesystem/shell_action.rs` の `show_properties` 1 か所で、
+`ShellFileSystem`（ごみ箱等のシェル名前空間）もここへ委譲する。
+
+- `fMask = SEE_MASK_INVOKEIDLIST` / `hwnd` は呼び出し元ウィンドウ / `nShow = SW_SHOW`
+- アイテムは `lpFile` の文字列ではなく **`SHParseDisplayName` で解決した PIDL**（`lpIDList`）で
+  指定する。この関数にはローカルの実体パスと、`ShellFileSystem` が持つシェルの**解析名**
+  （`::{CLSID}\…`）の両方が入ってくるため、パス形に依存しない指定にして 1 経路で扱う
+- PIDL は呼び出し後に `CoTaskMemFree` で解放する
+
+`execute`（実行）・`edit`（編集）は従来どおり `ShellExecuteW` のまま。verb を差し替えたのは
+プロパティだけである。
+
+### 2.2 どの FS で開くか（入口ごと）
 
 **対象がどこに置かれているか**で FS を決める（#1123。かつては入口を問わず
 `services.file_system` ＝ `LocalFileSystem` 固定で、クラウド上の項目でもローカルの

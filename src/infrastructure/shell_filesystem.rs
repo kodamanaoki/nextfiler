@@ -290,12 +290,11 @@ impl ShellActionFileSystem for ShellFileSystem {
     }
 
     fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
-        self.shell_execute(
-            path,
-            Some(windows::core::w!("properties")),
-            window,
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-        )
+        // `properties` verb は `ShellExecuteW` では起動できない（`SE_ERR_NOASSOC`, #1514）。
+        // 実体はローカル FS と共有する。あちらは解析名を PIDL に解決してから
+        // `ShellExecuteEx` + `SEE_MASK_INVOKEIDLIST` で開くので、ここのパス形
+        // （`SIGDN_DESKTOPABSOLUTEPARSING` の解析名）のまま渡してよい。
+        crate::infrastructure::local_filesystem::shell_action::show_properties(path, window)
     }
 
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {

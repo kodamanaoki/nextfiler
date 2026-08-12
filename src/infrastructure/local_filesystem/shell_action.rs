@@ -2,10 +2,12 @@ use crate::domain::error::AppError;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
-    IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_FILESYSPATH, ShellExecuteW,
+    IEnumShellItems, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
+    SHELLEXECUTEINFOW, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOW, SW_SHOWNORMAL,
@@ -164,8 +166,58 @@ pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
     shell_execute(path, Some(windows::core::w!("edit")), window, SW_SHOW)
 }
 
+/// OS のプロパティシートを開く（#1514）。ローカル FS とシェル名前空間 FS の双方から共有する。
+///
+/// `properties` verb は **`ShellExecuteW` では起動できない**。同一環境での実測で
+/// `ShellExecuteW(hwnd, "properties", …)` は 31（`SE_ERR_NOASSOC`）を返し、
+/// `ShellExecuteEx` + `SEE_MASK_INVOKEIDLIST` はプロパティシートの表示まで成功した。
+/// プロパティシートはコンテキストメニューハンドラー（`IContextMenu`）経由でしか開けず、
+/// その経路に入るにはアイテムの IDList が要る、という Win32 の仕様による。
+///
+/// アイテムの指定は `lpFile` の文字列ではなく **`SHParseDisplayName` で解決した PIDL**
+/// （`lpIDList`）で渡す。この関数にはローカルの実体パスだけでなく、`ShellFileSystem` が持つ
+/// シェルの**解析名**（ごみ箱等の `::{CLSID}\…`）も入ってくるため、パス形に依存しない
+/// 指定にして 1 経路で両方を扱う。
 pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), AppError> {
-    shell_execute(path, Some(windows::core::w!("properties")), window, SW_SHOW)
+    let path_str = path.to_string_lossy();
+    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = window
+        .map(|w| HWND(w as *mut _))
+        .unwrap_or(HWND(std::ptr::null_mut()));
+
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    // SAFETY: `path_wide` は null 終端 UTF-16。`pidl` は成功時に CoTaskMemAlloc 確保の
+    //         ITEMIDLIST を受け取る出力引数（失敗時は書き換えられない）。
+    //         SHParseDisplayName は COM 初期化済みスレッドで呼ぶ必要があり、
+    //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
+    unsafe { SHParseDisplayName(PCWSTR(path_wide.as_ptr()), None, &mut pidl, 0, None) }.map_err(
+        |e| AppError::PathNotFound(format!("Failed to parse shell path for properties: {}", e)),
+    )?;
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd,
+        lpVerb: windows::core::w!("properties"),
+        lpIDList: pidl as *mut std::ffi::c_void,
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+
+    // SAFETY: `info` は size を埋めた有効な SHELLEXECUTEINFOW。`lpVerb` は static な null 終端
+    //         文字列、`lpIDList` は直前に得た有効な PIDL で、呼び出しの間は生存している。
+    let result = unsafe { ShellExecuteExW(&mut info) };
+    // SAFETY: `pidl` は SHParseDisplayName が CoTaskMemAlloc で確保したもの。呼び出しは
+    //         同期的に終わっている（プロパティシート自身はシェルが別スレッドで持つ）ので、
+    //         ここで解放してよい。
+    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+
+    result.map_err(|e| {
+        AppError::Io(std::io::Error::other(format!(
+            "ShellExecuteExW(properties) failed: {} (hInstApp: {})",
+            e, info.hInstApp.0 as usize
+        )))
+    })
 }
 
 fn shell_execute(
