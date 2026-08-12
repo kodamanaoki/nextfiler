@@ -490,7 +490,7 @@ impl ShellActionFileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ShowProperties(path.to_path_buf()));
-        // 起動失敗（本番では `ShellExecuteW` が 32 以下を返す）を再現できるようにする。
+        // 起動失敗（本番では `ShellExecuteExW` が FALSE を返す, #1514）を再現できるようにする。
         // 呼び出し側が失敗を握り潰していないかは、記録だけでは区別できない（#1123）。
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone()));

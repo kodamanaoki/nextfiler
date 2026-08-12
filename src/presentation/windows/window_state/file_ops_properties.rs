@@ -520,7 +520,7 @@ mod tests {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         pane_fs.set_error(
             PathBuf::from("C:\\a.txt"),
-            "ShellExecuteW failed".to_string(),
+            "ShellExecuteExW failed".to_string(),
         );
         let (mut state, _local_fs, dialogs) = state_with_distinct_local_fs(pane_fs);
         focus_single_item(&mut state, file_item("a.txt", "C:\\a.txt"));
