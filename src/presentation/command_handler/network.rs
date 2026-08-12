@@ -3,13 +3,11 @@ use crate::domain::auth::ServiceType;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
+use crate::presentation::dialogs::connect_flow::{ConnectFlow, ConnectOutcome, ConnectionHolders};
+use crate::presentation::dialogs::connections_dialog::ConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
-use crate::presentation::dialogs::s3_connect_dialog::S3ConnectDialog;
-use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
-use crate::presentation::dialogs::webdav_connect_dialog::WebDavConnectDialog;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
@@ -51,6 +49,7 @@ dispatch_commands! {
     menu::IDM_NET_BOX_LOGOUT => { Self::handle_box_logout(window, state); }
 
     menu::IDM_CLOUD_MANAGE => { Self::handle_cloud_manage(window, state); }
+    menu::IDM_NET_CONNECTIONS => { Self::handle_connections_manage(window, state); }
 }
 
 impl NetworkHandler {
@@ -197,7 +196,7 @@ impl NetworkHandler {
         }
     }
 
-    /// SFTP 接続フロー: 接続ダイアログ → ホスト鍵 TOFU → 資格情報永続化＋FS 生成 → ナビゲート。
+    /// SFTP 接続フロー（[`ConnectFlow::connect_sftp`]）を実行し、成功したら接続先へ移動する。
     ///
     /// `initial_*` はアドレスバーで `sftp://user@host:port` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
@@ -208,110 +207,36 @@ impl NetworkHandler {
         initial_port: Option<u16>,
         initial_user: Option<&str>,
     ) {
-        use crate::infrastructure::sftp_filesystem::HostKeyStatus;
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(result) =
-            SftpConnectDialog::show(window, h_font, initial_host, initial_port, initial_user)
-        else {
+        let connections = state.services.sftp_connections.clone();
+        let outcome = ConnectFlow::connect_sftp(
+            window,
+            h_font,
+            &connections,
+            initial_host,
+            initial_port,
+            initial_user,
+        );
+        Self::navigate_after_connect(window, state, outcome);
+    }
+
+    /// 接続フローの結果を受けて、成功なら接続先へ移動し、取り消し・失敗ならフォーカスを戻す。
+    fn navigate_after_connect(
+        window: HWND,
+        state: &mut WindowState,
+        outcome: Option<ConnectOutcome>,
+    ) {
+        let Some(outcome) = outcome else {
+            // 取り消し（またはフロー内でエラー提示済み）。エラー表示は ConnectFlow が担う。
             LayoutController::restore_active_pane_focus(state);
             return;
         };
-
-        let connections = state.services.sftp_connections.clone();
-
-        // ホスト鍵 TOFU: 認証前に鍵を取得し、未知／不一致なら受理を確認する。
-        match connections.probe_host_key(&result.host, result.port) {
-            Ok(captured) => {
-                let accept = match &captured.status {
-                    HostKeyStatus::Match => true,
-                    HostKeyStatus::New => Self::confirm_yes_no(
-                        window,
-                        &crate::fl!("sftp-tofu-title"),
-                        &crate::fl!(
-                            "sftp-tofu-unknown-host",
-                            host = result.host.clone(),
-                            fingerprint = captured.fingerprint.clone()
-                        ),
-                    ),
-                    HostKeyStatus::Mismatch { stored } => Self::confirm_yes_no(
-                        window,
-                        &crate::fl!("sftp-tofu-title"),
-                        &crate::fl!(
-                            "sftp-tofu-mismatch",
-                            host = result.host.clone(),
-                            stored = stored.clone(),
-                            fingerprint = captured.fingerprint.clone()
-                        ),
-                    ),
-                };
-                if !accept {
-                    LayoutController::restore_active_pane_focus(state);
-                    return;
-                }
-                if !matches!(captured.status, HostKeyStatus::Match)
-                    && let Err(e) =
-                        connections.trust_host_key(&result.host, result.port, &captured.fingerprint)
-                {
-                    log::error!("Failed to record SFTP host key: {}", e);
-                }
-            }
-            Err(e) => {
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("sftp-connect-error-title"),
-                    &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
-                );
-                LayoutController::restore_active_pane_focus(state);
-                return;
-            }
-        }
-
-        // 資格情報を事前検証する（実際に接続・認証まで通す）。誤った資格情報のまま register すると、
-        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ済みに
-        // なりうる。ここで先に確かめ、失敗ならエラー提示して保存・キャッシュを回避する。
-        if let Err(e) =
-            connections.probe_auth(&result.host, result.port, &result.user, &result.credential)
-        {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("sftp-connect-error-title"),
-                &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
-            );
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        }
-
-        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
-        match connections.register(
-            &result.host,
-            result.port,
-            &result.user,
-            result.credential,
-            result.save_credentials,
-        ) {
-            Ok(_fs) => {
-                let vpath = crate::domain::virtual_path::VirtualPath::Sftp {
-                    host: result.host,
-                    port: result.port,
-                    user: result.user,
-                    path: "/".to_string(),
-                };
-                let active_idx = state.ui.pane_manager.active_pane_index();
-                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
-            }
-            Err(e) => {
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("sftp-connect-error-title"),
-                    &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
-                );
-                LayoutController::restore_active_pane_focus(state);
-            }
-        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
+        NavigationController::navigate_to_path(state, window, active_idx, outcome.vpath, None);
     }
 
-    /// FTP / FTPS 接続フロー: 接続ダイアログ → (FTPS なら証明書 TOFU) → 資格情報永続化＋FS 生成
-    /// → ナビゲート。
+    /// FTP / FTPS 接続フロー（[`ConnectFlow::connect_ftp`]）を実行し、成功したら接続先へ移動する。
     ///
     /// `initial_*` はアドレスバーで `ftp://` / `ftps://` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
@@ -323,123 +248,21 @@ impl NetworkHandler {
         initial_user: Option<&str>,
         initial_secure: Option<bool>,
     ) {
-        use crate::infrastructure::cert_tofu::CertStatus;
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(result) = FtpConnectDialog::show(
+        let connections = state.services.ftp_connections.clone();
+        let outcome = ConnectFlow::connect_ftp(
             window,
             h_font,
+            &connections,
             initial_host,
             initial_port,
             initial_user,
             initial_secure,
-        ) else {
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        };
-
-        let connections = state.services.ftp_connections.clone();
-
-        // FTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
-        if result.secure {
-            match connections.probe_cert(&result.host, result.port) {
-                Ok(captured) => {
-                    let accept = match &captured.status {
-                        CertStatus::Match => true,
-                        CertStatus::New => Self::confirm_yes_no(
-                            window,
-                            &crate::fl!("ftp-tofu-title"),
-                            &crate::fl!(
-                                "ftp-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                        CertStatus::Mismatch { stored } => Self::confirm_yes_no(
-                            window,
-                            &crate::fl!("ftp-tofu-title"),
-                            &crate::fl!(
-                                "ftp-tofu-mismatch",
-                                host = result.host.clone(),
-                                stored = stored.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                    };
-                    if !accept {
-                        LayoutController::restore_active_pane_focus(state);
-                        return;
-                    }
-                    if !matches!(captured.status, CertStatus::Match)
-                        && let Err(e) =
-                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
-                    {
-                        log::error!("Failed to record FTPS certificate: {}", e);
-                    }
-                }
-                Err(e) => {
-                    DialogHelper::show_error_message(
-                        window,
-                        &crate::fl!("ftp-connect-error-title"),
-                        &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
-                    );
-                    LayoutController::restore_active_pane_focus(state);
-                    return;
-                }
-            }
-        }
-
-        // 資格情報を事前検証する（実際に接続・認証まで通す）。誤資格情報のまま register すると、
-        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ済みに
-        // なりうる。ここで先に確かめ、失敗ならエラー提示して保存・キャッシュを回避する。
-        if let Err(e) = connections.probe_auth(
-            &result.host,
-            result.port,
-            &result.user,
-            result.secure,
-            &result.credential,
-        ) {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("ftp-connect-error-title"),
-                &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
-            );
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        }
-
-        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
-        match connections.register(
-            &result.host,
-            result.port,
-            &result.user,
-            result.secure,
-            result.credential,
-            result.save_credentials,
-        ) {
-            Ok(_fs) => {
-                let vpath = crate::domain::virtual_path::VirtualPath::Ftp {
-                    host: result.host,
-                    port: result.port,
-                    user: result.user,
-                    path: "/".to_string(),
-                    secure: result.secure,
-                };
-                let active_idx = state.ui.pane_manager.active_pane_index();
-                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
-            }
-            Err(e) => {
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("ftp-connect-error-title"),
-                    &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
-                );
-                LayoutController::restore_active_pane_focus(state);
-            }
-        }
+        );
+        Self::navigate_after_connect(window, state, outcome);
     }
 
-    /// WebDAV 接続フロー: 接続ダイアログ →（HTTPS なら証明書 TOFU）→ 資格情報の事前検証
-    /// → 永続化＋FS 生成 → ナビゲート。FTP のフローと同型。
+    /// WebDAV 接続フロー（[`ConnectFlow::connect_webdav`]）を実行し、成功したら接続先へ移動する。
     ///
     /// `initial_*` はアドレスバーで `webdav://` / `davs://` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
@@ -453,128 +276,26 @@ impl NetworkHandler {
         initial_user: Option<&str>,
         initial_secure: Option<bool>,
     ) {
-        use crate::infrastructure::cert_tofu::CertStatus;
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(result) = WebDavConnectDialog::show(
+        let connections = state.services.webdav_connections.clone();
+        let outcome = ConnectFlow::connect_webdav(
             window,
             h_font,
+            &connections,
             initial_host,
             initial_port,
             initial_path,
             initial_user,
             initial_secure,
-        ) else {
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        };
-
-        let connections = state.services.webdav_connections.clone();
-        let show_error = |window: HWND, e: &crate::domain::error::AppError| {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("webdav-connect-error-title"),
-                &crate::fl!("webdav-connect-error-failed", message = e.to_string()),
-            );
-        };
-
-        // HTTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
-        if result.secure {
-            match connections.probe_cert(&result.host, result.port) {
-                Ok(captured) => {
-                    let accept = match &captured.status {
-                        CertStatus::Match => true,
-                        CertStatus::New => Self::confirm_yes_no(
-                            window,
-                            &crate::fl!("webdav-tofu-title"),
-                            &crate::fl!(
-                                "webdav-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                        CertStatus::Mismatch { stored } => Self::confirm_yes_no(
-                            window,
-                            &crate::fl!("webdav-tofu-title"),
-                            &crate::fl!(
-                                "webdav-tofu-mismatch",
-                                host = result.host.clone(),
-                                stored = stored.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                    };
-                    if !accept {
-                        LayoutController::restore_active_pane_focus(state);
-                        return;
-                    }
-                    if !matches!(captured.status, CertStatus::Match)
-                        && let Err(e) =
-                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
-                    {
-                        log::error!("Failed to record WebDAV certificate: {}", e);
-                    }
-                }
-                Err(e) => {
-                    show_error(window, &e);
-                    LayoutController::restore_active_pane_focus(state);
-                    return;
-                }
-            }
-        }
-
-        // 資格情報と開始パスを事前検証する（実際に PROPFIND まで通す）。誤資格情報のまま
-        // register すると、遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI
-        // 保存・キャッシュ済みになりうる。ここで先に確かめ、失敗なら保存・キャッシュを回避する。
-        if let Err(e) = connections.probe_auth(
-            &result.host,
-            result.port,
-            result.secure,
-            &result.path,
-            result.credential.as_ref(),
-        ) {
-            show_error(window, &e);
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        }
-
-        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
-        match connections.register(
-            &result.host,
-            result.port,
-            &result.user,
-            result.secure,
-            result.credential,
-            result.save_credentials,
-        ) {
-            Ok(_fs) => {
-                let vpath = crate::domain::virtual_path::VirtualPath::WebDav {
-                    host: result.host,
-                    port: result.port,
-                    user: result.user,
-                    path: result.path,
-                    secure: result.secure,
-                };
-                let active_idx = state.ui.pane_manager.active_pane_index();
-                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
-            }
-            Err(e) => {
-                show_error(window, &e);
-                LayoutController::restore_active_pane_focus(state);
-            }
-        }
+        );
+        Self::navigate_after_connect(window, state, outcome);
     }
 
-    /// S3 / S3 互換ストレージへ接続する（#407）。
+    /// S3 / S3 互換ストレージ接続フロー（[`ConnectFlow::connect_s3`]）を実行し、成功したら
+    /// 接続先へ移動する（#407）。
     ///
     /// `initial_*` はアドレスバーで `s3://` / `s3http://` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
-    ///
-    /// WebDAV との違いは 2 点:
-    ///
-    /// - **証明書 TOFU が無い。** 対象が公的 CA の証明書を持つサービス（AWS / Wasabi / R2）
-    ///   なので通常の検証に委ね、自己署名の開発サーバーは平文 `s3http://` を使う。
-    /// - **アクセスキー ID を `VirtualPath` に載せる。** 同じエンドポイントを複数アカウントで
-    ///   使い分けられるようにするため（接続の identity の一部）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_s3_connect(
         window: HWND,
@@ -586,89 +307,31 @@ impl NetworkHandler {
         initial_secure: Option<bool>,
     ) {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(result) = S3ConnectDialog::show(
+        let connections = state.services.s3_connections.clone();
+        let outcome = ConnectFlow::connect_s3(
             window,
             h_font,
+            &connections,
             initial_host,
             initial_port,
             initial_path,
             initial_access_key_id,
             initial_secure,
-        ) else {
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        };
-
-        let connections = state.services.s3_connections.clone();
-        let show_error = |window: HWND, e: &crate::domain::error::AppError| {
-            DialogHelper::show_error_message(
-                window,
-                &crate::fl!("s3-connect-error-title"),
-                &crate::fl!("s3-connect-error-failed", message = e.to_string()),
-            );
-        };
-
-        // 資格情報を事前検証する（実際に S3 を 1 回叩く）。誤資格情報のまま register すると、
-        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ
-        // 済みになりうる（WebDAV と同じ判断）。
-        //
-        // 開始パスにバケットが含まれるならそれを渡す。**`ListBuckets` に固定すると
-        // `s3:ListAllMyBuckets` を持たない最小権限キー（特定バケットだけに権限を与えた
-        // 通常の構成）が登録すらできない** — あれは別のアクションだから。
-        let probe_bucket = probe_bucket_from_path(&result.path);
-        if let Err(e) = connections.probe_auth(
-            &result.host,
-            result.port,
-            result.secure,
-            probe_bucket.as_deref(),
-            &result.credential,
-        ) {
-            show_error(window, &e);
-            LayoutController::restore_active_pane_focus(state);
-            return;
-        }
-
-        match connections.register(
-            &result.host,
-            result.port,
-            result.secure,
-            result.credential,
-            result.save_credentials,
-        ) {
-            Ok(_fs) => {
-                let vpath = crate::domain::virtual_path::VirtualPath::S3 {
-                    host: result.host,
-                    port: result.port,
-                    user: result.access_key_id,
-                    path: result.path,
-                    secure: result.secure,
-                };
-                let active_idx = state.ui.pane_manager.active_pane_index();
-                NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
-            }
-            Err(e) => {
-                show_error(window, &e);
-                LayoutController::restore_active_pane_focus(state);
-            }
-        }
+        );
+        Self::navigate_after_connect(window, state, outcome);
     }
 
-    /// Yes/No 確認メッセージボックス。Yes が押されたら `true`。
-    fn confirm_yes_no(window: HWND, title: &str, message: &str) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    /// 接続管理ダイアログ（#1329）を開き、そこから新規接続した場合はその接続先へ移動する。
+    fn handle_connections_manage(window: HWND, state: &mut WindowState) {
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let holders = ConnectionHolders {
+            sftp: state.services.sftp_connections.clone(),
+            ftp: state.services.ftp_connections.clone(),
+            webdav: state.services.webdav_connections.clone(),
+            s3: state.services.s3_connections.clone(),
         };
-        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-        let ret = unsafe {
-            MessageBoxW(
-                Some(window),
-                windows::core::PCWSTR(msg_w.as_ptr()),
-                windows::core::PCWSTR(title_w.as_ptr()),
-                MB_YESNO | MB_ICONWARNING,
-            )
-        };
-        ret == IDYES
+        let outcome = ConnectionsDialog::show(window, h_font, holders);
+        Self::navigate_after_connect(window, state, outcome);
     }
 
     fn handle_smb_connections(window: HWND, state: &mut WindowState) {
@@ -868,44 +531,5 @@ impl NetworkHandler {
 
             StatusUiController::update_status_bar(state);
         }
-    }
-}
-
-/// S3 接続ダイアログの開始パス（`/バケット/キー`）から、資格情報の検証に使うバケット名を
-/// 取り出す（#407）。ルート（`/`）を指定した場合は `None`。
-///
-/// バケットが分かるなら `ListBuckets`（別アクション `s3:ListAllMyBuckets` が要る）ではなく
-/// **そのバケットの列挙**で検証する。特定バケットにだけ権限を与えた最小権限キーを
-/// 「資格情報が不正」として弾かないため。
-fn probe_bucket_from_path(path: &str) -> Option<String> {
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.split('/').next().unwrap_or(trimmed).to_string())
-}
-
-#[cfg(test)]
-mod s3_probe_bucket_tests {
-    use super::probe_bucket_from_path;
-
-    #[test]
-    fn root_has_no_bucket_to_probe() {
-        // ルートから始める接続はバケット一覧の権限が要るので `ListBuckets` で検証する。
-        assert_eq!(probe_bucket_from_path("/"), None);
-        assert_eq!(probe_bucket_from_path(""), None);
-    }
-
-    #[test]
-    fn first_segment_is_the_bucket() {
-        assert_eq!(
-            probe_bucket_from_path("/my-bucket"),
-            Some("my-bucket".to_string())
-        );
-        assert_eq!(
-            probe_bucket_from_path("/my-bucket/photos/2026"),
-            Some("my-bucket".to_string()),
-            "キーがあってもバケットは先頭 1 セグメントだけ"
-        );
     }
 }

@@ -3,6 +3,8 @@ pub mod auth_dialog;
 pub mod batch_rename_dialog;
 pub mod cloud_connection_edit_dialog;
 pub mod cloud_connections_dialog;
+pub mod connect_flow;
+pub mod connections_dialog;
 pub mod control_builder;
 pub mod delete_confirm_dialog;
 pub mod dialog_helper;

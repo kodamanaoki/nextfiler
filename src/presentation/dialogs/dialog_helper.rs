@@ -379,6 +379,31 @@ impl DialogHelper {
         }
     }
 
+    /// はい／いいえの確認メッセージボックスを表示する。「はい」が押されたら true。
+    ///
+    /// TOFU の受理（未知のホスト鍵・証明書）や、保存済み接続の削除のような**元に戻せない
+    /// 操作**の直前に使う。既定は「いいえ」側にしない（`MB_DEFBUTTON2` は指定しない）——
+    /// 既存の TOFU 確認と挙動を揃えるため。
+    pub fn confirm_yes_no(parent: HWND, title: &str, message: &str) -> bool {
+        use crate::utils::windows::to_pcwstr;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        };
+
+        let title_wide = to_pcwstr(title);
+        let msg_wide = to_pcwstr(message);
+
+        let result = unsafe {
+            MessageBoxW(
+                Some(parent),
+                PCWSTR(msg_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        result == IDYES
+    }
+
     /// ログイン確認ダイアログを表示する。OK なら true を返す。
     pub fn show_login_confirm(parent: HWND, service_name: &str) -> bool {
         use crate::utils::windows::to_pcwstr;

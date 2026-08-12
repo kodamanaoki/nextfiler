@@ -1,0 +1,720 @@
+//! 接続型 FS（SFTP / FTP / WebDAV / S3）の接続確立フロー。
+//!
+//! 「接続ダイアログを出す → TOFU を確認する → 資格情報を事前検証する → 永続化して FS を
+//! 生成する」までを担い、**ナビゲーションはしない**。接続先は [`ConnectOutcome`] として返し、
+//! どこを開くか（開くかどうか）は呼び出し側が決める。
+//!
+//! 呼び出し側は 2 つある（#1329）:
+//!
+//! - メニュー／コマンド（`sftp-connect` 等）→ 返った [`VirtualPath`] へ移動する
+//! - 接続管理ダイアログの「新規」「編集」→ モーダルの中から呼ぶため `WindowState` を触れない
+//!
+//! そのため本モジュールは `WindowState` に依存せず、接続ホルダーと HWND / HFONT だけを取る。
+
+use std::sync::Arc;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::HFONT;
+
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::error::AppError;
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::cert_tofu::CertStatus;
+use crate::infrastructure::ftp_filesystem::FtpConnections;
+use crate::infrastructure::s3_filesystem::S3Connections;
+use crate::infrastructure::sftp_filesystem::{HostKeyStatus, SftpConnections};
+use crate::infrastructure::webdav_filesystem::WebDavConnections;
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::ftp_connect_dialog::FtpConnectDialog;
+use crate::presentation::dialogs::s3_connect_dialog::S3ConnectDialog;
+use crate::presentation::dialogs::sftp_connect_dialog::SftpConnectDialog;
+use crate::presentation::dialogs::webdav_connect_dialog::WebDavConnectDialog;
+
+/// 接続確立フローが扱うプロトコル。
+///
+/// スキーム文字列ではなく enum にするのは、`ftp` / `ftps` のように 1 つの接続ダイアログが
+/// 2 スキームを受け持つため（TLS の有無はダイアログ内のチェックボックス）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionKind {
+    Sftp,
+    /// `ftp://` と `ftps://` の両方。
+    Ftp,
+    /// `webdav://` と `davs://` の両方。
+    WebDav,
+    /// `s3://` と `s3http://` の両方。
+    S3,
+}
+
+impl ConnectionKind {
+    /// 保存済みプロファイルのスキームから、編集で開くべき接続ダイアログを決める。
+    /// 接続型 FS 以外のスキーム（`smb` など）は `None`。
+    pub fn from_scheme(scheme: &str) -> Option<Self> {
+        match scheme.to_ascii_lowercase().as_str() {
+            "sftp" => Some(Self::Sftp),
+            "ftp" | "ftps" => Some(Self::Ftp),
+            "webdav" | "davs" => Some(Self::WebDav),
+            "s3" | "s3http" => Some(Self::S3),
+            _ => None,
+        }
+    }
+}
+
+/// 接続確立の結果。
+pub struct ConnectOutcome {
+    /// 接続先のルート（呼び出し側がここへ移動する）。
+    pub vpath: VirtualPath,
+    /// 実際に永続化されたエンドポイントプロファイル。
+    ///
+    /// 編集で接続先そのものが変わったかの判定
+    /// （[`ConnectionManagerService::forget_replaced`](crate::application::connection_manager_service::ConnectionManagerService::forget_replaced)）
+    /// に使う。identity の規則は各ホルダーの `endpoint_profile` が単一ソース。
+    pub profile: ConnectionProfile,
+}
+
+/// 全プロトコルの接続ホルダー束。接続管理ダイアログが `Rc` の状態として保持できるよう
+/// `Arc` を持ち、`clone` は参照カウントの増加だけで済む。
+#[derive(Clone)]
+pub struct ConnectionHolders {
+    pub sftp: Arc<SftpConnections>,
+    pub ftp: Arc<FtpConnections>,
+    pub webdav: Arc<WebDavConnections>,
+    pub s3: Arc<S3Connections>,
+}
+
+/// 保存済みプロファイルから接続ダイアログの初期値を取り出す。
+///
+/// **プロファイルに保存されている項目しか埋められない。** 接続の identity に含めない値
+/// （WebDAV の開始パス、S3 の開始バケット）はそもそも保存されていないので、編集でも空のまま
+/// 各ダイアログの既定値になる。
+struct Prefill<'a> {
+    host: Option<&'a str>,
+    port: Option<u16>,
+    user: Option<&'a str>,
+    /// TLS を使うスキーム（`ftps` / `davs` / `s3`）なら `Some(true)`。
+    secure: Option<bool>,
+}
+
+impl<'a> Prefill<'a> {
+    fn none() -> Self {
+        Self {
+            host: None,
+            port: None,
+            user: None,
+            secure: None,
+        }
+    }
+
+    fn from_profile(profile: &'a ConnectionProfile) -> Self {
+        let scheme = profile.scheme.to_ascii_lowercase();
+        Self {
+            host: Some(profile.host.as_str()),
+            port: profile.port,
+            user: profile.username.as_deref(),
+            secure: Some(matches!(scheme.as_str(), "ftps" | "davs" | "s3")),
+        }
+    }
+}
+
+pub struct ConnectFlow;
+
+impl ConnectFlow {
+    /// プロトコルを指定して接続フローを実行する。
+    ///
+    /// `previous` を渡すと編集（保存済みの値を初期値に入れる）、`None` なら新規接続。
+    /// 取り消し・失敗時は `None`（失敗はフローの中でメッセージボックスに出す）。
+    pub fn connect(
+        parent: HWND,
+        h_font: HFONT,
+        holders: &ConnectionHolders,
+        kind: ConnectionKind,
+        previous: Option<&ConnectionProfile>,
+    ) -> Option<ConnectOutcome> {
+        let prefill = match previous {
+            Some(profile) => Prefill::from_profile(profile),
+            None => Prefill::none(),
+        };
+        match kind {
+            ConnectionKind::Sftp => Self::connect_sftp(
+                parent,
+                h_font,
+                &holders.sftp,
+                prefill.host,
+                prefill.port,
+                prefill.user,
+            ),
+            ConnectionKind::Ftp => Self::connect_ftp(
+                parent,
+                h_font,
+                &holders.ftp,
+                prefill.host,
+                prefill.port,
+                prefill.user,
+                prefill.secure,
+            ),
+            ConnectionKind::WebDav => Self::connect_webdav(
+                parent,
+                h_font,
+                &holders.webdav,
+                prefill.host,
+                prefill.port,
+                None,
+                prefill.user,
+                prefill.secure,
+            ),
+            ConnectionKind::S3 => Self::connect_s3(
+                parent,
+                h_font,
+                &holders.s3,
+                prefill.host,
+                prefill.port,
+                None,
+                prefill.user,
+                prefill.secure,
+            ),
+        }
+    }
+
+    /// SFTP: 接続ダイアログ → ホスト鍵 TOFU → 資格情報の事前検証 → 永続化＋FS 生成。
+    pub fn connect_sftp(
+        parent: HWND,
+        h_font: HFONT,
+        connections: &SftpConnections,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_user: Option<&str>,
+    ) -> Option<ConnectOutcome> {
+        let result =
+            SftpConnectDialog::show(parent, h_font, initial_host, initial_port, initial_user)?;
+
+        let show_error = |e: &AppError| {
+            DialogHelper::show_error_message(
+                parent,
+                &crate::fl!("sftp-connect-error-title"),
+                &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
+            );
+        };
+
+        // ホスト鍵 TOFU: 認証前に鍵を取得し、未知／不一致なら受理を確認する。
+        match connections.probe_host_key(&result.host, result.port) {
+            Ok(captured) => {
+                let accept = match &captured.status {
+                    HostKeyStatus::Match => true,
+                    HostKeyStatus::New => DialogHelper::confirm_yes_no(
+                        parent,
+                        &crate::fl!("sftp-tofu-title"),
+                        &crate::fl!(
+                            "sftp-tofu-unknown-host",
+                            host = result.host.clone(),
+                            fingerprint = captured.fingerprint.clone()
+                        ),
+                    ),
+                    HostKeyStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
+                        parent,
+                        &crate::fl!("sftp-tofu-title"),
+                        &crate::fl!(
+                            "sftp-tofu-mismatch",
+                            host = result.host.clone(),
+                            stored = stored.clone(),
+                            fingerprint = captured.fingerprint.clone()
+                        ),
+                    ),
+                };
+                if !accept {
+                    return None;
+                }
+                if !matches!(captured.status, HostKeyStatus::Match)
+                    && let Err(e) =
+                        connections.trust_host_key(&result.host, result.port, &captured.fingerprint)
+                {
+                    log::error!("Failed to record SFTP host key: {}", e);
+                }
+            }
+            Err(e) => {
+                show_error(&e);
+                return None;
+            }
+        }
+
+        // 資格情報を事前検証する（実際に接続・認証まで通す）。誤った資格情報のまま register すると、
+        // 遅延接続の FS が背景の初回列挙で初めて失敗し、そのとき既に DPAPI 保存・キャッシュ済みに
+        // なりうる。ここで先に確かめ、失敗ならエラー提示して保存・キャッシュを回避する。
+        if let Err(e) =
+            connections.probe_auth(&result.host, result.port, &result.user, &result.credential)
+        {
+            show_error(&e);
+            return None;
+        }
+
+        // 資格情報を永続化し FS を生成・キャッシュする（実接続は初回列挙時に遅延実行）。
+        if let Err(e) = connections.register(
+            &result.host,
+            result.port,
+            &result.user,
+            result.credential,
+            result.save_credentials,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        Some(ConnectOutcome {
+            profile: crate::infrastructure::sftp_filesystem::endpoint_profile(
+                &result.host,
+                result.port,
+                &result.user,
+            ),
+            vpath: VirtualPath::Sftp {
+                host: result.host,
+                port: result.port,
+                user: result.user,
+                path: "/".to_string(),
+            },
+        })
+    }
+
+    /// FTP / FTPS: 接続ダイアログ →（FTPS なら証明書 TOFU）→ 資格情報の事前検証
+    /// → 永続化＋FS 生成。
+    pub fn connect_ftp(
+        parent: HWND,
+        h_font: HFONT,
+        connections: &FtpConnections,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_user: Option<&str>,
+        initial_secure: Option<bool>,
+    ) -> Option<ConnectOutcome> {
+        let result = FtpConnectDialog::show(
+            parent,
+            h_font,
+            initial_host,
+            initial_port,
+            initial_user,
+            initial_secure,
+        )?;
+
+        let show_error = |e: &AppError| {
+            DialogHelper::show_error_message(
+                parent,
+                &crate::fl!("ftp-connect-error-title"),
+                &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
+            );
+        };
+
+        // FTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
+        if result.secure {
+            match connections.probe_cert(&result.host, result.port) {
+                Ok(captured) => {
+                    let accept = match &captured.status {
+                        CertStatus::Match => true,
+                        CertStatus::New => DialogHelper::confirm_yes_no(
+                            parent,
+                            &crate::fl!("ftp-tofu-title"),
+                            &crate::fl!(
+                                "ftp-tofu-unknown-cert",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
+                            parent,
+                            &crate::fl!("ftp-tofu-title"),
+                            &crate::fl!(
+                                "ftp-tofu-mismatch",
+                                host = result.host.clone(),
+                                stored = stored.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                    };
+                    if !accept {
+                        return None;
+                    }
+                    if !matches!(captured.status, CertStatus::Match)
+                        && let Err(e) =
+                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
+                    {
+                        log::error!("Failed to record FTPS certificate: {}", e);
+                    }
+                }
+                Err(e) => {
+                    show_error(&e);
+                    return None;
+                }
+            }
+        }
+
+        // 資格情報を事前検証する（SFTP と同じ判断。誤資格情報の保存・キャッシュを避ける）。
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+            &result.credential,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        if let Err(e) = connections.register(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+            result.credential,
+            result.save_credentials,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        Some(ConnectOutcome {
+            profile: crate::infrastructure::ftp_filesystem::endpoint_profile(
+                &result.host,
+                result.port,
+                &result.user,
+                result.secure,
+            ),
+            vpath: VirtualPath::Ftp {
+                host: result.host,
+                port: result.port,
+                user: result.user,
+                path: "/".to_string(),
+                secure: result.secure,
+            },
+        })
+    }
+
+    /// WebDAV: 接続ダイアログ →（HTTPS なら証明書 TOFU）→ 資格情報と開始パスの事前検証
+    /// → 永続化＋FS 生成。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_webdav(
+        parent: HWND,
+        h_font: HFONT,
+        connections: &WebDavConnections,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_path: Option<&str>,
+        initial_user: Option<&str>,
+        initial_secure: Option<bool>,
+    ) -> Option<ConnectOutcome> {
+        let result = WebDavConnectDialog::show(
+            parent,
+            h_font,
+            initial_host,
+            initial_port,
+            initial_path,
+            initial_user,
+            initial_secure,
+        )?;
+
+        let show_error = |e: &AppError| {
+            DialogHelper::show_error_message(
+                parent,
+                &crate::fl!("webdav-connect-error-title"),
+                &crate::fl!("webdav-connect-error-failed", message = e.to_string()),
+            );
+        };
+
+        // HTTPS のみ証明書 TOFU: 認証前に証明書を取得し、未知／不一致なら受理を確認する。
+        if result.secure {
+            match connections.probe_cert(&result.host, result.port) {
+                Ok(captured) => {
+                    let accept = match &captured.status {
+                        CertStatus::Match => true,
+                        CertStatus::New => DialogHelper::confirm_yes_no(
+                            parent,
+                            &crate::fl!("webdav-tofu-title"),
+                            &crate::fl!(
+                                "webdav-tofu-unknown-cert",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
+                            parent,
+                            &crate::fl!("webdav-tofu-title"),
+                            &crate::fl!(
+                                "webdav-tofu-mismatch",
+                                host = result.host.clone(),
+                                stored = stored.clone(),
+                                fingerprint = captured.fingerprint.clone()
+                            ),
+                        ),
+                    };
+                    if !accept {
+                        return None;
+                    }
+                    if !matches!(captured.status, CertStatus::Match)
+                        && let Err(e) =
+                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
+                    {
+                        log::error!("Failed to record WebDAV certificate: {}", e);
+                    }
+                }
+                Err(e) => {
+                    show_error(&e);
+                    return None;
+                }
+            }
+        }
+
+        // 資格情報と開始パスを事前検証する（実際に PROPFIND まで通す）。
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            result.secure,
+            &result.path,
+            result.credential.as_ref(),
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        if let Err(e) = connections.register(
+            &result.host,
+            result.port,
+            &result.user,
+            result.secure,
+            result.credential,
+            result.save_credentials,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        Some(ConnectOutcome {
+            profile: crate::infrastructure::webdav_filesystem::endpoint_profile(
+                &result.host,
+                result.port,
+                &result.user,
+                result.secure,
+            ),
+            vpath: VirtualPath::WebDav {
+                host: result.host,
+                port: result.port,
+                user: result.user,
+                path: result.path,
+                secure: result.secure,
+            },
+        })
+    }
+
+    /// S3 / S3 互換: 接続ダイアログ → 資格情報の事前検証 → 永続化＋FS 生成。
+    ///
+    /// WebDAV との違いは 2 点:
+    ///
+    /// - **証明書 TOFU が無い。** 対象が公的 CA の証明書を持つサービス（AWS / Wasabi / R2）
+    ///   なので通常の検証に委ね、自己署名の開発サーバーは平文 `s3http://` を使う。
+    /// - **アクセスキー ID を [`VirtualPath`] に載せる。** 同じエンドポイントを複数アカウントで
+    ///   使い分けられるようにするため（接続の identity の一部）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_s3(
+        parent: HWND,
+        h_font: HFONT,
+        connections: &S3Connections,
+        initial_host: Option<&str>,
+        initial_port: Option<u16>,
+        initial_path: Option<&str>,
+        initial_access_key_id: Option<&str>,
+        initial_secure: Option<bool>,
+    ) -> Option<ConnectOutcome> {
+        let result = S3ConnectDialog::show(
+            parent,
+            h_font,
+            initial_host,
+            initial_port,
+            initial_path,
+            initial_access_key_id,
+            initial_secure,
+        )?;
+
+        let show_error = |e: &AppError| {
+            DialogHelper::show_error_message(
+                parent,
+                &crate::fl!("s3-connect-error-title"),
+                &crate::fl!("s3-connect-error-failed", message = e.to_string()),
+            );
+        };
+
+        // 開始パスにバケットが含まれるならそれを渡す。**`ListBuckets` に固定すると
+        // `s3:ListAllMyBuckets` を持たない最小権限キー（特定バケットだけに権限を与えた
+        // 通常の構成）が登録すらできない** — あれは別のアクションだから。
+        let probe_bucket = probe_bucket_from_path(&result.path);
+        if let Err(e) = connections.probe_auth(
+            &result.host,
+            result.port,
+            result.secure,
+            probe_bucket.as_deref(),
+            &result.credential,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        if let Err(e) = connections.register(
+            &result.host,
+            result.port,
+            result.secure,
+            result.credential,
+            result.save_credentials,
+        ) {
+            show_error(&e);
+            return None;
+        }
+
+        Some(ConnectOutcome {
+            profile: crate::infrastructure::s3_filesystem::endpoint_profile(
+                &result.host,
+                result.port,
+                &result.access_key_id,
+                result.secure,
+            ),
+            vpath: VirtualPath::S3 {
+                host: result.host,
+                port: result.port,
+                user: result.access_key_id,
+                path: result.path,
+                secure: result.secure,
+            },
+        })
+    }
+}
+
+/// S3 接続ダイアログの開始パス（`/バケット/キー`）から、資格情報の検証に使うバケット名を
+/// 取り出す（#407）。ルート（`/`）を指定した場合は `None`。
+///
+/// バケットが分かるなら `ListBuckets`（別アクション `s3:ListAllMyBuckets` が要る）ではなく
+/// **そのバケットの列挙**で検証する。特定バケットにだけ権限を与えた最小権限キーを
+/// 「資格情報が不正」として弾かないため。
+fn probe_bucket_from_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.split('/').next().unwrap_or(trimmed).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(scheme: &str, host: &str, port: u16, user: Option<&str>) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port: Some(port),
+            path: None,
+            username: user.map(|u| u.to_string()),
+            domain: None,
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    #[test]
+    fn test_kind_from_scheme_covers_every_connection_scheme() {
+        // 1 つの接続ダイアログが 2 スキームを受け持つ組は同じ種別へ落ちる。
+        assert_eq!(
+            ConnectionKind::from_scheme("sftp"),
+            Some(ConnectionKind::Sftp)
+        );
+        assert_eq!(
+            ConnectionKind::from_scheme("ftp"),
+            Some(ConnectionKind::Ftp)
+        );
+        assert_eq!(
+            ConnectionKind::from_scheme("ftps"),
+            Some(ConnectionKind::Ftp)
+        );
+        assert_eq!(
+            ConnectionKind::from_scheme("webdav"),
+            Some(ConnectionKind::WebDav)
+        );
+        assert_eq!(
+            ConnectionKind::from_scheme("davs"),
+            Some(ConnectionKind::WebDav)
+        );
+        assert_eq!(ConnectionKind::from_scheme("s3"), Some(ConnectionKind::S3));
+        assert_eq!(
+            ConnectionKind::from_scheme("s3http"),
+            Some(ConnectionKind::S3)
+        );
+        // 大小は問わない。
+        assert_eq!(
+            ConnectionKind::from_scheme("SFTP"),
+            Some(ConnectionKind::Sftp)
+        );
+        // 接続管理ダイアログの対象外（SMB は専用ダイアログ、クラウドは登録フォルダー）。
+        assert_eq!(ConnectionKind::from_scheme("smb"), None);
+        assert_eq!(ConnectionKind::from_scheme("file"), None);
+    }
+
+    #[test]
+    fn test_prefill_secure_follows_the_scheme() {
+        // TLS の有無はスキームで決まる。取り違えると編集で平文へ落ちる（FTPS → FTP）。
+        assert_eq!(
+            Prefill::from_profile(&profile("ftps", "h", 990, None)).secure,
+            Some(true)
+        );
+        assert_eq!(
+            Prefill::from_profile(&profile("ftp", "h", 21, None)).secure,
+            Some(false)
+        );
+        assert_eq!(
+            Prefill::from_profile(&profile("davs", "h", 443, None)).secure,
+            Some(true)
+        );
+        assert_eq!(
+            Prefill::from_profile(&profile("webdav", "h", 80, None)).secure,
+            Some(false)
+        );
+        // S3 は**短いほうが HTTPS**（FTP / WebDAV とは逆）。
+        assert_eq!(
+            Prefill::from_profile(&profile("s3", "h", 443, None)).secure,
+            Some(true)
+        );
+        assert_eq!(
+            Prefill::from_profile(&profile("s3http", "h", 80, None)).secure,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn test_prefill_carries_host_port_and_user() {
+        let p = profile("sftp", "host.example", 2222, Some("alice"));
+        let prefill = Prefill::from_profile(&p);
+        assert_eq!(prefill.host, Some("host.example"));
+        assert_eq!(prefill.port, Some(2222));
+        assert_eq!(prefill.user, Some("alice"));
+    }
+
+    #[test]
+    fn test_prefill_none_leaves_every_field_empty() {
+        // 新規接続では各ダイアログの既定値（既定ポート等）が効くよう、すべて None を渡す。
+        let prefill = Prefill::none();
+        assert!(prefill.host.is_none());
+        assert!(prefill.port.is_none());
+        assert!(prefill.user.is_none());
+        assert!(prefill.secure.is_none());
+    }
+
+    #[test]
+    fn root_has_no_bucket_to_probe() {
+        // ルートから始める接続はバケット一覧の権限が要るので `ListBuckets` で検証する。
+        assert_eq!(probe_bucket_from_path("/"), None);
+        assert_eq!(probe_bucket_from_path(""), None);
+    }
+
+    #[test]
+    fn first_segment_is_the_bucket() {
+        assert_eq!(
+            probe_bucket_from_path("/my-bucket"),
+            Some("my-bucket".to_string())
+        );
+        assert_eq!(
+            probe_bucket_from_path("/my-bucket/photos/2026"),
+            Some("my-bucket".to_string()),
+            "キーがあってもバケットは先頭 1 セグメントだけ"
+        );
+    }
+}

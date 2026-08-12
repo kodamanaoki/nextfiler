@@ -3,6 +3,7 @@ pub mod cloud_web_url;
 pub mod config;
 pub mod connection_profile;
 pub mod connection_provider;
+pub mod connection_registry;
 pub mod credential;
 pub mod drop_target;
 pub mod error;

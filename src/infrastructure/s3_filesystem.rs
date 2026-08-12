@@ -68,6 +68,6 @@ mod transfer;
 mod live_server_test;
 
 pub use client::{S3_DEFAULT_PORT_HTTP, S3_DEFAULT_PORT_HTTPS, S3Client, S3Endpoint};
-pub use connections::{S3Connections, default_port};
+pub use connections::{S3Connections, default_port, endpoint_profile};
 pub use filesystem::S3FileSystem;
 pub use repository::S3ConnectionRepository;

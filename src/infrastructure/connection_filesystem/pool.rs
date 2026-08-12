@@ -177,6 +177,24 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         }
     }
 
+    /// 保持しているアイドルセッションをすべて閉じる（接続管理 UI の「切断」#1329）。
+    ///
+    /// プール自体は生き続け、**次の操作では改めて接続する**。切断は「今張っている接続を手放す」
+    /// 操作であり、以後の利用を禁じるものではない（恒久的に切るのは保存済み接続の削除）。
+    ///
+    /// 貸出中（`with_session_*` の実行中・[`SessionLease`] 保持中）のセッションは対象外で、
+    /// 返却されたときに `max_idle` の範囲でプールへ戻る。転送の途中で接続を引き剥がして
+    /// I/O を壊さないため、意図的にアイドル分だけを閉じる。
+    pub fn close_idle(&self) {
+        // ロックを握ったまま drop すると、セッションの後始末（ソケットクローズ）の間ずっと
+        // 他スレッドの checkout を止めることになる。取り出してからロック外で drop する。
+        let sessions = match self.shared.idle.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        drop(sessions);
+    }
+
     /// 転送（read/write）用に、1 本のセッションを [`SessionLease`] として貸し出す。
     ///
     /// リースを保持するリーダー／ライターが drop されると、**健全なら**セッションはプールへ返却
@@ -319,6 +337,64 @@ mod tests {
             connects.load(Ordering::SeqCst),
             1,
             "リースが返したので再利用"
+        );
+    }
+
+    #[test]
+    fn test_close_idle_closes_sessions_and_next_op_reconnects() {
+        // #1329: 「切断」はアイドルセッションを閉じる。プールは死なず、次の操作で再接続する。
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // 切断していなければ再利用されるので接続は増えない（対照）。
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "切断前は再利用");
+
+        pool.close_idle();
+
+        // アイドルが空になったので次の操作は新規接続になる。
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "切断後は再接続してから続行する"
+        );
+    }
+
+    #[test]
+    fn test_close_idle_on_never_connected_pool_is_noop() {
+        // 未接続のプールへ切断を呼んでも何も起きない（接続もしない）。
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.close_idle();
+        assert_eq!(connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_close_idle_does_not_steal_a_leased_session() {
+        // 貸出中のセッションは切断の対象外。リースが drop されたらプールへ戻り、再利用される。
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _lease = pool.acquire_lease().unwrap(); // 1 本目を貸し出す（idle は空）
+            assert_eq!(connects.load(Ordering::SeqCst), 1);
+            pool.close_idle(); // 貸出中の 1 本には触れない
+        } // drop で健全返却 → idle へ戻る
+
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "貸出中のセッションは閉じられず再利用される"
         );
     }
 

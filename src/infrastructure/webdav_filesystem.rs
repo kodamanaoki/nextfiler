@@ -51,6 +51,6 @@ mod live_server_test;
 mod test_support;
 
 pub use client::{WEBDAV_DEFAULT_PORT_HTTP, WEBDAV_DEFAULT_PORT_HTTPS, WebDavClient};
-pub use connections::WebDavConnections;
+pub use connections::{WebDavConnections, endpoint_profile};
 pub use filesystem::WebDavFileSystem;
 pub use repository::WebDavConnectionRepository;

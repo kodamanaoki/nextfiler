@@ -20,6 +20,7 @@
 //! エンドポイントは本 Issue のスコープ外。
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
@@ -47,7 +48,11 @@ pub fn default_port(secure: bool) -> u16 {
 /// 再接続用、`path` は [`ConnectionProfile::credential_key`] が
 /// `scheme/host/port/path` からしかキーを作らないため——ここに入れないと、同じ
 /// エンドポイントの別アカウントが**同じ DPAPI ファイルを奪い合う**。
-pub(crate) fn endpoint_profile(
+///
+/// S3 の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
+/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
+/// プロファイルを使う。
+pub fn endpoint_profile(
     host: &str,
     port: u16,
     access_key_id: &str,
@@ -223,7 +228,7 @@ impl S3Connections {
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -297,6 +302,39 @@ impl S3Connections {
             .unwrap()
             .insert(profile.credential_key(), fs.clone());
         Ok(fs)
+    }
+}
+
+impl ConnectionRegistry for S3Connections {
+    fn list(&self) -> Vec<ConnectionProfile> {
+        S3Connections::list(self)
+    }
+
+    fn is_mounted(&self, profile: &ConnectionProfile) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .contains_key(&profile.credential_key())
+    }
+
+    /// S3 は HTTP のため接続プールを持たない。キャッシュから外して [`S3Client`] を手放すと、
+    /// reqwest が保持していたコネクションも閉じられる（ペイン／タブが `Arc` を掴んでいる間は
+    /// そちらが生き続ける）。
+    fn disconnect(&self, profile: &ConnectionProfile) {
+        self.cache
+            .write()
+            .unwrap()
+            .remove(&profile.credential_key());
+    }
+
+    /// S3 は証明書 TOFU を持たない（公的 CA の検証に委ねる）ため、消すのはプロファイルと
+    /// 資格情報の 2 点。
+    fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        ConnectionRegistry::disconnect(self, profile);
+        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルを残さない）。
+        let profile_result = self.repository.delete_profile(profile);
+        let credential_result = self.repository.delete_credential(profile);
+        profile_result.and(credential_result)
     }
 }
 

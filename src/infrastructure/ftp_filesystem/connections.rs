@@ -12,6 +12,7 @@
 //! ユーザー名は含めない）。1 サーバー・1 スキームにつき 1 組のプロファイル／資格情報を保持する。
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
@@ -35,7 +36,11 @@ fn scheme_str(secure: bool) -> &'static str {
 
 /// (secure, host, port, user) から FTP のエンドポイントプロファイルを組み立てる。
 /// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
-fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
+///
+/// FTP / FTPS の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
+/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
+/// プロファイルを使う。
+pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
     ConnectionProfile {
         scheme: scheme_str(secure).to_string(),
         host: host.to_string(),
@@ -55,7 +60,10 @@ pub struct FtpConnections {
     /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
     repository: FtpConnectionRepository,
     /// エンドポイント（`credential_key`、scheme を含む）→ 生成済み [`FileSystem`] のキャッシュ。
-    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    ///
+    /// 値を `Arc<dyn FileSystem>` ではなく具象型で持つのは、切断（#1329）でプールの
+    /// [`ConnectionFileSystem::disconnect`] を呼ぶため。型消去は取り出すときに行う。
+    cache: RwLock<HashMap<String, Arc<ConnectionFileSystem<FtpProvider>>>>,
 }
 
 impl Default for FtpConnections {
@@ -103,8 +111,12 @@ impl FtpConnections {
         FtpProvider::new(self.trusted_certs.clone(), CONNECT_TIMEOUT, OP_TIMEOUT)
     }
 
-    /// プロファイルと資格情報から遅延接続の [`FileSystem`] を構築する（この時点では繋がない）。
-    fn build_fs(&self, profile: &ConnectionProfile, credential: Credential) -> Arc<dyn FileSystem> {
+    /// プロファイルと資格情報から遅延接続の FS を構築する（この時点では繋がない）。
+    fn build_fs(
+        &self,
+        profile: &ConnectionProfile,
+        credential: Credential,
+    ) -> Arc<ConnectionFileSystem<FtpProvider>> {
         let pool = ConnectionPool::new(self.new_provider(), profile.clone(), Some(credential));
         Arc::new(ConnectionFileSystem::new(pool))
     }
@@ -164,7 +176,7 @@ impl FtpConnections {
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（将来の接続一覧 UI 用）。
+    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -209,6 +221,54 @@ impl FtpConnections {
     }
 }
 
+impl ConnectionRegistry for FtpConnections {
+    fn list(&self) -> Vec<ConnectionProfile> {
+        FtpConnections::list(self)
+    }
+
+    fn is_mounted(&self, profile: &ConnectionProfile) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .contains_key(&profile.credential_key())
+    }
+
+    fn disconnect(&self, profile: &ConnectionProfile) {
+        let removed = self
+            .cache
+            .write()
+            .unwrap()
+            .remove(&profile.credential_key());
+        if let Some(fs) = removed {
+            // ペイン／タブが `Arc` を掴んだままでも、プールのアイドルセッションは閉じられる。
+            fs.disconnect();
+        }
+    }
+
+    fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        ConnectionRegistry::disconnect(self, profile);
+        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルや TOFU 記録を残さない）。
+        let mut first_error = None;
+        let mut record = |result: Result<(), AppError>| {
+            if let Err(e) = result
+                && first_error.is_none()
+            {
+                first_error = Some(e);
+            }
+        };
+        record(self.repository.delete_profile(profile));
+        record(self.repository.delete_credential(profile));
+        if let Some(port) = profile.port {
+            // 証明書 TOFU は `ftp` / `ftps` で 1 つのストアを共有する（キーは host:port）。
+            record(self.trusted_certs.remove(&profile.host, port));
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +301,72 @@ mod tests {
         assert_eq!(plain, "ftp_host_p21");
         assert_eq!(secure, "ftps_host_p21");
         assert_ne!(plain, secure, "ftp と ftps は別キー");
+    }
+
+    /// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+    const TEST_HOST: &str = "ftp-registry-test.invalid";
+
+    fn test_credential() -> Credential {
+        Credential::UsernamePassword {
+            username: "u".to_string(),
+            domain: None,
+            password: "p".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_registry_disconnect_keeps_the_saved_connection() {
+        // #1329: 切断は保存済み接続を消さない。
+        let (_d, h) = temp_holder();
+        let profile = endpoint_profile(TEST_HOST, 21, "u", false);
+
+        h.register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        assert!(ConnectionRegistry::is_mounted(&h, &profile));
+
+        ConnectionRegistry::disconnect(&h, &profile);
+        assert!(!ConnectionRegistry::is_mounted(&h, &profile));
+        assert_eq!(ConnectionRegistry::list(&h).len(), 1);
+    }
+
+    #[test]
+    fn test_registry_forget_removes_profile_and_cert() {
+        let (_d, h) = temp_holder();
+        let profile = endpoint_profile(TEST_HOST, 990, "u", true);
+
+        h.register(TEST_HOST, 990, "u", true, test_credential(), false)
+            .unwrap();
+        h.trust_cert(TEST_HOST, 990, "SHA256:ABC").unwrap();
+
+        ConnectionRegistry::forget(&h, &profile).unwrap();
+
+        assert!(!ConnectionRegistry::is_mounted(&h, &profile));
+        assert!(ConnectionRegistry::list(&h).is_empty());
+        assert!(
+            h.trusted_certs().get(TEST_HOST, 990).is_none(),
+            "サーバー証明書の信頼記録も消える"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_does_not_touch_the_other_scheme() {
+        // ftp:// と ftps:// は別エンドポイント。片方を消してももう片方は残る。
+        let (_d, h) = temp_holder();
+        h.register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        h.register(TEST_HOST, 990, "u", true, test_credential(), false)
+            .unwrap();
+        assert_eq!(ConnectionRegistry::list(&h).len(), 2);
+
+        ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 21, "u", false)).unwrap();
+
+        let rest = ConnectionRegistry::list(&h);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].scheme, "ftps", "残るのは ftps 側: {rest:?}");
+        assert!(ConnectionRegistry::is_mounted(
+            &h,
+            &endpoint_profile(TEST_HOST, 990, "u", true)
+        ));
     }
 
     #[test]

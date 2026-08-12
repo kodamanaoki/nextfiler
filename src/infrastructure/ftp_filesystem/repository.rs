@@ -60,6 +60,18 @@ impl FtpConnectionRepository {
         self.save_all(&profiles)
     }
 
+    /// 同一接続先のプロファイルを一覧から取り除いて保存する（接続管理 UI の削除、#1329）。
+    /// 該当が無ければ書き込まない（冪等）。
+    pub fn delete_profile(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        let mut profiles = self.load_all();
+        let before = profiles.len();
+        profiles.retain(|p| !p.same_endpoint(profile));
+        if profiles.len() == before {
+            return Ok(());
+        }
+        self.save_all(&profiles)
+    }
+
     /// 資格情報を DPAPI で暗号化して保存する。
     pub fn save_credential(
         &self,

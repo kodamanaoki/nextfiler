@@ -13,6 +13,7 @@
 //! 資格情報を保持する。
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
@@ -48,7 +49,11 @@ pub fn default_port(secure: bool) -> u16 {
 
 /// (secure, host, port, user) から WebDAV のエンドポイントプロファイルを組み立てる。
 /// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
-fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
+///
+/// WebDAV の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
+/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
+/// プロファイルを使う。
+pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
     ConnectionProfile {
         scheme: scheme_str(secure).to_string(),
         host: host.to_string(),
@@ -225,7 +230,7 @@ impl WebDavConnections {
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（将来の接続一覧 UI 用）。
+    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -279,6 +284,52 @@ impl WebDavConnections {
         let fs = self.build_fs(&profile, credential.as_ref())?;
         self.cache.write().unwrap().insert(key, fs.clone());
         Ok(fs)
+    }
+}
+
+impl ConnectionRegistry for WebDavConnections {
+    fn list(&self) -> Vec<ConnectionProfile> {
+        WebDavConnections::list(self)
+    }
+
+    fn is_mounted(&self, profile: &ConnectionProfile) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .contains_key(&profile.credential_key())
+    }
+
+    /// WebDAV は HTTP のため接続プールを持たない。キャッシュから外して
+    /// [`WebDavClient`] を手放すと、reqwest が保持していたコネクションも閉じられる
+    /// （ペイン／タブが `Arc` を掴んでいる間はそちらが生き続ける）。
+    fn disconnect(&self, profile: &ConnectionProfile) {
+        self.cache
+            .write()
+            .unwrap()
+            .remove(&profile.credential_key());
+    }
+
+    fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        ConnectionRegistry::disconnect(self, profile);
+        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルや TOFU 記録を残さない）。
+        let mut first_error = None;
+        let mut record = |result: Result<(), AppError>| {
+            if let Err(e) = result
+                && first_error.is_none()
+            {
+                first_error = Some(e);
+            }
+        };
+        record(self.repository.delete_profile(profile));
+        record(self.repository.delete_credential(profile));
+        if let Some(port) = profile.port {
+            // 証明書 TOFU は `webdav` / `davs` で 1 つのストアを共有する（キーは host:port）。
+            record(self.trusted_certs.remove(&profile.host, port));
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -372,6 +423,65 @@ mod tests {
         assert_eq!(profiles[0].host, "nas.local");
         assert_eq!(profiles[0].port, Some(5006));
         assert_eq!(profiles[0].scheme, "davs");
+    }
+
+    #[test]
+    fn test_registry_disconnect_keeps_the_saved_connection() {
+        // #1329: 切断はキャッシュから外すだけ。保存済み接続は残り、次の解決で作り直される。
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let profile = endpoint_profile("cloud.example.com", 443, "alice", true);
+        conns
+            .register(
+                "cloud.example.com",
+                443,
+                "alice",
+                true,
+                Some(credential()),
+                false,
+            )
+            .unwrap();
+        assert!(ConnectionRegistry::is_mounted(&conns, &profile));
+
+        ConnectionRegistry::disconnect(&conns, &profile);
+        assert!(!ConnectionRegistry::is_mounted(&conns, &profile));
+        assert_eq!(
+            ConnectionRegistry::list(&conns).len(),
+            1,
+            "切断で保存済み接続が消えてはいけない"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_removes_profile_and_cert() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let profile = endpoint_profile("webdav-registry-test.invalid", 443, "alice", true);
+        conns
+            .register(
+                "webdav-registry-test.invalid",
+                443,
+                "alice",
+                true,
+                Some(credential()),
+                false,
+            )
+            .unwrap();
+        conns
+            .trust_cert("webdav-registry-test.invalid", 443, "SHA256:ABC")
+            .unwrap();
+
+        ConnectionRegistry::forget(&conns, &profile).unwrap();
+
+        assert!(!ConnectionRegistry::is_mounted(&conns, &profile));
+        assert!(ConnectionRegistry::list(&conns).is_empty());
+        assert!(
+            conns
+                .trusted_certs()
+                .get("webdav-registry-test.invalid", 443)
+                .is_none(),
+            "サーバー証明書の信頼記録も消える"
+        );
     }
 
     #[test]
