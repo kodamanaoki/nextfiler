@@ -81,6 +81,9 @@ menu-copy-name = 名前のコピー(&N)
 menu-copy-parent-path = フォルダーパスのコピー(&F)
 menu-clipboard-paste = クリップボードから貼り付け(&V)
 menu-edit-restore = 元に戻す(&U)
+menu-edit-restore-all = すべて元に戻す(&L)
+menu-edit-empty-recycle-bin = ごみ箱を空にする(&S)
+menu-go-recycle-bin = ごみ箱を開く(&T)
 menu-edit-undo = 取り消し(&Z)
 menu-edit-redo = やり直し(&Y)
 menu-edit-select-all = すべて選択(&A)
@@ -167,6 +170,9 @@ cmd-edit-rename = 名前の変更
 cmd-batch-rename = 一括リネーム
 cmd-create-shortcut = ショートカットの作成
 cmd-edit-restore = 復元
+cmd-edit-restore-all = すべて復元
+cmd-edit-empty-recycle-bin = ごみ箱を空にする
+cmd-go-recycle-bin = ごみ箱を開く
 cmd-edit-undo = 元に戻す
 cmd-edit-redo = やり直し
 cmd-dir-new = 新しいフォルダー
@@ -526,6 +532,7 @@ error-overwrite-unsupported = 保存先が上書きに対応していないた�
 # 列挙に対応しないシェル名前空間の項目（#1572）。トーストは末尾省略なので、省略で消えてよい
 # 項目名を後ろに置く（理由が先に読めるようにする）。
 error-shell-enum-unsupported = 内容を表示できません: {$name}
+error-restore-failed = ごみ箱から戻せなかった項目があります（{$count} 件）。元の場所が失われている可能性があります。
 error-external-open = 外部アプリで開けませんでした（{$scheme}）。対応するアプリがインストールされているか確認してください。
 error-external-open-unavailable = このファイルを開くための URL を取得できませんでした。
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}

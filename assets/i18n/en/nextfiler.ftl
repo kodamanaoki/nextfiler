@@ -81,6 +81,9 @@ menu-copy-name = Copy Name(&N)
 menu-copy-parent-path = Copy Folder Path(&F)
 menu-clipboard-paste = Paste from Clipboard(&V)
 menu-edit-restore = Restore(&U)
+menu-edit-restore-all = Restore All(&L)
+menu-edit-empty-recycle-bin = Empty Recycle Bin(&S)
+menu-go-recycle-bin = Open Recycle Bin(&T)
 menu-edit-undo = Undo(&Z)
 menu-edit-redo = Redo(&Y)
 menu-edit-select-all = Select All(&A)
@@ -168,6 +171,9 @@ cmd-edit-rename = Rename
 cmd-batch-rename = Batch Rename
 cmd-create-shortcut = Create Shortcut
 cmd-edit-restore = Restore
+cmd-edit-restore-all = Restore All
+cmd-edit-empty-recycle-bin = Empty Recycle Bin
+cmd-go-recycle-bin = Open Recycle Bin
 cmd-edit-undo = Undo
 cmd-edit-redo = Redo
 cmd-dir-new = New Folder
@@ -528,6 +534,7 @@ error-overwrite-unsupported = Cannot overwrite { $name } because the destination
 # A shell namespace item that does not support enumeration (#1572). Toasts end-ellipsize, so the
 # item name goes last — the reason must stay readable when the text is truncated.
 error-shell-enum-unsupported = Cannot display the contents of: {$name}
+error-restore-failed = Some items could not be restored from the Recycle Bin ({$count}). Their original locations may no longer exist.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-external-open-unavailable = Could not determine a URL to open this file with.
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}

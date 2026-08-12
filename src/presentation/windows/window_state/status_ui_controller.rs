@@ -515,6 +515,9 @@ impl StatusUiController {
             // 検索結果ロケーション（#482）は書き込み可否が base FS 由来で `writable == true` に
             // なるが、実体のある宛先を持たない。`handle_clipboard_paste` の拒否条件と揃える。
             has_real_dest: !pane.get_current_path().is_search(),
+            // 復元・全復元（#1326）はごみ箱を開いているときだけ意味を持つ。パスの形だけを
+            // 見る判定なので、選択が動くたびに通るここへ入れても FS には触らない。
+            in_recycle_bin: pane.get_current_path().is_recycle_bin(),
             // ショートカット作成（#882）の生成先になれるのはローカルの実体フォルダーだけ。
             // 判定は実行時・コンテキストメニューと同じ 1 か所（`local_physical_dest_ok`）へ委ねる。
             local_dest: FileOperationController::local_physical_dest_ok(
@@ -680,6 +683,31 @@ mod tests {
         assert_eq!(
             menu.has_parent, hot.has_parent,
             "実行可否の判定材料は両者で同じ（menu 側は command_context を土台にする）"
+        );
+    }
+
+    /// ごみ箱を開いているかが文脈へ載ること（#1326）。復元系コマンドの有効条件はこの 1 つに
+    /// 乗るので、埋め忘れると「ごみ箱の中でも復元がグレー」になる（直す前と別の意味で
+    /// 到達不能になる）。ホットパスの `command_context` とメニュー用の両方で見る。
+    #[test]
+    fn command_context_reports_whether_the_recycle_bin_is_open() {
+        let mut state = create_test_state();
+        assert!(
+            !StatusUiController::command_context(&state).in_recycle_bin,
+            "ローカルフォルダーを開いている状態でごみ箱と判定されている"
+        );
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+            ));
+
+        assert!(StatusUiController::command_context(&state).in_recycle_bin);
+        assert!(
+            StatusUiController::menu_command_context(&state).in_recycle_bin,
+            "メニュー用の文脈もごみ箱を運ぶ（`command_context` を土台にする）"
         );
     }
 

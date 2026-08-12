@@ -182,6 +182,15 @@ pub struct CommandContext {
     /// （`.lnk`）はシェルのローカルパスを指す仕組みなので、クラウド／アーカイブ／疑似 FS を
     /// 開いているときは生成先にできない。`writable` では弾けない（クラウドは書き込み可）。
     pub local_dest: bool,
+    /// アクティブペインのカレントが**ごみ箱**（シェル名前空間）またはその配下（#1326）。
+    ///
+    /// 復元・全復元はごみ箱の中でしか意味を持たない。以前は `always` で有効だったため
+    /// パレットに常時載り、通常フォルダーで実行すると（対象があれば）ごみ箱の照合に失敗した
+    /// 旨のモーダル、対象が無ければ無反応、という到達不能な状態だった。
+    ///
+    /// 判定はカレントパスの形だけを見る（`VirtualPath::is_recycle_bin`）ので、選択が動くたびに
+    /// 通るホットパス（#1266）へ入れても FS へは触らない。
+    pub in_recycle_bin: bool,
     /// アクティブタブのナビゲーション履歴に戻り先がある（#900）。
     pub can_go_back: bool,
     /// アクティブタブのナビゲーション履歴に進み先がある（#900）。
@@ -309,6 +318,23 @@ fn needs_local_folder(ctx: &CommandContext) -> bool {
 /// で、こちらは汎用の読み書きしか使わないぶん自前で見る必要がある）。
 fn needs_real_dest_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.has_real_dest
+}
+/// ごみ箱を開いていて、かつ操作対象があるときだけ有効（復元, #1326）。
+///
+/// 復元の実体はシェルの `undelete` verb で、**ごみ箱名前空間の項目にしか存在しない**
+/// （素のファイル項目では `E_INVALIDARG`）。通常フォルダーで実行できる余地が無いので、
+/// 「迷ったら有効にする」の例外として文脈で外す。外した結果はパレットの候補から消えること
+/// （#876）で、押しても何も起きないコマンドが一覧に残らなくなる。
+fn needs_recycle_bin_target(ctx: &CommandContext) -> bool {
+    ctx.in_recycle_bin && ctx.has_target
+}
+/// ごみ箱を開いているときだけ有効（すべて復元, #1326）。
+///
+/// 対象は一覧の選択ではなくごみ箱の全項目なので `has_target` は見ない（何も選択していなくても
+/// 実行できる）。空のごみ箱で実行しても実害は無い（`has_items` を見ないのは、シェル名前空間の
+/// 列挙が非同期で入る途中に押せなくなるのを避けるため）。
+fn needs_recycle_bin(ctx: &CommandContext) -> bool {
+    ctx.in_recycle_bin
 }
 /// 履歴に戻り先があるときだけ有効（戻る, #900）。履歴が空でも `prepare_go_back` は再列挙へ
 /// フォールバックするので実害は無いが、押しても何も起きないボタンは出さない。
@@ -921,17 +947,68 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // ===== ごみ箱（#1326）=====
     Command {
         id: menu::IDM_EDIT_RESTORE,
         name: "restore",
         name_key: "cmd-edit-restore",
-        menu_key: None,
+        menu_key: Some("menu-edit-restore"),
         glyph: None,
         accel_key: None,
         aliases: &["undelete"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
+        enabled: needs_recycle_bin_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_RESTORE_ALL,
+        name: "restore-all",
+        name_key: "cmd-edit-restore-all",
+        menu_key: Some("menu-edit-restore-all"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["undelete-all"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_recycle_bin,
+        checked: None,
+    },
+    // ごみ箱を空にするのはごみ箱を開いていなくても意味があるので `always`（Explorer の
+    // 「ごみ箱を空にする」がデスクトップからも実行できるのと同じ）。恒久削除だが自前の確認は
+    // 出さない——シェルの `SHEmptyRecycleBin` が件数入りの確認ダイアログを出すため、重ねると
+    // 同じ問いを 2 回することになる。
+    Command {
+        id: menu::IDM_EDIT_EMPTY_RECYCLE_BIN,
+        name: "empty-recycle-bin",
+        name_key: "cmd-edit-empty-recycle-bin",
+        menu_key: Some("menu-edit-empty-recycle-bin"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["empty-trash", "empty-bin"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: always,
+        checked: None,
+    },
+    // ごみ箱を開く導線（#1326）。ツリーのごみ箱ノードだけが入口だと、ツリーを隠している間は
+    // 復元へ辿り着けない。
+    Command {
+        id: menu::IDM_GO_RECYCLE_BIN,
+        name: "recycle-bin",
+        name_key: "cmd-go-recycle-bin",
+        menu_key: Some("menu-go-recycle-bin"),
+        glyph: None,
+        accel_key: None,
+        // `trash` は削除（`IDM_EDIT_DELETE`）が先に持っている。ごみ箱を「開く」入口が
+        // 「送る」操作と同じ語を分け合うことはできないので取りに行かない（#1528 の語空間）。
+        aliases: &["bin", "recycle"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Navigation,
         enabled: always,
         checked: None,
     },
@@ -2306,6 +2383,8 @@ mod tests {
             clipboard_has_files: true,
             has_real_dest: true,
             local_dest: true,
+            // ごみ箱を開いている状態（#1326）。復元系はここが偽だと無効になる。
+            in_recycle_bin: true,
             can_go_back: true,
             can_go_forward: true,
             tree_visible: true,
@@ -3344,6 +3423,65 @@ mod tests {
             palette("copy", &full())
                 .iter()
                 .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_COPY))
+        );
+    }
+
+    /// #1326 の回帰。ごみ箱を開いていない文脈では復元がパレットに載らない。
+    ///
+    /// 以前は `enabled: always` だったため通常フォルダーでも候補に出て、実行すると
+    /// （対象があれば）「ごみ箱内に復元対象が見つかりませんでした」のモーダル、対象が無ければ
+    /// 無反応、という到達不能なコマンドになっていた。**`full()` 側も併せて見る**——有効条件を
+    /// 単に厳しくしただけで、ごみ箱の中でも出なくなっていては直したことにならない。
+    #[test]
+    fn restore_commands_appear_only_inside_the_recycle_bin() {
+        let outside = CommandContext {
+            in_recycle_bin: false,
+            ..full()
+        };
+        for (query, id) in [
+            ("restore", menu::IDM_EDIT_RESTORE),
+            ("restore-all", menu::IDM_EDIT_RESTORE_ALL),
+        ] {
+            assert!(
+                !palette(query, &outside)
+                    .iter()
+                    .any(|c| builtin_id(c) == Some(id)),
+                "ごみ箱の外で '{}' が候補に出ている",
+                query
+            );
+            assert!(
+                palette(query, &full())
+                    .iter()
+                    .any(|c| builtin_id(c) == Some(id)),
+                "ごみ箱の中で '{}' が候補に出ていない",
+                query
+            );
+        }
+    }
+
+    /// すべて復元は選択に依らない（対象はごみ箱の中身そのもの）。復元は選択が要る。
+    #[test]
+    fn restore_all_ignores_the_selection_but_restore_does_not() {
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        assert!(!enabled(menu::IDM_EDIT_RESTORE, &no_target));
+        assert!(enabled(menu::IDM_EDIT_RESTORE_ALL, &no_target));
+    }
+
+    /// ごみ箱を空にするのは、ごみ箱を開いていなくても実行できる（対象がカレントではなく
+    /// ごみ箱そのものであるため。Explorer と同じ）。
+    #[test]
+    fn empty_recycle_bin_is_reachable_from_anywhere() {
+        assert!(enabled(
+            menu::IDM_EDIT_EMPTY_RECYCLE_BIN,
+            &CommandContext::default()
+        ));
+        assert!(
+            palette("empty-recycle-bin", &CommandContext::default())
+                .iter()
+                .any(|c| builtin_id(c) == Some(menu::IDM_EDIT_EMPTY_RECYCLE_BIN))
         );
     }
 

@@ -172,6 +172,14 @@ impl ShellActionFileSystem for LocalFileSystem {
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
         shell_action::restore_items(paths, window)
     }
+
+    fn restore_all_items(&self, window: Option<isize>) -> Result<(), AppError> {
+        shell_action::restore_all_items(window)
+    }
+
+    fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError> {
+        shell_action::empty_recycle_bin(window)
+    }
 }
 
 impl WritableFileSystem for LocalFileSystem {

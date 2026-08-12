@@ -99,6 +99,13 @@ pub enum CallLog {
     /// 戻り値を捨てる（`let _ =`）ので、記録しないと「シェルのプロパティシートを開いたか」を
     /// テストから区別できない。
     ShowProperties(PathBuf),
+    /// `ShellActionFileSystem::restore_items`（ごみ箱からの復元、#1326）。
+    RestoreItems(Vec<PathBuf>),
+    /// `ShellActionFileSystem::restore_all_items`（ごみ箱の全復元、#1326）。パスを取らない
+    /// 呼び出しなので、記録しないと「呼ばれたか」をテストから区別できない。
+    RestoreAllItems,
+    /// `ShellActionFileSystem::empty_recycle_bin`（ごみ箱を空にする、#1326）。
+    EmptyRecycleBin,
     /// `WebOpenableFileSystem::document_url`（実行経路の分岐検証用、#858）。
     DocumentUrl(PathBuf),
     /// `WebOpenableFileSystem::browser_url`（実行経路の分岐検証用、#858）。
@@ -498,7 +505,21 @@ impl ShellActionFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn restore_items(&self, _paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
+    fn restore_items(&self, paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::RestoreItems(paths.to_vec()));
+        Ok(())
+    }
+
+    fn restore_all_items(&self, _window: Option<isize>) -> Result<(), AppError> {
+        self.calls.lock().unwrap().push(CallLog::RestoreAllItems);
+        Ok(())
+    }
+
+    fn empty_recycle_bin(&self, _window: Option<isize>) -> Result<(), AppError> {
+        self.calls.lock().unwrap().push(CallLog::EmptyRecycleBin);
         Ok(())
     }
 }

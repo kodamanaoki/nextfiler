@@ -118,10 +118,7 @@ pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
             return false;
         }
     }
-    if let VirtualPath::Shell(s) = vpath
-        && s.to_ascii_uppercase()
-            .contains("645FF040-5081-101B-9F08-00AA002F954E")
-    {
+    if vpath.is_recycle_bin() {
         return false;
     }
     true

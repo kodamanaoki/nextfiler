@@ -22,9 +22,9 @@ pub use jobs::{
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
     DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateScanJob, ExtractJob,
     FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
-    MoveJob, PreviewJob, RenameJob, RestoreItemsJob, RoleResolveJob, ShortcutResolveJob,
-    ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob, TreeExpansionJob,
-    TreeExpansionProducer, UpdateTimestampsJob,
+    MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob,
+    ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob,
+    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
@@ -912,6 +912,22 @@ impl JobManager {
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
+    }
+
+    /// ごみ箱の全項目を元のパスへ復元するジョブを投入する（#1326）。
+    ///
+    /// 対象は実行時点のごみ箱の中身なので、投入時に空かどうかは見ない
+    /// （[`request_restore_items`](Self::request_restore_items) の `paths.is_empty()` に
+    /// 相当する早期 return は持たない）。
+    pub fn request_restore_all_items(
+        &self,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> JobId {
+        self.submit(Box::new(RestoreAllItemsJob {
+            fs,
+            hwnd: hwnd.map(|h| h.0),
+        }))
     }
 
     pub fn request_copy_items(

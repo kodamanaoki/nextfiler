@@ -6,16 +6,15 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
     IEnumShellItems, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
-    SHELLEXECUTEINFOW, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
-    ShellExecuteExW, ShellExecuteW,
+    SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOW, SW_SHOWNORMAL,
 };
 use windows::core::{PCSTR, PCWSTR};
 
-/// ごみ箱（Recycle Bin）シェル名前空間のパース名（`CLSID_RecycleBin`）。
-const RECYCLE_BIN_PARSING: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
 
 pub(crate) fn execute(path: &Path, window: Option<isize>) -> Result<(), AppError> {
     shell_execute(path, None, window, SW_SHOWNORMAL)
@@ -46,14 +45,101 @@ pub(crate) fn restore_items(
         .map(|p| p.to_string_lossy().to_lowercase())
         .collect();
 
-    let bin_wide: Vec<u16> = RECYCLE_BIN_PARSING
+    // 列挙は先に全件済ませる（#1326）。以前は「対象が揃った時点で `Next` をやめる」形だったが、
+    // `undelete` は列挙中のごみ箱の中身を書き換えるため、列挙子を進めながら復元していた。
+    // 重い `GetDisplayName` は以下のループ内なので、早期打ち切りは実質そのまま効く。
+    for child in enumerate_recycle_bin()? {
+        if remaining.is_empty() {
+            break;
+        }
+        // 名前空間項目の実体パスを、捕捉済みの $R パスと突き合わせる。ごみ箱項目は
+        // FILESYSPATH と DESKTOPABSOLUTEPARSING のいずれかが実体パスを返すため両方を見る。
+        let fkey = display_name(&child, SIGDN_FILESYSPATH).to_lowercase();
+        let pkey = display_name(&child, SIGDN_DESKTOPABSOLUTEPARSING).to_lowercase();
+        if let Some(pos) = remaining.iter().position(|t| *t == fkey || *t == pkey) {
+            invoke_undelete(&child, hwnd)?;
+            remaining.swap_remove(pos);
+        }
+    }
+
+    if !remaining.is_empty() {
+        return Err(AppError::RestoreFailed(remaining.len()));
+    }
+    Ok(())
+}
+
+/// ごみ箱の全項目を元のパスへ復元する（#1326）。
+///
+/// [`restore_items`] と違い突き合わせる対象を持たないので、列挙した項目すべてに `undelete` を
+/// 実行する。**1 件の失敗で打ち切らない**——元の場所が失われている項目（削除元のフォルダーごと
+/// 消えている等）は Explorer でも復元できず、そこで止めると後続の復元できる項目まで巻き添えに
+/// なる。失敗件数だけを集めて最後にまとめて返す。
+pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
+    let hwnd = window
+        .map(|w| HWND(w as *mut _))
+        .unwrap_or(HWND(std::ptr::null_mut()));
+
+    let mut failed = 0usize;
+    for child in enumerate_recycle_bin()? {
+        if let Err(e) = invoke_undelete(&child, hwnd) {
+            log::warn!(
+                "restore_all_items: 復元に失敗しました（{}）: {}",
+                display_name(&child, SIGDN_NORMALDISPLAY),
+                e
+            );
+            failed += 1;
+        }
+    }
+
+    if failed > 0 {
+        return Err(AppError::RestoreFailed(failed));
+    }
+    Ok(())
+}
+
+/// ごみ箱を空にする（#1326）。
+///
+/// 確認ダイアログ・進捗表示・完了音はすべてシェルに任せる（`SHERB_*` を立てない）。恒久削除の
+/// 確認をアプリ側でも出すと、シェルの件数入りダイアログと合わせて同じ問いが 2 回出る。
+///
+/// `pszrootpath` に `None` を渡すと**全ドライブ**のごみ箱が対象になる。Explorer の
+/// 「ごみ箱を空にする」と同じ挙動で、ドライブごとに分けて空にする UI は持たない。
+pub(crate) fn empty_recycle_bin(window: Option<isize>) -> Result<(), AppError> {
+    let hwnd = window.map(|w| HWND(w as *mut _));
+
+    // SAFETY: `hwnd` は呼び出し元のウィンドウか None。`pszrootpath` に PCWSTR::null() を渡すのは
+    //         「全ドライブ」を意味する正規の指定（ドキュメント通り）。この API は同期実行で、
+    //         確認ダイアログを自前で出すため UI スレッドから呼ぶ。
+    match unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) } {
+        Ok(()) => Ok(()),
+        // 確認ダイアログで「いいえ」を選んだだけ。**失敗ではない**ので通知もしない
+        // （ここを素通しにすると、キャンセルするたび「入出力エラー」のモーダルが出る）。
+        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => Ok(()),
+        Err(e) => Err(AppError::Io(std::io::Error::other(format!(
+            "Failed to empty Recycle Bin: {}",
+            e
+        )))),
+    }
+}
+
+/// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`。`SHEmptyRecycleBin` の確認ダイアログでユーザーが
+/// 「いいえ」を選んだときに返る（#1326）。
+const HRESULT_FROM_WIN32_ERROR_CANCELLED: windows::core::HRESULT =
+    windows::core::HRESULT(0x800704C7u32 as i32);
+
+/// ごみ箱シェル名前空間を列挙して全項目を集める（#1326）。
+///
+/// 列挙しながら `undelete` すると、ごみ箱の中身が変わる最中に `IEnumShellItems` を進めることに
+/// なる。**先に全件を集めてから**復元へ移ることで、列挙子の状態と実際の中身がずれない。
+fn enumerate_recycle_bin() -> Result<Vec<IShellItem>, AppError> {
+    let bin_wide: Vec<u16> = RECYCLE_BIN_PARSING_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
 
     // SAFETY: `bin_wide` は null 終端 UTF-16。Shell API（SHCreateItemFromParsingName /
-    //         BindToHandler / Next / GetDisplayName）は COM 初期化済みスレッドで呼ぶ必要があり、
-    //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
+    //         BindToHandler / Next）は COM 初期化済みスレッドで呼ぶ必要があり、本アプリの
+    //         メインスレッドは起動時に、ジョブのワーカースレッドは `ComScope` で初期化している。
     let bin: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(bin_wide.as_ptr()), None) }
         .map_err(|e| {
         AppError::Io(std::io::Error::other(format!(
@@ -70,33 +156,33 @@ pub(crate) fn restore_items(
             )))
         })?;
 
-    let mut child_arr: [Option<IShellItem>; 1] = [None];
-    let mut fetched = 0u32;
-    // SAFETY: `enum_items` は有効。Next は child_arr/fetched を埋め、fetched==1 のとき child_arr[0]=Some。
-    while !remaining.is_empty()
-        && unsafe { enum_items.Next(&mut child_arr, Some(&mut fetched)) }.is_ok()
-        && fetched == 1
-    {
-        let Some(child) = child_arr[0].take() else {
-            continue;
-        };
-        // 名前空間項目の実体パスを、捕捉済みの $R パスと突き合わせる。ごみ箱項目は
-        // FILESYSPATH と DESKTOPABSOLUTEPARSING のいずれかが実体パスを返すため両方を見る。
-        let fkey = display_name(&child, SIGDN_FILESYSPATH).to_lowercase();
-        let pkey = display_name(&child, SIGDN_DESKTOPABSOLUTEPARSING).to_lowercase();
-        if let Some(pos) = remaining.iter().position(|t| *t == fkey || *t == pkey) {
-            invoke_undelete(&child, hwnd)?;
-            remaining.swap_remove(pos);
+    let mut items = Vec::new();
+    loop {
+        let mut child_arr: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        // SAFETY: `enum_items` は有効。Next は child_arr/fetched を埋め、fetched==1 のとき
+        //         child_arr[0]=Some。
+        //
+        // **`is_ok()` でループ条件にしない**（PR#1585 のレビュー指摘）。`Next` は終端の
+        // `S_FALSE`（`Ok` + `fetched == 0`）とは別に、列挙の失敗も返す。両方を「抜ける条件」で
+        // 束ねると、途中で失敗したときにそこまでの prefix を全件として返してしまう——
+        // `restore_all_items` は残りに触れないまま `failed == 0` で成功完了するので、
+        // **ごみ箱に項目が残ったまま「すべて復元しました」になる**。終端だけを正常とする。
+        unsafe { enum_items.Next(&mut child_arr, Some(&mut fetched)) }.map_err(|e| {
+            AppError::Io(std::io::Error::other(format!(
+                "Failed to enumerate Recycle Bin: {}",
+                e
+            )))
+        })?;
+        if fetched != 1 {
+            break;
         }
+        let Some(child) = child_arr[0].take() else {
+            break;
+        };
+        items.push(child);
     }
-
-    if !remaining.is_empty() {
-        return Err(AppError::PathNotFound(format!(
-            "ごみ箱内に復元対象が見つかりませんでした（未処理 {} 件）",
-            remaining.len()
-        )));
-    }
-    Ok(())
+    Ok(items)
 }
 
 /// ごみ箱名前空間項目に `undelete`（元に戻す）verb を実行する。`QueryContextMenu` で

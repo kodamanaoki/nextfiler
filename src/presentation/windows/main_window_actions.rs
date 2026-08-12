@@ -242,11 +242,9 @@ impl MainWindowActions {
                 }
 
                 // ごみ箱内かどうかを確認
-                let is_in_recycle_bin = matches!(
-                    state.ui.pane_manager.panes[idx].get_current_path(),
-                    VirtualPath::Shell(s) if s.to_ascii_uppercase()
-                        .contains("645FF040-5081-101B-9F08-00AA002F954E")
-                );
+                let is_in_recycle_bin = state.ui.pane_manager.panes[idx]
+                    .get_current_path()
+                    .is_recycle_bin();
 
                 // ポップアップメニューを作成
                 use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
@@ -470,6 +468,26 @@ impl MainWindowActions {
                                 &crate::fl!("menu-open-terminal"),
                                 glyph::TERMINAL,
                             )
+                        } else {
+                            builder
+                        };
+                        // ごみ箱の余白（#1326）。Explorer と同じく、選択していなくても
+                        // 「すべて元に戻す」「ごみ箱を空にする」へ届くようにする。ごみ箱では
+                        // 上の新規作成・貼り付け・ターミナルがどれも使えないため、ここが余白
+                        // メニューの実質的な中身になる。
+                        let builder = if is_in_recycle_bin {
+                            builder
+                                .add_separator()
+                                .add_icon_item(
+                                    menu::IDM_EDIT_RESTORE_ALL,
+                                    &crate::fl!("menu-edit-restore-all"),
+                                    glyph::RESTORE,
+                                )
+                                .add_icon_item(
+                                    menu::IDM_EDIT_EMPTY_RECYCLE_BIN,
+                                    &crate::fl!("menu-edit-empty-recycle-bin"),
+                                    glyph::DELETE,
+                                )
                         } else {
                             builder
                         };

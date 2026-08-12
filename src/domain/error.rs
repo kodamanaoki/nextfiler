@@ -183,6 +183,17 @@ pub enum AppError {
     #[error("Shell location cannot be listed: {0}")]
     ShellEnumUnsupported(String),
 
+    /// ごみ箱からの復元で、対象の一部（または全部）を戻せなかった（#563 / #1326）。
+    /// `0` は戻せなかった件数。
+    ///
+    /// 元の場所が失われている項目は Explorer でも復元できず、複数選択のうち一部だけが
+    /// この状態になりうる。件数を型で運ぶのは、**メッセージを組む側を i18n の内側に置く**
+    /// ため——以前は日本語の文を [`AppError::PathNotFound`] へ入れており、英語ロケールでは
+    /// 「Path not found: ごみ箱内に復元対象が…」と混ざったうえ、パスでないものをパスとして
+    /// 提示していた。
+    #[error("Failed to restore {0} item(s) from the Recycle Bin")]
+    RestoreFailed(usize),
+
     /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。
     /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
     /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
@@ -264,6 +275,7 @@ impl AppError {
             AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
             AppError::ShellEnumUnsupported(_) => "error-shell-enum-unsupported",
+            AppError::RestoreFailed(_) => "error-restore-failed",
             AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
@@ -313,6 +325,7 @@ impl AppError {
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone())],
             AppError::ShellEnumUnsupported(name) => vec![("name", name.clone())],
+            AppError::RestoreFailed(count) => vec![("count", count.to_string())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::ExternalOpenUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],
@@ -435,6 +448,12 @@ mod tests {
         assert_eq!(
             AppError::ShellEnumUnsupported("コントロール パネル".into()).message_args(),
             vec![("name", "コントロール パネル".to_string())]
+        );
+        // 復元できなかった件数は `count`（#1326）。文そのものを載せる型（`PathNotFound`）を
+        // 流用していた頃は、英語ロケールでも日本語の文が「パス」として出ていた。
+        assert_eq!(
+            AppError::RestoreFailed(3).message_args(),
+            vec![("count", "3".to_string())]
         );
         // 引数を取らないバリアントは空。
         assert!(AppError::OperationCancelled.message_args().is_empty());

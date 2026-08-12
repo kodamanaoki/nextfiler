@@ -330,7 +330,7 @@ impl MainWindowInitializer {
                 crate::fl!("shell-network"),
             ),
             (
-                "::{645FF040-5081-101B-9F08-00AA002F954E}",
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME,
                 crate::fl!("shell-recycle-bin"),
             ),
         ];

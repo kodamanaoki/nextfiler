@@ -3306,6 +3306,73 @@ impl FileOperationController {
         // ツリー由来の投入記録は消費しない（対応するジョブの完了で消費される）。
         Self::refresh_ui_after_op(state, window, None);
     }
+
+    /// ごみ箱の全項目を元の場所へ戻す（#1326）。
+    ///
+    /// 選択に依らずごみ箱の中身すべてが対象なので、[`Self::handle_restore_items`] と違い
+    /// 一覧の選択は見ない。対象の列挙と復元はジョブのワーカースレッドで走らせる——ごみ箱は
+    /// 実測 3300 件超になることがあり（#1571）、UI スレッドで列挙すると固まる。
+    ///
+    /// FS はカレントではなく [`shell_fs`](crate::presentation::windows::window_state::Services)
+    /// を使う。対象がごみ箱そのもので、アクティブペインが何を開いているかに依らないため。
+    pub fn handle_restore_all_items(state: &mut WindowState, window: HWND) {
+        let shell_fs = state.services.shell_fs.clone();
+        Self::with_job_manager(state, |jm| {
+            Some(jm.request_restore_all_items(shell_fs, Some(window.into())))
+        });
+        LayoutController::restore_focus(state);
+    }
+
+    /// ごみ箱を空にする（#1326）。
+    ///
+    /// 確認・進捗・完了音はシェルが出すので、アプリ側の確認ダイアログは重ねない。同期実行
+    /// （UI スレッド）なのは、シェルの確認ダイアログがモーダルで出ている間ユーザーは他の
+    /// 操作をしないため——ジョブへ載せると、確認ダイアログだけが別スレッドから浮く。
+    pub fn handle_empty_recycle_bin(state: &mut WindowState, window: HWND) {
+        let shell_fs = state.services.shell_fs.clone();
+        if let Some(shell) = shell_fs.as_shell_actionable()
+            && let Err(e) = shell.empty_recycle_bin(Some(window.0 as isize))
+        {
+            let title = crate::fl!("error-title-with-op", opname = "empty-recycle-bin");
+            crate::presentation::error_notification::ErrorPresenter::notify(
+                state.services.dialog_service.as_ref(),
+                state.ui.toast_manager.as_mut(),
+                Some(window),
+                &title,
+                &e,
+            );
+        }
+
+        // 空にした後のごみ箱を開いたままにしない（同期実行なので完了通知は来ない）。
+        // **ごみ箱を開いているときだけ**再列挙する。このコマンドはどこからでも実行できる
+        // （`enabled: always`）ので、無条件に再列挙するとカレントが SMB / クラウドのときに
+        // 無関係な列挙を強いる——`Path::exists()` が SMB で数十秒ブロックした実測がある（#1198）。
+        if state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+            .get_current_path()
+            .is_recycle_bin()
+        {
+            Self::refresh_ui_after_op(state, window, None);
+        } else {
+            LayoutController::restore_focus(state);
+        }
+    }
+
+    /// アクティブペインでごみ箱を開く（#1326）。
+    ///
+    /// ツリーのごみ箱ノードと同じ行き先（`VirtualPath::Shell`）へ、通常のナビゲーション経路で
+    /// 移動する。ツリーを隠していても復元へ辿り着けるようにするための 2 本目の入口。
+    pub fn handle_go_recycle_bin(state: &mut WindowState, window: HWND) {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            active_idx,
+            crate::domain::virtual_path::VirtualPath::Shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+            ),
+            Some(String::new()),
+        );
+    }
 }
 
 /// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
@@ -3786,6 +3853,73 @@ mod tests {
                 PathBuf::from(format!("C:\\dir\\ok.txt{suffix}.lnk")),
             )],
             "`..` とクラウド項目は落とし、ローカルの実体だけを残すべき"
+        );
+    }
+
+    /// ごみ箱を空にする（#1326）はカレントではなく **`shell_fs`** へ届くこと。
+    ///
+    /// 対象がごみ箱そのものなので、クラウド等シェル能力を持たない FS を開いていても実行できる
+    /// （コマンド側も `always` で有効にしている）。カレントの FS を見る実装だと、その状態で
+    /// 黙って何も起きない——`empty_recycle_bin` は戻り値を捨てる経路ではないが、呼ばれたか
+    /// どうかは記録しないと区別できない（#1123）。
+    #[test]
+    fn empty_recycle_bin_goes_to_the_shell_fs_even_on_a_non_shell_current() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::{CallLog, MockFileSystem};
+
+        // カレントの FS はシェル能力なし、`shell_fs` は能力あり、という実機に近い組。
+        let current = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut state = create_test_state_with_fs(current);
+        let shell = std::sync::Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        state.services.shell_fs = shell.clone();
+
+        FileOperationController::handle_empty_recycle_bin(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            shell.get_calls().contains(&CallLog::EmptyRecycleBin),
+            "ごみ箱を空にする要求が shell_fs へ届いていない"
+        );
+    }
+
+    /// ごみ箱を開く（#1326）が、ツリーのごみ箱ノードと**同じ行き先**を要求すること。
+    ///
+    /// 別の表現（`C:\$Recycle.Bin` の実体パス等）へ移動すると、そこには `undelete` verb が
+    /// 無いため復元できない一覧が開く。到達しても復元できない導線は導線ではない。
+    ///
+    /// 列挙自体は非同期（ジョブ）なので、ここで見るのは**要求の中身**（行き先とその FS）と、
+    /// 解決に失敗してエラーダイアログへ落ちていないこと。カレントパスの更新は列挙の完了で
+    /// 起きるため、この時点ではまだ動かない。
+    #[test]
+    fn go_recycle_bin_requests_the_shell_namespace_location() {
+        use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::MockFileSystem;
+
+        // 実機のごみ箱に相当する解析名を「在る」ことにしておく（テスト state は同じモックを
+        // `shell_fs` にも据えるので、`shell://` の解決先もこれになる）。
+        let fs = std::sync::Arc::new(
+            MockFileSystem::new(vec!["C:\\", RECYCLE_BIN_PARSING_NAME]).shell_actionable(),
+        );
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs);
+
+        FileOperationController::handle_go_recycle_bin(&mut state, HWND(std::ptr::null_mut()));
+        let errors = dialogs.error_calls.lock().unwrap().clone();
+        assert!(
+            errors.is_empty(),
+            "ごみ箱の解析名がルーターで解決できずエラーになっている: {:?}",
+            errors
+        );
+
+        // 要求そのものを組み直して、行き先の形が変わっていないことを固定する。
+        let req = state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .prepare_set_path(VirtualPath::Shell(RECYCLE_BIN_PARSING_NAME.to_string()))
+            .expect("ごみ箱の解析名は解決できるべき");
+        assert_eq!(
+            req.path,
+            VirtualPath::Shell(RECYCLE_BIN_PARSING_NAME.to_string()),
+            "ツリーのごみ箱ノードと同じ解析名のまま要求されるべき"
         );
     }
 
