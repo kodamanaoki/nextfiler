@@ -6,7 +6,14 @@ use crate::domain::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use windows::Win32::System::SystemServices::SFGAO_FLAGS;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+};
+use windows::Win32::System::SystemServices::{
+    SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_READONLY,
+    SFGAO_SYSTEM,
+};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORUI,
@@ -19,19 +26,12 @@ use windows::core::PCWSTR;
 /// 無効化する問い合わせビットや、`SFGAO_HASSUBFOLDER` のように解決が高価なビットが混ざるうえ、
 /// `GetAttributes` は**マスクに含めたビットしか返さない**ため、マスクを広げること自体が
 /// 「使わないビットが `attributes` に紛れ込む」経路になる（#1564）。
-const SFGAO_QUERY_MASK: u32 = SFGAO_FOLDER
-    | SFGAO_HIDDEN_ATTR
-    | SFGAO_READONLY_ATTR
-    | SFGAO_SYSTEM_ATTR
-    | SFGAO_ENCRYPTED_ATTR
-    | SFGAO_COMPRESSED_ATTR;
-
-const SFGAO_SYSTEM_ATTR: u32 = 0x0000_1000;
-const SFGAO_ENCRYPTED_ATTR: u32 = 0x0000_2000;
-const SFGAO_READONLY_ATTR: u32 = 0x0004_0000;
-const SFGAO_HIDDEN_ATTR: u32 = 0x0008_0000;
-const SFGAO_COMPRESSED_ATTR: u32 = 0x0400_0000;
-const SFGAO_FOLDER: u32 = 0x2000_0000;
+const SFGAO_QUERY_MASK: u32 = SFGAO_FOLDER.0
+    | SFGAO_HIDDEN.0
+    | SFGAO_READONLY.0
+    | SFGAO_SYSTEM.0
+    | SFGAO_ENCRYPTED.0
+    | SFGAO_COMPRESSED.0;
 
 /// シェルの `SFGAO_*` を [`FileItem::attributes`](crate::domain::file_system::FileItem::attributes)
 /// の契約である `FILE_ATTRIBUTE_*` へ写す（#1564）。
@@ -45,26 +45,25 @@ const SFGAO_FOLDER: u32 = 0x2000_0000;
 /// **`FILE_ATTRIBUTE_REPARSE_POINT` ではない**ので写さない。写すと再帰走査の reparse ガード
 /// （#1402）が誤爆する。
 fn sfgao_to_file_attributes(sfgao: u32) -> u32 {
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
-    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-    const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0000_0800;
-    const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
+    const PAIRS: [(
+        SFGAO_FLAGS,
+        windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+    ); 6] = [
+        (SFGAO_FOLDER, FILE_ATTRIBUTE_DIRECTORY),
+        (SFGAO_HIDDEN, FILE_ATTRIBUTE_HIDDEN),
+        (SFGAO_READONLY, FILE_ATTRIBUTE_READONLY),
+        (SFGAO_SYSTEM, FILE_ATTRIBUTE_SYSTEM),
+        (SFGAO_ENCRYPTED, FILE_ATTRIBUTE_ENCRYPTED),
+        (SFGAO_COMPRESSED, FILE_ATTRIBUTE_COMPRESSED),
+    ];
 
-    let mut attrs = 0;
-    let map = |src: u32, dest: u32, attrs: &mut u32| {
-        if sfgao & src != 0 {
-            *attrs |= dest;
+    PAIRS.iter().fold(0, |attrs, (src, dest)| {
+        if sfgao & src.0 != 0 {
+            attrs | dest.0
+        } else {
+            attrs
         }
-    };
-    map(SFGAO_FOLDER, FILE_ATTRIBUTE_DIRECTORY, &mut attrs);
-    map(SFGAO_HIDDEN_ATTR, FILE_ATTRIBUTE_HIDDEN, &mut attrs);
-    map(SFGAO_READONLY_ATTR, FILE_ATTRIBUTE_READONLY, &mut attrs);
-    map(SFGAO_SYSTEM_ATTR, FILE_ATTRIBUTE_SYSTEM, &mut attrs);
-    map(SFGAO_ENCRYPTED_ATTR, FILE_ATTRIBUTE_ENCRYPTED, &mut attrs);
-    map(SFGAO_COMPRESSED_ATTR, FILE_ATTRIBUTE_COMPRESSED, &mut attrs);
-    attrs
+    })
 }
 
 pub struct ShellFileSystem;
@@ -171,7 +170,7 @@ impl FileSystem for ShellFileSystem {
                         sfgao = attrs;
                     }
 
-                    let file_type = if (sfgao.0 & SFGAO_FOLDER) != 0 {
+                    let file_type = if (sfgao.0 & SFGAO_FOLDER.0) != 0 {
                         FileType::Directory // ナビゲーション対応のためディレクトリとして扱う
                     } else {
                         FileType::ShellNamespace
@@ -236,7 +235,7 @@ impl FileSystem for ShellFileSystem {
                 sfgao = attrs;
             }
 
-            let file_type = if (sfgao.0 & SFGAO_FOLDER) != 0 {
+            let file_type = if (sfgao.0 & SFGAO_FOLDER.0) != 0 {
                 FileType::Directory
             } else {
                 FileType::ShellNamespace
@@ -461,15 +460,17 @@ mod tests {
 
     #[test]
     fn attribute_bits_are_mapped_to_their_file_attribute_counterparts() {
-        assert!(item_with(SFGAO_HIDDEN_ATTR).is_hidden(), "HIDDEN");
-        assert_eq!(sfgao_to_file_attributes(SFGAO_READONLY_ATTR), 0x1);
-        assert_eq!(sfgao_to_file_attributes(SFGAO_SYSTEM_ATTR), 0x4);
-        assert_eq!(sfgao_to_file_attributes(SFGAO_FOLDER), 0x10);
-        assert_eq!(sfgao_to_file_attributes(SFGAO_COMPRESSED_ATTR), 0x800);
-        assert_eq!(sfgao_to_file_attributes(SFGAO_ENCRYPTED_ATTR), 0x4000);
+        // 期待値は windows crate の定数ではなく生の数値で書く（両者が同じ表から来ると
+        // ビットを取り違えても等式が成立してしまう）。
+        assert!(item_with(SFGAO_HIDDEN.0).is_hidden(), "HIDDEN");
+        assert_eq!(sfgao_to_file_attributes(SFGAO_READONLY.0), 0x1);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_SYSTEM.0), 0x4);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_FOLDER.0), 0x10);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_COMPRESSED.0), 0x800);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_ENCRYPTED.0), 0x4000);
         // 併存しても取りこぼさない。
         assert_eq!(
-            sfgao_to_file_attributes(SFGAO_FOLDER | SFGAO_HIDDEN_ATTR | SFGAO_SYSTEM_ATTR),
+            sfgao_to_file_attributes(SFGAO_FOLDER.0 | SFGAO_HIDDEN.0 | SFGAO_SYSTEM.0),
             0x10 | 0x2 | 0x4
         );
     }
