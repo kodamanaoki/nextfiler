@@ -218,6 +218,32 @@ mod tests {
         );
     }
 
+    /// `Shift` 段だけを割り当てると、**単押しも巻き添えで飲み込まれる**（#1381）。
+    ///
+    /// 横取り判定 [`intercept_in_view_of`](super::super::intercept_in_view_of) は vkey 単位で
+    /// 修飾を見ないため、`Shift+F` を割り当てた時点で `F` も横取り対象になる。`F` 自体は未束縛の
+    /// ままなので、リストのタイプアヘッド抑止でもツリーの先頭文字ジャンプでもなく**無反応**になる。
+    /// 空きキーの表（`docs/specs/operations/keyboard.md`）はこの副作用を注記しているので、
+    /// 挙動が変わったらこのテストと注記の両方を直す。
+    #[test]
+    fn binding_a_shift_chord_also_swallows_the_plain_key() {
+        use super::super::intercept_in_view_of;
+        // 既定では `F` は空きキーで、横取りもされない。
+        assert!(!intercept_in_view_of(super::super::BINDINGS, KEY_F));
+
+        let table = build_effective(&config_with(&[("Shift+F", "toggle-hidden")]));
+        assert_eq!(
+            command_for_in(&table, Chord::shift(KEY_F), Scope::List),
+            Some(menu::IDM_VIEW_SHOW_HIDDEN)
+        );
+        // 単押しは未束縛のまま——なのに横取り対象にはなる。
+        assert_eq!(
+            command_for_in(&table, Chord::plain(KEY_F), Scope::List),
+            None
+        );
+        assert!(intercept_in_view_of(&table, KEY_F));
+    }
+
     /// `F11` を拾い直せること（#1531 の移行手段）。プレビューを `F3` へ一本化した際に `F11` は
     /// 予約からも既定束縛からも外れたので、従来の手癖で使いたい利用者は 1 行書けば戻せる。
     /// 予約のままだとこの上書きは `is_reserved` に弾かれて表へ入らない。
