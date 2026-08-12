@@ -179,8 +179,9 @@ pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
 /// シェルの**解析名**（ごみ箱等の `::{CLSID}\…`）も入ってくるため、パス形に依存しない
 /// 指定にして 1 経路で両方を扱う。
 pub(crate) fn show_properties(path: &Path, window: Option<isize>) -> Result<(), AppError> {
-    let path_str = path.to_string_lossy();
-    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    // `String` を経由すると、Windows では有効な未対サロゲートを含む名前が U+FFFD に化けて
+    // 実在しないパスを解決しにいく。`OsStr` から直接 UTF-16 にする。
+    let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
     let hwnd = window
         .map(|w| HWND(w as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
