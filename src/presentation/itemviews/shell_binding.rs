@@ -14,7 +14,7 @@
 //! （#588, [`super::external_drop_target`]）とクリップボードからの貼り付け（#873,
 //! [`super::clipboard`]）が同じ抽出を使う。
 
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
@@ -75,7 +75,9 @@ pub(crate) unsafe fn paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
             }
             let mut buf = vec![0u16; len as usize + 1];
             let written = DragQueryFileW(hdrop, i, Some(&mut buf));
-            paths.push(PathBuf::from(String::from_utf16_lossy(
+            // `String` を経由しない。Explorer が渡してくる名前は妥当な UTF-16 とは限らず、
+            // U+FFFD へ落ちたパスは実在しないものになる（#1563）。
+            paths.push(PathBuf::from(std::ffi::OsString::from_wide(
                 &buf[..written as usize],
             )));
         }

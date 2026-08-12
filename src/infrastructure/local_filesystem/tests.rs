@@ -4,6 +4,7 @@ use super::*;
 use crate::domain::file_system::{FileSystem, FileType, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use std::fs::File;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::time::SystemTime;
 use tempfile::TempDir;
@@ -1326,4 +1327,293 @@ fn test_list_directory_keeps_relative_path_meaning() {
             path
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// #1563: 妥当な UTF-16 でない名前（未対サロゲート）を `String` へ落とさない
+//
+// Windows のファイル名は UTF-16 コードユニット列であって、妥当な UTF-16 である必要は無い。
+// `String::from_utf16_lossy` / `to_string_lossy()` を挟むとそういう名前は U+FFFD に化け、
+// そこから組んだパスは**実在しないパス**になる。一覧が返す `FileItem.path` は同一性の基準
+// なので、化けた時点でその項目に対する全操作（実行・コピー/移動・削除・プロパティ）が
+// 失敗する。ここでは各操作が元の UTF-16 のまま Win32 へ届くことを見る。
+// ---------------------------------------------------------------------------
+
+/// 未対の上位サロゲート `U+D83D` で始まる名前。
+fn lone_surrogate_name(suffix: &str) -> std::ffi::OsString {
+    lone_surrogate_name_with(0xD83D, suffix)
+}
+
+/// 指定した未対サロゲートで始まる名前。`lead` を変えると、`String` を経由する実装では
+/// **同じ U+FFFD へ潰れて区別できなくなる**別々のファイルを作れる。
+fn lone_surrogate_name_with(lead: u16, suffix: &str) -> std::ffi::OsString {
+    let mut wide = vec![lead];
+    wide.extend(suffix.encode_utf16());
+    std::ffi::OsString::from_wide(&wide)
+}
+
+fn wide_of(value: &std::ffi::OsStr) -> Vec<u16> {
+    value.encode_wide().collect()
+}
+
+/// 未対サロゲート名のファイルを作る。作れない環境（将来の Windows / 特殊な FS）では
+/// テストの前提が崩れるため、その場で落として気づけるようにする。
+fn create_lone_surrogate_file(dir: &Path, suffix: &str) -> PathBuf {
+    let path = dir.join(lone_surrogate_name(suffix));
+    File::create(&path).unwrap_or_else(|e| panic!("未対サロゲート名のファイルを作れない: {e:?}"));
+    path
+}
+
+// 一覧が返す `FileItem.path` が実在するパスであること（本 Issue の中核）。
+#[test]
+fn test_list_directory_keeps_lone_surrogate_in_path() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let root = temp_dir.path();
+    let created = create_lone_surrogate_file(root, "item.txt");
+
+    let fs = LocalFileSystem::new();
+    let items = collect_directory(&fs, root).expect("Failed to list directory");
+
+    let entries: Vec<_> = items.iter().filter(|i| i.name != "..").collect();
+    assert_eq!(entries.len(), 1, "列挙結果が想定と違う: {:?}", entries);
+    let item = entries[0];
+
+    // 表示名は lossy な `String` のままでよい（U+FFFD になる）。パスだけが無損失であればよい。
+    assert!(
+        item.name.contains('\u{FFFD}'),
+        "前提が崩れている: 表示名が lossy でない: {:?}",
+        item.name
+    );
+
+    assert_eq!(
+        item.path.file_name().map(wide_of),
+        Some(wide_of(&lone_surrogate_name("item.txt"))),
+        "項目パスの名前が元の UTF-16 と違う"
+    );
+    assert_eq!(item.path, created);
+    assert!(
+        std::fs::metadata(&item.path).is_ok(),
+        "一覧が返したパスが実在しない: {:?}",
+        item.path
+    );
+}
+
+// 未対サロゲートを名前に持つ**フォルダー**の中身を列挙できること。列挙パターン
+// （`<dir>\*`）を `String` で組んでいると、ここで存在しないディレクトリを見にいく。
+#[test]
+fn test_list_directory_inside_lone_surrogate_directory() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path().join(lone_surrogate_name("dir"));
+    std::fs::create_dir(&dir).expect("Failed to create dir");
+    std::fs::write(dir.join("child.txt"), "x").expect("Failed to create child");
+
+    let fs = LocalFileSystem::new();
+    let items =
+        collect_directory(&fs, &dir).unwrap_or_else(|e| panic!("{:?} の列挙に失敗: {:?}", dir, e));
+
+    let names: Vec<&str> = items
+        .iter()
+        .filter(|i| i.name != "..")
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["child.txt"]);
+}
+
+// `get_item` / `set_attributes` / `update_timestamps` が同じ名前で通ること。
+#[test]
+fn test_query_and_attribute_ops_on_lone_surrogate() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let path = create_lone_surrogate_file(temp_dir.path(), "attr.txt");
+    let fs = LocalFileSystem::new();
+
+    let item = fs
+        .get_item(&path)
+        .unwrap_or_else(|e| panic!("get_item に失敗: {:?}", e));
+    assert_eq!(item.path, path);
+    assert_eq!(item.file_type, FileType::File);
+
+    let hidden = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN.0;
+    fs.set_attributes(&path, hidden)
+        .unwrap_or_else(|e| panic!("set_attributes に失敗: {:?}", e));
+    assert_eq!(
+        fs.get_item(&path).expect("get_item").attributes & hidden,
+        hidden,
+        "属性が実体へ反映されていない"
+    );
+
+    let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs.update_timestamps(&path, None, Some(stamp), None, None)
+        .unwrap_or_else(|e| panic!("update_timestamps に失敗: {:?}", e));
+    assert_eq!(
+        fs.get_item(&path).expect("get_item").last_modified,
+        Some(stamp),
+        "更新日時が実体へ反映されていない"
+    );
+}
+
+// `GetLongPathNameW` の往復で名前が落ちないこと。長形化はコピー/削除の照合キーの土台で、
+// ここが化けると Undo 用の捕捉（`TransferDest` / `TrashedItem`）が突き合わせに失敗する。
+#[test]
+fn test_get_long_path_name_keeps_lone_surrogate() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let path = create_lone_surrogate_file(temp_dir.path(), "long.txt");
+
+    let long = query::get_long_path_name(&path);
+    assert_eq!(
+        long.file_name().map(wide_of),
+        Some(wide_of(&lone_surrogate_name("long.txt"))),
+        "長形化で名前が落ちた: {:?}",
+        long
+    );
+    // ドライブレターの大文字化（UTF-16 のまま行う）が効いていること。
+    let head: Vec<u16> = wide_of(long.as_os_str()).into_iter().take(2).collect();
+    if head.len() == 2 && head[1] == u16::from(b':') {
+        assert!(
+            u8::try_from(head[0]).is_ok_and(|c| c.is_ascii_uppercase()),
+            "ドライブレターが大文字化されていない: {:?}",
+            long
+        );
+    }
+}
+
+// コピー（`IFileOperation`）が同じ名前で通り、Undo 用の実宛先まで捕捉できること。
+#[test]
+fn test_copy_lone_surrogate_item() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let src = create_lone_surrogate_file(temp_dir.path(), "copy.txt");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
+
+    let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    let outcomes = fs
+        .copy_items(
+            std::slice::from_ref(&src),
+            None,
+            &dest_dir,
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("copy_items に失敗: {:?}", e));
+
+    let copied = dest_dir.join(lone_surrogate_name("copy.txt"));
+    assert!(copied.is_file(), "コピー先が作られていない: {:?}", copied);
+    assert_eq!(outcomes.len(), 1, "実宛先の捕捉件数が違う: {:?}", outcomes);
+    assert_eq!(outcomes[0].src, src);
+    assert_eq!(
+        outcomes[0].dest.file_name().map(wide_of),
+        copied.file_name().map(wide_of)
+    );
+    // `IShellItem` の表示名を厳密な UTF-16 デコードで受けていると、この名前では空文字に
+    // なって実宛先を捕捉できない。捕捉漏れは安全側で「上書きした」と見なされ、その項目が
+    // 黙って Undo 対象から外れる——宛先パス自体はフォールバックで同じ値になるため、
+    // ここを見ないと捕捉漏れに気づけない。
+    assert!(
+        !outcomes[0].overwrote,
+        "実宛先を捕捉できていない（上書き扱いになり Undo 対象から外れる）"
+    );
+}
+
+// 未対サロゲート**だけ**が違う 2 件を一度にコピーしたとき、実宛先が取り違えられないこと
+// （PR#1567 レビュー P2）。照合キー（`match_key`）が `String` を経由すると両者は同じ
+// U+FFFD のキーへ潰れ、`build_outcomes` の `find` が 2 件目にも 1 件目の捕捉結果を返す
+// ——Undo が別のファイルを消しにいく。
+#[test]
+fn test_copy_two_items_differing_only_in_lone_surrogate() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let src_dir = temp_dir.path().join("src");
+    std::fs::create_dir(&src_dir).expect("Failed to create src dir");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
+
+    // 名前が異なるのは先頭の未対サロゲートだけ。lossy にすると両方 "\u{FFFD}pair.txt"。
+    let a = src_dir.join(lone_surrogate_name_with(0xD83D, "pair.txt"));
+    let b = src_dir.join(lone_surrogate_name_with(0xD83E, "pair.txt"));
+    File::create(&a).unwrap_or_else(|e| panic!("a を作れない: {e:?}"));
+    File::create(&b).unwrap_or_else(|e| panic!("b を作れない: {e:?}"));
+    assert_ne!(wide_of(a.as_os_str()), wide_of(b.as_os_str()));
+    assert_eq!(
+        a.to_string_lossy(),
+        b.to_string_lossy(),
+        "前提が崩れている: lossy にしても 2 件が区別できてしまう"
+    );
+
+    let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    let outcomes = fs
+        .copy_items(
+            &[a.clone(), b.clone()],
+            None,
+            &dest_dir,
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("copy_items に失敗: {:?}", e));
+
+    assert_eq!(outcomes.len(), 2, "捕捉件数が違う: {:?}", outcomes);
+    for (src, expected_name) in [
+        (&a, lone_surrogate_name_with(0xD83D, "pair.txt")),
+        (&b, lone_surrogate_name_with(0xD83E, "pair.txt")),
+    ] {
+        let o = outcomes
+            .iter()
+            .find(|o| wide_of(o.src.as_os_str()) == wide_of(src.as_os_str()))
+            .unwrap_or_else(|| panic!("{:?} の結果が無い", src));
+        assert_eq!(
+            o.dest.file_name().map(wide_of),
+            Some(wide_of(&expected_name)),
+            "実宛先を取り違えている（Undo が別のファイルを消す）"
+        );
+        assert!(!o.overwrote, "上書き扱いになっている: {:?}", o);
+        assert!(o.dest.is_file(), "コピー先が無い: {:?}", o.dest);
+    }
+}
+
+// ごみ箱送りでも `(元パス, ごみ箱内パス)` を捕捉できること＝Undo（復元）が効くこと。
+// ごみ箱内アイテムの parsing 名も同じ経路で受け取るため、こちらは削除の側から見る。
+#[test]
+fn test_trash_lone_surrogate_item_is_undoable() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let path = create_lone_surrogate_file(temp_dir.path(), "trash.txt");
+
+    let fs = LocalFileSystem::new();
+    let trashed = fs
+        .delete_items(std::slice::from_ref(&path), None, None, None, None)
+        .unwrap_or_else(|e| panic!("delete_items に失敗: {:?}", e));
+
+    assert!(std::fs::metadata(&path).is_err(), "削除されていない");
+    assert_eq!(
+        trashed.len(),
+        1,
+        "ごみ箱内パスを捕捉できていない（Undo できない）: {:?}",
+        trashed
+    );
+    assert_eq!(trashed[0].src, path);
+}
+
+// 恒久削除が同じ名前で通ること（ごみ箱を汚さない側で見る）。
+#[test]
+fn test_permanently_delete_lone_surrogate_item() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let path = create_lone_surrogate_file(temp_dir.path(), "delete.txt");
+
+    let fs = LocalFileSystem::new();
+    fs.delete_items_permanently(std::slice::from_ref(&path), None, None, None, None)
+        .unwrap_or_else(|e| panic!("delete_items_permanently に失敗: {:?}", e));
+
+    assert!(
+        std::fs::metadata(&path).is_err(),
+        "削除されていない: {:?}",
+        path
+    );
 }

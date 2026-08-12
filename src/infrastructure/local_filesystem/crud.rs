@@ -3,6 +3,7 @@ use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::process_launch::to_wide;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
@@ -18,8 +19,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::PCWSTR;
 
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
-    let path_str = path.to_string_lossy().to_string();
-    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_wide = to_wide(path.as_os_str());
 
     unsafe {
         SetFileAttributesW(
@@ -50,18 +50,14 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string()))?;
     let folder_name = path
         .file_name()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string()))?
-        .to_string_lossy();
+        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string()))?;
 
     // 中間ディレクトリを std::fs::create_dir_all で作成する
     if !parent.exists() {
         std::fs::create_dir_all(parent).map_err(AppError::Io)?;
     }
 
-    let folder_name_wide: Vec<u16> = folder_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let folder_name_wide = to_wide(folder_name);
 
     let file_op: IFileOperation = unsafe {
         CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
@@ -75,11 +71,7 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
 
-        let parent_wide: Vec<u16> = parent
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let parent_wide = to_wide(parent.as_os_str());
         let psi_parent: IShellItem = SHCreateItemFromParsingName(
             PCWSTR(parent_wide.as_ptr()),
             None::<&windows::Win32::System::Com::IBindCtx>,
@@ -139,8 +131,7 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
             .SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_SILENT)
             .map_err(|e| AppError::Io(e.into()))?;
 
-        let path_str = target.to_string_lossy();
-        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let path_wide = to_wide(target.as_os_str());
         let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)
@@ -212,7 +203,7 @@ enum DeleteMode {
 }
 
 /// 削除前にスナップショットしたトップレベル項目の `(元パス, 照合キー)`。
-type DeleteSrcKeys = Vec<(PathBuf, String)>;
+type DeleteSrcKeys = Vec<(PathBuf, Vec<u16>)>;
 
 /// ProgressSink が捕捉した `(元パス, ごみ箱内パス)`。恒久削除では常に空。
 type CapturedTrash = Vec<(PathBuf, PathBuf)>;
@@ -238,7 +229,7 @@ fn run_delete(
 
     // トップレベル項目の照合キーを削除前にスナップショットする
     // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
-    let src_keys: Vec<(PathBuf, String)> =
+    let src_keys: Vec<(PathBuf, Vec<u16>)> =
         paths.iter().map(|p| (p.clone(), match_key(p))).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -278,8 +269,7 @@ fn run_delete(
     };
 
     for path in &paths {
-        let path_str = path.to_string_lossy();
-        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let path_wide = to_wide(path.as_os_str());
         unsafe {
             if let Ok(shell_item) = SHCreateItemFromParsingName::<
                 PCWSTR,
@@ -314,7 +304,7 @@ fn run_delete(
 /// 配下項目はどのトップレベル `src_key` とも一致しないため除外される。ごみ箱内パスを捕捉
 /// できなかった項目（恒久削除等）は結果から落とす（呼び出し側が件数で可逆性を判定する）。
 fn build_trashed_items(
-    src_keys: Vec<(PathBuf, String)>,
+    src_keys: Vec<(PathBuf, Vec<u16>)>,
     captured: &[(PathBuf, PathBuf)],
 ) -> Vec<crate::domain::file_system::TrashedItem> {
     use crate::domain::file_system::TrashedItem;
@@ -356,8 +346,7 @@ pub fn update_timestamps(
     };
 
     let path = crate::domain::virtual_path::normalize_path_buf(path);
-    let path_str = path.to_string_lossy();
-    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_wide = to_wide(path.as_os_str());
 
     let created_ft = created.and_then(|t| system_time_to_filetime(t).ok());
     let modified_ft = modified.and_then(|t| system_time_to_filetime(t).ok());
@@ -378,7 +367,7 @@ pub fn update_timestamps(
         .map_err(|e| AppError::Io(e.into()))?;
 
         if handle == INVALID_HANDLE_VALUE {
-            return Err(AppError::PathNotFound(path_str.to_string()));
+            return Err(AppError::PathNotFound(path.display().to_string()));
         }
 
         let result = SetFileTime(
