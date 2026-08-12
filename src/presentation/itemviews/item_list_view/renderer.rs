@@ -966,7 +966,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
                         // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
                         SetTextColor(hdc, name_text);
-                        draw_text(hdc, &roles.name, geom.text, false);
+                        draw_name_text(hdc, &roles.name, geom.text, roles.is_dir);
                         SetTextColor(hdc, cell_text);
                     }
                 } else {
@@ -1651,6 +1651,39 @@ fn draw_expander(
         let _ = DeleteObject(brush.into());
         let _ = DeleteObject(HGDIOBJ(pen.0));
     }
+}
+
+/// 名前列のテキストを描く（#1470）。
+///
+/// 幅に収まらないファイル名は、語幹側を中間省略して**拡張子を必ず見せる**
+/// （`長いファイル名….txt`）。列を狭めた途端に何のファイルか分からなくなるのを避ける。
+/// 次のいずれかでは従来どおり [`draw_text`] の末尾省略へ倒れる。
+///
+/// - フォルダー（`is_dir`）——残す拡張子という概念が無く、`v1.2` のようなフォルダー名を
+///   拡張子扱いして途中を削るのはただの改悪になる
+/// - 拡張子が無い・詰めても割に合わない（[`fit_with_extension`] の規則）
+///
+/// 矩形は変えない。名前セルの矩形はインラインリネーム（#899 / #1050）の `EDIT` と共有して
+/// いるので、ここを動かすと編集枠がずれる。詰めるのは文字列だけ。
+///
+/// [`fit_with_extension`]: crate::presentation::text_ellipsis::fit_with_extension
+fn draw_name_text(hdc: windows::Win32::Graphics::Gdi::HDC, name: &str, rect: RECT, is_dir: bool) {
+    if rect.right <= rect.left {
+        return;
+    }
+    let fitted = if is_dir {
+        None
+    } else {
+        // 幅は描画と同じ `DrawTextW`（`DT_CALCRECT`）で測る。別の API で測ると丸めがずれ、
+        // 幅ぴったりに組み立てた文字列の末尾——残したはずの拡張子——を `DT_END_ELLIPSIS` が
+        // 食う。`DT_END_ELLIPSIS` は付けたままにして、はみ出しではなく省略へ倒す保険にする。
+        crate::presentation::text_ellipsis::fit_with_extension(
+            name,
+            rect.right - rect.left,
+            |s| unsafe { crate::presentation::text_draw::measure_width(hdc, s) },
+        )
+    };
+    draw_text(hdc, fitted.as_deref().unwrap_or(name), rect, false);
 }
 
 /// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。

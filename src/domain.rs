@@ -8,6 +8,7 @@ pub mod drop_target;
 pub mod error;
 pub mod fs_boundary_path;
 
+pub mod file_name;
 pub mod file_system;
 pub use file_system::*;
 pub mod file_type_group;

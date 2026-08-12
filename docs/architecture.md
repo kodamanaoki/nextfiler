@@ -96,6 +96,7 @@ src/
 │   ├── credential.rs              # 資格情報モデル（Credential）と CredentialStore トレイト
 │   ├── drop_target.rs             # ドロップ可否判定（D&D とメニュー操作で共用）
 │   ├── error.rs                   # AppError 統一エラー型
+│   ├── file_name.rs               # ファイル名の分解規則（語幹と拡張子の境界）
 │   ├── file_system.rs             # FileSystem トレイト・ケイパビリティ群・FileItem 等コアデータ型
 │   ├── fs_boundary_path.rs        # FS 境界パスへの子名連結規約
 │   ├── internet_shortcut.rs       # `.url` の解釈（純粋部分）
@@ -265,6 +266,7 @@ src/
 │   ├── gdiplus.rs                 # GDI+ による角丸のアンチエイリアス描画
 │   ├── glass_buffer.rs            # Mica 延長フレーム上の 32bpp DIB バックバッファ
 │   ├── text_draw.rs               # `DrawTextW` の共通ラッパー
+│   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列の切り詰め）
 │   ├── error_notification.rs      # エラー通知
 │   ├── key_event_filter.rs        # キーイベントのフィルタリング
 │   ├── keyboard_handler.rs        # キーボードハンドラ統合
@@ -294,6 +296,7 @@ src/
 | `watcher.rs`          | 変更監視のケイパビリティ抽象 `WatchableFileSystem` / `DirectoryWatch`（#693）。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
 | `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl を分割） |
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
+| `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列の中間省略（#1470）が共有する |
 | `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダレジストリ（#886）           |
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
@@ -642,6 +645,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `gdiplus.rs`            | GDI+ による角丸のアンチエイリアス描画（#675） |
 | `glass_buffer.rs`       | Mica 延長フレーム上の子ウィンドウ描画用 32bpp DIB バックバッファ（#822） |
 | `text_draw.rs`          | `DrawTextW` の共通ラッパー（空文字列で落ちる問題への対処、#1073） |
+| `text_ellipsis.rs`      | 拡張子を残した中間省略（`DT_*` に無いので自前で組み立てる、#1470） |
 | `error_notification.rs` | エラー通知の表示             |
 | `utils.rs`              | プレゼンテーション層ユーティリティ |
 | `constants.rs`          | 定数定義（レイアウト・タイマー等） |

@@ -18,6 +18,7 @@ pub mod keyboard;
 pub mod motion;
 pub mod panels;
 pub mod text_draw;
+pub mod text_ellipsis;
 pub mod theme;
 pub mod utils;
 pub mod windows;

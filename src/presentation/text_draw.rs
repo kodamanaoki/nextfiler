@@ -11,7 +11,9 @@
 //! モジュールだけにする（グリフ 1 文字を配列リテラルで渡す箇所は空になり得ないため対象外）。
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{DRAW_TEXT_FORMAT, DrawTextW, HDC};
+use windows::Win32::Graphics::Gdi::{
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, HDC,
+};
 
 /// `text` を `rect` へ `format`（`DT_*`）で描く。空文字列なら何もせず `rect` も変更しない。
 ///
@@ -41,12 +43,34 @@ pub unsafe fn draw_text_wide(
     unsafe { DrawTextW(hdc, text, rect, format) }
 }
 
+/// `hdc` に選択中のフォントで `text` を単一行で描くのに要する幅（px）。空文字列は 0。
+///
+/// `GetTextExtentPoint32W` ではなく `DrawTextW` の `DT_CALCRECT` で測る。**測る側と描く側が
+/// 同じ関数**でないと、丸めが 1px ずれただけで描画時に `DT_END_ELLIPSIS` が働き、幅ぴったりに
+/// 組み立てた文字列の末尾が「…」に食われる（名前列の中間省略 #1470 では、残したはずの
+/// 拡張子がここで消える）。
+///
+/// # Safety
+/// `hdc` は有効な DC で、描画用フォントが選択済みであること。
+pub unsafe fn measure_width(hdc: HDC, text: &str) -> i32 {
+    // `DT_CALCRECT` + `DT_SINGLELINE` は入力矩形の幅を無視して必要な幅を書き戻すため、
+    // 呼び出し側があらかじめ広い矩形を用意する必要はない。
+    let mut rect = RECT::default();
+    unsafe {
+        draw_text(
+            hdc,
+            text,
+            &mut rect,
+            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+    }
+    rect.right - rect.left
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DeleteDC,
-    };
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
 
     fn calc_format() -> DRAW_TEXT_FORMAT {
         DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
@@ -105,6 +129,23 @@ mod tests {
             let mut empty: Vec<u16> = Vec::new();
             assert_eq!(draw_text_wide(hdc, &mut empty, &mut rect, calc_format()), 0);
             assert_eq!(rect.bottom, 0);
+            let _ = DeleteDC(hdc);
+        }
+    }
+
+    /// 幅の実測が「入力矩形の広さ」に左右されないこと（#1470）。
+    ///
+    /// `DT_CALCRECT` が入力幅で頭打ちになる実装だと、`RECT::default()`（幅 0）から測った値が
+    /// 常に 0 になり、中間省略の二分探索が「何を入れても収まらない」側へ倒れる。
+    #[test]
+    fn measure_width_does_not_depend_on_the_input_rect() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let one = measure_width(hdc, "M");
+            let many = measure_width(hdc, "MMMMMMMMMM");
+            assert!(one > 0, "幅 0 の矩形から測れていない");
+            assert!(many > one, "文字数に応じて広がっていない: {one} / {many}");
+            assert_eq!(measure_width(hdc, ""), 0, "空文字列は 0");
             let _ = DeleteDC(hdc);
         }
     }
