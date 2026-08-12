@@ -412,8 +412,16 @@ mod tests {
         }
         // 一覧に並ぶ 2 形状は生の値だと確かに隠し扱いになる（症状の再現条件）。
         // ごみ箱そのものは CANMOVE ではなく CANLINK(0x4) を持つので、化ける先はシステム属性。
-        assert!(measured::RECYCLED_FOLDER & 0x2 != 0 && measured::RECYCLED_FILE & 0x2 != 0);
-        assert!(measured::RECYCLE_BIN_ROOT & 0x2 == 0 && measured::RECYCLE_BIN_ROOT & 0x4 != 0);
+        const {
+            assert!(
+                measured::RECYCLED_FOLDER & 0x2 != 0 && measured::RECYCLED_FILE & 0x2 != 0,
+                "ごみ箱の項目は SFGAO_CANMOVE を持つ（変換が無いと隠し扱いになる）"
+            );
+            assert!(
+                measured::RECYCLE_BIN_ROOT & 0x2 == 0 && measured::RECYCLE_BIN_ROOT & 0x4 != 0,
+                "ごみ箱そのものが持つのは CANLINK で、化ける先はシステム属性"
+            );
+        }
     }
 
     #[test]
