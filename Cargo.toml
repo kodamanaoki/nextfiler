@@ -32,6 +32,11 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_Security",
+    # コピー / 移動で ACL・所有者がどうなるかの検証（#1476）。`GetNamedSecurityInfoW` で
+    # DACL と所有者を読み、`ConvertSidToStringSidW` で SID を文字列にして突き合わせる
+    # （アカウント名はロケールとマシン名に依存するため、判定は SID で行う）。ACE を数える
+    # `GetAce` 等の下回りは `Win32_Security` 側にある。
+    "Win32_Security_Authorization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_System_SystemServices",

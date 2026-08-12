@@ -199,6 +199,14 @@ UI スレッドを待たせないこと。
   読み取りは `symlink_metadata` を使う（`std::fs::metadata` は辿る）。SFTP も同じ理由で
   `symlink_metadata` の種別判定を経てから削除する（`sftp_filesystem/provider.rs` の
   `delete_recursive`）。読み書きで対象が食い違うと、Undo がリンク先の旧値をリンク自体へ書く。
+- **アクセス権（ACL）・所有者を自前で書き換えないこと**（#1476）。ローカル FS は
+  `IFileOperation` の `CopyItem` / `MoveItem` へ丸投げし、セキュリティ記述子には触らない。
+  結果として Explorer と同じ規則になる——コピー / 複製は宛先の継承だけを持つ新しいオブジェクトを
+  作り、同一ボリュームの移動は明示 ACE と `SE_DACL_PROTECTED`（継承の遮断）ごと同じオブジェクトを
+  付け替える。**この差は「見えないところで権限が変わる」形の事故なので、実測を
+  `local_filesystem/acl_tests.rs` で固定してある**。転送後に DACL を書き直す実装（宛先の権限を
+  継承し直す等）を足すなら、部分失敗と Undo の扱いを一緒に決めること。ACL を持たない FS
+  （クラウド / 接続型、ACL を保存しない SMB 共有）では、この項目は考慮しなくてよい。
 
 ### 3.5 配線・横断要件
 
