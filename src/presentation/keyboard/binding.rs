@@ -464,8 +464,20 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
 /// 送る）すべきか。**非 Ctrl・非 Alt 束縛が 1 つでもあるキー**を対象にする。
 ///
-/// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）は除外する。これらの単独
-/// 押下はコントロールのページ移動等に使わせ、Ctrl 併用は [`GlobalKeyHandler`] が横取りするため。
+/// 修飾ごとに横取りのレーンが 3 つある。押下時の修飾で引くレーンが決まるので、ある修飾段だけを
+/// 割り当てても他の段の既定は奪われない:
+///
+/// | レーン | 経路 | 判定 |
+/// | --- | --- | --- |
+/// | 修飾なし / `Shift` | `WM_KEYDOWN` | 本関数 |
+/// | `Ctrl` 併用 | `WM_KEYDOWN`（`Ctrl` 押下時のみ） | [`intercept_ctrl_in_view`] |
+/// | `Alt` 併用 | `WM_SYSKEYDOWN` | [`intercept_alt_in_view`] |
+///
+/// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）を本関数から除外するのは、
+/// **単独押下**をコントロールのページ移動等に使わせるため。`Ctrl` 併用側の横取りは
+/// [`intercept_ctrl_in_view`] が担う（#1574。かつては Ctrl レーンが無く、そのキーに非 Ctrl 束縛が
+/// 別に無いと `Ctrl` 専用の割当が丸ごと届かなかった）。既定表の 4 つは
+/// [`GlobalKeyHandler`] が本判定より手前で拾うため、この分担の変更では実挙動が変わらない。
 ///
 /// Alt 専用束縛（履歴移動の `←` / `→`、#1037）も除外する。本関数を引くのは `WM_KEYDOWN` 経路
 /// （[`should_handle_in_list_view`]）で、そこには Alt 併用キーが来ない。含めてしまうと修飾なしの
@@ -490,6 +502,41 @@ fn intercept_in_view_of(table: &[Binding], vkey: u16) -> bool {
     table
         .iter()
         .any(|b| b.chord.key == vkey && !b.chord.ctrl && !b.chord.alt)
+}
+
+/// このキーを **`Ctrl` 併用**でリスト / ツリービューから横取りすべきか（#1574）。
+///
+/// [`intercept_in_view`] の Ctrl 版で、`Ctrl` 束縛のあるキーだけを対象にする。`Ctrl` 併用キーは
+/// `Alt` と違い `WM_KEYDOWN` で届くので、受け口は [`should_handle_in_list_view`] と同じ
+/// per-control ハンドラ経路のまま。**呼び出し側が `Ctrl` 押下時にだけ引く**ことで、`Ctrl` 専用の
+/// 割当が単独押下（`Insert` / `PageUp` などのコントロール既定）を奪わないようにしている。
+///
+/// これが無かったころは、[`intercept_in_view`] が `Ctrl` 束縛を一律に除外していたため
+/// `"Ctrl+F6" = "toggle-hidden"` のような **`Ctrl` 専用の割当が横取りされず dispatch へ届かなかった**
+/// （そのキーに非 `Ctrl` 束縛が別にあるときだけ、そちらのついでで効いていた）。同じ「修飾専用の
+/// 割当」でも `Alt` は [`intercept_alt_in_view`] がテーブルから導出するため効いており、
+/// 非対称になっていた。
+///
+/// `Alt` 併用の束縛は除外する（`WM_SYSKEYDOWN` 経路の担当。`Ctrl+Alt`+英字＝国際配列の AltGr が
+/// この経路へ落ちてこないようにする意味もある）。
+///
+/// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
+pub fn intercept_ctrl_in_view(vkey: u16) -> bool {
+    intercept_ctrl_in_view_of(table(), vkey)
+}
+
+/// [`intercept_ctrl_in_view`] の本体。引く束縛表を明示的に受け取る（[`intercept_in_view_of`] と
+/// 同じ理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+///
+/// **判定は vkey 単位で、`Shift` は見ない。** [`intercept_in_view_of`] と同じ性質で、
+/// `Ctrl+Shift+F6` だけを割り当てると `Ctrl+F6` も横取り対象になり、そちらは未束縛のまま飲み
+/// 込まれる。ここで `Shift` まで見て絞ると、逆に修飾フォールバックが横取りの手前で切れる——
+/// `Ctrl+F6` だけを割り当てた状態で `Ctrl+Shift+F6` を押すと、[`command_for`] は `Shift` を外して
+/// `Ctrl+F6` へ落とせるのに、そこへ届く前に素通ししてしまう。
+fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
+    table
+        .iter()
+        .any(|b| b.chord.key == vkey && b.chord.ctrl && !b.chord.alt)
 }
 
 /// Omnibar / アドレスバーに入力中でも実行してよいコマンド（#906）。
@@ -1023,6 +1070,47 @@ mod tests {
         }
     }
 
+    /// `Ctrl` 併用の横取りレーン（#1574）。`Ctrl` 束縛のあるキーだけを拾う。
+    ///
+    /// 呼び出し側（[`should_handle_in_list_view`]）が `Ctrl` 押下時にだけ引くので、ここが true
+    /// でも単独押下がコントロール既定を失うことはない——その非対称こそが
+    /// [`intercept_in_view`] と分けている理由なので、両者が同じキーで逆の答えを返すことを
+    /// 1 つのテストで押さえる。
+    ///
+    /// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
+    #[test]
+    fn ctrl_lane_intercepts_ctrl_bindings_only() {
+        // 既定の Ctrl 専用束縛（タブ操作）。単独押下側のレーンは false のまま。
+        for key in [VK_INSERT.0, VK_F4.0, VK_PRIOR.0, VK_NEXT.0] {
+            assert!(
+                intercept_ctrl_in_view(key),
+                "key {key:#x} は Ctrl レーンで横取りされるべき"
+            );
+            assert!(
+                !intercept_in_view(key),
+                "key {key:#x} の単独押下はコントロール既定へ素通しすべき"
+            );
+        }
+        // 非 Ctrl 束縛しか持たないコマンドキーは Ctrl レーンの対象外（`Ctrl+K` 等は
+        // 修飾フォールバックで `K` へ落ちるが、横取り自体は非 Ctrl レーンが済ませている）。
+        for key in [KEY_K, VK_SPACE.0, VK_HOME.0, VK_DELETE.0, VK_F5.0] {
+            assert!(
+                !intercept_ctrl_in_view(key),
+                "key {key:#x} に Ctrl 束縛は無い"
+            );
+            assert!(intercept_in_view(key));
+        }
+        // Alt 専用束縛（履歴移動）は WM_SYSKEYDOWN 経路の担当なので、どちらのレーンにも載らない。
+        for key in [VK_LEFT.0, VK_RIGHT.0] {
+            assert!(!intercept_ctrl_in_view(key));
+            assert!(!intercept_in_view(key));
+            assert!(intercept_alt_in_view(key));
+        }
+        // 未割当キーはどのレーンにも載らない。
+        assert!(!intercept_ctrl_in_view(KEY_W));
+        assert!(!intercept_ctrl_in_view(VK_END.0));
+    }
+
     #[test]
     fn viewer_key_resolves_in_both_scopes() {
         // `V` はフォーカス非依存（#855）。対象の選び方はコントローラー側がフォーカスで決める。
@@ -1443,7 +1531,8 @@ mod tests {
         /// `Ctrl` 段・`Alt` 段は帯ごと事情が違い、chord 単位で「空き」を列挙しても読者の役に
         /// 立たないため定義域から外して散文で説明する（keyboard.md の
         /// 「`Ctrl` 段・`Alt` 段」）——`Ctrl`+英字は 26 文字とも恒久予約、`Ctrl` 専用の割当は
-        /// そのキーに非 `Ctrl` 束縛が無いと [`intercept_in_view`] に拾われず届かない、
+        /// [`intercept_ctrl_in_view`] のレーンで効くが `Ctrl`+矢印だけは
+        /// [`is_navigation_key`](key_mapping::is_navigation_key) の素通しに先に捕まる（#1575）、
         /// `Alt`+英字はメニューバーのニーモニックを奪う、といった具合。
         fn domain() -> Vec<Chord> {
             let keys = (0x41..=0x5Au16) // A-Z

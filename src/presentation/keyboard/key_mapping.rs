@@ -48,7 +48,17 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
 /// 予約キー（`Insert`/`F4` の単独押下）だけを明示的に併記する。Ctrl+英字 / 検索中英字は
 /// インクリメンタルサーチのため常に横取りする。
 ///
+/// `Ctrl` 束縛は [`binding::intercept_ctrl_in_view`] という別レーンで、**`Ctrl` 押下時にだけ**
+/// 引く（#1574）。押下している修飾で引くレーンを分けるのが要点で、`Ctrl` 束縛を
+/// [`binding::intercept_in_view`] 側へ混ぜると単独押下（`Insert` / `PageUp` のコントロール既定）
+/// まで奪ってしまう。逆にレーンごと無いと、`Ctrl` 専用の割当がそのキーに非 `Ctrl` 束縛が無い限り
+/// 届かない。`Alt` 束縛は `WM_SYSKEYDOWN` で届くのでここではなく
+/// [`KeyEventFilter`](crate::presentation::key_event_filter) が
+/// [`binding::intercept_alt_in_view`] で引く。
+///
 /// [`binding::intercept_in_view`]: super::binding::intercept_in_view
+/// [`binding::intercept_ctrl_in_view`]: super::binding::intercept_ctrl_in_view
+/// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
 pub fn should_handle_in_list_view(
     vkey: u16,
     ctrl_pressed: bool,
@@ -57,6 +67,12 @@ pub fn should_handle_in_list_view(
 ) -> bool {
     // 束縛テーブルに非 Ctrl 束縛のあるコマンドキー。
     if super::binding::intercept_in_view(vkey) {
+        return true;
+    }
+
+    // Ctrl 束縛のあるコマンドキー（#1574）。押下時に Ctrl が無ければ引かないので、単独押下は
+    // 上の判定どおりコントロール既定へ素通しする。
+    if ctrl_pressed && super::binding::intercept_ctrl_in_view(vkey) {
         return true;
     }
 
@@ -130,6 +146,39 @@ mod tests {
         // コマンドとして横取りしない（横取りすると handler.rs に処理が無く no-op になる）。
         assert!(!should_handle_in_list_view(VK_PRIOR.0, false, false, false));
         assert!(!should_handle_in_list_view(VK_NEXT.0, false, false, false));
+    }
+
+    /// `Ctrl` 束縛のあるキーは **`Ctrl` 押下時にだけ**横取りする（#1574）。
+    ///
+    /// 既定表で `Ctrl` 専用束縛を持つのはタブ操作の 4 キーだけなので、それを代表に取る
+    /// （実機ではこの 4 つを `GlobalKeyHandler` が手前で消費するため、ここが true になっても
+    /// 挙動は変わらない。ユーザーが `[keybindings]` へ書いた `Ctrl` 専用の割当が届くように
+    /// なるのが本題で、そちらは `merge` の
+    /// `binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key` が見る）。
+    ///
+    /// `ctrl_pressed` のゲートを外すと単押しの `PageUp` / `PageDown` がコントロール既定の
+    /// ページ移動を失う——下段の assert がその変異を捕まえる。
+    #[test]
+    fn test_should_handle_in_list_view_ctrl_only_bindings() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_NEXT, VK_PRIOR};
+        for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0] {
+            assert!(
+                should_handle_in_list_view(vkey, true, false, false),
+                "Ctrl+{vkey:#x} は横取りされるべき"
+            );
+        }
+        // 単押しは従来どおりコントロール既定へ素通しする（`Insert` は束縛テーブル外の
+        // ハードコード予約で横取りされ続けるので、ここでは対象外。#1576）。
+        for vkey in [VK_PRIOR.0, VK_NEXT.0] {
+            assert!(
+                !should_handle_in_list_view(vkey, false, false, false),
+                "単押しの {vkey:#x} は素通しすべき"
+            );
+        }
+        // Ctrl 束縛を持たない空きキーは Ctrl を押しても横取りしない（英字でないので
+        // インクリメンタルサーチの経路にも乗らない）。
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
+        assert!(!should_handle_in_list_view(VK_F6.0, true, false, false));
     }
 
     #[test]
