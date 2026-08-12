@@ -1655,6 +1655,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // プレビューの文字コード指定（#1361）。ここで開くのはポップアップだけなので常に有効にし、
+    // 「テキストを表示していない」はコントローラー側がトーストで返す（#867 と同じ扱い。
+    // 有効条件へ「いまテキストを表示中か」を入れると `CommandContext` がプレビューの内部状態を
+    // 抱え、選択が動くたびの評価に持ち込まれる）。
+    Command {
+        id: menu::IDM_PREVIEW_ENCODING,
+        name: "preview-encoding",
+        name_key: "cmd-preview-encoding",
+        menu_key: Some("menu-preview-encoding"),
+        glyph: None,
+        accel_key: None,
+        // `charset` は文字コード一般を指す語だが、これを扱うコマンドは他に無いので競合しない。
+        aliases: &["charset", "codepage"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_APPLY_VIEWPROPS,
         name: "apply-view-props",

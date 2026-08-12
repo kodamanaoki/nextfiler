@@ -19,15 +19,19 @@
 //!
 //! [`QuickLookController`]: super::QuickLookController
 
-use crate::application::preview::{MetaReason, PreviewRequest, PreviewResult};
+use crate::application::preview::{
+    self, DecodeOptions, MetaReason, PreviewRequest, PreviewResult, PreviewText, TextEncoding,
+};
 use crate::domain::FileType;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::{
     PreviewColors, PreviewContent, PreviewDetails, PreviewHost,
 };
 use crate::presentation::utils::format_size;
 use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::layout_state::PreviewTextSource;
 use windows::Win32::Foundation::HWND;
 
 pub struct PreviewController;
@@ -154,9 +158,12 @@ impl PreviewController {
             is_virtual,
         };
 
-        // 世代を進め、旧ジョブをキャンセルしてから新規投入する。
+        // 世代を進め、旧ジョブをキャンセルしてから新規投入する。文字コードの手動指定（#1361）は
+        // 表示対象が変わった時点で解除する——指定は「いま化けているこのファイルを読み直す」ための
+        // 救済であって、以後のすべてのファイルへ効かせる設定ではない。
         let target = Self::bump_generation(state);
         Self::cancel_in_flight(state);
+        Self::forget_text_source(state);
         if let Some(jm) = state.services.job_manager.as_ref() {
             let job_id =
                 jm.request_preview(target, request, state.services.preview_resolver.clone());
@@ -326,10 +333,185 @@ impl PreviewController {
         if state.ui.layout_state.preview_in_flight == Some(payload.job_id) {
             state.ui.layout_state.preview_in_flight = None;
         }
+        // テキストだけは別扱いにする。復号元のバイト列を憶えておき、文字コードの指定（#1361）で
+        // 読み直さずに復号し直せるようにするため。
+        if let PreviewResult::Text(text) = payload.result {
+            state.ui.layout_state.preview_encoding_override = None;
+            state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
+                raw: text.raw.clone(),
+                truncated: text.truncated,
+                encoding: text.encoding,
+                // 届いた時点の結論がそのまま「自動判別ならこうなる」の値になる。
+                detected: text.encoding,
+            });
+            Self::show_text(state, text);
+            return;
+        }
+        Self::forget_text_source(state);
         let content = Self::map_result(payload.result);
         if let Some(host) = Self::target_host(state) {
             host.set_content(content);
         }
+    }
+
+    // ─── 文字コードの手動指定（#1361）─────────────────────────────────────
+
+    /// 「文字コードを指定して再表示」（`IDM_PREVIEW_ENCODING`）。候補のポップアップを出し、
+    /// 選ばれた文字コードで**読み直さずに**復号し直す。
+    ///
+    /// テキストを表示していないときはトーストで返す。有効条件（`Command::enabled`）で塞がないのは
+    /// #867 と同じ理由で、`CommandContext` にプレビューの内部状態を持ち込まないため。
+    pub fn open_encoding_menu(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let Some(source) = state.ui.layout_state.preview_text_source.clone() else {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-preview-encoding-unavailable"
+                )));
+            }
+            return;
+        };
+        let current = state.ui.layout_state.preview_encoding_override;
+        let Some(index) = Self::show_encoding_menu(state, window, &source, current) else {
+            return;
+        };
+        let Some(choice) = Self::encoding_for_index(index) else {
+            return;
+        };
+        Self::apply_encoding(state, choice);
+    }
+
+    /// ポップアップの並び順 index を指定へ写す（#1361）。
+    ///
+    /// 先頭は「自動判別へ戻す」なので `Some(None)`、以降が [`TextEncoding::ALL`] の並び。
+    /// 範囲外（帯は取れたが候補が無い）は `None` で、何もしない。
+    ///
+    /// 純関数にしてあるのは、この対応こそが「選んだのと違う文字コードで読み直す」ずれの
+    /// 発生源だから（帯 → index は `menu::encoding_cmd_index` が別に見張っている）。
+    fn encoding_for_index(index: usize) -> Option<Option<TextEncoding>> {
+        match index {
+            0 => Some(None),
+            n => TextEncoding::ALL.get(n - 1).copied().map(Some),
+        }
+    }
+
+    /// 候補のポップアップを出し、選ばれた項目の index を返す。閉じただけなら `None`。
+    ///
+    /// 表示位置は**描画先ホストの左上**にする。コマンドパレットやキーからも開くので、マウス
+    /// カーソル位置に出すと「別モニターのどこか」に開きうる（#867 と同じ判断）。右クリックで
+    /// 開いた場合もプレビューの角なので、目線からは遠くない。
+    fn show_encoding_menu(
+        state: &mut WindowState,
+        window: HWND,
+        source: &PreviewTextSource,
+        current: Option<TextEncoding>,
+    ) -> Option<usize> {
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
+
+        let anchor = Self::popup_anchor(state, window);
+        let mut builder = MenuBuilder::new_popup()
+            .ok()?
+            .with_icon_style(MenuIconStyle::from_tokens(
+                state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.scale(16),
+            ))
+            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+
+        // 先頭は「自動判別へ戻す」。判別結果を併記して、戻したときに何になるかを見せる。
+        builder = builder.add_check_item(
+            menu::ENCODING_CMD_FIRST,
+            &crate::fl!(
+                "preview-encoding-auto",
+                encoding = source.detected.label().to_string()
+            ),
+            current.is_none(),
+            true,
+        );
+        builder = builder.add_separator();
+        for (index, encoding) in TextEncoding::ALL.iter().enumerate() {
+            builder = builder.add_check_item(
+                menu::ENCODING_CMD_FIRST + 1 + index,
+                encoding.label(),
+                current == Some(*encoding),
+                true,
+            );
+        }
+
+        let cmd = builder.show_popup(window, anchor.0, anchor.1);
+        let h_menu = builder.build();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+        }
+        cmd.ok().and_then(menu::encoding_cmd_index)
+    }
+
+    /// ポップアップを出す画面座標（描画先ホストの左上から少し内側）。ホストがまだ無ければ
+    /// ウィンドウの左上へ落とす。
+    fn popup_anchor(state: &mut WindowState, window: HWND) -> (i32, i32) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let offset = state.ui.theme_state.theme.scale(8);
+        let target = Self::target_host(state)
+            .map(|host| host.hwnd())
+            .filter(|hwnd| !hwnd.0.is_null())
+            .unwrap_or(window);
+
+        let mut rect = RECT::default();
+        // SAFETY: 有効なウィンドウハンドルと、書き込み先の RECT を渡している。
+        if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+            return (0, 0);
+        }
+        (rect.left + offset, rect.top + offset)
+    }
+
+    /// 保持している生バイト列を指定の文字コードで復号し直して描き直す（#1361）。
+    ///
+    /// `forced` が `None`（自動判別へ戻す）のときは、判別をやり直さず**届いた時点の結論**
+    /// （[`PreviewTextSource::detected`]）を使う。判別に必要な ANSI コードページは OS に触れる
+    /// infrastructure 層でしか引けないため、ここで判別を再現しようとすると既定値がずれる。
+    fn apply_encoding(state: &mut WindowState, forced: Option<TextEncoding>) {
+        let Some(source) = state.ui.layout_state.preview_text_source.clone() else {
+            return;
+        };
+        let encoding = forced.unwrap_or(source.detected);
+        let decoded = preview::decode_text_from(
+            source.raw.clone(),
+            source.truncated,
+            DecodeOptions {
+                forced: Some(encoding),
+                // 指定があるので自動判別は走らず、この値は参照されない。
+                ansi_default: encoding,
+            },
+        );
+        state.ui.layout_state.preview_encoding_override = forced;
+        state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
+            encoding: decoded.encoding,
+            ..source
+        });
+        Self::show_text(state, decoded);
+    }
+
+    /// 復号済みテキストをホストへ描き、詳細ストリップの「文字コード」行を更新する。
+    fn show_text(state: &mut WindowState, text: PreviewText) {
+        let encoding = text.encoding;
+        let body = Self::text_body(text);
+        if let Some(host) = Self::target_host(state) {
+            host.set_content(PreviewContent::Text(body));
+            host.upsert_detail_row(
+                crate::fl!("preview-details-encoding"),
+                encoding.label().to_string(),
+            );
+        }
+    }
+
+    /// テキストの復号元と手動指定を捨てる（#1361）。表示対象が変わった / テキスト以外を表示した
+    /// ときに呼ぶ。これが `None` であること自体が「文字コードを指定できない状態」を意味する。
+    fn forget_text_source(state: &mut WindowState) {
+        state.ui.layout_state.preview_text_source = None;
+        state.ui.layout_state.preview_encoding_override = None;
     }
 
     /// プレビュー表示中に選択が消えた/フォルダー移動した等でクリアする。詳細ストリップも消す。
@@ -402,6 +584,8 @@ impl PreviewController {
     pub fn invalidate(state: &mut WindowState) {
         Self::bump_generation(state);
         Self::cancel_in_flight(state);
+        // 表示していたテキストはもう対象ではないので、文字コードの指定も一緒に捨てる（#1361）。
+        Self::forget_text_source(state);
     }
 
     /// ホスト未生成なら生成する。配色は生成時点のテーマから導出して渡す（#1109）。以降のテーマ
@@ -450,14 +634,9 @@ impl PreviewController {
     fn map_result(result: PreviewResult) -> PreviewContent {
         match result {
             PreviewResult::Image(bmp) => PreviewContent::Image(bmp),
-            PreviewResult::Text(t) => {
-                let mut body = t.text;
-                if t.truncated {
-                    body.push_str("\n\n");
-                    body.push_str(&crate::fl!("preview-truncated"));
-                }
-                PreviewContent::Text(body)
-            }
+            // 通常はここへ来ない（テキストは `handle_preview_ready` が復号元ごと憶えるため
+            // 手前で分岐する）。到達しても同じ本文になるよう、整形は `text_body` に一本化する。
+            PreviewResult::Text(t) => PreviewContent::Text(Self::text_body(t)),
             // OS の IPreviewHandler でホストする（PDF 等、#849）。実ホスティングは PreviewHost が
             // UI スレッドで行い、失敗時は同梱のフォールバック（メタ表示）へ落とす。
             PreviewResult::Handler(h) => PreviewContent::Handler {
@@ -468,6 +647,17 @@ impl PreviewController {
             },
             PreviewResult::Meta(m) => Self::meta_content(m),
         }
+    }
+
+    /// 表示する本文（末尾の「…（以下省略）」注記まで）。初回表示と文字コード指定後の再表示
+    /// （#1361）で同じ整形を通す。
+    fn text_body(text: PreviewText) -> String {
+        let mut body = text.text;
+        if text.truncated {
+            body.push_str("\n\n");
+            body.push_str(&crate::fl!("preview-truncated"));
+        }
+        body
     }
 
     /// メタ情報を描画内容（`PreviewContent::Meta`）へ変換する（i18n 済み）。フォールバック表示と
@@ -486,5 +676,61 @@ impl PreviewController {
             title: m.display_name,
             lines,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ポップアップの並びと index → 指定の対応が一致していること（#1361）。
+    ///
+    /// ずれると「選んだのと違う文字コードで読み直す」形で現れ、しかも化けたまま表示されるので
+    /// 気付きにくい。`show_encoding_menu` が項目を積む式（先頭に自動判別、以降
+    /// [`TextEncoding::ALL`] の順）と同じ形でなぞる。
+    #[test]
+    fn encoding_index_matches_the_popup_order() {
+        assert_eq!(PreviewController::encoding_for_index(0), Some(None));
+        for (index, encoding) in TextEncoding::ALL.iter().enumerate() {
+            assert_eq!(
+                PreviewController::encoding_for_index(index + 1),
+                Some(Some(*encoding)),
+                "index {} は {} を指すこと",
+                index + 1,
+                encoding.label()
+            );
+        }
+    }
+
+    /// 候補の末尾より後ろの index は何も指さないこと。帯（16 枠）は候補より広いので、
+    /// 帯の中でも候補の無い index が届きうる。
+    #[test]
+    fn index_beyond_the_candidates_selects_nothing() {
+        assert_eq!(
+            PreviewController::encoding_for_index(TextEncoding::ALL.len() + 1),
+            None
+        );
+        assert_eq!(
+            PreviewController::encoding_for_index(menu::ENCODING_CMD_CAPACITY - 1),
+            None
+        );
+    }
+
+    /// ポップアップに積む id が帯へ収まること（#1361）。溢れると末尾の候補の id が隣の帯へ
+    /// はみ出し、`command_bands_are_mutually_disjoint` が守る境界の外で誤発火する。
+    #[test]
+    fn every_popup_item_stays_inside_the_band() {
+        let last_id = menu::ENCODING_CMD_FIRST + TextEncoding::ALL.len();
+        assert!(
+            last_id <= menu::ENCODING_CMD_LAST,
+            "候補 {} 件（＋自動判別）が帯（{:#x}..={:#x}）へ収まらない",
+            TextEncoding::ALL.len(),
+            menu::ENCODING_CMD_FIRST,
+            menu::ENCODING_CMD_LAST
+        );
+        assert_eq!(
+            menu::encoding_cmd_index(last_id),
+            Some(TextEncoding::ALL.len())
+        );
     }
 }

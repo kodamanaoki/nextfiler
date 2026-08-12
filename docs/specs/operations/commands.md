@@ -236,6 +236,7 @@ args = "$D $O"
 | `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | 隠しファイルの表示切替 | ○ |
 | `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |
 | `toggle-quick-look` | `quick-look` `popup` | クイックルックの表示切替 | ○ |
+| `preview-encoding` | `charset` `codepage` | プレビューの文字コードを指定 | ○ |
 | `apply-view-props` | — | このフォルダー以下すべてに表示設定を適用 | — |
 | `settings` | `config` `preferences` `options` | 設定 | ○ |
 | `about` | — | バージョン情報 | — |
