@@ -36,6 +36,42 @@ pub struct LayoutState {
     /// 「いま化けているこのファイルを読み直す」ための救済であって、以後のすべてのファイルへ
     /// 効かせる設定ではない（Issue #1361 の「表示中のみ有効・永続化しない」）。
     pub preview_encoding_override: Option<TextEncoding>,
+    /// 直前にプレビューへ出した対象（#1569）。`PreviewController::update_for_selection` が
+    /// 「同じものを出し直さない」判定に使う。
+    pub preview_shown: Option<PreviewShown>,
+}
+
+/// プレビューへ出している対象の同一性（#1569）。
+///
+/// **持つのは描画に効く値だけ**にしてある。プレビューの追随は `ILVN_COMMAND_TARGET_CHANGED`
+/// のほかにフォルダー移動の確定点（`DirectoryListingController`）からも走るため、同じものを
+/// 出し直さない判定がここに要る。判定を「選択が変わったか」ではなく「**出すものが変わったか**」
+/// で行うので、再列挙（F5 / ファイル監視）でプレビューが作り直されて「読み込み中」が挟まったり、
+/// 文字コードの手動指定（#1361）が解除されたりしない。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PreviewShown {
+    /// 2 件以上の選択 → ダイジェスト。描画に効くのは件数と合計サイズだけ。
+    Multi { count: usize, total_size: u64 },
+    /// 単一ファイル → 内容＋詳細。中身が変われば出し直せるよう、サイズ・更新日時・属性まで含む
+    /// （詳細ストリップに出る値でもある）。
+    File {
+        path: std::path::PathBuf,
+        name: String,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+        attributes: u32,
+    },
+    /// フォーカス中のフォルダー → フォルダー情報（名前＋種類＋更新日時）。
+    Folder {
+        path: std::path::PathBuf,
+        name: String,
+        modified: Option<std::time::SystemTime>,
+    },
+    /// 対象なし → 現在フォルダーの情報（名前＋種類＋項目数）。
+    ///
+    /// `VirtualPath` は `PartialEq` を持たない（かつ `PathBuf` 比較はドライブルートで取り違える
+    /// #958）ので、同一性は正規化 URL で持つ。
+    CurrentFolder { url: String, item_count: usize },
 }
 
 /// 再デコード用に保持するテキストプレビューの素材（#1361）。
@@ -69,6 +105,7 @@ impl Default for LayoutState {
             preview_in_flight: None,
             preview_text_source: None,
             preview_encoding_override: None,
+            preview_shown: None,
         }
     }
 }

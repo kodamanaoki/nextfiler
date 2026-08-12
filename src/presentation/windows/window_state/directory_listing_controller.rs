@@ -631,6 +631,17 @@ impl DirectoryListingController {
         // 中身が変わっていないのに `git` を起こす理由が無い）。
         super::OverlayController::refresh_for_pane(state, pane_index);
 
+        // 一覧が入れ替わったのでプレビューを新しい一覧の対象へ合わせ直す（#1569）。選択の移動で
+        // 飛ぶ `ILVN_COMMAND_TARGET_CHANGED` は表示 index の差分でしか飛ばず、`IDM_NAV_UP` の
+        // ように移動前後で index が一致すると 1 度も飛ばない＝移動前のファイルのプレビューが残る。
+        // 出すものが変わらなければ `update_for_selection` 側で弾かれるので、同じフォルダーの
+        // 再列挙（F5 / ファイル監視）でジョブを投げ直すことはない。
+        //
+        // アクティブペインに限るのは、背景ペインの再列挙にプレビューを奪わせないため。
+        if pane_index == state.ui.pane_manager.active_pane_index() {
+            super::PreviewController::update_for_selection(state, pane_index);
+        }
+
         Ok(())
     }
 
@@ -1218,6 +1229,11 @@ impl DirectoryListingController {
                 } else {
                     StatusUiController::refresh_address_drive_bar(state, true);
                 }
+                // 初回バッチで一覧は遷移先のものへ差し替わっている。プレビューもここで追随させる
+                // （#1569）。完了時（`apply_items_to_pane`）だけに任せると、列挙の長いフォルダー
+                // では**その間ずっと遷移元のファイル**が本文と詳細ごと残る。最終的な選択の復帰で
+                // 対象が変わればそこで出し直され、変わらなければ弾かれる。
+                super::PreviewController::update_for_selection(state, pane_idx);
             }
             StatusUiController::update_status_bar(state);
         }
