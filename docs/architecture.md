@@ -688,7 +688,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 
 | 依存元                                     | 依存先と理由                                                        |
 | ------------------------------------------ | ------------------------------------------------------------------- |
-| `navigator/scheme_provider.rs` / `scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
+| `navigator/scheme_provider.rs` / `navigator/scheme_registry.rs` | 各スキームの `FileSystem` を**構築する**のが仕事のため、具象 FS 型と疑似ルートのパス定数を参照する |
 | `navigator/filesystem_router.rs` / `navigator.rs` | SFTP/FTP/WebDAV/S3 の接続ホルダー型（`SftpConnections` 等）を受け取る |
 | `navigator/ancestry.rs`                    | 疑似ルートのパス定数（`CLOUD_ROOT_PATH` 等）で祖先チェーンの断絶を埋める |
 | `navigator/item_location.rs`               | 疑似ルートのパス定数（`PINNED_ROOT_PATH`）で合成一覧かを判定する |
@@ -707,6 +707,10 @@ Domain のみに依存し、Win32 にも具象 FS にも触れないため、`Mo
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs`）は
 既定バックエンド実装などを指す **doc コメントのリンクだけ**でコード上の依存ではない。
 実依存は上の表の 10 モジュールがすべて。
+
+表の「依存元」は `src/application/` からの相対パスで書く。この一覧と本節の散文中の件数は
+`tests/architecture_dependency_doc_test.rs` が実参照と突き合わせており、モジュールが増減した
+まま表を直し忘れると `cargo test` が落ちる（#1544）。
 
 ---
 
