@@ -426,10 +426,17 @@ mod live_shell_tests {
             "非対応として扱う（得られたのは {err:?}）"
         );
         // 文言に載るのは表示名。解析名（フルパス）をそのまま出さない。
+        //
+        // 拡張子まで固定してはならない。`SIGDN_NORMALDISPLAY` は Explorer の「登録されている
+        // 拡張子は表示しない」設定に従うので、既知の拡張子（`.txt`）は環境によって落ちる
+        // （既定は非表示、この開発機は表示）。固定するとその設定でテストが割れる。
         let AppError::ShellEnumUnsupported(name) = err else {
             unreachable!()
         };
-        assert_eq!(name, "not_a_folder.txt");
+        assert!(
+            name.starts_with("not_a_folder") && !name.contains('\\'),
+            "表示名が載る（得られたのは {name:?}）"
+        );
     }
 
     #[test]
