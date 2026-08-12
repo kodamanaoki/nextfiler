@@ -206,6 +206,15 @@ impl DecodeOptions {
             ansi_default,
         }
     }
+
+    /// 手動指定（#1361）。指定があるかぎり自動判別は走らないので、ANSI 既定は参照されない
+    /// （呼び出し側に「使われない値」を選ばせないためのコンストラクタ）。
+    pub fn forced(encoding: TextEncoding) -> Self {
+        Self {
+            forced: Some(encoding),
+            ansi_default: encoding,
+        }
+    }
 }
 
 impl Default for DecodeOptions {
@@ -517,10 +526,7 @@ mod tests {
 
     /// 手動指定（#1361）。ANSI 既定は指定があるかぎり参照されない。
     fn forced(encoding: TextEncoding) -> DecodeOptions {
-        DecodeOptions {
-            forced: Some(encoding),
-            ansi_default: TextEncoding::Windows1252,
-        }
+        DecodeOptions::forced(encoding)
     }
 
     #[test]

@@ -364,7 +364,13 @@ impl PreviewController {
     pub fn open_encoding_menu(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let Some(source) = state.ui.layout_state.preview_text_source.clone() else {
+        // 描画先が 1 つも無い（右ペイン非表示かつ Quick Look も閉じている）なら、復号元が残って
+        // いても指定のしようがない。ペインを閉じても `preview_text_source` はそのままなので、
+        // ここを見ないと「メニューは開くのに何も起きない」になる。
+        let source = Self::is_active(state)
+            .then(|| state.ui.layout_state.preview_text_source.clone())
+            .flatten();
+        let Some(source) = source else {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
                     "toast-preview-encoding-unavailable"
@@ -480,11 +486,7 @@ impl PreviewController {
         let decoded = preview::decode_text_from(
             source.raw.clone(),
             source.truncated,
-            DecodeOptions {
-                forced: Some(encoding),
-                // 指定があるので自動判別は走らず、この値は参照されない。
-                ansi_default: encoding,
-            },
+            DecodeOptions::forced(encoding),
         );
         state.ui.layout_state.preview_encoding_override = forced;
         state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
