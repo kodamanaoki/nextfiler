@@ -15,6 +15,14 @@ pub struct ConfigRepository {
     /// 原本を上書きして消す**。保存を止めるほうは設定が 1 回分保存されないだけで、
     /// 書いた設定は手元に残る。
     save_blocked: AtomicBool,
+    /// このセッションの `.bak` を確定させた（#1446）。真になると以降の
+    /// [`ConfigStore::save`] は `config.toml.bak` を触らない。
+    ///
+    /// **1 世代のバックアップは「起動前の内容」で固定する。** save のたびに回転させると、
+    /// 設定が既定へ落ちた起動でまさに事故が起きたときに、同じセッションの 2 回目の save
+    /// （終了時のウィンドウ位置など）が**救えていた原本を既定値で上書きする**。保存は
+    /// 頻繁に走るので、それでは救出できる時間が数秒しか残らない。
+    backup_taken: AtomicBool,
 }
 
 impl ConfigStore for ConfigRepository {
@@ -46,6 +54,9 @@ impl ConfigStore for ConfigRepository {
     /// 読めなかった原本を退避できていないあいだ（`save_blocked`）は書き込みを拒否する。
     /// この状態で書くと、既定へ落ちた `AppConfig` が唯一残っている原本を上書きして消すため
     /// （#1290）。
+    ///
+    /// 上書きの前に、起動前の内容を 1 世代だけ `config.toml.bak` へ残す
+    /// （[`back_up_before_overwrite`](ConfigRepository::back_up_before_overwrite), #1446）。
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         if self.save_blocked.load(Ordering::Relaxed) {
             return Err(format!(
@@ -58,6 +69,7 @@ impl ConfigStore for ConfigRepository {
         let mut config = config.clone();
         config.version = CURRENT_CONFIG_VERSION;
         let content = serialize_config(&config)?;
+        self.back_up_before_overwrite(content.as_bytes());
         fs::write(&self.file_path, content)?;
         Ok(())
     }
@@ -125,7 +137,19 @@ impl ConfigRepository {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
             save_blocked: AtomicBool::new(false),
+            backup_taken: AtomicBool::new(false),
         }
+    }
+
+    /// 設定ファイルと同じ場所の `<元の名前><suffix>` を組み立てる。
+    ///
+    /// `set_extension` ではなく [`OsString::push`] なのは、`config.toml` の `.toml` を
+    /// 落とさず末尾へ足すため（`config.toml.bak` であって `config.bak` ではない）。
+    /// 非 UTF-8 のパスでも壊れないよう `OsString` のまま扱う。
+    fn sibling_with_suffix(&self, suffix: &str) -> PathBuf {
+        let mut name = self.file_path.clone().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
     }
 
     /// 設定を読み込み、**設定全体が既定へ落ちたか**も併せて返す（#1290）。
@@ -137,7 +161,20 @@ impl ConfigRepository {
     /// `Path::exists()` は使わない——metadata の取得失敗も `false` へ潰すため、ACL や
     /// 一時的な I/O エラーで読めないだけの既存ファイルが「無い」に化け、通知も退避も
     /// されないまま既定で上書きされる。`ErrorKind::NotFound` だけを欠損として扱う。
+    ///
+    /// 失敗したときは併せて `.bak` の世代を確定させる（#1446）——読めなかった原本は
+    /// `.invalid` が持つので、`.bak` には**前世代の読めていた内容**を残したい。両方に同じ
+    /// 壊れた中身を入れると、健全だった設定を持つ退避先が 1 つも無くなる。
     pub fn load_reporting(&self) -> (AppConfig, Option<ConfigLoadFailure>) {
+        let outcome = self.load_outcome();
+        if outcome.1.is_some() {
+            self.backup_taken.store(true, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// [`load_reporting`](Self::load_reporting) の本体（読み込みと migration）。
+    fn load_outcome(&self) -> (AppConfig, Option<ConfigLoadFailure>) {
         let content = match fs::read_to_string(&self.file_path) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -210,10 +247,78 @@ impl ConfigRepository {
         backup
     }
 
+    /// 上書きの前に、いま置かれている設定ファイルを `<元の名前>.bak` へ 1 世代だけ残す（#1446）。
+    ///
+    /// # `.invalid`（#1290）との役割分担
+    ///
+    /// `.invalid` は**読めなかった**原本を起動時に 1 回だけ退避する。`.bak` が守るのはその逆で、
+    /// **load は成功するのに内容が失われる**経路——手書きのコメントや `AppConfig` が知らない
+    /// キーは保存のたびに struct 由来の出力へ置き換わって消えるし、`path` を欠く
+    /// `registered_folders` のエントリは黙って捨てられたまま確定する。アプリの実行中に手で
+    /// 編集した内容も終了時の保存で上書きされる。
+    ///
+    /// # 世代は起動につき 1 つ
+    ///
+    /// 最初の save で確定させ、以降の save では触らない（`backup_taken`）。保存は頻繁に
+    /// 走るので、save のたびに回転させると救えていた原本がすぐ流れてしまう。
+    ///
+    /// 書く内容が現ファイルと同じなら世代を消費しない——無変更の save で `.bak` を
+    /// `config.toml` の複製に劣化させないため。判定も保全もバイト列で行う（文字列にすると
+    /// 非 UTF-8 の手書きファイルを取りこぼす）。
+    ///
+    /// ファイルが無いときは残す原本が無いので、そのまま世代を確定させる（初回起動）。
+    /// 欠損判定に `Path::exists()` を使わないのは [`load_outcome`](Self::load_outcome) と
+    /// 同じ理由で、`ErrorKind::NotFound` だけを欠損として扱う。
+    ///
+    /// # 失敗しても save は止めない
+    ///
+    /// `.invalid` の退避失敗が `save_blocked` を立てるのは、それが**唯一残っている原本**
+    /// だからで、ここは事情が違う。上書きされようとしている内容は健全に読めたものであり、
+    /// バックアップを作れないことを理由に保存を止めると、`.bak` が読み取り専用になっている
+    /// だけで設定を二度と保存できなくなる。warn ログに残して保存は続ける。
+    ///
+    /// **1 世代なので、事故に気づかず再起動すると `.bak` も失われる**（新しいセッションの
+    /// 最初の save が回転させる）。多世代管理は行わない方針（#1446）。
+    fn back_up_before_overwrite(&self, next_content: &[u8]) {
+        if self.backup_taken.load(Ordering::Relaxed) {
+            return;
+        }
+        let current = match fs::read(&self.file_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 初回起動。以降このセッションで書かれるのは自分が書いた内容なので、
+                // 世代として残す意味がない。
+                self.backup_taken.store(true, Ordering::Relaxed);
+                return;
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to read {} for backup; saving without one: {:?}",
+                    self.file_path.display(),
+                    e
+                );
+                return;
+            }
+        };
+        if current == next_content {
+            // 内容が変わらない save。世代は次の実変更のために取っておく。
+            return;
+        }
+        let backup = self.sibling_with_suffix(".bak");
+        match fs::write(&backup, &current) {
+            Ok(()) => {
+                log::info!("Backed up the previous config to {}", backup.display());
+                self.backup_taken.store(true, Ordering::Relaxed);
+            }
+            Err(e) => {
+                // 保存は止めない（上の doc コメント参照）。
+                log::warn!("Failed to back up config to {}: {:?}", backup.display(), e);
+            }
+        }
+    }
+
     fn preserve_unreadable(&self) -> Option<PathBuf> {
-        let mut name = self.file_path.clone().into_os_string();
-        name.push(".invalid");
-        let backup = PathBuf::from(name);
+        let backup = self.sibling_with_suffix(".invalid");
         match fs::copy(&self.file_path, &backup) {
             Ok(_) => {
                 log::warn!(
@@ -812,6 +917,212 @@ path = 'C:\\Projects'
         assert_eq!(
             fs::read_to_string(&backup_path).expect("退避先を読めない"),
             "broken = ["
+        );
+    }
+
+    /// 保存前バックアップ（#1446）用の一時ディレクトリと `ConfigRepository` を作る。
+    /// `initial` が `None` ならファイルを置かない（初回起動）。
+    fn setup_config_dir(initial: Option<&str>) -> (tempfile::TempDir, PathBuf, ConfigRepository) {
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let file_path = temp_dir.path().join("config.toml");
+        if let Some(content) = initial {
+            fs::write(&file_path, content).expect("テスト用 TOML 書き込みに失敗しました");
+        }
+        let repo = ConfigRepository::new(&file_path);
+        (temp_dir, file_path, repo)
+    }
+
+    /// 最初の save は、上書きする前の内容を `config.toml.bak` へ残す（#1446）。
+    ///
+    /// 守りたいのは「load は成功するのに内容が失われる」経路なので、原本には
+    /// **`AppConfig` が持ち回らないもの**（コメント・未知キー）を置いて観測点にする。
+    #[test]
+    fn backup_keeps_the_content_from_before_the_first_save() {
+        let original = "\
+# 手書きのコメント
+language = 'ja'
+unknown_key_kept_by_hand = 42
+";
+        let (temp_dir, file_path, repo) = setup_config_dir(Some(original));
+
+        let config = repo.load();
+        assert_eq!(config.language, Some("ja".to_string()));
+        repo.save(&config).expect("設定の保存に失敗しました");
+
+        // 原本からはコメントも未知キーも消えている（保存は struct から書き直すため）。
+        let saved = fs::read_to_string(&file_path).expect("原本を読めない");
+        assert!(!saved.contains("手書きのコメント"), "保存後の内容: {saved}");
+        assert!(!saved.contains("unknown_key_kept_by_hand"));
+        // それが `.bak` に 1 世代だけ残っている。
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("config.toml.bak")).expect("退避先を読めない"),
+            original
+        );
+    }
+
+    /// 2 回目以降の save では `.bak` を回転させない（世代は起動につき 1 つ, #1446）。
+    ///
+    /// save のたびに回転させる実装だと、設定が既定へ落ちた起動で最初の save が救った原本を
+    /// 同じセッションの次の save（終了時のウィンドウ位置など）が既定値で上書きしてしまう。
+    #[test]
+    fn backup_is_not_rotated_by_later_saves() {
+        let original = "language = 'ja'\n";
+        let (temp_dir, _file_path, repo) = setup_config_dir(Some(original));
+        let backup_path = temp_dir.path().join("config.toml.bak");
+
+        let mut config = repo.load();
+        config.window.width = 1280;
+        repo.save(&config).expect("1 回目の保存に失敗しました");
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            original
+        );
+
+        // 2 回目以降は内容が変わっても `.bak` は起動前のまま。
+        config.window.width = 1600;
+        repo.save(&config).expect("2 回目の保存に失敗しました");
+        config.window.height = 900;
+        repo.save(&config).expect("3 回目の保存に失敗しました");
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            original,
+            "後続の save が世代を流してはいけない"
+        );
+    }
+
+    /// 内容が変わらない save は世代を消費しない（#1446）。
+    ///
+    /// 消費してしまうと `.bak` が `config.toml` の複製に劣化し、その起動では実質的に
+    /// バックアップが無くなる。世代は**最初に内容が変わる save**が受け取る。
+    #[test]
+    fn unchanged_save_does_not_spend_the_backup_generation() {
+        let mut config = AppConfig::default();
+        config.window.width = 1280;
+        // 保存されるのと同じバイト列を原本として置く（version は save が上書きする）。
+        let mut as_saved = config.clone();
+        as_saved.version = CURRENT_CONFIG_VERSION;
+        let identical = serialize_config(&as_saved).expect("シリアライズに失敗しました");
+
+        let (temp_dir, _file_path, repo) = setup_config_dir(Some(&identical));
+        let backup_path = temp_dir.path().join("config.toml.bak");
+
+        repo.save(&config).expect("無変更の保存に失敗しました");
+        assert!(
+            !backup_path.exists(),
+            "内容が同じなら `.bak` を作る必要はない"
+        );
+
+        // 次に内容が変わる save が世代を受け取る。
+        config.window.width = 1600;
+        repo.save(&config).expect("保存に失敗しました");
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            identical
+        );
+    }
+
+    /// 設定ファイルが無い初回起動では `.bak` を作らない（#1446）。
+    ///
+    /// 残すべき原本が無く、以降このセッションで書かれるのは自分が書いた内容なので、
+    /// 世代はそのまま確定させる（2 回目の save も `.bak` を作らない）。
+    #[test]
+    fn no_backup_is_created_on_the_first_run() {
+        let (temp_dir, _file_path, repo) = setup_config_dir(None);
+        let backup_path = temp_dir.path().join("config.toml.bak");
+
+        let mut config = repo.load();
+        repo.save(&config).expect("1 回目の保存に失敗しました");
+        assert!(!backup_path.exists(), "残す原本が無い");
+
+        config.window.width = 1600;
+        repo.save(&config).expect("2 回目の保存に失敗しました");
+        assert!(
+            !backup_path.exists(),
+            "自分が書いた内容を世代として残す意味はない"
+        );
+    }
+
+    /// 読めなかった起動では `.bak` を回転させない（#1290 との役割分担, #1446）。
+    ///
+    /// 壊れた原本は `.invalid` が受け持つ。ここで `.bak` まで同じ中身にすると、
+    /// **健全だった設定を持つ退避先が 1 つも無くなる**。
+    #[test]
+    fn unreadable_config_leaves_the_previous_backup_intact() {
+        let broken = "language = 'ja'\nbroken = [";
+        let (temp_dir, file_path, repo) = setup_config_dir(Some(broken));
+        let backup_path = temp_dir.path().join("config.toml.bak");
+        let previous_good = "language = 'ja'\n# 前世代の読めていた設定\n";
+        fs::write(&backup_path, previous_good).expect("退避先の作成に失敗しました");
+
+        let (config, failure) = repo.load_reporting();
+        assert_eq!(failure, Some(ConfigLoadFailure::Parse));
+        repo.preserve_if_unreadable(failure)
+            .expect("`.invalid` への退避は成功するはず");
+        repo.save(&config).expect("設定の保存に失敗しました");
+
+        // 壊れた原本は `.invalid` へ、読めていた前世代は `.bak` に残る。
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("config.toml.invalid"))
+                .expect("`.invalid` を読めない"),
+            broken
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("`.bak` を読めない"),
+            previous_good,
+            "壊れた内容で健全な世代を流してはいけない"
+        );
+        // 原本は既定で上書きされている（`.invalid` に意味がある状況の再現）。
+        assert_ne!(
+            fs::read_to_string(&file_path).expect("原本を読めない"),
+            broken
+        );
+    }
+
+    /// バックアップを作れなくても save は止めない（`save_blocked` との対照, #1446）。
+    ///
+    /// `.invalid` の退避失敗が保存を止めるのは、それが唯一残っている原本だから。こちらは
+    /// 上書きされる内容が健全に読めたもので、止めると `.bak` が書けないだけで設定を二度と
+    /// 保存できなくなる。
+    #[test]
+    fn save_succeeds_even_when_the_backup_cannot_be_written() {
+        let original = "language = 'ja'\n";
+        let (temp_dir, file_path, repo) = setup_config_dir(Some(original));
+        // 退避先をディレクトリにしておくと fs::write は失敗する。
+        fs::create_dir(temp_dir.path().join("config.toml.bak"))
+            .expect("退避先ディレクトリの作成に失敗しました");
+
+        let mut config = repo.load();
+        config.window.width = 1600;
+        repo.save(&config)
+            .expect("バックアップに失敗しても保存は続けること");
+
+        let saved = fs::read_to_string(&file_path).expect("原本を読めない");
+        assert!(saved.contains("width = 1600"), "保存後の内容: {saved}");
+    }
+
+    /// `save_blocked` のセッションでは `.bak` も書かない（#1290 + #1446）。
+    ///
+    /// 保存を拒否する以上、上書きは起きないのでバックアップを取る理由も無い。ここで
+    /// `.bak` を作ると、既定へ落ちた `AppConfig` を退避先へ書き込むことになる。
+    #[test]
+    fn blocked_save_writes_neither_the_config_nor_the_backup() {
+        let broken = "language = 'ja'\nbroken = [";
+        let (temp_dir, file_path, repo) = setup_config_dir(Some(broken));
+        // `.invalid` をディレクトリにして退避を失敗させる（→ save_blocked）。
+        fs::create_dir(temp_dir.path().join("config.toml.invalid"))
+            .expect("退避先ディレクトリの作成に失敗しました");
+
+        let (config, failure) = repo.load_reporting();
+        assert!(repo.preserve_if_unreadable(failure).is_none());
+        assert!(repo.save(&config).is_err());
+
+        assert!(
+            !temp_dir.path().join("config.toml.bak").exists(),
+            "拒否した save がバックアップを作ってはいけない"
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("原本を読めない"),
+            broken
         );
     }
 
