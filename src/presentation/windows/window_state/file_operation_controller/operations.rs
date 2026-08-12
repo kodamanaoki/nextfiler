@@ -3344,7 +3344,17 @@ impl FileOperationController {
         }
 
         // 空にした後のごみ箱を開いたままにしない（同期実行なので完了通知は来ない）。
-        Self::refresh_ui_after_op(state, window, None);
+        // **ごみ箱を開いているときだけ**再列挙する。このコマンドはどこからでも実行できる
+        // （`enabled: always`）ので、無条件に再列挙するとカレントが SMB / クラウドのときに
+        // 無関係な列挙を強いる——`Path::exists()` が SMB で数十秒ブロックした実測がある（#1198）。
+        if state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+            .get_current_path()
+            .is_recycle_bin()
+        {
+            Self::refresh_ui_after_op(state, window, None);
+        } else {
+            LayoutController::restore_focus(state);
+        }
     }
 
     /// アクティブペインでごみ箱を開く（#1326）。

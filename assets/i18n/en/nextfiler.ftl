@@ -534,6 +534,7 @@ error-overwrite-unsupported = Cannot overwrite { $name } because the destination
 # A shell namespace item that does not support enumeration (#1572). Toasts end-ellipsize, so the
 # item name goes last — the reason must stay readable when the text is truncated.
 error-shell-enum-unsupported = Cannot display the contents of: {$name}
+error-restore-failed = Some items could not be restored from the Recycle Bin ({$count}). Their original locations may no longer exist.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-external-open-unavailable = Could not determine a URL to open this file with.
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}

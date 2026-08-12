@@ -45,6 +45,9 @@ pub(crate) fn restore_items(
         .map(|p| p.to_string_lossy().to_lowercase())
         .collect();
 
+    // 列挙は先に全件済ませる（#1326）。以前は「対象が揃った時点で `Next` をやめる」形だったが、
+    // `undelete` は列挙中のごみ箱の中身を書き換えるため、列挙子を進めながら復元していた。
+    // 重い `GetDisplayName` は以下のループ内なので、早期打ち切りは実質そのまま効く。
     for child in enumerate_recycle_bin()? {
         if remaining.is_empty() {
             break;
@@ -60,10 +63,7 @@ pub(crate) fn restore_items(
     }
 
     if !remaining.is_empty() {
-        return Err(AppError::PathNotFound(format!(
-            "ごみ箱内に復元対象が見つかりませんでした（未処理 {} 件）",
-            remaining.len()
-        )));
+        return Err(AppError::RestoreFailed(remaining.len()));
     }
     Ok(())
 }
@@ -92,10 +92,7 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
     }
 
     if failed > 0 {
-        return Err(AppError::PathNotFound(format!(
-            "ごみ箱の一部を復元できませんでした（失敗 {} 件）",
-            failed
-        )));
+        return Err(AppError::RestoreFailed(failed));
     }
     Ok(())
 }
