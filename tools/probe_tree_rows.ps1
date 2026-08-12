@@ -50,8 +50,14 @@
     展開結果と突き合わせる OS 側の件数を、この CSIDL のシェルフォルダーから**同じタイミングで**
     数える（10 = ごみ箱）。ごみ箱の中身は分単位で変わるので、別々に採った数字を比べてはいけない。
 
+.PARAMETER SettleMs
+    自分で起動したときに、窓が出てから測り始めるまでの待ち時間。既定 4000。
+
 .PARAMETER Wait
     他インスタンスが動いていたら終了を待ってから起動する（既定は中止）。
+
+.PARAMETER WaitTimeoutSec
+    `-Wait` で他インスタンスの終了を待つ上限秒。既定 300。
 
 .PARAMETER KeepOpen
     計測後もアプリを起動したままにする。
@@ -328,6 +334,7 @@ try {
 
     Write-Output "main_hwnd=$([long]$main)"
     Write-Output "main_window_rect=($($wr.L),$($wr.T))-($($wr.R),$($wr.B))"
+    Write-Output "main_client_size=$($cr.R - $cr.L)x$($cr.B - $cr.T)"
     Write-Output "main_client_origin_screen=($($origin.X),$($origin.Y))"
     Write-Output ("nonclient_offset=({0},{1})  # client 座標 → 画像座標はこの分だけずれる" -f `
         ($origin.X - $wr.L), ($origin.Y - $wr.T))
