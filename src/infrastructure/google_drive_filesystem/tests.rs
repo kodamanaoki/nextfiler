@@ -509,6 +509,82 @@ async fn test_update_modified_time_strips_gdrive_scheme() {
     mock.assert_async().await;
 }
 
+/// サイズ不明 × 書き込み量が `SESSION_CHUNK_SIZE` の倍数でも、最終チャンクへの
+/// `308 Resume Incomplete`（＝未完了）を成功扱いしない（#1553 の回帰防止）。
+///
+/// 旧実装は終端をチャネル切断から推測しており、倍数のときは決定的に `is_last=false` に
+/// 外していた。GD は `is_last=false` の 308 を「中間チャンク受理」とみなすため、
+/// **未完了のアップロードが成功として通っていた**。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
+    use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
+    use std::io::Write as _;
+
+    let mut server = Server::new_async().await;
+    let session_url = format!("{}/resumable-session", server.url());
+    let _sess = server
+        .mock(
+            "PATCH",
+            Matcher::Regex(r"^/upload/drive/v3/files/".to_string()),
+        )
+        .with_status(200)
+        .with_header("Location", &session_url)
+        .create_async()
+        .await;
+
+    let total = SESSION_CHUNK_SIZE * 2;
+    // 中間チャンク（総サイズ未確定）: 308 は受理・継続。
+    let first = server
+        .mock("PUT", "/resumable-session")
+        .match_header(
+            "content-range",
+            format!("bytes 0-{}/*", SESSION_CHUNK_SIZE - 1).as_str(),
+        )
+        .with_status(308)
+        .expect(1)
+        .create_async()
+        .await;
+    // 最終チャンク: 総サイズが確定し、308 なら未完了 → 失敗。
+    let last = server
+        .mock("PUT", "/resumable-session")
+        .match_header(
+            "content-range",
+            format!("bytes {}-{}/{}", SESSION_CHUNK_SIZE, total - 1, total).as_str(),
+        )
+        .with_status(308)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    tokio::task::spawn_blocking(move || {
+        let client = client();
+        let provider = GoogleDriveProvider::create();
+        // size_hint = None → セッション経路（4 MB 超かもしれない側へ倒す契約）。
+        let mut writer = provider
+            .open_write(
+                &http!(client, url),
+                Path::new("gdrive://F1"),
+                None,
+                None,
+                None,
+            )
+            .expect("open_write should start a resumable session");
+        let result = writer
+            .write_all(&vec![b'x'; total])
+            .and_then(|()| writer.flush());
+        assert!(
+            result.is_err(),
+            "最終チャンクの 308 は未完了なので失敗として伝わるべき"
+        );
+    })
+    .await
+    .expect("blocking upload task should not panic");
+
+    first.assert_async().await;
+    last.assert_async().await;
+}
+
 // ─── 進捗表示名（FS レベル、件数ループ経由）──────────────────────────────────────
 
 /// 削除の進捗コールバックには file_id ではなく呼び出し元が渡した実名を載せる（#467）。

@@ -146,8 +146,12 @@ fn open_write_uses_upload_session_above_threshold() {
     let mut writer = fs
         .open_write(&target(), Some(SIMPLE_UPLOAD_LIMIT as u64 + 1), None, None)
         .expect("4 MB 超はアップロードセッション経路で開けるべき");
-    // 中身を書かずに閉じる。チャンクが 0 件でもタスクは正常終了する。
-    writer.flush().expect("空のまま閉じても成功するべき");
+    // 中身を書かずに閉じる。セッションは張られるが 1 バイトも送っていないため、
+    // アップロードは完了していない＝ flush は失敗として返す（#1553）。
+    // 成功を返すと「書けた」と嘘をつくことになる（サーバー上にファイルは無い）。
+    writer
+        .flush()
+        .expect_err("1 バイトも送っていないなら成功を返してはならない");
 
     session.assert();
     no_put.assert();
@@ -170,7 +174,9 @@ fn open_write_uses_upload_session_when_size_is_unknown() {
     let mut writer = fs
         .open_write(&target(), None, None, None)
         .expect("サイズ不明でも開けるべき");
-    writer.flush().unwrap();
+    // ここで見たいのは経路の選択（POST が飛ぶこと）。中身が空なので flush 自体は
+    // 失敗する（上のテストと同じ理由。#1553）。
+    let _ = writer.flush();
 
     session.assert();
 }
@@ -401,6 +407,95 @@ fn upload_session_finalizes_total_size_when_size_is_unknown() {
     writer.flush().unwrap();
 
     chunk.assert();
+}
+
+/// サイズ既知 × 倍数 × 実アプリと同じ 8 KiB 刻みの `write_all` で駆動したとき、
+/// 4 チャンクが順序どおり・境界どおりに送られる（実機再現条件のモック化）。
+///
+/// 実サーバーに寄せて中間チャンクは 202 Accepted、最終チャンクだけ 201 Created を返す。
+/// 想定外の `Content-Range` が飛べば一致するモックが無く mockito が 501 を返すため、
+/// 「余計なチャンクを送っていない」ことまで込みで検証できる。
+#[test]
+fn upload_session_sends_exact_chunks_when_driven_in_small_writes() {
+    const CHUNKS: usize = 4;
+    const WRITE_UNIT: usize = 8192; // job_manager のコピーループと同じ刻み
+    let total = SESSION_CHUNK_SIZE * CHUNKS;
+
+    let mut server = Server::new();
+    let mocks: Vec<mockito::Mock> = (0..CHUNKS)
+        .map(|i| {
+            let offset = i * SESSION_CHUNK_SIZE;
+            server
+                .mock("PUT", "/session")
+                .match_header(
+                    "Content-Range",
+                    format!(
+                        "bytes {}-{}/{}",
+                        offset,
+                        offset + SESSION_CHUNK_SIZE - 1,
+                        total
+                    )
+                    .as_str(),
+                )
+                .with_status(if i + 1 == CHUNKS { 201 } else { 202 })
+                .expect(1)
+                .create()
+        })
+        .collect();
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, Some(total as u64));
+    let unit = vec![b'x'; WRITE_UNIT];
+    for _ in 0..(total / WRITE_UNIT) {
+        writer.write_all(&unit).unwrap();
+    }
+    writer.flush().unwrap();
+
+    for mock in &mocks {
+        mock.assert();
+    }
+}
+
+/// サイズ不明 × 書き込み量が `SESSION_CHUNK_SIZE` の倍数でも、最終チャンクで総サイズが
+/// 確定する（#1553 の回帰防止）。
+///
+/// 旧実装は終端をチャネル切断から推測していたため、倍数のときは writer が最終チャンクを
+/// 送った時点でまだ Sender を保持しており、ピークが必ず `Empty` を返して `is_last` が
+/// **決定的に** false になった（＝総サイズが `*` のまま送られる）。
+#[test]
+fn upload_session_finalizes_total_size_on_exact_chunk_multiple() {
+    const CHUNKS: usize = 2;
+    let total = SESSION_CHUNK_SIZE * CHUNKS;
+
+    let mut server = Server::new();
+    // 中間チャンクは総サイズ未確定なので `*`。
+    let first = server
+        .mock("PUT", "/session")
+        .match_header(
+            "Content-Range",
+            format!("bytes 0-{}/*", SESSION_CHUNK_SIZE - 1).as_str(),
+        )
+        .with_status(202)
+        .expect(1)
+        .create();
+    // 最終チャンクで総サイズが offset + len に確定する。
+    let last = server
+        .mock("PUT", "/session")
+        .match_header(
+            "Content-Range",
+            format!("bytes {}-{}/{}", SESSION_CHUNK_SIZE, total - 1, total).as_str(),
+        )
+        .with_status(201)
+        .expect(1)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, None);
+    writer.write_all(&vec![b'x'; total]).unwrap();
+    writer.flush().unwrap();
+
+    first.assert();
+    last.assert();
 }
 
 /// チャンク送信が失敗したら書き込み側へ伝わる。バックグラウンドタスクが break して

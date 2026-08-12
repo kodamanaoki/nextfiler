@@ -1,5 +1,5 @@
 use crate::application::auth_service::AuthService;
-use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy};
+use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy, UploadChunk};
 use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -110,7 +110,7 @@ pub(crate) async fn background_simple_put_task(
 /// バックグラウンドで Graph API のアップロードセッションへチャンクを送信するタスク。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn background_upload_task(
-    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: tokio::sync::mpsc::Receiver<UploadChunk>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
     ack_tx: std::sync::mpsc::Sender<()>,
     client: reqwest::Client,

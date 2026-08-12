@@ -1,7 +1,7 @@
 use super::provider::extract_file_id;
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::chunk_uploader::{ChunkUploader, GoogleDriveChunkStrategy};
+use crate::infrastructure::chunk_uploader::{ChunkUploader, GoogleDriveChunkStrategy, UploadChunk};
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::upload_config::{
     MAX_CHUNK_ATTEMPTS, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
@@ -55,7 +55,7 @@ pub fn open_write(
     })
     .and_then(|r| r)?;
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let (tx, rx) = tokio::sync::mpsc::channel::<UploadChunk>(2);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<io::Result<()>>();
     let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
 
@@ -161,7 +161,7 @@ async fn create_resumable_session(
 /// 既存の Tokio ランタイム上で動作し、`block_on_async` は使わない。
 #[allow(clippy::too_many_arguments)]
 async fn background_upload_task(
-    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: tokio::sync::mpsc::Receiver<UploadChunk>,
     result_tx: std::sync::mpsc::Sender<io::Result<()>>,
     ack_tx: std::sync::mpsc::Sender<()>,
     client: reqwest::Client,
@@ -196,10 +196,11 @@ enum GoogleDriveUploadMode {
     /// ACK で `write()` をブロックすることで実アップロード速度のバックプレッシャーをかける。
     /// これにより呼び出し元（`copy_one_item`）の進捗コールバックが実アップロード進行に追従する。
     UploadSession {
-        /// `SESSION_CHUNK_SIZE` に達するまでバイトを溜める。
+        /// `SESSION_CHUNK_SIZE` を **超える** までバイトを溜める。最終チャンクは常にここに
+        /// 残り、`flush()` が `is_last = true` で送る（#1553）。
         chunk_buf: Vec<u8>,
-        /// 送信側。`flush()` で `None` にし、ドロップで EOF をバックグラウンドタスクへ伝える。
-        tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        /// 送信側。`flush()` で最終チャンクを送ってから `None` にする。
+        tx: Option<tokio::sync::mpsc::Sender<UploadChunk>>,
         /// チャンク 1 件アップロード完了ごとに `()` を受信する。`write()` はこれでブロックする。
         ack_rx: std::sync::mpsc::Receiver<()>,
         /// バックグラウンドタスクの最終結果を受け取る。
@@ -224,20 +225,34 @@ impl Write for GoogleDriveWriter {
                 chunk_buf,
                 tx,
                 ack_rx,
+                result_rx,
                 ..
             } => {
                 chunk_buf.extend_from_slice(buf);
                 // SESSION_CHUNK_SIZE 単位でバックグラウンドへ送り、各チャンクの ACK を待つ。
                 // ACK 待ちで write() が実アップロード完了までブロックする。
-                while chunk_buf.len() >= SESSION_CHUNK_SIZE {
-                    let chunk: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
+                // 厳密大なりで切り出すため、ここから送るチャンクは末尾ではあり得ない（#1553）。
+                while chunk_buf.len() > SESSION_CHUNK_SIZE {
+                    let data: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
                     if let Some(sender) = tx.as_ref() {
-                        sender.blocking_send(chunk).map_err(|e| {
-                            io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
-                        })?;
-                        ack_rx.recv().map_err(|e| {
-                            io::Error::other(format!("Upload chunk failed or was cancelled: {}", e))
-                        })?;
+                        sender
+                            .blocking_send(UploadChunk {
+                                data,
+                                is_last: false,
+                            })
+                            .map_err(|e| {
+                                io::Error::other(format!(
+                                    "Upload task terminated unexpectedly: {}",
+                                    e
+                                ))
+                            })?;
+                        // ACK が切れた＝バックグラウンドが先に終了した。切断そのものは症状
+                        // なので、残された本当の失敗理由（HTTP ステータス等）を返す。
+                        if ack_rx.recv().is_err() {
+                            return Err(crate::infrastructure::chunk_uploader::upload_failure(
+                                result_rx,
+                            ));
+                        }
                     }
                 }
                 Ok(buf.len())
@@ -271,16 +286,21 @@ impl Write for GoogleDriveWriter {
                 result_rx,
                 ..
             } => {
-                // 残りを最終チャンクとして送信する。
+                // 取り置いた残りを最終チャンク（`is_last = true`）として送信する。
                 let remaining = std::mem::take(chunk_buf);
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()
                 {
-                    sender.blocking_send(remaining).map_err(|e| {
-                        io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
-                    })?;
+                    sender
+                        .blocking_send(UploadChunk {
+                            data: remaining,
+                            is_last: true,
+                        })
+                        .map_err(|e| {
+                            io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
+                        })?;
                 }
-                // sender をドロップして EOF をバックグラウンドタスクへ伝える。
+                // sender をドロップしてバックグラウンドタスクを解放する。
                 *tx = None;
                 result_rx.recv().map_err(|e| {
                     io::Error::other(format!("Upload task did not return a result: {}", e))

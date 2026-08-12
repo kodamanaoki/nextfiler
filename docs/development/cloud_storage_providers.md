@@ -139,8 +139,11 @@ Presentation
 
 - `trait ChunkUploadStrategy`（`pub(crate)`）— provider 固有のチャンク 1 件送信。
   `upload_chunk(chunk, offset, is_last, total_size)` と `finalize()`（既定 no-op。Box のみ commit で実装）。
-- `struct ChunkUploader<S>` — チャネル管理・ピークアヘッド（Content-Range の total 確定）・キャンセル・
-  進捗コールバック・ACK バックプレッシャーを担い、HTTP 送信は `S` に委譲する。
+- `struct UploadChunk`（`pub(crate)`）— チャネルの要素型 `{ data, is_last }`。**終端はデータと同じ
+  メッセージに載せる**（チャネルの切断から推測しない。#1553）。writer は `> チャンクサイズ`（厳密大なり）
+  でしか切り出さず、最終チャンクを取り置いて `flush()` で `is_last = true` として送る。
+- `struct ChunkUploader<S>` — チャネル管理・キャンセル・進捗コールバック・ACK バックプレッシャーを担い、
+  HTTP 送信は `S` に委譲する。`is_last` はメッセージの値をそのまま `S` へ渡す。
 - 3 つの戦略実装:
   - `GraphApiChunkStrategy` — Graph 双子（`graph_filesystem/upload.rs`）が使う。
   - `GoogleDriveChunkStrategy` — Google Drive（`google_drive_filesystem/writer.rs`）。308 Resume Incomplete を成功扱い。

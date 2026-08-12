@@ -71,23 +71,32 @@ GraphFileSystem::open_write()
 GraphWriter::write(buf)                   ← UI スレッド / JobManager ワーカー
   │
   ├─ chunk_buf に追記
-  └─ chunk_buf.len() >= SESSION_CHUNK_SIZE になったら:
-       ├─ tx.blocking_send(chunk)          → バックグラウンドタスクへ送信
+  └─ chunk_buf.len() > SESSION_CHUNK_SIZE になったら（厳密大なり）:
+       ├─ tx.blocking_send(UploadChunk { data, is_last: false })  → バックグラウンドタスクへ送信
        └─ ack_rx.recv()                    ← チャンク完了まで呼び出し元をブロック
 
 background_upload_task (Tokio)
   └─ ChunkUploader::run()
        ├─ rx.recv() でチャンクを受信
-       ├─ ピークアヘッド: try_recv() で次チャンクの有無を確認し is_last を判定
-       ├─ GraphApiChunkStrategy::upload_chunk() で PUT
+       ├─ GraphApiChunkStrategy::upload_chunk() で PUT（is_last はメッセージの値をそのまま渡す）
        ├─ 成功 → offset 更新 → progress_callback(chunk_len) → ack_tx.send(())
-       └─ 失敗 → チャネルを枯渇させて result_tx にエラーを送信
+       │        → is_last なら確定処理へ抜ける
+       └─ 失敗 → result_tx にエラーを送信して抜ける
 
 GraphWriter::flush()
-  ├─ 残余バイトを tx で送信
-  ├─ tx を Drop (EOF 通知)
+  ├─ 取り置いた残余バイトを UploadChunk { data, is_last: true } で送信
+  ├─ tx を Drop
   └─ result_rx.recv() でバックグラウンドタスクの最終結果を待機
 ```
+
+> [!IMPORTANT]
+> 終端（最終チャンク）は `UploadChunk::is_last` としてデータと同じメッセージに載る。
+> `write()` は `> SESSION_CHUNK_SIZE`（**厳密大なり**）でしか切り出さないため、バッファには常に
+> 1..=`SESSION_CHUNK_SIZE` バイトが残り、最終チャンクは必ず `flush()` から送られる。
+> 以前はチャネルの切断（`try_recv` の `Disconnected`）から終端を推測していたが、`flush()` の
+> 「最終チャンク送信」と「Sender の drop」が 2 段階であるため、その間に受信側が起床すると
+> `is_last` を取りこぼした。書き込み量がチャンクサイズの倍数のときは決定的に外していた（#1553）。
+> Google Drive / Box の Writer も同じ形で終端を伝える。
 
 ---
 
@@ -170,7 +179,11 @@ ACK 方式により `write()` は実際のアップロード速度でブロッ�
 ## 9. 制約・既知の制限
 
 - **チャンクサイズは 320 KiB の倍数でなければならない** (Graph API 仕様)。`SESSION_CHUNK_SIZE` を変更する場合は `4 * 327_680` の形式を維持すること。
-- **ファイルサイズが不明な場合**、最終チャンクを判定するためにチャネルの切断 (`Disconnected`) を利用する。ファイルサイズが既知の場合は `total_size: Some(n)` を渡すことを推奨する。
+- **ファイルサイズが不明な場合**でも、最終チャンクは `UploadChunk::is_last` で判定できるため `Content-Range` の total は `offset + chunk_len` で確定する。ただし `total_size: Some(n)` を渡せる呼び出し元は渡すこと（全チャンクで total が確定し、サーバー側の検証も効く）。
 - **アップロードセッションの有効期限** (Graph API 側: 通常 24 時間) は管理していない。長時間の一時停止後に再開する機能は未実装。
 - **部分的な失敗のリジューム** は未対応。リトライは同一チャンクの再送のみで、セッション全体を再開する機能はない。
-- **`try_recv` によるデッドロック回避**: `write()` が `ack_rx.recv()` でブロック中に `rx.recv().await` を呼ぶと循環デッドロックになるため、ピークアヘッドには必ず `try_recv()` を使用する。
+- **ACK 送信と受信の順序**: `write()` は `ack_rx.recv()` でブロックするため、`ChunkUploader::run` は
+  チャンク送信後に**必ず先に `ack_tx.send(())` してから** 次の `rx.recv().await` に入る。逆順にすると
+  ACK 待ちの `write()` と次チャンク待ちの `run()` が循環デッドロックになる。
+- **最終チャンクを観測しないまま `run` が抜けたら失敗として扱う**。呼び出し元がキャンセルや読み取り失敗で `flush()` に到達せず Writer を drop すると、チャネルが閉じてループを抜ける。ここを成功にすると Box は ACK 済みのパートだけを `commit` し、**部分ファイルを完成品として確定**してしまう。確定処理も成功報告も行わない。
+- **0 バイト × サイズ不明**でセッション経路に入ると送るチャンクが 1 件も無く、サーバー上にファイルは作られない。上と同じ扱いで `flush()` は失敗を返す（`Ok` にすると「書けた」と誤報告になる）。現在の呼び出し元はこの組み合わせを作らない（`size_hint` を渡す経路では 0 バイトは単純 PUT 側へ振り分けられる）。
