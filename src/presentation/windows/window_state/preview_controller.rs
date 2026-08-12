@@ -510,17 +510,11 @@ impl PreviewController {
         state.ui.layout_state.preview_encoding_override = None;
     }
 
-    /// プレビュー表示中に選択が消えた/フォルダー移動した等でクリアする。詳細ストリップも消す。
-    pub fn clear(state: &mut WindowState) {
-        Self::invalidate(state);
-        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            host.set_details(None);
-        }
-        Self::show_message(state, crate::fl!("preview-empty"));
-    }
-
     /// プレビュー内容の生成が要るか。右ペインが可視のときだけ（#1531 で一本化）。
-    pub fn is_active(state: &WindowState) -> bool {
+    ///
+    /// 外部からの呼び出し元は無いので私有（#1568）。表示の要否はこのモジュールの内側だけの
+    /// 判断で、外はプレビューの有無を知らずに `update_for_selection` を呼べばよい。
+    fn is_active(state: &WindowState) -> bool {
         state.ui.layout_state.preview_visible
     }
 

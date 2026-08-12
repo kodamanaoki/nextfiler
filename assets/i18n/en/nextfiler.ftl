@@ -208,7 +208,6 @@ placeholder-no-filter-match = No items match the filter
 placeholder-no-search-results = No items match your search
 placeholder-listing-error = Couldn't list this folder: { $reason }
 # プレビューペイン（#795）
-preview-empty = No item to preview
 preview-loading = Loading…
 preview-truncated = …(truncated)
 preview-meta-unsupported = This format can't be previewed
