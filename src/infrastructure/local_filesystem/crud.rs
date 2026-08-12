@@ -203,7 +203,7 @@ enum DeleteMode {
 }
 
 /// 削除前にスナップショットしたトップレベル項目の `(元パス, 照合キー)`。
-type DeleteSrcKeys = Vec<(PathBuf, String)>;
+type DeleteSrcKeys = Vec<(PathBuf, Vec<u16>)>;
 
 /// ProgressSink が捕捉した `(元パス, ごみ箱内パス)`。恒久削除では常に空。
 type CapturedTrash = Vec<(PathBuf, PathBuf)>;
@@ -229,7 +229,7 @@ fn run_delete(
 
     // トップレベル項目の照合キーを削除前にスナップショットする
     // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
-    let src_keys: Vec<(PathBuf, String)> =
+    let src_keys: Vec<(PathBuf, Vec<u16>)> =
         paths.iter().map(|p| (p.clone(), match_key(p))).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -304,7 +304,7 @@ fn run_delete(
 /// 配下項目はどのトップレベル `src_key` とも一致しないため除外される。ごみ箱内パスを捕捉
 /// できなかった項目（恒久削除等）は結果から落とす（呼び出し側が件数で可逆性を判定する）。
 fn build_trashed_items(
-    src_keys: Vec<(PathBuf, String)>,
+    src_keys: Vec<(PathBuf, Vec<u16>)>,
     captured: &[(PathBuf, PathBuf)],
 ) -> Vec<crate::domain::file_system::TrashedItem> {
     use crate::domain::file_system::TrashedItem;

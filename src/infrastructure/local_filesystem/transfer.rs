@@ -6,6 +6,7 @@ use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::process_launch::to_wide;
 use std::cell::RefCell;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
@@ -15,6 +16,7 @@ use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_SILENT, FileOperation,
     IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
+use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
 
 /// パスを照合用キー（長形・小文字）へ正規化する。
@@ -23,7 +25,16 @@ use windows::core::PCWSTR;
 /// （例 `RUNNER~1`）を含むパスを返すことがある。照合前に `GetLongPathNameW` で長形へ
 /// 揃え、Windows の大文字小文字非依存に合わせて小文字化する。存在しない/失敗時は
 /// 入力の小文字化にフォールバックする（捕捉済みパスは既に長形のため一致する）。
-pub(crate) fn match_key(path: &Path) -> String {
+///
+/// キーが `String` ではなく UTF-16 のままなのは、**キーが同一性の判定そのもの**だから
+/// （#1563）。`String` を挟むと妥当な UTF-16 でない名前がすべて U+FFFD へ潰れ、未対
+/// サロゲートだけが異なる複数項目を一度に copy/move/delete したときに
+/// [`build_outcomes`] / `build_trashed_items` の `find` が 2 件目にも 1 件目の捕捉結果を
+/// 返す——Undo の宛先やごみ箱内パスを取り違える。
+///
+/// 小文字化は `CharLowerBuffW`（UTF-16 バッファをその場で写像）で行う。サロゲート域は
+/// 触られないので未対サロゲートはそのまま残る。
+pub(crate) fn match_key(path: &Path) -> Vec<u16> {
     let wide = to_wide(path.as_os_str());
     // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む。
     let key = unsafe {
@@ -36,12 +47,15 @@ pub(crate) fn match_key(path: &Path) -> String {
             if written == 0 || written as usize >= buf.len() {
                 None
             } else {
-                Some(String::from_utf16_lossy(&buf[..written as usize]))
+                buf.truncate(written as usize);
+                Some(buf)
             }
         }
     };
-    key.unwrap_or_else(|| path.to_string_lossy().to_string())
-        .to_lowercase()
+    let mut key = key.unwrap_or_else(|| path.as_os_str().encode_wide().collect());
+    // SAFETY: `key` は借用中の可変スライスで、CharLowerBuffW は長さぶんだけをその場で書き換える。
+    unsafe { CharLowerBuffW(&mut key) };
+    key
 }
 
 /// 実行前にスナップショットするトップレベル項目 1 件の情報（#560）。
@@ -49,11 +63,11 @@ struct IntendedItem {
     /// 元の src パス（`TransferDest.src` にそのまま使う）。
     src: PathBuf,
     /// 捕捉した src と突き合わせる照合キー（実行前に算出＝move で消える前に長形化）。
-    src_key: String,
+    src_key: Vec<u16>,
     /// 捕捉漏れ時のフォールバック宛先（`dest_dir/src名`）。
     intended_dest: PathBuf,
     /// 想定宛先の照合キー（上書き判定用）。事前存在ありなら長形が得られる。
-    dest_key: String,
+    dest_key: Vec<u16>,
     /// 想定宛先が実行前に既存だったか（上書き判定の前提）。
     pre_existed: bool,
 }

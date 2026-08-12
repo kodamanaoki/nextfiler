@@ -1341,7 +1341,13 @@ fn test_list_directory_keeps_relative_path_meaning() {
 
 /// 未対の上位サロゲート `U+D83D` で始まる名前。
 fn lone_surrogate_name(suffix: &str) -> std::ffi::OsString {
-    let mut wide = vec![0xD83Du16];
+    lone_surrogate_name_with(0xD83D, suffix)
+}
+
+/// 指定した未対サロゲートで始まる名前。`lead` を変えると、`String` を経由する実装では
+/// **同じ U+FFFD へ潰れて区別できなくなる**別々のファイルを作れる。
+fn lone_surrogate_name_with(lead: u16, suffix: &str) -> std::ffi::OsString {
+    let mut wide = vec![lead];
     wide.extend(suffix.encode_utf16());
     std::ffi::OsString::from_wide(&wide)
 }
@@ -1510,6 +1516,65 @@ fn test_copy_lone_surrogate_item() {
         !outcomes[0].overwrote,
         "実宛先を捕捉できていない（上書き扱いになり Undo 対象から外れる）"
     );
+}
+
+// 未対サロゲート**だけ**が違う 2 件を一度にコピーしたとき、実宛先が取り違えられないこと
+// （PR#1567 レビュー P2）。照合キー（`match_key`）が `String` を経由すると両者は同じ
+// U+FFFD のキーへ潰れ、`build_outcomes` の `find` が 2 件目にも 1 件目の捕捉結果を返す
+// ——Undo が別のファイルを消しにいく。
+#[test]
+fn test_copy_two_items_differing_only_in_lone_surrogate() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let src_dir = temp_dir.path().join("src");
+    std::fs::create_dir(&src_dir).expect("Failed to create src dir");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
+
+    // 名前が異なるのは先頭の未対サロゲートだけ。lossy にすると両方 "\u{FFFD}pair.txt"。
+    let a = src_dir.join(lone_surrogate_name_with(0xD83D, "pair.txt"));
+    let b = src_dir.join(lone_surrogate_name_with(0xD83E, "pair.txt"));
+    File::create(&a).unwrap_or_else(|e| panic!("a を作れない: {e:?}"));
+    File::create(&b).unwrap_or_else(|e| panic!("b を作れない: {e:?}"));
+    assert_ne!(wide_of(a.as_os_str()), wide_of(b.as_os_str()));
+    assert_eq!(
+        a.to_string_lossy(),
+        b.to_string_lossy(),
+        "前提が崩れている: lossy にしても 2 件が区別できてしまう"
+    );
+
+    let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    let outcomes = fs
+        .copy_items(
+            &[a.clone(), b.clone()],
+            None,
+            &dest_dir,
+            None,
+            &mut conflict,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("copy_items に失敗: {:?}", e));
+
+    assert_eq!(outcomes.len(), 2, "捕捉件数が違う: {:?}", outcomes);
+    for (src, expected_name) in [
+        (&a, lone_surrogate_name_with(0xD83D, "pair.txt")),
+        (&b, lone_surrogate_name_with(0xD83E, "pair.txt")),
+    ] {
+        let o = outcomes
+            .iter()
+            .find(|o| wide_of(o.src.as_os_str()) == wide_of(src.as_os_str()))
+            .unwrap_or_else(|| panic!("{:?} の結果が無い", src));
+        assert_eq!(
+            o.dest.file_name().map(wide_of),
+            Some(wide_of(&expected_name)),
+            "実宛先を取り違えている（Undo が別のファイルを消す）"
+        );
+        assert!(!o.overwrote, "上書き扱いになっている: {:?}", o);
+        assert!(o.dest.is_file(), "コピー先が無い: {:?}", o.dest);
+    }
 }
 
 // ごみ箱送りでも `(元パス, ごみ箱内パス)` を捕捉できること＝Undo（復元）が効くこと。
