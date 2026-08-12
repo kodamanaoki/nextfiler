@@ -157,6 +157,16 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
+    /// コントロールパネル（カテゴリ表示）の解析名。**実在する CLSID を使う**（#1572）。
+    ///
+    /// ここは `MockFileSystem` なので文字列は何でもテストが通ってしまうが、シェルの解析名を
+    /// 書くなら実在するものにする。以前は `::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}` という
+    /// 存在しない CLSID が置かれていて、#1564 の実機調査がこの値をそのままシェルへ投げた結果
+    /// 「コントロールパネルが列挙できない」という誤った不具合（#1572）が起票された。実際に
+    /// 失敗していたのは `SHCreateItemFromParsingName`（`E_INVALIDARG`）で、本物の CLSID なら
+    /// 9 件を普通に列挙できる。
+    const CONTROL_PANEL: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+
     // ─── テスト用モック ────────────────────────────────────────────────────
 
     /// factory.create() の呼び出し回数を記録する ArchiveFileSystemFactory
@@ -263,9 +273,7 @@ mod tests {
     /// shell_fs には "::{GUID}" パスが存在するものとして構築する
     fn make_router(sharepoint_fs: Option<Arc<dyn FileSystem>>) -> FileSystemRouter {
         let local_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
-        let shell_fs = Arc::new(MockFileSystem::new(vec![
-            "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}",
-        ]));
+        let shell_fs = Arc::new(MockFileSystem::new(vec![CONTROL_PANEL]));
         let cloud_fs = Arc::new(super::CloudFileSystems::new());
         cloud_fs.set_sharepoint(sharepoint_fs);
         FileSystemRouter::new(
@@ -485,9 +493,7 @@ mod tests {
     fn shell_existing_returns_shell_fs() {
         // ローカルにArcを保持してptr_eqで実体同一性を確認する
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
-        let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![
-            "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}",
-        ]));
+        let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![CONTROL_PANEL]));
         let mut router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs.clone(),
@@ -500,7 +506,7 @@ mod tests {
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
-        let shell_path = VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
+        let shell_path = VirtualPath::Shell(CONTROL_PANEL.to_string());
         let result = router
             .resolve(&shell_path, &local_fs, &dummy_physical())
             .unwrap();
