@@ -9,6 +9,8 @@
 //! ここに置いて [`input`](super::input) から参照する。
 
 use super::*;
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Gdi::GetTextExtentPoint32W;
 
 /// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
 ///
@@ -966,7 +968,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
                         // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
                         SetTextColor(hdc, name_text);
-                        draw_text(hdc, &roles.name, geom.text, false);
+                        draw_name_text(hdc, &roles.name, geom.text, roles.is_dir);
                         SetTextColor(hdc, cell_text);
                     }
                 } else {
@@ -1651,6 +1653,52 @@ fn draw_expander(
         let _ = DeleteObject(brush.into());
         let _ = DeleteObject(HGDIOBJ(pen.0));
     }
+}
+
+/// 名前列のテキストを描く（#1470）。
+///
+/// 幅に収まらないファイル名は、語幹側を中間省略して**拡張子を必ず見せる**
+/// （`長いファイル名….txt`）。列を狭めた途端に何のファイルか分からなくなるのを避ける。
+/// 次のいずれかでは従来どおり [`draw_text`] の末尾省略へ倒れる。
+///
+/// - フォルダー（`is_dir`）——残す拡張子という概念が無く、`v1.2` のようなフォルダー名を
+///   拡張子扱いして途中を削るのはただの改悪になる
+/// - 拡張子が無い・詰めても割に合わない（[`fit_with_extension`] の規則）
+///
+/// 矩形は変えない。名前セルの矩形はインラインリネーム（#899 / #1050）の `EDIT` と共有して
+/// いるので、ここを動かすと編集枠がずれる。詰めるのは文字列だけ。
+///
+/// [`fit_with_extension`]: crate::presentation::text_ellipsis::fit_with_extension
+fn draw_name_text(hdc: windows::Win32::Graphics::Gdi::HDC, name: &str, rect: RECT, is_dir: bool) {
+    if rect.right <= rect.left {
+        return;
+    }
+    let fitted = if is_dir {
+        None
+    } else {
+        crate::presentation::text_ellipsis::fit_with_extension(name, rect.right - rect.left, |s| {
+            text_width(hdc, s)
+        })
+    };
+    // 詰めた文字列にも `DT_END_ELLIPSIS` は付いたまま。実測（`GetTextExtentPoint32W`）と
+    // 描画（`DrawTextW`）で丸めが 1px ずれても、はみ出しではなく省略になる保険。
+    draw_text(hdc, fitted.as_deref().unwrap_or(name), rect, false);
+}
+
+/// `hdc` に選択中のフォントで `text` を描いたときの幅（px）。
+///
+/// 空文字列で `GetTextExtentPoint32W` を呼ばないのは `DrawTextW` と同じ理由（#1073）。
+/// 空の `Vec<u16>` はダングリングポインタを渡すことになる。
+fn text_width(hdc: windows::Win32::Graphics::Gdi::HDC, text: &str) -> i32 {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return 0;
+    }
+    let mut size = SIZE::default();
+    unsafe {
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+    }
+    size.cx
 }
 
 /// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。

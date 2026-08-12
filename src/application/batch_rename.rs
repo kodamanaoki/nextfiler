@@ -17,6 +17,7 @@
 use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
+use crate::domain::file_name::split_stem_ext;
 use crate::domain::file_system::{ByteProgressScope, NameEquivalence, ProgressInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -572,16 +573,6 @@ impl RenamePlan {
     /// 実行対象が 1 件以上あるか。
     pub fn has_applicable(&self) -> bool {
         self.entries.iter().any(|e| e.is_applicable())
-    }
-}
-
-/// `name` を（名前部, 拡張子）へ分割する。拡張子は最後の `.` 以降（`.` を含む）。
-/// 先頭ドットのみ（`.gitignore`）や末尾ドット（`a.`）は拡張子扱いしない。
-fn split_stem_ext(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        // 先頭ドットは拡張子ではない（`.gitignore`）。末尾ドットも拡張子扱いしない。
-        Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], &name[idx..]),
-        _ => (name, ""),
     }
 }
 
@@ -1825,17 +1816,6 @@ mod tests {
                 e.old_name
             );
         }
-    }
-
-    // ---- split_stem_ext ----
-
-    #[test]
-    fn split_stem_ext_variants() {
-        assert_eq!(split_stem_ext("a.txt"), ("a", ".txt"));
-        assert_eq!(split_stem_ext("archive.tar.gz"), ("archive.tar", ".gz"));
-        assert_eq!(split_stem_ext("noext"), ("noext", ""));
-        assert_eq!(split_stem_ext(".gitignore"), (".gitignore", ""));
-        assert_eq!(split_stem_ext("trailing."), ("trailing.", ""));
     }
 
     // ---- build_plan: scope ----
