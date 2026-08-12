@@ -15,7 +15,7 @@
 //!    [`command_registry`] を引く（#876 の単一レジストリ）。
 //! 2. **[`SPECIAL_KEYS`]**（手書き）— 束縛テーブルに載らないキー。`/` `:` `S` のモード起動、
 //!    `Enter` / `Esc` / `Tab` / `Backspace`、`Ctrl`+英字のインクリメンタルサーチ、
-//!    [`GlobalKeyHandler`](super::handlers::global) が固定で処理する `F11` / `Shift+Q`、
+//!    [`GlobalKeyHandler`](super::handlers::global) が固定で処理する `Shift+Q`、
 //!    ツリー自身の既定である `↑` `↓` `←` `→`。**どこにも表として存在しない**ため、ここが唯一の
 //!    掲載元になる。
 //!
@@ -30,7 +30,7 @@ use super::constants::{KEY_A, KEY_COLON, KEY_Q, KEY_S, KEY_SLASH};
 use crate::infrastructure::i18n::{tr, tr_args};
 use crate::presentation::command_registry;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 
 /// 同じコマンドに複数のキーが割り当たっているときの区切り（`D / Delete`）。
@@ -195,13 +195,6 @@ const SPECIAL_KEYS: &[SpecialKey] = &[
         "shortcut-special-group-expand",
         NOTE_LIST_GROUP,
         &[g(VK_RIGHT.0, false, false)],
-    ),
-    sk(
-        Category::View,
-        "F11",
-        "shortcut-special-preview",
-        None,
-        &[g(VK_F11.0, false, false)],
     ),
     // ---- その他（入力モード・ヘルプ）----
     sk(

@@ -59,7 +59,7 @@ WM_KEYDOWN  /  WM_SYSKEYDOWN（Alt 併用キー, #1037）
     ▼
 KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │  ① GlobalKeyHandler（フォーカス非依存で最初に走る）
-    │       Shift+Q / F11 はテーブルを経由せず固定コマンドを送る。
+    │       Shift+Q はテーブルを経由せず固定コマンドを送る。
     │       binding::FOCUS_INDEPENDENT_COMMANDS（#906 の F1）はテーブルから引いて送る。
     │       Tab と Ctrl+タブ操作はメインウィンドウへ転送。1〜3（表示モード）も転送するが、
     │       メッセージがリストビュー由来のときだけ。この 1〜3 は束縛テーブルから
@@ -316,8 +316,8 @@ id として束縛します。押下時の流れは次のとおりです。
   (A) 特殊段が消費する `/`・`:`・`S`（単独）・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`、
   (B) per-control ハンドラが素通しする単独の `PageUp`/`PageDown`（`Ctrl` 版はタブ操作の実束縛
   なので対象外）、(C) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
-  送る `F11`（プレビュー）・`Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(D) OS がウィンドウ操作に
-  使う `Alt+F4`・`Alt+Space`。
+  送る `Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(D) OS がウィンドウ操作に
+  使う `Alt+F4`・`Alt+Space`。`F11`（プレビュー）は #1531 で (C) から外れ、既定では未割当です。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
   刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
 - **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）を*カスタム*で

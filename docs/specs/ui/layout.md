@@ -11,7 +11,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | ペイン | 1 ペイン | `1` / `2`（左右 2 分割） | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
 | ツリービュー | **表示** | `3` / 表示メニュー「フォルダツリー」 | `window.show_tree_view`（既定 `true`）・設定ダイアログ「表示」 |
-| プレビューペイン | 非表示 | `F11` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
+| プレビューペイン | 非表示 | `F3` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
 
 - ペイン分割・ツリー表示は設定ダイアログの「表示」カテゴリからも切り替えられます
   （`settings_dialog/category/panel_display.rs`）。
@@ -144,8 +144,9 @@ Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗ら
   段の詳細は [listview.md](listview.md) を参照。
 - 単独の英字キーではインクリメンタルサーチは始まりません。開始は `Ctrl+英字` です
   （[インクリメンタルサーチ](../operations/incremental_search.md)）。
-- プレビューペインは `PreviewHost` を埋め込んだ子ウィンドウで、Quick Look（`F3`、#40）とホストを
-  共有します。Quick Look は本体の外に出る別トップレベルウィンドウのため、この配置には現れません。
+- プレビューペインは `PreviewHost` を埋め込んだ子ウィンドウで、`F3` で開閉します。プレビューの
+  表示先はこのペインだけです（かつては Quick Look ポップアップ（#40）が別トップレベルウィンドウで
+  同じホストを敷いていましたが、#1531 でこちらへ一本化しました）。
 
 > 詳細仕様: [ListView](listview.md) / [TreeView](treeview.md)
 

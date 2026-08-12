@@ -23,7 +23,6 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | StatusBar | `components/status_bar.rs` | [status_bar.md](status_bar.md) | システム `STATUSCLASSNAMEW`（`CCS_NORESIZE`） | `StatusBarOperation` |
 | CloudStatusIcons | `components/cloud_status_icons.rs` | [status_bar.md](status_bar.md) | 独自クラス無し（ステータスバーのオーナードロー区画へ直接描画）＋ `TOOLTIPS_CLASS` | なし |
 | PreviewHost（#795） | `components/preview_host.rs` | — | 自前 `NextFilerPreviewHost`（`WS_CHILD`） | なし |
-| QuickLookWindow（#40） | `components/quick_look_window.rs` | — | 自前 `NextFilerQuickLook`（`WS_POPUP`・トップレベル） | なし |
 | ToastNotification | `components/toast_notification.rs` | [toast_notification.md](toast_notification.md) | 自前 `NextFilerToast`（`WS_POPUP` ×N） | なし |
 | InfoTip（#896） | `components/info_tip.rs` | — | 自前 `NextFilerInfoTip`（`WS_POPUP`） | なし |
 | PopupMenu（#853） | `components/popup_menu.rs`＋`components/menu_builder.rs` | [popup_menu.md](popup_menu.md) | 自前 `NextFilerPopupMenu`（`WS_POPUP` ×N） | なし（`MenuBuilder` が直接開く） |
@@ -53,9 +52,7 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         │   │   └─ tooltip: Tooltip
         │   ├─ status_bar: StatusBar
         │   ├─ cloud_status_icons: CloudStatusIcons（status_bar のオーナードロー区画へ描画）
-        │   ├─ preview_host: PreviewHost（#795。プレビューペイン ON で遅延生成）
-        │   └─ quick_look: QuickLookWindow（#40。F3 で開いている間だけ Some）
-        │       └─ PreviewHost（クライアント全域。開いている間は描画先がこちらへ移る）
+        │   └─ preview_host: PreviewHost（#795。プレビューペイン ON で遅延生成）
         ├─ pane_manager: PaneManager
         │   └─ panes: Vec<Pane>（単一ペインなら 1 個、2 ペイン表示で 2 個）
         │       ├─ tab_control: Box<dyn TabControlOperation> → TabControl
@@ -69,8 +66,8 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
 ```
 
 - **Win32 の親子は上図と一致しません。** `DriveBar` は Rust では `Toolbar` が所有しますが、ウィンドウとしてはコマンドバーの子ではなくメインウィンドウの子（`WS_CHILD`）です（`Toolbar::new` が受け取った `parent` へ直接作るため、帯とは兄弟）。プレビューペインの `PreviewHost` も同じくメインウィンドウの子で、ペインの子ではありません。
-- **`WS_POPUP` のウィンドウは親ではなくオーナーを持ちます。** `CreateWindowExW` の同じ引数でも、`WS_CHILD` なら親、`WS_POPUP` ならオーナーとして解釈されます。トースト・Quick Look・InfoTip・`Tooltip`（コマンドバー用と `CloudStatusIcons` 用の 2 つ）がこれに当たり、いずれもオーナーはメインウィンドウです。**`Tooltip` は Rust では `Toolbar` の所有ですが、`DriveBar` のような子ウィンドウではありません**（ツール自体は `TTF_SUBCLASS` で対象ウィンドウの矩形へ登録します）。
-- **`PreviewHost` は最大 2 個**あります。プレビューペイン用（`UIComponents::preview_host`）と、Quick Look ウィンドウが自分のクライアント全域に敷く 1 個です。どちらへ描くかは `PreviewController::target_host` が選び、Quick Look が開いている間はそちらが勝ちます。
+- **`WS_POPUP` のウィンドウは親ではなくオーナーを持ちます。** `CreateWindowExW` の同じ引数でも、`WS_CHILD` なら親、`WS_POPUP` ならオーナーとして解釈されます。トースト・InfoTip・`Tooltip`（コマンドバー用と `CloudStatusIcons` 用の 2 つ）がこれに当たり、いずれもオーナーはメインウィンドウです。**`Tooltip` は Rust では `Toolbar` の所有ですが、`DriveBar` のような子ウィンドウではありません**（ツール自体は `TTF_SUBCLASS` で対象ウィンドウの矩形へ登録します）。
+- **`PreviewHost` は 1 個だけ**です（`UIComponents::preview_host`）。かつては Quick Look ポップアップ（#40）が自分のクライアント全域にもう 1 個敷いており、開いている間はそちらが描画先を奪っていましたが、#1531 でポップアップごと廃止してプレビューペインへ一本化しました。
 - `Panel`（#483）はコンポーネントを所有しません。アクティブ URL を保持し、変化したときに `PanelContext` 経由でアドレスバー／ツリーを更新させる薄いアダプターです。
 - `ItemListView` はリストとツリーで**同じウィンドウクラスの同じ実装**で、モードだけが異なります。リストはタブごとに 1 個、ツリーはウィンドウ全体で 1 個です。`InfoTip` を持つ内部状態も両モード共通ですが、チップを出すのはリストだけなので、ツリー側ではポップアップが 1 つも作られません。
 
@@ -134,7 +131,7 @@ ListViewOperation::set_model() で ItemModel を差し替え（一覧の唯一�
 | --- | --- | --- | --- |
 | A: Rust 側が `Box` を持つ | `CreateWindowExW` の**後**に `SetWindowLongPtrW`（`Box` はラッパー構造体のフィールド） | ラッパーの `Drop` でポインタを 0 にするだけ（`Box` は通常どおり落ちる） | `TabControl` / `BreadcrumbBar` / `DriveBar` / コマンドバー |
 | B: `lpCreateParams` で渡す | `CreateWindowExW` の最終引数へ `Box::into_raw`、`WM_NCCREATE` で `SetWindowLongPtrW` | `WM_DESTROY` でポインタを 0 にしてから `Box::from_raw` | `ToastNotification` / `PreviewHost` / `ItemListView` |
-| C: 生成後に `Box::into_raw` | `CreateWindowExW` の後に `SetWindowLongPtrW(..., Box::into_raw(state))` | `WM_NCDESTROY`（`DateTimeField`）/ `WM_DESTROY`（`QuickLookWindow` / `InfoTip`）で `Box::from_raw` | `DateTimeField` / `QuickLookWindow` / `InfoTip` |
+| C: 生成後に `Box::into_raw` | `CreateWindowExW` の後に `SetWindowLongPtrW(..., Box::into_raw(state))` | `WM_NCDESTROY`（`DateTimeField`）/ `WM_DESTROY`（`InfoTip`）で `Box::from_raw` | `DateTimeField` / `InfoTip` |
 
 ```rust
 // A: ラッパーが Box を持ち、ウィンドウへは借用ポインタだけ渡す
@@ -188,8 +185,6 @@ DPI 変更はメインウィンドウの `WM_DPICHANGED` で検出し、次の�
 5. `MainWindowLayout::layout()` で再レイアウト
 
 **受け口のメソッド名は統一されていません**（`BreadcrumbBar::set_dpi` / `PreviewHost::update_dpi` / `ToolbarOperation::apply_theme` の `dpi` 引数 / `CloudStatusIcons::on_dpi_change`）。テーマ切替（`WM_SETTINGCHANGE` / `WM_THEMECHANGED`）も同じ `apply_theme_all` を通るため、自前描画のコンポーネントは配色と DPI をこの 1 経路で受け取ります。
-
-例外は `QuickLookWindow` です。メインとは別のトップレベルウィンドウで DPI が異なりうるため、DPI だけは `apply_theme_all` から配らず自分の `WM_DPICHANGED` で追随します。
 
 なお、複数の寸法を積み上げる場合は**項ごとにスケールしてから合算**します（`constants::layout::header_band_height`）。総和をまとめてスケールすると項ごとの丸めと 1px ずれ、帯と本体の境目に継ぎ目が出ます。
 

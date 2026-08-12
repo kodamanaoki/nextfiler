@@ -1,12 +1,12 @@
 use super::{KeyHandler, KeyboardStateProvider};
-use crate::presentation::components::menu::{IDM_CLOUD_MANAGE, IDM_VIEW_PREVIEW};
+use crate::presentation::components::menu::IDM_CLOUD_MANAGE;
 use crate::presentation::keyboard::binding;
 use crate::presentation::keyboard::constants::KEY_Q;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_F4, VK_F11, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_TAB,
+    VK_F4, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_COMMAND};
 
@@ -41,19 +41,8 @@ impl KeyHandler for GlobalKeyHandler {
             return true;
         }
 
-        // F11 → プレビュー/詳細情報ペインの表示切替（#796・Dolphin の情報パネル相当）
-        if vkey == VK_F11.0 {
-            provider.send_message(
-                self.main_hwnd,
-                WM_COMMAND,
-                WPARAM(IDM_VIEW_PREVIEW),
-                LPARAM(0),
-            );
-            return true;
-        }
-
         // 束縛テーブルのうち「テキスト入力中でも効かせる」コマンド（#906 のショートカット一覧）。
-        // 上の `Shift+Q` / `F11` と違い chord は固定で持たず表から引くので、#41 で再割当しても
+        // 上の `Shift+Q` と違い chord は固定で持たず表から引くので、#41 で再割当しても
         // 追随する。ここで拾うのは、フォーカス判定より手前でないとアドレスバーや Omnibar の
         // 各モードで専用ハンドラに消費され、束縛テーブルまで届かないため。
         let chord = binding::Chord {
@@ -115,6 +104,7 @@ mod tests {
     };
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockListView;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
 
     /// メッセージの送信元。`1`〜`3` はリストビュー由来のときだけ横取りされる。
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,16 +179,9 @@ mod tests {
                 false,
                 false,
                 From::Other,
-                Outcome::Command(IDM_VIEW_PREVIEW),
-                "F11 = プレビュー切替",
-            ),
-            (
-                VK_F11.0,
-                true,
-                true,
-                From::Other,
-                Outcome::Command(IDM_VIEW_PREVIEW),
-                "F11 は修飾非依存",
+                Outcome::PassThrough,
+                "F11 はこの段で固定処理しない（#1531 でプレビュー切替は F3 の通常束縛へ移り、\
+                 F11 は予約も割当も無い状態になった）",
             ),
             // ショートカット一覧（#906）。フォーカスがどこでも（＝リストビュー由来でなくても）
             // グローバル段で拾う。アドレスバー / Omnibar では専用ハンドラに消費されて
@@ -356,7 +339,7 @@ mod tests {
 
     /// グローバル段が束縛テーブルから拾うのは [`FOCUS_INDEPENDENT_COMMANDS`] だけ（#906）。
     ///
-    /// 他のファンクションキー束縛（`F2` = その場編集 / `F3` = Quick Look / `F5` = 更新）まで
+    /// 他のファンクションキー束縛（`F2` = その場編集 / `F3` = プレビュー / `F5` = 更新）まで
     /// ここで拾ってしまうと、アドレスバーでパスを打っている最中に一覧が動いたり編集が始まったり
     /// する。フォーカス別ハンドラへ落ちる（＝リスト / ツリーでだけ効く）ことを固定する。
     ///

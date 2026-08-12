@@ -1655,21 +1655,6 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_preview_visible),
     },
-    Command {
-        id: menu::IDM_VIEW_QUICK_LOOK,
-        name: "toggle-quick-look",
-        name_key: "cmd-view-quick-look",
-        menu_key: Some("menu-view-quick-look"),
-        glyph: None,
-        accel_key: None,
-        aliases: &["quick-look", "popup"],
-        in_palette: true,
-        scope: Scope::Any,
-        category: Category::View,
-        // 表示のトグル（#40）。対象が無ければフォルダー情報を出すので、選択の有無に依らず有効。
-        enabled: always,
-        checked: None,
-    },
     // プレビューの文字コード指定（#1361）。ここで開くのはポップアップだけなので常に有効にし、
     // 「テキストを表示していない」はコントローラー側がトーストで返す（#867 と同じ扱い。
     // 有効条件へ「いまテキストを表示中か」を入れると `CommandContext` がプレビューの内部状態を

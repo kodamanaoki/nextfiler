@@ -288,11 +288,6 @@ impl LayoutController {
             host.apply_theme(preview_colors);
             host.update_dpi(dpi);
         }
-        // Quick Look ポップアップ（#40）も同じ配色を使う。DPI は別トップレベルウィンドウで
-        // メインとは異なりうるため、ここでは配らず自身の `WM_DPICHANGED` で追随する。
-        if let Some(quick_look) = state.ui.ui_components.quick_look.as_mut() {
-            quick_look.apply_theme(preview_colors);
-        }
     }
 
     /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えする（#833）。

@@ -15,8 +15,8 @@
 use super::Chord;
 use crate::presentation::keyboard::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_F11, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_HOME, VK_INSERT, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 /// 名前付きキー（複数文字トークン）→ 仮想キーコード。小文字で照合する。別名を含む。
@@ -239,9 +239,11 @@ fn display_key(vk: u16) -> String {
 ///   [`GlobalKeyHandler`](super::super::handlers::global) が先に拾って dispatch へ転送するため予約しない。
 ///
 /// **C. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
-/// - `F11`（プレビュー切替。修飾に依らず）
 /// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定
 ///   （`Ctrl+Q` は上の `Ctrl`+英字で予約済み）。
+///
+/// `F11`（プレビュー切替）はかつてここにあったが、#1531 の一本化で `F3` の通常束縛になり予約から
+/// 外れた。当時の判定は修飾を見なかったため `Shift+F11` / `Ctrl+F11` も塞いでいた。
 ///
 /// **D. OS がウィンドウ操作に使う `Alt` 併用キー**（#1037）:
 /// - `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。横取りするとこれらが
@@ -264,10 +266,9 @@ pub fn is_reserved(chord: Chord) -> bool {
     if !chord.ctrl && (k == VK_PRIOR.0 || k == VK_NEXT.0) {
         return true;
     }
-    // C. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。
-    if k == VK_F11.0 {
-        return true;
-    }
+    // C. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。`F11`（プレビュー切替）は
+    //    かつてここにあったが、#1531 の一本化で `F3` へ寄せたため予約から外れた（修飾を見ない
+    //    判定だったので `Shift+F11` / `Ctrl+F11` も巻き添えで予約されていた）。
     if k == KEY_Q && chord.shift && !chord.ctrl {
         return true;
     }
@@ -400,10 +401,13 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_NEXT, VK_PRIOR};
         assert!(is_reserved(Chord::plain(VK_PRIOR.0)));
         assert!(is_reserved(Chord::plain(VK_NEXT.0)));
-        // GlobalKeyHandler が固定コマンドを送る F11（修飾非依存）と Shift+Q。
-        assert!(is_reserved(Chord::plain(VK_F11.0)));
-        assert!(is_reserved(Chord::ctrl(VK_F11.0)));
+        // GlobalKeyHandler が固定コマンドを送る Shift+Q。
         assert!(is_reserved(Chord::shift(KEY_Q)));
+        // F11 は #1531 でここから外れた（プレビューは F3 の通常束縛へ一本化）。修飾を見ない
+        // 判定だったので Ctrl+F11 / Shift+F11 も巻き添えで塞がっていた——3 chord とも空く。
+        assert!(!is_reserved(Chord::plain(VK_F11.0)));
+        assert!(!is_reserved(Chord::ctrl(VK_F11.0)));
+        assert!(!is_reserved(Chord::shift(VK_F11.0)));
         // OS がウィンドウ操作に使う Alt 併用キー（#1037）。
         assert!(is_reserved(Chord::alt(VK_F4.0)));
         assert!(is_reserved(Chord::alt(VK_SPACE.0)));
