@@ -104,6 +104,18 @@ pub fn centered_in(width: i32, height: i32, work: &RECT) -> RECT {
     }
 }
 
+/// `rect` が `work` の中央に無ければ、**いまの大きさで**中央へ置き直した矩形を返す。
+///
+/// DPI の異なるモニターへ移すと、Windows は `WM_DPICHANGED` でウィンドウの大きさを付け替える。
+/// 移動前の大きさで計算した中央位置は、その付け替えのぶんだけずれる（実測: 96 DPI の副モニターに
+/// あった 900x700 の窓を 144 DPI の主モニター中央 (1470, 694) へ送ると、大きさが 1350x1050 に
+/// なって左上はそのまま＝中央から 225 px ずれる）。移動は同期なので、戻ってきた大きさで
+/// もう一度だけ取り直せば収束する（2 回目は同じモニター内の移動なので DPI は変わらない）。
+pub fn recentered(rect: &RECT, work: &RECT) -> Option<RECT> {
+    let target = centered_in(width_of(rect), height_of(rect), work);
+    (target.left != rect.left || target.top != rect.top).then_some(target)
+}
+
 /// `rect` が到達可能ならそのまま（`None`）、そうでなければ主モニター中央へ寄せた矩形を返す。
 ///
 /// 補正の有無を戻り値の形で表すのは、呼び出し側が「動かした」ときだけログを出したり
@@ -193,18 +205,14 @@ pub fn ensure_window_reachable(hwnd: HWND) {
     {
         return;
     }
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+    let Some(rect) = window_rect(hwnd) else {
+        return;
+    };
+    if is_reachable(&rect, &monitors.work_areas) {
         return;
     }
-    if let Some(fixed) = ensure_reachable(&rect, &monitors) {
-        log::warn!(
-            "ウィンドウがどのモニターにも載っていないため主モニター中央へ移動: {:?} -> {:?}",
-            rect,
-            fixed
-        );
-        move_window(hwnd, &fixed);
-    }
+    log::warn!("ウィンドウがどのモニターにも載っていないため主モニター中央へ移動: {rect:?}");
+    center_within(hwnd, &monitors.primary);
 }
 
 /// 主モニターの作業領域中央へ移動する（`center-window` コマンド）。
@@ -222,12 +230,30 @@ pub fn center_window_on_primary(hwnd: HWND) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
     }
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+    center_within(hwnd, &monitors.primary);
+}
+
+/// `work` の中央へ移動する。DPI 差でウィンドウの大きさが付け替わったら一度だけ取り直す
+/// （[`recentered`] 参照）。
+fn center_within(hwnd: HWND, work: &RECT) {
+    let Some(before) = window_rect(hwnd) else {
         return;
+    };
+    move_window(
+        hwnd,
+        &centered_in(width_of(&before), height_of(&before), work),
+    );
+    let Some(after) = window_rect(hwnd) else {
+        return;
+    };
+    if let Some(fixed) = recentered(&after, work) {
+        move_window(hwnd, &fixed);
     }
-    let centered = centered_in(width_of(&rect), height_of(&rect), &monitors.primary);
-    move_window(hwnd, &centered);
+}
+
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok().map(|_| rect)
 }
 
 fn window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
@@ -377,6 +403,32 @@ mod tests {
         // 引き戻し先は「いちばん近いモニター」ではなく主モニター。
         assert_eq!(fixed.left, (1920 - 1024) / 2);
         assert_eq!(fixed.top, (1040 - 768) / 2);
+    }
+
+    #[test]
+    fn dpi_change_during_the_move_is_corrected_by_a_second_pass() {
+        // 実測（主 144 DPI / 副 96 DPI）: 副モニターの 900x700 の窓を主モニター中央
+        // (1470, 694) へ送ると、`WM_DPICHANGED` で 1350x1050 に付け替わり左上はそのまま残る。
+        let after = RECT {
+            left: 1470,
+            top: 694,
+            right: 1470 + 1350,
+            bottom: 694 + 1050,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2088,
+        };
+        let fixed = recentered(&after, &work).expect("中央からずれているので取り直すはず");
+        assert_eq!(fixed.left, (3840 - 1350) / 2);
+        assert_eq!(fixed.top, (2088 - 1050) / 2);
+        // 大きさは変えない（取り直すのは位置だけ）。
+        assert_eq!(width_of(&fixed), 1350);
+        assert_eq!(height_of(&fixed), 1050);
+        // 取り直した位置ではもう動かない＝2 回目で収束する。
+        assert!(recentered(&fixed, &work).is_none());
     }
 
     #[test]
