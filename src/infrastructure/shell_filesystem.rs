@@ -6,12 +6,65 @@ use crate::domain::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use windows::Win32::System::SystemServices::SFGAO_FLAGS;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+};
+use windows::Win32::System::SystemServices::{
+    SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_SYSTEM,
+};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORUI,
 };
 use windows::core::PCWSTR;
+
+/// `IShellItem::GetAttributes` へ渡すマスク。**この FS が実際に消費するビットだけ**を要求する。
+///
+/// 全ビット（`0xFFFFFFFF`）を要求してはならない。`SFGAO_VALIDATE` のようにシェルのキャッシュを
+/// 無効化する問い合わせビットや、`SFGAO_HASSUBFOLDER` のように解決が高価なビットが混ざるうえ、
+/// `GetAttributes` は**マスクに含めたビットしか返さない**ため、マスクを広げること自体が
+/// 「使わないビットが `attributes` に紛れ込む」経路になる（#1564）。
+const SFGAO_QUERY_MASK: u32 =
+    SFGAO_FOLDER.0 | SFGAO_HIDDEN.0 | SFGAO_SYSTEM.0 | SFGAO_ENCRYPTED.0 | SFGAO_COMPRESSED.0;
+
+/// シェルの `SFGAO_*` を [`FileItem::attributes`](crate::domain::file_system::FileItem::attributes)
+/// の契約である `FILE_ATTRIBUTE_*` へ写す（#1564）。
+///
+/// **両者はビット値が衝突している**。`SFGAO_CANMOVE == 0x2` は `FILE_ATTRIBUTE_HIDDEN == 0x2` と
+/// 同じ値で、ごみ箱の項目は全件が「移動可能」＝ `0x2` が立つ。SFGAO を生のまま `attributes` へ
+/// 入れると `FileItem::is_hidden()` が全件 true になり、隠しファイル非表示（#835）のフィルタで
+/// 一覧が丸ごと消える。これがごみ箱が常に 0 項目だった原因。
+///
+/// **同名・同義に見えても、意味が違うものは写さない。** 写さないと決めたもの:
+///
+/// - `SFGAO_LINK`（`.lnk` ショートカット）は `FILE_ATTRIBUTE_REPARSE_POINT` ではない。写すと
+///   再帰走査の reparse ガード（#1402）が誤爆する。
+/// - `SFGAO_READONLY` は `FILE_ATTRIBUTE_READONLY` ではない。シェルの契約では、フォルダーに
+///   対する `SFGAO_READONLY` は「その中に新規項目を作れない」という名前空間上の能力であり、
+///   Microsoft のドキュメントも両者を混同しないよう明記している。写すと実体が読み取り専用で
+///   ない項目まで属性欄（`PreviewController::attributes_text`）に「読み取り専用」と出る。
+///   シェル項目の実ファイル属性が要るようになったら `PKEY_FileAttributes` から取る。
+fn sfgao_to_file_attributes(sfgao: u32) -> u32 {
+    const PAIRS: [(
+        SFGAO_FLAGS,
+        windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+    ); 5] = [
+        (SFGAO_FOLDER, FILE_ATTRIBUTE_DIRECTORY),
+        (SFGAO_HIDDEN, FILE_ATTRIBUTE_HIDDEN),
+        (SFGAO_SYSTEM, FILE_ATTRIBUTE_SYSTEM),
+        (SFGAO_ENCRYPTED, FILE_ATTRIBUTE_ENCRYPTED),
+        (SFGAO_COMPRESSED, FILE_ATTRIBUTE_COMPRESSED),
+    ];
+
+    PAIRS.iter().fold(0, |attrs, (src, dest)| {
+        if sfgao & src.0 != 0 {
+            attrs | dest.0
+        } else {
+            attrs
+        }
+    })
+}
 
 pub struct ShellFileSystem;
 
@@ -90,12 +143,18 @@ impl FileSystem for ShellFileSystem {
 
             while enum_items.Next(&mut child_item, Some(&mut fetched)).is_ok() && fetched == 1 {
                 if let Some(ref child) = child_item[0] {
+                    // ごみ箱の項目は `SIGDN_NORMALDISPLAY` が**削除前のフルパス**を返す（実測）。
+                    // 名前列に出したいのはファイル名だけなので `SIGDN_PARENTRELATIVEFORUI` を使う。
+                    // PC 等の他の名前空間では両者が同じ文字列（`Local Disk (C:)`）になることを
+                    // 実測で確認済み。返さない名前空間に備えて `SIGDN_NORMALDISPLAY` へ落とす。
+                    //
                     // SAFETY: GetDisplayName が成功した場合、返る PWSTR は CoTaskMemAlloc
                     //         確保の null 終端 UTF-16 文字列。失敗時は null()。
                     //         pwstr_to_string が null チェック・変換・解放を担う。
                     let name = pwstr_to_string(
                         child
-                            .GetDisplayName(SIGDN_NORMALDISPLAY)
+                            .GetDisplayName(SIGDN_PARENTRELATIVEFORUI)
+                            .or_else(|_| child.GetDisplayName(SIGDN_NORMALDISPLAY))
                             .unwrap_or(windows::core::PWSTR::null()),
                     );
 
@@ -107,12 +166,11 @@ impl FileSystem for ShellFileSystem {
                     );
 
                     let mut sfgao = SFGAO_FLAGS(0);
-                    if let Ok(attrs) = child.GetAttributes(SFGAO_FLAGS(0xFFFFFFFF)) {
+                    if let Ok(attrs) = child.GetAttributes(SFGAO_FLAGS(SFGAO_QUERY_MASK)) {
                         sfgao = attrs;
                     }
 
-                    // 0x20000000 は SFGAO_FOLDER
-                    let file_type = if (sfgao.0 & 0x20000000) != 0 {
+                    let file_type = if (sfgao.0 & SFGAO_FOLDER.0) != 0 {
                         FileType::Directory // ナビゲーション対応のためディレクトリとして扱う
                     } else {
                         FileType::ShellNamespace
@@ -124,7 +182,9 @@ impl FileSystem for ShellFileSystem {
                         file_type,
                         0,
                         None,
-                        sfgao.0,
+                        // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
+                        // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
+                        sfgao_to_file_attributes(sfgao.0),
                     ));
                 }
             }
@@ -171,11 +231,11 @@ impl FileSystem for ShellFileSystem {
             let name = self.get_display_name_of_item(&item).unwrap_or_default();
 
             let mut sfgao = SFGAO_FLAGS(0);
-            if let Ok(attrs) = item.GetAttributes(SFGAO_FLAGS(0xFFFFFFFF)) {
+            if let Ok(attrs) = item.GetAttributes(SFGAO_FLAGS(SFGAO_QUERY_MASK)) {
                 sfgao = attrs;
             }
 
-            let file_type = if (sfgao.0 & 0x20000000) != 0 {
+            let file_type = if (sfgao.0 & SFGAO_FOLDER.0) != 0 {
                 FileType::Directory
             } else {
                 FileType::ShellNamespace
@@ -187,7 +247,8 @@ impl FileSystem for ShellFileSystem {
                 file_type,
                 0,
                 None,
-                sfgao.0,
+                // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564）。
+                sfgao_to_file_attributes(sfgao.0),
             ))
         }
     }
@@ -300,5 +361,142 @@ impl ShellActionFileSystem for ShellFileSystem {
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
         // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の undelete verb, #563）。
         crate::infrastructure::local_filesystem::shell_action::restore_items(paths, window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sfgao_to_file_attributes` の結果を `FileItem` に載せて隠し判定を通す。
+    /// 変換を挟まず SFGAO を生で載せていた頃の挙動と比較できるようにしてある。
+    fn item_with(sfgao: u32) -> FileItem {
+        FileItem::new(
+            "x".into(),
+            PathBuf::from("x"),
+            FileType::ShellNamespace,
+            0,
+            None,
+            sfgao_to_file_attributes(sfgao),
+        )
+    }
+
+    /// 開発機のごみ箱（3323 件）と PC を実際に列挙して得た SFGAO の実測値。
+    /// `GetAttributes` へ `0xFFFFFFFF` を渡した生の値なので、マスクを絞る前の最悪ケースを含む。
+    mod measured {
+        /// ごみ箱の中のフォルダー: FILESYSTEM|FOLDER|FILESYSANCESTOR|HASPROPSHEET|CANDELETE|CANMOVE
+        pub const RECYCLED_FOLDER: u32 = 0x7000_0062;
+        /// ごみ箱の中のファイル: FILESYSTEM|STREAM|HASPROPSHEET|CANDELETE|CANMOVE
+        pub const RECYCLED_FILE: u32 = 0x4040_0062;
+        /// ごみ箱そのもの: FOLDER|DROPTARGET|HASPROPSHEET|CANRENAME|CANLINK
+        pub const RECYCLE_BIN_ROOT: u32 = 0x2000_0154;
+        /// PC の下の C: ドライブ
+        pub const DRIVE_C: u32 = 0xF080_015D;
+    }
+
+    #[test]
+    fn recycle_bin_items_are_not_hidden() {
+        // #1564 の本体。SFGAO_CANMOVE(0x2) が FILE_ATTRIBUTE_HIDDEN(0x2) と同じ値なので、
+        // 生の SFGAO を載せると実測 3323 件が全て隠し判定になり一覧が 0 項目になっていた。
+        for (label, sfgao) in [
+            ("ごみ箱内フォルダー", measured::RECYCLED_FOLDER),
+            ("ごみ箱内ファイル", measured::RECYCLED_FILE),
+            ("ごみ箱そのもの", measured::RECYCLE_BIN_ROOT),
+            ("C: ドライブ", measured::DRIVE_C),
+        ] {
+            assert!(
+                !item_with(sfgao).is_hidden(),
+                "{label}(SFGAO=0x{sfgao:08X}) は隠しではない"
+            );
+        }
+        // 一覧に並ぶ 2 形状は生の値だと確かに隠し扱いになる（症状の再現条件）。
+        // ごみ箱そのものは CANMOVE ではなく CANLINK(0x4) を持つので、化ける先はシステム属性。
+        const {
+            assert!(
+                measured::RECYCLED_FOLDER & 0x2 != 0 && measured::RECYCLED_FILE & 0x2 != 0,
+                "ごみ箱の項目は SFGAO_CANMOVE を持つ（変換が無いと隠し扱いになる）"
+            );
+            assert!(
+                measured::RECYCLE_BIN_ROOT & 0x2 == 0 && measured::RECYCLE_BIN_ROOT & 0x4 != 0,
+                "ごみ箱そのものが持つのは CANLINK で、化ける先はシステム属性"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_bits_do_not_leak_into_attributes() {
+        // SFGAO の「できること」ビットは FILE_ATTRIBUTE のどのビットにも写さない。
+        for (label, sfgao) in [
+            ("SFGAO_CANCOPY", 0x1_u32),
+            ("SFGAO_CANMOVE", 0x2),
+            ("SFGAO_CANLINK", 0x4),
+            ("SFGAO_STORAGE", 0x8),
+            ("SFGAO_CANRENAME", 0x10),
+            ("SFGAO_CANDELETE", 0x20),
+            ("SFGAO_HASPROPSHEET", 0x40),
+            ("SFGAO_DROPTARGET", 0x100),
+            ("SFGAO_GHOSTED", 0x8000),
+            ("SFGAO_STREAM", 0x40_0000),
+            ("SFGAO_FILESYSANCESTOR", 0x1000_0000),
+            ("SFGAO_FILESYSTEM", 0x4000_0000),
+            ("SFGAO_HASSUBFOLDER", 0x8000_0000),
+        ] {
+            assert_eq!(
+                sfgao_to_file_attributes(sfgao),
+                0,
+                "{label} は属性ビットを立てない"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_link_does_not_become_a_reparse_point() {
+        // SFGAO_LINK は `.lnk` ショートカットであって reparse point ではない。写すと
+        // 再帰走査の reparse ガード（#1402）が誤爆する。
+        const SFGAO_LINK: u32 = 0x1_0000;
+        assert!(!item_with(SFGAO_LINK).is_reparse_point());
+        assert_eq!(sfgao_to_file_attributes(SFGAO_LINK), 0);
+    }
+
+    #[test]
+    fn shell_readonly_does_not_become_a_file_attribute() {
+        // SFGAO_READONLY はフォルダーに対しては「その中に新規項目を作れない」という
+        // 名前空間上の能力で、FILE_ATTRIBUTE_READONLY とは別物（シェルの契約）。
+        // 写すと `PreviewController::attributes_text` が 0x1 を拾って、実体が読み取り専用で
+        // ない項目まで「読み取り専用」と表示する。
+        const SFGAO_READONLY_BIT: u32 = 0x4_0000;
+        assert_eq!(sfgao_to_file_attributes(SFGAO_READONLY_BIT), 0);
+        // 問い合わせマスクからも外れている（残っていると変換対象との等式が崩れる）。
+        assert_eq!(SFGAO_QUERY_MASK & SFGAO_READONLY_BIT, 0);
+    }
+
+    #[test]
+    fn attribute_bits_are_mapped_to_their_file_attribute_counterparts() {
+        // 期待値は windows crate の定数ではなく生の数値で書く（両者が同じ表から来ると
+        // ビットを取り違えても等式が成立してしまう）。
+        assert!(item_with(SFGAO_HIDDEN.0).is_hidden(), "HIDDEN");
+        assert_eq!(sfgao_to_file_attributes(SFGAO_SYSTEM.0), 0x4);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_FOLDER.0), 0x10);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_COMPRESSED.0), 0x800);
+        assert_eq!(sfgao_to_file_attributes(SFGAO_ENCRYPTED.0), 0x4000);
+        // 併存しても取りこぼさない。
+        assert_eq!(
+            sfgao_to_file_attributes(SFGAO_FOLDER.0 | SFGAO_HIDDEN.0 | SFGAO_SYSTEM.0),
+            0x10 | 0x2 | 0x4
+        );
+    }
+
+    #[test]
+    fn query_mask_covers_exactly_the_bits_the_conversion_consumes() {
+        // `GetAttributes` はマスクに含めたビットしか返さない。マスクから漏れたビットは
+        // 変換側が対応していても永遠に立たないので、両者が一致することを等式で縛る。
+        let mapped_bits: u32 = (0..32)
+            .map(|b| 1_u32 << b)
+            .filter(|&bit| sfgao_to_file_attributes(bit) != 0)
+            .fold(0, |acc, bit| acc | bit);
+        assert_eq!(
+            mapped_bits, SFGAO_QUERY_MASK,
+            "SFGAO_QUERY_MASK(0x{SFGAO_QUERY_MASK:08X}) と変換対象(0x{mapped_bits:08X}) が食い違う"
+        );
     }
 }

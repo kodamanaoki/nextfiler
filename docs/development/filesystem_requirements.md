@@ -76,6 +76,13 @@ Nextfiler に**新しい種類のファイルシステム**（クラウド・接
 | `list_drives()` | ドライブ一覧 | 概念が無ければ `Ok(vec![])`。 |
 | `get_item(path)` | 単一項目のメタデータ | `FileItem`（name/path/file_type/size/last_modified/attributes）を返す。 |
 
+**`FileItem::attributes` は Win32 の `FILE_ATTRIBUTE_*` のビット集合**である。相当する概念が無い
+FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない**。シェルの `SFGAO_*` は
+`SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のようにビット値が衝突しており、生で載せると
+`FileItem::is_hidden()` / `is_reparse_point()` が誤判定する。実際、`ShellFileSystem` が SFGAO を
+そのまま載せていたためにごみ箱の項目が全件「隠しファイル」と判定され、隠しファイル非表示（#835）の
+フィルタで一覧が常に 0 項目になっていた（#1564）。変換は各 FS 実装の責任。
+
 ### 3.2 よく上書きするデフォルトありメソッド
 
 - `open_read(path)` — 読み取りストリーム。既定は `Unsupported` エラー。**読めるなら実装必須**。

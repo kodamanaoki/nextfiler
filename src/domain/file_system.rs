@@ -158,6 +158,12 @@ pub struct FileItem {
     pub file_type: FileType,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
+    /// **Win32 の `FILE_ATTRIBUTE_*` のビット集合**。持たない FS は 0 を入れる。
+    ///
+    /// FS 固有のフラグを生で載せてはならない。シェルの `SFGAO_*` は
+    /// `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のように**ビット値が衝突する**ため、
+    /// 生で載せると [`is_hidden`](Self::is_hidden) が誤判定してごみ箱の一覧が丸ごと消えた
+    /// （#1564）。変換は各 FS 実装の責任。
     pub attributes: u32,
     /// **再帰列挙の起点から見た、この項目の所在フォルダーの相対表示パス**（#1303）。
     ///
@@ -221,10 +227,11 @@ impl FileItem {
             .and_then(|e| e.to_str())
     }
 
-    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）か（#835）。ローカル FS のみ属性ビットを立て、
-    /// クラウド/アーカイブは `attributes == 0` のため常に false。`..`（`ParentDir`）は合成時に
-    /// ディレクトリ属性のみを持つため false。domain 層を windows crate へ依存させないため、
-    /// 定数値（`FILE_ATTRIBUTE_HIDDEN == 0x2`）を直接照合する。
+    /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）か（#835）。ローカル FS とシェル名前空間
+    /// （`ShellFileSystem`）が属性ビットを立て、クラウド/アーカイブは `attributes == 0` のため
+    /// 常に false。`..`（`ParentDir`）は合成時にディレクトリ属性のみを持つため false。
+    /// domain 層を windows crate へ依存させないため、定数値
+    /// （`FILE_ATTRIBUTE_HIDDEN == 0x2`）を直接照合する。
     pub fn is_hidden(&self) -> bool {
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
         self.attributes & FILE_ATTRIBUTE_HIDDEN != 0
