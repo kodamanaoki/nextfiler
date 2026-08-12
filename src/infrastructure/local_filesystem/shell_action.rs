@@ -6,9 +6,8 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
     IEnumShellItems, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
-    SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHParseDisplayName, SIGDN,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW,
-    ShellExecuteW,
+    SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOW, SW_SHOWNORMAL,

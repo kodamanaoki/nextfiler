@@ -24,8 +24,7 @@ pub use jobs::{
     FileHashJob, FileJob, FolderSizeJob, JobContext, JobLane, JoinFilesJob, ListDirectoryJob,
     MoveJob, PreviewJob, RenameJob, RestoreAllItemsJob, RestoreItemsJob, RoleResolveJob,
     ShortcutResolveJob, ShortcutResolveRequest, SortJob, SplitFileJob, SyncApplyJob, SyncScanJob,
-    TreeExpansionJob,
-    TreeExpansionProducer, UpdateTimestampsJob,
+    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
