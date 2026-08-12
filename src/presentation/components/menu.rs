@@ -479,18 +479,22 @@ pub const USER_ALIAS_CMD_CAPACITY: usize = USER_ALIAS_CMD_LAST - USER_ALIAS_CMD_
 
 /// プレビューの文字コード指定（#1361）のポップアップに貸し出すコマンド id 帯の先頭。
 ///
-/// 候補は [`TextEncoding::ALL`] の静的な並びなので固定 id を振ることもできるが、そうすると
+/// 候補は [`TextEncoding::MENU_CANDIDATES`] の静的な並びなので固定 id を振ることもできるが、そう
+/// すると
 /// 候補 1 つにつき `IDM_*`・レジストリ登録・ディスパッチ分岐が 1 組ずつ要る。ここで選ぶのは
 /// 「同じコマンドに渡す引数」であって別々のコマンドではないため、他の動的ポップアップ
 /// （#884 / #867 / #1317）と同じく index を id へ写す帯にする。
 ///
-/// 先頭（`+ 0`）は「自動判別へ戻す」で、以降が `TextEncoding::ALL` の並び順。
+/// 先頭（`+ 0`）は「自動判別へ戻す」で、以降が `TextEncoding::MENU_CANDIDATES` の並び順。
 /// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
 ///
-/// [`TextEncoding::ALL`]: crate::application::preview::TextEncoding::ALL
+/// [`TextEncoding::MENU_CANDIDATES`]: crate::application::preview::TextEncoding::MENU_CANDIDATES
 pub const ENCODING_CMD_FIRST: usize = 0x5000;
-/// 文字コード帯の末尾（16 枠）。候補は「自動判別」＋主要どころ数種で、増えても 1 ポップアップに
-/// 並べて選べる範囲に収める。
+/// 文字コード帯の末尾（16 枠）。候補は「自動判別」＋
+/// [`TextEncoding::MENU_CANDIDATES`](crate::application::preview::TextEncoding::MENU_CANDIDATES)
+/// で、1 ポップアップに並べて選べる範囲に収める（`encoding_band_holds_every_candidate` が
+/// 収まりを見張る）。**各国語版 Windows の ANSI コードページを網羅するのは候補一覧ではなく
+/// `TextEncoding::from_ansi_codepage` の役目**なので、ACP が増えてもこの帯は広がらない。
 pub const ENCODING_CMD_LAST: usize = ENCODING_CMD_FIRST + 0x0F;
 
 /// コマンド id が文字コード帯に属するなら、その index を返す（#1361）。
@@ -874,14 +878,14 @@ mod tests {
         assert_eq!(encoding_cmd_index(SHELLNEW_CMD_FIRST), None);
     }
 
-    /// 帯の広さが候補数（「自動判別」＋ [`TextEncoding::ALL`]）を収めきること（#1361）。
+    /// 帯の広さが候補数（「自動判別」＋ [`TextEncoding::MENU_CANDIDATES`]）を収めきること（#1361）。
     ///
     /// 候補を足したときに帯を広げ忘れると、末尾の候補が黙ってポップアップから落ちる。
     ///
-    /// [`TextEncoding::ALL`]: crate::application::preview::TextEncoding::ALL
+    /// [`TextEncoding::MENU_CANDIDATES`]: crate::application::preview::TextEncoding::MENU_CANDIDATES
     #[test]
     fn encoding_band_holds_every_candidate() {
-        let needed = 1 + crate::application::preview::TextEncoding::ALL.len();
+        let needed = 1 + crate::application::preview::TextEncoding::MENU_CANDIDATES.len();
         assert!(
             needed <= ENCODING_CMD_CAPACITY,
             "文字コード候補 {needed} 件に対し帯は {ENCODING_CMD_CAPACITY} 枠しかない"

@@ -87,10 +87,17 @@ pub trait PreviewBitmap: Send + std::fmt::Debug {
 
 /// テキストプレビューのエンコーディング。
 ///
-/// 自動判別の結果と手動指定（#1361）の**両方**をこの 1 つの語彙で表す。プレビューペインの
-/// 「文字コードを指定して再表示」ポップアップに並ぶ候補そのものでもあり、[`ALL`](Self::ALL) が
-/// その並び順の正典になる。表示自体は Unicode 文字列で行うため、この値は復号器の選択と
-/// 情報表示（詳細ストリップの「文字コード」行）にだけ使う。
+/// 自動判別の結果と手動指定（#1361）の**両方**をこの 1 つの語彙で表す。表示自体は Unicode
+/// 文字列で行うため、この値は復号器の選択と情報表示（詳細ストリップの「文字コード」行）にだけ使う。
+///
+/// ## 語彙と候補は別物
+///
+/// この列挙は「NextFiler が復号できる文字コード」の**語彙**で、Windows が ANSI コードページ
+/// （`GetACP`）として取りうる値を**すべて**表せるだけの幅を持つ。いっぽう手動指定ポップアップに
+/// 並べるのは [`MENU_CANDIDATES`](Self::MENU_CANDIDATES) だけで、こちらは「化けたときに人が
+/// 選び直す先」に絞った短い一覧である。両者を 1 つにすると、ポップアップが 15 項目を超えて
+/// 常用の Shift_JIS / UTF-8 が探しにくくなるか、逆に ACP を取りこぼして自動判別が壊れるかの
+/// どちらかになる。候補に無い文字コードも「自動判別」の行から選べる（判別結果を併記している）。
 ///
 /// かつてあった `Ansi`（「UTF-8/16 のどれでもない」を表す 1 つの値）は #1361 で廃した。
 /// 実体は `from_utf8_lossy` で、日本語環境で最も多い Shift_JIS が**必ず**化けていたうえ、
@@ -99,32 +106,64 @@ pub trait PreviewBitmap: Send + std::fmt::Debug {
 /// 値へ落とすため、判別結果は常に名前のある文字コードになる。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum TextEncoding {
-    /// UTF-8（BOM 有無いずれも含む）。
+    /// UTF-8（BOM 有無いずれも含む）。ACP 65001。
     Utf8,
     /// UTF-16 リトルエンディアン。
     Utf16Le,
     /// UTF-16 ビッグエンディアン。
     Utf16Be,
-    /// Shift_JIS（日本語 Windows の ANSI コードページ 932 相当）。
+    /// Shift_JIS（日本語 Windows の ANSI コードページ 932）。
     ShiftJis,
-    /// EUC-JP。
+    /// EUC-JP。ACP にはならないが、日本語テキストの実ファイルでは普通に出会う。
     EucJp,
-    /// ISO-2022-JP（いわゆる JIS コード）。
+    /// ISO-2022-JP（いわゆる JIS コード）。EUC-JP と同じく ACP にはならない。
     Iso2022Jp,
-    /// Windows-1252（西欧。いわゆる Latin-1）。
+    /// GBK（簡体字中国語 Windows の ACP 936）。
+    Gbk,
+    /// EUC-KR / UHC（韓国語 Windows の ACP 949）。
+    EucKr,
+    /// Big5（繁体字中国語 Windows の ACP 950）。
+    Big5,
+    /// Windows-874（タイ語。ACP 874）。
+    Windows874,
+    /// Windows-1250（中央欧州。ACP 1250）。
+    Windows1250,
+    /// Windows-1251（キリル。ACP 1251）。
+    Windows1251,
+    /// Windows-1252（西欧。いわゆる Latin-1。ACP 1252）。
     Windows1252,
+    /// Windows-1253（ギリシャ。ACP 1253）。
+    Windows1253,
+    /// Windows-1254（トルコ。ACP 1254）。
+    Windows1254,
+    /// Windows-1255（ヘブライ。ACP 1255）。
+    Windows1255,
+    /// Windows-1256（アラビア。ACP 1256）。
+    Windows1256,
+    /// Windows-1257（バルト。ACP 1257）。
+    Windows1257,
+    /// Windows-1258（ベトナム。ACP 1258）。
+    Windows1258,
 }
 
 impl TextEncoding {
-    /// 手動指定ポップアップ（#1361）に並べる順の正典。Unicode 系 → 日本語系 → 西欧の順で、
-    /// 日本語環境で選ぶ頻度が高いものを上に置く。
-    pub const ALL: &'static [TextEncoding] = &[
+    /// 手動指定ポップアップ（#1361）に並べる順の正典。
+    ///
+    /// Unicode 系 → 日本語系 → 他の CJK → キリル → 西欧の順。**この列挙の全要素ではない**
+    /// （型ドキュメントの「語彙と候補は別物」を参照）。載せるのは「文字化けの原因になりやすく、
+    /// 人が選び直す先として現実的なもの」で、各国語版 Windows の ACP を網羅する役目は
+    /// [`from_ansi_codepage`](Self::from_ansi_codepage) が持つ。
+    pub const MENU_CANDIDATES: &'static [TextEncoding] = &[
         Self::Utf8,
         Self::Utf16Le,
         Self::Utf16Be,
         Self::ShiftJis,
         Self::EucJp,
         Self::Iso2022Jp,
+        Self::Gbk,
+        Self::EucKr,
+        Self::Big5,
+        Self::Windows1251,
         Self::Windows1252,
     ];
 
@@ -137,7 +176,19 @@ impl TextEncoding {
             Self::ShiftJis => "Shift_JIS",
             Self::EucJp => "EUC-JP",
             Self::Iso2022Jp => "ISO-2022-JP",
+            Self::Gbk => "GBK",
+            Self::EucKr => "EUC-KR",
+            Self::Big5 => "Big5",
+            Self::Windows874 => "Windows-874",
+            Self::Windows1250 => "Windows-1250",
+            Self::Windows1251 => "Windows-1251",
             Self::Windows1252 => "Windows-1252",
+            Self::Windows1253 => "Windows-1253",
+            Self::Windows1254 => "Windows-1254",
+            Self::Windows1255 => "Windows-1255",
+            Self::Windows1256 => "Windows-1256",
+            Self::Windows1257 => "Windows-1257",
+            Self::Windows1258 => "Windows-1258",
         }
     }
 
@@ -148,17 +199,32 @@ impl TextEncoding {
     /// Windows なら 932 → [`ShiftJis`](Self::ShiftJis) で、実際にそのコードページで保存された
     /// ファイルがそのまま読める。
     ///
-    /// この列挙で表せないコードページ（韓国語 949・簡体字 936 等）は
-    /// [`Windows1252`](Self::Windows1252) へ落とす。どのバイト列でも復号が失敗しない値なので、
-    /// 少なくとも ASCII 部分は読めるまま残る（従来の lossy 復号と同じ水準）。
+    /// **Windows が ACP として取りうる値をすべて網羅する。** `GetACP` が返しうるのは DBCS 4 種
+    /// （932 / 936 / 949 / 950）・タイ 874・Windows-125x の 9 種・UTF-8（65001）に限られ、
+    /// ここはその全部を実際の codec へ写す。取りこぼすと、その言語版 Windows では「システムの
+    /// ANSI コードページで読む」という約束が破れて通常の ANSI テキストが化ける（PR #1557 の
+    /// レビュー指摘。以前は 932 以外の DBCS がすべて Windows-1252 に落ちていた）。
+    ///
+    /// `_` に落ちるのは ACP になりえない値だけ（呼び出し側の誤りか、将来の Windows の新値）。
+    /// [`Windows1252`](Self::Windows1252) はどのバイト列でも復号に失敗しないので、
+    /// 少なくとも ASCII 部分は読めるまま残る。
     pub fn from_ansi_codepage(codepage: u32) -> Self {
         match codepage {
+            874 => Self::Windows874,
             932 => Self::ShiftJis,
-            20932 | 51932 => Self::EucJp,
-            50220..=50222 => Self::Iso2022Jp,
+            936 => Self::Gbk,
+            949 => Self::EucKr,
+            950 => Self::Big5,
+            1250 => Self::Windows1250,
+            1251 => Self::Windows1251,
+            1252 => Self::Windows1252,
+            1253 => Self::Windows1253,
+            1254 => Self::Windows1254,
+            1255 => Self::Windows1255,
+            1256 => Self::Windows1256,
+            1257 => Self::Windows1257,
+            1258 => Self::Windows1258,
             65001 => Self::Utf8,
-            1200 => Self::Utf16Le,
-            1201 => Self::Utf16Be,
             _ => Self::Windows1252,
         }
     }
@@ -172,7 +238,21 @@ impl TextEncoding {
             Self::ShiftJis => encoding_rs::SHIFT_JIS,
             Self::EucJp => encoding_rs::EUC_JP,
             Self::Iso2022Jp => encoding_rs::ISO_2022_JP,
+            // WHATWG の GBK 復号器は GB18030 の面まで受けるので、CP936 の実データを取りこぼさない。
+            Self::Gbk => encoding_rs::GBK,
+            // WHATWG の EUC-KR 復号器は Windows の UHC（CP949）拡張込み。
+            Self::EucKr => encoding_rs::EUC_KR,
+            Self::Big5 => encoding_rs::BIG5,
+            Self::Windows874 => encoding_rs::WINDOWS_874,
+            Self::Windows1250 => encoding_rs::WINDOWS_1250,
+            Self::Windows1251 => encoding_rs::WINDOWS_1251,
             Self::Windows1252 => encoding_rs::WINDOWS_1252,
+            Self::Windows1253 => encoding_rs::WINDOWS_1253,
+            Self::Windows1254 => encoding_rs::WINDOWS_1254,
+            Self::Windows1255 => encoding_rs::WINDOWS_1255,
+            Self::Windows1256 => encoding_rs::WINDOWS_1256,
+            Self::Windows1257 => encoding_rs::WINDOWS_1257,
+            Self::Windows1258 => encoding_rs::WINDOWS_1258,
         }
     }
 
@@ -602,20 +682,75 @@ mod tests {
 
     #[test]
     fn ansi_codepage_maps_to_a_named_encoding() {
+        // `GetACP` が返しうる値の**全部**が、その言語版 Windows の実際の文字コードへ写ること。
+        // 1 つでも取りこぼすと、その言語版では「システムの ANSI コードページで読む」という約束が
+        // 破れ、通常の ANSI テキストが Windows-1252 で復号されて化ける（PR #1557 のレビュー指摘）。
+        // 表を書き足したら**ここへも 1 行足す**——網羅の根拠がこの表だけになるため。
+        let table = [
+            (874, TextEncoding::Windows874),
+            (932, TextEncoding::ShiftJis),
+            (936, TextEncoding::Gbk),
+            (949, TextEncoding::EucKr),
+            (950, TextEncoding::Big5),
+            (1250, TextEncoding::Windows1250),
+            (1251, TextEncoding::Windows1251),
+            (1252, TextEncoding::Windows1252),
+            (1253, TextEncoding::Windows1253),
+            (1254, TextEncoding::Windows1254),
+            (1255, TextEncoding::Windows1255),
+            (1256, TextEncoding::Windows1256),
+            (1257, TextEncoding::Windows1257),
+            (1258, TextEncoding::Windows1258),
+            (65001, TextEncoding::Utf8),
+        ];
+        for (codepage, expected) in table {
+            assert_eq!(
+                TextEncoding::from_ansi_codepage(codepage),
+                expected,
+                "ACP {codepage} は {} で読むこと",
+                expected.label()
+            );
+        }
+    }
+
+    /// ACP になりえない値だけが Windows-1252 へ落ちること（どのバイト列でも復号に失敗しない値）。
+    #[test]
+    fn only_impossible_codepages_fall_back() {
         assert_eq!(
-            TextEncoding::from_ansi_codepage(932),
-            TextEncoding::ShiftJis
-        );
-        assert_eq!(
-            TextEncoding::from_ansi_codepage(1252),
+            TextEncoding::from_ansi_codepage(0),
             TextEncoding::Windows1252
         );
-        assert_eq!(TextEncoding::from_ansi_codepage(65001), TextEncoding::Utf8);
         assert_eq!(
-            TextEncoding::from_ansi_codepage(949),
+            TextEncoding::from_ansi_codepage(20932),
             TextEncoding::Windows1252,
-            "この列挙で表せないコードページは Windows-1252 へ落とす"
+            "EUC-JP は ACP にならない（`GetACP` は返さない）"
         );
+    }
+
+    /// 各国語版 Windows の ACP で、その言語のテキストが化けずに読めること（PR #1557 の指摘）。
+    ///
+    /// 対応表の写し間違い（例: 936 → Big5）はコードページ番号の突き合わせだけでは落ちない。
+    /// 実バイト列を往復させて初めて「その codec で読めている」と言える。
+    #[test]
+    fn text_saved_in_a_non_japanese_ansi_codepage_is_readable() {
+        let cases = [
+            (936, encoding_rs::GBK, "简体中文"),
+            (949, encoding_rs::EUC_KR, "한국어"),
+            (950, encoding_rs::BIG5, "繁體中文"),
+            (1251, encoding_rs::WINDOWS_1251, "Кириллица"),
+            (1253, encoding_rs::WINDOWS_1253, "Ελληνικά"),
+        ];
+        for (codepage, codec, sample) in cases {
+            let (bytes, _, had_errors) = codec.encode(sample);
+            assert!(!had_errors, "ACP {codepage} のテスト入力が表現できない");
+            let options = DecodeOptions::auto(TextEncoding::from_ansi_codepage(codepage));
+            let decoded = decode_text_prefix(&bytes, false, options);
+            assert_eq!(decoded.text, sample, "ACP {codepage} の既定で読めること");
+            assert!(
+                !decoded.text.contains('\u{FFFD}'),
+                "ACP {codepage} で置換文字が出ている"
+            );
+        }
     }
 
     // ===== 手動指定（#1361）=====
@@ -674,7 +809,10 @@ mod tests {
 
     #[test]
     fn every_encoding_has_a_distinct_label() {
-        let mut labels: Vec<&str> = TextEncoding::ALL.iter().map(|e| e.label()).collect();
+        let mut labels: Vec<&str> = TextEncoding::MENU_CANDIDATES
+            .iter()
+            .map(|e| e.label())
+            .collect();
         let count = labels.len();
         labels.sort_unstable();
         labels.dedup();

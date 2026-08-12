@@ -390,7 +390,7 @@ impl PreviewController {
 
     /// ポップアップの並び順 index を指定へ写す（#1361）。
     ///
-    /// 先頭は「自動判別へ戻す」なので `Some(None)`、以降が [`TextEncoding::ALL`] の並び。
+    /// 先頭は「自動判別へ戻す」なので `Some(None)`、以降が [`TextEncoding::MENU_CANDIDATES`] の並び。
     /// 範囲外（帯は取れたが候補が無い）は `None` で、何もしない。
     ///
     /// 純関数にしてあるのは、この対応こそが「選んだのと違う文字コードで読み直す」ずれの
@@ -398,7 +398,7 @@ impl PreviewController {
     fn encoding_for_index(index: usize) -> Option<Option<TextEncoding>> {
         match index {
             0 => Some(None),
-            n => TextEncoding::ALL.get(n - 1).copied().map(Some),
+            n => TextEncoding::MENU_CANDIDATES.get(n - 1).copied().map(Some),
         }
     }
 
@@ -436,7 +436,7 @@ impl PreviewController {
             true,
         );
         builder = builder.add_separator();
-        for (index, encoding) in TextEncoding::ALL.iter().enumerate() {
+        for (index, encoding) in TextEncoding::MENU_CANDIDATES.iter().enumerate() {
             builder = builder.add_check_item(
                 menu::ENCODING_CMD_FIRST + 1 + index,
                 encoding.label(),
@@ -689,11 +689,11 @@ mod tests {
     ///
     /// ずれると「選んだのと違う文字コードで読み直す」形で現れ、しかも化けたまま表示されるので
     /// 気付きにくい。`show_encoding_menu` が項目を積む式（先頭に自動判別、以降
-    /// [`TextEncoding::ALL`] の順）と同じ形でなぞる。
+    /// [`TextEncoding::MENU_CANDIDATES`] の順）と同じ形でなぞる。
     #[test]
     fn encoding_index_matches_the_popup_order() {
         assert_eq!(PreviewController::encoding_for_index(0), Some(None));
-        for (index, encoding) in TextEncoding::ALL.iter().enumerate() {
+        for (index, encoding) in TextEncoding::MENU_CANDIDATES.iter().enumerate() {
             assert_eq!(
                 PreviewController::encoding_for_index(index + 1),
                 Some(Some(*encoding)),
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn index_beyond_the_candidates_selects_nothing() {
         assert_eq!(
-            PreviewController::encoding_for_index(TextEncoding::ALL.len() + 1),
+            PreviewController::encoding_for_index(TextEncoding::MENU_CANDIDATES.len() + 1),
             None
         );
         assert_eq!(
@@ -722,17 +722,17 @@ mod tests {
     /// はみ出し、`command_bands_are_mutually_disjoint` が守る境界の外で誤発火する。
     #[test]
     fn every_popup_item_stays_inside_the_band() {
-        let last_id = menu::ENCODING_CMD_FIRST + TextEncoding::ALL.len();
+        let last_id = menu::ENCODING_CMD_FIRST + TextEncoding::MENU_CANDIDATES.len();
         assert!(
             last_id <= menu::ENCODING_CMD_LAST,
             "候補 {} 件（＋自動判別）が帯（{:#x}..={:#x}）へ収まらない",
-            TextEncoding::ALL.len(),
+            TextEncoding::MENU_CANDIDATES.len(),
             menu::ENCODING_CMD_FIRST,
             menu::ENCODING_CMD_LAST
         );
         assert_eq!(
             menu::encoding_cmd_index(last_id),
-            Some(TextEncoding::ALL.len())
+            Some(TextEncoding::MENU_CANDIDATES.len())
         );
     }
 }
