@@ -400,14 +400,17 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // `A`: NextFiler 独自の属性変更ダイアログ。**Windows の「プロパティ」ではない**——
+    // そちらは `I` の [`menu::IDM_FILE_INFO`]（`information`）で、`properties` の綴りも
+    // あちらが持つ（#1528）。
     Command {
         id: menu::IDM_FILE_PROPERTIES,
-        name: "properties",
+        name: "attributes",
         name_key: "cmd-file-properties",
         menu_key: None,
         glyph: Some(glyph::MORE),
         accel_key: Some("accel-file-properties"),
-        aliases: &["prop", "property"],
+        aliases: &["attr"],
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
@@ -1035,15 +1038,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_target,
         checked: None,
     },
+    // `I`: Windows シェルのプロパティシート（[`IDM_FILE_PROPERTIES`] の属性編集ダイアログとは別）。
     Command {
         id: menu::IDM_FILE_INFO,
-        name: "shell-properties",
+        name: "information",
         name_key: "cmd-file-info",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        // シェルのプロパティ（[`IDM_FILE_PROPERTIES`] の属性編集ダイアログとは別）。
-        aliases: &["info", "details"],
+        // `properties` 系はここが持つ（#1528）——エクスプローラーの「プロパティ」と同じものを
+        // 出すのはこちらだからである。`shell-properties` は #1528 以前のコマンド名で、既存の
+        // `[keybindings]` をそのまま動かすために残す（`by_name` がエイリアスまで見る）。
+        aliases: &[
+            "properties",
+            "prop",
+            "property",
+            "shell-properties",
+            "info",
+            "details",
+        ],
         in_palette: true,
         scope: Scope::List,
         category: Category::FileOps,
@@ -1398,12 +1411,13 @@ pub const COMMANDS: &[Command] = &[
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
         id: menu::IDM_TREE_INFO,
-        name: "folder-info",
+        name: "folder-information",
         name_key: "cmd-tree-info",
         menu_key: None,
         glyph: None,
         accel_key: None,
-        aliases: &[],
+        // `folder-info` は #1528 以前のコマンド名（既存の `[keybindings]` を動かすために残す）。
+        aliases: &["folder-info"],
         in_palette: false,
         scope: Scope::Tree,
         category: Category::FileOps,
@@ -2128,15 +2142,32 @@ pub fn normalize_word(s: &str) -> String {
     s.to_lowercase().replace(['-', '_'], "")
 }
 
-/// コマンド名からコマンド定義を引く。区切り（`-` / `_`）と大文字小文字は無視する。
+/// コマンド名 / エイリアスからコマンド定義を引く。区切り（`-` / `_`）と大文字小文字は無視する。
 ///
 /// `config.toml` の `[keybindings]`（#41）がユーザーの書いたコマンド名を引き当てるのに使う。
 /// キー割当と パレットで別々の名前を持たせないための単一の入口である（#1355）。
+///
+/// **エイリアスまで見る**（#1528）。パレットの完全一致（[`best_score`]）とユーザー定義コマンドの
+/// 採否（[`user_entries`] は内蔵のエイリアスも予約語として押さえ、同じ綴りのユーザーコマンドを
+/// 拒む）は元からエイリアスを含む語空間で動いており、`[keybindings]` だけが名前しか見ないと
+/// 「内蔵に予約されているのにどこからも引けない語」ができる。
+///
+/// **名前が常にエイリアスに勝つ**——`aliases_are_globally_unique` が語空間の一意を保証している
+/// ので現状は両者が食い違うことはないが、一致の段を分けておかないと将来エイリアスを足した
+/// 瞬間に既存の名前が引けなくなりうる。
 pub fn by_name(name: &str) -> Option<&'static Command> {
     let q = normalize_word(name);
-    (!q.is_empty())
-        .then(|| COMMANDS.iter().find(|c| normalize_word(c.name) == q))
-        .flatten()
+    if q.is_empty() {
+        return None;
+    }
+    COMMANDS
+        .iter()
+        .find(|c| normalize_word(c.name) == q)
+        .or_else(|| {
+            COMMANDS
+                .iter()
+                .find(|c| c.aliases.iter().any(|a| normalize_word(a) == q))
+        })
 }
 
 /// 機能名 / コマンド名 / エイリアスのうち最も良いスコアを返す。非マッチは `None`。
@@ -3160,6 +3191,75 @@ mod tests {
         }
     }
 
+    /// エイリアスでも [`by_name`] で引ける（#1528）。
+    ///
+    /// `[keybindings]` の引き当てはここを通る。内蔵のエイリアスはユーザー定義コマンド側では
+    /// 予約語として押さえられている（`user_entries` の `builtin_words`）ので、ここが名前しか
+    /// 見ないと「誰も使えない語」になってしまう。
+    #[test]
+    fn by_name_resolves_aliases() {
+        for c in COMMANDS {
+            for a in c.aliases {
+                assert_eq!(
+                    by_name(a).map(|hit| hit.id),
+                    Some(c.id),
+                    "エイリアス '{a}'（{}）が引けない",
+                    c.name_key
+                );
+            }
+        }
+    }
+
+    /// コマンド名はエイリアスに勝つ（#1528）。
+    ///
+    /// 語空間は一意（[`aliases_are_globally_unique`]）なので現状は両者が食い違わないが、
+    /// [`by_name`] が一致の段を分けていないと、名前と同じ綴りのエイリアスを 1 つ足した瞬間に
+    /// 既存の名前が別コマンドへ吸われる。全コマンドが自分自身を引き当てることで固定する。
+    #[test]
+    fn by_name_prefers_names_over_aliases() {
+        for c in COMMANDS {
+            assert_eq!(
+                by_name(c.name).map(|hit| hit.id),
+                Some(c.id),
+                "コマンド名 '{}' が自分自身を引き当てない",
+                c.name
+            );
+        }
+    }
+
+    /// `A` / `I` のコマンド名が実際の動作と一致する（#1528）。
+    ///
+    /// `A` は NextFiler 独自の**属性変更ダイアログ**、`I` は**シェルのプロパティシート**である。
+    /// 以前は前者が `properties`、後者が `shell-properties` で、名前から連想する動作が逆だった。
+    /// `properties` 系の綴りは `I` 側のエイリアスであり、**`A` を指さない**ことまで見る。
+    #[test]
+    fn attribute_and_information_names_match_their_behavior() {
+        assert_eq!(
+            by_name("attributes").map(|c| c.id),
+            Some(menu::IDM_FILE_PROPERTIES)
+        );
+        assert_eq!(
+            by_name("information").map(|c| c.id),
+            Some(menu::IDM_FILE_INFO)
+        );
+        for word in ["properties", "prop", "property", "shell-properties"] {
+            assert_eq!(
+                by_name(word).map(|c| c.id),
+                Some(menu::IDM_FILE_INFO),
+                "'{word}' がシェルのプロパティを指していない"
+            );
+        }
+        // ツリー版も同じ綴り方に揃える。旧名はエイリアスとして引ける。
+        assert_eq!(
+            by_name("folder-information").map(|c| c.id),
+            Some(menu::IDM_TREE_INFO)
+        );
+        assert_eq!(
+            by_name("folder-info").map(|c| c.id),
+            Some(menu::IDM_TREE_INFO)
+        );
+    }
+
     #[test]
     fn exact_name_beats_exact_alias_beats_prefix() {
         let exact_name = best_score("copy", "コピー", "copy", &[]).unwrap();
@@ -3386,7 +3486,7 @@ mod tests {
         let c = by_name("focus-address-bar").expect("focus-address-bar が引けない");
         assert!(c.in_palette, "パレット掲載が外れている");
         // 実際に候補へ出るところまで見る（`in_palette` を立てても `enabled` が絞れば出ない）。
-        // 照合はエイリアス経由。`by_name` はコマンド名しか見ないので、ここでは使えない。
+        // 引き当てではなく**パレットの並び**が対象なので、`by_name` では代用できない。
         for query in ["focus-address-bar", "address"] {
             assert_eq!(
                 palette(query, &full()).first().and_then(builtin_id),

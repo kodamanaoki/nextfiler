@@ -153,7 +153,7 @@ error-source-fs-unavailable = Could not open the source location. Check the conn
 
 # Command palette (#42) command display names
 cmd-file-open = Open
-cmd-file-properties = Properties
+cmd-file-properties = Change Attributes
 cmd-file-exit = Exit
 cmd-edit-copy = Copy
 cmd-edit-move = Move
@@ -176,7 +176,7 @@ cmd-register-folder = Toggle Registered Folder
 cmd-show-registered-folders = Registered Folders
 cmd-file-new = New File
 cmd-file-edit = Edit
-cmd-file-info = Shell Properties
+cmd-file-info = Properties
 cmd-file-duplicate = Duplicate
 cmd-file-execute = Execute
 cmd-file-view = Open in Viewer

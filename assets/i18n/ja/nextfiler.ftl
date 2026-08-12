@@ -152,7 +152,7 @@ error-source-fs-unavailable = 転送元の場所を開けませんでした。�
 
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
-cmd-file-properties = プロパティ
+cmd-file-properties = 属性の変更
 cmd-file-exit = 終了
 cmd-edit-copy = コピー
 cmd-edit-move = 移動
@@ -175,7 +175,7 @@ cmd-register-folder = 登録フォルダーの切替
 cmd-show-registered-folders = 登録フォルダーの一覧
 cmd-file-new = 新しいファイル
 cmd-file-edit = 編集
-cmd-file-info = シェルのプロパティ
+cmd-file-info = プロパティ
 cmd-file-duplicate = 複製
 cmd-file-execute = 実行
 cmd-file-view = ビューアで開く
