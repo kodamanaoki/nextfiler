@@ -157,14 +157,30 @@ fn enumerate_recycle_bin() -> Result<Vec<IShellItem>, AppError> {
         })?;
 
     let mut items = Vec::new();
-    let mut child_arr: [Option<IShellItem>; 1] = [None];
-    let mut fetched = 0u32;
-    // SAFETY: `enum_items` は有効。Next は child_arr/fetched を埋め、fetched==1 のとき
-    //         child_arr[0]=Some。
-    while unsafe { enum_items.Next(&mut child_arr, Some(&mut fetched)) }.is_ok() && fetched == 1 {
-        if let Some(child) = child_arr[0].take() {
-            items.push(child);
+    loop {
+        let mut child_arr: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0u32;
+        // SAFETY: `enum_items` は有効。Next は child_arr/fetched を埋め、fetched==1 のとき
+        //         child_arr[0]=Some。
+        //
+        // **`is_ok()` でループ条件にしない**（PR#1585 のレビュー指摘）。`Next` は終端の
+        // `S_FALSE`（`Ok` + `fetched == 0`）とは別に、列挙の失敗も返す。両方を「抜ける条件」で
+        // 束ねると、途中で失敗したときにそこまでの prefix を全件として返してしまう——
+        // `restore_all_items` は残りに触れないまま `failed == 0` で成功完了するので、
+        // **ごみ箱に項目が残ったまま「すべて復元しました」になる**。終端だけを正常とする。
+        unsafe { enum_items.Next(&mut child_arr, Some(&mut fetched)) }.map_err(|e| {
+            AppError::Io(std::io::Error::other(format!(
+                "Failed to enumerate Recycle Bin: {}",
+                e
+            )))
+        })?;
+        if fetched != 1 {
+            break;
         }
+        let Some(child) = child_arr[0].take() else {
+            break;
+        };
+        items.push(child);
     }
     Ok(items)
 }
