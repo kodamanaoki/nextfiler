@@ -10,9 +10,9 @@
 //! ダイアログを縦に伸ばす方向は #643 が幅で踏んだ失敗（画面外へはみ出す）と同型になるため。
 //!
 //! **プロパティシートのタブではなく独立したダイアログにしてある。** NextFiler の
-//! 「プロパティ」（`I`）は `ShellExecuteEx`（`verb="properties"` + `SEE_MASK_INVOKEIDLIST`, #1514）
-//! で OS のシェルプロパティ
-//! シートを開いているだけで、そこへタブを足すには `IShellPropSheetExt` のシェル拡張 DLL を
+//! 「プロパティ」（`I`）は `ShellExecuteEx`（`verb="properties"` + `SEE_MASK_INVOKEIDLIST`,
+//! #1514）で OS のシェルプロパティシートを開いているだけで、
+//! そこへタブを足すには `IShellPropSheetExt` のシェル拡張 DLL を
 //! 登録するほかなく、Win32 直叩き単一 exe という構成から外れる（Issue #643 の実装方針は
 //! 自前のプロパティダイアログがある前提だったが、実装は存在しない）。
 //!
