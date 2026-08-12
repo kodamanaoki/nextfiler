@@ -2,6 +2,8 @@ use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use crate::infrastructure::local_filesystem::total_bytes::{ScanStatus, TotalBytesScan};
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -80,8 +82,8 @@ impl ProgressSink {
         if hr.is_err() {
             return;
         }
-        let src_path = Self::get_item_name(src_item);
-        let dest_path = Self::get_item_name(new_item);
+        let src_path = Self::get_item_path(src_item);
+        let dest_path = Self::get_item_path(new_item);
         if src_path.is_empty() || dest_path.is_empty() {
             return;
         }
@@ -104,7 +106,7 @@ impl ProgressSink {
         if hr.is_err() {
             return;
         }
-        let src_path = Self::get_item_name(src_item);
+        let src_path = Self::get_item_path(src_item);
         let trash_path = Self::get_display_name_of(trash_item, SIGDN_DESKTOPABSOLUTEPARSING);
         if src_path.is_empty() || trash_path.is_empty() {
             return;
@@ -197,24 +199,40 @@ impl ProgressSink {
     }
 
     // ファイルシステムパス（`SIGDN_FILESYSPATH`）を取得するヘルパー
-    fn get_item_name(item: windows::core::Result<&IShellItem>) -> String {
+    fn get_item_path(item: windows::core::Result<&IShellItem>) -> OsString {
         Self::get_display_name_of(item, SIGDN_FILESYSPATH)
+    }
+
+    /// 進捗表示用のファイル名。表示だけなので lossy でよい（パスの捕捉には使わない）。
+    fn get_item_display(item: windows::core::Result<&IShellItem>) -> String {
+        Self::get_item_path(item).to_string_lossy().into_owned()
     }
 
     /// 指定した `SIGDN` 形式でアイテムの表示名を取得する。ごみ箱内アイテムは
     /// `SIGDN_FILESYSPATH` が空を返すことがあるため、復元用には parsing 名を使う（#563）。
+    ///
+    /// 戻り値が `OsString` なのは、この値が Undo 用の捕捉パス（`TrashedItem` / `TransferDest`）
+    /// になるため（#1563）。`PWSTR::to_string()` は**厳密な** UTF-16 デコードで、Windows では
+    /// 有効な未対サロゲートを含む名前だと `Err` になり、`unwrap_or_default()` で空文字へ落ちる
+    /// ＝その項目の Undo が黙って消える。
     fn get_display_name_of(
         item: windows::core::Result<&IShellItem>,
         kind: windows::Win32::UI::Shell::SIGDN,
-    ) -> String {
+    ) -> OsString {
         if let Ok(item) = item
             && let Ok(name_pwstr) = unsafe { item.GetDisplayName(kind) }
         {
-            let name = unsafe { name_pwstr.to_string().unwrap_or_default() };
+            if name_pwstr.is_null() {
+                return OsString::new();
+            }
+            // SAFETY: `name_pwstr` は GetDisplayName が CoTaskMemAlloc で確保した null 終端
+            //         ワイド文字列（非 null は直前に確認済み）。`as_wide` の借用は
+            //         `from_wide` のコピーが終わった時点で切れるので、その後に解放する。
+            let name = unsafe { OsString::from_wide(name_pwstr.as_wide()) };
             unsafe { CoTaskMemFree(Some(name_pwstr.as_ptr() as *const _)) };
             return name;
         }
-        String::new()
+        OsString::new()
     }
 }
 
@@ -255,7 +273,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(None, None, Some(ProgressSink::get_item_name(psiitem.ok())));
+        self.notify_progress(None, None, Some(ProgressSink::get_item_display(psiitem.ok())));
         Ok(())
     }
 
@@ -280,7 +298,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(None, None, Some(ProgressSink::get_item_name(psiitem.ok())));
+        self.notify_progress(None, None, Some(ProgressSink::get_item_display(psiitem.ok())));
         Ok(())
     }
 
@@ -299,7 +317,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 
     fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
         self.check_cancel()?;
-        self.notify_progress(None, None, Some(ProgressSink::get_item_name(psiitem.ok())));
+        self.notify_progress(None, None, Some(ProgressSink::get_item_display(psiitem.ok())));
         Ok(())
     }
 

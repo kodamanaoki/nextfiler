@@ -3,6 +3,9 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType, ListingSink};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
+use crate::infrastructure::process_launch::to_wide;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -17,9 +20,8 @@ use windows::core::PCWSTR;
 /// ドライブレターのケーシングは変更しない仕様のため、別途大文字化する。
 /// パスが存在しない場合など失敗時は入力をそのまま返す。
 pub fn get_long_path_name(path: &Path) -> PathBuf {
-    let path_str = path.to_string_lossy();
-    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-    let result_str = unsafe {
+    let path_wide = to_wide(path.as_os_str());
+    let mut result = unsafe {
         // None を渡すと必要なバッファサイズ（null 終端含む）を返す
         let needed = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), None);
         if needed == 0 {
@@ -30,27 +32,32 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
         if written == 0 || written >= needed {
             return path.to_path_buf();
         }
-        String::from_utf16_lossy(&buf[..written as usize]).to_string()
+        buf.truncate(written as usize);
+        buf
     };
     // GetLongPathNameW はドライブレターのケーシングを変更しないため、
     // "X:\" 形式のパス先頭を大文字に正規化する。
-    let normalized = uppercase_drive_letter(&result_str);
-    PathBuf::from(normalized)
+    uppercase_drive_letter(&mut result);
+    PathBuf::from(OsString::from_wide(&result))
 }
 
-fn uppercase_drive_letter(path: &str) -> String {
-    let mut chars = path.chars();
-    match (chars.next(), chars.next()) {
-        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
-            let mut result = String::with_capacity(path.len());
-            result.push(letter.to_ascii_uppercase());
-            result.push(':');
-            result.push_str(chars.as_str());
-            result
-        }
-        _ => path.to_string(),
+/// `X:\…` 形式のドライブレターを大文字へ揃える（UTF-16 のまま先頭 1 要素だけ触る）。
+///
+/// `String` を経由しないのは、未対サロゲートを含む名前がここで U+FFFD へ落ちないようにする
+/// ため（#1563）。ドライブレターと `:` はどちらも ASCII なので、UTF-16 の先頭 2 要素を
+/// 見れば判定できる（サロゲートペアの片割れと衝突しない）。
+fn uppercase_drive_letter(path: &mut [u16]) {
+    if path.len() >= 2
+        && path[1] == u16::from(b':')
+        && let Ok(letter) = u8::try_from(path[0])
+        && letter.is_ascii_alphabetic()
+    {
+        path[0] = u16::from(letter.to_ascii_uppercase());
     }
 }
+
+/// パス区切り `\` の UTF-16 コードユニット。
+const BACKSLASH: u16 = b'\\' as u16;
 
 /// 1 回の `sink.push_batch` で渡すエントリ数。巨大ディレクトリでも全件スキャンの完了を
 /// 待たずに逐次表示でき、かつバッチ境界でキャンセルを確認できる粒度。
@@ -97,14 +104,14 @@ pub fn list_directory(
         ));
     }
 
-    let path_str = path.to_string_lossy().to_string();
-    let pattern = if path_str.ends_with('\\') {
-        format!("{}*", path_str)
-    } else {
-        format!("{}\\*", path_str)
-    };
-
-    let pattern_wide: Vec<u16> = pattern.encode_utf16().chain(std::iter::once(0)).collect();
+    // 列挙パターン（`<dir>\*`）も UTF-16 のまま組む。`String` を挟むと、フォルダー名側に
+    // 未対サロゲートがあるときに存在しないディレクトリを列挙しにいく（#1563）。
+    let mut pattern_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if pattern_wide.last() != Some(&BACKSLASH) {
+        pattern_wide.push(BACKSLASH);
+    }
+    pattern_wide.push(u16::from(b'*'));
+    pattern_wide.push(0);
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
@@ -145,7 +152,11 @@ pub fn list_directory(
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(find_data.cFileName.len());
-            let name = String::from_utf16_lossy(&find_data.cFileName[0..len]);
+            let name_wide = &find_data.cFileName[0..len];
+            // 表示名は `String`（妥当な UTF-16 でない名前は U+FFFD になる）だが、パスは
+            // **表示名からではなく元の UTF-16 から**組む。`String` 経由のパスは実在しない
+            // ものになり、その項目に対する操作が全滅する（#1563）。
+            let name = String::from_utf16_lossy(name_wide);
 
             if name != "." && name != ".." {
                 let is_directory = (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
@@ -166,7 +177,7 @@ pub fn list_directory(
                 let size =
                     ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
                 let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
-                let full_path = path.join(&name);
+                let full_path = path.join(OsString::from_wide(name_wide));
 
                 batch.push(FileItem::new(
                     name,
@@ -242,8 +253,7 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             validation::validate_file_name(&name.to_string_lossy())?;
         }
     }
-    let path_str = path.to_string_lossy().to_string();
-    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_wide = to_wide(path.as_os_str());
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {

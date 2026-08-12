@@ -4,8 +4,8 @@ use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, Trans
 use crate::infrastructure::local_filesystem::total_bytes;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::process_launch::to_wide;
 use std::cell::RefCell;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
@@ -24,11 +24,7 @@ use windows::core::PCWSTR;
 /// 揃え、Windows の大文字小文字非依存に合わせて小文字化する。存在しない/失敗時は
 /// 入力の小文字化にフォールバックする（捕捉済みパスは既に長形のため一致する）。
 pub(crate) fn match_key(path: &Path) -> String {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide(path.as_os_str());
     // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む。
     let key = unsafe {
         let len = GetLongPathNameW(PCWSTR(wide.as_ptr()), None);
@@ -218,14 +214,12 @@ fn transfer_items(
             return Err(AppError::Io(e));
         }
 
-        let dst_str = dest.to_string_lossy();
-        let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let dst_wide = to_wide(dest.as_os_str());
         let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)
             .map_err(|e| AppError::Io(e.into()))?;
 
         for src in &srcs {
-            let src_str = src.to_string_lossy();
-            let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let src_wide = to_wide(src.as_os_str());
             if let Ok(src_item) = SHCreateItemFromParsingName::<
                 PCWSTR,
                 Option<&windows::Win32::System::Com::IBindCtx>,
@@ -331,19 +325,14 @@ pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Resul
             .SetOperationFlags(FOF_ALLOWUNDO)
             .map_err(|e| AppError::Io(e.into()))?;
 
-        let src_str = src.to_string_lossy();
-        let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let src_wide = to_wide(src.as_os_str());
         let src_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         if let Some(parent_path) = src.parent() {
-            let parent_str = parent_path.to_string_lossy();
-            let parent_wide: Vec<u16> = parent_str
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let parent_wide = to_wide(parent_path.as_os_str());
             let parent_item: IShellItem =
                 SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
                     .map_err(|e| AppError::Io(e.into()))?;

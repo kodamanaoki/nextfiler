@@ -227,8 +227,7 @@ fn shell_execute(
     window: Option<isize>,
     show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
 ) -> Result<(), AppError> {
-    let path_str = path.to_string_lossy();
-    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
     let hwnd = window.map(|w| HWND(w as *mut _));
 
     unsafe {
