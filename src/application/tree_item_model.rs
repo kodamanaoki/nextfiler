@@ -14,6 +14,7 @@
 //! 非同期完了が可視リストの並び替え後に届いても正しいノードへ反映できる。
 
 use crate::application::item_model::{IconRef, ItemModel, ItemRoles, SortRole, file_item_roles};
+use crate::application::name_sort;
 use crate::domain::file_system::FileItem;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -51,6 +52,14 @@ pub struct TreeItemModel {
     visible: Vec<usize>,
     /// 兄弟の並び替え基準。
     sort: SortRole,
+    /// 名前を自然順（連番を数値として比較）で並べるか（#1357）。構築時に
+    /// [`name_sort::natural_sort_enabled`] から読む。設定変更の反映は
+    /// [`set_natural_sort`](Self::set_natural_sort)。
+    ///
+    /// 一覧（`FileItemModel`）と違い照合キーは持たない。ツリーの並べ替えは兄弟単位で、
+    /// 1 回あたりの件数が小さいためキャッシュの得が小さいのと、既に比較ごとに
+    /// `to_lowercase()` している既存実装（#540 の対象外）に合わせるため。
+    natural: bool,
     /// 非同期に解決された実アイコン（アリーナ index → iIcon ＋ シェルのオーバーレイ索引, #898）。
     ///
     /// ツリーは展開/折り畳みで表示順 index が動くため、List のような表示 index キーではなく
@@ -67,6 +76,7 @@ impl TreeItemModel {
             roots: Vec::new(),
             visible: Vec::new(),
             sort: SortRole::default(),
+            natural: name_sort::natural_sort_enabled(),
             icon_overrides: HashMap::new(),
         };
         let root_indices: Vec<usize> = roots
@@ -99,10 +109,11 @@ impl TreeItemModel {
     /// 与えられた兄弟 index 列を現在のソート基準で並べ替える（ディレクトリ優先 → ロール → 名前）。
     fn sort_order(&self, indices: &mut [usize]) {
         let sort = self.sort;
+        let natural = self.natural;
         indices.sort_by(|&a, &b| {
             let ia = &self.nodes[a].item;
             let ib = &self.nodes[b].item;
-            compare_items(ia, ib, sort)
+            compare_items(ia, ib, sort, natural)
         });
     }
 
@@ -329,6 +340,20 @@ impl TreeItemModel {
         self.rebuild_visible();
     }
 
+    /// 自然順（#1357）の有効/無効を切り替える。変化があったら `true`。
+    ///
+    /// 全ノードの子を並べ替え直して可視リストを作り直す。ルートは
+    /// [`sort_all`](Self::sort_all) と同じく並べ替えない（与えられた固定配置を保つ）。
+    pub fn set_natural_sort(&mut self, natural: bool) -> bool {
+        if self.natural == natural {
+            return false;
+        }
+        self.natural = natural;
+        self.sort_all();
+        self.rebuild_visible();
+        true
+    }
+
     /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルートの refresh 用）。
     /// 旧子ノードはアリーナに残るが参照されなくなる。可視リストを作り直す。
     pub fn reset_node_children(&mut self, node: usize) {
@@ -343,12 +368,21 @@ impl TreeItemModel {
 }
 
 /// ディレクトリ優先 → ソートロール → 名前、の順で 2 アイテムを比較する。
-fn compare_items(a: &FileItem, b: &FileItem, sort: SortRole) -> Ordering {
+/// `natural` が真なら名前は自然順（連番を数値として比較, #1357）。
+fn compare_items(a: &FileItem, b: &FileItem, sort: SortRole, natural: bool) -> Ordering {
     if a.is_dir() != b.is_dir() {
         return b.is_dir().cmp(&a.is_dir());
     }
+    let name_cmp = || {
+        let (la, lb) = (a.name.to_lowercase(), b.name.to_lowercase());
+        if natural {
+            name_sort::natural_cmp(&la, &lb)
+        } else {
+            la.cmp(&lb)
+        }
+    };
     let by_role = match sort {
-        SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortRole::Name => name_cmp(),
         SortRole::Size => a.size.cmp(&b.size),
         SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
         SortRole::Type => {
@@ -357,7 +391,7 @@ fn compare_items(a: &FileItem, b: &FileItem, sort: SortRole) -> Ordering {
             ea.cmp(&eb)
         }
     };
-    by_role.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    by_role.then_with(name_cmp)
 }
 
 impl ItemModel for TreeItemModel {
@@ -394,6 +428,10 @@ impl ItemModel for TreeItemModel {
         self.sort = role;
         self.sort_all();
         self.rebuild_visible();
+    }
+
+    fn set_natural_sort(&mut self, natural: bool) -> bool {
+        TreeItemModel::set_natural_sort(self, natural)
     }
 
     fn is_expanded(&self, index: usize) -> bool {
@@ -623,6 +661,63 @@ mod tests {
         assert_eq!(
             names(&model),
             vec!["root", "adir", "mdir", "afile.txt", "zfile.txt"]
+        );
+    }
+
+    /// 展開済みの `root` に連番の子を持たせたツリー。
+    fn numbered_tree() -> TreeItemModel {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        model.set_expanded(0, true);
+        let id = model.pending_load(0).unwrap();
+        model.set_children(
+            id,
+            vec![
+                file("img10.png", 0),
+                file("img2.png", 0),
+                file("img1.png", 0),
+            ],
+        );
+        model
+    }
+
+    /// ツリーの子も自然順で並ぶ（#1357）。一覧と同じ規則にしないと、同じフォルダーが
+    /// 左ペインと一覧で違う順に見える。
+    #[test]
+    fn natural_sort_orders_children_numerically() {
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        let model = numbered_tree();
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img2.png", "img10.png"]
+        );
+    }
+
+    /// 自然順 OFF は #1357 以前の素の辞書順。
+    #[test]
+    fn plain_sort_orders_children_lexicographically() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let model = numbered_tree();
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img10.png", "img2.png"]
+        );
+    }
+
+    /// `set_natural_sort` が子を並べ替え直す。同値なら何もしない。
+    #[test]
+    fn set_natural_sort_reorders_children_only_when_it_changes() {
+        let _guard = name_sort::NaturalSortGuard::set(false);
+        let mut model = numbered_tree();
+        assert!(model.set_natural_sort(true));
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img2.png", "img10.png"]
+        );
+        assert!(!model.set_natural_sort(true), "同値なら false");
+        assert!(model.set_natural_sort(false));
+        assert_eq!(
+            names(&model),
+            vec!["root", "img1.png", "img10.png", "img2.png"]
         );
     }
 

@@ -273,6 +273,9 @@ pub trait ListViewOperation {
     /// ソートロールと昇順/降順を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
     /// スクロールを保持する。フラットモデル以外では no-op。既定 no-op。
     fn set_sort(&self, _role: SortRole, _descending: bool) {}
+    /// 自然順ソート（#1357）の切り替えを適用し、表示順を再構築する。選択・スクロールを保持する。
+    /// 一覧・ツリーの**両方**に効く。既定 no-op。
+    fn set_natural_sort(&self, _natural: bool) {}
     /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキー・表示順のスナップショットを取り出す。
     /// フラットモデルのみ `Some`。既定 `None`（背景ソート非対応＝同期にフォールバック）。
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
@@ -493,6 +496,9 @@ pub trait TreeViewOperation {
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         None
     }
+    /// 自然順ソート（#1357）の切り替えを全ノードの子へ適用し、可視リストを作り直す。
+    /// ルートは並べ替えない（固定配置を保つ）。既定 no-op。
+    fn set_natural_sort(&self, _natural: bool) {}
 }
 
 /// パンくずバー操作の抽象インターフェース（#676）。

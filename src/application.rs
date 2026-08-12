@@ -16,6 +16,7 @@ pub mod job_manager;
 pub mod jump_list;
 pub mod migemo;
 pub mod name_matcher;
+pub mod name_sort;
 pub mod navigator;
 pub mod overlay_provider;
 pub mod pinned_folder_manager;

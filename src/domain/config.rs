@@ -354,6 +354,9 @@ pub struct AppConfig {
     /// ペインの見せ方（#1429）。セクションごと無い旧 config は既定（減光しない）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panes: Option<PaneConfig>,
+    /// 並べ替えの共通設定（#1357）。セクションごと無い旧 config は既定（自然順オン）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SortConfig>,
 }
 
 impl AppConfig {
@@ -404,6 +407,16 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.enabled)
             .unwrap_or(true)
+    }
+
+    /// ファイル名中の連番を数値として比較するか（自然順, #1357）。**未設定は有効**
+    /// （Explorer 準拠）。off にすると `1.txt` / `10.txt` / `2.txt` という素の辞書順に戻り、
+    /// 名前の照合キーを作らないぶん大量件数でのソートも #1357 以前のコストへ戻る。
+    pub fn natural_sort_enabled(&self) -> bool {
+        self.sort
+            .as_ref()
+            .and_then(|c| c.natural)
+            .unwrap_or(DEFAULT_NATURAL_SORT)
     }
 
     /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
@@ -1062,6 +1075,27 @@ impl UserCommandConfig {
     }
 }
 
+/// 自然順ソート（#1357）の既定値。Explorer が `StrCmpLogicalW` による自然順を既定に
+/// しているのに合わせて **ON**。
+///
+/// 設定が無いときの既定はここ 1 か所だけが持つ。実行時の現在値を保持する
+/// `application::name_sort` の静的フラグの初期値もこの定数から取る（起動直後、設定を
+/// 読み込む前に走るコードが別の既定で動かないようにするため）。
+pub const DEFAULT_NATURAL_SORT: bool = true;
+
+/// 並べ替えの共通設定（#1357）。`[sort]` セクション。
+///
+/// フォルダー個別の [`ViewProperties`] ではなくアプリ全体の設定にしているのは、名前の比較規則が
+/// 一覧・ツリー・列挙ワーカーの整列で共通の前提になっているため（フォルダーごとに変えると
+/// 「どの規則で整列済みか」が経路ごとに割れる）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SortConfig {
+    /// ファイル名中の連番を数値として比較するか（自然順）。`None`/未設定は**有効**
+    /// （Explorer が `StrCmpLogicalW` による自然順を既定にしているのに合わせたオプトアウト設定）。
+    #[serde(default)]
+    pub natural: Option<bool>,
+}
+
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct JumpListConfig {
@@ -1595,6 +1629,23 @@ label = "旧ラベル"
         assert!(!config.jump_list_recent_enabled());
         // TOML 往復で設定が保たれる。
         assert!(!roundtrip(config).jump_list_recent_enabled());
+    }
+
+    /// 自然順ソートはオプトアウト（#1357）。セクションごと無い旧 config でも有効として扱い、
+    /// `false` を明示したときだけ素の辞書順へ戻す。
+    #[test]
+    fn test_natural_sort_enabled_defaults_to_true() {
+        assert!(AppConfig::default().natural_sort_enabled());
+
+        let config = AppConfig {
+            sort: Some(SortConfig {
+                natural: Some(false),
+            }),
+            ..Default::default()
+        };
+        assert!(!config.natural_sort_enabled());
+        // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
+        assert!(!roundtrip(config).natural_sort_enabled());
     }
 
     #[test]

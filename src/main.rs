@@ -80,6 +80,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // キーバインディングのカスタマイズ（#41）を反映する。config の `[keybindings]` を
     // 既定表へ重ねた実効束縛表を確定する（不正エントリは warn してフォールバック）。
     nextfiler::presentation::keyboard::binding::init_from_config(&config);
+    // 自然順ソート（#1357）を反映する。一覧・ツリーのモデルは構築時にこのフラグを読んで
+    // 名前の照合キーを作るので、最初のモデルが作られるより前に確定させる必要がある。
+    nextfiler::application::name_sort::set_natural_sort_enabled(config.natural_sort_enabled());
     infrastructure::i18n::init(config.language.clone())?;
 
     // シングルインスタンス判定 + 外部連携 IPC (#487)。

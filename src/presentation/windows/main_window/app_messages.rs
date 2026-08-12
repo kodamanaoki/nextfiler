@@ -1080,6 +1080,13 @@ pub unsafe fn handle(
             }
         }
 
+        // 自然順ソート（#1357）の反映。差分判定・全ペイン全タブとツリーへの適用・進行中の
+        // 背景ソートの陳腐化は `apply_natural_sort` が担う。
+        crate::presentation::windows::window_state::ViewSettingsController::apply_natural_sort(
+            state,
+            config.natural_sort_enabled(),
+        );
+
         // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
         // migemo と無関係な設定変更でここを通っても実費は無い。
         {

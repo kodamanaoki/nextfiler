@@ -47,6 +47,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
+| `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -534,6 +535,33 @@ inactive_opacity = 80
 `src/presentation/itemviews/item_list_view/renderer.rs` と
 `src/presentation/components/home_view/renderer.rs`（ベールを乗せる位置）。
 
+### 1.12 並べ替え（sort）
+
+名前の比較規則（#1357）。フォルダー個別（`folder_views`）ではなく**アプリ全体**の設定です。
+名前の比較は一覧・ツリー・列挙ワーカーの整列で共通の前提になっており、フォルダーごとに
+変えると「どの規則で整列済みか」が経路ごとに割れるためです。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `natural` | `Option<bool>` | ファイル名中の連番を数値として比較するか（自然順）。未設定は**有効**（Explorer 準拠） |
+
+```toml
+[sort]
+natural = true
+```
+
+- 有効なら `img1 / img2 / img10`、無効なら素の辞書順で `img1 / img10 / img2`。
+  規則の詳細（先行ゼロの扱い・Explorer と一致しない範囲）は
+  [listview.md の「自然順ソート」](../ui/listview.md#自然順ソート1357)。
+- 設定ダイアログの「一般 › 表示」から切り替えます。OK した時点で、開いている全ペイン・
+  全タブの一覧とツリーが**即座に**並べ替え直されます（再起動も再列挙も不要）。
+- 無効にすると名前の照合キーを作らなくなるため、大量件数でのソートのコストも #1357 以前へ
+  戻ります。速度と引き換えに切りたい場合の逃げ道です。
+
+実装: `src/application/name_sort.rs`（規則と実行時フラグ）・
+`src/application/item_model.rs`（一覧の照合キーと `sort_in_display_order`）・
+`src/application/tree_item_model.rs`（ツリーの比較）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -762,7 +790,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス（連番を数値として比較） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` |
 | ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 外観 (5) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
@@ -833,6 +861,7 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 | 2 画面分割 | 現状と異なれば `PaneLifecycleController::set_dual_mode` で切り替え |
 | ツリービュー | 現状と異なれば表示状態を更新し、レイアウト再計算後にパネルを再同期 |
 | 言語 | 変更があれば `i18n::change_language` で切り替え、メニューを再構築 |
+| 自然順ソート | 現状と異なるときだけ実行時フラグを更新し、全ペイン・全タブの一覧とツリーへ `set_natural_sort` を適用して `roles_updater` を再 seed（名前の照合キーを全件作り直すため、差があるときに限る） |
 
 > クラウドの差分判定は、統合スキームレジストリのクラウド記述子（`navigator::cloud_services()`）を
 > 反復し、各サービスのツリールートが現在表示されているかと `config` 上の有効/無効を突き合わせる。
