@@ -40,8 +40,9 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
@@ -178,17 +179,18 @@ fn read_security(path: &Path) -> FileSecurity {
             for i in 0..(*dacl).AceCount as u32 {
                 let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
                 GetAce(dacl, i, &mut ace).expect("GetAce");
-                // ACE_HEADER の直後に Mask(u32)、その次が SID の先頭。ALLOWED / DENIED は
-                // どちらもこのレイアウトなので、SID の取り出し方は共通でよい。
-                let ace_type = *(ace as *const u8);
-                let ace_flags = *(ace as *const u8).add(1);
-                if ace_type != ACCESS_ALLOWED_ACE_TYPE && ace_type != ACCESS_DENIED_ACE_TYPE {
+                let header = &*(ace as *const ACE_HEADER);
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+                    && header.AceType != ACCESS_DENIED_ACE_TYPE
+                {
                     continue;
                 }
-                let sid = PSID((ace as *mut u8).add(8) as *mut std::ffi::c_void);
+                // ALLOWED と DENIED は同じレイアウトなので、SID の位置は片方の型で引ける。
+                let allowed = ace as *const ACCESS_ALLOWED_ACE;
+                let sid = PSID(&raw const (*allowed).SidStart as *mut std::ffi::c_void);
                 aces.push(AceEntry {
                     sid: sid_to_string(sid),
-                    inherited: ace_flags & INHERITED_ACE_FLAG != 0,
+                    inherited: header.AceFlags & INHERITED_ACE_FLAG != 0,
                 });
             }
         }
