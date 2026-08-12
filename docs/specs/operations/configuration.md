@@ -46,6 +46,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
+| `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -496,6 +497,43 @@ dict_path = 'C:\tools\migemo\migemo-dict'
 `src/infrastructure/migemo_dict_loader.rs`（ファイル読み込みとエンコーディング）・
 `src/presentation/windows/window_state/migemo_state.rs`（背景読み込みと状態）。
 
+### 1.11 ペインの見せ方（panes）
+
+2 ペイン運用でどちらが操作対象かを分かりやすくするため、**非アクティブ側のペインの中身を
+一律に減光する**（#1429）。セクションごと無い設定ファイルは既定（減光しない）として扱う。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `dim_inactive` | `Option<bool>` | 非アクティブペインの中身を減光するか。未設定は**無効**（オプトイン） |
+| `inactive_opacity` | `Option<i64>` | 減光後の不透明度（%）。未設定は `80`。`50`〜`100` へクランプする（`100` は減光なしと同義）。`dim_inactive` が偽なら参照しない |
+
+```toml
+[panes]
+dim_inactive = true
+inactive_opacity = 80
+```
+
+- **既定はオフ。** 減光は「見えにくくする」方向の装飾なので、現行の見た目を変えずに済む
+  オプトインにしてある。設定ダイアログの「表示」に ON/OFF のチェックボックスがあり、
+  不透明度の微調整は `config.toml` を直接編集する（`file_colors` の色上書きと同じ扱い）。
+- **ハイコントラスト表示中は、この設定に関わらず減光しない**（#905 / #865 / #479 と同じ判断）。
+  「見える／見えない」の 2 値で組まれた配色に半透明を重ねても、区別の手掛かりは増えず
+  コントラストだけが落ちる（[テーマ 2.5.1](../ui/theme.md)）。
+- **単一ペインでは何も起きない。** 減光の対象は「アクティブでないペイン」なので、ペインが
+  1 つのときは常に対象が無い。
+- `inactive_opacity` を `i64`（TOML の整数そのもの）で受けるのは、`-5` や `1000` を書かれても
+  **そのキーだけ**をクランプで吸収するため。狭い型にすると範囲外の 1 行で `AppConfig` 全体の
+  デシリアライズが失敗し、設定がまるごと既定へ戻る（`last_compress_format` と同じ理由）。
+- 反映は色分け（#865）と同じくテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。
+  設定変更・テーマ変更・ハイコントラスト切替がすべてこの 1 か所を通るため、片方だけ古い状態が
+  残る事故が起きない。
+
+実装: `src/domain/config.rs`（`PaneConfig` と `AppConfig::inactive_pane_dim_alpha`）・
+`src/presentation/windows/window_state/pane_manager.rs`（どのペインへいくつ配るか）・
+`src/presentation/paint.rs`（半透明合成）・
+`src/presentation/itemviews/item_list_view/renderer.rs` と
+`src/presentation/components/home_view/renderer.rs`（ベールを乗せる位置）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -724,7 +762,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 2 種（2 画面分割 / ツリービュー）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム） | `window.is_dual_pane` / `window.show_tree_view` / `window.new_tab_location` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` |
 | ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 外観 (5) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
@@ -791,6 +829,7 @@ OK ボタン押下時（`on_command` の `ID_OK`）の処理:
 | --- | --- |
 | クラウドの有効/無効 | 現在のツリールートの有無と `config` の `enabled` に差があるときだけ `MainWindowInitializer::rebuild_tree_roots` でツリールートを再構築（テーマ変更等で毎回ツリーを畳まないための差分判定） |
 | テーマ / フォント | `Theme::new(&config.theme)` で再構築し `LayoutController::apply_theme_all` で全コントロールへ適用 |
+| 非アクティブペインの減光 | `apply_theme_all` が `[panes]` とハイコントラストから減光量を決め、`PaneManager::set_inactive_dim_alpha` で全ペインのビューへ配る（#1429） |
 | 2 画面分割 | 現状と異なれば `PaneLifecycleController::set_dual_mode` で切り替え |
 | ツリービュー | 現状と異なれば表示状態を更新し、レイアウト再計算後にパネルを再同期 |
 | 言語 | 変更があれば `i18n::change_language` で切り替え、メニューを再構築 |

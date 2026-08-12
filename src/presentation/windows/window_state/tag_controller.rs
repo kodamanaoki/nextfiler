@@ -43,7 +43,7 @@ impl TagController {
     /// タグの件数ぶん呼び直すと選択数 × タグ数の導出になる（大きなフォルダーで全選択して
     /// 右クリックすると体感で止まる）。
     pub fn selected_keys(state: &WindowState) -> Vec<String> {
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[idx];
         let current = pane.get_current_path().clone();
         let mut keys: Vec<String> = Vec::new();

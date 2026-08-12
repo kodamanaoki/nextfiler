@@ -300,6 +300,21 @@ impl HomeView {
         self.invalidate();
     }
 
+    /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの
+    /// 不透明度で、0 は減光しない。値が変わったときだけ再描画する。
+    ///
+    /// 一覧（[`ItemListView::set_inactive_dim`]）と対で要る。ホームを表示しているペインだけ
+    /// 明るいままだと、「非アクティブ側が暗くなる」という規則が中身によって崩れる。
+    ///
+    /// [`ItemListView::set_inactive_dim`]: crate::presentation::itemviews::item_list_view::ItemListView::set_inactive_dim
+    pub fn set_inactive_dim(&self, alpha: u8) {
+        if self.state.inactive_dim.get() == alpha {
+            return;
+        }
+        self.state.inactive_dim.set(alpha);
+        self.invalidate();
+    }
+
     /// キーボードフォーカスをこのビューへ移す。
     ///
     /// 非表示のうちは何もしない。`SetFocus` は隠れたウィンドウにも通るため、ホームを

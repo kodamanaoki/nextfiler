@@ -8,7 +8,7 @@ impl FileOperationController {
     /// `Q` キー: アクティブペインのカレントフォルダーを登録フォルダーにトグル追加/削除する。
     /// Shell パスは登録不可のため何もしない。
     pub fn handle_toggle_registered_folder(state: &mut WindowState, _window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
 
         if current_path.is_shell() {
@@ -45,7 +45,7 @@ impl FileOperationController {
     /// 右クリック: リストビューで選択中のフォルダーアイテムを登録フォルダーにトグル追加/削除する。
     /// 選択アイテムがディレクトリでない場合、またはShellパスの場合は何もしない。
     pub fn handle_toggle_registered_folder_item(state: &mut WindowState, _window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
 
         // フォーカス項目の正規 URL（#657 レビュー）。pinned:// 一覧では疑似ルートとの join が
         // ゴミパスを登録してしまうため、メニューラベル判定（main_window_actions）と同一の

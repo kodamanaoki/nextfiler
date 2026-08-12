@@ -41,7 +41,7 @@ impl KeyboardHandler {
     /// Backspace: 親フォルダーへ移動する。物理キーは ListView が `ILVN_BACKSPACE`
     /// として処理するため、ここへは主にツールバー「↑」ボタンが送る合成キーが届く。
     fn handle_back_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_up(state, window, active_idx);
         Some(LRESULT(0))
     }
@@ -85,7 +85,7 @@ impl KeyboardHandler {
                         .ui
                         .pane_manager
                         .panes
-                        .get(state.ui.pane_manager.active_pane_index)
+                        .get(state.ui.pane_manager.active_pane_index())
                         && let Some(lv) = pane.active_tab().list_view.as_ref()
                     {
                         lv.set_focus();
@@ -235,7 +235,7 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
-            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index();
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
 
             // ID ベースのクラウド（Google Drive / Box）を実 VirtualPath（gdrive://... 等）で
@@ -544,7 +544,7 @@ impl KeyboardHandler {
     /// クラウド表示パスの逆解決を [`Self::handle_return_key`]（Enter）と共有するため、
     /// キーボードモジュール側に置いたまま `WM_COMMAND` 経路から呼び出す（#878）。
     pub(crate) fn open_goto_dialog(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path_str = state.ui.pane_manager.panes[active_idx]
             .active_tab()
             .navigator
@@ -747,7 +747,7 @@ impl KeyboardHandler {
     /// `\`（[`menu::IDM_NAV_ROOT`](crate::presentation::components::menu::IDM_NAV_ROOT)）:
     /// カレントドライブのルートへ移動する（#878、`WM_COMMAND` 経路から呼ぶ）。
     pub(crate) fn navigate_to_drive_root(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_idx]
             .active_tab()
             .navigator
@@ -901,7 +901,7 @@ impl KeyboardHandler {
                 }
             }
             TabStop::Pane(index) => {
-                state.ui.pane_manager.active_pane_index = index;
+                state.ui.pane_manager.set_active_pane_index(index);
                 // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
                 PanelHost::url_changed(state, window);
                 // 行き先は現在地で決める（`home://` 表示中はホーム、それ以外は一覧）。一覧へ

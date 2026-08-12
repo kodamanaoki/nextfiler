@@ -33,7 +33,7 @@ impl FolderCompareController {
             }
             return;
         }
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let other_index = if active_index == 0 { 1 } else { 0 };
 
         // 逆ペインの一覧を索引へ畳む。走査はモデル上の参照を渡すため、大きなフォルダーでも

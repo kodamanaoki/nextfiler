@@ -270,7 +270,7 @@ pub unsafe fn handle(
                     GetMenuState(hmenu, IDM_TOGGLE_REGISTERED_FOLDER as u32, MF_BYCOMMAND)
                 };
                 if toggle_state != 0xFFFFFFFF {
-                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    let active_idx = state.ui.pane_manager.active_pane_index();
                     let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
                     if current_path.is_shell() {
                         unsafe {

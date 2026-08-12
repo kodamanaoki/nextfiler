@@ -117,7 +117,7 @@ impl OmnibarController {
         else {
             return;
         };
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
     // ===== パンくずのシェブロンフライアウト（#825）=====
@@ -196,7 +196,7 @@ impl OmnibarController {
         // 先の要求は捨てる（連続クリックで古い一覧が後から開かないように）。
         Self::cancel_breadcrumb_flyout(state);
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let resolved = state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
             .navigator
@@ -273,7 +273,7 @@ impl OmnibarController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .map(|pane| pane.active_tab().view_id);
         let segment_now = state
             .ui
@@ -356,7 +356,7 @@ impl OmnibarController {
         else {
             return;
         };
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_to_path(state, window, idx, entry.target.clone(), None);
     }
 
@@ -434,7 +434,7 @@ impl OmnibarController {
         }
         // 可視集合が変わったので、絞り込み後の表示リストでロール解決（アイコン）を張り直す。
         // 旧 viewport 前提のままだと、絞り込みで新たに可視化された項目のアイコンが解決されない（#642）。
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         RolesController::seed_roles_updater_for_pane(state, idx);
         StatusUiController::update_status_bar(state);
     }
@@ -447,7 +447,7 @@ impl OmnibarController {
             lv.set_filter(None);
         }
         // 全件表示へ戻ったので、旧フィルタ表示リストで seed されたロール解決を全件で張り直す（#642）。
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         RolesController::seed_roles_updater_for_pane(state, idx);
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
         // refresh のパス上書きガードは効かない）。
@@ -658,7 +658,7 @@ impl OmnibarController {
             Self::deactivate_search(state, window);
             return;
         }
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         let target = state
             .ui
             .pane_manager
@@ -682,7 +682,7 @@ impl OmnibarController {
             empty_folders: true,
             ..Default::default()
         };
-        let idx = state.ui.pane_manager.active_pane_index;
+        let idx = state.ui.pane_manager.active_pane_index();
         // 現在地が既に検索結果なら base を引き継ぐ（`search://` の入れ子を防ぐ）。
         let Some(target) = state
             .ui
@@ -913,7 +913,7 @@ impl OmnibarController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .map(|p| p.get_current_path().to_canonical_url())
     }
 
@@ -925,7 +925,7 @@ impl OmnibarController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)?
+            .get(state.ui.pane_manager.active_pane_index())?
             .active_tab()
             .list_view
             .as_deref()

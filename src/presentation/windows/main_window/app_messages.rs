@@ -783,7 +783,7 @@ pub unsafe fn handle(
                     if let Some(root_url) = root_url_opt {
                         let vpath =
                             crate::domain::virtual_path::VirtualPath::OneDrive { url: root_url };
-                        let active_idx = state.ui.pane_manager.active_pane_index;
+                        let active_idx = state.ui.pane_manager.active_pane_index();
                         NavigationController::navigate_to_path(
                             state, hwnd, active_idx, vpath, None,
                         );
@@ -887,7 +887,7 @@ pub unsafe fn handle(
                     let vpath = VirtualPath::OneDrive {
                         url: "https://onedrive.live.com".to_string(),
                     };
-                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    let active_idx = state.ui.pane_manager.active_pane_index();
                     NavigationController::navigate_to_path(state, hwnd, active_idx, vpath, None);
                 }
                 use crate::presentation::windows::window_state::LayoutController;
@@ -972,7 +972,7 @@ pub unsafe fn handle(
             .take()
             .filter(|p| p.service_type() == Some(service))
             .unwrap_or(root);
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         // 描画・ツリー同期は handle_list_dir_complete に集約。
         NavigationController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
 
@@ -1004,7 +1004,7 @@ pub unsafe fn handle(
                         lv.set_visible(true);
                     }
 
-                    state.ui.pane_manager.active_pane_index = pane_idx;
+                    state.ui.pane_manager.set_active_pane_index(pane_idx);
 
                     if let Err(e) = NavigationController::refresh_pane(state, pane_idx, None) {
                         log::error!("Failed to refresh pane {}: {}", pane_idx, e);
@@ -1036,9 +1036,9 @@ pub unsafe fn handle(
                             rect.bottom - rect.top,
                         );
                     }
-                } else if pane_idx != state.ui.pane_manager.active_pane_index {
+                } else if pane_idx != state.ui.pane_manager.active_pane_index() {
                     // 別ペインのタブをクリックしたときはアクティブペインだけ切り替える
-                    state.ui.pane_manager.active_pane_index = pane_idx;
+                    state.ui.pane_manager.set_active_pane_index(pane_idx);
                     // ペイン切替もアクティブ URL の変更。全 Panel へ通知する。
                     PanelHost::url_changed(state, hwnd);
                     use crate::presentation::windows::window_state::LayoutController;
@@ -1208,7 +1208,7 @@ pub unsafe fn handle(
         match command {
             // 各フォルダーを新規タブで開く。
             IpcCommand::ShowFolders(paths) => {
-                let pane_index = state.ui.pane_manager.active_pane_index;
+                let pane_index = state.ui.pane_manager.active_pane_index();
                 for path in paths {
                     let vpath = arg_to_vpath(state, pane_index, &path);
                     unsafe {
@@ -1223,7 +1223,7 @@ pub unsafe fn handle(
             // サービスのルート等）ならそのまま開く（分岐は `show_items_target` に集約、
             // #1073 / #1078）。
             IpcCommand::ShowItems(paths) => {
-                let pane_index = state.ui.pane_manager.active_pane_index;
+                let pane_index = state.ui.pane_manager.active_pane_index();
                 for path in paths {
                     let (vpath, target_name) = {
                         // アーカイブ成分の判定は実体を見る（ルーター経由）。ここで借用を畳んで

@@ -11,9 +11,9 @@ impl PaneLifecycleController {
         if enable {
             if state.ui.pane_manager.panes.len() < 2 {
                 let current_path = state.ui.pane_manager.panes
-                    [state.ui.pane_manager.active_pane_index]
-                    .get_current_path()
-                    .clone();
+                    [state.ui.pane_manager.active_pane_index()]
+                .get_current_path()
+                .clone();
                 let fs = state.services.file_system.clone();
                 let shell_fs = state.services.shell_fs.clone();
                 let cloud_fs = state.services.cloud_fs.clone();
@@ -77,10 +77,10 @@ impl PaneLifecycleController {
                 state.ui.pane_manager.panes.push(pane);
 
                 // Populate the new pane
-                let old_index = state.ui.pane_manager.active_pane_index;
-                state.ui.pane_manager.active_pane_index = 1;
+                let old_index = state.ui.pane_manager.active_pane_index();
+                state.ui.pane_manager.set_active_pane_index(1);
                 let _ = NavigationController::refresh_active_pane(state, None);
-                state.ui.pane_manager.active_pane_index = old_index;
+                state.ui.pane_manager.set_active_pane_index(old_index);
             }
         } else if state.ui.pane_manager.panes.len() > 1 {
             // 2ペイン目を削除（RAIIにより自動的にリソース解放される）。
@@ -94,7 +94,7 @@ impl PaneLifecycleController {
                 RolesController::cleanup_roles_for_view(state, view_id);
             }
             state.ui.pane_manager.panes.truncate(1);
-            state.ui.pane_manager.active_pane_index = 0;
+            state.ui.pane_manager.set_active_pane_index(0);
             // 消えたペインのホーム読み込み状態も捨てる（#681）。ペイン番号は残っても
             // 対応するペインはもう無い。
             state.ui.home_load.remove(&1);
@@ -152,7 +152,7 @@ impl PaneLifecycleController {
                 }
 
                 // Switch focus to this pane if it wasn't active
-                state.ui.pane_manager.active_pane_index = pane_index;
+                state.ui.pane_manager.set_active_pane_index(pane_index);
 
                 // Refresh UI
                 let _ = NavigationController::refresh_pane(state, pane_index, None);
@@ -258,7 +258,7 @@ impl PaneLifecycleController {
                     // なっても新しい状態には触れない。
                     state.ui.home_load.clear();
 
-                    state.ui.pane_manager.active_pane_index = 0;
+                    state.ui.pane_manager.set_active_pane_index(0);
 
                     // レイアウトを強制更新（view_mode.rs のパターンに合わせる）
                     use windows::Win32::Foundation::{RECT, TRUE};

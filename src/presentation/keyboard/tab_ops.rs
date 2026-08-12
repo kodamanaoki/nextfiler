@@ -45,7 +45,7 @@ pub unsafe fn handle(
 /// # Safety
 /// Win32 window operations for tab management.
 pub unsafe fn open_new_tab(state: &mut WindowState, window: HWND) {
-    let pane_idx = state.ui.pane_manager.active_pane_index;
+    let pane_idx = state.ui.pane_manager.active_pane_index();
     unsafe { open_new_tab_in_pane(state, window, pane_idx) };
 }
 
@@ -98,7 +98,7 @@ fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
 /// # Safety
 /// Win32 window operations for tab management.
 pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
-    let pane_idx = state.ui.pane_manager.active_pane_index;
+    let pane_idx = state.ui.pane_manager.active_pane_index();
     let mut old_lv_handle = None;
     let success;
     // 削除対象タブの view_id を先に拾っておき、`remove_tab` 後に
@@ -152,7 +152,7 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
 /// # Safety
 /// Win32 window operations for tab management.
 pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
-    let pane_idx = state.ui.pane_manager.active_pane_index;
+    let pane_idx = state.ui.pane_manager.active_pane_index();
 
     let pane = &mut state.ui.pane_manager.panes[pane_idx];
     let tab_count = pane.tabs.len();

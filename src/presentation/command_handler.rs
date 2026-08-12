@@ -30,7 +30,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 ///     // 固定 id ではない前処理（動的な id 帯など）は prelude へ。ここで宣言した変数は
 ///     // 各アームから見える。
 ///     prelude {
-///         let active_idx = state.ui.pane_manager.active_pane_index;
+///         let active_idx = state.ui.pane_manager.active_pane_index();
 ///     }
 ///     // アームの説明は `//` で書く（`///` は match アームには付かず `unused_doc_comments` になる）。
 ///     menu::IDM_NET_SMB_CONNECT => { Self::handle_smb_connect(window, state); }

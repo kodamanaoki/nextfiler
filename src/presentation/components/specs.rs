@@ -222,6 +222,14 @@ pub trait ListViewOperation {
     fn has_any_checked(&self) -> bool;
     fn clear_all_selection_and_focus(&self);
     fn apply_theme(&self, theme: &Theme, font: HFONT);
+    /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの
+    /// 不透明度で、**0 は減光しない**（アクティブペイン・設定オフ・ハイコントラスト）。
+    ///
+    /// 「自分がアクティブか」をビューが判断することはできない（フォーカスの有無は代用に
+    /// ならない——アプリの非アクティブ化で両ペインが失い、ツリーも同じビュー実装を使う）ため、
+    /// [`PaneManager`](crate::presentation::windows::window_state::PaneManager) が配る。
+    /// 値が変わったときだけ再描画すること。既定は no-op。
+    fn set_inactive_dim(&self, _alpha: u8) {}
     /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダ行なら表示
     /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
     /// 既定 `None`。

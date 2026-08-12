@@ -58,7 +58,7 @@ impl SearchController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)?;
+            .get(state.ui.pane_manager.active_pane_index())?;
         // 単一ソース化 (#625): 件数・名前はモデルから引く。
         let lv = pane.active_tab().list_view.as_ref()?;
         let item_count = lv.get_item_count();
@@ -98,7 +98,7 @@ impl SearchController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)?;
+            .get(state.ui.pane_manager.active_pane_index())?;
         // 単一ソース化 (#625): 件数・名前はモデルから引く。
         let lv = pane.active_tab().list_view.as_ref()?;
         let item_count = lv.get_item_count();

@@ -888,6 +888,7 @@ settings-language-japanese = Japanese
 settings-language-english = English
 settings-display-dual-pane = Dual Pane
 settings-display-tree-view = Tree View
+settings-display-dim-inactive-pane = Dim the inactive pane
 settings-display-new-tab-label = New tabs open at
 settings-display-new-tab-current = Current folder
 settings-display-new-tab-home = Home

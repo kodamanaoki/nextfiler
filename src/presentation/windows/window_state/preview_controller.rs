@@ -53,7 +53,7 @@ impl PreviewController {
                 // 描画先は Quick Look 側なので、開いたばかりの右ペインには休止の断りを出す（#40）。
                 Self::show_side_pane_standby(state);
             } else {
-                Self::update_for_selection(state, state.ui.pane_manager.active_pane_index);
+                Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
             }
         }
     }
@@ -127,7 +127,7 @@ impl PreviewController {
         }
         Self::ensure_host(state, window);
         Self::relayout(state, window);
-        Self::update_for_selection(state, state.ui.pane_manager.active_pane_index);
+        Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
 
     /// 単一ファイル: 詳細情報を同期表示し、内容プレビューを非同期生成する（#795 の投入経路）。

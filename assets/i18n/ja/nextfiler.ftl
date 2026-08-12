@@ -882,6 +882,7 @@ settings-language-japanese = 日本語
 settings-language-english = English
 settings-display-dual-pane = デュアルペイン表示
 settings-display-tree-view = ツリービュー表示
+settings-display-dim-inactive-pane = 非アクティブペインを減光する
 settings-display-new-tab-label = 新規タブで開く場所
 settings-display-new-tab-current = 現在のフォルダー
 settings-display-new-tab-home = ホーム

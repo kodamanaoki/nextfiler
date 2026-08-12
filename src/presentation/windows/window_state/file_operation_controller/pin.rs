@@ -15,7 +15,7 @@ impl FileOperationController {
     /// `^`（VK_OEM_7）: アクティブペインのカレントフォルダーをピン留めにトグル追加/解除する。
     /// シェルパス・セクション疑似ルート（pinned:// 等）はピン留め対象外。
     pub fn handle_toggle_pinned_folder(state: &mut WindowState, _window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
 
         if !crate::application::navigator::is_real_location(current_path) {
@@ -30,7 +30,7 @@ impl FileOperationController {
     /// 右クリック: リストビューで選択中のフォルダーをピン留めにトグル追加/解除する。
     /// 選択がディレクトリでない場合や、対象がピン留め不可の場合は何もしない。
     pub fn handle_toggle_pinned_item(state: &mut WindowState, _window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
 
         // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
         // メニューラベル判定（main_window_actions）と同一の導出で、表示と動作を一致させる。

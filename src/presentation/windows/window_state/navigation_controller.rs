@@ -46,7 +46,7 @@ impl NavigationController {
     ) -> Result<(), windows::core::Error> {
         NavigationController::refresh_pane(
             state,
-            state.ui.pane_manager.active_pane_index,
+            state.ui.pane_manager.active_pane_index(),
             target_name,
         )
     }
@@ -120,7 +120,7 @@ impl NavigationController {
     pub fn sync_pane_path(state: &mut WindowState, window: HWND, to_other: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         if state.ui.pane_manager.panes.len() < 2 {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -196,7 +196,7 @@ impl NavigationController {
         }
 
         // IPC / 新規タブでは開いたペインをアクティブにする。
-        state.ui.pane_manager.active_pane_index = pane_index;
+        state.ui.pane_manager.set_active_pane_index(pane_index);
 
         // 新タブの可視とフォーカスは `HomeController::sync` → `focus_content_view` の 2 段で
         // 決める（#681 でタブ切替・タブクローズを揃えたのと同じ 1 形）。生成した一覧を直接

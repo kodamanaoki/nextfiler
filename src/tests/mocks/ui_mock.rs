@@ -74,6 +74,11 @@ pub struct MockListView {
     /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
     /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
     pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
+    /// `set_inactive_dim` で配られた減光量（#1429）。既定 0＝減光なし。
+    ///
+    /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、差し込む前にこのハンドルを
+    /// 複製して観測する（`inline_rename_at` と同じ）。
+    pub inactive_dim: Arc<Mutex<u8>>,
 }
 
 impl MockListView {
@@ -97,6 +102,7 @@ impl MockListView {
             icon_size: Arc::new(Mutex::new(IconSize::default())),
             group_role: Arc::new(Mutex::new(None)),
             cell_texts: Arc::new(Mutex::new(HashMap::new())),
+            inactive_dim: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -429,6 +435,9 @@ impl ListViewOperation for MockListView {
             .push("clear_all_selection_and_focus".to_string());
     }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
+    fn set_inactive_dim(&self, alpha: u8) {
+        *self.inactive_dim.lock().unwrap() = alpha;
+    }
 }
 
 pub struct MockTabControl {

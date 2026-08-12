@@ -223,7 +223,7 @@ impl FileOperationController {
     /// スナップショットし、サブツリー走査ジョブ（Concurrent レーン）を投入する。実際の config
     /// 書き込みは完了通知を受けて UI スレッド（[`apply_collected_view_props`]）で行う。
     pub fn apply_view_props_to_subtree(state: &mut WindowState, window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[active_idx];
         let current = pane.get_current_path().clone();
         let fs = pane.get_current_fs();
@@ -1332,7 +1332,7 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("test.txt", "C:\\test.txt"));
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
-        state.ui.pane_manager.active_pane_index = 0;
+        state.ui.pane_manager.set_active_pane_index(0);
 
         // Mock JobManager
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(

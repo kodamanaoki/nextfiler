@@ -115,7 +115,7 @@ impl FileOperationController {
     /// ListView 選択は現在ディレクトリ、TreeView 選択はノード自身が対象でその親が戻し先になる。
     /// FS 境界形（GD は実フォルダ ID）で返す。メニュー操作・内部 D&D（#587）で使う。
     pub(super) fn selection_src_parent(state: &WindowState) -> PathBuf {
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
@@ -223,8 +223,8 @@ impl FileOperationController {
                 }
             }
             FocusedPane::ListView => state.ui.pane_manager.panes
-                [state.ui.pane_manager.active_pane_index]
-                .get_selected_paths(),
+                [state.ui.pane_manager.active_pane_index()]
+            .get_selected_paths(),
         }
     }
 
@@ -241,8 +241,8 @@ impl FileOperationController {
                 }
             }
             FocusedPane::ListView => state.ui.pane_manager.panes
-                [state.ui.pane_manager.active_pane_index]
-                .get_selected_items(),
+                [state.ui.pane_manager.active_pane_index()]
+            .get_selected_items(),
         }
     }
 
@@ -253,7 +253,7 @@ impl FileOperationController {
         if !Self::writable_or_warn(state, &ctx.active_fs) {
             return;
         }
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
         // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
         // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する。
@@ -368,7 +368,7 @@ impl FileOperationController {
     pub fn handle_create_from_template(state: &mut WindowState, menu_index: usize) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let Some(template) = crate::infrastructure::shell_new::templates()
             .get(menu_index)
             .cloned()
@@ -567,7 +567,7 @@ impl FileOperationController {
         permanent: bool,
     ) {
         let active_fs =
-            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
         let fs_is_target = Self::selection_target_fs_is_certain(state);
         Self::delete_paths_inner(state, items, active_fs, window, permanent, fs_is_target);
     }
@@ -695,7 +695,7 @@ impl FileOperationController {
         // ノードの FS 次第でここからは引けないため、確定時の合流点（[`Self::submit_single_rename`]）が
         // 受け持つ。
         let active_fs =
-            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
         if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
@@ -704,7 +704,7 @@ impl FileOperationController {
             Self::handle_rename_path(state, window);
             return;
         }
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let outcome = match state
             .ui
             .pane_manager
@@ -809,7 +809,7 @@ impl FileOperationController {
         };
         // FS は **ノードのパス**から解決する。ツリーはアクティブペインと別の場所を指しうるため
         //（ローカルを開いたままクラウドのノードを改名する等）、ペインの FS では別 FS へ投げる。
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let fs = match state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
             .navigator
@@ -888,7 +888,7 @@ impl FileOperationController {
             })
         {
             let fs = ctx.active_fs.clone();
-            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index();
             Self::submit_single_rename(state, window, active_idx, path, current_name, new_name, fs);
         }
         LayoutController::restore_focus(state);
@@ -1041,7 +1041,7 @@ impl FileOperationController {
         state: &WindowState,
         paths: &[PathBuf],
     ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let current = state.ui.pane_manager.panes[active_index].get_current_path();
         if crate::presentation::utils::is_pinned_root(current) {
             if paths.iter().all(|p| p.is_absolute()) {
@@ -1069,11 +1069,11 @@ impl FileOperationController {
                 .into_iter()
                 .collect(),
             FocusedPane::ListView => state.ui.pane_manager.panes
-                [state.ui.pane_manager.active_pane_index]
-                .get_selected_paths()
-                .iter()
-                .map(|p| VirtualPath::from_string(&p.to_string_lossy()))
-                .collect(),
+                [state.ui.pane_manager.active_pane_index()]
+            .get_selected_paths()
+            .iter()
+            .map(|p| VirtualPath::from_string(&p.to_string_lossy()))
+            .collect(),
         }
     }
 
@@ -1095,7 +1095,7 @@ impl FileOperationController {
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         // ルート自体はコピー/移動できない（Explorer 準拠, #656 / #1164）。ドライブ（`C:\`）に
         // 加え、クラウドサービスのルート（ツリーの「Dropbox」ノード等）とセクション見出しも
         // 対象。ここで止めないと FS へ「親のないパス」がそのまま渡り、生の API エラーになる
@@ -1448,7 +1448,7 @@ impl FileOperationController {
     pub fn handle_create_shortcuts(state: &mut WindowState) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let dest_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
         let dest_dir = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
@@ -1825,7 +1825,7 @@ impl FileOperationController {
     /// パス群を返す。`CF_HDROP` は物理パス前提のため、クラウド／アーカイブ等の非ローカル FS や
     /// URL 形パス（`gdrive://…`）は `None`（呼び出し側は手動内部 D&D へフォールバックする）。
     pub fn drag_source_local_paths(state: &WindowState) -> Option<Vec<PathBuf>> {
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         // pinned:// 一覧のローカルピンは実体の絶対パスを持つため、現在 FS（読み取り専用の
         // 疑似 FS）ではなくローカル物理パスのソースとして扱う（#657 レビュー。クラウドピンは
@@ -1996,15 +1996,15 @@ impl FileOperationController {
                 })
                 .collect(),
             FocusedPane::ListView => state.ui.pane_manager.panes
-                [state.ui.pane_manager.active_pane_index]
-                .get_selected_file_items()
-                .into_iter()
-                .map(|item| SelectedEntry {
-                    path: VirtualPath::from_string(&item.path.to_string_lossy()),
-                    name: item.name,
-                    is_dir: item.file_type.is_dir(),
-                })
-                .collect(),
+                [state.ui.pane_manager.active_pane_index()]
+            .get_selected_file_items()
+            .into_iter()
+            .map(|item| SelectedEntry {
+                path: VirtualPath::from_string(&item.path.to_string_lossy()),
+                name: item.name,
+                is_dir: item.file_type.is_dir(),
+            })
+            .collect(),
         }
     }
 
@@ -2042,7 +2042,7 @@ impl FileOperationController {
         // 3 経路とも書けないので、分岐より前に 1 か所で弾く（#1328）。メニューは `needs_paste` で
         // グレーになるが、`[keybindings]` のキーはそこを通らない。
         let active_fs =
-            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
         if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
@@ -2211,7 +2211,7 @@ impl FileOperationController {
     ) -> Option<crate::application::job_manager::JobId> {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[active_idx];
         // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
         // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
@@ -2329,7 +2329,7 @@ impl FileOperationController {
         use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
         use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
 
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
             return None;
@@ -2388,14 +2388,14 @@ impl FileOperationController {
                 })
                 .unwrap_or_default(),
             FocusedPane::ListView => state.ui.pane_manager.panes
-                [state.ui.pane_manager.active_pane_index]
-                .get_selected_file_items()
-                .into_iter()
-                .map(|item| {
-                    let rel_name = item.name.clone();
-                    SourceItem::new(item, rel_name)
-                })
-                .collect(),
+                [state.ui.pane_manager.active_pane_index()]
+            .get_selected_file_items()
+            .into_iter()
+            .map(|item| {
+                let rel_name = item.name.clone();
+                SourceItem::new(item, rel_name)
+            })
+            .collect(),
         }
     }
 
@@ -2473,7 +2473,7 @@ impl FileOperationController {
         {
             let node = tv.node_at(x, y)?;
             let vpath = state.ui.tree_view_state.item_map.get(&node)?.clone();
-            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index();
             let dest_fs = state.ui.pane_manager.panes[active_idx]
                 .active_tab_mut()
                 .navigator
@@ -2536,7 +2536,7 @@ impl FileOperationController {
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
 
         if state.services.registered_folder_manager.get().is_empty() {
@@ -2782,7 +2782,7 @@ impl FileOperationController {
             return;
         }
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         // 作成・複製系と同じく FS 境界のパスを渡す（`handle_create_dir` 参照）。現状は直後の
         // `as_compressible()` ガードで接続型 FS がここへ到達しないため実害は無いが、将来
         // 圧縮能力を持つ接続型 FS が現れたときに同じ取り違えが再発しないよう揃えておく
@@ -2910,7 +2910,7 @@ impl FileOperationController {
         }
         let path = paths[0].clone();
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .to_input_default();
@@ -2977,7 +2977,7 @@ impl FileOperationController {
     /// が中央で行う。#1274）。ツリー選択を見ないのは、対象のサイズと実名が要るため——
     /// ツリーはフォルダーしか指さない。
     fn single_selected_file(state: &WindowState) -> Option<crate::domain::FileItem> {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let mut items = state.ui.pane_manager.panes[active_idx]
             .get_selected_file_items()
             .into_iter()
@@ -3003,7 +3003,7 @@ impl FileOperationController {
         state: &WindowState,
         fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
     ) -> bool {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         fs.as_writable().is_some()
             && !state.ui.pane_manager.panes[active_idx]
                 .get_current_path()
@@ -3088,7 +3088,7 @@ impl FileOperationController {
             return;
         };
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         // FS 境界のパスを渡す（圧縮 #866 と同じ規約）。
         let dest_dir = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
@@ -3185,7 +3185,7 @@ impl FileOperationController {
         };
         let default_name = base.to_string();
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let dest_dir = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .fs_boundary_path();
@@ -3239,7 +3239,7 @@ impl FileOperationController {
             return;
         }
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
         if let Some(shell_fs) = active_fs.as_shell_actionable()
@@ -4234,7 +4234,7 @@ mod tests {
             p0.archive_providers.clone(),
         );
         state.ui.pane_manager.panes.push(pinned_pane);
-        state.ui.pane_manager.active_pane_index = 1;
+        state.ui.pane_manager.set_active_pane_index(1);
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         state.ui.pane_manager.panes[0].active_tab_mut().list_view =
             Some(Box::new(MockListView::new()));

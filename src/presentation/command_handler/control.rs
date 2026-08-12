@@ -23,7 +23,7 @@ impl ControlEventHandler {
                 && let Some(db) = tb.get_drive_bar()
                 && let Some(drive_str) = db.get_selected_drive()
             {
-                let active_idx = state.ui.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index();
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&drive_str);
                 if state.ui.search_state.is_searching {
                     SearchController::end_search(state, window);
@@ -101,7 +101,7 @@ impl ControlEventHandler {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {
-                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    let active_idx = state.ui.pane_manager.active_pane_index();
                     let vpath = crate::domain::virtual_path::VirtualPath::from_string(&history);
 
                     // Google Drive: 未ログイン時はログイン確認ダイアログを表示する

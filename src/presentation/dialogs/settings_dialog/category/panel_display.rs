@@ -17,6 +17,7 @@ pub const ID_CHECK_TREE_VIEW: i32 = 401;
 pub const ID_LABEL_NEW_TAB: i32 = 402;
 pub const ID_RADIO_NEW_TAB_CURRENT: i32 = 403;
 pub const ID_RADIO_NEW_TAB_HOME: i32 = 404;
+pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
@@ -27,20 +28,22 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 5] = [
+const DISPLAY_IDS: [i32; 6] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
+    ID_CHECK_DIM_INACTIVE_PANE,
     ID_LABEL_NEW_TAB,
     ID_RADIO_NEW_TAB_CURRENT,
     ID_RADIO_NEW_TAB_HOME,
 ];
 
-/// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示のチェックボックスと、
-/// 新規タブの初期表示（#1261）のラジオボタンを保持する。
+/// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
+/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタンを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
     tree_view: HWND,
+    dim_inactive_pane: HWND,
     new_tab_label: HWND,
     new_tab_current: HWND,
     new_tab_home: HWND,
@@ -71,11 +74,22 @@ pub fn create(
         .id(ID_CHECK_TREE_VIEW)
         .build()?;
 
+    // 非アクティブペインの減光（#1429）。ペインの見え方の設定なので、デュアルペインの並びへ
+    // 置く。細かい不透明度は `config.toml` の `[panes] inactive_opacity`（既定 80%）で、
+    // ここは ON/OFF だけを見せる。
+    let dim_inactive_pane = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-dim-inactive-pane"))
+        .style(check_style)
+        .rect(16, 80, 300, 24)
+        .id(ID_CHECK_DIM_INACTIVE_PANE)
+        .build()?;
+
     // 新規タブの初期表示（#1261）。上のチェックボックスとは別グループにするため、
     // 先頭のラジオへ `WS_GROUP` を付ける。
     let new_tab_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-display-new-tab-label"))
-        .rect(16, 88, 300, 20)
+        .rect(16, 120, 300, 20)
         .id(ID_LABEL_NEW_TAB)
         .build()?;
 
@@ -83,7 +97,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-current"))
         .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 112, 300, 24)
+        .rect(16, 144, 300, 24)
         .id(ID_RADIO_NEW_TAB_CURRENT)
         .build()?;
 
@@ -91,7 +105,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-home"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 140, 300, 24)
+        .rect(16, 172, 300, 24)
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
@@ -120,6 +134,24 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
+        // #1429: 既定はオフ。`[panes]` セクションが無い旧 config も未チェックで開く。
+        let dim_check = if config
+            .panes
+            .as_ref()
+            .and_then(|p| p.dim_inactive)
+            .unwrap_or(false)
+        {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            dim_inactive_pane,
+            BM_SETCHECK,
+            Some(WPARAM(dim_check)),
+            Some(LPARAM(0)),
+        );
+
         // 未設定・未知の値はどちらも既定（カレントパス）側を選ぶ (#1261)。
         let home = config.new_tab_opens_home();
         SendMessageW(
@@ -142,6 +174,7 @@ pub fn create(
         container: parent,
         dual_pane,
         tree_view,
+        dim_inactive_pane,
         new_tab_label,
         new_tab_current,
         new_tab_home,
@@ -164,6 +197,7 @@ impl SettingsPanel for DisplayPanel {
     fn write_to_config(&self, config: &mut Config) {
         config.window.is_dual_pane = Self::is_checked(self.dual_pane);
         config.window.show_tree_view = Self::is_checked(self.tree_view);
+        write_dim_inactive(config, Self::is_checked(self.dim_inactive_pane));
         // 既定側も明示的に書き出す。書かないと、ホームから戻したときに旧値が残る (#1261)。
         config.window.new_tab_location = Some(
             if Self::is_checked(self.new_tab_home) {
@@ -181,9 +215,10 @@ impl SettingsPanel for DisplayPanel {
             for (hwnd, y, w, h) in [
                 (self.dual_pane, 16, 220, 24),
                 (self.tree_view, 48, 220, 24),
-                (self.new_tab_label, 88, 300, 20),
-                (self.new_tab_current, 112, 300, 24),
-                (self.new_tab_home, 140, 300, 24),
+                (self.dim_inactive_pane, 80, 300, 24),
+                (self.new_tab_label, 120, 300, 20),
+                (self.new_tab_current, 144, 300, 24),
+                (self.new_tab_home, 172, 300, 24),
             ] {
                 let _ = SetWindowPos(
                     hwnd,
@@ -200,5 +235,67 @@ impl SettingsPanel for DisplayPanel {
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &DISPLAY_IDS, font);
+    }
+}
+
+/// 非アクティブペインの減光（#1429）のチェック状態を config へ書き出す。
+///
+/// **既定側（オフ）も明示的に書く。** 書かないと、一度オンにしてから戻したときに
+/// `dim_inactive = true` が残る（新規タブの初期表示 #1261 と同じ理由）。手書きの
+/// `inactive_opacity` は `[panes]` セクションを取り回すので巻き添えで消えない。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_dim_inactive(config: &mut Config, checked: bool) {
+    config
+        .panes
+        .get_or_insert_with(Default::default)
+        .dim_inactive = Some(checked);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::PaneConfig;
+
+    /// #1429: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのに減光が続く。
+    #[test]
+    fn turning_the_dim_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            panes: Some(PaneConfig {
+                dim_inactive: Some(true),
+                inactive_opacity: Some(70),
+            }),
+            ..Default::default()
+        };
+
+        write_dim_inactive(&mut config, false);
+
+        let panes = config.panes.as_ref().expect("[panes] は残る");
+        assert_eq!(panes.dim_inactive, Some(false));
+        assert_eq!(
+            panes.inactive_opacity,
+            Some(70),
+            "手書きの不透明度は巻き添えで消えない"
+        );
+        assert_eq!(config.inactive_pane_dim_alpha(), 0);
+    }
+
+    /// #1429: `[panes]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_dim_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_dim_inactive(&mut config, true);
+
+        assert_eq!(
+            config.panes.as_ref().and_then(|p| p.dim_inactive),
+            Some(true)
+        );
+        assert_eq!(
+            config.inactive_pane_dim_alpha(),
+            51,
+            "不透明度は既定 80% で解決する"
+        );
     }
 }

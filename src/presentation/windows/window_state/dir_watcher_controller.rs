@@ -797,7 +797,7 @@ impl DirWatcherController {
             .unwrap_or_default();
         RolesController::submit_role_jobs(state, view_id, None, viewport);
 
-        if pane_index == state.ui.pane_manager.active_pane_index {
+        if pane_index == state.ui.pane_manager.active_pane_index() {
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }

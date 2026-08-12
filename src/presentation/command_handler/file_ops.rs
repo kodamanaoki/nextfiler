@@ -49,7 +49,7 @@ dispatch_commands! {
             TagController::handle_toggle_tag(state, index, window);
             return Some(LRESULT(0));
         }
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
     }
 
     menu::IDM_DIR_NEW => {
@@ -312,7 +312,7 @@ dispatch_commands! {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             // アクティブペインはダイアログを閉じた**後**に読み直す（prelude の `active_idx` は
             // モーダルへ入る前の値。ダイアログ中に切り替わっても取り違えない）。
-            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index();
             NavigationController::navigate_to_path(
                 state,
                 window,
@@ -331,7 +331,7 @@ impl FileOpsHandler {
     /// フォーカスを進める。親ディレクトリ（`..`）はトグルしない。
     fn toggle_selection_and_advance(state: &mut WindowState) {
         use crate::domain::file_system::FileType;
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
             .active_tab()
             .list_view
@@ -362,7 +362,7 @@ impl FileOpsHandler {
     /// `Home`（[`menu::IDM_SELECT_ALL_TOGGLE`]）: 全選択と全解除をトグルする
     /// （何か選択済みなら全解除、なければ全選択）。
     fn toggle_select_all(state: &mut WindowState) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
             .active_tab()
             .list_view

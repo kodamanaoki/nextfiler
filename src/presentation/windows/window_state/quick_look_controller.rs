@@ -33,7 +33,10 @@ impl QuickLookController {
             return;
         }
         if state.ui.layout_state.preview_visible {
-            PreviewController::update_for_selection(state, state.ui.pane_manager.active_pane_index);
+            PreviewController::update_for_selection(
+                state,
+                state.ui.pane_manager.active_pane_index(),
+            );
         } else {
             PreviewController::invalidate(state);
         }
@@ -52,6 +55,6 @@ impl QuickLookController {
         state.ui.ui_components.quick_look = Some(quick_look);
         // 描画先がこちらへ移るので、右ペインが可視なら休止中の断りへ差し替える。
         PreviewController::show_side_pane_standby(state);
-        PreviewController::update_for_selection(state, state.ui.pane_manager.active_pane_index);
+        PreviewController::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
 }

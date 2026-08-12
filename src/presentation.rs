@@ -16,6 +16,7 @@ pub mod itemviews;
 pub mod key_event_filter;
 pub mod keyboard;
 pub mod motion;
+pub mod paint;
 pub mod panels;
 pub mod text_draw;
 pub mod text_ellipsis;

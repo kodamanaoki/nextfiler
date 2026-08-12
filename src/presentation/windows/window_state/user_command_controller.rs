@@ -179,7 +179,7 @@ impl UserCommandController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .and_then(|pane| pane.active_tab().list_view.as_ref())
             .map(|list_view| list_view.get_handle())
             .filter(|hwnd| !hwnd.0.is_null())
@@ -280,7 +280,7 @@ impl UserCommandController {
     /// 登録は**引数で受け取る**（設定を読み直さない）。ここで index から引き直すと、
     /// 呼び出し側が確定させたのとは別の登録を判定・起動しうる。
     fn run_action(state: &WindowState, entry: UserCommandConfig) -> RunAction {
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         let values = Self::macro_values(state, pane_index);
 
         // 可否は「**実際に使っているマクロ**へ差し込む値があるか」で決める（PR #1286

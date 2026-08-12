@@ -79,7 +79,7 @@ pub unsafe fn handle(
         if let Some(selected) = TreeController::get_tree_selected_vpath(state)
             && let Some(parent) = selected.parent()
         {
-            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index();
             NavigationController::navigate_to_path(
                 state,
                 window,
@@ -147,7 +147,7 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
         return;
     };
 
-    let active_idx = state.ui.pane_manager.active_pane_index;
+    let active_idx = state.ui.pane_manager.active_pane_index();
 
     // クラウドルート/プレースホルダーは未ログイン時にログイン確認を表示する。
     if let VirtualPath::Physical(p) = &vpath {
