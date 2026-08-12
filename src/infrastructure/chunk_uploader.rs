@@ -30,6 +30,24 @@ pub(crate) struct UploadChunk {
     pub(crate) is_last: bool,
 }
 
+/// ACK チャネルが切れたときに、バックグラウンドタスクが残した**本当の**失敗理由を取り出す。
+///
+/// `write()` の `ack_rx.recv()` が返すのは「送信側が drop された」という症状でしかなく、
+/// HTTP のステータスも Content-Range も含まない。[`ChunkUploader::run`] は抜ける前に必ず
+/// `result_tx` へ結果を送ってから `ack_tx` を drop するため、ACK が切れた時点で結果は
+/// 到着済み（または直後に到着する）。それをそのまま呼び出し元へ返す。
+pub(crate) fn upload_failure(
+    result_rx: &std::sync::mpsc::Receiver<std::io::Result<()>>,
+) -> std::io::Error {
+    match result_rx.recv() {
+        Ok(Err(e)) => e,
+        Ok(Ok(())) => {
+            std::io::Error::other("Upload task finished before all chunks were sent".to_string())
+        }
+        Err(e) => std::io::Error::other(format!("Upload task ended without a result: {}", e)),
+    }
+}
+
 // ─── プロバイダー固有トレイト ─────────────────────────────────────────────────
 
 /// チャンク 1 件のアップロードを担うプロバイダー固有のストラテジー。

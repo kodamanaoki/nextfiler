@@ -403,6 +403,53 @@ fn upload_session_finalizes_total_size_when_size_is_unknown() {
     chunk.assert();
 }
 
+/// サイズ既知 × 倍数 × 実アプリと同じ 8 KiB 刻みの `write_all` で駆動したとき、
+/// 4 チャンクが順序どおり・境界どおりに送られる（実機再現条件のモック化）。
+///
+/// 実サーバーに寄せて中間チャンクは 202 Accepted、最終チャンクだけ 201 Created を返す。
+/// 想定外の `Content-Range` が飛べば一致するモックが無く mockito が 501 を返すため、
+/// 「余計なチャンクを送っていない」ことまで込みで検証できる。
+#[test]
+fn upload_session_sends_exact_chunks_when_driven_in_small_writes() {
+    const CHUNKS: usize = 4;
+    const WRITE_UNIT: usize = 8192; // job_manager のコピーループと同じ刻み
+    let total = SESSION_CHUNK_SIZE * CHUNKS;
+
+    let mut server = Server::new();
+    let mocks: Vec<mockito::Mock> = (0..CHUNKS)
+        .map(|i| {
+            let offset = i * SESSION_CHUNK_SIZE;
+            server
+                .mock("PUT", "/session")
+                .match_header(
+                    "Content-Range",
+                    format!(
+                        "bytes {}-{}/{}",
+                        offset,
+                        offset + SESSION_CHUNK_SIZE - 1,
+                        total
+                    )
+                    .as_str(),
+                )
+                .with_status(if i + 1 == CHUNKS { 201 } else { 202 })
+                .expect(1)
+                .create()
+        })
+        .collect();
+
+    let fs = test_fs(&server.url());
+    let mut writer = open_session_writer(&mut server, &fs, Some(total as u64));
+    let unit = vec![b'x'; WRITE_UNIT];
+    for _ in 0..(total / WRITE_UNIT) {
+        writer.write_all(&unit).unwrap();
+    }
+    writer.flush().unwrap();
+
+    for mock in &mocks {
+        mock.assert();
+    }
+}
+
 /// サイズ不明 × 書き込み量が `SESSION_CHUNK_SIZE` の倍数でも、最終チャンクで総サイズが
 /// 確定する（#1553 の回帰防止）。
 ///

@@ -50,6 +50,7 @@ impl std::io::Write for GraphWriter {
                 chunk_buf,
                 tx,
                 ack_rx,
+                result_rx,
                 ..
             } => {
                 chunk_buf.extend_from_slice(buf);
@@ -69,12 +70,13 @@ impl std::io::Write for GraphWriter {
                                     e
                                 ))
                             })?;
-                        ack_rx.recv().map_err(|e| {
-                            std::io::Error::other(format!(
-                                "Upload chunk failed or was cancelled: {}",
-                                e
-                            ))
-                        })?;
+                        // ACK が切れた＝バックグラウンドが先に終了した。切断そのものは症状
+                        // なので、残された本当の失敗理由（HTTP ステータス等）を返す。
+                        if ack_rx.recv().is_err() {
+                            return Err(crate::infrastructure::chunk_uploader::upload_failure(
+                                result_rx,
+                            ));
+                        }
                     }
                 }
                 Ok(buf.len())
