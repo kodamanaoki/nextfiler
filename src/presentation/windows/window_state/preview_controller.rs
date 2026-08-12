@@ -48,6 +48,11 @@ impl PreviewController {
             Self::ensure_host(state, window);
         } else {
             Self::cancel_in_flight(state);
+            // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
+            // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
+            // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
+            // 「読み込み中」のまま固まる。
+            state.ui.layout_state.preview_shown = None;
         }
         Self::relayout(state, window);
         if now_on {
@@ -934,6 +939,28 @@ mod tests {
             shown(&state),
             &before,
             "アクティブペイン（0）の対象を出したままであること"
+        );
+    }
+
+    /// 生成中に閉じて開き直したら、捨てた対象を投入し直すこと（PR#1582 レビュー P2）。
+    ///
+    /// 閉じるときの `cancel_in_flight` はジョブを捨てるだけで、ホストには「読み込み中」が
+    /// 残る。同一性を持ち越すと開き直しが重複排除で弾かれ、選択が動くまでそのまま固まる。
+    #[test]
+    fn reopening_the_pane_resubmits_the_target_whose_job_was_cancelled() {
+        let mut state = state_with_preview_open();
+        navigate(&mut state, vec![mk_item("inner.txt")], "inner.txt");
+        let generation = state.ui.layout_state.preview_generation;
+        let null_window = HWND(std::ptr::null_mut());
+
+        PreviewController::toggle(&mut state, null_window); // OFF: 生成中のジョブを捨てる
+        assert!(!state.ui.layout_state.preview_visible);
+        PreviewController::toggle(&mut state, null_window); // ON: 開き直す
+
+        assert!(state.ui.layout_state.preview_visible);
+        assert_ne!(
+            state.ui.layout_state.preview_generation, generation,
+            "捨てた対象は開き直しで投入し直すこと（「読み込み中」のまま固まらない）"
         );
     }
 
