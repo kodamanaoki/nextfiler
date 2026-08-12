@@ -335,11 +335,51 @@ impl ItemListView {
     /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
     /// 開いている一覧・ツリーへ即時反映する経路で使う。
     ///
-    /// フラットモデルとツリーモデルの**両方**に効く（`set_sort` と違いモデル種別で分岐しない）。
+    /// フラットモデルとツリーモデルの**両方**に効く（`set_sort` と違いツリーで打ち切らない）。
     /// 左ペインのツリーも同じ規則で並んでおり、片方だけ切り替わると一覧とツリーで並びが
     /// 食い違って見える。値が変わらなければモデル側が `false` を返して再整列は起きない。
+    ///
+    /// 選択の追い方がモデル種別で違うため経路を分ける。フラットは安定 ID（source index）で
+    /// 再マップできるが、**ツリーの安定 ID は表示 index 恒等**（アイコンキャッシュのキーが
+    /// それに依存している, #548）で、並べ替えの前後を結べない。ツリーは展開/折り畳みと同じく
+    /// ノードハンドルで退避・復元する。
     pub fn set_natural_sort(&self, natural: bool) {
+        if self.is_tree_mode_model() {
+            self.set_natural_sort_tree(natural);
+            return;
+        }
         self.reorder_with_selection(|model| model.set_natural_sort(natural));
+    }
+
+    /// モデルがツリーか。
+    fn is_tree_mode_model(&self) -> bool {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .is_some_and(|m| m.as_tree().is_some())
+    }
+
+    /// ツリーモデルへ自然順の切り替えを適用する（[`set_node_expanded`] と同じ作法）。
+    fn set_natural_sort_tree(&self, natural: bool) {
+        // 並べ替えで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        inline_edit::cancel(self.handle);
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let prev_selected = current_selected_node(state);
+        let count = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            if !tree.set_natural_sort(natural) {
+                return;
+            }
+            tree.count()
+        };
+        sync_model_layout(state);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
     }
 
     /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキーと表示順のスナップショットを取り出す。

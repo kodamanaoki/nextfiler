@@ -1574,7 +1574,10 @@ mod tests {
         assert!(model.set_natural_sort(true), "切り替えは true を返す");
         assert_eq!(names(&model)[3..], ["img1.png", "img2.png", "img10.png"]);
 
-        assert!(!model.set_natural_sort(true), "同値なら false（再整列しない）");
+        assert!(
+            !model.set_natural_sort(true),
+            "同値なら false（再整列しない）"
+        );
         assert_eq!(names(&model)[3..], ["img1.png", "img2.png", "img10.png"]);
 
         assert!(model.set_natural_sort(false), "戻す側も切り替わる");
@@ -1590,10 +1593,40 @@ mod tests {
         let mut model = FileItemModel::new(items);
         model.set_filter(Some("img"));
         // `..` はフィルタに依らず常に残る。
-        assert_eq!(names(&model), vec!["..", "img1.png", "img10.png", "img2.png"]);
+        assert_eq!(
+            names(&model),
+            vec!["..", "img1.png", "img10.png", "img2.png"]
+        );
 
         model.set_natural_sort(true);
-        assert_eq!(names(&model), vec!["..", "img1.png", "img2.png", "img10.png"]);
+        assert_eq!(
+            names(&model),
+            vec!["..", "img1.png", "img2.png", "img10.png"]
+        );
+    }
+
+    /// 名前グループ（#880）の見出し順と中身の並びが自然順でも食い違わない。
+    ///
+    /// バケットは頭文字で決まり（記号 < 数字 < 英字）、自然順の照合キーでも数字ランは
+    /// `'0'..='9'` の序数帯に収まる。ここが崩れると「見出しは数字→英字なのに、中身は
+    /// 英字が数字より前」という非単調な並びになる。
+    #[test]
+    fn natural_sort_keeps_name_groups_monotonic() {
+        let _guard = name_sort::NaturalSortGuard::set(true);
+        let mut items = vec![
+            item("apple.txt", FileType::File, 0, 0),
+            item("10.txt", FileType::File, 0, 0),
+            item("_tmp.txt", FileType::File, 0, 0),
+            item("2.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_group_role(Some(SortRole::Name));
+        // 記号 → 数字（数値順）→ 英字。
+        assert_eq!(
+            names(&model),
+            vec!["_tmp.txt", "2.txt", "10.txt", "apple.txt"]
+        );
     }
 
     /// 差分で追加・更新されたアイテムのキーも**モデルの**モードで作られる。
@@ -2355,34 +2388,47 @@ mod tests {
 
     /// 大規模件数のソート性能を測る簡易ベンチ（既定では `--ignored` 指定時のみ実行）。
     /// `cargo test --release -- --ignored sort_large_directory_benchmark --nocapture` で計測。
+    ///
+    /// 自然順（#1357）の ON / OFF を両方測る。ON では名前の照合キーを 1 件につき 1 つ余分に
+    /// 作るため、列挙直後の整列とモデル構築のコストが増える。切り替えを設定に残す判断
+    /// （As/R も速度とのトレードオフを明示して OFF を用意している）の根拠がこの数字。
     #[test]
     #[ignore = "性能計測用。通常CIでは実行しない"]
     fn sort_large_directory_benchmark() {
         use std::time::Instant;
         const N: usize = 1_000_000;
-        // 決定的な疑似乱数名（Math.random 不使用）。
-        let mut items: Vec<FileItem> = (0..N)
-            .map(|i| {
-                let mixed = (i.wrapping_mul(2_654_435_761)) & 0xFFFFFF;
-                item(
-                    &format!("file_{mixed:06x}_{i}.dat"),
-                    FileType::File,
-                    (i % 1000) as u64,
-                    (i % 500) as u64,
-                )
-            })
-            .collect();
+        for natural in [false, true] {
+            let _guard = name_sort::NaturalSortGuard::set(natural);
+            // 決定的な疑似乱数名（Math.random 不使用）。連番を含むので自然順の対象になる。
+            let mut items: Vec<FileItem> = (0..N)
+                .map(|i| {
+                    let mixed = (i.wrapping_mul(2_654_435_761)) & 0xFFFFFF;
+                    item(
+                        &format!("file_{mixed:06x}_{i}.dat"),
+                        FileType::File,
+                        (i % 1000) as u64,
+                        (i % 500) as u64,
+                    )
+                })
+                .collect();
 
-        let t0 = Instant::now();
-        sort_in_display_order(&mut items);
-        let listing = t0.elapsed();
+            let t0 = Instant::now();
+            sort_in_display_order(&mut items);
+            let listing = t0.elapsed();
 
-        let mut model = FileItemModel::new(items);
-        let t1 = Instant::now();
-        model.set_sort_role(SortRole::Size);
-        let resort = t1.elapsed();
+            let t1 = Instant::now();
+            let mut model = FileItemModel::new(items);
+            let build = t1.elapsed();
 
-        println!("N={N}: sort_in_display_order={listing:?}, set_sort_role(Size)={resort:?}");
+            let t2 = Instant::now();
+            model.set_sort_role(SortRole::Size);
+            let resort = t2.elapsed();
+
+            println!(
+                "N={N} natural={natural}: sort_in_display_order={listing:?}, \
+                 FileItemModel::new={build:?}, set_sort_role(Size)={resort:?}"
+            );
+        }
     }
 
     // ============================================================
