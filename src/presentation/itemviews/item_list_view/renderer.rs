@@ -416,13 +416,17 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         // 列ヘッダーは対象外——ラベルは「どの列か」を読む部品で、暗くしても操作対象がどちらの
         // ペインかは伝わらない。減光しないビュー（アクティブ側・ハイコントラスト）では
         // `alpha == 0` で `fill_translucent` が即座に返る。
+        //
+        // 範囲を**更新矩形（`ps.rcPaint`）で絞る**。ベールは一様な合成なので結果は変わらず、
+        // hover のフェード（#682）のような 1 行だけの部分再描画で毎コマ全面ぶんの DIB を
+        // 確保しに行かなくなる。
         fill_translucent(
             mem_dc,
             RECT {
-                left: 0,
-                top: header_h,
-                right: width,
-                bottom: height,
+                left: ps.rcPaint.left.max(0),
+                top: ps.rcPaint.top.max(header_h),
+                right: ps.rcPaint.right.min(width),
+                bottom: ps.rcPaint.bottom.min(height),
             },
             state.palette.bg,
             state.inactive_dim,
