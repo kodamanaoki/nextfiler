@@ -16,6 +16,7 @@ mod grouping;
 pub use grouping::{GroupKey, GroupSpan};
 
 use crate::application::name_matcher::NameMatcher;
+use crate::application::name_sort;
 use crate::domain::file_system::{FileItem, FileType};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -393,8 +394,18 @@ pub(crate) struct SortKey {
     is_parent: bool,
     /// ディレクトリ（`Directory` / `ParentDir`）か。ファイルより前に置く。
     is_dir: bool,
-    /// 小文字化した表示名。`Name` ロールと、全ロール共通の同値タイブレークに使う。
+    /// 小文字化した表示名。`Name` ロールと全ロール共通の同値タイブレーク、および即時フィルタ
+    /// （#642）の照合に使う。
     name_lower: String,
+    /// 自然順（#1357）が有効なときだけ持つ名前の照合キー。`Some` なら `Name` ロールと
+    /// タイブレークはこのバイト列で比較する。
+    ///
+    /// `None`（自然順 OFF）では `name_lower` をそのまま比較するので、並びもキーの
+    /// メモリ量も #1357 以前と完全に一致する——「大量件数では切って速度を取る」という
+    /// 逃げ道を、実際にコストの掛からない形で残すため。
+    ///
+    /// 1 つのモデル内では全キーが同じ側になる（[`FileItemModel::natural`] で作るため）。
+    name_natural: Option<Box<[u8]>>,
     /// 小文字化した拡張子（無ければ `None`）。`Type` ロールに使う。
     ext_lower: Option<OsString>,
     /// サイズ。`Size` ロールに使う。
@@ -404,15 +415,30 @@ pub(crate) struct SortKey {
 }
 
 impl SortKey {
-    /// `FileItem` からソートキーを 1 回だけ生成する。
-    fn from_item(item: &FileItem) -> Self {
+    /// `FileItem` からソートキーを 1 回だけ生成する。`natural` はそのモデルの自然順設定
+    /// （#1357）。同一モデル内では必ず同じ値を渡すこと。
+    fn from_item(item: &FileItem, natural: bool) -> Self {
+        let name_lower = item.name.to_lowercase();
+        let name_natural = natural.then(|| name_sort::natural_key(&name_lower));
         Self {
             is_parent: item.file_type == FileType::ParentDir,
             is_dir: item.is_dir(),
-            name_lower: item.name.to_lowercase(),
+            name_lower,
+            name_natural,
             ext_lower: item.path.extension().map(|e| e.to_ascii_lowercase()),
             size: item.size,
             mtime: item.last_modified,
+        }
+    }
+
+    /// 名前で比較する。自然順（#1357）が有効なら照合キー、無効なら小文字名そのもの。
+    ///
+    /// 片方だけが照合キーを持つ組み合わせは 1 つのモデル内では起きない（キーはモデルの
+    /// `natural` で一括生成する）。万一混ざったときは小文字名で比べて全順序を保つ。
+    fn name_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (&self.name_natural, &other.name_natural) {
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => self.name_lower.cmp(&other.name_lower),
         }
     }
 }
@@ -432,13 +458,13 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
         return b.is_dir.cmp(&a.is_dir);
     }
     let ord = match sort {
-        SortRole::Name => a.name_lower.cmp(&b.name_lower),
+        SortRole::Name => a.name_cmp(b),
         SortRole::Size => a.size.cmp(&b.size),
         SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
         SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
     }
     // 同値時は名前で安定化。
-    .then_with(|| a.name_lower.cmp(&b.name_lower));
+    .then_with(|| a.name_cmp(b));
     if descending { ord.reverse() } else { ord }
 }
 
@@ -475,16 +501,21 @@ impl SortSnapshot {
 /// `list_directory` は `FindFirstFileW` の列挙順（ディレクトリ・ファイル混在）をそのまま返すため、
 /// ここで正規化する。アーカイブ / クラウドは自前で整列済みだが、ここで再整列しても結果は同値。
 ///
-/// 既定ロール（`Name`）の整列は `(!is_parent, !is_dir, name_lower)` の辞書順と一致するため、
+/// 既定ロール（`Name`）の整列は `(!is_parent, !is_dir, 名前の照合キー)` の辞書順と一致するため、
 /// 比較ごとに `to_lowercase()` を再アロケートせず、アイテムにつき 1 回だけキーを生成する
 /// `sort_by_cached_key` で整列する（#540）。
+///
+/// 自然順（#1357）の有無は [`name_sort::natural_sort_enabled`] から読む。ここと
+/// [`FileItemModel`] が別々にフラグを受け取ると、両者が食い違ったときに差分挿入の二分探索の
+/// 前提（`order` が現在の比較関数で整列済み）が静かに壊れるため、単一のソースから読む。
 pub fn sort_in_display_order(items: &mut [FileItem]) {
+    let natural = name_sort::natural_sort_enabled();
     items.sort_by_cached_key(|item| {
         // 先頭ほど小さいキー: `..` → ディレクトリ → 名前順。`!` で「先頭=false=0」に揃える。
         (
             item.file_type != FileType::ParentDir,
             !item.is_dir(),
-            item.name.to_lowercase(),
+            name_sort::name_sort_key(item.name.to_lowercase(), natural),
         )
     });
 }
@@ -520,6 +551,12 @@ pub struct FileItemModel {
     sort: SortRole,
     /// 現在のソートが降順か（#540 Phase 2: 列ヘッダー再クリックでトグル）。
     descending: bool,
+    /// 名前を自然順（連番を数値として比較）で並べるか（#1357）。
+    ///
+    /// 構築時に [`name_sort::natural_sort_enabled`] から読み、以後は**このモデルの**キー生成を
+    /// 一貫させるために保持する（差分挿入で追加されるキーも同じ側で作る）。設定変更を
+    /// 反映するには [`set_natural_sort`](Self::set_natural_sort) を呼ぶ。
+    natural: bool,
     /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
     /// 即時フィルタ（#642 / #859）。`None` はフィルタ無効。大文字小文字無視で
@@ -571,13 +608,23 @@ impl FileItemModel {
     /// が `true` を返す。検索結果（`search://`）表示で使う。偽は [`new`](Self::new) と同じ通常一覧。
     pub fn with_location(items: Vec<FileItem>, show_location: bool) -> Self {
         let len = items.len();
-        let keys = Arc::new(items.iter().map(SortKey::from_item).collect());
+        // 自然順（#1357）は `sort_in_display_order` と同じソースから読む。両者が食い違うと
+        // 「入力は自然順で整列済みなのにモデルは辞書順で二分探索する」形になり、差分挿入が
+        // 静かにずれる（`insertion_point` の `debug_assert` が拾う）。
+        let natural = name_sort::natural_sort_enabled();
+        let keys = Arc::new(
+            items
+                .iter()
+                .map(|item| SortKey::from_item(item, natural))
+                .collect(),
+        );
         Self {
             items,
             keys,
             order: (0..len).collect(),
             sort: SortRole::default(),
             descending: false,
+            natural,
             expanded: HashSet::new(),
             filter: None,
             view: None,
@@ -750,6 +797,28 @@ impl FileItemModel {
         self.rebuild_view();
     }
 
+    /// 自然順（#1357）の有効/無効を切り替える。変化があったら `true`。
+    ///
+    /// 名前の照合キーを作り直してから現在のソートで `order` を並べ替える。キー生成は全件
+    /// （`to_lowercase` + 照合キー）なので、設定ダイアログでの変更のように**実際に切り替わった
+    /// ときだけ**呼ぶこと。同値なら何もしない。
+    ///
+    /// 呼び出し側（ビュー）は戻り値が `true` のとき、表示順が変わったものとして
+    /// `roles_updater` の再 seed と再描画を行う必要がある。
+    pub fn set_natural_sort(&mut self, natural: bool) -> bool {
+        if self.natural == natural {
+            return false;
+        }
+        self.natural = natural;
+        let items = &self.items;
+        let keys = Arc::make_mut(&mut self.keys);
+        for (arena_id, key) in keys.iter_mut().enumerate() {
+            *key = SortKey::from_item(&items[arena_id], natural);
+        }
+        self.rebuild_order();
+        true
+    }
+
     /// 背景ソート（#540 Phase 2b 経路B）用に現在のキーと表示順を O(1) で切り出す。
     /// `keys` は `Arc` 共有のためクローンは参照カウント増のみ、`order` のみ複製する。
     pub fn sort_snapshot(&self) -> SortSnapshot {
@@ -837,7 +906,7 @@ impl FileItemModel {
         }
         for item in items {
             let arena_id = self.items.len();
-            let key = SortKey::from_item(&item);
+            let key = SortKey::from_item(&item, self.natural);
             // フィルタ有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
             // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
             if let Some(view) = &mut self.view
@@ -855,7 +924,7 @@ impl FileItemModel {
     /// 1 件をソート順を保って挿入する。挿入後の表示インデックスを返す（#538）。
     pub fn insert_item(&mut self, item: FileItem) -> usize {
         let arena_id = self.items.len();
-        Arc::make_mut(&mut self.keys).push(SortKey::from_item(&item));
+        Arc::make_mut(&mut self.keys).push(SortKey::from_item(&item, self.natural));
         self.items.push(item);
         let pos = self.insertion_point(arena_id);
         self.order.insert(pos, arena_id);
@@ -883,7 +952,7 @@ impl FileItemModel {
     ) -> Option<(usize, usize)> {
         let old_pos = self.position_by_name(lookup_name)?;
         let arena_id = self.order[old_pos];
-        Arc::make_mut(&mut self.keys)[arena_id] = SortKey::from_item(&new_item);
+        Arc::make_mut(&mut self.keys)[arena_id] = SortKey::from_item(&new_item, self.natural);
         self.items[arena_id] = new_item;
         self.order.remove(old_pos);
         let new_pos = self.insertion_point(arena_id);
