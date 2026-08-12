@@ -24,6 +24,13 @@ use crate::presentation::windows::window_state::{
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
+/// FS 操作の**対象**（FS 境界形のパスと表示名）と、その対象を持つ**FS** の組（#1545）。
+/// 二つは必ず一組で決める——片方だけを差し替えると本 Issue の不整合が戻る。
+type SelectionTarget = (
+    Vec<(PathBuf, String)>,
+    std::sync::Arc<dyn crate::domain::FileSystem>,
+);
+
 /// インラインリネーム（#899）の開始判断。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InlineRenameStart {
@@ -231,6 +238,11 @@ impl FileOperationController {
     /// 選択中アイテムの (path, 表示名) ペアを返す。表示名はパス由来ではなく実名
     /// (`FileItem.name` / ツリーノードのテキスト) を保持するため、`gdrive://{id}` のように
     /// パスと表示名が一致しない FS でも確認ダイアログ等に実名を表示できる。
+    ///
+    /// **ツリー側のパスは表示・ログ用のロッシー形**（接続型では正規 URL）。FS 操作の対象に
+    /// するなら [`Self::selection_operation_target`] を使うこと（#1545）。ここを境界形へ
+    /// 変えてはいけない——[`Self::selected_path_entries`]（#863）が `VirtualPath::from_string`
+    /// でこの形から復元している。
     pub(super) fn get_selected_items(state: &WindowState) -> Vec<(PathBuf, String)> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
@@ -243,6 +255,74 @@ impl FileOperationController {
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
             .get_selected_items(),
+        }
+    }
+
+    /// FS 操作の**対象**と、その対象を持つ**FS** を一組で返す（#1545）。
+    ///
+    /// 対象を決めた側が FS も決める。以前は対象だけが `last_focused_pane` で切り替わり、FS は
+    /// 無条件でアクティブペインのカレントだったため、ツリーがアクティブペインと別の場所を
+    /// 指していると「ローカルのパスをクラウド FS へ」「クラウドの生 ID をローカル FS へ」と
+    /// いう組み合わせで投入されていた。後者はローカルでは**相対パス**になり、削除は
+    /// `SHCreateItemFromParsingName` の失敗が握り潰されて無音で何も起きず、転送は
+    /// `create_dir_all` がプロセスのカレント配下に実ディレクトリを作る。
+    ///
+    /// 返すパスは**FS 境界形**。ツリーのノードから FS を引き当てても、渡すパスが
+    /// `to_path_buf()`（接続型では正規 URL）のままでは #870 の取り違えに化けるため、
+    /// FS とパス形は必ず一緒に決める。
+    ///
+    /// FS の解決に失敗した（スキームに対応する provider が無い／アーカイブを開けない等）
+    /// ときは `None`。`Navigator::resolve_fs` が `&mut` を要するので `&mut WindowState` を取る。
+    fn selection_operation_target(state: &mut WindowState) -> Option<SelectionTarget> {
+        let items = Self::selection_operation_items(state);
+        let fs = match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => {
+                let vpath = TreeController::get_tree_selected_vpath(state)?;
+                Self::resolve_tree_node_fs(state, &vpath)?
+            }
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index()]
+                .get_current_fs(),
+        };
+        Some((items, fs))
+    }
+
+    /// FS 操作の**対象**だけを返す（FS 境界形のパスと表示名）。
+    ///
+    /// [`Self::get_selected_items`] との違いはツリー側のパス形だけで、こちらは FS へ渡せる形
+    /// （#1545 / #963）。FS は必ず [`Self::selection_operation_target`] か
+    /// [`Self::transfer_source_fs`] と対で決めること——単独で使うと本 Issue の不整合が戻る。
+    fn selection_operation_items(state: &WindowState) -> Vec<(PathBuf, String)> {
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => TreeController::get_tree_selected_boundary_item(state)
+                .into_iter()
+                .collect(),
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index()]
+                .get_selected_items(),
+        }
+    }
+
+    /// ツリーノードの `VirtualPath` から、そのノードを持つ FS を解決する（#1545）。
+    ///
+    /// [`Self::commit_inline_rename_tree`]（#1050）が持っていた解決をヘルパーへ出したもの。
+    /// ルーターはパスのスキームで FS を選ぶので、アクティブペインがどこを開いていても結果は
+    /// 変わらない（アーカイブだけは開いている実体の再利用判定に現在地を使う）。
+    fn resolve_tree_node_fs(
+        state: &mut WindowState,
+        vpath: &VirtualPath,
+    ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        match state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(vpath)
+        {
+            Ok(fs) => Some(fs),
+            Err(e) => {
+                log::error!("Failed to resolve filesystem for tree node: {}", e);
+                None
+            }
         }
     }
 
@@ -534,55 +614,36 @@ impl FileOperationController {
         }
     }
 
-    pub fn handle_delete_path(state: &mut WindowState, path: PathBuf, window: HWND) {
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        Self::handle_delete_paths_direct(state, vec![(path, name)], window, false);
-    }
-
     pub fn handle_delete_paths(state: &mut WindowState, window: HWND) {
-        let items = Self::get_selected_items(state);
-        Self::handle_delete_paths_direct(state, items, window, false);
+        Self::handle_delete_selection(state, window, false);
     }
 
     /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。恒久削除を保証できない
     /// FS（`supports_permanent_delete` が false）では通常削除として扱う。
     pub fn handle_delete_paths_permanently(state: &mut WindowState, window: HWND) {
-        let items = Self::get_selected_items(state);
-        Self::handle_delete_paths_direct(state, items, window, true);
+        Self::handle_delete_selection(state, window, true);
     }
 
-    /// アクティブペインの**選択**を対象に削除する。
+    /// いまフォーカスのある側の**選択**を対象に削除する。
     ///
-    /// 対象は [`Self::get_selected_items`] 由来なので、ツリーにフォーカスがあるときの対象は
-    /// ツリーのノードで、ここで渡す `active_fs` はその対象の FS とは限らない（#1545）。
-    /// 読み取り専用ガードを効かせてよいかを [`Self::selection_target_fs_is_certain`] で判断し、
-    /// 明示 FS の経路（[`Self::handle_delete_paths_with_fs`]）とは扱いを分ける。
-    pub fn handle_delete_paths_direct(
-        state: &mut WindowState,
-        items: Vec<(PathBuf, String)>,
-        window: HWND,
-        permanent: bool,
-    ) {
-        let active_fs =
-            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
-        let fs_is_target = Self::selection_target_fs_is_certain(state);
-        Self::delete_paths_inner(state, items, active_fs, window, permanent, fs_is_target);
+    /// 対象と FS は [`Self::selection_operation_target`] が**一組で**返す（#1545）。以前は対象
+    /// だけがフォーカスで切り替わり、FS はアクティブペインのカレント固定だったため、ツリーの
+    /// ノードを別 FS へ投げていた。対象 FS が常に確定するので、読み取り専用ガード（#1328）も
+    /// フォーカスに関係なく適用できる。
+    fn handle_delete_selection(state: &mut WindowState, window: HWND, permanent: bool) {
+        let Some((items, active_fs)) = Self::selection_operation_target(state) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        Self::delete_paths_inner(state, items, active_fs, window, permanent);
     }
 
     /// 削除する FS を**明示して**削除する。
     ///
-    /// [`handle_delete_paths_direct`](Self::handle_delete_paths_direct) はアクティブペインの
-    /// 現在 FS を使うが、対象を集めてから削除するまでに時間が空く経路（重複ファイル検索 #879 の
+    /// [`handle_delete_selection`](Self::handle_delete_selection) は「いまの選択」から対象と FS を
+    /// 導くが、対象を集めてから削除するまでに時間が空く経路（重複ファイル検索 #879 の
     /// 走査 → 結果ダイアログ）では、その間にペインが別の場所（別 FS）へ移りうる。集めたときの
     /// FS で消さなければ、別の FS に対して同じパスを消しにいくことになる。
-    ///
-    /// `active_fs` は呼び出し側が対象そのものの FS として渡すので、読み取り専用ガード（#1328）は
-    /// **フォーカスに関係なく必ず適用する**。ここを選択由来の入口と同じ扱いにすると、走査中に
-    /// ユーザーがツリーへフォーカスを移しただけで判定が抜け、読み取り専用 FS の重複結果で
-    /// 「確認ダイアログのあとにジョブが失敗する」#1328 の症状が戻る（PR #1543 レビュー指摘）。
     pub fn handle_delete_paths_with_fs(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
@@ -590,18 +651,16 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
-        Self::delete_paths_inner(state, items, active_fs, window, permanent, true);
+        Self::delete_paths_inner(state, items, active_fs, window, permanent);
     }
 
-    /// 削除の実体。`fs_is_target` は `active_fs` が**対象そのものの FS だと言い切れるか**で、
-    /// 読み取り専用ガード（#1328）を適用するかどうかを決める。判断は呼び出し口が持つ。
+    /// 削除の実体。`active_fs` は**対象そのものの FS**（呼び出し口が対象と一組で決める）。
     fn delete_paths_inner(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         permanent: bool,
-        fs_is_target: bool,
     ) {
         // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
         // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
@@ -617,9 +676,8 @@ impl FileOperationController {
         }
 
         // 読み取り専用の場所（アーカイブ等）では消せない（#1328）。**確認ダイアログより前**に
-        // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。`active_fs` が
-        // 対象の FS だと言い切れるときだけ判定する（判断は呼び出し口。上の doc を参照）。
-        if fs_is_target && !Self::writable_or_warn(state, &active_fs) {
+        // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。
+        if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -810,30 +868,22 @@ impl FileOperationController {
         // FS は **ノードのパス**から解決する。ツリーはアクティブペインと別の場所を指しうるため
         //（ローカルを開いたままクラウドのノードを改名する等）、ペインの FS では別 FS へ投げる。
         let active_idx = state.ui.pane_manager.active_pane_index();
-        let fs = match state.ui.pane_manager.panes[active_idx]
-            .active_tab_mut()
-            .navigator
-            .resolve_fs(&vpath)
-        {
-            Ok(fs) => fs,
-            Err(e) => {
-                log::error!("Failed to resolve filesystem for tree rename: {}", e);
-                return;
-            }
+        let Some(fs) = Self::resolve_tree_node_fs(state, &vpath) else {
+            return;
         };
-        // 読み取り専用のノード（アーカイブ内のフォルダー等）は改名できない（#1328）。ここは
-        // **対象ノードの FS が確定している唯一の経路**なので、アクティブペインを見る
-        // [`Self::active_selection_writable_or_warn`] ではなく素の判定を使う。
+        // 読み取り専用のノード（アーカイブ内のフォルダー等）は改名できない（#1328）。
         if !Self::writable_or_warn(state, &fs) {
             return;
         }
         // カーソル追従（#1049）の対象はアクティブペイン。ツリーで改名したフォルダーが一覧にも
         // 見えている場合はその行へ、見えていなければ一覧の元のカーソル位置が保たれる。
+        // FS へ渡すのは境界形（#963）。`to_path_buf()` は接続型で正規 URL を返すため、そのまま
+        // 渡すと `sftp://user@host/upload/x` をサーバーパスとして送ることになる（#870 と同じ形）。
         Self::submit_single_rename(
             state,
             window,
             active_idx,
-            vpath.to_path_buf(),
+            vpath.fs_boundary_path(),
             current_name,
             new_name,
             fs,
@@ -851,12 +901,18 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let items = Self::get_selected_items(state);
+        // 対象と FS は一組で決める（#1545）。ツリーにフォーカスがあるときの対象はツリーの
+        // ノードなので、FS もそのノードから引く——アクティブペインのカレント FS で改名すると
+        // 別 FS へ投げることになる。
+        let Some((items, fs)) = Self::selection_operation_target(state) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
         // 複数選択は一括リネームダイアログへ分岐する（#935）。単一選択はダイアログでの
         // 単一リネーム。`F2` のインラインリネーム（#899）は `handle_inline_rename` が入口で、
         // その場編集できないときだけここへ落ちてくる。
         if items.len() > 1 {
-            Self::open_batch_rename(state, items, window);
+            Self::open_batch_rename(state, items, fs, window);
             return;
         }
         if items.len() != 1 {
@@ -865,12 +921,11 @@ impl FileOperationController {
         }
         let (path, current_name) = items.into_iter().next().unwrap();
 
-        let ctx = OperationContext::from_state(state);
-        // 読み取り専用の場所では改名できない（#1328）。**ダイアログより前**に弾く。ツリー
-        // フォーカス時は対象がアクティブペインの外にありうるので判定しない。
-        if !Self::active_selection_writable_or_warn(state, &ctx.active_fs) {
+        // 読み取り専用の場所では改名できない（#1328）。**ダイアログより前**に弾く。
+        if !Self::writable_or_warn(state, &fs) {
             return;
         }
+        let ctx = OperationContext::from_state(state);
 
         if let Some(new_name) = ctx
             .dialog_service
@@ -887,7 +942,6 @@ impl FileOperationController {
                 None
             })
         {
-            let fs = ctx.active_fs.clone();
             let active_idx = state.ui.pane_manager.active_pane_index();
             Self::submit_single_rename(state, window, active_idx, path, current_name, new_name, fs);
         }
@@ -946,8 +1000,12 @@ impl FileOperationController {
     /// メニュー・コマンドパレット（`IDM_BATCH_RENAME`）から選択が 1 件でも一括ダイアログを
     /// 開くための明示経路。
     pub fn handle_batch_rename(state: &mut WindowState, window: HWND) {
-        let items = Self::get_selected_items(state);
-        Self::open_batch_rename(state, items, window);
+        // 対象と FS は一組で決める（#1545）。ツリーフォーカス時の対象はツリーのノード。
+        let Some((items, fs)) = Self::selection_operation_target(state) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+        Self::open_batch_rename(state, items, fs, window);
     }
 
     /// 一括リネームダイアログを開き、実行が選ばれたらジョブを投入して Undo 履歴へ登録する。
@@ -956,7 +1014,14 @@ impl FileOperationController {
     /// 含む。Undo は **1 バッチ = 1 操作**として、実行対象の逆操作リスト（#934 の
     /// [`BatchRenameUndo`]）を `ForwardBatchRename` 文脈で登録し、完了時に実際に改名できた
     /// 分だけを `undo_stack` へ積む。
-    fn open_batch_rename(state: &mut WindowState, items: Vec<(PathBuf, String)>, window: HWND) {
+    ///
+    /// `active_fs` は**対象そのものの FS**。呼び出し側が対象と一組で決めて渡す（#1545）。
+    fn open_batch_rename(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, String)>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+    ) {
         // 親ディレクトリ（`..`）を対象から外す。`..` の `FileItem` は **path が親ディレクトリ
         // 自身**（`local_filesystem/query.rs` の合成）なので、これを通すとカレントの親フォルダー
         // を改名できてしまう。選択経由の対象は [`Pane::get_selected_file_items`] が中央で落とす
@@ -968,13 +1033,11 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let ctx = OperationContext::from_state(state);
-        let active_fs = ctx.active_fs.clone();
-        // 読み取り専用の場所では改名できない（#1328）。ダイアログを開く前に弾く。ツリー
-        // フォーカス時は判定しない（[`Self::active_selection_writable_or_warn`]）。
-        if !Self::active_selection_writable_or_warn(state, &active_fs) {
+        // 読み取り専用の場所では改名できない（#1328）。ダイアログを開く前に弾く。
+        if !Self::writable_or_warn(state, &active_fs) {
             return;
         }
+        let ctx = OperationContext::from_state(state);
 
         let Some(plan) =
             ctx.dialog_service
@@ -1030,17 +1093,25 @@ impl FileOperationController {
         );
     }
 
-    /// アクティブペインを転送ソース FS として解決する（#657 レビュー）。
+    /// 転送ソース FS を解決する（#657 レビュー）。
     ///
-    /// `pinned://` 一覧の項目は実フォルダーへのピンで、ペインの現在 FS
+    /// ツリーにフォーカスがあるときのソースはツリーのノードなので、FS も**ノードのパス**から
+    /// 引く（#1545）。アクティブペインの現在 FS を返すと、ペインとツリーが別の場所を指して
+    /// いる組み合わせで別 FS へ転送を投げることになる。
+    ///
+    /// 一覧側は従来どおり。`pinned://` 一覧の項目は実フォルダーへのピンで、ペインの現在 FS
     /// （読み取り専用の `pinned://` セクション疑似 FS）をソースにすると `get_item` /
     /// 再帰列挙が必ず失敗する。ローカルピン（全項目が絶対パス）はローカル FS へ
     /// 付け替えて転送を機能させ、クラウドピンを含む場合は `None`（合成一覧から
     /// 直接は転送できない）。通常のペインは現在 FS をそのまま返す。
     fn transfer_source_fs(
-        state: &WindowState,
+        state: &mut WindowState,
         paths: &[PathBuf],
     ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+            let vpath = TreeController::get_tree_selected_vpath(state)?;
+            return Self::resolve_tree_node_fs(state, &vpath);
+        }
         let active_index = state.ui.pane_manager.active_pane_index();
         let current = state.ui.pane_manager.panes[active_index].get_current_path();
         if crate::presentation::utils::is_pinned_root(current) {
@@ -1087,7 +1158,8 @@ impl FileOperationController {
 
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
         // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
-        let items = Self::get_selected_items(state);
+        // FS へ渡す対象なので境界形で取る（#1545）。
+        let items = Self::selection_operation_items(state);
         if items.is_empty() {
             LayoutController::restore_focus(state);
             return;
@@ -1112,19 +1184,26 @@ impl FileOperationController {
         }
         // pinned:// 一覧のローカルピンはローカル FS へ付け替え、クラウドピンは事前拒否（#657）。
         let Some(active_fs) = Self::transfer_source_fs(state, &paths) else {
+            // `None` になる理由は 2 つあり、案内を取り違えると嘘になる。ツリーフォーカス時は
+            // 対象ノードの FS を引けなかったとき（サインアウト・接続断など。#1545）、一覧なら
+            // `pinned://` のクラウドピン（#657）。
+            let message = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+                crate::fl!("error-source-fs-unavailable")
+            } else {
+                crate::fl!("error-pinned-cloud-not-transferable")
+            };
             state.services.dialog_service.show_error_message(
                 Some(window),
                 &crate::fl!("error-title-default"),
-                &crate::fl!("error-pinned-cloud-not-transferable"),
+                &message,
             );
             LayoutController::restore_focus(state);
             return;
         };
         // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
         // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
-        // 宛先側の可否は転送経路（`evaluate_drop` の `DestReadOnly`）が持つ。ツリーフォーカス時に
-        // 判定しないのは削除・改名と同じ理由。
-        if is_move && !Self::active_selection_writable_or_warn(state, &active_fs) {
+        // 宛先側の可否は転送経路（`evaluate_drop` の `DestReadOnly`）が持つ。
+        if is_move && !Self::writable_or_warn(state, &active_fs) {
             return;
         }
 
@@ -1250,7 +1329,7 @@ impl FileOperationController {
         let frozen = state.ui.frozen_drag_source.take();
         let items = match &frozen {
             Some(f) => f.items.clone(),
-            None => Self::get_selected_items(state),
+            None => Self::selection_operation_items(state),
         };
         if items.is_empty() {
             return;
@@ -1563,7 +1642,7 @@ impl FileOperationController {
         if state.ui.frozen_drag_source.is_some() {
             return;
         }
-        let items = Self::get_selected_items(state);
+        let items = Self::selection_operation_items(state);
         if items.is_empty() {
             return;
         }
@@ -1599,7 +1678,7 @@ impl FileOperationController {
         let frozen = state.ui.frozen_drag_source.clone();
         let items = match &frozen {
             Some(f) => f.items.clone(),
-            None => Self::get_selected_items(state),
+            None => Self::selection_operation_items(state),
         };
         if items.is_empty() {
             return None;
@@ -3035,38 +3114,6 @@ impl FileOperationController {
         false
     }
 
-    /// 選択由来の操作で、アクティブペインのカレント FS が**対象そのものの FS だと言い切れるか**
-    /// （#1328）。
-    ///
-    /// 削除・改名・移動の対象は [`Self::get_selected_items`] が返すもので、これは
-    /// **フォーカスがどちらにあるか**で切り替わる。コンテンツペインなら対象は今の一覧の項目
-    /// なのでカレントの FS と一致する。ツリーにあるときの対象はツリーのノードで、アクティブ
-    /// ペインとは別の場所を指しうる（アーカイブを開いたままツリー上のローカルフォルダーを消す等）
-    /// ため一致しない。対象 FS の解決そのものは #1545 で直す。
-    fn selection_target_fs_is_certain(state: &WindowState) -> bool {
-        state.ui.layout_state.last_focused_pane == FocusedPane::ListView
-    }
-
-    /// 対象が**アクティブペインの選択**から来る操作用の [`Self::writable_or_warn`]（#1328）。
-    ///
-    /// 対象 FS が確定しないとき（＝ツリーフォーカス）は**判定しない**。
-    /// `CommandContext::target_writable` がツリーフォーカス時に真のまま通すのと同じ規則で、
-    /// グレーアウトと実行時ガードの両層を一致させる。
-    ///
-    /// ツリー対象の改名（`F2`）だけは対象ノードの FS が確定するので、その合流点
-    /// （[`Self::commit_inline_rename_tree`]）で素の [`Self::writable_or_warn`] を使う。
-    /// 対象 FS を明示して呼ぶ経路（[`Self::handle_delete_paths_with_fs`]）も同様に素の判定を
-    /// 使うこと——そちらでフォーカスを見ると、判定が抜けて #1328 の症状が戻る。
-    fn active_selection_writable_or_warn(
-        state: &mut WindowState,
-        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
-    ) -> bool {
-        if !Self::selection_target_fs_is_certain(state) {
-            return true;
-        }
-        Self::writable_or_warn(state, fs)
-    }
-
     /// 警告トーストを出してフォーカスを一覧へ戻す（書き込み系ガード・分割・結合の早期 return 用）。
     fn warn_and_restore(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -4011,6 +4058,18 @@ mod tests {
             for from_tree in [true, false] {
                 let (mut state, dialog_service) =
                     create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+                // ツリーにクラウドのノードが見えている＝その FS は解決できている、という状態を
+                // 作る。#1545 で転送元 FS を**ノードのパス**から引くようになったため、スロットが
+                // 空のままだと解決に失敗して、ルート判定より手前で弾かれてしまう。
+                let cloud: std::sync::Arc<dyn crate::domain::FileSystem> =
+                    Arc::new(MockFileSystem::new(vec![]));
+                state.services.cloud_fs.set_dropbox(Some(cloud.clone()));
+                state
+                    .services
+                    .cloud_fs
+                    .set_google_drive(Some(cloud.clone()));
+                state.services.cloud_fs.set_box_storage(Some(cloud.clone()));
+                state.services.cloud_fs.set_sharepoint(Some(cloud.clone()));
                 if from_tree {
                     state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
                     let tv = MockTreeView::new(vec![FileItem::new(
@@ -4065,6 +4124,157 @@ mod tests {
                     *rejected,
                     "{entry}: {why}（拒否したなら転送先を尋ねない）"
                 );
+            }
+        }
+    }
+
+    /// ツリーにフォーカスがあるとき、FS 操作へ渡す対象パスは **FS 境界形**（#1545 / #963）。
+    ///
+    /// ツリーの `to_path_buf()` は接続型（SFTP / FTP / WebDAV / S3）で**正規 URL**、アーカイブでは
+    /// `書庫.zip\内部パス` を返す。これをそのまま FS へ渡すと #870 の事故そのもので、接続型では
+    /// `debug_assert_server_path` が鳴る。**FS の解決だけ直してパス形を直さないと、正しくなった
+    /// 接続型 FS へ URL を送ることになり症状が悪化する**ため、両者は必ず一緒に確かめる。
+    ///
+    /// 同時に、表示・ログ用の [`TreeController::get_tree_selected_path_with_name`] は従来の形の
+    /// ままであることも押さえる。クリップボードのパステキスト（#863）が
+    /// `VirtualPath::from_string` でこの形から復元しており、境界形へ変えると壊れる。
+    #[test]
+    fn tree_operation_target_uses_fs_boundary_path() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockTreeView;
+
+        // (ノードの VirtualPath, FS へ渡す形, 表示・ログ用の形, 説明)
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "sftp://user@host:22/upload/sub",
+                "/upload/sub",
+                "sftp://user@host:22/upload/sub",
+                "SFTP はサーバー絶対パス（正規 URL を渡すと #870 の MKCOL 事故になる）",
+            ),
+            (
+                "webdav://user@host:8080/dav/docs",
+                "/dav/docs",
+                "webdav://user@host:8080/dav/docs",
+                "WebDAV も同じ（#963 の assert が鳴る形）",
+            ),
+            (
+                "archive:///C:/a.zip!/inner/leaf",
+                "inner\\leaf",
+                "C:\\a.zip\\inner\\leaf",
+                "アーカイブは内部パス。`to_path_buf()` は実在しないローカル絶対パスに化ける",
+            ),
+            (
+                "gdrive://root/abc123",
+                "abc123",
+                "abc123",
+                "ID ベースは末尾 ID（境界形と表示形が一致する側＝非回帰の確認）",
+            ),
+            (
+                "C:\\dir\\sub",
+                "C:\\dir\\sub",
+                "C:\\dir\\sub",
+                "ローカルは両者とも同じ（従来経路の非回帰）",
+            ),
+        ];
+
+        for (path, boundary, lossy, why) in cases {
+            let mut state = create_test_state();
+            state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+            let tv = MockTreeView::new(vec![FileItem::new(
+                "node".to_string(),
+                PathBuf::from(*path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )]);
+            TreeViewOperation::select_node(&tv, 0);
+            state.ui.tree_view_state.view = Some(Box::new(tv));
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(0, VirtualPath::from_string(path));
+
+            let items = FileOperationController::selection_operation_items(&state);
+            assert_eq!(
+                items.first().map(|(p, _)| p.to_string_lossy().to_string()),
+                Some((*boundary).to_string()),
+                "{why}（FS 操作の対象）"
+            );
+            assert_eq!(
+                TreeController::get_tree_selected_path_with_name(&state)
+                    .map(|(p, _)| p.to_string_lossy().to_string()),
+                Some((*lossy).to_string()),
+                "{why}（表示・ログ用は従来のまま＝#863 の非回帰）"
+            );
+        }
+    }
+
+    /// ツリーにフォーカスがあるとき、FS は**ノードのパス**から解決する（#1545）。
+    ///
+    /// 以前は対象だけが `last_focused_pane` で切り替わり、FS は無条件でアクティブペインの
+    /// カレントだった。アクティブペインがアーカイブを開いたままツリーでローカルフォルダーを
+    /// 消す、のような組み合わせでパスと FS が食い違ったまま投入される。
+    ///
+    /// ここで確かめるのは「ペインのカレント FS ではなく対象由来の FS が返る」こと。ペインの
+    /// カレント FS だけを別インスタンスへ差し替えると、ツリーノード（ローカル）の解決結果は
+    /// ルーターのローカル provider が持つ元の FS のままで、両者はポインタで区別できる。
+    /// 一覧フォーカスは従来どおりペインのカレント FS。
+    #[test]
+    fn tree_focus_resolves_fs_from_the_node_not_the_active_pane() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::{MockFileSystem, MockTreeView};
+        use std::sync::Arc;
+
+        let tree_node = "C:\\dir\\sub";
+
+        for focus in [FocusedPane::TreeView, FocusedPane::ListView] {
+            let mut state = create_test_state();
+            state.ui.layout_state.last_focused_pane = focus;
+
+            // ペインだけが別の場所（別 FS）を開いている状況。ツリーはローカルを指したまま。
+            let pane_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_fs_for_test(pane_fs.clone());
+
+            let tv = MockTreeView::new(vec![FileItem::new(
+                "sub".to_string(),
+                PathBuf::from(tree_node),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )]);
+            TreeViewOperation::select_node(&tv, 0);
+            state.ui.tree_view_state.view = Some(Box::new(tv));
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(0, VirtualPath::from_string(tree_node));
+
+            let (_, fs) = FileOperationController::selection_operation_target(&mut state)
+                .expect("対象と FS が解決できること");
+
+            match focus {
+                FocusedPane::TreeView => assert!(
+                    !Arc::ptr_eq(&fs, &pane_fs),
+                    "ツリーフォーカス時の FS はノード由来。ペインのカレントを使うと、\
+                     ツリーのパスを別 FS へ投げることになる（#1545）"
+                ),
+                FocusedPane::ListView => assert!(
+                    Arc::ptr_eq(&fs, &pane_fs),
+                    "一覧フォーカス時は従来どおりペインのカレント FS"
+                ),
             }
         }
     }

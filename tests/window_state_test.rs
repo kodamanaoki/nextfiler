@@ -150,9 +150,10 @@ fn test_handle_delete_paths_triggers_service() {
     // Confirm dialog should be accepted
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_direct(
+    FileOperationController::handle_delete_paths_with_fs(
         &mut state,
         items.clone(),
+        fs.clone(),
         HWND(std::ptr::null_mut()),
         false,
     );
@@ -182,9 +183,10 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
 
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_direct(
+    FileOperationController::handle_delete_paths_with_fs(
         &mut state,
         items.clone(),
+        fs.clone(),
         HWND(std::ptr::null_mut()),
         true,
     );
@@ -227,9 +229,10 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
 
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_direct(
+    FileOperationController::handle_delete_paths_with_fs(
         &mut state,
         items,
+        fs.clone(),
         HWND(std::ptr::null_mut()),
         true,
     );
@@ -271,9 +274,10 @@ fn test_delete_skips_parent_dir_entry() {
 
     dialog_service.push_delete_confirm_result(true);
 
-    FileOperationController::handle_delete_paths_direct(
+    FileOperationController::handle_delete_paths_with_fs(
         &mut state,
         items,
+        fs.clone(),
         HWND(std::ptr::null_mut()),
         true,
     );
@@ -290,7 +294,7 @@ fn test_delete_skips_parent_dir_entry() {
     assert_eq!(state.ui.processing_tasks_count, 0);
 
     // ジョブ投入（`request_*` → `JobManager::submit`）は同期呼び出しなので、
-    // `handle_delete_paths_direct` から戻った時点でジョブが無ければ、以後 FS が触られることはない。
+    // 削除の入口から戻った時点でジョブが無ければ、以後 FS が触られることはない。
     // 待ち合わせは不要（＝この検証に待ち時間は要らない）。
     assert!(fs.get_calls().is_empty(), "`..` を FS へ渡してはいけない");
 }
@@ -298,7 +302,7 @@ fn test_delete_skips_parent_dir_entry() {
 /// 恒久削除は復元できないため `ForwardDelete` 文脈を登録しない（＝Undo 対象外。#862）。
 #[test]
 fn test_permanent_delete_registers_no_undo_context() {
-    let (mut state, _fs, dialog_service) = setup_window_state();
+    let (mut state, fs, dialog_service) = setup_window_state();
     let items = vec![(
         PathBuf::from("C:\\test\\file1.txt"),
         "file1.txt".to_string(),
@@ -308,18 +312,20 @@ fn test_permanent_delete_registers_no_undo_context() {
     dialog_service.push_delete_confirm_result(true);
 
     // まず通常削除では Undo 文脈が積まれることを確かめ、対比の基準とする。
-    FileOperationController::handle_delete_paths_direct(
+    FileOperationController::handle_delete_paths_with_fs(
         &mut state,
         items.clone(),
+        fs.clone(),
         HWND(std::ptr::null_mut()),
         false,
     );
     assert_eq!(state.ui.undo.pending.len(), 1);
     state.ui.undo.pending.clear();
 
-    FileOperationController::handle_delete_paths_direct(
+    FileOperationController::handle_delete_paths_with_fs(
         &mut state,
         items,
+        fs.clone(),
         HWND(std::ptr::null_mut()),
         true,
     );

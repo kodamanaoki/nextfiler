@@ -2316,6 +2316,11 @@ impl TreeController {
     /// 選択中ツリーノードの (path, 表示名) を返す。表示名はノードに表示中のテキスト
     /// (`node_text`) を使うため、`gdrive://{id}` のようにパスと表示名が一致しない
     /// FS でも実名を保持できる。
+    ///
+    /// パスは `to_path_buf()`（接続型では正規 URL）＝**表示・ログ用のロッシー形**。
+    /// クリップボードのパステキスト（#863）のように `VirtualPath::from_string` で
+    /// 復元する経路がこの形に依存している。**FS へ渡すときは
+    /// [`Self::get_tree_selected_boundary_item`] を使うこと**（#1545）。
     pub fn get_tree_selected_path_with_name(state: &WindowState) -> Option<(PathBuf, String)> {
         let tv = state.ui.tree_view_state.view.as_ref()?;
         let node = tv.selected_node()?;
@@ -2325,6 +2330,29 @@ impl TreeController {
             .item_map
             .get(&node)
             .map(|vp| vp.to_path_buf())?;
+        Some((path, tv.node_text(node).unwrap_or_default()))
+    }
+
+    /// 選択中ツリーノードの (**FS 境界形**パス, 表示名) を返す（#1545）。**FS 操作へ渡すのは
+    /// こちら**で、[`Self::get_tree_selected_path_with_name`] ではない。
+    ///
+    /// `to_path_buf()` は表示・ログ用のロッシー変換で、接続型（SFTP / FTP / WebDAV / S3）では
+    /// **正規 URL**、アーカイブでは `書庫.zip\内部パス` を返す。そのまま FS へ渡すと #870 と
+    /// 同じ取り違えになり、接続型では `debug_assert_server_path`（#963）が鳴る。FS へ渡してよい
+    /// 形は [`VirtualPath::fs_boundary_path`] だけ。一覧側の対象（`FileItem::path`）は FS が
+    /// 列挙時に返した値なので初めから境界形で、**ツリーだけがこの規約から外れていた**。
+    ///
+    /// 表示名がノードのテキスト（`gdrive://{id}` のようにパスと一致しない FS でも実名を保つ）
+    /// である点は [`Self::get_tree_selected_path_with_name`] と同じ。
+    pub fn get_tree_selected_boundary_item(state: &WindowState) -> Option<(PathBuf, String)> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        let node = tv.selected_node()?;
+        let path = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&node)
+            .map(|vp| vp.fs_boundary_path())?;
         Some((path, tv.node_text(node).unwrap_or_default()))
     }
 
