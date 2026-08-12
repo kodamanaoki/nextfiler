@@ -90,6 +90,16 @@ fn measure() -> Measured {
         measured.non_test_files.insert(rel.clone());
 
         let kinds = classify_lines(&text);
+        // 振り分けから漏れた行の参照は、どの集合にも入らないまま素通りする。件数が合うことを
+        // ファイルごとに確かめて、この漏れを構造的に起こせなくする（PR#1549 の指摘が
+        // まさにこの形だった: `;` 終端の項目行が捨てられて `use` の参照が消えていた）。
+        assert_eq!(
+            kinds.production.len() + kinds.comment.len() + kinds.test_region.len(),
+            text.lines().count(),
+            "`{rel}` の行の振り分けに漏れがある。classify_lines がすべての行を \
+             production / comment / test_region のいずれかへ入れているか確認する"
+        );
+
         let hit = |lines: &[&str]| lines.iter().any(|l| l.contains(NEEDLE));
         if hit(&kinds.production) {
             measured.real.insert(rel);
@@ -130,8 +140,8 @@ fn relative_to(base: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// ファイルの各行を 3 つに振り分けた結果。`#[cfg(test)]` 等の属性行だけはどこにも入らない
-/// （`crate::infrastructure` を含みえないため）。
+/// ファイルの各行を 3 つに振り分けた結果。**どの行も必ずいずれか 1 つに入る**
+/// （振り分けから漏れた行の参照は、どのテストにも掛からず素通りするため）。
 #[derive(Default)]
 struct LineKinds<'a> {
     /// production code。ここの `crate::infrastructure` が実依存。
@@ -181,21 +191,24 @@ fn classify_lines(text: &str) -> LineKinds<'_> {
             while item < lines.len() && lines[item].starts_with('#') {
                 item += 1;
             }
-            if item >= lines.len() {
-                break;
-            }
-            if lines[item].trim_end().ends_with(';') {
-                // 本体が別ファイルにあるモジュール宣言。ここには振り分ける中身が無い。
-                i = item + 1;
-                continue;
-            }
-            // 列 0 の閉じ `}` までがテスト専用領域。見つからなければファイル末尾まで。
-            let mut end = item + 1;
-            while end < lines.len() && lines[end].trim_end() != "}" {
-                end += 1;
-            }
-            let stop = (end + 1).min(lines.len());
-            for &l in &lines[item..stop] {
+            let stop = if item >= lines.len() {
+                lines.len()
+            } else if lines[item].trim_end().ends_with(';') {
+                // 本体を持たない項目（`use` / `type` / `#[path = "…"] mod tests;` など）。
+                // その 1 行だけがテスト専用。`mod …;` を特別扱いはしない — 宣言行に
+                // `crate::infrastructure` は現れないので、一緒に振り分けても害が無い。
+                item + 1
+            } else {
+                // 列 0 の閉じ `}` までがテスト専用領域。見つからなければファイル末尾まで。
+                let mut end = item + 1;
+                while end < lines.len() && lines[end].trim_end() != "}" {
+                    end += 1;
+                }
+                (end + 1).min(lines.len())
+            };
+            // 属性行も含めて `#[cfg(test)]` から領域末尾までを漏れなく振り分ける。範囲から外した
+            // 行はどの集合にも入らず、そこに書かれた参照が黙って素通りする（PR#1549 の指摘）。
+            for &l in &lines[i..stop] {
                 // 領域の中でもコメントはコメントとして数える。テスト関数に付いた doc コメントの
                 // リンクを「テスト専用の実参照」と誤って報告しないため。
                 if is_comment(l) {
