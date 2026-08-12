@@ -55,7 +55,7 @@ Omnibar 化で後から追加されたメソッドには**トレイト側に既�
 | `set_focus()` | フォーカスを移す |
 | `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
 | `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `Command` / `Search` / `Mark` モードでは**パスではなく照合語**が返る |
-| `select_all()` | 編集フィールド内のテキストを全選択する |
+| `select_all()` | 編集フィールド内のテキストを全選択する。EDIT 子へ `EM_SETSEL(0, -1)` を送る（§4.3 と同じ送り先。#1547） |
 | `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |
 
 ### 3.2 ドロップダウン項目
@@ -104,9 +104,11 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 - **選択が無いとき**はキャレット直前の区切り文字を読み飛ばしてから、その手前のセグメント先頭まで遡ります。区切り文字は `\`・`/`・`:`・空白・タブです。`C:\Users\kodam\` → `C:\Users\` → `C:\` と 1 段ずつ浅くなります。
 - キャレットが先頭にある、テキストが空、のいずれかなら `None` を返し何もしません。`EM_GETSEL` の返す位置がテキスト長を超えていても長さでクランプします。
 
-### 4.3 送信先
+### 4.3 送信先（EDIT 子への転送）
 
-`EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで、COMBOBOX 本体は受け取りません。`set_cue_banner()` と同じく `GetComboBoxInfo` で EDIT 子（`hwndItem`）を取得して送ります。取得に失敗した場合は何もしません。
+`EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで、COMBOBOX 本体は受け取りません。EDIT 子（`hwndItem`）の取得は私有ヘルパー `AddressBar::edit_child()`（`GetComboBoxInfo`）に集約してあり、`set_cue_banner()` / `delete_word_backwards()` / `select_all()` の 3 か所が共用します。取得に失敗した場合は何もしません。
+
+`select_all()` がここに含まれるのは #1547 の修正です。以前は COMBOBOX 本体への `CB_SETEDITSEL` に `LPARAM(-1)` を渡していましたが、このメッセージは LOWORD＝開始位置・HIWORD＝終了位置で、**LOWORD が `-1` だと選択解除**になります。`LPARAM(-1)` は両ワードとも `0xFFFF` のため意図と逆に倒れ、編集モードへ入っても選択されず（`EM_GETSEL` が `10..10` のようにキャレット末尾を返す）、そのまま打つと現在パスへの追記になっていました。`EM_SETSEL` は位置が 32bit で `-1`＝末尾の一義です。
 
 テキストの書き戻しだけは `set_path()` と同じく COMBOBOX 本体への `SetWindowTextW` で行います（EDIT 子へ反映されます）。この書き換えでキャレットは先頭へ戻るため、そのあとに `EM_SETSEL` で削除開始位置へ置き直します。
 
@@ -121,13 +123,12 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 | `CB_SETITEMDATA` / `CB_GETITEMDATA` | 履歴項目の遷移先文字列（`Box<String>` の生ポインタ）の格納・取得 |
 | `CB_GETCOUNT` | 項目数の取得（重複排除・全消去の走査） |
 | `CB_DELETESTRING` | 項目の削除（重複排除・`clear_items`） |
-| `CB_SETEDITSEL` | 編集フィールドを全選択 |
 | `CB_GETCURSEL` | ドロップダウン選択インデックス取得 |
 | `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | 項目テキスト取得（itemdata が無いときのフォールバック） |
 | `CB_SETITEMHEIGHT` | アイテム高さ設定 |
 | `CB_SHOWDROPDOWN` | ドロップダウンの開閉（`show_dropdown` / `close_dropdown`） |
 | `EM_SETCUEBANNER` | プレースホルダ設定。COMBOBOX ではなく EDIT 子（`hwndItem`）へ送る |
-| `EM_GETSEL` / `EM_SETSEL` | 単語削除の選択範囲取得・キャレット再配置。EDIT 子（`hwndItem`）へ送る（§4） |
+| `EM_GETSEL` / `EM_SETSEL` | 単語削除の選択範囲取得・キャレット再配置（§4）と全選択（`select_all`＝`EM_SETSEL(0, -1)`）。いずれも EDIT 子（`hwndItem`）へ送る |
 | `WM_SETFONT` | フォント適用 |
 | `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | サブクラスで受け、ダーク時に暗色ブラシ・文字色を返す（#833、§8） |
 | `WM_NCDESTROY` | サブクラスを解除する（`RemoveWindowSubclass`） |

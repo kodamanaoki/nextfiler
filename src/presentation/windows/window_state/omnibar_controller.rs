@@ -83,6 +83,7 @@ impl OmnibarController {
 
         Self::set_mode(state, window, OmnibarMode::Edit);
         // 編集開始時点の現在パスを流し込む（mode==Edit は refresh のパス書き込みを許すモード）。
+        // 全選択（#1547）はこの**あと**に来る必要がある。`SetWindowTextW` が選択を消すため。
         StatusUiController::refresh_address_drive_bar(state, true);
 
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
@@ -950,9 +951,42 @@ fn search_target(
 
 #[cfg(test)]
 mod tests {
-    use super::search_target;
+    use super::{OmnibarController, search_target};
     use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+    use crate::tests::mocks::{MockAddressBar, MockFileSystem};
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use windows::Win32::Foundation::HWND;
+
+    /// 編集モードへ入ったら、流し込まれた現在パスが**全選択**で残ること（#1547）。
+    ///
+    /// `activate_edit` は「パスを書き込む → 全選択する」の順に依存している。本物の
+    /// `SetWindowTextW` は選択を消してキャレットを末尾へ置くため、`select_all` を先に呼ぶ形へ
+    /// 入れ替えると選択が消えて末尾追記になる（`MockAddressBar::set_path` が同じ後始末を
+    /// 再現しているので、順序を崩せばここが落ちる）。
+    ///
+    /// `HWND::default()`（null）で呼べるのは `apply_header_backdrop` が null を早期 return
+    /// するため。ウィンドウを作らずに結線だけを見る。
+    #[test]
+    fn activate_edit_leaves_the_current_path_fully_selected() {
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\Windows")));
+        let address_bar = MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+
+        OmnibarController::activate_edit(&mut state, HWND::default());
+
+        assert_eq!(address_bar.path(), r"C:\Windows");
+        assert_eq!(
+            address_bar.selection(),
+            (0, r"C:\Windows".encode_utf16().count()),
+            "the whole path must be selected so typing replaces it"
+        );
+    }
 
     #[test]
     fn search_target_uses_current_dir_as_base() {
