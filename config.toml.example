@@ -304,10 +304,14 @@ mode = "system"
 # "H"           = "toggle-hidden"     # メニュー / パレットにしか入口の無いコマンドも
 # "Shift+R"     = "batch-rename"      #   すべて割り当てられます（#1530）。
 # "Shift+T"     = "open-terminal"
+# "Shift+A"     = "attributes"        # 既定キーを持つコマンドも別のキーへ追加できます。
+# "Shift+I"     = "information"       #   attributes = A の属性変更、information = I の
+#                                     #   プロパティ（シェルのプロパティシート）です（#1528）。
 #
 # コマンド名はコマンドパレット（:）が候補に併記する名前と同じものです（#1355）。
 # 区切りの - と _ 、大文字小文字は区別しません（"new-folder" と "new_folder" は同じ）。
-# #1355 より前の綴り（nav_back, tab_new, view_tree, info, quick_look, tree_info …）も
+# エイリアス（cp, info, prop …）もそのまま書けます（#1528）。
+# #1355 より前の綴り（nav_back, tab_new, view_tree, tree_info …）も
 # そのまま動きますが、新しく書くときは現在の名前を使ってください。
 #
 # 値に書ける名前は**全コマンドの名前**です（#1530。既定キーの有無は関係ありません）。

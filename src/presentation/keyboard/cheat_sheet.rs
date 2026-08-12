@@ -520,8 +520,8 @@ mod tests {
                 .and_then(bound_entry)
                 .unwrap_or_else(|| panic!("'{name}' の行が作れない"))
         };
-        let list = by_name("shell-properties");
-        let tree = by_name("folder-info");
+        let list = by_name("information");
+        let tree = by_name("folder-information");
         assert_eq!(list.keys, "I");
         assert_eq!(tree.keys, "I");
         assert!(list.note.is_some(), "リスト専用には注記が要る");

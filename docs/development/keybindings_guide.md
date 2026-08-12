@@ -127,12 +127,14 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
   `Binding { chord: Chord{key, ctrl, shift, alt}, scope, command: IDM_* }`。
 - **`command_registry.rs` の `COMMANDS: &[Command]`** — コマンド定義。`scope` と `category` を
   各コマンドが持ちます（#1530）。設定ファイルでユーザーが書くコマンド名は `Command::name`
-  （#1355）で、引き当ては `binding::command_for_name` が行います（区切りの `-` / `_` と
-  大文字小文字を無視し、#1355 以前の旧名は `DEPRECATED_COMMAND_NAMES` で受けます）。
+  と `Command::aliases`（#1355 / #1528）で、引き当ては `binding::command_for_name` が行います
+  （区切りの `-` / `_` と大文字小文字を無視し、名前 → エイリアスの順で引き、#1355 以前の旧名は
+  `DEPRECATED_COMMAND_NAMES` で受けます）。
 
 `scope` は `List` / `Tree` / `Any`（フォーカス非依存）。同じキーがフォーカスで別コマンドに
-なるのは `I` / `A` / `T`（リスト版 `shell-properties`/`properties`/`timestamp` と ツリー版
-`folder-info`/`folder-attributes`/`folder-timestamp`）だけです。
+なるのは `I` / `A` / `T`（リスト版 `information`/`attributes`/`timestamp` と ツリー版
+`folder-information`/`folder-attributes`/`folder-timestamp`）だけです。`I` はシェルのプロパティ
+シート、`A` は独自の属性変更ダイアログで、コマンド名は #1528 でこの実体に合わせました。
 
 **キーを割り当てられるのはレジストリの全コマンド**です（#1530）。既定キーの有無は関係なく、
 `batch-rename` のようにメニュー / パレット専用のコマンドも `[keybindings]` から割り当てられます。

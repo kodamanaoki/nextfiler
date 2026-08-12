@@ -288,12 +288,15 @@ pub const BINDINGS: &[Binding] = &[
 /// #1355 以前に `config.toml` の `[keybindings]` で使えた旧コマンド名。
 ///
 /// コマンド名を [`command_registry`](crate::presentation::command_registry) の一意な名前へ
-/// 一本化した際、綴りまで変わった 24 件。既存の設定ファイルを黙って壊さないため、
+/// 一本化した際、綴りまで変わった 22 件。既存の設定ファイルを黙って壊さないため、
 /// [`command_for_name`] は現行名で引けなかったときだけここも見る。
 ///
 /// `delete_permanent` のように区切り文字しか違わない旧名はここに要らない——引き当ては
 /// [`command_registry::by_name`] が `-` / `_` を無視して行うため、自動的に一致する。
-/// **この表は増やさない**（新しいコマンドは最初から現行名で書く）。
+/// 現行のエイリアスと同じ綴りの旧名も要らない（`info` / `quick_look` はこれで外れた、
+/// #1528）——`by_name` はエイリアスも見る。
+/// **この表は増やさない**（新しいコマンドは最初から現行名で書く。綴りを変えるときは旧名を
+/// エイリアスとして残せば、[`command_registry::COMMANDS`] の側だけで互換を取れる）。
 const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
     (
         "toggle_registered_folder",
@@ -305,7 +308,6 @@ const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
     ("view_dual_pane", menu::IDM_VIEW_DUAL_PANE),
     ("view_tree", menu::IDM_VIEW_TREE),
     ("omnibar_edit", menu::IDM_OMNIBAR_EDIT),
-    ("quick_look", menu::IDM_VIEW_QUICK_LOOK),
     ("nav_goto", menu::IDM_NAV_GOTO),
     (
         "registered_folders_dialog",
@@ -319,7 +321,6 @@ const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
     ("tab_prev", menu::IDM_TAB_PREV),
     ("tab_next", menu::IDM_TAB_NEXT),
     ("shortcuts_help", menu::IDM_HELP_SHORTCUTS),
-    ("info", menu::IDM_FILE_INFO),
     ("registered_copy", menu::IDM_TRANSFER_REGISTERED_COPY),
     ("registered_move", menu::IDM_TRANSFER_REGISTERED_MOVE),
     ("tree_info", menu::IDM_TREE_INFO),
@@ -329,9 +330,10 @@ const DEPRECATED_COMMAND_NAMES: &[(&str, usize)] = &[
 
 /// `config.toml` の `[keybindings]` に書かれたコマンド名からコマンド定義を引く（#41）。
 ///
-/// 現行のコマンド名（[`command_registry::by_name`]）で引き、見つからなければ
-/// [`DEPRECATED_COMMAND_NAMES`] を見る。どちらも区切り（`-` / `_`）と大文字小文字を無視する
-/// ——旧名を新しい綴り方に直しただけの `nav-back` のような書き方を弾かないため。
+/// 現行のコマンド名とエイリアス（[`command_registry::by_name`]。#1528 でエイリアスも見るように
+/// なった）で引き、見つからなければ [`DEPRECATED_COMMAND_NAMES`] を見る。どちらも区切り
+/// （`-` / `_`）と大文字小文字を無視する——旧名を新しい綴り方に直しただけの `nav-back` のような
+/// 書き方を弾かないため。
 ///
 /// **レジストリにあるコマンドはすべて引ける**（#1530）。かつてはここで `COMMAND_CATALOG` を
 /// 検索し、載っていない 49 コマンド（`batch-rename` / `toggle-hidden` / `open-terminal` …）は
@@ -1275,8 +1277,9 @@ mod tests {
     ///
     /// 旧名は現行名で引けなかったときだけ見るので優先順では負けるが、綴りが現行の語空間と
     /// 衝突していると「設定ファイルとパレットで同じ語が別コマンドを指す」ことになる。
-    /// **コマンド名だけでなくエイリアスまで見る**——`info` のように旧名がそのまま現行の
-    /// エイリアスになっている語が実在するため（同じコマンドを指すぶんには問題ない）。
+    /// **コマンド名だけでなくエイリアスまで見る**——旧名がそのまま現行のエイリアスになる
+    /// ことがあるため（同じコマンドを指すぶんには問題ないが、#1528 以降その組み合わせは
+    /// `separator_only_renames_need_no_compatibility_entry` が「表から外せる」として弾く）。
     #[test]
     fn deprecated_names_do_not_shadow_current_names() {
         for &(old, id) in DEPRECATED_COMMAND_NAMES {
@@ -1294,7 +1297,32 @@ mod tests {
         }
     }
 
+    /// #1528 で改名したコマンドは、旧名をエイリアスとして残したので設定がそのまま動く。
+    ///
+    /// ただし `properties` だけは**指す先が変わる**——綴りの意味を実際の動作へ合わせるのが
+    /// #1528 の主旨で、`A` の属性変更ダイアログではなく `I` のシェルのプロパティを指す。
+    #[test]
+    fn names_renamed_in_1528_stay_bindable() {
+        for (old, id) in [
+            ("shell-properties", menu::IDM_FILE_INFO),
+            ("folder-info", menu::IDM_TREE_INFO),
+            // 旧綴りの `tree_info` も引き続き効く（互換表に残っている）。
+            ("tree_info", menu::IDM_TREE_INFO),
+            ("properties", menu::IDM_FILE_INFO),
+            ("attributes", menu::IDM_FILE_PROPERTIES),
+        ] {
+            assert_eq!(
+                command_for_name(old).map(|c| c.id),
+                Some(id),
+                "'{old}' が引けない"
+            );
+        }
+    }
+
     /// 区切り文字だけの違いは互換表に載せない（[`command_registry::by_name`] が吸収する）。
+    ///
+    /// 現行のエイリアスと同じ綴りの旧名も同じく要らない（#1528 で `by_name` がエイリアスも
+    /// 見るようになり、`info` / `quick_look` の 2 件が表から外れた）。
     #[test]
     fn separator_only_renames_need_no_compatibility_entry() {
         assert_eq!(

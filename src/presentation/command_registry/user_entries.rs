@@ -81,7 +81,7 @@ pub struct AliasConflict {
 /// 内蔵コマンドの語空間（コマンド名＋エイリアス）を正規化した集合。
 ///
 /// `COMMANDS` は静的なので 1 度だけ組む。パレットは打鍵のたびに [`resolve`] を呼ぶため、
-/// ここで 256 語を毎回正規化すると 1 打鍵ごとに同じ確保を繰り返すことになる。
+/// ここで全語を毎回正規化すると 1 打鍵ごとに同じ確保を繰り返すことになる。
 fn builtin_words() -> &'static HashSet<String> {
     static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
     WORDS.get_or_init(|| {

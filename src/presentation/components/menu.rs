@@ -198,7 +198,8 @@ define_menu_ids! {
     IDM_FILE_NEW;
     /// `E`: 選択ファイルをエディタで開く。
     IDM_FILE_EDIT;
-    /// `I`: リスト選択項目のファイル情報（プロパティ）。`A`=[`IDM_FILE_PROPERTIES`] とは別動作。
+    /// `I`: リスト選択項目のシェルのプロパティシート（コマンド名 `information`）。
+    /// `A`=[`IDM_FILE_PROPERTIES`]（`attributes`）の属性変更ダイアログとは別動作（#1528）。
     IDM_FILE_INFO;
     /// `B`: 選択ファイルを複製。
     IDM_FILE_DUPLICATE;
@@ -227,9 +228,11 @@ define_menu_ids! {
     IDM_TRANSFER_REGISTERED_MOVE;
 
     // -- ツリーフォーカス版（同キーだが list と別動作）--
-    /// ツリー `I`: ツリー選択パスのプロパティ。list `I`=[`IDM_FILE_INFO`] とは別経路（パス指定）。
+    /// ツリー `I`: ツリー選択パスのシェルのプロパティシート（コマンド名 `folder-information`）。
+    /// list `I`=[`IDM_FILE_INFO`] とは別経路（パス指定）。
     IDM_TREE_INFO;
-    /// ツリー `A`: ツリー選択パスの属性。list `A`=[`IDM_FILE_PROPERTIES`] とは別経路（パス指定）。
+    /// ツリー `A`: ツリー選択パスの属性（コマンド名 `folder-attributes`）。
+    /// list `A`=[`IDM_FILE_PROPERTIES`] とは別経路（パス指定）。
     IDM_TREE_ATTRIBUTES;
     /// ツリー `T`: ツリー選択パスのタイムスタンプ更新（現状は未実装の予約 no-op）。
     IDM_TREE_TIMESTAMP;

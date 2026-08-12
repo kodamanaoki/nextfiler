@@ -24,7 +24,7 @@ NextFiler で使用できるコマンドの仕様である。各機能名をク�
    （`copy-path` / `find-duplicates` / `open-terminal`）、対象が固有名のものは固有名→動作
    （`smb-connect` / `onedrive-login`）。
 3. **略語はコマンド名にしない** — `cp` / `mv` / `dup` / `du` はエイリアスへ回す。
-4. **語空間は全体で一意** — コマンド名とエイリアスを合わせた全語（現在 256 語）で重複を許さない。
+4. **語空間は全体で一意** — コマンド名とエイリアスを合わせた全語で重複を許さない。
    1 つの語は必ず 1 コマンドを指す。比較はハイフンを落とした形で行うため、`copy-path` と
    `copypath` は同じ語とみなす。
 5. **分類語はエイリアスにしない** — `connect` や `login` のように複数コマンドに当てはまる語は、
@@ -59,13 +59,20 @@ NextFiler で使用できるコマンドの仕様である。各機能名をク�
 **そのもの**である。引き当ては `binding::command_for_name` が行い、区切りの `-` / `_` と大文字
 小文字を無視する（`new-folder` と `new_folder` は同じ）。
 
+**エイリアスも書ける**（#1528）。コマンド名の完全一致を先に見て、無ければエイリアスの完全一致
+で引く（語空間は一意なので、当たった時点でコマンドは 1 つに定まる）。パレットとユーザー定義
+コマンドの採否は元からエイリアスを含む語空間で動いており、`[keybindings]` だけが名前しか見ない
+と「内蔵に予約されているのにどこからも引けない語」（`cp` など）ができてしまうためである。
+コマンド名を変えるときは旧名をエイリアスとして残せば、既存の設定はそのまま動く。
+
 - **本節の全コマンドにキーを割り当てられる**（#1530）。既定キーの有無は関係なく、
   `batch-rename` や `toggle-hidden` のようにメニュー / コマンドパレットにしか入口の無い
   コマンドも `[keybindings]` の値に書ける。フォーカス文脈（`scope`）は各コマンドが
   `Command::scope` として宣言しており、設定では変更できない（chord のみ差し替え可能）。
-- #1355 より前の綴り（`nav_back` / `tab_new` / `view_tree` / `info` / `quick_look` /
-  `tree_info` など 24 件）は `DEPRECATED_COMMAND_NAMES` が受け付け、既存の設定ファイルは
-  そのまま動く。新規に書くときは本節の名前を使う。
+- #1355 より前の綴り（`nav_back` / `tab_new` / `view_tree` / `tree_info` など 22 件）は
+  `DEPRECATED_COMMAND_NAMES` が受け付け、既存の設定ファイルはそのまま動く。新規に書くときは
+  本節の名前を使う。現行のエイリアスと同じ綴りの旧名（`info` / `quick_look`）はこの表に無く、
+  エイリアスとして引ける。
 
 ### ユーザー定義コマンド（#1344）
 
@@ -139,7 +146,7 @@ args = "$D $O"
 | コマンド名 | エイリアス | 機能名 | パレット |
 | :--- | :--- | :--- | :---: |
 | `open` | — | 開く | ○ |
-| `properties` | `prop` `property` | プロパティ | ○ |
+| `attributes` | `attr` | 属性の変更 | ○ |
 | `go-up` | `up` `parent` | 上へ | ○ |
 | `go-back` | `back` | 戻る | ○ |
 | `go-forward` | `forward` | 進む | ○ |
@@ -185,7 +192,7 @@ args = "$D $O"
 | `registered-folders` | `bookmarks` `favorites` | 登録フォルダーの一覧 | ○ |
 | `new-file` | `touch` | 新しいファイル | ○ |
 | `edit` | `editor` | 編集 | ○ |
-| `shell-properties` | `info` `details` | シェルのプロパティ | ○ |
+| `information` | `properties` `prop` `property` `shell-properties` `info` `details` | プロパティ | ○ |
 | `duplicate` | `dup` `clone` | 複製 | ○ |
 | `execute` | `run` `exec` `launch` | 実行 | ○ |
 | `view` | `viewer` | ビューアで開く | ○ |
@@ -213,7 +220,7 @@ args = "$D $O"
 | `close-tab` | — | タブを閉じる | — |
 | `prev-tab` | — | 前のタブ | — |
 | `next-tab` | — | 次のタブ | — |
-| `folder-info` | — | フォルダー情報 | — |
+| `folder-information` | `folder-info` | フォルダー情報 | — |
 | `folder-attributes` | — | フォルダーの属性変更 | — |
 | `folder-timestamp` | — | フォルダーのタイムスタンプ変更 | — |
 

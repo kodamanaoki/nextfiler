@@ -58,7 +58,7 @@ toast-compare-needs-dual = Folder comparison requires the dual-pane view
 toast-compare-marked = Marked {$count} differing item(s)
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
-menu-file-properties = Properties(&A)
+menu-file-properties = Change Attributes(&A)
 menu-create-shortcut = Create Shortcut(&S)
 menu-shell-more = More(&W)
 menu-dir = Directory(&D)
@@ -153,7 +153,7 @@ error-source-fs-unavailable = Could not open the source location. Check the conn
 
 # Command palette (#42) command display names
 cmd-file-open = Open
-cmd-file-properties = Properties
+cmd-file-properties = Change Attributes
 cmd-file-exit = Exit
 cmd-edit-copy = Copy
 cmd-edit-move = Move
@@ -176,7 +176,7 @@ cmd-register-folder = Toggle Registered Folder
 cmd-show-registered-folders = Registered Folders
 cmd-file-new = New File
 cmd-file-edit = Edit
-cmd-file-info = Shell Properties
+cmd-file-info = Properties
 cmd-file-duplicate = Duplicate
 cmd-file-execute = Execute
 cmd-file-view = Open in Viewer
@@ -396,7 +396,7 @@ op-duplicate-title = Duplicate
 op-copy-title = Copy to...
 op-move-title = Move to...
 
-dialog-property-title = Properties: {$filename}
+dialog-property-title = Change Attributes: {$filename}
 dialog-property-readonly = Read-only
 dialog-property-hidden = Hidden
 dialog-property-system = System
