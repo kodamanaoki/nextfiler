@@ -181,7 +181,7 @@ impl MainWindowActions {
             }
 
             if let Some(idx) = active_pane_idx {
-                state.ui.pane_manager.active_pane_index = idx;
+                state.ui.pane_manager.set_active_pane_index(idx);
                 // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
                 PanelHost::url_changed(state, window);
 

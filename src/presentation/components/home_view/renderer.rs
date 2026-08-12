@@ -47,6 +47,17 @@ pub(crate) unsafe fn paint(window: HWND, state: &HomeViewState) -> LRESULT {
 
         paint_into(mem_dc, &client, state);
 
+        // 非アクティブペインの減光（#1429）。一覧と同じく、描き終えたバックバッファへ地色の
+        // ベールを 1 枚乗せる。一覧はヘッダー帯を残すが、ホームには列ヘッダーが無いので
+        // クライアント全面が対象になる。`alpha == 0`（アクティブ側・設定オフ・ハイコントラスト）
+        // なら `fill_translucent` が即座に返る。
+        crate::presentation::paint::fill_translucent(
+            mem_dc,
+            client,
+            state.colors.get().page_bg,
+            state.inactive_dim.get(),
+        );
+
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(bmp.into());

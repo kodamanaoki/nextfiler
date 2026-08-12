@@ -80,6 +80,18 @@ impl LayoutController {
                 .ui
                 .tags
                 .refresh_colors(state.ui.theme_state.theme.colors(), &config);
+            // 非アクティブペインの減光（#1429）も同じ 1 か所で。設定の ON/OFF と
+            // ハイコントラストへの追随がどちらもここを通る。
+            //
+            // **ハイコントラストでは減光しない**（`docs/specs/ui/theme.md` §2.5.1）。
+            // 「見える／見えない」の 2 値で組まれた配色に半透明を重ねると、区別の手掛かりを
+            // 増やすどころかコントラストを削るだけになる。
+            let dim_alpha = if state.ui.theme_state.theme.is_high_contrast() {
+                0
+            } else {
+                config.inactive_pane_dim_alpha()
+            };
+            state.ui.pane_manager.set_inactive_dim_alpha(dim_alpha);
         }
 
         // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと
@@ -360,7 +372,7 @@ impl LayoutController {
     /// タブを閉じる等でフォーカスが**見えない一覧**へ移り、ホームの矢印／Enter／Space が
     /// 効かなくなる。行き先は現在地で決める。
     pub fn restore_listview_focus(state: &WindowState) {
-        Self::focus_content_view(state, state.ui.pane_manager.active_pane_index);
+        Self::focus_content_view(state, state.ui.pane_manager.active_pane_index());
     }
 
     /// `pane_index` のコンテンツビュー（ホーム表示中はホームビュー、それ以外は一覧）へ
@@ -423,7 +435,7 @@ impl LayoutController {
             // Save navigation history from active pane
             if !state.ui.pane_manager.panes.is_empty() {
                 // Determine active pane and tab
-                let pane_index = state.ui.pane_manager.active_pane_index;
+                let pane_index = state.ui.pane_manager.active_pane_index();
                 if pane_index < state.ui.pane_manager.panes.len() {
                     let pane = &state.ui.pane_manager.panes[pane_index];
                     let tab = pane.active_tab();

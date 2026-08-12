@@ -184,7 +184,7 @@ dispatch_commands! {
     menu::IDM_NAV_UP => {
         // 親フォルダーへ移動。かつては KeyEvent{VK_BACK} を合成してキーボードの
         // handle_navigation へ戻していたが、コントローラを直接呼ぶ（合成撤廃・#878）。
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_up(state, window, active_idx);
     }
 

@@ -47,6 +47,10 @@ pub(crate) struct HomeViewState {
     pub(crate) client_height: Cell<i32>,
     pub(crate) dpi: Cell<u32>,
     pub(crate) colors: Cell<HomeColors>,
+    /// 非アクティブペインの減光量（#1429）。中身を描いたあとに地色をこの不透明度で被せる。
+    /// **0 は減光しない**（既定・ハイコントラスト・アクティブペイン）。値は
+    /// [`PaneManager`](crate::presentation::windows::window_state::PaneManager) が配る。
+    pub(crate) inactive_dim: Cell<u8>,
     /// hover 中のカードの通し番号と、そこへ出入りするフェード（#682）。
     ///
     /// 読み書きは [`set_hover`](Self::set_hover) / [`hover_alpha`](Self::hover_alpha) を通す
@@ -108,6 +112,7 @@ impl HomeViewState {
             client_height: Cell::new(0),
             dpi: Cell::new(96),
             colors: Cell::new(HomeColors::default()),
+            inactive_dim: Cell::new(0),
             hover: Cell::new(WindowHoverFade::new(super::HOVER_FADE_TIMER_ID)),
             focused_card: Cell::new(None),
             focused: Cell::new(false),

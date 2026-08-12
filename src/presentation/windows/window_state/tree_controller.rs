@@ -104,7 +104,7 @@ impl TreeController {
     }
 
     pub fn sync_tree_with_current_path(state: &mut WindowState, hwnd: HWND) {
-        let current_vpath = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+        let current_vpath = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .active_tab()
             .navigator
             .get_current_path()

@@ -108,7 +108,7 @@ fn build_status_segments(
 /// ナビゲーション側の破棄（`moves_elsewhere`）には掛からない。
 fn folder_size_segment(state: &WindowState) -> Option<(u64, bool, bool)> {
     let f = state.ui.folder_size.as_ref()?;
-    if f.pane_index != state.ui.pane_manager.active_pane_index {
+    if f.pane_index != state.ui.pane_manager.active_pane_index() {
         return None;
     }
     let pane = state.ui.pane_manager.panes.get(f.pane_index)?;
@@ -183,7 +183,7 @@ impl StatusUiController {
     ///
     /// [`AddressBarPanel`]: crate::presentation::panels::AddressBarPanel
     pub fn refresh_address_drive_bar(state: &mut WindowState, force: bool) {
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
@@ -259,7 +259,7 @@ impl StatusUiController {
         let Ok(drives) = state.services.file_system.list_drives() else {
             return;
         };
-        let path = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+        let path = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .active_tab()
             .navigator
             .get_current_path()
@@ -342,7 +342,7 @@ impl StatusUiController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .and_then(|pane| local_disk_query_path(pane.get_current_path()))
     }
 
@@ -401,7 +401,7 @@ impl StatusUiController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
         else {
             return;
         };
@@ -472,7 +472,7 @@ impl StatusUiController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
         else {
             return CommandContext::default();
         };
@@ -519,7 +519,7 @@ impl StatusUiController {
             // 判定は実行時・コンテキストメニューと同じ 1 か所（`local_physical_dest_ok`）へ委ねる。
             local_dest: FileOperationController::local_physical_dest_ok(
                 state,
-                state.ui.pane_manager.active_pane_index,
+                state.ui.pane_manager.active_pane_index(),
             ),
             // 履歴の戻る / 進む（#900）はタブごとの Navigator が持つ。ペインではなく
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
@@ -548,7 +548,7 @@ impl StatusUiController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .and_then(|p| p.active_tab().list_view.as_ref());
         CommandContext {
             tree_visible: state.ui.layout_state.show_tree_view,
@@ -1139,7 +1139,7 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         with_measurement(&mut state, 0, view_id);
         push_second_pane(&mut state);
-        state.ui.pane_manager.active_pane_index = 1;
+        state.ui.pane_manager.set_active_pane_index(1);
 
         assert_eq!(folder_size_segment(&state), None);
     }

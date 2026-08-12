@@ -488,7 +488,7 @@ impl DirectoryListingController {
     ) -> Result<(), windows::core::Error> {
         DirectoryListingController::apply_items_to_pane(
             state,
-            state.ui.pane_manager.active_pane_index,
+            state.ui.pane_manager.active_pane_index(),
             items,
             target_name,
             false,
@@ -596,7 +596,7 @@ impl DirectoryListingController {
             }
         }
 
-        if pane_index == state.ui.pane_manager.active_pane_index {
+        if pane_index == state.ui.pane_manager.active_pane_index() {
             // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
             // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの
             // ナビゲーションなら畳む。フィルタは現フォルダー内の transient な絞り込み（#642）。
@@ -806,7 +806,7 @@ impl DirectoryListingController {
 
         let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
-        let is_active_pane = state.ui.pane_manager.active_pane_index == pane_idx;
+        let is_active_pane = state.ui.pane_manager.active_pane_index() == pane_idx;
 
         if !is_active_tab_in_pane {
             // #1049: 復帰させる UI が無い（隠れたタブ）ので、ヒントは使わず捨てる。残すと、
@@ -1187,7 +1187,7 @@ impl DirectoryListingController {
             RolesController::append_role_items_for_pane(state, pane_idx, from);
         }
 
-        if pane_idx == state.ui.pane_manager.active_pane_index {
+        if pane_idx == state.ui.pane_manager.active_pane_index() {
             if is_first {
                 // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルタモードの
                 // 処理をここでも明示的に通す（#644）。別ディレクトリへのナビゲーションなら畳んで

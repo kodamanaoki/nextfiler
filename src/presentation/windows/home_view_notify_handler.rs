@@ -48,7 +48,7 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         HVN_GOT_FOCUS => {
-            state.ui.pane_manager.active_pane_index = pane_index;
+            state.ui.pane_manager.set_active_pane_index(pane_index);
             // 一覧と同じフォーカス追跡へ載せる（#681）。載せないと、`last_focused_pane` が
             // 前のまま／`last_focused_hwnd` が隠れた一覧のままになり、ダイアログを閉じた後の
             // 復元やアドレスバーからの Tab 復帰が**見えない一覧**へ飛ぶ。

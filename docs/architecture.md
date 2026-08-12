@@ -265,6 +265,7 @@ src/
 │   ├── glyph_icon.rs              # Segoe Fluent Icons グリフ → HICON
 │   ├── gdiplus.rs                 # GDI+ による角丸のアンチエイリアス描画
 │   ├── glass_buffer.rs            # Mica 延長フレーム上の 32bpp DIB バックバッファ
+│   ├── paint.rs                   # GDI の半透明合成ヘルパー
 │   ├── text_draw.rs               # `DrawTextW` の共通ラッパー
 │   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列の切り詰め）
 │   ├── error_notification.rs      # エラー通知
@@ -644,6 +645,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `glyph_icon.rs`         | Segoe Fluent Icons のグリフを `HICON` へ描画する |
 | `gdiplus.rs`            | GDI+ による角丸のアンチエイリアス描画（#675） |
 | `glass_buffer.rs`       | Mica 延長フレーム上の子ウィンドウ描画用 32bpp DIB バックバッファ（#822） |
+| `paint.rs`              | GDI の半透明合成ヘルパー（`FillRect` では塗れない半透明を `AlphaBlend` で乗せる。#838 / #1429） |
 | `text_draw.rs`          | `DrawTextW` の共通ラッパー（空文字列で落ちる問題への対処、#1073） |
 | `text_ellipsis.rs`      | 拡張子を残した中間省略（`DT_*` に無いので自前で組み立てる、#1470） |
 | `error_notification.rs` | エラー通知の表示             |

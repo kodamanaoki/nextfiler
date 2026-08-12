@@ -9,6 +9,7 @@
 //! ここに置いて [`input`](super::input) から参照する。
 
 use super::*;
+use crate::presentation::paint::fill_translucent;
 
 /// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
 ///
@@ -335,54 +336,6 @@ fn draw_rubber_band(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) 
     }
 }
 
-/// 矩形を `color` で `alpha`（0〜255）合成して塗る。GDI の `FillRect` は不透明塗りしかできないため、
-/// 単色で埋めたメモリ DC を `AlphaBlend` で乗せる。
-fn fill_translucent(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    rect: RECT,
-    color: COLORREF,
-    alpha: u8,
-) {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    unsafe {
-        let mem = CreateCompatibleDC(Some(hdc));
-        if mem.is_invalid() {
-            return;
-        }
-        let bmp = CreateCompatibleBitmap(hdc, w, h);
-        if bmp.is_invalid() {
-            let _ = DeleteDC(mem);
-            return;
-        }
-        let old = SelectObject(mem, bmp.into());
-        let brush = CreateSolidBrush(color);
-        FillRect(
-            mem,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            },
-            brush,
-        );
-        let _ = DeleteObject(brush.into());
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: 0,
-        };
-        let _ = AlphaBlend(hdc, rect.left, rect.top, w, h, mem, 0, 0, w, h, blend);
-        SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
-    }
-}
-
 /// 2px 幅の枠を `color` で描く（`FrameRect` を内側へ 2 重に）。
 fn draw_frame(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: COLORREF) {
     unsafe {
@@ -455,6 +408,25 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
         draw_drop_highlight(mem_dc, state, width, height);
+
+        // 非アクティブペインの減光（#1429）。中身を描き終えたバックバッファへ地色のベールを
+        // 1 枚乗せる。文字・アイコン・サムネイル・選択面へ個別に不透明度を織り込むのではなく
+        // 最後に一律で被せるのは、**描画の種類ごとに減光を実装しなくて済む**ため（アイコンは
+        // 焼き込み済みの `HICON`、サムネイルは `HBITMAP` で、色を差し替える口が無い）。
+        // 列ヘッダーは対象外——ラベルは「どの列か」を読む部品で、暗くしても操作対象がどちらの
+        // ペインかは伝わらない。減光しないビュー（アクティブ側・ハイコントラスト）では
+        // `alpha == 0` で `fill_translucent` が即座に返る。
+        fill_translucent(
+            mem_dc,
+            RECT {
+                left: 0,
+                top: header_h,
+                right: width,
+                bottom: height,
+            },
+            state.palette.bg,
+            state.inactive_dim,
+        );
 
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
 

@@ -33,11 +33,11 @@ dispatch_commands! {
     // 主な入口はマウスのサイドボタン（`WM_APPCOMMAND`、`main_window/input.rs`）。
     // 履歴が空なら `prepare_go_back` / `prepare_go_forward` が再列挙へフォールバックする。
     menu::IDM_NAV_BACK => {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_back(state, window, active_idx);
     }
     menu::IDM_NAV_FORWARD => {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_forward(state, window, active_idx);
     }
 
@@ -72,7 +72,7 @@ impl NavigationHandler {
     /// フォーカス項目を開く（[`menu::IDM_FILE_OPEN`]）。ディレクトリ / アーカイブはその中へ
     /// 移動し、それ以外は関連付け実行へ回す。
     fn open_focused_item(state: &mut WindowState, window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let mut target_virtual_path = None;
         let active_pane = &state.ui.pane_manager.panes[active_idx];
         if let Some(lv) = &active_pane.active_tab().list_view

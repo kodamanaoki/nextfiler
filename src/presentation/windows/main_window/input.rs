@@ -50,9 +50,9 @@ pub unsafe fn handle(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
             if unsafe { MainWindowLayout::handle_lbutton_down(hwnd, state, x, y) } {
                 if let Some(lv) = &state.ui.pane_manager.panes
-                    [state.ui.pane_manager.active_pane_index]
-                    .active_tab()
-                    .list_view
+                    [state.ui.pane_manager.active_pane_index()]
+                .active_tab()
+                .list_view
                 {
                     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
                     let _ = unsafe { SetFocus(Some(lv.get_handle())) };

@@ -478,7 +478,7 @@ impl FileExecuteController {
     pub fn open_terminal_here(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let Some(dir) = Self::terminal_working_dir(state, active_idx) else {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(

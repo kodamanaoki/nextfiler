@@ -71,7 +71,7 @@ impl FilePropertiesController {
     /// 渡す。借用を先に畳んでから `show_vpath_properties`（`&mut WindowState`）へ進む。
     pub fn handle_show_arg_properties(state: &mut WindowState, path: &Path, window: HWND) {
         let vpath = {
-            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index();
             let nav = &state.ui.pane_manager.panes[active_idx]
                 .active_tab()
                 .navigator;
@@ -87,7 +87,7 @@ impl FilePropertiesController {
     /// 解決はアクティブペインの `Navigator`（＝`FileSystemRouter`）に委ねる。ルーターはパスの
     /// スキームだけで FS を選ぶので、ペインの現在地がどこであっても結果は変わらない。
     fn show_vpath_properties(state: &mut WindowState, vpath: VirtualPath, window: HWND) {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         let resolved = state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
             .navigator

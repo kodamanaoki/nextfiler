@@ -162,7 +162,7 @@ impl NetworkHandler {
                 }
                 // 接続した UNC パスへナビゲートする
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&unc);
-                let active_idx = state.ui.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index();
                 // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
@@ -296,7 +296,7 @@ impl NetworkHandler {
                     user: result.user,
                     path: "/".to_string(),
                 };
-                let active_idx = state.ui.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index();
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             Err(e) => {
@@ -424,7 +424,7 @@ impl NetworkHandler {
                     path: "/".to_string(),
                     secure: result.secure,
                 };
-                let active_idx = state.ui.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index();
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             Err(e) => {
@@ -554,7 +554,7 @@ impl NetworkHandler {
                     path: result.path,
                     secure: result.secure,
                 };
-                let active_idx = state.ui.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index();
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             Err(e) => {
@@ -643,7 +643,7 @@ impl NetworkHandler {
                     path: result.path,
                     secure: result.secure,
                 };
-                let active_idx = state.ui.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index();
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             Err(e) => {

@@ -351,6 +351,9 @@ pub struct AppConfig {
     /// 「辞書未設定」として扱う（従来どおりの ASCII 前方一致）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migemo: Option<MigemoConfig>,
+    /// ペインの見せ方（#1429）。セクションごと無い旧 config は既定（減光しない）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panes: Option<PaneConfig>,
 }
 
 impl AppConfig {
@@ -454,6 +457,30 @@ impl AppConfig {
     /// （`tags.toml` の内容）は消さない——設定を戻せばそのまま元どおり出る。
     pub fn tags_enabled(&self) -> bool {
         self.tags.as_ref().and_then(|c| c.enabled).unwrap_or(true)
+    }
+
+    /// 非アクティブペインへ被せる地色ベールの不透明度（0〜255, #1429）。**0 は減光しない**。
+    ///
+    /// **未設定は 0**＝オプトイン。`dim_inactive = true` のときだけ
+    /// [`inactive_opacity`](PaneConfig::inactive_opacity) から
+    /// `255 * (100 - 不透明度%) / 100` を返す。不透明度は
+    /// [`MIN_INACTIVE_PANE_OPACITY`]〜100 へクランプするので、設定を書き間違えても
+    /// 中身が読めなくなるほど暗くはならない。
+    ///
+    /// ハイコントラストの判定はここでは行わない（配色の話は presentation 層が持つ）。
+    /// 呼び出し側（`LayoutController::apply_theme_all`）が HC なら 0 へ落とす。
+    pub fn inactive_pane_dim_alpha(&self) -> u8 {
+        let Some(panes) = self.panes.as_ref() else {
+            return 0;
+        };
+        if !panes.dim_inactive.unwrap_or(false) {
+            return 0;
+        }
+        let opacity = panes
+            .inactive_opacity
+            .unwrap_or(DEFAULT_INACTIVE_PANE_OPACITY)
+            .clamp(MIN_INACTIVE_PANE_OPACITY, 100);
+        ((255 * (100 - opacity)) / 100) as u8
     }
 
     /// 隠し属性の項目を淡色にするか（#865）。**未設定は有効**（Explorer 準拠）。
@@ -909,6 +936,37 @@ impl MigemoConfig {
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
+}
+
+/// [`PaneConfig::inactive_opacity`] の既定値（%）。
+pub const DEFAULT_INACTIVE_PANE_OPACITY: i64 = 80;
+/// [`PaneConfig::inactive_opacity`] の下限（%）。これより暗くはしない。
+pub const MIN_INACTIVE_PANE_OPACITY: i64 = 50;
+
+/// ペインの見せ方（#1429）。`[panes]` セクション。
+///
+/// 2 ペイン運用でどちらが操作対象かは、フォーカス枠と選択色の濃淡でしか分からない。
+/// 非アクティブ側の中身を一律に減光する口をここへ置く（File Pilot の
+/// `Inactive Panel Contents Opacity` 相当）。
+///
+/// **既定はオフ**。減光は「見えにくくする」方向の装飾なので、現行の見た目を変えずに
+/// 済むオプトインにしてある。ハイコントラストでは設定に関わらず効かない
+/// （`docs/specs/ui/theme.md` §2.5.1 の「合成を通さない」規則）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneConfig {
+    /// 非アクティブペインの中身を減光するか。`None`/未設定は**無効**（既定オフ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_inactive: Option<bool>,
+    /// 減光後の不透明度（%）。`None`/未設定は [`DEFAULT_INACTIVE_PANE_OPACITY`]。
+    /// [`MIN_INACTIVE_PANE_OPACITY`]〜100 へクランプする（100 は減光なしと同義）。
+    /// [`dim_inactive`](Self::dim_inactive) が偽なら参照しない。
+    ///
+    /// 型が `u8` ではなく `i64`（＝TOML の整数そのもの）なのは、`-5` や `1000` を
+    /// 書かれてもこのキーだけをクランプで吸収するため。狭い型にすると範囲外の 1 行で
+    /// `AppConfig` 全体のデシリアライズが失敗し、`ConfigRepository::load` が**設定を
+    /// まるごと既定へ戻して**しまう（`last_compress_format` と同じ理由）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_opacity: Option<i64>,
 }
 
 /// 閲覧専用アプリ（ビューア）の登録（#855）。`[viewer]` セクション。
@@ -1785,6 +1843,97 @@ label = "旧ラベル"
         );
         // 逆のテーマ側は空（片方だけ書いた設定がもう片方へ漏れない）。
         assert!(parsed.file_color_overrides(false).get("archive").is_none());
+    }
+
+    /// #1429: `[panes]` セクションごと無い旧 config は減光しない（オプトイン）。
+    #[test]
+    fn test_inactive_pane_dim_defaults_to_off() {
+        assert_eq!(AppConfig::default().inactive_pane_dim_alpha(), 0);
+        // セクションはあるがキーが無い場合も同じ（既定オフ）。
+        let config = AppConfig {
+            panes: Some(PaneConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(config.inactive_pane_dim_alpha(), 0);
+        // 不透明度だけ書いても、有効化しなければ減光しない。
+        let config = AppConfig {
+            panes: Some(PaneConfig {
+                dim_inactive: None,
+                inactive_opacity: Some(60),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(config.inactive_pane_dim_alpha(), 0);
+    }
+
+    /// #1429: 有効時のベール不透明度は `255 * (100 - 不透明度%) / 100`。
+    /// 既定（80%）は 51、100% は「減光なし」と同義の 0 になる。
+    #[test]
+    fn test_inactive_pane_dim_alpha_from_opacity() {
+        let alpha_for = |opacity: Option<i64>| {
+            AppConfig {
+                panes: Some(PaneConfig {
+                    dim_inactive: Some(true),
+                    inactive_opacity: opacity,
+                }),
+                ..Default::default()
+            }
+            .inactive_pane_dim_alpha()
+        };
+        assert_eq!(alpha_for(None), 51, "既定は 80% = 51/255");
+        assert_eq!(alpha_for(Some(DEFAULT_INACTIVE_PANE_OPACITY)), 51);
+        assert_eq!(alpha_for(Some(100)), 0, "100% は減光なし");
+        assert_eq!(alpha_for(Some(50)), 127);
+        // 範囲外は下限 50% / 上限 100% へクランプする（真っ暗にはしない）。
+        assert_eq!(
+            alpha_for(Some(0)),
+            alpha_for(Some(MIN_INACTIVE_PANE_OPACITY))
+        );
+        assert_eq!(
+            alpha_for(Some(-5)),
+            alpha_for(Some(MIN_INACTIVE_PANE_OPACITY))
+        );
+        assert_eq!(alpha_for(Some(1000)), 0);
+    }
+
+    /// #1429: 範囲外の不透明度を書いても、そのキーだけがクランプされて他の設定は生き残る
+    /// （`AppConfig` 全体が既定へ落ちない）。
+    #[test]
+    fn test_inactive_opacity_out_of_range_does_not_fail_the_whole_config() {
+        let toml_str = r#"
+language = "ja"
+
+[panes]
+dim_inactive = true
+inactive_opacity = 900
+"#;
+        let loaded: AppConfig = toml::from_str(toml_str).expect("deserialize");
+        assert_eq!(loaded.language.as_deref(), Some("ja"));
+        assert_eq!(loaded.inactive_pane_dim_alpha(), 0);
+    }
+
+    /// #1429: TOML 往復で設定が保たれる（再起動後も効く）。
+    #[test]
+    fn test_panes_toml_roundtrip() {
+        let config = AppConfig {
+            panes: Some(PaneConfig {
+                dim_inactive: Some(true),
+                inactive_opacity: Some(70),
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(toml_str.contains("[panes]"), "{toml_str}");
+        let parsed = roundtrip(config.clone());
+        assert_eq!(parsed.panes, config.panes);
+        assert_eq!(parsed.inactive_pane_dim_alpha(), 76);
+    }
+
+    /// #1429: 使っていないセクションは書き出さない（`file_colors` と同じ扱い）。
+    #[test]
+    fn test_panes_absent_section_is_not_serialized() {
+        let toml_str = toml::to_string(&AppConfig::default()).expect("serialize");
+        assert!(!toml_str.contains("panes"), "{toml_str}");
     }
 
     #[test]

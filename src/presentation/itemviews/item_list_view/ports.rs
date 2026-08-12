@@ -158,6 +158,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
         // フォントはビューが theme から自前生成・破棄するため引数は使わない。
         self.apply_theme(theme);
     }
+    fn set_inactive_dim(&self, alpha: u8) {
+        self.set_inactive_dim(alpha);
+    }
     fn folder_index_at(&self, x: i32, y: i32) -> Option<usize> {
         self.folder_index_at(x, y)
     }

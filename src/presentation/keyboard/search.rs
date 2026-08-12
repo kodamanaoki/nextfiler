@@ -40,7 +40,7 @@ impl KeyboardHandler {
                 // 新規逆方向検索: 現在カーソル位置の1つ前から逆順に検索
                 let current_focused_index = {
                     let active_pane =
-                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
+                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
                     active_pane
                         .active_tab()
                         .list_view
@@ -84,7 +84,7 @@ impl KeyboardHandler {
 
                 let current_focused_index = {
                     let active_pane =
-                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
+                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
                     active_pane
                         .active_tab()
                         .list_view
@@ -94,7 +94,7 @@ impl KeyboardHandler {
                 let start_from_current = current_focused_index
                     .and_then(|idx| {
                         let active_pane =
-                            &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
+                            &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()];
                         active_pane
                             .active_tab()
                             .list_view
@@ -169,7 +169,7 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = SearchController::find_matching_item_before(state, start_from) {
-            let pane_index = state.ui.pane_manager.active_pane_index;
+            let pane_index = state.ui.pane_manager.active_pane_index();
             if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .list_view
@@ -205,7 +205,7 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = SearchController::find_matching_item_from(state, start_from) {
-            let pane_index = state.ui.pane_manager.active_pane_index;
+            let pane_index = state.ui.pane_manager.active_pane_index();
             if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .list_view

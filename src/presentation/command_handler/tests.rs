@@ -299,7 +299,7 @@ fn drive_bar_selection_navigates_active_pane_to_selected_drive() {
         "DriveBar 宛の通知はここで消費されるべき"
     );
 
-    let active_idx = setup.state.ui.pane_manager.active_pane_index;
+    let active_idx = setup.state.ui.pane_manager.active_pane_index();
     assert!(
         setup.state.ui.pane_manager.panes[active_idx]
             .active_tab()
@@ -339,7 +339,7 @@ fn drive_bar_non_selchange_notification_does_not_navigate() {
         "DriveBar 宛の通知はここで消費されるべき"
     );
 
-    let active_idx = setup.state.ui.pane_manager.active_pane_index;
+    let active_idx = setup.state.ui.pane_manager.active_pane_index();
     assert!(
         setup.state.ui.pane_manager.panes[active_idx]
             .active_tab()
@@ -405,7 +405,8 @@ fn pane_sync_to_other_navigates_the_other_pane_to_the_active_path() {
         "同期元のアクティブペインは動かないべき"
     );
     assert_eq!(
-        setup.state.ui.pane_manager.active_pane_index, 0,
+        setup.state.ui.pane_manager.active_pane_index(),
+        0,
         "同期でアクティブペインは移らないべき"
     );
 }

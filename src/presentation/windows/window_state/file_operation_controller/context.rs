@@ -19,7 +19,7 @@ pub struct OperationContext {
 
 impl OperationContext {
     pub fn from_state(state: &WindowState) -> Self {
-        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_idx = state.ui.pane_manager.active_pane_index();
         Self {
             active_fs: state.ui.pane_manager.panes[active_idx].get_current_fs(),
             history: state

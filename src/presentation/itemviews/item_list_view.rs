@@ -694,6 +694,14 @@ struct ViewState {
     dpi: u32,
     /// 配色。
     palette: Palette,
+    /// 非アクティブペインの減光量（#1429）。中身を描いたあとに [`Palette::bg`] をこの不透明度で
+    /// 被せる。**0 は減光しない**（既定・ハイコントラスト・アクティブペイン）。
+    ///
+    /// 「自分がアクティブか」はビューには分からない（フォーカスの有無では代用できない——
+    /// アプリが非アクティブ化されると両ペインがフォーカスを失い、ツリーも同じビュー実装を
+    /// 使っている）。値は [`PaneManager`](crate::presentation::windows::window_state::PaneManager)
+    /// が押し込む。
+    inactive_dim: u8,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
     /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
@@ -1362,6 +1370,7 @@ impl ItemListView {
             client_width: 0,
             dpi,
             palette: Palette::from_tokens(theme.colors()),
+            inactive_dim: 0,
             font,
             image_list: icon_helper::get_system_image_list(true),
             custom_image_list: None,
@@ -1651,6 +1660,20 @@ impl ItemListView {
 
         apply_window_dark_mode(self.handle, is_dark);
         update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの
+    /// 不透明度で、0 は減光しない。値が変わったときだけ再描画する（配る側は状態が動かなくても
+    /// 呼ぶため、毎回無効化すると 2 ペインぶんの全面再描画がナビゲーションのたびに走る）。
+    pub fn set_inactive_dim(&self, alpha: u8) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if state.inactive_dim == alpha {
+            return;
+        }
+        state.inactive_dim = alpha;
         self.invalidate();
     }
 

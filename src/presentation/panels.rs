@@ -90,7 +90,7 @@ impl PanelHost {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .map(|p| p.get_current_path().clone())
     }
 

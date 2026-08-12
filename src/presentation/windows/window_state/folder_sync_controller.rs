@@ -47,7 +47,7 @@ impl FolderSyncController {
             }
             return;
         }
-        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index();
         let other_index = if active_index == 0 { 1 } else { 0 };
         let source = &state.ui.pane_manager.panes[active_index];
         let target = &state.ui.pane_manager.panes[other_index];

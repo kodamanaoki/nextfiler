@@ -14,7 +14,7 @@ impl ViewSettingsController {
     /// Tree（左ペイン）や list_view 不在時は何もせず `false`。
     pub fn toggle_content_view_mode(state: &mut WindowState) -> bool {
         use crate::presentation::itemviews::item_list_view::ViewMode;
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         // pane/lv の不変借用はこのブロックに閉じ、view_id と新モードだけ持ち出してから
         // roles_updater を可変借用する。
         let (view_id, new_mode, want_sync_status) = {
@@ -64,7 +64,7 @@ impl ViewSettingsController {
     /// false）を返す。[`toggle_show_hidden`](Self::toggle_show_hidden) の反転元とメニューの
     /// チェック表示（#1266）はここを共有する。ペイン不在（テスト）では `false`。
     pub fn current_show_hidden(state: &WindowState) -> bool {
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
@@ -95,7 +95,7 @@ impl ViewSettingsController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .and_then(|p| p.active_tab().list_view.as_ref())
             .and_then(|lv| lv.icon_size())
             .unwrap_or_default()
@@ -176,7 +176,7 @@ impl ViewSettingsController {
     ) -> bool {
         Self::set_display_ladder(
             state,
-            state.ui.pane_manager.active_pane_index,
+            state.ui.pane_manager.active_pane_index(),
             crate::presentation::itemviews::item_list_view::ViewMode::Grid,
             size,
             false,
@@ -193,7 +193,7 @@ impl ViewSettingsController {
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index)
+            .get(state.ui.pane_manager.active_pane_index())
             .and_then(|p| p.active_tab().list_view.as_ref())
             .and_then(|lv| lv.group_role())
     }
@@ -205,7 +205,7 @@ impl ViewSettingsController {
     /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
     /// `persist_*` が保存しないため一時的な切替に留まる。
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return;
@@ -228,7 +228,7 @@ impl ViewSettingsController {
     /// 反転後の値（表示する＝`true`）を返す。`config_repository` 未設定（テスト）でもトグルは効かないが
     /// no-op で安全に返す。検索結果（`search://`）は永続化されないため一時的な切替に留まる。
     pub fn toggle_show_hidden(state: &mut WindowState) -> bool {
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
@@ -296,7 +296,7 @@ impl ViewSettingsController {
         if column == columns::NAME {
             return;
         }
-        let pane_index = state.ui.pane_manager.active_pane_index;
+        let pane_index = state.ui.pane_manager.active_pane_index();
         // ビューから現在の可視集合を取り、トグルして適用。適用後の正規化済み集合を保存に使う
         // （ビューの実表示と config を一致させる）。
         let (view_id, normalized) = {

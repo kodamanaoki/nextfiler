@@ -250,7 +250,7 @@ impl HomeController {
             return;
         };
         // 起動元のペインを操作対象にする（既存経路はアクティブペインを見るため）。
-        state.ui.pane_manager.active_pane_index = pane_index;
+        state.ui.pane_manager.set_active_pane_index(pane_index);
         if card.is_file {
             super::FileExecuteController::open_file_item(
                 state,

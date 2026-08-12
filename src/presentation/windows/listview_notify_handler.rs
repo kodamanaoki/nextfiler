@@ -264,7 +264,7 @@ fn handle_drop(state: &mut WindowState, window: HWND, pane_index: usize) {
 /// フォーカス獲得（`ILVN_GOT_FOCUS`）: アクティブペインを切り替え、フォーカス追跡を更新する。
 /// ネイティブ ListView の `NM_SETFOCUS` + `NM_CLICK`（アクティブペイン化）相当。
 fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hwnd_from: HWND) {
-    state.ui.pane_manager.active_pane_index = pane_index;
+    state.ui.pane_manager.set_active_pane_index(pane_index);
     state.ui.layout_state.last_focused_pane =
         crate::presentation::windows::window_state::FocusedPane::ListView;
     state.ui.last_focused_hwnd = Some(hwnd_from);
@@ -418,7 +418,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
         StatusUiController::update_ui_state(state);
     }
 
-    state.ui.pane_manager.active_pane_index = pane_index;
+    state.ui.pane_manager.set_active_pane_index(pane_index);
     let active_idx = pane_index;
 
     let Some(item) = state.ui.pane_manager.panes[active_idx]
@@ -504,7 +504,7 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
         LoginTarget, confirm_login_if_needed,
     };
 
-    let active_idx = state.ui.pane_manager.active_pane_index;
+    let active_idx = state.ui.pane_manager.active_pane_index();
     if item_path == ONEDRIVE_PERSONAL_PATH {
         confirm_login_if_needed(state, window, LoginTarget::OneDrivePersonal);
         return;
@@ -535,7 +535,7 @@ pub(crate) fn open_pinned_listing_item(state: &mut WindowState, window: HWND, it
         handle_cloud_root_child_activated(state, window, item_path);
         return;
     }
-    let active_idx = state.ui.pane_manager.active_pane_index;
+    let active_idx = state.ui.pane_manager.active_pane_index();
     let target = VirtualPath::from_string(item_path);
     NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
 }
@@ -546,7 +546,7 @@ fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item
         confirm_google_drive_login_if_needed, confirm_login_if_needed,
     };
 
-    let active_idx = state.ui.pane_manager.active_pane_index;
+    let active_idx = state.ui.pane_manager.active_pane_index();
 
     // SharePoint 疑似ルートは未認証ならログイン確認、認証済みなら疑似 FS へナビゲート。
     if item_path == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH {
