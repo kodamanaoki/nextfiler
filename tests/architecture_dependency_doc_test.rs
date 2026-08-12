@@ -34,13 +34,19 @@ fn repo_root() -> PathBuf {
 struct Measured {
     /// production code から `crate::infrastructure` を参照しているファイル。表と照合する集合。
     real: BTreeSet<String>,
-    /// 出現はするが doc コメントのリンクだけで、コード上の依存ではないファイル。
+    /// production 参照が無く、doc コメントのリンクとして出現するファイル。
     doc_only: BTreeSet<String>,
-    /// 出現が `#[cfg(test)]` 配下だけのファイル。**現状は空**で、文書側にも受け皿が無い
-    /// （`test_only_references_are_absent` を参照）。
+    /// production 参照が無く、`#[cfg(test)]` 配下に出現するファイル。**現状は空**で、
+    /// 文書側にも受け皿が無い（`test_only_references_are_absent` を参照）。
+    ///
+    /// `doc_only` とは**排他ではない**。doc コメントを既に持つファイルへテスト専用の参照が
+    /// 足されると、排他分類では `doc_only` 側へ吸収されて検出をすり抜ける（PR#1549 の指摘）。
     test_only: BTreeSet<String>,
     /// `*_test*` を含むパス（`job_manager_test/` 配下）。テストコードなので依存に数えない。
     test_code: BTreeSet<String>,
+    /// `*_test*` 以外で `crate::infrastructure` が出現したファイル。件数の照合に使う。
+    /// 上の 3 つは重なりうるので、数はこちらで数える。
+    non_test_files: BTreeSet<String>,
 }
 
 impl Measured {
@@ -52,7 +58,7 @@ impl Measured {
 
     /// `job_manager_test/` 配下を除いたファイル数。
     fn non_test(&self) -> usize {
-        self.real.len() + self.doc_only.len() + self.test_only.len()
+        self.non_test_files.len()
     }
 }
 
@@ -81,18 +87,23 @@ fn measure() -> Measured {
             continue;
         }
 
-        // 消去法で doc コメント扱いにはしない。コメント行に出現しないまま production 行にも
-        // 出現しない＝`#[cfg(test)]` 配下だけの参照で、文書側の分類（doc コメント / 実依存）の
-        // どちらでもない。混ぜると「doc コメント一覧へ足せ」という誤った指示が出る。
-        let in_production = production_lines(&text).iter().any(|l| l.contains(NEEDLE));
-        let in_comment = text
-            .lines()
-            .any(|l| l.trim_start().starts_with("//") && l.contains(NEEDLE));
-        if in_production {
+        measured.non_test_files.insert(rel.clone());
+
+        let kinds = classify_lines(&text);
+        let hit = |lines: &[&str]| lines.iter().any(|l| l.contains(NEEDLE));
+        if hit(&kinds.production) {
             measured.real.insert(rel);
-        } else if in_comment {
-            measured.doc_only.insert(rel);
-        } else {
+            continue;
+        }
+
+        // production 参照が無いファイルでは、doc コメントとテスト専用領域を**独立に**記録する。
+        // 消去法（コメントに出れば doc、出なければテスト）にすると、doc コメントを既に持つ
+        // ファイルへテスト専用の参照が足されたときに doc 側へ吸収され、文書の
+        // 「doc コメントのリンクだけ」という記述が黙って嘘になる。
+        if hit(&kinds.comment) {
+            measured.doc_only.insert(rel.clone());
+        }
+        if hit(&kinds.test_region) {
             measured.test_only.insert(rel);
         }
     }
@@ -119,14 +130,26 @@ fn relative_to(base: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// production code とみなす行だけを返す。除外するのは次の 2 つ。
+/// ファイルの各行を 3 つに振り分けた結果。`#[cfg(test)]` 等の属性行だけはどこにも入らない
+/// （`crate::infrastructure` を含みえないため）。
+#[derive(Default)]
+struct LineKinds<'a> {
+    /// production code。ここの `crate::infrastructure` が実依存。
+    production: Vec<&'a str>,
+    /// 行頭（インデントを除く）が `//` の行。doc コメントのリンクと通常のコメント。
+    comment: Vec<&'a str>,
+    /// 列 0 の `#[cfg(test)]` が付いた項目の本体にある、コメントでない行。
+    test_region: Vec<&'a str>,
+}
+
+/// 行を production / コメント / テスト専用領域へ振り分ける。
 ///
-/// 1. **行頭（インデントを除く）が `//` の行** — `//!` / `///` の doc コメントのリンクと、
-///    通常のコメント。`crate::infrastructure` の型を doc リンクで指しているだけの箇所は
-///    コンパイル後の依存にならないので、実依存に数えない。
-/// 2. **列 0 の `#[cfg(test)]` が付いた項目の本体** — `mod tests { … }` などのテスト専用領域。
+/// - **コメント行** — `//!` / `///` の doc コメントのリンクと、通常のコメント。
+///   `crate::infrastructure` の型を doc リンクで指しているだけの箇所はコンパイル後の
+///   依存にならないので、実依存に数えない。
+/// - **テスト専用領域** — 列 0 の `#[cfg(test)]` が付いた項目の本体（`mod tests { … }` など）。
 ///
-/// 2 は**ヒューリスティック**で、次の 2 つの現状の慣習に依存している。
+/// テスト専用領域の判定は**ヒューリスティック**で、次の 2 つの現状の慣習に依存している。
 ///
 /// - `#[cfg(test)]` が付いたトップレベル項目の閉じ `}` は列 0 にある（rustfmt がそう整形する）
 /// - テスト専用領域の中に、production code が混ざらない
@@ -144,9 +167,10 @@ fn relative_to(base: &Path, path: &Path) -> String {
 /// `navigator/filesystem_router.rs` は 20 行目の構造体フィールドに `#[cfg(test)]` が付いており、
 /// そこで打ち切ると 1100 行近い本体が丸ごと視界から消えて、後から足された実依存を
 /// 恒久的に見落とす。
-fn production_lines(text: &str) -> Vec<&str> {
+fn classify_lines(text: &str) -> LineKinds<'_> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::new();
+    let mut kinds = LineKinds::default();
+    let is_comment = |l: &str| l.trim_start().starts_with("//");
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -161,7 +185,7 @@ fn production_lines(text: &str) -> Vec<&str> {
                 break;
             }
             if lines[item].trim_end().ends_with(';') {
-                // 本体が別ファイルにあるモジュール宣言。ここには読み飛ばす中身が無い。
+                // 本体が別ファイルにあるモジュール宣言。ここには振り分ける中身が無い。
                 i = item + 1;
                 continue;
             }
@@ -170,16 +194,28 @@ fn production_lines(text: &str) -> Vec<&str> {
             while end < lines.len() && lines[end].trim_end() != "}" {
                 end += 1;
             }
-            i = (end + 1).min(lines.len());
+            let stop = (end + 1).min(lines.len());
+            for &l in &lines[item..stop] {
+                // 領域の中でもコメントはコメントとして数える。テスト関数に付いた doc コメントの
+                // リンクを「テスト専用の実参照」と誤って報告しないため。
+                if is_comment(l) {
+                    kinds.comment.push(l);
+                } else {
+                    kinds.test_region.push(l);
+                }
+            }
+            i = stop;
             continue;
         }
 
-        if !line.trim_start().starts_with("//") {
-            out.push(line);
+        if is_comment(line) {
+            kinds.comment.push(line);
+        } else {
+            kinds.production.push(line);
         }
         i += 1;
     }
-    out
+    kinds
 }
 
 // ---------------------------------------------------------------------------
@@ -357,17 +393,22 @@ fn doc_comment_only_list_matches_source() {
     }
 }
 
-/// `#[cfg(test)]` 配下だけで `crate::infrastructure` を参照するファイルが無いこと。
+/// production 参照を持たないまま `#[cfg(test)]` 配下で `crate::infrastructure` を参照する
+/// ファイルが無いこと。
 ///
 /// 文書側の分類は「doc コメントのリンクだけ」と「実依存」の 2 つしかなく、`19 = 3 + 6 + 10`
 /// という内訳もそれを前提にしている。テスト専用の参照はどちらでもないので、現れたら
 /// 文書の分類そのものを見直す必要がある。落とすのはその判断を人へ戻すため。
+///
+/// doc コメントを既に持つファイルも対象に含む。`doc_only` と排他にすると、そちらへ吸収されて
+/// 「doc コメントのリンクだけ」という文書の記述が黙って嘘になる（PR#1549 の指摘）。
 #[test]
 fn test_only_references_are_absent() {
     let measured = measure();
     assert!(
         measured.test_only.is_empty(),
-        "次のファイルは `#[cfg(test)]` 配下でだけ `{NEEDLE}` を参照している: {:?}\n\
+        "次のファイルは production code から `{NEEDLE}` を参照しないまま、`#[cfg(test)]` 配下で\
+         参照している: {:?}\n\
          docs/architecture.md の「意図された依存」節はこの分類を持たない。\
          実依存の表にも doc コメントの列挙にも入れず、節の内訳（`19 = 3 + 6 + 10` の形）へ\
          テスト専用の参照という区分を足したうえで、このテストも追随させる",
