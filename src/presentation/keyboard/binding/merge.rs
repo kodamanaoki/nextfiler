@@ -244,6 +244,38 @@ mod tests {
         assert!(intercept_in_view_of(&table, KEY_F));
     }
 
+    /// `Ctrl` 専用の割当が横取りされて dispatch へ届く（#1574）。
+    ///
+    /// かつては横取り判定が `Ctrl` 束縛を一律に除外していたため、`Ctrl+F6` のように**そのキーに
+    /// 非 `Ctrl` 束縛が無い**割当は横取りされず、コントロール既定へ素通しして終わっていた
+    /// （`is_reserved` にも該当しないので起動時の警告も出ない）。
+    ///
+    /// 併せて、`Shift` 段の割当と違い**単押しを巻き添えにしない**ことも見る
+    /// （`binding_a_shift_chord_also_swallows_the_plain_key` と対になるテスト）。レーンを分けず
+    /// `Ctrl` 束縛を `intercept_in_view_of` へ混ぜて直すと、ここが落ちる。
+    #[test]
+    fn binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
+        use super::super::{intercept_ctrl_in_view_of, intercept_in_view_of};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F6;
+        // 既定では `F6` はどちらのレーンにも載らない空きキー。
+        assert!(!intercept_in_view_of(super::super::BINDINGS, VK_F6.0));
+        assert!(!intercept_ctrl_in_view_of(super::super::BINDINGS, VK_F6.0));
+
+        let table = build_effective(&config_with(&[("Ctrl+F6", "toggle-hidden")]));
+        // Ctrl 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
+        assert!(intercept_ctrl_in_view_of(&table, VK_F6.0));
+        assert_eq!(
+            command_for_in(&table, Chord::ctrl(VK_F6.0), Scope::List),
+            Some(menu::IDM_VIEW_SHOW_HIDDEN)
+        );
+        // 単押しの `F6` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
+        assert_eq!(
+            command_for_in(&table, Chord::plain(VK_F6.0), Scope::List),
+            None
+        );
+        assert!(!intercept_in_view_of(&table, VK_F6.0));
+    }
+
     /// `F11` を拾い直せること（#1531 の移行手段）。プレビューを `F3` へ一本化した際に `F11` は
     /// 予約からも既定束縛からも外れたので、従来の手癖で使いたい利用者は 1 行書けば戻せる。
     /// 予約のままだとこの上書きは `is_reserved` に弾かれて表へ入らない。

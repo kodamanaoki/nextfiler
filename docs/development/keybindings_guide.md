@@ -43,10 +43,10 @@ src/presentation/keyboard/
 | `navigation.rs` | `Enter` / `Backspace` / `Tab` / `Esc` の特殊段（`handle_navigation`）。Omnibar 各モード連携・アドレス入力の正規化・SMB 接続・D&D 中止・フォーカス巡回などのフォーカス文脈カスケードを持つ。`Tab` の巡回順（コマンドバー → ツリー → 各ペイン, #827）は `TabCycle` が唯一の定義元。 |
 | `search.rs` | インクリメンタルサーチの特殊段（`handle_search`）と、前方 / 後方への再ジャンプ。 |
 | `tab_ops.rs` | タブの追加 / クローズ / 切替の実処理。`Ctrl` 併用のタブ操作コマンドの実行先。 |
-| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名の引き当て `command_for_name`、chord の引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。コマンドごとの `scope` / `category` は `command_registry` が持つ（#1530）。 |
+| `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名の引き当て `command_for_name`、chord の引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_ctrl_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。コマンドごとの `scope` / `category` は `command_registry` が持つ（#1530）。 |
 | `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
 | `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る（`build_effective`）。バリデーションと警告。 |
-| `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出）の判定。 |
+| `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出。修飾なし / `Shift` と `Ctrl` の 2 レーンを引く）の判定。 |
 | `handlers.rs` | `KeyHandler`（キーイベント処理の共通インターフェース）と `KeyboardStateProvider`（フォーカス / キー状態の注入点。テストで差し替える）のトレイト定義。 |
 | `handlers/` | `KeyHandler` を実装したフォーカス先ごとの前段。`KeyEventFilter` がフォーカスから 1 つ選んで呼ぶ。 |
 
@@ -69,6 +69,8 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       各ハンドラは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
     │       リスト・ツリーは is_(tree_)navigation_key を先に見て素通しし、
     │       残りを should_handle_in_list_view（束縛テーブル由来）で横取りする。
+    │       ここは修飾でレーンが分かれ、intercept_in_view（修飾なし / Shift）と
+    │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 2 つを引く。
     │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
     │     使い、binding::intercept_alt_in_view に載るキーをリスト / ツリーから直接転送する
     │     （Omnibar のフィルタ系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
@@ -105,12 +107,34 @@ dispatch()  特殊段 → 束縛テーブル の順
 段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。**`Alt` は外しません**
 （外すと `Alt`+英字がメニューバーのニーモニックを奪うため）。詳細は `binding.rs` の doc コメント参照。
 
+### 横取りの 3 レーン
+
+横取り判定は**押している修飾でレーンが分かれます**。どのレーンも束縛テーブルから導出するので、
+`BINDINGS` を編集すればそのまま追随します。
+
+| レーン | 判定 | 引く場所 |
+| :--- | :--- | :--- |
+| 修飾なし / `Shift` | `binding::intercept_in_view` | `should_handle_in_list_view` |
+| `Ctrl` 併用 | `binding::intercept_ctrl_in_view` | 同上（**`Ctrl` 押下時のみ**） |
+| `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` 経路） |
+
+レーンを分ける理由は、**修飾専用の割当が単独押下を奪わないようにする**ためです。`Ctrl` 束縛を
+修飾なしのレーンへ混ぜると、`Ctrl+PageUp`（タブ切替）の存在だけで単押しの `PageUp` が
+コントロール既定のページ移動を失います。逆にレーンが無いと、`Ctrl` 専用の割当がそのキーに
+非 `Ctrl` の束縛が無い限り届きません（#1574 で塞いだ穴。`Alt` は最初から専用レーンがあったため
+効いており、非対称になっていました）。
+
+各レーンの判定は **vkey 単位で `Shift` を見ません**。そのため `Shift+F` だけを割り当てると単押しの
+`F` も横取り対象になり、未束縛のまま飲み込まれます（`Ctrl+Shift+F6` と `Ctrl+F6` の関係も同じ）。
+`Shift` まで見て絞ると、今度は修飾フォールバック（`Ctrl+Shift+Delete` → `Shift+Delete`）が横取りの
+手前で切れるので、この粗さは意図的です。
+
 ### Alt 併用キー（#1037）
 
 `Alt` 併用キーは `WM_KEYDOWN` ではなく **`WM_SYSKEYDOWN`** で届くため、`WM_KEYDOWN` 用の
-横取り判定（`intercept_in_view` → `should_handle_in_list_view`）には載せません。代わりに
-`binding::intercept_alt_in_view` を `KeyEventFilter` が直接引き、リスト / ツリーにフォーカスが
-あるときだけメインウィンドウへ転送します。
+横取り判定（`intercept_in_view` / `intercept_ctrl_in_view` → `should_handle_in_list_view`）には
+載せません。代わりに `binding::intercept_alt_in_view` を `KeyEventFilter` が直接引き、
+リスト / ツリーにフォーカスがあるときだけメインウィンドウへ転送します。
 
 横取りしたメッセージはそのまま消費して構いません（`DefWindowProc` へ通す必要はない）。「`Alt`
 併用キーを飲み込むと `Alt` 解放でメニューバーが開くのでは」という懸念は実機で否定済みで、
@@ -218,9 +242,9 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 `batch-rename` / `copy-parent-path` / `toggle-hidden`）。「既定キーを外す」ことは
 「二度と割り当てられなくする」ことではありません。
 
-これだけで横取り判定（`intercept_in_view`）とディスパッチ（`command_for`）の両方に反映されます。
-かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別 `match` への個別登録は
-不要です（#878 で束縛テーブル 1 か所へ集約済み）。
+これだけで横取り判定（[§ 横取りの 3 レーン](#横取りの-3-レーン)）とディスパッチ（`command_for`）の
+両方に反映されます。かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別
+`match` への個別登録は不要です（#878 で束縛テーブル 1 か所へ集約済み）。
 
 > **例外: 素通し集合に載っているキーは束縛しても動きません（#1044）。**
 > `key_mapping.rs` の `is_navigation_key` / `is_tree_navigation_key` に載るキーは、
@@ -231,6 +255,11 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 > 載っていないことも確認してください。** 逆に、コントロール既定（`↑`/`↓`/`PageUp`/`PageDown` 等）を
 > 残したいキーはここへ載せます。`is_(tree_)navigation_key` は「コマンドを持たせないキー」の集合
 > だと考えるのが正確です。
+>
+> **この素通しは修飾を見ません。** したがって `Ctrl` レーン（#1574）でも矢印キーは届きません
+> （`Alt+←` / `Alt+→` だけは `KeyEventFilter` が別経路で転送するので効きます）。`PageUp` /
+> `PageDown` の `Ctrl` 版が効くのは `GlobalKeyHandler` が手前で拾っているからで、素通し集合を
+> 抜けているわけではありません。修飾付きの割当も届くようにするかは #1575 で検討中です。
 
 ### ステップ 4: `CommandHandler` に実装を配線する
 
@@ -280,7 +309,7 @@ dispatch_commands! {
 
 - 起動時に [`binding::init_from_config`](../../src/presentation/keyboard/binding.rs) が
   `merge::build_effective` で既定表へ config を重ね、実効表を `OnceLock` へ格納します。
-  `command_for` / `intercept_in_view` はこの実効表（未初期化時は `BINDINGS`）を引きます。
+  `command_for` と横取りの 3 レーンはこの実効表（未初期化時は `BINDINGS`）を引きます。
 - chord 文字列の書式は [`config.toml.example`](../../config.toml.example) と
   [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41)、
   値に書けるコマンド名の一覧は [commands.md](../specs/operations/commands.md) を参照
