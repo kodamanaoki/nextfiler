@@ -1200,6 +1200,14 @@ pub struct WindowConfig {
     pub is_dual_pane: bool,
     pub show_tree_view: bool,
     pub splitter_pos: Option<f32>,
+    /// ツリービューの幅（作業幅に対する比率、#1420）。`None` は既定（`LayoutState` の
+    /// `tree_splitter_pos` 既定）を使う。ユーザーが splitter で変えた値をここへ保存する。
+    ///
+    /// 幅そのもの（px）ではなく比率で持つのは `splitter_pos` と同じ理由で、ウィンドウ幅や
+    /// モニターが変わっても比率のまま追随するため。読み出し時は `sanitize_splitter_pos` で
+    /// ドラッグと同じ範囲へ丸める（手で範囲外を書いてもレイアウトが壊れない）。
+    #[serde(default)]
+    pub tree_splitter_pos: Option<f32>,
     pub left_pane_path: Option<String>,
     pub right_pane_path: Option<String>,
     pub left_tabs: Option<Vec<String>>,
@@ -1249,6 +1257,7 @@ impl Default for WindowConfig {
             is_dual_pane: false,
             show_tree_view: true,
             splitter_pos: None,
+            tree_splitter_pos: None,
             left_pane_path: None,
             right_pane_path: None,
             left_tabs: None,

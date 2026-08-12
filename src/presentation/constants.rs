@@ -37,6 +37,18 @@ pub mod layout {
     pub const TAB_CONTROL_HEIGHT: i32 = 32;
     pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
 
+    // splitter の分割比が取りうる範囲。**ドラッグ時のクランプと config からの復元が同じ値を
+    // 見る**ようにここへ置く（#1420）。別々に持つと、片方だけ動かしたときに「手で config を
+    // 書けばドラッグでは作れない比率にできる」状態がしれっとできる。
+    /// ツリー幅（作業幅に対する比率）の下限。
+    pub const TREE_SPLITTER_MIN: f32 = 0.1;
+    /// ツリー幅の上限。ツリーが一覧を押し潰さないよう半分で止める。
+    pub const TREE_SPLITTER_MAX: f32 = 0.5;
+    /// 2 ペイン分割比（コンテンツ幅に対する比率）の下限。
+    pub const PANE_SPLITTER_MIN: f32 = 0.1;
+    /// 2 ペイン分割比の上限。
+    pub const PANE_SPLITTER_MAX: f32 = 0.9;
+
     pub const MIN_WINDOW_WIDTH: i32 = 640;
     pub const MIN_WINDOW_HEIGHT: i32 = 480;
 

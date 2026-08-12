@@ -412,6 +412,8 @@ impl LayoutController {
 
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
+            // ツリー幅（#1420）。ペイン分割比・プレビュー幅と同じ経路で永続化する。
+            config.window.tree_splitter_pos = Some(state.ui.layout_state.tree_splitter_pos);
             // プレビューペイン（#796）の表示状態/幅（論理px）を永続化する。
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
@@ -684,6 +686,38 @@ mod tests {
                 "ペイン {i} のタブバーへ届いていない"
             );
         }
+    }
+
+    /// ツリー幅・ペイン分割比・プレビュー幅が `save_config` で config へ載る（#1420）。
+    ///
+    /// ツリー幅だけ書き忘れていたのが #1420 の中身なので、**3 つまとめて**確認する。片方だけ
+    /// 見るテストにすると、次に幅を足したときに同じ書き忘れを繰り返しても緑のままになる。
+    #[test]
+    fn the_splitter_positions_are_written_to_the_config() {
+        use crate::infrastructure::config_repository::ConfigRepository;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use std::sync::Arc;
+
+        let config_file = tempfile::NamedTempFile::new().unwrap();
+        let mut state = create_test_state();
+        state.services.config_repository = Some(Arc::new(ConfigRepository::new(
+            config_file.path().to_str().unwrap(),
+        )));
+
+        state.ui.layout_state.tree_splitter_pos = 0.42;
+        state.ui.layout_state.pane_splitter_pos = 0.37;
+        state.ui.layout_state.preview_width_px = 456;
+
+        LayoutController::save_config(&state, None);
+
+        let saved = state.services.config_repository.as_ref().unwrap().load();
+        assert_eq!(
+            saved.window.tree_splitter_pos,
+            Some(0.42),
+            "ツリー幅が保存されていない"
+        );
+        assert_eq!(saved.window.splitter_pos, Some(0.37));
+        assert_eq!(saved.window.preview_width, Some(456));
     }
 
     /// 単一パスが保存対象として残るか。

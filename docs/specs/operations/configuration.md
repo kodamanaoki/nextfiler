@@ -66,7 +66,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `is_maximized` | `bool` | `false` | 最大化状態 |
 | `is_dual_pane` | `bool` | `false` | 2 画面分割の有無 |
 | `show_tree_view` | `bool` | `true` | ツリービュー（サイドバー）の表示 |
-| `splitter_pos` | `Option<f32>` | `None` | 左右ペインのスプリッター位置（比率） |
+| `splitter_pos` | `Option<f32>` | `None` | 左右ペインのスプリッター位置（比率）。`None` は 0.5。読み出し時に 0.1〜0.9 へクランプ |
+| `tree_splitter_pos` | `Option<f32>` | `None` | ツリービューの幅（作業幅に対する比率）。`None` は 0.25。読み出し時に 0.1〜0.5 へクランプ（非有限値は既定へ） |
 | `left_pane_path` / `right_pane_path` | `Option<String>` | `None` | 各ペインの表示パス |
 | `left_tabs` / `right_tabs` | `Option<Vec<String>>` | `None` | 各ペインのタブ一覧（パス） |
 | `left_active_tab_index` / `right_active_tab_index` | `Option<usize>` | `None` | 各ペインのアクティブタブ |
@@ -599,6 +600,7 @@ is_maximized = false
 is_dual_pane = true
 show_tree_view = true
 splitter_pos = 0.5
+tree_splitter_pos = 0.25
 preview_visible = true
 preview_width = 320
 collapsed_tree_sections = ["drives://"]
