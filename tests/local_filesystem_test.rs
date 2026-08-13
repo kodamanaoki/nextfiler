@@ -8,33 +8,14 @@
 
 use nextfiler::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use nextfiler::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+use nextfiler::infrastructure::com_scope::ComScope;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use tempfile::tempdir;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-
-struct ComGuard;
-
-impl ComGuard {
-    fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        ComGuard
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
 
 /// 作成 → 列挙 → コピー → 削除を公開 API だけで一巡させる。
 #[test]
 fn public_api_drives_local_filesystem_round_trip() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = tempdir().expect("Failed to create temp dir");
     let root = temp_dir.path();
     let fs = LocalFileSystem::new();

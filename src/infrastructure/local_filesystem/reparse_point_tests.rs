@@ -9,32 +9,13 @@
 //! 材料にするため、両方から使えるところへ置いた。
 
 use super::*;
+use crate::infrastructure::com_scope::ComScope;
 use crate::tests::links::{
     is_reparse_point, link_is_gone, make_junction, try_dir_symlink, try_file_symlink,
 };
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-
-struct ComGuard;
-
-impl ComGuard {
-    fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        ComGuard
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
 
 /// リンク先の実体一式。`target_dir/payload.txt` と `target_file` が無傷かどうかで
 /// 「リンクを辿って壊したか」を判定する。
@@ -116,7 +97,7 @@ fn assert_close(actual: SystemTime, expected: SystemTime, what: &str) {
 /// ごみ箱削除（D）はジャンクション自体だけを消し、リンク先の中身を巻き込まない。
 #[test]
 fn trash_delete_of_a_junction_keeps_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let link = fx.root.join("J");
     make_junction(&link, &fx.target_dir);
@@ -132,7 +113,7 @@ fn trash_delete_of_a_junction_keeps_the_link_target() {
 /// 完全削除（Shift+D）も同じくジャンクション自体だけを消す。
 #[test]
 fn permanent_delete_of_a_junction_keeps_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let link = fx.root.join("J");
     make_junction(&link, &fx.target_dir);
@@ -152,7 +133,7 @@ fn permanent_delete_of_a_junction_keeps_the_link_target() {
 #[test]
 fn deleting_a_folder_that_contains_a_junction_keeps_the_link_target() {
     for permanent in [false, true] {
-        let _com = ComGuard::new();
+        let _com = ComScope::new();
         let fx = Fixture::new();
         let outer = fx.root.join("outer");
         std::fs::create_dir(&outer).expect("outer");
@@ -178,7 +159,7 @@ fn deleting_a_folder_that_contains_a_junction_keeps_the_link_target() {
 /// ディレクトリシンボリックリンクでも、ごみ箱削除・完全削除ともリンク自体だけを消す。
 #[test]
 fn delete_of_a_directory_symlink_keeps_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
 
     let trashed = fx.root.join("DS_trash");
@@ -202,7 +183,7 @@ fn delete_of_a_directory_symlink_keeps_the_link_target() {
 /// ファイルシンボリックリンクの削除でも、リンク先ファイルは残る。
 #[test]
 fn delete_of_a_file_symlink_keeps_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
 
     let trashed = fx.root.join("FS_trash.txt");
@@ -231,7 +212,7 @@ fn delete_of_a_file_symlink_keeps_the_link_target() {
 /// 「リンク先が動いていない」側が落ちる（実測でリンク先の更新日時が新日時に書き換わった）。
 #[test]
 fn update_timestamps_on_a_junction_does_not_touch_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let link = fx.root.join("J");
     make_junction(&link, &fx.target_dir);
@@ -263,7 +244,7 @@ fn update_timestamps_on_a_junction_does_not_touch_the_link_target() {
 /// ファイルシンボリックリンクでも、変更対象はリンク自体でリンク先は動かない。
 #[test]
 fn update_timestamps_on_a_file_symlink_does_not_touch_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let link = fx.root.join("FS.txt");
     if !try_file_symlink(&link, &fx.target_file) {
@@ -292,7 +273,7 @@ fn update_timestamps_on_a_file_symlink_does_not_touch_the_link_target() {
 /// （リンク自体）と食い違わないために必要（#1402）。
 #[test]
 fn read_timestamps_returns_the_links_own_timestamps() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let link = fx.root.join("J");
     make_junction(&link, &fx.target_dir);
@@ -322,7 +303,7 @@ fn read_timestamps_returns_the_links_own_timestamps() {
 /// ボリュームをまたぐ移動は測っていないので、ここでは何も主張しない。
 #[test]
 fn copy_and_move_of_a_junction_keep_the_link_target() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fx = Fixture::new();
     let dest = fx.root.join("dest");
     std::fs::create_dir(&dest).expect("dest");

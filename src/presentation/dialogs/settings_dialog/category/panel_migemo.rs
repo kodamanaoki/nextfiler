@@ -230,11 +230,8 @@ impl SettingsPanel for MigemoPanel {
 /// 拡張子で絞らない——配布されている辞書のファイル名は `migemo-dict`（拡張子なし）で、
 /// 絞ると既定の一覧に**何も出ない**。
 fn browse_dictionary(parent: HWND) -> Option<String> {
-    use windows::Win32::Foundation::S_OK;
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, CoUninitialize,
-    };
+    use crate::infrastructure::com_scope::ComScope;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 
@@ -254,9 +251,8 @@ fn browse_dictionary(parent: HWND) -> Option<String> {
             pszSpec: w!("*.*"),
         }];
 
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let should_uninit = hr == S_OK;
-        let result = (|| -> Option<String> {
+        let _com = ComScope::new();
+        (|| -> Option<String> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let _ = dialog.SetTitle(windows::core::PCWSTR(title.as_ptr()));
@@ -272,11 +268,7 @@ fn browse_dictionary(parent: HWND) -> Option<String> {
             let path = String::from_utf16_lossy(slice);
             CoTaskMemFree(Some(pwstr.0 as *const _));
             Some(path)
-        })();
-        if should_uninit {
-            CoUninitialize();
-        }
-        result
+        })()
     }
 }
 

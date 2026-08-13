@@ -6,8 +6,9 @@
 //!
 //! `IShellLinkW` で対象パスを指す `.lnk` を作り、`IPersistFile::Save` で保存する。逆向きに
 //! `IPersistFile::Load` + `IShellLinkW::Resolve` で既存の `.lnk` が指す先を読み取る。COM
-//! （アパートメントスレッド）初期化済みのスレッドから呼ぶこと（ジョブ実行スレッドは `ComGuard`
-//! で初期化済み、UI スレッドは `OleInitialize` 済み）。
+//! （アパートメントスレッド）初期化済みのスレッドから呼ぶこと（ジョブ実行スレッドは
+//! [`ComScope`](crate::infrastructure::com_scope::ComScope) で初期化済み、UI スレッドは
+//! `OleInitialize` 済み）。
 //!
 //! シェル API へ渡せるのはローカル物理パスだけ（クラウド／アーカイブの URL 形パスは不可）
 //! なので、それ以外の FS 上のリンクファイルは
@@ -270,21 +271,9 @@ pub(crate) fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::com_scope::ComScope;
     use crate::tests::mocks::MockFileSystem;
     use std::sync::Arc;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-
-    /// テストスレッドで COM を初期化して `f` を実行する（既に初期化済みなら S_FALSE で無害）。
-    fn with_com<T>(f: impl FnOnce() -> T) -> T {
-        unsafe {
-            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let result = f();
-            if initialized {
-                CoUninitialize();
-            }
-            result
-        }
-    }
 
     #[test]
     fn creates_lnk_file_pointing_to_target() {
@@ -293,11 +282,10 @@ mod tests {
         std::fs::write(&target, b"hi").unwrap();
         let lnk = dir.path().join("target.txt - shortcut.lnk");
 
-        with_com(|| {
-            let r = create_shortcut(&target, &lnk);
-            assert!(r.is_ok(), "create_shortcut failed: {r:?}");
-            assert!(lnk.exists(), ".lnk が作成されていない");
-        });
+        let _com = ComScope::new();
+        let r = create_shortcut(&target, &lnk);
+        assert!(r.is_ok(), "create_shortcut failed: {r:?}");
+        assert!(lnk.exists(), ".lnk が作成されていない");
     }
 
     /// 作成 → 解決のラウンドトリップ。ファイル参照先は `File`（＝解決後のパスではなく
@@ -309,10 +297,9 @@ mod tests {
         std::fs::write(&target, b"hi").unwrap();
         let lnk = dir.path().join("target.txt - shortcut.lnk");
 
-        with_com(|| {
-            create_shortcut(&target, &lnk).expect("create_shortcut failed");
-            assert_eq!(resolve_shortcut(&lnk), ShortcutTarget::File);
-        });
+        let _com = ComScope::new();
+        create_shortcut(&target, &lnk).expect("create_shortcut failed");
+        assert_eq!(resolve_shortcut(&lnk), ShortcutTarget::File);
     }
 
     /// ディレクトリ参照先は解決後のパスつきで返る（ペイン内遷移の宛先になる）。
@@ -323,19 +310,18 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let lnk = dir.path().join("sub - shortcut.lnk");
 
-        with_com(|| {
-            create_shortcut(&target, &lnk).expect("create_shortcut failed");
-            match resolve_shortcut(&lnk) {
-                ShortcutTarget::Directory(resolved) => {
-                    // シェルは大文字小文字を正規化しうるので比較は正規化後のパスで行う。
-                    assert_eq!(
-                        resolved.canonicalize().unwrap(),
-                        target.canonicalize().unwrap()
-                    );
-                }
-                other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
+        let _com = ComScope::new();
+        create_shortcut(&target, &lnk).expect("create_shortcut failed");
+        match resolve_shortcut(&lnk) {
+            ShortcutTarget::Directory(resolved) => {
+                // シェルは大文字小文字を正規化しうるので比較は正規化後のパスで行う。
+                assert_eq!(
+                    resolved.canonicalize().unwrap(),
+                    target.canonicalize().unwrap()
+                );
             }
-        });
+            other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
+        }
     }
 
     /// 参照先を消した `.lnk` は `Broken`。呼び出し側がシェルへ渡さずに通知できるよう、
@@ -347,19 +333,18 @@ mod tests {
         std::fs::write(&target, b"hi").unwrap();
         let lnk = dir.path().join("gone.txt - shortcut.lnk");
 
-        with_com(|| {
-            create_shortcut(&target, &lnk).expect("create_shortcut failed");
-            std::fs::remove_file(&target).unwrap();
-            match resolve_shortcut(&lnk) {
-                ShortcutTarget::Broken(shown) => {
-                    assert!(
-                        shown.contains("gone.txt"),
-                        "通知に出す参照先パスを含むべき: {shown}"
-                    );
-                }
-                other => panic!("リンク切れとして解決されるべき: {other:?}"),
+        let _com = ComScope::new();
+        create_shortcut(&target, &lnk).expect("create_shortcut failed");
+        std::fs::remove_file(&target).unwrap();
+        match resolve_shortcut(&lnk) {
+            ShortcutTarget::Broken(shown) => {
+                assert!(
+                    shown.contains("gone.txt"),
+                    "通知に出す参照先パスを含むべき: {shown}"
+                );
             }
-        });
+            other => panic!("リンク切れとして解決されるべき: {other:?}"),
+        }
     }
 
     /// リゾルバーは拡張子で `.lnk` と `.url` を振り分ける（#1055）。`.url` を `IShellLinkW` へ
@@ -374,15 +359,14 @@ mod tests {
         )
         .unwrap();
 
-        with_com(|| {
-            assert!(
-                matches!(
-                    NativeShortcutResolver.resolve(&url_file),
-                    ShortcutTarget::Location(_)
-                ),
-                "`.url` は INI 読み取りへ振り分けられるべき"
-            );
-        });
+        let _com = ComScope::new();
+        assert!(
+            matches!(
+                NativeShortcutResolver.resolve(&url_file),
+                ShortcutTarget::Location(_)
+            ),
+            "`.url` は INI 読み取りへ振り分けられるべき"
+        );
     }
 
     /// リモート FS 上のリンクファイルを、指定した中身で配信するモックを作る（#1062）。
@@ -445,23 +429,19 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let lnk = dir.path().join("sub - shortcut.lnk");
 
-        with_com(|| {
-            create_shortcut(&target, &lnk).expect("create_shortcut failed");
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/sub.lnk";
-            let fs = remote_fs_serving(remote, std::fs::read(&lnk).unwrap());
+        let _com = ComScope::new();
+        create_shortcut(&target, &lnk).expect("create_shortcut failed");
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/sub.lnk";
+        let fs = remote_fs_serving(remote, std::fs::read(&lnk).unwrap());
 
-            match NativeShortcutResolver.resolve_remote(
-                fs.as_ref(),
-                Path::new(remote),
-                LinkKind::Shell,
-            ) {
-                ShortcutTarget::Directory(resolved) => assert_eq!(
-                    resolved.canonicalize().unwrap(),
-                    target.canonicalize().unwrap()
-                ),
-                other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
-            }
-        });
+        match NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell)
+        {
+            ShortcutTarget::Directory(resolved) => assert_eq!(
+                resolved.canonicalize().unwrap(),
+                target.canonicalize().unwrap()
+            ),
+            other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
+        }
     }
 
     /// リモート上の `.lnk` のファイル参照先は**パス付き**で返す（#1062）。
@@ -475,23 +455,19 @@ mod tests {
         std::fs::write(&target, b"hi").unwrap();
         let lnk = dir.path().join("target.txt - shortcut.lnk");
 
-        with_com(|| {
-            create_shortcut(&target, &lnk).expect("create_shortcut failed");
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/target.lnk";
-            let fs = remote_fs_serving(remote, std::fs::read(&lnk).unwrap());
+        let _com = ComScope::new();
+        create_shortcut(&target, &lnk).expect("create_shortcut failed");
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/target.lnk";
+        let fs = remote_fs_serving(remote, std::fs::read(&lnk).unwrap());
 
-            match NativeShortcutResolver.resolve_remote(
-                fs.as_ref(),
-                Path::new(remote),
-                LinkKind::Shell,
-            ) {
-                ShortcutTarget::LocalFile(resolved) => assert_eq!(
-                    resolved.canonicalize().unwrap(),
-                    target.canonicalize().unwrap()
-                ),
-                other => panic!("参照先パス付きで返すべき: {other:?}"),
-            }
-        });
+        match NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell)
+        {
+            ShortcutTarget::LocalFile(resolved) => assert_eq!(
+                resolved.canonicalize().unwrap(),
+                target.canonicalize().unwrap()
+            ),
+            other => panic!("参照先パス付きで返すべき: {other:?}"),
+        }
     }
 
     /// クラウド上の `.lnk` は作成マシン固有のローカルパスを指していることが多く、リンク切れが
@@ -503,50 +479,45 @@ mod tests {
         std::fs::write(&target, b"hi").unwrap();
         let lnk = dir.path().join("gone.txt - shortcut.lnk");
 
-        with_com(|| {
-            create_shortcut(&target, &lnk).expect("create_shortcut failed");
-            let bytes = std::fs::read(&lnk).unwrap();
-            std::fs::remove_file(&target).unwrap();
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/gone.lnk";
-            let fs = remote_fs_serving(remote, bytes);
+        let _com = ComScope::new();
+        create_shortcut(&target, &lnk).expect("create_shortcut failed");
+        let bytes = std::fs::read(&lnk).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/gone.lnk";
+        let fs = remote_fs_serving(remote, bytes);
 
-            match NativeShortcutResolver.resolve_remote(
-                fs.as_ref(),
-                Path::new(remote),
-                LinkKind::Shell,
-            ) {
-                ShortcutTarget::Broken(shown) => assert!(
-                    shown.contains("gone.txt"),
-                    "通知に出す参照先パスを含むべき: {shown}"
-                ),
-                other => panic!("リンク切れとして解決されるべき: {other:?}"),
-            }
-        });
+        match NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell)
+        {
+            ShortcutTarget::Broken(shown) => assert!(
+                shown.contains("gone.txt"),
+                "通知に出す参照先パスを含むべき: {shown}"
+            ),
+            other => panic!("リンク切れとして解決されるべき: {other:?}"),
+        }
     }
 
     /// リモート上の `.url` も同じ経路（一時ファイル）で読む（#1062）。`.lnk` と読み方が違うので
     /// `LinkKind` で振り分けられていることの確認。
     #[test]
     fn resolves_remote_internet_shortcut() {
-        with_com(|| {
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/team.url";
-            let fs = remote_fs_serving(
-                remote,
-                b"[InternetShortcut]\r\nURL=https://www.dropbox.com/home/Projects\r\n".to_vec(),
-            );
+        let _com = ComScope::new();
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/team.url";
+        let fs = remote_fs_serving(
+            remote,
+            b"[InternetShortcut]\r\nURL=https://www.dropbox.com/home/Projects\r\n".to_vec(),
+        );
 
-            assert!(
-                matches!(
-                    NativeShortcutResolver.resolve_remote(
-                        fs.as_ref(),
-                        Path::new(remote),
-                        LinkKind::Internet
-                    ),
-                    ShortcutTarget::Location(_)
+        assert!(
+            matches!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Internet
                 ),
-                "`.url` は INI 読み取りへ振り分けられるべき"
-            );
-        });
+                ShortcutTarget::Location(_)
+            ),
+            "`.url` は INI 読み取りへ振り分けられるべき"
+        );
     }
 
     /// 上限を超えるファイルは `Unresolved`（＝従来経路）へ落とす（#1062）。
@@ -555,29 +526,24 @@ mod tests {
     /// 要求もアーカイブの展開も起こさない速い経路）。
     #[test]
     fn falls_back_without_opening_oversized_link_file() {
-        with_com(|| {
-            let remote = "archive://links.zip/huge.lnk";
-            let fs = remote_fs_serving(remote, vec![0u8; (MAX_REMOTE_LINK_BYTES + 1) as usize]);
+        let _com = ComScope::new();
+        let remote = "archive://links.zip/huge.lnk";
+        let fs = remote_fs_serving(remote, vec![0u8; (MAX_REMOTE_LINK_BYTES + 1) as usize]);
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Shell
-                ),
-                ShortcutTarget::Unresolved,
-                "上限超過は従来経路へ落とすべき"
-            );
-            assert!(
-                !fs.get_calls().iter().any(|c| matches!(
-                    c,
-                    crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
-                        | crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(_, _)
-                )),
-                "上限超過なら読みに行く前に諦めるべき: {:?}",
-                fs.get_calls()
-            );
-        });
+        assert_eq!(
+            NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell),
+            ShortcutTarget::Unresolved,
+            "上限超過は従来経路へ落とすべき"
+        );
+        assert!(
+            !fs.get_calls().iter().any(|c| matches!(
+                c,
+                crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+                    | crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(_, _)
+            )),
+            "上限超過なら読みに行く前に諦めるべき: {:?}",
+            fs.get_calls()
+        );
     }
 
     /// 読むときは **`open_read_bounded()` に上限を渡す**（#1091）。
@@ -587,39 +553,38 @@ mod tests {
     /// 展開してから `Cursor` を返すため手遅れになる。
     #[test]
     fn reads_link_file_through_bounded_entry_point() {
-        with_com(|| {
-            let remote = "archive://links.zip/team.url";
-            let fs = remote_fs_serving(
-                remote,
-                b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
-            );
+        let _com = ComScope::new();
+        let remote = "archive://links.zip/team.url";
+        let fs = remote_fs_serving(
+            remote,
+            b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
+        );
 
-            let _ = NativeShortcutResolver.resolve_remote(
-                fs.as_ref(),
-                Path::new(remote),
-                LinkKind::Internet,
-            );
+        let _ = NativeShortcutResolver.resolve_remote(
+            fs.as_ref(),
+            Path::new(remote),
+            LinkKind::Internet,
+        );
 
-            assert!(
-                fs.get_calls().iter().any(|c| matches!(
-                    c,
-                    crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(
-                        _,
-                        limit
-                    ) if *limit == MAX_REMOTE_LINK_BYTES + 1
-                )),
-                "上限 + 1 を FS 側の入口へ渡すべき: {:?}",
-                fs.get_calls()
-            );
-            assert!(
-                !fs.get_calls().iter().any(|c| matches!(
-                    c,
-                    crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
-                )),
-                "上限なしの open_read() を使ってはならない: {:?}",
-                fs.get_calls()
-            );
-        });
+        assert!(
+            fs.get_calls().iter().any(|c| matches!(
+                c,
+                crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(
+                    _,
+                    limit
+                ) if *limit == MAX_REMOTE_LINK_BYTES + 1
+            )),
+            "上限 + 1 を FS 側の入口へ渡すべき: {:?}",
+            fs.get_calls()
+        );
+        assert!(
+            !fs.get_calls().iter().any(|c| matches!(
+                c,
+                crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+            )),
+            "上限なしの open_read() を使ってはならない: {:?}",
+            fs.get_calls()
+        );
     }
 
     /// **サイズ 0（＝「不明」の代用値）でも読みに行く**（#1091）。
@@ -629,57 +594,51 @@ mod tests {
     /// 諦める必要は無く、そうしたアーカイブ直下のリンクファイルも解決できる。
     #[test]
     fn resolves_link_file_when_size_is_unknown_zero() {
-        with_com(|| {
-            let remote = "archive://single.bz2/team.url";
-            let fs = Arc::new(MockFileSystem::new(vec![remote]));
-            // `get_item()` のサイズは 0 のまま（read_data を後から差し替えても size は
-            // read_data 由来なので、ここでは中身を入れつつ 0 サイズ FS を模す代わりに
-            // ZeroSizedFs で包む）。
-            fs.set_read_data(
-                PathBuf::from(remote),
-                b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
-            );
-            let fs = Arc::new(ZeroSizedFs(fs));
+        let _com = ComScope::new();
+        let remote = "archive://single.bz2/team.url";
+        let fs = Arc::new(MockFileSystem::new(vec![remote]));
+        // `get_item()` のサイズは 0 のまま（read_data を後から差し替えても size は
+        // read_data 由来なので、ここでは中身を入れつつ 0 サイズ FS を模す代わりに
+        // ZeroSizedFs で包む）。
+        fs.set_read_data(
+            PathBuf::from(remote),
+            b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
+        );
+        let fs = Arc::new(ZeroSizedFs(fs));
 
-            assert!(
-                matches!(
-                    NativeShortcutResolver.resolve_remote(
-                        fs.as_ref(),
-                        Path::new(remote),
-                        LinkKind::Internet
-                    ),
-                    ShortcutTarget::WebUrl(_)
+        assert!(
+            matches!(
+                NativeShortcutResolver.resolve_remote(
+                    fs.as_ref(),
+                    Path::new(remote),
+                    LinkKind::Internet
                 ),
-                "サイズ不明（0）でも解決すべき"
-            );
-        });
+                ShortcutTarget::WebUrl(_)
+            ),
+            "サイズ不明（0）でも解決すべき"
+        );
     }
 
     /// サイズを引けない（未ログイン・項目が無い・API エラー）ときも読みに行かない（#1062）。
     #[test]
     fn falls_back_without_opening_when_size_is_unknown() {
-        with_com(|| {
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/x.lnk";
-            let fs = Arc::new(MockFileSystem::new(vec![remote]));
-            fs.set_should_fail(true);
+        let _com = ComScope::new();
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/x.lnk";
+        let fs = Arc::new(MockFileSystem::new(vec![remote]));
+        fs.set_should_fail(true);
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Shell
-                ),
-                ShortcutTarget::Unresolved
-            );
-            assert!(
-                !fs.get_calls().iter().any(|c| matches!(
-                    c,
-                    crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
-                )),
-                "サイズを確かめられないなら読みに行かないべき: {:?}",
-                fs.get_calls()
-            );
-        });
+        assert_eq!(
+            NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell),
+            ShortcutTarget::Unresolved
+        );
+        assert!(
+            !fs.get_calls().iter().any(|c| matches!(
+                c,
+                crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
+            )),
+            "サイズを確かめられないなら読みに行かないべき: {:?}",
+            fs.get_calls()
+        );
     }
 
     /// リモート `.url` が一般 Web URL を指していたら、その URL を持ち帰る（#1062）。
@@ -688,81 +647,69 @@ mod tests {
     /// `browser_url()`、アーカイブなら「開く先が無い」）で、リンク先へ到達できない。
     #[test]
     fn resolves_remote_internet_shortcut_to_web_url() {
-        with_com(|| {
-            let remote = "archive://links.zip/site.url";
-            let fs = remote_fs_serving(
-                remote,
-                b"[InternetShortcut]\r\nURL=https://example.com/docs\r\n".to_vec(),
-            );
+        let _com = ComScope::new();
+        let remote = "archive://links.zip/site.url";
+        let fs = remote_fs_serving(
+            remote,
+            b"[InternetShortcut]\r\nURL=https://example.com/docs\r\n".to_vec(),
+        );
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Internet
-                ),
-                ShortcutTarget::WebUrl("https://example.com/docs".to_string())
-            );
-        });
+        assert_eq!(
+            NativeShortcutResolver.resolve_remote(
+                fs.as_ref(),
+                Path::new(remote),
+                LinkKind::Internet
+            ),
+            ShortcutTarget::WebUrl("https://example.com/docs".to_string())
+        );
     }
 
     /// Web リンクでないスキームは持ち帰らない（従来経路へ）。解析結果をこちらから
     /// `ShellExecuteW` へ渡すのは `http` / `https` に限る。
     #[test]
     fn falls_back_for_non_web_scheme_in_remote_internet_shortcut() {
-        with_com(|| {
-            let remote = "archive://links.zip/evil.url";
-            let fs = remote_fs_serving(
-                remote,
-                b"[InternetShortcut]\r\nURL=file:///C:/Windows/System32\r\n".to_vec(),
-            );
+        let _com = ComScope::new();
+        let remote = "archive://links.zip/evil.url";
+        let fs = remote_fs_serving(
+            remote,
+            b"[InternetShortcut]\r\nURL=file:///C:/Windows/System32\r\n".to_vec(),
+        );
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Internet
-                ),
-                ShortcutTarget::Unresolved
-            );
-        });
+        assert_eq!(
+            NativeShortcutResolver.resolve_remote(
+                fs.as_ref(),
+                Path::new(remote),
+                LinkKind::Internet
+            ),
+            ShortcutTarget::Unresolved
+        );
     }
 
     /// 読み取り自体が失敗する（未ログイン・API エラー）ときも `Unresolved` で無反応にしない。
     #[test]
     fn falls_back_when_remote_link_file_cannot_be_read() {
-        with_com(|| {
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/x.lnk";
-            let fs = Arc::new(MockFileSystem::new(vec![remote]));
-            fs.set_should_fail(true);
+        let _com = ComScope::new();
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/x.lnk";
+        let fs = Arc::new(MockFileSystem::new(vec![remote]));
+        fs.set_should_fail(true);
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Shell
-                ),
-                ShortcutTarget::Unresolved
-            );
-        });
+        assert_eq!(
+            NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell),
+            ShortcutTarget::Unresolved
+        );
     }
 
     /// `.lnk` として読めない中身（別形式のファイル）は `Unresolved`（＝従来経路 ＝ ブラウザ）。
     #[test]
     fn falls_back_when_remote_bytes_are_not_a_shortcut() {
-        with_com(|| {
-            let remote = "https://contoso.sharepoint.com/sites/T/Docs/fake.lnk";
-            let fs = remote_fs_serving(remote, b"not a shortcut".to_vec());
+        let _com = ComScope::new();
+        let remote = "https://contoso.sharepoint.com/sites/T/Docs/fake.lnk";
+        let fs = remote_fs_serving(remote, b"not a shortcut".to_vec());
 
-            assert_eq!(
-                NativeShortcutResolver.resolve_remote(
-                    fs.as_ref(),
-                    Path::new(remote),
-                    LinkKind::Shell
-                ),
-                ShortcutTarget::Unresolved
-            );
-        });
+        assert_eq!(
+            NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell),
+            ShortcutTarget::Unresolved
+        );
     }
 
     /// `.lnk` でないファイルや存在しないパスは `Unresolved`（＝従来経路へフォールバック）。
@@ -772,12 +719,11 @@ mod tests {
         let not_lnk = dir.path().join("plain.txt");
         std::fs::write(&not_lnk, b"not a shortcut").unwrap();
 
-        with_com(|| {
-            assert_eq!(resolve_shortcut(&not_lnk), ShortcutTarget::Unresolved);
-            assert_eq!(
-                resolve_shortcut(&dir.path().join("missing.lnk")),
-                ShortcutTarget::Unresolved
-            );
-        });
+        let _com = ComScope::new();
+        assert_eq!(resolve_shortcut(&not_lnk), ShortcutTarget::Unresolved);
+        assert_eq!(
+            resolve_shortcut(&dir.path().join("missing.lnk")),
+            ShortcutTarget::Unresolved
+        );
     }
 }

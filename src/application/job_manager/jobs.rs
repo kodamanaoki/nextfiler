@@ -334,7 +334,7 @@ impl FileJob for CreateFromTemplateJob {
 }
 
 /// ショートカット（`.lnk`）を生成するジョブ（#590）。`items` は `(リンク先, 生成する .lnk のフルパス)`。
-/// ローカル物理パス専用。COM はワーカースレッドの `ComGuard` で初期化済み。
+/// ローカル物理パス専用。COM はワーカースレッドの `ComScope` で初期化済み。
 pub struct CreateShortcutsJob {
     pub items: Vec<(PathBuf, PathBuf)>,
 }
