@@ -207,22 +207,16 @@ impl FilePropertiesController {
         let Some((fs, path)) = Self::tree_timestamp_target(state, window) else {
             return;
         };
-        // ツリーは `FileItem` を持たないので、ダイアログ初期値と Undo の旧値フォールバックに
-        // 使う `last_modified` だけを FS から取る。**対象のパスは解決済みの境界形のまま**にし、
+        // ツリーは `FileItem` を持たないので、ダイアログ初期値と Undo の旧値に使う
+        // `last_modified` を FS から取る。**対象のパスは解決済みの境界形のまま**にし、
         // `get_item` が返した形へは差し替えない（#1545 / #963）。
-        //
-        // 問い合わせるのは「更新日時だけ対応」の FS（Google Drive / Box）に限る。3 種対応
-        // （ローカル）は `prefill_timestamps` / `capture_old_timestamps` が `read_timestamps` で
-        // 実値を読むので不要、非対応 FS はこの先のトーストで止まるだけなので、いずれも
-        // 余計な往復（クラウドなら通信、SMB なら UI スレッドのブロック）を投げない。
-        let last_modified = matches!(
-            fs.as_writable()
-                .map(|w| w.timestamp_change_support())
-                .unwrap_or(TimestampSupport::None),
-            TimestampSupport::ModifiedOnly
-        )
-        .then(|| fs.get_item(&path).ok().and_then(|item| item.last_modified))
-        .flatten();
+        let last_modified = match Self::tree_old_modified(&fs, &path) {
+            Ok(t) => t,
+            Err(e) => {
+                Self::notify_error(state, window, &e);
+                return;
+            }
+        };
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -238,6 +232,38 @@ impl FilePropertiesController {
             0,
         );
         Self::apply_timestamp_change(state, fs, vec![item.clone()], Some(item), window);
+    }
+
+    /// ツリー対象の**旧更新日時**を求める（#1527）。取れないときは `Err`＝操作を始めない。
+    ///
+    /// 問い合わせるのは「更新日時だけ対応」の FS（Google Drive）に限る。3 種対応（ローカル）は
+    /// [`Self::prefill_timestamps`] / [`Self::capture_old_timestamps`] が `read_timestamps` で
+    /// 実値を読むので不要、非対応 FS はこの先の能力照会でトーストになるだけなので、いずれも
+    /// 余計な往復（クラウドなら通信、SMB なら UI スレッドのブロック）を投げない。
+    ///
+    /// **`ModifiedOnly` の FS では、ここが旧値の唯一の供給元**——`read_timestamps` を実装して
+    /// いるのはローカル FS だけなので、`capture_old_timestamps` のフォールバック
+    /// （`item.last_modified`）もこの値になる。取れないまま進むと旧日時の無い
+    /// `UpdateTimestamps` レコードが積まれ、`is_undoable` は項目が空でなければ真を返すため、
+    /// **Undo が「取り消せた」顔で更新日時を 1 つも書き戻さない**。だから握り潰さず通知して
+    /// 中止する（リスト版の対象は列挙由来の `FileItem` を持つのでこの経路を通らない）。
+    fn tree_old_modified(
+        fs: &Arc<dyn FileSystem>,
+        path: &Path,
+    ) -> Result<Option<std::time::SystemTime>, AppError> {
+        let support = fs
+            .as_writable()
+            .map(|w| w.timestamp_change_support())
+            .unwrap_or(TimestampSupport::None);
+        if !matches!(support, TimestampSupport::ModifiedOnly) {
+            return Ok(None);
+        }
+        let item = fs.get_item(path)?;
+        match item.last_modified {
+            Some(t) => Ok(Some(t)),
+            // 更新日時を変えられると宣言しながら現在値を返さない FS。旧値を作れないので進めない。
+            None => Err(AppError::Unsupported),
+        }
     }
 
     /// ツリー選択ノードの (FS, **FS 境界形**パス) を一組で返す（#1545）。対象が無い / 疑似ノード /
@@ -775,6 +801,69 @@ mod tests {
             "非対応 FS でタイムスタンプを書き換えてはならない: {:?}",
             fs.get_calls()
         );
+    }
+
+    /// #1527: 「更新日時だけ対応」の FS（Google Drive 相当）では、旧更新日時を取れないまま
+    /// 操作を始めない。
+    ///
+    /// この FS は `read_timestamps` を持たないので `get_item` が旧値の唯一の供給元になる。
+    /// 取れないまま進むと、旧日時の無い `UpdateTimestamps` が Undo 可能として積まれ
+    /// （`is_undoable` は項目が空でなければ真）、**Undo が何も書き戻さないのに成功したように
+    /// 見える**。取得失敗・値なしのどちらも `Err` で止める。
+    #[test]
+    fn tree_old_modified_refuses_to_start_without_the_previous_value() {
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let path = Path::new("gdrive-file-id");
+
+        // 取れる: 旧値をそのまま返す
+        let ok: Arc<dyn FileSystem> = Arc::new(
+            MockFileSystem::new(vec![])
+                .timestamp_support(TimestampSupport::ModifiedOnly)
+                .item_last_modified(stamp),
+        );
+        assert_eq!(
+            FilePropertiesController::tree_old_modified(&ok, path).unwrap(),
+            Some(stamp)
+        );
+
+        // 通信・認証エラー: 握り潰さずそのエラーを返す
+        let failing = MockFileSystem::new(vec![])
+            .timestamp_support(TimestampSupport::ModifiedOnly)
+            .item_last_modified(stamp);
+        failing.set_should_fail(true);
+        let failing: Arc<dyn FileSystem> = Arc::new(failing);
+        assert!(
+            FilePropertiesController::tree_old_modified(&failing, path).is_err(),
+            "get_item が失敗したら操作を始めてはならない"
+        );
+
+        // 値なし（更新日時を変えられると言いながら現在値を返さない FS）
+        let no_value: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec![]).timestamp_support(TimestampSupport::ModifiedOnly));
+        assert!(
+            FilePropertiesController::tree_old_modified(&no_value, path).is_err(),
+            "旧更新日時が無いまま進んではならない"
+        );
+    }
+
+    /// #1527: 3 種対応（ローカル）と非対応の FS では `get_item` を呼ばない。
+    ///
+    /// 前者は `read_timestamps` が実値を読むので不要、後者は能力照会のトーストで止まるだけ。
+    /// `should_fail` を立てた FS でも `Ok(None)` が返ることが「問い合わせていない」証拠になる
+    /// （呼んでいれば `Err` になる）。クラウドなら無駄な通信、SMB なら UI スレッドのブロック。
+    #[test]
+    fn tree_old_modified_does_not_query_when_the_value_is_not_needed() {
+        for support in [TimestampSupport::All, TimestampSupport::None] {
+            let fs = MockFileSystem::new(vec![]).timestamp_support(support);
+            fs.set_should_fail(true);
+            let fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+            assert_eq!(
+                FilePropertiesController::tree_old_modified(&fs, Path::new("C:\\dir")).unwrap(),
+                None,
+                "{support:?} では get_item を呼ばない"
+            );
+        }
     }
 
     /// #1123: IPC `ShowItemProperties` も引数のパスから解決した FS で開く。

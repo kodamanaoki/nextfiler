@@ -2,8 +2,8 @@ use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink,
-    ProgressInfo, ShellActionFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem,
-    WritableFileSystem,
+    ProgressInfo, ShellActionFileSystem, TimestampSupport, TransferDest, TrashedItem,
+    WebOpenableFileSystem, WritableFileSystem,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,14 @@ pub struct MockFileSystem {
     /// `list_drives()` が返すドライブ一覧。既定は本番ローカル FS と同じ**末尾 `\` 付き**の
     /// 1 台構成（`"C:\"`）。複数台やホットプラグ後の一覧は `with_drives` で差し替える。
     pub drives: Arc<Mutex<Vec<String>>>,
+    /// `timestamp_change_support()` の戻り値。既定は `None`（非対応）。
+    ///
+    /// 「更新日時だけ対応」（Google Drive 相当）は `read_timestamps` を持たないため、
+    /// ダイアログ初期値も Undo の旧値も `get_item` の `last_modified` だけが供給元になる。
+    /// その経路の分岐（#1527）を固定するために差し替えられるようにしてある。
+    pub timestamp_support: TimestampSupport,
+    /// `get_item()` が返す `last_modified`。既定は `None`（＝更新日時を持たない FS 相当）。
+    pub item_last_modified: Option<std::time::SystemTime>,
     /// `copy_items` が受け取った `ConflictResolver` が事前承認済みだったか（#940）。
     ///
     /// 本番のローカル FS はこの宣言で OS の上書き確認 UI を出すかどうかを決める。ここを
@@ -187,8 +195,22 @@ impl MockFileSystem {
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
             requires_create: false,
             drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
+            timestamp_support: TimestampSupport::None,
+            item_last_modified: None,
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// `timestamp_change_support()` の戻り値を差し替える（#1527）。
+    pub fn timestamp_support(mut self, support: TimestampSupport) -> Self {
+        self.timestamp_support = support;
+        self
+    }
+
+    /// `get_item()` が返す `last_modified` を差し替える（#1527）。
+    pub fn item_last_modified(mut self, t: std::time::SystemTime) -> Self {
+        self.item_last_modified = Some(t);
+        self
     }
 
     /// `list_drives()` が返す一覧を差し替える。値は供給元の実装（`LocalFileSystem`）に
@@ -365,7 +387,7 @@ impl FileSystem for MockFileSystem {
                 FileType::File
             },
             size,
-            None,
+            self.item_last_modified,
             0,
         ))
     }
@@ -544,6 +566,10 @@ impl ShellActionFileSystem for MockFileSystem {
 impl WritableFileSystem for MockFileSystem {
     fn requires_create_before_write(&self) -> bool {
         self.requires_create
+    }
+
+    fn timestamp_change_support(&self) -> TimestampSupport {
+        self.timestamp_support
     }
 
     /// フラットID系クラウド(Box/GD)模擬（#774）: `flat_id_children` に登録した名前一致を実 id
