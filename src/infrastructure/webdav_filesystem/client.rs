@@ -94,6 +94,13 @@ pub struct WebDavClient {
     /// TLS ハンドシェイクで捕捉したサーバー証明書（`davs://` のときのみ）。
     /// TOFU プローブ（[`CertMode::CaptureOnly`]）が受理判断のために読む。
     captured: Option<Arc<Mutex<Option<CapturedCert>>>>,
+    /// この接続は無効化済みか（切断・削除。#1593）。一度立てたら戻らない。
+    ///
+    /// `digest` / `auth_settled` と同じく **clone 間で共有する**。クライアントは転送のたびに
+    /// clone されるので、共有しないと無効化が転送中の複製に届かない。
+    retired: Arc<AtomicBool>,
+    /// 無効化エラーに載せるエンドポイント表記（`davs://host:port`）。
+    endpoint: String,
 }
 
 /// 接続 1 つ分の資格情報。
@@ -188,6 +195,8 @@ impl WebDavClient {
             digest: Arc::new(Mutex::new(None)),
             auth_settled: Arc::new(AtomicBool::new(false)),
             captured,
+            retired: Arc::new(AtomicBool::new(false)),
+            endpoint: format!("{}://{host}:{port}", if secure { "davs" } else { "webdav" }),
         })
     }
 
@@ -277,17 +286,35 @@ impl WebDavClient {
         self.secure
     }
 
-    /// 認証ヘッダーを載せたリクエストビルダーを作る。
+    /// **この接続を恒久的に無効化する**（切断・削除。#1593）。
+    ///
+    /// 以後 [`request`](Self::request) が [`AppError::FileSystemRetired`] を返すため、この
+    /// クライアント（とその複製）経由のリクエストはワイヤに乗らない。WebDAV は接続プールを
+    /// 持たない代わりに**資格情報をクライアントが保持している**ので、ホルダーのキャッシュから
+    /// 外すだけでは、タブや実行中ジョブが掴んだままの複製で操作を続けられてしまう。
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    /// 認証ヘッダーを載せたリクエストビルダーを作る。**無効化済みなら組み立てを拒否する**。
     ///
     /// Digest を学習済みなら**ここで毎回**ヘッダーを算出する（値がメソッドと request-target に
     /// 依存するため）。未学習なら Basic の固定値、資格情報が無ければ何も載せない。
-    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+    ///
+    /// 戻り値を `Result` にしているのは、無効化の検査を**構造で強制する**ため（#1593）。
+    /// 本クライアントのリクエストは（ストリーミング転送を含めて）すべてここを通るので、
+    /// ここが `Result` である限り、新しい操作を足しても検査を書き忘れるとコンパイルが通らない。
+    /// メソッドごとにガードを置く形だと、入口を足すたびに漏れが再発する（#1274 と同型）。
+    fn request(&self, method: Method, url: &str) -> Result<RequestBuilder, AppError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AppError::FileSystemRetired(self.endpoint.clone()));
+        }
         let value = self.authorization_value(&method, url);
         let builder = self.http.request(method, url);
-        match value {
+        Ok(match value {
             Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
             None => builder,
-        }
+        })
     }
 
     /// このリクエストに載せる `Authorization` の値。匿名なら `None`。
@@ -358,14 +385,14 @@ impl WebDavClient {
         build: &F,
     ) -> Result<Response, AppError>
     where
-        F: Fn(&str) -> RequestBuilder,
+        F: Fn(&str) -> Result<RequestBuilder, AppError>,
     {
-        let response = build(url)
+        let response = build(url)?
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, context))?;
         if response.status() == StatusCode::UNAUTHORIZED && self.learn_digest_challenge(&response) {
-            let retried = build(url)
+            let retried = build(url)?
                 .send()
                 .await
                 .map_err(|e| map_reqwest_error(e, context))?;
@@ -392,7 +419,11 @@ impl WebDavClient {
     /// 複数の転送を並行に組み立てると `nc` がワイヤ上で前後し得る。`nc` の順序まで検査する
     /// サーバー（Apache の `AuthDigestNcCheck On`。既定は Off）では拒否され得るが、順序を
     /// 保証するには転送の組み立てを直列化するしかなく、代償に見合わないため許容している。
-    pub fn authorized_request(&self, method: Method, url: &str) -> RequestBuilder {
+    pub fn authorized_request(
+        &self,
+        method: Method,
+        url: &str,
+    ) -> Result<RequestBuilder, AppError> {
         self.request(method, url)
     }
 
@@ -444,7 +475,7 @@ impl WebDavClient {
         build: F,
     ) -> Result<Response, AppError>
     where
-        F: Fn(&str) -> RequestBuilder,
+        F: Fn(&str) -> Result<RequestBuilder, AppError>,
     {
         let response = self.send_authorized(url, context, &build).await?;
         if is_redirect(response.status())
@@ -467,13 +498,14 @@ impl WebDavClient {
         let url = self.url_for(path, depth == 1);
         let response = self
             .send_with_slash_retry(&url, &context, |u| {
-                self.request(propfind_method(), u)
+                Ok(self
+                    .request(propfind_method(), u)?
                     .header("Depth", depth.to_string())
                     .header(
                         reqwest::header::CONTENT_TYPE,
                         "application/xml; charset=utf-8",
                     )
-                    .body(PROPFIND_BODY)
+                    .body(PROPFIND_BODY))
             })
             .await?;
 
@@ -506,9 +538,10 @@ impl WebDavClient {
         let url = self.url_for(path, false);
         let response = self
             .send_authorized(&url, &context, &|u: &str| {
-                self.request(Method::PUT, u)
+                Ok(self
+                    .request(Method::PUT, u)?
                     .header(reqwest::header::CONTENT_LENGTH, "0")
-                    .body(Vec::<u8>::new())
+                    .body(Vec::<u8>::new()))
             })
             .await?;
         expect_success(&response, &context)
@@ -583,9 +616,10 @@ impl WebDavClient {
                 } else {
                     &dest_as_file
                 };
-                self.request(method.clone(), u)
+                Ok(self
+                    .request(method.clone(), u)?
                     .header("Destination", dest_url)
-                    .header("Overwrite", if overwrite { "T" } else { "F" })
+                    .header("Overwrite", if overwrite { "T" } else { "F" }))
             })
             .await?;
         // `Overwrite: F` の 412 は「宛先が既存」だけを意味する（RFC 4918 §9.8.5 / §9.9.4。

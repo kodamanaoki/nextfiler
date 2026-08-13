@@ -335,7 +335,7 @@ mod tests {
         let client = mock_client(&server);
         let url = client.url_for("/dav/a.txt", false);
         let mut reader = open_read(
-            client.authorized_request(reqwest::Method::GET, &url),
+            client.authorized_request(reqwest::Method::GET, &url).unwrap(),
             "GET /dav/a.txt".to_string(),
         );
 
@@ -360,7 +360,7 @@ mod tests {
         let client = mock_client(&server);
         let url = client.url_for("/dav/a.txt", false);
         let mut writer = WebDavWriter::start(
-            client.authorized_request(reqwest::Method::PUT, &url),
+            client.authorized_request(reqwest::Method::PUT, &url).unwrap(),
             Some(5),
             None,
             None,

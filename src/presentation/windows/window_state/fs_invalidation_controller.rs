@@ -1,0 +1,225 @@
+//! 無効化されたファイルシステムを掴んでいるタブの掃き出し（#1593）。
+//!
+//! 接続の切断・削除（#1329）とクラウドのログアウトは、どちらも「アプリが持っていた
+//! [`FileSystem`](crate::domain::FileSystem) を手放す」操作だが、**手放すのはホルダーの
+//! キャッシュ／スロットだけ**で、既に配った `Arc` までは無効化できない。タブは 1 枚ごとに
+//! [`Navigator`](crate::application::navigator::Navigator) を持ち、その `current_fs` を
+//! 保持し続けるため、放っておくと手放したはずの場所に居座る。
+//!
+//! ここはその**唯一の掃き出し口**で、全ペイン × 全タブを走査して該当タブをホームへ退避させる。
+//! 接続とクラウドが同じ入口を通ることで、片方だけ直して同じ穴が残る事態を配線で防ぐ
+//! （#1593 の受け入れ条件）。
+//!
+//! # 二段構えのうちの UI 側
+//!
+//! 無効化そのものは [`FileSystem::retire`](crate::domain::FileSystem::retire)（接続型 FS）と
+//! `AuthService::logout`（クラウド）が担い、**掴んだままの `Arc` からの操作を失敗させる**。
+//! こちらはその上で「操作できない場所に画面を残さない」ぶんを受け持つ。どちらか片方では
+//! 足りない: retire だけだと壊れた場所に居座り続け、掃き出しだけだと実行中ジョブが握った
+//! `Arc` と、転送が返す接続セッションに届かない。
+
+use super::{NavigationController, WindowState};
+use crate::domain::auth::ServiceType;
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::dialogs::connect_flow;
+use windows::Win32::Foundation::HWND;
+
+/// 何を無効化したか。
+pub enum FsInvalidation {
+    /// 接続型 FS のエンドポイント（切断・削除・編集での置き換え。#1329）。
+    ///
+    /// 一度の操作で複数件が無効化されうる（ダイアログを開いている間に切断と削除を続けて
+    /// 行える）ため、まとめて受け取る。
+    Endpoints(Vec<ConnectionProfile>),
+    /// クラウドサービス（ログアウト）。
+    ///
+    /// Microsoft 365 のログアウトのように **1 回の操作で 2 種別を落とす**場合は、種別ごとに
+    /// 呼ぶ（SharePoint と OneDrive for Business は別の場所として開かれている）。
+    CloudService(ServiceType),
+}
+
+impl FsInvalidation {
+    /// `path` がこの無効化の対象を指しているか。
+    ///
+    /// 検索結果（`search://`）は**基底で判定する**。基底が無効化された接続なら、その検索結果を
+    /// 開いたタブも操作できない場所を映していることになる（走査は基底の FS が行う）。
+    fn matches(&self, path: &VirtualPath) -> bool {
+        let target = path.search_base().unwrap_or(path);
+        match self {
+            // identity の組み立ては各ホルダーの `endpoint_profile` に委ねる（#1329）。
+            // ここで規則を書き写すと、S3 のようにアクセスキー ID まで含む identity でずれる。
+            Self::Endpoints(gone) => connect_flow::endpoint_profile_of(target)
+                .is_some_and(|open| gone.iter().any(|g| g.same_endpoint(&open))),
+            // クラウドは `VirtualPath` 側の純粋判別子で引く（#777）。OneDrive の
+            // Personal / Business は URL で分かれるため、ここも自動で分かれる。
+            Self::CloudService(service) => target.service_type() == Some(*service),
+        }
+    }
+}
+
+pub struct FsInvalidationController;
+
+impl FsInvalidationController {
+    /// 無効化されたファイルシステムを開いている**全タブ**をホームへ退避させる。
+    ///
+    /// アクティブタブは通常のナビゲーション（列挙あり）、背面タブは列挙せずに現在地だけを
+    /// 据え直す（[`Navigator::relocate_without_listing`]）。背面タブは表示されていないので
+    /// 列挙しても捨てるだけで、切り替えたときに `refresh_pane` が改めて列挙する。
+    ///
+    /// ペインごとに背面タブを先に処理してからアクティブタブを動かす。逆にすると、
+    /// アクティブタブのナビゲーション（非同期の列挙投入）を挟んでから背面タブを触ることになり、
+    /// 「どのタブがアクティブか」を前提にした状態同期（ホームビューの出し入れ・監視の張り替え）と
+    /// 交差する。
+    ///
+    /// [`Navigator::relocate_without_listing`]:
+    ///     crate::application::navigator::Navigator::relocate_without_listing
+    pub fn invalidate(state: &mut WindowState, window: HWND, invalidation: &FsInvalidation) {
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index;
+            let hits: Vec<usize> = state.ui.pane_manager.panes[pane_index]
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| invalidation.matches(tab.navigator.get_current_path()))
+                .map(|(index, _)| index)
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+
+            for tab_index in hits.iter().copied().filter(|&i| i != active_index) {
+                Self::relocate_background_tab(state, pane_index, tab_index);
+            }
+
+            if hits.contains(&active_index) {
+                log::info!(
+                    "pane {pane_index} was open on an invalidated file system; going home"
+                );
+                NavigationController::navigate_to_path(
+                    state,
+                    window,
+                    pane_index,
+                    Self::home(),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// 背面タブ 1 枚をホームへ据え直す（列挙はしない）。
+    fn relocate_background_tab(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let Some(tab) = pane.tabs.get_mut(tab_index) else {
+            return;
+        };
+        log::info!(
+            "background tab {tab_index} of pane {pane_index} was open on an invalidated file system; going home"
+        );
+        tab.navigator.relocate_without_listing(Self::home());
+        // 積んである復帰・追従ヒントは退避前の場所のもの。残すと、切り替えたあとのホームの
+        // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
+        tab.select_after_op = None;
+        tab.pending_selection = None;
+        tab.pending_create_rename = None;
+        // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
+        pane.refresh_tab_label(tab_index);
+    }
+
+    fn home() -> VirtualPath {
+        VirtualPath::from_string(crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sftp(host: &str, port: u16) -> VirtualPath {
+        VirtualPath::Sftp {
+            host: host.to_string(),
+            port,
+            user: "alice".to_string(),
+            path: "/home/alice".to_string(),
+        }
+    }
+
+    fn sftp_profile(host: &str, port: u16) -> ConnectionProfile {
+        crate::infrastructure::sftp_filesystem::endpoint_profile(host, port, "alice")
+    }
+
+    #[test]
+    fn endpoint_invalidation_matches_only_the_same_endpoint() {
+        let invalidation = FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]);
+        assert!(invalidation.matches(&sftp("nas.local", 22)));
+        assert!(
+            !invalidation.matches(&sftp("nas.local", 2222)),
+            "ポートが違えば別の接続"
+        );
+        assert!(!invalidation.matches(&sftp("other.local", 22)));
+        assert!(
+            !invalidation.matches(&VirtualPath::Physical(std::path::PathBuf::from("C:\\"))),
+            "ローカルは巻き込まない"
+        );
+    }
+
+    /// 検索結果は**基底**で判定する。ここを見落とすと、無効化した接続を基底にした
+    /// `search://` のタブだけが退避から漏れる。
+    #[test]
+    fn endpoint_invalidation_matches_a_search_rooted_at_the_endpoint() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let invalidation = FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]);
+        let search = VirtualPath::Search {
+            base: Box::new(sftp("nas.local", 22)),
+            query: SearchQuery::new("report"),
+        };
+        assert!(invalidation.matches(&search));
+
+        let elsewhere = VirtualPath::Search {
+            base: Box::new(sftp("other.local", 22)),
+            query: SearchQuery::new("report"),
+        };
+        assert!(!invalidation.matches(&elsewhere));
+    }
+
+    /// クラウドは種別ごとに分かれる。OneDrive は Personal と Business が **URL で**分かれる
+    /// ので、片方のログアウトでもう片方のタブを巻き込まない。
+    #[test]
+    fn cloud_invalidation_matches_only_the_logged_out_service() {
+        let sharepoint = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        let business = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let personal = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+
+        let invalidation = FsInvalidation::CloudService(ServiceType::SharePoint);
+        assert!(invalidation.matches(&sharepoint));
+        assert!(!invalidation.matches(&business));
+
+        let invalidation = FsInvalidation::CloudService(ServiceType::OneDriveBusiness);
+        assert!(invalidation.matches(&business));
+        assert!(
+            !invalidation.matches(&personal),
+            "個人用は別アカウントなので巻き込まない"
+        );
+        assert!(!invalidation.matches(&sharepoint));
+    }
+
+    /// 接続とクラウドは互いに巻き込まない（`service_type()` は接続型で `None`、
+    /// `endpoint_profile_of` はクラウドで `None`）。
+    #[test]
+    fn cloud_and_endpoint_invalidations_do_not_cross(  ) {
+        let dropbox = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string(),
+        };
+        assert!(!FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]).matches(&dropbox));
+        assert!(!FsInvalidation::CloudService(ServiceType::Dropbox).matches(&sftp("nas.local", 22)));
+    }
+}

@@ -489,6 +489,7 @@ error-operation-cancelled = 操作がキャンセルされました。
 error-authentication = 認証エラー: {$message}
 error-authentication-cancelled = 認証がキャンセルされました
 error-scope-insufficient = {$service} の権限（スコープ）が不足しています。一度ログアウトしてから再度ログインし、すべての権限を許可してください。
+error-filesystem-retired = {$endpoint} は切断または削除されました。操作を続けるには接続し直してください。
 error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。
 cloud-google-drive-credentials-title = Google Drive 認証情報
 cloud-box-credentials-title = Box 認証情報

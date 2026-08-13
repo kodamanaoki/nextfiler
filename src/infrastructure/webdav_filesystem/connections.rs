@@ -305,14 +305,21 @@ impl ConnectionRegistry for WebDavConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// WebDAV は HTTP のため接続プールを持たない。キャッシュから外して
-    /// [`WebDavClient`] を手放すと、reqwest が保持していたコネクションも閉じられる
-    /// （ペイン／タブが `Arc` を掴んでいる間はそちらが生き続ける）。
+    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    ///
+    /// WebDAV は HTTP のため接続プールを持たないが、その代わり
+    /// [`WebDavClient`] が資格情報を保持している。キャッシュから外すだけでは、既に `Arc` を
+    /// 配ったタブや実行中ジョブが**消したはずの資格情報のまま通信を続けられる**。
+    /// [`FileSystem::retire`] がクライアントを無効化して、そこも塞ぐ。
     fn disconnect(&self, profile: &ConnectionProfile) {
-        self.cache
+        let removed = self
+            .cache
             .write()
             .unwrap()
             .remove(&profile.credential_key());
+        if let Some(fs) = removed {
+            fs.retire();
+        }
     }
 
     /// 秘密情報と信頼記録を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。

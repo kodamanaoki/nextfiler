@@ -70,6 +70,18 @@ impl ConnectionProfile {
         key
     }
 
+    /// `scheme://host[:port]` 形式のエンドポイント表記を返す（#1593）。
+    ///
+    /// 無効化済みエラー（[`AppError::FileSystemRetired`]）が「どこを手放したのか」を伝えるための
+    /// 表示用。ユーザー名は含めない——エンドポイントの identity は (scheme, host, port) で、
+    /// 資格情報の断片をエラーメッセージやログへ載せないため。
+    pub fn endpoint_url(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}://{}:{}", self.scheme, self.host, port),
+            None => format!("{}://{}", self.scheme, self.host),
+        }
+    }
+
     /// 同一の接続先（scheme / host / port / path）を指すかを返す。重複エントリの判定に使う。
     ///
     /// `port` も identity に含める。異なるポートは別サービスであり、資格情報を共有させない。

@@ -321,14 +321,21 @@ impl ConnectionRegistry for S3Connections {
             .contains_key(&profile.credential_key())
     }
 
-    /// S3 は HTTP のため接続プールを持たない。キャッシュから外して [`S3Client`] を手放すと、
-    /// reqwest が保持していたコネクションも閉じられる（ペイン／タブが `Arc` を掴んでいる間は
-    /// そちらが生き続ける）。
+    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    ///
+    /// S3 は HTTP のため接続プールを持たないが、その代わり [`S3Client`] がアクセスキーを
+    /// 保持している。キャッシュから外すだけでは、既に `Arc` を配ったタブや実行中ジョブが
+    /// **消したはずの資格情報のまま通信を続けられる**。[`FileSystem::retire`] がクライアントを
+    /// 無効化して、そこも塞ぐ。
     fn disconnect(&self, profile: &ConnectionProfile) {
-        self.cache
+        let removed = self
+            .cache
             .write()
             .unwrap()
             .remove(&profile.credential_key());
+        if let Some(fs) = removed {
+            fs.retire();
+        }
     }
 
     /// S3 は証明書 TOFU を持たない（公的 CA の検証に委ねる）ため、消すのはプロファイルと

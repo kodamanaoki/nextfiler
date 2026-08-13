@@ -392,7 +392,7 @@ impl FileSystem for WebDavFileSystem {
         // ストリーミングは 401 を受けても再送できないので、先に認証を整えておく
         // （Basic で通ると分かっているサーバーでは往復ゼロ）。
         block_on_async(self.client.refresh_auth_for_transfer(&url))?;
-        let request = self.client.authorized_request(Method::GET, &url);
+        let request = self.client.authorized_request(Method::GET, &url)?;
         Ok(open_read(request, format!("GET {server_path}")))
     }
 
@@ -404,6 +404,14 @@ impl FileSystem for WebDavFileSystem {
     /// 接続先はどの項目でも同じ形の直リンクを組み立てられるため無条件に公開する。
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
         Some(self)
+    }
+
+    /// クライアントごと無効化する（#1593）。WebDAV は接続プールを持たない代わりに
+    /// **資格情報をクライアントが保持している**ため、ここを塞がないと、キャッシュから外した
+    /// あともタブや実行中ジョブが掴んだ複製で操作を続けられてしまう。詳細は
+    /// [`WebDavClient::retire`]。
+    fn retire(&self) {
+        self.client.retire();
     }
 }
 
@@ -651,7 +659,7 @@ impl WritableFileSystem for WebDavFileSystem {
         let url = self.client.url_for(&server_path, false);
         // `open_read` と同じ理由。アップロードは送り終えてからの 401 が特に高くつく。
         block_on_async(self.client.refresh_auth_for_transfer(&url))?;
-        let request = self.client.authorized_request(Method::PUT, &url);
+        let request = self.client.authorized_request(Method::PUT, &url)?;
         Ok(Box::new(WebDavWriter::start(
             request,
             size_hint,

@@ -29,6 +29,7 @@ use crate::infrastructure::s3_filesystem::sigv4::{
 };
 use crate::infrastructure::s3_filesystem::xml;
 use reqwest::{Method, RequestBuilder, StatusCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// S3 の署名サービス名。
@@ -105,6 +106,13 @@ impl S3Endpoint {
 
     fn scheme(&self) -> &'static str {
         if self.secure { "https" } else { "http" }
+    }
+
+    /// 無効化エラー（#1593）に載せる `s3://host:port` 形式の表記。アクセスキー ID は
+    /// 含めない（資格情報の断片をメッセージやログへ出さないため）。
+    pub(crate) fn endpoint_url(&self) -> String {
+        let scheme = if self.secure { "s3" } else { "s3http" };
+        format!("{scheme}://{}:{}", self.host, self.port)
     }
 
     /// **この 1 リクエストで** path-style を使うか。
@@ -250,6 +258,8 @@ pub struct S3Client {
     http: reqwest::Client,
     endpoint: S3Endpoint,
     credentials: SigningCredentials,
+    /// この接続は無効化済みか（切断・削除。#1593）。一度立てたら戻らない。
+    retired: AtomicBool,
 }
 
 impl S3Client {
@@ -272,7 +282,18 @@ impl S3Client {
             http,
             endpoint,
             credentials,
+            retired: AtomicBool::new(false),
         })
+    }
+
+    /// **この接続を恒久的に無効化する**（切断・削除。#1593）。
+    ///
+    /// 以後 [`build`](Self::build) が [`AppError::FileSystemRetired`] を返すため、この
+    /// クライアント経由の要求は署名も送信もされない。S3 は接続プールを持たない代わりに
+    /// **アクセスキーをクライアントが保持している**ので、ホルダーのキャッシュから外すだけでは、
+    /// タブや実行中ジョブが掴んだままの `Arc` で操作を続けられてしまう。
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
     }
 
     pub fn endpoint(&self) -> &S3Endpoint {
@@ -285,9 +306,18 @@ impl S3Client {
     }
 
     /// リクエストを署名して [`RequestBuilder`] を組み立てる（送信はしない）。
+    /// **無効化済みなら組み立てを拒否する**。
     ///
     /// ストリーミング `GET` は本体を送らずビルダーだけ要るため、送信と分けてある。
-    fn build(&self, request: &S3Request<'_>) -> RequestBuilder {
+    ///
+    /// 戻り値を `Result` にしているのは、無効化の検査を**構造で強制する**ため（#1593）。
+    /// このクライアントの要求は（ストリーミングを含めて）すべてここで署名されるので、
+    /// ここが `Result` である限り、新しい操作を足しても検査を書き忘れるとコンパイルが通らない。
+    /// 操作ごとにガードを置く形だと、入口を足すたびに漏れが再発する（#1274 と同型）。
+    fn build(&self, request: &S3Request<'_>) -> Result<RequestBuilder, AppError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AppError::FileSystemRetired(self.endpoint.endpoint_url()));
+        }
         let authority = self.endpoint.authority(request.bucket, request.key);
         let path = self.endpoint.request_path(request.bucket, request.key);
         let amz_date = Self::amz_date();
@@ -331,7 +361,7 @@ impl S3Client {
                 builder = builder.header(name, value);
             }
         }
-        builder.header(reqwest::header::AUTHORIZATION, signed.authorization)
+        Ok(builder.header(reqwest::header::AUTHORIZATION, signed.authorization))
     }
 
     /// リクエストを送り、成功なら本文を文字列で返す。
@@ -341,7 +371,7 @@ impl S3Client {
         context: &str,
     ) -> Result<String, AppError> {
         let response = self
-            .build(&request)
+            .build(&request)?
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, context))?;
@@ -438,7 +468,7 @@ impl S3Client {
         let context = format!("HEAD /{bucket}/{key}");
         let request = S3Request::empty(Method::HEAD, Some(bucket), key);
         let response = self
-            .build(&request)
+            .build(&request)?
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, &context))?;
@@ -454,7 +484,11 @@ impl S3Client {
     }
 
     /// `GetObject` のリクエストビルダー（ストリーミング用。送信はしない）。
-    pub fn get_object_request(&self, bucket: &str, key: &str) -> RequestBuilder {
+    pub fn get_object_request(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<RequestBuilder, AppError> {
         self.build(&S3Request::empty(Method::GET, Some(bucket), key))
     }
 
@@ -466,7 +500,7 @@ impl S3Client {
         let context = format!("PUT /{bucket}/{key}");
         let request = S3Request::empty(Method::PUT, Some(bucket), key).payload(&body);
         let response = self
-            .build(&request)
+            .build(&request)?
             .header(reqwest::header::CONTENT_LENGTH, body.len())
             .body(body)
             .send()
@@ -626,7 +660,7 @@ impl S3Client {
             .query("uploadId", upload_id)
             .payload(&body);
         let response = self
-            .build(&request)
+            .build(&request)?
             .header(reqwest::header::CONTENT_LENGTH, body.len())
             .body(body)
             .send()
@@ -661,7 +695,7 @@ impl S3Client {
             .payload(&body);
 
         let response = self
-            .build(&request)
+            .build(&request)?
             .header(reqwest::header::CONTENT_LENGTH, body.len())
             .header(reqwest::header::CONTENT_TYPE, "application/xml")
             .body(body)

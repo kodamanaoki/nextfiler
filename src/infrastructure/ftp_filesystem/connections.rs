@@ -239,6 +239,11 @@ impl ConnectionRegistry for FtpConnections {
             .contains_key(&profile.credential_key())
     }
 
+    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    ///
+    /// キャッシュから外すだけでは、既に `Arc` を配ったタブや実行中ジョブには届かない。
+    /// [`FileSystem::retire`] がプールを閉じて以後の貸出を止めるので、手放したエンドポイントへ
+    /// 新しい操作が流れることも、転送の返却でセッションがプールへ戻ることもなくなる。
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -246,8 +251,7 @@ impl ConnectionRegistry for FtpConnections {
             .unwrap()
             .remove(&profile.credential_key());
         if let Some(fs) = removed {
-            // ペイン／タブが `Arc` を掴んだままでも、プールのアイドルセッションは閉じられる。
-            fs.disconnect();
+            fs.retire();
         }
     }
 

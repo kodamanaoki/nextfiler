@@ -63,6 +63,22 @@ unsafe fn start_token_refresh_timer(hwnd: HWND, service: ServiceType) {
     );
 }
 
+/// ログアウトしたサービスを開いているタブをホームへ退避させる（#1593）。
+///
+/// 接続の切断・削除と**同じ掃き出し口**（`FsInvalidationController`）を通す。
+/// `SharePoint` は OneDrive for Business と認証を共有するため、[`clear_service_fs`] と同じく
+/// 2 種別ぶん掃く（開かれている場所としては別物なので、判定も別々に走らせる）。
+fn leave_logged_out_tabs(state: &mut WindowState, hwnd: HWND, service: ServiceType) {
+    use crate::presentation::windows::window_state::{FsInvalidation, FsInvalidationController};
+    let mut sweep = |service| {
+        FsInvalidationController::invalidate(state, hwnd, &FsInvalidation::CloudService(service));
+    };
+    sweep(service);
+    if service == ServiceType::SharePoint {
+        sweep(ServiceType::OneDriveBusiness);
+    }
+}
+
 /// サービス種別に対応するクラウド FS ハンドルをクリアする。
 /// SharePoint と OneDrive for Business は認証を共有するため、SharePoint 失敗時は両方クリアする。
 fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
@@ -168,6 +184,9 @@ unsafe fn apply_byo_credentials(
             )
         };
         clear_service_fs(state, spec.service);
+        // 資格情報の差し替えはログアウトと同じで、**利用者が明示的に**そのアカウントを
+        // 手放す操作。開いていたタブはホームへ退避させる（#1593）。
+        leave_logged_out_tabs(state, hwnd, spec.service);
         StatusUiController::update_status_bar(state);
         log::info!(
             "{} credentials changed; cleared session and stale token",
@@ -195,6 +214,10 @@ unsafe fn handle_token_refresh_failed(
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
         clear_service_fs(state, service);
+        // ここでは**タブを退避させない**（#1593）。ログアウトや資格情報の差し替えと違って
+        // これは利用者の意思ではなく、ネットワークの一時的な不調でも起こる。開いていた場所を
+        // 勝手に畳むと、再ログインしたあと自分で戻り直すことになる。旧 FS を掴んだままでも
+        // トークンは消えているので、操作は認証エラーで止まる。
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::KillTimer(
                 Some(hwnd),

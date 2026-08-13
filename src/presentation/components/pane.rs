@@ -190,13 +190,28 @@ impl Pane {
         }
     }
 
-    pub fn update_active_tab_text(&mut self) {
-        let index = self.active_tab_index;
-        let name = self.active_tab().get_name();
-        let icon = icon_helper::get_tab_icon(self.active_tab().navigator.get_current_path());
+    /// `index` のタブの見出し（名前とアイコン）を現在地から作り直す。**選択は動かさない**。
+    ///
+    /// 通常は列挙完了時にアクティブタブぶんだけ更新すれば足りるが、無効化された接続を開いて
+    /// いた**背面タブをその場でホームへ据え直す**経路（#1593）では、列挙を伴わないまま見出し
+    /// だけが古い接続先を指したままになる。選択を動かさないのは、この経路が背面タブを触るため
+    /// （`set_current_sel` するとタブが切り替わってしまう）。
+    pub fn refresh_tab_label(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let name = tab.get_name();
+        let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
         if let Some(tc) = self.tab_control.as_mut() {
             tc.set_item_text(index, &name);
             tc.set_tab_icon(index, icon);
+        }
+    }
+
+    pub fn update_active_tab_text(&mut self) {
+        let index = self.active_tab_index;
+        self.refresh_tab_label(index);
+        if let Some(tc) = self.tab_control.as_mut() {
             tc.set_current_sel(index);
         }
     }

@@ -467,7 +467,7 @@ fn test_open_read_streams_the_body() {
 
     let client = mock_client(&server);
     let mut reader = open_read(
-        client.get_object_request("b", "k.bin"),
+        client.get_object_request("b", "k.bin").unwrap(),
         "GET /b/k.bin".to_string(),
     );
     let mut body = String::new();
@@ -488,7 +488,7 @@ fn test_open_read_surfaces_error_instead_of_body() {
 
     let client = mock_client(&server);
     let mut reader = open_read(
-        client.get_object_request("b", "k.bin"),
+        client.get_object_request("b", "k.bin").unwrap(),
         "GET /b/k.bin".to_string(),
     );
     let mut body = Vec::new();
