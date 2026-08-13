@@ -205,9 +205,9 @@ impl KeyEventFilter {
         }
         let state = unsafe { &*state_ptr };
 
-        // Alt 併用キー（WM_SYSKEYDOWN）: Omnibar のドロップダウン起動キーの抑止と、束縛テーブルの
-        // Alt 束縛（履歴移動 Alt+←/→、#1037）だけを消費する。それ以外（Alt メニュー・Alt+F4 の
-        // 通常ウィンドウ処理など）は既定へ委ねる。
+        // WM_SYSKEYDOWN（Alt 併用キーと、単独 / Shift 併用の F10）: Omnibar のドロップダウン
+        // 起動キーの抑止と、束縛テーブルから引ける chord（履歴移動 Alt+←/→、#1037 ほか）だけを
+        // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
         if is_syskey {
             // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
             let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
@@ -220,23 +220,46 @@ impl KeyEventFilter {
                 return true;
             }
 
-            // Alt 束縛のあるキーは、リスト / ツリーにフォーカスがあるときだけ横取りして
-            // メインウィンドウへ転送する（per-control ハンドラと同じ経路。scope 別の解決は
-            // 転送先の dispatch が chord の alt 込みで行う）。テキスト入力中の Omnibar 等では
-            // 横取りしない。
-            //
+            // 横取りはリスト / ツリーにフォーカスがあるときだけ（テキスト入力中の Omnibar 等では
+            // 行わない）。転送先の dispatch が chord の alt 込みで scope 別の解決を行う。
+            let Some(scope) =
+                (match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
+                    ActiveControl::ListView => Some(binding::Scope::List),
+                    ActiveControl::TreeView => Some(binding::Scope::Tree),
+                    _ => None,
+                })
+            else {
+                return false;
+            };
+
             // WM_SYSKEYDOWN は Alt 併用時だけでなく **単独の F10** でも届くため、lParam の
-            // KF_ALTDOWN（bit 29）で Alt 押下を確かめてから横取りする。見ないと、設定
-            // （#41）で `Alt+F10` を割り当てたときに単独 F10 まで消費してしまい、転送先では
-            // Alt 非押下でコマンドにも解決されず、F10 の既定動作だけが失われる。
+            // KF_ALTDOWN（bit 29）で Alt 押下を確かめる。
             let alt_down = (message.lParam.0 as u32) & (KF_ALTDOWN << 16) != 0;
-            if alt_down
-                && binding::intercept_alt_in_view(vkey)
-                && matches!(
-                    unsafe { self.determine_active_control(state, focus_hwnd, message) },
-                    ActiveControl::ListView | ActiveControl::TreeView
+
+            // 素通し集合のキー（矢印 / PageUp / PageDown / F10）は、Alt 押下の有無に依らず
+            // 完全一致レーンで判定する（#1575）。vkey 単位の Alt レーンへ渡すと
+            // 「書いた chord そのもの・フォーカスした側だけ」という約束が Alt 段でだけ破れる
+            // ——`Alt+PageUp` だけを割り当てても修飾フォールバックで `Shift+Alt+PageUp` が同じ
+            // コマンドになり、List 専用の割当がツリー側の `Alt+←` まで飲み込む。
+            //
+            // 未割当なら従来どおり既定処理へ委ねる（F10 = メニューバー起動、Shift+F10 =
+            // DefWindowProc が生む WM_CONTEXTMENU、Alt+↑/↓ = 何もしない）。#1575 以前、この
+            // 帯の非 Alt 側はどのレーンにも載らず「割り当てても効かないのに警告も出ない」
+            // 状態だった。
+            let intercepted = if key_mapping::is_pass_through_key(vkey) {
+                key_mapping::intercept_pass_through_key(
+                    vkey,
+                    self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
+                    self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
+                    alt_down,
+                    scope,
                 )
-            {
+            } else {
+                // 素通し集合の外は従来どおり vkey 単位の Alt レーン。Alt 押下を確かめないと、
+                // 設定（#41）で `Alt+F10` を割り当てたときに単独 F10 まで消費してしまう。
+                alt_down && binding::intercept_alt_in_view(vkey)
+            };
+            if intercepted {
                 // ここで消費して構わない。DefWindowProc へ通さないと Alt 解放でメニューバーが
                 // 開くのでは、という懸念があるが、実機で確認したところ開かない（Windows は
                 // メニュー活性化の要否を入力キュー側で追跡しており、他キーの打鍵自体で解除
@@ -244,32 +267,6 @@ impl KeyEventFilter {
                 // による警告音も鳴らない。
                 send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
-            }
-
-            // Alt 非押下の WM_SYSKEYDOWN（実質は単独 / Shift 併用の F10）。ここはかつて素通し
-            // するだけで、F10 はどのレーンにも載らず「割り当てても効かないのに警告も出ない」
-            // 状態だった（#1575）。素通し集合のキーと同じ完全一致レーンで拾う——利用者が
-            // その chord へ明示的に割り当てたときだけ消費し、無ければ従来どおり既定処理
-            // （F10 = メニューバー起動、Shift+F10 = DefWindowProc が生む WM_CONTEXTMENU）へ委ねる。
-            if !alt_down {
-                let scope =
-                    match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
-                        ActiveControl::ListView => Some(binding::Scope::List),
-                        ActiveControl::TreeView => Some(binding::Scope::Tree),
-                        _ => None,
-                    };
-                if let Some(scope) = scope
-                    && key_mapping::intercept_pass_through_key(
-                        vkey,
-                        self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
-                        self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
-                        scope,
-                    )
-                {
-                    // 消費してよい理由は上の Alt レーンと同じ（実機確認済み）。
-                    send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
-                    return true;
-                }
             }
             return false;
         }
@@ -684,6 +681,42 @@ mod tests {
                 !consumed,
                 "未割当の F10（shift={shift}）は既定処理へ委ねるべき"
             );
+            assert!(provider.take_sent().is_empty());
+        }
+    }
+
+    /// `Shift+Alt+←` は横取りしない（#1575。PR#1602 のレビュー指摘）。
+    ///
+    /// 既定表にあるのは `Alt+←` だけ。素通し集合のキーは `Alt` 段も**完全一致**で判定するので、
+    /// `Shift` を足した段は未束縛のまま既定処理へ落ちる。#1575 以前は vkey 単位の Alt レーンが
+    /// 拾い、転送先の修飾フォールバックで `Alt+←` と同じ履歴移動になっていた——`Alt+PageUp` を
+    /// 割り当てたときに `Shift+Alt+PageUp` まで巻き込むのと同じ形。
+    ///
+    /// 素の `Alt+←` が効き続けることは `alt_arrows_are_forwarded_from_the_list_view` が見ている。
+    #[test]
+    fn shift_alt_arrow_is_not_intercepted() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_SHIFT};
+        for vkey in [VK_LEFT.0, VK_RIGHT.0] {
+            let main_hwnd = test_hwnd(1);
+            let lv_hwnd = test_hwnd(2);
+            let provider = RecordingProvider::new();
+            provider.set_focus(lv_hwnd);
+            provider.set_parent(lv_hwnd, main_hwnd);
+            provider.set_key_state(VK_SHIFT.0 as i32, -1);
+            let mut state = create_test_state();
+            let mut mock_lv = MockListView::new();
+            mock_lv.handle = lv_hwnd;
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed = unsafe { filter.process_keydown(&syskey_msg(lv_hwnd, vkey)) };
+            assert!(!consumed, "Shift+Alt+{vkey:#x} は既定処理へ委ねるべき");
             assert!(provider.take_sent().is_empty());
         }
     }

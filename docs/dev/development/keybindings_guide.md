@@ -73,11 +73,11 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       ここは修飾でレーンが分かれ、intercept_in_view（修飾なし / Shift）と
     │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 2 つを引く。
     │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
-    │     使い、Alt 押下（KF_ALTDOWN）なら binding::intercept_alt_in_view に載るキーを
-    │     リスト / ツリーから直接転送する
+    │     使い、リスト / ツリーにフォーカスがあるときだけ横取りして直接転送する
     │     （Omnibar のフィルタ系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
-    │     Alt 非押下の WM_SYSKEYDOWN（単独 / Shift 併用の F10）は intercept_exact_in_view を
-    │     引き、引けなければ既定処理（メニューバー起動 / WM_CONTEXTMENU）へ委ねる（#1575）。
+    │     素通し集合のキー（矢印/PageUp/PageDown/F10）は Alt 押下の有無に依らず
+    │     intercept_exact_in_view、それ以外は Alt 押下時のみ intercept_alt_in_view（#1575）。
+    │     引けなければ既定処理（メニューバー起動 / WM_CONTEXTMENU / Alt メニュー）へ委ねる。
     │
     │  転送 = send_key_event_via → WM_APP_DISPATCH(AppMessage::KeyEvent)
     ▼
@@ -121,7 +121,7 @@ dispatch()  特殊段 → 束縛テーブル の順
 | 修飾なし / `Shift` | `binding::intercept_in_view` | `should_handle_in_list_view` |
 | `Ctrl` 併用 | `binding::intercept_ctrl_in_view` | 同上（**`Ctrl` 押下時のみ**） |
 | `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` の `KF_ALTDOWN` 側） |
-| 素通し集合のキー | `binding::intercept_exact_in_view` | per-control ハンドラ（素通しの手前）と `KeyEventFilter`（`F10`） |
+| 素通し集合のキー（**修飾段に依らず**） | `binding::intercept_exact_in_view` | per-control ハンドラ（素通しの手前）と `KeyEventFilter`（`WM_SYSKEYDOWN` 全体） |
 
 レーンを分ける理由は、**修飾専用の割当が単独押下を奪わないようにする**ためです。`Ctrl` 束縛を
 修飾なしのレーンへ混ぜると、`Ctrl+PageUp`（タブ切替）の存在だけで単押しの `PageUp` が
@@ -141,6 +141,13 @@ dispatch()  特殊段 → 束縛テーブル の順
 動く、という形になります。コントロール既定そのものが本体のキーではこの粗さを許容できないため、
 **押している修飾とフォーカスに対して明示的に書かれた 1 件があるときだけ**奪います。予約キー
 （`Tab` / `Enter` / `Backspace`）が紛れ込まないのは、`merge` が予約を表へ入れないためです。
+
+**このレーンは修飾段で分かれません。** 素通し集合のキーは `Alt` 併用も上 3 つではなくここで
+判定します。`Alt` レーンへ渡すと約束が `Alt` 段でだけ破れるためで、`"Alt+PageUp"` の割当が
+`Shift+Alt+PageUp` まで巻き込み、一覧専用の割当がツリー側の同じキーを飲み込みます。既定の
+履歴移動（`Alt+←` / `Alt+→` は `Scope::Any`）は完全一致で引けるので無傷ですが、`Shift+Alt+←` の
+ようなフォールバック経由の打鍵は効かなくなります。**`intercept_alt_in_view` がいま実際に引くのは、
+利用者が `Alt` 併用を割り当てた非素通しキーだけ**です。
 
 ### Alt 併用キー（#1037）
 

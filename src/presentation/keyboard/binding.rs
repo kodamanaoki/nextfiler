@@ -472,12 +472,12 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 /// | 修飾なし / `Shift` | `WM_KEYDOWN` | 本関数 |
 /// | `Ctrl` 併用 | `WM_KEYDOWN`（`Ctrl` 押下時のみ） | [`intercept_ctrl_in_view`] |
 /// | `Alt` 併用 | `WM_SYSKEYDOWN`（`KF_ALTDOWN`） | [`intercept_alt_in_view`] |
-/// | 素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`） | `WM_KEYDOWN` と `Alt` 非併用の `WM_SYSKEYDOWN` | [`intercept_exact_in_view`] |
+/// | 素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`） | **全経路**（`WM_KEYDOWN` / `WM_SYSKEYDOWN`） | [`intercept_exact_in_view`] |
 ///
-/// 素通し集合のキーは本関数と `Ctrl` レーンの**手前**で [`intercept_exact_in_view`] が判定する
+/// 素通し集合のキーは**修飾段に依らず** 4 つ目のレーンだけで決まり、上 3 つはそのキーを見ない
 /// （#1575）。あちらは vkey 単位ではなく chord + scope の完全一致でしか引かないため、`Up` を
-/// 割り当てても `Shift+↑`（範囲選択）は奪われない。`Alt` 併用の矢印（履歴移動 `Alt+←` / `Alt+→`）
-/// は従来どおり `Alt` レーンが拾う。
+/// 割り当てても `Shift+↑`（範囲選択）は奪われず、`Alt+←`（履歴移動）を割り当てても
+/// `Shift+Alt+←` は巻き込まない。
 ///
 /// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）を本関数から除外するのは、
 /// **単独押下**をコントロールのページ移動等に使わせるため。`Ctrl` 併用側の横取りは
@@ -598,8 +598,20 @@ fn is_function_key(vkey: u16) -> bool {
 /// [`KeyEventFilter`](crate::presentation::key_event_filter) がメインウィンドウへ転送し、
 /// [`dispatch`](super::handler::KeyboardHandler) が `alt` 込みの chord で
 /// [`command_for`] を引く（scope 別の解決はそちらの担当）。
+///
+/// **素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`）はここへ来ない**（#1575）。
+/// 呼び出し元がその手前で [`intercept_exact_in_view`] へ振り分ける。本関数は vkey 単位で
+/// `Shift` / `Ctrl` / scope を見ないため、コントロール既定が本体のキーに使うと
+/// `Alt+PageUp` の割当が `Shift+Alt+PageUp` まで巻き込む。既定の履歴移動（`Alt+←` / `Alt+→`）も
+/// 素通し集合なので、いま本関数が実際に引くのは利用者が `Alt` 併用を割り当てた非素通しキーだけ。
 pub fn intercept_alt_in_view(vkey: u16) -> bool {
-    table().iter().any(|b| b.chord.key == vkey && b.chord.alt)
+    intercept_alt_in_view_of(table(), vkey)
+}
+
+/// [`intercept_alt_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
+/// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+fn intercept_alt_in_view_of(table: &[Binding], vkey: u16) -> bool {
+    table.iter().any(|b| b.chord.key == vkey && b.chord.alt)
 }
 
 /// **素通し集合のキー**（矢印 / `PageUp` / `PageDown` / `F10`）を横取りすべきか（#1575）。
@@ -619,10 +631,14 @@ pub fn intercept_alt_in_view(vkey: u16) -> bool {
 /// [`merge`] が表へ入れないため、このレーンが引き当てることは原理的に起きない。**予約の門番が
 /// そのままこのレーンの安全装置になっている。**
 ///
-/// # `Alt` 併用は対象外
+/// # `Alt` 併用もここを通る
 ///
-/// `Alt+←` / `Alt+→`（履歴移動、#1037）は [`intercept_alt_in_view`] が従来どおり拾う。あちらの
-/// 経路は `KF_ALTDOWN` の立った `WM_SYSKEYDOWN` で、素通し集合の判定より手前で分岐している。
+/// 素通し集合のキーは `Alt` 段も本関数で判定し、[`intercept_alt_in_view`] の vkey 単位レーンへは
+/// 渡さない。混ぜると約束が `Alt` 段でだけ破れる——`Alt+PageUp` だけを割り当てても
+/// [`command_for`] の修飾フォールバックで `Shift+Alt+PageUp` が同じコマンドになり、List 専用の
+/// 割当がツリー側の `Alt+←` まで飲み込む。既定の履歴移動（`Alt+←` / `Alt+→` は `Scope::Any`）は
+/// 完全一致で引けるので無傷だが、**`Shift+Alt+←` のようなフォールバック経由の打鍵は効かなくなる**
+/// （もともと割り当てていない chord なので、この帯では効かないほうが約束どおり）。
 pub fn intercept_exact_in_view(chord: Chord, scope: Scope) -> bool {
     intercept_exact_in_view_of(table(), chord, scope)
 }
@@ -1558,7 +1574,7 @@ mod tests {
         use crate::presentation::keyboard::key_mapping;
         use std::collections::BTreeSet;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            VK_BACK, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_TAB, VK_UP,
+            VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
         };
 
         const DOC: &str = include_str!("../../../docs/dev/specs/operations/keyboard.md");
@@ -1611,21 +1627,17 @@ mod tests {
             Free,
         }
 
-        /// per-control ハンドラが**既定でコントロールへ譲る**キーか（＝素通し集合）。
+        /// 素通し集合の判定は本体（[`key_mapping::is_pass_through_key`]）が単一ソース。
         ///
-        /// [`is_navigation_key`](key_mapping::is_navigation_key) に載るキーと `F10`。`F10` は
-        /// Windows がメニューバー起動キーとして `WM_SYSKEYDOWN` で配送するため経路が別で、
-        /// **`Shift+F10` も同じく `WM_SYSKEYDOWN`**（`KF_ALTDOWN` は立たない）で届く。`F9` /
-        /// `Shift+F9` が `WM_KEYDOWN` なのと対照的——実測で確かめた。
+        /// `F10` は Windows がメニューバー起動キーとして `WM_SYSKEYDOWN` で配送するため経路が
+        /// 別で、**`Shift+F10` も同じく `WM_SYSKEYDOWN`**（`KF_ALTDOWN` は立たない）で届く。
+        /// `F9` / `Shift+F9` が `WM_KEYDOWN` なのと対照的——実測で確かめた。
         ///
         /// #1575 以前、これらは「予約表に載らないのに割り当てても効かない」帯だった（`PageUp` /
         /// `PageDown` だけは予約されていた）。いまは完全一致レーン
         /// （[`intercept_exact_in_view`]）が通っているので、**空きキーとして普通に割り当てられる**
-        /// ＝ [`Class::Free`] に入る。この関数が残っているのは、既定表がこれらのキーを掴んでいない
-        /// ことを [`no_default_binding_lands_on_a_pass_through_key`] で固定するため。
-        fn is_pass_through_key(vkey: u16) -> bool {
-            key_mapping::is_navigation_key(vkey) || vkey == VK_F10.0
-        }
+        /// ＝ [`Class::Free`] に入る。
+        use key_mapping::is_pass_through_key;
 
         fn classify(chord: Chord) -> Class {
             if BINDINGS.iter().any(|b| b.chord == chord) {

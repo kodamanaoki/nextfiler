@@ -51,6 +51,8 @@ impl KeyHandler for ListViewKeyHandler {
                 vkey,
                 ctrl_pressed,
                 shift_pressed(provider),
+                // WM_KEYDOWN 経路には Alt 併用キーが来ない（あちらは WM_SYSKEYDOWN）。
+                false,
                 Scope::List,
             ) {
                 send_key_event_via(provider, self.main_hwnd, vkey);

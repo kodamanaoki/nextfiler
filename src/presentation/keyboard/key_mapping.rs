@@ -1,7 +1,7 @@
 use super::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// ナビゲーションキーかどうかを判定
@@ -49,24 +49,43 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
         || vkey == VK_NEXT.0
 }
 
-/// 素通し集合のキー（[`is_navigation_key`] / [`is_tree_navigation_key`]）を、押している修飾と
-/// `scope` に**完全一致**する割当があるという理由で横取りすべきか（#1575）。
+/// **素通し集合**のキーか（#1575）。
+///
+/// コントロール既定（カーソル移動・範囲選択・展開/折りたたみ・ページ移動・メニューバー起動）が
+/// キーの本体で、**完全一致の割当があるときだけ**それを譲るキーの集合。
+/// [`is_navigation_key`] に載るキーと `F10`（Windows がメニューバー起動キーとして
+/// `WM_SYSKEYDOWN` で配送する）から成る。
+///
+/// この集合に入るキーは**押している修飾に依らず** [`intercept_pass_through_key`] だけで
+/// 横取りが決まる。他の 3 レーン（[`should_handle_in_list_view`] の 2 つと
+/// [`binding::intercept_alt_in_view`]）はこの集合を見ない。
+///
+/// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
+pub fn is_pass_through_key(vkey: u16) -> bool {
+    is_navigation_key(vkey) || vkey == VK_F10.0
+}
+
+/// [`素通し集合`](is_pass_through_key)のキーを、押している修飾と `scope` に**完全一致**する
+/// 割当があるという理由で横取りすべきか（#1575）。
 ///
 /// 素通しの早期 return より手前で引く唯一の判定。ここで `true` になったキーだけがコントロール既定を
 /// 失う。判定の中身と「なぜ完全一致でなければならないか」は
 /// [`binding::intercept_exact_in_view`] に書いてある。
 ///
-/// `alt` を常に `false` で組むのは、呼び出し元が **`WM_KEYDOWN` 経路**（per-control ハンドラ）か
-/// **`KF_ALTDOWN` の立っていない `WM_SYSKEYDOWN`**（単独 / `Shift` 併用の `F10`）のどちらかで、
-/// どちらも `Alt` は押されていないため。`Alt` 併用は
-/// [`binding::intercept_alt_in_view`] の別レーンが拾う。
+/// **`Alt` 併用もここを通る。** `WM_SYSKEYDOWN` 経路（[`KeyEventFilter`]）は素通し集合のキーに
+/// 限りこちらを引き、[`binding::intercept_alt_in_view`] の vkey 単位レーンへは渡さない。混ぜると
+/// 「書いた chord そのもの・フォーカスした側だけ」という約束が `Alt` 段でだけ破れる——`Alt+PageUp`
+/// だけを割り当てると修飾フォールバックで `Shift+Alt+PageUp` も同じコマンドになり、List 専用の
+/// 割当がツリー側の `Alt+←` まで飲み込む。
 ///
 /// [`binding::intercept_exact_in_view`]: super::binding::intercept_exact_in_view
 /// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
+/// [`KeyEventFilter`]: crate::presentation::key_event_filter
 pub fn intercept_pass_through_key(
     vkey: u16,
     ctrl_pressed: bool,
     shift_pressed: bool,
+    alt_pressed: bool,
     scope: super::binding::Scope,
 ) -> bool {
     super::binding::intercept_exact_in_view(
@@ -74,7 +93,7 @@ pub fn intercept_pass_through_key(
             key: vkey,
             ctrl: ctrl_pressed,
             shift: shift_pressed,
-            alt: false,
+            alt: alt_pressed,
         },
         scope,
     )
