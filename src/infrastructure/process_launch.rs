@@ -17,6 +17,13 @@
 //! `lpApplicationName` は常に `None`。実行ファイルの検索を OS に任せると、PATH 上の名前だけの
 //! 登録（`notepad.exe`）もアプリ実行エイリアス（`wt.exe`）も解決される。
 //!
+//! ただし**アプリが名前を決め打ちしている起動先**（ターミナル・エクスプローラー）は、
+//! コマンドラインに載せる前に [`resolve_program`] で絶対パスへ解決する。裸の名前は
+//! **現在ディレクトリを含む探索順**で解決されるため、そこに同名の exe を置かれると
+//! 別のバイナリが起動する（`runas` の経路では、それへ UAC の同意を与えてしまう）。
+//! 利用者が登録した外部コマンド（#855 / #867）は「利用者が書いた文字列をそのまま起動する」
+//! のが仕様なので、こちらは解決しない。
+//!
 //! # 2. コマンドラインは UTF-16 のまま組み立てる
 //!
 //! Windows のファイル名は妥当な UTF-16 とは限らない（未対のサロゲートを含みうる）。
@@ -24,8 +31,10 @@
 //! （起動自体は成功するので失敗にすら見えない）。パスは [`push_quoted`] / [`to_wide`] で
 //! `OsStr` から直接 `Vec<u16>` へ載せる。
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::SearchPathW;
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
     CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
@@ -57,6 +66,107 @@ pub fn to_wide(value: &OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// 実行ファイル名（`wt.exe` 等）を**現在ディレクトリを見ずに**絶対パスへ解決する（#1360）。
+/// 見つからなければ `None`。
+///
+/// # なぜ裸の名前のまま渡さないか
+///
+/// `CreateProcessW`（`lpApplicationName` が `None`）も `ShellExecuteExW` も、パスを含まない
+/// 実行ファイル名は**現在ディレクトリを含む探索順**で解決する。NextFiler の現在ディレクトリは
+/// ショートカットの「作業フォルダー」次第で書き込み可能な場所になりうるので、そこに同名の
+/// exe を置かれると**利用者が意図した端末のつもりで別のバイナリを起動する**。`runas` の
+/// 経路では、その別のバイナリへ UAC の同意を与えてしまう（PR #1629 のレビュー指摘）。
+///
+/// 実測（2026-08-14）では、`wt.exe` / `pwsh.exe` / `powershell.exe` のいずれも、同名 exe を
+/// 現在ディレクトリと `lpDirectory` の両方に置いても**本物が起動した**——`pwsh` と
+/// `powershell` は `App Paths` の登録がファイルシステム探索より先に効くため、`wt.exe` は
+/// アプリ実行エイリアスのため。だが**この保護は名前ごとにも環境ごとにも違う仕組みで、
+/// こちらが制御できない**（`App Paths` を持たない配置の `pwsh.exe` はファイルシステム探索へ
+/// 落ちる）。昇格を伴う起動で非保証の挙動に頼らない。
+///
+/// # 探索する場所
+///
+/// システムディレクトリ → Windows ディレクトリ → `PATH` の**絶対パスのエントリ**だけ。
+/// 相対エントリ（`.` や `bin` など）は現在ディレクトリ基準で解決されるため落とす。
+/// システムディレクトリを先頭に置くのは、`PATH` を汚されても `powershell.exe` が
+/// System32 の実体に決まるようにするため。
+pub fn resolve_program(program: &str) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let search_path = safe_search_path();
+    let file = to_wide(OsStr::new(program));
+
+    let mut buffer = vec![0u16; 512];
+    // 1 回目で足りなければ必要長が返るので、取り直しは 1 回で足りる。
+    for _ in 0..2 {
+        // SAFETY: 2 つの入力は NUL 終端のワイド文字列で呼び出し中は生存している。
+        //         `lpbuffer` は書き込み先で、返り値が実際の長さを教える。
+        let written = unsafe {
+            SearchPathW(
+                PCWSTR(search_path.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                Some(&mut buffer),
+                None,
+            )
+        } as usize;
+        if written == 0 {
+            return None;
+        }
+        if written < buffer.len() {
+            return Some(OsString::from_wide(&buffer[..written]));
+        }
+        // バッファ不足。返り値は NUL を含む必要長。
+        buffer = vec![0u16; written];
+    }
+    None
+}
+
+/// [`resolve_program`] が探索するディレクトリ列（`;` 区切り・NUL 終端）。
+fn safe_search_path() -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut dirs: Vec<OsString> = Vec::new();
+    if let Some(dir) = system_directory(GetSystemDirectoryW) {
+        dirs.push(dir);
+    }
+    if let Some(dir) = system_directory(GetWindowsDirectoryW) {
+        dirs.push(dir);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        // `Path::is_absolute` は Windows では「プレフィックス + ルート」を要求するので、
+        // `.` も `bin` も `\dir`（カレントドライブ基準）も落ちる。
+        dirs.extend(
+            std::env::split_paths(&path)
+                .filter(|entry| entry.is_absolute())
+                .map(|entry| entry.into_os_string()),
+        );
+    }
+
+    let mut joined: Vec<u16> = Vec::new();
+    for dir in dirs {
+        if !joined.is_empty() {
+            joined.push(b';' as u16);
+        }
+        joined.extend(dir.encode_wide());
+    }
+    joined.push(0);
+    joined
+}
+
+/// `GetSystemDirectoryW` / `GetWindowsDirectoryW` を呼んでパスを取る。
+fn system_directory(get: unsafe fn(Option<&mut [u16]>) -> u32) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: 渡すのは書き込み可能なバッファだけ。返り値が実際の長さ（NUL を含まない）。
+    let written = unsafe { get(Some(&mut buffer)) } as usize;
+    if written == 0 || written >= buffer.len() {
+        return None;
+    }
+    Some(OsString::from_wide(&buffer[..written]))
 }
 
 /// NUL 終端の `command_line` でプロセスを起動し、待たずに戻る。
@@ -123,6 +233,62 @@ mod tests {
         let mut out = Vec::new();
         push_quoted(&mut out, Path::new(path).as_os_str());
         String::from_utf16(&out).expect("妥当な UTF-16")
+    }
+
+    /// [`safe_search_path`] に**現在ディレクトリを持ち込まない**（#1360 / PR #1629）。
+    ///
+    /// `PATH` に相対エントリ（`.` や `bin`、カレントドライブ基準の `\tools`）が混ざっていると、
+    /// `SearchPathW` はそれを現在ディレクトリ基準で解決する——裸の名前を渡すのをやめた意味が
+    /// そこで消える。**環境変数の中身に依存せず**判定できるよう、`PATH` を差し替えて測る。
+    #[test]
+    fn the_search_path_drops_relative_entries() {
+        // 他のテストと `PATH` を取り合わないよう、この 1 か所でだけ差し替えて元へ戻す。
+        let saved = std::env::var_os("PATH");
+        // SAFETY: 単一スレッドで実行される 1 テスト内での差し替えで、最後に必ず戻す。
+        unsafe {
+            std::env::set_var("PATH", r".;bin;\tools;C:\abs\one;;D:\abs\two");
+        }
+        let joined = String::from_utf16(&safe_search_path()).expect("妥当な UTF-16");
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var("PATH", value),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+
+        let entries: Vec<&str> = joined.trim_end_matches('\0').split(';').collect();
+        assert!(
+            entries.contains(&r"C:\abs\one") && entries.contains(&r"D:\abs\two"),
+            "絶対パスのエントリが落ちている: {entries:?}"
+        );
+        for dropped in [".", "bin", r"\tools", ""] {
+            assert!(
+                !entries.contains(&dropped),
+                "相対エントリ `{dropped}` が残っている: {entries:?}"
+            );
+        }
+        // システムディレクトリを先頭に置く（`PATH` を汚されても System32 の実体に決まる）。
+        assert!(
+            entries[0].to_ascii_lowercase().ends_with("system32"),
+            "先頭がシステムディレクトリでない: {entries:?}"
+        );
+    }
+
+    /// 実環境で解決でき、しかも**絶対パスの実体**に決まること。
+    ///
+    /// `cmd.exe` は System32 にあり、どの Windows にも必ずある。
+    #[test]
+    fn resolve_program_returns_an_absolute_existing_path() {
+        let resolved = resolve_program("cmd.exe").expect("cmd.exe は必ず解決できる");
+        let path = Path::new(&resolved);
+        assert!(path.is_absolute(), "絶対パスでない: {}", path.display());
+        assert!(path.is_file(), "実体でない: {}", path.display());
+    }
+
+    /// どこにも無い名前は `None`（呼び出し側は「その候補が居ない」として次へ進む）。
+    #[test]
+    fn resolve_program_reports_missing_programs() {
+        assert!(resolve_program("nextfiler-no-such-program.exe").is_none());
     }
 
     /// 末尾の `\` は倍にして閉じ引用符を守る。`"C:\"` のままでは `CommandLineToArgvW` が

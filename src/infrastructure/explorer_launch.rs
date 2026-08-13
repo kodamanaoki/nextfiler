@@ -15,7 +15,8 @@
 //! までで、ウィンドウが出たかどうかまでは追えない。
 
 use crate::domain::error::AppError;
-use crate::infrastructure::process_launch::{push_quoted, spawn_detached};
+use crate::infrastructure::process_launch::{push_quoted, resolve_program, spawn_detached};
+use std::ffi::OsStr;
 use std::path::Path;
 use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
@@ -40,8 +41,9 @@ const EXPLORER_PRODUCT: &str = "Explorer";
 /// `CreateProcessW` へ同じ形で渡すと、引用したほうは `a,b` を開き、引用しないほうは
 /// **`a` を開いた**（起動は成功するので失敗にも見えない）。空白と違い、カンマは
 /// `CommandLineToArgvW` の段階では切れないので**引用しない実装でも一見動いてしまう**。
-fn command_line_for(dir: &Path) -> Vec<u16> {
-    let mut command_line: Vec<u16> = EXPLORER.encode_utf16().collect();
+fn command_line_for(program: &OsStr, dir: &Path) -> Vec<u16> {
+    let mut command_line: Vec<u16> = Vec::new();
+    push_quoted(&mut command_line, program);
     command_line.push(b' ' as u16);
     push_quoted(&mut command_line, dir.as_os_str());
     command_line.push(0);
@@ -53,7 +55,13 @@ fn command_line_for(dir: &Path) -> Vec<u16> {
 /// 起動できなければ [`AppError::ExternalOpenFailed`] を返す。呼び出し側は無反応にせず
 /// トーストで知らせること。
 pub fn open_in_explorer(dir: &Path) -> Result<(), AppError> {
-    let mut command_line = command_line_for(dir);
+    // 実行ファイルは**現在ディレクトリを見ずに**解決する。裸の名前のままだと、そこに置かれた
+    // 同名の exe が起動しうる（理由は [`process_launch`](crate::infrastructure::process_launch)）。
+    let Some(program) = resolve_program(EXPLORER) else {
+        log::warn!("open_in_explorer: {EXPLORER} を解決できない");
+        return Err(AppError::ExternalOpenFailed(EXPLORER_PRODUCT.to_string()));
+    };
+    let mut command_line = command_line_for(&program, dir);
 
     match spawn_detached(&mut command_line, None, PROCESS_CREATION_FLAGS(0)) {
         Ok(()) => {
@@ -77,10 +85,43 @@ mod tests {
         String::from_utf16(&command_line[..command_line.len() - 1]).expect("妥当な UTF-16")
     }
 
+    /// 解決済みの実行ファイルパスを使う。テストは実環境の解決結果に依存しないよう、
+    /// 空白を含む固定のパスを渡す。
+    fn program() -> std::ffi::OsString {
+        std::ffi::OsString::from(r"C:\Program Files\Fake\explorer.exe")
+    }
+
+    /// **実行ファイルのパスも引用する**。解決先には空白が入りうるので、裸で置くと
+    /// `C:\Program` を起動しようとして失敗する。
+    #[test]
+    fn the_program_path_is_quoted_too() {
+        let command_line = command_line_for(&program(), Path::new(r"C:\work\project"));
+        assert_eq!(
+            text(&command_line),
+            r#""C:\Program Files\Fake\explorer.exe" "C:\work\project""#
+        );
+    }
+
     #[test]
     fn folder_is_passed_as_a_quoted_argument() {
-        let command_line = command_line_for(Path::new(r"C:\work\project"));
-        assert_eq!(text(&command_line), r#"explorer.exe "C:\work\project""#);
+        let command_line = command_line_for(
+            std::ffi::OsStr::new(r"C:\Windows\explorer.exe"),
+            Path::new(r"C:\work\project"),
+        );
+        assert_eq!(
+            text(&command_line),
+            r#""C:\Windows\explorer.exe" "C:\work\project""#
+        );
+    }
+
+    /// 実環境で `explorer.exe` が解決でき、しかも**現在ディレクトリではなく**
+    /// Windows ディレクトリの実体に決まること（#1360 / PR #1629 のレビュー指摘）。
+    #[test]
+    fn explorer_resolves_to_an_absolute_path_outside_the_current_directory() {
+        let resolved = resolve_program(EXPLORER).expect("explorer.exe は必ず解決できる");
+        let path = Path::new(&resolved);
+        assert!(path.is_absolute(), "絶対パスであること: {}", path.display());
+        assert!(path.is_file(), "実体を指していること: {}", path.display());
     }
 
     /// 末尾の `\` は倍にして閉じ引用符を守る。`"C:\"` のままでは `CommandLineToArgvW` が
@@ -90,23 +131,32 @@ mod tests {
     /// あるので、ここでは**この経路が実際にその規則を通っている**ことだけを見る。
     #[test]
     fn trailing_backslashes_are_doubled_before_the_closing_quote() {
-        let command_line = command_line_for(Path::new(r"C:\"));
-        assert_eq!(text(&command_line), r#"explorer.exe "C:\\""#);
+        let command_line = command_line_for(&program(), Path::new(r"C:\"));
+        assert_eq!(
+            text(&command_line),
+            r#""C:\Program Files\Fake\explorer.exe" "C:\\""#
+        );
     }
 
     /// UNC 共有もそのまま渡す。先頭の `\\` は閉じ引用符の直前ではないので倍にしない。
     #[test]
     fn unc_paths_are_passed_through_unchanged() {
-        let command_line = command_line_for(Path::new(r"\\server\share\docs"));
-        assert_eq!(text(&command_line), r#"explorer.exe "\\server\share\docs""#);
+        let command_line = command_line_for(&program(), Path::new(r"\\server\share\docs"));
+        assert_eq!(
+            text(&command_line),
+            r#""C:\Program Files\Fake\explorer.exe" "\\server\share\docs""#
+        );
     }
 
     /// `,` を含むフォルダー名を引用で守る。`explorer.exe` はカンマを引数の区切りに使うため
     /// （`/select,<パス>`）、裸で渡すと途中で切られて別の場所が開く。
     #[test]
     fn commas_in_folder_names_stay_inside_the_quotes() {
-        let command_line = command_line_for(Path::new(r"C:\a,b\c"));
-        assert_eq!(text(&command_line), r#"explorer.exe "C:\a,b\c""#);
+        let command_line = command_line_for(&program(), Path::new(r"C:\a,b\c"));
+        assert_eq!(
+            text(&command_line),
+            r#""C:\Program Files\Fake\explorer.exe" "C:\a,b\c""#
+        );
     }
 
     /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）も欠落させない。
@@ -122,9 +172,10 @@ mod tests {
         let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x005C];
         let dir = OsString::from_wide(&raw);
 
-        let command_line = command_line_for(Path::new(&dir));
+        let command_line = command_line_for(&program(), Path::new(&dir));
 
-        let mut expected: Vec<u16> = "explorer.exe \"".encode_utf16().collect();
+        let mut expected: Vec<u16> =
+            r#""C:\Program Files\Fake\explorer.exe" ""#.encode_utf16().collect();
         expected.extend_from_slice(&raw);
         // 末尾の `\` を倍にしてから閉じる。
         expected.extend("\\\"".encode_utf16().chain(std::iter::once(0)));

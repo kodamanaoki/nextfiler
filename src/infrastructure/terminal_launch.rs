@@ -57,7 +57,9 @@
 //!   キャンセルの検証をするときは、先に昇格 WT が居ないことを確かめないと**測れていない緑**になる。
 
 use crate::domain::error::AppError;
-use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
+use crate::infrastructure::process_launch::{
+    push_quoted, resolve_program, spawn_detached, to_wide,
+};
 use crate::infrastructure::registry::RegKey;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -166,12 +168,16 @@ fn candidates_for(prefers_wt: bool) -> impl Iterator<Item = &'static TerminalCan
         .filter(move |candidate| prefers_wt || candidate.program != WINDOWS_TERMINAL)
 }
 
-/// `candidate` を `dir` で起動するためのコマンドライン（NUL 終端）。
+/// 解決済みの `program`（絶対パス）を `dir` で起動するためのコマンドライン（NUL 終端）。
 ///
 /// パスは `String` を経由せず **UTF-16 のまま**組み立てる（理由は
 /// [`process_launch`](crate::infrastructure::process_launch)）。
-fn command_line_for(candidate: &TerminalCandidate, dir: &Path) -> Vec<u16> {
-    let mut command_line: Vec<u16> = candidate.program.encode_utf16().collect();
+///
+/// **実行ファイルのパスも引用する**。解決先には空白が入りうるので
+/// （`C:\Program Files\PowerShell\7\pwsh.exe`）、裸で置くと `C:\Program` を起動しようとする。
+fn command_line_for(program: &OsStr, candidate: &TerminalCandidate, dir: &Path) -> Vec<u16> {
+    let mut command_line: Vec<u16> = Vec::new();
+    push_quoted(&mut command_line, program);
     if candidate.dir_as_arg {
         command_line.extend(" -d ".encode_utf16());
         push_quoted(&mut command_line, dir.as_os_str());
@@ -235,12 +241,21 @@ fn failure_message(prefers_wt: bool) -> &'static str {
     }
 }
 
-/// 1 候補を起動する。未インストールなら `CreateProcessW` が失敗する。
+/// 1 候補を起動する。未インストールなら解決に失敗するか、`CreateProcessW` が失敗する。
+///
+/// 実行ファイルは [`resolve_program`] で**現在ディレクトリを見ずに**絶対パスへ解決してから
+/// 渡す（理由は [`process_launch`](crate::infrastructure::process_launch)）。解決できない＝
+/// その候補が居ないということなので、呼び出し側は次の候補へ進んでよい。
 ///
 /// `CREATE_NEW_CONSOLE` を付けるのはこの経路だけ。開くのがコンソールアプリなので、
 /// 付けないと NextFiler 自身のコンソール（あれば）を掴んでしまう。
 fn launch(candidate: &TerminalCandidate, dir: &Path) -> windows::core::Result<()> {
-    let mut command_line = command_line_for(candidate, dir);
+    let Some(program) = resolve_program(candidate.program) else {
+        return Err(windows::core::Error::from_hresult(
+            windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+        ));
+    };
+    let mut command_line = command_line_for(&program, candidate, dir);
     let directory = to_wide(dir.as_os_str());
     spawn_detached(&mut command_line, Some(&directory), CREATE_NEW_CONSOLE)
 }
@@ -390,8 +405,17 @@ fn elevated_parameters(dir: &Path) -> Vec<u16> {
 }
 
 /// 1 候補を `runas` verb で起動する。
+///
+/// `lpFile` へ渡すのは [`resolve_program`] が返した**絶対パス**。裸の名前を渡すと
+/// 現在ディレクトリを含む探索順で解決され、そこに置かれた同名の exe へ利用者が
+/// UAC の同意を与えてしまう（PR #1629 のレビュー指摘。理由は
+/// [`process_launch`](crate::infrastructure::process_launch)）。
 fn launch_elevated(candidate: &TerminalCandidate, dir: &Path) -> Attempt {
-    let file = to_wide(OsStr::new(candidate.program));
+    let Some(program) = resolve_program(candidate.program) else {
+        // 探索した場所のどこにも無い＝その候補は居ない。次の候補へ進んでよい。
+        return Attempt::Missing;
+    };
+    let file = to_wide(&program);
     let directory = to_wide(dir.as_os_str());
     let parameters = candidate.dir_as_arg.then(|| elevated_parameters(dir));
 
@@ -422,6 +446,7 @@ fn launch_elevated(candidate: &TerminalCandidate, dir: &Path) -> Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     /// NUL 終端のコマンドラインを、比較しやすいよう文字列へ戻す。
     /// 妥当な UTF-16 でない入力を扱うテストだけは `Vec<u16>` のまま突き合わせる。
@@ -517,22 +542,54 @@ mod tests {
         assert!(failure_message(false).contains("PowerShell"));
     }
 
+    /// 解決済みの実行ファイルパス。実環境の解決結果に依存しないよう固定値を使い、
+    /// **空白を含む**ものにしておく（`C:\Program Files\PowerShell\7\pwsh.exe` が実在の形）。
+    fn program() -> OsString {
+        OsString::from(r"C:\Program Files\Fake\term.exe")
+    }
+
+    /// **実行ファイルのパスも引用する**（#1360 / PR #1629）。解決先には空白が入りうるので、
+    /// 裸で置くと `C:\Program` を起動しようとする。
+    #[test]
+    fn the_program_path_is_quoted_too() {
+        for candidate in CANDIDATES {
+            let command_line = command_line_for(&program(), candidate, Path::new(r"C:\work"));
+            assert!(
+                text(&command_line).starts_with(r#""C:\Program Files\Fake\term.exe""#),
+                "{} で実行ファイルを引用していない: {}",
+                candidate.program,
+                text(&command_line)
+            );
+        }
+    }
+
     /// Windows Terminal には `-d <dir>` を渡す。`lpCurrentDirectory` だけでは既定プロファイルの
     /// 開始ディレクトリで開いてしまうため。
     #[test]
     fn windows_terminal_receives_the_directory_as_an_argument() {
-        let command_line = command_line_for(&CANDIDATES[0], Path::new(r"C:\work\project"));
-        assert_eq!(text(&command_line), r#"wt.exe -d "C:\work\project""#);
+        let command_line = command_line_for(
+            OsStr::new(r"C:\wt\wt.exe"),
+            &CANDIDATES[0],
+            Path::new(r"C:\work\project"),
+        );
+        assert_eq!(
+            text(&command_line),
+            r#""C:\wt\wt.exe" -d "C:\work\project""#
+        );
     }
 
     /// PowerShell 系は引数を取らない（`lpCurrentDirectory` だけで開始位置が決まる）。
     #[test]
     fn powershell_takes_no_arguments() {
         for candidate in &CANDIDATES[1..] {
-            let command_line = command_line_for(candidate, Path::new(r"C:\work\project"));
+            let command_line = command_line_for(
+                OsStr::new(r"C:\ps\shell.exe"),
+                candidate,
+                Path::new(r"C:\work"),
+            );
             assert_eq!(
                 text(&command_line),
-                candidate.program,
+                r#""C:\ps\shell.exe""#,
                 "{} に引数を渡さない",
                 candidate.program
             );
@@ -546,8 +603,12 @@ mod tests {
     /// あるので、ここでは**この経路が実際にその規則を通っている**ことだけを見る。
     #[test]
     fn trailing_backslashes_are_doubled_before_the_closing_quote() {
-        let command_line = command_line_for(&CANDIDATES[0], Path::new(r"C:\"));
-        assert_eq!(text(&command_line), r#"wt.exe -d "C:\\""#);
+        let command_line = command_line_for(
+            OsStr::new(r"C:\wt\wt.exe"),
+            &CANDIDATES[0],
+            Path::new(r"C:\"),
+        );
+        assert_eq!(text(&command_line), r#""C:\wt\wt.exe" -d "C:\\""#);
     }
 
     /// UNC 共有（`\\server\share`）もそのまま渡す（#877）。Windows Terminal は UNC を
@@ -555,8 +616,15 @@ mod tests {
     /// 引用符の直前ではないので倍にしない。
     #[test]
     fn unc_paths_are_passed_through_unchanged() {
-        let command_line = command_line_for(&CANDIDATES[0], Path::new(r"\\server\share\docs"));
-        assert_eq!(text(&command_line), r#"wt.exe -d "\\server\share\docs""#);
+        let command_line = command_line_for(
+            OsStr::new(r"C:\wt\wt.exe"),
+            &CANDIDATES[0],
+            Path::new(r"\\server\share\docs"),
+        );
+        assert_eq!(
+            text(&command_line),
+            r#""C:\wt\wt.exe" -d "\\server\share\docs""#
+        );
     }
 
     // ===== 管理者として開く（#1360）=====
@@ -718,16 +786,16 @@ mod tests {
     /// `lpCurrentDirectory` にも**存在しない別のパス**が渡って全候補の起動が失敗する。
     #[test]
     fn lone_surrogates_in_folder_names_survive() {
-        use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
         // `C:\<未対サロゲート>\`
         let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x005C];
         let dir = OsString::from_wide(&raw);
 
-        let command_line = command_line_for(&CANDIDATES[0], Path::new(&dir));
+        let command_line =
+            command_line_for(OsStr::new(r"C:\wt\wt.exe"), &CANDIDATES[0], Path::new(&dir));
 
-        let mut expected: Vec<u16> = "wt.exe -d \"".encode_utf16().collect();
+        let mut expected: Vec<u16> = r#""C:\wt\wt.exe" -d ""#.encode_utf16().collect();
         expected.extend_from_slice(&raw);
         // 末尾の `\` を倍にしてから閉じる。
         expected.extend("\\\"".encode_utf16().chain(std::iter::once(0)));
