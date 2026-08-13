@@ -244,9 +244,12 @@ impl FilePropertiesController {
     /// **`ModifiedOnly` の FS では、ここが旧値の唯一の供給元**——`read_timestamps` を実装して
     /// いるのはローカル FS だけなので、`capture_old_timestamps` のフォールバック
     /// （`item.last_modified`）もこの値になる。取れないまま進むと旧日時の無い
-    /// `UpdateTimestamps` レコードが積まれ、`is_undoable` は項目が空でなければ真を返すため、
-    /// **Undo が「取り消せた」顔で更新日時を 1 つも書き戻さない**。だから握り潰さず通知して
-    /// 中止する（リスト版の対象は列挙由来の `FileItem` を持つのでこの経路を通らない）。
+    /// `UpdateTimestamps` レコードが積まれる。それは
+    /// [`OperationRecord::is_undoable`] が非可逆と判定する（#1621）ので黙った no-op にはならないが、
+    /// **ツリーの対象は 1 件なので、進めば「変更はできたが取り消せない操作」にしかならない**。
+    /// 変更した後に `Z` で断られるより、始める前に通知して中止するほうがましなので握り潰さない。
+    /// リスト版は対象が複数で、旧値を取れた項目まで巻き込んで止めるのは行き過ぎなため、記録は
+    /// 残して可逆性だけ落とす（#541 の「統一履歴に全記録・可逆なものだけ Undo」）。
     fn tree_old_modified(
         fs: &Arc<dyn FileSystem>,
         path: &Path,
@@ -807,9 +810,9 @@ mod tests {
     /// 操作を始めない。
     ///
     /// この FS は `read_timestamps` を持たないので `get_item` が旧値の唯一の供給元になる。
-    /// 取れないまま進むと、旧日時の無い `UpdateTimestamps` が Undo 可能として積まれ
-    /// （`is_undoable` は項目が空でなければ真）、**Undo が何も書き戻さないのに成功したように
-    /// 見える**。取得失敗・値なしのどちらも `Err` で止める。
+    /// 取れないまま進むと旧日時の無い `UpdateTimestamps` が積まれる——#1621 以降それは非可逆と
+    /// 判定されるので黙った no-op にはならないが、**ツリーの対象は 1 件なので「変更はできたが
+    /// 取り消せない操作」にしかならない**。取得失敗・値なしのどちらも `Err` で止める。
     #[test]
     fn tree_old_modified_refuses_to_start_without_the_previous_value() {
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
