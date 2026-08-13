@@ -23,6 +23,7 @@
 
 use super::{FsInvalidationController, NavigationController, WindowState};
 use crate::application::archive_encoding::{MENU_CANDIDATES, same_archive};
+use crate::domain::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use std::path::{Path, PathBuf};
@@ -82,8 +83,9 @@ impl ArchiveEncodingController {
     pub(crate) fn resolve_target(state: &WindowState) -> Result<PathBuf, EncodingBlocked> {
         let active = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[active];
-        let archive = Self::target_archive(pane.get_current_path(), &pane.get_selected_paths())
-            .ok_or(EncodingBlocked::NoTarget)?;
+        let archive =
+            Self::target_archive(pane.get_current_path(), &pane.get_selected_file_items())
+                .ok_or(EncodingBlocked::NoTarget)?;
         if !Self::uses_code_page(state, &archive) {
             return Err(EncodingBlocked::NotCodePageBased);
         }
@@ -96,15 +98,25 @@ impl ArchiveEncodingController {
     /// **別の書庫の見え方を変えてしまう**から。規則は 2 つだけ:
     ///
     /// - 書庫の中に居る → その書庫（多段ネストの場合も**根の物理書庫**。上書きは根に効き、
-    ///   内側の名前もその復号結果として変わる）
-    /// - 物理フォルダーに居る → 選択がちょうど 1 件のときだけ、その 1 件
+    ///   内側の名前もその復号結果として変わる）。このとき選択は見ない——書庫の中の項目が
+    ///   持つのは書庫内の相対パスで、物理の書庫を指せないため
+    /// - 物理フォルダーに居る → 対象がちょうど 1 件で、それが**ファイル**のときだけその 1 件
     ///
-    /// それ以外（クラウド・検索結果・複数選択・選択なし）は `None`。
-    pub(crate) fn target_archive(current: &VirtualPath, selected: &[PathBuf]) -> Option<PathBuf> {
+    /// それ以外（クラウド・検索結果・複数選択・対象なし）は `None`。
+    ///
+    /// `selected` は [`Pane::get_selected_file_items`] の結果で、**チェックが無ければフォーカス
+    /// 行 1 件**が入る（`..` は中央で除かれている）。パス列ではなく `FileItem` 列を受けるのは
+    /// **ディレクトリを落とす**ため——`assets.zip` という名前のフォルダーは `supports()` の
+    /// 拡張子判定を通ってしまい、開くことのない場所に上書きを書き込んで「設定した」トーストまで
+    /// 出る。判定材料をここへ持ち込めば、その分岐もテストで固定できる。
+    ///
+    /// [`Pane::get_selected_file_items`]:
+    ///     crate::presentation::components::pane::Pane::get_selected_file_items
+    pub(crate) fn target_archive(current: &VirtualPath, selected: &[FileItem]) -> Option<PathBuf> {
         match current {
             VirtualPath::Archive { archive_path, .. } => Self::root_archive(archive_path),
             VirtualPath::Physical(_) => match selected {
-                [only] => Some(only.clone()),
+                [only] if !only.is_dir() => Some(only.path.clone()),
                 _ => None,
             },
             _ => None,
@@ -368,6 +380,24 @@ mod tests {
         }
     }
 
+    fn file(path: &str) -> FileItem {
+        let p = PathBuf::from(path);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FileItem::new(name, p, crate::domain::FileType::File, 0, None, 0)
+    }
+
+    fn dir(path: &str) -> FileItem {
+        let p = PathBuf::from(path);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FileItem::new(name, p, crate::domain::FileType::Directory, 0, None, 0)
+    }
+
     /// 書庫の中に居るときは、選択ではなくその書庫が対象になる。
     ///
     /// 書庫内の選択が持つパスは書庫内の相対パス（`docs/a.txt`）なので、そのまま対象に
@@ -375,7 +405,7 @@ mod tests {
     #[test]
     fn inside_an_archive_the_archive_itself_is_the_target() {
         let current = inside(r"C:\work\src.zip", "docs");
-        let selected = vec![PathBuf::from("docs/a.txt")];
+        let selected = vec![file("docs/a.txt")];
 
         assert_eq!(
             ArchiveEncodingController::target_archive(&current, &selected),
@@ -397,30 +427,40 @@ mod tests {
         );
     }
 
-    /// 物理フォルダーでは選択がちょうど 1 件のときだけ対象が決まる。
+    /// 物理フォルダーでは対象がちょうど 1 件のときだけ決まる。
     #[test]
     fn in_a_physical_folder_exactly_one_selected_item_is_the_target() {
         let current = physical(r"C:\work");
 
         assert_eq!(
-            ArchiveEncodingController::target_archive(&current, &[PathBuf::from(r"C:\work\a.zip")]),
+            ArchiveEncodingController::target_archive(&current, &[file(r"C:\work\a.zip")]),
             Some(PathBuf::from(r"C:\work\a.zip"))
         );
         assert_eq!(
             ArchiveEncodingController::target_archive(&current, &[]),
             None,
-            "選択なしでは対象が決まらない"
+            "対象なしでは決まらない"
         );
         assert_eq!(
             ArchiveEncodingController::target_archive(
                 &current,
-                &[
-                    PathBuf::from(r"C:\work\a.zip"),
-                    PathBuf::from(r"C:\work\b.zip")
-                ]
+                &[file(r"C:\work\a.zip"), file(r"C:\work\b.zip")]
             ),
             None,
             "複数選択ではどちらに効かせるか決まらない"
+        );
+    }
+
+    /// **ディレクトリは対象にしない。** `assets.zip` という名前のフォルダーは provider の
+    /// 拡張子判定（`supports`）を通ってしまうので、ここで落とさないと「開くことのない場所へ
+    /// 上書きを書き込み、設定した旨のトーストまで出す」ことになる。
+    #[test]
+    fn a_directory_named_like_an_archive_is_not_a_target() {
+        let current = physical(r"C:\work");
+
+        assert_eq!(
+            ArchiveEncodingController::target_archive(&current, &[dir(r"C:\work\assets.zip")]),
+            None
         );
     }
 
@@ -429,7 +469,7 @@ mod tests {
     fn non_physical_locations_have_no_target() {
         let current = VirtualPath::from_string("gdrive://root");
         assert_eq!(
-            ArchiveEncodingController::target_archive(&current, &[PathBuf::from("a.zip")]),
+            ArchiveEncodingController::target_archive(&current, &[file("a.zip")]),
             None
         );
     }
