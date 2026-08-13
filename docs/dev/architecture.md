@@ -815,5 +815,5 @@ sequenceDiagram
 
 ## 8. 現状 (Current Status)
 
-*   **TODO/FIXME**: 未配線処理を示す `TODO` コメントは 1 件（`file_ops_properties.rs` の `handle_show_path_attributes` が未実装＝ツリーの `A` が無反応。ツリーのタイムスタンプ変更は #1527 で配線済み）。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md)。`FIXME` は 0 件。
+*   **TODO/FIXME**: 未配線処理を示す `TODO` コメントは 0 件（最後の 1 件だったツリーの属性変更は #1620 で配線済み。タイムスタンプ変更は #1527）。`FIXME` も 0 件。
 *   **モジュール構成**: 全てのモジュールは `mod.rs` を使用しない新しいスタイルに移行済みです。
