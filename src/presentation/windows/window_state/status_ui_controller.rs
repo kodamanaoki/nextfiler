@@ -711,6 +711,42 @@ mod tests {
         );
     }
 
+    /// ごみ箱を基点にした検索結果でも文脈がごみ箱であること（#1586）。
+    ///
+    /// 検索結果のカレントは `VirtualPath::Search` で、**項目の実体パスは
+    /// `C:\$Recycle.Bin\…\$R…`**（#1564 の実測）。項目側からはごみ箱と判定できないため、
+    /// ここが偽に戻ると「ごみ箱の中を検索して見つけた項目を戻せない」に逆戻りする。
+    #[test]
+    fn command_context_reports_the_recycle_bin_for_a_search_over_it() {
+        let mut state = create_test_state();
+        let bin = VirtualPath::from_shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        );
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(bin),
+                query: crate::domain::virtual_path::SearchQuery::new("report"),
+            });
+
+        assert!(StatusUiController::command_context(&state).in_recycle_bin);
+        assert!(StatusUiController::menu_command_context(&state).in_recycle_bin);
+
+        // 通常フォルダーを基点にした検索結果では偽のまま（緩めすぎていない）。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(std::path::PathBuf::from(
+                    r"C:\work",
+                ))),
+                query: crate::domain::virtual_path::SearchQuery::new("report"),
+            });
+        assert!(!StatusUiController::command_context(&state).in_recycle_bin);
+    }
+
     /// 読み取り専用 FS（アーカイブ等）を開いているとき、対象を書き換えるコマンドの可否は
     /// **フォーカスの所在で変わる**こと（#1328）。
     ///

@@ -4,7 +4,8 @@
 `SearchBackendProvider` トレイトを中心とするプロバイダーパターンで差し替え可能にする仕組み（#886）。
 アーカイブの [`ArchiveProvider`](archive_providers.md) と同型で、新バックエンドの追加は
 「provider 実装 1 つ + レジストリ登録 1 行」で完結する。基底はローカルフォルダーに限らず、
-クラウドフォルダー（Google Drive / OneDrive / SharePoint / Dropbox / Box）も受ける（#652）。
+クラウドフォルダー（Google Drive / OneDrive / SharePoint / Dropbox / Box）も受け（#652）、
+ごみ箱（シェル名前空間）も受ける（#1586）。
 
 ## アーキテクチャ概要
 
@@ -32,6 +33,8 @@ Infrastructure
   CloudSearchBackend                src/infrastructure/search_filesystem.rs
     └── クラウド基底（#652 / #1301）。SearchBaseResolver で基底 FS を引き、その能力宣言に
         従ってサーバーサイド検索と再帰走査を選ぶ。
+  RecycleBinSearchBackend           src/infrastructure/search_filesystem.rs
+    └── ごみ箱基底（#1586）。ShellFileSystem の SearchableFileSystem に平坦な列挙を任せる。
   build_search_backends()           src/infrastructure/search_filesystem.rs
     └── バックエンドの登録済みレジストリを構築する（★追加はここに 1 行）。
 
@@ -311,6 +314,86 @@ FS は、列挙で返した `FileItem.path` を**そのまま `list_directory` �
 - **フラット id 系の結果から入るとパンくずが痩せる。** 検索結果項目のナビゲーションは
   `VirtualPath::from_string(item.path)` で復元するため、`gdrive://{id}` は単一セグメントに
   なる。開く・入るは id ベースなので機能するが、祖先チェーンは失われる。
+
+## ごみ箱基底のバックエンド
+
+### RecycleBinSearchBackend（#1586）
+
+- **対応する基底**: ごみ箱のシェル名前空間 `::{645FF040-…}` **そのものだけ**
+  （`is_recycle_bin_root_parsing_name`）。**他のシェル名前空間（PC / ネットワーク /
+  コントロールパネル）は引き受けない**——引き受けると、全ドライブをシェル越しに走査する
+  検索が黙って走る。**ごみ箱の配下も引き受けない**（下記）。
+- **対応するクエリ条件**: 名前の部分一致と種類（`type:`）のみ。判定は `ShellFileSystem` の
+  `supports_search` が持つ（バックエンド側に条件の表を書き写さない）。
+- **実装**: `SearchBaseResolver` で `ShellFileSystem` を引き、その
+  [サーバーサイド検索](#サーバーサイド検索1301)の枠組み（`SearchFileSystem::with_server_search`）
+  へ載せる。「サーバー」と言っても実体はごみ箱を 1 段だけ列挙する COM 呼び出しで、
+  枠組みだけを共有している。
+
+レジストリでは**先頭**に積む。ごみ箱は `VirtualPath::Shell` なので既存の 2 つ
+（絶対ローカル / クラウド）とは決して競合しないが、先頭一致の規約（特殊なものを前へ）に従う。
+
+#### 登録前は「検索そのもの」が成立していなかった
+
+`Shell` を引き受けるバックエンドが 1 つも無く、ごみ箱で検索すると
+`AppError::SearchUnsupported`＝「この場所では検索できません」で終わっていた。#1586 は
+「検索結果に復元の導線が出ない」として起票されたが、実態は**検索結果が出ない**であり、
+導線側（`VirtualPath::is_recycle_bin` の透過）だけ直しても届かない。
+
+#### なぜ再帰せず平坦に列挙するのか
+
+**復元できる単位はごみ箱直下の項目だけ。** `undelete` verb は削除された 1 エントリに対する
+操作で、その中身のファイルには存在しない。削除されたフォルダーの中まで降りると「一覧に出るのに
+戻せない」項目が並び、#1326 が潰した「押せるのに実らない」状態を作り直すことになる。
+Explorer のごみ箱の検索も平坦。
+
+#### 基点も同じ理由でルートに限る
+
+再帰を止めるだけでは足りない。**基点を `::{645FF040-…}\DeletedFolder` へ下げれば、平坦に
+列挙しても中身が並ぶ**——同じ「戻せないのに『元に戻す』が出る」状態へ、別の入口から到達する
+（PR#1603 のレビュー指摘）。判定に `VirtualPath::is_recycle_bin()` を使うとこれを通してしまう
+ので、基点の判定は必ず `is_recycle_bin_root_parsing_name`（ルート一致）を使う。
+
+**この 2 つの述語は用途で使い分ける。**
+
+| 述語 | 配下 | 用途 |
+| --- | --- | --- |
+| `VirtualPath::is_recycle_bin()` | 真 | **文脈**（復元系コマンドの有効条件・コンテキストメニュー）。`search://` の基点まで透過する |
+| `is_recycle_bin_root_parsing_name()` | 偽 | **検索基点として引き受けてよいか**（このバックエンドと `ShellFileSystem::supports_search`） |
+
+#### なぜローカル FS の走査では代われないのか
+
+ごみ箱の実体は `C:\$Recycle.Bin\{SID}\$R0AK2OO.txt` のような難読名で、**元の名前はシェルの
+`SIGDN_PARENTRELATIVEFORUI` からしか得られない**（#1564 の実測表）。ローカル FS で
+`$Recycle.Bin` を走査しても、目的のファイルは名前で見つけられない。ごみ箱がシェル名前空間の
+中で唯一の例外扱いなのはこのため。
+
+#### 引き受けない条件と、その理由
+
+いずれも `create` の中で `AppError::SearchUnsupported`（「ごみ箱ではこの条件で検索できません」）
+にする。**再帰走査へは落とさない**——クラウドと違い、ごみ箱には代替の集め方が無い。
+
+| 条件 | 理由 |
+| --- | --- |
+| `content:` | シェル項目に読み取り経路（`open_read`）が無い |
+| `after:`（`modified_since`） | シェルの列挙は更新日時を返さない（`last_modified` が常に `None`, #1564 の残件） |
+| `empty:folders` | 「実質空」は配下の再帰的な構成を見ないと決まらない |
+
+**`after:` を黙って引き受けてはいけない。** `SearchMatcher` は「更新日時が取れない項目は条件を
+満たすと確認できない」として除外するので、エラーも出さずに**必ず 0 件**になる。ごみ箱項目の
+更新日時が取れるようになったら（`PKEY_DateDeleted` 等）この宣言を見直す——その合図として、
+`shell_filesystem.rs` の `shell_listings_carry_no_timestamp` が前提を等式で固定してある。
+
+#### 結果項目からの復元
+
+`SearchFileSystem` は `as_shell_actionable()` を基底 FS へ委譲するので、検索結果の項目も
+ごみ箱の一覧と同じ経路（`ShellActionFileSystem::restore_items`）で復元できる。項目の `path` は
+`SIGDN_DESKTOPABSOLUTEPARSING`＝ごみ箱内の実体パスで、一覧から復元するときとまったく同じ形。
+
+導線（メニュー・パレットの有効条件、コンテキストメニューの出し分け）は
+`VirtualPath::is_recycle_bin()` の 1 つに乗っており、これが `VirtualPath::Search` の基点を
+透過する。**項目側からは判定できない**（実体パスは `C:\$Recycle.Bin\…` というローカルの
+物理パスで、シェル名前空間ではない）ため、基点を見る以外に手がかりが無い。
 
 ## 新しいバックエンドを追加する手順
 

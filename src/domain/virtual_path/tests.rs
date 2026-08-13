@@ -1,4 +1,5 @@
 use super::RECYCLE_BIN_PARSING_NAME;
+use super::SearchQuery;
 use super::VirtualPath;
 use super::normalize_path_buf;
 use super::trim_url_body_trailing_slashes;
@@ -519,6 +520,100 @@ fn is_recycle_bin_rejects_other_locations() {
     // （`undelete` verb を持たないので復元はできない）。
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21")).is_recycle_bin());
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work")).is_recycle_bin());
+}
+
+/// 「ごみ箱の文脈」と「ごみ箱そのもの」は別の述語（#1586 / PR#1603 レビュー P2）。
+///
+/// **この 2 つを取り違えると、戻せない項目に「元に戻す」を出すことになる。** 復元の実体である
+/// シェルの `undelete` verb はごみ箱**直下**の削除エントリにしか無いので、検索の基点として
+/// 引き受けてよいのはルートだけ。一方「いまごみ箱にいるか」は配下でも真でよい。
+#[test]
+fn the_bin_root_and_anywhere_under_the_bin_are_different_questions() {
+    use super::{is_recycle_bin_parsing_name, is_recycle_bin_root_parsing_name};
+
+    let root = RECYCLE_BIN_PARSING_NAME;
+    let below = format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder");
+
+    // 配下を含むか（文脈の判定）。
+    assert!(is_recycle_bin_parsing_name(root));
+    assert!(is_recycle_bin_parsing_name(&below));
+
+    // ルートそのものか（検索基点として引き受けてよいか）。
+    assert!(is_recycle_bin_root_parsing_name(root));
+    assert!(
+        !is_recycle_bin_root_parsing_name(&below),
+        "配下を基点にすると、復元できない子項目を並べて「元に戻す」を出すことになる"
+    );
+
+    // どちらも GUID の大小文字では変わらない（config から小文字で戻る経路がある）。
+    assert!(is_recycle_bin_root_parsing_name(&root.to_lowercase()));
+    // 末尾の区切りだけの違いはルートとして扱う。
+    assert!(is_recycle_bin_root_parsing_name(&format!("{root}\\")));
+
+    // 別のシェル名前空間はどちらも偽。
+    assert!(!is_recycle_bin_parsing_name(
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    ));
+    assert!(!is_recycle_bin_root_parsing_name(
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    ));
+}
+
+/// ごみ箱を基点にした検索結果も「ごみ箱の文脈」（#1586）。
+///
+/// 検索結果のカレントは [`VirtualPath::Search`] で、**項目の実体パスは
+/// `C:\$Recycle.Bin\…\$R…` というローカルの物理パス**（`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）。
+/// つまり項目側からはごみ箱だと判定できず、基点を透過する以外に判定の手がかりが無い。
+#[test]
+fn is_recycle_bin_sees_through_a_search_over_the_bin() {
+    let query = SearchQuery::new("report");
+    let over_bin = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_shell(
+            RECYCLE_BIN_PARSING_NAME.to_string(),
+        )),
+        query: query.clone(),
+    };
+    assert!(
+        over_bin.is_recycle_bin(),
+        "ごみ箱を基点にした検索結果から復元へ到達できなければならない"
+    );
+
+    // 通常フォルダーを基点にした検索結果は偽。ここが緩いと、どこで検索しても
+    // 復元がパレットに載る（#1326 が潰した症状の再来）。
+    let over_folder = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\work"))),
+        query: query.clone(),
+    };
+    assert!(!over_folder.is_recycle_bin());
+
+    // 別のシェル名前空間（PC）を基点にした検索も偽。
+    let over_pc = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_shell(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
+        )),
+        query,
+    };
+    assert!(!over_pc.is_recycle_bin());
+}
+
+/// ごみ箱基点の検索 URL が往復すること（#1586）。往復が壊れると、タブの復元・履歴・
+/// 登録フォルダーから戻ったときだけ基点が失われ、復元の導線が静かに消える。
+#[test]
+fn search_over_the_recycle_bin_round_trips_through_its_url() {
+    let original = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_shell(
+            RECYCLE_BIN_PARSING_NAME.to_string(),
+        )),
+        query: SearchQuery::new("report"),
+    };
+    let url = original.to_canonical_url();
+    assert_eq!(
+        url,
+        format!("search://shell://{RECYCLE_BIN_PARSING_NAME}?q=report")
+    );
+    let restored = VirtualPath::from_string(&url);
+    assert_eq!(restored, original);
+    assert!(restored.is_recycle_bin());
 }
 
 #[test]
