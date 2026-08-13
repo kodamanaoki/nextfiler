@@ -53,6 +53,9 @@ toast-user-command-failed = 外部コマンドを起動できませんでした
 toast-user-command-unknown-alias = 割り当て先のユーザーコマンドが見つかりません
 user-commands-truncated = ほか { $count } 件は表示していません
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
+toast-archive-encoding-no-target = 書庫を 1 つ選ぶか、書庫の中で実行してください
+toast-archive-encoding-unsupported = この形式はファイル名の文字コードを書庫の中に持っています
+toast-archive-encoding-applied = 書庫の文字コードを { $encoding } にしました
 toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
@@ -108,6 +111,7 @@ menu-view-group-size = サイズでグループ化(&4)
 menu-view-show-hidden = 隠しファイルを表示(&H)
 menu-view-preview = プレビュー(&P)
 menu-preview-encoding = 文字コードを指定して再表示(&C)…
+menu-archive-encoding = 書庫の文字コードを指定(&Z)…
 menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-find-empty-folders = 空フォルダーを検索(&E)
@@ -209,6 +213,7 @@ cmd-view-group-size = サイズでグループ化
 cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
+cmd-archive-encoding = 書庫のファイル名の文字コードを指定
 # ビュー内プレースホルダー（#897）
 placeholder-loading = 読み込み中…
 placeholder-empty-folder = このフォルダーは空です
@@ -229,6 +234,10 @@ preview-details-attributes = 属性
 # 文字コードの表示と手動指定（#1361）
 preview-details-encoding = 文字コード
 preview-encoding-auto = 自動判別（{ $encoding }）
+# 書庫のファイル名の文字コード指定（#1502）
+archive-encoding-target = { $name } のファイル名
+archive-encoding-default = 既定（{ $code_page }）
+archive-encoding-default-short = 既定
 preview-attr-readonly = 読み取り専用
 preview-attr-hidden = 隠し
 preview-attr-system = システム

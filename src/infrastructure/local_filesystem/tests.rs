@@ -872,6 +872,112 @@ fn extract_items_uses_the_code_page_given_to_the_filesystem() {
     );
 }
 
+/// 展開は**書庫ごとの上書き**（#1502）を引く。
+///
+/// 上書きが効いていることと、**同じ `ArchiveEncoding` を共有する別の書庫には効かないこと**を
+/// 一組で見る。後者が無いと、上書きを全書庫へ適用してしまう実装でも緑になる——「アーカイブ
+/// 単位」という受け入れ条件そのものが落ちる。
+#[test]
+fn extract_items_uses_the_per_archive_override() {
+    use crate::application::archive_encoding::ArchiveEncoding;
+    use crate::tests::zip_fixtures::{SJIS_NIHONGO_TXT, make_zip_with_raw_entry_names};
+    use std::sync::Arc;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    // 中身が同じ 2 つの書庫。違うのは「どちらに上書きを設定したか」だけ。
+    let overridden = temp_dir.path().join("overridden.zip");
+    let untouched = temp_dir.path().join("untouched.zip");
+    make_zip_with_raw_entry_names(&overridden, &[(SJIS_NIHONGO_TXT, b"content")]);
+    make_zip_with_raw_entry_names(&untouched, &[(SJIS_NIHONGO_TXT, b"content")]);
+
+    // 既定は UTF-8。CP932 は片方の書庫にだけ効かせる。
+    let encoding = Arc::new(ArchiveEncoding::default());
+    encoding.set_override(&overridden, Some(932));
+    let fs = LocalFileSystem::with_zip_encoding(encoding);
+
+    let dest_overridden = temp_dir.path().join("overridden");
+    std::fs::create_dir(&dest_overridden).unwrap();
+    fs.extract_items(&overridden, &dest_overridden, None, None, None)
+        .expect("Failed to extract items");
+    assert_eq!(
+        std::fs::read_to_string(dest_overridden.join("日本語.txt"))
+            .expect("上書きした CP932 の名前で書かれていない"),
+        "content"
+    );
+
+    let dest_untouched = temp_dir.path().join("untouched");
+    std::fs::create_dir(&dest_untouched).unwrap();
+    fs.extract_items(&untouched, &dest_untouched, None, None, None)
+        .expect("Failed to extract items");
+    let names: Vec<String> = std::fs::read_dir(&dest_untouched)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "1 件だけ展開されるはず");
+    assert_ne!(
+        names[0], "日本語.txt",
+        "上書きを設定していない書庫まで CP932 で復号されている"
+    );
+}
+
+/// 上書きを設定しても**一覧と展開の名前は一致し続ける**（#1283 の不変条件 × #1502）。
+///
+/// #1283 は「`main.rs` が 1 つの値を両側へ配る」ことで守っていた。書庫ごとの上書きが入ると
+/// 値は 1 つではなくなるので、**同じ `ArchiveEncoding` を両側へ配れば同じ答えになる**という
+/// 形へ移した。ここはその移し替えが成立していることの番人で、片側だけが上書きを見る実装
+/// （閲覧だけ直って展開は既定のまま等）を落とす。
+#[test]
+fn a_per_archive_override_keeps_listing_and_extraction_in_agreement() {
+    use crate::application::archive_encoding::ArchiveEncoding;
+    use crate::domain::archive_provider::ArchiveProvider;
+    use crate::infrastructure::zip_provider::ZipArchiveProvider;
+    use crate::tests::zip_fixtures::{SJIS_HYOU, SJIS_NIHONGO_TXT, make_zip_with_raw_entry_names};
+    use std::sync::Arc;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let archive_path = temp_dir.path().join("sjis.zip");
+    // 「表」(0x95 0x5C) を混ぜる。2 バイト目が `\` なので、復号がずれると種別まで化ける。
+    make_zip_with_raw_entry_names(
+        &archive_path,
+        &[(SJIS_NIHONGO_TXT, b"top"), (SJIS_HYOU, b"hyou")],
+    );
+
+    let encoding = Arc::new(ArchiveEncoding::default());
+    encoding.set_override(&archive_path, Some(932));
+
+    let dest = temp_dir.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    LocalFileSystem::with_zip_encoding(encoding.clone())
+        .extract_items(&archive_path, &dest, None, None, None)
+        .expect("Failed to extract items");
+    let mut extracted: Vec<String> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    extracted.sort();
+
+    let mut listed: Vec<String> = ZipArchiveProvider::new(encoding)
+        .list_entries(&archive_path)
+        .expect("一覧に失敗")
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    listed.sort();
+
+    // 期待値も併記する。両側が同じように壊れると突き合わせだけでは気付けない（#1283）。
+    assert_eq!(
+        listed,
+        vec!["日本語.txt".to_string(), "表".to_string()],
+        "上書きした CP932 で一覧が復号されていない"
+    );
+    assert_eq!(
+        extracted, listed,
+        "上書きのもとで一覧の名前と展開されたファイル名が食い違っている"
+    );
+}
+
 /// `FileSystem::exists` の正/負。`Path::exists()` ではなく実装側の判定を通す。
 /// 上書き確認（`job_manager`）や一意名生成（`unique_name`）はこのメソッドの結果で
 /// 分岐するため、ディレクトリ・ファイル・不在の3ケースを固定する。

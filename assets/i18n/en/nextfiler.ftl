@@ -53,6 +53,9 @@ toast-user-command-failed = Failed to start the external command
 toast-user-command-unknown-alias = The user command bound to this key no longer exists
 user-commands-truncated = { $count } more not shown
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
+toast-archive-encoding-no-target = Select one archive, or run this inside an archive
+toast-archive-encoding-unsupported = This format stores the encoding of its file names
+toast-archive-encoding-applied = Archive file names now read as { $encoding }
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
@@ -108,6 +111,7 @@ menu-view-group-size = Group by Size(&4)
 menu-view-show-hidden = Show Hidden Files(&H)
 menu-view-preview = Preview Pane(&P)
 menu-preview-encoding = Reopen with Encoding(&C)…
+menu-archive-encoding = Archive File Name Encoding(&Z)…
 menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-find-empty-folders = Find &Empty Folders
@@ -210,6 +214,7 @@ cmd-view-group-size = Group by Size
 cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
+cmd-archive-encoding = Pick Archive File Name Encoding
 # ビュー内プレースホルダー（#897）
 placeholder-loading = Loading…
 placeholder-empty-folder = This folder is empty
@@ -230,6 +235,10 @@ preview-details-attributes = Attributes
 # Encoding display and manual override (#1361)
 preview-details-encoding = Encoding
 preview-encoding-auto = Auto-detect ({ $encoding })
+# Archive file name encoding override (#1502)
+archive-encoding-target = File names in { $name }
+archive-encoding-default = Default ({ $code_page })
+archive-encoding-default-short = Default
 preview-attr-readonly = Read-only
 preview-attr-hidden = Hidden
 preview-attr-system = System

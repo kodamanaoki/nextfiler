@@ -122,6 +122,12 @@ pub struct WindowServices {
     pub shortcut_resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+    /// アーカイブのファイル名エンコーディングの決定点（#1502）。
+    ///
+    /// 閲覧側（`ZipArchiveProvider`）と展開側（`LocalFileSystem`）へ配ったのと**同じ `Arc`**。
+    /// `ArchiveEncodingController` がここへ書庫ごとの上書きを書き込むと、次の列挙・次の展開が
+    /// そろって新しいコードページで動く。
+    pub archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
     pub dialog_service: Arc<dyn DialogService>,
     pub view_factory: Arc<dyn crate::presentation::components::view_factory::ViewFactory>,
     /// タスクバーのジャンプリストの公開先（#799）。`JumpListController::refresh` から呼ぶ。

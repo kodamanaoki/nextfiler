@@ -160,6 +160,15 @@ dispatch_commands! {
         );
     }
 
+    menu::IDM_ARCHIVE_ENCODING => {
+        // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
+        // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに
+        // 効かせる。指定は一覧と展開の双方へ同時に効く。
+        crate::presentation::windows::window_state::ArchiveEncodingController::open_menu(
+            state, window,
+        );
+    }
+
     // 詳細表示の可視カラム（#836）: 列ヘッダー右クリックメニューの各列項目。表示/非表示を
     // トグルしてフォルダー単位で `ViewProperties.visible_columns`（#478 経路）へ永続化する。
     // Name 列（`IDM_VIEW_COL_NAME`）は必須のため無効項目で掲載し、コマンドを発火しない

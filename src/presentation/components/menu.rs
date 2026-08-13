@@ -148,6 +148,10 @@ define_menu_ids! {
     /// 開き、選んだ文字コードで**読み直さずに**復号し直す（生バイト列を保持しているため）。
     /// 指定はそのファイルを表示しているあいだだけ有効で、選択が動けば自動判別へ戻る。
     IDM_PREVIEW_ENCODING;
+    /// アーカイブのファイル名を別のコードページで読み直す（#1502）。押すと候補のポップアップが
+    /// 開き、選んだコードページを**その書庫だけ**に効かせる。指定は一覧（閲覧）と展開の双方へ
+    /// 同時に効き（#1283 の不変条件）、セッション限りで設定ファイルには残らない。
+    IDM_ARCHIVE_ENCODING;
     /// 親フォルダーへ移動（#677）。コマンドバーの「上へ」とコマンドパレットから呼ぶ。
     /// メニューバーには載せない（Backspace と重複するため）。
     IDM_NAV_UP;
@@ -537,6 +541,36 @@ pub fn encoding_cmd_index(id: usize) -> Option<usize> {
 /// 帯に載せられる文字コード候補の最大件数（#1361。「自動判別」を含む）。
 pub const ENCODING_CMD_CAPACITY: usize = ENCODING_CMD_LAST - ENCODING_CMD_FIRST + 1;
 
+/// 書庫のファイル名エンコーディング指定（#1502）のポップアップに貸し出す id 帯の先頭。
+///
+/// **[`ENCODING_CMD_FIRST`] を流用してはならない。** あちらが選ばせるのはテキスト**内容**の
+/// 文字コード（[`TextEncoding`]）で、こちらは ZIP エントリ**名**の Windows コードページ番号。
+/// 同じ index が別の意味を持つ 2 つの語彙を 1 本の帯に載せると、選んだ index を「どちらの表で
+/// 引くか」が呼び出し文脈頼みになる（#1586 の「1 つの述語に 2 つの問いを兼ねさせない」）。
+///
+/// 先頭（`+ 0`）は「既定に戻す」で、以降が
+/// [`archive_encoding::MENU_CANDIDATES`](crate::application::archive_encoding::MENU_CANDIDATES)
+/// の並び順。帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
+///
+/// [`TextEncoding`]: crate::application::preview::TextEncoding
+pub const ARCHIVE_ENCODING_CMD_FIRST: usize = 0x6000;
+/// 書庫エンコーディング帯の末尾（16 枠）。候補は「既定」＋
+/// [`archive_encoding::MENU_CANDIDATES`](crate::application::archive_encoding::MENU_CANDIDATES)
+/// で、1 ポップアップに並べて選べる範囲に収める
+/// （`archive_encoding_band_holds_every_candidate` が収まりを見張る）。
+pub const ARCHIVE_ENCODING_CMD_LAST: usize = ARCHIVE_ENCODING_CMD_FIRST + 0x0F;
+
+/// コマンド id が書庫エンコーディング帯に属するなら、その index を返す（#1502）。
+pub fn archive_encoding_cmd_index(id: usize) -> Option<usize> {
+    (ARCHIVE_ENCODING_CMD_FIRST..=ARCHIVE_ENCODING_CMD_LAST)
+        .contains(&id)
+        .then(|| id - ARCHIVE_ENCODING_CMD_FIRST)
+}
+
+/// 帯に載せられる書庫エンコーディング候補の最大件数（#1502。「既定」を含む）。
+pub const ARCHIVE_ENCODING_CMD_CAPACITY: usize =
+    ARCHIVE_ENCODING_CMD_LAST - ARCHIVE_ENCODING_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 enum MenuNode {
@@ -662,6 +696,10 @@ const MENUBAR: &[MenuSection] = &[
             // 選ぶと開くポップアップへ載せる（#867 と同じ扱い）。候補 8 件を表示メニューへ
             // 直に並べると、常用しない項目でメニューが倍近く伸びる。
             MenuNode::Item(IDM_PREVIEW_ENCODING),
+            // 書庫のファイル名エンコーディング（#1502）。同じ「文字コードを選び直す」操作なので
+            // プレビュー側の隣に置く。対象（選択中の書庫 / 今いる書庫）が無いときはコントローラー
+            // 側がトーストで返すため、ここは常設でよい。
+            MenuNode::Item(IDM_ARCHIVE_ENCODING),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
         ],
@@ -860,6 +898,11 @@ mod tests {
                 USER_ALIAS_CMD_LAST,
             ),
             ("文字コード帯", ENCODING_CMD_FIRST, ENCODING_CMD_LAST),
+            (
+                "書庫エンコーディング帯",
+                ARCHIVE_ENCODING_CMD_FIRST,
+                ARCHIVE_ENCODING_CMD_LAST,
+            ),
         ];
 
         for &(band, first, last) in &bands {
@@ -934,6 +977,54 @@ mod tests {
         assert!(
             needed <= ENCODING_CMD_CAPACITY,
             "文字コード候補 {needed} 件に対し帯は {ENCODING_CMD_CAPACITY} 枠しかない"
+        );
+    }
+
+    /// 書庫エンコーディング帯（#1502）も id ↔ index が往復すること。
+    ///
+    /// ずれると「選んだのと違うコードページで書庫を読み直す」形で現れる。**文字コード帯
+    /// （#1361）の id を取り違えないこと**を明示的に押さえる——この 2 本は隣り合う id 帯で、
+    /// index の意味（`TextEncoding` の並び / コードページ候補の並び）が別物なので、混ざると
+    /// 「1 つ隣の文字コードが選ばれる」ではなく「まったく別の表を引く」形で壊れる。
+    #[test]
+    fn archive_encoding_cmd_index_round_trips() {
+        assert_eq!(
+            archive_encoding_cmd_index(ARCHIVE_ENCODING_CMD_FIRST),
+            Some(0)
+        );
+        assert_eq!(
+            archive_encoding_cmd_index(ARCHIVE_ENCODING_CMD_LAST),
+            Some(ARCHIVE_ENCODING_CMD_CAPACITY - 1)
+        );
+        assert_eq!(
+            archive_encoding_cmd_index(ARCHIVE_ENCODING_CMD_FIRST - 1),
+            None
+        );
+        assert_eq!(
+            archive_encoding_cmd_index(ARCHIVE_ENCODING_CMD_LAST + 1),
+            None
+        );
+        assert_eq!(archive_encoding_cmd_index(IDM_ARCHIVE_ENCODING), None);
+        assert_eq!(archive_encoding_cmd_index(ENCODING_CMD_FIRST), None);
+        assert_eq!(archive_encoding_cmd_index(ENCODING_CMD_LAST), None);
+        assert_eq!(archive_encoding_cmd_index(USER_CMD_FIRST), None);
+        assert_eq!(archive_encoding_cmd_index(TAG_CMD_FIRST), None);
+        assert_eq!(archive_encoding_cmd_index(SHELLNEW_CMD_FIRST), None);
+        // 逆向きも見る。プレビュー側の帯読みが書庫側の id を拾わないこと。
+        assert_eq!(encoding_cmd_index(ARCHIVE_ENCODING_CMD_FIRST), None);
+    }
+
+    /// 帯の広さが候補数（「既定」＋ [`archive_encoding::MENU_CANDIDATES`]）を収めきること（#1502）。
+    ///
+    /// 候補を足したときに帯を広げ忘れると、末尾の候補が黙ってポップアップから落ちる。
+    ///
+    /// [`archive_encoding::MENU_CANDIDATES`]: crate::application::archive_encoding::MENU_CANDIDATES
+    #[test]
+    fn archive_encoding_band_holds_every_candidate() {
+        let needed = 1 + crate::application::archive_encoding::MENU_CANDIDATES.len();
+        assert!(
+            needed <= ARCHIVE_ENCODING_CMD_CAPACITY,
+            "書庫エンコーディング候補 {needed} 件に対し帯は {ARCHIVE_ENCODING_CMD_CAPACITY} 枠しかない"
         );
     }
 

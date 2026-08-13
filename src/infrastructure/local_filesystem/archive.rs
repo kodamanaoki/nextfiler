@@ -1529,7 +1529,7 @@ mod tests {
         );
 
         // 一覧側（ディレクトリエントリは末尾の `/` を持つので落として比べる）。
-        let mut listed: Vec<(String, bool)> = ZipArchiveProvider::new(CP932)
+        let mut listed: Vec<(String, bool)> = ZipArchiveProvider::with_code_page(CP932)
             .list_entries(&archive_path)
             .expect("一覧に失敗")
             .into_iter()

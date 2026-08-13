@@ -691,7 +691,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### 原則 2 の例外（意図された依存）
 
 Application 層のうち、**FS の生成・配線や OS 機能の実行そのものを担う箇所**は具象型を知る必要が
-あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 10 モジュール**
+あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 11 モジュール**
 （`src/application/` 内で `crate::infrastructure` を参照する production code の実測）。
 
 | 依存元                                     | 依存先と理由                                                        |
@@ -704,17 +704,18 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`） |
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
+| `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`）。閲覧側・展開側と同じ 1 つの定数を共有する（#1283 / #1502） |
 
 上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
 `unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` / `roles_updater` など）は
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 
-なお `grep -rl "crate::infrastructure" src/application/` は **19 ファイル**返す。うち 3 件は
-`job_manager_test/` 配下のテストコードで、残る 16 件のうち **6 件**（`preview.rs` /
+なお `grep -rl "crate::infrastructure" src/application/` は **20 ファイル**返す。うち 3 件は
+`job_manager_test/` 配下のテストコードで、残る 17 件のうち **6 件**（`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs`）は
 既定バックエンド実装などを指す **doc コメントのリンクだけ**でコード上の依存ではない。
-実依存は上の表の 10 モジュールがすべて。
+実依存は上の表の 11 モジュールがすべて。
 
 表の「依存元」は `src/application/` からの相対パスで書く。この一覧と本節の散文中の件数は
 `tests/architecture_dependency_doc_test.rs` が実参照と突き合わせており、モジュールが増減した

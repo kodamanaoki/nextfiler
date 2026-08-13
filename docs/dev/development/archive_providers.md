@@ -130,13 +130,22 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **対応拡張子**: `.zip`
 - **依存クレート**: `zip`
 - **特記事項**: macOS メタデータ（`__MACOSX/`）を自動的に除外する。
-  唯一コンストラクタ引数を取るプロバイダーで、`ZipArchiveProvider::new(code_page)` に
-  UTF-8 フラグ未設定エントリ名の復号用コードページ番号を渡す。値は設定
-  `zip_filename_encoding`（初回起動時に `GetACP()` を保存。[configuration.md 1.3](../specs/operations/configuration.md#13-zip_filename_encoding-の初回確定)）から
-  `main.rs` が供給する。`Default` 実装は `CP_UTF8`（65001）を仮定するテスト・後方互換用。
-  同じコードページは**展開コマンドも使う**（`LocalFileSystem::with_zip_code_page`。#1283）。
+  唯一コンストラクタ引数を取るプロバイダーで、`ZipArchiveProvider::new(encoding)` に
+  `Arc<ArchiveEncoding>`（`src/application/archive_encoding.rs`）を渡す。**1 つのコードページ
+  ではなく解決器を持つ**のは、書庫ごとの上書き（#1502）があるため——復号に使う値は
+  「どの書庫を開いているか」で決まるので、`list_*` / `exists` / `read_entry` の各呼び出しで
+  受け取った書庫パスを使って**呼び出しごとに 1 度**（エントリごとではなく）引く。
+  上書きが無いときの既定は設定 `zip_filename_encoding`（初回起動時に `GetACP()` を保存。
+  [configuration.md 1.3](../specs/operations/configuration.md#13-zip_filename_encoding-の初回確定)）で、
+  `main.rs` が供給する。`ZipArchiveProvider::with_code_page(cp)` は固定値で作るテスト用の近道、
+  `Default` 実装は `CP_UTF8`（65001）を仮定するテスト・後方互換用。
+  同じ `ArchiveEncoding` は**展開コマンドも使う**（`LocalFileSystem::with_zip_encoding`。#1283）。
   展開はプロバイダーを経由せず `zip` クレートを直接使うが、名前の復号だけは
-  `zip_utils::decode_entry_name` を共有するので、一覧と展開結果の名前が一致する。
+  `zip_utils::decode_entry_name` を共有し、コードページも同じ 1 か所から引くので、一覧と
+  展開結果の名前が一致する。
+  ファイル名の文字コードを書庫の中に持たない唯一の形式なので、
+  `ArchiveProvider::uses_filename_code_page()` を `true` で上書きするのもこのプロバイダーだけ
+  （指定 UI の出し分けはこの申告を見る。拡張子を UI 側へ書き写さない）。
 
 ### RarArchiveProvider
 

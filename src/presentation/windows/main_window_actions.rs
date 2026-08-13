@@ -2,7 +2,9 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::window_state::{FileOperationController, WindowState};
+use crate::presentation::windows::window_state::{
+    ArchiveEncodingController, FileOperationController, WindowState,
+};
 use crate::presentation::windows::window_state::{
     NavigationController, PaneLifecycleController, StatusUiController,
 };
@@ -503,6 +505,20 @@ impl MainWindowActions {
                             .add_separator()
                             .add_disabled_item(0, &crate::fl!("menu-file-properties"))
                     };
+
+                    // 書庫のファイル名エンコーディング指定（#1502）。Issue が挙げる導線がここ
+                    // （書庫の中で右クリック）で、書庫を選んだ状態の右クリックからも同じ項目へ
+                    // 届く。対象が決まらない場所（普通のフォルダーで選択なし・クラウド等）や
+                    // コードページを使わない形式では**項目ごと出さない**——このメニューは
+                    // `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく
+                    // 非掲載で揃える（ターミナル・ショートカット作成と同じ扱い）。判定は
+                    // コマンド本体と同じ 1 か所を共有する。
+                    if ArchiveEncodingController::resolve_target(state).is_ok() {
+                        builder = builder.add_separator().add_item(
+                            menu::IDM_ARCHIVE_ENCODING,
+                            &crate::fl!("menu-archive-encoding"),
+                        );
+                    }
 
                     // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／
                     // シェル拡張）を「その他」サブメニューへ合成する (#797)。クラウド／アーカイブ／疑似 FS
