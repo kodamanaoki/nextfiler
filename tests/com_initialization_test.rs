@@ -22,12 +22,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 初期化 / 解放 API の名前。
+/// 初期化 API の名前。
+///
+/// `Ex` なしの旧 API も併せて塞ぐ。STA 固定で戻り値の意味は同じなので、そちらで書かれた
+/// 自前ガードも**同じ 2 種のバグ**を持ちうる。長い名前を含む行は短い名前も含むが、目印は
+/// 名前の直後の開き括弧まで見るので二重には数えない（長い側は名前の後に `Ex` が来る）。
 ///
 /// **呼び出しの目印（名前 + 開き括弧）はソースに書かず実行時に組み立てる。** 書くと
 /// この検査自身のファイルが呼び出し箇所として引っ掛かり、自分を守るための除外が要る。
-const INIT: &str = "CoInitializeEx";
-const UNINIT: &str = "CoUninitialize";
+/// 一度この形で自分を検出させて、目印の作り方が効いていることは確かめてある。
+const INIT_NAMES: [&str; 2] = ["CoInitializeEx", "CoInitialize"];
+
+/// 解放 API の名前。
+const UNINIT_NAMES: [&str; 1] = ["CoUninitialize"];
 
 /// COM の初期化/解放を持つことを許す唯一のファイル（リポジトリルートからの相対、区切りは `/`）。
 const OWNER: &str = "src/infrastructure/com_scope.rs";
@@ -80,20 +87,26 @@ fn scan() -> BTreeMap<String, Occurrences> {
         files.len()
     );
 
-    let init_call = format!("{INIT}(");
-    let uninit_call = format!("{UNINIT}(");
+    let init_calls: Vec<String> = INIT_NAMES.iter().map(|name| format!("{name}(")).collect();
+    let uninit_calls: Vec<String> = UNINIT_NAMES.iter().map(|name| format!("{name}(")).collect();
+    let any_name = |line: &str| {
+        INIT_NAMES
+            .iter()
+            .chain(UNINIT_NAMES.iter())
+            .any(|name| line.contains(name))
+    };
 
     let mut found = BTreeMap::new();
     for path in files {
         let text = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
-        if !text.contains(INIT) && !text.contains(UNINIT) {
+        if !any_name(&text) {
             continue;
         }
         let mut occurrences = Occurrences::default();
         for line in text.lines() {
-            let is_init_call = line.contains(&init_call);
-            let is_uninit_call = line.contains(&uninit_call);
+            let is_init_call = init_calls.iter().any(|needle| line.contains(needle));
+            let is_uninit_call = uninit_calls.iter().any(|needle| line.contains(needle));
             if is_init_call {
                 occurrences.init_calls += 1;
             }
@@ -102,7 +115,7 @@ fn scan() -> BTreeMap<String, Occurrences> {
             }
             // 呼び出しでない出現も数える。落とさずに数えておくことで、失敗時に
             // 「呼び出しなのか言及なのか」を人が読み分けられる。
-            if !is_init_call && !is_uninit_call && (line.contains(INIT) || line.contains(UNINIT)) {
+            if !is_init_call && !is_uninit_call && any_name(line) {
                 occurrences.mentions += 1;
             }
         }
@@ -134,7 +147,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `CoInitializeEx` / `CoUninitialize` を**呼ぶ**のは [`OWNER`] だけ。
+/// COM の初期化 / 解放を**呼ぶ**のは [`OWNER`] だけ。
 ///
 /// ここが落ちたら、その場で自前のガードを書くのではなく
 /// `crate::infrastructure::com_scope::ComScope` を使う（`let _com = ComScope::new();`）。
@@ -146,7 +159,7 @@ fn com_initialization_is_confined_to_com_scope() {
         .filter(|(path, occurrences)| path.as_str() != OWNER && occurrences.calls() > 0)
         .map(|(path, occurrences)| {
             format!(
-                "  {path}: {INIT} {} 回 / {UNINIT} {} 回",
+                "  {path}: 初期化 {} 回 / 解放 {} 回",
                 occurrences.init_calls, occurrences.uninit_calls
             )
         })
@@ -175,6 +188,6 @@ fn com_scope_still_owns_the_initialization() {
     });
     assert!(
         owner.init_calls > 0 && owner.uninit_calls > 0,
-        "{OWNER} に {INIT} / {UNINIT} の呼び出しが揃っているべき: {owner:?}"
+        "{OWNER} に初期化と解放の呼び出しが揃っているべき: {owner:?}"
     );
 }
