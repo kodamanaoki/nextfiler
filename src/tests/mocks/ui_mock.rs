@@ -24,7 +24,7 @@ pub struct MockListView {
     /// `set_model` で取り込んだ表示順の `FileItem`（#625 単一ソース化で `item_at`/`for_each_item`
     /// を提供するため保持する）。即時フィルタ有効時は**可視分のみ**（本物のビューと同じ）。
     pub model_items: Arc<Mutex<Vec<FileItem>>>,
-    /// `set_model` で取り込んだフィルタ非適用の全 `FileItem`（#861）。フォルダ比較の相手側は
+    /// `set_model` で取り込んだフィルタ非適用の全 `FileItem`（#861）。フォルダー比較の相手側は
     /// 隠れている項目も含めて索引する必要があるため、可視分とは別に保持する。
     pub unfiltered_items: Arc<Mutex<Vec<FileItem>>>,
     pub calls: Arc<Mutex<Vec<String>>>,
@@ -173,7 +173,7 @@ impl ListViewOperation for MockListView {
                 model_items.push(item.clone());
             }
         }
-        // フィルタ非適用の全項目も別に控える（#861 フォルダ比較の相手側用）。
+        // フィルタ非適用の全項目も別に控える（#861 フォルダー比較の相手側用）。
         let mut unfiltered = self.unfiltered_items.lock().unwrap();
         unfiltered.clear();
         model.for_each_unfiltered(&mut |item| unfiltered.push(item.clone()));

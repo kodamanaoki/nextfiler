@@ -558,7 +558,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `tooltip.rs`            | 矩形単位のツールチップ（`TOOLTIPS_CLASS` の薄いラッパー）   |
 | `toast_notification.rs` | トースト通知                                               |
 
-> ファイル一覧・フォルダツリーの実体は Win32 ネイティブの ListView/TreeView ではなく、
+> ファイル一覧・フォルダーツリーの実体は Win32 ネイティブの ListView/TreeView ではなく、
 > オーナードローで統一実装した `itemviews/`（`ItemListView`）が担う。
 > リスト/ツリーの両モードを 1 つのビュー実装でカバーし、`specs.rs` の
 > `ListViewOperation` / `TreeViewOperation` トレイト越しに操作される。

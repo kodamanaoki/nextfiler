@@ -123,7 +123,7 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> Option<crate::application::batch_rename::RenamePlan>;
 
-    /// フォルダ比較マークの条件選択ダイアログを表示する（#861）。
+    /// フォルダー比較マークの条件選択ダイアログを表示する（#861）。
     ///
     /// `other_path` は比較相手（逆ペイン）の表示用パス、`initial` はチェックボックスの初期値。
     /// OK なら選ばれた条件、キャンセルなら `None`。
@@ -379,7 +379,7 @@ impl DialogService for WindowsDialogService {
             crate::presentation::dialogs::folder_compare_dialog::FolderCompareDialog::new(parent);
         dialog
             .show(other_path, initial, h_font)
-            .inspect_err(|e| log::error!("フォルダ比較ダイアログの表示に失敗: {e}"))
+            .inspect_err(|e| log::error!("フォルダー比較ダイアログの表示に失敗: {e}"))
             .ok()
             .flatten()
     }

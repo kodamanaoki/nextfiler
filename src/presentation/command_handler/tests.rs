@@ -161,7 +161,7 @@ impl TestSetup {
     }
 
     /// [`attach_list_views`](Self::attach_list_views) に加え、逆ペインへ即時フィルタ（#642）を
-    /// 適用する。フォルダ比較の相手側が絞り込まれていても実在項目で比較されることの検証用。
+    /// 適用する。フォルダー比較の相手側が絞り込まれていても実在項目で比較されることの検証用。
     fn attach_list_views_filtered(
         &mut self,
         active: Vec<FileItem>,
@@ -689,7 +689,7 @@ fn pane_sync_does_nothing_in_single_pane_view() {
     );
 }
 
-// ---- フォルダ比較マーク（#861）----
+// ---- フォルダー比較マーク（#861）----
 //
 // 比較判定そのものは `folder_compare` の、チェック集合への反映は `ItemListController` の単体
 // テストが押さえる。ここでは「コマンド id → 逆ペインの一覧を索引化 → ダイアログ → アクティブ
