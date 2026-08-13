@@ -2166,6 +2166,38 @@ fn the_go_up_command_clears_the_filter_first_too() {
     assert!(listing_in_flight(&setup), "2 回目は親へ移動すべき");
 }
 
+/// #1442: コマンドパレット（`:`）から実行する「上へ」は 1 回で親へ移動する。
+///
+/// パレットは**開いた時点で**フィルタを解除する（`activate_command` の後始末。一覧はその場で
+/// 全件へ戻る）ので、コマンドを選ぶ時点で隠れている行が無い。ここで 1 段目を挟むと、画面が
+/// 何も変わらないまま操作が 1 回空振りする——`go_up_is_not_swallowed_when_the_filter_mode_has_no_query`
+/// と同じ穴。パレット起動前のフィルタ状態を持ち回って「上へ」で消費する形にすると、この
+/// テストが赤くなる。
+#[test]
+fn the_go_up_command_from_the_palette_moves_in_one_press() {
+    use crate::presentation::windows::window_state::OmnibarController;
+
+    let (mut setup, requested_paths) = setup_filtered_pane(true);
+    let window = HWND(std::ptr::null_mut());
+
+    OmnibarController::activate_command(&mut setup.state, window);
+    assert!(
+        !active_list_view(&setup).filter_active(),
+        "前提: パレットを開いた時点でフィルタは解除されている"
+    );
+
+    ViewHandler::handle(window, &mut setup.state, menu::IDM_NAV_UP as u32);
+
+    assert!(
+        listing_in_flight(&setup),
+        "隠れている行が無いのだから、パレットからの「上へ」は 1 回で移動すべき"
+    );
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("親フォルダーへの列挙要求が投入されるべき");
+    assert_eq!(requested, VirtualPath::from_string("C:\\"));
+}
+
 /// #1442: 「フィルタモードだが照合語が空」（`/` を押しただけ）では 1 段目を挟まない。
 ///
 /// 判定を Omnibar のモードで行うと、**画面が何も変わらないまま「上へ」が 1 回飲まれる**。
