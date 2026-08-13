@@ -150,6 +150,15 @@ TimestampDialog.show() で変更する日時（種別ごと）を確定
 3 種すべて未チェック（＝変更なし）の場合は何もせず early return する。Undo は各項目の旧日時（変更した
 種別のみ）へ、Redo は新日時へ書き戻す。
 
+**旧日時を捕捉できなかった項目を含む操作は、記録は残るが Undo できない**（#1621）。Undo は旧日時を絶対値で
+書き戻すため、変更した種別の旧値が無いとその種別は据え置きになり、3 種とも欠ければ成功扱いの no-op
+（＝「取り消した」と見えて値が戻らない）になる。旧値は `read_timestamps` を実装するローカル FS 以外では
+`FileItem.last_modified` が唯一の供給元なので、Google Drive が `modifiedTime` を返さない項目で空になりうる。
+1 件でも欠けたら操作ごと不可とし、`Z` は「取り消せません」と返す。対象が 1 件のツリー入口は、旧日時を
+取れない時点で操作を始めない（#1527）。属性側は旧値が必ず実測値（列挙の `dwFileAttributes`、全属性を
+落としても `FILE_ATTRIBUTE_NORMAL`）になるため同じ判定を置いていない。詳細は
+[Undo/Redo](../../../architecture/undo_redo.md) を参照。
+
 reparse point（ジャンクション / シンボリックリンク）に対しては**リンク自体**の日時を読み書きする。
 ガードは `local_filesystem::crud` 側（`FILE_FLAG_OPEN_REPARSE_POINT`, #1402）にあるので、入口が
 増えても効く。

@@ -69,6 +69,22 @@ Application   JobManager (job_manager.rs)
   変更してしまい、逆に成功時のみ記録すると、部分失敗で数件だけ変わった状態が履歴に載らず次の Undo が
   「その 1 つ前の操作」を取り消してしまう。逆適用は削除を伴わない絶対値設定なので冪等的で、subset に対して
   安全に適用できる。
+- **旧値が欠けた項目を含む `UpdateTimestamps` は可逆にしない**（#1621）。Undo は `old` を絶対値で
+  書き戻すので、`new` が `Some` の種別に `old` が無いとその種別は据え置きになり、3 種とも欠ければ
+  `update_timestamps(None, None, None)` ＝**成功扱いの no-op**（ローカルは `SetFileTime` に NULL を 3 つ、
+  Google Drive は `if let Some(mtime)` に入らず `Ok(())`）。エラーも失敗も出ないまま履歴だけが 1 段進み、
+  利用者からは「取り消した」と見えて値は戻らない。旧値が欠ける経路は実在する——`read_timestamps` を
+  実装しているのはローカル FS だけなので、`ModifiedOnly` の Google Drive では `item.last_modified` が
+  唯一の供給元で、`modifiedTime` を返さない項目では空のまま記録される。ローカルでも `read_timestamps` は
+  「取得できない種別のみ `None`」を返す契約なので、作成/アクセス日時で同じ形になりうる。1 件でも欠けたら
+  **操作ごと**不可とする（欠けた項目だけ落として部分的に戻すのは、黙って一部を残す点で no-op と同じ
+  不誠実）。ツリー入口は対象が 1 件なので、そもそも旧値を取れなければ**操作を始めない**（#1527）。
+- **属性側には同じ判定を置かない**（#1621、実測して決めた）。属性ダイアログへ到達できるのは
+  `supports_attribute_change()` が真＝ローカル FS（とローカル基底の検索 FS）だけで、`old_attributes` の
+  供給元は列挙の `dwFileAttributes`。全属性を落としても `FILE_ATTRIBUTE_NORMAL`（0x80）が立つため
+  「空の旧属性」を作れず（`local_filesystem::tests::enumerated_attributes_are_never_zero` で固定）、
+  仮に 0 でも `SetFileAttributes(0)` は「全属性クリア」という実変更で黙った no-op にはならない。
+  ビット集合に空を表す値が無いということは、欠測を書き戻す形も作れないということ。
 - `Move` は同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向・別アカウント間, #542）の
   双方を 1 種別で表す。逆操作の `request_move_items` が `is_same_filesystem` でネイティブ move と
   戻し転送を自動選択する。
@@ -93,7 +109,8 @@ Application   JobManager (job_manager.rs)
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ |
 | `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
-| `SetAttributes` / `UpdateTimestamps` | `items` が非空。逆適用は絶対値設定で削除を伴わないため、ごみ箱能力は不要（#939） |
+| `SetAttributes` | `items` が非空。逆適用は絶対値設定で削除を伴わないため、ごみ箱能力は不要（#939） |
+| `UpdateTimestamps` | `items` が非空**かつ全項目が「変更した種別の旧値」を持つ**（#1621） |
 | `Opaque` | 常に `false` |
 
 `Copy`/`Move`/`Delete` は「レコードを作る時点」で可逆条件を判定し、満たさなければ別物

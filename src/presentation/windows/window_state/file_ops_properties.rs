@@ -244,9 +244,12 @@ impl FilePropertiesController {
     /// **`ModifiedOnly` の FS では、ここが旧値の唯一の供給元**——`read_timestamps` を実装して
     /// いるのはローカル FS だけなので、`capture_old_timestamps` のフォールバック
     /// （`item.last_modified`）もこの値になる。取れないまま進むと旧日時の無い
-    /// `UpdateTimestamps` レコードが積まれ、`is_undoable` は項目が空でなければ真を返すため、
-    /// **Undo が「取り消せた」顔で更新日時を 1 つも書き戻さない**。だから握り潰さず通知して
-    /// 中止する（リスト版の対象は列挙由来の `FileItem` を持つのでこの経路を通らない）。
+    /// `UpdateTimestamps` レコードが積まれる。それは
+    /// [`OperationRecord::is_undoable`] が非可逆と判定する（#1621）ので黙った no-op にはならないが、
+    /// **ツリーの対象は 1 件なので、進めば「変更はできたが取り消せない操作」にしかならない**。
+    /// 変更した後に `Z` で断られるより、始める前に通知して中止するほうがましなので握り潰さない。
+    /// リスト版は対象が複数で、旧値を取れた項目まで巻き込んで止めるのは行き過ぎなため、記録は
+    /// 残して可逆性だけ落とす（#541 の「統一履歴に全記録・可逆なものだけ Undo」）。
     fn tree_old_modified(
         fs: &Arc<dyn FileSystem>,
         path: &Path,
@@ -807,9 +810,9 @@ mod tests {
     /// 操作を始めない。
     ///
     /// この FS は `read_timestamps` を持たないので `get_item` が旧値の唯一の供給元になる。
-    /// 取れないまま進むと、旧日時の無い `UpdateTimestamps` が Undo 可能として積まれ
-    /// （`is_undoable` は項目が空でなければ真）、**Undo が何も書き戻さないのに成功したように
-    /// 見える**。取得失敗・値なしのどちらも `Err` で止める。
+    /// 取れないまま進むと旧日時の無い `UpdateTimestamps` が積まれる——#1621 以降それは非可逆と
+    /// 判定されるので黙った no-op にはならないが、**ツリーの対象は 1 件なので「変更はできたが
+    /// 取り消せない操作」にしかならない**。取得失敗・値なしのどちらも `Err` で止める。
     #[test]
     fn tree_old_modified_refuses_to_start_without_the_previous_value() {
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -864,6 +867,55 @@ mod tests {
                 "{support:?} では get_item を呼ばない"
             );
         }
+    }
+
+    /// #1621: 旧値を捕捉できない項目を含むレコードは可逆にならない。
+    ///
+    /// リスト入口は対象が複数あるので、ツリー（#1527）のように「始めない」ではなく**記録は残して
+    /// 可逆性だけ落とす**（#541 の「統一履歴に全記録・可逆なものだけ Undo」）。ここで測るのは
+    /// `capture_old_timestamps` が実際に作る値——`read_timestamps` を実装しない FS（GD 相当の
+    /// `MockFileSystem`）では `item.last_modified` が唯一の供給元で、それが無ければ旧値は空になる。
+    /// この状態を可逆と見なすと Undo が `update_timestamps(None, None, None)` ＝成功扱いの no-op になる。
+    #[test]
+    fn list_record_is_not_undoable_when_the_old_value_cannot_be_captured() {
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec![]).timestamp_support(TimestampSupport::ModifiedOnly));
+        let spec = FileTimestamps {
+            modified: Some(stamp + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let mut without_old = file_item("a.txt", "gdrive://1");
+        without_old.last_modified = None;
+        let mut with_old = file_item("b.txt", "gdrive://2");
+        with_old.last_modified = Some(stamp);
+
+        let record = |item: &FileItem| {
+            let old = FilePropertiesController::capture_old_timestamps(&fs, item, &spec);
+            OperationRecord::UpdateTimestamps {
+                fs: fs.clone(),
+                items: vec![TimestampChangeItem {
+                    path: item.path.clone(),
+                    old,
+                    new: spec,
+                }],
+            }
+        };
+
+        assert_eq!(
+            FilePropertiesController::capture_old_timestamps(&fs, &without_old, &spec).modified,
+            None,
+            "旧値の供給元が無い（read_timestamps 非対応 かつ last_modified が空）"
+        );
+        assert!(
+            !record(&without_old).is_undoable(),
+            "旧値を捕捉できなかった項目の操作を「取り消せる」と見なしてはならない"
+        );
+        assert!(
+            record(&with_old).is_undoable(),
+            "last_modified から旧値を捕捉できていれば従来どおり可逆"
+        );
     }
 
     /// #1123: IPC `ShowItemProperties` も引数のパスから解決した FS で開く。

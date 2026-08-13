@@ -1598,3 +1598,46 @@ fn test_permanently_delete_lone_surrogate_item() {
         path
     );
 }
+
+/// 列挙が返す属性は 0 にならない（#1621）。
+///
+/// これは属性一括変更の Undo が「旧値が空か」を判定**しない**根拠そのもの。属性ダイアログへ
+/// 到達できるのは `supports_attribute_change()` が真＝ローカル FS だけで、旧属性の供給元は
+/// ここで測っている `FindFirstFileW` の `dwFileAttributes`。**全属性を落としても
+/// `FILE_ATTRIBUTE_NORMAL`（0x80）が立つ**ので「空の旧属性」という状態が作れない
+/// （タイムスタンプ側は `Option` が空になりうるので `is_undoable` が旧値を見る, #1621）。
+///
+/// 併せて `set_attributes(_, 0)` が**実変更**（全属性クリア）であることも測る。0 を書き戻す
+/// Undo は日時側のような黙った no-op にはならない。この前提が崩れたらここが落ちる。
+#[test]
+fn enumerated_attributes_are_never_zero() {
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let cleared = temp_path.join("cleared.txt");
+    File::create(&cleared).expect("Failed to create test file");
+    std::fs::create_dir(temp_path.join("subdir")).expect("Failed to create test subdir");
+
+    let fs = LocalFileSystem::new();
+    fs.set_attributes(&cleared, 0)
+        .unwrap_or_else(|e| panic!("set_attributes(0) に失敗: {:?}", e));
+
+    assert_eq!(
+        fs.get_item(&cleared).expect("get_item").attributes,
+        FILE_ATTRIBUTE_NORMAL,
+        "属性を全部落としても 0 にはならず NORMAL が立つ"
+    );
+
+    let items = collect_directory(&fs, temp_path).expect("Failed to list directory");
+    let zero: Vec<&str> = items
+        .iter()
+        .filter(|i| i.attributes == 0)
+        .map(|i| i.name.as_str())
+        .collect();
+    assert!(
+        zero.is_empty(),
+        "属性 0 の項目が列挙された（旧属性が「空」になりうることになる）: {:?}",
+        zero
+    );
+}
