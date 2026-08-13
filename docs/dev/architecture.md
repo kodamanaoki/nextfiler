@@ -268,7 +268,7 @@ src/
 │   ├── glass_buffer.rs            # Mica 延長フレーム上の 32bpp DIB バックバッファ
 │   ├── paint.rs                   # GDI の半透明合成ヘルパー
 │   ├── text_draw.rs               # `DrawTextW` の共通ラッパー
-│   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列の切り詰め）
+│   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列・グリッドのラベルの切り詰め）
 │   ├── error_notification.rs      # エラー通知
 │   ├── key_event_filter.rs        # キーイベントのフィルタリング
 │   ├── keyboard_handler.rs        # キーボードハンドラ統合
@@ -298,7 +298,7 @@ src/
 | `watcher.rs`          | 変更監視のケイパビリティ抽象 `WatchableFileSystem` / `DirectoryWatch`（#693）。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
 | `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl を分割） |
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
-| `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列の中間省略（#1470）が共有する |
+| `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
 | `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダレジストリ（#886）           |
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
@@ -649,7 +649,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `glass_buffer.rs`       | Mica 延長フレーム上の子ウィンドウ描画用 32bpp DIB バックバッファ（#822） |
 | `paint.rs`              | GDI の半透明合成ヘルパー（`FillRect` では塗れない半透明を `AlphaBlend` で乗せる。#838 / #1429） |
 | `text_draw.rs`          | `DrawTextW` の共通ラッパー（空文字列で落ちる問題への対処、#1073） |
-| `text_ellipsis.rs`      | 拡張子を残した中間省略（`DT_*` に無いので自前で組み立てる、#1470） |
+| `text_ellipsis.rs`      | 拡張子を残した中間省略（`DT_*` に無いので自前で組み立てる、#1470 / #1554） |
 | `error_notification.rs` | エラー通知の表示             |
 | `utils.rs`              | プレゼンテーション層ユーティリティ |
 | `constants.rs`          | 定数定義（レイアウト・タイマー等） |
