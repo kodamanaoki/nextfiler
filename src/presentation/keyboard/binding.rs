@@ -227,6 +227,19 @@ pub const BINDINGS: &[Binding] = &[
     // 組み立てるので、ここを含む割当を変えても表示は自動で追随する。フォーカスに依らず開ける
     // よう `Any`（ツリーでも同じダイアログ）。
     b(Chord::plain(VK_F1.0), Scope::Any, menu::IDM_HELP_SHORTCUTS),
+    // ターミナルをここで開く（#877 / #1494）。Dolphin の Tools > Open Terminal に倣った
+    // `Shift+F4`。対象はアクティブペインのカレントフォルダーなので、ツリーにフォーカスがあっても
+    // 同じ挙動でよく `Any`。
+    //
+    // #1379 の棚卸しで決めた「単押しの英数字は配らない・`Shift` 段とファンクション段から取る」の
+    // 最初の適用で、**単押しの `F4` は空きのまま残す**。それが成り立つのは横取りの `Shift` レーン
+    // （[`intercept_shift_in_view`]）があるからで、レーンが無いと単押し `F4` まで飲み込まれて
+    // #1576 で素通しへ戻した意味が消える。
+    b(
+        Chord::shift(VK_F4.0),
+        Scope::Any,
+        menu::IDM_TOOLS_OPEN_TERMINAL,
+    ),
     // ナビゲーション。
     b(Chord::plain(KEY_L), Scope::Any, menu::IDM_NAV_GOTO),
     b(
@@ -462,22 +475,28 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 }
 
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
-/// 送る）すべきか。**非 Ctrl・非 Alt 束縛が 1 つでもあるキー**を対象にする。
+/// 送る）すべきか。**修飾なしの束縛が 1 つでもあるキー**を対象にする。
 ///
-/// 横取りのレーンは 4 つある。**上 3 つは押下時の修飾で引くレーンが決まる**ので、ある修飾段だけを
-/// 割り当てても他の段の既定は奪われない。4 つ目だけは対象キーで決まる:
+/// 横取りのレーンは 5 つある。**上 4 つは押下時の修飾で引くレーンが決まる**ので、ある修飾段だけを
+/// 割り当てても他の段の既定は奪われない。5 つ目だけは対象キーで決まる:
 ///
 /// | レーン | 経路 | 判定 |
 /// | --- | --- | --- |
-/// | 修飾なし / `Shift` | `WM_KEYDOWN` | 本関数 |
+/// | 修飾なし | `WM_KEYDOWN` | 本関数 |
+/// | `Shift` 併用 | `WM_KEYDOWN`（`Shift` 押下時のみ） | [`intercept_shift_in_view`] |
 /// | `Ctrl` 併用 | `WM_KEYDOWN`（`Ctrl` 押下時のみ） | [`intercept_ctrl_in_view`] |
 /// | `Alt` 併用 | `WM_SYSKEYDOWN`（`KF_ALTDOWN`） | [`intercept_alt_in_view`] |
 /// | 素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`） | **全経路**（`WM_KEYDOWN` / `WM_SYSKEYDOWN`） | [`intercept_exact_in_view`] |
 ///
-/// 素通し集合のキーは**修飾段に依らず** 4 つ目のレーンだけで決まり、上 3 つはそのキーを見ない
+/// 素通し集合のキーは**修飾段に依らず** 5 つ目のレーンだけで決まり、上 4 つはそのキーを見ない
 /// （#1575）。あちらは vkey 単位ではなく chord + scope の完全一致でしか引かないため、`Up` を
 /// 割り当てても `Shift+↑`（範囲選択）は奪われず、`Alt+←`（履歴移動）を割り当てても
 /// `Shift+Alt+←` は巻き込まない。
+///
+/// **本関数は `Shift` 押下に依らず引かれる。** そうしないと修飾フォールバックが横取りの手前で
+/// 切れる——`K`（新しいフォルダー）だけを割り当てた状態で `Shift+K` を押すと、[`command_for`] は
+/// `Shift` を外して `K` へ落とせるのに、そこへ届く前に素通ししてしまう。逆に `Shift` 専用の束縛は
+/// [`intercept_shift_in_view`] が担い、単押しを巻き添えにしない（#1494）。
 ///
 /// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）を本関数から除外するのは、
 /// **単独押下**をコントロールのページ移動等に使わせるため。`Ctrl` 併用側の横取りは
@@ -499,15 +518,43 @@ pub fn intercept_in_view(vkey: u16) -> bool {
 /// [`intercept_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ理由で、
 /// グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
 ///
-/// **判定は vkey 単位で、修飾を見ない。** そのため `Shift+F` だけを `[keybindings]` で割り当てると
-/// 単押しの `F` も横取り対象になり、`F` 自体は未束縛のままなので飲み込まれる（リストのタイプ
-/// アヘッド・ツリーの先頭文字ジャンプが失われる）。この副作用は
-/// `docs/dev/specs/operations/keyboard.md` の「既定で空いているキー」表 1 に注記があり、
-/// `binding_a_shift_chord_also_swallows_the_plain_key`（[`merge`]）が固定している。
+/// **判定は vkey 単位だが、`Shift` 束縛は含めない。** 含めると `Shift+F` だけを `[keybindings]` で
+/// 割り当てたときに単押しの `F` まで横取り対象になり、`F` 自体は未束縛のままなので飲み込まれる
+/// （リストのタイプアヘッド・ツリーの先頭文字ジャンプが失われる）。`Shift` 段は
+/// [`intercept_shift_in_view_of`] が `Shift` 押下時にだけ引く（#1494）。
 fn intercept_in_view_of(table: &[Binding], vkey: u16) -> bool {
     table
         .iter()
-        .any(|b| b.chord.key == vkey && !b.chord.ctrl && !b.chord.alt)
+        .any(|b| b.chord.key == vkey && !b.chord.shift && !b.chord.ctrl && !b.chord.alt)
+}
+
+/// このキーを **`Shift` 併用**でリスト / ツリービューから横取りすべきか（#1494）。
+///
+/// [`intercept_in_view`] の `Shift` 版で、`Shift` 専用の束縛があるキーだけを対象にする。
+/// **呼び出し側が `Shift` 押下時にだけ引く**ことで、`Shift` 専用の割当が単押し（コントロール既定や
+/// ツリーの先頭文字ジャンプ）を奪わないようにしている——[`intercept_ctrl_in_view`] と同じ形で、
+/// レーンを分けること自体が単独押下を守る仕組みになっている。
+///
+/// これが無かったころは [`intercept_in_view`] が `Shift` 束縛も一律に拾っていたため、`Shift` 段
+/// だけを割り当てると単押しが**コントロール既定も出ない無反応**になっていた。既定表の `Shift`
+/// 束縛（`Shift+C` / `Shift+M` / `Shift+O` / `Shift+X` / `Shift+L` / `Shift+D` / `Shift+Home`）は
+/// どれも単押し側にも束縛があったため表に出ず、`Shift+F4`（ターミナルをここで開く）が
+/// **単押しの空いたままの `Shift` 専用既定束縛**の 1 号になったところで表に出た（`F4` の単独抑止は
+/// #1576 で外したばかりで、`free_keys` の等式がこの食い違いを検出する）。
+///
+/// `Ctrl` 併用の束縛は除外する（[`intercept_ctrl_in_view`] の担当）。`Ctrl+Shift` 専用の割当が
+/// `Ctrl` 段の単独押下を巻き込む同型の穴は、あちらのレーンに残っている（既定表に該当が無いので
+/// `[keybindings]` に書いたときだけ現れる）。
+pub fn intercept_shift_in_view(vkey: u16) -> bool {
+    intercept_shift_in_view_of(table(), vkey)
+}
+
+/// [`intercept_shift_in_view`] の本体。引く束縛表を明示的に受け取る（[`intercept_in_view_of`] と
+/// 同じ理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+fn intercept_shift_in_view_of(table: &[Binding], vkey: u16) -> bool {
+    table
+        .iter()
+        .any(|b| b.chord.key == vkey && b.chord.shift && !b.chord.ctrl && !b.chord.alt)
 }
 
 /// このキーを **`Ctrl` 併用**でリスト / ツリービューから横取りすべきか（#1574）。
@@ -616,7 +663,7 @@ fn intercept_alt_in_view_of(table: &[Binding], vkey: u16) -> bool {
 
 /// **素通し集合のキー**（矢印 / `PageUp` / `PageDown` / `F10`）を横取りすべきか（#1575）。
 ///
-/// 他の 3 レーンと違い、**vkey 単位ではなく chord + `scope` の完全一致**でしか引かない。これらの
+/// 他の 4 レーンと違い、**vkey 単位ではなく chord + `scope` の完全一致**でしか引かない。これらの
 /// キーはコントロール既定（カーソル移動・範囲選択・展開/折りたたみ・ページ移動・メニューバー起動）
 /// が本体で、修飾フォールバックで巻き添えにすると失うものが大きすぎる——`Up` を割り当てた瞬間に
 /// `Shift+↑` の範囲選択まで奪われ、しかも `Shift+↑` は未束縛なのでフォールバックで `Up` の
@@ -756,6 +803,30 @@ mod tests {
         assert_eq!(
             command_for(Chord::shift(KEY_M), Scope::Tree),
             Some(menu::IDM_EDIT_MOVE)
+        );
+    }
+
+    /// ターミナルをここで開く（#1494）。`Shift+F4` はリスト / ツリー双方で効き、**単押しの `F4` は
+    /// 空きのまま**（#1576 で素通しへ戻したのを保つ）。
+    ///
+    /// 単押しへ引きずられる変異（`Chord::shift` を `Chord::plain` に書き換える等）は下段の
+    /// `None` が捕まえる。横取り側の等式は `key_mapping` の
+    /// `test_should_handle_in_list_view_shift_only_bindings` と `free_keys` の
+    /// `free_keys_are_not_intercepted_in_views`。
+    #[test]
+    fn shift_f4_opens_the_terminal_and_leaves_plain_f4_free() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
+        for scope in [Scope::List, Scope::Tree] {
+            assert_eq!(
+                command_for(Chord::shift(VK_F4.0), scope),
+                Some(menu::IDM_TOOLS_OPEN_TERMINAL)
+            );
+            assert_eq!(command_for(Chord::plain(VK_F4.0), scope), None);
+        }
+        // `Ctrl+F4`（タブを閉じる）は別レーンの別コマンドのまま。
+        assert_eq!(
+            command_for(Chord::ctrl(VK_F4.0), Scope::Any),
+            Some(menu::IDM_TAB_CLOSE)
         );
     }
 
@@ -1352,12 +1423,14 @@ mod tests {
     /// `every_registry_command_can_be_bound` は全件を回すので、代表例が消えても
     /// 「レジストリごと消えた」のか「割当可能でなくなった」のか区別できない。#1530 の出典に
     /// 挙がった名前を名指しで固定しておく。
+    ///
+    /// `open-terminal` は #1494 で `Shift+F4` を得たのでここから外した（既定キーを持つ側は
+    /// `shift_f4_opens_the_terminal_and_leaves_plain_f4_free` が見る）。
     #[test]
     fn commands_without_a_default_key_are_bindable() {
         for name in [
             "batch-rename",
             "toggle-hidden",
-            "open-terminal",
             "select-all",
             "go-up",
             "copy-parent-path",
@@ -1804,11 +1877,16 @@ mod tests {
         /// [`Class::Free`] のまま実挙動だけが「無反応」へ変わる**——#878 から #1576 まで
         /// `Insert` / `F4` がその状態で、keyboard.md の注記で補っていた。
         ///
-        /// 押す条件は「空きキーを普通に押したとき」に揃える（`Ctrl` なし・検索中でない）。
-        /// `Ctrl`+英字と検索中の英字はインクリメンタルサーチの予約で、空き / 束縛に関わらず
-        /// 横取りされるため、ここで見ても意味がない。素通し集合のキーは per-control ハンドラが
+        /// 押す条件は「空きキーを普通に押したとき」に揃える（`Ctrl` なし・検索中でない。
+        /// `Shift` はその chord のとおりに押す）。`Ctrl`+英字と検索中の英字はインクリメンタル
+        /// サーチの予約で、空き / 束縛に関わらず横取りされるため、ここで見ても意味がない。
+        /// 素通し集合のキーは per-control ハンドラが
         /// 本判定の手前で完全一致レーンへ分岐する（#1575）ので実際にはここへ来ないが、
         /// 除外せずに含めておくと将来そちらへ併記を足したときも捕まえられる。
+        ///
+        /// **`Shift` 段の割当が単押しを巻き添えにする形（#1494 以前）もここで落ちる。** 既定表に
+        /// `Shift+F4` が入った状態で `Shift` レーンを [`intercept_in_view`] へ混ぜ戻すと、単押しの
+        /// `F4` は表 1 に載ったまま横取りされる。
         ///
         /// [`should_handle_in_list_view`]: key_mapping::should_handle_in_list_view
         #[test]
@@ -1818,11 +1896,23 @@ mod tests {
                 for (view, intercepted) in [
                     (
                         "リスト",
-                        key_mapping::should_handle_in_list_view(chord.key, false, is_alpha, false),
+                        key_mapping::should_handle_in_list_view(
+                            chord.key,
+                            false,
+                            chord.shift,
+                            is_alpha,
+                            false,
+                        ),
                     ),
                     (
                         "ツリー",
-                        key_mapping::should_handle_in_tree_view(chord.key, false, is_alpha, false),
+                        key_mapping::should_handle_in_tree_view(
+                            chord.key,
+                            false,
+                            chord.shift,
+                            is_alpha,
+                            false,
+                        ),
                     ),
                 ] {
                     assert!(
