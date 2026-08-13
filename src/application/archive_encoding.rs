@@ -109,22 +109,50 @@ pub const MENU_CANDIDATES: &[CodePageChoice] = &[
 pub struct ArchiveEncoding {
     /// 上書きが無いときのコードページ。設定 `zip_filename_encoding`（未確定なら UTF-8）。
     default_code_page: u32,
-    /// 物理アーカイブパス（[`key`] で正規化）→ コードページ。
-    overrides: RwLock<HashMap<String, u32>>,
+    /// 物理アーカイブパス（[`key`] で正規化した UTF-16 列）→ コードページ。
+    overrides: RwLock<HashMap<Vec<u16>, u32>>,
 }
 
 /// 上書き表の引き当てキー。**「同じ書庫か」の唯一の規則**（#1502）。
 ///
-/// Windows のパスは大文字小文字を区別しないので小文字へ畳む。UI（利用者が指した
-/// `VirtualPath::Physical`）と provider / 展開が受け取る物理パスは同じ出所なので、これ以上の
-/// 正規化（`canonicalize` など）は行わない——到達不能なパスで数十秒ブロックしうる
-/// （#1192 の `Path::exists()` と同じ理由）うえ、引き当てが失敗しても「既定で開く」という
-/// 元の挙動に戻るだけで壊れない。
+/// # `to_string_lossy` を通さない（#1563 の契約）
+///
+/// Windows のファイル名は UTF-16 コードユニット列であって、**妥当な UTF-16 である必要が無い**。
+/// `to_string_lossy()` は未対サロゲートをすべて `U+FFFD` へ潰すため、そのコードユニットだけが
+/// 違う 2 つの書庫が**同じキーになる**。片方へ上書きを設定すると、もう片方の閲覧と展開まで
+/// その値で動き、[`same_archive`] 経由の掃き出しも別の書庫を巻き込む——「書庫 1 つ単位」という
+/// 分離そのものが破れる。`src/infrastructure/local_filesystem/tests.rs` の #1563 契約が
+/// 「未対サロゲートを `PathBuf` のまま保持する」ことを固定しており、そういうパスは現に一覧から
+/// 流れてくる。よって鍵は UTF-16 のまま持つ。
+///
+/// # 畳むのは ASCII の大文字小文字だけ
+///
+/// Windows のパスは大文字小文字を区別しないが、その規則は NTFS の大文字化テーブル（OS 呼び出し）
+/// で、ここは application 層なので持ち込まない。ASCII だけ畳むと、非 ASCII の大文字小文字しか
+/// 違わない綴りは別の書庫として扱われる——**そちらへ倒すのが安全**だからである。
+///
+/// - 畳みすぎ（今回直した lossy キー）＝ **別の書庫へ上書きが漏れる**
+/// - 畳み足りない ＝ その綴りで引けず**既定へ落ちるだけ**（一覧と展開は揃ったまま）
+///
+/// UI（利用者が指した `VirtualPath::Physical`）と provider / 展開が受け取る物理パスは同じ
+/// 出所なので、実際には綴りが揺れること自体が稀である。これ以上の正規化（`canonicalize` など）を
+/// 行わないのも同じ判断で、到達不能なパスで数十秒ブロックしうる（#1192 の `Path::exists()` と
+/// 同じ理由）うえ、引き当てが失敗しても「既定で開く」という元の挙動に戻るだけで壊れない。
 ///
 /// 同一性を問う側（指定後にどのタブを掃き出すか）は [`same_archive`] を通すこと。畳み方を
 /// 書き写すと、**上書きは効いたのに掃き出しは走らない**（あるいはその逆）という形でずれる。
-fn key(archive_path: &Path) -> String {
-    archive_path.to_string_lossy().to_lowercase()
+fn key(archive_path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    archive_path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| match unit {
+            // b'A'..=b'Z' → 小文字。サロゲート域を含む他のコードユニットはそのまま通す。
+            0x41..=0x5A => unit + 0x20,
+            other => other,
+        })
+        .collect()
 }
 
 /// 2 つのパスが同じ書庫を指すか。上書き表の引き当てと**同じ規則**で判定する（#1502）。
@@ -238,8 +266,12 @@ mod tests {
 
     /// Windows のパスは大文字小文字を区別しない。UI が指したパスと provider が受け取るパスで
     /// 綴りが揺れても同じ書庫として引けること。
+    ///
+    /// 畳むのは **ASCII だけ**（[`key`] の doc を参照）。非 ASCII の大文字小文字しか違わない
+    /// 綴りは別の書庫として扱われ、上書きが引けず既定へ落ちる——安全側なので、その挙動も
+    /// ここで固定しておく（意図せず畳むようになったら気づけるように）。
     #[test]
-    fn lookup_ignores_path_case() {
+    fn lookup_ignores_ascii_path_case_only() {
         let encoding = ArchiveEncoding::new(932);
         encoding.set_override(&PathBuf::from(r"C:\Temp\Sample.ZIP"), Some(936));
 
@@ -247,31 +279,75 @@ mod tests {
             encoding.code_page_for(Path::new(r"c:\temp\sample.zip")),
             936
         );
+
+        let encoding = ArchiveEncoding::new(932);
+        encoding.set_override(&PathBuf::from(r"C:\Ärchiv\a.zip"), Some(936));
+        assert_eq!(
+            encoding.code_page_for(Path::new(r"C:\ärchiv\a.zip")),
+            932,
+            "非 ASCII の大文字小文字は畳まない（引けずに既定へ落ちる＝安全側）"
+        );
+    }
+
+    /// 未対サロゲートを含むパスで作った書庫パス。`lead` を変えると、`String` を経由する
+    /// 実装では**同じ `U+FFFD` へ潰れて区別できなくなる**別々のパスになる（#1563 の
+    /// `lone_surrogate_name_with` と同じ材料）。
+    fn lone_surrogate_archive(lead: u16) -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut wide: Vec<u16> = r"C:\work\".encode_utf16().collect();
+        wide.push(lead);
+        wide.extend(".zip".encode_utf16());
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+
+    /// **未対サロゲートだけが違う 2 つの書庫は別物として扱う**（#1563 の契約 × #1502）。
+    ///
+    /// Windows のファイル名は妥当な UTF-16 である必要がなく、一覧はそういう名前を `PathBuf` の
+    /// まま返す。引き当てキーを `to_string_lossy()` で作ると両方 `U+FFFD` へ潰れて同じ書庫に
+    /// 見えるため、片方に指定したコードページが**もう片方の閲覧と展開にも適用される**
+    /// （PR #1631 レビュー P2）。掃き出しの対象判定まで巻き添えになるので、両方を押さえる。
+    #[test]
+    fn archives_differing_only_in_a_lone_surrogate_are_distinct() {
+        let a = lone_surrogate_archive(0xD800);
+        let b = lone_surrogate_archive(0xD801);
+        assert_eq!(
+            a.to_string_lossy(),
+            b.to_string_lossy(),
+            "前提: lossy 変換では区別できない 2 つのパス"
+        );
+
+        assert!(!same_archive(&a, &b), "別の書庫が同一と判定されている");
+
+        let encoding = ArchiveEncoding::new(932);
+        encoding.set_override(&a, Some(936));
+        assert_eq!(encoding.code_page_for(&a), 936);
+        assert_eq!(
+            encoding.code_page_for(&b),
+            932,
+            "指定していない書庫へ上書きが漏れている"
+        );
+        assert_eq!(encoding.override_for(&b), None);
     }
 
     /// 「同じ書庫か」を問う [`same_archive`] は、上書き表の引き当てと**同じ答え**を返す。
     ///
     /// 指定後にどのタブを掃き出すかはこの述語で決まるので、引き当てとずれると
-    /// 「上書きは効いたのに一覧は古い名前のまま」になる。材料に非 ASCII の大文字小文字を
-    /// 使うのは、ASCII 限定の畳み方（`eq_ignore_ascii_case`）で書き直したときに**実際に
-    /// 割れる**組み合わせだから——同じ規則を共有していることを、割れる材料で示す。
+    /// 「上書きは効いたのに一覧は古い名前のまま」になる。材料に未対サロゲートを使うのは、
+    /// どちらか片方だけを lossy な実装へ書き直したときに**実際に割れる**組み合わせだから。
     #[test]
     fn same_archive_agrees_with_the_override_lookup() {
-        let stored = PathBuf::from(r"C:\Ärchiv\SAMPLE.zip");
-        let looked_up = PathBuf::from(r"c:\ärchiv\sample.zip");
+        let stored = lone_surrogate_archive(0xD800);
+        let other = lone_surrogate_archive(0xD801);
 
         let encoding = ArchiveEncoding::new(932);
         encoding.set_override(&stored, Some(936));
 
-        assert!(
-            same_archive(&stored, &looked_up),
-            "同じ書庫と判定されるべき綴り"
-        );
-        assert_eq!(
-            encoding.code_page_for(&looked_up),
-            936,
-            "同じ書庫と判定した綴りで上書きが引けていない"
-        );
+        // 同じ綴りは両方が真、違う綴りは両方が偽——2 つの判断が常に一致する。
+        assert!(same_archive(&stored, &stored));
+        assert_eq!(encoding.code_page_for(&stored), 936);
+        assert!(!same_archive(&stored, &other));
+        assert_eq!(encoding.code_page_for(&other), 932);
     }
 
     /// 候補が空だと「指定できるのに何も選べない」ポップアップになる。並びと表示名の重複も
