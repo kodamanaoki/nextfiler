@@ -777,7 +777,11 @@ mod tests {
         state: &mut WindowState,
         window: HWND,
     ) -> Option<(Arc<dyn FileSystem>, PathBuf)> {
-        FilePropertiesController::tree_target(state, window, "timestamp".to_string())
+        FilePropertiesController::tree_target(
+            state,
+            window,
+            crate::fl!("toast-timestamp-unsupported"),
+        )
     }
 
     /// #1527 / #1620: ツリーの `T` / `A` は**ノードの `VirtualPath` から解決した FS** を対象にする。
