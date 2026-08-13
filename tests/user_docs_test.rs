@@ -8,7 +8,7 @@
 //! そこで「走査した行数 == ファイルの総行数」「分類した件数 == 見つけたリンクの総数」を
 //! 等式で確かめ、後から誰かが `continue` を足しても落ちるようにしている。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -221,22 +221,97 @@ fn user_docs_avoid_developer_vocabulary() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Markdown の相対リンクがすべて解決する
+// 2. Markdown の相対リンクが、見出しアンカーまで含めて解決する
 // ---------------------------------------------------------------------------
 
 /// 1 本のリンクの分類。合計が「見つけたリンクの総数」と一致することを確かめる。
 #[derive(Default)]
 struct LinkTally {
     external: usize,
-    anchor_only: usize,
+    /// 実体が在り、突き合わせる見出しアンカーは無い（アンカー無しのリンク、または
+    /// Markdown 以外への `foo.rs#L10` のような行番号アンカー）。
     resolved: usize,
+    /// 実体が在り、見出しアンカーも一致した。
+    resolved_anchor: usize,
+    /// 実体（ファイル）が見つからない。
     broken: usize,
+    /// 実体は在るが、その見出しにアンカーが着地しない（#1608）。
+    broken_anchor: usize,
 }
 
 impl LinkTally {
     fn total(&self) -> usize {
-        self.external + self.anchor_only + self.resolved + self.broken
+        self.external + self.resolved + self.resolved_anchor + self.broken + self.broken_anchor
     }
+}
+
+/// GitHub が見出しへ振るアンカー（`id`）の綴り。
+///
+/// 規則は「前後の空白を落とす → 小文字化 → 英数字と `-` `_` 以外を捨てる → 空白を `-` へ」。
+///
+/// **装飾（`` ` `` `*` `[]`）を先に剥がす前処理は置かない。** どれも最後の文字フィルタで
+/// 落ちるので結果は変わらず、剥がし用のパターンに `_` を混ぜて `zip_filename_encoding` の
+/// ような見出しを壊す事故だけが無くなる（#1598 の調査で、正しいアンカー 4 本を「壊れている」
+/// と誤検出した原因がこれだった。`_` を落とす実装へ変異させると、今の文書では 13 本が赤に
+/// なる）。`_` は GitHub 側でもそのまま残る。
+fn heading_slug(heading: &str) -> String {
+    let mut out = String::new();
+    for c in heading.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else if c == ' ' {
+            out.push('-');
+        }
+    }
+    out
+}
+
+/// 1 ファイル分の見出しアンカーを集める。
+///
+/// コードブロックの中の `# ...` は見出しではない（`release.md` のシェル例など）ので数えない。
+/// 同じ綴りが 2 度出たら GitHub は 2 つ目以降へ `-1` `-2` を足すので、それも再現する。
+fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut in_fence = false;
+
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if hashes == 0 || hashes > 6 {
+            continue;
+        }
+        let Some(body) = line[hashes..].strip_prefix([' ', '\t']) else {
+            continue;
+        };
+        // 閉じの `#`（`## 見出し ##`）は本文ではない。
+        let body = body.trim_end().trim_end_matches('#').trim_end();
+
+        let base = heading_slug(body);
+        let n = seen.entry(base.clone()).or_default();
+        let index = *n;
+        *n += 1;
+        out.insert(if index == 0 {
+            base
+        } else {
+            format!("{base}-{index}")
+        });
+    }
+
+    // 閉じ忘れたコードブロックがあると、そこから先の見出しが丸ごと数えられず、
+    // アンカー検査が的外れな切れを並べる。数え方が壊れていること自体をここで落とす。
+    assert!(
+        !in_fence,
+        "{path}: コードブロックが閉じていない（``` の数が奇数）"
+    );
+    out
 }
 
 /// `](path)` 形式のインラインリンクと `[label]: path` 形式の参照定義の両方を集める。
@@ -278,16 +353,39 @@ fn is_external(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:")
 }
 
+/// 実体（ファイル）だけでなく `file.md#見出し` のアンカーまで確かめる（#1608）。
+///
+/// アンカーを見ないと、見出しを改名しても参照側の張り替え漏れが「リンク切れ 0 件」の顔で
+/// 通る。#1598 で見出しを 2 本改名したときに手で 336 本を照合したところ、**無関係な既存の
+/// 切れが 1 本出てきた**（`commands.md` → `properties.md` の節番号だけ 2.1 のまま）。
+///
+/// 同じファイル内を指す `](#見出し)` も同様に確かめる。目次から本文への参照はこの形なので、
+/// 見出しの改名で最初に切れるのはむしろこちら側になる。
 #[test]
 fn markdown_links_resolve() {
+    let files = markdown_files();
+
+    // 参照される側のファイルを何度も読み直さないよう、見出しは先にまとめて集める。
+    // 鍵は canonicalize 済みのパス（リンクは `../` を含む相対形で書かれる）。
+    let mut headings: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for path in &files {
+        let text =
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(path)));
+        let key = path
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{} を辿れない: {e}", rel(path)));
+        headings.insert(key, heading_slugs(&text, &rel(path)));
+    }
+
     let mut tally = LinkTally::default();
     let mut broken = String::new();
+    let mut broken_anchors = String::new();
     // 走査で見つけた総数。分類の合計とこれが一致することが、このテストの本当のガード。
     let mut found = 0usize;
 
-    for path in markdown_files() {
+    for path in &files {
         let text =
-            fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(&path)));
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(path)));
         let dir = path.parent().expect("Markdown に親ディレクトリが無い");
         for (no, target) in link_targets(&text) {
             found += 1;
@@ -295,21 +393,36 @@ fn markdown_links_resolve() {
                 tally.external += 1;
                 continue;
             }
-            if target.starts_with('#') {
-                tally.anchor_only += 1;
-                continue;
-            }
-            // アンカーは落として実体だけを見る（見出しの一致までは見ない）。
-            let without_anchor = target.split('#').next().unwrap_or(&target);
-            if without_anchor.is_empty() {
-                tally.anchor_only += 1;
-                continue;
-            }
-            if dir.join(without_anchor).exists() {
-                tally.resolved += 1;
+            let (file_part, anchor) = match target.split_once('#') {
+                Some((file, anchor)) => (file, Some(anchor)),
+                None => (target.as_str(), None),
+            };
+            // `#見出し` だけのリンクは、自分自身の見出しを指す。
+            let entity = if file_part.is_empty() {
+                path.clone()
             } else {
+                dir.join(file_part)
+            };
+            if !entity.exists() {
                 tally.broken += 1;
-                let _ = writeln!(broken, "{}:{no}: {target}", rel(&path));
+                let _ = writeln!(broken, "{}:{no}: {target}", rel(path));
+                continue;
+            }
+            let Some(anchor) = anchor.filter(|a| !a.is_empty()) else {
+                tally.resolved += 1;
+                continue;
+            };
+            let key = entity
+                .canonicalize()
+                .unwrap_or_else(|e| panic!("{}:{no} の {target} を辿れない: {e}", rel(path)));
+            match headings.get(&key) {
+                // Markdown 以外に見出しの概念は無い（`foo.rs#L10` など）。実体が在れば足りる。
+                None => tally.resolved += 1,
+                Some(slugs) if slugs.contains(anchor) => tally.resolved_anchor += 1,
+                Some(_) => {
+                    tally.broken_anchor += 1;
+                    let _ = writeln!(broken_anchors, "{}:{no}: {target}", rel(path));
+                }
             }
         }
     }
@@ -325,12 +438,81 @@ fn markdown_links_resolve() {
         tally.resolved > 0,
         "解決した相対リンクが 0 件。走査そのものが壊れている"
     );
+    // アンカー付きのリンクが文書から消えると、切れ 0 件で緑になる。空回りはここで落とす。
+    assert!(
+        tally.resolved_anchor > 0,
+        "見出しアンカーを 1 本も突き合わせていない。走査かスラッグ規則が壊れている"
+    );
     assert!(
         broken.is_empty(),
         "解決できない Markdown リンクがある（{} 件）。docs を動かしたら、インライン \
          `](...)` だけでなく参照定義 `[label]: ...` も張り替えること。\n\n{broken}",
         tally.broken
     );
+    assert!(
+        broken_anchors.is_empty(),
+        "リンク先のファイルは在るが、その見出しが無い（{} 件）。見出しを改名したら参照側の\n\
+         アンカーも張り替えること。アンカーの綴りは「小文字化 → 英数字と `-` `_` 以外を捨てる\n\
+         → 空白を `-` へ」で、`_` はそのまま残り、`.` `（）` `` ` `` は消える。\n\n{broken_anchors}",
+        tally.broken_anchor
+    );
+}
+
+/// スラッグ規則そのものを実例で固定する。
+///
+/// 文書側が全部正しく書けている限り [`markdown_links_resolve`] は緑のままなので、規則を
+/// 取り違えて緩めても（＝切れを見逃す側へ倒しても）気付けない。実在の見出しと、その見出しを
+/// 指している実在のリンクの組をここへ直接置く。
+#[test]
+fn heading_slug_follows_github_rules() {
+    // #1608 の切れの現場（commands.md → properties.md）。`.` と全角括弧は消え、空白は `-` へ。
+    assert_eq!(
+        heading_slug("2.2 どの FS で開くか（入口ごと）"),
+        "22-どの-fs-で開くか入口ごと"
+    );
+    // `_` は残る。ここを装飾扱いで剥がすと、実在するアンカーを壊れていると誤検出する
+    // （configuration.md#13-zip_filename_encoding-の初回確定 が実際にこの形）。
+    assert_eq!(
+        heading_slug("1.3 `zip_filename_encoding` の初回確定"),
+        "13-zip_filename_encoding-の初回確定"
+    );
+    assert_eq!(
+        heading_slug("1.4 更新チェック（update_check）"),
+        "14-更新チェックupdate_check"
+    );
+    // 長音符 U+30FC は Lm（文字）なので残る。#1598 で揃えた表記がアンカーにも出る。
+    assert_eq!(heading_slug("フォルダー比較"), "フォルダー比較");
+    // 前後の空白は落ち、間の空白はその数だけ `-` になる。
+    assert_eq!(heading_slug("  a  b  "), "a--b");
+}
+
+/// 見出しの数え方（コードブロック・見出しでない `#`・重複の採番）を固定する。
+#[test]
+fn heading_slugs_ignore_code_blocks_and_number_duplicates() {
+    let text = r#"# 見出し
+```sh
+# これはシェルのコメント
+```
+#空白が無いので見出しではない
+####### 7 個は見出しではない
+## 同じ名前
+### 同じ名前
+"#;
+    let slugs = heading_slugs(text, "<test>");
+
+    assert!(slugs.contains("見出し"));
+    assert!(
+        !slugs.contains("これはシェルのコメント"),
+        "コードブロックの中の `#` を見出しに数えている"
+    );
+    assert!(!slugs.contains("空白が無いので見出しではない"));
+    assert!(!slugs.contains("7-個は見出しではない"));
+    assert!(slugs.contains("同じ名前"));
+    assert!(
+        slugs.contains("同じ名前-1"),
+        "2 つ目の同名見出しへ `-1` が振られていない"
+    );
+    assert_eq!(slugs.len(), 3, "数えた見出し: {slugs:?}");
 }
 
 #[test]
