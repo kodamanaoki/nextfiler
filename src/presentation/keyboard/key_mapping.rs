@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// ナビゲーションキーかどうかを判定
 ///
 /// ここに載せたキーは [`ListViewKeyHandler`] が**既定でリストの既定動作へ素通しする**。
-/// [`should_handle_in_list_view`] の 2 レーン（vkey 単位・修飾フォールバックあり）より先に効くので、
+/// [`should_handle_in_list_view`] の 3 レーン（vkey 単位・修飾フォールバックあり）より先に効くので、
 /// **そちらでコマンドを持たせたいキーを載せてはいけない**（かつて `F5` がここにあり、更新コマンドが
 /// 無反応になっていた・#1044）。
 ///
@@ -134,6 +134,7 @@ pub fn intercept_pass_through_key(
 /// 無ければ素通しして終わる（#1575）。
 ///
 /// [`binding::intercept_in_view`]: super::binding::intercept_in_view
+/// [`binding::intercept_shift_in_view`]: super::binding::intercept_shift_in_view
 /// [`binding::intercept_ctrl_in_view`]: super::binding::intercept_ctrl_in_view
 /// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
 pub fn should_handle_in_list_view(
@@ -213,8 +214,12 @@ mod tests {
     fn test_f5_is_not_a_navigation_key() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
         assert!(!is_navigation_key(VK_F5.0));
-        assert!(should_handle_in_list_view(VK_F5.0, false, false, false, false));
-        assert!(should_handle_in_tree_view(VK_F5.0, false, false, false, false));
+        assert!(should_handle_in_list_view(
+            VK_F5.0, false, false, false, false
+        ));
+        assert!(should_handle_in_tree_view(
+            VK_F5.0, false, false, false, false
+        ));
     }
 
     #[test]
@@ -278,11 +283,7 @@ mod tests {
     fn test_should_handle_in_list_view() {
         // Space key
         assert!(should_handle_in_list_view(
-            VK_SPACE.0,
-            false,
-            false,
-            false,
-            false
+            VK_SPACE.0, false, false, false, false
         ));
 
         // Command key (e.g. 'K' for MakeDir)
@@ -295,7 +296,9 @@ mod tests {
         assert!(should_handle_in_list_view(KEY_F, false, false, true, true));
 
         // Normal alpha input (not command, not search mode)
-        assert!(!should_handle_in_list_view(KEY_F, false, false, true, false));
+        assert!(!should_handle_in_list_view(
+            KEY_F, false, false, true, false
+        ));
     }
 
     #[test]
@@ -391,7 +394,9 @@ mod tests {
     #[test]
     fn test_should_handle_in_list_view_shift_only_bindings() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
-        assert!(should_handle_in_list_view(VK_F4.0, false, true, false, false));
+        assert!(should_handle_in_list_view(
+            VK_F4.0, false, true, false, false
+        ));
         assert!(!should_handle_in_list_view(
             VK_F4.0, false, false, false, false
         ));
