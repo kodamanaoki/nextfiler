@@ -543,6 +543,24 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 左右ペインの表示内容の交換（#1393）。同期 2 件と同じくメニューバーには載せず、パレットと
+    // `[keybindings]` から実行する。**既定キーは持たない**——Issue 本文の `Ctrl+U` 案は
+    // 「修飾キー + 英字は恒久予約」（#1379 の原則 2）に反し、空きから別のキーを充てることも
+    // 原則 1（使用頻度で選び、空いているからでは配らない）で採らないと判断した。
+    Command {
+        id: menu::IDM_PANE_SWAP,
+        name: "swap-panes",
+        name_key: "cmd-pane-swap",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["swap", "exchange"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_FILE_EXIT,
         name: "exit",

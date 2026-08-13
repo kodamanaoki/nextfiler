@@ -54,6 +54,7 @@ toast-user-command-unknown-alias = 割り当て先のユーザーコマンドが
 user-commands-truncated = ほか { $count } 件は表示していません
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
+toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
 toast-compare-marked = 差分 {$count} 件をマークしました
 menu-file-exit = 終了(&X)
@@ -274,6 +275,7 @@ cmd-open-terminal = ターミナルをここで開く
 cmd-user-commands = ユーザーコマンド
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
+cmd-pane-swap = 左右ペインの表示内容を交換
 cmd-shortcuts-help = キーボードショートカット一覧
 
 # キーボードでのみ実行するコマンドの表示名（#906）。メニューバー・コマンドパレットには

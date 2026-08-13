@@ -152,6 +152,64 @@ impl NavigationController {
         );
     }
 
+    /// 2 ペインの表示内容を交換する（#1393、Total Commander の `cm_Exchange` 相当）。
+    ///
+    /// 片方向に合わせる [`sync_pane_path`](Self::sync_pane_path) と違い、両ペインが**互いのパス
+    /// へ**移動する。遷移はどちらも通常のナビゲーション（`NavKind::Push`）なので、両ペインの
+    /// 履歴に積まれ、監視の張り替えは列挙完了時に自動で行われる。同期と同じく**フォーカスと
+    /// アクティブペインは動かさない**（左右の表示内容だけが入れ替わり、操作対象のペインは
+    /// そのまま）。交換するのは各ペインの**アクティブタブのパスだけ**で、タブ構成は動かない。
+    ///
+    /// 単一ペイン表示では交換相手が無いため、警告トーストを出して何もしない。両ペインが同じ
+    /// パスを開いている場合も何もしない（交換しても見た目が変わらず、履歴だけが伸びるため）。
+    ///
+    /// 2 本のナビゲーションは独立に解決されるので、片側の FS 解決が失敗するとその側だけが
+    /// 元のパスに残る（エラーダイアログは失敗した側の分だけ出る）。転送のような巻き戻しは
+    /// 行わない——表示位置の移動でしかなく、利用者がそのまま操作を続けられるため。
+    pub fn swap_pane_paths(state: &mut WindowState, window: HWND) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let active_index = state.ui.pane_manager.active_pane_index();
+        if state.ui.pane_manager.panes.len() < 2 {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-pane-swap-needs-dual"
+                )));
+            }
+            return;
+        }
+        let other_index = if active_index == 0 { 1 } else { 0 };
+
+        // **両方のパスを先に取り出してから**渡す。今の `prepare_set_path` はカレントを
+        // 書き換えず、確定は列挙の初回バッチ到着時（#557）なので 1 本目の直後に読み直しても
+        // 旧パスが返るが、それは非同期の確定タイミングに寄りかかった書き方になる。交換は
+        // 2 つのパスを 1 組として決めるものなので、以後の状態変化から切り離しておく。
+        let active_path = state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .clone();
+        let other_path = state.ui.pane_manager.panes[other_index]
+            .get_current_path()
+            .clone();
+        if active_path == other_path {
+            return;
+        }
+
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            active_index,
+            other_path,
+            Some(String::new()),
+        );
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            other_index,
+            active_path,
+            Some(String::new()),
+        );
+    }
+
     /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
     /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
     /// [`navigate_to_path`](Self::navigate_to_path) へそのまま渡され、`Some(name)` なら列挙完了後に

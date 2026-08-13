@@ -54,6 +54,7 @@ toast-user-command-unknown-alias = The user command bound to this key no longer 
 user-commands-truncated = { $count } more not shown
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
+toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
 toast-compare-marked = Marked {$count} differing item(s)
 menu-file-exit = Exit(&X)
@@ -275,6 +276,7 @@ cmd-open-terminal = Open terminal here
 cmd-user-commands = User commands
 cmd-pane-sync-to-other = Sync Other Pane to This One
 cmd-pane-sync-from-other = Sync This Pane to the Other One
+cmd-pane-swap = Swap Pane Contents
 cmd-shortcuts-help = Keyboard shortcuts
 
 # Display names for keyboard-only commands (#906). They are not shown in the menu bar or the

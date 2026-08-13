@@ -49,6 +49,11 @@ dispatch_commands! {
         NavigationController::sync_pane_path(state, window, false);
     }
 
+    // ===== 2 ペインの表示内容の交換（#1393）=====
+    menu::IDM_PANE_SWAP => {
+        NavigationController::swap_pane_paths(state, window);
+    }
+
     // ===== タブ操作（#878 キーボード束縛）=====
     menu::IDM_TAB_NEW => {
         unsafe { crate::presentation::keyboard::tab_ops::open_new_tab(state, window) };
