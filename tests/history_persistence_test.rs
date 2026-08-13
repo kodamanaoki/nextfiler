@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn test_all_history_types_persist_together() {
-        // ナビ履歴・入力履歴・登録フォルダの3種類が同時に正しく永続化される
+        // ナビ履歴・入力履歴・登録フォルダーの3種類が同時に正しく永続化される
         let history_manager = HistoryManager::new();
         history_manager
             .save_navigation_history(vec!["C:\\a".to_string(), "C:\\b".to_string()], 1)

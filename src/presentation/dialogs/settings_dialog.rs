@@ -285,7 +285,7 @@ impl DialogHandler for DialogState {
                 self.hwnd_tree = hwnd_tree;
                 self.panels = panels;
 
-                // ボタンを持つパネル（登録フォルダの追加/削除/並べ替え、ビューアの「参照…」）は
+                // ボタンを持つパネル（登録フォルダーの追加/削除/並べ替え、ビューアの「参照…」）は
                 // パネル内の WM_COMMAND をダイアログ本体へ転送するようサブクラス化する。
                 // 対象は index の直書きではなく各パネル自身の申告（`forwards_commands`）で決める
                 // ——パネルを足すときに直す場所を 1 か所に保つため（#855）。
@@ -365,7 +365,7 @@ impl DialogHandler for DialogState {
         } else if id == const_id::ID_CANCEL {
             DialogHelper::restore_parent_and_close(window);
         } else {
-            // 登録フォルダパネルのボタン等、パネル固有のコマンドを委譲する。
+            // 登録フォルダーパネルのボタン等、パネル固有のコマンドを委譲する。
             for p in &self.panels {
                 if p.on_command(window, id) {
                     break;

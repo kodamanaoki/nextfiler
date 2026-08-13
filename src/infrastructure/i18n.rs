@@ -341,6 +341,119 @@ mod tests {
         }
     }
 
+    /// ロケール配下の全 ftl から `ID → 画面に出るリテラル文字列` を集める。
+    ///
+    /// 上のキー・変数の検証はメッセージの**中身**を見ないので、値だけを見る検査はここから引く。
+    /// プレースホルダー（`{$name}`）自体は文字列を持たないので飛ばし、select の各バリアントは
+    /// どれも表示され得るので改行で区切って 1 本に連結する（連結部が語の途中に見えないように）。
+    fn message_texts(locale: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (file_locale, path) in embedded_catalogs() {
+            if file_locale != locale {
+                continue;
+            }
+            let source = read_source(&path);
+            let resource = parse_source(&path, &source);
+            for entry in &resource.body {
+                let (id, value, attributes) = match entry {
+                    ast::Entry::Message(message) => (
+                        message.id.name.to_string(),
+                        message.value.as_ref(),
+                        &message.attributes,
+                    ),
+                    ast::Entry::Term(term) => (
+                        format!("-{}", term.id.name),
+                        Some(&term.value),
+                        &term.attributes,
+                    ),
+                    _ => continue,
+                };
+                if let Some(pattern) = value {
+                    out.insert(id.clone(), text_in(pattern));
+                }
+                for attribute in attributes {
+                    out.insert(
+                        format!("{id}.{}", attribute.id.name),
+                        text_in(&attribute.value),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn text_in(pattern: &ast::Pattern<&str>) -> String {
+        let mut text = String::new();
+        collect_text(pattern, &mut text);
+        text
+    }
+
+    fn collect_text(pattern: &ast::Pattern<&str>, text: &mut String) {
+        for element in &pattern.elements {
+            match element {
+                ast::PatternElement::TextElement { value } => text.push_str(value),
+                ast::PatternElement::Placeable { expression } => match expression {
+                    ast::Expression::Select { variants, .. } => {
+                        for variant in variants {
+                            text.push('\n');
+                            collect_text(&variant.value, text);
+                        }
+                    }
+                    ast::Expression::Inline(_) => {}
+                },
+            }
+        }
+    }
+
+    /// 日本語カタログで表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
+    ///
+    /// #1595 では「登録フォルダー」12 か所のうち `dialog-settings-category-bookmarks` と
+    /// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
+    /// ツリーのカテゴリ名とダイアログタイトルが食い違っていた。キーの整合を見るテストは値を
+    /// 読まないので、この種のずれは新しいキーを足すたびに黙って入る。
+    ///
+    /// ここに並べるのは**個別に決めた用語**であって、長音符の一般則ではない
+    /// （「フォルダ比較」「フォルダツリー」は長音符なしのまま。表記を決める #1598 で行を足す）。
+    const JA_TERMS: &[(&str, &str)] = &[("登録フォルダー", "登録フォルダ")];
+
+    /// ja カタログの表示文字列が [`JA_TERMS`] の表記で統一されていること。
+    #[test]
+    fn ja_catalog_uses_consistent_terminology() {
+        let texts = message_texts("ja");
+        assert!(
+            !texts.is_empty(),
+            "ja カタログから 1 件もメッセージを読めなかった"
+        );
+
+        let mut violations = Vec::new();
+        for (canonical, prefix) in JA_TERMS {
+            // 表を書き間違える（接頭辞になっていない・両者が同じ）と検査が素通りする。
+            assert!(
+                canonical.starts_with(prefix) && canonical != prefix,
+                "JA_TERMS の `{prefix}` は `{canonical}` の真の接頭辞でなければならない"
+            );
+            let mut occurrences = 0usize;
+            for (key, text) in &texts {
+                for (at, _) in text.match_indices(prefix) {
+                    occurrences += 1;
+                    if !text[at..].starts_with(canonical) {
+                        violations.push(format!("  {key} = {text}"));
+                    }
+                }
+            }
+            // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。
+            assert!(
+                occurrences > 0,
+                "`{prefix}` が ja カタログに 1 件も無い。用語を変えたなら JA_TERMS も追随させる"
+            );
+        }
+        assert!(
+            violations.is_empty(),
+            "ja カタログの用語がゆれている。JA_TERMS の表記へ揃える:\n{}",
+            violations.join("\n")
+        );
+    }
+
     #[test]
     fn catalogs_parse_without_syntax_errors() {
         let files = embedded_catalogs();
