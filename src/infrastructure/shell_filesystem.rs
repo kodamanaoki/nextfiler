@@ -7,20 +7,26 @@ use crate::domain::{
     },
     virtual_path::{SearchQuery, is_recycle_bin_root_parsing_name},
 };
+use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_FileAttributes, PKEY_Size};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
 };
+use windows::Win32::System::Com::StructuredStorage::PropVariantToFileTime;
 use windows::Win32::System::SystemServices::{
     SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_SYSTEM,
 };
+use windows::Win32::System::Variant::PSTF_UTC;
+use windows::Win32::UI::Shell::PropertiesSystem::{GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORUI,
 };
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 
 /// `IShellItem::GetAttributes` へ渡すマスク。**この FS が実際に消費するビットだけ**を要求する。
 ///
@@ -47,7 +53,8 @@ const SFGAO_QUERY_MASK: u32 =
 ///   対する `SFGAO_READONLY` は「その中に新規項目を作れない」という名前空間上の能力であり、
 ///   Microsoft のドキュメントも両者を混同しないよう明記している。写すと実体が読み取り専用で
 ///   ない項目まで属性欄（`PreviewController::attributes_text`）に「読み取り専用」と出る。
-///   シェル項目の実ファイル属性が要るようになったら `PKEY_FileAttributes` から取る。
+///   実ファイル属性は [`ShellItemProperties::real_attributes`]（`PKEY_FileAttributes`）から取り、
+///   [`merge_attributes`] で合流させる（#1571）。
 fn sfgao_to_file_attributes(sfgao: u32) -> u32 {
     const PAIRS: [(
         SFGAO_FLAGS,
@@ -67,6 +74,107 @@ fn sfgao_to_file_attributes(sfgao: u32) -> u32 {
             attrs
         }
     })
+}
+
+/// `GetFileAttributesW` の失敗値。`PKEY_FileAttributes` にもこの値がそのまま出てくる（実測:
+/// メディアの入っていない DVD ドライブと、到達できない NAS ドライブ）。全ビットが立っているので
+/// [`FileItem::attributes`](crate::domain::file_system::FileItem::attributes) へ入れると隠し扱い・
+/// reparse 扱い・ディレクトリ扱いが同時に成立する——#1564 と同じ形の事故になる。
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+
+/// **実属性ではなく名前空間側（SFGAO）の答えを正とする属性ビット**（#1571）。
+///
+/// `PKEY_FileAttributes` が返すのは実体の属性そのもので、シェルが一覧でその項目をどう扱うかとは
+/// 別物。ボリュームのルートが決定的な反例で、`C:` の実属性は **`0x16`（HIDDEN|SYSTEM|DIRECTORY）**
+/// （実測）。これを写すと隠しファイル非表示（#835）のときに PC からドライブが丸ごと消える。
+/// Explorer も PC のドライブを隠さない。
+///
+/// `DIRECTORY` を含めるのも同じ理由で、「開けるかどうか」は `SFGAO_FOLDER` が決める（コントロール
+/// パネルのように実体を持たない項目もフォルダーとして開ける）。
+///
+/// ここへ入れたビットは PKEY から取らないので、**SFGAO 側が必ず供給できなければならない**。
+/// その等式は `namespace_owned_bits_are_all_supplied_by_sfgao` で縛る。
+const NAMESPACE_OWNED_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+
+/// シェル項目から読み出した値プロパティ（#1571）。取得できなければ既定値のまま
+/// （サイズ 0 / 日時なし / 実属性なし）で、これは #1564 時点の挙動と同じ。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ShellItemProperties {
+    size: u64,
+    last_modified: Option<SystemTime>,
+    /// `PKEY_FileAttributes` の生値（[`INVALID_FILE_ATTRIBUTES`] を含む）。**ここで濾さない**——
+    /// 何を `attributes` へ載せるかの判断は [`merge_attributes`] 1 か所に集める。手前で濾すと、
+    /// 判断が COM を触る関数の中に隠れて純粋関数のテストから届かなくなる。
+    real_attributes: Option<u32>,
+}
+
+/// SFGAO 由来の属性と実属性を合流させる（#1571）。**`FileItem::attributes` に何が載るかを
+/// 決めるのはこの関数だけ**。
+///
+/// 実属性側から取るのは [`NAMESPACE_OWNED_ATTRIBUTES`] 以外のビット——`READONLY`・`ARCHIVE`・
+/// `REPARSE_POINT` など、シェルの `SFGAO_*` では表せないものがここで初めて入る。
+/// [`INVALID_FILE_ATTRIBUTES`] は値が無かったものとして扱う。
+fn merge_attributes(sfgao: u32, real_attributes: Option<u32>) -> u32 {
+    let from_namespace = sfgao_to_file_attributes(sfgao);
+    match real_attributes {
+        Some(real) if real != INVALID_FILE_ATTRIBUTES => {
+            from_namespace | (real & !NAMESPACE_OWNED_ATTRIBUTES)
+        }
+        _ => from_namespace,
+    }
+}
+
+/// シェル項目の値プロパティ（サイズ・更新日時・実ファイル属性）を 1 回のプロパティストアで読む
+/// （#1571）。
+///
+/// # なぜ [`GPS_FASTPROPERTIESONLY`] でなければならないか
+///
+/// `GPS_DEFAULT` は値を持たない項目に対して**実体へ問い合わせに行く**。開発機の PC（3 件）で
+/// 実測すると、到達できない NAS ドライブ 1 件だけで **513ms** ブロックした（`GPS_FASTPROPERTIESONLY`
+/// では同じ 3 件が 0ms）。列挙はワーカースレッドで走るが、[`FileSystem::get_item`] は UI スレッド
+/// からも呼ばれるため、遅いハンドラを踏む経路をここに作ってはならない（#881 系）。
+///
+/// # なぜプロパティストアを 1 回だけ開くのか
+///
+/// `IShellItem2::GetUInt64` / `GetFileTime` / `GetUInt32` はプロパティごとに内部でストアを開く。
+/// ごみ箱 547 件の実測で、ストアを 1 回開いて 3 回 `GetValue` する形が 44ms、個別 getter が 64ms。
+/// 加えて個別 getter はフラグを選べないので、上記の遅延を避けられない。
+///
+/// # Safety
+/// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
+unsafe fn read_item_properties(item: &IShellItem) -> ShellItemProperties {
+    // SAFETY: 呼び出し側の契約により `item` は有効な COM オブジェクトで COM は初期化済み。
+    //         `cast` / `GetPropertyStore` は失敗を `Result` で返すため、値を持たない名前空間
+    //         （コントロールパネル等）でも既定値へ落ちるだけ。`PROPVARIANT` は RAII で解放される。
+    unsafe {
+        let Ok(item2) = item.cast::<IShellItem2>() else {
+            return ShellItemProperties::default();
+        };
+        let Ok(store) = item2.GetPropertyStore::<IPropertyStore>(GPS_FASTPROPERTIESONLY) else {
+            return ShellItemProperties::default();
+        };
+
+        let value = |key: &windows::Win32::Foundation::PROPERTYKEY| {
+            store.GetValue(key).ok().filter(|v| !v.is_empty())
+        };
+
+        let size = value(&PKEY_Size)
+            .and_then(|v| u64::try_from(&v).ok())
+            .unwrap_or(0);
+
+        let last_modified = value(&PKEY_DateModified)
+            .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
+            .and_then(filetime_to_system_time);
+
+        let real_attributes = value(&PKEY_FileAttributes).and_then(|v| u32::try_from(&v).ok());
+
+        ShellItemProperties {
+            size,
+            last_modified,
+            real_attributes,
+        }
+    }
 }
 
 pub struct ShellFileSystem;
@@ -194,15 +302,19 @@ impl FileSystem for ShellFileSystem {
                         FileType::ShellNamespace
                     };
 
+                    // サイズ・更新日時・実ファイル属性（#1571）。値を持たない名前空間では
+                    // 既定値（0 / None / 実属性なし）に落ちる。
+                    let props = read_item_properties(child);
+
                     items.push(FileItem::new(
                         name,
                         PathBuf::from(parsing_name),
                         file_type,
-                        0,
-                        None,
+                        props.size,
+                        props.last_modified,
                         // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
                         // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
-                        sfgao_to_file_attributes(sfgao.0),
+                        merge_attributes(sfgao.0, props.real_attributes),
                     ));
                 }
             }
@@ -263,14 +375,16 @@ impl FileSystem for ShellFileSystem {
                 FileType::ShellNamespace
             };
 
+            let props = read_item_properties(&item);
+
             Ok(FileItem::new(
                 name,
                 path.to_path_buf(),
                 file_type,
-                0,
-                None,
-                // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564）。
-                sfgao_to_file_attributes(sfgao.0),
+                props.size,
+                props.last_modified,
+                // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564 / #1571）。
+                merge_attributes(sfgao.0, props.real_attributes),
             ))
         }
     }
@@ -381,16 +495,18 @@ impl SearchableFileSystem for ShellFileSystem {
     /// 引き受けない条件と、その理由:
     ///
     /// - `content:` — シェル項目に読み取り経路（`open_read`）が無い。
-    /// - `after:`（`modified_since`）— シェルの列挙は更新日時を返さない（`last_modified` は
-    ///   常に `None`, #1564 の残件）。[`SearchMatcher`](crate::domain::virtual_path::SearchMatcher)
-    ///   は「更新日時が取れない項目は条件を満たすと確認できない」として除外するので、
-    ///   引き受けると**黙って 0 件**になる。条件を落とさず、使えないことを伝える側に倒す。
     /// - `empty:folders` — 「実質空」は配下の再帰的な構成を見ないと決まらない。
+    ///
+    /// `after:`（`modified_since`）は **#1571 で引き受けるようになった**。#1564 の時点では
+    /// `last_modified` が常に `None` で、[`SearchMatcher`](crate::domain::virtual_path::SearchMatcher)
+    /// が「更新日時が取れない項目は条件を満たすと確認できない」として全件落とすため、
+    /// 引き受けると**黙って 0 件**になっていた。いまは `PKEY_DateModified` から値が入る
+    /// （[`read_item_properties`]）ので、拒否していた根拠そのものが無くなった。
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
         if !is_recycle_bin_root_parsing_name(&base.to_string_lossy()) {
             return false;
         }
-        query.content.is_empty() && query.modified_since.is_none() && !query.empty_folders
+        query.content.is_empty() && !query.empty_folders
     }
 
     /// ごみ箱を 1 段だけ列挙して sink へ流す。
@@ -521,6 +637,81 @@ mod live_shell_tests {
             name.starts_with("not_a_folder") && !name.contains('\\'),
             "表示名が載る（得られたのは {name:?}）"
         );
+    }
+
+    /// サイズ・更新日時・実ファイル属性が実 API で載ることを確かめる（#1571）。
+    ///
+    /// 基点を**ごみ箱にしない**のは、ごみ箱が空なら 1 件も検証しないまま緑になるから
+    /// （CI は `windows-latest` なので常に空）。一時フォルダーなら中身を自分で決められる。
+    /// ごみ箱そのものの値は実機検証で確かめる。
+    #[test]
+    fn listing_carries_size_modified_and_real_attributes() {
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("sized.bin");
+        std::fs::write(&file, vec![0_u8; 4096]).expect("write");
+        // 読み取り専用は `SFGAO_READONLY` からは決して写さないと決めた属性（#1565）。ここに
+        // 立つなら、値は実属性（`PKEY_FileAttributes`）から来たことになる。
+        let mut perms = std::fs::metadata(&file).expect("metadata").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).expect("set readonly");
+
+        let items = collect_directory(&ShellFileSystem::new(), dir.path())
+            .expect("通常のフォルダーはシェル経由でも列挙できる");
+        // 表示名は Explorer の「登録されている拡張子は表示しない」設定に従うため、拡張子まで
+        // 固定してはならない（`plain_file_is_reported_as_not_enumerable` と同じ理由）。
+        let item = items
+            .iter()
+            .find(|i| i.name.starts_with("sized"))
+            .unwrap_or_else(|| panic!("置いたファイルが返らない: {items:?}"));
+
+        assert_eq!(item.size, 4096, "サイズが入る");
+        let modified = item.last_modified.expect("更新日時が入る");
+        let age = SystemTime::now()
+            .duration_since(modified)
+            .expect("更新日時は現在より過去");
+        assert!(age.as_secs() < 600, "たった今書いたファイルの日時になる");
+
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        assert_eq!(
+            item.attributes & FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_READONLY,
+            "実属性（読み取り専用）が入る"
+        );
+        assert!(!item.is_hidden(), "隠しではない");
+        assert_ne!(item.attributes, INVALID_FILE_ATTRIBUTES);
+
+        // `get_item` も同じ経路を通る（列挙側だけ直すと片肺になる）。
+        let single = ShellFileSystem::new().get_item(&file).expect("get_item");
+        assert_eq!(single.size, item.size);
+        assert_eq!(single.last_modified, item.last_modified);
+        assert_eq!(single.attributes, item.attributes);
+
+        // TempDir の後始末が読み取り専用で失敗しないよう戻す。
+        let mut perms = std::fs::metadata(&file).expect("metadata").permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&file, perms).expect("clear readonly");
+    }
+
+    /// **PC のドライブは実属性を載せてはいけない**（#1571）。`C:` の実属性は
+    /// `0x16`（HIDDEN|SYSTEM|DIRECTORY）で、メディアの無い DVD ドライブと到達できない NAS は
+    /// `0xFFFFFFFF` を返す（どちらも実測 2026-08-13）。素通しすると隠しファイル非表示のときに
+    /// PC からドライブが消える。
+    #[test]
+    fn drives_never_carry_hidden_or_the_failure_value() {
+        let _com = ComScope::new();
+        let items = collect_directory(&ShellFileSystem::new(), Path::new(THIS_PC))
+            .expect("PC は列挙できる");
+        assert!(!items.is_empty(), "PC の子（ドライブ）が 1 件も返らない");
+        for item in &items {
+            assert!(!item.is_hidden(), "{:?} が隠し扱いになっている", item.name);
+            assert_ne!(
+                item.attributes, INVALID_FILE_ATTRIBUTES,
+                "{:?} に GetFileAttributesW の失敗値が載っている",
+                item.name
+            );
+        }
     }
 
     #[test]
@@ -742,17 +933,11 @@ mod tests {
         assert!(!fs.supports_search(&PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21"), &q));
     }
 
-    /// 平坦な列挙では答えが出せない条件は引き受けない。**とくに `after:`**——シェルの列挙は
-    /// 更新日時を返さないため（`last_modified` が常に `None`, #1564 の残件）、引き受けると
-    /// `SearchMatcher` が全件を落として**エラーもなく 0 件**になる。
+    /// 平坦な列挙では答えが出せない条件は引き受けない。
     #[test]
     fn conditions_that_need_more_than_a_flat_listing_are_declined() {
         let fs = ShellFileSystem::new();
-        for text in [
-            "report content:needle",
-            "report after:2026-01-01",
-            "report empty:folders",
-        ] {
+        for text in ["report content:needle", "report empty:folders"] {
             assert!(
                 !fs.supports_search(&bin_path(), &SearchQuery::parse_omnibar_text(text)),
                 "`{text}` は平坦な列挙では答えを出せない"
@@ -763,25 +948,162 @@ mod tests {
             &bin_path(),
             &SearchQuery::parse_omnibar_text("report type:image")
         ));
+        // `after:` は #1571 で列挙が更新日時を載せるようになったので通す。拒否していたのは
+        // 「更新日時が無い項目は `SearchMatcher` が落とす＝黙って 0 件」だったため。
+        assert!(fs.supports_search(
+            &bin_path(),
+            &SearchQuery::parse_omnibar_text("report after:2020-01-01")
+        ));
     }
 
-    /// シェルの列挙が更新日時を返さないという前提そのものを固定する。ここが将来
-    /// `PKEY_DateDeleted` 等で埋まったら `after:` を引き受けられるようになるので、
-    /// **この等式が落ちたときが `supports_search` を見直す合図**になる。
+    /// `after:` を引き受けてよい根拠——更新日時を載せた項目は条件で残る（#1571）。
+    ///
+    /// 逆に日時の無い項目は `SearchMatcher` が落とす。**この非対称が `supports_search` の
+    /// 判断そのもの**なので、両方向を 1 つのテストで固定する。
     #[test]
-    fn shell_listings_carry_no_timestamp() {
+    fn the_matcher_keeps_items_that_carry_a_timestamp() {
+        let with_time = |t: Option<SystemTime>| {
+            FileItem::new(
+                "report.txt".into(),
+                PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R0AK2OO.txt"),
+                FileType::File,
+                0,
+                t,
+                0,
+            )
+        };
+        let query = SearchQuery::parse_omnibar_text("report after:2020-01-01");
+        // 2020-01-01 より後（2024-01-01 相当）の更新日時なら残る。
+        let after_2020 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200);
+        assert!(
+            query.matcher().matches(&with_time(Some(after_2020))),
+            "更新日時が入っていれば `after:` で残る"
+        );
+        assert!(
+            !query.matcher().matches(&with_time(None)),
+            "更新日時の無い項目は `after:` を満たすと確認できないため除外される"
+        );
+    }
+
+    // ─── サイズ・更新日時・実ファイル属性（#1571）────────────────────────────
+
+    /// `PKEY_FileAttributes` の失敗値をそのまま載せない。全ビットが立っているので、載せると
+    /// その項目は隠し・reparse・ディレクトリを同時に名乗る（#1564 と同じ形の事故）。
+    ///
+    /// この値は空想ではない——メディアの入っていない DVD ドライブと、到達できない NAS ドライブが
+    /// 実際に `0xFFFFFFFF` を返した（実測 2026-08-13, `GPS_DEFAULT`）。
+    #[test]
+    fn the_failure_value_of_get_file_attributes_is_not_carried() {
+        let merged = merge_attributes(measured::DRIVE_C, Some(INVALID_FILE_ATTRIBUTES));
+        assert_eq!(
+            merged,
+            sfgao_to_file_attributes(measured::DRIVE_C),
+            "0xFFFFFFFF は無かったものとして扱う"
+        );
         let item = FileItem::new(
-            "report.txt".into(),
-            PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R0AK2OO.txt"),
-            FileType::File,
+            "x".into(),
+            PathBuf::from("x"),
+            FileType::Directory,
             0,
             None,
-            0,
+            merged,
         );
-        let query = SearchQuery::parse_omnibar_text("report after:2020-01-01");
+        assert!(!item.is_hidden(), "隠し扱いにならない");
+        assert!(!item.is_reparse_point(), "reparse 扱いにならない");
+    }
+
+    /// **ボリュームのルートの実属性は隠し・システム**（`C:` は実測 `0x16`）。実属性をそのまま
+    /// 載せると、隠しファイル非表示（#835）のときに PC からドライブが消える。隠し・システム・
+    /// ディレクトリは名前空間側（SFGAO）の答えを正とする。
+    #[test]
+    fn a_drive_root_does_not_become_hidden_from_its_real_attributes() {
+        const REAL_ATTRIBUTES_OF_C: u32 = 0x16;
+        const {
+            assert!(
+                REAL_ATTRIBUTES_OF_C & FILE_ATTRIBUTE_HIDDEN.0 != 0
+                    && REAL_ATTRIBUTES_OF_C & FILE_ATTRIBUTE_SYSTEM.0 != 0,
+                "実測値そのものが隠し＋システムを含む（この前提が崩れたらテストの意味が無い）"
+            );
+        }
+        let item = FileItem::new(
+            "ローカル ディスク (C:)".into(),
+            PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\C:"),
+            FileType::Directory,
+            0,
+            None,
+            merge_attributes(measured::DRIVE_C, Some(REAL_ATTRIBUTES_OF_C)),
+        );
+        assert!(!item.is_hidden(), "ドライブは隠しにならない");
+    }
+
+    /// SFGAO では表せない属性は実属性側から入る。ここが #1565 のレビューで「実際の filesystem
+    /// attribute が必要な項目はここから取る」と合意した経路そのもの。
+    #[test]
+    fn attributes_the_shell_cannot_express_come_from_the_real_attributes() {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+        // ごみ箱内のフォルダーの実測値（`GetFileAttributesW` と 547/547 一致した側の値）。
+        let merged = merge_attributes(
+            measured::RECYCLED_FOLDER,
+            Some(FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT),
+        );
         assert!(
-            !query.matcher().matches(&item),
-            "更新日時の無い項目は `after:` を満たすと確認できないため除外される"
+            merged & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "reparse point は実属性から入る"
+        );
+        assert!(
+            merged & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            "ディレクトリは SFGAO_FOLDER 側から入る"
+        );
+
+        let merged = merge_attributes(
+            measured::RECYCLED_FILE,
+            Some(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE),
+        );
+        assert_eq!(
+            merged & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE),
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE,
+            "読み取り専用・アーカイブは実属性から入る"
+        );
+        // SFGAO_READONLY は依然として写さない（#1565）。実属性が無ければ立たない。
+        assert_eq!(
+            merge_attributes(measured::RECYCLED_FILE | 0x4_0000, None) & FILE_ATTRIBUTE_READONLY,
+            0,
+            "SFGAO_READONLY は読み取り専用属性ではない"
+        );
+    }
+
+    /// 実属性が取れない項目（コントロールパネル等、実測で 3 プロパティとも値なし）は
+    /// #1564 時点の挙動と同じになる。
+    #[test]
+    fn items_without_real_attributes_keep_the_namespace_only_result() {
+        for sfgao in [
+            measured::RECYCLED_FOLDER,
+            measured::RECYCLED_FILE,
+            measured::RECYCLE_BIN_ROOT,
+            measured::DRIVE_C,
+        ] {
+            assert_eq!(
+                merge_attributes(sfgao, None),
+                sfgao_to_file_attributes(sfgao)
+            );
+        }
+    }
+
+    /// [`NAMESPACE_OWNED_ATTRIBUTES`] に入れたビットは実属性側から取らないので、**SFGAO 側が
+    /// 供給できなければどこからも立たない**。片方だけ増やすと黙って穴が開くため等式で縛る。
+    #[test]
+    fn namespace_owned_bits_are_all_supplied_by_sfgao() {
+        let suppliable: u32 = (0..32)
+            .map(|b| 1_u32 << b)
+            .fold(0, |acc, bit| acc | sfgao_to_file_attributes(bit));
+        assert_eq!(
+            NAMESPACE_OWNED_ATTRIBUTES & !suppliable,
+            0,
+            "SFGAO から供給されないビット(0x{:08X}) を実属性側から除外している",
+            NAMESPACE_OWNED_ATTRIBUTES & !suppliable
         );
     }
 }
