@@ -245,27 +245,52 @@ impl LinkTally {
     }
 }
 
-/// `[表示テキスト](URL)` の URL 側を落とす。
+/// `open` で始まる並びを、対応する `close` まで読み飛ばして残りを返す。閉じなければ `None`。
+///
+/// 入れ子を数えるのが要点。CommonMark はリンク先の括弧の対応を許すので、最初の `)` で
+/// 切ると `[設定](configuration(v2).md)` の `.md)` が本文側に残る。
+///
+/// 区切りは ASCII なので、バイトで走っても UTF-8 の途中を指すことはない。
+fn skip_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
+    let mut depth = 0usize;
+    for (i, b) in text.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&text[i + 1..]);
+            }
+        }
+    }
+    None
+}
+
+/// 見出しのリンクを、表示テキストだけに均す。
 ///
 /// GitHub は**描画後の表示テキスト**からアンカーを作るので、リンク先の文字は入らない。
-/// `` ` `` や `*` と違って URL は英数字を含むため、[`heading_slug`] の文字フィルタでは
+/// `` ` `` や `*` と違ってリンク先は英数字を含むため、[`heading_slug`] の文字フィルタでは
 /// 消えない——`## [設定](configuration.md)` が `設定configurationmd` になってしまい、
 /// 正しい `#設定` を赤にする一方で、GitHub では着地しない `#設定configurationmd` を
-/// 通してしまう。
+/// 通してしまう。参照形の `[設定][ref]` も同じで、ラベルの `ref` が残る。
 ///
-/// 落とすのは `](…)` の中身だけ。`[表示テキスト]` の角括弧そのものや `` ` `` `*` は
-/// 文字フィルタ側で消えるので触らない（`_` を巻き込む前処理は一切置かない）。
+/// 落とすのは `]` の直後に続くリンク先——`(…)` と `[…]`——だけ。`[表示テキスト]` の角括弧
+/// そのものや `` ` `` `*` は文字フィルタ側で消えるので触らない（`_` を巻き込む前処理は一切
+/// 置かない）。定義の無いラベルを GitHub はリンクにせず本文のまま出すが、それは文書側の
+/// 不具合なのでここでは区別しない。
 fn strip_link_destinations(heading: &str) -> String {
     let mut out = String::new();
     let mut rest = heading;
-    while let Some(at) = rest.find("](") {
+    while let Some(at) = rest.find(']') {
         // `]` までは表示テキスト側なので残す。
-        let (text, destination) = rest.split_at(at + 1);
-        let Some(end) = destination.find(')') else {
-            break;
-        };
+        let (text, tail) = rest.split_at(at + 1);
         out.push_str(text);
-        rest = &destination[end + 1..];
+        // 直後が `(` か `[` ならリンク先。それ以外は本文に出てきただけの角括弧。
+        rest = match tail.as_bytes().first() {
+            Some(b'(') => skip_balanced(tail, b'(', b')').unwrap_or(tail),
+            Some(b'[') => skip_balanced(tail, b'[', b']').unwrap_or(tail),
+            _ => tail,
+        };
     }
     out.push_str(rest);
     out
@@ -529,18 +554,24 @@ fn heading_slug_follows_github_rules() {
     );
     // 長音符 U+30FC は Lm（文字）なので残る。#1598 で揃えた表記がアンカーにも出る。
     assert_eq!(heading_slug("フォルダー比較"), "フォルダー比較");
-    // リンクは表示テキストだけが残る。URL は英数字なので、文字フィルタでは消えない。
+    // リンクは表示テキストだけが残る。リンク先は英数字なので、文字フィルタでは消えない。
     assert_eq!(heading_slug("[設定](configuration.md)"), "設定");
     assert_eq!(
         heading_slug("3. [仮想パス](../architecture/virtual_path.md#形) の扱い"),
         "3-仮想パス-の扱い"
     );
-    // `](` を伴わない角括弧は表示テキストの一部。閉じない `](` も本文として残す。
+    // リンク先の括弧は対応を数える。最初の `)` で切ると `.md)` が本文側に残る。
+    assert_eq!(heading_slug("[設定](configuration(v2).md)"), "設定");
+    // 参照形もラベルは表示に出ない。
+    assert_eq!(heading_slug("[設定][config-ref]"), "設定");
+    assert_eq!(heading_slug("[設定][]"), "設定");
+    // リンク先が続かない角括弧は表示テキストの一部。閉じないリンク先も本文として残す。
     assert_eq!(
         heading_slug("ユニットテスト (`src/` 内 `#[cfg(test)]`)"),
         "ユニットテスト-src-内-cfgtest"
     );
     assert_eq!(heading_slug("壊れた](リンク"), "壊れたリンク");
+    assert_eq!(heading_slug("壊れた][リンク"), "壊れたリンク");
     // 前後の空白は落ち、間の空白はその数だけ `-` になる。
     assert_eq!(heading_slug("  a  b  "), "a--b");
 }
