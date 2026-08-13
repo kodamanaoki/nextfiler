@@ -64,6 +64,32 @@ pub struct TimestampChangeItem {
     pub new: FileTimestamps,
 }
 
+impl TimestampChangeItem {
+    /// **変更した種別すべてに旧値があるか**（#1621）。無ければこの項目は元へ戻せない。
+    ///
+    /// Undo は `old` を絶対値で書き戻すので、`new` が `Some` の種別に `old` が無いと、その種別は
+    /// 「据え置き」になる。3 種とも欠ければ `update_timestamps(None, None, None)` ＝**成功扱いの
+    /// no-op**（ローカルは `SetFileTime` に NULL を 3 つ、Google Drive は `if let Some(mtime)` に
+    /// 入らず `Ok(())`）。エラーも失敗も出ないまま履歴だけが 1 段進み、利用者からは「取り消した」
+    /// ように見えて値は戻らない。
+    ///
+    /// 旧値が欠ける経路は実在する。`read_timestamps` を実装しているのはローカル FS だけなので、
+    /// `TimestampSupport::ModifiedOnly` の Google Drive では `capture_old_timestamps` の
+    /// フォールバック `item.last_modified` が唯一の供給元で、`modifiedTime` を返さない項目
+    /// （`DriveFile` の同フィールドは `serde(default)` の `Option`）では `None` のまま記録される。
+    /// ローカルでも `read_timestamps` は「取得できない種別のみ `None`」を返す契約なので、
+    /// 作成/アクセス日時で同じ形になりうる。
+    pub fn old_covers_changes(&self) -> bool {
+        [
+            (self.new.created, self.old.created),
+            (self.new.modified, self.old.modified),
+            (self.new.accessed, self.old.accessed),
+        ]
+        .iter()
+        .all(|(new, old)| new.is_none() || old.is_some())
+    }
+}
+
 /// すべてのファイル操作を記録する統一履歴レコード。
 ///
 /// `undo_action`/`redo_action` 相当の逆操作・再適用は [`UndoController`] が種別ごとに
@@ -174,9 +200,25 @@ impl OperationRecord {
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
             // 属性/タイムスタンプ一括変更（#939）は旧値を絶対値で書き戻すだけで削除を伴わない
-            // （ごみ箱能力は不要）。対象が 1 件でもあれば可逆。
+            // （ごみ箱能力は不要）。
+            //
+            // 属性は**旧値が必ず実測値**なので、対象が 1 件でもあれば可逆（#1621）。ダイアログへ
+            // 到達できるのは `supports_attribute_change()` が真＝ローカル FS（とローカル基底の
+            // 検索 FS）だけで、`old_attributes` の供給元は `FindFirstFileW` の `dwFileAttributes`。
+            // 全属性を落としても `FILE_ATTRIBUTE_NORMAL`（0x80）が立ち 0 にはならない
+            // （`local_filesystem::tests::enumerated_attributes_are_never_zero` で固定）。仮に 0 でも
+            // `SetFileAttributes(0)` は「全属性クリア」という実変更で、タイムスタンプ側のような
+            // 黙った no-op にはならない。ビット集合に「空」を表す値が無いのは、逆に言えば
+            // 欠測を書き戻す形が作れないということ。
             OperationRecord::SetAttributes { items, .. } => !items.is_empty(),
-            OperationRecord::UpdateTimestamps { items, .. } => !items.is_empty(),
+            // タイムスタンプは旧値が欠けうる（[`TimestampChangeItem::old_covers_changes`]）ので、
+            // **全項目**が変更した種別の旧値を持つときだけ可逆とする（#1621）。1 件でも欠けたら
+            // 操作ごと Undo 不可＝`Z` は「取り消せません」と返す。欠けた項目だけ落として部分的に
+            // 戻すと、黙って一部を残す点で no-op と同じ不誠実になる（#541 の「統一履歴に全記録・
+            // 可逆なものだけ Undo」に倣い、記録は残したまま可逆性だけ落とす）。
+            OperationRecord::UpdateTimestamps { items, .. } => {
+                !items.is_empty() && items.iter().all(TimestampChangeItem::old_covers_changes)
+            }
             OperationRecord::Opaque { .. } => false,
         }
     }
@@ -2478,37 +2520,174 @@ mod tests {
         }
     }
 
+    /// 属性は対象が空でなければ可逆。タイムスタンプ側（#1621）と**揃えない**のは意図的。
+    ///
+    /// 旧属性は必ず実測値（列挙の `dwFileAttributes`）で、`FILE_ATTRIBUTE_NORMAL`（0x80）が
+    /// 立つため 0 にはならない（`local_filesystem::tests::enumerated_attributes_are_never_zero`）。
+    /// そのうえ 0 を書き戻す Undo も「全属性クリア」という実変更で、日時側のような黙った no-op に
+    /// ならない。だから「旧値が空か」を見る判定を足す余地が無い。
     #[test]
     fn set_attributes_undoable_only_when_nonempty() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        // 0x20 = FILE_ATTRIBUTE_ARCHIVE, 0x21 = + READONLY
         let nonempty = OperationRecord::SetAttributes {
             fs: fs.clone(),
-            items: vec![attr_item("C:\\a.txt", 0, 1)],
+            items: vec![attr_item("C:\\a.txt", 0x20, 0x21)],
         };
         assert!(nonempty.is_undoable());
+
+        assert!(
+            OperationRecord::SetAttributes {
+                fs: fs.clone(),
+                items: vec![attr_item("C:\\a.txt", 0, 0x21)],
+            }
+            .is_undoable(),
+            "旧属性 0 も「全属性を落とす」実変更なので可逆のまま（日時側と揃えない）"
+        );
 
         let empty = OperationRecord::SetAttributes { fs, items: vec![] };
         assert!(!empty.is_undoable());
     }
 
+    fn ts(secs: u64) -> Option<std::time::SystemTime> {
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    }
+
+    fn ts_item(path: &str, old: FileTimestamps, new: FileTimestamps) -> TimestampChangeItem {
+        TimestampChangeItem {
+            path: PathBuf::from(path),
+            old,
+            new,
+        }
+    }
+
+    fn ts_record(items: Vec<TimestampChangeItem>) -> OperationRecord {
+        OperationRecord::UpdateTimestamps {
+            fs: Arc::new(MockFileSystem::new(vec![])),
+            items,
+        }
+    }
+
+    /// #1621: 可逆条件は「対象が空でない」だけでは足りず、**変更した種別の旧値がある**こと。
+    ///
+    /// 旧値の無い項目を可逆と見なすと、Undo は `update_timestamps(None, None, None)` ＝成功扱いの
+    /// no-op になり、失敗もエラーも出ないまま履歴だけが 1 段進む（利用者には「取り消した」と見える）。
+    /// 変更しなかった種別の旧値は要らない（ジョブが据え置くだけで戻すものが無い）。
     #[test]
-    fn update_timestamps_undoable_only_when_nonempty() {
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let nonempty = OperationRecord::UpdateTimestamps {
-            fs: fs.clone(),
-            items: vec![TimestampChangeItem {
-                path: PathBuf::from("C:\\a.txt"),
-                old: FileTimestamps::default(),
-                new: FileTimestamps {
-                    modified: Some(std::time::UNIX_EPOCH),
+    fn update_timestamps_undoable_only_when_changed_kinds_have_old_values() {
+        let changed_modified = FileTimestamps {
+            modified: ts(200),
+            ..Default::default()
+        };
+
+        assert!(
+            ts_record(vec![ts_item(
+                "C:\\a.txt",
+                FileTimestamps {
+                    modified: ts(100),
                     ..Default::default()
                 },
-            }],
-        };
-        assert!(nonempty.is_undoable());
+                changed_modified,
+            )])
+            .is_undoable(),
+            "変更した種別の旧値があれば可逆（未変更の created/accessed が None でも構わない）"
+        );
 
-        let empty = OperationRecord::UpdateTimestamps { fs, items: vec![] };
-        assert!(!empty.is_undoable());
+        assert!(
+            !ts_record(vec![ts_item(
+                "C:\\a.txt",
+                FileTimestamps::default(),
+                changed_modified,
+            )])
+            .is_undoable(),
+            "旧値が無ければ不可（GD が modifiedTime を返さない項目の形）"
+        );
+
+        assert!(!ts_record(vec![]).is_undoable(), "対象が空なら不可（#939）");
+    }
+
+    /// #1621: 判定は 3 種それぞれに効く。1 種でも旧値が欠ければ可逆と見なさない。
+    ///
+    /// ローカル FS でも `read_timestamps` は「取得できない種別のみ `None`」を返す契約なので、
+    /// 作成/アクセス日時だけが欠ける形は起こりうる。
+    #[test]
+    fn update_timestamps_old_value_is_required_for_each_kind() {
+        let new = FileTimestamps {
+            created: ts(10),
+            modified: ts(20),
+            accessed: ts(30),
+        };
+        let full_old = FileTimestamps {
+            created: ts(1),
+            modified: ts(2),
+            accessed: ts(3),
+        };
+        let rec = |old| ts_record(vec![ts_item("C:\\a.txt", old, new)]);
+
+        assert!(rec(full_old).is_undoable(), "3 種とも旧値があれば可逆");
+
+        for (kind, old) in [
+            (
+                "created",
+                FileTimestamps {
+                    created: None,
+                    ..full_old
+                },
+            ),
+            (
+                "modified",
+                FileTimestamps {
+                    modified: None,
+                    ..full_old
+                },
+            ),
+            (
+                "accessed",
+                FileTimestamps {
+                    accessed: None,
+                    ..full_old
+                },
+            ),
+        ] {
+            assert!(
+                !rec(old).is_undoable(),
+                "{kind} の旧値が欠けたら可逆と見なしてはならない"
+            );
+        }
+    }
+
+    /// #1621: 1 件でも旧値が欠けたら**操作ごと**不可。
+    ///
+    /// 欠けた項目だけ落として残りを戻すと、黙って一部を残す点で no-op と同じ不誠実になる。
+    /// 記録自体は残るので厳密逆順は保たれ、`Z` は「取り消せません」と返す。
+    #[test]
+    fn update_timestamps_not_undoable_when_any_item_lacks_its_old_value() {
+        let new = FileTimestamps {
+            modified: ts(200),
+            ..Default::default()
+        };
+        let with_old = FileTimestamps {
+            modified: ts(100),
+            ..Default::default()
+        };
+
+        assert!(
+            ts_record(vec![
+                ts_item("C:\\a.txt", with_old, new),
+                ts_item("C:\\b.txt", with_old, new),
+            ])
+            .is_undoable(),
+            "全項目に旧値があれば可逆"
+        );
+
+        assert!(
+            !ts_record(vec![
+                ts_item("C:\\a.txt", with_old, new),
+                ts_item("C:\\b.txt", FileTimestamps::default(), new),
+            ])
+            .is_undoable(),
+            "2 件中 1 件でも旧値が欠けたら操作ごと不可"
+        );
     }
 
     #[test]
@@ -2613,18 +2792,17 @@ mod tests {
     #[test]
     fn bulk_change_records_nothing_when_no_item_applied() {
         // 1 件も適用できていなければ実変更が無いので記録しない（古い Undo を塞がない）。
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let rec = OperationRecord::UpdateTimestamps {
-            fs,
-            items: vec![TimestampChangeItem {
-                path: PathBuf::from("C:\\a.txt"),
-                old: FileTimestamps::default(),
-                new: FileTimestamps {
-                    modified: Some(std::time::UNIX_EPOCH),
-                    ..Default::default()
-                },
-            }],
-        };
+        let rec = ts_record(vec![ts_item(
+            "C:\\a.txt",
+            FileTimestamps {
+                modified: ts(100),
+                ..Default::default()
+            },
+            FileTimestamps {
+                modified: ts(200),
+                ..Default::default()
+            },
+        )]);
         let mut s = UndoState::default();
         let id = JobId::from_raw(951);
         s.pending
