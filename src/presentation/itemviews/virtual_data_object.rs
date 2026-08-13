@@ -111,7 +111,7 @@ pub fn is_own_virtual_source(data: &IDataObject) -> bool {
 pub struct VirtualEntry {
     /// FS 上のパス（`gdrive://<id>` やアーカイブ内相対パス）。`is_dir` のときは未使用。
     pub path: PathBuf,
-    /// ドラッグ内での相対表示名。フォルダ配下は `"dir/sub/file"`（Phase 3）。
+    /// ドラッグ内での相対表示名。フォルダー配下は `"dir/sub/file"`（Phase 3）。
     pub rel_name: String,
     /// バイトサイズ（不明なら 0）。
     pub size: u64,
@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     fn descriptor_keeps_relative_path_and_unicode() {
-        // Phase 3 のフォルダ配下は `"dir/sub/file"` の相対名で渡る（区切りは維持する）。
+        // Phase 3 のフォルダー配下は `"dir/sub/file"` の相対名で渡る（区切りは維持する）。
         let entry = VirtualEntry {
             path: PathBuf::from("gdrive://abc"),
             rel_name: "フォルダー/サブ/ファイル 🐈.txt".to_string(),

@@ -18,7 +18,7 @@ pub enum DropEligibility {
     DestReadOnly,
     /// move なのに出所 FS が書き込み不可（アーカイブ等）で、出所の削除ができない。
     SrcReadOnly,
-    /// move で、自分自身または自分の子孫フォルダを宛先にしている。
+    /// move で、自分自身または自分の子孫フォルダーを宛先にしている。
     IntoSelfOrChild,
 }
 
@@ -57,7 +57,7 @@ pub fn evaluate_drop(
         return DropEligibility::Redundant;
     }
 
-    // move では自分自身/子孫フォルダを宛先にできない。パスの包含関係でしか判定できないため
+    // move では自分自身/子孫フォルダーを宛先にできない。パスの包含関係でしか判定できないため
     // 同一 FS のときのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
     if is_move && same_fs && paths.iter().any(|src| target_dir.starts_with(src)) {
         return DropEligibility::IntoSelfOrChild;
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn copy_into_self_is_eligible() {
-        // self/child 制約は move 限定。copy はフォルダ内へのコピーを許容する。
+        // self/child 制約は move 限定。copy はフォルダー内へのコピーを許容する。
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let paths = vec![PathBuf::from("C:\\foo\\sub")];
         assert_eq!(

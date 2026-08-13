@@ -1,6 +1,6 @@
 # VirtualPath 設計書
 
-ローカルパス・アーカイブ内パス・シェル仮想フォルダ・クラウドストレージ（SharePoint / OneDrive /
+ローカルパス・アーカイブ内パス・シェル仮想フォルダー・クラウドストレージ（SharePoint / OneDrive /
 Google Drive / Dropbox / Box）・接続型サーバー（SFTP / FTP / WebDAV）・検索結果ロケーションを  
 単一の型で統一表現するドメインモデル。
 
@@ -18,12 +18,12 @@ Google Drive / Dropbox / Box）・接続型サーバー（SFTP / FTP / WebDAV）
 | Windows ローカルパス | `C:\Users\foo\Documents` |
 | UNC パス | `\\server\share\folder` |
 | ZIP アーカイブ内パス | `C:\archive.zip` の中の `folder/file.txt` |
-| シェル仮想フォルダ | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
+| シェル仮想フォルダー | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
 | SharePoint Online URL | `https://contoso.sharepoint.com/sites/Team/Shared Documents/file.xlsx` |
 | OneDrive Consumer URL | `https://onedrive.live.com/Documents/folder` |
 | OneDrive Business URL | `https://contoso-my.sharepoint.com/personal/user/Documents/folder` |
 | Dropbox URL | `https://www.dropbox.com/home/Work` |
-| Google Drive / Box のフォルダ ID チェーン | `gdrive://root:Google%20Drive/abc123:Folder1` / `box://0:Box/12345:Folder1` |
+| Google Drive / Box のフォルダー ID チェーン | `gdrive://root:Google%20Drive/abc123:Folder1` / `box://0:Box/12345:Folder1` |
 | 接続型サーバー上のパス（SFTP / FTP / WebDAV） | `sftp://alice@example.com:22/home/alice` |
 | 検索結果ロケーション | `search://file:///C:/Users/foo?q=report` |
 
@@ -81,17 +81,17 @@ Physical(C:\)
 
 ### `Shell(String)`
 
-Windowsシェルネームスペース（仮想フォルダ）を格納する。  
+Windowsシェルネームスペース（仮想フォルダー）を格納する。  
 以下のプレフィックスで始まる文字列が対象:
 
-- `::{GUID}` 形式（例: PC フォルダ = `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`）
+- `::{GUID}` 形式（例: PC フォルダー = `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`）
 - `shell:` スキーム（例: `shell:MyComputerFolder`）
 
 `parent()` は常に `None` を返す（ナビゲーション階層の最上位）。
 
 ### `SharePoint { url }`
 
-SharePoint Online のファイル/フォルダ URL を RFC 3986 準拠のパーセントエンコード済み形式で格納する。
+SharePoint Online のファイル/フォルダー URL を RFC 3986 準拠のパーセントエンコード済み形式で格納する。
 
 内部保存形式の例:
 
@@ -117,19 +117,19 @@ OneDrive Consumer のナビゲーション可能ルートは 1 セグメント�
 
 ### `GoogleDrive { segments }`
 
-Google Drive のフォルダ階層を `(id, name)` のセグメント列で表す。  
-Google Drive はパスではなくフォルダ ID でアイテムを特定するため、ID と表示名のペアを順に保持する。
+Google Drive のフォルダー階層を `(id, name)` のセグメント列で表す。  
+Google Drive はパスではなくフォルダー ID でアイテムを特定するため、ID と表示名のペアを順に保持する。
 
 - `segments` — ルートからの `(folder_id, display_name)` の並び（例: `[("root", "Google Drive"), ("abc123", "Folder1")]`）
 - 正規 URL 表現は `gdrive://` スキームを用いる（後述）。
 
 ### `Dropbox { url }`
 
-Dropbox のフォルダ/ファイル URL（`https://www.dropbox.com/home/...`）を格納する。
+Dropbox のフォルダー/ファイル URL（`https://www.dropbox.com/home/...`）を格納する。
 
 ### `Box { segments }`
 
-Box のフォルダ階層を `(id, name)` のセグメント列で表す。Google Drive と同じ ID ベース方式で、
+Box のフォルダー階層を `(id, name)` のセグメント列で表す。Google Drive と同じ ID ベース方式で、
 ルートフォルダーの ID は `"0"`（Google Drive の `"root"` に相当）。
 
 - `segments` — ルートからの `(folder_id, display_name)` の並び（例: `[("0", "Box"), ("12345", "Folder1")]`）
@@ -261,7 +261,7 @@ https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/file.xlsx
 2. ホスト部はそのまま保持
 3. パス部を `/` で分割し、各セグメントを decode → encode（冪等変換）
 4. クエリ（`?` 以降）は変更せず保持
-5. `#` はパス内のフォルダ名として扱い `%23` にエンコード（URL フラグメントと混同させない）
+5. `#` はパス内のフォルダー名として扱い `%23` にエンコード（URL フラグメントと混同させない）
 
 **冪等性の保証:**
 
@@ -310,7 +310,7 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Physical("drives://" 等の疑似ルート)` | `None` — `://` 入り Physical に親はない |
 | `Archive { internal: "folder/file.txt" }` | `Some(Archive { internal: "folder" })` |
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
-| `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダへ |
+| `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダーへ |
 | `Shell(...)` | `None` — ナビゲーション最上位 |
 | `SharePoint { ライブラリルート }` | `None` |
 | `OneDrive { Consumer の 1 セグメント以下 }` | `None` |
@@ -353,7 +353,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Physical(r"\\wsl.localhost\Ubuntu")` | `Some("Ubuntu")` — UNC 共有ルートは `Path::file_name()` が `None` なので、WSL のみディストリビューション名へフォールバックする (#658) |
 | `Archive { internal: "" }` | アーカイブファイル名（例: `"archive.zip"`） |
 | `Archive { internal: "folder/file.txt" }` | `Some("file.txt")` |
-| `Shell("::{GUID}")` | 最後の `\` 以降を簡易的な表示名として返す（区切りが無ければ parsing name 全体）。正確な仮想フォルダ名は別途シェル API で取得する |
+| `Shell("::{GUID}")` | 最後の `\` 以降を簡易的な表示名として返す（区切りが無ければ parsing name 全体）。正確な仮想フォルダー名は別途シェル API で取得する |
 | `SharePoint { url }` | URL 末尾セグメントをデコードした文字列 |
 | `OneDrive { url }` | URL 末尾セグメントをデコードした文字列 |
 | `Dropbox { ".../home" }` | `Some("Dropbox")`。それ以外は URL 末尾セグメントをデコードした文字列 |

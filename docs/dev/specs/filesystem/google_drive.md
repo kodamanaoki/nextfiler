@@ -70,7 +70,7 @@ VirtualPath::GoogleDrive {
 
 ```text
 ルート:        [("root", "Google Drive")]
-ネストパス:    [("root", "Google Drive"), ("folder_id_1", "フォルダ1"), ("file_id_2", "メモ.txt")]
+ネストパス:    [("root", "Google Drive"), ("folder_id_1", "フォルダー1"), ("file_id_2", "メモ.txt")]
 ```
 
 > [!NOTE]
@@ -85,7 +85,7 @@ VirtualPath::GoogleDrive {
 ```text
 gdrive://{id}:{name}/{id}:{name}/...
 例（ルート）:   gdrive://root:Google%20Drive
-例（ネスト）:   gdrive://root:Google%20Drive/folder_id_1:フォルダ1/file_id_2:メモ%2Etxt
+例（ネスト）:   gdrive://root:Google%20Drive/folder_id_1:フォルダー1/file_id_2:メモ%2Etxt
 ```
 
 - `id` と `name` は `:` で区切り、`name` は URL エンコードする
@@ -169,7 +169,7 @@ Google Drive 連携は **Bring-your-own credentials 方式**である。ユー�
 ```text
 gdrive://
 gdrive://root:Google%20Drive
-gdrive://folder_id_1:フォルダ1
+gdrive://folder_id_1:フォルダー1
 ```
 
 ### 3.2 認証済みセッション

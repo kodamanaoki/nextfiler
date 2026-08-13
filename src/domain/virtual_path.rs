@@ -85,7 +85,7 @@ pub enum VirtualPath {
         archive_path: Box<VirtualPath>,
         internal_path: PathBuf,
     },
-    /// シェルネームスペース（仮想フォルダ）
+    /// シェルネームスペース（仮想フォルダー）
     Shell(String),
     /// SharePoint Online のパス
     /// url は RFC 3986 準拠のパーセントエンコード済み https:// URL
@@ -99,7 +99,7 @@ pub enum VirtualPath {
     /// ルート例: GoogleDrive { segments: vec![("root".into(), "Google Drive".into())] }
     /// フォルダー例: GoogleDrive { segments: vec![
     ///     ("root".into(), "Google Drive".into()),
-    ///     ("abc123".into(), "フォルダ1".into()),
+    ///     ("abc123".into(), "フォルダー1".into()),
     /// ]}
     GoogleDrive { segments: Vec<(String, String)> },
     /// Dropbox のパス（Dropbox Web URL 形式）
@@ -111,7 +111,7 @@ pub enum VirtualPath {
     /// ルート例: Box { segments: vec![("0".into(), "Box".into())] }
     /// フォルダー例: Box { segments: vec![
     ///     ("0".into(), "Box".into()),
-    ///     ("12345".into(), "フォルダ1".into()),
+    ///     ("12345".into(), "フォルダー1".into()),
     /// ]}
     Box { segments: Vec<(String, String)> },
     /// SFTP サーバー上のパス（#539）。
@@ -702,7 +702,7 @@ impl VirtualPath {
         }
     }
 
-    /// Google Drive 専用: 現在のパスに子フォルダを追加した新しい VirtualPath を返す
+    /// Google Drive 専用: 現在のパスに子フォルダーを追加した新しい VirtualPath を返す
     pub fn google_drive_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
         if let Self::GoogleDrive { segments } = self {
             let mut new_segments = segments.clone();
@@ -715,7 +715,7 @@ impl VirtualPath {
         }
     }
 
-    /// Box 専用: 現在のパスに子フォルダを追加した新しい VirtualPath を返す
+    /// Box 専用: 現在のパスに子フォルダーを追加した新しい VirtualPath を返す
     pub fn box_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
         if let Self::Box { segments } = self {
             let mut new_segments = segments.clone();

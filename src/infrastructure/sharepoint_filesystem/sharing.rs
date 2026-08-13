@@ -31,7 +31,7 @@ fn encode_sharing_url(url: &str) -> String {
     format!("u!{}", encoded)
 }
 
-/// SharePoint 共有リンクを解決してフォルダ内容を一覧する。
+/// SharePoint 共有リンクを解決してフォルダー内容を一覧する。
 pub(crate) async fn list_sharing_url_async(
     fs: &SharePointFileSystem,
     sharing_url: &str,

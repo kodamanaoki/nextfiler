@@ -129,7 +129,7 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
         dest_ctx: &Self::Ctx,
     ) -> impl Future<Output = Result<serde_json::Value, AppError>> + Send;
 
-    /// 共有リンクを解決してフォルダ内容を一覧する（プロバイダー固有経路）。
+    /// 共有リンクを解決してフォルダー内容を一覧する（プロバイダー固有経路）。
     fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,

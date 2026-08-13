@@ -120,7 +120,7 @@ impl FileOperationController {
 
     /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。
     /// ListView 選択は現在ディレクトリ、TreeView 選択はノード自身が対象でその親が戻し先になる。
-    /// FS 境界形（GD は実フォルダ ID）で返す。メニュー操作・内部 D&D（#587）で使う。
+    /// FS 境界形（GD は実フォルダー ID）で返す。メニュー操作・内部 D&D（#587）で使う。
     pub(super) fn selection_src_parent(state: &WindowState) -> PathBuf {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
@@ -1875,7 +1875,7 @@ impl FileOperationController {
                     .unwrap_or_default()
             })
             .collect();
-        // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダ由来）。全 source の親が
+        // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダー由来）。全 source の親が
         // 同一のときだけ確定し、複数親（例: C:\a\x と C:\b\y を同時 move）のときは None。None の move は
         // 単一 src_parent へ戻す Move Undo が一部を誤った親へ復元するため、非可逆として記録される。
         let undo_src_dir = common_parent(&paths);
@@ -2539,7 +2539,7 @@ impl FileOperationController {
     }
 
     /// ドロップ先ビュー（HWND）とクライアント座標から、ターゲットディレクトリと宛先 FS を解決する。
-    /// ツリー: カーソル下のノード。リスト: フォルダ行ならそのフォルダ、ファイル/余白なら現在ディレクトリ。
+    /// ツリー: カーソル下のノード。リスト: フォルダー行ならそのフォルダー、ファイル/余白なら現在ディレクトリ。
     fn resolve_drop_target(
         state: &mut WindowState,
         target: HWND,
@@ -2582,14 +2582,14 @@ impl FileOperationController {
             let target_dir = match folder_idx {
                 Some(i) => {
                     let item = pane.active_tab().list_view.as_ref()?.item_at(i)?;
-                    // フォルダ行の宛先は item.path（その FS ネイティブの識別子）を、現在パスと同じ
+                    // フォルダー行の宛先は item.path（その FS ネイティブの識別子）を、現在パスと同じ
                     // VirtualPath→FS 境界変換で落とす。表示名から再構築すると、GD の `gdrive://{id}`
                     // のようにパスと表示名が乖離する FS で誤った親（名前を id 扱い）になるため。
                     VirtualPath::from_string(&item.path.to_string_lossy()).fs_boundary_path()
                 }
                 None => {
                     // 検索結果ロケーション（#482）は実体を持たないため余白へのドロップは拒否
-                    // （フォルダ行への直接ドロップは実体パスなので許可される）
+                    // （フォルダー行への直接ドロップは実体パスなので許可される）
                     if pane.get_current_path().is_search() {
                         return None;
                     }

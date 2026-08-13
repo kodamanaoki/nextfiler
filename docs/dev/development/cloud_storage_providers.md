@@ -685,8 +685,8 @@ SchemeDescriptor {
 Google Drive は `id:encodedName` の形式でルートからのチェーンを `gdrive://` スキームで表現する:
 
 ```text
-内部 (to_canonical_url): gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801
-表示 (address_bar_path): Google Drive/フォルダ1
+内部 (to_canonical_url): gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%80%E3%83%BC1
+表示 (address_bar_path): Google Drive/フォルダー1
 ```
 
 SharePoint は API の URL をそのまま使用する:

@@ -49,12 +49,12 @@ internal_path: images\pic.jpg
 ```
 
 - `to_canonical_url()` は `archive:///C:/data.zip!/images/pic.jpg`、`address_bar_path()` は `C:\data.zip\images\pic.jpg` を返す。
-- アーカイブルート（`internal_path` が空）の親は、アーカイブファイルのあるフォルダ（`Physical`）になる。
+- アーカイブルート（`internal_path` が空）の親は、アーカイブファイルのあるフォルダー（`Physical`）になる。
 - 生成は、一覧から侵入する経路が `VirtualPath::enter_archive()`、argv / IPC のような外部入口が `from_physical_resolving_archives()`（§3.3）。どちらも同じ形を作る。
 
 ### 2.3 Shell（シェルネームスペース）
 
-Windows シェルの仮想フォルダを CLSID またはシェルパス文字列で表現する。
+Windows シェルの仮想フォルダーを CLSID またはシェルパス文字列で表現する。
 
 | 形式 | 例 |
 | ---- | -- |
@@ -98,11 +98,11 @@ https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder
 segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 ```
 
-`segments.len() <= 3`（Documents フォルダまで）がルートとなり、それ以上は `parent()` が `None` を返す。
+`segments.len() <= 3`（Documents フォルダーまで）がルートとなり、それ以上は `parent()` が `None` を返す。
 
 ### 2.6 GoogleDrive / Box（ID ベースのクラウド）
 
-フォルダをパスではなく不透明な ID で特定するサービス。ルートからの `(id, 表示名)` を順に保持する。
+フォルダーをパスではなく不透明な ID で特定するサービス。ルートからの `(id, 表示名)` を順に保持する。
 
 | バリアント | 正規 URL | ルート ID | 詳細 |
 | ---------- | -------- | --------- | ---- |
@@ -282,7 +282,7 @@ Windows のドライブ相対パスは本来「そのドライブのカレント
 ```
 
 - クエリ文字列 (`?` 以降) はそのまま保持する。
-- `#` はパス内フォルダ名として扱い `%23` にエンコードする（URLフラグメントとして分割しない）。
+- `#` はパス内フォルダー名として扱い `%23` にエンコードする（URLフラグメントとして分割しない）。
 
 ### 4.5 URL パスの `.` / `..` 正規化 — `normalize_url_path()`
 

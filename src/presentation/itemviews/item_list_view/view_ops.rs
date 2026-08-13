@@ -154,7 +154,7 @@ impl ItemListView {
         }
     }
 
-    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダ行なら表示
+    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示
     /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
     pub fn folder_index_at(&self, x: i32, y: i32) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;

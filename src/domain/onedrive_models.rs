@@ -8,7 +8,7 @@ pub struct OneDriveDrive {
     pub drive_type: String, // "personal" / "business" 等
 }
 
-/// OneDriveアイテム情報（ファイル/フォルダ）
+/// OneDriveアイテム情報（ファイル/フォルダー）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OneDriveItem {
     pub id: String,

@@ -6,8 +6,8 @@
 //!
 //! - 可視範囲ロール解決: `ILVN_SCROLL_BEGIN`（pause）/ `ILVN_SCROLL_END`（resume）/
 //!   `ILVN_VIEWPORT_CHANGED`（update）
-//! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダ進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）/
-//!   `ILVN_SPRING_NAVIGATE`（ドラッグ滞留でのフォルダ進入 #902）
+//! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダー進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）/
+//!   `ILVN_SPRING_NAVIGATE`（ドラッグ滞留でのフォルダー進入 #902）
 //! - ペイン・選択: `ILVN_GOT_FOCUS`（アクティブペイン切替）/ `ILVN_COMMAND_TARGET_CHANGED`
 //!   （コマンド可否・ステータスバー・プレビューの追随）
 //! - 一覧の操作: `ILVN_DROP`（内部 D&D の転送投入 #587）/ `ILVN_HEADER_CLICK`（ソート #540）/

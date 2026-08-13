@@ -917,7 +917,7 @@ fn test_normalize_https_url_for_input() {
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
     );
 
-    // # をパス内のフォルダ名として扱い %23 にエンコード
+    // # をパス内のフォルダー名として扱い %23 にエンコード
     let result3 = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Docs/Q#A",
     );
@@ -1288,7 +1288,7 @@ fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
 #[test]
 fn test_onedrive_portal_url_with_id_query() {
     // ブラウザのポータルURL（?id= クエリパラメータ付き）を正規のパスに変換する
-    // 例: SharePoint のフォルダを開いたときのURLを L コマンドで貼り付けた場合
+    // 例: SharePoint のフォルダーを開いたときのURLを L コマンドで貼り付けた場合
     let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
     let result = VirtualPath::from_string(url);
     assert!(
@@ -1363,7 +1363,7 @@ fn test_address_bar_onedrive_url_decoded() {
 
 #[test]
 fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
-    // フォルダ名に URL 構造文字（#, %, スペース等）を含む場合でも正しく処理されること
+    // フォルダー名に URL 構造文字（#, %, スペース等）を含む場合でも正しく処理されること
     // # はフラグメント区切り文字として誤解釈されてはならない
     let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder%231&viewid=8a7402a5%2Da843%2D4398%2D8f44%2Dd3d81f8da978";
     let result = VirtualPath::from_string(url);
@@ -1463,7 +1463,7 @@ fn test_onedrive_personal_vs_business() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// OneDrive パス適正化テスト（特殊文字を含むフォルダ名）
+// OneDrive パス適正化テスト（特殊文字を含むフォルダー名）
 // ─────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -1550,7 +1550,7 @@ fn test_onedrive_join_encodes_child_name() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// SharePoint URL 適正化テスト（特殊文字を含むフォルダ名）
+// SharePoint URL 適正化テスト（特殊文字を含むフォルダー名）
 // ─────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -1773,10 +1773,10 @@ round_trip_table! {
             VirtualPath::Box {
                 segments: vec![
                     ("0".to_string(), "Box".to_string()),
-                    ("12345".to_string(), "フォルダ1".to_string()),
+                    ("12345".to_string(), "フォルダー1".to_string()),
                 ],
             },
-            "box://0:Box/12345:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801",
+            "box://0:Box/12345:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%80%E3%83%BC1",
         ),
     ],
     Sftp: VirtualPath::Sftp { .. } => [
@@ -2277,7 +2277,7 @@ fn test_from_string_already_encoded_cjk_is_idempotent() {
 #[test]
 fn test_from_string_unencoded_japanese_in_onedrive_url() {
     // 未エンコードの日本語を含む OneDrive URL → 格納時にパーセントエンコードされる
-    let url = "https://onedrive.live.com/ドキュメント/フォルダ";
+    let url = "https://onedrive.live.com/ドキュメント/フォルダー";
     let result = VirtualPath::from_string(url);
     let VirtualPath::OneDrive { url: stored } = result else {
         panic!("Must be OneDrive, got: {:?}", result);
@@ -2410,7 +2410,7 @@ fn test_parent_archive_root_level_file() {
 
 #[test]
 fn test_parent_archive_dot_internal_path() {
-    // internal_path = "." はルートと同様に扱われ、Physical 親フォルダが返る
+    // internal_path = "." はルートと同様に扱われ、Physical 親フォルダーが返る
     let a = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("."),
@@ -2519,7 +2519,7 @@ fn test_parent_onedrive_business_sharing_link_boundary() {
 fn test_is_sharepoint_sharing_url_various_type_prefixes() {
     // 各種ファイルタイプのプレフィックス（:u:, :w:, :x:, :p:, :b:）はすべて共有リンクと判定される
     let sharing_urls = [
-        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx", // フォルダ
+        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx", // フォルダー
         "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx", // ファイル
         "https://contoso.sharepoint.com/:b:/s/Team/AbCdEfGhIj?e=xxxx", // OneNote
         "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx", // Word
@@ -2748,11 +2748,11 @@ fn test_box_address_bar_shows_display_names() {
     let bx = VirtualPath::Box {
         segments: vec![
             ("0".to_string(), "Box".to_string()),
-            ("12345".to_string(), "フォルダ1".to_string()),
+            ("12345".to_string(), "フォルダー1".to_string()),
         ],
     };
     // アドレスバーは人間可読の表示名のみ（id/URL エンコードを出さない）
-    assert_eq!(bx.address_bar_path(), "Box/フォルダ1");
+    assert_eq!(bx.address_bar_path(), "Box/フォルダー1");
 }
 
 #[test]
@@ -2760,10 +2760,10 @@ fn test_box_parent_and_file_name() {
     let bx = VirtualPath::Box {
         segments: vec![
             ("0".to_string(), "Box".to_string()),
-            ("12345".to_string(), "フォルダ1".to_string()),
+            ("12345".to_string(), "フォルダー1".to_string()),
         ],
     };
-    assert_eq!(bx.file_name().as_deref(), Some("フォルダ1"));
+    assert_eq!(bx.file_name().as_deref(), Some("フォルダー1"));
     let parent = bx.parent().expect("parent should exist");
     assert_eq!(
         parent,
@@ -3197,11 +3197,11 @@ fn test_child_for_listing_item_physical_absolute() {
 fn test_child_for_listing_item_google_drive_uses_file_id() {
     // GDrive は ID ベース。生パス `gdrive://<id>` から file_id を取り出し child チェーンへ。
     let parent = sample_google_drive();
-    let child = parent.child_for_listing_item("gdrive://xyz789", "子フォルダ");
+    let child = parent.child_for_listing_item("gdrive://xyz789", "子フォルダー");
     match child {
         VirtualPath::GoogleDrive { segments } => {
             assert_eq!(segments.last().unwrap().0, "xyz789");
-            assert_eq!(segments.last().unwrap().1, "子フォルダ");
+            assert_eq!(segments.last().unwrap().1, "子フォルダー");
         }
         other => panic!("GoogleDrive を期待: {other:?}"),
     }

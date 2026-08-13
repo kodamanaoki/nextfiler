@@ -105,7 +105,7 @@ fn parse_onedrive_path_impl(path: &Path) -> (String, String) {
             (url_prefix, item_path)
         } else if host.contains("-my.sharepoint.com") {
             // ポータル URL (例: https://tenant-my.sharepoint.com/my) の場合、
-            // /my はブラウザのポータルパスであり実際のフォルダではないためルートとして扱う。
+            // /my はブラウザのポータルパスであり実際のフォルダーではないためルートとして扱う。
             let portal_segments = ["my", "_layouts", "_api"];
             let item_path = if segments
                 .first()
@@ -268,7 +268,7 @@ impl GraphFileSystem<OneDriveProvider> {
         }
     }
 
-    /// 共有リンクを解決してフォルダ内容を一覧する。
+    /// 共有リンクを解決してフォルダー内容を一覧する。
     async fn list_sharing_url_async(&self, sharing_url: &str) -> Result<Vec<FileItem>, AppError> {
         let share_id = encode_sharing_url(sharing_url);
         let token = self.get_token()?;
