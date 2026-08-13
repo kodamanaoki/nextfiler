@@ -1,14 +1,20 @@
 use super::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F10, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 
 /// ナビゲーションキーかどうかを判定
 ///
-/// ここに載せたキーは [`ListViewKeyHandler`] が無条件で `false` を返し、リストの既定動作へ
-/// 素通しする。**束縛テーブルより先に効く**ため、コマンドを持つキーを載せてはいけない
-/// （かつて `F5` がここにあり、更新コマンドが無反応になっていた・#1044）。
+/// ここに載せたキーは [`ListViewKeyHandler`] が**既定でリストの既定動作へ素通しする**。
+/// [`should_handle_in_list_view`] の 2 レーン（vkey 単位・修飾フォールバックあり）より先に効くので、
+/// **そちらでコマンドを持たせたいキーを載せてはいけない**（かつて `F5` がここにあり、更新コマンドが
+/// 無反応になっていた・#1044）。
+///
+/// **「絶対にコマンドにならないキー」ではない**（#1575）。ここに載るキーも
+/// [`intercept_pass_through_key`] の完全一致レーンで割り当てられる——利用者が押している修飾と
+/// フォーカスに対して明示的に 1 件割り当てたときだけ、素通しをやめて dispatch へ送る。したがって
+/// ここは正確には「**完全一致の割当が無いかぎり譲るキー**」の集合。
 ///
 /// [`ListViewKeyHandler`]: super::handlers::list_view::ListViewKeyHandler
 pub fn is_navigation_key(vkey: u16) -> bool {
@@ -31,6 +37,9 @@ pub fn is_navigation_key(vkey: u16) -> bool {
 /// PageUp/Down はリストと同様に ItemListView の既定（1 ページ分フォーカス移動）へ
 /// 素通しさせる。これらを `should_handle_in_list_view` に横取りさせると `handler.rs`
 /// 側に処理が無いため no-op になり、リストとの挙動が非対称になる。
+///
+/// [`is_navigation_key`] と同じく、完全一致の割当があれば
+/// [`intercept_pass_through_key`] が横取りへ回す（#1575）。
 pub fn is_tree_navigation_key(vkey: u16) -> bool {
     vkey == VK_UP.0
         || vkey == VK_DOWN.0
@@ -38,6 +47,56 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
         || vkey == VK_RIGHT.0
         || vkey == VK_PRIOR.0
         || vkey == VK_NEXT.0
+}
+
+/// **素通し集合**のキーか（#1575）。
+///
+/// コントロール既定（カーソル移動・範囲選択・展開/折りたたみ・ページ移動・メニューバー起動）が
+/// キーの本体で、**完全一致の割当があるときだけ**それを譲るキーの集合。
+/// [`is_navigation_key`] に載るキーと `F10`（Windows がメニューバー起動キーとして
+/// `WM_SYSKEYDOWN` で配送する）から成る。
+///
+/// この集合に入るキーは**押している修飾に依らず** [`intercept_pass_through_key`] だけで
+/// 横取りが決まる。他の 3 レーン（[`should_handle_in_list_view`] の 2 つと
+/// [`binding::intercept_alt_in_view`]）はこの集合を見ない。
+///
+/// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
+pub fn is_pass_through_key(vkey: u16) -> bool {
+    is_navigation_key(vkey) || vkey == VK_F10.0
+}
+
+/// [`素通し集合`](is_pass_through_key)のキーを、押している修飾と `scope` に**完全一致**する
+/// 割当があるという理由で横取りすべきか（#1575）。
+///
+/// 素通しの早期 return より手前で引く唯一の判定。ここで `true` になったキーだけがコントロール既定を
+/// 失う。判定の中身と「なぜ完全一致でなければならないか」は
+/// [`binding::intercept_exact_in_view`] に書いてある。
+///
+/// **`Alt` 併用もここを通る。** `WM_SYSKEYDOWN` 経路（[`KeyEventFilter`]）は素通し集合のキーに
+/// 限りこちらを引き、[`binding::intercept_alt_in_view`] の vkey 単位レーンへは渡さない。混ぜると
+/// 「書いた chord そのもの・フォーカスした側だけ」という約束が `Alt` 段でだけ破れる——`Alt+PageUp`
+/// だけを割り当てると修飾フォールバックで `Shift+Alt+PageUp` も同じコマンドになり、List 専用の
+/// 割当がツリー側の `Alt+←` まで飲み込む。
+///
+/// [`binding::intercept_exact_in_view`]: super::binding::intercept_exact_in_view
+/// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
+/// [`KeyEventFilter`]: crate::presentation::key_event_filter
+pub fn intercept_pass_through_key(
+    vkey: u16,
+    ctrl_pressed: bool,
+    shift_pressed: bool,
+    alt_pressed: bool,
+    scope: super::binding::Scope,
+) -> bool {
+    super::binding::intercept_exact_in_view(
+        super::binding::Chord {
+            key: vkey,
+            ctrl: ctrl_pressed,
+            shift: shift_pressed,
+            alt: alt_pressed,
+        },
+        scope,
+    )
 }
 
 /// リストビューでコマンドとして処理すべきキーかどうかを判定
@@ -55,6 +114,10 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
 /// 届かない。`Alt` 束縛は `WM_SYSKEYDOWN` で届くのでここではなく
 /// [`KeyEventFilter`](crate::presentation::key_event_filter) が
 /// [`binding::intercept_alt_in_view`] で引く。
+///
+/// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラが
+/// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、
+/// 無ければ素通しして終わる（#1575）。
 ///
 /// [`binding::intercept_in_view`]: super::binding::intercept_in_view
 /// [`binding::intercept_ctrl_in_view`]: super::binding::intercept_ctrl_in_view

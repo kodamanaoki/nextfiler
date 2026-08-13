@@ -464,14 +464,20 @@ fn command_for_in(table: &[Binding], chord: Chord, scope: Scope) -> Option<usize
 /// このキーをリスト / ツリービューのフォーカス時に横取り（コントロール既定を抑止して dispatch へ
 /// 送る）すべきか。**非 Ctrl・非 Alt 束縛が 1 つでもあるキー**を対象にする。
 ///
-/// 修飾ごとに横取りのレーンが 3 つある。押下時の修飾で引くレーンが決まるので、ある修飾段だけを
-/// 割り当てても他の段の既定は奪われない:
+/// 横取りのレーンは 4 つある。**上 3 つは押下時の修飾で引くレーンが決まる**ので、ある修飾段だけを
+/// 割り当てても他の段の既定は奪われない。4 つ目だけは対象キーで決まる:
 ///
 /// | レーン | 経路 | 判定 |
 /// | --- | --- | --- |
 /// | 修飾なし / `Shift` | `WM_KEYDOWN` | 本関数 |
 /// | `Ctrl` 併用 | `WM_KEYDOWN`（`Ctrl` 押下時のみ） | [`intercept_ctrl_in_view`] |
-/// | `Alt` 併用 | `WM_SYSKEYDOWN` | [`intercept_alt_in_view`] |
+/// | `Alt` 併用 | `WM_SYSKEYDOWN`（`KF_ALTDOWN`） | [`intercept_alt_in_view`] |
+/// | 素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`） | **全経路**（`WM_KEYDOWN` / `WM_SYSKEYDOWN`） | [`intercept_exact_in_view`] |
+///
+/// 素通し集合のキーは**修飾段に依らず** 4 つ目のレーンだけで決まり、上 3 つはそのキーを見ない
+/// （#1575）。あちらは vkey 単位ではなく chord + scope の完全一致でしか引かないため、`Up` を
+/// 割り当てても `Shift+↑`（範囲選択）は奪われず、`Alt+←`（履歴移動）を割り当てても
+/// `Shift+Alt+←` は巻き込まない。
 ///
 /// Ctrl 専用束縛（タブ操作の `Insert` / `F4` / `PageUp` / `PageDown`）を本関数から除外するのは、
 /// **単独押下**をコントロールのページ移動等に使わせるため。`Ctrl` 併用側の横取りは
@@ -592,8 +598,55 @@ fn is_function_key(vkey: u16) -> bool {
 /// [`KeyEventFilter`](crate::presentation::key_event_filter) がメインウィンドウへ転送し、
 /// [`dispatch`](super::handler::KeyboardHandler) が `alt` 込みの chord で
 /// [`command_for`] を引く（scope 別の解決はそちらの担当）。
+///
+/// **素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`）はここへ来ない**（#1575）。
+/// 呼び出し元がその手前で [`intercept_exact_in_view`] へ振り分ける。本関数は vkey 単位で
+/// `Shift` / `Ctrl` / scope を見ないため、コントロール既定が本体のキーに使うと
+/// `Alt+PageUp` の割当が `Shift+Alt+PageUp` まで巻き込む。既定の履歴移動（`Alt+←` / `Alt+→`）も
+/// 素通し集合なので、いま本関数が実際に引くのは利用者が `Alt` 併用を割り当てた非素通しキーだけ。
 pub fn intercept_alt_in_view(vkey: u16) -> bool {
-    table().iter().any(|b| b.chord.key == vkey && b.chord.alt)
+    intercept_alt_in_view_of(table(), vkey)
+}
+
+/// [`intercept_alt_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
+/// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+fn intercept_alt_in_view_of(table: &[Binding], vkey: u16) -> bool {
+    table.iter().any(|b| b.chord.key == vkey && b.chord.alt)
+}
+
+/// **素通し集合のキー**（矢印 / `PageUp` / `PageDown` / `F10`）を横取りすべきか（#1575）。
+///
+/// 他の 3 レーンと違い、**vkey 単位ではなく chord + `scope` の完全一致**でしか引かない。これらの
+/// キーはコントロール既定（カーソル移動・範囲選択・展開/折りたたみ・ページ移動・メニューバー起動）
+/// が本体で、修飾フォールバックで巻き添えにすると失うものが大きすぎる——`Up` を割り当てた瞬間に
+/// `Shift+↑` の範囲選択まで奪われ、しかも `Shift+↑` は未束縛なのでフォールバックで `Up` の
+/// コマンドが動く、という形になる（`Shift` 段の巻き添え。[`intercept_in_view_of`] の注記）。
+/// 完全一致なら、**押している修飾とフォーカスに対して利用者が明示的に割り当てた 1 件がある
+/// ときだけ**奪い、無ければ従来どおりコントロール既定へ素通しする。
+///
+/// # 予約キーはここへ来ない
+///
+/// [`is_navigation_key`](super::key_mapping::is_navigation_key) には `Tab` / `Enter` /
+/// `Backspace` も載るが、これらは [`parse::is_reserved`] のカテゴリ A で
+/// [`merge`] が表へ入れないため、このレーンが引き当てることは原理的に起きない。**予約の門番が
+/// そのままこのレーンの安全装置になっている。**
+///
+/// # `Alt` 併用もここを通る
+///
+/// 素通し集合のキーは `Alt` 段も本関数で判定し、[`intercept_alt_in_view`] の vkey 単位レーンへは
+/// 渡さない。混ぜると約束が `Alt` 段でだけ破れる——`Alt+PageUp` だけを割り当てても
+/// [`command_for`] の修飾フォールバックで `Shift+Alt+PageUp` が同じコマンドになり、List 専用の
+/// 割当がツリー側の `Alt+←` まで飲み込む。既定の履歴移動（`Alt+←` / `Alt+→` は `Scope::Any`）は
+/// 完全一致で引けるので無傷だが、**`Shift+Alt+←` のようなフォールバック経由の打鍵は効かなくなる**
+/// （もともと割り当てていない chord なので、この帯では効かないほうが約束どおり）。
+pub fn intercept_exact_in_view(chord: Chord, scope: Scope) -> bool {
+    intercept_exact_in_view_of(table(), chord, scope)
+}
+
+/// [`intercept_exact_in_view`] の本体。引く束縛表を明示的に受け取る（[`command_for_in`] と同じ
+/// 理由で、グローバルな [`RESOLVED`] を触らずにマージ結果を検証できるようにするため）。
+fn intercept_exact_in_view_of(table: &[Binding], chord: Chord, scope: Scope) -> bool {
+    lookup_exact(table, chord, scope).is_some()
 }
 
 #[cfg(test)]
@@ -1521,7 +1574,7 @@ mod tests {
         use crate::presentation::keyboard::key_mapping;
         use std::collections::BTreeSet;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            VK_BACK, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_TAB, VK_UP,
+            VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
         };
 
         const DOC: &str = include_str!("../../../docs/dev/specs/operations/keyboard.md");
@@ -1531,9 +1584,9 @@ mod tests {
         /// `Ctrl` 段・`Alt` 段は帯ごと事情が違い、chord 単位で「空き」を列挙しても読者の役に
         /// 立たないため定義域から外して散文で説明する（keyboard.md の
         /// 「`Ctrl` 段・`Alt` 段」）——`Ctrl`+英字は 26 文字とも恒久予約、`Ctrl` 専用の割当は
-        /// [`intercept_ctrl_in_view`] のレーンで効くが `Ctrl`+矢印だけは
-        /// [`is_navigation_key`](key_mapping::is_navigation_key) の素通しに先に捕まる（#1575）、
-        /// `Alt`+英字はメニューバーのニーモニックを奪う、といった具合。
+        /// [`intercept_ctrl_in_view`] のレーンで効き、`Ctrl`+矢印は完全一致レーン
+        /// （[`intercept_exact_in_view`]、#1575）で効く、`Alt`+英字はメニューバーのニーモニックを
+        /// 奪う、といった具合。
         fn domain() -> Vec<Chord> {
             let keys = (0x41..=0x5Au16) // A-Z
                 .chain(0x30..=0x39u16) // 0-9
@@ -1561,44 +1614,36 @@ mod tests {
                 .collect()
         }
 
-        /// 定義域の chord は必ずこの 5 つのどれか 1 つに入る（[`classify`] が全射）。
+        /// 定義域の chord は必ずこの 4 つのどれか 1 つに入る（[`classify`] が全射）。
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         enum Class {
             /// 既定表が使っている。
             Bound,
             /// [`parse::is_reserved`] が弾く（設定に書くと起動時に警告が出る）。
             Reserved,
-            /// 予約表に載らないが、束縛テーブルより手前で経路が切れるので**割り当てても効かない**。
-            Unreachable,
             /// 完全一致の束縛は無いが、修飾フォールバックで別のコマンドへ落ちる。
             Fallback,
             /// 完全に空き。
             Free,
         }
 
-        /// 束縛テーブルより手前で経路が切れるキーか。
+        /// 素通し集合の判定は本体（[`key_mapping::is_pass_through_key`]）が単一ソース。
         ///
-        /// [`is_navigation_key`](key_mapping::is_navigation_key) に載るキーは
-        /// `ListViewKeyHandler` が**修飾を見ずに**コントロール既定へ素通しさせる。`F10` は
-        /// Windows がメニューバー起動キーとして `WM_SYSKEYDOWN` で配送するため、`Alt` 非押下の
-        /// `WM_SYSKEYDOWN` を既定処理へ委ねる `process_keydown` の手前で終わる。**`Shift+F10`
-        /// も同じく `WM_SYSKEYDOWN`**（`KF_ALTDOWN` は立たない）で、`F9` / `Shift+F9` が
-        /// `WM_KEYDOWN` で届くのと対照的——実測で確かめた。
+        /// `F10` は Windows がメニューバー起動キーとして `WM_SYSKEYDOWN` で配送するため経路が
+        /// 別で、**`Shift+F10` も同じく `WM_SYSKEYDOWN`**（`KF_ALTDOWN` は立たない）で届く。
+        /// `F9` / `Shift+F9` が `WM_KEYDOWN` なのと対照的——実測で確かめた。
         ///
-        /// `Ctrl` / `Alt` 併用はここでは判定しない——タブ操作（`Ctrl+PageUp` 等）と履歴移動
-        /// （`Alt+←`）はそれぞれ `GlobalKeyHandler` / `intercept_alt_in_view` が別途拾うため、
-        /// 同じ vkey でも到達性が違う。
-        fn is_unreachable_key(vkey: u16) -> bool {
-            key_mapping::is_navigation_key(vkey) || vkey == VK_F10.0
-        }
+        /// #1575 以前、これらは「予約表に載らないのに割り当てても効かない」帯だった（`PageUp` /
+        /// `PageDown` だけは予約されていた）。いまは完全一致レーン
+        /// （[`intercept_exact_in_view`]）が通っているので、**空きキーとして普通に割り当てられる**
+        /// ＝ [`Class::Free`] に入る。
+        use key_mapping::is_pass_through_key;
 
         fn classify(chord: Chord) -> Class {
             if BINDINGS.iter().any(|b| b.chord == chord) {
                 Class::Bound
             } else if parse::is_reserved(chord) {
                 Class::Reserved
-            } else if is_unreachable_key(chord.key) {
-                Class::Unreachable
             } else if command_for(chord, Scope::List).is_some()
                 || command_for(chord, Scope::Tree).is_some()
             {
@@ -1679,16 +1724,10 @@ mod tests {
         #[test]
         fn every_chord_in_the_domain_is_classified() {
             let domain = domain();
-            let total: usize = [
-                Class::Bound,
-                Class::Reserved,
-                Class::Unreachable,
-                Class::Fallback,
-                Class::Free,
-            ]
-            .into_iter()
-            .map(|c| classified(c).len())
-            .sum();
+            let total: usize = [Class::Bound, Class::Reserved, Class::Fallback, Class::Free]
+                .into_iter()
+                .map(|c| classified(c).len())
+                .sum();
             let unique: BTreeSet<String> =
                 domain.iter().copied().map(parse::format_chord).collect();
             assert_eq!(
@@ -1715,26 +1754,42 @@ mod tests {
             assert_documented("fallback", Class::Fallback);
         }
 
-        /// 表 3「空いて見えるが、割り当てても効かないキー」。
+        /// 素通し集合のキーは**すべて空きキーとして文書に出る**（#1575）。
+        ///
+        /// 「予約表に載らないのに効かない」帯（旧・表 3）が消えたことの等式版。1 つでも
+        /// [`Class::Reserved`] へ戻ると——あるいは既定束縛を足すと——ここが落ちて、
+        /// keyboard.md の表 1 から黙って消えるのを防ぐ。`Ctrl` 併用は定義域外なので
+        /// 修飾なしと `Shift` の 2 段だけを見る。
         #[test]
-        fn unreachable_keys_are_documented() {
-            assert_documented("unreachable", Class::Unreachable);
+        fn pass_through_keys_are_all_free() {
+            let free = classified(Class::Free);
+            for chord in domain().into_iter().filter(|c| is_pass_through_key(c.key)) {
+                // `Tab` / `Enter` / `Backspace` は `is_navigation_key` に載るが特殊段の予約。
+                if parse::is_reserved(chord) {
+                    continue;
+                }
+                assert!(
+                    free.contains(&parse::format_chord(chord)),
+                    "{chord:?} が空きキーとして分類されていない"
+                );
+            }
         }
 
-        /// 既定表が [`Class::Unreachable`] のキーを掴んでいない。
+        /// 既定表が素通し集合のキーを掴んでいない。
         ///
-        /// 掴むと「表に載っているのに無反応」になる（#1044 で `F5` が
-        /// [`is_navigation_key`](key_mapping::is_navigation_key) 側にあり更新が効かなかったのと
-        /// 同じ形）。`Ctrl` / `Alt` 併用の束縛は別経路で拾われるので対象外。
+        /// 掴むと、そのキーは完全一致レーンでしか横取りされない（#1575）ため
+        /// **`Shift` 併用など他の修飾段だけコントロール既定が残る**という非対称が既定で生まれる。
+        /// #1379 の「空いているからといって配らない」もあり、既定はどれも未束縛のままにしてある。
+        /// `Ctrl` / `Alt` 併用の束縛（タブ操作・履歴移動）は別レーンなので対象外。
         #[test]
-        fn no_default_binding_lands_on_an_unreachable_key() {
+        fn no_default_binding_lands_on_a_pass_through_key() {
             for bnd in BINDINGS {
                 if bnd.chord.ctrl || bnd.chord.alt {
                     continue;
                 }
                 assert!(
-                    !is_unreachable_key(bnd.chord.key),
-                    "既定束縛 {:?} は束縛テーブルまで届かないキーに載っている",
+                    !is_pass_through_key(bnd.chord.key),
+                    "既定束縛 {:?} は素通し集合のキーに載っている",
                     bnd.chord
                 );
             }

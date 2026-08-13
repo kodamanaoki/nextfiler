@@ -293,10 +293,13 @@ pub struct AppConfig {
     /// 記載のない chord は既定のまま。1 つの chord を書くとその chord は全フォーカス文脈で
     /// 再定義される（scope はコマンド名から導出）。不正なコマンド名・パース不能な chord・
     /// 予約キー（`/` `:` `S` 単独・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`・
-    /// `PageUp`/`PageDown` 単独・`Shift+Q`・`Alt+F4`/`Alt+Space`）への割当は起動時に
+    /// `Shift+Q`・`Alt+F4`/`Alt+Space`）への割当は起動時に
     /// `log::warn!` してスキップし、既定へフォールバックする。正典は
     /// [`parse::is_reserved`](crate::presentation::keyboard::binding::parse::is_reserved)
-    /// （`F5` は #1044 で、`F11` は #1531 で予約から外れた）。
+    /// （`F5` は #1044 で、`F11` は #1531 で、`PageUp`/`PageDown` 単独は #1575 で予約から外れた）。
+    ///
+    /// 素通し集合のキー（矢印・`PageUp`/`PageDown`・`F10`）は予約ではないが、**書いた chord
+    /// そのものを押したときだけ**効く（修飾フォールバックもフォーカス跨ぎもしない。#1575）。
     ///
     /// `folder_views` と同じく `#[serde(flatten)]` は使わず（`toml::Value::try_into` で
     /// 取りこぼすため）、`BTreeMap<String, String>` で「chord → コマンド名」として持つ。

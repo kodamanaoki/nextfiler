@@ -225,30 +225,35 @@ fn display_key(vk: u16) -> String {
 
 /// この chord が「束縛テーブルへ到達せず効かない」予約キーか（#41）。
 ///
-/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。4 系統ある:
+/// 割り当ててもコマンドとして働かないため、マージ時に警告してスキップする対象。3 系統ある:
 ///
 /// **A. `dispatch` の特殊段が先に消費する**（[`dispatch`](super::super::handler)）:
 /// - 単独（非 `Ctrl`）の `/`（即時フィルタ）・`:`（コマンドパレット）・`S`（検索モード）
 /// - `Enter` / `Esc` / `Tab` / `Backspace`（モード遷移・テキスト消費。修飾に依らず）
 /// - `Ctrl`+英字（インクリメンタルサーチ）
 ///
-/// **B. per-control ハンドラがコントロール既定へ素通しする**
-/// （[`list_view`](super::super::handlers::list_view) / [`tree_view`](super::super::handlers::tree_view)）:
-/// - 単独（非 `Ctrl`）の `PageUp` / `PageDown`。#878 で「単独押下のページ移動を温存」する
-///   ため素通しされる。`Ctrl+PageUp` / `Ctrl+PageDown`（タブ操作）は
-///   [`GlobalKeyHandler`](super::super::handlers::global) が先に拾って dispatch へ転送するため予約しない。
-///
-/// **C. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
+/// **B. [`GlobalKeyHandler`](super::super::handlers::global) がテーブルを経由せず固定コマンドを送る**:
 /// - `Shift+Q`（クラウド管理）。単独 `Q`（登録フォルダートグル）は束縛可能なので `Shift` 限定
 ///   （`Ctrl+Q` は上の `Ctrl`+英字で予約済み）。
 ///
 /// `F11`（プレビュー切替）はかつてここにあったが、#1531 の一本化で `F3` の通常束縛になり予約から
 /// 外れた。当時の判定は修飾を見なかったため `Shift+F11` / `Ctrl+F11` も塞いでいた。
 ///
-/// **D. OS がウィンドウ操作に使う `Alt` 併用キー**（#1037）:
+/// **C. OS がウィンドウ操作に使う `Alt` 併用キー**（#1037）:
 /// - `Alt+F4`（ウィンドウを閉じる）・`Alt+Space`（システムメニュー）。横取りするとこれらが
 ///   効かなくなるため、[`KeyEventFilter`](crate::presentation::key_event_filter) は
 ///   既定処理へ委ねる。
+///
+/// # かつてあったカテゴリ「per-control ハンドラが素通しするキー」（#1575 で解消）
+///
+/// 単独の `PageUp` / `PageDown` はここで予約していた。素通し集合のキー（矢印 / `PageUp` /
+/// `PageDown` / `F10`）は
+/// [`intercept_exact_in_view`](super::intercept_exact_in_view) の完全一致レーンで割り当てられる
+/// ようになったので、**予約ではなく通常の割当対象**になった。#878 の「単独押下のページ移動を温存」は
+/// 未束縛なら素通しという形で維持されている。
+///
+/// なお矢印と `F10` は当時**このカテゴリにも載っていなかった**（＝設定に書けるのに警告も出ず
+/// 効かない）。網羅漏れを予約側で塞ぐか経路を通すかの二択で、後者を採ったのが #1575。
 pub fn is_reserved(chord: Chord) -> bool {
     let k = chord.key;
     // A. 特殊段。
@@ -261,18 +266,13 @@ pub fn is_reserved(chord: Chord) -> bool {
     if chord.ctrl && (0x41..=0x5A).contains(&k) {
         return true;
     }
-    // B. per-control ハンドラが素通しするキー。PageUp/PageDown は単独のみ（Ctrl 版は
-    //    タブ操作の実束縛）。`F5` はかつてここにあったが、#1044 で更新コマンドの実束縛になった。
-    if !chord.ctrl && (k == VK_PRIOR.0 || k == VK_NEXT.0) {
-        return true;
-    }
-    // C. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。`F11`（プレビュー切替）は
+    // B. GlobalKeyHandler がテーブルを経由せず固定コマンドを送るキー。`F11`（プレビュー切替）は
     //    かつてここにあったが、#1531 の一本化で `F3` へ寄せたため予約から外れた（修飾を見ない
     //    判定だったので `Shift+F11` / `Ctrl+F11` も巻き添えで予約されていた）。
     if k == KEY_Q && chord.shift && !chord.ctrl {
         return true;
     }
-    // D. OS がウィンドウ操作に使う Alt 併用キー。
+    // C. OS がウィンドウ操作に使う Alt 併用キー。
     if chord.alt && (k == VK_F4.0 || k == VK_SPACE.0) {
         return true;
     }
@@ -397,10 +397,7 @@ mod tests {
         assert!(is_reserved(Chord::plain(VK_RETURN.0)));
         assert!(is_reserved(Chord::plain(VK_ESCAPE.0)));
         assert!(is_reserved(Chord::plain(VK_TAB.0)));
-        // 単独のページ移動キー（per-control ハンドラが素通しする）。
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_NEXT, VK_PRIOR};
-        assert!(is_reserved(Chord::plain(VK_PRIOR.0)));
-        assert!(is_reserved(Chord::plain(VK_NEXT.0)));
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F11;
         // GlobalKeyHandler が固定コマンドを送る Shift+Q。
         assert!(is_reserved(Chord::shift(KEY_Q)));
         // F11 は #1531 でここから外れた（プレビューは F3 の通常束縛へ一本化）。修飾を見ない
@@ -414,6 +411,39 @@ mod tests {
         // Alt なしの F4 / Space は従来どおり（Ctrl+F4 はタブを閉じる実束縛、Space は選択トグル）。
         assert!(!is_reserved(Chord::ctrl(VK_F4.0)));
         assert!(!is_reserved(Chord::plain(VK_SPACE.0)));
+    }
+
+    /// 素通し集合のキーは**予約でない**（#1575）。
+    ///
+    /// 矢印 / `F10` はかつて「予約表に載らないのに割り当てても効かない」状態で、単独の
+    /// `PageUp` / `PageDown` は予約だった。完全一致レーン
+    /// （[`intercept_exact_in_view`](super::super::intercept_exact_in_view)）を通したので、
+    /// **どれも普通に割り当てられる**。ここが落ちるのは予約カテゴリを復活させたとき——その場合は
+    /// レーン側も一緒に戻さないと「書けるのに効かない」へ逆戻りする。
+    ///
+    /// `Alt+PageUp` / `Alt+PageDown` も含めるのは、旧カテゴリ B の条件が `!chord.ctrl` だけで
+    /// **`Alt` 併用まで巻き込んで予約していた**ため（`Alt` レーンは当時から生きていたので、
+    /// 効くはずの chord を警告付きで捨てていた）。
+    #[test]
+    fn pass_through_keys_are_not_reserved() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DOWN, VK_F10, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+        };
+        for key in [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0, VK_F10.0] {
+            for chord in [Chord::plain(key), Chord::shift(key), Chord::ctrl(key)] {
+                assert!(!is_reserved(chord), "{chord:?} は予約であってはいけない");
+            }
+        }
+        for key in [VK_PRIOR.0, VK_NEXT.0] {
+            for chord in [
+                Chord::plain(key),
+                Chord::shift(key),
+                Chord::ctrl(key),
+                Chord::alt(key),
+            ] {
+                assert!(!is_reserved(chord), "{chord:?} は予約であってはいけない");
+            }
+        }
     }
 
     #[test]

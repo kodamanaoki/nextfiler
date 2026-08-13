@@ -1,4 +1,5 @@
-use super::{KeyHandler, KeyboardStateProvider};
+use super::{KeyHandler, KeyboardStateProvider, shift_pressed};
+use crate::presentation::keyboard::binding::Scope;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
@@ -42,8 +43,21 @@ impl KeyHandler for ListViewKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // ナビゲーションキーは通常処理を許可
+        // ナビゲーションキーは通常処理を許可する。ただし押している修飾とフォーカスに**完全一致**
+        // する割当があるときだけは横取りへ回す（#1575）。既定表はこれらのキーを束縛していないので、
+        // 利用者が `[keybindings]` に書かないかぎりここは従来どおり素通しする。
         if self.is_navigation_key(vkey) {
+            if crate::presentation::keyboard::key_mapping::intercept_pass_through_key(
+                vkey,
+                ctrl_pressed,
+                shift_pressed(provider),
+                // WM_KEYDOWN 経路には Alt 併用キーが来ない（あちらは WM_SYSKEYDOWN）。
+                false,
+                Scope::List,
+            ) {
+                send_key_event_via(provider, self.main_hwnd, vkey);
+                return true;
+            }
             return false;
         }
 
@@ -342,6 +356,66 @@ mod tests {
                 "検索中の {} が照合語へ届いていない",
                 char::from(vkey as u8)
             );
+        }
+    }
+
+    /// 素通し集合のキーは、**既定表で完全一致する束縛があるときだけ**奪われる（#1575）。
+    ///
+    /// 完全一致レーンを足したことで、これらのキーは初めて「条件つきで横取りされうる」ように
+    /// なった。既定表が非 `Ctrl` で束縛しているものは 1 つも無い
+    /// （`free_keys::no_default_binding_lands_on_a_pass_through_key`）ので、素の状態で奪われるのは
+    /// タブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` だけになる。レーンの条件を緩める変異
+    /// （完全一致を `intercept_in_view` の vkey 単位へ戻す等）はここで落ちる——`Shift+↑` や
+    /// 単押しの `PageUp` まで Forward になるため。
+    ///
+    /// `Ctrl+PageUp` / `Ctrl+PageDown` は実機では手前の `GlobalKeyHandler` が消費するので、
+    /// ここが Forward でも挙動は変わらない（転送先で引くのは同じ `IDM_TAB_PREV` /
+    /// `IDM_TAB_NEXT`）。`Ctrl` レーンが元々このキーを横取り対象と見なしていた
+    /// （`key_mapping` の `test_should_handle_in_list_view_ctrl_only_bindings`）のに、素通しの
+    /// 早期 return がその手前にあって届いていなかったのが揃った形。
+    ///
+    /// **逆向き（利用者が割り当てたら横取りされる）はここでは見られない。** 横取りの可否は
+    /// プロセス全体で 1 つの実効表（`binding::table()`）に依存し、テストからは差し替えられない
+    /// ため。そちらは束縛表を明示的に渡せる `binding::merge` 側
+    /// （`pass_through_keys_can_be_bound_and_are_intercepted` ほか）と実機検証で見ている。
+    #[test]
+    fn pass_through_keys_are_stolen_only_on_an_exact_default_binding() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F10;
+        // `F10` は WM_SYSKEYDOWN 経路（`key_event_filter`）なのでここには来ないが、
+        // 万一 WM_KEYDOWN で来ても奪わないことまで固定しておく。
+        let keys = [
+            VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_PRIOR.0, VK_NEXT.0, VK_F10.0,
+        ];
+        for vkey in keys {
+            for ctrl in [false, true] {
+                for shift in [false, true] {
+                    let main_hwnd = test_hwnd(1);
+                    let list_hwnd = test_hwnd(2);
+                    let state = create_test_state();
+                    let provider = RecordingProvider::new();
+                    if shift {
+                        provider.press_shift();
+                    }
+                    let handler = ListViewKeyHandler::new(main_hwnd);
+                    let msg = key_msg(list_hwnd, vkey);
+                    let got = outcome_of(
+                        handler.handle(vkey, ctrl, &state, &msg, &provider),
+                        provider.take_sent(),
+                    );
+                    // 既定表にあるのはタブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` だけ
+                    // （`Ctrl+Shift+PageUp` は完全一致しないので素通し）。
+                    let is_tab_op = ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
+                    let expected = if is_tab_op {
+                        Outcome::Forward(vkey)
+                    } else {
+                        Outcome::PassThrough
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "vkey={vkey:#x} ctrl={ctrl} shift={shift} の振り分けが違う"
+                    );
+                }
+            }
         }
     }
 }

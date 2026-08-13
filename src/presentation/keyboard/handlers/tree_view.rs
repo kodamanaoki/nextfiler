@@ -1,4 +1,5 @@
-use super::{KeyHandler, KeyboardStateProvider};
+use super::{KeyHandler, KeyboardStateProvider, shift_pressed};
+use crate::presentation::keyboard::binding::Scope;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
@@ -42,8 +43,21 @@ impl KeyHandler for TreeViewKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // デフォルト挙動（展開・選択）を優先
+        // デフォルト挙動（展開・選択）を優先する。完全一致の割当があるときだけ横取りへ回すのは
+        // リストと同じ（#1575）。`scope` が違うので、`Left` を一覧用コマンドへ割り当てても
+        // ツリーの折りたたみは生き残る。
         if self.is_tree_navigation_key(vkey) {
+            if crate::presentation::keyboard::key_mapping::intercept_pass_through_key(
+                vkey,
+                ctrl_pressed,
+                shift_pressed(provider),
+                // WM_KEYDOWN 経路には Alt 併用キーが来ない（あちらは WM_SYSKEYDOWN）。
+                false,
+                Scope::Tree,
+            ) {
+                send_key_event_via(provider, self.main_hwnd, vkey);
+                return true;
+            }
             return false;
         }
 
@@ -248,6 +262,47 @@ mod tests {
                 "Ctrl+{} が検索へ届いていない",
                 char::from(vkey as u8)
             );
+        }
+    }
+
+    /// ツリーでも素通し集合のキーは完全一致の束縛があるときだけ奪われる（#1575）。
+    ///
+    /// リスト側（`list_view` の
+    /// `pass_through_keys_are_stolen_only_on_an_exact_default_binding`）と対の固定。**ツリーの
+    /// `←` / `→`（折りたたみ / 展開）は矢印の中でも特に失うと痛い**ので、既定表のままでは
+    /// 1 つも奪われないことをこちら側でも見る。奪われるのは `Any` スコープのタブ操作だけ。
+    #[test]
+    fn pass_through_keys_are_stolen_only_on_an_exact_default_binding() {
+        for vkey in [
+            VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_PRIOR.0, VK_NEXT.0,
+        ] {
+            for ctrl in [false, true] {
+                for shift in [false, true] {
+                    let main_hwnd = test_hwnd(1);
+                    let tree_hwnd = test_hwnd(2);
+                    let state = create_test_state();
+                    let provider = RecordingProvider::new();
+                    if shift {
+                        provider.press_shift();
+                    }
+                    let handler = TreeViewKeyHandler::new(main_hwnd);
+                    let msg = key_msg(tree_hwnd, vkey);
+                    let got = outcome_of(
+                        handler.handle(vkey, ctrl, &state, &msg, &provider),
+                        provider.take_sent(),
+                    );
+                    let is_tab_op = ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
+                    let expected = if is_tab_op {
+                        Outcome::Forward(vkey)
+                    } else {
+                        Outcome::PassThrough
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "vkey={vkey:#x} ctrl={ctrl} shift={shift} の振り分けが違う"
+                    );
+                }
+            }
         }
     }
 }
