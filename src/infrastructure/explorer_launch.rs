@@ -35,6 +35,11 @@ const EXPLORER_PRODUCT: &str = "Explorer";
 /// 受け取った文字列を `CommandLineToArgvW` の規則で解くため——空白はもちろん、`,` を含む
 /// フォルダー名も引用しないと途中で切られる（`explorer.exe` は `/select,<パス>` のように
 /// カンマを区切りに使う）。
+///
+/// **カンマは実機で測った**（2026-08-14）。`…\1360\a,b` と `…\1360\a` を両方作ってから
+/// `CreateProcessW` へ同じ形で渡すと、引用したほうは `a,b` を開き、引用しないほうは
+/// **`a` を開いた**（起動は成功するので失敗にも見えない）。空白と違い、カンマは
+/// `CommandLineToArgvW` の段階では切れないので**引用しない実装でも一見動いてしまう**。
 fn command_line_for(dir: &Path) -> Vec<u16> {
     let mut command_line: Vec<u16> = EXPLORER.encode_utf16().collect();
     command_line.push(b' ' as u16);

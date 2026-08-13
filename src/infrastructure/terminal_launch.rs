@@ -46,6 +46,15 @@
 //! この経路の肝は**フォールバックを打ち切る条件**で、失敗の分類は
 //! [`classify_failure`] に集約してある。「居ない」以外で次候補へ進むと、UAC の同意ダイアログが
 //! 候補の数だけ連続で出る。
+//!
+//! 実機で確かめた 2 点（2026-08-14）:
+//!
+//! - **`wt.exe` のアプリ実行エイリアスは `runas` でも解決される**（昇格した Windows Terminal が
+//!   開き、非昇格プロセスからは `OpenProcess` が拒否された）。作業ディレクトリも届いている
+//!   （NextFiler を落としたあとも対象フォルダーだけが削除できず、対照のフォルダーは消せた）。
+//! - **既に昇格した Windows Terminal が動いていると、2 回目は同意を求めずそこへ載る**。
+//!   `wt.exe` が既存の昇格インスタンスへ引き渡すためで、こちらの分岐とは無関係。
+//!   キャンセルの検証をするときは、先に昇格 WT が居ないことを確かめないと**測れていない緑**になる。
 
 use crate::domain::error::AppError;
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
@@ -273,6 +282,14 @@ enum Attempt {
 /// 数だけ連続で出る」ことで、未知の失敗を素通しするとそこへ落ちる。逆に倒した場合の損は
 /// 「昇格できるはずの候補を試さない」だけで、しかも未インストールは
 /// [`ERROR_FILE_NOT_FOUND`] としてここに明示されている。
+///
+/// 2026-08-14 に実機で測った値（`ShellExecuteExW` + `runas` を直に叩いたもの）:
+///
+/// - 実在しない実行ファイル → `GetLastError` / `hInstApp` とも **2**（[`ERROR_FILE_NOT_FOUND`]）。
+///   **同意ダイアログは出ない**（存在確認が先に終わるため）＝「居ない」を次へ進めても
+///   UAC は増えない。
+/// - UAC で「いいえ」 → **1223**（[`ERROR_CANCELLED`]）。ここで打ち切ると 2 つめの
+///   同意ダイアログが出ないことを、拒否したあと `pwsh` / `powershell` が試されないことで確認した。
 fn classify_failure(win32_code: u32, message: String) -> Attempt {
     const MISSING: &[u32] = &[
         ERROR_FILE_NOT_FOUND.0,
