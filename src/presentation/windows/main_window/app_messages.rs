@@ -1073,6 +1073,7 @@ pub unsafe fn handle(
     /// 一番変わるのがそこ**なので、変化の有無を見ずに作り直す（利用者が明示的に起こした
     /// 一度きりの操作なので、畳まれ直す代償を払ってよい）。
     fn on_settings_imported(hwnd: HWND, state_ptr: *mut WindowState) {
+        log::info!("Reapplying settings after import");
         if state_ptr.is_null() {
             return;
         }

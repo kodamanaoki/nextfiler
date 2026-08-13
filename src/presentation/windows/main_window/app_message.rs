@@ -259,7 +259,8 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。
     unsafe {
-        if PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+        if let Err(e) = PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize)) {
+            log::warn!("post_app_message failed for {hwnd:?}: {e:?}");
             // 投函失敗時はキューへ渡っていないため、ここで回収して解放する。
             drop(Box::from_raw(ptr));
             false
