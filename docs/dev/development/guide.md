@@ -97,6 +97,14 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 フローの詳細は [アーキテクチャドキュメント](../architecture.md) と [非同期メッセージフロー](../architecture/async_message_flow.md) を参照。
 
+### 1.9 COM の初期化
+
+**COM の初期化は `ComScope`（`src/infrastructure/com_scope.rs`）だけで行う。** シェル API を呼ぶスレッドでは先頭に `let _com = ComScope::new();` を置き、初期化 API を直接呼ばない。UI スレッドは起動時に `OleInitialize` 済みなので、そこから開くダイアログでも同じ 1 行で足りる。
+
+自前のガードを書くと解放条件を必ず間違える（#1592 では 4 通りに分裂し、無条件解放で他人の初期化カウントを奪う形と、`S_FALSE` を解放しない形の 2 種のバグが入っていた）。初期化は成功なら回数を対応させる規約で、**「既に初期化済み」の `S_FALSE` でもカウントは増える**一方、アパートメントモデルが食い違う `RPC_E_CHANGED_MODE` では**そもそも初期化されていない**。`ComScope` はこの区別を持つ唯一の実装で、`tests/com_initialization_test.rs` が他の場所からの直接呼び出しを禁止する。
+
+`OleInitialize` / `OleUninitialize` は別の API 対で、`RegisterDragDrop`（D&D）の前提でもあるため `ComScope` では表せない。メインウィンドウが対称に扱う。
+
 ---
 
 ## 2. Git 運用ルール

@@ -311,19 +311,6 @@ fn unquote_argument(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-
-    /// テストスレッドで COM を初期化して `f` を実行する（`shortcut.rs` と同じ形）。
-    fn with_com<T>(f: impl FnOnce() -> T) -> T {
-        unsafe {
-            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let result = f();
-            if initialized {
-                CoUninitialize();
-            }
-            result
-        }
-    }
 
     /// 登録した引数を `IShellLinkW` から**そのままの長さで**読み戻せること。
     ///
@@ -337,42 +324,40 @@ mod tests {
     /// 登録側で切る前提には立てず、読み側に上限を置かないことが要件になる。
     #[test]
     fn reads_back_arguments_longer_than_a_fixed_buffer() {
-        with_com(|| {
-            // かつてのバッファ長（2,048）を明確に超える長さ。
-            let argument = format!(r"C:\{}", "a".repeat(3000));
-            let item = JumpListItem {
-                title: "長いパス".to_string(),
-                description: argument.clone(),
-                argument: argument.clone(),
-            };
-            let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
-                .expect("ショートカットを作れるべき");
-            let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
-            assert_eq!(
-                unquote_argument(&raw),
-                argument,
-                "登録した引数がそのまま戻るべき（切り詰められてはいけない）"
-            );
-        });
+        let _com = ComScope::new();
+        // かつてのバッファ長（2,048）を明確に超える長さ。
+        let argument = format!(r"C:\{}", "a".repeat(3000));
+        let item = JumpListItem {
+            title: "長いパス".to_string(),
+            description: argument.clone(),
+            argument: argument.clone(),
+        };
+        let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
+            .expect("ショートカットを作れるべき");
+        let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
+        assert_eq!(
+            unquote_argument(&raw),
+            argument,
+            "登録した引数がそのまま戻るべき（切り詰められてはいけない）"
+        );
     }
 
     /// 通常長の引数も同じ経路で往復する（`PKEY_Link_Arguments` が空を返さないことの確認）。
     /// ここが空になると削除済み項目を一切除外できず、`AppendCategory` が失敗しうる。
     #[test]
     fn reads_back_ordinary_arguments() {
-        with_com(|| {
-            for argument in [r"C:\", r"C:\My Documents", "gdrive://root:Google%20Drive"] {
-                let item = JumpListItem {
-                    title: "t".to_string(),
-                    description: argument.to_string(),
-                    argument: argument.to_string(),
-                };
-                let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
-                    .expect("ショートカットを作れるべき");
-                let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
-                assert_eq!(unquote_argument(&raw), argument, "{argument}");
-            }
-        });
+        let _com = ComScope::new();
+        for argument in [r"C:\", r"C:\My Documents", "gdrive://root:Google%20Drive"] {
+            let item = JumpListItem {
+                title: "t".to_string(),
+                description: argument.to_string(),
+                argument: argument.to_string(),
+            };
+            let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
+                .expect("ショートカットを作れるべき");
+            let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
+            assert_eq!(unquote_argument(&raw), argument, "{argument}");
+        }
     }
 
     /// 空白を含むパスが 1 引数として渡る。

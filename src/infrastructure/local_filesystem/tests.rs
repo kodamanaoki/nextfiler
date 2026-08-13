@@ -3,31 +3,12 @@
 use super::*;
 use crate::domain::file_system::{FileSystem, FileType, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+use crate::infrastructure::com_scope::ComScope;
 use std::fs::File;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::time::SystemTime;
 use tempfile::TempDir;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-
-struct ComGuard;
-
-impl ComGuard {
-    fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        ComGuard
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
 
 #[test]
 fn test_list_directory() {
@@ -128,7 +109,7 @@ fn test_list_directory_cancellation_stops_midscan() {
 
 #[test]
 fn test_create_dir() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
@@ -143,7 +124,7 @@ fn test_create_dir() {
 
 #[test]
 fn test_create_dir_recursive() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
@@ -160,7 +141,7 @@ fn test_create_dir_recursive() {
 
 #[test]
 fn test_create_dir_forward_slashes() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
@@ -182,7 +163,7 @@ fn test_create_dir_forward_slashes() {
 
 #[test]
 fn test_create_file() {
-    let _com = ComGuard::new(); // create_file uses basic fs IO but keeping structure
+    let _com = ComScope::new(); // create_file uses basic fs IO but keeping structure
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
@@ -197,7 +178,7 @@ fn test_create_file() {
 
 #[test]
 fn test_rename() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let file_path = temp_path.join("old_name.txt");
@@ -213,7 +194,7 @@ fn test_rename() {
 
 #[test]
 fn test_copy_items() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source");
@@ -244,7 +225,7 @@ fn test_copy_items() {
 
 #[test]
 fn test_copy_items_to_nonexistent_dest() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source_nonexistent");
@@ -276,7 +257,7 @@ fn test_copy_items_to_nonexistent_dest() {
 
 #[test]
 fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source_trailing");
@@ -305,7 +286,7 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
 
 #[test]
 fn test_move_items() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source");
@@ -337,7 +318,7 @@ fn test_move_items() {
 #[test]
 fn test_copy_items_tracked_reports_dest_without_overwrite() {
     // 衝突なしのコピーでは実宛先を捕捉し overwrote=false を返す（#560）。
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source");
@@ -378,7 +359,7 @@ fn copy_items_preapproved_overwrites_without_a_confirmation_dialog() {
     // フォルダー同期（#940）は上書きを実行前に承認済みなので、OS の確認ダイアログを抑止する
     // （`FOF_NOCONFIRMATION`）。抑止できていないとここでテストがブロックし、実アプリでは
     // 「プレビューを承認したのに応答待ちで同期が止まる」状態になる。
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source");
@@ -419,7 +400,7 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
     use std::sync::{Arc, Mutex};
 
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let source_dir = temp_dir.path().join("source");
     let dest_dir = temp_dir.path().join("dest");
@@ -490,7 +471,7 @@ fn copy_items_reports_byte_progress_for_a_tree() {
     use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
     use std::sync::{Arc, Mutex};
 
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let source_dir = temp_dir.path().join("source");
     let dest_dir = temp_dir.path().join("dest");
@@ -550,7 +531,7 @@ fn copy_items_reports_byte_progress_for_a_tree() {
 
 #[test]
 fn test_move_items_tracked_reports_dest() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();
     let source_dir = temp_path.join("source");
@@ -581,7 +562,7 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
     // 同名フォルダーへのコピーは Explorer 同様 OS がマージする（#576）。宛先フォルダー固有の
     // ファイル（コピー元に無いもの）は温存され、コピー元のファイルが追加される。内部ファイルは
     // 衝突しない（keep.txt と new.txt）ため OS の上書き確認は出ずテストはブロックしない。
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("temp");
     let temp_path = temp_dir.path();
 
@@ -622,7 +603,7 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
 
 #[test]
 fn test_delete_items() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let file_path = temp_path.join("test_delete.txt");
@@ -641,7 +622,7 @@ fn test_delete_items() {
 fn test_delete_items_permanently() {
     // ローカル FS は FOF_ALLOWUNDO を外せるため恒久削除を宣言する。
     assert!(LocalFileSystem::new().supports_permanent_delete());
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -668,7 +649,7 @@ fn test_delete_items_permanently() {
 
 #[test]
 fn test_update_last_modified() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let file_path = temp_path.join("test_timestamp.txt");
@@ -756,7 +737,7 @@ fn test_read_timestamps_roundtrips_created_and_modified() {
 
 #[test]
 fn test_duplicate_item() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
     let file_path = temp_path.join("original.txt");
@@ -774,7 +755,7 @@ fn test_duplicate_item() {
 
 #[test]
 fn test_compress_items() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -814,7 +795,7 @@ fn test_compress_items() {
 
 #[test]
 fn test_extract_items() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -856,7 +837,7 @@ fn test_extract_items() {
 fn extract_items_uses_the_code_page_given_to_the_filesystem() {
     use crate::tests::zip_fixtures::{SJIS_NIHONGO_TXT, make_zip_with_raw_entry_names};
 
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let zip_path = temp_dir.path().join("sjis.zip");
     make_zip_with_raw_entry_names(&zip_path, &[(SJIS_NIHONGO_TXT, b"content")]);
@@ -955,7 +936,7 @@ fn test_list_directory_non_existent() {
 fn test_rename_collision_auto_renames() {
     // FOF_RENAMEONCOLLISION により、移動先に同名ファイルが存在しても操作は成功し
     // 自動で別名が付けられる（上書きはしない）
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -1005,7 +986,7 @@ fn test_rename_case_only_change_succeeds() {
     // 区別しないので、宛先は「自分自身」であり衝突ではない。ここが `FOF_RENAMEONCOLLISION`
     // の衝突と判定されると `PHOTO (2).JPG` が出来てしまい、一括リネームの大文字小文字変換
     // （#938）が丸ごと壊れる。その回帰を FS 層で固定する。
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -1034,7 +1015,7 @@ fn test_rename_case_only_change_succeeds() {
 
 #[test]
 fn test_rename_nonexistent_source_returns_error() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -1052,7 +1033,7 @@ fn test_rename_nonexistent_source_returns_error() {
 fn test_delete_items_only_nonexistent_path_returns_error() {
     // SHCreateItemFromParsingName は存在しないパスでも Shell アイテムを生成するが、
     // PerformOperations でファイルが見つからずエラーになる
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -1070,7 +1051,7 @@ fn test_delete_items_only_nonexistent_path_returns_error() {
 fn test_delete_items_continues_after_nonexistent_path() {
     // 存在しないパスと存在するパスが混在した場合、PerformOperations は成功し
     // 存在するファイルは削除される（個別の失敗は全体エラーを引き起こさない）
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -1091,7 +1072,7 @@ fn test_delete_items_continues_after_nonexistent_path() {
 
 #[test]
 fn test_update_timestamps_nonexistent_file_returns_error() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
 
@@ -1208,7 +1189,7 @@ fn to_drive_relative(path: &Path) -> PathBuf {
 // そこから取ったパスを使う操作（リネーム・削除・コピー）がすべて失敗していた。
 #[test]
 fn test_list_directory_drive_relative_path() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let root = temp_dir.path().to_path_buf();
     std::fs::write(root.join("a.txt"), "a").expect("Failed to create file");
@@ -1248,7 +1229,7 @@ fn test_list_directory_drive_relative_path() {
 // 受け入れ条件の「`X:` を渡されても項目パスが `X:\name` になる」を直接見る。
 #[test]
 fn test_list_directory_drive_letter_only() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fs = LocalFileSystem::new();
 
     // 実行環境のドライブレターを使う（CI 固有のドライブ構成に依存しない）
@@ -1279,7 +1260,7 @@ fn test_list_directory_drive_letter_only() {
 // 欠いたまま返すと下流の書き込みが壊れる。
 #[test]
 fn test_create_returns_normalized_path() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let root = temp_dir.path().to_path_buf();
     let fs = LocalFileSystem::new();
@@ -1303,7 +1284,7 @@ fn test_create_returns_normalized_path() {
 // 意味を失い（`..` → 空 → パターン `\*`）、まったく別のディレクトリを列挙してしまう。
 #[test]
 fn test_list_directory_keeps_relative_path_meaning() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let fs = LocalFileSystem::new();
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -1479,7 +1460,7 @@ fn test_get_long_path_name_keeps_lone_surrogate() {
 // コピー（`IFileOperation`）が同じ名前で通り、Undo 用の実宛先まで捕捉できること。
 #[test]
 fn test_copy_lone_surrogate_item() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let src = create_lone_surrogate_file(temp_dir.path(), "copy.txt");
     let dest_dir = temp_dir.path().join("dest");
@@ -1524,7 +1505,7 @@ fn test_copy_lone_surrogate_item() {
 // ——Undo が別のファイルを消しにいく。
 #[test]
 fn test_copy_two_items_differing_only_in_lone_surrogate() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let src_dir = temp_dir.path().join("src");
     std::fs::create_dir(&src_dir).expect("Failed to create src dir");
@@ -1581,7 +1562,7 @@ fn test_copy_two_items_differing_only_in_lone_surrogate() {
 // ごみ箱内アイテムの parsing 名も同じ経路で受け取るため、こちらは削除の側から見る。
 #[test]
 fn test_trash_lone_surrogate_item_is_undoable() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let path = create_lone_surrogate_file(temp_dir.path(), "trash.txt");
 
@@ -1603,7 +1584,7 @@ fn test_trash_lone_surrogate_item_is_undoable() {
 // 恒久削除が同じ名前で通ること（ごみ箱を汚さない側で見る）。
 #[test]
 fn test_permanently_delete_lone_surrogate_item() {
-    let _com = ComGuard::new();
+    let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let path = create_lone_surrogate_file(temp_dir.path(), "delete.txt");
 

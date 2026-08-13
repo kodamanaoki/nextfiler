@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SWP_NOACTIVATE,
@@ -267,17 +267,14 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
 
 /// フォルダー選択ダイアログを表示してパスを返す
 fn show_folder_browser(parent: HWND) -> Option<String> {
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, CoUninitialize,
-    };
+    use crate::infrastructure::com_scope::ComScope;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{
         FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
     };
     unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let should_uninit = hr == S_OK;
-        let result = (|| -> Option<String> {
+        let _com = ComScope::new();
+        (|| -> Option<String> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let _ = dialog.SetOptions(FOS_PICKFOLDERS);
@@ -296,10 +293,6 @@ fn show_folder_browser(parent: HWND) -> Option<String> {
                 }
                 Err(_) => None,
             }
-        })();
-        if should_uninit {
-            CoUninitialize();
-        }
-        result
+        })()
     }
 }

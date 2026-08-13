@@ -53,12 +53,11 @@ fn test_create_dir_creates_directory() {
 }
 ```
 
-`LocalFileSystem` を使う場合は COM の初期化が必要:
+`LocalFileSystem` を使う場合は COM の初期化が必要。初期化は `ComScope` に集約してあるので、
+自前のガードを書かずにテストの先頭で 1 行置く:
 
 ```rust
-fn init_com() {
-    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
-}
+let _com = ComScope::new();
 ```
 
 **書くべき場面:** Win32 API 依存の操作（ファイル作成・削除・コピー・属性変更）の動作確認
@@ -152,7 +151,7 @@ Win32 API を呼び出すコードを含むテストは他プラットフォー�
 **Win32 API を使うテストのチェックリスト:**
 - `tests/` に置く（`src/` 内 `#[cfg(test)]` ではなく）
 - `use windows::...` のインポートが必要な場合は `Cargo.toml` の `dev-dependencies` を確認する
-- COM を使う場合は `CoInitializeEx` / `CoUninitialize` を各テスト関数で呼ぶ
+- COM を使う場合は各テスト関数の先頭で `let _com = ComScope::new();`（初期化 API を直接呼ばない）
 - `tempfile` で一時ディレクトリを作成し、テスト後は自動削除されることを確認する
 
 ---
