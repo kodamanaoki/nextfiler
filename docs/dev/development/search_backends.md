@@ -390,13 +390,16 @@ Explorer のごみ箱の検索も平坦。
 | 条件 | 理由 |
 | --- | --- |
 | `content:` | シェル項目に読み取り経路（`open_read`）が無い |
-| `after:`（`modified_since`） | シェルの列挙は更新日時を返さない（`last_modified` が常に `None`, #1564 の残件） |
 | `empty:folders` | 「実質空」は配下の再帰的な構成を見ないと決まらない |
 
-**`after:` を黙って引き受けてはいけない。** `SearchMatcher` は「更新日時が取れない項目は条件を
-満たすと確認できない」として除外するので、エラーも出さずに**必ず 0 件**になる。ごみ箱項目の
-更新日時が取れるようになったら（`PKEY_DateDeleted` 等）この宣言を見直す——その合図として、
-`shell_filesystem.rs` の `shell_listings_carry_no_timestamp` が前提を等式で固定してある。
+**答えを出せない条件を黙って引き受けてはいけない。** `SearchMatcher` は「条件を満たすと確認
+できない項目」を除外するので、引き受けるとエラーも出さずに**必ず 0 件**になる。
+
+`after:`（`modified_since`）は #1564 の時点ではこの表に載っていた——シェルの列挙が更新日時を
+返さず `last_modified` が常に `None` だったため。#1571 で `PKEY_DateModified` から値が入るように
+なり、拒否の根拠そのものが無くなったので引き受ける側へ移した。`shell_filesystem.rs` の
+`the_matcher_keeps_items_that_carry_a_timestamp` が「日時があれば残り、無ければ落ちる」という
+非対称を両方向で固定しており、これが判断の根拠そのものになっている。
 
 #### 結果項目からの復元・完全削除
 

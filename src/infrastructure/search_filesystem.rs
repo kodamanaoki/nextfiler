@@ -697,8 +697,9 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
             .as_searchable()
             .is_some_and(|s| s.supports_search(&base_path, query));
         if !capable {
-            // 引き受けられない条件（content / after / empty:folders）。黙って落とすと、
-            // `after:` は「更新日時が取れない項目は除外」で**静かに 0 件**になる（#1564 の残件）。
+            // 引き受けられない条件（content / empty:folders）。黙って落とすと、条件を
+            // 満たすと確認できない項目が `SearchMatcher` に落とされ**静かに 0 件**になる。
+            // （`after:` は #1571 で列挙が更新日時を載せるようになり、引き受ける側へ移った）
             return Err(AppError::SearchUnsupported(crate::fl!(
                 "search-unsupported-recycle-condition"
             )));
@@ -2219,9 +2220,11 @@ mod tests {
             name.to_string(),
             PathBuf::from(format!(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\{mangled}")),
             FileType::File,
-            0,
-            // シェルの列挙は更新日時を返さない（#1564 の残件）。
-            None,
+            4096,
+            // シェルの列挙はサイズと更新日時を載せる（#1571）。**実在しない形を fixture に
+            // 置かない**——0 / `None` のままにすると、この mock を使うテストが「値が無い前提」
+            // でも通ってしまう（#1572 の教訓）。
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200)),
             0,
         )
     }
@@ -2459,19 +2462,21 @@ mod tests {
         );
     }
 
-    /// 引き受けられない条件（`content:` / `after:` / `empty:folders`）は、**再帰走査へ落とさず**
-    /// 理由を返す。
+    /// 引き受けられない条件（`content:` / `empty:folders`）は、**再帰走査へ落とさず**理由を返す。
     ///
     /// クラウド（[`CloudSearchBackend`]）は走査という代替手段があるので落とすが、ごみ箱には
-    /// それが無い。とくに `after:` を黙って引き受けると、シェルが更新日時を返さないせいで
-    /// `SearchMatcher` が全件を落とし、**エラーもなく 0 件**になる（#1564 の残件）。
+    /// それが無い。黙って引き受けると、条件を満たすと確認できない項目を `SearchMatcher` が
+    /// 全件落とし、**エラーもなく 0 件**になる。
+    ///
+    /// 条件は**実際に非対応であり続けるもの**を使う。`after:` は #1571 で引き受ける側へ移った
+    /// ので、ここに残すと `capable=false` という実装があり得ない組み合わせを固定することになる。
     #[test]
     fn recycle_bin_backend_reports_conditions_it_cannot_answer() {
         let mock = RecycleBinMock::new(false, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
         let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())));
         let result = backend.create(
             &recycle_bin_base(),
-            &SearchQuery::parse_omnibar_text("report after:2026-01-01"),
+            &SearchQuery::parse_omnibar_text("report content:needle"),
         );
         assert!(
             matches!(result, Err(AppError::SearchUnsupported(_))),
