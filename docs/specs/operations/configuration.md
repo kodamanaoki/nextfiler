@@ -781,7 +781,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 13 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 14 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -790,21 +790,26 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── 言語 (idx=1)
   ├── 表示 (idx=2)
   ├── ビューア (idx=3)
-  └── ユーザーコマンド (idx=4)
-外観 (idx=5)
-  ├── テーマ (idx=6)
-  └── フォント (idx=7)
-登録フォルダー (idx=8)
-クラウド (idx=9)
-  ├── 全般 (idx=10)
-  ├── Google Drive (idx=11)
-  └── Box (idx=12)
+  ├── ユーザーコマンド (idx=4)
+  └── migemo (idx=5)
+外観 (idx=6)
+  ├── テーマ (idx=7)
+  └── フォント (idx=8)
+登録フォルダ (idx=9)
+クラウド (idx=10)
+  ├── 全般 (idx=11)
+  ├── Google Drive (idx=12)
+  └── Box (idx=13)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
 > 並び順は「ツリーの表示順」「パネル index」「OK 時の `write_to_config` の走査順」を兼ねる。
 > 走査順に意味を持たせないため、同じ config セクションを触るパネルは clone-modify-write する
 > 規約になっている（[3.3](#33-保存フロー)）。
+
+上のツリー図とカテゴリ数、[3.2](#32-各パネルの責務) の表は `tests/settings_category_doc_test.rs` が
+`CATEGORIES` と突き合わせており、カテゴリを足したり並べ替えたりしたまま文書を直し忘れると
+`cargo test` が落ちる（#1594。表示名は `i18n_key` を ja カタログで解決したもので照合する）。
 
 エントリは `{ id, i18n_key, parent, make_panel }` を持ち、`settings_dialog.rs` の共通走査が
 コンテナ生成・ツリー挿入（`parent` の `id` 参照で親子を解決）・子を持つノードの展開・
@@ -850,15 +855,20 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス（連番を数値として比較） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` |
 | ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| 外観 (5) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (6) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
-| フォント (7) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (8) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (9) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (10) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (11) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
-| Box (12) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| migemo (5) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (6) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (7) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
+| フォント (8) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダ (9) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (10) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (11) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (12) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (13) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
 
+> カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。ツリーの「登録フォルダ」だけ
+> 長音符が無いのは実装のとおりで、他の UI 文字列（`dialog-registered-folders-title` など）は
+> 「登録フォルダー」。この表記ゆれ自体は #1595 で追う。
+>
 > 「一般」「外観」「クラウド」はツリーの親ノードとして機能するのみで、専用コントロールを持たない。
 > `CATEGORIES` 上は `make_panel: None` で、パネル自体は他と同様に生成されるが
 > `EmptyPanel`（`panel.rs`）で中身は空。
@@ -868,7 +878,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 パネルは `RegisteredFolderManager` を介して追加・削除・並べ替えを行い、ダイアログ内で即座にリストへ
 反映する。
 
-> ボタンを持つパネル（登録フォルダー・ビューア・ユーザーコマンド）は、子ボタンの `WM_COMMAND` が
+> ボタンを持つパネル（登録フォルダー・ビューア・ユーザーコマンド・migemo）は、子ボタンの `WM_COMMAND` が
 > コンテナ止まりでダイアログ本体へ届かないため、コンテナをサブクラス化して転送する。対象は
 > `settings_dialog.rs` 側の index リストではなく各パネルの `forwards_commands()` の申告で決まる
 > （`on_command` を実装するパネルは必ずこれも `true` にする）。
