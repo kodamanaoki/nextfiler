@@ -137,6 +137,14 @@ impl FsInvalidationController {
             "background tab {tab_index} of pane {pane_index} was open on an invalidated file system; going home"
         );
         tab.navigator.relocate_without_listing(Self::home());
+        // **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
+        // 探して当てるので、退避前に始まった列挙が後から届くと、隠れたタブでも
+        // `commit_navigation` が走って **`current_path` / `current_fs` を旧接続へ戻してしまう**
+        // （実行中の I/O は完走してよい規約なので、この完了は現実に起こる）。`request_navigation`
+        // が新しい列挙を投入するときと同じ後始末で、ジョブ側も止める——手放したエンドポイントを
+        // 読み続ける理由が無い。
+        let cancelled = tab.in_flight_listing.take();
+        tab.streaming_listing = None;
         // 積んである復帰・追従ヒントは退避前の場所のもの。残すと、切り替えたあとのホームの
         // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
         tab.select_after_op = None;
@@ -144,6 +152,14 @@ impl FsInvalidationController {
         tab.pending_create_rename = None;
         // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
         pane.refresh_tab_label(tab_index);
+        // タブのスピナー（#679）を今の in-flight に合わせる（上で落としたぶんが消える）。
+        pane.sync_tab_loading();
+
+        if let Some(job) = cancelled
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(job);
+        }
     }
 
     fn home() -> VirtualPath {
@@ -218,6 +234,82 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&current_fs_of(&state, background), &released),
             "手放した接続の FS を掴んだままにしてはいけない"
+        );
+    }
+
+    /// **退避の直前に始まっていた列挙の結果が、後から届いてタブを旧接続へ引き戻さない**
+    /// （PR#1601 レビュー P1）。
+    ///
+    /// `handle_list_dir_complete` は全ペイン × 全タブを job_id で探して当てるので、隠れた
+    /// タブでも `commit_navigation` が走って `current_path` / `current_fs` を結果のものへ
+    /// 戻してしまう。実行中の I/O は完走してよい規約（受け入れ条件）なので、この完了は
+    /// 現実に起こる。**退避で in-flight を落としていないと、ここが旧 FS を復活させる。**
+    ///
+    /// 見るのは「`in_flight_listing` が None であること」ではなく**完了を実際に流し込んだ
+    /// 結果**。前者だけだと、照合が job_id 以外の条件に変わったときに素通りする。
+    #[test]
+    fn a_listing_that_finishes_after_the_sweep_cannot_pull_the_tab_back() {
+        use crate::application::job_manager::ListDirCompletion;
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::presentation::windows::window_state::{
+            DirectoryListingController, NavigationController,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            released.clone(),
+        );
+
+        // 退避の直前に列挙が走っている状態を、実際にジョブを投入して作る（job_id を決め打ちすると
+        // 照合の相手が本物でなくなる）。投入はアクティブタブに対して行われるので、いったん
+        // 前面にしてから背面へ戻す。完了通知は `HWND` 越しなのでテストでは自動配送されず、
+        // in-flight は立ったまま残る。
+        state.ui.pane_manager.panes[0].active_tab_index = background;
+        NavigationController::navigate_refresh(&mut state, 0, None);
+        let job = state.ui.pane_manager.panes[0].tabs[background]
+            .in_flight_listing
+            .expect("列挙が投入されているべき");
+        state.ui.pane_manager.panes[0].active_tab_index = 0;
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        // 切断前に始まっていた列挙が、いま成功して返ってきた。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND::default(),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: sftp("nas.local", 22),
+                result: Ok(PreparedListing {
+                    path: sftp("nas.local", 22),
+                    fs: released.clone(),
+                    items: Vec::new(),
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: None,
+                }),
+            },
+        );
+
+        assert_eq!(
+            current_path_of(&state, background),
+            FsInvalidationController::home(),
+            "後着の列挙結果でタブを旧接続へ戻してはいけない"
+        );
+        assert!(
+            !Arc::ptr_eq(&current_fs_of(&state, background), &released),
+            "後着の列挙結果で旧 FS を掴み直してはいけない"
         );
     }
 
