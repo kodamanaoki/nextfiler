@@ -2,7 +2,10 @@
 
 use crate::domain::{
     error::AppError,
-    file_system::{FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem},
+    file_system::{
+        FileItem, FileSystem, FileType, ListingSink, SearchableFileSystem, ShellActionFileSystem,
+    },
+    virtual_path::{SearchQuery, is_recycle_bin_parsing_name},
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -226,6 +229,10 @@ impl FileSystem for ShellFileSystem {
         Some(self)
     }
 
+    fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
+        Some(self)
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }
@@ -343,6 +350,55 @@ impl ShellFileSystem {
             }
         }
         Ok(())
+    }
+}
+
+/// ごみ箱を基点にした検索（#1586）。
+///
+/// この FS が引き受けるのは**ごみ箱だけ**で、他のシェル名前空間（PC / ネットワーク /
+/// コントロールパネル）は従来どおり「この場所では検索できません」のまま。ごみ箱を特別扱い
+/// するのは、そこが**シェルを通してしか元の名前を見られない唯一の場所**だから——実体は
+/// `C:\$Recycle.Bin\…\$R0AK2OO.txt` のような難読名で、ローカル FS で走査しても目的の
+/// ファイルは名前で見つけられない（#1564 の実測表）。
+///
+/// # なぜ再帰せず平坦に列挙するのか
+///
+/// **復元できる単位はごみ箱直下の項目だけ**（`undelete` verb は削除された 1 エントリに
+/// 対する操作で、その中身のファイルには存在しない）。削除されたフォルダーの中まで降りると
+/// 「一覧に出るのに戻せない」項目が並び、#1326 が潰した「押せるのに実らない」状態を
+/// 作り直すことになる。Explorer のごみ箱の検索も平坦。
+impl SearchableFileSystem for ShellFileSystem {
+    /// ごみ箱を基点とし、かつ**平坦な列挙だけで答えを出せる条件**のときだけ真。
+    ///
+    /// 引き受けない条件と、その理由:
+    ///
+    /// - `content:` — シェル項目に読み取り経路（`open_read`）が無い。
+    /// - `after:`（`modified_since`）— シェルの列挙は更新日時を返さない（`last_modified` は
+    ///   常に `None`, #1564 の残件）。[`SearchMatcher`](crate::domain::virtual_path::SearchMatcher)
+    ///   は「更新日時が取れない項目は条件を満たすと確認できない」として除外するので、
+    ///   引き受けると**黙って 0 件**になる。条件を落とさず、使えないことを伝える側に倒す。
+    /// - `empty:folders` — 「実質空」は配下の再帰的な構成を見ないと決まらない。
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        if !is_recycle_bin_parsing_name(&base.to_string_lossy()) {
+            return false;
+        }
+        query.content.is_empty() && query.modified_since.is_none() && !query.empty_folders
+    }
+
+    /// ごみ箱を 1 段だけ列挙して sink へ流す。
+    ///
+    /// 条件の照合は呼び出し元（`SearchFileSystem` の `FilteringSink`）が
+    /// [`SearchMatcher`](crate::domain::virtual_path::SearchMatcher) で行う契約なので、ここは
+    /// 絞らずそのまま渡す。`list_directory` と同じ 1 回のバッチで返る（実測 3300 件超で
+    /// 0.3 秒, #1564）。
+    fn search(
+        &self,
+        base: &Path,
+        _query: &SearchQuery,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.list_directory(base, sink, cancel)
     }
 }
 
@@ -598,6 +654,87 @@ mod tests {
         assert_eq!(
             mapped_bits, SFGAO_QUERY_MASK,
             "SFGAO_QUERY_MASK(0x{SFGAO_QUERY_MASK:08X}) と変換対象(0x{mapped_bits:08X}) が食い違う"
+        );
+    }
+
+    // ─── ごみ箱を基点にした検索の能力宣言（#1586）──────────────────────────
+    //
+    // `supports_search` は純粋な判定（COM を触らない）ので、実装そのものをここで突く。
+    // バックエンド側（`search_filesystem.rs`）はこの答えにどう従うかだけをテストする。
+
+    use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+
+    fn bin_path() -> PathBuf {
+        PathBuf::from(RECYCLE_BIN_PARSING_NAME)
+    }
+
+    #[test]
+    fn only_the_recycle_bin_is_searchable_through_the_shell() {
+        let fs = ShellFileSystem::new();
+        let q = SearchQuery::new("report");
+        assert!(fs.supports_search(&bin_path(), &q));
+        // GUID の大小文字で判定が変わらない（config から小文字で戻る経路がある）。
+        assert!(fs.supports_search(&PathBuf::from(RECYCLE_BIN_PARSING_NAME.to_lowercase()), &q));
+        // ごみ箱の中のフォルダーも同じ扱い（解析名に GUID を含む）。
+        assert!(fs.supports_search(
+            &PathBuf::from(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder")),
+            &q
+        ));
+
+        // 他のシェル名前空間（PC / ネットワーク）は引き受けない。引き受けると、全ドライブを
+        // シェル越しに走査する検索が黙って走る。
+        assert!(!fs.supports_search(
+            &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+            &q
+        ));
+        assert!(!fs.supports_search(
+            &PathBuf::from("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),
+            &q
+        ));
+        // `$Recycle.Bin` の実体を開いていてもシェル名前空間ではない。
+        assert!(!fs.supports_search(&PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21"), &q));
+    }
+
+    /// 平坦な列挙では答えが出せない条件は引き受けない。**とくに `after:`**——シェルの列挙は
+    /// 更新日時を返さないため（`last_modified` が常に `None`, #1564 の残件）、引き受けると
+    /// `SearchMatcher` が全件を落として**エラーもなく 0 件**になる。
+    #[test]
+    fn conditions_that_need_more_than_a_flat_listing_are_declined() {
+        let fs = ShellFileSystem::new();
+        for text in [
+            "report content:needle",
+            "report after:2026-01-01",
+            "report empty:folders",
+        ] {
+            assert!(
+                !fs.supports_search(&bin_path(), &SearchQuery::parse_omnibar_text(text)),
+                "`{text}` は平坦な列挙では答えを出せない"
+            );
+        }
+        // 名前と種類は項目名だけで判定できるので通す。
+        assert!(fs.supports_search(
+            &bin_path(),
+            &SearchQuery::parse_omnibar_text("report type:image")
+        ));
+    }
+
+    /// シェルの列挙が更新日時を返さないという前提そのものを固定する。ここが将来
+    /// `PKEY_DateDeleted` 等で埋まったら `after:` を引き受けられるようになるので、
+    /// **この等式が落ちたときが `supports_search` を見直す合図**になる。
+    #[test]
+    fn shell_listings_carry_no_timestamp() {
+        let item = FileItem::new(
+            "report.txt".into(),
+            PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R0AK2OO.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        let query = SearchQuery::parse_omnibar_text("report after:2020-01-01");
+        assert!(
+            !query.matcher().matches(&item),
+            "更新日時の無い項目は `after:` を満たすと確認できないため除外される"
         );
     }
 }

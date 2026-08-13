@@ -621,6 +621,75 @@ impl SearchBackendProvider for CloudSearchBackend {
     }
 }
 
+/// ごみ箱（シェル名前空間）を基底とする検索バックエンド（#1586）。
+///
+/// ごみ箱は `VirtualPath::Shell` なので、[`RecursiveWalkSearchBackend`]（絶対ローカル基底）
+/// にも [`CloudSearchBackend`]（クラウド基底）にも当たらず、**検索そのものが
+/// [`AppError::SearchUnsupported`] で終わっていた**——「検索結果に復元の導線が出ない」の前に
+/// 「検索結果が出ない」だったのが #1586 の実態。
+///
+/// 集め方は基底 FS（`ShellFileSystem`）の
+/// [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) に任せる
+/// （＝ごみ箱を 1 段だけ列挙する）。再帰走査（[`SearchStrategy::Walk`]）に落とさないのは、
+/// 復元できる単位がごみ箱直下の項目だけだから——理由の詳細は
+/// `ShellFileSystem` の `SearchableFileSystem` 実装のコメントを参照。
+///
+/// **能力の宣言は基底 FS だけが持つ。** どの条件を引き受けられるかをここに書き写すと、
+/// FS 側の宣言と二重管理になってドリフトする（`SearchableFileSystem` のドキュメント参照）。
+/// このバックエンドは `supports_search` の答えにのみ従い、偽なら**再帰走査へは落とさず**
+/// 理由を返す——ごみ箱では走査という代替手段が無いため。
+pub struct RecycleBinSearchBackend {
+    /// 基底 `VirtualPath` を、それを読める FS（`ShellFileSystem`）へ解決する入口。
+    resolver: Arc<dyn SearchBaseResolver>,
+}
+
+impl RecycleBinSearchBackend {
+    pub fn new(resolver: Arc<dyn SearchBaseResolver>) -> Self {
+        Self { resolver }
+    }
+}
+
+impl SearchBackendProvider for RecycleBinSearchBackend {
+    /// 基底がごみ箱（またはその配下）なら引き受ける。**クエリ条件はここで見ない**——
+    /// 可否は基底 FS の能力宣言が決めるので、条件で外すと同じ判断が 2 箇所に載る。
+    fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
+        base.is_recycle_bin()
+    }
+
+    fn create(
+        &self,
+        base: &VirtualPath,
+        query: &SearchQuery,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        if !base.is_recycle_bin() {
+            return Err(AppError::InvalidPath(format!(
+                "recycle bin search backend supports only the recycle bin: {}",
+                base.to_string_lossy()
+            )));
+        }
+        let base_fs = self.resolver.resolve_base(base)?;
+        // シェルの解析名（`::{645FF040-…}`）。ごみ箱は URL 化せずこの形のまま
+        // `SHCreateItemFromParsingName` へ渡る。
+        let base_path = base.to_fs_path();
+        let capable = base_fs
+            .as_searchable()
+            .is_some_and(|s| s.supports_search(&base_path, query));
+        if !capable {
+            // 引き受けられない条件（content / after / empty:folders）。黙って落とすと、
+            // `after:` は「更新日時が取れない項目は除外」で**静かに 0 件**になる（#1564 の残件）。
+            return Err(AppError::SearchUnsupported(crate::fl!(
+                "search-unsupported-recycle-condition"
+            )));
+        }
+        Ok(Arc::new(SearchFileSystem::with_server_search(
+            base_fs,
+            base_path,
+            query.clone(),
+            LOCAL_LOCATION_SEPARATOR,
+        )))
+    }
+}
+
 /// 検索バックエンドの登録済みレジストリを構築する（先頭一致で評価）。
 ///
 /// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651）。より
@@ -631,6 +700,7 @@ pub fn build_search_backends(
     base_resolver: Arc<dyn SearchBaseResolver>,
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
+        Arc::new(RecycleBinSearchBackend::new(base_resolver.clone())),
         Arc::new(CloudSearchBackend::new(base_resolver)),
         Arc::new(RecursiveWalkSearchBackend::new(local_fs)),
     ]
@@ -2106,5 +2176,243 @@ mod tests {
         let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["report.txt"]);
+    }
+
+    // ─── ごみ箱基点の検索（#1586）──────────────────────────────────────────
+
+    use crate::domain::file_system::ShellActionFileSystem;
+    use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+
+    fn recycle_bin_base() -> VirtualPath {
+        VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string())
+    }
+
+    /// ごみ箱の一覧が返す項目。**`path` は難読化された実体パス**（`SIGDN_DESKTOPABSOLUTEPARSING`）
+    /// で、名前だけが元のファイル名（`SIGDN_PARENTRELATIVEFORUI`）——#1564 の実測どおり。
+    /// この食い違いが「ローカル FS で `$Recycle.Bin` を走査しても目的の物は見つからない」理由。
+    fn bin_item(name: &str, mangled: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\{mangled}")),
+            FileType::File,
+            0,
+            // シェルの列挙は更新日時を返さない（#1564 の残件）。
+            None,
+            0,
+        )
+    }
+
+    /// ごみ箱を平坦に列挙し、復元（シェル操作）も引き受ける基底 FS のスタブ。
+    ///
+    /// `capable` は実 `ShellFileSystem::supports_search` の答えを外から与えるための旗で、
+    /// 判定そのもののテストは実装側（`shell_filesystem.rs`）が持つ。ここで見たいのは
+    /// **バックエンドがその答えにどう従うか**。
+    struct RecycleBinMock {
+        capable: bool,
+        listing: Vec<FileItem>,
+        searched: std::sync::Mutex<Vec<PathBuf>>,
+        listed: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl RecycleBinMock {
+        fn new(capable: bool, listing: Vec<FileItem>) -> Arc<Self> {
+            Arc::new(Self {
+                capable,
+                listing,
+                searched: std::sync::Mutex::new(Vec::new()),
+                listed: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl FileSystem for RecycleBinMock {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.listed.lock().unwrap().push(path.to_path_buf());
+            if !self.listing.is_empty() {
+                sink.push_batch(self.listing.clone());
+            }
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _path: &Path) -> Result<FileItem, AppError> {
+            Err(AppError::PathNotFound(String::new()))
+        }
+        fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
+            Some(self)
+        }
+        fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
+            Some(self)
+        }
+    }
+
+    impl SearchableFileSystem for RecycleBinMock {
+        fn supports_search(&self, _base: &Path, _query: &SearchQuery) -> bool {
+            self.capable
+        }
+        fn search(
+            &self,
+            base: &Path,
+            _query: &SearchQuery,
+            sink: &mut dyn ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.searched.lock().unwrap().push(base.to_path_buf());
+            self.list_directory(base, sink, cancel)
+        }
+    }
+
+    impl ShellActionFileSystem for RecycleBinMock {
+        fn execute(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn edit(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn show_properties(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn restore_items(
+            &self,
+            _paths: &[PathBuf],
+            _window: Option<isize>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn restore_all_items(&self, _window: Option<isize>) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn empty_recycle_bin(&self, _window: Option<isize>) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    /// 基底がごみ箱なら引き受ける。他のシェル名前空間・ローカル・クラウドは引き受けない
+    /// （引き受けてしまうと、PC やネットワークの検索がシェル越しの列挙に化ける）。
+    #[test]
+    fn recycle_bin_backend_supports_only_the_bin() {
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None));
+        let q = SearchQuery::new("x");
+        assert!(backend.supports(&recycle_bin_base(), &q));
+        // 条件では外さない（可否の宣言は基底 FS が持つ）。
+        assert!(backend.supports(
+            &recycle_bin_base(),
+            &SearchQuery::parse_omnibar_text("content:needle")
+        ));
+        // 別のシェル名前空間（PC）。
+        assert!(!backend.supports(
+            &VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
+            &q
+        ));
+        assert!(!backend.supports(&abs_local_base(), &q));
+        assert!(!backend.supports(&dropbox_base(), &q));
+    }
+
+    /// レジストリはごみ箱基底をこのバックエンドで受ける。**#1586 の実態はここ**——登録前は
+    /// どのバックエンドも `Shell` を引き受けず、検索そのものが「この場所では検索できません」で
+    /// 終わっていた（＝結果一覧が出ないので、導線の判定を直しても届かない）。
+    #[test]
+    fn registry_routes_the_recycle_bin_to_the_recycle_bin_backend() {
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let base = recycle_bin_base();
+        let q = SearchQuery::new("x");
+        let hit = backends
+            .iter()
+            .position(|b| b.supports(&base, &q))
+            .expect("ごみ箱基底を引き受けるバックエンドが登録されているべき");
+        // 既存の 2 つ（クラウド・再帰走査）はどちらもごみ箱を引き受けない。先頭一致で
+        // 選ばれたのが専用バックエンドであることを、後続が全て非対応であることで固定する。
+        assert!(
+            backends[hit + 1..].iter().all(|b| !b.supports(&base, &q)),
+            "ごみ箱を引き受けるバックエンドは 1 つだけであるべき"
+        );
+        // 逆向き: 絶対ローカル基底がごみ箱バックエンドに先取りされていない（先頭に積んだので
+        // 順序を誤ると通常の検索がすべてシェル越しになる）。
+        assert!(!backends[hit].supports(&abs_local_base(), &q));
+    }
+
+    /// 平坦な列挙で答えを出せる条件なら、基底 FS の検索能力へ回す。
+    ///
+    /// 観測点は**起点として渡るパスがシェルの解析名であること**。ここが `search://…` や
+    /// 正規 URL になると `SHCreateItemFromParsingName` が解決できず、型は通るのに 0 件になる。
+    #[test]
+    fn recycle_bin_backend_searches_the_bin_flat_through_the_shell() {
+        let mock = RecycleBinMock::new(
+            true,
+            vec![
+                bin_item("report.txt", "$R0AK2OO.txt"),
+                bin_item("memo.txt", "$R0EJWML.txt"),
+            ],
+        );
+        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let search_fs = backend
+            .create(&recycle_bin_base(), &SearchQuery::new("report"))
+            .unwrap();
+
+        let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["report.txt"]);
+
+        let searched = mock.searched.lock().unwrap();
+        assert_eq!(searched.len(), 1, "ごみ箱を 1 度だけ列挙するべき");
+        assert_eq!(searched[0], PathBuf::from(RECYCLE_BIN_PARSING_NAME));
+
+        // 結果の `path` は難読化された実体パスのまま——復元（`undelete` verb）はこの形を取る。
+        assert_eq!(
+            items[0].path,
+            PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R0AK2OO.txt")
+        );
+    }
+
+    /// 引き受けられない条件（`content:` / `after:` / `empty:folders`）は、**再帰走査へ落とさず**
+    /// 理由を返す。
+    ///
+    /// クラウド（[`CloudSearchBackend`]）は走査という代替手段があるので落とすが、ごみ箱には
+    /// それが無い。とくに `after:` を黙って引き受けると、シェルが更新日時を返さないせいで
+    /// `SearchMatcher` が全件を落とし、**エラーもなく 0 件**になる（#1564 の残件）。
+    #[test]
+    fn recycle_bin_backend_reports_conditions_it_cannot_answer() {
+        let mock = RecycleBinMock::new(false, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
+        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let result = backend.create(
+            &recycle_bin_base(),
+            &SearchQuery::parse_omnibar_text("report after:2026-01-01"),
+        );
+        assert!(
+            matches!(result, Err(AppError::SearchUnsupported(_))),
+            "got {:?}",
+            result.err()
+        );
+        assert!(
+            mock.searched.lock().unwrap().is_empty() && mock.listed.lock().unwrap().is_empty(),
+            "非対応と宣言した基底を走査で舐め直してはいけない"
+        );
+    }
+
+    /// 検索結果の FS が**シェル操作の能力を見せる**こと（#1586 の導線の実行側）。
+    ///
+    /// 復元（`FileOperationController::handle_restore_items`）は**現在地の FS**へ
+    /// `as_shell_actionable()` を尋ねる。ここが `None` だと、メニューに「元に戻す」が出ても
+    /// 押した瞬間に何も起きない——#1326 が潰した「押せるのに実らない」の再来になる。
+    #[test]
+    fn recycle_bin_search_results_expose_shell_actions_for_restore() {
+        let mock = RecycleBinMock::new(true, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
+        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock)));
+        let search_fs = backend
+            .create(&recycle_bin_base(), &SearchQuery::new("report"))
+            .unwrap();
+        assert!(
+            search_fs.as_shell_actionable().is_some(),
+            "検索結果からも復元できるよう、シェル操作の能力を基底へ委譲すべき"
+        );
     }
 }

@@ -531,6 +531,9 @@ error-unsupported = Unsupported operation.
 # Toasts are a single 320-logical-px line with end ellipsis; keep these short.
 error-search-unsupported = {$message}
 search-unsupported-cloud-content = Content search is unavailable here
+# The Recycle Bin is listed one level deep through the shell, which reports neither file
+# contents nor timestamps (#1586). Content, date and empty-folder conditions cannot be answered.
+search-unsupported-recycle-condition = Cannot use this condition in the Recycle Bin
 search-unsupported-base = Cannot search from this location
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
 # A shell namespace item that does not support enumeration (#1572). Toasts end-ellipsize, so the

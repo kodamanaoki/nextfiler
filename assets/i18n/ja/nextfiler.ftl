@@ -529,6 +529,9 @@ error-unsupported = サポートされていない操作です。
 # トーストは幅 320 論理 px の単一行・末尾省略なので、いずれも全角 18 文字程度に収めること。
 error-search-unsupported = {$message}
 search-unsupported-cloud-content = クラウドでは内容検索を使えません
+# ごみ箱はシェル越しに 1 段だけ列挙する（#1586）。中身も更新日時も取れないため、内容・
+# 更新日時・空フォルダーの条件は答えを出せない。
+search-unsupported-recycle-condition = ごみ箱ではこの条件で検索できません
 search-unsupported-base = この場所では検索できません
 error-overwrite-unsupported = 保存先が上書きに対応していないため、{$name} を上書きできません。別名でコピー／移動するか、宛先の項目を先に削除してください。
 # 列挙に対応しないシェル名前空間の項目（#1572）。トーストは末尾省略なので、省略で消えてよい

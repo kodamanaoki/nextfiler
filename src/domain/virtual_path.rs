@@ -34,6 +34,18 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 /// 以前は 3 箇所に GUID リテラルが散っていた（#1326）。
 pub const RECYCLE_BIN_PARSING_NAME: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
+/// シェルの解析名がごみ箱（またはその配下）を指すか。
+///
+/// [`VirtualPath::is_recycle_bin`] と、FS 境界の生パス文字列しか持たない側
+/// （`ShellFileSystem::supports_search`, #1586）が**同じ 1 つの比較**を共有するための単一定義。
+/// 解析名の GUID は Shell が大文字で返すが、config から復元したパスなど小文字で来る経路も
+/// あるので大文字化して比較する。
+pub fn is_recycle_bin_parsing_name(parsing_name: &str) -> bool {
+    parsing_name
+        .to_ascii_uppercase()
+        .contains(RECYCLE_BIN_PARSING_NAME)
+}
+
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
 #[derive(Debug, Clone)]
@@ -443,13 +455,27 @@ impl VirtualPath {
         matches!(self, Self::Shell(_))
     }
 
-    /// ごみ箱（シェル名前空間）またはその配下かどうか（#1326）。
+    /// **ごみ箱の文脈にいるか**（#1326 / #1586）。復元・全復元・ごみ箱を空にする、および
+    /// 一覧のコンテキストメニューの出し分けは、すべてこの 1 つの述語に乗る。
     ///
-    /// ごみ箱に入ったフォルダーの中へも降りられるため、ルートの一致ではなく**含む**で見る。
-    /// 解析名の GUID は Shell が大文字で返すが、config から復元したパスなど小文字で来る
-    /// 経路もあるので大文字化して比較する。
+    /// 真になるのは 2 つ:
+    ///
+    /// - ごみ箱（シェル名前空間）そのもの、およびその配下。ごみ箱に入ったフォルダーの中へも
+    ///   降りられるため、ルートの一致ではなく**含む**で見る（[`is_recycle_bin_parsing_name`]）。
+    /// - **ごみ箱を基点にした検索結果**（`search://shell://::{645FF040-…}?q=…`, #1586）。
+    ///   検索結果のカレントは [`Search`](Self::Search) なので、ここを透過させないと
+    ///   ごみ箱の中を検索して目的の項目を見つけても復元へ到達できない。
+    ///
+    /// **判定対象は「場所」であって「パスの形」ではない。** 真だからといって
+    /// [`to_fs_path`](Self::to_fs_path) がシェルの解析名を返すとは限らない——検索結果では
+    /// `search://…` の URL が返る。シェル API へ渡す解析名が要る場面では
+    /// [`search_base`](Self::search_base) で基点まで降りること。
     pub fn is_recycle_bin(&self) -> bool {
-        matches!(self, Self::Shell(s) if s.to_ascii_uppercase().contains(RECYCLE_BIN_PARSING_NAME))
+        match self {
+            Self::Shell(s) => is_recycle_bin_parsing_name(s),
+            Self::Search { base, .. } => base.is_recycle_bin(),
+            _ => false,
+        }
     }
 
     /// SharePoint関連かどうか
