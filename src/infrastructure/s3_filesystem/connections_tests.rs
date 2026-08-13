@@ -47,6 +47,60 @@ fn test_endpoint_profile_omits_empty_access_key() {
     assert_eq!(profile.path, None);
 }
 
+/// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+const TEST_HOST: &str = "s3-registry-test.invalid";
+
+/// #1329: 切断はキャッシュから外すだけで、保存済み接続は残す。
+#[test]
+fn test_registry_disconnect_keeps_the_saved_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    let profile = endpoint_profile(TEST_HOST, 443, "AKIA1", true);
+
+    // save_credentials=false: プロファイル JSON（一時パス）だけを書き、DPAPI は触らない。
+    conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    assert!(ConnectionRegistry::is_mounted(&conns, &profile));
+
+    ConnectionRegistry::disconnect(&conns, &profile);
+    assert!(!ConnectionRegistry::is_mounted(&conns, &profile));
+    assert_eq!(
+        ConnectionRegistry::list(&conns).len(),
+        1,
+        "切断で保存済み接続が消えてはいけない"
+    );
+}
+
+/// #1329: 同じエンドポイントの別アカウントを巻き添えにしない
+/// （S3 の identity はアクセスキー ID まで含む）。
+#[test]
+fn test_registry_forget_keeps_the_other_account_on_the_same_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let conns = connections(dir.path());
+    conns
+        .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+        .unwrap();
+    conns
+        .register(TEST_HOST, 443, true, access_key("AKIA2"), false)
+        .unwrap();
+    assert_eq!(ConnectionRegistry::list(&conns).len(), 2);
+
+    ConnectionRegistry::forget(&conns, &endpoint_profile(TEST_HOST, 443, "AKIA1", true)).unwrap();
+
+    let rest = ConnectionRegistry::list(&conns);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(
+        rest[0].username.as_deref(),
+        Some("AKIA2"),
+        "別アカウントは残る: {rest:?}"
+    );
+    assert!(ConnectionRegistry::is_mounted(
+        &conns,
+        &endpoint_profile(TEST_HOST, 443, "AKIA2", true)
+    ));
+}
+
 /// S3 はアクセスキー方式のみ。他の資格情報種別は署名を組めないので手前で弾く。
 #[test]
 fn test_only_access_key_credentials_are_accepted() {

@@ -252,6 +252,7 @@ cmd-dropbox-logout = Dropbox からログアウト
 cmd-box-login = Box にログイン
 cmd-box-logout = Box からログアウト
 cmd-cloud-manage = クラウド接続の管理
+cmd-connection-manage = 接続の管理
 cmd-nav-up = 上へ
 cmd-nav-back = 戻る
 cmd-nav-forward = 進む
@@ -1006,6 +1007,26 @@ cloud-connections-service-dropbox = Dropbox
 cloud-connections-service-box = Box
 cloud-connections-service-other = その他
 cloud-connection-edit-error-invalid-url = このURLはクラウドストレージとして認識できません。SharePoint（.sharepoint.com/sites/…）またはOneDrive（onedrive.live.com 等）のURLを入力してください。Google DriveのパスはツリービューのGoogle Driveフォルダーから右クリックで登録してください。
+
+# 接続の管理ダイアログ（SFTP / FTP / WebDAV / S3、#1329）
+menu-connection-manage = 接続の管理(&N)...
+connections-dialog-title = 接続の管理
+connections-col-protocol = プロトコル
+connections-col-endpoint = 接続先
+connections-col-status = 状態
+connections-status-connected = 接続中
+connections-status-disconnected = 未接続
+connections-btn-new = 新規
+connections-btn-edit = 編集
+connections-btn-disconnect = 切断
+connections-btn-forget = 削除
+connections-new-sftp = SFTP...
+connections-new-ftp = FTP / FTPS...
+connections-new-webdav = WebDAV...
+connections-new-s3 = S3 / S3 互換...
+connections-forget-confirm-title = 保存済み接続の削除
+connections-forget-confirm-message = 「{$endpoint}」を削除します。接続設定・保存された資格情報・ホスト鍵／サーバー証明書の信頼記録がすべて消えます。この操作は元に戻せません。削除しますか？
+connections-error-forget-failed = 保存済み接続を削除できませんでした: {$message}
 
 # フォルダー同期（#940）
 progress-operation-sync-scan = 差分を調べています...

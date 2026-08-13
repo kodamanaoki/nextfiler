@@ -253,6 +253,7 @@ cmd-dropbox-logout = Sign out of Dropbox
 cmd-box-login = Sign in to Box
 cmd-box-logout = Sign out of Box
 cmd-cloud-manage = Manage Cloud Connections
+cmd-connection-manage = Manage Connections
 cmd-nav-up = Up
 cmd-nav-back = Back
 cmd-nav-forward = Forward
@@ -1012,6 +1013,26 @@ cloud-connections-service-dropbox = Dropbox
 cloud-connections-service-box = Box
 cloud-connections-service-other = Other
 cloud-connection-edit-error-invalid-url = The URL is not recognized as a cloud storage path. Please enter a SharePoint (.sharepoint.com/sites/...) or OneDrive (onedrive.live.com, etc.) URL. Google Drive paths are registered via the tree view.
+
+# Connections management dialog (SFTP / FTP / WebDAV / S3, #1329)
+menu-connection-manage = Manage Con&nections...
+connections-dialog-title = Manage Connections
+connections-col-protocol = Protocol
+connections-col-endpoint = Endpoint
+connections-col-status = Status
+connections-status-connected = Connected
+connections-status-disconnected = Not connected
+connections-btn-new = New
+connections-btn-edit = Edit
+connections-btn-disconnect = Disconnect
+connections-btn-forget = Delete
+connections-new-sftp = SFTP...
+connections-new-ftp = FTP / FTPS...
+connections-new-webdav = WebDAV...
+connections-new-s3 = S3 / S3-compatible...
+connections-forget-confirm-title = Delete Saved Connection
+connections-forget-confirm-message = Delete "{$endpoint}". Its connection settings, saved credentials, and trusted host key / server certificate record will all be removed. This cannot be undone. Delete it?
+connections-error-forget-failed = Could not delete the saved connection: {$message}
 
 # Folder synchronization (#940)
 progress-operation-sync-scan = Scanning for differences...

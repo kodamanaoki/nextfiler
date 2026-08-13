@@ -13,6 +13,7 @@
 //! サーバーへは単一ユーザーで接続するため、この制限は許容する。
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::{Credential, CredentialKind};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
@@ -38,7 +39,10 @@ pub struct SftpConnections {
     /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
     repository: SftpConnectionRepository,
     /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
-    cache: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    ///
+    /// 値を `Arc<dyn FileSystem>` ではなく具象型で持つのは、切断（#1329）でプールの
+    /// [`ConnectionFileSystem::disconnect`] を呼ぶため。型消去は取り出すときに行う。
+    cache: RwLock<HashMap<String, Arc<ConnectionFileSystem<SftpProvider>>>>,
 }
 
 impl Default for SftpConnections {
@@ -49,7 +53,11 @@ impl Default for SftpConnections {
 
 /// (host, port, user) から SFTP のエンドポイントプロファイルを組み立てる。
 /// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
-fn endpoint_profile(host: &str, port: u16, user: &str) -> ConnectionProfile {
+///
+/// SFTP の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
+/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
+/// プロファイルを使う（判定側で identity の規則を書き写すと必ずずれる）。
+pub fn endpoint_profile(host: &str, port: u16, user: &str) -> ConnectionProfile {
     ConnectionProfile {
         scheme: SFTP_SCHEME.to_string(),
         host: host.to_string(),
@@ -115,8 +123,12 @@ impl SftpConnections {
         SftpProvider::new(self.runtime(), self.known_hosts.clone())
     }
 
-    /// プロファイルと資格情報から遅延接続の [`FileSystem`] を構築する（この時点では繋がない）。
-    fn build_fs(&self, profile: &ConnectionProfile, credential: Credential) -> Arc<dyn FileSystem> {
+    /// プロファイルと資格情報から遅延接続の FS を構築する（この時点では繋がない）。
+    fn build_fs(
+        &self,
+        profile: &ConnectionProfile,
+        credential: Credential,
+    ) -> Arc<ConnectionFileSystem<SftpProvider>> {
         let pool = ConnectionPool::new(self.new_provider(), profile.clone(), Some(credential));
         Arc::new(ConnectionFileSystem::new(pool))
     }
@@ -171,6 +183,11 @@ impl SftpConnections {
         self.repository.upsert_profile(&profile)?;
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
+        } else {
+            // 「保存しない」は**状態の宣言**であって「何もしない」ではない。以前保存した
+            // `.dat` を残すと、接続を編集してチェックを外しても古いパスワード／鍵で再起動後も
+            // 自動再接続できてしまう（#1329 のレビュー指摘）。
+            self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, credential);
         self.cache
@@ -180,7 +197,7 @@ impl SftpConnections {
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（将来の接続一覧 UI 用）。
+    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -228,6 +245,47 @@ impl SftpConnections {
     }
 }
 
+impl ConnectionRegistry for SftpConnections {
+    fn list(&self) -> Vec<ConnectionProfile> {
+        SftpConnections::list(self)
+    }
+
+    fn is_mounted(&self, profile: &ConnectionProfile) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .contains_key(&profile.credential_key())
+    }
+
+    fn disconnect(&self, profile: &ConnectionProfile) {
+        let removed = self
+            .cache
+            .write()
+            .unwrap()
+            .remove(&profile.credential_key());
+        if let Some(fs) = removed {
+            // ペイン／タブが `Arc` を掴んだままでも、プールのアイドルセッションは閉じられる。
+            fs.disconnect();
+        }
+    }
+
+    /// 秘密情報とホスト鍵を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    ///
+    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
+    /// 同じ操作をやり直せなくなり、消したかった資格情報やホスト鍵が孤児として残る。
+    fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        ConnectionRegistry::disconnect(self, profile);
+        self.repository.delete_credential(profile)?;
+        if let Some(port) = profile.port {
+            // known_hosts のキーも `host:port` だが、SFTP の identity は (sftp, host, port) で
+            // ストアを使うのも SFTP だけなので、同じキーを共有する別プロファイルは存在しない
+            // （FTP / WebDAV は 2 スキームで 1 ストアを共有するため巻き添えの判定が要る）。
+            self.known_hosts.remove(&profile.host, port)?;
+        }
+        self.repository.delete_profile(profile)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +319,79 @@ mod tests {
         // ポートが違えば別キー。
         let c = endpoint_profile("host", 2222, "alice").credential_key();
         assert_ne!(a, c);
+    }
+
+    /// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+    const TEST_HOST: &str = "sftp-registry-test.invalid";
+
+    fn test_credential() -> Credential {
+        Credential::UsernamePassword {
+            username: "u".to_string(),
+            domain: None,
+            password: "p".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_registry_disconnect_keeps_the_saved_connection() {
+        // #1329: 切断は「今のセッションを手放す」だけで、保存済み接続は消さない。
+        let (_d, h) = temp_holder();
+        let profile = endpoint_profile(TEST_HOST, 22, "u");
+
+        assert!(
+            !ConnectionRegistry::is_mounted(&h, &profile),
+            "登録前は未接続"
+        );
+
+        // save_credentials=false: プロファイル JSON（一時パス）だけを書き、DPAPI は触らない。
+        h.register(TEST_HOST, 22, "u", test_credential(), false)
+            .unwrap();
+        assert!(ConnectionRegistry::is_mounted(&h, &profile));
+        assert_eq!(ConnectionRegistry::list(&h).len(), 1);
+
+        ConnectionRegistry::disconnect(&h, &profile);
+        assert!(!ConnectionRegistry::is_mounted(&h, &profile));
+        assert_eq!(
+            ConnectionRegistry::list(&h).len(),
+            1,
+            "切断で保存済み接続が消えてはいけない"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_removes_profile_and_host_key() {
+        // #1329: 削除は切断に加えてプロファイルと TOFU 記録まで消す。
+        let (_d, h) = temp_holder();
+        let profile = endpoint_profile(TEST_HOST, 22, "u");
+
+        h.register(TEST_HOST, 22, "u", test_credential(), false)
+            .unwrap();
+        h.trust_host_key(TEST_HOST, 22, "SHA256:abc").unwrap();
+        // 巻き添えを検出するための別エンドポイント（同じホストの別ポート）。
+        h.trust_host_key(TEST_HOST, 2222, "SHA256:other").unwrap();
+
+        ConnectionRegistry::forget(&h, &profile).unwrap();
+
+        assert!(!ConnectionRegistry::is_mounted(&h, &profile));
+        assert!(ConnectionRegistry::list(&h).is_empty());
+        assert!(
+            h.known_hosts().get(TEST_HOST, 22).is_none(),
+            "ホスト鍵の記録も消える"
+        );
+        assert_eq!(
+            h.known_hosts().get(TEST_HOST, 2222).as_deref(),
+            Some("SHA256:other"),
+            "別ポートのホスト鍵は巻き添えにしない"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_unknown_endpoint_succeeds() {
+        // 一覧に無いエントリへの削除は冪等（二重クリックや別セッションとの競合で起きうる）。
+        let (_d, h) = temp_holder();
+        let profile = endpoint_profile(TEST_HOST, 22, "u");
+        ConnectionRegistry::forget(&h, &profile).unwrap();
+        assert!(ConnectionRegistry::list(&h).is_empty());
     }
 
     #[test]

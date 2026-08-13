@@ -13,11 +13,14 @@
 //! 資格情報を保持する。
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, TrustedCertsStore};
+use crate::infrastructure::cert_tofu::{
+    CapturedCert, CertMode, TrustedCertsStore, trust_record_is_shared_with_other_profile,
+};
 use crate::infrastructure::webdav_filesystem::client::{
     WEBDAV_DEFAULT_PORT_HTTP, WEBDAV_DEFAULT_PORT_HTTPS, WebDavClient,
 };
@@ -48,7 +51,11 @@ pub fn default_port(secure: bool) -> u16 {
 
 /// (secure, host, port, user) から WebDAV のエンドポイントプロファイルを組み立てる。
 /// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
-fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
+///
+/// WebDAV の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
+/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
+/// プロファイルを使う。
+pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
     ConnectionProfile {
         scheme: scheme_str(secure).to_string(),
         host: host.to_string(),
@@ -214,8 +221,12 @@ impl WebDavConnections {
         let mut profile = endpoint_profile(host, port, user, secure);
         profile.credential_kind = credential.as_ref().map(|c| c.kind());
         self.repository.upsert_profile(&profile)?;
-        if save_credentials && let Some(cred) = credential.as_ref() {
-            self.repository.save_credential(&profile, cred)?;
+        match (save_credentials, credential.as_ref()) {
+            (true, Some(cred)) => self.repository.save_credential(&profile, cred)?,
+            // 「保存しない」も「匿名に変えた」も**状態の宣言**。以前保存した `.dat` を残すと、
+            // 編集でチェックを外しても古い資格情報で再起動後も自動再接続できてしまう
+            // （#1329 のレビュー指摘）。
+            _ => self.repository.delete_credential(&profile)?,
         }
         let fs = self.build_fs(&profile, credential.as_ref())?;
         self.cache
@@ -225,7 +236,7 @@ impl WebDavConnections {
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（将来の接続一覧 UI 用）。
+    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -279,6 +290,45 @@ impl WebDavConnections {
         let fs = self.build_fs(&profile, credential.as_ref())?;
         self.cache.write().unwrap().insert(key, fs.clone());
         Ok(fs)
+    }
+}
+
+impl ConnectionRegistry for WebDavConnections {
+    fn list(&self) -> Vec<ConnectionProfile> {
+        WebDavConnections::list(self)
+    }
+
+    fn is_mounted(&self, profile: &ConnectionProfile) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .contains_key(&profile.credential_key())
+    }
+
+    /// WebDAV は HTTP のため接続プールを持たない。キャッシュから外して
+    /// [`WebDavClient`] を手放すと、reqwest が保持していたコネクションも閉じられる
+    /// （ペイン／タブが `Arc` を掴んでいる間はそちらが生き続ける）。
+    fn disconnect(&self, profile: &ConnectionProfile) {
+        self.cache
+            .write()
+            .unwrap()
+            .remove(&profile.credential_key());
+    }
+
+    /// 秘密情報と信頼記録を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    ///
+    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
+    /// 同じ操作をやり直せなくなり、消したかった資格情報や信頼記録が孤児として残る。
+    fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        ConnectionRegistry::disconnect(self, profile);
+        self.repository.delete_credential(profile)?;
+        if let Some(port) = profile.port
+            && !trust_record_is_shared_with_other_profile(&self.repository.load_all(), profile)
+        {
+            // 証明書 TOFU は `webdav` / `davs` で 1 つのストアを共有する（キーは host:port）。
+            self.trusted_certs.remove(&profile.host, port)?;
+        }
+        self.repository.delete_profile(profile)
     }
 }
 
@@ -372,6 +422,65 @@ mod tests {
         assert_eq!(profiles[0].host, "nas.local");
         assert_eq!(profiles[0].port, Some(5006));
         assert_eq!(profiles[0].scheme, "davs");
+    }
+
+    #[test]
+    fn test_registry_disconnect_keeps_the_saved_connection() {
+        // #1329: 切断はキャッシュから外すだけ。保存済み接続は残り、次の解決で作り直される。
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let profile = endpoint_profile("cloud.example.com", 443, "alice", true);
+        conns
+            .register(
+                "cloud.example.com",
+                443,
+                "alice",
+                true,
+                Some(credential()),
+                false,
+            )
+            .unwrap();
+        assert!(ConnectionRegistry::is_mounted(&conns, &profile));
+
+        ConnectionRegistry::disconnect(&conns, &profile);
+        assert!(!ConnectionRegistry::is_mounted(&conns, &profile));
+        assert_eq!(
+            ConnectionRegistry::list(&conns).len(),
+            1,
+            "切断で保存済み接続が消えてはいけない"
+        );
+    }
+
+    #[test]
+    fn test_registry_forget_removes_profile_and_cert() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let profile = endpoint_profile("webdav-registry-test.invalid", 443, "alice", true);
+        conns
+            .register(
+                "webdav-registry-test.invalid",
+                443,
+                "alice",
+                true,
+                Some(credential()),
+                false,
+            )
+            .unwrap();
+        conns
+            .trust_cert("webdav-registry-test.invalid", 443, "SHA256:ABC")
+            .unwrap();
+
+        ConnectionRegistry::forget(&conns, &profile).unwrap();
+
+        assert!(!ConnectionRegistry::is_mounted(&conns, &profile));
+        assert!(ConnectionRegistry::list(&conns).is_empty());
+        assert!(
+            conns
+                .trusted_certs()
+                .get("webdav-registry-test.invalid", 443)
+                .is_none(),
+            "サーバー証明書の信頼記録も消える"
+        );
     }
 
     #[test]

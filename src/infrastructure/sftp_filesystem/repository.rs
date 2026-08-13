@@ -58,6 +58,18 @@ impl SftpConnectionRepository {
         self.save_all(&profiles)
     }
 
+    /// 同一接続先のプロファイルを一覧から取り除いて保存する（接続管理 UI の削除、#1329）。
+    /// 該当が無ければ書き込まない（冪等）。
+    pub fn delete_profile(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        let mut profiles = self.load_all();
+        let before = profiles.len();
+        profiles.retain(|p| !p.same_endpoint(profile));
+        if profiles.len() == before {
+            return Ok(());
+        }
+        self.save_all(&profiles)
+    }
+
     /// 資格情報を DPAPI で暗号化して保存する。
     pub fn save_credential(
         &self,
@@ -125,5 +137,54 @@ mod tests {
         repo.upsert_profile(&profile("host", 2222, "carol"))
             .unwrap();
         assert_eq!(repo.load_all().len(), 2);
+    }
+
+    #[test]
+    fn test_delete_profile_removes_only_the_matching_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SftpConnectionRepository::with_profile_path(dir.path().join("sftp.json"));
+
+        repo.upsert_profile(&profile("a.example", 22, "alice"))
+            .unwrap();
+        repo.upsert_profile(&profile("b.example", 22, "bob"))
+            .unwrap();
+        // 同じホストの別ポートは別エンドポイント（巻き添えで消えてはいけない）。
+        repo.upsert_profile(&profile("a.example", 2222, "alice"))
+            .unwrap();
+        assert_eq!(repo.load_all().len(), 3);
+
+        repo.delete_profile(&profile("a.example", 22, "alice"))
+            .unwrap();
+
+        let rest = repo.load_all();
+        assert_eq!(rest.len(), 2);
+        assert!(
+            rest.iter()
+                .any(|p| p.host == "a.example" && p.port == Some(2222)),
+            "別ポートのエントリは残る: {rest:?}"
+        );
+        assert!(rest.iter().any(|p| p.host == "b.example"));
+
+        // ユーザー名は identity ではないので、違っても同じエンドポイントとして消える。
+        repo.delete_profile(&profile("b.example", 22, "carol"))
+            .unwrap();
+        assert!(!repo.load_all().iter().any(|p| p.host == "b.example"));
+    }
+
+    #[test]
+    fn test_delete_profile_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SftpConnectionRepository::with_profile_path(dir.path().join("sftp.json"));
+        repo.upsert_profile(&profile("host", 22, "alice")).unwrap();
+
+        // 存在しないエントリの削除はエラーにならず、既存を壊さない。
+        repo.delete_profile(&profile("ghost", 22, "x")).unwrap();
+        assert_eq!(repo.load_all().len(), 1);
+
+        repo.delete_profile(&profile("host", 22, "alice")).unwrap();
+        assert!(repo.load_all().is_empty());
+        // 2 回目も成功する。
+        repo.delete_profile(&profile("host", 22, "alice")).unwrap();
+        assert!(repo.load_all().is_empty());
     }
 }

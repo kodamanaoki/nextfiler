@@ -26,6 +26,6 @@ mod transfer;
 #[cfg(test)]
 mod live_server_test;
 
-pub use connections::FtpConnections;
+pub use connections::{FtpConnections, endpoint_profile};
 pub use provider::{FTP_DEFAULT_PORT, FtpProvider};
 pub use repository::FtpConnectionRepository;

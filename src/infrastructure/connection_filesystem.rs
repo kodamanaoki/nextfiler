@@ -54,6 +54,14 @@ impl<P: ConnectionProvider> ConnectionFileSystem<P> {
         &self.pool
     }
 
+    /// 保持しているアイドルセッションを閉じる（接続管理 UI の「切断」#1329）。
+    ///
+    /// この FS 自体は使い続けられる（次の操作で改めて接続する）。詳細は
+    /// [`ConnectionPool::close_idle`]。
+    pub fn disconnect(&self) {
+        self.pool.close_idle();
+    }
+
     /// [`ProgressInfo`] を組み立てて進捗コールバックへ渡す（件数ベース、バイトは 0）。
     fn emit_progress(
         &self,

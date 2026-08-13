@@ -1913,6 +1913,23 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        // #1329: SFTP / FTP / WebDAV / S3 の接続管理。`connections` を代表語に取るのは、
+        // これまでこの語で出るのが SMB とクラウドの管理だけで、接続型 FS の保存済み接続に
+        // 辿り着く手段が無かったため。
+        id: menu::IDM_NET_CONNECTIONS,
+        name: "connection-manage",
+        name_key: "cmd-connection-manage",
+        menu_key: Some("menu-connection-manage"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["connections", "disconnect"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
+    Command {
         id: menu::IDM_NET_M365_LOGIN,
         name: "m365-login",
         name_key: "cmd-m365-login",

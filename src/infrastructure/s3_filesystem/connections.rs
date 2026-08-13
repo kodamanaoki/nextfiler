@@ -20,6 +20,7 @@
 //! エンドポイントは本 Issue のスコープ外。
 
 use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
@@ -47,7 +48,11 @@ pub fn default_port(secure: bool) -> u16 {
 /// 再接続用、`path` は [`ConnectionProfile::credential_key`] が
 /// `scheme/host/port/path` からしかキーを作らないため——ここに入れないと、同じ
 /// エンドポイントの別アカウントが**同じ DPAPI ファイルを奪い合う**。
-pub(crate) fn endpoint_profile(
+///
+/// S3 の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
+/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
+/// プロファイルを使う。
+pub fn endpoint_profile(
     host: &str,
     port: u16,
     access_key_id: &str,
@@ -214,6 +219,10 @@ impl S3Connections {
         self.repository.upsert_profile(&profile)?;
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
+        } else {
+            // 「保存しない」は**状態の宣言**。以前保存した `.dat` を残すと、編集でチェックを
+            // 外しても古いシークレットキーで再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
+            self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, Some(&credential))?;
         self.cache
@@ -223,7 +232,7 @@ impl S3Connections {
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
@@ -297,6 +306,41 @@ impl S3Connections {
             .unwrap()
             .insert(profile.credential_key(), fs.clone());
         Ok(fs)
+    }
+}
+
+impl ConnectionRegistry for S3Connections {
+    fn list(&self) -> Vec<ConnectionProfile> {
+        S3Connections::list(self)
+    }
+
+    fn is_mounted(&self, profile: &ConnectionProfile) -> bool {
+        self.cache
+            .read()
+            .unwrap()
+            .contains_key(&profile.credential_key())
+    }
+
+    /// S3 は HTTP のため接続プールを持たない。キャッシュから外して [`S3Client`] を手放すと、
+    /// reqwest が保持していたコネクションも閉じられる（ペイン／タブが `Arc` を掴んでいる間は
+    /// そちらが生き続ける）。
+    fn disconnect(&self, profile: &ConnectionProfile) {
+        self.cache
+            .write()
+            .unwrap()
+            .remove(&profile.credential_key());
+    }
+
+    /// S3 は証明書 TOFU を持たない（公的 CA の検証に委ねる）ため、消すのはプロファイルと
+    /// 資格情報の 2 点。
+    ///
+    /// 資格情報を先に消し、**失敗したらプロファイルは残したまま中断する**。プロファイルを先に
+    /// （あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から同じ操作をやり直せなく
+    /// なり、消したかったシークレットキーが孤児として残る。
+    fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
+        ConnectionRegistry::disconnect(self, profile);
+        self.repository.delete_credential(profile)?;
+        self.repository.delete_profile(profile)
     }
 }
 
