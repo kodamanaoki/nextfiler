@@ -62,6 +62,25 @@ mod tests {
         }
     }
 
+    /// 現在のスレッドが COM 初期化済みかを、カウントを変えずに測る。
+    ///
+    /// 探りの `CoInitializeEx` は「未初期化＝`S_OK`（新規）／初期化済み＝`S_FALSE`」を
+    /// 区別する。探り自身がカウントを 1 増やすので、その場で 1 回返して元へ戻す。
+    ///
+    /// **測るのは解放の直後**にする。最後にカウントが 0 かどうかだけを見ると
+    /// 過剰解放を取りこぼす——0 まで落ちた後の解放は無視されるので、後段の解放が
+    /// 帳尻を合わせてしまう（この形で変異が 3 本とも緑になった）。
+    unsafe fn is_initialized() -> bool {
+        unsafe {
+            let probe = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let already = probe == S_FALSE;
+            if probe.is_ok() {
+                CoUninitialize();
+            }
+            already
+        }
+    }
+
     /// 別のアパートメントモデルで初期化済みのスレッドでは、`CoUninitialize` を**呼ばない**。
     ///
     /// `RPC_E_CHANGED_MODE` は「初期化していない」ので、それでも解放するとそのスレッドの
@@ -111,15 +130,62 @@ mod tests {
             // S_FALSE でカウント 2 → Drop で 1 へ戻るはず。
             drop(ComScope::new());
 
+            // **解放しすぎていないこと。** 外側の分が残っているので初期化済みのまま。
+            // 2 回解放する実装だとここで 0 まで落ちている。
+            assert!(is_initialized(), "ComScope が外側の初期化まで解放している");
+
             // 外側の分を返す。対応が取れていればここでカウントは 0（＝COM は落ちる）。
             CoUninitialize();
 
-            // 落ちていれば新規初期化の S_OK。`ComScope` が S_FALSE を解放し損ねていると
-            // カウントが 1 残っていて S_FALSE が返る。
-            let probe = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            assert_eq!(probe, S_OK, "ComScope が S_FALSE の初期化を解放していない");
+            // **解放し損ねていないこと。** `S_OK` のときだけ解放する実装だと
+            // カウントが 1 残っていて、まだ初期化済みに見える。
+            assert!(
+                !is_initialized(),
+                "ComScope が S_FALSE の初期化を解放していない"
+            );
+        });
+    }
 
-            CoUninitialize(); // probe の分
+    /// UI スレッドの実際の前提——`OleInitialize` 済みのスレッドでも収支が合うこと。
+    ///
+    /// 上の 2 本は外側の初期化を `CoInitializeEx` で作っているが、本アプリの UI スレッドを
+    /// 初期化しているのは `OleInitialize`（`RegisterDragDrop` の前提でもあるため）。
+    /// ダイアログのフォルダー/ファイル選択が通るのはこの組み合わせだけなので、
+    /// **同じ初期化カウントを共有していること**をここで実測する。共有していなければ
+    /// `ComScope` の解放が OLE 側の初期化を削り、UI スレッドの COM が落ちる。
+    ///
+    /// アプリを起動して同じ経路（設定ダイアログの「参照」）を通す検証も行ったが、
+    /// **過剰解放を仕込んだ対照ビルドでも同じように緑になった**（プロパティ表示など
+    /// 外から駆動できる操作は、UI スレッドの COM が落ちていても動く）。アプリ経由では
+    /// 判別できないので、収支そのものはここで見る。
+    #[test]
+    fn shares_the_initialization_count_with_ole_initialize() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+        on_fresh_thread(|| unsafe {
+            // `OleInitialize` は windows-rs では `Result` になり `S_OK` と `S_FALSE` を
+            // 区別できない。スレッドが未初期化で始まること自体は上の 2 本が `S_OK` で
+            // 確かめているので、ここでは成功したことだけを前提として置く。
+            OleInitialize(None).expect("新しいスレッドの OleInitialize は成功するはず");
+
+            // 同じカウントを共有していれば S_FALSE でカウント 2 → Drop で 1 へ戻る。
+            drop(ComScope::new());
+
+            // **これが UI スレッドで守りたい一点。** ダイアログを閉じた後も OLE 側の
+            // 初期化が生きていること（削っていれば以後のシェル API が COM 未初期化になる）。
+            assert!(
+                is_initialized(),
+                "ComScope が OleInitialize の初期化を削っている"
+            );
+
+            // OLE 側の分を返す。ここでカウントが 0 になるのが正しい収支。
+            OleUninitialize();
+
+            // 解放し損ねていればカウントが残り、まだ初期化済みに見える。
+            assert!(
+                !is_initialized(),
+                "OleInitialize と ComScope の初期化カウントの収支が合っていない"
+            );
         });
     }
 }
