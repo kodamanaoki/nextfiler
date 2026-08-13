@@ -256,7 +256,7 @@ fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
     let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(zip_err)?;
+        let entry = archive.by_index(i).map_err(zip_err)?;
         let name = entry.name().to_string();
         // 受理するのはマニフェストと `ARCHIVED_FILES` の**完全一致**だけ。ディレクトリ・
         // `../` 付き・無関係なファイルはすべてここで落ちる。
@@ -264,16 +264,20 @@ fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
         if !is_known {
             return Err(SettingsArchiveError::UnexpectedEntry(name));
         }
-        if entry.size() > MAX_ENTRY_SIZE {
-            return Err(SettingsArchiveError::EntryTooLarge {
-                name,
-                size: entry.size(),
-            });
-        }
+        // 上限は**実際に読んだ量**で判定する。`ZipFile::size()` はヘッダーの申告値で、
+        // 申告と実体が食い違うアーカイブは作れるので、それだけを見る検査は素通りする。
+        // `take` で上限 + 1 バイトまでに切り、超えた時点で落とす。
         let mut bytes = Vec::new();
         entry
+            .take(MAX_ENTRY_SIZE + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| io_err(archive_path, e))?;
+        if bytes.len() as u64 > MAX_ENTRY_SIZE {
+            return Err(SettingsArchiveError::EntryTooLarge {
+                name,
+                size: bytes.len() as u64,
+            });
+        }
         if name == MANIFEST_NAME {
             manifest_src = Some(String::from_utf8_lossy(&bytes).into_owned());
         } else {
@@ -621,6 +625,41 @@ mod tests {
         assert!(matches!(
             inspect(&archive),
             Err(SettingsArchiveError::BrokenManifest(_))
+        ));
+    }
+
+    /// 上限を超える大きさのエントリは拒否する（展開してメモリへ載せない）。
+    ///
+    /// 判定は**実際に読んだ量**で行う。`ZipFile::size()` の申告値だけを見る検査は、
+    /// 申告と実体が食い違うアーカイブを素通しする。
+    #[test]
+    fn oversized_entry_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("huge.zip");
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(MANIFEST_NAME, options).unwrap();
+        zip.write_all(
+            toml::to_string(&Manifest {
+                format_version: FORMAT_VERSION,
+                app_version: "9.9.9".into(),
+                exported_at: "t".into(),
+                files: vec!["config.toml".into()],
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("config.toml", options).unwrap();
+        // 上限 + 1 バイト。0 の並びなので圧縮後は数 KB に収まる。
+        zip.write_all(&vec![0u8; (MAX_ENTRY_SIZE + 1) as usize])
+            .unwrap();
+        zip.finish().unwrap();
+
+        assert!(matches!(
+            inspect(&archive),
+            Err(SettingsArchiveError::EntryTooLarge { .. })
         ));
     }
 

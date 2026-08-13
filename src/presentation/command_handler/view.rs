@@ -33,9 +33,14 @@ dispatch_commands! {
     }
 
     menu::IDM_SETTINGS_IMPORT => {
-        // 設定一式の読み込み（#1504）。反映（`AppMessage::SettingsImported`）の宛先も
-        // メインウィンドウなので、親と同じ `window` を渡す。
-        crate::presentation::dialogs::settings_transfer::run_import(window, window);
+        // 設定一式の読み込み（#1504）。反映は読み込みが済んでから投函する
+        // （`settings_transfer::run_import` の doc 参照）。
+        if crate::presentation::dialogs::settings_transfer::run_import(window) {
+            crate::presentation::windows::main_window::app_message::post_app_message(
+                window,
+                crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported,
+            );
+        }
     }
 
     menu::IDM_HELP_SHORTCUTS => {

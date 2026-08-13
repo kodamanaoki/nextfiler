@@ -10,6 +10,9 @@
 //! メニュー / コマンドパレット / キー割当から来るコマンド（`IDM_SETTINGS_EXPORT` /
 //! `IDM_SETTINGS_IMPORT`）。**同じ操作なので流れも 1 本にする**——確認文言や検証の順序が
 //! 入口ごとに違うと、片方だけ「確認せずに置き換える」形へ倒れうる。
+//!
+//! 分かれるのは**読み込んだ後**だけ。設定ダイアログから来た場合はダイアログを閉じてから
+//! `AppMessage::SettingsImported` を投函する（[`run_import`] の doc 参照）。
 
 use windows::Win32::Foundation::HWND;
 use windows::core::w;
@@ -34,7 +37,7 @@ pub fn run_export(window: HWND) {
     ) {
         Ok(summary) => {
             log::info!("Exported settings to {path}: {:?}", summary.files);
-            DialogHelper::show_error_message(
+            DialogHelper::show_info_message(
                 window,
                 &crate::fl!("settings-transfer-export-title"),
                 &crate::fl!("settings-transfer-export-done", path = path.clone()),
@@ -46,12 +49,11 @@ pub fn run_export(window: HWND) {
 
 /// 読み込みを実行する。実際に置き換えたら `true`。
 ///
-/// `parent_hwnd` は [`AppMessage::SettingsImported`] を投げる先＝メインウィンドウ
-/// （設定ダイアログから呼ぶときは `window` と別物になる）。
-///
-/// 戻り値を返すのは、設定ダイアログから呼んだときに**その場でダイアログを閉じる**ため
-/// （パネルのモジュールドキュメント参照）。
-pub fn run_import(window: HWND, parent_hwnd: HWND) -> bool {
+/// **`AppMessage::SettingsImported` はここでは投げない。** 反映はツリーの組み直しや
+/// ペイン構成の切り替えまで含むので、モーダル（設定ダイアログ + 完了のメッセージボックス）が
+/// 出ている最中に走らせない——投函は呼び出し側が、ダイアログを閉じた後に行う。
+/// 戻り値はそのための合図でもある。
+pub fn run_import(window: HWND) -> bool {
     let Some(path) = choose_archive_path(window, ArchiveDialogKind::Open) else {
         return false;
     };
@@ -84,11 +86,7 @@ pub fn run_import(window: HWND, parent_hwnd: HWND) -> bool {
     match settings_archive::import(&archive, &app_paths::data_dir()) {
         Ok(summary) => {
             log::info!("Imported settings from {path}: {:?}", summary.files);
-            crate::presentation::windows::main_window::app_message::post_app_message(
-                parent_hwnd,
-                crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported,
-            );
-            DialogHelper::show_error_message(
+            DialogHelper::show_info_message(
                 window,
                 &crate::fl!("settings-transfer-import-title"),
                 &crate::fl!("settings-transfer-import-done"),

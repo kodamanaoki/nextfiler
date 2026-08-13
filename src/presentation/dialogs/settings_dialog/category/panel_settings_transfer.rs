@@ -181,10 +181,16 @@ impl SettingsPanel for SettingsTransferPanel {
                 true
             }
             ID_ST_BTN_IMPORT => {
-                if settings_transfer::run_import(window, self.parent_hwnd) {
+                if settings_transfer::run_import(window) {
                     // 読み込めたらここで閉じる。OK を押せる状態を残すと、パネルが持っている
                     // 古い値が読み込んだ設定の上へ書き戻る（モジュールドキュメント参照）。
                     DialogHelper::restore_parent_and_close(window);
+                    // 反映はダイアログを閉じてから。ツリーの組み直しやペイン構成の切り替えを
+                    // 含むので、モーダルが出ている最中には走らせない。
+                    crate::presentation::windows::main_window::app_message::post_app_message(
+                        self.parent_hwnd,
+                        crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported,
+                    );
                 }
                 true
             }

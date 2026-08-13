@@ -379,6 +379,28 @@ impl DialogHelper {
         }
     }
 
+    /// 完了メッセージボックスを表示する。
+    ///
+    /// [`show_error_message`](Self::show_error_message) と分けてあるのは、あちらが
+    /// `MB_ICONERROR` を出すため——成功の知らせにエラーのアイコンが付くと、読む前に
+    /// 「失敗した」と伝わってしまう。
+    pub fn show_info_message(parent: HWND, title: &str, message: &str) {
+        use crate::utils::windows::to_pcwstr;
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+
+        let title_wide = to_pcwstr(title);
+        let msg_wide = to_pcwstr(message);
+
+        unsafe {
+            let _ = MessageBoxW(
+                Some(parent),
+                PCWSTR(msg_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
     /// はい／いいえの確認メッセージボックスを表示する。「はい」が押されたら true。
     ///
     /// TOFU の受理（未知のホスト鍵・証明書）や、保存済み接続の削除のような**元に戻せない
