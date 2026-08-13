@@ -384,19 +384,89 @@ mod tests {
         );
     }
 
+    /// 素通し集合のキー（矢印 / `PageUp` / `PageDown` / `F10`）への割当が実効表へ入り、
+    /// **完全一致レーンで横取りされる**（#1575）。
+    ///
+    /// かつては単独 `PageUp` が予約で捨てられ、矢印と `F10` は表へは入るのにどのレーンにも
+    /// 載らず届かなかった。ここでは「表に入る」だけでなく
+    /// [`intercept_exact_in_view_of`] が引けることまで見る——表に入っても引かれなければ
+    /// 何も起きないのは同じで、それが #1575 の症状そのものだった。
     #[test]
-    fn reserved_navigation_key_is_rejected() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_PRIOR;
-        // 単独 PageUp は per-control ハンドラが素通しするため予約。割当は無視される。
-        let table = build_effective(&config_with(&[("PageUp", "delete")]));
-        assert_eq!(
-            command_for_in(&table, Chord::plain(VK_PRIOR.0), Scope::List),
-            None
-        );
-        // Ctrl+PageUp（タブ操作の既定）は予約でないため元のまま残る。
+    fn pass_through_keys_can_be_bound_and_are_intercepted() {
+        use super::super::intercept_exact_in_view_of;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_LEFT, VK_PRIOR};
+        let table = build_effective(&config_with(&[
+            ("Left", "go-up"),
+            ("PageUp", "delete"),
+            ("F10", "toggle-hidden"),
+        ]));
+        for (chord, command) in [
+            (Chord::plain(VK_LEFT.0), menu::IDM_NAV_UP),
+            (Chord::plain(VK_PRIOR.0), menu::IDM_EDIT_DELETE),
+            (Chord::plain(VK_F10.0), menu::IDM_VIEW_SHOW_HIDDEN),
+        ] {
+            assert_eq!(
+                command_for_in(&table, chord, Scope::List),
+                Some(command),
+                "{chord:?} が実効表へ入っていない"
+            );
+            assert!(
+                intercept_exact_in_view_of(&table, chord, Scope::List),
+                "{chord:?} が完全一致レーンで引けない（横取りされず素通しして終わる）"
+            );
+        }
+        // Ctrl+PageUp（タブ操作の既定）は無傷。
         assert_eq!(
             command_for_in(&table, Chord::ctrl(VK_PRIOR.0), Scope::List),
             Some(menu::IDM_TAB_PREV)
+        );
+    }
+
+    /// 素通し集合のキーは**押している修飾が完全一致するときだけ**奪われる（#1575）。
+    ///
+    /// 一般のコマンドキーは `Shift+F` を割り当てると単押しの `F` まで横取りされる
+    /// （`binding_a_shift_chord_also_swallows_the_plain_key`）。同じ性質を矢印へ持ち込むと
+    /// `Up` を割り当てた瞬間に `Shift+↑` の範囲選択が失われるため、このレーンだけは
+    /// 完全一致にしてある。`intercept_exact_in_view_of` を `intercept_in_view_of` へ
+    /// 差し替える変異はここで落ちる。
+    #[test]
+    fn binding_an_arrow_does_not_swallow_its_other_modifier_steps() {
+        use super::super::intercept_exact_in_view_of;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
+        let table = build_effective(&config_with(&[("Up", "go-up")]));
+        assert!(intercept_exact_in_view_of(
+            &table,
+            Chord::plain(VK_UP.0),
+            Scope::List
+        ));
+        // Shift+↑（範囲選択）/ Ctrl+↑ は横取りされない＝コントロール既定のまま。
+        for chord in [Chord::shift(VK_UP.0), Chord::ctrl(VK_UP.0)] {
+            assert!(
+                !intercept_exact_in_view_of(&table, chord, Scope::List),
+                "{chord:?} まで奪ってはいけない"
+            );
+        }
+    }
+
+    /// 素通し集合のキーの横取りは **scope も完全一致**で決まる（#1575）。
+    ///
+    /// `Left` を一覧専用コマンドへ割り当てても、ツリーの `←`（折りたたみ）は生き残る。他の
+    /// レーンは scope を見ない（`intercept_in_view` は vkey だけ）ので、この性質はこのレーン
+    /// 固有。矢印は失ったときの痛みが桁違いに大きいため、ここだけ厳しくしてある。
+    #[test]
+    fn binding_an_arrow_in_one_scope_leaves_the_other_scope_alone() {
+        use super::super::intercept_exact_in_view_of;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT;
+        // `mark-invert` は List 専用スコープのコマンド。
+        let table = build_effective(&config_with(&[("Left", "mark-invert")]));
+        assert!(intercept_exact_in_view_of(
+            &table,
+            Chord::plain(VK_LEFT.0),
+            Scope::List
+        ));
+        assert!(
+            !intercept_exact_in_view_of(&table, Chord::plain(VK_LEFT.0), Scope::Tree),
+            "ツリーの ← は奪ってはいけない"
         );
     }
 

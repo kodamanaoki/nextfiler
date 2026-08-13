@@ -53,6 +53,16 @@ impl KeyboardStateProvider for DefaultKeyboardStateProvider {
     }
 }
 
+/// `Shift` を押下中か。
+///
+/// `ctrl_pressed` は [`KeyHandler::handle`] の引数で配られるが、`Shift` は素通し集合のキーの
+/// 完全一致レーン（#1575）でしか要らないため、必要な側がここで引く。判定は
+/// [`KeyEventFilter`](crate::presentation::key_event_filter) の `ctrl_pressed` と同じ
+/// 「最上位ビットが立っていれば押下」。
+pub fn shift_pressed(provider: &dyn KeyboardStateProvider) -> bool {
+    provider.get_key_state(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) < 0
+}
+
 /// キーイベントを処理するための共通インターフェース
 pub trait KeyHandler {
     fn handle(

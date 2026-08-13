@@ -6,9 +6,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 /// ナビゲーションキーかどうかを判定
 ///
-/// ここに載せたキーは [`ListViewKeyHandler`] が無条件で `false` を返し、リストの既定動作へ
-/// 素通しする。**束縛テーブルより先に効く**ため、コマンドを持つキーを載せてはいけない
-/// （かつて `F5` がここにあり、更新コマンドが無反応になっていた・#1044）。
+/// ここに載せたキーは [`ListViewKeyHandler`] が**既定でリストの既定動作へ素通しする**。
+/// [`should_handle_in_list_view`] の 2 レーン（vkey 単位・修飾フォールバックあり）より先に効くので、
+/// **そちらでコマンドを持たせたいキーを載せてはいけない**（かつて `F5` がここにあり、更新コマンドが
+/// 無反応になっていた・#1044）。
+///
+/// **「絶対にコマンドにならないキー」ではない**（#1575）。ここに載るキーも
+/// [`intercept_pass_through_key`] の完全一致レーンで割り当てられる——利用者が押している修飾と
+/// フォーカスに対して明示的に 1 件割り当てたときだけ、素通しをやめて dispatch へ送る。したがって
+/// ここは正確には「**完全一致の割当が無いかぎり譲るキー**」の集合。
 ///
 /// [`ListViewKeyHandler`]: super::handlers::list_view::ListViewKeyHandler
 pub fn is_navigation_key(vkey: u16) -> bool {
@@ -31,6 +37,9 @@ pub fn is_navigation_key(vkey: u16) -> bool {
 /// PageUp/Down はリストと同様に ItemListView の既定（1 ページ分フォーカス移動）へ
 /// 素通しさせる。これらを `should_handle_in_list_view` に横取りさせると `handler.rs`
 /// 側に処理が無いため no-op になり、リストとの挙動が非対称になる。
+///
+/// [`is_navigation_key`] と同じく、完全一致の割当があれば
+/// [`intercept_pass_through_key`] が横取りへ回す（#1575）。
 pub fn is_tree_navigation_key(vkey: u16) -> bool {
     vkey == VK_UP.0
         || vkey == VK_DOWN.0
@@ -38,6 +47,37 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
         || vkey == VK_RIGHT.0
         || vkey == VK_PRIOR.0
         || vkey == VK_NEXT.0
+}
+
+/// 素通し集合のキー（[`is_navigation_key`] / [`is_tree_navigation_key`]）を、押している修飾と
+/// `scope` に**完全一致**する割当があるという理由で横取りすべきか（#1575）。
+///
+/// 素通しの早期 return より手前で引く唯一の判定。ここで `true` になったキーだけがコントロール既定を
+/// 失う。判定の中身と「なぜ完全一致でなければならないか」は
+/// [`binding::intercept_exact_in_view`] に書いてある。
+///
+/// `alt` を常に `false` で組むのは、呼び出し元が **`WM_KEYDOWN` 経路**（per-control ハンドラ）か
+/// **`KF_ALTDOWN` の立っていない `WM_SYSKEYDOWN`**（単独 / `Shift` 併用の `F10`）のどちらかで、
+/// どちらも `Alt` は押されていないため。`Alt` 併用は
+/// [`binding::intercept_alt_in_view`] の別レーンが拾う。
+///
+/// [`binding::intercept_exact_in_view`]: super::binding::intercept_exact_in_view
+/// [`binding::intercept_alt_in_view`]: super::binding::intercept_alt_in_view
+pub fn intercept_pass_through_key(
+    vkey: u16,
+    ctrl_pressed: bool,
+    shift_pressed: bool,
+    scope: super::binding::Scope,
+) -> bool {
+    super::binding::intercept_exact_in_view(
+        super::binding::Chord {
+            key: vkey,
+            ctrl: ctrl_pressed,
+            shift: shift_pressed,
+            alt: false,
+        },
+        scope,
+    )
 }
 
 /// リストビューでコマンドとして処理すべきキーかどうかを判定
@@ -55,6 +95,10 @@ pub fn is_tree_navigation_key(vkey: u16) -> bool {
 /// 届かない。`Alt` 束縛は `WM_SYSKEYDOWN` で届くのでここではなく
 /// [`KeyEventFilter`](crate::presentation::key_event_filter) が
 /// [`binding::intercept_alt_in_view`] で引く。
+///
+/// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラが
+/// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、
+/// 無ければ素通しして終わる（#1575）。
 ///
 /// [`binding::intercept_in_view`]: super::binding::intercept_in_view
 /// [`binding::intercept_ctrl_in_view`]: super::binding::intercept_ctrl_in_view

@@ -46,7 +46,7 @@ src/presentation/keyboard/
 | `binding.rs` | **キー割当の単一ソース**。既定表 `BINDINGS`、コマンド名の引き当て `command_for_name`、chord の引き当て `command_for` / 横取り判定 `intercept_in_view`・`intercept_ctrl_in_view`・`intercept_alt_in_view`、実効表の解決 `init_from_config` / `table()`。コマンドごとの `scope` / `category` は `command_registry` が持つ（#1530）。 |
 | `binding/parse.rs` | chord 文字列 ⇔ `Chord` の相互変換と、予約キー判定 `is_reserved`。 |
 | `binding/merge.rs` | `config.toml` の `[keybindings]` を既定表へ重ねて実効束縛表を作る（`build_effective`）。バリデーションと警告。 |
-| `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出。修飾なし / `Shift` と `Ctrl` の 2 レーンを引く）の判定。 |
+| `key_mapping.rs` | 「コントロール既定へ素通しするキー」（`is_navigation_key` / `is_tree_navigation_key`。完全一致の割当があれば `intercept_pass_through_key` が横取りへ回す・#1575）と、「そのキーをコマンドとして横取りするか」（`should_handle_in_list_view`、束縛テーブルから導出。修飾なし / `Shift` と `Ctrl` の 2 レーンを引く）の判定。 |
 | `handlers.rs` | `KeyHandler`（キーイベント処理の共通インターフェース）と `KeyboardStateProvider`（フォーカス / キー状態の注入点。テストで差し替える）のトレイト定義。 |
 | `handlers/` | `KeyHandler` を実装したフォーカス先ごとの前段。`KeyEventFilter` がフォーカスから 1 つ選んで呼ぶ。 |
 
@@ -67,13 +67,17 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
     │       ListView / TreeView / AddressBar / FilterInput / CommandInput
     │       各ハンドラは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
-    │       リスト・ツリーは is_(tree_)navigation_key を先に見て素通しし、
+    │       リスト・ツリーは is_(tree_)navigation_key を先に見て、intercept_exact_in_view
+    │       （chord + scope の完全一致, #1575）が引ければ転送・引けなければ素通しする。
     │       残りを should_handle_in_list_view（束縛テーブル由来）で横取りする。
     │       ここは修飾でレーンが分かれ、intercept_in_view（修飾なし / Shift）と
     │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 2 つを引く。
     │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
-    │     使い、binding::intercept_alt_in_view に載るキーをリスト / ツリーから直接転送する
+    │     使い、Alt 押下（KF_ALTDOWN）なら binding::intercept_alt_in_view に載るキーを
+    │     リスト / ツリーから直接転送する
     │     （Omnibar のフィルタ系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
+    │     Alt 非押下の WM_SYSKEYDOWN（単独 / Shift 併用の F10）は intercept_exact_in_view を
+    │     引き、引けなければ既定処理（メニューバー起動 / WM_CONTEXTMENU）へ委ねる（#1575）。
     │
     │  転送 = send_key_event_via → WM_APP_DISPATCH(AppMessage::KeyEvent)
     ▼
@@ -107,16 +111,17 @@ dispatch()  特殊段 → 束縛テーブル の順
 段階的に外して再試行する（完全一致 → Shift 除去 → Ctrl 除去 → 両方除去）。**`Alt` は外しません**
 （外すと `Alt`+英字がメニューバーのニーモニックを奪うため）。詳細は `binding.rs` の doc コメント参照。
 
-### 横取りの 3 レーン
+### 横取りの 4 レーン
 
-横取り判定は**押している修飾でレーンが分かれます**。どのレーンも束縛テーブルから導出するので、
-`BINDINGS` を編集すればそのまま追随します。
+横取り判定は**押している修飾でレーンが分かれます**（最後の 1 つだけは対象キーで分かれます）。
+どのレーンも束縛テーブルから導出するので、`BINDINGS` を編集すればそのまま追随します。
 
 | レーン | 判定 | 引く場所 |
 | :--- | :--- | :--- |
 | 修飾なし / `Shift` | `binding::intercept_in_view` | `should_handle_in_list_view` |
 | `Ctrl` 併用 | `binding::intercept_ctrl_in_view` | 同上（**`Ctrl` 押下時のみ**） |
-| `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` 経路） |
+| `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` の `KF_ALTDOWN` 側） |
+| 素通し集合のキー | `binding::intercept_exact_in_view` | per-control ハンドラ（素通しの手前）と `KeyEventFilter`（`F10`） |
 
 レーンを分ける理由は、**修飾専用の割当が単独押下を奪わないようにする**ためです。`Ctrl` 束縛を
 修飾なしのレーンへ混ぜると、`Ctrl+PageUp`（タブ切替）の存在だけで単押しの `PageUp` が
@@ -124,11 +129,18 @@ dispatch()  特殊段 → 束縛テーブル の順
 非 `Ctrl` の束縛が無い限り届きません（#1574 で塞いだ穴。`Alt` は最初から専用レーンがあったため
 効いており、非対称になっていました）。
 
-各レーンの判定は **vkey 単位で `Shift` を見ません**。そのため `Shift+F` だけを割り当てると単押しの
+上 3 つの判定は **vkey 単位で `Shift` を見ません**。そのため `Shift+F` だけを割り当てると単押しの
 `F` も横取り対象になり、未束縛のまま飲み込まれます（`Ctrl+Shift+F6` と `Ctrl+F6` の関係も同じ）。
 `Shift` まで見て絞ると、今度は修飾フォールバックが横取りの手前で切れます——`Ctrl+F6` だけを
 割り当てた状態で `Ctrl+Shift+F6` を押したとき、`command_for` は `Shift` を外して `Ctrl+F6` へ
 落とせるのに、そこへ届く前に素通しになります。この粗さは意図的です。
+
+**4 つ目だけは chord + scope の完全一致です**（#1575）。対象は素通し集合のキー
+（矢印 / `PageUp` / `PageDown` / `F10`）。ここでフォールバックを許すと、`Up` を割り当てた瞬間に
+`Shift+↑` の範囲選択が失われ、しかも `Shift+↑` は未束縛なのでフォールバックで `Up` のコマンドが
+動く、という形になります。コントロール既定そのものが本体のキーではこの粗さを許容できないため、
+**押している修飾とフォーカスに対して明示的に書かれた 1 件があるときだけ**奪います。予約キー
+（`Tab` / `Enter` / `Backspace`）が紛れ込まないのは、`merge` が予約を表へ入れないためです。
 
 ### Alt 併用キー（#1037）
 
@@ -243,24 +255,25 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 `batch-rename` / `copy-parent-path` / `toggle-hidden`）。「既定キーを外す」ことは
 「二度と割り当てられなくする」ことではありません。
 
-これだけで横取り判定（[§ 横取りの 3 レーン](#横取りの-3-レーン)）とディスパッチ（`command_for`）の
+これだけで横取り判定（[§ 横取りの 4 レーン](#横取りの-4-レーン)）とディスパッチ（`command_for`）の
 両方に反映されます。かつて必要だった `is_command_key` / `should_handle_in_list_view` / 用途別
 `match` への個別登録は不要です（#878 で束縛テーブル 1 か所へ集約済み）。
 
-> **例外: 素通し集合に載っているキーは束縛しても動きません（#1044）。**
+> **注意: 素通し集合に載っているキーは、既定表へ足しても普通には効きません（#1044）。**
 > `key_mapping.rs` の `is_navigation_key` / `is_tree_navigation_key` に載るキーは、
-> `ListViewKeyHandler` / `TreeViewKeyHandler` が横取り判定より**手前**で無条件に `false` を返して
-> コントロール既定へ素通しさせます。ここに載ったキーは `dispatch` へ転送されないため、
-> `BINDINGS` に足しても無反応になります。実際に `F5` がこの状態で、「更新が効かない」不具合として
-> 現れました（#1044 で素通し集合から外して解決）。**束縛を足したら、そのキーが素通し集合に
-> 載っていないことも確認してください。** 逆に、コントロール既定（`↑`/`↓`/`PageUp`/`PageDown` 等）を
-> 残したいキーはここへ載せます。`is_(tree_)navigation_key` は「コマンドを持たせないキー」の集合
-> だと考えるのが正確です。
+> `ListViewKeyHandler` / `TreeViewKeyHandler` が横取り判定より**手前**で `false` を返して
+> コントロール既定へ素通しさせます。ここに載ったキーは 2 レーン（`intercept_in_view` /
+> `intercept_ctrl_in_view`）へ届かないため、`BINDINGS` に足しても無反応になります。実際に `F5` が
+> この状態で、「更新が効かない」不具合として現れました（#1044 で素通し集合から外して解決）。
+> **束縛を足したら、そのキーが素通し集合に載っていないことも確認してください**
+> （`free_keys::no_default_binding_lands_on_a_pass_through_key` が既定表について見張っています）。
+> 逆に、コントロール既定（`↑`/`↓`/`PageUp`/`PageDown` 等）を残したいキーはここへ載せます。
 >
-> **この素通しは修飾を見ません。** したがって `Ctrl` レーン（#1574）でも矢印キーは届きません
-> （`Alt+←` / `Alt+→` だけは `KeyEventFilter` が別経路で転送するので効きます）。`PageUp` /
-> `PageDown` の `Ctrl` 版が効くのは `GlobalKeyHandler` が手前で拾っているからで、素通し集合を
-> 抜けているわけではありません。修飾付きの割当も届くようにするかは #1575 で検討中です。
+> **ただし「二度とコマンドにならない」ではありません（#1575）。** 素通しの手前には完全一致レーン
+> （`intercept_exact_in_view`）があり、**利用者が押している修飾と scope に完全一致する割当を
+> 書いたときだけ**素通しをやめます。`is_(tree_)navigation_key` は正確には
+> 「**完全一致の割当が無いかぎり譲るキー**」の集合です。既定表がここへ載せてはいけないのは、
+> 完全一致でしか効かない＝他の修飾段だけ既定が残る非対称が生まれるためです。
 
 ### ステップ 4: `CommandHandler` に実装を配線する
 
@@ -310,7 +323,7 @@ dispatch_commands! {
 
 - 起動時に [`binding::init_from_config`](../../../src/presentation/keyboard/binding.rs) が
   `merge::build_effective` で既定表へ config を重ね、実効表を `OnceLock` へ格納します。
-  `command_for` と横取りの 3 レーンはこの実効表（未初期化時は `BINDINGS`）を引きます。
+  `command_for` と横取りの 4 レーンはこの実効表（未初期化時は `BINDINGS`）を引きます。
 - chord 文字列の書式は [`config.toml.example`](../../../config.toml.example) と
   [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41)、
   値に書けるコマンド名の一覧は [commands.md](../specs/operations/commands.md) を参照
@@ -342,12 +355,13 @@ id として束縛します。押下時の流れは次のとおりです。
 
 ### 設計上の注意
 
-- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。4 系統:
+- **予約キー**: 割り当てても効かないため `parse::is_reserved` が warn します。3 系統:
   (A) 特殊段が消費する `/`・`:`・`S`（単独）・`Ctrl`+英字・`Enter`/`Esc`/`Tab`/`Backspace`、
-  (B) per-control ハンドラが素通しする単独の `PageUp`/`PageDown`（`Ctrl` 版はタブ操作の実束縛
-  なので対象外）、(C) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
-  送る `Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(D) OS がウィンドウ操作に
-  使う `Alt+F4`・`Alt+Space`。`F11`（プレビュー）は #1531 で (C) から外れ、既定では未割当です。
+  (B) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
+  送る `Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(C) OS がウィンドウ操作に
+  使う `Alt+F4`・`Alt+Space`。`F11`（プレビュー）は #1531 で (B) から外れ、既定では未割当です。
+  単独の `PageUp`/`PageDown` はかつて「per-control ハンドラが素通しする」系統として予約して
+  いましたが、#1575 の完全一致レーンで割当可能になり、この系統ごと無くなりました。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
   刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。
 - **同一キーのフォーカス別動作**: 既定の `I`/`A`/`T`（リスト/ツリーで別コマンド）を*カスタム*で

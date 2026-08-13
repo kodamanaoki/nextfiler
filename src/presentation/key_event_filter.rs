@@ -3,6 +3,7 @@
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 use crate::presentation::keyboard::binding;
+use crate::presentation::keyboard::key_mapping;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
@@ -13,7 +14,7 @@ use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_SHIFT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetDlgItem, KF_ALTDOWN, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
@@ -243,6 +244,33 @@ impl KeyEventFilter {
                 // による警告音も鳴らない。
                 send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
                 return true;
+            }
+
+            // Alt 非押下の WM_SYSKEYDOWN（実質は単独 / Shift 併用の F10）。ここはかつて素通し
+            // するだけで、F10 はどのレーンにも載らず「割り当てても効かないのに警告も出ない」
+            // 状態だった（#1575）。素通し集合のキーと同じ完全一致レーンで拾う——利用者が
+            // その chord へ明示的に割り当てたときだけ消費し、無ければ従来どおり既定処理
+            // （F10 = メニューバー起動、Shift+F10 = DefWindowProc が生む WM_CONTEXTMENU）へ委ねる。
+            if !alt_down {
+                let scope = match unsafe {
+                    self.determine_active_control(state, focus_hwnd, message)
+                } {
+                    ActiveControl::ListView => Some(binding::Scope::List),
+                    ActiveControl::TreeView => Some(binding::Scope::Tree),
+                    _ => None,
+                };
+                if let Some(scope) = scope
+                    && key_mapping::intercept_pass_through_key(
+                        vkey,
+                        self.provider.get_key_state(VK_CONTROL.0 as i32) < 0,
+                        self.provider.get_key_state(VK_SHIFT.0 as i32) < 0,
+                        scope,
+                    )
+                {
+                    // 消費してよい理由は上の Alt レーンと同じ（実機確認済み）。
+                    send_key_event_via(self.provider.as_ref(), self.main_hwnd, vkey);
+                    return true;
+                }
             }
             return false;
         }
@@ -614,6 +642,47 @@ mod tests {
             let (consumed, sent) = press_in_list(syskey_msg_without_alt, vkey);
             assert!(!consumed, "Alt 非押下の {vkey:#x} は既定処理へ委ねるべき");
             assert!(sent.is_empty());
+        }
+    }
+
+    /// 単独 / `Shift` 併用の `F10` は、**割当が無いかぎり**既定処理へ委ねる（#1575）。
+    ///
+    /// `F10` は Windows がメニューバー起動キーとして扱うため、`Alt` を押していなくても
+    /// `WM_SYSKEYDOWN` で届く（`Shift+F10` も同じ。実測）。#1575 でこの帯にも完全一致レーンを
+    /// 通したので「割り当てれば効く」ようになったが、**未割当のあいだはメニューバー起動と
+    /// `Shift+F10` のコンテキストメニューを 1 ミリも損なわない**のが前提。ここが落ちるのは
+    /// レーンの条件を緩めたとき（未束縛でも消費してしまい、F10 の既定動作だけが消える）。
+    ///
+    /// 逆向き（割り当てたら消費される）は実効表がプロセス全体で 1 つのため単体では見られない。
+    /// レーン自体の性質は `binding::merge` 側、経路の疎通は実機検証で見ている。
+    #[test]
+    fn f10_is_left_to_the_menu_bar_while_unbound() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_SHIFT};
+        for shift in [false, true] {
+            let main_hwnd = test_hwnd(1);
+            let lv_hwnd = test_hwnd(2);
+            let provider = RecordingProvider::new();
+            provider.set_focus(lv_hwnd);
+            provider.set_parent(lv_hwnd, main_hwnd);
+            if shift {
+                provider.set_key_state(VK_SHIFT.0 as i32, -1);
+            }
+            let mut state = create_test_state();
+            let mut mock_lv = MockListView::new();
+            mock_lv.handle = lv_hwnd;
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+            let state_box = Box::new(state);
+            provider.set_window_long_ptr(
+                main_hwnd,
+                GWLP_USERDATA.0,
+                &*state_box as *const _ as isize,
+            );
+
+            let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
+            let consumed =
+                unsafe { filter.process_keydown(&syskey_msg_without_alt(lv_hwnd, VK_F10.0)) };
+            assert!(!consumed, "未割当の F10（shift={shift}）は既定処理へ委ねるべき");
+            assert!(provider.take_sent().is_empty());
         }
     }
 
