@@ -241,6 +241,20 @@ mod tests {
                 Outcome::PassThrough,
                 "未割当 chord は飲み込まずツリーの既定へフォールスルーする",
             ),
+            (
+                KEY_INSERT,
+                false,
+                false,
+                Outcome::PassThrough,
+                "単独 Insert は #1576 でハードコード併記を外した。ツリーでも素通しする",
+            ),
+            (
+                KEY_F4,
+                false,
+                false,
+                Outcome::PassThrough,
+                "単独 F4 も同様（横取りは共通判定なので、リスト側と対で固定する）",
+            ),
         ];
 
         for (vkey, ctrl, is_searching, expected, why) in cases {

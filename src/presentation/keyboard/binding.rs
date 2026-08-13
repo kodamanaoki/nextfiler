@@ -1795,6 +1795,45 @@ mod tests {
             }
         }
 
+        /// 表 1 に載る（＝完全に空いている）chord は、per-control の横取り判定にも掛からない
+        /// （#1576）。
+        ///
+        /// 「空きキー」と文書に書きながら実際は飲み込まれる、という食い違いを構造で禁じる等式。
+        /// [`classify`] は `BINDINGS` / [`parse::is_reserved`] / 修飾フォールバックしか見ないため、
+        /// [`should_handle_in_list_view`] 側にテーブル非導出の併記を足すと**分類は
+        /// [`Class::Free`] のまま実挙動だけが「無反応」へ変わる**——#878 から #1576 まで
+        /// `Insert` / `F4` がその状態で、keyboard.md の注記で補っていた。
+        ///
+        /// 押す条件は「空きキーを普通に押したとき」に揃える（`Ctrl` なし・検索中でない）。
+        /// `Ctrl`+英字と検索中の英字はインクリメンタルサーチの予約で、空き / 束縛に関わらず
+        /// 横取りされるため、ここで見ても意味がない。素通し集合のキーは per-control ハンドラが
+        /// 本判定の手前で完全一致レーンへ分岐する（#1575）ので実際にはここへ来ないが、
+        /// 除外せずに含めておくと将来そちらへ併記を足したときも捕まえられる。
+        ///
+        /// [`should_handle_in_list_view`]: key_mapping::should_handle_in_list_view
+        #[test]
+        fn free_keys_are_not_intercepted_in_views() {
+            for chord in domain().into_iter().filter(|&c| classify(c) == Class::Free) {
+                let is_alpha = (0x41..=0x5A).contains(&chord.key);
+                for (view, intercepted) in [
+                    (
+                        "リスト",
+                        key_mapping::should_handle_in_list_view(chord.key, false, is_alpha, false),
+                    ),
+                    (
+                        "ツリー",
+                        key_mapping::should_handle_in_tree_view(chord.key, false, is_alpha, false),
+                    ),
+                ] {
+                    assert!(
+                        !intercepted,
+                        "{} は空きキーとして文書化されるのに{view}で横取りされる",
+                        parse::format_chord(chord)
+                    );
+                }
+            }
+        }
+
         /// #1379 の棚卸しで数えた「`Shift`+英字は 18 個割り当てられる」が今も成り立つ。
         ///
         /// 表 1 と表 2 に分かれて載るので、どちらか片方だけを見ていると数が変わったことに
