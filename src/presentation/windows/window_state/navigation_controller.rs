@@ -283,9 +283,57 @@ impl NavigationController {
         }
     }
 
-    /// 親フォルダーへの非同期ナビゲーション。元フォルダー名を `target_name` として完了時に
+    /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
     /// フォーカスする。
+    ///
+    /// `[filter] clear_on_go_up`（#1442）が on で即時フィルタが掛かっているあいだは、**移動せず
+    /// フィルタだけを解除する**（もう一度呼べば親へ移動する）。ガードをこの収束点に置くのは、
+    /// 「上へ」の入口（`BackSpace` / コマンドバー / パレット）ごとに手当てすると入口を足すたびに
+    /// 漏れるため（#1274 と同じ形）。
+    ///
+    /// **コマンドパレット（`:`）から実行した場合は 1 回で移動する。**
+    /// [`OmnibarController::activate_command`] がパレットを開く時点でフィルタを解除する
+    /// （#42 の後始末。一覧はその場で全件へ戻る）ので、コマンドを選ぶ時点では隠れている行が
+    /// 無い——ここで 1 段目を挟むと画面が変わらないまま操作が空振りする。判定を
+    /// 「フィルタモードか」ではなく `filter_active()` に置いてあるので、この経路は**規則の例外
+    /// ではなく規則どおりの結果**になる。
+    ///
+    /// フィルタを見ずに必ず移動したい経路——`..` 行の活性化と
+    /// ドラッグ滞留のスプリング遷移——は
+    /// [`navigate_go_up_ignoring_filter`](Self::navigate_go_up_ignoring_filter) を明示的に呼ぶ。
     pub fn navigate_go_up(state: &mut WindowState, window: HWND, pane_index: usize) {
+        if Self::clear_filter_instead_of_going_up(state, window, pane_index) {
+            return;
+        }
+        Self::navigate_go_up_ignoring_filter(state, window, pane_index);
+    }
+
+    /// 「上へ」の 1 段目（#1442）を試みる。フィルタを解除したら `true`（移動しない）。
+    ///
+    /// アクティブペイン以外の「上へ」では解除しない。即時フィルタの解除は Omnibar の状態
+    /// （モード・cue banner・パス表示）を伴い、その状態は**アクティブペイン**のものだけを
+    /// 表しているため——別ペインの移動でアクティブペインのフィルタを解いてしまわない。
+    fn clear_filter_instead_of_going_up(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+    ) -> bool {
+        state.ui.ui_components.filter_clear_on_go_up
+            && pane_index == state.ui.pane_manager.active_pane_index()
+            && super::OmnibarController::clear_filter_if_filtering(state, window)
+    }
+
+    /// 即時フィルタ（#1442）を見ずに必ず親フォルダーへ移動する。
+    ///
+    /// 呼ぶのは「行を選んで開く」経路（`..` 行の Enter / ダブルクリック）とドラッグ滞留の
+    /// スプリング遷移だけ。前者は対象の行を目で見て選んでいるので 2 段階にする意味が無く、
+    /// 後者はフィルタ中に `..` へスプリングできないと**ドラッグを中止せずに戻る手段が消える**
+    /// （`docs/dev/specs/ui/listview.md` のスプリングローディング）。
+    pub fn navigate_go_up_ignoring_filter(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+    ) {
         let result = {
             let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
                 return;

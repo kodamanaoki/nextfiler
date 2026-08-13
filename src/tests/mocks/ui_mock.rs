@@ -79,6 +79,14 @@ pub struct MockListView {
     /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、差し込む前にこのハンドルを
     /// 複製して観測する（`inline_rename_at` と同じ）。
     pub inactive_dim: Arc<Mutex<u8>>,
+    /// 即時フィルタ（#642）が掛かっているか。実ビューの `filter_active()` はモデルの
+    /// `is_filtered()` そのものなので、`set_model` は渡されたモデルの値を、`set_filter` は
+    /// 適用した照合語を写す（空白のみ・空は解除＝`NameMatcher::parse` と同じ扱い）。
+    ///
+    /// トレイトの既定（常に `false`）のままにすると、フィルタ中かどうかで分岐する経路
+    /// （#1442 の「上へ」2 段階）がモック越しでは**常に非フィルタ側**を通り、実装を壊しても
+    /// テストが緑のままになる。
+    pub filtered: Arc<Mutex<bool>>,
 }
 
 impl MockListView {
@@ -103,6 +111,7 @@ impl MockListView {
             group_role: Arc::new(Mutex::new(None)),
             cell_texts: Arc::new(Mutex::new(HashMap::new())),
             inactive_dim: Arc::new(Mutex::new(0)),
+            filtered: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -184,6 +193,8 @@ impl ListViewOperation for MockListView {
         // 再現できていなかった。0 件のときだけ選択なし。
         *self.selected_index.lock().unwrap() = (model.count() > 0).then_some(0);
         self.checked_indices.lock().unwrap().clear();
+        // 実ビューの `filter_active()` はモデルの `is_filtered()` を読むだけなので、ここで写す。
+        *self.filtered.lock().unwrap() = model.is_filtered();
     }
     fn append_streaming_batch(&self, items: Vec<FileItem>) {
         // 実ビュー（#533）と同じく**到着順のまま末尾へ追記**し、件数だけ増やす（選択・可視範囲の
@@ -218,6 +229,18 @@ impl ListViewOperation for MockListView {
         for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
             f(i, i + base, item);
         }
+    }
+    /// 即時フィルタ（#642）の適用/解除。実ビューと同じく、空・空白のみは解除として扱う
+    /// （`NameMatcher::parse` の規約）。隠れる行そのものは模さず、掛かっているかだけを持つ。
+    fn set_filter(&self, query: Option<&str>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_filter({query:?})"));
+        *self.filtered.lock().unwrap() = query.map(str::trim).is_some_and(|q| !q.is_empty());
+    }
+    fn filter_active(&self) -> bool {
+        *self.filtered.lock().unwrap()
     }
     fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
         // 可視分（`model_items`）ではなく `set_model` 時に控えた全項目を返す。フィルタ済みの

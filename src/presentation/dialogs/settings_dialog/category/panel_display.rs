@@ -19,6 +19,7 @@ pub const ID_RADIO_NEW_TAB_CURRENT: i32 = 403;
 pub const ID_RADIO_NEW_TAB_HOME: i32 = 404;
 pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 pub const ID_CHECK_NATURAL_SORT: i32 = 406;
+pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
@@ -29,7 +30,7 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 7] = [
+const DISPLAY_IDS: [i32; 8] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_DIM_INACTIVE_PANE,
@@ -37,11 +38,12 @@ const DISPLAY_IDS: [i32; 7] = [
     ID_RADIO_NEW_TAB_CURRENT,
     ID_RADIO_NEW_TAB_HOME,
     ID_CHECK_NATURAL_SORT,
+    ID_CHECK_FILTER_CLEAR_ON_GO_UP,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
-/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、自然順ソート（#1357）の
-/// チェックボックスを保持する。
+/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、自然順ソート（#1357）・
+/// 即時フィルタ中の「上へ」（#1442）のチェックボックスを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
@@ -51,6 +53,7 @@ pub struct DisplayPanel {
     new_tab_current: HWND,
     new_tab_home: HWND,
     natural_sort: HWND,
+    filter_clear_on_go_up: HWND,
 }
 
 /// 表示パネルのコントロールを生成する。
@@ -123,7 +126,30 @@ pub fn create(
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;
 
+    // 即時フィルタ中の「上へ」（#1442）。一覧の絞り込みに関わる操作なので自然順ソートの並びへ
+    // 置く。`WS_GROUP` はラジオのグループを閉じた `natural_sort` で足りている。
+    let filter_clear_on_go_up = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-filter-clear-on-go-up"))
+        .style(check_style)
+        .rect(16, 244, 420, 24)
+        .id(ID_CHECK_FILTER_CLEAR_ON_GO_UP)
+        .build()?;
+
     unsafe {
+        // #1442: 既定はオフ。`[filter]` セクションが無い旧 config も未チェックで開く。
+        let filter_check = if config.filter_clear_on_go_up() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            filter_clear_on_go_up,
+            BM_SETCHECK,
+            Some(WPARAM(filter_check)),
+            Some(LPARAM(0)),
+        );
+
         let natural_check = if config.natural_sort_enabled() {
             BST_CHECKED
         } else {
@@ -205,6 +231,7 @@ pub fn create(
         new_tab_current,
         new_tab_home,
         natural_sort,
+        filter_clear_on_go_up,
     }))
 }
 
@@ -238,6 +265,7 @@ impl SettingsPanel for DisplayPanel {
         // 書かないと OFF にしたつもりが次回起動で ON へ戻る (#1357)。
         config.sort.get_or_insert_with(Default::default).natural =
             Some(Self::is_checked(self.natural_sort));
+        write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -251,6 +279,7 @@ impl SettingsPanel for DisplayPanel {
                 (self.new_tab_current, 144, 300, 24),
                 (self.new_tab_home, 172, 300, 24),
                 (self.natural_sort, 212, 360, 24),
+                (self.filter_clear_on_go_up, 244, 420, 24),
             ] {
                 let _ = SetWindowPos(
                     hwnd,
@@ -284,10 +313,24 @@ fn write_dim_inactive(config: &mut Config, checked: bool) {
         .dim_inactive = Some(checked);
 }
 
+/// 即時フィルタ中の「上へ」でまずフィルタを解除するか（#1442）のチェック状態を config へ
+/// 書き出す。
+///
+/// 減光（#1429）と同じく**既定側（オフ）も明示的に書く**。書かないと、一度オンにしてから
+/// 戻したときに `clear_on_go_up = true` が残り、設定で切ったのに 2 段階のままになる。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
+    config
+        .filter
+        .get_or_insert_with(Default::default)
+        .clear_on_go_up = Some(checked);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::PaneConfig;
+    use crate::domain::config::{FilterConfig, PaneConfig};
 
     /// #1429: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
     /// 生き残り、設定で切ったのに減光が続く。
@@ -329,5 +372,39 @@ mod tests {
             51,
             "不透明度は既定 80% で解決する"
         );
+    }
+
+    /// #1442: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのに「上へ」が 2 段階のままになる（#1429 と同じ形）。
+    #[test]
+    fn turning_the_filter_clear_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            filter: Some(FilterConfig {
+                clear_on_go_up: Some(true),
+            }),
+            ..Default::default()
+        };
+
+        write_filter_clear_on_go_up(&mut config, false);
+
+        assert_eq!(
+            config
+                .filter
+                .as_ref()
+                .expect("[filter] は残る")
+                .clear_on_go_up,
+            Some(false)
+        );
+        assert!(!config.filter_clear_on_go_up());
+    }
+
+    /// #1442: `[filter]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_filter_clear_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_filter_clear_on_go_up(&mut config, true);
+
+        assert!(config.filter_clear_on_go_up());
     }
 }

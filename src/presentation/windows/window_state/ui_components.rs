@@ -22,6 +22,12 @@ pub struct UIComponents {
     /// （ファイル操作完了・監視）ではフィルタを維持し、別ディレクトリへのナビゲーションでのみ
     /// 畳むための基準（#644）。
     pub omnibar_filter_origin: Option<String>,
+    /// 即時フィルタ中の「上へ」でまずフィルタを解除するか（#1442）。`config.toml` の
+    /// `[filter] clear_on_go_up` を起動時と `SettingsChanged` で写した実行時の値。
+    ///
+    /// 打鍵のたびに `ConfigRepository::load`（TOML の読み込みと解析）を通さないためにここへ
+    /// 持つ（`services.jump_list_recent_enabled` と同型のキャッシュ）。既定は `false`。
+    pub filter_clear_on_go_up: bool,
     /// 検索モード（#649）に入ったときのディレクトリ（canonical URL）。同一ディレクトリの
     /// refresh では入力中の検索語を保持し、別ディレクトリへのナビゲーションでのみ畳むための
     /// 基準（`omnibar_filter_origin` と同型）。
