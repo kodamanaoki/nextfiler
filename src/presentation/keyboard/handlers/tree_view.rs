@@ -22,12 +22,14 @@ impl TreeViewKeyHandler {
         &self,
         vkey: u16,
         ctrl_pressed: bool,
+        shift_pressed: bool,
         is_alpha: bool,
         is_searching: bool,
     ) -> bool {
         crate::presentation::keyboard::key_mapping::should_handle_in_list_view(
             vkey,
             ctrl_pressed,
+            shift_pressed,
             is_alpha,
             is_searching,
         )
@@ -65,6 +67,7 @@ impl KeyHandler for TreeViewKeyHandler {
         if self.should_handle_as_command(
             vkey,
             ctrl_pressed,
+            shift_pressed(provider),
             is_alpha,
             state.ui.search_state.is_searching,
         ) {

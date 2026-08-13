@@ -218,30 +218,51 @@ mod tests {
         );
     }
 
-    /// `Shift` 段だけを割り当てると、**単押しも巻き添えで飲み込まれる**（#1381）。
+    /// `Shift` 専用の割当が横取りされて dispatch へ届く（#1494）。
     ///
-    /// 横取り判定 [`intercept_in_view_of`](super::super::intercept_in_view_of) は vkey 単位で
-    /// 修飾を見ないため、`Shift+F` を割り当てた時点で `F` も横取り対象になる。`F` 自体は未束縛の
-    /// ままなので、リストのタイプアヘッド抑止でもツリーの先頭文字ジャンプでもなく**無反応**になる。
-    /// 空きキーの表（`docs/dev/specs/operations/keyboard.md`）はこの副作用を注記しているので、
-    /// 挙動が変わったらこのテストと注記の両方を直す。
+    /// #1381 で見つけたときは逆で、横取り判定が `Shift` 束縛も一律に拾っていたため
+    /// **単押しが巻き添えで飲み込まれていた**（`Shift+F` を割り当てると `F` がリストのタイプ
+    /// アヘッド抑止でもツリーの先頭文字ジャンプでもなく無反応になる）。`Shift` レーンを分けて
+    /// 解消したので、`Ctrl` 版（下）と同じ形をここでも固定する。レーンを分けずに
+    /// [`intercept_in_view_of`](super::super::intercept_in_view_of) へ混ぜ戻すと、ここが落ちる。
     #[test]
-    fn binding_a_shift_chord_also_swallows_the_plain_key() {
-        use super::super::intercept_in_view_of;
-        // 既定では `F` は空きキーで、横取りもされない。
+    fn binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
+        use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
+        // 既定では `F` はどちらのレーンにも載らない空きキー。
         assert!(!intercept_in_view_of(super::super::BINDINGS, KEY_F));
+        assert!(!intercept_shift_in_view_of(super::super::BINDINGS, KEY_F));
 
         let table = build_effective(&config_with(&[("Shift+F", "toggle-hidden")]));
+        // Shift 押下時は横取りされ、転送先の dispatch がコマンドを引ける。
+        assert!(intercept_shift_in_view_of(&table, KEY_F));
         assert_eq!(
             command_for_in(&table, Chord::shift(KEY_F), Scope::List),
             Some(menu::IDM_VIEW_SHOW_HIDDEN)
         );
-        // 単押しは未束縛のまま——なのに横取り対象にはなる。
+        // 単押しの `F` は未束縛のままで、横取りもされない（コントロール既定へ素通しする）。
         assert_eq!(
             command_for_in(&table, Chord::plain(KEY_F), Scope::List),
             None
         );
-        assert!(intercept_in_view_of(&table, KEY_F));
+        assert!(!intercept_in_view_of(&table, KEY_F));
+    }
+
+    /// 単押し側に束縛があるキーは、`Shift` 段の割当があっても修飾なしのレーンで拾う（#1494）。
+    ///
+    /// 修飾なしのレーンを「`Shift` 非押下のときだけ引く」形に変えると、`K`（新しいフォルダー）
+    /// だけを割り当てた状態の `Shift+K` が横取りの手前で素通しし、[`command_for_in`] の修飾
+    /// フォールバックまで届かなくなる。既定表の `Shift+C` / `Shift+M` などが無事なのも
+    /// このレーンのおかげで、`Shift` レーンは**単押しが空いているとき**にだけ効く。
+    #[test]
+    fn plain_lane_still_covers_the_shift_step_of_a_bound_key() {
+        use super::super::{intercept_in_view_of, intercept_shift_in_view_of};
+        // `K` は修飾なしの束縛だけを持つ（`Shift+K` は修飾フォールバックで同じコマンド）。
+        assert!(intercept_in_view_of(super::super::BINDINGS, KEY_K));
+        assert!(!intercept_shift_in_view_of(super::super::BINDINGS, KEY_K));
+        assert_eq!(
+            command_for_in(super::super::BINDINGS, Chord::shift(KEY_K), Scope::List),
+            Some(menu::IDM_DIR_NEW)
+        );
     }
 
     /// `Ctrl` 専用の割当が横取りされて dispatch へ届く（#1574）。
@@ -250,8 +271,9 @@ mod tests {
     /// 非 `Ctrl` 束縛が無い**割当は横取りされず、コントロール既定へ素通しして終わっていた
     /// （`is_reserved` にも該当しないので起動時の警告も出ない）。
     ///
-    /// 併せて、`Shift` 段の割当と違い**単押しを巻き添えにしない**ことも見る
-    /// （`binding_a_shift_chord_also_swallows_the_plain_key` と対になるテスト）。レーンを分けず
+    /// 併せて**単押しを巻き添えにしない**ことも見る
+    /// （`binding_a_shift_only_chord_reaches_dispatch_without_swallowing_the_plain_key` と対に
+    /// なるテスト）。レーンを分けず
     /// `Ctrl` 束縛を `intercept_in_view_of` へ混ぜて直すと、ここが落ちる。
     #[test]
     fn binding_a_ctrl_only_chord_reaches_dispatch_without_swallowing_the_plain_key() {
@@ -424,8 +446,8 @@ mod tests {
 
     /// 素通し集合のキーは**押している修飾が完全一致するときだけ**奪われる（#1575）。
     ///
-    /// 一般のコマンドキーは `Shift+F` を割り当てると単押しの `F` まで横取りされる
-    /// （`binding_a_shift_chord_also_swallows_the_plain_key`）。同じ性質を矢印へ持ち込むと
+    /// 一般のコマンドキーは vkey 単位のレーンで横取りされるので、`Shift+↑` のような「割り当てて
+    /// いない修飾段」まで巻き込む。同じ性質を矢印へ持ち込むと
     /// `Up` を割り当てた瞬間に `Shift+↑` の範囲選択が失われるため、このレーンだけは
     /// 完全一致にしてある。`intercept_exact_in_view_of` を `intercept_in_view_of` へ
     /// 差し替える変異はここで落ちる。

@@ -339,7 +339,7 @@ mode = "system"
 # "Shift+U"     = "join"              #   （常設の入口はツールメニューとコマンドパレット）。
 # "H"           = "toggle-hidden"     # メニュー / パレットにしか入口の無いコマンドも
 # "Shift+R"     = "batch-rename"      #   すべて割り当てられます（#1530）。
-# "Shift+T"     = "open-terminal"
+# "Shift+T"     = "open-terminal"     # 既定は Shift+F4（#1494）。別のキーも足せます。
 # "Shift+A"     = "attributes"        # 既定キーを持つコマンドも別のキーへ追加できます。
 # "Shift+I"     = "information"       #   attributes = A の属性変更、information = I の
 #                                     #   プロパティ（シェルのプロパティシート）です（#1528）。
