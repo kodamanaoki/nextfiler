@@ -492,13 +492,17 @@ mod live_shell_tests {
         let mut verbs = Vec::new();
         // SAFETY: `ctx` / `menu` は有効。QueryContextMenu が verb マップを構築し、以降の
         //         GetMenuItemID / GetCommandString はその範囲の id だけを参照する。
-        //         `buf` は呼び出しの間だけ渡す固定長バッファ。
+        //         `buf` は呼び出しの間だけ渡す固定長バッファで、`cchMax` にはその**要素数**を
+        //         渡す（`GCS_VERBW` の `cchMax` はバイト数ではなく文字数。`buf.len() * 2` を
+        //         渡すと、ハンドラーには 128 要素のバッファーへ 256 文字書けると伝わる）。
         unsafe {
             let _ = ctx.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
             for i in 0..GetMenuItemCount(Some(menu)) {
                 let id = GetMenuItemID(menu, i);
-                // サブメニュー / セパレーターは id を持たない（u32::MAX）。
-                if id == u32::MAX {
+                // 実コマンドの id だけを `GetCommandString` へ渡す。サブメニューは `u32::MAX`、
+                // セパレーターは識別子を持たない（`0` が返る）ので、どちらも落とす——`0` を
+                // 通すと下の `id - 1` が debug ビルドで underflow して panic する。
+                if id == 0 || id == u32::MAX {
                     continue;
                 }
                 let mut buf = [0u16; 128];
@@ -509,7 +513,7 @@ mod live_shell_tests {
                         GCS_VERBW,
                         None,
                         windows::core::PSTR(buf.as_mut_ptr() as *mut u8),
-                        (buf.len() * 2) as u32,
+                        buf.len() as u32,
                     )
                     .is_ok()
                 {
