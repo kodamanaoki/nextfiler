@@ -247,21 +247,35 @@ impl LinkTally {
 
 /// `open` で始まる並びを、対応する `close` まで読み飛ばして残りを返す。閉じなければ `None`。
 ///
-/// 入れ子を数えるのが要点。CommonMark はリンク先の括弧の対応を許すので、最初の `)` で
-/// 切ると `[設定](configuration(v2).md)` の `.md)` が本文側に残る。
+/// 数えるのは 2 つ。入れ子——CommonMark はリンク先の括弧の対応を許すので、最初の `)` で
+/// 切ると `[設定](configuration(v2).md)` の `.md)` が本文側に残る。そして `\` による
+/// 打ち消し——`[設定](foo\)bar)` の `\)` は閉じではなく本文の括弧なので、数に入れると
+/// 途中で切れて `bar)` が残る。
 ///
-/// 区切りは ASCII なので、バイトで走っても UTF-8 の途中を指すことはない。
+/// 区切りも `\` も ASCII なので、バイトで走ってよい。多バイト文字の途中のバイトが
+/// これらと一致することは UTF-8 では起きず、切り出すのは区切りの直後だけなので
+/// 文字境界も割らない。
 fn skip_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = text.as_bytes();
     let mut depth = 0usize;
-    for (i, b) in text.bytes().enumerate() {
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&text[i + 1..]);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // 打ち消された 1 文字は区切りとして数えない。
+            b'\\' => {
+                i += 2;
+                continue;
             }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[i + 1..]);
+                }
+            }
+            _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -562,9 +576,13 @@ fn heading_slug_follows_github_rules() {
     );
     // リンク先の括弧は対応を数える。最初の `)` で切ると `.md)` が本文側に残る。
     assert_eq!(heading_slug("[設定](configuration(v2).md)"), "設定");
-    // 参照形もラベルは表示に出ない。
+    // `\` で打ち消された括弧は区切りではない。数に入れると途中で切れる。
+    assert_eq!(heading_slug(r"[設定](foo\)bar)"), "設定");
+    assert_eq!(heading_slug(r"[設定](foo\(bar)"), "設定");
+    // 参照形もラベルは表示に出ない（ラベル内の打ち消しも同じ）。
     assert_eq!(heading_slug("[設定][config-ref]"), "設定");
     assert_eq!(heading_slug("[設定][]"), "設定");
+    assert_eq!(heading_slug(r"[設定][re\]f]"), "設定");
     // リンク先が続かない角括弧は表示テキストの一部。閉じないリンク先も本文として残す。
     assert_eq!(
         heading_slug("ユニットテスト (`src/` 内 `#[cfg(test)]`)"),
