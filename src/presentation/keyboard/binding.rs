@@ -259,7 +259,7 @@ pub const BINDINGS: &[Binding] = &[
     // パターン一括マーク（#860）。`G` で入力、`Shift+Home` は反転。`Shift+Home` は明示束縛が
     // 必須で、無いと shift フォールバックで `Home`（全マークトグル）へ落ちる。
     //
-    // 直前パターンのトグル（`mark-pattern-toggle`）とフォルダ比較マーク（`compare-mark`、#861）
+    // 直前パターンのトグル（`mark-pattern-toggle`）とフォルダー比較マーク（`compare-mark`、#861）
     // は #1525 で既定キー（`End` / `W`）を手放した。どちらも「`G` で確定した直後だけ意味を持つ」
     // 「2 ペイン表示のときだけ効く」と発動条件が狭く、単押し英数字を占める頻度に見合わないと
     // #1379 の棚卸しで判断した。常設の入口は編集メニューとコマンドパレットで、`[keybindings]`
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn low_frequency_mark_commands_have_no_default_binding() {
-        // 直前パターンのトグルとフォルダ比較マークは #1525 で既定キー（`End` / `W`）を手放した。
+        // 直前パターンのトグルとフォルダー比較マークは #1525 で既定キー（`End` / `W`）を手放した。
         // レジストリには居るので `[keybindings]` から割り当て直せる（そちらは
         // `every_registry_command_can_be_bound` が全件で担保する）。ここは
         // `path_copy_commands_have_no_default_binding` と同じく「既定表へ戻っていないこと」だけを見る。

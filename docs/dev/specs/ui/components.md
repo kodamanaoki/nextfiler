@@ -2,7 +2,7 @@
 
 ## 概要
 
-UI コンポーネントの一覧です。多くは `src/presentation/components/` 以下にありますが、ファイル一覧・フォルダツリーはオーナードロー統一ビュー `src/presentation/itemviews/`（`ItemListView`）が担います。専用の仕様書があるものは仕様書列から辿ってください（列が `—` のものは本書の記述が唯一です）。
+UI コンポーネントの一覧です。多くは `src/presentation/components/` 以下にありますが、ファイル一覧・フォルダーツリーはオーナードロー統一ビュー `src/presentation/itemviews/`（`ItemListView`）が担います。専用の仕様書があるものは仕様書列から辿ってください（列が `—` のものは本書の記述が唯一です）。
 
 ダイアログ内のコントロールは `src/presentation/dialogs/` の管轄で、本書では扱いません（例外は `DateTimeField`。実装は `components/` にありますが、使うのはダイアログだけです）。
 

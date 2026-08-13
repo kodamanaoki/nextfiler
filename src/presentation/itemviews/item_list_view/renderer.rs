@@ -210,7 +210,7 @@ fn draw_shell_overlay(
 /// 行オーバーレイ/バッジ（#887）をアイコン枠 `(ix, iy, iw, ih)` の隅へ描く。List/Grid 共通。
 ///
 /// `overlays` が空（既定）なら即 return し、現行描画と完全に一致する。状態オーバーレイ（#479）・
-/// タグ（#1317）・フォルダ比較マーク（#861）は
+/// タグ（#1317）・フォルダー比較マーク（#861）は
 /// [`RowDecorator`](crate::application::item_model::RowDecorator) がこの描画リストを
 /// [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays) へ積むだけで
 /// 表示される。新しい見た目を足すときは [`OverlayKind`] にバリアントを追加し、下の `match` に

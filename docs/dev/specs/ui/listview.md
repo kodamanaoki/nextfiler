@@ -487,7 +487,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | `is_selected(index)` | チェック状態を返す |
 | `toggle_selection(index)` / `select_all(select)` / `has_any_checked()` | チェックの切替／全チェック・全解除／有無 |
 | `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | パターン一括マークとチェック反転（#860） |
-| `mark_by_compare(other, criteria)` | フォルダ比較マーク（#861） |
+| `mark_by_compare(other, criteria)` | フォルダー比較マーク（#861） |
 | `selection_summary()` | 選択の件数・サイズ合計・ファイル有無（#680） |
 
 ### ソート・フィルタ・対話
@@ -515,7 +515,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | --- | --- |
 | `application/item_model.rs` | 表示データモデル（`ItemModel` / `ItemRoles` / `IconRef` / `SortRole`） |
 | `application/roles_updater.rs` | 可視範囲の非同期ロール解決（`ViewportRange` / `ThumbBitmap`） |
-| `application/folder_compare.rs` | フォルダ比較マーク（`FolderIndex` / `CompareCriteria`, #861） |
+| `application/folder_compare.rs` | フォルダー比較マーク（`FolderIndex` / `CompareCriteria`, #861） |
 | `application/name_matcher.rs` | 即時フィルタ・パターンマークの照合（#642 / #860） |
 | `components/specs.rs` | ポート定義（`ListViewOperation` / `TreeViewOperation` / `ListDiff` / `PendingDrop`） |
 | `components/info_tip.rs` | hover 滞留のインフォチップ（#896） |

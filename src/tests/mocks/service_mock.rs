@@ -174,10 +174,10 @@ pub struct MockDialogService {
         Arc<Mutex<VecDeque<Option<crate::application::batch_rename::RenamePlan>>>>,
     /// 直近の一括リネームダイアログに渡された `(パス, 表示名)` 一覧（対象の検証用）。
     pub batch_rename_items: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
-    /// フォルダ比較ダイアログ（#861）の戻り値。`None` を積むとキャンセル相当。
+    /// フォルダー比較ダイアログ（#861）の戻り値。`None` を積むとキャンセル相当。
     pub compare_results:
         Arc<Mutex<VecDeque<Option<crate::application::folder_compare::CompareCriteria>>>>,
-    /// 直近のフォルダ比較ダイアログに渡された逆ペインのパス（比較相手の検証用）。
+    /// 直近のフォルダー比較ダイアログに渡された逆ペインのパス（比較相手の検証用）。
     pub compare_other_path: Arc<Mutex<Option<String>>>,
     /// 同期プレビュー（#940）の戻り値。`None` を積むとキャンセル相当。
     pub sync_preview_results:

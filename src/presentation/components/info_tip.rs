@@ -125,7 +125,7 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
         ));
     }
     // 状態オーバーレイ（#479）の意味。色の丸だけでは何を表すか伝わらないので、名前を出せる
-    // バッジはここで文字にする。ラベルを持たないバッジ（タグ・フォルダ比較マーク等）は飛ばす。
+    // バッジはここで文字にする。ラベルを持たないバッジ（タグ・フォルダー比較マーク等）は飛ばす。
     for overlay in &roles.overlays {
         if let Some(key) = overlay.label_key {
             details.push((
@@ -632,7 +632,7 @@ mod tests {
             corner: OverlayCorner::BottomRight,
             label_key: Some(crate::domain::overlay_state::OverlayState::Modified.label_key()),
         });
-        // ラベルを持たないバッジ（フォルダ比較マーク #861 等）は行を増やさない。
+        // ラベルを持たないバッジ（フォルダー比較マーク #861 等）は行を増やさない。
         r.overlays.push(RowOverlay {
             kind: OverlayKind::Dot { color: 0 },
             corner: OverlayCorner::TopLeft,

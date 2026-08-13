@@ -214,7 +214,7 @@ dispatch_commands! {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::toggle_mark_with_last_pattern(state);
     }
-    // フォルダ比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分をマークする。
+    // フォルダー比較マーク（#861）。逆ペインと突き合わせ、条件ダイアログで選んだ差分をマークする。
     menu::IDM_COMPARE_MARK => {
         use crate::presentation::windows::window_state::FolderCompareController;
         FolderCompareController::mark_differences(state, window);

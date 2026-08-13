@@ -2,7 +2,7 @@
 
 ## 1. 概要
 
-フォルダツリーは、Win32 ネイティブの `WC_TREEVIEWW` ではなく、リストビューと同じオーナードロー統一ビュー [`ItemListView`](../../../../src/presentation/itemviews/item_list_view.rs) の **tree モード** が担います。ノードの展開・選択によりペインのナビゲーションと連動し、ダークモードに対応します。
+フォルダーツリーは、Win32 ネイティブの `WC_TREEVIEWW` ではなく、リストビューと同じオーナードロー統一ビュー [`ItemListView`](../../../../src/presentation/itemviews/item_list_view.rs) の **tree モード** が担います。ノードの展開・選択によりペインのナビゲーションと連動し、ダークモードに対応します。
 
 - **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../../src/presentation/itemviews/item_list_view.rs)（tree モード）と `item_list_view/` 配下の分割サブモジュール
   - [`ports.rs`](../../../../src/presentation/itemviews/item_list_view/ports.rs) — `TreeViewOperation` の本番実装（各メソッドは同名の inherent メソッドへ委譲）

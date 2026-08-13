@@ -10,7 +10,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | --- | --- | --- | --- |
 | ペイン | 1 ペイン | `1` / `2`（左右 2 分割） | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
-| ツリービュー | **表示** | `3` / 表示メニュー「フォルダツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
+| ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
 | プレビューペイン | 非表示 | `F3` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
 
 - ペイン分割・ツリー表示は設定ダイアログの「表示」カテゴリからも切り替えられます

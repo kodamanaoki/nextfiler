@@ -225,7 +225,7 @@ mod tests {
                 false,
                 From::ListView,
                 Outcome::Forward(KEY_3),
-                "3 = フォルダツリー切り替え（数字段の端）",
+                "3 = フォルダーツリー切り替え（数字段の端）",
             ),
             (
                 KEY_4,
