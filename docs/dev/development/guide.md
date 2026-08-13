@@ -2,6 +2,47 @@
 
 NextFiler への貢献・開発に必要な規約・方針をまとめたドキュメントです。
 
+利用者向けの導入・設定手順は [ユーザーガイド](../../user/README.md) にあります。
+
+---
+
+## 0. ビルドと実行
+
+Rust のツールチェーン（cargo）が必要です。ビルド対象は Windows のみで、Win32 API に依存する
+ため他プラットフォームではコンパイルが通りません。
+
+```powershell
+cargo run                 # 開発モードで実行
+cargo build --release     # リリースビルド（target\release\nextfiler.exe）
+```
+
+技術スタック:
+
+| 項目 | 内容 |
+| --- | --- |
+| 言語 | Rust |
+| UI フレームワーク | Win32 API（`windows` クレート。外部 UI フレームワークは使わない） |
+| アーキテクチャ | クリーンアーキテクチャ（4 層） |
+| 並行処理 | 専用ジョブスレッド（`JobManager`）。クラウド API の async は Tokio で同期橋渡し |
+
+### プロジェクト構成
+
+| ディレクトリ | 内容 |
+| --- | --- |
+| `src/domain` | モデルとトレイト（ビジネスロジックとドメインモデル） |
+| `src/application` | ユースケース（ファイル操作・履歴管理など） |
+| `src/infrastructure` | ファイルシステムアクセスや設定保存の具象実装 |
+| `src/presentation` | Win32 API を使用した UI 実装 |
+| `assets/i18n` | 翻訳リソース（Fluent） |
+| `docs/user` | 利用者向けドキュメント |
+| `docs/dev` | 開発者向けドキュメント（本書を含む） |
+
+各層の責務とモジュール一覧は [アーキテクチャドキュメント](../architecture.md) を参照。
+実際のファイル構成は変化するため、ディレクトリを読んで確認すること。
+
+設定ファイル（`config.toml`）は実行ファイルと同じディレクトリに置かれ、`.gitignore` 済み。
+プレースホルダのみの [`config.toml.example`](../../../config.toml.example) を同梱している。
+
 ---
 
 ## 1. コーディング規約

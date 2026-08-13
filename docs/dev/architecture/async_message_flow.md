@@ -345,8 +345,8 @@ match app_msg { /* バリアントごとに分岐 */ }
 **参照:** [`src/presentation/key_event_filter.rs`](../../../src/presentation/key_event_filter.rs) /
 [`src/presentation/keyboard/handlers/global.rs`](../../../src/presentation/keyboard/handlers/global.rs)
 
-[`AppMessage`]: ../../src/presentation/windows/main_window/app_message.rs
-[`post_app_message`]: ../../src/presentation/windows/main_window/app_message.rs
-[`send_app_message`]: ../../src/presentation/windows/main_window/app_message.rs
-[`send_key_event_via`]: ../../src/presentation/windows/main_window/app_message.rs
-[`from_lparam`]: ../../src/presentation/windows/main_window/app_message.rs
+[`AppMessage`]: ../../../src/presentation/windows/main_window/app_message.rs
+[`post_app_message`]: ../../../src/presentation/windows/main_window/app_message.rs
+[`send_app_message`]: ../../../src/presentation/windows/main_window/app_message.rs
+[`send_key_event_via`]: ../../../src/presentation/windows/main_window/app_message.rs
+[`from_lparam`]: ../../../src/presentation/windows/main_window/app_message.rs

@@ -411,5 +411,5 @@ ACL・バージョニング・署名付き URL・自己署名証明書の HTTPS 
 4. （実プロトコルを配線した場合）スキームでアクセスし、list / open / copy / move / delete /
    アップロードと、接続断からの自動再接続が動作すること。
 
-[`ConnectionPool`]: ../../src/infrastructure/connection_filesystem/pool.rs
-[`Credential`]: ../../src/domain/credential.rs
+[`ConnectionPool`]: ../../../src/infrastructure/connection_filesystem/pool.rs
+[`Credential`]: ../../../src/domain/credential.rs
