@@ -950,6 +950,41 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_local_folder,
         checked: None,
     },
+    // 管理者としてターミナルをここで開く（#1360）。有効条件は通常版と同じ——「昇格できるか」は
+    // 押してみるまで分からず（UAC はポリシーでも変わる）、ここで先読みしても外れる。
+    Command {
+        id: menu::IDM_TOOLS_OPEN_TERMINAL_ADMIN,
+        name: "open-terminal-admin",
+        name_key: "cmd-open-terminal-admin",
+        menu_key: Some("menu-open-terminal-admin"),
+        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
+        glyph: None,
+        accel_key: None,
+        aliases: &["admin-terminal", "elevated", "runas", "sudo"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_local_folder,
+        checked: None,
+    },
+    // エクスプローラーで開く（#1360）。ターミナルと同じくカレントフォルダーが対象で、
+    // `explorer.exe` へ渡せるのは OS のファイルシステムパスだけなのでローカル限定。
+    Command {
+        id: menu::IDM_TOOLS_OPEN_IN_EXPLORER,
+        name: "open-in-explorer",
+        name_key: "cmd-open-in-explorer",
+        menu_key: Some("menu-open-in-explorer"),
+        // 「ツール」系（#877 / #940 / #941）と同じくコマンドバーには載せない。
+        // コンテキストメニューのアイコンは掲載側が明示する。
+        glyph: None,
+        accel_key: None,
+        aliases: &["explorer", "file-explorer", "reveal", "open-folder"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_local_folder,
+        checked: None,
+    },
     // ユーザー定義外部コマンドのランチャー（#867）。ここで開くのはポップアップだけなので
     // 常に有効にし、登録 0 件・対象なしはコントローラー側がトーストで返す。有効条件へ
     // 「登録が 1 件以上か」を入れると `CommandContext` が config 読み取りを抱えることになり、

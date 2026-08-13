@@ -365,6 +365,20 @@ define_menu_ids! {
     /// から起動）。
     IDM_TOOLS_OPEN_TERMINAL;
 
+    /// [`IDM_TOOLS_OPEN_TERMINAL`] を**管理者として**開く（#1360）。候補列も「既定の
+    /// ターミナル アプリ」への追従（#1503）も通常版と共有し、違うのは `runas` verb で
+    /// 起こすことだけ。UAC の同意ダイアログは OS が出す（同意しなかった場合は何もしない）。
+    /// ローカル FS 限定。既定キーは持たない（メニューとコマンドパレットから起動）。
+    /// **一覧の余白の右クリックには載せない**——Explorer の余白メニューにも無く、UAC を
+    /// 伴う操作を右クリック直下の常設項目にすると誤操作が重い。
+    IDM_TOOLS_OPEN_TERMINAL_ADMIN;
+
+    /// カレントフォルダーを Windows のエクスプローラーで開く（#1360）。対象は選択項目では
+    /// なく**カレントフォルダー**で、`explorer.exe <フォルダー>` を起こすだけ。ローカル FS
+    /// 限定（UNC 共有を含む）。既定キーは持たない（メニュー・コマンドパレット・一覧の余白の
+    /// 右クリックから起動）。
+    IDM_TOOLS_OPEN_IN_EXPLORER;
+
     /// ファイル検証（#643）。選択ファイルの MD5 / SHA-1 / SHA-256 を計算し、既知のハッシュを
     /// 貼り付けて一致を判定する。対象は選択中の**ファイル**（フォルダーと `..` は除く）で、
     /// `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド / 接続型）が対象。
@@ -670,6 +684,10 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_TOOLS_FIND_DUPLICATES),
             MenuNode::Item(IDM_TOOLS_FILE_VERIFY),
             MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL),
+            // 管理者版とエクスプローラー（#1360）。通常版の直後に置いて「同じ場所を別の
+            // 開き方で」という並びにする。
+            MenuNode::Item(IDM_TOOLS_OPEN_TERMINAL_ADMIN),
+            MenuNode::Item(IDM_TOOLS_OPEN_IN_EXPLORER),
             MenuNode::Separator,
             // 分割・結合（#868）。既定のキー割当を持たないので、ここが唯一の常設の入口
             // （ほかはコマンドパレットと `[keybindings]` での任意割当）。低頻度の操作ほど
