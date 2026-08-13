@@ -184,6 +184,15 @@ impl ShellActionFileSystem for LocalFileSystem {
     fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError> {
         shell_action::empty_recycle_bin(window)
     }
+
+    fn delete_recycle_bin_items(
+        &self,
+        paths: &[PathBuf],
+        window: Option<isize>,
+    ) -> Result<(), AppError> {
+        // 復元と同じく純粋なパスベース処理で、`ShellFileSystem` と共有する（#1600）。
+        shell_action::delete_recycle_bin_items(paths, window)
+    }
 }
 
 impl WritableFileSystem for LocalFileSystem {

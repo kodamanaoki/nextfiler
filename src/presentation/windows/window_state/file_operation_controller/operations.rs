@@ -631,11 +631,72 @@ impl FileOperationController {
     /// ノードを別 FS へ投げていた。対象 FS が常に確定するので、読み取り専用ガード（#1328）も
     /// フォーカスに関係なく適用できる。
     fn handle_delete_selection(state: &mut WindowState, window: HWND, permanent: bool) {
+        // ごみ箱の項目を消せるのはシェルの `delete` verb だけ（#1600）。`WritableFileSystem` の
+        // 経路（下）は `ShellFileSystem` が `as_writable()` を持たないので必ず警告で返る。
+        // **通常削除も恒久削除もここへ来る**——既にごみ箱にある項目をごみ箱へ送る意味は無く、
+        // Explorer も「削除」1 つだけを出す。
+        if Self::is_recycle_bin_list_selection(state) {
+            Self::delete_recycle_bin_selection(state, window);
+            return;
+        }
         let Some((items, active_fs)) = Self::selection_operation_target(state) else {
             LayoutController::restore_focus(state);
             return;
         };
         Self::delete_paths_inner(state, items, active_fs, window, permanent);
+    }
+
+    /// 削除の対象が**ごみ箱の一覧の選択**か（#1600）。
+    ///
+    /// 一覧にフォーカスがあり、かつカレントがごみ箱の文脈のときだけ真。判定は
+    /// [`VirtualPath::is_recycle_bin`] の 1 本に乗るので、ごみ箱の一覧とごみ箱を基点にした
+    /// 検索結果（#1586）で同じ挙動になる——検索結果の行が持つのは `C:\$Recycle.Bin\…` という
+    /// ローカルの物理パスで、**項目側からはごみ箱だと判別できない**（基点を見るしかない）。
+    ///
+    /// ツリーにフォーカスがあるときは偽にする。そのときの対象はツリーのノード（ごみ箱ノード
+    /// そのもの）で、ごみ箱の中の項目ではない。通常経路へ落として実行時ガードに任せる。
+    fn is_recycle_bin_list_selection(state: &WindowState) -> bool {
+        state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+            && state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+                .get_current_path()
+                .is_recycle_bin()
+    }
+
+    /// ごみ箱の選択項目を恒久削除する（#1600）。
+    ///
+    /// **確認ダイアログは自前で出さない**。シェルの `delete` verb が件数入りの確認を出すため
+    /// （`CMIC_MASK_FLAG_NO_UI` を立てても抑止されない、実測）、重ねると同じ問いが 2 回になる。
+    /// [`Self::handle_empty_recycle_bin`] と同じ扱い。
+    ///
+    /// [取り消し](Self::submit_delete)の履歴には積まない（恒久削除で戻せない）。同期実行なのは
+    /// [`Self::handle_restore_items`] と同じ理由——シェルの確認がモーダルで出ている間、利用者は
+    /// 他の操作をしない。
+    fn delete_recycle_bin_selection(state: &mut WindowState, window: HWND) {
+        let paths = Self::get_selected_paths(state);
+        if paths.is_empty() {
+            // `..` にカーソルがあるだけの状態がここへ来る（[`Self::handle_restore_items`] と同じ）。
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+
+        if let Some(shell_fs) = active_fs.as_shell_actionable()
+            && let Err(e) = shell_fs.delete_recycle_bin_items(&paths, Some(window.0 as isize))
+        {
+            let title = crate::fl!("error-title-with-op", opname = "delete-permanent");
+            crate::presentation::error_notification::ErrorPresenter::notify(
+                state.services.dialog_service.as_ref(),
+                state.ui.toast_manager.as_mut(),
+                Some(window),
+                &title,
+                &e,
+            );
+        }
+
+        // 同期実行の後始末（完了通知を持たない経路）。[`Self::handle_restore_items`] と同じ。
+        Self::refresh_ui_after_op(state, window, None);
     }
 
     /// 削除する FS を**明示して**削除する。
@@ -3879,6 +3940,174 @@ mod tests {
             shell.get_calls().contains(&CallLog::EmptyRecycleBin),
             "ごみ箱を空にする要求が shell_fs へ届いていない"
         );
+    }
+
+    /// ごみ箱の一覧（#1600）で削除を実行すると、シェルの恒久削除へ届くこと。
+    ///
+    /// `ShellFileSystem` は `as_writable()` を持たないので、通常の削除経路（`submit_delete`）へ
+    /// 流れると `writable_or_warn` が警告トーストで返して**何も起きない**。ここで見るのは
+    /// 「シェル側の削除が呼ばれたこと」と、**自前の確認ダイアログを重ねていないこと**——シェルの
+    /// `delete` verb 自身が確認を出す（`CMIC_MASK_FLAG_NO_UI` でも抑止されない、実測）ため、
+    /// アプリ側でも出すと同じ問いが 2 回になる。積んだ結果が消費されずに残ることで観測する。
+    ///
+    /// 通常削除（`D` / `Delete`）でも恒久削除になる。ごみ箱にある項目をごみ箱へ送る意味は無い。
+    #[test]
+    fn deleting_inside_the_recycle_bin_goes_to_the_shell_delete_verb() {
+        for permanent in [false, true] {
+            let (mut state, dialogs, fs) = recycle_bin_list_state(VirtualPath::Shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+            ));
+            dialogs.push_delete_confirm_result(true);
+
+            if permanent {
+                FileOperationController::handle_delete_paths_permanently(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                );
+            } else {
+                FileOperationController::handle_delete_paths(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                );
+            }
+
+            assert!(
+                fs.get_calls()
+                    .contains(&crate::tests::mocks::CallLog::RecycleBinDelete(vec![
+                        PathBuf::from(RECYCLED_ITEM)
+                    ])),
+                "permanent={permanent}: ごみ箱の削除がシェルへ届いていない（{:?}）",
+                fs.get_calls()
+            );
+            assert_eq!(
+                dialogs.delete_confirm_results.lock().unwrap().len(),
+                1,
+                "permanent={permanent}: シェルの確認に自前の確認を重ねている"
+            );
+            // 恒久削除なので Undo 文脈もジョブも生まれない。
+            assert!(state.ui.undo.pending.is_empty());
+            assert_eq!(state.ui.processing_tasks_count, 0);
+        }
+    }
+
+    /// ごみ箱を**基点にした検索結果**（#1586）でも同じ経路に乗ること（#1600）。
+    ///
+    /// 検索結果の行が持つのは `C:\$Recycle.Bin\…` というローカルの物理パスなので、**項目側からは
+    /// ごみ箱だと判別できない**。基点まで見る `VirtualPath::is_recycle_bin` に乗せていないと、
+    /// 一覧では消せるのに検索結果では消せない、という食い違いになる。
+    #[test]
+    fn deleting_from_a_recycle_bin_search_result_takes_the_same_path() {
+        let base =
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
+        let (mut state, _dialogs, fs) = recycle_bin_list_state(VirtualPath::Search {
+            base: Box::new(base),
+            query: crate::domain::virtual_path::SearchQuery::new("report"),
+        });
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            fs.get_calls()
+                .contains(&crate::tests::mocks::CallLog::RecycleBinDelete(vec![
+                    PathBuf::from(RECYCLED_ITEM)
+                ])),
+            "検索結果からの削除がシェルへ届いていない（{:?}）",
+            fs.get_calls()
+        );
+    }
+
+    /// ツリーにフォーカスがあるときは、ごみ箱を開いていてもシェル経路へ回さないこと（#1600）。
+    ///
+    /// そのときの対象はツリーの選択ノード（ごみ箱ノードそのもの）で、ごみ箱の**中の項目**では
+    /// ない。回してしまうと「ごみ箱を開いた状態でツリーのフォルダーを消そうとしたら、
+    /// ごみ箱の中を探しにいく」になる。
+    #[test]
+    fn tree_focus_does_not_take_the_recycle_bin_delete_path() {
+        use crate::domain::{FileItem, FileType};
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let (mut state, dialogs, fs) = recycle_bin_list_state(VirtualPath::Shell(
+            crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+        ));
+
+        // ツリーで**ごみ箱の外**のフォルダーを選ぶ。選択が無いままフォーカスだけ移すと、
+        // 対象ゼロで早期に返ってしまい、経路の違いを観測できない。
+        let node = FileItem::new(
+            "dir".to_string(),
+            PathBuf::from(r"C:\dir"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let tv = MockTreeView::new(vec![node]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from(r"C:\dir")));
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        dialogs.push_delete_confirm_result(false);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, crate::tests::mocks::CallLog::RecycleBinDelete(_))),
+            "ツリーフォーカスでごみ箱の削除経路へ入っている（{:?}）",
+            fs.get_calls()
+        );
+        // 通常の削除経路へ落ちたこと（＝確認ダイアログまで進んだこと）まで見る。呼ばれなかった
+        // ことだけを見ると、対象ゼロで空振りしていても緑になる。
+        assert_eq!(
+            dialogs.delete_confirm_names.lock().unwrap().clone(),
+            vec!["dir".to_string()],
+            "ツリーの対象が通常の削除経路へ渡っていない"
+        );
+    }
+
+    /// ごみ箱の一覧に見える項目の実体パス（シェルが返す `SIGDN_DESKTOPABSOLUTEPARSING` の形）。
+    const RECYCLED_ITEM: &str = r"C:\$Recycle.Bin\S-1-5-21-1\$R0AK2OO.txt";
+
+    /// 「ごみ箱（または その検索結果）を開き、一覧で 1 件を選んでいる」状態を作る。
+    fn recycle_bin_list_state(
+        current: VirtualPath,
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+        std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+    ) {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let fs = std::sync::Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs.clone());
+
+        let items = vec![crate::domain::FileItem::new(
+            "report.txt".to_string(),
+            PathBuf::from(RECYCLED_ITEM),
+            crate::domain::FileType::File,
+            0,
+            None,
+            0,
+        )];
+        let lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        lv.set_model(Box::new(FileItemModel::new(items)));
+        lv.checked_indices.lock().unwrap().push(0);
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(current);
+        pane.active_tab_mut().list_view = Some(lv);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        (state, dialogs, fs)
     }
 
     /// ごみ箱を開く（#1326）が、ツリーのごみ箱ノードと**同じ行き先**を要求すること。

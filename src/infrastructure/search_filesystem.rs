@@ -2318,6 +2318,13 @@ mod tests {
         fn empty_recycle_bin(&self, _window: Option<isize>) -> Result<(), AppError> {
             Ok(())
         }
+        fn delete_recycle_bin_items(
+            &self,
+            _paths: &[PathBuf],
+            _window: Option<isize>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
     }
 
     /// 基底がごみ箱なら引き受ける。他のシェル名前空間・ローカル・クラウドは引き受けない

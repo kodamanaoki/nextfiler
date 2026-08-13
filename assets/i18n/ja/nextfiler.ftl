@@ -539,6 +539,7 @@ error-overwrite-unsupported = 保存先が上書きに対応していないた�
 # 項目名を後ろに置く（理由が先に読めるようにする）。
 error-shell-enum-unsupported = 内容を表示できません: {$name}
 error-restore-failed = ごみ箱から戻せなかった項目があります（{$count} 件）。元の場所が失われている可能性があります。
+error-recycle-bin-delete-failed = ごみ箱で見つからなかった項目があります（{$count} 件）。ほかのアプリで先に削除された可能性があります。
 error-external-open = 外部アプリで開けませんでした（{$scheme}）。対応するアプリがインストールされているか確認してください。
 error-external-open-unavailable = このファイルを開くための URL を取得できませんでした。
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}

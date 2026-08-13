@@ -332,13 +332,21 @@ impl MainWindowActions {
                         // ので淡色にする。このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP`
                         // 経由）を通らないため、貼り付け（#873）と同じくレジストリの判定を自前で
                         // 引いて出し分ける（条件をここに書き写さない）。
+                        //
+                        // **ごみ箱では「完全に削除」を出す**（#1600）。ごみ箱の項目に対する削除は
+                        // どちらのコマンドでも恒久削除になるので、「削除」と出すと戻せる操作に
+                        // 見えてしまう。名前の変更はごみ箱項目に `rename` verb が無いため淡色のまま。
                         let write_ctx = StatusUiController::command_context(state);
-                        let builder = [
+                        let (delete_id, delete_label) = if is_in_recycle_bin {
                             (
-                                menu::IDM_EDIT_DELETE,
-                                crate::fl!("menu-edit-delete"),
-                                glyph::DELETE,
-                            ),
+                                menu::IDM_EDIT_DELETE_PERMANENT,
+                                crate::fl!("menu-edit-delete-permanent"),
+                            )
+                        } else {
+                            (menu::IDM_EDIT_DELETE, crate::fl!("menu-edit-delete"))
+                        };
+                        let builder = [
+                            (delete_id, delete_label, glyph::DELETE),
                             (
                                 menu::IDM_EDIT_RENAME,
                                 crate::fl!("menu-edit-rename"),

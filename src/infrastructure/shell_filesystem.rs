@@ -450,6 +450,17 @@ impl ShellActionFileSystem for ShellFileSystem {
     fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError> {
         crate::infrastructure::local_filesystem::shell_action::empty_recycle_bin(window)
     }
+
+    fn delete_recycle_bin_items(
+        &self,
+        paths: &[PathBuf],
+        window: Option<isize>,
+    ) -> Result<(), AppError> {
+        // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の delete verb, #1600）。
+        crate::infrastructure::local_filesystem::shell_action::delete_recycle_bin_items(
+            paths, window,
+        )
+    }
 }
 
 /// 実際のシェル名前空間を叩くテスト（#1572）。

@@ -541,6 +541,7 @@ error-overwrite-unsupported = Cannot overwrite { $name } because the destination
 # item name goes last — the reason must stay readable when the text is truncated.
 error-shell-enum-unsupported = Cannot display the contents of: {$name}
 error-restore-failed = Some items could not be restored from the Recycle Bin ({$count}). Their original locations may no longer exist.
+error-recycle-bin-delete-failed = Some items were not found in the Recycle Bin ({$count}). Another app may have deleted them first.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-external-open-unavailable = Could not determine a URL to open this file with.
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}

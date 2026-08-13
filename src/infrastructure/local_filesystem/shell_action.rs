@@ -1,12 +1,13 @@
 use crate::domain::error::AppError;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
-    IEnumShellItems, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
-    SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
+    IEnumShellItems, ILFree, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
+    SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW, SHEmptyRecycleBinW,
+    SHGetIDListFromObject, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -15,6 +16,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+
+/// 「元に戻す」の正規 verb（#563）。`InvokeCommand` へ渡すため null 終端 ASCII で持つ。
+const UNDELETE_VERB: &[u8] = b"undelete\0";
+/// 「完全に削除」の正規 verb（#1600）。
+///
+/// この 2 つがごみ箱の項目に実在することは `live_shell_tests` が実 API で確かめる。
+/// **verb 名は文字列なので、間違えてもコンパイルは通り実行時に `E_INVALIDARG` が返るだけ**
+/// になる。テストと実装が同じ定数を見るようにして、片方だけ直る形にしない。
+const DELETE_VERB: &[u8] = b"delete\0";
 
 pub(crate) fn execute(path: &Path, window: Option<isize>) -> Result<(), AppError> {
     shell_execute(path, None, window, SW_SHOWNORMAL)
@@ -39,15 +49,70 @@ pub(crate) fn restore_items(
         .map(|w| HWND(w as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
 
-    // 残り復元対象（小文字化した実体パス）。名前空間項目にマッチしたら除去する。
+    let (matched, missing) = match_recycle_bin_items(trash_paths)?;
+    for child in &matched {
+        invoke_undelete(child, hwnd)?;
+    }
+
+    if missing > 0 {
+        return Err(AppError::RestoreFailed(missing));
+    }
+    Ok(())
+}
+
+/// ごみ箱内の選択項目を恒久削除する（IContextMenu の `delete` verb, #1600）。
+///
+/// `trash_paths` は [`restore_items`] と同じ **ごみ箱内ファイルの実体パス**。一覧・検索結果の
+/// どちらの行もこの形を持つ（シェルの `SIGDN_DESKTOPABSOLUTEPARSING` が絶対パスを返す）。
+///
+/// **突き合わせた項目は 1 回の `InvokeCommand` へまとめる**。項目ごとに呼ぶと、シェルの確認
+/// ダイアログが選択件数ぶん出る（この verb の確認は `CMIC_MASK_FLAG_NO_UI` でも抑止できない）。
+/// まとめて渡せば Explorer と同じく件数入りの確認が 1 回で済み、「すべての項目にこれを実行する」
+/// も効く。
+pub(crate) fn delete_recycle_bin_items(
+    trash_paths: &[PathBuf],
+    window: Option<isize>,
+) -> Result<(), AppError> {
+    if trash_paths.is_empty() {
+        return Ok(());
+    }
+    let hwnd = window
+        .map(|w| HWND(w as *mut _))
+        .unwrap_or(HWND(std::ptr::null_mut()));
+
+    let (matched, missing) = match_recycle_bin_items(trash_paths)?;
+    if !matched.is_empty() {
+        invoke_delete(&matched, hwnd)?;
+    }
+
+    // 見つからなかった項目だけを失敗として返す。**シェルの確認で「いいえ」を選んだ場合は
+    // ここに現れない**——その選択でも `InvokeCommand` は `Ok` を返し、消えたかどうかは戻り値に
+    // 出ない（実測）。再列挙して残っている件数を失敗として数える形にすると、キャンセルのたびに
+    // エラーが出ることになるので取らない。
+    if missing > 0 {
+        return Err(AppError::RecycleBinDeleteFailed(missing));
+    }
+    Ok(())
+}
+
+/// 実体パス群に対応する**ごみ箱名前空間項目**を集める（復元 #1326 と恒久削除 #1600 で共有）。
+///
+/// 返すのは `(見つかった項目, 見つからなかった件数)`。`undelete` verb はごみ箱名前空間の項目に
+/// しか存在しないため、実体パスを直接 `SHCreateItemFromParsingName` でパースした素のファイル
+/// 項目では実行できない（`E_INVALIDARG`）。`delete` verb も同じで、素のファイルとして消すと
+/// 対になる `$I…`（元のパスと削除日時）が取り残される。だから**どちらもこの突き合わせを通る**。
+///
+/// 列挙は先に全件済ませる（#1326）。以前は「対象が揃った時点で `Next` をやめる」形だったが、
+/// `undelete` は列挙中のごみ箱の中身を書き換えるため、列挙子を進めながら復元していた。
+/// 重い `GetDisplayName` はこのループ内なので、早期打ち切りは実質そのまま効く。
+fn match_recycle_bin_items(trash_paths: &[PathBuf]) -> Result<(Vec<IShellItem>, usize), AppError> {
+    // 残り対象（小文字化した実体パス）。名前空間項目にマッチしたら除去する。
     let mut remaining: Vec<String> = trash_paths
         .iter()
         .map(|p| p.to_string_lossy().to_lowercase())
         .collect();
 
-    // 列挙は先に全件済ませる（#1326）。以前は「対象が揃った時点で `Next` をやめる」形だったが、
-    // `undelete` は列挙中のごみ箱の中身を書き換えるため、列挙子を進めながら復元していた。
-    // 重い `GetDisplayName` は以下のループ内なので、早期打ち切りは実質そのまま効く。
+    let mut matched = Vec::with_capacity(trash_paths.len());
     for child in enumerate_recycle_bin()? {
         if remaining.is_empty() {
             break;
@@ -57,15 +122,11 @@ pub(crate) fn restore_items(
         let fkey = display_name(&child, SIGDN_FILESYSPATH).to_lowercase();
         let pkey = display_name(&child, SIGDN_DESKTOPABSOLUTEPARSING).to_lowercase();
         if let Some(pos) = remaining.iter().position(|t| *t == fkey || *t == pkey) {
-            invoke_undelete(&child, hwnd)?;
+            matched.push(child);
             remaining.swap_remove(pos);
         }
     }
-
-    if !remaining.is_empty() {
-        return Err(AppError::RestoreFailed(remaining.len()));
-    }
-    Ok(())
+    Ok((matched, remaining.len()))
 }
 
 /// ごみ箱の全項目を元のパスへ復元する（#1326）。
@@ -185,8 +246,7 @@ fn enumerate_recycle_bin() -> Result<Vec<IShellItem>, AppError> {
     Ok(items)
 }
 
-/// ごみ箱名前空間項目に `undelete`（元に戻す）verb を実行する。`QueryContextMenu` で
-/// ハンドラのメニュー（verb マップ）を初期化してから `InvokeCommand` する必要がある（#563）。
+/// ごみ箱名前空間項目に `undelete`（元に戻す）verb を実行する（#563）。
 fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
     // SAFETY: `item` は有効な IShellItem。BHID_SFUIObject は UI オブジェクト（IContextMenu）の BHID。
     let ctx_menu: IContextMenu =
@@ -196,7 +256,14 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
                 e
             )))
         })?;
+    invoke_verb(&ctx_menu, hwnd, UNDELETE_VERB)
+}
 
+/// `IContextMenu` に名前付き verb を実行する（#563 / #1600）。
+///
+/// `QueryContextMenu` で**ハンドラのメニュー（verb マップ）を初期化してから** `InvokeCommand`
+/// する必要がある（#563）。`verb` は静的な null 終端 ASCII バイト列。
+fn invoke_verb(ctx_menu: &IContextMenu, hwnd: HWND, verb: &'static [u8]) -> Result<(), AppError> {
     // SAFETY: CreatePopupMenu は有効な HMENU を返す。失敗時は Err。
     let menu = unsafe { CreatePopupMenu() }.map_err(|e| {
         AppError::Io(std::io::Error::other(format!(
@@ -206,11 +273,10 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
     })?;
 
     // SAFETY: `ctx_menu`/`menu` は有効。QueryContextMenu はハンドラの verb マップを構築する。
-    //         成功 HRESULT に項目数が載るが本処理では使わない。続く InvokeCommand は名前付き
-    //         verb（b"undelete\0"）を実行する。`verb` は静的な null 終端バイト列なので有効。
+    //         成功 HRESULT に項目数が載るが本処理では使わない。`verb` は静的な null 終端
+    //         バイト列なので、呼び出しの間ポインタは有効。
     let res = unsafe {
         let _ = ctx_menu.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
-        let verb = b"undelete\0";
         let invoke_info = CMINVOKECOMMANDINFO {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
             hwnd,
@@ -220,7 +286,8 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
         };
         ctx_menu.InvokeCommand(&invoke_info).map_err(|e| {
             AppError::Io(std::io::Error::other(format!(
-                "Failed to restore item: {}",
+                "Failed to invoke the '{}' verb: {}",
+                String::from_utf8_lossy(&verb[..verb.len().saturating_sub(1)]),
                 e
             )))
         })
@@ -230,6 +297,67 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
         let _ = DestroyMenu(menu);
     }
     res
+}
+
+/// ごみ箱名前空間項目**群**に `delete`（完全に削除）verb を実行する（#1600）。
+///
+/// [`invoke_undelete`] と違い項目をまとめて 1 つの `IContextMenu` にする。シェルの確認
+/// ダイアログはこの verb では抑止できない（`CMIC_MASK_FLAG_NO_UI` を立てても出る、実測）ため、
+/// 項目ごとに呼ぶと確認が件数ぶん出てしまう。複数項目の UI オブジェクトは
+/// `IShellItemArray` 経由で取る——`IShellItem::BindToHandler` は 1 項目ぶんしか作れない。
+fn invoke_delete(items: &[IShellItem], hwnd: HWND) -> Result<(), AppError> {
+    // 絶対 PIDL を集める。1 つでも作れなければ全部解放して諦める（部分的に消すと、
+    // 利用者から見て「選んだうち一部だけ消えた」になる）。
+    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(items.len());
+    let mut failure = None;
+    for item in items {
+        // SAFETY: `item` は列挙で得た有効な IShellItem。成功時は CoTaskMemAlloc 確保の
+        //         絶対 PIDL が返るので、下で ILFree する。
+        match unsafe { SHGetIDListFromObject(item) } {
+            Ok(pidl) if !pidl.is_null() => pidls.push(pidl),
+            Ok(_) => {
+                failure = Some("SHGetIDListFromObject returned a null PIDL".to_string());
+                break;
+            }
+            Err(e) => {
+                failure = Some(format!("SHGetIDListFromObject failed: {e}"));
+                break;
+            }
+        }
+    }
+
+    let result = match failure {
+        Some(message) => Err(AppError::Io(std::io::Error::other(message))),
+        None => {
+            let apidl: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
+            // SAFETY: `apidl` は上で集めた有効な絶対 PIDL の配列で、この呼び出しの間は生存して
+            //         いる。BHID_SFUIObject は UI オブジェクト（IContextMenu）の BHID。
+            unsafe {
+                SHCreateShellItemArrayFromIDLists(&apidl)
+                    .and_then(|array| {
+                        array.BindToHandler::<Option<&IBindCtx>, IContextMenu>(
+                            None,
+                            &BHID_SFUIObject,
+                        )
+                    })
+                    .map_err(|e| {
+                        AppError::Io(std::io::Error::other(format!(
+                            "Failed to get IContextMenu for {} item(s): {}",
+                            apidl.len(),
+                            e
+                        )))
+                    })
+                    .and_then(|ctx_menu| invoke_verb(&ctx_menu, hwnd, DELETE_VERB))
+            }
+        }
+    };
+
+    for pidl in pidls {
+        // SAFETY: `pidl` は SHGetIDListFromObject が確保した有効な PIDL。上の呼び出しは
+        //         同期的に終わっているので、ここで解放してよい。
+        unsafe { ILFree(Some(pidl as *const _)) };
+    }
+    result
 }
 
 /// IShellItem の表示名を指定 SIGDN 形式で取得する（失敗時は空文字列）。
@@ -334,4 +462,113 @@ fn shell_execute(
         }
     }
     Ok(())
+}
+
+/// 実際のごみ箱名前空間を叩くテスト（#1600）。
+///
+/// ここで固定するのは**このモジュールが名前で呼んでいる verb が実在するか**という前提。
+/// verb 名は文字列なので、綴りを間違えても・シェルが提供をやめても、コンパイルは通り実行時に
+/// `E_INVALIDARG` が返るだけになる。#1564 も #1572 も #1604 も、実機で直接 API を叩くまで
+/// 何が起きているか分からなかった。
+#[cfg(test)]
+mod live_shell_tests {
+    use super::*;
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::infrastructure::com_scope::ComScope;
+    use crate::infrastructure::local_filesystem::LocalFileSystem;
+    use windows::Win32::UI::Shell::GCS_VERBW;
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+    /// `item` のコンテキストメニューが公開している**正規 verb** を集める。
+    ///
+    /// 表示名（「削除(&D)」）ではなく `GCS_VERBW` を見る。表示名はロケール依存で、
+    /// `InvokeCommand` へ渡せるのは正規 verb のほう。
+    fn canonical_verbs(item: &IShellItem) -> Vec<String> {
+        // SAFETY: `item` は列挙で得た有効な IShellItem。BHID_SFUIObject は IContextMenu の BHID。
+        let ctx: IContextMenu = unsafe { item.BindToHandler(None, &BHID_SFUIObject) }
+            .expect("ごみ箱項目の IContextMenu は取れる");
+        // SAFETY: CreatePopupMenu は有効な HMENU を返す。
+        let menu = unsafe { CreatePopupMenu() }.expect("menu");
+        let mut verbs = Vec::new();
+        // SAFETY: `ctx` / `menu` は有効。QueryContextMenu が verb マップを構築し、以降の
+        //         GetMenuItemID / GetCommandString はその範囲の id だけを参照する。
+        //         `buf` は呼び出しの間だけ渡す固定長バッファ。
+        unsafe {
+            let _ = ctx.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+            for i in 0..GetMenuItemCount(Some(menu)) {
+                let id = GetMenuItemID(menu, i);
+                // サブメニュー / セパレーターは id を持たない（u32::MAX）。
+                if id == u32::MAX {
+                    continue;
+                }
+                let mut buf = [0u16; 128];
+                // `idcmd` は QueryContextMenu へ渡した idCmdFirst からのオフセット。
+                if ctx
+                    .GetCommandString(
+                        (id - 1) as usize,
+                        GCS_VERBW,
+                        None,
+                        windows::core::PSTR(buf.as_mut_ptr() as *mut u8),
+                        (buf.len() * 2) as u32,
+                    )
+                    .is_ok()
+                {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    verbs.push(String::from_utf16_lossy(&buf[..end]));
+                }
+            }
+            let _ = DestroyMenu(menu);
+        }
+        verbs
+    }
+
+    /// ごみ箱の項目は `delete` と `undelete` を持ち、`rename` は**持たない**。
+    ///
+    /// - `delete` が在ることが、[`delete_recycle_bin_items`] の前提（#1600）。
+    /// - `rename` が無いことが、`command_registry` の `needs_deletable_target` で削除だけを
+    ///   開き、名前の変更を [`needs_writable_target`] のまま据え置いた根拠。
+    ///
+    /// 自分でごみ箱へ送った項目だけを見る。利用者のごみ箱の中身に依存させない（空のごみ箱で
+    /// 黙って通る形にすると、この等式は何も守らなくなる）。**`delete` は実行しない**——この
+    /// verb はシェルの確認ダイアログを出し（`CMIC_MASK_FLAG_NO_UI` でも抑止されない、実測）、
+    /// 自動実行ではそこで止まる。後始末は `undelete` で元の一時ディレクトリへ戻す。
+    #[test]
+    fn a_recycled_item_exposes_delete_but_not_rename() {
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("nextfiler_verb_probe.txt");
+        std::fs::write(&file, b"x").expect("write");
+
+        let trashed = LocalFileSystem::new()
+            .delete_items(std::slice::from_ref(&file), None, None, None, None)
+            .expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trashed.into_iter().map(|t| t.trash).collect();
+        assert_eq!(
+            trash_paths.len(),
+            1,
+            "ごみ箱内パスを捕捉できていない（#563 の捕捉が壊れると本テストは対象を見失う）"
+        );
+
+        let (matched, missing) = match_recycle_bin_items(&trash_paths).expect("ごみ箱を列挙できる");
+        assert_eq!(missing, 0, "送ったばかりの項目がごみ箱で見つからない");
+        let verbs = canonical_verbs(&matched[0]);
+
+        // **実装が渡す定数そのもの**と突き合わせる。ここで文字列リテラルを書き直すと、
+        // 実装の綴りを変えてもテストは緑のままになる。
+        for verb in [DELETE_VERB, UNDELETE_VERB] {
+            let name = std::str::from_utf8(&verb[..verb.len() - 1]).expect("ASCII");
+            assert!(
+                verbs.iter().any(|v| v == name),
+                "ごみ箱項目に {name} verb が無い（得られたのは {verbs:?}）"
+            );
+        }
+        assert!(
+            !verbs.iter().any(|v| v == "rename"),
+            "ごみ箱項目に rename verb がある——名前の変更を開く判断を見直すこと（{verbs:?}）"
+        );
+
+        // 後始末。戻せなければごみ箱に残るので、失敗を握り潰さない。
+        restore_items(&trash_paths, None).expect("元の場所へ戻せる");
+        assert!(file.exists(), "復元されていない");
+    }
 }
