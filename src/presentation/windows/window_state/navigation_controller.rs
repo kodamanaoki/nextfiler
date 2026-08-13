@@ -180,8 +180,10 @@ impl NavigationController {
         }
         let other_index = if active_index == 0 { 1 } else { 0 };
 
-        // **両方のパスを先に取り出してから**渡す。1 本目のナビゲーションでそのペインの
-        // カレントが動くため、2 本目で読み直すと交換ではなく「片方へ揃える」になる。
+        // **両方のパスを先に取り出してから**渡す。今の `prepare_set_path` はカレントを
+        // 書き換えず、確定は列挙の初回バッチ到着時（#557）なので 1 本目の直後に読み直しても
+        // 旧パスが返るが、それは非同期の確定タイミングに寄りかかった書き方になる。交換は
+        // 2 つのパスを 1 組として決めるものなので、以後の状態変化から切り離しておく。
         let active_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
