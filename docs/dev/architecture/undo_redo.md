@@ -193,7 +193,7 @@ delete ジョブも同様に、全トップレベル項目の `(元パス, ご�
   （`VirtualPath::parent()`）。親が取れない（ルート選択等）場合は現在ディレクトリにフォールバック。
 
 `to_path_buf()` が FS 境界形を返すため、ID ベースの FS（Google Drive の `gdrive://{folder_id}`）でも
-親フォルダを正しく指し、cloud→local 方向の Undo で元の場所へ復元できる。`src.parent()` 由来だと
+親フォルダーを正しく指し、cloud→local 方向の Undo で元の場所へ復元できる。`src.parent()` 由来だと
 GD で親を導けず壊れるため、**実ディレクトリを保持する**のがポイント。
 
 FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路を通り、ごみ箱能力に

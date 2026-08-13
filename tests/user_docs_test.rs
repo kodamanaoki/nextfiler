@@ -1,7 +1,7 @@
-//! `docs/user/` がユーザー向けであり続けることと、リポジトリ全体の Markdown リンクが
-//! 解決することを担保する（#1512）。
+//! `docs/user/` がユーザー向けであり続けることと、リポジトリ全体の Markdown のリンクが
+//! 解決すること・表示用語の表記が揃っていること（#1607）を担保する（#1512）。
 //!
-//! どちらも「人が書いて人が古くする」種類の性質なので、機械で押さえる。
+//! どれも「人が書いて人が古くする」種類の性質なので、機械で押さえる。
 //!
 //! **除外は書かない方針**にしてある。この手のテストは除外ルールの塊になりやすく、除外は
 //! *捨てる*操作なので、間違えると検出漏れ（＝黙って通る危険側）へ倒れる（#1544 の教訓）。
@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use nextfiler::infrastructure::i18n::{JA_TERMS, term_usage};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -372,5 +374,79 @@ fn user_docs_do_not_link_outside_their_folder() {
         "docs/user/ はそれだけを配布物へ同梱できる状態に保つ。フォルダーの外へ出る相対リンクは\n\
          リポジトリの URL（https://github.com/...）で書くこと。\n\n{}",
         escapes.into_iter().collect::<Vec<_>>().join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. 表示用語の表記が ja カタログと揃っている
+// ---------------------------------------------------------------------------
+
+/// リポジトリ内のすべての Markdown が [`JA_TERMS`] の表記で書かれていること（#1607）。
+///
+/// ja カタログ側は `i18n.rs` の `ja_catalog_uses_consistent_terminology` が同じ表で見ている
+/// が、**あれが読むのはカタログだけ**なので、文書は野放しだった。#1607 の起票時点で
+/// 「新規フォルダ作成」（`keyboard.md`）と「新規フォルダー作成」（`commands.md`・カタログの
+/// `toolbar-mkdir`）が食い違っていた——#1595 / #1598 と同じ「同じものを指す文言が場所ごとに
+/// 割れる」形で、**割れていること自体は誰も気付けない**。
+///
+/// 判定は [`term_usage`] に任せる。表の書き間違い（誤形が正形の真の接頭辞になっていない）は
+/// その中で落ちるので、こちらとカタログ側で別々に書かなくてよい。
+///
+/// 除外は 1 つも持たない。「コードブロックは飛ばす」形の除外は一見安全だが、**文書が画面の
+/// 表示文字列を `` ` `` で引用したときにこそ効かなくなる**——それは #1595 / #1598 が実際に
+/// 踏んだ穴そのものなので、逆に例示データのほうを正しい表記へ寄せてある
+/// （`box.md` などの `フォルダー1`）。
+#[test]
+fn markdown_uses_consistent_terminology() {
+    let files = markdown_files();
+    let mut total_lines = 0usize;
+    let mut scanned_lines = 0usize;
+    // 除外を足すときはここを増やす。下の 2 つの assert が数を合わせる門になる。
+    let skipped_lines = 0usize;
+    // 用語ごとの出現数（正しく書けている箇所も含む）。0 のまま終わると検査が空回りしている。
+    let mut occurrences = vec![0usize; JA_TERMS.len()];
+    let mut hits = String::new();
+
+    for path in &files {
+        let text =
+            fs::read_to_string(path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(path)));
+        for (no, line) in text.lines().enumerate() {
+            total_lines += 1;
+            scanned_lines += 1;
+            for (i, (canonical, prefix)) in JA_TERMS.iter().enumerate() {
+                let (found, wrong) = term_usage(line, canonical, prefix);
+                occurrences[i] += found;
+                if wrong > 0 {
+                    let _ = writeln!(
+                        hits,
+                        "{}:{}: `{prefix}` は `{canonical}` と書く（{wrong} 件） — {line}",
+                        rel(path),
+                        no + 1
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        scanned_lines + skipped_lines,
+        total_lines,
+        "走査から外れた行がある。除外を足すときは skipped_lines を数えること"
+    );
+    assert_eq!(
+        skipped_lines, 0,
+        "このテストは除外を持たない設計。除外を足すなら、その分類ごと明示すること"
+    );
+    // 用語が文書から消えると違反 0 件で緑になる。空回りはここで落とす。
+    for (i, (_, prefix)) in JA_TERMS.iter().enumerate() {
+        assert!(
+            occurrences[i] > 0,
+            "`{prefix}` が Markdown に 1 件も無い。用語を変えたなら JA_TERMS も追随させる"
+        );
+    }
+    assert!(
+        hits.is_empty(),
+        "文書の表示用語がゆれている。ja カタログ（assets/i18n/ja/nextfiler.ftl）と同じ表記へ\n\
+         揃えること。表は src/infrastructure/i18n.rs の JA_TERMS にある。\n\n{hits}"
     );
 }

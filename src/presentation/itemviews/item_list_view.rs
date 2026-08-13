@@ -204,7 +204,7 @@ pub const ILVN_EXPAND_NEEDED: u32 = 0x1B03;
 pub const ILVN_GOT_FOCUS: u32 = 0x1B04;
 /// フォーカス行が活性化された（ダブルクリック or Enter）。ネイティブ ListView の
 /// `NM_DBLCLK` / `NM_RETURN` 相当。親は [`ItemListView::focused_index`] で対象行を読み、
-/// フォルダ進入・アーカイブ進入・ファイル実行を行う。
+/// フォルダー進入・アーカイブ進入・ファイル実行を行う。
 ///
 /// ダブルクリック経路はコンテンツペイン（List / Grid）に限るが、**Enter 経路はモードを問わない**
 /// ため tree モードのビューも送る。`treeview_notify_handler` はこのコードを処理しないので素通り
@@ -259,7 +259,7 @@ pub const ILVN_RENAME_COMMIT: u32 = 0x1B0D;
 /// ツリー（左ペイン）は段を持たないので送らない。
 pub const ILVN_ICON_SIZE_CHANGED: u32 = 0x1B0F;
 
-/// ドラッグ中にフォルダ行へ滞留したのでそのフォルダーへ画面遷移したい（spring-loaded folders,
+/// ドラッグ中にフォルダー行へ滞留したのでそのフォルダーへ画面遷移したい（spring-loaded folders,
 /// #902）。親は通知元ビューから [`ItemListView::take_pending_spring`] で遷移先の表示インデックス
 /// を引き取り、ダブルクリックと同じフォルダー進入経路へ流す。ツリーは展開で完結する（#590）ので
 /// このコードを送らない。
@@ -296,7 +296,7 @@ enum DropHighlight {
     /// ハイライト無し。
     #[default]
     None,
-    /// 表示順 `index` の行（フォルダ / ツリーノード）をドロップ先として強調。
+    /// 表示順 `index` の行（フォルダー / ツリーノード）をドロップ先として強調。
     Row(usize),
     /// ビュー全体（＝現在表示中ディレクトリ）をドロップ先として強調。
     View,
@@ -392,10 +392,10 @@ const SCROLL_END_DELAY_MS: u32 = 120;
 const AUTOSCROLL_TIMER_ID: usize = 2;
 /// 自動スクロールの繰り返し間隔（ミリ秒）。
 const AUTOSCROLL_INTERVAL_MS: u32 = 80;
-/// ドラッグ中、フォルダ上ホバーでのスプリングローディング用 `SetTimer` の ID
+/// ドラッグ中、フォルダー上ホバーでのスプリングローディング用 `SetTimer` の ID
 /// （#590 ツリー展開 / #902 リスト遷移）。
 const SPRING_TIMER_ID: usize = 3;
-/// フォルダ上にドラッグ滞留してからスプリングローディングが発火するまでの遅延（ミリ秒）。
+/// フォルダー上にドラッグ滞留してからスプリングローディングが発火するまでの遅延（ミリ秒）。
 const SPRING_DELAY_MS: u32 = 700;
 /// インフォチップ（#896）の表示待ち `SetTimer` の ID。
 const INFOTIP_TIMER_ID: usize = 4;
@@ -2468,7 +2468,7 @@ unsafe extern "system" fn dispatch(
                 notify_tree_expansion_changed_if_pending(hwnd);
                 notify_tree_select_if_changed(hwnd);
                 notify_viewport_changed(hwnd);
-                // List/Grid モードのダブルクリックは項目の活性化（フォルダ進入・実行）を親へ通知する。
+                // List/Grid モードのダブルクリックは項目の活性化（フォルダー進入・実行）を親へ通知する。
                 if is_content {
                     notify_activated(hwnd);
                 }

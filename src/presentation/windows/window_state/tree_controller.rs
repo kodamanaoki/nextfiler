@@ -610,7 +610,7 @@ impl TreeController {
             }
             return;
         }
-        // SharePoint URL (ライブラリルート/サブフォルダ) の展開
+        // SharePoint URL (ライブラリルート/サブフォルダー) の展開
         if matches!(
             VirtualPath::from_string(&path_str),
             VirtualPath::SharePoint { .. }
@@ -1979,7 +1979,7 @@ impl TreeController {
             return;
         };
 
-        // ライブラリルートURLに正規化（サブフォルダ登録時もライブラリ単位で重複排除）
+        // ライブラリルートURLに正規化（サブフォルダー登録時もライブラリ単位で重複排除）
         let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
         let library_root_vpath = VirtualPath::from_string(&library_root_url);
 
@@ -2358,7 +2358,7 @@ impl TreeController {
 
     /// ツリーで選択中のノードのフル `VirtualPath` を返す（#542）。move の Undo の戻し先を
     /// ノードの親から導くために使う。`item_map` は GD の segments を含むフルパスを保持するため、
-    /// `VirtualPath::parent()` で正しい親フォルダ（実 ID）を辿れる。
+    /// `VirtualPath::parent()` で正しい親フォルダー（実 ID）を辿れる。
     pub fn get_tree_selected_vpath(state: &WindowState) -> Option<VirtualPath> {
         let tv = state.ui.tree_view_state.view.as_ref()?;
         let node = tv.selected_node()?;

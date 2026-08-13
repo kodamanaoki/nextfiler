@@ -64,8 +64,8 @@ pub(crate) fn make_drop_source(right: bool) -> IDropSource {
     FileDropSource { release_mask }.into()
 }
 
-/// 選択ローカルパス群（同一フォルダ内前提）から、その親フォルダの `IShellFolder` 経由で
-/// シェル製 `IDataObject` を作る。失敗時 `None`。親フォルダへのバインドと子 PIDL の取得は
+/// 選択ローカルパス群（同一フォルダー内前提）から、その親フォルダーの `IShellFolder` 経由で
+/// シェル製 `IDataObject` を作る。失敗時 `None`。親フォルダーへのバインドと子 PIDL の取得は
 /// シェルコンテキストメニュー（#797）と共通の [`super::shell_binding::shell_ui_object_of`] を使う。
 fn create_shell_data_object(paths: &[PathBuf]) -> Option<IDataObject> {
     unsafe { super::shell_binding::shell_ui_object_of::<IDataObject>(paths) }

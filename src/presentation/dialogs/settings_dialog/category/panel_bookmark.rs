@@ -265,7 +265,7 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
     }
 }
 
-/// フォルダ選択ダイアログを表示してパスを返す
+/// フォルダー選択ダイアログを表示してパスを返す
 fn show_folder_browser(parent: HWND) -> Option<String> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,

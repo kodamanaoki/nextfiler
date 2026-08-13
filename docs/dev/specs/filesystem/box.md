@@ -71,7 +71,7 @@ VirtualPath::Box {
 
 ```text
 ルート:        [("0", "Box")]
-ネストパス:    [("0", "Box"), ("folder_id_1", "フォルダ1"), ("file_id_2", "メモ.txt")]
+ネストパス:    [("0", "Box"), ("folder_id_1", "フォルダー1"), ("file_id_2", "メモ.txt")]
 ```
 
 > [!NOTE]
@@ -91,7 +91,7 @@ VirtualPath::Box {
 ```text
 box://{id}:{name}/{id}:{name}/...
 例（ルート）:   box://0:Box
-例（ネスト）:   box://0:Box/folder_id_1:フォルダ1/file_id_2:メモ%2Etxt
+例（ネスト）:   box://0:Box/folder_id_1:フォルダー1/file_id_2:メモ%2Etxt
 ```
 
 - `id` と `name` は `:` で区切り、`name` は URL エンコードする
@@ -108,14 +108,14 @@ box://{id}:{name}/{id}:{name}/...
 | 操作 | 動作 |
 | --- | --- |
 | `to_canonical_url()` | 上記 `box://...` 形式を返す |
-| `address_bar_path()` | 各セグメントの表示名を `/` で連結した人間可読パス（例 `Box/フォルダ1`） |
+| `address_bar_path()` | 各セグメントの表示名を `/` で連結した人間可読パス（例 `Box/フォルダー1`） |
 | `parent()` | `segments.len() <= 1` なら `None`、それ以外は末尾セグメントを除去 |
 | `box_child(id, name)` | `segments` に `(id, name)` を追加した子パスを返す（一覧/ナビ時に ID チェーンを保つ） |
 | `file_name()` | 末尾セグメントの表示名（未設定時は ID または `"Box"`） |
 | `normalize()` | `.` / `..` の概念がないため no-op（自身を複製して返す） |
 
 > [!NOTE]
-> アドレスバーや移動ダイアログには `address_bar_path()` の人間可読パス（例 `Box/フォルダ1`）が表示・入力
+> アドレスバーや移動ダイアログには `address_bar_path()` の人間可読パス（例 `Box/フォルダー1`）が表示・入力
 > される。これを ID チェーン付き `VirtualPath::Box` へ戻すため、`keyboard/navigation.rs` の
 > `resolve_cloud_display_path`（Google Drive と共通）が「完全一致・祖先・直下の子（子は list view の
 > 名前→id で解決）」を逆引きする。
@@ -178,8 +178,8 @@ OAuth 2.0 アプリの `client_id` / `client_secret` を Nextfiler に登録し�
 ```text
 box://
 box://0:Box
-box://folder_id_1:フォルダ1
-Box/フォルダ1            # 人間可読の表示パス（resolve_cloud_display_path が逆解決）
+box://folder_id_1:フォルダー1
+Box/フォルダー1            # 人間可読の表示パス（resolve_cloud_display_path が逆解決）
 ```
 
 ### 3.2 認証済みセッション

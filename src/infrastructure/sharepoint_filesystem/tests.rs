@@ -808,7 +808,7 @@ fn test_list_directory_empty() {
     let fs = create_test_fs(&server.url());
     let items = collect_directory(&fs, path).unwrap();
 
-    assert_eq!(items.len(), 0, "空フォルダは空 Vec を返すべき");
+    assert_eq!(items.len(), 0, "空フォルダーは空 Vec を返すべき");
     _mock_children.assert();
 }
 

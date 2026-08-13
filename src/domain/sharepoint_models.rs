@@ -16,7 +16,7 @@ pub struct SharePointDrive {
     pub drive_type: String, // "documentLibrary" 等
 }
 
-/// SharePointアイテム情報（ファイル/フォルダ）
+/// SharePointアイテム情報（ファイル/フォルダー）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePointItem {
     pub id: String,

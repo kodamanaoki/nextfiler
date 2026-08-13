@@ -189,7 +189,7 @@ impl VirtualPathOps for VirtualPath {
                 if host.contains("-my.sharepoint.com") {
                     // Business: /personal/{username}/{item...}
                     // segments[0]="personal", segments[1]=username, segments[2..]=item_path
-                    // ルートは segments.len() <= 3（Documents フォルダまで）
+                    // ルートは segments.len() <= 3（Documents フォルダーまで）
                     if segments.len() <= 3 {
                         None
                     } else {

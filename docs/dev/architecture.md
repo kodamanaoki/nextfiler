@@ -345,7 +345,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 
 | モジュール                     | 責務                                                                                                                                 |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `navigator.rs`                 | ディレクトリ移動、親・子フォルダへのナビゲーションロジック。`navigator/` の構成は後述 |
+| `navigator.rs`                 | ディレクトリ移動、親・子フォルダーへのナビゲーションロジック。`navigator/` の構成は後述 |
 | `job_manager.rs`               | ファイル操作を `FileJob`（操作ごとのジョブ）として実体化し、`JobId` を払い出して実行・状態追跡する `JobManager`。UI スレッドとは別のバックグラウンドスレッドで実行され、UI のフリーズを回避する。詳細: [`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md) |
 | `history_manager.rs`           | 入力履歴（ダイアログ等）の保持と、ナビゲーション履歴の**永続化**（設定への保存/復元）。移動中のスタック操作自体は `navigator/navigation_history.rs` が持つ |
 | `auth_service.rs` / `auth_services.rs` | OAuth 認証フロー・トークン取得/更新のユースケースと、サービス種別 → `AuthService` の保管庫 |
@@ -468,7 +468,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | モジュール      | 責務                                         |
 | --------------- | -------------------------------------------- |
 | `query.rs`               | ディレクトリ一覧取得・ファイル情報読み取り   |
-| `crud.rs`                | ファイル/フォルダの作成・リネーム・削除      |
+| `crud.rs`                | ファイル/フォルダーの作成・リネーム・削除      |
 | `transfer.rs`            | ファイルのコピー・移動操作（`IFileOperation`） |
 | `archive.rs`             | アーカイブ関連操作（`CompressibleFileSystem` の実装） |
 | `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/復元） |

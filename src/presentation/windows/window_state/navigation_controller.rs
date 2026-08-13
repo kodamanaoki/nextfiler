@@ -81,7 +81,7 @@ impl NavigationController {
         crate::application::navigator::item_canonical_url(current, &item)
     }
 
-    /// パス指定での非同期ナビゲーション（フォルダを開く / アドレスバー Enter / メニュー Open 等）。
+    /// パス指定での非同期ナビゲーション（フォルダーを開く / アドレスバー Enter / メニュー Open 等）。
     /// `prepare_set_path` で FS 解決まで行い、列挙を Concurrent レーンに投入する。
     /// 失敗時はエラーダイアログを表示する。`target_name` は完了後にフォーカスする項目名で、
     /// `Some(String::new())` なら先頭を選択する。

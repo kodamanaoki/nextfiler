@@ -57,7 +57,7 @@ fn test_parse_business_onedrive_root() {
 
 #[test]
 fn test_parse_business_onedrive_library_root() {
-    // ライブラリルート（Documents フォルダ）のみの場合
+    // ライブラリルート（Documents フォルダー）のみの場合
     let path =
         PathBuf::from("https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
@@ -85,7 +85,7 @@ fn test_parse_business_onedrive_subfolder() {
 
 #[test]
 fn test_parse_business_onedrive_nested_subfolder() {
-    // ネストしたサブフォルダの場合
+    // ネストしたサブフォルダーの場合
     let path = PathBuf::from(
         "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder/sub",
     );
@@ -194,7 +194,7 @@ async fn test_list_directory_consumer_root() {
 
 // ─── Business エンドポイントテスト ───────────────────────────────────────
 
-// Business OneDrive のサブフォルダを一覧すると /me/drive/root:/path:/children を呼び、
+// Business OneDrive のサブフォルダーを一覧すると /me/drive/root:/path:/children を呼び、
 // 戻り値アイテムのパスが sharepoint.com ドメインになること
 #[tokio::test]
 async fn test_list_directory_business_subfolder() {

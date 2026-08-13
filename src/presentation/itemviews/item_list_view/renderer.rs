@@ -63,7 +63,7 @@ fn hover_alpha(state: &ViewState, index: usize) -> f32 {
     }
 }
 
-/// 内部 D&D（#587）のドロップ先ハイライトを描く。`Row` はフォルダ行/ノード行の枠、`View` は
+/// 内部 D&D（#587）のドロップ先ハイライトを描く。`Row` はフォルダー行/ノード行の枠、`View` は
 /// ビュー外周（行領域）の枠。
 fn draw_drop_highlight(
     hdc: windows::Win32::Graphics::Gdi::HDC,

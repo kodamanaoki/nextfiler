@@ -92,7 +92,7 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
     }
 }
 
-/// 列挙直後の仮アイコン（フォルダ/ファイル）。可視範囲ロール解決完了までの
+/// 列挙直後の仮アイコン（フォルダー/ファイル）。可視範囲ロール解決完了までの
 /// プレースホルダとして `pane_controller` / `tree_controller` から使う。
 /// 起動時に 1 回だけ `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` を呼んで保持する。
 pub fn placeholder_icon_index(file_type: &FileType) -> i32 {

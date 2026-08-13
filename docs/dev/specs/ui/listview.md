@@ -165,7 +165,7 @@
 
 | 列 | 既定表示 | ソート | 説明 |
 | --- | --- | --- | --- |
-| 名前 | ✅（必須） | ✅ | ファイル・フォルダ名（アイコン付き）。外せません |
+| 名前 | ✅（必須） | ✅ | ファイル・フォルダー名（アイコン付き）。外せません |
 | サイズ | ✅ | ✅ | ファイルサイズ（右寄せ） |
 | 種類 | ✅ | ✅ | ファイルの種類 |
 | 更新日時 | ✅ | ✅ | 最終更新日時 |
@@ -499,7 +499,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | `sort_snapshot()` / `apply_sorted_order(role, descending, order)` | 背景ソートのスナップショット取得／結果適用（#540） |
 | `set_filter(query)` / `filter_active()` | 即時フィルタの適用／有効判定（#642） |
 | `index_at_point(screen_x, screen_y)` | 座標の下にある行の表示 index（#884。余白は `None`） |
-| `folder_index_at(x, y)` | ドロップ可能なフォルダ行の表示 index（#587） |
+| `folder_index_at(x, y)` | ドロップ可能なフォルダー行の表示 index（#587） |
 | `take_pending_drop()` | 確定したドロップ情報を取り出す（#587） |
 | `begin_inline_rename(index)` / `take_pending_rename()` | インラインリネームの開始／確定値の取り出し（#899） |
 

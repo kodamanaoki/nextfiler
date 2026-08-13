@@ -3,7 +3,7 @@
 //!
 //! ソース側（マウスキャプチャ保持・カーソル直下の対象ビュー追跡・ドロップ確定）と対象側
 //! （`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` 受信・ドロップ先ハイライト判定・端ホバー自動スクロール・
-//! フォルダ上滞留での自動展開/画面遷移）の双方をここへ集約する。ローカルは `CF_HDROP`、非ローカルは
+//! フォルダー上滞留での自動展開/画面遷移）の双方をここへ集約する。ローカルは `CF_HDROP`、非ローカルは
 //! 遅延レンダリングの独自 `IDataObject` で OLE ドラッグへ委ね（#597）、いずれも作れない場合だけ手動
 //! 内部 D&D へ落ちる。
 //!
@@ -17,9 +17,9 @@ use super::*;
 /// カーソル直下から求め、変わるたび `SPRING_TIMER_ID` を張り直す。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SpringTarget {
-    /// ツリーの折り畳みフォルダ行を展開する（#590）。値は表示インデックス。
+    /// ツリーの折り畳みフォルダー行を展開する（#590）。値は表示インデックス。
     TreeExpand(usize),
-    /// List/Grid のフォルダ行（`..` を含む）へ画面遷移する（#902）。値は表示インデックス。
+    /// List/Grid のフォルダー行（`..` を含む）へ画面遷移する（#902）。値は表示インデックス。
     ListNavigate(usize),
 }
 
@@ -403,11 +403,11 @@ pub(super) fn pack_point(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
 }
 
-/// 座標からこのビューのドロップ先ハイライトを決める。List はフォルダ行→`Row`、ファイル/余白→
+/// 座標からこのビューのドロップ先ハイライトを決める。List はフォルダー行→`Row`、ファイル/余白→
 /// `View`（現在ディレクトリ）。Tree はノード行→`Row`、ノード外→`None`。
 fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
     match state.mode {
-        // List/Grid（#535）はコンテンツペイン。フォルダ→Row、ファイル/余白→View（現在ディレクトリ）。
+        // List/Grid（#535）はコンテンツペイン。フォルダー→Row、ファイル/余白→View（現在ディレクトリ）。
         ViewMode::List | ViewMode::Grid => match list_folder_index_at(state, x, y) {
             Some(i) => DropHighlight::Row(i),
             None => DropHighlight::View,
@@ -419,7 +419,7 @@ fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
     }
 }
 
-/// List/Grid のクライアント座標 `(x, y)` がフォルダ項目なら表示インデックス（`..` 除外, #535）。
+/// List/Grid のクライアント座標 `(x, y)` がフォルダー項目なら表示インデックス（`..` 除外, #535）。
 pub(super) fn list_folder_index_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     if !matches!(state.mode, ViewMode::List | ViewMode::Grid) {
         return None;
@@ -545,7 +545,7 @@ fn spring_candidate_if_armed(
 /// 行ロールとビューモードからスプリングローディング対象を決める（#590 / #902）。
 ///
 /// Tree は「折り畳み中で展開可能」なノード行だけを展開対象にする（展開済み・葉は `None`）。
-/// List/Grid はフォルダ行を遷移対象にし、**`..` も含める**——含めないとスプリングで潜る一方に
+/// List/Grid はフォルダー行を遷移対象にし、**`..` も含める**——含めないとスプリングで潜る一方に
 /// なり、ドラッグを中止せずに戻る手段が無くなる（ツリーは親ノードが見えているのでこの穴が無い）。
 /// アーカイブ行は `is_dir` が false なので対象外（読み取り専用で宛先として意味を持たない）。
 ///
@@ -617,8 +617,8 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
 
 /// スプリングローディングのタイマー発火（一度きり）。
 ///
-/// ツリー（#590）は対象がまだ折り畳みフォルダなら展開し、子の遅延ロード要求とツリー監視の再追従を
-/// 親へ通知する。List/Grid（#902）は対象がまだフォルダ行なら遷移先を保留に立て、親へ
+/// ツリー（#590）は対象がまだ折り畳みフォルダーなら展開し、子の遅延ロード要求とツリー監視の再追従を
+/// 親へ通知する。List/Grid（#902）は対象がまだフォルダー行なら遷移先を保留に立て、親へ
 /// `ILVN_SPRING_NAVIGATE` を送る（遷移そのものは親が駆動する）。いずれも借用を手放してから通知する。
 pub(super) fn on_spring_tick(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), SPRING_TIMER_ID) };
@@ -643,7 +643,7 @@ pub(super) fn on_spring_tick(hwnd: HWND) {
                 SpringTarget::TreeExpand(index)
             }
             SpringTarget::ListNavigate(index) => {
-                // タイマーを張ってから一覧が入れ替わっている可能性があるので、対象がまだフォルダ行か
+                // タイマーを張ってから一覧が入れ替わっている可能性があるので、対象がまだフォルダー行か
                 // 確かめてから親へ渡す。
                 let still = state
                     .model
@@ -928,7 +928,7 @@ mod tests {
         }
     }
 
-    /// 一覧のフォルダ行。
+    /// 一覧のフォルダー行。
     fn dir_row() -> ItemRoles {
         ItemRoles {
             name: "sub".to_string(),
@@ -974,7 +974,7 @@ mod tests {
     }
 
     /// モード × 行種別の全組み合わせ。ツリーは折り畳みノードだけを展開し、List/Grid は
-    /// フォルダ行（`..` 含む）だけを遷移対象にする。
+    /// フォルダー行（`..` 含む）だけを遷移対象にする。
     #[test]
     fn spring_target_for_covers_mode_and_row_kind() {
         let cases: &[(ViewMode, ItemRoles, Option<SpringTarget>, &str)] = &[
@@ -992,12 +992,12 @@ mod tests {
                 "ツリーの展開済みノード",
             ),
             (ViewMode::Tree, leaf_node(), None, "ツリーの葉ノード"),
-            // List: フォルダ行と `..` が遷移対象、ファイル行は対象外。
+            // List: フォルダー行と `..` が遷移対象、ファイル行は対象外。
             (
                 ViewMode::List,
                 dir_row(),
                 Some(SpringTarget::ListNavigate(3)),
-                "List のフォルダ行",
+                "List のフォルダー行",
             ),
             (
                 ViewMode::List,
@@ -1011,7 +1011,7 @@ mod tests {
                 ViewMode::Grid,
                 dir_row(),
                 Some(SpringTarget::ListNavigate(3)),
-                "Grid のフォルダ行",
+                "Grid のフォルダー行",
             ),
             (ViewMode::Grid, file_row(), None, "Grid のファイル行"),
         ];
@@ -1038,7 +1038,7 @@ mod tests {
             spring_target_for(ViewMode::List, true, 0, &node),
             Some(SpringTarget::ListNavigate(0))
         );
-        // 逆に、展開済み（＝ツリーでは対象外）でもフォルダ行なら List では遷移対象。
+        // 逆に、展開済み（＝ツリーでは対象外）でもフォルダー行なら List では遷移対象。
         assert_eq!(
             spring_target_for(ViewMode::Tree, true, 0, &expanded_node()),
             None

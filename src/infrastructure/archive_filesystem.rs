@@ -128,7 +128,7 @@ impl FileSystem for ArchiveFileSystem {
     /// `list_directory` と同一の値を返す。仮想ファイルのドラッグ／クリップボード時に
     /// `FILEDESCRIPTORW` のサイズが埋まる（#1009）。
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダになる）
+        // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダーになる）
         // ただし、list_directory で ".." を作っているのと整合性を取る
         if path == Path::new("..") {
             let _is_root = true; // 仮定：親を取得しようとしている

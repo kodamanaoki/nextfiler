@@ -1,9 +1,9 @@
 //! 選択ローカルパス群からシェル製オブジェクト（`IDataObject` / `IContextMenu` 等）を得る共有ヘルパー。
 //! 対象の親フォルダーが揃っているかで 2 つの経路を使い分ける。
 //!
-//! - [`shell_ui_object_of`]（**同一フォルダ内前提**）: 親フォルダの `IShellFolder` へバインドし、
+//! - [`shell_ui_object_of`]（**同一フォルダー内前提**）: 親フォルダーの `IShellFolder` へバインドし、
 //!   子（単一階層）の相対 PIDL 群を `GetUIObjectOf` へ渡す Explorer と同じ手順。ファイルマネージャの
-//!   ドラッグ元・右クリック対象は常にアクティブペインの現在ディレクトリ＝単一の親フォルダのため、
+//!   ドラッグ元・右クリック対象は常にアクティブペインの現在ディレクトリ＝単一の親フォルダーのため、
 //!   ドラッグ元（#589, [`super::drag_source`]）とシェルコンテキストメニュー（#797,
 //!   [`super::shell_context_menu`]）がこれを共有する。
 //! - [`shell_data_object_of`]（**親が揃っていなくてよい**）: 絶対 PIDL 群から `IShellItemArray` を作り
@@ -145,7 +145,7 @@ pub(crate) unsafe fn shell_data_object_of(paths: &[PathBuf]) -> Option<IDataObje
     }
 }
 
-/// 選択ローカルパス群（同一フォルダ内前提）から、その親フォルダの `IShellFolder` 経由で
+/// 選択ローカルパス群（同一フォルダー内前提）から、その親フォルダーの `IShellFolder` 経由で
 /// 子 PIDL 群に対するシェル UI オブジェクト `T`（`IDataObject` / `IContextMenu` 等）を取得する。
 /// 失敗時 `None`。
 ///
@@ -155,7 +155,7 @@ pub(crate) unsafe fn shell_data_object_of(paths: &[PathBuf]) -> Option<IDataObje
 /// `BindToObject` / `ParseDisplayName` / `GetUIObjectOf` は COM を要求する。
 pub(crate) unsafe fn shell_ui_object_of<T: Interface>(paths: &[PathBuf]) -> Option<T> {
     let parent = paths.first()?.parent()?;
-    // 本手順は「単一の親フォルダへバインドし子は basename で解決する」前提のため、選択が複数の親に
+    // 本手順は「単一の親フォルダーへバインドし子は basename で解決する」前提のため、選択が複数の親に
     // またがる場合（例: pinned:// の別々の親のピンを複数選択）は成立しない。先頭親に同名項目が
     // あると選択外の項目へ解決され得るため、全パスが同一親であることを検証し、外れたら `None`。
     if !paths.iter().all(|p| p.parent() == Some(parent)) {

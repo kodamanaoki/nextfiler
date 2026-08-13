@@ -230,7 +230,7 @@ pub trait ListViewOperation {
     /// [`PaneManager`](crate::presentation::windows::window_state::PaneManager) が配る。
     /// 値が変わったときだけ再描画すること。既定は no-op。
     fn set_inactive_dim(&self, _alpha: u8) {}
-    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダ行なら表示
+    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示
     /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
     /// 既定 `None`。
     fn folder_index_at(&self, _x: i32, _y: i32) -> Option<usize> {
@@ -365,7 +365,7 @@ pub trait TabControlOperation {
     /// と同じ規約）。選択中タブは index ではなく同一性で追随する。
     fn move_tab(&mut self, from: usize, to: usize);
     fn set_item_text(&mut self, index: usize, text: &str);
-    /// タブのアイコンを更新する。将来のフォルダ固有アイコン表示向け拡張ポイント。
+    /// タブのアイコンを更新する。将来のフォルダー固有アイコン表示向け拡張ポイント。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON);
     /// タブが読み込み中（ディレクトリ列挙の進行中）かを設定する（#679）。

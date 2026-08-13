@@ -140,6 +140,59 @@ macro_rules! fl {
     }};
 }
 
+/// 日本語の表示・文書で表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
+///
+/// #1595 では「登録フォルダー」13 か所のうち `dialog-settings-category-bookmarks` と
+/// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
+/// ツリーのカテゴリ名とダイアログタイトルが食い違っていた。キーの整合を見るテストは値を
+/// 読まないので、この種のずれは新しいキーを足すたびに黙って入る。
+///
+/// #1598 で残りの割れ——複合語の「フォルダ比較」「フォルダツリー」と `toolbar-mkdir` の
+/// 「新規フォルダ」——も長音符ありへ揃えたので、**「フォルダー」は語ごとの取り決めではなく
+/// 一般則として書ける**。「登録フォルダー」の行はこれに包含されるため畳んだ。
+///
+/// 語ごとに違う扱いをする用語が出たら行を足す。ただし**誤形は正形の真の接頭辞でなければ
+/// ならない**（[`term_usage`] が「その位置から正形が始まるか」で判定するため）。
+/// 「フォルダ比較 → フォルダー比較」のように語中で割れる形はこの表に載らない——**割れる
+/// 直前まで**を 1 行にするのが正しい書き方で、そのほうが行末の `新規フォルダ`（誤形を
+/// `フォルダ[^ー]` と書いて測ると行末が見えない）まで拾える。
+///
+/// # 誰が読むか
+///
+/// - `ja_catalog_uses_consistent_terminology`（このファイル）: ja カタログの表示文字列。
+/// - `markdown_uses_consistent_terminology`（`tests/user_docs_test.rs`）: リポジトリ内の
+///   すべての Markdown（#1607）。
+///
+/// `src/` のコメントは検査しない。長音符を落とせない箇所——`term_usage` の説明が誤形を
+/// **例として引用**しているこの doc コメント自身と、CP932 のバイト列から復号された期待値
+/// （`local_filesystem/archive.rs`）——を通すには allowlist が要り、それは検査を弱める。
+/// コメントは画面にも文書にも出ないので、#1595 / #1598 の実害（画面と文書の食い違い）は
+/// 上の 2 つで押さえられる。
+pub const JA_TERMS: &[(&str, &str)] = &[("フォルダー", "フォルダ")];
+
+/// [`JA_TERMS`] の 1 行について、`text` 内の `(出現数, 違反数)` を数える。
+///
+/// 出現数は誤形の接頭辞が現れた回数で、正しく書けている箇所も含む——**用語そのものが
+/// 消えたときに検査が空回りするのを呼び出し側が落とせるようにするため**。
+///
+/// 表の書き間違い（接頭辞になっていない・両者が同じ）はここで落とす。呼び出し側に置くと、
+/// 呼び出し側が増えたときに片方で書き忘れて検査が素通りする。
+pub fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
+    assert!(
+        canonical.starts_with(prefix) && canonical != prefix,
+        "JA_TERMS の `{prefix}` は `{canonical}` の真の接頭辞でなければならない"
+    );
+    let mut occurrences = 0usize;
+    let mut violations = 0usize;
+    for (at, _) in text.match_indices(prefix) {
+        occurrences += 1;
+        if !text[at..].starts_with(canonical) {
+            violations += 1;
+        }
+    }
+    (occurrences, violations)
+}
+
 /// カタログ間のキー整合検証（#697）。
 ///
 /// `fl!` はコンパイル時にキーの存在を検証するがフォールバック言語のカタログだけが対象で、
@@ -148,7 +201,7 @@ macro_rules! fl {
 /// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
 #[cfg(test)]
 mod tests {
-    use super::Localizations;
+    use super::{JA_TERMS, Localizations, term_usage};
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -478,24 +531,6 @@ mod tests {
         }
     }
 
-    /// 日本語カタログで表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
-    ///
-    /// #1595 では「登録フォルダー」13 か所のうち `dialog-settings-category-bookmarks` と
-    /// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
-    /// ツリーのカテゴリ名とダイアログタイトルが食い違っていた。キーの整合を見るテストは値を
-    /// 読まないので、この種のずれは新しいキーを足すたびに黙って入る。
-    ///
-    /// #1598 で残りの割れ——複合語の「フォルダ比較」「フォルダツリー」と `toolbar-mkdir` の
-    /// 「新規フォルダ」——も長音符ありへ揃えたので、**「フォルダ」は語ごとの取り決めではなく
-    /// 一般則として書ける**。「登録フォルダー」の行はこれに包含されるため畳んだ。
-    ///
-    /// 語ごとに違う扱いをする用語が出たら行を足す。ただし**誤形は正形の真の接頭辞でなければ
-    /// ならない**（下の検査が「その位置から正形が始まるか」で判定するため）。「フォルダ比較 →
-    /// フォルダー比較」のように語中で割れる形はこの表に載らない——**割れる直前まで**を 1 行に
-    /// するのが正しい書き方で、そのほうが行末の `新規フォルダ`（`フォルダ[^ー]` では見えない）
-    /// まで拾える。
-    const JA_TERMS: &[(&str, &str)] = &[("フォルダー", "フォルダ")];
-
     /// [`collect_text`] が resolver の出す文言を取りこぼさないこと。
     ///
     /// **この収集が静かに漏らすと、下の用語検査も同じぶんだけ緩む**（漏れた書き方で誤表記を
@@ -555,18 +590,12 @@ selected = { $n ->
 
         let mut violations = Vec::new();
         for (canonical, prefix) in JA_TERMS {
-            // 表を書き間違える（接頭辞になっていない・両者が同じ）と検査が素通りする。
-            assert!(
-                canonical.starts_with(prefix) && canonical != prefix,
-                "JA_TERMS の `{prefix}` は `{canonical}` の真の接頭辞でなければならない"
-            );
             let mut occurrences = 0usize;
             for (key, text) in &texts {
-                for (at, _) in text.match_indices(prefix) {
-                    occurrences += 1;
-                    if !text[at..].starts_with(canonical) {
-                        violations.push(format!("  {key} = {text}"));
-                    }
+                let (found, wrong) = term_usage(text, canonical, prefix);
+                occurrences += found;
+                for _ in 0..wrong {
+                    violations.push(format!("  {key} = {text}"));
                 }
             }
             // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。

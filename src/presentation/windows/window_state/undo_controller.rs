@@ -191,7 +191,7 @@ pub struct PendingTransfer {
     pub dest_dir: PathBuf,
     /// コピー元ディレクトリ（FS 境界形）。move の Undo の戻し先に使う（#542）。投入時の
     /// アクティブペインの現在パスを捕捉したもの。`src.parent()` 由来だと ID ベース FS（GD,
-    /// `gdrive://{id}`）で親フォルダを導けず cloud→local の復元が壊れるため、実ディレクトリを保持する。
+    /// `gdrive://{id}`）で親フォルダーを導けず cloud→local の復元が壊れるため、実ディレクトリを保持する。
     /// `None` は戻し先を一意に定められない（外部ドロップ #588 で CF_HDROP が複数の親を含む）こと
     /// を表し、その move は非可逆（`Opaque`）として記録される。
     pub src_dir: Option<PathBuf>,
@@ -537,7 +537,7 @@ fn targets_present(record: &OperationRecord, dir: HistoryDirection) -> bool {
 /// [`VirtualPath::fs_boundary_path`] で落とす（#963）。`to_path_buf()` は接続型（SFTP / FTP /
 /// WebDAV / S3）で**正規 URL**、アーカイブで `書庫.zip\内部パス` を返すため、そのまま渡すと
 /// `sftp://user@host/upload` をサーバーパスとして送ることになる（#870 と同じ形。PR #1555 レビュー指摘）。
-/// ローカル・ID ベース（GD は実フォルダ ID）では両者は同値なので挙動は変わらない。
+/// ローカル・ID ベース（GD は実フォルダー ID）では両者は同値なので挙動は変わらない。
 pub(crate) fn source_parent_dir(
     focused: FocusedPane,
     current_path: &VirtualPath,
@@ -602,7 +602,7 @@ fn build_transfer_record(
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダを
+            // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダーを
             // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
             src_parent,
         }
@@ -1711,7 +1711,7 @@ mod tests {
 
     #[test]
     fn source_parent_dir_treeview_gd_uses_real_parent_folder_id() {
-        // GD ツリーノードの親は VirtualPath::parent で segments を pop して実フォルダ ID を得る。
+        // GD ツリーノードの親は VirtualPath::parent で segments を pop して実フォルダー ID を得る。
         let node = gd(&[
             ("root", "Drive"),
             ("folder_id", "Folder"),
@@ -1918,7 +1918,7 @@ mod tests {
     #[test]
     fn cross_fs_move_from_cloud_uses_captured_src_dir() {
         // クラウド → ローカルの move。src が ID ベース（gdrive://{id}）で `src.parent()` が
-        // 親フォルダを導けなくても、捕捉した src_dir（実フォルダ ID）を戻し先に使うため
+        // 親フォルダーを導けなくても、捕捉した src_dir（実フォルダー ID）を戻し先に使うため
         // Undo で元の場所へ復元できる（#542 cloud→local 方向のバグ修正）。
         let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let local_dest: Arc<dyn FileSystem> = local_fs();
@@ -1936,7 +1936,7 @@ mod tests {
             src_fs: cloud_src,
             dest_fs: local_dest,
             dest_dir: PathBuf::from("C:\\dst"),
-            // 投入時に捕捉した出所フォルダの実 ID。
+            // 投入時に捕捉した出所フォルダーの実 ID。
             src_dir: Some(PathBuf::from("parent_folder_id")),
         };
         let rec = build_transfer_record(pt, Some(info));

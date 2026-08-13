@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 /// エンコード済み・未エンコードのどちらの入力も受け入れ、
 /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
 /// クエリ文字列 (? 以降) はそのまま保持する。
-/// `#` はパス内のフォルダ名の一部として扱い、`%23` にエンコードする。
+/// `#` はパス内のフォルダー名の一部として扱い、`%23` にエンコードする。
 pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
     let rest = match url_str.strip_prefix("https://") {
         Some(r) => r,
@@ -76,7 +76,7 @@ pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
         .find(|(k, _)| k == "id")
         .map(|(_, v)| v.into_owned())?;
     // デコードされたパスをセグメント単位で再エンコードして URL を組み立てる。
-    // デコードされた値をそのまま URL に埋め込むと、フォルダ名中の `#` や `?`
+    // デコードされた値をそのまま URL に埋め込むと、フォルダー名中の `#` や `?`
     // などが URL 構造文字として誤解釈される（例: `#` → フラグメント区切り）。
     let encoded_path = id_value
         .trim_start_matches('/')
