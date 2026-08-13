@@ -135,10 +135,31 @@ impl FilePropertiesController {
     /// ダイアログは現在の属性を初期値に取らない（3 状態チェックボックスの初期状態は常に
     /// 「変更しない」）ので、[`Self::tree_old_attributes`] で問い合わせるのは **Undo の旧属性**
     /// のためだけ。
+    ///
+    /// 対象外は 2 段。疑似ノード（セクション見出し・クラウド疑似ルート）は [`Self::tree_target`]
+    /// が、**実ドライブのルート**（`C:\`）はこの関数が落とす。どちらも警告トーストで返す。
     pub fn handle_show_tree_attributes(state: &mut WindowState, window: HWND) {
         let Some((fs, path)) =
             Self::tree_target(state, window, crate::fl!("toast-attr-unsupported"))
         else {
+            return;
+        };
+        // ルート（`C:\` のようなドライブ直下）は対象にしない。ツリーには実ドライブのノードが
+        // 並ぶので、疑似ルートのガードだけでは素通りする。理由は 2 つあり、どちらも実測:
+        //
+        // - **旧属性を取れない**。`FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND` を返す仕様で、
+        //   ルートを検索できない（`local_filesystem::tests::get_item_cannot_read_a_drive_root`
+        //   で固定）。旧属性の唯一の供給元が落ちる以上、この入口では始められない。
+        // - **書けても書かせない**。`GetFileAttributesW(r"C:\")` は `0x16`
+        //   ＝ `HIDDEN | SYSTEM | DIRECTORY` を返す。これを編集させるとドライブ自身の隠し/システム
+        //   属性を書き換えることになり、#1571 で「ドライブの実属性は素通ししない」（`0x16` を
+        //   そのまま使うと一覧からドライブが消える）と決めた方針に反する。
+        //
+        // エラー通知ではなく非対応トーストで返すのは、これが「失敗」ではなく仕様上の対象外だから。
+        // `file_name()` が無いこととルートであることは同値なので、ダイアログの対象ラベルの取得と
+        // 同じ 1 か所で判定する（別々に書くと片方だけ条件がずれる）。
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            Self::toast_warn(state, crate::fl!("toast-attr-unsupported"));
             return;
         };
         let attributes = match Self::tree_old_attributes(&fs, &path) {
@@ -148,12 +169,6 @@ impl FilePropertiesController {
                 return;
             }
         };
-        // ダイアログのタイトルに出る対象名。ドライブ直下のノードは `file_name()` が空になるので
-        // パス表示へ落とす（`C:\` のような見出しでも空ラベルにしない）。
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.display().to_string());
         // ツリーに並ぶのはフォルダー相当のノード。`file_type` はこの先の経路では使わない。
         // **対象のパスは解決済みの境界形のまま**にし、`get_item` が返した形へは差し替えない
         // （#1545 / #963）。属性が `None` になるのは非対応 FS のときだけで、その場合は合流点の
@@ -1006,6 +1021,36 @@ mod tests {
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
             "ツリーの対象 FS はノード由来。ペインのカレントを引いてはならない（#1545）"
+        );
+    }
+
+    /// #1620: 実ドライブのルート（`C:\`）は属性変更の対象にしない。
+    ///
+    /// 疑似ルートのガードは通ってしまう（`C:\` は実在するローカルパス）ので、この入口が自分で
+    /// 落とす。観測点は「FS へ何も問い合わせず、エラー通知も出さない」こと——属性変更に対応し、
+    /// かつ問い合わせれば必ず失敗する FS を据える。ガードを外すと `get_item(r"C:\")` が走り、
+    /// 本番でも `FindFirstFileW` がルートを検索できずエラーモーダルになる
+    /// （`local_filesystem::tests::get_item_cannot_read_a_drive_root` で実測を固定）。
+    #[test]
+    fn tree_attributes_on_a_drive_root_queries_nothing() {
+        let fs = MockFileSystem::new(vec!["C:\\"]).attribute_change();
+        fs.set_should_fail(true);
+        let fs = Arc::new(fs);
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs.clone());
+        select_tree_node_at(&mut state, "C:\\", "C:");
+
+        FilePropertiesController::handle_show_tree_attributes(&mut state, null_window());
+
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "ドライブルートは FS へ問い合わせる手前で落とす（エラーではなく非対応トースト）"
+        );
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::SetAttributes(_, _))),
+            "ドライブルートの属性を書き換えてはならない: {:?}",
+            fs.get_calls()
         );
     }
 
