@@ -4,7 +4,7 @@
 
 `AddressBar` は編集可能なコンボボックスです。当初はパス表示・編集専用でしたが、Omnibar 化（#644）により**アドレスバー行の単一 COMBOBOX を複数の入力モードで共有**する形になりました。既定の姿は COMBOBOX ではなくパンくず（#676）で、同じ矩形に重なる `BreadcrumbBar` と入れ替わりで可視になります。
 
-| モード（[`OmnibarMode`](../../../src/presentation/components/omnibar.rs)） | COMBOBOX | 起動 | 確定（Enter） |
+| モード（[`OmnibarMode`](../../../../src/presentation/components/omnibar.rs)） | COMBOBOX | 起動 | 確定（Enter） |
 | --- | :---: | --- | --- |
 | `Breadcrumb`（既定, #676） | 隠れる | — | — |
 | `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `Tab` 巡回（#1532） / パレット `focus-address-bar` | パスとしてナビゲート |
@@ -13,11 +13,11 @@
 | `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |
 | `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
 
-どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
+どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
 
 - **ウィンドウクラス:** `COMBOBOX`（`WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | CBS_DROPDOWN`）
-- **実装ファイル:** [`src/presentation/components/address_bar.rs`](../../../src/presentation/components/address_bar.rs)
-- **公開インターフェース:** `AddressBarOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
+- **実装ファイル:** [`src/presentation/components/address_bar.rs`](../../../../src/presentation/components/address_bar.rs)
+- **公開インターフェース:** `AddressBarOperation` トレイト（[`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)）
 
 `CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` モードの間だけコマンド候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。
 

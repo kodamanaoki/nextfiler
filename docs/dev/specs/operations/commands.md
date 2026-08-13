@@ -1897,8 +1897,8 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
   コマンドレジストリの `name_key` を引く。束縛テーブルに載らないキー（`/` `:` `S`・`Enter` /
   `Esc` / `Tab` / `Backspace`・`Ctrl`+英字・`Shift+Q`・ツリーの矢印）だけは
   `keyboard/cheat_sheet.rs` の手書きテーブルが出どころで、束縛テーブルとの二重掲載はテストが防ぐ。
-- **実装**: [`keyboard/cheat_sheet.rs`](../../../src/presentation/keyboard/cheat_sheet.rs)（内容）と
-  [`dialogs/shortcut_help_dialog.rs`](../../../src/presentation/dialogs/shortcut_help_dialog.rs)（表示）。
+- **実装**: [`keyboard/cheat_sheet.rs`](../../../../src/presentation/keyboard/cheat_sheet.rs)（内容）と
+  [`dialogs/shortcut_help_dialog.rs`](../../../../src/presentation/dialogs/shortcut_help_dialog.rs)（表示）。
 
 #### バージョン情報
 
@@ -1908,10 +1908,10 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
 - **詳細**: 表示するのは製品名・バージョン（`Cargo.toml` の `version`）・ビルド構成
   （`Debug` / `Release`）とターゲットアーキテクチャ（`x86_64` / `aarch64`）・リポジトリ URL の 4 行。
   「リポジトリを開く」で既定のブラウザーへ渡す（失敗時はエラーダイアログで通知し、無反応にしない）。
-  リポジトリ URL は[更新チェック](../../../src/infrastructure/github_release_source.rs)が新版を探しに行く
+  リポジトリ URL は[更新チェック](../../../../src/infrastructure/github_release_source.rs)が新版を探しに行く
   リポジトリと同一であることをテストで固定している。**ライセンスは表示しない**——リポジトリに
   `LICENSE` が無く `README.md` のライセンス節も未確定のため。
-- **実装**: [`dialogs/about_dialog.rs`](../../../src/presentation/dialogs/about_dialog.rs)。
+- **実装**: [`dialogs/about_dialog.rs`](../../../../src/presentation/dialogs/about_dialog.rs)。
   表示する事実は `AboutFacts::current()` が持ち、ダイアログはそれを流し込む器に徹する（#906 と同じ形）。
   既存 19 種と同じ `DialogHelper` + `dialog_wnd_proc` 経路なので、ダーク（#903）／
   ハイコントラスト（#905）追随は自動で付く。

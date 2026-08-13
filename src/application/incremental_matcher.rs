@@ -1,6 +1,6 @@
 //! インクリメンタルサーチの照合規則（#864）。
 //!
-//! `Ctrl+[A-Z]` で始まるリスト内検索（`docs/specs/operations/incremental_search.md`）が
+//! `Ctrl+[A-Z]` で始まるリスト内検索（`docs/dev/specs/operations/incremental_search.md`）が
 //! 「この表示名は今のクエリに該当するか」を判断する**唯一の場所**。
 //!
 //! 判定は元々 `SearchController` の順方向・逆方向の走査と、検索開始時の「現在の項目が既に

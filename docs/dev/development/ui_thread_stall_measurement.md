@@ -13,7 +13,7 @@ API はネットワークドライブで数十秒返らないことがある**�
 `WM_NULL` はウィンドウプロシージャが何もしないメッセージなので、往復にかかった時間は
 そのまま**「UI スレッドが他の仕事で塞がっていた時間」**になる。
 
-スクリプトは [`tools/measure_ui_stall.ps1`](../../tools/measure_ui_stall.ps1)。
+スクリプトは [`tools/measure_ui_stall.ps1`](../../../tools/measure_ui_stall.ps1)。
 
 ```powershell
 pwsh -NoProfile -File tools/measure_ui_stall.ps1 -StartPath L:\pic

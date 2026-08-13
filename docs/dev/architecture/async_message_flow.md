@@ -60,7 +60,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 1 本で済み、旧方式にあったキャスト型消去の危険が消える。
 
 定数・enum・送受信ヘルパーはすべて
-[`src/presentation/windows/main_window/app_message.rs`](../../src/presentation/windows/main_window/app_message.rs)
+[`src/presentation/windows/main_window/app_message.rs`](../../../src/presentation/windows/main_window/app_message.rs)
 に集約されている。通知種別の追加は「enum へのバリアント追加」と「受信側 `app_messages::handle` の `match` への対応処理追加」の 2 箇所で完結し、後者を忘れると `match` の網羅性チェックがコンパイルエラーとして検出するため、処理漏れが構造的に起きない。
 
 > **旧構造との差分:** #685 以前はオフセット定数を `constants.rs`、実値組み立てを 4 ファイルに分散して
@@ -116,7 +116,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 `AuthWaitDialog` は自前のモーダルウィンドウを持ち、`WM_APP_DISPATCH` とは別系統の
 `WM_APP_AUTHORIZATION_COMPLETE`（= `WM_APP + 99`）で認証完了を受け取る。宛先ウィンドウが
 メインウィンドウではないため集約対象外。定義:
-[`src/presentation/dialogs/auth_dialog.rs`](../../src/presentation/dialogs/auth_dialog.rs)
+[`src/presentation/dialogs/auth_dialog.rs`](../../../src/presentation/dialogs/auth_dialog.rs)
 
 ---
 
@@ -151,7 +151,7 @@ sequenceDiagram
   重いソートを UI スレッドから外した #540 の意図をその再列挙が相殺する ← #1098）。
 - **どちら扱いかの正典**は `file_op::CompletionRoute`（`Dedicated` = 早期 return /
   `Generic` = 汎用完了経路）で、`define_file_ops!` が `op_type` 定数と同じ入力から宣言する
-  （[`src/application/job_manager.rs`](../../src/application/job_manager.rs)）。受信側は
+  （[`src/application/job_manager.rs`](../../../src/application/job_manager.rs)）。受信側は
   `completion_route(op_type)` を見るだけで列挙を持たないため、新しいジョブを足したときの
   載せ忘れ（#1098 で `SORT` が落ちた穴）が起きない。同じ Concurrent レーンでも
   `ApplyViewPropsJob` / `SyncScanJob` は `Generic` で、進捗ダイアログとそのキャンセルを使う。
@@ -162,10 +162,10 @@ sequenceDiagram
   進捗ダイアログを使わないため、キャンセルはダイアログのボタンではなく移動・再要求が起こす。
 
 - **関連ファイル:**
-  - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../src/presentation/command_handler/file_ops.rs)
-  - ワーカー: [`src/application/job_manager.rs`](../../src/application/job_manager.rs) / ジョブ定義 [`src/application/job_manager/jobs.rs`](../../src/application/job_manager/jobs.rs)
-  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../src/presentation/windows/file_operation_notifier.rs)
-  - 受信: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../src/presentation/windows/window_state/file_operation_controller.rs)
+  - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../../src/presentation/command_handler/file_ops.rs)
+  - ワーカー: [`src/application/job_manager.rs`](../../../src/application/job_manager.rs) / ジョブ定義 [`src/application/job_manager/jobs.rs`](../../../src/application/job_manager/jobs.rs)
+  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../../src/presentation/windows/file_operation_notifier.rs)
+  - 受信: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../../src/presentation/windows/window_state/file_operation_controller.rs)
 
 - **キャンセル:** 進捗ダイアログのキャンセルボタンが `AppMessage::FileOpCancel { job_id }` を
   `post_app_message` すると、`FileOperationController::handle_file_op_cancel()` → `JobManager::request_cancel(JobId)`
@@ -188,11 +188,11 @@ sequenceDiagram
 ```
 
 - **関連ファイル:**
-  - `ILVN_EXPAND_NEEDED` の受信: [`src/presentation/windows/treeview_notify_handler.rs`](../../src/presentation/windows/treeview_notify_handler.rs)
-  - ディスパッチ・受信（ツリー）: [`src/presentation/windows/window_state/tree_controller.rs`](../../src/presentation/windows/window_state/tree_controller.rs)
-  - ディスパッチ・受信（パンくず）: [`src/presentation/windows/window_state/omnibar_controller.rs`](../../src/presentation/windows/window_state/omnibar_controller.rs)
-  - ジョブ投入・ジョブ定義: [`src/application/job_manager.rs`](../../src/application/job_manager.rs) / [`src/application/job_manager/jobs.rs`](../../src/application/job_manager/jobs.rs)
-  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../src/presentation/windows/file_operation_notifier.rs)
+  - `ILVN_EXPAND_NEEDED` の受信: [`src/presentation/windows/treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs)
+  - ディスパッチ・受信（ツリー）: [`src/presentation/windows/window_state/tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs)
+  - ディスパッチ・受信（パンくず）: [`src/presentation/windows/window_state/omnibar_controller.rs`](../../../src/presentation/windows/window_state/omnibar_controller.rs)
+  - ジョブ投入・ジョブ定義: [`src/application/job_manager.rs`](../../../src/application/job_manager.rs) / [`src/application/job_manager/jobs.rs`](../../../src/application/job_manager/jobs.rs)
+  - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../../src/presentation/windows/file_operation_notifier.rs)
 
 - **注意:** ペイロードは `AppMessage` バリアントへ内包され、受信側 `from_lparam` が所有権を回収する。
 - **注意:** `TreeExpansionJob` は同期 I/O 中は止められず、キャンセル後も `OperationCancelled` の
@@ -237,9 +237,9 @@ sequenceDiagram
   各ログイン成功ハンドラと `on_login_error` が直接行う。
 
 - **関連ファイル:**
-  - オーケストレーター: [`src/presentation/command_handler/auth_orchestrator.rs`](../../src/presentation/command_handler/auth_orchestrator.rs)
-  - 認証サービス: [`src/application/auth_service.rs`](../../src/application/auth_service.rs)
-  - 受信: [`src/presentation/windows/main_window/app_messages.rs`](../../src/presentation/windows/main_window/app_messages.rs)
+  - オーケストレーター: [`src/presentation/command_handler/auth_orchestrator.rs`](../../../src/presentation/command_handler/auth_orchestrator.rs)
+  - 認証サービス: [`src/application/auth_service.rs`](../../../src/application/auth_service.rs)
+  - 受信: [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
 
 ---
 
@@ -266,8 +266,8 @@ sequenceDiagram
 ```
 
 - **関連ファイル:**
-  - タイマーハンドラー: [`src/presentation/windows/main_window.rs`](../../src/presentation/windows/main_window.rs)
-  - 受信: [`src/presentation/windows/main_window/app_messages.rs`](../../src/presentation/windows/main_window/app_messages.rs)
+  - タイマーハンドラー: [`src/presentation/windows/main_window.rs`](../../../src/presentation/windows/main_window.rs)
+  - 受信: [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
 
 ---
 
@@ -284,14 +284,14 @@ wnd_proc()
   └── app_messages::handle() WM_APP_DISPATCH（from_lparam で回収 → 単一 match で全 AppMessage を分岐）
 ```
 
-**参照:** [`src/presentation/windows/main_window/app_messages.rs`](../../src/presentation/windows/main_window/app_messages.rs)
+**参照:** [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
 
 ---
 
 ## ポインタ転送によるデータ受け渡し
 
 `LPARAM`（`isize`）経由でヒープデータを転送する低レベルパターンは、#685 で
-[`app_message.rs`](../../src/presentation/windows/main_window/app_message.rs) の送受信ヘルパーへ集約された。
+[`app_message.rs`](../../../src/presentation/windows/main_window/app_message.rs) の送受信ヘルパーへ集約された。
 呼び出し側は生ポインタを直接扱わず、`AppMessage` 値を渡すだけでよい。
 
 ```rust
@@ -342,8 +342,8 @@ match app_msg { /* バリアントごとに分岐 */ }
 `ShowCommandOverflow` / `BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`）は
 [`send_app_message`] を直接使う（`BreadcrumbFlyoutRequested` だけは上表のとおり投函）。
 
-**参照:** [`src/presentation/key_event_filter.rs`](../../src/presentation/key_event_filter.rs) /
-[`src/presentation/keyboard/handlers/global.rs`](../../src/presentation/keyboard/handlers/global.rs)
+**参照:** [`src/presentation/key_event_filter.rs`](../../../src/presentation/key_event_filter.rs) /
+[`src/presentation/keyboard/handlers/global.rs`](../../../src/presentation/keyboard/handlers/global.rs)
 
 [`AppMessage`]: ../../src/presentation/windows/main_window/app_message.rs
 [`post_app_message`]: ../../src/presentation/windows/main_window/app_message.rs

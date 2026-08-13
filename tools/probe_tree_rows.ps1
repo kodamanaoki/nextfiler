@@ -14,7 +14,7 @@
       4. `GetScrollInfo(SB_VERT)` から求めた**可視ツリーの総行数**（＝展開結果の観測点）
 
     座標系の対応は次の 1 本で、引き算 1 回では合わない（詳細は
-    docs/development/tree_row_coordinates.md）。
+    docs/dev/development/view_row_coordinates.md）。
 
         画像(ix,iy) → スクリーン(ix + mainWindowRect.L, iy + mainWindowRect.T)
                      → ScreenToClient(対象の子窓)

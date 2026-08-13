@@ -198,7 +198,7 @@ Windows はメニュー活性化の要否を入力キュー側で追跡してお
 
 ### ステップ 2: 仮想キーコード定数を追加する
 
-[src/presentation/keyboard/constants.rs](../../src/presentation/keyboard/constants.rs) に定数を追加します。
+[src/presentation/keyboard/constants.rs](../../../src/presentation/keyboard/constants.rs) に定数を追加します。
 
 ```rust
 pub const KEY_H: u16 = 0x48;
@@ -206,7 +206,7 @@ pub const KEY_H: u16 = 0x48;
 
 ### ステップ 3: 束縛テーブルへ登録する
 
-[src/presentation/keyboard/binding.rs](../../src/presentation/keyboard/binding.rs) の
+[src/presentation/keyboard/binding.rs](../../../src/presentation/keyboard/binding.rs) の
 `BINDINGS` へ既定割当を 1 行足します。
 
 ```rust
@@ -308,10 +308,10 @@ dispatch_commands! {
 "Shift+B" = "win-merge"  # [[user_commands]] の alias（#1344）
 ```
 
-- 起動時に [`binding::init_from_config`](../../src/presentation/keyboard/binding.rs) が
+- 起動時に [`binding::init_from_config`](../../../src/presentation/keyboard/binding.rs) が
   `merge::build_effective` で既定表へ config を重ね、実効表を `OnceLock` へ格納します。
   `command_for` と横取りの 3 レーンはこの実効表（未初期化時は `BINDINGS`）を引きます。
-- chord 文字列の書式は [`config.toml.example`](../../config.toml.example) と
+- chord 文字列の書式は [`config.toml.example`](../../../config.toml.example) と
   [keyboard.md](../specs/operations/keyboard.md#キーバインディングのカスタマイズ41)、
   値に書けるコマンド名の一覧は [commands.md](../specs/operations/commands.md) を参照
   （#1530 以降は**全コマンド**が対象）。

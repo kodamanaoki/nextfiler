@@ -21,13 +21,13 @@ AuthServices（ServiceType → Arc<AuthService> のレジストリ）
 
 | ファイル | 役割 |
 |---|---|
-| [src/domain/auth.rs](../../../src/domain/auth.rs) | `AuthToken`, `AuthConfig`, `ServiceType`, `AuthTokenProvider` / `TokenStorage` trait |
-| [src/application/auth_service.rs](../../../src/application/auth_service.rs) | トークンのライフサイクル管理・リフレッシュ制御 |
-| [src/application/auth_services.rs](../../../src/application/auth_services.rs) | `ServiceType` をキーに各サービスの `AuthService` を引く読み取り専用レジストリ |
-| [src/infrastructure/auth/oauth_token_provider.rs](../../../src/infrastructure/auth/oauth_token_provider.rs) | OAuth フロー実装（全サービス共通） |
-| [src/infrastructure/auth/dpapi_token_storage.rs](../../../src/infrastructure/auth/dpapi_token_storage.rs) | 汎用資格情報ストア上の型付きファサード。OAuth トークンを `Credential::Oauth` として保存 |
-| [src/infrastructure/auth/dpapi_secret_store.rs](../../../src/infrastructure/auth/dpapi_secret_store.rs) | Bring-your-own credentials の `client_secret` を DPAPI 暗号化して保存 |
-| [src/infrastructure/dpapi_crypto.rs](../../../src/infrastructure/dpapi_crypto.rs) | `CryptProtectData` / `CryptUnprotectData` プリミティブ（上記 2 ストアが共有） |
+| [src/domain/auth.rs](../../../../src/domain/auth.rs) | `AuthToken`, `AuthConfig`, `ServiceType`, `AuthTokenProvider` / `TokenStorage` trait |
+| [src/application/auth_service.rs](../../../../src/application/auth_service.rs) | トークンのライフサイクル管理・リフレッシュ制御 |
+| [src/application/auth_services.rs](../../../../src/application/auth_services.rs) | `ServiceType` をキーに各サービスの `AuthService` を引く読み取り専用レジストリ |
+| [src/infrastructure/auth/oauth_token_provider.rs](../../../../src/infrastructure/auth/oauth_token_provider.rs) | OAuth フロー実装（全サービス共通） |
+| [src/infrastructure/auth/dpapi_token_storage.rs](../../../../src/infrastructure/auth/dpapi_token_storage.rs) | 汎用資格情報ストア上の型付きファサード。OAuth トークンを `Credential::Oauth` として保存 |
+| [src/infrastructure/auth/dpapi_secret_store.rs](../../../../src/infrastructure/auth/dpapi_secret_store.rs) | Bring-your-own credentials の `client_secret` を DPAPI 暗号化して保存 |
+| [src/infrastructure/dpapi_crypto.rs](../../../../src/infrastructure/dpapi_crypto.rs) | `CryptProtectData` / `CryptUnprotectData` プリミティブ（上記 2 ストアが共有） |
 
 認証方式固有の仕様は [oauth.md](oauth.md) を参照。
 OAuth に限らないプロトコル横断の資格情報抽象（パスワード・秘密鍵・接続プロファイル）は
@@ -177,8 +177,8 @@ storage.load()
 
 各 `AuthService` は `DpapiTokenStorage::with_key(<STORAGE_KEY>)` を与えられ、
 `%APPDATA%\nextfiler\<STORAGE_KEY>.dat` へ保存する。キー定数は
-[dpapi_token_storage.rs](../../../src/infrastructure/auth/dpapi_token_storage.rs)、
-サービスへの割り当ては [src/main.rs](../../../src/main.rs) にある。
+[dpapi_token_storage.rs](../../../../src/infrastructure/auth/dpapi_token_storage.rs)、
+サービスへの割り当ては [src/main.rs](../../../../src/main.rs) にある。
 
 | サービス | `STORAGE_KEY` 定数 | ファイル |
 |---|---|---|

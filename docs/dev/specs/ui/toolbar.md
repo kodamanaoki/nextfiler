@@ -6,7 +6,7 @@
 
 以前は素の `BS_PUSHBUTTON` を 6 個並べていましたが、#677 で自前描画へ置換しました。子ウィンドウを持たないのは見た目のためだけではありません。ヘッダー帯へ Mica を広げる（#822）には、帯を覆う GDI の子コントロールが居ないことが前提になります。`DriveBar` だけは機能・位置を維持するため子のまま残しています（それ自体も #832 で自前描画化済み。[drive_bar.md](drive_bar.md) 参照）。
 
-コマンドの実体は [`menu`](../../../src/presentation/components/menu.rs) の `IDM_*` で、クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけです。メニューバー・コマンドパレット（#42）と同じディスパッチへ合流するため、**コマンドバー専用の ID 空間も専用の実行経路も持ちません**。
+コマンドの実体は [`menu`](../../../../src/presentation/components/menu.rs) の `IDM_*` で、クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけです。メニューバー・コマンドパレット（#42）と同じディスパッチへ合流するため、**コマンドバー専用の ID 空間も専用の実行経路も持ちません**。
 
 - **ウィンドウクラス:** 自前登録 `NextfilerCommandBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP`）
 - **実装ファイル:** `src/presentation/components/toolbar.rs` ＋ `toolbar/{commands,state,renderer,event_handler}.rs`
@@ -42,7 +42,7 @@ pub struct Toolbar {
 
 ## 3. 掲載コマンド
 
-id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを宣言します。
+id・表示名・グリフ・ショートカット表記・有効条件は [`command_registry`](../../../../src/presentation/command_registry.rs)（#876）が単一ソースとして持ちます。`toolbar/commands.rs` は**どのコマンドをどこにどの順で並べるか**（レイアウト）だけを宣言します。
 
 ### 主ボタン（`commands::PRIMARY`）
 

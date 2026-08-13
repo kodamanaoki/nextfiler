@@ -319,7 +319,7 @@ fn build_outcomes(
 ///
 /// copy/move と違い `FOF_SILENT` は**付けない**（#1021）。`DuplicateJob` は `JobContext` を
 /// 使わず、この関数も `ProgressSink` を `Advise` しないため進捗通知が一切発生せず、自前の
-/// 進捗ダイアログは生成されない（生成条件は最初の進捗通知受信。`docs/specs/ui/dialogs/progress.md`）。
+/// 進捗ダイアログは生成されない（生成条件は最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。
 /// ここでシェル進捗まで消すと、大きなファイルの複製中に進捗もキャンセル手段も無くなる。
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     validation::validate_file_name(new_name)?;

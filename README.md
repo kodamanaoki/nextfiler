@@ -53,7 +53,7 @@ Copy-Item config.toml.example config.toml
 ```
 
 実際の `config.toml` は `.gitignore` 済みでコミットされません。各サービスの認証情報の
-取得・登録手順は [設定・構成 仕様の「認証情報の登録」](docs/specs/operations/configuration.md#6-認証情報の登録初期セットアップ)
+取得・登録手順は [設定・構成 仕様の「認証情報の登録」](docs/dev/specs/operations/configuration.md#6-認証情報の登録初期セットアップ)
 を参照してください。
 
 ## プロジェクト構成

@@ -6,7 +6,7 @@ NextFiler のリリースフローを記述したドキュメントです。
 
 ## 1. バージョン番号の管理方針
 
-バージョン番号は [Cargo.toml](../../Cargo.toml) の `version` フィールドで一元管理します。
+バージョン番号は [Cargo.toml](../../../Cargo.toml) の `version` フィールドで一元管理します。
 
 ```toml
 [package]
@@ -94,7 +94,7 @@ git push origin v0.2.0
 
 ## 3. GitHub Actions リリースビルドのフロー
 
-`v*` 形式のタグがプッシュされると [.github/workflows/release.yml](../../.github/workflows/release.yml) が起動します。
+`v*` 形式のタグがプッシュされると [.github/workflows/release.yml](../../../.github/workflows/release.yml) が起動します。
 
 ```
 タグプッシュ (v*)

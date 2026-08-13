@@ -2,10 +2,10 @@
 
 ## 1. 概要
 
-ファイル一覧（リスト表示）は、Win32 ネイティブの `WC_LISTVIEW` ではなく、**オーナードローで統一実装したビュー** [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) が担います。同一のビュー実装が **詳細（List）／ツリー（Tree）／グリッド（Grid）の 3 モード**をカバーし、駆動側（`window_state` の各コントローラー / `command_handler` / `keyboard` 等）は `ListViewOperation`（ツリーモードは `TreeViewOperation`）トレイト越しに操作します。
+ファイル一覧（リスト表示）は、Win32 ネイティブの `WC_LISTVIEW` ではなく、**オーナードローで統一実装したビュー** [`ItemListView`](../../../../src/presentation/itemviews/item_list_view.rs) が担います。同一のビュー実装が **詳細（List）／ツリー（Tree）／グリッド（Grid）の 3 モード**をカバーし、駆動側（`window_state` の各コントローラー / `command_handler` / `keyboard` 等）は `ListViewOperation`（ツリーモードは `TreeViewOperation`）トレイト越しに操作します。
 
-- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs) 本体と、その `item_list_view/` サブモジュール群。幾何・選択・入力変換は `itemviews/` 直下の `layouter.rs` / `selection_manager.rs` / `controller.rs` へ切り出してあります（いずれも Win32 非依存で単体テスト可能）。
-- **公開インターフェース:** `ListViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）。本番実装は `item_list_view/ports.rs` のアダプタで、境界で `i32` ↔ `usize` を変換します。
+- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../../src/presentation/itemviews/item_list_view.rs) 本体と、その `item_list_view/` サブモジュール群。幾何・選択・入力変換は `itemviews/` 直下の `layouter.rs` / `selection_manager.rs` / `controller.rs` へ切り出してあります（いずれも Win32 非依存で単体テスト可能）。
+- **公開インターフェース:** `ListViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)）。本番実装は `item_list_view/ports.rs` のアダプタで、境界で `i32` ↔ `usize` を変換します。
 - ウィンドウクラスは `NextFilerItemListView`（`CS_DBLCLKS`）。スタイルは `WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_BORDER` で、`WS_CLIPCHILDREN` はインラインリネーム（#899）の `EDIT` を自前 `BitBlt` から守るために必須です。
 - 生成は `ItemListView::new`（詳細）／`new_tree`（ツリー）／`new_with_mode`。生成時は外部 D&D（#588）用に `RegisterDragDrop` で `IDropTarget` を登録します。
 
@@ -87,7 +87,7 @@
 
 ## 4. データモデル（`ItemModel`）
 
-行データは行単位の `add_item` ではなく、[`ItemModel`](../../../src/application/item_model.rs) を `set_model()` で渡してビューに所有させます（#480）。ビューはモデルから表示行を生成し、各行は **安定 ID（`source_id`）** を持ちます。差分更新や非同期解決で表示インデックスがずれても、安定 ID で正しい行へ反映できます（#548）。
+行データは行単位の `add_item` ではなく、[`ItemModel`](../../../../src/application/item_model.rs) を `set_model()` で渡してビューに所有させます（#480）。ビューはモデルから表示行を生成し、各行は **安定 ID（`source_id`）** を持ちます。差分更新や非同期解決で表示インデックスがずれても、安定 ID で正しい行へ反映できます（#548）。
 
 `set_model()` は新規一覧の表示として、スクロールを先頭へ戻し、解決済みアイコン・セルテキスト・サムネイル・ソートのトグル基準・フィルタの選択バックアップ・hover / インフォチップをすべて破棄します。List / Grid モードでは先頭行へ選択とフォーカスを作り、Tree モードでは既定選択を作りません（無関係なルートが選択されて見えるのを避けるため）。
 
@@ -334,7 +334,7 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 
 名前の比較は**連番を数値として**行い、`img1 / img2 / img10` の順に並べます（既定 ON。Explorer が `StrCmpLogicalW` による自然順を既定にしているのに合わせています）。設定は `[sort] natural`（[configuration.md](../operations/configuration.md) 参照）で、設定ダイアログの「一般 › 表示」から切り替えます。off にすると `img1 / img10 / img2` の素の辞書順へ戻ります。
 
-規則は [`application::name_sort`](../../../src/application/name_sort.rs) が持ちます。
+規則は [`application::name_sort`](../../../../src/application/name_sort.rs) が持ちます。
 
 | 場面 | 並び |
 | --- | --- |

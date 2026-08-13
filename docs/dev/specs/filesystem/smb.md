@@ -26,12 +26,12 @@ Infrastructure 層
 ```
 
 実装ファイル:
-- [`src/infrastructure/smb_filesystem.rs`](../../../src/infrastructure/smb_filesystem.rs) — 接続管理
-- [`src/infrastructure/smb_filesystem/connection.rs`](../../../src/infrastructure/smb_filesystem/connection.rs) — Win32 実装
-- [`src/infrastructure/smb_connection_repository.rs`](../../../src/infrastructure/smb_connection_repository.rs) — 永続化（汎用ストアへのアダプタ + 旧形式移行）
-- [`src/application/smb_connection_service.rs`](../../../src/application/smb_connection_service.rs) — ユースケース
-- [`src/domain/credential.rs`](../../../src/domain/credential.rs) / [`src/domain/connection_profile.rs`](../../../src/domain/connection_profile.rs) — 共通抽象
-- [`src/infrastructure/credential.rs`](../../../src/infrastructure/credential.rs) — 汎用ストア
+- [`src/infrastructure/smb_filesystem.rs`](../../../../src/infrastructure/smb_filesystem.rs) — 接続管理
+- [`src/infrastructure/smb_filesystem/connection.rs`](../../../../src/infrastructure/smb_filesystem/connection.rs) — Win32 実装
+- [`src/infrastructure/smb_connection_repository.rs`](../../../../src/infrastructure/smb_connection_repository.rs) — 永続化（汎用ストアへのアダプタ + 旧形式移行）
+- [`src/application/smb_connection_service.rs`](../../../../src/application/smb_connection_service.rs) — ユースケース
+- [`src/domain/credential.rs`](../../../../src/domain/credential.rs) / [`src/domain/connection_profile.rs`](../../../../src/domain/connection_profile.rs) — 共通抽象
+- [`src/infrastructure/credential.rs`](../../../../src/infrastructure/credential.rs) — 汎用ストア
 
 ---
 
@@ -172,7 +172,7 @@ pub struct ConnectionProfile {
 ## 5. DPAPI 暗号化
 
 Windows Data Protection API (`CryptProtectData` / `CryptUnprotectData`) を使用する。
-暗号プリミティブは [`src/infrastructure/dpapi_crypto.rs`](../../../src/infrastructure/dpapi_crypto.rs)
+暗号プリミティブは [`src/infrastructure/dpapi_crypto.rs`](../../../../src/infrastructure/dpapi_crypto.rs)
 に集約され、OAuth トークン・BYO シークレット・SMB 資格情報が共有する。
 
 | 特性 | 内容 |
@@ -196,7 +196,7 @@ Windows Data Protection API (`CryptProtectData` / `CryptUnprotectData`) を使�
 ## 6. エラー処理
 
 Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` に変換される
-([`src/infrastructure/smb_filesystem/connection.rs`](../../../src/infrastructure/smb_filesystem/connection.rs))。
+([`src/infrastructure/smb_filesystem/connection.rs`](../../../../src/infrastructure/smb_filesystem/connection.rs))。
 
 | Win32 エラーコード | 定数名 | AppError バリアント |
 |------------------|--------|-------------------|

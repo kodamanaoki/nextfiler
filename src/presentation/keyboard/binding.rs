@@ -496,7 +496,7 @@ pub fn intercept_in_view(vkey: u16) -> bool {
 /// **判定は vkey 単位で、修飾を見ない。** そのため `Shift+F` だけを `[keybindings]` で割り当てると
 /// 単押しの `F` も横取り対象になり、`F` 自体は未束縛のままなので飲み込まれる（リストのタイプ
 /// アヘッド・ツリーの先頭文字ジャンプが失われる）。この副作用は
-/// `docs/specs/operations/keyboard.md` の「既定で空いているキー」表 1 に注記があり、
+/// `docs/dev/specs/operations/keyboard.md` の「既定で空いているキー」表 1 に注記があり、
 /// `binding_a_shift_chord_also_swallows_the_plain_key`（[`merge`]）が固定している。
 fn intercept_in_view_of(table: &[Binding], vkey: u16) -> bool {
     table
@@ -1338,7 +1338,7 @@ mod tests {
     ///
     /// 旧 `catalog_names_documented_in_example` は example が持っていた「使えるコマンド名の
     /// 一覧」（カタログの手書き複製）との突合だった。割当可能なコマンドがレジストリ全件に
-    /// なり一覧は `docs/specs/operations/commands.md` へ一本化したので、見る向きを逆にして
+    /// なり一覧は `docs/dev/specs/operations/commands.md` へ一本化したので、見る向きを逆にして
     /// **example の設定例が古びていないこと**を検証する（コマンドをリネームすると落ちる）。
     /// 全コマンド名が commands.md に載っていることは `command_names_are_documented` が見る。
     #[test]
@@ -1513,7 +1513,7 @@ mod tests {
 
     /// 空きキーの文書化（#1381）。
     ///
-    /// `docs/specs/operations/keyboard.md` の「既定で空いているキー」節は、既定表を変えるたびに
+    /// `docs/dev/specs/operations/keyboard.md` の「既定で空いているキー」節は、既定表を変えるたびに
     /// 古びる種類の一覧なので、**表の中身を実装から導出した集合と突き合わせる**。手で書いた
     /// 一覧が実装から離れたら落ちる。
     mod free_keys {
@@ -1524,7 +1524,7 @@ mod tests {
             VK_BACK, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_TAB, VK_UP,
         };
 
-        const DOC: &str = include_str!("../../../docs/specs/operations/keyboard.md");
+        const DOC: &str = include_str!("../../../docs/dev/specs/operations/keyboard.md");
 
         /// 文書化の対象にする chord の帯（**修飾なし** と **`Shift` 併用**）。
         ///

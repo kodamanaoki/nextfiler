@@ -7,7 +7,7 @@
 移してキーを Post する**しかありません。
 
 このページは、その座標を推測せずに出す手順（#1573 で確立）をまとめます。スクリプトは
-[`tools/probe_tree_rows.ps1`](../../tools/probe_tree_rows.ps1)。
+[`tools/probe_tree_rows.ps1`](../../../tools/probe_tree_rows.ps1)。
 
 ```powershell
 pwsh -NoProfile -File tools/probe_tree_rows.ps1
@@ -58,7 +58,7 @@ pwsh -NoProfile -File tools/probe_tree_rows.ps1 -AttachPid 1234 -TreeRow 0 -Expa
 ## 2. 行の座標はソースの定数から起こす
 
 キャプチャを判読して行位置を読むと「見えているから合っている」型の誤読が入ります。
-論理値は [`item_list_view.rs`](../../src/presentation/itemviews/item_list_view.rs) の定数
+論理値は [`item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs) の定数
 （96 DPI 基準）で、`GetDpiForWindow` の値で `v * dpi / 96` にスケールされます。
 
 | | 96 DPI | 144 DPI |
@@ -70,14 +70,14 @@ pwsh -NoProfile -File tools/probe_tree_rows.ps1 -AttachPid 1234 -TreeRow 0 -Expa
 | `CELL_PADDING` | 4 | **4**（後述） |
 
 行 `n` の矩形は
-[`Layouter::rect_of_row`](../../src/presentation/itemviews/layouter.rs) より
+[`Layouter::rect_of_row`](../../../src/presentation/itemviews/layouter.rs) より
 
 ```
 y = header_height + n * row_height - scroll_offset
 ```
 
 展開トグル glyph はチェックボックスと同じ矩形
-（[`renderer::checkbox_rect`](../../src/presentation/itemviews/item_list_view/renderer.rs)）で、
+（[`renderer::checkbox_rect`](../../../src/presentation/itemviews/item_list_view/renderer.rs)）で、
 ツリーの名前列は `col_x = 0` なので
 
 ```
@@ -89,7 +89,7 @@ top  = y + (row_height - glyph) / 2
 `grid_label_rect` では `scale(CELL_PADDING)` として使われているので、「全部スケールされている」
 と仮定すると 144dpi で 2px ずれます。144dpi・level 0 のトグルは `x = 4..23` です。
 
-当たり判定（[`input::click_in_expander`](../../src/presentation/itemviews/item_list_view/input.rs)）は
+当たり判定（[`input::click_in_expander`](../../../src/presentation/itemviews/item_list_view/input.rs)）は
 描画と同じ矩形を共有するので、この式で出した点をクリックすれば必ず当たります。
 
 **`level` は外から観測できないので、呼び出す側が知っている必要があります**（`-TreeLevel`）。
@@ -180,7 +180,7 @@ scroll_offset = 同 .nPos
 
 **ツリーへ `ESC` を送ってはいけません。** 外から Post した `WM_KEYDOWN` でも、フォーカスが
 ビューに載っていればアプリのキーボード層まで届きます。ツリーの `ESC` は
-[`TreeViewKeyHandler`](../../src/presentation/keyboard/handlers/tree_view.rs) が特殊段へ転送する
+[`TreeViewKeyHandler`](../../../src/presentation/keyboard/handlers/tree_view.rs) が特殊段へ転送する
 ため、`#32770` のタイトル `確認`（終了確認）が出ます（実測）。ここへ `ENTER` が続くとアプリが
 終了します。インライン編集の取り消しは編集用の `Edit` へ直接送ってください。
 

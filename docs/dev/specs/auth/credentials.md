@@ -57,8 +57,8 @@ Infrastructure
 3. `JsonConnectionProfileStore::for_scheme("<scheme>")` でプロファイルを永続化する。
 4. `DpapiCredentialStore::with_key(&profile.credential_key())` で `Credential` を保存・復元する。
 
-SMB の実装（[`src/infrastructure/smb_connection_repository.rs`](../../../src/infrastructure/smb_connection_repository.rs)
-・[`src/application/smb_connection_service.rs`](../../../src/application/smb_connection_service.rs)）が
+SMB の実装（[`src/infrastructure/smb_connection_repository.rs`](../../../../src/infrastructure/smb_connection_repository.rs)
+・[`src/application/smb_connection_service.rs`](../../../../src/application/smb_connection_service.rs)）が
 参考実装となる。
 
 ---

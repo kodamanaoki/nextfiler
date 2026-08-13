@@ -801,7 +801,7 @@ sequenceDiagram
 
 ## 7. 追加リソース
 
-- [概要](overview.md) - プロジェクト概要・ビルド手順
+- [概要](README.md) - プロジェクト概要・ビルド手順
 - [機能仕様](specs/features.md) - ファイルシステム対応・実行モデル等
 - [UI仕様](specs/ui/components.md) - ウィンドウ構成・コンポーネント仕様
 - [コマンド仕様](specs/operations/commands.md) - 各コマンドの意味・動作仕様

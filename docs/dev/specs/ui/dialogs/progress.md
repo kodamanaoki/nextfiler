@@ -24,7 +24,7 @@
 
 ## 2. レイアウト仕様
 
-共通定数（すべて 96 DPI 基準。実値は [`file_progress_dialog.rs`](../../../../src/presentation/dialogs/file_progress_dialog.rs) と [`dialog_helper.rs`](../../../../src/presentation/dialogs/dialog_helper.rs)）:
+共通定数（すべて 96 DPI 基準。実値は [`file_progress_dialog.rs`](../../../../../src/presentation/dialogs/file_progress_dialog.rs) と [`dialog_helper.rs`](../../../../../src/presentation/dialogs/dialog_helper.rs)）:
 
 | 定数 | 値 |
 | ---- | -- |
@@ -173,7 +173,7 @@ pub struct ProgressInfo {
 | `Ratio` | バイトでない代用スケール（Graph サーバーサイドコピーの百分率） | 出さない | 出さない |
 | `Calculating` | 総量を算出中（バイト値は 0） | 出さない（代わりに「計算中」） | 出さない |
 
-推定は [`TransferRateEstimator`](../../../../src/application/transfer_rate.rs) が担い、直近 3 秒の窓に
+推定は [`TransferRateEstimator`](../../../../../src/application/transfer_rate.rs) が担い、直近 3 秒の窓に
 入るサンプルから移動平均で速度を出します（観測が 500 ms に満たないうちは値を出さず、行は空のまま）。
 `Item` スコープの `processed_bytes` はファイルごとに 0 へ戻るため、累積量は差分を足して自前で持ちます。
 
@@ -193,7 +193,7 @@ pub struct ProgressInfo {
 
 ### 総量の算出（#1234）
 
-分母は [`total_bytes.rs`](../../../../src/infrastructure/local_filesystem/total_bytes.rs) の
+分母は [`total_bytes.rs`](../../../../../src/infrastructure/local_filesystem/total_bytes.rs) の
 `ScanGuard` が用意します。状態は 3 つで、通知側（`ProgressSink::bytes_for`）はこれをそのまま
 スコープへ写します。
 
@@ -298,13 +298,13 @@ UI スレッド                       バックグラウンドスレッド (JobM
 
 | ファイル | 内容 |
 | -------- | ---- |
-| [src/presentation/dialogs/file_progress_dialog.rs](../../../../src/presentation/dialogs/file_progress_dialog.rs) | `SingleFileProgressDialog` / `MultiFileProgressDialog` の実装 |
-| [src/presentation/dialogs/service.rs](../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
-| [src/presentation/windows/window_state/file_operation_controller.rs](../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラ |
-| [src/domain/file_system.rs](../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 / `ByteProgressScope` |
-| [src/application/transfer_rate.rs](../../../../src/application/transfer_rate.rs) | 転送速度・残り時間の推定（移動平均） |
-| [src/presentation/utils.rs](../../../../src/presentation/utils.rs) | 速度・残り時間の表示整形（`format_transfer_rate` / `duration_parts`） |
-| [src/infrastructure/local_filesystem/progress_sink.rs](../../../../src/infrastructure/local_filesystem/progress_sink.rs) | `IFileOperation` の作業単位 → 実バイト量の写し込み |
-| [src/infrastructure/local_filesystem/total_bytes.rs](../../../../src/infrastructure/local_filesystem/total_bytes.rs) | 総バイト量の算出（フォルダーを含む場合の非同期走査） |
-| [src/application/job_manager.rs](../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
-| [src/presentation/windows/main_window/app_message.rs](../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |
+| [src/presentation/dialogs/file_progress_dialog.rs](../../../../../src/presentation/dialogs/file_progress_dialog.rs) | `SingleFileProgressDialog` / `MultiFileProgressDialog` の実装 |
+| [src/presentation/dialogs/service.rs](../../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
+| [src/presentation/windows/window_state/file_operation_controller.rs](../../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラ |
+| [src/domain/file_system.rs](../../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 / `ByteProgressScope` |
+| [src/application/transfer_rate.rs](../../../../../src/application/transfer_rate.rs) | 転送速度・残り時間の推定（移動平均） |
+| [src/presentation/utils.rs](../../../../../src/presentation/utils.rs) | 速度・残り時間の表示整形（`format_transfer_rate` / `duration_parts`） |
+| [src/infrastructure/local_filesystem/progress_sink.rs](../../../../../src/infrastructure/local_filesystem/progress_sink.rs) | `IFileOperation` の作業単位 → 実バイト量の写し込み |
+| [src/infrastructure/local_filesystem/total_bytes.rs](../../../../../src/infrastructure/local_filesystem/total_bytes.rs) | 総バイト量の算出（フォルダーを含む場合の非同期走査） |
+| [src/application/job_manager.rs](../../../../../src/application/job_manager.rs) | 進捗コールバック（`FileOperationNotifier` トレイト）/ `request_cancel()` |
+| [src/presentation/windows/main_window/app_message.rs](../../../../../src/presentation/windows/main_window/app_message.rs) | `AppMessage::FileOpProgress` / `FileOpComplete` / `FileOpCancel` の定義と搬送 |

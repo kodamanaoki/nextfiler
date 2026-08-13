@@ -25,12 +25,12 @@ Graph 双子で 1 系統に統合されている（provider 別の Writer は存
 [`docs/development/cloud_storage_providers.md`](../../development/cloud_storage_providers.md) を参照。
 
 実装ファイル:
-- [`src/infrastructure/chunk_uploader.rs`](../../../src/infrastructure/chunk_uploader.rs) — オーケストレーター・ストラテジートレイト
-- [`src/infrastructure/upload_config.rs`](../../../src/infrastructure/upload_config.rs) — サイズ定数
-- [`src/infrastructure/graph_filesystem.rs`](../../../src/infrastructure/graph_filesystem.rs) — `open_write`（モード判定・タスクのスポーン）
-- [`src/infrastructure/graph_filesystem/writer.rs`](../../../src/infrastructure/graph_filesystem/writer.rs) — Graph 双子共通の Writer（`GraphWriter` / `GraphUploadMode`）
-- [`src/infrastructure/graph_filesystem/upload.rs`](../../../src/infrastructure/graph_filesystem/upload.rs) — Graph 双子共通のセッション作成・バックグラウンドタスク
-- [`src/infrastructure/box_filesystem/writer.rs`](../../../src/infrastructure/box_filesystem/writer.rs) — Box Writer
+- [`src/infrastructure/chunk_uploader.rs`](../../../../src/infrastructure/chunk_uploader.rs) — オーケストレーター・ストラテジートレイト
+- [`src/infrastructure/upload_config.rs`](../../../../src/infrastructure/upload_config.rs) — サイズ定数
+- [`src/infrastructure/graph_filesystem.rs`](../../../../src/infrastructure/graph_filesystem.rs) — `open_write`（モード判定・タスクのスポーン）
+- [`src/infrastructure/graph_filesystem/writer.rs`](../../../../src/infrastructure/graph_filesystem/writer.rs) — Graph 双子共通の Writer（`GraphWriter` / `GraphUploadMode`）
+- [`src/infrastructure/graph_filesystem/upload.rs`](../../../../src/infrastructure/graph_filesystem/upload.rs) — Graph 双子共通のセッション作成・バックグラウンドタスク
+- [`src/infrastructure/box_filesystem/writer.rs`](../../../../src/infrastructure/box_filesystem/writer.rs) — Box Writer
 
 > [!NOTE]
 > `ChunkUploadStrategy` は HTTP 送信を担うプロバイダー固有トレイトで、`GraphApiChunkStrategy`

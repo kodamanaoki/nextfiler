@@ -67,7 +67,7 @@ pub fn is_archive_extension(name: &str) -> bool {
 /// ZIP / RAR / 7z / tar 系 / gz 系など各圧縮形式がこのトレイトを実装する。
 /// `ArchiveFileSystem` はこのトレイトを通じて形式を問わずアーカイブを操作する。
 ///
-/// 新しい圧縮形式を追加する場合は `docs/development/archive_providers.md` を参照。
+/// 新しい圧縮形式を追加する場合は `docs/dev/development/archive_providers.md` を参照。
 pub trait ArchiveProvider: Send + Sync {
     /// このプロバイダーが対応する拡張子の一覧を返す。
     ///

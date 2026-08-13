@@ -4,8 +4,8 @@
 Google Drive / Dropbox / Box）・接続型サーバー（SFTP / FTP / WebDAV）・検索結果ロケーションを  
 単一の型で統一表現するドメインモデル。
 
-実装: [`src/domain/virtual_path.rs`](../../src/domain/virtual_path.rs) および  
-[`src/domain/virtual_path/`](../../src/domain/virtual_path/)
+実装: [`src/domain/virtual_path.rs`](../../../src/domain/virtual_path.rs) および  
+[`src/domain/virtual_path/`](../../../src/domain/virtual_path)
 
 ---
 

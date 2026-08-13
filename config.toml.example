@@ -16,7 +16,7 @@
 # ありません）。
 #
 # 認証情報 (client_id など) の取得・登録手順は
-# docs/specs/operations/configuration.md の「認証情報の登録」を参照してください。
+# docs/dev/specs/operations/configuration.md の「認証情報の登録」を参照してください。
 # 各値は実値ではなくプレースホルダです。利用するサービスの分だけ設定してください。
 
 # 設定スキーマのバージョン。書かなくてもアプリが補完します。
@@ -62,7 +62,7 @@ mode = "system"
 # ようになります。付けなければ従来どおり Shift+X のランチャー専用です。
 # 綴りは内蔵コマンド名と同じ規約（英小文字・数字・ハイフン区切り。win-merge など）で、
 # 内蔵コマンドが使っている語（copy, cp, new-folder …）は使えません（内蔵が優先され、
-# そのエイリアスは無視されます）。全コマンド名は docs/specs/operations/commands.md 参照。
+# そのエイリアスは無視されます）。全コマンド名は docs/dev/specs/operations/commands.md 参照。
 #
 # [[user_commands]]
 # name = "差分を取る"
@@ -94,7 +94,7 @@ mode = "system"
 #
 # 辞書は同梱していません。C/Migemo の標準辞書は SKK 辞書から生成された GPL で、
 # 配布物に含められないためです。辞書の入手先と選び方は
-# docs/development/migemo_dictionary.md を参照してください。
+# docs/dev/development/migemo_dictionary.md を参照してください。
 #
 # dict_path を設定しない間は、従来どおりの英字前方一致で動きます（劣化しません）。
 # 設定ダイアログの「一般 > migemo」からも設定でき、そちらには辞書の読み込み結果
@@ -292,7 +292,7 @@ mode = "system"
 #   - Ctrl+矢印。矢印キーは修飾を見ずに素通しされるため、Ctrl 併用でも届きません
 #     （Ctrl 専用の割当そのものは効きます。下の注意を参照）
 #
-# 既定で空いているキー（詳細と根拠は docs/specs/operations/keyboard.md の
+# 既定で空いているキー（詳細と根拠は docs/dev/specs/operations/keyboard.md の
 # 「既定で空いているキー」節。あちらの一覧は既定表と突き合わせるテストが付いています）:
 #   - 英字        F / H / J / W（Shift 併用も同じ 4 個が空き）
 #   - 数字        0 / 4 / 5 / 6 / 7 / 8 / 9（Shift 併用も）
@@ -346,7 +346,7 @@ mode = "system"
 # そのまま動きますが、新しく書くときは現在の名前を使ってください。
 #
 # 値に書ける名前は**全コマンドの名前**です（#1530。既定キーの有無は関係ありません）。
-# 一覧は docs/specs/operations/commands.md にあり、コマンドパレット（:）を開いて表示される
+# 一覧は docs/dev/specs/operations/commands.md にあり、コマンドパレット（:）を開いて表示される
 # 候補にも常に併記されています。
 #
 # そのほか、[[user_commands]] に alias を付けた登録も名前で割り当てられます（#1344）:
@@ -357,5 +357,5 @@ mode = "system"
 # いるのは並び順ではなくエイリアスです）。エイリアスを書き換えたり登録を消したりすると、
 # そのキーは「割り当て先のユーザーコマンドが見つかりません」と知らせます。
 #
-# 既定の割当は docs/specs/operations/keyboard.md を参照してください。
-# 全コマンドの名前とエイリアスは docs/specs/operations/commands.md を参照してください。
+# 既定の割当は docs/dev/specs/operations/keyboard.md を参照してください。
+# 全コマンドの名前とエイリアスは docs/dev/specs/operations/commands.md を参照してください。

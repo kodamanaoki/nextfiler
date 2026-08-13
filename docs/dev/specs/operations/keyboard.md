@@ -137,7 +137,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 
 **注記**: フォルダーパスのコピーは既定のキー割当を持たず、右クリックメニューの「パスのコピー」
 サブメニュー・編集メニュー・コマンドパレットから実行します。クラウド／アーカイブなど仮想パスの
-表現は FS ごとに異なります（実装: [`clipboard/path_text.rs`](../../../src/presentation/itemviews/clipboard/path_text.rs)）。
+表現は FS ごとに異なります（実装: [`clipboard/path_text.rs`](../../../../src/presentation/itemviews/clipboard/path_text.rs)）。
 
 ## 表示モード
 
@@ -218,9 +218,9 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 - **/** / **:** / **S**（Omnibar 起動）と **Escape** は束縛テーブルを経由しない特殊段の扱いで、
   ツリーでもリストと同じように働く。**Ctrl** 併用のタブ操作と **Shift+Q** はフォーカスに
   依らず先に処理される。
-- 実装: 転送判定は [`src/presentation/keyboard/key_mapping.rs`](../../../src/presentation/keyboard/key_mapping.rs) の `should_handle_in_list_view()`、
-  ツリー側ハンドラは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../src/presentation/keyboard/handlers/tree_view.rs)、
-  転送先での束縛の引き当ては [`src/presentation/keyboard/binding.rs`](../../../src/presentation/keyboard/binding.rs) の `BINDINGS` と `command_for()`。
+- 実装: 転送判定は [`src/presentation/keyboard/key_mapping.rs`](../../../../src/presentation/keyboard/key_mapping.rs) の `should_handle_in_list_view()`、
+  ツリー側ハンドラは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs)、
+  転送先での束縛の引き当ては [`src/presentation/keyboard/binding.rs`](../../../../src/presentation/keyboard/binding.rs) の `BINDINGS` と `command_for()`。
 
 ## キーバインディングのカスタマイズ（#41）
 
@@ -256,17 +256,17 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 - 不正なコマンド名・パース不能な chord・予約キーへの割当は起動時に警告ログを出して
   スキップし、既定へフォールバックします（起動は妨げません）。
 
-設定例と書式は [`config.toml.example`](../../../config.toml.example) の `[keybindings]` 節を、
+設定例と書式は [`config.toml.example`](../../../../config.toml.example) の `[keybindings]` 節を、
 値に書ける**コマンド名の全リスト**は [コマンド仕様](commands.md) を参照してください
 （**既定キーの有無に関わらず全コマンドへ割り当てられます**。#1530）。
-既定表・パーサ・マージの実装は [`src/presentation/keyboard/binding/`](../../../src/presentation/keyboard/binding.rs)
+既定表・パーサ・マージの実装は [`src/presentation/keyboard/binding/`](../../../../src/presentation/keyboard/binding.rs)
 にあります。**どのキーが空いているか**は次節にまとめてあります。
 
 ## 既定で空いているキー（#1381）
 
 `[keybindings]` で使える「既定では埋まっていないキー」の一覧です。**下の 3 つの表は
 `BINDINGS` から機械的に導出した集合と突き合わせるテストがあり**
-（[`binding.rs`](../../../src/presentation/keyboard/binding.rs) の `free_keys` モジュール。
+（[`binding.rs`](../../../../src/presentation/keyboard/binding.rs) の `free_keys` モジュール。
 表ごとに 1 テストで、どちらか片方にしか無い chord があれば落ちます）、既定の割当を増減すると
 必ず落ちます。表が実装より古くなることはありません。
 
@@ -309,7 +309,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 <!-- /free-keys:free -->
 
 **注記**: `Insert` / `F4` の単独押下（`Shift` 併用も含む）は、束縛テーブルではなく
-[`should_handle_in_list_view()`](../../../src/presentation/keyboard/key_mapping.rs) の
+[`should_handle_in_list_view()`](../../../../src/presentation/keyboard/key_mapping.rs) の
 ハードコードで「抑止のみの予約」として横取りされます。未割当のあいだはコントロール既定も
 出ずに**何も起きません**。割り当てれば普通に効きます（横取りされたキーは dispatch へ届くため）。
 このハードコードは束縛テーブルから導出されないので、整理を #1576 で検討中です。
@@ -355,7 +355,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 | 帯 | キー | 届かない理由 |
 | :--- | :--- | :--- |
 | 矢印 | `Left` / `Right` / `Up` / `Down` / `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | `is_navigation_key()` が**修飾を見ずに**コントロール既定へ素通しさせるため、束縛テーブルより手前で終わる。`Alt+←` / `Alt+→`（履歴移動）だけは別経路（`intercept_alt_in_view()`）で横取りされるので効く |
-| `F10` | `F10` / `Shift+F10` | Windows がメニューバー起動キーとして扱うため、`WM_KEYDOWN` ではなく `WM_SYSKEYDOWN` で届く（`Shift` 併用でも同じ。`Alt` は押されていないので `KF_ALTDOWN` は立たない）。`Alt` 非押下の `WM_SYSKEYDOWN` は [`process_keydown()`](../../../src/presentation/key_event_filter.rs) がその場で既定処理へ委ねる。`Shift+F10` は加えて `WM_CONTEXTMENU`（コンテキストメニューキー）も生む |
+| `F10` | `F10` / `Shift+F10` | Windows がメニューバー起動キーとして扱うため、`WM_KEYDOWN` ではなく `WM_SYSKEYDOWN` で届く（`Shift` 併用でも同じ。`Alt` は押されていないので `KF_ALTDOWN` は立たない）。`Alt` 非押下の `WM_SYSKEYDOWN` は [`process_keydown()`](../../../../src/presentation/key_event_filter.rs) がその場で既定処理へ委ねる。`Shift+F10` は加えて `WM_CONTEXTMENU`（コンテキストメニューキー）も生む |
 
 <!-- /free-keys:unreachable -->
 
@@ -365,7 +365,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
   割り当てられません。
 - **`Ctrl` 専用の割当は普通に効きます**（#1574）。横取り判定は押している修飾でレーンが分かれて
   おり、`Ctrl` 段は
-  [`intercept_ctrl_in_view()`](../../../src/presentation/keyboard/binding.rs) が束縛テーブルから
+  [`intercept_ctrl_in_view()`](../../../../src/presentation/keyboard/binding.rs) が束縛テーブルから
   導きます。`Ctrl` 押下時にだけ引くので、`"Ctrl+F6"` を割り当てても**単押しの `F6` は従来どおり
   コントロール既定へ素通し**します（`Shift` 段の巻き添え——表 1 の注記——とはここが違います）。
   - **例外は `Ctrl`+矢印**です。矢印キーは `is_navigation_key()` が修飾を見ずに素通しさせるため、

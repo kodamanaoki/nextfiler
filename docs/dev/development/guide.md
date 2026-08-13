@@ -81,7 +81,7 @@ cargo clippy --all-targets -- -D warnings  # リント（テストコードも�
 cargo test          # テスト実行
 ```
 
-同じ 4 点は GitHub Actions（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)）でも `windows-latest` 上で実行される（ただし CI 側の `fmt` は整形せず検査するだけの `cargo fmt -- --check`）。ローカルで通してから push することで、PR 上での失敗を減らせる。
+同じ 4 点は GitHub Actions（[`.github/workflows/ci.yml`](../../../.github/workflows/ci.yml)）でも `windows-latest` 上で実行される（ただし CI 側の `fmt` は整形せず検査するだけの `cargo fmt -- --check`）。ローカルで通してから push することで、PR 上での失敗を減らせる。
 
 ---
 

@@ -5,7 +5,7 @@
 //!
 //! # 基盤を使わず独立実装する理由
 //!
-//! `docs/development/filesystem_requirements.md` §1 の判断フローに従う。
+//! `docs/dev/development/filesystem_requirements.md` §1 の判断フローに従う。
 //!
 //! - **クラウド基盤①**（[`RestCloudFileSystem`]）は「OAuth + REST-JSON + cursor ページング」
 //!   前提で、`CloudHttp` が 1 操作分のベアラートークンを持ち回る設計。S3 は

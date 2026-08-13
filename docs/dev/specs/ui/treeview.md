@@ -2,20 +2,20 @@
 
 ## 1. 概要
 
-フォルダツリーは、Win32 ネイティブの `WC_TREEVIEWW` ではなく、リストビューと同じオーナードロー統一ビュー [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) の **tree モード** が担います。ノードの展開・選択によりペインのナビゲーションと連動し、ダークモードに対応します。
+フォルダツリーは、Win32 ネイティブの `WC_TREEVIEWW` ではなく、リストビューと同じオーナードロー統一ビュー [`ItemListView`](../../../../src/presentation/itemviews/item_list_view.rs) の **tree モード** が担います。ノードの展開・選択によりペインのナビゲーションと連動し、ダークモードに対応します。
 
-- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)（tree モード）と `item_list_view/` 配下の分割サブモジュール
-  - [`ports.rs`](../../../src/presentation/itemviews/item_list_view/ports.rs) — `TreeViewOperation` の本番実装（各メソッドは同名の inherent メソッドへ委譲）
-  - [`node_ops.rs`](../../../src/presentation/itemviews/item_list_view/node_ops.rs) — ノードハンドルの公開 API 本体
-  - [`dnd.rs`](../../../src/presentation/itemviews/item_list_view/dnd.rs) — 内部 D&D（#587）／ [`inline_edit.rs`](../../../src/presentation/itemviews/item_list_view/inline_edit.rs) — その場編集（#1050）
-- **公開インターフェース:** `TreeViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
-- **駆動側:** [`tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs) / [`treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs) / [`keyboard/handlers/tree_view.rs`](../../../src/presentation/keyboard/handlers/tree_view.rs) / [`panels/tree_view_panel.rs`](../../../src/presentation/panels/tree_view_panel.rs)（URL 追従）
+- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../../src/presentation/itemviews/item_list_view.rs)（tree モード）と `item_list_view/` 配下の分割サブモジュール
+  - [`ports.rs`](../../../../src/presentation/itemviews/item_list_view/ports.rs) — `TreeViewOperation` の本番実装（各メソッドは同名の inherent メソッドへ委譲）
+  - [`node_ops.rs`](../../../../src/presentation/itemviews/item_list_view/node_ops.rs) — ノードハンドルの公開 API 本体
+  - [`dnd.rs`](../../../../src/presentation/itemviews/item_list_view/dnd.rs) — 内部 D&D（#587）／ [`inline_edit.rs`](../../../../src/presentation/itemviews/item_list_view/inline_edit.rs) — その場編集（#1050）
+- **公開インターフェース:** `TreeViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)）
+- **駆動側:** [`tree_controller.rs`](../../../../src/presentation/windows/window_state/tree_controller.rs) / [`treeview_notify_handler.rs`](../../../../src/presentation/windows/treeview_notify_handler.rs) / [`keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs) / [`panels/tree_view_panel.rs`](../../../../src/presentation/panels/tree_view_panel.rs)（URL 追従）
 
 ---
 
 ## 2. ノードの識別 — 安定ハンドル
 
-ネイティブ TreeView の `HTREEITEM` に代わり、**安定なノードハンドル**（`usize` ＝ [`TreeItemModel`](../../../src/application/tree_item_model.rs) のアリーナ index）でノードを識別します。展開／折りたたみ／ソートで表示順が変わってもハンドルは不変のため、駆動側（`tree_controller`）が node→`VirtualPath` 対応と非同期ロール解決の bookkeeping を安全に保持できます（リスト側の安定 ID と同じ責務配置）。
+ネイティブ TreeView の `HTREEITEM` に代わり、**安定なノードハンドル**（`usize` ＝ [`TreeItemModel`](../../../../src/application/tree_item_model.rs) のアリーナ index）でノードを識別します。展開／折りたたみ／ソートで表示順が変わってもハンドルは不変のため、駆動側（`tree_controller`）が node→`VirtualPath` 対応と非同期ロール解決の bookkeeping を安全に保持できます（リスト側の安定 ID と同じ責務配置）。
 
 ---
 

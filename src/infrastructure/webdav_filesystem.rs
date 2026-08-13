@@ -5,7 +5,7 @@
 //!
 //! # 基盤を使わず独立実装する理由
 //!
-//! `docs/development/filesystem_requirements.md` §4 の判断に従う。
+//! `docs/dev/development/filesystem_requirements.md` §4 の判断に従う。
 //!
 //! - **接続型 FS 基盤③**（[`ConnectionFileSystem`]）は「非 HTTP のステートフル接続を
 //!   同期クレートで喋る」前提（tokio 非依存が設計原則）で、HTTP の WebDAV は乗らない。
