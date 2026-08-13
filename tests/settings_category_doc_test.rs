@@ -25,6 +25,7 @@ use nextfiler::presentation::dialogs::settings_dialog::category::CATEGORIES;
 const DOC_REL: &str = "docs/specs/operations/configuration.md";
 const CATALOG_REL: &str = "assets/i18n/ja/nextfiler.ftl";
 const CATEGORY_DIR_REL: &str = "src/presentation/dialogs/settings_dialog/category";
+const CATEGORY_SRC_REL: &str = "src/presentation/dialogs/settings_dialog/category.rs";
 
 /// パネルを持たないカテゴリ（`EmptyPanel`）のファイル列に書く記号。
 const NO_PANEL: &str = "—";
@@ -50,12 +51,13 @@ struct Measured {
     idx: usize,
     /// 親を持つ（ツリー図では 1 段インデントされる）。
     is_child: bool,
-    /// 右ペインのパネルを持つ（`make_panel: Some`）。
-    has_panel: bool,
+    /// 右ペインのパネルのファイル名。`None` は `make_panel: None`（`EmptyPanel`）。
+    panel_file: Option<String>,
 }
 
 fn measure() -> Vec<Measured> {
     let catalog = ja_catalog();
+    let panels = panel_files_in_source();
     CATEGORIES
         .iter()
         .enumerate()
@@ -70,10 +72,71 @@ fn measure() -> Vec<Measured> {
                 name,
                 idx,
                 is_child: c.parent.is_some(),
-                has_panel: c.make_panel.is_some(),
+                panel_file: panels[idx].1.clone(),
             }
         })
         .collect()
+}
+
+/// `category.rs` の `CATEGORIES` 定義を読んで、カテゴリごとの (id, パネルファイル名) を得る。
+///
+/// **どのカテゴリがどのパネルを開くかは `CATEGORIES` の値からは取れない**——`make_panel` は
+/// クロージャで、`bookmarks` → `panel_bookmark.rs` / `cloud-general` → `panel_cloud.rs` のように
+/// `id` からも導けない。だからといって対応表をこのテストに手書きすると、それ自体が
+/// 「文書と同じように古くなる 2 つ目の写し」になる（#1594 が直しているものと同じ形）。
+/// ソースの `panel_xxx::create` をそのまま読む。
+///
+/// 読み取りが壊れたら黙って緩まないよう、呼び出し側で `CATEGORIES` と件数・`id` の並び・
+/// パネルの有無を突き合わせる（[`source_panel_mapping_matches_categories`]）。
+fn panel_files_in_source() -> Vec<(String, Option<String>)> {
+    let text = read_repo_file(CATEGORY_SRC_REL);
+    let start = text
+        .find("pub const CATEGORIES")
+        .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} に `pub const CATEGORIES` が無い"));
+    let body = &text[start..];
+    let end = body
+        .find("\n];")
+        .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} の `CATEGORIES` の終端 `];` が見つからない"));
+
+    let mut out = Vec::new();
+    for chunk in body[..end].split("CategorySpec {").skip(1) {
+        // 項目に挟まる `//` コメントは読まない（`panel_xxx` に言及していても拾わないため）。
+        let code: String = chunk
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = between(&code, "id: \"", "\"")
+            .unwrap_or_else(|| panic!("{CATEGORY_SRC_REL} の項目から `id` を読めない:\n{code}"))
+            .to_string();
+        let file = code.contains("make_panel: Some(").then(|| {
+            panel_module(&code).unwrap_or_else(|| {
+                panic!(
+                    "{CATEGORY_SRC_REL} の `{id}` から `panel_xxx::` を読めない。\
+                     パネルの呼び出し方を変えたならこのテストの読み取りも追随させる"
+                )
+            })
+        });
+        out.push((id, file));
+    }
+    out
+}
+
+/// コード片に最初に現れる `panel_xxx::` を `panel_xxx.rs` として返す。
+fn panel_module(code: &str) -> Option<String> {
+    let at = code.find("panel_")?;
+    let rest = &code[at..];
+    let end = rest.find("::")?;
+    let name = &rest[..end];
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        .then(|| format!("{name}.rs"))
+}
+
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let len = text[start..].find(close)?;
+    Some(&text[start..start + len])
 }
 
 /// ja カタログの `key = value` を読む。値の後続行（複数行メッセージ）は使わないので見ない。
@@ -385,7 +448,49 @@ fn tree_diagram_matches_categories() {
     }
 }
 
-/// 3.2 の表が `CATEGORIES` の並び順・表示名・番号・パネルの有無と一致すること。
+/// `category.rs` から読んだ (id, パネルファイル) が `CATEGORIES` の実体と対応していること。
+///
+/// 文書との照合はこの読み取りに乗っているので、パーサが黙って空振りすると
+/// **比較そのものが緩む**（例: `panel_xxx::create` の呼び方を変えると全カテゴリが
+/// 「パネルなし」に見え、文書側と一致しなくなるどころか一致してしまう組み合わせもある）。
+/// 件数・`id` の並び・パネルの有無・ファイルの実在をここで押さえる。
+#[test]
+fn source_panel_mapping_matches_categories() {
+    let parsed = panel_files_in_source();
+    let on_disk = panel_files_on_disk();
+
+    assert_eq!(
+        parsed.len(),
+        CATEGORIES.len(),
+        "{CATEGORY_SRC_REL} から読めた項目が {} 件で、`CATEGORIES` の {} 件と合わない。\
+         `CategorySpec {{` の書式が変わっていないか確認する",
+        parsed.len(),
+        CATEGORIES.len()
+    );
+    for (i, (c, (id, file))) in CATEGORIES.iter().zip(parsed.iter()).enumerate() {
+        assert_eq!(
+            c.id, id,
+            "{CATEGORY_SRC_REL} の読み取り {i} 件目の id が `CATEGORIES` と合わない"
+        );
+        assert_eq!(
+            c.make_panel.is_some(),
+            file.is_some(),
+            "`{id}` のパネルの有無が `CATEGORIES` の値と読み取り結果で食い違う"
+        );
+        if let Some(file) = file {
+            assert!(
+                on_disk.contains(file),
+                "`{id}` が呼ぶ `{file}` が {CATEGORY_DIR_REL} に無い"
+            );
+        }
+    }
+}
+
+/// 3.2 の表が `CATEGORIES` の並び順・表示名・番号・パネルファイル名と一致すること。
+///
+/// ファイル名は**行ごとに**突き合わせる。有無だけを見て名前は集合で照合する形にすると、
+/// 文書の 2 行でファイル名を入れ替えても「どちらも実在し集合も一致」で通ってしまい、
+/// 行と実装が食い違ったまま緑になる（PR#1597 のレビュー指摘）。
 #[test]
 fn panel_table_matches_categories() {
     let doc = read_repo_file(DOC_REL);
@@ -393,33 +498,10 @@ fn panel_table_matches_categories() {
     let measured = measure();
     let on_disk = panel_files_on_disk();
 
-    // 表示名と番号の並びを突き合わせる。ファイル名は `CATEGORIES` から導けない
-    // （`make_panel` はクロージャで、`bookmarks` → `panel_bookmark.rs` のように id とも
-    // 一致しない）ので、ここではパネルの有無だけを見て、実在確認は下の集合比較で行う。
-    let fmt_doc = |r: &TableRow| {
-        format!(
-            "{} ({}) — {}",
-            r.name,
-            r.idx,
-            if r.file.is_some() {
-                "パネルあり"
-            } else {
-                "パネルなし"
-            }
-        )
-    };
-    let fmt_src = |m: &Measured| {
-        format!(
-            "{} ({}) — {}",
-            m.name,
-            m.idx,
-            if m.has_panel {
-                "パネルあり"
-            } else {
-                "パネルなし"
-            }
-        )
-    };
+    let cell = |file: Option<&String>| file.map(String::as_str).unwrap_or(NO_PANEL).to_string();
+    let fmt_doc = |r: &TableRow| format!("{} ({}) — {}", r.name, r.idx, cell(r.file.as_ref()));
+    let fmt_src =
+        |m: &Measured| format!("{} ({}) — {}", m.name, m.idx, cell(m.panel_file.as_ref()));
     compare_rows(
         &rows.iter().map(fmt_doc).collect::<Vec<_>>(),
         &measured.iter().map(fmt_src).collect::<Vec<_>>(),
