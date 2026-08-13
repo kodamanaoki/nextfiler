@@ -709,7 +709,7 @@ overlay-state-untracked = 未追跡
 # New internal errors
 error-serialize-failed = シリアライズに失敗しました。
 error-mutex-poison-history = 履歴の共有データ(Mutex)が破損しています。
-error-mutex-poison-registered = 登録フォルダの共有データ(Mutex)が破損しています。
+error-mutex-poison-registered = 登録フォルダーの共有データ(Mutex)が破損しています。
 error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。
 
 # シングルインスタンス IPC の転送失敗ダイアログ（#487）
@@ -878,7 +878,7 @@ dialog-settings-category-display = 表示
 dialog-settings-category-appearance = 外観
 dialog-settings-category-theme = テーマ
 dialog-settings-category-font = フォント
-dialog-settings-category-bookmarks = 登録フォルダ
+dialog-settings-category-bookmarks = 登録フォルダー
 dialog-settings-category-google-drive = Google Drive
 settings-google-drive-description = ご自身の Google Cloud プロジェクトで発行したデスクトップアプリ用 OAuth クライアントの client_id / client_secret を登録してください。
 settings-google-drive-client-id-label = client_id

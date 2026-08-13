@@ -46,7 +46,7 @@ const ALL_IDS: [i32; 5] = [
     ID_BM_BTN_DOWN,
 ];
 
-/// 登録フォルダ（ブックマーク）カテゴリのパネル。
+/// 登録フォルダー（ブックマーク）カテゴリのパネル。
 ///
 /// 他パネルと異なり値の保持源は `config` ではなく `RegisteredFolderManager`。
 /// 追加/削除/並べ替えは即座に manager を更新し、OK 時に
@@ -57,7 +57,7 @@ pub struct BookmarkPanel {
     manager: Arc<RegisteredFolderManager>,
 }
 
-/// 登録フォルダパネルのコントロールを生成する。
+/// 登録フォルダーパネルのコントロールを生成する。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -182,7 +182,7 @@ impl SettingsPanel for BookmarkPanel {
     }
 }
 
-/// リストボックスの内容を登録フォルダで再構築する
+/// リストボックスの内容を登録フォルダーで再構築する
 fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
     unsafe {
         let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);

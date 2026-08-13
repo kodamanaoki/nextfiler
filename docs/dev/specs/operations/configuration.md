@@ -795,7 +795,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 外観 (idx=6)
   ├── テーマ (idx=7)
   └── フォント (idx=8)
-登録フォルダ (idx=9)
+登録フォルダー (idx=9)
 クラウド (idx=10)
   ├── 全般 (idx=11)
   ├── Google Drive (idx=12)
@@ -859,15 +859,13 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 外観 (6) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | テーマ (7) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
 | フォント (8) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダ (9) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| 登録フォルダー (9) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
 | クラウド (10) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 全般 (11) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
 | Google Drive (12) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
 | Box (13) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
 
-> カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。ツリーの「登録フォルダ」だけ
-> 長音符が無いのは実装のとおりで、他の UI 文字列（`dialog-registered-folders-title` など）は
-> 「登録フォルダー」。この表記ゆれ自体は #1595 で追う。
+> カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >
 > 「一般」「外観」「クラウド」はツリーの親ノードとして機能するのみで、専用コントロールを持たない。
 > `CATEGORIES` 上は `make_panel: None` で、パネル自体は他と同様に生成されるが

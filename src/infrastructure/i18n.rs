@@ -341,6 +341,240 @@ mod tests {
         }
     }
 
+    /// ロケール配下の全 ftl から `ID → 画面に出るリテラル文字列` を集める。
+    ///
+    /// 上のキー・変数の検証はメッセージの**中身**を見ないので、値だけを見る検査はここから引く。
+    /// 拾う範囲は resolver が画面へ出すものに合わせる（[`collect_inline_text`] に一覧がある）。
+    fn message_texts(locale: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (file_locale, path) in embedded_catalogs() {
+            if file_locale != locale {
+                continue;
+            }
+            let source = read_source(&path);
+            out.extend(texts_in_source(&path, &source));
+        }
+        out
+    }
+
+    /// ftl 1 本ぶんの `ID → 表示文字列`。
+    fn texts_in_source(path: &str, source: &str) -> BTreeMap<String, String> {
+        let resource = parse_source(path, source);
+        let mut out = BTreeMap::new();
+        for entry in &resource.body {
+            let (id, value, attributes) = match entry {
+                ast::Entry::Message(message) => (
+                    message.id.name.to_string(),
+                    message.value.as_ref(),
+                    &message.attributes,
+                ),
+                ast::Entry::Term(term) => (
+                    format!("-{}", term.id.name),
+                    Some(&term.value),
+                    &term.attributes,
+                ),
+                _ => continue,
+            };
+            if let Some(pattern) = value {
+                out.insert(id.clone(), text_in(pattern));
+            }
+            for attribute in attributes {
+                out.insert(
+                    format!("{id}.{}", attribute.id.name),
+                    text_in(&attribute.value),
+                );
+            }
+        }
+        out
+    }
+
+    fn text_in(pattern: &ast::Pattern<&str>) -> String {
+        let mut text = String::new();
+        collect_text(pattern, &mut text);
+        text
+    }
+
+    fn collect_text(pattern: &ast::Pattern<&str>, text: &mut String) {
+        for element in &pattern.elements {
+            match element {
+                ast::PatternElement::TextElement { value } => text.push_str(value),
+                ast::PatternElement::Placeable { expression } => {
+                    collect_expression_text(expression, text)
+                }
+            }
+        }
+    }
+
+    fn collect_expression_text(expression: &ast::Expression<&str>, text: &mut String) {
+        match expression {
+            ast::Expression::Inline(inline) => collect_inline_text(inline, text),
+            // select の各バリアントはどれも表示され得るので、改行で区切って 1 本に連結する
+            // （連結部が語の途中に見えて誤検出にならないように）。
+            ast::Expression::Select { variants, .. } => {
+                for variant in variants {
+                    text.push('\n');
+                    collect_text(&variant.value, text);
+                }
+            }
+        }
+    }
+
+    /// インライン式のうち **resolver が文字列として画面へ出すもの**だけを拾う。
+    ///
+    /// catch-all で書くと、拾わない選択が意図なのか取りこぼしなのか区別が付かなくなる
+    /// ——実際 PR#1599 のレビューで、文字列リテラル（`key = { "登録フォルダ" }` は
+    /// そのまま表示される有効な書き方）を黙って捨てているのを指摘された。全変種を明示して、
+    /// 拾わないものには理由を書く。
+    fn collect_inline_text(inline: &ast::InlineExpression<&str>, text: &mut String) {
+        match inline {
+            ast::InlineExpression::StringLiteral { value } => {
+                text.push_str(&unescape_string_literal(value))
+            }
+            // `{ { $n -> ... } }` のような入れ子。中の文言も表示される。
+            ast::InlineExpression::Placeable { expression } => {
+                collect_expression_text(expression, text)
+            }
+            // 参照先のメッセージ／term は同じカタログの別エントリとして個別に検査される
+            // （ここで展開すると同じ文言を二重に数えることになる）。
+            ast::InlineExpression::MessageReference { .. }
+            | ast::InlineExpression::TermReference { .. } => {}
+            // 変数の値は実行時に決まり、数値はロケール依存の書式で出る。関数の引数は
+            // 書式の指定であって表示される文言ではない。いずれもカタログ上の文言を持たない。
+            ast::InlineExpression::VariableReference { .. }
+            | ast::InlineExpression::NumberLiteral { .. }
+            | ast::InlineExpression::FunctionReference { .. } => {}
+        }
+    }
+
+    /// Fluent の文字列リテラルのエスケープを resolver と同じ形へ戻す。
+    ///
+    /// 構文上許されるのは `\\` / `\"` / `\uHHHH` / `\UHHHHHH` の 4 種類だけで、それ以外は
+    /// パースで落ちるためここへは来ない。戻さないと `登...` と書かれた誤表記を
+    /// 素通しする。
+    fn unescape_string_literal(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('u') => push_code_point(&mut chars, 4, &mut out),
+                Some('U') => push_code_point(&mut chars, 6, &mut out),
+                Some(escaped) => out.push(escaped),
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+
+    fn push_code_point(chars: &mut std::str::Chars<'_>, digits: usize, out: &mut String) {
+        let hex: String = chars.by_ref().take(digits).collect();
+        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+            Some(c) => out.push(c),
+            // サロゲート等の不正なコードポイントは resolver も U+FFFD にする。
+            None => out.push('\u{FFFD}'),
+        }
+    }
+
+    /// 日本語カタログで表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
+    ///
+    /// #1595 では「登録フォルダー」13 か所のうち `dialog-settings-category-bookmarks` と
+    /// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
+    /// ツリーのカテゴリ名とダイアログタイトルが食い違っていた。キーの整合を見るテストは値を
+    /// 読まないので、この種のずれは新しいキーを足すたびに黙って入る。
+    ///
+    /// ここに並べるのは**個別に決めた用語**であって、長音符の一般則ではない
+    /// （「フォルダ比較」「フォルダツリー」は長音符なしのまま。表記を決める #1598 で行を足す）。
+    const JA_TERMS: &[(&str, &str)] = &[("登録フォルダー", "登録フォルダ")];
+
+    /// [`collect_text`] が resolver の出す文言を取りこぼさないこと。
+    ///
+    /// **この収集が静かに漏らすと、下の用語検査も同じぶんだけ緩む**（漏れた書き方で誤表記を
+    /// 足しても違反 0 件で通る）。カタログ本体に検査専用のメッセージは置けないので、
+    /// ここだけ小さな ftl をその場で解析して形ごとに固定する。
+    #[test]
+    fn collect_text_covers_what_the_resolver_displays() {
+        const SOURCE: &str = r#"plain = 登録フォルダー
+literal = { "登録フォルダー" }
+escaped = { "\u767B録フォルダ\U0030FC" }
+quoted = { "\"登録フォルダー\"" }
+nested = { { "登録フォルダー" } }
+variable = { $n }
+selected = { $n ->
+    [one] 登録フォルダー
+   *[other] 登録フォルダーたち
+}
+-term = 登録フォルダー
+"#;
+        let texts = texts_in_source("<collect_text の検査用>", SOURCE);
+        let got = |key: &str| {
+            texts
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} を読めていない: {:?}", texts.keys()))
+                .as_str()
+        };
+
+        assert_eq!(got("plain"), "登録フォルダー");
+        assert_eq!(
+            got("literal"),
+            "登録フォルダー",
+            "文字列リテラルも表示される"
+        );
+        // `\uHHHH` と `\UHHHHHH` の両方。戻さないと誤表記を素通しする。
+        assert_eq!(got("escaped"), "登録フォルダー", "エスケープを戻していない");
+        assert_eq!(got("quoted"), "\"登録フォルダー\"", "`\\\"` を戻していない");
+        assert_eq!(
+            got("nested"),
+            "登録フォルダー",
+            "入れ子の placeable を辿れていない"
+        );
+        assert_eq!(got("-term"), "登録フォルダー");
+        // 変数の値は実行時に決まるので、カタログ側には文言が無い。
+        assert_eq!(got("variable"), "");
+        // バリアントはどれも表示され得るので全部拾い、改行で区切る。
+        assert_eq!(got("selected"), "\n登録フォルダー\n登録フォルダーたち");
+    }
+
+    /// ja カタログの表示文字列が [`JA_TERMS`] の表記で統一されていること。
+    #[test]
+    fn ja_catalog_uses_consistent_terminology() {
+        let texts = message_texts("ja");
+        assert!(
+            !texts.is_empty(),
+            "ja カタログから 1 件もメッセージを読めなかった"
+        );
+
+        let mut violations = Vec::new();
+        for (canonical, prefix) in JA_TERMS {
+            // 表を書き間違える（接頭辞になっていない・両者が同じ）と検査が素通りする。
+            assert!(
+                canonical.starts_with(prefix) && canonical != prefix,
+                "JA_TERMS の `{prefix}` は `{canonical}` の真の接頭辞でなければならない"
+            );
+            let mut occurrences = 0usize;
+            for (key, text) in &texts {
+                for (at, _) in text.match_indices(prefix) {
+                    occurrences += 1;
+                    if !text[at..].starts_with(canonical) {
+                        violations.push(format!("  {key} = {text}"));
+                    }
+                }
+            }
+            // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。
+            assert!(
+                occurrences > 0,
+                "`{prefix}` が ja カタログに 1 件も無い。用語を変えたなら JA_TERMS も追随させる"
+            );
+        }
+        assert!(
+            violations.is_empty(),
+            "ja カタログの用語がゆれている。JA_TERMS の表記へ揃える:\n{}",
+            violations.join("\n")
+        );
+    }
+
     #[test]
     fn catalogs_parse_without_syntax_errors() {
         let files = embedded_catalogs();
