@@ -72,6 +72,8 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       残りを should_handle_in_list_view（束縛テーブル由来）で横取りする。
     │       ここは修飾でレーンが分かれ、intercept_in_view（修飾なし / Shift）と
     │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 2 つを引く。
+    │       テーブル外の併記は特殊段が実際に処理する '/' ':' 'S' Esc だけ
+    │       （#1576 で Insert / F4 の「抑止のみ」併記を撤去）。
     │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
     │     使い、リスト / ツリーにフォーカスがあるときだけ横取りして直接転送する
     │     （Omnibar のフィルタ系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。

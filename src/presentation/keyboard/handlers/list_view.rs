@@ -256,20 +256,6 @@ mod tests {
                 Outcome::Forward(VK_ESCAPE.0),
                 "Esc = 検索終了・D&D 中止",
             ),
-            (
-                KEY_INSERT,
-                false,
-                false,
-                Outcome::Forward(KEY_INSERT),
-                "単独 Insert は抑止のみの予約（転送先で未束縛）",
-            ),
-            (
-                KEY_F4,
-                false,
-                false,
-                Outcome::Forward(KEY_F4),
-                "単独 F4 も抑止のみの予約",
-            ),
             // --- インクリメンタルサーチ（Ctrl+英字 / 検索中の英字）---
             (
                 KEY_F,
@@ -320,6 +306,20 @@ mod tests {
                 false,
                 Outcome::PassThrough,
                 "未割当 chord は飲み込まずリストの既定へフォールスルーする",
+            ),
+            (
+                KEY_INSERT,
+                false,
+                false,
+                Outcome::PassThrough,
+                "単独 Insert も #1576 でハードコード併記（抑止のみの予約）を外し、素通しへ戻った",
+            ),
+            (
+                KEY_F4,
+                false,
+                false,
+                Outcome::PassThrough,
+                "単独 F4 も同様（この 2 キーは Ctrl 併用だけがタブ操作）",
             ),
         ];
 

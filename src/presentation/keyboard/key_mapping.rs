@@ -103,9 +103,15 @@ pub fn intercept_pass_through_key(
 ///
 /// 横取り対象（コントロール既定を抑止して dispatch へ送る）を、chord→Command ID の束縛テーブル
 /// （[`binding::intercept_in_view`]）から導出する（#878）。かつての約 30 キーのハードコード OR 列を
-/// 置き換える。テーブルに載らない特殊段のキー（Omnibar 起動 `/`/`:`/`S`・`Esc`）と、抑止のみの
-/// 予約キー（`Insert`/`F4` の単独押下）だけを明示的に併記する。Ctrl+英字 / 検索中英字は
-/// インクリメンタルサーチのため常に横取りする。
+/// 置き換える。**併記するのは、dispatch の特殊段が実際に処理するキーだけ**（Omnibar 起動
+/// `/`/`:`/`S`・`Esc`）。Ctrl+英字 / 検索中英字はインクリメンタルサーチのため常に横取りする。
+///
+/// `Insert` / `F4` の単独押下も #878 の置き換えで「抑止のみの予約」として併記が残っていたが、
+/// **転送先に処理が無く、未割当のあいだ横取りしても何も起きないだけ**だったので #1576 で外した
+/// （`End` が #1525 で素通しへ戻ったのと同じ形）。これで本関数の横取りは束縛テーブルから
+/// 導出され、既定表を増減すれば自動で追随する——`binding` の `free_keys` テスト
+/// （`free_keys_are_not_intercepted_in_views`）が「空きキー表に載る chord は横取りしない」を
+/// 等式で固定しているので、同種の併記を足し戻すとそこで落ちる。
 ///
 /// `Ctrl` 束縛は [`binding::intercept_ctrl_in_view`] という別レーンで、**`Ctrl` 押下時にだけ**
 /// 引く（#1574）。押下している修飾で引くレーンを分けるのが要点で、`Ctrl` 束縛を
@@ -140,8 +146,9 @@ pub fn should_handle_in_list_view(
     }
 
     // テーブル外の特殊段キー。Omnibar 起動（'/'/':'/'S'）と Esc は dispatch の特殊段で処理する。
-    // Insert/F4 の単独押下は抑止のみの予約（Ctrl 併用は GlobalKeyHandler がタブ操作として横取り）。
-    if matches!(vkey, KEY_SLASH | KEY_COLON | KEY_S | KEY_INSERT | KEY_F4) || vkey == VK_ESCAPE.0 {
+    // ここへ「転送先に処理が無いキー」を足すと、未割当のあいだコントロール既定も出ない無反応キーに
+    // なる（#1576 で外した Insert/F4 がその形だった）。
+    if matches!(vkey, KEY_SLASH | KEY_COLON | KEY_S) || vkey == VK_ESCAPE.0 {
         return true;
     }
 
@@ -223,16 +230,16 @@ mod tests {
     /// ページ移動を失う——下段の assert がその変異を捕まえる。
     #[test]
     fn test_should_handle_in_list_view_ctrl_only_bindings() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_INSERT, VK_NEXT, VK_PRIOR};
-        for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0] {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
+        for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0, VK_F4.0] {
             assert!(
                 should_handle_in_list_view(vkey, true, false, false),
                 "Ctrl+{vkey:#x} は横取りされるべき"
             );
         }
-        // 単押しは従来どおりコントロール既定へ素通しする（`Insert` は束縛テーブル外の
-        // ハードコード予約で横取りされ続けるので、ここでは対象外。#1576）。
-        for vkey in [VK_PRIOR.0, VK_NEXT.0] {
+        // 単押しは従来どおりコントロール既定へ素通しする。`Insert` / `F4` は #1576 で
+        // ハードコード併記を外したので、Ctrl 専用束縛を持つ 4 キーが揃ってこの形になった。
+        for vkey in [VK_PRIOR.0, VK_NEXT.0, VK_INSERT.0, VK_F4.0] {
             assert!(
                 !should_handle_in_list_view(vkey, false, false, false),
                 "単押しの {vkey:#x} は素通しすべき"
@@ -270,6 +277,28 @@ mod tests {
         assert!(!should_handle_in_list_view(VK_END.0, false, false, false));
         assert!(!should_handle_in_tree_view(VK_END.0, false, false, false));
         assert!(should_handle_in_list_view(VK_HOME.0, false, false, false));
+    }
+
+    /// 単独 `Insert` / `F4` は素通し（#1576）。
+    ///
+    /// #878 で束縛テーブル導出へ移した際、この 2 キーだけ「抑止のみの予約」としてハードコードの
+    /// 併記が残っていた。転送先（dispatch）に処理が無いので、横取りは**コントロール既定も出ない
+    /// 無反応**を作るだけだった。`Shift` 併用も同じ扱いだったので、ここで両段を見る
+    /// （判定は vkey 単位なので `Shift` の有無で答えは変わらないが、注記の対象が
+    /// 「単独押下（`Shift` 併用も含む）」だったことを固定する意味で残す）。
+    #[test]
+    fn test_should_handle_in_list_view_insert_and_f4_pass_through() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT};
+        for vkey in [VK_INSERT.0, VK_F4.0] {
+            assert!(
+                !should_handle_in_list_view(vkey, false, false, false),
+                "単独の {vkey:#x} はリストの既定へ素通しすべき"
+            );
+            assert!(
+                !should_handle_in_tree_view(vkey, false, false, false),
+                "単独の {vkey:#x} はツリーの既定へ素通しすべき"
+            );
+        }
     }
 
     #[test]
