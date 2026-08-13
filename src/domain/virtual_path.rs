@@ -35,15 +35,16 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 ///
 /// # ごみ箱の解析名はこの 1 形だけ（#1604 の実測, 2026-08-13）
 ///
-/// 配下の形（`::{645FF040-…}\<名前>`）は**存在しない**。解決もされないし、生成もされない。
+/// 配下の形（`::{645FF040-…}\<名前>`）は**カレントになりえない**。
 ///
-/// - `SHCreateItemFromParsingName`（アプリが列挙・存在確認に使う API）がこの形を解決しない
-///   （`E_FAIL`。ごみ箱に実在する `$R…` 名を渡しても同じ）。`Shell.Application.NameSpace`
-///   でも `null`。
-/// - ごみ箱を列挙して得る子の解析名は `C:\$Recycle.Bin\{SID}\$R…`＝**絶対パス**
-///   （`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）なので、
+/// - **シェルが解決しない。** `SHCreateItemFromParsingName`（アプリが列挙・存在確認に使う API）
+///   がこの形に `E_FAIL` を返す（ごみ箱に実在する `$R…` 名を渡しても同じ）。
+///   `Shell.Application.NameSpace` でも `null`。**この 1 点で十分**——どこかが文字列として
+///   組み立てたとしても、列挙が `PathNotFound` で落ちるのでカレントにはならない。
+/// - **一覧から降りる経路でも組み立てられない。** ごみ箱を列挙して得る子の解析名は
+///   `C:\$Recycle.Bin\{SID}\$R…`＝**絶対パス**（`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）なので、
 ///   [`child_for_listing_item`](VirtualPath::child_for_listing_item) が作るのは
-///   [`Physical`](VirtualPath::Physical)。`join` 経路も `item_location.rs` が
+///   [`Physical`](VirtualPath::Physical)。`item_location.rs` の `join` 経路は
 ///   `is_shell()` で早期 return するため通らない。
 ///
 /// この前提は `shell_filesystem.rs` の `the_shell_does_not_resolve_a_path_below_the_bin` が
