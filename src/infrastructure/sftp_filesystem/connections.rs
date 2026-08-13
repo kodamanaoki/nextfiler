@@ -183,6 +183,11 @@ impl SftpConnections {
         self.repository.upsert_profile(&profile)?;
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
+        } else {
+            // 「保存しない」は**状態の宣言**であって「何もしない」ではない。以前保存した
+            // `.dat` を残すと、接続を編集してチェックを外しても古いパスワード／鍵で再起動後も
+            // 自動再接続できてしまう（#1329 のレビュー指摘）。
+            self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, credential);
         self.cache
@@ -264,9 +269,12 @@ impl ConnectionRegistry for SftpConnections {
         }
     }
 
+    /// **プロファイルは最後に消す。** 先に消すと、資格情報やホスト鍵の削除が失敗したときに
+    /// 一覧から行だけが消えて再試行できなくなり、消したかった秘密情報が孤児として残る。
+    /// 順序を逆にしておけば、途中で失敗しても行は残るので同じ操作をやり直せる（削除は冪等）。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルや TOFU 記録を残さない）。
+        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
         let mut first_error = None;
         let mut record = |result: Result<(), AppError>| {
             if let Err(e) = result
@@ -275,11 +283,14 @@ impl ConnectionRegistry for SftpConnections {
                 first_error = Some(e);
             }
         };
-        record(self.repository.delete_profile(profile));
         record(self.repository.delete_credential(profile));
         if let Some(port) = profile.port {
+            // known_hosts のキーも `host:port` だが、SFTP の identity は (sftp, host, port) で
+            // ストアを使うのも SFTP だけなので、同じキーを共有する別プロファイルは存在しない
+            // （FTP / WebDAV は 2 スキームで 1 ストアを共有するため巻き添えの判定が要る）。
             record(self.known_hosts.remove(&profile.host, port));
         }
+        record(self.repository.delete_profile(profile));
         match first_error {
             Some(e) => Err(e),
             None => Ok(()),

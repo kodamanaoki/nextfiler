@@ -3,7 +3,9 @@ use crate::domain::auth::ServiceType;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
-use crate::presentation::dialogs::connect_flow::{ConnectFlow, ConnectOutcome, ConnectionHolders};
+use crate::presentation::dialogs::connect_flow::{
+    self, ConnectFlow, ConnectOutcome, ConnectionHolders,
+};
 use crate::presentation::dialogs::connections_dialog::ConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
@@ -321,7 +323,8 @@ impl NetworkHandler {
         Self::navigate_after_connect(window, state, outcome);
     }
 
-    /// 接続管理ダイアログ（#1329）を開き、そこから新規接続した場合はその接続先へ移動する。
+    /// 接続管理ダイアログ（#1329）を開き、削除された接続を開いているペインを退避させたうえで、
+    /// 新規接続した場合はその接続先へ移動する。
     fn handle_connections_manage(window: HWND, state: &mut WindowState) {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let holders = ConnectionHolders {
@@ -330,8 +333,46 @@ impl NetworkHandler {
             webdav: state.services.webdav_connections.clone(),
             s3: state.services.s3_connections.clone(),
         };
-        let outcome = ConnectionsDialog::show(window, h_font, holders);
-        Self::navigate_after_connect(window, state, outcome);
+        let result = ConnectionsDialog::show(window, h_font, holders);
+        Self::leave_invalidated_panes(window, state, &result.invalidated);
+        Self::navigate_after_connect(window, state, result.outcome);
+    }
+
+    /// 削除された接続を開いているペインをホームへ退避させる（#1329）。
+    ///
+    /// 削除は保存済みの設定・資格情報・TOFU 記録を消すが、**ペインが既に掴んでいる
+    /// `Arc<dyn FileSystem>` までは無効化できない**。SFTP / FTPS は信頼記録が消えたぶん
+    /// 次の再接続で弾かれるが、平文 FTP・WebDAV・S3 はメモリ上の資格情報でそのまま操作を
+    /// 続けられてしまう。「消した接続の上に居座らせない」ためにその場から離す。
+    ///
+    /// 対象は各ペインの**アクティブなタブ**。背面タブは切り替えた時点で改めて解決されるため
+    /// ここでは動かさない（動かすと利用者が開いた覚えのないタブが勝手に移動する）。
+    fn leave_invalidated_panes(
+        window: HWND,
+        state: &mut WindowState,
+        invalidated: &[crate::domain::connection_profile::ConnectionProfile],
+    ) {
+        if invalidated.is_empty() {
+            return;
+        }
+        let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
+            .filter(|&index| {
+                let current = state.ui.pane_manager.panes[index]
+                    .active_tab()
+                    .navigator
+                    .get_current_path();
+                connect_flow::endpoint_profile_of(current)
+                    .is_some_and(|open| invalidated.iter().any(|gone| gone.same_endpoint(&open)))
+            })
+            .collect();
+
+        for index in targets {
+            let home = crate::domain::virtual_path::VirtualPath::from_string(
+                crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH,
+            );
+            log::info!("connection removed while pane {index} was open on it; going home");
+            NavigationController::navigate_to_path(state, window, index, home, None);
+        }
     }
 
     fn handle_smb_connections(window: HWND, state: &mut WindowState) {

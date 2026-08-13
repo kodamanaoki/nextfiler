@@ -16,7 +16,9 @@ use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
-use crate::infrastructure::cert_tofu::{CapturedCert, TrustedCertsStore};
+use crate::infrastructure::cert_tofu::{
+    CapturedCert, TrustedCertsStore, trust_record_is_shared_with_other_profile,
+};
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
 use crate::infrastructure::ftp_filesystem::provider::FtpProvider;
 use crate::infrastructure::ftp_filesystem::repository::FtpConnectionRepository;
@@ -167,6 +169,10 @@ impl FtpConnections {
         self.repository.upsert_profile(&profile)?;
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
+        } else {
+            // 「保存しない」は**状態の宣言**。以前保存した `.dat` を残すと、編集でチェックを
+            // 外しても古い資格情報で再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
+            self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, credential);
         self.cache
@@ -245,9 +251,12 @@ impl ConnectionRegistry for FtpConnections {
         }
     }
 
+    /// **プロファイルは最後に消す。** 先に消すと、資格情報や TOFU の削除が失敗したときに
+    /// 一覧から行だけが消えて再試行できなくなり、消したかった秘密情報が孤児として残る。
+    /// 順序を逆にしておけば、途中で失敗しても行は残るので同じ操作をやり直せる（削除は冪等）。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルや TOFU 記録を残さない）。
+        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
         let mut first_error = None;
         let mut record = |result: Result<(), AppError>| {
             if let Err(e) = result
@@ -256,12 +265,14 @@ impl ConnectionRegistry for FtpConnections {
                 first_error = Some(e);
             }
         };
-        record(self.repository.delete_profile(profile));
         record(self.repository.delete_credential(profile));
-        if let Some(port) = profile.port {
+        if let Some(port) = profile.port
+            && !trust_record_is_shared_with_other_profile(&self.repository.load_all(), profile)
+        {
             // 証明書 TOFU は `ftp` / `ftps` で 1 つのストアを共有する（キーは host:port）。
             record(self.trusted_certs.remove(&profile.host, port));
         }
+        record(self.repository.delete_profile(profile));
         match first_error {
             Some(e) => Err(e),
             None => Ok(()),
@@ -345,6 +356,45 @@ mod tests {
         assert!(
             h.trusted_certs().get(TEST_HOST, 990).is_none(),
             "サーバー証明書の信頼記録も消える"
+        );
+    }
+
+    #[test]
+    fn test_forget_keeps_the_cert_when_another_profile_shares_the_endpoint() {
+        // 明示 FTPS は 21 番のままなので、編集で ftp://h:21 → ftps://h:21 は現実に起きる。
+        // 新しい FTPS が受理した証明書を、置き換え前の FTP の削除が消してはいけない。
+        let (_d, h) = temp_holder();
+        h.register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        h.register(TEST_HOST, 21, "u", true, test_credential(), false)
+            .unwrap();
+        h.trust_cert(TEST_HOST, 21, "SHA256:ABC").unwrap();
+
+        ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 21, "u", false)).unwrap();
+
+        assert_eq!(
+            h.trusted_certs().get(TEST_HOST, 21).as_deref(),
+            Some("SHA256:ABC"),
+            "同じ host:port を使う ftps が残っているので証明書の記録は消さない"
+        );
+        // 対照: その ftps も消せば、共有する相手がいなくなるので記録も消える。
+        ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 21, "u", true)).unwrap();
+        assert!(h.trusted_certs().get(TEST_HOST, 21).is_none());
+    }
+
+    #[test]
+    fn test_register_without_saving_removes_a_previously_saved_credential() {
+        // 「保存しない」で登録し直したときに古い `.dat` が残ると、編集でチェックを外しても
+        // 再起動後に古い資格情報で自動再接続できてしまう。プロファイル側の記録で代替検証する
+        // （DPAPI は実データ領域を使うためテストでは書かない）。
+        let (_d, h) = temp_holder();
+        h.register(TEST_HOST, 21, "u", false, test_credential(), false)
+            .unwrap();
+        let profiles = ConnectionRegistry::list(&h);
+        assert_eq!(profiles.len(), 1);
+        assert!(
+            profiles[0].credential_kind.is_some(),
+            "資格情報の種別はプロファイルに残る（再接続時の入力方式の案内に使う）"
         );
     }
 

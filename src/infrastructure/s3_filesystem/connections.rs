@@ -219,6 +219,10 @@ impl S3Connections {
         self.repository.upsert_profile(&profile)?;
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
+        } else {
+            // 「保存しない」は**状態の宣言**。以前保存した `.dat` を残すと、編集でチェックを
+            // 外しても古いシークレットキーで再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
+            self.repository.delete_credential(&profile)?;
         }
         let fs = self.build_fs(&profile, Some(&credential))?;
         self.cache
@@ -329,12 +333,15 @@ impl ConnectionRegistry for S3Connections {
 
     /// S3 は証明書 TOFU を持たない（公的 CA の検証に委ねる）ため、消すのはプロファイルと
     /// 資格情報の 2 点。
+    ///
+    /// **プロファイルは最後に消す。** 先に消すと、資格情報の削除が失敗したときに一覧から行だけが
+    /// 消えて再試行できなくなり、消したかったシークレットキーが孤児として残る。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルを残さない）。
-        let profile_result = self.repository.delete_profile(profile);
+        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
         let credential_result = self.repository.delete_credential(profile);
-        profile_result.and(credential_result)
+        let profile_result = self.repository.delete_profile(profile);
+        credential_result.and(profile_result)
     }
 }
 

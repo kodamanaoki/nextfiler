@@ -43,6 +43,7 @@ use windows::core::w;
 use crate::application::connection_manager_service::{
     ConnectionManagerService, ConnectionRow, endpoint_label, protocol_label,
 };
+use crate::domain::connection_profile::ConnectionProfile;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::connect_flow::{
     ConnectFlow, ConnectOutcome, ConnectionHolders, ConnectionKind,
@@ -124,23 +125,43 @@ fn row_columns(row: &ConnectionRow) -> [String; 3] {
 
 /// 一覧の再構築後に選び直す行を決める。
 ///
-/// - 選択が無かった → 選ばない（`None`）
-/// - 行が空になった → 選べない（`None`）
-/// - 削除で末尾より後ろになった → 最後の行へ寄せる
-fn restored_selection(previous: Option<usize>, row_count: usize) -> Option<usize> {
-    let previous = previous?;
-    if row_count == 0 {
+/// **行番号より接続の identity を優先する。** [`ConnectionManagerService::rows`] は
+/// プロトコル・ホスト・ポート・ユーザー名で並べ直すので、編集でそれらを変えると対象行の位置が
+/// 動く。旧 index をそのまま選ぶと**別の接続がハイライトされ、続けて切断・削除すると意図しない
+/// 接続を操作する**。
+///
+/// `preferred_key` が一覧に見つからない場合（削除した／編集で消えた）だけ行番号へ落ち、
+/// 詰まってきた次の行（末尾なら最後の行）を選ぶ。
+fn restored_selection(
+    previous_index: Option<usize>,
+    preferred_key: Option<&str>,
+    rows: &[ConnectionRow],
+) -> Option<usize> {
+    if let Some(key) = preferred_key
+        && let Some(index) = rows
+            .iter()
+            .position(|row| row.profile.credential_key() == key)
+    {
+        return Some(index);
+    }
+    let previous_index = previous_index?;
+    if rows.is_empty() {
         return None;
     }
-    Some(previous.min(row_count - 1))
+    Some(previous_index.min(rows.len() - 1))
 }
 
 struct DialogState {
     holders: ConnectionHolders,
     /// 一覧に表示している行。ListView の行番号はこの並びを指す。
     rows: Vec<ConnectionRow>,
+    /// 次の再描画で選び直したい接続（`credential_key`）。編集で並び順が変わっても同じ接続を
+    /// 選び続けるために、操作した側が「どれを選び直すか」を identity で置いていく。
+    pending_selection: Option<String>,
     /// 新規接続が成功したときの接続先。`Some` になったらダイアログを閉じて呼び出し側が開く。
     outcome: Option<ConnectOutcome>,
+    /// 削除して**もう使えなくなった**エンドポイント（[`ConnectionsDialogResult::invalidated`]）。
+    invalidated: Vec<ConnectionProfile>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -306,7 +327,8 @@ impl DialogState {
     /// 選び直さないと次の操作ができない（実機で確認）。削除で行が減った場合は、詰まって
     /// きた次の行（末尾なら最後の行）を選ぶ。
     fn refresh_list(&mut self, window: HWND) {
-        let previous = Self::selected_row(window);
+        let previous_index = Self::selected_row(window);
+        let preferred_key = self.pending_selection.take();
         self.rows = self.with_service(|service| service.rows());
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -340,7 +362,8 @@ impl DialogState {
                 }
             }
         }
-        if let Some(row) = restored_selection(previous, self.rows.len()) {
+        if let Some(row) = restored_selection(previous_index, preferred_key.as_deref(), &self.rows)
+        {
             Self::select_item(window, row);
         }
         Self::update_button_states(window);
@@ -489,8 +512,18 @@ impl DialogState {
         let Some(outcome) =
             ConnectFlow::connect(window, self.h_font, &self.holders, kind, Some(&row.profile))
         else {
+            // 取り消したら選択はそのまま（identity は変わっていない）。
+            self.pending_selection = Some(row.profile.credential_key());
             return;
         };
+
+        // 接続先を変えた場合、再描画後の行番号は別の接続を指す。選び直す先を identity で控える。
+        self.pending_selection = Some(outcome.profile.credential_key());
+
+        // 置き換えで消える側は、開いているペインから見ると「削除された接続」と同じ。
+        if !row.profile.same_endpoint(&outcome.profile) {
+            self.invalidated.push(row.profile.clone());
+        }
 
         if let Err(e) = self.with_service(|service| service.forget_replaced(&row, &outcome.profile))
         {
@@ -512,6 +545,9 @@ impl DialogState {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
+        // 切断は identity を変えないが、行番号ではなく identity で選び直しておけば
+        // 別セッションが一覧を書き換えていても同じ接続に留まる。
+        self.pending_selection = Some(row.profile.credential_key());
         self.with_service(|service| service.disconnect(&row));
     }
 
@@ -541,12 +577,13 @@ impl DialogState {
             return;
         }
 
-        if let Err(e) = self.with_service(|service| service.forget(&row)) {
-            DialogHelper::show_error_message(
+        match self.with_service(|service| service.forget(&row)) {
+            Ok(()) => self.invalidated.push(row.profile.clone()),
+            Err(e) => DialogHelper::show_error_message(
                 window,
                 &crate::fl!("connections-dialog-title"),
                 &crate::fl!("connections-error-forget-failed", message = e.to_string()),
-            );
+            ),
         }
     }
 }
@@ -691,21 +728,38 @@ impl DialogHandler for DialogState {
     }
 }
 
+/// 接続の管理ダイアログの結果。
+#[derive(Default)]
+pub struct ConnectionsDialogResult {
+    /// 新規接続が成立した場合の接続先（呼び出し側がそこへ移動する）。
+    pub outcome: Option<ConnectOutcome>,
+    /// 削除して**もう使えなくなった**エンドポイント（編集で置き換えられた旧接続を含む）。
+    ///
+    /// 削除は保存済みの設定・資格情報・TOFU 記録を消すが、**ペインが既に掴んでいる
+    /// `Arc<dyn FileSystem>` までは無効化できない**。特に WebDAV / S3 は HTTP クライアントが
+    /// 資格情報を保持したままなので、消したはずの接続をそのまま操作し続けられてしまう。
+    /// 呼び出し側はこの一覧を見て、該当するペインをその場から離脱させる。
+    pub invalidated: Vec<ConnectionProfile>,
+}
+
 pub struct ConnectionsDialog;
 
 impl ConnectionsDialog {
     /// 接続の管理ダイアログをモーダルで表示する。
-    ///
-    /// 新規接続が成立した場合はその接続先を返す（呼び出し側がそこへ移動する）。編集・切断・
-    /// 削除だけを行って閉じた場合は `None`。
-    pub fn show(parent: HWND, h_font: HFONT, holders: ConnectionHolders) -> Option<ConnectOutcome> {
+    pub fn show(
+        parent: HWND,
+        h_font: HFONT,
+        holders: ConnectionHolders,
+    ) -> ConnectionsDialogResult {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
         let state = Rc::new(RefCell::new(DialogState {
             holders,
             rows: Vec::new(),
+            pending_selection: None,
             outcome: None,
+            invalidated: Vec::new(),
             h_font,
             owned_font: None,
             dpi,
@@ -733,14 +787,18 @@ impl ConnectionsDialog {
                 DialogHelper::run_modal_loop(parent, hwnd);
                 // `Rc::into_raw` で渡した所有権をここで回収する（wndproc は借用しかしていない）。
                 let state = unsafe { Rc::from_raw(state_ptr) };
-                state.borrow_mut().outcome.take()
+                let mut state = state.borrow_mut();
+                ConnectionsDialogResult {
+                    outcome: state.outcome.take(),
+                    invalidated: std::mem::take(&mut state.invalidated),
+                }
             }
             Err(e) => {
                 log::error!("ConnectionsDialog: failed to create window: {}", e);
                 unsafe {
                     let _ = Rc::from_raw(state_ptr);
                 }
-                None
+                ConnectionsDialogResult::default()
             }
         }
     }
@@ -859,20 +917,63 @@ mod tests {
         );
     }
 
+    /// `rows()` と同じ並び（プロトコル → ホスト）で 3 行を作る。
+    fn sample_rows() -> Vec<ConnectionRow> {
+        let registry = StubRegistry {
+            profiles: vec![
+                profile("sftp", "a.example", 22, "u"),
+                profile("sftp", "b.example", 22, "u"),
+                profile("sftp", "c.example", 22, "u"),
+            ],
+            mounted: false,
+        };
+        ConnectionManagerService::new(vec![&registry]).rows()
+    }
+
     #[test]
     fn test_restored_selection_keeps_the_row_across_a_refresh() {
         // 操作のたびに選択が消えると、編集／切断／削除がそのつど無効になる（実機で踏んだ）。
-        assert_eq!(restored_selection(Some(3), 8), Some(3));
-        assert_eq!(restored_selection(Some(0), 1), Some(0));
+        let rows = sample_rows();
+        assert_eq!(restored_selection(Some(1), None, &rows), Some(1));
+        assert_eq!(restored_selection(Some(0), None, &rows), Some(0));
     }
 
     #[test]
     fn test_restored_selection_clamps_after_a_delete() {
         // 末尾を削除したら、消えた行番号ではなく最後の行を選ぶ。
-        assert_eq!(restored_selection(Some(7), 7), Some(6));
+        let rows = sample_rows();
+        assert_eq!(restored_selection(Some(3), None, &rows), Some(2));
         // 選択が無ければ選び直さない。空になったら選べない。
-        assert_eq!(restored_selection(None, 8), None);
-        assert_eq!(restored_selection(Some(0), 0), None);
+        assert_eq!(restored_selection(None, None, &rows), None);
+        assert_eq!(restored_selection(Some(0), None, &[]), None);
+    }
+
+    #[test]
+    fn test_restored_selection_follows_the_identity_when_the_row_moved() {
+        // 編集でホストを変えると並び順が動く。行番号のままだと**別の接続**を選んでしまい、
+        // 続けて切断・削除すると意図しない接続を操作する。
+        let rows = sample_rows();
+        let moved = rows[2].profile.credential_key(); // c.example（元は行 0 を編集したつもり）
+        assert_eq!(
+            restored_selection(Some(0), Some(&moved), &rows),
+            Some(2),
+            "identity が行番号より優先されること"
+        );
+    }
+
+    #[test]
+    fn test_restored_selection_falls_back_when_the_identity_is_gone() {
+        // 指定した接続が一覧から消えている（削除された・別セッションが消した）場合は行番号へ落ちる。
+        let rows = sample_rows();
+        assert_eq!(
+            restored_selection(Some(1), Some("sftp_gone_example_p22"), &rows),
+            Some(1)
+        );
+        assert_eq!(
+            restored_selection(Some(9), Some("sftp_gone_example_p22"), &rows),
+            Some(2),
+            "行番号へ落ちたうえで末尾へ寄せる"
+        );
     }
 
     #[test]

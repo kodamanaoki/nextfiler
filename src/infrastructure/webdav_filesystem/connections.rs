@@ -18,7 +18,9 @@ use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, TrustedCertsStore};
+use crate::infrastructure::cert_tofu::{
+    CapturedCert, CertMode, TrustedCertsStore, trust_record_is_shared_with_other_profile,
+};
 use crate::infrastructure::webdav_filesystem::client::{
     WEBDAV_DEFAULT_PORT_HTTP, WEBDAV_DEFAULT_PORT_HTTPS, WebDavClient,
 };
@@ -219,8 +221,12 @@ impl WebDavConnections {
         let mut profile = endpoint_profile(host, port, user, secure);
         profile.credential_kind = credential.as_ref().map(|c| c.kind());
         self.repository.upsert_profile(&profile)?;
-        if save_credentials && let Some(cred) = credential.as_ref() {
-            self.repository.save_credential(&profile, cred)?;
+        match (save_credentials, credential.as_ref()) {
+            (true, Some(cred)) => self.repository.save_credential(&profile, cred)?,
+            // 「保存しない」も「匿名に変えた」も**状態の宣言**。以前保存した `.dat` を残すと、
+            // 編集でチェックを外しても古い資格情報で再起動後も自動再接続できてしまう
+            // （#1329 のレビュー指摘）。
+            _ => self.repository.delete_credential(&profile)?,
         }
         let fs = self.build_fs(&profile, credential.as_ref())?;
         self.cache
@@ -309,9 +315,12 @@ impl ConnectionRegistry for WebDavConnections {
             .remove(&profile.credential_key());
     }
 
+    /// **プロファイルは最後に消す。** 先に消すと、資格情報や TOFU の削除が失敗したときに
+    /// 一覧から行だけが消えて再試行できなくなり、消したかった秘密情報が孤児として残る。
+    /// 順序を逆にしておけば、途中で失敗しても行は残るので同じ操作をやり直せる（削除は冪等）。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（孤児の DPAPI ファイルや TOFU 記録を残さない）。
+        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
         let mut first_error = None;
         let mut record = |result: Result<(), AppError>| {
             if let Err(e) = result
@@ -320,12 +329,14 @@ impl ConnectionRegistry for WebDavConnections {
                 first_error = Some(e);
             }
         };
-        record(self.repository.delete_profile(profile));
         record(self.repository.delete_credential(profile));
-        if let Some(port) = profile.port {
+        if let Some(port) = profile.port
+            && !trust_record_is_shared_with_other_profile(&self.repository.load_all(), profile)
+        {
             // 証明書 TOFU は `webdav` / `davs` で 1 つのストアを共有する（キーは host:port）。
             record(self.trusted_certs.remove(&profile.host, port));
         }
+        record(self.repository.delete_profile(profile));
         match first_error {
             Some(e) => Err(e),
             None => Ok(()),

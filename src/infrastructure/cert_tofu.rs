@@ -27,6 +27,7 @@
 
 pub mod platform_trust;
 
+use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::error::AppError;
 use crate::infrastructure::cert_tofu::platform_trust::ChainVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -84,6 +85,25 @@ pub struct TrustedCertsStore {
     file_path: PathBuf,
     /// `host:port` → `SHA256:...` の対応。ロード済みキャッシュ兼、保存元。
     entries: Mutex<BTreeMap<String, String>>,
+}
+
+/// 削除しようとしている接続と**同じ (host, port)** を使う別のプロファイルが残るか（#1329）。
+///
+/// 信頼記録のキーは `host:port` だけで scheme を含まない。したがって 1 つのストアを共有する
+/// `ftp` / `ftps`（WebDAV なら `webdav` / `davs`）では、片方を消すともう片方の記録まで消える。
+///
+/// 現実に踏むのは**編集でスキームを切り替えた**ときで、`ftp://h:21` → `ftps://h:21` は
+/// 明示 FTPS（AUTH TLS）が 21 番のままなので普通に起こる。新しい FTPS 接続が証明書を受理・
+/// 保存した直後に、置き換え前の FTP プロファイルの削除が同じキーの記録を消してしまい、次の
+/// 再接続で「未登録の証明書」として TOFU を問い直すことになる。残る側が同じキーを使うなら
+/// 記録には手を出さない。
+pub fn trust_record_is_shared_with_other_profile(
+    profiles: &[ConnectionProfile],
+    target: &ConnectionProfile,
+) -> bool {
+    profiles
+        .iter()
+        .any(|p| p.host == target.host && p.port == target.port && !p.same_endpoint(target))
 }
 
 /// `host` と `port` から信頼ストアのキー（`host:port`）を作る。
@@ -156,6 +176,10 @@ impl TrustedCertsStore {
     }
 
     /// サーバーの記録を削除して永続化する（接続プロファイル削除時に呼ぶ）。存在しなければ何もしない。
+    ///
+    /// 削除して**よいか**は [`trust_record_is_shared_with_other_profile`] で先に確かめること。
+    /// 記録のキーは `host:port` だけで scheme を含まないため、同じホスト・ポートを使う別
+    /// スキームの接続が残っていると巻き添えで消える。
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
         let removed = {
             let mut guard = self.entries.lock().unwrap();
@@ -383,6 +407,46 @@ mod tests {
             CertStatus::Mismatch {
                 stored: "SHA256:ABC".to_string()
             }
+        );
+    }
+
+    fn tofu_profile(scheme: &str, host: &str, port: Option<u16>) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            path: None,
+            username: None,
+            domain: None,
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    #[test]
+    fn test_trust_record_sharing_is_decided_by_host_and_port_only() {
+        // #1329: 信頼記録のキーは scheme を含まない。編集で ftp://h:21 → ftps://h:21 と
+        // 切り替えたとき、置き換え前の削除が新しい方の記録を巻き込まないための判定。
+        let plain = tofu_profile("ftp", "h", Some(21));
+        let secure = tofu_profile("ftps", "h", Some(21));
+        let other_port = tofu_profile("ftps", "h", Some(990));
+        let other_host = tofu_profile("ftps", "other", Some(21));
+
+        assert!(
+            trust_record_is_shared_with_other_profile(&[plain.clone(), secure], &plain),
+            "同じ host:port の別スキームが残るなら共有している"
+        );
+        assert!(
+            !trust_record_is_shared_with_other_profile(std::slice::from_ref(&plain), &plain),
+            "自分しかいなければ共有していない"
+        );
+        assert!(
+            !trust_record_is_shared_with_other_profile(&[plain.clone(), other_port], &plain),
+            "ポートが違えば別のキー"
+        );
+        assert!(
+            !trust_record_is_shared_with_other_profile(&[plain.clone(), other_host], &plain),
+            "ホストが違えば別のキー"
         );
     }
 

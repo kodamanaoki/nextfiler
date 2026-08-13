@@ -71,6 +71,49 @@ pub struct ConnectOutcome {
     pub profile: ConnectionProfile,
 }
 
+/// 表示中のパスが指す接続のエンドポイントプロファイルを返す。接続型 FS 以外は `None`。
+///
+/// 「このペインは削除された接続の上にいるか」を判定するために使う（#1329）。identity の
+/// 組み立ては各ホルダーの `endpoint_profile` に委ね、ここでは**規則を書き写さない**
+/// （書き写すと S3 のようにアクセスキー ID まで含む identity でずれる）。
+pub fn endpoint_profile_of(vpath: &VirtualPath) -> Option<ConnectionProfile> {
+    match vpath {
+        VirtualPath::Sftp {
+            host, port, user, ..
+        } => Some(crate::infrastructure::sftp_filesystem::endpoint_profile(
+            host, *port, user,
+        )),
+        VirtualPath::Ftp {
+            host,
+            port,
+            user,
+            secure,
+            ..
+        } => Some(crate::infrastructure::ftp_filesystem::endpoint_profile(
+            host, *port, user, *secure,
+        )),
+        VirtualPath::WebDav {
+            host,
+            port,
+            user,
+            secure,
+            ..
+        } => Some(crate::infrastructure::webdav_filesystem::endpoint_profile(
+            host, *port, user, *secure,
+        )),
+        VirtualPath::S3 {
+            host,
+            port,
+            user,
+            secure,
+            ..
+        } => Some(crate::infrastructure::s3_filesystem::endpoint_profile(
+            host, *port, user, *secure,
+        )),
+        _ => None,
+    }
+}
+
 /// 全プロトコルの接続ホルダー束。接続管理ダイアログが `Rc` の状態として保持できるよう
 /// `Arc` を持ち、`clone` は参照カウントの増加だけで済む。
 #[derive(Clone)]
@@ -652,6 +695,67 @@ mod tests {
         // 接続管理ダイアログの対象外（SMB は専用ダイアログ、クラウドは登録フォルダー）。
         assert_eq!(ConnectionKind::from_scheme("smb"), None);
         assert_eq!(ConnectionKind::from_scheme("file"), None);
+    }
+
+    #[test]
+    fn test_endpoint_profile_of_matches_the_holder_identity() {
+        // 表示中のパスから作る identity が、接続を登録したときのものと一致すること。
+        // ずれると「削除した接続の上にいるペイン」を見つけられない（または別のペインを巻き込む）。
+        let sftp = endpoint_profile_of(&VirtualPath::Sftp {
+            host: "h".into(),
+            port: 2222,
+            user: "alice".into(),
+            path: "/srv".into(),
+        })
+        .unwrap();
+        assert!(
+            sftp.same_endpoint(&crate::infrastructure::sftp_filesystem::endpoint_profile(
+                "h", 2222, "bob"
+            ))
+        );
+
+        // S3 は identity にアクセスキー ID を含むので、別アカウントは別エンドポイント。
+        let s3 = endpoint_profile_of(&VirtualPath::S3 {
+            host: "h".into(),
+            port: 443,
+            user: "AKIA1".into(),
+            path: "/bucket".into(),
+            secure: true,
+        })
+        .unwrap();
+        assert!(
+            s3.same_endpoint(&crate::infrastructure::s3_filesystem::endpoint_profile(
+                "h", 443, "AKIA1", true
+            ))
+        );
+        assert!(
+            !s3.same_endpoint(&crate::infrastructure::s3_filesystem::endpoint_profile(
+                "h", 443, "AKIA2", true
+            ))
+        );
+
+        // ftp / ftps は別エンドポイント。
+        let ftps = endpoint_profile_of(&VirtualPath::Ftp {
+            host: "h".into(),
+            port: 21,
+            user: "u".into(),
+            path: "/".into(),
+            secure: true,
+        })
+        .unwrap();
+        assert!(
+            !ftps.same_endpoint(&crate::infrastructure::ftp_filesystem::endpoint_profile(
+                "h", 21, "u", false
+            ))
+        );
+    }
+
+    #[test]
+    fn test_endpoint_profile_of_ignores_non_connection_paths() {
+        // ローカルや疑似ルートは接続ではないので、削除の巻き添えにしない。
+        assert!(endpoint_profile_of(&VirtualPath::from_string("C:\\tmp")).is_none());
+        assert!(endpoint_profile_of(&VirtualPath::from_string("home://")).is_none());
+        assert!(endpoint_profile_of(&VirtualPath::from_string(r"\\server\share")).is_none());
     }
 
     #[test]
