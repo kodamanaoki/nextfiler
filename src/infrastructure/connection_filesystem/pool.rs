@@ -231,6 +231,16 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         self.close_idle();
     }
 
+    /// テスト用: プールに残っているアイドルセッションの本数。
+    ///
+    /// 「返却されたセッションがプールへ入ったか」は貸出の入口からは観測できない
+    /// （無効化済みなら貸出そのものが拒否されるため、`checkin` を素通しに戻しても
+    /// 貸出側のアサーションは変わらない）。retire 後の返却を検査するにはここを直接見る。
+    #[cfg(test)]
+    pub(crate) fn idle_count(&self) -> usize {
+        self.shared.idle.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
     /// 転送（read/write）用に、1 本のセッションを [`SessionLease`] として貸し出す。
     ///
     /// リースを保持するリーダー／ライターが drop されると、**健全なら**セッションはプールへ返却
@@ -432,6 +442,101 @@ mod tests {
             1,
             "貸出中のセッションは閉じられず再利用される"
         );
+    }
+
+    // ─── retire（#1593）────────────────────────────────────────────────
+
+    /// retire したプールは**貸出の入口 3 つすべて**で拒否する。
+    ///
+    /// `with_session_read` / `with_session_write` / `acquire_lease` は同じ `checkout` を
+    /// 通るが、そこは実装の都合であって契約ではない。3 つとも見るのは、将来どれかが別経路に
+    /// なったときに「切断したのに操作できる」形で壊れるのを、ここで止めるため。
+    #[test]
+    fn test_retired_pool_refuses_every_way_of_taking_a_session() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.retire();
+
+        let read = pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")));
+        assert!(matches!(read, Err(AppError::FileSystemRetired(_))));
+        let write = pool.with_session_write(|s| pool.provider().create_dir(s, Path::new("/x")));
+        assert!(matches!(write, Err(AppError::FileSystemRetired(_))));
+        assert!(matches!(
+            pool.acquire_lease().err(),
+            Some(AppError::FileSystemRetired(_))
+        ));
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            0,
+            "無効化後は接続そのものを試みない"
+        );
+    }
+
+    /// エラーは**どのエンドポイントを手放したのか**まで伝える。ここが空だと、複数接続を
+    /// 開いているときにどれが切れたのか画面から分からない。
+    #[test]
+    fn test_retired_pool_names_the_endpoint_it_released() {
+        let pool = ConnectionPool::new(
+            MockConnectionProvider::new(MockRemote::with_dirs(&["/"])),
+            ConnectionProfile {
+                port: Some(2222),
+                ..profile()
+            },
+            None,
+        );
+        pool.retire();
+        match pool.acquire_lease() {
+            Err(AppError::FileSystemRetired(endpoint)) => {
+                assert_eq!(endpoint, "mock://host:2222");
+            }
+            _ => panic!("無効化済みとして失敗すべき"),
+        }
+    }
+
+    /// **転送中のリースが返ってきてもプールへ戻さない**（#1593 の受け入れ条件）。
+    ///
+    /// retire は貸出中のセッションを奪わない（転送を途中で壊さないため）ので、返却は必ず
+    /// retire のあとに起きる。ここで受け取ってしまうと、手放したはずのエンドポイントに
+    /// 生きたセッションが残り、`close_idle` だけでは決して閉じられない。
+    #[test]
+    fn test_lease_returned_after_retire_is_not_pooled() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let sessions = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _lease = pool.acquire_lease().unwrap();
+            assert_eq!(sessions.load(Ordering::SeqCst), 1);
+            pool.retire(); // 転送中に切断された
+            assert_eq!(pool.idle_count(), 0, "貸出中の 1 本は奪わない");
+        } // drop で返却が走る
+
+        assert_eq!(
+            pool.idle_count(),
+            0,
+            "無効化後に返ってきたセッションはプールへ入れず閉じる"
+        );
+        assert!(matches!(
+            pool.acquire_lease().err(),
+            Some(AppError::FileSystemRetired(_))
+        ));
+    }
+
+    /// retire は**戻らない**。切断のあと同じエンドポイントを開き直すのは、ホルダーが作る
+    /// 新しいプールの仕事で、このインスタンスが復活するわけではない。
+    #[test]
+    fn test_retire_is_permanent_and_idempotent() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .expect("無効化前は使える");
+        pool.retire();
+        pool.retire(); // 2 回呼んでも壊れない
+        pool.close_idle();
+        assert!(matches!(
+            pool.with_session_read(|s| pool.provider().stat(s, Path::new("/"))),
+            Err(AppError::FileSystemRetired(_))
+        ));
     }
 
     #[test]

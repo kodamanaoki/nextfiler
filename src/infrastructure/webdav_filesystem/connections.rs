@@ -458,6 +458,43 @@ mod tests {
         );
     }
 
+    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    ///
+    /// WebDAV はクライアントが資格情報を保持しているため、キャッシュから外すだけでは
+    /// 「一覧では未接続なのに、開いているタブからは消したはずの資格情報で操作できる」状態が
+    /// 残る。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    #[test]
+    fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
+        for release in [
+            &ConnectionRegistry::disconnect as &dyn Fn(&WebDavConnections, &ConnectionProfile),
+            &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let conns = connections(dir.path());
+            let profile = endpoint_profile("webdav-retire-test.invalid", 443, "alice", true);
+            let handed_out = conns
+                .register(
+                    "webdav-retire-test.invalid",
+                    443,
+                    "alice",
+                    true,
+                    Some(credential()),
+                    false,
+                )
+                .unwrap();
+
+            release(&conns, &profile);
+
+            assert!(
+                matches!(
+                    handed_out.get_item(std::path::Path::new("/dav")),
+                    Err(AppError::FileSystemRetired(_))
+                ),
+                "手放した接続の FS は、配った先から操作できてはいけない"
+            );
+        }
+    }
+
     #[test]
     fn test_registry_forget_removes_profile_and_cert() {
         let dir = tempfile::tempdir().unwrap();

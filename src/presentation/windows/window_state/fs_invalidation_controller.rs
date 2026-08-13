@@ -93,9 +93,7 @@ impl FsInvalidationController {
             }
 
             if hits.contains(&active_index) {
-                log::info!(
-                    "pane {pane_index} was open on an invalidated file system; going home"
-                );
+                log::info!("pane {pane_index} was open on an invalidated file system; going home");
                 NavigationController::navigate_to_path(
                     state,
                     window,
@@ -136,6 +134,170 @@ impl FsInvalidationController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::FileSystem;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, enable_role_resolve_jobs,
+    };
+    use crate::tests::mocks::MockFileSystem;
+    use std::sync::Arc;
+
+    /// `tab_index` のタブを、`path` を `fs` で開いている状態にする。
+    fn open_tab_on(
+        state: &mut WindowState,
+        tab_index: usize,
+        path: VirtualPath,
+        fs: Arc<dyn FileSystem>,
+    ) {
+        let nav = &mut state.ui.pane_manager.panes[0].tabs[tab_index].navigator;
+        nav.set_current_path_for_test(path);
+        nav.set_current_fs_for_test(fs);
+    }
+
+    fn current_fs_of(state: &WindowState, tab_index: usize) -> Arc<dyn FileSystem> {
+        state.ui.pane_manager.panes[0].tabs[tab_index]
+            .navigator
+            .get_current_fs()
+    }
+
+    fn current_path_of(state: &WindowState, tab_index: usize) -> VirtualPath {
+        state.ui.pane_manager.panes[0].tabs[tab_index]
+            .navigator
+            .get_current_path()
+            .clone()
+    }
+
+    /// **背面タブが握ったままの FS をその場で手放す**（#1593 の本題）。
+    ///
+    /// 見るのはパスだけでなく `Arc` の同一性まで。パスがホームになっていても旧 FS を掴んだまま
+    /// なら、実行中ジョブや後続の操作がそれを使い続けられる——「無効化された FS が背面タブに
+    /// 残り続ける」という不具合そのものが残る。
+    #[test]
+    fn background_tab_on_an_invalidated_endpoint_lets_go_of_its_filesystem() {
+        let mut state = create_test_state();
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            released.clone(),
+        );
+        assert_ne!(background, 0, "退避対象は背面タブ（アクティブは 0 のまま）");
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(
+            current_path_of(&state, background),
+            FsInvalidationController::home(),
+            "背面タブはホームへ退避する"
+        );
+        assert!(
+            !Arc::ptr_eq(&current_fs_of(&state, background), &released),
+            "手放した接続の FS を掴んだままにしてはいけない"
+        );
+    }
+
+    /// 無効化と無関係なタブは触らない。全タブを走査する以上、巻き込みの有無は明示的に固定する。
+    #[test]
+    fn tabs_elsewhere_are_left_alone() {
+        let mut state = create_test_state();
+        let untouched: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let other = state.ui.pane_manager.panes[0].add_tab(sftp("other.local", 22));
+        open_tab_on(
+            &mut state,
+            other,
+            sftp("other.local", 22),
+            untouched.clone(),
+        );
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(current_path_of(&state, other), sftp("other.local", 22));
+        assert!(Arc::ptr_eq(&current_fs_of(&state, other), &untouched));
+    }
+
+    /// アクティブタブは通常のナビゲーションで退避する（＝列挙を伴う）。確定は列挙完了時なので、
+    /// ここで観測できるのは「移動が投入されたこと」まで。
+    #[test]
+    fn active_tab_on_an_invalidated_endpoint_navigates_away() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(&mut state, 0, sftp("nas.local", 22), released);
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "アクティブタブは移動（＝ホームの列挙）が投入されるべき"
+        );
+    }
+
+    /// **ログアウトも同じ掃き出し口を通る**（#1593 の受け入れ条件）。接続の切断と別経路にすると、
+    /// 片方だけ直して同じ穴が残る。
+    #[test]
+    fn cloud_logout_sweeps_background_tabs_the_same_way() {
+        let mut state = create_test_state();
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let cloud = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/work".to_string(),
+        };
+        let background = state.ui.pane_manager.panes[0].add_tab(cloud.clone());
+        open_tab_on(&mut state, background, cloud, released.clone());
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::CloudService(ServiceType::Dropbox),
+        );
+
+        assert_eq!(
+            current_path_of(&state, background),
+            FsInvalidationController::home()
+        );
+        assert!(!Arc::ptr_eq(&current_fs_of(&state, background), &released));
+    }
+
+    /// 退避したタブの**見出し**も作り直す。背面タブは列挙しないので、ここで更新しないと
+    /// タブバーだけが手放した接続先を指したまま残る。
+    #[test]
+    fn a_relocated_background_tab_reports_its_new_name() {
+        let mut state = create_test_state();
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[background].get_name(),
+            crate::fl!("tree-home"),
+            "見出しは退避先（ホーム）を指すべき"
+        );
+    }
 
     fn sftp(host: &str, port: u16) -> VirtualPath {
         VirtualPath::Sftp {
@@ -215,11 +377,13 @@ mod tests {
     /// 接続とクラウドは互いに巻き込まない（`service_type()` は接続型で `None`、
     /// `endpoint_profile_of` はクラウドで `None`）。
     #[test]
-    fn cloud_and_endpoint_invalidations_do_not_cross(  ) {
+    fn cloud_and_endpoint_invalidations_do_not_cross() {
         let dropbox = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
         };
         assert!(!FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]).matches(&dropbox));
-        assert!(!FsInvalidation::CloudService(ServiceType::Dropbox).matches(&sftp("nas.local", 22)));
+        assert!(
+            !FsInvalidation::CloudService(ServiceType::Dropbox).matches(&sftp("nas.local", 22))
+        );
     }
 }

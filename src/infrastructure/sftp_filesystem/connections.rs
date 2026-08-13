@@ -362,6 +362,35 @@ mod tests {
         );
     }
 
+    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    ///
+    /// キャッシュから外すだけでは、タブや実行中ジョブが掴んだままの FS でそのまま操作が
+    /// 通ってしまう。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    #[test]
+    fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
+        for release in [
+            // 切断と削除は「保存済み設定を残すか」だけが違い、配った FS の扱いは同じ。
+            &ConnectionRegistry::disconnect as &dyn Fn(&SftpConnections, &ConnectionProfile),
+            &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
+        ] {
+            let (_d, h) = temp_holder();
+            let profile = endpoint_profile(TEST_HOST, 22, "u");
+            let handed_out = h
+                .register(TEST_HOST, 22, "u", test_credential(), false)
+                .unwrap();
+
+            release(&h, &profile);
+
+            assert!(
+                matches!(
+                    handed_out.get_item(std::path::Path::new("/home")),
+                    Err(AppError::FileSystemRetired(_))
+                ),
+                "手放した接続の FS は、配った先から操作できてはいけない"
+            );
+        }
+    }
+
     #[test]
     fn test_registry_forget_removes_profile_and_host_key() {
         // #1329: 削除は切断に加えてプロファイルと TOFU 記録まで消す。

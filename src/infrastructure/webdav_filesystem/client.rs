@@ -1067,6 +1067,94 @@ mod tests {
 
     use crate::infrastructure::webdav_filesystem::test_support::mock_client;
 
+    // ─── retire（#1593）────────────────────────────────────────────────
+
+    /// 無効化したクライアントは**どの操作もワイヤに乗せない**。
+    ///
+    /// 見るのはエラーの型だけではなく「モックサーバーへ 1 本も届いていないこと」まで。
+    /// 資格情報を載せたリクエストを送ってからサーバーに断られるのでは、切断・削除の目的
+    /// （消したはずの資格情報で通信させない）を果たしていない。
+    ///
+    /// 全操作を並べるのは、無効化の検査が `request()` という 1 か所に収束していることを
+    /// **外から**確かめるため。どれか 1 つが別経路で組み立てるようになれば、ここで落ちる。
+    #[tokio::test]
+    async fn test_retired_client_sends_nothing_for_any_operation() {
+        let mut server = mockito::Server::new_async().await;
+        // 使うメソッドを全部「0 回」で張る。1 本でも届いたら `assert` が落ちる。
+        let mut untouched = Vec::new();
+        for method in [
+            "PROPFIND", "MKCOL", "PUT", "DELETE", "COPY", "MOVE", "OPTIONS", "GET",
+        ] {
+            untouched.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+
+        let client = mock_client(&server);
+        client.retire();
+
+        let dst = client.url_for("/dav/dst", false);
+        let results: Vec<Result<(), AppError>> = vec![
+            client.propfind("/dav", 1).await.map(|_| ()),
+            client.mkcol("/dav/new").await,
+            client.put_empty("/dav/new.txt").await,
+            client.delete("/dav/old.txt").await,
+            client.copy("/dav/src", &dst, false).await.map(|_| ()),
+            client.mv("/dav/src", &dst, false).await.map(|_| ()),
+            client.probe_handshake().await,
+            client
+                .authorized_request(Method::GET, &client.url_for("/dav/a.txt", false))
+                .map(|_| ()),
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(AppError::FileSystemRetired(_))),
+                "無効化済みとして失敗すべき"
+            );
+        }
+        // 認証の下ごしらえも往復を発生させない（応答を捨てる経路なのでエラーは返らない）。
+        client.refresh_auth_for_transfer(&dst).await;
+
+        for mock in untouched {
+            mock.assert_async().await;
+        }
+    }
+
+    /// エラーは**どのエンドポイントを手放したのか**まで伝える（`webdav://` / `davs://` の
+    /// 区別を含む）。ここが空だと、複数の接続を開いているときにどれが切れたのか分からない。
+    #[tokio::test]
+    async fn test_retired_client_names_the_endpoint_it_released() {
+        let client = crate::infrastructure::webdav_filesystem::test_support::secure_client(
+            "nas.local",
+            5006,
+        );
+        client.retire();
+        match client.propfind("/dav", 1).await {
+            Err(AppError::FileSystemRetired(endpoint)) => {
+                assert_eq!(endpoint, "davs://nas.local:5006");
+            }
+            _ => panic!("無効化済みとして失敗すべき"),
+        }
+    }
+
+    /// **複製にも届く**。クライアントは転送のたびに `clone` されるので、共有しない形で
+    /// フラグを持つと、無効化した瞬間に走っていた転送のクライアントだけ生き残る。
+    #[tokio::test]
+    async fn test_retire_reaches_clones() {
+        let server = mockito::Server::new_async().await;
+        let client = mock_client(&server);
+        let transfer_copy = client.clone();
+        client.retire();
+        assert!(matches!(
+            transfer_copy.propfind("/dav", 1).await,
+            Err(AppError::FileSystemRetired(_))
+        ));
+    }
+
     /// コレクションを末尾 `/` 無しで DELETE して 301 になっても、`/` を補って成功すること。
     /// （種別を事前に調べなくなった（#960）ため、コレクションは常にこの経路を通る。）
     #[tokio::test]

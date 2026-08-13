@@ -333,6 +333,34 @@ mod tests {
         assert_eq!(ConnectionRegistry::list(&h).len(), 1);
     }
 
+    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    ///
+    /// キャッシュから外すだけでは、タブや実行中ジョブが掴んだままの FS でそのまま操作が
+    /// 通ってしまう。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    #[test]
+    fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
+        for release in [
+            &ConnectionRegistry::disconnect as &dyn Fn(&FtpConnections, &ConnectionProfile),
+            &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
+        ] {
+            let (_d, h) = temp_holder();
+            let profile = endpoint_profile(TEST_HOST, 21, "u", false);
+            let handed_out = h
+                .register(TEST_HOST, 21, "u", false, test_credential(), false)
+                .unwrap();
+
+            release(&h, &profile);
+
+            assert!(
+                matches!(
+                    handed_out.get_item(std::path::Path::new("/pub")),
+                    Err(AppError::FileSystemRetired(_))
+                ),
+                "手放した接続の FS は、配った先から操作できてはいけない"
+            );
+        }
+    }
+
     #[test]
     fn test_registry_forget_removes_profile_and_cert() {
         let (_d, h) = temp_holder();

@@ -225,6 +225,76 @@ fn test_copy_source_encodes_the_key() {
     assert_eq!(copy_source("my-bucket", "k"), "/my-bucket/k");
 }
 
+// ─── retire（#1593）────────────────────────────────────────────────
+
+/// 無効化したクライアントは**どの操作もワイヤに乗せない**。
+///
+/// 見るのはエラーの型だけではなく「モックサーバーへ 1 本も届いていないこと」まで。
+/// アクセスキーで署名した要求を送ってからサーバーに断られるのでは、切断・削除の目的
+/// （消したはずの資格情報で通信させない）を果たしていない。
+///
+/// 全操作を並べるのは、無効化の検査が `build()` という 1 か所に収束していることを**外から**
+/// 確かめるため。どれか 1 つが別経路で署名するようになれば、ここで落ちる。
+#[tokio::test]
+async fn test_retired_client_sends_nothing_for_any_operation() {
+    let mut server = mockito::Server::new_async().await;
+    let mut untouched = Vec::new();
+    for method in ["GET", "HEAD", "PUT", "POST", "DELETE"] {
+        untouched.push(
+            server
+                .mock(method, mockito::Matcher::Any)
+                .match_query(mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await,
+        );
+    }
+
+    let client = mock_client(&server);
+    client.retire();
+
+    let results: Vec<Result<(), AppError>> = vec![
+        client.list_buckets().await.map(|_| ()),
+        client.head_bucket("b").await,
+        client
+            .list_objects_v2("b", "", None, None)
+            .await
+            .map(|_| ()),
+        client.head_object("b", "k").await.map(|_| ()),
+        client.put_object("b", "k", b"x".to_vec()).await,
+        client.delete_object("b", "k").await,
+        client.copy_object("b", "k", "b", "k2").await,
+        client.create_multipart_upload("b", "k").await.map(|_| ()),
+        client.abort_multipart_upload("b", "k", "id").await,
+        client.get_object_request("b", "k").map(|_| ()),
+    ];
+    for result in results {
+        assert!(
+            matches!(result, Err(AppError::FileSystemRetired(_))),
+            "無効化済みとして失敗すべき"
+        );
+    }
+
+    for mock in untouched {
+        mock.assert_async().await;
+    }
+}
+
+/// エラーは**どのエンドポイントを手放したのか**まで伝える（`s3://` / `s3http://` の区別を
+/// 含む）。アクセスキー ID は載せない（資格情報の断片をメッセージやログへ出さない）。
+#[tokio::test]
+async fn test_retired_client_names_the_endpoint_without_the_access_key() {
+    let client = S3Client::new(endpoint("minio.internal", 9000, false, true), creds()).unwrap();
+    client.retire();
+    match client.head_bucket("b").await {
+        Err(AppError::FileSystemRetired(endpoint)) => {
+            assert_eq!(endpoint, "s3http://minio.internal:9000");
+            assert!(!endpoint.contains("AKIAEXAMPLE"));
+        }
+        _ => panic!("無効化済みとして失敗すべき"),
+    }
+}
+
 // ─── HTTP（mockito）────────────────────────────────────────────────
 
 /// 署名に必要なヘッダーが実際に送られること。1 つでも欠けると全要求が 403 になる。

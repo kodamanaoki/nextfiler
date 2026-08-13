@@ -50,6 +50,36 @@ fn test_endpoint_profile_omits_empty_access_key() {
 /// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
 const TEST_HOST: &str = "s3-registry-test.invalid";
 
+/// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+///
+/// S3 はクライアントがアクセスキーを保持しているため、キャッシュから外すだけでは
+/// 「一覧では未接続なのに、開いているタブからは消したはずの資格情報で操作できる」状態が
+/// 残る。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+#[test]
+fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
+    for release in [
+        &ConnectionRegistry::disconnect as &dyn Fn(&S3Connections, &ConnectionProfile),
+        &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let profile = endpoint_profile(TEST_HOST, 443, "AKIA1", true);
+        let handed_out = conns
+            .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
+            .unwrap();
+
+        release(&conns, &profile);
+
+        assert!(
+            matches!(
+                handed_out.get_item(std::path::Path::new("/my-bucket/k")),
+                Err(AppError::FileSystemRetired(_))
+            ),
+            "手放した接続の FS は、配った先から操作できてはいけない"
+        );
+    }
+}
+
 /// #1329: 切断はキャッシュから外すだけで、保存済み接続は残す。
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {

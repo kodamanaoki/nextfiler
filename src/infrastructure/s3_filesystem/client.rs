@@ -484,11 +484,7 @@ impl S3Client {
     }
 
     /// `GetObject` のリクエストビルダー（ストリーミング用。送信はしない）。
-    pub fn get_object_request(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<RequestBuilder, AppError> {
+    pub fn get_object_request(&self, bucket: &str, key: &str) -> Result<RequestBuilder, AppError> {
         self.build(&S3Request::empty(Method::GET, Some(bucket), key))
     }
 
