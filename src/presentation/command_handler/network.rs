@@ -112,20 +112,13 @@ impl NetworkHandler {
 
             state.services.cloud_fs.set_sharepoint(None);
             state.services.cloud_fs.set_onedrive_business(None);
-            Self::leave_logged_out_tabs(window, state, ServiceType::SharePoint);
-            Self::leave_logged_out_tabs(window, state, ServiceType::OneDriveBusiness);
+            // スロットを `None` にしてもタブは旧 `Arc` を保持したままなので、**接続の切断・
+            // 削除と同じ掃き出し口**を通して退避させる（#1593）。SharePoint を渡せば
+            // OneDrive for Business ぶんも掃かれる。
+            FsInvalidationController::invalidate_logged_out(state, window, ServiceType::SharePoint);
 
             StatusUiController::update_status_bar(state);
         }
-    }
-
-    /// ログアウトしたサービスを開いているタブをホームへ退避させる（#1593）。
-    ///
-    /// スロットを `None` にしてもタブは旧 `Arc` を保持したままで、そこから先はトークンが
-    /// 消えているぶん認証エラーにしかならない。**接続の切断・削除と同じ掃き出し口**
-    /// （[`FsInvalidationController`]）を通すことで、片方だけ直して同じ穴が残るのを防ぐ。
-    fn leave_logged_out_tabs(window: HWND, state: &mut WindowState, service: ServiceType) {
-        FsInvalidationController::invalidate(state, window, &FsInvalidation::CloudService(service));
     }
 
     fn handle_odp_login(window: HWND, state: &mut WindowState) {
@@ -382,7 +375,11 @@ impl NetworkHandler {
             log::info!("OneDrive Personal token refresh timer stopped on logout");
 
             state.services.cloud_fs.set_onedrive_personal(None);
-            Self::leave_logged_out_tabs(window, state, ServiceType::OneDrivePersonal);
+            FsInvalidationController::invalidate_logged_out(
+                state,
+                window,
+                ServiceType::OneDrivePersonal,
+            );
 
             StatusUiController::update_status_bar(state);
         }
@@ -474,7 +471,7 @@ impl NetworkHandler {
             log::info!("Dropbox token refresh timer stopped on logout");
 
             state.services.cloud_fs.set_dropbox(None);
-            Self::leave_logged_out_tabs(window, state, ServiceType::Dropbox);
+            FsInvalidationController::invalidate_logged_out(state, window, ServiceType::Dropbox);
 
             StatusUiController::update_status_bar(state);
         }
@@ -495,7 +492,11 @@ impl NetworkHandler {
             log::info!("Google Drive token refresh timer stopped on logout");
 
             state.services.cloud_fs.set_google_drive(None);
-            Self::leave_logged_out_tabs(window, state, ServiceType::GoogleDrive);
+            FsInvalidationController::invalidate_logged_out(
+                state,
+                window,
+                ServiceType::GoogleDrive,
+            );
 
             StatusUiController::update_status_bar(state);
         }
@@ -553,7 +554,7 @@ impl NetworkHandler {
             log::info!("Box token refresh timer stopped on logout");
 
             state.services.cloud_fs.set_box_storage(None);
-            Self::leave_logged_out_tabs(window, state, ServiceType::Box);
+            FsInvalidationController::invalidate_logged_out(state, window, ServiceType::Box);
 
             StatusUiController::update_status_bar(state);
         }

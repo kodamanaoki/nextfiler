@@ -105,6 +105,26 @@ impl FsInvalidationController {
         }
     }
 
+    /// ログアウトしたサービスを開いているタブを退避させる（[`invalidate`](Self::invalidate) の
+    /// クラウド向け入口）。
+    ///
+    /// `SharePoint` は **OneDrive for Business ぶんもまとめて掃く**。1 つの認証で両方が開ける
+    /// ため、ログアウトは 2 種別を同時に落とす（クラウド FS ハンドルのクリアも同じ畳み方を
+    /// している）。開かれている「場所」としては別物なので判定は種別ごとに走らせる。
+    ///
+    /// 畳み込みをここ 1 か所に置くのは、ログアウトの経路がメニューと設定変更の 2 つあるため。
+    /// 呼び出し側それぞれで畳むと、片方だけ OneDrive を掃き忘れる形で食い違う。
+    pub fn invalidate_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
+        Self::invalidate(state, window, &FsInvalidation::CloudService(service));
+        if service == ServiceType::SharePoint {
+            Self::invalidate(
+                state,
+                window,
+                &FsInvalidation::CloudService(ServiceType::OneDriveBusiness),
+            );
+        }
+    }
+
     /// 背面タブ 1 枚をホームへ据え直す（列挙はしない）。
     fn relocate_background_tab(state: &mut WindowState, pane_index: usize, tab_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
@@ -271,6 +291,51 @@ mod tests {
             FsInvalidationController::home()
         );
         assert!(!Arc::ptr_eq(&current_fs_of(&state, background), &released));
+    }
+
+    /// **Microsoft 365 のログアウトは OneDrive for Business のタブも掃く**。1 つの認証で
+    /// 両方が開けるため、SharePoint だけ掃くと OneDrive のタブが操作できない場所に残る。
+    /// 個人用 OneDrive は別アカウントなので巻き込まない。
+    #[test]
+    fn logging_out_of_microsoft_365_sweeps_both_services_it_covers() {
+        let mut state = create_test_state();
+        let business = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let personal = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        let business_tab = state.ui.pane_manager.panes[0].add_tab(business.clone());
+        open_tab_on(
+            &mut state,
+            business_tab,
+            business,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+        let personal_tab = state.ui.pane_manager.panes[0].add_tab(personal.clone());
+        open_tab_on(
+            &mut state,
+            personal_tab,
+            personal.clone(),
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::invalidate_logged_out(
+            &mut state,
+            HWND::default(),
+            ServiceType::SharePoint,
+        );
+
+        assert_eq!(
+            current_path_of(&state, business_tab),
+            FsInvalidationController::home(),
+            "同じ認証で開く OneDrive for Business も退避させる"
+        );
+        assert_eq!(
+            current_path_of(&state, personal_tab),
+            personal,
+            "個人用 OneDrive は別アカウントなので巻き込まない"
+        );
     }
 
     /// 退避したタブの**見出し**も作り直す。背面タブは列挙しないので、ここで更新しないと
