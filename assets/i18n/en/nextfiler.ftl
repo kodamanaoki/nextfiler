@@ -491,6 +491,7 @@ error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}
 error-authentication-cancelled = Authentication cancelled.
 error-scope-insufficient = Insufficient permissions (scopes) for {$service}. Please log out and log in again, granting all requested permissions.
+error-filesystem-retired = {$endpoint} has been disconnected or removed. Reconnect to continue.
 error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "{$service}" in the Settings dialog.
 cloud-google-drive-credentials-title = Google Drive Credentials
 cloud-box-credentials-title = Box Credentials

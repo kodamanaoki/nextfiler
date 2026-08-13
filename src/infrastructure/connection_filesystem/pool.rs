@@ -22,6 +22,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,8 @@ struct Shared<P: ConnectionProvider> {
     /// アイドル状態の再利用可能セッション（`max_idle` 本まで）。
     idle: Mutex<Vec<P::Session>>,
     max_idle: usize,
+    /// このプールは無効化済みか（#1593）。一度立てたら戻らない。
+    retired: AtomicBool,
 }
 
 impl<P: ConnectionProvider> Shared<P> {
@@ -50,7 +53,14 @@ impl<P: ConnectionProvider> Shared<P> {
     }
 
     /// 再利用可能なアイドルセッションがあれば取り出し、無ければ新規接続する。
+    ///
+    /// 無効化済み（[`ConnectionPool::retire`]）なら何も貸さない。**セッションの出口はここ 1 か所**
+    /// （`with_session_read` / `with_session_write` / `acquire_lease` はすべてここを通る）なので、
+    /// 塞げばこのプールを掴んだままの実行中ジョブも次の操作から失敗する（#1593）。
     fn checkout(&self) -> Result<P::Session, AppError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AppError::FileSystemRetired(self.profile.endpoint_url()));
+        }
         if let Some(session) = self.idle.lock().ok().and_then(|mut g| g.pop()) {
             return Ok(session);
         }
@@ -58,7 +68,15 @@ impl<P: ConnectionProvider> Shared<P> {
     }
 
     /// 健全なセッションをプールへ返す（上限超過分は drop して閉じる）。
+    ///
+    /// 無効化済みなら**プールへ戻さず閉じる**。貸出中のリースは
+    /// [`ConnectionPool::retire`] の対象外（転送を途中で壊さないため）で、返却は retire の
+    /// あとに起きる。ここで受け取ってしまうと、手放したはずのエンドポイントに生きた
+    /// セッションが復活する（#1593）。
     fn checkin(&self, session: P::Session) {
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut guard) = self.idle.lock()
             && guard.len() < self.max_idle
         {
@@ -101,6 +119,7 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
                 timeout,
                 idle: Mutex::new(Vec::new()),
                 max_idle,
+                retired: AtomicBool::new(false),
             }),
         }
     }
@@ -177,15 +196,16 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         }
     }
 
-    /// 保持しているアイドルセッションをすべて閉じる（接続管理 UI の「切断」#1329）。
+    /// 保持しているアイドルセッションをすべて閉じる（[`retire`](Self::retire) の内部処理）。
     ///
-    /// プール自体は生き続け、**次の操作では改めて接続する**。切断は「今張っている接続を手放す」
-    /// 操作であり、以後の利用を禁じるものではない（恒久的に切るのは保存済み接続の削除）。
+    /// 貸出中（`with_session_*` の実行中・[`SessionLease`] 保持中）のセッションは対象外。
+    /// 転送の途中で接続を引き剥がして I/O を壊さないため、意図的にアイドル分だけを閉じる
+    /// （貸出中のぶんは、返却時に `checkin` が無効化済みとして閉じる）。
     ///
-    /// 貸出中（`with_session_*` の実行中・[`SessionLease`] 保持中）のセッションは対象外で、
-    /// 返却されたときに `max_idle` の範囲でプールへ戻る。転送の途中で接続を引き剥がして
-    /// I/O を壊さないため、意図的にアイドル分だけを閉じる。
-    pub fn close_idle(&self) {
+    /// **外へは公開しない。** これ単体は「今の接続を手放す」だけで以後の利用を禁じないため、
+    /// 接続管理 UI の「切断」に使うと、タブや実行中ジョブが掴んだままの FS でそのまま操作が
+    /// 通ってしまう（#1593）。プールを手放す入口は `retire` の 1 つに保つ。
+    fn close_idle(&self) {
         // ロックを握ったまま drop すると、セッションの後始末（ソケットクローズ）の間ずっと
         // 他スレッドの checkout を止めることになる。取り出してからロック外で drop する。
         let sessions = match self.shared.idle.lock() {
@@ -193,6 +213,32 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
             Err(_) => return,
         };
         drop(sessions);
+    }
+
+    /// **このプールを恒久的に無効化する**（接続管理 UI の「切断」「削除」#1593）。
+    ///
+    /// 今張っているアイドル接続を閉じるだけでなく、**以後の貸出を禁じる**。ホルダーの
+    /// キャッシュから外しても、タブと実行中ジョブは `Arc` を掴んだままで、そちらへ届く手段は
+    /// これしかない（以後は [`AppError::FileSystemRetired`]）。
+    ///
+    /// 貸出中のセッションは**奪わない**（転送の途中で接続を引き剥がして I/O を壊さないため）。
+    /// 返却されたぶんは `checkin` が閉じるので、プールへ戻って再利用されることはない。
+    ///
+    /// 同じエンドポイントを開き直すと、ホルダーが保存済みプロファイルから**新しいプール**を
+    /// 作る（`resolve`）。retire したプールが復活することはない。
+    pub fn retire(&self) {
+        self.shared.retired.store(true, Ordering::Release);
+        self.close_idle();
+    }
+
+    /// テスト用: プールに残っているアイドルセッションの本数。
+    ///
+    /// 「返却されたセッションがプールへ入ったか」は貸出の入口からは観測できない
+    /// （無効化済みなら貸出そのものが拒否されるため、`checkin` を素通しに戻しても
+    /// 貸出側のアサーションは変わらない）。retire 後の返却を検査するにはここを直接見る。
+    #[cfg(test)]
+    pub(crate) fn idle_count(&self) -> usize {
+        self.shared.idle.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// 転送（read/write）用に、1 本のセッションを [`SessionLease`] として貸し出す。
@@ -396,6 +442,101 @@ mod tests {
             1,
             "貸出中のセッションは閉じられず再利用される"
         );
+    }
+
+    // ─── retire（#1593）────────────────────────────────────────────────
+
+    /// retire したプールは**貸出の入口 3 つすべて**で拒否する。
+    ///
+    /// `with_session_read` / `with_session_write` / `acquire_lease` は同じ `checkout` を
+    /// 通るが、そこは実装の都合であって契約ではない。3 つとも見るのは、将来どれかが別経路に
+    /// なったときに「切断したのに操作できる」形で壊れるのを、ここで止めるため。
+    #[test]
+    fn test_retired_pool_refuses_every_way_of_taking_a_session() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.retire();
+
+        let read = pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")));
+        assert!(matches!(read, Err(AppError::FileSystemRetired(_))));
+        let write = pool.with_session_write(|s| pool.provider().create_dir(s, Path::new("/x")));
+        assert!(matches!(write, Err(AppError::FileSystemRetired(_))));
+        assert!(matches!(
+            pool.acquire_lease().err(),
+            Some(AppError::FileSystemRetired(_))
+        ));
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            0,
+            "無効化後は接続そのものを試みない"
+        );
+    }
+
+    /// エラーは**どのエンドポイントを手放したのか**まで伝える。ここが空だと、複数接続を
+    /// 開いているときにどれが切れたのか画面から分からない。
+    #[test]
+    fn test_retired_pool_names_the_endpoint_it_released() {
+        let pool = ConnectionPool::new(
+            MockConnectionProvider::new(MockRemote::with_dirs(&["/"])),
+            ConnectionProfile {
+                port: Some(2222),
+                ..profile()
+            },
+            None,
+        );
+        pool.retire();
+        match pool.acquire_lease() {
+            Err(AppError::FileSystemRetired(endpoint)) => {
+                assert_eq!(endpoint, "mock://host:2222");
+            }
+            _ => panic!("無効化済みとして失敗すべき"),
+        }
+    }
+
+    /// **転送中のリースが返ってきてもプールへ戻さない**（#1593 の受け入れ条件）。
+    ///
+    /// retire は貸出中のセッションを奪わない（転送を途中で壊さないため）ので、返却は必ず
+    /// retire のあとに起きる。ここで受け取ってしまうと、手放したはずのエンドポイントに
+    /// 生きたセッションが残り、`close_idle` だけでは決して閉じられない。
+    #[test]
+    fn test_lease_returned_after_retire_is_not_pooled() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let sessions = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _lease = pool.acquire_lease().unwrap();
+            assert_eq!(sessions.load(Ordering::SeqCst), 1);
+            pool.retire(); // 転送中に切断された
+            assert_eq!(pool.idle_count(), 0, "貸出中の 1 本は奪わない");
+        } // drop で返却が走る
+
+        assert_eq!(
+            pool.idle_count(),
+            0,
+            "無効化後に返ってきたセッションはプールへ入れず閉じる"
+        );
+        assert!(matches!(
+            pool.acquire_lease().err(),
+            Some(AppError::FileSystemRetired(_))
+        ));
+    }
+
+    /// retire は**戻らない**。切断のあと同じエンドポイントを開き直すのは、ホルダーが作る
+    /// 新しいプールの仕事で、このインスタンスが復活するわけではない。
+    #[test]
+    fn test_retire_is_permanent_and_idempotent() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .expect("無効化前は使える");
+        pool.retire();
+        pool.retire(); // 2 回呼んでも壊れない
+        pool.close_idle();
+        assert!(matches!(
+            pool.with_session_read(|s| pool.provider().stat(s, Path::new("/"))),
+            Err(AppError::FileSystemRetired(_))
+        ));
     }
 
     #[test]

@@ -25,6 +25,17 @@ pub enum AppError {
     CredentialsNotConfigured(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
+    /// このファイルシステムは切断／削除で無効化済み（#1593）。`0` は対象エンドポイント
+    /// （例: `"davs://nas.local:5006"`）。
+    ///
+    /// [`AppError::CredentialsNotConfigured`] と分けるのは、**利用者の次の一手が違う**から。
+    /// あちらは「まだ繋いでいない」＝接続ダイアログへ誘導すべき状態で、ナビゲーションは
+    /// それを見て接続フローへフォールバックする。こちらは「たった今そこを手放した」＝
+    /// 誘導すべき先は無く、既に配られた `Arc` を掴んだままの実行中ジョブが後始末で
+    /// 触りにきたときに出る。フォールバックが誤発火して**切断した直後に接続ダイアログが
+    /// 開く**のを避けるため、型で区別する。
+    #[error("File system retired: {0}")]
+    FileSystemRetired(String),
     /// 認可されたアクセストークンのスコープ（権限）が不足している。
     /// サイレントリフレッシュでは解消せず、強制再同意（ログアウト→再ログイン）を要する。
     /// `0` は対象サービス名（例: "Google Drive"）。
@@ -251,6 +262,7 @@ impl AppError {
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
             AppError::Unauthorized => "error-authentication",
+            AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
             AppError::InvalidPath(_) => "error-invalid-path",
             AppError::UnsupportedScheme(_) => "error-unsupported-scheme",
@@ -299,6 +311,7 @@ impl AppError {
             AppError::CredentialsNotConfigured(service) => vec![("service", service.clone())],
             // 現行踏襲: Unauthorized は認証エラーキーに固定文言 "Unauthorized" を差し込む。
             AppError::Unauthorized => vec![("message", "Unauthorized".to_string())],
+            AppError::FileSystemRetired(endpoint) => vec![("endpoint", endpoint.clone())],
             AppError::AuthorizationScopeInsufficient(service) => {
                 vec![("service", service.clone())]
             }
@@ -355,6 +368,10 @@ impl AppError {
             | AppError::ShortcutTargetNotFound(_)
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)
+            // 無効化済み FS への操作は、利用者が自分で切断・削除した結果なので確認を求めない
+            // （#1593）。モーダルにすると、接続を消した直後に実行中ジョブの数だけダイアログが
+            // 積み上がる。
+            | AppError::FileSystemRetired(_)
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }

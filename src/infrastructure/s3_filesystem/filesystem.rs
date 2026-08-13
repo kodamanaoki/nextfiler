@@ -577,12 +577,20 @@ impl FileSystem for S3FileSystem {
                 "cannot read the bucket {bucket} as a file"
             )));
         }
-        let request = self.client.get_object_request(bucket, key);
+        let request = self.client.get_object_request(bucket, key)?;
         Ok(open_read(request, format!("GET /{bucket}/{key}")))
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
+    }
+
+    /// クライアントごと無効化する（#1593）。S3 は接続プールを持たない代わりに
+    /// **アクセスキーをクライアントが保持している**ため、ここを塞がないと、キャッシュから
+    /// 外したあともタブや実行中ジョブが掴んだ `Arc` で操作を続けられてしまう。詳細は
+    /// [`S3Client::retire`]。
+    fn retire(&self) {
+        self.client.retire();
     }
 
     // `as_web_openable` は実装しない。S3 のオブジェクト URL は既定で非公開のため、

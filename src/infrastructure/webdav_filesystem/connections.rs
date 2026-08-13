@@ -305,14 +305,21 @@ impl ConnectionRegistry for WebDavConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// WebDAV は HTTP のため接続プールを持たない。キャッシュから外して
-    /// [`WebDavClient`] を手放すと、reqwest が保持していたコネクションも閉じられる
-    /// （ペイン／タブが `Arc` を掴んでいる間はそちらが生き続ける）。
+    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    ///
+    /// WebDAV は HTTP のため接続プールを持たないが、その代わり
+    /// [`WebDavClient`] が資格情報を保持している。キャッシュから外すだけでは、既に `Arc` を
+    /// 配ったタブや実行中ジョブが**消したはずの資格情報のまま通信を続けられる**。
+    /// [`FileSystem::retire`] がクライアントを無効化して、そこも塞ぐ。
     fn disconnect(&self, profile: &ConnectionProfile) {
-        self.cache
+        let removed = self
+            .cache
             .write()
             .unwrap()
             .remove(&profile.credential_key());
+        if let Some(fs) = removed {
+            fs.retire();
+        }
     }
 
     /// 秘密情報と信頼記録を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
@@ -449,6 +456,43 @@ mod tests {
             1,
             "切断で保存済み接続が消えてはいけない"
         );
+    }
+
+    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    ///
+    /// WebDAV はクライアントが資格情報を保持しているため、キャッシュから外すだけでは
+    /// 「一覧では未接続なのに、開いているタブからは消したはずの資格情報で操作できる」状態が
+    /// 残る。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    #[test]
+    fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
+        for release in [
+            &ConnectionRegistry::disconnect as &dyn Fn(&WebDavConnections, &ConnectionProfile),
+            &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let conns = connections(dir.path());
+            let profile = endpoint_profile("webdav-retire-test.invalid", 443, "alice", true);
+            let handed_out = conns
+                .register(
+                    "webdav-retire-test.invalid",
+                    443,
+                    "alice",
+                    true,
+                    Some(credential()),
+                    false,
+                )
+                .unwrap();
+
+            release(&conns, &profile);
+
+            assert!(
+                matches!(
+                    handed_out.get_item(std::path::Path::new("/dav")),
+                    Err(AppError::FileSystemRetired(_))
+                ),
+                "手放した接続の FS は、配った先から操作できてはいけない"
+            );
+        }
     }
 
     #[test]

@@ -168,6 +168,13 @@ unsafe fn apply_byo_credentials(
             )
         };
         clear_service_fs(state, spec.service);
+        // 資格情報の差し替えはログアウトと同じで、**利用者が明示的に**そのアカウントを
+        // 手放す操作。開いていたタブはホームへ退避させる（#1593）。
+        crate::presentation::windows::window_state::FsInvalidationController::invalidate_logged_out(
+            state,
+            hwnd,
+            spec.service,
+        );
         StatusUiController::update_status_bar(state);
         log::info!(
             "{} credentials changed; cleared session and stale token",
@@ -195,6 +202,10 @@ unsafe fn handle_token_refresh_failed(
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
         clear_service_fs(state, service);
+        // ここでは**タブを退避させない**（#1593）。ログアウトや資格情報の差し替えと違って
+        // これは利用者の意思ではなく、ネットワークの一時的な不調でも起こる。開いていた場所を
+        // 勝手に畳むと、再ログインしたあと自分で戻り直すことになる。旧 FS を掴んだままでも
+        // トークンは消えているので、操作は認証エラーで止まる。
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::KillTimer(
                 Some(hwnd),

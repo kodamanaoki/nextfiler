@@ -1,0 +1,546 @@
+//! 無効化されたファイルシステムを掴んでいるタブの掃き出し（#1593）。
+//!
+//! 接続の切断・削除（#1329）とクラウドのログアウトは、どちらも「アプリが持っていた
+//! [`FileSystem`](crate::domain::FileSystem) を手放す」操作だが、**手放すのはホルダーの
+//! キャッシュ／スロットだけ**で、既に配った `Arc` までは無効化できない。タブは 1 枚ごとに
+//! [`Navigator`](crate::application::navigator::Navigator) を持ち、その `current_fs` を
+//! 保持し続けるため、放っておくと手放したはずの場所に居座る。
+//!
+//! ここはその**唯一の掃き出し口**で、全ペイン × 全タブを走査して該当タブをホームへ退避させる。
+//! 接続とクラウドが同じ入口を通ることで、片方だけ直して同じ穴が残る事態を配線で防ぐ
+//! （#1593 の受け入れ条件）。
+//!
+//! # 二段構えのうちの UI 側
+//!
+//! 無効化そのものは [`FileSystem::retire`](crate::domain::FileSystem::retire)（接続型 FS）と
+//! `AuthService::logout`（クラウド）が担い、**掴んだままの `Arc` からの操作を失敗させる**。
+//! こちらはその上で「操作できない場所に画面を残さない」ぶんを受け持つ。どちらか片方では
+//! 足りない: retire だけだと壊れた場所に居座り続け、掃き出しだけだと実行中ジョブが握った
+//! `Arc` と、転送が返す接続セッションに届かない。
+
+use super::{NavigationController, WindowState};
+use crate::domain::auth::ServiceType;
+use crate::domain::connection_profile::ConnectionProfile;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::dialogs::connect_flow;
+use windows::Win32::Foundation::HWND;
+
+/// 何を無効化したか。
+pub enum FsInvalidation {
+    /// 接続型 FS のエンドポイント（切断・削除・編集での置き換え。#1329）。
+    ///
+    /// 一度の操作で複数件が無効化されうる（ダイアログを開いている間に切断と削除を続けて
+    /// 行える）ため、まとめて受け取る。
+    Endpoints(Vec<ConnectionProfile>),
+    /// クラウドサービス（ログアウト）。
+    ///
+    /// Microsoft 365 のログアウトのように **1 回の操作で 2 種別を落とす**場合は、種別ごとに
+    /// 呼ぶ（SharePoint と OneDrive for Business は別の場所として開かれている）。
+    CloudService(ServiceType),
+}
+
+impl FsInvalidation {
+    /// `path` がこの無効化の対象を指しているか。
+    ///
+    /// 検索結果（`search://`）は**基底で判定する**。基底が無効化された接続なら、その検索結果を
+    /// 開いたタブも操作できない場所を映していることになる（走査は基底の FS が行う）。
+    fn matches(&self, path: &VirtualPath) -> bool {
+        let target = path.search_base().unwrap_or(path);
+        match self {
+            // identity の組み立ては各ホルダーの `endpoint_profile` に委ねる（#1329）。
+            // ここで規則を書き写すと、S3 のようにアクセスキー ID まで含む identity でずれる。
+            Self::Endpoints(gone) => connect_flow::endpoint_profile_of(target)
+                .is_some_and(|open| gone.iter().any(|g| g.same_endpoint(&open))),
+            // クラウドは `VirtualPath` 側の純粋判別子で引く（#777）。OneDrive の
+            // Personal / Business は URL で分かれるため、ここも自動で分かれる。
+            Self::CloudService(service) => target.service_type() == Some(*service),
+        }
+    }
+}
+
+pub struct FsInvalidationController;
+
+impl FsInvalidationController {
+    /// 無効化されたファイルシステムを開いている**全タブ**をホームへ退避させる。
+    ///
+    /// アクティブタブは通常のナビゲーション（列挙あり）、背面タブは列挙せずに現在地だけを
+    /// 据え直す（[`Navigator::relocate_without_listing`]）。背面タブは表示されていないので
+    /// 列挙しても捨てるだけで、切り替えたときに `refresh_pane` が改めて列挙する。
+    ///
+    /// ペインごとに背面タブを先に処理してからアクティブタブを動かす。逆にすると、
+    /// アクティブタブのナビゲーション（非同期の列挙投入）を挟んでから背面タブを触ることになり、
+    /// 「どのタブがアクティブか」を前提にした状態同期（ホームビューの出し入れ・監視の張り替え）と
+    /// 交差する。
+    ///
+    /// [`Navigator::relocate_without_listing`]:
+    ///     crate::application::navigator::Navigator::relocate_without_listing
+    pub fn invalidate(state: &mut WindowState, window: HWND, invalidation: &FsInvalidation) {
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index;
+            let hits: Vec<usize> = state.ui.pane_manager.panes[pane_index]
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| invalidation.matches(tab.navigator.get_current_path()))
+                .map(|(index, _)| index)
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+
+            for tab_index in hits.iter().copied().filter(|&i| i != active_index) {
+                Self::relocate_background_tab(state, pane_index, tab_index);
+            }
+
+            if hits.contains(&active_index) {
+                log::info!("pane {pane_index} was open on an invalidated file system; going home");
+                NavigationController::navigate_to_path(
+                    state,
+                    window,
+                    pane_index,
+                    Self::home(),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// ログアウトしたサービスを開いているタブを退避させる（[`invalidate`](Self::invalidate) の
+    /// クラウド向け入口）。
+    ///
+    /// `SharePoint` は **OneDrive for Business ぶんもまとめて掃く**。1 つの認証で両方が開ける
+    /// ため、ログアウトは 2 種別を同時に落とす（クラウド FS ハンドルのクリアも同じ畳み方を
+    /// している）。開かれている「場所」としては別物なので判定は種別ごとに走らせる。
+    ///
+    /// 畳み込みをここ 1 か所に置くのは、ログアウトの経路がメニューと設定変更の 2 つあるため。
+    /// 呼び出し側それぞれで畳むと、片方だけ OneDrive を掃き忘れる形で食い違う。
+    pub fn invalidate_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
+        Self::invalidate(state, window, &FsInvalidation::CloudService(service));
+        if service == ServiceType::SharePoint {
+            Self::invalidate(
+                state,
+                window,
+                &FsInvalidation::CloudService(ServiceType::OneDriveBusiness),
+            );
+        }
+    }
+
+    /// 背面タブ 1 枚をホームへ据え直す（列挙はしない）。
+    fn relocate_background_tab(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let Some(tab) = pane.tabs.get_mut(tab_index) else {
+            return;
+        };
+        log::info!(
+            "background tab {tab_index} of pane {pane_index} was open on an invalidated file system; going home"
+        );
+        tab.navigator.relocate_without_listing(Self::home());
+        // **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
+        // 探して当てるので、退避前に始まった列挙が後から届くと、隠れたタブでも
+        // `commit_navigation` が走って **`current_path` / `current_fs` を旧接続へ戻してしまう**
+        // （実行中の I/O は完走してよい規約なので、この完了は現実に起こる）。`request_navigation`
+        // が新しい列挙を投入するときと同じ後始末で、ジョブ側も止める——手放したエンドポイントを
+        // 読み続ける理由が無い。
+        let cancelled = tab.in_flight_listing.take();
+        tab.streaming_listing = None;
+        // 積んである復帰・追従ヒントは退避前の場所のもの。残すと、切り替えたあとのホームの
+        // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
+        tab.select_after_op = None;
+        tab.pending_selection = None;
+        tab.pending_create_rename = None;
+        // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
+        pane.refresh_tab_label(tab_index);
+        // タブのスピナー（#679）を今の in-flight に合わせる（上で落としたぶんが消える）。
+        pane.sync_tab_loading();
+
+        if let Some(job) = cancelled
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(job);
+        }
+    }
+
+    fn home() -> VirtualPath {
+        VirtualPath::from_string(crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::FileSystem;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, enable_role_resolve_jobs,
+    };
+    use crate::tests::mocks::MockFileSystem;
+    use std::sync::Arc;
+
+    /// `tab_index` のタブを、`path` を `fs` で開いている状態にする。
+    fn open_tab_on(
+        state: &mut WindowState,
+        tab_index: usize,
+        path: VirtualPath,
+        fs: Arc<dyn FileSystem>,
+    ) {
+        let nav = &mut state.ui.pane_manager.panes[0].tabs[tab_index].navigator;
+        nav.set_current_path_for_test(path);
+        nav.set_current_fs_for_test(fs);
+    }
+
+    fn current_fs_of(state: &WindowState, tab_index: usize) -> Arc<dyn FileSystem> {
+        state.ui.pane_manager.panes[0].tabs[tab_index]
+            .navigator
+            .get_current_fs()
+    }
+
+    fn current_path_of(state: &WindowState, tab_index: usize) -> VirtualPath {
+        state.ui.pane_manager.panes[0].tabs[tab_index]
+            .navigator
+            .get_current_path()
+            .clone()
+    }
+
+    /// **背面タブが握ったままの FS をその場で手放す**（#1593 の本題）。
+    ///
+    /// 見るのはパスだけでなく `Arc` の同一性まで。パスがホームになっていても旧 FS を掴んだまま
+    /// なら、実行中ジョブや後続の操作がそれを使い続けられる——「無効化された FS が背面タブに
+    /// 残り続ける」という不具合そのものが残る。
+    #[test]
+    fn background_tab_on_an_invalidated_endpoint_lets_go_of_its_filesystem() {
+        let mut state = create_test_state();
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            released.clone(),
+        );
+        assert_ne!(background, 0, "退避対象は背面タブ（アクティブは 0 のまま）");
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(
+            current_path_of(&state, background),
+            FsInvalidationController::home(),
+            "背面タブはホームへ退避する"
+        );
+        assert!(
+            !Arc::ptr_eq(&current_fs_of(&state, background), &released),
+            "手放した接続の FS を掴んだままにしてはいけない"
+        );
+    }
+
+    /// **退避の直前に始まっていた列挙の結果が、後から届いてタブを旧接続へ引き戻さない**
+    /// （PR#1601 レビュー P1）。
+    ///
+    /// `handle_list_dir_complete` は全ペイン × 全タブを job_id で探して当てるので、隠れた
+    /// タブでも `commit_navigation` が走って `current_path` / `current_fs` を結果のものへ
+    /// 戻してしまう。実行中の I/O は完走してよい規約（受け入れ条件）なので、この完了は
+    /// 現実に起こる。**退避で in-flight を落としていないと、ここが旧 FS を復活させる。**
+    ///
+    /// 見るのは「`in_flight_listing` が None であること」ではなく**完了を実際に流し込んだ
+    /// 結果**。前者だけだと、照合が job_id 以外の条件に変わったときに素通りする。
+    #[test]
+    fn a_listing_that_finishes_after_the_sweep_cannot_pull_the_tab_back() {
+        use crate::application::job_manager::ListDirCompletion;
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::presentation::windows::window_state::{
+            DirectoryListingController, NavigationController,
+        };
+
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            released.clone(),
+        );
+
+        // 退避の直前に列挙が走っている状態を、実際にジョブを投入して作る（job_id を決め打ちすると
+        // 照合の相手が本物でなくなる）。投入はアクティブタブに対して行われるので、いったん
+        // 前面にしてから背面へ戻す。完了通知は `HWND` 越しなのでテストでは自動配送されず、
+        // in-flight は立ったまま残る。
+        state.ui.pane_manager.panes[0].active_tab_index = background;
+        NavigationController::navigate_refresh(&mut state, 0, None);
+        let job = state.ui.pane_manager.panes[0].tabs[background]
+            .in_flight_listing
+            .expect("列挙が投入されているべき");
+        state.ui.pane_manager.panes[0].active_tab_index = 0;
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        // 切断前に始まっていた列挙が、いま成功して返ってきた。
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND::default(),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: sftp("nas.local", 22),
+                result: Ok(PreparedListing {
+                    path: sftp("nas.local", 22),
+                    fs: released.clone(),
+                    items: Vec::new(),
+                    kind: NavKind::Push,
+                    target_name: None,
+                    sorted_natural: None,
+                }),
+            },
+        );
+
+        assert_eq!(
+            current_path_of(&state, background),
+            FsInvalidationController::home(),
+            "後着の列挙結果でタブを旧接続へ戻してはいけない"
+        );
+        assert!(
+            !Arc::ptr_eq(&current_fs_of(&state, background), &released),
+            "後着の列挙結果で旧 FS を掴み直してはいけない"
+        );
+    }
+
+    /// 無効化と無関係なタブは触らない。全タブを走査する以上、巻き込みの有無は明示的に固定する。
+    #[test]
+    fn tabs_elsewhere_are_left_alone() {
+        let mut state = create_test_state();
+        let untouched: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let other = state.ui.pane_manager.panes[0].add_tab(sftp("other.local", 22));
+        open_tab_on(
+            &mut state,
+            other,
+            sftp("other.local", 22),
+            untouched.clone(),
+        );
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(current_path_of(&state, other), sftp("other.local", 22));
+        assert!(Arc::ptr_eq(&current_fs_of(&state, other), &untouched));
+    }
+
+    /// アクティブタブは通常のナビゲーションで退避する（＝列挙を伴う）。確定は列挙完了時なので、
+    /// ここで観測できるのは「移動が投入されたこと」まで。
+    #[test]
+    fn active_tab_on_an_invalidated_endpoint_navigates_away() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state); // 列挙を投入するには JobManager が要る
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(&mut state, 0, sftp("nas.local", 22), released);
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "アクティブタブは移動（＝ホームの列挙）が投入されるべき"
+        );
+    }
+
+    /// **ログアウトも同じ掃き出し口を通る**（#1593 の受け入れ条件）。接続の切断と別経路にすると、
+    /// 片方だけ直して同じ穴が残る。
+    #[test]
+    fn cloud_logout_sweeps_background_tabs_the_same_way() {
+        let mut state = create_test_state();
+        let released: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let cloud = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/work".to_string(),
+        };
+        let background = state.ui.pane_manager.panes[0].add_tab(cloud.clone());
+        open_tab_on(&mut state, background, cloud, released.clone());
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::CloudService(ServiceType::Dropbox),
+        );
+
+        assert_eq!(
+            current_path_of(&state, background),
+            FsInvalidationController::home()
+        );
+        assert!(!Arc::ptr_eq(&current_fs_of(&state, background), &released));
+    }
+
+    /// **Microsoft 365 のログアウトは OneDrive for Business のタブも掃く**。1 つの認証で
+    /// 両方が開けるため、SharePoint だけ掃くと OneDrive のタブが操作できない場所に残る。
+    /// 個人用 OneDrive は別アカウントなので巻き込まない。
+    #[test]
+    fn logging_out_of_microsoft_365_sweeps_both_services_it_covers() {
+        let mut state = create_test_state();
+        let business = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let personal = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        let business_tab = state.ui.pane_manager.panes[0].add_tab(business.clone());
+        open_tab_on(
+            &mut state,
+            business_tab,
+            business,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+        let personal_tab = state.ui.pane_manager.panes[0].add_tab(personal.clone());
+        open_tab_on(
+            &mut state,
+            personal_tab,
+            personal.clone(),
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::invalidate_logged_out(
+            &mut state,
+            HWND::default(),
+            ServiceType::SharePoint,
+        );
+
+        assert_eq!(
+            current_path_of(&state, business_tab),
+            FsInvalidationController::home(),
+            "同じ認証で開く OneDrive for Business も退避させる"
+        );
+        assert_eq!(
+            current_path_of(&state, personal_tab),
+            personal,
+            "個人用 OneDrive は別アカウントなので巻き込まない"
+        );
+    }
+
+    /// 退避したタブの**見出し**も作り直す。背面タブは列挙しないので、ここで更新しないと
+    /// タブバーだけが手放した接続先を指したまま残る。
+    #[test]
+    fn a_relocated_background_tab_reports_its_new_name() {
+        let mut state = create_test_state();
+        let background = state.ui.pane_manager.panes[0].add_tab(sftp("nas.local", 22));
+        open_tab_on(
+            &mut state,
+            background,
+            sftp("nas.local", 22),
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::invalidate(
+            &mut state,
+            HWND::default(),
+            &FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]),
+        );
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[background].get_name(),
+            crate::fl!("tree-home"),
+            "見出しは退避先（ホーム）を指すべき"
+        );
+    }
+
+    fn sftp(host: &str, port: u16) -> VirtualPath {
+        VirtualPath::Sftp {
+            host: host.to_string(),
+            port,
+            user: "alice".to_string(),
+            path: "/home/alice".to_string(),
+        }
+    }
+
+    fn sftp_profile(host: &str, port: u16) -> ConnectionProfile {
+        crate::infrastructure::sftp_filesystem::endpoint_profile(host, port, "alice")
+    }
+
+    #[test]
+    fn endpoint_invalidation_matches_only_the_same_endpoint() {
+        let invalidation = FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]);
+        assert!(invalidation.matches(&sftp("nas.local", 22)));
+        assert!(
+            !invalidation.matches(&sftp("nas.local", 2222)),
+            "ポートが違えば別の接続"
+        );
+        assert!(!invalidation.matches(&sftp("other.local", 22)));
+        assert!(
+            !invalidation.matches(&VirtualPath::Physical(std::path::PathBuf::from("C:\\"))),
+            "ローカルは巻き込まない"
+        );
+    }
+
+    /// 検索結果は**基底**で判定する。ここを見落とすと、無効化した接続を基底にした
+    /// `search://` のタブだけが退避から漏れる。
+    #[test]
+    fn endpoint_invalidation_matches_a_search_rooted_at_the_endpoint() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let invalidation = FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]);
+        let search = VirtualPath::Search {
+            base: Box::new(sftp("nas.local", 22)),
+            query: SearchQuery::new("report"),
+        };
+        assert!(invalidation.matches(&search));
+
+        let elsewhere = VirtualPath::Search {
+            base: Box::new(sftp("other.local", 22)),
+            query: SearchQuery::new("report"),
+        };
+        assert!(!invalidation.matches(&elsewhere));
+    }
+
+    /// クラウドは種別ごとに分かれる。OneDrive は Personal と Business が **URL で**分かれる
+    /// ので、片方のログアウトでもう片方のタブを巻き込まない。
+    #[test]
+    fn cloud_invalidation_matches_only_the_logged_out_service() {
+        let sharepoint = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        let business = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let personal = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+
+        let invalidation = FsInvalidation::CloudService(ServiceType::SharePoint);
+        assert!(invalidation.matches(&sharepoint));
+        assert!(!invalidation.matches(&business));
+
+        let invalidation = FsInvalidation::CloudService(ServiceType::OneDriveBusiness);
+        assert!(invalidation.matches(&business));
+        assert!(
+            !invalidation.matches(&personal),
+            "個人用は別アカウントなので巻き込まない"
+        );
+        assert!(!invalidation.matches(&sharepoint));
+    }
+
+    /// 接続とクラウドは互いに巻き込まない（`service_type()` は接続型で `None`、
+    /// `endpoint_profile_of` はクラウドで `None`）。
+    #[test]
+    fn cloud_and_endpoint_invalidations_do_not_cross() {
+        let dropbox = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string(),
+        };
+        assert!(!FsInvalidation::Endpoints(vec![sftp_profile("nas.local", 22)]).matches(&dropbox));
+        assert!(
+            !FsInvalidation::CloudService(ServiceType::Dropbox).matches(&sftp("nas.local", 22))
+        );
+    }
+}

@@ -386,6 +386,35 @@ mod tests {
         assert!(!svc.is_authenticated().unwrap());
     }
 
+    /// **ログアウト後は、既に作られたクラウド FS からもサービスへ届かない**（#1593）。
+    ///
+    /// クラウド FS には [`FileSystem::retire`](crate::domain::FileSystem::retire) を実装して
+    /// いない。実装しない根拠がこれで、資格情報を持つのは FS ではなく共有の `AuthService` の
+    /// 側だから——`logout()` がトークンを消せば、旧 `Arc` を掴んだままのタブや実行中ジョブも
+    /// **トークンを取り出す時点で**止まる。接続型 FS（資格情報がクライアント／プールの中に
+    /// ある）と扱いが違うのはこの一点なので、根拠のほうをテストで固定しておく。
+    ///
+    /// ここで見るのは `is_authenticated()` ではなくトークンの取り出し。認証状態の表示と、
+    /// 実際に要求へ載せる値の取得は別の関数で、後者が通ってしまうと通信できてしまう。
+    #[test]
+    fn cloud_logged_out_filesystem_cannot_reach_the_service() {
+        let auth = Arc::new(make_service("token-sp", ServiceType::SharePoint));
+        auth.start_login(None).unwrap();
+        // FS が握るのはこの `Arc`。ログアウト後もこのハンドル自体は生き続ける。
+        let held_by_a_tab = auth.clone();
+        assert!(held_by_a_tab.get_access_token().is_ok());
+
+        auth.logout().unwrap();
+
+        assert!(
+            matches!(
+                held_by_a_tab.get_access_token(),
+                Err(AppError::AuthenticationError(_))
+            ),
+            "ログアウト後は旧ハンドルからトークンを取り出せてはいけない"
+        );
+    }
+
     // ──────────────────────────────────────────────────
     // 複数インスタンス共存テスト（Issue #50）
     // ──────────────────────────────────────────────────

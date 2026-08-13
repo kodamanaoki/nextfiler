@@ -239,6 +239,11 @@ impl ConnectionRegistry for FtpConnections {
             .contains_key(&profile.credential_key())
     }
 
+    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    ///
+    /// キャッシュから外すだけでは、既に `Arc` を配ったタブや実行中ジョブには届かない。
+    /// [`FileSystem::retire`] がプールを閉じて以後の貸出を止めるので、手放したエンドポイントへ
+    /// 新しい操作が流れることも、転送の返却でセッションがプールへ戻ることもなくなる。
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -246,8 +251,7 @@ impl ConnectionRegistry for FtpConnections {
             .unwrap()
             .remove(&profile.credential_key());
         if let Some(fs) = removed {
-            // ペイン／タブが `Arc` を掴んだままでも、プールのアイドルセッションは閉じられる。
-            fs.disconnect();
+            fs.retire();
         }
     }
 
@@ -327,6 +331,34 @@ mod tests {
         ConnectionRegistry::disconnect(&h, &profile);
         assert!(!ConnectionRegistry::is_mounted(&h, &profile));
         assert_eq!(ConnectionRegistry::list(&h).len(), 1);
+    }
+
+    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    ///
+    /// キャッシュから外すだけでは、タブや実行中ジョブが掴んだままの FS でそのまま操作が
+    /// 通ってしまう。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    #[test]
+    fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
+        for release in [
+            &ConnectionRegistry::disconnect as &dyn Fn(&FtpConnections, &ConnectionProfile),
+            &|h, p| ConnectionRegistry::forget(h, p).unwrap(),
+        ] {
+            let (_d, h) = temp_holder();
+            let profile = endpoint_profile(TEST_HOST, 21, "u", false);
+            let handed_out = h
+                .register(TEST_HOST, 21, "u", false, test_credential(), false)
+                .unwrap();
+
+            release(&h, &profile);
+
+            assert!(
+                matches!(
+                    handed_out.get_item(std::path::Path::new("/pub")),
+                    Err(AppError::FileSystemRetired(_))
+                ),
+                "手放した接続の FS は、配った先から操作できてはいけない"
+            );
+        }
     }
 
     #[test]

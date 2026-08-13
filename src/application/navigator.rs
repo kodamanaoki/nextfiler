@@ -201,6 +201,32 @@ impl Navigator {
         self.current_fs.clone()
     }
 
+    /// **列挙せずに**現在地を `path` へ据え直す（#1593）。
+    ///
+    /// 無効化された接続・ログアウトしたクラウドを開いていた**背面タブ**を、その場で退避させる
+    /// ために使う。背面タブは表示されていないので、ここで列挙まで走らせるのは無駄になる
+    /// （切り替えたときに `refresh_pane` が列挙する）。要点は**保持していた
+    /// `Arc<dyn FileSystem>` をここで手放すこと**で、それをしない限り、切り替えるまで背面タブが
+    /// 手放したはずの接続を掴み続ける。
+    ///
+    /// 遷移先の FS は [`FileSystemRouter::resolve_initial`] で引き直す。現在地を渡す
+    /// `resolve` ではないのは、**現在地がもう無効だから**——アーカイブの再利用条件のように
+    /// 現在の FS を返しうる経路へ、退避させたい当の FS を渡すことになる（#1199 と同型）。
+    /// 解決できない場合はローカル FS へ倒す（`Navigator::new` と同じ最後の砦）。
+    ///
+    /// 履歴には通常の遷移と同じく push する。**元の場所を履歴から消さない**のは、アクティブ
+    /// タブの退避（`navigate_to_path`）と挙動を揃えるため。戻れば再解決が走り、削除済みなら
+    /// 接続ダイアログへ、切断しただけなら保存済み設定で繋ぎ直す——どちらも利用者の意図どおり。
+    pub fn relocate_without_listing(&mut self, path: VirtualPath) {
+        let fs = self
+            .router
+            .resolve_initial(&path)
+            .unwrap_or_else(|_| self.router.local_fs());
+        self.current_fs = fs;
+        self.current_path = path.clone();
+        self.history.push(path);
+    }
+
     pub fn restore_history(&mut self, history: Vec<VirtualPath>, index: usize) {
         if self.history.restore(history, index) {
             self.current_path = self.history.current().clone();

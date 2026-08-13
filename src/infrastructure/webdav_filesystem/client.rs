@@ -94,6 +94,13 @@ pub struct WebDavClient {
     /// TLS ハンドシェイクで捕捉したサーバー証明書（`davs://` のときのみ）。
     /// TOFU プローブ（[`CertMode::CaptureOnly`]）が受理判断のために読む。
     captured: Option<Arc<Mutex<Option<CapturedCert>>>>,
+    /// この接続は無効化済みか（切断・削除。#1593）。一度立てたら戻らない。
+    ///
+    /// `digest` / `auth_settled` と同じく **clone 間で共有する**。クライアントは転送のたびに
+    /// clone されるので、共有しないと無効化が転送中の複製に届かない。
+    retired: Arc<AtomicBool>,
+    /// 無効化エラーに載せるエンドポイント表記（`davs://host:port`）。
+    endpoint: String,
 }
 
 /// 接続 1 つ分の資格情報。
@@ -188,6 +195,8 @@ impl WebDavClient {
             digest: Arc::new(Mutex::new(None)),
             auth_settled: Arc::new(AtomicBool::new(false)),
             captured,
+            retired: Arc::new(AtomicBool::new(false)),
+            endpoint: format!("{}://{host}:{port}", if secure { "davs" } else { "webdav" }),
         })
     }
 
@@ -277,17 +286,35 @@ impl WebDavClient {
         self.secure
     }
 
-    /// 認証ヘッダーを載せたリクエストビルダーを作る。
+    /// **この接続を恒久的に無効化する**（切断・削除。#1593）。
+    ///
+    /// 以後 [`request`](Self::request) が [`AppError::FileSystemRetired`] を返すため、この
+    /// クライアント（とその複製）経由のリクエストはワイヤに乗らない。WebDAV は接続プールを
+    /// 持たない代わりに**資格情報をクライアントが保持している**ので、ホルダーのキャッシュから
+    /// 外すだけでは、タブや実行中ジョブが掴んだままの複製で操作を続けられてしまう。
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    /// 認証ヘッダーを載せたリクエストビルダーを作る。**無効化済みなら組み立てを拒否する**。
     ///
     /// Digest を学習済みなら**ここで毎回**ヘッダーを算出する（値がメソッドと request-target に
     /// 依存するため）。未学習なら Basic の固定値、資格情報が無ければ何も載せない。
-    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+    ///
+    /// 戻り値を `Result` にしているのは、無効化の検査を**構造で強制する**ため（#1593）。
+    /// 本クライアントのリクエストは（ストリーミング転送を含めて）すべてここを通るので、
+    /// ここが `Result` である限り、新しい操作を足しても検査を書き忘れるとコンパイルが通らない。
+    /// メソッドごとにガードを置く形だと、入口を足すたびに漏れが再発する（#1274 と同型）。
+    fn request(&self, method: Method, url: &str) -> Result<RequestBuilder, AppError> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(AppError::FileSystemRetired(self.endpoint.clone()));
+        }
         let value = self.authorization_value(&method, url);
         let builder = self.http.request(method, url);
-        match value {
+        Ok(match value {
             Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
             None => builder,
-        }
+        })
     }
 
     /// このリクエストに載せる `Authorization` の値。匿名なら `None`。
@@ -358,14 +385,14 @@ impl WebDavClient {
         build: &F,
     ) -> Result<Response, AppError>
     where
-        F: Fn(&str) -> RequestBuilder,
+        F: Fn(&str) -> Result<RequestBuilder, AppError>,
     {
-        let response = build(url)
+        let response = build(url)?
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, context))?;
         if response.status() == StatusCode::UNAUTHORIZED && self.learn_digest_challenge(&response) {
-            let retried = build(url)
+            let retried = build(url)?
                 .send()
                 .await
                 .map_err(|e| map_reqwest_error(e, context))?;
@@ -392,7 +419,11 @@ impl WebDavClient {
     /// 複数の転送を並行に組み立てると `nc` がワイヤ上で前後し得る。`nc` の順序まで検査する
     /// サーバー（Apache の `AuthDigestNcCheck On`。既定は Off）では拒否され得るが、順序を
     /// 保証するには転送の組み立てを直列化するしかなく、代償に見合わないため許容している。
-    pub fn authorized_request(&self, method: Method, url: &str) -> RequestBuilder {
+    pub fn authorized_request(
+        &self,
+        method: Method,
+        url: &str,
+    ) -> Result<RequestBuilder, AppError> {
         self.request(method, url)
     }
 
@@ -444,7 +475,7 @@ impl WebDavClient {
         build: F,
     ) -> Result<Response, AppError>
     where
-        F: Fn(&str) -> RequestBuilder,
+        F: Fn(&str) -> Result<RequestBuilder, AppError>,
     {
         let response = self.send_authorized(url, context, &build).await?;
         if is_redirect(response.status())
@@ -467,13 +498,14 @@ impl WebDavClient {
         let url = self.url_for(path, depth == 1);
         let response = self
             .send_with_slash_retry(&url, &context, |u| {
-                self.request(propfind_method(), u)
+                Ok(self
+                    .request(propfind_method(), u)?
                     .header("Depth", depth.to_string())
                     .header(
                         reqwest::header::CONTENT_TYPE,
                         "application/xml; charset=utf-8",
                     )
-                    .body(PROPFIND_BODY)
+                    .body(PROPFIND_BODY))
             })
             .await?;
 
@@ -506,9 +538,10 @@ impl WebDavClient {
         let url = self.url_for(path, false);
         let response = self
             .send_authorized(&url, &context, &|u: &str| {
-                self.request(Method::PUT, u)
+                Ok(self
+                    .request(Method::PUT, u)?
                     .header(reqwest::header::CONTENT_LENGTH, "0")
-                    .body(Vec::<u8>::new())
+                    .body(Vec::<u8>::new()))
             })
             .await?;
         expect_success(&response, &context)
@@ -583,9 +616,10 @@ impl WebDavClient {
                 } else {
                     &dest_as_file
                 };
-                self.request(method.clone(), u)
+                Ok(self
+                    .request(method.clone(), u)?
                     .header("Destination", dest_url)
-                    .header("Overwrite", if overwrite { "T" } else { "F" })
+                    .header("Overwrite", if overwrite { "T" } else { "F" }))
             })
             .await?;
         // `Overwrite: F` の 412 は「宛先が既存」だけを意味する（RFC 4918 §9.8.5 / §9.9.4。
@@ -1032,6 +1066,94 @@ mod tests {
     // 繋ぐので TLS/TOFU は絡まない。
 
     use crate::infrastructure::webdav_filesystem::test_support::mock_client;
+
+    // ─── retire（#1593）────────────────────────────────────────────────
+
+    /// 無効化したクライアントは**どの操作もワイヤに乗せない**。
+    ///
+    /// 見るのはエラーの型だけではなく「モックサーバーへ 1 本も届いていないこと」まで。
+    /// 資格情報を載せたリクエストを送ってからサーバーに断られるのでは、切断・削除の目的
+    /// （消したはずの資格情報で通信させない）を果たしていない。
+    ///
+    /// 全操作を並べるのは、無効化の検査が `request()` という 1 か所に収束していることを
+    /// **外から**確かめるため。どれか 1 つが別経路で組み立てるようになれば、ここで落ちる。
+    #[tokio::test]
+    async fn test_retired_client_sends_nothing_for_any_operation() {
+        let mut server = mockito::Server::new_async().await;
+        // 使うメソッドを全部「0 回」で張る。1 本でも届いたら `assert` が落ちる。
+        let mut untouched = Vec::new();
+        for method in [
+            "PROPFIND", "MKCOL", "PUT", "DELETE", "COPY", "MOVE", "OPTIONS", "GET",
+        ] {
+            untouched.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+
+        let client = mock_client(&server);
+        client.retire();
+
+        let dst = client.url_for("/dav/dst", false);
+        let results: Vec<Result<(), AppError>> = vec![
+            client.propfind("/dav", 1).await.map(|_| ()),
+            client.mkcol("/dav/new").await,
+            client.put_empty("/dav/new.txt").await,
+            client.delete("/dav/old.txt").await,
+            client.copy("/dav/src", &dst, false).await.map(|_| ()),
+            client.mv("/dav/src", &dst, false).await.map(|_| ()),
+            client.probe_handshake().await,
+            client
+                .authorized_request(Method::GET, &client.url_for("/dav/a.txt", false))
+                .map(|_| ()),
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(AppError::FileSystemRetired(_))),
+                "無効化済みとして失敗すべき"
+            );
+        }
+        // 認証の下ごしらえも往復を発生させない（応答を捨てる経路なのでエラーは返らない）。
+        client.refresh_auth_for_transfer(&dst).await;
+
+        for mock in untouched {
+            mock.assert_async().await;
+        }
+    }
+
+    /// エラーは**どのエンドポイントを手放したのか**まで伝える（`webdav://` / `davs://` の
+    /// 区別を含む）。ここが空だと、複数の接続を開いているときにどれが切れたのか分からない。
+    #[tokio::test]
+    async fn test_retired_client_names_the_endpoint_it_released() {
+        let client = crate::infrastructure::webdav_filesystem::test_support::secure_client(
+            "nas.local",
+            5006,
+        );
+        client.retire();
+        match client.propfind("/dav", 1).await {
+            Err(AppError::FileSystemRetired(endpoint)) => {
+                assert_eq!(endpoint, "davs://nas.local:5006");
+            }
+            _ => panic!("無効化済みとして失敗すべき"),
+        }
+    }
+
+    /// **複製にも届く**。クライアントは転送のたびに `clone` されるので、共有しない形で
+    /// フラグを持つと、無効化した瞬間に走っていた転送のクライアントだけ生き残る。
+    #[tokio::test]
+    async fn test_retire_reaches_clones() {
+        let server = mockito::Server::new_async().await;
+        let client = mock_client(&server);
+        let transfer_copy = client.clone();
+        client.retire();
+        assert!(matches!(
+            transfer_copy.propfind("/dav", 1).await,
+            Err(AppError::FileSystemRetired(_))
+        ));
+    }
 
     /// コレクションを末尾 `/` 無しで DELETE して 301 になっても、`/` を補って成功すること。
     /// （種別を事前に調べなくなった（#960）ため、コレクションは常にこの経路を通る。）
