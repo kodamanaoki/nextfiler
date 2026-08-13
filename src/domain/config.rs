@@ -362,6 +362,10 @@ pub struct AppConfig {
     /// 並べ替えの共通設定（#1357）。セクションごと無い旧 config は既定（自然順オン）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<SortConfig>,
+    /// 即時フィルタの共通設定（#1442）。セクションごと無い旧 config は既定
+    /// （「上へ」でフィルタを解除しない＝従来どおり即座に親へ移動）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterConfig>,
 }
 
 impl AppConfig {
@@ -422,6 +426,20 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.natural)
             .unwrap_or(DEFAULT_NATURAL_SORT)
+    }
+
+    /// 即時フィルタ中の「上へ」を、まずフィルタ解除に充てるか（#1442）。**未設定は無効**
+    /// ＝従来どおり 1 回で親フォルダーへ移動する（減光 #1429 と同じオプトイン設定）。
+    ///
+    /// on にすると、フィルタが**実際に掛かっている**あいだの「上へ」は移動せずフィルタだけを
+    /// 解除し、もう一度押して初めて親へ移動する。判定を「フィルタモードか」ではなく
+    /// 「掛かっているか」で行うのは、照合語が空（`/` を押しただけ）のときに解除へ倒すと
+    /// 画面が何も変わらないままキーだけが飲まれるため。
+    pub fn filter_clear_on_go_up(&self) -> bool {
+        self.filter
+            .as_ref()
+            .and_then(|c| c.clear_on_go_up)
+            .unwrap_or(false)
     }
 
     /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
@@ -1101,6 +1119,19 @@ pub struct SortConfig {
     pub natural: Option<bool>,
 }
 
+/// 即時フィルタ（#642）の共通設定（#1442）。`[filter]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct FilterConfig {
+    /// 即時フィルタが掛かっているときの「上へ」を、まずフィルタ解除に充てるか
+    /// （Tablacus Explorer の `clearfilterwithup` 相当）。`None`/未設定は**無効**
+    /// （既定オフ＝従来どおり 1 回で親フォルダーへ移動する）。
+    ///
+    /// **既定はオフ**。「上へ」を押した回数と移動した階層が 1 対 1 でなくなる方向の変更なので、
+    /// 現行の操作感を変えずに済むオプトインにしてある。
+    #[serde(default)]
+    pub clear_on_go_up: Option<bool>,
+}
+
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct JumpListConfig {
@@ -1660,6 +1691,31 @@ label = "旧ラベル"
         assert!(!config.natural_sort_enabled());
         // TOML 往復で設定が保たれる（OFF が保存されずに ON へ戻らない）。
         assert!(!roundtrip(config).natural_sort_enabled());
+    }
+
+    /// 即時フィルタ中の「上へ」でまずフィルタを解除するのはオプトイン（#1442）。
+    /// セクションごと無い旧 config は従来どおり（1 回で親へ移動）。
+    #[test]
+    fn test_filter_clear_on_go_up_defaults_to_false() {
+        assert!(!AppConfig::default().filter_clear_on_go_up());
+
+        let config = AppConfig {
+            filter: Some(FilterConfig {
+                clear_on_go_up: Some(true),
+            }),
+            ..Default::default()
+        };
+        assert!(config.filter_clear_on_go_up());
+        // TOML 往復で設定が保たれる（ON が保存されずに既定へ戻らない）。
+        assert!(roundtrip(config).filter_clear_on_go_up());
+    }
+
+    /// `[filter]` セクションが在ってキーだけ無い config でも、そのキーだけが既定になる
+    /// （#1289 のコンテナ `#[serde(default)]` が効く）。
+    #[test]
+    fn test_filter_section_without_key_falls_back_to_default() {
+        let loaded: AppConfig = toml::from_str("[filter]\n").expect("空セクションでも読める");
+        assert!(!loaded.filter_clear_on_go_up());
     }
 
     #[test]

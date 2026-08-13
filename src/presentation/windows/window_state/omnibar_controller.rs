@@ -442,6 +442,28 @@ impl OmnibarController {
     /// フィルタモードを抜ける（パスモードへ戻る）。フィルタを解除し、Omnibar へ現在パスを
     /// 復元し、リストへフォーカスを戻す。
     pub fn deactivate(state: &mut WindowState, window: HWND) {
+        Self::deactivate_inner(state, window, true);
+    }
+
+    /// アクティブペインの即時フィルタが**実際に掛かっていれば**解除して `true` を返す（#1442）。
+    ///
+    /// 「上へ」の 1 段目に使う。[`deactivate`](Self::deactivate) と違ってフォーカスを動かさない
+    /// ——「上へ」はツリービューやコマンドバーのボタンからも来るので、解除のついでにリストへ
+    /// フォーカスを移すと押した場所から奪ってしまう。
+    ///
+    /// 判定は Omnibar のモードではなく**モデルが行を隠しているか**（`filter_active`）で行う。
+    /// `/` を押しただけ（照合語が空）でもモードは `Filter` のままなので、モードで判定すると
+    /// 画面が何も変わらないまま「上へ」が 1 回飲まれる。
+    pub fn clear_filter_if_filtering(state: &mut WindowState, window: HWND) -> bool {
+        if !Self::active_list_view(state).is_some_and(|lv| lv.filter_active()) {
+            return false;
+        }
+        Self::deactivate_inner(state, window, false);
+        true
+    }
+
+    /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
+    fn deactivate_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         // モデルのフィルタを解除（全件表示へ復帰）。
         if let Some(lv) = Self::active_list_view(state) {
             lv.set_filter(None);
@@ -453,7 +475,11 @@ impl OmnibarController {
         // refresh のパス上書きガードは効かない）。
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_filter_origin = None;
-        Self::restore_path_mode(state);
+        if focus_list {
+            Self::restore_path_mode(state);
+        } else {
+            Self::restore_path_display(state);
+        }
         StatusUiController::update_status_bar(state);
     }
 

@@ -48,6 +48,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
+| `filter` | `Option<FilterConfig>` | 即時フィルタの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルタfilter) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -563,6 +564,36 @@ natural = true
 `src/application/item_model.rs`（一覧の照合キーと `sort_in_display_order`）・
 `src/application/tree_item_model.rs`（ツリーの比較）。
 
+### 1.13 即時フィルタ（filter）
+
+[即時フィルタ](commands.md#即時フィルタ)（`/`）中の「上へ」の扱い（#1442）。セクションごと無い
+設定ファイルは既定（従来どおり 1 回で親フォルダーへ移動）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `clear_on_go_up` | `Option<bool>` | 即時フィルタが掛かっているあいだの「上へ」を、まずフィルタ解除に充てるか。未設定は**無効**（オプトイン） |
+
+```toml
+[filter]
+clear_on_go_up = true
+```
+
+- **既定はオフ。** 「上へ」を押した回数と移動した階層が 1 対 1 でなくなる方向の変更なので、
+  現行の操作感を変えずに済むオプトインにしてあります（減光 `panes` と同じ判断）。設定
+  ダイアログの「表示」に ON/OFF のチェックボックスがあります。
+- 対象は[「上へ」](commands.md#親ディレクトリへ移動)として呼ばれる経路（`BackSpace`・コマンド
+  バーの「↑」・コマンドパレット）だけです。`..` 行を Enter / ダブルクリックで開く操作と、
+  ドラッグ滞留のスプリング遷移は**フィルタ中でもそのまま移動**します。前者は対象の行を目で見て
+  選んでいるので 2 段階にする意味が無く、後者はフィルタ中に `..` へスプリングできないと
+  ドラッグを中止せずに戻る手段が消えるためです。
+- **判定は「フィルタモードか」ではなく「行が隠れているか」**です。`/` を押しただけ（照合語が
+  空）の状態は絞り込みが掛かっていないので、解除を挟まずそのまま移動します。ここをモードで
+  判定すると、画面が何も変わらないまま「上へ」が 1 回飲まれます。
+
+実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
+ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・
+`src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -853,7 +884,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス（連番を数値として比較） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 2 種（連番を数値として比較 / 即時フィルタ中の「上へ」でまず解除） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` / `filter.clear_on_go_up` |
 | ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | migemo (5) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
@@ -999,6 +1030,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | ツリービュー | 現状と異なれば表示状態を更新し、レイアウト再計算後にパネルを再同期 |
 | 言語 | 変更があれば `i18n::change_language` で切り替え、メニューを再構築 |
 | 自然順ソート | 現状と異なるときだけ実行時フラグを更新し、全ペイン・全タブの一覧とツリーへ `set_natural_sort` を適用して `roles_updater` を再 seed（名前の照合キーを全件作り直すため、差があるときに限る） |
+| 即時フィルタ中の「上へ」 | `filter.clear_on_go_up` を `UIComponents` のキャッシュへ写す（#1442）。「上へ」の打鍵ごとに `ConfigRepository::load` を通さないためのもので、次の「上へ」から効く |
 
 > クラウドの差分判定は、統合スキームレジストリのクラウド記述子（`navigator::cloud_services()`）を
 > 反復し、各サービスのツリールートが現在表示されているかと `config` 上の有効/無効を突き合わせる。

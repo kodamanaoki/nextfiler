@@ -2007,3 +2007,216 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
         vec!["a.txt".to_string()]
     );
 }
+
+// ---- 即時フィルタ中の「上へ」（#1442） ----
+//
+// `[filter] clear_on_go_up` が on のとき、フィルタが掛かっているあいだの「上へ」は移動せず
+// フィルタだけを解除する。ガードは `NavigationController::navigate_go_up`（収束点）に置いて
+// あるので、ここでは**入口ごと**に「2 段階になる経路」と「ならない経路」を固定する。
+
+/// アクティブペイン（index 0）を `C:\test_dir` に置き、`..` + ファイル 1 件の一覧を据えたうえで
+/// 即時フィルタを掛けた状態を作る。`/` を押して照合語を打ち、`Enter` でリストへ戻った直後
+/// （Omnibar は `Filter` モードのまま・モデルは絞り込み済み）と同じ状態。
+///
+/// 戻り値は投入された列挙要求の受信口。
+fn setup_filtered_pane(clear_on_go_up: bool) -> (TestSetup, mpsc::Receiver<VirtualPath>) {
+    use crate::domain::config::FilterConfig;
+    use crate::presentation::windows::window_state::{NavigationController, OmnibarController};
+
+    let mut setup = TestSetup::with_config(AppConfig {
+        filter: Some(FilterConfig {
+            clear_on_go_up: Some(clear_on_go_up),
+        }),
+        ..Default::default()
+    });
+    NavigationController::set_path(
+        &mut setup.state,
+        0,
+        VirtualPath::from_string("C:\\test_dir"),
+    )
+    .expect("テスト用フォルダーを開けるべき");
+    attach_focused_item(
+        &mut setup,
+        vec![parent_dir_of_test_dir(), test_dir_file("a.txt")],
+        1,
+    );
+    // 列挙ジョブの受信口は現在パスを据えたあとで繋ぐ（ここまでの列挙を観測へ混ぜない）。
+    let requested_paths = setup.attach_job_manager();
+
+    OmnibarController::activate(&mut setup.state, HWND(std::ptr::null_mut()));
+    active_list_view(&setup).set_filter(Some("a"));
+    assert!(
+        active_list_view(&setup).filter_active(),
+        "前提: 絞り込み済み"
+    );
+
+    (setup, requested_paths)
+}
+
+/// アクティブペイン（index 0）の一覧ビュー。
+fn active_list_view(setup: &TestSetup) -> &dyn ListViewOperation {
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab()
+        .list_view
+        .as_deref()
+        .expect("一覧ビューは据えてある")
+}
+
+/// アクティブペインに列挙ジョブが載っているか（＝「上へ」が移動として走ったか）。
+fn listing_in_flight(setup: &TestSetup) -> bool {
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab()
+        .in_flight_listing
+        .is_some()
+}
+
+/// 一覧の `BackSpace`（`ILVN_BACKSPACE`）／行の活性化（`ILVN_ITEM_ACTIVATED`）を、実際の
+/// `WM_NOTIFY` 経路で送る。入口の配線（どちらの `navigate_go_up*` を呼んでいるか）まで含めて
+/// 見るため、コントローラーを直接叩かない。
+fn send_list_notification(setup: &mut TestSetup, code: u32) {
+    use windows::Win32::UI::Controls::NMHDR;
+
+    let nmhdr = NMHDR {
+        hwndFrom: HWND(std::ptr::null_mut()),
+        idFrom: crate::presentation::constants::id::LIST_VIEW as usize,
+        code,
+    };
+    let lparam = windows::Win32::Foundation::LPARAM(&nmhdr as *const NMHDR as isize);
+    unsafe {
+        crate::presentation::windows::listview_notify_handler::handle(
+            &mut setup.state,
+            HWND(std::ptr::null_mut()),
+            lparam,
+            &nmhdr,
+            code,
+        );
+    }
+}
+
+/// #1442: 設定 on のとき、フィルタ中の `BackSpace` は 1 回目でフィルタだけを解除し、
+/// 2 回目で親フォルダーへ移動する。
+#[test]
+fn backspace_clears_the_filter_first_then_goes_up() {
+    use crate::presentation::itemviews::item_list_view::ILVN_BACKSPACE;
+    use crate::presentation::windows::window_state::OmnibarController;
+
+    let (mut setup, requested_paths) = setup_filtered_pane(true);
+    let before = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+
+    send_list_notification(&mut setup, ILVN_BACKSPACE);
+
+    assert!(
+        !active_list_view(&setup).filter_active(),
+        "1 回目はフィルタを解除すべき"
+    );
+    assert!(
+        !OmnibarController::is_active(&setup.state),
+        "フィルタモードも畳んでパス表示へ戻すべき（モードが残ると背景更新のパス上書きガードが効き続ける）"
+    );
+    assert!(
+        !listing_in_flight(&setup),
+        "1 回目は移動しない（列挙ジョブを投入しない）"
+    );
+    assert_eq!(
+        setup.state.ui.pane_manager.panes[0].get_current_path(),
+        &before,
+        "1 回目で現在パスが変わってはならない"
+    );
+
+    // 2 回目で親へ移動する（解除しただけで「上へ」が効かなくなるのでは意味が無い）。
+    send_list_notification(&mut setup, ILVN_BACKSPACE);
+    assert!(listing_in_flight(&setup), "2 回目は列挙ジョブが載るべき");
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("親フォルダーへの列挙要求が投入されるべき");
+    assert_eq!(requested, VirtualPath::from_string("C:\\"));
+}
+
+/// #1442 の対照: 設定 off（既定）なら、フィルタ中でも `BackSpace` 1 回で親へ移動する。
+#[test]
+fn backspace_goes_up_immediately_when_the_option_is_off() {
+    use crate::presentation::itemviews::item_list_view::ILVN_BACKSPACE;
+
+    let (mut setup, requested_paths) = setup_filtered_pane(false);
+
+    send_list_notification(&mut setup, ILVN_BACKSPACE);
+
+    assert!(listing_in_flight(&setup), "既定では 1 回で移動すべき");
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("親フォルダーへの列挙要求が投入されるべき");
+    assert_eq!(requested, VirtualPath::from_string("C:\\"));
+}
+
+/// #1442: コマンド（コマンドバー「↑」・パレット・メニュー）からの「上へ」も 2 段階になる。
+/// キーボードだけを手当てすると、同じ「上へ」なのに入口で挙動が割れる。
+#[test]
+fn the_go_up_command_clears_the_filter_first_too() {
+    let (mut setup, _requested_paths) = setup_filtered_pane(true);
+    let window = HWND(std::ptr::null_mut());
+
+    ViewHandler::handle(window, &mut setup.state, menu::IDM_NAV_UP as u32);
+
+    assert!(!active_list_view(&setup).filter_active());
+    assert!(!listing_in_flight(&setup), "1 回目は移動しない");
+
+    ViewHandler::handle(window, &mut setup.state, menu::IDM_NAV_UP as u32);
+    assert!(listing_in_flight(&setup), "2 回目は親へ移動すべき");
+}
+
+/// #1442: 「フィルタモードだが照合語が空」（`/` を押しただけ）では 1 段目を挟まない。
+///
+/// 判定を Omnibar のモードで行うと、**画面が何も変わらないまま「上へ」が 1 回飲まれる**。
+/// 隠れている行が無いのだから解除する対象も無い。
+#[test]
+fn go_up_is_not_swallowed_when_the_filter_mode_has_no_query() {
+    use crate::presentation::itemviews::item_list_view::ILVN_BACKSPACE;
+    use crate::presentation::windows::window_state::OmnibarController;
+
+    let (mut setup, requested_paths) = setup_filtered_pane(true);
+    // 打った照合語を消した状態（モードは `Filter` のまま）。
+    active_list_view(&setup).set_filter(None);
+    assert!(
+        OmnibarController::is_active(&setup.state),
+        "前提: モードはフィルタのまま"
+    );
+
+    send_list_notification(&mut setup, ILVN_BACKSPACE);
+
+    assert!(
+        listing_in_flight(&setup),
+        "隠れている行が無いなら即座に移動すべき"
+    );
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("親フォルダーへの列挙要求が投入されるべき");
+    assert_eq!(requested, VirtualPath::from_string("C:\\"));
+}
+
+/// #1442: `..` 行の活性化（Enter / ダブルクリック）はフィルタ中でもそのまま移動する。
+///
+/// 行を選んで開く操作なので 2 段階にする意味が無く、`..` は照合語に依らず常に可視なので
+/// この導線は残る。ここが `navigate_go_up`（ガード付き）へ戻されると、フィルタ中に `..` を
+/// ダブルクリックしても何も起きない（ように見える）。
+#[test]
+fn activating_the_parent_dir_row_moves_even_while_filtering() {
+    use crate::presentation::itemviews::item_list_view::ILVN_ITEM_ACTIVATED;
+
+    let (mut setup, requested_paths) = setup_filtered_pane(true);
+    // `..` 行へカーソルを移す。
+    active_list_view(&setup).set_selected_item(0);
+
+    send_list_notification(&mut setup, ILVN_ITEM_ACTIVATED);
+
+    assert!(
+        active_list_view(&setup).filter_active(),
+        "`..` の活性化ではフィルタを解除しない"
+    );
+    assert!(listing_in_flight(&setup), "そのまま親へ移動すべき");
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("親フォルダーへの列挙要求が投入されるべき");
+    assert_eq!(requested, VirtualPath::from_string("C:\\"));
+}

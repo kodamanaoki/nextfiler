@@ -917,6 +917,7 @@ settings-display-new-tab-label = New tabs open at
 settings-display-new-tab-current = Current folder
 settings-display-new-tab-home = Home
 settings-display-natural-sort = Compare numbers in file names numerically (natural order)
+settings-display-filter-clear-on-go-up = Go Up clears the quick filter first
 dialog-settings-category-viewer = Viewer
 settings-viewer-description = Register the view-only application that the V key opens the selected file with. Arguments may follow the executable path (the path of the file to open is appended automatically).
 settings-viewer-command-label = Viewer application
