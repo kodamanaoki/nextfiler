@@ -449,27 +449,37 @@ mod tests {
 
     /// 退避が取れないときは**1 ファイルも書かずに**中断する。
     ///
-    /// 退避先をディレクトリで塞いで再現する。`config.toml` と `tags.toml` の両方が対象の
-    /// アーカイブで、塞ぐのは先に処理される `config.toml` 側——退避をファイルごとに
-    /// 「取ってすぐ書く」形にすると、`tags.toml` だけが置き換わって残る。
+    /// 退避先をディレクトリで塞いで再現する。塞ぐのは**後から処理される `tags.toml`** 側で、
+    /// 見るのは**先に処理される `config.toml`** が無傷であること——退避を「1 ファイルずつ
+    /// 取ってすぐ書く」形にすると、`config.toml` だけが置き換わったところで中断する。
+    /// 先頭のファイルを塞ぐテストでは、どちらの順序でも同じ結果になるので差が出ない。
     #[test]
     fn failed_backup_aborts_before_writing_anything() {
         let src = tempfile::tempdir().unwrap();
         write(src.path(), "config.toml", "version = 3\nnew = true\n");
         write(src.path(), "tags.toml", "version = 1\nnew = true\n");
         let archive = src.path().join("out.zip");
-        export(src.path(), &archive, "9.9.9", "t").unwrap();
+        let summary = export(src.path(), &archive, "9.9.9", "t").unwrap();
+        assert_eq!(
+            summary.files,
+            vec!["config.toml", "tags.toml"],
+            "この検証は config.toml が先に処理されることに依存している"
+        );
 
         let dst = tempfile::tempdir().unwrap();
         write(dst.path(), "config.toml", "version = 3\nold = true\n");
         write(dst.path(), "tags.toml", "version = 1\nold = true\n");
-        fs::create_dir(dst.path().join(format!("config.toml{PREIMPORT_SUFFIX}"))).unwrap();
+        fs::create_dir(dst.path().join(format!("tags.toml{PREIMPORT_SUFFIX}"))).unwrap();
 
         assert!(matches!(
             import(&archive, dst.path()),
             Err(SettingsArchiveError::BackupFailed { .. })
         ));
-        assert_eq!(read(dst.path(), "config.toml"), "version = 3\nold = true\n");
+        assert_eq!(
+            read(dst.path(), "config.toml"),
+            "version = 3\nold = true\n",
+            "後続の退避が失敗したのに、先頭のファイルが置き換わっている"
+        );
         assert_eq!(read(dst.path(), "tags.toml"), "version = 1\nold = true\n");
     }
 
