@@ -88,6 +88,12 @@ pub enum SettingsArchiveError {
     /// 書き出す設定ファイルが 1 つも無い。
     #[error("no settings files found in {0}")]
     NothingToExport(PathBuf),
+    /// 書き出し先が保全対象の設定ファイルそのもの。**原本には触れていない。**
+    #[error("refusing to export onto a settings file: {0}")]
+    DestinationIsSettingsFile(PathBuf),
+    /// アーカイブに入っている設定ファイルを、実際の読み手が読めない。
+    #[error("{name} in the archive cannot be read by this build")]
+    UnreadableContent { name: String },
     /// マニフェストが無い＝NextFiler の設定アーカイブではない。
     #[error("not a NextFiler settings archive: {MANIFEST_NAME} is missing")]
     NotSettingsArchive,
@@ -165,6 +171,12 @@ pub fn export(
     app_version: &str,
     exported_at: &str,
 ) -> Result<ExportSummary> {
+    // **書き出し先が保全対象そのものだったら、読む前に断る。** 出力は `File::create` で
+    // 始まる＝宛先を truncate するので、`data_dir/config.toml` を選ばれると
+    // 「設定を控える操作」が現用の設定を zip で潰す。保存ダイアログのフィルターと
+    // `SetDefaultExtension` は、利用者が明示的に別の名前を打つことまでは防がない。
+    reject_protected_destination(data_dir, archive_path)?;
+
     let mut payloads: Vec<(&str, Vec<u8>)> = Vec::new();
     for name in ARCHIVED_FILES {
         let path = data_dir.join(name);
@@ -206,6 +218,44 @@ pub fn export(
     Ok(ExportSummary {
         files: manifest.files,
     })
+}
+
+/// 書き出し先が保全対象のファイルそのものなら拒否する。
+///
+/// 守るのは `data_dir` 直下の [`ARCHIVED_FILES`] と、その読み込み前の退避
+/// （[`PREIMPORT_SUFFIX`]）——どれも「失うと戻せないもの」で、かつこのモジュールが
+/// 名前を決めているもの。`ConfigRepository` の `.bak` / `.invalid` はあちらが名付けており、
+/// ここで文字列を写すと**片方だけ変わったときに黙って守れなくなる**ので入れない。
+///
+/// 比較は「同じディレクトリか」＋「同じ名前か」で行う。宛先はまだ存在しないので
+/// `canonicalize` は宛先そのものには使えない——親ディレクトリだけを正規化して突き合わせる
+/// （`.\target\debug\config.toml` のような相対表記や、大文字小文字違いを取りこぼさないため）。
+fn reject_protected_destination(data_dir: &Path, archive_path: &Path) -> Result<()> {
+    let Some(name) = archive_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let protected = ARCHIVED_FILES.iter().any(|f| {
+        name.eq_ignore_ascii_case(f) || name.eq_ignore_ascii_case(&format!("{f}{PREIMPORT_SUFFIX}"))
+    });
+    if !protected {
+        return Ok(());
+    }
+    // 名前が一致しても、別のディレクトリなら関係ない。親を正規化して比べる。
+    // 正規化できない（親が無い等）ときは**名前一致だけで拒否する**——書き出し先は
+    // 利用者が選び直せるが、潰した設定は戻せない。
+    let same_dir = match (
+        archive_path.parent().map(fs::canonicalize),
+        fs::canonicalize(data_dir),
+    ) {
+        (Some(Ok(dest_dir)), Ok(data)) => dest_dir == data,
+        _ => true,
+    };
+    if same_dir {
+        return Err(SettingsArchiveError::DestinationIsSettingsFile(
+            archive_path.to_path_buf(),
+        ));
+    }
+    Ok(())
 }
 
 /// 検証を通ったアーカイブの中身。
@@ -298,8 +348,14 @@ fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
     }
     // マニフェストの一覧と実体を突き合わせる。手で作った / 途中で欠けたアーカイブを
     // 「書いてあるものは入っている」前提で展開しないため。
-    let listed: Vec<&str> = manifest.files.iter().map(String::as_str).collect();
-    let present: Vec<&str> = payloads.iter().map(|(n, _)| n.as_str()).collect();
+    //
+    // **並び順は見ない。** 収録の順序に意味は無く、zip ツールで開いて保存し直しただけで
+    // エントリの並びは変わる（実機検証で踏んだ）。見るのは「書いてある集合と入っている集合が
+    // 同じか」だけ。
+    let mut listed: Vec<&str> = manifest.files.iter().map(String::as_str).collect();
+    let mut present: Vec<&str> = payloads.iter().map(|(n, _)| n.as_str()).collect();
+    listed.sort_unstable();
+    present.sort_unstable();
     if listed != present {
         return Err(SettingsArchiveError::BrokenManifest(format!(
             "manifest lists {listed:?} but the archive contains {present:?}"
@@ -310,8 +366,54 @@ fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
             "the archive contains no settings files".to_string(),
         ));
     }
+    for (name, bytes) in &payloads {
+        ensure_readable(name, bytes)?;
+    }
 
     Ok(ValidatedArchive { manifest, payloads })
+}
+
+/// 収録ファイルが**実際の読み手で読めること**を確かめる。
+///
+/// zip の形・名前・大きさだけを見て置き換えると、壊れた `config.toml` を持つアーカイブが
+/// 「読み込みました」という成功メッセージのまま通る。その直後に
+/// [`ConfigRepository::load`](super::config_repository::ConfigRepository) が既定値へ潰し
+/// （起動時と違い、読めなかった原本を退避する経路も通らない）、UI は既定へ落ち、
+/// 次の保存が持ち込んだ内容を既定値で上書きする。**置き換える前に落とす。**
+///
+/// 判定は `toml` を自前で叩き直すのではなく、**このファイルを実際に読むリポジトリ**へ
+/// 一時ファイルとして食わせて行う。移行（`config_migration`）もスキーマも本番と同じ経路を
+/// 通るので、片方だけが緩む余地が無い。
+fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
+    let dir = tempfile::tempdir().map_err(|e| io_err(Path::new(name), e))?;
+    let probe = dir.path().join(name);
+    fs::write(&probe, bytes).map_err(|e| io_err(&probe, e))?;
+
+    let unreadable = match name {
+        "config.toml" => {
+            let repo = super::config_repository::ConfigRepository::new(&probe);
+            let (_, failure) = repo.load_reporting();
+            failure.is_some()
+        }
+        "tags.toml" => {
+            let repo = super::tag_repository::TagRepository::new(&probe);
+            let (_, failure) = repo.load();
+            failure.is_some()
+        }
+        // `ARCHIVED_FILES` を増やしたのに読み手を書き忘れたら、そこだけ無検証で通ってしまう。
+        // 素通しせず落とす（`every_archived_file_has_a_reader` が先に落とす）。
+        other => {
+            return Err(SettingsArchiveError::UnreadableContent {
+                name: other.to_string(),
+            });
+        }
+    };
+    if unreadable {
+        return Err(SettingsArchiveError::UnreadableContent {
+            name: name.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// 置き換える前に `<path><PREIMPORT_SUFFIX>` へ 1 世代退避する。
@@ -663,6 +765,43 @@ mod tests {
         ));
     }
 
+    /// 収録の順序が違うだけのアーカイブは受け入れる。
+    ///
+    /// zip ツールで開いて保存し直すとエントリの並びは変わる（実機検証で踏んだ）。順序に
+    /// 意味は無いので、そこで弾くと「中身は正しいのに読めない」アーカイブが生まれる。
+    #[test]
+    fn entry_order_does_not_matter() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\n");
+        write(src.path(), "tags.toml", "version = 1\n");
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "9.9.9", "t").unwrap();
+
+        // 収録ファイルだけ並びを入れ替えて組み直す（中身は同じ）。
+        let reordered = src.path().join("reordered.zip");
+        {
+            let mut input = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+            let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+            for i in 0..input.len() {
+                let mut e = input.by_index(i).unwrap();
+                let name = e.name().to_string();
+                let mut bytes = Vec::new();
+                e.read_to_end(&mut bytes).unwrap();
+                entries.push((name, bytes));
+            }
+            entries.reverse();
+            let mut out = zip::ZipWriter::new(fs::File::create(&reordered).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, bytes) in &entries {
+                out.start_file(name, options).unwrap();
+                out.write_all(bytes).unwrap();
+            }
+            out.finish().unwrap();
+        }
+
+        inspect(&reordered).expect("並びが違うだけのアーカイブを拒否している");
+    }
+
     /// 設定ファイルを 1 つも持たないアーカイブ（マニフェストだけ）は拒否する。
     #[test]
     fn manifest_only_archive_is_rejected() {
@@ -712,6 +851,139 @@ mod tests {
         inspect(&archive).unwrap();
         assert_eq!(read(dst.path(), "config.toml"), "version = 3\nold = true\n");
         assert!(!dst.path().join("config.toml.preimport").exists());
+    }
+
+    /// 書き出し先に現用の設定ファイルそのものを選ぶことはできない。
+    ///
+    /// 出力は `File::create` で始まる＝宛先を truncate するので、防がないと
+    /// 「設定を控える操作」が控えたかった当のファイルを zip で潰す。読み込み前の退避
+    /// （`.preimport`）も同じ理由で守る。
+    #[test]
+    fn export_refuses_to_overwrite_a_settings_file() {
+        for name in ["config.toml", "tags.toml", "config.toml.preimport"] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "config.toml", "version = 3\nkeep = true\n");
+            write(dir.path(), "tags.toml", "version = 1\n");
+            write(
+                dir.path(),
+                "config.toml.preimport",
+                "version = 3\nold = true\n",
+            );
+
+            let dest = dir.path().join(name);
+            assert!(
+                matches!(
+                    export(dir.path(), &dest, "9.9.9", "t"),
+                    Err(SettingsArchiveError::DestinationIsSettingsFile(_))
+                ),
+                "`{name}` への書き出しが拒否されていない"
+            );
+            assert_eq!(
+                read(dir.path(), "config.toml"),
+                "version = 3\nkeep = true\n",
+                "`{name}` を宛先にした書き出しが現用の設定を壊した"
+            );
+            assert_eq!(read(dir.path(), "tags.toml"), "version = 1\n");
+            assert_eq!(
+                read(dir.path(), "config.toml.preimport"),
+                "version = 3\nold = true\n"
+            );
+        }
+    }
+
+    /// 同じ名前でも、別のディレクトリなら書き出せる。
+    ///
+    /// 名前だけで拒否すると、`config.toml` という名前の控えを**別の場所へ**作ることまで
+    /// 塞いでしまう（守りたいのは `data_dir` の実体だけ）。
+    #[test]
+    fn export_allows_the_same_name_in_another_directory() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\n");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dest = elsewhere.path().join("config.toml");
+        export(src.path(), &dest, "9.9.9", "t").expect("別ディレクトリなら書き出せる");
+        assert!(dest.exists());
+        assert_eq!(read(src.path(), "config.toml"), "version = 3\n");
+    }
+
+    /// 中身が読めないアーカイブは、置き換える前に落とす。
+    ///
+    /// zip として正しくても、`config.toml` が壊れていれば読み込み後に設定が既定へ落ちる
+    /// （しかも成功メッセージは出る）。**1 ファイルも書かずに**失敗すること、
+    /// 退避も作られないことまで見る。
+    #[test]
+    fn archive_with_unreadable_contents_is_rejected_before_replacing() {
+        for (broken, body) in [
+            ("config.toml", "this is not = = toml"),
+            ("tags.toml", "version = [broken"),
+        ] {
+            let src = tempfile::tempdir().unwrap();
+            write(src.path(), "config.toml", "version = 3\n");
+            write(src.path(), "tags.toml", "version = 1\n");
+            let archive = src.path().join("out.zip");
+            export(src.path(), &archive, "9.9.9", "t").unwrap();
+            // 書き出した後で 1 ファイルだけ壊した zip を組み直す。
+            let broken_archive = src.path().join("broken.zip");
+            rebuild_with_replacement(&archive, &broken_archive, broken, body);
+
+            let dst = tempfile::tempdir().unwrap();
+            write(dst.path(), "config.toml", "version = 3\nold = true\n");
+            write(dst.path(), "tags.toml", "version = 1\nold = true\n");
+
+            assert!(
+                matches!(
+                    inspect(&broken_archive),
+                    Err(SettingsArchiveError::UnreadableContent { .. })
+                ),
+                "`{broken}` が壊れたアーカイブを検査が通してしまう"
+            );
+            assert!(matches!(
+                import(&broken_archive, dst.path()),
+                Err(SettingsArchiveError::UnreadableContent { .. })
+            ));
+            assert_eq!(read(dst.path(), "config.toml"), "version = 3\nold = true\n");
+            assert_eq!(read(dst.path(), "tags.toml"), "version = 1\nold = true\n");
+            assert!(
+                !dst.path().join("config.toml.preimport").exists(),
+                "拒否したのに退避が作られている"
+            );
+        }
+    }
+
+    /// アーカイブを読み直し、`name` の中身だけ差し替えて別の zip として書く。
+    fn rebuild_with_replacement(src: &Path, dest: &Path, name: &str, body: &str) {
+        let mut archive = zip::ZipArchive::new(fs::File::open(src).unwrap()).unwrap();
+        let mut out = zip::ZipWriter::new(fs::File::create(dest).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let entry_name = entry.name().to_string();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            out.start_file(&entry_name, options).unwrap();
+            if entry_name == name {
+                out.write_all(body.as_bytes()).unwrap();
+            } else {
+                out.write_all(&bytes).unwrap();
+            }
+        }
+        out.finish().unwrap();
+    }
+
+    /// 収録対象すべてに読み手がいる。
+    ///
+    /// [`ARCHIVED_FILES`] を増やして [`ensure_readable`] の分岐を書き忘れると、
+    /// そのファイルだけ無検証で置き換わる——ここで先に落とす。
+    #[test]
+    fn every_archived_file_has_a_reader() {
+        for name in ARCHIVED_FILES {
+            // 空の TOML はどちらのリポジトリでも「読める」（全キー既定）。読み手が
+            // 無いファイルだけが `UnreadableContent` になる。
+            assert!(
+                ensure_readable(name, b"").is_ok(),
+                "`{name}` に対応する読み手が `ensure_readable` に無い"
+            );
+        }
     }
 
     /// 収録対象の一覧は `app_paths` が導出するファイル名と同じもの。

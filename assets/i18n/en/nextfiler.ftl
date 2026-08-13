@@ -985,6 +985,9 @@ settings-transfer-import-confirm = Your current settings will be replaced with t
 settings-transfer-import-done = Settings imported. Changes to key bindings take effect the next time NextFiler starts.
 settings-transfer-error-title = Export / Import Settings
 settings-transfer-error-nothing-to-export = No settings files were found to export.
+settings-transfer-error-destination-is-settings = The export destination is a settings file itself. Choose another name (exporting there would overwrite the very settings you are backing up).
+    { $path }
+settings-transfer-error-unreadable-content = { $file } inside the archive could not be read. Your settings were not changed.
 settings-transfer-error-not-archive = The selected file cannot be read as a NextFiler settings archive. Choose a zip produced by Export.
 settings-transfer-error-unsupported-format = This archive was exported by a newer version of NextFiler. Update NextFiler to import it.
 settings-transfer-error-backup-failed = Import was aborted because the current settings could not be preserved. Nothing was changed.

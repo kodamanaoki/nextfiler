@@ -979,6 +979,9 @@ settings-transfer-import-confirm = 現在の設定を、選んだアーカイブ
 settings-transfer-import-done = 設定を読み込みました。キーの割り当ての変更は、次回の起動から反映されます。
 settings-transfer-error-title = 設定の書き出し / 読み込み
 settings-transfer-error-nothing-to-export = 書き出せる設定ファイルが見つかりませんでした。
+settings-transfer-error-destination-is-settings = 書き出し先が設定ファイルそのものです。別の名前を指定してください（このまま書き出すと、控えたい設定を上書きしてしまいます）。
+    { $path }
+settings-transfer-error-unreadable-content = アーカイブに入っている { $file } を読めませんでした。設定は変更していません。
 settings-transfer-error-not-archive = 選んだファイルは、NextFiler の設定アーカイブとして読み込めません。書き出しで作った zip を選んでください。
 settings-transfer-error-unsupported-format = このアーカイブは、より新しい版の NextFiler で書き出されています。読み込むには NextFiler を更新してください。
 settings-transfer-error-backup-failed = 読み込み前の設定を退避できなかったため、中断しました。設定は変更されていません。

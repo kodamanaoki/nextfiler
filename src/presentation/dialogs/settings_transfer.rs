@@ -108,6 +108,14 @@ fn report_error(window: HWND, error: &SettingsArchiveError) {
         SettingsArchiveError::NothingToExport(_) => {
             crate::fl!("settings-transfer-error-nothing-to-export")
         }
+        SettingsArchiveError::DestinationIsSettingsFile(path) => crate::fl!(
+            "settings-transfer-error-destination-is-settings",
+            path = path.display().to_string()
+        ),
+        SettingsArchiveError::UnreadableContent { name } => crate::fl!(
+            "settings-transfer-error-unreadable-content",
+            file = name.clone()
+        ),
         SettingsArchiveError::UnsupportedFormat { .. } => {
             crate::fl!("settings-transfer-error-unsupported-format")
         }
@@ -256,6 +264,8 @@ mod tests {
             "settings-transfer-import-done",
             "settings-transfer-error-title",
             "settings-transfer-error-nothing-to-export",
+            "settings-transfer-error-destination-is-settings",
+            "settings-transfer-error-unreadable-content",
             "settings-transfer-error-not-archive",
             "settings-transfer-error-unsupported-format",
             "settings-transfer-error-backup-failed",
