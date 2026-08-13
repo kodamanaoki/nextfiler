@@ -273,15 +273,25 @@ fn heading_slug(heading: &str) -> String {
 fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    let mut in_fence = false;
+    // 開いた印を覚えておく。``` のブロックの中に例として書かれた ~~~ で閉じたことにすると、
+    // そこから先の見出しを丸ごと見失う。
+    let mut fence: Option<&str> = None;
 
     for line in text.lines() {
         let line = line.trim_start();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
+        let marker = ["```", "~~~"].into_iter().find(|m| line.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => {
+                fence = Some(m);
+                continue;
+            }
+            (Some(open), Some(m)) if open == m => {
+                fence = None;
+                continue;
+            }
+            _ => {}
         }
-        if in_fence {
+        if fence.is_some() {
             continue;
         }
         let hashes = line.chars().take_while(|c| *c == '#').count();
@@ -308,8 +318,9 @@ fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
     // 閉じ忘れたコードブロックがあると、そこから先の見出しが丸ごと数えられず、
     // アンカー検査が的外れな切れを並べる。数え方が壊れていること自体をここで落とす。
     assert!(
-        !in_fence,
-        "{path}: コードブロックが閉じていない（``` の数が奇数）"
+        fence.is_none(),
+        "{path}: コードブロックが閉じていない（開いたままの {}）",
+        fence.unwrap_or_default()
     );
     out
 }
@@ -453,7 +464,9 @@ fn markdown_links_resolve() {
         broken_anchors.is_empty(),
         "リンク先のファイルは在るが、その見出しが無い（{} 件）。見出しを改名したら参照側の\n\
          アンカーも張り替えること。アンカーの綴りは「小文字化 → 英数字と `-` `_` 以外を捨てる\n\
-         → 空白を `-` へ」で、`_` はそのまま残り、`.` `（）` `` ` `` は消える。\n\n{broken_anchors}",
+         → 空白を `-` へ」で、`_` はそのまま残り、`.` `（）` `` ` `` は消える。日本語は\n\
+         GitHub の URL からコピーした `%E3%81%82` 形ではなく、見出しの文字のまま書く。\n\n\
+         {broken_anchors}",
         tally.broken_anchor
     );
 }
@@ -491,6 +504,7 @@ fn heading_slug_follows_github_rules() {
 fn heading_slugs_ignore_code_blocks_and_number_duplicates() {
     let text = r#"# 見出し
 ```sh
+~~~
 # これはシェルのコメント
 ```
 #空白が無いので見出しではない
@@ -503,7 +517,8 @@ fn heading_slugs_ignore_code_blocks_and_number_duplicates() {
     assert!(slugs.contains("見出し"));
     assert!(
         !slugs.contains("これはシェルのコメント"),
-        "コードブロックの中の `#` を見出しに数えている"
+        "コードブロックの中の `#` を見出しに数えている。\
+         ``` のブロックの中に書かれた ~~~ で閉じたことにしていないか"
     );
     assert!(!slugs.contains("空白が無いので見出しではない"));
     assert!(!slugs.contains("7-個は見出しではない"));
