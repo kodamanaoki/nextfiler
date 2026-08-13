@@ -32,30 +32,39 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 /// （`local_filesystem::shell_action`）・「いまごみ箱を開いているか」の判定
 /// （[`VirtualPath::is_recycle_bin`]）が**同じ 1 つの文字列**を見るための単一定義。
 /// 以前は 3 箇所に GUID リテラルが散っていた（#1326）。
+///
+/// # ごみ箱の解析名はこの 1 形だけ（#1604 の実測, 2026-08-13）
+///
+/// 配下の形（`::{645FF040-…}\<名前>`）は**カレントになりえない**。
+///
+/// - **シェルが解決しない。** `SHCreateItemFromParsingName`（アプリが列挙・存在確認に使う API）
+///   がこの形に `E_FAIL` を返す（ごみ箱に実在する `$R…` 名を渡しても同じ）。
+///   `Shell.Application.NameSpace` でも `null`。**この 1 点で十分**——どこかが文字列として
+///   組み立てたとしても、列挙が `PathNotFound` で落ちるのでカレントにはならない。
+/// - **一覧から降りる経路でも組み立てられない。** ごみ箱を列挙して得る子の解析名は
+///   `C:\$Recycle.Bin\{SID}\$R…`＝**絶対パス**（`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）なので、
+///   [`child_for_listing_item`](VirtualPath::child_for_listing_item) が作るのは
+///   [`Physical`](VirtualPath::Physical)。`item_location.rs` の `join` 経路は
+///   `is_shell()` で早期 return するため通らない。
+///
+/// この前提は `shell_filesystem.rs` の `the_shell_does_not_resolve_a_path_below_the_bin` が
+/// 実 API で等式に固定してある。**落ちたとき**（＝配下形が解決するようになったとき）が、
+/// ここと [`VirtualPath::is_recycle_bin`] の判定を見直す合図。
 pub const RECYCLE_BIN_PARSING_NAME: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
-/// シェルの解析名がごみ箱（またはその配下）を指すか。
+/// シェルの解析名が**ごみ箱そのもの**か。
 ///
-/// [`VirtualPath::is_recycle_bin`] と、FS 境界の生パス文字列しか持たない側
-/// （`ShellFileSystem::supports_search`, #1586）が**同じ 1 つの比較**を共有するための単一定義。
+/// [`VirtualPath::is_recycle_bin`] と比較の中身は同じで、**入力の型と `Search` の扱いが違う**。
+/// あちらは [`VirtualPath`] を受けて `search://` の基点まで透過する「文脈」の述語。こちらは
+/// FS 境界の生パス文字列しか持たない側（`ShellFileSystem::supports_search` /
+/// `RecycleBinSearchBackend`, #1586）のための、**パスの形**を見る述語。
+///
+/// **検索の基点を引き受けてよいかは必ずこちらで決める。** 透過する側を使うと、解析名でない
+/// `search://…` を `SHCreateItemFromParsingName` へ渡すことになる（入れ子の
+/// `search://search://shell://…` は手打ちで到達できる）。
+///
 /// 解析名の GUID は Shell が大文字で返すが、config から復元したパスなど小文字で来る経路も
-/// あるので大文字化して比較する。
-pub fn is_recycle_bin_parsing_name(parsing_name: &str) -> bool {
-    parsing_name
-        .to_ascii_uppercase()
-        .contains(RECYCLE_BIN_PARSING_NAME)
-}
-
-/// シェルの解析名が**ごみ箱そのもの**（配下を含まない）か。
-///
-/// [`is_recycle_bin_parsing_name`] との違いは配下を受けるかどうかで、**この区別が要るのは
-/// 「ごみ箱として操作できる単位」がルートだけだから**（#1586）。復元の実体である
-/// シェルの `undelete` verb はごみ箱**直下**の削除エントリにしか存在せず、削除された
-/// フォルダーの中身は個別に戻せない。ごみ箱を検索の基点として引き受ける判定
-/// （`RecycleBinSearchBackend` / `ShellFileSystem::supports_search`）は必ずこちらを使う——
-/// 配下を基点にすると、戻せない子項目を並べたうえで「元に戻す」を出すことになる。
-///
-/// 逆に「いまごみ箱の文脈にいるか」（[`VirtualPath::is_recycle_bin`]）は配下も真でよい。
+/// あるので大文字小文字を無視して比較し、末尾の区切りだけの違いはルートとして扱う。
 pub fn is_recycle_bin_root_parsing_name(parsing_name: &str) -> bool {
     parsing_name
         .trim_end_matches(['\\', '/'])
@@ -476,8 +485,13 @@ impl VirtualPath {
     ///
     /// 真になるのは 2 つ:
     ///
-    /// - ごみ箱（シェル名前空間）そのもの、およびその配下。ごみ箱に入ったフォルダーの中へも
-    ///   降りられるため、ルートの一致ではなく**含む**で見る（[`is_recycle_bin_parsing_name`]）。
+    /// - ごみ箱（シェル名前空間）**そのもの**（[`is_recycle_bin_root_parsing_name`]）。
+    ///   配下は見ない。[`RECYCLE_BIN_PARSING_NAME`] のとおり配下の解析名は存在せず、ごみ箱の
+    ///   中のフォルダーへ入ったカレントは `C:\$Recycle.Bin\…\$R…` という
+    ///   [`Physical`](Self::Physical) になる——そこを偽にするのは意図で、復元の実体である
+    ///   `undelete` verb はごみ箱**直下**のエントリにしかなく、中身に「元に戻す」を出しても
+    ///   実らないため（#1586）。以前は「降りられるから」と配下を含む比較にしていたが、
+    ///   その理由づけは実測で成り立たなかった（#1604）。
     /// - **ごみ箱を基点にした検索結果**（`search://shell://::{645FF040-…}?q=…`, #1586）。
     ///   検索結果のカレントは [`Search`](Self::Search) なので、ここを透過させないと
     ///   ごみ箱の中を検索して目的の項目を見つけても復元へ到達できない。
@@ -488,7 +502,7 @@ impl VirtualPath {
     /// [`search_base`](Self::search_base) で基点まで降りること。
     pub fn is_recycle_bin(&self) -> bool {
         match self {
-            Self::Shell(s) => is_recycle_bin_parsing_name(s),
+            Self::Shell(s) => is_recycle_bin_root_parsing_name(s),
             Self::Search { base, .. } => base.is_recycle_bin(),
             _ => false,
         }

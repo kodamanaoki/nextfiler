@@ -370,12 +370,13 @@ impl ShellFileSystem {
 impl SearchableFileSystem for ShellFileSystem {
     /// **ごみ箱そのもの**を基点とし、かつ**平坦な列挙だけで答えを出せる条件**のときだけ真。
     ///
-    /// 配下（`::{645FF040-…}\DeletedFolder`）は引き受けない。そこを基点にすると、列挙されるのは
-    /// 削除されたフォルダーの**中身**になるが、`undelete` verb を持つのはごみ箱直下のエントリ
-    /// だけなので個別には戻せない。一方で検索結果のカレントは
-    /// [`VirtualPath::is_recycle_bin`] が真のままなので「元に戻す」は出る——**再帰を止めて
-    /// 防いだはずの「押せるのに実らない」を、基点を下げる経路から作ってしまう**（PR#1603 の
-    /// レビュー指摘）。判定は [`is_recycle_bin_root_parsing_name`] に集約する。
+    /// 配下（`::{645FF040-…}\DeletedFolder`）は引き受けない。**この形は現状どこからも作られず
+    /// シェルも解決しない**（#1604 の実測。`the_shell_does_not_resolve_a_path_below_the_bin`）
+    /// が、引き受けないのは形の話ではなく**復元できる単位がごみ箱直下だけ**だから——
+    /// `undelete` verb を持つのは直下のエントリで、削除されたフォルダーの中身は個別に戻せない。
+    /// 将来シェルが配下の解析名を返すようになっても、ここが素通しなら「一覧に出るのに戻せない」
+    /// 項目を並べることになる（PR#1603 のレビュー指摘）。判定は
+    /// [`is_recycle_bin_root_parsing_name`] に集約する。
     ///
     /// 引き受けない条件と、その理由:
     ///
@@ -670,9 +671,31 @@ mod tests {
     // バックエンド側（`search_filesystem.rs`）はこの答えにどう従うかだけをテストする。
 
     use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
+    use crate::infrastructure::com_scope::ComScope;
 
     fn bin_path() -> PathBuf {
         PathBuf::from(RECYCLE_BIN_PARSING_NAME)
+    }
+
+    /// **ごみ箱配下の解析名（`::{645FF040-…}\<名前>`）は、シェル自身が解決しない**
+    /// （#1604 の実測, 2026-08-13。`SHCreateItemFromParsingName` が `E_FAIL`）。
+    ///
+    /// [`RECYCLE_BIN_PARSING_NAME`] の doc と
+    /// [`VirtualPath::is_recycle_bin`](crate::domain::virtual_path::VirtualPath::is_recycle_bin)
+    /// が「配下を見なくてよい」根拠にしている前提そのもの。**この等式が落ちたとき**（＝配下形が
+    /// 解決するようになったとき）が、ルート一致で足りるかを見直す合図になる。#1572 の教訓
+    /// （実在しない解析名を根拠に置くと、モック越しでは緑のまま誤った主張が残る）で、ここだけは
+    /// 実 API を叩いて確かめる。名前の実在には依存しない——ごみ箱に実在する `$R…` 名を渡しても
+    /// 同じく失敗する。
+    #[test]
+    fn the_shell_does_not_resolve_a_path_below_the_bin() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        assert!(fs.exists(&bin_path()), "ごみ箱そのものは解決する");
+        assert!(
+            !fs.exists(&bin_path().join("DeletedFolder")),
+            "ごみ箱配下の解析名は解決しない（この形は生成側にも無い）"
+        );
     }
 
     #[test]
@@ -684,8 +707,9 @@ mod tests {
         assert!(fs.supports_search(&PathBuf::from(RECYCLE_BIN_PARSING_NAME.to_lowercase()), &q));
 
         // **ごみ箱の中のフォルダーは引き受けない**（PR#1603 レビュー P2）。そこを基点にすると
-        // 列挙されるのは削除フォルダーの中身で、`undelete` を持たない＝戻せない。にもかかわらず
-        // カレントは `is_recycle_bin()` が真のままなので「元に戻す」が出てしまう。
+        // 列挙されるのは削除フォルダーの中身で、`undelete` を持たない＝戻せない。この形は
+        // 現状シェルが解決しないので到達しないが（#1604）、解決するようになったときに
+        // 素通しにならないよう形の側でも閉じておく。
         assert!(!fs.supports_search(
             &PathBuf::from(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder")),
             &q
