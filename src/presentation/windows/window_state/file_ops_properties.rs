@@ -191,7 +191,107 @@ impl FilePropertiesController {
     /// その他=非対応）に応じて日時フィールドを無効化する。
     pub fn handle_update_timestamp(state: &mut WindowState, pane_index: usize, window: HWND) {
         let (active_fs, items) = Self::collect_targets(state, pane_index);
+        let focused = NavigationController::get_focused_item(state, pane_index);
+        Self::apply_timestamp_change(state, active_fs, items, focused, window);
+    }
 
+    /// ツリーで選択中のノードのタイムスタンプ変更ダイアログを開く（`T` / `IDM_TREE_TIMESTAMP`,
+    /// #1527）。以前はアームが空で、キーを消費したうえで何も起きなかった。
+    ///
+    /// リスト版（[`Self::handle_update_timestamp`]）との違いは**対象の決め方だけ**で、能力判定・
+    /// ダイアログ・ジョブ投入・Undo 記録は同じ [`Self::apply_timestamp_change`] を通る。
+    /// reparse point をリンク自体として扱うガード（#1402）も FS 側の収束点
+    /// （`local_filesystem::crud::update_timestamps` の `FILE_FLAG_OPEN_REPARSE_POINT`）に
+    /// あるので、入口が 1 つ増えても効き続ける（#1274）。
+    pub fn handle_update_tree_timestamp(state: &mut WindowState, window: HWND) {
+        let Some((fs, path)) = Self::tree_timestamp_target(state, window) else {
+            return;
+        };
+        // ツリーは `FileItem` を持たないので、ダイアログ初期値と Undo の旧値フォールバックに
+        // 使う `last_modified` だけを FS から取る。**対象のパスは解決済みの境界形のまま**にし、
+        // `get_item` が返した形へは差し替えない（#1545 / #963）。
+        //
+        // 問い合わせるのは「更新日時だけ対応」の FS（Google Drive / Box）に限る。3 種対応
+        // （ローカル）は `prefill_timestamps` / `capture_old_timestamps` が `read_timestamps` で
+        // 実値を読むので不要、非対応 FS はこの先のトーストで止まるだけなので、いずれも
+        // 余計な往復（クラウドなら通信、SMB なら UI スレッドのブロック）を投げない。
+        let last_modified = matches!(
+            fs.as_writable()
+                .map(|w| w.timestamp_change_support())
+                .unwrap_or(TimestampSupport::None),
+            TimestampSupport::ModifiedOnly
+        )
+        .then(|| fs.get_item(&path).ok().and_then(|item| item.last_modified))
+        .flatten();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // ツリーに並ぶのはフォルダー相当のノード。`name` / `file_type` はこの先の経路
+        // （ダイアログ・ジョブ・Undo レコード）では使わない。
+        let item = FileItem::new(
+            name,
+            path,
+            crate::domain::file_system::FileType::Directory,
+            0,
+            last_modified,
+            0,
+        );
+        Self::apply_timestamp_change(state, fs, vec![item.clone()], Some(item), window);
+    }
+
+    /// ツリー選択ノードの (FS, **FS 境界形**パス) を一組で返す（#1545）。対象が無い / 疑似ノード /
+    /// FS を解決できないときは `None`。
+    ///
+    /// 対象・FS・パス形は必ず一組で決める。だから**どちらも 1 つの `VirtualPath` から導く**——
+    /// 選択を 2 度読んで別々に取ると、その間に選択が動いたときパスと FS が食い違う。
+    /// `TreeController::get_tree_selected_path` の返す `to_path_buf()` は表示・ログ用のロッシー形で、
+    /// 接続型では正規 URL、アーカイブでは `書庫.zip\内部パス` になる。そのまま FS へ渡すと #870 の
+    /// 取り違えになり、接続型では `debug_assert_server_path`（#963）が鳴るため、FS へ渡してよいのは
+    /// [`VirtualPath::fs_boundary_path`] だけ。FS もアクティブペインのカレントではなくノードの
+    /// `VirtualPath` から解決する（ツリーはペインと別の場所を指せる, #1123）。
+    ///
+    /// セクション見出し（`drives://` / `cloud://` / `pinned://`）とクラウド疑似ルートは実体を
+    /// 持たないので、FS の能力判定へ進む前に落とす。ここで弾かないとローカル FS へ解決され、
+    /// `pinned://` のような文字列を対象にダイアログが開いてしまう。ごみ箱・アーカイブ内・検索
+    /// 結果・タイムスタンプ非対応のクラウドは FS の `timestamp_change_support` が `None` を返す
+    /// ので、[`Self::apply_timestamp_change`] 側の能力判定が同じトーストで拾う。
+    fn tree_timestamp_target(
+        state: &mut WindowState,
+        window: HWND,
+    ) -> Option<(Arc<dyn FileSystem>, PathBuf)> {
+        let vpath = TreeController::get_tree_selected_vpath(state)?;
+        if crate::presentation::windows::window_state::tree_controller::is_pseudo_root_vpath(&vpath)
+        {
+            Self::toast_warn(state, crate::fl!("toast-timestamp-unsupported"));
+            return None;
+        }
+
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let resolved = state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&vpath);
+        match resolved {
+            Ok(fs) => Some((fs, vpath.fs_boundary_path())),
+            Err(e) => {
+                Self::notify_error(state, window, &e);
+                None
+            }
+        }
+    }
+
+    /// タイムスタンプ変更の合流点。対象（`items`）と FS はリスト / ツリーそれぞれの入口が決め、
+    /// ここから先（能力判定・ダイアログ・ジョブ投入・Undo 記録）は共通。
+    ///
+    /// `focused` はダイアログ初期値の由来（リストはカーソル行、ツリーは選択ノードそのもの）。
+    fn apply_timestamp_change(
+        state: &mut WindowState,
+        active_fs: Arc<dyn FileSystem>,
+        items: Vec<FileItem>,
+        focused: Option<FileItem>,
+        window: HWND,
+    ) {
         let support = active_fs
             .as_writable()
             .map(|w| w.timestamp_change_support())
@@ -205,7 +305,6 @@ impl FilePropertiesController {
             return;
         }
 
-        let focused = NavigationController::get_focused_item(state, pane_index);
         let initial = Self::prefill_timestamps(&active_fs, focused.as_ref(), support);
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
 
@@ -342,7 +441,7 @@ mod tests {
     use crate::domain::file_system::FileType;
     use crate::presentation::components::specs::{ListViewOperation, TreeViewOperation};
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state_observing_dialogs, create_test_state_with_fs,
+        create_test_state, create_test_state_observing_dialogs, create_test_state_with_fs,
     };
     use crate::tests::mocks::MockFileSystem;
     use crate::tests::mocks::file_system_mock::CallLog;
@@ -558,6 +657,123 @@ mod tests {
             shown_properties(&local_fs).is_empty(),
             "ローカル FS を引いてはならない: {:?}",
             local_fs.get_calls()
+        );
+    }
+
+    /// 選択中ノードを `path` 1 件だけのツリーへ据える（`VirtualPath::from_string` で解決）。
+    fn select_tree_node_at(state: &mut WindowState, path: &str, name: &str) {
+        select_single_tree_node(state, VirtualPath::from_string(path), file_item(name, path));
+    }
+
+    /// #1527: ツリーの `T` は**ノードの `VirtualPath` から解決した FS** を対象にする。
+    ///
+    /// ペインのカレント FS を別インスタンスへ差し替えても、ローカルノードの解決結果はルーターの
+    /// ローカル provider が持つ FS のままなので、両者はポインタで区別できる（#1545 と同じ型）。
+    /// ペイン側を引くと、ツリーが指すパスを別 FS へ投げることになる。
+    #[test]
+    fn tree_timestamp_target_resolves_fs_from_the_node() {
+        let mut state = create_test_state();
+        let pane_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(pane_fs.clone());
+        select_tree_node_at(&mut state, "C:\\dir\\sub", "sub");
+
+        let (fs, path) = FilePropertiesController::tree_timestamp_target(&mut state, null_window())
+            .expect("ローカルノードは対象になること");
+
+        assert!(
+            !Arc::ptr_eq(&fs, &pane_fs),
+            "ツリーの対象 FS はノード由来。ペインのカレントを使ってはならない（#1545）"
+        );
+        assert_eq!(
+            path,
+            PathBuf::from("C:\\dir\\sub"),
+            "ローカルは境界形もロッシー形も同じ（従来経路の非回帰）"
+        );
+    }
+
+    /// #1527 / #1545: FS を解決できないノードでは対象を返さない＝ダイアログを開かない。
+    ///
+    /// 接続型やアーカイブは（接続情報・実体が無いテストでは）解決に失敗する。この経路が
+    /// `None` を返さずパスだけで進むと、解決できていない FS 相当へ正規 URL や
+    /// `書庫.zip\内部パス` を投げることになる（#870 / #963）。
+    ///
+    /// なお「境界形のパスを渡すこと」自体は、対象パスを FS 解決と**同じ `VirtualPath`** から
+    /// `fs_boundary_path()` で導く構造で保証している（ロッシー形を取る経路をこの関数から無くした）。
+    /// 境界形とロッシー形が食い違う FS はプロセス内で解決できないため、その分岐は実機検証で確かめる。
+    #[test]
+    fn tree_timestamp_target_is_none_when_fs_cannot_be_resolved() {
+        for path in [
+            "sftp://user@host:22/upload/sub",
+            "webdav://user@host:8080/dav/docs",
+            "archive:///C:/a.zip!/inner/leaf",
+        ] {
+            let mut state = create_test_state();
+            select_tree_node_at(&mut state, path, "sub");
+
+            assert!(
+                FilePropertiesController::tree_timestamp_target(&mut state, null_window())
+                    .is_none(),
+                "FS を解決できない {path} で対象を返してはならない"
+            );
+        }
+    }
+
+    /// #1527: セクション見出しとクラウド疑似ルートは実体を持たないので対象にしない。
+    ///
+    /// 弾かないと `pinned://` のような文字列がローカル FS へ解決され、見出しを選んだだけで
+    /// タイムスタンプ変更ダイアログが開く。
+    #[test]
+    fn tree_timestamp_target_rejects_pseudo_root_nodes() {
+        for path in [
+            "drives://",
+            "cloud://",
+            "pinned://",
+            "onedrive-root://",
+            "sharepoint-root://",
+        ] {
+            let mut state = create_test_state();
+            select_tree_node_at(&mut state, path, "見出し");
+
+            assert!(
+                FilePropertiesController::tree_timestamp_target(&mut state, null_window())
+                    .is_none(),
+                "疑似ノード {path} を対象にしてはならない"
+            );
+        }
+    }
+
+    /// #1527: ツリー未選択（ツリー自体が無い場合も含む）は対象なし。
+    #[test]
+    fn tree_timestamp_target_without_selection_is_none() {
+        let mut state = create_test_state();
+
+        assert!(
+            FilePropertiesController::tree_timestamp_target(&mut state, null_window()).is_none(),
+            "選択ノードが無ければ対象は決まらない"
+        );
+    }
+
+    /// #1527: タイムスタンプ変更に対応しない FS のノードでは、ダイアログもジョブも出さずに
+    /// 能力判定で止まる（`MockFileSystem` の `timestamp_change_support` は既定の `None`）。
+    ///
+    /// ツリーの `T` がリスト版と同じ能力判定を通ること＝入口ごとに条件が割れないことの確認。
+    #[test]
+    fn tree_timestamp_on_unsupported_fs_submits_no_job() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+        let mut state = create_test_state_with_fs(fs.clone());
+        select_tree_node_at(&mut state, "C:\\dir", "dir");
+
+        FilePropertiesController::handle_update_tree_timestamp(&mut state, null_window());
+
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::UpdateTimestamps(_))),
+            "非対応 FS でタイムスタンプを書き換えてはならない: {:?}",
+            fs.get_calls()
         );
     }
 
