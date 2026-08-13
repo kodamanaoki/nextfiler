@@ -549,6 +549,10 @@ impl DialogState {
         // 別セッションが一覧を書き換えていても同じ接続に留まる。
         self.pending_selection = Some(row.profile.credential_key());
         self.with_service(|service| service.disconnect(&row));
+        // 切断もペインへ反映させる。キャッシュから外すだけでは、その接続を開いているペインが
+        // 掴んだままの FS を使い続ける——WebDAV / S3 は HTTP クライアントごと保持しているので、
+        // 一覧は「未接続」なのに実際には繋がったまま操作できてしまう。
+        self.invalidated.push(row.profile.clone());
     }
 
     /// 「削除」: 何を消すかを確認したうえで、接続設定・資格情報・TOFU 記録まで消す。
@@ -733,11 +737,11 @@ impl DialogHandler for DialogState {
 pub struct ConnectionsDialogResult {
     /// 新規接続が成立した場合の接続先（呼び出し側がそこへ移動する）。
     pub outcome: Option<ConnectOutcome>,
-    /// 削除して**もう使えなくなった**エンドポイント（編集で置き換えられた旧接続を含む）。
+    /// このダイアログで**手放した**エンドポイント（切断・削除・編集で置き換えられた旧接続）。
     ///
-    /// 削除は保存済みの設定・資格情報・TOFU 記録を消すが、**ペインが既に掴んでいる
-    /// `Arc<dyn FileSystem>` までは無効化できない**。特に WebDAV / S3 は HTTP クライアントが
-    /// 資格情報を保持したままなので、消したはずの接続をそのまま操作し続けられてしまう。
+    /// ホルダーのキャッシュから外しても、**ペインが既に掴んでいる `Arc<dyn FileSystem>` までは
+    /// 無効化できない**。特に WebDAV / S3 は HTTP クライアントが資格情報ごと生きているため、
+    /// 切断後も「未接続」表示のまま操作でき、削除後も消したはずの資格情報で通信できてしまう。
     /// 呼び出し側はこの一覧を見て、該当するペインをその場から離脱させる。
     pub invalidated: Vec<ConnectionProfile>,
 }

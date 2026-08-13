@@ -334,14 +334,13 @@ impl ConnectionRegistry for S3Connections {
     /// S3 は証明書 TOFU を持たない（公的 CA の検証に委ねる）ため、消すのはプロファイルと
     /// 資格情報の 2 点。
     ///
-    /// **プロファイルは最後に消す。** 先に消すと、資格情報の削除が失敗したときに一覧から行だけが
-    /// 消えて再試行できなくなり、消したかったシークレットキーが孤児として残る。
+    /// 資格情報を先に消し、**失敗したらプロファイルは残したまま中断する**。プロファイルを先に
+    /// （あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から同じ操作をやり直せなく
+    /// なり、消したかったシークレットキーが孤児として残る。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
-        let credential_result = self.repository.delete_credential(profile);
-        let profile_result = self.repository.delete_profile(profile);
-        credential_result.and(profile_result)
+        self.repository.delete_credential(profile)?;
+        self.repository.delete_profile(profile)
     }
 }
 

@@ -269,32 +269,20 @@ impl ConnectionRegistry for SftpConnections {
         }
     }
 
-    /// **プロファイルは最後に消す。** 先に消すと、資格情報やホスト鍵の削除が失敗したときに
-    /// 一覧から行だけが消えて再試行できなくなり、消したかった秘密情報が孤児として残る。
-    /// 順序を逆にしておけば、途中で失敗しても行は残るので同じ操作をやり直せる（削除は冪等）。
+    /// 秘密情報とホスト鍵を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    ///
+    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
+    /// 同じ操作をやり直せなくなり、消したかった資格情報やホスト鍵が孤児として残る。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
-        let mut first_error = None;
-        let mut record = |result: Result<(), AppError>| {
-            if let Err(e) = result
-                && first_error.is_none()
-            {
-                first_error = Some(e);
-            }
-        };
-        record(self.repository.delete_credential(profile));
+        self.repository.delete_credential(profile)?;
         if let Some(port) = profile.port {
             // known_hosts のキーも `host:port` だが、SFTP の identity は (sftp, host, port) で
             // ストアを使うのも SFTP だけなので、同じキーを共有する別プロファイルは存在しない
             // （FTP / WebDAV は 2 スキームで 1 ストアを共有するため巻き添えの判定が要る）。
-            record(self.known_hosts.remove(&profile.host, port));
+            self.known_hosts.remove(&profile.host, port)?;
         }
-        record(self.repository.delete_profile(profile));
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.repository.delete_profile(profile)
     }
 }
 

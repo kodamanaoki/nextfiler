@@ -251,32 +251,21 @@ impl ConnectionRegistry for FtpConnections {
         }
     }
 
-    /// **プロファイルは最後に消す。** 先に消すと、資格情報や TOFU の削除が失敗したときに
-    /// 一覧から行だけが消えて再試行できなくなり、消したかった秘密情報が孤児として残る。
-    /// 順序を逆にしておけば、途中で失敗しても行は残るので同じ操作をやり直せる（削除は冪等）。
+    /// 秘密情報と信頼記録を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    ///
+    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
+    /// 同じ操作をやり直せなくなり、消したかった資格情報や信頼記録が孤児として残る。順序と
+    /// 中断をそろえておけば、失敗しても行が残るので再実行できる（各削除は冪等）。
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
-        // 途中で失敗しても残りの後始末は進める（消せるものは消す）。
-        let mut first_error = None;
-        let mut record = |result: Result<(), AppError>| {
-            if let Err(e) = result
-                && first_error.is_none()
-            {
-                first_error = Some(e);
-            }
-        };
-        record(self.repository.delete_credential(profile));
+        self.repository.delete_credential(profile)?;
         if let Some(port) = profile.port
             && !trust_record_is_shared_with_other_profile(&self.repository.load_all(), profile)
         {
             // 証明書 TOFU は `ftp` / `ftps` で 1 つのストアを共有する（キーは host:port）。
-            record(self.trusted_certs.remove(&profile.host, port));
+            self.trusted_certs.remove(&profile.host, port)?;
         }
-        record(self.repository.delete_profile(profile));
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.repository.delete_profile(profile)
     }
 }
 
@@ -380,6 +369,34 @@ mod tests {
         // 対照: その ftps も消せば、共有する相手がいなくなるので記録も消える。
         ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 21, "u", true)).unwrap();
         assert!(h.trusted_certs().get(TEST_HOST, 21).is_none());
+    }
+
+    #[test]
+    fn test_forget_keeps_the_profile_when_the_trust_record_cannot_be_removed() {
+        // 先行する削除が失敗したらプロファイルは残す。消えてしまうと一覧から行が無くなり、
+        // UI から同じ操作をやり直せなくなる（＝孤児になった秘密情報を消す手段が無くなる）。
+        let dir = tempfile::tempdir().unwrap();
+        let certs_path = dir.path().join("ftp_trusted_certs.json");
+        let trusted_certs = Arc::new(TrustedCertsStore::with_path(certs_path.clone()));
+        let repository = FtpConnectionRepository::with_profile_path(dir.path().join("ftp.json"));
+        let h = FtpConnections::with_parts(trusted_certs, repository);
+
+        h.register(TEST_HOST, 990, "u", true, test_credential(), false)
+            .unwrap();
+        h.trust_cert(TEST_HOST, 990, "SHA256:ABC").unwrap();
+
+        // 信頼ストアの保存先をディレクトリに差し替えて、書き込みだけを失敗させる。
+        std::fs::remove_file(&certs_path).unwrap();
+        std::fs::create_dir(&certs_path).unwrap();
+
+        let result = ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 990, "u", true));
+
+        assert!(result.is_err(), "書き込み失敗はエラーとして伝わること");
+        assert_eq!(
+            ConnectionRegistry::list(&h).len(),
+            1,
+            "プロファイルは残り、削除をやり直せること"
+        );
     }
 
     #[test]

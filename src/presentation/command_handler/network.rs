@@ -338,15 +338,23 @@ impl NetworkHandler {
         Self::navigate_after_connect(window, state, result.outcome);
     }
 
-    /// 削除された接続を開いているペインをホームへ退避させる（#1329）。
+    /// 切断・削除で手放した接続を開いているペインをホームへ退避させる（#1329）。
     ///
-    /// 削除は保存済みの設定・資格情報・TOFU 記録を消すが、**ペインが既に掴んでいる
-    /// `Arc<dyn FileSystem>` までは無効化できない**。SFTP / FTPS は信頼記録が消えたぶん
-    /// 次の再接続で弾かれるが、平文 FTP・WebDAV・S3 はメモリ上の資格情報でそのまま操作を
-    /// 続けられてしまう。「消した接続の上に居座らせない」ためにその場から離す。
+    /// ホルダーのキャッシュから外しても、**ペインが既に掴んでいる `Arc<dyn FileSystem>` までは
+    /// 無効化できない**。SFTP / FTPS は削除で信頼記録が消えたぶん次の再接続で弾かれるが、
+    /// 平文 FTP・WebDAV・S3 はメモリ上の資格情報でそのまま操作を続けられてしまう。「手放した
+    /// 接続の上に居座らせない」ためにその場から離す。
     ///
-    /// 対象は各ペインの**アクティブなタブ**。背面タブは切り替えた時点で改めて解決されるため
-    /// ここでは動かさない（動かすと利用者が開いた覚えのないタブが勝手に移動する）。
+    /// # 届く範囲（未解決の穴）
+    ///
+    /// 対象は各ペインの**アクティブなタブだけ**。背面タブは自分の [`Navigator`] が旧 FS を
+    /// 保持したままで、切り替え時の `prepare_refresh` はそれをそのまま要求に載せる（＝再解決
+    /// されない）。実行中のジョブも同様に旧 FS を握り続ける。全 consumer へ届かせるには
+    /// FS 側に retired 状態を持たせるか `Navigator` を再解決させる必要があり、これは
+    /// クラウドのログアウト（`cloud_fs` を `None` にしてもペインは旧 `Arc` を使い続ける）と
+    /// 同じ構造の穴なので、別 Issue として切り出す。
+    ///
+    /// [`Navigator`]: crate::application::navigator::Navigator
     fn leave_invalidated_panes(
         window: HWND,
         state: &mut WindowState,
@@ -370,7 +378,7 @@ impl NetworkHandler {
             let home = crate::domain::virtual_path::VirtualPath::from_string(
                 crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH,
             );
-            log::info!("connection removed while pane {index} was open on it; going home");
+            log::info!("connection released while pane {index} was open on it; going home");
             NavigationController::navigate_to_path(state, window, index, home, None);
         }
     }
