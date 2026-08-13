@@ -2887,6 +2887,40 @@ mod tests {
         assert!(!enabled(menu::IDM_TOOLS_OPEN_TERMINAL, &cloud));
     }
 
+    /// 「カレントフォルダーを外部で開く」3 コマンド（#877 / #1360）は**同じ**有効条件で動く。
+    ///
+    /// コントローラー側は 3 つとも同じ `open_current_folder_with` を通り、押したときの
+    /// ローカル判定を 1 か所で共有している。ここが割れると「メニューには出るのに押すと
+    /// 警告トースト」というコマンドが混ざる——しかも割れた側だけが黙って壊れるので、
+    /// 個別に条件を書くのではなく**3 つが一致すること**を固定する。
+    ///
+    /// 管理者版の条件を「昇格できるか」で絞らないのも意図的。UAC の可否はポリシーでも
+    /// 変わり、押してみるまで分からないので、先読みしてグレーアウトすると外れる。
+    #[test]
+    fn every_open_current_folder_command_shares_the_same_condition() {
+        const OPEN_CURRENT_FOLDER: &[usize] = &[
+            menu::IDM_TOOLS_OPEN_TERMINAL,
+            menu::IDM_TOOLS_OPEN_TERMINAL_ADMIN,
+            menu::IDM_TOOLS_OPEN_IN_EXPLORER,
+        ];
+
+        // 選択の有無は問わない（対象はカレントフォルダー）。ローカルでなければ全部無効。
+        let no_target = CommandContext {
+            has_target: false,
+            ..full()
+        };
+        let cloud = CommandContext {
+            local_dest: false,
+            ..full()
+        };
+
+        for &id in OPEN_CURRENT_FOLDER {
+            assert!(enabled(id, &full()), "{id} がローカルで無効になっている");
+            assert!(enabled(id, &no_target), "{id} が選択の有無を見ている");
+            assert!(!enabled(id, &cloud), "{id} が非ローカルで有効のまま");
+        }
+    }
+
     #[test]
     fn paste_needs_a_real_destination() {
         // 検索結果ロケーション（#482）は base FS 由来で writable == true になるが、書き込み先の
