@@ -1712,15 +1712,10 @@ mod tests {
         #[test]
         fn every_chord_in_the_domain_is_classified() {
             let domain = domain();
-            let total: usize = [
-                Class::Bound,
-                Class::Reserved,
-                Class::Fallback,
-                Class::Free,
-            ]
-            .into_iter()
-            .map(|c| classified(c).len())
-            .sum();
+            let total: usize = [Class::Bound, Class::Reserved, Class::Fallback, Class::Free]
+                .into_iter()
+                .map(|c| classified(c).len())
+                .sum();
             let unique: BTreeSet<String> =
                 domain.iter().copied().map(parse::format_chord).collect();
             assert_eq!(

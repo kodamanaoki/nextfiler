@@ -3,13 +3,13 @@
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 use crate::presentation::keyboard::binding;
-use crate::presentation::keyboard::key_mapping;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
     filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
     tree_view::TreeViewKeyHandler,
 };
+use crate::presentation::keyboard::key_mapping;
 use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
@@ -252,13 +252,12 @@ impl KeyEventFilter {
             // その chord へ明示的に割り当てたときだけ消費し、無ければ従来どおり既定処理
             // （F10 = メニューバー起動、Shift+F10 = DefWindowProc が生む WM_CONTEXTMENU）へ委ねる。
             if !alt_down {
-                let scope = match unsafe {
-                    self.determine_active_control(state, focus_hwnd, message)
-                } {
-                    ActiveControl::ListView => Some(binding::Scope::List),
-                    ActiveControl::TreeView => Some(binding::Scope::Tree),
-                    _ => None,
-                };
+                let scope =
+                    match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
+                        ActiveControl::ListView => Some(binding::Scope::List),
+                        ActiveControl::TreeView => Some(binding::Scope::Tree),
+                        _ => None,
+                    };
                 if let Some(scope) = scope
                     && key_mapping::intercept_pass_through_key(
                         vkey,
@@ -681,7 +680,10 @@ mod tests {
             let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider.clone()));
             let consumed =
                 unsafe { filter.process_keydown(&syskey_msg_without_alt(lv_hwnd, VK_F10.0)) };
-            assert!(!consumed, "未割当の F10（shift={shift}）は既定処理へ委ねるべき");
+            assert!(
+                !consumed,
+                "未割当の F10（shift={shift}）は既定処理へ委ねるべき"
+            );
             assert!(provider.take_sent().is_empty());
         }
     }

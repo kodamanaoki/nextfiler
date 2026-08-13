@@ -272,12 +272,7 @@ mod tests {
     #[test]
     fn pass_through_keys_are_stolen_only_on_an_exact_default_binding() {
         for vkey in [
-            VK_UP.0,
-            VK_DOWN.0,
-            VK_LEFT.0,
-            VK_RIGHT.0,
-            VK_PRIOR.0,
-            VK_NEXT.0,
+            VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_PRIOR.0, VK_NEXT.0,
         ] {
             for ctrl in [false, true] {
                 for shift in [false, true] {
@@ -294,8 +289,7 @@ mod tests {
                         handler.handle(vkey, ctrl, &state, &msg, &provider),
                         provider.take_sent(),
                     );
-                    let is_tab_op =
-                        ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
+                    let is_tab_op = ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
                     let expected = if is_tab_op {
                         Outcome::Forward(vkey)
                     } else {

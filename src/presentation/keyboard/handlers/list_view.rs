@@ -382,13 +382,7 @@ mod tests {
         // `F10` は WM_SYSKEYDOWN 経路（`key_event_filter`）なのでここには来ないが、
         // 万一 WM_KEYDOWN で来ても奪わないことまで固定しておく。
         let keys = [
-            VK_UP.0,
-            VK_DOWN.0,
-            VK_LEFT.0,
-            VK_RIGHT.0,
-            VK_PRIOR.0,
-            VK_NEXT.0,
-            VK_F10.0,
+            VK_UP.0, VK_DOWN.0, VK_LEFT.0, VK_RIGHT.0, VK_PRIOR.0, VK_NEXT.0, VK_F10.0,
         ];
         for vkey in keys {
             for ctrl in [false, true] {
@@ -408,8 +402,7 @@ mod tests {
                     );
                     // 既定表にあるのはタブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` だけ
                     // （`Ctrl+Shift+PageUp` は完全一致しないので素通し）。
-                    let is_tab_op =
-                        ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
+                    let is_tab_op = ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
                     let expected = if is_tab_op {
                         Outcome::Forward(vkey)
                     } else {
