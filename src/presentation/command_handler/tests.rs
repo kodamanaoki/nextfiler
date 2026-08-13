@@ -33,6 +33,22 @@ impl ListDirectoryNotifier for CapturingListNotifier {
     }
 }
 
+/// [`CapturingListNotifier`] にペイン番号を添えたもの（#1393）。2 ペインが同時に動くコマンドで
+/// 「どのペインがどのパスへ行ったか」を観測する。
+struct PaneCapturingListNotifier {
+    tx: Mutex<mpsc::Sender<(usize, VirtualPath)>>,
+}
+
+impl ListDirectoryNotifier for PaneCapturingListNotifier {
+    fn notify_list_complete(&self, completion: ListDirCompletion) {
+        let _ = self
+            .tx
+            .lock()
+            .unwrap()
+            .send((completion.pane_index, completion.path));
+    }
+}
+
 struct TestSetup {
     state: WindowState,
     /// ペインの現在 FS でもある `MockFileSystem`。読み出す中身を仕込む用（#643）。
@@ -206,10 +222,36 @@ impl TestSetup {
         notifier: Arc<crate::tests::mocks::CapturingFileOperationNotifier>,
     ) -> mpsc::Receiver<VirtualPath> {
         let (tx, rx) = mpsc::channel();
+        self.attach_job_manager_listing(
+            notifier,
+            Arc::new(CapturingListNotifier { tx: Mutex::new(tx) }),
+        );
+        rx
+    }
+
+    /// 列挙要求を**どのペインへ投入したか込み**で観測する（#1393）。
+    ///
+    /// [`attach_job_manager`](Self::attach_job_manager) はパスしか流さないため、2 ペインが
+    /// 同時に動くコマンド（交換）では「どちらのペインがどちらのパスへ行ったか」を固定できない。
+    /// 完了通知は並行するジョブ間で到着順が決まらないので、`pane_index` を鍵にして突き合わせる。
+    fn attach_job_manager_per_pane(&mut self) -> mpsc::Receiver<(usize, VirtualPath)> {
+        let (tx, rx) = mpsc::channel();
+        self.attach_job_manager_listing(
+            Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new()),
+            Arc::new(PaneCapturingListNotifier { tx: Mutex::new(tx) }),
+        );
+        rx
+    }
+
+    fn attach_job_manager_listing(
+        &mut self,
+        notifier: Arc<crate::tests::mocks::CapturingFileOperationNotifier>,
+        list_notifier: Arc<dyn ListDirectoryNotifier>,
+    ) {
         self.state.services.job_manager = Some(JobManager::new_with_ui_delegate(
             notifier,
             Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
-            Arc::new(CapturingListNotifier { tx: Mutex::new(tx) }),
+            list_notifier,
             Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
             Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
@@ -218,7 +260,6 @@ impl TestSetup {
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
         ));
-        rx
     }
 }
 
@@ -554,6 +595,91 @@ fn pane_sync_does_nothing_when_both_panes_are_already_on_the_same_path() {
     );
 }
 
+/// [`menu::IDM_PANE_SWAP`] で 2 ペインが**互いのパスへ**ナビゲートすること（#1393）。
+///
+/// 「合わせる」（#869）との違いはここだけなので、片側だけ動く / 両方が同じパスへ揃う実装を
+/// 落とせるよう、どのペインがどのパスへ行ったかを `pane_index` で突き合わせる。
+#[test]
+fn pane_swap_navigates_each_pane_to_the_other_path() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let active_path = setup.state.ui.pane_manager.panes[0]
+        .get_current_path()
+        .clone();
+    let other_path = setup.state.ui.pane_manager.panes[1]
+        .get_current_path()
+        .clone();
+    let requested = setup.attach_job_manager_per_pane();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_SWAP as u32);
+    assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
+
+    // 2 本の列挙ジョブは並行して走るため到着順は決まらない。ペイン番号を鍵にして集める。
+    let mut requested_by_pane = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (pane_index, path) = requested
+            .recv_timeout(Duration::from_secs(5))
+            .expect("両ペインへ列挙要求が投入されるべき");
+        assert!(
+            requested_by_pane.insert(pane_index, path).is_none(),
+            "同じペインへ 2 回投入されている（もう一方が動いていない）"
+        );
+    }
+    assert_eq!(
+        requested_by_pane.get(&0),
+        Some(&other_path),
+        "アクティブペインは逆ペインのパスへ移るべき"
+    );
+    assert_eq!(
+        requested_by_pane.get(&1),
+        Some(&active_path),
+        "逆ペインはアクティブペインのパスへ移るべき"
+    );
+    for index in [0, 1] {
+        assert!(
+            setup.state.ui.pane_manager.panes[index]
+                .active_tab()
+                .in_flight_listing
+                .is_some(),
+            "ペイン {index} のアクティブタブに列挙ジョブが載るべき"
+        );
+    }
+    assert_eq!(
+        setup.state.ui.pane_manager.active_pane_index(),
+        0,
+        "交換でアクティブペインは移らないべき"
+    );
+}
+
+/// 既に同じパスを開いている 2 ペインでは、交換しても列挙を投入しないこと（#1393）。
+/// 見た目が変わらないのに両ペインの履歴だけが伸びるのを防ぐ短絡を固定する。
+#[test]
+fn pane_swap_does_nothing_when_both_panes_are_already_on_the_same_path() {
+    let mut setup = TestSetup::new();
+    setup.make_dual_panes("C:\\test_dir");
+    let other_path = setup.state.ui.pane_manager.panes[1]
+        .get_current_path()
+        .clone();
+    crate::presentation::windows::window_state::NavigationController::set_path(
+        &mut setup.state,
+        0,
+        other_path,
+    )
+    .expect("アクティブペインを逆ペインと同じパスへ寄せられるべき");
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_PANE_SWAP as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+    assert!(
+        requested_paths
+            .recv_timeout(Duration::from_millis(200))
+            .is_err(),
+        "同一パスなら列挙要求は飛ばないべき"
+    );
+}
+
 /// 履歴を 2 段積んでからアクティブペインを `C:\test_dir` へ戻す（#900 のテスト前提）。
 ///
 /// 初期パス `C:\` は `MockFileSystem` に実体が無く列挙できないため、履歴の起点には使えない。
@@ -661,15 +787,20 @@ fn nav_forward_without_history_falls_back_to_refreshing_the_current_path() {
     assert_eq!(requested, current, "現在パスの再列挙にとどまるべき");
 }
 
-/// シングルペイン表示では同期先が無いため、コマンドは消費するがナビゲートしないこと（#869）。
+/// シングルペイン表示では相手のペインが無いため、コマンドは消費するがナビゲートしないこと
+/// （同期は #869、交換は #1393）。どちらもトーストで知らせて何もしない。
 #[test]
-fn pane_sync_does_nothing_in_single_pane_view() {
+fn pane_sync_and_swap_do_nothing_in_single_pane_view() {
     let mut setup = TestSetup::new();
     let requested_paths = setup.attach_job_manager();
     let window = HWND(std::ptr::null_mut());
     assert_eq!(setup.state.ui.pane_manager.panes.len(), 1);
 
-    for id in [menu::IDM_PANE_SYNC_TO_OTHER, menu::IDM_PANE_SYNC_FROM_OTHER] {
+    for id in [
+        menu::IDM_PANE_SYNC_TO_OTHER,
+        menu::IDM_PANE_SYNC_FROM_OTHER,
+        menu::IDM_PANE_SWAP,
+    ] {
         let res = NavigationHandler::handle(window, &mut setup.state, id as u32);
         assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
     }

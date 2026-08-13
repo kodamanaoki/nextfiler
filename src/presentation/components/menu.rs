@@ -325,6 +325,10 @@ define_menu_ids! {
     /// `Shift+O`: アクティブペインを逆ペインのパスへ合わせる（#869）。
     /// [`IDM_PANE_SYNC_TO_OTHER`] の逆方向。
     IDM_PANE_SYNC_FROM_OTHER;
+    /// 左右ペインの表示内容を交換する（#1393、Total Commander の `cm_Exchange` 相当）。
+    /// 合わせるだけの [`IDM_PANE_SYNC_TO_OTHER`] / [`IDM_PANE_SYNC_FROM_OTHER`] と違い、
+    /// 2 ペインが**互いのパスへ**移動する。既定キーは持たない。
+    IDM_PANE_SWAP;
 
     /// `G`: パターン一括マーク（#860）。Omnibar のマークモードを起動し、確定した
     /// ワイルドカードパターンに該当する行をまとめてマークする。既存のマークは保持する。
