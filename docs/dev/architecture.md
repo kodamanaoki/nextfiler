@@ -471,7 +471,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `crud.rs`                | ファイル/フォルダーの作成・リネーム・削除      |
 | `transfer.rs`            | ファイルのコピー・移動操作（`IFileOperation`） |
 | `archive.rs`             | アーカイブ関連操作（`CompressibleFileSystem` の実装） |
-| `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/復元） |
+| `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/ごみ箱の復元・恒久削除） |
 | `progress_sink.rs`       | `IFileOperationProgressSink` による進捗・実宛先の捕捉 |
 | `validation.rs`          | ファイル名バリデーション（予約語チェック等） |
 | `win32_error_codes.rs`   | シェル操作のキャンセルを示す HRESULT 定数と判定ヘルパー |

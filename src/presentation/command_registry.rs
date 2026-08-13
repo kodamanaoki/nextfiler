@@ -276,6 +276,23 @@ fn needs_writable(ctx: &CommandContext) -> bool {
 fn needs_writable_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.target_writable
 }
+/// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600）。
+///
+/// [`needs_writable_target`] に**ごみ箱を足したもの**。ごみ箱の項目は `WritableFileSystem` を
+/// 通らない（`ShellFileSystem` は `as_writable()` を持たない）が、シェルの `delete` verb で
+/// 恒久削除できる——実測でごみ箱項目が持つ verb は `undelete` / `cut` / `delete` /
+/// `properties` の 4 つで、SFGAO にも `SFGAO_CANDELETE` が立つ（#1564 の実測表）。
+///
+/// **リネームと一括リネームは [`needs_writable_target`] のまま据え置く**。`rename` verb は
+/// ごみ箱項目に存在せず、有効にしても「押せるのに実らない」を作るだけになる。同じ理由で
+/// 移動・複製・タイムスタンプも足さない。
+///
+/// ごみ箱では通常削除も恒久削除として実行する（既にごみ箱にある項目をごみ箱へ送る意味が無い。
+/// Explorer も同じ）。その分岐は実行側（`FileOperationController::handle_delete_selection`）が
+/// 持ち、ここは「消せるか」だけを答える。
+fn needs_deletable_target(ctx: &CommandContext) -> bool {
+    needs_writable_target(ctx) || needs_recycle_bin_target(ctx)
+}
 /// 親フォルダーがあるときだけ有効（上へ）。
 fn needs_parent(ctx: &CommandContext) -> bool {
     ctx.has_parent
@@ -582,7 +599,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_target,
+        enabled: needs_deletable_target,
         checked: None,
     },
     Command {
@@ -596,7 +613,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_target,
+        enabled: needs_deletable_target,
         checked: None,
     },
     Command {
@@ -2645,11 +2662,15 @@ mod tests {
     ///
     /// アーカイブ（読み取り専用 FS）をコンテンツペインで開いているときの状態を作る——
     /// `command_context` はこのフォーカスで `target_writable` に `writable` を流す。
+    ///
+    /// **`in_recycle_bin` も落とす**（#1600）。削除系はごみ箱でも有効になったので、`full()` の
+    /// 「ごみ箱を開いている」を残したままだとアーカイブの状態を表さない。
     #[test]
     fn read_only_target_blocks_write_commands() {
         let ctx = CommandContext {
             writable: false,
             target_writable: false,
+            in_recycle_bin: false,
             ..full()
         };
         // カレントへ直接書くもの（#873 の貼り付け・新規フォルダー / ファイル）。
@@ -3506,6 +3527,44 @@ mod tests {
         };
         assert!(!enabled(menu::IDM_EDIT_RESTORE, &no_target));
         assert!(enabled(menu::IDM_EDIT_RESTORE_ALL, &no_target));
+    }
+
+    /// ごみ箱の中では、対象を書ける場所でなくても**削除系だけ**が有効になる（#1600）。
+    ///
+    /// ごみ箱を開いているときの実際の文脈を作る——`ShellFileSystem` は `as_writable()` を
+    /// 持たないので、`command_context` は `writable` / `target_writable` に偽を流す。この状態で
+    /// 削除・完全削除が押せないと「ごみ箱を空にする」＝全件しか手段が無くなる（本 Issue）。
+    ///
+    /// **リネーム側も併せて見る**。ごみ箱項目に `rename` verb は無いので、ここまで開くと
+    /// 「押せるのに実らない」を作る。有効条件を緩めた範囲が削除に留まっていることを固定する。
+    #[test]
+    fn delete_commands_are_enabled_inside_the_recycle_bin() {
+        let bin = CommandContext {
+            writable: false,
+            target_writable: false,
+            in_recycle_bin: true,
+            ..full()
+        };
+        for id in [menu::IDM_EDIT_DELETE, menu::IDM_EDIT_DELETE_PERMANENT] {
+            assert!(enabled(id, &bin), "ごみ箱で id={id} が淡色のまま");
+        }
+        for id in [
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_BATCH_RENAME,
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_FILE_DUPLICATE,
+            menu::IDM_FILE_TIMESTAMP,
+        ] {
+            assert!(!enabled(id, &bin), "ごみ箱で id={id} まで開いている");
+        }
+        // 対象が無ければ削除系も無効（ごみ箱を開いているだけでは押せない）。
+        assert!(!enabled(
+            menu::IDM_EDIT_DELETE,
+            &CommandContext {
+                has_target: false,
+                ..bin
+            }
+        ));
     }
 
     /// ごみ箱を空にするのは、ごみ箱を開いていなくても実行できる（対象がカレントではなく

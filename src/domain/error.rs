@@ -205,6 +205,16 @@ pub enum AppError {
     #[error("Failed to restore {0} item(s) from the Recycle Bin")]
     RestoreFailed(usize),
 
+    /// ごみ箱の項目の恒久削除で、対象の一部（または全部）が**ごみ箱に見つからなかった**
+    /// （#1600）。`0` は見つからなかった件数。
+    ///
+    /// 一覧を開いてから実行するまでの間に、Explorer 等が先に消していると起きる。
+    /// **シェルの確認ダイアログで「いいえ」を選んだ場合はここに来ない**——その選択でも
+    /// `IContextMenu::InvokeCommand` は成功を返し、消えたかどうかは戻り値に出ない（実測）。
+    /// キャンセルは失敗ではないので、区別できない以上「見つからなかった」だけを数える。
+    #[error("Failed to permanently delete {0} item(s) from the Recycle Bin")]
+    RecycleBinDeleteFailed(usize),
+
     /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。
     /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
     /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
@@ -288,6 +298,7 @@ impl AppError {
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
             AppError::ShellEnumUnsupported(_) => "error-shell-enum-unsupported",
             AppError::RestoreFailed(_) => "error-restore-failed",
+            AppError::RecycleBinDeleteFailed(_) => "error-recycle-bin-delete-failed",
             AppError::ExternalOpenFailed(_) => "error-external-open",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
@@ -339,6 +350,7 @@ impl AppError {
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone())],
             AppError::ShellEnumUnsupported(name) => vec![("name", name.clone())],
             AppError::RestoreFailed(count) => vec![("count", count.to_string())],
+            AppError::RecycleBinDeleteFailed(count) => vec![("count", count.to_string())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
             AppError::ExternalOpenUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],

@@ -398,11 +398,12 @@ Explorer のごみ箱の検索も平坦。
 更新日時が取れるようになったら（`PKEY_DateDeleted` 等）この宣言を見直す——その合図として、
 `shell_filesystem.rs` の `shell_listings_carry_no_timestamp` が前提を等式で固定してある。
 
-#### 結果項目からの復元
+#### 結果項目からの復元・完全削除
 
 `SearchFileSystem` は `as_shell_actionable()` を基底 FS へ委譲するので、検索結果の項目も
-ごみ箱の一覧と同じ経路（`ShellActionFileSystem::restore_items`）で復元できる。項目の `path` は
-`SIGDN_DESKTOPABSOLUTEPARSING`＝ごみ箱内の実体パスで、一覧から復元するときとまったく同じ形。
+ごみ箱の一覧と同じ経路（`ShellActionFileSystem::restore_items` /
+`ShellActionFileSystem::delete_recycle_bin_items`）で復元・恒久削除できる。項目の `path` は
+`SIGDN_DESKTOPABSOLUTEPARSING`＝ごみ箱内の実体パスで、一覧から操作するときとまったく同じ形。
 
 導線（メニュー・パレットの有効条件、コンテキストメニューの出し分け）は
 `VirtualPath::is_recycle_bin()` の 1 つに乗っており、これが `VirtualPath::Search` の基点を

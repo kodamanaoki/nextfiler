@@ -574,6 +574,31 @@ pub trait ShellActionFileSystem: Send + Sync {
     /// 恒久削除だがアプリ側では確認しない。シェルが件数入りの確認ダイアログと進捗表示を
     /// 出すため、自前の確認を重ねると同じ問いを 2 回することになる。
     fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError>;
+
+    /// ごみ箱内の**選択項目**を恒久削除します（シェルの `delete` verb, #1600）。
+    ///
+    /// 名前を [`WritableFileSystem::delete_items_permanently`] と揃えないのは、**別物だから**。
+    /// あちらは任意の FS の項目をごみ箱を経由せず消す操作で、ごみ箱の中では成立しない
+    /// （`ShellFileSystem` は `as_writable()` を持たない）。同名にすると、どちらを指しているか
+    /// 呼び出し側の型を追わないと分からなくなる。
+    ///
+    /// [`WritableFileSystem::delete_items`](WritableFileSystem::delete_items) ではなくここに
+    /// あるのは、ごみ箱の項目を消せるのがシェル名前空間の verb 経由だけだから。項目の
+    /// 実体パス（`C:\$Recycle.Bin\…\$R…`）をローカル FS で消すと、対になる `$I…`
+    /// （元のパスと削除日時のメタデータ）が取り残される。`ShellFileSystem` に
+    /// `WritableFileSystem` を実装しないのはこの理由に加え、**ごみ箱項目に `rename` verb が
+    /// 無い**ため（実測の verb は `undelete` / `cut` / `delete` / `properties` の 4 つだけ）。
+    ///
+    /// **確認はシェルが出すのでアプリ側では重ねない**（[`empty_recycle_bin`](Self::empty_recycle_bin)
+    /// と同じ扱い）。`CMIC_MASK_FLAG_NO_UI` を立てても確認ダイアログは抑止されない（実測）。
+    /// そのダイアログは「はい」でも「いいえ」でも `InvokeCommand` が `Ok` を返すため、
+    /// **戻り値からキャンセルと成功は区別できない**。`Err` になるのは verb の実行自体に
+    /// 失敗したとき、および `paths` の一部がごみ箱に見つからなかったときだけ。
+    fn delete_recycle_bin_items(
+        &self,
+        paths: &[PathBuf],
+        window: Option<isize>,
+    ) -> Result<(), AppError>;
 }
 
 /// ファイルを外部アプリ／ブラウザで開くための Web URL を提供する能力（#857 / #858）。

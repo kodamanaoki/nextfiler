@@ -106,6 +106,11 @@ pub enum CallLog {
     RestoreAllItems,
     /// `ShellActionFileSystem::empty_recycle_bin`（ごみ箱を空にする、#1326）。
     EmptyRecycleBin,
+    /// `ShellActionFileSystem::delete_recycle_bin_items`（ごみ箱の項目の恒久削除、#1600）。
+    /// [`CallLog::DeleteItemsPermanently`] とは別物——あちらは `WritableFileSystem` 経由で
+    /// ごみ箱を経由せず消す操作で、ごみ箱の中では成立しない（`ShellFileSystem` は
+    /// `as_writable()` を持たない）。どちらが呼ばれたかを取り違えないよう別の記録にする。
+    RecycleBinDelete(Vec<PathBuf>),
     /// `WebOpenableFileSystem::document_url`（実行経路の分岐検証用、#858）。
     DocumentUrl(PathBuf),
     /// `WebOpenableFileSystem::browser_url`（実行経路の分岐検証用、#858）。
@@ -520,6 +525,18 @@ impl ShellActionFileSystem for MockFileSystem {
 
     fn empty_recycle_bin(&self, _window: Option<isize>) -> Result<(), AppError> {
         self.calls.lock().unwrap().push(CallLog::EmptyRecycleBin);
+        Ok(())
+    }
+
+    fn delete_recycle_bin_items(
+        &self,
+        paths: &[PathBuf],
+        _window: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::RecycleBinDelete(paths.to_vec()));
         Ok(())
     }
 }
