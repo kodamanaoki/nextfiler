@@ -1012,7 +1012,8 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
   - 対象は選択項目ではなく**現在フォルダー**である。何も選択していなくても、`..` にカーソルが
     あっても、開く場所は変わらない。
   - 起動先は Windows Terminal（`wt.exe -d <フォルダー>`）→ PowerShell 7（`pwsh`）→
-    Windows PowerShell（`powershell`）の順に試し、最初に起動できたものを使う。Windows Terminal に
+    Windows PowerShell（`powershell`）の順に試し、最初に起動できたものを使う（先頭を飛ばす条件は
+    次項）。Windows Terminal に
     だけフォルダーを引数で渡すのは、それが端末そのものではなく起動役で、作業ディレクトリを
     引き継がず既定プロファイルの開始ディレクトリで開くためである。
   - **Windows の「既定のターミナル アプリ」に従う**（#1503）。利用者が Windows Terminal 以外を
