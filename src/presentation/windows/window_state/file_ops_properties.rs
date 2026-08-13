@@ -123,7 +123,96 @@ impl FilePropertiesController {
     /// toast で通知して開かない。
     pub fn handle_show_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
         let (active_fs, items) = Self::collect_targets(state, pane_index);
+        Self::apply_attribute_change(state, active_fs, items, window);
+    }
 
+    /// ツリーで選択中のノードの属性変更ダイアログを開く（`A` / `IDM_TREE_ATTRIBUTES`, #1620）。
+    /// 以前はハンドラーが空スタブで、キーを消費したうえで何も起きなかった（#1527 と同型の穴）。
+    ///
+    /// リスト版（[`Self::handle_show_properties`]）との違いは**対象の決め方だけ**で、能力判定・
+    /// ダイアログ・ジョブ投入・Undo 記録は同じ [`Self::apply_attribute_change`] を通る。
+    ///
+    /// ダイアログは現在の属性を初期値に取らない（3 状態チェックボックスの初期状態は常に
+    /// 「変更しない」）ので、[`Self::tree_old_attributes`] で問い合わせるのは **Undo の旧属性**
+    /// のためだけ。
+    ///
+    /// 対象外は 2 段。疑似ノード（セクション見出し・クラウド疑似ルート）は [`Self::tree_target`]
+    /// が、**実ドライブのルート**（`C:\`）はこの関数が落とす。どちらも警告トーストで返す。
+    pub fn handle_show_tree_attributes(state: &mut WindowState, window: HWND) {
+        let Some((fs, path)) =
+            Self::tree_target(state, window, crate::fl!("toast-attr-unsupported"))
+        else {
+            return;
+        };
+        // ルート（`C:\` のようなドライブ直下）は対象にしない。ツリーには実ドライブのノードが
+        // 並ぶので、疑似ルートのガードだけでは素通りする。理由は 2 つあり、どちらも実測:
+        //
+        // - **旧属性を取れない**。`FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND` を返す仕様で、
+        //   ルートを検索できない（`local_filesystem::tests::get_item_cannot_read_a_drive_root`
+        //   で固定）。旧属性の唯一の供給元が落ちる以上、この入口では始められない。
+        // - **書けても書かせない**。`GetFileAttributesW(r"C:\")` は `0x16`
+        //   ＝ `HIDDEN | SYSTEM | DIRECTORY` を返す。これを編集させるとドライブ自身の隠し/システム
+        //   属性を書き換えることになり、#1571 で「ドライブの実属性は素通ししない」（`0x16` を
+        //   そのまま使うと一覧からドライブが消える）と決めた方針に反する。
+        //
+        // エラー通知ではなく非対応トーストで返すのは、これが「失敗」ではなく仕様上の対象外だから。
+        // `file_name()` が無いこととルートであることは同値なので、ダイアログの対象ラベルの取得と
+        // 同じ 1 か所で判定する（別々に書くと片方だけ条件がずれる）。
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            Self::toast_warn(state, crate::fl!("toast-attr-unsupported"));
+            return;
+        };
+        let attributes = match Self::tree_old_attributes(&fs, &path) {
+            Ok(a) => a,
+            Err(e) => {
+                Self::notify_error(state, window, &e);
+                return;
+            }
+        };
+        // ツリーに並ぶのはフォルダー相当のノード。`file_type` はこの先の経路では使わない。
+        // **対象のパスは解決済みの境界形のまま**にし、`get_item` が返した形へは差し替えない
+        // （#1545 / #963）。属性が `None` になるのは非対応 FS のときだけで、その場合は合流点の
+        // 能力判定がトーストで止めるためこの値は使われない。
+        let item = FileItem::new(
+            name,
+            path,
+            crate::domain::file_system::FileType::Directory,
+            0,
+            None,
+            attributes.unwrap_or(0),
+        );
+        Self::apply_attribute_change(state, fs, vec![item], window);
+    }
+
+    /// ツリー対象の**旧属性**を求める（#1620）。取れないときは `Err`＝操作を始めない。
+    ///
+    /// 問い合わせるのは属性変更に対応する FS（＝ローカル FS とローカル基底の検索 FS）だけ。
+    /// 非対応 FS はこの先の能力照会でトーストになるだけなので、余計な往復（クラウドなら通信、
+    /// SMB なら UI スレッドのブロック）を投げない。
+    ///
+    /// **ツリーには `FileItem` が無いので、ここが旧属性の唯一の供給元**。取れないまま進むと
+    /// `old_attributes` に 0 を積むしかなく、[`OperationRecord::is_undoable`] は属性側の旧値を
+    /// 見ない（ビット集合に「空」を表す値が無いため, #1621）ので、その `Z` は**全属性クリアを
+    /// 書き戻す**——日時側のような黙った no-op ではなく、能動的な破壊になる。取得失敗は握り潰さず
+    /// 通知して中止する。
+    fn tree_old_attributes(fs: &Arc<dyn FileSystem>, path: &Path) -> Result<Option<u32>, AppError> {
+        let supported = fs
+            .as_writable()
+            .is_some_and(|w| w.supports_attribute_change());
+        if !supported {
+            return Ok(None);
+        }
+        Ok(Some(fs.get_item(path)?.attributes))
+    }
+
+    /// 属性変更の合流点。対象（`items`）と FS はリスト / ツリーそれぞれの入口が決め、ここから先
+    /// （能力判定・ダイアログ・ジョブ投入・Undo 記録）は共通（#1620）。
+    fn apply_attribute_change(
+        state: &mut WindowState,
+        active_fs: Arc<dyn FileSystem>,
+        items: Vec<FileItem>,
+        window: HWND,
+    ) {
         let supported = active_fs
             .as_writable()
             .is_some_and(|w| w.supports_attribute_change());
@@ -182,10 +271,6 @@ impl FilePropertiesController {
         LayoutController::restore_focus(state);
     }
 
-    pub fn handle_show_path_attributes(_state: &mut WindowState, _path: PathBuf, _window: HWND) {
-        // TODO: Implement
-    }
-
     /// タイムスタンプ変更ダイアログ（T キー, #939）。複数選択した項目の作成/更新/アクセス日時を
     /// 個別に「変更する/しない」指定して一括変更する。FS の対応範囲（ローカル=3 種, GD=更新のみ,
     /// その他=非対応）に応じて日時フィールドを無効化する。
@@ -204,7 +289,9 @@ impl FilePropertiesController {
     /// （`local_filesystem::crud::update_timestamps` の `FILE_FLAG_OPEN_REPARSE_POINT`）に
     /// あるので、入口が 1 つ増えても効き続ける（#1274）。
     pub fn handle_update_tree_timestamp(state: &mut WindowState, window: HWND) {
-        let Some((fs, path)) = Self::tree_timestamp_target(state, window) else {
+        let Some((fs, path)) =
+            Self::tree_target(state, window, crate::fl!("toast-timestamp-unsupported"))
+        else {
             return;
         };
         // ツリーは `FileItem` を持たないので、ダイアログ初期値と Undo の旧値に使う
@@ -283,16 +370,21 @@ impl FilePropertiesController {
     /// セクション見出し（`drives://` / `cloud://` / `pinned://`）とクラウド疑似ルートは実体を
     /// 持たないので、FS の能力判定へ進む前に落とす。ここで弾かないとローカル FS へ解決され、
     /// `pinned://` のような文字列を対象にダイアログが開いてしまう。ごみ箱・アーカイブ内・検索
-    /// 結果・タイムスタンプ非対応のクラウドは FS の `timestamp_change_support` が `None` を返す
-    /// ので、[`Self::apply_timestamp_change`] 側の能力判定が同じトーストで拾う。
-    fn tree_timestamp_target(
+    /// 結果・非対応のクラウドは FS の能力照会（`timestamp_change_support` /
+    /// `supports_attribute_change`）で落ちるので、合流点（[`Self::apply_timestamp_change`] /
+    /// [`Self::apply_attribute_change`]）の判定が同じトーストで拾う。
+    ///
+    /// `unsupported_message` は疑似ノードを弾いたときのトースト文言。入口ごとに違うのはこれだけで、
+    /// 対象の決め方そのものは共有する（#1620）。
+    fn tree_target(
         state: &mut WindowState,
         window: HWND,
+        unsupported_message: String,
     ) -> Option<(Arc<dyn FileSystem>, PathBuf)> {
         let vpath = TreeController::get_tree_selected_vpath(state)?;
         if crate::presentation::windows::window_state::tree_controller::is_pseudo_root_vpath(&vpath)
         {
-            Self::toast_warn(state, crate::fl!("toast-timestamp-unsupported"));
+            Self::toast_warn(state, unsupported_message);
             return None;
         }
 
@@ -694,13 +786,26 @@ mod tests {
         select_single_tree_node(state, VirtualPath::from_string(path), file_item(name, path));
     }
 
-    /// #1527: ツリーの `T` は**ノードの `VirtualPath` から解決した FS** を対象にする。
+    /// 疑似ノードを弾いたときのトースト文言だけが入口ごとに違うので、テストからも入口の別を
+    /// 表せるようにしておく（#1620）。
+    fn timestamp_target(
+        state: &mut WindowState,
+        window: HWND,
+    ) -> Option<(Arc<dyn FileSystem>, PathBuf)> {
+        FilePropertiesController::tree_target(
+            state,
+            window,
+            crate::fl!("toast-timestamp-unsupported"),
+        )
+    }
+
+    /// #1527 / #1620: ツリーの `T` / `A` は**ノードの `VirtualPath` から解決した FS** を対象にする。
     ///
     /// ペインのカレント FS を別インスタンスへ差し替えても、ローカルノードの解決結果はルーターの
     /// ローカル provider が持つ FS のままなので、両者はポインタで区別できる（#1545 と同じ型）。
     /// ペイン側を引くと、ツリーが指すパスを別 FS へ投げることになる。
     #[test]
-    fn tree_timestamp_target_resolves_fs_from_the_node() {
+    fn tree_target_resolves_fs_from_the_node() {
         let mut state = create_test_state();
         let pane_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         state.ui.pane_manager.panes[0]
@@ -709,8 +814,8 @@ mod tests {
             .set_current_fs_for_test(pane_fs.clone());
         select_tree_node_at(&mut state, "C:\\dir\\sub", "sub");
 
-        let (fs, path) = FilePropertiesController::tree_timestamp_target(&mut state, null_window())
-            .expect("ローカルノードは対象になること");
+        let (fs, path) =
+            timestamp_target(&mut state, null_window()).expect("ローカルノードは対象になること");
 
         assert!(
             !Arc::ptr_eq(&fs, &pane_fs),
@@ -723,7 +828,7 @@ mod tests {
         );
     }
 
-    /// #1527 / #1545: FS を解決できないノードでは対象を返さない＝ダイアログを開かない。
+    /// #1527 / #1545 / #1620: FS を解決できないノードでは対象を返さない＝ダイアログを開かない。
     ///
     /// 接続型やアーカイブは（接続情報・実体が無いテストでは）解決に失敗する。この経路が
     /// `None` を返さずパスだけで進むと、解決できていない FS 相当へ正規 URL や
@@ -733,7 +838,7 @@ mod tests {
     /// `fs_boundary_path()` で導く構造で保証している（ロッシー形を取る経路をこの関数から無くした）。
     /// 境界形とロッシー形が食い違う FS はプロセス内で解決できないため、その分岐は実機検証で確かめる。
     #[test]
-    fn tree_timestamp_target_is_none_when_fs_cannot_be_resolved() {
+    fn tree_target_is_none_when_fs_cannot_be_resolved() {
         for path in [
             "sftp://user@host:22/upload/sub",
             "webdav://user@host:8080/dav/docs",
@@ -743,8 +848,7 @@ mod tests {
             select_tree_node_at(&mut state, path, "sub");
 
             assert!(
-                FilePropertiesController::tree_timestamp_target(&mut state, null_window())
-                    .is_none(),
+                timestamp_target(&mut state, null_window()).is_none(),
                 "FS を解決できない {path} で対象を返してはならない"
             );
         }
@@ -755,7 +859,7 @@ mod tests {
     /// 弾かないと `pinned://` のような文字列がローカル FS へ解決され、見出しを選んだだけで
     /// タイムスタンプ変更ダイアログが開く。
     #[test]
-    fn tree_timestamp_target_rejects_pseudo_root_nodes() {
+    fn tree_target_rejects_pseudo_root_nodes() {
         for path in [
             "drives://",
             "cloud://",
@@ -767,8 +871,7 @@ mod tests {
             select_tree_node_at(&mut state, path, "見出し");
 
             assert!(
-                FilePropertiesController::tree_timestamp_target(&mut state, null_window())
-                    .is_none(),
+                timestamp_target(&mut state, null_window()).is_none(),
                 "疑似ノード {path} を対象にしてはならない"
             );
         }
@@ -776,11 +879,11 @@ mod tests {
 
     /// #1527: ツリー未選択（ツリー自体が無い場合も含む）は対象なし。
     #[test]
-    fn tree_timestamp_target_without_selection_is_none() {
+    fn tree_target_without_selection_is_none() {
         let mut state = create_test_state();
 
         assert!(
-            FilePropertiesController::tree_timestamp_target(&mut state, null_window()).is_none(),
+            timestamp_target(&mut state, null_window()).is_none(),
             "選択ノードが無ければ対象は決まらない"
         );
     }
@@ -867,6 +970,139 @@ mod tests {
                 "{support:?} では get_item を呼ばない"
             );
         }
+    }
+
+    /// #1620: 属性変更に対応しない FS のノードでは、ダイアログもジョブも出さずに能力判定で止まる
+    /// （`MockFileSystem` の `supports_attribute_change` は既定の `false`）。
+    ///
+    /// ツリーの `A` がリスト版と同じ能力判定を通ること＝入口ごとに条件が割れないことの確認。
+    #[test]
+    fn tree_attributes_on_unsupported_fs_submits_no_job() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+        let mut state = create_test_state_with_fs(fs.clone());
+        select_tree_node_at(&mut state, "C:\\dir", "dir");
+
+        FilePropertiesController::handle_show_tree_attributes(&mut state, null_window());
+
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::SetAttributes(_, _))),
+            "非対応 FS で属性を書き換えてはならない: {:?}",
+            fs.get_calls()
+        );
+    }
+
+    /// #1620 / #1545: ツリーの `A` は**ノード由来の FS** へ問い合わせる（ペインのカレントではない）。
+    ///
+    /// この入口が [`FilePropertiesController::tree_target`] を通っていることの観測点でもある
+    /// （疑似ノードのガードはその共有分＝`tree_target_rejects_pseudo_root_nodes` で測る。テスト
+    /// 状態では疑似ノードが `as_writable() == None` の FS へ解決されるため、入口からはガードの
+    /// 有無を区別できない）。
+    ///
+    /// ノード由来の FS は属性非対応なので、正しく解決していれば合流点のトーストで止まり何も
+    /// 問い合わせない。ペイン側を引くと、属性対応を宣言しつつ必ず失敗する FS へ旧属性を
+    /// 問い合わせることになり、エラー通知が残る。
+    #[test]
+    fn tree_attributes_resolve_fs_from_the_node_not_the_pane() {
+        let node_fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+        let (mut state, dialogs) = create_test_state_observing_dialogs(node_fs);
+        let pane_fs = MockFileSystem::new(vec![]).attribute_change();
+        pane_fs.set_should_fail(true);
+        let pane_fs: Arc<dyn FileSystem> = Arc::new(pane_fs);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_fs_for_test(pane_fs);
+        select_tree_node_at(&mut state, "C:\\dir", "dir");
+
+        FilePropertiesController::handle_show_tree_attributes(&mut state, null_window());
+
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "ツリーの対象 FS はノード由来。ペインのカレントを引いてはならない（#1545）"
+        );
+    }
+
+    /// #1620: 実ドライブのルート（`C:\`）は属性変更の対象にしない。
+    ///
+    /// 疑似ルートのガードは通ってしまう（`C:\` は実在するローカルパス）ので、この入口が自分で
+    /// 落とす。観測点は「FS へ何も問い合わせず、エラー通知も出さない」こと——属性変更に対応し、
+    /// かつ問い合わせれば必ず失敗する FS を据える。ガードを外すと `get_item(r"C:\")` が走り、
+    /// 本番でも `FindFirstFileW` がルートを検索できずエラーモーダルになる
+    /// （`local_filesystem::tests::get_item_cannot_read_a_drive_root` で実測を固定）。
+    #[test]
+    fn tree_attributes_on_a_drive_root_queries_nothing() {
+        let fs = MockFileSystem::new(vec!["C:\\"]).attribute_change();
+        fs.set_should_fail(true);
+        let fs = Arc::new(fs);
+        let (mut state, dialogs) = create_test_state_observing_dialogs(fs.clone());
+        select_tree_node_at(&mut state, "C:\\", "C:");
+
+        FilePropertiesController::handle_show_tree_attributes(&mut state, null_window());
+
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "ドライブルートは FS へ問い合わせる手前で落とす（エラーではなく非対応トースト）"
+        );
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::SetAttributes(_, _))),
+            "ドライブルートの属性を書き換えてはならない: {:?}",
+            fs.get_calls()
+        );
+    }
+
+    /// #1620: ツリーの旧属性は FS の実測値。取れないときは操作を始めない。
+    ///
+    /// ツリーには `FileItem` が無いので `get_item` が唯一の供給元。ここを握り潰して 0 を積むと、
+    /// `is_undoable` は属性側の旧値を見ない（#1621）ため `Z` が**全属性クリアを書き戻す**。
+    /// 日時側のような黙った no-op ではなく能動的な破壊なので、取得失敗は通知して中止する。
+    #[test]
+    fn tree_old_attributes_refuses_to_start_without_the_previous_value() {
+        const READONLY_HIDDEN: u32 = 0x1 | 0x2;
+        let path = Path::new("C:\\dir");
+
+        // 取れる: 実測値をそのまま返す（0 で埋めない）
+        let ok: Arc<dyn FileSystem> = Arc::new(
+            MockFileSystem::new(vec!["C:\\dir"])
+                .attribute_change()
+                .item_attributes(READONLY_HIDDEN),
+        );
+        assert_eq!(
+            FilePropertiesController::tree_old_attributes(&ok, path).unwrap(),
+            Some(READONLY_HIDDEN)
+        );
+
+        // 取得エラー: 握り潰さずそのエラーを返す
+        let failing = MockFileSystem::new(vec!["C:\\dir"])
+            .attribute_change()
+            .item_attributes(READONLY_HIDDEN);
+        failing.set_should_fail(true);
+        let failing: Arc<dyn FileSystem> = Arc::new(failing);
+        assert!(
+            FilePropertiesController::tree_old_attributes(&failing, path).is_err(),
+            "get_item が失敗したら操作を始めてはならない"
+        );
+    }
+
+    /// #1620: 属性変更に対応しない FS では `get_item` を呼ばない。
+    ///
+    /// 能力照会のトーストで止まるだけなので、旧属性は要らない。`should_fail` を立てた FS でも
+    /// `Ok(None)` が返ることが「問い合わせていない」証拠になる（呼んでいれば `Err`）。
+    /// クラウドなら無駄な通信、SMB なら UI スレッドのブロックになる。
+    #[test]
+    fn tree_old_attributes_does_not_query_when_the_value_is_not_needed() {
+        let fs = MockFileSystem::new(vec!["C:\\dir"]);
+        fs.set_should_fail(true);
+        let fs: Arc<dyn FileSystem> = Arc::new(fs);
+
+        assert_eq!(
+            FilePropertiesController::tree_old_attributes(&fs, Path::new("C:\\dir")).unwrap(),
+            None,
+            "属性非対応の FS では get_item を呼ばない"
+        );
     }
 
     /// #1621: 旧値を捕捉できない項目を含むレコードは可逆にならない。

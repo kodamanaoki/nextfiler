@@ -1599,6 +1599,32 @@ fn test_permanently_delete_lone_surrogate_item() {
     );
 }
 
+/// `get_item` はドライブルートの属性を読めない（#1620）。
+///
+/// これはツリーの `A`（属性変更）が**ドライブのルートを対象にしない**根拠そのもの。実装は
+/// `FindFirstFileW` 一本で、Win32 の仕様としてルートディレクトリは検索できない
+/// （実測: `FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND`）。ツリーには実ドライブのノードが
+/// 並ぶので、旧属性の唯一の供給元が落ちるこの経路を入口で塞いでいる
+/// （[`FilePropertiesController::handle_show_tree_attributes`](crate::presentation::windows::window_state::FilePropertiesController)）。
+///
+/// この前提が崩れた（＝ルートも読めるようになった）ら、入口のガードを見直せるのでここが落ちる。
+/// 併せて `GetFileAttributesW` 相当なら読めること（`std::fs::metadata` は成功する）も測り、
+/// 「読む手段が無い」ではなく「この実装では読めない」であることを残す。
+#[test]
+fn get_item_cannot_read_a_drive_root() {
+    let fs = LocalFileSystem::new();
+    let root = std::path::Path::new("C:\\");
+
+    assert!(
+        std::fs::metadata(root).is_ok(),
+        "前提: ルート自体は実在し、別 API なら属性を読める"
+    );
+    assert!(
+        fs.get_item(root).is_err(),
+        "FindFirstFileW はルートを検索できない（読めるようになったら入口のガードを見直す）"
+    );
+}
+
 /// 列挙が返す属性は 0 にならない（#1621）。
 ///
 /// これは属性一括変更の Undo が「旧値が空か」を判定**しない**根拠そのもの。属性ダイアログへ

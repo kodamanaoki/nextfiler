@@ -67,6 +67,13 @@ pub struct MockFileSystem {
     pub timestamp_support: TimestampSupport,
     /// `get_item()` が返す `last_modified`。既定は `None`（＝更新日時を持たない FS 相当）。
     pub item_last_modified: Option<std::time::SystemTime>,
+    /// `supports_attribute_change()` の戻り値。既定は `false`（非対応）。
+    pub attribute_change: bool,
+    /// `get_item()` が返す `attributes`。既定は 0。
+    ///
+    /// ツリー入口の属性変更（#1620）では `FileItem` が無いため、ここが Undo の旧属性の唯一の
+    /// 供給元になる。その経路を固定するために差し替えられるようにしてある。
+    pub item_attributes: u32,
     /// `copy_items` が受け取った `ConflictResolver` が事前承認済みだったか（#940）。
     ///
     /// 本番のローカル FS はこの宣言で OS の上書き確認 UI を出すかどうかを決める。ここを
@@ -197,6 +204,8 @@ impl MockFileSystem {
             drives: Arc::new(Mutex::new(vec!["C:\\".to_string()])),
             timestamp_support: TimestampSupport::None,
             item_last_modified: None,
+            attribute_change: false,
+            item_attributes: 0,
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -210,6 +219,18 @@ impl MockFileSystem {
     /// `get_item()` が返す `last_modified` を差し替える（#1527）。
     pub fn item_last_modified(mut self, t: std::time::SystemTime) -> Self {
         self.item_last_modified = Some(t);
+        self
+    }
+
+    /// `supports_attribute_change()` を `true` にする（#1620）。
+    pub fn attribute_change(mut self) -> Self {
+        self.attribute_change = true;
+        self
+    }
+
+    /// `get_item()` が返す `attributes` を差し替える（#1620）。
+    pub fn item_attributes(mut self, attributes: u32) -> Self {
+        self.item_attributes = attributes;
         self
     }
 
@@ -388,7 +409,7 @@ impl FileSystem for MockFileSystem {
             },
             size,
             self.item_last_modified,
-            0,
+            self.item_attributes,
         ))
     }
 
@@ -570,6 +591,10 @@ impl WritableFileSystem for MockFileSystem {
 
     fn timestamp_change_support(&self) -> TimestampSupport {
         self.timestamp_support
+    }
+
+    fn supports_attribute_change(&self) -> bool {
+        self.attribute_change
     }
 
     /// フラットID系クラウド(Box/GD)模擬（#774）: `flat_id_children` に登録した名前一致を実 id

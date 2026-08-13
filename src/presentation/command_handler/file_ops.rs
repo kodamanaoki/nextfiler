@@ -1,8 +1,7 @@
 use crate::presentation::components::menu;
 use crate::presentation::keyboard::binding;
 use crate::presentation::windows::window_state::{
-    NavigationController, RolesController, StatusUiController, TagController, TreeController,
-    UserCommandController,
+    NavigationController, RolesController, StatusUiController, TagController, UserCommandController,
 };
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
@@ -186,9 +185,9 @@ dispatch_commands! {
         FilePropertiesController::handle_show_tree_properties(state, window);
     }
     menu::IDM_TREE_ATTRIBUTES => {
-        if let Some(path) = TreeController::get_tree_selected_path(state) {
-            FilePropertiesController::handle_show_path_attributes(state, path, window);
-        }
+        // タイムスタンプ側と同じく、対象ノードとその FS・パス形の解決はコントローラー側
+        // （#1620 / #1545）。ロッシー形のパスを渡す経路はこの入口から無くした。
+        FilePropertiesController::handle_show_tree_attributes(state, window);
     }
     menu::IDM_TREE_TIMESTAMP => {
         // 対象ノードとその FS・パス形の解決はコントローラー側（#1527 / #1545）。ツリーは

@@ -2431,7 +2431,9 @@ fn replaces_selected_node(op_type: usize) -> bool {
 /// `VirtualPath` が疑似ルート（`pinned://` 等のセクション見出し・クラウド疑似ルート）か。
 ///
 /// その場改名の可否（[`is_renamable_tree_node`]）のほか、ツリー選択ノードを対象にする
-/// FS 操作の入口（タイムスタンプ変更 = `IDM_TREE_TIMESTAMP`, #1527）でも同じ判定を使う。
+/// FS 操作の入口（タイムスタンプ変更 = `IDM_TREE_TIMESTAMP` #1527 / 属性変更 =
+/// `IDM_TREE_ATTRIBUTES` #1620。どちらも `FilePropertiesController::tree_target` 経由）でも
+/// 同じ判定を使う。
 pub(crate) fn is_pseudo_root_vpath(vpath: &VirtualPath) -> bool {
     match vpath {
         VirtualPath::Physical(p) => crate::domain::virtual_path::is_pseudo_root_path(p),
