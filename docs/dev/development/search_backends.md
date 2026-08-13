@@ -351,15 +351,29 @@ Explorer のごみ箱の検索も平坦。
 
 再帰を止めるだけでは足りない。**基点を `::{645FF040-…}\DeletedFolder` へ下げれば、平坦に
 列挙しても中身が並ぶ**——同じ「戻せないのに『元に戻す』が出る」状態へ、別の入口から到達する
-（PR#1603 のレビュー指摘）。判定に `VirtualPath::is_recycle_bin()` を使うとこれを通してしまう
-ので、基点の判定は必ず `is_recycle_bin_root_parsing_name`（ルート一致）を使う。
+（PR#1603 のレビュー指摘）。基点の判定は `is_recycle_bin_root_parsing_name`（ルート一致）を使う。
 
-**この 2 つの述語は用途で使い分ける。**
+**ただし、この配下形は現状どこにも存在しない**（#1604 の実測, 2026-08-13）。
 
-| 述語 | 配下 | 用途 |
-| --- | --- | --- |
-| `VirtualPath::is_recycle_bin()` | 真 | **文脈**（復元系コマンドの有効条件・コンテキストメニュー）。`search://` の基点まで透過する |
-| `is_recycle_bin_root_parsing_name()` | 偽 | **検索基点として引き受けてよいか**（このバックエンドと `ShellFileSystem::supports_search`） |
+- `SHCreateItemFromParsingName` が `::{645FF040-…}\<名前>` を解決しない（`E_FAIL`。ごみ箱に
+  実在する `$R…` 名を渡しても同じ）。`Shell.Application.NameSpace` でも `null`。
+- 生成側にも無い。ごみ箱の子の解析名は `C:\$Recycle.Bin\{SID}\$R…` という絶対パス
+  （`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）なので、降りた先は `VirtualPath::Physical` になる。
+
+つまりここで塞いでいるのは**到達可能な穴ではなく、将来シェルが配下の解析名を返すように
+なったときの素通し**。前提そのものは `shell_filesystem.rs` の
+`the_shell_does_not_resolve_a_path_below_the_bin` が実 API で固定してあり、落ちたときが
+見直しの合図になる。
+
+**2 つの述語は用途で使い分ける。**比較の中身は同じで、違うのは入力の型と `search://` の扱い。
+
+| 述語 | 入力 | `search://` | 用途 |
+| --- | --- | --- | --- |
+| `VirtualPath::is_recycle_bin()` | `VirtualPath` | **基点まで透過** | **文脈**（復元系コマンドの有効条件・コンテキストメニュー） |
+| `is_recycle_bin_root_parsing_name()` | 生の解析名 | 透過しない | **検索基点として引き受けてよいか**（このバックエンドと `ShellFileSystem::supports_search`） |
+
+基点の判定に透過する側を使ってはいけない。入れ子の `search://search://shell://…`（手打ちで
+到達できる）を引き受けてしまい、解析名でない `search://…` をシェルへ渡すことになる。
 
 #### なぜローカル FS の走査では代われないのか
 

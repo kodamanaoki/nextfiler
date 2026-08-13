@@ -493,19 +493,19 @@ fn test_shell_path_creation_and_display() {
     );
 }
 
-/// ごみ箱判定（#1326）。復元系コマンドの有効条件がこれ 1 つに乗るので、
-/// **ごみ箱に入ったフォルダーの中**（配下）でも真になることまで固定する。
+/// ごみ箱判定（#1326）。復元系コマンドの有効条件がこれ 1 つに乗るので、**ごみ箱そのもの**を
+/// 指す表記のゆれ（大小文字・末尾の区切り）で落ちないことを固定する。
 #[test]
-fn is_recycle_bin_covers_the_bin_and_everything_under_it() {
+fn is_recycle_bin_covers_the_bin_itself() {
     let bin = VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string());
     assert!(bin.is_recycle_bin());
-    // 削除されたフォルダーの中へ降りても復元はできる。
-    assert!(bin.join("DeletedFolder").is_recycle_bin());
     // config から読み戻したパスは小文字で来ることがある。
     assert!(
         VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_lowercase()).is_recycle_bin(),
         "GUID の大小文字で判定が変わってはいけない"
     );
+    // 末尾の区切りだけの違いも同じ場所。
+    assert!(VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\")).is_recycle_bin());
 }
 
 /// ごみ箱**以外**は偽。ここが緩いと、通常フォルダーでも復元がパレットに載る（#1326 の症状）。
@@ -517,45 +517,80 @@ fn is_recycle_bin_rejects_other_locations() {
             .is_recycle_bin()
     );
     // ローカルの実体パス。`$Recycle.Bin` の実体を開いていてもシェル名前空間ではない
-    // （`undelete` verb を持たないので復元はできない）。
+    // （`undelete` verb を持たないので復元はできない）。**ごみ箱の中のフォルダーへ入った
+    // ときのカレントがまさにこの形**（下の `descending_into_a_deleted_folder_lands_on_a_physical_path`）。
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21")).is_recycle_bin());
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(
+            r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA"
+        ))
+        .is_recycle_bin()
+    );
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work")).is_recycle_bin());
 }
 
-/// 「ごみ箱の文脈」と「ごみ箱そのもの」は別の述語（#1586 / PR#1603 レビュー P2）。
+/// ごみ箱の中のフォルダーへ入った先は [`VirtualPath::Physical`]（#1564 / #1604 の実測）。
 ///
-/// **この 2 つを取り違えると、戻せない項目に「元に戻す」を出すことになる。** 復元の実体である
-/// シェルの `undelete` verb はごみ箱**直下**の削除エントリにしか無いので、検索の基点として
-/// 引き受けてよいのはルートだけ。一方「いまごみ箱にいるか」は配下でも真でよい。
+/// **ここが「配下を含むで見なくてよい」根拠**。ごみ箱を列挙して得る子の解析名は
+/// `C:\$Recycle.Bin\{SID}\$R…` という絶対パス（`SIGDN_DESKTOPABSOLUTEPARSING`）なので、
+/// 一覧のダブルクリックと同じ導出（`child_for_listing_item`）を通すと `Shell` ではなく
+/// `Physical` になる。`::{645FF040-…}\<名前>` という形はここでも作られないし、シェル自身も
+/// 解決しない（`shell_filesystem.rs` の `the_shell_does_not_resolve_a_path_below_the_bin`）。
 #[test]
-fn the_bin_root_and_anywhere_under_the_bin_are_different_questions() {
-    use super::{is_recycle_bin_parsing_name, is_recycle_bin_root_parsing_name};
+fn descending_into_a_deleted_folder_lands_on_a_physical_path() {
+    let bin = VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string());
+    // 実測した解析名の形（SID と `$R…` 名は環境ごとに変わるが、絶対パスであることが要点）。
+    let child = bin.child_for_listing_item(
+        r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
+        "DeletedFolder",
+    );
+    assert!(
+        matches!(child, VirtualPath::Physical(_)),
+        "ごみ箱の子は絶対パスなので Physical になる（実際は {child:?}）"
+    );
+    assert!(
+        !child.is_recycle_bin(),
+        "降りた先はシェル名前空間ではない＝個別の「元に戻す」を出してはいけない"
+    );
+}
+
+/// 「ごみ箱の文脈にいるか」と「解析名がごみ箱そのものか」は別の述語（#1586 / #1604）。
+///
+/// **比較の中身は同じで、違うのは入力の型と `Search` の扱い。** 検索の基点として引き受けて
+/// よいかを文脈の側で判定してはいけない——透過した結果、解析名ではない `search://…` を
+/// `SHCreateItemFromParsingName` へ渡すことになる（PR#1603 レビュー P2）。
+///
+/// 配下の形（`::{645FF040-…}\<名前>`）はどちらも偽。シェルが解決せず、生成もされない
+/// （#1604 の実測。以前は文脈の側だけ真にしていたが、その形は存在しなかった）。
+#[test]
+fn the_context_predicate_differs_from_the_parsing_name_one_only_in_search_transparency() {
+    use super::is_recycle_bin_root_parsing_name;
 
     let root = RECYCLE_BIN_PARSING_NAME;
-    let below = format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder");
-
-    // 配下を含むか（文脈の判定）。
-    assert!(is_recycle_bin_parsing_name(root));
-    assert!(is_recycle_bin_parsing_name(&below));
-
-    // ルートそのものか（検索基点として引き受けてよいか）。
     assert!(is_recycle_bin_root_parsing_name(root));
-    assert!(
-        !is_recycle_bin_root_parsing_name(&below),
-        "配下を基点にすると、復元できない子項目を並べて「元に戻す」を出すことになる"
-    );
-
-    // どちらも GUID の大小文字では変わらない（config から小文字で戻る経路がある）。
+    // GUID の大小文字では変わらない（config から小文字で戻る経路がある）。
     assert!(is_recycle_bin_root_parsing_name(&root.to_lowercase()));
     // 末尾の区切りだけの違いはルートとして扱う。
     assert!(is_recycle_bin_root_parsing_name(&format!("{root}\\")));
-
-    // 別のシェル名前空間はどちらも偽。
-    assert!(!is_recycle_bin_parsing_name(
-        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
-    ));
+    // 別のシェル名前空間は偽。
     assert!(!is_recycle_bin_root_parsing_name(
         "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    ));
+
+    // 配下の形は両方とも偽。
+    let below = format!(r"{root}\DeletedFolder");
+    assert!(!is_recycle_bin_root_parsing_name(&below));
+    assert!(!VirtualPath::from_shell(below).is_recycle_bin());
+
+    // 唯一の違いは `Search`。文脈の側だけが基点まで透過し、生の解析名を見る側は
+    // 透過しない——`to_fs_path()` が返すのは解析名ではなく `search://…` の URL。
+    let over_bin = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_shell(root.to_string())),
+        query: SearchQuery::new("report"),
+    };
+    assert!(over_bin.is_recycle_bin());
+    assert!(!is_recycle_bin_root_parsing_name(
+        &over_bin.to_fs_path().to_string_lossy()
     ));
 }
 
