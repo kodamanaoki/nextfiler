@@ -26,6 +26,18 @@ dispatch_commands! {
         }
     }
 
+    menu::IDM_SETTINGS_EXPORT => {
+        // 設定一式の書き出し（#1504）。設定ダイアログのパネルと同じ流れを共有する。
+        // `window` はメインウィンドウ＝ファイル選択ダイアログの親。
+        crate::presentation::dialogs::settings_transfer::run_export(window);
+    }
+
+    menu::IDM_SETTINGS_IMPORT => {
+        // 設定一式の読み込み（#1504）。反映（`AppMessage::SettingsImported`）の宛先も
+        // メインウィンドウなので、親と同じ `window` を渡す。
+        crate::presentation::dialogs::settings_transfer::run_import(window, window);
+    }
+
     menu::IDM_HELP_SHORTCUTS => {
         // キーボードショートカット一覧（#906、`F1` / ヘルプメニュー / コマンドパレット）。
         // 中身は束縛テーブルとコマンドレジストリから毎回組み立てるので、開くたびに

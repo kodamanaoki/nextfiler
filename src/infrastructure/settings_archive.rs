@@ -1,0 +1,670 @@
+//! 設定一式の書き出し / 読み込み（#1504）。
+//!
+//! 対象は `app_paths::data_dir()`（exe の隣）に置かれる [`ARCHIVED_FILES`] の 2 ファイル。
+//! キーバインドは `config.toml` の `[keybindings]` なので、別ファイルとしては現れない。
+//!
+//! # なぜ `%APPDATA%\nextfiler\` を入れないか
+//!
+//! 認証情報（`*.dat`）は DPAPI でユーザー / マシンに紐づいて暗号化されており、**他のマシンでは
+//! 復号できない**——入れても復元できないものが入るだけになる。`known_hosts.json` と
+//! `*_trusted_certs.json` は「この鍵 / この証明書を信頼すると決めた」という判断そのもので、
+//! 別マシンへ黙って運ぶ性質のものではない。接続プロファイル（`connections/*.json`）は平文だが、
+//! 上の 2 つと同じディレクトリの話なので、範囲を広げるかどうかは別途決める。
+//!
+//! # アーカイブの形
+//!
+//! zip で、中身は**フラット**（ディレクトリを作らない）。
+//!
+//! ```text
+//! nextfiler-settings.toml   ← マニフェスト（形式バージョン・書き出し元・収録ファイル）
+//! config.toml
+//! tags.toml                 ← 無い環境では入らない
+//! ```
+//!
+//! マニフェストが無い zip は受け付けない。「設定アーカイブのつもりで選んだ zip」だけを
+//! 読み込む——`config.toml` を含むだけの無関係な zip を黙って展開すると、利用者が意図しない
+//! ファイルで設定を潰す。収録ファイル名は [`ARCHIVED_FILES`] との**完全一致**しか通さないので、
+//! `../` を含むエントリやディレクトリ付きのエントリはここで落ちる（zip-slip）。
+//!
+//! # 読み込みの順序
+//!
+//! 1. zip を検査し、収録内容を**すべてメモリへ**読み出す（対象は数十 KB 規模）。
+//! 2. 置き換える対象を 1 世代だけ [`PREIMPORT_SUFFIX`] へ退避する。
+//! 3. 一時ファイルへ書き切ってから置き換える。
+//!
+//! 2 が失敗したら**何も書かずに中断する**。読み込みは利用者が「今の設定を捨てて別のものに
+//! する」と決めて始める操作なので、退避が取れないなら始めない方が安全側になる
+//! （`ConfigRepository` の `.bak` が「save を止めない」のとは逆の判断——あちらは原本が
+//! ディスクに残る通常の保存で、こちらは原本を消す操作そのもの）。
+//!
+//! 3 の途中で落ちた場合は**自動でロールバックしない**。復旧材料は退避した
+//! `<名前>.preimport` で、これはプロジェクトの他のファイル操作（#543 / #544）と同じ方針。
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// アーカイブに載せるファイル名。`app_paths::data_dir()` 直下の名前で、順序はこの並び。
+///
+/// **展開時に受理するエントリ名の集合でもある。** 対象を増やすときはここだけを触る。
+pub const ARCHIVED_FILES: &[&str] = &["config.toml", "tags.toml"];
+
+/// マニフェストのエントリ名。[`ARCHIVED_FILES`] と衝突しない名前にする。
+pub const MANIFEST_NAME: &str = "nextfiler-settings.toml";
+
+/// アーカイブ形式のバージョン。**構造を変えたら上げる。**
+///
+/// 読み込み側はこれより大きい値を拒否する（未来の形式を古いアプリが部分的に解釈すると、
+/// 解釈できなかった部分が黙って落ちる）。小さい値は受け付ける——収録ファイルの中身は
+/// `config.toml` 自身のスキーマ移行（`config_migration`）が面倒を見る。
+pub const FORMAT_VERSION: u32 = 1;
+
+/// 読み込み前の退避先に付けるサフィックス。`config.toml` → `config.toml.preimport`。
+///
+/// `.bak`（#1446）とは別にする。あちらは「起動前の内容」を 1 世代持つもので、読み込みで
+/// 消費すると、設定が既定へ落ちた起動を救うための世代が無くなる。
+pub const PREIMPORT_SUFFIX: &str = ".preimport";
+
+/// 1 エントリの上限（16 MiB）。設定ファイルとして現実的な大きさを大きく超えるものは、
+/// 展開してメモリへ載せる前に落とす。
+const MAX_ENTRY_SIZE: u64 = 16 * 1024 * 1024;
+
+/// 書き出し / 読み込みの失敗。
+///
+/// 利用者へ出す文言は presentation 側がバリアントごとに i18n で組む。ここでは
+/// ログに残せる説明だけを持つ。
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsArchiveError {
+    #[error("I/O error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("zip error: {0}")]
+    Zip(String),
+    /// 書き出す設定ファイルが 1 つも無い。
+    #[error("no settings files found in {0}")]
+    NothingToExport(PathBuf),
+    /// マニフェストが無い＝NextFiler の設定アーカイブではない。
+    #[error("not a NextFiler settings archive: {MANIFEST_NAME} is missing")]
+    NotSettingsArchive,
+    /// マニフェストが壊れている / 収録ファイルの一覧が実体と食い違う。
+    #[error("broken manifest: {0}")]
+    BrokenManifest(String),
+    /// この版が読めない形式バージョン。
+    #[error("unsupported format version {found} (this build supports up to {supported})")]
+    UnsupportedFormat { found: u32, supported: u32 },
+    /// 想定していないエントリが入っている（`../` 付き・ディレクトリ・無関係なファイル）。
+    #[error("unexpected entry in archive: {0}")]
+    UnexpectedEntry(String),
+    /// エントリが大きすぎる。
+    #[error("entry {name} is too large ({size} bytes)")]
+    EntryTooLarge { name: String, size: u64 },
+    /// 退避が取れなかった。**原本には触れていない。**
+    #[error("failed to preserve {path} before import: {source}")]
+    BackupFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+type Result<T> = std::result::Result<T, SettingsArchiveError>;
+
+fn io_err(path: &Path, source: std::io::Error) -> SettingsArchiveError {
+    SettingsArchiveError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn zip_err(e: impl std::fmt::Display) -> SettingsArchiveError {
+    SettingsArchiveError::Zip(e.to_string())
+}
+
+/// マニフェストの中身。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    /// アーカイブ形式のバージョン（[`FORMAT_VERSION`]）。
+    pub format_version: u32,
+    /// 書き出したアプリのバージョン。読み込み側は表示にしか使わない。
+    pub app_version: String,
+    /// 書き出した日時（呼び出し側が渡した文字列をそのまま持つ）。
+    pub exported_at: String,
+    /// 収録した設定ファイル名。実体のエントリと一致していなければ読み込みを拒否する。
+    pub files: Vec<String>,
+}
+
+/// 書き出しの結果。
+#[derive(Debug, Clone)]
+pub struct ExportSummary {
+    /// 実際にアーカイブへ入れたファイル名。
+    pub files: Vec<String>,
+}
+
+/// 読み込みの結果。
+#[derive(Debug, Clone)]
+pub struct ImportSummary {
+    /// 実際に置き換えたファイル名。
+    pub files: Vec<String>,
+}
+
+/// `data_dir` 直下の設定ファイルを `archive_path` へ書き出す。
+///
+/// 実在するものだけを入れる（`tags.toml` はタグを 1 つも付けていない環境には無い）。
+/// 1 つも無ければ [`SettingsArchiveError::NothingToExport`] で、空のアーカイブは作らない。
+///
+/// `app_version` / `exported_at` を引数で受けるのは、この関数を時計とビルド情報から
+/// 切り離してテストできるようにするため。
+pub fn export(
+    data_dir: &Path,
+    archive_path: &Path,
+    app_version: &str,
+    exported_at: &str,
+) -> Result<ExportSummary> {
+    let mut payloads: Vec<(&str, Vec<u8>)> = Vec::new();
+    for name in ARCHIVED_FILES {
+        let path = data_dir.join(name);
+        match fs::read(&path) {
+            Ok(bytes) => payloads.push((name, bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_err(&path, e)),
+        }
+    }
+    if payloads.is_empty() {
+        return Err(SettingsArchiveError::NothingToExport(
+            data_dir.to_path_buf(),
+        ));
+    }
+
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        app_version: app_version.to_string(),
+        exported_at: exported_at.to_string(),
+        files: payloads.iter().map(|(n, _)| (*n).to_string()).collect(),
+    };
+    let manifest_toml = toml::to_string(&manifest)
+        .map_err(|e| SettingsArchiveError::BrokenManifest(e.to_string()))?;
+
+    let file = fs::File::create(archive_path).map_err(|e| io_err(archive_path, e))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    zip.start_file(MANIFEST_NAME, options).map_err(zip_err)?;
+    zip.write_all(manifest_toml.as_bytes())
+        .map_err(|e| io_err(archive_path, e))?;
+    for (name, bytes) in &payloads {
+        zip.start_file(*name, options).map_err(zip_err)?;
+        zip.write_all(bytes).map_err(|e| io_err(archive_path, e))?;
+    }
+    zip.finish().map_err(zip_err)?;
+
+    Ok(ExportSummary {
+        files: manifest.files,
+    })
+}
+
+/// アーカイブを検査してマニフェストを返す（ファイルは書き換えない）。
+///
+/// [`import`] が行う検証と同じものを、読み込みを実行する前の確認に使えるよう切り出したもの。
+pub fn inspect(archive_path: &Path) -> Result<Manifest> {
+    read_validated(archive_path).map(|(manifest, _)| manifest)
+}
+
+/// アーカイブの中身を `data_dir` へ展開する。
+///
+/// 置き換える前に 1 世代だけ [`PREIMPORT_SUFFIX`] へ退避する。退避に失敗したら
+/// **1 ファイルも書かずに**中断する。
+pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
+    let (manifest, payloads) = read_validated(archive_path)?;
+
+    // 退避を先に全部済ませる。1 つでも取れなければ、まだ何も書いていないうちに戻る。
+    for (name, _) in &payloads {
+        let target = data_dir.join(name);
+        back_up_before_replace(&target)?;
+    }
+
+    for (name, bytes) in &payloads {
+        let target = data_dir.join(name);
+        replace_atomically(&target, bytes)?;
+    }
+
+    Ok(ImportSummary {
+        files: manifest.files,
+    })
+}
+
+/// アーカイブを開いて検証し、(マニフェスト, 収録ファイルの中身) を返す。
+///
+/// 検証はここ 1 か所に置く——[`inspect`] と [`import`] で別々に書くと、片方だけが緩む。
+fn read_validated(archive_path: &Path) -> Result<(Manifest, Vec<(String, Vec<u8>)>)> {
+    let file = fs::File::open(archive_path).map_err(|e| io_err(archive_path, e))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
+
+    let mut manifest_src: Option<String> = None;
+    let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(zip_err)?;
+        let name = entry.name().to_string();
+        // 受理するのはマニフェストと `ARCHIVED_FILES` の**完全一致**だけ。ディレクトリ・
+        // `../` 付き・無関係なファイルはすべてここで落ちる。
+        let is_known = name == MANIFEST_NAME || ARCHIVED_FILES.contains(&name.as_str());
+        if !is_known {
+            return Err(SettingsArchiveError::UnexpectedEntry(name));
+        }
+        if entry.size() > MAX_ENTRY_SIZE {
+            return Err(SettingsArchiveError::EntryTooLarge {
+                name,
+                size: entry.size(),
+            });
+        }
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_err(archive_path, e))?;
+        if name == MANIFEST_NAME {
+            manifest_src = Some(String::from_utf8_lossy(&bytes).into_owned());
+        } else {
+            payloads.push((name, bytes));
+        }
+    }
+
+    let Some(src) = manifest_src else {
+        return Err(SettingsArchiveError::NotSettingsArchive);
+    };
+    let manifest: Manifest =
+        toml::from_str(&src).map_err(|e| SettingsArchiveError::BrokenManifest(e.to_string()))?;
+    if manifest.format_version > FORMAT_VERSION {
+        return Err(SettingsArchiveError::UnsupportedFormat {
+            found: manifest.format_version,
+            supported: FORMAT_VERSION,
+        });
+    }
+    // マニフェストの一覧と実体を突き合わせる。手で作った / 途中で欠けたアーカイブを
+    // 「書いてあるものは入っている」前提で展開しないため。
+    let listed: Vec<&str> = manifest.files.iter().map(String::as_str).collect();
+    let present: Vec<&str> = payloads.iter().map(|(n, _)| n.as_str()).collect();
+    if listed != present {
+        return Err(SettingsArchiveError::BrokenManifest(format!(
+            "manifest lists {listed:?} but the archive contains {present:?}"
+        )));
+    }
+    if payloads.is_empty() {
+        return Err(SettingsArchiveError::BrokenManifest(
+            "the archive contains no settings files".to_string(),
+        ));
+    }
+
+    Ok((manifest, payloads))
+}
+
+/// 置き換える前に `<path><PREIMPORT_SUFFIX>` へ 1 世代退避する。
+///
+/// 対象が無い（初めて設定を持ち込む環境）なら退避するものが無いので何もしない。失敗は
+/// [`SettingsArchiveError::BackupFailed`] で、呼び出し側は**まだ何も書いていない**。
+fn back_up_before_replace(path: &Path) -> Result<()> {
+    let current = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(SettingsArchiveError::BackupFailed {
+                path: path.to_path_buf(),
+                source: e,
+            });
+        }
+    };
+    // `set_extension` ではなく `OsString::push` なのは `config.toml` の `.toml` を落とさない
+    // ため（`config.toml.preimport` であって `config.preimport` ではない）。非 UTF-8 のパスでも
+    // 壊れないよう `OsString` のまま組み立てる。`ConfigRepository::sibling_with_suffix` と同じ形。
+    let mut name = path.to_path_buf().into_os_string();
+    name.push(PREIMPORT_SUFFIX);
+    let backup = PathBuf::from(name);
+    write_atomically(&backup, &current).map_err(|e| SettingsArchiveError::BackupFailed {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
+/// 一時ファイルへ書き切ってから `path` を置き換える。
+fn replace_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomically(path, bytes).map_err(|e| io_err(path, e))
+}
+
+/// `path` と同じディレクトリの一時ファイルへ書き、`sync_all` してから置き換える。
+///
+/// `TagRepository::save` と同じ手順。直接 truncate して書き直すと、途中で落ちたときに
+/// 空か途中までのファイルだけが残る。同一ディレクトリの一時ファイルを使うのは、別ボリューム
+/// だと置き換えがコピーになって原子性が崩れるため。
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, name: &str, body: &str) {
+        fs::write(dir.join(name), body).expect("テスト用ファイルを書けない");
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).expect("読めない")
+    }
+
+    /// 両方のファイルが在る環境で書き出し、別のディレクトリへ読み込むと同じ内容が復元される。
+    #[test]
+    fn round_trip_restores_both_files() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\nlanguage = \"ja\"\n");
+        write(src.path(), "tags.toml", "version = 1\n");
+        let archive = src.path().join("out.zip");
+
+        let summary = export(src.path(), &archive, "9.9.9", "2026-08-13T00:00:00+09:00").unwrap();
+        assert_eq!(summary.files, vec!["config.toml", "tags.toml"]);
+
+        let dst = tempfile::tempdir().unwrap();
+        let imported = import(&archive, dst.path()).unwrap();
+        assert_eq!(imported.files, vec!["config.toml", "tags.toml"]);
+        assert_eq!(read(dst.path(), "config.toml"), "version = 3\nlanguage = \"ja\"\n");
+        assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n");
+    }
+
+    /// マニフェストは形式バージョン・アプリバージョン・日時・収録一覧を持つ。
+    #[test]
+    fn manifest_records_provenance() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\n");
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "1.2.3", "2026-08-13T12:00:00+09:00").unwrap();
+
+        let manifest = inspect(&archive).unwrap();
+        assert_eq!(manifest.format_version, FORMAT_VERSION);
+        assert_eq!(manifest.app_version, "1.2.3");
+        assert_eq!(manifest.exported_at, "2026-08-13T12:00:00+09:00");
+        assert_eq!(manifest.files, vec!["config.toml"]);
+    }
+
+    /// `tags.toml` が無い環境でも書き出せ、読み込み先の `tags.toml` は触られない。
+    ///
+    /// 「入っていないファイルは既定へ戻す」にすると、タグを使っていないマシンの設定を
+    /// 持ち込んだだけでタグが全部消える。
+    #[test]
+    fn missing_tags_file_is_neither_exported_nor_cleared() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\n");
+        let archive = src.path().join("out.zip");
+        let summary = export(src.path(), &archive, "9.9.9", "t").unwrap();
+        assert_eq!(summary.files, vec!["config.toml"]);
+
+        let dst = tempfile::tempdir().unwrap();
+        write(dst.path(), "config.toml", "version = 2\n");
+        write(dst.path(), "tags.toml", "version = 1\n# 手元のタグ\n");
+        import(&archive, dst.path()).unwrap();
+        assert_eq!(read(dst.path(), "config.toml"), "version = 3\n");
+        assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n# 手元のタグ\n");
+    }
+
+    /// 設定ファイルが 1 つも無いディレクトリからは書き出さない（空のアーカイブを作らない）。
+    #[test]
+    fn export_refuses_when_there_is_nothing_to_export() {
+        let src = tempfile::tempdir().unwrap();
+        let archive = src.path().join("out.zip");
+        assert!(matches!(
+            export(src.path(), &archive, "9.9.9", "t"),
+            Err(SettingsArchiveError::NothingToExport(_))
+        ));
+        assert!(!archive.exists(), "空のアーカイブを作ってはいけない");
+    }
+
+    /// 置き換える前の内容が `.preimport` に 1 世代残る。
+    #[test]
+    fn import_preserves_the_previous_contents() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\nnew = true\n");
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "9.9.9", "t").unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        write(dst.path(), "config.toml", "version = 3\nold = true\n");
+        import(&archive, dst.path()).unwrap();
+
+        assert_eq!(read(dst.path(), "config.toml"), "version = 3\nnew = true\n");
+        assert_eq!(
+            read(dst.path(), "config.toml.preimport"),
+            "version = 3\nold = true\n",
+            "読み込み前の内容が退避されていない"
+        );
+    }
+
+    /// 退避が取れないときは**1 ファイルも書かずに**中断する。
+    ///
+    /// 退避先をディレクトリで塞いで再現する。`config.toml` と `tags.toml` の両方が対象の
+    /// アーカイブで、塞ぐのは先に処理される `config.toml` 側——退避をファイルごとに
+    /// 「取ってすぐ書く」形にすると、`tags.toml` だけが置き換わって残る。
+    #[test]
+    fn failed_backup_aborts_before_writing_anything() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\nnew = true\n");
+        write(src.path(), "tags.toml", "version = 1\nnew = true\n");
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "9.9.9", "t").unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        write(dst.path(), "config.toml", "version = 3\nold = true\n");
+        write(dst.path(), "tags.toml", "version = 1\nold = true\n");
+        fs::create_dir(dst.path().join(format!("config.toml{PREIMPORT_SUFFIX}"))).unwrap();
+
+        assert!(matches!(
+            import(&archive, dst.path()),
+            Err(SettingsArchiveError::BackupFailed { .. })
+        ));
+        assert_eq!(read(dst.path(), "config.toml"), "version = 3\nold = true\n");
+        assert_eq!(read(dst.path(), "tags.toml"), "version = 1\nold = true\n");
+    }
+
+    /// マニフェストの無い zip は、設定ファイルが入っていても受け付けない。
+    #[test]
+    fn plain_zip_without_manifest_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("plain.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file("config.toml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"version = 3\n").unwrap();
+        zip.finish().unwrap();
+
+        assert!(matches!(
+            inspect(&archive),
+            Err(SettingsArchiveError::NotSettingsArchive)
+        ));
+    }
+
+    /// 想定外のエントリ（`../` 付き・ディレクトリ・無関係なファイル）は 1 つでもあれば拒否する。
+    ///
+    /// 「知らないエントリは読み飛ばす」にすると、`../` 付きのエントリを持つアーカイブを
+    /// 「無害な部分だけ展開した」と見なして受け入れてしまう。
+    #[test]
+    fn unexpected_entries_are_rejected() {
+        for bad in [
+            "../evil.toml",
+            "sub/config.toml",
+            "readme.txt",
+            "config.toml.preimport",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("bad.zip");
+            let options = zip::write::SimpleFileOptions::default();
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            zip.start_file(MANIFEST_NAME, options).unwrap();
+            zip.write_all(
+                toml::to_string(&Manifest {
+                    format_version: FORMAT_VERSION,
+                    app_version: "9.9.9".into(),
+                    exported_at: "t".into(),
+                    files: vec!["config.toml".into()],
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+            zip.start_file("config.toml", options).unwrap();
+            zip.write_all(b"version = 3\n").unwrap();
+            zip.start_file(bad, options).unwrap();
+            zip.write_all(b"x").unwrap();
+            zip.finish().unwrap();
+
+            let dst = tempfile::tempdir().unwrap();
+            assert!(
+                matches!(
+                    import(&archive, dst.path()),
+                    Err(SettingsArchiveError::UnexpectedEntry(_))
+                ),
+                "エントリ `{bad}` を持つアーカイブが拒否されていない"
+            );
+            assert!(
+                fs::read_dir(dst.path()).unwrap().next().is_none(),
+                "拒否したのに `{bad}` の展開先へ何か書かれている"
+            );
+        }
+    }
+
+    /// この版より新しい形式バージョンは拒否する。
+    #[test]
+    fn newer_format_version_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("future.zip");
+        let options = zip::write::SimpleFileOptions::default();
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(MANIFEST_NAME, options).unwrap();
+        zip.write_all(
+            toml::to_string(&Manifest {
+                format_version: FORMAT_VERSION + 1,
+                app_version: "99.0.0".into(),
+                exported_at: "t".into(),
+                files: vec!["config.toml".into()],
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("config.toml", options).unwrap();
+        zip.write_all(b"version = 99\n").unwrap();
+        zip.finish().unwrap();
+
+        assert!(matches!(
+            inspect(&archive),
+            Err(SettingsArchiveError::UnsupportedFormat {
+                found,
+                supported: FORMAT_VERSION,
+            }) if found == FORMAT_VERSION + 1
+        ));
+    }
+
+    /// マニフェストの一覧と実体が食い違うアーカイブは拒否する。
+    #[test]
+    fn manifest_listing_must_match_the_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("mismatch.zip");
+        let options = zip::write::SimpleFileOptions::default();
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(MANIFEST_NAME, options).unwrap();
+        zip.write_all(
+            toml::to_string(&Manifest {
+                format_version: FORMAT_VERSION,
+                app_version: "9.9.9".into(),
+                exported_at: "t".into(),
+                files: vec!["config.toml".into(), "tags.toml".into()],
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("config.toml", options).unwrap();
+        zip.write_all(b"version = 3\n").unwrap();
+        zip.finish().unwrap();
+
+        assert!(matches!(
+            inspect(&archive),
+            Err(SettingsArchiveError::BrokenManifest(_))
+        ));
+    }
+
+    /// 設定ファイルを 1 つも持たないアーカイブ（マニフェストだけ）は拒否する。
+    #[test]
+    fn manifest_only_archive_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("empty.zip");
+        let options = zip::write::SimpleFileOptions::default();
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file(MANIFEST_NAME, options).unwrap();
+        zip.write_all(
+            toml::to_string(&Manifest {
+                format_version: FORMAT_VERSION,
+                app_version: "9.9.9".into(),
+                exported_at: "t".into(),
+                files: vec![],
+            })
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        assert!(matches!(
+            inspect(&archive),
+            Err(SettingsArchiveError::BrokenManifest(_))
+        ));
+    }
+
+    /// zip ですらないファイルを選んでも、そこで止まる。
+    #[test]
+    fn non_zip_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "これは zip ではない").unwrap();
+        assert!(matches!(
+            inspect(&path),
+            Err(SettingsArchiveError::Zip(_))
+        ));
+    }
+
+    /// 検査（`inspect`）はファイルを 1 つも書き換えない。
+    #[test]
+    fn inspect_does_not_touch_the_data_dir() {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "config.toml", "version = 3\nnew = true\n");
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "9.9.9", "t").unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        write(dst.path(), "config.toml", "version = 3\nold = true\n");
+        inspect(&archive).unwrap();
+        assert_eq!(read(dst.path(), "config.toml"), "version = 3\nold = true\n");
+        assert!(!dst.path().join("config.toml.preimport").exists());
+    }
+
+    /// 収録対象の一覧は `app_paths` が導出するファイル名と同じもの。
+    ///
+    /// 置き場所の定義（#1317）と書き出す対象がずれると、「設定を書き出したのに実際に読まれる
+    /// ファイルは別」という食い違いが黙って入る。
+    #[test]
+    fn archived_files_match_app_paths() {
+        use crate::infrastructure::app_paths;
+        let names: Vec<String> = [app_paths::config_file(), app_paths::tags_file()]
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ARCHIVED_FILES);
+    }
+}

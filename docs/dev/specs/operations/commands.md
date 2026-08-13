@@ -248,6 +248,8 @@ args = "$D $O"
 | `preview-encoding` | `charset` `codepage` | プレビューの文字コードを指定 | ○ |
 | `apply-view-props` | — | このフォルダー以下すべてに表示設定を適用 | — |
 | `settings` | `config` `preferences` `options` | 設定 | ○ |
+| `settings-export` | `export-settings` `backup-settings` | 設定一式をアーカイブへ書き出す | ○ |
+| `settings-import` | `import-settings` `restore-settings` | 設定一式をアーカイブから読み込む | ○ |
 | `about` | — | バージョン情報 | — |
 | `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | キーボードショートカット一覧 | ○ |
 | `center-window` | `center` `recenter` | ウィンドウを中央へ | ○ |

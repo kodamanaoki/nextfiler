@@ -154,6 +154,11 @@ define_menu_ids! {
     /// Omnibar 検索モード起動（#649）。メニューバーには載せず、コマンドパレット（#42）から呼ぶ。
     IDM_OMNIBAR_SEARCH;
     IDM_SETTINGS_OPEN;
+    /// 設定一式をアーカイブへ書き出す（#1504）。設定ダイアログの「書き出しと読み込み」
+    /// パネルと同じ流れを、メニュー / コマンドパレット / キー割当から直接呼ぶ。
+    IDM_SETTINGS_EXPORT;
+    /// 設定一式をアーカイブから読み込む（#1504）。置き換える前に確認を取る。
+    IDM_SETTINGS_IMPORT;
     IDM_NET_M365_LOGIN;
     IDM_NET_M365_LOGOUT;
     IDM_NET_ODP_LOGIN;
@@ -680,7 +685,12 @@ const MENUBAR: &[MenuSection] = &[
     },
     MenuSection {
         title_key: "menu-settings",
-        items: &[MenuNode::Item(IDM_SETTINGS_OPEN)],
+        items: &[
+            MenuNode::Item(IDM_SETTINGS_OPEN),
+            MenuNode::Separator,
+            MenuNode::Item(IDM_SETTINGS_EXPORT),
+            MenuNode::Item(IDM_SETTINGS_IMPORT),
+        ],
     },
     MenuSection {
         title_key: "menu-help",

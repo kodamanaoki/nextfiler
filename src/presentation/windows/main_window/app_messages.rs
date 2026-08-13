@@ -590,6 +590,7 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::SettingsImported => on_settings_imported(hwnd, state_ptr),
             AppMessage::MigemoDictionaryLoaded => {
                 // 検索中に辞書が届いた（#864）。読み込み中に打たれた分はクエリが
                 // 末尾 1 文字へリセットされている場合があるので、打鍵列で評価し直す。
@@ -1057,6 +1058,35 @@ pub unsafe fn handle(
                 }
             }
         }
+    }
+
+    /// 設定一式を読み込んだ（#1504）。
+    ///
+    /// [`on_settings_changed`](Self::on_settings_changed) の前に、**メモリ側のホルダーを
+    /// ディスクから作り直す**。設定ダイアログの OK と違い、読み込みでは履歴・登録フォルダー・
+    /// ピン留め・タグが「今このセッションが握っている値」ではなく持ち込んだファイルの側で
+    /// 正しいため、読み直さないと次の保存でそれらだけ元へ戻る
+    /// （`LayoutController::reload_from_config` の doc 参照）。
+    ///
+    /// ツリーは無条件に組み直す。`on_settings_changed` の組み直しはクラウドの有効/無効が
+    /// 変わったときだけで、登録フォルダーとピン留めのセクションは対象外——**読み込みで
+    /// 一番変わるのがそこ**なので、変化の有無を見ずに作り直す（利用者が明示的に起こした
+    /// 一度きりの操作なので、畳まれ直す代償を払ってよい）。
+    fn on_settings_imported(hwnd: HWND, state_ptr: *mut WindowState) {
+        if state_ptr.is_null() {
+            return;
+        }
+        {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::reload_from_config(state);
+            use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
+            MainWindowInitializer::rebuild_tree_roots(state);
+        }
+        on_settings_changed(hwnd, state_ptr);
+        // タグのバッジ・一覧の内容を持ち込んだ側で描き直す。
+        let state = unsafe { &mut *state_ptr };
+        PanelHost::reload(state, hwnd);
     }
 
     fn on_settings_changed(hwnd: HWND, state_ptr: *mut WindowState) {

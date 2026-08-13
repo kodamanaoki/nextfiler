@@ -119,6 +119,8 @@ menu-file-join = ファイルの結合(&J)...
 menu-user-commands = ユーザーコマンド(&U)...
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
+menu-settings-export = 設定を書き出す(&E)...
+menu-settings-import = 設定を読み込む(&I)...
 menu-help = ヘルプ(&H)
 menu-help-shortcuts = キーボードショートカット一覧(&K)
 menu-help-about = バージョン情報(&A)
@@ -234,6 +236,8 @@ preview-multi = {$count} 個を選択 · 合計 {$size}
 preview-folder-items = {$count} 項目
 cmd-search = 検索
 cmd-settings-open = 設定
+cmd-settings-export = 設定を書き出す
+cmd-settings-import = 設定を読み込む
 cmd-window-center = ウィンドウを中央へ
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
@@ -954,6 +958,33 @@ settings-theme-dark = ダーク
 settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
+
+# 設定の書き出しと読み込み（#1504）
+dialog-settings-category-settings-transfer = 書き出しと読み込み
+settings-transfer-description = 設定一式（config.toml とファイルタグ）を 1 つの zip にまとめて持ち出し、別のマシンや復旧時に読み込めます。キーの割り当ては config.toml に含まれます。クラウドや接続の認証情報は、このマシンでしか復号できないため含まれません。書き出すのは保存済みの設定です（このダイアログでの変更は、先に「OK」で保存してください）。
+settings-transfer-export-button = 書き出し...
+settings-transfer-import-button = 読み込み...
+settings-transfer-location-label = 設定ファイルの場所
+settings-transfer-export-title = 設定の書き出し
+settings-transfer-import-title = 設定の読み込み
+settings-transfer-filter-archive = 設定アーカイブ (*.zip)
+settings-transfer-export-done = 設定を書き出しました。
+    { $path }
+settings-transfer-import-confirm = 現在の設定を、選んだアーカイブの内容で置き換えます。
+
+    収録: { $files }
+    書き出し: { $exported }（NextFiler { $version }）
+
+    置き換える前の内容は、同じ場所に .preimport を付けた名前で 1 世代だけ残ります。続行しますか？
+settings-transfer-import-done = 設定を読み込みました。キーの割り当ての変更は、次回の起動から反映されます。
+settings-transfer-error-title = 設定の書き出し / 読み込み
+settings-transfer-error-nothing-to-export = 書き出せる設定ファイルが見つかりませんでした。
+settings-transfer-error-not-archive = 選んだファイルは、NextFiler の設定アーカイブとして読み込めません。書き出しで作った zip を選んでください。
+settings-transfer-error-unsupported-format = このアーカイブは、より新しい版の NextFiler で書き出されています。読み込むには NextFiler を更新してください。
+settings-transfer-error-backup-failed = 読み込み前の設定を退避できなかったため、中断しました。設定は変更されていません。
+    { $path }
+settings-transfer-error-io = ファイルの読み書きに失敗しました。
+    { $path }
 
 # 場所を指定して移動ダイアログタイトル
 op-goto-title = 場所を指定して移動
