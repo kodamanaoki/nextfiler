@@ -346,6 +346,8 @@ mod tests {
     /// 上のキー・変数の検証はメッセージの**中身**を見ないので、値だけを見る検査はここから引く。
     /// プレースホルダー（`{$name}`）自体は文字列を持たないので飛ばし、select の各バリアントは
     /// どれも表示され得るので改行で区切って 1 本に連結する（連結部が語の途中に見えないように）。
+    /// 入れ子の placeable も [`collect_inline`] と同じ深さまで辿る——辿らないと、その中の
+    /// 文言だけが検査の対象外になったことに気付けない。
     fn message_texts(locale: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (file_locale, path) in embedded_catalogs() {
@@ -392,22 +394,33 @@ mod tests {
         for element in &pattern.elements {
             match element {
                 ast::PatternElement::TextElement { value } => text.push_str(value),
-                ast::PatternElement::Placeable { expression } => match expression {
-                    ast::Expression::Select { variants, .. } => {
-                        for variant in variants {
-                            text.push('\n');
-                            collect_text(&variant.value, text);
-                        }
-                    }
-                    ast::Expression::Inline(_) => {}
-                },
+                ast::PatternElement::Placeable { expression } => {
+                    collect_expression_text(expression, text)
+                }
+            }
+        }
+    }
+
+    fn collect_expression_text(expression: &ast::Expression<&str>, text: &mut String) {
+        match expression {
+            // `{ { $n -> ... } }` のように placeable が入れ子になっていても中の文言は表示される。
+            ast::Expression::Inline(ast::InlineExpression::Placeable { expression }) => {
+                collect_expression_text(expression, text)
+            }
+            // 変数・メッセージ参照・数値リテラルは、この検査が見たいリテラル文言を持たない。
+            ast::Expression::Inline(_) => {}
+            ast::Expression::Select { variants, .. } => {
+                for variant in variants {
+                    text.push('\n');
+                    collect_text(&variant.value, text);
+                }
             }
         }
     }
 
     /// 日本語カタログで表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
     ///
-    /// #1595 では「登録フォルダー」12 か所のうち `dialog-settings-category-bookmarks` と
+    /// #1595 では「登録フォルダー」13 か所のうち `dialog-settings-category-bookmarks` と
     /// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
     /// ツリーのカテゴリ名とダイアログタイトルが食い違っていた。キーの整合を見るテストは値を
     /// 読まないので、この種のずれは新しいキーを足すたびに黙って入る。
