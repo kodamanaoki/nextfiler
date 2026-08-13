@@ -46,6 +46,22 @@ pub fn is_recycle_bin_parsing_name(parsing_name: &str) -> bool {
         .contains(RECYCLE_BIN_PARSING_NAME)
 }
 
+/// シェルの解析名が**ごみ箱そのもの**（配下を含まない）か。
+///
+/// [`is_recycle_bin_parsing_name`] との違いは配下を受けるかどうかで、**この区別が要るのは
+/// 「ごみ箱として操作できる単位」がルートだけだから**（#1586）。復元の実体である
+/// シェルの `undelete` verb はごみ箱**直下**の削除エントリにしか存在せず、削除された
+/// フォルダーの中身は個別に戻せない。ごみ箱を検索の基点として引き受ける判定
+/// （`RecycleBinSearchBackend` / `ShellFileSystem::supports_search`）は必ずこちらを使う——
+/// 配下を基点にすると、戻せない子項目を並べたうえで「元に戻す」を出すことになる。
+///
+/// 逆に「いまごみ箱の文脈にいるか」（[`VirtualPath::is_recycle_bin`]）は配下も真でよい。
+pub fn is_recycle_bin_root_parsing_name(parsing_name: &str) -> bool {
+    parsing_name
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(RECYCLE_BIN_PARSING_NAME)
+}
+
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
 #[derive(Debug, Clone)]

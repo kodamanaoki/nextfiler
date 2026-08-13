@@ -37,7 +37,7 @@ use crate::domain::file_system::{
 };
 use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
 use crate::domain::virtual_path::{
-    SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_parsing_name,
+    SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -651,17 +651,24 @@ impl RecycleBinSearchBackend {
     }
 }
 
-/// 基底が**シェル名前空間としてのごみ箱**か。
+/// 基底が**シェル名前空間としてのごみ箱そのもの**か。[`VirtualPath::is_recycle_bin`] とは
+/// 2 点で違い、どちらの違いにも理由がある。
 ///
-/// [`VirtualPath::is_recycle_bin`] は「ごみ箱の**文脈**にいるか」を答える述語で、
-/// `search://` の基点まで透過する（#1586 の導線判定はそちらを使う）。ここで欲しいのは
-/// **パスの形**——[`create`](RecycleBinSearchBackend::create) が `to_fs_path()` を
-/// `SHCreateItemFromParsingName` へ渡す解析名として使うため、透過する側を使うと
-/// 入れ子の `search://search://shell://…`（手打ちでのみ到達）を引き受けてしまい、
-/// 基底の解決に失敗して「この場所では検索できません」のトーストではなく
-/// [`AppError::InvalidPath`] のモーダルが出る。
+/// - **`Search` を透過しない。** あちらは「ごみ箱の**文脈**にいるか」を答える述語で、
+///   `search://` の基点まで透過する（#1586 の導線判定はそちらを使う）。ここで欲しいのは
+///   **パスの形**——[`create`](RecycleBinSearchBackend::create) が `to_fs_path()` を
+///   `SHCreateItemFromParsingName` へ渡す解析名として使うため、透過する側を使うと
+///   入れ子の `search://search://shell://…`（手打ちでのみ到達）を引き受けてしまい、
+///   基底の解決に失敗して「この場所では検索できません」のトーストではなく
+///   [`AppError::InvalidPath`] のモーダルが出る。
+/// - **配下を受けない。** ごみ箱の中の削除済みフォルダーを基点にすると、列挙されるのはその
+///   フォルダーの中身になるが、`undelete` verb を持つのはごみ箱直下のエントリだけなので
+///   個別には戻せない。カレントは `is_recycle_bin()` が真のままなので「元に戻す」は出る
+///   ＝**再帰を止めて防いだ「押せるのに実らない」を、基点を下げる経路から作ってしまう**
+///   （PR#1603 のレビュー指摘）。判定は基底 FS の `supports_search` と同じ
+///   [`is_recycle_bin_root_parsing_name`] に集約する。
 fn is_recycle_bin_shell_base(base: &VirtualPath) -> bool {
-    matches!(base, VirtualPath::Shell(s) if is_recycle_bin_parsing_name(s))
+    matches!(base, VirtualPath::Shell(s) if is_recycle_bin_root_parsing_name(s))
 }
 
 impl SearchBackendProvider for RecycleBinSearchBackend {
@@ -2332,6 +2339,27 @@ mod tests {
         ));
         assert!(!backend.supports(&abs_local_base(), &q));
         assert!(!backend.supports(&dropbox_base(), &q));
+    }
+
+    /// ごみ箱**配下**（削除済みフォルダー）を基点にした検索は引き受けない（PR#1603 レビュー P2）。
+    ///
+    /// 引き受けると列挙されるのはそのフォルダーの中身で、`undelete` verb を持たない＝復元
+    /// できない。にもかかわらずカレントは `is_recycle_bin()` が真のままなので「元に戻す」が
+    /// 出る——**再帰しない設計で防いだはずの「押せるのに実らない」を、基点を下げる経路から
+    /// 作ってしまう**。引き受けなければ「この場所では検索できません」のトーストへ落ちる。
+    #[test]
+    fn recycle_bin_backend_rejects_a_base_below_the_bin_root() {
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None));
+        let q = SearchQuery::new("x");
+        let below = VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder"));
+        assert!(
+            below.is_recycle_bin(),
+            "文脈としてはごみ箱（この前提が崩れると本テストは無意味）"
+        );
+        assert!(!backend.supports(&below, &q));
+        // レジストリ全体でも誰も引き受けない。
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        assert!(backends.iter().all(|b| !b.supports(&below, &q)));
     }
 
     /// 引き受けるのは**シェル名前空間としての**ごみ箱だけで、`VirtualPath::is_recycle_bin` の

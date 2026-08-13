@@ -5,7 +5,7 @@ use crate::domain::{
     file_system::{
         FileItem, FileSystem, FileType, ListingSink, SearchableFileSystem, ShellActionFileSystem,
     },
-    virtual_path::{SearchQuery, is_recycle_bin_parsing_name},
+    virtual_path::{SearchQuery, is_recycle_bin_root_parsing_name},
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -368,7 +368,14 @@ impl ShellFileSystem {
 /// 「一覧に出るのに戻せない」項目が並び、#1326 が潰した「押せるのに実らない」状態を
 /// 作り直すことになる。Explorer のごみ箱の検索も平坦。
 impl SearchableFileSystem for ShellFileSystem {
-    /// ごみ箱を基点とし、かつ**平坦な列挙だけで答えを出せる条件**のときだけ真。
+    /// **ごみ箱そのもの**を基点とし、かつ**平坦な列挙だけで答えを出せる条件**のときだけ真。
+    ///
+    /// 配下（`::{645FF040-…}\DeletedFolder`）は引き受けない。そこを基点にすると、列挙されるのは
+    /// 削除されたフォルダーの**中身**になるが、`undelete` verb を持つのはごみ箱直下のエントリ
+    /// だけなので個別には戻せない。一方で検索結果のカレントは
+    /// [`VirtualPath::is_recycle_bin`] が真のままなので「元に戻す」は出る——**再帰を止めて
+    /// 防いだはずの「押せるのに実らない」を、基点を下げる経路から作ってしまう**（PR#1603 の
+    /// レビュー指摘）。判定は [`is_recycle_bin_root_parsing_name`] に集約する。
     ///
     /// 引き受けない条件と、その理由:
     ///
@@ -379,7 +386,7 @@ impl SearchableFileSystem for ShellFileSystem {
     ///   引き受けると**黙って 0 件**になる。条件を落とさず、使えないことを伝える側に倒す。
     /// - `empty:folders` — 「実質空」は配下の再帰的な構成を見ないと決まらない。
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
-        if !is_recycle_bin_parsing_name(&base.to_string_lossy()) {
+        if !is_recycle_bin_root_parsing_name(&base.to_string_lossy()) {
             return false;
         }
         query.content.is_empty() && query.modified_since.is_none() && !query.empty_folders
@@ -675,11 +682,16 @@ mod tests {
         assert!(fs.supports_search(&bin_path(), &q));
         // GUID の大小文字で判定が変わらない（config から小文字で戻る経路がある）。
         assert!(fs.supports_search(&PathBuf::from(RECYCLE_BIN_PARSING_NAME.to_lowercase()), &q));
-        // ごみ箱の中のフォルダーも同じ扱い（解析名に GUID を含む）。
-        assert!(fs.supports_search(
+
+        // **ごみ箱の中のフォルダーは引き受けない**（PR#1603 レビュー P2）。そこを基点にすると
+        // 列挙されるのは削除フォルダーの中身で、`undelete` を持たない＝戻せない。にもかかわらず
+        // カレントは `is_recycle_bin()` が真のままなので「元に戻す」が出てしまう。
+        assert!(!fs.supports_search(
             &PathBuf::from(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder")),
             &q
         ));
+        // 末尾の区切りだけの違いはルートとして扱う。
+        assert!(fs.supports_search(&PathBuf::from(format!(r"{RECYCLE_BIN_PARSING_NAME}\")), &q));
 
         // 他のシェル名前空間（PC / ネットワーク）は引き受けない。引き受けると、全ドライブを
         // シェル越しに走査する検索が黙って走る。

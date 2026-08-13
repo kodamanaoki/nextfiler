@@ -522,6 +522,43 @@ fn is_recycle_bin_rejects_other_locations() {
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work")).is_recycle_bin());
 }
 
+/// 「ごみ箱の文脈」と「ごみ箱そのもの」は別の述語（#1586 / PR#1603 レビュー P2）。
+///
+/// **この 2 つを取り違えると、戻せない項目に「元に戻す」を出すことになる。** 復元の実体である
+/// シェルの `undelete` verb はごみ箱**直下**の削除エントリにしか無いので、検索の基点として
+/// 引き受けてよいのはルートだけ。一方「いまごみ箱にいるか」は配下でも真でよい。
+#[test]
+fn the_bin_root_and_anywhere_under_the_bin_are_different_questions() {
+    use super::{is_recycle_bin_parsing_name, is_recycle_bin_root_parsing_name};
+
+    let root = RECYCLE_BIN_PARSING_NAME;
+    let below = format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder");
+
+    // 配下を含むか（文脈の判定）。
+    assert!(is_recycle_bin_parsing_name(root));
+    assert!(is_recycle_bin_parsing_name(&below));
+
+    // ルートそのものか（検索基点として引き受けてよいか）。
+    assert!(is_recycle_bin_root_parsing_name(root));
+    assert!(
+        !is_recycle_bin_root_parsing_name(&below),
+        "配下を基点にすると、復元できない子項目を並べて「元に戻す」を出すことになる"
+    );
+
+    // どちらも GUID の大小文字では変わらない（config から小文字で戻る経路がある）。
+    assert!(is_recycle_bin_root_parsing_name(&root.to_lowercase()));
+    // 末尾の区切りだけの違いはルートとして扱う。
+    assert!(is_recycle_bin_root_parsing_name(&format!("{root}\\")));
+
+    // 別のシェル名前空間はどちらも偽。
+    assert!(!is_recycle_bin_parsing_name(
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    ));
+    assert!(!is_recycle_bin_root_parsing_name(
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    ));
+}
+
 /// ごみ箱を基点にした検索結果も「ごみ箱の文脈」（#1586）。
 ///
 /// 検索結果のカレントは [`VirtualPath::Search`] で、**項目の実体パスは
