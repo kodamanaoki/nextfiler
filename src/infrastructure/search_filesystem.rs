@@ -36,7 +36,9 @@ use crate::domain::file_system::{
     VecSink, WritableFileSystem,
 };
 use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
-use crate::domain::virtual_path::{SearchMatcher, SearchQuery, VirtualPath};
+use crate::domain::virtual_path::{
+    SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_parsing_name,
+};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -649,11 +651,24 @@ impl RecycleBinSearchBackend {
     }
 }
 
+/// 基底が**シェル名前空間としてのごみ箱**か。
+///
+/// [`VirtualPath::is_recycle_bin`] は「ごみ箱の**文脈**にいるか」を答える述語で、
+/// `search://` の基点まで透過する（#1586 の導線判定はそちらを使う）。ここで欲しいのは
+/// **パスの形**——[`create`](RecycleBinSearchBackend::create) が `to_fs_path()` を
+/// `SHCreateItemFromParsingName` へ渡す解析名として使うため、透過する側を使うと
+/// 入れ子の `search://search://shell://…`（手打ちでのみ到達）を引き受けてしまい、
+/// 基底の解決に失敗して「この場所では検索できません」のトーストではなく
+/// [`AppError::InvalidPath`] のモーダルが出る。
+fn is_recycle_bin_shell_base(base: &VirtualPath) -> bool {
+    matches!(base, VirtualPath::Shell(s) if is_recycle_bin_parsing_name(s))
+}
+
 impl SearchBackendProvider for RecycleBinSearchBackend {
     /// 基底がごみ箱（またはその配下）なら引き受ける。**クエリ条件はここで見ない**——
     /// 可否は基底 FS の能力宣言が決めるので、条件で外すと同じ判断が 2 箇所に載る。
     fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
-        base.is_recycle_bin()
+        is_recycle_bin_shell_base(base)
     }
 
     fn create(
@@ -661,7 +676,7 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
         base: &VirtualPath,
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        if !base.is_recycle_bin() {
+        if !is_recycle_bin_shell_base(base) {
             return Err(AppError::InvalidPath(format!(
                 "recycle bin search backend supports only the recycle bin: {}",
                 base.to_string_lossy()
@@ -685,7 +700,9 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
             base_fs,
             base_path,
             query.clone(),
-            LOCAL_LOCATION_SEPARATOR,
+            // ごみ箱は平坦に列挙するので「場所」列は出ないが、区切りの決定は
+            // 他のバックエンドと同じ単一ソース（[`location_separator`]）に通す。
+            location_separator(base),
         )))
     }
 }
@@ -2315,6 +2332,37 @@ mod tests {
         ));
         assert!(!backend.supports(&abs_local_base(), &q));
         assert!(!backend.supports(&dropbox_base(), &q));
+    }
+
+    /// 引き受けるのは**シェル名前空間としての**ごみ箱だけで、`VirtualPath::is_recycle_bin` の
+    /// 透過（#1586 の導線判定）には乗らない。
+    ///
+    /// 入れ子の `search://search://shell://…` は手打ちでしか作れない（`search_target` は基点を
+    /// 引き継ぐので入れ子にならない）が、ここで引き受けてしまうと `to_fs_path()` が
+    /// `search://…` を返し、基底の解決が [`AppError::InvalidPath`]（モーダル）で落ちる。
+    /// 引き受けなければ全バックエンドを素通りして「この場所では検索できません」のトーストになる。
+    #[test]
+    fn recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin() {
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None));
+        let nested = VirtualPath::Search {
+            base: Box::new(recycle_bin_base()),
+            query: SearchQuery::new("inner"),
+        };
+        assert!(
+            nested.is_recycle_bin(),
+            "文脈としてはごみ箱（この前提が崩れると本テストは無意味）"
+        );
+        assert!(
+            !backend.supports(&nested, &SearchQuery::new("outer")),
+            "基点まで透過する述語で引き受けると、解析名でない値をシェルへ渡すことになる"
+        );
+        // レジストリ全体でも誰も引き受けない＝`SearchUnsupported` のトーストへ落ちる。
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        assert!(
+            backends
+                .iter()
+                .all(|b| !b.supports(&nested, &SearchQuery::new("outer")))
+        );
     }
 
     /// レジストリはごみ箱基底をこのバックエンドで受ける。**#1586 の実態はここ**——登録前は
