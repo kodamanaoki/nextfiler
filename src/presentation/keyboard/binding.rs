@@ -1813,10 +1813,7 @@ mod tests {
         /// [`should_handle_in_list_view`]: key_mapping::should_handle_in_list_view
         #[test]
         fn free_keys_are_not_intercepted_in_views() {
-            for chord in domain()
-                .into_iter()
-                .filter(|&c| classify(c) == Class::Free)
-            {
+            for chord in domain().into_iter().filter(|&c| classify(c) == Class::Free) {
                 let is_alpha = (0x41..=0x5A).contains(&chord.key);
                 for (view, intercepted) in [
                     (
