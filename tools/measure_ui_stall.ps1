@@ -8,7 +8,7 @@
     そのまま「UI スレッドが他の仕事で塞がっていた時間」になる。
 
     ネットワークドライブを表示している間、UI スレッドが周期的に 4 秒以上止まる不具合 (#1198) の
-    再現・検証手順として使う。詳細は docs/development/ui_thread_stall_measurement.md。
+    再現・検証手順として使う。詳細は docs/dev/development/ui_thread_stall_measurement.md。
 
 .PARAMETER Exe
     計測対象の実行ファイル。既定は target/debug/nextfiler.exe。

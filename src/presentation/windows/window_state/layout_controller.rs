@@ -83,7 +83,7 @@ impl LayoutController {
             // 非アクティブペインの減光（#1429）も同じ 1 か所で。設定の ON/OFF と
             // ハイコントラストへの追随がどちらもここを通る。
             //
-            // **ハイコントラストでは減光しない**（`docs/specs/ui/theme.md` §2.5.1）。
+            // **ハイコントラストでは減光しない**（`docs/dev/specs/ui/theme.md` §2.5.1）。
             // 「見える／見えない」の 2 値で組まれた配色に半透明を重ねると、区別の手掛かりを
             // 増やすどころかコントラストを削るだけになる。
             let dim_alpha = if state.ui.theme_state.theme.is_high_contrast() {

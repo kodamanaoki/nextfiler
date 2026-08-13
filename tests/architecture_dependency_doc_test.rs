@@ -1,4 +1,4 @@
-//! `docs/architecture.md` 「原則 2 の例外（意図された依存）」の一覧が、`src/application/` の
+//! `docs/dev/architecture.md` 「原則 2 の例外（意図された依存）」の一覧が、`src/application/` の
 //! 実際の `crate::infrastructure` 参照と一致していることを検証する（#1544）。
 //!
 //! この一覧は Application 層にモジュールが増えるたび**黙ってずれる**。#1523 で見つかった
@@ -235,7 +235,7 @@ fn classify_lines(text: &str) -> LineKinds<'_> {
 // 文書側
 // ---------------------------------------------------------------------------
 
-/// `docs/architecture.md` から読み取った一覧。
+/// `docs/dev/architecture.md` から読み取った一覧。
 struct Documented {
     /// 表の「依存元」列に挙がっているファイル。
     real: BTreeSet<String>,
@@ -246,12 +246,12 @@ struct Documented {
 }
 
 fn read_document() -> Documented {
-    let doc_path = repo_root().join("docs").join("architecture.md");
+    let doc_path = repo_root().join("docs").join("dev").join("architecture.md");
     let text = fs::read_to_string(&doc_path)
         .unwrap_or_else(|e| panic!("{} を読めない: {e}", doc_path.display()));
 
     let start = text.find(SECTION_HEADING).unwrap_or_else(|| {
-        panic!("docs/architecture.md に見出し `{SECTION_HEADING}` が無い");
+        panic!("docs/dev/architecture.md に見出し `{SECTION_HEADING}` が無い");
     });
     let body = &text[start + SECTION_HEADING.len()..];
     let end = body.find("\n---").unwrap_or(body.len());
@@ -270,14 +270,14 @@ fn read_document() -> Documented {
     }
     assert!(
         !real.is_empty(),
-        "docs/architecture.md の「意図された依存」表から 1 行も読み取れなかった。\
+        "docs/dev/architecture.md の「意図された依存」表から 1 行も読み取れなかった。\
          表の書式が変わっていないか確認する"
     );
 
     // doc コメントのみと注記されたファイル（`**N 件**（`a.rs` / `b.rs` …）` の括弧内）。
     let doc_only = backticked(between(&section, "件**（", "）").unwrap_or_else(|| {
         panic!(
-            "docs/architecture.md に doc コメントのみのファイルを列挙した \
+            "docs/dev/architecture.md に doc コメントのみのファイルを列挙した \
              `**N 件**（…）` が見つからない"
         )
     }));
@@ -318,7 +318,7 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
 fn number_between(section: &str, prefix: &str, suffix: &str) -> usize {
     let missing = || -> ! {
         panic!(
-            "docs/architecture.md の「意図された依存」節に `{prefix}…{suffix}` の形の件数が無い。\
+            "docs/dev/architecture.md の「意図された依存」節に `{prefix}…{suffix}` の形の件数が無い。\
              文言を変えたなら tests/architecture_dependency_doc_test.rs も追随させる"
         )
     };
@@ -354,7 +354,7 @@ fn describe_diff(
     let mut msg = String::new();
     if !missing_in_doc.is_empty() {
         msg.push_str(&format!(
-            "\n[実参照だが文書に無い] docs/architecture.md の{doc_hint}へ追記する:\n"
+            "\n[実参照だが文書に無い] docs/dev/architecture.md の{doc_hint}へ追記する:\n"
         ));
         for f in &missing_in_doc {
             msg.push_str(&format!("  + `{f}`\n"));
@@ -362,7 +362,7 @@ fn describe_diff(
     }
     if !missing_in_code.is_empty() {
         msg.push_str(&format!(
-            "\n[文書にあるが実参照なし] docs/architecture.md の{doc_hint}から削除する\
+            "\n[文書にあるが実参照なし] docs/dev/architecture.md の{doc_hint}から削除する\
              （または `src/application/` 側の参照が消えていないか確認する）:\n"
         ));
         for f in &missing_in_code {
@@ -381,7 +381,7 @@ fn intended_dependency_table_matches_source() {
     if let Some(diff) = describe_diff(&measured.real, &documented.real, "「意図された依存」の表")
     {
         panic!(
-            "docs/architecture.md の「意図された依存」一覧が `src/application/` の実態とずれている。\
+            "docs/dev/architecture.md の「意図された依存」一覧が `src/application/` の実態とずれている。\
              \n（パスは `src/application/` からの相対で書く）\n{diff}"
         );
     }
@@ -401,7 +401,7 @@ fn doc_comment_only_list_matches_source() {
         "「doc コメントのリンクだけ」の列挙",
     ) {
         panic!(
-            "docs/architecture.md の「doc コメントのリンクだけ」の一覧が実態とずれている。\n{diff}"
+            "docs/dev/architecture.md の「doc コメントのリンクだけ」の一覧が実態とずれている。\n{diff}"
         );
     }
 }
@@ -422,7 +422,7 @@ fn test_only_references_are_absent() {
         measured.test_only.is_empty(),
         "次のファイルは production code から `{NEEDLE}` を参照しないまま、`#[cfg(test)]` 配下で\
          参照している: {:?}\n\
-         docs/architecture.md の「意図された依存」節はこの分類を持たない。\
+         docs/dev/architecture.md の「意図された依存」節はこの分類を持たない。\
          実依存の表にも doc コメントの列挙にも入れず、節の内訳（`19 = 3 + 6 + 10` の形）へ\
          テスト専用の参照という区分を足したうえで、このテストも追随させる",
         measured.test_only
@@ -480,7 +480,7 @@ fn dependency_counts_match_source() {
         let written = number_between(&section, prefix, suffix);
         assert_eq!(
             written, actual,
-            "docs/architecture.md の `{prefix}{written}{suffix}` が実態と合わない。\
+            "docs/dev/architecture.md の `{prefix}{written}{suffix}` が実態と合わない。\
              {what}は {actual} 件なので、この数字を {actual} に直す"
         );
     }
@@ -500,7 +500,7 @@ fn documented_paths_exist() {
         let path = app_dir.join(rel);
         assert!(
             path.is_file(),
-            "docs/architecture.md が `{rel}` を挙げているが `src/application/{rel}` は存在しない。\
+            "docs/dev/architecture.md が `{rel}` を挙げているが `src/application/{rel}` は存在しない。\
              `src/application/` からの相対パスで書く（例: `scheme_registry.rs` ではなく \
              `navigator/scheme_registry.rs`）"
         );

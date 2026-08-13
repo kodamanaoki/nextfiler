@@ -2,7 +2,7 @@
 //!
 //! **辞書は同梱していない。** C/Migemo の標準辞書は SKK 辞書由来の GPL で配布物に含められない
 //! ため、利用者が置いたファイルをここで指したときだけ migemo が効く。入手先は
-//! `docs/development/migemo_dictionary.md`。
+//! `docs/dev/development/migemo_dictionary.md`。
 //!
 //! 読み込み結果（件数／失敗理由）をパネルに出すのは、辞書のパスを間違えても
 //! **インクリメンタルサーチが黙って従来動作へ落ちる**ため。表示が無いと、利用者からは

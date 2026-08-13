@@ -95,7 +95,7 @@ pub struct Command {
     /// コマンド id（`menu::IDM_*`）。実行時に `WM_COMMAND(id)` として送る。
     pub id: usize,
     /// コマンド名。全コマンドで**一意**な英語名で、パレットのドロップダウンにも常に併記する
-    /// （#1355）。命名規約は `docs/specs/operations/commands.md` 参照。
+    /// （#1355）。命名規約は `docs/dev/specs/operations/commands.md` 参照。
     pub name: &'static str,
     /// 表示名の i18n キー（`cmd-*`）。ツールバー / パレット / ツールチップ用。
     pub name_key: &'static str,
@@ -748,7 +748,7 @@ pub const COMMANDS: &[Command] = &[
         // 既定のキー割当を持たない（#1288）。`Home` は全選択トグル（`IDM_SELECT_ALL_TOGGLE`、
         // 全選択 ⇄ 全解除）の束縛で、トグルしないこのコマンドとは別物（`menu.rs` 参照）。
         // `accel-edit-select-all = Home` はコマンドバーの「…」に「すべて選択␉Home」と出て
-        // いたが、docs/specs/operations/commands.md はこのコマンドを「メニューのみ」と定めている。
+        // いたが、docs/dev/specs/operations/commands.md はこのコマンドを「メニューのみ」と定めている。
         accel_key: None,
         // `FileOpsHandler` が `WM_COMMAND(IDM_EDIT_SELECT_ALL)` を配線済み（#677）のためパレットにも
         // 載せる。有効条件は `needs_items` なので、項目のある文脈でだけ候補に現れる。
@@ -3658,7 +3658,7 @@ mod tests {
     /// （`accel_keys_exist_in_both_catalogs` と同じ手口）。
     #[test]
     fn command_names_are_documented() {
-        const DOC: &str = include_str!("../../docs/specs/operations/commands.md");
+        const DOC: &str = include_str!("../../docs/dev/specs/operations/commands.md");
         for c in COMMANDS {
             assert!(
                 DOC.contains(&format!("`{}`", c.name)),

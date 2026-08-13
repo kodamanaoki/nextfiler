@@ -129,7 +129,7 @@ const NOTE_LIST_GROUP: Option<&str> = Some("shortcut-scope-list-group");
 
 /// 束縛テーブルに載らないキーの正典（#906）。
 ///
-/// 出典は `docs/specs/operations/keyboard.md` と [`binding`](super::binding) 冒頭の
+/// 出典は `docs/dev/specs/operations/keyboard.md` と [`binding`](super::binding) 冒頭の
 /// 「テーブルに載せないキー（特殊段）」。ここへ足すときは、その chord が
 /// [`parse::is_reserved`] か未束縛のどちらかであること（＝束縛テーブル側と二重にならないこと）を
 /// 確かめる。テストが機械的に見張る。

@@ -928,7 +928,7 @@ pub struct TagConfig {
 /// **辞書は同梱しない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
 /// アプリのライセンスが未確定のまま配布物へ含められないため、利用者が置いた辞書を
 /// [`dict_path`](Self::dict_path) で指したときだけ有効になる。辞書の入手先は
-/// `docs/development/migemo_dictionary.md` を参照。
+/// `docs/dev/development/migemo_dictionary.md` を参照。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct MigemoConfig {
@@ -966,7 +966,7 @@ pub const MIN_INACTIVE_PANE_OPACITY: i64 = 50;
 ///
 /// **既定はオフ**。減光は「見えにくくする」方向の装飾なので、現行の見た目を変えずに
 /// 済むオプトインにしてある。ハイコントラストでは設定に関わらず効かない
-/// （`docs/specs/ui/theme.md` §2.5.1 の「合成を通さない」規則）。
+/// （`docs/dev/specs/ui/theme.md` §2.5.1 の「合成を通さない」規則）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PaneConfig {
     /// 非アクティブペインの中身を減光するか。`None`/未設定は**無効**（既定オフ）。

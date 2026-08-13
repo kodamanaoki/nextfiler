@@ -10,7 +10,7 @@
 //! 切り出す。
 //!
 //! 新しい接続型プロトコルの追加は「[`ConnectionProvider`] の実装 1 つ + スキーム登録」に還元される
-//! （`docs/development/filesystem_requirements.md` を参照）。
+//! （`docs/dev/development/filesystem_requirements.md` を参照）。
 //!
 //! [`ConnectionProvider`]: crate::domain::connection_provider::ConnectionProvider
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem

@@ -2633,7 +2633,7 @@ mod tests {
     /// 初回バッチの選択復帰（#1049）が起こすプログラム的スクロールの先にも投入されること。
     ///
     /// #1116 では「ストリーミング中の `roles_updater` は遷移元を指している」ため、ここでの投入を
-    /// **意図的に避けていた**（`docs/specs/ui/listview.md` の例外）。#1121 で初回バッチが seed し直す
+    /// **意図的に避けていた**（`docs/dev/specs/ui/listview.md` の例外）。#1121 で初回バッチが seed し直す
     /// ようになり、その例外が不要になったことの回帰テスト。
     #[test]
     fn streaming_first_batch_submits_roles_after_selection_scroll() {
