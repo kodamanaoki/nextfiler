@@ -15,6 +15,11 @@
 | **A** | 属性の一括変更 | `handle_show_properties` | 独自の `PropertyDialog`（3 状態属性チェックボックス） |
 | **T** | タイムスタンプの一括変更 | `handle_update_timestamp` | 独自の `TimestampDialog`（3 日時ピッカー） |
 
+フォルダーツリーにフォーカスがあるときは、**同じキーが別コマンドへ解決される**（`Scope::Tree`）。
+`I` は `handle_show_tree_properties`、`T` は `handle_update_tree_timestamp`（#1527）で、いずれも
+対象はツリーで選択中のノード 1 件。`A`（`handle_show_path_attributes`）は**未実装**で、押しても
+何も起きない。
+
 > 各キーは [キーボードショートカット](../../operations/keyboard.md) の「ファイル操作」に対応する。
 
 A / T はいずれも**複数選択**（`get_selected_file_items`、選択なしはフォーカス行 1 件）を対象とし、
@@ -145,7 +150,26 @@ TimestampDialog.show() で変更する日時（種別ごと）を確定
 3 種すべて未チェック（＝変更なし）の場合は何もせず early return する。Undo は各項目の旧日時（変更した
 種別のみ）へ、Redo は新日時へ書き戻す。
 
-### 4.2 FileSystem 側の対応（能力照会）
+reparse point（ジャンクション / シンボリックリンク）に対しては**リンク自体**の日時を読み書きする。
+ガードは `local_filesystem::crud` 側（`FILE_FLAG_OPEN_REPARSE_POINT`, #1402）にあるので、入口が
+増えても効く。
+
+### 4.2 対象の決め方（リストとツリー）
+
+対象と FS を決める部分だけが入口ごとに分かれ、そこから先（能力照会・ダイアログ・ジョブ投入・Undo
+登録）は `apply_timestamp_change` に合流する（#1527）。
+
+| 入口 | 対象 | FS |
+| --- | --- | --- |
+| リスト（`IDM_FILE_TIMESTAMP`） | 選択項目（無選択ならフォーカス行）。`..` は除外 | アクティブペインの現在 FS |
+| ツリー（`IDM_TREE_TIMESTAMP`） | 選択ノード 1 件 | ノードの `VirtualPath` から解決（#1123） |
+
+ツリー側は対象パスと FS を**同じ `VirtualPath` から**導く。FS へ渡すのは `fs_boundary_path()` で、
+表示・ログ用の `to_path_buf()`（接続型では正規 URL、アーカイブでは `書庫.zip\内部パス`）を渡すと
+#870 の取り違えになる（#1545 / #963）。セクション見出しとクラウド疑似ルートは実体を持たないため、
+能力照会の手前で落として警告トーストを出す。
+
+### 4.3 FileSystem 側の対応（能力照会）
 
 `WritableFileSystem` の能力照会でダイアログのフィールド活性を制御する（#939）:
 

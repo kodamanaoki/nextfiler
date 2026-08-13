@@ -191,8 +191,9 @@ dispatch_commands! {
         }
     }
     menu::IDM_TREE_TIMESTAMP => {
-        // ツリー選択パスのタイムスタンプ更新は未実装（予約）。現状は消費して no-op。
-        // TODO: FilePropertiesController::handle_update_path_timestamp_dialog(state, path, window)
+        // 対象ノードとその FS・パス形の解決はコントローラー側（#1527 / #1545）。ツリーは
+        // ペインと違う FS のノードを指せるうえ、FS へ渡してよいのは境界形のパスだけ。
+        FilePropertiesController::handle_update_tree_timestamp(state, window);
     }
 
     // ===== 選択操作（#878）=====
