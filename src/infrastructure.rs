@@ -57,6 +57,7 @@ pub mod rest_cloud_test_support;
 pub mod s3_filesystem;
 pub mod search_filesystem;
 pub mod section_root_filesystem;
+pub mod settings_archive;
 pub mod sevenz_provider;
 pub mod sftp_filesystem;
 pub mod sharepoint_filesystem;

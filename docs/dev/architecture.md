@@ -172,6 +172,7 @@ src/
 │   ├── registry.rs                # Windows レジストリ読み取りの共有ラッパ
 │   ├── single_instance.rs         # シングルインスタンス化 + 名前付きパイプ IPC（+ pipe / protocol）
 │   ├── config_repository.rs / config_migration.rs # config.toml 読み書き・スキーマ移行
+│   ├── settings_archive.rs        # 設定一式の書き出し / 読み込み（zip + マニフェスト）
 │   ├── smb_connection_repository.rs # SMB 接続情報の永続化
 │   ├── filetime_utils.rs          # ファイル日時ユーティリティ
 │   └── i18n.rs                    # 国際化（多言語対応）
@@ -458,6 +459,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `registry.rs` / `com_scope.rs`              | Windows レジストリ読み取りの共有ラッパ（#1071）と COM アパートメント初期化の RAII ガード |
 | `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
+| `settings_archive.rs`                       | 設定一式（`config.toml` / `tags.toml`）の書き出し / 読み込み（#1504）。zip + マニフェストの形・検証・原子的な置き換え: [`specs/operations/configuration.md`](specs/operations/configuration.md) |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
 | `i18n.rs`                                   | 国際化（多言語対応）の初期化と管理                           |
 

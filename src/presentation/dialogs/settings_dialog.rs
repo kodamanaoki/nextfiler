@@ -95,6 +95,7 @@ impl DialogState {
         config_store: &Arc<dyn ConfigStore>,
         registered_folder_manager: &Arc<RegisteredFolderManager>,
         migemo: &crate::presentation::windows::window_state::MigemoState,
+        parent_hwnd: HWND,
     ) -> anyhow::Result<(HWND, Vec<Box<dyn SettingsPanel>>)> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -200,6 +201,7 @@ impl DialogState {
             config: &config,
             registered_folder_manager,
             migemo,
+            parent_hwnd,
         };
 
         // パネルはツリーノードの lParam（= パネル ID）と一致する index 順に並べる。
@@ -280,6 +282,7 @@ impl DialogHandler for DialogState {
             &self.config_store.clone(),
             &self.registered_folder_manager.clone(),
             &self.migemo.clone(),
+            self.parent_hwnd,
         ) {
             Ok((hwnd_tree, panels)) => {
                 self.hwnd_tree = hwnd_tree;

@@ -119,6 +119,8 @@ menu-file-join = &Join Files...
 menu-user-commands = &User Commands...
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
+menu-settings-export = Export Settings(&E)...
+menu-settings-import = Import Settings(&I)...
 menu-help = Help(&H)
 menu-help-shortcuts = Keyboard Shortcuts(&K)
 menu-help-about = About(&A)
@@ -235,6 +237,8 @@ preview-multi = {$count} items selected · {$size} total
 preview-folder-items = {$count} items
 cmd-search = Search
 cmd-settings-open = Settings
+cmd-settings-export = Export Settings
+cmd-settings-import = Import Settings
 cmd-window-center = Center Window
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
@@ -960,6 +964,36 @@ settings-theme-dark = Dark
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
+
+# Settings export / import (#1504)
+dialog-settings-category-settings-transfer = Export & Import
+settings-transfer-description = Collect your settings (config.toml and file tags) into a single zip to carry to another machine or to restore later. Key bindings are part of config.toml. Cloud and connection credentials are not included, because they can only be decrypted on this machine. What gets exported is the saved settings (press OK first to save changes made in this dialog).
+settings-transfer-export-button = Export...
+settings-transfer-import-button = Import...
+settings-transfer-location-label = Settings file location
+settings-transfer-export-title = Export Settings
+settings-transfer-import-title = Import Settings
+settings-transfer-filter-archive = Settings archive (*.zip)
+settings-transfer-export-done = Settings exported.
+    { $path }
+settings-transfer-import-confirm = Your current settings will be replaced with the contents of the selected archive.
+
+    Included: { $files }
+    Exported: { $exported } (NextFiler { $version })
+
+    One generation of the previous contents is kept next to them with a .preimport suffix. Continue?
+settings-transfer-import-done = Settings imported. Changes to key bindings take effect the next time NextFiler starts.
+settings-transfer-error-title = Export / Import Settings
+settings-transfer-error-nothing-to-export = No settings files were found to export.
+settings-transfer-error-destination-is-settings = The export destination is a settings file itself. Choose another name (exporting there would overwrite the very settings you are backing up).
+    { $path }
+settings-transfer-error-unreadable-content = { $file } inside the archive could not be read. Your settings were not changed.
+settings-transfer-error-not-archive = The selected file cannot be read as a NextFiler settings archive. Choose a zip produced by Export.
+settings-transfer-error-unsupported-format = This archive was exported by a newer version of NextFiler. Update NextFiler to import it.
+settings-transfer-error-backup-failed = Import was aborted because the current settings could not be preserved. Nothing was changed.
+    { $path }
+settings-transfer-error-io = Failed to read or write a file.
+    { $path }
 
 # Go to location dialog title
 op-goto-title = Go to Location

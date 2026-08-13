@@ -23,6 +23,7 @@ pub mod registered_folder_dialog;
 pub mod s3_connect_dialog;
 pub mod service;
 pub mod settings_dialog;
+pub mod settings_transfer;
 pub mod sftp_connect_dialog;
 pub mod sharepoint_site_dialog;
 pub mod shortcut_help_dialog;

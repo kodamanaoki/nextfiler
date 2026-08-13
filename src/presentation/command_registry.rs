@@ -1803,6 +1803,37 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 設定一式の書き出し / 読み込み（#1504）。既定キーは配らない——設定を丸ごと
+    // 置き換える操作は、押し間違いで走ってよいものではない（`[keybindings]` で明示的に
+    // 割り当てることはできる）。
+    Command {
+        id: menu::IDM_SETTINGS_EXPORT,
+        name: "settings-export",
+        name_key: "cmd-settings-export",
+        menu_key: Some("menu-settings-export"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["export-settings", "backup-settings"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_SETTINGS_IMPORT,
+        name: "settings-import",
+        name_key: "cmd-settings-import",
+        menu_key: Some("menu-settings-import"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["import-settings", "restore-settings"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_HELP_ABOUT,
         name: "about",

@@ -40,6 +40,7 @@ pub mod panel_font;
 pub mod panel_google_drive;
 pub mod panel_language;
 pub mod panel_migemo;
+pub mod panel_settings_transfer;
 pub mod panel_theme;
 pub mod panel_user_commands;
 pub mod panel_viewer;
@@ -54,6 +55,11 @@ pub struct PanelDeps<'a> {
     /// migemo 辞書の読み込み状態（#864）。パネルが「設定したのに効いていない」を出すために使う。
     /// 辞書はここで読まない——パネルは UI スレッドで作られるため（読み込みは背景スレッド）。
     pub migemo: &'a crate::presentation::windows::window_state::MigemoState,
+    /// 設定ダイアログの親＝メインウィンドウ（#1504）。設定ダイアログ自身の HWND ではない。
+    ///
+    /// パネルから `AppMessage` を投げるために要る（設定の読み込みは OK を待たずに効くので、
+    /// ダイアログ本体の OK 経路には相乗りできない）。
+    pub parent_hwnd: HWND,
 }
 
 /// カテゴリのパネルを生成する関数。引数は (コンテナ HWND, フォント, DPI, 依存)。
@@ -182,6 +188,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-box",
         parent: Some("cloud"),
         make_panel: Some(|hwnd, font, dpi, deps| panel_box::create(hwnd, font, dpi, deps.config)),
+    },
+    // 設定一式の書き出し / 読み込み（#1504）。値を編集するのではなくその場で実行する操作
+    // なので、どの設定の子でもなくルート直下に置く。
+    CategorySpec {
+        id: "settings-transfer",
+        i18n_key: "dialog-settings-category-settings-transfer",
+        parent: None,
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_settings_transfer::create(hwnd, font, dpi, deps.parent_hwnd)
+        }),
     },
 ];
 

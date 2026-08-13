@@ -498,6 +498,62 @@ impl LayoutController {
             }
         }
     }
+
+    /// ディスク上の設定・タグから、**メモリ側のホルダーを作り直す**（#1504）。
+    ///
+    /// [`save_config`](Self::save_config) は `repo.load()` した config の上へ、履歴・登録
+    /// フォルダー・ピン留め・ウィンドウ状態を**メモリ側の値で書き戻して**保存する。つまり
+    /// 設定ファイルを外から差し替えただけでは、これらは次の保存で元へ戻る——設定の読み込み
+    /// （インポート）は、ファイルを置き換えるところまでで終わりにできない。
+    ///
+    /// **`save_config` が書き戻すものは、ここで読み直す。** 対応が崩れると「読み込んだのに
+    /// 終了したら元に戻っていた」という形で静かに壊れるので、2 つを隣に置いてある
+    /// （`import_then_save_config_keeps_imported_values` が対応を縛る）。
+    ///
+    /// ウィンドウ位置・タブ・ペイン構成は例外で、意図的に読み直さない。これらは「今そこに
+    /// 開いている窓」の状態であって、実行中のウィンドウを設定ファイルの側へ合わせにいくのは
+    /// 読み込みの仕事ではない（次回起動から効く）。
+    ///
+    /// タグ（`tags.toml`）も同じ理由でここに含める。`TagManager` はメモリ上の付与表を持ち、
+    /// タグを 1 つ付け外しするだけで全体を書き直すため、読み直さないと読み込んだタグが消える。
+    pub fn reload_from_config(state: &WindowState) {
+        let Some(repo) = &state.services.config_repository else {
+            return;
+        };
+        let config = repo.load();
+
+        // 履歴（アドレスバーの入力履歴とナビゲーション履歴）。
+        if let Err(e) = state
+            .services
+            .history_manager
+            .load_state(&config.history.clone().unwrap_or_default())
+        {
+            log::warn!("Failed to reload history after import: {e:?}");
+        }
+
+        // 登録フォルダー（ブックマーク）。
+        state
+            .services
+            .registered_folder_manager
+            .load_state(config.registered_folders.as_deref().unwrap_or(&[]));
+
+        // ピン留め。既定セットの seed 条件まで含めて起動時と同じ判断にする（`None` は
+        // 「まだ一度も触っていない」で、空配列＝「全部外した」とは違う）。
+        if let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() {
+            mgr.load_state_or_seed(
+                config.pinned_folders.as_deref(),
+                crate::infrastructure::pinned_root_filesystem::default_pinned_paths(),
+            );
+        }
+
+        // タグ。読めなかった原本の退避まで起動時と同じ順序で行う（空のタグ集合を書き戻すと
+        // 手で付けたタグを取り戻せなくなる）。
+        if let (Some(repo), Some(store)) = (&state.services.tag_repository, state.ui.tags.store()) {
+            let (snapshot, failure) = repo.load();
+            repo.preserve_if_unreadable(failure);
+            store.load_state(snapshot);
+        }
+    }
 }
 
 /// ローカル (Physical) パスのみを残すフィルタ。
@@ -718,6 +774,89 @@ mod tests {
         );
         assert_eq!(saved.window.splitter_pos, Some(0.37));
         assert_eq!(saved.window.preview_width, Some(456));
+    }
+
+    /// 設定を外から差し替えたあと `save_config` が走っても、読み込んだ値が生き残る（#1504）。
+    ///
+    /// `save_config` は履歴・登録フォルダー・ピン留めを**メモリ側の値で書き戻す**ので、
+    /// 設定ファイルを置き換えるだけの読み込みは、アプリを閉じた時点で元へ戻る。
+    /// [`LayoutController::reload_from_config`] を消すとこのテストが落ちる——「ファイルは
+    /// 差し替わったか」だけを見るテストでは、その巻き戻しを拾えない。
+    #[test]
+    fn import_then_save_config_keeps_imported_values() {
+        use crate::application::pinned_folder_manager::PinnedFolderManager;
+        use crate::domain::config::{AppConfig, ConfigStore, HistoryConfig, RegisteredFolder};
+        use crate::infrastructure::config_repository::ConfigRepository;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use std::sync::Arc;
+
+        let config_file = tempfile::NamedTempFile::new().unwrap();
+        let repo = Arc::new(ConfigRepository::new(config_file.path()));
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo.clone());
+        state
+            .services
+            .cloud_fs
+            .set_pinned_folder_manager(Arc::new(PinnedFolderManager::new()));
+
+        // 読み込み前の（このセッションが握っている）値。
+        state
+            .services
+            .registered_folder_manager
+            .load_state(&[RegisteredFolder::new("C:\\old".to_string())]);
+        state
+            .services
+            .cloud_fs
+            .pinned_folder_manager()
+            .unwrap()
+            .load_state(&["file:///C:/old".to_string()]);
+        state
+            .services
+            .history_manager
+            .load_state(&HistoryConfig {
+                history: Vec::new(),
+                current_index: 0,
+                input_history: vec!["old-input".to_string()],
+            })
+            .unwrap();
+
+        // 別マシンから持ち込んだ設定がディスクに置かれた状態を作る。
+        let imported = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new("D:\\imported".to_string())]),
+            pinned_folders: Some(vec!["file:///D:/imported".to_string()]),
+            history: Some(HistoryConfig {
+                history: Vec::new(),
+                current_index: 0,
+                input_history: vec!["imported-input".to_string()],
+            }),
+            ..Default::default()
+        };
+        repo.save(&imported).unwrap();
+
+        LayoutController::reload_from_config(&state);
+        LayoutController::save_config(&state, None);
+
+        let saved = repo.load();
+        let saved_folders: Vec<String> = saved
+            .registered_folders
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(
+            saved_folders,
+            vec!["D:\\imported".to_string()],
+            "登録フォルダーが読み込み前の値へ戻っている"
+        );
+        assert_eq!(
+            saved.pinned_folders, imported.pinned_folders,
+            "ピン留めが読み込み前の値へ戻っている"
+        );
+        assert_eq!(
+            saved.history.map(|h| h.input_history),
+            Some(vec!["imported-input".to_string()]),
+            "入力履歴が読み込み前の値へ戻っている"
+        );
     }
 
     /// 単一パスが保存対象として残るか。
