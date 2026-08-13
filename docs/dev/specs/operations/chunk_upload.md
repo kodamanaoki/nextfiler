@@ -22,7 +22,7 @@ Infrastructure 層
 
 SharePoint / OneDrive は共通基盤 `GraphFileSystem<P>` に載っており、アップロード経路の型とファイルは
 Graph 双子で 1 系統に統合されている（provider 別の Writer は存在しない）。クラスタ構成の詳細は
-[`docs/development/cloud_storage_providers.md`](../../development/cloud_storage_providers.md) を参照。
+[`docs/dev/development/cloud_storage_providers.md`](../../development/cloud_storage_providers.md) を参照。
 
 実装ファイル:
 - [`src/infrastructure/chunk_uploader.rs`](../../../../src/infrastructure/chunk_uploader.rs) — オーケストレーター・ストラテジートレイト
@@ -38,7 +38,7 @@ Graph 双子で 1 系統に統合されている（provider 別の Writer は存
 > 送信後に `commit` が必要なため、トレイトに**既定 no-op の `finalize()` フック**を設け、`BoxChunkStrategy`
 > がそこで commit する（Graph / Google Drive は既定実装のままで挙動不変）。Box はセッション作成時に総サイズが
 > 必須で、パートサイズはサーバー指定の `part_size`、パートごとと全体に SHA-1 の `Digest` を付ける点が Graph と
-> 異なる。詳細は [`docs/specs/filesystem/box.md`](../filesystem/box.md) を参照。
+> 異なる。詳細は [`docs/dev/specs/filesystem/box.md`](../filesystem/box.md) を参照。
 
 ---
 

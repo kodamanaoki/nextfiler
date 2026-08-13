@@ -1,4 +1,4 @@
-//! `docs/specs/operations/configuration.md` の「3.1 全体構成」のカテゴリ数・ツリー図と
+//! `docs/dev/specs/operations/configuration.md` の「3.1 全体構成」のカテゴリ数・ツリー図と
 //! 「3.2 各パネルの責務」の表が、設定ダイアログの唯一の定義ソースである
 //! `settings_dialog/category.rs` の `CATEGORIES` と一致していることを検証する（#1594）。
 //!
@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use nextfiler::presentation::dialogs::settings_dialog::category::CATEGORIES;
 
-const DOC_REL: &str = "docs/specs/operations/configuration.md";
+const DOC_REL: &str = "docs/dev/specs/operations/configuration.md";
 const CATALOG_REL: &str = "assets/i18n/ja/nextfiler.ftl";
 const CATEGORY_DIR_REL: &str = "src/presentation/dialogs/settings_dialog/category";
 const CATEGORY_SRC_REL: &str = "src/presentation/dialogs/settings_dialog/category.rs";

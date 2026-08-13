@@ -380,7 +380,7 @@ pub enum ServiceType {
 >
 > `is_ready()` は Google Drive / Box のみ `client_id` ＋ `client_secret` の両方を要求する。
 > BYO credentials 方式では公式 `client_secret` を同梱せず、各ユーザーが設定ダイアログから登録し
-> DPAPI で保護する。詳細は [`docs/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
+> DPAPI で保護する。詳細は [`docs/dev/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
 
 ### `AuthServices` レジストリ（#688）— `src/application/auth_services.rs`
 
