@@ -31,10 +31,10 @@ use windows::core::w;
 
 use crate::infrastructure::app_paths;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
-use crate::presentation::dialogs::settings_transfer;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
+use crate::presentation::dialogs::settings_transfer;
 
 // コントロール id はパネルごとに 100 番台の帯を分ける（1200 番台は migemo が使用中）。
 pub const ID_ST_DESC_LABEL: i32 = 1300;
@@ -70,7 +70,12 @@ pub struct SettingsTransferPanel {
 }
 
 /// パネルのコントロールを生成する。
-pub fn create(parent: HWND, h_font: HFONT, dpi: u32, parent_hwnd: HWND) -> anyhow::Result<Box<dyn SettingsPanel>> {
+pub fn create(
+    parent: HWND,
+    h_font: HFONT,
+    dpi: u32,
+    parent_hwnd: HWND,
+) -> anyhow::Result<Box<dyn SettingsPanel>> {
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-transfer-description"))
         .rect(DESC.0, DESC.1, DESC.2, DESC.3)

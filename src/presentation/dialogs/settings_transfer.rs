@@ -227,14 +227,8 @@ mod tests {
     /// コンパイル時に解決される。
     fn catalogs() -> [(&'static str, &'static str); 2] {
         [
-            (
-                "ja",
-                include_str!("../../../assets/i18n/ja/nextfiler.ftl"),
-            ),
-            (
-                "en",
-                include_str!("../../../assets/i18n/en/nextfiler.ftl"),
-            ),
+            ("ja", include_str!("../../../assets/i18n/ja/nextfiler.ftl")),
+            ("en", include_str!("../../../assets/i18n/en/nextfiler.ftl")),
         ]
     }
 

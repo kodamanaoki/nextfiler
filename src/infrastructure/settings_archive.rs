@@ -208,11 +208,18 @@ pub fn export(
     })
 }
 
+/// 検証を通ったアーカイブの中身。
+struct ValidatedArchive {
+    manifest: Manifest,
+    /// 収録ファイル（ファイル名, 中身）。マニフェストの `files` と同じ並び。
+    payloads: Vec<(String, Vec<u8>)>,
+}
+
 /// アーカイブを検査してマニフェストを返す（ファイルは書き換えない）。
 ///
 /// [`import`] が行う検証と同じものを、読み込みを実行する前の確認に使えるよう切り出したもの。
 pub fn inspect(archive_path: &Path) -> Result<Manifest> {
-    read_validated(archive_path).map(|(manifest, _)| manifest)
+    read_validated(archive_path).map(|validated| validated.manifest)
 }
 
 /// アーカイブの中身を `data_dir` へ展開する。
@@ -220,7 +227,7 @@ pub fn inspect(archive_path: &Path) -> Result<Manifest> {
 /// 置き換える前に 1 世代だけ [`PREIMPORT_SUFFIX`] へ退避する。退避に失敗したら
 /// **1 ファイルも書かずに**中断する。
 pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
-    let (manifest, payloads) = read_validated(archive_path)?;
+    let ValidatedArchive { manifest, payloads } = read_validated(archive_path)?;
 
     // 退避を先に全部済ませる。1 つでも取れなければ、まだ何も書いていないうちに戻る。
     for (name, _) in &payloads {
@@ -238,10 +245,10 @@ pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
     })
 }
 
-/// アーカイブを開いて検証し、(マニフェスト, 収録ファイルの中身) を返す。
+/// アーカイブを開いて検証し、マニフェストと収録ファイルの中身を返す。
 ///
 /// 検証はここ 1 か所に置く——[`inspect`] と [`import`] で別々に書くと、片方だけが緩む。
-fn read_validated(archive_path: &Path) -> Result<(Manifest, Vec<(String, Vec<u8>)>)> {
+fn read_validated(archive_path: &Path) -> Result<ValidatedArchive> {
     let file = fs::File::open(archive_path).map_err(|e| io_err(archive_path, e))?;
     let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
 
@@ -300,7 +307,7 @@ fn read_validated(archive_path: &Path) -> Result<(Manifest, Vec<(String, Vec<u8>
         ));
     }
 
-    Ok((manifest, payloads))
+    Ok(ValidatedArchive { manifest, payloads })
 }
 
 /// 置き換える前に `<path><PREIMPORT_SUFFIX>` へ 1 世代退避する。
@@ -366,7 +373,11 @@ mod tests {
     #[test]
     fn round_trip_restores_both_files() {
         let src = tempfile::tempdir().unwrap();
-        write(src.path(), "config.toml", "version = 3\nlanguage = \"ja\"\n");
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3\nlanguage = \"ja\"\n",
+        );
         write(src.path(), "tags.toml", "version = 1\n");
         let archive = src.path().join("out.zip");
 
@@ -376,7 +387,10 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         let imported = import(&archive, dst.path()).unwrap();
         assert_eq!(imported.files, vec!["config.toml", "tags.toml"]);
-        assert_eq!(read(dst.path(), "config.toml"), "version = 3\nlanguage = \"ja\"\n");
+        assert_eq!(
+            read(dst.path(), "config.toml"),
+            "version = 3\nlanguage = \"ja\"\n"
+        );
         assert_eq!(read(dst.path(), "tags.toml"), "version = 1\n");
     }
 
@@ -643,10 +657,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
         fs::write(&path, "これは zip ではない").unwrap();
-        assert!(matches!(
-            inspect(&path),
-            Err(SettingsArchiveError::Zip(_))
-        ));
+        assert!(matches!(inspect(&path), Err(SettingsArchiveError::Zip(_))));
     }
 
     /// 検査（`inspect`）はファイルを 1 つも書き換えない。
