@@ -203,7 +203,7 @@ DPI 変更はメインウィンドウの `WM_DPICHANGED` で検出し、次の�
 | `src/presentation/theme.rs` / `src/presentation/theme/` | テーマ・カラートークン・タイポグラフィ・DPI |
 | `src/presentation/glyph_icon.rs` | Segoe Fluent Icons のグリフを `HICON` へ描くヘルパー（自前描画バーのアイコン） |
 | `src/presentation/text_draw.rs` | `DrawTextW` の共通ラッパー（空文字列でのアクセス違反を断つ, #1073） |
-| `src/presentation/text_ellipsis.rs` | 拡張子を残した中間省略。`DT_*` に無いので描く前に文字列を組み立てる（一覧の名前列, #1470） |
+| `src/presentation/text_ellipsis.rs` | 拡張子を残した中間省略。`DT_*` に無いので描く前に文字列を組み立てる（一覧の名前列とグリッドのラベル, #1470 / #1554） |
 | `src/presentation/icon_helper.rs` | シェルアイコン取得ユーティリティ |
 | `src/presentation/dark_mode.rs` | ダークモード API ラッパー |
 | `src/presentation/panels.rs` | `Panel` トレイトと `PanelHost`（#483） |
