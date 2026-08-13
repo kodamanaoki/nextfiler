@@ -245,18 +245,49 @@ impl LinkTally {
     }
 }
 
+/// `[表示テキスト](URL)` の URL 側を落とす。
+///
+/// GitHub は**描画後の表示テキスト**からアンカーを作るので、リンク先の文字は入らない。
+/// `` ` `` や `*` と違って URL は英数字を含むため、[`heading_slug`] の文字フィルタでは
+/// 消えない——`## [設定](configuration.md)` が `設定configurationmd` になってしまい、
+/// 正しい `#設定` を赤にする一方で、GitHub では着地しない `#設定configurationmd` を
+/// 通してしまう。
+///
+/// 落とすのは `](…)` の中身だけ。`[表示テキスト]` の角括弧そのものや `` ` `` `*` は
+/// 文字フィルタ側で消えるので触らない（`_` を巻き込む前処理は一切置かない）。
+fn strip_link_destinations(heading: &str) -> String {
+    let mut out = String::new();
+    let mut rest = heading;
+    while let Some(at) = rest.find("](") {
+        // `]` までは表示テキスト側なので残す。
+        let (text, destination) = rest.split_at(at + 1);
+        let Some(end) = destination.find(')') else {
+            break;
+        };
+        out.push_str(text);
+        rest = &destination[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// GitHub が見出しへ振るアンカー（`id`）の綴り。
 ///
-/// 規則は「前後の空白を落とす → 小文字化 → 英数字と `-` `_` 以外を捨てる → 空白を `-` へ」。
+/// 規則は「リンクを表示テキストへ均す → 前後の空白を落とす → 小文字化 → 英数字と
+/// `-` `_` 以外を捨てる → 空白を `-` へ」。
 ///
-/// **装飾（`` ` `` `*` `[]`）を先に剥がす前処理は置かない。** どれも最後の文字フィルタで
-/// 落ちるので結果は変わらず、剥がし用のパターンに `_` を混ぜて `zip_filename_encoding` の
-/// ような見出しを壊す事故だけが無くなる（#1598 の調査で、正しいアンカー 4 本を「壊れている」
-/// と誤検出した原因がこれだった。`_` を落とす実装へ変異させると、今の文書では 13 本が赤に
-/// なる）。`_` は GitHub 側でもそのまま残る。
+/// **装飾を剥がす前処理はリンク先だけに絞る。** `` ` `` `*` `[` `]` はどれも最後の文字
+/// フィルタで落ちるので触る必要が無く、剥がし用のパターンに `_` を混ぜて
+/// `zip_filename_encoding` のような見出しを壊す事故だけが無くなる（#1598 の調査で、
+/// 正しいアンカー 4 本を「壊れている」と誤検出した原因がこれだった。`_` を落とす実装へ
+/// 変異させると、今の文書では 13 本が赤になる）。`_` は GitHub 側でもそのまま残る。
 fn heading_slug(heading: &str) -> String {
     let mut out = String::new();
-    for c in heading.trim().chars().flat_map(char::to_lowercase) {
+    for c in strip_link_destinations(heading)
+        .trim()
+        .chars()
+        .flat_map(char::to_lowercase)
+    {
         if c.is_alphanumeric() || c == '-' || c == '_' {
             out.push(c);
         } else if c == ' ' {
@@ -304,15 +335,18 @@ fn heading_slugs(text: &str, path: &str) -> BTreeSet<String> {
         // 閉じの `#`（`## 見出し ##`）は本文ではない。
         let body = body.trim_end().trim_end_matches('#').trim_end();
 
+        // 採番は「まだ使われていない綴りに当たるまで進める」。base ごとの回数だけで決めると、
+        // `# foo` `# foo-1` `# foo` の 3 つ目が既にある `foo-1` と衝突して消える
+        // （GitHub は `foo` `foo-1` `foo-2` を振る）。
         let base = heading_slug(body);
-        let n = seen.entry(base.clone()).or_default();
-        let index = *n;
-        *n += 1;
-        out.insert(if index == 0 {
-            base
-        } else {
-            format!("{base}-{index}")
-        });
+        let n = seen.entry(base.clone()).or_insert(0);
+        let mut slug = base.clone();
+        while out.contains(&slug) {
+            *n += 1;
+            let index = *n;
+            slug = format!("{base}-{index}");
+        }
+        out.insert(slug);
     }
 
     // 閉じ忘れたコードブロックがあると、そこから先の見出しが丸ごと数えられず、
@@ -495,6 +529,18 @@ fn heading_slug_follows_github_rules() {
     );
     // 長音符 U+30FC は Lm（文字）なので残る。#1598 で揃えた表記がアンカーにも出る。
     assert_eq!(heading_slug("フォルダー比較"), "フォルダー比較");
+    // リンクは表示テキストだけが残る。URL は英数字なので、文字フィルタでは消えない。
+    assert_eq!(heading_slug("[設定](configuration.md)"), "設定");
+    assert_eq!(
+        heading_slug("3. [仮想パス](../architecture/virtual_path.md#形) の扱い"),
+        "3-仮想パス-の扱い"
+    );
+    // `](` を伴わない角括弧は表示テキストの一部。閉じない `](` も本文として残す。
+    assert_eq!(
+        heading_slug("ユニットテスト (`src/` 内 `#[cfg(test)]`)"),
+        "ユニットテスト-src-内-cfgtest"
+    );
+    assert_eq!(heading_slug("壊れた](リンク"), "壊れたリンク");
     // 前後の空白は落ち、間の空白はその数だけ `-` になる。
     assert_eq!(heading_slug("  a  b  "), "a--b");
 }
@@ -528,6 +574,26 @@ fn heading_slugs_ignore_code_blocks_and_number_duplicates() {
         "2 つ目の同名見出しへ `-1` が振られていない"
     );
     assert_eq!(slugs.len(), 3, "数えた見出し: {slugs:?}");
+}
+
+/// 採番が、既に `-1` で終わっている見出しとぶつからないこと。
+///
+/// GitHub は生成済みのアンカー全体に対して未使用になるまで番号を進めるので、
+/// `foo` / `foo-1` / `foo` は `foo` / `foo-1` / `foo-2` になる。base ごとの回数だけで
+/// 決めると 3 つ目も `foo-1` を作り、集合の上で消えて `#foo-2` を切れと判定してしまう。
+#[test]
+fn heading_slugs_skip_numbers_that_are_already_taken() {
+    let text = "# foo\n# foo-1\n# foo\n# foo\n";
+    let slugs = heading_slugs(text, "<test>");
+
+    assert_eq!(
+        slugs,
+        ["foo", "foo-1", "foo-2", "foo-3"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>(),
+        "数えた見出し: {slugs:?}"
+    );
 }
 
 #[test]
