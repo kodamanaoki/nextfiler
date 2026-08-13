@@ -45,15 +45,18 @@ USB メモリーなど持ち運べるドライブに置いても動きます。�
 
 ## 設定ファイルと、その隣にできるファイル
 
-すべて実行ファイルと同じフォルダーに置かれます。
+すべて実行ファイルと同じフォルダーに、アプリが作ります。
 
 | ファイル | 内容 |
 | --- | --- |
 | `config.toml` | 設定。アプリが読み書きします。手で編集することもできます |
-| `config.toml.example` | 設定の書き方の見本。手で設定を書くときの下敷きにします |
 | `config.toml.bak` | 保存する直前の内容を 1 世代だけ残したもの |
 | `config.toml.invalid` | 設定ファイルが読めなかったとき、その原本を退避したもの |
 | `tags.toml` | ファイルに付けたタグ |
+
+設定を手で書くときの見本として
+[`config.toml.example`](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example)
+がリポジトリにあります。設定できる項目がコメント付きで並んでいます。
 
 `config.toml.bak` と `config.toml.invalid` はアプリが読み込むことはありません。設定を
 失ったときに手で `config.toml` へ戻すためのものです。詳しくは

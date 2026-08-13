@@ -11,8 +11,10 @@
 
 `config.toml` は `nextfiler.exe` と**同じフォルダー**にあります。初回起動時に自動で作られます。
 
-書き方の見本として `config.toml.example` が付属しています。ゼロから書くときはこれをコピーして
-`config.toml` にしてください。
+書き方の見本として
+[`config.toml.example`](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example)
+がリポジトリにあります。設定できる項目がコメント付きで並んでいるので、手で書くときの下敷きに
+してください。手元に置いてあるなら、コピーして使えます。
 
 ```powershell
 Copy-Item config.toml.example config.toml

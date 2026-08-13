@@ -280,12 +280,15 @@ fn is_external(target: &str) -> bool {
 fn markdown_links_resolve() {
     let mut tally = LinkTally::default();
     let mut broken = String::new();
+    // 走査で見つけた総数。分類の合計とこれが一致することが、このテストの本当のガード。
+    let mut found = 0usize;
 
     for path in markdown_files() {
         let text =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} を読めない: {e}", rel(&path)));
         let dir = path.parent().expect("Markdown に親ディレクトリが無い");
         for (no, target) in link_targets(&text) {
+            found += 1;
             if is_external(&target) {
                 tally.external += 1;
                 continue;
@@ -311,8 +314,10 @@ fn markdown_links_resolve() {
 
     assert_eq!(
         tally.total(),
-        tally.external + tally.anchor_only + tally.resolved + tally.broken,
-        "リンクの分類が総数と合わない"
+        found,
+        "見つけたリンク {found} 本のうち {} 本しか分類されていない。分類を素通りする経路\
+         （`continue` の足し忘れ）があると、その分のリンク切れが黙って通る",
+        tally.total()
     );
     assert!(
         tally.resolved > 0,
