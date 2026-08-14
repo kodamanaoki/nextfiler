@@ -362,11 +362,13 @@ impl FileSystem for MockFileSystem {
             }
 
             if let Some(err) = self.errors.lock().unwrap().get(path) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
 
             if *self.should_fail.lock().unwrap() {
-                return Err(AppError::Unknown("Mock error: list_directory".to_string()));
+                return Err(AppError::Unknown(
+                    "Mock error: list_directory".to_string().into(),
+                ));
             }
 
             vec![FileItem::new(
@@ -397,14 +399,16 @@ impl FileSystem for MockFileSystem {
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: list_drives".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: list_drives".to_string().into(),
+            ));
         }
         Ok(self.drives.lock().unwrap().clone())
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: get_item".to_string()));
+            return Err(AppError::Unknown("Mock error: get_item".to_string().into()));
         }
 
         let is_dir = self.dir_paths.lock().unwrap().contains(&path.to_path_buf());
@@ -607,7 +611,7 @@ impl ShellActionFileSystem for MockFileSystem {
         // 起動失敗（本番では `ShellExecuteExW` が FALSE を返す, #1514）を再現できるようにする。
         // 呼び出し側が失敗を握り潰していないかは、記録だけでは区別できない（#1123）。
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
         Ok(())
     }
@@ -673,7 +677,9 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::SetAttributes(path.to_path_buf(), attributes));
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: set_attributes".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: set_attributes".to_string().into(),
+            ));
         }
         Ok(())
     }
@@ -685,11 +691,13 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::CreateDir(path.to_path_buf()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: create_dir".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: create_dir".to_string().into(),
+            ));
         }
         Ok(path.to_path_buf())
     }
@@ -702,14 +710,16 @@ impl WritableFileSystem for MockFileSystem {
 
         let target_path = path.join(name);
         if let Some(err) = self.errors.lock().unwrap().get(&target_path) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: create_file".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: create_file".to_string().into(),
+            ));
         }
         Ok(target_path)
     }
@@ -721,11 +731,11 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::Rename(path.to_path_buf(), new_name.to_string()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: rename".to_string()));
+            return Err(AppError::Unknown("Mock error: rename".to_string().into()));
         }
         Ok(())
     }
@@ -750,12 +760,14 @@ impl WritableFileSystem for MockFileSystem {
         let errors = self.errors.lock().unwrap();
         for path in paths {
             if let Some(err) = errors.get(path) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: delete_items".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: delete_items".to_string().into(),
+            ));
         }
         report_item_progress(_progress, paths);
         // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
@@ -786,14 +798,14 @@ impl WritableFileSystem for MockFileSystem {
         let errors = self.errors.lock().unwrap();
         for path in paths {
             if let Some(err) = errors.get(path) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
         }
         drop(errors);
 
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown(
-                "Mock error: delete_items_permanently".to_string(),
+                "Mock error: delete_items_permanently".to_string().into(),
             ));
         }
         Ok(())
@@ -827,17 +839,19 @@ impl WritableFileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(dest) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
             for src in driver_srcs {
                 if let Some(err) = errors.get(src) {
-                    return Err(AppError::Unknown(err.clone()));
+                    return Err(AppError::Unknown(err.clone().into()));
                 }
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: copy_items".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: copy_items".to_string().into(),
+            ));
         }
         report_item_progress(_progress, driver_srcs);
         // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
@@ -866,17 +880,19 @@ impl WritableFileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(dest) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
             for src in driver_srcs {
                 if let Some(err) = errors.get(src) {
-                    return Err(AppError::Unknown(err.clone()));
+                    return Err(AppError::Unknown(err.clone().into()));
                 }
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: move_items".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: move_items".to_string().into(),
+            ));
         }
         // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
         Ok(Vec::new())
@@ -895,11 +911,13 @@ impl WritableFileSystem for MockFileSystem {
         ));
 
         if let Some(err) = self.errors.lock().unwrap().get(src) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: duplicate_item".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: duplicate_item".to_string().into(),
+            ));
         }
         Ok(())
     }
@@ -918,12 +936,12 @@ impl WritableFileSystem for MockFileSystem {
             .push(CallLog::UpdateTimestamps(path.to_path_buf()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(AppError::Unknown(err.clone()));
+            return Err(AppError::Unknown(err.clone().into()));
         }
 
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown(
-                "Mock error: update_timestamps".to_string(),
+                "Mock error: update_timestamps".to_string().into(),
             ));
         }
         Ok(())
@@ -1024,17 +1042,19 @@ impl CompressibleFileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(dest) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
             for src in srcs {
                 if let Some(err) = errors.get(src) {
-                    return Err(AppError::Unknown(err.clone()));
+                    return Err(AppError::Unknown(err.clone().into()));
                 }
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: compress_items".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: compress_items".to_string().into(),
+            ));
         }
         Ok(())
     }
@@ -1056,15 +1076,17 @@ impl CompressibleFileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(src) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
             if let Some(err) = errors.get(dest) {
-                return Err(AppError::Unknown(err.clone()));
+                return Err(AppError::Unknown(err.clone().into()));
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: extract_items".to_string()));
+            return Err(AppError::Unknown(
+                "Mock error: extract_items".to_string().into(),
+            ));
         }
         Ok(())
     }

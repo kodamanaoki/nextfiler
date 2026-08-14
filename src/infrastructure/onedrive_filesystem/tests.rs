@@ -318,7 +318,10 @@ async fn test_list_directory_no_refresh_token_returns_auth_error() {
     assert!(result.is_err());
     match result {
         Err(AppError::AuthenticationError(msg)) => {
-            assert!(!msg.is_empty(), "エラーメッセージが存在するべき");
+            assert!(
+                !msg.to_string().is_empty(),
+                "エラーメッセージが存在するべき"
+            );
         }
         other => panic!("AuthenticationError を期待したが: {:?}", other),
     }

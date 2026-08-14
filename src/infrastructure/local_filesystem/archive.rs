@@ -54,13 +54,13 @@ where
             for entry in walkdir::WalkDir::new(src) {
                 check_cancellation(cancellation_token)?;
 
-                let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
                 let path = entry.path();
 
                 let root_parent = src.parent().unwrap_or(src);
                 let name = path
                     .strip_prefix(root_parent)
-                    .map_err(|e| AppError::ArchiveError(e.to_string()))?
+                    .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
                     .to_string_lossy()
                     .replace('\\', "/");
 
@@ -154,11 +154,11 @@ fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<()
         if entry.is_dir {
             return zip
                 .add_directory(entry.name.as_str(), options)
-                .map_err(|e| AppError::ArchiveError(e.to_string()));
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()));
         }
         with_file_progress(&entry, ctx, &mut processed, || {
             zip.start_file(entry.name.as_str(), options)
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
             // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
             // `ZipWriter` は `start_file` の後 `Write` なので `io::copy` がそのまま使える。
@@ -169,13 +169,13 @@ fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<()
     })?;
 
     zip.finish()
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
     Ok(())
 }
 
 fn write_7z(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(), AppError> {
     let mut writer = sevenz_rust2::ArchiveWriter::create(dest)
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     let mut processed = 0;
     for_each_entry(srcs, ctx.cancellation_token, |entry| {
@@ -186,7 +186,7 @@ fn write_7z(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(),
                     None,
                 )
                 .map(|_| ())
-                .map_err(|e| AppError::ArchiveError(e.to_string()));
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()));
         }
         with_file_progress(&entry, ctx, &mut processed, || {
             let f = File::open(&entry.path).map_err(AppError::Io)?;
@@ -195,7 +195,7 @@ fn write_7z(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(),
                     sevenz_rust2::ArchiveEntry::from_path(&entry.path, entry.name.clone()),
                     Some(f),
                 )
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             Ok(())
         })
     })?;
@@ -780,7 +780,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
 
     let file = File::open(req.src).map_err(AppError::Io)?;
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
     let ctx = req.context(archive.len());
 
@@ -804,7 +804,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         let encrypted = archive
             .by_index_raw(i)
             .map(|entry| entry.encrypted())
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
         if !encrypted {
             continue;
         }
@@ -934,9 +934,9 @@ fn open_tar_stream(src: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>, A
         ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(file)),
         ArchiveFormat::TarZst => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
         ArchiveFormat::Zip | ArchiveFormat::SevenZ => {
-            return Err(AppError::ArchiveError(format!(
-                "not a tar-family format: {format:?}"
-            )));
+            return Err(AppError::ArchiveError(
+                format!("not a tar-family format: {format:?}").into(),
+            ));
         }
     })
 }

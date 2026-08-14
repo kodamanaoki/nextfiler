@@ -251,7 +251,7 @@ fn read_all_entries(
 
         if !reader
             .next_file()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
         {
             break;
         }
@@ -410,13 +410,15 @@ fn read_entry_limited(
 
         if !reader
             .next_file()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
         {
             break;
         }
     }
 
-    Err(AppError::ArchiveError(format!("Entry not found: {target}")))
+    Err(AppError::ArchiveError(
+        format!("Entry not found: {target}").into(),
+    ))
 }
 
 #[cfg(test)]

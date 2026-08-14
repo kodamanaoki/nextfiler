@@ -135,7 +135,9 @@ async fn check_rest_response_returns_success_response_unconsumed() {
 
     let ok = check_rest_response(response, |_r, _status| async move {
         flag.store(true, Ordering::SeqCst);
-        AppError::InternalError("on_error は呼ばれないはず".to_string())
+        // `AppError::*` の引数に日本語リテラルを置かない（#1652）。呼ばれないことは
+        // `called` フラグで確かめるので、この文言は画面にも assert にも出ない。
+        AppError::InternalError("on_error must not be called".to_string().into())
     })
     .await
     .expect("2xx は Ok で返るはず");
@@ -156,7 +158,7 @@ async fn check_rest_response_passes_through_all_2xx() {
         let (_server, _mock, response) = respond_with(status as usize, "").await;
 
         let ok = check_rest_response(response, |_r, s| async move {
-            AppError::InternalError(format!("on_error は呼ばれないはず: {}", s))
+            AppError::InternalError(format!("on_error must not be called: {}", s).into())
         })
         .await
         .unwrap_or_else(|e| panic!("HTTP {} は Ok で返るはず: {:?}", status, e));
@@ -175,7 +177,9 @@ async fn check_rest_response_maps_401_to_unauthorized() {
 
     let err = check_rest_response(response, |_r, _status| async move {
         flag.store(true, Ordering::SeqCst);
-        AppError::InternalError("on_error は呼ばれないはず".to_string())
+        // `AppError::*` の引数に日本語リテラルを置かない（#1652）。呼ばれないことは
+        // `called` フラグで確かめるので、この文言は画面にも assert にも出ない。
+        AppError::InternalError("on_error must not be called".to_string().into())
     })
     .await
     .expect_err("401 は Err で返るはず");
@@ -201,7 +205,7 @@ async fn check_rest_response_delegates_other_statuses_to_on_error() {
         let err = check_rest_response(response, |r, s| async move {
             let text = r.text().await.unwrap_or_default();
             *sink.lock().expect("毒されていない") = Some((s.as_u16(), text.clone()));
-            AppError::InternalError(format!("HTTP {} — {}", s, text))
+            AppError::InternalError(format!("HTTP {} — {}", s, text).into())
         })
         .await
         .unwrap_err();
@@ -214,7 +218,7 @@ async fn check_rest_response_delegates_other_statuses_to_on_error() {
         assert_eq!(seen_status, status, "on_error へ渡る status");
         assert_eq!(seen_body, body, "on_error からボディが読めるはず");
         assert!(
-            matches!(&err, AppError::InternalError(m) if m.contains(&body)),
+            matches!(&err, AppError::InternalError(m) if m.to_string().contains(&body)),
             "on_error の戻り値がそのまま返るはずが {:?}",
             err
         );
@@ -232,7 +236,7 @@ async fn check_rest_response_delegates_with_empty_body() {
     let err = check_rest_response(response, |r, s| async move {
         let text = r.text().await.unwrap_or_default();
         *sink.lock().expect("毒されていない") = Some(text.clone());
-        AppError::InternalError(format!("HTTP {} — {}", s, text))
+        AppError::InternalError(format!("HTTP {} — {}", s, text).into())
     })
     .await
     .unwrap_err();
@@ -241,7 +245,9 @@ async fn check_rest_response_delegates_with_empty_body() {
         seen.lock().expect("毒されていない").clone(),
         Some(String::new())
     );
-    assert!(matches!(&err, AppError::InternalError(m) if m == "HTTP 500 Internal Server Error — "));
+    assert!(
+        matches!(&err, AppError::InternalError(m) if m.to_string() == "HTTP 500 Internal Server Error — ")
+    );
 }
 
 /// 3xx も `is_success()` は false ＝ エラー扱いで `on_error` へ行く。
@@ -254,7 +260,7 @@ async fn check_rest_response_treats_redirect_as_error() {
 
     let _ = check_rest_response(response, |_r, s| async move {
         *sink.lock().expect("毒されていない") = Some(s.as_u16());
-        AppError::InternalError(format!("HTTP {}", s))
+        AppError::InternalError(format!("HTTP {}", s).into())
     })
     .await
     .expect_err("3xx は成功扱いにしない");

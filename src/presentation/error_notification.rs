@@ -1,4 +1,4 @@
-use crate::domain::error::{AppError, ErrorSeverity};
+use crate::domain::error::{AppError, ErrorDetail, ErrorSeverity};
 use crate::presentation::components::toast_notification::{ToastManager, ToastOptions};
 use crate::presentation::dialogs::service::DialogService;
 use windows::Win32::Foundation::HWND;
@@ -14,7 +14,31 @@ impl ErrorPresenter {
     /// ダイアログ／トースト以外の見せ方（ビュー内プレースホルダーの要因表示, #897）でも
     /// 同じ文言を使うため公開している。
     pub fn localize(error: &AppError) -> String {
-        crate::infrastructure::i18n::tr_args(error.message_key(), &error.message_args())
+        Self::localize_parts(error.message_key(), &error.message_args())
+    }
+
+    /// メッセージキーと引数を**現在のロケールで**解決する（#1652）。
+    ///
+    /// `AppError` そのものを保持できない消費先——[`ViewPlaceholder`] は `Clone + PartialEq` を
+    /// 要求するが `AppError` は `io::Error` を含むため満たせない——が、描画のたびにこれを
+    /// 呼んで追随する。解決を**表示のたびに**行うのが要点で、結果の文字列を持ち回ると
+    /// 言語切り替えに追随しなくなる。
+    ///
+    /// [`ViewPlaceholder`]: crate::presentation::itemviews::item_list_view::ViewPlaceholder
+    pub fn localize_parts(key: &str, args: &[(&'static str, ErrorDetail)]) -> String {
+        let resolved: Vec<(&str, String)> = args
+            .iter()
+            .map(|(name, detail)| (*name, Self::localize_detail(detail)))
+            .collect();
+        crate::infrastructure::i18n::tr_args(key, &resolved)
+    }
+
+    /// 詳細文を現在のロケールで解決する。`Raw` は OS／外部由来で訳せないのでそのまま。
+    fn localize_detail(detail: &ErrorDetail) -> String {
+        match detail {
+            ErrorDetail::Raw(text) => text.clone(),
+            ErrorDetail::Localized { key, args } => crate::infrastructure::i18n::tr_args(key, args),
+        }
     }
 
     /// severity に基づき通知経路（トースト / モーダルダイアログ）を選択してエラーを表示する。
@@ -330,17 +354,23 @@ mod tests {
             (AppError::PermissionDenied("denied".to_string()), "denied"),
             (AppError::PathNotFound("notfound".to_string()), "notfound"),
             (AppError::AlreadyExists("exists".to_string()), "exists"),
-            (AppError::InvalidPath("invalid".to_string()), "invalid"),
+            (
+                AppError::InvalidPath("invalid".to_string().into()),
+                "invalid",
+            ),
             (AppError::InvalidFileName("badname".to_string()), "badname"),
-            (AppError::ArchiveError("archive".to_string()), "archive"),
+            (
+                AppError::ArchiveError("archive".to_string().into()),
+                "archive",
+            ),
             (AppError::ConfigError("config".to_string()), "config"),
-            (AppError::Unknown("unknown".to_string()), "unknown"),
+            (AppError::Unknown("unknown".to_string().into()), "unknown"),
             (
                 AppError::SharePointError("sharepoint".to_string()),
                 "sharepoint",
             ),
             (
-                AppError::AuthenticationError("auth failed".to_string()),
+                AppError::AuthenticationError("auth failed".to_string().into()),
                 "auth failed",
             ),
             (AppError::AuthenticationCancelled, ""),

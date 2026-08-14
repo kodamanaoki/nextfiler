@@ -131,9 +131,9 @@ fn read_entry_limited(
     let expected = inner_name(archive_path);
     let path_str = entry_path.to_string_lossy();
     if path_str != expected {
-        return Err(AppError::ArchiveError(format!(
-            "Entry not found: {path_str}"
-        )));
+        return Err(AppError::ArchiveError(
+            format!("Entry not found: {path_str}").into(),
+        ));
     }
     let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
     let decoder = lz4_flex::frame::FrameDecoder::new(file);

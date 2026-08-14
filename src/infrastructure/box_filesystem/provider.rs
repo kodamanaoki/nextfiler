@@ -1,7 +1,7 @@
 use super::models::{
     BoxEntry, BoxFolderItems, BoxSearchResults, BoxUploadResult, BoxUploadSession, ROOT_ID,
 };
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileItem, NameEquivalence};
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -387,7 +387,7 @@ impl CloudProvider for BoxProvider {
     ) -> Result<PathBuf, AppError> {
         let dir_name = parent_path
             .file_name()
-            .ok_or_else(|| AppError::InvalidPath("フォルダー名がありません".to_string()))?
+            .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-no-folder-name")))?
             .to_string_lossy()
             .to_string();
         let parent_id = parent_path
@@ -569,7 +569,7 @@ impl CloudProvider for BoxProvider {
             .unwrap_or_default()
             .as_secs();
         let dt = chrono::DateTime::from_timestamp(secs as i64, 0)
-            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string()))?;
+            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
         let body = serde_json::json!({ "content_modified_at": dt.to_rfc3339() });
         // タイムスタンプはファイル本体の属性。フォルダーには適用しない（files のみ）。
         let resp = http

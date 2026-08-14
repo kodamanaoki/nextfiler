@@ -1,5 +1,5 @@
 use super::models::{DriveFile, FOLDER_MIME, FileListResponse, ROOT_ID};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
@@ -212,7 +212,7 @@ impl CloudProvider for GoogleDriveProvider {
     ) -> Result<PathBuf, AppError> {
         let dir_name = parent_path
             .file_name()
-            .ok_or_else(|| AppError::InvalidPath("フォルダー名がありません".to_string()))?
+            .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-no-folder-name")))?
             .to_string_lossy()
             .to_string();
         let parent_id = parent_path
@@ -440,7 +440,7 @@ impl CloudProvider for GoogleDriveProvider {
             .unwrap_or_default()
             .as_secs();
         let dt = chrono::DateTime::from_timestamp(secs as i64, 0)
-            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string()))?;
+            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
         let body = serde_json::json!({ "modifiedTime": dt.to_rfc3339() });
         let resp = http
             .client

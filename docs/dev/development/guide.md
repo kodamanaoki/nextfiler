@@ -89,6 +89,8 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 ユーザーに見える文字列はすべて Fluent の i18n を通す。キーは `assets/i18n/en/nextfiler.ftl` と `assets/i18n/ja/nextfiler.ftl` の **両方へ、同じ変数を伴って**追加すること。片方だけに足すと `src/infrastructure/i18n.rs` のユニットテストが drift を検出して失敗する。
 
+**`AppError` の payload も画面に出る。** バリアントが運ぶ文字列はカタログの `{$message}` などへ素のまま差し込まれるので、そこへ文言を直書きするとロケールを問わずその言語のまま出る。詳細文は `error-detail-*` キーへ置き、`ErrorDetail::key` で**解決せずに**渡す（#1652。解決は表示時の `ErrorPresenter::localize`。`tests/error_message_i18n_test.rs` と `tests/error_locale_deferral_test.rs` が縛る）。詳細は [エラーハンドリング](../architecture/error_handling.md#payload-に文言を書かない1652) を参照。
+
 ### 1.8 非同期処理
 
 - **ファイル操作を UI スレッドで実行しない。** `JobManager` にジョブとして投入し、専用スレッド（直列実行の `JobLane::Exclusive` ワーカーと、ジョブごとに起動する `JobLane::Concurrent` スレッド）で走らせる。

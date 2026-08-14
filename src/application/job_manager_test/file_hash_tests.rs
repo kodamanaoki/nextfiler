@@ -107,7 +107,7 @@ impl StubVerifier {
 
     fn failing() -> Self {
         Self {
-            result: Err(AppError::Unknown("wintrust boom".to_string())),
+            result: Err(AppError::Unknown("wintrust boom".to_string().into())),
             asked: Mutex::new(Vec::new()),
             identities: Mutex::new(std::collections::VecDeque::new()),
         }
@@ -125,7 +125,7 @@ impl SignatureVerifier for StubVerifier {
         self.asked.lock().unwrap().push(path.to_path_buf());
         match &self.result {
             Ok(report) => Ok(report.clone()),
-            Err(e) => Err(AppError::Unknown(e.to_string())),
+            Err(e) => Err(AppError::Unknown(e.to_string().into())),
         }
     }
 

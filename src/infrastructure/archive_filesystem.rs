@@ -154,7 +154,9 @@ impl FileSystem for ArchiveFileSystem {
             .into_iter()
             .find(|e| e.name == name)
             .ok_or_else(|| {
-                AppError::ArchiveError(format!("Path not found in archive: {}", path.display()))
+                AppError::ArchiveError(
+                    format!("Path not found in archive: {}", path.display()).into(),
+                )
             })?;
 
         let file_type = if entry.is_dir {

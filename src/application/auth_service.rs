@@ -1,5 +1,5 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 pub struct AuthService {
@@ -111,15 +111,16 @@ impl AuthService {
                     }
                     Err(_) => {
                         *guard = None;
-                        return Err(AppError::AuthenticationError(
-                            "トークンのリフレッシュに失敗しました。再ログインしてください。"
-                                .to_string(),
-                        ));
+                        return Err(AppError::AuthenticationError(ErrorDetail::key(
+                            "error-detail-token-refresh-failed",
+                        )));
                     }
                 }
             }
         }
-        Err(AppError::AuthenticationError("未認証です".to_string()))
+        Err(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-not-signed-in",
+        )))
     }
 
     /// サーバー側の 401 応答など、トークンが無効になった際に強制リフレッシュする。
@@ -129,7 +130,11 @@ impl AuthService {
             let guard = self.lock_token()?;
             match &*guard {
                 Some(token) => token.refresh_token.clone(),
-                None => return Err(AppError::AuthenticationError("未認証です".to_string())),
+                None => {
+                    return Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-not-signed-in",
+                    )));
+                }
             }
         };
         if let Some(refresh_token) = rt {
@@ -145,16 +150,15 @@ impl AuthService {
                 }
                 Err(_) => {
                     *self.lock_token()? = None;
-                    Err(AppError::AuthenticationError(
-                        "トークンのリフレッシュに失敗しました。再ログインしてください。"
-                            .to_string(),
-                    ))
+                    Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-token-refresh-failed",
+                    )))
                 }
             }
         } else {
-            Err(AppError::AuthenticationError(
-                "リフレッシュトークンがありません".to_string(),
-            ))
+            Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-no-refresh-token",
+            )))
         }
     }
 
@@ -171,7 +175,11 @@ impl AuthService {
                     }
                     token.refresh_token.clone()
                 }
-                None => return Err(AppError::AuthenticationError("未認証です".to_string())),
+                None => {
+                    return Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-not-signed-in",
+                    )));
+                }
             }
         };
 
@@ -189,16 +197,16 @@ impl AuthService {
                 }
                 Err(e) => {
                     *self.lock_token()? = None; // 失敗時はセッション破棄
-                    Err(AppError::AuthenticationError(format!(
-                        "バックグラウンドリフレッシュ失敗: {}",
-                        e
+                    Err(AppError::AuthenticationError(ErrorDetail::key_with(
+                        "error-detail-background-refresh-failed",
+                        vec![("message", e.to_string())],
                     )))
                 }
             }
         } else {
-            Err(AppError::AuthenticationError(
-                "リフレッシュトークンがありません".to_string(),
-            ))
+            Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-no-refresh-token",
+            )))
         }
     }
 

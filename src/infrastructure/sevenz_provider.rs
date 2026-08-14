@@ -54,7 +54,7 @@ pub(crate) fn password_error(error: sevenz_rust2::Error, archive_path: &Path) ->
     match error {
         Error::PasswordRequired => AppError::ArchivePasswordRequired(name),
         Error::MaybeBadPassword(_) => AppError::ArchivePasswordIncorrect(name),
-        other => AppError::ArchiveError(other.to_string()),
+        other => AppError::ArchiveError(other.to_string().into()),
     }
 }
 
@@ -239,7 +239,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
 
         reader
             .read_file(&original_name)
-            .map_err(|e| AppError::ArchiveError(e.to_string()))
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))
     }
 
     /// エントリを 1 件ずつ復号ストリームとして受け取り、対象の先頭 `limit` バイトを取ったら
@@ -286,9 +286,9 @@ impl ArchiveProvider for SevenZArchiveProvider {
                     Ok(true)
                 },
             )
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
-        found.ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))
+        found.ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))
     }
 }
 
@@ -302,7 +302,7 @@ fn find_original_name(reader: &ArchiveReader<File>, path_str: &str) -> Result<St
         .iter()
         .find(|e| normalize_path(e.name()) == path_str)
         .map(|e| e.name().to_string())
-        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))
+        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))
 }
 
 #[cfg(test)]

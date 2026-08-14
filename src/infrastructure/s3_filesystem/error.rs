@@ -32,22 +32,22 @@ fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -
     match error.code.as_str() {
         // 資格情報そのものが違う／署名がずれている。権限の問題と混ぜない。
         "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidSecurity" => {
-            AppError::AuthenticationError(message)
+            AppError::AuthenticationError(message.into())
         }
         // 端末の時計がずれていると署名は正しくても弾かれる。原因が資格情報でないことを
         // 伝えないと、ユーザーはキーを再発行して同じ失敗を繰り返す。
-        "RequestTimeTooSkewed" => AppError::AuthenticationError(format!(
-            "{message} — check that this computer's clock is correct"
-        )),
+        "RequestTimeTooSkewed" => AppError::AuthenticationError(
+            format!("{message} — check that this computer's clock is correct").into(),
+        ),
         // リージョンが違うと署名の資格情報スコープが合わない。
-        "AuthorizationHeaderMalformed" => AppError::AuthenticationError(format!(
-            "{message} — check the region of this connection"
-        )),
+        "AuthorizationHeaderMalformed" => AppError::AuthenticationError(
+            format!("{message} — check the region of this connection").into(),
+        ),
         "AccessDenied" | "AllAccessDisabled" => AppError::PermissionDenied(message),
         "NoSuchKey" | "NoSuchBucket" | "NoSuchUpload" => AppError::PathNotFound(message),
         "BucketAlreadyExists" | "BucketAlreadyOwnedByYou" => AppError::AlreadyExists(message),
         "InvalidBucketName" | "KeyTooLongError" | "InvalidObjectName" => {
-            AppError::InvalidPath(message)
+            AppError::InvalidPath(message.into())
         }
         // バケットが別リージョンにある。エンドポイントの指定ミス。
         "PermanentRedirect" | "TemporaryRedirect" => AppError::Io(std::io::Error::other(format!(
@@ -55,7 +55,7 @@ fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -
              check the endpoint and region of this connection"
         ))),
         _ => match status {
-            StatusCode::UNAUTHORIZED => AppError::AuthenticationError(message),
+            StatusCode::UNAUTHORIZED => AppError::AuthenticationError(message.into()),
             StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
             StatusCode::NOT_FOUND => AppError::PathNotFound(message),
             _ => AppError::Io(std::io::Error::other(message)),
@@ -69,7 +69,7 @@ pub fn map_status(status: StatusCode, context: &str) -> AppError {
     match status {
         // 401 は S3 ではまれ（署名不正は 403）。プロキシが挟まる構成で来る。
         StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            AppError::AuthenticationError(message)
+            AppError::AuthenticationError(message.into())
         }
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
         StatusCode::NOT_FOUND | StatusCode::GONE => AppError::PathNotFound(message),

@@ -111,10 +111,9 @@ impl FileSystemRouter {
                 return provider.resolve(path, &ctx);
             }
         }
-        Err(AppError::InvalidPath(format!(
-            "No scheme provider for path: {}",
-            path.to_string_lossy()
-        )))
+        Err(AppError::InvalidPath(
+            format!("No scheme provider for path: {}", path.to_string_lossy()).into(),
+        ))
     }
 
     // ─── テスト用インジェクション ────────────────────────────────────────────

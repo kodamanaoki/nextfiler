@@ -35,7 +35,7 @@ impl ArchiveProvider for MockArchiveProvider {
         };
 
         if path_str == "error" {
-            return Err(AppError::ArchiveError("Mock error".to_string()));
+            return Err(AppError::ArchiveError("Mock error".to_string().into()));
         }
 
         let filtered = self

@@ -206,12 +206,15 @@ impl S3FileSystem {
                 to_fs_path(bucket, key)
             ))),
             // **両方ある。** どちらを操作すべきか決められないので手前で止める。
-            (Some(_), false) => Err(AppError::InvalidPath(format!(
-                "{}{} is both an object and a folder prefix in S3; \
+            (Some(_), false) => Err(AppError::InvalidPath(
+                format!(
+                    "{}{} is both an object and a folder prefix in S3; \
                  rename one of them before copying, moving or deleting it",
-                self.endpoint_label,
-                to_fs_path(bucket, key)
-            ))),
+                    self.endpoint_label,
+                    to_fs_path(bucket, key)
+                )
+                .into(),
+            )),
         }
     }
 
@@ -277,16 +280,22 @@ impl S3FileSystem {
         // 取りこぼしが再発する（#1274 の教訓）。実体を壊す側の操作は FS でも止める。
         if src_bucket == dest_bucket {
             if join_key(dest_parent_key, name) == src_key {
-                return Err(AppError::InvalidPath(format!(
-                    "cannot copy or move {} onto itself",
-                    to_fs_path(src_bucket, src_key)
-                )));
+                return Err(AppError::InvalidPath(
+                    format!(
+                        "cannot copy or move {} onto itself",
+                        to_fs_path(src_bucket, src_key)
+                    )
+                    .into(),
+                ));
             }
             if is_dir && (dest_parent_key == src_key || dest_parent_key.starts_with(&src_prefix)) {
-                return Err(AppError::InvalidPath(format!(
-                    "cannot copy or move {} into itself",
-                    to_fs_path(src_bucket, src_key)
-                )));
+                return Err(AppError::InvalidPath(
+                    format!(
+                        "cannot copy or move {} into itself",
+                        to_fs_path(src_bucket, src_key)
+                    )
+                    .into(),
+                ));
             }
         }
 
@@ -569,13 +578,13 @@ impl FileSystem for S3FileSystem {
         let location = parse_location(path);
         let (Some(bucket), key) = (location.bucket(), location.key()) else {
             return Err(AppError::InvalidPath(
-                "cannot read the bucket list as a file".to_string(),
+                "cannot read the bucket list as a file".to_string().into(),
             ));
         };
         if key.is_empty() {
-            return Err(AppError::InvalidPath(format!(
-                "cannot read the bucket {bucket} as a file"
-            )));
+            return Err(AppError::InvalidPath(
+                format!("cannot read the bucket {bucket} as a file").into(),
+            ));
         }
         let request = self.client.get_object_request(bucket, key)?;
         Ok(open_read(request, format!("GET /{bucket}/{key}")))

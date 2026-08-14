@@ -27,18 +27,18 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `PermissionDenied(String)` | パス情報 | 読み取り/書き込み権限なし |
 | `PathNotFound(String)` | パス情報 | ファイル・ディレクトリが存在しない |
 | `AlreadyExists(String)` | パス情報 | 同名ファイル・ディレクトリが存在 |
-| `AuthenticationError(String)` | エラーメッセージ | OAuth フロー失敗・トークン取得失敗 |
+| `AuthenticationError(ErrorDetail)` | 詳細文（キー or 生文字列） | OAuth フロー失敗・トークン取得失敗 |
 | `AuthenticationCancelled` | — | ユーザーが認証ダイアログをキャンセル |
 | `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
-| `Unauthorized` | — | トークン無効・期限切れ（要再認証） |
+| `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
 | `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
-| `InvalidPath(String)` | パス情報 | パース不能・形式不正なパス |
+| `InvalidPath(ErrorDetail)` | 詳細文（キー or 生文字列） | パース不能・形式不正なパス |
 | `InvalidFileName(String)` | ファイル名 | OS が受け付けないファイル名 |
 | `OperationCancelled` | — | ユーザーが進捗ダイアログをキャンセル |
-| `ArchiveError(String)` | エラーメッセージ | ZIP 読み書き失敗 |
+| `ArchiveError(ErrorDetail)` | 詳細文（キー or 生文字列） | ZIP 読み書き失敗 |
 | `ConfigError(String)` | エラーメッセージ | 設定ファイルの読み込み・パース失敗 |
-| `Unknown(String)` | エラーメッセージ | 原因不明（使用は最小限に） |
-| `InternalError(String)` | エラーメッセージ | Mutex 毒性など想定外の内部状態 |
+| `Unknown(ErrorDetail)` | 詳細文（キー or 生文字列） | 原因不明（使用は最小限に） |
+| `InternalError(ErrorDetail)` | 詳細文（キー or 生文字列） | Mutex 毒性など想定外の内部状態 |
 | `SharePointError(String)` | エラーメッセージ | SharePoint Graph API エラー |
 | `OneDriveError(String)` | エラーメッセージ | OneDrive Graph API エラー |
 | `GoogleDriveError(String)` | エラーメッセージ | Google Drive REST API エラー |
@@ -48,7 +48,7 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `ShellEnumUnsupported(String)` | 表示名 | シェル名前空間の項目が列挙に対応していない（解析名は解決できるのに列挙ハンドラーへバインドできない。#1572） |
 | `ExternalOpenFailed(String)` | URI スキーム | 外部アプリ／ブラウザーの起動失敗（Office 未インストール等、#857） |
 | `ExternalOpenUnavailable` | — | 外部オープン先の URL をそもそも用意できない（Web URL を持たない FS、URL 解決失敗、#858） |
-| `SmbConnectionError` | `message: String, win32_code: Option<u32>` | SMB 接続失敗（Win32 エラーコード付き） |
+| `SmbConnectionError` | `message: ErrorDetail, win32_code: Option<u32>` | SMB 接続失敗（Win32 エラーコード付き） |
 | `SmbAuthError` | `server: String` | SMB 認証失敗 |
 | `SmbTimeout` | `server: String` | SMB 接続タイムアウト |
 
@@ -56,8 +56,70 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 （`ErrorPresenter`）はこれらを再列挙しない。
 
 - `message_key()` — Fluent i18n キーへの写像
-- `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$service}` / `{$server}` / `{$scheme}`）
+- `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$service}` / `{$server}` / `{$scheme}`）。値は `ErrorDetail` で、**解決は表示時**
 - `severity()` — 深刻度（`Notice` / `Recoverable` / `Blocking`）。通知経路（トースト / ダイアログ）の選択基準
+
+---
+
+## payload に文言を書かない（#1652）
+
+**バリアントが運ぶ payload は、カタログの `{$message}` などへ素のまま差し込まれてそのまま
+画面に出る。** `error-search-unsupported = {$message}` に至っては本文まるごとが payload。
+したがって payload に日本語（や英語）の文言を直書きすると、**どのロケールでもその言語のまま
+出る**——`AppError::AuthenticationError("ブラウザーの起動に失敗しました")` は en ロケールで
+`Authentication error: ブラウザーの起動に失敗しました` になる。
+
+開発者が書く文言は必ずカタログを通す。詳細文は `error-detail-*` キーへ置き、**キーと引数のまま**
+`ErrorDetail` で運ぶ。
+
+```rust
+// 固定の文言
+Err(AppError::AuthenticationError(ErrorDetail::key(
+    "error-detail-browser-launch-failed",
+)))
+
+// OS／外部由来のメッセージを添える場合。可変部は引数として渡す
+Err(AppError::ArchiveError(ErrorDetail::key_with(
+    "error-detail-temp-dir-create-failed",
+    vec![("message", e.to_string())],
+)))
+
+// 訳す対象でない文字列（OS／外部 API 由来、パス、項目名）は Raw。`From<String>` /
+// `From<&str>` があるので `.into()` で足りる。
+Err(AppError::AuthenticationError(e.to_string().into()))
+```
+
+### 生成時に解決しない
+
+`ErrorDetail::Localized` は**キーと引数だけ**を運び、解決は表示時（`ErrorPresenter::localize`）に
+行う。生成時に `fl!` で解決してはいけない——言語変更は再起動なしで即時適用され
+（`i18n::change_language`）、ジョブはワーカースレッドで走るので、**エラーを作った時点の言語と
+画面に出す時点の言語は食い違いうる**。生成時に固定すると、外側のメッセージだけが新しい言語で
+解決され、1 つの文の中で言語が混ざる。
+
+この規約から 2 つの帰結が出る。
+
+- **`domain` から i18n は呼べない**（`guide.md` 1.4）。したがって `thiserror` が生成する
+  `Display` は解決せず、`ErrorDetail::Localized` は**キーをそのまま出す**。
+- ゆえに **`e.to_string()` を利用者へ見せてはならない**。生のキーが画面に出る。ユーザー向けの
+  文言は必ず `ErrorPresenter::localize`（または `localize_parts`）を通す。`Display` はログ専用。
+
+解決済みの文字列を**保持**する消費先も作らないこと。`ViewPlaceholder::Error` はキーと引数を
+持ち、描画のたびに `ErrorPresenter::localize_parts` で解決する（文字列で持つと、言語を
+切り替えても古い言語のまま貼り付く）。
+
+### 縛り
+
+| テスト | 何を落とすか |
+| --- | --- |
+| [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | `AppError::<バリアント>` / `ErrorDetail::<…>` に続く括弧の中に、日本語を含む文字列リテラルがあること |
+| [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | 生成後に言語を切り替えたとき、外側と詳細文が揃って追随しないこと |
+| `error_detail_messages_are_translated_in_the_reference_locale`（`i18n.rs`） | en カタログの `error-detail-*` に日本語が残っていること |
+
+日本語リテラルの検査はバリアントで区別しない（一律）。`{$name}` / `{$path}` 系の payload は
+データなので本来は日本語でもよいが、その区別を機械で持つと表が drift したときに黙って通る側へ
+倒れるため、うるさく落ちる側を選んでいる。テストに日本語のデータを置きたいときは変数へ束縛して
+渡す。
 
 ---
 
@@ -86,7 +148,7 @@ std::fs::create_dir_all(parent).map_err(AppError::Io)?;
 
 // infrastructure/auth/oauth_token_provider.rs
 client.post(&url).send().await
-    .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+    .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 ```
 
 `io::Error` は `#[from]` 属性があるため `AppError::Io` へ直接渡せる。
@@ -99,7 +161,7 @@ client.post(&url).send().await
 ```rust
 // infrastructure/local_filesystem/crud.rs
 path.parent()
-    .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string()))?;
+    .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".into()))?;
 ```
 
 ### 4. `match` による条件分岐（リトライ・フォールバック）
@@ -190,7 +252,9 @@ ErrorPresenter::notify(
 その旨を明記している。新規に同種の直書きを増やさないこと。
 
 - SMB 接続（[`command_handler/network.rs`](../../../src/presentation/command_handler/network.rs)）
-  — AppError を「接続に失敗しました: {…}」で包み、認証失敗時は入力ダイアログを再表示する
+  — AppError を「接続に失敗しました: {…}」で包み、認証失敗時は入力ダイアログを再表示する。
+  **包む中身は `ErrorPresenter::localize` を通す**（#1652）——`e.to_string()` は `Display` で、
+  前置きが英語固定なうえ `ErrorDetail::Localized` ならキーが生で出る
 - SMB 接続管理ダイアログの接続/再接続/削除
   （[`dialogs/smb_connections_dialog.rs`](../../../src/presentation/dialogs/smb_connections_dialog.rs)）
   — 独自 wndproc で `WindowState` を持たず、操作固有メッセージで包んで modal 内表示する
@@ -206,4 +270,6 @@ ErrorPresenter::notify(
 3. `message_args()` にメッセージへ差し込む名前付き引数を追加する（引数が無ければ空 `Vec`）
 4. `severity()` の分類を確認する（`Notice` / `Recoverable` / `Blocking`。既定は `Blocking`）
 5. `assets/i18n/en/nextfiler.ftl` と `ja/nextfiler.ftl` にメッセージを追加する
-6. `Unknown` や `InternalError` へのフォールバックで済む場合は新バリアント追加不要
+6. payload へ文言を入れるなら、そのぶんも `error-detail-*` キーとして両カタログへ足し、
+   `ErrorDetail::key` / `key_with` で**解決せずに**渡す（[payload に文言を書かない](#payload-に文言を書かない1652)）
+7. `Unknown` や `InternalError` へのフォールバックで済む場合は新バリアント追加不要

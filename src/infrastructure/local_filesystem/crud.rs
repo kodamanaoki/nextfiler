@@ -47,10 +47,10 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError
 
     let parent = path
         .parent()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string()))?;
+        .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
     let folder_name = path
         .file_name()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string()))?;
+        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string().into()))?;
 
     // 中間ディレクトリを std::fs::create_dir_all で作成する
     if !parent.exists() {

@@ -88,20 +88,21 @@ impl ReleaseSource for GitHubReleaseSource {
                 .header("Accept", "application/vnd.github+json")
                 .send()
                 .await
-                .map_err(|e| AppError::Unknown(format!("update check request failed: {e}")))?;
+                .map_err(|e| {
+                    AppError::Unknown(format!("update check request failed: {e}").into())
+                })?;
 
             let status = response.status();
             if !status.is_success() {
                 // 未リリース（404）・レート制限（403）もここに来る。
-                return Err(AppError::Unknown(format!(
-                    "update check returned HTTP {status}"
-                )));
+                return Err(AppError::Unknown(
+                    format!("update check returned HTTP {status}").into(),
+                ));
             }
 
-            response
-                .json::<LatestRelease>()
-                .await
-                .map_err(|e| AppError::Unknown(format!("update check response was invalid: {e}")))
+            response.json::<LatestRelease>().await.map_err(|e| {
+                AppError::Unknown(format!("update check response was invalid: {e}").into())
+            })
         })??;
 
         Ok(ReleaseInfo {

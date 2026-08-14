@@ -339,7 +339,7 @@ mod tests {
             });
             match &self.connect_result {
                 Some(e) => Err(AppError::SmbConnectionError {
-                    message: e.to_string(),
+                    message: e.to_string().into(),
                     win32_code: None,
                 }),
                 None => Ok(()),
@@ -348,7 +348,7 @@ mod tests {
         fn disconnect(&self, _server: &str, _share: &str) -> Result<(), AppError> {
             match &self.disconnect_result {
                 Some(e) => Err(AppError::SmbConnectionError {
-                    message: e.to_string(),
+                    message: e.to_string().into(),
                     win32_code: None,
                 }),
                 None => Ok(()),

@@ -15,7 +15,7 @@
 //! [`ShortcutResolver::resolve_remote`] が `open_read()` → 一時ファイル → 同じ解釈、という
 //! 経路で扱う（#1062）。
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
 use crate::domain::shortcut::{LinkKind, ShortcutResolver, ShortcutTarget};
 use crate::infrastructure::temp_spill::spill_to_temp;
@@ -43,8 +43,12 @@ fn wide(s: &OsStr) -> Vec<u16> {
 pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
     let target_w = wide(target.as_os_str());
     let lnk_w = wide(lnk_path.as_os_str());
-    let to_err =
-        |e: windows::core::Error| AppError::InternalError(format!("ショートカット作成失敗: {e}"));
+    let to_err = |e: windows::core::Error| {
+        AppError::InternalError(ErrorDetail::key_with(
+            "error-detail-shortcut-create-failed",
+            vec![("message", e.to_string())],
+        ))
+    };
     unsafe {
         let link: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(to_err)?;

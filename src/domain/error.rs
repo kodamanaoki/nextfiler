@@ -1,6 +1,85 @@
 use std::io;
 use thiserror::Error;
 
+/// [`AppError`] が運ぶ詳細文（#1652）。
+///
+/// **エラーを生成した時点でローカライズしない。** 言語変更は再起動なしで即時適用され
+/// （`i18n::change_language`）、ジョブはワーカースレッドで走るので、生成と表示の間に切り替えが
+/// 挟まる窓がある。生成時に解決すると、外側のメッセージだけが新しい言語になり詳細文が古い言語
+/// のまま残る（PR #1655 のレビュー指摘）。そこで**キーと引数のまま運び、解決は表示時**に行う。
+///
+/// 解決するのは presentation 層（`ErrorPresenter::localize`）。domain は他のどの層にも
+/// 依存しないので、ここから i18n は呼べない（`guide.md` 1.4）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorDetail {
+    /// 開発者が書いた文言。カタログのキーと、そこへ差し込む引数だけを持つ。
+    Localized {
+        key: &'static str,
+        args: Vec<(&'static str, String)>,
+    },
+    /// 翻訳できない文字列。OS / 外部 API 由来のメッセージ（`e.to_string()`、エラー JSON）や、
+    /// パス・項目名のようにそもそも訳す対象でないもの。
+    Raw(String),
+}
+
+impl ErrorDetail {
+    /// 引数を取らないカタログのキー。
+    pub fn key(key: &'static str) -> Self {
+        Self::Localized {
+            key,
+            args: Vec::new(),
+        }
+    }
+
+    /// 引数付きのカタログのキー。可変部（OS 由来のメッセージなど）はここへ渡す。
+    pub fn key_with(key: &'static str, args: Vec<(&'static str, String)>) -> Self {
+        Self::Localized { key, args }
+    }
+}
+
+impl From<String> for ErrorDetail {
+    fn from(text: String) -> Self {
+        Self::Raw(text)
+    }
+}
+
+impl From<&str> for ErrorDetail {
+    fn from(text: &str) -> Self {
+        Self::Raw(text.to_string())
+    }
+}
+
+/// `thiserror` が生成する [`AppError`] の `Display` から呼ばれる。ここでは**解決しない**
+/// ——domain から i18n を呼べないうえ、`Display` はログ用だから。
+///
+/// したがって `Localized` はキーを出す。**`e.to_string()` を利用者へ見せてはいけない**
+/// （生のキーが画面に出る）。ユーザー向けの文言は必ず `ErrorPresenter::localize` を通すこと。
+///
+/// **引数も一緒に出す**（`key [name=value, …]`）。捨てると、失敗をログにしか出さない経路で
+/// 診断情報が消える——`jump_list` はジャンプリストの更新失敗を `log::debug!("… {error}")` の
+/// 1 行だけで扱うので、`("message", <Win32 のエラー>)` を落とすと**何が起きたのか追えなくなる**
+/// （PR #1655 のレビュー指摘）。`fl!` で解決していた頃はこの値が本文に入っていたので、
+/// 遅延解決で生じた診断上の退行だった。
+impl std::fmt::Display for ErrorDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Localized { key, args } => {
+                write!(f, "{key}")?;
+                let mut separator = " [";
+                for (name, value) in args {
+                    write!(f, "{separator}{name}={value}")?;
+                    separator = ", ";
+                }
+                if !args.is_empty() {
+                    write!(f, "]")?;
+                }
+                Ok(())
+            }
+            Self::Raw(text) => write!(f, "{text}"),
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum AppError {
     #[error("I/O error: {0}")]
@@ -16,7 +95,7 @@ pub enum AppError {
     AlreadyExists(String),
 
     #[error("Authentication error: {0}")]
-    AuthenticationError(String),
+    AuthenticationError(ErrorDetail),
     #[error("Authentication cancelled")]
     AuthenticationCancelled,
     /// 認証に必要な資格情報（client_id / client_secret 等）が未登録。
@@ -43,7 +122,7 @@ pub enum AppError {
     AuthorizationScopeInsufficient(String),
 
     #[error("Invalid path: {0}")]
-    InvalidPath(String),
+    InvalidPath(ErrorDetail),
 
     /// `scheme://` の形をしているが、どのスキームにも対応していない場所（#1302）。
     /// `0` は `://` まで含めたスキーム部（例: `"dropbox://"`）。
@@ -71,7 +150,7 @@ pub enum AppError {
     OperationCancelled,
 
     #[error("Archive error: {0}")]
-    ArchiveError(String),
+    ArchiveError(ErrorDetail),
 
     /// 上限付き読み取り（[`ArchiveProvider::read_entry_bounded`]）で、エントリが上限を
     /// 超えていて先頭だけを取り出せなかった（#1094）。逐次読みできない形式（RAR）で発生する。
@@ -155,10 +234,10 @@ pub enum AppError {
     ConfigError(String),
 
     #[error("Unknown error: {0}")]
-    Unknown(String),
+    Unknown(ErrorDetail),
 
     #[error("Internal error: {0}")]
-    InternalError(String),
+    InternalError(ErrorDetail),
 
     #[error("SharePoint error: {0}")]
     SharePointError(String),
@@ -188,7 +267,7 @@ pub enum AppError {
     ///
     /// 検索語や条件を変えれば進めるため、操作をブロックしないトースト（`Recoverable`）にする。
     #[error("Search is not supported here: {0}")]
-    SearchUnsupported(String),
+    SearchUnsupported(ErrorDetail),
 
     /// 宛先に同名項目があり上書きを選んだが、その保存先が上書きに対応していない
     /// （コピー #1102 / 移動 #1124）。`0` は対象の項目名。
@@ -285,7 +364,7 @@ pub enum AppError {
 
     #[error("SMB connection error: {message}")]
     SmbConnectionError {
-        message: String,
+        message: ErrorDetail,
         win32_code: Option<u32>,
     },
 
@@ -320,7 +399,7 @@ impl AppError {
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
-            AppError::Unauthorized => "error-authentication",
+            AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
             AppError::InvalidPath(_) => "error-invalid-path",
@@ -363,59 +442,70 @@ impl AppError {
     }
 
     /// i18n メッセージへ差し込む名前付き引数（`{$name}` プレースホルダ）を返します。
-    /// `message_key()` と対を成し、`ErrorPresenter` が `i18n::tr_args` へ渡す。
+    /// `message_key()` と対を成し、`ErrorPresenter::localize` が現在のロケールで解決する。
     /// 引数を取らないメッセージは空スライス相当（空 `Vec`）を返す。
-    pub fn message_args(&self) -> Vec<(&'static str, String)> {
+    ///
+    /// **値は [`ErrorDetail`] であって解決済みの文字列ではない**（#1652）。開発者が書いた
+    /// 文言はキーのまま運び、解決は表示時に行う——生成時に解決すると、言語切り替えを
+    /// またいだときに外側だけが新しい言語になって混在する。パス・項目名のように訳す対象で
+    /// ないものは [`ErrorDetail::Raw`]。
+    pub fn message_args(&self) -> Vec<(&'static str, ErrorDetail)> {
         match self {
-            AppError::Io(e) => vec![("message", e.to_string())],
-            AppError::PermissionDenied(p) => vec![("message", p.clone())],
-            AppError::PathNotFound(p) => vec![("message", p.clone())],
-            AppError::AlreadyExists(p) => vec![("message", p.clone())],
+            AppError::Io(e) => vec![("message", e.to_string().into())],
+            AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
+            AppError::PathNotFound(p) => vec![("message", p.clone().into())],
+            AppError::AlreadyExists(p) => vec![("message", p.clone().into())],
             AppError::AuthenticationError(m) => vec![("message", m.clone())],
             AppError::AuthenticationCancelled => vec![],
-            AppError::CredentialsNotConfigured(service) => vec![("service", service.clone())],
-            // 現行踏襲: Unauthorized は認証エラーキーに固定文言 "Unauthorized" を差し込む。
-            AppError::Unauthorized => vec![("message", "Unauthorized".to_string())],
-            AppError::FileSystemRetired(endpoint) => vec![("endpoint", endpoint.clone())],
+            AppError::CredentialsNotConfigured(service) => {
+                vec![("service", service.clone().into())]
+            }
+            // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
+            // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
+            // 「認証エラー: Unauthorized」と英語が漏れていた。
+            AppError::Unauthorized => vec![],
+            AppError::FileSystemRetired(endpoint) => vec![("endpoint", endpoint.clone().into())],
             AppError::AuthorizationScopeInsufficient(service) => {
-                vec![("service", service.clone())]
+                vec![("service", service.clone().into())]
             }
             AppError::InvalidPath(p) => vec![("message", p.clone())],
-            AppError::UnsupportedScheme(scheme) => vec![("scheme", scheme.clone())],
-            AppError::UnsupportedUrl(url) => vec![("url", url.clone())],
-            AppError::InvalidFileName(n) => vec![("name", n.clone())],
+            AppError::UnsupportedScheme(scheme) => vec![("scheme", scheme.clone().into())],
+            AppError::UnsupportedUrl(url) => vec![("url", url.clone().into())],
+            AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
-            AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone())],
-            AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone())],
-            AppError::ArchivePasswordRequired(name) => vec![("name", name.clone())],
-            AppError::ArchivePasswordIncorrect(name) => vec![("name", name.clone())],
-            AppError::ArchiveIntegrityFailed(name) => vec![("name", name.clone())],
-            AppError::SplitTooManyParts(size) => vec![("size", size.clone())],
-            AppError::SplitPartsMissing(name) => vec![("name", name.clone())],
-            AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone())],
-            AppError::ConfigError(m) => vec![("message", m.clone())],
+            AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone().into())],
+            AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone().into())],
+            // #1397 の 3 バリアントは書庫のファイル名を `{$name}` へ差し込むだけなので
+            // `Raw` のまま（訳す対象ではない）。
+            AppError::ArchivePasswordRequired(name) => vec![("name", name.clone().into())],
+            AppError::ArchivePasswordIncorrect(name) => vec![("name", name.clone().into())],
+            AppError::ArchiveIntegrityFailed(name) => vec![("name", name.clone().into())],
+            AppError::SplitTooManyParts(size) => vec![("size", size.clone().into())],
+            AppError::SplitPartsMissing(name) => vec![("name", name.clone().into())],
+            AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone().into())],
+            AppError::ConfigError(m) => vec![("message", m.clone().into())],
             AppError::Unknown(m) => vec![("message", m.clone())],
             AppError::InternalError(m) => vec![("message", m.clone())],
-            AppError::SharePointError(m) => vec![("message", m.clone())],
-            AppError::OneDriveError(m) => vec![("message", m.clone())],
-            AppError::GoogleDriveError(m) => vec![("message", m.clone())],
-            AppError::DropboxError(m) => vec![("message", m.clone())],
-            AppError::BoxError(m) => vec![("message", m.clone())],
+            AppError::SharePointError(m) => vec![("message", m.clone().into())],
+            AppError::OneDriveError(m) => vec![("message", m.clone().into())],
+            AppError::GoogleDriveError(m) => vec![("message", m.clone().into())],
+            AppError::DropboxError(m) => vec![("message", m.clone().into())],
+            AppError::BoxError(m) => vec![("message", m.clone().into())],
             AppError::Unsupported => vec![],
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
-            AppError::OverwriteUnsupported(name) => vec![("name", name.clone())],
-            AppError::ShellEnumUnsupported(name) => vec![("name", name.clone())],
-            AppError::RestoreFailed(count) => vec![("count", count.to_string())],
-            AppError::RecycleBinDeleteFailed(count) => vec![("count", count.to_string())],
-            AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
-            AppError::ElevationFailed(message) => vec![("message", message.clone())],
+            AppError::OverwriteUnsupported(name) => vec![("name", name.clone().into())],
+            AppError::ShellEnumUnsupported(name) => vec![("name", name.clone().into())],
+            AppError::RestoreFailed(count) => vec![("count", count.to_string().into())],
+            AppError::RecycleBinDeleteFailed(count) => vec![("count", count.to_string().into())],
+            AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone().into())],
+            AppError::ElevationFailed(message) => vec![("message", message.clone().into())],
             AppError::ElevationUntrusted => vec![],
             AppError::ExternalOpenUnavailable => vec![],
-            AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],
+            AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone().into())],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
-            AppError::SmbAuthError { server } => vec![("server", server.clone())],
-            AppError::SmbTimeout { server } => vec![("server", server.clone())],
+            AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
+            AppError::SmbTimeout { server } => vec![("server", server.clone().into())],
         }
     }
 
@@ -455,6 +545,51 @@ impl AppError {
 mod tests {
     use super::*;
 
+    /// ログ用の `Display` が**引数まで**出すこと（#1652 / PR #1655 のレビュー指摘）。
+    ///
+    /// 失敗をログにしか出さない経路がある——`jump_list` の更新失敗は
+    /// `log::debug!("… {error}")` の 1 行だけで、`("message", <Win32 のエラー>)` を落とすと
+    /// 何が起きたのか追えなくなる。ロケールに依存しない形（キー + `name=value`）で残す。
+    #[test]
+    fn display_keeps_the_detail_arguments_for_logs() {
+        let err = AppError::InternalError(ErrorDetail::key_with(
+            "error-detail-jump-list-update-failed",
+            vec![(
+                "message",
+                "The system cannot find the file (0x2)".to_string(),
+            )],
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Internal error: error-detail-jump-list-update-failed \
+             [message=The system cannot find the file (0x2)]"
+        );
+
+        // 引数が複数あるときは `, ` 区切り。順序は `message_args()` の並びのまま。
+        let smb = ErrorDetail::key_with(
+            "error-detail-smb-other",
+            vec![
+                ("code", "53".to_string()),
+                ("path", r"\\srv\share".to_string()),
+            ],
+        );
+        assert_eq!(
+            smb.to_string(),
+            r"error-detail-smb-other [code=53, path=\\srv\share]"
+        );
+
+        // 引数を取らないキーは余計な括弧を付けない。
+        assert_eq!(
+            ErrorDetail::key("error-detail-not-signed-in").to_string(),
+            "error-detail-not-signed-in"
+        );
+        // `Raw` はそのまま（訳す対象でない OS／外部由来の文字列）。
+        assert_eq!(
+            ErrorDetail::Raw("exit status 128".into()).to_string(),
+            "exit status 128"
+        );
+    }
+
     #[test]
     fn severity_classifies_cancellations_as_notice() {
         assert_eq!(
@@ -475,8 +610,11 @@ mod tests {
         );
         assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
         // 列挙に対応しないシェル項目（#1572）。戻れば済むのでモーダルで止めない。
+        // 実測で該当したシェル項目（日本語環境の「コントロール パネル」等）は
+        // `ShellEnumUnsupported` の doc コメントに挙げてある。ここは表示名の中身に依らないので
+        // ASCII の値で足りる（`AppError::*` の引数に日本語リテラルを置かない、#1652）。
         assert_eq!(
-            AppError::ShellEnumUnsupported("コントロール パネル".into()).severity(),
+            AppError::ShellEnumUnsupported("Control Panel".into()).severity(),
             ErrorSeverity::Recoverable
         );
     }
@@ -506,51 +644,50 @@ mod tests {
         // プレースホルダを持つ代表バリアントは対応する引数名を返す。
         assert_eq!(
             AppError::InvalidFileName("bad".into()).message_args(),
-            vec![("name", "bad".to_string())]
+            vec![("name", ErrorDetail::Raw("bad".to_string()))]
         );
         assert_eq!(
             AppError::CredentialsNotConfigured("Box".into()).message_args(),
-            vec![("service", "Box".to_string())]
+            vec![("service", ErrorDetail::Raw("Box".to_string()))]
         );
         assert_eq!(
             AppError::SmbAuthError {
                 server: "srv".into()
             }
             .message_args(),
-            vec![("server", "srv".to_string())]
+            vec![("server", ErrorDetail::Raw("srv".to_string()))]
         );
         // スコープ不足はサービス名を service 引数へ差し込む。
         assert_eq!(
             AppError::AuthorizationScopeInsufficient("Google Drive".into()).message_args(),
-            vec![("service", "Google Drive".to_string())]
+            vec![("service", ErrorDetail::Raw("Google Drive".to_string()))]
         );
         // 未対応スキームは `scheme`、未対応 URL は `url`（#1302）。差し込み先が違うので
         // 片方の引数名でもう片方のメッセージを埋めると `{$...}` が生のまま出る。
         assert_eq!(
             AppError::UnsupportedScheme("dropbox://".into()).message_args(),
-            vec![("scheme", "dropbox://".to_string())]
+            vec![("scheme", ErrorDetail::Raw("dropbox://".to_string()))]
         );
         assert_eq!(
             AppError::UnsupportedUrl("https://example.com/x".into()).message_args(),
-            vec![("url", "https://example.com/x".to_string())]
+            vec![("url", ErrorDetail::Raw("https://example.com/x".to_string()))]
         );
         // 列挙非対応のシェル項目は表示名を `name` へ差し込む（#1572）。
         assert_eq!(
-            AppError::ShellEnumUnsupported("コントロール パネル".into()).message_args(),
-            vec![("name", "コントロール パネル".to_string())]
+            AppError::ShellEnumUnsupported("Control Panel".into()).message_args(),
+            vec![("name", ErrorDetail::Raw("Control Panel".to_string()))]
         );
         // 復元できなかった件数は `count`（#1326）。文そのものを載せる型（`PathNotFound`）を
         // 流用していた頃は、英語ロケールでも日本語の文が「パス」として出ていた。
         assert_eq!(
             AppError::RestoreFailed(3).message_args(),
-            vec![("count", "3".to_string())]
+            vec![("count", ErrorDetail::Raw("3".to_string()))]
         );
         // 引数を取らないバリアントは空。
         assert!(AppError::OperationCancelled.message_args().is_empty());
-        // Unauthorized は認証キーへ固定文言を差し込む（現行踏襲）。
-        assert_eq!(
-            AppError::Unauthorized.message_args(),
-            vec![("message", "Unauthorized".to_string())]
-        );
+        // Unauthorized は専用キーを持つので引数を取らない（#1652）。`error-authentication` へ
+        // 固定文言 "Unauthorized" を差し込んでいた頃は ja でも英語が本文へ出ていた。
+        assert_eq!(AppError::Unauthorized.message_key(), "error-unauthorized");
+        assert!(AppError::Unauthorized.message_args().is_empty());
     }
 }

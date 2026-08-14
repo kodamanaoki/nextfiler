@@ -71,7 +71,7 @@ impl SignatureVerifier for AuthenticodeVerifier {
         if wide.contains(&0) {
             // 途中に NUL があるパスは PCWSTR にした時点で別のパスになる。黙って別ファイルを
             // 検証するより、検証しなかったと言う。
-            return Err(AppError::InvalidPath(path.display().to_string()));
+            return Err(AppError::InvalidPath(path.display().to_string().into()));
         }
         wide.push(0);
 

@@ -61,7 +61,7 @@ impl DpapiTokenStorage {
         }
         // 旧形式（素の AuthToken JSON）→ 移行対象。
         let token = serde_json::from_slice::<AuthToken>(bytes).map_err(|e| {
-            AppError::AuthenticationError(format!("Failed to parse token file: {e}"))
+            AppError::AuthenticationError(format!("Failed to parse token file: {e}").into())
         })?;
         Ok(Some((token, true)))
     }

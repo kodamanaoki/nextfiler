@@ -366,7 +366,9 @@ pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Resul
                 return Err(AppError::Io(e.into()));
             }
         } else {
-            return Err(AppError::InvalidPath("Source has no parent".to_string()));
+            return Err(AppError::InvalidPath(
+                "Source has no parent".to_string().into(),
+            ));
         }
     }
     Ok(())

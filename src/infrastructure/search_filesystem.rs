@@ -30,7 +30,7 @@
 //! そのままなる。どの基底をどの FS で走査するかはバックエンド
 //! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`]）が決める。
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem,
     VecSink, WritableFileSystem,
@@ -197,12 +197,13 @@ impl SearchFileSystem {
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let searchable = self.base_fs.as_searchable().ok_or_else(|| {
-            AppError::InvalidPath(format!(
+        let searchable =
+            self.base_fs.as_searchable().ok_or_else(|| {
+                AppError::InvalidPath(format!(
                 "server-side search requested for a base filesystem without the capability: {}",
                 self.base_path.display()
-            ))
-        })?;
+            ).into())
+            })?;
         let mut filtered = FilteringSink { matcher, sink };
         searchable.search(&self.base_path, &self.query, &mut filtered, cancel)
     }
@@ -524,10 +525,13 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::Physical(p) = base else {
-            return Err(AppError::InvalidPath(format!(
-                "recursive-walk search backend supports only absolute local folders: {}",
-                base.to_string_lossy()
-            )));
+            return Err(AppError::InvalidPath(
+                format!(
+                    "recursive-walk search backend supports only absolute local folders: {}",
+                    base.to_string_lossy()
+                )
+                .into(),
+            ));
         };
         Ok(Arc::new(SearchFileSystem::new(
             self.local_fs.clone(),
@@ -582,10 +586,13 @@ impl SearchBackendProvider for CloudSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !base.is_cloud() {
-            return Err(AppError::InvalidPath(format!(
-                "cloud search backend supports only cloud folders: {}",
-                base.to_string_lossy()
-            )));
+            return Err(AppError::InvalidPath(
+                format!(
+                    "cloud search backend supports only cloud folders: {}",
+                    base.to_string_lossy()
+                )
+                .into(),
+            ));
         }
         // 未ログイン・未設定ならここで、そのフォルダーへ直接ナビゲートしたときと同じ
         // エラーが返る（認証誘導の見え方を既存経路に合わせる）。
@@ -610,8 +617,8 @@ impl SearchBackendProvider for CloudSearchBackend {
         // 更新日時の条件を通った全ファイルを 1 件ずつダウンロードする」ことを意味し、条件
         // 次第でサブツリー全体の転送になる。黙って条件を落とさず、使えないと伝える。
         if !query.content.is_empty() {
-            return Err(AppError::SearchUnsupported(crate::fl!(
-                "search-unsupported-cloud-content"
+            return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                "search-unsupported-cloud-content",
             )));
         }
         Ok(Arc::new(SearchFileSystem::new(
@@ -684,10 +691,13 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         if !is_recycle_bin_shell_base(base) {
-            return Err(AppError::InvalidPath(format!(
-                "recycle bin search backend supports only the recycle bin: {}",
-                base.to_string_lossy()
-            )));
+            return Err(AppError::InvalidPath(
+                format!(
+                    "recycle bin search backend supports only the recycle bin: {}",
+                    base.to_string_lossy()
+                )
+                .into(),
+            ));
         }
         let base_fs = self.resolver.resolve_base(base)?;
         // シェルの解析名（`::{645FF040-…}`）。ごみ箱は URL 化せずこの形のまま
@@ -700,8 +710,8 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
             // 引き受けられない条件（content / empty:folders）。黙って落とすと、条件を
             // 満たすと確認できない項目が `SearchMatcher` に落とされ**静かに 0 件**になる。
             // （`after:` は #1571 で列挙が更新日時を載せるようになり、引き受ける側へ移った）
-            return Err(AppError::SearchUnsupported(crate::fl!(
-                "search-unsupported-recycle-condition"
+            return Err(AppError::SearchUnsupported(ErrorDetail::key(
+                "search-unsupported-recycle-condition",
             )));
         }
         Ok(Arc::new(SearchFileSystem::with_server_search(

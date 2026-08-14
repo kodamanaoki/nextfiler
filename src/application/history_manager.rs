@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::domain::config::HistoryConfig;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 
 const MAX_HISTORY: usize = 10;
 
@@ -32,7 +32,7 @@ impl HistoryManager {
         let mut hist = self
             .input_history
             .lock()
-            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-history")))?;
+            .map_err(|_| AppError::InternalError(ErrorDetail::key("error-mutex-poison-history")))?;
         Ok(f(&mut hist))
     }
 
@@ -40,10 +40,9 @@ impl HistoryManager {
     where
         F: FnOnce(&mut (Vec<String>, usize)) -> R,
     {
-        let mut nav = self
-            .navigation_history
-            .lock()
-            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-nav-history")))?;
+        let mut nav = self.navigation_history.lock().map_err(|_| {
+            AppError::InternalError(ErrorDetail::key("error-mutex-poison-nav-history"))
+        })?;
         Ok(f(&mut nav))
     }
 

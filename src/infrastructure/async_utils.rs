@@ -13,7 +13,7 @@ where
                     .copied()
                     .or_else(|| e.downcast_ref::<String>().map(|s| s.as_str()))
                     .unwrap_or("<unknown panic>");
-                AppError::InternalError(format!("async thread panicked: {msg}"))
+                AppError::InternalError(format!("async thread panicked: {msg}").into())
             })
         }),
         Err(_) => {

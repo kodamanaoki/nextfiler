@@ -1047,7 +1047,9 @@ fn test_agent_auth_fails_when_no_identity_is_authorized() {
         match err {
             AppError::AuthenticationError(message) => {
                 assert!(
-                    message.contains("rejected all 1 SSH agent identities"),
+                    message
+                        .to_string()
+                        .contains("rejected all 1 SSH agent identities"),
                     "message should say how many identities were tried: {message}"
                 );
             }
@@ -1109,7 +1111,7 @@ fn test_agent_auth_reports_empty_agent() {
         match err {
             AppError::AuthenticationError(message) => {
                 assert!(
-                    message.contains("holds no identity"),
+                    message.to_string().contains("holds no identity"),
                     "message should point at the empty agent: {message}"
                 );
             }

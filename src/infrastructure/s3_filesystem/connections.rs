@@ -85,7 +85,9 @@ fn signing_credentials(credential: Option<&Credential>) -> Result<SigningCredent
         // 匿名アクセスは扱わない。S3 は署名なしの要求を（公開バケットの GET を除き）
         // 受け付けず、一覧すら取れないため、資格情報なしで繋いでも何も見えない。
         _ => Err(AppError::AuthenticationError(
-            "S3 requires an access key ID and a secret access key".to_string(),
+            "S3 requires an access key ID and a secret access key"
+                .to_string()
+                .into(),
         )),
     }
 }

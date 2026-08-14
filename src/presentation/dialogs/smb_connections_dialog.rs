@@ -315,7 +315,7 @@ impl DialogHandler for DialogState {
                                 &crate::fl!("smb-connections-dialog-title"),
                                 &crate::fl!(
                                     "smb-connect-dialog-error-connect-failed",
-                                    message = e.to_string()
+                                    message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
                                 ),
                             );
                         }
@@ -338,7 +338,7 @@ impl DialogHandler for DialogState {
                                     &crate::fl!("smb-connections-dialog-title"),
                                     &crate::fl!(
                                         "smb-connections-dialog-error-reconnect-failed",
-                                        message = e.to_string()
+                                        message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
                                     ),
                                 );
                             }
@@ -358,7 +358,7 @@ impl DialogHandler for DialogState {
                                 &crate::fl!("smb-connections-dialog-title"),
                                 &crate::fl!(
                                     "smb-connections-dialog-error-remove-failed",
-                                    message = e.to_string()
+                                    message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
                                 ),
                             );
                         }

@@ -26,7 +26,7 @@ use crate::domain::archive_provider::{
     ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
 };
 use crate::domain::auth::ServiceType;
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
 use crate::domain::virtual_path::{VirtualPath, url_scheme};
 use crate::infrastructure::box_filesystem::BoxFileSystem;
@@ -176,7 +176,7 @@ fn unsupported_location_error(input: &str) -> AppError {
         Some(scheme) => AppError::UnsupportedScheme(format!("{scheme}://")),
         // `supports()` が真のときだけ呼ばれるのでここへは来ない。panic させる価値は無いので、
         // 汎用の無効パスとして返す。
-        None => AppError::InvalidPath(input.to_string()),
+        None => AppError::InvalidPath(input.to_string().into()),
     }
 }
 
@@ -196,7 +196,7 @@ impl SchemeProvider for UnsupportedSchemeProvider {
         // `contains("://")` に当たる場合だけ、という別の規則）。そちらを読むと、
         // 引き受けたのは `dropbox://home` なのに文言は `file://` になりうる。
         let VirtualPath::Physical(p) = path else {
-            return Err(AppError::InvalidPath(path.to_string_lossy()));
+            return Err(AppError::InvalidPath(path.to_string_lossy().into()));
         };
         Err(unsupported_location_error(&p.to_string_lossy()))
     }
@@ -272,10 +272,9 @@ impl SchemeProvider for SectionSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::Physical(p) = path else {
-            return Err(AppError::InvalidPath(format!(
-                "Not a section root: {}",
-                path.to_string_lossy()
-            )));
+            return Err(AppError::InvalidPath(
+                format!("Not a section root: {}", path.to_string_lossy()).into(),
+            ));
         };
         let spec = section_spec_for(&p.to_string_lossy())
             .expect("supports() guard guarantees a matching section spec");
@@ -304,10 +303,13 @@ impl SearchBaseResolver for SchemeBaseResolver {
                 return provider.resolve(base, &ctx);
             }
         }
-        Err(AppError::InvalidPath(format!(
-            "No scheme provider for search base: {}",
-            base.to_string_lossy()
-        )))
+        Err(AppError::InvalidPath(
+            format!(
+                "No scheme provider for search base: {}",
+                base.to_string_lossy()
+            )
+            .into(),
+        ))
     }
 }
 
@@ -332,10 +334,9 @@ impl SchemeProvider for SearchSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::Search { base, query } = path else {
-            return Err(AppError::InvalidPath(format!(
-                "Not a search path: {}",
-                path.to_string_lossy()
-            )));
+            return Err(AppError::InvalidPath(
+                format!("Not a search path: {}", path.to_string_lossy()).into(),
+            ));
         };
         // 基底スキームとクエリ条件の能力宣言（`supports`）で先頭一致のバックエンドを選ぶ。
         // 旧「絶対ローカル固定」判定は再帰走査バックエンドの `supports` に移設済み（#886）。
@@ -356,8 +357,8 @@ impl SchemeProvider for SearchSchemeProvider {
         // 幅 320 論理 px の単一行・末尾省略（`DT_SINGLELINE | DT_END_ELLIPSIS`）で、クラウドの
         // 共有リンクのような長い URL を差し込むと肝心の理由まで省略で消える（実機で確認）。
         // 利用者は今その場所に立っているので、場所を繰り返す価値も薄い。
-        Err(AppError::SearchUnsupported(crate::fl!(
-            "search-unsupported-base"
+        Err(AppError::SearchUnsupported(ErrorDetail::key(
+            "search-unsupported-base",
         )))
     }
 }
@@ -378,10 +379,9 @@ impl SchemeProvider for ShellSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let VirtualPath::Shell(s) = path else {
-            return Err(AppError::InvalidPath(format!(
-                "Not a shell path: {}",
-                path.to_string_lossy()
-            )));
+            return Err(AppError::InvalidPath(
+                format!("Not a shell path: {}", path.to_string_lossy()).into(),
+            ));
         };
         let p = PathBuf::from(s);
         if !self.shell_fs.exists(&p) {
@@ -464,9 +464,9 @@ impl ArchiveSchemeProvider {
                 // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
                 // 一時ディレクトリ内へ書き出す。
                 let file_name = internal_path.file_name().ok_or_else(|| {
-                    AppError::ArchiveError(format!(
-                        "内側アーカイブ名を取得できません: {}",
-                        internal_path.display()
+                    AppError::ArchiveError(ErrorDetail::key_with(
+                        "error-detail-nested-archive-name",
+                        vec![("path", internal_path.display().to_string())],
                     ))
                 })?;
                 let (temp_dir, file_path, written) =
@@ -483,10 +483,9 @@ impl ArchiveSchemeProvider {
                     .archive_fs_factory
                     .create(file_path, provider, vec![temp_dir]))
             }
-            other => Err(AppError::ArchiveError(format!(
-                "Not an archive path: {}",
-                other.to_string_lossy()
-            ))),
+            other => Err(AppError::ArchiveError(
+                format!("Not an archive path: {}", other.to_string_lossy()).into(),
+            )),
         }
     }
 
@@ -497,7 +496,9 @@ impl ArchiveSchemeProvider {
             .find(|p| p.supports(path))
             .cloned()
             .ok_or_else(|| {
-                AppError::ArchiveError(format!("No provider found for archive: {}", path.display()))
+                AppError::ArchiveError(
+                    format!("No provider found for archive: {}", path.display()).into(),
+                )
             })
     }
 }
@@ -517,10 +518,9 @@ impl SchemeProvider for ArchiveSchemeProvider {
             internal_path,
         } = path
         else {
-            return Err(AppError::ArchiveError(format!(
-                "Not an archive path: {}",
-                path.to_string_lossy()
-            )));
+            return Err(AppError::ArchiveError(
+                format!("Not an archive path: {}", path.to_string_lossy()).into(),
+            ));
         };
 
         // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
@@ -634,10 +634,9 @@ impl SchemeProvider for SftpSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::Sftp { host, port, .. } => self.connections.resolve(host, *port),
-            other => Err(AppError::InvalidPath(format!(
-                "not an sftp path: {}",
-                other.to_string_lossy()
-            ))),
+            other => Err(AppError::InvalidPath(
+                format!("not an sftp path: {}", other.to_string_lossy()).into(),
+            )),
         }
     }
 }
@@ -665,10 +664,9 @@ impl SchemeProvider for FtpSchemeProvider {
             VirtualPath::Ftp {
                 host, port, secure, ..
             } => self.connections.resolve(host, *port, *secure),
-            other => Err(AppError::InvalidPath(format!(
-                "not an ftp path: {}",
-                other.to_string_lossy()
-            ))),
+            other => Err(AppError::InvalidPath(
+                format!("not an ftp path: {}", other.to_string_lossy()).into(),
+            )),
         }
     }
 }
@@ -697,10 +695,9 @@ impl SchemeProvider for WebDavSchemeProvider {
             VirtualPath::WebDav {
                 host, port, secure, ..
             } => self.connections.resolve(host, *port, *secure),
-            other => Err(AppError::InvalidPath(format!(
-                "not a webdav path: {}",
-                other.to_string_lossy()
-            ))),
+            other => Err(AppError::InvalidPath(
+                format!("not a webdav path: {}", other.to_string_lossy()).into(),
+            )),
         }
     }
 }
@@ -733,10 +730,9 @@ impl SchemeProvider for S3SchemeProvider {
                 secure,
                 ..
             } => self.connections.resolve(host, *port, user, *secure),
-            other => Err(AppError::InvalidPath(format!(
-                "not an s3 path: {}",
-                other.to_string_lossy()
-            ))),
+            other => Err(AppError::InvalidPath(
+                format!("not an s3 path: {}", other.to_string_lossy()).into(),
+            )),
         }
     }
 }
@@ -908,10 +904,12 @@ pub(super) fn build_scheme_providers(
 /// 先に弾いた）が、ユーザーから見れば同じ事象なので文言を 1 箇所に集約する。
 fn nested_too_large_error(internal_path: &Path, limit: u64) -> AppError {
     let limit_mb = (limit / (1024 * 1024)) as usize;
-    AppError::ArchiveError(crate::fl!(
+    AppError::ArchiveError(ErrorDetail::key_with(
         "archive-nested-too-large",
-        limit = limit_mb,
-        name = internal_path.display().to_string()
+        vec![
+            ("limit", limit_mb.to_string()),
+            ("name", internal_path.display().to_string()),
+        ],
     ))
 }
 
@@ -931,13 +929,25 @@ fn spill_to_temp(
     file_name: &std::ffi::OsStr,
     max_bytes: u64,
 ) -> Result<(tempfile::TempDir, PathBuf, u64), AppError> {
-    let dir = tempfile::tempdir()
-        .map_err(|e| AppError::ArchiveError(format!("一時ディレクトリの作成に失敗: {e}")))?;
+    let dir = tempfile::tempdir().map_err(|e| {
+        AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-temp-dir-create-failed",
+            vec![("message", e.to_string())],
+        ))
+    })?;
     let file_path = dir.path().join(file_name);
-    let mut out = std::fs::File::create(&file_path)
-        .map_err(|e| AppError::ArchiveError(format!("一時ファイルの作成に失敗: {e}")))?;
-    let written = std::io::copy(&mut reader.take(max_bytes), &mut out)
-        .map_err(|e| AppError::ArchiveError(format!("内側アーカイブの展開に失敗: {e}")))?;
+    let mut out = std::fs::File::create(&file_path).map_err(|e| {
+        AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-temp-file-create-failed",
+            vec![("message", e.to_string())],
+        ))
+    })?;
+    let written = std::io::copy(&mut reader.take(max_bytes), &mut out).map_err(|e| {
+        AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-nested-archive-extract-failed",
+            vec![("message", e.to_string())],
+        ))
+    })?;
     Ok((dir, file_path, written))
 }
 
@@ -1116,7 +1126,7 @@ mod tests {
 
         // `fl!` は i18n 未ロードのテスト環境ではキー文字列を返すので、訳文ではなくキーで見る。
         assert!(
-            matches!(&err, AppError::ArchiveError(m) if m.contains("archive-nested-too-large")),
+            matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive-nested-too-large")),
             "上限超過だと分かるエラーであるべき: {err:?}"
         );
         // 親（outer.zip）の FS は作られるが、内側アーカイブの FS は作られない。
@@ -1246,7 +1256,7 @@ mod tests {
         };
 
         assert!(
-            matches!(&err, AppError::ArchiveError(m) if m.contains("archive-nested-too-large")),
+            matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive-nested-too-large")),
             "provider 側で弾かれた場合も同じ文言に揃えるべき: {err:?}"
         );
     }
