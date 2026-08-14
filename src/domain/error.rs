@@ -201,6 +201,16 @@ pub enum AppError {
     #[error("Archive contents failed the integrity check: {0}")]
     ArchiveIntegrityFailed(String),
 
+    /// パスワードを掛けられない形式で書庫を作ろうとした（#1650）。`0` は形式の表示ラベル。
+    ///
+    /// tar 系には形式そのものに暗号化が無い。UI は
+    /// [`ArchiveFormat::supports_password`](crate::domain::archive_format::ArchiveFormat::supports_password)
+    /// を見てパスワード欄を無効化するが、**名前欄へ直接打った拡張子は形式の選択より優先される**
+    /// （`ArchiveFormat::resolve_for_name`）ため、鍵を入れたまま `backup.tar` と打つ経路が残る。
+    /// そこで黙って平文の書庫を書くのは、利用者が暗号化したつもりでいる以上、実害のある失敗。
+    #[error("Archive format does not support passwords: {0}")]
+    ArchivePasswordUnsupportedFormat(String),
+
     /// 指定した分割サイズでは 1 回の分割で作るパートが多すぎる（#868）。
     /// `0` は指定されたサイズの表示（`10` / `10 MB` など、ユーザーが打った綴りそのもの）。
     ///
@@ -413,6 +423,9 @@ impl AppError {
             AppError::ArchivePasswordRequired(_) => "error-archive-password-required",
             AppError::ArchivePasswordIncorrect(_) => "error-archive-password-incorrect",
             AppError::ArchiveIntegrityFailed(_) => "error-archive-integrity-failed",
+            AppError::ArchivePasswordUnsupportedFormat(_) => {
+                "error-archive-password-unsupported-format"
+            }
             AppError::SplitTooManyParts(_) => "error-split-too-many-parts",
             AppError::SplitPartsMissing(_) => "error-split-parts-missing",
             AppError::SplitPartsAmbiguous(_) => "error-split-parts-ambiguous",
@@ -481,6 +494,10 @@ impl AppError {
             AppError::ArchivePasswordRequired(name) => vec![("name", name.clone().into())],
             AppError::ArchivePasswordIncorrect(name) => vec![("name", name.clone().into())],
             AppError::ArchiveIntegrityFailed(name) => vec![("name", name.clone().into())],
+            // 形式ラベル（"TAR (.tar)"）は固有名詞なので訳さない＝`Raw`。
+            AppError::ArchivePasswordUnsupportedFormat(format) => {
+                vec![("format", format.clone().into())]
+            }
             AppError::SplitTooManyParts(size) => vec![("size", size.clone().into())],
             AppError::SplitPartsMissing(name) => vec![("name", name.clone().into())],
             AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone().into())],

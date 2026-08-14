@@ -4,7 +4,7 @@ use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
 use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
 use crate::domain::FileSystem;
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, FileTimestamps, ProgressInfo, is_same_filesystem,
@@ -890,8 +890,12 @@ pub struct CompressJob {
     pub srcs: Vec<PathBuf>,
     pub src_fs: Arc<dyn FileSystem>,
     pub dest: PathBuf,
-    /// UI で選ばれたアーカイブ形式（#866）。`dest` の拡張子とは独立に効く。
-    pub format: ArchiveFormat,
+    /// UI で選ばれた指定（形式 #866 / パスワード #1650）。`dest` の拡張子とは独立に効く。
+    ///
+    /// 展開（[`ExtractJob`]）が鍵の**預かり所**（`ArchivePassword`）を持つのと対照的に、
+    /// ここは鍵を**このジョブ 1 回ぶんの指定として**持つ。作成の鍵は利用者がいま決めた値で、
+    /// 「その書庫を開くために覚えておく値」とは別物だからである。
+    pub options: CompressOptions,
 }
 
 impl FileJob for CompressJob {
@@ -906,7 +910,7 @@ impl FileJob for CompressJob {
                 c.compress_items(
                     &self.srcs,
                     &self.dest,
-                    self.format,
+                    &self.options,
                     None,
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),

@@ -2,14 +2,16 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST,
-    CallWindowProcW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, DefWindowProcW, ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem,
+    GetPropW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW,
+    SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -34,40 +36,55 @@ const BUTTON_TOP_MARGIN: i32 = 12;
 const BUTTON_HEIGHT: i32 = 30;
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
-// 任意行（#866 の形式選択 / #868 の分割サイズ）。入力欄の下に 1 行差し込む。どちらも
-// 「ラベル + コンボ」で寸法は同じなので、レイアウト定数は共有する。
+// 任意行（#866 の形式選択 / #868 の分割サイズ / #1650 のパスワード）。入力欄の下に 0 本以上
+// 差し込む。行はすべて「ラベル + コントロール」で高さも揃っているので、レイアウト定数は
+// 共有し、**縦位置だけが行番号の関数**になる。
 const EXTRA_ROW_GAP: i32 = 10;
 const EXTRA_LABEL_W: i32 = 64;
 const EXTRA_LABEL_GAP: i32 = 8;
-const EXTRA_COMBO_H: i32 = 24;
+const EXTRA_CONTROL_H: i32 = 24;
 /// COMBOBOX は `CreateWindowExW` に渡した高さが**ドロップダウンを開いたときの高さ**になる
 /// （閉じた状態の高さはフォントから自動で決まる）。全候補が見える程度を確保する。
+/// EDIT にはこの読み替えが無いので、行の高さは種別ごとに [`ExtraShape::create_h`] で決める。
 const EXTRA_COMBO_DROPPED_H: i32 = 220;
 
-const ID_EXTRA_LABEL: i32 = 300;
-const ID_EXTRA_COMBO: i32 = 301;
+/// 行のコントロール ID は行番号から導く。ラベルと本体で別の基底を使うのは、
+/// `WM_COMMAND` の通知（`CBN_SELCHANGE`）から**行番号を引き戻す**ため。
+const ID_EXTRA_LABEL_BASE: i32 = 300;
+const ID_EXTRA_CONTROL_BASE: i32 = 400;
+
+const fn id_extra_label(index: usize) -> i32 {
+    ID_EXTRA_LABEL_BASE + index as i32
+}
+const fn id_extra_control(index: usize) -> i32 {
+    ID_EXTRA_CONTROL_BASE + index as i32
+}
+/// コントロール ID から行番号を引く。任意行の本体でなければ `None`
+/// （範囲内かどうかは呼び出し側が行数で確かめる）。
+fn extra_row_index(id: i32) -> Option<usize> {
+    usize::try_from(id - ID_EXTRA_CONTROL_BASE).ok()
+}
 
 // 導出定数（96 DPI 基準）。任意行が無いときは #866 以前と同じ 51 / 63 / 105 になる。
 // EDIT_BOTTOM = EDIT_Y + EDIT_H = 39
-// button_area_top = EDIT_BOTTOM + extra_row_h + SEPARATOR_GAP
+// button_area_top = EDIT_BOTTOM + extra_rows_h + SEPARATOR_GAP
 // BUTTON_Y = button_area_top + BUTTON_TOP_MARGIN
 // DIALOG_HEIGHT = BUTTON_Y + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN
-const fn extra_row_h(has_extra_row: bool) -> i32 {
-    if has_extra_row {
-        EXTRA_ROW_GAP + EXTRA_COMBO_H
-    } else {
-        0
-    }
+const fn extra_rows_h(rows: usize) -> i32 {
+    rows as i32 * (EXTRA_ROW_GAP + EXTRA_CONTROL_H)
 }
-const EXTRA_ROW_Y_96: i32 = EDIT_Y + EDIT_H + EXTRA_ROW_GAP;
-const fn button_area_top_96(has_extra_row: bool) -> i32 {
-    EDIT_Y + EDIT_H + extra_row_h(has_extra_row) + SEPARATOR_GAP
+/// `index` 行目の上端（96 DPI 基準）。
+const fn extra_row_y_96(index: usize) -> i32 {
+    EDIT_Y + EDIT_H + EXTRA_ROW_GAP + index as i32 * (EXTRA_ROW_GAP + EXTRA_CONTROL_H)
 }
-const fn button_y_96(has_extra_row: bool) -> i32 {
-    button_area_top_96(has_extra_row) + BUTTON_TOP_MARGIN
+const fn button_area_top_96(rows: usize) -> i32 {
+    EDIT_Y + EDIT_H + extra_rows_h(rows) + SEPARATOR_GAP
 }
-const fn dialog_height(has_extra_row: bool) -> i32 {
-    button_y_96(has_extra_row) + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN
+const fn button_y_96(rows: usize) -> i32 {
+    button_area_top_96(rows) + BUTTON_TOP_MARGIN
+}
+const fn dialog_height(rows: usize) -> i32 {
+    button_y_96(rows) + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN
 }
 
 pub struct FileOperationDialog {
@@ -75,11 +92,34 @@ pub struct FileOperationDialog {
     registered_folder_manager: Arc<RegisteredFolderManager>,
 }
 
-/// 入力欄の下に差し込む任意行の中身。行を持たない用途（リネーム・展開先入力など）では `None`。
+/// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
 ///
-/// 形式（#866）とサイズ（#868）で違うのは**コンボの種類と候補の作り方**だけで、レイアウトも
-/// フォント適用も DPI 追従も同じ。行そのものを 1 つに束ねておくと、3 つ目の用途が来ても
-/// レイアウト側に手を入れずに済む。
+/// 行を足すたびにレイアウト計算へ分岐が増えないよう、位置と幅は共通のままにして、
+/// 種別ごとに変わるのは「どのウィンドウクラスか」「作成時の高さをいくつで渡すか」だけに
+/// 絞ってある。#1454（圧縮レベル＝コンボ）はこの列挙に何も足さずに載り、#1478（個別圧縮＝
+/// チェックボックス）は 1 バリアントの追加だけで済む。
+enum ExtraShape {
+    /// COMBOBOX。`editable` が真なら `CBS_DROPDOWN`（候補以外も手で打てる）。
+    Combo { editable: bool },
+    /// 伏せ字の EDIT（#1650）。
+    PasswordEdit,
+}
+
+impl ExtraShape {
+    /// `CreateWindowExW` へ渡す高さ。COMBOBOX だけは「開いたときの高さ」として解釈される。
+    const fn create_h(&self) -> i32 {
+        match self {
+            Self::Combo { .. } => EXTRA_COMBO_DROPPED_H,
+            Self::PasswordEdit => EXTRA_CONTROL_H,
+        }
+    }
+}
+
+/// 入力欄の下に差し込む任意行の中身。行を持たない用途（リネーム・展開先入力など）では空。
+///
+/// 形式（#866）・サイズ（#868）・パスワード（#1650）で違うのは**コントロールの種類と値の
+/// 読み書き**だけで、レイアウトもフォント適用も DPI 追従も同じ。行そのものを 1 つに束ねて
+/// おくと、4 つ目の用途が来てもレイアウト側に手を入れずに済む。
 #[derive(Clone)]
 enum ExtraRowKind {
     /// アーカイブ形式の選択（#866）。候補から選ぶだけなので `CBS_DROPDOWNLIST`。
@@ -89,6 +129,12 @@ enum ExtraRowKind {
     /// [`parse_split_size`](crate::domain::split_size::parse_split_size) が読める綴りに
     /// してあるため、選んでも打っても同じ経路で解釈できる。
     Size { text: String, choices: Vec<String> },
+    /// 書庫に掛けるパスワード（#1650）。空なら暗号化しない。
+    ///
+    /// 値はこの行と戻り値にしか現れない。履歴（`HistoryManager`）へは渡さない——
+    /// 名前欄と違い、ここは**履歴に残ってはいけない**種類の入力である
+    /// （[`ArchivePasswordDialog`](crate::presentation::dialogs::archive_password_dialog) と同じ規約）。
+    Password(String),
 }
 
 impl ExtraRowKind {
@@ -97,15 +143,20 @@ impl ExtraRowKind {
         match self {
             Self::Format(_) => "op-compress-format-label",
             Self::Size { .. } => "op-split-size-label",
+            Self::Password(_) => "op-compress-password-label",
         }
     }
 
-    /// 編集欄を持つコンボか（`CBS_DROPDOWN` にするか）。
-    fn is_editable(&self) -> bool {
-        matches!(self, Self::Size { .. })
+    /// 本体コントロールの見た目。
+    fn shape(&self) -> ExtraShape {
+        match self {
+            Self::Format(_) => ExtraShape::Combo { editable: false },
+            Self::Size { .. } => ExtraShape::Combo { editable: true },
+            Self::Password(_) => ExtraShape::PasswordEdit,
+        }
     }
 
-    /// ドロップダウンに並べる候補（宣言順）。
+    /// ドロップダウンに並べる候補（宣言順）。コンボ以外では空。
     fn items(&self) -> Vec<String> {
         match self {
             // 並び順は `ArchiveFormat::ALL` そのまま。インデックスで引き戻すので順序が命。
@@ -114,35 +165,38 @@ impl ExtraRowKind {
                 .map(|f| f.label().to_string())
                 .collect(),
             Self::Size { choices, .. } => choices.clone(),
+            Self::Password(_) => Vec::new(),
         }
     }
 
-    /// 最初に選んでおく候補の位置。編集可能なコンボでは代わりに文字列を直接入れる。
+    /// 最初に選んでおく候補の位置。文字列で初期化する種別では `None`。
     fn initial_index(&self) -> Option<usize> {
         match self {
             Self::Format(selected) => ArchiveFormat::ALL.iter().position(|f| f == selected),
-            Self::Size { .. } => None,
+            Self::Size { .. } | Self::Password(_) => None,
         }
     }
 
-    /// 編集可能なコンボへ最初に入れる文字列。
+    /// 最初に入れる文字列。候補の選択で初期化する種別では `None`。
     fn initial_text(&self) -> Option<&str> {
         match self {
             Self::Format(_) => None,
             Self::Size { text, .. } => Some(text),
+            Self::Password(text) => Some(text),
         }
     }
 
-    /// 確定時にコンボから現在値を読み直す。`CBN_SELCHANGE` を取りこぼしても値がずれない。
-    fn refresh_from(&mut self, combo: HWND) {
+    /// 確定時にコントロールから現在値を読み直す。`CBN_SELCHANGE` を取りこぼしても値がずれない。
+    fn refresh_from(&mut self, control: HWND) {
         match self {
             Self::Format(selected) => {
-                if let Some(current) = DialogState::selected_format(combo) {
+                if let Some(current) = DialogState::selected_format(control) {
                     *selected = current;
                 }
             }
-            // 編集可能なコンボは、候補を選んでも手で打っても編集欄の文字列が最新の値。
-            Self::Size { text, .. } => *text = DialogState::get_edit_text(combo),
+            // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
+            Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
+            Self::Password(text) => *text = DialogState::get_edit_text(control),
         }
     }
 }
@@ -150,7 +204,7 @@ impl ExtraRowKind {
 /// 任意行の状態（HWND は `on_create` で埋まる）。
 struct ExtraRow {
     label: HWND,
-    combo: HWND,
+    control: HWND,
     kind: ExtraRowKind,
 }
 
@@ -172,9 +226,9 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     registered_folder_manager: Arc<RegisteredFolderManager>,
-    /// 任意行（#866 の形式選択 / #868 の分割サイズ）。`Some` のときだけコンボを作り、
-    /// レイアウトを 1 行ぶん伸ばす。
-    extra_row: Option<ExtraRow>,
+    /// 任意行（#866 の形式選択 / #868 の分割サイズ / #1650 のパスワード）。宣言順に上から
+    /// 並び、レイアウトはこの本数ぶん伸びる。空なら #866 以前と同じ見た目になる。
+    extra_rows: Vec<ExtraRow>,
 }
 
 impl DialogState {
@@ -388,52 +442,87 @@ impl DialogState {
         }
     }
 
-    /// 任意行を作る。ラベルとコンボの HWND を返す。
+    /// 任意行の本体コントロールの矩形（実 DPI）。作成時も DPI 変更時も**同じ式**を通す。
+    fn extra_control_rect(index: usize, shape: &ExtraShape, dpi: u32) -> (i32, i32, i32, i32) {
+        let s = |v: i32| v * dpi as i32 / 96;
+        let x = s(DIALOG_MARGIN_X) + s(EXTRA_LABEL_W) + s(EXTRA_LABEL_GAP);
+        (
+            x,
+            s(extra_row_y_96(index)),
+            s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - x,
+            s(shape.create_h()),
+        )
+    }
+
+    /// 任意行のラベルの矩形（実 DPI）。
+    fn extra_label_rect(index: usize, dpi: u32) -> (i32, i32, i32, i32) {
+        let s = |v: i32| v * dpi as i32 / 96;
+        (
+            s(DIALOG_MARGIN_X),
+            // ラベルは 1 行ぶん下げて本体の文字位置と目線を合わせる。
+            s(extra_row_y_96(index)) + s(4),
+            s(EXTRA_LABEL_W),
+            s(EXTRA_CONTROL_H),
+        )
+    }
+
+    /// `index` 行目を作る。ラベルと本体の HWND を返す。
     unsafe fn create_extra_row(
         window: HWND,
         h_font: HFONT,
         dpi: u32,
+        index: usize,
         kind: &ExtraRowKind,
     ) -> anyhow::Result<(HWND, HWND)> {
-        let s = |v: i32| v * dpi as i32 / 96;
-
+        let (label_x, label_y, label_w, label_h) = Self::extra_label_rect(index, dpi);
         let label = ControlBuilder::new(window, dpi)
             .class(windows::core::w!("STATIC"))
             .text(&crate::infrastructure::i18n::tr(kind.label_key()))
             .style(WS_CHILD | WS_VISIBLE)
-            .rect_raw(
-                s(DIALOG_MARGIN_X),
-                // ラベルは 1 行ぶん下げてコンボの文字位置と目線を合わせる。
-                s(EXTRA_ROW_Y_96) + s(4),
-                s(EXTRA_LABEL_W),
-                s(EXTRA_COMBO_H),
-            )
-            .id(ID_EXTRA_LABEL)
+            .rect_raw(label_x, label_y, label_w, label_h)
+            .id(id_extra_label(index))
             .build()?;
 
-        // 編集可能（`CBS_DROPDOWN`）にするのはサイズ行だけ。形式は候補以外を受け付けない。
-        let combo_kind = if kind.is_editable() {
-            CBS_DROPDOWN
-        } else {
-            CBS_DROPDOWNLIST
+        let shape = kind.shape();
+        let (x, y, w, h) = Self::extra_control_rect(index, &shape, dpi);
+        let mut builder = ControlBuilder::new(window, dpi)
+            .rect_raw(x, y, w, h)
+            .id(id_extra_control(index));
+        builder = match &shape {
+            // 編集可能（`CBS_DROPDOWN`）にするのはサイズ行だけ。形式は候補以外を受け付けない。
+            ExtraShape::Combo { editable } => {
+                let combo_kind = if *editable {
+                    CBS_DROPDOWN
+                } else {
+                    CBS_DROPDOWNLIST
+                };
+                builder.class(windows::core::w!("COMBOBOX")).style(
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | WS_VSCROLL
+                        | WINDOW_STYLE(combo_kind as u32),
+                )
+            }
+            // `ES_AUTOHSCROLL` が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
+            // パスワードは表示幅より長くなりうるため必須。
+            ExtraShape::PasswordEdit => builder
+                .class(windows::core::w!("EDIT"))
+                .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+                .style(
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | WINDOW_STYLE(ES_PASSWORD as u32)
+                        | WINDOW_STYLE(
+                            windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
+                        ),
+                ),
         };
-        let combo_x = s(DIALOG_MARGIN_X) + s(EXTRA_LABEL_W) + s(EXTRA_LABEL_GAP);
-        let combo = ControlBuilder::new(window, dpi)
-            .class(windows::core::w!("COMBOBOX"))
-            .style(
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(combo_kind as u32),
-            )
-            .rect_raw(
-                combo_x,
-                s(EXTRA_ROW_Y_96),
-                s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - combo_x,
-                s(EXTRA_COMBO_DROPPED_H),
-            )
-            .id(ID_EXTRA_COMBO)
-            .build()?;
+        let control = builder.build()?;
 
         unsafe {
-            for h in [label, combo] {
+            for h in [label, control] {
                 let _ = SendMessageW(
                     h,
                     WM_SETFONT,
@@ -445,26 +534,73 @@ impl DialogState {
             for item in kind.items() {
                 let text: Vec<u16> = item.encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = SendMessageW(
-                    combo,
+                    control,
                     CB_ADDSTRING,
                     Some(WPARAM(0)),
                     Some(LPARAM(text.as_ptr() as isize)),
                 );
             }
             if let Some(index) = kind.initial_index() {
-                let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), Some(LPARAM(0)));
+                let _ = SendMessageW(control, CB_SETCURSEL, Some(WPARAM(index)), Some(LPARAM(0)));
             }
-            // 編集可能なコンボは候補の選択ではなく文字列で初期化する（候補に無い値も初期値に
-            // できる＝手で打った任意サイズをそのまま出せる）。`set_edit_text` を使わないのは、
-            // あちらが続けて送る `EM_SETSEL` が EDIT 専用で、COMBOBOX には効かないため
-            // （無視されるだけだが、効かないメッセージを送る形を残さない）。
+            // 文字列で初期化する種別（編集可能コンボ・パスワード）は候補の選択を使わない
+            // （候補に無い値も初期値にできる＝手で打った任意サイズをそのまま出せる）。
+            // `set_edit_text` を使わないのは、あちらが続けて送る `EM_SETSEL` が EDIT 専用で
+            // COMBOBOX には効かないため（無視されるだけだが、効かないメッセージを送る形を残さない）。
             if let Some(text) = kind.initial_text() {
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = SetWindowTextW(combo, PCWSTR(wide.as_ptr()));
+                let _ = SetWindowTextW(control, PCWSTR(wide.as_ptr()));
             }
         }
 
-        Ok((label, combo))
+        Ok((label, control))
+    }
+
+    /// 形式行が現在指している形式。形式行を持たないダイアログでは `None`。
+    fn current_format(&self) -> Option<ArchiveFormat> {
+        self.extra_rows.iter().find_map(|row| match row.kind {
+            ExtraRowKind::Format(format) => Some(format),
+            _ => None,
+        })
+    }
+
+    /// パスワード行の可否を、いま選ばれている形式に合わせる（#1650）。
+    ///
+    /// 行を出し入れせず**無効化**で表すのは、出し入れするとダイアログの高さと下の行の位置が
+    /// 形式を変えるたびに動くため。グレーアウトなら「この形式では使えない」ことが見えたまま
+    /// レイアウトが静止する。
+    ///
+    /// **無効にするときは中身も消す。** 無効な `EDIT` は打ち直せないので、鍵を残したまま
+    /// tar 系へ切り替えると、確定時の拒否（[`CompressOptions::new`]）に当たったあと
+    /// 「パスワードを消す」も「対応形式を選ぶ」もその場でできない行き止まりになる
+    /// （消すにはいったん形式を戻すしかない）。消しておけば tar 系はそのまま鍵なしで通り、
+    /// 拒否が残るのは**欄が有効なまま名前欄へ tar の拡張子を打った**経路だけになる。
+    ///
+    /// 形式行を持たないダイアログ（分割・リネーム）では何もしない——パスワード行も無いので、
+    /// 走査は空振りに終わる。
+    ///
+    /// [`CompressOptions::new`]: crate::domain::archive_format::CompressOptions::new
+    fn sync_password_row_enabled(&mut self) {
+        let Some(format) = self.current_format() else {
+            return;
+        };
+        let enabled = format.supports_password();
+        for row in self.extra_rows.iter_mut() {
+            let ExtraRowKind::Password(text) = &mut row.kind else {
+                continue;
+            };
+            unsafe {
+                let _ = EnableWindow(row.control, enabled);
+            }
+            if !enabled {
+                // 控えの `text` は確定時にしか読み直さないので、**空かどうかで判断しない**。
+                // 打鍵はコントロール側にしか無く、控えが空でも欄には残っていることがある。
+                text.clear();
+                unsafe {
+                    let _ = SetWindowTextW(row.control, w!(""));
+                }
+            }
+        }
     }
 
     /// コンボの現在選択から形式を引く。選択が無い（`CB_ERR`）ときは `None`。
@@ -479,8 +615,8 @@ impl DialogState {
         window: HWND,
         h_font: HFONT,
         dpi: u32,
-        extra: Option<&ExtraRowKind>,
-    ) -> anyhow::Result<(HWND, Option<(HWND, HWND)>)> {
+        extra: &[ExtraRowKind],
+    ) -> anyhow::Result<(HWND, Vec<(HWND, HWND)>)> {
         let s = |v: i32| v * dpi as i32 / 96;
 
         // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
@@ -509,16 +645,19 @@ impl DialogState {
             );
         }
 
-        let extra_handles = match extra {
-            Some(kind) => Some(unsafe { Self::create_extra_row(window, h_font, dpi, kind)? }),
-            None => None,
-        };
+        // 行は宣言順に作る。Tab 巡回は生成順（Z オーダー）に従うので、名前欄 → 各行 →
+        // OK/Cancel の順に回る。
+        let mut extra_handles = Vec::with_capacity(extra.len());
+        for (index, kind) in extra.iter().enumerate() {
+            extra_handles
+                .push(unsafe { Self::create_extra_row(window, h_font, dpi, index, kind)? });
+        }
 
         use crate::presentation::constants::id;
 
         // OK/Cancel Buttons（右揃え）
         let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi);
-        let button_y = s(button_y_96(extra.is_some()));
+        let button_y = s(button_y_96(extra.len()));
         DialogHelper::create_ok_cancel_buttons(
             window,
             x_positions[0],
@@ -537,10 +676,10 @@ impl DialogState {
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         let (h_font, initial_input, dpi) = (self.h_font, self.initial_input.clone(), self.dpi);
-        let initial_extra = self.extra_row.as_ref().map(|r| r.kind.clone());
+        let initial_extra: Vec<ExtraRowKind> =
+            self.extra_rows.iter().map(|r| r.kind.clone()).collect();
 
-        let controls_res =
-            unsafe { Self::create_controls(window, h_font, dpi, initial_extra.as_ref()) };
+        let controls_res = unsafe { Self::create_controls(window, h_font, dpi, &initial_extra) };
         let (edit_h, extra_handles) = match controls_res {
             Ok(v) => v,
             Err(e) => {
@@ -552,10 +691,12 @@ impl DialogHandler for DialogState {
             }
         };
 
-        if let (Some(row), Some((label, combo))) = (self.extra_row.as_mut(), extra_handles) {
+        for (row, (label, control)) in self.extra_rows.iter_mut().zip(extra_handles) {
             row.label = label;
-            row.combo = combo;
+            row.control = control;
         }
+        // 形式に依存する行（パスワード）の有効・無効を初期選択に合わせておく。
+        self.sync_password_row_enabled();
 
         self.window = window;
         self.edit_handle = edit_h;
@@ -633,13 +774,10 @@ impl DialogHandler for DialogState {
                     Some(LPARAM(1)),
                 );
                 // 任意行はコントロール ID で引ける（`apply_font_to_controls` に任せる）。
-                if self.extra_row.is_some() {
-                    DialogHelper::apply_font_to_controls(
-                        window,
-                        &[ID_EXTRA_LABEL, ID_EXTRA_COMBO],
-                        new_font,
-                    );
-                }
+                let extra_ids: Vec<i32> = (0..self.extra_rows.len())
+                    .flat_map(|i| [id_extra_label(i), id_extra_control(i)])
+                    .collect();
+                DialogHelper::apply_font_to_controls(window, &extra_ids, new_font);
             }
 
             // EditBox を再配置（GWLP_USERDATA には親 HWND が格納されているので触らない）
@@ -652,29 +790,17 @@ impl DialogHandler for DialogState {
                 true,
             );
 
-            // 任意行を再配置（作成時と同じ式で組み立てる）
-            if let Some(row) = &self.extra_row {
-                let combo_x = s(DIALOG_MARGIN_X) + s(EXTRA_LABEL_W) + s(EXTRA_LABEL_GAP);
-                let _ = MoveWindow(
-                    row.label,
-                    s(DIALOG_MARGIN_X),
-                    s(EXTRA_ROW_Y_96) + s(4),
-                    s(EXTRA_LABEL_W),
-                    s(EXTRA_COMBO_H),
-                    true,
-                );
-                let _ = MoveWindow(
-                    row.combo,
-                    combo_x,
-                    s(EXTRA_ROW_Y_96),
-                    s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - combo_x,
-                    s(EXTRA_COMBO_DROPPED_H),
-                    true,
-                );
+            // 任意行を再配置（作成時と**同じ式**で組み立てる。位置の決め方が 2 か所に割れると
+            // 片方だけ直したときに DPI を跨いだ瞬間だけずれる）
+            for (index, row) in self.extra_rows.iter().enumerate() {
+                let (lx, ly, lw, lh) = Self::extra_label_rect(index, new_dpi);
+                let _ = MoveWindow(row.label, lx, ly, lw, lh, true);
+                let (cx, cy, cw, ch) = Self::extra_control_rect(index, &row.kind.shape(), new_dpi);
+                let _ = MoveWindow(row.control, cx, cy, cw, ch, true);
             }
 
             // OK/Cancel ボタンを再配置
-            let button_y = s(button_y_96(self.extra_row.is_some()));
+            let button_y = s(button_y_96(self.extra_rows.len()));
             let btn_w = new_dpi as i32; // dialog_helper::BUTTON_WIDTH (96) * new_dpi / 96
             let btn_h = s(BUTTON_HEIGHT);
             let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, new_dpi);
@@ -719,10 +845,10 @@ impl DialogHandler for DialogState {
                     .unwrap_or_else(|| Self::get_edit_text(self.edit_handle)),
                 DialogMode::Normal => Self::get_edit_text(self.edit_handle),
             };
-            // コンボから読み直す。`CBN_SELCHANGE` を取りこぼしても確定値がずれない。
-            if let Some(row) = self.extra_row.as_mut() {
-                let combo = row.combo;
-                row.kind.refresh_from(combo);
+            // 各行から読み直す。`CBN_SELCHANGE` を取りこぼしても確定値がずれない。
+            for row in self.extra_rows.iter_mut() {
+                let control = row.control;
+                row.kind.refresh_from(control);
             }
             self.result_path = Some(result);
             DialogHelper::restore_parent_and_close(window);
@@ -736,7 +862,7 @@ impl DialogHandler for DialogState {
 
     fn button_area_top(&self) -> Option<i32> {
         let s = |v: i32| v * self.dpi as i32 / 96;
-        Some(s(button_area_top_96(self.extra_row.is_some())))
+        Some(s(button_area_top_96(self.extra_rows.len())))
     }
 
     /// 形式コンボの選択変更を拾う（#866）。
@@ -753,19 +879,19 @@ impl DialogHandler for DialogState {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Option<LRESULT> {
-        if message != WM_COMMAND
-            || (wparam.0 & 0xFFFF) as i32 != ID_EXTRA_COMBO
-            || ((wparam.0 >> 16) & 0xFFFF) as u32 != CBN_SELCHANGE
-        {
+        if message != WM_COMMAND || ((wparam.0 >> 16) & 0xFFFF) as u32 != CBN_SELCHANGE {
             return None;
         }
-
-        let row = self.extra_row.as_mut()?;
-        let combo = row.combo;
-        row.kind.refresh_from(combo);
+        let index = extra_row_index((wparam.0 & 0xFFFF) as i32)?;
+        let row = self.extra_rows.get_mut(index)?;
+        let control = row.control;
+        row.kind.refresh_from(control);
         let ExtraRowKind::Format(selected) = row.kind else {
             return Some(LRESULT(0));
         };
+
+        // パスワード行の可否は形式で決まる（#1650）。形式を変えた直後に反映する。
+        self.sync_password_row_enabled();
 
         // 名前欄の拡張子を選んだ形式へ追従させる。ユーザーが名前部分を編集していても
         // 拡張子だけを差し替えるので、入力内容は失われない。
@@ -800,7 +926,7 @@ impl FileOperationDialog {
         h_font: HFONT,
     ) -> anyhow::Result<Option<String>> {
         Ok(self
-            .show_inner(title, initial_path, history, h_font, None)?
+            .show_inner(title, initial_path, history, h_font, Vec::new())?
             .map(|(name, _)| name))
     }
 
@@ -824,44 +950,57 @@ impl FileOperationDialog {
             choices: choices.to_vec(),
         };
         Ok(self
-            .show_inner(title, initial_name, history, h_font, Some(kind))?
+            .show_inner(title, initial_name, history, h_font, vec![kind])?
             .map(|(name, extra)| {
-                let size = match extra {
-                    Some(ExtraRowKind::Size { text, .. }) => text,
-                    _ => String::new(),
-                };
+                let size = extra
+                    .into_iter()
+                    .find_map(|kind| match kind {
+                        ExtraRowKind::Size { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 (name, size)
             }))
     }
 
-    /// 形式選択コンボ付きで表示する（圧縮専用、#866）。
+    /// 形式選択コンボとパスワード欄付きで表示する（圧縮専用、#866 / #1650）。
     ///
-    /// 戻り値は「入力されたアーカイブ名」と「コンボで選ばれていた形式」の組。両者が食い違う
-    /// （手で `.7z` と打ちながらコンボは ZIP のまま、など）場合の調停は
-    /// [`ArchiveFormat::resolve_for_name`] が担当する——ここでは**見えているものをそのまま**返す。
-    pub fn show_with_format(
+    /// 戻り値は「入力されたアーカイブ名」「コンボで選ばれていた形式」「パスワード欄の文字列」
+    /// の組。名前と形式が食い違う（手で `.7z` と打ちながらコンボは ZIP のまま、など）場合の
+    /// 調停は [`ArchiveFormat::resolve_for_name`] が担当する——ここでは**見えているものを
+    /// そのまま**返す。パスワードと形式の突き合わせも同じ理由で呼び出し側
+    /// （[`CompressOptions::new`](crate::domain::archive_format::CompressOptions::new)）が行う。
+    pub fn show_compress(
         &self,
         title: &str,
         initial_name: &str,
         initial_format: ArchiveFormat,
         history: Vec<String>,
         h_font: HFONT,
-    ) -> anyhow::Result<Option<(String, ArchiveFormat)>> {
+    ) -> anyhow::Result<Option<(String, ArchiveFormat, String)>> {
         Ok(self
             .show_inner(
                 title,
                 initial_name,
                 history,
                 h_font,
-                Some(ExtraRowKind::Format(initial_format)),
+                vec![
+                    ExtraRowKind::Format(initial_format),
+                    ExtraRowKind::Password(String::new()),
+                ],
             )?
             .map(|(name, extra)| {
-                let format = match extra {
-                    Some(ExtraRowKind::Format(format)) => format,
-                    // 形式行が消える経路は無いが、既定（ZIP）へ倒して型で穴を塞いでおく。
-                    _ => ArchiveFormat::default(),
-                };
-                (name, format)
+                let mut format = None;
+                let mut password = String::new();
+                for kind in extra {
+                    match kind {
+                        ExtraRowKind::Format(f) => format = Some(f),
+                        ExtraRowKind::Password(p) => password = p,
+                        ExtraRowKind::Size { .. } => {}
+                    }
+                }
+                // 形式行が消える経路は無いが、既定（ZIP）へ倒して型で穴を塞いでおく。
+                (name, format.unwrap_or_default(), password)
             }))
     }
 
@@ -871,8 +1010,8 @@ impl FileOperationDialog {
         initial_path: &str,
         history: Vec<String>,
         h_font: HFONT,
-        initial_extra: Option<ExtraRowKind>,
-    ) -> anyhow::Result<Option<(String, Option<ExtraRowKind>)>> {
+        initial_extra: Vec<ExtraRowKind>,
+    ) -> anyhow::Result<Option<(String, Vec<ExtraRowKind>)>> {
         let class_name = w!("NextFilerFileOperationDialog");
 
         let dpi = unsafe {
@@ -894,12 +1033,16 @@ impl FileOperationDialog {
             owned_font: None,
             dpi,
             registered_folder_manager: self.registered_folder_manager.clone(),
-            // HWND は `on_create` で埋まる。ここでは「行があるか」と初期値だけを持たせる。
-            extra_row: initial_extra.clone().map(|kind| ExtraRow {
-                label: HWND(std::ptr::null_mut()),
-                combo: HWND(std::ptr::null_mut()),
-                kind,
-            }),
+            // HWND は `on_create` で埋まる。ここでは行の並びと初期値だけを持たせる。
+            extra_rows: initial_extra
+                .iter()
+                .cloned()
+                .map(|kind| ExtraRow {
+                    label: HWND(std::ptr::null_mut()),
+                    control: HWND(std::ptr::null_mut()),
+                    kind,
+                })
+                .collect(),
         }));
 
         // Raw pointer to pass to CreateWindow
@@ -911,7 +1054,7 @@ impl FileOperationDialog {
                 class_name,
                 title,
                 width: scale(DIALOG_WIDTH),
-                height: scale(dialog_height(initial_extra.is_some())),
+                height: scale(dialog_height(initial_extra.len())),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<DialogState>,
@@ -929,8 +1072,8 @@ impl FileOperationDialog {
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
         let state = state.borrow();
-        // 任意行の確定値をそのまま返す。行が無い経路の呼び出し側は `None` を捨てる。
-        let extra = state.extra_row.as_ref().map(|r| r.kind.clone());
+        // 任意行の確定値を宣言順のまま返す。行が無い経路の呼び出し側は空の `Vec` を捨てる。
+        let extra: Vec<ExtraRowKind> = state.extra_rows.iter().map(|r| r.kind.clone()).collect();
         let res = state.result_path.clone().map(|name| (name, extra));
         Ok(res)
     }
@@ -944,38 +1087,66 @@ mod tests {
     /// ここがずれると、圧縮・分割以外の全ダイアログ（リネーム・新規作成・展開先）の見た目が変わる。
     #[test]
     fn layout_without_the_extra_row_matches_the_pre_866_values() {
-        assert_eq!(button_area_top_96(false), 51);
-        assert_eq!(button_y_96(false), 63);
-        assert_eq!(dialog_height(false), 105);
+        assert_eq!(button_area_top_96(0), 51);
+        assert_eq!(button_y_96(0), 63);
+        assert_eq!(dialog_height(0), 105);
     }
 
-    /// 任意行があるぶんだけ、ボタン帯とダイアログ高さが同じ量だけ下がる。
-    #[test]
-    fn the_extra_row_shifts_everything_below_it_by_the_same_amount() {
-        let delta = extra_row_h(true);
-        assert_eq!(delta, EXTRA_ROW_GAP + EXTRA_COMBO_H);
-        assert_eq!(button_area_top_96(true), button_area_top_96(false) + delta);
-        assert_eq!(button_y_96(true), button_y_96(false) + delta);
-        assert_eq!(dialog_height(true), dialog_height(false) + delta);
-    }
-
-    /// コンボは入力欄の下端より下に置かれ、ボタン帯の区切り線に食い込まない。
+    /// 任意行があるぶんだけ、ボタン帯とダイアログ高さが**行数に比例して**下がる。
     ///
-    /// すべて定数なので `const` ブロックで判定する（＝ビルド時に落ちる）。
+    /// 1 本のときだけを固定していると、複数行にしたときに 2 本目以降が下の要素を押し下げない
+    /// （＝ボタンに重なる）実装でも緑のままになる。
     #[test]
-    fn the_extra_row_sits_between_the_edit_and_the_button_area() {
-        const {
-            assert!(EXTRA_ROW_Y_96 >= EDIT_Y + EDIT_H);
-            assert!(EXTRA_ROW_Y_96 + EXTRA_COMBO_H <= button_area_top_96(true));
+    fn the_extra_rows_shift_everything_below_them_by_the_same_amount() {
+        let unit = EXTRA_ROW_GAP + EXTRA_CONTROL_H;
+        for rows in 0..=3 {
+            let delta = unit * rows as i32;
+            assert_eq!(extra_rows_h(rows), delta);
+            assert_eq!(button_area_top_96(rows), button_area_top_96(0) + delta);
+            assert_eq!(button_y_96(rows), button_y_96(0) + delta);
+            assert_eq!(dialog_height(rows), dialog_height(0) + delta);
         }
     }
 
-    /// 用途ごとのコンボの作り分け（#868）。サイズ行だけが編集可能で、初期値は候補の選択では
-    /// なく文字列で入る（候補に無い任意サイズも初期値にできる）。形式行はその逆。
+    /// 各行は入力欄の下端より下に置かれ、重ならず、ボタン帯の区切り線に食い込まない。
     #[test]
-    fn only_the_size_row_is_editable_and_seeded_with_text() {
+    fn the_extra_rows_sit_between_the_edit_and_the_button_area() {
+        const ROWS: usize = 2; // 圧縮ダイアログ（形式 + パスワード）
+        assert!(extra_row_y_96(0) >= EDIT_Y + EDIT_H);
+        for index in 0..ROWS {
+            assert!(
+                extra_row_y_96(index) + EXTRA_CONTROL_H <= button_area_top_96(ROWS),
+                "{index} 行目がボタン帯へ食い込む"
+            );
+            if index > 0 {
+                assert!(
+                    extra_row_y_96(index) >= extra_row_y_96(index - 1) + EXTRA_CONTROL_H,
+                    "{index} 行目が直前の行に重なる"
+                );
+            }
+        }
+    }
+
+    /// コントロール ID から行番号を引き戻せる（`CBN_SELCHANGE` の行判別）。ラベルの ID を
+    /// 本体の ID と取り違えないことも含めて固定する。
+    #[test]
+    fn control_ids_round_trip_to_their_row_index() {
+        for index in 0..4 {
+            assert_eq!(extra_row_index(id_extra_control(index)), Some(index));
+            assert_ne!(id_extra_label(index), id_extra_control(index));
+        }
+    }
+
+    /// 用途ごとのコントロールの作り分け。サイズ行（#868）だけが編集可能なコンボで、初期値は
+    /// 候補の選択ではなく文字列で入る（候補に無い任意サイズも初期値にできる）。形式行（#866）は
+    /// その逆で、パスワード行（#1650）は伏せ字の EDIT。
+    #[test]
+    fn each_row_kind_builds_its_own_control() {
         let format = ExtraRowKind::Format(ArchiveFormat::SevenZ);
-        assert!(!format.is_editable());
+        assert!(matches!(
+            format.shape(),
+            ExtraShape::Combo { editable: false }
+        ));
         assert_eq!(format.initial_text(), None);
         assert_eq!(
             format.initial_index(),
@@ -990,10 +1161,32 @@ mod tests {
             text: "10 MB".to_string(),
             choices: vec!["1440 KB".to_string(), "10 MB".to_string()],
         };
-        assert!(size.is_editable());
+        assert!(matches!(size.shape(), ExtraShape::Combo { editable: true }));
         assert_eq!(size.initial_text(), Some("10 MB"));
         assert_eq!(size.initial_index(), None);
         assert_eq!(size.items(), vec!["1440 KB", "10 MB"]);
         assert_eq!(size.label_key(), "op-split-size-label");
+
+        let password = ExtraRowKind::Password("hunter2".to_string());
+        assert!(matches!(password.shape(), ExtraShape::PasswordEdit));
+        assert_eq!(password.initial_text(), Some("hunter2"));
+        assert_eq!(password.initial_index(), None);
+        assert!(password.items().is_empty());
+        assert_eq!(password.label_key(), "op-compress-password-label");
+    }
+
+    /// COMBOBOX だけは作成時の高さが「開いたときの高さ」として解釈される（EDIT は行の高さ
+    /// そのまま）。ここを揃えてしまうと、コンボのドロップダウンが 1 行ぶんしか開かない。
+    #[test]
+    fn only_the_combo_asks_for_the_dropped_down_height() {
+        assert_eq!(
+            ExtraShape::Combo { editable: false }.create_h(),
+            EXTRA_COMBO_DROPPED_H
+        );
+        assert_eq!(
+            ExtraShape::Combo { editable: true }.create_h(),
+            EXTRA_COMBO_DROPPED_H
+        );
+        assert_eq!(ExtraShape::PasswordEdit.create_h(), EXTRA_CONTROL_H);
     }
 }

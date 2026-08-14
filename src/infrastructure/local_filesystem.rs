@@ -1,4 +1,4 @@
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, ListingSink, ProgressInfo, ShellActionFileSystem,
@@ -359,7 +359,7 @@ impl CompressibleFileSystem for LocalFileSystem {
         &self,
         srcs: &[PathBuf],
         dest: &Path,
-        format: ArchiveFormat,
+        options: &CompressOptions,
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -367,7 +367,7 @@ impl CompressibleFileSystem for LocalFileSystem {
         archive::compress_items(
             srcs,
             dest,
-            format,
+            options,
             owner,
             progress_callback,
             cancellation_token,

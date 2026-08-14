@@ -17,6 +17,7 @@ toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
 toast-compress-unsupported = Compression is not supported in this location
 toast-compress-dest-is-source = Cannot use the name of an item being compressed
+toast-compress-password-unsupported = {$format} does not support passwords; clear the password or choose a format that does
 toast-extract-unsupported = Extraction is not supported in this location
 toast-split-unsupported = Splitting is not supported in this location
 toast-split-needs-single-file = Select a single file to split
@@ -484,6 +485,7 @@ toolbar-unpack = Extract
 op-run-title = Run
 op-compress-title = Compress
 op-compress-format-label = Format
+op-compress-password-label = Password
 op-extract-title = Extract
 
 # Password prompt for encrypted archives (#1397)
@@ -552,6 +554,7 @@ error-archive-format-unsupported = Extraction does not support this archive form
 error-archive-password-required = This archive is password protected: {$name}
 error-archive-password-incorrect = Incorrect password: {$name}
 error-archive-integrity-failed = The archive contents could not be restored; it may be damaged: {$name}
+error-archive-password-unsupported-format = This format does not support passwords: {$format}
 error-split-too-many-parts = The part size {$size} would create too many files. Specify a larger size (for example 10MB).
 error-split-parts-missing = A part of the sequence is missing: {$name}
 error-split-parts-ambiguous = More than one part shares this name, so it is unclear which to read: {$name}

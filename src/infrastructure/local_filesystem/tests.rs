@@ -1,6 +1,7 @@
 //! LocalFileSystem のテストモジュール
 
 use super::*;
+use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::file_system::{FileSystem, FileType, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use crate::infrastructure::com_scope::ComScope;
@@ -776,7 +777,7 @@ fn test_compress_items() {
     fs.compress_items(
         &[src1.clone(), src2.clone()],
         &zip_path,
-        ArchiveFormat::Zip,
+        &CompressOptions::plain(ArchiveFormat::Zip),
         None,
         None,
         None,

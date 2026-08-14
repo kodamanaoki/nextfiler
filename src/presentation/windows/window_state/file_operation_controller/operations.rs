@@ -2,7 +2,7 @@ use super::FileOperationController;
 use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::application::job_manager::DuplicateNameResolveRequest;
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::{is_same_filesystem, is_same_shell_backend};
 use crate::domain::fs_boundary_path::join_child;
@@ -2976,7 +2976,7 @@ impl FileOperationController {
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
 
-        if let Some((archive_name, chosen_format)) = ctx
+        if let Some((archive_name, chosen_format, password)) = ctx
             .dialog_service
             .show_compress_dialog(
                 window,
@@ -2992,7 +2992,7 @@ impl FileOperationController {
                 log::error!("show_compress_dialog failed: {}", e);
                 None
             })
-            .filter(|(name, _)| !name.is_empty())
+            .filter(|(name, _, _)| !name.is_empty())
         {
             // 手入力の拡張子はコンボの選択より優先する（`resolve_for_name` の規約）。
             let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
@@ -3018,7 +3018,27 @@ impl FileOperationController {
                 return;
             }
 
+            // **鍵と形式が噛み合わないなら投入しない**（#1650）。パスワード欄は形式コンボに
+            // 追随して無効化されるが、名前欄へ直接打った拡張子は形式の選択より優先されるので、
+            // 鍵を入れたまま `backup.tar` と打つ経路が残る。ここで黙って平文の書庫を書くのは、
+            // 利用者が暗号化したつもりでいる以上、実害のある失敗になる。
+            let options = match CompressOptions::new(format, Some(password)) {
+                Ok(options) => options,
+                Err(_) => {
+                    use crate::presentation::components::toast_notification::ToastOptions;
+                    if let Some(toast) = &mut state.ui.toast_manager {
+                        toast.show(ToastOptions::warning(crate::fl!(
+                            "toast-compress-password-unsupported",
+                            format = format.label()
+                        )));
+                    }
+                    LayoutController::restore_focus(state);
+                    return;
+                }
+            };
+
             // 次回の初期選択として記憶する。config の読み書きは UI スレッドから行う規約。
+            // **記憶するのは形式だけ**——鍵を設定ファイルへ書かないのは #1397 からの規約。
             if format != initial_format
                 && let Some(repo) = state.services.config_repository.as_ref()
             {
@@ -3035,7 +3055,7 @@ impl FileOperationController {
                     ctx.active_fs.clone(),
                     archive_path,
                     ctx.active_fs,
-                    format,
+                    options,
                 )
             });
         }

@@ -144,8 +144,9 @@ unsafe impl Send for MockProgressDialog {}
 unsafe impl Sync for MockProgressDialog {}
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
-/// 圧縮ダイアログ（#866）の戻り値 ＝ (入力されたアーカイブ名, コンボで選ばれた形式)。
-type CompressDialogResult = (String, ArchiveFormat);
+/// 圧縮ダイアログ（#866 / #1650）の戻り値
+/// ＝ (入力されたアーカイブ名, コンボで選ばれた形式, パスワード欄の文字列)。
+type CompressDialogResult = (String, ArchiveFormat, String);
 /// 分割ダイアログ（#868）の戻り値 ＝ (入力された基底名, サイズ欄の文字列)。
 type SplitDialogResult = (String, String);
 /// 分割ダイアログへ渡された引数 ＝ (初期名, 初期サイズ, プリセット候補)。
@@ -384,7 +385,7 @@ impl DialogService for MockDialogService {
         _registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, ArchiveFormat)>> {
+    ) -> anyhow::Result<Option<(String, ArchiveFormat, String)>> {
         self.compress_calls
             .lock()
             .unwrap()
