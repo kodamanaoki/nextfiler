@@ -242,6 +242,49 @@ pub fn find_by_alias(config: &AppConfig, alias: &str) -> Option<UserEntry> {
         .flatten()
 }
 
+/// アドレス欄で確定した文字列が指すユーザー定義コマンド（#1538）。指していなければ `None`
+/// ——呼び出し側は**従来どおりパスとして**解決する。
+///
+/// Total Commander の Alias 相当で、`np` と打って Enter すればエディターが起動する。エイリアス
+/// を打鍵しただけで任意の外部プロセスが起動する経路なので、判定はここ 1 か所に置く。
+///
+/// # 誤爆を抑える 3 つの条件
+///
+/// 1. **語形が規約（[`is_well_formed_word`]）に一致すること。** `\` `/` `:` `.` `%` `~`・空白・
+///    大文字を含む入力は構造的に対象外になる。「パスとして解決できなかったから起動する」
+///    のではなく「**パスの形をしていないから起動する**」——解決の失敗を材料にすると、打ち
+///    間違えたパスがそのまま外部プロセス起動へ落ちる。**渡された文字列をここで整えない**
+///    （前後の空白すら落とさない）のもこの条件の一部で、門の手前で入力を作り変えると
+///    「対象外」の集合が呼び出し側の正規化と食い違う（PR #1647 レビュー P2）
+/// 2. **完全一致だけ。** 引き当ては [`find_by_alias`]＝パレット・`[keybindings]` と同じ規則で、
+///    パレットの前方一致・部分一致スコアリング（[`best_score`]）は通さない
+/// 3. **登録されているエイリアスだけ。** エイリアスを書くこと自体がこの機能への同意になる
+///    （`alias` は任意欄, #1344）。書いていなければ何も起きない
+///
+/// # ファイルシステムを触らない
+///
+/// 「同名のフォルダーが実在すればそちらを優先」は判定に**入れない**。実在確認（`Path::exists`
+/// 等）は到達不能なネットワークドライブで UI スレッドを数十秒止める（#881 / #1192 で実測）。
+/// パス優先は形で決める。アドレス欄の Enter は正規化を先に通すため、1 文字の入力は
+/// ドライブレター補完（`n` → `N:\`）が勝ち、ここへ来る時点で語形から外れている。
+///
+/// # 設定の読み込みを遅らせる
+///
+/// `load_config` を**クロージャで**受けるのは、語形の門を設定の読み込みより手前に置くため。
+/// `ConfigRepository::load` はキャッシュを持たず `config.toml` の読み込みと TOML 解析が走る
+/// ので、パスを打つたびにそれを走らせない。
+///
+/// [`best_score`]: crate::presentation::command_registry::best_score
+pub fn address_input_command(
+    input: &str,
+    load_config: impl FnOnce() -> AppConfig,
+) -> Option<UserEntry> {
+    if !is_well_formed_word(input) {
+        return None;
+    }
+    find_by_alias(&load_config(), input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +328,111 @@ mod tests {
                 // エイリアスの無い登録も index は消費する（ランチャーの並びと一致させる）。
                 (2, "term"),
             ]
+        );
+    }
+
+    /// アドレス欄に打った語は、登録済みのエイリアスと完全一致したときだけコマンドを指す（#1538）。
+    #[test]
+    fn address_input_runs_only_on_a_registered_alias() {
+        let config = || config_with(vec![entry("エディター", Some("np"))]);
+
+        assert_eq!(
+            address_input_command("np", config).map(|e| e.alias),
+            Some("np".to_string())
+        );
+        // 前後の空白は落とさない。ここで整えると、呼び出し側の正規化が「パスの形」と見た
+        // 入力を後から語へ戻すことになる（PR #1647 レビュー P2）。
+        assert!(address_input_command("  np  ", config).is_none());
+        assert!(address_input_command("np ", config).is_none());
+        // 区切りの詰め方は `find_by_alias` と同じ（パレット・キー割当と同じ語空間）。
+        let hyphened = || config_with(vec![entry("差分", Some("win-merge"))]);
+        assert!(address_input_command("winmerge", hyphened).is_some());
+        // 登録の無い語はコマンドを指さない＝従来どおりパスとして解決される。
+        assert!(address_input_command("zzz", config).is_none());
+    }
+
+    /// パスの形をした入力は、エイリアスと一致しうる綴りを含んでいても起動対象にならない（#1538）。
+    ///
+    /// **「パスとして解決できなかったから起動する」ではなく「パスの形をしていないから起動する」。**
+    /// 解決の失敗を材料にすると、打ち間違えたパスがそのまま外部プロセス起動へ落ちる。
+    #[test]
+    fn path_shaped_input_never_runs_a_command() {
+        let config = || {
+            config_with(vec![
+                entry("エディター", Some("np")),
+                entry("端末", Some("term")),
+            ])
+        };
+
+        for input in [
+            "C:\\np",
+            "np\\",
+            "np/",
+            "\\\\server\\np",
+            "sftp://host/np",
+            "search://C:/?q=np",
+            ".np",
+            "np.txt",
+            "%TEMP%",
+            "~np",
+            "np term",
+            " np ",
+            " np",
+            "NP",
+            "np_",
+            "",
+            "   ",
+        ] {
+            assert!(
+                address_input_command(input, config).is_none(),
+                "'{input}' が起動対象になっている"
+            );
+        }
+    }
+
+    /// 語形の門は設定の読み込みより手前にある（#1538）。
+    ///
+    /// `ConfigRepository::load` はキャッシュを持たず `config.toml` の読み込みと TOML 解析が走る。
+    /// パスを打つたびにそれを走らせないことを、呼ばれた回数で固定する。
+    #[test]
+    fn a_path_shaped_input_does_not_read_the_config() {
+        let loads = std::cell::Cell::new(0);
+        let load = |input: &str| {
+            address_input_command(input, || {
+                loads.set(loads.get() + 1);
+                config_with(vec![entry("エディター", Some("np"))])
+            })
+        };
+
+        assert!(load("C:\\Users\\kodam").is_none());
+        assert!(load("gdrive://root:Google%20Drive").is_none());
+        assert_eq!(loads.get(), 0, "パス入力で設定を読んでいる");
+
+        assert!(load("np").is_some());
+        assert_eq!(loads.get(), 1);
+    }
+
+    /// パレットに出ないエイリアスは打鍵からも動かない（#1538）。
+    ///
+    /// 引き当てを [`find_by_alias`] に委ねている以上、内蔵と衝突した語・語形不正・帯の上限外は
+    /// ここでも採用されない。別の引き当てを書くと「パレットには無いのにアドレス欄からだけ
+    /// 起動する」語ができる。
+    #[test]
+    fn aliases_the_palette_dropped_do_not_run_from_the_address_bar() {
+        // 内蔵の `copy` と衝突するので採用されない（内蔵が勝つ）。
+        let shadowing = || config_with(vec![entry("横取り", Some("copy"))]);
+        assert!(address_input_command("copy", shadowing).is_none());
+
+        // 重複は先に書いたほうが勝ち、負けた側の表示名では引けない。
+        let duplicated = || {
+            config_with(vec![
+                entry("こちら", Some("tool")),
+                entry("あちら", Some("t-o-o-l")),
+            ])
+        };
+        assert_eq!(
+            address_input_command("tool", duplicated).map(|e| e.display),
+            Some("こちら".to_string())
         );
     }
 
