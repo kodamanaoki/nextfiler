@@ -240,11 +240,12 @@ fn draw_overlays(
     if overlays.is_empty() {
         return;
     }
-    // バッジ径は 96dpi 基準 9px を DPI スケール。アイコン枠が小さくても最低 4px は確保する。
-    let diameter = (9 * dpi as i32 / 96).max(4);
-    // 重ねる間隔。径の 1/3 なら、3 個並べても径 + 2 段 ≒ 15px で 16px の枠に収まる。
-    let step = (diameter / 3).max(2);
-
+    let icon = RECT {
+        left: ix,
+        top: iy,
+        right: ix + iw,
+        bottom: iy + ih,
+    };
     for corner in [
         OverlayCorner::TopLeft,
         OverlayCorner::TopRight,
@@ -255,28 +256,78 @@ fn draw_overlays(
         if in_corner.is_empty() {
             continue;
         }
-        // 隅にバッジ中心を置き、アイコン端へわずかに食い込ませる（Explorer のオーバーレイ流儀）。
-        let (cx, cy) = match corner {
-            OverlayCorner::TopLeft => (ix, iy),
-            OverlayCorner::TopRight => (ix + iw, iy),
-            OverlayCorner::BottomLeft => (ix, iy + ih),
-            OverlayCorner::BottomRight => (ix + iw, iy + ih),
-        };
         // 枠幅に収まる個数だけ。1 個目は隅そのものなので必ず描く。
-        let fits = (iw / step + 1).max(1) as usize;
+        let fits = (iw / overlay_step(dpi) + 1).max(1) as usize;
         let drawn = in_corner.len().min(fits);
-        // ずらす向きは隅の側による（右隅なら内側＝左へ）。
-        let dx = match corner {
-            OverlayCorner::TopLeft | OverlayCorner::BottomLeft => step,
-            OverlayCorner::TopRight | OverlayCorner::BottomRight => -step,
-        };
         // 後ろから描く＝先頭のバッジが最前面に来る。積む側は重要な順に積めばよい。
         for i in (0..drawn).rev() {
-            let left = cx + dx * i as i32 - diameter / 2;
-            let top = cy - diameter / 2;
-            draw_overlay_badge(hdc, in_corner[i], left, top, diameter);
+            let rect = overlay_badge_rect(corner, icon, i as i32, dpi);
+            draw_overlay_badge(
+                hdc,
+                in_corner[i],
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+            );
         }
     }
+}
+
+/// 隅バッジ（#887）の直径。96dpi 基準 9px を DPI スケールし、アイコン枠が小さくても最低 4px。
+fn overlay_diameter(dpi: u32) -> i32 {
+    (9 * dpi as i32 / 96).max(4)
+}
+
+/// 同じ隅にバッジを重ねるときの間隔（#1317）。径の 1/3 なら、3 個並べても径 + 2 段 ≒ 15px で
+/// 16px の枠に収まる。
+fn overlay_step(dpi: u32) -> i32 {
+    (overlay_diameter(dpi) / 3).max(2)
+}
+
+/// 隅 `corner` に積んだ `i` 個目のバッジ（#887）の矩形。アイコン枠は `icon`。
+///
+/// バッジの中心はアイコン枠の**角そのもの**に置く（Explorer のオーバーレイ流儀）ので、矩形は
+/// 枠の外へ半径ぶん出る。重ね（#1317）のずらしは内側向きなので、外へのはみ出しは増えない。
+///
+/// **部分再描画（#1660）が「この項目を飛ばしてよいか」を測る余裕 [`overlay_bleed`] は、ここと
+/// 同じ径から導く。** 片方だけ動かすと、隣の項目だけを無効化したコマでバッジが描き落とされる。
+fn overlay_badge_rect(
+    corner: crate::application::item_model::OverlayCorner,
+    icon: RECT,
+    i: i32,
+    dpi: u32,
+) -> RECT {
+    use crate::application::item_model::OverlayCorner;
+    let diameter = overlay_diameter(dpi);
+    let (cx, cy) = match corner {
+        OverlayCorner::TopLeft => (icon.left, icon.top),
+        OverlayCorner::TopRight => (icon.right, icon.top),
+        OverlayCorner::BottomLeft => (icon.left, icon.bottom),
+        OverlayCorner::BottomRight => (icon.right, icon.bottom),
+    };
+    // ずらす向きは隅の側による（右隅なら内側＝左へ）。
+    let dx = match corner {
+        OverlayCorner::TopLeft | OverlayCorner::BottomLeft => overlay_step(dpi),
+        OverlayCorner::TopRight | OverlayCorner::BottomRight => -overlay_step(dpi),
+    };
+    let left = cx + dx * i - diameter / 2;
+    let top = cy - diameter / 2;
+    RECT {
+        left,
+        top,
+        right: left + diameter,
+        bottom: top + diameter,
+    }
+}
+
+/// 項目（行・セル）の矩形から**外へはみ出して描かれる**幅（#1660）。
+///
+/// はみ出すのは隅バッジ（#887）だけ——アイコン枠の角が中心なので半径ぶん外に出る。行高 20 に
+/// 対しアイコンは 16（上下の余白 2）なので、96 DPI でも実際に行の外へ出る。部分再描画で
+/// 「更新矩形に掛からない項目」を飛ばすとき、この余裕を足した矩形で判定する。1px は
+/// バッジの縁取りぶん。
+fn overlay_bleed(dpi: u32) -> i32 {
+    overlay_diameter(dpi) / 2 + 1
 }
 
 /// バッジ 1 個を `(left, top)` から `diameter` 角の枠へ描く。
@@ -353,6 +404,48 @@ fn draw_frame(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: COLORR
     }
 }
 
+/// このコマで描く範囲（#1660）。`ps.rcPaint` をクライアント矩形と交差させたもので、空なら `None`。
+///
+/// [`paint`] の**5 か所**——背景の `FillRect` / `mem_dc` のクリップ / 行のクリップを解いた後の
+/// 掛け直し / 減光 / 最後の `BitBlt`——と、行・セルを飛ばす門番（[`item_touches`]）は、すべて
+/// この 1 つの値を見る。**揃っていないと壊れる**: `mem_dc` は毎回作り直す未初期化のビットマップ
+/// なので、描く範囲だけ絞って全面を `BitBlt` するとゴミが出る。逆に `BitBlt` だけ絞っても
+/// 速くならない。
+fn dirty_rect(rc_paint: RECT, client: RECT) -> Option<RECT> {
+    let rect = RECT {
+        left: rc_paint.left.max(client.left),
+        top: rc_paint.top.max(client.top),
+        right: rc_paint.right.min(client.right),
+        bottom: rc_paint.bottom.min(client.bottom),
+    };
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
+/// 項目の矩形 `item` が更新矩形 `dirty` に掛かるか（#1660）。`bleed` は項目の矩形から外へ
+/// はみ出して描かれるぶんの余裕（[`overlay_bleed`]）。
+///
+/// 半開区間で見る——辺で接するだけ（`item` の右端 == `dirty` の左端）は「掛かっていない」。
+fn touches(item: Rect, dirty: RECT, bleed: i32) -> bool {
+    item.x - bleed < dirty.right
+        && item.x + item.width + bleed > dirty.left
+        && item.y - bleed < dirty.bottom
+        && item.y + item.height + bleed > dirty.top
+}
+
+/// 表示順 `index` の項目を今回のコマで描くか（#1660）。
+///
+/// **門番はここ 1 か所だけ。** 描画はバックプレート（GDI+ のパス 1）と中身（GDI のパス 2）で
+/// 同じ範囲を 2 周するので、判定を 2 か所に書くと片方だけ外れたときに「面は出ているのに文字が
+/// 消える」形で壊れ、しかもどちらの検査も緑のまま通る。
+fn item_touches(state: &ViewState, index: usize, dirty: RECT) -> bool {
+    let rect = if state.mode == ViewMode::Grid {
+        state.layouter.cell_rect(index)
+    } else {
+        state.layouter.row_rect(index)
+    };
+    rect.is_some_and(|r| touches(r, dirty, overlay_bleed(state.dpi)))
+}
+
 /// `WM_PAINT` 本体。ダブルバッファでヘッダーと可視行を描く。
 pub(super) fn paint(hwnd: HWND, state: &ViewState) {
     unsafe {
@@ -363,14 +456,34 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
 
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
+        // 更新矩形が空なら描くものが無い（`EndPaint` だけは必ず呼ぶ）。
+        if let Some(dirty) = dirty_rect(ps.rcPaint, client) {
+            paint_dirty(hwnd, state, hdc, dirty, width, height);
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
 
+/// 更新矩形 `dirty` のぶんだけバックバッファへ描き、同じ範囲だけ転送する（#1660）。
+fn paint_dirty(
+    hwnd: HWND,
+    state: &ViewState,
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    dirty: RECT,
+    width: i32,
+    height: i32,
+) {
+    unsafe {
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width.max(1), height.max(1));
         let old_bmp = SelectObject(mem_dc, bmp.into());
+        // バックバッファ全体のうち、これから触るのは更新矩形だけ。外は未初期化のまま残るので、
+        // 転送も同じ矩形に限る（下の `BitBlt`）。
+        IntersectClipRect(mem_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
 
-        // 背景全面塗り。
+        // 背景（更新矩形のぶんだけ）。
         let bg_brush = CreateSolidBrush(state.palette.bg);
-        FillRect(mem_dc, &client, bg_brush);
+        FillRect(mem_dc, &dirty, bg_brush);
         let _ = DeleteObject(bg_brush.into());
 
         let old_font = SelectObject(mem_dc, state.font.into());
@@ -381,16 +494,16 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
             draw_header(mem_dc, state, width);
         }
 
-        // 行はヘッダーより下にだけ描く（クリップ）。
+        // 行はヘッダーより下にだけ描く（クリップ）。更新矩形のクリップへ重ねて絞る。
         // フォーカスの有無で選択色を変える（非アクティブペインは淡色＝ネイティブ LV と同じ）。
         let has_focus = GetFocus() == hwnd;
         let header_h = state.metrics.header_height;
         IntersectClipRect(mem_dc, 0, header_h, width, height);
         // グリッド（#535）は多列セル描画へ分岐。それ以外は行ベース描画。
         if state.mode == ViewMode::Grid {
-            draw_grid(mem_dc, state, has_focus);
+            draw_grid(mem_dc, state, has_focus, dirty);
         } else {
-            draw_rows(mem_dc, state, has_focus);
+            draw_rows(mem_dc, state, has_focus, dirty);
         }
         // 行が 1 件も無いときは「なぜ空なのか」を中央へ描く（#897）。行と同じクリップ内で
         // 描き、ヘッダーへはみ出さないようにする。行があれば内部で早期 return する。
@@ -405,7 +518,10 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         // ラバーバンド（#838）の選択矩形は行の上に重ねる。ヘッダーへはみ出さないよう、行と同じ
         // クリップの内側で描く。
         draw_rubber_band(mem_dc, state);
+        // 行のクリップを解く。`SelectClipRgn(None)` は**更新矩形のクリップまで外す**ので、
+        // 掛け直してから続きを描く（#1660）。
         SelectClipRgn(mem_dc, None);
+        IntersectClipRect(mem_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
         draw_drop_highlight(mem_dc, state, width, height);
@@ -418,28 +534,34 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         // ペインかは伝わらない。減光しないビュー（アクティブ側・ハイコントラスト）では
         // `alpha == 0` で `fill_translucent` が即座に返る。
         //
-        // 範囲を**更新矩形（`ps.rcPaint`）で絞る**。ベールは一様な合成なので結果は変わらず、
-        // hover のフェード（#682）のような 1 行だけの部分再描画で毎コマ全面ぶんの DIB を
-        // 確保しに行かなくなる。
+        // 範囲は**更新矩形**（ベールは一様な合成なので結果は変わらず、部分再描画のコマで
+        // 全面ぶんの DIB を確保しに行かなくなる）。ヘッダーは対象外なのでそこだけ切り落とす。
         fill_translucent(
             mem_dc,
             RECT {
-                left: ps.rcPaint.left.max(0),
-                top: ps.rcPaint.top.max(header_h),
-                right: ps.rcPaint.right.min(width),
-                bottom: ps.rcPaint.bottom.min(height),
+                top: dirty.top.max(header_h),
+                ..dirty
             },
             state.palette.bg,
             state.inactive_dim,
         );
 
-        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+        let _ = BitBlt(
+            hdc,
+            dirty.left,
+            dirty.top,
+            dirty.right - dirty.left,
+            dirty.bottom - dirty.top,
+            Some(mem_dc),
+            dirty.left,
+            dirty.top,
+            SRCCOPY,
+        );
 
         SelectObject(mem_dc, old_font);
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(hwnd, &ps);
     }
 }
 
@@ -588,6 +710,7 @@ fn draw_row_backplates(
     has_focus: bool,
     first: usize,
     last: usize,
+    dirty: RECT,
 ) {
     // 選択・hover の配色: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
     // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
@@ -644,6 +767,9 @@ fn draw_row_backplates(
         let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
 
         for index in first..last {
+            if !item_touches(state, index, dirty) {
+                continue;
+            }
             let Some(row_rect) = state.layouter.row_rect(index) else {
                 continue;
             };
@@ -730,7 +856,12 @@ fn draw_row_backplates(
 /// 見た目は Explorer に倣い、行の面は塗らずに「シェブロン＋ラベル＋件数」と、行の下辺へ
 /// 引く 1px の区切り線だけで見出しを示す。件数は畳んでいるときも実件数を出す
 /// （畳んだ結果 0 件に見えると、そのグループが空だと誤解される）。
-fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
+fn draw_group_headers(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    has_focus: bool,
+    dirty: RECT,
+) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
@@ -752,6 +883,20 @@ fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState
             let (Some(rect), Some(span)) = (state.layouter.header_rect(g), spans.get(g)) else {
                 continue;
             };
+            // 見出しは列の合計幅ではなく**クライアント幅いっぱい**に描く（区切り線・フォーカス
+            // 枠）ので、更新矩形に掛かるかもその幅で測る（#1660）。項目と違い枠の外へはみ出す
+            // ものは無いので余裕は 0。
+            if !touches(
+                Rect {
+                    x: 0,
+                    width: state.client_width,
+                    ..rect
+                },
+                dirty,
+                0,
+            ) {
+                continue;
+            }
             let glyph = RECT {
                 left: rect.x,
                 top: rect.y,
@@ -804,17 +949,22 @@ fn draw_group_headers(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState
     }
 }
 
-fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
+fn draw_rows(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    has_focus: bool,
+    dirty: RECT,
+) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
     let (first, last) = state.layouter.visible_range();
 
-    // パス 1: GDI+ で背景・枠を全行分描き切る（GDI と混ぜられないため）。
-    draw_row_backplates(hdc, state, has_focus, first, last);
+    // パス 1: GDI+ で背景・枠を（更新矩形に掛かる行だけ）描き切る（GDI と混ぜられないため）。
+    draw_row_backplates(hdc, state, has_focus, first, last, dirty);
 
     // グループ見出し（#880）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
-    draw_group_headers(hdc, state, has_focus);
+    draw_group_headers(hdc, state, has_focus, dirty);
 
     // パス 2: 以降は GDI のみ。チェックボックス／展開トグル・アイコン・文字を描く。
     unsafe {
@@ -827,6 +977,10 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         let (icon_w, icon_h) = (icon_size, icon_size);
 
         for index in first..last {
+            // 更新矩形に掛からない行は `data()` を引く前に飛ばす（#1660）。
+            if !item_touches(state, index, dirty) {
+                continue;
+            }
             let Some(row_rect) = state.layouter.row_rect(index) else {
                 continue;
             };
@@ -978,21 +1132,31 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
 // ============================================================
 
 /// グリッドモードの描画本体。可視セルの選択背景・サムネイル/大アイコン・ファイル名ラベルを描く。
-fn draw_grid(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
+fn draw_grid(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    has_focus: bool,
+    dirty: RECT,
+) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
     let (first, last) = state.layouter.visible_range();
 
     // パス 1: GDI+ で選択/hover/フォーカスのバックプレートを描き切る（GDI と混ぜられない）。
-    draw_grid_backplates(hdc, state, has_focus, first, last);
+    draw_grid_backplates(hdc, state, has_focus, first, last, dirty);
 
     // グループ見出し（#1291）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
     // 詳細表示と同じ関数を通す＝見出しの見た目は表示モードによらず同じになる。
-    draw_group_headers(hdc, state, has_focus);
+    draw_group_headers(hdc, state, has_focus, dirty);
 
     // パス 2: 以降は GDI。サムネイル/大アイコンとラベル。
     for index in first..last {
+        // 更新矩形に掛からないセルは `data()` を引く前に飛ばす（#1660）。ラベルの実描画が
+        // 1 セル 68〜204µs（#1651 実測）なので、ここを通す/通さないが 1 コマの大半を決める。
+        if !item_touches(state, index, dirty) {
+            continue;
+        }
         let Some(cell) = state.layouter.cell_rect(index) else {
             continue;
         };
@@ -1011,6 +1175,7 @@ fn draw_grid_backplates(
     has_focus: bool,
     first: usize,
     last: usize,
+    dirty: RECT,
 ) {
     let sel_bg = if has_focus {
         state.palette.sel_bg
@@ -1045,6 +1210,9 @@ fn draw_grid_backplates(
         let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
 
         for index in first..last {
+            if !item_touches(state, index, dirty) {
+                continue;
+            }
             let Some(cell) = state.layouter.cell_rect(index) else {
                 continue;
             };
@@ -1755,7 +1923,8 @@ fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        BackplateColors, Rect, dim_toward, fit_name_for_width, grid_label_format, grid_overlay_rect,
+        BackplateColors, Rect, dim_toward, dirty_rect, fit_name_for_width, grid_label_format,
+        grid_overlay_rect, overlay_badge_rect, overlay_bleed, overlay_step, touches,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -1894,6 +2063,222 @@ mod tests {
             0,
         );
         assert!(r.width >= 1 && r.height >= 1);
+    }
+
+    // ---- 部分再描画の更新矩形（#1660）----
+
+    /// 更新矩形。100x100 の正方形で、辺で接するだけの項目と 1px 重なる項目を作り分けられる。
+    const DIRTY: RECT = RECT {
+        left: 100,
+        top: 100,
+        right: 200,
+        bottom: 200,
+    };
+
+    /// 左上が `(x, y)` の 50x50 の項目（セル相当）。
+    fn item(x: i32, y: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width: 50,
+            height: 50,
+        }
+    }
+
+    #[test]
+    fn the_dirty_rect_is_clamped_to_the_client() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        // `rcPaint` はクライアントの外側まで来ることがある（BeginPaint の更新領域は
+        // ウィンドウの移動・リサイズで一時的にはみ出す）。背景・クリップ・`BitBlt` が
+        // 同じ矩形を見る以上、ここで 1 度だけ切り詰める。
+        let wide = RECT {
+            left: -20,
+            top: -10,
+            right: 900,
+            bottom: 700,
+        };
+        assert_eq!(dirty_rect(wide, client), Some(client));
+        // 内側はそのまま。
+        let inner = RECT {
+            left: 10,
+            top: 20,
+            right: 30,
+            bottom: 40,
+        };
+        assert_eq!(dirty_rect(inner, client), Some(inner));
+    }
+
+    #[test]
+    fn an_empty_dirty_rect_is_none() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        // 面積 0（`BeginPaint` は更新領域が空でも呼ばれ得る）。
+        assert_eq!(
+            dirty_rect(
+                RECT {
+                    left: 5,
+                    top: 5,
+                    right: 5,
+                    bottom: 50
+                },
+                client
+            ),
+            None
+        );
+        // クライアントの外だけを指している（0 件時にサイズが 0 になったビュー等）。
+        assert_eq!(
+            dirty_rect(
+                RECT {
+                    left: 900,
+                    top: 0,
+                    right: 1000,
+                    bottom: 600
+                },
+                client
+            ),
+            None
+        );
+        assert_eq!(
+            dirty_rect(
+                inner_rect(),
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0
+                }
+            ),
+            None,
+            "クライアントが 0 幅なら描くものは無い"
+        );
+    }
+
+    fn inner_rect() -> RECT {
+        RECT {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 20,
+        }
+    }
+
+    #[test]
+    fn only_items_that_overlap_the_dirty_rect_are_drawn() {
+        // 完全に外（左上・右下）。
+        assert!(!touches(item(0, 0), DIRTY, 0));
+        assert!(!touches(item(300, 300), DIRTY, 0));
+        // 辺で接するだけ＝掛かっていない（更新矩形は半開区間）。ここを `>=` にすると、
+        // 1 セルの無効化で必ず隣の 1 列・1 行も描き直すことになる。
+        assert!(!touches(item(50, 100), DIRTY, 0), "右端が left と一致");
+        assert!(!touches(item(200, 100), DIRTY, 0), "左端が right と一致");
+        assert!(!touches(item(100, 50), DIRTY, 0), "下端が top と一致");
+        assert!(!touches(item(100, 200), DIRTY, 0), "上端が bottom と一致");
+        // 1px 重なれば掛かっている。
+        assert!(touches(item(51, 100), DIRTY, 0));
+        assert!(touches(item(199, 199), DIRTY, 0));
+        assert!(touches(item(100, 51), DIRTY, 0));
+        // 内側・跨ぎ。
+        assert!(touches(item(120, 120), DIRTY, 0));
+        assert!(touches(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 400
+            },
+            DIRTY,
+            0
+        ));
+    }
+
+    #[test]
+    fn an_item_that_bleeds_into_the_dirty_rect_is_still_drawn() {
+        // 隅バッジ（#887）は項目の矩形の外へ出る。余裕を足した側だけが掛かる位置に置いて、
+        // 余裕 0 では飛ばされ、余裕 5 では描かれることを対にする——ここを取り違えると、
+        // 隣の項目だけを無効化したコマでバッジが消える。
+        let just_outside = item(45, 100); // 右端 95、更新矩形の左端 100 の 5px 手前
+        assert!(!touches(just_outside, DIRTY, 0));
+        assert!(
+            !touches(just_outside, DIRTY, 5),
+            "余裕ちょうどでは接するだけ"
+        );
+        assert!(touches(just_outside, DIRTY, 6));
+        // 上下も同じ規則で効く。
+        let above = item(100, 45);
+        assert!(!touches(above, DIRTY, 0));
+        assert!(touches(above, DIRTY, 6));
+    }
+
+    #[test]
+    fn a_corner_badge_never_leaves_the_icon_box_by_more_than_the_bleed() {
+        use crate::application::item_model::OverlayCorner;
+        // 「掛からない項目を飛ばしてよい」根拠そのもの。バッジの径・重ねの間隔・枠に収める
+        // 個数（`draw_overlays` の `fits`）と、余裕 `overlay_bleed` が同じ幾何から出ている
+        // ことを固定する。径だけ変えて余裕を変え忘れると、ここが落ちる。
+        for dpi in [96_u32, 120, 144, 192, 240] {
+            // 詳細表示のアイコン枠（16 論理 px）とグリッドの 3 段（96 / 144 / 192）。
+            for icon_px in [16, 96, 144, 192] {
+                let size = icon_px * dpi as i32 / 96;
+                let icon = RECT {
+                    left: 40,
+                    top: 60,
+                    right: 40 + size,
+                    bottom: 60 + size,
+                };
+                let bleed = overlay_bleed(dpi);
+                // `draw_overlays` が実際に描く個数（枠幅に収まるぶん）。
+                let fits = (size / overlay_step(dpi) + 1).max(1);
+                for corner in [
+                    OverlayCorner::TopLeft,
+                    OverlayCorner::TopRight,
+                    OverlayCorner::BottomLeft,
+                    OverlayCorner::BottomRight,
+                ] {
+                    for i in 0..fits {
+                        let b = overlay_badge_rect(corner, icon, i, dpi);
+                        assert!(
+                            b.left >= icon.left - bleed
+                                && b.top >= icon.top - bleed
+                                && b.right <= icon.right + bleed
+                                && b.bottom <= icon.bottom + bleed,
+                            "バッジが余裕 {bleed} を超えてはみ出した \
+                             (dpi={dpi}, icon={icon_px}, {corner:?}, i={i}): {b:?} ⊄ {icon:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_badge_really_does_leave_the_row() {
+        use crate::application::item_model::OverlayCorner;
+        // 対照: 余裕がそもそも要るのか。詳細表示は行高 20・アイコン 16（上下の余白 2）で、
+        // 上隅のバッジは**行の外**へ出る。ここが成り立たなくなったら（バッジが枠の内側へ
+        // 収まる設計に変わったら）余裕は不要になり、上のテストは何も守らなくなる。
+        let dpi = 96;
+        let row_top = 100;
+        let icon = RECT {
+            left: 40,
+            top: row_top + 2,
+            right: 56,
+            bottom: row_top + 18,
+        };
+        let b = overlay_badge_rect(OverlayCorner::TopLeft, icon, 0, dpi);
+        assert!(b.top < row_top, "バッジが行の外へ出ていない: {b:?}");
+        assert!(
+            row_top - b.top <= overlay_bleed(dpi),
+            "余裕が足りない: {b:?}"
+        );
     }
 
     #[test]
