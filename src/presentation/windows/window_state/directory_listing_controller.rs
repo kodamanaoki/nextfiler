@@ -535,21 +535,12 @@ impl DirectoryListingController {
             // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
             // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
             // `handle_list_dir_complete` の入口で既に捨てられている。
-            let restore = tab.pending_selection.take().map(|p| p.restore);
+            let restore = tab
+                .pending_selection
+                .take()
+                .map(|p| p.restore)
+                .unwrap_or_default();
             if let Some(lv) = &tab.list_view {
-                // Determine selection strategy
-                let strategy = if let Some(target) = target_name {
-                    if target.is_empty() {
-                        SelectionStrategy::Index(0)
-                    } else {
-                        SelectionStrategy::Name(target.to_string())
-                    }
-                } else if let Some(idx) = tab.temp_focused_index {
-                    SelectionStrategy::TempIndex(idx)
-                } else {
-                    SelectionStrategy::Restore(restore.unwrap_or_default())
-                };
-
                 // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。items は
                 // 複製せずそのままモデルへ渡す（旧 current_items への二重保持・全件クローンを廃止）。
                 let is_empty = items.is_empty();
@@ -581,18 +572,34 @@ impl DirectoryListingController {
                     decorators,
                 ));
 
-                // マークとスクロール位置を戻す（#1407）。**フィルターの再適用より前**に置く:
-                // `set_filter` は「フィルターが無いものとした全選択」を安定 ID で控える（#642）ので、
-                // 未フィルターのモデルへ先に戻しておけば、絞り込みで隠れる行のマークも控えに乗り、
-                // 解除したときに戻ってくる。あとから戻すと見えている行のぶんしか復元できない。
-                if let SelectionStrategy::Restore(restore) = &strategy {
-                    if !restore.checked_names.is_empty() {
-                        lv.set_checks_by_name(&restore.checked_names);
-                    }
-                    if let Some(offset) = restore.scroll_offset {
-                        lv.set_scroll_offset(offset);
-                    }
+                // マークとスクロール位置を戻す（#1407）。**カーソルをどこへ戻すかとは独立**に効かせる:
+                // 呼び出し側が行き先を名指しする再列挙（監視バッファ溢れのリネーム追従 #546・
+                // ファイル操作の完了）も同じフォルダーを開き直しているので、カーソル方針が
+                // `Restore` かどうかでマークの生き死にが変わってはいけない。
+                //
+                // **フィルターの再適用より前**に置く: `set_filter` は「フィルターが無いものとした
+                // 全選択」を安定 ID で控える（#642）ので、未フィルターのモデルへ先に戻しておけば、
+                // 絞り込みで隠れる行のマークも控えに乗り、解除したときに戻ってくる。あとから戻すと
+                // 見えている行のぶんしか復元できない。
+                if !restore.checked_names.is_empty() {
+                    lv.set_checks_by_name(&restore.checked_names);
                 }
+                if let Some(offset) = restore.scroll_offset {
+                    lv.set_scroll_offset(offset);
+                }
+
+                // カーソルの行き先を決める（`restore` の実体パス・名前・位置はここで使い切る）。
+                let strategy = if let Some(target) = target_name {
+                    if target.is_empty() {
+                        SelectionStrategy::Index(0)
+                    } else {
+                        SelectionStrategy::Name(target.to_string())
+                    }
+                } else if let Some(idx) = tab.temp_focused_index {
+                    SelectionStrategy::TempIndex(idx)
+                } else {
+                    SelectionStrategy::Restore(restore)
+                };
 
                 // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
                 DirectoryListingController::apply_cloud_section_icons(tab);
@@ -2406,6 +2413,40 @@ mod tests {
             checked_names(&state),
             vec!["a.txt".to_string(), "c.txt".to_string()],
             "残っている項目のマークは保つ／消えた項目のマークは落とす"
+        );
+    }
+
+    /// 呼び出し側が行き先を名指しする再列挙でもマークは残る（#1407）。
+    ///
+    /// 監視バッファ溢れのリネーム追従（#546）とファイル操作の完了は `target_name` を載せて
+    /// `refresh_pane` を呼ぶので、カーソル方針は `Restore` ではなく `Name` になる。**マークの
+    /// 復元をカーソル方針にぶら下げるとこの経路だけ落ちる**——同じフォルダーを開き直している
+    /// ことに変わりはないので、両者は独立に効かなければならない。
+    #[test]
+    fn marks_survive_a_refresh_that_names_its_cursor_target() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            restore_with_marks(&["a.txt"], Some(1)),
+        );
+
+        // `b.txt` → `z.txt` のリネームを追った再列挙（行き先は名指し）。
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt"), mk_item("z.txt")],
+            Some("z.txt"),
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(selected(&state), Some(2), "カーソルは名指しされた行へ");
+        assert_eq!(
+            checked_names(&state),
+            vec!["a.txt".to_string()],
+            "マークはカーソル方針に関わらず残ること"
         );
     }
 
