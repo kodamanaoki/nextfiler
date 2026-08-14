@@ -712,8 +712,8 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 
-なお `grep -rl "crate::infrastructure" src/application/` は **21 ファイル**返す。うち 3 件は
-`job_manager_test/` 配下のテストコードで、残る 18 件のうち **7 件**（`preview.rs` /
+なお `grep -rl "crate::infrastructure" src/application/` は **22 ファイル**返す。うち 3 件は
+`job_manager_test/` 配下のテストコードで、残る 19 件のうち **7 件**（`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`）は
 既定バックエンド実装などを指す **doc コメントのリンクだけ**でコード上の依存ではない。
