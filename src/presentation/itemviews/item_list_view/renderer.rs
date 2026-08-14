@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::presentation::paint::fill_translucent;
+use windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT;
 
 /// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
 ///
@@ -1161,7 +1162,7 @@ fn draw_grid_cell(
     // 行オーバーレイ/バッジ（#887）をサムネイル/アイコン枠の隅へ描く。既定は空＝現行描画。
     draw_overlays(hdc, &roles.overlays, box_x, box_y, thumb, thumb, state.dpi);
 
-    // ファイル名ラベル（セル下部・中央寄せ・折り返し・末尾省略）。インライン編集中（#899）は
+    // ファイル名ラベル（セル下部・中央寄せ・単一行・末尾省略）。インライン編集中（#899）は
     // EDIT が名前を表示しているため描かない。
     let label_rect = grid_label_rect(state, cell);
     if inline_edit::is_editing_index(state, index) {
@@ -1196,7 +1197,7 @@ fn draw_grid_cell(
             hdc,
             fitted.as_deref().unwrap_or(&roles.name),
             &mut r,
-            DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+            grid_label_format(),
         );
     }
 }
@@ -1461,8 +1462,24 @@ pub(super) fn name_cell_geometry(
     }
 }
 
+/// グリッドのラベルを描く `DT_*`（#1624）。**単一行**で中央寄せし、はみ出しは末尾省略へ倒す。
+///
+/// 折り返し（`DT_WORDBREAK`）を使わないのは、ラベル枠がフォント 1 行ぶんだから——というより
+/// 逆で、折り返しても得が無いから 1 行に決めた: `DT_WORDBREAK` が折るのは**空白と日本語だけ**
+/// で、`_`/`-`/`.`/キャメルで区切られた長い名前は折れずに横へはみ出す（実測）。名前列（#1470）
+/// と同じ「1 行＋拡張子を残す中間省略（#1554）」へ揃えたほうが、どの名前でも同じ規則になる。
+///
+/// テスト（`tests::a_grid_label_is_drawn_on_a_single_line`）が**同じ関数**で計測するので、
+/// ここへ `DT_WORDBREAK` を戻すと枠に入らないことが検査で出る。
+fn grid_label_format() -> DRAW_TEXT_FORMAT {
+    DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+}
+
 /// グリッドセル（#535）のファイル名ラベル矩形。行と同じく、描画とインラインリネーム（#899）で
 /// 共有する。
+///
+/// 高さは実測したフォント 1 行ぶん（#1624）。セル高（[`IconSize::cell_height_px`]）も同じ値から
+/// 導いているので、**枠を広げる/狭めるときは片方だけ動かない**。
 pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
     let scale = |v: i32| v * state.dpi as i32 / 96;
     let thumb = scale(state.icon_size.thumb_px());
@@ -1472,7 +1489,7 @@ pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
         left: cell.x + pad,
         top,
         right: cell.x + cell.width - pad,
-        bottom: top + scale(GRID_LABEL_HEIGHT),
+        bottom: top + state.label_line_height.max(1),
     }
 }
 
@@ -1648,12 +1665,10 @@ fn draw_expander(
 ///   拡張子扱いして途中を削るのはただの改悪になる
 /// - 拡張子が無い・詰めても割に合わない（[`fit_with_extension`] の規則）
 ///
-/// 詳細一覧・ツリーの名前列（単一行）とグリッドのラベル（`DT_WORDBREAK` 付き）で共有する。
-/// **グリッドのラベルも「単一行の幅」で判定してよい**——単一行で枠幅に収まる文字列は、
-/// `DT_WORDBREAK` を付けて描いても折る必要が無いので 1 行のまま同じ幅に収まる（この等式は
-/// テスト `a_fitted_grid_label_stays_on_one_line` が実フォントで固定する）。行数で判定する案は、
-/// 折り返しを含む `DT_CALCRECT` が日本語 1 回で 0.8ms 級（フォントリンク）になり、
-/// 二分探索を掛けると 1 セルで数 ms に達するため採らない。
+/// 詳細一覧・ツリーの名前列とグリッドのラベルで共有する。**どちらも単一行**で描くので
+/// （グリッドは #1624 で `DT_WORDBREAK` をやめた）、判定も「単一行の幅」1 つで足りる。
+/// 行数で判定する案は、折り返しを含む `DT_CALCRECT` が日本語 1 回で 0.8ms 級（フォント
+/// リンク）になり、二分探索を掛けると 1 セルで数 ms に達するため採らない。
 ///
 /// [`fit_with_extension`]: crate::presentation::text_ellipsis::fit_with_extension
 fn fit_name_for_width(
@@ -1708,7 +1723,9 @@ fn draw_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{BackplateColors, Rect, dim_toward, fit_name_for_width, grid_overlay_rect};
+    use super::{
+        BackplateColors, Rect, dim_toward, fit_name_for_width, grid_label_format, grid_overlay_rect,
+    };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
     use windows::Win32::Foundation::{COLORREF, RECT};
@@ -1867,12 +1884,12 @@ mod tests {
         );
     }
 
-    // ---- グリッドのラベルの中間省略（#1554）----
+    // ---- グリッドのラベルの中間省略（#1554）と 1 行運用（#1624）----
     //
     // ここだけは擬似メジャーではなく**実フォント**で測る。規則そのもの（幅に収まるまで語幹を
     // 削る）は `presentation::text_ellipsis` の純粋テストが押さえているので、ここが確かめるのは
-    // 「単一行の幅で詰めた文字列は `DT_WORDBREAK` を付けて描いても 1 行のまま」という、
-    // グリッドへ名前列と同じ規則を流用してよい根拠そのもの。
+    // 「実際の描画フラグで描いたラベルが枠 1 行に収まる」——グリッドへ名前列と同じ規則を
+    // 流用してよい根拠そのもの。
 
     /// タイプランプの Body（一覧本文）を選んだメモリ DC で `f` を走らせる。
     fn with_body_font<R>(f: impl FnOnce(HDC) -> R) -> R {
@@ -1909,6 +1926,28 @@ mod tests {
         (rect.right - rect.left, rect.bottom - rect.top)
     }
 
+    /// 幅 `width` の枠へ**実際の描画フラグ**でラベルを描くのに要する高さ（#1624）。
+    ///
+    /// フラグは [`grid_label_format`] を通す——テストが自前で `DT_*` を並べると、実装から
+    /// `DT_SINGLELINE` が消えてもここは 1 行のままで緑になる。
+    fn label_extent(hdc: HDC, text: &str, width: i32) -> i32 {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: 0,
+        };
+        unsafe {
+            crate::presentation::text_draw::draw_text(
+                hdc,
+                text,
+                &mut rect,
+                grid_label_format() | DT_CALCRECT,
+            );
+        }
+        rect.bottom - rect.top
+    }
+
     /// グリッドのラベル幅（96 DPI）。`IconSize` の 3 段（枠 96 / 144 / 192）＋左右の余白から
     /// [`grid_label_rect`] が作る幅と一致する。
     const GRID_LABEL_WIDTHS: [i32; 3] = [112, 160, 208];
@@ -1933,17 +1972,37 @@ mod tests {
         ),
     ];
 
+    /// 実際に描くフラグでラベルを描いたとき、必要な高さが**枠 1 行ぶんで足りる**（#1624）。
+    ///
+    /// 旧実装はラベル枠を 96 DPI 基準の 34px（＝ #535 当時のフォントの 2 行ぶん）で固定し、
+    /// `DT_WORDBREAK` で折り返していた。Body 14px の行高 19px では 2 行 = 38px が枠に入らず、
+    /// 2 行目が下端で縦に切られる。ここでは
+    ///
+    /// - 対照として、折り返しを許すと 1 行に収まらない名前であることを先に確かめ（これが
+    ///   無いと「元から 1 行の名前」で緑になり、検査が何も守らない）、
+    /// - 実際の描画フラグ（[`grid_label_format`]）では行高ちょうどで収まり、
+    /// - 詰めた文字列は拡張子（#1554）を残したまま単一行の幅に収まる
+    ///
+    /// ことを対にする。**詰めないフォルダー名（#1554 は `is_dir` で早期 return する）まで
+    /// 対象に含める**——実機で切れていたのはまさにその経路。
     #[test]
-    fn a_fitted_grid_label_stays_on_one_line() {
+    fn a_grid_label_is_drawn_on_a_single_line() {
         with_body_font(|hdc| {
+            let lh = unsafe { crate::presentation::text_draw::line_height(hdc) };
+            assert!(lh > 0, "行高が測れていない");
+            // 空白入り・日本語のフォルダー名（詰めない側）。`_`/`-` 区切りは元から折れないので
+            // 対照にならない。
+            const WRAPPING_FOLDERS: [&str; 2] = [
+                "Annual Report 2026 Final Version For The Fiscal Committee",
+                "とても長い日本語のフォルダー名です2026年度の集計結果と補足資料",
+            ];
             for width in GRID_LABEL_WIDTHS {
-                let one_line = wrapped_extent(hdc, "M", width).1;
                 for (name, ext) in LONG_NAMES {
-                    // 対照: 詰める前は枠に収まっていない（横へはみ出すか 2 行以上になる）。
+                    // 対照: 詰める前は枠に収まっていない（横へはみ出すか、折り返せば 2 行以上）。
                     // これが無いと「元から収まっていた」名前で緑になり、検査が何も守らない。
                     let (raw_w, raw_h) = wrapped_extent(hdc, name, width);
                     assert!(
-                        raw_w > width || raw_h > one_line,
+                        raw_w > width || raw_h > lh,
                         "元の名前が幅 {width} に収まっている＝検査の対象になっていない: {name}"
                     );
                     let fitted = fit_name_for_width(hdc, name, width, false)
@@ -1952,20 +2011,28 @@ mod tests {
                         fitted.ends_with(ext),
                         "拡張子が残っていない（幅 {width}）: {fitted}"
                     );
-                    // 単一行で枠幅に収まる（詰める判定に使った尺度そのもの）。
+                    // 詰める判定に使った尺度（単一行の幅）そのもので枠に収まる。
                     let single =
                         unsafe { crate::presentation::text_draw::measure_width(hdc, &fitted) };
                     assert!(single <= width, "単一行で幅 {width} を超えた: {fitted}");
-                    // その文字列は `DT_WORDBREAK` を付けて描いても折り返されない＝2 行目へ落ちて
-                    // 拡張子が `DT_END_ELLIPSIS` に食われることがない。
-                    let (w, h) = wrapped_extent(hdc, &fitted, width);
                     assert_eq!(
-                        h, one_line,
-                        "折り返して 2 行以上になった（幅 {width}）: {fitted}"
+                        label_extent(hdc, &fitted, width),
+                        lh,
+                        "詰めたラベルが 1 行に収まらない（幅 {width}）: {fitted}"
                     );
+                }
+                for name in WRAPPING_FOLDERS {
+                    // 対照: 折り返しを許すと 2 行以上になる＝旧実装で切れていた名前。
                     assert!(
-                        w <= width,
-                        "折り返し後の幅が枠を超えた（幅 {width}）: {fitted}"
+                        wrapped_extent(hdc, name, width).1 > lh,
+                        "折り返しても 1 行のまま＝対照になっていない（幅 {width}）: {name}"
+                    );
+                    // フォルダーは詰めない（#1554）。それでも枠 1 行に収まる。
+                    assert_eq!(fit_name_for_width(hdc, name, width, true), None);
+                    assert_eq!(
+                        label_extent(hdc, name, width),
+                        lh,
+                        "フォルダー名が 1 行に収まらない（幅 {width}）: {name}"
                     );
                 }
             }
