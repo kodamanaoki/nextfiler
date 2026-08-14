@@ -6,6 +6,7 @@
 //! 解決の具体実装 [`DefaultRoleResolver`] も、application の [`RoleResolver`] trait を
 //! 実装する Win32 バックエンドとして同居させる。
 
+use crate::application::icon_tuning::IconTuning;
 use crate::application::item_model::IconRef;
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
@@ -108,7 +109,12 @@ pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
 
 /// 実在パスのアイコン参照を取得する。`SHGFI_OVERLAYINDEX` を併せて指定し、シェルが付ける
 /// オーバーレイ（ショートカットの矢印・同期状態バッジ等）の索引も取り出す（#898）。
-pub fn get_file_icon(path: &Path) -> IconRef {
+///
+/// **モジュール外へは出さない（#1374）。** 実パスをシェルへ渡す＝ネットワーク越しなら秒級に
+/// なりうる唯一の入口なので、外からは必ずチューニング判定を通る [`resolve_icon`] を呼ばせる。
+/// `pub` に戻すと、取得経路を 1 つ足すたびに「簡易モードが効かない経路」が静かに増える
+/// （入口ごとのガードは入口を足すと再発する, #1274）。
+fn get_file_icon(path: &Path) -> IconRef {
     unsafe {
         let path_str = path.to_string_lossy().to_string();
         let path_hstring = windows::core::HSTRING::from(&path_str);
@@ -147,19 +153,62 @@ pub fn get_file_icon(path: &Path) -> IconRef {
     }
 }
 
+/// アイコン 1 件を解決する。**アプリ内のアイコン取得はすべてここを通る**（#1374）。
+///
+/// `is_virtual` はパスの性質からくる「実パスをシェルへ渡せない／渡してはいけない」
+/// （クラウド URL・WSL 共有ルート・アーカイブ内。[`resolves_as_virtual`] が決める）で、
+/// `tuning` は利用者の設定からくる「渡さないほうが速い」。前者は真なら無条件、後者は
+/// [`IconTuning::simplifies`] が決める。どちらでも同じ簡易アイコン
+/// （[`get_file_icon_index_virtual`]）へ落ちる。
+///
+/// 通常取得に掛かった時間はここで [`IconTuning::note_elapsed`] へ渡す。**UI スレッドからの
+/// 呼び出しでも渡す**——その 1 件は既に待ってしまっているが、同じボリュームの**次の 1 件**を
+/// 止められる（背景ワーカーが学習するまで待たない）。
+///
+/// [`resolves_as_virtual`]: crate::presentation::windows::window_state::roles_controller::resolves_as_virtual
+pub fn resolve_icon(
+    path: &Path,
+    file_type: FileType,
+    name: &str,
+    is_virtual: bool,
+    tuning: &IconTuning,
+) -> IconRef {
+    if is_virtual || tuning.simplifies(path, file_type, name) {
+        return IconRef::plain(get_file_icon_index_virtual(&file_type, name));
+    }
+    let started = std::time::Instant::now();
+    let icon = get_file_icon(path);
+    tuning.note_elapsed(path, started.elapsed());
+    icon
+}
+
 /// 既定の [`RoleResolver`]。`SHGetFileInfoW` を用いてアイコン索引を解決する Win32
 /// バックエンド。`RoleResolveJob` から呼び出され、UI スレッドへの通知は別経路
 /// (`RoleResolvedNotifier`) を介して行う。将来 `RoleKind::Thumbnail` などを追加する際も
 /// Win32/シェル API への接続として本モジュールで実装する（#534 サムネイル基盤と整合）。
-pub struct DefaultRoleResolver;
+///
+/// アイコン取得のチューニング（#1374）は解決器が保持する。ビュー単位の設定（アイコンサイズ段
+/// #883）と違ってアプリ全体で 1 つなので、1 件ごとの [`RoleItem`] ではなくここに載せてよい。
+#[derive(Default)]
+pub struct DefaultRoleResolver {
+    tuning: IconTuning,
+}
+
+impl DefaultRoleResolver {
+    pub fn new(tuning: IconTuning) -> Self {
+        Self { tuning }
+    }
+}
 
 impl RoleResolver for DefaultRoleResolver {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
-        let icon = if item.is_virtual {
-            IconRef::plain(get_file_icon_index_virtual(&item.file_type, &item.name))
-        } else {
-            get_file_icon(&item.path)
-        };
+        let icon = resolve_icon(
+            &item.path,
+            item.file_type,
+            &item.name,
+            item.is_virtual,
+            &self.tuning,
+        );
         match kind {
             RoleKind::Icon => Ok(RoleValue::Icon(icon)),
             // 既定リゾルバはアイコン索引専用。サムネイル生成は Phase 2 の `ThumbnailResolver`

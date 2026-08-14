@@ -28,8 +28,17 @@ impl MainWindowInitializer {
         use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
         use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
-        use crate::infrastructure::system_icon::get_file_icon;
+        use crate::infrastructure::system_icon::resolve_icon;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
+
+        // アイコン取得のチューニング（#1374）。ここはツリー構築＝**UI スレッド**なので、
+        // 「ネットワークパスのみ簡易」を選んだ利用者のピン留め・ドライブでシェル API を
+        // 撃たない。`state` の可変借用より前に複製を取る（学習結果は共有される）。
+        let icon_tuning = state.ui.icons.clone();
+        // ディレクトリの実パスを 1 件解決する短縮形（このスコープの全呼び出しが通る）。
+        let dir_icon = |path: &std::path::Path| {
+            resolve_icon(path, FileType::Directory, "", false, &icon_tuning)
+        };
 
         // 再構築（設定変更等）に備え、旧モデルに紐づくノードの台帳を掃除する。
         // `set_model` でアリーナ index が振り直されるため、古いハンドルを残すと
@@ -71,7 +80,7 @@ impl MainWindowInitializer {
                     IconRef::plain(tv.custom_icon_from_svg(res_id))
                 }
                 Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
-                    get_file_icon(std::path::Path::new(parsing_name))
+                    dir_icon(std::path::Path::new(parsing_name))
                 }
                 None => IconRef::plain(
                     crate::infrastructure::system_icon::get_file_icon_index_virtual(
@@ -150,7 +159,7 @@ impl MainWindowInitializer {
                                 )
                             }
                             None if matches!(vpath, VirtualPath::Physical(_)) => {
-                                (get_file_icon(&vpath.to_path_buf()), false)
+                                (dir_icon(&vpath.to_path_buf()), false)
                             }
                             None => (
                                 IconRef::plain(
@@ -341,7 +350,7 @@ impl MainWindowInitializer {
                 .shell_fs
                 .get_display_name(&path)
                 .unwrap_or_else(|| fallback.clone());
-            let icon = get_file_icon(&path);
+            let icon = dir_icon(&path);
             specs.push(RootSpec {
                 item: FileItem::new(display_name, path, FileType::Directory, 0, None, 0),
                 vpath: VirtualPath::Shell(parsing_name.to_string()),
@@ -394,7 +403,7 @@ impl MainWindowInitializer {
                 .collect();
             let drive_icons: Vec<IconRef> = drives
                 .iter()
-                .map(|d| get_file_icon(std::path::Path::new(d)))
+                .map(|d| dir_icon(std::path::Path::new(d)))
                 .collect();
             let drive_vpaths: Vec<VirtualPath> = drives
                 .iter()

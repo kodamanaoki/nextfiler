@@ -50,6 +50,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
+| `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -699,6 +700,56 @@ animations = "off"
 `src/presentation/motion.rs`（`set_app_animations` / `animations_enabled`）・
 `src/presentation/components/popup_menu.rs`（`MenuPopupStyle::from_theme`）。
 詳細は [テーマ仕様 2.7](../ui/theme.md)。
+### 1.16 アイコン（icons）
+
+アイコン取得の速度と品質のトレードオフ（#1374）。セクションごと無い設定ファイルは既定
+（通常モード・拡張子指定なし・タイムアウト無効）＝**現行挙動**として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `mode` | `Option<String>` | 取得モード。`"normal"`（既定）/ `"network-simple"` / `"simple"`。未知の文字列は `"normal"` へ倒す |
+| `simple_extensions` | `Option<Vec<String>>` | 常に簡易アイコンで済ませる拡張子。`"exe"` / `".exe"` / `"EXE"` は同じ意味。未設定は空 |
+| `timeout_ms` | `Option<u32>` | 1 件の取得がこの時間を超えたら、以後そのボリュームを簡易へ落とす。未設定と `0` は無効。読み出し時に 50〜60000 へクランプ |
+
+```toml
+[icons]
+mode = "network-simple"
+simple_extensions = ["exe", "dll"]
+timeout_ms = 800
+```
+
+- **「簡易」とは `SHGFI_USEFILEATTRIBUTES` で引いたアイコンです。** 名前の拡張子とファイル属性
+  だけから決まるのでファイルシステムへ触りません。クラウドの URL・WSL の共有ルート・書庫内の
+  項目（`is_virtual`）が元から使っている経路と同じもので、この設定が足したのは**取得手段ではなく
+  判定**です。
+- **代償は 2 つあります。** シェルのオーバーレイ（ショートカットの矢印など）が付かず、実行ファイルは
+  埋め込みアイコンではなく共通の EXE アイコンになります。速度と引き換えの設定なので、既定は
+  オフのままにしてあります。
+- **ネットワーク判定に I/O は伴いません。** UNC（`\\server\share`）は文字列の形で、ドライブレターは
+  `GetDriveTypeW` で判定します。この判定は UI スレッド（ツリーのルート構築・ドライブ着脱・
+  ピン追加）からも通るため、ここで実 I/O を撃つと「ネットワークを避ける設定」自体がネットワーク
+  待ちを作ります。`GetDriveTypeW` はマウント情報を引くだけで、この開発機の NAS 実測で 0.02ms
+  でした（同じパスに対する `SHGetFileInfoW` はコールドで 2,984ms）。WSL の `\\wsl.localhost` も
+  ネットワーク側に含めます（9P も別プロセス越しで、シェルに触らせるとマウントが起きる。#658）。
+- **`simple_extensions` はフォルダーには効きません。** 「その種別のファイルの中身をシェルに読ませ
+  ない」ための設定なので、`backup.old` のような名前のフォルダーを巻き込みません。モードが
+  `"normal"` のままでも効きます。
+- **`timeout_ms` が記録する単位はフォルダーではなくボリューム**（ドライブレター、または
+  `\\server\share`）です。遅さの原因は共有そのもので、フォルダー単位で覚えると同じ死んだ共有の
+  隣のフォルダーを開くたびに閾値ぶんを払い直します。ボリュームを名指しできないパス（相対パス・
+  シェルパーシング名）は記録も参照もしません。
+- **閾値を超えた取得自体は最後まで待ちます。** `SHGetFileInfoW` は途中で諦められないので、効くのは
+  「次の 1 件から」です。この記録はセッション限りで、設定を変えると白紙に戻ります。
+- 設定を変えると**ツリーのルートと全ペインのアイコンを引き直します**（`on_settings_changed`）。
+  解決済みのアイコンは引き直さない限り古い方針のまま残るためです。ツリーのルート（ドライブ・
+  ピン留め）は UI スレッドで同期取得したアイコンを持ち、可視ノードのロール解決では引き直され
+  ないので、ここだけはルート再構築を通します。
+
+実装: `src/application/icon_tuning.rs`（設定の解決と判定）・
+`src/infrastructure/network_path.rs`（ネットワーク判定の Win32 実装）・
+`src/infrastructure/system_icon.rs`（唯一の取得口 `resolve_icon`）。
+**実パスをシェルへ渡す `get_file_icon` は `system_icon` モジュールの外から呼べません。**
+取得経路を 1 つ足すたびに「簡易モードが効かない経路」が静かに増えるのを、可視性で止めています。
 
 ---
 
@@ -920,7 +971,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 16 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 17 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -931,16 +982,17 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── ビューアー (idx=3)
   ├── ユーザーコマンド (idx=4)
   ├── 自動更新 (idx=5)
-  └── migemo (idx=6)
-外観 (idx=7)
-  ├── テーマ (idx=8)
-  └── フォント (idx=9)
-登録フォルダー (idx=10)
-クラウド (idx=11)
-  ├── 全般 (idx=12)
-  ├── Google Drive (idx=13)
-  └── Box (idx=14)
-書き出しと読み込み (idx=15)
+  ├── アイコン (idx=6)
+  └── migemo (idx=7)
+外観 (idx=8)
+  ├── テーマ (idx=9)
+  └── フォント (idx=10)
+登録フォルダー (idx=11)
+クラウド (idx=12)
+  ├── 全般 (idx=13)
+  ├── Google Drive (idx=14)
+  └── Box (idx=15)
+書き出しと読み込み (idx=16)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -997,16 +1049,17 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | ビューアー (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
-| migemo (6) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (8) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (9) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (10) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (11) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (12) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (13) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
-| Box (14) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (15) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| アイコン (6) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (7) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (8) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (9) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (10) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (11) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (12) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (13) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (14) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (15) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (16) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

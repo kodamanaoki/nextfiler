@@ -370,6 +370,11 @@ pub struct AppConfig {
     /// 既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<WatchConfig>,
+
+    /// アイコン取得の応答性チューニング（#1374）。セクションごと無い旧 config は
+    /// 既定（通常モード・拡張子指定なし・タイムアウト無効）＝**現行挙動**として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icons: Option<IconConfig>,
 }
 
 impl AppConfig {
@@ -1204,6 +1209,27 @@ pub struct WatchConfig {
     /// フォルダー自身と配下すべてが対象外になる。不安定な SMB サーバー等を丸ごと外す用途。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excludes: Option<Vec<String>>,
+}
+
+/// アイコン取得の応答性チューニング（#1374）。`[icons]` セクション。
+///
+/// 値の解釈（モード文字列・拡張子の正規化・タイムアウトのクランプ）は
+/// [`IconTuning`](crate::application::icon_tuning::IconTuning) が単独で持つ。ここは生の値を
+/// 運ぶだけで、`None` はすべて「既定＝現行挙動」を意味する。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct IconConfig {
+    /// アイコン取得モード。`"normal"`（既定・現行挙動）/ `"network-simple"`（ネットワーク
+    /// パスだけ簡易）/ `"simple"`（常に簡易）。未知の文字列は既定へ倒す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// 常に簡易アイコンで済ませる拡張子（`"exe"` / `".exe"` のどちらでも書ける）。
+    /// シェル拡張やウイルス対策ソフトが噛んで遅くなる種別を名指しで外す用途。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simple_extensions: Option<Vec<String>>,
+    /// アイコン 1 件の取得がこの時間（ミリ秒）を超えたら、以後そのボリュームを簡易へ落とす。
+    /// `None`/未設定と `0` は無効（現行挙動）。読み出し時に 50〜60000ms へクランプする。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
 }
 
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。

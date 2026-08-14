@@ -100,6 +100,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             panels: Vec::new(),
             dir_watchers: Vec::new(),
             watch: Default::default(),
+            icons: Default::default(),
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,
@@ -153,7 +154,9 @@ pub(crate) fn create_test_state_observing_dialogs(
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
-            role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+            role_resolver: Arc::new(
+                crate::infrastructure::system_icon::DefaultRoleResolver::default(),
+            ),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             // テストのペインでは状態オーバーレイのプロバイダーを登録しない。登録すると

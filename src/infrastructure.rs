@@ -44,6 +44,7 @@ pub mod local_filesystem;
 pub mod lz4_provider;
 pub mod lzh_provider;
 pub mod migemo_dict_loader;
+pub mod network_path;
 pub mod onedrive_filesystem;
 pub mod onedrive_root_filesystem;
 pub mod overlay;

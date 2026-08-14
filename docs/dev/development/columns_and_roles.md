@@ -25,6 +25,10 @@ Application（ビュー非依存のデータ層）
     └── RoleKind / RoleValue / RoleResolver と可視範囲ベースの投入管理。
         1 アイテム単位の I/O が要る値（アイコン #898・サムネイル #534・
         クラウド同期状態 #1105）はここを通って非同期に解決される。
+  icon_tuning                      src/application/icon_tuning.rs
+    └── アイコンを実体から引くか簡易（属性ベース）で済ませるかの判定（#1374）。
+        取得は system_icon::resolve_icon の 1 本だけで、実パスをシェルへ渡す
+        get_file_icon はモジュール外から呼べない（判定の迂回を可視性で止める）。
   overlay_provider                 src/application/overlay_provider.rs
     └── OverlayProvider / OverlaySession / OverlayProviderRegistry（★状態バッジの提供元）。
         1 ディレクトリ単位で状態を集める（#479）。実行は背景スレッド。

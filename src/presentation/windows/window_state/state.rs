@@ -274,6 +274,14 @@ pub struct UIState {
     /// [`DirWatcherController::reattach_watcher`]: super::DirWatcherController::reattach_watcher
     pub watch: super::watch_state::WatchState,
 
+    /// アイコン取得の効き方 (#1374)。設定から解決した判定（モード・拡張子指定・タイムアウト）と、
+    /// タイムアウト由来の簡易化の学習結果を持つ。**UI スレッドからアイコンを取る経路
+    /// （ツリーのルート構築・ドライブ着脱・ピン追加・ホーム画面のカード）はここを見る。**
+    /// 背景の解決器（`services.role_resolver` / `services.thumbnail_resolver`）は同じ値の複製を
+    /// 持ち、学習結果は複製間で共有される。詳細は
+    /// [`icon_tuning`](crate::application::icon_tuning)。
+    pub icons: crate::application::icon_tuning::IconTuning,
+
     /// ツリービューのローカルディレクトリ監視 (#537)。展開中のローカルノードごとに非再帰
     /// 監視を張り（`bWatchSubtree=FALSE`）、外部での作成/削除/リネームをツリーへ反映する。
     /// 展開/折りたたみ・ナビに追従して `reconcile_tree_watchers` が張り替える。`Drop` で確実に停止。

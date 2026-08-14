@@ -38,6 +38,7 @@ pub mod panel_cloud;
 pub mod panel_display;
 pub mod panel_font;
 pub mod panel_google_drive;
+pub mod panel_icons;
 pub mod panel_language;
 pub mod panel_migemo;
 pub mod panel_settings_transfer;
@@ -134,6 +135,13 @@ pub const CATEGORIES: &[CategorySpec] = &[
         i18n_key: "dialog-settings-category-watch",
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| panel_watch::create(hwnd, font, dpi, deps.config)),
+    },
+    // アイコン（#1374）。取得の速度と品質のトレードオフ（簡易モード・拡張子指定・タイムアウト）。
+    CategorySpec {
+        id: "icons",
+        i18n_key: "dialog-settings-category-icons",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_icons::create(hwnd, font, dpi, deps.config)),
     },
     // migemo 対応インクリメンタルサーチ（#864）。辞書は同梱しないので、置き場所を指す
     // 設定と読み込み状態の表示がここに要る。

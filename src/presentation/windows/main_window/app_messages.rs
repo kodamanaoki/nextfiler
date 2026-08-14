@@ -1138,6 +1138,22 @@ pub unsafe fn handle(
             );
         }
 
+        // アイコン取得のチューニング（#1374）の反映。解決済みのアイコンは引き直さない限り
+        // 古い方針のまま残るので、**変わったときはツリーのルートと全ペインを引き直す**まで
+        // 込みで反映になる。ツリーのルート（ドライブ・ピン）は UI スレッドで同期取得した
+        // アイコンを持っており、可視ノードのロール解決では引き直されないため再構築が要る。
+        if crate::presentation::windows::window_state::RolesController::apply_icon_tuning(
+            state, &config,
+        ) {
+            use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
+            MainWindowInitializer::rebuild_tree_roots(state);
+            for pane_index in 0..state.ui.pane_manager.panes.len() {
+                crate::presentation::windows::window_state::RolesController::seed_role_items_for_pane(
+                    state, pane_index,
+                );
+            }
+        }
+
         // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
         // migemo と無関係な設定変更でここを通っても実費は無い。
         {

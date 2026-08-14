@@ -144,6 +144,9 @@ impl HomeController {
 
         let local_fs = state.services.file_system.clone();
         let pinned = state.services.cloud_fs.pinned_folder_manager();
+        // カードのアイコンも取得チューニング（#1374）を通す。ここは背景スレッドだが、
+        // 判定と学習（タイムアウト由来の簡易化）を UI スレッド側と共有するために複製を渡す。
+        let icon_tuning = state.ui.icons.clone();
         let hwnd_raw = window.0 as isize;
 
         let spawned = std::thread::Builder::new()
@@ -167,7 +170,7 @@ impl HomeController {
                 // `GetDiskFreeSpaceExW` はコールドの NAS で実測 5.8 秒（#881）かかり、
                 // 揃うまで出さないとその間ホームが「読み込み中…」のままになる（実機で 9 秒
                 // 待っても出ないことがあった）。カードは先に出し、バーだけ遅れて載せる。
-                let sources = collect_sources(&local_fs, &pinned);
+                let sources = collect_sources(&local_fs, &pinned, &icon_tuning);
                 post(sources.to_content(&HashMap::new()));
 
                 // 2 通目: 容量入り。並びは変わらないので、ビューはスクロール位置を保つ。
@@ -295,6 +298,7 @@ impl HomeSources {
 fn collect_sources(
     local_fs: &Arc<dyn crate::domain::FileSystem>,
     pinned: &Option<Arc<crate::application::pinned_folder_manager::PinnedFolderManager>>,
+    icon_tuning: &crate::application::icon_tuning::IconTuning,
 ) -> HomeSources {
     use crate::infrastructure::drives_root_filesystem::build_drives_children;
     use crate::infrastructure::pinned_root_filesystem::build_pinned_children;
@@ -310,7 +314,16 @@ fn collect_sources(
         .sections
         .iter()
         .flat_map(|section| section.cards.iter())
-        .map(|card| crate::infrastructure::system_icon::get_file_icon(&card.target).index)
+        .map(|card| {
+            crate::infrastructure::system_icon::resolve_icon(
+                &card.target,
+                crate::domain::file_system::FileType::Directory,
+                "",
+                false,
+                icon_tuning,
+            )
+            .index
+        })
         .collect();
 
     HomeSources {
