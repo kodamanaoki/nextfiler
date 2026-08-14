@@ -512,6 +512,42 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_history_forward,
         checked: None,
     },
+    // 前後の有効ドライブへの巡回（#1491）。メニューバーには載せない（履歴の戻る / 進むと同じく
+    // キーボード / パレット専用）。ドライブが 1 台でも行き先はあるので `always`。
+    // 既定キーは `Ctrl+←` / `Ctrl+→`（あふw と同じ）。矢印は素通し集合なので**完全一致レーン**
+    // （#1575 の `intercept_exact_in_view`）でだけ横取りされ、単押しの矢印や `Shift+↑` の範囲選択は
+    // 巻き込まない。`Ctrl` 段は「修飾キー + 英字は恒久予約」（#1379 の原則 2）の対象外で、
+    // 空きキー一覧（#1381）の定義域にも入らないため、稀少な単押し / `Shift` 段を消費しない。
+    // `accel_key` はメニューバーにもツールチップにも掲載先が無いので持たない（F1 のチート
+    // シートは実効表から導く）。
+    Command {
+        id: menu::IDM_NAV_PREV_DRIVE,
+        name: "prev-drive",
+        name_key: "cmd-nav-prev-drive",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["drive-prev", "previous-drive"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Navigation,
+        enabled: always,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_NAV_NEXT_DRIVE,
+        name: "next-drive",
+        name_key: "cmd-nav-next-drive",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["drive-next"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Navigation,
+        enabled: always,
+        checked: None,
+    },
     // 2 ペインのパス同期（#869）。メニューバーには載せない（ペインモード切替の `1` / `2` と同じく
     // キーボード / パレット専用）。単一ペイン時は実行しても警告トーストで済むため、`CommandContext`
     // にペイン数を持たせず `always` にする（迷ったら有効にする方針）。

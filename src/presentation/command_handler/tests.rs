@@ -454,6 +454,45 @@ fn drive_bar_non_selchange_notification_does_not_navigate() {
     );
 }
 
+/// `Ctrl+←` / `Ctrl+→`（#1491）の 2 コマンドが、アクティブペインを前後のドライブルートへ
+/// ナビゲートさせること。`WM_COMMAND` の id から `list_drives()` → 巡回 → `navigate_to_path`
+/// までの結線を、投入された列挙要求のパスで観測する（#977 の型）。
+///
+/// 一覧を 3 台にして「次」と「前」で**別のドライブ**へ行くことを見る。2 台だと前後が同じ
+/// ドライブになり、方向を取り違える変異（`forward` の無視）が緑のまま通る。
+#[test]
+fn drive_cycling_commands_navigate_the_active_pane_to_the_neighbouring_drive() {
+    use crate::presentation::windows::window_state::NavigationController;
+
+    for (id, expected) in [
+        (menu::IDM_NAV_NEXT_DRIVE, "D:\\"),
+        (menu::IDM_NAV_PREV_DRIVE, "E:\\"),
+    ] {
+        let mut setup = TestSetup::new();
+        *setup.fs.drives.lock().unwrap() = ["C:\\", "D:\\", "E:\\"].map(String::from).to_vec();
+        NavigationController::set_path(
+            &mut setup.state,
+            0,
+            VirtualPath::from_string("C:\\test_dir"),
+        )
+        .expect("アクティブペインを C: 配下へ寄せられるべき");
+        let requested_paths = setup.attach_job_manager();
+        let window = HWND(std::ptr::null_mut());
+
+        let res = NavigationHandler::handle(window, &mut setup.state, id as u32);
+        assert_eq!(res, Some(LRESULT(0)), "id={id} はここで消費されるべき");
+
+        let requested = requested_paths
+            .recv_timeout(Duration::from_secs(5))
+            .expect("巡回先の列挙要求が投入されるべき");
+        assert_eq!(
+            requested,
+            VirtualPath::from_string(expected),
+            "id={id} の行き先が違う"
+        );
+    }
+}
+
 #[test]
 fn test_handle_control_events_address_bar() {
     let mut setup = TestSetup::new();

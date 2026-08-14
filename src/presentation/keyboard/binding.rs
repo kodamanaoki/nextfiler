@@ -253,6 +253,23 @@ pub const BINDINGS: &[Binding] = &[
     // アクティブペイン。Alt 併用のため `WM_SYSKEYDOWN` 経由で届く（[`intercept_alt_in_view`]）。
     b(Chord::alt(VK_LEFT.0), Scope::Any, menu::IDM_NAV_BACK),
     b(Chord::alt(VK_RIGHT.0), Scope::Any, menu::IDM_NAV_FORWARD),
+    // 前後の有効ドライブへの巡回（#1491）。あふw と同じ `Ctrl+←` / `Ctrl+→`。
+    //
+    // 矢印は素通し集合（[`is_pass_through_key`]）なので、この 2 行が効くのは**完全一致レーン**
+    // [`intercept_exact_in_view`]（#1575）を通ってのことで、`Ctrl` レーンではない。だから
+    // 単押しの `←`/`→`・`Shift+←`（範囲選択）・`Ctrl+Shift+←` はどれも巻き込まず、
+    // コントロール既定のまま残る（`pass_through_lane_only_steals_the_exact_drive_cycle_chords`）。
+    //
+    // `Ctrl` 段を選んだのは #1379 の 2 原則の両方に沿うため: 修飾 + 英字ではないので恒久予約
+    // （原則 2）に触れず、稀少な単押し / `Shift` 段（原則 1 で配れない帯）も消費しない。
+    //
+    // [`is_pass_through_key`]: crate::presentation::keyboard::key_mapping::is_pass_through_key
+    b(Chord::ctrl(VK_LEFT.0), Scope::Any, menu::IDM_NAV_PREV_DRIVE),
+    b(
+        Chord::ctrl(VK_RIGHT.0),
+        Scope::Any,
+        menu::IDM_NAV_NEXT_DRIVE,
+    ),
     // タブ操作（Ctrl 併用。GlobalKeyHandler が横取りして dispatch へ転送する）。
     b(Chord::ctrl(VK_INSERT.0), Scope::Any, menu::IDM_TAB_NEW),
     b(Chord::ctrl(VK_F4.0), Scope::Any, menu::IDM_TAB_CLOSE),
@@ -1204,6 +1221,8 @@ mod tests {
     /// [`should_handle_in_list_view`]: super::key_mapping::should_handle_in_list_view
     #[test]
     fn ctrl_lane_intercepts_ctrl_bindings_only() {
+        use crate::presentation::keyboard::key_mapping;
+
         // 既定の Ctrl 専用束縛（タブ操作）。単独押下側のレーンは false のまま。
         for key in [VK_INSERT.0, VK_F4.0, VK_PRIOR.0, VK_NEXT.0] {
             assert!(
@@ -1224,15 +1243,66 @@ mod tests {
             );
             assert!(intercept_in_view(key));
         }
-        // Alt 専用束縛（履歴移動）は WM_SYSKEYDOWN 経路の担当なので、どちらのレーンにも載らない。
+        // 矢印は素通し集合なので、**vkey 単位のレーンの答えに関わらず**完全一致レーンだけが効く
+        // （#1575）。`Alt+←/→`（履歴移動）に加えて `Ctrl+←/→`（ドライブ巡回、#1491）を持つため
+        // `Ctrl` レーンは true を返すが、per-control ハンドラは `is_pass_through_key` で手前に
+        // 振り分けるのでそこへは届かない（`handlers::{list_view,tree_view}` の
+        // `pass_through_keys_are_stolen_only_on_an_exact_default_binding` が実挙動側を固定する）。
         for key in [VK_LEFT.0, VK_RIGHT.0] {
-            assert!(!intercept_ctrl_in_view(key));
-            assert!(!intercept_in_view(key));
+            assert!(
+                key_mapping::is_pass_through_key(key),
+                "key {key:#x} は素通し集合であるべき（完全一致レーンの担当）"
+            );
+            assert!(!intercept_in_view(key), "矢印に修飾なしの束縛は無い");
             assert!(intercept_alt_in_view(key));
         }
         // 未割当キーはどのレーンにも載らない。
         assert!(!intercept_ctrl_in_view(KEY_W));
         assert!(!intercept_ctrl_in_view(VK_END.0));
+    }
+
+    /// ドライブ巡回（#1491）は `Ctrl+←` / `Ctrl+→` の**完全一致でだけ**横取りされる。
+    ///
+    /// この帯を決めるのは [`intercept_exact_in_view`] なので、書いた chord そのもの以外は
+    /// コントロール既定のまま残る——グループ表示の `←` / `→`（畳む / 展開、#1291）、ツリーの
+    /// 折りたたみ、`Shift+←` の範囲選択がこれに当たる。`Ctrl+Shift+←` は
+    /// [`command_for`] の修飾フォールバックでは巡回コマンドへ落ちるが、**横取りされないので
+    /// そこまで届かない**（#1575 が意図的に残した非対称）。
+    #[test]
+    fn drive_cycling_is_bound_to_ctrl_arrows_only_on_an_exact_match() {
+        let ctrl_shift = |key| Chord {
+            key,
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        for scope in [Scope::List, Scope::Tree] {
+            for (key, id) in [
+                (VK_LEFT.0, menu::IDM_NAV_PREV_DRIVE),
+                (VK_RIGHT.0, menu::IDM_NAV_NEXT_DRIVE),
+            ] {
+                assert_eq!(command_for(Chord::ctrl(key), scope), Some(id));
+                assert!(
+                    intercept_exact_in_view(Chord::ctrl(key), scope),
+                    "key {key:#x} の Ctrl 段は横取りされるべき"
+                );
+                for chord in [Chord::plain(key), Chord::shift(key), ctrl_shift(key)] {
+                    assert!(
+                        !intercept_exact_in_view(chord, scope),
+                        "{chord:?} はコントロール既定へ素通しすべき"
+                    );
+                }
+            }
+        }
+        // 同じキーの `Alt` 段（履歴移動、#1037）は置き換わっていない。
+        assert_eq!(
+            command_for(Chord::alt(VK_LEFT.0), Scope::Any),
+            Some(menu::IDM_NAV_BACK)
+        );
+        assert_eq!(
+            command_for(Chord::alt(VK_RIGHT.0), Scope::Any),
+            Some(menu::IDM_NAV_FORWARD)
+        );
     }
 
     #[test]

@@ -210,6 +210,90 @@ impl NavigationController {
         );
     }
 
+    /// 前後の有効ドライブのルートへ移動する（#1491、あふw の `Ctrl+←` / `Ctrl+→` 相当）。
+    ///
+    /// 対象は [`FileSystem::list_drives`](crate::domain::file_system::FileSystem::list_drives) が
+    /// 返す一覧で、**ドライブバーに並ぶのと同じ集合**（`GetLogicalDrives` の装着済みドライブ
+    /// レター）。切断されたネットワークドライブもレターが残っていれば含まれるが、ここでは
+    /// 到達性を問い合わせない——未準備ドライブの探査は実測で数十秒 UI を止めるため
+    /// （#881 / #1192）。到達できないドライブへ移ると、ドライブバーからクリックしたときと
+    /// 同じナビゲーションエラーになる。
+    ///
+    /// 基点は現在パスのドライブで、判定は**ドライブバーの選択表示と同じ**
+    /// `drive_bar::drive_index_for_path`。
+    /// ホーム / クラウド / セクション見出しなどディスク配下でない場所では、ドライブバーが
+    /// 選択を戻すのと同じ規則（`C:` があればそれ、無ければ先頭）を基点にする。**画面に出て
+    /// いるハイライトと巡回の基点を一致させる**ため——別の規則にすると、`C:` が選ばれて見える
+    /// のに `Ctrl+→` が `C:` へ行く、といった食い違いが起きる。
+    ///
+    /// 端は巡回する（末尾の次は先頭）。行き先が現在パスと同じときだけ何もしない（同一パスの
+    /// 履歴を積まないため）。ドライブが 1 台しか無い状態で `C:\Windows` から押すと `C:\` へ
+    /// 移る——これはドライブバーで現在のドライブを選び直したときと同じ意味論で、明示的な
+    /// 指示である以上ドライブルートへ戻す（#972）。
+    pub fn cycle_drive(state: &mut WindowState, window: HWND, forward: bool) {
+        use crate::presentation::windows::window_state::search_controller::SearchController;
+
+        let Ok(drives) = state.services.file_system.list_drives() else {
+            return;
+        };
+
+        let active_index = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .clone();
+        let Some(target_index) =
+            Self::cycle_drive_target(&drives, &current.address_bar_path(), forward)
+        else {
+            return;
+        };
+        let target = VirtualPath::from_string(&drives[target_index]);
+        if target == current {
+            return;
+        }
+
+        // 検索結果（#482）から押されたときは検索を畳んでから移る。ドライブバーの選択
+        // （`control.rs` の `CBN_SELCHANGE`）と同じ順序。
+        if state.ui.search_state.is_searching {
+            SearchController::end_search(state, window);
+        }
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            active_index,
+            target,
+            Some(String::new()),
+        );
+    }
+
+    /// [`cycle_drive`](Self::cycle_drive) の行き先を `drives` 内のインデックスで返す（#1491）。
+    ///
+    /// `current` は現在パスの表示形（`address_bar_path()`）。一覧が空なら `None`。
+    ///
+    /// 巡回の規則そのものだけを持つ純粋関数にしてある——`WindowState` を組まないと動かない形に
+    /// すると、ディスク配下でない現在地（ホーム / クラウド / セクション見出し）を起点にした
+    /// 場合の基点をテストで押さえられない。そこは `MockFileSystem` が列挙できず、そもそも
+    /// ペインをその場所へ寄せられないため。
+    pub(crate) fn cycle_drive_target(
+        drives: &[String],
+        current: &str,
+        forward: bool,
+    ) -> Option<usize> {
+        use crate::presentation::components::drive_bar::drive_index_for_path;
+
+        if drives.is_empty() {
+            return None;
+        }
+        // 基点はドライブバーの選択表示と同じ規則で決める（現在パスのドライブ → `C:` → 先頭）。
+        let base = drive_index_for_path(drives, current)
+            .or_else(|| drive_index_for_path(drives, "C:\\"))
+            .unwrap_or(0);
+        Some(if forward {
+            (base + 1) % drives.len()
+        } else {
+            (base + drives.len() - 1) % drives.len()
+        })
+    }
+
     /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
     /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
     /// [`navigate_to_path`](Self::navigate_to_path) へそのまま渡され、`Some(name)` なら列挙完了後に
@@ -611,6 +695,148 @@ mod tests {
     use crate::tests::mocks::{CapturingFileOperationNotifier, MockFileSystem};
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    /// ドライブ巡回の行き先の規則（#1491）。
+    ///
+    /// 一覧の形は供給元 `FileSystem::list_drives()` と同じ**末尾 `\` 付き**にしてある
+    /// （#972 でここが食い違って照合が永久に外れた）。
+    mod cycle_drive_target {
+        use super::*;
+
+        fn drives(letters: &[&str]) -> Vec<String> {
+            letters.iter().map(|d| format!("{d}:\\")).collect()
+        }
+
+        fn target(letters: &[&str], current: &str, forward: bool) -> Option<String> {
+            let drives = drives(letters);
+            NavigationController::cycle_drive_target(&drives, current, forward)
+                .map(|i| drives[i].clone())
+        }
+
+        /// 隣のドライブへ 1 つ進む / 戻る。
+        #[test]
+        fn steps_to_the_neighbouring_drive() {
+            assert_eq!(
+                target(&["C", "D", "E"], r"D:\work", true),
+                Some(r"E:\".to_string())
+            );
+            assert_eq!(
+                target(&["C", "D", "E"], r"D:\work", false),
+                Some(r"C:\".to_string())
+            );
+        }
+
+        /// 端は巡回する（末尾の次は先頭、先頭の前は末尾）。
+        #[test]
+        fn wraps_around_at_both_ends() {
+            assert_eq!(
+                target(&["C", "D", "E"], r"E:\", true),
+                Some(r"C:\".to_string())
+            );
+            assert_eq!(
+                target(&["C", "D", "E"], r"C:\", false),
+                Some(r"E:\".to_string())
+            );
+        }
+
+        /// ディスク配下でない現在地（ホーム / クラウド / セクション見出し）では、ドライブバーが
+        /// 選択を戻すのと同じ `C:` を基点にする。**画面のハイライトと巡回の基点を一致させる**
+        /// ためで、ここが「先頭固定」だと `C:` が選ばれて見えるのに `Ctrl+→` が `C:` へ行く。
+        #[test]
+        fn falls_back_to_c_when_the_current_location_is_not_on_a_disk() {
+            for current in ["home://", "gdrive://root", r"\\server\share"] {
+                assert_eq!(
+                    target(&["A", "C", "D"], current, true),
+                    Some(r"D:\".to_string()),
+                    "{current} からの次は C: の隣であるべき"
+                );
+                assert_eq!(
+                    target(&["A", "C", "D"], current, false),
+                    Some(r"A:\".to_string()),
+                    "{current} からの前は C: の隣であるべき"
+                );
+            }
+        }
+
+        /// `C:` が無い環境では先頭を基点にする（`refresh_drive_bar_items` の最終フォールバックと同じ）。
+        #[test]
+        fn falls_back_to_the_first_drive_without_c() {
+            assert_eq!(
+                target(&["D", "E"], "home://", true),
+                Some(r"E:\".to_string())
+            );
+            assert_eq!(
+                target(&["D", "E"], "home://", false),
+                Some(r"E:\".to_string())
+            );
+        }
+
+        /// 一覧に無いドライブに居るとき（取り外し直後など）も `C:` へ落ちる。
+        #[test]
+        fn falls_back_to_c_when_the_current_drive_is_gone() {
+            assert_eq!(
+                target(&["C", "D"], r"Z:\removed", true),
+                Some(r"D:\".to_string())
+            );
+        }
+
+        /// 1 台しか無ければ行き先は自分自身。ドライブルートへ戻す意味になり、実際に移動するか
+        /// どうかは呼び出し側の「現在パスと同じなら何もしない」で決まる。
+        #[test]
+        fn a_single_drive_targets_itself() {
+            assert_eq!(
+                target(&["C"], r"C:\Windows", true),
+                Some(r"C:\".to_string())
+            );
+            assert_eq!(
+                target(&["C"], r"C:\Windows", false),
+                Some(r"C:\".to_string())
+            );
+        }
+
+        /// 一覧が空なら行き先は無い（`%` のゼロ除算も踏まない）。
+        #[test]
+        fn an_empty_drive_list_has_no_target() {
+            assert_eq!(
+                NavigationController::cycle_drive_target(&[], r"C:\", true),
+                None
+            );
+        }
+    }
+
+    /// 行き先が現在パスと同じときだけ巡回は空振りする（#1491）。
+    ///
+    /// ドライブが 1 台の環境を作り、**同じ一覧・同じキー**で現在地だけを変えて対照を取る。
+    /// これが無いと「1 台なら何もしない」という別の実装でも緑になり、`C:\test` から押した
+    /// ときにドライブルートへ戻る（ドライブバーで現在のドライブを選び直したのと同じ意味論、
+    /// #972）ことを固定できない。
+    #[test]
+    fn cycle_drive_only_skips_when_the_target_is_the_current_path() {
+        let window = HWND(std::ptr::null_mut());
+
+        for (current, expect_listing) in [("C:\\", false), ("C:\\test", true)] {
+            let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]).with_drives(vec!["C:\\"]));
+            let mut state = create_test_state_with_fs(fs);
+            install_noop_job_manager(&mut state);
+            NavigationController::set_path(
+                &mut state,
+                0,
+                VirtualPath::from_physical(PathBuf::from(current)),
+            )
+            .expect("前提のパスへ寄せられるべき");
+
+            NavigationController::cycle_drive(&mut state, window, true);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
+                expect_listing,
+                "{current} からの巡回で列挙ジョブの投入有無が期待と違う"
+            );
+        }
+    }
 
     #[test]
     fn test_go_up() {

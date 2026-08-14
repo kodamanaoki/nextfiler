@@ -367,7 +367,8 @@ mod tests {
     /// 完全一致レーンを足したことで、これらのキーは初めて「条件つきで横取りされうる」ように
     /// なった。既定表が非 `Ctrl` で束縛しているものは 1 つも無い
     /// （`free_keys::no_default_binding_lands_on_a_pass_through_key`）ので、素の状態で奪われるのは
-    /// タブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` だけになる。レーンの条件を緩める変異
+    /// `Ctrl` 段の 4 つ——タブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` と、ドライブ巡回の
+    /// `Ctrl+←` / `Ctrl+→`（#1491）——だけになる。レーンの条件を緩める変異
     /// （完全一致を `intercept_in_view` の vkey 単位へ戻す等）はここで落ちる——`Shift+↑` や
     /// 単押しの `PageUp` まで Forward になるため。
     ///
@@ -405,10 +406,17 @@ mod tests {
                         handler.handle(vkey, ctrl, &state, &msg, &provider),
                         provider.take_sent(),
                     );
-                    // 既定表にあるのはタブ操作の `Ctrl+PageUp` / `Ctrl+PageDown` だけ
-                    // （`Ctrl+Shift+PageUp` は完全一致しないので素通し）。
-                    let is_tab_op = ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
-                    let expected = if is_tab_op {
+                    // 既定表がこの帯で握っているのは `Ctrl` 段の 4 つだけ——タブ操作の
+                    // `Ctrl+PageUp` / `Ctrl+PageDown`（#878）と、ドライブ巡回の
+                    // `Ctrl+←` / `Ctrl+→`（#1491）。`Shift` を足すと完全一致しないので
+                    // 素通しへ戻る（`Ctrl+Shift+←` は範囲選択のまま）。
+                    let is_ctrl_binding = ctrl
+                        && !shift
+                        && (vkey == VK_PRIOR.0
+                            || vkey == VK_NEXT.0
+                            || vkey == VK_LEFT.0
+                            || vkey == VK_RIGHT.0);
+                    let expected = if is_ctrl_binding {
                         Outcome::Forward(vkey)
                     } else {
                         Outcome::PassThrough
