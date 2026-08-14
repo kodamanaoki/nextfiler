@@ -70,10 +70,47 @@ where
 /// 疑似パス（`drives://` 等）は `is_absolute()` が false になるが実体のパスではないので素通しする
 /// （[`needs_full_qualification`] が弾く）。解決に失敗した場合は入力をそのまま返す。
 pub fn absolutize_arg(path: PathBuf) -> PathBuf {
+    let path = repair_shell_trailing_quote(path);
     if !needs_full_qualification(&path) {
         return path;
     }
     full_path_name(&path).unwrap_or(path)
+}
+
+/// 末尾が `"` の引数を、末尾のパス区切り（`\`）へ戻す（#1641）。
+///
+/// `nextfiler.exe "C:\"` のように**末尾がパス区切りのパスを引用符で囲んで**渡されると、
+/// `CommandLineToArgvW`（[`std::env::args_os`] の解釈規則）は `\"` を「引用符そのもの」と
+/// 読むため、引数は **`C:"`** になる。[`jump_list::quote_argument`] が末尾の `\` を 2 倍に
+/// しているのと同じ規則の、**書き手が自分でないぶん手が出せない側**。
+///
+/// [`jump_list::quote_argument`]: crate::infrastructure::jump_list
+///
+/// 典型的な出どころはシェルの verb 登録（`command` に `"<exe>" "%1"` と書く形）で、
+/// **シェルは `%1` / `%V` を置換するときにエスケープしない**（2026-08-14 実測）。
+/// 送り手側の書き方では両立しない——引用符を外すと今度は `C:\Program Files` が
+/// 2 引数に割れる（同日実測: `ARGC: 2` / `C:\Program` + `Files`）。したがって受け側で戻す。
+///
+/// 末尾の `"` は誤りだと**一意に決まる**——Windows のファイル名は `"` を使えないので、
+/// 末尾が `"` の引数は上の変換を経たものしかない。リモートの正規 URL もこの位置に生の `"` を
+/// 持たない（パーセントエンコードされる）。
+///
+/// [`absolutize_arg`] の**先頭**で行う必要がある。`C:"` は「ドライブ相対」に見えるため、
+/// 先に `GetFullPathNameW` へ渡すとカレントディレクトリ基準で解決され、**まったく別の場所**が
+/// 開く（実際、`C:\` を開いたつもりが worktree のディレクトリが開いた）。
+fn repair_shell_trailing_quote(path: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // UTF-16 単位で見るのは、`to_string_lossy` が非 UTF-8 のパスを潰すため（#1563）。
+    match units.last_mut() {
+        Some(last) if *last == QUOTE => *last = BACKSLASH,
+        _ => return path,
+    }
+    PathBuf::from(OsString::from_wide(&units))
 }
 
 /// argv / IPC の引数が「ローカルの物理パスではない」形か。
@@ -554,6 +591,52 @@ mod tests {
                 "{p} は Shell へ解決されるべき: {:?}",
                 virtual_path_from_arg(&abs, no_archives)
             );
+        }
+    }
+
+    /// **引用符に食われた末尾のパス区切りを戻す**（#1641）。`"C:\"` と囲んで渡されると
+    /// `CommandLineToArgvW` は `C:"` を渡してくる。
+    ///
+    /// 戻さないと `C:"` は「ドライブ相対」に見え、`GetFullPathNameW` がカレントディレクトリ
+    /// 基準で解決して**まったく別の場所**を開く（実機で踏んだ症状そのもの）。
+    #[test]
+    fn shell_trailing_quote_is_restored_to_a_separator() {
+        assert_eq!(absolutize_arg(PathBuf::from("C:\"")), PathBuf::from(r"C:\"));
+        assert_eq!(
+            absolutize_arg(PathBuf::from("C:\\My Folder\"")),
+            PathBuf::from(r"C:\My Folder\")
+        );
+        assert_eq!(
+            absolutize_arg(PathBuf::from("\\\\server\\share\"")),
+            PathBuf::from(r"\\server\share\")
+        );
+    }
+
+    /// 戻したドライブルートが「開ける場所」として扱われること。ここまで繋がって初めて
+    /// `nextfiler.exe "C:\"` がドライブルートを開く（戻すだけでは分類の先で落ちうる）。
+    #[test]
+    fn repaired_drive_root_opens_itself() {
+        let repaired = absolutize_arg(PathBuf::from("C:\""));
+        assert_eq!(
+            classify_paths(vec![repaired.clone()], |p| p.as_path() == Path::new(r"C:\")),
+            IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\")])
+        );
+        let (open, name) = show_items_target(&repaired, no_archives);
+        assert_eq!(open, VirtualPath::from_physical(PathBuf::from(r"C:\")));
+        assert_eq!(name, None);
+    }
+
+    /// 末尾以外の `"` には触らない。パス中の `"` は Windows では作れないが、**末尾だけを
+    /// 一意に誤りと決めている**という契約をここで固定する。
+    #[test]
+    fn only_a_trailing_quote_is_repaired() {
+        for p in [
+            r"C:\Windows\notepad.exe",
+            r"\\server\share\f.txt",
+            "gdrive://root",
+            "shell:Desktop",
+        ] {
+            assert_eq!(absolutize_arg(PathBuf::from(p)), PathBuf::from(p), "{p}");
         }
     }
 
