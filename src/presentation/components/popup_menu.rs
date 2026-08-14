@@ -57,6 +57,13 @@ pub struct MenuPopupStyle {
     /// 描くかは `DWMWA_USE_IMMERSIVE_DARK_MODE` で決まり、トークンからは導けない。ここを渡さないと
     /// ダークテーマでも素材だけライトのまま出て、白い文字がほぼ読めなくなる（実機で確認）。
     pub dark: bool,
+    /// Acrylic（`DWMSBT_TRANSIENTWINDOW`）を要求してよいか（#1421）。
+    ///
+    /// メインウィンドウの Mica と**同じ 1 つの判定**（`Theme::backdrop_requested`）から取る。
+    /// 半透明のバックドロップを切る理由（描画不具合・低スペック・リモートデスクトップ）は
+    /// ウィンドウの種類で変わらないので、Mica だけ切れてメニューは透けたまま、という
+    /// 中途半端な状態を作らない。
+    pub backdrop: bool,
 }
 
 impl MenuPopupStyle {
@@ -66,6 +73,7 @@ impl MenuPopupStyle {
             tokens: *theme.colors(),
             dpi: theme.dpi(),
             dark: theme.get_current_mode() == crate::presentation::theme::ThemeMode::Dark,
+            backdrop: theme.backdrop_requested(),
         }
     }
 }
@@ -297,6 +305,27 @@ mod tests {
                 "is_dark={is_dark}"
             );
         }
+    }
+
+    /// Acrylic の可否はテーマの 1 つの述語からそのまま運ばれる（#1421）。
+    ///
+    /// `MenuPopupStyle::from_theme` はポップアップのスタイルを作る唯一の口なので、ここが
+    /// 落ちていると「Mica は切れたのにメニューだけ透ける」状態になる。
+    #[test]
+    fn the_style_carries_the_backdrop_decision_from_the_theme() {
+        use crate::domain::config::ThemeConfig;
+
+        let auto = Theme::new(&None);
+        assert_eq!(
+            MenuPopupStyle::from_theme(&auto).backdrop,
+            auto.backdrop_requested()
+        );
+
+        let off = Theme::new(&Some(ThemeConfig {
+            backdrop: "off".to_string(),
+            ..Default::default()
+        }));
+        assert!(!MenuPopupStyle::from_theme(&off).backdrop);
     }
 
     #[test]

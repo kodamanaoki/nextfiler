@@ -85,6 +85,13 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `mode` | `String` | 配色モード（`"system"` / `"light"` / `"dark"`） |
 | `font_family` | `Option<String>` | フォント名。`None` ならタイプランプ既定の面（`Segoe UI Variable Text` / `Small`。非搭載環境は `Segoe UI` へフォールバック） |
 | `font_size` | `Option<i32>` | フォントサイズ（pt）。`None` ならタイプランプ既定（`TextStyle` ごとの px サイズ）。詳細は [テーマ仕様](../ui/theme.md) |
+| `backdrop` | `String` | 半透明のバックドロップ（Mica ＋ ポップアップメニューの Acrylic）を張るか。`"auto"`（既定）/ `"off"`。#1421 |
+| `animations` | `String` | アプリ内アニメーション（hover のフェード / タブのスピナー）を動かすか。`"auto"`（既定）/ `"off"`。#1421 |
+
+`backdrop` / `animations` は **`"off"`（大小文字は無視）だけが無効**で、空文字・`"auto"`・未知の
+綴りはすべて自動判定へ倒す（`mode` と同じ規約）。`"auto"` でもハイコントラスト・非対応 OS・
+システムのアニメーション設定による自動無効化はそのまま効く。詳細は
+[テーマ仕様 2.7](../ui/theme.md)。
 
 #### HistoryConfig
 
@@ -658,6 +665,41 @@ excludes = ['\\unstable-server\share', 'Z:\*']
 `src/presentation/windows/window_state/dir_watcher_controller.rs`（一覧側の装着判定）・
 `src/presentation/windows/window_state/tree_controller.rs`（ツリー側の装着判定）。
 
+### 1.15 描画効果の手動制御（theme.backdrop / theme.animations）
+
+Mica・Acrylic とアプリ内アニメーションを手で切る口（#1421）。`[theme]` セクションに属します
+（[1.2 の ThemeConfig](#themeconfig)）。**既定は `"auto"` ＝現行挙動そのまま**で、
+`"off"`（大小文字は無視）だけが無効、それ以外の綴りはすべて `"auto"` として読みます。
+
+| フィールド | `"off"` で止まるもの |
+| --- | --- |
+| `backdrop` | メインウィンドウの Mica（#822）とヘッダー帯のフレーム延長、ポップアップメニューの Acrylic（#853） |
+| `animations` | hover のフェード（#682）、タブの読み込みスピナーの回転（#679） |
+
+```toml
+[theme]
+backdrop = "off"
+animations = "off"
+```
+
+- **想定は逃げ道**です。描画が乱れる環境・低スペック機・リモートデスクトップで、半透明の地や
+  短いフェードを止めるための手段で、既定で切る類のものではありません。
+- **`"on"` はありません。** `"auto"` は「自動判定を殺さない」意味で、ハイコントラスト・
+  非対応 OS・システムの「アニメーションを表示する」による無効化は `"auto"` でもそのまま効きます。
+  設定ダイアログの「テーマ」ではチェック済み＝`"auto"`、外す＝`"off"` として書きます。
+- **`backdrop` は Mica とメニューの Acrylic を一緒に切ります。** 半透明を切りたい理由は
+  ウィンドウの種類で変わらないため、判定を `Theme::backdrop_requested()` 1 つに集約して両方が
+  そこを見ます（片方だけ残ると「Mica は切れたのにメニューは透ける」状態になります）。
+- **反映は再起動不要**で、テーマ再適用（`LayoutController::apply_theme_all`）に相乗りします。
+  実行中に切っても直前の `DWMSBT_MAINWINDOW` が残らないよう、無効側では `DWMSBT_NONE` を
+  明示的に設定し直します。
+
+実装: `src/domain/config.rs`（`ThemeConfig::backdrop_allowed` / `animations_allowed`）・
+`src/presentation/theme.rs`（`Theme::backdrop_requested` と `apply_window_frame_attributes`）・
+`src/presentation/motion.rs`（`set_app_animations` / `animations_enabled`）・
+`src/presentation/components/popup_menu.rs`（`MenuPopupStyle::from_theme`）。
+詳細は [テーマ仕様 2.7](../ui/theme.md)。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -705,6 +747,8 @@ new_tab_location = "home"
 mode = "dark"
 font_family = "Consolas"
 font_size = 12
+backdrop = "auto"
+animations = "auto"
 
 [view_defaults]
 sort_role = "name"
@@ -955,7 +999,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
 | migemo (6) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
 | 外観 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (8) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
+| テーマ (8) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
 | フォント (9) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
 | 登録フォルダー (10) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
 | クラウド (11) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
@@ -1091,6 +1135,7 @@ zip ツールで開いて保存し直すだけで変わるので、そこで弾�
 | --- | --- |
 | クラウドの有効/無効 | 現在のツリールートの有無と `config` の `enabled` に差があるときだけ `MainWindowInitializer::rebuild_tree_roots` でツリールートを再構築（テーマ変更等で毎回ツリーを畳まないための差分判定） |
 | テーマ / フォント | `Theme::new(&config.theme)` で再構築し `LayoutController::apply_theme_all` で全コントロールへ適用 |
+| 描画効果（Mica / アニメーション） | `apply_theme_all` が `apply_window_frame_attributes` を呼び直して Mica を切替（`DWMSBT_NONE` を明示するので実行中に切っても残らない）、アニメーションは `motion::set_app_animations` へ流し込み、**変わったときだけ**スピナーのタイマーを張り直す（#1421） |
 | 非アクティブペインの減光 | `apply_theme_all` が `[panes]` とハイコントラストから減光量を決め、`PaneManager::set_inactive_dim_alpha` で全ペインのビューへ配る（#1429） |
 | 2 画面分割 | 現状と異なれば `PaneLifecycleController::set_dual_mode` で切り替え |
 | ツリービュー | 現状と異なれば表示状態を更新し、レイアウト再計算後にパネルを再同期 |

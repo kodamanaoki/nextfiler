@@ -11,11 +11,13 @@ pub struct LayoutController;
 
 impl LayoutController {
     /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）の変更を、**タイマーを張り直す必要が
-    /// あるコントロール**へ配る（#679）。`WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` から呼ぶ。
+    /// あるコントロール**へ配る（#679）。`WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` と、
+    /// アプリ設定 `[theme] animations`（#1421）が変わったときの
+    /// [`apply_theme_all`](Self::apply_theme_all) から呼ぶ。
     ///
-    /// テーマ（[`apply_theme_all`](Self::apply_theme_all)）とは別経路にしてある — アニメーション
-    /// 可否は配色にもフォントにも DPI にも関係せず、こちらのために全コントロールの再構築を
-    /// 走らせる理由が無いため。
+    /// システム設定の経路をテーマとは別にしてあるのは、アニメーション可否が配色にもフォントにも
+    /// DPI にも関係せず、こちらのために全コントロールの再構築を走らせる理由が無いため
+    /// （アプリ設定のほうは設定ダイアログ由来なのでテーマ再適用と同時に起きる）。
     ///
     /// 購読者はタブバーのスピナーだけ。スピナーは「読み込み中はずっと回り続ける」ので、設定が
     /// 切り替わった時点でタイマーを止め／再開しないと次の読み込みまで反映されない。hover の
@@ -92,6 +94,16 @@ impl LayoutController {
                 config.inactive_pane_dim_alpha()
             };
             state.ui.pane_manager.set_inactive_dim_alpha(dim_alpha);
+        }
+
+        // アプリ内アニメーションの手動設定（#1421）を `motion` の写しへ流し込む。ここへ相乗り
+        // するのは、起動時・設定 OK・システム設定変更・DPI 変更がすべてこの関数を通るため
+        // （フェードの購読者は値を直接見るので配線は要らない）。**変わったときだけ**タイマーの
+        // 張り直しが要るスピナーへ配る。
+        if crate::presentation::motion::set_app_animations(
+            state.ui.theme_state.theme.animations_allowed(),
+        ) {
+            Self::refresh_animation_setting(state);
         }
 
         // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと

@@ -865,12 +865,58 @@ pub struct HistoryConfig {
 /// `AppConfig` 全体が既定へ落ちるのを防ぐため（#1289）。`mode` の既定は空文字だが、
 /// 解決側（`ThemeMode::from`）が未知の文字列を `System` へ倒すので、
 /// `[theme]` セクションごと無い場合と同じ挙動になる。
+///
+/// [`backdrop`](Self::backdrop) / [`animations`](Self::animations) も同じ規約で、
+/// 既定（空文字）と未知の値はどちらも `"auto"`＝**現行どおりの自動判定**になる（#1421）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub mode: String, // "system", "light", "dark"
     pub font_family: Option<String>,
     pub font_size: Option<i32>,
+    /// 半透明のシステムバックドロップ（メインウィンドウの Mica #822 と、ポップアップメニューの
+    /// Acrylic #853）を張るか。`"auto"`（既定）か `"off"`。
+    ///
+    /// `"off"` は**張れるのに張らない**という手動の逃げ道で、描画不具合・低スペック環境・
+    /// リモートデスクトップ等を想定する。`"auto"` でもハイコントラストと非対応 OS では
+    /// 自動的に無効になる（`docs/dev/specs/ui/theme.md` §2.5.2 / §2.7）。
+    pub backdrop: String,
+    /// アプリ内のアニメーション（hover のフェード #682 とタブのスピナー #679）を動かすか。
+    /// `"auto"`（既定）か `"off"`。
+    ///
+    /// `"off"` は OS の「アニメーションを表示する」を変えずにアプリだけ止めるための指定。
+    /// `"auto"` でもシステム設定（`SPI_GETCLIENTAREAANIMATION`）とハイコントラストでは
+    /// 自動的に止まる（同 §5.5.5）。
+    pub animations: String,
+}
+
+/// 描画効果の手動制御（#1421）で「無効」を意味する唯一の綴り。
+const EFFECT_OFF: &str = "off";
+
+/// 描画効果を許すか。`"off"`（大小文字は無視）だけが無効で、空文字・`"auto"`・未知の値は
+/// すべて自動判定へ倒す。
+///
+/// **綴りをここ 1 か所に閉じる。** 判定を消費側へ配ると、`backdrop` と `animations` で
+/// 受け付ける綴りが少しずつずれていく。
+fn effect_allowed(value: &str) -> bool {
+    !value.eq_ignore_ascii_case(EFFECT_OFF)
+}
+
+impl ThemeConfig {
+    /// 半透明のシステムバックドロップを張ってよいか（#1421）。
+    ///
+    /// ここが真でも、ハイコントラストと非対応 OS では実際には張らない。手動の `"off"` だけを
+    /// 表し、自動判定は [`Theme`](crate::presentation::theme::Theme) 側が持つ。
+    pub fn backdrop_allowed(&self) -> bool {
+        effect_allowed(&self.backdrop)
+    }
+
+    /// アプリ内アニメーションを動かしてよいか（#1421）。
+    ///
+    /// ここが真でも、システム設定（`SPI_GETCLIENTAREAANIMATION`）とハイコントラストでは止まる。
+    pub fn animations_allowed(&self) -> bool {
+        effect_allowed(&self.animations)
+    }
 }
 
 /// 起動時の更新チェック設定（#803）。`[update_check]` セクション。
@@ -1556,6 +1602,11 @@ show_tree_view = true
         assert_eq!(config.mode, "");
         assert_eq!(config.font_family, None);
         assert_eq!(config.font_size, None);
+        // 描画効果（#1421）の既定は空文字＝"auto"（現行どおりの自動判定）。
+        assert_eq!(config.backdrop, "");
+        assert_eq!(config.animations, "");
+        assert!(config.backdrop_allowed());
+        assert!(config.animations_allowed());
     }
 
     #[test]
@@ -1565,6 +1616,7 @@ show_tree_view = true
                 mode: "dark".to_string(),
                 font_family: Some("Consolas".to_string()),
                 font_size: Some(12),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1575,6 +1627,80 @@ show_tree_view = true
         assert_eq!(theme.mode, "dark");
         assert_eq!(theme.font_family, Some("Consolas".to_string()));
         assert_eq!(theme.font_size, Some(12));
+    }
+
+    /// 描画効果（#1421）で無効になるのは `"off"` だけ。大小文字は無視し、それ以外の綴りは
+    /// すべて自動判定（`"auto"`）へ倒す——`mode` が未知の文字列を `System` へ倒すのと同じ規約で、
+    /// 綴りを間違えた 1 行が「効果が消えた」に化けないようにする。
+    #[test]
+    fn theme_effects_are_only_disabled_by_off() {
+        for (value, allowed) in [
+            ("", true),
+            ("auto", true),
+            ("AUTO", true),
+            ("on", true),
+            ("なんでもない値", true),
+            ("off", false),
+            ("OFF", false),
+            ("Off", false),
+        ] {
+            let config = ThemeConfig {
+                backdrop: value.to_string(),
+                animations: value.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                config.backdrop_allowed(),
+                allowed,
+                "backdrop = {value:?} の解決"
+            );
+            assert_eq!(
+                config.animations_allowed(),
+                allowed,
+                "animations = {value:?} の解決"
+            );
+        }
+    }
+
+    /// 2 つの効果は独立している（片方を切っても、もう片方は自動判定のまま）。
+    #[test]
+    fn theme_effects_are_independent_of_each_other() {
+        let config = ThemeConfig {
+            backdrop: "off".to_string(),
+            ..Default::default()
+        };
+        assert!(!config.backdrop_allowed());
+        assert!(config.animations_allowed());
+    }
+
+    /// `[theme]` に描画効果だけを書いた設定ファイルが**実 `load()` 経路**（`toml::Value::try_into`）を
+    /// 通り、書いた値がそのまま効く。
+    ///
+    /// `ThemeConfig` は非 `Option` のフィールドを増やしたので、コンテナの `#[serde(default)]`
+    /// （#1289）が外れていると `mode` を書いていないこのファイルで `AppConfig` 全体が既定へ落ちる。
+    /// 「デシリアライズが成功したか」ではなく**書いた値が読めたか**を見る。
+    #[test]
+    fn theme_effects_survive_a_config_file_without_the_other_theme_keys() {
+        let toml_str = r#"
+version = 1
+language = "ja"
+
+[theme]
+backdrop = "off"
+animations = "off"
+"#;
+        let value: toml::Value = toml::from_str(toml_str).expect("TOML として読めること");
+        let config: AppConfig = value.try_into().expect("AppConfig へ変換できること");
+
+        assert_eq!(
+            config.language,
+            Some("ja".to_string()),
+            "他のキーが既定へ落ちていない"
+        );
+        let theme = config.theme.expect("[theme] が読めること");
+        assert!(!theme.backdrop_allowed());
+        assert!(!theme.animations_allowed());
+        assert_eq!(theme.mode, "", "書いていないキーはそのフィールドだけが既定");
     }
 
     #[test]

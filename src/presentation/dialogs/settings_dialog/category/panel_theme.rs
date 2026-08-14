@@ -15,20 +15,45 @@ use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 pub const ID_RADIO_THEME_SYSTEM: i32 = 500;
 pub const ID_RADIO_THEME_LIGHT: i32 = 501;
 pub const ID_RADIO_THEME_DARK: i32 = 502;
+pub const ID_THEME_EFFECTS_LABEL: i32 = 503;
+pub const ID_CHECK_THEME_BACKDROP: i32 = 504;
+pub const ID_CHECK_THEME_ANIMATIONS: i32 = 505;
+pub const ID_THEME_EFFECTS_DESC: i32 = 506;
 
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-const THEME_IDS: [i32; 3] = [
+/// 描画効果（#1421）の設定値。チェックが「自動判定に任せる」で、外すと強制的に切る。
+const EFFECT_AUTO: &str = "auto";
+const EFFECT_OFF: &str = "off";
+
+// 行送りは 96dpi 換算。ラジオは従来どおり 44/72/100 に置き、描画効果はその下へ足す。
+const MODE_LABEL: (i32, i32, i32, i32) = (16, 16, 120, 20);
+const MODE_SYSTEM: (i32, i32, i32, i32) = (16, 44, 160, 24);
+const MODE_LIGHT: (i32, i32, i32, i32) = (16, 72, 160, 24);
+const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
+const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, 460, 20);
+const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, 460, 24);
+const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, 460, 24);
+// 説明は 3 行ぶん取る（最も嵩む言語で決める。#1375 の watch パネルと同じ見積もり）。
+const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, 460, 68);
+
+const THEME_IDS: [i32; 7] = [
     ID_RADIO_THEME_SYSTEM,
     ID_RADIO_THEME_LIGHT,
     ID_RADIO_THEME_DARK,
+    ID_THEME_EFFECTS_LABEL,
+    ID_CHECK_THEME_BACKDROP,
+    ID_CHECK_THEME_ANIMATIONS,
+    ID_THEME_EFFECTS_DESC,
 ];
 
-/// テーマカテゴリのパネル。テーマモード（system/light/dark）のラジオボタンを保持する。
+/// テーマカテゴリのパネル。テーマモード（system/light/dark）のラジオボタンと、
+/// 描画効果の手動 OFF（#1421）のチェックボックスを保持する。
 ///
 /// テーマモードは `config.theme.mode` に、フォント設定（`font_family`/`font_size`）は
 /// `FontPanel` に分かれるが、いずれも `config.theme` を clone→変更→格納する。
@@ -39,6 +64,17 @@ pub struct ThemePanel {
     system: HWND,
     light: HWND,
     dark: HWND,
+    backdrop: HWND,
+    animations: HWND,
+}
+
+/// チェック状態を保存する文字列へ写す。**チェック＝`"auto"`**（自動判定に任せる）で、
+/// 外したときだけ `"off"`。
+///
+/// `"on"` を書かないのは、この設定が「必ず出す」ではなく「自動判定を殺さない」を意味するため
+/// （ハイコントラストや OS のアニメーション設定は `"auto"` でも効く）。
+fn effect_value(checked: bool) -> &'static str {
+    if checked { EFFECT_AUTO } else { EFFECT_OFF }
 }
 
 /// テーマパネルのコントロールを生成する。
@@ -52,14 +88,14 @@ pub fn create(
 
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-label"))
-        .rect(16, 16, 120, 20)
+        .rect(MODE_LABEL.0, MODE_LABEL.1, MODE_LABEL.2, MODE_LABEL.3)
         .build()?;
 
     let system = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-system"))
         .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 44, 160, 24)
+        .rect(MODE_SYSTEM.0, MODE_SYSTEM.1, MODE_SYSTEM.2, MODE_SYSTEM.3)
         .id(ID_RADIO_THEME_SYSTEM)
         .build()?;
 
@@ -67,7 +103,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-light"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 72, 160, 24)
+        .rect(MODE_LIGHT.0, MODE_LIGHT.1, MODE_LIGHT.2, MODE_LIGHT.3)
         .id(ID_RADIO_THEME_LIGHT)
         .build()?;
 
@@ -75,8 +111,58 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-dark"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 100, 160, 24)
+        .rect(MODE_DARK.0, MODE_DARK.1, MODE_DARK.2, MODE_DARK.3)
         .id(ID_RADIO_THEME_DARK)
+        .build()?;
+
+    // 描画効果の手動 OFF（#1421）。ラジオのグループはここで切る（`WS_GROUP` を付けないと
+    // 矢印キーの巡回にチェックボックスまで巻き込まれる）。
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-theme-effects-label"))
+        .rect(
+            EFFECTS_LABEL.0,
+            EFFECTS_LABEL.1,
+            EFFECTS_LABEL.2,
+            EFFECTS_LABEL.3,
+        )
+        .id(ID_THEME_EFFECTS_LABEL)
+        .build()?;
+
+    let backdrop = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-theme-effects-backdrop"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(
+            EFFECTS_BACKDROP.0,
+            EFFECTS_BACKDROP.1,
+            EFFECTS_BACKDROP.2,
+            EFFECTS_BACKDROP.3,
+        )
+        .id(ID_CHECK_THEME_BACKDROP)
+        .build()?;
+
+    let animations = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-theme-effects-animations"))
+        .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(
+            EFFECTS_ANIMATIONS.0,
+            EFFECTS_ANIMATIONS.1,
+            EFFECTS_ANIMATIONS.2,
+            EFFECTS_ANIMATIONS.3,
+        )
+        .id(ID_CHECK_THEME_ANIMATIONS)
+        .build()?;
+
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-theme-effects-description"))
+        .rect(
+            EFFECTS_DESC.0,
+            EFFECTS_DESC.1,
+            EFFECTS_DESC.2,
+            EFFECTS_DESC.3,
+        )
+        .id(ID_THEME_EFFECTS_DESC)
         .build()?;
 
     unsafe {
@@ -88,6 +174,21 @@ pub fn create(
         SendMessageW(system, BM_SETCHECK, Some(WPARAM(sys_chk)), Some(LPARAM(0)));
         SendMessageW(light, BM_SETCHECK, Some(WPARAM(light_chk)), Some(LPARAM(0)));
         SendMessageW(dark, BM_SETCHECK, Some(WPARAM(dark_chk)), Some(LPARAM(0)));
+
+        // 初期状態は解決側と同じ述語で決める（"auto" も未知の値も空欄もチェック済み＝自動判定）。
+        let check = |on: bool| if on { BST_CHECKED } else { BST_UNCHECKED };
+        SendMessageW(
+            backdrop,
+            BM_SETCHECK,
+            Some(WPARAM(check(theme_config.backdrop_allowed()))),
+            Some(LPARAM(0)),
+        );
+        SendMessageW(
+            animations,
+            BM_SETCHECK,
+            Some(WPARAM(check(theme_config.animations_allowed()))),
+            Some(LPARAM(0)),
+        );
     }
 
     DialogHelper::apply_font_to_controls(parent, &THEME_IDS, h_font);
@@ -97,6 +198,8 @@ pub fn create(
         system,
         light,
         dark,
+        backdrop,
+        animations,
     }))
 }
 
@@ -121,27 +224,109 @@ impl SettingsPanel for ThemePanel {
         };
         let mut theme = config.theme.clone().unwrap_or_default();
         theme.mode = mode.to_string();
+        theme.backdrop = effect_value(is_checked(self.backdrop)).to_string();
+        theme.animations = effect_value(is_checked(self.animations)).to_string();
         config.theme = Some(theme);
     }
 
     fn reposition(&self, dpi: u32) {
-        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+        let place = |ctrl: HWND, r: (i32, i32, i32, i32)| unsafe {
+            let _ = SetWindowPos(
+                ctrl,
+                None,
+                s(r.0, dpi),
+                s(r.1, dpi),
+                s(r.2, dpi),
+                s(r.3, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        };
         unsafe {
-            for (hwnd, y) in [(self.system, 44), (self.light, 72), (self.dark, 100)] {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    s(16, dpi),
-                    s(y, dpi),
-                    s(160, dpi),
-                    s(24, dpi),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            for (id, rect) in [
+                (ID_THEME_EFFECTS_LABEL, EFFECTS_LABEL),
+                (ID_THEME_EFFECTS_DESC, EFFECTS_DESC),
+            ] {
+                if let Ok(ctrl) = GetDlgItem(Some(self.container), id) {
+                    place(ctrl, rect);
+                }
             }
         }
+        place(self.system, MODE_SYSTEM);
+        place(self.light, MODE_LIGHT);
+        place(self.dark, MODE_DARK);
+        place(self.backdrop, EFFECTS_BACKDROP);
+        place(self.animations, EFFECTS_ANIMATIONS);
     }
 
     fn apply_font(&self, font: HFONT) {
         DialogHelper::apply_font_to_controls(self.container, &THEME_IDS, font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::ThemeConfig;
+
+    /// チェックの有無が保存値へ写り、**その保存値を解決側がそのまま読む**（#1420 / #1375 と同じ形）。
+    ///
+    /// パネルが `"on"` のような自分だけの綴りを書くと、解決側（`ThemeConfig::*_allowed`）が
+    /// 「未知＝auto」へ倒すので、外したチェックが次の起動で戻る。往復で縛る。
+    #[test]
+    fn the_written_value_is_the_effective_value() {
+        for checked in [true, false] {
+            let config = ThemeConfig {
+                backdrop: effect_value(checked).to_string(),
+                animations: effect_value(checked).to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                config.backdrop_allowed(),
+                checked,
+                "チェック {checked} が backdrop へ往復すること"
+            );
+            assert_eq!(
+                config.animations_allowed(),
+                checked,
+                "チェック {checked} が animations へ往復すること"
+            );
+        }
+    }
+
+    /// コントロールが縦に重ならず、ボタン領域より上に収まっている（#867 / #1375 と同型）。
+    #[test]
+    fn controls_do_not_overlap_and_fit_above_the_buttons() {
+        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+
+        let rows = [
+            ("テーマのラベル", MODE_LABEL),
+            ("システム", MODE_SYSTEM),
+            ("ライト", MODE_LIGHT),
+            ("ダーク", MODE_DARK),
+            ("描画効果のラベル", EFFECTS_LABEL),
+            ("半透明の背景", EFFECTS_BACKDROP),
+            ("アニメーション", EFFECTS_ANIMATIONS),
+            ("描画効果の説明", EFFECTS_DESC),
+        ];
+        for pair in rows.windows(2) {
+            let (upper_name, upper) = pair[0];
+            let (lower_name, lower) = pair[1];
+            assert!(
+                upper.1 + upper.3 <= lower.1,
+                "{upper_name}（y={}..{}）が {lower_name}（y={}）に食い込んでいる",
+                upper.1,
+                upper.1 + upper.3,
+                lower.1
+            );
+        }
+
+        let bottom = EFFECTS_DESC.1 + EFFECTS_DESC.3;
+        assert!(
+            bottom <= BUTTON_AREA_TOP,
+            "最下端 {bottom} が OK/キャンセルの領域（{BUTTON_AREA_TOP}）へはみ出している"
+        );
     }
 }

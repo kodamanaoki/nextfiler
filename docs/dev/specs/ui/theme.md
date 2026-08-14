@@ -29,6 +29,8 @@ pub struct ThemeConfig {
     pub mode: String,                // "system" | "light" | "dark"
     pub font_family: Option<String>, // None ならタイプランプ既定の面
     pub font_size: Option<i32>,      // pt 指定。None ならタイプランプ既定の px サイズ
+    pub backdrop: String,            // "auto" | "off"（#1421, §2.7）
+    pub animations: String,          // "auto" | "off"（#1421, §5.5.5）
 }
 ```
 
@@ -39,9 +41,14 @@ TOML 表現例:
 mode = "dark"
 font_family = "Consolas"
 font_size = 12
+backdrop = "auto"
+animations = "auto"
 ```
 
-`theme` が `None` の場合は既定値（`mode="system"`, フォント未指定）で動作する。
+`theme` が `None` の場合は既定値（`mode="system"`, フォント未指定, 描画効果は `"auto"`）で
+動作する。`backdrop` / `animations` は **`"off"`（大小文字は無視）だけが無効**で、空文字・
+`"auto"`・未知の綴りはすべて自動判定へ倒す（`mode` が未知の文字列を `System` へ倒すのと同じ
+規約。解決は `ThemeConfig::backdrop_allowed` / `animations_allowed` の 2 つだけが持つ）。
 
 `font_family` / `font_size` が未指定のときは Windows 11 のタイプランプ既定を使う
 （`presentation/theme/typography.rs`）。面は用途に応じて `Segoe UI Variable Text`（本文・
@@ -161,7 +168,8 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 
 | 装飾 | ハイコントラストでの扱い |
 | --- | --- |
-| Mica（`DWMWA_SYSTEMBACKDROP_TYPE` ＋フレーム延長） | 張らない。`apply_window_frame_attributes` が延長 0 で `false` を返し、非対応 OS と同じ不透明帯へ落ちる |
+| Mica（`DWMWA_SYSTEMBACKDROP_TYPE` ＋フレーム延長） | 張らない。`apply_window_frame_attributes` が延長 0 で `false` を返し、非対応 OS と同じ不透明帯へ落ちる（設定 `backdrop = "off"` も同じ経路。§2.7） |
+| ポップアップメニューの Acrylic（#853） | 張らない。`MenuPopupStyle::backdrop` が偽になり、地を不透明で塗る（同上） |
 | 角丸（バックプレート・タブ上辺・DriveBar の島） | 半径 0 |
 | hover / pressed のバックプレート（ツールバー・パンくず・タブ・DriveBar・一覧の未選択行） | 塗らず、`hover_stroke` の 1px 枠で示す |
 | 選択行 / 選択タブ | 面は残す（`COLOR_HIGHLIGHT`）。前景は `selection_text` / `tab_selected_text_color` へ切り替える |
@@ -236,6 +244,38 @@ hover を枠にするのは、**前景色を差し替えられない箇所があ
 
 - プレビューペインで `IPreviewHandler`（#849）がホストする実プレビュー内容（PDF 等）の配色は
   ハンドラー側の領分。ホストが描くプレースホルダーは追随する（#1109）。
+
+---
+
+## 2.7 描画効果の手動制御（#1421）
+
+2.5.2 と 5.5.5 の無効化は**自動判定**（ハイコントラスト・OS の対応可否・システムのアニメーション
+設定）で、利用者が手で切る口は無かった。`[theme] backdrop` / `[theme] animations`（1.2）は
+そこへ「張れるのに張らない」を足す。描画が乱れる環境・低スペック機・リモートデスクトップ
+のための逃げ道で、**既定 `"auto"` は現行の挙動そのまま**。
+
+| 設定 | `"off"` で止まるもの | 判定を持つ場所 |
+| --- | --- | --- |
+| `backdrop` | メインウィンドウの Mica（#822）＋ヘッダー帯のフレーム延長、ポップアップメニューの Acrylic（#853） | `Theme::backdrop_requested()` |
+| `animations` | hover のフェード（#682）、タブの読み込みスピナーの回転（#679） | `motion::animations_enabled()` |
+
+**判定は 1 つずつしか置かない。**
+
+- `Theme::backdrop_requested()` が「手動設定 ∧ ハイコントラストでない」を畳んで持ち、
+  `apply_window_frame_attributes` と `MenuPopupStyle::from_theme` の両方がそこを見る。
+  ハイコントラストを消費側で二重に見ると、片方だけ直したときに条件が割れる
+  （Mica は切れたのにメニューだけ透ける、という状態を作らない）。
+- アニメーションは `motion` にシステム設定とアプリ設定を**別々の写し**で持ち、
+  `animations_enabled()` がその論理積を返す。1 つに畳むと `WM_SETTINGCHANGE` の
+  `refresh_from_system` がアプリ設定を上書きし、OS のアクセント変更ひとつで
+  「切ったはずのアニメーションが復活する」。
+
+反映は再起動不要（5.2 の経路にそのまま乗る）。`backdrop` は `apply_theme_all` が
+`apply_window_frame_attributes` を呼び直す時点で切り替わり（`DWMSBT_NONE` を明示的に入れるので、
+実行中に切っても直前の `DWMSBT_MAINWINDOW` が残らない）、`animations` は同じ関数が
+`motion::set_app_animations` へ流し込む。フェードの購読者は値を直接見るので配線は要らないが、
+**タイマーを張り直す必要があるスピナーだけ**は値が変わったときに
+`LayoutController::refresh_animation_setting` で配る。
 
 ---
 
@@ -338,8 +378,14 @@ pub struct ThemeState {
 
 ### 5.1 テーマパネル
 
-`src/presentation/dialogs/settings_dialog/category/panel_theme.rs`。System / Light / Dark のラジオボタンで構成。
-初期状態は `config.theme.mode` を読んで該当ボタンをチェックする。OK まで設定には反映しない。
+`src/presentation/dialogs/settings_dialog/category/panel_theme.rs`。System / Light / Dark のラジオボタンと、
+描画効果（2.7）のチェックボックス 2 つで構成。初期状態は `config.theme` を読んで該当ボタンを
+チェックする。OK まで設定には反映しない。
+
+**チェック済み＝`"auto"`**（自動判定に任せる）で、外したときだけ `"off"` を書く。`"on"` を書かないのは、
+この設定が「必ず出す」ではなく「自動判定を殺さない」を意味するため。初期状態の判定にも
+`ThemeConfig::backdrop_allowed` / `animations_allowed` をそのまま使い、パネルと解決側で
+`"off"` の綴りの解釈が割れないようにする。
 
 フォント（`font_family` / `font_size`）は同じ `[theme]` セクションだが**別パネル**
 （`panel_font.rs` の `FontPanel`）が持つ。両パネルとも `config.theme` を clone→変更→格納する
@@ -351,7 +397,8 @@ pub struct ThemeState {
 ```text
 1. 設定ダイアログ OK
      各パネルの SettingsPanel::write_to_config(&mut config) を index 順に呼ぶ
-       ThemePanel → config.theme.mode / FontPanel → config.theme.font_family, font_size
+       ThemePanel → config.theme.mode / .backdrop / .animations
+       FontPanel  → config.theme.font_family, font_size
      config_store.save(&config) で TOML 保存（保存に失敗したら 2 へ進まない）
 2. post_app_message(main_window, AppMessage::SettingsChanged)   // WM_APP_DISPATCH で搬送
 3. メインウィンドウ（main_window/app_messages.rs）が受信
@@ -366,17 +413,20 @@ pub struct ThemeState {
    ハイコントラストをここで読み直す）
 2. `dark_mode::set_preferred_app_mode()` / `flush_menu_themes()` でアプリ全体ポリシーとメニューを更新
    （ハイコントラスト中は設定が `Dark` でも `FORCE_LIGHT` を渡す。§2.5.3）
-3. `dialog_theme::publish()` でダイアログ側（#903, §4.5）へ設定モードとアクセントを流し込む
-4. `theme.apply_window_frame_attributes()` でタイトルバーの明暗と Mica（ヘッダー帯のフレーム延長）を切替。
+3. `motion::set_app_animations()` へ `[theme] animations`（§2.7）を流し込み、**変わったときだけ**
+   `refresh_animation_setting` でスピナーのタイマーを張り直す
+4. `dialog_theme::publish()` でダイアログ側（#903, §4.5）へ設定モードとアクセントを流し込む
+5. `theme.apply_window_frame_attributes()` でタイトルバーの明暗と Mica（ヘッダー帯のフレーム延長）を切替。
    戻り値（Mica 受理可否）を `header_mica_active` へ保持し、親クライアント領域を `InvalidateRect` する
-   （子に覆われない帯の隙間は、明示的に無効化しないと旧色が残る）
-5. 既存フォント 3 本を破棄し、`create_font()`（本文）/ `create_system_menu_font()`（メニュー）/
+   （子に覆われない帯の隙間は、明示的に無効化しないと旧色が残る）。`backdrop = "off"` では
+   ハイコントラストと同じ経路へ落ちて `false` になる
+6. 既存フォント 3 本を破棄し、`create_font()`（本文）/ `create_system_menu_font()`（メニュー）/
    `create_text_font(TextStyle::Caption)`（補助情報）で再生成
-6. 各コントロール（ListView / TabControl / TreeView / StatusBar / AddressBar / Breadcrumb /
+7. 各コントロール（ListView / TabControl / TreeView / StatusBar / AddressBar / Breadcrumb /
    Toolbar / DriveBar）へ配色・フォントを適用。自前描画のもの（タブ・パンくず・コマンドバー＋
    DriveBar）には DPI も併せて渡し、ヘッダー帯に載るパンくずとコマンドバーには Mica の実効値
    （`header_mica_effective()`。Omnibar 編集中は `false`, #833）を配る
-7. 自前描画で `HWND` を別に持つもの（トースト #1108 / プレビューホスト #1109）へ配色を配る。
+8. 自前描画で `HWND` を別に持つもの（トースト #1108 / プレビューホスト #1109）へ配色を配る。
    親クライアント領域の無効化は子ウィンドウへ伝播しないため、受け取った側が自身を無効化する。
    プレビューホストへは DPI も同じ 1 点で渡す（余白・詳細ストリップ高も DPI から出るため, #1126）
 
@@ -459,6 +509,9 @@ decelerate ⇄ accelerate で入れ替わった瞬間に同じ進捗が別の濃
   張り直しが要るスピナー（#679）だけが従来どおり `refresh_animation_setting` で配られる。
 - **ハイコントラスト**（2.5.2）。この配色の hover は面ではなく 1px 枠なので、色を補間しても
   淡く現れる代わりに違う色の枠が出るだけでフェードにならない。
+- **アプリ設定 `[theme] animations = "off"`**（2.7）。OS の設定を変えずにアプリだけ止めたい場合の
+  逃げ道で、`motion::set_app_animations` が写しへ流し込む。システム設定とは別々の写しに持ち、
+  `animations_enabled` がその論理積を返すため、`WM_SETTINGCHANGE` で復活しない。
 
 ### 5.5.6 対象外
 

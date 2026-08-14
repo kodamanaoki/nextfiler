@@ -986,6 +986,11 @@ settings-theme-label = テーマ
 settings-theme-system = システム
 settings-theme-light = ライト
 settings-theme-dark = ダーク
+# 描画効果の手動制御（#1421）
+settings-theme-effects-label = 描画効果
+settings-theme-effects-backdrop = 半透明の背景（Mica・Acrylic）を使う
+settings-theme-effects-animations = アニメーションを使う
+settings-theme-effects-description = チェックを外すと、ウィンドウとメニューの背景を不透明にし、ホバーの色変化やタブの回転を止めます。描画の乱れる環境やリモートデスクトップでの逃げ道です。チェックしたままでも、ハイコントラストや Windows の「アニメーションを表示する」の設定には従います。
 settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
