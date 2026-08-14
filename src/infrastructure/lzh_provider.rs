@@ -689,17 +689,27 @@ mod tests {
     }
 
     /// ファイル名単体の置換規則も選ばれたコードページに追随する（`decode_path_bytes` と同じ穴）。
+    ///
+    /// **`'_'` を含むかでは測らない。** 置換してしまった `0x5F` が先行バイトの後続として
+    /// 別の 1 文字に化けると、結果に `'_'` は現れず「置換していない」と見分けが付かない
+    /// （変異検証で実際に緑のまま通った）。置換が起きていないことは**バイト列をそのまま
+    /// 復号した結果と一致するか**で見る。
     #[test]
     fn test_decode_filename_single_replacement_follows_the_code_page() {
         let bytes: &[u8] = &[0xA8, 0x5C, b'a'];
 
-        assert!(
-            decode_filename_single(bytes, &cp932()).contains('_'),
+        let via_cp932 = decode_filename_single(bytes, &cp932());
+        assert_eq!(
+            via_cp932,
+            format!("{}_a", crate::infrastructure::code_page::decode(&[0xA8], 932)),
             "CP932 では 0x5C は単独の区切り＝ _ へ置換"
         );
-        assert!(
-            !decode_filename_single(bytes, &CodePageDecoder::new(936)).contains('_'),
-            "GBK では 0xA8 0x5C で 1 文字＝置換してはいけない"
+
+        let gbk = CodePageDecoder::new(936);
+        assert_eq!(
+            decode_filename_single(bytes, &gbk),
+            gbk.decode(bytes),
+            "GBK では 0xA8 0x5C で 1 文字＝置換せずそのまま復号すべき"
         );
     }
 
