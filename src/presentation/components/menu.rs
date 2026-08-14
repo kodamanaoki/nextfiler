@@ -361,6 +361,13 @@ define_menu_ids! {
     /// パレットから呼ぶ。[`IDM_NAV_BACK`] と対。
     IDM_NAV_FORWARD;
 
+    /// `Ctrl+←`: 一つ前の有効ドライブのルートへ移動する（#1491、あふw の `Ctrl+←` 相当）。
+    /// 対象は [`FileSystem::list_drives`](crate::domain::file_system::FileSystem::list_drives)
+    /// が返す一覧＝ドライブバーに並ぶのと同じ集合で、端は巡回する。
+    IDM_NAV_PREV_DRIVE;
+    /// `Ctrl+→`: 一つ次の有効ドライブのルートへ移動する（#1491）。[`IDM_NAV_PREV_DRIVE`] と対。
+    IDM_NAV_NEXT_DRIVE;
+
     /// 選択項目を指すショートカット（`.lnk`）をカレントフォルダーへ作成する（#882）。
     /// Ctrl+Shift ドロップ（#590）と同じ生成経路・同じ命名規則（`<元名> - ショートカット.lnk`、
     /// 衝突時は連番）で、宛先だけが「アクティブペインのカレント」に固定される。ローカル FS 限定。

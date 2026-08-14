@@ -41,6 +41,14 @@ dispatch_commands! {
         NavigationController::navigate_go_forward(state, window, active_idx);
     }
 
+    // ===== 前後の有効ドライブへの巡回（#1491）=====
+    menu::IDM_NAV_PREV_DRIVE => {
+        NavigationController::cycle_drive(state, window, false);
+    }
+    menu::IDM_NAV_NEXT_DRIVE => {
+        NavigationController::cycle_drive(state, window, true);
+    }
+
     // ===== 2 ペインのパス同期（#869）=====
     menu::IDM_PANE_SYNC_TO_OTHER => {
         NavigationController::sync_pane_path(state, window, true);

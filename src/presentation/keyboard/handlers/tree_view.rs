@@ -286,8 +286,9 @@ mod tests {
     ///
     /// リスト側（`list_view` の
     /// `pass_through_keys_are_stolen_only_on_an_exact_default_binding`）と対の固定。**ツリーの
-    /// `←` / `→`（折りたたみ / 展開）は矢印の中でも特に失うと痛い**ので、既定表のままでは
-    /// 1 つも奪われないことをこちら側でも見る。奪われるのは `Any` スコープのタブ操作だけ。
+    /// `←` / `→`（折りたたみ / 展開）は矢印の中でも特に失うと痛い**ので、**単押しと `Shift`
+    /// 併用は 1 つも奪われない**ことをこちら側でも見る。奪われるのは `Any` スコープの
+    /// `Ctrl` 段だけ——タブ操作（#878）とドライブ巡回（#1491）で、どちらも完全一致のときに限る。
     #[test]
     fn pass_through_keys_are_stolen_only_on_an_exact_default_binding() {
         for vkey in [
@@ -308,8 +309,13 @@ mod tests {
                         handler.handle(vkey, ctrl, &state, &msg, &provider),
                         provider.take_sent(),
                     );
-                    let is_tab_op = ctrl && !shift && (vkey == VK_PRIOR.0 || vkey == VK_NEXT.0);
-                    let expected = if is_tab_op {
+                    let is_ctrl_binding = ctrl
+                        && !shift
+                        && (vkey == VK_PRIOR.0
+                            || vkey == VK_NEXT.0
+                            || vkey == VK_LEFT.0
+                            || vkey == VK_RIGHT.0);
+                    let expected = if is_ctrl_binding {
                         Outcome::Forward(vkey)
                     } else {
                         Outcome::PassThrough
