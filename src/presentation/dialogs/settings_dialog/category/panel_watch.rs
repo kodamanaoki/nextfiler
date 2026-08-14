@@ -33,15 +33,20 @@ pub const ID_WATCH_MAX_ITEMS_EDIT: i32 = 1404;
 pub const ID_WATCH_EXCLUDES_LABEL: i32 = 1405;
 pub const ID_WATCH_EXCLUDES_EDIT: i32 = 1406;
 
-// 行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。説明は英語のほうが嵩むので 3 行ぶん取る。
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 68);
-const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 88, 460, 20);
-const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 110, 120, 24);
-const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 142, 460, 20);
-const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 164, 120, 24);
-const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 196, 460, 40);
+// 行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。
+//
+// 説明は **4 行ぶん**取る。3 行ぶん（68）で切ったところ、実機の日本語で 4 行目
+//（「…使ってください（保存されません）。」）が枠の下端で切れ、次のラベルに食い込んだ
+// （migemo パネルが #867 で踏んだのと同じ見積もり誤り）。文言のほうも短くしてあるが、
+// 高さは**最も嵩む言語**で決める——英語は 1 行あたりの文字数が多いぶん行数が増えやすい。
+const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
+const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
+const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 130, 120, 24);
+const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 20);
+const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 184, 120, 24);
+const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 216, 460, 40);
 // 1 行 1 パターンの複数行入力。OK/キャンセルの領域（446）の手前で止める。
-const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 240, 460, 180);
+const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 260, 460, 180);
 
 const ALL_IDS: [i32; 7] = [
     ID_WATCH_DESC_LABEL,
