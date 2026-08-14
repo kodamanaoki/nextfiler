@@ -815,7 +815,8 @@ mod tests {
         let window = HWND(std::ptr::null_mut());
 
         for (current, expect_listing) in [("C:\\", false), ("C:\\test", true)] {
-            let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]).with_drives(vec!["C:\\"]));
+            let fs =
+                Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]).with_drives(vec!["C:\\"]));
             let mut state = create_test_state_with_fs(fs);
             install_noop_job_manager(&mut state);
             NavigationController::set_path(
