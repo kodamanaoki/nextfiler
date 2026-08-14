@@ -648,7 +648,7 @@ fn test_declares_permanent_delete() {
 
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────
 
-/// ブラウザ用 URL は `files.get` の `webViewLink` をそのまま使う。
+/// ブラウザー用 URL は `files.get` の `webViewLink` をそのまま使う。
 /// ID からの合成（`open?id=`）ではドキュメント種別ごとの正しいエディター URL にならない。
 #[test]
 fn browser_url_uses_web_view_link() {
@@ -692,7 +692,7 @@ fn browser_url_errors_without_web_view_link() {
     assert!(fs.browser_url(&PathBuf::from("gdrive://ABC")).is_err());
 }
 
-/// Google Drive は Office 直リンクを持たないため、実行は必ずブラウザ経路へ落ちる（#858）。
+/// Google Drive は Office 直リンクを持たないため、実行は必ずブラウザー経路へ落ちる（#858）。
 /// `document_url` は API を叩かずに即 `Err` であること（無駄な往復を作らない）。
 #[test]
 fn document_url_is_unavailable() {

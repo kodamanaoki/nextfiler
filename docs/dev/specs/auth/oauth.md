@@ -22,7 +22,7 @@ Google Drive / Dropbox / Box）に共通の OAuth 2.0 認可コードフロー�
 [1] code_verifier 生成 (32バイトランダム → Base64URL)          ※PKCE 使用時のみ利用
 [2] code_challenge 生成 (SHA-256(verifier) → Base64URL)        ※PKCE 使用時のみ利用
 [3] TCP リスナー起動（ランダムポート or サービス固定ポート）
-[4] 認証URL構築 → ShellExecuteW でブラウザを開く
+[4] 認証URL構築 → ShellExecuteW でブラウザーを開く
         {authorize エンドポイント}
         ?client_id=...&response_type=code&redirect_uri=http://localhost:{port}
         &scope=...[&code_challenge={challenge}&code_challenge_method=S256][&追加パラメーター]

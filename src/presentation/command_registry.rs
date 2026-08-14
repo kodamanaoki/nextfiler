@@ -761,8 +761,8 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-path",
         menu_key: Some("menu-copy-path"),
         glyph: Some(glyph::COPY),
-        // 既定のキー割当を持たない（#1288）。かつての `V` は #855 で登録ビューア
-        // （`IDM_FILE_VIEW`）へ明け渡した。`accel-copy-path` を残すと、`V` を押すとビューアが
+        // 既定のキー割当を持たない（#1288）。かつての `V` は #855 で登録ビューアー
+        // （`IDM_FILE_VIEW`）へ明け渡した。`accel-copy-path` を残すと、`V` を押すとビューアーが
         // 起動するのに「フルパスのコピー (V)」と表示される。**ftl の行だけ消すのでは不足**で、
         // `tr` は失敗せず `No localization for id: "accel-copy-path"` を画面へ出す（実測）。
         // `[keybindings]` の `copy_path` で割り当て直せる（`accel-*` は手書きの既定表記なので、
@@ -781,7 +781,7 @@ pub const COMMANDS: &[Command] = &[
         name_key: "cmd-copy-name",
         menu_key: Some("menu-copy-name"),
         glyph: Some(glyph::COPY),
-        // 同上（#1288）。かつての `Shift+V` は `V`（ビューア）への修飾フォールバックになった。
+        // 同上（#1288）。かつての `Shift+V` は `V`（ビューアー）への修飾フォールバックになった。
         accel_key: None,
         aliases: &["file-name"],
         in_palette: true,
@@ -1298,7 +1298,7 @@ pub const COMMANDS: &[Command] = &[
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        // 「ビューアが登録済みか」はここで見ない。有効条件は `CommandContext` の組み立てで
+        // 「ビューアーが登録済みか」はここで見ない。有効条件は `CommandContext` の組み立てで
         // 評価され、そこはメニューを開くたび・選択が変わるたびに通るホットパスなので、
         // config の読み込みを混ぜてはいけない（#1266）。未登録の判定は実行時にトーストで返す。
         enabled: needs_target,
@@ -2681,7 +2681,7 @@ mod tests {
     // ===== `accel_key` と実際のキー束縛の整合（#1288）=====
     //
     // `accel-*` は手書きのキー表記なので、束縛を動かしても自動では追随しない。#855 で `V` を
-    // 登録ビューアへ移した際に `accel-copy-path = V` が取り残され、コマンドバーの「…」には
+    // 登録ビューアーへ移した際に `accel-copy-path = V` が取り残され、コマンドバーの「…」には
     // 別コマンドのキーを名乗る `すべて選択␉Home` が出ていた。以下 3 本で機械的に見張る。
 
     /// `BINDINGS` に対応する束縛を持たないまま掲載してよい `accel_key` の許可リスト。

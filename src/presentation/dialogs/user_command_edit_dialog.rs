@@ -452,7 +452,7 @@ impl DialogHandler for DialogState {
 
 /// 実行ファイルを選ぶファイルオープンダイアログ。キャンセルは `None`。
 ///
-/// フィルターに `.bat` / `.cmd` を載せないのはビューア（#855）と同じ理由——`CreateProcessW`
+/// フィルターに `.bat` / `.cmd` を載せないのはビューアー（#855）と同じ理由——`CreateProcessW`
 /// が実行を契約として保証するのは実行イメージだけで、バッチが `lpApplicationName = None`
 /// 経由で動くのは文書化されていないフォールバックにすぎない。手で書くこと自体は妨げない。
 fn browse_executable(parent: HWND) -> Option<String> {

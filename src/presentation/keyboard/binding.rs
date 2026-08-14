@@ -172,7 +172,7 @@ pub const BINDINGS: &[Binding] = &[
     b(Chord::plain(KEY_CARET), Scope::Any, menu::IDM_PIN_FOLDER),
     b(Chord::plain(KEY_Z), Scope::Any, menu::IDM_EDIT_UNDO),
     b(Chord::plain(KEY_Y), Scope::Any, menu::IDM_EDIT_REDO),
-    // 登録ビューアで開く（#855）。FD / あふ流の `V` = View。`X`（関連付け実行）・`E`（編集）
+    // 登録ビューアーで開く（#855）。FD / あふ流の `V` = View。`X`（関連付け実行）・`E`（編集）
     // とは独立した閲覧専用アプリの枠で、対象はフォーカス中の単一ファイル。
     //
     // この `V` はもともとパスのテキストコピー（#863）が持っていた。#855 は #863 より先に
@@ -248,7 +248,7 @@ pub const BINDINGS: &[Binding] = &[
         menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG,
     ),
     b(Chord::plain(KEY_BACKSLASH), Scope::Any, menu::IDM_NAV_ROOT),
-    // 履歴の戻る / 進む（#1037）。Explorer / ブラウザ標準の `Alt+←` / `Alt+→`。実行先は
+    // 履歴の戻る / 進む（#1037）。Explorer / ブラウザー標準の `Alt+←` / `Alt+→`。実行先は
     // マウスのサイドボタン（#900）と同じ `IDM_NAV_BACK` / `IDM_NAV_FORWARD` で、対象は
     // アクティブペイン。Alt 併用のため `WM_SYSKEYDOWN` 経由で届く（[`intercept_alt_in_view`]）。
     b(Chord::alt(VK_LEFT.0), Scope::Any, menu::IDM_NAV_BACK),
@@ -1329,7 +1329,7 @@ mod tests {
     fn path_copy_commands_have_no_default_binding() {
         // パス / 名前 / フォルダーパスのコピー（#863）はメニュー・パレット専用。
         //
-        // `V` / `Shift+V` は #855 でビューアへ明け渡した。既定キーは無いが、レジストリに
+        // `V` / `Shift+V` は #855 でビューアーへ明け渡した。既定キーは無いが、レジストリに
         // 居るので `[keybindings]` で好きな chord へ割り当て直せる（そちらは
         // `every_registry_command_can_be_bound` が担保する）。`copy-parent-path` は #1530 まで
         // カタログ非掲載で割当もできなかった。ここは「既定表へ戻っていないこと」だけを見る。

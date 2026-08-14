@@ -273,7 +273,7 @@ https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/file.xlsx
 
 ### `resolve_onedrive_id_query(url)` — ポータル URL の解決
 
-OneDrive/SharePoint のブラウザ URL には `?id=` クエリが付くことがある:
+OneDrive/SharePoint のブラウザー URL には `?id=` クエリが付くことがある:
 
 ```
 https://onedrive.live.com/?id=%2FDocuments%2Ffolder

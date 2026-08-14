@@ -215,7 +215,7 @@ pub enum AppError {
     #[error("Failed to permanently delete {0} item(s) from the Recycle Bin")]
     RecycleBinDeleteFailed(usize),
 
-    /// 外部アプリ（デスクトップ Office / 既定ブラウザ）の起動に失敗した（#857）。
+    /// 外部アプリ（デスクトップ Office / 既定ブラウザー）の起動に失敗した（#857）。
     /// 文字列は起動しようとした URI スキーム（`ms-excel` 等）。スキーム未登録＝
     /// 対象アプリ未インストールが主因のため、操作はブロックせずトーストで知らせる。
     #[error("Failed to open externally: {0}")]
@@ -244,7 +244,7 @@ pub enum AppError {
     #[error("No trustworthy program to launch elevated")]
     ElevationUntrusted,
 
-    /// 外部アプリ／ブラウザで開くための URL をそもそも用意できない（#858）。
+    /// 外部アプリ／ブラウザーで開くための URL をそもそも用意できない（#858）。
     /// アーカイブ内など Web URL を持たない場所の項目や、URL を解決できなかった項目。
     /// 「起動を試みて失敗した」[`AppError::ExternalOpenFailed`] とは区別する。
     /// 実行が無反応に見えるのを防ぐための通知専用で、操作自体はブロックしない。

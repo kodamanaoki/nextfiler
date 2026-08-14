@@ -430,7 +430,7 @@ unsafe extern "system" fn toast_wnd_proc(
                     && let Err(e) =
                         crate::infrastructure::external_open::open_uri(&uri, Some(hwnd.0 as isize))
                 {
-                    // 既定ブラウザが開けなくてもトーストは閉じる。ここで通知を重ねない。
+                    // 既定ブラウザーが開けなくてもトーストは閉じる。ここで通知を重ねない。
                     log::warn!("failed to open toast click uri {uri}: {e}");
                 }
                 let _ = KillTimer(Some(hwnd), TOAST_TIMER_ID);

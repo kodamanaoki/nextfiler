@@ -105,7 +105,7 @@ fn parse_onedrive_path_impl(path: &Path) -> (String, String) {
             (url_prefix, item_path)
         } else if host.contains("-my.sharepoint.com") {
             // ポータル URL (例: https://tenant-my.sharepoint.com/my) の場合、
-            // /my はブラウザのポータルパスであり実際のフォルダーではないためルートとして扱う。
+            // /my はブラウザーのポータルパスであり実際のフォルダーではないためルートとして扱う。
             let portal_segments = ["my", "_layouts", "_api"];
             let item_path = if segments
                 .first()
@@ -119,7 +119,7 @@ fn parse_onedrive_path_impl(path: &Path) -> (String, String) {
             (format!("https://{}", host), item_path)
         } else {
             // Consumer OneDrive (onedrive.live.com)
-            // ブラウザの ?id= から展開されたパスは /personal/{user_id}/{items...} の形式になる。
+            // ブラウザーの ?id= から展開されたパスは /personal/{user_id}/{items...} の形式になる。
             // personal/{user_id} はドライブコンテナを表すため item_path から除外する。
             let item_path = if segments.first().map(|s| s.as_str()) == Some("personal")
                 && segments.len() >= 2
@@ -496,7 +496,7 @@ async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<St
         })
 }
 
-/// 項目の Graph `webUrl`（ブラウザ表示用の実 URL）を取得する。
+/// 項目の Graph `webUrl`（ブラウザー表示用の実 URL）を取得する。
 async fn fetch_item_web_url(
     fs: &GraphFileSystem<OneDriveProvider>,
     item_path: &str,
@@ -572,10 +572,10 @@ impl GraphProvider for OneDriveProvider {
         ))
     }
 
-    /// Business / SharePoint は項目パスがそのままブラウザで開ける（既定のまま）。
+    /// Business / SharePoint は項目パスがそのままブラウザーで開ける（既定のまま）。
     ///
     /// 個人用の項目パスは内部 locator なので、Graph の `webUrl` を取りに行く（#858）。
-    /// `d.docs.live.net` の直リンクはブラウザで開くと認証を求められるため流用できない。
+    /// `d.docs.live.net` の直リンクはブラウザーで開くと認証を求められるため流用できない。
     fn browser_url(&self, fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         if self.drive_type == OneDriveType::Business {
             return item_path_as_url::<Self>(path);

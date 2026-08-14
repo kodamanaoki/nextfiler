@@ -13,15 +13,15 @@
 //! |---|---|---|
 //! | ローカル / UNC | ネイティブ物理パス（`C:\dir\a.txt`） | Explorer・コマンドライン |
 //! | アーカイブ | `archive:///C:/a.zip!/dir/f.txt` | NextFiler のアドレスバー |
-//! | OneDrive / SharePoint / Dropbox | 保持している `https://…`（元々 webUrl） | ブラウザ・アドレスバー |
-//! | Google Drive | `https://drive.google.com/open?id=…` | ブラウザ |
-//! | Box | `https://app.box.com/{file,folder}/…` | ブラウザ |
-//! | WebDAV | `https://host/path`（`davs://` を素の HTTP(S) URL へ） | ブラウザ |
+//! | OneDrive / SharePoint / Dropbox | 保持している `https://…`（元々 webUrl） | ブラウザー・アドレスバー |
+//! | Google Drive | `https://drive.google.com/open?id=…` | ブラウザー |
+//! | Box | `https://app.box.com/{file,folder}/…` | ブラウザー |
+//! | WebDAV | `https://host/path`（`davs://` を素の HTTP(S) URL へ） | ブラウザー |
 //! | SFTP / FTP / FTPS | `sftp://user@host:22/path` 等のスキーム URL | NextFiler のアドレスバー |
 //!
-//! Google Drive と Box は ID から Web URL を**合成**するため、ブラウザでは開けるが NextFiler の
+//! Google Drive と Box は ID から Web URL を**合成**するため、ブラウザーでは開けるが NextFiler の
 //! アドレスバーへは貼り戻せない（`https://drive.google.com/open?id=…` → `gdrive://` の復元には
-//! API 往復が要る）。逆にアーカイブと SFTP/FTP はブラウザで開ける形式が存在しないため、
+//! API 往復が要る）。逆にアーカイブと SFTP/FTP はブラウザーで開ける形式が存在しないため、
 //! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
 //! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
 
@@ -129,14 +129,14 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
         // アーカイブ内はネイティブ表記（`C:\a.zip\f.txt`）にすると存在しないパスになるため、
         // アドレスバーへ貼り戻せる正規 URL を使う。
         VirtualPath::Archive { .. } => vpath.to_canonical_url(),
-        // これらは VirtualPath が保持している値がそもそも webUrl。ブラウザでもアドレスバーでも
+        // これらは VirtualPath が保持している値がそもそも webUrl。ブラウザーでもアドレスバーでも
         // そのまま通る。
         VirtualPath::OneDrive { url }
         | VirtualPath::SharePoint { url }
         | VirtualPath::Dropbox { url } => url.clone(),
         VirtualPath::GoogleDrive { segments } => google_drive_web_url(last_segment_id(segments)),
         VirtualPath::Box { segments } => box_web_url(last_segment_id(segments), is_dir),
-        // WebDAV は中身が素の HTTP(S) なので、ブラウザで開ける URL へ戻す。
+        // WebDAV は中身が素の HTTP(S) なので、ブラウザーで開ける URL へ戻す。
         VirtualPath::WebDav {
             host,
             port,
@@ -144,7 +144,7 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
             secure,
             ..
         } => webdav_web_url(host, *port, path, *secure),
-        // SFTP / FTP / FTPS はブラウザで開ける形式が無い。人間可読でアドレスバーへ貼り戻せる
+        // SFTP / FTP / FTPS はブラウザーで開ける形式が無い。人間可読でアドレスバーへ貼り戻せる
         // スキーム URL をそのまま使う。検索ロケーション（`search://`）も同様。
         _ => vpath.address_bar_path(),
     }
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn webdav_becomes_plain_http_url() {
-        // `davs://` はブラウザが解釈できないので素の HTTPS へ。ユーザー名は落とす。
+        // `davs://` はブラウザーが解釈できないので素の HTTPS へ。ユーザー名は落とす。
         let vp = VirtualPath::WebDav {
             host: "example.com".into(),
             port: 8443,
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn sftp_keeps_scheme_url() {
-        // ブラウザで開ける形式が無いので、アドレスバーへ貼り戻せるスキーム URL のまま。
+        // ブラウザーで開ける形式が無いので、アドレスバーへ貼り戻せるスキーム URL のまま。
         let vp = VirtualPath::Sftp {
             host: "example.com".into(),
             port: 22,

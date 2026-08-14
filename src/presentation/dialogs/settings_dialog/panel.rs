@@ -33,7 +33,7 @@ pub trait SettingsPanel {
     fn apply_font(&self, _font: HFONT) {}
 
     /// WM_COMMAND を処理したら `true` を返す（未処理なら `false`）。
-    /// ボタン等を持つパネル（登録フォルダー・ビューア）でのみオーバーライドする。
+    /// ボタン等を持つパネル（登録フォルダー・ビューアー）でのみオーバーライドする。
     fn on_command(&self, _window: HWND, _id: i32) -> bool {
         false
     }

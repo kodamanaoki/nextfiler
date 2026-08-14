@@ -699,7 +699,7 @@ mod tests {
         );
     }
 
-    /// `.lnk` として読めない中身（別形式のファイル）は `Unresolved`（＝従来経路 ＝ ブラウザ）。
+    /// `.lnk` として読めない中身（別形式のファイル）は `Unresolved`（＝従来経路 ＝ ブラウザー）。
     #[test]
     fn falls_back_when_remote_bytes_are_not_a_shortcut() {
         let _com = ComScope::new();

@@ -348,7 +348,7 @@ impl AuthToken {
 
 /// トークンプロバイダー trait（方式非依存）
 pub trait AuthTokenProvider: Send + Sync {
-    /// 対話的ログイン（ブラウザ起動等）
+    /// 対話的ログイン（ブラウザー起動等）
     fn login(
         &self,
         config: &AuthConfig,

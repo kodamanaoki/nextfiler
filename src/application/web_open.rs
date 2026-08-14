@@ -1,6 +1,6 @@
 //! クラウド上のファイルを外部で開くための URI を決める（#857 / #858 / #1063）。
 //!
-//! OS シェルで実行できないクラウドの項目は、デスクトップ Office かブラウザのどちらかへ
+//! OS シェルで実行できないクラウドの項目は、デスクトップ Office かブラウザーのどちらかへ
 //! 渡す。この振り分けは 2 か所から必要になる:
 //!
 //! 1. ペイン内で項目を Enter したとき（presentation の `FileExecuteController`）
@@ -19,11 +19,11 @@ use std::path::Path;
 ///
 /// - Office 対象拡張子かつ `document_url()` の直リンクが取れる → `ms-excel:ofe|u|<url>` 等。
 ///   デスクトップ Office が開き、編集・保存が本体へ反映される。
-/// - そうでなければ `browser_url()`（＝既定ブラウザで表示）。
+/// - そうでなければ `browser_url()`（＝既定ブラウザーで表示）。
 ///
 /// 拡張子の判定を先に済ませるのは、直リンクの取得に API 往復を要する FS（個人用 OneDrive）で、
 /// Office 対象外のファイルまでその往復を発生させないため。`document_url()` の失敗は
-/// ブラウザ経路が残っているので通知せずフォールバックする。
+/// ブラウザー経路が残っているので通知せずフォールバックする。
 ///
 /// URL を解決できないときのエラーは [`AppError::ExternalOpenUnavailable`] へ**正規化する**。
 /// provider 固有エラー（`GoogleDriveError` 等）は `severity()` が `Blocking` でモーダル
@@ -108,7 +108,7 @@ mod tests {
         );
     }
 
-    /// 直リンクでない URL（`Doc.aspx` の Web ビューアー）は Office へ渡さずブラウザへ落とす。
+    /// 直リンクでない URL（`Doc.aspx` の Web ビューアー）は Office へ渡さずブラウザーへ落とす。
     /// 包むと Office が「コマンドを認識できなかった」で失敗する。
     #[test]
     fn falls_back_to_browser_when_document_url_is_not_direct() {
@@ -124,7 +124,7 @@ mod tests {
         );
     }
 
-    /// `document_url()` が失敗してもブラウザ経路が残っているので通知しない。
+    /// `document_url()` が失敗してもブラウザー経路が残っているので通知しない。
     #[test]
     fn falls_back_to_browser_when_document_url_fails() {
         let path = PathBuf::from(DOC_URL);

@@ -275,7 +275,7 @@ impl ArchiveProvider for XarArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        // TODO: エントリ内容の読み取り（ビューア表示・ネストアーカイブ展開に使用）
+        // TODO: エントリ内容の読み取り（ビューアー表示・ネストアーカイブ展開に使用）
         todo!()
     }
 

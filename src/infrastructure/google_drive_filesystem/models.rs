@@ -22,7 +22,7 @@ pub struct DriveFile {
     pub modified_time: Option<String>,
     #[serde(default)]
     pub parents: Vec<String>,
-    /// ブラウザで開くための URL（#858）。`fields` に含めて要求したときだけ返る。
+    /// ブラウザーで開くための URL（#858）。`fields` に含めて要求したときだけ返る。
     #[serde(rename = "webViewLink", default)]
     pub web_view_link: Option<String>,
 }

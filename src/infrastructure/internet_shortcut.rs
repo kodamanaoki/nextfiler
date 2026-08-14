@@ -25,7 +25,7 @@ const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
 /// NextFiler でブラウズできるクラウドを指していれば [`ShortcutTarget::Location`]、それ以外
 /// （一般 Web URL / 構文でファイルと判る共有リンク / `URL=` を欠く・壊れた `.url` / 読めない）は
 /// [`ShortcutTarget::Unresolved`] を返し、呼び出し側は従来どおり `.url` 自体をシェルへ委譲する
-/// （＝既定ブラウザが開く）。
+/// （＝既定ブラウザーが開く）。
 ///
 /// **`Location` は「候補」であって、フォルダーだと確定したわけではない。** 正規 URL が
 /// フォルダーかファイルかは URL の構文からは決められないため、確定は
@@ -33,7 +33,7 @@ const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
 /// リンク先の FS へ `get_item()` を投げて行う（ここは FS を持たない）。
 ///
 /// `.lnk` と違い [`ShortcutTarget::Broken`] は返さない。リンク切れかどうかもリンク先の FS しか
-/// 知らず、到達できないリンクはジョブ側で `Unresolved` へ落ちてブラウザで開かれる。
+/// 知らず、到達できないリンクはジョブ側で `Unresolved` へ落ちてブラウザーで開かれる。
 pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
     let Some(content) = read_shortcut_text(url_path) else {
         return ShortcutTarget::Unresolved;
@@ -47,12 +47,12 @@ pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
 /// リモート FS 上の `.url`（一時ファイルへ落としたもの）のリンク先を解決する（#1062）。
 ///
 /// ローカル版との違いは**一般 Web URL の扱い**だけ。ローカルでは `Unresolved` を返して `.url`
-/// 自体をシェルへ委ねれば埋め込み URL がブラウザで開くが、リモートでは `.url` 自体をシェルへ
+/// 自体をシェルへ委ねれば埋め込み URL がブラウザーで開くが、リモートでは `.url` 自体をシェルへ
 /// 渡せないため、同じことをすると従来経路が開くのは**リンクファイルその物**（クラウドなら
 /// その `browser_url()`、アーカイブなら「開く先が無い」トースト）になり、リンク先へ到達
 /// できない。そこで解析した URL を [`ShortcutTarget::WebUrl`] として呼び出し側まで運ぶ。
 ///
-/// ブラウザへ直接渡すのは `http` / `https` に限る（[`is_browser_openable_url`]）。それ以外は
+/// ブラウザーへ直接渡すのは `http` / `https` に限る（[`is_browser_openable_url`]）。それ以外は
 /// [`ShortcutTarget::Unresolved`] で従来経路へ落とす。
 pub fn resolve_remote_internet_shortcut(url_path: &Path) -> ShortcutTarget {
     let Some(content) = read_shortcut_text(url_path) else {
@@ -116,7 +116,7 @@ mod tests {
         }
     }
 
-    /// 一般 Web URL の `.url` は従来経路（＝ブラウザ）へ落とす。
+    /// 一般 Web URL の `.url` は従来経路（＝ブラウザー）へ落とす。
     #[test]
     fn resolves_generic_web_url_as_unresolved() {
         let dir = tempfile::tempdir().unwrap();

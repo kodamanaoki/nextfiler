@@ -925,7 +925,7 @@ fn browser_url_is_synthesized_from_the_item_id() {
     );
 }
 
-/// Box は Office 直リンクを持たないため、実行は必ずブラウザ経路へ落ちる（#858）。
+/// Box は Office 直リンクを持たないため、実行は必ずブラウザー経路へ落ちる（#858）。
 #[test]
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://api.box.com/2.0");

@@ -754,7 +754,7 @@ fn live_digest_authentication_is_negotiated() {
 ///
 /// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=1` — 直リンクを出すはず（HTTPS なら検証できる証明書
 ///   ＋匿名、平文なら匿名）
-/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=0` — ブラウザへ倒すはず（TOFU でだけ受理した証明書、
+/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=0` — ブラウザーへ倒すはず（TOFU でだけ受理した証明書、
 ///   または資格情報が要るサーバー）
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
@@ -790,7 +790,7 @@ fn live_platform_trust_gates_the_office_direct_link() {
     );
     assert!(
         web.browser_url(&sample).is_ok(),
-        "ブラウザ経路は接続の形に関わらず残る（無反応にしない）"
+        "ブラウザー経路は接続の形に関わらず残る（無反応にしない）"
     );
 
     match std::env::var("NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK").as_deref() {

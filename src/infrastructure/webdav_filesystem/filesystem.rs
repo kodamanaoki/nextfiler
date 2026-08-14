@@ -418,7 +418,7 @@ impl FileSystem for WebDavFileSystem {
 // ─── WebOpenableFileSystem トレイト実装（#1030）───────────────────────────
 
 /// WebDAV の項目 URL は `https://{host}[:{port}]/{path}` という**拡張子で終わる直リンク**
-/// なので、ブラウザ用（`browser_url`）とデスクトップ Office 用（`document_url`）が同じ
+/// なので、ブラウザー用（`browser_url`）とデスクトップ Office 用（`document_url`）が同じ
 /// URL になる（SharePoint / OneDrive for Business と同型）。
 ///
 /// Office のデスクトップ版は WebDAV エンドポイントを直接開いて編集・保存まで行える
@@ -439,7 +439,7 @@ impl FileSystem for WebDavFileSystem {
 /// | HTTPS（同上）+ Basic | 401 のまま諦める。`Authorization` を一度も送らない（#1035） |
 /// | HTTPS + TOFU でだけ受理した証明書 | **TLS ハンドシェイクで切断**。サーバーへリクエストが 1 本も届かない |
 ///
-/// 成立する側だけを Office 経路に載せ、他はすべて `browser_url` へ倒す。ブラウザは 401 なら
+/// 成立する側だけを Office 経路に載せ、他はすべて `browser_url` へ倒す。ブラウザーは 401 なら
 /// 認証を尋ね、証明書が怪しければ警告を出すので、**どう転んでも画面に何かが出る**（実機で確認）。
 ///
 /// HTTPS を判別できるのは、TOFU とは別に Windows 証明書ストアでの連鎖検証をハンドシェイク中に
@@ -471,7 +471,7 @@ impl WebOpenableFileSystem for WebDavFileSystem {
 /// デスクトップ Office が自力で開けると分かっている接続か（#1030 / #1035）。
 ///
 /// 上の表を式にしたもの。判断材料はすべて接続時に確定済みの値で、ネットワークにも触れない。
-/// 迷ったら偽（＝ブラウザ経路）に倒す — 誤って真を返すと、失敗を検出できないまま空の Office が
+/// 迷ったら偽（＝ブラウザー経路）に倒す — 誤って真を返すと、失敗を検出できないまま空の Office が
 /// 起動して終わる。
 fn office_can_open(secure: bool, has_credentials: bool, platform_trusted: bool) -> bool {
     // 認証が要るサーバーはスキームを問わず開けない。Office の `ofe|u|` 経路は
@@ -710,8 +710,8 @@ mod tests {
         assert!(fs.as_web_openable().is_some());
     }
 
-    /// ブラウザ用 URL は接続の形に関わらず出す（401 ならブラウザが認証を尋ねて開ける）。
-    /// 資格情報は URL に載せない（`https://user@host/` はブラウザ側で警告・除去の対象）。
+    /// ブラウザー用 URL は接続の形に関わらず出す（401 ならブラウザーが認証を尋ねて開ける）。
+    /// 資格情報は URL に載せない（`https://user@host/` はブラウザー側で警告・除去の対象）。
     #[tokio::test]
     async fn test_browser_url_is_a_direct_link_without_credentials() {
         let server = mockito::Server::new_async().await;
@@ -736,7 +736,7 @@ mod tests {
     /// Excel が `LOCK` → `GET` → `PROPFIND` → `UNLOCK` で開けることを確認済み（#1030）。
     ///
     /// 併せて、その URL が Office URI へ包める形であることも押さえる（包めなければ
-    /// 実行はブラウザ経路へ落ち、#1030 の目的である「デスクトップ Office で開く」が消える）。
+    /// 実行はブラウザー経路へ落ち、#1030 の目的である「デスクトップ Office で開く」が消える）。
     #[tokio::test]
     async fn test_document_url_is_offered_for_anonymous_server() {
         let server = mockito::Server::new_async().await;
@@ -754,11 +754,11 @@ mod tests {
         );
     }
 
-    /// 平文 HTTP かつ資格情報ありのときは Office 直リンクを伏せ、ブラウザ経路へ倒す（#1030）。
+    /// 平文 HTTP かつ資格情報ありのときは Office 直リンクを伏せ、ブラウザー経路へ倒す（#1030）。
     ///
     /// Windows の WebDAV クライアントは既定（`BasicAuthLevel = 1`）で平文 HTTP に Basic を
     /// 送らず、Digest も尋ねずに諦める。`ShellExecuteW` は成功してしまうので失敗を検出できず、
-    /// 空の Excel が出て終わる（実機で確認）。ブラウザなら 401 で認証を尋ねて開ける。
+    /// 空の Excel が出て終わる（実機で確認）。ブラウザーなら 401 で認証を尋ねて開ける。
     #[tokio::test]
     async fn test_document_url_is_suppressed_for_authenticated_plain_http() {
         let server = mockito::Server::new_async().await;
@@ -774,7 +774,7 @@ mod tests {
         );
         assert!(
             fs.browser_url(path).is_ok(),
-            "ブラウザ経路は残す（無反応にしない）"
+            "ブラウザー経路は残す（無反応にしない）"
         );
     }
 
@@ -859,7 +859,7 @@ mod tests {
         );
         let path = Path::new("/dav/Book 1.xlsx");
         assert!(fs.document_url(path).is_err());
-        assert!(fs.browser_url(path).is_ok(), "ブラウザ経路は残す");
+        assert!(fs.browser_url(path).is_ok(), "ブラウザー経路は残す");
     }
 
     /// 判定表（#1030 / #1035）をそのまま固定する。実機で確かめた組み合わせなので、

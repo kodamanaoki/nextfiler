@@ -152,7 +152,7 @@ Google Drive 連携は **Bring-your-own credentials 方式**である。ユー�
 > (`dpapi_secret_store::resolve_or_migrate_google_drive_secret`)。
 
 未登録（`client_id` または `client_secret` が欠落）の状態で Google Drive ログイン／`gdrive://` への遷移を
-行うと、`AppError::CredentialsNotConfigured` により設定ダイアログへ誘導する案内が表示され、ブラウザ認証は
+行うと、`AppError::CredentialsNotConfigured` により設定ダイアログへ誘導する案内が表示され、ブラウザー認証は
 開始されない。
 
 > [!NOTE]
@@ -241,14 +241,14 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ） |
 | タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PATCH /files/{id}` `{ "modifiedTime": ... }`（更新日時のみ。作成/アクセス日時は非対応） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
-| ブラウザ URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink` |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink` |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Google Drive にデスクトップ Office 用の直リンクは無い |
 
 ### 5.1.1 ファイルの実行（外部オープン、#858）
 
 Google Drive 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
 `WebOpenableFileSystem` を提供する。デスクトップ Office 用の直リンクは持たないので
-`document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザ経路**
+`document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザー経路**
 （`browser_url` を `ShellExecuteW` で既定ハンドラーへ）に落ちる。Google ドキュメント／
 スプレッドシート等は Web エディターで開く。
 

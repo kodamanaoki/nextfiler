@@ -26,7 +26,7 @@ use crate::presentation::dialogs::user_command_edit_dialog::UserCommandEditDialo
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はダイアログ全体で一意にする（#855）。1000 番台はビューアが使用中。
+// コントロール id はダイアログ全体で一意にする（#855）。1000 番台はビューアーが使用中。
 pub const ID_UC_DESC_LABEL: i32 = 1100;
 pub const ID_UC_LISTBOX: i32 = 1101;
 pub const ID_UC_BTN_ADD: i32 = 1102;

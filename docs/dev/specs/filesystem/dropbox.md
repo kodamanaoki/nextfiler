@@ -193,14 +193,14 @@ POST /files/list_folder
 | ファイル作成 | `create_file` | ✅ 実装済 | `POST /files/upload`（空コンテンツ） |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | Dropbox API v2 は更新日時の直接設定に未対応のため `Ok(())` を返すのみ（実変更なし） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | `Ok(())` を返すのみ（実変更なし） |
-| ブラウザ URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスから合成） |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスから合成） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Dropbox にデスクトップ Office 用の直リンクは無い |
 
 ### 5.1.1 ファイルの実行（外部オープン、#858）
 
 Dropbox 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
 `WebOpenableFileSystem` を提供する。デスクトップ Office 用の直リンクは持たないので
-`document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザ経路**
+`document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザー経路**
 に落ちる。
 
 Dropbox の項目パスは元々 `https://www.dropbox.com/home/{path}` なので API 往復は要らない。

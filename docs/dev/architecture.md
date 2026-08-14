@@ -84,12 +84,12 @@ src/
 │   ├── smb_connection_service.rs  # SMB 接続のユースケース
 │   ├── tree_item_model.rs         # ツリービュー用アイテムモデル
 │   ├── unique_name.rs             # 生成物の一意名解決（`New File (2)` 等）
-│   ├── web_open.rs                # クラウド項目を Office / ブラウザのどちらで開くかの振り分け
+│   ├── web_open.rs                # クラウド項目を Office / ブラウザーのどちらで開くかの振り分け
 │   └── wildcard.rs                # ワイルドカードパターン → 正規表現の共通変換
 ├── domain/                         # ドメイン層
 │   ├── archive_provider.rs        # ArchiveProvider トレイト・ArchiveEntry・拡張子判定
 │   ├── auth.rs                    # 認証関連ドメインモデル
-│   ├── cloud_web_url.rs           # クラウド項目 → ブラウザ用 Web URL の変換
+│   ├── cloud_web_url.rs           # クラウド項目 → ブラウザー用 Web URL の変換
 │   ├── config.rs                  # 設定データモデル
 │   ├── connection_profile.rs      # 接続プロファイル（SFTP/FTP/WebDAV）と永続化トレイト
 │   ├── connection_provider.rs     # 接続型FS のプロトコル固有点を切り出すトレイト
@@ -167,7 +167,7 @@ src/
 │   ├── system_icon.rs             # システムイメージリストのアイコン索引解決
 │   ├── shortcut.rs / internet_shortcut.rs # `.lnk` / `.url` の解決実装
 │   ├── shell_new.rs               # 「新規作成」テンプレートの列挙・生成
-│   ├── external_open.rs           # 外部アプリ／既定ブラウザで URI を開く
+│   ├── external_open.rs           # 外部アプリ／既定ブラウザーで URI を開く
 │   ├── terminal_launch.rs         # ターミナル起動（OS の既定のターミナル アプリに従う）
 │   ├── registry.rs                # Windows レジストリ読み取りの共有ラッパ
 │   ├── single_instance.rs         # シングルインスタンス化 + 名前付きパイプ IPC（+ pipe / protocol）
@@ -305,7 +305,7 @@ src/
 | `connection_provider.rs` | 接続型（非HTTP）FS のプロトコル固有点を切り出すトレイト（#890）      |
 | `onedrive_models.rs` / `sharepoint_models.rs` | OneDrive / SharePoint の API レスポンスモデル          |
 | `shortcut.rs` / `internet_shortcut.rs` | `.lnk` / `.url` のリンク先解決の抽象と `.url` の解釈（#1054 / #1055） |
-| `office_uri.rs` / `cloud_web_url.rs` | Office URI（`ms-excel:` 等）の組み立てと、クラウド項目 → ブラウザ用 Web URL の変換（#857 / #858） |
+| `office_uri.rs` / `cloud_web_url.rs` | Office URI（`ms-excel:` 等）の組み立てと、クラウド項目 → ブラウザー用 Web URL の変換（#857 / #858） |
 | `shell_new.rs`        | シェルの「新規作成」テンプレートのモデル（#884）                       |
 | `drop_target.rs`      | ドロップ可否判定（D&D とメニュー経由のコピー/移動で共用）              |
 | `fs_boundary_path.rs` | FS 境界のディレクトリパスへ子の名前を連結する規約（#1079）             |
@@ -355,7 +355,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `batch_rename.rs`              | 一括リネームのヘッドレス中核（ルール適用・新旧名算出・衝突検出・一括 Undo 用の逆操作構築、#934） |
 | `folder_compare.rs` / `folder_sync.rs` | 2 ペイン間のフォルダー比較判定（#861）と、それを使った再帰同期の差分算出（#940） |
 | `preview.rs`                   | プレビュー描画基盤の抽象層（Win32 非依存の型と純粋ロジック、#795）                                                                    |
-| `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザのどちらで開くかの振り分け（#857 / #858 / #1063） |
+| `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザーのどちらで開くかの振り分け（#857 / #858 / #1063） |
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
 | `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マークで共用）とワイルドカード → 正規表現の変換 |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
@@ -454,7 +454,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `async_utils.rs`                            | クラウド FS の非同期 HTTP を同期の `FileSystem` 契約へ橋渡しする（`block_on_async`） |
 | `fs_boundary.rs` / `transfer_utils.rs` / `temp_spill.rs` | FS 境界のパス規約の表明（#963）、クロスFS 転送の共通処理、仮想 FS の実体を一時ファイルへ書き出す処理（#849 / #1062） |
 | `preview_resolver.rs` / `thumbnail.rs` / `system_icon.rs` | プレビュー解決（WIC / `IPreviewHandler`、#795 / #849）、サムネイル生成（`IShellItemImageFactory`、#534）、アイコン索引解決 |
-| `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | `.lnk` / `.url` のリンク先解決、「新規作成」テンプレートの列挙・生成（#884）、外部アプリ／既定ブラウザでの URI オープン（#857） |
+| `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | `.lnk` / `.url` のリンク先解決、「新規作成」テンプレートの列挙・生成（#884）、外部アプリ／既定ブラウザーでの URI オープン（#857） |
 | `terminal_launch.rs`                        | 現在フォルダーを作業ディレクトリにしたターミナル起動。Windows Terminal → `pwsh` → `powershell` の順にフォールバックする（#877）。OS の「既定のターミナル アプリ」に Windows Terminal 以外が**明示的に選ばれている**ときは先頭候補を飛ばし、ホストの選択を OS のコンソール引き渡しに委ねる（#1503） |
 | `registry.rs` / `com_scope.rs`              | Windows レジストリ読み取りの共有ラッパ（#1071）と COM アパートメント初期化の RAII ガード |
 | `single_instance.rs` (`single_instance/`)   | シングルインスタンス化と名前付きパイプ IPC（#487）           |
@@ -597,7 +597,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `folder_compare_dialog.rs` / `sync_preview_dialog.rs` | フォルダー比較の条件指定（#861）と同期差分のプレビュー（#940） |
 | `property_dialog.rs`                                  | ファイルプロパティ表示ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
 | `timestamp_dialog.rs`                                 | タイムスタンプ変更ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
-| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ（外観/表示/ビューア/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box の各パネル） |
+| `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ（外観/表示/ビューアー/フォント/言語/テーマ/ブックマーク/クラウド/Google Drive/Box の各パネル） |
 | `auth_dialog.rs`                                      | OAuth 認証ダイアログ                               |
 | `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | クラウド接続の一覧・編集                |
 | `sharepoint_site_dialog.rs`                           | SharePoint サイト入力ダイアログ                    |

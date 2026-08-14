@@ -1257,7 +1257,7 @@ fn test_address_bar_business_onedrive_url() {
 
 #[test]
 fn test_onedrive_live_browser_url_uses_viewid_as_item_id() {
-    // onedrive.live.com のブラウザ URL は viewid (アイテム ID) で items/{id} 形式に変換される
+    // onedrive.live.com のブラウザー URL は viewid (アイテム ID) で items/{id} 形式に変換される
     let url = "https://onedrive.live.com/?id=%2Fpersonal%2F351b05e83ae50a44%2FDocuments%2FTemp&viewid=ac138648%2D6f91%2D469f%2D943e%2D65bdee723b46&view=0";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
@@ -1287,7 +1287,7 @@ fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
 
 #[test]
 fn test_onedrive_portal_url_with_id_query() {
-    // ブラウザのポータルURL（?id= クエリパラメータ付き）を正規のパスに変換する
+    // ブラウザーのポータルURL（?id= クエリパラメータ付き）を正規のパスに変換する
     // 例: SharePoint のフォルダーを開いたときのURLを L コマンドで貼り付けた場合
     let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
     let result = VirtualPath::from_string(url);

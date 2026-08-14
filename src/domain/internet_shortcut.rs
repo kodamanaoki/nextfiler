@@ -55,7 +55,7 @@ pub fn parse_internet_shortcut(content: &str) -> Option<String> {
 /// その [`VirtualPath`] を返す。
 ///
 /// 対象は SharePoint / OneDrive / Dropbox の 3 つ（Google Drive / Box は本モジュール冒頭の
-/// とおり対象外）。一般 Web URL は `None` になり、呼び出し側はブラウザへ落とす。
+/// とおり対象外）。一般 Web URL は `None` になり、呼び出し側はブラウザーへ落とす。
 ///
 /// **`from_string` に渡す前に URL の実ホストを照合する**（[`is_cloud_host`]）。`from_string` の
 /// クラウド判定は URL 全体への `contains()` なので、
@@ -86,7 +86,7 @@ pub fn cloud_location_for_url(url: &str) -> Option<VirtualPath> {
     (!is_definitely_file(target_url)).then_some(vpath)
 }
 
-/// 解析した URL を**そのままブラウザへ渡してよい**か（#1062）。
+/// 解析した URL を**そのままブラウザーへ渡してよい**か（#1062）。
 ///
 /// ローカルの `.url` はシェルに丸投げするのでスキームの選別も OS 任せでよいが、リモート上の
 /// `.url` は `.url` 自体をシェルへ渡せず、こちらが解析した URL を直接 `ShellExecuteW` に
@@ -130,7 +130,7 @@ fn is_cloud_host(url: &str) -> bool {
 /// 正規 URL については何も判定しない（`false` を返す）。末尾セグメントの拡張子で推測する手も
 /// あるが、`README` のような拡張子なしファイルをフォルダーと誤判定し、遷移して列挙エラーに
 /// なる。逆に拡張子なしをファイル扱いにすると**拡張子を持たない通常のフォルダー**が軒並み
-/// ブラウザ行きになり本機能が成立しない。構文では決着しないため、正規 URL は
+/// ブラウザー行きになり本機能が成立しない。構文では決着しないため、正規 URL は
 /// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
 /// リンク先の FS へ `get_item()` を投げて実体で確定させる。
 fn is_definitely_file(url: &str) -> bool {
@@ -281,7 +281,7 @@ mod tests {
         ));
     }
 
-    /// 一般 Web URL は遷移対象にしない（従来どおりブラウザで開く）。
+    /// 一般 Web URL は遷移対象にしない（従来どおりブラウザーで開く）。
     #[test]
     fn rejects_generic_web_urls() {
         assert_eq!(cloud_location_for_url("https://example.com"), None);
@@ -306,7 +306,7 @@ mod tests {
     /// `VirtualPath::from_string` のクラウド判定は URL 全体への `contains()` なので、
     /// リダイレクト URL のクエリに OneDrive の URL が入っているだけで OneDrive と解釈される。
     /// `.url` の中身は他人が作ったファイルから来るため、ここを通すと一般 Web URL が
-    /// ペイン遷移（→ 列挙エラー）へ流れ、「一般 Web URL はブラウザ」の受け入れ条件が壊れる。
+    /// ペイン遷移（→ 列挙エラー）へ流れ、「一般 Web URL はブラウザー」の受け入れ条件が壊れる。
     #[test]
     fn rejects_urls_whose_host_is_not_cloud() {
         assert_eq!(
@@ -342,7 +342,7 @@ mod tests {
     ///
     /// 以前は末尾セグメントの拡張子で推測していたが、`README` のような拡張子なしファイルを
     /// フォルダーと誤判定して遷移し、列挙エラーになった。逆に拡張子なしをファイル扱いにすると
-    /// 拡張子を持たない**通常のフォルダー**が軒並みブラウザ行きになり本機能が成立しない。
+    /// 拡張子を持たない**通常のフォルダー**が軒並みブラウザー行きになり本機能が成立しない。
     /// 構文では決着しないので推測そのものをやめた。
     #[test]
     fn returns_canonical_urls_as_candidates_regardless_of_extension() {
@@ -377,7 +377,7 @@ mod tests {
             cloud_location_for_url("https://1drv.ms/f/c/1a2b3c/AbCdEf"),
             Some(VirtualPath::OneDrive { .. })
         ));
-        // ドキュメントの共有リンク（`:x:` = Excel、`:w:` = Word）はブラウザへ。
+        // ドキュメントの共有リンク（`:x:` = Excel、`:w:` = Word）はブラウザーへ。
         assert_eq!(
             cloud_location_for_url("https://contoso.sharepoint.com/:x:/s/Team/Ec_AbC123?e=xYz"),
             None
@@ -388,7 +388,7 @@ mod tests {
         );
     }
 
-    /// リモート `.url` から直接ブラウザへ渡してよいのは通常の Web リンクだけ（#1062）。
+    /// リモート `.url` から直接ブラウザーへ渡してよいのは通常の Web リンクだけ（#1062）。
     #[test]
     fn accepts_only_http_urls_for_direct_browser_open() {
         assert!(is_browser_openable_url("https://example.com/docs"));
@@ -402,7 +402,7 @@ mod tests {
         assert!(!is_browser_openable_url("not a url at all"));
     }
 
-    /// ブラウザのアドレスバーから取った `?id=` 付きポータル URL は、正規のパスへ解決した
+    /// ブラウザーのアドレスバーから取った `?id=` 付きポータル URL は、正規のパスへ解決した
     /// 形で候補にする（`from_string` の `resolve_onedrive_id_query`）。生の `?id=` のまま
     /// 渡すと FS 側が項目を引けない。
     #[test]

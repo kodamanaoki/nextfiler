@@ -15,26 +15,26 @@ use windows::Win32::Foundation::HWND;
 enum LinkOpen {
     /// アクティブペインをこの場所へ遷移させる。
     Navigate(VirtualPath),
-    /// 確定済みの URI を外部（デスクトップ Office ／ブラウザ）で開く（#1063）。
+    /// 確定済みの URI を外部（デスクトップ Office ／ブラウザー）で開く（#1063）。
     OpenUri(String),
     /// 解決後のローカル参照先パスを実行する（#1062）。リンク項目自体がシェルへ渡せない
     /// FS（クラウド等）にあるときの経路。
     ExecuteLocal(std::path::PathBuf),
     /// 従来経路（リンク項目自体を、置き場所の FS の能力どおりに開く）を続行する。
-    /// ローカルならシェル実行、クラウドならブラウザ／Office URI（#1062 以前は前者だけだった）。
+    /// ローカルならシェル実行、クラウドならブラウザー／Office URI（#1062 以前は前者だけだった）。
     OpenDirectly,
     /// 開く先へ到達できない旨を通知して終わる。
     Report(AppError),
 }
 
-/// `V`（登録ビューアで開く、#855）を押したときに実際に何が起きるか。
+/// `V`（登録ビューアーで開く、#855）を押したときに実際に何が起きるか。
 ///
 /// プロセス起動を伴わない判定部分をここへ切り出し、表として検証できるようにする
 /// （拒否の 3 条件はどれも「無反応にしない」ことが受け入れ条件なので、取りこぼしは
 /// 実機でしか気付けない）。
 #[derive(Debug, PartialEq, Eq)]
 enum ViewerAction {
-    /// このコマンドライン前置きとパスでビューアを起動する。
+    /// このコマンドライン前置きとパスでビューアーを起動する。
     Launch {
         command: String,
         path: std::path::PathBuf,
@@ -45,14 +45,14 @@ enum ViewerAction {
     Nothing,
 }
 
-/// ビューアを起動できない理由（#855）。
+/// ビューアーを起動できない理由（#855）。
 ///
 /// 判定順は「利用者が次に取れる行動が最短になる順」にする。未登録を最初に見るのは、
 /// フォルダーにカーソルがある状態で押したときに「フォルダーは開けません」→ ファイルへ移動 →
-/// 「ビューアが未登録です」と 2 段で気付かせるより、最初から設定へ誘導したほうが早いため。
+/// 「ビューアーが未登録です」と 2 段で気付かせるより、最初から設定へ誘導したほうが早いため。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ViewerBlocked {
-    /// 設定にビューアアプリが登録されていない。
+    /// 設定にビューアーアプリが登録されていない。
     NotConfigured,
     /// 対象がフォルダー（閲覧専用アプリに渡す意味が無い）。
     IsDirectory,
@@ -85,9 +85,9 @@ impl FileExecuteController {
     /// 起動しない 3 条件（未登録・フォルダー・非ローカル）はいずれもトーストで返す。無反応に
     /// すると「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
     ///
-    /// 文言に「設定 > 一般 > ビューア」のような**誘導先は入れない**。トーストの幅は固定
+    /// 文言に「設定 > 一般 > ビューアー」のような**誘導先は入れない**。トーストの幅は固定
     /// （実測 480px @144dpi）で、超えた分は省略記号で切られる——実機で
-    /// 「ビューアアプリが登録されていません（設定 > 一般 > ビュ…」と肝心の誘導先が
+    /// 「ビューアーアプリが登録されていません（設定 > 一般 > ビュ…」と肝心の誘導先が
     /// 読めなくなった。登録場所は設定ダイアログを開けばツリーに見える。
     pub fn handle_view_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -116,10 +116,10 @@ impl FileExecuteController {
 
     /// `V` の判定本体。プロセスは起動せず、何をすべきかだけを返す。
     ///
-    /// 対象は**アクティブペインのカーソル行 1 件**（チェック済みの複数選択ではない）。ビューアは
+    /// 対象は**アクティブペインのカーソル行 1 件**（チェック済みの複数選択ではない）。ビューアーは
     /// 1 ファイルを見るための道具で、チェックした 10 件を一斉に別プロセスで開くのは事故に近い。
     /// 束縛は `Scope::Any` だが、ツリーにフォーカスがあるときも対象はアクティブペインの
-    /// カーソル行のまま（ツリーの選択ノードは常にフォルダーで、ビューアへ渡す意味が無い）。
+    /// カーソル行のまま（ツリーの選択ノードは常にフォルダーで、ビューアーへ渡す意味が無い）。
     ///
     /// ローカル判定は**対象項目**を見る
     /// [`FileOperationController::local_physical_source_ok`] を使う（#1278）。外部プロセスへ
@@ -171,7 +171,7 @@ impl FileExecuteController {
     /// 2. [`WebOpenableFileSystem`](crate::domain::file_system::WebOpenableFileSystem) —
     ///    OS シェルで実行できないクラウド。まず `document_url()` の直リンクを Office URI
     ///    スキームに包めるか試し（＝編集・保存が本体へ反映される）、包めなければ
-    ///    `browser_url()` を既定ハンドラー（ブラウザ）へ渡す。
+    ///    `browser_url()` を既定ハンドラー（ブラウザー）へ渡す。
     /// 3. どちらの能力も持たない FS（アーカイブ内など）は開く先が無い旨をトーストで知らせる。
     ///
     /// Office 経路は「Office 対象拡張子」「直リンクである」の両方を満たしたときだけ選ばれる。
@@ -183,12 +183,12 @@ impl FileExecuteController {
     ///
     /// この振り分けの**前段**に、**リンク項目（`.lnk` / `.url`）の参照先解決**が挟まる
     /// （#1054 / #1055 / #1062）。参照先がフォルダーの `.lnk` をシェルへ丸投げすると
-    /// エクスプローラーが別プロセスで起動し、クラウドのフォルダーを指す `.url` はブラウザで
+    /// エクスプローラーが別プロセスで起動し、クラウドのフォルダーを指す `.url` はブラウザーで
     /// 開いてしまう。どちらもファイラーとして自分のペインで遷移する。解決は
     /// [`handle_shortcut_resolved`](Self::handle_shortcut_resolved) へ**非同期に続く**。
     ///
     /// 解決の投入は FS 種別に依らない（#1062）。シェル経路の内側に置くと、クラウド／WebDAV／
-    /// FTP／SFTP／アーカイブ上の `.lnk` が素通りしてブラウザで Web URL が開くだけになる
+    /// FTP／SFTP／アーカイブ上の `.lnk` が素通りしてブラウザーで Web URL が開くだけになる
     /// （＝ショートカットとして機能しない）。読み方の違いは解決側が吸収する。
     pub fn open_file_item(
         state: &mut WindowState,
@@ -236,7 +236,7 @@ impl FileExecuteController {
             return;
         };
 
-        // Office URI かブラウザ URL かの振り分けは `.url` のリンク先を開く経路（#1063）と
+        // Office URI かブラウザー URL かの振り分けは `.url` のリンク先を開く経路（#1063）と
         // 共有する（同じファイルが経路によって違う開き方をしないため）。
         let result =
             crate::application::web_open::web_open_uri(web_fs, path, name).and_then(|uri| {
@@ -311,7 +311,7 @@ impl FileExecuteController {
     /// - ディレクトリ参照先 → ペイン内で遷移する（エクスプローラーを起動しない）。
     /// - クラウドのフォルダー（`.url`）→ 利用可能なら遷移、そうでなければ従来経路。
     /// - クラウドのファイル（`.url`、#1063）→ 利用可能なら解決済みの URI を外部で開く
-    ///   （デスクトップ Office ／ブラウザ）。ペイン内で同じファイルを開いたときと同じ結果になる。
+    ///   （デスクトップ Office ／ブラウザー）。ペイン内で同じファイルを開いたときと同じ結果になる。
     /// - リンク切れ → シェルへ渡すと修復ダイアログが出るので、こちらでトースト通知する。
     /// - 参照先が読めない（リンクファイルでない／シェル名前空間項目／一般 Web URL）→ 従来経路
     ///   （リンク項目自体を置き場所の FS の能力どおりに開く）へフォールバック。無反応にはしない。
@@ -390,7 +390,7 @@ impl FileExecuteController {
     ///
     /// クラウドの場所（`.url`）だけは開けるかどうかが設定・認証状態に依存するため、その判定を
     /// `can_open_location` として外から受け取る（状態参照を呼び出し側に閉じ込め、ここは表として
-    /// 検証できる形に保つ）。開けないときは従来経路＝`.url` をシェルへ渡してブラウザで開く。
+    /// 検証できる形に保つ）。開けないときは従来経路＝`.url` をシェルへ渡してブラウザーで開く。
     fn link_open_for(
         target: ShortcutTarget,
         can_open_location: impl Fn(&VirtualPath) -> bool,
@@ -407,7 +407,7 @@ impl FileExecuteController {
                 }
             }
             // クラウド上のファイル（#1063）。開ける条件はフォルダーと同じ（設定で有効かつ
-            // ログイン済み）。満たさないときは `.url` をシェルへ渡し、ブラウザで開かせる。
+            // ログイン済み）。満たさないときは `.url` をシェルへ渡し、ブラウザーで開かせる。
             ShortcutTarget::CloudFile { location, uri } => {
                 if can_open_location(&location) {
                     LinkOpen::OpenUri(uri)
@@ -419,7 +419,7 @@ impl FileExecuteController {
             // 渡せないので、解決済みのローカルパスを実行する。
             ShortcutTarget::LocalFile(target) => LinkOpen::ExecuteLocal(target),
             // リモート FS 上の `.url` の一般 Web URL（#1062）。ローカルなら `.url` をシェルへ
-            // 渡せば済むが、リモートでは解析済みの URL を直接ブラウザへ渡すしかない。
+            // 渡せば済むが、リモートでは解析済みの URL を直接ブラウザーへ渡すしかない。
             ShortcutTarget::WebUrl(uri) => LinkOpen::OpenUri(uri),
             ShortcutTarget::Broken(shown) => {
                 LinkOpen::Report(AppError::ShortcutTargetNotFound(shown))
@@ -432,7 +432,7 @@ impl FileExecuteController {
     ///
     /// 「設定で有効」かつ「ログイン済み」の両方を満たすときだけ遷移する。どちらかを欠く状態で
     /// 遷移してもログイン確認ダイアログや列挙エラーになるだけで、ユーザーの目的（そのリンク先を
-    /// 見る）は果たせない。ブラウザへ落とせば少なくとも中身は見られる。
+    /// 見る）は果たせない。ブラウザーへ落とせば少なくとも中身は見られる。
     fn can_open_location(state: &WindowState, target: &VirtualPath) -> bool {
         let Some(service) = target.service_type() else {
             return false;
@@ -826,7 +826,7 @@ mod tests {
             pane_fs
                 .get_calls()
                 .contains(&CallLog::BrowserUrl(path.clone())),
-            "直リンクが取れなければブラウザ URL へ落ちるべき: {:?}",
+            "直リンクが取れなければブラウザー URL へ落ちるべき: {:?}",
             pane_fs.get_calls()
         );
         assert_eq!(
@@ -836,7 +836,7 @@ mod tests {
         );
     }
 
-    /// Office 対象外の拡張子では直リンクを問い合わせず、ブラウザ経路へ直行する（#858）。
+    /// Office 対象外の拡張子では直リンクを問い合わせず、ブラウザー経路へ直行する（#858）。
     ///
     /// `document_url()` は API 往復を伴う FS（個人用 OneDrive）があるため、結果を捨てると
     /// 分かっている呼び出しで UI スレッドを待たせてはいけない。
@@ -860,7 +860,7 @@ mod tests {
             pane_fs
                 .get_calls()
                 .contains(&CallLog::BrowserUrl(path.clone())),
-            "ブラウザ URL を使うべき: {:?}",
+            "ブラウザー URL を使うべき: {:?}",
             pane_fs.get_calls()
         );
     }
@@ -984,7 +984,7 @@ mod tests {
                 .get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::Execute(_))),
-            "解決前にブラウザへ渡すべきではない: {:?}",
+            "解決前にブラウザーへ渡すべきではない: {:?}",
             pane_fs.get_calls()
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1261,7 +1261,7 @@ mod tests {
                 LinkOpenKind::Navigate,
             ),
             (
-                "無効／未ログインのクラウドは従来経路（＝ブラウザ）",
+                "無効／未ログインのクラウドは従来経路（＝ブラウザー）",
                 ShortcutTarget::Location(cloud.clone()),
                 false,
                 LinkOpenKind::OpenDirectly,
@@ -1276,7 +1276,7 @@ mod tests {
                 LinkOpenKind::OpenUri,
             ),
             (
-                "無効／未ログインのクラウド上のファイルは従来経路（＝ブラウザ）",
+                "無効／未ログインのクラウド上のファイルは従来経路（＝ブラウザー）",
                 ShortcutTarget::CloudFile {
                     location: cloud.clone(),
                     uri: "ms-excel:ofe|u|https://contoso.sharepoint.com/a.xlsx".to_string(),
@@ -1297,7 +1297,7 @@ mod tests {
                 LinkOpenKind::ExecuteLocal,
             ),
             (
-                "リモート上の `.url` の一般 Web URL はそのままブラウザへ（#1062）",
+                "リモート上の `.url` の一般 Web URL はそのままブラウザーへ（#1062）",
                 ShortcutTarget::WebUrl("https://example.com/docs".to_string()),
                 false,
                 LinkOpenKind::OpenUri,
@@ -1403,7 +1403,7 @@ mod tests {
                 .get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::BrowserUrl(_) | CallLog::DocumentUrl(_))),
-            "解決前にブラウザへ渡すべきではない: {:?}",
+            "解決前にブラウザーへ渡すべきではない: {:?}",
             pane_fs.get_calls()
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1435,7 +1435,7 @@ mod tests {
         );
     }
 
-    /// 解決できなかったクラウド上のリンク項目は、**従来経路**（＝ブラウザ URL）へ落とす
+    /// 解決できなかったクラウド上のリンク項目は、**従来経路**（＝ブラウザー URL）へ落とす
     /// （#1062）。従来経路をシェル実行に固定すると、シェル能力の無い FS では無反応になる。
     #[test]
     fn shortcut_resolved_falls_back_to_web_open_on_non_shell_filesystem() {
@@ -1451,7 +1451,7 @@ mod tests {
 
         assert!(
             pane_fs.get_calls().contains(&CallLog::BrowserUrl(lnk)),
-            "解決できないクラウド上の `.lnk` はブラウザ URL へ落とすべき: {:?}",
+            "解決できないクラウド上の `.lnk` はブラウザー URL へ落とすべき: {:?}",
             pane_fs.get_calls()
         );
     }
@@ -1692,9 +1692,9 @@ mod tests {
         );
     }
 
-    // ===== 登録ビューアで開く（#855、`V`）=====
+    // ===== 登録ビューアーで開く（#855、`V`）=====
 
-    /// 固定の `AppConfig` を返す `ConfigStore`。ビューアの登録有無だけを切り替えるために使う。
+    /// 固定の `AppConfig` を返す `ConfigStore`。ビューアーの登録有無だけを切り替えるために使う。
     struct FixedConfigStore(crate::domain::config::AppConfig);
 
     impl crate::domain::config::ConfigStore for FixedConfigStore {
@@ -1709,7 +1709,7 @@ mod tests {
         }
     }
 
-    /// `state` のビューア登録を差し替える。`None` は「セクションごと無い」旧 config 相当。
+    /// `state` のビューアー登録を差し替える。`None` は「セクションごと無い」旧 config 相当。
     fn set_viewer_command(state: &mut WindowState, command: Option<&str>) {
         let config = crate::domain::config::AppConfig {
             viewer: command.map(|c| crate::domain::config::ViewerConfig {
@@ -1751,7 +1751,7 @@ mod tests {
         )
     }
 
-    /// 登録済みのビューアと、フォーカス中のローカルファイルが揃えば起動する（#855）。
+    /// 登録済みのビューアーと、フォーカス中のローカルファイルが揃えば起動する（#855）。
     ///
     /// 前置きは加工せずそのまま渡す（引数付きの登録を通すため）。対象は**フォーカス行**で、
     /// コマンドラインの組み立ては `viewer_launch` 側の責務なのでここでは触らない。
@@ -1866,7 +1866,7 @@ mod tests {
         )
     }
 
-    /// 検索結果（`search://`）のヒット行でもビューアは起動する（#1278）。
+    /// 検索結果（`search://`）のヒット行でもビューアーは起動する（#1278）。
     ///
     /// カレントは実体を持たない検索ロケーションだが、項目は実ローカルファイル。宛先判定
     /// （`local_physical_dest_ok`）を対象に流用していた頃はここで「ローカルのみ」の
@@ -1929,7 +1929,7 @@ mod tests {
     /// 未登録の判定はフォルダー判定より**先**（#855）。
     ///
     /// 逆順だと、フォルダーにカーソルがある状態で押した利用者は「フォルダーは開けません」→
-    /// ファイルへ移動 → 「ビューアが未登録です」と 2 段でしか設定へ辿り着けない。
+    /// ファイルへ移動 → 「ビューアーが未登録です」と 2 段でしか設定へ辿り着けない。
     #[test]
     fn viewer_action_reports_missing_registration_before_the_directory_check() {
         let mut state = local_state();
