@@ -185,12 +185,28 @@ fn needs_page_like_probe(sfgao: u32) -> bool {
 /// 中に何が入っているかに依存しない（空の実フォルダーでも 64 列）。だから**空のごみ箱を
 /// 誤爆しない**——ごみ箱は空でも列を持ち、2 列目の問い合わせで先に落ちる。
 ///
+/// # なぜ列を先に見るのか（性能ではなく要件）
+///
+/// 列挙は名前空間によっては**非常に遅い**。実測（開発機・2026-08-15）:
+///
+/// | 項目 | 列の問い合わせ | 列挙 |
+/// | --- | ---: | ---: |
+/// | ネットワーク（`::{F02C1A0D-…}`） | 3.0ms | **2.24 秒**（結果は 0 件） |
+/// | ギャラリー | 19.5ms | 108.7ms |
+/// | ごみ箱 | 0.03ms | 3.7ms |
+///
+/// [`FileSystem::get_item`] は UI スレッドからも呼ばれる（#1571 / #881 系）。ネットワークは
+/// **非ファイルシステムのフォルダーで、しかもこの機では列挙が 0 件**なので、列挙を先に測る実装
+/// にすると 2 秒以上 UI が止まったうえに**ページ扱いになって Explorer が開く**——退行が 2 つ同時に
+/// 出る。列を先に見て短絡することがそれを両方防いでいるので、この順序は最適化ではなく要件。
+/// 順序は `the_listing_is_not_measured_once_columns_settle_it` で縛る。
+///
 /// # Safety
 /// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
 unsafe fn page_like_namespace_folder(item: &IShellItem) -> bool {
     // SAFETY: 呼び出し側の契約（有効な IShellItem・COM 初期化済み）。
     let has_columns = unsafe { has_details_columns(item) };
-    // 列があるならもう決まりなので、列挙は測らない（＝ごみ箱やライブラリでは 1 件も引かない）。
+    // **順序が要件**（上の「なぜ列を先に見るのか」を参照）。列で決まるなら列挙は測らない。
     has_columns_and_listing_mean_a_page(has_columns, || {
         // SAFETY: 呼び出し側の契約（有効な IShellItem・COM 初期化済み）。
         unsafe { lists_nothing(item) }
@@ -993,6 +1009,50 @@ mod live_shell_tests {
                 );
             }
         }
+    }
+
+    /// 「ネットワーク」（`::{F02C1A0D-…}`）は**非ファイルシステムのフォルダーで、列挙が 0 件に
+    /// なりうる**（実測: この開発機で 0 件・所要 2.24 秒）——#1580 の判定が壊れるとしたらここ。
+    ///
+    /// 列を持つので `has_details_columns` の段で決まり、遅い列挙は踏まない。**この 1 件で
+    /// 「退行しない」と「UI を止めない」の両方**を押さえている。
+    #[test]
+    fn the_network_node_is_settled_by_its_columns() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        let network = Path::new("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}");
+        if !fs.exists(network) {
+            eprintln!("skip: この環境では「ネットワーク」を解決できない");
+            return;
+        }
+        let wide: Vec<u16> = network
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: null 終端 UTF-16。COM は `ComScope` で初期化済み。
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+            .expect("解決できる");
+
+        // SAFETY: 解析に成功した有効な IShellItem。COM は `ComScope` で初期化済み。
+        let has_columns = unsafe { has_details_columns(&item) };
+        assert!(
+            has_columns,
+            "列で決まらないと、遅い列挙を UI スレッドで踏むうえページ扱いになる"
+        );
+
+        let started = std::time::Instant::now();
+        let item = fs.get_item(network).expect("解決できる");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            item.file_type,
+            FileType::Directory,
+            "ネットワークはナビゲートできる"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "get_item が {elapsed:?} かかった（列挙を踏んでいる疑い）"
+        );
     }
 
     /// アプレット側は列を持たない（#1580）。上のテストと対になる。
