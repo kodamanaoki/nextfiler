@@ -704,7 +704,7 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `job_manager/jobs.rs`                      | ジョブ本体が OS 機能を直接呼ぶ箇所（`shell_new::create_from_template` / `shortcut::create_shortcut`） |
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
-| `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性キー（`path_identity::case_folded_key`。大文字小文字の畳み込みが Win32 の呼び出し）。#1283 / #1502 |
+| `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
 
 上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
 `unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` / `roles_updater` など）は

@@ -33,7 +33,6 @@
 //! 救済で、次回起動時まで覚えていてほしい種類の設定ではないため。恒久的に変えたいときは
 //! 既定そのもの（`zip_filename_encoding`）を直す。
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -109,47 +108,27 @@ pub const MENU_CANDIDATES: &[CodePageChoice] = &[
 pub struct ArchiveEncoding {
     /// 上書きが無いときのコードページ。設定 `zip_filename_encoding`（未確定なら UTF-8）。
     default_code_page: u32,
-    /// 物理アーカイブパス（[`key`] で正規化した UTF-16 列）→ コードページ。
-    overrides: RwLock<HashMap<Vec<u16>, u32>>,
+    /// 物理アーカイブパスの UTF-16 列（無変換）とコードページの対。
+    ///
+    /// **`HashMap` にしない。** 「同じ書庫か」は Windows の序数・大文字小文字非区別の比較器
+    /// （[`same_archive`]）で決まり、それと整合するハッシュを作る手段が無いため、線形に突き
+    /// 合わせる。件数は**利用者がこのセッションで指定した書庫の数**（通常 0〜数件）で、
+    /// 指定が 1 件も無ければ比較そのものが走らない。
+    overrides: RwLock<Vec<(Vec<u16>, u32)>>,
 }
 
-/// 上書き表の引き当てキー。**「同じ書庫か」の唯一の規則**（#1502）。
+/// 2 つのパスが同じ書庫を指すか。**「同じ書庫か」の唯一の規則**（#1502）。
 ///
-/// # `to_string_lossy` を通さない（#1563 の契約）
+/// 上書きの引き当て（[`ArchiveEncoding::override_for`]）と、指定後にどのタブを掃き出すかの
+/// 判定は、**必ずこの 1 つを通す**。片方だけ別の畳み方を書くと「上書きは効いたのに掃き出しは
+/// 走らない」（あるいはその逆）という形でずれる。
 ///
-/// Windows のファイル名は UTF-16 コードユニット列であって、**妥当な UTF-16 である必要が無い**。
-/// `to_string_lossy()` は未対サロゲートをすべて `U+FFFD` へ潰すため、そのコードユニットだけが
-/// 違う 2 つの書庫が**同じキーになる**。片方へ上書きを設定すると、もう片方の閲覧と展開まで
-/// その値で動き、[`same_archive`] 経由の掃き出しも別の書庫を巻き込む——「書庫 1 つ単位」という
-/// 分離そのものが破れる。`src/infrastructure/local_filesystem/tests.rs` の #1563 契約が
-/// 「未対サロゲートを `PathBuf` のまま保持する」ことを固定しており、そういうパスは現に一覧から
-/// 流れてくる。よって鍵は UTF-16 のまま持つ。
+/// 判定そのものは [`path_identity::same_path`] へ委ねる。理由はそちらの doc にまとめてある
+/// （序数比較でなければならないこと・`String` を経由しないこと・I/O を持ち込まないこと）。
 ///
-/// # 大文字小文字は Windows の規則で畳む
-///
-/// 同じ書庫へ届く表記は、経路によって綴りが揺れる。アドレスバーへ手入力したパスは
-/// `from_physical_entering_archives` が**入力表記のまま** `VirtualPath::Archive` に載せる一方、
-/// 親フォルダーの一覧から選んで展開すると `FindFirstFileW` が返す**実体の表記**が渡る。ASCII
-/// だけを自前で畳むと、この 2 つが非 ASCII の大文字小文字で食い違ったときに別のキーになり、
-/// **閲覧だけ上書きが効いて展開は既定へ落ちる**（＝ #1283 が禁じている「一覧の名前と展開される
-/// ファイル名の食い違い」が復活する。PR#1631 再レビュー）。
-///
-/// 畳み込みは [`path_identity::case_folded_key`] へ委ねる。ファイルシステムへは触らないので、
-/// 8.3 短縮名やジャンクション越しの別名までは畳めない——そこまで寄せるには `GetLongPathNameW` /
-/// `canonicalize` が要り、**到達不能なパス 1 件で数十秒ブロックする**（#1192 / #1198）。
-/// この関数は書庫を列挙するたびに引かれるため、I/O は持ち込まない。
-///
-/// [`path_identity::case_folded_key`]: crate::infrastructure::path_identity::case_folded_key
-///
-/// 同一性を問う側（指定後にどのタブを掃き出すか）は [`same_archive`] を通すこと。畳み方を
-/// 書き写すと、**上書きは効いたのに掃き出しは走らない**（あるいはその逆）という形でずれる。
-fn key(archive_path: &Path) -> Vec<u16> {
-    crate::infrastructure::path_identity::case_folded_key(archive_path)
-}
-
-/// 2 つのパスが同じ書庫を指すか。上書き表の引き当てと**同じ規則**で判定する（#1502）。
+/// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
 pub fn same_archive(left: &Path, right: &Path) -> bool {
-    key(left) == key(right)
+    crate::infrastructure::path_identity::same_path(left, right)
 }
 
 impl ArchiveEncoding {
@@ -157,7 +136,7 @@ impl ArchiveEncoding {
     pub fn new(default_code_page: u32) -> Self {
         Self {
             default_code_page,
-            overrides: RwLock::new(HashMap::new()),
+            overrides: RwLock::new(Vec::new()),
         }
     }
 
@@ -178,26 +157,33 @@ impl ArchiveEncoding {
     /// チェック位置は「指定されているか」で決まり、たまたま既定と同じ値を選んだ状態と
     /// 何も指定していない状態を区別する必要がある。
     pub fn override_for(&self, archive_path: &Path) -> Option<u32> {
-        let key = key(archive_path);
-        self.overrides
-            .read()
-            .ok()
-            .and_then(|map| map.get(&key).copied())
+        use crate::infrastructure::path_identity;
+
+        let entries = self.overrides.read().ok()?;
+        if entries.is_empty() {
+            // 指定が 1 件も無いのが通常の状態。比較器を呼ばずに抜ける。
+            return None;
+        }
+        let wide = path_identity::wide(archive_path);
+        entries
+            .iter()
+            .find(|(stored, _)| path_identity::same_wide(stored, &wide))
+            .map(|(_, code_page)| *code_page)
     }
 
     /// `archive_path` の手動指定を設定する（`None` で解除＝既定へ戻す）。
     pub fn set_override(&self, archive_path: &Path, code_page: Option<u32>) {
-        let key = key(archive_path);
-        let Ok(mut map) = self.overrides.write() else {
+        use crate::infrastructure::path_identity;
+
+        let wide = path_identity::wide(archive_path);
+        let Ok(mut entries) = self.overrides.write() else {
             return;
         };
-        match code_page {
-            Some(code_page) => {
-                map.insert(key, code_page);
-            }
-            None => {
-                map.remove(&key);
-            }
+        // 既存の綴りが残っていると、次の引き当てでどちらが当たるか分からなくなる。
+        // 設定でも解除でも、まず同じ書庫を指す項目を全部落としてから入れ直す。
+        entries.retain(|(stored, _)| !path_identity::same_wide(stored, &wide));
+        if let Some(code_page) = code_page {
+            entries.push((wide, code_page));
         }
     }
 }
@@ -245,6 +231,31 @@ mod tests {
 
         assert_eq!(encoding.override_for(Path::new(r"C:\a.zip")), None);
         assert_eq!(encoding.code_page_for(Path::new(r"C:\a.zip")), 932);
+    }
+
+    /// **別の綴りで指定し直しても、指す先は 1 つに保たれる。**
+    ///
+    /// 表は線形に突き合わせるので、同じ書庫を指す項目が 2 つ残ると「どちらが当たるか」が
+    /// 並び順まかせになる。設定は必ず既存項目を落としてから入れ直すこと（`set_override` の
+    /// `retain`）を、大文字小文字違いの綴りで押さえる。
+    #[test]
+    fn setting_an_override_again_with_different_casing_replaces_it() {
+        let encoding = ArchiveEncoding::new(932);
+        encoding.set_override(&PathBuf::from(r"C:\Temp\A.zip"), Some(936));
+        encoding.set_override(&PathBuf::from(r"c:\temp\a.zip"), Some(949));
+
+        assert_eq!(
+            encoding.override_for(Path::new(r"C:\Temp\A.zip")),
+            Some(949)
+        );
+        assert_eq!(
+            encoding.override_for(Path::new(r"c:\temp\a.zip")),
+            Some(949)
+        );
+
+        // 解除も綴り違いで効く（片方の綴りの項目だけが残らない）。
+        encoding.set_override(&PathBuf::from(r"C:\TEMP\A.ZIP"), None);
+        assert_eq!(encoding.override_for(Path::new(r"C:\Temp\A.zip")), None);
     }
 
     /// 既定と同じ値を**明示的に選んだ**状態は、指定なしと区別して覚える。
