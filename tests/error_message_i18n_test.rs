@@ -44,6 +44,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// 日本語かどうかの判定は `i18n.rs` と共有する。en カタログの `error-detail-*` を見る
+// `error_detail_messages_are_translated_in_the_reference_locale` が同じ表を読むので、
+// 符号位置の範囲を片方だけ足して素通しが生まれるのを防ぐ（符号位置ごとの固定テストも
+// そちらにある）。
+use nextfiler::infrastructure::i18n::contains_japanese;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -328,26 +334,6 @@ fn error_spans(lexed: &Lexed) -> Vec<ErrorSpan> {
 }
 
 // ---------------------------------------------------------------------------
-// 日本語判定
-// ---------------------------------------------------------------------------
-
-/// 日本語の表示文字列に現れる符号位置。ひらがな・カタカナ・漢字・和文の約物・全角形。
-fn contains_japanese(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(c as u32,
-            0x3000..=0x303F   // 和文の約物（　、。「」〜）
-            | 0x3040..=0x309F // ひらがな
-            | 0x30A0..=0x30FF // カタカナ
-            | 0x3400..=0x4DBF // CJK 統合漢字 拡張 A
-            | 0x4E00..=0x9FFF // CJK 統合漢字
-            | 0xF900..=0xFAFF // CJK 互換漢字
-            | 0xFF01..=0xFF60 // 全角 ASCII
-            | 0xFF66..=0xFF9F // 半角カタカナ
-        )
-    })
-}
-
-// ---------------------------------------------------------------------------
 // リポジトリ走査
 // ---------------------------------------------------------------------------
 
@@ -598,25 +584,5 @@ fn scanner_handles_nested_error_construction() {
     );
 }
 
-#[test]
-fn japanese_detector_covers_the_scripts_that_reach_the_screen() {
-    for text in [
-        "ひらがな",
-        "カタカナ",
-        "漢字",
-        "（）", // 全角括弧
-        "ｶﾀｶﾅ", // 半角カタカナ
-        "、",   // 読点
-    ] {
-        assert!(
-            contains_japanese(text),
-            "{text:?} を日本語と判定できていない"
-        );
-    }
-    for text in ["Not signed in", "SMB error (Win32=53)", "", "C:\\Users\\x"] {
-        assert!(
-            !contains_japanese(text),
-            "{text:?} を誤って日本語と判定した"
-        );
-    }
-}
+// `contains_japanese` そのものの固定テスト（どの字種を拾うか）は、関数の在り処である
+// `i18n.rs` の `contains_japanese_covers_the_scripts_that_reach_the_screen` にある。

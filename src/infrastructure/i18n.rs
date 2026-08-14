@@ -290,6 +290,33 @@ pub fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
     (occurrences, violations)
 }
 
+/// `text` に日本語の表示に使う文字（ひらがな・カタカナ・漢字・和文の約物・全角形）が
+/// 含まれるか。
+///
+/// # 誰が読むか
+///
+/// - `error_detail_messages_are_translated_in_the_reference_locale`（このファイル）:
+///   en カタログの `error-detail-*` に日本語が写されていないこと。
+/// - `app_error_payloads_carry_no_japanese_literals`（`tests/error_message_i18n_test.rs`）:
+///   `AppError` の payload に日本語リテラルが直書きされていないこと。
+///
+/// 2 か所で同じ「日本語かどうか」を判定するので、符号位置の表は 1 つにしてある——片方だけ
+/// 範囲を足すと、もう片方が同じ文字を素通しする（#1607 で `term_usage` を共有したのと同じ形）。
+pub fn contains_japanese(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c as u32,
+            0x3000..=0x303F   // 和文の約物（　、。「」〜）
+            | 0x3040..=0x309F // ひらがな
+            | 0x30A0..=0x30FF // カタカナ
+            | 0x3400..=0x4DBF // CJK 統合漢字 拡張 A
+            | 0x4E00..=0x9FFF // CJK 統合漢字
+            | 0xF900..=0xFAFF // CJK 互換漢字
+            | 0xFF01..=0xFF60 // 全角 ASCII
+            | 0xFF66..=0xFF9F // 半角カタカナ
+        )
+    })
+}
+
 /// カタログ間のキー整合検証（#697）。
 ///
 /// `fl!` はコンパイル時にキーの存在を検証するがフォールバック言語のカタログだけが対象で、
@@ -298,7 +325,7 @@ pub fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
 /// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
 #[cfg(test)]
 mod tests {
-    use super::{JA_DOC_TERMS, JA_TERMS, Localizations, term_usage};
+    use super::{JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, term_usage};
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -754,6 +781,67 @@ selected = { $n ->
                     "`{doc_prefix}` が JA_TERMS と JA_DOC_TERMS の両方にある"
                 );
             }
+        }
+    }
+
+    /// `AppError` の payload へ差し込む詳細文（`error-detail-*`、#1652）が基準ロケールで
+    /// **訳されている**こと。
+    ///
+    /// `tests/error_message_i18n_test.rs` はコード側に日本語リテラルを置かせないが、キーを
+    /// 足すついでに **en の値へ日本語をそのまま写す**のは止められない。それをやると payload を
+    /// カタログへ移した意味が消え、#1652 の現象（en ロケールで日本語が出る）がそのまま戻る。
+    ///
+    /// 対象を `error-detail-*` に絞るのは、en カタログ全体には**意図した日本語**があるため
+    /// （`settings-migemo-description` の「決算資料.xlsx」は、ローマ字入力で日本語ファイル名が
+    /// 引けるという説明そのもの）。全体へ広げると allowlist が要り、除外は検出漏れ側へ倒れる。
+    #[test]
+    fn error_detail_messages_are_translated_in_the_reference_locale() {
+        let texts = message_texts(REFERENCE_LOCALE);
+        let details: Vec<(&String, &String)> = texts
+            .iter()
+            .filter(|(key, _)| key.starts_with("error-detail-"))
+            .collect();
+        // 空回り防止。キーの命名を変えたなら、この下限も一緒に直す。
+        assert!(
+            details.len() >= 20,
+            "{REFERENCE_LOCALE} カタログの `error-detail-*` が {} 件しかない。\
+             命名を変えたならこの検査も追随させる",
+            details.len()
+        );
+        let untranslated: Vec<String> = details
+            .iter()
+            .filter(|(_, text)| contains_japanese(text))
+            .map(|(key, text)| format!("  {key} = {text}"))
+            .collect();
+        assert!(
+            untranslated.is_empty(),
+            "{REFERENCE_LOCALE} カタログの `error-detail-*` に日本語が残っている。\
+             payload をカタログへ移した意味が消える:\n{}",
+            untranslated.join("\n")
+        );
+    }
+
+    /// [`contains_japanese`] が画面に出る字種を拾えること。
+    #[test]
+    fn contains_japanese_covers_the_scripts_that_reach_the_screen() {
+        for text in [
+            "ひらがな",
+            "カタカナ",
+            "漢字",
+            "（）", // 全角括弧
+            "ｶﾀｶﾅ", // 半角カタカナ
+            "、",   // 読点
+        ] {
+            assert!(
+                contains_japanese(text),
+                "{text:?} を日本語と判定できていない"
+            );
+        }
+        for text in ["Not signed in", "SMB error (Win32=53)", "", "C:\\Users\\x"] {
+            assert!(
+                !contains_japanese(text),
+                "{text:?} を誤って日本語と判定した"
+            );
         }
     }
 

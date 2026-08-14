@@ -186,7 +186,15 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             win32_code: Some(1231),
         },
         code => AppError::SmbConnectionError {
-            message: crate::fl!("error-detail-smb-other", code = code, path = context),
+            // `code` は文字列で渡す。数値のまま渡すと Fluent の数値整形に載り、桁区切りが
+            // 入る実装へ変わった瞬間にエラーコードが `2,147,943,568` のように化ける
+            // （現行の fluent-bundle では入らないことを実測済み）。`message_args()` も
+            // 引数はすべて `String` で揃えてある。
+            message: crate::fl!(
+                "error-detail-smb-other",
+                code = code.to_string(),
+                path = context
+            ),
             win32_code: Some(code),
         },
     }
