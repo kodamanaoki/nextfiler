@@ -332,14 +332,23 @@ pub(super) fn cancel(hwnd: HWND) {
 // 幾何
 // ============================================================
 
+/// グリッドの `EDIT` の高さ（#1624）。
+///
+/// ラベル領域はフォント 1 行ぶんで、`EDIT` も単一行なので同じ高さで足りる。ただし詳細表示の
+/// 行高（`ROW_HEIGHT`）を下限に置く——既定フォントでは行高 19px < 20px なので従来と同じ見た目に
+/// なり、**ユーザーが大きいフォントを指定したときだけ行高側が効いて文字が切れなくなる**。
+/// ここを `ROW_HEIGHT` だけで決めていた頃は、フォントを大きくすると編集中だけ文字が切れた。
+fn grid_edit_height(label_line_height: i32, dpi: u32) -> i32 {
+    label_line_height.max(ROW_HEIGHT * dpi as i32 / 96).max(1)
+}
+
 /// EDIT を置く矩形。名前セル（List/Tree）またはラベル（Grid）の**描画と同じ**矩形から求める。
 fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
     let pad = (EDIT_PAD_X * state.dpi as i32 / 96).max(1);
     if state.mode == ViewMode::Grid {
         let cell = state.layouter.cell_rect(index)?;
         let label = renderer::grid_label_rect(state, cell);
-        // ラベル領域は 2 行ぶんの高さがある。単一行の EDIT は上端に 1 行だけ置く。
-        let height = (ROW_HEIGHT * state.dpi as i32 / 96).max(1);
+        let height = grid_edit_height(state.label_line_height, state.dpi);
         return Some(RECT {
             left: label.left - pad,
             top: label.top,
@@ -510,7 +519,41 @@ fn post_finish(edit: HWND, commit: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::basename_selection_end;
+    use super::{ROW_HEIGHT, basename_selection_end, grid_edit_height};
+
+    /// グリッドの `EDIT` 高がラベルの行高に追随する（#1624）。
+    ///
+    /// 既定フォントでは詳細表示の行高（`ROW_HEIGHT`）側が効いて従来と同じ見た目のまま、
+    /// **ユーザーが大きいフォントを指定したときだけ行高が効く**。行高の項を落とす変異は
+    /// 「大きいフォント」の行で落ちる（既定フォントだけ見ていると気付けない）。
+    #[test]
+    fn the_grid_edit_box_follows_the_label_line_height() {
+        // (DPI, ラベル行高, 期待, 説明)
+        let cases: &[(u32, i32, i32, &str)] = &[
+            (
+                96,
+                19,
+                ROW_HEIGHT,
+                "既定フォント（行高 19 < 20）は従来どおり行高 20",
+            ),
+            (96, 33, 33, "大きいフォントでは行高が効く"),
+            (
+                144,
+                28,
+                30,
+                "144 DPI の既定フォント（28 < 30）はスケール後の行高",
+            ),
+            (144, 40, 40, "144 DPI でも大きいフォントは行高が効く"),
+            (96, 0, ROW_HEIGHT, "行高が測れなかった場合も潰れない"),
+        ];
+        for (dpi, line_height, expected, why) in cases {
+            assert_eq!(
+                grid_edit_height(*line_height, *dpi),
+                *expected,
+                "dpi={dpi} 行高={line_height}: {why}"
+            );
+        }
+    }
 
     /// 拡張子を除く basename の選択範囲（#899）。Explorer と同じく、拡張子の無い名前・
     /// ディレクトリ・先頭ドットのみの名前は全選択になる。

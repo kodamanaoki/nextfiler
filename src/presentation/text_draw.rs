@@ -12,7 +12,8 @@
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, HDC,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, GetTextMetricsW,
+    HDC, TEXTMETRICW,
 };
 
 /// `text` を `rect` へ `format`（`DT_*`）で描く。空文字列なら何もせず `rect` も変更しない。
@@ -67,10 +68,37 @@ pub unsafe fn measure_width(hdc: HDC, text: &str) -> i32 {
     rect.right - rect.left
 }
 
+/// `hdc` に選択中のフォントで 1 行を描くのに要する高さ（px）。
+///
+/// グリッドのラベル枠とセル高（#1624）は**この値から導く**——96 DPI 基準の定数を DPI 倍した
+/// だけの高さは、タイプランプ（#670 で Body 14px）やユーザー指定フォントが変わった時点で行高と
+/// 食い違い、文字が枠の下端で縦に切られる。
+///
+/// 実測でこう決めている（`line_height_matches_the_spacing_drawn_text_uses` が固定する）:
+///
+/// - `DrawTextW` の行送りは **`tmHeight` で、`tmExternalLeading` を含まない**。`DT_CALCRECT` の
+///   単一行の高さは `tmHeight` に一致し、折り返した高さはその整数倍になる（`tmExternalLeading`
+///   が 2 のフォントで 2 行 = `tmHeight * 2`）。
+/// - 日本語のようにフォントリンクで別フェイス（`Yu Gothic UI`）へ落ちる行も、行高は選択中の
+///   フォントの値のままになる（`Segoe UI Variable Text` 14px で日本語行も 19px）ので、基底
+///   フォント 1 回の測定で足りる。
+///
+/// # Safety
+/// `hdc` は有効な DC で、対象のフォントが選択済みであること。
+pub unsafe fn line_height(hdc: HDC) -> i32 {
+    let mut tm = TEXTMETRICW::default();
+    if unsafe { GetTextMetricsW(hdc, &mut tm) }.as_bool() {
+        tm.tmHeight.max(1)
+    } else {
+        // 取れない DC は事実上あり得ないが、0 を返すとラベル枠が潰れてセル高が壊れる。
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DT_WORDBREAK, DeleteDC};
 
     fn calc_format() -> DRAW_TEXT_FORMAT {
         DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
@@ -129,6 +157,50 @@ mod tests {
             let mut empty: Vec<u16> = Vec::new();
             assert_eq!(draw_text_wide(hdc, &mut empty, &mut rect, calc_format()), 0);
             assert_eq!(rect.bottom, 0);
+            let _ = DeleteDC(hdc);
+        }
+    }
+
+    /// 行高が「`DrawTextW` が実際に 1 行へ使う高さ」と一致すること（#1624）。
+    ///
+    /// ラベル枠はこの値で作るので、ここが実際の行送りとずれると、枠に入れたはずの行が下端で
+    /// 縦に切られる（`tmExternalLeading` を足すと `DT_CALCRECT` の高さと 2px ずれるフォントが
+    /// 実在する——このテストの DC の既定フォントがそれ）。単一行の高さで一致を見た上で、
+    /// **折り返した複数行の高さがその整数倍になる**ことまで確かめる（1 行だけの一致は、行間を
+    /// 別の値で積む実装でも通ってしまう）。
+    #[test]
+    fn line_height_matches_the_spacing_drawn_text_uses() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let lh = line_height(hdc);
+            assert!(lh > 0, "行高が取れていない");
+
+            let mut single = RECT {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 0,
+            };
+            draw_text(hdc, "Mg", &mut single, calc_format());
+            assert_eq!(single.bottom - single.top, lh, "単一行の高さと一致しない");
+
+            // 折り返して 2 行以上になる幅で測る（空白で折れる文字列を使う）。
+            let width = measure_width(hdc, "MMMM MMMM") / 2;
+            let mut wrapped = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: 0,
+            };
+            draw_text(
+                hdc,
+                "MMMM MMMM",
+                &mut wrapped,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            let h = wrapped.bottom - wrapped.top;
+            assert!(h > lh, "折り返していない（幅 {width}・高さ {h}）");
+            assert_eq!(h % lh, 0, "折り返した高さ {h} が行高 {lh} の整数倍でない");
             let _ = DeleteDC(hdc);
         }
     }

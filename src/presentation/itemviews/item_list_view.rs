@@ -46,9 +46,10 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn,
-    FrameRect, GetObjectW, HBITMAP, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
-    Polygon, Polyline, SRCCOPY, STRETCH_HALFTONE, ScreenToClient, SelectClipRgn, SelectObject,
-    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+    FrameRect, GetDC, GetObjectW, HBITMAP, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT,
+    PS_SOLID, Polygon, Polyline, ReleaseDC, SRCCOPY, STRETCH_HALFTONE, ScreenToClient,
+    SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    TRANSPARENT,
 };
 use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Controls::{
@@ -162,9 +163,16 @@ const COL_MIN_WIDTH: i32 = 40;
 // ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535 / #883）----
 //
 // サムネイル枠の一辺は段（[`IconSize`]）で変わるため定数を持たず、[`IconSize::thumb_px`] が返す。
-// セル寸法も枠から導く（[`IconSize::cell_width`] / [`IconSize::cell_height`]）ので、以下は
-// 枠のまわりに取る余白だけを定義する。中サイズでは #535 当時の実装値（枠 96・セル 120×148）と
+// セル寸法も枠から導く（[`IconSize::cell_width`] / [`IconSize::cell_height_px`]）ので、以下は
+// 枠のまわりに取る余白だけを定義する。中サイズでは #535 当時の実装値（枠 96・セル幅 120）と
 // 一致する。
+//
+// **ラベル領域の高さだけは定数にしない**（#1624）。ここはフォント 1 行ぶんで、行高はタイプ
+// ランプ（#670）とユーザー指定フォントで変わる。96 DPI 基準の定数を DPI 倍する形にすると、
+// 行高が変わった時点で追随できず——実際 #535 当時のフォント（行高 15px）の 2 行ぶんだった 34px
+// が Body 14px（行高 19px）に合わなくなり、折り返した名前が枠の下端で縦に切られていた。
+// 実測した行高（[`crate::presentation::text_draw::line_height`]）を [`ViewState::label_line_height`]
+// が持ち回り、ラベル枠・セル高・インラインリネームの `EDIT` はそこから導く。
 /// サムネイル枠の左右の余白（片側）。
 const GRID_CELL_SIDE_PADDING: i32 = 12;
 /// サムネイル枠の上端の余白。
@@ -173,8 +181,6 @@ const GRID_CELL_TOP_PADDING: i32 = 8;
 const GRID_CELL_BOTTOM_PADDING: i32 = 6;
 /// サムネイル枠とファイル名ラベルの間隔。
 const GRID_THUMB_LABEL_GAP: i32 = 4;
-/// ファイル名ラベル領域の高さ（2 行相当・末尾省略）。段によらず固定。
-const GRID_LABEL_HEIGHT: i32 = 34;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
 static CLASS_ONCE: Once = Once::new();
@@ -487,15 +493,21 @@ impl IconSize {
         self.thumb_px() + GRID_CELL_SIDE_PADDING * 2
     }
 
-    /// グリッド 1 セルの高さ（96 DPI 基準）。上余白＋サムネイル枠＋間隔＋ラベル領域＋下余白。
-    /// 中では #535 の実装値 148 と一致する。ラベル領域は段によらず 2 行分で固定
-    /// （Explorer も同様で、枠だけが大きくなる）。
-    pub fn cell_height(self) -> i32 {
-        GRID_CELL_TOP_PADDING
-            + self.thumb_px()
-            + GRID_THUMB_LABEL_GAP
-            + GRID_LABEL_HEIGHT
-            + GRID_CELL_BOTTOM_PADDING
+    /// グリッド 1 セルの高さ（**スケール後の実 px**）。上余白＋サムネイル枠＋間隔＋ラベル領域＋
+    /// 下余白で、ラベル領域は実測したフォント 1 行ぶん（`label_line_height`・#1624）。
+    ///
+    /// ここだけ 96 DPI 基準を返さないのは、行高が DPI 倍で導けないため（[`ViewState`] が
+    /// [`crate::presentation::text_draw::line_height`] で実測して配る）。**引数で受けることで、
+    /// セル高に追随が要る箇所——スクロール範囲・ヒットテスト・グループのブロック高——を
+    /// コンパイラが漏れなく拾わせる**。ラベル領域は段によらず 1 行で固定（Explorer と同じく
+    /// 枠だけが大きくなる）。
+    pub fn cell_height_px(self, dpi: u32, label_line_height: i32) -> i32 {
+        let scale = |v: i32| v * dpi as i32 / 96;
+        scale(GRID_CELL_TOP_PADDING)
+            + scale(self.thumb_px())
+            + scale(GRID_THUMB_LABEL_GAP)
+            + label_line_height.max(1)
+            + scale(GRID_CELL_BOTTOM_PADDING)
     }
 
     /// アイコンサイズ段を config へ永続化する安定文字列（#883・#478 の
@@ -704,6 +716,13 @@ struct ViewState {
     inactive_dim: u8,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
+    /// [`font`](Self::font) の 1 行の高さ（実 px・#1624）。フォントを作った直後に実測して持ち回り、
+    /// グリッドのラベル枠・セル高・インラインリネームの `EDIT` 高がここから導かれる。
+    ///
+    /// 96 DPI 基準の定数を持たないのは、行高がタイプランプ（#670）とユーザー指定フォント
+    /// （`Theme::font_family` / `font_size`）で変わり、DPI 倍では導けないため。フォントを差し替える
+    /// 経路（生成・テーマ適用・DPI 変更）は必ずここも更新する。
+    label_line_height: i32,
     /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
     image_list: HIMAGELIST,
     /// カスタムアイコン（クラウドルートの SVG 等）専用の独立イメージリスト。
@@ -984,10 +1003,9 @@ fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
 /// グリッドモードの `LayoutMetrics`（#535）。ヘッダー無し・列無し。行高はセル高に一致させ、
 /// スクロール量算出（ホイール等）で行ベースのフォールバックが使われても破綻しないようにする。
 /// 実際のセル幾何は [`Layouter`] の [`GridMetrics`] が担う。セル高はアイコンサイズ段で変わる（#883）。
-fn build_grid_metrics(dpi: u32, icon_size: IconSize) -> LayoutMetrics {
-    let scale = |v: i32| v * dpi as i32 / 96;
+fn build_grid_metrics(dpi: u32, icon_size: IconSize, label_line_height: i32) -> LayoutMetrics {
     LayoutMetrics {
-        row_height: scale(icon_size.cell_height()),
+        row_height: icon_size.cell_height_px(dpi, label_line_height),
         header_height: 0,
         indent_per_level: 0,
         columns: Vec::new(),
@@ -999,11 +1017,11 @@ fn build_grid_metrics(dpi: u32, icon_size: IconSize) -> LayoutMetrics {
 /// グループ見出し帯（#1291）はアイコンサイズ段に**追随させない**。見出しは文字 1 行なので、
 /// セル高（特大なら 200px 超）へ合わせると帯だけで画面が埋まる。詳細表示の行高（`ROW_HEIGHT`）に
 /// 揃えることで、見出しの見た目が表示モードによらず同じになる。
-fn grid_metrics(dpi: u32, icon_size: IconSize) -> GridMetrics {
+fn grid_metrics(dpi: u32, icon_size: IconSize, label_line_height: i32) -> GridMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     GridMetrics {
         cell_width: scale(icon_size.cell_width()),
-        cell_height: scale(icon_size.cell_height()),
+        cell_height: icon_size.cell_height_px(dpi, label_line_height),
         group_header_height: scale(ROW_HEIGHT),
     }
 }
@@ -1017,11 +1035,12 @@ fn build_metrics_for(
     show_location: bool,
     visible: Option<&[ColumnId]>,
     icon_size: IconSize,
+    label_line_height: i32,
 ) -> LayoutMetrics {
     match mode {
         ViewMode::List => build_metrics(dpi, show_location, visible),
         ViewMode::Tree => build_tree_metrics(dpi),
-        ViewMode::Grid => build_grid_metrics(dpi, icon_size),
+        ViewMode::Grid => build_grid_metrics(dpi, icon_size, label_line_height),
     }
 }
 
@@ -1084,9 +1103,11 @@ fn group_header_text(span: &GroupSpan) -> String {
 fn sync_grid_layout(state: &mut ViewState) {
     if state.mode == ViewMode::Grid {
         state.layouter.set_mode(LayoutMode::Grid);
-        state
-            .layouter
-            .set_grid_metrics(grid_metrics(state.dpi, state.icon_size));
+        state.layouter.set_grid_metrics(grid_metrics(
+            state.dpi,
+            state.icon_size,
+            state.label_line_height,
+        ));
         state.layouter.set_viewport_width(state.client_width);
     } else {
         state.layouter.set_mode(LayoutMode::Detail);
@@ -1162,6 +1183,7 @@ fn apply_display_geometry(
         want_location,
         state.visible_columns.as_deref(),
         icon_size,
+        state.label_line_height,
     );
     // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
     apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
@@ -1351,13 +1373,22 @@ impl ItemListView {
         // 生成時は通常一覧（場所列なし・可視カラム既定＝全列）。検索結果表示は set_model が
         // has_location で切り替え、可視カラムは seed_roles_updater_for_pane が復元する（#836）。
         // アイコンサイズは既定（中）で作り、保存値の復元は seed_roles_updater_for_pane が行う（#883）。
-        let metrics = build_metrics_for(mode, dpi, false, None, IconSize::default());
+        // グリッドのセル高はフォントの行高から導く（#1624）ため、フォントを先に作って実測する。
+        let font = create_font(theme, dpi)?;
+        let label_line_height = measure_line_height(font);
+        let metrics = build_metrics_for(
+            mode,
+            dpi,
+            false,
+            None,
+            IconSize::default(),
+            label_line_height,
+        );
         let headers = metrics
             .columns
             .iter()
             .map(|c| column_label(c.column))
             .collect();
-        let font = create_font(theme, dpi)?;
 
         let state = Box::new(ViewState {
             model: None,
@@ -1372,6 +1403,7 @@ impl ItemListView {
             palette: Palette::from_tokens(theme.colors()),
             inactive_dim: 0,
             font,
+            label_line_height,
             image_list: icon_helper::get_system_image_list(true),
             custom_image_list: None,
             svg_icon_cache: HashMap::new(),
@@ -1475,6 +1507,7 @@ impl ItemListView {
                 want_location,
                 state.visible_columns.as_deref(),
                 state.icon_size,
+                state.label_line_height,
             );
             apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
             state.headers = metrics
@@ -1609,6 +1642,16 @@ impl ItemListView {
         let dpi = current_dpi(self.handle);
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
 
+        // フォントは幾何より先に差し替える（#1624）。グリッドのセル高・ラベル枠は行高から
+        // 導くので、旧フォントの行高で metrics を作ると新しいフォントと 1 世代ずれる。
+        if let Ok(font) = create_font(theme, dpi) {
+            let old = std::mem::replace(&mut state.font, font);
+            unsafe {
+                let _ = DeleteObject(old.into());
+            }
+            state.label_line_height = measure_line_height(state.font);
+        }
+
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
         // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
         let count = state.model.as_ref().map_or(0, |m| m.count());
@@ -1618,6 +1661,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
             state.icon_size,
+            state.label_line_height,
         );
         // 列幅の上書き（#834）は 96dpi 論理 px。新 DPI で換算し直して維持する。
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, dpi);
@@ -1650,13 +1694,6 @@ impl ItemListView {
         sync_tree_column_width(state);
         // グリッドモードはセル寸法・列数を新 DPI/幅で作り直す（#535）。
         sync_grid_layout(state);
-
-        if let Ok(font) = create_font(theme, dpi) {
-            let old = std::mem::replace(&mut state.font, font);
-            unsafe {
-                let _ = DeleteObject(old.into());
-            }
-        }
 
         apply_window_dark_mode(self.handle, is_dark);
         update_scrollbar(self.handle, state);
@@ -1908,6 +1945,27 @@ fn create_font(theme: &Theme, dpi: u32) -> Result<HFONT, windows::core::Error> {
         Err(windows::core::Error::from_thread())
     } else {
         Ok(font)
+    }
+}
+
+/// `font` を選択したときの 1 行の高さを実測する（#1624）。
+///
+/// 画面 DC で測る。フォントが同じなら描画先の DC（`WM_PAINT` のメモリ DC）と同じ値になる
+/// ——行高はフォントの `TEXTMETRIC` そのもので、DC の種類には依らない。**フォントを作る箇所と
+/// 対にして呼ぶ**（[`ViewState::label_line_height`] が古いままだとラベル枠だけ旧フォントの
+/// 行高で残る）。
+fn measure_line_height(font: HFONT) -> i32 {
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            // 取れない場合でもセル高が潰れないよう 1 を返す（呼び出し側で `max(1)`）。
+            return 1;
+        }
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let h = crate::presentation::text_draw::line_height(hdc);
+        SelectObject(hdc, old);
+        ReleaseDC(None, hdc);
+        h
     }
 }
 
@@ -3262,11 +3320,26 @@ mod tests {
         l
     }
 
+    /// テスト用のラベル行高（96 DPI・タイプランプ Body 14px の実測値）。
+    ///
+    /// 幾何の算術だけを見るテストは実フォントに依存させず、この値を明示して渡す。**実測と
+    /// 描画の一致**（この高さの枠に単一行のラベルが収まること）は実フォントを使う
+    /// `renderer::tests` 側が守る。
+    const TEST_LABEL_LINE_HEIGHT: i32 = 19;
+
     /// グリッド表示の `Layouter`（列を持たない。セル幾何は `GridMetrics` が担う）。
     fn grid_layouter() -> Layouter {
-        let mut l = Layouter::new(build_grid_metrics(96, IconSize::default()));
+        let mut l = Layouter::new(build_grid_metrics(
+            96,
+            IconSize::default(),
+            TEST_LABEL_LINE_HEIGHT,
+        ));
         l.set_mode(LayoutMode::Grid);
-        l.set_grid_metrics(grid_metrics(96, IconSize::default()));
+        l.set_grid_metrics(grid_metrics(
+            96,
+            IconSize::default(),
+            TEST_LABEL_LINE_HEIGHT,
+        ));
         l.set_item_count(50);
         l.set_viewport_width(400);
         l.set_viewport_height(400);
@@ -3372,26 +3445,71 @@ mod tests {
     #[test]
     fn build_metrics_for_selects_mode() {
         assert_eq!(
-            build_metrics_for(ViewMode::List, 96, false, None, IconSize::Medium)
-                .columns
-                .len(),
+            build_metrics_for(
+                ViewMode::List,
+                96,
+                false,
+                None,
+                IconSize::Medium,
+                TEST_LABEL_LINE_HEIGHT
+            )
+            .columns
+            .len(),
             4
         );
         assert_eq!(
-            build_metrics_for(ViewMode::Tree, 96, false, None, IconSize::Medium).header_height,
+            build_metrics_for(
+                ViewMode::Tree,
+                96,
+                false,
+                None,
+                IconSize::Medium,
+                TEST_LABEL_LINE_HEIGHT
+            )
+            .header_height,
             0
         );
     }
 
-    /// 中サイズのセル寸法が #535 当時のハードコード値（枠 96・セル 120×148）と一致する（#883）。
+    /// 中サイズのセル寸法（枠 96・幅 120）と、その内訳（#883 / #1624）。
     ///
-    /// 段の導入でセル寸法を定数から計算へ置き換えたので、既定サイズの見た目が変わっていないことを
-    /// ここで固定する。余白定数を触ったときに気付かず既定の見た目が動くのを防ぐ。
+    /// 幅は #535 当時のハードコード値と一致する。高さはラベル 1 行ぶんを実測値から積むので
+    /// 定数にはならない——余白の合計だけをここで固定し、余白定数を触ったときに既定の見た目が
+    /// 黙って動くのを防ぐ。
     #[test]
     fn medium_icon_size_keeps_the_original_grid_cell_geometry() {
         assert_eq!(IconSize::Medium.thumb_px(), 96);
         assert_eq!(IconSize::Medium.cell_width(), 120);
-        assert_eq!(IconSize::Medium.cell_height(), 148);
+        // 上 8 ＋ 枠 96 ＋ 間隔 4 ＋ ラベル 1 行 ＋ 下 6。
+        assert_eq!(
+            IconSize::Medium.cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
+            114 + TEST_LABEL_LINE_HEIGHT
+        );
+    }
+
+    /// セル高がラベルの行高へ 1:1 で追随する（#1624）。
+    ///
+    /// ここが定数（旧 `GRID_LABEL_HEIGHT = 34`）に戻ると、タイプランプやユーザー指定フォントで
+    /// 行高が変わったときに枠が足りず、ラベルが下端で縦に切られる。**行高を動かした差分が
+    /// そのままセル高の差分になる**ことを見るので、「34 を 38 に書き換える」類の固定値化では
+    /// 通らない。DPI 側は余白だけがスケールし、実測値（すでに実 px）は倍にならない。
+    #[test]
+    fn grid_cell_height_follows_the_measured_line_height() {
+        for size in IconSize::ALL {
+            let base = size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT);
+            assert_eq!(
+                size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT + 7),
+                base + 7,
+                "{size:?}: 行高の増分がセル高に乗っていない"
+            );
+            // 144 DPI: 余白と枠は 1.5 倍、ラベルは実測値そのまま。
+            let padding_96 = base - TEST_LABEL_LINE_HEIGHT;
+            assert_eq!(
+                size.cell_height_px(144, 28),
+                padding_96 * 3 / 2 + 28,
+                "{size:?}: 実測の行高を DPI で二重にスケールしている"
+            );
+        }
     }
 
     /// `IconSize::ALL` と `Ladder::STEPS` が **全 variant を漏れなく**並べている（#883）。
@@ -3437,7 +3555,11 @@ mod tests {
         assert_eq!(sizes, vec![96, 144, 192]);
         for pair in IconSize::ALL.windows(2) {
             assert!(pair[0].cell_width() < pair[1].cell_width(), "{pair:?}");
-            assert!(pair[0].cell_height() < pair[1].cell_height(), "{pair:?}");
+            assert!(
+                pair[0].cell_height_px(96, TEST_LABEL_LINE_HEIGHT)
+                    < pair[1].cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
+                "{pair:?}"
+            );
         }
     }
 
@@ -3504,19 +3626,29 @@ mod tests {
     #[test]
     fn grid_metrics_follow_the_icon_size() {
         for size in IconSize::ALL {
-            let g = grid_metrics(96, size);
+            let g = grid_metrics(96, size, TEST_LABEL_LINE_HEIGHT);
             assert_eq!(g.cell_width, size.cell_width(), "{size:?}");
-            assert_eq!(g.cell_height, size.cell_height(), "{size:?}");
+            assert_eq!(
+                g.cell_height,
+                size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
+                "{size:?}"
+            );
             // 行高（ホイールのフォールバック用）はセル高に一致する。
             assert_eq!(
-                build_grid_metrics(96, size).row_height,
-                size.cell_height(),
+                build_grid_metrics(96, size, TEST_LABEL_LINE_HEIGHT).row_height,
+                size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
                 "{size:?}"
+            );
+            // ラベルの行高も 2 経路で同じ値を見る（片方だけ旧値を見ると当たり判定がずれる）。
+            assert_eq!(
+                grid_metrics(96, size, TEST_LABEL_LINE_HEIGHT + 5).cell_height,
+                g.cell_height + 5,
+                "{size:?}: GridMetrics が行高に追随していない"
             );
         }
         // DPI スケールも段に比例する（200% で倍）。
         assert_eq!(
-            grid_metrics(192, IconSize::Large).cell_width,
+            grid_metrics(192, IconSize::Large, TEST_LABEL_LINE_HEIGHT).cell_width,
             IconSize::Large.cell_width() * 2
         );
     }
