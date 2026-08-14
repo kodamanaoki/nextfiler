@@ -520,7 +520,12 @@ impl DirectoryListingController {
         // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）も、pane を可変借用する前に
         // 取り出しておく。
         let decorators = RowDecorators::collect(state);
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+        // モデルの差し替えとカーソルの復帰は**即時フィルターの再適用を挟んで**前後に分かれる
+        // （#1407）。カーソルの復帰位置は「フィルター後の表示順」で決めなければならない——
+        // ヒントの `index` はフィルター後の表示から採っているので、未フィルターのモデルへ当てると
+        // カーソル項目が消えたときに別の行を指し、直後の再適用でその行が隠れれば**カーソルごと
+        // 落ちる**。差し替え側で決めた方針をここへ持ち出して、フィルターのあとで当てる。
+        let pending_cursor = if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
             // 世代を進めて完了通知を破棄させ、in_flight_sort もクリアする（ジョブは結果破棄で十分）。
@@ -530,21 +535,12 @@ impl DirectoryListingController {
             // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
             // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
             // `handle_list_dir_complete` の入口で既に捨てられている。
-            let restore = tab.pending_selection.take().map(|p| p.restore);
+            let restore = tab
+                .pending_selection
+                .take()
+                .map(|p| p.restore)
+                .unwrap_or_default();
             if let Some(lv) = &tab.list_view {
-                // Determine selection strategy
-                let strategy = if let Some(target) = target_name {
-                    if target.is_empty() {
-                        SelectionStrategy::Index(0)
-                    } else {
-                        SelectionStrategy::Name(target.to_string())
-                    }
-                } else if let Some(idx) = tab.temp_focused_index {
-                    SelectionStrategy::TempIndex(idx)
-                } else {
-                    SelectionStrategy::Restore(restore.unwrap_or_default())
-                };
-
                 // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。items は
                 // 複製せずそのままモデルへ渡す（旧 current_items への二重保持・全件クローンを廃止）。
                 let is_empty = items.is_empty();
@@ -576,14 +572,34 @@ impl DirectoryListingController {
                     decorators,
                 ));
 
-                // 復帰先は**モデル反映後の表示順**で決める。保存済みソート（#478）は
-                // `build_list_model` がモデルへ適用するため、列挙側の items（Name 昇順）で決めると
-                // 非既定ソートのフォルダーで別の行を選んでしまう（PR #1053 レビュー P2）。
-                if !is_empty {
-                    let index_to_select = strategy.resolve_in_view(lv.as_ref());
-                    lv.set_selected_item(index_to_select);
-                    lv.ensure_visible(index_to_select);
+                // マークとスクロール位置を戻す（#1407）。**カーソルをどこへ戻すかとは独立**に効かせる:
+                // 呼び出し側が行き先を名指しする再列挙（監視バッファ溢れのリネーム追従 #546・
+                // ファイル操作の完了）も同じフォルダーを開き直しているので、カーソル方針が
+                // `Restore` かどうかでマークの生き死にが変わってはいけない。
+                //
+                // **フィルターの再適用より前**に置く: `set_filter` は「フィルターが無いものとした
+                // 全選択」を安定 ID で控える（#642）ので、未フィルターのモデルへ先に戻しておけば、
+                // 絞り込みで隠れる行のマークも控えに乗り、解除したときに戻ってくる。あとから戻すと
+                // 見えている行のぶんしか復元できない。
+                if !restore.checked_paths.is_empty() {
+                    lv.set_checks_by_path(&restore.checked_paths);
                 }
+                if let Some(offset) = restore.scroll_offset {
+                    lv.set_scroll_offset(offset);
+                }
+
+                // カーソルの行き先を決める（`restore` の実体パス・名前・位置はここで使い切る）。
+                let strategy = if let Some(target) = target_name {
+                    if target.is_empty() {
+                        SelectionStrategy::Index(0)
+                    } else {
+                        SelectionStrategy::Name(target.to_string())
+                    }
+                } else if let Some(idx) = tab.temp_focused_index {
+                    SelectionStrategy::TempIndex(idx)
+                } else {
+                    SelectionStrategy::Restore(restore)
+                };
 
                 // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
                 DirectoryListingController::apply_cloud_section_icons(tab);
@@ -593,8 +609,13 @@ impl DirectoryListingController {
                 }
 
                 pane.update_active_tab_text();
+                Some((strategy, is_empty))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
             // モデル再構築後のフィルターモード処理（#644）。同一ディレクトリの refresh（ファイル操作
@@ -604,6 +625,26 @@ impl DirectoryListingController {
                 state,
                 windows::Win32::Foundation::HWND(std::ptr::null_mut()),
             );
+        }
+
+        // カーソルの復帰は**フィルター再適用後の表示順**で決める（#1049 / #1407）。保存済みソート
+        // （#478）は `build_list_model` がモデルへ適用するため、列挙側の items（Name 昇順）で
+        // 決めると非既定ソートのフォルダーで別の行を選んでしまう（PR #1053 レビュー P2）。
+        if let Some((strategy, is_empty)) = &pending_cursor
+            && !*is_empty
+            && let Some(lv) = state
+                .ui
+                .pane_manager
+                .panes
+                .get(pane_index)
+                .and_then(|pane| pane.active_tab().list_view.as_ref())
+        {
+            let index_to_select = strategy.resolve_in_view(lv.as_ref());
+            lv.set_selected_item(index_to_select);
+            lv.ensure_visible(index_to_select);
+        }
+
+        if pane_index == state.ui.pane_manager.active_pane_index() {
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
@@ -2075,6 +2116,7 @@ mod tests {
                 path: None,
                 name: name.map(str::to_string),
                 index,
+                ..Default::default()
             },
         );
     }
@@ -2101,6 +2143,7 @@ mod tests {
             path: path.map(PathBuf::from),
             name: name.map(str::to_string),
             index,
+            ..Default::default()
         }
     }
 
@@ -2318,6 +2361,285 @@ mod tests {
             selected(&state),
             Some(0),
             "サイズ昇順の表示で `b.txt` の行（先頭）が選ばれること"
+        );
+    }
+
+    // ---- 更新をまたぐマークとスクロール位置の維持 (#1407) --------------------------
+    //
+    // フル再列挙は `set_model` でモデルごと差し替わり、そこでチェック集合もスクロール位置も
+    // 落ちる。復帰ヒント（#1049）へ相乗りして戻す。
+
+    /// アクティブタブのチェック中の行の実体パス（表示順）。
+    fn checked_paths(state: &WindowState) -> Vec<PathBuf> {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.checked_paths())
+            .unwrap_or_default()
+    }
+
+    /// `mk_item` が作る行のパス（`C:\<名前>`）でマークを組んだヒント。
+    fn restore_with_marks(marks: &[&str], index: Option<i32>) -> SelectionRestore {
+        SelectionRestore {
+            index,
+            checked_paths: marks
+                .iter()
+                .map(|n| PathBuf::from(format!("C:\\{n}")))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 同一フォルダーの再列挙ではマークが残る。**残存項目のぶんだけ**戻り、消えた項目のマークは
+    /// 名前が見つからず落ちる。
+    #[test]
+    fn marks_survive_a_same_folder_refresh() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        // 再列挙の前は [a, b, c] をマークしていて、`b.txt` は外部で消えた。
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            restore_with_marks(&["a.txt", "b.txt", "c.txt"], Some(1)),
+        );
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt"), mk_item("c.txt")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(
+            checked_paths(&state),
+            vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")],
+            "残っている項目のマークは保つ／消えた項目のマークは落とす"
+        );
+    }
+
+    /// 検索結果の再列挙で、**別の場所の同名ファイルへマークが広がらない**（PR#1648 レビュー P2）。
+    ///
+    /// `search://` は複数フォルダーを平坦化するので同名の行が並ぶ。持ち越しのキーを名前にすると、
+    /// 片方だけマークして F5 しただけで両方がチェックされ、その後の削除・移動が意図より多くの
+    /// ファイルへ向く。純粋部（`checks_restore_does_not_spread_to_same_named_rows_elsewhere`）と
+    /// 対にして、ヒントの往復まで含めた経路でも固定する。
+    #[test]
+    fn marks_do_not_spread_to_same_named_rows_on_a_search_refresh() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+
+        let at = |dir: &str| {
+            let mut item = mk_item("report.txt");
+            item.path = PathBuf::from(format!("C:\\docs\\{dir}\\report.txt"));
+            item
+        };
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            SelectionRestore {
+                index: Some(2),
+                checked_paths: [PathBuf::from("C:\\docs\\2026\\report.txt")]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), at("2025"), at("2026")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(
+            checked_paths(&state),
+            vec![PathBuf::from("C:\\docs\\2026\\report.txt")],
+            "マークしたのは 2026 の 1 件だけ。2025 側へ広げてはいけない"
+        );
+    }
+
+    /// 呼び出し側が行き先を名指しする再列挙でもマークは残る（#1407）。
+    ///
+    /// 監視バッファ溢れのリネーム追従（#546）とファイル操作の完了は `target_name` を載せて
+    /// `refresh_pane` を呼ぶので、カーソル方針は `Restore` ではなく `Name` になる。**マークの
+    /// 復元をカーソル方針にぶら下げるとこの経路だけ落ちる**——同じフォルダーを開き直している
+    /// ことに変わりはないので、両者は独立に効かなければならない。
+    #[test]
+    fn marks_survive_a_refresh_that_names_its_cursor_target() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            restore_with_marks(&["a.txt"], Some(1)),
+        );
+
+        // `b.txt` → `z.txt` のリネームを追った再列挙（行き先は名指し）。
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt"), mk_item("z.txt")],
+            Some("z.txt"),
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(selected(&state), Some(2), "カーソルは名指しされた行へ");
+        assert_eq!(
+            checked_paths(&state),
+            vec![PathBuf::from("C:\\a.txt")],
+            "マークはカーソル方針に関わらず残ること"
+        );
+    }
+
+    /// **ヒントを持たない再列挙（別フォルダーへの遷移）ではマークを持ち越さない。**
+    ///
+    /// 持ち越しの採取は `navigate_refresh`（同一フォルダー）だけが行うので、遷移では
+    /// `pending_selection` が無く、`set_model` が落としたチェックはそのまま。ここが崩れると、
+    /// 遷移先の同名ファイルへユーザーが付けていないマークが載る（ファイル操作の対象がずれる）。
+    #[test]
+    fn marks_are_not_carried_without_a_hint() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+        // 遷移前にマークが付いていた状態を作る（ヒントは据えない＝ Push/Back/Forward 相当）。
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("差し込んだビュー")
+            .toggle_selection(1);
+        assert_eq!(checked_paths(&state), vec![PathBuf::from("C:\\a.txt")]);
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a.txt")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert!(
+            checked_paths(&state).is_empty(),
+            "ヒントの無い再列挙ではマークを戻さないこと"
+        );
+    }
+
+    /// スクロール位置も戻す。戻さないと、カーソル行は正しくても `ensure_visible` が
+    /// **offset 0 からの最小スクロール**になり、カーソル行が画面の端へ貼り付く。
+    #[test]
+    fn scroll_position_survives_a_same_folder_refresh() {
+        let mut state = create_test_state();
+        // 5 行だけ見える窓。カーソルは 12 行目で、窓は 10..15（カーソルは窓の中ほど）。
+        let viewport = attach_mock_list_view_with_viewport(&mut state, 5);
+        *viewport.lock().unwrap() = Some((10, 15));
+
+        let items: Vec<FileItem> = std::iter::once(parent_dir_item())
+            .chain((1..20).map(|i| mk_item(&format!("f{i:02}.txt"))))
+            .collect();
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            SelectionRestore {
+                name: Some("f12.txt".to_string()),
+                index: Some(12),
+                scroll_offset: Some(10),
+                ..Default::default()
+            },
+        );
+
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("apply should succeed");
+
+        assert_eq!(selected(&state), Some(12), "カーソルは同じファイルの行");
+        assert_eq!(
+            *viewport.lock().unwrap(),
+            Some((10, 15)),
+            "窓も再列挙の前と同じ位置に留まること（戻さないと 8..13＝カーソルが下端）"
+        );
+    }
+
+    /// 即時フィルター（#642）が掛かっているときの**順序の契約**（#1407）。
+    ///
+    /// - マークとスクロールの復元は**フィルターの再適用より前**。`set_filter` は「フィルターが
+    ///   無いものとした全選択」を安定 ID で控えるので、先に戻しておけば絞り込みで隠れる行の
+    ///   マークも控えに乗る。あとから戻すと見えている行のぶんしか復元できない。
+    /// - カーソルの復帰は**フィルターの再適用より後**。ヒントの `index` はフィルター後の表示から
+    ///   採っているので、未フィルターのモデルへ当てるとカーソル項目が消えたときに別の行を指し、
+    ///   直後の再適用でその行が隠れればカーソルごと落ちる。
+    ///
+    /// 順序そのものを見るのは、モックの `set_filter` が**行を隠さない**（フラグを立てるだけ）
+    /// ため。結果の index を見る形にすると、実ビューでは食い違う 2 つの index 空間がモック越しに
+    /// 一致してしまい、順序を入れ替えても緑のままになる。
+    #[test]
+    fn filter_is_reapplied_between_the_marks_and_the_cursor() {
+        use crate::presentation::windows::window_state::OmnibarController;
+        use crate::tests::mocks::{MockAddressBar, MockListView};
+
+        let mut state = create_test_state();
+        let lv = MockListView::new();
+        let calls = lv.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+
+        // 現在のフォルダーで即時フィルターを掛けている状態にする（照合語は `a`）。
+        let address_bar = MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+        OmnibarController::activate(&mut state, HWND(std::ptr::null_mut()));
+        crate::presentation::components::specs::AddressBarOperation::set_path(&address_bar, "a");
+
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            SelectionRestore {
+                name: Some("a1.txt".to_string()),
+                index: Some(1),
+                checked_paths: [PathBuf::from("C:\\a1.txt")].into_iter().collect(),
+                scroll_offset: Some(0),
+                ..Default::default()
+            },
+        );
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), mk_item("a1.txt"), mk_item("b1.txt")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        let calls = calls.lock().unwrap();
+        let at = |needle: &str| {
+            calls
+                .iter()
+                .position(|c| c.starts_with(needle))
+                .unwrap_or_else(|| panic!("`{needle}` が呼ばれていない: {calls:?}"))
+        };
+        assert!(
+            at("set_model") < at("set_checks_by_path"),
+            "マークの復元はモデル差し替えの後: {calls:?}"
+        );
+        assert!(
+            at("set_checks_by_path") < at("set_filter"),
+            "マークの復元はフィルター再適用より前: {calls:?}"
+        );
+        assert!(
+            at("set_filter") < at("set_selected_item"),
+            "カーソルの復帰はフィルター再適用より後: {calls:?}"
         );
     }
 

@@ -529,6 +529,10 @@ impl NavigationController {
     /// 空文字列の `target_name` は「先頭を選択」という既存規約なので、何も復帰させない空のヒントを
     /// 返す（`apply_items_to_pane` は `SelectionStrategy::Index(0)` を選ぶためヒント自体を見ないが、
     /// 意図をここで閉じておく）。
+    ///
+    /// カーソルのほかに**マークとスクロール位置**も採る（#1407）。どちらも `set_model` で落ちる
+    /// ものなので、維持したいものを 1 か所へ集めておけば、再列挙の入口が増えても手当てが要らない
+    /// （#1274 の型）。
     fn capture_selection_restore(
         state: &mut WindowState,
         pane_index: usize,
@@ -552,10 +556,25 @@ impl NavigationController {
             .panes
             .get(pane_index)
             .and_then(|pane| pane.get_focused_index());
+        let (checked_paths, scroll_offset) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .map_or_else(Default::default, |lv| {
+                // `checked_paths` はマークが無ければ走査せず空を返す（通常はこちら）。
+                (
+                    lv.checked_paths().into_iter().collect(),
+                    Some(lv.scroll_offset()),
+                )
+            });
         SelectionRestore {
             path: focused.as_ref().map(|i| i.path.clone()),
             name: target_name.or(after_op).or_else(|| focused.map(|i| i.name)),
             index,
+            checked_paths,
+            scroll_offset,
         }
     }
 
@@ -1171,6 +1190,9 @@ mod tests {
         }
         *lv.item_count.lock().unwrap() = names.len() as i32;
         *lv.selected_index.lock().unwrap() = Some(index);
+        // 可視範囲の窓を持たせる。モックはスクロール位置をこの窓の先頭行で模すので、窓が無いと
+        // `scroll_offset()` が常に 0 を返し、採取（#1407）を消しても差が出ない。
+        lv.set_viewport(0, 3);
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
     }
 
@@ -1276,5 +1298,67 @@ mod tests {
         let tab = state.ui.pane_manager.panes[0].active_tab();
         assert_eq!(tab.select_after_op.as_deref(), Some("z.txt"));
         assert!(tab.pending_selection.is_none());
+    }
+
+    /// マークとスクロール位置も**投入前の表示**から採る（#1407）。どちらも完了時の `set_model` で
+    /// 落ちるので、ここで採らなければ二度と分からない。
+    #[test]
+    fn navigate_refresh_captures_marks_and_scroll() {
+        let mut state = create_test_state();
+        install_noop_job_manager(&mut state);
+        attach_list_with_cursor(&mut state, &["..", "a.txt", "b.txt", "c.txt"], 2);
+        {
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("差し込んだビュー");
+            lv.toggle_selection(1); // a.txt
+            lv.toggle_selection(3); // c.txt
+            // スクロールを先頭以外へ動かしておく。0 のままだと「採れている」と
+            // 「既定値を返している」が同じ値になり、採取を消しても緑のままになる。
+            lv.set_scroll_offset(2);
+        }
+
+        NavigationController::navigate_refresh(&mut state, 0, None);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        let restore = &tab
+            .pending_selection
+            .as_ref()
+            .expect("ヒントが紐づくこと")
+            .restore;
+        assert_eq!(
+            restore.checked_paths,
+            [PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            "マークは実体パスで採ること（安定 ID は振り直され、名前は検索結果で一意でない）"
+        );
+        assert_eq!(
+            restore.scroll_offset,
+            Some(2),
+            "スクロール位置も採ること（`set_model` が 0 へ戻す）"
+        );
+    }
+
+    /// マークが 1 つも無いのが通常なので、そのときは空のまま（走査ごと省く）。
+    #[test]
+    fn navigate_refresh_captures_no_marks_when_nothing_is_checked() {
+        let mut state = create_test_state();
+        install_noop_job_manager(&mut state);
+        attach_list_with_cursor(&mut state, &["..", "a.txt"], 1);
+
+        NavigationController::navigate_refresh(&mut state, 0, None);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(
+            tab.pending_selection
+                .as_ref()
+                .expect("ヒントが紐づくこと")
+                .restore
+                .checked_paths
+                .is_empty()
+        );
     }
 }

@@ -368,6 +368,47 @@ impl ItemListController {
             }
         }
     }
+
+    /// チェック中の行の**実体パス**を表示順に集める（#1407、再列挙をまたぐマークの持ち越し）。
+    ///
+    /// 再列挙では安定 ID が引き継がれない（新しいモデルは列挙結果から番号を振り直す）ので、
+    /// 持ち越しには内容由来のキーが要る。そこで**パス**を使う——名前では足りない: 検索結果
+    /// （`search://`）は複数フォルダーを平坦化するため**別の場所の同名ファイルが同時に並び得る**。
+    /// 名前で戻すと、片方だけマークしていたのに再列挙で両方へ広がり、その後の削除・移動が
+    /// 意図より多くのファイルへ向く（PR#1648 レビュー P2）。カーソルの復帰（#1049）が
+    /// 実体パスを第一候補にしているのと同じ理由。
+    ///
+    /// 名前へのフォールバックは**置かない**。カーソルはリネーム追従のために名前で引き直すが、
+    /// マークで同じことをすると上の広がりが戻る。リネームされた項目のマークは落ちる（狭い側）。
+    ///
+    /// 集めるのは**モデルが今チェックとして持っている行だけ**。即時フィルター（#642）で隠れて
+    /// いるチェックはビュー側のバックアップにあり、ここからは見えない。
+    pub fn checked_paths(sel: &SelectionManager, model: &dyn ItemModel) -> Vec<std::path::PathBuf> {
+        sel.checked_indices()
+            .into_iter()
+            .filter_map(|index| model.item_at(index).map(|item| item.path.clone()))
+            .collect()
+    }
+
+    /// `paths` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
+    /// **落とす**（加算ではなく置き換え）。`..` は常にチェックしない。
+    ///
+    /// 加算にしないのは、これが「再列挙の前の状態へ戻す」ための入口だから。加算だと、呼ぶ前に
+    /// 何かがチェックされていた場合に持ち越したはずの集合より広くなる——マークはファイル操作の
+    /// 対象なので、広い側へ倒してはいけない。
+    pub fn on_set_checks_by_path(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        paths: &std::collections::HashSet<std::path::PathBuf>,
+    ) {
+        for index in 0..sel.count() {
+            let checked = !is_protected(model, index)
+                && model
+                    .item_at(index)
+                    .is_some_and(|item| paths.contains(&item.path));
+            sel.set_checked(index, checked);
+        }
+    }
 }
 
 /// `matcher` に該当する行（`..` を除く）の表示順インデックス（#860）。
@@ -1050,5 +1091,160 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![3]);
         // 加算中はフォーカスも開始時点のまま。
         assert_eq!(sel.current(), Some(3));
+    }
+
+    // ---- 再列挙をまたぐマークの持ち越し (#1407) ----------------------------------
+    //
+    // 照合キーは安定 ID でも名前でもなく**実体パス**。判定材料が本物と食い違うと意味が無いので、
+    // モデルはここだけ実物（`FileItemModel`）を据える（`NamedModel` は `item_at` を実装して
+    // おらず、パスで引く経路をそもそも通れない）。
+
+    /// `..` を先頭に、`C:\dir\<名前>` の並びで実モデルを組む（通常のフォルダー表示）。
+    fn real_model(
+        names: &[&str],
+    ) -> (
+        SelectionManager,
+        crate::application::item_model::FileItemModel,
+    ) {
+        let rows: Vec<(&str, String)> = names
+            .iter()
+            .map(|n| (*n, format!("C:\\dir\\{n}")))
+            .collect();
+        model_of(&rows)
+    }
+
+    /// `..` を先頭に、`(名前, パス)` の並びで実モデルを組む。検索結果（`search://`）のように
+    /// **別の場所の同名ファイルが並ぶ**一覧を作るために名前とパスを分けて渡せるようにしてある。
+    fn model_of(
+        rows: &[(&str, String)],
+    ) -> (
+        SelectionManager,
+        crate::application::item_model::FileItemModel,
+    ) {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::FileType;
+        let mut items = vec![FileItem::new(
+            "..".to_string(),
+            std::path::PathBuf::from("C:\\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        items.extend(rows.iter().map(|(name, path)| {
+            FileItem::new(
+                (*name).to_string(),
+                std::path::PathBuf::from(path),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        }));
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        (sel, model)
+    }
+
+    fn paths_of(v: &[&str]) -> std::collections::HashSet<std::path::PathBuf> {
+        v.iter().map(std::path::PathBuf::from).collect()
+    }
+
+    #[test]
+    fn checked_paths_reports_the_marked_rows_in_display_order() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(1, true); // a.txt
+        sel.set_checked(3, true); // c.txt
+        assert_eq!(
+            ItemListController::checked_paths(&sel, &m),
+            vec![
+                std::path::PathBuf::from("C:\\dir\\a.txt"),
+                std::path::PathBuf::from("C:\\dir\\c.txt"),
+            ]
+        );
+    }
+
+    /// パスで戻すと、**並び順が変わっても同じファイルがマークされたまま**になる。index で
+    /// 持ち越すとここで別のファイルへマークが移る（＝ファイル操作の対象がずれる）。
+    #[test]
+    fn checks_restore_by_path_across_a_reordered_listing() {
+        let (mut sel, m) = real_model(&["c.txt", "a.txt", "b.txt"]);
+        ItemListController::on_set_checks_by_path(
+            &mut sel,
+            &m,
+            &paths_of(&["C:\\dir\\a.txt", "C:\\dir\\b.txt"]),
+        );
+        assert_eq!(sel.checked_indices(), vec![2, 3]);
+    }
+
+    /// **別フォルダーの同名ファイルへ広がらない**（PR#1648 レビュー P2）。
+    ///
+    /// 検索結果（`search://`）は複数フォルダーを平坦化するので、`report.txt` が 2 つ並ぶ。
+    /// 名前を照合キーにすると、片方だけマークして再列挙しただけで両方がチェックされ、
+    /// その後の削除・移動が意図より多くのファイルへ向く。
+    #[test]
+    fn checks_restore_does_not_spread_to_same_named_rows_elsewhere() {
+        let (mut sel, m) = model_of(&[
+            ("report.txt", "C:\\docs\\2025\\report.txt".to_string()),
+            ("report.txt", "C:\\docs\\2026\\report.txt".to_string()),
+        ]);
+        ItemListController::on_set_checks_by_path(
+            &mut sel,
+            &m,
+            &paths_of(&["C:\\docs\\2026\\report.txt"]),
+        );
+        assert_eq!(
+            sel.checked_indices(),
+            vec![2],
+            "マークしたのは 2026 の 1 件だけ。2025 側へ広げてはいけない"
+        );
+    }
+
+    /// 消えた項目のマークはパスが見つからず自然に落ちる（残存項目のぶんだけ戻る）。
+    #[test]
+    fn checks_restore_drops_paths_that_are_gone() {
+        let (mut sel, m) = real_model(&["a.txt", "c.txt"]);
+        ItemListController::on_set_checks_by_path(
+            &mut sel,
+            &m,
+            &paths_of(&["C:\\dir\\a.txt", "C:\\dir\\b.txt", "C:\\dir\\c.txt"]),
+        );
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    /// リネームされた項目のマークは落ちる（名前へのフォールバックを置いていない）。
+    ///
+    /// カーソルはリネームを追う（#1049）が、マークで同じことをすると上の
+    /// [`checks_restore_does_not_spread_to_same_named_rows_elsewhere`] の広がりが戻る。
+    /// マークは狭い側へ倒す。
+    #[test]
+    fn checks_restore_drops_a_renamed_row() {
+        let (mut sel, m) = real_model(&["z.txt"]);
+        ItemListController::on_set_checks_by_path(&mut sel, &m, &paths_of(&["C:\\dir\\b.txt"]));
+        assert!(sel.checked_indices().is_empty());
+    }
+
+    /// 復元は加算ではなく**置き換え**。呼ぶ前に付いていたチェックは、持ち越し集合に無ければ
+    /// 落ちる。加算にすると「再列挙の前より広い集合」が出来上がり、マークを対象に取る削除・
+    /// 移動が意図より多くのファイルへ向く。
+    #[test]
+    fn checks_restore_replaces_rather_than_adds() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt"]);
+        sel.set_checked(2, true); // b.txt を先に付けておく
+        ItemListController::on_set_checks_by_path(&mut sel, &m, &paths_of(&["C:\\dir\\a.txt"]));
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    /// `..` はパスが一致してもマークしない（チェック対象からの除外はここでも効く）。
+    #[test]
+    fn checks_restore_never_marks_the_parent_row() {
+        let (mut sel, m) = real_model(&["a.txt"]);
+        ItemListController::on_set_checks_by_path(
+            &mut sel,
+            &m,
+            &paths_of(&["C:\\", "C:\\dir\\a.txt"]),
+        );
+        assert_eq!(sel.checked_indices(), vec![1]);
     }
 }

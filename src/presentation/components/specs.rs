@@ -220,6 +220,29 @@ pub trait ListViewOperation {
     fn select_all(&self, select: bool);
     fn remove_selection_and_focus(&self, index: i32);
     fn has_any_checked(&self) -> bool;
+    /// チェック中の行の実体パス（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを
+    /// 持ち越すための採取口。復元は [`set_checks_by_path`](Self::set_checks_by_path)。
+    ///
+    /// 照合キーが安定 ID ではないのは、再列挙で作られる新しいモデルが番号を振り直すため。
+    /// **名前ではなくパス**なのは、検索結果（`search://`）が複数フォルダーを平坦化するため
+    /// ——名前で戻すと別の場所の同名ファイルまでマークされ、その後の削除・移動が意図より
+    /// 広い集合へ向く。即時フィルター（#642）で隠れているチェックは含まない。既定は空。
+    fn checked_paths(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+    /// `paths` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
+    /// 落とす（加算ではなく置き換え）。`..` は常にチェックしない。既定は no-op。
+    fn set_checks_by_path(&self, _paths: &std::collections::HashSet<std::path::PathBuf>) {}
+    /// 現在のスクロール位置（px, #1407）。既定は 0。
+    fn scroll_offset(&self) -> i32 {
+        0
+    }
+    /// スクロール位置を戻す（px, #1407）。範囲外の値はビュー側でクランプされる。
+    ///
+    /// [`ensure_visible`](Self::ensure_visible) と同じく **`ILVN_VIEWPORT_CHANGED` は送らない**
+    /// （#1116）。可視範囲が変わるので、呼び出し側はビューの借用を手放したあとでロール解決の
+    /// viewport を更新すること。既定は no-op。
+    fn set_scroll_offset(&self, _offset: i32) {}
     fn clear_all_selection_and_focus(&self);
     fn apply_theme(&self, theme: &Theme, font: HFONT);
     /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの

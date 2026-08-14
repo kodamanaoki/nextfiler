@@ -151,6 +151,18 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn has_any_checked(&self) -> bool {
         self.has_any_checked()
     }
+    fn checked_paths(&self) -> Vec<std::path::PathBuf> {
+        self.checked_paths()
+    }
+    fn set_checks_by_path(&self, paths: &std::collections::HashSet<std::path::PathBuf>) {
+        self.set_checks_by_path(paths);
+    }
+    fn scroll_offset(&self) -> i32 {
+        self.scroll_offset()
+    }
+    fn set_scroll_offset(&self, offset: i32) {
+        self.set_scroll_offset(offset);
+    }
     fn clear_all_selection_and_focus(&self) {
         self.clear_selection_and_focus();
     }

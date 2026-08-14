@@ -193,6 +193,15 @@ impl ListViewOperation for MockListView {
         // 再現できていなかった。0 件のときだけ選択なし。
         *self.selected_index.lock().unwrap() = (model.count() > 0).then_some(0);
         self.checked_indices.lock().unwrap().clear();
+        // スクロールも実ビューと同じく先頭へ戻す（`ItemListView::set_model` の
+        // `set_scroll_offset(0)`）。戻さないと、再列挙でスクロール位置が失われる #1407 の不具合が
+        // モック越しでは起きず、復元を消しても緑のままになる。
+        {
+            let mut viewport = self.viewport.lock().unwrap();
+            if let Some((start, end)) = *viewport {
+                *viewport = Some((0, end.saturating_sub(start)));
+            }
+        }
         // 実ビューの `filter_active()` はモデルの `is_filtered()` を読むだけなので、ここで写す。
         *self.filtered.lock().unwrap() = model.is_filtered();
     }
@@ -449,6 +458,69 @@ impl ListViewOperation for MockListView {
     }
     fn has_any_checked(&self) -> bool {
         !self.checked_indices.lock().unwrap().is_empty()
+    }
+    /// チェック中の行の実体パス（#1407）。実ビューと同じく**表示中の行**から引く。
+    fn checked_paths(&self) -> Vec<std::path::PathBuf> {
+        let items = self.model_items.lock().unwrap();
+        self.checked_indices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&i| items.get(usize::try_from(i).ok()?))
+            .map(|item| item.path.clone())
+            .collect()
+    }
+    /// パスで指定された行だけをチェックした状態にする（#1407）。
+    ///
+    /// **判定は本番（[`ItemListController::on_set_checks_by_path`]）へ委譲する。** ここへ同じ
+    /// 規則を書き写すと、本番のキーを名前へ戻すような変更をモック越しのテストが素通りさせる
+    /// （実際に PR#1648 レビュー P2 の対照で、純粋部だけが赤くなりここは緑のままだった）。
+    ///
+    /// [`ItemListController::on_set_checks_by_path`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_set_checks_by_path
+    fn set_checks_by_path(&self, paths: &std::collections::HashSet<std::path::PathBuf>) {
+        use crate::presentation::itemviews::controller::ItemListController;
+        use crate::presentation::itemviews::selection_manager::SelectionManager;
+
+        self.calls
+            .lock()
+            .unwrap()
+            .push("set_checks_by_path".to_string());
+        let items = self.model_items.lock().unwrap().clone();
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
+            }
+        }
+        ItemListController::on_set_checks_by_path(&mut sel, &model, paths);
+        *self.checked_indices.lock().unwrap() = sel
+            .checked_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect();
+    }
+    /// スクロール位置（#1407）。モックは px ではなく**可視範囲の窓の先頭行**で模す
+    /// （`ensure_visible` が窓をずらす単位と揃える）。窓を持たせていなければ常に 0。
+    fn scroll_offset(&self) -> i32 {
+        self.viewport
+            .lock()
+            .unwrap()
+            .map_or(0, |(start, _)| start as i32)
+    }
+    fn set_scroll_offset(&self, offset: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_scroll_offset({})", offset));
+        let start = offset.max(0) as usize;
+        let mut viewport = self.viewport.lock().unwrap();
+        if let Some((old_start, end)) = *viewport {
+            let rows = end.saturating_sub(old_start);
+            *viewport = Some((start, start + rows));
+        }
     }
     fn mark_by_compare(
         &self,
