@@ -53,10 +53,15 @@ impl LzhArchiveProvider {
     ///
     /// **呼び出しごとに 1 度だけ作る**（エントリごとではない）。先行バイト範囲の取得も
     /// 上書き表の引き当ても、1 回の列挙で 1 度で足りる。
+    ///
+    /// 形式の既定は**申告と同じ式**（[`ArchiveProvider::filename_code_page_default`]）から取る。
+    /// フィールドを直に読むと、申告だけ書き換えたときに**「既定 (1252)」と表示しながら CP932 で
+    /// 読む**状態が作れてしまう（実機の対照ビルドで実際に再現した）。ここを通しておけば、
+    /// 表示と復号は構造として割れない。
     fn decoder_for(&self, archive_path: &Path) -> CodePageDecoder {
         CodePageDecoder::new(
             self.encoding
-                .code_page_for_format(archive_path, Some(self.default_code_page)),
+                .code_page_for_format(archive_path, self.filename_code_page_default()),
         )
     }
 }
@@ -701,7 +706,10 @@ mod tests {
         let via_cp932 = decode_filename_single(bytes, &cp932());
         assert_eq!(
             via_cp932,
-            format!("{}_a", crate::infrastructure::code_page::decode(&[0xA8], 932)),
+            format!(
+                "{}_a",
+                crate::infrastructure::code_page::decode(&[0xA8], 932)
+            ),
             "CP932 では 0x5C は単独の区切り＝ _ へ置換"
         );
 
