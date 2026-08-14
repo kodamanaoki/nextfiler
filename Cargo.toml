@@ -40,6 +40,9 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_System_SystemServices",
+    # `GetSystemDirectoryW` / `GetWindowsDirectoryW`。実行ファイル名を現在ディレクトリ抜きで
+    # 解決する探索路の先頭に置く（`process_launch::resolve_program`、#1360）。
+    "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Pipes",

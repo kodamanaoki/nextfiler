@@ -86,6 +86,16 @@ dispatch_commands! {
         FileExecuteController::open_terminal_here(state, window);
     }
 
+    // 管理者としてターミナルをここで開く（#1360）。対象は通常版と同じカレントフォルダー。
+    menu::IDM_TOOLS_OPEN_TERMINAL_ADMIN => {
+        FileExecuteController::open_admin_terminal_here(state, window);
+    }
+
+    // エクスプローラーで開く（#1360）。対象はカレントフォルダーで、選択項目は見ない。
+    menu::IDM_TOOLS_OPEN_IN_EXPLORER => {
+        FileExecuteController::open_in_explorer_here(state, window);
+    }
+
     // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
     // 選ばれた登録を上の動的帯と同じ経路で起動する。
     menu::IDM_TOOLS_USER_COMMANDS => {

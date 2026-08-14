@@ -221,6 +221,29 @@ pub enum AppError {
     #[error("Failed to open externally: {0}")]
     ExternalOpenFailed(String),
 
+    /// 管理者として起動しようとして、UAC の同意以外の理由で失敗した（#1360）。
+    /// 文字列は Win32 の失敗理由（表示用）。
+    ///
+    /// [`AppError::ExternalOpenFailed`] と分けるのは、あちらの文言が
+    /// 「対応するアプリがインストールされているか確認してください」だから——**未インストール
+    /// ではない**（グループポリシーで昇格が禁止されている等）失敗にこれを出すと、
+    /// 利用者を存在しない原因の調査へ送ってしまう。未インストールで全候補が尽きたときは
+    /// あちらのまま。
+    ///
+    /// UAC で「いいえ」を選んだ場合はここに来ない——利用者の意思であって失敗ではないので、
+    /// 起動側が `TerminalLaunch::Cancelled` として通知せずに終える。
+    #[error("Failed to launch elevated: {0}")]
+    ElevationFailed(String),
+
+    /// 管理者として起動できる**信頼できる実体**が無かった（#1360 / PR #1629）。
+    ///
+    /// 候補は見つかったが、実体を非管理者が差し替えられる場所にあったため昇格に使わなかった、
+    /// という状態。[`AppError::ExternalOpenFailed`] の「インストールされているか確認して
+    /// ください」では**実体は在ったのに使わなかった**ことが伝わらず、利用者を存在しない
+    /// 原因の調査へ送ってしまう。
+    #[error("No trustworthy program to launch elevated")]
+    ElevationUntrusted,
+
     /// 外部アプリ／ブラウザで開くための URL をそもそも用意できない（#858）。
     /// アーカイブ内など Web URL を持たない場所の項目や、URL を解決できなかった項目。
     /// 「起動を試みて失敗した」[`AppError::ExternalOpenFailed`] とは区別する。
@@ -300,6 +323,8 @@ impl AppError {
             AppError::RestoreFailed(_) => "error-restore-failed",
             AppError::RecycleBinDeleteFailed(_) => "error-recycle-bin-delete-failed",
             AppError::ExternalOpenFailed(_) => "error-external-open",
+            AppError::ElevationFailed(_) => "error-elevation-failed",
+            AppError::ElevationUntrusted => "error-elevation-untrusted",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
@@ -352,6 +377,8 @@ impl AppError {
             AppError::RestoreFailed(count) => vec![("count", count.to_string())],
             AppError::RecycleBinDeleteFailed(count) => vec![("count", count.to_string())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone())],
+            AppError::ElevationFailed(message) => vec![("message", message.clone())],
+            AppError::ElevationUntrusted => vec![],
             AppError::ExternalOpenUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone())],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
@@ -376,6 +403,8 @@ impl AppError {
             | AppError::OverwriteUnsupported(_)
             | AppError::ShellEnumUnsupported(_)
             | AppError::ExternalOpenFailed(_)
+            | AppError::ElevationFailed(_)
+            | AppError::ElevationUntrusted
             | AppError::ExternalOpenUnavailable
             | AppError::ShortcutTargetNotFound(_)
             | AppError::SplitTooManyParts(_)

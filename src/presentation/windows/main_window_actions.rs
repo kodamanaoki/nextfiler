@@ -470,12 +470,23 @@ impl MainWindowActions {
                         // ターミナルをここで開く（#877）。Explorer の余白右クリックと同じ位置づけ。
                         // 開けるのはローカルのカレントだけなので、それ以外では項目ごと出さない
                         // （ショートカット作成と同じ扱い。判定も同じ 1 か所を共有する）。
+                        // 「エクスプローラーで開く」（#1360）も同じ帯に並べる。管理者ターミナルは
+                        // ここには載せない——Explorer の余白メニューにも無く、UAC を伴う操作を
+                        // 右クリック直下の常設項目にすると誤操作が重い（ツールメニューと
+                        // コマンドパレットから起動する）。
                         let builder = if local_ok {
-                            builder.add_separator().add_icon_item(
-                                menu::IDM_TOOLS_OPEN_TERMINAL,
-                                &crate::fl!("menu-open-terminal"),
-                                glyph::TERMINAL,
-                            )
+                            builder
+                                .add_separator()
+                                .add_icon_item(
+                                    menu::IDM_TOOLS_OPEN_TERMINAL,
+                                    &crate::fl!("menu-open-terminal"),
+                                    glyph::TERMINAL,
+                                )
+                                .add_icon_item(
+                                    menu::IDM_TOOLS_OPEN_IN_EXPLORER,
+                                    &crate::fl!("menu-open-in-explorer"),
+                                    glyph::FOLDER,
+                                )
                         } else {
                             builder
                         };

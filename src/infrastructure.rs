@@ -22,6 +22,8 @@ pub(crate) mod dos_time;
 pub mod dpapi_crypto;
 pub mod drives_root_filesystem;
 pub mod dropbox_filesystem;
+pub mod elevation_trust;
+pub mod explorer_launch;
 pub mod external_open;
 pub mod filetime_utils;
 pub(crate) mod fs_boundary;

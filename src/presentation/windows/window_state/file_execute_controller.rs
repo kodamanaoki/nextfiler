@@ -476,21 +476,73 @@ impl FileExecuteController {
     /// コマンドはレジストリの `local_dest` で既にグレーアウトしているが、メニューを開いたあとに
     /// ペインが変わることもあるため、ここでも同じ判定をしてトーストで返す（#882 と同じ形）。
     pub fn open_terminal_here(state: &mut WindowState, window: HWND) {
+        Self::open_current_folder_with(
+            state,
+            window,
+            crate::fl!("toast-terminal-local-only"),
+            crate::infrastructure::terminal_launch::open_terminal_at,
+        );
+    }
+
+    /// カレントフォルダーを作業ディレクトリにして、**管理者として**ターミナルを開く（#1360）。
+    ///
+    /// 対象の決め方も有効条件も[通常版](Self::open_terminal_here)と同じで、違うのは
+    /// `runas` verb で起こすことだけ。UAC の同意ダイアログは OS が出す。
+    ///
+    /// 同意しなかったときは `TerminalLaunch::Cancelled` が返るが、ここでは捨てる——
+    /// 利用者が自分で断った操作に通知を出しても伝える情報が無い（Explorer も無言で終わる）。
+    /// 「拒否のあと次の候補へ進まない」ことのほうが本質で、それは
+    /// [`terminal_launch`](crate::infrastructure::terminal_launch) 側で固定してある。
+    pub fn open_admin_terminal_here(state: &mut WindowState, window: HWND) {
+        Self::open_current_folder_with(
+            state,
+            window,
+            crate::fl!("toast-terminal-local-only"),
+            |dir| crate::infrastructure::terminal_launch::open_admin_terminal_at(dir).map(|_| ()),
+        );
+    }
+
+    /// カレントフォルダーを Windows のエクスプローラーで開く（#1360）。
+    pub fn open_in_explorer_here(state: &mut WindowState, window: HWND) {
+        Self::open_current_folder_with(
+            state,
+            window,
+            crate::fl!("toast-explorer-local-only"),
+            crate::infrastructure::explorer_launch::open_in_explorer,
+        );
+    }
+
+    /// 「カレントフォルダーを外部で開く」3 コマンドの共通部（#877 / #1360）。
+    ///
+    /// 「対象を決める → 開けない場所ならトースト → 開く → 失敗を通知」の流れを 1 か所にする。
+    /// ローカル限定の理由も判定も 3 つで同じで、違うのは**何で開くか**と**開けないときの
+    /// 文言**だけ。分けて書くと、コマンドを足すたびに判定がずれて
+    /// 「メニューには出るが押すと警告」が食い違って出る。
+    fn open_current_folder_with(
+        state: &mut WindowState,
+        window: HWND,
+        local_only_message: String,
+        open: impl FnOnce(&std::path::Path) -> Result<(), AppError>,
+    ) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
         let active_idx = state.ui.pane_manager.active_pane_index();
         let Some(dir) = Self::terminal_working_dir(state, active_idx) else {
             if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-terminal-local-only"
-                )));
+                toast.show(ToastOptions::warning(local_only_message));
             }
             return;
         };
 
-        // `CreateProcessW` 自体は速いので UI スレッドで呼ぶ（`.lnk` 解決と違い、応答しない
+        // プロセス生成自体は速いので UI スレッドで呼ぶ（`.lnk` 解決と違い、応答しない
         // 共有を待つような読み取りは挟まらない）。
-        if let Err(error) = crate::infrastructure::terminal_launch::open_terminal_at(&dir) {
+        //
+        // **管理者版だけは例外で、UAC の同意を待つ間ここで止まる**（実測で 68 秒。
+        // `ShellExecuteExW` は同意の結果が出るまで呼び出しスレッドで返らない）。既定の
+        // Windows では同意ダイアログはセキュア デスクトップに出て、その間はどのアプリも
+        // 操作できないため利用者からは止まって見えない。**「速いから」が管理者版にも
+        // 当てはまるとは読まないこと**——ワーカーへ出す場合は COM の初期化ごと移す必要がある。
+        if let Err(error) = open(&dir) {
             Self::notify_error(state, window, &error);
         }
     }
