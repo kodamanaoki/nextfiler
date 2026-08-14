@@ -1,3 +1,4 @@
+pub mod archive_encoding;
 pub mod auth_service;
 pub mod auth_services;
 pub mod batch_rename;

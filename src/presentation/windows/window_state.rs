@@ -2,6 +2,7 @@
 //!
 //! このモジュールはメインウィンドウの状態管理を担当します。
 
+pub mod archive_encoding_controller;
 pub mod dir_watcher_controller;
 pub mod directory_listing_controller;
 pub mod disk_space;
@@ -48,6 +49,7 @@ pub mod theme_state;
 pub mod tree_view_state;
 pub mod ui_components;
 
+pub use archive_encoding_controller::ArchiveEncodingController;
 pub use dir_watcher_controller::DirWatcherController;
 pub use directory_listing_controller::DirectoryListingController;
 pub use disk_space::DiskSpaceState;

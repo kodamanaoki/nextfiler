@@ -211,9 +211,17 @@ ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディン
 以後は保存済みの値を使う。例: `932`（CP932/Shift-JIS）、`1252`（Windows-1252）、`65001`（UTF-8）。
 
 この値は**閲覧（書庫を `archive://` として開いたときの一覧）と展開（[展開コマンド](commands.md#展開)）
-の双方**が使う。`main.rs` が 1 つの値を `ZipArchiveProvider::new(code_page)` と
-`LocalFileSystem::with_zip_code_page(code_page)` の両方へ配る。片方だけに配ると、同じ書庫で
-一覧に出る名前と展開されるファイル名が食い違う（#1283）。
+の双方**が使う。片方だけに配ると、同じ書庫で一覧に出る名前と展開されるファイル名が食い違う（#1283）。
+
+配るのは**1 つの値ではなく 1 つの解決器**である（#1502）。`main.rs` が
+`ArchiveEncoding`（`src/application/archive_encoding.rs`）を 1 つ作り、閲覧側
+`ZipArchiveProvider::new(encoding)`・展開側 `LocalFileSystem::with_zip_encoding(encoding)`・
+指定 UI の 3 者へ同じ `Arc` を渡す。両側とも呼び出しごとに対象書庫の物理パスを受け取っており、
+そのパスでこの 1 か所を引くため、答えは必ず一致する。
+
+この設定は**上書きが無いときの既定**である。書庫 1 つ単位の上書きは
+[書庫の文字コードを指定](commands.md#書庫の文字コードを指定)から設定でき、そちらはセッション
+限りでこのファイルには残らない。
 
 ### 1.4 更新チェック（update_check）
 

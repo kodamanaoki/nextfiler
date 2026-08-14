@@ -1,19 +1,41 @@
+use crate::application::archive_encoding::ArchiveEncoding;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use zip::read::ZipArchive;
 
 pub struct ZipArchiveProvider {
-    /// UTF-8 フラグ未設定エントリ名の復号に使うコードページ番号。
-    code_page: u32,
+    /// UTF-8 フラグ未設定エントリ名の復号に使うコードページの決定点（#1502）。
+    ///
+    /// **1 つの値ではなく解決器を持つ**。書庫ごとの上書きがあるため、コードページは
+    /// 「どの書庫を開いているか」で決まる。展開側（`LocalFileSystem`）へ配るのと同じ
+    /// `Arc` を受け取ることで、一覧に出る名前と展開されるファイル名が必ず揃う（#1283）。
+    encoding: Arc<ArchiveEncoding>,
 }
 
 impl ZipArchiveProvider {
-    pub fn new(code_page: u32) -> Self {
-        Self { code_page }
+    pub fn new(encoding: Arc<ArchiveEncoding>) -> Self {
+        Self { encoding }
+    }
+
+    /// 固定のコードページで構築する（テスト用の近道）。
+    ///
+    /// 本番は [`new`](Self::new) にアプリで唯一の [`ArchiveEncoding`] を渡す。ここで作った
+    /// provider は書庫ごとの上書きを持たないため、どの書庫でも同じコードページで復号する。
+    pub fn with_code_page(code_page: u32) -> Self {
+        Self::new(Arc::new(ArchiveEncoding::new(code_page)))
+    }
+
+    /// `archive_path` のエントリ名を復号するコードページ。
+    ///
+    /// **呼び出しごとに 1 度だけ引く**（エントリごとではない）。列挙は 1 書庫あたり数百〜数千
+    /// エントリを回すので、エントリごとに引くとロックの取得がその回数だけ走る。
+    fn code_page_for(&self, archive_path: &Path) -> u32 {
+        self.encoding.code_page_for(archive_path)
     }
 
     /// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
@@ -28,14 +50,14 @@ impl ZipArchiveProvider {
             ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
+        let code_page = self.code_page_for(archive_path);
 
         // ZipArchive::by_name() は CP437 復号後の名前で検索されるため、Shift-JIS 等の
         // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
         let mut found_index: Option<usize> = None;
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name =
-                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if name == path_str {
                     found_index = Some(i);
                     break;
@@ -57,7 +79,7 @@ impl Default for ZipArchiveProvider {
     /// 設定なしで構築されるテスト・後方互換用フォールバック。
     /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
     fn default() -> Self {
-        Self::new(zip_utils::CP_UTF8)
+        Self::with_code_page(zip_utils::CP_UTF8)
     }
 }
 
@@ -66,11 +88,18 @@ impl ArchiveProvider for ZipArchiveProvider {
         &["zip"]
     }
 
+    /// ZIP のエントリ名は UTF-8 フラグが無ければコードページ依存なので、書庫ごとの指定が効く
+    /// （#1502）。この形式だけが `true` を返す。
+    fn uses_filename_code_page(&self) -> bool {
+        true
+    }
+
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let mut archive =
             ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
         let mut entries = Vec::new();
+        let code_page = self.code_page_for(archive_path);
 
         for i in 0..archive.len() {
             let file = archive
@@ -78,7 +107,7 @@ impl ArchiveProvider for ZipArchiveProvider {
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
             // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
-            let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+            let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
 
             // Ignore macOS metadata
             if zip_utils::is_macosx_metadata(&name) {
@@ -130,10 +159,10 @@ impl ArchiveProvider for ZipArchiveProvider {
         // ZipArchive::by_index() は &mut self を要求するため、イテレータチェーン内で直接
         // ArchiveEntry を構築し続けるとライフタイム管理が複雑になる。
         let mut raw_entries = Vec::new();
+        let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name =
-                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
                         .last_modified()
@@ -248,10 +277,10 @@ impl ArchiveProvider for ZipArchiveProvider {
         // Shift-JIS 等の非 UTF-8 エントリには到達できない。
         // 全エントリを走査してデコード後の名前で完全一致 / ディレクトリ一致 / 暗黙的ディレクトリ
         // のいずれかに該当するか確認する。
+        let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name =
-                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+                let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if name == path_str || name == dir_path || name.starts_with(&dir_path) {
                     return true;
                 }
@@ -281,7 +310,9 @@ mod tests {
     use super::*;
     // UTF-8 フラグ無しの書庫を組み立てる fixture。展開側（`local_filesystem::archive`）の
     // テストと**同じ書庫**を材料にするため共有モジュールに置いてある。
-    use crate::tests::zip_fixtures::{SJIS_HYOU, build_legacy_zip, make_zip_with_raw_entry_names};
+    use crate::tests::zip_fixtures::{
+        SJIS_HYOU, SJIS_NIHONGO_TXT, build_legacy_zip, make_zip_with_raw_entry_names,
+    };
 
     #[test]
     fn test_zip_provider_integration() {
@@ -663,7 +694,7 @@ mod tests {
         let zip_path = temp_dir.path().join("cp932.zip");
         fs::write(&zip_path, &zip_bytes).unwrap();
 
-        let provider = ZipArchiveProvider::new(932);
+        let provider = ZipArchiveProvider::with_code_page(932);
 
         // list_entries
         let entries = provider
@@ -694,6 +725,74 @@ mod tests {
         assert_eq!(read, content);
     }
 
+    /// 一覧は**書庫ごとの上書き**（#1502）を引く。
+    ///
+    /// 1 つの provider が複数の書庫を扱う（`main.rs` が作るのは ZIP 用に 1 インスタンスだけ）
+    /// ので、上書きが**その書庫にだけ**効くことをここで押さえる。中身の同じ 2 つの書庫を
+    /// 同じ provider で読み、片方だけ名前が変わることを見る——対照が無いと、上書きを全書庫へ
+    /// 適用してしまう実装でも緑になる。
+    ///
+    /// 復号は列挙・存在確認・読み出しの 3 経路が別々にコードページを引くので、3 つとも通す。
+    #[test]
+    fn listing_uses_the_per_archive_override() {
+        use crate::application::archive_encoding::ArchiveEncoding;
+        use std::fs;
+        use std::sync::Arc;
+
+        let zip_bytes = build_legacy_zip(&[(SJIS_NIHONGO_TXT, b"hello")]);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let overridden = temp_dir.path().join("overridden.zip");
+        let untouched = temp_dir.path().join("untouched.zip");
+        fs::write(&overridden, &zip_bytes).unwrap();
+        fs::write(&untouched, &zip_bytes).unwrap();
+
+        // 既定は UTF-8。CP932 は片方の書庫にだけ効かせる。
+        let encoding = Arc::new(ArchiveEncoding::default());
+        encoding.set_override(&overridden, Some(932));
+        let provider = ZipArchiveProvider::new(encoding);
+
+        let entries = provider
+            .list_entries(&overridden)
+            .expect("list_entries failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "日本語.txt", "上書きが列挙に効いていない");
+
+        let root = provider
+            .list_directory(&overridden, Path::new(""))
+            .expect("list_directory failed");
+        assert_eq!(root.len(), 1);
+        assert_eq!(
+            root[0].name, "日本語.txt",
+            "上書きが直下の列挙に効いていない"
+        );
+
+        assert!(
+            provider.exists(&overridden, Path::new("日本語.txt")),
+            "上書きが存在確認に効いていない"
+        );
+        assert_eq!(
+            provider
+                .read_entry(&overridden, Path::new("日本語.txt"))
+                .expect("read_entry failed"),
+            b"hello",
+            "上書きが読み出しの名前解決に効いていない"
+        );
+
+        // **対照**: 同じ provider でも、上書きしていない書庫は既定（UTF-8）のまま。
+        let untouched_entries = provider
+            .list_entries(&untouched)
+            .expect("list_entries failed");
+        assert_eq!(untouched_entries.len(), 1);
+        assert_ne!(
+            untouched_entries[0].name, "日本語.txt",
+            "上書きを設定していない書庫まで CP932 で復号されている"
+        );
+        assert!(
+            !provider.exists(&untouched, Path::new("日本語.txt")),
+            "上書きを設定していない書庫で CP932 の名前が引けている"
+        );
+    }
+
     #[test]
     fn test_zip_provider_cp437_box_drawing_filename() {
         // UTF-8 フラグなしで CP437 でエンコードされた罫線文字 0xB3 = '│' を含むファイル名の
@@ -715,7 +814,7 @@ mod tests {
         let zip_path = temp_dir.path().join("cp437.zip");
         fs::write(&zip_path, &zip_bytes).unwrap();
 
-        let provider = ZipArchiveProvider::new(437);
+        let provider = ZipArchiveProvider::with_code_page(437);
 
         let entries = provider
             .list_entries(&zip_path)
@@ -750,7 +849,7 @@ mod tests {
             );
         }
 
-        let provider = ZipArchiveProvider::new(932);
+        let provider = ZipArchiveProvider::with_code_page(932);
 
         let entries = provider
             .list_entries(&zip_path)

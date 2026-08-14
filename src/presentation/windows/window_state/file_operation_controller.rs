@@ -662,6 +662,9 @@ mod tests {
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
             ),
             archive_providers: vec![],
+            archive_encoding: Arc::new(
+                crate::application::archive_encoding::ArchiveEncoding::default(),
+            ),
             dialog_service: dialog_service.clone(),
             view_factory,
             jump_list_publisher: Arc::new(crate::domain::jump_list::NoopJumpListPublisher),

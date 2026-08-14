@@ -89,7 +89,13 @@ impl FsInvalidationController {
             }
 
             for tab_index in hits.iter().copied().filter(|&i| i != active_index) {
-                Self::relocate_background_tab(state, pane_index, tab_index);
+                Self::relocate_background_tab(
+                    state,
+                    pane_index,
+                    tab_index,
+                    Self::home(),
+                    "was open on an invalidated file system",
+                );
             }
 
             if hits.contains(&active_index) {
@@ -125,8 +131,19 @@ impl FsInvalidationController {
         }
     }
 
-    /// 背面タブ 1 枚をホームへ据え直す（列挙はしない）。
-    fn relocate_background_tab(state: &mut WindowState, pane_index: usize, tab_index: usize) {
+    /// 背面タブ 1 枚を `dest` へ据え直す（列挙はしない）。
+    ///
+    /// **退避の後始末はここ 1 か所**。行き先が違うだけの掃き出し（書庫のエンコーディング指定
+    /// による書庫ルートへの据え直し、#1502）も同じ入口を通す——下の「進行中の列挙を捨てる」は
+    /// 抜けると後着完了が現在地を巻き戻す種類の穴（#1593 レビュー P1）で、写すと必ずどちらかで
+    /// 落ちる。`reason` はログにだけ出る退避の理由。
+    pub(in crate::presentation::windows::window_state) fn relocate_background_tab(
+        state: &mut WindowState,
+        pane_index: usize,
+        tab_index: usize,
+        dest: VirtualPath,
+        reason: &str,
+    ) {
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
             return;
         };
@@ -134,9 +151,10 @@ impl FsInvalidationController {
             return;
         };
         log::info!(
-            "background tab {tab_index} of pane {pane_index} was open on an invalidated file system; going home"
+            "background tab {tab_index} of pane {pane_index} {reason}; relocating to {}",
+            dest.to_string_lossy()
         );
-        tab.navigator.relocate_without_listing(Self::home());
+        tab.navigator.relocate_without_listing(dest);
         // **進行中の列挙を捨てる。** `handle_list_dir_complete` は全ペイン × 全タブを job_id で
         // 探して当てるので、退避前に始まった列挙が後から届くと、隠れたタブでも
         // `commit_navigation` が走って **`current_path` / `current_fs` を旧接続へ戻してしまう**

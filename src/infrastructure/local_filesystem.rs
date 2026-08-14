@@ -34,9 +34,12 @@ mod reparse_point_tests;
 mod acl_tests;
 
 pub struct LocalFileSystem {
-    /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ（設定
-    /// `zip_filename_encoding`）。展開コマンドが使う（#1283）。
-    zip_code_page: u32,
+    /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページの決定点（設定
+    /// `zip_filename_encoding` ＋ 書庫ごとの上書き）。展開コマンドが使う（#1283 / #1502）。
+    ///
+    /// 閲覧側（`ZipArchiveProvider`）へ配るのと**同じ `Arc`** を持つ。片方だけに配ると、
+    /// 同じ書庫で一覧の名前と展開されるファイル名が食い違う。
+    zip_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
 }
 
 impl Default for LocalFileSystem {
@@ -51,14 +54,25 @@ impl LocalFileSystem {
     /// 閲覧側の [`ZipArchiveProvider::default`](crate::infrastructure::zip_provider::ZipArchiveProvider)
     /// と同じ後方互換フォールバックで、ASCII / UTF-8 のファイル名だけで構成された ZIP なら
     /// これで問題なく展開できる。設定を反映するのはアプリ本体（`main.rs`）だけなので、
-    /// そこは [`Self::with_zip_code_page`] を使う。
+    /// そこは [`Self::with_zip_encoding`] を使う。
     pub fn new() -> Self {
         Self::with_zip_code_page(zip_utils::CP_UTF8)
     }
 
-    /// ZIP エントリ名の復号に使うコードページを指定して構築する。
+    /// ZIP エントリ名の復号にアプリ共通の [`ArchiveEncoding`] を使って構築する（#1502）。
+    ///
+    /// [`ArchiveEncoding`]: crate::application::archive_encoding::ArchiveEncoding
+    pub fn with_zip_encoding(
+        zip_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
+    ) -> Self {
+        LocalFileSystem { zip_encoding }
+    }
+
+    /// 固定のコードページで構築する（テスト用の近道）。書庫ごとの上書きは持たない。
     pub fn with_zip_code_page(zip_code_page: u32) -> Self {
-        LocalFileSystem { zip_code_page }
+        Self::with_zip_encoding(Arc::new(
+            crate::application::archive_encoding::ArchiveEncoding::new(zip_code_page),
+        ))
     }
 }
 
@@ -371,7 +385,9 @@ impl CompressibleFileSystem for LocalFileSystem {
             src,
             dest,
             owner,
-            self.zip_code_page,
+            // 書庫ごとの上書き（#1502）は展開でも効く。閲覧側は同じ `ArchiveEncoding` を
+            // 同じ `src` で引くため、一覧に出ていた名前がそのまま書き出される。
+            self.zip_encoding.code_page_for(src),
             progress_callback,
             cancellation_token,
         )

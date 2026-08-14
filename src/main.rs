@@ -184,17 +184,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 初回起動時の初期化で常に `Some(_)` になるが、保険として UTF-8 にフォールバック。
     // この 1 つの値を**閲覧側（`ZipArchiveProvider`）と展開側（`LocalFileSystem`）の双方**へ
     // 配る。片方だけに配ると、同じ書庫で一覧の名前と展開されるファイル名が食い違う（#1283）。
+    //
+    // 書庫ごとの上書き（#1502）が入ったので、配るのは「1 つの値」ではなく**1 つの解決器**に
+    // なった。上書きを預かる `ArchiveEncoding` をここで 1 つだけ作り、閲覧側・展開側・
+    // 指定 UI の 3 者へ同じ `Arc` を渡す。
     let zip_code_page = config
         .zip_filename_encoding
         .unwrap_or(nextfiler::infrastructure::zip_utils::CP_UTF8);
+    let archive_encoding =
+        Arc::new(nextfiler::application::archive_encoding::ArchiveEncoding::new(zip_code_page));
 
-    let fs = Arc::new(LocalFileSystem::with_zip_code_page(zip_code_page));
+    let fs = Arc::new(LocalFileSystem::with_zip_encoding(archive_encoding.clone()));
     let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
-    let zip_provider = Arc::new(ZipArchiveProvider::new(zip_code_page));
+    let zip_provider = Arc::new(ZipArchiveProvider::new(archive_encoding.clone()));
     let sevenz_provider = Arc::new(SevenZArchiveProvider);
     let tar_provider = Arc::new(TarArchiveProvider);
     let rar_provider = Arc::new(RarArchiveProvider);
@@ -409,6 +415,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_store,
         factory,
         providers,
+        archive_encoding,
         auth_services,
         sharepoint_fs,
         onedrive_business_fs,

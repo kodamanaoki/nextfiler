@@ -162,6 +162,9 @@ pub(crate) fn create_test_state_observing_dialogs(
             ),
             archive_factory,
             archive_providers: Vec::new(),
+            archive_encoding: Arc::new(
+                crate::application::archive_encoding::ArchiveEncoding::default(),
+            ),
             dialog_service: dialog_service.clone(),
             view_factory,
             jump_list_publisher: Arc::new(crate::domain::jump_list::NoopJumpListPublisher),

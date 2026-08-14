@@ -46,6 +46,7 @@ pub mod migemo_dict_loader;
 pub mod onedrive_filesystem;
 pub mod onedrive_root_filesystem;
 pub mod overlay;
+pub mod path_identity;
 pub mod pinned_root_filesystem;
 pub mod preview_resolver;
 pub mod process_launch;

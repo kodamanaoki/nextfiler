@@ -1826,6 +1826,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 書庫のファイル名エンコーディング指定（#1502）。プレビュー側（#1361）と同じく、ここで開く
+    // のはポップアップだけなので常に有効にし、「対象の書庫が無い」「その形式はコードページを
+    // 使わない」はコントローラー側がトーストで返す。有効条件へ入れると `CommandContext` が
+    // 選択項目の provider 解決を抱え、選択が動くたびの評価に持ち込まれる。
+    Command {
+        id: menu::IDM_ARCHIVE_ENCODING,
+        name: "archive-encoding",
+        name_key: "cmd-archive-encoding",
+        menu_key: Some("menu-archive-encoding"),
+        glyph: None,
+        accel_key: None,
+        // `codepage` は `preview-encoding` が既に持つので重ねない（エイリアスは一意）。
+        aliases: &["zip-encoding", "archive-charset"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_APPLY_VIEWPROPS,
         name: "apply-view-props",
