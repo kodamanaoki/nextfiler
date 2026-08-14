@@ -78,7 +78,9 @@ NextFiler で使用できるコマンドの仕様である。各機能名をク�
 
 `[[user_commands]]`（#867）の登録に `alias` を書くと、その登録は**内蔵コマンドと同じ語空間**へ
 載る。コマンドパレットの候補に第一級で並び、`[keybindings]` からもその名前で割り当てられる。
-`alias` を書かない登録は従来どおり `Shift+X` のランチャー専用である。
+`alias` を書かない登録は従来どおり `Shift+X` のランチャー専用である。さらにアドレス欄
+（Omnibar の `Edit`）でその語を打って `Enter` するだけでも起動する（#1538。TC の Alias 相当。
+条件は [address_bar.md](../ui/address_bar.md) §10）。
 
 ```toml
 [[user_commands]]
@@ -116,6 +118,7 @@ args = "$D $O"
 | `Shift+X` ランチャー | 並び順 index（`menu::USER_CMD_FIRST` の帯）。`TrackPopupMenu` は同期で、開いた瞬間の設定でそのまま実行するので陳腐化しない |
 | コマンドパレット（`:`） | エイリアス（`PaletteTarget::UserCommand`） |
 | `[keybindings]` | エイリアスの slot（`menu::USER_ALIAS_CMD_FIRST` の帯） |
+| アドレス欄の打鍵即実行（#1538） | エイリアス（打たれた語そのもの）。[address_bar.md](../ui/address_bar.md) §10 |
 
 パレットの候補は**開いた時点のスナップショット**で、選ぶまでのあいだに config が外部編集・同期
 されうる。index を運ぶと「同じ位置に別の登録が入れ替わった」ときに、画面で選んだのとは違う

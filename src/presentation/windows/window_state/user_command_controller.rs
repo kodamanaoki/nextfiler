@@ -374,7 +374,9 @@ impl UserCommandController {
             || FileOperationController::local_physical_dest_ok(state, pane_index)
     }
 
-    fn config(state: &WindowState) -> crate::domain::config::AppConfig {
+    /// その時点の設定。**キャッシュを持たない**（`config.toml` の読み込みと TOML 解析が走る）
+    /// ので、打鍵ごとに呼ぶ経路からは語形などの安い門を通したあとで呼ぶこと（#1538）。
+    pub(crate) fn config(state: &WindowState) -> crate::domain::config::AppConfig {
         state
             .services
             .config_repository

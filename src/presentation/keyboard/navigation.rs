@@ -107,6 +107,38 @@ impl KeyboardHandler {
         if let Some(raw_path) = path_to_navigate {
             let path_str = Self::normalize_address_input(&raw_path);
 
+            // ユーザー定義コマンドのエイリアスを打鍵即実行する（#1538。TC の Alias 相当）。
+            // 判定は `user_entries::address_input_command` の 1 か所に置き、ここは「そう言われたら
+            // 起動する」だけにする。**打鍵即実行を許す入口はここ（Omnibar の `Edit`）だけ**で、
+            // 移動先ダイアログ（[`open_goto_dialog`]）・argv / IPC・履歴ドロップダウンは通さない
+            // ——「場所」を受け取る入口だからで、入口を足したときに落ちる方向（起動しない）が
+            // 安全側になる。
+            //
+            // 正規化の**後**に判定するのが肝。1 文字の入力はドライブレター補完（`n` → `N:\`）を
+            // 先に受け、語形から外れて起動対象にならない＝パス優先が構造として守られる。
+            //
+            // [`open_goto_dialog`]: Self::open_goto_dialog
+            let alias = if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit {
+                use crate::presentation::command_registry::user_entries;
+                use crate::presentation::windows::window_state::UserCommandController;
+                user_entries::address_input_command(&path_str, || {
+                    UserCommandController::config(state)
+                })
+                .map(|entry| entry.alias)
+            } else {
+                None
+            };
+            if let Some(alias) = alias {
+                use crate::presentation::windows::window_state::UserCommandController;
+                // 実行の前にモードを畳んでフォーカスを戻す（パレットの
+                // `execute_selected_command` と同じ順）。起動は同期に戻らない外部プロセスで、
+                // 畳むのを後にすると失敗トーストが編集中の帯の上に出る。
+                OmnibarController::deactivate_edit(state, window);
+                LayoutController::restore_active_pane_focus(state);
+                UserCommandController::run_by_alias(state, &alias);
+                return Some(LRESULT(0));
+            }
+
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if path_str.starts_with(r"\\") || path_str.starts_with("//") {
                 let normalized = path_str.replace('/', "\\");
@@ -1629,5 +1661,48 @@ mod tests {
             KeyboardHandler::normalize_address_input("C://Windows"),
             "C://Windows"
         );
+    }
+
+    /// #1538: 打鍵即実行の判定は**正規化のあと**に来るので、1 文字のエイリアスはドライブ
+    /// レター補完に負ける（パス優先）。
+    ///
+    /// 判定を正規化の手前へ動かすと `n` が `N:\` になる前にエイリアスとして食われ、ドライブ
+    /// レターを打つ従来の操作が外部プロセス起動へ化ける。順序そのものをここで固定する。
+    #[test]
+    fn a_single_letter_alias_loses_to_the_drive_letter() {
+        use crate::domain::config::{AppConfig, UserCommandConfig};
+        use crate::presentation::command_registry::user_entries;
+
+        let config = || AppConfig {
+            user_commands: Some(vec![
+                UserCommandConfig {
+                    name: Some("エディター".to_string()),
+                    alias: Some("n".to_string()),
+                    program: Some("notepad.exe".to_string()),
+                    ..Default::default()
+                },
+                UserCommandConfig {
+                    name: Some("メモ".to_string()),
+                    alias: Some("np".to_string()),
+                    program: Some("notepad.exe".to_string()),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        // 実際の呼び出し順（`handle_return_key`）と同じ：正規化 → 判定。
+        let typed = |raw: &str| {
+            user_entries::address_input_command(
+                &KeyboardHandler::normalize_address_input(raw),
+                config,
+            )
+            .map(|e| e.alias)
+        };
+
+        assert_eq!(typed("n"), None, "`n` がドライブレターより先に食われている");
+        assert_eq!(typed("N"), None);
+        // 2 文字以上は補完の対象外なのでエイリアスとして通る。
+        assert_eq!(typed("np"), Some("np".to_string()));
     }
 }
