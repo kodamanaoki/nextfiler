@@ -368,6 +368,41 @@ impl ItemListController {
             }
         }
     }
+
+    /// チェック中の行の名前を表示順に集める（#1407、再列挙をまたぐマークの持ち越し）。
+    ///
+    /// 同一フォルダーの再列挙では安定 ID が引き継がれない（新しいモデルは列挙結果から番号を
+    /// 振り直す）ため、持ち越しの照合キーは**名前**にする。1 つのフォルダーの中で名前は一意
+    /// なので、パスを併用しても同定力は変わらない。
+    ///
+    /// 集めるのは**モデルが今チェックとして持っている行だけ**。即時フィルター（#642）で隠れて
+    /// いるチェックはビュー側のバックアップにあり、ここからは見えない。
+    pub fn checked_names(sel: &SelectionManager, model: &dyn ItemModel) -> Vec<String> {
+        sel.checked_indices()
+            .into_iter()
+            .filter_map(|index| model.item_at(index).map(|item| item.name.clone()))
+            .collect()
+    }
+
+    /// `names` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
+    /// **落とす**（加算ではなく置き換え）。`..` は常にチェックしない。
+    ///
+    /// 加算にしないのは、これが「再列挙の前の状態へ戻す」ための入口だから。加算だと、呼ぶ前に
+    /// 何かがチェックされていた場合に持ち越したはずの集合より広くなる——マークはファイル操作の
+    /// 対象なので、広い側へ倒してはいけない。
+    pub fn on_set_checks_by_name(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        names: &std::collections::HashSet<String>,
+    ) {
+        for index in 0..sel.count() {
+            let checked = !is_protected(model, index)
+                && model
+                    .item_at(index)
+                    .is_some_and(|item| names.contains(&item.name));
+            sel.set_checked(index, checked);
+        }
+    }
 }
 
 /// `matcher` に該当する行（`..` を除く）の表示順インデックス（#860）。
@@ -1050,5 +1085,99 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![3]);
         // 加算中はフォーカスも開始時点のまま。
         assert_eq!(sel.current(), Some(3));
+    }
+
+    // ---- 再列挙をまたぐマークの持ち越し (#1407) ----------------------------------
+    //
+    // 照合キーは安定 ID ではなく**名前**。判定材料が本物と食い違うと意味が無いので、モデルは
+    // ここだけ実物（`FileItemModel`）を据える（`NamedModel` は `item_at` を実装しておらず、
+    // 名前で引く経路をそもそも通れない）。
+
+    /// `..` を先頭に、`names` の並びで実モデルを組む。
+    fn real_model(
+        names: &[&str],
+    ) -> (
+        SelectionManager,
+        crate::application::item_model::FileItemModel,
+    ) {
+        use crate::domain::FileItem;
+        use crate::domain::file_system::FileType;
+        let mut items = vec![FileItem::new(
+            "..".to_string(),
+            std::path::PathBuf::from("C:\\"),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        )];
+        items.extend(names.iter().map(|n| {
+            FileItem::new(
+                (*n).to_string(),
+                std::path::PathBuf::from(format!("C:\\dir\\{n}")),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        }));
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        (sel, model)
+    }
+
+    fn names_of(v: &[&str]) -> std::collections::HashSet<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn checked_names_reports_the_marked_rows_in_display_order() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
+        sel.set_checked(1, true); // a.txt
+        sel.set_checked(3, true); // c.txt
+        assert_eq!(
+            ItemListController::checked_names(&sel, &m),
+            vec!["a.txt".to_string(), "c.txt".to_string()]
+        );
+    }
+
+    /// 名前で戻すと、**並び順が変わっても同じファイルがマークされたまま**になる。index で
+    /// 持ち越すとここで別のファイルへマークが移る（＝ファイル操作の対象がずれる）。
+    #[test]
+    fn checks_restore_by_name_across_a_reordered_listing() {
+        let (mut sel, m) = real_model(&["c.txt", "a.txt", "b.txt"]);
+        ItemListController::on_set_checks_by_name(&mut sel, &m, &names_of(&["a.txt", "b.txt"]));
+        assert_eq!(sel.checked_indices(), vec![2, 3]);
+    }
+
+    /// 消えた項目のマークは名前が見つからず自然に落ちる（残存項目のぶんだけ戻る）。
+    #[test]
+    fn checks_restore_drops_names_that_are_gone() {
+        let (mut sel, m) = real_model(&["a.txt", "c.txt"]);
+        ItemListController::on_set_checks_by_name(
+            &mut sel,
+            &m,
+            &names_of(&["a.txt", "b.txt", "c.txt"]),
+        );
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    /// 復元は加算ではなく**置き換え**。呼ぶ前に付いていたチェックは、持ち越し集合に無ければ
+    /// 落ちる。加算にすると「再列挙の前より広い集合」が出来上がり、マークを対象に取る削除・
+    /// 移動が意図より多くのファイルへ向く。
+    #[test]
+    fn checks_restore_replaces_rather_than_adds() {
+        let (mut sel, m) = real_model(&["a.txt", "b.txt"]);
+        sel.set_checked(2, true); // b.txt を先に付けておく
+        ItemListController::on_set_checks_by_name(&mut sel, &m, &names_of(&["a.txt"]));
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    /// `..` は名前が一致してもマークしない（チェック対象からの除外はここでも効く）。
+    #[test]
+    fn checks_restore_never_marks_the_parent_row() {
+        let (mut sel, m) = real_model(&["a.txt"]);
+        ItemListController::on_set_checks_by_name(&mut sel, &m, &names_of(&["..", "a.txt"]));
+        assert_eq!(sel.checked_indices(), vec![1]);
     }
 }

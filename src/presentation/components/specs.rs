@@ -220,6 +220,28 @@ pub trait ListViewOperation {
     fn select_all(&self, select: bool);
     fn remove_selection_and_focus(&self, index: i32);
     fn has_any_checked(&self) -> bool;
+    /// チェック中の行の名前（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを持ち越す
+    /// ための採取口。復元は [`set_checks_by_name`](Self::set_checks_by_name)。
+    ///
+    /// 照合キーが安定 ID ではなく名前なのは、再列挙で作られる新しいモデルが番号を振り直すため。
+    /// 1 つのフォルダーの中で名前は一意なので同定力は落ちない。即時フィルター（#642）で隠れて
+    /// いるチェックは含まない。既定は空。
+    fn checked_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `names` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
+    /// 落とす（加算ではなく置き換え）。`..` は常にチェックしない。既定は no-op。
+    fn set_checks_by_name(&self, _names: &std::collections::HashSet<String>) {}
+    /// 現在のスクロール位置（px, #1407）。既定は 0。
+    fn scroll_offset(&self) -> i32 {
+        0
+    }
+    /// スクロール位置を戻す（px, #1407）。範囲外の値はビュー側でクランプされる。
+    ///
+    /// [`ensure_visible`](Self::ensure_visible) と同じく **`ILVN_VIEWPORT_CHANGED` は送らない**
+    /// （#1116）。可視範囲が変わるので、呼び出し側はビューの借用を手放したあとでロール解決の
+    /// viewport を更新すること。既定は no-op。
+    fn set_scroll_offset(&self, _offset: i32) {}
     fn clear_all_selection_and_focus(&self);
     fn apply_theme(&self, theme: &Theme, font: HFONT);
     /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの

@@ -75,7 +75,17 @@ pub struct PendingSelection {
     pub restore: SelectionRestore,
 }
 
-/// 再列挙後にカーソルを戻す先（#1049）。実体パスが第一候補、次に名前、最後に位置。
+/// 再列挙のあと表示状態を戻すためのヒント（#1049 / #1407）。
+///
+/// カーソルの行（実体パス → 名前 → 位置）に加えて、**マークとスクロール位置**も持ち越す
+/// （#1407）。全列挙は [`ListViewOperation::set_model`] でモデルごと差し替わり、そこで
+/// チェック集合もスクロール位置も落ちるため、維持したいものはすべてここへ載せて往復させる。
+///
+/// **採取するのは `navigate_refresh`（`NavKind::Replace`）だけ**なので、別フォルダーへの遷移
+/// （Push/Back/Forward）はヒントを持たず、マークが持ち越されることが構造的に起きない。
+///
+/// [`ListViewOperation::set_model`]:
+///     crate::presentation::components::specs::ListViewOperation::set_model
 #[derive(Debug, Clone, Default)]
 pub struct SelectionRestore {
     /// 追随したい行の実体パス。名前だけだと、検索結果（`search://`）に別フォルダー由来の同名
@@ -87,6 +97,15 @@ pub struct SelectionRestore {
     /// 名前が見つからないときの位置。削除で消えていれば繰り上がった**次の行**を指し、
     /// 末尾が消えていれば直前の行へクランプされる（Explorer 準拠）。
     pub index: Option<i32>,
+    /// 再列挙の前にマーク（チェック）されていた行の名前（#1407）。同じ名前の行が新しい一覧にも
+    /// あればマークし直す。消えた項目のマークは名前が見つからず自然に落ちる。
+    ///
+    /// マークが 1 つも無いのが通常なので、そのときは空のまま採らない（走査ごと省く）。
+    pub checked_names: std::collections::HashSet<String>,
+    /// 再列挙の前のスクロール位置（px, #1407）。`set_model` が 0 へ戻すため、戻さないと
+    /// カーソル行は正しくても**画面の見え方が毎回変わる**（`ensure_visible` は最小スクロール
+    /// なので、offset 0 から呼ぶとカーソル行が下端に貼り付く）。
+    pub scroll_offset: Option<i32>,
 }
 
 /// `Tab` 生成時に発行する `ViewId` のグローバルカウンタ。LV と TV で名前空間を分けるため

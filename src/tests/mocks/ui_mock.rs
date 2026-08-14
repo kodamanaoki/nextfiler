@@ -193,6 +193,15 @@ impl ListViewOperation for MockListView {
         // 再現できていなかった。0 件のときだけ選択なし。
         *self.selected_index.lock().unwrap() = (model.count() > 0).then_some(0);
         self.checked_indices.lock().unwrap().clear();
+        // スクロールも実ビューと同じく先頭へ戻す（`ItemListView::set_model` の
+        // `set_scroll_offset(0)`）。戻さないと、再列挙でスクロール位置が失われる #1407 の不具合が
+        // モック越しでは起きず、復元を消しても緑のままになる。
+        {
+            let mut viewport = self.viewport.lock().unwrap();
+            if let Some((start, end)) = *viewport {
+                *viewport = Some((0, end.saturating_sub(start)));
+            }
+        }
         // 実ビューの `filter_active()` はモデルの `is_filtered()` を読むだけなので、ここで写す。
         *self.filtered.lock().unwrap() = model.is_filtered();
     }
@@ -449,6 +458,56 @@ impl ListViewOperation for MockListView {
     }
     fn has_any_checked(&self) -> bool {
         !self.checked_indices.lock().unwrap().is_empty()
+    }
+    /// チェック中の行の名前（#1407）。実ビューと同じく**表示中の行**から引く。
+    fn checked_names(&self) -> Vec<String> {
+        let items = self.model_items.lock().unwrap();
+        self.checked_indices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&i| items.get(usize::try_from(i).ok()?))
+            .map(|item| item.name.clone())
+            .collect()
+    }
+    /// 名前で指定された行だけをチェックした状態にする（#1407）。本番
+    /// （`ItemListController::on_set_checks_by_name`）と同じく `..` は除外し、指定外は落とす。
+    fn set_checks_by_name(&self, names: &std::collections::HashSet<String>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("set_checks_by_name".to_string());
+        let items = self.model_items.lock().unwrap();
+        let mut checked = self.checked_indices.lock().unwrap();
+        checked.clear();
+        for (i, item) in items.iter().enumerate() {
+            if item.file_type == crate::domain::file_system::FileType::ParentDir {
+                continue;
+            }
+            if names.contains(&item.name) {
+                checked.push(i as i32);
+            }
+        }
+    }
+    /// スクロール位置（#1407）。モックは px ではなく**可視範囲の窓の先頭行**で模す
+    /// （`ensure_visible` が窓をずらす単位と揃える）。窓を持たせていなければ常に 0。
+    fn scroll_offset(&self) -> i32 {
+        self.viewport
+            .lock()
+            .unwrap()
+            .map_or(0, |(start, _)| start as i32)
+    }
+    fn set_scroll_offset(&self, offset: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_scroll_offset({})", offset));
+        let start = offset.max(0) as usize;
+        let mut viewport = self.viewport.lock().unwrap();
+        if let Some((old_start, end)) = *viewport {
+            let rows = end.saturating_sub(old_start);
+            *viewport = Some((start, start + rows));
+        }
     }
     fn mark_by_compare(
         &self,

@@ -529,6 +529,10 @@ impl NavigationController {
     /// 空文字列の `target_name` は「先頭を選択」という既存規約なので、何も復帰させない空のヒントを
     /// 返す（`apply_items_to_pane` は `SelectionStrategy::Index(0)` を選ぶためヒント自体を見ないが、
     /// 意図をここで閉じておく）。
+    ///
+    /// カーソルのほかに**マークとスクロール位置**も採る（#1407）。どちらも `set_model` で落ちる
+    /// ものなので、維持したいものを 1 か所へ集めておけば、再列挙の入口が増えても手当てが要らない
+    /// （#1274 の型）。
     fn capture_selection_restore(
         state: &mut WindowState,
         pane_index: usize,
@@ -552,10 +556,25 @@ impl NavigationController {
             .panes
             .get(pane_index)
             .and_then(|pane| pane.get_focused_index());
+        let (checked_names, scroll_offset) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|pane| pane.active_tab().list_view.as_ref())
+            .map_or_else(Default::default, |lv| {
+                // `checked_names` はマークが無ければ走査せず空を返す（通常はこちら）。
+                (
+                    lv.checked_names().into_iter().collect(),
+                    Some(lv.scroll_offset()),
+                )
+            });
         SelectionRestore {
             path: focused.as_ref().map(|i| i.path.clone()),
             name: target_name.or(after_op).or_else(|| focused.map(|i| i.name)),
             index,
+            checked_names,
+            scroll_offset,
         }
     }
 
@@ -1276,5 +1295,64 @@ mod tests {
         let tab = state.ui.pane_manager.panes[0].active_tab();
         assert_eq!(tab.select_after_op.as_deref(), Some("z.txt"));
         assert!(tab.pending_selection.is_none());
+    }
+
+    /// マークとスクロール位置も**投入前の表示**から採る（#1407）。どちらも完了時の `set_model` で
+    /// 落ちるので、ここで採らなければ二度と分からない。
+    #[test]
+    fn navigate_refresh_captures_marks_and_scroll() {
+        let mut state = create_test_state();
+        install_noop_job_manager(&mut state);
+        attach_list_with_cursor(&mut state, &["..", "a.txt", "b.txt", "c.txt"], 2);
+        {
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("差し込んだビュー");
+            lv.set_scroll_offset(0); // 窓を持たないモックでは no-op（下で据え直す）
+            lv.toggle_selection(1); // a.txt
+            lv.toggle_selection(3); // c.txt
+        }
+
+        NavigationController::navigate_refresh(&mut state, 0, None);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        let restore = &tab
+            .pending_selection
+            .as_ref()
+            .expect("ヒントが紐づくこと")
+            .restore;
+        assert_eq!(
+            restore.checked_names,
+            ["a.txt".to_string(), "c.txt".to_string()]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            "マークは名前で採ること（再列挙後のモデルは安定 ID を振り直すため）"
+        );
+        assert!(
+            restore.scroll_offset.is_some(),
+            "スクロール位置も採ること（`set_model` が 0 へ戻す）"
+        );
+    }
+
+    /// マークが 1 つも無いのが通常なので、そのときは空のまま（走査ごと省く）。
+    #[test]
+    fn navigate_refresh_captures_no_marks_when_nothing_is_checked() {
+        let mut state = create_test_state();
+        install_noop_job_manager(&mut state);
+        attach_list_with_cursor(&mut state, &["..", "a.txt"], 1);
+
+        NavigationController::navigate_refresh(&mut state, 0, None);
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(
+            tab.pending_selection
+                .as_ref()
+                .expect("ヒントが紐づくこと")
+                .restore
+                .checked_names
+                .is_empty()
+        );
     }
 }

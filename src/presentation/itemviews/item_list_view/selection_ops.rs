@@ -152,6 +152,37 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// チェック中の行の名前（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを持ち越す
+    /// ための採取口で、復元は [`set_checks_by_name`](Self::set_checks_by_name) が受ける。
+    ///
+    /// 即時フィルター（#642）で隠れているチェックは含まない（`filter_sel_backup` にある分は
+    /// モデルの表示 index を持たず、名前を引く手段が無い）。
+    pub fn checked_names(&self) -> Vec<String> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        // チェックが 1 つも無いのが通常なので、モデルを引く前に打ち切る。
+        if !state.selection.has_any_checked() {
+            return Vec::new();
+        }
+        let Some(model) = state.model.as_deref() else {
+            return Vec::new();
+        };
+        ItemListController::checked_names(&state.selection, model)
+    }
+
+    /// 名前で指定された行だけをチェックした状態にする（#1407）。指定外の行のチェックは落とす。
+    pub fn set_checks_by_name(&self, names: &std::collections::HashSet<String>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_set_checks_by_name(&mut state.selection, model, names);
+        self.invalidate();
+    }
+
     /// `..` を除く全行のチェックを反転する（#860、`Shift+Home`）。
     pub fn invert_checks(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -208,5 +239,24 @@ impl ItemListView {
             state.layouter.set_scroll_offset(offset);
             sync_scroll_pos(self.handle, state); // スクロールバー反映＋再描画
         }
+    }
+
+    /// 現在のスクロール位置（px, #1407）。同一フォルダーの再列挙をまたいで見た目を保つための
+    /// 採取口で、復元は [`set_scroll_offset`](Self::set_scroll_offset) が受ける。
+    pub fn scroll_offset(&self) -> i32 {
+        unsafe { state_mut(self.handle) }.map_or(0, |s| s.layouter.scroll_offset())
+    }
+
+    /// スクロール位置を戻す（px, #1407）。件数が減って行き過ぎになる値は `Layouter` 側で
+    /// `[0, 最大]` へクランプされる。
+    pub fn set_scroll_offset(&self, offset: i32) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        if offset == state.layouter.scroll_offset() {
+            return;
+        }
+        state.layouter.set_scroll_offset(offset);
+        sync_scroll_pos(self.handle, state); // スクロールバー反映＋再描画
     }
 }
