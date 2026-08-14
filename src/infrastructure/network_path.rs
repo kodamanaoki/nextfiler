@@ -48,10 +48,25 @@ fn strip_extended_prefix(text: &str) -> (&str, bool) {
     (text, false)
 }
 
-/// `path` がネットワーク越しか（I/O なし）。判定規則そのもの。テストから直接呼ぶ。
+/// `path` がネットワーク越しか（I/O なし）。
 pub fn is_network_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    let (text, forced_unc) = strip_extended_prefix(&text);
+    classify(&path.to_string_lossy(), |letter| {
+        let root = HSTRING::from(format!("{letter}:\\"));
+        // SAFETY: `root` は null 終端 UTF-16。`GetDriveTypeW` は失敗時も種別値を返すだけで、
+        // 未装着・未準備のドライブでもダイアログを出さない。
+        unsafe { GetDriveTypeW(&root) }
+    })
+}
+
+/// 判定規則そのもの。ドライブ種別の取得だけを引数に切り出してある。
+///
+/// **この切れ目はテストのためにある。** この開発機以外（CI 含む）にはマップされた
+/// ネットワークドライブが無く、`is_network_path` を直接呼ぶテストでは `C:`（＝
+/// `DRIVE_FIXED`）しか通せない。つまり「ドライブ種別を見る」というガードを丸ごと外しても
+/// 全テストが緑のままになる——変異検証で実際に素通りした。種別の取得を差し替えられる形に
+/// して、規則そのものを被テスト単位へ寄せる（#1625 と同じ形）。
+fn classify(text: &str, drive_type: impl Fn(char) -> u32) -> bool {
+    let (text, forced_unc) = strip_extended_prefix(text);
     if forced_unc {
         return true;
     }
@@ -63,10 +78,7 @@ pub fn is_network_path(path: &Path) -> bool {
     }
     let bytes = text.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        let root = HSTRING::from(format!("{}:\\", bytes[0] as char));
-        // SAFETY: `root` は null 終端 UTF-16。`GetDriveTypeW` は失敗時も種別値を返すだけで、
-        // 未装着・未準備のドライブでもダイアログを出さない。
-        return unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE;
+        return drive_type(bytes[0] as char) == DRIVE_REMOTE;
     }
     // 相対パス・シェルパーシング名（`::{GUID}`）・クラウド URL は判定対象外。前者 2 つは
     // ネットワークかどうかを名前から決められず、クラウド URL は別経路（`is_virtual`）で
@@ -83,18 +95,60 @@ impl NetworkPathProbe for Win32NetworkPathProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::path::PathBuf;
+
+    const DRIVE_FIXED: u32 = 3;
+
+    /// `Z:` だけがマップされたネットワークドライブ、という環境を模す。
+    ///
+    /// この開発機の NAS（`L:`）や CI の構成に依存せず、**ドライブ種別を見るガードそのもの**を
+    /// 測るために使う。
+    fn fake_drive_type(letter: char) -> u32 {
+        if letter.eq_ignore_ascii_case(&'z') {
+            DRIVE_REMOTE
+        } else {
+            DRIVE_FIXED
+        }
+    }
+
+    fn classified(text: &str) -> bool {
+        classify(text, fake_drive_type)
+    }
 
     /// UNC は文字列の形だけで決まる（サーバーへ問い合わせない）。
     #[test]
     fn unc_paths_are_network() {
+        let probed = RefCell::new(Vec::new());
         for p in [
             r"\\server\share",
             r"\\server\share\deep\a.txt",
             r"\\LS710D8F2\Share\pic",
             r"\\wsl.localhost\Ubuntu\home",
         ] {
-            assert!(is_network_path(&PathBuf::from(p)), "{p}");
+            assert!(
+                classify(p, |letter| {
+                    probed.borrow_mut().push(letter);
+                    DRIVE_FIXED
+                }),
+                "{p}"
+            );
+        }
+        assert!(
+            probed.borrow().is_empty(),
+            "UNC でドライブ種別を引いてはいけない（引くとサーバー名の 1 文字目を誤って渡す）"
+        );
+    }
+
+    /// マップされたネットワークドライブは種別で判定する。**ここがドライブ種別ガードの本体**で、
+    /// 実機のドライブ構成に依らず両側（remote / fixed）を押さえる。
+    #[test]
+    fn a_mapped_network_drive_is_network_and_a_fixed_one_is_not() {
+        for p in [r"Z:\", "Z:", r"z:\work\a.txt"] {
+            assert!(classified(p), "{p}");
+        }
+        for p in [r"C:\", r"C:\Windows\notepad.exe", "d:"] {
+            assert!(!classified(p), "{p}");
         }
     }
 
@@ -102,8 +156,9 @@ mod tests {
     /// ローカル固定ディスクが丸ごとネットワーク扱いになる。
     #[test]
     fn extended_prefixes_are_stripped_before_the_unc_check() {
-        assert!(!is_network_path(&PathBuf::from(r"\\?\C:\work")));
-        assert!(is_network_path(&PathBuf::from(r"\\?\UNC\server\share")));
+        assert!(!classified(r"\\?\C:\work"));
+        assert!(classified(r"\\?\Z:\work"));
+        assert!(classified(r"\\?\UNC\server\share"));
     }
 
     /// ボリュームを名指しできないパスはネットワークとみなさない。
@@ -116,15 +171,15 @@ mod tests {
             "https://contoso.sharepoint.com/sites/Team",
             "",
         ] {
-            assert!(!is_network_path(&PathBuf::from(p)), "{p}");
+            assert!(!classified(p), "{p}");
         }
     }
 
-    /// システムドライブはネットワークではない。`GetDriveTypeW` を実際に通す唯一のテスト
-    /// （CI でも `C:` は存在する）。
+    /// 公開 API が同じ規則を通ること（`classify` だけを直せば効く、という配線の確認）。
+    /// 実際の `GetDriveTypeW` を通す唯一のテストで、CI にも必ずある `C:` だけを使う。
     #[test]
-    fn the_system_drive_is_not_network() {
+    fn the_public_entry_point_shares_the_rule() {
         assert!(!is_network_path(&PathBuf::from(r"C:\Windows")));
-        assert!(!is_network_path(&PathBuf::from(r"c:\")));
+        assert!(is_network_path(&PathBuf::from(r"\\server\share")));
     }
 }

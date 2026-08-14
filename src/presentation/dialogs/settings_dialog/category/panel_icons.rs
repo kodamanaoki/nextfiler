@@ -38,8 +38,22 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// コンボの並びと config 文字列の対応（**単一ソース**）。
+/// コンボの並び（**単一ソース**）。表示名も保存値もここから導く。
 const MODES: [IconMode; 3] = [IconMode::Normal, IconMode::NetworkSimple, IconMode::Simple];
+
+/// モード 1 つの表示名。
+///
+/// **並び順とは独立に、モードそのものから引く。** 表示名を [`MODES`] とは別の配列に
+/// 書き並べると、片方の順序を入れ替えた瞬間にラベルと保存値が入れ違い、しかも
+/// 「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る
+/// （変異検証で実際に素通りした）。`match` にしておけば取り違えは起こり得ない。
+fn mode_label(mode: IconMode) -> String {
+    match mode {
+        IconMode::Normal => crate::fl!("settings-icons-mode-normal"),
+        IconMode::NetworkSimple => crate::fl!("settings-icons-mode-network-simple"),
+        IconMode::Simple => crate::fl!("settings-icons-mode-simple"),
+    }
+}
 
 // 行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。説明は 4 行ぶん取る
 // （自動更新パネルが 3 行ぶんで日本語 4 行目を切ったのと同じ見積もり誤りを避ける）。
@@ -130,12 +144,7 @@ pub fn create(
         .build()?;
 
     // 表示名は `MODES` の並び順で入れる（`write_to_config` が index で引き直す）。
-    let labels = [
-        crate::fl!("settings-icons-mode-normal"),
-        crate::fl!("settings-icons-mode-network-simple"),
-        crate::fl!("settings-icons-mode-simple"),
-    ];
-    for label in &labels {
+    for label in MODES.map(mode_label) {
         let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             SendMessageW(
@@ -379,6 +388,21 @@ mod tests {
         assert_eq!(mode_index(None), 0);
         assert_eq!(mode_index(Some("bogus")), 0);
         assert_eq!(MODES[0], IconMode::Normal);
+    }
+
+    /// モードごとに別のラベルが出る。
+    ///
+    /// i18n ローダーはテストで未初期化なので [`crate::fl!`] はメッセージ ID をそのまま返す
+    /// ——つまりここで比べているのは**実際に使われる i18n キー**で、`match` の腕を書き写した
+    /// ときのコピペ（2 つのモードが同じキーを指す）をそのまま拾える。
+    #[test]
+    fn every_mode_has_its_own_label() {
+        let labels: Vec<String> = MODES.iter().map(|m| mode_label(*m)).collect();
+        for label in &labels {
+            assert!(!label.trim().is_empty());
+        }
+        let unique: std::collections::BTreeSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), MODES.len(), "{labels:?}");
     }
 
     /// パネルが書き出した値をそのまま解決器へ通すと、**画面で見た値がそのまま効く**。
