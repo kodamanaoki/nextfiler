@@ -493,6 +493,44 @@ fn drive_cycling_commands_navigate_the_active_pane_to_the_neighbouring_drive() {
     }
 }
 
+/// 現在地からドライブを決められないとき、巡回の基点は**ドライブバーが選択しているドライブ**に
+/// なること（PR#1639 のレビュー指摘）。
+///
+/// `select_drive_from_path` は非ディスクのパスで選択を変えないので、`E:` を見た後にクラウドへ
+/// 移ってもハイライトは `E:` のまま。ここで `C:` へ落とすと画面と食い違う。
+///
+/// 一覧に**無い**ドライブ（`C:`）へペインを置くことで、`MockFileSystem` が列挙できない疑似
+/// パスを使わずに同じ分岐へ入れている。`C:` は一覧に無いので `C:` フォールバックも空振りし、
+/// バーの選択を見ないと先頭（`D:`）の次＝`E:` になる。
+#[test]
+fn drive_cycling_uses_the_drive_bar_selection_when_the_current_drive_is_unknown() {
+    use crate::presentation::windows::window_state::NavigationController;
+
+    let mut setup = TestSetup::new();
+    *setup.fs.drives.lock().unwrap() = ["D:\\", "E:\\", "F:\\"].map(String::from).to_vec();
+    NavigationController::set_path(
+        &mut setup.state,
+        0,
+        VirtualPath::from_string("C:\\test_dir"),
+    )
+    .expect("アクティブペインを一覧に無いドライブへ寄せられるべき");
+    setup.attach_drive_bar(&["D:\\", "E:\\", "F:\\"], 1); // ハイライトは E:
+    let requested_paths = setup.attach_job_manager();
+    let window = HWND(std::ptr::null_mut());
+
+    let res = NavigationHandler::handle(window, &mut setup.state, menu::IDM_NAV_NEXT_DRIVE as u32);
+    assert_eq!(res, Some(LRESULT(0)));
+
+    let requested = requested_paths
+        .recv_timeout(Duration::from_secs(5))
+        .expect("巡回先の列挙要求が投入されるべき");
+    assert_eq!(
+        requested,
+        VirtualPath::from_string("F:\\"),
+        "ハイライト中の E: の次へ行くべき（バーを見ないと D: の次の E: になる）"
+    );
+}
+
 #[test]
 fn test_handle_control_events_address_bar() {
     let mut setup = TestSetup::new();

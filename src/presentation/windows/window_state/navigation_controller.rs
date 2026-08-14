@@ -220,11 +220,13 @@ impl NavigationController {
     /// 同じナビゲーションエラーになる。
     ///
     /// 基点は現在パスのドライブで、判定は**ドライブバーの選択表示と同じ**
-    /// `drive_bar::drive_index_for_path`。
-    /// ホーム / クラウド / セクション見出しなどディスク配下でない場所では、ドライブバーが
-    /// 選択を戻すのと同じ規則（`C:` があればそれ、無ければ先頭）を基点にする。**画面に出て
-    /// いるハイライトと巡回の基点を一致させる**ため——別の規則にすると、`C:` が選ばれて見える
-    /// のに `Ctrl+→` が `C:` へ行く、といった食い違いが起きる。
+    /// `drive_bar::drive_index_for_path`。ホーム / クラウド / セクション見出しなどディスク配下で
+    /// ない場所では、**ドライブバーが実際に選択しているドライブ**を基点にする——
+    /// `select_drive_from_path` は非ディスクのパスでは選択を変えない（`D:` を見た後にクラウドへ
+    /// 移ればハイライトは `D:` のまま）ので、ここで `C:` へ落とすと画面と食い違う。それも引けない
+    /// とき（起動直後・取り外し後の古い選択）だけ、ホットプラグ再構築（`refresh_drive_bar_items`）
+    /// と同じ `C:` → 先頭の順に落とす。**画面に出ているハイライトと巡回の基点を一致させる**ためで、
+    /// 別の規則にすると `D:` が選ばれて見えるのに `Ctrl+→` が `D:` へ行く、といった食い違いが起きる。
     ///
     /// 端は巡回する（末尾の次は先頭）。行き先が現在パスと同じときだけ何もしない（同一パスの
     /// 履歴を積まないため）。ドライブが 1 台しか無い状態で `C:\Windows` から押すと `C:\` へ
@@ -237,13 +239,26 @@ impl NavigationController {
             return;
         };
 
+        // ドライブバーが今ハイライトしているドライブ。現在地がディスク配下でないときの基点で、
+        // バーが無い構成（ツールバー未生成のテスト等）では `None` になる。
+        let selected = state
+            .ui
+            .ui_components
+            .toolbar
+            .as_ref()
+            .and_then(|tb| tb.get_drive_bar())
+            .and_then(|db| db.get_selected_drive());
+
         let active_index = state.ui.pane_manager.active_pane_index();
         let current = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
-        let Some(target_index) =
-            Self::cycle_drive_target(&drives, &current.address_bar_path(), forward)
-        else {
+        let Some(target_index) = Self::cycle_drive_target(
+            &drives,
+            &current.address_bar_path(),
+            selected.as_deref(),
+            forward,
+        ) else {
             return;
         };
         let target = VirtualPath::from_string(&drives[target_index]);
@@ -267,7 +282,8 @@ impl NavigationController {
 
     /// [`cycle_drive`](Self::cycle_drive) の行き先を `drives` 内のインデックスで返す（#1491）。
     ///
-    /// `current` は現在パスの表示形（`address_bar_path()`）。一覧が空なら `None`。
+    /// `current` は現在パスの表示形（`address_bar_path()`）、`selected` はドライブバーが
+    /// 選択中のドライブ文字列。一覧が空なら `None`。
     ///
     /// 巡回の規則そのものだけを持つ純粋関数にしてある——`WindowState` を組まないと動かない形に
     /// すると、ディスク配下でない現在地（ホーム / クラウド / セクション見出し）を起点にした
@@ -276,6 +292,7 @@ impl NavigationController {
     pub(crate) fn cycle_drive_target(
         drives: &[String],
         current: &str,
+        selected: Option<&str>,
         forward: bool,
     ) -> Option<usize> {
         use crate::presentation::components::drive_bar::drive_index_for_path;
@@ -283,8 +300,12 @@ impl NavigationController {
         if drives.is_empty() {
             return None;
         }
-        // 基点はドライブバーの選択表示と同じ規則で決める（現在パスのドライブ → `C:` → 先頭）。
+        // 基点は「画面に出ているドライブ」に一致させる: 現在パスのドライブ → ドライブバーの
+        // 選択（非ディスクのパスでは `select_drive_from_path` が選択を変えないので、ここが
+        // ハイライトの実態）→ `C:` → 先頭。最後の 2 段は `refresh_drive_bar_items` が
+        // 選択を戻すときと同じ順序。
         let base = drive_index_for_path(drives, current)
+            .or_else(|| selected.and_then(|s| drive_index_for_path(drives, s)))
             .or_else(|| drive_index_for_path(drives, "C:\\"))
             .unwrap_or(0);
         Some(if forward {
@@ -707,9 +728,19 @@ mod tests {
             letters.iter().map(|d| format!("{d}:\\")).collect()
         }
 
+        /// ドライブバーの選択が無い（＝取れない）状態。
         fn target(letters: &[&str], current: &str, forward: bool) -> Option<String> {
+            target_with(letters, current, None, forward)
+        }
+
+        fn target_with(
+            letters: &[&str],
+            current: &str,
+            selected: Option<&str>,
+            forward: bool,
+        ) -> Option<String> {
             let drives = drives(letters);
-            NavigationController::cycle_drive_target(&drives, current, forward)
+            NavigationController::cycle_drive_target(&drives, current, selected, forward)
                 .map(|i| drives[i].clone())
         }
 
@@ -739,9 +770,49 @@ mod tests {
             );
         }
 
-        /// ディスク配下でない現在地（ホーム / クラウド / セクション見出し）では、ドライブバーが
-        /// 選択を戻すのと同じ `C:` を基点にする。**画面のハイライトと巡回の基点を一致させる**
-        /// ためで、ここが「先頭固定」だと `C:` が選ばれて見えるのに `Ctrl+→` が `C:` へ行く。
+        /// ディスク配下でない現在地では、**ドライブバーが実際に選択しているドライブ**を基点に
+        /// する（PR#1639 のレビュー指摘）。
+        ///
+        /// `select_drive_from_path` は非ディスクのパスで選択を変えないので、`D:` を見た後に
+        /// クラウドへ移るとハイライトは `D:` のまま。ここで `C:` へ落とすと、`D:` が選ばれて
+        /// 見えるのに `Ctrl+→` が `D:` へ行く（＝画面と食い違う）。
+        #[test]
+        fn uses_the_drive_bar_selection_when_the_current_location_is_not_on_a_disk() {
+            for current in ["home://", "gdrive://root", r"\\server\share"] {
+                assert_eq!(
+                    target_with(&["C", "D", "E"], current, Some(r"D:\"), true),
+                    Some(r"E:\".to_string()),
+                    "{current} でハイライト中の D: の次は E: であるべき"
+                );
+                assert_eq!(
+                    target_with(&["C", "D", "E"], current, Some(r"D:\"), false),
+                    Some(r"C:\".to_string()),
+                    "{current} でハイライト中の D: の前は C: であるべき"
+                );
+            }
+        }
+
+        /// 現在地がディスク配下なら、そちらが選択より優先する（選択は追随済みのはずだが、
+        /// 追随前の一瞬でも現在地を裏切らない）。
+        #[test]
+        fn the_current_drive_wins_over_the_drive_bar_selection() {
+            assert_eq!(
+                target_with(&["C", "D", "E"], r"C:\Windows", Some(r"E:\"), true),
+                Some(r"D:\".to_string())
+            );
+        }
+
+        /// 選択が一覧に無い（取り外し直後の古い選択）ときは `C:` へ落ちる。
+        #[test]
+        fn a_stale_selection_falls_through_to_c() {
+            assert_eq!(
+                target_with(&["C", "D", "E"], "home://", Some(r"Z:\"), true),
+                Some(r"D:\".to_string())
+            );
+        }
+
+        /// 選択が取れない（ドライブバーが無い / 起動直後で未選択）ときは、ドライブバーが
+        /// 選択を戻すのと同じ `C:` を基点にする。
         #[test]
         fn falls_back_to_c_when_the_current_location_is_not_on_a_disk() {
             for current in ["home://", "gdrive://root", r"\\server\share"] {
@@ -798,7 +869,7 @@ mod tests {
         #[test]
         fn an_empty_drive_list_has_no_target() {
             assert_eq!(
-                NavigationController::cycle_drive_target(&[], r"C:\", true),
+                NavigationController::cycle_drive_target(&[], r"C:\", None, true),
                 None
             );
         }
