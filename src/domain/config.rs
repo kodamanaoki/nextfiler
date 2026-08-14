@@ -366,6 +366,10 @@ pub struct AppConfig {
     /// （「上へ」でフィルターを解除しない＝従来どおり即座に親へ移動）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterConfig>,
+    /// ディレクトリ監視（自動更新）のチューニング（#1375）。セクションごと無い旧 config は
+    /// 既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WatchConfig>,
 }
 
 impl AppConfig {
@@ -1130,6 +1134,30 @@ pub struct FilterConfig {
     /// 現行の操作感を変えずに済むオプトインにしてある。
     #[serde(default)]
     pub clear_on_go_up: Option<bool>,
+}
+
+/// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
+///
+/// 値の解釈（既定値・クランプ・除外パターンの読み方）は
+/// [`WatchTuning`](crate::application::watch_tuning::WatchTuning) が単独で持つ。ここは生の値を
+/// 運ぶだけで、`None` はすべて「既定＝現行挙動」を意味する。
+///
+/// 自動更新の**一時停止**はここに無い。セッション限りの状態として持ち、保存しない——
+/// 保存すると、止めたまま再起動した利用者に一覧が黙って古いまま出続ける。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchConfig {
+    /// 変更検知後に追加の変更をまとめるデバウンス窓（ミリ秒）。`None`/未設定は既定 150ms
+    /// （現行挙動）。読み出し時に 10〜10000ms へクランプする。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce_ms: Option<u32>,
+    /// 表示中フォルダーの項目数がこの数**以上**なら自動更新しない。`None`/未設定と `0` は
+    /// 無制限（現行挙動）。項目数が分かるのは一覧だけなので、ツリーのノード監視には効かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
+    /// 監視しないパスのワイルドカードパターン（`*` / `?` / `[...]`）。パターンが指す
+    /// フォルダー自身と配下すべてが対象外になる。不安定な SMB サーバー等を丸ごと外す用途。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excludes: Option<Vec<String>>,
 }
 
 /// タスクバーのジャンプリスト設定（#799）。`[jump_list]` セクション。

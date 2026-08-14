@@ -99,6 +99,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
             panels: Vec::new(),
             dir_watchers: Vec::new(),
+            watch: Default::default(),
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,

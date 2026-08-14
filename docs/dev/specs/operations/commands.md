@@ -237,6 +237,7 @@ args = "$D $O"
 | コマンド名 | エイリアス | 機能名 | パレット |
 | :--- | :--- | :--- | :---: |
 | `refresh` | `reload` | 更新 | ○ |
+| `toggle-auto-update` | `auto-update` `pause-watch` | 自動更新の一時停止 | ○ |
 | `search` | `find` `grep` | 検索 | ○ |
 | `toggle-tree` | `tree` `tree-view` `tree-pane` | ツリー表示の切替 | ○ |
 | `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |

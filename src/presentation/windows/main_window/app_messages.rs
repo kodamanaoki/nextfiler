@@ -1129,6 +1129,15 @@ pub unsafe fn handle(
             config.natural_sort_enabled(),
         );
 
+        // 自動更新のチューニング（#1375）の反映。デバウンス窓は監視スレッド生成時に渡し切り、
+        // 除外・閾値も装着時にしか見ないため、**変わったときは張り直す**まで込みで反映になる。
+        // 一時停止はセッション状態なのでここでは触らない（設定 OK で勝手に再開しない）。
+        if state.ui.watch.apply_config(&config) {
+            crate::presentation::windows::window_state::DirWatcherController::reapply_watch_policy(
+                state, hwnd,
+            );
+        }
+
         // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
         // migemo と無関係な設定変更でここを通っても実費は無い。
         {

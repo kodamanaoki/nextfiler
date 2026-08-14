@@ -48,6 +48,7 @@ pub mod search_state;
 pub mod theme_state;
 pub mod tree_view_state;
 pub mod ui_components;
+pub mod watch_state;
 
 pub use archive_encoding_controller::ArchiveEncodingController;
 pub use dir_watcher_controller::DirWatcherController;
@@ -83,3 +84,4 @@ pub use tree_controller::TreeController;
 pub use undo_controller::{OperationRecord, UndoController};
 pub use user_command_controller::UserCommandController;
 pub use view_settings_controller::ViewSettingsController;
+pub use watch_state::WatchState;

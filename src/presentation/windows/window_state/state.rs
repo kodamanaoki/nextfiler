@@ -261,6 +261,14 @@ pub struct UIState {
     /// `Drop` で確実に停止するため、アプリ終了時の解放も RAII に委ねる。
     pub dir_watchers: Vec<Option<ActiveDirWatcher>>,
 
+    /// 自動更新（ディレクトリ監視）の効き方 (#1375)。一時停止の状態と、設定から解決した
+    /// チューニング（デバウンス窓・項目数閾値・除外パターン）を持つ。監視を張る 2 か所
+    /// （[`DirWatcherController::reattach_watcher`] と `TreeController::desired_tree_watch_paths`）が
+    /// ここだけを見る。詳細は [`watch_state`](super::watch_state)。
+    ///
+    /// [`DirWatcherController::reattach_watcher`]: super::DirWatcherController::reattach_watcher
+    pub watch: super::watch_state::WatchState,
+
     /// ツリービューのローカルディレクトリ監視 (#537)。展開中のローカルノードごとに非再帰
     /// 監視を張り（`bWatchSubtree=FALSE`）、外部での作成/削除/リネームをツリーへ反映する。
     /// 展開/折りたたみ・ナビに追従して `reconcile_tree_watchers` が張り替える。`Drop` で確実に停止。

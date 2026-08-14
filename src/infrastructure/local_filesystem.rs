@@ -161,9 +161,10 @@ impl WatchableFileSystem for LocalFileSystem {
         path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: std::time::Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError> {
         let watcher = crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-            path, on_change, events,
+            path, on_change, events, debounce,
         )
         .map_err(|e| {
             AppError::Io(std::io::Error::other(format!(

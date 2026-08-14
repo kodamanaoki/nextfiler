@@ -104,6 +104,9 @@ define_menu_ids! {
     IDM_EDIT_UNDO;
     IDM_EDIT_REDO;
     IDM_VIEW_REFRESH;
+    /// 自動更新（ディレクトリ監視）の一時停止をトグルする（#1375）。停止中は一覧もツリーも
+    /// 外部変更を追わず、表示中フォルダーの存在確認も止まる。セッション限りで保存しない。
+    IDM_VIEW_AUTO_UPDATE;
     IDM_VIEW_TREE;
     /// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
     IDM_VIEW_GRID;
@@ -695,6 +698,9 @@ const MENUBAR: &[MenuSection] = &[
         title_key: "menu-view",
         items: &[
             MenuNode::Item(IDM_VIEW_REFRESH),
+            // 自動更新の一時停止（#1375）。明示的な再列挙（更新）の真下に置き、
+            // 「自動で追う／追わない」を手動更新の隣で選べるようにする。
+            MenuNode::Item(IDM_VIEW_AUTO_UPDATE),
             MenuNode::Item(IDM_VIEW_TREE),
             MenuNode::Item(IDM_VIEW_GRID),
             // アイコンサイズ段（#883）。`MenuNode` はサブメニューを持たないため、グリッド切替の

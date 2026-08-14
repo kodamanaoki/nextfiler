@@ -44,6 +44,7 @@ pub mod panel_settings_transfer;
 pub mod panel_theme;
 pub mod panel_user_commands;
 pub mod panel_viewer;
+pub mod panel_watch;
 
 /// パネル生成が必要とする依存一式。
 ///
@@ -125,6 +126,14 @@ pub const CATEGORIES: &[CategorySpec] = &[
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_user_commands::create(hwnd, font, dpi, deps.config)
         }),
+    },
+    // 自動更新（#1375）。ディレクトリ監視の効き方（デバウンス窓・項目数閾値・除外パス）。
+    // 一時停止はセッション限りなのでここには出さない（表示メニューから切り替える）。
+    CategorySpec {
+        id: "watch",
+        i18n_key: "dialog-settings-category-watch",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_watch::create(hwnd, font, dpi, deps.config)),
     },
     // migemo 対応インクリメンタルサーチ（#864）。辞書は同梱しないので、置き場所を指す
     // 設定と読み込み状態の表示がここに要る。

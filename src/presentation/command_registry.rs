@@ -227,6 +227,9 @@ pub struct CommandContext {
     /// 表示モードとは独立で、詳細表示中でも段は保持される（＝チェックは「次にグリッドにした
     /// ときのサイズ」を指す）。`Default` は既定段の中。
     pub icon_size: crate::presentation::itemviews::item_list_view::IconSize,
+    /// 自動更新（ディレクトリ監視）を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
+    /// ウィンドウ全体の状態で、セッション限り（config へ保存しない）。
+    pub auto_update_paused: bool,
     /// アクティブコンテンツペインのグループ表示の基準（#880）。表示メニューの
     /// 「グループ化しない / 名前 / 種類 / 更新日時 / サイズ」はこの 1 つの値からラジオ的に
     /// **どれか 1 つだけ**チェックする（`icon_size` と同じ理由で、5 つの bool にはしない）。
@@ -384,6 +387,10 @@ fn is_grid_view(ctx: &CommandContext) -> bool {
 /// 隠しファイル表示中（`IDM_VIEW_SHOW_HIDDEN`、#835）。
 fn is_show_hidden(ctx: &CommandContext) -> bool {
     ctx.show_hidden
+}
+/// 自動更新を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
+fn is_auto_update_paused(ctx: &CommandContext) -> bool {
+    ctx.auto_update_paused
 }
 /// プレビューペイン表示中（`IDM_VIEW_PREVIEW`、#795）。
 fn is_preview_visible(ctx: &CommandContext) -> bool {
@@ -1669,6 +1676,27 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 自動更新の一時停止（#1375）。既定キーは割り当てない——空きがあっても配らない方針
+    // （#1381）で、必要な利用者は `[keybindings]` で任意の chord を割り当てられる。
+    Command {
+        id: menu::IDM_VIEW_AUTO_UPDATE,
+        name: "toggle-auto-update",
+        name_key: "cmd-view-auto-update",
+        menu_key: Some("menu-view-auto-update"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["auto-update", "pause-watch"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        // ウィンドウ全体の状態なので、選択・表示中の FS に依らず常に切り替えられる。
+        enabled: always,
+        // チェックが付くのは**止めているとき**。他のトグルと同じく「既定は OFF、状態が立つと
+        // チェック」に揃えてある（「自動更新」にチェック＝動作中、という逆向きにすると
+        // 既定の文脈で必ずチェックが付き、`view_toggles_are_unchecked_by_default` が守る
+        // 不変条件を壊す）。
+        checked: Some(is_auto_update_paused),
+    },
     Command {
         id: menu::IDM_VIEW_TREE,
         name: "toggle-tree",
@@ -2590,6 +2618,7 @@ mod tests {
             group_role: None,
             show_hidden: true,
             preview_visible: true,
+            auto_update_paused: true,
         }
     }
 
@@ -3094,6 +3123,7 @@ mod tests {
         (menu::IDM_VIEW_GRID, |c| c.grid_view = true),
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),
+        (menu::IDM_VIEW_AUTO_UPDATE, |c| c.auto_update_paused = true),
     ];
 
     /// 表示メニューの 4 トグルが `checked` 述語を持ち、**自分の状態だけ**を見ていること（#1266）。
