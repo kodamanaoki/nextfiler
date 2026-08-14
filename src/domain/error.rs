@@ -52,12 +52,29 @@ impl From<&str> for ErrorDetail {
 /// `thiserror` が生成する [`AppError`] の `Display` から呼ばれる。ここでは**解決しない**
 /// ——domain から i18n を呼べないうえ、`Display` はログ用だから。
 ///
-/// したがって `Localized` はキーをそのまま出す。**`e.to_string()` を利用者へ見せてはいけない**
+/// したがって `Localized` はキーを出す。**`e.to_string()` を利用者へ見せてはいけない**
 /// （生のキーが画面に出る）。ユーザー向けの文言は必ず `ErrorPresenter::localize` を通すこと。
+///
+/// **引数も一緒に出す**（`key [name=value, …]`）。捨てると、失敗をログにしか出さない経路で
+/// 診断情報が消える——`jump_list` はジャンプリストの更新失敗を `log::debug!("… {error}")` の
+/// 1 行だけで扱うので、`("message", <Win32 のエラー>)` を落とすと**何が起きたのか追えなくなる**
+/// （PR #1655 のレビュー指摘）。`fl!` で解決していた頃はこの値が本文に入っていたので、
+/// 遅延解決で生じた診断上の退行だった。
 impl std::fmt::Display for ErrorDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Localized { key, .. } => write!(f, "{key}"),
+            Self::Localized { key, args } => {
+                write!(f, "{key}")?;
+                let mut separator = " [";
+                for (name, value) in args {
+                    write!(f, "{separator}{name}={value}")?;
+                    separator = ", ";
+                }
+                if !args.is_empty() {
+                    write!(f, "]")?;
+                }
+                Ok(())
+            }
             Self::Raw(text) => write!(f, "{text}"),
         }
     }
@@ -527,6 +544,51 @@ impl AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ログ用の `Display` が**引数まで**出すこと（#1652 / PR #1655 のレビュー指摘）。
+    ///
+    /// 失敗をログにしか出さない経路がある——`jump_list` の更新失敗は
+    /// `log::debug!("… {error}")` の 1 行だけで、`("message", <Win32 のエラー>)` を落とすと
+    /// 何が起きたのか追えなくなる。ロケールに依存しない形（キー + `name=value`）で残す。
+    #[test]
+    fn display_keeps_the_detail_arguments_for_logs() {
+        let err = AppError::InternalError(ErrorDetail::key_with(
+            "error-detail-jump-list-update-failed",
+            vec![(
+                "message",
+                "The system cannot find the file (0x2)".to_string(),
+            )],
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Internal error: error-detail-jump-list-update-failed \
+             [message=The system cannot find the file (0x2)]"
+        );
+
+        // 引数が複数あるときは `, ` 区切り。順序は `message_args()` の並びのまま。
+        let smb = ErrorDetail::key_with(
+            "error-detail-smb-other",
+            vec![
+                ("code", "53".to_string()),
+                ("path", r"\\srv\share".to_string()),
+            ],
+        );
+        assert_eq!(
+            smb.to_string(),
+            r"error-detail-smb-other [code=53, path=\\srv\share]"
+        );
+
+        // 引数を取らないキーは余計な括弧を付けない。
+        assert_eq!(
+            ErrorDetail::key("error-detail-not-signed-in").to_string(),
+            "error-detail-not-signed-in"
+        );
+        // `Raw` はそのまま（訳す対象でない OS／外部由来の文字列）。
+        assert_eq!(
+            ErrorDetail::Raw("exit status 128".into()).to_string(),
+            "exit status 128"
+        );
+    }
 
     #[test]
     fn severity_classifies_cancellations_as_notice() {
