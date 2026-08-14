@@ -65,14 +65,40 @@ pub fn change_language(language: Option<String>) -> Result<(), AppError> {
 /// 現在ロードされている言語コードを返す（例: "ja", "en"）。
 /// i18n 未初期化の場合は None。
 pub fn current_language_code() -> Option<String> {
-    LOADER
-        .read()
-        .ok()?
-        .as_ref()?
+    with_loader(|loader| language_code(loader?))
+}
+
+/// ローダーが解決している言語コード。[`with_loader`] のスナップショットの中から引くための形。
+///
+/// [`current_language_code`] と導出を共有する——別々に書くと、片方だけ「地域まで含める」等に
+/// 変えたときに `<html lang>` と画面の言語が食い違う。
+pub fn language_code(loader: &FluentLanguageLoader) -> Option<String> {
+    loader
         .current_languages()
         .into_iter()
         .next()
         .map(|l| l.language.to_string())
+}
+
+/// ローダーの read guard を **1 回だけ**取り、その間に複数の文言をまとめて解決する。
+///
+/// `fl!` / `tr` / [`current_language_code`] は呼び出しごとに lock を取り直すので、その間に
+/// [`change_language`] が挟まると**1 枚の画面の中でロケールが混ざる**。言語変更は再起動なしで
+/// 即時に効き（設定ダイアログの「言語」）、OAuth のコールバック待ちのようにワーカースレッドが
+/// 数十秒〜数分走る経路があるため、これは実際に起こりうる（#1658 / PR #1669 のレビュー指摘）。
+/// 複数の文言と言語コードが**揃っていなければならない**場面では、ここでスナップショットを取る。
+///
+/// `f` には初期化済みなら `Some(loader)`、未初期化・lock 破損なら `None` が渡る。中では
+/// `i18n_embed_fl::fl!(loader, "キー")` でリテラル ID を解決できる（キーの存在はコンパイル時に
+/// 検証される。`fl!` マクロと同じ）。
+///
+/// **`f` の中で `fl!` / `tr` / `tr_args` / [`current_language_code`] を呼ばないこと。** 同じ
+/// スレッドで read lock を二重に取ることになり、`RwLock` の実装によってはデッドロックする。
+pub fn with_loader<T>(f: impl FnOnce(Option<&FluentLanguageLoader>) -> T) -> T {
+    match LOADER.read() {
+        Ok(guard) => f(guard.as_ref()),
+        Err(_) => f(None),
+    }
 }
 
 /// 実行時に決まるメッセージ ID（リテラルでない）を解決する。`fl!` マクロはリテラル ID しか
@@ -208,8 +234,14 @@ macro_rules! fl {
 /// `error-detail-*` キーへ移し、`tests/error_message_i18n_test.rs` が
 /// 「`AppError::<バリアント>` に続く括弧の中に日本語の文字列リテラルが無いこと」を縛る。
 /// 表記のゆれではなく**そもそも訳されていない**という一段深い問題だったので、`JA_TERMS`
-/// ではなく専用の検査で押さえている。`src/` に残る日本語リテラル（テストの assert 文言など、
-/// 画面に出ないもの）はどの検査の対象でもない。
+/// ではなく専用の検査で押さえている。
+///
+/// #1658 で同じ穴の別の面——**利用者のブラウザーへ返す HTML**（OAuth の完了ページ）——も塞いだ。
+/// `tests/browser_page_i18n_test.rs` が「ブラウザーへ渡る文字列リテラルに日本語が無いこと」を
+/// 見る。こちらは場所ではなく**内容**で対象を決めるので、次に別のファイルでページを組み立てても
+/// 効く。したがって現在、`src/` の日本語リテラルのうち検査の対象になるのは
+/// 「`AppError` / `ErrorDetail` の payload」と「ブラウザーへ渡るもの」の 2 つで、残り
+/// （テストの assert 文言など、画面に出ないもの）はどの検査の対象でもない。
 pub const JA_TERMS: &[(&str, &str)] = &[
     ("フォルダー", "フォルダ"),
     ("フィルター", "フィルタ"),
@@ -325,7 +357,7 @@ pub fn contains_japanese(text: &str) -> bool {
 /// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
 #[cfg(test)]
 mod tests {
-    use super::{JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, term_usage};
+    use super::{APP_NAME, JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, term_usage};
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -818,6 +850,60 @@ selected = { $n ->
             "{REFERENCE_LOCALE} カタログの `error-detail-*` に日本語が残っている。\
              payload をカタログへ移した意味が消える:\n{}",
             untranslated.join("\n")
+        );
+    }
+
+    /// `text` の中で `name` を大小無視で探し、`(バイト位置, 実際の綴り)` を返す。
+    ///
+    /// `to_lowercase()` した写しで位置を取ると、長さの変わる文字（`İ` など）が 1 つ入るだけで
+    /// 以降の位置が元の文字列とずれる。元の文字列の上だけで見る。
+    fn spellings_of<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
+        let mut out = Vec::new();
+        for at in 0..text.len() {
+            if !text.is_char_boundary(at) || !text.is_char_boundary(at + name.len()) {
+                continue;
+            }
+            let candidate = &text[at..at + name.len()];
+            if candidate.eq_ignore_ascii_case(name) {
+                out.push((at, candidate));
+            }
+        }
+        out
+    }
+
+    /// カタログの表示文字列に出る製品名が [`APP_NAME`] と綴りまで一致すること（#1658）。
+    ///
+    /// 製品名は固有名詞なので変数にせず値へ直書きする規約（`ipc-forward-failed-message` /
+    /// `settings-transfer-*` など 12 か所）。**書けるということは間違って書けるということ**で、
+    /// #1658 の OAuth 完了ページは実際に `Nextfiler`（小文字の f）と書かれていた。カタログの値は
+    /// 全部が表示文字列なので、ここは例外なく `APP_NAME` と一致してよい。
+    ///
+    /// `src/` 全体には `NextfilerBreadcrumbBar` のようなウィンドウクラス名やクリップボード形式名
+    /// が別に 80 か所ほどあるが、あれは登録済みの識別子で表示文字列ではないため、この検査の
+    /// 対象にしない（別 Issue）。
+    #[test]
+    fn the_catalog_spells_the_product_name_the_same_way_everywhere() {
+        let mut occurrences = 0usize;
+        let mut wrong = Vec::new();
+        for locale in locales() {
+            for (key, text) in message_texts(&locale) {
+                for (at, found) in spellings_of(&text, APP_NAME) {
+                    occurrences += 1;
+                    if found != APP_NAME {
+                        wrong.push(format!("  {locale}: {key} = {text}（{at} 文字目 {found}）"));
+                    }
+                }
+            }
+        }
+        // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。
+        assert!(
+            occurrences > 0,
+            "カタログの表示文字列に製品名が 1 件も無い。検査が空回りしている"
+        );
+        assert!(
+            wrong.is_empty(),
+            "カタログの製品名が `{APP_NAME}` と一致しない:\n{}",
+            wrong.join("\n")
         );
     }
 

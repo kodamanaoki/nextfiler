@@ -1,5 +1,6 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::auth::oauth_callback_page;
 use base64::Engine;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
@@ -523,19 +524,9 @@ impl AuthTokenProvider for OAuthTokenProvider {
                     .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let code = Self::extract_code_from_request(&request)?;
-                let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
-                    <html>\
-                    <head><title>Authentication Complete</title></head>\
-                    <body style=\"font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background-color: #f3f4f6;\">\
-                        <div style=\"text-align: center; padding: 2.5rem; background: white; border-radius: 12px; box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1); max-width: 400px; width: 90%;\">\
-                            <div style=\"color: #10b981; font-size: 4rem; line-height: 1; margin-bottom: 1rem;\">✓</div>\
-                            <h2 style=\"color: #111827; margin-bottom: 0.5rem;\">認証が完了しました</h2>\
-                            <p style=\"color: #4b5563; font-size: 1.1rem; line-height: 1.5;\">Nextfilerに戻ってください。<br>このタブは手動で閉じても安全です。</p>\
-                            <script>setTimeout(function() { window.close(); }, 1500);</script>\
-                        </div>\
-                    </body>\
-                    </html>";
-                let _ = stream.write_all(html.as_bytes()).await;
+                let _ = stream
+                    .write_all(oauth_callback_page::success_response().as_bytes())
+                    .await;
                 Ok::<String, AppError>(code)
             };
 

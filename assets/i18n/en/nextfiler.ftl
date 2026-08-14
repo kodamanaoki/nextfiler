@@ -536,6 +536,12 @@ cloud-box-credentials-title = Box Credentials
 auth-dialog-title = {$service} Login
 auth-dialog-message = Please complete the authentication in your browser
 auth-dialog-description = A {$service} login page will open in your default browser. Please do not close this window until the authentication is complete.
+# The OAuth callback page returned to the browser (#1658). Values are **plain text** — the markup
+# lives only in infrastructure/auth/oauth_callback_page.rs, which escapes these before inserting
+# them. The title is shared by <title> and the heading so one page cannot mix locales.
+auth-callback-success-title = Authentication complete
+auth-callback-success-message = You can return to NextFiler.
+auth-callback-success-hint = It is safe to close this tab manually.
 menu-network = &Network
 menu-microsoft365-login = &Microsoft 365 Login
 menu-microsoft365-logout = Microsoft 365 &Logout
