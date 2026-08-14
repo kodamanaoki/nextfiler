@@ -1,4 +1,4 @@
-//! 行（一覧の項目 / ツリーのノード）のプロバイダ（#1223）。
+//! 行（一覧の項目 / ツリーのノード）のプロバイダー（#1223）。
 //!
 //! `ViewState` は持たず、HWND・表示順インデックス・生成時の並びの世代だけを握る。数万件のうち
 //! UIA が要求した行のぶんだけ作られ、クライアントが手放した時点で消える
@@ -38,7 +38,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{IUnknown, implement};
 
-/// 表示順 `index` の行 1 つに対応する UIA プロバイダ。
+/// 表示順 `index` の行 1 つに対応する UIA プロバイダー。
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -73,7 +73,7 @@ impl RowProvider_Impl {
     /// `ViewState` を読んで `f` を適用する。
     ///
     /// ビューが既に無い場合と、**並びが作成時から変わっている**場合は
-    /// `UIA_E_ELEMENTNOTAVAILABLE`。クライアントはこのプロバイダを並べ替え・フィルター・
+    /// `UIA_E_ELEMENTNOTAVAILABLE`。クライアントはこのプロバイダーを並べ替え・フィルター・
     /// 差し替えを跨いで握り続けるが、表示順インデックスの指す先はそこで変わる。素通しすると
     /// 「同じ要素」のつもりで別の項目を読み・選択し・**別のファイルを開く**（#1223 レビュー）。
     fn with_state<R>(
@@ -226,7 +226,7 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
         })
     }
 
-    /// 行はウィンドウを持たない。ホストプロバイダはルートだけが返す。
+    /// 行はウィンドウを持たない。ホストプロバイダーはルートだけが返す。
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
         Err(no_value())
     }

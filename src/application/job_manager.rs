@@ -395,7 +395,7 @@ impl SortDoneNotifier for NoopSortDoneNotifier {
 
 /// プレビュー生成ジョブ（`PreviewJob`、#795）の完了をワーカースレッドから UI スレッドへ通知する。
 ///
-/// 生成結果（画像/テキスト/ハンドラ/メタ）を `WM_APP` 経由で運ぶ専用経路。受信側は `target` の
+/// 生成結果（画像/テキスト/ハンドラー/メタ）を `WM_APP` 経由で運ぶ専用経路。受信側は `target` の
 /// 世代を現在の選択と比較し、古い結果は破棄する。
 pub trait PreviewReadyNotifier: Send + Sync {
     fn notify_preview_ready(&self, payload: PreviewReadyPayload);

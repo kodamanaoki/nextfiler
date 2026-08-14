@@ -224,7 +224,7 @@ impl MainWindowActions {
                     }
                 }
                 // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
-                // トグルハンドラ（pin.rs / folder_registration.rs）と同一の導出で、
+                // トグルハンドラー（pin.rs / folder_registration.rs）と同一の導出で、
                 // メニューラベルと実際の動作を一致させる。
                 if selected_is_dir
                     && let Some(item_path) =
@@ -735,7 +735,7 @@ impl MainWindowActions {
             let code = nmhdr.code;
 
             // フォーカス獲得時に状態を保存する（中央集権的な保存ポイント）
-            // 各ペインのハンドラ（listview_notify_handler / treeview_notify_handler）に移管済
+            // 各ペインのハンドラー（listview_notify_handler / treeview_notify_handler）に移管済
 
             // Check TreeView
             if let Some(tv) = &state.ui.tree_view_state.view

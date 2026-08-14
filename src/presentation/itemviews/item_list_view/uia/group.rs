@@ -1,4 +1,4 @@
-//! グループ見出しのプロバイダ（#1292）。
+//! グループ見出しのプロバイダー（#1292）。
 //!
 //! 見出しは行と同じ並びに交ざる Root の子で、配下の行を**含まない**（[`model`](super::model)
 //! モジュール冒頭「グループ見出しは行の兄弟」）。`ViewState` は持たず、HWND・グループ位置・
@@ -29,7 +29,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{IUnknown, implement};
 
-/// グループ位置 `group` の見出し 1 つに対応する UIA プロバイダ。
+/// グループ位置 `group` の見出し 1 つに対応する UIA プロバイダー。
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -64,7 +64,7 @@ impl GroupProvider_Impl {
     ///
     /// 世代（[`Element::depends_on`](super::model::Element::depends_on)）だけでは足りない。
     /// **グループ基準の解除は `structure_epoch` を進める経路を必ずしも通らず**、見出しは列構成にも
-    /// 依存しないので、解除前に作られたプロバイダがそのまま通ってしまう。モデルの `group_spans`
+    /// 依存しないので、解除前に作られたプロバイダーがそのまま通ってしまう。モデルの `group_spans`
     /// はビューの幾何と別に更新されるため、素通しすると「木に出ていない見出し」の名前が読め、
     /// ExpandCollapse / Invoke / SetFocus まで成功する——どこにも見えない要素を畳んだり、
     /// そこへフォーカスを置けたりする。
@@ -151,7 +151,7 @@ impl IRawElementProviderSimple_Impl for GroupProvider_Impl {
         })
     }
 
-    /// 見出しはウィンドウを持たない。ホストプロバイダはルートだけが返す。
+    /// 見出しはウィンドウを持たない。ホストプロバイダーはルートだけが返す。
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
         Err(no_value())
     }

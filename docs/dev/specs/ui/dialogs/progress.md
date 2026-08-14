@@ -300,7 +300,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | -------- | ---- |
 | [src/presentation/dialogs/file_progress_dialog.rs](../../../../../src/presentation/dialogs/file_progress_dialog.rs) | `SingleFileProgressDialog` / `MultiFileProgressDialog` の実装 |
 | [src/presentation/dialogs/service.rs](../../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
-| [src/presentation/windows/window_state/file_operation_controller.rs](../../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラ |
+| [src/presentation/windows/window_state/file_operation_controller.rs](../../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラー |
 | [src/domain/file_system.rs](../../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 / `ByteProgressScope` |
 | [src/application/transfer_rate.rs](../../../../../src/application/transfer_rate.rs) | 転送速度・残り時間の推定（移動平均） |
 | [src/presentation/utils.rs](../../../../../src/presentation/utils.rs) | 速度・残り時間の表示整形（`format_transfer_rate` / `duration_parts`） |

@@ -55,7 +55,7 @@ cargo build --release     # リリースビルド（target\release\nextfiler.exe
 ### 1.2 言語
 
 - **完全日本語化**: コード内のコメント・ドキュメント・Gitコミットメッセージ・ユーザーへの対話はすべて日本語で行うこと。
-- **表記の統一**: 表記が割れやすい用語は `src/infrastructure/i18n.rs` の `JA_TERMS` に表として置いてある（現在は「フォルダー」「フィルター」「ビューアー」「ブラウザー」の長音符）。ja カタログ（`assets/i18n/ja/nextfiler.ftl`）とリポジトリ内のすべての Markdown を CI が照合するので、表に載っている語は正しい形で書くこと。表記を変えるときは `JA_TERMS` も一緒に直す（用語が消えると検査が空回りするため、そちらも落ちる）。**カタカナ語には現在の表記基準どおり長音符を付ける**のが原則で、正形は多数派では決めない（#1632 / #1636）。
+- **表記の統一**: 表記が割れやすい用語は `src/infrastructure/i18n.rs` の 2 つの表に置いてある。`JA_TERMS` は画面にも出る語（現在は「フォルダー」「フィルター」「ビューアー」「ブラウザー」の長音符）で、ja カタログ（`assets/i18n/ja/nextfiler.ftl`）とリポジトリ内のすべての Markdown の両方を CI が照合する。`JA_DOC_TERMS` は画面に出ない語（「プロバイダー」「ハンドラー」「パラメーター」「コントローラー」）で、照合対象は Markdown だけ——カタログに 1 件も無いのが正しい状態なので、同じ表に混ぜると空回りガードが常時赤になる（#1637）。どちらの表も、表記を変えるときは表のほうも一緒に直す（用語が消えると検査が空回りするため、そちらも落ちる）。**カタカナ語には現在の表記基準どおり長音符を付ける**のが原則で、正形は多数派では決めない（#1632 / #1636 / #1637）。`src/` のコメントは検査しないが、表記は同じ原則で揃える。
 
 ### 1.3 技術スタック制約
 
@@ -150,7 +150,7 @@ cargo test          # テスト実行
 | ---------------------------------------------- | ----------------------------------------- |
 | `src/tests/mocks.rs` (`src/tests/mocks/`)      | テスト用モック定義（`MockFileSystem`・`MockArchiveProvider` 等） |
 | `src/application/job_manager_test.rs`          | `JobManager` のユニットテスト             |
-| `src/presentation/command_handler/tests.rs`    | コマンドハンドラのテスト                  |
+| `src/presentation/command_handler/tests.rs`    | コマンドハンドラーのテスト                  |
 | `src/infrastructure/local_filesystem/tests.rs` | ローカル FS の統合テスト                  |
 | `tests/window_state_test.rs`                   | ウィンドウ状態のテスト                    |
 

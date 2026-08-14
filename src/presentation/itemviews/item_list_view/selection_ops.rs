@@ -120,7 +120,7 @@ impl ItemListView {
 
     /// [`mark_by_pattern`](Self::mark_by_pattern) /
     /// [`toggle_mark_by_pattern`](Self::toggle_mark_by_pattern) の共通部。照合器を組み、
-    /// モデルとともにコントローラの `op` へ渡して再描画する。
+    /// モデルとともにコントローラーの `op` へ渡して再描画する。
     fn with_matcher(
         &self,
         pattern: &str,

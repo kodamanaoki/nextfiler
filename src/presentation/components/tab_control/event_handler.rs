@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYDRAG, SetTimer,
 };
 
-/// WM_MOUSEMOVE ハンドラ。ホバー状態を更新し、必要に応じて再描画する。
+/// WM_MOUSEMOVE ハンドラー。ホバー状態を更新し、必要に応じて再描画する。
 pub(crate) unsafe fn handle_mouse_move(
     state: &mut TabState,
     window: HWND,
@@ -238,13 +238,13 @@ fn exceeds_drag_threshold(origin: POINT, pt: POINT) -> bool {
     (pt.x - origin.x).abs() > cx || (pt.y - origin.y).abs() > cy
 }
 
-/// WM_CAPTURECHANGED ハンドラ。キャプチャを奪われたら**押下ごと**中止する（#901）。順序は変えない。
+/// WM_CAPTURECHANGED ハンドラー。キャプチャを奪われたら**押下ごと**中止する（#901）。順序は変えない。
 ///
 /// ドラッグだけ捨てて押下を残すと中止になっていない: 奪った側が解放してポインタが戻れば
 /// 残った開始点から [`update_drag`] がドラッグを再開できるし、そのまま `WM_LBUTTONUP` が
 /// 届けば通常のクリック経路に入り、中止したはずのタブを選択／クローズしてしまう。
 ///
-/// 自分から解放したときもこのハンドラは同期で呼ばれるが、[`handle_lbutton_up`] が
+/// 自分から解放したときもこのハンドラーは同期で呼ばれるが、[`handle_lbutton_up`] が
 /// `ReleaseCapture` の**前に**必要な値をすべて回収するので、そのときここは素通りになる。
 pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRESULT {
     let had_drag = state.drag.take().is_some();
@@ -264,7 +264,7 @@ pub(crate) fn handle_capture_changed(state: &mut TabState, window: HWND) -> LRES
     LRESULT(0)
 }
 
-/// WM_MOUSELEAVE ハンドラ。ホバー状態をクリアして再描画する。
+/// WM_MOUSELEAVE ハンドラー。ホバー状態をクリアして再描画する。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> LRESULT {
     let hc = state.colors.high_contrast;
     state.hover.set_target(window, None, hc);
@@ -283,7 +283,7 @@ pub(crate) fn on_close_fade_tick(state: &mut TabState, window: HWND) {
     state.close_hover.tick(window);
 }
 
-/// WM_LBUTTONDOWN ハンドラ。押下タブを記録してマウスキャプチャを取得する。
+/// WM_LBUTTONDOWN ハンドラー。押下タブを記録してマウスキャプチャを取得する。
 pub(crate) unsafe fn handle_lbutton_down(
     state: &mut TabState,
     window: HWND,
@@ -292,7 +292,7 @@ pub(crate) unsafe fn handle_lbutton_down(
     unsafe {
         let pt = lparam_to_point(lparam);
         // キャプチャ取得を先に済ませる。奪い返しは WM_CAPTURECHANGED を同期で呼ぶことがあり、
-        // そのハンドラは押下ごと中止するので、あとに置くと今の押下を自分で消してしまう（#901）。
+        // そのハンドラーは押下ごと中止するので、あとに置くと今の押下を自分で消してしまう（#901）。
         SetCapture(window);
         // 帯の付属物（+ #679 / シェブロン #1257）の押下ではタブを掴まない（ドラッグ並べ替えの
         // 開始点にしない）。判定の順序は [`tab_at`] と揃える。
@@ -306,7 +306,7 @@ pub(crate) unsafe fn handle_lbutton_down(
     }
 }
 
-/// WM_LBUTTONUP ハンドラ。タブ選択または閉じる操作を確定する。
+/// WM_LBUTTONUP ハンドラー。タブ選択または閉じる操作を確定する。
 pub(crate) unsafe fn handle_lbutton_up(
     state: &mut TabState,
     window: HWND,
@@ -314,7 +314,7 @@ pub(crate) unsafe fn handle_lbutton_up(
 ) -> LRESULT {
     unsafe {
         // 押下・ドラッグの状態は `ReleaseCapture` より**先に**回収する。解放は
-        // WM_CAPTURECHANGED を同期で呼び、そのハンドラは（奪われた場合と区別が付かないので）
+        // WM_CAPTURECHANGED を同期で呼び、そのハンドラーは（奪われた場合と区別が付かないので）
         // 押下ごと中止として捨てるため（#901）。
         let dragged = state.drag.take();
         let pressed = state.pressed_tab_index.take();
@@ -414,7 +414,7 @@ fn finish_drag(state: &mut TabState, window: HWND, drag: TabDrag) -> Option<AppM
     })
 }
 
-/// WM_MBUTTONUP ハンドラ。中ボタンでタブを閉じる。
+/// WM_MBUTTONUP ハンドラー。中ボタンでタブを閉じる。
 /// 中クリックで閉じる対象のタブ。閉じるものが無ければ `None`。
 ///
 /// 判定は押下・ホバーと同じ [`tab_at`]。帯の付属物の上や窓の外で**見えていないタブ**を
@@ -466,7 +466,7 @@ pub(crate) fn select_tab(state: &mut TabState, window: HWND, index: usize) -> Ap
     }
 }
 
-/// WM_MOUSEWHEEL ハンドラ。帯を横へ送る（#1257）。
+/// WM_MOUSEWHEEL ハンドラー。帯を横へ送る（#1257）。
 ///
 /// ホイールはフォーカスを持つ窓へ届くが、このバーはフォーカスを取らない。カーソルの下が
 /// タブバーのときだけ宛先を振り替えているのはメッセージループ側

@@ -131,7 +131,7 @@ OAuth 2.0 アプリの `client_id` / `client_secret` を Nextfiler に登録し�
 
 > [!IMPORTANT]
 > Box の OAuth 2.0 は **confidential client（`client_secret` 必須）** であり、**PKCE 非対応**（authorize に
-> `code_challenge` パラメータが定義されていない）。信頼は `client_secret` で担保する。Dropbox の PKCE 移行
+> `code_challenge` パラメーターが定義されていない）。信頼は `client_secret` で担保する。Dropbox の PKCE 移行
 > （secret 廃止）とは逆で、Google Drive と同じく公式 secret を**同梱しない**。配布バイナリ・公開ソースに Box の
 > `client_secret` は含まれない。
 
@@ -380,7 +380,7 @@ chunked upload のバックグラウンドタスクは既存の Tokio ランタ�
 
 ベース URL: `https://api.box.com/2.0`（アップロードのみ `https://upload.box.com/api/2.0`）
 
-| 操作 | メソッド | エンドポイント | 主なパラメータ |
+| 操作 | メソッド | エンドポイント | 主なパラメーター |
 | --- | --- | --- | --- |
 | 一覧取得 | GET | `/folders/{id}/items` | `fields`, `limit`, `offset` |
 | メタデータ取得（フォルダー） | GET | `/folders/{id}` | `fields` |

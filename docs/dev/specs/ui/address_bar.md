@@ -94,7 +94,7 @@ Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`d
 
 `AddressBarKeyHandler`（`keyboard/handlers/address_bar.rs`）が Ctrl+Backspace を**その場で処理し切ります**。履歴/登録フォルダー循環中ならモードを通常へ戻したうえで `delete_word_backwards()` を呼び、`true` を返してキーを消費します。メインウィンドウへも COMBOBOX の既定処理へも渡しません。
 
-したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `Search` / `Mark` / `Command` の各モードは別ハンドラへ渡るため、単語削除は起きません。
+したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `Search` / `Mark` / `Command` の各モードは別ハンドラーへ渡るため、単語削除は起きません。
 
 ### 4.2 削除範囲
 

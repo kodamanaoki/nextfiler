@@ -206,7 +206,7 @@ impl ToastManager {
         }
     }
 
-    /// DPI 変更時に呼び出す（`WM_DPICHANGED` ハンドラから）
+    /// DPI 変更時に呼び出す（`WM_DPICHANGED` ハンドラーから）
     pub fn update_dpi(&mut self, dpi: u32) {
         self.dpi = dpi;
     }

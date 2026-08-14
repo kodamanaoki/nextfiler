@@ -213,7 +213,7 @@ define_menu_ids! {
 
     // ===== キーボードアクション用コマンド ID（#878）=====
     //
-    // 従来キーボードの match で直接コントローラを呼んでいたアクションへ Command ID を付与し、
+    // 従来キーボードの match で直接コントローラーを呼んでいたアクションへ Command ID を付与し、
     // chord→Command ID 束縛テーブル（[`keyboard::binding`](crate::presentation::keyboard::binding)）
     // と `WM_COMMAND` ディスパッチへ合流させる。
 

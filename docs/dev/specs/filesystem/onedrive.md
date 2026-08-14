@@ -376,7 +376,7 @@ POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
 ```
 
 - 宛先フォルダーの item ID は `resolve_item_id_async` で事前に解決する
-- `conflictBehavior` は URL クエリパラメータとして渡す（リクエストボディでは無効）
+- `conflictBehavior` は URL クエリパラメーターとして渡す（リクエストボディでは無効）
 - `conflictBehavior=replace` は**宛先に同名があり、ユーザーが上書きを選んだときだけ**付ける（#1102）。
   Graph は `replace` をフォルダーに受け付けず、宛先に同名が無くても
   `invalidRequest: overwrite is not supported for folders.` で弾くため、無条件に付けると

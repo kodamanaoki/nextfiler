@@ -111,7 +111,7 @@ Acrylic が効いていない経路（非対応 OS・ハイコントラスト・
 ## 4. 支援技術（`accessible.rs`）
 
 標準メニューは OS が中身を公開していた。自前描画に替えると、そのままでは「空のウィンドウ」に
-しか見えない。`accessibility::bar` の共通プロバイダへ載せ、`ROLE_SYSTEM_MENUPOPUP` のコンテナと
+しか見えない。`accessibility::bar` の共通プロバイダーへ載せ、`ROLE_SYSTEM_MENUPOPUP` のコンテナと
 `ROLE_SYSTEM_MENUITEM` / `ROLE_SYSTEM_SEPARATOR` の項目として公開する。
 
 - コンテナ名はウィンドウタイトル（`acc-name-menu`）。枠の無いポップアップなので画面には出ない。

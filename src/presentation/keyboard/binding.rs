@@ -578,7 +578,7 @@ fn intercept_shift_in_view_of(table: &[Binding], vkey: u16) -> bool {
 ///
 /// [`intercept_in_view`] の Ctrl 版で、`Ctrl` 束縛のあるキーだけを対象にする。`Ctrl` 併用キーは
 /// `Alt` と違い `WM_KEYDOWN` で届くので、受け口は [`should_handle_in_list_view`] と同じ
-/// per-control ハンドラ経路のまま。**呼び出し側が `Ctrl` 押下時にだけ引く**ことで、`Ctrl` 専用の
+/// per-control ハンドラー経路のまま。**呼び出し側が `Ctrl` 押下時にだけ引く**ことで、`Ctrl` 専用の
 /// 割当が単独押下（`Insert` / `PageUp` などのコントロール既定）を奪わないようにしている。
 ///
 /// これが無かったころは、[`intercept_in_view`] が `Ctrl` 束縛を一律に除外していたため
@@ -613,7 +613,7 @@ fn intercept_ctrl_in_view_of(table: &[Binding], vkey: u16) -> bool {
 ///
 /// 束縛テーブルへ到達するのは [`KeyEventFilter`] がリスト / ツリーへ振り分けたときだけで、
 /// アドレスバー編集中や Omnibar の各モード（フィルター / 検索 / マーク / コマンド）では専用
-/// ハンドラが受けて終わる。ここに載せたコマンドだけは [`GlobalKeyHandler`] が**フォーカス判定
+/// ハンドラーが受けて終わる。ここに載せたコマンドだけは [`GlobalKeyHandler`] が**フォーカス判定
 /// より手前**で拾い、それらの入力欄でも効くようにする。
 ///
 /// ヘルプは「今どこにいるか分からなくなったとき」に引くものなので、入力欄で手が止まった
@@ -1245,7 +1245,7 @@ mod tests {
         }
         // 矢印は素通し集合なので、**vkey 単位のレーンの答えに関わらず**完全一致レーンだけが効く
         // （#1575）。`Alt+←/→`（履歴移動）に加えて `Ctrl+←/→`（ドライブ巡回、#1491）を持つため
-        // `Ctrl` レーンは true を返すが、per-control ハンドラは `is_pass_through_key` で手前に
+        // `Ctrl` レーンは true を返すが、per-control ハンドラーは `is_pass_through_key` で手前に
         // 振り分けるのでそこへは届かない（`handlers::{list_view,tree_view}` の
         // `pass_through_keys_are_stolen_only_on_an_exact_default_binding` が実挙動側を固定する）。
         for key in [VK_LEFT.0, VK_RIGHT.0] {
@@ -1950,7 +1950,7 @@ mod tests {
         /// 押す条件は「空きキーを普通に押したとき」に揃える（`Ctrl` なし・検索中でない。
         /// `Shift` はその chord のとおりに押す）。`Ctrl`+英字と検索中の英字はインクリメンタル
         /// サーチの予約で、空き / 束縛に関わらず横取りされるため、ここで見ても意味がない。
-        /// 素通し集合のキーは per-control ハンドラが
+        /// 素通し集合のキーは per-control ハンドラーが
         /// 本判定の手前で完全一致レーンへ分岐する（#1575）ので実際にはここへ来ないが、
         /// 除外せずに含めておくと将来そちらへ併記を足したときも捕まえられる。
         ///

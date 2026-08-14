@@ -47,7 +47,7 @@ impl KeyEventContext {
 
     /// フォーカス文脈 → 束縛テーブルの [`Scope`](binding::Scope)。
     /// ツリーにフォーカスが無ければリスト扱いにする（アドレスバー / Omnibar 上のキーは
-    /// そもそも [`KeyEventFilter`](crate::presentation::key_event_filter) が別ハンドラへ
+    /// そもそも [`KeyEventFilter`](crate::presentation::key_event_filter) が別ハンドラーへ
     /// 振り分けるため、ここへは届かない）。
     fn scope(&self) -> binding::Scope {
         if self.is_tree_focused {

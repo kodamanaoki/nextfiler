@@ -6,7 +6,7 @@
 //! 接続のみを担うため presentation ではなく infrastructure に置く（[`super::thumbnail`] と同方針）。
 //!
 //! **なぜシェルのアイコンオーバーレイではないのか**: Windows 11 では OneDrive の同期状態は
-//! オーバーレイとして提供されない。#898 の実測で、オーバーレイハンドラの `IsMemberOf` は S_OK を
+//! オーバーレイとして提供されない。#898 の実測で、オーバーレイハンドラーの `IsMemberOf` は S_OK を
 //! 返すのに `SHGetFileInfoW`（`SHGFI_OVERLAYINDEX`）も `IShellIconOverlay::GetOverlayIndex` も
 //! overlay 0 を返し、Explorer 自身も状態をアイコンではなく「状態」列に描いていることが確認された。
 //!

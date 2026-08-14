@@ -1,7 +1,7 @@
 //! ペイン制御の共有基盤（#889）。
 //!
 //! かつてこのファイルはナビ・列挙・表示・監視・バー更新など複数の関心軸を単一の
-//! `PaneController` に同居させていたが、関心軸ごとに別コントローラへ分割した:
+//! `PaneController` に同居させていたが、関心軸ごとに別コントローラーへ分割した:
 //! [`NavigationController`] / [`DirectoryListingController`] / [`RolesController`] /
 //! [`DirWatcherController`] / [`StatusUiController`] / [`ViewSettingsController`] /
 //! [`PaneLifecycleController`]。
@@ -24,7 +24,7 @@ pub struct PaneController;
 
 impl PaneController {
     /// 指定ペインを可変借用してクロージャ `f` を適用する共有ヘルパ。存在しないペイン index は
-    /// `AppError::PathNotFound` にする。分割後の各コントローラ（ナビゲーション等）が共有する基盤。
+    /// `AppError::PathNotFound` にする。分割後の各コントローラー（ナビゲーション等）が共有する基盤。
     pub(crate) fn with_pane_mut<T, F>(
         state: &mut WindowState,
         pane_index: usize,

@@ -1272,7 +1272,7 @@ fn test_onedrive_live_browser_url_uses_viewid_as_item_id() {
 
 #[test]
 fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
-    // viewid がない場合は id パラメータからパス構築（フォールバック）
+    // viewid がない場合は id パラメーターからパス構築（フォールバック）
     let url = "https://onedrive.live.com/?id=%2Fpersonal%2F351b05e83ae50a44%2FDocuments%2FTemp";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
@@ -1287,7 +1287,7 @@ fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
 
 #[test]
 fn test_onedrive_portal_url_with_id_query() {
-    // ブラウザーのポータルURL（?id= クエリパラメータ付き）を正規のパスに変換する
+    // ブラウザーのポータルURL（?id= クエリパラメーター付き）を正規のパスに変換する
     // 例: SharePoint のフォルダーを開いたときのURLを L コマンドで貼り付けた場合
     let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
     let result = VirtualPath::from_string(url);
@@ -2289,11 +2289,11 @@ fn test_from_string_unencoded_japanese_in_onedrive_url() {
     );
 }
 
-// --- 複数クエリパラメータ ---
+// --- 複数クエリパラメーター ---
 
 #[test]
 fn test_from_string_multiple_query_params_id_not_first() {
-    // `id` パラメータが先頭以外にある場合も正しく解析される
+    // `id` パラメーターが先頭以外にある場合も正しく解析される
     let url = "https://contoso-my.sharepoint.com/my?ga=1&id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1&view=0";
     let result = VirtualPath::from_string(url);
     let VirtualPath::OneDrive { url: stored } = result else {
@@ -2307,7 +2307,7 @@ fn test_from_string_multiple_query_params_id_not_first() {
 
 #[test]
 fn test_from_string_query_params_no_id_preserved() {
-    // OneDrive URL に `id` 以外のクエリパラメータのみある場合は
+    // OneDrive URL に `id` 以外のクエリパラメーターのみある場合は
     // normalize 後もクエリが保持されたまま OneDrive として格納される
     let url = "https://contoso-my.sharepoint.com/?foo=bar&baz=qux";
     let result = VirtualPath::from_string(url);

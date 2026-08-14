@@ -293,7 +293,7 @@ const ILVM_DRAG_LEAVE: u32 = WM_USER + 0x101;
 
 /// インラインリネーム（#899）の終了要求。重ねた EDIT のサブクラスが `Enter` / `Esc` /
 /// フォーカス喪失で**自ビューへポスト**する（`wparam != 0` で確定、0 で取消）。EDIT を自身の
-/// メッセージハンドラ内で破棄しないための緩衝。
+/// メッセージハンドラー内で破棄しないための緩衝。
 const ILVM_INLINE_FINISH: u32 = WM_USER + 0x102;
 
 /// 内部 D&D（#587）のドロップ先ハイライト状態。ドラッグがこのビュー上にあるとき設定される。
@@ -331,7 +331,7 @@ pub fn send_external_drag_leave(view: HWND) {
     }
 }
 
-/// 内部 D&D（#587）が進行中か（プロセスグローバル）。キーフィルターの Esc ハンドラが「ドラッグ中の
+/// 内部 D&D（#587）が進行中か（プロセスグローバル）。キーフィルターの Esc ハンドラーが「ドラッグ中の
 /// Esc はドラッグ中止のみ・終了確認を出さない」を判定するために参照する。UI スレッド単一前提だが
 /// 経路をまたぐため `AtomicBool` で持つ。
 static DRAG_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -346,7 +346,7 @@ fn set_drag_in_progress(active: bool) {
 }
 
 /// ラバーバンド（#838）が進行中か（プロセスグローバル）。[`DRAG_IN_PROGRESS`] と同じ役割で、
-/// キーフィルターの Esc ハンドラが「ドラッグ中の Esc は中止のみ・**終了確認を出さない**」を判定する
+/// キーフィルターの Esc ハンドラーが「ドラッグ中の Esc は中止のみ・**終了確認を出さない**」を判定する
 /// ために参照する。フィルター（`keyboard::navigation`）はビューの `WM_KEYDOWN` より前に走るため、
 /// ビュー内の Esc 分岐だけでは終了確認を止められない。
 static RUBBER_BAND_IN_PROGRESS: std::sync::atomic::AtomicBool =
@@ -819,7 +819,7 @@ struct ViewState {
     last_a11y: accessible::Snapshot,
     /// UIA のフラグメントルート（#1223）。`WM_GETOBJECT`（`UiaRootObjectId`）で初回に作り、以降は
     /// 使い回す。`WM_DESTROY` の先頭で [`uia::on_destroy`] が `UiaDisconnectProvider` してから外す
-    /// （UIA へ渡した木を確実に切り離すには、渡したのと同じプロバイダが要る）。
+    /// （UIA へ渡した木を確実に切り離すには、渡したのと同じプロバイダーが要る）。
     uia_root: Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
 }
 
@@ -1975,7 +1975,7 @@ fn update_scrollbar(hwnd: HWND, state: &ViewState) {
 ///
 /// メッセージ処理そのものは [`dispatch`] が行い、ここでは処理後にコマンド対象の変化を
 /// 見て親へ通知する（#677）。選択を変えうるメッセージは クリック・キー・全選択など多岐に
-/// わたるため、個々のハンドラへ通知を書き足すのではなく、出口 1 箇所で差分を見る。
+/// わたるため、個々のハンドラーへ通知を書き足すのではなく、出口 1 箇所で差分を見る。
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2565,7 +2565,7 @@ unsafe extern "system" fn dispatch(
             }
             WM_DESTROY => {
                 // `ViewState` がまだ生きているうちに UIA へ渡した木を切り離す（#1223）。
-                // `GWLP_USERDATA` を 0 にした後だとプロバイダからランタイム ID を引けず空振りする。
+                // `GWLP_USERDATA` を 0 にした後だとプロバイダーからランタイム ID を引けず空振りする。
                 uia::on_destroy(hwnd);
                 let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
@@ -2970,7 +2970,7 @@ fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
 // 親への可視範囲通知（ロール解決の pause/resume/update_viewport 起動点）
 // ============================================================
 //
-// いずれの関数も親への `SendMessage` の前に `ViewState` の借用を必ず手放す。親ハンドラが
+// いずれの関数も親への `SendMessage` の前に `ViewState` の借用を必ず手放す。親ハンドラーが
 // `viewport_range()` / `apply_resolved_icon()` を呼んで子の `ViewState` を再借用しても、
 // 二重 `&mut` にならないようにするため。
 
@@ -3230,7 +3230,7 @@ fn notify_backspace(hwnd: HWND) {
 
 /// ツリーモードで選択ノードがユーザー操作により変わったとき、親へ `ILVN_TREE_SELECTION_CHANGED`
 /// を送る。`last_selected_node` との差分検出で重複通知を避ける。`ViewState` の借用を必ず手放して
-/// から `notify_parent` する（親ハンドラが `selected_node` 等で再借用するため）。
+/// から `notify_parent` する（親ハンドラーが `selected_node` 等で再借用するため）。
 fn notify_tree_select_if_changed(hwnd: HWND) {
     let changed = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -3259,7 +3259,7 @@ fn notify_tree_select_if_changed(hwnd: HWND) {
 }
 
 /// `pending_expand` が立っていれば親へ `ILVN_EXPAND_NEEDED` を送る。`ViewState` の借用を
-/// 必ず手放してから呼ぶこと（親ハンドラが `take_pending_expand` / `set_children` で再借用するため）。
+/// 必ず手放してから呼ぶこと（親ハンドラーが `take_pending_expand` / `set_children` で再借用するため）。
 fn notify_expand_if_pending(hwnd: HWND) {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -3273,7 +3273,7 @@ fn notify_expand_if_pending(hwnd: HWND) {
 }
 
 /// `pending_expansion_changed` が立っていれば親へ `ILVN_TREE_EXPANSION_CHANGED` を送る (#537)。
-/// `ViewState` の借用を必ず手放してから呼ぶこと（親ハンドラが reconcile で再借用するため）。
+/// `ViewState` の借用を必ず手放してから呼ぶこと（親ハンドラーが reconcile で再借用するため）。
 fn notify_tree_expansion_changed_if_pending(hwnd: HWND) {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {

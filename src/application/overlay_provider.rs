@@ -1,7 +1,7 @@
 //! アイテム状態オーバーレイの提供口（#479）。Dolphin の `KVersionControlPlugin` 相当。
 //!
 //! VCS の作業ツリー状態やファイルロックのように、**FS の列挙では得られない 1 ディレクトリ分の
-//! 状態**を集めてビューへ渡すための拡張点。プロバイダを 1 つ実装して
+//! 状態**を集めてビューへ渡すための拡張点。プロバイダーを 1 つ実装して
 //! [`OverlayProviderRegistry`] へ登録すると、一覧のアイコン枠の隅にバッジが出る。
 //!
 //! # Dolphin の 3 メソッド契約との対応
@@ -18,7 +18,7 @@
 //! | `endRetrieval()` | [`OverlaySession`] の `Drop` |
 //!
 //! `&self` のまま `begin` で内部状態を書き換える形にすると内部可変性が要り、1 つの
-//! プロバイダを複数ディレクトリへ同時に使ったときに壊れる。セッション型へ分けると、
+//! プロバイダーを複数ディレクトリへ同時に使ったときに壊れる。セッション型へ分けると、
 //! 「begin が返したものだけが state に答えられる」ことが型で保証され、後始末の呼び忘れも
 //! 起こらない（`endRetrieval` を呼び忘れる余地が無い）。
 //!
@@ -28,7 +28,7 @@
 //! `OverlayController` が起こす背景スレッド）。`begin` は外部プロセスの起動やネットワーク I/O を行ってよい
 //! ——`Path::exists()` ひとつで SMB が 47 秒ブロックした #1198 と同じ理由で、UI スレッドから
 //! 呼ばれることを前提にしてはならない。この規約は `scan` が純粋関数（副作用は
-//! プロバイダの中だけ）であることで守りやすくしてある。
+//! プロバイダーの中だけ）であることで守りやすくしてある。
 //!
 //! # 結果の使われ方
 //!
@@ -48,7 +48,7 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::overlay_state::OverlayState;
 use crate::domain::virtual_path::VirtualPath;
 
-/// 1 アイテムに載る状態バッジ 1 個。どの隅に置くかはプロバイダが決める
+/// 1 アイテムに載る状態バッジ 1 個。どの隅に置くかはプロバイダーが決める
 /// （[`OverlayProvider::corner`]）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OverlayBadge {
@@ -72,7 +72,7 @@ impl OverlayStates {
         self.by_path.get(path).map_or(&[], |v| v.as_slice())
     }
 
-    /// バッジが 1 つも無いか。プロバイダ未登録・対象外ディレクトリでは真になる。
+    /// バッジが 1 つも無いか。プロバイダー未登録・対象外ディレクトリでは真になる。
     pub fn is_empty(&self) -> bool {
         self.by_path.is_empty()
     }
@@ -83,7 +83,7 @@ impl OverlayStates {
     }
 
     /// `path` へバッジを 1 つ載せる。**同じ隅が既に埋まっていれば何もしない**
-    /// （先に登録されたプロバイダが勝つ）。
+    /// （先に登録されたプロバイダーが勝つ）。
     fn insert(&mut self, path: &Path, badge: OverlayBadge) {
         let slot = self.by_path.entry(path.to_path_buf()).or_default();
         if slot.iter().any(|b| b.corner == badge.corner) {
@@ -114,9 +114,9 @@ pub trait OverlayProvider: Send + Sync {
     /// ログ・診断用の安定した識別子（`"git"` 等）。
     fn id(&self) -> &'static str;
 
-    /// このプロバイダのバッジを置くアイコン枠の隅。
+    /// このプロバイダーのバッジを置くアイコン枠の隅。
     ///
-    /// 隅ごとに 1 プロバイダまで（同じ隅を要求する 2 つ目は無視される）。プロバイダを足すときは
+    /// 隅ごとに 1 プロバイダーまで（同じ隅を要求する 2 つ目は無視される）。プロバイダーを足すときは
     /// 既存と別の隅を選ぶ。既定は右下（シェル由来のオーバーレイ #898 が左下に合成されるのを避ける）。
     fn corner(&self) -> OverlayCorner {
         OverlayCorner::BottomRight
@@ -127,14 +127,14 @@ pub trait OverlayProvider: Send + Sync {
     /// - `Ok(Some(session))` — このディレクトリは対象。以降アイテムごとに
     ///   [`OverlaySession::state`] が呼ばれる。
     /// - `Ok(None)` — 対象外（VCS 管理下でない・非ローカル・機能が無効）。**エラーではない**。
-    /// - `Err(_)` — 走査に失敗した。そのプロバイダぶんのバッジは出ないが、他のプロバイダと
+    /// - `Err(_)` — 走査に失敗した。そのプロバイダーぶんのバッジは出ないが、他のプロバイダーと
     ///   一覧表示そのものは影響を受けない。
     ///
     /// UI スレッドからは呼ばれない（モジュールドキュメント「実行スレッド」参照）。
     fn begin(&self, dir: &VirtualPath) -> Result<Option<Box<dyn OverlaySession>>, AppError>;
 }
 
-/// 登録済みプロバイダの束（#479）。ビューは個々のプロバイダを知らず、ここへ問い合わせる。
+/// 登録済みプロバイダーの束（#479）。ビューは個々のプロバイダーを知らず、ここへ問い合わせる。
 #[derive(Clone, Default)]
 pub struct OverlayProviderRegistry {
     providers: Vec<Arc<dyn OverlayProvider>>,
@@ -145,7 +145,7 @@ impl OverlayProviderRegistry {
         Self::default()
     }
 
-    /// プロバイダを登録する。**登録順が優先順**で、同じ隅を要求したときは先に登録した方が勝つ。
+    /// プロバイダーを登録する。**登録順が優先順**で、同じ隅を要求したときは先に登録した方が勝つ。
     pub fn register(&mut self, provider: Arc<dyn OverlayProvider>) {
         self.providers.push(provider);
     }
@@ -171,7 +171,7 @@ impl OverlayProviderRegistry {
                 Ok(None) => continue,
                 Err(err) => {
                     log::warn!(
-                        "[overlay] プロバイダ {} が {} の走査を開始できない: {err}",
+                        "[overlay] プロバイダー {} が {} の走査を開始できない: {err}",
                         provider.id(),
                         dir.to_string_lossy()
                     );
@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn a_failing_provider_does_not_take_down_the_others() {
-        // 1 つのプロバイダの失敗で一覧の装飾が全部消えると、原因の切り分けができない。
+        // 1 つのプロバイダーの失敗で一覧の装飾が全部消えると、原因の切り分けができない。
         let (broken, broken_calls) = spy("broken", OverlayCorner::BottomRight, Err(()), &[]);
         let (working, _) = spy(
             "working",
@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn the_first_registered_provider_wins_a_contested_corner() {
         // 同じ隅を 2 つが要求したとき、後勝ちだと登録順を変えただけで表示が変わる。
-        // 「先に登録した方が勝つ」を固定しておくと、プロバイダを足しても既存の表示は動かない。
+        // 「先に登録した方が勝つ」を固定しておくと、プロバイダーを足しても既存の表示は動かない。
         let (first, _) = spy(
             "first",
             OverlayCorner::BottomRight,

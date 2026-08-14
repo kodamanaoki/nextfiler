@@ -123,7 +123,7 @@ fn cursor_client(hwnd: HWND) -> Option<(i32, i32)> {
 /// `ViewState` の借用を手放した**あと**に行う Win32 側の後始末（#838）。
 ///
 /// タイマー API とキャプチャ解放を借用中に呼ばないための受け渡し。とくに `ReleaseCapture` は
-/// **同期で `WM_CAPTURECHANGED` を送る**ため、`&mut ViewState` を持ったまま呼ぶとハンドラが
+/// **同期で `WM_CAPTURECHANGED` を送る**ため、`&mut ViewState` を持ったまま呼ぶとハンドラーが
 /// `state_mut` で同じ状態への 2 本目の可変参照を作ってしまう。
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Post {

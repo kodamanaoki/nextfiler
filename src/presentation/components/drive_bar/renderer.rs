@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// WM_PAINT ハンドラ。ダブルバッファリングで島を描画する。
+/// WM_PAINT ハンドラー。ダブルバッファリングで島を描画する。
 ///
 /// Mica 有効時は 32bpp DIB（[`GlassBuffer`]）へ描き、島の外周を塗らずに Mica を透かす。
 /// 無効／DIB 生成失敗時は従来 DDB＋不透明背景へフォールバックする。

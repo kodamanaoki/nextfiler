@@ -20,7 +20,7 @@ const GLYPH_CHEVRON_RIGHT: u16 = 0xE76C;
 /// 幅不足で先頭側を省略したときに描く記号。
 const OVERFLOW_MARK: &str = "…";
 
-/// WM_PAINT ハンドラ。ダブルバッファリングで全セグメントを描画する。
+/// WM_PAINT ハンドラー。ダブルバッファリングで全セグメントを描画する。
 ///
 /// Mica 帯（#822）が有効なときは、背景を塗らずに 32bpp DIB（[`GlassBuffer`]）へ描き、
 /// テキストは `DrawThemeTextEx`（アルファ保持）で載せて Mica を透かす。無効なときは

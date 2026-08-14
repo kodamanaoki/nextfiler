@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(to_remote_path(Path::new("")), "/");
     }
 
-    /// 呼び出し規約（#963）: 正規 URL を渡されたらデバッグビルドで落ちる。コントローラが
+    /// 呼び出し規約（#963）: 正規 URL を渡されたらデバッグビルドで落ちる。コントローラーが
     /// `fs_boundary_path()` ではなく `to_path_buf()` を渡した取り違えを、サーバーのエラーでは
     /// なくここで検出するため。リリースでは `log::warn!` のみで続行する。
     #[cfg(debug_assertions)]

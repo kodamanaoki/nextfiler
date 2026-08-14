@@ -234,7 +234,7 @@ sequenceDiagram
 ```
 
 - **注意:** `AuthDialogClosed` はキャンセル / タイムアウト時のみ流れる。成功・失敗時のフォーカス復帰は
-  各ログイン成功ハンドラと `on_login_error` が直接行う。
+  各ログイン成功ハンドラーと `on_login_error` が直接行う。
 
 - **関連ファイル:**
   - オーケストレーター: [`src/presentation/command_handler/auth_orchestrator.rs`](../../../src/presentation/command_handler/auth_orchestrator.rs)

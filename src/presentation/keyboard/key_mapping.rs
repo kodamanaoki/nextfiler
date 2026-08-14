@@ -129,7 +129,7 @@ pub fn intercept_pass_through_key(
 /// **修飾なしのレーンは `Shift` 押下に依らず引く。** `Shift` まで見て絞ると修飾フォールバックが
 /// 横取りの手前で切れる（`K` だけを割り当てた状態の `Shift+K`）。
 ///
-/// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラが
+/// **素通し集合のキー（矢印 / `PageUp` / `PageDown`）はここへ来ない。** per-control ハンドラーが
 /// 本関数の手前で [`intercept_pass_through_key`] を引き、完全一致の割当があればそこで横取りし、
 /// 無ければ素通しして終わる（#1575）。
 ///

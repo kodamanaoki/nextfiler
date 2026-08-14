@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
-/// WM_PAINT ハンドラ。ダブルバッファリングでバー全体を描画する。
+/// WM_PAINT ハンドラー。ダブルバッファリングでバー全体を描画する。
 ///
 /// Mica 帯（#822）が有効なときは 32bpp DIB（[`GlassBuffer`]）へ描き、背景を塗らずに
 /// Mica を透かす。アイコン（`DrawIconEx`）と角丸バックプレート（GDI+）はアルファを持つため

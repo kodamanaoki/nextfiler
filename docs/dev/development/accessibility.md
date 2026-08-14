@@ -9,7 +9,7 @@
 | object id | 実装 | 対象 |
 | --- | --- | --- |
 | `OBJID_CLIENT` | MSAA（`IAccessible`） | 一覧・ツリーの行、バー 4 本の項目 |
-| `UiaRootObjectId` | UI Automation ネイティブプロバイダ | 一覧・ツリー（行・列セル・列ヘッダー） |
+| `UiaRootObjectId` | UI Automation ネイティブプロバイダー | 一覧・ツリー（行・列セル・列ヘッダー） |
 
 両者は**併存**する。バー 4 本は MSAA だけを持ち、UIA クライアントからは OS の MSAA-UIA ブリッジ
 越しに見える。
@@ -44,9 +44,9 @@ MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せ�
 
 ただし MSAA-UIA ブリッジが運べるのは名前・ロール・状態までで、**選択集合・展開折りたたみ・列と
 いった「パターン」で表される情報は落ちる**。ナレーター / NVDA は UIA クライアントなので、一覧・
-ツリーについては #1223 でネイティブプロバイダを足した。要素 1 つにつきプロバイダオブジェクトが
+ツリーについては #1223 でネイティブプロバイダーを足した。要素 1 つにつきプロバイダーオブジェクトが
 要るという UIA の前提は、**要求された要素だけをその場で作る**ことで仮想ビューと両立させている
-（下記「UIA ネイティブプロバイダ」）。
+（下記「UIA ネイティブプロバイダー」）。
 
 ## 実装
 
@@ -77,7 +77,7 @@ MSAA の `IAccessible` は、子を **整数 ID（child id）** だけで表せ�
 ビュー破棄後に生き残ったオブジェクトへの呼び出しは `E_FAIL` を返せばよく、**ビューの寿命を
 COM 参照カウントに縛られない**。
 
-### UIA ネイティブプロバイダ（`item_list_view/uia.rs` ＋ `uia/`）
+### UIA ネイティブプロバイダー（`item_list_view/uia.rs` ＋ `uia/`）
 
 `WM_GETOBJECT`（`UiaRootObjectId`）に応答して `IRawElementProviderSimple` /
 `IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` を返す。公開する木は詳細表示
@@ -100,7 +100,7 @@ Root (List / Tree)
 | Row | `ListItem`（ツリーは `TreeItem`） | SelectionItem / Invoke / ScrollItem ＋ ExpandCollapse（ツリー）・Toggle（一覧。`..` を除く） |
 | Cell | `Text` | GridItem / TableItem / Value（読み取り専用） |
 
-- **要素は要求されたぶんだけ作る**。各プロバイダが持つのは HWND と要素識別子（行番号・列番号）
+- **要素は要求されたぶんだけ作る**。各プロバイダーが持つのは HWND と要素識別子（行番号・列番号）
   だけで、値は呼ばれるたびに `ViewState` を読み直す。木を保持しないので、30,000 件のフォルダーでも
   先頭の要素と末尾の要素で 1 要素あたりの費用が変わらない（実測 0.19 ms/要素、末尾行への直接
   アクセス 2.9 ms）。
@@ -125,7 +125,7 @@ Root (List / Tree)
   いない。
 - **ランタイム ID** は `[UiaAppendRuntimeId, 種別, 世代…, 添字…]`。先頭の予約値を落とすと別
   ウィンドウの同じ行と衝突する。世代はその要素が依存する軸のぶんだけ混ぜて、指す先が変われば別の
-  要素として扱われるようにする。ルートは自前の ID を持たず、ホストプロバイダ
+  要素として扱われるようにする。ルートは自前の ID を持たず、ホストプロバイダー
   （`UiaHostProviderFromHwnd`）の HWND ベース ID を使う。
 - **列ヘッダーも要素として公開する**。`ITableProvider::GetColumnHeaders` /
   `ITableItemProvider::GetColumnHeaderItems` はヘッダー**要素そのもの**を返す契約で、ここを空に
@@ -148,7 +148,7 @@ Root (List / Tree)
 - **公開した契約と操作を食い違わせない**。ツリーはルートの `CanSelectMultiple` が偽なので、他の
   ノードが選ばれている状態の `AddToSelection` は `UIA_E_INVALIDOPERATION` で断る（結果が単独選択に
   一致する場合だけ受理する）。素通しすると、単一選択と言いながら `GetSelection` が 2 件返す。
-- **スレッド**: UIA は既定でワーカースレッドからプロバイダを呼ぶ。`ViewState` は UI スレッド単一・
+- **スレッド**: UIA は既定でワーカースレッドからプロバイダーを呼ぶ。`ViewState` は UI スレッド単一・
   非再入なので、`ProviderOptions_UseComThreading` を立てて COM のアパートメント（UI スレッドの
   STA）へ寄せてもらう。これを落とすとデータ競合になる。
 - **「該当なし」は失敗 HRESULT で返す**。UIA の規約では「そのパターンは持たない」「その方向に要素は
@@ -299,7 +299,7 @@ pwsh -NoProfile -File tools/dump_uia_tree.ps1 -Measure
 **「UI Automation クライアントでは検証できない」は #802 時点の話**。当時 .NET の
 `UIAutomationClient`（`AutomationElement`）が**本物の `msctls_statusbar32` や `ComboBox` ですら
 `Pane`・子なしに潰した**のは、この環境で MSAA-UIA ブリッジが効かなかったため。ネイティブ
-プロバイダはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
+プロバイダーはブリッジを通らないので、この制約は掛からない（2026-08-02 実測）。逆に言うと、
 **MSAA だけの要素（バー 4 本）は今も UIA クライアントからは正しく見えない**。
 
 ## 現状の範囲と未対応

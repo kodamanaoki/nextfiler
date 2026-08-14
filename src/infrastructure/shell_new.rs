@@ -10,7 +10,7 @@
 //! | `FileName` | ひな形ファイルをコピーする（`.docx` / `.xlsx` 等） |
 //! | `Data` | `REG_BINARY` のバイト列をそのまま書き出す（`.zip` 等） |
 //! | `Command` | **対象外**。アプリを起動して作らせる方式（`.contact` 等） |
-//! | `Handler` | **対象外**。COM ハンドラに作らせる方式（`.lnk` / `.library-ms`） |
+//! | `Handler` | **対象外**。COM ハンドラーに作らせる方式（`.lnk` / `.library-ms`） |
 //!
 //! `Command` / `Handler` の 2 つは生成そのものを外へ委ねる方式で、生成物の名前もパスもこちらで
 //! 決められない。**同居する `NullFile` を拾って空ファイルを作ってはいけない**——`.lnk` は空だと
@@ -126,7 +126,7 @@ struct FoundShellNew {
 
 /// `ShellNew` キーの値を読んで中身を決める。
 ///
-/// `Command` / `Handler` は生成をアプリ・COM ハンドラに委ねる方式なので、**その ShellNew ごと
+/// `Command` / `Handler` は生成をアプリ・COM ハンドラーに委ねる方式なので、**その ShellNew ごと
 /// 対象外**にする（他の値が同居していても採用しない）。実機の `.lnk` / `.library-ms` は
 /// `Handler` と `NullFile` を併記しており、後者を拾うと壊れた空ファイルができる。
 fn read_shell_new_values(subkey: &str) -> Option<ShellNewContent> {

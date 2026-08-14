@@ -1,7 +1,7 @@
 //! オーナードロー統一ビュー [`ItemListView`] が親へ送るカスタム通知（`ILVN_*`）を処理する。
 //!
 //! ネイティブ ListView の `LVN_*` / `NM_*` 通知に代わり、`ItemListView` は `WM_NOTIFY` に
-//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラが分岐するのは以下の 12 コードで、
+//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラーが分岐するのは以下の 12 コードで、
 //! それ以外（`ILVN_EXPAND_NEEDED` 等のツリー専用）は `None` を返して素通りさせる:
 //!
 //! - 可視範囲ロール解決: `ILVN_SCROLL_BEGIN`（pause）/ `ILVN_SCROLL_END`（resume）/

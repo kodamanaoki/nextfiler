@@ -190,7 +190,7 @@ presentation 層に置いてテーマ色を参照してよい（trait は applic
   隅は提供元どうしでぶつけないこと（Git 状態は右下、タグは右上）。
 - **クラウド同期状態（#1105）はここではなく列で実装した**。#898 の実測で、Windows 11 の
   OneDrive 同期状態は**シェルのアイコンオーバーレイとして提供されない**ことが確定している
-  （オーバーレイハンドラの `IsMemberOf` は S_OK を返すが `SHGetFileInfoW` / `IShellIconOverlay` は
+  （オーバーレイハンドラーの `IsMemberOf` は S_OK を返すが `SHGetFileInfoW` / `IShellIconOverlay` は
   いずれも overlay 0）。Explorer 自身も「状態」列に描いている。#479 のオーバーレイ基盤は
   VCS 状態など**アプリ側が値を持つ**バッジ向けで、シェル由来の同期状態はそこに載らない。
 
@@ -212,7 +212,7 @@ pub trait OverlaySession {
 
 Dolphin の 3 メソッド契約との対応は `beginRetrieval`→`begin` / `itemVersion`→`OverlaySession::state`
 / `endRetrieval`→`OverlaySession` の `Drop`。3 番目を型の寿命へ写しているのは、`&self` のまま
-`begin` で内部状態を書き換える形にすると内部可変性が要り、1 つのプロバイダを複数ディレクトリへ
+`begin` で内部状態を書き換える形にすると内部可変性が要り、1 つのプロバイダーを複数ディレクトリへ
 同時に使ったときに壊れるため。セッション型に分けると「begin が返したものだけが state に答えられる」
 ことが型で保証され、後始末の呼び忘れも起こらない。
 
@@ -229,7 +229,7 @@ Dolphin の 3 メソッド契約との対応は `beginRetrieval`→`begin` / `it
   → OverlayDecorator が ItemRoles.overlays を埋める → renderer が隅へ描く
 ```
 
-### プロバイダを 1 つ足す手順
+### プロバイダーを 1 つ足す手順
 
 1. `src/infrastructure/overlay/` に `OverlayProvider` の実装を置く（OS・外部コマンド・
    ネットワークへ触るため infrastructure）。対象外のディレクトリは `Ok(None)` を返す——

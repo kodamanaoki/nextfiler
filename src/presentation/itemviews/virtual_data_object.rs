@@ -289,7 +289,7 @@ impl IStream_Impl for ReadStream_Impl {
 // ===================== IDataObject（仮想ファイルの記述子＋本体供給） =====================
 
 /// 非ローカル→外部 move 完了後の元削除要求のペイロード（`AppMessage::VirtualMoveDelete`）。
-/// `EndOperation`（非同期転送完了）がワーカースレッドから投函し、UI スレッドのハンドラが
+/// `EndOperation`（非同期転送完了）がワーカースレッドから投函し、UI スレッドのハンドラーが
 /// `submit_delete` で FS-aware・Undo 連携の削除を投入する。
 pub struct VirtualMoveDeletePayload {
     pub fs: Arc<dyn FileSystem>,

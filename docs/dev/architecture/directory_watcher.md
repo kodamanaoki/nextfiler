@@ -190,7 +190,7 @@ pub enum FsEvent {
 ## 3. ライフサイクルと張り替え
 
 ナビゲーション時の張り替えは `window_state/dir_watcher_controller.rs` の
-`DirWatcherController::reattach_watcher()` が担う（#889 のコントローラ分割前は `PaneController` にあった）:
+`DirWatcherController::reattach_watcher()` が担う（#889 のコントローラー分割前は `PaneController` にあった）:
 
 - `fs.as_watchable()` 経由で新しいパスへ監視を付け替える（旧監視は `None` 代入で自動 `Drop`）
 - **監視したいパスを [5. チューニング](#5-チューニング一時停止デバウンス閾値除外) で先に

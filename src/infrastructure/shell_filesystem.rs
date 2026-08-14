@@ -133,7 +133,7 @@ fn merge_attributes(sfgao: u32, real_attributes: Option<u32>) -> u32 {
 /// `GPS_DEFAULT` は値を持たない項目に対して**実体へ問い合わせに行く**。開発機の PC（3 件）で
 /// 実測すると、到達できない NAS ドライブ 1 件だけで **513ms** ブロックした（`GPS_FASTPROPERTIESONLY`
 /// では同じ 3 件が 0ms）。列挙はワーカースレッドで走るが、[`FileSystem::get_item`] は UI スレッド
-/// からも呼ばれるため、遅いハンドラを踏む経路をここに作ってはならない（#881 系）。
+/// からも呼ばれるため、遅いハンドラーを踏む経路をここに作ってはならない（#881 系）。
 ///
 /// # なぜプロパティストアを 1 回だけ開くのか
 ///
@@ -241,7 +241,7 @@ impl FileSystem for ShellFileSystem {
                     AppError::PathNotFound(format!("Failed to parse shell path: {}", e))
                 })?;
 
-            // 列挙ハンドラへバインドできない項目がある（#1572）。**`BHID_SFObject` →
+            // 列挙ハンドラーへバインドできない項目がある（#1572）。**`BHID_SFObject` →
             // `IShellFolder::EnumObjects` へ切り替えても結果は変わらない**——デスクトップ配下
             // 120 件超で両経路の可否と件数が完全に一致し、片方だけ通る名前空間は 1 件も
             // 無かった（実測 2026-08-12）。だから第 2 経路は持たず、ここで非対応と決める。
@@ -596,7 +596,7 @@ mod live_shell_tests {
     const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 
     /// #1572 の起票時に「列挙できない」とされていた文字列。**シェルに存在しない CLSID** で、
-    /// `SHCreateItemFromParsingName` が `E_INVALIDARG` で失敗する（＝列挙ハンドラの手前で
+    /// `SHCreateItemFromParsingName` が `E_INVALIDARG` で失敗する（＝列挙ハンドラーの手前で
     /// 終わる）。本物のコントロールパネルは `::{26EE0668-A00A-44D7-9371-BEB064C98683}` で、
     /// そちらは 9 件を普通に列挙できる。実在しない解析名がテスト fixture に混ざっていると、
     /// この取り違えが再発する（→ `filesystem_router.rs` の fixture コメント）。
@@ -613,7 +613,7 @@ mod live_shell_tests {
     #[test]
     fn plain_file_is_reported_as_not_enumerable() {
         let _com = ComScope::new();
-        // 通常ファイルは `IShellItem` としては解析できるが、列挙ハンドラへはバインドできない
+        // 通常ファイルは `IShellItem` としては解析できるが、列挙ハンドラーへはバインドできない
         // （実測 0x80004005）。生の COM メッセージを載せた `Io` ではなく、非対応として扱う。
         let dir = tempfile::TempDir::new().expect("temp dir");
         let file = dir.path().join("not_a_folder.txt");
@@ -722,7 +722,7 @@ mod live_shell_tests {
 
         assert!(!fs.exists(path), "存在しない CLSID は exists() が false");
         let err = collect_directory(&fs, path).expect_err("列挙できない");
-        // 列挙ハンドラのバインド失敗（`ShellEnumUnsupported`）ではなく、解析名の解決で終わる。
+        // 列挙ハンドラーのバインド失敗（`ShellEnumUnsupported`）ではなく、解析名の解決で終わる。
         // #1572 の起票時の切り分け（「解析は成功するのにバインドだけ失敗する」）はここで否定される。
         assert!(
             matches!(err, AppError::PathNotFound(_)),

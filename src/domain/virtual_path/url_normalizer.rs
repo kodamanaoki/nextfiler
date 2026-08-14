@@ -41,19 +41,19 @@ pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
     format!("https://{}{}{}", host, encoded_path, query)
 }
 
-/// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメータを解決して正規のURLを返す。
+/// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメーターを解決して正規のURLを返す。
 ///
 /// onedrive.live.com の場合:
-///   `viewid` パラメータは Graph API のアイテム ID であるため、
+///   `viewid` パラメーターは Graph API のアイテム ID であるため、
 ///   `https://onedrive.live.com/items/{viewid}` 形式の URL を返す。
-///   `viewid` がない場合は `id` パラメータからパスを構築する（フォールバック）。
+///   `viewid` がない場合は `id` パラメーターからパスを構築する（フォールバック）。
 ///
 /// その他の OneDrive/SharePoint URL:
-///   `id` パラメータのサーバー相対パスからパス形式 URL を構築する。
+///   `id` パラメーターのサーバー相対パスからパス形式 URL を構築する。
 ///   例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
 ///       → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
 ///
-/// `id` / `viewid` パラメータがない場合は None を返す。
+/// `id` / `viewid` パラメーターがない場合は None を返す。
 pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
     let parsed = url::Url::parse(url_str).ok()?;
     let host = parsed.host_str()?;
@@ -69,7 +69,7 @@ pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
         }
     }
 
-    // それ以外: id パラメータからパスを構築する
+    // それ以外: id パラメーターからパスを構築する
     // query_pairs() は自動的にパーセントデコードする
     let id_value = parsed
         .query_pairs()

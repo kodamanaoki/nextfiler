@@ -103,7 +103,7 @@ src/
 │   ├── job_ui.rs                  # ジョブ→UI 通知の抽象
 │   ├── office_uri.rs              # Office URI スキーム（`ms-excel:` 等）の組み立て
 │   ├── onedrive_models.rs         # OneDrive API モデル
-│   ├── search_backend.rs          # 検索バックエンドのプロバイダレジストリ
+│   ├── search_backend.rs          # 検索バックエンドのプロバイダーレジストリ
 │   ├── sharepoint_models.rs       # SharePoint API モデル
 │   ├── shell_new.rs               # 「新規作成」テンプレートのモデル
 │   ├── shortcut.rs                # `.lnk` / `.url` のリンク先解決の抽象
@@ -183,7 +183,7 @@ src/
 │   │   ├── file_ops.rs            # ファイル操作系コマンド
 │   │   ├── navigation.rs          # ナビゲーション系コマンド
 │   │   ├── network.rs             # ネットワーク/クラウド接続系コマンド
-│   │   ├── tests.rs               # コマンドハンドラ テスト
+│   │   ├── tests.rs               # コマンドハンドラー テスト
 │   │   └── view.rs                # 表示系コマンド
 │   ├── components/                # UIコンポーネント
 │   │   ├── address_bar.rs         # アドレス入力バー
@@ -239,9 +239,9 @@ src/
 │   ├── keyboard/                  # キーボード入力処理
 │   │   ├── binding.rs             # キー束縛テーブル（BINDINGS。+ parse / merge）
 │   │   ├── constants.rs           # キーコード定数
-│   │   ├── handler.rs             # キーイベントハンドラ（エントリーポイント）
+│   │   ├── handler.rs             # キーイベントハンドラー（エントリーポイント）
 │   │   ├── handlers/              # global / list_view / tree_view / address_bar /
-│   │   │                          #   command_input / filter_input 別ハンドラ
+│   │   │                          #   command_input / filter_input 別ハンドラー
 │   │   ├── key_mapping.rs         # キーコード→定数マッピング
 │   │   ├── navigation.rs / search.rs / tab_ops.rs # 系統別のキー処理
 │   ├── windows/                   # ウィンドウ管理
@@ -254,7 +254,7 @@ src/
 │   │   ├── listview_notify_handler.rs / treeview_notify_handler.rs # 通知処理
 │   │   ├── window_state.rs        # ウィンドウ状態管理本体
 │   │   └── window_state/          # state / 各種 controller / tab / search / tree など（後述）
-│   ├── command_handler.rs         # コマンドハンドラ本体
+│   ├── command_handler.rs         # コマンドハンドラー本体
 │   ├── command_registry.rs        # コマンドの単一レジストリ（メニュー/コマンドバー共用）
 │   ├── breadcrumb.rs              # パンくずセグメントの生成
 │   ├── components.rs / dialogs.rs / keyboard.rs / windows.rs / itemviews.rs / panels.rs # モジュール定義
@@ -271,7 +271,7 @@ src/
 │   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列・グリッドのラベルの切り詰め）
 │   ├── error_notification.rs      # エラー通知
 │   ├── key_event_filter.rs        # キーイベントのフィルター処理
-│   ├── keyboard_handler.rs        # キーボードハンドラ統合
+│   ├── keyboard_handler.rs        # キーボードハンドラー統合
 │   └── utils.rs                   # プレゼンテーション層ユーティリティ
 ├── tests/                          # 共通テストモック
 │   ├── mocks.rs                   # モック モジュール定義
@@ -299,7 +299,7 @@ src/
 | `virtual_path.rs`     | 物理パス・アーカイブ内パス・各クラウド URL を統一的に扱う `VirtualPath` 型（`virtual_path/` に parser/ops/display/url_normalizer/search_query/wsl を分割） |
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
 | `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
-| `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダレジストリ（#886）           |
+| `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）           |
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
 | `connection_provider.rs` | 接続型（非HTTP）FS のプロトコル固有点を切り出すトレイト（#890）      |
@@ -511,7 +511,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 ##### window_state/ サブモジュール
 
 `WindowState` は状態そのものを持つ `*_state.rs` と、それを操作する `*_controller.rs` に
-分かれている（#889 で `pane_controller.rs` を関心軸別コントローラへ分割）。
+分かれている（#889 で `pane_controller.rs` を関心軸別コントローラーへ分割）。
 
 | モジュール                       | 責務                                 |
 | -------------------------------- | ------------------------------------ |
@@ -613,8 +613,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | モジュール       | 責務                                       |
 | ---------------- | ------------------------------------------ |
 | `binding.rs`     | 既定のキー束縛テーブル `BINDINGS`（#878）。`binding/parse.rs` が設定の chord 文字列を解釈し、`binding/merge.rs` が `[keybindings]` を重ねて実効束縛表を作る（#41） |
-| `handler.rs`     | キーイベントハンドラ（エントリーポイント） |
-| `handlers/`      | フォーカス対象別ハンドラ（global / list_view / tree_view / address_bar / command_input / filter_input） |
+| `handler.rs`     | キーイベントハンドラー（エントリーポイント） |
+| `handlers/`      | フォーカス対象別ハンドラー（global / list_view / tree_view / address_bar / command_input / filter_input） |
 | `key_mapping.rs` | キーコード→定数名マッピング                |
 | `constants.rs`   | キーコード定数                             |
 | `navigation.rs`  | ナビゲーション系キー処理                   |
@@ -630,16 +630,16 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `control.rs`           | アプリ制御系コマンド処理     |
 | `network.rs`           | ネットワーク/クラウド接続系コマンド処理 |
 | `auth_orchestrator.rs` | OAuth 認証フローのオーケストレーション |
-| `tests.rs`             | コマンドハンドラのテスト     |
+| `tests.rs`             | コマンドハンドラーのテスト     |
 
 #### その他
 | モジュール            | 責務                         |
 | --------------------- | ---------------------------- |
-| `command_handler.rs`    | コマンドハンドラ本体         |
+| `command_handler.rs`    | コマンドハンドラー本体         |
 | `command_registry.rs`   | コマンドの単一レジストリ（#876）。メニューバーとコマンドバーが同じ定義を参照する |
 | `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
 | `key_event_filter.rs`   | キーイベントのフィルター処理 |
-| `keyboard_handler.rs`   | キーボードハンドラ統合       |
+| `keyboard_handler.rs`   | キーボードハンドラー統合       |
 | `theme.rs`              | テーマ管理（配色）。`theme/color_tokens.rs` に Fluent カラートークン、`theme/typography.rs` に Windows 11 タイプランプを分割。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `icon_helper.rs`        | ファイルアイコン取得         |

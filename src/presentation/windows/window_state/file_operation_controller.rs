@@ -296,7 +296,7 @@ impl FileOperationController {
         for url in urls {
             config.apply_view_properties_to(url, snapshot);
         }
-        // 保存失敗は呼び出し側（完了ハンドラ）へ返し、ユーザーへ明示する。
+        // 保存失敗は呼び出し側（完了ハンドラー）へ返し、ユーザーへ明示する。
         repo.save(&config)
             .map_err(|e| AppError::ConfigError(e.to_string()))
     }

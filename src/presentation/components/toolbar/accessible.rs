@@ -23,7 +23,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
 
-/// このバーの実装を共通プロバイダへ渡す口。
+/// このバーの実装を共通プロバイダーへ渡す口。
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,

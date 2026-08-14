@@ -28,7 +28,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetWindowLongPtrW};
 
-/// このバーの実装を共通プロバイダへ渡す口。
+/// このバーの実装を共通プロバイダーへ渡す口。
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
@@ -82,12 +82,12 @@ fn visible_band(hwnd: HWND) -> (RECT, RECT) {
 /// タブの矩形を窓で切り取る（#1257）。
 ///
 /// 支援技術へ渡す矩形は**描画・マウスのヒットテストと同じ境界**にする。切り取らずに渡すと、
-/// 共通プロバイダの `accHitTest` は項目を先頭から走査する（タブが付属物より前に並ぶ）ため、
+/// 共通プロバイダーの `accHitTest` は項目を先頭から走査する（タブが付属物より前に並ぶ）ため、
 /// シェブロンの裏へ一部だけ残ったタブがシェブロンより先にヒットし、`accLocation` も付属物の
 /// 下まで広がった境界を報告する。
 ///
 /// 窓に掛からないタブは幅 0 になり、`PtInRect` に勝てなくなる。`rect: None` にはしない —
-/// 共通プロバイダの `accLocation` は `None` をバー全体へフォールバックさせるので、かえって
+/// 共通プロバイダーの `accLocation` は `None` をバー全体へフォールバックさせるので、かえって
 /// 大きく嘘をつく。
 fn clip_to_band(rect: RECT, band: RECT) -> RECT {
     // 帯より窓が広い/反転した並びでも `clamp` が panic しないよう先に畳む。
@@ -232,7 +232,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                         ..Default::default()
                     }),
                     rect: Some(rect),
-                    // 端に着いたら既定アクションごと落とす。共通プロバイダは
+                    // 端に着いたら既定アクションごと落とす。共通プロバイダーは
                     // 「アクションを持たない項目＝無効なボタン」として `accDoDefaultAction` を
                     // `S_FALSE` で断る。`UNAVAILABLE` と言いながら押せるアクションを見せると、
                     // 支援技術からは「成功したのに何も起きない」状態になる。
@@ -438,7 +438,7 @@ mod tests {
 
     /// 支援技術へ渡す矩形は窓で切り取る（#1257, PR#1265 レビュー指摘）。
     ///
-    /// 共通プロバイダの `accHitTest` は項目を**先頭から**走査し、タブは付属物より前に並ぶ。
+    /// 共通プロバイダーの `accHitTest` は項目を**先頭から**走査し、タブは付属物より前に並ぶ。
     /// 切り取らずに渡すと、シェブロンの裏へ一部だけ残ったタブがシェブロンより先にヒットする。
     #[test]
     fn the_rect_handed_to_assistive_tech_stops_at_the_viewport() {
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(clip_to_band(rect(-20, 90), band), rect(45, 90));
         assert_eq!(clip_to_band(rect(120, 250), band), rect(120, 160));
 
-        // 窓に掛からないタブは幅 0 ＝ `PtInRect` に勝てない（`None` にするとプロバイダが
+        // 窓に掛からないタブは幅 0 ＝ `PtInRect` に勝てない（`None` にするとプロバイダーが
         // バー全体へフォールバックしてしまうので、潰した矩形を渡す）。
         let hidden = clip_to_band(rect(-120, -20), band);
         assert_eq!(hidden.right - hidden.left, 0);

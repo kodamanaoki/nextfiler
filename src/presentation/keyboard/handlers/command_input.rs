@@ -121,7 +121,7 @@ mod tests {
                 KEY_A,
                 true,
                 Outcome::PassThrough,
-                "Ctrl 併用も素通し（本ハンドラは ctrl を見ない）",
+                "Ctrl 併用も素通し（本ハンドラーは ctrl を見ない）",
             ),
         ];
 

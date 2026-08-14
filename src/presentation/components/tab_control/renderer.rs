@@ -35,7 +35,7 @@ pub(crate) struct DrawContext<'a> {
     pub(crate) spinner_phase: u32,
 }
 
-/// WM_PAINT ハンドラ。ダブルバッファリングで全タブを描画する。
+/// WM_PAINT ハンドラー。ダブルバッファリングで全タブを描画する。
 pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
     unsafe {
         let mut client_rect = RECT::default();

@@ -280,7 +280,7 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。SendMessageW は同期配送のため
-    // 受信ハンドラ内で from_lparam が 1 回だけ回収する。
+    // 受信ハンドラー内で from_lparam が 1 回だけ回収する。
     unsafe {
         SendMessageW(
             hwnd,

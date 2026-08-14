@@ -208,7 +208,7 @@ fn enumerate_recycle_bin() -> Result<Vec<IShellItem>, AppError> {
             e
         )))
     })?;
-    // SAFETY: `bin` は有効な IShellItem。BHID_EnumItems は列挙ハンドラの正しい BHID。
+    // SAFETY: `bin` は有効な IShellItem。BHID_EnumItems は列挙ハンドラーの正しい BHID。
     let enum_items: IEnumShellItems =
         unsafe { bin.BindToHandler(None, &BHID_EnumItems) }.map_err(|e| {
             AppError::Io(std::io::Error::other(format!(
@@ -261,7 +261,7 @@ fn invoke_undelete(item: &IShellItem, hwnd: HWND) -> Result<(), AppError> {
 
 /// `IContextMenu` に名前付き verb を実行する（#563 / #1600）。
 ///
-/// `QueryContextMenu` で**ハンドラのメニュー（verb マップ）を初期化してから** `InvokeCommand`
+/// `QueryContextMenu` で**ハンドラーのメニュー（verb マップ）を初期化してから** `InvokeCommand`
 /// する必要がある（#563）。`verb` は静的な null 終端 ASCII バイト列。
 fn invoke_verb(ctx_menu: &IContextMenu, hwnd: HWND, verb: &'static [u8]) -> Result<(), AppError> {
     // SAFETY: CreatePopupMenu は有効な HMENU を返す。失敗時は Err。
@@ -272,7 +272,7 @@ fn invoke_verb(ctx_menu: &IContextMenu, hwnd: HWND, verb: &'static [u8]) -> Resu
         )))
     })?;
 
-    // SAFETY: `ctx_menu`/`menu` は有効。QueryContextMenu はハンドラの verb マップを構築する。
+    // SAFETY: `ctx_menu`/`menu` は有効。QueryContextMenu はハンドラーの verb マップを構築する。
     //         成功 HRESULT に項目数が載るが本処理では使わない。`verb` は静的な null 終端
     //         バイト列なので、呼び出しの間ポインタは有効。
     let res = unsafe {

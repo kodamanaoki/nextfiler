@@ -17,7 +17,7 @@ dispatch_commands! {
     ///
     /// メニュー / コマンドバー / パレット / キーボード束縛（#878）が同じ id で合流する。
     /// かつては IDM→KeyEvent を合成してキーボード match へ戻していたが、対応する
-    /// コントローラを直接呼ぶ（合成撤廃・#878）。
+    /// コントローラーを直接呼ぶ（合成撤廃・#878）。
     FileOpsHandler(window, state, id_val);
 
     prelude {

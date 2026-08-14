@@ -244,7 +244,7 @@ fn display_key(vk: u16) -> String {
 ///   効かなくなるため、[`KeyEventFilter`](crate::presentation::key_event_filter) は
 ///   既定処理へ委ねる。
 ///
-/// # かつてあったカテゴリ「per-control ハンドラが素通しするキー」（#1575 で解消）
+/// # かつてあったカテゴリ「per-control ハンドラーが素通しするキー」（#1575 で解消）
 ///
 /// 単独の `PageUp` / `PageDown` はここで予約していた。素通し集合のキー（矢印 / `PageUp` /
 /// `PageDown` / `F10`）は

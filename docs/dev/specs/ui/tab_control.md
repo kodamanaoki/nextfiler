@@ -12,7 +12,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
   - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabDrag` / `TabState`
   - `tab_control/layout.rs` … タブ矩形の計算とタブ幅圧縮（#1255）。幅の決め方は純関数
   - `tab_control/renderer.rs` … `WM_PAINT` 処理と全描画
-  - `tab_control/event_handler.rs` … マウス系メッセージのハンドラ
+  - `tab_control/event_handler.rs` … マウス系メッセージのハンドラー
   - `tab_control/drag.rs` … ドラッグ並べ替え（#901）の幾何と index 追随（純関数）
   - `tab_control/scroll.rs` … 横スクロール（#1257）の幾何と送り量（純関数 + `set_scroll`）
   - `tab_control/new_tab_button.rs` … 新規タブ(+)ボタン（#679）の配置（純関数）
@@ -324,7 +324,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 - 帯の付属物（+ ボタン #679 / シェブロン #1257）の上は「タブではない」
 - **窓の外も「タブではない」** — 配置は窓の外まで続いているので、素の矩形走査だと横スクロールで切れているタブが付属物の隙間から掴めてしまい、見えていないタブが選ばれたり閉じたりします
 
-判定を各ハンドラに書くと、入口の数だけ取りこぼしが再発します。
+判定を各ハンドラーに書くと、入口の数だけ取りこぼしが再発します。
 
 ### 8.1 タブ選択（左クリック）
 
@@ -335,7 +335,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 `SetCapture` / `ReleaseCapture` でドラッグアウト時のリリース漏れを防ぎます。
 
-押下・ドラッグの状態は `ReleaseCapture` より**先に**回収します。解放は `WM_CAPTURECHANGED` を同期で呼び、そのハンドラは（奪われた場合と区別が付かないため）押下ごと中止として捨てるからです。
+押下・ドラッグの状態は `ReleaseCapture` より**先に**回収します。解放は `WM_CAPTURECHANGED` を同期で呼び、そのハンドラーは（奪われた場合と区別が付かないため）押下ごと中止として捨てるからです。
 
 ### 8.2 タブを閉じる（中クリック）
 
@@ -373,7 +373,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 ### 8.7 ホイール（#1257）
 
-`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラを書いても永久に届かないため、メッセージループ（`MainWindow::run`）が `tab_control::retarget_wheel` で宛先を振り替えます。
+`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`MainWindow::run`）が `tab_control::retarget_wheel` で宛先を振り替えます。
 
 - 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextfilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
 - バー側の `handle_mouse_wheel` は `scroll::wheel_delta` で送り量と端数（`wheel_accum`）を出します
@@ -448,7 +448,7 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 
 ## 13. 支援技術への公開（#1222）
 
-`WM_GETOBJECT`（`OBJID_CLIENT`）に応答し、`accessibility::bar` の共通プロバイダ経由で項目を公開します。バー自身のロールは `ROLE_SYSTEM_PAGETABLIST`。
+`WM_GETOBJECT`（`OBJID_CLIENT`）に応答し、`accessibility::bar` の共通プロバイダー経由で項目を公開します。バー自身のロールは `ROLE_SYSTEM_PAGETABLIST`。
 
 | child id | 項目 | ロール | 既定アクション |
 | --- | --- | --- | --- |

@@ -42,7 +42,7 @@ use crate::domain::virtual_path::VirtualPath;
 /// これが無いと、フォルダーを開くたびに黒いコンソールが一瞬ちらつく。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Git 作業ツリーの状態を返すプロバイダ。
+/// Git 作業ツリーの状態を返すプロバイダー。
 #[derive(Debug, Default)]
 pub struct GitStatusProvider;
 

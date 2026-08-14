@@ -12,7 +12,7 @@
 //! - EDIT の位置は [`renderer::name_cell_geometry`] / [`renderer::grid_label_rect`] が返す
 //!   **描画と同一の矩形**から求める。描画側と計算式が分かれると 1px ずれる。
 //! - 終了（確定/取消）は必ず [`ILVM_INLINE_FINISH`] の**ポスト**を経由する。`WM_KEYDOWN` や
-//!   `WM_KILLFOCUS` のハンドラ内で当の EDIT を `DestroyWindow` しないための緩衝。
+//!   `WM_KILLFOCUS` のハンドラー内で当の EDIT を `DestroyWindow` しないための緩衝。
 //! - EDIT には枠を付けない。非クライアント枠は OS 既定色でダークモードに追随しないため、
 //!   枠はビュー側が [`renderer::paint`] でテーマ色の 1px として描く。
 
@@ -413,7 +413,7 @@ fn window_text(hwnd: HWND) -> String {
 /// 重ねた EDIT のサブクラスプロシージャ。
 ///
 /// `Enter` 確定 / `Esc` 取消 / フォーカス喪失は確定（Explorer 準拠）。いずれも当の EDIT を
-/// 自身のメッセージハンドラ内で破棄しないよう、親へ [`ILVM_INLINE_FINISH`] をポストして委ねる。
+/// 自身のメッセージハンドラー内で破棄しないよう、親へ [`ILVM_INLINE_FINISH`] をポストして委ねる。
 /// `Enter` / `Esc` の `WM_CHAR` は単一行 EDIT が処理できず警告音（`MessageBeep`）を鳴らすため
 /// ここで捨てる。
 unsafe extern "system" fn edit_subclass_proc(
