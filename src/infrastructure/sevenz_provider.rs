@@ -202,17 +202,24 @@ impl ArchiveProvider for SevenZArchiveProvider {
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let path_str = normalize_path(&entry_path.to_string_lossy());
+        let path_str = path_str.trim_end_matches('/').to_string();
+
+        // **ルートは書庫を開かずに「在る」と答える**（gz / xz / zst / lz4 / cab / iso と同じ順序）。
+        //
+        // 開いてから答えると、鍵の要る書庫で `exists("") == false` になり、`ArchiveSchemeProvider`
+        // が理由を持たない `PathNotFound`（「パスが見つかりません」）へ潰してしまう。`exists` は
+        // `bool` なので「鍵が要る」を表せず、**そこで潰すと列挙まで辿り着けない**——つまり
+        // ヘッダー暗号化 7z を開こうとしたときにプロンプトを出す経路（#1397）が成立しない。
+        // ルートが在るかどうかは書庫ファイルそのものの話で、**読めるかどうかは列挙の仕事**。
+        if path_str.is_empty() {
+            return true;
+        }
+
         let reader = match ArchiveReader::open(archive_path, self.key(archive_path)) {
             Ok(r) => r,
             Err(_) => return false,
         };
-
-        let path_str = normalize_path(&entry_path.to_string_lossy());
-        let path_str = path_str.trim_end_matches('/').to_string();
-
-        if path_str.is_empty() {
-            return true;
-        }
 
         let dir_prefix = format!("{}/", path_str);
 
@@ -676,6 +683,37 @@ mod tests {
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
             "ArchivePasswordIncorrect 以外で戻った: {err:?}"
         );
+    }
+
+    /// **ルートは鍵が無くても「在る」と答える**（#1397。実機検証で見つけた欠陥の回帰）。
+    ///
+    /// `ArchiveSchemeProvider::resolve` は `exists(internal_path)` が偽なら理由を持たない
+    /// [`AppError::PathNotFound`]（「パスが見つかりません」）へ潰す。`exists` は `bool` なので
+    /// 「鍵が要る」を表せず、**ここで偽を返すと列挙まで辿り着けない**——つまり `archive://` を
+    /// 開こうとしてプロンプトを出す経路が成立しなくなる。実際、開いてから答えていたときは
+    /// ヘッダー暗号化 7z を開くと「パスが見つかりません」で終わっていた。
+    ///
+    /// 単体で `list_entries` を突く検査では**この穴は見えない**（あちらは正しく
+    /// `ArchivePasswordRequired` を返していた）。境界はルートの `exists` にある。
+    #[test]
+    fn the_root_of_a_header_encrypted_7z_still_exists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.7z");
+        make_encrypted_7z(&archive_path, "hunter2", true);
+
+        let provider = SevenZArchiveProvider::default();
+        // 前提: 鍵が無いので一覧は「鍵が要る」で失敗する（＝材料が狙った形になっている）。
+        assert!(matches!(
+            provider.list_entries(&archive_path),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+
+        assert!(
+            provider.exists(&archive_path, Path::new("")),
+            "ルートが「無い」と答えると、鍵を尋ねる前に PathNotFound へ潰れる"
+        );
+        // 中のエントリは鍵が無ければ判定できないので、従来どおり偽のまま。
+        assert!(!provider.exists(&archive_path, Path::new("secret.txt")));
     }
 
     /// **ヘッダーが平文なら、鍵が無くても一覧は出る。**

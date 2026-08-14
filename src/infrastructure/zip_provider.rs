@@ -283,6 +283,13 @@ impl ArchiveProvider for ZipArchiveProvider {
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
+        // ルートは書庫を開かずに「在る」と答える（`SevenZArchiveProvider::exists` の doc を参照。
+        // 読めるかどうかは列挙の仕事で、ここで潰すと理由が失われる）。
+        if path_str.is_empty() {
+            return true;
+        }
+
         let file = match File::open(archive_path) {
             Ok(f) => f,
             Err(_) => return false,
@@ -291,11 +298,6 @@ impl ArchiveProvider for ZipArchiveProvider {
             Ok(a) => a,
             Err(_) => return false,
         };
-
-        let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
-        if path_str.is_empty() {
-            return true;
-        }
 
         let dir_path = if path_str.ends_with('/') {
             path_str.clone()
