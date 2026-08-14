@@ -16,7 +16,10 @@
 //! **アプリの設定言語**（`fl!` ＝ `i18n::LOADER`）から取る。リクエストの `Accept-Language` は
 //! 見ない——このページは利用者がアプリで「ログイン」を押した続きに出るものなので、アプリの
 //! 画面と同じ言語で揃うほうが自然で、ブラウザーの言語が別でも混乱しない。`<html lang>` も
-//! 同じ源（`i18n::current_language_code`）から出すので、読み上げと表示がずれない。
+//! 同じ源から出すので、読み上げと表示がずれない。
+//!
+//! **ロケールの読み取りは 1 回のスナップショット**（`i18n::with_loader`）。詳細は
+//! [`success_page`] に書いた。
 //!
 //! # カタログの値はプレーンテキスト
 //!
@@ -37,28 +40,44 @@ pub fn success_response() -> String {
     )
 }
 
-/// 完了ページの HTML。
-fn success_page() -> String {
-    page(
-        &crate::fl!("auth-callback-success-title"),
-        &crate::fl!("auth-callback-success-message"),
-        &crate::fl!("auth-callback-success-hint"),
-    )
-}
-
-/// `<html lang>` に載せる言語コード。
+/// `<html lang>` に載せる既定の言語コード。
 ///
-/// i18n 未初期化のときは `"en"` を出す。`i18n.toml` の `fallback_language` と同じ値だが、
-/// あちらはビルド時に `fl!` へ埋め込まれるだけで実行時には読めないので、**別々の定数として
-/// たまたま一致している**。ここを空にすると `lang=""` という不正な属性になるため、
-/// 何かしらの値を必ず出す。
-fn lang_code() -> String {
-    i18n::current_language_code().unwrap_or_else(|| "en".to_string())
+/// i18n 未初期化のときに出す。`i18n.toml` の `fallback_language` と同じ値だが、あちらは
+/// ビルド時に `fl!` へ埋め込まれるだけで実行時には読めないので、**別々の定数としてたまたま
+/// 一致している**。ここを空にすると `lang=""` という不正な属性になるため、必ず何か出す。
+const FALLBACK_LANG: &str = "en";
+
+/// 完了ページの HTML。
+///
+/// **ローダーの読み取りは 1 回だけ**（[`i18n::with_loader`]）。`fl!` を 3 回と
+/// `current_language_code()` を別々に呼ぶと lock を 4 回取り直すことになり、その合間に
+/// 利用者が設定ダイアログで言語を切り替えると**1 枚の中で文言と `lang` が食い違う**——
+/// このページは OAuth のコールバックを最大 120 秒待つワーカースレッドで組み立てられるので、
+/// 切り替えが挟まる余地が実際にある（PR #1669 のレビュー指摘）。消したい現象そのものなので、
+/// 4 つとも同じスナップショットから出す。
+fn success_page() -> String {
+    i18n::with_loader(|loader| match loader {
+        Some(loader) => page(
+            &i18n::language_code(loader).unwrap_or_else(|| FALLBACK_LANG.to_string()),
+            &i18n_embed_fl::fl!(loader, "auth-callback-success-title"),
+            &i18n_embed_fl::fl!(loader, "auth-callback-success-message"),
+            &i18n_embed_fl::fl!(loader, "auth-callback-success-hint"),
+        ),
+        // 未初期化（単体テスト・lock 破損）。`fl!` と同じくキーをそのまま出す。
+        None => page(
+            FALLBACK_LANG,
+            "auth-callback-success-title",
+            "auth-callback-success-message",
+            "auth-callback-success-hint",
+        ),
+    })
 }
 
 /// 文言を受け取ってページ 1 枚に組み立てる。**日本語のリテラルをここへ置かないこと**
 /// （`tests/browser_page_i18n_test.rs` が落とす）。
-fn page(title: &str, message: &str, hint: &str) -> String {
+///
+/// 引数は 4 つとも**同じスナップショットから来ること**が前提（[`success_page`]）。
+fn page(lang: &str, title: &str, message: &str, hint: &str) -> String {
     format!(
         "<!DOCTYPE html>\
         <html lang=\"{lang}\">\
@@ -72,7 +91,7 @@ fn page(title: &str, message: &str, hint: &str) -> String {
             </div>\
         </body>\
         </html>",
-        lang = escape_html(&lang_code()),
+        lang = escape_html(lang),
         title = escape_html(title),
         message = escape_html(message),
         hint = escape_html(hint),
@@ -117,7 +136,7 @@ mod tests {
     /// 翻訳は後から誰でも足せるので、「値に `<` を書かない」という規約では守れない。
     #[test]
     fn catalog_values_cannot_inject_markup() {
-        let html = page("<script>alert(1)</script>", "a & b", "\"quoted\"");
+        let html = page("en", "<script>alert(1)</script>", "a & b", "\"quoted\"");
         assert!(
             !html.contains("<script>alert(1)</script>"),
             "カタログの値がタグとして解釈される形で入っている: {html}"
@@ -130,7 +149,7 @@ mod tests {
     /// 見出しとタイトルが同じ文言から出ること（1 枚の中でロケールが割れない）。
     #[test]
     fn the_title_and_the_heading_come_from_the_same_text() {
-        let html = page("Signed in", "back to the app", "safe to close");
+        let html = page("en", "Signed in", "back to the app", "safe to close");
         assert!(html.contains("<title>Signed in</title>"));
         assert!(html.contains(">Signed in</h2>"));
     }

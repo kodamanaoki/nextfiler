@@ -73,8 +73,56 @@ fn the_page_is_rendered_in_the_current_locale() {
             "{locale}: ページに製品名 {APP_NAME} が出ていない:\n{page}"
         );
     }
+
+    the_snapshot_holds_still_while_the_page_is_built();
 }
 
+/// ページを組み立てている間、**ロケールのスナップショットが差し替わらない**こと
+/// （PR #1669 のレビュー指摘）。
+///
+/// 文言 3 件と `<html lang>` を別々に引くと、その合間に `change_language` が入った瞬間だけ
+/// en と ja が混ざったページが出る。このページは OAuth のコールバックを最大 120 秒待つ
+/// ワーカースレッドで組み立てられ、利用者は待っている間に設定ダイアログで言語を変えられるので、
+/// 机上の話ではない。`success_page` は `i18n::with_loader` で read guard を 1 回だけ取り、
+/// 4 つともその中から出す。
+///
+/// # なぜ競合そのものを突かないのか
+///
+/// 最初は「別スレッドで言語を切り替えながら数百枚描き、混ざったものが無いこと」を書いた。
+/// **それは変異検証で緑のままだった**——`change_language` はカタログを毎回構文解析するので
+/// 1 回あたりミリ秒単位、対して 4 回の読み取りはマイクロ秒単位で、切り替えがちょうどその
+/// 隙間に落ちる確率が低すぎる。切り替え 40 回ぶん回しても、指摘の形（4 回に分けて読む実装）で
+/// 3 回とも緑だった。**落ちない検査は置かない**ので、機構のほう——「guard を持っている間は
+/// 差し替えが完了しない」——を決定論的に固定する。
+///
+/// なお **`with_loader` の中で guard を先に手放す実装は書けない**——`f` が受け取るのは guard の
+/// 中を指す参照なので、借用検査が通さない。したがって「スナップショットが動かない」ことの保証は
+/// 型のほうにあり、この検査が押さえているのは**その入口を実際に通っている**ことと、
+/// `RwLock` が読み手を持っている間は差し替えが完了しないという前提のほう。
+/// 残る退行の形は「`with_loader` を使うのをやめて `fl!` を直接 3 回呼ぶ」で、そこは
+/// `success_page` の doc で釘を刺してある（機械では押さえられていない）。
+fn the_snapshot_holds_still_while_the_page_is_built() {
+    let (switcher, finished_inside_the_snapshot) = i18n::with_loader(|loader| {
+        assert!(loader.is_some(), "ここではローダーが初期化されているはず");
+        let switcher = std::thread::spawn(|| i18n::change_language(Some("ja".to_string())));
+        // `change_language` はカタログを組み立ててから write lock を待つ。組み立てが終わる
+        // だけの時間を与えたうえで、まだ完了していないことを見る。
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let finished = switcher.is_finished();
+        (switcher, finished)
+    });
+
+    switcher
+        .join()
+        .expect("切り替えスレッドが panic した")
+        .expect("guard を手放した後は切り替えられるはず");
+
+    assert!(
+        !finished_inside_the_snapshot,
+        "スナップショットを持っている間に change_language が通ってしまった。\n\
+         ページの途中でロケールが差し替わりうる（1 枚の中で en と ja が混ざる）"
+    );
+}
 /// `<h2 …>` の中身。
 ///
 /// 開きタグの `>` から数えるので、見出しのスタイルを変えてもここは赤くならない
