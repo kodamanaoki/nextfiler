@@ -546,6 +546,7 @@ error-archive-entry-too-large = アーカイブ内の項目が読み取りの上
 error-archive-format-unsupported = 展開に対応していない形式です: {$name}。書庫を開いて中身をコピーすれば取り出せます。
 error-archive-password-required = この書庫はパスワードで保護されています: {$name}
 error-archive-password-incorrect = パスワードが違います: {$name}
+error-archive-integrity-failed = 書庫の中身を復元できませんでした。壊れている可能性があります: {$name}
 error-split-too-many-parts = 分割サイズ {$size} ではファイルが多くなりすぎます。もっと大きなサイズ（例: 10MB）を指定してください
 error-split-parts-missing = 連番の一部が見つかりません: {$name}
 error-split-parts-ambiguous = 同じ名前のパートが複数あり、どれを読むべきか決められません: {$name}

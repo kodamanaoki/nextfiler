@@ -564,6 +564,14 @@ fn verify_7z_password(
 ) -> Result<(), AppError> {
     use sevenz_rust2::{ArchiveReader, Password};
 
+    // **鍵がまだ何にも照合されていないか**を先に決める（PR#1649 レビュー P2）。
+    //
+    // ヘッダー暗号化（`-mhe=on`）の書庫は、鍵付きで開けた時点で**ヘッダー自体が鍵を認証**して
+    // いる。そこから先の失敗は鍵ではなく中身の破損なので、「パスワードが違います」で尋ね直すと
+    // 正しい鍵を入れ続ける限り終わらない。逆にヘッダーが平文なら、この時点で鍵を確かめたものは
+    // 何も無く、失敗は誤鍵と読むのが正しい。空の鍵で開けるかどうかがそのまま境目になる。
+    let header_authenticated = ArchiveReader::open(src, Password::empty()).is_err();
+
     let mut reader = ArchiveReader::open(src, Password::new(password))
         .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
 
@@ -595,10 +603,35 @@ fn verify_7z_password(
     if cancelled {
         return Err(AppError::OperationCancelled);
     }
-    if failed || walked.is_err() {
-        return Err(AppError::ArchivePasswordIncorrect(archive_name(src)));
+    if failed {
+        return Err(integrity_failure(src, header_authenticated));
     }
+    // クレート側が返す失敗は種別を持っている。`MaybeBadPassword` だけが誤鍵で、それ以外を
+    // 鍵のせいにしない（`password_error` が振り分ける）。
+    walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
     Ok(())
+}
+
+/// 復号したのに中身が照合を通らなかったときのエラー（#1397 / PR#1649 レビュー P2）。
+///
+/// **鍵が既に認証されているかどうかで意味が変わる。**
+///
+/// - まだ何も鍵を確かめていない（7z のヘッダーが平文）→ 誤鍵とみて
+///   [`AppError::ArchivePasswordIncorrect`]。尋ね直せば通る。
+/// - 既に鍵は通っている（ZIP のパスワード検証値、7z のヘッダー暗号化）→ **鍵のせいにしない**。
+///   正しい鍵で中身が壊れている／実 I/O エラーの場合がここへ来るので、「パスワードが違います」
+///   を出すと**同じ正しい鍵を入れ続ける限り終わらない**。
+///
+/// 既に鍵が通っている側にも、検証値をたまたま通り抜けた誤鍵（AES で 1/65536、ZipCrypto で
+/// 1/256）が混じりうる。それでも破損として終わらせるのは、**尋ね直しても直らない側の失敗を
+/// 終わらせるほうが実害が小さい**ため（どちらの場合も部分出力は残らないし、通らなかった鍵は
+/// 覚えない。操作をやり直せば入力し直せる）。
+fn integrity_failure(src: &Path, key_already_authenticated: bool) -> AppError {
+    if key_already_authenticated {
+        AppError::ArchiveIntegrityFailed(archive_name(src))
+    } else {
+        AppError::ArchivePasswordIncorrect(archive_name(src))
+    }
 }
 
 /// [`drain_for_verification`] が途中で止まった理由。
@@ -703,9 +736,9 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         match drain_for_verification(&mut entry, req.cancellation_token) {
             Ok(()) => {}
             Err(VerifyStop::Cancelled) => return Err(AppError::OperationCancelled),
-            Err(VerifyStop::Failed) => {
-                return Err(AppError::ArchivePasswordIncorrect(archive_name(req.src)));
-            }
+            // **ここで鍵のせいにしない。** 検証値を通った後の失敗は、正しい鍵で中身が壊れて
+            // いる場合と実 I/O エラーが同じ形で来る（[`integrity_failure`] の doc を参照）。
+            Err(VerifyStop::Failed) => return Err(integrity_failure(req.src, true)),
         }
     }
 
@@ -2525,6 +2558,10 @@ mod tests {
     /// 衝突する鍵を狙って作るのは確率的で試験にならないので、**同じ状態を本文の破損で作る**:
     /// 鍵は正しいまま暗号文を 1 バイト壊すと、構築は通り、末尾の認証コードで落ちる。
     /// つまり「構築が通った後に落ちる」経路そのものを固定している。
+    ///
+    /// **同時に「尋ね直さない」ことも見る**（PR#1649 レビュー P2）。ここは正しい鍵で中身が
+    /// 壊れている状態なので、「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける限り
+    /// 終わらない**。鍵は 1 度しか尋ねられず、破損として終わるのが正しい。
     #[test]
     fn an_entry_that_fails_after_the_verifier_byte_writes_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -2580,8 +2617,13 @@ mod tests {
         );
 
         assert!(
-            result.is_err(),
-            "末尾の照合に失敗したのに成功で戻っている: {result:?}"
+            matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
+            "正しい鍵で中身が壊れているのに、鍵のせいにしている: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false],
+            "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
         );
         assert!(
             source.accepted().is_empty(),
@@ -2592,6 +2634,74 @@ mod tests {
             "先行する平文エントリが書き出されている: {:?}",
             extracted_relative_paths(&dest)
         );
+    }
+
+    /// **7z も同じ規則で分ける**（PR#1649 レビュー P2）。ヘッダー暗号化の書庫は開けた時点で
+    /// 鍵が認証済みなので、そこから先の失敗は破損であって鍵のせいではない。
+    ///
+    /// 対照は `a_wrong_password_is_asked_again_as_a_retry`（ヘッダーが平文なら、まだ何も鍵を
+    /// 確かめていないので誤鍵として尋ね直す）。同じ「復号後の失敗」でも意味が違うことを
+    /// 2 本で押さえる。
+    #[test]
+    fn a_damaged_header_encrypted_7z_is_not_blamed_on_the_password() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("secret.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            writer.set_encrypt_header(true);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        // **7z はヘッダーを末尾に置く。** 壊すのは署名ヘッダー（32 バイト）の直後から始まる
+        // パック領域で、末尾を壊すと開けなくなり、見たい経路（開けたのに中身が照合を
+        // 通らない）を試せない。
+        let mut bytes = fs::read(&archive_path).unwrap();
+        bytes[1024] ^= 0xFF;
+        fs::write(&archive_path, &bytes).unwrap();
+        // 前提: 壊した後も**鍵付きでは開ける**（＝ヘッダーは無事＝鍵は認証済み）。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::new("hunter2")).is_ok(),
+            "ヘッダーを壊してしまっている（中身側の経路を試せていない）"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = RecordingPasswordSource::new(&[Some("hunter2"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            !matches!(result, Err(AppError::ArchivePasswordIncorrect(_))),
+            "正しい鍵なのに「パスワードが違います」で戻っている: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false],
+            "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
+        );
+        assert!(source.accepted().is_empty());
     }
 
     /// 1 回目の `read` の後にキャンセルを立てる、決定的な `Read`。

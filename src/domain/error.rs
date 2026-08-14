@@ -113,6 +113,15 @@ pub enum AppError {
     #[error("Incorrect password for archive: {0}")]
     ArchivePasswordIncorrect(String),
 
+    /// 復号はできたのに、中身が整合性検査を通らなかった（#1397）。`0` は書庫のファイル名。
+    ///
+    /// [`AppError::ArchivePasswordIncorrect`] と**分けるのが要点**。鍵が既に認証されている
+    /// （ZIP のパスワード検証値、7z のヘッダー暗号化）状態で内容の照合に失敗するのは、
+    /// 正しい鍵で書庫が壊れているか、実 I/O エラーのどちらか。これを「パスワードが違います」に
+    /// 倒すと、**同じ正しい鍵を入れ続ける限り再入力を促され続ける**。
+    #[error("Archive contents failed the integrity check: {0}")]
+    ArchiveIntegrityFailed(String),
+
     /// 指定した分割サイズでは 1 回の分割で作るパートが多すぎる（#868）。
     /// `0` は指定されたサイズの表示（`10` / `10 MB` など、ユーザーが打った綴りそのもの）。
     ///
@@ -324,6 +333,7 @@ impl AppError {
             AppError::UnsupportedArchiveFormat(_) => "error-archive-format-unsupported",
             AppError::ArchivePasswordRequired(_) => "error-archive-password-required",
             AppError::ArchivePasswordIncorrect(_) => "error-archive-password-incorrect",
+            AppError::ArchiveIntegrityFailed(_) => "error-archive-integrity-failed",
             AppError::SplitTooManyParts(_) => "error-split-too-many-parts",
             AppError::SplitPartsMissing(_) => "error-split-parts-missing",
             AppError::SplitPartsAmbiguous(_) => "error-split-parts-ambiguous",
@@ -380,6 +390,7 @@ impl AppError {
             AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone())],
             AppError::ArchivePasswordRequired(name) => vec![("name", name.clone())],
             AppError::ArchivePasswordIncorrect(name) => vec![("name", name.clone())],
+            AppError::ArchiveIntegrityFailed(name) => vec![("name", name.clone())],
             AppError::SplitTooManyParts(size) => vec![("size", size.clone())],
             AppError::SplitPartsMissing(name) => vec![("name", name.clone())],
             AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone())],
