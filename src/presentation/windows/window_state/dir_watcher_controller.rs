@@ -223,7 +223,7 @@ impl DirWatcherController {
     /// 閾値を素通りする。列挙完了時に `handle_list_dir_complete` が本関数の呼び出し元
     /// （`reattach_watcher`）を通るので、確定した件数での判定はそこで必ず行われる。
     ///
-    /// 件数はステータスバーの表示と同じ「モデルが唯一の保持先」(#625) から引く。フィルタで
+    /// 件数はステータスバーの表示と同じ「モデルが唯一の保持先」(#625) から引く。フィルターで
     /// 隠れている行も監視イベントは飛んでくるので、可視件数ではなく**全件**を使う。
     fn watched_item_count(state: &WindowState, pane_index: usize) -> Option<usize> {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
