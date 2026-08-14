@@ -714,10 +714,16 @@ fn user_docs_do_not_link_outside_their_folder() {
 /// カタログ側の空回りガードの都合で、こちらは行ごとに同じガードを掛ける。
 #[test]
 fn markdown_uses_consistent_terminology() {
-    let terms: Vec<(&str, &str)> = JA_TERMS
+    // 表の名前も持ち回る。どちらの表に足せばよいかは、失敗メッセージだけを見て分かる
+    // 必要がある——「JA_TERMS へ足す」と読んで従うと、カタログ検査が空回りガードで赤になる。
+    let terms: Vec<(&str, &str, &str)> = JA_TERMS
         .iter()
-        .chain(JA_DOC_TERMS.iter())
-        .copied()
+        .map(|&(canonical, prefix)| (canonical, prefix, "JA_TERMS"))
+        .chain(
+            JA_DOC_TERMS
+                .iter()
+                .map(|&(canonical, prefix)| (canonical, prefix, "JA_DOC_TERMS")),
+        )
         .collect();
     let files = markdown_files();
     let mut total_lines = 0usize;
@@ -734,7 +740,7 @@ fn markdown_uses_consistent_terminology() {
         for (no, line) in text.lines().enumerate() {
             total_lines += 1;
             scanned_lines += 1;
-            for (i, (canonical, prefix)) in terms.iter().enumerate() {
+            for (i, (canonical, prefix, _)) in terms.iter().enumerate() {
                 let (found, wrong) = term_usage(line, canonical, prefix);
                 occurrences[i] += found;
                 if wrong > 0 {
@@ -759,15 +765,16 @@ fn markdown_uses_consistent_terminology() {
         "このテストは除外を持たない設計。除外を足すなら、その分類ごと明示すること"
     );
     // 用語が文書から消えると違反 0 件で緑になる。空回りはここで落とす。
-    for (i, (_, prefix)) in terms.iter().enumerate() {
+    for (i, (_, prefix, table)) in terms.iter().enumerate() {
         assert!(
             occurrences[i] > 0,
-            "`{prefix}` が Markdown に 1 件も無い。用語を変えたなら JA_TERMS も追随させる"
+            "`{prefix}` が Markdown に 1 件も無い。用語を変えたなら {table} も追随させる"
         );
     }
     assert!(
         hits.is_empty(),
-        "文書の表示用語がゆれている。ja カタログ（assets/i18n/ja/nextfiler.ftl）と同じ表記へ\n\
-         揃えること。表は src/infrastructure/i18n.rs の JA_TERMS にある。\n\n{hits}"
+        "文書の用語がゆれている。表は src/infrastructure/i18n.rs の JA_TERMS（画面にも出る語。\n\
+         ja カタログ assets/i18n/ja/nextfiler.ftl と同じ表記へ揃える）と JA_DOC_TERMS\n\
+         （文書とコードの中だけの語）にある。\n\n{hits}"
     );
 }
