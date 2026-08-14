@@ -2422,6 +2422,7 @@ mod tests {
             Box::new(MockFactory),
             vec![], // providers
             Arc::new(crate::application::archive_encoding::ArchiveEncoding::default()),
+            Arc::new(crate::application::archive_password::ArchivePassword::new()),
             Arc::new(CapturingFileOperationNotifier::new()),
             Arc::new(crate::application::job_manager::NoopListDirectoryNotifier),
             Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),

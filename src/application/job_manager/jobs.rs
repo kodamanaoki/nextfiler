@@ -920,6 +920,9 @@ pub struct ExtractJob {
     pub src: PathBuf,
     pub src_fs: Arc<dyn FileSystem>,
     pub dest: PathBuf,
+    /// 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと**同じ `Arc`** で、
+    /// ここで 1 度入れた鍵はそのまま一覧・プレビューにも効く。
+    pub password_store: Arc<crate::application::archive_password::ArchivePassword>,
 }
 
 impl FileJob for ExtractJob {
@@ -928,6 +931,12 @@ impl FileJob for ExtractJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 展開は**利用者が明示的に始めた経路**なので、ここだけがプロンプトを持つ
+        // （provider 側は預かっている鍵を黙って使うだけ）。
+        let password_source = crate::application::archive_password::JobArchivePassword::new(
+            &self.password_store,
+            ctx.ui,
+        );
         self.src_fs
             .as_compressible()
             .map(|c| {
@@ -935,6 +944,7 @@ impl FileJob for ExtractJob {
                     &self.src,
                     &self.dest,
                     None,
+                    Some(&password_source),
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),
                 )

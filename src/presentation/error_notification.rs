@@ -187,6 +187,16 @@ mod tests {
             Ok(None)
         }
 
+        fn show_archive_password_dialog(
+            &self,
+            _parent: HWND,
+            _archive_name: &str,
+            _retry: bool,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> Option<String> {
+            None
+        }
+
         fn show_split_dialog(
             &self,
             _parent: HWND,

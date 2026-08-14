@@ -1,4 +1,5 @@
 use crate::application::archive_encoding::ArchiveEncoding;
+use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
 use crate::infrastructure::code_page;
@@ -16,11 +17,29 @@ pub struct ZipArchiveProvider {
     /// 「どの書庫を開いているか」で決まる。展開側（`LocalFileSystem`）へ配るのと同じ
     /// `Arc` を受け取ることで、一覧に出る名前と展開されるファイル名が必ず揃う（#1283）。
     encoding: Arc<ArchiveEncoding>,
+    /// 暗号化書庫の鍵の預かり所（#1397）。展開ジョブへ配るのと**同じ `Arc`**。
+    ///
+    /// **ここは尋ねない。** 預かっている鍵があれば使い、無ければ
+    /// [`AppError::ArchivePasswordRequired`] で返す。`read_entry` はプレビュー・内容検索・
+    /// ネストした書庫への進入からワーカースレッド経由で引かれるので、ここでプロンプトを
+    /// 出すと**利用者が始めていない走査**からモーダルが飛び出す
+    /// （[`ArchivePassword`] の説明を参照）。
+    password: Arc<ArchivePassword>,
 }
 
 impl ZipArchiveProvider {
     pub fn new(encoding: Arc<ArchiveEncoding>) -> Self {
-        Self { encoding }
+        Self {
+            encoding,
+            password: Arc::new(ArchivePassword::new()),
+        }
+    }
+
+    /// アプリで唯一の [`ArchivePassword`] を配る（#1397）。展開ジョブが同じものを持つので、
+    /// 展開のために 1 度入れた鍵でそのまま一覧・プレビューも読める。
+    pub fn with_password(mut self, password: Arc<ArchivePassword>) -> Self {
+        self.password = password;
+        self
     }
 
     /// 固定のコードページで構築する（テスト用の近道）。
@@ -57,7 +76,7 @@ impl ZipArchiveProvider {
         // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
         let mut found_index: Option<usize> = None;
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
+            if let Ok(file) = archive.by_index_raw(i) {
                 let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if name == path_str {
                     found_index = Some(i);
@@ -68,9 +87,13 @@ impl ZipArchiveProvider {
 
         let index = found_index
             .ok_or_else(|| AppError::ArchiveError(format!("entry not found: {}", path_str)))?;
-        let file = archive
-            .by_index(index)
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        // 預かっている鍵があれば使う。無ければ `by_index` が「鍵が要る」で落ちるので、
+        // それを型に載せ替えて返す（[`Self::password`] の doc を参照。ここでは尋ねない）。
+        let file = match self.password.password_for(archive_path) {
+            Some(password) => archive.by_index_decrypt(index, password.as_bytes()),
+            None => archive.by_index(index),
+        }
+        .map_err(|e| zip_utils::password_error(e, archive_path))?;
 
         read_prefix(file, limit)
     }
@@ -103,8 +126,13 @@ impl ArchiveProvider for ZipArchiveProvider {
         let code_page = self.code_page_for(archive_path);
 
         for i in 0..archive.len() {
+            // **`by_index_raw`（復号を一切試みない入口）で読む**（#1397）。`by_index` は
+            // 暗号化フラグが立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、
+            // これを使うと名前もサイズも平文で中央ディレクトリに入っているのに、
+            // パスワード付き ZIP の一覧が丸ごと出せなくなる。ここで要るのはメタデータだけで、
+            // それは暗号化されていない。
             let file = archive
-                .by_index(i)
+                .by_index_raw(i)
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
             // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
@@ -162,7 +190,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut raw_entries = Vec::new();
         let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
+            // メタデータだけなので復号を試みない（#1397。`list_entries` の説明を参照）。
+            if let Ok(file) = archive.by_index_raw(i) {
                 let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
@@ -254,6 +283,13 @@ impl ArchiveProvider for ZipArchiveProvider {
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
+        // ルートは書庫を開かずに「在る」と答える（`SevenZArchiveProvider::exists` の doc を参照。
+        // 読めるかどうかは列挙の仕事で、ここで潰すと理由が失われる）。
+        if path_str.is_empty() {
+            return true;
+        }
+
         let file = match File::open(archive_path) {
             Ok(f) => f,
             Err(_) => return false,
@@ -262,11 +298,6 @@ impl ArchiveProvider for ZipArchiveProvider {
             Ok(a) => a,
             Err(_) => return false,
         };
-
-        let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
-        if path_str.is_empty() {
-            return true;
-        }
 
         let dir_path = if path_str.ends_with('/') {
             path_str.clone()
@@ -280,7 +311,10 @@ impl ArchiveProvider for ZipArchiveProvider {
         // のいずれかに該当するか確認する。
         let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
+            // 名前しか見ないので復号を試みない（#1397。`list_entries` の説明を参照）。
+            // `by_index` のままだと、パスワード付き ZIP では全エントリが `Err` になり
+            // 「存在しない」と答えてしまう。
+            if let Ok(file) = archive.by_index_raw(i) {
                 let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
                 if name == path_str || name == dir_path || name.starts_with(&dir_path) {
                     return true;
@@ -919,6 +953,136 @@ mod tests {
         assert!(
             file_entry.last_modified.is_some(),
             "file entry should have last_modified"
+        );
+    }
+
+    // ── 暗号化書庫（#1397）────────────────────────────────────────────────
+
+    /// `dir/secret.txt` 1 件を AES-256 で暗号化した ZIP を作る。
+    fn make_encrypted_zip(path: &Path, password: &str) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password);
+        writer.start_file("dir/secret.txt", options).unwrap();
+        writer.write_all(b"Top Secret").unwrap();
+        writer.finish().unwrap();
+
+        // 前提の確認: 実際に暗号化フラグが立っていること（立っていなければ何も試していない）。
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        assert!(
+            archive.by_index_raw(0).unwrap().encrypted(),
+            "暗号化されていない ZIP を材料にしている"
+        );
+    }
+
+    /// **パスワード付き ZIP でも一覧は出る**（#1397 の回帰）。
+    ///
+    /// ZIP はエントリ名もサイズも中央ディレクトリに平文で持つので、鍵が無くても一覧できる。
+    /// `by_index`（暗号化フラグを見て中身に触れる前にエラーを返す）で読むと、名前が読めるのに
+    /// **書庫まるごと開けなく**なる。`exists` まで見るのは、そちらが偽を返すと
+    /// `archive://` のパス解決が「中に何も無い」に倒れるため。
+    #[test]
+    fn an_encrypted_zip_still_lists_its_entries() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.zip");
+        make_encrypted_zip(&archive_path, "hunter2");
+
+        let provider = ZipArchiveProvider::default();
+
+        let entries = provider
+            .list_entries(&archive_path)
+            .expect("鍵が無くても一覧は出るべき");
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            vec!["dir/secret.txt"]
+        );
+        assert_eq!(entries[0].size, "Top Secret".len() as u64);
+
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("鍵が無くてもディレクトリ一覧は出るべき");
+        assert_eq!(
+            root.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["dir"]
+        );
+
+        assert!(provider.exists(&archive_path, Path::new("dir/secret.txt")));
+        assert!(provider.exists(&archive_path, Path::new("dir")));
+        assert!(!provider.exists(&archive_path, Path::new("missing.txt")));
+    }
+
+    /// **中身は鍵が無ければ読めず、その旨が型で返る。**
+    ///
+    /// `ArchiveError` に混ぜると、呼び出し側が「鍵が足りない」と「書庫が壊れている」を
+    /// 区別できず、案内も再試行も出せない。
+    #[test]
+    fn reading_an_encrypted_entry_without_a_key_reports_that_a_password_is_required() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.zip");
+        make_encrypted_zip(&archive_path, "hunter2");
+
+        let provider = ZipArchiveProvider::default();
+        let err = provider
+            .read_entry(&archive_path, Path::new("dir/secret.txt"))
+            .expect_err("鍵なしで読めてしまった");
+        assert!(
+            matches!(err, AppError::ArchivePasswordRequired(_)),
+            "ArchivePasswordRequired 以外で戻った: {err:?}"
+        );
+    }
+
+    /// **預かっている鍵があれば、閲覧側もそれで読む。**
+    ///
+    /// 展開で 1 度入れた鍵がそのままプレビューにも効く、という #1397 の中心。預かり所を
+    /// provider へ配り忘れると、展開はできるのに中身が見えないままになる。
+    #[test]
+    fn a_stored_password_lets_the_provider_read_the_entry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.zip");
+        make_encrypted_zip(&archive_path, "hunter2");
+
+        let store = Arc::new(ArchivePassword::new());
+        store.set(&archive_path, Some("hunter2".to_string()));
+        let provider = ZipArchiveProvider::default().with_password(store.clone());
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("dir/secret.txt"))
+                .expect("預かっている鍵で読めるべき"),
+            b"Top Secret"
+        );
+
+        // 別の書庫の鍵は使わない（預かりは書庫 1 つ単位）。
+        let other = temp_dir.path().join("other.zip");
+        make_encrypted_zip(&other, "hunter2");
+        assert!(matches!(
+            provider.read_entry(&other, Path::new("dir/secret.txt")),
+            Err(AppError::ArchivePasswordRequired(_))
+        ));
+    }
+
+    /// **間違った鍵は「違う」として返る。** 「鍵が要る」と同じにすると、呼び出し側が
+    /// 文言を出し分けられず、預かっている鍵を捨てる判断もできない。
+    #[test]
+    fn a_wrong_stored_password_reports_that_it_is_incorrect() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("secret.zip");
+        make_encrypted_zip(&archive_path, "hunter2");
+
+        let store = Arc::new(ArchivePassword::new());
+        store.set(&archive_path, Some("wrong".to_string()));
+        let provider = ZipArchiveProvider::default().with_password(store);
+
+        let err = provider
+            .read_entry(&archive_path, Path::new("dir/secret.txt"))
+            .expect_err("違う鍵で読めてしまった");
+        assert!(
+            matches!(err, AppError::ArchivePasswordIncorrect(_)),
+            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
         );
     }
 }

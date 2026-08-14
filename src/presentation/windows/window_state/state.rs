@@ -128,6 +128,11 @@ pub struct WindowServices {
     /// `ArchiveEncodingController` がここへ書庫ごとの上書きを書き込むと、次の列挙・次の展開が
     /// そろって新しいコードページで動く。
     pub archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
+    /// 暗号化書庫のパスワードの預かり所（#1397）。
+    ///
+    /// `archive_encoding` と同じく、閲覧側（provider）と展開側（`ExtractJob`）へ配ったのと
+    /// **同じ `Arc`**。展開で 1 度入れた鍵がそのまま一覧・プレビューにも効く。
+    pub archive_password: Arc<crate::application::archive_password::ArchivePassword>,
     pub dialog_service: Arc<dyn DialogService>,
     pub view_factory: Arc<dyn crate::presentation::components::view_factory::ViewFactory>,
     /// タスクバーのジャンプリストの公開先（#799）。`JumpListController::refresh` から呼ぶ。

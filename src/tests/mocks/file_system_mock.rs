@@ -1044,6 +1044,7 @@ impl CompressibleFileSystem for MockFileSystem {
         src: &Path,
         dest: &Path,
         _: Option<isize>,
+        _password_source: crate::domain::file_system::PasswordSource<'_>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {

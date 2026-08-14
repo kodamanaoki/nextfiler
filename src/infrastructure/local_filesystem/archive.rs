@@ -1,6 +1,6 @@
 use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::error::AppError;
-use crate::domain::file_system::ByteProgressScope;
+use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::transfer_utils::{
     ProgressCallback, check_cancellation, notify_progress,
 };
@@ -445,8 +445,91 @@ struct ExtractRequest<'a> {
     dest_real: PathBuf,
     /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ。ZIP 以外の形式は使わない。
     zip_code_page: u32,
+    /// 暗号化書庫の鍵の調達先（#1397）。`None` の経路は暗号化書庫を開けない。
+    password_source: PasswordSource<'a>,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// エラー文言に載せる書庫の表示名。パスではなくファイル名だけを出す
+/// （[`extract_items`] が形式判定に使うのと同じ名前）。
+fn archive_name(src: &Path) -> String {
+    src.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// 鍵を要しうる形式（ZIP / 7z）の展開を、**鍵の調達と再試行込みで**回す（#1397）。
+///
+/// `attempt` は「この鍵で展開してみる」。鍵が要る／違うで戻ったときだけ調達先へ尋ね直し、
+/// それ以外の結果（成功・破損・キャンセル）はそのまま返す。
+///
+/// # 1 周目は必ず鍵なしで試す
+///
+/// 覚えている鍵を先回りして渡さないのは、**暗号化されていない書庫で調達先に触れない**ため
+/// である。触れば、鍵を 1 つも持たない状態で「尋ねる」実装がプロンプトを出してしまい、
+/// 普通の書庫を展開するたびにパスワードを訊かれることになる。1 周目を捨てる代償は、形式側が
+/// 「鍵が要る」を**何も書き出す前に**返すので実質ゼロ（`extract_zip` は中央ディレクトリを
+/// 見て、`extract_7z` は開いた直後に判定する）。
+///
+/// # 覚えてよいのは通った鍵だけ
+///
+/// [`ArchivePasswordSource::accept`] を呼ぶのは成功したときだけである。入力された時点で
+/// 覚える実装にすると、打ち間違いがそのまま次の一覧・プレビューへ引き継がれ、その書庫が
+/// 開けないままになる。
+///
+/// [`ArchivePasswordSource::accept`]:
+///     crate::domain::file_system::ArchivePasswordSource::accept
+/// # 曖昧な失敗は 1 度しか尋ね直さない（PR#1649 レビュー P2）
+///
+/// `attempt` は 2 つ目の引数で「いま渡している鍵は**尋ね直して得たもの**か」を受け取る。
+/// これが要るのは、**鍵と破損を区別できない形式がある**ため——ヘッダーが平文の 7z は鍵を
+/// 認証する材料を持たないので、誤鍵でも正しい鍵＋破損でも同じ「復号結果が照合を通らない」に
+/// なる。1 度目は打ち間違いとみて尋ね直し、**尋ね直した鍵でも同じなら鍵の問題ではない**と
+/// 判断して破損として終える。そうしないと、正しい鍵を入れ続ける限りプロンプトが終わらない。
+///
+/// 鍵そのものを検証できる形式（ZIP のパスワード検証値、7z のヘッダー暗号化）はこの制限を
+/// 受けない——そちらの「違います」は確定なので、打ち間違いは何度でもやり直せる。
+fn with_archive_password<F>(req: &ExtractRequest<'_>, mut attempt: F) -> Result<(), AppError>
+where
+    F: FnMut(Option<&str>, bool) -> Result<(), AppError>,
+{
+    let mut password: Option<String> = None;
+    // 「1 度渡した鍵が拒否された」。調達先はこれを見て、覚えている値を返すのをやめて
+    // 利用者へ尋ねる（真のまま覚えている値を返すと同じ鍵で無限に往復する）。
+    let mut retry = false;
+    // **何度尋ねたか**。`retry` とは 1 つずれる——`retry` は 1 度目に尋ねた直後から真に
+    // なる（調達先へ「覚えている値ではなく訊いて」と伝えるため）ので、そのまま
+    // 「尋ね直した鍵か」として渡すと**1 度目の入力が 2 度目に見える**。
+    let mut asks = 0usize;
+
+    loop {
+        let outcome = attempt(password.as_deref(), asks >= 2);
+        if !matches!(
+            outcome,
+            Err(AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_))
+        ) {
+            if outcome.is_ok()
+                && let (Some(source), Some(password)) = (req.password_source, password.as_deref())
+            {
+                source.accept(req.src, password);
+            }
+            return outcome;
+        }
+
+        // 調達先を持たない経路（テスト・ヘッドレス）は、尋ねずにその結果で終わる。
+        let Some(source) = req.password_source else {
+            return outcome;
+        };
+        let Some(next) = source.password(req.src, retry) else {
+            // 尋ねた結果が無い＝利用者が中断した。「鍵が要る」として終える——キャンセルを
+            // `OperationCancelled` にすると、呼び出し側が「何が足りなかったのか」を出せない。
+            return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
+        };
+        password = Some(next);
+        retry = true;
+        asks += 1;
+    }
 }
 
 impl<'a> ExtractRequest<'a> {
@@ -461,6 +544,225 @@ impl<'a> ExtractRequest<'a> {
     }
 }
 
+/// 復号を**書き出す前に**最後まで試して、鍵が通るか確かめる（#1397）。
+///
+/// 7z は ZIP と違い、鍵の可否が「開いた時点」では分からない形がある。ヘッダーが平文の書庫は
+/// 誤った鍵でも `ArchiveReader::open` が通り、**中身を読み始めて初めて**壊れたストリームとして
+/// 落ちる。しかもその失敗は展開ループの `io::copy` から出るので、素通しにすると
+///
+/// - 半端なファイルを展開先へ残したまま再試行することになり、
+/// - 「鍵が違う」が汎用の I/O エラーに化けて、尋ね直す経路へ乗らない。
+///
+/// かといって展開ループの失敗をまとめて「鍵が違う」に倒すのも誤り——ディスク不足のような
+/// **本物の I/O エラー**まで鍵のせいにして、プロンプトが出続ける。そこで判定をここへ隔離し、
+/// 通った後の失敗は本物として扱えるようにする。
+///
+/// # 冒頭だけでは判定にならない（PR#1649 レビュー P1）
+///
+/// **全エントリを最後まで sink へ流す。** 先頭の数 KiB で打ち切る形にしていたが、それでは
+/// 誤った鍵を**成功と誤判定する**:
+///
+/// - 誤鍵で復号した AES の出力は乱数同然だが、**伸長を伴わない格納（`Copy`）**では読み違える
+///   デコーダーが無いので、何バイト読んでもエラーにならない。壊れているかどうかを言えるのは
+///   末尾まで読んで照合される **CRC** だけで、途中で打ち切るとその照合に届かない。
+/// - ブロックが複数あり**先頭が非暗号化**の書庫では、先頭エントリを読んでも鍵に一切触れない。
+///
+/// 代償は暗号化された 7z を**復号し直す 1 周ぶん**（書き出しは 1 回のまま）。払うのは鍵が要る
+/// 書庫だけで、その代わり誤った鍵で 1 バイトも書かずに済む。
+///
+/// なお **CRC を持たない 7z は、この検査でも誤鍵を検出できない**（照合するものが無い）。
+/// ヘッダー暗号化（`-mhe=on`）の書庫はヘッダー自体が鍵を検証するのでそちらは影響しない。
+///
+/// # 尋ね直した後は鍵のせいにしない（PR#1649 レビュー P2）
+///
+/// ヘッダーが平文の 7z は鍵を認証する材料を持たないので、「復号結果が照合を通らない」が
+/// 誤鍵なのか正しい鍵＋破損なのか**原理的に決まらない**。`asked_again` が偽（1 度目）なら
+/// 打ち間違いの救済として誤鍵扱いにし、真（尋ね直して得た鍵でも同じ）なら鍵の問題ではないと
+/// 判断して破損として終える。そうしないと、正しい鍵を入れ続ける限りプロンプトが終わらない。
+fn verify_7z_password(
+    src: &Path,
+    password: &str,
+    asked_again: bool,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    use sevenz_rust2::{ArchiveReader, Password};
+
+    // **鍵がまだ何にも照合されていないか**を先に決める（PR#1649 レビュー P2）。
+    //
+    // ヘッダー暗号化（`-mhe=on`）の書庫は、鍵付きで開けた時点で**ヘッダー自体が鍵を認証**して
+    // いる。そこから先の失敗は鍵ではなく中身の破損なので、「パスワードが違います」で尋ね直すと
+    // 正しい鍵を入れ続ける限り終わらない。逆にヘッダーが平文なら、この時点で鍵を確かめたものは
+    // 何も無く、失敗は誤鍵と読むのが正しい。空の鍵で開けるかどうかがそのまま境目になる。
+    let header_authenticated = ArchiveReader::open(src, Password::empty()).is_err();
+
+    // 開く時点での失敗は**ヘッダーが鍵を照合した結果**なので、誤鍵とみてよい（ヘッダーが
+    // 平文ならそもそもここは失敗しない）。ただし壊れたヘッダーでも同じ `MaybeBadPassword` が
+    // 来るので、打ち切り規則は同じく掛ける。
+    let mut reader = ArchiveReader::open(src, Password::new(password))
+        .map_err(|e| sevenz_failure(src, e, !asked_again))?;
+
+    // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
+    let mut stopped: Option<VerifyStop> = None;
+    let walked = reader.for_each_entries(
+        &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            // **`take` しない。** 末尾まで読み切って初めて CRC が照合される。
+            // キャンセルは `read` のたびに見る——エントリの開始時だけだと、巨大なエントリ
+            // （ソリッドなら巨大なブロック）1 つを復号し終えるまでボタンが効かない。
+            match drain_for_verification(body, cancellation_token) {
+                Ok(()) => Ok(true),
+                Err(stop) => {
+                    stopped = Some(stop);
+                    Ok(false)
+                }
+            }
+        },
+    );
+
+    // 鍵のせいでありうるのは「まだ何も鍵を認証していない」かつ「まだ尋ね直していない」ときだけ。
+    let key_may_be_wrong = !header_authenticated && !asked_again;
+
+    if let Some(stop) = stopped {
+        return Err(verification_failure(src, stop, key_may_be_wrong));
+    }
+    // **callback へ入る前の失敗も同じ規則で落とす**（PR#1649 レビュー P2）。
+    // `for_each_entries` は callback を呼ぶ前にデコーダーの段を組み立てる。AES の後段が LZMA の
+    // 平文ヘッダー 7z では、誤鍵や破損でその**構築**が落ち、`sevenz-rust2` は鍵が非空なら
+    // それを `MaybeBadPassword` に変換する。ここを素通しにすると、上で掛けた打ち切りを
+    // 迂回して「正しい鍵を入れ続ける限り終わらない」が**この一般的な形にだけ**残る
+    // （AES + Copy では構築が落ちないので、そちらのテストでは見えない）。
+    walked.map_err(|e| sevenz_failure(src, e, key_may_be_wrong))?;
+    Ok(())
+}
+
+/// `sevenz-rust2` の失敗を、**打ち切り規則込みで**落とす（#1397 / PR#1649 レビュー P2）。
+///
+/// [`password_error`] が `MaybeBadPassword` を誤鍵として振り分けた後、`key_may_be_wrong` が
+/// 偽なら破損へ倒す。**この関数を通さない経路を作らないこと**——1 か所でも素通しすると、
+/// そこだけ「正しい鍵を入れ続ける限り終わらない」が残る。
+///
+/// [`password_error`]: crate::infrastructure::sevenz_provider::password_error
+fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool) -> AppError {
+    match crate::infrastructure::sevenz_provider::password_error(error, src) {
+        AppError::ArchivePasswordIncorrect(name) if !key_may_be_wrong => {
+            AppError::ArchiveIntegrityFailed(name)
+        }
+        other => other,
+    }
+}
+
+/// [`VerifyStop`] を、利用者に返すエラーへ落とす（#1397 / PR#1649 レビュー P2）。
+///
+/// 分岐の軸は **「その失敗が鍵のせいでありうるか」** の 1 つだけ。
+///
+/// - `Io` — 復号以前の入出力の失敗。**鍵とは無関係**なので原因をそのまま返す。
+/// - `Content` かつ **鍵が既に認証済み**（ZIP のパスワード検証値、7z のヘッダー暗号化）
+///   → 鍵は通っているので破損。「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける
+///   限り終わらない**。
+/// - `Content` かつ **鍵をまだ何も確かめていない**（ヘッダーが平文の 7z）→ 誤鍵か破損か
+///   決まらない。**1 度だけ**誤鍵として尋ね直し（打ち間違いの救済）、**尋ね直した鍵でも
+///   同じなら**鍵の問題ではないと判断して破損として終える。
+///
+/// 鍵が認証済みの側にも、検証値をたまたま通り抜けた誤鍵（AES で 1/65536、ZipCrypto で
+/// 1/256）が混じりうる。それでも破損として終わらせるのは、**尋ね直しても直らない側の失敗を
+/// 終わらせるほうが実害が小さい**ため（どちらの場合も部分出力は残らないし、通らなかった鍵は
+/// 覚えない。操作をやり直せば入力し直せる）。
+fn verification_failure(src: &Path, stop: VerifyStop, key_may_be_wrong: bool) -> AppError {
+    match stop {
+        VerifyStop::Cancelled => AppError::OperationCancelled,
+        VerifyStop::Io(e) => AppError::Io(e),
+        VerifyStop::Content if key_may_be_wrong => {
+            AppError::ArchivePasswordIncorrect(archive_name(src))
+        }
+        VerifyStop::Content => AppError::ArchiveIntegrityFailed(archive_name(src)),
+    }
+}
+
+/// [`drain_for_verification`] が途中で止まった理由（#1397 / PR#1649 レビュー P2）。
+///
+/// **3 つを混ぜない。** どれも「読めなかった」だが、利用者に返すべき答えが違う:
+/// 止めただけなら黙って終わる、実 I/O の失敗はその原因を出す、中身の照合失敗だけが
+/// 鍵の話になりうる。ひとまとめにすると、止めただけ・ディスクが壊れただけで
+/// 「パスワードが違います」を出して尋ね直すことになる。
+enum VerifyStop {
+    Cancelled,
+    /// 復号した結果が照合を通らなかった（CRC / 認証コード / デコーダーの解釈失敗）。
+    /// **鍵が違うのか中身が壊れているのかは、これだけでは決まらない。**
+    Content,
+    /// 復号以前の入出力そのものが失敗した。**原因を保ったまま**返す。
+    Io(std::io::Error),
+}
+
+/// この I/O エラーが**書庫の中身ではなく環境側**の失敗か（#1397 / PR#1649 レビュー P2）。
+///
+/// **既定は「中身」で、環境側と分かる種別だけを抜き出す。** 逆（中身側を列挙する）にすると
+/// 取りこぼす——復号器の失敗はライブラリごとに種別がばらばらで、実測では
+/// `sevenz-rust2` の CRC 不一致が `ErrorKind::Other`（`ChecksumVerificationFailed`）、
+/// `zip` の CRC 不一致が `InvalidData` だった。`InvalidData` / `UnexpectedEof` だけを中身と
+/// みなす形では、**7z の CRC 不一致が丸ごと環境側へ落ちて**「鍵が違うかもしれない」経路が
+/// 消えていた（実際にそれで自分のテストが赤くなって気付いた）。
+///
+/// ここに挙げるのは、読み取りの途中で起きたら**書庫の内容とは無関係**と言い切れるものだけ。
+fn is_environmental_io_error(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        kind,
+        ErrorKind::NotFound
+            | ErrorKind::PermissionDenied
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+    )
+}
+
+/// 検証のために `reader` を**末尾まで**読み捨てる（#1397 / PR#1649 レビュー P2）。
+///
+/// 末尾まで読むこと自体が検証である——ZIP の AES は認証コード、ZipCrypto と 7z は CRC が
+/// **最後まで読んで初めて**照合されるので、途中で打ち切ると誤った鍵を成功と誤判定する。
+///
+/// キャンセルは**読み取りのたび**に見る。エントリの開始時だけだと、巨大なエントリ 1 件を
+/// 復号し終えるまでキャンセルボタンが効かない（しかもその後、本展開でもう一度復号する）。
+fn drain_for_verification(
+    reader: &mut dyn Read,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), VerifyStop> {
+    // 展開ループの `io::copy` と同じ粒度で回す。
+    let mut buffer = [0u8; 8192];
+    loop {
+        if check_cancellation(cancellation_token).is_err() {
+            return Err(VerifyStop::Cancelled);
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // **中身の照合失敗と実 I/O 失敗を分ける。** 既定は「中身」で、環境側と分かる種別
+            // だけを抜き出す（[`is_environmental_io_error`] の doc を参照）。
+            Err(e) if is_environmental_io_error(e.kind()) => return Err(VerifyStop::Io(e)),
+            Err(_) => return Err(VerifyStop::Content),
+        }
+    }
+}
+
+/// この 7z が中身を AES256 で暗号化しているか（#1397）。
+///
+/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::open` の成否では
+/// 鍵の要否が分からない。ブロックのコーダー連鎖に暗号化メソッドが混ざっているかで判定し、
+/// 何も書き出す前に返せるようにする。
+fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
+    archive.blocks.iter().any(|block| {
+        block.ordered_coder_iter().any(|(_, coder)| {
+            coder.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256
+        })
+    })
+}
+
 /// ZIP を展開する。
 ///
 /// エントリ名は**閲覧側と同じ経路で復号する**（#1283）。`ZipFile::name()` は UTF-8 フラグが
@@ -470,7 +772,10 @@ impl<'a> ExtractRequest<'a> {
 /// 復号は名前を取り出す**この 1 箇所**で済ませる。[`extract_entry`] が受け取った名前を
 /// zip-slip ガード・実パス検査・進捗通知のすべてに使うので、ここで渡す名前を復号後のものに
 /// すれば「復号前の名前で検査して復号後の名前で書く」というずれ自体が生まれない。
-fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
+///
+/// `password` は暗号化エントリの鍵（#1397）。`None` で暗号化書庫を渡されたときは、何も
+/// 書き出さずに [`AppError::ArchivePasswordRequired`] を返す。
+fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), AppError> {
     use crate::infrastructure::zip_utils;
 
     let file = File::open(req.src).map_err(AppError::Io)?;
@@ -479,11 +784,52 @@ fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
     let ctx = req.context(archive.len());
 
+    // **鍵の要否も可否も書き出す前に決める**（#1397 / PR#1649 レビュー P1）。
+    //
+    // 進みながら気付くと、そこまでに展開したファイルを残したまま終わる。特に**平文エントリの
+    // 後ろに暗号化エントリがある混在 ZIP**では、誤った鍵で先行ファイルを展開（既存宛先なら
+    // 上書きも）してから落ち、再入力をキャンセルしても部分出力が残る。**鍵ありのときも走らせる**
+    // のはこのため——`password.is_none()` のときだけの走査では「要るかどうか」しか見ていない。
+    //
+    // 暗号化フラグは中央ディレクトリに平文で入っているので `by_index_raw`（復号を一切試みない
+    // 入口）で読める。ここまでは伸長を伴わない。
+    //
+    // **可否は「リーダーを組めるか」では足りない**（PR#1649 レビュー P1 再指摘）。`by_index_decrypt`
+    // が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけなので、
+    // 誤った鍵をそれぞれ 1/65536・1/256 で受理する。**ZipCrypto の 1/256 は現実に起きる**確率で、
+    // 通過すると先行する平文エントリを書いてから本文の CRC 不一致で落ちる＝塞いだはずの部分出力が
+    // そのまま戻る。**末尾まで読み捨てて**（AES は認証コード、ZipCrypto は CRC が照合される）
+    // 初めて可否が決まる。代償は暗号化エントリを伸長し直す 1 周ぶんで、払うのは鍵が要る書庫だけ。
+    for i in 0..ctx.total_items {
+        let encrypted = archive
+            .by_index_raw(i)
+            .map(|entry| entry.encrypted())
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        if !encrypted {
+            continue;
+        }
+        let Some(password) = password else {
+            return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
+        };
+        let mut entry = archive
+            .by_index_decrypt(i, password.as_bytes())
+            .map_err(|e| zip_utils::password_error(e, req.src))?;
+        if let Err(stop) = drain_for_verification(&mut entry, req.cancellation_token) {
+            // **ここで鍵のせいにしない。** パスワード検証値を通った時点で鍵は認証済みなので、
+            // その先の失敗は破損か実 I/O エラー（[`verification_failure`] の doc を参照）。
+            return Err(verification_failure(req.src, stop, false));
+        }
+    }
+
     let mut processed = 0;
     for i in 0..ctx.total_items {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        // 鍵があるなら常に `by_index_decrypt` を通す。暗号化されていないエントリでは
+        // `zip` 側が鍵を捨てるので、エントリごとに分岐する必要は無い。
+        let mut entry = match password {
+            Some(password) => archive.by_index_decrypt(i, password.as_bytes()),
+            None => archive.by_index(i),
+        }
+        .map_err(|e| zip_utils::password_error(e, req.src))?;
         let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
         let size = entry.size();
         // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
@@ -504,11 +850,27 @@ fn extract_zip(req: &ExtractRequest<'_>) -> Result<(), AppError> {
 /// ディレクトリはヘッダーの一覧から先に作り、ファイル本体は `for_each_entries` の
 /// **1 パス**で書き出す。エントリごとに開き直す（`read_entry` の形）とソリッドアーカイブでは
 /// 対象へ着くまで先行エントリを毎回展開し直すことになり、エントリ数の 2 乗で効く。
-fn extract_7z(req: &ExtractRequest<'_>) -> Result<(), AppError> {
+fn extract_7z(
+    req: &ExtractRequest<'_>,
+    password: Option<&str>,
+    asked_again: bool,
+) -> Result<(), AppError> {
     use sevenz_rust2::{ArchiveReader, Password};
 
-    let mut reader = ArchiveReader::open(req.src, Password::empty())
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    let key = password.map_or_else(Password::empty, Password::new);
+    let mut reader = ArchiveReader::open(req.src, key)
+        .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
+
+    // ヘッダーが平文でも中身は暗号化されていることがある。鍵の要否も可否も**書き出す前に**
+    // 決める（進みながら気付くと、そこまでのファイルを残したまま再試行で書き直すことになる）。
+    if sevenz_is_encrypted(reader.archive()) {
+        match password {
+            None => return Err(AppError::ArchivePasswordRequired(archive_name(req.src))),
+            Some(password) => {
+                verify_7z_password(req.src, password, asked_again, req.cancellation_token)?
+            }
+        }
+    }
 
     // ヘッダーだけで全エントリが分かるので、分母は展開前に確定する。
     let directories: Vec<String> = reader
@@ -552,7 +914,9 @@ fn extract_7z(req: &ExtractRequest<'_>) -> Result<(), AppError> {
     if let Some(e) = failure {
         return Err(e);
     }
-    walked.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    // 鍵が違えば復号はここで落ちる（ヘッダーが平文の書庫）。開いた時点の失敗と同じ 2 つへ
+    // 振り分けないと、打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
+    walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
     Ok(())
 }
 
@@ -634,11 +998,13 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
 /// `zip_filename_encoding`）。閲覧側の `ZipArchiveProvider` と**同じ値**を渡すことで、
 /// 一覧に出る名前と展開されるファイル名が一致する（#1283）。ZIP 以外の形式は使わない
 /// ——tar はバイト列を lossy に読み、7z はヘッダーが UTF-16 で名前を持つ。
+#[allow(clippy::too_many_arguments)]
 pub fn extract_items(
     src: &Path,
     dest: &Path,
     _owner: Option<isize>,
     zip_code_page: u32,
+    password_source: PasswordSource<'_>,
     progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
@@ -660,13 +1026,21 @@ pub fn extract_items(
         dest,
         dest_real,
         zip_code_page,
+        password_source,
         progress_callback,
         cancellation_token,
     };
 
+    // 鍵を持ちうるのは ZIP と 7z だけ（#1397）。tar 系は暗号化を持たない形式なので、
+    // 調達先を渡されていても尋ねる経路そのものを通さない。
     match format {
-        ArchiveFormat::Zip => extract_zip(&req),
-        ArchiveFormat::SevenZ => extract_7z(&req),
+        ArchiveFormat::Zip => {
+            // ZIP はパスワード検証値で鍵そのものを確かめられるので、尋ね直した回数は要らない。
+            with_archive_password(&req, |password, _| extract_zip(&req, password))
+        }
+        ArchiveFormat::SevenZ => with_archive_password(&req, |password, asked_again| {
+            extract_7z(&req, password, asked_again)
+        }),
         ArchiveFormat::Tar
         | ArchiveFormat::TarGz
         | ArchiveFormat::TarBz2
@@ -705,7 +1079,7 @@ mod tests {
 
         match format {
             ArchiveFormat::Zip => Box::new(ZipArchiveProvider::default()),
-            ArchiveFormat::SevenZ => Box::new(SevenZArchiveProvider),
+            ArchiveFormat::SevenZ => Box::new(SevenZArchiveProvider::default()),
             ArchiveFormat::Tar
             | ArchiveFormat::TarGz
             | ArchiveFormat::TarBz2
@@ -836,7 +1210,8 @@ mod tests {
 
         // Test extract
         fs::create_dir_all(&dest_dir).unwrap();
-        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None).expect("Failed to extract");
+        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
+            .expect("Failed to extract");
 
         // Verify extracted content
         // Note: compress_items uses the full name including "src" because of how we passed it
@@ -889,7 +1264,7 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
-            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
+            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
@@ -922,7 +1297,7 @@ mod tests {
             let dest_dir = temp_dir.path().join("dest");
             fs::create_dir_all(&dest_dir).unwrap();
 
-            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
+            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 他実装の書庫を展開できない: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
@@ -963,6 +1338,7 @@ mod tests {
                 &dest_dir,
                 None,
                 CP_UTF8,
+                None,
                 Some(&|info: ProgressInfo| {
                     events
                         .lock()
@@ -1018,7 +1394,7 @@ mod tests {
                 )
                 .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 圧縮に失敗: {e}"));
 
-                extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
+                extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
                     .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 展開に失敗: {e}"));
 
                 assert_source_tree_extracted(&dest_dir, *format);
@@ -1060,7 +1436,7 @@ mod tests {
             let path = temp_dir.path().join(name);
             fs::write(&path, b"not really an archive").unwrap();
 
-            let err = extract_items(&path, &dest_dir, None, CP_UTF8, None, None)
+            let err = extract_items(&path, &dest_dir, None, CP_UTF8, None, None, None)
                 .expect_err("{name}: 未対応形式は Err になるべき");
             assert!(
                 matches!(&err, AppError::UnsupportedArchiveFormat(n) if n == name),
@@ -1105,6 +1481,7 @@ mod tests {
             &dest_dir,
             None,
             CP_UTF8,
+            None,
             Some(&|info: ProgressInfo| {
                 events
                     .lock()
@@ -1199,6 +1576,7 @@ mod tests {
             &dest_dir,
             None,
             CP_UTF8,
+            None,
             Some(&|info: ProgressInfo| {
                 events
                     .lock()
@@ -1262,7 +1640,7 @@ mod tests {
         let archive_path = temp_dir.path().join("evil.zip");
         make_zip_with_entry_names(&archive_path, &["victim.txt", "safe.txt"]);
 
-        extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None)
+        extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
             .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
 
         assert!(
@@ -1307,7 +1685,7 @@ mod tests {
         )
         .expect("compress failed");
 
-        extract_items(&archive_path, &dest_link, None, CP_UTF8, None, None)
+        extract_items(&archive_path, &dest_link, None, CP_UTF8, None, None, None)
             .expect("junction 越しの展開先でも展開できるべき");
 
         assert_eq!(
@@ -1347,6 +1725,7 @@ mod tests {
                 &dest_dir,
                 None,
                 CP_UTF8,
+                None,
                 Some(&|info: ProgressInfo| {
                     events
                         .lock()
@@ -1406,8 +1785,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
             let token = std::sync::atomic::AtomicBool::new(true);
-            let err = extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, Some(&token))
-                .expect_err("キャンセル済みなら Err になるべき");
+            let err = extract_items(
+                &archive_path,
+                &dest_dir,
+                None,
+                CP_UTF8,
+                None,
+                None,
+                Some(&token),
+            )
+            .expect_err("キャンセル済みなら Err になるべき");
 
             assert!(
                 matches!(err, AppError::OperationCancelled),
@@ -1458,7 +1845,7 @@ mod tests {
 
         let dest_932 = temp_dir.path().join("dest932");
         fs::create_dir_all(&dest_932).unwrap();
-        extract_items(&archive_path, &dest_932, None, CP932, None, None).expect("展開に失敗");
+        extract_items(&archive_path, &dest_932, None, CP932, None, None, None).expect("展開に失敗");
         assert_eq!(
             fs::read_to_string(dest_932.join("日本語.txt")).unwrap_or_else(|e| panic!(
                 "CP932 の名前で書かれていない（{e}）: {:?}",
@@ -1471,7 +1858,7 @@ mod tests {
         // 埋め込まれている実装（例: 常に CP932）でも緑になる。
         let dest_437 = temp_dir.path().join("dest437");
         fs::create_dir_all(&dest_437).unwrap();
-        extract_items(&archive_path, &dest_437, None, CP437, None, None).expect("展開に失敗");
+        extract_items(&archive_path, &dest_437, None, CP437, None, None, None).expect("展開に失敗");
         assert_eq!(
             extracted_relative_paths(&dest_437),
             vec![CP437_NIHONGO_TXT.to_string()],
@@ -1514,7 +1901,7 @@ mod tests {
 
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        extract_items(&archive_path, &dest, None, CP932, None, None).expect("展開に失敗");
+        extract_items(&archive_path, &dest, None, CP932, None, None, None).expect("展開に失敗");
         let extracted = extracted_entries(&dest);
 
         assert_eq!(
@@ -1571,7 +1958,7 @@ mod tests {
         for code_page in [CP932, CP437, CP_UTF8] {
             let dest = temp_dir.path().join(format!("dest{code_page}"));
             fs::create_dir_all(&dest).unwrap();
-            extract_items(&archive_path, &dest, None, code_page, None, None)
+            extract_items(&archive_path, &dest, None, code_page, None, None, None)
                 .unwrap_or_else(|e| panic!("cp{code_page}: 展開に失敗: {e}"));
             assert_eq!(
                 extracted_relative_paths(&dest),
@@ -1601,7 +1988,7 @@ mod tests {
 
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        extract_items(&archive_path, &dest, None, CP932, None, None).expect("展開に失敗");
+        extract_items(&archive_path, &dest, None, CP932, None, None, None).expect("展開に失敗");
 
         assert_eq!(
             extracted_relative_paths(&dest),
@@ -1623,7 +2010,7 @@ mod tests {
         // 効いていることの裏返し）。
         let dest_437 = temp_dir.path().join("dest437");
         fs::create_dir_all(&dest_437).unwrap();
-        extract_items(&archive_path, &dest_437, None, CP437, None, None).expect("展開に失敗");
+        extract_items(&archive_path, &dest_437, None, CP437, None, None, None).expect("展開に失敗");
         assert!(
             dest_437.join(CP437_HYOU_DIR).is_dir(),
             "CP437 では `ò\\` 終わりでディレクトリになるはず: {:?}",
@@ -1777,6 +2164,7 @@ mod tests {
             &dest_dir,
             None,
             CP_UTF8,
+            None,
             Some(&|info: ProgressInfo| {
                 events
                     .lock()
@@ -1819,7 +2207,7 @@ mod tests {
 
         // Test extract
         fs::create_dir_all(&dest_dir).unwrap();
-        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None)
+        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
             .expect("Failed to extract single file");
 
         let extracted_file = dest_dir.join("test.txt");
@@ -1827,5 +2215,884 @@ mod tests {
             fs::read_to_string(extracted_file).unwrap(),
             "Single File Content"
         );
+    }
+
+    // ── 暗号化書庫（#1397）────────────────────────────────────────────────
+
+    /// 尋ねられた回数と `retry` を記録し、用意した答えを順に返す調達先。
+    ///
+    /// **`accept` の記録まで持つ**のは、「通った鍵しか覚えない」という契約が
+    /// [`with_archive_password`] 側にあるため。呼ばれた／呼ばれなかったを見ないと、
+    /// 打ち間違いを覚えてしまう実装でも緑になる。
+    struct RecordingPasswordSource {
+        asked: std::sync::Mutex<Vec<bool>>,
+        accepted: std::sync::Mutex<Vec<String>>,
+        answers: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl RecordingPasswordSource {
+        fn new(answers: &[Option<&str>]) -> Self {
+            Self {
+                asked: std::sync::Mutex::new(Vec::new()),
+                accepted: std::sync::Mutex::new(Vec::new()),
+                // 先頭から取り出すので逆順に積む。
+                answers: std::sync::Mutex::new(
+                    answers
+                        .iter()
+                        .rev()
+                        .map(|a| a.map(|s| s.to_string()))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn asked(&self) -> Vec<bool> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn accepted(&self) -> Vec<String> {
+            self.accepted.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::domain::file_system::ArchivePasswordSource for RecordingPasswordSource {
+        fn password(&self, _archive_path: &Path, retry: bool) -> Option<String> {
+            self.asked.lock().unwrap().push(retry);
+            self.answers.lock().unwrap().pop().flatten()
+        }
+
+        fn accept(&self, _archive_path: &Path, password: &str) {
+            self.accepted.lock().unwrap().push(password.to_string());
+        }
+    }
+
+    /// `secret.txt` 1 件を AES-256 で暗号化した ZIP を作る。
+    fn make_encrypted_zip(path: &Path, password: &str) {
+        let file = File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password);
+        writer.start_file("secret.txt", options).unwrap();
+        writer.write_all(b"Top Secret").unwrap();
+        writer.finish().unwrap();
+
+        // 前提の確認: 実際に暗号化フラグが立っていること（立っていなければ何も試していない）。
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert!(
+            archive.by_index_raw(0).unwrap().encrypted(),
+            "暗号化されていない ZIP を材料にしている"
+        );
+    }
+
+    /// `secret.txt` 1 件を AES-256 で暗号化した 7z を作る。
+    ///
+    /// `encrypt_header` が真ならヘッダーごと暗号化する（7-Zip の `-mhe=on` 相当。
+    /// `sevenz-rust2` の既定）。偽にすると**一覧は鍵なしで出るが中身は読めない**書庫になり、
+    /// `sevenz_is_encrypted` の判定が要る側の材料になる。
+    fn make_encrypted_7z(path: &Path, password: &str, encrypt_header: bool) {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let source = path.parent().unwrap().join("secret.txt");
+        fs::write(&source, b"Top Secret").unwrap();
+
+        let mut writer = ArchiveWriter::create(path).unwrap();
+        writer.set_encrypt_header(encrypt_header);
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::new(password)).into(),
+            EncoderMethod::LZMA2.into(),
+        ]);
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::from_path(&source, "secret.txt".to_string()),
+                Some(File::open(&source).unwrap()),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        fs::remove_file(&source).unwrap();
+
+        // 前提の確認: 狙った形になっているか（ヘッダー暗号化なら鍵なしでは開けない）。
+        let opened = sevenz_rust2::ArchiveReader::open(path, Password::empty());
+        assert_eq!(
+            opened.is_err(),
+            encrypt_header,
+            "ヘッダー暗号化の有無が狙いと違う（材料が試したい形になっていない）"
+        );
+    }
+
+    /// 材料の作り分け（ZIP / ヘッダー暗号化 7z / 中身だけ暗号化した 7z）。
+    ///
+    /// 3 つ目を入れているのは、**開いた時点では鍵の要否が分からない**唯一の形だから。
+    /// `sevenz_is_encrypted` の判定を外すと、ここだけが赤くなる。
+    #[allow(clippy::type_complexity)]
+    fn encrypted_archive_makers() -> Vec<(&'static str, Box<dyn Fn(&Path, &str)>)> {
+        vec![
+            (
+                "zip",
+                Box::new(|p: &Path, pw: &str| make_encrypted_zip(p, pw)),
+            ),
+            (
+                "7z",
+                Box::new(|p: &Path, pw: &str| make_encrypted_7z(p, pw, true)),
+            ),
+            (
+                "7z",
+                Box::new(|p: &Path, pw: &str| make_encrypted_7z(p, pw, false)),
+            ),
+        ]
+    }
+
+    /// 暗号化書庫を作って展開する。戻り値は `(結果, 調達先, 展開先)`。
+    fn extract_encrypted(
+        make: impl FnOnce(&Path),
+        extension: &str,
+        answers: &[Option<&str>],
+        temp: &Path,
+    ) -> (Result<(), AppError>, RecordingPasswordSource, PathBuf) {
+        let archive_path = temp.join(format!("secret.{extension}"));
+        make(&archive_path);
+        let dest = temp.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let source = RecordingPasswordSource::new(answers);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+        (result, source, dest)
+    }
+
+    /// **正しい鍵を渡せば展開できる**（ZIP / 7z）。1 周目は鍵なしなので、尋ねられるのは 1 回。
+    #[test]
+    fn an_encrypted_archive_extracts_with_the_right_password() {
+        for (extension, make) in encrypted_archive_makers() {
+            let temp = tempfile::tempdir().unwrap();
+            let (result, source, dest) = extract_encrypted(
+                |p| make(p, "hunter2"),
+                extension,
+                &[Some("hunter2")],
+                temp.path(),
+            );
+
+            result.unwrap_or_else(|e| panic!("{extension}: 展開に失敗: {e}"));
+            assert_eq!(
+                fs::read_to_string(dest.join("secret.txt")).unwrap(),
+                "Top Secret",
+                "{extension}: 中身が復号されていない"
+            );
+            assert_eq!(
+                source.asked(),
+                vec![false],
+                "{extension}: 尋ねるのは 1 回、しかも再入力ではない"
+            );
+            assert_eq!(
+                source.accepted(),
+                vec!["hunter2".to_string()],
+                "{extension}: 通った鍵が確定として伝わっていない"
+            );
+        }
+    }
+
+    /// **鍵を調達できない経路では、何も書き出さずに `ArchivePasswordRequired` で終わる。**
+    ///
+    /// 「何も書き出さない」まで見るのは、途中で気付く実装だと再試行のたびに書き直しになるため。
+    #[test]
+    fn an_encrypted_archive_without_a_source_writes_nothing() {
+        for (extension, make) in encrypted_archive_makers() {
+            let temp = tempfile::tempdir().unwrap();
+            let archive_path = temp.path().join(format!("secret.{extension}"));
+            make(&archive_path, "hunter2");
+            let dest = temp.path().join("dest");
+            fs::create_dir_all(&dest).unwrap();
+
+            let err = extract_items(&archive_path, &dest, None, CP_UTF8, None, None, None)
+                .expect_err("鍵なしで展開できてしまった");
+            assert!(
+                matches!(err, AppError::ArchivePasswordRequired(_)),
+                "{extension}: ArchivePasswordRequired 以外で戻った: {err:?}"
+            );
+            assert!(
+                extracted_relative_paths(&dest).is_empty(),
+                "{extension}: 鍵が無いのに展開先へ何か書かれた"
+            );
+        }
+    }
+
+    /// **間違えたら「再入力」として尋ね直し、次で通る。**
+    ///
+    /// 1 回目の答えが違うと `retry = true` で尋ね直され、覚えるのは通った鍵だけ。
+    #[test]
+    fn a_wrong_password_is_asked_again_as_a_retry() {
+        for (extension, make) in encrypted_archive_makers() {
+            let temp = tempfile::tempdir().unwrap();
+            let (result, source, dest) = extract_encrypted(
+                |p| make(p, "hunter2"),
+                extension,
+                &[Some("wrong"), Some("hunter2")],
+                temp.path(),
+            );
+
+            result.unwrap_or_else(|e| panic!("{extension}: 2 回目で通るはず: {e}"));
+            assert_eq!(
+                fs::read_to_string(dest.join("secret.txt")).unwrap(),
+                "Top Secret"
+            );
+            assert_eq!(
+                source.asked(),
+                vec![false, true],
+                "{extension}: 2 回目が「再入力」として尋ねられていない"
+            );
+            assert_eq!(
+                source.accepted(),
+                vec!["hunter2".to_string()],
+                "{extension}: 拒否された鍵まで覚えている"
+            );
+        }
+    }
+
+    /// **中断したら `ArchivePasswordRequired` で終わり、何も覚えない。**
+    #[test]
+    fn cancelling_the_prompt_ends_the_extraction() {
+        for (extension, make) in encrypted_archive_makers() {
+            let temp = tempfile::tempdir().unwrap();
+            let (result, source, dest) =
+                extract_encrypted(|p| make(p, "hunter2"), extension, &[None], temp.path());
+
+            assert!(
+                matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+                "{extension}: 中断が ArchivePasswordRequired で戻っていない"
+            );
+            assert_eq!(source.asked(), vec![false]);
+            assert!(source.accepted().is_empty());
+            assert!(
+                extracted_relative_paths(&dest).is_empty(),
+                "{extension}: 中断したのに展開先へ何か書かれた"
+            );
+        }
+    }
+
+    /// 平文エントリ `plain.txt` の**後ろに**暗号化エントリ `secret.txt` を置いた ZIP を作る。
+    ///
+    /// 誤った鍵で「先行ファイルだけ展開して落ちる」を再現できる唯一の形。
+    fn make_mixed_zip(path: &Path, password: &str) {
+        let file = File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("plain.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"Plain").unwrap();
+        writer
+            .start_file(
+                "secret.txt",
+                SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password),
+            )
+            .unwrap();
+        writer.write_all(b"Top Secret").unwrap();
+        writer.finish().unwrap();
+
+        // 前提: 平文が先・暗号化が後（順序が逆だと「先行ファイルを書いてから落ちる」を試せない）。
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert!(!archive.by_index_raw(0).unwrap().encrypted());
+        assert!(archive.by_index_raw(1).unwrap().encrypted());
+    }
+
+    /// **誤った鍵では 1 バイトも書き出さない**（PR#1649 レビュー P1）。
+    ///
+    /// 平文エントリが先にある ZIP では、鍵の可否を書き出しながら確かめる実装だと
+    /// `plain.txt` を展開（既存宛先なら上書きも）してから落ちる。再入力をキャンセルすると
+    /// **部分出力が残ったまま**になるので、可否は書き出す前に決めきる必要がある。
+    #[test]
+    fn a_wrong_password_writes_nothing_even_when_plain_entries_come_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("mixed.zip");
+        make_mixed_zip(&archive_path, "hunter2");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 誤った鍵しか出さない調達先＝利用者が 1 回間違えて中断した状況。
+        let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "中断は ArchivePasswordRequired で終わるべき: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false, true],
+            "誤った鍵の後は「再入力」として尋ね直すべき"
+        );
+        assert!(source.accepted().is_empty());
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "誤った鍵で先行する平文エントリが展開されている: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// 正しい鍵なら混在 ZIP も両方そろって展開される（上の検査が「常に空」で緑にならないこと）。
+    #[test]
+    fn a_mixed_zip_extracts_both_entries_with_the_right_password() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("mixed.zip");
+        make_mixed_zip(&archive_path, "hunter2");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let source = RecordingPasswordSource::new(&[Some("hunter2")]);
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        )
+        .expect("正しい鍵で展開できるべき");
+
+        assert_eq!(fs::read_to_string(dest.join("plain.txt")).unwrap(), "Plain");
+        assert_eq!(
+            fs::read_to_string(dest.join("secret.txt")).unwrap(),
+            "Top Secret"
+        );
+    }
+
+    /// **伸長を伴わない格納（`Copy`）でも誤鍵を検出する**（PR#1649 レビュー P1）。
+    ///
+    /// 誤鍵で復号した AES の出力は乱数同然だが、`Copy` には読み違えるデコーダーが無いので
+    /// 何バイト読んでもエラーにならない。壊れているかを言えるのは**末尾まで読んで照合される
+    /// CRC** だけで、検証を冒頭数 KiB で打ち切ると**誤鍵が成功と誤判定される**。
+    #[test]
+    fn a_wrong_password_is_detected_in_a_stored_7z_without_a_decoder() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        // 打ち切り位置（かつての 4 KiB）より確実に長くする。
+        fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("stored.7z");
+
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            // ヘッダーは平文（暗号化すると開いた時点で鍵が検証されてしまい、中身側の
+            // 判定を試せない）。中身は AES のみ＝伸長は挟まない。
+            writer.set_encrypt_header(false);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // 前提: 鍵なしで開けてしまう（＝開いた時点では鍵を検証していない書庫）。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
+            "ヘッダーが暗号化されている。中身側の判定を試せていない"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "誤った鍵が通ってしまった: {result:?}"
+        );
+        assert!(
+            source.accepted().is_empty(),
+            "誤った鍵を「通った」として覚えている"
+        );
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "誤った鍵で中身を書き出している: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// **パスワード検証値を通っても、末尾まで読めなければ書き出さない**（PR#1649 レビュー P1 再指摘）。
+    ///
+    /// `by_index_decrypt` が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトの
+    /// パスワード検証値だけなので、誤った鍵をそれぞれ 1/65536・1/256 で受理する。**受理された
+    /// あとに落ちる**経路が塞がっていないと、先行する平文エントリを書いてから本文の照合で
+    /// 落ちる＝部分出力が戻る。
+    ///
+    /// 衝突する鍵を狙って作るのは確率的で試験にならないので、**同じ状態を本文の破損で作る**:
+    /// 鍵は正しいまま暗号文を 1 バイト壊すと、構築は通り、末尾の認証コードで落ちる。
+    /// つまり「構築が通った後に落ちる」経路そのものを固定している。
+    ///
+    /// **同時に「尋ね直さない」ことも見る**（PR#1649 レビュー P2）。ここは正しい鍵で中身が
+    /// 壊れている状態なので、「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける限り
+    /// 終わらない**。鍵は 1 度しか尋ねられず、破損として終わるのが正しい。
+    #[test]
+    fn an_entry_that_fails_after_the_verifier_byte_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("corrupt.zip");
+
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("plain.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"Plain").unwrap();
+            writer
+                .start_file(
+                    "secret.txt",
+                    SimpleFileOptions::default()
+                        // 圧縮すると壊した 1 バイトが伸長エラーになり、認証コードまで届かない。
+                        // 見たいのは「末尾の照合で落ちる」経路なので格納にする。
+                        .compression_method(zip::CompressionMethod::Stored)
+                        .with_aes_encryption(zip::AesMode::Aes256, "hunter2"),
+                )
+                .unwrap();
+            writer.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+
+        // 暗号文の途中（ヘッダーでも中央ディレクトリでもない位置）を 1 バイト反転する。
+        let mut bytes = fs::read(&archive_path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        fs::write(&archive_path, &bytes).unwrap();
+
+        // 前提: 鍵は正しいので**リーダーの構築は通る**（＝検証値だけでは弾けない状態）。
+        {
+            let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+            assert!(
+                archive.by_index_decrypt(1, b"hunter2").is_ok(),
+                "構築の時点で弾かれている（この検査が「構築後に落ちる」経路を試せていない）"
+            );
+        }
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = RecordingPasswordSource::new(&[Some("hunter2"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
+            "正しい鍵で中身が壊れているのに、鍵のせいにしている: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false],
+            "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
+        );
+        assert!(
+            source.accepted().is_empty(),
+            "末尾まで確かめずに鍵を「通った」として覚えている"
+        );
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "先行する平文エントリが書き出されている: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// **7z も同じ規則で分ける**（PR#1649 レビュー P2）。ヘッダー暗号化の書庫は開けた時点で
+    /// 鍵が認証済みなので、そこから先の失敗は破損であって鍵のせいではない。
+    ///
+    /// 対照は `a_wrong_password_is_asked_again_as_a_retry`（ヘッダーが平文なら、まだ何も鍵を
+    /// 確かめていないので誤鍵として尋ね直す）。同じ「復号後の失敗」でも意味が違うことを
+    /// 2 本で押さえる。
+    #[test]
+    fn a_damaged_header_encrypted_7z_is_not_blamed_on_the_password() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("secret.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            writer.set_encrypt_header(true);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        // **7z はヘッダーを末尾に置く。** 壊すのは署名ヘッダー（32 バイト）の直後から始まる
+        // パック領域で、末尾を壊すと開けなくなり、見たい経路（開けたのに中身が照合を
+        // 通らない）を試せない。
+        let mut bytes = fs::read(&archive_path).unwrap();
+        bytes[1024] ^= 0xFF;
+        fs::write(&archive_path, &bytes).unwrap();
+        // 前提: 壊した後も**鍵付きでは開ける**（＝ヘッダーは無事＝鍵は認証済み）。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::new("hunter2")).is_ok(),
+            "ヘッダーを壊してしまっている（中身側の経路を試せていない）"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = RecordingPasswordSource::new(&[Some("hunter2"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            !matches!(result, Err(AppError::ArchivePasswordIncorrect(_))),
+            "正しい鍵なのに「パスワードが違います」で戻っている: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false],
+            "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
+        );
+        assert!(source.accepted().is_empty());
+    }
+
+    /// **ヘッダーが平文の 7z でも、尋ね直しは 1 度で打ち切る**（PR#1649 レビュー P2）。
+    ///
+    /// この形式は鍵を認証する材料を持たないので、「復号結果が照合を通らない」が誤鍵なのか
+    /// 正しい鍵＋破損なのか**原理的に決まらない**。1 度目は打ち間違いとみて尋ね直すが、
+    /// **尋ね直した鍵でも同じなら鍵の問題ではない**と判断して破損として終える。無制限に
+    /// 誤鍵扱いを続けると、正しい鍵を入れ続ける限りプロンプトが終わらない。
+    #[test]
+    fn a_damaged_plain_header_7z_stops_asking_after_one_retry() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("secret.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            // ヘッダーは平文＝鍵を確かめる材料が無い側（レビュー指摘の形）。
+            writer.set_encrypt_header(false);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // 署名ヘッダー（32 バイト）の直後から始まるパック領域を壊す（7z のヘッダーは末尾）。
+        let mut bytes = fs::read(&archive_path).unwrap();
+        bytes[1024] ^= 0xFF;
+        fs::write(&archive_path, &bytes).unwrap();
+        // 前提: 鍵なしで開ける＝ヘッダーは平文＝この時点で鍵は何も認証されていない。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
+            "ヘッダーが暗号化されている（レビュー指摘の形を試せていない）"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // 正しい鍵を何度でも出す調達先＝利用者が正しい鍵を入れ続ける状況。
+        let source = RecordingPasswordSource::new(&[Some("hunter2"); 8]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
+            "尋ね直しても直らない失敗を破損として終えていない: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false, true],
+            "尋ね直しが 1 度で打ち切られていない（正しい鍵を入れ続ける限り終わらない）"
+        );
+        assert!(source.accepted().is_empty());
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "破損した中身を書き出している: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// **callback へ入る前に落ちる形でも打ち切りが効く**（PR#1649 レビュー P2）。
+    ///
+    /// `for_each_entries` は callback を呼ぶ前にデコーダーの段を組み立てる。**AES の後段が
+    /// LZMA**（7-Zip の既定の組み合わせ）で平文ヘッダーだと、誤鍵ではその構築が落ち、
+    /// `sevenz-rust2` はそれを `MaybeBadPassword` に変換する。`walked` を素通しにしていると、
+    /// `drain_for_verification` に掛けた打ち切りを**迂回して**同じループが残る。
+    ///
+    /// 対になる `a_damaged_plain_header_7z_stops_asking_after_one_retry` は AES + `Copy` で、
+    /// そちらは構築が落ちないので**この経路を通らない**。2 本で両方の落ち方を押さえる。
+    #[test]
+    fn a_plain_header_7z_stops_asking_even_when_it_fails_before_the_callback() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        fs::write(&source_file, "z".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("lzma.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            writer.set_encrypt_header(false);
+            // **LZMA1 を使う。** props が 5 バイトあるので、誤鍵で得た乱数列は
+            // `LzmaReader::new_with_props` の構築時点で弾かれる＝callback へ入る前に落ちる。
+            // LZMA2 の props は 1 バイトでほぼどんな値も通ってしまい、失敗が読み取り中
+            // （callback の中）へずれるので、この経路を試せない（実測で確認）。
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::LZMA.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // 前提: ヘッダーは平文（鍵を認証する材料が無い側）。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
+            "ヘッダーが暗号化されている（レビュー指摘の形を試せていない）"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // 同じ鍵を何度でも出す調達先＝「入れ続ける限り終わらない」かどうかを見る。
+        let source = RecordingPasswordSource::new(&[Some("wrong"); 8]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
+            "打ち切りを迂回している: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false, true],
+            "尋ね直しが 1 度で打ち切られていない（callback 前の失敗が上限を迂回している）"
+        );
+        assert!(source.accepted().is_empty());
+        assert!(extracted_relative_paths(&dest).is_empty());
+    }
+
+    /// **実 I/O の失敗は原因を保ったまま返す**（PR#1649 レビュー P2）。
+    ///
+    /// 復号以前の入出力が落ちたのを「中身が照合を通らない」に混ぜると、デバイスが外れた・
+    /// 権限が落ちたといった**直しようのない失敗**で鍵を尋ね直すことになる。
+    #[test]
+    fn a_real_io_error_is_not_reported_as_a_content_failure() {
+        struct FailingReader(std::io::ErrorKind);
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "device is gone"))
+            }
+        }
+
+        // 中身の話（復号・伸長・CRC・認証コード・切り詰め）で実際に来る種別。
+        // **`Other` を必ず含める**——`sevenz-rust2` の CRC 不一致がこれで、ここを外すと
+        // 7z の照合失敗が丸ごと環境側へ落ちて「鍵が違うかもしれない」経路が消える。
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::Other,
+        ] {
+            let mut reader = FailingReader(kind);
+            assert!(
+                matches!(
+                    drain_for_verification(&mut reader, None),
+                    Err(VerifyStop::Content)
+                ),
+                "{kind:?} は中身の照合失敗として扱うべき"
+            );
+        }
+
+        // それ以外は書庫の中身の話ではない。
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotConnected,
+        ] {
+            let mut reader = FailingReader(kind);
+            assert!(
+                matches!(
+                    drain_for_verification(&mut reader, None),
+                    Err(VerifyStop::Io(_))
+                ),
+                "{kind:?} を中身の照合失敗に混ぜている（鍵を尋ね直すことになる）"
+            );
+        }
+
+        // 分類がそのままエラーの型になる（鍵を尋ね直す型へ落ちない）。
+        let io_error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(matches!(
+            verification_failure(Path::new("a.7z"), VerifyStop::Io(io_error), true),
+            AppError::Io(_)
+        ));
+    }
+
+    /// 1 回目の `read` の後にキャンセルを立てる、決定的な `Read`。
+    ///
+    /// **末尾を持たせてある**（`MAX_READS` で `Ok(0)`）。持たせないと、打ち切りが効かない実装で
+    /// テストが**止まらずハングする**——赤くはなるが失敗の形が読めない。
+    struct CancelAfterFirstRead<'a> {
+        token: &'a std::sync::atomic::AtomicBool,
+        reads: usize,
+    }
+
+    impl CancelAfterFirstRead<'_> {
+        /// 「巨大なエントリ」の代わり。打ち切りが効けば 1 回で止まる。
+        const MAX_READS: usize = 1000;
+    }
+
+    impl Read for CancelAfterFirstRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads >= Self::MAX_READS {
+                return Ok(0);
+            }
+            self.reads += 1;
+            // 1 回目を返した直後に「止めて」が来た状況。以後も読めてしまう（＝打ち切りが
+            // 効かなければ末尾まで読み続ける）。
+            self.token.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(buf.len())
+        }
+    }
+
+    /// **検証の途中でもキャンセルが効く**（PR#1649 レビュー P2）。
+    ///
+    /// エントリの開始時にだけ確かめる形だと、巨大なエントリ（ソリッドなら巨大なブロック）
+    /// 1 つを復号し終えるまでキャンセルボタンが効かない——しかもその後、本展開でもう一度
+    /// 復号する。`read` のたびに見ることで同じエントリの途中でも抜けられる。
+    #[test]
+    fn verification_stops_in_the_middle_of_a_single_entry() {
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let mut reader = CancelAfterFirstRead {
+            token: &token,
+            reads: 0,
+        };
+
+        let stopped = drain_for_verification(&mut reader, Some(&token));
+
+        assert!(
+            matches!(stopped, Err(VerifyStop::Cancelled)),
+            "キャンセルとして抜けていない"
+        );
+        assert_eq!(
+            reader.reads, 1,
+            "1 回目の read の後に立てたキャンセルで止まっていない（エントリ末尾まで読んでいる）"
+        );
+    }
+
+    /// キャンセルが立っていなければ末尾（`Ok(0)`）まで読み切る——上の検査が「常に止まる」で
+    /// 緑にならないための対照。
+    #[test]
+    fn verification_reads_to_the_end_when_nothing_cancels() {
+        let data = vec![0u8; 40 * 1024];
+        let mut reader = data.as_slice();
+        assert!(drain_for_verification(&mut reader, None).is_ok());
+        assert!(reader.is_empty(), "末尾まで読み切っていない");
+    }
+
+    /// **暗号化されていない書庫では調達先に一切触れない。**
+    ///
+    /// 触ると、覚えている鍵が無い実装では普通の書庫を展開するたびにプロンプトが出る。
+    /// 「1 周目は必ず鍵なしで試す」という [`with_archive_password`] の契約そのもの。
+    #[test]
+    fn a_plain_archive_never_touches_the_password_source() {
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+            let temp = tempfile::tempdir().unwrap();
+            let src_dir = make_source_tree(temp.path());
+            let archive_path = temp.path().join(format!("plain.{}", format.extension()));
+            let dest = temp.path().join("dest");
+            fs::create_dir_all(&dest).unwrap();
+
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &archive_path,
+                format,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            let source = RecordingPasswordSource::new(&[Some("never used")]);
+            extract_items(
+                &archive_path,
+                &dest,
+                None,
+                CP_UTF8,
+                Some(&source),
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+
+            assert!(
+                source.asked().is_empty(),
+                "{format:?}: 暗号化されていない書庫で鍵を尋ねている"
+            );
+            assert!(source.accepted().is_empty());
+            assert_source_tree_extracted(&dest, format);
+        }
     }
 }

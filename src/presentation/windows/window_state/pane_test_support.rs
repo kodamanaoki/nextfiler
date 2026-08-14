@@ -166,6 +166,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             archive_encoding: Arc::new(
                 crate::application::archive_encoding::ArchiveEncoding::default(),
             ),
+            archive_password: Arc::new(crate::application::archive_password::ArchivePassword::new()),
             dialog_service: dialog_service.clone(),
             view_factory,
             jump_list_publisher: Arc::new(crate::domain::jump_list::NoopJumpListPublisher),

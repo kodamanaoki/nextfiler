@@ -485,6 +485,12 @@ op-run-title = Run
 op-compress-title = Compress
 op-compress-format-label = Format
 op-extract-title = Extract
+
+# Password prompt for encrypted archives (#1397)
+archive-password-title = Enter Password
+archive-password-prompt = "{$name}" is password protected.
+archive-password-retry-prompt = Incorrect password. Enter the password for "{$name}" again.
+archive-password-label = Password
 op-split-title = Split File
 op-split-size-label = Part size
 # Notes shown in parentheses after a preset part size (e.g. "1440 KB (Floppy disk)").
@@ -540,6 +546,9 @@ error-archive = Archive error: {$message}
 archive-nested-too-large = The nested archive is too large to open (limit {$limit} MB): {$name}
 error-archive-entry-too-large = The archive entry exceeds the read limit: {$name}
 error-archive-format-unsupported = Extraction does not support this archive format: {$name}. Open the archive to browse it and copy the contents out.
+error-archive-password-required = This archive is password protected: {$name}
+error-archive-password-incorrect = Incorrect password: {$name}
+error-archive-integrity-failed = The archive contents could not be restored; it may be damaged: {$name}
 error-split-too-many-parts = The part size {$size} would create too many files. Specify a larger size (for example 10MB).
 error-split-parts-missing = A part of the sequence is missing: {$name}
 error-split-parts-ambiguous = More than one part shares this name, so it is unclear which to read: {$name}

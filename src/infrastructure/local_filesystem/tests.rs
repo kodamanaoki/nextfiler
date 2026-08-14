@@ -818,7 +818,7 @@ fn test_extract_items() {
     std::fs::create_dir(&extract_dir).unwrap();
 
     let fs = LocalFileSystem::new();
-    fs.extract_items(&zip_path, &extract_dir, None, None, None)
+    fs.extract_items(&zip_path, &extract_dir, None, None, None, None)
         .expect("Failed to extract items");
 
     let extracted_file = extract_dir.join("hello.txt");
@@ -845,7 +845,7 @@ fn extract_items_uses_the_code_page_given_to_the_filesystem() {
     let dest_932 = temp_dir.path().join("cp932");
     std::fs::create_dir(&dest_932).unwrap();
     LocalFileSystem::with_zip_code_page(932)
-        .extract_items(&zip_path, &dest_932, None, None, None)
+        .extract_items(&zip_path, &dest_932, None, None, None, None)
         .expect("Failed to extract items");
     assert_eq!(
         std::fs::read_to_string(dest_932.join("日本語.txt")).expect("CP932 の名前で書かれていない"),
@@ -859,7 +859,7 @@ fn extract_items_uses_the_code_page_given_to_the_filesystem() {
     let dest_default = temp_dir.path().join("default");
     std::fs::create_dir(&dest_default).unwrap();
     LocalFileSystem::new()
-        .extract_items(&zip_path, &dest_default, None, None, None)
+        .extract_items(&zip_path, &dest_default, None, None, None, None)
         .expect("Failed to extract items");
     let default_names: Vec<String> = std::fs::read_dir(&dest_default)
         .unwrap()
@@ -898,7 +898,7 @@ fn extract_items_uses_the_per_archive_override() {
 
     let dest_overridden = temp_dir.path().join("overridden");
     std::fs::create_dir(&dest_overridden).unwrap();
-    fs.extract_items(&overridden, &dest_overridden, None, None, None)
+    fs.extract_items(&overridden, &dest_overridden, None, None, None, None)
         .expect("Failed to extract items");
     assert_eq!(
         std::fs::read_to_string(dest_overridden.join("日本語.txt"))
@@ -908,7 +908,7 @@ fn extract_items_uses_the_per_archive_override() {
 
     let dest_untouched = temp_dir.path().join("untouched");
     std::fs::create_dir(&dest_untouched).unwrap();
-    fs.extract_items(&untouched, &dest_untouched, None, None, None)
+    fs.extract_items(&untouched, &dest_untouched, None, None, None, None)
         .expect("Failed to extract items");
     let names: Vec<String> = std::fs::read_dir(&dest_untouched)
         .unwrap()
@@ -950,7 +950,7 @@ fn a_per_archive_override_keeps_listing_and_extraction_in_agreement() {
     let dest = temp_dir.path().join("dest");
     std::fs::create_dir(&dest).unwrap();
     LocalFileSystem::with_zip_encoding(encoding.clone())
-        .extract_items(&archive_path, &dest, None, None, None)
+        .extract_items(&archive_path, &dest, None, None, None, None)
         .expect("Failed to extract items");
     let mut extracted: Vec<String> = std::fs::read_dir(&dest)
         .unwrap()

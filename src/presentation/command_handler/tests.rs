@@ -95,6 +95,7 @@ impl TestSetup {
             factory,
             providers,
             Arc::new(crate::application::archive_encoding::ArchiveEncoding::default()),
+            Arc::new(crate::application::archive_password::ArchivePassword::new()),
             notifier,
             Arc::new(crate::application::job_manager::NoopListDirectoryNotifier),
             Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
