@@ -572,19 +572,23 @@ fn verify_7z_password(
     let mut failed = false;
     let walked = reader.for_each_entries(
         &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
-            if check_cancellation(cancellation_token).is_err() {
-                cancelled = true;
-                return Ok(false);
-            }
             if entry.is_directory() {
                 return Ok(true);
             }
             // **`take` しない。** 末尾まで読み切って初めて CRC が照合される。
-            if std::io::copy(body, &mut std::io::sink()).is_err() {
-                failed = true;
-                return Ok(false);
+            // キャンセルは `read` のたびに見る——エントリの開始時だけだと、巨大なエントリ
+            // （ソリッドなら巨大なブロック）1 つを復号し終えるまでボタンが効かない。
+            match drain_for_verification(body, cancellation_token) {
+                Ok(()) => Ok(true),
+                Err(VerifyStop::Cancelled) => {
+                    cancelled = true;
+                    Ok(false)
+                }
+                Err(VerifyStop::Failed) => {
+                    failed = true;
+                    Ok(false)
+                }
             }
-            Ok(true)
         },
     );
 
@@ -595,6 +599,41 @@ fn verify_7z_password(
         return Err(AppError::ArchivePasswordIncorrect(archive_name(src)));
     }
     Ok(())
+}
+
+/// [`drain_for_verification`] が途中で止まった理由。
+///
+/// **キャンセルと復号の失敗を混ぜない。** 混ぜると、利用者が止めただけなのに「パスワードが
+/// 違います」を出して尋ね直してしまう。
+enum VerifyStop {
+    Cancelled,
+    Failed,
+}
+
+/// 検証のために `reader` を**末尾まで**読み捨てる（#1397 / PR#1649 レビュー P2）。
+///
+/// 末尾まで読むこと自体が検証である——ZIP の AES は認証コード、ZipCrypto と 7z は CRC が
+/// **最後まで読んで初めて**照合されるので、途中で打ち切ると誤った鍵を成功と誤判定する。
+///
+/// キャンセルは**読み取りのたび**に見る。エントリの開始時だけだと、巨大なエントリ 1 件を
+/// 復号し終えるまでキャンセルボタンが効かない（しかもその後、本展開でもう一度復号する）。
+fn drain_for_verification(
+    reader: &mut dyn Read,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), VerifyStop> {
+    // 展開ループの `io::copy` と同じ粒度で回す。
+    let mut buffer = [0u8; 8192];
+    loop {
+        if check_cancellation(cancellation_token).is_err() {
+            return Err(VerifyStop::Cancelled);
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(VerifyStop::Failed),
+        }
+    }
 }
 
 /// この 7z が中身を AES256 で暗号化しているか（#1397）。
@@ -639,9 +678,14 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     // のはこのため——`password.is_none()` のときだけの走査では「要るかどうか」しか見ていない。
     //
     // 暗号化フラグは中央ディレクトリに平文で入っているので `by_index_raw`（復号を一切試みない
-    // 入口）で読める。鍵の可否は `by_index_decrypt` が**リーダーを組む時点**で判定する
-    // （AES はパスワード検証値 2 バイト、ZipCrypto は CRC 由来の 1 バイト）ので、**伸長は 1 バイトも
-    // 起こらない**。読んだヘッダーは直後の展開ループも読むため、増えるのはヘッダー読みの往復だけ。
+    // 入口）で読める。ここまでは伸長を伴わない。
+    //
+    // **可否は「リーダーを組めるか」では足りない**（PR#1649 レビュー P1 再指摘）。`by_index_decrypt`
+    // が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけなので、
+    // 誤った鍵をそれぞれ 1/65536・1/256 で受理する。**ZipCrypto の 1/256 は現実に起きる**確率で、
+    // 通過すると先行する平文エントリを書いてから本文の CRC 不一致で落ちる＝塞いだはずの部分出力が
+    // そのまま戻る。**末尾まで読み捨てて**（AES は認証コード、ZipCrypto は CRC が照合される）
+    // 初めて可否が決まる。代償は暗号化エントリを伸長し直す 1 周ぶんで、払うのは鍵が要る書庫だけ。
     for i in 0..ctx.total_items {
         let encrypted = archive
             .by_index_raw(i)
@@ -653,10 +697,16 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         let Some(password) = password else {
             return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
         };
-        // リーダーを組めるかだけを見る（中身は読まない）。組めなければ鍵が違う。
-        archive
+        let mut entry = archive
             .by_index_decrypt(i, password.as_bytes())
             .map_err(|e| zip_utils::password_error(e, req.src))?;
+        match drain_for_verification(&mut entry, req.cancellation_token) {
+            Ok(()) => {}
+            Err(VerifyStop::Cancelled) => return Err(AppError::OperationCancelled),
+            Err(VerifyStop::Failed) => {
+                return Err(AppError::ArchivePasswordIncorrect(archive_name(req.src)));
+            }
+        }
     }
 
     let mut processed = 0;
@@ -2463,6 +2513,147 @@ mod tests {
             "誤った鍵で中身を書き出している: {:?}",
             extracted_relative_paths(&dest)
         );
+    }
+
+    /// **パスワード検証値を通っても、末尾まで読めなければ書き出さない**（PR#1649 レビュー P1 再指摘）。
+    ///
+    /// `by_index_decrypt` が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトの
+    /// パスワード検証値だけなので、誤った鍵をそれぞれ 1/65536・1/256 で受理する。**受理された
+    /// あとに落ちる**経路が塞がっていないと、先行する平文エントリを書いてから本文の照合で
+    /// 落ちる＝部分出力が戻る。
+    ///
+    /// 衝突する鍵を狙って作るのは確率的で試験にならないので、**同じ状態を本文の破損で作る**:
+    /// 鍵は正しいまま暗号文を 1 バイト壊すと、構築は通り、末尾の認証コードで落ちる。
+    /// つまり「構築が通った後に落ちる」経路そのものを固定している。
+    #[test]
+    fn an_entry_that_fails_after_the_verifier_byte_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("corrupt.zip");
+
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("plain.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"Plain").unwrap();
+            writer
+                .start_file(
+                    "secret.txt",
+                    SimpleFileOptions::default()
+                        // 圧縮すると壊した 1 バイトが伸長エラーになり、認証コードまで届かない。
+                        // 見たいのは「末尾の照合で落ちる」経路なので格納にする。
+                        .compression_method(zip::CompressionMethod::Stored)
+                        .with_aes_encryption(zip::AesMode::Aes256, "hunter2"),
+                )
+                .unwrap();
+            writer.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+
+        // 暗号文の途中（ヘッダーでも中央ディレクトリでもない位置）を 1 バイト反転する。
+        let mut bytes = fs::read(&archive_path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xFF;
+        fs::write(&archive_path, &bytes).unwrap();
+
+        // 前提: 鍵は正しいので**リーダーの構築は通る**（＝検証値だけでは弾けない状態）。
+        {
+            let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+            assert!(
+                archive.by_index_decrypt(1, b"hunter2").is_ok(),
+                "構築の時点で弾かれている（この検査が「構築後に落ちる」経路を試せていない）"
+            );
+        }
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = RecordingPasswordSource::new(&[Some("hunter2"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            result.is_err(),
+            "末尾の照合に失敗したのに成功で戻っている: {result:?}"
+        );
+        assert!(
+            source.accepted().is_empty(),
+            "末尾まで確かめずに鍵を「通った」として覚えている"
+        );
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "先行する平文エントリが書き出されている: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// 1 回目の `read` の後にキャンセルを立てる、決定的な `Read`。
+    ///
+    /// **末尾を持たせてある**（`MAX_READS` で `Ok(0)`）。持たせないと、打ち切りが効かない実装で
+    /// テストが**止まらずハングする**——赤くはなるが失敗の形が読めない。
+    struct CancelAfterFirstRead<'a> {
+        token: &'a std::sync::atomic::AtomicBool,
+        reads: usize,
+    }
+
+    impl CancelAfterFirstRead<'_> {
+        /// 「巨大なエントリ」の代わり。打ち切りが効けば 1 回で止まる。
+        const MAX_READS: usize = 1000;
+    }
+
+    impl Read for CancelAfterFirstRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.reads >= Self::MAX_READS {
+                return Ok(0);
+            }
+            self.reads += 1;
+            // 1 回目を返した直後に「止めて」が来た状況。以後も読めてしまう（＝打ち切りが
+            // 効かなければ末尾まで読み続ける）。
+            self.token.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(buf.len())
+        }
+    }
+
+    /// **検証の途中でもキャンセルが効く**（PR#1649 レビュー P2）。
+    ///
+    /// エントリの開始時にだけ確かめる形だと、巨大なエントリ（ソリッドなら巨大なブロック）
+    /// 1 つを復号し終えるまでキャンセルボタンが効かない——しかもその後、本展開でもう一度
+    /// 復号する。`read` のたびに見ることで同じエントリの途中でも抜けられる。
+    #[test]
+    fn verification_stops_in_the_middle_of_a_single_entry() {
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let mut reader = CancelAfterFirstRead {
+            token: &token,
+            reads: 0,
+        };
+
+        let stopped = drain_for_verification(&mut reader, Some(&token));
+
+        assert!(
+            matches!(stopped, Err(VerifyStop::Cancelled)),
+            "キャンセルとして抜けていない"
+        );
+        assert_eq!(
+            reader.reads, 1,
+            "1 回目の read の後に立てたキャンセルで止まっていない（エントリ末尾まで読んでいる）"
+        );
+    }
+
+    /// キャンセルが立っていなければ末尾（`Ok(0)`）まで読み切る——上の検査が「常に止まる」で
+    /// 緑にならないための対照。
+    #[test]
+    fn verification_reads_to_the_end_when_nothing_cancels() {
+        let data = vec![0u8; 40 * 1024];
+        let mut reader = data.as_slice();
+        assert!(drain_for_verification(&mut reader, None).is_ok());
+        assert!(reader.is_empty(), "末尾まで読み切っていない");
     }
 
     /// **暗号化されていない書庫では調達先に一切触れない。**
