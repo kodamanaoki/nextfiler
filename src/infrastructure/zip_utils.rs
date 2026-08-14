@@ -2,6 +2,38 @@ use crate::infrastructure::code_page;
 use crate::infrastructure::dos_time;
 use std::time::SystemTime;
 
+/// `zip` クレートのエラーのうち、**鍵に関するものだけを型へ載せ替える**（#1397）。
+///
+/// 汎用の [`AppError::ArchiveError`] に混ぜてはいけない。呼び出し側はこの 2 つでしか尋ね
+/// 直さないので、鍵の誤りを汎用エラーへ落とすと、打ち間違いが「書庫が壊れています」になって
+/// 再入力の機会が消える。
+///
+/// **閲覧側（`ZipArchiveProvider`）と展開側（`local_filesystem::archive`）が共有する。**
+/// 片方だけに置くと、同じ書庫で「一覧は鍵を要求するのに展開は破損と言う」ようにずれる
+/// ——[`decode_entry_name`] を共有しているのと同じ理由（#1283）。
+///
+/// [`AppError::ArchiveError`]: crate::domain::error::AppError::ArchiveError
+pub fn password_error(
+    error: zip::result::ZipError,
+    archive_path: &std::path::Path,
+) -> crate::domain::error::AppError {
+    use crate::domain::error::AppError;
+    use zip::result::ZipError;
+
+    // 載せるのはファイル名だけ（ダイアログ・トーストがどの書庫かを示せればよい）。
+    let name = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match error {
+        ZipError::UnsupportedArchive(message) if message == ZipError::PASSWORD_REQUIRED => {
+            AppError::ArchivePasswordRequired(name)
+        }
+        ZipError::InvalidPassword => AppError::ArchivePasswordIncorrect(name),
+        other => AppError::ArchiveError(other.to_string()),
+    }
+}
+
 /// ZIPのエントリ名からMacOS固有のメタデータ（__MACOSX/等）かどうかを判定する
 pub fn is_macosx_metadata(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name == "__MACOSX"

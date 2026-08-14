@@ -93,30 +93,9 @@ impl ZipArchiveProvider {
             Some(password) => archive.by_index_decrypt(index, password.as_bytes()),
             None => archive.by_index(index),
         }
-        .map_err(|e| map_password_error(e, archive_path))?;
+        .map_err(|e| zip_utils::password_error(e, archive_path))?;
 
         read_prefix(file, limit)
-    }
-}
-
-/// `zip` クレートのエラーのうち、鍵に関するものを型へ載せ替える（#1397）。
-///
-/// 汎用の [`AppError::ArchiveError`] に混ぜると、呼び出し側が「鍵が足りない」と「書庫が
-/// 壊れている」を区別できず、案内も再試行も出せない（展開側の `map_zip_password_error` と
-/// 同じ理由。あちらは書庫全体、こちらはエントリ 1 件の入口）。
-fn map_password_error(error: zip::result::ZipError, archive_path: &Path) -> AppError {
-    use zip::result::ZipError;
-
-    let name = archive_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match error {
-        ZipError::UnsupportedArchive(message) if message == ZipError::PASSWORD_REQUIRED => {
-            AppError::ArchivePasswordRequired(name)
-        }
-        ZipError::InvalidPassword => AppError::ArchivePasswordIncorrect(name),
-        other => AppError::ArchiveError(other.to_string()),
     }
 }
 

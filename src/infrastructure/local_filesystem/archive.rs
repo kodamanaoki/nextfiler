@@ -529,38 +529,6 @@ impl<'a> ExtractRequest<'a> {
     }
 }
 
-/// `zip` クレートのエラーを、鍵の問題かどうかで振り分ける（#1397）。
-///
-/// **文言のためだけの区別ではない。** 呼び出し側（[`with_archive_password`]）はこの 2 つで
-/// しか尋ね直さないので、鍵の誤りを汎用の [`AppError::ArchiveError`] へ落とすと、
-/// 打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
-fn map_zip_password_error(error: zip::result::ZipError, src: &Path) -> AppError {
-    use zip::result::ZipError;
-
-    match error {
-        ZipError::UnsupportedArchive(message) if message == ZipError::PASSWORD_REQUIRED => {
-            AppError::ArchivePasswordRequired(archive_name(src))
-        }
-        ZipError::InvalidPassword => AppError::ArchivePasswordIncorrect(archive_name(src)),
-        other => AppError::ArchiveError(other.to_string()),
-    }
-}
-
-/// `sevenz-rust2` のエラーを、鍵の問題かどうかで振り分ける（#1397）。
-///
-/// 7z は**ヘッダー自体を暗号化できる**（7-Zip の `-mhe=on`。`sevenz-rust2` の
-/// `set_encrypt_header` は既定で有効）ため、鍵の要否は開いた時点で判明することも、
-/// 中身を読み始めてから判明することもある。どちらの経路も同じ 2 つへ落とす。
-fn map_sevenz_password_error(error: sevenz_rust2::Error, src: &Path) -> AppError {
-    use sevenz_rust2::Error;
-
-    match error {
-        Error::PasswordRequired => AppError::ArchivePasswordRequired(archive_name(src)),
-        Error::MaybeBadPassword(_) => AppError::ArchivePasswordIncorrect(archive_name(src)),
-        other => AppError::ArchiveError(other.to_string()),
-    }
-}
-
 /// この 7z が中身を AES256 で暗号化しているか（#1397）。
 ///
 /// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::open` の成否では
@@ -588,7 +556,7 @@ fn verify_7z_password(src: &Path, password: &str) -> Result<(), AppError> {
     const PROBE_BYTES: u64 = 4096;
 
     let mut reader = ArchiveReader::open(src, Password::new(password))
-        .map_err(|e| map_sevenz_password_error(e, src))?;
+        .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
 
     let mut probe_failed: Option<std::io::Error> = None;
     let walked = reader.for_each_entries(
@@ -642,6 +610,10 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     // **鍵の要否は書き出す前に決める**（#1397）。エントリを進みながら気付くと、そこまでに
     // 展開したファイルを残したまま再試行で全部書き直すことになる。暗号化フラグは中央
     // ディレクトリに平文で入っているので、`by_index_raw`（復号を一切試みない入口）で読める。
+    //
+    // 一部だけ暗号化された ZIP のためだけの走査ではない——**全体が暗号化された書庫でも
+    // 「1 件目で落ちる」に頼らない**ためのもので、直後の展開ループが同じヘッダーを読む以上、
+    // 増えるのはヘッダー読みの往復だけ（展開そのもの＝伸長と書き出しは 1 回のまま）。
     if password.is_none() {
         for i in 0..ctx.total_items {
             let encrypted = archive
@@ -662,7 +634,7 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             Some(password) => archive.by_index_decrypt(i, password.as_bytes()),
             None => archive.by_index(i),
         }
-        .map_err(|e| map_zip_password_error(e, req.src))?;
+        .map_err(|e| zip_utils::password_error(e, req.src))?;
         let name = zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page);
         let size = entry.size();
         // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
@@ -687,8 +659,8 @@ fn extract_7z(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), Ap
     use sevenz_rust2::{ArchiveReader, Password};
 
     let key = password.map_or_else(Password::empty, Password::new);
-    let mut reader =
-        ArchiveReader::open(req.src, key).map_err(|e| map_sevenz_password_error(e, req.src))?;
+    let mut reader = ArchiveReader::open(req.src, key)
+        .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
 
     // ヘッダーが平文でも中身は暗号化されていることがある。鍵の要否も可否も**書き出す前に**
     // 決める（進みながら気付くと、そこまでのファイルを残したまま再試行で書き直すことになる）。
@@ -743,7 +715,7 @@ fn extract_7z(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), Ap
     }
     // 鍵が違えば復号はここで落ちる（ヘッダーが平文の書庫）。開いた時点の失敗と同じ 2 つへ
     // 振り分けないと、打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
-    walked.map_err(|e| map_sevenz_password_error(e, req.src))?;
+    walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
     Ok(())
 }
 

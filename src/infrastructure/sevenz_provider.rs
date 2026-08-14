@@ -33,11 +33,18 @@ impl SevenZArchiveProvider {
     }
 }
 
-/// `sevenz-rust2` のエラーのうち、鍵に関するものを型へ載せ替える（#1397）。
+/// `sevenz-rust2` のエラーのうち、**鍵に関するものだけを型へ載せ替える**（#1397）。
 ///
 /// 汎用の [`AppError::ArchiveError`] に混ぜると、`archive://` を開けなかった合流点が
 /// 「鍵が要る」を見分けられず、プロンプトを出して開き直す経路が成立しない。
-fn map_password_error(error: sevenz_rust2::Error, archive_path: &Path) -> AppError {
+///
+/// 7z は**ヘッダー自体を暗号化できる**（7-Zip の `-mhe=on`。`sevenz-rust2` の
+/// `set_encrypt_header` は既定で有効）ため、鍵の要否は開いた時点で判明することも、中身を
+/// 読み始めてから判明することもある。どちらの経路も同じ 2 つへ落とす。
+///
+/// **閲覧側（ここ）と展開側（`local_filesystem::archive`）が共有する。** 片方だけに置くと、
+/// 同じ書庫で「一覧は鍵を要求するのに展開は破損と言う」ようにずれる。
+pub(crate) fn password_error(error: sevenz_rust2::Error, archive_path: &Path) -> AppError {
     use sevenz_rust2::Error;
 
     let name = archive_path
@@ -62,7 +69,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| map_password_error(e, archive_path))?;
+            .map_err(|e| password_error(e, archive_path))?;
 
         let entries = reader
             .archive()
@@ -95,7 +102,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| map_password_error(e, archive_path))?;
+            .map_err(|e| password_error(e, archive_path))?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_dir = target_dir.trim_end_matches('/').to_string();
@@ -218,7 +225,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let mut reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| map_password_error(e, archive_path))?;
+            .map_err(|e| password_error(e, archive_path))?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;
@@ -241,7 +248,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
         limit: u64,
     ) -> Result<Vec<u8>, AppError> {
         let mut reader = ArchiveReader::open(archive_path, self.key(archive_path))
-            .map_err(|e| map_password_error(e, archive_path))?;
+            .map_err(|e| password_error(e, archive_path))?;
 
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let original_name = find_original_name(&reader, &path_str)?;

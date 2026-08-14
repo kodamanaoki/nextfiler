@@ -88,6 +88,37 @@ mod tests {
         assert_eq!(seen.as_slice(), &[conflict]);
     }
 
+    /// パスワードを尋ねる要求はダイアログへそのまま届く（#1397）。
+    #[test]
+    fn the_archive_name_and_retry_flag_reach_the_dialog() {
+        let service = std::sync::Arc::new(MockDialogService::new());
+        service.push_archive_password_result(Some("hunter2".to_string()));
+        let delegate = Win32JobUiDelegate::new(service.clone(), HWND(std::ptr::dangling_mut()));
+
+        assert_eq!(
+            delegate.ask_archive_password("secret.zip", true),
+            Some("hunter2".to_string())
+        );
+        assert_eq!(
+            service.archive_password_calls.lock().unwrap().as_slice(),
+            &[("secret.zip".to_string(), true)]
+        );
+    }
+
+    /// **ウィンドウが無ければ尋ねずに中断する**（#1397）。
+    ///
+    /// 上書きの既定（`Overwrite`）と違い、鍵に「無難な既定」は無い。空文字を返して先へ
+    /// 進めると、暗号化書庫を鍵なしで開こうとして失敗する経路が余計に 1 往復増える。
+    #[test]
+    fn a_missing_window_never_asks_for_a_password() {
+        let service = std::sync::Arc::new(MockDialogService::new());
+        service.push_archive_password_result(Some("never used".to_string()));
+        let delegate = Win32JobUiDelegate::new(service.clone(), HWND(std::ptr::null_mut()));
+
+        assert_eq!(delegate.ask_archive_password("secret.zip", false), None);
+        assert!(service.archive_password_calls.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn a_missing_window_overwrites_without_asking() {
         // HWND 未確定（ヘッドレス相当）では尋ねる相手がいないので、ダイアログは開かない。
