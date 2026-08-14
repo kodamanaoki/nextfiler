@@ -693,10 +693,18 @@ impl DirectoryListingController {
     ///
     /// 1 回の失敗につきプロンプトは 1 回で、開き直すのは利用者が入力を確定したときだけ。
     /// 間違え続ければ何度でも訊かれるが、毎回クリックを挟むので自動では回らない。
+    ///
+    /// # 失敗したタブがそのペインのアクティブでなければ何もしない
+    ///
+    /// 開き直しに使う [`NavigationController::navigate_to_path`] が動かすのは**そのペインの
+    /// アクティブタブ**で、失敗した `tab_idx` を指定して投げ直す入口は無い（PR#1649 レビュー P2）。
+    /// タブ A で暗号化書庫を開き、列挙中にタブ B へ切り替えると、A の失敗で出したプロンプトの
+    /// 答えで **B が A の行き先へ飛ぶ**。鍵は預かるので、そのタブへ戻って開き直せば効く。
     fn ask_and_retry_with_password(
         state: &mut WindowState,
         window: HWND,
         pane_idx: usize,
+        tab_idx: usize,
         requested_path: &VirtualPath,
         error: &AppError,
     ) -> bool {
@@ -707,6 +715,9 @@ impl DirectoryListingController {
         let VirtualPath::Archive { archive_path, .. } = requested_path else {
             return false;
         };
+        if state.ui.pane_manager.panes[pane_idx].active_tab_index != tab_idx {
+            return false;
+        }
         let Some(archive) = ArchiveEncodingController::root_archive(archive_path) else {
             return false;
         };
@@ -813,7 +824,15 @@ impl DirectoryListingController {
             Err(
                 ref e @ (AppError::ArchivePasswordRequired(_)
                 | AppError::ArchivePasswordIncorrect(_)),
-            ) if Self::ask_and_retry_with_password(state, window, pane_idx, &requested_path, e) => {
+            ) if Self::ask_and_retry_with_password(
+                state,
+                window,
+                pane_idx,
+                tab_idx,
+                &requested_path,
+                e,
+            ) =>
+            {
                 return;
             }
             Err(e) => {
@@ -1920,6 +1939,53 @@ mod tests {
         assert!(
             !errors.contains(&reported),
             "尋ね直せたのに元の失敗をそのまま報告している: {errors:?}"
+        );
+    }
+
+    /// **失敗したタブがアクティブでなければ尋ねない**（PR#1649 レビュー P2）。
+    ///
+    /// 開き直しに使う `navigate_to_path` が動かすのは**そのペインのアクティブタブ**なので、
+    /// タブ A の列挙中に B へ切り替えていると、A の失敗で出したプロンプトの答えで **B が
+    /// A の行き先へ飛ぶ**。尋ねずに従来のエラーへ落とし、そのタブへ戻ってから開き直させる。
+    #[test]
+    fn a_background_tab_failure_never_prompts() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        // タブ A（index 0）で列挙中に、タブ B（index 1）へ切り替える。
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0].tabs[0].in_flight_listing = Some(job);
+        let added = state.ui.pane_manager.panes[0]
+            .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
+        state.ui.pane_manager.panes[0].active_tab_index = added;
+        assert_ne!(added, 0, "タブが増えていない（この検査が空回りする）");
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: encrypted_archive_path(),
+                result: Err(AppError::ArchivePasswordRequired("secret.7z".to_string())),
+            },
+        );
+
+        assert!(
+            dialogs.archive_password_calls.lock().unwrap().is_empty(),
+            "非アクティブタブの失敗でプロンプトが出ている（答えが別タブを動かす）"
+        );
+        assert!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\secret.7z"))
+                .is_none()
         );
     }
 

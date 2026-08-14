@@ -529,12 +529,7 @@ impl<'a> ExtractRequest<'a> {
     }
 }
 
-/// この 7z が中身を AES256 で暗号化しているか（#1397）。
-///
-/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::open` の成否では
-/// 鍵の要否が分からない。ブロックのコーダー連鎖に暗号化メソッドが混ざっているかで判定し、
-/// 何も書き出す前に返せるようにする。
-/// 復号を**書き出す前に**試して、鍵が通るか確かめる（#1397）。
+/// 復号を**書き出す前に**最後まで試して、鍵が通るか確かめる（#1397）。
 ///
 /// 7z は ZIP と違い、鍵の可否が「開いた時点」では分からない形がある。ヘッダーが平文の書庫は
 /// 誤った鍵でも `ArchiveReader::open` が通り、**中身を読み始めて初めて**壊れたストリームとして
@@ -547,37 +542,66 @@ impl<'a> ExtractRequest<'a> {
 /// **本物の I/O エラー**まで鍵のせいにして、プロンプトが出続ける。そこで判定をここへ隔離し、
 /// 通った後の失敗は本物として扱えるようにする。
 ///
-/// 読むのは先頭エントリの**冒頭だけ**。鍵が違えば AES の出力は乱数同然で、LZMA2 の
-/// デコーダーはヘッダーの解釈で落ちる。全量を復号し直す必要は無い。
-fn verify_7z_password(src: &Path, password: &str) -> Result<(), AppError> {
+/// # 冒頭だけでは判定にならない（PR#1649 レビュー P1）
+///
+/// **全エントリを最後まで sink へ流す。** 先頭の数 KiB で打ち切る形にしていたが、それでは
+/// 誤った鍵を**成功と誤判定する**:
+///
+/// - 誤鍵で復号した AES の出力は乱数同然だが、**伸長を伴わない格納（`Copy`）**では読み違える
+///   デコーダーが無いので、何バイト読んでもエラーにならない。壊れているかどうかを言えるのは
+///   末尾まで読んで照合される **CRC** だけで、途中で打ち切るとその照合に届かない。
+/// - ブロックが複数あり**先頭が非暗号化**の書庫では、先頭エントリを読んでも鍵に一切触れない。
+///
+/// 代償は暗号化された 7z を**復号し直す 1 周ぶん**（書き出しは 1 回のまま）。払うのは鍵が要る
+/// 書庫だけで、その代わり誤った鍵で 1 バイトも書かずに済む。
+///
+/// なお **CRC を持たない 7z は、この検査でも誤鍵を検出できない**（照合するものが無い）。
+/// ヘッダー暗号化（`-mhe=on`）の書庫はヘッダー自体が鍵を検証するのでそちらは影響しない。
+fn verify_7z_password(
+    src: &Path,
+    password: &str,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
     use sevenz_rust2::{ArchiveReader, Password};
-
-    /// 判定に読むバイト数。デコーダーがヘッダーを解釈するには足りる。
-    const PROBE_BYTES: u64 = 4096;
 
     let mut reader = ArchiveReader::open(src, Password::new(password))
         .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
 
-    let mut probe_failed: Option<std::io::Error> = None;
+    // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
+    let mut cancelled = false;
+    let mut failed = false;
     let walked = reader.for_each_entries(
         &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
+            if check_cancellation(cancellation_token).is_err() {
+                cancelled = true;
+                return Ok(false);
+            }
             if entry.is_directory() {
                 return Ok(true);
             }
-            if let Err(e) = std::io::copy(&mut body.take(PROBE_BYTES), &mut std::io::sink()) {
-                probe_failed = Some(e);
+            // **`take` しない。** 末尾まで読み切って初めて CRC が照合される。
+            if std::io::copy(body, &mut std::io::sink()).is_err() {
+                failed = true;
+                return Ok(false);
             }
-            // 1 件見れば十分（ソリッドでも先頭の復号が通れば鍵は正しい）。
-            Ok(false)
+            Ok(true)
         },
     );
 
-    if probe_failed.is_some() || walked.is_err() {
+    if cancelled {
+        return Err(AppError::OperationCancelled);
+    }
+    if failed || walked.is_err() {
         return Err(AppError::ArchivePasswordIncorrect(archive_name(src)));
     }
     Ok(())
 }
 
+/// この 7z が中身を AES256 で暗号化しているか（#1397）。
+///
+/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::open` の成否では
+/// 鍵の要否が分からない。ブロックのコーダー連鎖に暗号化メソッドが混ざっているかで判定し、
+/// 何も書き出す前に返せるようにする。
 fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
     archive.blocks.iter().any(|block| {
         block.ordered_coder_iter().any(|(_, coder)| {
@@ -607,23 +631,32 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
     let ctx = req.context(archive.len());
 
-    // **鍵の要否は書き出す前に決める**（#1397）。エントリを進みながら気付くと、そこまでに
-    // 展開したファイルを残したまま再試行で全部書き直すことになる。暗号化フラグは中央
-    // ディレクトリに平文で入っているので、`by_index_raw`（復号を一切試みない入口）で読める。
+    // **鍵の要否も可否も書き出す前に決める**（#1397 / PR#1649 レビュー P1）。
     //
-    // 一部だけ暗号化された ZIP のためだけの走査ではない——**全体が暗号化された書庫でも
-    // 「1 件目で落ちる」に頼らない**ためのもので、直後の展開ループが同じヘッダーを読む以上、
-    // 増えるのはヘッダー読みの往復だけ（展開そのもの＝伸長と書き出しは 1 回のまま）。
-    if password.is_none() {
-        for i in 0..ctx.total_items {
-            let encrypted = archive
-                .by_index_raw(i)
-                .map(|entry| entry.encrypted())
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            if encrypted {
-                return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
-            }
+    // 進みながら気付くと、そこまでに展開したファイルを残したまま終わる。特に**平文エントリの
+    // 後ろに暗号化エントリがある混在 ZIP**では、誤った鍵で先行ファイルを展開（既存宛先なら
+    // 上書きも）してから落ち、再入力をキャンセルしても部分出力が残る。**鍵ありのときも走らせる**
+    // のはこのため——`password.is_none()` のときだけの走査では「要るかどうか」しか見ていない。
+    //
+    // 暗号化フラグは中央ディレクトリに平文で入っているので `by_index_raw`（復号を一切試みない
+    // 入口）で読める。鍵の可否は `by_index_decrypt` が**リーダーを組む時点**で判定する
+    // （AES はパスワード検証値 2 バイト、ZipCrypto は CRC 由来の 1 バイト）ので、**伸長は 1 バイトも
+    // 起こらない**。読んだヘッダーは直後の展開ループも読むため、増えるのはヘッダー読みの往復だけ。
+    for i in 0..ctx.total_items {
+        let encrypted = archive
+            .by_index_raw(i)
+            .map(|entry| entry.encrypted())
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        if !encrypted {
+            continue;
         }
+        let Some(password) = password else {
+            return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
+        };
+        // リーダーを組めるかだけを見る（中身は読まない）。組めなければ鍵が違う。
+        archive
+            .by_index_decrypt(i, password.as_bytes())
+            .map_err(|e| zip_utils::password_error(e, req.src))?;
     }
 
     let mut processed = 0;
@@ -667,7 +700,7 @@ fn extract_7z(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), Ap
     if sevenz_is_encrypted(reader.archive()) {
         match password {
             None => return Err(AppError::ArchivePasswordRequired(archive_name(req.src))),
-            Some(password) => verify_7z_password(req.src, password)?,
+            Some(password) => verify_7z_password(req.src, password, req.cancellation_token)?,
         }
     }
 
@@ -2268,6 +2301,168 @@ mod tests {
                 "{extension}: 中断したのに展開先へ何か書かれた"
             );
         }
+    }
+
+    /// 平文エントリ `plain.txt` の**後ろに**暗号化エントリ `secret.txt` を置いた ZIP を作る。
+    ///
+    /// 誤った鍵で「先行ファイルだけ展開して落ちる」を再現できる唯一の形。
+    fn make_mixed_zip(path: &Path, password: &str) {
+        let file = File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("plain.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"Plain").unwrap();
+        writer
+            .start_file(
+                "secret.txt",
+                SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password),
+            )
+            .unwrap();
+        writer.write_all(b"Top Secret").unwrap();
+        writer.finish().unwrap();
+
+        // 前提: 平文が先・暗号化が後（順序が逆だと「先行ファイルを書いてから落ちる」を試せない）。
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert!(!archive.by_index_raw(0).unwrap().encrypted());
+        assert!(archive.by_index_raw(1).unwrap().encrypted());
+    }
+
+    /// **誤った鍵では 1 バイトも書き出さない**（PR#1649 レビュー P1）。
+    ///
+    /// 平文エントリが先にある ZIP では、鍵の可否を書き出しながら確かめる実装だと
+    /// `plain.txt` を展開（既存宛先なら上書きも）してから落ちる。再入力をキャンセルすると
+    /// **部分出力が残ったまま**になるので、可否は書き出す前に決めきる必要がある。
+    #[test]
+    fn a_wrong_password_writes_nothing_even_when_plain_entries_come_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("mixed.zip");
+        make_mixed_zip(&archive_path, "hunter2");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 誤った鍵しか出さない調達先＝利用者が 1 回間違えて中断した状況。
+        let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "中断は ArchivePasswordRequired で終わるべき: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false, true],
+            "誤った鍵の後は「再入力」として尋ね直すべき"
+        );
+        assert!(source.accepted().is_empty());
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "誤った鍵で先行する平文エントリが展開されている: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// 正しい鍵なら混在 ZIP も両方そろって展開される（上の検査が「常に空」で緑にならないこと）。
+    #[test]
+    fn a_mixed_zip_extracts_both_entries_with_the_right_password() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("mixed.zip");
+        make_mixed_zip(&archive_path, "hunter2");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let source = RecordingPasswordSource::new(&[Some("hunter2")]);
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        )
+        .expect("正しい鍵で展開できるべき");
+
+        assert_eq!(fs::read_to_string(dest.join("plain.txt")).unwrap(), "Plain");
+        assert_eq!(
+            fs::read_to_string(dest.join("secret.txt")).unwrap(),
+            "Top Secret"
+        );
+    }
+
+    /// **伸長を伴わない格納（`Copy`）でも誤鍵を検出する**（PR#1649 レビュー P1）。
+    ///
+    /// 誤鍵で復号した AES の出力は乱数同然だが、`Copy` には読み違えるデコーダーが無いので
+    /// 何バイト読んでもエラーにならない。壊れているかを言えるのは**末尾まで読んで照合される
+    /// CRC** だけで、検証を冒頭数 KiB で打ち切ると**誤鍵が成功と誤判定される**。
+    #[test]
+    fn a_wrong_password_is_detected_in_a_stored_7z_without_a_decoder() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        // 打ち切り位置（かつての 4 KiB）より確実に長くする。
+        fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("stored.7z");
+
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            // ヘッダーは平文（暗号化すると開いた時点で鍵が検証されてしまい、中身側の
+            // 判定を試せない）。中身は AES のみ＝伸長は挟まない。
+            writer.set_encrypt_header(false);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // 前提: 鍵なしで開けてしまう（＝開いた時点では鍵を検証していない書庫）。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
+            "ヘッダーが暗号化されている。中身側の判定を試せていない"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchivePasswordRequired(_))),
+            "誤った鍵が通ってしまった: {result:?}"
+        );
+        assert!(
+            source.accepted().is_empty(),
+            "誤った鍵を「通った」として覚えている"
+        );
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "誤った鍵で中身を書き出している: {:?}",
+            extracted_relative_paths(&dest)
+        );
     }
 
     /// **暗号化されていない書庫では調達先に一切触れない。**
