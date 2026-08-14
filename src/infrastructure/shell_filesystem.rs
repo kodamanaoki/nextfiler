@@ -18,13 +18,15 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToFileTime;
 use windows::Win32::System::SystemServices::{
-    SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_SYSTEM,
+    SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN,
+    SFGAO_SYSTEM,
 };
 use windows::Win32::System::Variant::PSTF_UTC;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEFORUI,
+    BHID_EnumItems, BHID_SFObject, IEnumShellItems, IShellFolder, IShellFolder2, IShellItem,
+    IShellItem2, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEFORUI,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -34,8 +36,19 @@ use windows::core::{Interface, PCWSTR};
 /// 無効化する問い合わせビットや、`SFGAO_HASSUBFOLDER` のように解決が高価なビットが混ざるうえ、
 /// `GetAttributes` は**マスクに含めたビットしか返さない**ため、マスクを広げること自体が
 /// 「使わないビットが `attributes` に紛れ込む」経路になる（#1564）。
-const SFGAO_QUERY_MASK: u32 =
+const SFGAO_QUERY_MASK: u32 = SFGAO_ATTRIBUTE_MASK | SFGAO_CLASSIFY_ONLY_MASK;
+
+/// [`sfgao_to_file_attributes`] が `FILE_ATTRIBUTE_*` へ写すビット。等式は
+/// `the_attribute_mask_covers_exactly_the_bits_the_conversion_consumes` で縛る。
+const SFGAO_ATTRIBUTE_MASK: u32 =
     SFGAO_FOLDER.0 | SFGAO_HIDDEN.0 | SFGAO_SYSTEM.0 | SFGAO_ENCRYPTED.0 | SFGAO_COMPRESSED.0;
+
+/// **判定にだけ使い、[`FileItem::attributes`](crate::domain::file_system::FileItem::attributes)
+/// へは決して写さないビット**（#1580）。
+///
+/// `SFGAO_FILESYSTEM` は「実体がファイルシステム上にある」という名前空間側の事実で、
+/// 対応する `FILE_ATTRIBUTE_*` は存在しない。[`page_like_namespace_folder`] の足切りに使う。
+const SFGAO_CLASSIFY_ONLY_MASK: u32 = SFGAO_FILESYSTEM.0;
 
 /// シェルの `SFGAO_*` を [`FileItem::attributes`](crate::domain::file_system::FileItem::attributes)
 /// の契約である `FILE_ATTRIBUTE_*` へ写す（#1564）。
@@ -89,8 +102,11 @@ const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 /// （実測）。これを写すと隠しファイル非表示（#835）のときに PC からドライブが丸ごと消える。
 /// Explorer も PC のドライブを隠さない。
 ///
-/// `DIRECTORY` を含めるのも同じ理由で、「開けるかどうか」は `SFGAO_FOLDER` が決める（コントロール
-/// パネルのように実体を持たない項目もフォルダーとして開ける）。
+/// `DIRECTORY` を含めるのも同じ理由で、実体を持たない名前空間の項目でもシェルが「フォルダー」と
+/// 言うならそう載せる。**ここは「NextFiler が中へ入れるか」ではない**——それを決めるのは
+/// [`classify_shell_item`] で、`SFGAO_FOLDER` が立っていても一覧にならない項目はある（#1580）。
+/// 両者が食い違っても実害が無いのは、`attributes` の `DIRECTORY` を読む消費者が 1 つも無いから
+/// （読まれるのは `HIDDEN` / `REPARSE_POINT` と属性ダイアログ・属性欄の表示だけ）。
 ///
 /// ここへ入れたビットは PKEY から取らないので、**SFGAO 側が必ず供給できなければならない**。
 /// その等式は `namespace_owned_bits_are_all_supplied_by_sfgao` で縛る。
@@ -123,6 +139,140 @@ fn merge_attributes(sfgao: u32, real_attributes: Option<u32>) -> u32 {
         }
         _ => from_namespace,
     }
+}
+
+/// [`page_like_namespace_folder`] を測る価値があるかの足切り（#1580）。**COM を触らない**。
+///
+/// `SFGAO_FILESYSTEM` が立つ項目——実フォルダー・ドライブ・ごみ箱の中身——はここで落ちるので、
+/// 一覧の大多数は追加の COM 呼び出しをまったく踏まない。
+fn needs_page_like_probe(sfgao: u32) -> bool {
+    sfgao & SFGAO_FOLDER.0 != 0 && sfgao & SFGAO_FILESYSTEM.0 == 0
+}
+
+/// `SFGAO_FOLDER` が立っているのに、**一覧として見せる中身を持たない**名前空間フォルダーか
+/// （コントロールパネルのアプレット。#1580）。
+///
+/// # なぜ属性では決められないのか
+///
+/// 実測（開発機・2026-08-15。`SFGAO_VALIDATE` 以外の全 32 ビットを問い合わせた値）:
+///
+/// | 項目 | SFGAO | 列挙 |
+/// | --- | --- | --- |
+/// | 電源オプション | `0xA0000004` | 0 件 |
+/// | プログラムと機能 | `0xA0000004` | 167 件 |
+///
+/// **両者は全ビットが一致する。** `SFGAO_BROWSABLE` / `FILESYSTEM` / `STORAGE` の組でも、
+/// 既定 verb の登録（`HKCR\CLSID\{...}\Shell\Open\Command`。実測で全件なし）でも分けられない。
+/// Explorer はこれらを実行しておらず、**ナビゲートしてアプレット自身のビューを枠内に描いている**
+/// ——つまり真似すべき「Explorer の規則」は存在せず、NextFiler が他所のビューを載せられない以上、
+/// 既定 verb で開くほうが利用者の意図に近い、というのがここでの判断。
+///
+/// # 何で決めているか
+///
+/// **「詳細列が名前 1 本だけ」かつ「列挙が 0 件」**。実測:
+///
+/// | 項目 | 列数 | 列挙 |
+/// | --- | ---: | ---: |
+/// | 電源オプション / 自動再生 / 既定のプログラム / 資格情報マネージャー | 1 | 0 |
+/// | コントロール パネル（ルート） | 1 | 9 |
+/// | プログラムと機能 / デバイスとプリンター / Windows ツール / PC | 18 / 6 / 3 / 9 | >0 |
+/// | ごみ箱 / ライブラリ / 実フォルダー（空・非空とも） | 64 以上 | 0 も >0 も |
+///
+/// 列数だけではコントロール パネルのルート（1 列だが 9 件）を巻き込み、列挙件数だけでは
+/// **空の実フォルダーと空のごみ箱**を巻き込む。両方を課して初めて分かれる。
+///
+/// 列見出しは `GetDetailsOf` に `pidl = NULL` を渡して得るフォルダー実装の静的な情報で、
+/// 中に何が入っているかに依存しない（空の実フォルダーでも 64 列）。だから**空のごみ箱を
+/// 誤爆しない**——ごみ箱は空でも列を持ち、2 列目の問い合わせで先に落ちる。
+///
+/// # Safety
+/// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
+unsafe fn page_like_namespace_folder(item: &IShellItem) -> bool {
+    // SAFETY: 呼び出し側の契約（有効な IShellItem・COM 初期化済み）。
+    let has_columns = unsafe { has_details_columns(item) };
+    // 列があるならもう決まりなので、列挙は測らない（＝ごみ箱やライブラリでは 1 件も引かない）。
+    has_columns_and_listing_mean_a_page(has_columns, || {
+        // SAFETY: 呼び出し側の契約（有効な IShellItem・COM 初期化済み）。
+        unsafe { lists_nothing(item) }
+    })
+}
+
+/// 2 つの観測から答えを合成する（#1580）。**COM を触らないのでここだけは真理値表で縛れる**——
+/// 部品それぞれが正しいことを実 COM で測っても、合成を間違えれば意味が無い（門番は効く単位に置く）。
+///
+/// | 列 | 列挙 | 例 | 答え |
+/// | --- | --- | --- | --- |
+/// | 無 | 0 件 | 電源オプション | ページ |
+/// | 無 | 1 件以上 | コントロール パネル（ルート） | フォルダー |
+/// | 有 | 0 件 | 空のごみ箱・空のライブラリ・空の実フォルダー | フォルダー |
+/// | 有 | 1 件以上 | プログラムと機能・PC | フォルダー |
+fn has_columns_and_listing_mean_a_page(
+    has_columns: bool,
+    lists_nothing: impl FnOnce() -> bool,
+) -> bool {
+    !has_columns && lists_nothing()
+}
+
+/// 名前でない詳細列を持つか（#1580）。**中に何が入っているかに依存しない**——`GetDetailsOf` に
+/// `pidl = NULL` を渡して聞くのは列見出しで、フォルダー実装の静的な情報だから。
+///
+/// これが「空のごみ箱を誤爆しない」根拠。ごみ箱は空でもここで `true` を返して先に落ちる。
+/// 実測（開発機・2026-08-15）の列数: ごみ箱・ライブラリ・実フォルダー 64 以上 /
+/// プログラムと機能 18 / PC 9 / コントロール パネル・アプレット 1。
+///
+/// # Safety
+/// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
+unsafe fn has_details_columns(item: &IShellItem) -> bool {
+    // SAFETY: 呼び出し側の契約。
+    let Ok(folder) = (unsafe { item.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject) })
+    else {
+        // 測れない。**判断できないときはナビゲートできる側に倒す**——現行の挙動
+        // （`SFGAO_FOLDER` ならディレクトリ）から変えない。
+        return true;
+    };
+    let Ok(folder2) = folder.cast::<IShellFolder2>() else {
+        return true;
+    };
+
+    let mut details = Default::default();
+    // SAFETY: 有効な IShellFolder2。列 1（2 本目）を聞き、あれば一覧として見せるものを持つ。
+    unsafe { folder2.GetDetailsOf(std::ptr::null(), 1, &mut details) }.is_ok()
+}
+
+/// **`list_directory` と同じ列挙経路**で 1 件も返らないか（#1580）。同じ経路で測るから、
+/// ここで「空」と判定した項目はナビゲートさせても必ず空になる。
+///
+/// # Safety
+/// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
+unsafe fn lists_nothing(item: &IShellItem) -> bool {
+    // SAFETY: 呼び出し側の契約。
+    let Ok(children) = (unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) })
+    else {
+        // 列挙ハンドラーへバインドできない（#1572 の `0x80070490` 側）。一覧にはならない。
+        return true;
+    };
+    let mut buf = [None; 1];
+    let mut fetched = 0;
+    // SAFETY: 有効な IEnumShellItems。1 件取れるかどうかだけ見る（全件は数えない）。
+    !(unsafe { children.Next(&mut buf, Some(&mut fetched)) }.is_ok() && fetched == 1)
+}
+
+/// シェル項目の `FileType` を決める（#1564 / #1580）。**判定はこの関数 1 か所**——
+/// `list_directory` と `get_item` で答えが割れると、一覧から踏んだときと
+/// アドレス欄へ直打ちしたときで挙動が変わる。
+///
+/// # Safety
+/// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
+unsafe fn classify_shell_item(item: &IShellItem, sfgao: u32) -> FileType {
+    if sfgao & SFGAO_FOLDER.0 == 0 {
+        // フォルダーでないものは実行経路へ（`.lnk`・インターネット オプション等）。
+        return FileType::ShellNamespace;
+    }
+    // SAFETY: 呼び出し側の契約。足切りを通った項目だけ COM を追加で踏む。
+    if needs_page_like_probe(sfgao) && unsafe { page_like_namespace_folder(item) } {
+        return FileType::ShellNamespace;
+    }
+    FileType::Directory
 }
 
 /// シェル項目の値プロパティ（サイズ・更新日時・実ファイル属性）を 1 回のプロパティストアで読む
@@ -296,11 +446,8 @@ impl FileSystem for ShellFileSystem {
                         sfgao = attrs;
                     }
 
-                    let file_type = if (sfgao.0 & SFGAO_FOLDER.0) != 0 {
-                        FileType::Directory // ナビゲーション対応のためディレクトリとして扱う
-                    } else {
-                        FileType::ShellNamespace
-                    };
+                    // SAFETY: `child` は列挙が返した有効な IShellItem（外側の unsafe ブロック内）。
+                    let file_type = classify_shell_item(child, sfgao.0);
 
                     // サイズ・更新日時・実ファイル属性（#1571）。値を持たない名前空間では
                     // 既定値（0 / None / 実属性なし）に落ちる。
@@ -369,11 +516,8 @@ impl FileSystem for ShellFileSystem {
                 sfgao = attrs;
             }
 
-            let file_type = if (sfgao.0 & SFGAO_FOLDER.0) != 0 {
-                FileType::Directory
-            } else {
-                FileType::ShellNamespace
-            };
+            // SAFETY: `item` は解析に成功した有効な IShellItem（外側の unsafe ブロック内）。
+            let file_type = classify_shell_item(&item, sfgao.0);
 
             let props = read_item_properties(&item);
 
@@ -729,6 +873,175 @@ mod live_shell_tests {
             "解析名の解決で失敗する（得られたのは {err:?}）"
         );
     }
+
+    /// コントロールパネル（カテゴリ表示）。9 カテゴリを列挙できる（#1572）。
+    const CONTROL_PANEL: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+    /// ごみ箱。列を持つので、**空でも**ページ扱いにはならない（#1580）。
+    const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+    /// 「電源オプション」アプレット。`SFGAO_FOLDER` が立つのに列挙は成功して 0 件（#1580）。
+    const POWER_OPTIONS_APPLET: &str =
+        "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\2\\::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}";
+    /// 「プログラムと機能」。アプレットと **SFGAO が 1 ビットも違わない**のに 167 件返る（#1580）。
+    const PROGRAMS_AND_FEATURES: &str =
+        "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\8\\::{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}";
+
+    /// 一覧として中身を持たないアプレットは、ナビゲーションではなく実行経路へ流す（#1580）。
+    ///
+    /// カテゴリ配下の解析名（`\2\::{025A5937-...}`）は Windows のエディションによっては
+    /// 解決できないので、**解決できた環境でだけ**検証する。開発機では必ず踏む。
+    #[test]
+    fn a_control_panel_applet_is_not_navigable() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        let path = Path::new(POWER_OPTIONS_APPLET);
+        if !fs.exists(path) {
+            eprintln!("skip: この環境では {POWER_OPTIONS_APPLET} を解決できない");
+            return;
+        }
+
+        let item = fs.get_item(path).expect("解決できるなら get_item も通る");
+        assert_eq!(
+            item.file_type,
+            FileType::ShellNamespace,
+            "アプレットをディレクトリ扱いすると空フォルダーが開く"
+        );
+
+        // 一覧経路（`list_directory`）と直打ち経路（`get_item`）で答えが割れてはならない。
+        let parent = Path::new("::{26EE0668-A00A-44D7-9371-BEB064C98683}\\2");
+        let listed = collect_directory(&fs, parent).expect("カテゴリは列挙できる");
+        let same = listed
+            .iter()
+            .find(|i| i.path == path)
+            .expect("カテゴリの子に居る");
+        assert_eq!(same.file_type, FileType::ShellNamespace);
+    }
+
+    /// 中身を持つ名前空間フォルダーは巻き込まない（#1580）。
+    ///
+    /// 「プログラムと機能」は**アプレットと SFGAO が完全に一致する**——ここが緑であることが、
+    /// 判定が属性以外の材料で行われている証拠になる。
+    #[test]
+    fn namespace_folders_with_contents_stay_navigable() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+
+        for parsing in [CONTROL_PANEL, RECYCLE_BIN, THIS_PC, PROGRAMS_AND_FEATURES] {
+            let path = Path::new(parsing);
+            if !fs.exists(path) {
+                eprintln!("skip: この環境では {parsing} を解決できない");
+                continue;
+            }
+            let item = fs.get_item(path).expect("解決できるなら get_item も通る");
+            assert_eq!(
+                item.file_type,
+                FileType::Directory,
+                "{parsing} はナビゲートできなければならない"
+            );
+        }
+    }
+
+    /// **空の実フォルダーを巻き込まない**（#1580）。「列挙して 0 件」だけで判定すると必ず壊れる。
+    #[test]
+    fn an_empty_real_folder_stays_navigable() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+
+        let item = fs.get_item(dir.path()).expect("実フォルダーは解決できる");
+        assert_eq!(item.file_type, FileType::Directory);
+        assert!(
+            collect_directory(&fs, dir.path())
+                .expect("列挙できる")
+                .is_empty(),
+            "この検証は中身が空であってこそ意味がある"
+        );
+    }
+
+    /// **「空のごみ箱」を誤爆しない根拠を、ごみ箱を空にせずに確かめる**（#1580）。
+    ///
+    /// 判定の 2 つの部品のうち、件数に依存しないのは列の有無だけ。ここが `true` である限り、
+    /// ごみ箱は中身が 0 件になってもディレクトリのままになる。件数側（`lists_nothing`）で
+    /// 検証しようとすると**ごみ箱を空にしないと踏めない**——実機で消せない前提を置かずに、
+    /// 静的な側だけを突く。
+    #[test]
+    fn containers_that_can_legitimately_be_empty_keep_their_columns() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+
+        for parsing in [RECYCLE_BIN, CONTROL_PANEL, THIS_PC] {
+            let path = Path::new(parsing);
+            if !fs.exists(path) {
+                eprintln!("skip: この環境では {parsing} を解決できない");
+                continue;
+            }
+            let wide: Vec<u16> = parsing.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: null 終端 UTF-16。COM は `ComScope` で初期化済み。
+            let item: IShellItem =
+                unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+                    .expect("解決できる");
+
+            // SAFETY: 解析に成功した有効な IShellItem。
+            let has_columns = unsafe { has_details_columns(&item) };
+            if parsing == CONTROL_PANEL {
+                // コントロール パネルのルートは**名前 1 列しか無い**（実測）。列だけで判定すると
+                // ここを巻き込む——だから件数との併用が要る、という反例そのもの。
+                assert!(!has_columns, "コントロール パネルは名前 1 列のはず");
+            } else {
+                assert!(
+                    has_columns,
+                    "{parsing} は列を持つので空でも一覧として開ける"
+                );
+            }
+        }
+    }
+
+    /// アプレット側は列を持たない（#1580）。上のテストと対になる。
+    #[test]
+    fn a_control_panel_applet_has_no_columns_to_show() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        if !fs.exists(Path::new(POWER_OPTIONS_APPLET)) {
+            eprintln!("skip: この環境では {POWER_OPTIONS_APPLET} を解決できない");
+            return;
+        }
+        let wide: Vec<u16> = POWER_OPTIONS_APPLET
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: null 終端 UTF-16。COM は `ComScope` で初期化済み。
+        let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+            .expect("解決できる");
+
+        // SAFETY: 解析に成功した有効な IShellItem。
+        assert!(!unsafe { has_details_columns(&item) });
+        // SAFETY: 同上。列挙も 0 件——2 つ揃って初めてページ扱いになる。
+        assert!(unsafe { lists_nothing(&item) });
+    }
+
+    /// 追加した COM 呼び出しが列挙を重くしていないこと（#1571 で列挙コストを実測したのと同じ理由）。
+    ///
+    /// 上限は**桁**を見るためのもの。「すべてのコントロール パネル項目」は大半がアプレットで、
+    /// 判定が `BindToHandler` を 2 回踏む最悪ケースにあたる。
+    #[test]
+    fn classification_does_not_make_listing_slow() {
+        let _com = ComScope::new();
+        let fs = ShellFileSystem::new();
+        let all_items = Path::new("::{26EE0668-A00A-44D7-9371-BEB064C98683}\\0");
+        if !fs.exists(all_items) {
+            eprintln!("skip: この環境では「すべてのコントロール パネル項目」を解決できない");
+            return;
+        }
+
+        let started = std::time::Instant::now();
+        let items = collect_directory(&fs, all_items).expect("列挙できる");
+        let elapsed = started.elapsed();
+        eprintln!("{} 件の列挙と分類に {elapsed:?}", items.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{} 件の列挙に {elapsed:?} かかった",
+            items.len()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -853,17 +1166,123 @@ mod tests {
         );
     }
 
+    /// 変換対象のビットが 1 つ残らず問い合わせマスクに入っていること。
+    ///
+    /// `GetAttributes` は**マスクに含めたビットしか返さない**ので、マスクから漏れたビットは
+    /// 変換側が対応していても永遠に立たない。#1580 で判定専用のビット
+    /// （[`SFGAO_CLASSIFY_ONLY_MASK`]）が加わったため「マスク＝変換対象」の等式は使えなくなった
+    /// ——**緩めた分は下の 2 本（判定専用ビットは属性へ写らない / 3 つのマスクの関係）で縛る**。
     #[test]
-    fn query_mask_covers_exactly_the_bits_the_conversion_consumes() {
-        // `GetAttributes` はマスクに含めたビットしか返さない。マスクから漏れたビットは
-        // 変換側が対応していても永遠に立たないので、両者が一致することを等式で縛る。
+    fn the_attribute_mask_covers_exactly_the_bits_the_conversion_consumes() {
         let mapped_bits: u32 = (0..32)
             .map(|b| 1_u32 << b)
             .filter(|&bit| sfgao_to_file_attributes(bit) != 0)
             .fold(0, |acc, bit| acc | bit);
         assert_eq!(
-            mapped_bits, SFGAO_QUERY_MASK,
-            "SFGAO_QUERY_MASK(0x{SFGAO_QUERY_MASK:08X}) と変換対象(0x{mapped_bits:08X}) が食い違う"
+            mapped_bits, SFGAO_ATTRIBUTE_MASK,
+            "SFGAO_ATTRIBUTE_MASK(0x{SFGAO_ATTRIBUTE_MASK:08X}) と変換対象(0x{mapped_bits:08X}) が食い違う"
+        );
+    }
+
+    /// 判定専用ビットが `FileItem::attributes` へ漏れないこと（#1580）。
+    ///
+    /// マスクを広げること自体が「使わないビットが属性に紛れ込む」経路だった（#1564）。
+    /// 広げたビットを 1 つずつ変換に通し、**何も生まないこと**を確かめる。
+    #[test]
+    fn classify_only_bits_never_reach_the_attributes() {
+        for bit in (0..32).map(|b| 1_u32 << b) {
+            if SFGAO_CLASSIFY_ONLY_MASK & bit == 0 {
+                continue;
+            }
+            assert_eq!(
+                sfgao_to_file_attributes(bit),
+                0,
+                "判定専用のはずの 0x{bit:08X} が属性へ写っている"
+            );
+        }
+        assert_ne!(
+            SFGAO_CLASSIFY_ONLY_MASK, 0,
+            "判定専用ビットが空になっている"
+        );
+    }
+
+    /// 問い合わせマスクは 2 つの用途の和で、しかも**重なりが無い**こと（#1580）。
+    /// 重なると「属性へ写るのに判定専用」という矛盾した分類になる。
+    #[test]
+    fn the_query_mask_is_the_disjoint_union_of_its_two_purposes() {
+        assert_eq!(
+            SFGAO_QUERY_MASK,
+            SFGAO_ATTRIBUTE_MASK | SFGAO_CLASSIFY_ONLY_MASK
+        );
+        assert_eq!(
+            SFGAO_ATTRIBUTE_MASK & SFGAO_CLASSIFY_ONLY_MASK,
+            0,
+            "属性用と判定用のビットが重なっている"
+        );
+    }
+
+    /// 2 つの観測の合成（#1580）。実 COM 側で部品を測っても、**合成を間違えれば直らない**。
+    ///
+    /// 「列が無い」だけで決めるとコントロール パネルのルート（名前 1 列だが 9 件）を、
+    /// 「0 件」だけで決めると空のごみ箱・空のライブラリを、それぞれ実行経路へ落とす。
+    #[test]
+    fn a_page_needs_both_no_columns_and_nothing_to_list() {
+        // 電源オプション: 列が無く 0 件。ここだけがページ。
+        assert!(has_columns_and_listing_mean_a_page(false, || true));
+        // コントロール パネル（ルート）: 列は無いが 9 件ある。
+        assert!(!has_columns_and_listing_mean_a_page(false, || false));
+        // 空のごみ箱 / 空のライブラリ: 0 件でも列を持つ。
+        assert!(!has_columns_and_listing_mean_a_page(true, || true));
+        // プログラムと機能 / PC。
+        assert!(!has_columns_and_listing_mean_a_page(true, || false));
+    }
+
+    /// 列があると分かった時点で列挙は測らない（#1580）。ごみ箱のように件数の多い名前空間で
+    /// 1 件でも引くと、一覧の 1 項目ごとに余計な列挙が走る。
+    #[test]
+    fn the_listing_is_not_measured_once_columns_settle_it() {
+        let mut measured = false;
+        assert!(!has_columns_and_listing_mean_a_page(true, || {
+            measured = true;
+            true
+        }));
+        assert!(!measured, "列があるのに列挙を測っている");
+    }
+
+    /// 足切り（`needs_page_like_probe`）の真理値表（#1580）。実測値で固定する。
+    ///
+    /// **電源オプションとプログラムと機能は同じ値**なので、この純粋関数では区別できない——
+    /// それが分かることこそがこのテストの意味で、区別は
+    /// [`page_like_namespace_folder`] の実 COM 側でしか付かない。
+    #[test]
+    fn only_non_filesystem_folders_are_probed() {
+        // 実測（開発機・2026-08-15。`SFGAO_VALIDATE` 以外の全ビット）。
+        const POWER_OPTIONS: u32 = 0xA000_0004;
+        const PROGRAMS_AND_FEATURES: u32 = 0xA000_0004;
+        const CONTROL_PANEL_ROOT: u32 = 0xA000_0024;
+        const RECYCLE_BIN_ROOT: u32 = 0x2000_0154;
+        const REAL_FOLDER: u32 = 0x7080_017F;
+        const REAL_FILE: u32 = 0x4040_0177;
+
+        // 名前空間側のフォルダーは測りに行く。
+        assert!(needs_page_like_probe(POWER_OPTIONS));
+        assert!(needs_page_like_probe(PROGRAMS_AND_FEATURES));
+        assert!(needs_page_like_probe(CONTROL_PANEL_ROOT));
+        assert!(needs_page_like_probe(RECYCLE_BIN_ROOT));
+
+        // ファイルシステム上の項目は COM を 1 回も追加で踏まない。
+        assert!(!needs_page_like_probe(REAL_FOLDER), "実フォルダー");
+        assert!(!needs_page_like_probe(REAL_FILE), "実ファイル");
+        // フォルダーでなければそもそも対象外。
+        assert!(
+            !needs_page_like_probe(0x0000_0004),
+            "インターネット オプション"
+        );
+
+        // 同値なので、属性だけを材料にする限りこの 2 つは永遠に同じ答えになる。
+        assert_eq!(
+            POWER_OPTIONS, PROGRAMS_AND_FEATURES,
+            "SFGAO で分けられるようになったら判定を見直せる合図"
         );
     }
 
