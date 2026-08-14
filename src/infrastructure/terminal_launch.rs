@@ -58,6 +58,7 @@
 
 use crate::domain::error::AppError;
 use crate::infrastructure::elevation_trust;
+use crate::infrastructure::local_filesystem::win32_error_codes::win32_code;
 use crate::infrastructure::process_launch::{
     push_quoted, resolve_program, spawn_detached, to_wide,
 };
@@ -294,7 +295,9 @@ enum Attempt {
     Failed(String),
 }
 
-/// `ShellExecuteExW` の失敗を [`Attempt`] へ写す。`win32_code` は `GetLastError` 相当の値。
+/// `ShellExecuteExW` の失敗を [`Attempt`] へ写す。`win32_code` は `GetLastError` 相当の値で、
+/// 取り出しは [`win32_code`](crate::infrastructure::local_filesystem::win32_error_codes::win32_code)
+/// が唯一の入口（HRESULT を素のまま比べると分岐が丸ごと死ぬ。#1673）。
 ///
 /// **既知の「居ない」だけを次へ進める**のがこの関数の設計で、分からない失敗は打ち切る側に
 /// 倒してある。`runas` のフォールバックで最も避けたい壊れ方は「UAC の同意ダイアログが候補の
@@ -309,29 +312,24 @@ enum Attempt {
 ///   UAC は増えない。
 /// - UAC で「いいえ」 → **1223**（[`ERROR_CANCELLED`]）。ここで打ち切ると 2 つめの
 ///   同意ダイアログが出ないことを、拒否したあと `pwsh` / `powershell` が試されないことで確認した。
-fn classify_failure(win32_code: u32, message: String) -> Attempt {
+fn classify_failure(win32_code: Option<u32>, message: String) -> Attempt {
     const MISSING: &[u32] = &[
         ERROR_FILE_NOT_FOUND.0,
         ERROR_PATH_NOT_FOUND.0,
         ERROR_NO_ASSOCIATION.0,
     ];
+    // `HRESULT_FROM_WIN32` の形でない失敗（COM 由来）は Win32 コードを持たない＝どの分類にも
+    // 当たらず [`Attempt::Failed`] へ落ちる。以前はここを 0 で表していたが、0 は
+    // `ERROR_SUCCESS` でもあるので「コードが無い」と「成功」が同じ値になっていた。
+    let Some(win32_code) = win32_code else {
+        return Attempt::Failed(message);
+    };
     if MISSING.contains(&win32_code) {
         Attempt::Missing
     } else if win32_code == ERROR_CANCELLED.0 {
         Attempt::Cancelled
     } else {
         Attempt::Failed(message)
-    }
-}
-
-/// `windows::core::Error` から Win32 のエラーコードを取り出す。`HRESULT_FROM_WIN32` の
-/// 形（`0x8007xxxx`）でなければ 0（＝どの分類にも当たらず [`Attempt::Failed`] へ落ちる）。
-fn win32_code(error: &windows::core::Error) -> u32 {
-    let hresult = error.code().0 as u32;
-    if hresult & 0xFFFF_0000 == 0x8007_0000 {
-        hresult & 0xFFFF
-    } else {
-        0
     }
 }
 
@@ -682,7 +680,7 @@ mod tests {
             ERROR_NO_ASSOCIATION.0,
         ] {
             assert_eq!(
-                classify_failure(code, "見つからない".to_string()),
+                classify_failure(Some(code), "見つからない".to_string()),
                 Attempt::Missing,
                 "{code} は未インストール扱い"
             );
@@ -693,7 +691,7 @@ mod tests {
     #[test]
     fn user_refusal_is_classified_as_cancelled() {
         assert_eq!(
-            classify_failure(ERROR_CANCELLED.0, "拒否".to_string()),
+            classify_failure(Some(ERROR_CANCELLED.0), "拒否".to_string()),
             Attempt::Cancelled
         );
     }
@@ -704,7 +702,7 @@ mod tests {
     #[test]
     fn unknown_failures_stop_the_chain_instead_of_falling_through() {
         // `ERROR_ACCESS_DENIED`（5）は「居ない」ではないので次へ進めない。
-        let attempt = classify_failure(5, "アクセスが拒否されました".to_string());
+        let attempt = classify_failure(Some(5), "アクセスが拒否されました".to_string());
         assert_eq!(
             attempt,
             Attempt::Failed("アクセスが拒否されました".to_string())
@@ -714,21 +712,29 @@ mod tests {
     /// `HRESULT_FROM_WIN32` の形（`0x8007xxxx`）からだけ Win32 コードを取り出す。
     /// COM 由来の HRESULT を Win32 コードと読むと、下位 16 ビットがたまたま
     /// [`ERROR_FILE_NOT_FOUND`] と一致したときに未インストール扱いで次候補へ進んでしまう。
+    ///
+    /// 取り出しそのものは共有ヘルパー側のテストが押さえている（#1673）。ここが測るのは
+    /// **この呼び出し側が実際にそのヘルパーを通していること**——ヘルパーだけを直しても、
+    /// 呼び出し側が生 HRESULT を比べ続けていれば分岐は死んだままになる。
     #[test]
     fn win32_code_is_extracted_only_from_win32_facility_hresults() {
         let win32 =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_04C7u32 as i32));
-        assert_eq!(win32_code(&win32), ERROR_CANCELLED.0);
+        assert_eq!(win32_code(&win32), Some(ERROR_CANCELLED.0));
+        assert_eq!(
+            classify_failure(win32_code(&win32), String::new()),
+            Attempt::Cancelled
+        );
 
         // `E_INVALIDARG`（0x80070057）は Win32 ファシリティなのでそのまま 0x57。
         let invalid_arg =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057u32 as i32));
-        assert_eq!(win32_code(&invalid_arg), 0x57);
+        assert_eq!(win32_code(&invalid_arg), Some(0x57));
 
-        // `E_FAIL`（0x80004005）は Win32 ファシリティではない → 0（＝Failed へ落ちる）。
+        // `E_FAIL`（0x80004005）は Win32 ファシリティではない → コード無し（＝Failed へ落ちる）。
         let e_fail =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005u32 as i32));
-        assert_eq!(win32_code(&e_fail), 0);
+        assert_eq!(win32_code(&e_fail), None);
         assert!(matches!(
             classify_failure(win32_code(&e_fail), String::new()),
             Attempt::Failed(_)
