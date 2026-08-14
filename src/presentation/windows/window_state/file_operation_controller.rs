@@ -652,7 +652,9 @@ mod tests {
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
             ),
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
-            role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+            role_resolver: Arc::new(
+                crate::infrastructure::system_icon::DefaultRoleResolver::default(),
+            ),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             overlay_providers: Arc::new(
@@ -720,6 +722,7 @@ mod tests {
             panels: Vec::new(),
             dir_watchers: Vec::new(),
             watch: Default::default(),
+            icons: Default::default(),
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,

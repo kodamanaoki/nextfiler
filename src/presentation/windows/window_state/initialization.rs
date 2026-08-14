@@ -303,6 +303,14 @@ impl WindowState {
             migemo_config.dict_path.as_ref().map(std::path::Path::new),
         );
 
+        // アイコン取得のチューニング（#1374）。UI スレッド側（`ui.icons`）と背景の解決器
+        // （`role_resolver` / `thumbnail_resolver`）へ同じ値を配る。複製はタイムアウト由来の
+        // 簡易化を共有するので、どちらが先に遅い共有を踏んでも他方が即座に従う。
+        let icon_tuning = crate::application::icon_tuning::IconTuning::from_config(
+            config,
+            Arc::new(crate::infrastructure::network_path::Win32NetworkPathProbe),
+        );
+
         let ui = UIState {
             pane_manager,
             tree_view_state,
@@ -347,6 +355,7 @@ impl WindowState {
             // 自動更新のチューニング（#1375）。設定変更時は `on_settings_changed` が
             // `apply_config` で取り込み直し、変わっていれば監視を張り直す。
             watch: super::watch_state::WatchState::new(config),
+            icons: icon_tuning.clone(),
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,
@@ -383,8 +392,12 @@ impl WindowState {
             shortcut_resolved_notifier,
             duplicate_name_resolved_notifier,
             folder_size_notifier,
-            role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
-            thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
+            role_resolver: Arc::new(
+                crate::infrastructure::system_icon::DefaultRoleResolver::new(icon_tuning.clone()),
+            ),
+            thumbnail_resolver: Arc::new(
+                crate::infrastructure::thumbnail::ThumbnailResolver::with_tuning(icon_tuning),
+            ),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             overlay_providers: Arc::new(build_overlay_providers()),
             preview_resolver: Arc::new(

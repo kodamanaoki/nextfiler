@@ -986,6 +986,15 @@ settings-watch-description = The folder you are viewing is watched, so files cre
 settings-watch-debounce-label = Batch changes for (milliseconds; blank for default, { $min }-{ $max })
 settings-watch-max-items-label = Stop auto update in folders with at least this many items (blank or 0 for no limit)
 settings-watch-excludes-label = Folders to leave unwatched (one per line; * and ? are allowed; a folder and everything under it)
+
+dialog-settings-category-icons = Icons
+settings-icons-description = Choose how icons are looked up. Simple icons come from the name's extension and the file attributes alone, so nothing is read from the file itself and network paths never make you wait. In exchange, overlays such as the shortcut arrow are not drawn, and executables show a shared icon instead of the one built into them.
+settings-icons-mode-label = Look up icons
+settings-icons-mode-normal = Normally (read each item)
+settings-icons-mode-network-simple = Simple for network paths only
+settings-icons-mode-simple = Always simple
+settings-icons-timeout-label = When one lookup takes longer than this, use simple icons for that drive or share from then on (milliseconds; blank or 0 to disable, { $min }-{ $max })
+settings-icons-extensions-label = Extensions that always use simple icons (one per line; exe or .exe)
 dialog-settings-category-migemo = migemo
 settings-migemo-description = Lets incremental search find Japanese file names typed in romaji (kessan finds 決算資料.xlsx). No dictionary is bundled, so point this at a file you obtained separately. Until you do, search keeps working as plain ASCII prefix matching.
 settings-migemo-enabled = Use migemo

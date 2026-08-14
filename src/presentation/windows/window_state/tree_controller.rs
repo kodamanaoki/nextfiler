@@ -352,7 +352,15 @@ impl TreeController {
     /// のドライブ投入と同じく、ドライブアイコンを同期解決して直接適用する（#661）。
     fn insert_drive_child(state: &mut WindowState, drives_node: NodeHandle, drive: &str) {
         let vpath = VirtualPath::Physical(PathBuf::from(drive));
-        let icon = crate::infrastructure::system_icon::get_file_icon(std::path::Path::new(drive));
+        // UI スレッドからの同期取得なので、アイコン取得のチューニング（#1374）を通す。
+        // 「ネットワークパスのみ簡易」ならマップされたネットワークドライブでシェル API を撃たない。
+        let icon = crate::infrastructure::system_icon::resolve_icon(
+            std::path::Path::new(drive),
+            FileType::Directory,
+            "",
+            false,
+            &state.ui.icons,
+        );
         let item = FileItem::new(
             drive.to_string(),
             PathBuf::from(drive),
@@ -2126,9 +2134,16 @@ impl TreeController {
                                 true,
                             )
                         }
-                        // 実パスのピンだけシェルのオーバーレイ（#898）が付き得る。
+                        // 実パスのピンだけシェルのオーバーレイ（#898）が付き得る。取得は
+                        // UI スレッドなのでチューニング（#1374）を通す。
                         None if matches!(vpath, VirtualPath::Physical(_)) => (
-                            crate::infrastructure::system_icon::get_file_icon(&vpath.to_path_buf()),
+                            crate::infrastructure::system_icon::resolve_icon(
+                                &vpath.to_path_buf(),
+                                FileType::Directory,
+                                "",
+                                false,
+                                &state.ui.icons,
+                            ),
                             false,
                         ),
                         None => (
@@ -2594,6 +2609,7 @@ mod tests {
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
                 watch: Default::default(),
+                icons: Default::default(),
                 tree_watch: Default::default(),
                 undo: Default::default(),
                 active_shell_menu: None,
@@ -2651,7 +2667,9 @@ mod tests {
                 shortcut_resolver: Arc::new(
                     crate::infrastructure::shortcut::NativeShortcutResolver,
                 ),
-                role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+                role_resolver: Arc::new(
+                    crate::infrastructure::system_icon::DefaultRoleResolver::default(),
+                ),
                 thumbnail_resolver: Arc::new(
                     crate::infrastructure::thumbnail::ThumbnailResolver::new(),
                 ),

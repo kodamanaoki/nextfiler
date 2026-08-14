@@ -460,6 +460,36 @@ impl RolesController {
         );
     }
 
+    /// アイコン取得のチューニング（#1374）を設定から取り込み直す。**引き直しが要るなら `true`**。
+    ///
+    /// 解決済みのアイコンは引き直さない限り古い方針のまま残る（自動更新の監視を張り直すのと
+    /// 同じ理由, #1375）。取り込み先は 3 つ——UI スレッド側の `ui.icons` と、背景の
+    /// `role_resolver` / `thumbnail_resolver`。**3 つとも入れ替える**のがこの関数の責務で、
+    /// 片方だけ差し替えると「一覧は簡易なのにツリーは実解決」のような食い違いが残る。
+    ///
+    /// タイムアウト由来の簡易化（学習結果）は新しいチューニングでは白紙に戻る。設定を変えた
+    /// 利用者は「今の設定で測り直した結果」を見たいはずで、前の設定で落ちた共有を引きずらない。
+    pub fn apply_icon_tuning(
+        state: &mut WindowState,
+        config: &crate::domain::config::AppConfig,
+    ) -> bool {
+        let next = crate::application::icon_tuning::IconTuning::from_config(
+            config,
+            std::sync::Arc::new(crate::infrastructure::network_path::Win32NetworkPathProbe),
+        );
+        if next == state.ui.icons {
+            return false;
+        }
+        state.ui.icons = next.clone();
+        state.services.role_resolver = std::sync::Arc::new(
+            crate::infrastructure::system_icon::DefaultRoleResolver::new(next.clone()),
+        );
+        state.services.thumbnail_resolver = std::sync::Arc::new(
+            crate::infrastructure::thumbnail::ThumbnailResolver::with_tuning(next),
+        );
+        true
+    }
+
     /// `AppMessage::RoleResolved` を受けて 1 アイテムのアイコンを更新する。
     pub fn handle_role_resolved(
         state: &mut WindowState,

@@ -13,6 +13,7 @@ pub mod folder_size;
 pub mod folder_sync;
 pub mod history_manager;
 pub mod home_model;
+pub mod icon_tuning;
 pub mod incremental_matcher;
 pub mod item_model;
 pub mod job_manager;

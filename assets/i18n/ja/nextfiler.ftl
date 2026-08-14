@@ -980,6 +980,15 @@ settings-watch-description = 表示中のフォルダーを監視して、外部
 settings-watch-debounce-label = 変更をまとめる時間（ミリ秒。空欄で既定。{ $min }〜{ $max }）
 settings-watch-max-items-label = この項目数以上のフォルダーでは自動更新しない（空欄と 0 で制限なし）
 settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ。* と ? が使えます。書いたフォルダーとその配下すべてが対象外になります）
+
+dialog-settings-category-icons = アイコン
+settings-icons-description = アイコンの取得方法を選びます。「簡易」は名前の拡張子と属性だけからアイコンを引くのでファイルの中身を読みに行かず、ネットワーク越しでも待たされません。そのかわり、ショートカットの矢印などの重ね表示は付かず、実行ファイルは埋め込みのアイコンではなく共通のアイコンになります。
+settings-icons-mode-label = 取得方法
+settings-icons-mode-normal = 通常（実体から取得する）
+settings-icons-mode-network-simple = ネットワークのパスだけ簡易にする
+settings-icons-mode-simple = 常に簡易にする
+settings-icons-timeout-label = 1 件の取得がこの時間を超えたら、そのドライブ・共有のアイコンを以後は簡易にする（ミリ秒。空欄と 0 で無効。{ $min }〜{ $max }）
+settings-icons-extensions-label = 常に簡易にする拡張子（1 行に 1 つ。exe でも .exe でも書けます）
 dialog-settings-category-migemo = migemo
 settings-migemo-description = ローマ字入力のまま日本語のファイル名をインクリメンタルサーチできるようにします（kessan → 決算資料.xlsx）。辞書は同梱していないため、別途入手したファイルを指定してください。指定しない間は従来どおりの英字前方一致で動きます。
 settings-migemo-enabled = migemo を使う

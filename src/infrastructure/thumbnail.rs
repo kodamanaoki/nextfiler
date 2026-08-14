@@ -10,10 +10,10 @@
 //! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
 //! のため、本モジュールでは追加の COM 初期化を行わない。
 
-use crate::application::item_model::IconRef;
+use crate::application::icon_tuning::IconTuning;
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue, ThumbBitmap};
 use crate::domain::error::AppError;
-use crate::infrastructure::system_icon::{get_file_icon, get_file_icon_index_virtual};
+use crate::infrastructure::system_icon::resolve_icon;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::UI::Shell::{
@@ -62,12 +62,20 @@ pub struct ThumbnailResolver {
     /// [`RoleItem::thumb_size`](crate::application::roles_updater::RoleItem::thumb_size) が
     /// 未指定（`0` 以下）のときに使うフォールバック。
     size: i32,
+    /// アイコンへフォールバックするときに使うチューニング（#1374）。
+    tuning: IconTuning,
 }
 
 impl ThumbnailResolver {
     pub fn new() -> Self {
+        Self::with_tuning(IconTuning::default())
+    }
+
+    /// アイコン取得のチューニングを与えて作る（#1374）。
+    pub fn with_tuning(tuning: IconTuning) -> Self {
         Self {
             size: DEFAULT_THUMBNAIL_SIZE,
+            tuning,
         }
     }
 
@@ -108,14 +116,17 @@ impl ThumbnailResolver {
         }
     }
 
-    /// アイコン索引へのフォールバック値を返す。仮想パスは属性ベース、実ファイルはパスベース。
+    /// アイコン索引へのフォールバック値を返す。判定と取得は
+    /// [`resolve_icon`] に委ねる（#1374。サムネイル生成に失敗したときのフォールバックでも
+    /// アイコン取得のチューニングは効く）。
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
-        let icon = if item.is_virtual {
-            IconRef::plain(get_file_icon_index_virtual(&item.file_type, &item.name))
-        } else {
-            get_file_icon(&item.path)
-        };
-        RoleValue::Icon(icon)
+        RoleValue::Icon(resolve_icon(
+            &item.path,
+            item.file_type,
+            &item.name,
+            item.is_virtual,
+            &self.tuning,
+        ))
     }
 }
 
