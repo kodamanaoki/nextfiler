@@ -123,12 +123,19 @@ fn repair_shell_quoted_paths(path: PathBuf) -> Vec<PathBuf> {
     let last = pieces.len() - 1;
     let mut out = Vec::with_capacity(pieces.len());
     for (index, piece) in pieces.iter().enumerate() {
-        // 融合した引数では、`"` の直後に元の区切り（空白）が残っている。
-        let start = piece
-            .iter()
-            .position(|unit| !DELIMITERS.contains(unit))
-            .unwrap_or(piece.len());
-        let piece = &piece[start..];
+        // 融合した引数では、`"` の**直後**に元の区切り（空白）が残っている。落としてよいのは
+        // そこだけ——**先頭の断片は最初の `"` より前、つまり元のパスそのもの**なので、
+        // 先頭の空白はファイル名の一部（Windows は先頭の空白を持つ名前を作れる）。
+        // ここを一律に trim すると、`" foo\"` が `foo\` になって別の場所を開く（PR#1642 レビュー）。
+        let piece = if index == 0 {
+            &piece[..]
+        } else {
+            let start = piece
+                .iter()
+                .position(|unit| !DELIMITERS.contains(unit))
+                .unwrap_or(piece.len());
+            &piece[start..]
+        };
         if piece.is_empty() {
             continue;
         }
@@ -637,12 +644,12 @@ mod tests {
     }
 
     /// 生のコマンドラインを**本物の `CommandLineToArgvW`**（`std::env::args_os` の下回り）で
-    /// 分割し、[`normalize_args`] を通した結果を返す。
+    /// 分割する（実行ファイル名は除く）。
     ///
     /// 分割規則を自分で書き写すと、**壊れ方の理解が間違っていても緑になる**。実際の壊れ方は
     /// 「末尾の `"` が残る」だけではなく「引用が閉じず次の引数を巻き込む」で、後者は写経では
     /// 出てこなかった（PR#1642 のレビュー指摘）。OS に分割させれば、その取り違えごと落ちる。
-    fn paths_from_command_line(command_line: &str) -> Vec<PathBuf> {
+    fn tokenize_command_line(command_line: &str) -> Vec<std::ffi::OsString> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use windows::Win32::UI::Shell::CommandLineToArgvW;
@@ -653,7 +660,7 @@ mod tests {
             .collect();
         let mut count = 0i32;
         // SAFETY: `wide` は NUL 終端済み。返る配列は `count` 個の有効な NUL 終端文字列。
-        let args: Vec<OsString> = unsafe {
+        unsafe {
             let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
             assert!(!argv.is_null(), "CommandLineToArgvW が失敗した");
             (1..count as usize)
@@ -666,8 +673,12 @@ mod tests {
                     OsString::from_wide(std::slice::from_raw_parts(arg.0, len))
                 })
                 .collect()
-        };
-        normalize_args(args)
+        }
+    }
+
+    /// [`tokenize_command_line`] の結果を [`normalize_args`]（復元 + 完全修飾）へ通す。
+    fn paths_from_command_line(command_line: &str) -> Vec<PathBuf> {
+        normalize_args(tokenize_command_line(command_line))
     }
 
     /// **引用符に食われたパス区切りと引数の境界を戻す**（#1641）。
@@ -706,6 +717,36 @@ mod tests {
         assert_eq!(
             paths_from_command_line(r#"app.exe "\\server\share\""#),
             vec![PathBuf::from(r"\\server\share\")]
+        );
+    }
+
+    /// 生のコマンドラインを本物の `CommandLineToArgvW` で分割し、**復元だけ**を通した結果を返す。
+    ///
+    /// [`paths_from_command_line`] と違い [`absolutize_arg`] を通さないので、カレントディレクトリに
+    /// 依存せず相対パスのまま照合できる。
+    fn repaired_from_command_line(command_line: &str) -> Vec<PathBuf> {
+        tokenize_command_line(command_line)
+            .into_iter()
+            .map(PathBuf::from)
+            .flat_map(repair_shell_quoted_paths)
+            .collect()
+    }
+
+    /// **先頭の断片の空白は落とさない**（PR#1642 レビュー指摘）。
+    ///
+    /// 区切りの空白が残るのは食われた `"` の**後ろ**の断片だけで、先頭の断片は最初の `"` より前
+    /// ——つまり元のパスそのもの。Windows は先頭に空白を持つ名前を作れるので、ここを trim すると
+    /// ` foo` が `foo` になり、**別の場所**を開く。
+    #[test]
+    fn a_leading_space_in_the_first_piece_is_part_of_the_name() {
+        assert_eq!(
+            repaired_from_command_line("app.exe \" foo\\\""),
+            vec![PathBuf::from(" foo\\")]
+        );
+        // 融合したときも、先頭の断片だけは保たれる（2 つ目以降は区切りを落とす）。
+        assert_eq!(
+            repaired_from_command_line("app.exe \" foo\\\" \"C:\\x\""),
+            vec![PathBuf::from(" foo\\"), PathBuf::from(r"C:\x")]
         );
     }
 
