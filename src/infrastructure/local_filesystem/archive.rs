@@ -480,17 +480,31 @@ fn archive_name(src: &Path) -> String {
 ///
 /// [`ArchivePasswordSource::accept`]:
 ///     crate::domain::file_system::ArchivePasswordSource::accept
+/// # 曖昧な失敗は 1 度しか尋ね直さない（PR#1649 レビュー P2）
+///
+/// `attempt` は 2 つ目の引数で「いま渡している鍵は**尋ね直して得たもの**か」を受け取る。
+/// これが要るのは、**鍵と破損を区別できない形式がある**ため——ヘッダーが平文の 7z は鍵を
+/// 認証する材料を持たないので、誤鍵でも正しい鍵＋破損でも同じ「復号結果が照合を通らない」に
+/// なる。1 度目は打ち間違いとみて尋ね直し、**尋ね直した鍵でも同じなら鍵の問題ではない**と
+/// 判断して破損として終える。そうしないと、正しい鍵を入れ続ける限りプロンプトが終わらない。
+///
+/// 鍵そのものを検証できる形式（ZIP のパスワード検証値、7z のヘッダー暗号化）はこの制限を
+/// 受けない——そちらの「違います」は確定なので、打ち間違いは何度でもやり直せる。
 fn with_archive_password<F>(req: &ExtractRequest<'_>, mut attempt: F) -> Result<(), AppError>
 where
-    F: FnMut(Option<&str>) -> Result<(), AppError>,
+    F: FnMut(Option<&str>, bool) -> Result<(), AppError>,
 {
     let mut password: Option<String> = None;
     // 「1 度渡した鍵が拒否された」。調達先はこれを見て、覚えている値を返すのをやめて
     // 利用者へ尋ねる（真のまま覚えている値を返すと同じ鍵で無限に往復する）。
     let mut retry = false;
+    // **何度尋ねたか**。`retry` とは 1 つずれる——`retry` は 1 度目に尋ねた直後から真に
+    // なる（調達先へ「覚えている値ではなく訊いて」と伝えるため）ので、そのまま
+    // 「尋ね直した鍵か」として渡すと**1 度目の入力が 2 度目に見える**。
+    let mut asks = 0usize;
 
     loop {
-        let outcome = attempt(password.as_deref());
+        let outcome = attempt(password.as_deref(), asks >= 2);
         if !matches!(
             outcome,
             Err(AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_))
@@ -514,6 +528,7 @@ where
         };
         password = Some(next);
         retry = true;
+        asks += 1;
     }
 }
 
@@ -557,9 +572,17 @@ impl<'a> ExtractRequest<'a> {
 ///
 /// なお **CRC を持たない 7z は、この検査でも誤鍵を検出できない**（照合するものが無い）。
 /// ヘッダー暗号化（`-mhe=on`）の書庫はヘッダー自体が鍵を検証するのでそちらは影響しない。
+///
+/// # 尋ね直した後は鍵のせいにしない（PR#1649 レビュー P2）
+///
+/// ヘッダーが平文の 7z は鍵を認証する材料を持たないので、「復号結果が照合を通らない」が
+/// 誤鍵なのか正しい鍵＋破損なのか**原理的に決まらない**。`asked_again` が偽（1 度目）なら
+/// 打ち間違いの救済として誤鍵扱いにし、真（尋ね直して得た鍵でも同じ）なら鍵の問題ではないと
+/// 判断して破損として終える。そうしないと、正しい鍵を入れ続ける限りプロンプトが終わらない。
 fn verify_7z_password(
     src: &Path,
     password: &str,
+    asked_again: bool,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     use sevenz_rust2::{ArchiveReader, Password};
@@ -576,8 +599,7 @@ fn verify_7z_password(
         .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
 
     // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
-    let mut cancelled = false;
-    let mut failed = false;
+    let mut stopped: Option<VerifyStop> = None;
     let walked = reader.for_each_entries(
         &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
             if entry.is_directory() {
@@ -588,23 +610,18 @@ fn verify_7z_password(
             // （ソリッドなら巨大なブロック）1 つを復号し終えるまでボタンが効かない。
             match drain_for_verification(body, cancellation_token) {
                 Ok(()) => Ok(true),
-                Err(VerifyStop::Cancelled) => {
-                    cancelled = true;
-                    Ok(false)
-                }
-                Err(VerifyStop::Failed) => {
-                    failed = true;
+                Err(stop) => {
+                    stopped = Some(stop);
                     Ok(false)
                 }
             }
         },
     );
 
-    if cancelled {
-        return Err(AppError::OperationCancelled);
-    }
-    if failed {
-        return Err(integrity_failure(src, header_authenticated));
+    if let Some(stop) = stopped {
+        // 鍵のせいでありうるのは「まだ何も鍵を認証していない」かつ「まだ尋ね直していない」ときだけ。
+        let key_may_be_wrong = !header_authenticated && !asked_again;
+        return Err(verification_failure(src, stop, key_may_be_wrong));
     }
     // クレート側が返す失敗は種別を持っている。`MaybeBadPassword` だけが誤鍵で、それ以外を
     // 鍵のせいにしない（`password_error` が振り分ける）。
@@ -612,35 +629,72 @@ fn verify_7z_password(
     Ok(())
 }
 
-/// 復号したのに中身が照合を通らなかったときのエラー（#1397 / PR#1649 レビュー P2）。
+/// [`VerifyStop`] を、利用者に返すエラーへ落とす（#1397 / PR#1649 レビュー P2）。
 ///
-/// **鍵が既に認証されているかどうかで意味が変わる。**
+/// 分岐の軸は **「その失敗が鍵のせいでありうるか」** の 1 つだけ。
 ///
-/// - まだ何も鍵を確かめていない（7z のヘッダーが平文）→ 誤鍵とみて
-///   [`AppError::ArchivePasswordIncorrect`]。尋ね直せば通る。
-/// - 既に鍵は通っている（ZIP のパスワード検証値、7z のヘッダー暗号化）→ **鍵のせいにしない**。
-///   正しい鍵で中身が壊れている／実 I/O エラーの場合がここへ来るので、「パスワードが違います」
-///   を出すと**同じ正しい鍵を入れ続ける限り終わらない**。
+/// - `Io` — 復号以前の入出力の失敗。**鍵とは無関係**なので原因をそのまま返す。
+/// - `Content` かつ **鍵が既に認証済み**（ZIP のパスワード検証値、7z のヘッダー暗号化）
+///   → 鍵は通っているので破損。「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける
+///   限り終わらない**。
+/// - `Content` かつ **鍵をまだ何も確かめていない**（ヘッダーが平文の 7z）→ 誤鍵か破損か
+///   決まらない。**1 度だけ**誤鍵として尋ね直し（打ち間違いの救済）、**尋ね直した鍵でも
+///   同じなら**鍵の問題ではないと判断して破損として終える。
 ///
-/// 既に鍵が通っている側にも、検証値をたまたま通り抜けた誤鍵（AES で 1/65536、ZipCrypto で
+/// 鍵が認証済みの側にも、検証値をたまたま通り抜けた誤鍵（AES で 1/65536、ZipCrypto で
 /// 1/256）が混じりうる。それでも破損として終わらせるのは、**尋ね直しても直らない側の失敗を
 /// 終わらせるほうが実害が小さい**ため（どちらの場合も部分出力は残らないし、通らなかった鍵は
 /// 覚えない。操作をやり直せば入力し直せる）。
-fn integrity_failure(src: &Path, key_already_authenticated: bool) -> AppError {
-    if key_already_authenticated {
-        AppError::ArchiveIntegrityFailed(archive_name(src))
-    } else {
-        AppError::ArchivePasswordIncorrect(archive_name(src))
+fn verification_failure(src: &Path, stop: VerifyStop, key_may_be_wrong: bool) -> AppError {
+    match stop {
+        VerifyStop::Cancelled => AppError::OperationCancelled,
+        VerifyStop::Io(e) => AppError::Io(e),
+        VerifyStop::Content if key_may_be_wrong => {
+            AppError::ArchivePasswordIncorrect(archive_name(src))
+        }
+        VerifyStop::Content => AppError::ArchiveIntegrityFailed(archive_name(src)),
     }
 }
 
-/// [`drain_for_verification`] が途中で止まった理由。
+/// [`drain_for_verification`] が途中で止まった理由（#1397 / PR#1649 レビュー P2）。
 ///
-/// **キャンセルと復号の失敗を混ぜない。** 混ぜると、利用者が止めただけなのに「パスワードが
-/// 違います」を出して尋ね直してしまう。
+/// **3 つを混ぜない。** どれも「読めなかった」だが、利用者に返すべき答えが違う:
+/// 止めただけなら黙って終わる、実 I/O の失敗はその原因を出す、中身の照合失敗だけが
+/// 鍵の話になりうる。ひとまとめにすると、止めただけ・ディスクが壊れただけで
+/// 「パスワードが違います」を出して尋ね直すことになる。
 enum VerifyStop {
     Cancelled,
-    Failed,
+    /// 復号した結果が照合を通らなかった（CRC / 認証コード / デコーダーの解釈失敗）。
+    /// **鍵が違うのか中身が壊れているのかは、これだけでは決まらない。**
+    Content,
+    /// 復号以前の入出力そのものが失敗した。**原因を保ったまま**返す。
+    Io(std::io::Error),
+}
+
+/// この I/O エラーが**書庫の中身ではなく環境側**の失敗か（#1397 / PR#1649 レビュー P2）。
+///
+/// **既定は「中身」で、環境側と分かる種別だけを抜き出す。** 逆（中身側を列挙する）にすると
+/// 取りこぼす——復号器の失敗はライブラリごとに種別がばらばらで、実測では
+/// `sevenz-rust2` の CRC 不一致が `ErrorKind::Other`（`ChecksumVerificationFailed`）、
+/// `zip` の CRC 不一致が `InvalidData` だった。`InvalidData` / `UnexpectedEof` だけを中身と
+/// みなす形では、**7z の CRC 不一致が丸ごと環境側へ落ちて**「鍵が違うかもしれない」経路が
+/// 消えていた（実際にそれで自分のテストが赤くなって気付いた）。
+///
+/// ここに挙げるのは、読み取りの途中で起きたら**書庫の内容とは無関係**と言い切れるものだけ。
+fn is_environmental_io_error(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        kind,
+        ErrorKind::NotFound
+            | ErrorKind::PermissionDenied
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+    )
 }
 
 /// 検証のために `reader` を**末尾まで**読み捨てる（#1397 / PR#1649 レビュー P2）。
@@ -664,7 +718,10 @@ fn drain_for_verification(
             Ok(0) => return Ok(()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(VerifyStop::Failed),
+            // **中身の照合失敗と実 I/O 失敗を分ける。** 既定は「中身」で、環境側と分かる種別
+            // だけを抜き出す（[`is_environmental_io_error`] の doc を参照）。
+            Err(e) if is_environmental_io_error(e.kind()) => return Err(VerifyStop::Io(e)),
+            Err(_) => return Err(VerifyStop::Content),
         }
     }
 }
@@ -733,12 +790,10 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         let mut entry = archive
             .by_index_decrypt(i, password.as_bytes())
             .map_err(|e| zip_utils::password_error(e, req.src))?;
-        match drain_for_verification(&mut entry, req.cancellation_token) {
-            Ok(()) => {}
-            Err(VerifyStop::Cancelled) => return Err(AppError::OperationCancelled),
-            // **ここで鍵のせいにしない。** 検証値を通った後の失敗は、正しい鍵で中身が壊れて
-            // いる場合と実 I/O エラーが同じ形で来る（[`integrity_failure`] の doc を参照）。
-            Err(VerifyStop::Failed) => return Err(integrity_failure(req.src, true)),
+        if let Err(stop) = drain_for_verification(&mut entry, req.cancellation_token) {
+            // **ここで鍵のせいにしない。** パスワード検証値を通った時点で鍵は認証済みなので、
+            // その先の失敗は破損か実 I/O エラー（[`verification_failure`] の doc を参照）。
+            return Err(verification_failure(req.src, stop, false));
         }
     }
 
@@ -771,7 +826,11 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
 /// ディレクトリはヘッダーの一覧から先に作り、ファイル本体は `for_each_entries` の
 /// **1 パス**で書き出す。エントリごとに開き直す（`read_entry` の形）とソリッドアーカイブでは
 /// 対象へ着くまで先行エントリを毎回展開し直すことになり、エントリ数の 2 乗で効く。
-fn extract_7z(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), AppError> {
+fn extract_7z(
+    req: &ExtractRequest<'_>,
+    password: Option<&str>,
+    asked_again: bool,
+) -> Result<(), AppError> {
     use sevenz_rust2::{ArchiveReader, Password};
 
     let key = password.map_or_else(Password::empty, Password::new);
@@ -783,7 +842,9 @@ fn extract_7z(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), Ap
     if sevenz_is_encrypted(reader.archive()) {
         match password {
             None => return Err(AppError::ArchivePasswordRequired(archive_name(req.src))),
-            Some(password) => verify_7z_password(req.src, password, req.cancellation_token)?,
+            Some(password) => {
+                verify_7z_password(req.src, password, asked_again, req.cancellation_token)?
+            }
         }
     }
 
@@ -949,8 +1010,13 @@ pub fn extract_items(
     // 鍵を持ちうるのは ZIP と 7z だけ（#1397）。tar 系は暗号化を持たない形式なので、
     // 調達先を渡されていても尋ねる経路そのものを通さない。
     match format {
-        ArchiveFormat::Zip => with_archive_password(&req, |password| extract_zip(&req, password)),
-        ArchiveFormat::SevenZ => with_archive_password(&req, |password| extract_7z(&req, password)),
+        ArchiveFormat::Zip => {
+            // ZIP はパスワード検証値で鍵そのものを確かめられるので、尋ね直した回数は要らない。
+            with_archive_password(&req, |password, _| extract_zip(&req, password))
+        }
+        ArchiveFormat::SevenZ => with_archive_password(&req, |password, asked_again| {
+            extract_7z(&req, password, asked_again)
+        }),
         ArchiveFormat::Tar
         | ArchiveFormat::TarGz
         | ArchiveFormat::TarBz2
@@ -2702,6 +2768,132 @@ mod tests {
             "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
         );
         assert!(source.accepted().is_empty());
+    }
+
+    /// **ヘッダーが平文の 7z でも、尋ね直しは 1 度で打ち切る**（PR#1649 レビュー P2）。
+    ///
+    /// この形式は鍵を認証する材料を持たないので、「復号結果が照合を通らない」が誤鍵なのか
+    /// 正しい鍵＋破損なのか**原理的に決まらない**。1 度目は打ち間違いとみて尋ね直すが、
+    /// **尋ね直した鍵でも同じなら鍵の問題ではない**と判断して破損として終える。無制限に
+    /// 誤鍵扱いを続けると、正しい鍵を入れ続ける限りプロンプトが終わらない。
+    #[test]
+    fn a_damaged_plain_header_7z_stops_asking_after_one_retry() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("secret.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            // ヘッダーは平文＝鍵を確かめる材料が無い側（レビュー指摘の形）。
+            writer.set_encrypt_header(false);
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // 署名ヘッダー（32 バイト）の直後から始まるパック領域を壊す（7z のヘッダーは末尾）。
+        let mut bytes = fs::read(&archive_path).unwrap();
+        bytes[1024] ^= 0xFF;
+        fs::write(&archive_path, &bytes).unwrap();
+        // 前提: 鍵なしで開ける＝ヘッダーは平文＝この時点で鍵は何も認証されていない。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
+            "ヘッダーが暗号化されている（レビュー指摘の形を試せていない）"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // 正しい鍵を何度でも出す調達先＝利用者が正しい鍵を入れ続ける状況。
+        let source = RecordingPasswordSource::new(&[Some("hunter2"); 8]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
+            "尋ね直しても直らない失敗を破損として終えていない: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false, true],
+            "尋ね直しが 1 度で打ち切られていない（正しい鍵を入れ続ける限り終わらない）"
+        );
+        assert!(source.accepted().is_empty());
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "破損した中身を書き出している: {:?}",
+            extracted_relative_paths(&dest)
+        );
+    }
+
+    /// **実 I/O の失敗は原因を保ったまま返す**（PR#1649 レビュー P2）。
+    ///
+    /// 復号以前の入出力が落ちたのを「中身が照合を通らない」に混ぜると、デバイスが外れた・
+    /// 権限が落ちたといった**直しようのない失敗**で鍵を尋ね直すことになる。
+    #[test]
+    fn a_real_io_error_is_not_reported_as_a_content_failure() {
+        struct FailingReader(std::io::ErrorKind);
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "device is gone"))
+            }
+        }
+
+        // 中身の話（復号・伸長・CRC・認証コード・切り詰め）で実際に来る種別。
+        // **`Other` を必ず含める**——`sevenz-rust2` の CRC 不一致がこれで、ここを外すと
+        // 7z の照合失敗が丸ごと環境側へ落ちて「鍵が違うかもしれない」経路が消える。
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::Other,
+        ] {
+            let mut reader = FailingReader(kind);
+            assert!(
+                matches!(
+                    drain_for_verification(&mut reader, None),
+                    Err(VerifyStop::Content)
+                ),
+                "{kind:?} は中身の照合失敗として扱うべき"
+            );
+        }
+
+        // それ以外は書庫の中身の話ではない。
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotConnected,
+        ] {
+            let mut reader = FailingReader(kind);
+            assert!(
+                matches!(
+                    drain_for_verification(&mut reader, None),
+                    Err(VerifyStop::Io(_))
+                ),
+                "{kind:?} を中身の照合失敗に混ぜている（鍵を尋ね直すことになる）"
+            );
+        }
+
+        // 分類がそのままエラーの型になる（鍵を尋ね直す型へ落ちない）。
+        let io_error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(matches!(
+            verification_failure(Path::new("a.7z"), VerifyStop::Io(io_error), true),
+            AppError::Io(_)
+        ));
     }
 
     /// 1 回目の `read` の後にキャンセルを立てる、決定的な `Read`。
