@@ -1190,6 +1190,9 @@ mod tests {
         }
         *lv.item_count.lock().unwrap() = names.len() as i32;
         *lv.selected_index.lock().unwrap() = Some(index);
+        // 可視範囲の窓を持たせる。モックはスクロール位置をこの窓の先頭行で模すので、窓が無いと
+        // `scroll_offset()` が常に 0 を返し、採取（#1407）を消しても差が出ない。
+        lv.set_viewport(0, 3);
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
     }
 
@@ -1310,9 +1313,11 @@ mod tests {
                 .list_view
                 .as_ref()
                 .expect("差し込んだビュー");
-            lv.set_scroll_offset(0); // 窓を持たないモックでは no-op（下で据え直す）
             lv.toggle_selection(1); // a.txt
             lv.toggle_selection(3); // c.txt
+            // スクロールを先頭以外へ動かしておく。0 のままだと「採れている」と
+            // 「既定値を返している」が同じ値になり、採取を消しても緑のままになる。
+            lv.set_scroll_offset(2);
         }
 
         NavigationController::navigate_refresh(&mut state, 0, None);
@@ -1330,8 +1335,9 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>(),
             "マークは名前で採ること（再列挙後のモデルは安定 ID を振り直すため）"
         );
-        assert!(
-            restore.scroll_offset.is_some(),
+        assert_eq!(
+            restore.scroll_offset,
+            Some(2),
             "スクロール位置も採ること（`set_model` が 0 へ戻す）"
         );
     }
