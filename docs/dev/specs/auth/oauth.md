@@ -40,6 +40,27 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
 `[6]` の応答に `error` が含まれる場合は `error: error_description` を `AppError::AuthenticationError`
 として返す。
 
+### 完了ページ
+
+`[5]` でブラウザーへ返す HTML は
+[oauth_callback_page.rs](../../../../src/infrastructure/auth/oauth_callback_page.rs) が組み立てる。
+
+- **文言はカタログ**（`auth-callback-success-*`）から `fl!` で引く。ロケールはアプリの設定言語で、
+  リクエストの `Accept-Language` は見ない——利用者がアプリで「ログイン」を押した続きに出る画面
+  なので、アプリと同じ言語で揃える。`<html lang>` も同じ源（`i18n::current_language_code`）から出す。
+- **マークアップはこのファイルにしか無い。** カタログの値はプレーンテキストで、`<br>` すら持たず
+  2 文を別のキーに分ける。値は HTML エスケープしてから差し込むので、翻訳に `<` や `&` が入っても
+  ページは壊れない（「値にマークアップを書かない」という規約は機械で守れない）。
+- `<title>` と本文の見出しは**同じキー**を引く。別のキーにすると、片方だけ訳し忘れたときに 1 枚の
+  中でロケールが割れる——#1658 の起票時がまさにその状態で、本文は日本語直書き・`<title>` だけが
+  英語だった。
+
+縛りは 2 本ある。[`tests/browser_page_i18n_test.rs`](../../../../tests/browser_page_i18n_test.rs) が
+「ブラウザーへ渡る文字列リテラルに日本語が無いこと」をリポジトリ全体で静的に見て、
+[`tests/auth_callback_page_locale_test.rs`](../../../../tests/auth_callback_page_locale_test.rs) が
+実際に描いたページをロケールごとに見る。前者だけだと、マークアップと文言を別々のリテラルへ割った
+形が素通りする。
+
 ### サービス別の分岐
 
 | サービス | authorize エンドポイント | token エンドポイント |

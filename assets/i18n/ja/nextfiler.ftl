@@ -532,6 +532,12 @@ cloud-box-credentials-title = Box 認証情報
 auth-dialog-title = {$service} ログイン
 auth-dialog-message = ブラウザーで認証を完了してください
 auth-dialog-description = お使いのブラウザーで {$service} のログイン画面が開きます。認証が完了するまでこの画面を閉じないでください。
+# OAuth のコールバックでブラウザーへ返す完了ページ（#1658）。値は**プレーンテキスト**で書く
+# ——HTML は infrastructure/auth/oauth_callback_page.rs だけが持ち、ここの値はエスケープして
+# 差し込む。title は <title> と見出しで共用する（1 枚の中でロケールが割れないように）。
+auth-callback-success-title = 認証が完了しました
+auth-callback-success-message = NextFiler に戻ってください。
+auth-callback-success-hint = このタブは手動で閉じても安全です。
 menu-network = ネットワーク(&N)
 menu-microsoft365-login = Microsoft 365 ログイン(&M)
 menu-microsoft365-logout = Microsoft 365 ログアウト(&M)

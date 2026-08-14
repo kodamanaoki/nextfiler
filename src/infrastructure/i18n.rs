@@ -325,7 +325,7 @@ pub fn contains_japanese(text: &str) -> bool {
 /// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
 #[cfg(test)]
 mod tests {
-    use super::{JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, term_usage};
+    use super::{APP_NAME, JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, term_usage};
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -818,6 +818,60 @@ selected = { $n ->
             "{REFERENCE_LOCALE} カタログの `error-detail-*` に日本語が残っている。\
              payload をカタログへ移した意味が消える:\n{}",
             untranslated.join("\n")
+        );
+    }
+
+    /// `text` の中で `name` を大小無視で探し、`(バイト位置, 実際の綴り)` を返す。
+    ///
+    /// `to_lowercase()` した写しで位置を取ると、長さの変わる文字（`İ` など）が 1 つ入るだけで
+    /// 以降の位置が元の文字列とずれる。元の文字列の上だけで見る。
+    fn spellings_of<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
+        let mut out = Vec::new();
+        for at in 0..text.len() {
+            if !text.is_char_boundary(at) || !text.is_char_boundary(at + name.len()) {
+                continue;
+            }
+            let candidate = &text[at..at + name.len()];
+            if candidate.eq_ignore_ascii_case(name) {
+                out.push((at, candidate));
+            }
+        }
+        out
+    }
+
+    /// カタログの表示文字列に出る製品名が [`APP_NAME`] と綴りまで一致すること（#1658）。
+    ///
+    /// 製品名は固有名詞なので変数にせず値へ直書きする規約（`ipc-forward-failed-message` /
+    /// `settings-transfer-*` など 12 か所）。**書けるということは間違って書けるということ**で、
+    /// #1658 の OAuth 完了ページは実際に `Nextfiler`（小文字の f）と書かれていた。カタログの値は
+    /// 全部が表示文字列なので、ここは例外なく `APP_NAME` と一致してよい。
+    ///
+    /// `src/` 全体には `NextfilerBreadcrumbBar` のようなウィンドウクラス名やクリップボード形式名
+    /// が別に 80 か所ほどあるが、あれは登録済みの識別子で表示文字列ではないため、この検査の
+    /// 対象にしない（別 Issue）。
+    #[test]
+    fn the_catalog_spells_the_product_name_the_same_way_everywhere() {
+        let mut occurrences = 0usize;
+        let mut wrong = Vec::new();
+        for locale in locales() {
+            for (key, text) in message_texts(&locale) {
+                for (at, found) in spellings_of(&text, APP_NAME) {
+                    occurrences += 1;
+                    if found != APP_NAME {
+                        wrong.push(format!("  {locale}: {key} = {text}（{at} 文字目 {found}）"));
+                    }
+                }
+            }
+        }
+        // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。
+        assert!(
+            occurrences > 0,
+            "カタログの表示文字列に製品名が 1 件も無い。検査が空回りしている"
+        );
+        assert!(
+            wrong.is_empty(),
+            "カタログの製品名が `{APP_NAME}` と一致しない:\n{}",
+            wrong.join("\n")
         );
     }
 

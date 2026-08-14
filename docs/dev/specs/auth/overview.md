@@ -25,6 +25,7 @@ AuthServices（ServiceType → Arc<AuthService> のレジストリ）
 | [src/application/auth_service.rs](../../../../src/application/auth_service.rs) | トークンのライフサイクル管理・リフレッシュ制御 |
 | [src/application/auth_services.rs](../../../../src/application/auth_services.rs) | `ServiceType` をキーに各サービスの `AuthService` を引く読み取り専用レジストリ |
 | [src/infrastructure/auth/oauth_token_provider.rs](../../../../src/infrastructure/auth/oauth_token_provider.rs) | OAuth フロー実装（全サービス共通） |
+| [src/infrastructure/auth/oauth_callback_page.rs](../../../../src/infrastructure/auth/oauth_callback_page.rs) | コールバックでブラウザーへ返すページの組み立て（文言はカタログ、マークアップはここだけ） |
 | [src/infrastructure/auth/dpapi_token_storage.rs](../../../../src/infrastructure/auth/dpapi_token_storage.rs) | 汎用資格情報ストア上の型付きファサード。OAuth トークンを `Credential::Oauth` として保存 |
 | [src/infrastructure/auth/dpapi_secret_store.rs](../../../../src/infrastructure/auth/dpapi_secret_store.rs) | Bring-your-own credentials の `client_secret` を DPAPI 暗号化して保存 |
 | [src/infrastructure/dpapi_crypto.rs](../../../../src/infrastructure/dpapi_crypto.rs) | `CryptProtectData` / `CryptUnprotectData` プリミティブ（上記 2 ストアが共有） |

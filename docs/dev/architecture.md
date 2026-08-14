@@ -147,7 +147,7 @@ src/
 │   │   wsl_root_filesystem.rs     #   各セクションの子供給（`drives://` 等）
 │   ├── onedrive_root_filesystem.rs / sharepoint_root_filesystem.rs # クラウドのトップ/サイト疑似FS
 │   ├── auth.rs                    # 認証基盤（+ auth/dpapi_token_storage / oauth_token_provider /
-│   │                              #   dpapi_secret_store）
+│   │                              #   oauth_callback_page / dpapi_secret_store）
 │   ├── credential.rs              # 資格情報・接続プロファイルの永続化（+ credential/ の各実装）
 │   ├── dpapi_crypto.rs            # DPAPI 暗号化プリミティブ
 │   ├── cert_tofu.rs               # TLS 証明書の TOFU 検証・永続化（FTPS / `davs://`）
@@ -445,7 +445,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `wsl_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `wsl://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
 | `recent_files.rs`                           | ホーム画面の「最近のファイル」（#681）。シェルの Recent フォルダー（`FOLDERID_Recent`）の `.lnk` を新しい順に解決する |
 | `onedrive_root_filesystem.rs` / `sharepoint_root_filesystem.rs` | OneDrive トップ（`onedrive-root://`、#608）と SharePoint トップ／サイト（`sharepoint-root://` / `sharepoint-site://`、#609）の合成ビューを供給する疑似 FS |
-| `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`）。詳細: [`specs/auth/overview.md`](specs/auth/overview.md) |
+| `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`）、コールバックでブラウザーへ返すページ（`oauth_callback_page`）。詳細: [`specs/auth/overview.md`](specs/auth/overview.md) |
 | `credential.rs` (`credential/`) / `dpapi_crypto.rs` | 資格情報・接続プロファイルの永続化（DPAPI / JSON）と DPAPI 暗号化プリミティブ |
 | `cert_tofu.rs`                              | TLS サーバー証明書の TOFU 検証と信頼済み証明書の永続化（FTPS / `davs://`） |
 | `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
