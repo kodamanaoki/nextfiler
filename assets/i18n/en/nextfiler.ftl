@@ -553,6 +553,7 @@ error-restore-failed = Some items could not be restored from the Recycle Bin ({$
 error-recycle-bin-delete-failed = Some items were not found in the Recycle Bin ({$count}). Another app may have deleted them first.
 error-external-open = Could not open with an external app ({$scheme}). Check that the corresponding app is installed.
 error-elevation-failed = Could not launch as administrator ({$message}).
+error-elevation-untrusted = No terminal could be launched as administrator. The executables that were found sit in locations that non-administrators can replace, so they are not used for elevation.
 error-external-open-unavailable = Could not determine a URL to open this file with.
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}
 error-smb-connection = SMB connection error: {$message}

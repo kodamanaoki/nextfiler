@@ -551,6 +551,7 @@ error-restore-failed = ごみ箱から戻せなかった項目があります（
 error-recycle-bin-delete-failed = ごみ箱で見つからなかった項目があります（{$count} 件）。ほかのアプリで先に削除された可能性があります。
 error-external-open = 外部アプリで開けませんでした（{$scheme}）。対応するアプリがインストールされているか確認してください。
 error-elevation-failed = 管理者として起動できませんでした（{$message}）。
+error-elevation-untrusted = 管理者として起動できるターミナルが見つかりませんでした。見つかった実行ファイルは管理者以外でも差し替えられる場所にあるため、昇格には使いません。
 error-external-open-unavailable = このファイルを開くための URL を取得できませんでした。
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}
 error-smb-connection = SMB接続エラー: {$message}

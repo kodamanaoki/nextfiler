@@ -57,6 +57,7 @@
 //!   キャンセルの検証をするときは、先に昇格 WT が居ないことを確かめないと**測れていない緑**になる。
 
 use crate::domain::error::AppError;
+use crate::infrastructure::elevation_trust;
 use crate::infrastructure::process_launch::{
     push_quoted, resolve_program, spawn_detached, to_wide,
 };
@@ -284,6 +285,9 @@ enum Attempt {
     Started,
     /// その候補が居ない（未インストール）。次の候補を試してよい。
     Missing,
+    /// 居るが、実体を**非管理者が差し替えられる**（#1360 / PR #1629）。昇格には使わず
+    /// 次の候補を試す。UAC は出していないので、続けても同意ダイアログは増えない。
+    Untrusted,
     /// 利用者が UAC で拒否した。打ち切る（通知もしない）。
     Cancelled,
     /// それ以外の失敗。打ち切って理由を通知する。
@@ -337,6 +341,8 @@ fn run_elevated_chain(
     prefers_wt: bool,
     mut attempt: impl FnMut(&TerminalCandidate) -> Attempt,
 ) -> Result<TerminalLaunch, AppError> {
+    // 「居なかった」のか「信頼できないので使わなかった」のかで、尽きたときの案内が変わる。
+    let mut skipped_untrusted = false;
     for candidate in candidates_for(prefers_wt) {
         match attempt(candidate) {
             Attempt::Started => {
@@ -348,6 +354,14 @@ fn run_elevated_chain(
                     "open_admin_terminal_at: {} が見つからない",
                     candidate.program
                 );
+            }
+            Attempt::Untrusted => {
+                // 実機の観測点。「なぜ WT ではなく PowerShell が開いたのか」がここだけで分かる。
+                log::warn!(
+                    "open_admin_terminal_at: {} は非管理者が差し替えられるため昇格に使わない",
+                    candidate.program
+                );
+                skipped_untrusted = true;
             }
             Attempt::Cancelled => {
                 log::info!(
@@ -364,6 +378,13 @@ fn run_elevated_chain(
                 return Err(AppError::ElevationFailed(message));
             }
         }
+    }
+
+    // 信頼できずに飛ばした候補があるなら、「インストールを確認してください」は誤った案内。
+    // 実体は在ったのに使わなかったのだから、そう言う（#1360 / PR #1629）。
+    if skipped_untrusted {
+        log::warn!("open_admin_terminal_at: 信頼できる実体の候補が無い");
+        return Err(AppError::ElevationUntrusted);
     }
 
     // 全候補が「居ない」で尽きた場合だけ、通常版と同じ「インストールを確認してください」へ
@@ -415,6 +436,13 @@ fn launch_elevated(candidate: &TerminalCandidate, dir: &Path) -> Attempt {
         // 探索した場所のどこにも無い＝その候補は居ない。次の候補へ進んでよい。
         return Attempt::Missing;
     };
+    // **絶対パスであることは信頼境界にならない**——`PATH` には利用者が書き換えられる
+    // ディレクトリが普通に載っている（実測: `wt.exe` の実体は
+    // `%LOCALAPPDATA%\Microsoft\WindowsApps` で本人が FullControl）。差し替えられる実体を
+    // `runas` に渡すと、利用者は意図した端末のつもりで別のバイナリへ同意することになる。
+    if !elevation_trust::is_admin_only_writable(Path::new(&program)) {
+        return Attempt::Untrusted;
+    }
     let file = to_wide(&program);
     let directory = to_wide(dir.as_os_str());
     let parameters = candidate.dir_as_arg.then(|| elevated_parameters(dir));
@@ -753,6 +781,41 @@ mod tests {
             Err(AppError::ElevationFailed(ref message)) if message == "拒否されました"
         ));
         assert_eq!(tried, vec!["wt.exe"]);
+    }
+
+    /// **信頼できない実体は飛ばして次の候補を試す**（#1360 / PR #1629）。
+    ///
+    /// この機の実測では `wt.exe` の実体が `%LOCALAPPDATA%\Microsoft\WindowsApps` にあり
+    /// 本人が FullControl を持つため、管理者ターミナルは `pwsh` へ落ちる。UAC は出していない
+    /// ので、続けても同意ダイアログは増えない（`Cancelled` と違って打ち切らない理由）。
+    #[test]
+    fn untrusted_candidates_are_skipped_and_the_next_one_is_used() {
+        let (result, tried) = chain_with(vec![Attempt::Untrusted, Attempt::Started]);
+        assert_eq!(result.unwrap(), TerminalLaunch::Started);
+        assert_eq!(tried, vec!["wt.exe", "pwsh.exe"]);
+    }
+
+    /// 信頼できずに飛ばした末に尽きたら、「インストールを確認してください」ではなく
+    /// [`AppError::ElevationUntrusted`]。**実体は在ったのに使わなかった**のだから、
+    /// 存在しない原因（未インストール）の調査へ送ってはいけない。
+    #[test]
+    fn exhausting_untrusted_candidates_does_not_blame_a_missing_install() {
+        let (result, tried) = chain_with(vec![
+            Attempt::Untrusted,
+            Attempt::Untrusted,
+            Attempt::Untrusted,
+        ]);
+        assert!(matches!(result, Err(AppError::ElevationUntrusted)));
+        assert_eq!(tried, vec!["wt.exe", "pwsh.exe", "powershell.exe"]);
+    }
+
+    /// 「居ない」と「信頼できない」が混ざっても、1 件でも信頼できずに飛ばしていれば
+    /// 案内は [`AppError::ElevationUntrusted`] 側。未インストール扱いのほうが強いと
+    /// 誤った案内になる。
+    #[test]
+    fn a_single_untrusted_skip_decides_the_message() {
+        let (result, _) = chain_with(vec![Attempt::Untrusted, Attempt::Missing, Attempt::Missing]);
+        assert!(matches!(result, Err(AppError::ElevationUntrusted)));
     }
 
     /// 全候補が未インストールで尽きたときだけ、通常版と同じ「インストールを確認して
