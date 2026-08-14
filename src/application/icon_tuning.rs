@@ -171,7 +171,11 @@ fn normalize_extension(text: &str) -> String {
 /// この関数だけが単位を決めている。
 fn volume_key(path: &Path) -> Option<String> {
     let text = path.to_string_lossy().to_lowercase();
-    if let Some(rest) = text.strip_prefix(r"\\") {
+    // 区切りの向きは UNC 判定
+    // （[`is_network_path`](crate::infrastructure::network_path::is_network_path)）と揃える。
+    // 片方だけが `//server/share` を UNC と認めると、「ネットワークだと判定して簡易にはするが、
+    // 遅くても記録はしない」という説明の付かない差になる。
+    if let Some(rest) = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")) {
         let mut parts = rest.split(['\\', '/']).filter(|c| !c.is_empty());
         let server = parts.next()?;
         let share = parts.next()?;
@@ -522,6 +526,19 @@ mod tests {
         assert!(simplifies(&t, r"Z:\b\2.txt"));
         assert!(simplifies(&t, r"z:\"));
         assert!(!simplifies(&t, r"Y:\1.txt"));
+    }
+
+    /// 区切りが `/` の UNC も同じボリュームとして記録する。ネットワーク判定
+    /// （`is_network_path`）が `//server/share` を UNC と認めるので、こちらだけ認めないと
+    /// 「簡易にはするが遅くても記録しない」という説明の付かない差になる。
+    #[test]
+    fn forward_slash_unc_shares_the_volume_key() {
+        let t = tuning(IconConfig {
+            timeout_ms: Some(100),
+            ..Default::default()
+        });
+        assert!(t.note_elapsed(Path::new("//server/share/a"), Duration::from_secs(3)));
+        assert!(simplifies(&t, r"\\server\share\b"));
     }
 
     /// ボリュームを特定できないパス（相対・シェルパーシング名）は記録も参照もしない。
