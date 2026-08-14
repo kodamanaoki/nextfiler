@@ -17,10 +17,18 @@
 //!
 //! # 判定
 //!
-//! 対象ファイルと**ルートまでの全ての親ディレクトリ**について、DACL の許可 ACE を見る。
-//! 書き換えにつながる権限を [`TRUSTED_SIDS`] 以外へ与えている ACE が 1 つでもあれば
-//! 「信頼できない」。親を全部見るのは、`C:\a\b\pwsh.exe` の `b` を作り直せるなら
-//! ファイル自身の ACL は意味を持たないため。
+//! 対象ファイルと**ルートまでの全ての親ディレクトリ**について、次の 2 つを見る。どちらか
+//! 一方でも欠けると穴になる。
+//!
+//! 1. **DACL**: 書き換えにつながる権限を [`TRUSTED_SIDS`] 以外へ与えている許可 ACE が無いこと。
+//! 2. **所有者**: 所有者自身が [`TRUSTED_SIDS`] であること。**所有者は DACL に何が書いてあっても
+//!    暗黙に `WRITE_DAC` を持つ**ので、DACL だけ見ると次の手で抜けられる——自分が所有する
+//!    ディレクトリと exe の DACL を「Administrators だけ」に見えるよう書き換えておけば
+//!    1 を通過でき、起動の直前に所有者権限で DACL を戻して中身を差し替えられる
+//!    （PR #1629 のレビュー指摘）。
+//!
+//! 親を全部見るのは、`C:\a\b\pwsh.exe` の `b` を作り直せるならファイル自身の ACL は
+//! 意味を持たないため。
 //!
 //! # 限界（承知のうえで採っている）
 //!
@@ -37,8 +45,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, PSECURITY_DESCRIPTOR,
-    PSID,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -108,18 +116,23 @@ pub fn first_untrusted(path: &Path) -> Option<std::path::PathBuf> {
     let mut leaf = true;
     while let Some(target) = current {
         let rights = if leaf { LEAF_RIGHTS } else { DIRECTORY_RIGHTS };
-        match writable_by_non_admin(target, rights) {
-            Some(false) => {}
-            Some(true) => {
+        match element_verdict(target, rights) {
+            Some(verdict) if verdict.is_trusted() => {}
+            Some(verdict) => {
                 log::warn!(
-                    "elevation_trust: 非管理者が差し替えられる: {}",
-                    target.display()
+                    "elevation_trust: 非管理者が差し替えられる: {} (所有者={} / DACL 許可={})",
+                    target.display(),
+                    verdict.owner,
+                    verdict.dacl_grants_non_admin
                 );
                 return Some(target.to_path_buf());
             }
             None => {
                 // security 情報を読めない実体は昇格に使わない（安全側へ倒す）。
-                log::warn!("elevation_trust: DACL を読めない: {}", target.display());
+                log::warn!(
+                    "elevation_trust: security 情報を読めない: {}",
+                    target.display()
+                );
                 return Some(target.to_path_buf());
             }
         }
@@ -129,21 +142,41 @@ pub fn first_untrusted(path: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// `path` の DACL に「非管理者への `rights` 許可」があるか。読めなければ `None`。
-fn writable_by_non_admin(path: &Path, rights: u32) -> Option<bool> {
+/// パス要素 1 つの判定材料。**所有者と DACL の両方**が要る。
+#[derive(Debug)]
+struct ElementVerdict {
+    /// 所有者の SID 文字列（読めなければ空）。
+    owner: String,
+    /// DACL が [`TRUSTED_SIDS`] 以外へ危険な権限を与えているか。
+    dacl_grants_non_admin: bool,
+}
+
+impl ElementVerdict {
+    /// 所有者が信頼できる主体で、かつ DACL が非管理者へ危険な権限を与えていないこと。
+    ///
+    /// **所有者だけで落とせる**のがこの判定の肝。所有者は DACL に関わらず暗黙の `WRITE_DAC`
+    /// を持つので、DACL が綺麗に見えても後から書き戻せる。
+    fn is_trusted(&self) -> bool {
+        is_trusted(&self.owner) && !self.dacl_grants_non_admin
+    }
+}
+
+/// `path` の所有者と DACL を 1 回の呼び出しで読む。読めなければ `None`。
+fn element_verdict(path: &Path, rights: u32) -> Option<ElementVerdict> {
     let wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
+    let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut psd = PSECURITY_DESCRIPTOR::default();
 
     // SAFETY: `wide` は NUL 終端で呼び出し中は生存している。`psd` は成功時にだけ確保され、
-    //         この関数を抜ける前に必ず `LocalFree` する。`dacl` は `psd` の内部を指すので
-    //         個別には解放しない。
+    //         この関数を抜ける前に必ず `LocalFree` する。`owner` / `dacl` は `psd` の内部を
+    //         指すので個別には解放しない。
     unsafe {
         let status = GetNamedSecurityInfoW(
             PCWSTR(wide.as_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
             None,
             Some(&mut dacl),
             None,
@@ -153,13 +186,18 @@ fn writable_by_non_admin(path: &Path, rights: u32) -> Option<bool> {
             return None;
         }
 
+        let owner = sid_to_string(owner);
+
         // DACL が NULL＝誰でも全アクセス（保護されていない）。
         let Some(dacl) = dacl.as_ref() else {
             let _ = LocalFree(Some(HLOCAL(psd.0)));
-            return Some(true);
+            return Some(ElementVerdict {
+                owner,
+                dacl_grants_non_admin: true,
+            });
         };
 
-        let mut writable = false;
+        let mut dacl_grants_non_admin = false;
         for index in 0..dacl.AceCount as u32 {
             let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
             if GetAce(dacl, index, &mut ace).is_err() {
@@ -178,13 +216,16 @@ fn writable_by_non_admin(path: &Path, rights: u32) -> Option<bool> {
             }
             let sid = PSID(&raw const allowed.SidStart as *mut std::ffi::c_void);
             if !is_trusted(&sid_to_string(sid)) {
-                writable = true;
+                dacl_grants_non_admin = true;
                 break;
             }
         }
 
         let _ = LocalFree(Some(HLOCAL(psd.0)));
-        Some(writable)
+        Some(ElementVerdict {
+            owner,
+            dacl_grants_non_admin,
+        })
     }
 }
 
@@ -234,15 +275,53 @@ mod tests {
     #[test]
     fn directories_and_files_are_judged_by_different_rights() {
         let root = Path::new(r"C:\");
-        assert_eq!(
-            writable_by_non_admin(root, DIRECTORY_RIGHTS),
-            Some(false),
+        assert!(
+            !element_verdict(root, DIRECTORY_RIGHTS)
+                .expect("C:\\ の security 情報")
+                .dacl_grants_non_admin,
             "ルートを差し替え可能と判定している（配下の全パスが信頼できなくなる）"
         );
-        assert_eq!(
-            writable_by_non_admin(root, LEAF_RIGHTS),
-            Some(true),
+        assert!(
+            element_verdict(root, LEAF_RIGHTS)
+                .expect("C:\\ の security 情報")
+                .dacl_grants_non_admin,
             "この差が出ないなら 2 つのマスクを分ける意味が無い"
+        );
+    }
+
+    /// **所有者は DACL に何が書いてあっても暗黙の `WRITE_DAC` を持つ**（PR #1629 のレビュー）。
+    ///
+    /// 自分が所有する exe の DACL を「Administrators だけ」に見えるよう書き換えれば DACL の
+    /// 検査は通ってしまうが、所有者は起動の直前に DACL を戻して中身を差し替えられる。
+    /// **DACL が綺麗でも所有者で落ちる**ことをここで固定する——この 1 本が無いと、
+    /// 所有者の取得を消しても他のテストは全部緑のままになる。
+    #[test]
+    fn a_clean_dacl_does_not_save_a_file_owned_by_the_user() {
+        let dir = tempfile::TempDir::new().expect("一時ディレクトリ");
+        let exe = dir.path().join("planted.exe");
+        std::fs::write(&exe, b"MZ").expect("書き込み");
+
+        // 継承を切り、Administrators だけに許可を与える＝DACL 上は「管理者専用」に見える。
+        let status = std::process::Command::new("icacls")
+            .arg(&exe)
+            .args(["/inheritance:r", "/grant", "*S-1-5-32-544:(F)"])
+            .status()
+            .expect("icacls の起動");
+        assert!(status.success(), "icacls が失敗した（材料を組めていない）");
+
+        let verdict = element_verdict(&exe, LEAF_RIGHTS).expect("security 情報");
+        assert!(
+            !verdict.dacl_grants_non_admin,
+            "前提: DACL 上は管理者専用に見えること（見えないならこのテストは何も試していない）"
+        );
+        assert!(
+            !is_trusted(&verdict.owner),
+            "前提: 所有者が本人であること（所有者={}）",
+            verdict.owner
+        );
+        assert!(
+            !verdict.is_trusted(),
+            "DACL が綺麗なだけで信頼してしまっている（所有者の暗黙 WRITE_DAC を見ていない）"
         );
     }
 
