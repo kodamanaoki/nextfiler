@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::sync::Arc;
 use std::time::Duration;
@@ -549,7 +549,7 @@ fn test_request_compress_items() {
         fs.clone(),
         dst.clone(),
         fs.clone(),
-        ArchiveFormat::SevenZ,
+        CompressOptions::new(ArchiveFormat::SevenZ, Some("hunter2".to_string())).unwrap(),
     );
 
     notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
@@ -557,10 +557,13 @@ fn test_request_compress_items() {
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::CompressItems(s, d, format) => {
+        CallLog::CompressItems(s, d, format, password) => {
             assert_eq!(s, &srcs);
             assert_eq!(d, &dst);
             assert_eq!(*format, ArchiveFormat::SevenZ);
+            // 鍵もジョブを通って FS まで届く（#1650）。ここを見ないと、ジョブが鍵を
+            // 落としても「圧縮は動いた」だけで緑になる。
+            assert_eq!(password.as_deref(), Some("hunter2"));
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
@@ -687,7 +690,7 @@ fn test_request_empty_lists_no_call() {
                 fs.clone(),
                 PathBuf::from("C:\\test.zip"),
                 fs.clone(),
-                ArchiveFormat::Zip,
+                CompressOptions::plain(ArchiveFormat::Zip),
             )
             .is_none()
     );

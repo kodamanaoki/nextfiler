@@ -1,4 +1,4 @@
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink,
@@ -109,10 +109,10 @@ pub enum CallLog {
     MoveItems(Vec<PathBuf>, PathBuf),
     DuplicateItem(PathBuf, String),
     UpdateTimestamps(PathBuf),
-    /// 圧縮要求（元パス群, 宛先, 形式）。**形式まで記録する**のは、選択した形式が UI から
-    /// ジョブを通って FS まで届いたことをテストで突き合わせるため（#866）。記録しない引数は
-    /// 取り違えても素通りする。
-    CompressItems(Vec<PathBuf>, PathBuf, ArchiveFormat),
+    /// 圧縮要求（元パス群, 宛先, 形式, パスワード）。**形式と鍵まで記録する**のは、UI で選んだ
+    /// 指定がジョブを通って FS まで届いたことをテストで突き合わせるため（#866 / #1650）。
+    /// 記録しない引数は取り違えても素通りする。
+    CompressItems(Vec<PathBuf>, PathBuf, ArchiveFormat, Option<String>),
     ExtractItems(PathBuf, PathBuf),
     OpenRead(PathBuf),
     /// `FileSystem::open_read_bounded`（上限付き読み取り、#1091）。上限を検証できるよう
@@ -1028,7 +1028,7 @@ impl CompressibleFileSystem for MockFileSystem {
         &self,
         srcs: &[PathBuf],
         dest: &Path,
-        format: ArchiveFormat,
+        options: &CompressOptions,
         _: Option<isize>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -1036,7 +1036,8 @@ impl CompressibleFileSystem for MockFileSystem {
         self.calls.lock().unwrap().push(CallLog::CompressItems(
             srcs.to_vec(),
             dest.to_path_buf(),
-            format,
+            options.format(),
+            options.password().map(|p| p.to_string()),
         ));
 
         {

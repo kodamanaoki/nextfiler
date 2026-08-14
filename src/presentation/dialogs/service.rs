@@ -44,10 +44,12 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
-    /// 圧縮ダイアログを表示する（#866）。アーカイブ名の入力欄に加えて形式選択コンボを持つ。
+    /// 圧縮ダイアログを表示する（#866 / #1650）。アーカイブ名の入力欄に加えて、形式選択コンボと
+    /// パスワード欄を持つ。
     ///
-    /// 戻り値は「入力された名前」と「コンボで選ばれていた形式」の組。手入力の拡張子と
-    /// コンボが食い違う場合の調停は呼び出し側（[`ArchiveFormat::resolve_for_name`]）が行う。
+    /// 戻り値は「入力された名前」「コンボで選ばれていた形式」「パスワード欄の文字列」の組。
+    /// 手入力の拡張子とコンボが食い違う場合の調停は呼び出し側
+    /// （[`ArchiveFormat::resolve_for_name`]）が行う。**パスワードは履歴へ渡らない。**
     #[allow(clippy::too_many_arguments)]
     fn show_compress_dialog(
         &self,
@@ -61,7 +63,7 @@ pub trait DialogService: Send + Sync {
         registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>>;
+    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat, String)>>;
 
     /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
     ///
@@ -286,13 +288,14 @@ impl DialogService for WindowsDialogService {
         registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat)>> {
+    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat, String)>>
+    {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
             history_manager,
             registered_folder_manager,
         );
-        dialog.show_with_format(title, initial_name, initial_format, history, h_font)
+        dialog.show_compress(title, initial_name, initial_format, history, h_font)
     }
 
     fn show_archive_password_dialog(

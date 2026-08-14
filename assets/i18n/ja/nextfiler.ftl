@@ -17,6 +17,7 @@ toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-compress-unsupported = この場所は圧縮に対応していません
 toast-compress-dest-is-source = 圧縮対象と同じ名前は指定できません
+toast-compress-password-unsupported = {$format} はパスワードに対応していません。パスワードを消すか、対応する形式を選んでください
 toast-extract-unsupported = この場所は展開に対応していません
 toast-split-unsupported = この場所は分割に対応していません
 toast-split-needs-single-file = 分割するファイルを 1 つ選んでください
@@ -482,6 +483,7 @@ toolbar-unpack = 展開
 op-run-title = 実行
 op-compress-title = 圧縮
 op-compress-format-label = 形式
+op-compress-password-label = パスワード
 op-extract-title = 展開
 
 # 暗号化書庫のパスワード入力（#1397）
@@ -550,6 +552,7 @@ error-archive-format-unsupported = 展開に対応していない形式です: {
 error-archive-password-required = この書庫はパスワードで保護されています: {$name}
 error-archive-password-incorrect = パスワードが違います: {$name}
 error-archive-integrity-failed = 書庫の中身を復元できませんでした。壊れている可能性があります: {$name}
+error-archive-password-unsupported-format = この形式はパスワードに対応していません: {$format}
 error-split-too-many-parts = 分割サイズ {$size} ではファイルが多くなりすぎます。もっと大きなサイズ（例: 10MB）を指定してください
 error-split-parts-missing = 連番の一部が見つかりません: {$name}
 error-split-parts-ambiguous = 同じ名前のパートが複数あり、どれを読むべきか決められません: {$name}

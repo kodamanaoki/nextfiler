@@ -1,4 +1,4 @@
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::transfer_utils::{
@@ -142,12 +142,24 @@ where
     Ok(())
 }
 
-fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(), AppError> {
+fn write_zip(
+    srcs: &[PathBuf],
+    dest: &Path,
+    password: Option<&str>,
+    ctx: &WriteContext<'_>,
+) -> Result<(), AppError> {
     let file = File::create(dest).map_err(AppError::Io)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o755);
+    // ディレクトリエントリには鍵を掛けない（#1650）。中身が 0 バイトなので秘密は無く、
+    // 一方で「長さ 0 の AES ストリーム」の解釈は実装ごとに揺れる。7-Zip / エクスプローラーで
+    // 開けることを優先し、暗号化はファイルエントリだけに掛ける。
+    let file_options = match password {
+        Some(pw) => options.with_aes_encryption(zip::AesMode::Aes256, pw),
+        None => options,
+    };
 
     let mut processed = 0;
     for_each_entry(srcs, ctx.cancellation_token, |entry| {
@@ -157,7 +169,7 @@ fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<()
                 .map_err(|e| AppError::ArchiveError(e.to_string().into()));
         }
         with_file_progress(&entry, ctx, &mut processed, || {
-            zip.start_file(entry.name.as_str(), options)
+            zip.start_file(entry.name.as_str(), file_options)
                 .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
             // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
@@ -173,9 +185,30 @@ fn write_zip(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<()
     Ok(())
 }
 
-fn write_7z(srcs: &[PathBuf], dest: &Path, ctx: &WriteContext<'_>) -> Result<(), AppError> {
+fn write_7z(
+    srcs: &[PathBuf],
+    dest: &Path,
+    password: Option<&str>,
+    ctx: &WriteContext<'_>,
+) -> Result<(), AppError> {
     let mut writer = sevenz_rust2::ArchiveWriter::create(dest)
         .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+
+    if let Some(pw) = password {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{EncoderMethod, Password};
+
+        // **ヘッダーは暗号化しない**（7-Zip GUI の「ファイル名を暗号化」が既定で off なのに
+        // 合わせる）。on にすると鍵なしでは一覧すら出せない書庫になり、既定として強すぎる。
+        // 中身だけを暗号化した 7z は鍵なしでも一覧が出て、中身の取り出しだけが失敗する。
+        writer.set_encrypt_header(false);
+        // `set_content_methods` は既定（LZMA2 のみ）を**置き換える**ので、暗号化しないときは
+        // 呼ばない。LZMA2 を並べ直しているのは、鍵ありでも圧縮が掛かる状態を保つため。
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::new(pw)).into(),
+            EncoderMethod::LZMA2.into(),
+        ]);
+    }
 
     let mut processed = 0;
     for_each_entry(srcs, ctx.cancellation_token, |entry| {
@@ -231,11 +264,24 @@ fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> R
 pub fn compress_items(
     srcs: &[PathBuf],
     dest: &Path,
-    format: ArchiveFormat,
+    options: &CompressOptions,
     _owner: Option<isize>,
     progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
+    let format = options.format();
+    let password = options.password();
+
+    // tar 系の腕は `password` を見ない（形式に暗号化が無い）。そこへ鍵が届くと**黙って平文の
+    // 書庫**になるが、`CompressOptions` は鍵に対応しない形式へ鍵を付けられない造りなので
+    // ここは成立しない。実行時に弾かず `debug_assert!` にしてあるのは、これが利用者の入力に
+    // 対する検査ではなく**型の不変条件が破れていないことの確認**だから——将来 `CompressOptions`
+    // に別の作り方が生えたら、テストとデバッグビルドで気付ける。
+    debug_assert!(
+        password.is_none() || format.supports_password(),
+        "{format:?} は暗号化を持たないのに鍵が渡された（CompressOptions の不変条件が破れている）"
+    );
+
     // 分母を先に数えてから書き出す（ZIP 専用だったころと同じ 2 周）。
     let ctx = WriteContext {
         total_files: count_files(srcs, cancellation_token)?,
@@ -245,8 +291,8 @@ pub fn compress_items(
 
     // 圧縮レベルは各クレートの既定に任せる（設定項目にはしていない）。
     match format {
-        ArchiveFormat::Zip => write_zip(srcs, dest, &ctx),
-        ArchiveFormat::SevenZ => write_7z(srcs, dest, &ctx),
+        ArchiveFormat::Zip => write_zip(srcs, dest, password, &ctx),
+        ArchiveFormat::SevenZ => write_7z(srcs, dest, password, &ctx),
         ArchiveFormat::Tar => {
             let file = File::create(dest).map_err(AppError::Io)?;
             write_tar_into(file, srcs, &ctx)?;
@@ -1114,7 +1160,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 None,
                 None,
@@ -1172,7 +1218,7 @@ mod tests {
         compress_items(
             std::slice::from_ref(&src_dir),
             &archive_path,
-            ArchiveFormat::SevenZ,
+            &CompressOptions::plain(ArchiveFormat::SevenZ),
             None,
             None,
             None,
@@ -1200,7 +1246,7 @@ mod tests {
         compress_items(
             std::slice::from_ref(&src_dir),
             &zip_path,
-            ArchiveFormat::Zip,
+            &CompressOptions::plain(ArchiveFormat::Zip),
             None,
             None,
             None,
@@ -1257,7 +1303,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 None,
                 None,
@@ -1325,7 +1371,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 None,
                 None,
@@ -1387,7 +1433,7 @@ mod tests {
                 compress_items(
                     std::slice::from_ref(&src_dir),
                     &archive_path,
-                    *format,
+                    &CompressOptions::plain(*format),
                     None,
                     None,
                     None,
@@ -1678,7 +1724,7 @@ mod tests {
         compress_items(
             std::slice::from_ref(&src_dir),
             &archive_path,
-            ArchiveFormat::Zip,
+            &CompressOptions::plain(ArchiveFormat::Zip),
             None,
             None,
             None,
@@ -1712,7 +1758,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 None,
                 None,
@@ -1777,7 +1823,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 None,
                 None,
@@ -2073,7 +2119,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&file_path),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 Some(&|info: ProgressInfo| {
                     events
@@ -2119,7 +2165,7 @@ mod tests {
             let err = compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                *format,
+                &CompressOptions::plain(*format),
                 None,
                 None,
                 Some(&token),
@@ -2150,7 +2196,7 @@ mod tests {
         compress_items(
             std::slice::from_ref(&file_path),
             &zip_path,
-            ArchiveFormat::Zip,
+            &CompressOptions::plain(ArchiveFormat::Zip),
             None,
             None,
             None,
@@ -2197,7 +2243,7 @@ mod tests {
         compress_items(
             std::slice::from_ref(&file_path),
             &zip_path,
-            ArchiveFormat::Zip,
+            &CompressOptions::plain(ArchiveFormat::Zip),
             None,
             None,
             None,
@@ -3068,7 +3114,7 @@ mod tests {
             compress_items(
                 std::slice::from_ref(&src_dir),
                 &archive_path,
-                format,
+                &CompressOptions::plain(format),
                 None,
                 None,
                 None,
@@ -3094,5 +3140,187 @@ mod tests {
             assert!(source.accepted().is_empty());
             assert_source_tree_extracted(&dest, format);
         }
+    }
+
+    // ── パスワード付き書庫の作成（#1650）──────────────────────────────────
+
+    /// 鍵を指定して作った書庫を、アプリ自身の展開経路で読み戻す。戻り値は展開先。
+    fn compress_encrypted_then_extract(
+        format: ArchiveFormat,
+        password: &str,
+        temp: &Path,
+        source: PasswordSource<'_>,
+    ) -> (PathBuf, Result<(), AppError>) {
+        let src_dir = make_source_tree(temp);
+        let archive_path = temp.join(format!("secret.{}", format.extension()));
+        let dest = temp.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        compress_items(
+            std::slice::from_ref(&src_dir),
+            &archive_path,
+            &CompressOptions::new(format, Some(password.to_string())).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{format:?}: 鍵付きの圧縮に失敗: {e}"));
+
+        let result = extract_items(&archive_path, &dest, None, CP_UTF8, source, None, None);
+        (dest, result)
+    }
+
+    /// **鍵を指定して作った書庫は、その鍵で開けて中身まで一致する**（ZIP / 7z）。
+    ///
+    /// 読み戻しをアプリ自身の展開経路で行うのは、作成側だけを見ても「壊れた暗号化書庫」を
+    /// 作っていないと言えないため（#866 のラウンドトリップと同じ理由）。
+    #[test]
+    fn a_password_protected_archive_opens_with_that_password() {
+        for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
+            let temp = tempfile::tempdir().unwrap();
+            let source = RecordingPasswordSource::new(&[Some("hunter2")]);
+            let (dest, result) =
+                compress_encrypted_then_extract(*format, "hunter2", temp.path(), Some(&source));
+
+            result.unwrap_or_else(|e| panic!("{format:?}: 正しい鍵で展開できない: {e}"));
+            assert_source_tree_extracted(&dest, *format);
+            assert_eq!(
+                source.accepted(),
+                vec!["hunter2".to_string()],
+                "{format:?}: 渡した鍵が通ったものとして確定していない"
+            );
+        }
+    }
+
+    /// **鍵なしでは開けない。**
+    ///
+    /// ここが本命の検査で、上のラウンドトリップだけでは足りない——`with_aes_encryption` /
+    /// `set_content_methods` を落として**平文の書庫を書いても**、正しい鍵を渡す側の検査は
+    /// 「鍵を使わずに読めた」だけで緑のまま通ってしまう。開けないことを見て初めて
+    /// 「実際に暗号化された」と言える。
+    #[test]
+    fn a_password_protected_archive_cannot_be_opened_without_the_password() {
+        for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
+            let temp = tempfile::tempdir().unwrap();
+            let (dest, result) =
+                compress_encrypted_then_extract(*format, "hunter2", temp.path(), None);
+
+            let err = result.expect_err("鍵なしで展開できてしまった＝暗号化されていない");
+            assert!(
+                matches!(err, AppError::ArchivePasswordRequired(_)),
+                "{format:?}: ArchivePasswordRequired 以外で戻った: {err:?}"
+            );
+            assert!(
+                extracted_relative_paths(&dest).is_empty(),
+                "{format:?}: 鍵が無いのに展開先へ何か書かれた"
+            );
+        }
+    }
+
+    /// **間違った鍵では開けない。**「鍵なしなら失敗する」だけだと、書庫の存在自体を鍵に
+    /// している（＝どんな鍵でも通る）実装を見逃す。
+    ///
+    /// **終わり方は形式で違う**（実測。#1397 の判定規約がそのまま効く）:
+    ///
+    /// - ZIP はパスワード検証値を持つので誤鍵とはっきり分かり、尋ね直しても違えば
+    ///   [`AppError::ArchivePasswordRequired`] で終わる。
+    /// - 作成した 7z は**ヘッダーが平文**なので、鍵を認証する材料が書庫に無い。誤鍵と破損を
+    ///   原理的に区別できず、尋ね直しを 1 度で打ち切って
+    ///   [`AppError::ArchiveIntegrityFailed`] へ倒れる。ここを「パスワードが違います」に
+    ///   寄せると、正しい鍵で壊れた書庫を開こうとした利用者が同じ鍵を入れ続けることになる。
+    ///
+    /// 期待値を形式ごとに書き下すのは、この違いが**ヘッダー暗号化を off にした帰結**として
+    /// 意図したものだから。緩い `matches!` で束ねると、どちらかが別の理由で壊れても気付けない。
+    #[test]
+    fn a_password_protected_archive_rejects_the_wrong_password() {
+        for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
+            let temp = tempfile::tempdir().unwrap();
+            // 尋ね直しにも同じ誤鍵を返す（正解を混ぜると通ってしまい何も試さない）。
+            let source = RecordingPasswordSource::new(&[Some("wrong"), Some("wrong")]);
+            let (dest, result) =
+                compress_encrypted_then_extract(*format, "hunter2", temp.path(), Some(&source));
+
+            let err = result.expect_err("誤った鍵で展開できてしまった");
+            let ok = match format {
+                ArchiveFormat::Zip => matches!(err, AppError::ArchivePasswordRequired(_)),
+                ArchiveFormat::SevenZ => matches!(err, AppError::ArchiveIntegrityFailed(_)),
+                _ => unreachable!("鍵に対応するのは ZIP と 7z だけ"),
+            };
+            assert!(ok, "{format:?}: 想定と違う終わり方をした: {err:?}");
+            assert!(
+                source.accepted().is_empty(),
+                "{format:?}: 通らなかった鍵を確定として扱っている"
+            );
+            assert!(
+                extracted_relative_paths(&dest).is_empty(),
+                "{format:?}: 誤鍵なのに展開先へ何か書かれた"
+            );
+        }
+    }
+
+    /// **7z のヘッダーは暗号化しない**（7-Zip GUI の「ファイル名を暗号化」既定 off に揃える）。
+    ///
+    /// 一覧が鍵なしで出ることを、閲覧側プロバイダーで直接確かめる。ヘッダーごと暗号化すると
+    /// `archive://` で開いた瞬間にプロンプトが出る書庫になり、既定として強すぎる。
+    #[test]
+    fn a_password_protected_7z_still_lists_its_entries_without_the_password() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = make_source_tree(temp.path());
+        let archive_path = temp.path().join("secret.7z");
+
+        compress_items(
+            std::slice::from_ref(&src_dir),
+            &archive_path,
+            &CompressOptions::new(ArchiveFormat::SevenZ, Some("hunter2".to_string())).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let opened =
+            sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::empty());
+        assert!(
+            opened.is_ok(),
+            "鍵なしで開けない＝ヘッダーまで暗号化されている"
+        );
+    }
+
+    /// **ZIP のファイルエントリだけが暗号化される**（ディレクトリエントリには掛けない）。
+    ///
+    /// 掛けても秘密は増えない（中身が 0 バイト）一方で、長さ 0 の AES ストリームの解釈は
+    /// 実装ごとに揺れる。ここを固定しておかないと、相互運用の失敗が展開の失敗として
+    /// 遠くで表面化する。
+    #[test]
+    fn a_password_protected_zip_encrypts_files_but_not_directory_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = make_source_tree(temp.path());
+        let archive_path = temp.path().join("secret.zip");
+
+        compress_items(
+            std::slice::from_ref(&src_dir),
+            &archive_path,
+            &CompressOptions::new(ArchiveFormat::Zip, Some("hunter2".to_string())).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+        let mut files = 0;
+        let mut dirs = 0;
+        for i in 0..archive.len() {
+            let entry = archive.by_index_raw(i).unwrap();
+            let name = entry.name().to_string();
+            if name.ends_with('/') {
+                dirs += 1;
+                assert!(!entry.encrypted(), "{name}: ディレクトリに鍵が掛かっている");
+            } else {
+                files += 1;
+                assert!(entry.encrypted(), "{name}: ファイルが暗号化されていない");
+            }
+        }
+        assert!(files > 0 && dirs > 0, "材料に両方が含まれていない");
     }
 }

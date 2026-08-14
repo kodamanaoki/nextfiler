@@ -7,6 +7,7 @@
 //! 「書けるか」）ので統合しない。実際、閲覧できる `.rar` / `.iso` / `.lzh` などは
 //! 書き込み手段が無くここには載らない。
 
+use crate::domain::error::AppError;
 use crate::domain::file_system::NameEquivalence;
 
 /// 形式の一覧・拡張子・表示ラベルを **1 か所** から生成する。
@@ -125,6 +126,29 @@ impl ArchiveFormat {
         Self::from_file_name(name).unwrap_or(chosen)
     }
 
+    /// この形式でパスワード付きの書庫を**作成**できるか（#1650）。
+    ///
+    /// ワイルドカードを使わない網羅 `match` にしてあるので、形式を 1 つ足すと
+    /// ここで必ず可否の判断を迫られる。`true` を返す形式は
+    /// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items)
+    /// が実際に暗号化して書ける形式と一致していなければならない
+    /// （UI はこの述語だけを見てパスワード欄の可否を決めるため、片方だけ増えると
+    /// 「入力できるのに平文で書かれる」か「対応しているのに入力できない」になる）。
+    ///
+    /// tar 系が `false` なのは実装の都合ではなく**形式そのものに暗号化が無い**ため。
+    /// tar は書庫の器で、`.gz` / `.bz2` / `.xz` / `.zst` はいずれも圧縮のみを担う。
+    pub const fn supports_password(self) -> bool {
+        match self {
+            // ZIP は AES-256、7z は AES-256（いずれも各クレートが持つ機能）。
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ => true,
+            ArchiveFormat::Tar
+            | ArchiveFormat::TarGz
+            | ArchiveFormat::TarBz2
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarZst => false,
+        }
+    }
+
     /// `name` の拡張子を `self` のものへ置き換える。
     ///
     /// 既知の作成可能形式の拡張子で終わっているときだけ剥がし、それ以外は末尾へ足す。
@@ -139,6 +163,59 @@ impl ArchiveFormat {
             None => name,
         };
         format!("{}.{}", stem, self.extension())
+    }
+}
+
+/// 書庫を 1 つ作るときの指定をまとめたもの（#866 の形式 + #1650 のパスワード）。
+///
+/// 形式だけを引数で運んでいたのを束ねたのは、圧縮ダイアログへ載る指定が今後も増えるため
+/// （#1454 の圧縮レベル）。増えるたびに
+/// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items) の
+/// 引数を足すと、UI からジョブまでの 5 層すべての呼び出しを書き換えることになる。
+///
+/// **不正な組み合わせを作れないようにしてある。** パスワードは
+/// [`ArchiveFormat::supports_password`] が真の形式にしか付けられず、[`new`](Self::new) が
+/// 唯一の作り方（`password` は非公開）。「検査を通す」ではなく「検査を通ったものしか
+/// 存在しない」形にしないと、検査を呼び忘れた経路が黙って平文の書庫を書く。
+///
+/// [`Debug`] は実装しない（鍵がログへ落ちる経路を作らないため。#1397 と同じ規約）。
+#[derive(Clone)]
+pub struct CompressOptions {
+    format: ArchiveFormat,
+    /// 書庫全体に掛ける鍵。`None` は暗号化しない。**空文字は `None` へ正規化される**
+    /// ——ダイアログのパスワード欄は既定で空なので、空を「長さ 0 の鍵」と解釈すると
+    /// 何も入力しなかった利用者の書庫が暗号化されてしまう。
+    password: Option<String>,
+}
+
+impl CompressOptions {
+    /// 形式と鍵から作る。鍵に対応しない形式へ鍵を渡すと
+    /// [`AppError::ArchivePasswordUnsupportedFormat`] で失敗する。
+    pub fn new(format: ArchiveFormat, password: Option<String>) -> Result<Self, AppError> {
+        let password = password.filter(|p| !p.is_empty());
+        if password.is_some() && !format.supports_password() {
+            return Err(AppError::ArchivePasswordUnsupportedFormat(
+                format.label().to_string(),
+            ));
+        }
+        Ok(Self { format, password })
+    }
+
+    /// 鍵なしで作る。形式だけを指定していた #866 当時と同じ指定。
+    pub const fn plain(format: ArchiveFormat) -> Self {
+        Self {
+            format,
+            password: None,
+        }
+    }
+
+    pub const fn format(&self) -> ArchiveFormat {
+        self.format
+    }
+
+    /// 書庫へ掛ける鍵。`None` なら暗号化しない。
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
     }
 }
 
@@ -479,6 +556,66 @@ mod tests {
             "backup.zip",
             "区別する FS では別名なので避ける必要がない"
         );
+    }
+
+    /// パスワードを掛けられるのは ZIP と 7z だけ（#1650）。tar 系は形式そのものに暗号化が無い。
+    ///
+    /// `supports_password` はワイルドカード無しの網羅 `match` なので、形式を足すと
+    /// **コンパイルが通らなくなる**。この検査は「どちらへ倒したか」を明示的に固定する側で、
+    /// 増えた形式を暗黙に `false` へ流し込めないようにする対になっている。
+    #[test]
+    fn only_zip_and_7z_support_passwords() {
+        let with_password: Vec<ArchiveFormat> = ArchiveFormat::ALL
+            .iter()
+            .copied()
+            .filter(|f| f.supports_password())
+            .collect();
+        assert_eq!(
+            with_password,
+            vec![ArchiveFormat::Zip, ArchiveFormat::SevenZ]
+        );
+    }
+
+    /// 鍵に対応する形式では、鍵がそのまま保たれる。
+    #[test]
+    fn compress_options_keeps_the_password_for_supported_formats() {
+        for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
+            let options = CompressOptions::new(*format, Some("hunter2".to_string()))
+                .expect("鍵に対応する形式では作れるべき");
+            assert_eq!(options.format(), *format);
+            assert_eq!(options.password(), Some("hunter2"));
+        }
+    }
+
+    /// **鍵に対応しない形式へ鍵を渡すと作れない。** ここを `Ok` にして呼び出し側の検査に
+    /// 任せると、検査を呼び忘れた経路が黙って平文の書庫を書く。
+    #[test]
+    fn compress_options_rejects_a_password_on_formats_without_encryption() {
+        for format in ArchiveFormat::ALL.iter().filter(|f| !f.supports_password()) {
+            let err = CompressOptions::new(*format, Some("hunter2".to_string()))
+                .err()
+                .unwrap_or_else(|| panic!("{format:?}: 鍵付きで作れてはいけない"));
+            assert!(
+                matches!(err, AppError::ArchivePasswordUnsupportedFormat(ref label) if label == format.label()),
+                "{format:?}: 形式ラベルを添えた専用のエラーであるべき（実際は {err:?}）"
+            );
+        }
+    }
+
+    /// **空文字は「鍵なし」**。ダイアログのパスワード欄は既定で空なので、ここを長さ 0 の鍵と
+    /// 解釈すると、何も入力しなかった利用者の書庫まで暗号化されてしまう。tar 系でも
+    /// 「空の鍵」で弾かれない（欄に触れずに tar を選ぶのは普通の操作）。
+    #[test]
+    fn compress_options_treats_an_empty_password_as_no_password() {
+        for format in ArchiveFormat::ALL {
+            let options = CompressOptions::new(*format, Some(String::new()))
+                .unwrap_or_else(|_| panic!("{format:?}: 空欄で拒否してはいけない"));
+            assert_eq!(options.password(), None);
+
+            let omitted = CompressOptions::new(*format, None).unwrap();
+            assert_eq!(omitted.password(), None);
+            assert_eq!(CompressOptions::plain(*format).password(), None);
+        }
     }
 
     #[test]

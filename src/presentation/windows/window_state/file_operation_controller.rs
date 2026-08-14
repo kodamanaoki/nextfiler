@@ -1856,8 +1856,11 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // コンボは前回値（7z）のまま、名前欄には `.tar.gz` と手入力した状況。
-        dialog_service
-            .push_compress_result(Some(("report.tar.gz".to_string(), ArchiveFormat::SevenZ)));
+        dialog_service.push_compress_result(Some((
+            "report.tar.gz".to_string(),
+            ArchiveFormat::SevenZ,
+            String::new(),
+        )));
 
         FileOperationController::handle_compress_paths(&mut state, window);
 
@@ -1879,10 +1882,11 @@ mod tests {
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         let calls = fs.get_calls();
         match calls.as_slice() {
-            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, format)] => {
+            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, format, password)] => {
                 assert_eq!(srcs, &[PathBuf::from("C:\\report.txt")]);
                 assert_eq!(dest, &PathBuf::from("C:\\report.tar.gz"));
                 assert_eq!(*format, ArchiveFormat::TarGz);
+                assert_eq!(password.as_deref(), None, "空欄は鍵なしとして届くべき");
             }
             other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
         }
@@ -1911,7 +1915,11 @@ mod tests {
                 Some(single_selected_lv("BACKUP.ZIP", "C:\\BACKUP.ZIP"));
             state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-            dialog_service.push_compress_result(Some((typed.to_string(), ArchiveFormat::Zip)));
+            dialog_service.push_compress_result(Some((
+                typed.to_string(),
+                ArchiveFormat::Zip,
+                String::new(),
+            )));
 
             FileOperationController::handle_compress_paths(&mut state, window);
 
@@ -1920,6 +1928,105 @@ mod tests {
                 "{typed}: 入力自身を宛先にした圧縮を投入してはいけない"
             );
             assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: ジョブ 0 件");
+        }
+    }
+
+    /// **鍵と形式が噛み合わないならジョブを投入しない**（#1650）。
+    ///
+    /// パスワード欄は形式コンボに追随して無効化されるが、名前欄へ直接打った拡張子は形式の
+    /// 選択より優先される（`resolve_for_name`）ので、鍵を入れたまま `backup.tar` と打つ経路が
+    /// 残る。ここを通すと**利用者が暗号化したつもりの平文の書庫**ができる。
+    ///
+    /// 形式を記憶しないことまで見るのは、拒否した操作の副作用だけが残らないようにするため。
+    #[test]
+    fn compress_refuses_a_password_on_a_format_without_encryption() {
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        for typed in ["backup.tar", "backup.tar.gz", "backup.txz"] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            let window = HWND(std::ptr::null_mut());
+
+            let config_store = Arc::new(RecordingConfigStore::new());
+            state.services.config_repository = Some(config_store.clone());
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.active_tab_mut().list_view =
+                Some(single_selected_lv("report.txt", "C:\\report.txt"));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+            // コンボは ZIP のまま（＝パスワード欄は有効）、名前欄に tar 系を手入力した状況。
+            dialog_service.push_compress_result(Some((
+                typed.to_string(),
+                ArchiveFormat::Zip,
+                "hunter2".to_string(),
+            )));
+
+            FileOperationController::handle_compress_paths(&mut state, window);
+
+            assert!(
+                fs.get_calls().is_empty(),
+                "{typed}: 鍵を無視して平文の書庫を書いてはいけない"
+            );
+            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: ジョブ 0 件");
+            assert_eq!(
+                config_store.load().last_compress_format(),
+                ArchiveFormat::Zip,
+                "{typed}: 拒否した操作の形式を記憶してはいけない"
+            );
+        }
+    }
+
+    /// 対照: 鍵に対応する形式なら、鍵はそのまま FS まで届く（上の拒否が効きすぎていない）。
+    #[test]
+    fn compress_carries_the_password_through_to_the_filesystem() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        for (typed, expected) in [
+            ("secret.zip", ArchiveFormat::Zip),
+            ("secret.7z", ArchiveFormat::SevenZ),
+        ] {
+            let (mut state, dialog_service, fs) = setup_test_state();
+            let window = HWND(std::ptr::null_mut());
+
+            let notifier = Arc::new(CapturingFileOperationNotifier::new());
+            state.services.file_operation_notifier = notifier.clone();
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                notifier.clone(),
+            ));
+
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.active_tab_mut().list_view =
+                Some(single_selected_lv("report.txt", "C:\\report.txt"));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+            dialog_service.push_compress_result(Some((
+                typed.to_string(),
+                ArchiveFormat::Zip,
+                "hunter2".to_string(),
+            )));
+
+            FileOperationController::handle_compress_paths(&mut state, window);
+
+            notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+            match fs.get_calls().as_slice() {
+                [crate::tests::mocks::CallLog::CompressItems(_, dest, format, password)] => {
+                    assert_eq!(dest, &PathBuf::from(format!("C:\\{typed}")));
+                    assert_eq!(*format, expected, "{typed}: 手入力の拡張子が勝つべき");
+                    assert_eq!(
+                        password.as_deref(),
+                        Some("hunter2"),
+                        "{typed}: 鍵が FS まで届いていない"
+                    );
+                }
+                other => panic!("{typed}: 圧縮が 1 回だけ届くはず: {other:?}"),
+            }
         }
     }
 
@@ -1943,7 +2050,11 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("BACKUP.ZIP", "C:\\BACKUP.ZIP"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        dialog_service.push_compress_result(Some(("backup~1.zip".to_string(), ArchiveFormat::Zip)));
+        dialog_service.push_compress_result(Some((
+            "backup~1.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+        )));
 
         FileOperationController::handle_compress_paths(&mut state, window);
 

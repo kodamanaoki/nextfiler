@@ -9,7 +9,7 @@
 //! 掛かるので、他のテストを巻き込まないようこのファイルを独立したバイナリとして置き、
 //! テストは 1 本だけにしてある（並行実行の割り込みでピークが揺れない）。
 
-use nextfiler::domain::archive_format::ArchiveFormat;
+use nextfiler::domain::archive_format::{ArchiveFormat, CompressOptions};
 use nextfiler::infrastructure::local_filesystem::archive::compress_items;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,7 +81,7 @@ fn zip_compression_does_not_allocate_in_proportion_to_the_input_size() {
     compress_items(
         std::slice::from_ref(&src),
         &archive,
-        ArchiveFormat::Zip,
+        &CompressOptions::plain(ArchiveFormat::Zip),
         None,
         None,
         None,
