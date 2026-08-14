@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::watch_tuning::{MAX_DEBOUNCE_MS, MIN_DEBOUNCE_MS};
-use crate::domain::config::{AppConfig as Config, WatchConfig};
+use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
@@ -227,16 +227,18 @@ impl SettingsPanel for WatchPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
+        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。今は `[watch]` を触る
+        // パネルがここだけで全フィールドを持つが、丸ごと組み直す形にしておくと、後で
+        // このパネルに出さないフィールドが増えたとき OK を押すだけで黙って消える。
+        let mut watch = config.watch.clone().unwrap_or_default();
         // 保存値と実際に効く値を揃えるため、ここでもクランプする（読み出し側の
         // `WatchTuning::from_config` と同じ定数を見る）。手で書いた config を守るために
         // 読み出し側のクランプも残す。
-        let debounce_ms =
+        watch.debounce_ms =
             read_number::<u32>(self.debounce).map(|ms| ms.clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS));
-        config.watch = Some(WatchConfig {
-            debounce_ms,
-            max_items: read_number::<usize>(self.max_items),
-            excludes: Some(text_to_excludes(&read_edit(self.excludes))),
-        });
+        watch.max_items = read_number::<usize>(self.max_items);
+        watch.excludes = Some(text_to_excludes(&read_edit(self.excludes)));
+        config.watch = Some(watch);
     }
 
     fn reposition(&self, dpi: u32) {
@@ -295,6 +297,7 @@ fn read_edit(hwnd: HWND) -> String {
 mod tests {
     use super::*;
     use crate::application::watch_tuning::{DEFAULT_DEBOUNCE_MS, WatchTuning};
+    use crate::domain::config::WatchConfig;
     use std::time::Duration;
 
     /// 空欄は「既定のまま」。0 やその他の値を書き込むと、未設定の意味が失われる。

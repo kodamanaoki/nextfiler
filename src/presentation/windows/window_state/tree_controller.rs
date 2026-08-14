@@ -2986,6 +2986,59 @@ mod tests {
         );
     }
 
+    // ---- 自動更新のチューニング (#1375) ------------------------------------
+
+    /// 一時停止中と除外パターン該当時は、展開中でもツリーのノード監視を張らない (#1375)。
+    ///
+    /// ツリー側は一覧と**別の**判定関数（`desired_tree_watch_paths`）を通るので、一覧のテストが
+    /// 緑でもここだけ抜けうる。既定のモック FS は監視能力を持たず、張ろうとしても
+    /// `tree_watch.watchers` が空のままで「張らなかった」と見分けられないため、監視能力を
+    /// 持つモックへ差し替えてから観測する。
+    #[test]
+    fn tree_nodes_are_not_watched_while_paused_or_excluded() {
+        let expanded_parent_is_watched = |state: &mut WindowState| {
+            TreeController::reconcile_tree_watchers(state, HWND(std::ptr::null_mut()));
+            state
+                .ui
+                .tree_watch
+                .watchers
+                .contains_key(Path::new("C:\\p"))
+        };
+
+        let (mut state, _fs, _parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).watchable());
+        assert!(
+            expanded_parent_is_watched(&mut state),
+            "前提: 展開中の実ローカルディレクトリは監視対象"
+        );
+
+        state.ui.watch.toggle_paused();
+        assert!(
+            !expanded_parent_is_watched(&mut state),
+            "一時停止中は 1 ノードも監視しない"
+        );
+        state.ui.watch.toggle_paused();
+        assert!(
+            expanded_parent_is_watched(&mut state),
+            "再開すれば戻る（片道の判定になっていないこと）"
+        );
+
+        state
+            .ui
+            .watch
+            .apply_config(&crate::domain::config::AppConfig {
+                watch: Some(crate::domain::config::WatchConfig {
+                    excludes: Some(vec!["C:\\p".to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        assert!(
+            !expanded_parent_is_watched(&mut state),
+            "除外パターンに掛かるノードは監視しない"
+        );
+    }
+
     /// `dir` のツリーノードハンドル。
     fn parent_node(state: &WindowState, dir: &str) -> NodeHandle {
         TreeController::find_tree_item_by_virtual_path(state, &VirtualPath::from_string(dir))
