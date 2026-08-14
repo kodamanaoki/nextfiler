@@ -551,6 +551,37 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push("clear_all_selection_and_focus".to_string());
     }
+    /// 選択の要約（#680）。チェック済みの行をモデルから数え、ファイルぶんのサイズだけ足す
+    /// （本番 [`ItemListView::selection_summary`] と同じ規則）。
+    ///
+    /// **呼ばれたことを記録する。** ステータスバー Part 0 の合成は必ずここを通るため、実 Win32 の
+    /// ステータスバーを持てないテストからは、この記録が「Part 0 を組み立て直したか」の観測点に
+    /// なる（#1667 のロケール切替）。
+    ///
+    /// [`ItemListView::selection_summary`]:
+    ///     crate::presentation::itemviews::item_list_view::ItemListView::selection_summary
+    fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("selection_summary".to_string());
+        let items = self.model_items.lock().unwrap();
+        let mut summary = crate::presentation::utils::SelectionSummary::default();
+        for &index in self.checked_indices.lock().unwrap().iter() {
+            let Some(item) = usize::try_from(index).ok().and_then(|i| items.get(i)) else {
+                continue;
+            };
+            if item.file_type == crate::domain::file_system::FileType::ParentDir {
+                continue;
+            }
+            summary.count += 1;
+            if item.file_type != crate::domain::file_system::FileType::Directory {
+                summary.has_file = true;
+                summary.size += item.size;
+            }
+        }
+        summary
+    }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
     fn set_inactive_dim(&self, alpha: u8) {
         *self.inactive_dim.lock().unwrap() = alpha;

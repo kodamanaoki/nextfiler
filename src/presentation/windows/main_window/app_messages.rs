@@ -1217,30 +1217,10 @@ pub unsafe fn handle(
             if let Err(e) = crate::infrastructure::i18n::change_language(new_lang) {
                 log::error!("Failed to change language: {}", e);
             } else {
-                // メニューの再構築
-                unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::{
-                        DestroyMenu, DrawMenuBar, GetMenu,
-                    };
-                    let old_menu = GetMenu(hwnd);
-                    if let Err(e) = crate::presentation::components::menu::create_menu(hwnd) {
-                        log::error!("Failed to rebuild menu after language change: {}", e);
-                    } else {
-                        if !old_menu.0.is_null() {
-                            let _ = DestroyMenu(old_menu);
-                        }
-                        let _ = DrawMenuBar(hwnd);
-                    }
-                }
-
-                // ListView カラムヘッダーのテキストのみ更新（アイテムデータを破壊しない）
-                for pane in state.ui.pane_manager.panes.iter() {
-                    for tab in &pane.tabs {
-                        if let Some(lv) = &tab.list_view {
-                            lv.update_column_headers(&state.ui.theme_state.theme);
-                        }
-                    }
-                }
+                // 置いてある表示文字列を新しいロケールで作り直す。**何を作り直すかは
+                // `LocaleController::reapply` に集約してある**（#1667）——ここへ直接手続きを
+                // 足すと、次に `fl!` を常設表示へ足した人が同じ取り残しを作る。
+                crate::presentation::windows::window_state::LocaleController::reapply(state);
             }
         }
 
