@@ -100,8 +100,12 @@ fn run_worker(receiver: Receiver<Vec<JumpListCategory>>) {
 
 /// ジャンプリストを `categories` の内容で置き換える。
 fn commit(categories: Vec<JumpListCategory>) -> Result<(), AppError> {
-    let exe = std::env::current_exe()
-        .map_err(|e| AppError::InternalError(format!("実行ファイルのパスを取得できない: {e}")))?;
+    let exe = std::env::current_exe().map_err(|e| {
+        AppError::InternalError(crate::fl!(
+            "error-detail-exe-path-unavailable",
+            message = e.to_string()
+        ))
+    })?;
     // SAFETY: ワーカースレッドは `ComScope` で COM 初期化済み。生成した各インターフェイスは
     // このスコープ内でのみ使い、`windows` クレートの RAII で解放される。
     unsafe {
@@ -263,7 +267,10 @@ unsafe fn link_arguments(link: &IShellLinkW) -> Option<String> {
 }
 
 fn to_err(error: windows::core::Error) -> AppError {
-    AppError::InternalError(format!("ジャンプリストの更新に失敗: {error}"))
+    AppError::InternalError(crate::fl!(
+        "error-detail-jump-list-update-failed",
+        message = error.to_string()
+    ))
 }
 
 /// ツールチップを `INFOTIPSIZE` に収まる長さへ切り詰める。

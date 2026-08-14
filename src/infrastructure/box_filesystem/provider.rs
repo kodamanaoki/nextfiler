@@ -387,7 +387,7 @@ impl CloudProvider for BoxProvider {
     ) -> Result<PathBuf, AppError> {
         let dir_name = parent_path
             .file_name()
-            .ok_or_else(|| AppError::InvalidPath("フォルダー名がありません".to_string()))?
+            .ok_or_else(|| AppError::InvalidPath(crate::fl!("error-detail-no-folder-name")))?
             .to_string_lossy()
             .to_string();
         let parent_id = parent_path

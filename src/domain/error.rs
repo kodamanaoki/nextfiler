@@ -320,7 +320,7 @@ impl AppError {
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
-            AppError::Unauthorized => "error-authentication",
+            AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
             AppError::InvalidPath(_) => "error-invalid-path",
@@ -374,8 +374,10 @@ impl AppError {
             AppError::AuthenticationError(m) => vec![("message", m.clone())],
             AppError::AuthenticationCancelled => vec![],
             AppError::CredentialsNotConfigured(service) => vec![("service", service.clone())],
-            // 現行踏襲: Unauthorized は認証エラーキーに固定文言 "Unauthorized" を差し込む。
-            AppError::Unauthorized => vec![("message", "Unauthorized".to_string())],
+            // 専用キー `error-unauthorized` を持つので差し込む引数は無い（#1652）。以前は
+            // `error-authentication` に固定文言 "Unauthorized" を差し込んでおり、ja でも
+            // 「認証エラー: Unauthorized」と英語が漏れていた。
+            AppError::Unauthorized => vec![],
             AppError::FileSystemRetired(endpoint) => vec![("endpoint", endpoint.clone())],
             AppError::AuthorizationScopeInsufficient(service) => {
                 vec![("service", service.clone())]
@@ -475,8 +477,11 @@ mod tests {
         );
         assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
         // 列挙に対応しないシェル項目（#1572）。戻れば済むのでモーダルで止めない。
+        // 実測で該当したシェル項目（日本語環境の「コントロール パネル」等）は
+        // `ShellEnumUnsupported` の doc コメントに挙げてある。ここは表示名の中身に依らないので
+        // ASCII の値で足りる（`AppError::*` の引数に日本語リテラルを置かない、#1652）。
         assert_eq!(
-            AppError::ShellEnumUnsupported("コントロール パネル".into()).severity(),
+            AppError::ShellEnumUnsupported("Control Panel".into()).severity(),
             ErrorSeverity::Recoverable
         );
     }
@@ -536,8 +541,8 @@ mod tests {
         );
         // 列挙非対応のシェル項目は表示名を `name` へ差し込む（#1572）。
         assert_eq!(
-            AppError::ShellEnumUnsupported("コントロール パネル".into()).message_args(),
-            vec![("name", "コントロール パネル".to_string())]
+            AppError::ShellEnumUnsupported("Control Panel".into()).message_args(),
+            vec![("name", "Control Panel".to_string())]
         );
         // 復元できなかった件数は `count`（#1326）。文そのものを載せる型（`PathNotFound`）を
         // 流用していた頃は、英語ロケールでも日本語の文が「パス」として出ていた。
@@ -547,10 +552,9 @@ mod tests {
         );
         // 引数を取らないバリアントは空。
         assert!(AppError::OperationCancelled.message_args().is_empty());
-        // Unauthorized は認証キーへ固定文言を差し込む（現行踏襲）。
-        assert_eq!(
-            AppError::Unauthorized.message_args(),
-            vec![("message", "Unauthorized".to_string())]
-        );
+        // Unauthorized は専用キーを持つので引数を取らない（#1652）。`error-authentication` へ
+        // 固定文言 "Unauthorized" を差し込んでいた頃は ja でも英語が本文へ出ていた。
+        assert_eq!(AppError::Unauthorized.message_key(), "error-unauthorized");
+        assert!(AppError::Unauthorized.message_args().is_empty());
     }
 }

@@ -464,9 +464,9 @@ impl ArchiveSchemeProvider {
                 // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
                 // 一時ディレクトリ内へ書き出す。
                 let file_name = internal_path.file_name().ok_or_else(|| {
-                    AppError::ArchiveError(format!(
-                        "内側アーカイブ名を取得できません: {}",
-                        internal_path.display()
+                    AppError::ArchiveError(crate::fl!(
+                        "error-detail-nested-archive-name",
+                        path = internal_path.display().to_string()
                     ))
                 })?;
                 let (temp_dir, file_path, written) =
@@ -931,13 +931,25 @@ fn spill_to_temp(
     file_name: &std::ffi::OsStr,
     max_bytes: u64,
 ) -> Result<(tempfile::TempDir, PathBuf, u64), AppError> {
-    let dir = tempfile::tempdir()
-        .map_err(|e| AppError::ArchiveError(format!("一時ディレクトリの作成に失敗: {e}")))?;
+    let dir = tempfile::tempdir().map_err(|e| {
+        AppError::ArchiveError(crate::fl!(
+            "error-detail-temp-dir-create-failed",
+            message = e.to_string()
+        ))
+    })?;
     let file_path = dir.path().join(file_name);
-    let mut out = std::fs::File::create(&file_path)
-        .map_err(|e| AppError::ArchiveError(format!("一時ファイルの作成に失敗: {e}")))?;
-    let written = std::io::copy(&mut reader.take(max_bytes), &mut out)
-        .map_err(|e| AppError::ArchiveError(format!("内側アーカイブの展開に失敗: {e}")))?;
+    let mut out = std::fs::File::create(&file_path).map_err(|e| {
+        AppError::ArchiveError(crate::fl!(
+            "error-detail-temp-file-create-failed",
+            message = e.to_string()
+        ))
+    })?;
+    let written = std::io::copy(&mut reader.take(max_bytes), &mut out).map_err(|e| {
+        AppError::ArchiveError(crate::fl!(
+            "error-detail-nested-archive-extract-failed",
+            message = e.to_string()
+        ))
+    })?;
     Ok((dir, file_path, written))
 }
 

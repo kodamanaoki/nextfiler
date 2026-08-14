@@ -43,8 +43,12 @@ fn wide(s: &OsStr) -> Vec<u16> {
 pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
     let target_w = wide(target.as_os_str());
     let lnk_w = wide(lnk_path.as_os_str());
-    let to_err =
-        |e: windows::core::Error| AppError::InternalError(format!("ショートカット作成失敗: {e}"));
+    let to_err = |e: windows::core::Error| {
+        AppError::InternalError(crate::fl!(
+            "error-detail-shortcut-create-failed",
+            message = e.to_string()
+        ))
+    };
     unsafe {
         let link: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(to_err)?;

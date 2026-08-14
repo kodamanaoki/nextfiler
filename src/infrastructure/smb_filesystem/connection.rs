@@ -154,22 +154,22 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
     match error.0 {
         // ERROR_ACCESS_DENIED
         5 => AppError::SmbConnectionError {
-            message: format!("アクセス権がありません: {}", context),
+            message: crate::fl!("error-detail-smb-access-denied", path = context),
             win32_code: Some(5),
         },
         // ERROR_BAD_NETPATH
         53 => AppError::SmbConnectionError {
-            message: format!("サーバーに接続できません: {}", context),
+            message: crate::fl!("error-detail-smb-server-unreachable", path = context),
             win32_code: Some(53),
         },
         // ERROR_NETNAME_DELETED
         64 => AppError::SmbConnectionError {
-            message: format!("セッションが切断されました: {}", context),
+            message: crate::fl!("error-detail-smb-session-disconnected", path = context),
             win32_code: Some(64),
         },
         // ERROR_BAD_NET_NAME
         67 => AppError::SmbConnectionError {
-            message: format!("共有名が見つかりません: {}", context),
+            message: crate::fl!("error-detail-smb-share-not-found", path = context),
             win32_code: Some(67),
         },
         // ERROR_SEM_TIMEOUT
@@ -182,11 +182,11 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
         },
         // ERROR_NETWORK_UNREACHABLE
         1231 => AppError::SmbConnectionError {
-            message: format!("ネットワークに到達できません: {}", context),
+            message: crate::fl!("error-detail-smb-network-unreachable", path = context),
             win32_code: Some(1231),
         },
         code => AppError::SmbConnectionError {
-            message: format!("SMBエラー (Win32={}) : {}", code, context),
+            message: crate::fl!("error-detail-smb-other", code = code, path = context),
             win32_code: Some(code),
         },
     }

@@ -521,6 +521,9 @@ error-unsupported-url = この URL は開けません: {$url}
 error-operation-cancelled = 操作がキャンセルされました。
 error-authentication = 認証エラー: {$message}
 error-authentication-cancelled = 認証がキャンセルされました
+# トークンが無効・期限切れ（#1652）。以前は error-authentication に "Unauthorized" という
+# 英語リテラルを差し込んでおり、ja でも「認証エラー: Unauthorized」と出ていた。
+error-unauthorized = 認証の期限が切れました。もう一度ログインしてください。
 error-scope-insufficient = {$service} の権限（スコープ）が不足しています。一度ログアウトしてから再度ログインし、すべての権限を許可してください。
 error-filesystem-retired = {$endpoint} は切断または削除されました。操作を続けるには接続し直してください。
 error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。
@@ -587,6 +590,35 @@ error-smb-auth = 認証に失敗しました: {$server}
 error-smb-auth-title = SMB認証エラー
 error-smb-timeout = 接続がタイムアウトしました: {$server}
 error-smb-timeout-title = SMBタイムアウト
+
+# AppError の payload（`{$message}` など）へ差し込む詳細文（#1652）。
+#
+# payload は本文へ**素のまま**差し込まれる（`error-authentication = 認証エラー: {$message}`、
+# `error-search-unsupported = {$message}` に至っては本文まるごと）ので、開発者が書く文言を
+# 直書きすると en ロケールでも日本語が出る。ここを通せば payload に残るのは OS／外部由来の
+# 翻訳できない文字列（`e.to_string()`、API のエラー JSON）だけになる。
+# 縛りは `tests/error_message_i18n_test.rs`。
+error-detail-not-signed-in = 未認証です
+error-detail-token-refresh-failed = トークンのリフレッシュに失敗しました。再ログインしてください。
+error-detail-no-refresh-token = リフレッシュトークンがありません
+error-detail-background-refresh-failed = バックグラウンドリフレッシュ失敗: {$message}
+error-detail-browser-launch-failed = ブラウザーの起動に失敗しました
+error-detail-auth-timeout = タイムアウト
+error-detail-nested-archive-name = 内側アーカイブ名を取得できません: {$path}
+error-detail-temp-dir-create-failed = 一時ディレクトリの作成に失敗: {$message}
+error-detail-temp-file-create-failed = 一時ファイルの作成に失敗: {$message}
+error-detail-nested-archive-extract-failed = 内側アーカイブの展開に失敗: {$message}
+error-detail-no-folder-name = フォルダー名がありません
+error-detail-exe-path-unavailable = 実行ファイルのパスを取得できない: {$message}
+error-detail-jump-list-update-failed = ジャンプリストの更新に失敗: {$message}
+error-detail-git-status-failed = git status を実行できない
+error-detail-shortcut-create-failed = ショートカット作成失敗: {$message}
+error-detail-smb-access-denied = アクセス権がありません: {$path}
+error-detail-smb-server-unreachable = サーバーに接続できません: {$path}
+error-detail-smb-session-disconnected = セッションが切断されました: {$path}
+error-detail-smb-share-not-found = 共有名が見つかりません: {$path}
+error-detail-smb-network-unreachable = ネットワークに到達できません: {$path}
+error-detail-smb-other = SMBエラー (Win32={$code}): {$path}
 
 # Dialogs
 confirmation-title = 確認

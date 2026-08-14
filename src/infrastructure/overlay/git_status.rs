@@ -73,7 +73,9 @@ impl OverlayProvider for GitStatusProvider {
             return Ok(None);
         };
         let Some(output) = run_git(path, &["status", "--porcelain=v1", "-z", "--", "."]) else {
-            return Err(AppError::Unknown("git status を実行できない".to_string()));
+            return Err(AppError::Unknown(crate::fl!(
+                "error-detail-git-status-failed"
+            )));
         };
         let states = fold_to_directory(&parse_porcelain_z(&output), &root, path);
         Ok(Some(Box::new(GitStatusSession { states })))

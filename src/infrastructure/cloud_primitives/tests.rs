@@ -135,7 +135,9 @@ async fn check_rest_response_returns_success_response_unconsumed() {
 
     let ok = check_rest_response(response, |_r, _status| async move {
         flag.store(true, Ordering::SeqCst);
-        AppError::InternalError("on_error は呼ばれないはず".to_string())
+        // `AppError::*` の引数に日本語リテラルを置かない（#1652）。呼ばれないことは
+        // `called` フラグで確かめるので、この文言は画面にも assert にも出ない。
+        AppError::InternalError("on_error must not be called".to_string())
     })
     .await
     .expect("2xx は Ok で返るはず");
@@ -156,7 +158,7 @@ async fn check_rest_response_passes_through_all_2xx() {
         let (_server, _mock, response) = respond_with(status as usize, "").await;
 
         let ok = check_rest_response(response, |_r, s| async move {
-            AppError::InternalError(format!("on_error は呼ばれないはず: {}", s))
+            AppError::InternalError(format!("on_error must not be called: {}", s))
         })
         .await
         .unwrap_or_else(|e| panic!("HTTP {} は Ok で返るはず: {:?}", status, e));
@@ -175,7 +177,9 @@ async fn check_rest_response_maps_401_to_unauthorized() {
 
     let err = check_rest_response(response, |_r, _status| async move {
         flag.store(true, Ordering::SeqCst);
-        AppError::InternalError("on_error は呼ばれないはず".to_string())
+        // `AppError::*` の引数に日本語リテラルを置かない（#1652）。呼ばれないことは
+        // `called` フラグで確かめるので、この文言は画面にも assert にも出ない。
+        AppError::InternalError("on_error must not be called".to_string())
     })
     .await
     .expect_err("401 は Err で返るはず");

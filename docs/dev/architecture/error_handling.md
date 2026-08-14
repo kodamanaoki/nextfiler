@@ -30,7 +30,7 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `AuthenticationError(String)` | エラーメッセージ | OAuth フロー失敗・トークン取得失敗 |
 | `AuthenticationCancelled` | — | ユーザーが認証ダイアログをキャンセル |
 | `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
-| `Unauthorized` | — | トークン無効・期限切れ（要再認証） |
+| `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
 | `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
 | `InvalidPath(String)` | パス情報 | パース不能・形式不正なパス |
 | `InvalidFileName(String)` | ファイル名 | OS が受け付けないファイル名 |
@@ -58,6 +58,43 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 - `message_key()` — Fluent i18n キーへの写像
 - `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$service}` / `{$server}` / `{$scheme}`）
 - `severity()` — 深刻度（`Notice` / `Recoverable` / `Blocking`）。通知経路（トースト / ダイアログ）の選択基準
+
+---
+
+## payload に文言を書かない（#1652）
+
+**バリアントが運ぶ payload は、カタログの `{$message}` などへ素のまま差し込まれてそのまま
+画面に出る。** `error-search-unsupported = {$message}` に至っては本文まるごとが payload。
+したがって payload に日本語（や英語）の文言を直書きすると、**どのロケールでもその言語のまま
+出る**——`AppError::AuthenticationError("ブラウザーの起動に失敗しました")` は en ロケールで
+`Authentication error: ブラウザーの起動に失敗しました` になる。
+
+開発者が書く文言は必ずカタログを通す。詳細文は `error-detail-*` キーへ置き、`crate::fl!` の
+戻り値を payload に渡す。
+
+```rust
+// 固定の文言
+Err(AppError::AuthenticationError(crate::fl!(
+    "error-detail-browser-launch-failed"
+)))
+
+// OS／外部由来のメッセージを添える場合。可変部は引数として渡す
+Err(AppError::ArchiveError(crate::fl!(
+    "error-detail-temp-dir-create-failed",
+    message = e.to_string()
+)))
+```
+
+`fl!` はキーをコンパイル時にフォールバック言語（`en`）のカタログと照合するので、綴り間違いは
+ビルドで落ちる。payload に残ってよいのは **OS／外部由来の翻訳できない文字列**（`e.to_string()`、
+API のエラー JSON）だけ。
+
+縛りは [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs)。
+`AppError::<バリアント>` に続く括弧の中身を切り出し、その中の文字列リテラルに日本語が
+含まれないことを検証する。バリアントでは区別しない（一律）。`{$name}` / `{$path}` 系の
+payload はデータなので本来は日本語でもよいが、その区別を機械で持つと表が drift したときに
+黙って通る側へ倒れるため、うるさく落ちる側を選んでいる。テストに日本語のデータを置きたい
+ときは変数へ束縛して渡す。
 
 ---
 
@@ -206,4 +243,6 @@ ErrorPresenter::notify(
 3. `message_args()` にメッセージへ差し込む名前付き引数を追加する（引数が無ければ空 `Vec`）
 4. `severity()` の分類を確認する（`Notice` / `Recoverable` / `Blocking`。既定は `Blocking`）
 5. `assets/i18n/en/nextfiler.ftl` と `ja/nextfiler.ftl` にメッセージを追加する
-6. `Unknown` や `InternalError` へのフォールバックで済む場合は新バリアント追加不要
+6. payload へ文言を入れるなら、そのぶんも `error-detail-*` キーとして両カタログへ足し、
+   `crate::fl!` の戻り値を渡す（[payload に文言を書かない](#payload-に文言を書かない1652)）
+7. `Unknown` や `InternalError` へのフォールバックで済む場合は新バリアント追加不要

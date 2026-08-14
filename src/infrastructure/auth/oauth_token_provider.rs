@@ -334,9 +334,9 @@ impl OAuthTokenProvider {
         };
 
         if result.0 as usize <= 32 {
-            Err(AppError::AuthenticationError(
-                "ブラウザーの起動に失敗しました".to_string(),
-            ))
+            Err(AppError::AuthenticationError(crate::fl!(
+                "error-detail-browser-launch-failed"
+            )))
         } else {
             Ok(())
         }
@@ -543,7 +543,9 @@ impl AuthTokenProvider for OAuthTokenProvider {
 
             let code = tokio::time::timeout(std::time::Duration::from_secs(120), accept)
                 .await
-                .map_err(|_| AppError::AuthenticationError("タイムアウト".to_string()))??;
+                .map_err(|_| {
+                    AppError::AuthenticationError(crate::fl!("error-detail-auth-timeout"))
+                })??;
 
             // 4. トークン交換
             Self::exchange_code_for_token(config, &code, &verifier, &redirect_uri).await

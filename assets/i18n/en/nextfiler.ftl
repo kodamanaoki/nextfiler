@@ -523,6 +523,9 @@ error-unsupported-url = This URL cannot be opened: {$url}
 error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}
 error-authentication-cancelled = Authentication cancelled.
+# The token is invalid or expired (#1652). This used to reuse error-authentication with the
+# literal "Unauthorized" substituted in, which leaked English into the Japanese catalogue.
+error-unauthorized = Your sign-in is no longer valid. Please sign in again.
 error-scope-insufficient = Insufficient permissions (scopes) for {$service}. Please log out and log in again, granting all requested permissions.
 error-filesystem-retired = {$endpoint} has been disconnected or removed. Reconnect to continue.
 error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "{$service}" in the Settings dialog.
@@ -589,6 +592,35 @@ error-smb-auth = Authentication failed: {$server}
 error-smb-auth-title = SMB Authentication Error
 error-smb-timeout = Connection timed out: {$server}
 error-smb-timeout-title = SMB Timeout
+
+# Detail sentences substituted into an AppError payload such as `{$message}` (#1652).
+#
+# A payload is inserted verbatim (`error-authentication = Authentication error: {$message}`, and
+# `error-search-unsupported = {$message}` is nothing but the payload), so a developer-authored
+# sentence written straight into the code shows up in every locale. Going through these keys
+# leaves only untranslatable text from the OS or a remote API in the payload.
+# Enforced by `tests/error_message_i18n_test.rs`.
+error-detail-not-signed-in = Not signed in
+error-detail-token-refresh-failed = Failed to refresh the token. Please sign in again.
+error-detail-no-refresh-token = No refresh token is available
+error-detail-background-refresh-failed = Background token refresh failed: {$message}
+error-detail-browser-launch-failed = Failed to launch the browser
+error-detail-auth-timeout = Timed out
+error-detail-nested-archive-name = Cannot determine the nested archive name: {$path}
+error-detail-temp-dir-create-failed = Failed to create a temporary directory: {$message}
+error-detail-temp-file-create-failed = Failed to create a temporary file: {$message}
+error-detail-nested-archive-extract-failed = Failed to extract the nested archive: {$message}
+error-detail-no-folder-name = The folder name is missing
+error-detail-exe-path-unavailable = Cannot determine the executable path: {$message}
+error-detail-jump-list-update-failed = Failed to update the jump list: {$message}
+error-detail-git-status-failed = Cannot run git status
+error-detail-shortcut-create-failed = Failed to create the shortcut: {$message}
+error-detail-smb-access-denied = Access denied: {$path}
+error-detail-smb-server-unreachable = Cannot connect to the server: {$path}
+error-detail-smb-session-disconnected = The session was disconnected: {$path}
+error-detail-smb-share-not-found = The share name was not found: {$path}
+error-detail-smb-network-unreachable = The network is unreachable: {$path}
+error-detail-smb-other = SMB error (Win32={$code}): {$path}
 
 # Dialogs
 confirmation-title = Confirmation
