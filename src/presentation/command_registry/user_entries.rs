@@ -253,7 +253,9 @@ pub fn find_by_alias(config: &AppConfig, alias: &str) -> Option<UserEntry> {
 /// 1. **語形が規約（[`is_well_formed_word`]）に一致すること。** `\` `/` `:` `.` `%` `~`・空白・
 ///    大文字を含む入力は構造的に対象外になる。「パスとして解決できなかったから起動する」
 ///    のではなく「**パスの形をしていないから起動する**」——解決の失敗を材料にすると、打ち
-///    間違えたパスがそのまま外部プロセス起動へ落ちる
+///    間違えたパスがそのまま外部プロセス起動へ落ちる。**渡された文字列をここで整えない**
+///    （前後の空白すら落とさない）のもこの条件の一部で、門の手前で入力を作り変えると
+///    「対象外」の集合が呼び出し側の正規化と食い違う（PR #1647 レビュー P2）
 /// 2. **完全一致だけ。** 引き当ては [`find_by_alias`]＝パレット・`[keybindings]` と同じ規則で、
 ///    パレットの前方一致・部分一致スコアリング（[`best_score`]）は通さない
 /// 3. **登録されているエイリアスだけ。** エイリアスを書くこと自体がこの機能への同意になる
@@ -277,11 +279,10 @@ pub fn address_input_command(
     input: &str,
     load_config: impl FnOnce() -> AppConfig,
 ) -> Option<UserEntry> {
-    let word = input.trim();
-    if !is_well_formed_word(word) {
+    if !is_well_formed_word(input) {
         return None;
     }
-    find_by_alias(&load_config(), word)
+    find_by_alias(&load_config(), input)
 }
 
 #[cfg(test)]
@@ -339,11 +340,10 @@ mod tests {
             address_input_command("np", config).map(|e| e.alias),
             Some("np".to_string())
         );
-        // 前後の空白は打鍵の揺れなので落とす（`normalize_address_input` は末尾しか整えない）。
-        assert_eq!(
-            address_input_command("  np  ", config).map(|e| e.alias),
-            Some("np".to_string())
-        );
+        // 前後の空白は落とさない。ここで整えると、呼び出し側の正規化が「パスの形」と見た
+        // 入力を後から語へ戻すことになる（PR #1647 レビュー P2）。
+        assert!(address_input_command("  np  ", config).is_none());
+        assert!(address_input_command("np ", config).is_none());
         // 区切りの詰め方は `find_by_alias` と同じ（パレット・キー割当と同じ語空間）。
         let hyphened = || config_with(vec![entry("差分", Some("win-merge"))]);
         assert!(address_input_command("winmerge", hyphened).is_some());
@@ -376,6 +376,8 @@ mod tests {
             "%TEMP%",
             "~np",
             "np term",
+            " np ",
+            " np",
             "NP",
             "np_",
             "",

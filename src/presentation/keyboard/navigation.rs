@@ -1702,6 +1702,11 @@ mod tests {
 
         assert_eq!(typed("n"), None, "`n` がドライブレターより先に食われている");
         assert_eq!(typed("N"), None);
+        // 前後に空白があってもドライブレター補完が先に効く（`normalize_drive_letter_input` は
+        // 長さを測る前に `trim` する）。判定側が空白を落とすかどうかに関わらず成り立つ。
+        assert_eq!(KeyboardHandler::normalize_address_input("n "), "N:\\");
+        assert_eq!(typed("n "), None);
+        assert_eq!(typed(" n"), None);
         // 2 文字以上は補完の対象外なのでエイリアスとして通る。
         assert_eq!(typed("np"), Some("np".to_string()));
     }
