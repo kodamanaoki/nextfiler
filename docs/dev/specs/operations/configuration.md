@@ -49,6 +49,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
+| `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
 
 > `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
 > `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
@@ -611,6 +612,52 @@ clear_on_go_up = true
 ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・
 `src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）。
 
+### 1.14 自動更新（watch）
+
+[ディレクトリ監視](../../architecture/directory_watcher.md)の効き方（#1375）。セクションごと
+無い設定ファイルは既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として
+扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `debounce_ms` | `Option<u32>` | 変更検知後に追加の変更をまとめる窓（ミリ秒）。未設定は 150。読み出し時に 10〜10000 へクランプ |
+| `max_items` | `Option<usize>` | 表示中フォルダーの項目数がこの数**以上**なら自動更新しない。未設定と `0` は無制限 |
+| `excludes` | `Option<Vec<String>>` | 監視しないパスのワイルドカードパターン。未設定は空 |
+
+```toml
+[watch]
+debounce_ms = 300
+max_items = 200000
+excludes = ['\\unstable-server\share', 'Z:\*']
+```
+
+- **一時停止はここにありません。** セッション限りの状態として持ち、保存しません（表示メニューの
+  「自動更新を一時停止」で切り替えます）。保存すると、止めたまま再起動した利用者に一覧が黙って
+  古いまま出続けます。停止中はステータスバーに「自動更新 停止中」が出ます。
+- **`debounce_ms` は上下にクランプします。** `0` を素通しすると変更 1 件ごとに通知が飛び、一括
+  コピー中に per-item stat と差分適用がイベントの数だけ走ります——デバウンスを設定できるように
+  したことで、まさに避けたかったイベント嵐を設定から作れてしまいます。上限で止めるのは、
+  長すぎる窓が「自動更新が壊れている」と区別できないためです。設定ダイアログで入力した値も
+  **同じ定数でクランプしてから保存**するので、保存値と実際に効く値は一致します。
+- **`max_items` が効くのは一覧だけです。** ツリーのノード監視は対象外——ノードはそのフォルダーの
+  項目数を知らず（子として読んだサブフォルダーの数は別物）、数え直すには閾値が避けようとしている
+  ディレクトリ走査が要るためです。判定は列挙が確定した件数で行い、ストリーミング中は
+  「分からない」として監視を張ります（途中までの件数で判定すると、大きいフォルダーほど
+  「まだ少ない」と見えて閾値を素通りします）。
+- **`excludes` のパターンはフォルダーを指し、そのフォルダー自身と配下すべてを外します。**
+  `*` / `?` / `[...]` が使え、読み方は[一括リネーム](commands.md#一括リネーム)や即時フィルタの
+  マスクと共通です。大文字小文字は区別せず、末尾の `\` の有無も問いません。UNC はサーバー名だけ
+  では祖先を遡り切れない（`\\server\share` が根）ため、サーバー単位で外すときは `\\server\*` と
+  書きます。
+- 設定を変えると**監視を張り直します**（`on_settings_changed`）。デバウンス窓は監視スレッドの
+  生成時に渡し切りで、除外・閾値も装着時にしか見ないため、張り直さないと次のナビゲーションまで
+  古い方針のまま効き続けます。
+
+実装: `src/application/watch_tuning.rs`（設定の解決）・
+`src/presentation/windows/window_state/watch_state.rs`（一時停止と解決済みチューニングの保持）・
+`src/presentation/windows/window_state/dir_watcher_controller.rs`（一覧側の装着判定）・
+`src/presentation/windows/window_state/tree_controller.rs`（ツリー側の装着判定）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -829,7 +876,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 15 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 16 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -839,16 +886,17 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── 表示 (idx=2)
   ├── ビューア (idx=3)
   ├── ユーザーコマンド (idx=4)
-  └── migemo (idx=5)
-外観 (idx=6)
-  ├── テーマ (idx=7)
-  └── フォント (idx=8)
-登録フォルダー (idx=9)
-クラウド (idx=10)
-  ├── 全般 (idx=11)
-  ├── Google Drive (idx=12)
-  └── Box (idx=13)
-書き出しと読み込み (idx=14)
+  ├── 自動更新 (idx=5)
+  └── migemo (idx=6)
+外観 (idx=7)
+  ├── テーマ (idx=8)
+  └── フォント (idx=9)
+登録フォルダー (idx=10)
+クラウド (idx=11)
+  ├── 全般 (idx=12)
+  ├── Google Drive (idx=13)
+  └── Box (idx=14)
+書き出しと読み込み (idx=15)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -904,16 +952,17 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 2 種（連番を数値として比較 / 即時フィルター中の「上へ」でまず解除） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` / `filter.clear_on_go_up` |
 | ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| migemo (5) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (6) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (7) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
-| フォント (8) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (9) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (10) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (11) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (12) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
-| Box (13) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (14) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| migemo (6) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (8) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark） | `theme.mode` |
+| フォント (9) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (10) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (11) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (12) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (13) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (14) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (15) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

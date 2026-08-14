@@ -69,6 +69,13 @@ dispatch_commands! {
         let _ = NavigationController::refresh_active_pane(state, None);
     }
 
+    menu::IDM_VIEW_AUTO_UPDATE => {
+        // 自動更新（ディレクトリ監視）の一時停止をトグルする（#1375）。停止/再開に伴う
+        // 監視の張り直しと、再開時の取り込み直しはコントローラー側が担う。
+        use crate::presentation::windows::window_state::DirWatcherController;
+        DirWatcherController::toggle_auto_update(state, window);
+    }
+
     menu::IDM_WINDOW_CENTER => {
         // ウィンドウを主モニターの作業領域中央へ（#1419）。起動時の自動復帰と同じ引き戻し先で、
         // 「見失ったウィンドウをいつもの場所へ戻す」動作を手で呼べるようにする。

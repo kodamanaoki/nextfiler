@@ -54,10 +54,16 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-/// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
-/// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
-/// フル再列挙に収束させる。デバウンスはこのワーカースレッド側のみに集約する。
-const DEBOUNCE_MS: u32 = 150;
+/// 変更検知後、追加の変更をまとめるデバウンス窓。窓内に変更が続けば延長し、落ち着いてから
+/// 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回のフル再列挙に収束させる。
+/// デバウンスはこのワーカースレッド側のみに集約する。
+///
+/// 窓の長さは呼び出し側が [`DirectoryWatcher::new`] へ渡す（#1375。既定とクランプは
+/// application 層の `WatchTuning` が持つ）。ワーカーは受け取った値をそのまま使い、設定を知らない。
+/// `WaitForMultipleObjects` のタイムアウトはミリ秒なので、飽和変換で `u32` へ落とす。
+fn debounce_timeout_ms(debounce: Duration) -> u32 {
+    debounce.as_millis().min(u128::from(u32::MAX - 1)) as u32
+}
 
 /// 監視ハンドルのオープンに失敗したときのリトライ間隔（ミリ秒, #1214）。
 ///
@@ -163,6 +169,7 @@ impl DirectoryWatcher {
         path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: Duration,
     ) -> windows::core::Result<Self> {
         let wide: Vec<u16> = path
             .as_os_str()
@@ -187,6 +194,7 @@ impl DirectoryWatcher {
                     on_change,
                     events,
                     armed_worker,
+                    debounce_timeout_ms(debounce),
                 );
             });
         let thread = match thread {
@@ -254,6 +262,7 @@ fn watch_loop(
     on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     armed: ArmState,
+    debounce_ms: u32,
 ) {
     let stop_event = HANDLE(stop_raw as *mut _);
 
@@ -369,7 +378,7 @@ fn watch_loop(
         // 変更保留中はデバウンス窓で待ち、追加変更が来なければ TIMEOUT で確定通知する。
         // 保留が無ければ次の変更まで無限待機する。
         let timeout = if pending_change {
-            DEBOUNCE_MS
+            debounce_ms
         } else {
             windows::Win32::System::Threading::INFINITE
         };
@@ -523,8 +532,33 @@ fn pair_events(
 mod tests {
     use super::*;
 
+    /// 実監視を張るテストが使うデバウンス窓。値そのものは検証対象ではないので、既定と同じ
+    /// 150ms を置いて #1375 以前と同じ条件で回す。
+    const TEST_DEBOUNCE: Duration = Duration::from_millis(150);
+
     fn raw(action: FILE_ACTION, name: &str) -> (FILE_ACTION, String) {
         (action, name.to_string())
+    }
+
+    /// デバウンス窓のミリ秒変換は `INFINITE` へ化けない（#1375）。
+    ///
+    /// `WaitForMultipleObjects` のタイムアウトは `u32::MAX` が `INFINITE` そのもので、
+    /// 大きすぎる窓が飽和してこの値になると**保留中の変更が永久に通知されない**
+    /// （次の変更が来るまで待ち続ける）。設定側は 10 秒でクランプしているが、変換の側でも
+    /// 上限の手前で止まることを固定する。
+    #[test]
+    fn debounce_timeout_never_becomes_infinite() {
+        assert_eq!(debounce_timeout_ms(Duration::from_millis(150)), 150);
+        assert_eq!(debounce_timeout_ms(Duration::ZERO), 0);
+        assert_eq!(
+            debounce_timeout_ms(Duration::MAX),
+            u32::MAX - 1,
+            "飽和先が INFINITE（u32::MAX）だと保留中の変更が通知されなくなる"
+        );
+        assert_ne!(
+            debounce_timeout_ms(Duration::MAX),
+            windows::Win32::System::Threading::INFINITE
+        );
     }
 
     #[test]
@@ -646,8 +680,13 @@ mod tests {
         std::fs::write(watched.join("a.txt"), b"x").unwrap();
 
         let events = Arc::new(Mutex::new(Vec::new()));
-        let watcher = DirectoryWatcher::new(&watched, Box::new(|| {}), Some(events.clone()))
-            .expect("watcher creation");
+        let watcher = DirectoryWatcher::new(
+            &watched,
+            Box::new(|| {}),
+            Some(events.clone()),
+            TEST_DEBOUNCE,
+        )
+        .expect("watcher creation");
 
         // ワーカーが ReadDirectoryChangesW を発行し終える（arming 完了）まで待つ。固定 sleep だと
         // 高負荷で発行前に削除してしまい、「保留中の I/O がエラー完了する」という検証条件が成立
@@ -694,7 +733,7 @@ mod tests {
         let missing = dir.path().join("missing");
         drop(dir);
 
-        let watcher = DirectoryWatcher::new(&missing, Box::new(|| {}), None)
+        let watcher = DirectoryWatcher::new(&missing, Box::new(|| {}), None, TEST_DEBOUNCE)
             .expect("new() must not touch the filesystem on the caller thread");
         assert!(
             !watcher.wait_until_armed(Duration::from_secs(10)),
@@ -722,6 +761,7 @@ mod tests {
             &watched,
             Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
             None,
+            TEST_DEBOUNCE,
         )
         .expect("watcher creation");
         // 初回試行の失敗は arming 失敗として確定する（回復してもこの観測点は覆さない）。

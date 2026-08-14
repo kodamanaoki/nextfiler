@@ -1220,6 +1220,7 @@ fn as_watchable_watch_detects_real_file_creation() {
             &watched,
             Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
             Some(events.clone()),
+            Duration::from_millis(150),
         )
         .expect("watch() should start on a real directory");
 

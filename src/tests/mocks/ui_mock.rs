@@ -214,6 +214,19 @@ impl ListViewOperation for MockListView {
         }
         *self.item_count.lock().unwrap() = model_items.len() as i32;
     }
+    fn total_item_count(&self) -> usize {
+        // 実ビュー（`ItemListView::total_item_count` → `ItemModel::total_count`）と同じく、
+        // **フィルタを無視した `..` 以外の全件数**。トレイトの既定（常に 0）のままにすると、
+        // 件数を材料にする経路——自動更新の項目数閾値（#1375）やステータスバーの「N / M」——が
+        // モック越しでは常に 0 件のフォルダーを見ることになり、実装を壊しても緑のまま通る
+        // （#1104 の「モックが実ビューより優しい」型）。
+        self.unfiltered_items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| item.file_type != crate::domain::file_system::FileType::ParentDir)
+            .count()
+    }
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.model_items.lock().unwrap().get(index).cloned()
     }

@@ -1,5 +1,5 @@
 use super::WindowState;
-use super::{NavigationController, RolesController, StatusUiController};
+use super::{NavigationController, RolesController, StatusUiController, TreeController};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListDiff;
 use windows::Win32::Foundation::HWND;
@@ -17,6 +17,12 @@ impl DirWatcherController {
     /// 旧監視の `Drop` もブロックしない (#1214)。ハンドルのオープン/クローズはワーカー側で行われ、
     /// オープン失敗（実体のないパス・一時的なネットワーク断等）はワーカー自身がリトライで回復する
     /// （ここからは観測できず、同一パスガードで再装着もされないため）。
+    ///
+    /// **自動更新のチューニング (#1375) は「監視したいパス」を潰す形で効かせる。** 一時停止中・
+    /// 除外パターン該当・項目数が閾値以上のときは `None` に倒れ、非ローカル表示と同じ経路で
+    /// 監視が外れる。同一パスガードの**手前**で潰れるので、既に張ってある監視も方針が変わった
+    /// 時点で落ちる（閾値を超えるまで増えたフォルダーがそのまま監視され続ける、という穴が
+    /// 構造的に生じない）。
     pub fn reattach_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
         // 監視は FileSystem のケイパビリティ経由で張る (#693)。Win32 watcher へ直接依存せず、
         // `as_watchable()` が返す実装（ローカルは ReadDirectoryChangesW ラッパー）に委ねる。
@@ -37,6 +43,14 @@ impl DirWatcherController {
                     .filter(|p| p.is_absolute())
             })
             .cloned();
+        // 自動更新のチューニング (#1375)。項目数は**このペインが今そのフォルダーを表示している
+        // ときだけ**分かるので、判定材料も同じ組から取る。
+        let new_path = new_path.filter(|path| {
+            state
+                .ui
+                .watch
+                .allows(path, Self::watched_item_count(state, pane_index))
+        });
 
         // `dir_watchers` をペイン数に追従させる（縮小時に消えた要素は Drop で停止）。
         let pane_count = state.ui.pane_manager.panes.len();
@@ -70,9 +84,17 @@ impl DirWatcherController {
                 let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 // 監視非対応 FS（`as_watchable()==None`）はここに到達しない（表示は常にローカル
                 // Physical）。到達しても監視なしへフォールバックする。
-                let watch_result = fs
-                    .as_watchable()
-                    .map(|w| w.watch(&path, Box::new(on_fs_changed), Some(events.clone())));
+                // デバウンス窓は監視ごとに渡し切り (#1375)。設定変更で変わったときは
+                // `on_settings_changed` が全監視を張り直す。
+                let debounce = state.ui.watch.debounce();
+                let watch_result = fs.as_watchable().map(|w| {
+                    w.watch(
+                        &path,
+                        Box::new(on_fs_changed),
+                        Some(events.clone()),
+                        debounce,
+                    )
+                });
                 match watch_result {
                     Some(Ok(watcher)) => {
                         // 親ディレクトリにも監視を張り、表示フォルダー自身の削除/リネームでも通知が
@@ -91,6 +113,7 @@ impl DirWatcherController {
                                         );
                                     }),
                                     None,
+                                    debounce,
                                 )
                                 .ok()
                             })
@@ -117,6 +140,48 @@ impl DirWatcherController {
                 *slot = None;
             }
         }
+    }
+
+    /// 自動更新（ディレクトリ監視）の一時停止をトグルする (#1375)。切り替え**後**に停止中なら
+    /// `true` を返す。
+    ///
+    /// 停止では一覧・親・ツリーの監視をすべて落とし、存在確認タイマーも空回りさせる
+    /// （[`Self::check_panes_self_deletion`]）。再開では監視を張り直したうえで、
+    /// **止めていた間に起きた変更を取り込み直す**——張り直すだけでは、停止中の作成/削除は
+    /// イベントが二度と来ないため一覧もツリーも古いまま残る。
+    pub fn toggle_auto_update(state: &mut WindowState, window: HWND) -> bool {
+        let paused = state.ui.watch.toggle_paused();
+        Self::reapply_watch_policy(state, window);
+        if !paused {
+            Self::resync_after_resume(state, window);
+        }
+        StatusUiController::update_status_info(state);
+        paused
+    }
+
+    /// 今の方針（一時停止・除外・閾値・デバウンス窓）へ全監視を合わせ直す (#1375)。
+    ///
+    /// **いったん全部落としてから張り直す。** 張り替えは「同一パスなら何もしない」ガードを
+    /// 持つため、パスが変わらない変更（デバウンス窓・除外の追加・閾値の変更）は落とさないと
+    /// 反映されない。ここを通るのは一時停止のトグルと設定変更の 2 経路だけで、どちらも
+    /// 利用者の明示的な操作なので、張り直しのコストは問題にならない。
+    pub fn reapply_watch_policy(state: &mut WindowState, window: HWND) {
+        state.ui.dir_watchers.clear();
+        state.ui.tree_watch.watchers.clear();
+        Self::reattach_all_watchers(state, window);
+        TreeController::reconcile_tree_watchers(state, window);
+    }
+
+    /// 自動更新を再開したときに、止めていた間の変更を取り込み直す (#1375)。
+    ///
+    /// 一覧は全ペインを再列挙し（アクティブでないペインも止まっていたので同じだけ古い）、
+    /// ツリーは監視対象と同じノードの子を取り直す。どちらも既存の非同期経路
+    /// （列挙ジョブ / 展開ジョブ）に乗せるので UI スレッドは止まらない。
+    fn resync_after_resume(state: &mut WindowState, window: HWND) {
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let _ = NavigationController::refresh_pane(state, pane_index, None);
+        }
+        TreeController::reload_watched_nodes(state, window);
     }
 
     /// 全ペインの監視を現在の表示フォルダーへ張り替える (#536)。ペインの追加・削除や
@@ -149,6 +214,24 @@ impl DirWatcherController {
                     .filter(|p| p.is_absolute())
             })
             .cloned()
+    }
+
+    /// 項目数の閾値 (#1375) に渡す「このペインが表示中のフォルダーの項目数」。
+    ///
+    /// 列挙が進行中の間は `None`（＝分からない）を返す。ストリーミング中のモデルは途中までしか
+    /// 積まれておらず、その件数で判定すると**大きいフォルダーほど「まだ少ない」と見えて**
+    /// 閾値を素通りする。列挙完了時に `handle_list_dir_complete` が本関数の呼び出し元
+    /// （`reattach_watcher`）を通るので、確定した件数での判定はそこで必ず行われる。
+    ///
+    /// 件数はステータスバーの表示と同じ「モデルが唯一の保持先」(#625) から引く。フィルタで
+    /// 隠れている行も監視イベントは飛んでくるので、可視件数ではなく**全件**を使う。
+    fn watched_item_count(state: &WindowState, pane_index: usize) -> Option<usize> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let tab = pane.active_tab();
+        if tab.in_flight_listing.is_some() {
+            return None;
+        }
+        tab.list_view.as_ref().map(|lv| lv.total_item_count())
     }
 
     /// 表示中ローカルフォルダー自身が外部で削除/リネームされていないか確認し、消えていれば
@@ -249,22 +332,7 @@ impl DirWatcherController {
         };
 
         let hwnd_raw = window.0 as isize;
-        let pane_count = state.ui.pane_manager.panes.len();
-        for pane_index in 0..pane_count {
-            // 非ローカル表示は対象外。列挙が進行中のペインもフォールバックできない
-            // （PR #555 P1）ので確認ごと省く。
-            let Some(path) = DirWatcherController::watched_local_path(state, pane_index) else {
-                continue;
-            };
-            if state
-                .ui
-                .pane_manager
-                .panes
-                .get(pane_index)
-                .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
-            {
-                continue;
-            }
+        for (pane_index, path) in Self::panes_to_probe(state) {
             crate::presentation::windows::window_state::folder_existence::begin_probe(
                 &state.ui.folder_existence,
                 pane_index,
@@ -298,6 +366,42 @@ impl DirWatcherController {
                 },
             );
         }
+    }
+
+    /// 周期タイマーで存在確認を起こすペインと、その確認先パス。
+    ///
+    /// [`Self::check_panes_self_deletion`] の判定部を分けてあるのは、**起こさない条件を
+    /// テストから確かめられるようにする**ため。確認は背景スレッドへ出て即座に終わりうるので、
+    /// 「ワーカーが起きたか」を後から観測すると速いマシンでだけ緑になる（起きた痕跡が消える）。
+    /// 判定だけを純粋関数にしておけば、条件は状態から決定的に確かめられる。
+    ///
+    /// 除くのは 3 つ:
+    ///
+    /// - **自動更新の一時停止中**（#1375）。監視だけ止めてここを回し続けると、止めているつもりの
+    ///   ペインが**勝手に祖先へ移動する**（この確認は消えていれば遷移まで行う）。毎秒ペインの数だけ
+    ///   背景スレッドを起こすコストも止まる。
+    /// - **非ローカル表示**（クラウド・接続型 FS・アーカイブ）。#1310 の別経路が受け持つ。
+    /// - **列挙が進行中のペイン**。フォールバックできない（PR #555 P1）ので確認ごと省く。
+    fn panes_to_probe(state: &WindowState) -> Vec<(usize, std::path::PathBuf)> {
+        if state.ui.watch.is_paused() {
+            return Vec::new();
+        }
+        (0..state.ui.pane_manager.panes.len())
+            .filter(|pane_index| {
+                !state
+                    .ui
+                    .pane_manager
+                    .panes
+                    .get(*pane_index)
+                    .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+            })
+            .filter_map(|pane_index| {
+                Some((
+                    pane_index,
+                    DirWatcherController::watched_local_path(state, pane_index)?,
+                ))
+            })
+            .collect()
     }
 
     /// 背景スレッドで走る存在確認の本体 (#1198)。`path` が確かに消えていれば遡るべき祖先を返し、
@@ -1015,6 +1119,212 @@ mod tests {
                 .in_flight_listing
                 .is_none(),
             "確認中に移動していれば結果は捨てるべき"
+        );
+    }
+
+    // ---- 自動更新のチューニング (#1375) ----------------------------------------
+    //
+    // 装着の可否は `reattach_watcher` に閉じている。**張らなかったときもスロットは `None`**
+    // なので、「張らなかった」ことは呼び出し側の状態だけでは「そもそも監視非対応の FS だった」と
+    // 区別できない。監視能力を持つモック（`MockFileSystem::watchable`）を据え、要求そのものを
+    // 数えて確かめる。
+
+    /// 監視能力を持つ FS を据えたテスト状態と、その FS（要求の観測用）。
+    fn watchable_state() -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+    ) {
+        let fs =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]).watchable());
+        let state =
+            crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                fs.clone(),
+            );
+        (state, fs)
+    }
+
+    /// ペイン 0 に監視が張られているか。
+    fn has_watcher(state: &WindowState) -> bool {
+        state.ui.dir_watchers.first().is_some_and(Option::is_some)
+    }
+
+    /// ペイン 0 の一覧へ `count` 件の項目を据える（項目数閾値の判定材料）。
+    fn show_items(state: &mut WindowState, count: usize) {
+        let mock = crate::tests::mocks::MockListView::new();
+        let unfiltered = mock.unfiltered_items.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        let mut items = unfiltered.lock().unwrap();
+        for i in 0..count {
+            items.push(
+                crate::presentation::windows::window_state::pane_test_support::mk_item(&format!(
+                    "f{i}.txt"
+                )),
+            );
+        }
+    }
+
+    /// `[watch]` を差し替えて監視を張り直す。
+    fn apply_watch_config(
+        state: &mut WindowState,
+        window: HWND,
+        watch: crate::domain::config::WatchConfig,
+    ) {
+        let config = crate::domain::config::AppConfig {
+            watch: Some(watch),
+            ..Default::default()
+        };
+        assert!(
+            state.ui.watch.apply_config(&config),
+            "前提: この設定はチューニングを変える"
+        );
+        DirWatcherController::reapply_watch_policy(state, window);
+    }
+
+    /// 監視は設定されたデバウンス窓で張られ、設定変更では**張り直される** (#1375)。
+    ///
+    /// デバウンス窓は監視スレッド生成時に渡し切りなので、張り直さないと次のナビゲーションまで
+    /// 古い窓のまま効き続ける（設定ダイアログで変えても何も起きないように見える）。
+    #[test]
+    fn watch_uses_the_configured_debounce_and_is_reattached_on_change() {
+        use crate::application::watch_tuning::DEFAULT_DEBOUNCE_MS;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(has_watcher(&state));
+        assert_eq!(
+            fs.watch_requests(),
+            vec![(
+                PathBuf::from("C:\\"),
+                std::time::Duration::from_millis(DEFAULT_DEBOUNCE_MS as u64)
+            )],
+            "既定は現行挙動（150ms）のまま"
+        );
+
+        apply_watch_config(
+            &mut state,
+            window,
+            crate::domain::config::WatchConfig {
+                debounce_ms: Some(400),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            fs.watch_requests().last().map(|(_, d)| *d),
+            Some(std::time::Duration::from_millis(400)),
+            "設定変更では張り直して新しい窓を渡す"
+        );
+    }
+
+    /// 一時停止で監視が外れ、再開で戻る (#1375)。
+    #[test]
+    fn pausing_detaches_the_watcher_and_resuming_reattaches_it() {
+        let (mut state, _fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(has_watcher(&state), "前提: 監視が張られている");
+
+        assert!(DirWatcherController::toggle_auto_update(&mut state, window));
+        assert!(!has_watcher(&state), "一時停止では監視を落とす");
+
+        assert!(!DirWatcherController::toggle_auto_update(
+            &mut state, window
+        ));
+        assert!(has_watcher(&state), "再開で張り直す");
+    }
+
+    /// 除外パターンに掛かるフォルダーには監視を張らない (#1375)。
+    #[test]
+    fn an_excluded_folder_is_not_watched() {
+        let (mut state, _fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        apply_watch_config(
+            &mut state,
+            window,
+            crate::domain::config::WatchConfig {
+                excludes: Some(vec![r"C:\*".to_string()]),
+                ..Default::default()
+            },
+        );
+
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(!has_watcher(&state), "除外されたパスには張らない");
+    }
+
+    /// **項目数が閾値を超えたら、パスが変わっていなくても監視が外れる** (#1375)。
+    ///
+    /// 張り替えは「同一パスなら何もしない」ガードを持つので、方針の判定がそのガードより**後ろ**に
+    /// あると、開いたときは少なかったフォルダーが増え続けても監視されたままになる（閾値が
+    /// 効くのは「閾値を超えた状態で開き直したとき」だけ、という穴）。判定がガードの手前にある
+    /// ことをここで固定する。
+    #[test]
+    fn a_folder_crossing_the_threshold_loses_its_watcher_without_moving() {
+        let (mut state, _fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        show_items(&mut state, 1);
+        apply_watch_config(
+            &mut state,
+            window,
+            crate::domain::config::WatchConfig {
+                max_items: Some(3),
+                ..Default::default()
+            },
+        );
+        assert!(has_watcher(&state), "前提: 閾値未満なら張られている");
+
+        // 同じフォルダーのまま項目が増えて閾値に達する（外部での大量作成に相当）。
+        show_items(&mut state, 3);
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(
+            !has_watcher(&state),
+            "閾値に達したら、パスが同じでも監視を落とす"
+        );
+
+        // 減れば戻る（片道の判定になっていないこと）。
+        show_items(&mut state, 2);
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        assert!(has_watcher(&state), "閾値を下回れば張り直す");
+    }
+
+    /// 列挙が進行中の間は項目数で判定しない (#1375)。
+    ///
+    /// ストリーミング中のモデルは途中までしか積まれていないので、その件数で判定すると
+    /// **大きいフォルダーほど「まだ少ない」と見えて**閾値を素通りする。確定した件数での判定は
+    /// 列挙完了時の張り替えが行う。
+    #[test]
+    fn the_threshold_is_not_judged_from_a_partial_listing() {
+        let (mut state, _fs) = watchable_state();
+        show_items(&mut state, 10);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(crate::application::job_manager::JobId::from_raw(1));
+
+        assert_eq!(
+            DirWatcherController::watched_item_count(&state, 0),
+            None,
+            "列挙中は件数を「分からない」として扱う"
+        );
+    }
+
+    /// 一時停止中は表示中フォルダーの存在確認も起こさない (#1375)。
+    ///
+    /// 監視だけ止めてこの確認を回し続けると、止めているつもりのペインが**勝手に祖先へ移動する**。
+    /// 判定を純粋関数として見るのは、確認が背景スレッドへ出て即座に終わりうるため——
+    /// 「ワーカーが起きたか」を後から観測すると、速いマシンでだけ緑になる。
+    #[test]
+    fn the_periodic_existence_check_is_skipped_while_paused() {
+        let (mut state, _fs) = watchable_state();
+        assert_eq!(
+            DirWatcherController::panes_to_probe(&state),
+            vec![(0, PathBuf::from("C:\\"))],
+            "前提: 通常は表示中のローカルフォルダーを確認する"
+        );
+
+        state.ui.watch.toggle_paused();
+        assert!(
+            DirWatcherController::panes_to_probe(&state).is_empty(),
+            "一時停止中は 1 ペインも確認しない"
         );
     }
 

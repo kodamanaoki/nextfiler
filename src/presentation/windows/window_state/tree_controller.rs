@@ -1200,9 +1200,28 @@ impl TreeController {
     /// 可視ツリー上に限定して不要監視を除く。疑似 Physical パス（`sharepoint-root://` 等）は
     /// `is_absolute()==false` で、クラウド `VirtualPath` は Physical でないため除外される。
     /// ビュー無しのときは空集合。
+    ///
+    /// 自動更新のチューニング (#1375) もここで効かせる（一時停止・除外パターン）。**項目数の
+    /// 閾値だけは効かない**——ツリーのノードはそのフォルダーの項目数を知らず（子として読んだ
+    /// サブフォルダーの数は別物）、数え直すには閾値が避けようとしているディレクトリ走査が要る
+    /// ため、`item_count = None`（分からない）で問い合わせる。この非対称は
+    /// `docs/dev/architecture/directory_watcher.md` に明記してある。
     fn desired_tree_watch_paths(state: &WindowState) -> std::collections::HashSet<PathBuf> {
+        Self::watchable_tree_nodes(state)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    /// 監視対象のノードを `(ハンドル, パス)` で返す（[`Self::desired_tree_watch_paths`] の実体）。
+    ///
+    /// 監視の張り替えはパスだけで足りるが、自動更新の再開（#1375）はこのノードの子を取り直す
+    /// ため**ハンドルも要る**。同じ集合を 2 通りに数えると、片方だけ条件が変わったときに
+    /// 「監視は張ったのに取り直さない（またはその逆）」というずれが静かに入るので、
+    /// 判定はここ 1 か所に置いて射影だけを変える。
+    fn watchable_tree_nodes(state: &WindowState) -> Vec<(NodeHandle, PathBuf)> {
         let Some(tv) = &state.ui.tree_view_state.view else {
-            return std::collections::HashSet::new();
+            return Vec::new();
         };
         state
             .ui
@@ -1214,8 +1233,20 @@ impl TreeController {
                     && tv.is_node_visible(**node)
                     && tv.is_node_expanded(**node)
             })
-            .filter_map(|(_, vpath)| vpath.as_physical_path().cloned())
+            .filter_map(|(node, vpath)| Some((*node, vpath.as_physical_path()?.clone())))
+            .filter(|(_, path)| state.ui.watch.allows(path, None))
             .collect()
+    }
+
+    /// 自動更新の再開時に、止めていた間の変更をツリーへ取り込み直す（#1375）。
+    ///
+    /// 対象は監視と同じ集合（可視かつ展開中の実ローカルディレクトリ）。停止中の作成/削除/
+    /// リネームはイベントが届いていないので、ここで子を取り直さないと**畳んで開き直すまで
+    /// 古いまま残る**。取得は展開ジョブ（Concurrent レーン）経由なので UI スレッドは止まらない。
+    pub fn reload_watched_nodes(state: &mut WindowState, hwnd: HWND) {
+        for (node, path) in Self::watchable_tree_nodes(state) {
+            Self::reload_tree_children(state, hwnd, node, &path);
+        }
     }
 
     /// 展開/折りたたみでツリーの状態が変わったあとの追従（`ILVN_TREE_EXPANSION_CHANGED` 受信時）。
@@ -1263,6 +1294,9 @@ impl TreeController {
         // 監視は FileSystem のケイパビリティ経由で張る (#693)。監視対象は常にローカル Physical で
         // `as_watchable()` は Some を返す。非対応 FS なら監視なしへフォールバックする。
         let fs = state.services.file_system.clone();
+        // デバウンス窓は監視ごとに渡し切り (#1375)。設定変更で変わったときは
+        // `on_settings_changed` が全監視を張り直す。
+        let debounce = state.ui.watch.debounce();
         for path in desired {
             if state.ui.tree_watch.watchers.contains_key(&path) {
                 continue;
@@ -1278,6 +1312,7 @@ impl TreeController {
                         );
                     }),
                     Some(events.clone()),
+                    debounce,
                 )
             });
             match watch_result {
@@ -2558,6 +2593,7 @@ mod tests {
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
+                watch: Default::default(),
                 tree_watch: Default::default(),
                 undo: Default::default(),
                 active_shell_menu: None,

@@ -80,6 +80,10 @@ pub trait WatchableFileSystem: Send + Sync {
     ///   #548・ツリー差分更新 #549）。`None` では解析せず通知のみで、通知後の処理は呼び出し側
     ///   次第（現在の唯一の利用先は親ディレクトリ監視 #552 で、受信側は表示フォルダー自身の
     ///   存在確認のきっかけに使う）。
+    /// - `debounce`: 変更検知後に追加の変更をまとめる窓（#1375）。窓内に変更が続けば延長し、
+    ///   落ち着いてから `on_change` を 1 回だけ呼ぶ。**監視ごとに渡し切り**で、後から変えるには
+    ///   張り直す（設定変更で張り直すのは呼び出し側の責務）。値の既定とクランプは
+    ///   application 層の `WatchTuning` が持ち、ここは受け取った窓をそのまま使う。
     ///
     /// 監視を開始できないことが**その場で判る**場合（未対応 FS・資源枯渇等）のみ `Err` を返し、
     /// 呼び出し側は監視なしにフォールバックする。返した [`DirectoryWatch`] を drop すると停止する。
@@ -97,5 +101,6 @@ pub trait WatchableFileSystem: Send + Sync {
         path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError>;
 }

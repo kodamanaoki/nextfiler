@@ -343,6 +343,9 @@ impl WindowState {
                 Box::new(crate::presentation::panels::TreeViewPanel::new()),
             ],
             dir_watchers: Vec::new(),
+            // 自動更新のチューニング（#1375）。設定変更時は `on_settings_changed` が
+            // `apply_config` で取り込み直し、変わっていれば監視を張り直す。
+            watch: super::watch_state::WatchState::new(config),
             tree_watch: Default::default(),
             undo: Default::default(),
             active_shell_menu: None,

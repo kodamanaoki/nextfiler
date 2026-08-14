@@ -5,6 +5,7 @@ use crate::domain::file_system::{
     ProgressInfo, ShellActionFileSystem, TimestampSupport, TransferDest, TrashedItem,
     WebOpenableFileSystem, WritableFileSystem,
 };
+use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -69,6 +70,17 @@ pub struct MockFileSystem {
     pub item_last_modified: Option<std::time::SystemTime>,
     /// `supports_attribute_change()` の戻り値。既定は `false`（非対応）。
     pub attribute_change: bool,
+    /// `as_watchable()` が `Some(self)` を返すか（ローカル FS 相当、#1375）。既定は `false`。
+    ///
+    /// 既定を偽にしてあるのは、ディレクトリ監視を持つのが本番でもローカル FS だけで、
+    /// 監視と無関係なテストの挙動を変えないため。監視の装着そのものを観測したいテストが
+    /// [`watchable`](Self::watchable) で開く。
+    pub watchable: bool,
+    /// `watch()` が受け取った `(パス, デバウンス窓)`（#1375）。
+    ///
+    /// **監視を張ったかどうかは呼び出し側の状態だけでは分からない**（張らなかったときも
+    /// スロットは `None` のまま）ため、装着の有無・回数・渡されたデバウンス窓はここで観測する。
+    pub watch_log: Arc<Mutex<Vec<(PathBuf, std::time::Duration)>>>,
     /// `get_item()` が返す `attributes`。既定は 0。
     ///
     /// ツリー入口の属性変更（#1620）では `FileItem` が無いため、ここが Undo の旧属性の唯一の
@@ -206,6 +218,8 @@ impl MockFileSystem {
             item_last_modified: None,
             attribute_change: false,
             item_attributes: 0,
+            watchable: false,
+            watch_log: Arc::new(Mutex::new(Vec::new())),
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -245,6 +259,18 @@ impl MockFileSystem {
     pub fn shell_actionable(mut self) -> Self {
         self.shell_actionable = true;
         self
+    }
+
+    /// `as_watchable()` が `Some` を返す（ローカル FS 相当）モックにする（#1375）。
+    /// 実際の監視は張らず、要求を [`watch_log`](Self::watch_log) へ記録するだけ。
+    pub fn watchable(mut self) -> Self {
+        self.watchable = true;
+        self
+    }
+
+    /// これまでに要求された監視の `(パス, デバウンス窓)`（#1375）。
+    pub fn watch_requests(&self) -> Vec<(PathBuf, std::time::Duration)> {
+        self.watch_log.lock().unwrap().clone()
     }
 
     /// `as_web_openable()` が `Some` を返す（クラウド相当）モックにする（#857）。
@@ -491,6 +517,39 @@ impl FileSystem for MockFileSystem {
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
         self.web_openable
             .then_some(self as &dyn WebOpenableFileSystem)
+    }
+
+    fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> {
+        self.watchable.then_some(self as &dyn WatchableFileSystem)
+    }
+}
+
+/// 監視の**要求**だけを記録するスタブ（#1375）。実際のファイル監視は行わない。
+///
+/// 装着の可否（一時停止・除外・項目数閾値）と、渡されたデバウンス窓の検証に使う。イベントは
+/// 発生しないので `on_change` は呼ばれず、`events` にも何も積まれない。
+impl WatchableFileSystem for MockFileSystem {
+    fn watch(
+        &self,
+        path: &Path,
+        _on_change: Box<dyn Fn() + Send + 'static>,
+        _events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+        debounce: std::time::Duration,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError> {
+        self.watch_log
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), debounce));
+        Ok(Box::new(StubDirectoryWatch))
+    }
+}
+
+/// [`MockFileSystem::watch`] が返す稼働ハンドル。停止も arming も何もしない。
+struct StubDirectoryWatch;
+
+impl DirectoryWatch for StubDirectoryWatch {
+    fn wait_until_armed(&self, _timeout: std::time::Duration) -> bool {
+        true
     }
 }
 
