@@ -46,7 +46,12 @@ fn success_page() -> String {
     )
 }
 
-/// `<html lang>` に載せる言語コード。i18n 未初期化なら fallback 言語（`i18n.toml`）に合わせる。
+/// `<html lang>` に載せる言語コード。
+///
+/// i18n 未初期化のときは `"en"` を出す。`i18n.toml` の `fallback_language` と同じ値だが、
+/// あちらはビルド時に `fl!` へ埋め込まれるだけで実行時には読めないので、**別々の定数として
+/// たまたま一致している**。ここを空にすると `lang=""` という不正な属性になるため、
+/// 何かしらの値を必ず出す。
 fn lang_code() -> String {
     i18n::current_language_code().unwrap_or_else(|| "en".to_string())
 }
@@ -76,9 +81,9 @@ fn page(title: &str, message: &str, hint: &str) -> String {
 
 /// HTML のテキスト／属性値として安全な形へ直す。
 ///
-/// `s3_filesystem::xml` の `escape_text` を使い回さないのは、あちらが XML 用で `'` を
-/// `&apos;` にするため（HTML4 には無い実体で、古い解釈系では素通しになる）。数値参照なら
-/// どちらでも通る。
+/// `s3_filesystem::xml` に同じ形の `escape_text` があるが、あれは private で、共有すると
+/// S3 の XML 生成と HTML 生成が 1 つの関数に縛られる。実体の選び方も違う——XML の `&apos;` は
+/// HTML4 に無い実体で古い解釈系では素通しになるため、ここは数値参照（`&#39;`）を出す。
 fn escape_html(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
