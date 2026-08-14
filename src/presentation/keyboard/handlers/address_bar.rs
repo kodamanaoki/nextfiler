@@ -469,7 +469,11 @@ mod tests {
         assert_eq!(f.text(), "C:\\", "繰り返すと 1 段ずつ浅くなる");
         // Ctrl なしの Backspace は COMBOBOX の既定（1 文字削除）へ素通しする。
         assert_eq!(f.press(VK_BACK.0, false), Outcome::PassThrough);
-        assert_eq!(f.text(), "C:\\", "素通し時はハンドラー側でテキストを触らない");
+        assert_eq!(
+            f.text(),
+            "C:\\",
+            "素通し時はハンドラー側でテキストを触らない"
+        );
     }
 
     /// 履歴/登録フォルダー循環中の `Ctrl+Backspace` はモードを抜けてから削除する
