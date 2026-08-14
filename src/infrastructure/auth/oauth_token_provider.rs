@@ -1,5 +1,5 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use base64::Engine;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
@@ -31,7 +31,7 @@ impl OAuthTokenProvider {
         let first_line = request.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
         let url = url::Url::parse(&format!("http://localhost{}", path))
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         url.query_pairs()
             .find(|(k, _)| k == "code")
@@ -43,7 +43,7 @@ impl OAuthTokenProvider {
                     .find(|(k, _)| k == "error_description")
                     .map(|(_, v)| v.to_string())
                     .unwrap_or_else(|| "authorization code not found".to_string());
-                AppError::AuthenticationError(error)
+                AppError::AuthenticationError(error.into())
             })
     }
 
@@ -116,22 +116,21 @@ impl OAuthTokenProvider {
             .form(&params)
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         if let Some(error) = json.get("error") {
             let desc = json
                 .get("error_description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown error");
-            return Err(AppError::AuthenticationError(format!(
-                "{}: {}",
-                error, desc
-            )));
+            return Err(AppError::AuthenticationError(
+                format!("{}: {}", error, desc).into(),
+            ));
         }
 
         let expires_in = json
@@ -194,7 +193,7 @@ impl OAuthTokenProvider {
             .body("null")
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         if !response.status().is_success() {
             return Ok((None, None, None));
@@ -203,7 +202,7 @@ impl OAuthTokenProvider {
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let name = json
             .get("name")
@@ -225,7 +224,7 @@ impl OAuthTokenProvider {
             .bearer_auth(access_token)
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         if !response.status().is_success() {
             return Ok((None, None, None));
@@ -234,7 +233,7 @@ impl OAuthTokenProvider {
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
         // Box の login がプライマリメールアドレス
@@ -253,7 +252,7 @@ impl OAuthTokenProvider {
             .bearer_auth(access_token)
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         if !response.status().is_success() {
             return Ok((None, None, None));
@@ -262,7 +261,7 @@ impl OAuthTokenProvider {
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
         let email = json.get("email").and_then(|v| v.as_str()).map(String::from);
@@ -284,7 +283,7 @@ impl OAuthTokenProvider {
             .bearer_auth(access_token)
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         if !response.status().is_success() {
             return Ok((None, None, None));
@@ -293,7 +292,7 @@ impl OAuthTokenProvider {
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let display_name = json
             .get("displayName")
@@ -334,8 +333,8 @@ impl OAuthTokenProvider {
         };
 
         if result.0 as usize <= 32 {
-            Err(AppError::AuthenticationError(crate::fl!(
-                "error-detail-browser-launch-failed"
+            Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-browser-launch-failed",
             )))
         } else {
             Ok(())
@@ -387,21 +386,20 @@ impl OAuthTokenProvider {
             .form(&params)
             .send()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         if let Some(error) = json.get("error") {
             let desc = json
                 .get("error_description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            return Err(AppError::AuthenticationError(format!(
-                "{}: {}",
-                error, desc
-            )));
+            return Err(AppError::AuthenticationError(
+                format!("{}: {}", error, desc).into(),
+            ));
         }
 
         let expires_in = json
@@ -457,7 +455,7 @@ impl OAuthTokenProvider {
                     .copied()
                     .or_else(|| e.downcast_ref::<String>().map(|s| s.as_str()))
                     .unwrap_or("<unknown panic>");
-                AppError::AuthenticationError(format!("auth async thread panicked: {msg}"))
+                AppError::AuthenticationError(format!("auth async thread panicked: {msg}").into())
             })?
         })
     }
@@ -480,10 +478,10 @@ impl AuthTokenProvider for OAuthTokenProvider {
             };
             let listener = tokio::net::TcpListener::bind(bind_addr)
                 .await
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
             let port = listener
                 .local_addr()
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?
                 .port();
             let redirect_uri = format!("http://localhost:{}", port);
 
@@ -517,12 +515,12 @@ impl AuthTokenProvider for OAuthTokenProvider {
                 let (mut stream, _) = listener
                     .accept()
                     .await
-                    .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                    .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
                 let mut buf = vec![0u8; 4096];
                 let n = stream
                     .read(&mut buf)
                     .await
-                    .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                    .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let code = Self::extract_code_from_request(&request)?;
                 let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
@@ -544,7 +542,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let code = tokio::time::timeout(std::time::Duration::from_secs(120), accept)
                 .await
                 .map_err(|_| {
-                    AppError::AuthenticationError(crate::fl!("error-detail-auth-timeout"))
+                    AppError::AuthenticationError(ErrorDetail::key("error-detail-auth-timeout"))
                 })??;
 
             // 4. トークン交換

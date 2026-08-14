@@ -233,7 +233,10 @@ impl ConnectFlow {
             DialogHelper::show_error_message(
                 parent,
                 &crate::fl!("sftp-connect-error-title"),
-                &crate::fl!("sftp-connect-error-failed", message = e.to_string()),
+                &crate::fl!(
+                    "sftp-connect-error-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(e)
+                ),
             );
         };
 
@@ -339,7 +342,10 @@ impl ConnectFlow {
             DialogHelper::show_error_message(
                 parent,
                 &crate::fl!("ftp-connect-error-title"),
-                &crate::fl!("ftp-connect-error-failed", message = e.to_string()),
+                &crate::fl!(
+                    "ftp-connect-error-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(e)
+                ),
             );
         };
 
@@ -454,7 +460,10 @@ impl ConnectFlow {
             DialogHelper::show_error_message(
                 parent,
                 &crate::fl!("webdav-connect-error-title"),
-                &crate::fl!("webdav-connect-error-failed", message = e.to_string()),
+                &crate::fl!(
+                    "webdav-connect-error-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(e)
+                ),
             );
         };
 
@@ -575,7 +584,10 @@ impl ConnectFlow {
             DialogHelper::show_error_message(
                 parent,
                 &crate::fl!("s3-connect-error-title"),
-                &crate::fl!("s3-connect-error-failed", message = e.to_string()),
+                &crate::fl!(
+                    "s3-connect-error-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(e)
+                ),
             );
         };
 

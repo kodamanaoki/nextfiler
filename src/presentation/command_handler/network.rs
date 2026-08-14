@@ -8,6 +8,7 @@ use crate::presentation::dialogs::connections_dialog::ConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
+use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{FsInvalidation, FsInvalidationController};
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
@@ -191,12 +192,15 @@ impl NetworkHandler {
                 Self::handle_smb_connect(window, state);
             }
             Err(e) => {
+                // 本文は `ErrorPresenter::localize` を通す（#1652）。`e.to_string()` は
+                // `thiserror` の `Display` で、(1) 前置きが英語固定、(2) 詳細文が
+                // `ErrorDetail::Localized` ならキーが生で出る、の 2 点で利用者に見せられない。
                 DialogHelper::show_error_message(
                     window,
                     &crate::fl!("smb-connect-dialog-title"),
                     &crate::fl!(
                         "smb-connect-dialog-error-connect-failed",
-                        message = e.to_string()
+                        message = ErrorPresenter::localize(&e)
                     ),
                 );
             }

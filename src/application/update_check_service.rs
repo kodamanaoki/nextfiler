@@ -71,7 +71,7 @@ mod tests {
         fn latest_release(&self) -> Result<ReleaseInfo, AppError> {
             match &self.0 {
                 Ok(info) => Ok(info.clone()),
-                Err(e) => Err(AppError::Unknown(e.to_string())),
+                Err(e) => Err(AppError::Unknown(e.to_string().into())),
             }
         }
     }

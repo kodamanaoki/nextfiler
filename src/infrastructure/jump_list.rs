@@ -18,7 +18,7 @@
 //! 無い現状では担保できない）、食い違うとジャンプリストが別 ID 側に登録されて表示されない。
 //! 未設定なら実行ファイルのパスから既定 ID が導出され、タスクバーのボタンと確実に一致する。
 
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::jump_list::{
     JumpListCategory, JumpListItem, JumpListPublisher, retain_not_removed,
 };
@@ -101,9 +101,9 @@ fn run_worker(receiver: Receiver<Vec<JumpListCategory>>) {
 /// ジャンプリストを `categories` の内容で置き換える。
 fn commit(categories: Vec<JumpListCategory>) -> Result<(), AppError> {
     let exe = std::env::current_exe().map_err(|e| {
-        AppError::InternalError(crate::fl!(
+        AppError::InternalError(ErrorDetail::key_with(
             "error-detail-exe-path-unavailable",
-            message = e.to_string()
+            vec![("message", e.to_string())],
         ))
     })?;
     // SAFETY: ワーカースレッドは `ComScope` で COM 初期化済み。生成した各インターフェイスは
@@ -267,9 +267,9 @@ unsafe fn link_arguments(link: &IShellLinkW) -> Option<String> {
 }
 
 fn to_err(error: windows::core::Error) -> AppError {
-    AppError::InternalError(crate::fl!(
+    AppError::InternalError(ErrorDetail::key_with(
         "error-detail-jump-list-update-failed",
-        message = error.to_string()
+        vec![("message", error.to_string())],
     ))
 }
 

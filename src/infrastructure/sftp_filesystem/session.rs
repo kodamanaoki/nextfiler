@@ -111,7 +111,11 @@ pub(crate) async fn probe_host_key(
         }
     }
     captured.lock().unwrap().clone().ok_or_else(|| {
-        AppError::InternalError("SFTP host key was not captured during handshake".to_string())
+        AppError::InternalError(
+            "SFTP host key was not captured during handshake"
+                .to_string()
+                .into(),
+        )
     })
 }
 
@@ -207,7 +211,7 @@ async fn authenticate(
         }) => {
             let user = resolve_user(user, username)?;
             let key = load_secret_key(key_path, passphrase.as_deref()).map_err(|e| {
-                AppError::AuthenticationError(format!("failed to load private key: {e}"))
+                AppError::AuthenticationError(format!("failed to load private key: {e}").into())
             })?;
             // RSA 鍵はサーバーが受け入れる最良のハッシュ（rsa-sha2-256/512）を選ぶ。
             // 非 RSA 鍵では PrivateKeyWithHashAlg 側で無視される。
@@ -233,7 +237,9 @@ async fn authenticate(
         }
         Some(Credential::AccessKey { .. }) | Some(Credential::Oauth(_)) | None => {
             return Err(AppError::AuthenticationError(
-                "SFTP requires a password, private key, or SSH agent credential".to_string(),
+                "SFTP requires a password, private key, or SSH agent credential"
+                    .to_string()
+                    .into(),
             ));
         }
     };
@@ -242,7 +248,9 @@ async fn authenticate(
         Ok(())
     } else {
         Err(AppError::AuthenticationError(
-            "SFTP authentication failed (credentials rejected)".to_string(),
+            "SFTP authentication failed (credentials rejected)"
+                .to_string()
+                .into(),
         ))
     }
 }
@@ -269,13 +277,17 @@ pub(crate) async fn authenticate_with_agent(
     let identities = match tokio::time::timeout(identity_timeout, agent.request_identities()).await
     {
         Ok(result) => result.map_err(|e| {
-            AppError::AuthenticationError(format!("failed to list SSH agent identities: {e}"))
+            AppError::AuthenticationError(
+                format!("failed to list SSH agent identities: {e}").into(),
+            )
         })?,
         Err(_elapsed) => return Err(agent_timeout_error("listing identities")),
     };
     if identities.is_empty() {
         return Err(AppError::AuthenticationError(
-            "the SSH agent holds no identity (add one with `ssh-add`)".to_string(),
+            "the SSH agent holds no identity (add one with `ssh-add`)"
+                .to_string()
+                .into(),
         ));
     }
 
@@ -310,18 +322,24 @@ pub(crate) async fn authenticate_with_agent(
                 );
             }
             Err(e) => {
-                return Err(AppError::AuthenticationError(format!(
-                    "SSH agent failed to sign with identity '{}': {e}",
-                    identity.comment()
-                )));
+                return Err(AppError::AuthenticationError(
+                    format!(
+                        "SSH agent failed to sign with identity '{}': {e}",
+                        identity.comment()
+                    )
+                    .into(),
+                ));
             }
         }
     }
 
-    Err(AppError::AuthenticationError(format!(
-        "SFTP authentication failed (the server rejected all {} SSH agent identities)",
-        identities.len()
-    )))
+    Err(AppError::AuthenticationError(
+        format!(
+            "SFTP authentication failed (the server rejected all {} SSH agent identities)",
+            identities.len()
+        )
+        .into(),
+    ))
 }
 
 /// エージェントが期限内に応答しなかったときのエラー。既存の接続タイムアウトと同じ
@@ -342,7 +360,7 @@ fn resolve_user<'a>(profile_user: &'a str, credential_user: &'a str) -> Result<&
     };
     if user.is_empty() {
         Err(AppError::AuthenticationError(
-            "SFTP username is required".to_string(),
+            "SFTP username is required".to_string().into(),
         ))
     } else {
         Ok(user)
@@ -360,16 +378,19 @@ fn map_connect_error(
     if let Some(captured) = captured.lock().unwrap().clone() {
         match captured.status {
             HostKeyStatus::New => {
-                return AppError::AuthenticationError(format!(
-                    "unknown host key (not yet trusted): {}",
-                    captured.fingerprint
-                ));
+                return AppError::AuthenticationError(
+                    format!(
+                        "unknown host key (not yet trusted): {}",
+                        captured.fingerprint
+                    )
+                    .into(),
+                );
             }
             HostKeyStatus::Mismatch { stored } => {
                 return AppError::AuthenticationError(format!(
                     "host key mismatch! stored={stored} presented={} — possible man-in-the-middle",
                     captured.fingerprint
-                ));
+                ).into());
             }
             HostKeyStatus::Match => {}
         }
@@ -403,8 +424,8 @@ pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
         | russh::Error::UnsupportedAuthMethod
         | russh::Error::PacketAuth
         | russh::Error::WrongServerSig
-        | russh::Error::Keys(_) => AppError::AuthenticationError(error.to_string()),
-        other => AppError::InternalError(format!("SSH error: {other}")),
+        | russh::Error::Keys(_) => AppError::AuthenticationError(error.to_string().into()),
+        other => AppError::InternalError(format!("SSH error: {other}").into()),
     }
 }
 

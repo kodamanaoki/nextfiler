@@ -193,7 +193,8 @@ impl ArchiveProvider for IsoArchiveProvider {
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let file = File::open(archive_path).map_err(AppError::Io)?;
-        let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        let image =
+            IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
         let root_ref = image.root_dir().dir_ref();
         let mut entries = Vec::new();
         collect_entries_recursive(&mut entries, &image, root_ref, "");
@@ -209,10 +210,12 @@ impl ArchiveProvider for IsoArchiveProvider {
         let path_str = path_str.trim_matches('/').to_string();
 
         let file = File::open(archive_path).map_err(AppError::Io)?;
-        let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        let image =
+            IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
-        let dir = open_dir_at(&image, &path_str)
-            .ok_or_else(|| AppError::ArchiveError(format!("Directory not found: {path_str}")))?;
+        let dir = open_dir_at(&image, &path_str).ok_or_else(|| {
+            AppError::ArchiveError(format!("Directory not found: {path_str}").into())
+        })?;
 
         let parent_prefix = if path_str.is_empty() {
             String::new()
@@ -335,7 +338,7 @@ fn read_entry_limited(
     let path_str = path_str.trim_matches('/').to_string();
 
     let file = File::open(archive_path).map_err(AppError::Io)?;
-    let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     let components = path_components(&path_str);
     let (parent_path, target_name) = if components.len() == 1 {
@@ -349,7 +352,7 @@ fn read_entry_limited(
     };
 
     let dir = open_dir_at(&image, &parent_path)
-        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))?;
+        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))?;
 
     for item in dir.entries() {
         let Ok(item) = item else { continue };
@@ -361,15 +364,15 @@ fn read_entry_limited(
             return match limit {
                 None => image
                     .read_file(&item)
-                    .map_err(|e| AppError::ArchiveError(e.to_string())),
+                    .map_err(|e| AppError::ArchiveError(e.to_string().into())),
                 Some(limit) => read_entry_prefix(&image, &item, limit),
             };
         }
     }
 
-    Err(AppError::ArchiveError(format!(
-        "Entry not found: {path_str}"
-    )))
+    Err(AppError::ArchiveError(
+        format!("Entry not found: {path_str}").into(),
+    ))
 }
 
 /// ISO 9660 の論理セクタ長（バイト）。`hadris_iso` がファイルデータの位置計算に使う値と同じ。

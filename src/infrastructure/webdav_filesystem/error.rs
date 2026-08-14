@@ -34,7 +34,7 @@ pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> 
     match status {
         // 401/407: 認証が必要／プロキシ認証。資格情報の誤りが典型。
         StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-            AppError::AuthenticationError(message)
+            AppError::AuthenticationError(message.into())
         }
         // 403: 認証は通ったが権限が無い。
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
@@ -43,7 +43,7 @@ pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> 
         // 405: MKCOL が既存コレクションに対して呼ばれた等（RFC 4918 9.3.1）。
         StatusCode::METHOD_NOT_ALLOWED => AppError::AlreadyExists(message),
         // 409: 中間コレクションが無い（親ディレクトリ未作成）。パス不正として扱う。
-        StatusCode::CONFLICT => AppError::InvalidPath(message),
+        StatusCode::CONFLICT => AppError::InvalidPath(message.into()),
         // 412: COPY/MOVE の Overwrite:F で宛先が既存。
         StatusCode::PRECONDITION_FAILED => AppError::AlreadyExists(message),
         // 423: LOCK 済み（ロックは本 Issue のスコープ外だが、他クライアントのロックには遭遇しうる）。
@@ -130,7 +130,7 @@ pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
     let text = error.to_string();
     let lower = text.to_ascii_lowercase();
     if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
-        return AppError::AuthenticationError(format!("{context}: {text}"));
+        return AppError::AuthenticationError(format!("{context}: {text}").into());
     }
     AppError::Io(std::io::Error::other(format!("{context}: {text}")))
 }

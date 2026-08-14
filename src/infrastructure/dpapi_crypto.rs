@@ -26,7 +26,9 @@ pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|e| AppError::AuthenticationError(format!("DPAPI encrypt failed: {}", e)))?;
+        .map_err(|e| {
+            AppError::AuthenticationError(format!("DPAPI encrypt failed: {}", e).into())
+        })?;
         let encrypted = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
             output.pbData as _,
@@ -55,7 +57,9 @@ pub(crate) fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|e| AppError::AuthenticationError(format!("DPAPI decrypt failed: {}", e)))?;
+        .map_err(|e| {
+            AppError::AuthenticationError(format!("DPAPI decrypt failed: {}", e).into())
+        })?;
         let decrypted = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
             output.pbData as _,

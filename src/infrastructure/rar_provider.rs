@@ -23,11 +23,11 @@ impl ArchiveProvider for RarArchiveProvider {
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let mut entries = Vec::new();
         for result in archive {
-            let header = result.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let name = normalize_path(&header.filename.to_string_lossy());
             if name.is_empty() {
                 continue;
@@ -51,7 +51,7 @@ impl ArchiveProvider for RarArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let archive = Archive::new(archive_path)
             .open_for_listing()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
@@ -62,7 +62,7 @@ impl ArchiveProvider for RarArchiveProvider {
 
         let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
         for result in archive {
-            let header = result.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let header = result.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let path = normalize_path(&header.filename.to_string_lossy());
             if path.is_empty() {
                 continue;
@@ -196,12 +196,12 @@ fn read_entry_limited(
 
     let mut cursor = Archive::new(archive_path)
         .open_for_processing()
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     loop {
         let header = cursor
             .read_header()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         match header {
             None => break,
@@ -222,19 +222,19 @@ fn read_entry_limited(
                     }
                     let (data, _) = header
                         .read()
-                        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
                     return Ok(data);
                 }
                 cursor = header
                     .skip()
-                    .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                    .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             }
         }
     }
 
-    Err(AppError::ArchiveError(format!(
-        "Entry not found: {path_str}"
-    )))
+    Err(AppError::ArchiveError(
+        format!("Entry not found: {path_str}").into(),
+    ))
 }
 
 #[cfg(test)]

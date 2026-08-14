@@ -532,7 +532,10 @@ impl DialogState {
             DialogHelper::show_error_message(
                 window,
                 &crate::fl!("connections-dialog-title"),
-                &crate::fl!("connections-error-forget-failed", message = e.to_string()),
+                &crate::fl!(
+                    "connections-error-forget-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
+                ),
             );
         }
     }
@@ -586,7 +589,10 @@ impl DialogState {
             Err(e) => DialogHelper::show_error_message(
                 window,
                 &crate::fl!("connections-dialog-title"),
-                &crate::fl!("connections-error-forget-failed", message = e.to_string()),
+                &crate::fl!(
+                    "connections-error-forget-failed",
+                    message = crate::presentation::error_notification::ErrorPresenter::localize(&e)
+                ),
             ),
         }
     }

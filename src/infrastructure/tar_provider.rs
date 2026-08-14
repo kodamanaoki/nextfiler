@@ -29,7 +29,7 @@ fn ext_of(path: &Path) -> Option<String> {
 
 fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>, AppError> {
     let ext = ext_of(archive_path)
-        .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string()))?;
+        .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string().into()))?;
     let file = File::open(archive_path).map_err(AppError::Io)?;
     let reader: Box<dyn std::io::Read> = match ext.as_str() {
         "tar" => Box::new(file),
@@ -39,9 +39,9 @@ fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>,
         "tar.zst" => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
         "tar.lz4" | "tlz4" => Box::new(lz4_flex::frame::FrameDecoder::new(file)),
         _ => {
-            return Err(AppError::ArchiveError(format!(
-                "Unsupported extension: {ext}"
-            )));
+            return Err(AppError::ArchiveError(
+                format!("Unsupported extension: {ext}").into(),
+            ));
         }
     };
     Ok(tar::Archive::new(reader))
@@ -72,12 +72,12 @@ impl ArchiveProvider for TarArchiveProvider {
 
         for entry in archive
             .entries()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
         {
-            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let path = entry
                 .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let name = normalize_path(&path.to_string_lossy());
             if name.is_empty() {
                 continue;
@@ -120,12 +120,12 @@ impl ArchiveProvider for TarArchiveProvider {
         let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
         for entry in archive
             .entries()
-            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
         {
-            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let path = entry
                 .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             let name = normalize_path(&path.to_string_lossy());
             if name.is_empty() {
                 continue;
@@ -259,13 +259,13 @@ fn read_entry_limited(
 
     for entry in archive
         .entries()
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?
     {
-        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
         let name = {
             let p = entry
                 .path()
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             normalize_path(&p.to_string_lossy())
         };
         if name == path_str {
@@ -273,9 +273,9 @@ fn read_entry_limited(
         }
     }
 
-    Err(AppError::ArchiveError(format!(
-        "Entry not found: {path_str}"
-    )))
+    Err(AppError::ArchiveError(
+        format!("Entry not found: {path_str}").into(),
+    ))
 }
 
 #[cfg(test)]

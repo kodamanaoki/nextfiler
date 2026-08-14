@@ -177,10 +177,13 @@ pub trait ArchiveProvider: Send + Sync {
         entry_path: &Path,
         _limit: u64,
     ) -> Result<Vec<u8>, AppError> {
-        Err(AppError::ArchiveError(format!(
-            "bounded read is not supported by this archive provider: {}",
-            entry_path.display()
-        )))
+        Err(AppError::ArchiveError(
+            format!(
+                "bounded read is not supported by this archive provider: {}",
+                entry_path.display()
+            )
+            .into(),
+        ))
     }
 }
 

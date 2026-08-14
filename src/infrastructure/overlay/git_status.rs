@@ -32,7 +32,7 @@ use std::process::Command;
 
 use crate::application::item_model::OverlayCorner;
 use crate::application::overlay_provider::{OverlayProvider, OverlaySession};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileItem;
 use crate::domain::overlay_state::OverlayState;
 use crate::domain::virtual_path::VirtualPath;
@@ -73,8 +73,8 @@ impl OverlayProvider for GitStatusProvider {
             return Ok(None);
         };
         let Some(output) = run_git(path, &["status", "--porcelain=v1", "-z", "--", "."]) else {
-            return Err(AppError::Unknown(crate::fl!(
-                "error-detail-git-status-failed"
+            return Err(AppError::Unknown(ErrorDetail::key(
+                "error-detail-git-status-failed",
             )));
         };
         let states = fold_to_directory(&parse_porcelain_z(&output), &root, path);

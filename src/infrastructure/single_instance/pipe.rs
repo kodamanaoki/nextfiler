@@ -207,7 +207,7 @@ fn read_command(handle: HANDLE) -> Option<IpcCommand> {
 pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
     let json = cmd
         .serialize()
-        .map_err(|e| AppError::Unknown(format!("failed to serialize IPC command: {e}")))?;
+        .map_err(|e| AppError::Unknown(format!("failed to serialize IPC command: {e}").into()))?;
 
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..CLIENT_RETRIES {

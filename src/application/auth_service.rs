@@ -1,5 +1,5 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 pub struct AuthService {
@@ -111,15 +111,15 @@ impl AuthService {
                     }
                     Err(_) => {
                         *guard = None;
-                        return Err(AppError::AuthenticationError(crate::fl!(
-                            "error-detail-token-refresh-failed"
+                        return Err(AppError::AuthenticationError(ErrorDetail::key(
+                            "error-detail-token-refresh-failed",
                         )));
                     }
                 }
             }
         }
-        Err(AppError::AuthenticationError(crate::fl!(
-            "error-detail-not-signed-in"
+        Err(AppError::AuthenticationError(ErrorDetail::key(
+            "error-detail-not-signed-in",
         )))
     }
 
@@ -131,8 +131,8 @@ impl AuthService {
             match &*guard {
                 Some(token) => token.refresh_token.clone(),
                 None => {
-                    return Err(AppError::AuthenticationError(crate::fl!(
-                        "error-detail-not-signed-in"
+                    return Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-not-signed-in",
                     )));
                 }
             }
@@ -150,14 +150,14 @@ impl AuthService {
                 }
                 Err(_) => {
                     *self.lock_token()? = None;
-                    Err(AppError::AuthenticationError(crate::fl!(
-                        "error-detail-token-refresh-failed"
+                    Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-token-refresh-failed",
                     )))
                 }
             }
         } else {
-            Err(AppError::AuthenticationError(crate::fl!(
-                "error-detail-no-refresh-token"
+            Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-no-refresh-token",
             )))
         }
     }
@@ -176,8 +176,8 @@ impl AuthService {
                     token.refresh_token.clone()
                 }
                 None => {
-                    return Err(AppError::AuthenticationError(crate::fl!(
-                        "error-detail-not-signed-in"
+                    return Err(AppError::AuthenticationError(ErrorDetail::key(
+                        "error-detail-not-signed-in",
                     )));
                 }
             }
@@ -197,15 +197,15 @@ impl AuthService {
                 }
                 Err(e) => {
                     *self.lock_token()? = None; // 失敗時はセッション破棄
-                    Err(AppError::AuthenticationError(crate::fl!(
+                    Err(AppError::AuthenticationError(ErrorDetail::key_with(
                         "error-detail-background-refresh-failed",
-                        message = e.to_string()
+                        vec![("message", e.to_string())],
                     )))
                 }
             }
         } else {
-            Err(AppError::AuthenticationError(crate::fl!(
-                "error-detail-no-refresh-token"
+            Err(AppError::AuthenticationError(ErrorDetail::key(
+                "error-detail-no-refresh-token",
             )))
         }
     }

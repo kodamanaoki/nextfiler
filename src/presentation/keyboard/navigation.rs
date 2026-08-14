@@ -484,7 +484,11 @@ impl KeyboardHandler {
                 DialogHelper::show_error_message(
                     window,
                     &crate::fl!("smb-connect-dialog-title"),
-                    &crate::fl!("unc-connect-failed", message = e.to_string()),
+                    &crate::fl!(
+                        "unc-connect-failed",
+                        message =
+                            crate::presentation::error_notification::ErrorPresenter::localize(&e)
+                    ),
                 );
                 return Err(());
             }
@@ -512,7 +516,11 @@ impl KeyboardHandler {
                 DialogHelper::show_error_message(
                     window,
                     &crate::fl!("smb-connect-dialog-title"),
-                    &crate::fl!("unc-connect-failed", message = e.to_string()),
+                    &crate::fl!(
+                        "unc-connect-failed",
+                        message =
+                            crate::presentation::error_notification::ErrorPresenter::localize(&e)
+                    ),
                 );
                 Err(())
             }

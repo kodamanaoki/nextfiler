@@ -30,10 +30,10 @@ impl DpapiSecretStore {
         let encrypted = crate::infrastructure::dpapi_crypto::encrypt(secret.as_bytes())?;
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         }
         std::fs::write(&self.file_path, encrypted)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))
     }
 
     /// 保存済みの秘密文字列を復号して返す。未保存なら `None`。
@@ -42,10 +42,10 @@ impl DpapiSecretStore {
             return Ok(None);
         }
         let encrypted = std::fs::read(&self.file_path)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         let decrypted = crate::infrastructure::dpapi_crypto::decrypt(&encrypted)?;
         let secret = String::from_utf8(decrypted)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         Ok(Some(secret))
     }
 
@@ -53,7 +53,7 @@ impl DpapiSecretStore {
     pub fn clear(&self) -> Result<(), AppError> {
         if self.file_path.exists() {
             std::fs::remove_file(&self.file_path)
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         }
         Ok(())
     }

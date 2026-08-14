@@ -190,7 +190,7 @@ mod tests {
         }
         fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
             if let Some(message) = &self.forget_error {
-                return Err(AppError::InternalError(message.clone()));
+                return Err(AppError::InternalError(message.clone().into()));
             }
             self.disconnect(profile);
             self.forgotten

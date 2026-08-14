@@ -912,9 +912,12 @@ impl DirectoryListingController {
 
                 let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
                 let placeholder = if displays_failed_path {
-                    ViewPlaceholder::Error(
-                        crate::presentation::error_notification::ErrorPresenter::localize(&e),
-                    )
+                    // 解決済みの文字列ではなくキーと引数を渡す（#1652）。プレースホルダーは
+                    // 再描画のたびに読まれるので、ここで解決すると言語切り替えに追随しない。
+                    ViewPlaceholder::Error {
+                        key: e.message_key(),
+                        args: e.message_args(),
+                    }
                 } else {
                     // 移動失敗。表示は元のフォルダーのままなので、その確定状態へ戻す。
                     placeholder_for_displayed(tab)
@@ -1666,8 +1669,8 @@ mod tests {
         // 要因つきのエラー状態になっている（文言は i18n 未初期化ならキー、初期化済みなら訳文
         // だが、いずれにせよ空でない要因が載る）。
         match &*placeholder.lock().unwrap() {
-            ViewPlaceholder::Error(reason) => assert!(
-                !reason.is_empty(),
+            ViewPlaceholder::Error { key, args } => assert!(
+                !key.is_empty() && !args.is_empty(),
                 "エラー要因が空だと「読み込み中」との区別が付かない"
             ),
             other => panic!("expected Error placeholder, got {other:?}"),

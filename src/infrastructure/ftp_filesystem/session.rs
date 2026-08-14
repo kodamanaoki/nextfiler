@@ -207,7 +207,9 @@ fn authenticate(
         | Some(Credential::AccessKey { .. })
         | Some(Credential::Oauth(_)) => {
             return Err(AppError::AuthenticationError(
-                "FTP requires a username/password or anonymous login".to_string(),
+                "FTP requires a username/password or anonymous login"
+                    .to_string()
+                    .into(),
             ));
         }
     };
@@ -222,14 +224,14 @@ pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
         FtpError::ConnectionError(io) => AppError::Io(io),
         // TLS エラー（証明書 TOFU 拒否を含む）は認証系として明示する。
         FtpError::SecureError(msg) => {
-            AppError::AuthenticationError(format!("FTPS TLS error: {msg}"))
+            AppError::AuthenticationError(format!("FTPS TLS error: {msg}").into())
         }
         FtpError::UnexpectedResponse(resp) => map_response(resp),
         FtpError::BadResponse => AppError::Io(std::io::Error::new(
             ErrorKind::InvalidData,
             "invalid FTP response syntax",
         )),
-        FtpError::InvalidAddress(e) => AppError::InvalidPath(e.to_string()),
+        FtpError::InvalidAddress(e) => AppError::InvalidPath(e.to_string().into()),
         FtpError::DataConnectionAlreadyOpen => {
             AppError::Io(std::io::Error::other("FTP data connection already open"))
         }
@@ -245,7 +247,7 @@ fn map_response(resp: Response) -> AppError {
         // 最頻の「存在しない」に倒す。
         Status::FileUnavailable => classify_550(body),
         // 530: 未ログイン（認証失敗）。
-        Status::NotLoggedIn => AppError::AuthenticationError(body),
+        Status::NotLoggedIn => AppError::AuthenticationError(body.into()),
         other => AppError::Io(std::io::Error::other(format!(
             "FTP error ({other:?}): {body}"
         ))),

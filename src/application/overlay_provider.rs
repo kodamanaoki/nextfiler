@@ -281,7 +281,7 @@ mod tests {
                     states: self.states.clone(),
                 }))),
                 Ok(false) => Ok(None),
-                Err(()) => Err(AppError::Unknown("boom".to_string())),
+                Err(()) => Err(AppError::Unknown("boom".to_string().into())),
             }
         }
     }

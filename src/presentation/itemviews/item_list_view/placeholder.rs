@@ -14,6 +14,7 @@
 
 use super::*;
 
+use crate::domain::error::ErrorDetail;
 use crate::domain::file_system::FileType;
 use crate::presentation::glyph_icon;
 use windows::Win32::Graphics::Gdi::DT_CALCRECT;
@@ -33,8 +34,15 @@ pub enum ViewPlaceholder {
     EmptyFolder,
     /// 検索（`search://`）が完了してヒット 0 件だった。
     NoSearchResults,
-    /// 列挙が失敗した。文字列はローカライズ済みの要因（`AppError` 由来）。
-    Error(String),
+    /// 列挙が失敗した。要因は `AppError` の**メッセージキーと引数**で持つ（#1652）。
+    ///
+    /// 解決済みの文字列を持たないのは、**この値が再描画のたびに読まれる**から。文字列で
+    /// 持つと、言語を切り替えても古い言語のまま貼り付いたままになる（`AppError` そのものを
+    /// 持てないのは `io::Error` が `Clone + PartialEq` を満たさないため）。
+    Error {
+        key: &'static str,
+        args: Vec<(&'static str, ErrorDetail)>,
+    },
 }
 
 /// 実際に描くプレースホルダーの種別。[`resolve`] の判定結果。
@@ -70,7 +78,7 @@ pub(super) fn resolve(
     }
     match requested {
         ViewPlaceholder::Loading => return Some(PlaceholderVisual::Loading),
-        ViewPlaceholder::Error(_) => return Some(PlaceholderVisual::Error),
+        ViewPlaceholder::Error { .. } => return Some(PlaceholderVisual::Error),
         _ => {}
     }
     if filtered {
@@ -140,14 +148,17 @@ fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
         PlaceholderVisual::NoSearchResults => crate::fl!("placeholder-no-search-results"),
         PlaceholderVisual::NoFilterMatch => crate::fl!("placeholder-no-filter-match"),
         PlaceholderVisual::Error => {
+            // 要因は**ここで**解決する（#1652）。設定で言語を切り替えると再描画が走るので、
+            // 解決済みの文字列を持ち回らないかぎり外側と一緒に追随する。
             let reason = match requested {
-                ViewPlaceholder::Error(reason) => reason.as_str(),
-                _ => "",
+                ViewPlaceholder::Error { key, args } => {
+                    crate::presentation::error_notification::ErrorPresenter::localize_parts(
+                        key, args,
+                    )
+                }
+                _ => String::new(),
             };
-            crate::infrastructure::i18n::tr_args(
-                "placeholder-listing-error",
-                &[("reason", reason.to_string())],
-            )
+            crate::infrastructure::i18n::tr_args("placeholder-listing-error", &[("reason", reason)])
         }
     }
 }
@@ -262,6 +273,14 @@ pub(super) fn draw(
 mod tests {
     use super::*;
 
+    /// 判定（[`resolve`]）は要因の中身を見ないので、代表として権限エラーを 1 つ置く。
+    fn error_placeholder() -> ViewPlaceholder {
+        ViewPlaceholder::Error {
+            key: "error-permission-denied",
+            args: vec![("message", ErrorDetail::Raw("denied".to_string()))],
+        }
+    }
+
     /// 中身が 1 件でもあれば、どの状態でもプレースホルダーは出さない。
     #[test]
     fn resolve_stays_silent_while_items_are_visible() {
@@ -270,7 +289,7 @@ mod tests {
             ViewPlaceholder::Loading,
             ViewPlaceholder::EmptyFolder,
             ViewPlaceholder::NoSearchResults,
-            ViewPlaceholder::Error("denied".to_string()),
+            error_placeholder(),
         ] {
             assert_eq!(resolve(1, false, &requested), None, "{requested:?}");
             assert_eq!(
@@ -305,7 +324,7 @@ mod tests {
     /// `Error` はフィルターより優先する（失敗の事実の方が重要）。
     #[test]
     fn resolve_prefers_error_over_filter() {
-        let err = ViewPlaceholder::Error("access denied".to_string());
+        let err = error_placeholder();
         assert_eq!(resolve(0, false, &err), Some(PlaceholderVisual::Error));
         assert_eq!(resolve(0, true, &err), Some(PlaceholderVisual::Error));
     }
@@ -349,7 +368,7 @@ mod tests {
     /// 描画対象外にすると、そのタブは説明の無い空白になり「なぜ空か」が伝わらない。
     #[test]
     fn resolve_for_model_reports_error_even_without_model() {
-        let err = ViewPlaceholder::Error("access denied".to_string());
+        let err = error_placeholder();
         assert_eq!(
             resolve_for_model(None, &err),
             Some(PlaceholderVisual::Error)

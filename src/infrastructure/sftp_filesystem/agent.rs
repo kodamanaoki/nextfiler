@@ -128,10 +128,9 @@ where
             )),
         }
     }
-    Err(AppError::AuthenticationError(format!(
-        "no SSH agent available (tried {})",
-        failures.join("; ")
-    )))
+    Err(AppError::AuthenticationError(
+        format!("no SSH agent available (tried {})", failures.join("; ")).into(),
+    ))
 }
 
 /// 動作中の SSH エージェントへ接続する。優先順は [`endpoints`] のとおり。
@@ -267,10 +266,13 @@ mod tests {
         };
         match err {
             AppError::AuthenticationError(message) => {
-                assert!(message.contains(r"\\.\pipe\silent"), "{message}");
-                assert!(message.contains("Pageant"), "{message}");
+                assert!(
+                    message.to_string().contains(r"\\.\pipe\silent"),
+                    "{message}"
+                );
+                assert!(message.to_string().contains("Pageant"), "{message}");
                 assert_eq!(
-                    message.matches("did not respond").count(),
+                    message.to_string().matches("did not respond").count(),
                     2,
                     "both endpoints must be reported as timed out: {message}"
                 );

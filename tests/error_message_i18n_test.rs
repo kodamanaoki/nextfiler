@@ -296,40 +296,51 @@ fn match_bracket(masked: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// 走査する接頭辞。
+///
+/// `AppError::` だけでは足りない——payload が [`ErrorDetail`] になった今、詳細文は
+/// `ErrorDetail::Raw("…")` の形でも書ける。それを `AppError::` の外側のヘルパー関数
+/// （`smb_filesystem/connection.rs` の `detail()` が実例）へ置かれると素通りする。
+///
+/// [`ErrorDetail`]: nextfiler::domain::error::ErrorDetail
+const MARKERS: &[&str] = &["AppError::", "ErrorDetail::"];
+
 fn error_spans(lexed: &Lexed) -> Vec<ErrorSpan> {
-    const MARKER: &str = "AppError::";
     let masked = &lexed.masked;
     let bytes = masked.as_bytes();
     let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = masked[from..].find(MARKER) {
-        let at = from + rel;
-        from = at + MARKER.len();
-        let mut i = from;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
+    for marker in MARKERS {
+        let mut from = 0usize;
+        while let Some(rel) = masked[from..].find(marker) {
+            let at = from + rel;
+            from = at + marker.len();
+            let mut i = from;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let variant = format!("{marker}{}", &masked[from..i]);
+            if variant == *marker {
+                continue;
+            }
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || !matches!(bytes[i], b'(' | b'{') {
+                // 引数を取らないもの（`AppError::Unauthorized`、型注釈の `ErrorDetail`）。
+                continue;
+            }
+            let Some(close) = match_bracket(masked, i) else {
+                panic!("`{variant}` の括弧が閉じていない（走査器の不具合の可能性）");
+            };
+            out.push(ErrorSpan {
+                variant,
+                at,
+                start: i + 1,
+                end: close,
+            });
         }
-        let variant = masked[from..i].to_string();
-        if variant.is_empty() {
-            continue;
-        }
-        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || !matches!(bytes[i], b'(' | b'{') {
-            // 引数を取らないバリアント（`AppError::Unauthorized`）。中身が無いので対象外。
-            continue;
-        }
-        let Some(close) = match_bracket(masked, i) else {
-            panic!("`AppError::{variant}` の括弧が閉じていない（走査器の不具合の可能性）");
-        };
-        out.push(ErrorSpan {
-            variant,
-            at,
-            start: i + 1,
-            end: close,
-        });
     }
+    out.sort_by_key(|s| s.at);
     out
 }
 
@@ -411,6 +422,30 @@ fn violations_in(src: &str, tally: &mut Tally) -> Vec<(usize, String, String)> {
     out
 }
 
+/// 生成時にロケールを固定してしまう呼び出し。`AppError::…` / `ErrorDetail::…` の括弧の中に
+/// これがあると、詳細文が**作った時点の言語**で焼き付く（#1652 / PR #1655 のレビュー指摘）。
+const EAGER_RESOLVERS: &[&str] = &["crate::fl!", "i18n::tr(", "i18n::tr_args("];
+
+/// 1 ファイルぶんの「生成時解決」を集める。
+fn eager_resolutions_in(src: &str) -> Vec<(usize, String, String)> {
+    let lexed = lex(src);
+    let mut out = Vec::new();
+    for span in error_spans(&lexed) {
+        // `masked` は文字列・コメントを潰してあるので、コメント中の例示には反応しない。
+        let body = &lexed.masked[span.start..span.end];
+        for call in EAGER_RESOLVERS {
+            if body.contains(call) {
+                out.push((
+                    line_of(src, span.at),
+                    span.variant.clone(),
+                    (*call).to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 1. 本題: リポジトリに違反が無いこと
 // ---------------------------------------------------------------------------
@@ -428,7 +463,7 @@ fn app_error_payloads_carry_no_japanese_literals() {
         for (line, variant, value) in violations_in(&src, &mut tally) {
             count += 1;
             report.push_str(&format!(
-                "  {}:{}  AppError::{}  {:?}\n",
+                "  {}:{}  {}  {:?}\n",
                 rel(&path),
                 line,
                 variant,
@@ -440,7 +475,7 @@ fn app_error_payloads_carry_no_japanese_literals() {
     assert!(
         count == 0,
         "AppError の payload に日本語リテラルが {count} 件ある。カタログのキー\n\
-         （`error-detail-*`）を足して `crate::fl!(\"…\")` の戻り値を渡すこと。\n\
+         （`error-detail-*`）を足して `ErrorDetail::key(\"…\")` を渡すこと。\n\
          payload は本文へ素のまま差し込まれるので、直書きすると en ロケールでも日本語が出る:\n{report}"
     );
 
@@ -461,6 +496,43 @@ fn app_error_payloads_carry_no_japanese_literals() {
         tally.literals_in_spans >= 150,
         "span 内の文字列リテラルが {} 件しか取れていない。リテラル抽出が壊れている",
         tally.literals_in_spans
+    );
+}
+
+/// 詳細文を**生成時に解決していない**こと（#1652 / PR #1655 のレビュー指摘）。
+///
+/// `tests/error_locale_deferral_test.rs` は仕組み（`ErrorDetail` を運んで表示時に解決する）を
+/// 固定するが、**本番の構築箇所がその仕組みを使っているか**までは見ない——`ErrorDetail` を
+/// 直接組み立てて確かめているので、`AppError::…(crate::fl!("…"))` と書いた箇所が 1 つ増えても
+/// 緑のままになる。ここが実コード側の等式で、両方そろって初めて「生成時に固定しない」が守れる。
+#[test]
+fn app_error_payloads_are_not_resolved_at_construction_time() {
+    let mut report = String::new();
+    let mut count = 0usize;
+    let mut files = 0usize;
+
+    for path in rust_files() {
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} を読めない: {e}", path.display()));
+        files += 1;
+        for (line, variant, call) in eager_resolutions_in(&src) {
+            count += 1;
+            report.push_str(&format!(
+                "  {}:{}  {}  {}\n",
+                rel(&path),
+                line,
+                variant,
+                call
+            ));
+        }
+    }
+
+    assert!(files >= 400, "走査した .rs が {files} 件しかない");
+    assert!(
+        count == 0,
+        "生成時にロケールを固定している箇所が {count} 件ある。`ErrorDetail::key` /\n\
+         `key_with` でキーと引数のまま運び、解決は `ErrorPresenter::localize` に任せること\n\
+         （生成と表示の間に言語が変わると、外側だけが新しい言語になって混在する）:\n{report}"
     );
 }
 
@@ -487,10 +559,10 @@ fn violations(src: &str) -> Vec<(String, String)> {
 
 #[test]
 fn scanner_flags_a_plain_literal() {
-    let src = r#"fn f() { Err(AppError::Unknown("失敗".to_string())) }"#;
+    let src = r#"fn f() { Err(AppError::Unknown("失敗".to_string().into())) }"#;
     assert_eq!(
         violations(src),
-        vec![("Unknown".to_string(), "失敗".to_string())]
+        vec![("AppError::Unknown".to_string(), "失敗".to_string())]
     );
 }
 
@@ -498,10 +570,13 @@ fn scanner_flags_a_plain_literal() {
 fn scanner_flags_a_literal_inside_format() {
     // #1652 の起票時の計測は `AppError::…(` 直後のリテラルしか見ておらず、この形を数え落として
     // いた。span 全体を見るのはこれを拾うため。
-    let src = r#"AppError::ArchiveError(format!("展開に失敗: {e}"))"#;
+    let src = r#"AppError::ArchiveError(format!("展開に失敗: {e}").into())"#;
     assert_eq!(
         violations(src),
-        vec![("ArchiveError".to_string(), "展開に失敗: {e}".to_string())]
+        vec![(
+            "AppError::ArchiveError".to_string(),
+            "展開に失敗: {e}".to_string()
+        )]
     );
 }
 
@@ -513,7 +588,7 @@ fn scanner_flags_a_literal_in_a_struct_variant() {
     assert_eq!(
         violations(src),
         vec![(
-            "SmbConnectionError".to_string(),
+            "AppError::SmbConnectionError".to_string(),
             "共有名が見つかりません".to_string()
         )]
     );
@@ -521,10 +596,10 @@ fn scanner_flags_a_literal_in_a_struct_variant() {
 
 #[test]
 fn scanner_flags_a_raw_string_literal() {
-    let src = r##"AppError::Unknown(r#"失敗"#.to_string())"##;
+    let src = r##"AppError::Unknown(r#"失敗"#.to_string().into())"##;
     assert_eq!(
         violations(src),
-        vec![("Unknown".to_string(), "失敗".to_string())]
+        vec![("AppError::Unknown".to_string(), "失敗".to_string())]
     );
 }
 
@@ -557,7 +632,7 @@ fn scanner_does_not_treat_a_lifetime_as_a_char_literal() {
     let src = r#"fn f<'a>(s: &'a str) { AppError::Unknown("失敗".into()); }"#;
     assert_eq!(
         violations(src),
-        vec![("Unknown".to_string(), "失敗".to_string())]
+        vec![("AppError::Unknown".to_string(), "失敗".to_string())]
     );
 }
 
@@ -572,14 +647,14 @@ fn scanner_does_not_count_brackets_inside_literals() {
 
 #[test]
 fn scanner_handles_nested_error_construction() {
-    let src = r#"AppError::Unknown(format!("{}", AppError::Unknown("失敗".into())))"#;
+    let src = r#"AppError::Unknown(format!("{}", AppError::Unknown("失敗".into())).into())"#;
     // 外側と内側で 2 回数える（同じリテラルが両方の span に入る）。取りこぼさないことが要件で、
     // 重複して報告されるのは実害が無い。
     assert_eq!(
         violations(src),
         vec![
-            ("Unknown".to_string(), "失敗".to_string()),
-            ("Unknown".to_string(), "失敗".to_string()),
+            ("AppError::Unknown".to_string(), "失敗".to_string()),
+            ("AppError::Unknown".to_string(), "失敗".to_string()),
         ]
     );
 }

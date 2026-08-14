@@ -50,7 +50,7 @@ impl AuthTokenProvider for StaticTokenProvider {
 
     fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
         Err(AppError::AuthenticationError(
-            "StaticTokenProvider does not refresh".to_string(),
+            "StaticTokenProvider does not refresh".to_string().into(),
         ))
     }
 }

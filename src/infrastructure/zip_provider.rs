@@ -67,7 +67,7 @@ impl ZipArchiveProvider {
     ) -> Result<Vec<u8>, AppError> {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         let code_page = self.code_page_for(archive_path);
@@ -85,8 +85,9 @@ impl ZipArchiveProvider {
             }
         }
 
-        let index = found_index
-            .ok_or_else(|| AppError::ArchiveError(format!("entry not found: {}", path_str)))?;
+        let index = found_index.ok_or_else(|| {
+            AppError::ArchiveError(format!("entry not found: {}", path_str).into())
+        })?;
         // 預かっている鍵があれば使う。無ければ `by_index` が「鍵が要る」で落ちるので、
         // それを型に載せ替えて返す（[`Self::password`] の doc を参照。ここでは尋ねない）。
         let file = match self.password.password_for(archive_path) {
@@ -121,7 +122,7 @@ impl ArchiveProvider for ZipArchiveProvider {
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
         let mut entries = Vec::new();
         let code_page = self.code_page_for(archive_path);
 
@@ -133,7 +134,7 @@ impl ArchiveProvider for ZipArchiveProvider {
             // それは暗号化されていない。
             let file = archive
                 .by_index_raw(i)
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
             // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
             // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
             let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), code_page);
@@ -172,7 +173,7 @@ impl ArchiveProvider for ZipArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let mut archive =
-            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         // 1. パス正規化と検索プレフィックスの生成
         let target_dir = zip_utils::normalize_path(&internal_path.to_string_lossy());

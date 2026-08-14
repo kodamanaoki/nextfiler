@@ -41,7 +41,9 @@ fn read_raw_file_names(path: &Path) -> Result<Vec<(Vec<u8>, bool)>, AppError> {
     let mut sig = [0u8; 4];
     f.read_exact(&mut sig).map_err(AppError::Io)?;
     if &sig != b"MSCF" {
-        return Err(AppError::ArchiveError("Not a valid CAB file".to_string()));
+        return Err(AppError::ArchiveError(
+            "Not a valid CAB file".to_string().into(),
+        ));
     }
 
     // coffFiles (offset 16): 最初の CFFILE エントリへのオフセット
@@ -131,7 +133,8 @@ fn collect_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppErro
     let raw_names = read_raw_file_names(archive_path)?;
 
     let file = File::open(archive_path).map_err(AppError::Io)?;
-    let cabinet = cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    let cabinet =
+        cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     let mut entries = Vec::new();
     let mut name_idx = 0;
@@ -291,7 +294,8 @@ fn read_entry_limited(
     // 正しくデコードした名前から、cab クレートが内部で保持するロッシー変換名を特定する
     let cab_internal_name = {
         let file = File::open(archive_path).map_err(AppError::Io)?;
-        let cabinet = cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        let cabinet =
+            cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
         let mut found: Option<String> = None;
         let mut idx = 0;
@@ -309,7 +313,7 @@ fn read_entry_limited(
         }
 
         let name = found.ok_or_else(|| {
-            AppError::ArchiveError(format!("File not found in archive: {}", target_path))
+            AppError::ArchiveError(format!("File not found in archive: {}", target_path).into())
         })?;
 
         // OEM エンコーディングの lossy 変換後に同じ内部名になるファイルが複数存在すると
@@ -320,21 +324,25 @@ fn read_entry_limited(
             .filter(|fe| fe.name() == name)
             .count();
         if duplicate_count > 1 {
-            return Err(AppError::ArchiveError(format!(
-                "Cannot read '{}': OEM-encoded names collide after UTF-8 conversion",
-                target_path
-            )));
+            return Err(AppError::ArchiveError(
+                format!(
+                    "Cannot read '{}': OEM-encoded names collide after UTF-8 conversion",
+                    target_path
+                )
+                .into(),
+            ));
         }
 
         name
     };
 
     let file = File::open(archive_path).map_err(AppError::Io)?;
-    let mut cabinet = cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    let mut cabinet =
+        cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     let reader = cabinet
         .read_file(&cab_internal_name)
-        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+        .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
     read_prefix(reader, limit)
 }

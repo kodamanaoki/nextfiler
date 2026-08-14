@@ -30,7 +30,7 @@ pub fn password_error(
             AppError::ArchivePasswordRequired(name)
         }
         ZipError::InvalidPassword => AppError::ArchivePasswordIncorrect(name),
-        other => AppError::ArchiveError(other.to_string()),
+        other => AppError::ArchiveError(other.to_string().into()),
     }
 }
 

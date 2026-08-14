@@ -1,4 +1,4 @@
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorDetail};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{NO_ERROR, WIN32_ERROR};
@@ -150,26 +150,32 @@ pub(super) fn is_share_connected(unc_path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `{$path}` に接続先 UNC を差し込む詳細文。**ここでは解決しない**（#1652）——表示までの間に
+/// 言語が切り替わると、外側の `error-smb-connection` だけが新しい言語になって混在する。
+fn detail(key: &'static str, unc_path: &str) -> ErrorDetail {
+    ErrorDetail::key_with(key, vec![("path", unc_path.to_string())])
+}
+
 pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
     match error.0 {
         // ERROR_ACCESS_DENIED
         5 => AppError::SmbConnectionError {
-            message: crate::fl!("error-detail-smb-access-denied", path = context),
+            message: detail("error-detail-smb-access-denied", context),
             win32_code: Some(5),
         },
         // ERROR_BAD_NETPATH
         53 => AppError::SmbConnectionError {
-            message: crate::fl!("error-detail-smb-server-unreachable", path = context),
+            message: detail("error-detail-smb-server-unreachable", context),
             win32_code: Some(53),
         },
         // ERROR_NETNAME_DELETED
         64 => AppError::SmbConnectionError {
-            message: crate::fl!("error-detail-smb-session-disconnected", path = context),
+            message: detail("error-detail-smb-session-disconnected", context),
             win32_code: Some(64),
         },
         // ERROR_BAD_NET_NAME
         67 => AppError::SmbConnectionError {
-            message: crate::fl!("error-detail-smb-share-not-found", path = context),
+            message: detail("error-detail-smb-share-not-found", context),
             win32_code: Some(67),
         },
         // ERROR_SEM_TIMEOUT
@@ -182,18 +188,16 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
         },
         // ERROR_NETWORK_UNREACHABLE
         1231 => AppError::SmbConnectionError {
-            message: crate::fl!("error-detail-smb-network-unreachable", path = context),
+            message: detail("error-detail-smb-network-unreachable", context),
             win32_code: Some(1231),
         },
         code => AppError::SmbConnectionError {
             // `code` は文字列で渡す。数値のまま渡すと Fluent の数値整形に載り、桁区切りが
             // 入る実装へ変わった瞬間にエラーコードが `2,147,943,568` のように化ける
-            // （現行の fluent-bundle では入らないことを実測済み）。`message_args()` も
-            // 引数はすべて `String` で揃えてある。
-            message: crate::fl!(
+            // （現行の fluent-bundle では入らないことを実測済み）。
+            message: ErrorDetail::key_with(
                 "error-detail-smb-other",
-                code = code.to_string(),
-                path = context
+                vec![("code", code.to_string()), ("path", context.to_string())],
             ),
             win32_code: Some(code),
         },

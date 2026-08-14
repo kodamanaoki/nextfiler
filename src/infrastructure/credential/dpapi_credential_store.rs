@@ -42,7 +42,7 @@ impl DpapiCredentialStore {
             return Ok(None);
         }
         let encrypted = std::fs::read(&self.file_path)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         let decrypted = crate::infrastructure::dpapi_crypto::decrypt(&encrypted)?;
         Ok(Some(decrypted))
     }
@@ -51,14 +51,14 @@ impl DpapiCredentialStore {
 impl CredentialStore for DpapiCredentialStore {
     fn save(&self, credential: &Credential) -> Result<(), AppError> {
         let json = serde_json::to_vec(credential)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         let encrypted = crate::infrastructure::dpapi_crypto::encrypt(&json)?;
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         }
         std::fs::write(&self.file_path, encrypted)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))
     }
 
     fn load(&self) -> Result<Option<Credential>, AppError> {
@@ -66,14 +66,14 @@ impl CredentialStore for DpapiCredentialStore {
             return Ok(None);
         };
         let credential = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         Ok(Some(credential))
     }
 
     fn delete(&self) -> Result<(), AppError> {
         if self.file_path.exists() {
             std::fs::remove_file(&self.file_path)
-                .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
         }
         Ok(())
     }
