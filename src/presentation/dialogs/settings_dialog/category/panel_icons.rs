@@ -108,6 +108,28 @@ fn text_to_extensions(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// 入力された閾値を保存値へ丸める。
+///
+/// 保存値と実際に効く値を揃えるため、書き出し側でもクランプする（読み出し側の
+/// [`IconTuning::from_config`](crate::application::icon_tuning::IconTuning::from_config) と
+/// 同じ定数を見る）。手で書いた config を守るために読み出し側のクランプも残す。
+///
+/// **`0` はクランプせず素通しする。** 「無効」の表明なので、下限へ丸めると 0 と書いた利用者に
+/// 50ms の閾値が効いてしまう。
+///
+/// `write_to_config` の中に直接書かず関数へ出してあるのは、`write_to_config` が HWND を要求して
+/// テストから呼べないため。中に置いたままだとテスト側で丸め方を書き写すことになり、
+/// **実装のクランプを外しても書き写しのほうが緑を出し続ける**（変異検証で実際に素通りした）。
+fn clamp_timeout(typed: Option<u32>) -> Option<u32> {
+    typed.map(|ms| {
+        if ms == 0 {
+            0
+        } else {
+            ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        }
+    })
+}
+
 /// 保存済みモード文字列をコンボの選択 index にする。未知の文字列は既定（通常）へ倒れる
 /// （[`IconMode::from_config_str`] と同じ扱い）。
 fn mode_index(mode: Option<&str>) -> usize {
@@ -258,17 +280,7 @@ impl SettingsPanel for IconsPanel {
             .copied()
             .unwrap_or_default();
         icons.mode = Some(mode.as_config_str().to_string());
-        // 保存値と実際に効く値を揃えるため、ここでもクランプする（読み出し側の
-        // `IconTuning::from_config` と同じ定数を見る）。手で書いた config を守るために
-        // 読み出し側のクランプも残す。**`0` はクランプせず素通しする**——「無効」の表明で、
-        // 下限へ丸めると 0 と書いた利用者に 50ms の閾値が効いてしまう。
-        icons.timeout_ms = read_number(self.timeout).map(|ms| {
-            if ms == 0 {
-                0
-            } else {
-                ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
-            }
-        });
+        icons.timeout_ms = clamp_timeout(read_number(self.timeout));
         icons.simple_extensions = Some(text_to_extensions(&read_edit(self.extensions)));
         config.icons = Some(icons);
     }
@@ -419,13 +431,7 @@ mod tests {
             (Some(MAX_TIMEOUT_MS + 1), Some(MAX_TIMEOUT_MS)),
             (None, None),
         ] {
-            let written = typed.map(|ms| {
-                if ms == 0 {
-                    0
-                } else {
-                    ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
-                }
-            });
+            let written = clamp_timeout(typed);
             let effective = tuning_of(IconConfig {
                 timeout_ms: written,
                 ..Default::default()
