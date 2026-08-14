@@ -81,11 +81,6 @@ impl CodePageDecoder {
         }
     }
 
-    /// このコードページの番号。
-    pub fn code_page(&self) -> u32 {
-        self.code_page
-    }
-
     /// `b` が 2 バイト文字の先行バイトか。
     pub fn is_lead_byte(&self, b: u8) -> bool {
         self.lead_ranges
