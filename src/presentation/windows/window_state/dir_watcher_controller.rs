@@ -250,6 +250,13 @@ impl DirWatcherController {
     ///
     /// [`path_presence`]: crate::presentation::utils::path_presence
     pub fn handle_self_deletion(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
+        // 自動更新の一時停止中は畳まない (#1375、PR#1640 レビュー P2)。**停止した瞬間に監視を
+        // 落としても、直前に投函された `FsChanged` はキューに残っている。** それをそのまま
+        // 処理すると、「停止中」と出したあとでペインが祖先へ勝手に移動する。取りこぼした変更は
+        // 再開時の resync が拾う。
+        if state.ui.watch.is_paused() {
+            return false;
+        }
         // 非ローカル表示は対象外（クラウド/アーカイブ/Shell）。
         let Some(current) = DirWatcherController::watched_local_path(state, pane_index) else {
             return false;
@@ -548,6 +555,16 @@ impl DirWatcherController {
         fallback: Option<VirtualPath>,
     ) {
         use crate::presentation::windows::window_state::folder_existence;
+
+        // 自動更新の一時停止中は結果ごと捨てる (#1375、PR#1640 レビュー P2)。**確認は停止の前に
+        // 走り出していることがある**——判定はネットワークドライブで数十秒かかりうるので
+        // （#1198 の実測 47.6s）、`panes_to_probe` で新規の確認を止めても、走行中のものが
+        // 停止後に着地する。そのまま処理すると「停止中」と出したあとでペインが祖先へ勝手に
+        // 移動する。引換券はワーカーが投函前に落としているのでここで解放するものは無い。
+        // 取りこぼした要求（`mark_pending`）は印のまま残し、再開後の確認で拾い直す。
+        if state.ui.watch.is_paused() {
+            return;
+        }
 
         let probed_current = DirWatcherController::current_pane_path(state, pane_index)
             .is_some_and(|current| current.to_canonical_url() == path.to_canonical_url());
@@ -1305,6 +1322,136 @@ mod tests {
             None,
             "列挙中は件数を「分からない」として扱う"
         );
+    }
+
+    // ---- 一時停止の**前に**走り出した完了（PR#1640 レビュー P2）--------------------
+    //
+    // 停止した瞬間に監視も確認も止まるが、**それ以前に走り出したものは着地する**——投函済みの
+    // `FsChanged` はキューに残り、存在確認はネットワークドライブで数十秒かかりうる（#1198 の
+    // 実測 47.6s）。着地した結果をそのまま処理すると、「停止中」と出したあとでペインが祖先へ
+    // 勝手に移動する。**捨てて再開時の resync に委ねる**のが正しい。
+    //
+    // 差分適用（`FsEventsStatted` / `TreeFsEventsStatted`）は既に落ちる。一覧は
+    // `statted_batch_is_current` が「同じ監視先が張られているか」を見ており、停止で監視が
+    // 落ちた時点で当たらない。ツリーは子取り付け世代が監視と一緒に落ちるため世代照合で外れる。
+    // ここではペインを動かす 2 経路だけを塞ぐ。
+
+    /// 停止中に届いた存在確認の結果でペインを動かさない (#1375)。
+    ///
+    /// 対照（停止していなければ祖先へ移る）と対にして見る。片方だけだと、そもそも移動しない
+    /// 設定になっているだけの「何も起きないから緑」を掴む。
+    #[test]
+    fn a_probe_result_landing_after_the_pause_does_not_move_the_pane() {
+        let ancestor = VirtualPath::from_physical(PathBuf::from("C:\\"));
+        let gone = PathBuf::from("C:\\nextfiler-1375-gone");
+
+        // 対照: 停止していなければ、消えていた場所の結果で祖先への列挙が投入される。
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(gone.clone()));
+        DirWatcherController::handle_existence_probed(
+            &mut state,
+            window,
+            0,
+            VirtualPath::from_physical(gone.clone()),
+            Some(ancestor.clone()),
+        );
+        assert!(
+            in_flight_listing(&state),
+            "前提: 停止していなければ祖先へ移る"
+        );
+
+        // 本題: 一時停止中は同じ結果でも動かない。
+        let mut paused = create_test_state();
+        enable_role_resolve_jobs(&mut paused);
+        paused.ui.watch.toggle_paused();
+        paused.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(gone.clone()));
+        DirWatcherController::handle_existence_probed(
+            &mut paused,
+            window,
+            0,
+            VirtualPath::from_physical(gone),
+            Some(ancestor),
+        );
+        assert!(
+            !in_flight_listing(&paused),
+            "停止中に着地した確認結果でペインを動かしてはいけない"
+        );
+    }
+
+    /// 停止中に届いた `FsChanged` で自己削除を畳まない (#1375)。
+    ///
+    /// 監視は停止時に落ちるが、**その直前に投函された通知はキューに残る**。
+    #[test]
+    fn a_fs_changed_landing_after_the_pause_does_not_fold_the_pane() {
+        let gone = PathBuf::from("C:\\nextfiler-1375-does-not-exist");
+
+        // 対照: 停止していなければ、消えている表示フォルダーは畳まれる。
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(gone.clone()));
+        assert!(
+            DirWatcherController::handle_self_deletion(&mut state, window, 0),
+            "前提: 停止していなければ消えた表示フォルダーは畳まれる"
+        );
+
+        // 本題: 一時停止中は畳まない（取りこぼしは再開時の resync が拾う）。
+        let mut paused = create_test_state();
+        enable_role_resolve_jobs(&mut paused);
+        paused.ui.watch.toggle_paused();
+        paused.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(gone));
+        assert!(
+            !DirWatcherController::handle_self_deletion(&mut paused, window, 0),
+            "停止中に着地した通知でペインを動かしてはいけない"
+        );
+        assert!(!in_flight_listing(&paused));
+    }
+
+    /// 停止中に届いた stat 結果は一覧へ当たらない (#1375、PR#1640 レビュー P2)。
+    ///
+    /// これは専用のガードではなく、`statted_batch_is_current` の「同じ監視先が張られているか」が
+    /// 停止（＝監視が落ちる）で外れることによる。**その性質に依存していることを固定する**ため、
+    /// stat 失敗＝本来ならフル再列挙へ倒れる結果を使う（当たっていれば `in_flight_listing` が立つ）。
+    #[test]
+    fn a_statted_batch_landing_after_the_pause_is_dropped() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        attach_watcher(&mut state, Vec::new());
+        let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
+        let result = statted_result(&state, "C:\\", view_id);
+
+        // 停止して監視を落とす（本番と同じ経路）。
+        state.ui.watch.toggle_paused();
+        DirWatcherController::reapply_watch_policy(&mut state, HWND(std::ptr::null_mut()));
+        assert!(
+            state.ui.dir_watchers.first().is_some_and(Option::is_none),
+            "前提: 停止で監視が落ちている"
+        );
+
+        DirWatcherController::handle_fs_events_statted(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            result,
+        );
+        assert!(
+            !in_flight_listing(&state),
+            "停止中に着地した stat 結果は当てない（フォールバックの再列挙も起こさない）"
+        );
+        assert!(!stat_in_flight(&state), "捨てる場合も印は下ろす");
     }
 
     /// 一時停止中は表示中フォルダーの存在確認も起こさない (#1375)。
