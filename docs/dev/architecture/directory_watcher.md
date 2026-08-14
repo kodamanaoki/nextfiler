@@ -269,6 +269,14 @@ UI スレッド
 | 起こす場所 | 1 秒周期の `WM_TIMER` | 列挙完了（`handle_list_dir_complete`）— 再列挙 (`Replace`) の成功時と、表示中パスの列挙が「確かに無い」で失敗したとき |
 | 「確かに無い」 | `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_INVALID_NAME` / `ERROR_INVALID_DRIVE` | `AppError::PathNotFound`（各 FS が HTTP 404 や `NoSuchFile` から落とす） |
 
+起こし方は FS の種類で分けているが、**右列の引き金（列挙の失敗が「確かに無い」だったとき）自体は FS で
+ゲートしていない**。ローカル FS も `AppError::PathNotFound` を返すようになったので（#1673。それ以前は
+HRESULT の比較を誤っていて `AppError::Io` ＝ `Unknown` にしか落ちず、この引き金は事実上ローカルでは
+引かれなかった）、上の `handle_self_deletion` が畳まなかった場合はローカルでもここへ来る。祖先探索が
+ドライブルート（`C:\`）に達すると `FindFirstFileW` はルートを検索できず `Unknown` になるので、そこで
+打ち切られる——ルートを `Missing` と読んで通り過ぎないよう、ローカル FS の `get_item` は
+`path.exists()` が真なら `PathNotFound` を名乗らない。
+
 周期タイマーに載せないのは、判定 1 回がサービスへの往復になるため。ペインの数だけ毎秒 API を叩くことに
 なり、クォータとレート制限を焼く。逆に列挙完了で起こせば、ファイル操作の完了（`refresh_ui_after_op` →
 全ペイン再列挙）と F5 が拾われ、通常のナビゲーション（`Push`/`Back`/`Forward`）では往復が増えない。
