@@ -349,7 +349,7 @@ fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
     if state.mode == ViewMode::Grid {
         let cell = state.layouter.cell_rect(index)?;
         let label = renderer::grid_label_rect(state, cell);
-        let height = grid_edit_height(state.dpi, state.label_line_height);
+        let height = grid_edit_height(state.dpi, state.label.line_height());
         return Some(RECT {
             left: label.left - pad,
             top: label.top,

@@ -23,7 +23,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
             state.icon_size,
-            state.label_line_height,
+            state.label.line_height(),
         );
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics
@@ -64,7 +64,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
             state.icon_size,
-            state.label_line_height,
+            state.label.line_height(),
         );
         // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
@@ -212,7 +212,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
             state.icon_size,
-            state.label_line_height,
+            state.label.line_height(),
         );
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         state.headers = metrics

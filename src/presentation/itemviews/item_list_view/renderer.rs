@@ -943,7 +943,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
                         // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
                         SetTextColor(hdc, name_text);
-                        draw_name_text(hdc, &roles.name, geom.text, roles.is_dir);
+                        draw_name_text(hdc, state, &roles.name, geom.text, roles.is_dir);
                         SetTextColor(hdc, cell_text);
                     }
                 } else {
@@ -1186,7 +1186,8 @@ fn draw_grid_cell(
         SetTextColor(hdc, label_color);
         // 名前列と同じ規則で拡張子を残す（#1554）。矩形はインラインリネーム（#899）の `EDIT` と
         // 共有しているので動かさず、詰めるのは文字列だけ。
-        let fitted = fit_name_for_width(
+        let fitted = fit_name_cached(
+            state,
             hdc,
             &roles.name,
             label_rect.right - label_rect.left,
@@ -1489,7 +1490,7 @@ pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
         left: cell.x + pad,
         top,
         right: cell.x + cell.width - pad,
-        bottom: top + state.label_line_height.max(1),
+        bottom: top + state.label.line_height().max(1),
     }
 }
 
@@ -1687,16 +1688,46 @@ fn fit_name_for_width(
     })
 }
 
+/// [`fit_name_for_width`] をフォント世代のキャッシュ越しに引く（#1625）。描画からはこちらを使う。
+///
+/// 二分探索の 1 回 1 回が `DrawTextW` で、日本語はフォントリンク（`Segoe UI Variable Text` →
+/// `Yu Gothic UI`）を通るため 1 回 85.7µs（96 DPI・実測）。枠に収まらない日本語名 1 件で 324µs、
+/// 可視セルが数百ある `WM_PAINT` では数十 ms になる。同じフォント・同じ幅・同じ名前なら結果は
+/// 変わらないので覚えておく。
+///
+/// `is_dir` はそのまま渡す。フォルダーを弾くのは [`LabelLayout::fitted`] 側で、そこが**キャッシュ
+/// へ触れる前**の唯一の門番になっている（ここで先に弾くと、門番が 2 つに割れて片方を外しても
+/// テストが緑のまま通る）。
+///
+/// [`LabelLayout::fitted`]: super::label_layout::LabelLayout::fitted
+fn fit_name_cached(
+    state: &ViewState,
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    name: &str,
+    width: i32,
+    is_dir: bool,
+) -> Option<String> {
+    state.label.fitted(name, width, is_dir, || {
+        fit_name_for_width(hdc, name, width, is_dir)
+    })
+}
+
 /// 名前列のテキストを描く（#1470）。
 ///
 /// 詰めるのは文字列だけで矩形は変えない。名前セルの矩形はインラインリネーム（#899 / #1050）の
 /// `EDIT` と共有しているので、ここを動かすと編集枠がずれる。`DT_END_ELLIPSIS` は付けたままに
 /// して、はみ出しではなく省略へ倒す保険にする。
-fn draw_name_text(hdc: windows::Win32::Graphics::Gdi::HDC, name: &str, rect: RECT, is_dir: bool) {
+fn draw_name_text(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    name: &str,
+    rect: RECT,
+    is_dir: bool,
+) {
     if rect.right <= rect.left {
         return;
     }
-    let fitted = fit_name_for_width(hdc, name, rect.right - rect.left, is_dir);
+    let fitted = fit_name_cached(state, hdc, name, rect.right - rect.left, is_dir);
     draw_text(hdc, fitted.as_deref().unwrap_or(name), rect, false);
 }
 
