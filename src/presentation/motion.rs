@@ -22,6 +22,9 @@
 //! - `SPI_GETCLIENTAREAANIMATION` が false（「Windows でアニメーションを表示する」オフ／
 //!   「視覚効果を減らす」）なら全フェードを省いて即時切替へ戻す。値は [`animations_enabled`] に
 //!   1 か所だけ持ち、`WM_SETTINGCHANGE` から [`refresh_from_system`] で更新する。
+//! - アプリ設定 `[theme] animations = "off"`（#1421）でも同じく省く。OS の設定を変えずに
+//!   アプリだけ止めたい場合の逃げ道で、[`set_app_animations`] から流し込む。両者は独立した
+//!   写しで、[`animations_enabled`] がその論理積を返す。
 //! - ハイコントラスト（#905）でも省く。HC の hover は「面」ではなく 1px 枠で表されるので、
 //!   枠の色を補間しても淡く現れる代わりに**違う色の枠**が出るだけでフェードにならない。
 //!   判定は [`fade_enabled`]。
@@ -30,7 +33,7 @@ pub mod window_fade;
 
 pub use window_fade::WindowHoverFade;
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::COLORREF;
 
@@ -344,10 +347,24 @@ const ANIM_UNKNOWN: u8 = 2;
 /// 書き手は [`refresh_from_system`] と初回読み取りのみ。
 static ANIMATIONS: AtomicU8 = AtomicU8::new(ANIM_UNKNOWN);
 
-/// クライアント領域のアニメーションが有効か（`SPI_GETCLIENTAREAANIMATION` の現在値）。
+/// アプリ設定（`[theme] animations`, #1421）の写し。既定は有効＝システム設定に従う。
 ///
-/// 初回だけシステムへ問い合わせ、以後は `WM_SETTINGCHANGE` で更新された値を返す。
+/// システム側と**別の変数**に持つ。1 つに畳むと `WM_SETTINGCHANGE` の
+/// [`refresh_from_system`] がアプリ設定を上書きしてしまい、OS のアクセント変更ひとつで
+/// 「切ったはずのアニメーションが復活する」。書き手は [`set_app_animations`] だけ。
+static APP_ANIMATIONS: AtomicBool = AtomicBool::new(true);
+
+/// アニメーションを動かしてよいか。**システム設定とアプリ設定の論理積**。
+///
+/// システム値は初回だけ問い合わせ、以後は `WM_SETTINGCHANGE` で更新された写しを返す。
+/// アプリ値は `[theme] animations`（#1421）を `LayoutController::apply_theme_all` が
+/// [`set_app_animations`] で流し込む。
 pub fn animations_enabled() -> bool {
+    APP_ANIMATIONS.load(Ordering::Relaxed) && system_animations_enabled()
+}
+
+/// システム設定（`SPI_GETCLIENTAREAANIMATION`）の現在値。
+fn system_animations_enabled() -> bool {
     match ANIMATIONS.load(Ordering::Relaxed) {
         ANIM_OFF => false,
         ANIM_ON => true,
@@ -357,6 +374,16 @@ pub fn animations_enabled() -> bool {
             value
         }
     }
+}
+
+/// アプリ設定（`[theme] animations`, #1421）を流し込む。**変化したときだけ `true`** を返す。
+///
+/// 戻り値を持つのは、購読者のうちタブのスピナー（#679）だけがタイマーの張り直しを要るため。
+/// 呼び出し側（`LayoutController::apply_theme_all`）はテーマ再適用のたびに通るので、
+/// 変化していないときまで配ると、DPI 変更やアクセント変更のたびにスピナーのタイマーを
+/// 落として張り直すことになる。
+pub fn set_app_animations(enabled: bool) -> bool {
+    APP_ANIMATIONS.swap(enabled, Ordering::Relaxed) != enabled
 }
 
 /// システムへ問い合わせ直して写しを更新する。
@@ -620,12 +647,15 @@ mod tests {
     // ---------- 無効化の門番 ----------
 
     /// 写しは process 全体で 1 つなので、これを触るテストは 1 本に閉じる
-    /// （別テストと並列に走ると互いの設定を踏む）。
+    /// （別テストと並列に走ると互いの設定を踏む）。アプリ設定（#1421）の写しも同じ理由で
+    /// ここに同居させる。
     #[test]
     fn either_high_contrast_or_the_system_setting_disables_the_fade() {
         let restore = ANIMATIONS.load(Ordering::Relaxed);
+        let restore_app = APP_ANIMATIONS.load(Ordering::Relaxed);
 
         store(true);
+        set_app_animations(true);
         assert!(
             fade_enabled(false),
             "通常配色＋アニメ有効だけがフェードする"
@@ -636,7 +666,29 @@ mod tests {
         assert!(!fade_enabled(false), "システム設定オフなら通常配色でも即時");
         assert!(!fade_enabled(true));
 
+        // アプリ設定（`[theme] animations = "off"`）はシステム設定と独立に効く。
+        store(true);
+        assert!(set_app_animations(false), "値が変わったら true を返す");
+        assert!(
+            !fade_enabled(false),
+            "システム設定が有効でもアプリ設定オフなら即時"
+        );
+        assert!(!animations_enabled(), "スピナーも同じ 1 点を見る");
+        assert!(
+            !set_app_animations(false),
+            "同じ値ならタイマーを張り直させない"
+        );
+
+        // システム設定の読み直しはアプリ設定を踏まない（別々の写しに持つ理由そのもの）。
+        refresh_from_system();
+        assert!(!animations_enabled(), "WM_SETTINGCHANGE で復活しない");
+
+        assert!(set_app_animations(true));
+        store(true);
+        assert!(animations_enabled(), "両方有効なら動く");
+
         ANIMATIONS.store(restore, Ordering::Relaxed);
+        APP_ANIMATIONS.store(restore_app, Ordering::Relaxed);
     }
 
     // ---------- コマ送り時計 ----------

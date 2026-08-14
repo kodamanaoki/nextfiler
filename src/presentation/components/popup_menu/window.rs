@@ -199,9 +199,13 @@ pub(crate) unsafe fn create(
 
     // ハイコントラストでは角丸も Acrylic も張らない（#905 の規約。面の濃淡と半透明は
     // 「見える／見えない」の 2 値で組まれた配色を壊す）。
+    //
+    // Acrylic のハイコントラスト判定は `style.backdrop`（`Theme::backdrop_requested`）が
+    // 手動設定（#1421）ごと畳んで持っている。ここで `colors.high_contrast` と二重に見ると、
+    // 片方だけ直したときに条件が割れる。
     let rounded = !colors.high_contrast && apply_round_corners(hwnd);
     apply_dark_mode(hwnd, style.dark);
-    let acrylic = !colors.high_contrast && apply_acrylic(hwnd);
+    let acrylic = style.backdrop && apply_acrylic(hwnd);
 
     let state = Box::new(PopupWindowState {
         items,

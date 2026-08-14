@@ -30,6 +30,9 @@ language = "ja"
 mode = "system"
 # font_family = "Consolas"   # 省略時はタイプランプ既定の面（Segoe UI Variable 系）
 # font_size = 11             # pt 指定。省略時はタイプランプ既定（用途ごとの px サイズ）
+# 描画効果の手動制御（#1421）。"auto"（既定）は現行どおりの自動判定で、"off" だけが強制無効。
+# backdrop = "auto"          # "off" でウィンドウの Mica とメニューの Acrylic を張らない
+# animations = "auto"        # "off" で hover のフェードとタブの回転を止める
 
 # --- ビューアー（V キーで開く閲覧専用アプリ）---------------------------------
 # V キーで、選択中のファイルをここに登録したアプリで開きます（#855）。関連付けの

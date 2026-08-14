@@ -1001,6 +1001,11 @@ settings-theme-label = Theme
 settings-theme-system = System
 settings-theme-light = Light
 settings-theme-dark = Dark
+# Manual control of render effects (#1421)
+settings-theme-effects-label = Render Effects
+settings-theme-effects-backdrop = Use translucent backgrounds (Mica and Acrylic)
+settings-theme-effects-animations = Use animations
+settings-theme-effects-description = Clearing a box paints backgrounds opaque and stops hover fades and the tab spinner. Use it where drawing glitches, or over Remote Desktop. Checked still honours High Contrast and the Windows animation setting.
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add

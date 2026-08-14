@@ -321,28 +321,33 @@ pub struct Theme {
     /// 問い合わせのたびに `SPI_GETHIGHCONTRAST` を叩かず保持するのは、
     /// [`get_current_mode`](Self::get_current_mode) がコントロールごとに呼ばれるため。
     high_contrast: bool,
+    /// 利用者が `[theme] backdrop` で半透明のバックドロップを許しているか（#1421）。
+    /// 自動判定（ハイコントラスト・OS の対応可否）とは独立した**手動の**スイッチで、
+    /// 両者を掛け合わせた結論は [`backdrop_requested`](Self::backdrop_requested) が持つ。
+    backdrop_allowed: bool,
+    /// 利用者が `[theme] animations` でアプリ内アニメーションを許しているか（#1421）。
+    /// 実際に動くかはシステム設定とハイコントラストにも依るため、
+    /// [`motion`](crate::presentation::motion) 側の写しと掛け合わせて決まる。
+    animations_allowed: bool,
 }
 
 impl Theme {
     pub fn new(config: &Option<crate::domain::config::ThemeConfig>) -> Self {
-        let mut theme = if let Some(c) = config {
-            Self {
-                mode: ThemeMode::from(c.mode.as_str()),
-                font_family: c.font_family.clone(),
-                font_size: c.font_size,
-                dpi: 96, // Default DPI
-                colors: ColorTokens::default(),
-                high_contrast: false,
-            }
-        } else {
-            Self {
-                mode: ThemeMode::System,
-                font_family: None,
-                font_size: None,
-                dpi: 96,
-                colors: ColorTokens::default(),
-                high_contrast: false,
-            }
+        // `None`（`[theme]` セクションごと無い）は既定の `ThemeConfig` と同じ意味になる。
+        // `mode` の空文字は `System` へ、`backdrop` / `animations` の空文字は `"auto"` へ
+        // 倒れるので、分岐を持たずに済む。
+        let config = config.clone().unwrap_or_default();
+        let (backdrop_allowed, animations_allowed) =
+            (config.backdrop_allowed(), config.animations_allowed());
+        let mut theme = Self {
+            mode: ThemeMode::from(config.mode.as_str()),
+            font_family: config.font_family,
+            font_size: config.font_size,
+            dpi: 96, // Default DPI
+            colors: ColorTokens::default(),
+            high_contrast: false,
+            backdrop_allowed,
+            animations_allowed,
         };
         theme.refresh_colors();
         theme
@@ -365,6 +370,26 @@ impl Theme {
     /// ハイコントラストが有効か（最後の [`refresh_colors`](Self::refresh_colors) 時点）。
     pub fn is_high_contrast(&self) -> bool {
         self.high_contrast
+    }
+
+    /// 半透明のシステムバックドロップを**要求してよいか**（#1421）。
+    ///
+    /// 手動設定（`[theme] backdrop`）とハイコントラストの掛け合わせで、メインウィンドウの Mica
+    /// （[`apply_window_frame_attributes`](Self::apply_window_frame_attributes)）とポップアップ
+    /// メニューの Acrylic（[`MenuPopupStyle`](crate::presentation::components::popup_menu::MenuPopupStyle)）が
+    /// **同じ 1 つの判定**を見る。真でも OS が受理するとは限らない（非対応 OS は属性の設定自体が
+    /// 失敗する）ので、「要求してよいか」であって「効いているか」ではない。
+    pub fn backdrop_requested(&self) -> bool {
+        self.backdrop_allowed && !self.high_contrast
+    }
+
+    /// 利用者がアプリ内アニメーションを許しているか（#1421、`[theme] animations`）。
+    ///
+    /// 実際に動くかはシステム設定にも依る。掛け合わせた結論は
+    /// [`motion::animations_enabled`](crate::presentation::motion::animations_enabled) が持ち、
+    /// ここはその写しへ配る値（`LayoutController::apply_theme_all` が publish する）。
+    pub fn animations_allowed(&self) -> bool {
+        self.animations_allowed
     }
 
     /// 現在の配色トークン。アプリ内の描画色はすべてここから導出する。
@@ -482,6 +507,10 @@ impl Theme {
     /// `extend` は帯を実際に延長するか。Omnibar 編集モード中（#833）は COMBOBOX が延長フレーム上で
     /// 退色するため `false` を渡して延長量を 0 に畳み、帯を一時的に不透明化する（Mica 受理可否
     /// 自体は戻り値でそのまま返す）。
+    ///
+    /// `[theme] backdrop = "off"`（#1421）ではハイコントラストと同じ経路へ落ち、戻り値も
+    /// `false` になる（＝帯は従来の不透明描画）。判定は
+    /// [`backdrop_requested`](Self::backdrop_requested) が持つ。
     pub fn apply_window_frame_attributes(
         &self,
         hwnd: HWND,
@@ -505,14 +534,15 @@ impl Theme {
             );
 
             // ハイコントラストでは Mica を張らない（#905）。壁紙を透かす半透明の地は、
-            // システム配色が保証しようとしているコントラストをそのまま壊す。帯の延長も 0 へ畳み、
-            // 非対応 OS と同じ「不透明な帯」へ落とす。
+            // システム配色が保証しようとしているコントラストをそのまま壊す。設定で切った場合
+            // （#1421）も同じで、帯の延長も 0 へ畳んで非対応 OS と同じ「不透明な帯」へ落とす。
             //
             // `DWMSBT_NONE` を**明示的に**入れるのが要点。属性はウィンドウに残るので、
-            // Mica を張ったまま実行中にハイコントラストへ切り替わった場合、設定し直さないと
-            // 直前の `DWMSBT_MAINWINDOW` が生き続ける。DWM 自身もハイコントラストでは
-            // バックドロップを無効化するが、その暗黙の振る舞いに依存しない。
-            if self.high_contrast {
+            // Mica を張ったまま実行中にハイコントラストへ切り替わった場合（あるいは設定
+            // ダイアログで切った場合）、設定し直さないと直前の `DWMSBT_MAINWINDOW` が生き続ける。
+            // DWM 自身もハイコントラストではバックドロップを無効化するが、その暗黙の振る舞いに
+            // 依存しない。
+            if !self.backdrop_requested() {
                 let backdrop = DWMSBT_NONE;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -764,6 +794,49 @@ mod tests {
             let t = TabColors::from_tokens(&ColorTokens::new(is_dark, AccentColors::DEFAULT));
             assert_eq!(t.tab_selected_text_color, t.tab_text_color);
             assert!(!t.high_contrast);
+        }
+    }
+
+    /// 描画効果の設定（#1421）を `[theme]` から読み取る。`None`（セクションごと無い）は
+    /// 既定の `ThemeConfig` と同じで、どちらも許可側。
+    #[test]
+    fn theme_reads_the_effect_settings_from_the_config() {
+        use crate::domain::config::ThemeConfig;
+
+        let auto = Theme::new(&None);
+        assert!(auto.backdrop_allowed);
+        assert!(auto.animations_allowed());
+
+        let off = Theme::new(&Some(ThemeConfig {
+            backdrop: "off".to_string(),
+            animations: "off".to_string(),
+            ..Default::default()
+        }));
+        assert!(!off.backdrop_allowed);
+        assert!(!off.animations_allowed());
+    }
+
+    /// バックドロップを要求してよいかは、**手動設定とハイコントラストの両方**で落ちる。
+    ///
+    /// 実機の `apply_window_frame_attributes` とポップアップメニューの Acrylic はどちらも
+    /// この 1 つの述語を見る（片方だけ直しても他方が緑にならないよう、判定を分けない）。
+    #[test]
+    fn either_the_setting_or_high_contrast_forbids_the_backdrop() {
+        let mut theme = Theme::new(&None);
+
+        for (allowed, high_contrast, expected) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            theme.backdrop_allowed = allowed;
+            theme.high_contrast = high_contrast;
+            assert_eq!(
+                theme.backdrop_requested(),
+                expected,
+                "設定={allowed} ハイコントラスト={high_contrast}"
+            );
         }
     }
 }
