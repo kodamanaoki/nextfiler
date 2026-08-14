@@ -220,18 +220,19 @@ pub trait ListViewOperation {
     fn select_all(&self, select: bool);
     fn remove_selection_and_focus(&self, index: i32);
     fn has_any_checked(&self) -> bool;
-    /// チェック中の行の名前（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを持ち越す
-    /// ための採取口。復元は [`set_checks_by_name`](Self::set_checks_by_name)。
+    /// チェック中の行の実体パス（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを
+    /// 持ち越すための採取口。復元は [`set_checks_by_path`](Self::set_checks_by_path)。
     ///
-    /// 照合キーが安定 ID ではなく名前なのは、再列挙で作られる新しいモデルが番号を振り直すため。
-    /// 1 つのフォルダーの中で名前は一意なので同定力は落ちない。即時フィルター（#642）で隠れて
-    /// いるチェックは含まない。既定は空。
-    fn checked_names(&self) -> Vec<String> {
+    /// 照合キーが安定 ID ではないのは、再列挙で作られる新しいモデルが番号を振り直すため。
+    /// **名前ではなくパス**なのは、検索結果（`search://`）が複数フォルダーを平坦化するため
+    /// ——名前で戻すと別の場所の同名ファイルまでマークされ、その後の削除・移動が意図より
+    /// 広い集合へ向く。即時フィルター（#642）で隠れているチェックは含まない。既定は空。
+    fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
-    /// `names` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
+    /// `paths` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
     /// 落とす（加算ではなく置き換え）。`..` は常にチェックしない。既定は no-op。
-    fn set_checks_by_name(&self, _names: &std::collections::HashSet<String>) {}
+    fn set_checks_by_path(&self, _paths: &std::collections::HashSet<std::path::PathBuf>) {}
     /// 現在のスクロール位置（px, #1407）。既定は 0。
     fn scroll_offset(&self) -> i32 {
         0

@@ -152,12 +152,12 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// チェック中の行の名前（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを持ち越す
-    /// ための採取口で、復元は [`set_checks_by_name`](Self::set_checks_by_name) が受ける。
+    /// チェック中の行の実体パス（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを
+    /// 持ち越すための採取口で、復元は [`set_checks_by_path`](Self::set_checks_by_path) が受ける。
     ///
     /// 即時フィルター（#642）で隠れているチェックは含まない（`filter_sel_backup` にある分は
-    /// モデルの表示 index を持たず、名前を引く手段が無い）。
-    pub fn checked_names(&self) -> Vec<String> {
+    /// モデルの表示 index を持たず、パスを引く手段が無い）。
+    pub fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
@@ -168,18 +168,18 @@ impl ItemListView {
         let Some(model) = state.model.as_deref() else {
             return Vec::new();
         };
-        ItemListController::checked_names(&state.selection, model)
+        ItemListController::checked_paths(&state.selection, model)
     }
 
-    /// 名前で指定された行だけをチェックした状態にする（#1407）。指定外の行のチェックは落とす。
-    pub fn set_checks_by_name(&self, names: &std::collections::HashSet<String>) {
+    /// パスで指定された行だけをチェックした状態にする（#1407）。指定外の行のチェックは落とす。
+    pub fn set_checks_by_path(&self, paths: &std::collections::HashSet<std::path::PathBuf>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
         let Some(model) = state.model.as_deref() else {
             return;
         };
-        ItemListController::on_set_checks_by_name(&mut state.selection, model, names);
+        ItemListController::on_set_checks_by_path(&mut state.selection, model, paths);
         self.invalidate();
     }
 

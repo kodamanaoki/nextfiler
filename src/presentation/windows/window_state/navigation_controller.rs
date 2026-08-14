@@ -556,16 +556,16 @@ impl NavigationController {
             .panes
             .get(pane_index)
             .and_then(|pane| pane.get_focused_index());
-        let (checked_names, scroll_offset) = state
+        let (checked_paths, scroll_offset) = state
             .ui
             .pane_manager
             .panes
             .get(pane_index)
             .and_then(|pane| pane.active_tab().list_view.as_ref())
             .map_or_else(Default::default, |lv| {
-                // `checked_names` はマークが無ければ走査せず空を返す（通常はこちら）。
+                // `checked_paths` はマークが無ければ走査せず空を返す（通常はこちら）。
                 (
-                    lv.checked_names().into_iter().collect(),
+                    lv.checked_paths().into_iter().collect(),
                     Some(lv.scroll_offset()),
                 )
             });
@@ -573,7 +573,7 @@ impl NavigationController {
             path: focused.as_ref().map(|i| i.path.clone()),
             name: target_name.or(after_op).or_else(|| focused.map(|i| i.name)),
             index,
-            checked_names,
+            checked_paths,
             scroll_offset,
         }
     }
@@ -1329,11 +1329,11 @@ mod tests {
             .expect("ヒントが紐づくこと")
             .restore;
         assert_eq!(
-            restore.checked_names,
-            ["a.txt".to_string(), "c.txt".to_string()]
+            restore.checked_paths,
+            [PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")]
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>(),
-            "マークは名前で採ること（再列挙後のモデルは安定 ID を振り直すため）"
+            "マークは実体パスで採ること（安定 ID は振り直され、名前は検索結果で一意でない）"
         );
         assert_eq!(
             restore.scroll_offset,
@@ -1357,7 +1357,7 @@ mod tests {
                 .as_ref()
                 .expect("ヒントが紐づくこと")
                 .restore
-                .checked_names
+                .checked_paths
                 .is_empty()
         );
     }

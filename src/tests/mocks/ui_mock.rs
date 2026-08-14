@@ -459,35 +459,48 @@ impl ListViewOperation for MockListView {
     fn has_any_checked(&self) -> bool {
         !self.checked_indices.lock().unwrap().is_empty()
     }
-    /// チェック中の行の名前（#1407）。実ビューと同じく**表示中の行**から引く。
-    fn checked_names(&self) -> Vec<String> {
+    /// チェック中の行の実体パス（#1407）。実ビューと同じく**表示中の行**から引く。
+    fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         let items = self.model_items.lock().unwrap();
         self.checked_indices
             .lock()
             .unwrap()
             .iter()
             .filter_map(|&i| items.get(usize::try_from(i).ok()?))
-            .map(|item| item.name.clone())
+            .map(|item| item.path.clone())
             .collect()
     }
-    /// 名前で指定された行だけをチェックした状態にする（#1407）。本番
-    /// （`ItemListController::on_set_checks_by_name`）と同じく `..` は除外し、指定外は落とす。
-    fn set_checks_by_name(&self, names: &std::collections::HashSet<String>) {
+    /// パスで指定された行だけをチェックした状態にする（#1407）。
+    ///
+    /// **判定は本番（[`ItemListController::on_set_checks_by_path`]）へ委譲する。** ここへ同じ
+    /// 規則を書き写すと、本番のキーを名前へ戻すような変更をモック越しのテストが素通りさせる
+    /// （実際に PR#1648 レビュー P2 の対照で、純粋部だけが赤くなりここは緑のままだった）。
+    ///
+    /// [`ItemListController::on_set_checks_by_path`]:
+    ///     crate::presentation::itemviews::controller::ItemListController::on_set_checks_by_path
+    fn set_checks_by_path(&self, paths: &std::collections::HashSet<std::path::PathBuf>) {
+        use crate::presentation::itemviews::controller::ItemListController;
+        use crate::presentation::itemviews::selection_manager::SelectionManager;
+
         self.calls
             .lock()
             .unwrap()
-            .push("set_checks_by_name".to_string());
-        let items = self.model_items.lock().unwrap();
-        let mut checked = self.checked_indices.lock().unwrap();
-        checked.clear();
-        for (i, item) in items.iter().enumerate() {
-            if item.file_type == crate::domain::file_system::FileType::ParentDir {
-                continue;
-            }
-            if names.contains(&item.name) {
-                checked.push(i as i32);
+            .push("set_checks_by_path".to_string());
+        let items = self.model_items.lock().unwrap().clone();
+        let model = crate::application::item_model::FileItemModel::new(items);
+        let mut sel = SelectionManager::new();
+        sel.set_count(model.count());
+        for &i in self.checked_indices.lock().unwrap().iter() {
+            if let Ok(i) = usize::try_from(i) {
+                sel.set_checked(i, true);
             }
         }
+        ItemListController::on_set_checks_by_path(&mut sel, &model, paths);
+        *self.checked_indices.lock().unwrap() = sel
+            .checked_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect();
     }
     /// スクロール位置（#1407）。モックは px ではなく**可視範囲の窓の先頭行**で模す
     /// （`ensure_visible` が窓をずらす単位と揃える）。窓を持たせていなければ常に 0。

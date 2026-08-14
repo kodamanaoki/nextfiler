@@ -581,8 +581,8 @@ impl DirectoryListingController {
                 // 全選択」を安定 ID で控える（#642）ので、未フィルターのモデルへ先に戻しておけば、
                 // 絞り込みで隠れる行のマークも控えに乗り、解除したときに戻ってくる。あとから戻すと
                 // 見えている行のぶんしか復元できない。
-                if !restore.checked_names.is_empty() {
-                    lv.set_checks_by_name(&restore.checked_names);
+                if !restore.checked_paths.is_empty() {
+                    lv.set_checks_by_path(&restore.checked_paths);
                 }
                 if let Some(offset) = restore.scroll_offset {
                     lv.set_scroll_offset(offset);
@@ -2369,20 +2369,24 @@ mod tests {
     // フル再列挙は `set_model` でモデルごと差し替わり、そこでチェック集合もスクロール位置も
     // 落ちる。復帰ヒント（#1049）へ相乗りして戻す。
 
-    /// アクティブタブのチェック中の行名（表示順）。
-    fn checked_names(state: &WindowState) -> Vec<String> {
+    /// アクティブタブのチェック中の行の実体パス（表示順）。
+    fn checked_paths(state: &WindowState) -> Vec<PathBuf> {
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .map(|lv| lv.checked_names())
+            .map(|lv| lv.checked_paths())
             .unwrap_or_default()
     }
 
+    /// `mk_item` が作る行のパス（`C:\<名前>`）でマークを組んだヒント。
     fn restore_with_marks(marks: &[&str], index: Option<i32>) -> SelectionRestore {
         SelectionRestore {
             index,
-            checked_names: marks.iter().map(|s| (*s).to_string()).collect(),
+            checked_paths: marks
+                .iter()
+                .map(|n| PathBuf::from(format!("C:\\{n}")))
+                .collect(),
             ..Default::default()
         }
     }
@@ -2410,9 +2414,53 @@ mod tests {
         .expect("apply should succeed");
 
         assert_eq!(
-            checked_names(&state),
-            vec!["a.txt".to_string(), "c.txt".to_string()],
+            checked_paths(&state),
+            vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")],
             "残っている項目のマークは保つ／消えた項目のマークは落とす"
+        );
+    }
+
+    /// 検索結果の再列挙で、**別の場所の同名ファイルへマークが広がらない**（PR#1648 レビュー P2）。
+    ///
+    /// `search://` は複数フォルダーを平坦化するので同名の行が並ぶ。持ち越しのキーを名前にすると、
+    /// 片方だけマークして F5 しただけで両方がチェックされ、その後の削除・移動が意図より多くの
+    /// ファイルへ向く。純粋部（`checks_restore_does_not_spread_to_same_named_rows_elsewhere`）と
+    /// 対にして、ヒントの往復まで含めた経路でも固定する。
+    #[test]
+    fn marks_do_not_spread_to_same_named_rows_on_a_search_refresh() {
+        let mut state = create_test_state();
+        attach_mock_list_view(&mut state);
+
+        let at = |dir: &str| {
+            let mut item = mk_item("report.txt");
+            item.path = PathBuf::from(format!("C:\\docs\\{dir}\\report.txt"));
+            item
+        };
+        set_hint_restore(
+            &mut state,
+            JobId::from_raw(1),
+            SelectionRestore {
+                index: Some(2),
+                checked_paths: [PathBuf::from("C:\\docs\\2026\\report.txt")]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+
+        DirectoryListingController::apply_items_to_pane(
+            &mut state,
+            0,
+            vec![parent_dir_item(), at("2025"), at("2026")],
+            None,
+            true,
+        )
+        .expect("apply should succeed");
+
+        assert_eq!(
+            checked_paths(&state),
+            vec![PathBuf::from("C:\\docs\\2026\\report.txt")],
+            "マークしたのは 2026 の 1 件だけ。2025 側へ広げてはいけない"
         );
     }
 
@@ -2444,8 +2492,8 @@ mod tests {
 
         assert_eq!(selected(&state), Some(2), "カーソルは名指しされた行へ");
         assert_eq!(
-            checked_names(&state),
-            vec!["a.txt".to_string()],
+            checked_paths(&state),
+            vec![PathBuf::from("C:\\a.txt")],
             "マークはカーソル方針に関わらず残ること"
         );
     }
@@ -2474,7 +2522,7 @@ mod tests {
             .as_ref()
             .expect("差し込んだビュー")
             .toggle_selection(1);
-        assert_eq!(checked_names(&state), vec!["a.txt".to_string()]);
+        assert_eq!(checked_paths(&state), vec![PathBuf::from("C:\\a.txt")]);
 
         DirectoryListingController::apply_items_to_pane(
             &mut state,
@@ -2486,7 +2534,7 @@ mod tests {
         .expect("apply should succeed");
 
         assert!(
-            checked_names(&state).is_empty(),
+            checked_paths(&state).is_empty(),
             "ヒントの無い再列挙ではマークを戻さないこと"
         );
     }
@@ -2559,7 +2607,7 @@ mod tests {
             SelectionRestore {
                 name: Some("a1.txt".to_string()),
                 index: Some(1),
-                checked_names: ["a1.txt".to_string()].into_iter().collect(),
+                checked_paths: [PathBuf::from("C:\\a1.txt")].into_iter().collect(),
                 scroll_offset: Some(0),
                 ..Default::default()
             },
@@ -2582,11 +2630,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{needle}` が呼ばれていない: {calls:?}"))
         };
         assert!(
-            at("set_model") < at("set_checks_by_name"),
+            at("set_model") < at("set_checks_by_path"),
             "マークの復元はモデル差し替えの後: {calls:?}"
         );
         assert!(
-            at("set_checks_by_name") < at("set_filter"),
+            at("set_checks_by_path") < at("set_filter"),
             "マークの復元はフィルター再適用より前: {calls:?}"
         );
         assert!(
