@@ -19,7 +19,9 @@
 //! （ステータスバーのディスク容量 #1192 と同じ作法）。
 
 use super::WindowState;
+use super::roles_controller::resolves_as_virtual;
 use crate::application::home_model::build_home_model;
+use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
 use crate::presentation::components::home_view::HomeContent;
@@ -294,6 +296,25 @@ impl HomeSources {
     }
 }
 
+/// カード 1 枚のアイコン解決へ渡す `(種別, 表示名)`（#1374 レビュー指摘）。
+///
+/// **「最近」のカードは実ファイル**なので、種別と名前をそのまま渡す。全カードを
+/// `FileType::Directory` と空名で解決すると、簡易アイコンへ落ちる経路
+/// （`simple` モード・タイムアウト由来の簡易化）で**ファイルがフォルダーのアイコンになり**、
+/// 拡張子指定（`simple_extensions`）もディレクトリ判定で常に外れる。通常モードでは
+/// `SHGetFileInfoW` が実体を見るため差が出ず、簡易側だけが壊れる形だった。
+///
+/// ドライブとピン留めはフォルダーとして解決する（ドライブの簡易アイコンはドライブ絵ではなく
+/// フォルダーになるが、これは簡易アイコン全般の代償と同じ）。
+fn card_icon_input(card: &crate::application::home_model::HomeCard) -> (FileType, &str) {
+    match card.kind {
+        crate::application::home_model::HomeCardKind::File { .. } => {
+            (FileType::File, card.title.as_str())
+        }
+        _ => (FileType::Directory, ""),
+    }
+}
+
 /// 3 つの供給元とアイコンを集める（**背景スレッドで実行される**）。容量は含まない。
 fn collect_sources(
     local_fs: &Arc<dyn crate::domain::FileSystem>,
@@ -315,11 +336,12 @@ fn collect_sources(
         .iter()
         .flat_map(|section| section.cards.iter())
         .map(|card| {
+            let (file_type, name) = card_icon_input(card);
             crate::infrastructure::system_icon::resolve_icon(
                 &card.target,
-                crate::domain::file_system::FileType::Directory,
-                "",
-                false,
+                file_type,
+                name,
+                resolves_as_virtual(&card.target),
                 icon_tuning,
             )
             .index
@@ -357,6 +379,54 @@ mod tests {
     /// ワーカーの完了（2 通目の直前に `in_flight` が落ちる）を模す。
     fn finish(load: &HomeLoadState) {
         load.in_flight.store(false, Ordering::SeqCst);
+    }
+
+    /// 「最近」のカードはファイルとして解決する（#1374 レビュー指摘）。
+    ///
+    /// 全カードをフォルダー扱いにすると、簡易アイコンへ落ちる経路でだけ**ファイルが
+    /// フォルダーのアイコンになり**、拡張子指定もディレクトリ判定で常に外れる。通常モードは
+    /// `SHGetFileInfoW` が実体を見るため差が出ないので、**種別と名前をここで固定する**。
+    #[test]
+    fn recent_cards_resolve_as_files_with_their_name() {
+        use crate::application::home_model::{HomeCard, HomeCardKind};
+        use std::path::PathBuf;
+
+        let recent = HomeCard {
+            title: "report.xlsx".to_string(),
+            target: PathBuf::from(r"C:\Users\foo\Documents\report.xlsx"),
+            kind: HomeCardKind::File {
+                location: "Documents".to_string(),
+            },
+        };
+        assert_eq!(card_icon_input(&recent), (FileType::File, "report.xlsx"));
+
+        // ドライブとピン留めはフォルダーとして解決する（名前は使わない）。
+        let drive = HomeCard {
+            title: "Windows (C:)".to_string(),
+            target: PathBuf::from(r"C:\"),
+            kind: HomeCardKind::Drive { capacity: None },
+        };
+        assert_eq!(card_icon_input(&drive), (FileType::Directory, ""));
+        let pinned = HomeCard {
+            title: "Documents".to_string(),
+            target: PathBuf::from(r"C:\Users\foo\Documents"),
+            kind: HomeCardKind::Folder,
+        };
+        assert_eq!(card_icon_input(&pinned), (FileType::Directory, ""));
+    }
+
+    /// クラウドのピンは実パスをシェルへ渡さない。判定は一覧と同じ
+    /// [`resolves_as_virtual`] に委ね、ここに 2 つ目の規則を作らない。
+    #[test]
+    fn cloud_pins_are_resolved_as_virtual() {
+        use std::path::Path;
+        for target in [
+            "gdrive://abc123",
+            "https://contoso.sharepoint.com/sites/Team",
+        ] {
+            assert!(resolves_as_virtual(Path::new(target)), "{target}");
+        }
+        assert!(!resolves_as_virtual(Path::new(r"C:\Users\foo\Documents")));
     }
 
     /// 収集は同時 1 本。ホームへの遷移・タブ切り替え・再表示は連続して起きるため、
