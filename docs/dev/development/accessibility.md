@@ -111,7 +111,7 @@ Root (List / Tree)
 
   | 軸 | 由来 | 動く条件 | 依存する要素 |
   | --- | --- | --- | --- |
-  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルタ・差し替え・グループ基準の切替・畳み替え | Row / GroupHeader / Cell |
+  | 行の並び | `SelectionManager::structure_epoch` | 並べ替え・フィルター・差し替え・グループ基準の切替・畳み替え | Row / GroupHeader / Cell |
   | 列構成 | `column_signature`（`metrics.columns` から導出） | 可視カラムの切替（#836）・「場所」列（#653）の増減・表示モード切替 | Header / HeaderItem / Cell |
 
   依存しない軸は見ない（列を 1 つ隠しただけで全行が作り直しになるのを避ける）。どの要素がどの軸を
@@ -217,7 +217,7 @@ child id にするとウィンドウ幅を変えただけで支援技術のキ�
 
 | 変化 | MSAA（WinEvent） | UIA |
 | --- | --- | --- |
-| 並び（差し替え・並べ替え・フィルタ・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
+| 並び（差し替え・並べ替え・フィルター・ツリー構造／バーの項目列） | `EVENT_OBJECT_REORDER` | `StructureChanged(ChildrenInvalidated)` |
 | 列構成（可視カラムの切替・「場所」列の増減・表示モード切替） | —（MSAA は列を公開しない） | `StructureChanged(ChildrenInvalidated)` |
 | 選択集合（行） | `EVENT_OBJECT_SELECTIONWITHIN` | `Selection_Invalidated` |
 | 選択（タブ・ドライブ） | `EVENT_OBJECT_SELECTION` | —（バーは MSAA のみ） |
@@ -246,7 +246,7 @@ UIA 側は `UiaClientsAreListening()` が偽なら何も作らずに帰る。行
 続く `WM_PAINT` でこのフックに乗る。
 
 行の並びの変化は**件数ではなく `SelectionManager::structure_epoch`** で見る。件数を比べるだけだと、
-同じ件数のフォルダーへ移動した場合・並べ替えた場合・フィルタで件数が偶然一致した場合を取りこぼし、
+同じ件数のフォルダーへ移動した場合・並べ替えた場合・フィルターで件数が偶然一致した場合を取りこぼし、
 支援技術が child id と項目の対応を古いままキャッシュする。この版数は `set_count` / `remap` だけが
 進める。並びを変える経路は選択を追従させるために必ずどちらかを通るので、**構造を変える側に通知を
 覚えさせずに**取りこぼしを防げる。

@@ -219,14 +219,14 @@ pub trait ItemModel {
         None
     }
 
-    /// 即時フィルタ（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。
+    /// 即時フィルター（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。
     ///
     /// 「今表示されている行」ではなく「そのフォルダーに実在する項目」を必要とする消費側の
-    /// ための入口。比較の相手側をフィルタ後の一覧で見ると、隠れているだけの項目が「相手側に
+    /// ための入口。比較の相手側をフィルター後の一覧で見ると、隠れているだけの項目が「相手側に
     /// 無い」と判定され、そのまま差分コピーへ進んでしまう。
     ///
-    /// 既定はフィルタ非対応（ツリー・テストスタブ）につき可視分の走査と同じ。フラットモデル
-    /// だけがフィルタ前の表示順（`order`）を直接辿る。
+    /// 既定はフィルター非対応（ツリー・テストスタブ）につき可視分の走査と同じ。フラットモデル
+    /// だけがフィルター前の表示順（`order`）を直接辿る。
     fn for_each_unfiltered(&self, f: &mut dyn FnMut(&FileItem)) {
         for index in 0..self.count() {
             if let Some(item) = self.item_at(index) {
@@ -330,7 +330,7 @@ pub trait ItemModel {
         None
     }
 
-    /// 即時フィルタ（#642）が有効か。フィルタ可能な実装（フラットモデル）のみ `true` を返し得る。
+    /// 即時フィルター（#642）が有効か。フィルター可能な実装（フラットモデル）のみ `true` を返し得る。
     fn is_filtered(&self) -> bool {
         false
     }
@@ -342,8 +342,8 @@ pub trait ItemModel {
         false
     }
 
-    /// フィルタを無視した全アイテム数（`..`（ParentDir）を除く）。状態バーの「N / M 件」表示の
-    /// 分母 M に使う（#642）。既定はフィルタ非対応につき可視件数（[`count`](Self::count)）と同じ。
+    /// フィルターを無視した全アイテム数（`..`（ParentDir）を除く）。状態バーの「N / M 件」表示の
+    /// 分母 M に使う（#642）。既定はフィルター非対応につき可視件数（[`count`](Self::count)）と同じ。
     fn total_count(&self) -> usize {
         self.count()
     }
@@ -403,7 +403,7 @@ pub(crate) struct SortKey {
     is_parent: bool,
     /// ディレクトリ（`Directory` / `ParentDir`）か。ファイルより前に置く。
     is_dir: bool,
-    /// 小文字化した表示名。`Name` ロールと全ロール共通の同値タイブレーク、および即時フィルタ
+    /// 小文字化した表示名。`Name` ロールと全ロール共通の同値タイブレーク、および即時フィルター
     /// （#642）の照合に使う。
     name_lower: String,
     /// 自然順（#1357）が有効なときだけ持つ名前の照合キー。`Some` なら `Name` ロールと
@@ -574,14 +574,14 @@ pub struct FileItemModel {
     natural: bool,
     /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
-    /// 即時フィルタ（#642 / #859）。`None` はフィルタ無効。大文字小文字無視で
+    /// 即時フィルター（#642 / #859）。`None` はフィルター無効。大文字小文字無視で
     /// `keys[*].name_lower` と照合する（部分一致 or ワイルドカードマスクの全体一致）。
     filter: Option<NameMatcher>,
     /// 可視アイテムの表示順 source index 列。`None` は射影なし＝`order` をそのまま使う。
     ///
-    /// 即時フィルタ（#642）とグループ化（#880）の**合成結果**で、
-    /// `order` → フィルタで絞る → グループのバケットごとに安定分配して畳んだ分を除く、の順に作る。
-    /// フィルタだけのときは `order` のソート順がそのまま残り、`..`（ParentDir）は常に先頭に含まれる。
+    /// 即時フィルター（#642）とグループ化（#880）の**合成結果**で、
+    /// `order` → フィルターで絞る → グループのバケットごとに安定分配して畳んだ分を除く、の順に作る。
+    /// フィルターだけのときは `order` のソート順がそのまま残り、`..`（ParentDir）は常に先頭に含まれる。
     view: Option<Vec<usize>>,
     /// グループ化の基準ロール（#880）。`None` はグループ化なし。
     group: Option<SortRole>,
@@ -683,7 +683,7 @@ impl FileItemModel {
     }
 
     /// 表示順 `index` に対応する source index（安定 ID）を返す。範囲外なら `None`。
-    /// フィルタ有効時は可視ビュー（`view`）越しに、無効時は `order` から直接引く（#642）。
+    /// フィルター有効時は可視ビュー（`view`）越しに、無効時は `order` から直接引く（#642）。
     fn source_index(&self, index: usize) -> Option<usize> {
         match &self.view {
             Some(view) => view.get(index).copied(),
@@ -691,7 +691,7 @@ impl FileItemModel {
         }
     }
 
-    /// 即時フィルタの照合語を設定する（#642）。`query` が空白のみ / `None` のときは解除する。
+    /// 即時フィルターの照合語を設定する（#642）。`query` が空白のみ / `None` のときは解除する。
     /// 大文字小文字は無視。ソート順（`order`）は保ったまま該当分だけを `view` に集める。
     /// `..`（ParentDir）は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
     ///
@@ -703,15 +703,15 @@ impl FileItemModel {
         self.rebuild_view();
     }
 
-    /// 現在の照合語（trim + 小文字化済みの入力そのもの）。フィルタ無効なら `None`（#642）。
+    /// 現在の照合語（trim + 小文字化済みの入力そのもの）。フィルター無効なら `None`（#642）。
     pub fn filter_query(&self) -> Option<&str> {
         self.filter.as_ref().map(NameMatcher::query)
     }
 
-    /// フィルタが有効か（#642）。
+    /// フィルターが有効か（#642）。
     ///
     /// グループ化（#880）も同じ `view` を使うため、`view.is_some()` では代用できない。
-    /// ここが真になるのは即時フィルタが掛かっているときだけで、ビューはこれを見て
+    /// ここが真になるのは即時フィルターが掛かっているときだけで、ビューはこれを見て
     /// 「該当 0 件」のプレースホルダーを出す。
     pub fn is_filtered(&self) -> bool {
         self.filter.is_some()
@@ -756,7 +756,7 @@ impl FileItemModel {
         true
     }
 
-    /// 即時フィルタ（#642）だけを掛けた表示順。フィルタ無効なら `None`（＝`order` 直参照）。
+    /// 即時フィルター（#642）だけを掛けた表示順。フィルター無効なら `None`（＝`order` 直参照）。
     /// `order` の並びをそのまま保って該当分だけを残すため、ソート順は維持される。
     fn filtered_order(&self) -> Option<Vec<usize>> {
         let keys = &self.keys;
@@ -772,7 +772,7 @@ impl FileItemModel {
     /// 現在の `filter` と `group` に基づき可視ビュー `view` を `order` から再計算する
     /// （#642 / #880）。
     ///
-    /// 1. 即時フィルタで絞る（`order` の並びをそのまま保つ＝ソート順は維持）。
+    /// 1. 即時フィルターで絞る（`order` の並びをそのまま保つ＝ソート順は維持）。
     /// 2. グループ化が有効なら、バケットごとの連続区間へ**安定に**再分配し、折りたたみ中の
     ///    グループの項目を落とす。
     ///
@@ -891,8 +891,8 @@ impl FileItemModel {
     }
 
     /// `order` 内の位置 `order_pos`（[`insert_item`](Self::insert_item) 等の戻り値）に対応する
-    /// 安定 ID（source index）を返す。`view`（フィルタ）を無視して `order` から直接引く（#642）。
-    /// フィルタ有効時に表示順 index と `order` index が食い違うため、差分適用が `insert_item` の
+    /// 安定 ID（source index）を返す。`view`（フィルター）を無視して `order` から直接引く（#642）。
+    /// フィルター有効時に表示順 index と `order` index が食い違うため、差分適用が `insert_item` の
     /// 戻り値から安定 ID を得るには表示順依存の [`stable_id`](ItemModel::stable_id) ではなくこれを使う。
     pub fn source_id_at_order(&self, order_pos: usize) -> Option<usize> {
         self.order.get(order_pos).copied()
@@ -911,7 +911,7 @@ impl FileItemModel {
         // 止まる。到着分は他の項目と同じくソートもグループも無い到着順で並び、見出しは列挙完了時の
         // `set_model`（`build_list_model` が改めてソートとグループを適用する）で付く。
         //
-        // 落とした射影は、次に `rebuild_view` を通る操作（基準の変更・フィルタ）で戻る。列挙後の
+        // 落とした射影は、次に `rebuild_view` を通る操作（基準の変更・フィルター）で戻る。列挙後の
         // ウォッチャー差分は、完了時に作り直された別のモデル（このメソッドを通っていない＝
         // ソート済み）に対して走るので、そちらではグループが維持される。
         if !self.groups.is_empty() {
@@ -922,7 +922,7 @@ impl FileItemModel {
         for item in items {
             let arena_id = self.items.len();
             let key = SortKey::from_item(&item, self.natural);
-            // フィルタ有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
+            // フィルター有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
             // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
             if let Some(view) = &mut self.view
                 && let Some(f) = &self.filter
@@ -943,7 +943,7 @@ impl FileItemModel {
         self.items.push(item);
         let pos = self.insertion_point(arena_id);
         self.order.insert(pos, arena_id);
-        // フィルタ有効時は可視ビューへも反映する（該当しなければ含まれない, #642）。
+        // フィルター有効時は可視ビューへも反映する（該当しなければ含まれない, #642）。
         self.rebuild_view();
         pos
     }
@@ -953,7 +953,7 @@ impl FileItemModel {
     pub fn remove_item(&mut self, name: &str) -> Option<usize> {
         let pos = self.position_by_name(name)?;
         self.order.remove(pos);
-        // フィルタ有効時は可視ビューからも取り除く（#642）。
+        // フィルター有効時は可視ビューからも取り除く（#642）。
         self.rebuild_view();
         Some(pos)
     }
@@ -1097,7 +1097,7 @@ pub fn file_item_roles(
 
 impl ItemModel for FileItemModel {
     fn count(&self) -> usize {
-        // フィルタ有効時は可視ビューの件数を返す（#642）。
+        // フィルター有効時は可視ビューの件数を返す（#642）。
         match &self.view {
             Some(view) => view.len(),
             None => self.order.len(),
@@ -1116,7 +1116,7 @@ impl ItemModel for FileItemModel {
     }
 
     fn for_each_unfiltered(&self, f: &mut dyn FnMut(&FileItem)) {
-        // `view`（フィルタ後）ではなく `order`（生存中の全項目）を辿る（#861）。
+        // `view`（フィルター後）ではなく `order`（生存中の全項目）を辿る（#861）。
         for &src_idx in &self.order {
             f(&self.items[src_idx]);
         }
@@ -1128,7 +1128,7 @@ impl ItemModel for FileItemModel {
     }
 
     fn visible_index_of(&self, id: usize) -> Option<usize> {
-        // フィルタ有効時は可視ビュー内の位置を返す（非該当アイテムは `None`）（#642）。
+        // フィルター有効時は可視ビュー内の位置を返す（非該当アイテムは `None`）（#642）。
         match &self.view {
             Some(view) => view.iter().position(|&aid| aid == id),
             None => self.order.iter().position(|&aid| aid == id),
@@ -1164,7 +1164,7 @@ impl ItemModel for FileItemModel {
     }
 
     fn total_count(&self) -> usize {
-        // フィルタを無視した `..` 以外の全件数（状態バー「N / M」の M, #642）。
+        // フィルターを無視した `..` 以外の全件数（状態バー「N / M」の M, #642）。
         self.order
             .iter()
             .filter(|&&aid| !self.keys[aid].is_parent)
@@ -1369,7 +1369,7 @@ mod tests {
     #[test]
     fn for_each_unfiltered_yields_rows_hidden_by_the_filter() {
         // #861: フォルダー比較の相手側は「表示中の行」ではなく実在する項目でなければならない。
-        // フィルタ後の一覧で見ると、隠れているだけの項目が「相手側に無い」と誤判定される。
+        // フィルター後の一覧で見ると、隠れているだけの項目が「相手側に無い」と誤判定される。
         let mut model = FileItemModel::new(vec![
             item("a.txt", FileType::File, 0, 0),
             item("b.jpg", FileType::File, 0, 0),
@@ -1590,7 +1590,7 @@ mod tests {
         assert_eq!(names(&model)[3..], ["img1.png", "img10.png", "img2.png"]);
     }
 
-    /// 自然順を切り替えても即時フィルタ（#642）の可視ビューが新しい表示順で作り直される。
+    /// 自然順を切り替えても即時フィルター（#642）の可視ビューが新しい表示順で作り直される。
     #[test]
     fn set_natural_sort_rebuilds_the_filtered_view() {
         let _guard = name_sort::NaturalSortGuard::set(false);
@@ -1598,7 +1598,7 @@ mod tests {
         sort_in_display_order(&mut items);
         let mut model = FileItemModel::new(items);
         model.set_filter(Some("img"));
-        // `..` はフィルタに依らず常に残る。
+        // `..` はフィルターに依らず常に残る。
         assert_eq!(
             names(&model),
             vec!["..", "img1.png", "img10.png", "img2.png"]
@@ -2035,7 +2035,7 @@ mod tests {
         assert_eq!(names(&model), vec!["big", "mid", "small"]);
     }
 
-    // ---- 即時フィルタ（#642）----
+    // ---- 即時フィルター（#642）----
 
     #[test]
     fn filter_hides_non_matching_and_count_shrinks() {
@@ -2115,7 +2115,7 @@ mod tests {
         ];
         let mut model = FileItemModel::new(items);
         model.set_filter(Some("a_"));
-        // フィルタ中にサイズ昇順へソート → 該当分がサイズ順で並ぶ。
+        // フィルター中にサイズ昇順へソート → 該当分がサイズ順で並ぶ。
         model.set_sort(SortRole::Size, false);
         assert_eq!(names(&model), vec!["a_small", "a_big"]);
     }
@@ -2171,7 +2171,7 @@ mod tests {
         assert_eq!(model.total_count(), 2); // `..` を除く全件
         model.set_filter(Some("apple"));
         assert_eq!(model.count(), 2); // `..` + apple（可視件数, parent 含む）
-        assert_eq!(model.total_count(), 2); // フィルタに依らず 2 のまま
+        assert_eq!(model.total_count(), 2); // フィルターに依らず 2 のまま
     }
 
     #[test]
@@ -2520,7 +2520,7 @@ mod tests {
 
     #[test]
     fn grouping_alone_does_not_report_the_model_as_filtered() {
-        // ビューは `is_filtered()` を見て「フィルタ該当 0 件」のプレースホルダーを出す。
+        // ビューは `is_filtered()` を見て「フィルター該当 0 件」のプレースホルダーを出す。
         // グループ化も同じ `view` を使うため、`view.is_some()` を流用すると、全グループを
         // 畳んだだけで「絞り込み結果なし」が出てしまう。
         let mut model = grouped_model();
@@ -2529,12 +2529,12 @@ mod tests {
             model.toggle_group_collapsed(i);
         }
         assert_eq!(model.count(), 1, "残るのは `..` だけ");
-        assert!(!model.is_filtered(), "全部畳んでもフィルタ扱いにしない");
+        assert!(!model.is_filtered(), "全部畳んでもフィルター扱いにしない");
     }
 
     #[test]
     fn grouping_composes_with_the_instant_filter() {
-        // フィルタ（#642）で絞ってからグループ化する。フィルタで消えた項目はグループの
+        // フィルター（#642）で絞ってからグループ化する。フィルターで消えた項目はグループの
         // 件数にも現れない。
         let mut model = grouped_model();
         model.set_filter(Some("a"));
@@ -2544,7 +2544,7 @@ mod tests {
         assert_eq!(
             model.group_spans().iter().map(|s| s.total).sum::<usize>(),
             3,
-            "cherry はフィルタで落ちるのでグループにも入らない"
+            "cherry はフィルターで落ちるのでグループにも入らない"
         );
         model.set_filter(None);
         assert_eq!(model.count(), 5);
@@ -2636,7 +2636,7 @@ mod tests {
 
     #[test]
     fn changing_the_group_role_during_streaming_restores_the_headers() {
-        // 列挙中に落としたグループは、次に射影を作り直す操作（基準の変更・フィルタ）で戻る。
+        // 列挙中に落としたグループは、次に射影を作り直す操作（基準の変更・フィルター）で戻る。
         // 通常はそれ以前に列挙完了の `set_model` が新しいモデルへ差し替えるが、列挙中に
         // ユーザーが基準を選んだときに見出しが出ないままにはしない。
         let mut items = vec![item("..", FileType::ParentDir, 0, 0)];

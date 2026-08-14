@@ -1,7 +1,7 @@
 //! Omnibar（統合入力欄）のモード調停層（#644）。
 //!
 //! アドレスバー行の単一 COMBOBOX（[`AddressBar`](crate::presentation::components::address_bar::AddressBar)）を
-//! [`OmnibarMode`] に応じて切り替える。従来はフィルタ用に別コントロール（`filter_input` EDIT）を
+//! [`OmnibarMode`] に応じて切り替える。従来はフィルター用に別コントロール（`filter_input` EDIT）を
 //! 重ねていたが、コントロール実体を COMBOBOX 一本へ統一し（#644）、入力の意味・確定挙動・
 //! 背景更新可否をモードで切り替える。モード状態は
 //! [`UIComponents::omnibar_mode`](crate::presentation::windows::window_state::ui_components::UIComponents)
@@ -13,11 +13,11 @@
 //! 実際の切り替えは [`apply_mode_visibility`](OmnibarController::apply_mode_visibility) が行う。
 //!
 //! - パンくず空白部クリック / `4` キーで [`activate_edit`](OmnibarController::activate_edit)（編集モードへ）。
-//! - `/`（リスト/ツリーにフォーカス時）で [`activate`](OmnibarController::activate)（フィルタモードへ）。
+//! - `/`（リスト/ツリーにフォーカス時）で [`activate`](OmnibarController::activate)（フィルターモードへ）。
 //! - 入力変更（`CBN_EDITCHANGE`）で [`on_query_changed`](OmnibarController::on_query_changed)。
 //! - `Escape` で各 `deactivate*`（パンくずモードへ戻る）。
 //!
-//! フィルタ/コマンド/検索モード中は現在パスの背景 refresh を抑止し、照合語が上書きされない
+//! フィルター/コマンド/検索モード中は現在パスの背景 refresh を抑止し、照合語が上書きされない
 //! ようにする（[`refresh_address_drive_bar`](super::StatusUiController::refresh_address_drive_bar) の
 //! [`OmnibarMode::allows_path_refresh`] ガード。[#531] と同型の再発防止）。
 //!
@@ -384,7 +384,7 @@ impl OmnibarController {
         );
     }
 
-    /// フィルタモードが有効か。
+    /// フィルターモードが有効か。
     pub fn is_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Filter
     }
@@ -394,12 +394,12 @@ impl OmnibarController {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Command
     }
 
-    /// フィルタモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
-    /// 既にフィルタモードなら入力欄へフォーカスを戻すだけ。
+    /// フィルターモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
+    /// 既にフィルターモードなら入力欄へフォーカスを戻すだけ。
     pub fn activate(state: &mut WindowState, window: HWND) {
         let already = Self::is_active(state);
         Self::set_mode(state, window, OmnibarMode::Filter);
-        // 同一ディレクトリ refresh でフィルタを維持するための基準ディレクトリを記録する。
+        // 同一ディレクトリ refresh でフィルターを維持するための基準ディレクトリを記録する。
         if !already {
             state.ui.ui_components.omnibar_filter_origin = Self::active_pane_canonical(state);
         }
@@ -407,10 +407,10 @@ impl OmnibarController {
             return;
         };
         if !already {
-            // パス表示を退け、空の照合語入力にする（空クエリ＝未フィルタ）。
+            // パス表示を退け、空の照合語入力にする（空クエリ＝未フィルター）。
             ab.set_path("");
             ab.set_cue_banner(Some(&crate::fl!("omnibar-filter-placeholder")));
-            // フィルタ中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
+            // フィルター中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
             ab.close_dropdown();
         }
         ab.set_focus();
@@ -439,13 +439,13 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// フィルタモードを抜ける（パスモードへ戻る）。フィルタを解除し、Omnibar へ現在パスを
+    /// フィルターモードを抜ける（パスモードへ戻る）。フィルターを解除し、Omnibar へ現在パスを
     /// 復元し、リストへフォーカスを戻す。
     pub fn deactivate(state: &mut WindowState, window: HWND) {
         Self::deactivate_inner(state, window, true);
     }
 
-    /// アクティブペインの即時フィルタが**実際に掛かっていれば**解除して `true` を返す（#1442）。
+    /// アクティブペインの即時フィルターが**実際に掛かっていれば**解除して `true` を返す（#1442）。
     ///
     /// 「上へ」の 1 段目に使う。[`deactivate`](Self::deactivate) と違ってフォーカスを動かさない
     /// ——「上へ」はツリービューやコマンドバーのボタンからも来るので、解除のついでにリストへ
@@ -464,11 +464,11 @@ impl OmnibarController {
 
     /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
     fn deactivate_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
-        // モデルのフィルタを解除（全件表示へ復帰）。
+        // モデルのフィルターを解除（全件表示へ復帰）。
         if let Some(lv) = Self::active_list_view(state) {
             lv.set_filter(None);
         }
-        // 全件表示へ戻ったので、旧フィルタ表示リストで seed されたロール解決を全件で張り直す（#642）。
+        // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
         let idx = state.ui.pane_manager.active_pane_index();
         RolesController::seed_roles_updater_for_pane(state, idx);
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
@@ -518,7 +518,7 @@ impl OmnibarController {
         Self::restore_path_display(state);
     }
 
-    /// フィルタモード中なら無条件でパスモードへ戻す（フィルタ解除済みのモデルに対して呼ぶ用途）。
+    /// フィルターモード中なら無条件でパスモードへ戻す（フィルター解除済みのモデルに対して呼ぶ用途）。
     /// ナビゲーション等でモデルが差し替わった後、モードの取り残しを防ぐために使う。
     pub fn dismiss_if_active(state: &mut WindowState, window: HWND) {
         if Self::is_active(state) {
@@ -530,10 +530,10 @@ impl OmnibarController {
 
     /// コマンドパレットを起動する。Omnibar を空にし、全コマンドを候補としてドロップダウンに出す。
     pub fn activate_command(state: &mut WindowState, window: HWND) {
-        // フィルタが有効な状態（'/' フィルタ→Enter でリストへ戻り Filter モードのままの経路）から
+        // フィルターが有効な状態（'/' フィルター→Enter でリストへ戻り Filter モードのままの経路）から
         // 遷移する場合は、先に前モードの cleanup を通す。これを怠ると Command 上書き後の
         // deactivate_command() で `lv.set_filter(None)` が通らず、Path モードなのにリストが隠れ
-        // フィルタ状態で残る。
+        // フィルター状態で残る。
         if Self::is_active(state) {
             Self::deactivate(state, window);
         }
@@ -643,8 +643,8 @@ impl OmnibarController {
     /// 検索モードを起動する。Omnibar を空にし、cue banner を出してフォーカスする。
     /// 既に検索モードなら入力欄へフォーカスを戻すだけ（入力中の検索語を保持する）。
     pub fn activate_search(state: &mut WindowState, window: HWND) {
-        // フィルタ/コマンドから遷移する場合は、先に前モードの cleanup を通す
-        // （activate_command と同じ理由: フィルタ解除やコマンド候補の片付けを飛ばさない）。
+        // フィルター/コマンドから遷移する場合は、先に前モードの cleanup を通す
+        // （activate_command と同じ理由: フィルター解除やコマンド候補の片付けを飛ばさない）。
         Self::dismiss_if_active(state, window);
         Self::dismiss_command_if_active(state, window);
         Self::dismiss_mark_if_active(state, window);
@@ -894,9 +894,9 @@ impl OmnibarController {
         }
     }
 
-    /// アクティブペインのモデルが再構築された直後に呼ぶ（#644）。フィルタ/検索モード中のとき、
+    /// アクティブペインのモデルが再構築された直後に呼ぶ（#644）。フィルター/検索モード中のとき、
     /// 再構築が「同一ディレクトリの refresh（ファイル操作完了・ファイル監視）」なら入力
-    /// （フィルタは照合語を新モデルへ再適用、検索は入力中の検索語）を維持し、「別ディレクトリへの
+    /// （フィルターは照合語を新モデルへ再適用、検索は入力中の検索語）を維持し、「別ディレクトリへの
     /// ナビゲーション」ならモードを畳む（#642 の transient 性）。判定は起動時に記録した
     /// 基準ディレクトリと現在のディレクトリ（canonical URL）の一致で行う。
     pub fn on_model_rebuilt(state: &mut WindowState, window: HWND) {
@@ -925,10 +925,10 @@ impl OmnibarController {
         }
         let current = Self::active_pane_canonical(state);
         if current.is_some() && current == state.ui.ui_components.omnibar_filter_origin {
-            // 同一ディレクトリ: 未フィルタで再構築された新モデルへ照合語を再適用する。
+            // 同一ディレクトリ: 未フィルターで再構築された新モデルへ照合語を再適用する。
             Self::on_query_changed(state);
         } else {
-            // 別ディレクトリ（ナビゲーション）: フィルタを畳む。
+            // 別ディレクトリ（ナビゲーション）: フィルターを畳む。
             Self::deactivate(state, window);
         }
     }

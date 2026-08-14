@@ -361,7 +361,7 @@ async fn test_create_dir_returns_real_id() {
 #[test]
 fn test_resolve_existing_matches_name() {
     let mut server = Server::new();
-    // name フィルタクエリ（`name = 'foo.txt'`）を含むことだけを緩く確認する。
+    // name フィルタークエリ（`name = 'foo.txt'`）を含むことだけを緩く確認する。
     // 要求フィールドは一覧と同じ（#1153 で `files(id)` から拡張）ので、応答も一覧と同形。
     let _found = server
         .mock(
@@ -706,7 +706,7 @@ fn document_url_is_unavailable() {
 // `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。Google Drive は**同一フォルダー内の
 // 同名を許す**ので、検出しないと衝突はエラーにすらならず黙って同名が 2 つできる。
 
-/// 宛先 `PARENT_ID` 直下の name フィルタ検索（`pageSize=1`）。`a.txt` が id `9` で既に居る。
+/// 宛先 `PARENT_ID` 直下の name フィルター検索（`pageSize=1`）。`a.txt` が id `9` で既に居る。
 fn gd_conflict_probe(server: &mut Server) -> mockito::Mock {
     server
         .mock(
@@ -955,7 +955,7 @@ fn copy_items_without_conflict_sends_plain_copy() {
 #[test]
 fn move_items_into_same_folder_never_deletes_the_source() {
     let mut server = Server::new();
-    // name フィルタ検索が移動元自身（id 10）を返す＝同じフォルダーへの移動。
+    // name フィルター検索が移動元自身（id 10）を返す＝同じフォルダーへの移動。
     let _probe = server
         .mock(
             "GET",

@@ -817,7 +817,7 @@ mod tests {
         assert!(items.is_empty());
     }
 
-    // ===== 詳細フィルタ（#650） =====
+    // ===== 詳細フィルター（#650） =====
 
     #[test]
     fn test_search_filters_by_type_group() {

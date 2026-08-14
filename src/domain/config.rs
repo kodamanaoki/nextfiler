@@ -362,8 +362,8 @@ pub struct AppConfig {
     /// 並べ替えの共通設定（#1357）。セクションごと無い旧 config は既定（自然順オン）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<SortConfig>,
-    /// 即時フィルタの共通設定（#1442）。セクションごと無い旧 config は既定
-    /// （「上へ」でフィルタを解除しない＝従来どおり即座に親へ移動）として扱う。
+    /// 即時フィルターの共通設定（#1442）。セクションごと無い旧 config は既定
+    /// （「上へ」でフィルターを解除しない＝従来どおり即座に親へ移動）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterConfig>,
 }
@@ -428,11 +428,11 @@ impl AppConfig {
             .unwrap_or(DEFAULT_NATURAL_SORT)
     }
 
-    /// 即時フィルタ中の「上へ」を、まずフィルタ解除に充てるか（#1442）。**未設定は無効**
+    /// 即時フィルター中の「上へ」を、まずフィルター解除に充てるか（#1442）。**未設定は無効**
     /// ＝従来どおり 1 回で親フォルダーへ移動する（減光 #1429 と同じオプトイン設定）。
     ///
-    /// on にすると、フィルタが**実際に掛かっている**あいだの「上へ」は移動せずフィルタだけを
-    /// 解除し、もう一度押して初めて親へ移動する。判定を「フィルタモードか」ではなく
+    /// on にすると、フィルターが**実際に掛かっている**あいだの「上へ」は移動せずフィルターだけを
+    /// 解除し、もう一度押して初めて親へ移動する。判定を「フィルターモードか」ではなく
     /// 「掛かっているか」で行うのは、照合語が空（`/` を押しただけ）のときに解除へ倒すと
     /// 画面が何も変わらないままキーだけが飲まれるため。
     pub fn filter_clear_on_go_up(&self) -> bool {
@@ -1119,10 +1119,10 @@ pub struct SortConfig {
     pub natural: Option<bool>,
 }
 
-/// 即時フィルタ（#642）の共通設定（#1442）。`[filter]` セクション。
+/// 即時フィルター（#642）の共通設定（#1442）。`[filter]` セクション。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct FilterConfig {
-    /// 即時フィルタが掛かっているときの「上へ」を、まずフィルタ解除に充てるか
+    /// 即時フィルターが掛かっているときの「上へ」を、まずフィルター解除に充てるか
     /// （Tablacus Explorer の `clearfilterwithup` 相当）。`None`/未設定は**無効**
     /// （既定オフ＝従来どおり 1 回で親フォルダーへ移動する）。
     ///
@@ -1693,7 +1693,7 @@ label = "旧ラベル"
         assert!(!roundtrip(config).natural_sort_enabled());
     }
 
-    /// 即時フィルタ中の「上へ」でまずフィルタを解除するのはオプトイン（#1442）。
+    /// 即時フィルター中の「上へ」でまずフィルターを解除するのはオプトイン（#1442）。
     /// セクションごと無い旧 config は従来どおり（1 回で親へ移動）。
     #[test]
     fn test_filter_clear_on_go_up_defaults_to_false() {

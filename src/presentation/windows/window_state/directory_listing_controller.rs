@@ -99,8 +99,8 @@ fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceho
 /// なので、立てた「読み込み中」をここで畳んで元の説明へ戻す。畳まないと、空フォルダーを
 /// 表示中に移動が失敗すると「読み込み中…」が永久に残る。
 ///
-/// 件数は `..` を除いて数える（ステータスバーと同じ O(1) の数え方）。フィルタ中に 0 件なら
-/// ビュー側が `EmptyFolder` よりフィルタ由来のメッセージを優先するため、ここでは考慮不要。
+/// 件数は `..` を除いて数える（ステータスバーと同じ O(1) の数え方）。フィルター中に 0 件なら
+/// ビュー側が `EmptyFolder` よりフィルター由来のメッセージを優先するため、ここでは考慮不要。
 fn placeholder_for_displayed(
     tab: &crate::presentation::windows::window_state::tab::Tab,
 ) -> ViewPlaceholder {
@@ -597,9 +597,9 @@ impl DirectoryListingController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
-            // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
-            // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの
-            // ナビゲーションなら畳む。フィルタは現フォルダー内の transient な絞り込み（#642）。
+            // モデル再構築後のフィルターモード処理（#644）。同一ディレクトリの refresh（ファイル操作
+            // 完了・監視）なら未フィルターの新モデルへ照合語を再適用して維持し、別ディレクトリへの
+            // ナビゲーションなら畳む。フィルターは現フォルダー内の transient な絞り込み（#642）。
             crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
                 state,
                 windows::Win32::Foundation::HWND(std::ptr::null_mut()),
@@ -1216,10 +1216,10 @@ impl DirectoryListingController {
 
         if pane_idx == state.ui.pane_manager.active_pane_index() {
             if is_first {
-                // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルタモードの
+                // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルターモードの
                 // 処理をここでも明示的に通す（#644）。別ディレクトリへのナビゲーションなら畳んで
                 // アドレスバーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。
-                // フィルタ非アクティブ時のみ、早期確定したアドレスバー表示を遷移先へ同期する
+                // フィルター非アクティブ時のみ、早期確定したアドレスバー表示を遷移先へ同期する
                 // （入力中でも force=true で確実に更新, #557。背景ペインでは active 表示を乱さない）。
                 if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
                     crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(

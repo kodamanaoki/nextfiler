@@ -286,7 +286,7 @@ impl WindowState {
 
         let tree_view_state = TreeViewState::new(fs.clone());
         let ui_components = UIComponents {
-            // 「上へ」でまずフィルタを解除するか（#1442）。設定変更時は `on_settings_changed`
+            // 「上へ」でまずフィルターを解除するか（#1442）。設定変更時は `on_settings_changed`
             // が同じ値を写し直す。
             filter_clear_on_go_up: config.filter_clear_on_go_up(),
             ..Default::default()

@@ -1,5 +1,5 @@
 // キーイベントフィルター
-// メッセージループ内でキーイベントをフィルタリングし、
+// メッセージループ内でキーイベントをフィルター処理し、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 use crate::presentation::keyboard::binding;
@@ -29,7 +29,7 @@ enum ActiveControl {
     Unknown,
 }
 
-/// メッセージループ内でキーイベントをフィルタリングする構造体
+/// メッセージループ内でキーイベントをフィルター処理する構造体
 pub struct KeyEventFilter {
     main_hwnd: HWND,
     provider: Box<dyn KeyboardStateProvider>,
@@ -109,7 +109,7 @@ impl KeyEventFilter {
         }
 
         // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
-        // モードでハンドラを振り分ける: フィルタモードは FilterInput（Esc/Enter を横取り）、
+        // モードでハンドラを振り分ける: フィルターモードは FilterInput（Esc/Enter を横取り）、
         // それ以外はパス編集の AddressBar。
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
@@ -122,7 +122,7 @@ impl KeyEventFilter {
             {
                 use crate::presentation::components::omnibar::OmnibarMode;
                 match state.ui.ui_components.omnibar_mode {
-                    // 検索モード（#649）のキー処理はフィルタと同一（Esc/Enter を横取りして
+                    // 検索モード（#649）のキー処理はフィルターと同一（Esc/Enter を横取りして
                     // アプリ側処理へ、F4/↑/↓ は履歴走査を防ぐため握り潰し）なので共用する。
                     // マークモード（#860）も同様（Enter で確定・Esc で解除）。
                     OmnibarMode::Filter | OmnibarMode::Search | OmnibarMode::Mark => {
@@ -175,7 +175,7 @@ impl KeyEventFilter {
     /// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
     pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
         // Alt 併用キーは WM_SYSKEYDOWN で届く。通常のキー処理は WM_KEYDOWN のみを扱うが、
-        // フィルタモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+↑）だけは
+        // フィルターモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+↑）だけは
         // ここで消費し、COMBOBOX にドロップダウンを開かせない（#644）。Alt+F4 は Windows 標準の
         // ウィンドウを閉じるショートカットなので抑止しない（既定処理へ委ねる）。
         let is_syskey = message.message == WM_SYSKEYDOWN;
@@ -189,7 +189,7 @@ impl KeyEventFilter {
         let focus_hwnd = self.provider.get_focus();
 
         // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
-        // 他のダイアログやコントロールへの入力とみなし、フィルタリングをスキップする
+        // 他のダイアログやコントロールへの入力とみなし、フィルター処理をスキップする
         if focus_hwnd != self.main_hwnd && !self.provider.is_child(self.main_hwnd, focus_hwnd) {
             return false;
         }

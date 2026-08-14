@@ -11,7 +11,7 @@ mod wsl;
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
 // `FileTypeGroup` の定義は domain 直下（#865 で描画側と共用するため引き上げた）。検索の
-// `type=` フィルタと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
+// `type=` フィルターと同じ名前空間から引けるよう、ここから再エクスポートし続ける。
 pub use crate::domain::file_type_group::FileTypeGroup;
 pub use search_query::{SearchMatcher, SearchQuery, TypeFilter};
 pub use url_normalizer::{
@@ -193,7 +193,7 @@ pub enum VirtualPath {
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
-    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`。詳細フィルタ（#650 / #800 / #941）を
+    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`。詳細フィルター（#650 / #800 / #941）を
     /// 指定した場合のみ `&type={種類}` / `&modified_since={YYYY-MM-DD}` / `&content={内容語}` /
     /// `&empty=folders` が続く。base の正規 URL 自身がクエリを持つとき（共有リンク等）のみ
     /// `search://?base={エンコード済み base}&q={term}` 形式になる（#1026）。

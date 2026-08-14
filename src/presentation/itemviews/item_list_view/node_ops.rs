@@ -432,9 +432,9 @@ impl ItemListView {
 
         // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
         // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
-        // `old_pos`/`new_pos` は **表示（フィルタ後）インデックス**で返す。`PaneController` がこれを
-        // `roles_updater` の表示リスト位置として使うため、フィルタで非表示の項目が前にあっても
-        // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルタ無効時は
+        // `old_pos`/`new_pos` は **表示（フィルター後）インデックス**で返す。`PaneController` がこれを
+        // `roles_updater` の表示リスト位置として使うため、フィルターで非表示の項目が前にあっても
+        // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルター無効時は
         // 表示 index == order 位置なので従来と同値（#642 レビュー指摘）。
         // `drop_override` はアイコン（拡張子依存）、`drop_content_derived` は内容/パス依存の解決値
         // ＝サムネイル（#534）と非同期セルテキスト（「状態」列, #1105）の無効化フラグ。内容更新
@@ -462,7 +462,7 @@ impl ItemListView {
                         )
                     } else {
                         let pos = flat.insert_item(item);
-                        // `pos` は `order` 上の位置。フィルタ有効時は表示順 index と食い違うため、
+                        // `pos` は `order` 上の位置。フィルター有効時は表示順 index と食い違うため、
                         // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
                         let source_id = flat.source_id_at_order(pos)?;
                         let new_disp = flat.visible_index_of(source_id);

@@ -301,15 +301,15 @@ pub trait ListViewOperation {
     /// 借用になるため、roles 登録に必要な安定 ID は引数で渡す。object-safe にするため
     /// `&mut dyn FnMut` を取る。既定 no-op。
     fn for_each_item(&self, _f: &mut dyn FnMut(usize, usize, &FileItem)) {}
-    /// 即時フィルタ（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。比較の相手側は
+    /// 即時フィルター（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。比較の相手側は
     /// 「表示中の行」ではなく「フォルダーに実在する項目」でなければならないため、`for_each_item`
     /// とは別の入口にしてある。既定 no-op。
     fn for_each_unfiltered_item(&self, _f: &mut dyn FnMut(&FileItem)) {}
-    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
+    /// 即時フィルター（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}
     /// パターン一括マーク（#860）。`pattern` に該当する表示中の行をまとめてチェックする
-    /// （既存のチェックは保持）。照合規則は即時フィルタと共通。既定 no-op。
+    /// （既存のチェックは保持）。照合規則は即時フィルターと共通。既定 no-op。
     fn mark_by_pattern(&self, _pattern: &str) {}
     /// パターン一括マークのトグル（#860）。該当行が全てチェック済みなら解除、そうでなければ
     /// 付与する。既定 no-op。
@@ -326,18 +326,18 @@ pub trait ListViewOperation {
     }
     /// ビュー内プレースホルダー（#897）の状態を設定する。行が 1 件も無いときだけ、対応する
     /// グリフとメッセージがビュー中央へ描かれる（1 件でもあれば描画側が黙るため、呼び出し側は
-    /// 件数を気にせず「状態」だけ伝えてよい）。即時フィルタ 0 件はビュー側がモデルから導出する
+    /// 件数を気にせず「状態」だけ伝えてよい）。即時フィルター 0 件はビュー側がモデルから導出する
     /// ためここでは扱わない。既定 no-op。
     fn set_placeholder(
         &self,
         _placeholder: crate::presentation::itemviews::item_list_view::ViewPlaceholder,
     ) {
     }
-    /// 即時フィルタが有効か（#642）。既定 `false`。
+    /// 即時フィルターが有効か（#642）。既定 `false`。
     fn filter_active(&self) -> bool {
         false
     }
-    /// フィルタを無視した `..` を除く全件数（状態バー「N / M」の分母 M, #642）。既定 0。
+    /// フィルターを無視した `..` を除く全件数（状態バー「N / M」の分母 M, #642）。既定 0。
     fn total_item_count(&self) -> usize {
         0
     }
@@ -533,7 +533,7 @@ pub trait AddressBarOperation {
     fn set_path(&self, path: &str);
     fn get_path(&self) -> String;
     fn get_selected_history(&self) -> Option<String>;
-    /// 可視/不可視を切り替える（#676）。パンくずモードでは隠れ、編集・フィルタ・コマンド・
+    /// 可視/不可視を切り替える（#676）。パンくずモードでは隠れ、編集・フィルター・コマンド・
     /// 検索の各入力モードで可視になる。デフォルトは何もしない（テストモック等の後方互換）。
     fn set_visible(&self, _visible: bool) {}
     fn add_history(&self, path: &str);
@@ -554,7 +554,7 @@ pub trait AddressBarOperation {
     /// COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は EDIT 子へ転送する。
     /// デフォルトは何もしない（テストモック等の後方互換）。
     fn set_cue_banner(&self, _text: Option<&str>) {}
-    /// 履歴ドロップダウンを閉じる（#644 フィルタモード中は履歴表示を抑止する）。
+    /// 履歴ドロップダウンを閉じる（#644 フィルターモード中は履歴表示を抑止する）。
     /// デフォルトは何もしない。
     fn close_dropdown(&self) {}
     /// リスト項目を全消去する（#42 コマンドモードで候補を差し替える際に使う）。

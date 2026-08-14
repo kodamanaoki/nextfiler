@@ -177,7 +177,7 @@ impl TestSetup {
         self.attach_list_views_filtered(active, other, None);
     }
 
-    /// [`attach_list_views`](Self::attach_list_views) に加え、逆ペインへ即時フィルタ（#642）を
+    /// [`attach_list_views`](Self::attach_list_views) に加え、逆ペインへ即時フィルター（#642）を
     /// 適用する。フォルダー比較の相手側が絞り込まれていても実在項目で比較されることの検証用。
     fn attach_list_views_filtered(
         &mut self,
@@ -937,7 +937,7 @@ fn compare_mark_sees_rows_hidden_by_the_other_panes_filter() {
     FileOpsHandler::handle(window, &mut setup.state, menu::IDM_COMPARE_MARK as u32);
     assert!(
         !is_checked(&setup, 0, 1),
-        "逆ペインのフィルタで隠れているだけの同名項目を欠落扱いにしてはならない"
+        "逆ペインのフィルターで隠れているだけの同名項目を欠落扱いにしてはならない"
     );
 }
 
@@ -1335,7 +1335,7 @@ fn verify_dir(name: &str) -> FileItem {
 /// メニュー / パレットからの id がコントローラーへ届き、選択したファイルが計算される。
 ///
 /// **フォルダーは対象から落とす**（中身の再帰ハッシュという別機能に化ける）。ジョブが実際に
-/// 何を読んだかまで見るので、入口のフィルタが効いていなければ落ちる。待ちは固定 sleep では
+/// 何を読んだかまで見るので、入口のフィルターが効いていなければ落ちる。待ちは固定 sleep では
 /// なく完了通知（#1076 / #1143）。
 #[test]
 fn file_verify_hashes_selected_files_and_skips_folders() {
@@ -1374,7 +1374,7 @@ fn file_verify_hashes_selected_files_and_skips_folders() {
         vec!["a.bin"],
         "フォルダーは対象から落とすべき"
     );
-    // 実際に読んだのは選んだファイルだけ（入口のフィルタが効いていることの本体）。
+    // 実際に読んだのは選んだファイルだけ（入口のフィルターが効いていることの本体）。
     //
     // **結果そのものは assert しない。** このペインは物理パス（`C:\test_dir`）を名乗る
     // モック FS なので、署名検証には本物の `AuthenticodeVerifier` が刺さる。実在しない
@@ -1944,7 +1944,7 @@ fn compress_uses_the_focused_file_when_nothing_is_checked() {
 
 /// `..` にカーソルがあるだけなら、クリップボードとショートカット作成は**黙って no-op**（#1274 レビュー）。
 ///
-/// 中央フィルタで対象が空になるのは `..` にカーソルがあるだけの**常態**なので、そのまま
+/// 中央フィルターで対象が空になるのは `..` にカーソルがあるだけの**常態**なので、そのまま
 /// capability 判定へ落とすと「ローカル限定」「コピー非対応」という**誤った理由**の警告が
 /// ローカルフォルダーで出る。トースト自体はテストから観測できない（`ToastManager` は実 Win32 で
 /// テストでは `None`）ため、誤警告の枝ではなく no-op + フォーカス復元の枝を通ったことを
@@ -2009,14 +2009,14 @@ fn rename_dialog_ignores_the_parent_dir_entry() {
     );
 }
 
-// ---- 即時フィルタ中の「上へ」（#1442） ----
+// ---- 即時フィルター中の「上へ」（#1442） ----
 //
-// `[filter] clear_on_go_up` が on のとき、フィルタが掛かっているあいだの「上へ」は移動せず
-// フィルタだけを解除する。ガードは `NavigationController::navigate_go_up`（収束点）に置いて
+// `[filter] clear_on_go_up` が on のとき、フィルターが掛かっているあいだの「上へ」は移動せず
+// フィルターだけを解除する。ガードは `NavigationController::navigate_go_up`（収束点）に置いて
 // あるので、ここでは**入口ごと**に「2 段階になる経路」と「ならない経路」を固定する。
 
 /// アクティブペイン（index 0）を `C:\test_dir` に置き、`..` + ファイル 1 件の一覧を据えたうえで
-/// 即時フィルタを掛けた状態を作る。`/` を押して照合語を打ち、`Enter` でリストへ戻った直後
+/// 即時フィルターを掛けた状態を作る。`/` を押して照合語を打ち、`Enter` でリストへ戻った直後
 /// （Omnibar は `Filter` モードのまま・モデルは絞り込み済み）と同じ状態。
 ///
 /// 戻り値は投入された列挙要求の受信口。
@@ -2094,7 +2094,7 @@ fn send_list_notification(setup: &mut TestSetup, code: u32) {
     }
 }
 
-/// #1442: 設定 on のとき、フィルタ中の `BackSpace` は 1 回目でフィルタだけを解除し、
+/// #1442: 設定 on のとき、フィルター中の `BackSpace` は 1 回目でフィルターだけを解除し、
 /// 2 回目で親フォルダーへ移動する。
 #[test]
 fn backspace_clears_the_filter_first_then_goes_up() {
@@ -2110,11 +2110,11 @@ fn backspace_clears_the_filter_first_then_goes_up() {
 
     assert!(
         !active_list_view(&setup).filter_active(),
-        "1 回目はフィルタを解除すべき"
+        "1 回目はフィルターを解除すべき"
     );
     assert!(
         !OmnibarController::is_active(&setup.state),
-        "フィルタモードも畳んでパス表示へ戻すべき（モードが残ると背景更新のパス上書きガードが効き続ける）"
+        "フィルターモードも畳んでパス表示へ戻すべき（モードが残ると背景更新のパス上書きガードが効き続ける）"
     );
     assert!(
         !listing_in_flight(&setup),
@@ -2135,7 +2135,7 @@ fn backspace_clears_the_filter_first_then_goes_up() {
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
 
-/// #1442 の対照: 設定 off（既定）なら、フィルタ中でも `BackSpace` 1 回で親へ移動する。
+/// #1442 の対照: 設定 off（既定）なら、フィルター中でも `BackSpace` 1 回で親へ移動する。
 #[test]
 fn backspace_goes_up_immediately_when_the_option_is_off() {
     use crate::presentation::itemviews::item_list_view::ILVN_BACKSPACE;
@@ -2169,10 +2169,10 @@ fn the_go_up_command_clears_the_filter_first_too() {
 
 /// #1442: コマンドパレット（`:`）から実行する「上へ」は 1 回で親へ移動する。
 ///
-/// パレットは**開いた時点で**フィルタを解除する（`activate_command` の後始末。一覧はその場で
+/// パレットは**開いた時点で**フィルターを解除する（`activate_command` の後始末。一覧はその場で
 /// 全件へ戻る）ので、コマンドを選ぶ時点で隠れている行が無い。ここで 1 段目を挟むと、画面が
 /// 何も変わらないまま操作が 1 回空振りする——`go_up_is_not_swallowed_when_the_filter_mode_has_no_query`
-/// と同じ穴。パレット起動前のフィルタ状態を持ち回って「上へ」で消費する形にすると、この
+/// と同じ穴。パレット起動前のフィルター状態を持ち回って「上へ」で消費する形にすると、この
 /// テストが赤くなる。
 #[test]
 fn the_go_up_command_from_the_palette_moves_in_one_press() {
@@ -2184,7 +2184,7 @@ fn the_go_up_command_from_the_palette_moves_in_one_press() {
     OmnibarController::activate_command(&mut setup.state, window);
     assert!(
         !active_list_view(&setup).filter_active(),
-        "前提: パレットを開いた時点でフィルタは解除されている"
+        "前提: パレットを開いた時点でフィルターは解除されている"
     );
 
     ViewHandler::handle(window, &mut setup.state, menu::IDM_NAV_UP as u32);
@@ -2199,7 +2199,7 @@ fn the_go_up_command_from_the_palette_moves_in_one_press() {
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
 
-/// #1442: 「フィルタモードだが照合語が空」（`/` を押しただけ）では 1 段目を挟まない。
+/// #1442: 「フィルターモードだが照合語が空」（`/` を押しただけ）では 1 段目を挟まない。
 ///
 /// 判定を Omnibar のモードで行うと、**画面が何も変わらないまま「上へ」が 1 回飲まれる**。
 /// 隠れている行が無いのだから解除する対象も無い。
@@ -2213,7 +2213,7 @@ fn go_up_is_not_swallowed_when_the_filter_mode_has_no_query() {
     active_list_view(&setup).set_filter(None);
     assert!(
         OmnibarController::is_active(&setup.state),
-        "前提: モードはフィルタのまま"
+        "前提: モードはフィルターのまま"
     );
 
     send_list_notification(&mut setup, ILVN_BACKSPACE);
@@ -2228,10 +2228,10 @@ fn go_up_is_not_swallowed_when_the_filter_mode_has_no_query() {
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
 
-/// #1442: `..` 行の活性化（Enter / ダブルクリック）はフィルタ中でもそのまま移動する。
+/// #1442: `..` 行の活性化（Enter / ダブルクリック）はフィルター中でもそのまま移動する。
 ///
 /// 行を選んで開く操作なので 2 段階にする意味が無く、`..` は照合語に依らず常に可視なので
-/// この導線は残る。ここが `navigate_go_up`（ガード付き）へ戻されると、フィルタ中に `..` を
+/// この導線は残る。ここが `navigate_go_up`（ガード付き）へ戻されると、フィルター中に `..` を
 /// ダブルクリックしても何も起きない（ように見える）。
 #[test]
 fn activating_the_parent_dir_row_moves_even_while_filtering() {
@@ -2245,7 +2245,7 @@ fn activating_the_parent_dir_row_moves_even_while_filtering() {
 
     assert!(
         active_list_view(&setup).filter_active(),
-        "`..` の活性化ではフィルタを解除しない"
+        "`..` の活性化ではフィルターを解除しない"
     );
     assert!(listing_in_flight(&setup), "そのまま親へ移動すべき");
     let requested = requested_paths

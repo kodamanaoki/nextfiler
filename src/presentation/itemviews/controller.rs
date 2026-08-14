@@ -348,7 +348,7 @@ impl ItemListController {
     /// [`on_mark_by_pattern`](Self::on_mark_by_pattern) と同じ意味論）。条件を変えて 2 回実行すれば
     /// 和集合が得られ、取り消しは `Home`（全マークトグル）が担う。
     ///
-    /// 照合対象は**表示中の行だけ**（[`matched_indices`] と同じ理由で、即時フィルタに隠れている
+    /// 照合対象は**表示中の行だけ**（[`matched_indices`] と同じ理由で、即時フィルターに隠れている
     /// 行はマークしない）。`..` は常に対象外。
     pub fn on_mark_by_compare(
         sel: &mut SelectionManager,
@@ -372,7 +372,7 @@ impl ItemListController {
 
 /// `matcher` に該当する行（`..` を除く）の表示順インデックス（#860）。
 ///
-/// 照合対象は**表示中の行だけ**（即時フィルタで隠れている行は該当しない）。見えていない行が
+/// 照合対象は**表示中の行だけ**（即時フィルターで隠れている行は該当しない）。見えていない行が
 /// マークされると、その後のファイル操作の対象が画面から読み取れなくなるため。
 fn matched_indices(
     sel: &SelectionManager,
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn mark_by_pattern_uses_the_shared_matcher_rules() {
-        // 大小無視・マスクの全体一致・`;` の OR は NameMatcher（フィルタと共通）に従う。
+        // 大小無視・マスクの全体一致・`;` の OR は NameMatcher（フィルターと共通）に従う。
         let (mut sel, m) = setup_named(&["Photo.JPG", "notes.txt", "shot.png"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.jpg;*.PNG"));
         assert_eq!(sel.checked_indices(), vec![1, 3]);

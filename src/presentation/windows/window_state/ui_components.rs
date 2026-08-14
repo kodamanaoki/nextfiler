@@ -7,7 +7,7 @@ use crate::presentation::components::status_bar::StatusBar;
 
 #[derive(Default)]
 pub struct UIComponents {
-    /// Omnibar 本体（#644）。パス入力/フィルタ等を単一 COMBOBOX で扱う。実装は
+    /// Omnibar 本体（#644）。パス入力/フィルター等を単一 COMBOBOX で扱う。実装は
     /// [`AddressBar`](crate::presentation::components::address_bar::AddressBar)、
     /// テストでは `MockAddressBar`。`toolbar` と同じ理由で trait object にする
     /// （具象型のままだと HWND を必要とする本物しか置けず、`refresh_address_drive_bar` の
@@ -18,11 +18,11 @@ pub struct UIComponents {
     pub breadcrumb_bar: Option<BreadcrumbBar>,
     /// Omnibar の現在モード（#644）。`address_bar` の意味・通知・背景更新可否を切り替える。
     pub omnibar_mode: OmnibarMode,
-    /// フィルタモードに入ったときのディレクトリ（canonical URL）。同一ディレクトリの refresh
-    /// （ファイル操作完了・監視）ではフィルタを維持し、別ディレクトリへのナビゲーションでのみ
+    /// フィルターモードに入ったときのディレクトリ（canonical URL）。同一ディレクトリの refresh
+    /// （ファイル操作完了・監視）ではフィルターを維持し、別ディレクトリへのナビゲーションでのみ
     /// 畳むための基準（#644）。
     pub omnibar_filter_origin: Option<String>,
-    /// 即時フィルタ中の「上へ」でまずフィルタを解除するか（#1442）。`config.toml` の
+    /// 即時フィルター中の「上へ」でまずフィルターを解除するか（#1442）。`config.toml` の
     /// `[filter] clear_on_go_up` を起動時と `SettingsChanged` で写した実行時の値。
     ///
     /// 打鍵のたびに `ConfigRepository::load`（TOML の読み込みと解析）を通さないためにここへ

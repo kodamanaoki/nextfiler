@@ -307,7 +307,7 @@ impl RolesController {
     /// 保つため。毎バッチ全件 seed し直すと、解決済みの行まで取り消して投入し直すことになる
     /// （ローカル FS は 256 件ごとに 1 バッチ）。
     ///
-    /// `FlatItemModel::append_items` は即時フィルタ（#642）が有効でも可視ビューの末尾へ足すため、
+    /// `FlatItemModel::append_items` は即時フィルター（#642）が有効でも可視ビューの末尾へ足すため、
     /// 追記分は必ず `from_display_index` 以降に並ぶ。
     pub(crate) fn append_role_items_for_pane(
         state: &mut WindowState,

@@ -91,7 +91,7 @@ impl KeyboardHandler {
     }
 
     fn dispatch(state: &mut WindowState, window: HWND, ctx: &KeyEventContext) -> LRESULT {
-        // 0. 即時フィルタ起動（'/'）。list/tree フォーカス時のみここへ届く（#642 / Omnibar #644）。
+        // 0. 即時フィルター起動（'/'）。list/tree フォーカス時のみここへ届く（#642 / Omnibar #644）。
         //    検索より前に処理し、'/' を検索入力へ流さない。
         if ctx.vkey == constants::KEY_SLASH && !ctx.ctrl_pressed {
             use crate::presentation::windows::window_state::OmnibarController;

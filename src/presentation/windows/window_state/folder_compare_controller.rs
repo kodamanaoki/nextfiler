@@ -49,7 +49,7 @@ impl FolderCompareController {
             .name_equivalence()
             .stricter(other_pane.get_current_fs().name_equivalence());
         let mut index = FolderIndex::new(case);
-        // 相手側は**フィルタを無視した全項目**で索引する。逆ペインで `*.jpg` を絞り込んだまま
+        // 相手側は**フィルターを無視した全項目**で索引する。逆ペインで `*.jpg` を絞り込んだまま
         // 比較すると、隠れているだけの `a.txt` が索引に無く「逆ペインに無い」と誤マークされ、
         // そのまま差分コピーへ進んでしまうため（自ペイン側は逆に、見えている行だけをマークする
         // ＝操作対象が画面から読み取れる状態を保つ）。

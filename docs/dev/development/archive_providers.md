@@ -296,7 +296,7 @@ impl ArchiveProvider for XarArchiveProvider {
 **`list_directory` の実装パターン（他プロバイダーと共通）:**
 
 1. `list_entries` で全エントリを取得する。
-2. `internal_path` に一致する直下エントリのみフィルタリングする。
+2. `internal_path` に一致する直下エントリのみに絞り込む。
 3. `HashSet` で重複排除（暗黙的ディレクトリ）する。
 4. ディレクトリ優先・名前順でソートして返す。
 

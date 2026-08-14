@@ -727,7 +727,7 @@ impl FileOperationController {
         // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
         // [`Pane::get_selected_file_items`] が中央で落とす（#1274）が、この関数は重複ファイル
         // 検索（#879）の結果ダイアログからも呼ばれる——**選択とは別のソース**なので中央の
-        // フィルタが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
+        // フィルターが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
         // 別ソースの経路にもガードを残す。`(パス, 表示名)` しか無い層なので判定は名前で行う。
         let items: Vec<(PathBuf, String)> =
             items.into_iter().filter(|(_, name)| name != "..").collect();
@@ -1595,7 +1595,7 @@ impl FileOperationController {
             .fs_boundary_path();
 
         // 対象が空なら「ローカル限定」の警告へ落とさず no-op で戻る（#1274）。`..` にカーソルが
-        // あるだけの状態は中央フィルタで対象が空になる常態で、そのまま流すとローカルフォルダー
+        // あるだけの状態は中央フィルターで対象が空になる常態で、そのまま流すとローカルフォルダー
         // にいるのに「ここでは作れない」という誤った理由を通知することになる。
         let targets = Self::get_selected_items(state);
         if targets.is_empty() {
@@ -2009,7 +2009,7 @@ impl FileOperationController {
         use crate::presentation::itemviews::clipboard;
 
         // 対象が空なら capability 判定へ落とさず no-op で戻る（#1274）。`..` にカーソルがある
-        // だけの状態は中央フィルタで対象が空になる**常態**なので、そのまま下へ流すと
+        // だけの状態は中央フィルターで対象が空になる**常態**なので、そのまま下へ流すと
         // `drag_source_local_paths` / `drag_source_virtual_entries` が「載せられない」と同じ
         // `None` を返し、**ローカルフォルダーにいるのに**「ローカル限定」「コピー非対応」という
         // 誤った理由で警告してしまう。空はここで分ける。

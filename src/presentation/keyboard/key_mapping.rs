@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn test_should_handle_in_list_view_key_slash() {
-        // '/' は即時フィルタ（#642）起動キーとしてリスト/ツリーで横取りする。
+        // '/' は即時フィルター（#642）起動キーとしてリスト/ツリーで横取りする。
         assert!(should_handle_in_list_view(
             KEY_SLASH, false, false, false, false
         ));

@@ -77,7 +77,7 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       （#1576 で Insert / F4 の「抑止のみ」併記を撤去）。
     │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
     │     使い、リスト / ツリーにフォーカスがあるときだけ横取りして直接転送する
-    │     （Omnibar のフィルタ系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
+    │     （Omnibar のフィルター系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
     │     素通し集合のキー（矢印/PageUp/PageDown/F10）は Alt 押下の有無に依らず
     │     intercept_exact_in_view、それ以外は Alt 押下時のみ intercept_alt_in_view（#1575）。
     │     引けなければ既定処理（メニューバー起動 / WM_CONTEXTMENU / Alt メニュー）へ委ねる。
@@ -91,7 +91,7 @@ KeyboardHandler::handle_app_key_event   (app_messages.rs 経由で handler.rs �
 dispatch()  特殊段 → 束縛テーブル の順
     │
     ├─ 特殊段（固定 chord→command に馴染まないもの。テーブルには載せない）
-    │    ├ '/'        即時フィルタ起動（#642）
+    │    ├ '/'        即時フィルター起動（#642）
     │    ├ ':'        コマンドパレット起動（#42）
     │    ├ 英字       インクリメンタルサーチ（search.rs）
     │    ├ 'S'        検索モード起動（#649）

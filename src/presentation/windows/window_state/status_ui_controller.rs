@@ -187,7 +187,7 @@ impl StatusUiController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
-        // フィルタ/コマンド/検索モード（Omnibar #644 / #42 / #649）中は COMBOBOX が照合語入力を
+        // フィルター/コマンド/検索モード（Omnibar #644 / #42 / #649）中は COMBOBOX が照合語入力を
         // 保持している。現在パスを書き込むと照合語を上書きしてしまうため（#531 と同型）、force に
         // 関わらず抑止する。Command も force=true の同期経路（streaming 初回バッチ等）でクエリが
         // 上書きされ得る。判定は OmnibarMode 側の単一定義へ寄せる（#676）。
@@ -428,7 +428,7 @@ impl StatusUiController {
                 .map(|it| it.file_type == FileType::ParentDir)
                 .unwrap_or(false);
             visible = n.saturating_sub(has_parent as usize);
-            // 即時フィルタ有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
+            // 即時フィルター有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
             filtered = lv.filter_active();
             total = lv.total_item_count();
             sel = lv.selection_summary();
@@ -1073,7 +1073,7 @@ mod tests {
         );
     }
 
-    /// フィルタモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。
+    /// フィルターモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。
     /// COMBOBOX が保持している照合語を現在パスで上書きしないための抑止（#531 と同型）に
     /// ドライブバーも巻き込まれる、という現仕様の固定。
     #[test]
@@ -1113,14 +1113,14 @@ mod tests {
     // 選択集計そのもの（`summarize_selection`）は `presentation::utils` 側でテストする。
     // ここではセグメントの取捨選択だけを固定する。
 
-    /// 非選択・非フィルタ・非ディスクなら件数セグメントのみ。
+    /// 非選択・非フィルター・非ディスクなら件数セグメントのみ。
     #[test]
     fn build_segments_items_only_when_nothing_else() {
         let segs = build_status_segments(5, false, 5, SelectionSummary::default(), None, None);
         assert_eq!(segs, vec![StatusSegment::Items { visible: 5 }]);
     }
 
-    /// フィルタ中は件数セグメントが「N / M」になる。
+    /// フィルター中は件数セグメントが「N / M」になる。
     #[test]
     fn build_segments_uses_filtered_count() {
         let segs = build_status_segments(2, true, 5, SelectionSummary::default(), None, None);

@@ -43,7 +43,7 @@ const DISPLAY_IDS: [i32; 8] = [
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
 /// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、自然順ソート（#1357）・
-/// 即時フィルタ中の「上へ」（#1442）のチェックボックスを保持する。
+/// 即時フィルター中の「上へ」（#1442）のチェックボックスを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
@@ -126,7 +126,7 @@ pub fn create(
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;
 
-    // 即時フィルタ中の「上へ」（#1442）。一覧の絞り込みに関わる操作なので自然順ソートの並びへ
+    // 即時フィルター中の「上へ」（#1442）。一覧の絞り込みに関わる操作なので自然順ソートの並びへ
     // 置く。`WS_GROUP` はラジオのグループを閉じた `natural_sort` で足りている。
     let filter_clear_on_go_up = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
@@ -313,7 +313,7 @@ fn write_dim_inactive(config: &mut Config, checked: bool) {
         .dim_inactive = Some(checked);
 }
 
-/// 即時フィルタ中の「上へ」でまずフィルタを解除するか（#1442）のチェック状態を config へ
+/// 即時フィルター中の「上へ」でまずフィルターを解除するか（#1442）のチェック状態を config へ
 /// 書き出す。
 ///
 /// 減光（#1429）と同じく**既定側（オフ）も明示的に書く**。書かないと、一度オンにしてから

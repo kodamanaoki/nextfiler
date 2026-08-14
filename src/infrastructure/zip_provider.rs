@@ -179,7 +179,7 @@ impl ArchiveProvider for ZipArchiveProvider {
             }
         }
 
-        // 3. パイプライン処理: フィルタリング、相対パス解決、重複排除、エントリ構築
+        // 3. パイプライン処理: 絞り込み、相対パス解決、重複排除、エントリ構築
         let mut entries = raw_entries
             .into_iter()
             .filter_map(
