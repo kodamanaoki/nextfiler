@@ -194,14 +194,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let archive_encoding =
         Arc::new(nextfiler::application::archive_encoding::ArchiveEncoding::new(zip_code_page));
 
+    // 暗号化書庫の鍵も同じ形で配る（#1397）。閲覧側 provider と展開ジョブが同じ預かり所を
+    // 見るので、展開のために 1 度入れた鍵でそのまま一覧もプレビューも読める。
+    let archive_password =
+        Arc::new(nextfiler::application::archive_password::ArchivePassword::new());
+
     let fs = Arc::new(LocalFileSystem::with_zip_encoding(archive_encoding.clone()));
     let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
-    let zip_provider = Arc::new(ZipArchiveProvider::new(archive_encoding.clone()));
-    let sevenz_provider = Arc::new(SevenZArchiveProvider);
+    let zip_provider = Arc::new(
+        ZipArchiveProvider::new(archive_encoding.clone()).with_password(archive_password.clone()),
+    );
+    let sevenz_provider = Arc::new(SevenZArchiveProvider::new(archive_password.clone()));
     let tar_provider = Arc::new(TarArchiveProvider);
     let rar_provider = Arc::new(RarArchiveProvider);
     let gz_provider = Arc::new(GzArchiveProvider);
@@ -418,6 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         factory,
         providers,
         archive_encoding,
+        archive_password,
         auth_services,
         sharepoint_fs,
         onedrive_business_fs,

@@ -58,6 +58,7 @@ fn setup_window_state_with_notifier() -> (
         factory,
         providers,
         Arc::new(nextfiler::application::archive_encoding::ArchiveEncoding::default()),
+        Arc::new(nextfiler::application::archive_password::ArchivePassword::new()),
         notifier.clone(),
         Arc::new(nextfiler::application::job_manager::NoopListDirectoryNotifier),
         Arc::new(nextfiler::application::job_manager::NoopTreeExpansionNotifier),

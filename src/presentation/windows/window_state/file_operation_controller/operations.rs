@@ -3055,6 +3055,9 @@ impl FileOperationController {
             .get_current_path()
             .to_input_default();
         let ctx = OperationContext::from_state(state);
+        // 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと同じ `Arc` をジョブへ
+        // 渡すので、ここで入れた鍵はそのまま一覧・プレビューにも効く。
+        let archive_password = state.services.archive_password.clone();
 
         // 展開は ExtractJob がソース（アーカイブ）側 FS の圧縮能力を要求する。アクティブ FS が
         // 非対応（クラウド等）なら、宛先入力ダイアログを出す前にグレースフルに不可を伝える（#468）。
@@ -3099,7 +3102,13 @@ impl FileOperationController {
                     // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
                     let dest_path = vp.fs_boundary_path();
                     Self::with_job_manager(state, |fs| {
-                        fs.request_extract_items(path, ctx.active_fs, dest_path, dest_fs)
+                        fs.request_extract_items(
+                            path,
+                            ctx.active_fs,
+                            dest_path,
+                            dest_fs,
+                            archive_password,
+                        )
                     });
                 }
                 Err(e) => {

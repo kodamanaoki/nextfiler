@@ -127,7 +127,10 @@ impl ArchiveEncodingController {
     }
 
     /// 書庫チェーンの根にある物理パス。多段ネストなら一番外側。
-    fn root_archive(archive_path: &VirtualPath) -> Option<PathBuf> {
+    ///
+    /// 書庫ごとの値（コードページ #1502 / パスワード #1397）を引く**唯一のキーの作り方**。
+    /// パスワード側で書き起こすと、多段ネストで別の書庫を指す実装が並んでしまう。
+    pub(crate) fn root_archive(archive_path: &VirtualPath) -> Option<PathBuf> {
         match archive_path {
             VirtualPath::Physical(path) => Some(path.clone()),
             VirtualPath::Archive { archive_path, .. } => Self::root_archive(archive_path),
@@ -583,7 +586,7 @@ mod tests {
         state.services.archive_providers = vec![
             Arc::new(ZipArchiveProvider::new(encoding.clone())),
             Arc::new(LzhArchiveProvider::new(encoding.clone())),
-            Arc::new(SevenZArchiveProvider),
+            Arc::new(SevenZArchiveProvider::default()),
         ];
 
         let lzh = Path::new(r"C:\work\old.lzh");

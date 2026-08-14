@@ -676,6 +676,76 @@ impl DirectoryListingController {
         }
     }
 
+    /// 暗号化書庫を開けなかった列挙に対し、鍵を尋ねて**同じ場所へ 1 度だけ**開き直す（#1397）。
+    ///
+    /// 開き直しを起こせたら `true`（呼び出し側はエラー表示へ進まない）。対象の書庫を決められ
+    /// なかった・利用者が中断した場合は `false` を返し、従来どおりのエラー表示へ落ちる。
+    ///
+    /// # 通る鍵か分かる前に預ける
+    ///
+    /// 展開側（`with_archive_password`）は**通った鍵しか預けない**が、こちらは預けてから
+    /// 開き直すしかない——鍵を試す手段が「もう 1 度列挙する」ことそのものだからである。
+    /// 打ち間違いが残らないのは、次の失敗が [`AppError::ArchivePasswordIncorrect`] で戻り、
+    /// ここが**尋ねる前に預かりを捨てる**ため。捨てないと、間違えた鍵がその書庫に貼り付いて
+    /// 一覧もプレビューも失敗し続ける。
+    ///
+    /// # ループしない
+    ///
+    /// 1 回の失敗につきプロンプトは 1 回で、開き直すのは利用者が入力を確定したときだけ。
+    /// 間違え続ければ何度でも訊かれるが、毎回クリックを挟むので自動では回らない。
+    fn ask_and_retry_with_password(
+        state: &mut WindowState,
+        window: HWND,
+        pane_idx: usize,
+        requested_path: &VirtualPath,
+        error: &AppError,
+    ) -> bool {
+        use crate::presentation::windows::window_state::{
+            ArchiveEncodingController, NavigationController,
+        };
+
+        let VirtualPath::Archive { archive_path, .. } = requested_path else {
+            return false;
+        };
+        let Some(archive) = ArchiveEncodingController::root_archive(archive_path) else {
+            return false;
+        };
+
+        // 「まだ尋ねていない」と「尋ねた答えが違った」で文言を変える。同じ文言のまま出し直すと、
+        // 入力が届いていないのか間違っていたのかを区別できない。
+        let retry = matches!(error, AppError::ArchivePasswordIncorrect(_));
+        if retry {
+            state.services.archive_password.set(&archive, None);
+        }
+
+        let archive_name = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
+        let Some(password) = state.services.dialog_service.show_archive_password_dialog(
+            window,
+            &archive_name,
+            retry,
+            windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
+        ) else {
+            return false;
+        };
+
+        state
+            .services
+            .archive_password
+            .set(&archive, Some(password));
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            pane_idx,
+            requested_path.clone(),
+            None,
+        );
+        true
+    }
+
     /// `AppMessage::ListDirComplete` を受けて、対象タブに列挙結果を反映する。
     ///
     /// `Tab.in_flight_listing == Some(job_id)` のタブを全ペイン/タブから特定し、
@@ -736,6 +806,16 @@ impl DirectoryListingController {
         let prepared = match result {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => return,
+            // 暗号化書庫を鍵なし（または違う鍵）で開こうとした（#1397）。**ここは利用者が
+            // 開こうとした結果が届く唯一の合流点**なので、プロンプトを出して開き直す。
+            // provider 側で尋ねないのはこの経路があるからで、あちらで尋ねるとプレビューや
+            // 内容検索の走査からもモーダルが飛び出す。
+            Err(
+                ref e @ (AppError::ArchivePasswordRequired(_)
+                | AppError::ArchivePasswordIncorrect(_)),
+            ) if Self::ask_and_retry_with_password(state, window, pane_idx, &requested_path, e) => {
+                return;
+            }
             Err(e) => {
                 // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
                 // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
@@ -1329,7 +1409,7 @@ mod tests {
         create_test_state, enable_role_resolve_jobs, icon_role_submitted, mk_item, nav_commit,
         seed_list_with_viewport, sync_status_role_submitted,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;
 
@@ -1725,6 +1805,209 @@ mod tests {
             "移動のたびに往復を増やさない"
         );
         drop(held);
+    }
+
+    // ── 暗号化書庫を開けなかったときの再試行（#1397）─────────────────────
+
+    /// `C:\secret.7z` の中を指す `archive://` パス。
+    fn encrypted_archive_path() -> VirtualPath {
+        VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\secret.7z"))),
+            internal_path: PathBuf::new(),
+        }
+    }
+
+    /// 列挙が失敗したとき、`(尋ねられた内容, 預かっている鍵, 出されたエラー文言)` を返す。
+    ///
+    /// エラーは**件数ではなく文言**で見る。尋ね直しに成功すると同じ場所へ開き直すが、テスト用の
+    /// 状態は provider を 1 つも持たない（`pane_test_support` の `Vec::new()`）ため、その
+    /// 開き直しが別のエラーを出す。件数で見るとそれを数えてしまい、**尋ね直したのに落ちた**と
+    /// 読めてしまう。見たいのは「元の失敗をそのまま報告していないこと」なので、そこを直接見る。
+    fn complete_with(
+        error: AppError,
+        stored: Option<&str>,
+    ) -> (Vec<(String, bool)>, Option<String>, Vec<String>) {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+        if let Some(stored) = stored {
+            state
+                .services
+                .archive_password
+                .set(Path::new(r"C:\secret.7z"), Some(stored.to_string()));
+        }
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: encrypted_archive_path(),
+                result: Err(error),
+            },
+        );
+
+        let asked = dialogs.archive_password_calls.lock().unwrap().clone();
+        let stored = state
+            .services
+            .archive_password
+            .password_for(Path::new(r"C:\secret.7z"));
+        let errors = dialogs
+            .error_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect();
+        (asked, stored, errors)
+    }
+
+    /// **鍵が要る書庫を開こうとして失敗したら、尋ねて開き直す。**
+    ///
+    /// ここは利用者が開こうとした結果が届く唯一の合流点。エラーを出して終わると、
+    /// ヘッダーを暗号化した 7z は**開く手段がまったく無くなる**。
+    #[test]
+    fn a_password_protected_archive_prompts_instead_of_alerting() {
+        let original = AppError::ArchivePasswordRequired("secret.7z".to_string());
+        let reported = crate::presentation::error_notification::ErrorPresenter::localize(&original);
+        let (asked, stored, errors) = complete_with(original, None);
+
+        assert_eq!(
+            asked,
+            vec![("secret.7z".to_string(), false)],
+            "書庫名つき・初回として尋ねられていない"
+        );
+        assert_eq!(
+            stored,
+            Some("hunter2".to_string()),
+            "入力された鍵が預かられていない（開き直しても同じ失敗になる）"
+        );
+        assert!(
+            !errors.contains(&reported),
+            "尋ね直せたのに元の失敗をそのまま報告している: {errors:?}"
+        );
+    }
+
+    /// **間違っていた場合は、預かりを捨ててから「再入力」として尋ねる。**
+    ///
+    /// 捨てないと、間違えた鍵がその書庫に貼り付いたまま一覧もプレビューも失敗し続ける。
+    #[test]
+    fn an_incorrect_password_is_dropped_before_asking_again() {
+        let original = AppError::ArchivePasswordIncorrect("secret.7z".to_string());
+        let reported = crate::presentation::error_notification::ErrorPresenter::localize(&original);
+        let (asked, stored, errors) = complete_with(original, Some("wrong"));
+
+        assert_eq!(
+            asked,
+            vec![("secret.7z".to_string(), true)],
+            "「再入力」として尋ねられていない"
+        );
+        assert_eq!(
+            stored,
+            Some("hunter2".to_string()),
+            "間違えた鍵が残っている（次の一覧も同じ鍵で失敗し続ける）"
+        );
+        assert!(
+            !errors.contains(&reported),
+            "尋ね直せたのに元の失敗をそのまま報告している: {errors:?}"
+        );
+    }
+
+    /// **中断したら従来どおりエラーを出す。** 黙って戻ると「読み込み中」のまま何も起きない。
+    #[test]
+    fn cancelling_the_prompt_falls_back_to_the_normal_error() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(None);
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: encrypted_archive_path(),
+                result: Err(AppError::ArchivePasswordRequired("secret.7z".to_string())),
+            },
+        );
+
+        assert_eq!(dialogs.archive_password_calls.lock().unwrap().len(), 1);
+        assert!(
+            state
+                .services
+                .archive_password
+                .password_for(Path::new(r"C:\secret.7z"))
+                .is_none(),
+            "中断したのに鍵が預かられている"
+        );
+        let reported: Vec<String> = dialogs
+            .error_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect();
+        assert!(
+            reported.contains(
+                &crate::presentation::error_notification::ErrorPresenter::localize(
+                    &AppError::ArchivePasswordRequired("secret.7z".to_string())
+                )
+            ),
+            "中断したら従来どおり失敗を知らせるべき: {reported:?}"
+        );
+    }
+
+    /// **対照: 書庫でない場所の失敗では尋ねない。** 述語が広すぎると、ローカルフォルダーの
+    /// 権限エラーにまでパスワード入力が出る。
+    #[test]
+    fn a_non_archive_failure_never_prompts() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+
+        let (mut state, dialogs) = create_test_state_observing_dialogs(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        ));
+        attach_mock_list_view(&mut state);
+        dialogs.push_archive_password_result(Some("hunter2".to_string()));
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_physical(PathBuf::from(r"C:\denied")),
+                result: Err(AppError::PermissionDenied(r"C:\denied".to_string())),
+            },
+        );
+
+        assert!(
+            dialogs.archive_password_calls.lock().unwrap().is_empty(),
+            "書庫でない失敗でパスワードを尋ねている"
+        );
     }
 
     /// 表示中のクラウドフォルダーの列挙が「確かに無い」で失敗したら、**エラーを出さずに**

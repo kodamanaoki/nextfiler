@@ -68,6 +68,7 @@ impl WindowState {
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
         archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
+        archive_password: Arc<crate::application::archive_password::ArchivePassword>,
         notifier: Arc<dyn crate::application::job_manager::FileOperationNotifier>,
         list_directory_notifier: Arc<dyn crate::application::job_manager::ListDirectoryNotifier>,
         tree_expansion_notifier: Arc<dyn crate::application::job_manager::TreeExpansionNotifier>,
@@ -393,6 +394,7 @@ impl WindowState {
             archive_factory: factory,
             archive_providers: providers,
             archive_encoding,
+            archive_password,
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
             view_factory: Arc::new(
                 crate::presentation::components::view_factory::WindowsViewFactory,

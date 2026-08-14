@@ -135,6 +135,17 @@ pub trait JobUiDelegate: Send + Sync {
     ///
     /// `multiple` が `true`（複数ファイル操作中）なら「以降に適用」付きで尋ねる。
     fn ask_overwrite(&self, conflict: &ConflictInfo, multiple: bool) -> OverwriteChoice;
+
+    /// 暗号化された書庫のパスワードを尋ねる（#1397）。`None` は利用者の中断。
+    ///
+    /// `archive_name` は書庫のファイル名（パスではない）。`retry` は「直前に渡した鍵が
+    /// 違っていた」で、真なら文言を入力し直しへ変える。
+    ///
+    /// 既定は**尋ねずに中断**。テスト用の委譲先や HWND 不在の経路が、実装を足すたびに
+    /// 「勝手に何かを答える」側へ倒れないようにする（上書きの既定と違い、鍵は推測できない）。
+    fn ask_archive_password(&self, _archive_name: &str, _retry: bool) -> Option<String> {
+        None
+    }
 }
 
 /// 何も尋ねず常に上書きする委譲先。テスト・ヘッドレス（HWND 不在）時に使う。

@@ -38,6 +38,21 @@ impl JobUiDelegate for Win32JobUiDelegate {
             multiple,
         )
     }
+
+    fn ask_archive_password(&self, archive_name: &str, retry: bool) -> Option<String> {
+        if self.hwnd == 0 {
+            // ウィンドウ未確定（ヘッドレス相当）なら尋ねる相手がいない。**推測しない**
+            // ——上書きの既定（`Overwrite`）と違い、鍵に「無難な既定」は無い。
+            return None;
+        }
+        let parent = HWND(self.hwnd as *mut _);
+        self.dialog_service.show_archive_password_dialog(
+            parent,
+            archive_name,
+            retry,
+            HFONT(std::ptr::null_mut()),
+        )
+    }
 }
 
 #[cfg(test)]

@@ -921,6 +921,32 @@ pub trait WritableFileSystem: Send + Sync {
     }
 }
 
+/// 暗号化された書庫の鍵を、展開の途中で調達する先（#1397）。
+///
+/// 実装は「預かっている鍵を返す」と「利用者へ尋ねる」の両方を担う。展開側（infrastructure）は
+/// **鍵をどこから得ているかを知らない**——覚えている値なのか、いま入力された値なのかで
+/// 展開の手順は変わらないため。
+///
+/// この型を渡された経路だけがプロンプトを出せる。**渡さない経路（provider の `read_entry` 等）は
+/// 尋ねずに失敗する**のが分担で、理由は
+/// [`ArchivePassword`](crate::application::archive_password::ArchivePassword) の説明にある。
+pub trait ArchivePasswordSource: Send + Sync {
+    /// `archive_path` を開くのに使う鍵。`None` なら調達できなかった（利用者がキャンセルした）。
+    ///
+    /// `retry` は**直前に返した鍵が拒否された**ことを表す。真のときは覚えている値をそのまま
+    /// 返してはいけない（同じ値で無限に往復する）。
+    fn password(&self, archive_path: &Path, retry: bool) -> Option<String>;
+
+    /// `password` が実際に通ったことを伝える。
+    ///
+    /// **覚えてよい値が確定するのはここだけ。** 入力された時点で覚えると、打ち間違いが
+    /// そのまま次の一覧・プレビューへ引き継がれ、その書庫が開けないままになる。
+    fn accept(&self, archive_path: &Path, password: &str);
+}
+
+/// 展開へ渡すパスワード調達先（省略可）。`None` の経路は暗号化書庫を開けない。
+pub type PasswordSource<'a> = Option<&'a dyn ArchivePasswordSource>;
+
 /// Operations for compression and extraction
 pub trait CompressibleFileSystem: Send + Sync {
     /// Compress items into a single archive
@@ -939,11 +965,16 @@ pub trait CompressibleFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// Extract an archive to a destination
+    ///
+    /// `password_source` は暗号化書庫（#1397）の鍵の調達先。`None` を渡した経路では、
+    /// 暗号化された書庫は [`AppError::ArchivePasswordRequired`] で終わる。
+    #[allow(clippy::too_many_arguments)]
     fn extract_items(
         &self,
         src: &Path,
         dest: &Path,
         owner: Option<isize>,
+        password_source: PasswordSource<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;

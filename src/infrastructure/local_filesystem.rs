@@ -379,6 +379,7 @@ impl CompressibleFileSystem for LocalFileSystem {
         src: &Path,
         dest: &Path,
         owner: Option<isize>,
+        password_source: crate::domain::file_system::PasswordSource<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
@@ -389,6 +390,7 @@ impl CompressibleFileSystem for LocalFileSystem {
             // 書庫ごとの上書き（#1502）は展開でも効く。閲覧側は同じ `ArchiveEncoding` を
             // 同じ `src` で引くため、一覧に出ていた名前がそのまま書き出される。
             self.zip_encoding.code_page_for(src),
+            password_source,
             progress_callback,
             cancellation_token,
         )

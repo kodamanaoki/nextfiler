@@ -1,4 +1,5 @@
 pub mod about_dialog;
+pub mod archive_password_dialog;
 pub mod auth_dialog;
 pub mod batch_rename_dialog;
 pub mod cloud_connection_edit_dialog;

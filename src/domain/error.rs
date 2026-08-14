@@ -96,6 +96,23 @@ pub enum AppError {
     #[error("Unsupported archive format for extraction: {0}")]
     UnsupportedArchiveFormat(String),
 
+    /// 暗号化された書庫を鍵なしで開こうとした（#1397）。`0` は書庫のファイル名。
+    ///
+    /// 「鍵が要る」ことを型で伝えるためだけの区別で、汎用の [`AppError::ArchiveError`] とは
+    /// 分ける。**呼び出し側がプロンプトを出して再試行できる唯一の合図**だからで、破損
+    /// （`ArchiveError`）に混ぜると再試行の可否を判断できない。利用者がプロンプトを
+    /// キャンセルした場合もここへ落ちる（何も書かずに終わった、という結果は同じ）。
+    #[error("Archive requires a password: {0}")]
+    ArchivePasswordRequired(String),
+
+    /// 渡した鍵では書庫を復号できなかった（#1397）。`0` は書庫のファイル名。
+    ///
+    /// [`AppError::ArchivePasswordRequired`] と分けるのは文言のためだけではない——
+    /// 「まだ尋ねていない」と「尋ねた答えが違った」では、次に出すプロンプトの文言も、
+    /// 預かっている鍵を捨てるべきかどうかも変わる。
+    #[error("Incorrect password for archive: {0}")]
+    ArchivePasswordIncorrect(String),
+
     /// 指定した分割サイズでは 1 回の分割で作るパートが多すぎる（#868）。
     /// `0` は指定されたサイズの表示（`10` / `10 MB` など、ユーザーが打った綴りそのもの）。
     ///
@@ -305,6 +322,8 @@ impl AppError {
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
             AppError::UnsupportedArchiveFormat(_) => "error-archive-format-unsupported",
+            AppError::ArchivePasswordRequired(_) => "error-archive-password-required",
+            AppError::ArchivePasswordIncorrect(_) => "error-archive-password-incorrect",
             AppError::SplitTooManyParts(_) => "error-split-too-many-parts",
             AppError::SplitPartsMissing(_) => "error-split-parts-missing",
             AppError::SplitPartsAmbiguous(_) => "error-split-parts-ambiguous",
@@ -359,6 +378,8 @@ impl AppError {
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone())],
             AppError::UnsupportedArchiveFormat(name) => vec![("name", name.clone())],
+            AppError::ArchivePasswordRequired(name) => vec![("name", name.clone())],
+            AppError::ArchivePasswordIncorrect(name) => vec![("name", name.clone())],
             AppError::SplitTooManyParts(size) => vec![("size", size.clone())],
             AppError::SplitPartsMissing(name) => vec![("name", name.clone())],
             AppError::SplitPartsAmbiguous(name) => vec![("name", name.clone())],

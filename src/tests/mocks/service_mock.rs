@@ -208,6 +208,11 @@ pub struct MockDialogService {
     /// 圧縮ダイアログに渡された `(初期名, 初期選択形式)` の記録。**初期選択まで記録する**のは、
     /// 前回選択の復元が効いていることをテストで確かめるため。
     pub compress_calls: Arc<Mutex<Vec<(String, ArchiveFormat)>>>,
+    /// パスワード入力ダイアログ（#1397）の戻り値。`None` を積むとキャンセル相当。
+    pub archive_password_results: Arc<Mutex<VecDeque<Option<String>>>>,
+    /// パスワード入力ダイアログに渡された `(書庫名, 再入力か)` の記録。**`retry` まで記録する**
+    /// のは、間違えた後に文言が入力し直しへ変わることをテストで確かめるため。
+    pub archive_password_calls: Arc<Mutex<Vec<(String, bool)>>>,
     /// 分割ダイアログ（#868）の戻り値 `(基底名, サイズ欄の文字列)`。`None` はキャンセル相当。
     pub split_results: Arc<Mutex<VecDeque<Option<SplitDialogResult>>>>,
     /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
@@ -244,6 +249,8 @@ impl MockDialogService {
             progress_rate_texts: Arc::new(Mutex::new(Vec::new())),
             compress_results: Arc::new(Mutex::new(VecDeque::new())),
             compress_calls: Arc::new(Mutex::new(Vec::new())),
+            archive_password_results: Arc::new(Mutex::new(VecDeque::new())),
+            archive_password_calls: Arc::new(Mutex::new(Vec::new())),
             split_results: Arc::new(Mutex::new(VecDeque::new())),
             split_calls: Arc::new(Mutex::new(Vec::new())),
         }
@@ -255,6 +262,14 @@ impl MockDialogService {
 
     pub fn push_compress_result(&self, result: Option<CompressDialogResult>) {
         self.compress_results.lock().unwrap().push_back(result);
+    }
+
+    /// パスワード入力ダイアログの戻り値を積む（#1397）。`None` はキャンセル相当。
+    pub fn push_archive_password_result(&self, result: Option<String>) {
+        self.archive_password_results
+            .lock()
+            .unwrap()
+            .push_back(result);
     }
 
     /// 分割ダイアログの戻り値を積む（#868）。`(基底名, サイズ欄の文字列)`。
@@ -375,6 +390,24 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push((initial_name.to_string(), initial_format));
         Ok(self.compress_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_archive_password_dialog(
+        &self,
+        _parent: HWND,
+        archive_name: &str,
+        retry: bool,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> Option<String> {
+        self.archive_password_calls
+            .lock()
+            .unwrap()
+            .push((archive_name.to_string(), retry));
+        self.archive_password_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten()
     }
 
     fn show_split_dialog(

@@ -691,7 +691,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 #### 原則 2 の例外（意図された依存）
 
 Application 層のうち、**FS の生成・配線や OS 機能の実行そのものを担う箇所**は具象型を知る必要が
-あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 11 モジュール**
+あるため、Infrastructure 層へ意図的に依存している。以下がテストコードを除いた**全 12 モジュール**
 （`src/application/` 内で `crate::infrastructure` を参照する production code の実測）。
 
 | 依存元                                     | 依存先と理由                                                        |
@@ -705,17 +705,18 @@ Application 層のうち、**FS の生成・配線や OS 機能の実行その�
 | `item_model.rs`                            | アイコン未解決時のプレースホルダー索引（`system_icon::placeholder_icon_index`） |
 | `smb_connection_service.rs`                | SMB 接続の実行（`SmbConnectionManager`）と接続情報の永続化           |
 | `archive_encoding.rs`                      | ZIP エントリ名の既定コードページ（`zip_utils::CP_UTF8`。閲覧側・展開側と同じ 1 つの定数を共有する）と、書庫の同一性判定（`path_identity`。Windows の序数・大文字小文字非区別の比較が Win32 の呼び出し）。#1283 / #1502 |
+| `archive_password.rs`                      | 書庫の同一性判定（`path_identity`）。暗号化書庫の鍵を書庫 1 つ単位で引くキーが `archive_encoding.rs` と同じ規則である必要があるため、同じ比較器を共有する。#1397 |
 
 上記以外の Application モジュール（`batch_rename` / `folder_compare` / `folder_sync` /
 `unique_name` / `name_matcher` / `wildcard` / `preview` / `web_open` / `roles_updater` など）は
 Domain のみに依存し、Win32 にも具象 FS にも触れないため、`MockFileSystem` だけでユニットテスト
 できる。
 
-なお `grep -rl "crate::infrastructure" src/application/` は **20 ファイル**返す。うち 3 件は
-`job_manager_test/` 配下のテストコードで、残る 17 件のうち **6 件**（`preview.rs` /
+なお `grep -rl "crate::infrastructure" src/application/` は **21 ファイル**返す。うち 3 件は
+`job_manager_test/` 配下のテストコードで、残る 18 件のうち **6 件**（`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs`）は
 既定バックエンド実装などを指す **doc コメントのリンクだけ**でコード上の依存ではない。
-実依存は上の表の 11 モジュールがすべて。
+実依存は上の表の 12 モジュールがすべて。
 
 表の「依存元」は `src/application/` からの相対パスで書く。この一覧と本節の散文中の件数は
 `tests/architecture_dependency_doc_test.rs` が実参照と突き合わせており、モジュールが増減した

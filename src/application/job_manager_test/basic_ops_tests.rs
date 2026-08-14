@@ -583,7 +583,13 @@ fn test_request_extract_items() {
 
     let src = PathBuf::from("C:\\src\\archive.zip");
     let dst = PathBuf::from("C:\\dst");
-    service.request_extract_items(src.clone(), fs.clone(), dst.clone(), fs.clone());
+    service.request_extract_items(
+        src.clone(),
+        fs.clone(),
+        dst.clone(),
+        fs.clone(),
+        std::sync::Arc::new(crate::application::archive_password::ArchivePassword::new()),
+    );
 
     notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
 
