@@ -595,8 +595,11 @@ fn verify_7z_password(
     // 何も無く、失敗は誤鍵と読むのが正しい。空の鍵で開けるかどうかがそのまま境目になる。
     let header_authenticated = ArchiveReader::open(src, Password::empty()).is_err();
 
+    // 開く時点での失敗は**ヘッダーが鍵を照合した結果**なので、誤鍵とみてよい（ヘッダーが
+    // 平文ならそもそもここは失敗しない）。ただし壊れたヘッダーでも同じ `MaybeBadPassword` が
+    // 来るので、打ち切り規則は同じく掛ける。
     let mut reader = ArchiveReader::open(src, Password::new(password))
-        .map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
+        .map_err(|e| sevenz_failure(src, e, !asked_again))?;
 
     // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
     let mut stopped: Option<VerifyStop> = None;
@@ -618,15 +621,36 @@ fn verify_7z_password(
         },
     );
 
+    // 鍵のせいでありうるのは「まだ何も鍵を認証していない」かつ「まだ尋ね直していない」ときだけ。
+    let key_may_be_wrong = !header_authenticated && !asked_again;
+
     if let Some(stop) = stopped {
-        // 鍵のせいでありうるのは「まだ何も鍵を認証していない」かつ「まだ尋ね直していない」ときだけ。
-        let key_may_be_wrong = !header_authenticated && !asked_again;
         return Err(verification_failure(src, stop, key_may_be_wrong));
     }
-    // クレート側が返す失敗は種別を持っている。`MaybeBadPassword` だけが誤鍵で、それ以外を
-    // 鍵のせいにしない（`password_error` が振り分ける）。
-    walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, src))?;
+    // **callback へ入る前の失敗も同じ規則で落とす**（PR#1649 レビュー P2）。
+    // `for_each_entries` は callback を呼ぶ前にデコーダーの段を組み立てる。AES の後段が LZMA の
+    // 平文ヘッダー 7z では、誤鍵や破損でその**構築**が落ち、`sevenz-rust2` は鍵が非空なら
+    // それを `MaybeBadPassword` に変換する。ここを素通しにすると、上で掛けた打ち切りを
+    // 迂回して「正しい鍵を入れ続ける限り終わらない」が**この一般的な形にだけ**残る
+    // （AES + Copy では構築が落ちないので、そちらのテストでは見えない）。
+    walked.map_err(|e| sevenz_failure(src, e, key_may_be_wrong))?;
     Ok(())
+}
+
+/// `sevenz-rust2` の失敗を、**打ち切り規則込みで**落とす（#1397 / PR#1649 レビュー P2）。
+///
+/// [`password_error`] が `MaybeBadPassword` を誤鍵として振り分けた後、`key_may_be_wrong` が
+/// 偽なら破損へ倒す。**この関数を通さない経路を作らないこと**——1 か所でも素通しすると、
+/// そこだけ「正しい鍵を入れ続ける限り終わらない」が残る。
+///
+/// [`password_error`]: crate::infrastructure::sevenz_provider::password_error
+fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool) -> AppError {
+    match crate::infrastructure::sevenz_provider::password_error(error, src) {
+        AppError::ArchivePasswordIncorrect(name) if !key_may_be_wrong => {
+            AppError::ArchiveIntegrityFailed(name)
+        }
+        other => other,
+    }
 }
 
 /// [`VerifyStop`] を、利用者に返すエラーへ落とす（#1397 / PR#1649 レビュー P2）。
@@ -2840,6 +2864,76 @@ mod tests {
             "破損した中身を書き出している: {:?}",
             extracted_relative_paths(&dest)
         );
+    }
+
+    /// **callback へ入る前に落ちる形でも打ち切りが効く**（PR#1649 レビュー P2）。
+    ///
+    /// `for_each_entries` は callback を呼ぶ前にデコーダーの段を組み立てる。**AES の後段が
+    /// LZMA**（7-Zip の既定の組み合わせ）で平文ヘッダーだと、誤鍵ではその構築が落ち、
+    /// `sevenz-rust2` はそれを `MaybeBadPassword` に変換する。`walked` を素通しにしていると、
+    /// `drain_for_verification` に掛けた打ち切りを**迂回して**同じループが残る。
+    ///
+    /// 対になる `a_damaged_plain_header_7z_stops_asking_after_one_retry` は AES + `Copy` で、
+    /// そちらは構築が落ちないので**この経路を通らない**。2 本で両方の落ち方を押さえる。
+    #[test]
+    fn a_plain_header_7z_stops_asking_even_when_it_fails_before_the_callback() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
+
+        let temp = tempfile::tempdir().unwrap();
+        let source_file = temp.path().join("secret.txt");
+        fs::write(&source_file, "z".repeat(64 * 1024)).unwrap();
+        let archive_path = temp.path().join("lzma.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).unwrap();
+            writer.set_encrypt_header(false);
+            // **LZMA1 を使う。** props が 5 バイトあるので、誤鍵で得た乱数列は
+            // `LzmaReader::new_with_props` の構築時点で弾かれる＝callback へ入る前に落ちる。
+            // LZMA2 の props は 1 バイトでほぼどんな値も通ってしまい、失敗が読み取り中
+            // （callback の中）へずれるので、この経路を試せない（実測で確認）。
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("hunter2")).into(),
+                EncoderMethod::LZMA.into(),
+            ]);
+            writer
+                .push_archive_entry(
+                    sevenz_rust2::ArchiveEntry::from_path(&source_file, "secret.txt".to_string()),
+                    Some(File::open(&source_file).unwrap()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // 前提: ヘッダーは平文（鍵を認証する材料が無い側）。
+        assert!(
+            sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
+            "ヘッダーが暗号化されている（レビュー指摘の形を試せていない）"
+        );
+
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // 同じ鍵を何度でも出す調達先＝「入れ続ける限り終わらない」かどうかを見る。
+        let source = RecordingPasswordSource::new(&[Some("wrong"); 8]);
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            Some(&source),
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
+            "打ち切りを迂回している: {result:?}"
+        );
+        assert_eq!(
+            source.asked(),
+            vec![false, true],
+            "尋ね直しが 1 度で打ち切られていない（callback 前の失敗が上限を迂回している）"
+        );
+        assert!(source.accepted().is_empty());
+        assert!(extracted_relative_paths(&dest).is_empty());
     }
 
     /// **実 I/O の失敗は原因を保ったまま返す**（PR#1649 レビュー P2）。
