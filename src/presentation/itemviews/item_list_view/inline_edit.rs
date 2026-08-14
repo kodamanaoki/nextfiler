@@ -335,10 +335,11 @@ pub(super) fn cancel(hwnd: HWND) {
 /// グリッドの `EDIT` の高さ（#1624）。
 ///
 /// ラベル領域はフォント 1 行ぶんで、`EDIT` も単一行なので同じ高さで足りる。ただし詳細表示の
-/// 行高（`ROW_HEIGHT`）を下限に置く——既定フォントでは行高 19px < 20px なので従来と同じ見た目に
-/// なり、**ユーザーが大きいフォントを指定したときだけ行高側が効いて文字が切れなくなる**。
-/// ここを `ROW_HEIGHT` だけで決めていた頃は、フォントを大きくすると編集中だけ文字が切れた。
-fn grid_edit_height(label_line_height: i32, dpi: u32) -> i32 {
+/// 行高（`ROW_HEIGHT`）を下限に置く——既定フォントでは行高 19px < 20px なので従来と同じ見た目の
+/// まま、**ユーザーが大きいフォントを指定したときだけ行高側が効く**。`ROW_HEIGHT` だけで決めると、
+/// 行高がそれを超えるフォントで編集枠が 1 行ぶんに足りなくなる（ラベル枠と同じ食い違いが
+/// 編集中にだけ出る）。引数の並びは `IconSize::cell_height_px` と揃える。
+fn grid_edit_height(dpi: u32, label_line_height: i32) -> i32 {
     label_line_height.max(ROW_HEIGHT * dpi as i32 / 96).max(1)
 }
 
@@ -348,7 +349,7 @@ fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
     if state.mode == ViewMode::Grid {
         let cell = state.layouter.cell_rect(index)?;
         let label = renderer::grid_label_rect(state, cell);
-        let height = grid_edit_height(state.label_line_height, state.dpi);
+        let height = grid_edit_height(state.dpi, state.label_line_height);
         return Some(RECT {
             left: label.left - pad,
             top: label.top,
@@ -548,7 +549,7 @@ mod tests {
         ];
         for (dpi, line_height, expected, why) in cases {
             assert_eq!(
-                grid_edit_height(*line_height, *dpi),
+                grid_edit_height(*dpi, *line_height),
                 *expected,
                 "dpi={dpi} 行高={line_height}: {why}"
             );

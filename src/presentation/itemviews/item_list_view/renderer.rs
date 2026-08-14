@@ -1665,12 +1665,10 @@ fn draw_expander(
 ///   拡張子扱いして途中を削るのはただの改悪になる
 /// - 拡張子が無い・詰めても割に合わない（[`fit_with_extension`] の規則）
 ///
-/// 詳細一覧・ツリーの名前列（単一行）とグリッドのラベル（`DT_WORDBREAK` 付き）で共有する。
-/// **グリッドのラベルも「単一行の幅」で判定してよい**——単一行で枠幅に収まる文字列は、
-/// `DT_WORDBREAK` を付けて描いても折る必要が無いので 1 行のまま同じ幅に収まる（この等式は
-/// テスト `a_fitted_grid_label_stays_on_one_line` が実フォントで固定する）。行数で判定する案は、
-/// 折り返しを含む `DT_CALCRECT` が日本語 1 回で 0.8ms 級（フォントリンク）になり、
-/// 二分探索を掛けると 1 セルで数 ms に達するため採らない。
+/// 詳細一覧・ツリーの名前列とグリッドのラベルで共有する。**どちらも単一行**で描くので
+/// （グリッドは #1624 で `DT_WORDBREAK` をやめた）、判定も「単一行の幅」1 つで足りる。
+/// 行数で判定する案は、折り返しを含む `DT_CALCRECT` が日本語 1 回で 0.8ms 級（フォント
+/// リンク）になり、二分探索を掛けると 1 セルで数 ms に達するため採らない。
 ///
 /// [`fit_with_extension`]: crate::presentation::text_ellipsis::fit_with_extension
 fn fit_name_for_width(
@@ -1886,12 +1884,12 @@ mod tests {
         );
     }
 
-    // ---- グリッドのラベルの中間省略（#1554）----
+    // ---- グリッドのラベルの中間省略（#1554）と 1 行運用（#1624）----
     //
     // ここだけは擬似メジャーではなく**実フォント**で測る。規則そのもの（幅に収まるまで語幹を
     // 削る）は `presentation::text_ellipsis` の純粋テストが押さえているので、ここが確かめるのは
-    // 「単一行の幅で詰めた文字列は `DT_WORDBREAK` を付けて描いても 1 行のまま」という、
-    // グリッドへ名前列と同じ規則を流用してよい根拠そのもの。
+    // 「実際の描画フラグで描いたラベルが枠 1 行に収まる」——グリッドへ名前列と同じ規則を
+    // 流用してよい根拠そのもの。
 
     /// タイプランプの Body（一覧本文）を選んだメモリ DC で `f` を走らせる。
     fn with_body_font<R>(f: impl FnOnce(HDC) -> R) -> R {
@@ -1974,45 +1972,6 @@ mod tests {
         ),
     ];
 
-    #[test]
-    fn a_fitted_grid_label_stays_on_one_line() {
-        with_body_font(|hdc| {
-            for width in GRID_LABEL_WIDTHS {
-                let one_line = wrapped_extent(hdc, "M", width).1;
-                for (name, ext) in LONG_NAMES {
-                    // 対照: 詰める前は枠に収まっていない（横へはみ出すか 2 行以上になる）。
-                    // これが無いと「元から収まっていた」名前で緑になり、検査が何も守らない。
-                    let (raw_w, raw_h) = wrapped_extent(hdc, name, width);
-                    assert!(
-                        raw_w > width || raw_h > one_line,
-                        "元の名前が幅 {width} に収まっている＝検査の対象になっていない: {name}"
-                    );
-                    let fitted = fit_name_for_width(hdc, name, width, false)
-                        .unwrap_or_else(|| panic!("幅 {width} で詰められていない: {name}"));
-                    assert!(
-                        fitted.ends_with(ext),
-                        "拡張子が残っていない（幅 {width}）: {fitted}"
-                    );
-                    // 単一行で枠幅に収まる（詰める判定に使った尺度そのもの）。
-                    let single =
-                        unsafe { crate::presentation::text_draw::measure_width(hdc, &fitted) };
-                    assert!(single <= width, "単一行で幅 {width} を超えた: {fitted}");
-                    // その文字列は `DT_WORDBREAK` を付けて描いても折り返されない＝2 行目へ落ちて
-                    // 拡張子が `DT_END_ELLIPSIS` に食われることがない。
-                    let (w, h) = wrapped_extent(hdc, &fitted, width);
-                    assert_eq!(
-                        h, one_line,
-                        "折り返して 2 行以上になった（幅 {width}）: {fitted}"
-                    );
-                    assert!(
-                        w <= width,
-                        "折り返し後の幅が枠を超えた（幅 {width}）: {fitted}"
-                    );
-                }
-            }
-        });
-    }
-
     /// 実際に描くフラグでラベルを描いたとき、必要な高さが**枠 1 行ぶんで足りる**（#1624）。
     ///
     /// 旧実装はラベル枠を 96 DPI 基準の 34px（＝ #535 当時のフォントの 2 行ぶん）で固定し、
@@ -2021,7 +1980,8 @@ mod tests {
     ///
     /// - 対照として、折り返しを許すと 1 行に収まらない名前であることを先に確かめ（これが
     ///   無いと「元から 1 行の名前」で緑になり、検査が何も守らない）、
-    /// - 実際の描画フラグ（[`grid_label_format`]）では行高ちょうどで収まる
+    /// - 実際の描画フラグ（[`grid_label_format`]）では行高ちょうどで収まり、
+    /// - 詰めた文字列は拡張子（#1554）を残したまま単一行の幅に収まる
     ///
     /// ことを対にする。**詰めないフォルダー名（#1554 は `is_dir` で早期 return する）まで
     /// 対象に含める**——実機で切れていたのはまさにその経路。
@@ -2037,9 +1997,24 @@ mod tests {
                 "とても長い日本語のフォルダー名です2026年度の集計結果と補足資料",
             ];
             for width in GRID_LABEL_WIDTHS {
-                for (name, _) in LONG_NAMES {
+                for (name, ext) in LONG_NAMES {
+                    // 対照: 詰める前は枠に収まっていない（横へはみ出すか、折り返せば 2 行以上）。
+                    // これが無いと「元から収まっていた」名前で緑になり、検査が何も守らない。
+                    let (raw_w, raw_h) = wrapped_extent(hdc, name, width);
+                    assert!(
+                        raw_w > width || raw_h > lh,
+                        "元の名前が幅 {width} に収まっている＝検査の対象になっていない: {name}"
+                    );
                     let fitted = fit_name_for_width(hdc, name, width, false)
                         .unwrap_or_else(|| panic!("幅 {width} で詰められていない: {name}"));
+                    assert!(
+                        fitted.ends_with(ext),
+                        "拡張子が残っていない（幅 {width}）: {fitted}"
+                    );
+                    // 詰める判定に使った尺度（単一行の幅）そのもので枠に収まる。
+                    let single =
+                        unsafe { crate::presentation::text_draw::measure_width(hdc, &fitted) };
+                    assert!(single <= width, "単一行で幅 {width} を超えた: {fitted}");
                     assert_eq!(
                         label_extent(hdc, &fitted, width),
                         lh,
