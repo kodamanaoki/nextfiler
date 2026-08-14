@@ -63,7 +63,7 @@ sb.set_part_owner_draw(1);
 | --- | --- | --- |
 | バックグラウンドジョブ実行中 | 処理中（他のセグメントは出さない） | `status-processing` |
 | 上記以外は常時 | 項目数（`..` を除く） | `status-items` |
-| 即時フィルタ中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
+| 即時フィルター中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
 | 選択 1 件以上・ファイルを含む | 選択件数と合計サイズ | `status-selection` |
 | 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
 | フォルダーサイズを計算したとき（#39） | 走査中は「計算中... + 途中経過」、完了後は合計 | `status-folder-size-computing` / `status-folder-size` / `status-folder-size-partial` |

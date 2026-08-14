@@ -1,13 +1,13 @@
-//! フィルタモード（#642 / Omnibar #644）で Omnibar（COMBOBOX）にフォーカスがある間のキー処理。
+//! フィルターモード（#642 / Omnibar #644）で Omnibar（COMBOBOX）にフォーカスがある間のキー処理。
 //!
 //! 文字入力は COMBOBOX の EDIT 部へ素通しさせ（`CBN_EDITCHANGE` で絞り込みを反映）、
-//! `Escape`（フィルタ解除）と `Enter`（リストへフォーカス移動）だけを横取りして
+//! `Escape`（フィルター解除）と `Enter`（リストへフォーカス移動）だけを横取りして
 //! メインウィンドウへ `AppMessage::KeyEvent` として転送する。これらは
 //! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler) の
 //! `handle_escape_key` / `handle_return_key` が処理する。
 //!
 //! さらに、統一先が COMBOBOX なので `F4` / `↑` / `↓`（履歴ドロップダウンを開く/履歴を辿るキー）を
-//! ここで握り潰す（消費して COMBOBOX へ渡さない）。フィルタモード中はパス履歴の表示・選択が
+//! ここで握り潰す（消費して COMBOBOX へ渡さない）。フィルターモード中はパス履歴の表示・選択が
 //! 意味を持たないため（#644）。
 //!
 //! 検索モード（#649 / Omnibar `Search` モード）も同じキー処理（Esc/Enter 転送＋履歴キー握り潰し）
@@ -45,7 +45,7 @@ impl KeyHandler for FilterInputKeyHandler {
             send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
-        // F4 / ↑ / ↓ は COMBOBOX の履歴ドロップダウン起動・履歴走査キー。フィルタモードでは
+        // F4 / ↑ / ↓ は COMBOBOX の履歴ドロップダウン起動・履歴走査キー。フィルターモードでは
         // 無意味なので消費して COMBOBOX へ渡さない（ドロップダウンを開かせない, #644）。
         if vkey == VK_F4.0 || vkey == VK_DOWN.0 || vkey == VK_UP.0 {
             return true;
@@ -76,7 +76,7 @@ mod tests {
         outcome_of(consumed, provider.take_sent())
     }
 
-    /// フィルタ / 検索 / マークモードの Omnibar 上での振り分け表（#895）。
+    /// フィルター / 検索 / マークモードの Omnibar 上での振り分け表（#895）。
     #[test]
     fn filter_input_key_routing_table() {
         // (vkey, ctrl, 期待, 説明)
@@ -85,7 +85,7 @@ mod tests {
                 VK_ESCAPE.0,
                 false,
                 Outcome::Forward(VK_ESCAPE.0),
-                "Esc = フィルタ解除（アプリ側で処理）",
+                "Esc = フィルター解除（アプリ側で処理）",
             ),
             (
                 VK_RETURN.0,
@@ -116,13 +116,13 @@ mod tests {
                 KEY_K,
                 false,
                 Outcome::PassThrough,
-                "コマンドキーもフィルタ中はただの文字",
+                "コマンドキーもフィルター中はただの文字",
             ),
             (
                 KEY_SLASH,
                 false,
                 Outcome::PassThrough,
-                "起動キーの / もフィルタ中は文字として入る",
+                "起動キーの / もフィルター中は文字として入る",
             ),
             (
                 VK_BACK.0,

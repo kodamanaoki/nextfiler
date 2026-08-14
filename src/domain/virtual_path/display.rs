@@ -243,7 +243,7 @@ impl VirtualPathDisplay for VirtualPath {
                 // パーセントエンコードして `base=` キーへ退避し、URL 中の `?` を 1 個に保つ。
                 // base に `?` が無い通常のケースは従来の位置指定形式のままにする（後述）。
                 let base_url = base.to_canonical_url();
-                // 未指定のフィルタはキーごと省く。条件が term だけなら #482 当時の
+                // 未指定のフィルターはキーごと省く。条件が term だけなら #482 当時の
                 // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
                 let mut url = if base_url.contains('?') {
                     format!(

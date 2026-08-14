@@ -1,6 +1,6 @@
 //! グループ表示（#880）のバケット算出とグループ境界の構築。
 //!
-//! 表示順（[`FileItemModel`](super::FileItemModel) の `order` → 即時フィルタ射影）を入力に、
+//! 表示順（[`FileItemModel`](super::FileItemModel) の `order` → 即時フィルター射影）を入力に、
 //! 各アイテムを [`SortRole`] 別のバケットへ振り分け、**バケットごとに連続する区間**へ並べ替えた
 //! 可視 index 列と、その区間の一覧（[`GroupSpan`]）を返す。
 //!

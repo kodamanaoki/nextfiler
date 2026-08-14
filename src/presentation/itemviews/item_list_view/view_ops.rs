@@ -1,6 +1,6 @@
-//! `ItemListView` の列定義・列幅永続化・ソート・即時フィルタ・行データ問い合わせの公開 API。
+//! `ItemListView` の列定義・列幅永続化・ソート・即時フィルター・行データ問い合わせの公開 API。
 //!
-//! details 列（#836）・列幅ドラッグ/保存（#834）・ソートパイプライン（#540）・即時フィルタ
+//! details 列（#836）・列幅ドラッグ/保存（#834）・ソートパイプライン（#540）・即時フィルター
 //! （#642）・安定 ID / 行データアクセス（`stable_id` / `item_at` / `for_each_item`）を束ねる。
 //! 状態アクセサ・自由関数・定数へは `use super::*` 経由で本体（[`super`]）に依存する。
 
@@ -203,7 +203,7 @@ impl ItemListView {
         }
         state.columns.widths = overrides;
         // 現在の列定義へ即反映する（List のみ効果あり。Tree/Grid は列が無く実質 no-op）。可視カラム
-        // （#836）のフィルタも尊重したうえで幅を上書きする。
+        // （#836）のフィルターも尊重したうえで幅を上書きする。
         let mut metrics = build_metrics_for(
             state.mode,
             state.dpi,
@@ -255,7 +255,7 @@ impl ItemListView {
     /// （#625 単一ソース化）。全件複製を避けて反復消費（roles 登録・名前解決・件数集計）する
     /// ための入口。`f` 内で再度ビューを触ると `state_mut` の二重借用になるため、roles 登録に
     /// 要る安定 ID（フラットモデルは source index）を引数で渡す。
-    /// 即時フィルタ（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。
+    /// 即時フィルター（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。
     ///
     /// フォルダー比較の**相手側**は、絞り込みで隠れているかどうかに関わらずフォルダーに実在する
     /// 項目でなければならない（[`ItemModel::for_each_unfiltered`] 参照）。表示中の行だけが要る
@@ -401,12 +401,12 @@ impl ItemListView {
         });
     }
 
-    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠す。`query` が空 / `None` のとき解除。
+    /// 即時フィルター（#642）の照合語を適用する。非該当行を隠す。`query` が空 / `None` のとき解除。
     /// フラットモデル以外では何もしない。
     ///
     /// 選択・チェック・フォーカスは**安定 ID 空間のバックアップ**で保持する。`reorder_with_selection`
-    /// と違い、フィルタは項目を「隠す」ため `visible_index_of=None` の選択が出る。これを毎回
-    /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルタ中は「フィルタが無い
+    /// と違い、フィルターは項目を「隠す」ため `visible_index_of=None` の選択が出る。これを毎回
+    /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルター中は「フィルターが無い
     /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
     pub fn set_filter(&self, query: Option<&str>) {
         // 絞り込みで行が隠れると編集中の表示 index が別項目を指す。畳む（#899）。
@@ -443,10 +443,10 @@ impl ItemListView {
             }
         };
 
-        // backup = フィルタが無いものとした全選択（安定 ID）。
+        // backup = フィルターが無いものとした全選択（安定 ID）。
         // 「前 backup のうち現在不可視のもの（隠れた選択）」＋「現在の可視選択」の和を取る。
-        // これで (a) 隠れた選択の保持、(b) フィルタ中の新規選択の保持、(c) 可視項目の選択解除の反映、
-        // のすべてを満たす。解除時（entering=false）も同じマージを行い、フィルタ中に新規選択した
+        // これで (a) 隠れた選択の保持、(b) フィルター中の新規選択の保持、(c) 可視項目の選択解除の反映、
+        // のすべてを満たす。解除時（entering=false）も同じマージを行い、フィルター中に新規選択した
         // 項目を取りこぼさない。
         let backup: FilterSelBackup = {
             let prev = state.filter_sel_backup.take().unwrap_or_default();
@@ -470,10 +470,10 @@ impl ItemListView {
                 anchor: cur.anchor.or(prev.anchor),
             }
         };
-        // フィルタ継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
+        // フィルター継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
         state.filter_sel_backup = entering.then(|| backup.clone());
 
-        // フィルタをモデルへ適用。
+        // フィルターをモデルへ適用。
         if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
             flat.set_filter(query);
         }
@@ -504,7 +504,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 即時フィルタが有効か（#642）。
+    /// 即時フィルターが有効か（#642）。
     pub fn filter_active(&self) -> bool {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -512,7 +512,7 @@ impl ItemListView {
         state.model.as_deref().is_some_and(|m| m.is_filtered())
     }
 
-    /// フィルタを無視した `..` を除く全件数（状態バー「N / M」表示の分母 M, #642）。
+    /// フィルターを無視した `..` を除く全件数（状態バー「N / M」表示の分母 M, #642）。
     pub fn total_item_count(&self) -> usize {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return 0;
@@ -524,7 +524,7 @@ impl ItemListView {
     ///
     /// コントローラーが列挙のライフサイクル（開始 → `Loading`、完了 → `EmptyFolder` /
     /// `NoSearchResults` / `None`、失敗 → `Error`）に応じて呼ぶ。行が 1 件でもあれば
-    /// 描画側が黙るため、件数を気にせず「状態」だけを伝えてよい。フィルタ 0 件は
+    /// 描画側が黙るため、件数を気にせず「状態」だけを伝えてよい。フィルター 0 件は
     /// ビュー側がモデルから導出するのでここでは扱わない。
     ///
     /// 値が変わったときだけ再描画する（自動 refresh のたびに全面再描画しない）。

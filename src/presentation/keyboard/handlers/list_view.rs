@@ -236,7 +236,7 @@ mod tests {
                 false,
                 false,
                 Outcome::Forward(KEY_SLASH),
-                "/ = 即時フィルタ起動",
+                "/ = 即時フィルター起動",
             ),
             (
                 KEY_COLON,

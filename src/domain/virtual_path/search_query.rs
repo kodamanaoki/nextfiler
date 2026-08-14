@@ -38,7 +38,7 @@ const KEY_EMPTY: &str = "empty";
 /// 値を取る形にしておく（値が違えば条件なし扱い）。
 const EMPTY_VALUE_FOLDERS: &str = "folders";
 
-/// `type` フィルタ。拡張子グループ指定と生の拡張子指定のどちらか。
+/// `type` フィルター。拡張子グループ指定と生の拡張子指定のどちらか。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeFilter {
     /// 拡張子グループ（`type=image`）
@@ -342,7 +342,7 @@ mod tests {
         parse_date(s).expect("test date")
     }
 
-    // ===== 種類フィルタ =====
+    // ===== 種類フィルター =====
 
     #[test]
     fn type_filter_parses_group_before_extension() {

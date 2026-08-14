@@ -1541,7 +1541,7 @@ pub struct TreeExpansionJob {
 }
 
 impl TreeExpansionJob {
-    /// 標準的なディレクトリ展開: `fs.list_directory()` → `is_dir()`（+ 隠し）フィルタ → 名前順ソート。
+    /// 標準的なディレクトリ展開: `fs.list_directory()` → `is_dir()`（+ 隠し）フィルター → 名前順ソート。
     /// `show_hidden == false` のとき、リストペインと同じ per-folder 設定（#835）に合わせて隠し
     /// ディレクトリ（`FILE_ATTRIBUTE_HIDDEN`）を除外する。呼び出し側が親フォルダーの解決済み値を渡す。
     pub fn new_for_directory(

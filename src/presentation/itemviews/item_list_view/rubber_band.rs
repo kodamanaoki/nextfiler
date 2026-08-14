@@ -95,7 +95,7 @@ pub(super) fn begin(hwnd: HWND, x: i32, y: i32, ctrl: bool) {
             autoscroll_dir: 0,
         });
     }
-    // キーフィルタ（`keyboard::navigation`）がビューの `WM_KEYDOWN` より前に Esc を解決するため、
+    // キーフィルター（`keyboard::navigation`）がビューの `WM_KEYDOWN` より前に Esc を解決するため、
     // 「ドラッグ中の Esc は終了確認を出さない」はプロセスグローバルで伝える（#587 と同じ仕組み）。
     set_rubber_band_in_progress(true);
     unsafe {

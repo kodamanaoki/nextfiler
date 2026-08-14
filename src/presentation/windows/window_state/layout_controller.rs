@@ -556,7 +556,7 @@ impl LayoutController {
     }
 }
 
-/// ローカル (Physical) パスのみを残すフィルタ。
+/// ローカル (Physical) パスのみを残すフィルター。
 ///
 /// 除外されるのは「`Physical` に解決されないもの」と「UNC（SMB）」:
 /// クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）・接続型
@@ -582,8 +582,8 @@ fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// フィルタ後のタブリストに対するアクティブインデックスを算出する。
-/// - 元のアクティブタブがフィルタ後も残っていれば、そのインデックスを返す。
+/// フィルター後のタブリストに対するアクティブインデックスを算出する。
+/// - 元のアクティブタブがフィルター後も残っていれば、そのインデックスを返す。
 /// - 除外されていれば 0 を返す。
 fn compute_new_active_index(
     all_tabs: &[String],
@@ -1163,7 +1163,7 @@ mod tests {
         ]
     }
 
-    /// 両ペインにローカルあり: デュアルペインを維持。左右のフィルタ・前詰め後
+    /// 両ペインにローカルあり: デュアルペインを維持。左右のフィルター・前詰め後
     /// インデックスがそれぞれの側に載る。
     #[test]
     fn test_pane_save_both_local_keeps_dual_pane() {

@@ -114,7 +114,7 @@ struct StreamingSink<'a> {
     fs: &'a Arc<dyn FileSystem>,
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）を表示するか（#835）。`false` のとき、各バッチから
     /// 隠し項目を除外してから逐次表示フックと蓄積 `items` の双方へ渡す。これにより、ストリーミング
-    /// 中のライブ表示と完了時の最終 `items` が同一の（フィルタ済み）並びになる。ローカル FS のみ
+    /// 中のライブ表示と完了時の最終 `items` が同一の（フィルター済み）並びになる。ローカル FS のみ
     /// 属性ビットを持つため、クラウド/アーカイブでは実質何も除外しない。
     show_hidden: bool,
 }
@@ -1001,7 +1001,7 @@ mod tests {
 
     /// `NavigationRequest.show_hidden` を反映して `StreamingSink` が隠しファイル
     /// （`FILE_ATTRIBUTE_HIDDEN == 0x2`）を除外/表示すること（#835）。最終 `items` と
-    /// ストリーミング逐次バッチの双方でフィルタが一致することも確認する。
+    /// ストリーミング逐次バッチの双方でフィルターが一致することも確認する。
     #[test]
     fn test_list_for_request_filters_hidden_by_show_hidden_flag() {
         use crate::domain::file_system::FileType;

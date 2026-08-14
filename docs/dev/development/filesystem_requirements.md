@@ -81,7 +81,7 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
 `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のようにビット値が衝突しており、生で載せると
 `FileItem::is_hidden()` / `is_reparse_point()` が誤判定する。実際、`ShellFileSystem` が SFGAO を
 そのまま載せていたためにごみ箱の項目が全件「隠しファイル」と判定され、隠しファイル非表示（#835）の
-フィルタで一覧が常に 0 項目になっていた（#1564）。変換は各 FS 実装の責任。
+フィルターで一覧が常に 0 項目になっていた（#1564）。変換は各 FS 実装の責任。
 
 **実属性を別経路から取る FS では、名前空間側の答えと衝突する**（#1571）。`ShellFileSystem` は
 サイズ・更新日時・実ファイル属性を `IShellItem2::GetPropertyStore(GPS_FASTPROPERTIESONLY)` +

@@ -172,7 +172,7 @@ impl RowDecorator for FileColorDecorator {
             return;
         };
         // ディレクトリは拡張子を持ち得る（`foo.bak\`）が、グループ分けは中身の種別を表すもの
-        // なので付けない。検索の `type=` フィルタが `!item.is_dir()` を課すのと同じ判断。
+        // なので付けない。検索の `type=` フィルターが `!item.is_dir()` を課すのと同じ判断。
         //
         // 拡張子は `path` ではなく実名から取る（[`FileItem::extension_str`]）。Google Drive / Box は
         // `path` が `gdrive://{id}` / `box://{id}` の不透明 ID で拡張子を持たず、`path` を見ると

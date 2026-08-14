@@ -72,7 +72,7 @@ src/
 │   ├── job_manager.rs             # ファイル操作ジョブの管理（JobManager）
 │   ├── job_manager/jobs.rs        # 操作ごとの FileJob 実装
 │   ├── job_manager_test/          # JobManager の各種テスト（クロスFS・競合解決等）
-│   ├── name_matcher.rs            # 表示名の照合規則（即時フィルタ・パターン一括マーク共用）
+│   ├── name_matcher.rs            # 表示名の照合規則（即時フィルター・パターン一括マーク共用）
 │   ├── navigator.rs               # ナビゲーションロジック本体
 │   ├── navigator/                 # filesystem_router / scheme_provider / scheme_registry /
 │   │                              #   path_resolver / cloud_file_systems / ancestry /
@@ -270,7 +270,7 @@ src/
 │   ├── text_draw.rs               # `DrawTextW` の共通ラッパー
 │   ├── text_ellipsis.rs           # 拡張子を残す中間省略（名前列・グリッドのラベルの切り詰め）
 │   ├── error_notification.rs      # エラー通知
-│   ├── key_event_filter.rs        # キーイベントのフィルタリング
+│   ├── key_event_filter.rs        # キーイベントのフィルター処理
 │   ├── keyboard_handler.rs        # キーボードハンドラ統合
 │   └── utils.rs                   # プレゼンテーション層ユーティリティ
 ├── tests/                          # 共通テストモック
@@ -357,7 +357,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `preview.rs`                   | プレビュー描画基盤の抽象層（Win32 非依存の型と純粋ロジック、#795）                                                                    |
 | `web_open.rs`                  | クラウド上のファイルをデスクトップ Office とブラウザのどちらで開くかの振り分け（#857 / #858 / #1063） |
 | `unique_name.rs`               | 生成物の一意名解決（`New File (2)` 等の採番、#541 / #774 / #1079）                                                                   |
-| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルタ・パターン一括マークで共用）とワイルドカード → 正規表現の変換 |
+| `name_matcher.rs` / `wildcard.rs` | 表示名の照合規則（即時フィルター・パターン一括マークで共用）とワイルドカード → 正規表現の変換 |
 | `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `pinned_folder_manager.rs`     | 左ペイン「ピン留め」セクションのピン一覧の管理（#657。登録フォルダーとは独立）        |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
@@ -545,7 +545,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `specs.rs`              | `ListViewOperation` / `TreeViewOperation` 等のビュー操作トレイトと DPI 対応サイズ定数 |
 | `view_factory.rs`       | ビュー（リスト/ツリー）生成ファクトリ                      |
 | `address_bar.rs`        | アドレス入力バー（Omnibar の実体となる単一 COMBOBOX）      |
-| `omnibar.rs`            | Omnibar（統合入力欄）のモード定義。パス入力/フィルタ/検索などを 1 つの入力欄で切り替える（#644） |
+| `omnibar.rs`            | Omnibar（統合入力欄）のモード定義。パス入力/フィルター/検索などを 1 つの入力欄で切り替える（#644） |
 | `breadcrumb_bar.rs`     | パンくずバー。アドレスバーと同じ矩形に重ねて配置する（#676。`breadcrumb_bar/` に event_handler/renderer/state を分割） |
 | `drive_bar.rs`          | ドライブ選択バー（自前描画。`drive_bar/` に event_handler/layout/renderer/state を分割） |
 | `toolbar.rs`            | コマンドバー（#677。`toolbar/` に commands/event_handler/renderer/state を分割）。詳細: [`specs/ui/toolbar.md`](specs/ui/toolbar.md) |
@@ -638,7 +638,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `command_handler.rs`    | コマンドハンドラ本体         |
 | `command_registry.rs`   | コマンドの単一レジストリ（#876）。メニューバーとコマンドバーが同じ定義を参照する |
 | `breadcrumb.rs`         | `VirtualPath` をクリック可能な階層セグメントの列へ落とす（#676）。シェブロンのフライアウト項目（子フォルダー）の生成も持つ（#825） |
-| `key_event_filter.rs`   | キーイベントのフィルタリング |
+| `key_event_filter.rs`   | キーイベントのフィルター処理 |
 | `keyboard_handler.rs`   | キーボードハンドラ統合       |
 | `theme.rs`              | テーマ管理（配色）。`theme/color_tokens.rs` に Fluent カラートークン、`theme/typography.rs` に Windows 11 タイプランプを分割。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |

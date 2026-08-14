@@ -40,7 +40,7 @@ impl ControlEventHandler {
         }
 
         if id == ID_ADDRESSBAR {
-            // フィルタモード（#644）中は COMBOBOX の意味が「照合語入力」になる。
+            // フィルターモード（#644）中は COMBOBOX の意味が「照合語入力」になる。
             let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
             // コマンドパレット（#42）中は COMBOBOX の意味が「コマンド照合語入力」になる。
             let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
@@ -73,7 +73,7 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // フィルタ/検索中は履歴ドロップダウンを抑止する（照合語・検索語の入力とパス履歴の
+            // フィルター/検索中は履歴ドロップダウンを抑止する（照合語・検索語の入力とパス履歴の
             // 意味衝突を避ける）。
             if (filter_mode || search_mode)
                 && code == CBN_DROPDOWN
@@ -87,7 +87,7 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // 編集モード（#676）でフォーカスを失ったらパンくずへ戻す。フィルタ/コマンド/
+            // 編集モード（#676）でフォーカスを失ったらパンくずへ戻す。フィルター/コマンド/
             // 検索は各モードの解除経路（Esc・確定）を持つため、ここでは畳まない。
             // `on_edit_focus_lost` は mode==Edit 以外では何もしない。
             if code == CBN_KILLFOCUS {
@@ -95,7 +95,7 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートは編集モードのみ（フィルタ/コマンド/検索中は対象外）。
+            // 履歴選択によるナビゲートは編集モードのみ（フィルター/コマンド/検索中は対象外）。
             // パンくずモードでは COMBOBOX 自体が隠れているため通知が来ない（#676）。
             if code == CBN_SELCHANGE && !filter_mode && !command_mode && !search_mode {
                 if let Some(ab) = &state.ui.ui_components.address_bar

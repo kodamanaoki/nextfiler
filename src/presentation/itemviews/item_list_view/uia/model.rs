@@ -155,7 +155,7 @@ pub(super) struct Depends {
 
 /// 要素の意味を決める 2 つの版数。
 ///
-/// - `rows`: 行の並び（`SelectionManager::structure_epoch`）。並べ替え・フィルタ・同件数の
+/// - `rows`: 行の並び（`SelectionManager::structure_epoch`）。並べ替え・フィルター・同件数の
 ///   差し替えで、同じ表示順インデックスが別の項目を指すようになる。
 /// - `columns`: 列構成（`column_signature`）。可視カラムの切替（#836）や「場所」列（#653）の
 ///   増減で、同じ列番号が別の列を指すようになる。

@@ -325,7 +325,7 @@ pub fn send_external_drag_leave(view: HWND) {
     }
 }
 
-/// 内部 D&D（#587）が進行中か（プロセスグローバル）。キーフィルタの Esc ハンドラが「ドラッグ中の
+/// 内部 D&D（#587）が進行中か（プロセスグローバル）。キーフィルターの Esc ハンドラが「ドラッグ中の
 /// Esc はドラッグ中止のみ・終了確認を出さない」を判定するために参照する。UI スレッド単一前提だが
 /// 経路をまたぐため `AtomicBool` で持つ。
 static DRAG_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -340,8 +340,8 @@ fn set_drag_in_progress(active: bool) {
 }
 
 /// ラバーバンド（#838）が進行中か（プロセスグローバル）。[`DRAG_IN_PROGRESS`] と同じ役割で、
-/// キーフィルタの Esc ハンドラが「ドラッグ中の Esc は中止のみ・**終了確認を出さない**」を判定する
-/// ために参照する。フィルタ（`keyboard::navigation`）はビューの `WM_KEYDOWN` より前に走るため、
+/// キーフィルターの Esc ハンドラが「ドラッグ中の Esc は中止のみ・**終了確認を出さない**」を判定する
+/// ために参照する。フィルター（`keyboard::navigation`）はビューの `WM_KEYDOWN` より前に走るため、
 /// ビュー内の Esc 分岐だけでは終了確認を止められない。
 static RUBBER_BAND_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -762,9 +762,9 @@ struct ViewState {
     rubber: rubber_band::RubberBand,
     /// ソート要求の保留状態（#540）。ヘッダークリックで確定した要求とトグル判定基準。
     sort: SortRequest,
-    /// 即時フィルタ（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルタで隠れた選択も
-    /// 失わないよう、フィルタ中は「フィルタが無いものとした全選択」を安定 ID で保持し、解除時に
-    /// 全件へ復元する。フィルタ無効時は `None`。
+    /// 即時フィルター（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルターで隠れた選択も
+    /// 失わないよう、フィルター中は「フィルターが無いものとした全選択」を安定 ID で保持し、解除時に
+    /// 全件へ復元する。フィルター無効時は `None`。
     filter_sel_backup: Option<FilterSelBackup>,
     /// hover 行とマウス追跡購読の状態（#731）。
     hover: HoverState,
@@ -780,13 +780,13 @@ struct ViewState {
     /// `ILVN_COMMAND_TARGET_CHANGED` はフォーカスが動くだけでも発火するため、選択集合が
     /// 変わっていない通知で選択件数ぶんの再集計をやり直さないよう、
     /// [`SelectionManager::epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::epoch)
-    /// をキーに保持する。一覧の差し替え・差分適用・フィルタ・並べ替えも選択集合への書き込みを
+    /// をキーに保持する。一覧の差し替え・差分適用・フィルター・並べ替えも選択集合への書き込みを
     /// 伴うため epoch が進み、内容が変わったときは自然に無効化される。
     selection_summary_cache: Option<(u64, crate::presentation::utils::SelectionSummary)>,
     /// 列幅上書き・列リサイズの進行状態（#834）。
     columns: ColumnState,
     /// ビュー内プレースホルダー（#897）。コントローラーが列挙の開始/完了/失敗に応じて設定し、
-    /// 行が 1 件も無いときだけ [`placeholder::draw`] が中央へ描く。フィルタ 0 件はここではなく
+    /// 行が 1 件も無いときだけ [`placeholder::draw`] が中央へ描く。フィルター 0 件はここではなく
     /// モデルの `is_filtered()` から導出する。
     placeholder: ViewPlaceholder,
     /// インラインリネーム（#899）の進行状態。定義は [`inline_edit::InlineEdit`]。
@@ -907,7 +907,7 @@ fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
     }
 }
 
-/// 即時フィルタ中の選択状態を安定 ID で保持するバックアップ（#642）。
+/// 即時フィルター中の選択状態を安定 ID で保持するバックアップ（#642）。
 #[derive(Default, Clone)]
 struct FilterSelBackup {
     selected: Vec<usize>,
@@ -1498,7 +1498,7 @@ impl ItemListView {
         state.tree.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
         state.sort.requested = None;
-        // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
+        // 新規一覧では即時フィルターの選択バックアップも破棄する（#642）。
         state.filter_sel_backup = None;
         // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。インフォチップ（#896）も
         // 旧一覧の項目を指しているため畳む。hover は index キーなので、フェード（#682）も
@@ -2373,8 +2373,8 @@ unsafe extern "system" fn dispatch(
                     return LRESULT(0);
                 }
                 // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
-                // 即時フィルタ中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
-                // （フィルタ前のフォーカス行が隠れているケースの起点作り）。
+                // 即時フィルター中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
+                // （フィルター前のフォーカス行が隠れているケースの起点作り）。
                 if let Some(state) = state_mut(hwnd) {
                     ensure_filter_focus(state);
                 }
@@ -2589,11 +2589,11 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     sync_scroll_pos(hwnd, state);
 }
 
-/// 即時フィルタ中（#642）にフォーカスが入った際、可視のフォーカス行が無ければ起点を作る。
+/// 即時フィルター中（#642）にフォーカスが入った際、可視のフォーカス行が無ければ起点を作る。
 ///
-/// フィルタ前のフォーカス行が隠れると `current` が `None` になり、リストへフォーカスを移しても
+/// フィルター前のフォーカス行が隠れると `current` が `None` になり、リストへフォーカスを移しても
 /// 強調表示・矢印移動の起点が無くなる。可視の既存選択があればそこへフォーカスを寄せ、無ければ
-/// 先頭の可視行（`..` は避ける）を単独選択してフォーカスする。フィルタ無効時・既にフォーカス行が
+/// 先頭の可視行（`..` は避ける）を単独選択してフォーカスする。フィルター無効時・既にフォーカス行が
 /// あるとき・空一覧では何もしない（通常操作には干渉しない）。
 fn ensure_filter_focus(state: &mut ViewState) {
     // model 借用を閉じたブロック内で対象行を決め、所有値だけ取り出す（後段で selection を可変借用）。

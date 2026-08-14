@@ -400,7 +400,7 @@ fn handle_spring_navigate(state: &mut WindowState, window: HWND, pane_index: usi
     crate::presentation::windows::window_state::FileOperationController::freeze_drag_source(state);
     match item.file_type {
         crate::domain::FileType::ParentDir => {
-            // フィルタ中でも必ず移動する（#1442）。ここで解除に倒すと、ドラッグを中止せずに
+            // フィルター中でも必ず移動する（#1442）。ここで解除に倒すと、ドラッグを中止せずに
             // 上へ戻る唯一の手段が消える。
             NavigationController::navigate_go_up_ignoring_filter(state, window, pane_index);
         }
@@ -437,8 +437,8 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
 
     match item.file_type {
         crate::domain::FileType::ParentDir => {
-            // 行を選んで開く操作なので、フィルタ中でもそのまま移動する（#1442）。`..` は照合語に
-            // 依らず常に可視なので、フィルタ中の「上へ」を 2 段階にしても導線は残る。
+            // 行を選んで開く操作なので、フィルター中でもそのまま移動する（#1442）。`..` は照合語に
+            // 依らず常に可視なので、フィルター中の「上へ」を 2 段階にしても導線は残る。
             NavigationController::navigate_go_up_ignoring_filter(state, window, active_idx);
         }
         crate::domain::FileType::Directory => {

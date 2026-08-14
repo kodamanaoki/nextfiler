@@ -322,7 +322,7 @@ pub(super) fn finish(hwnd: HWND, commit: bool) {
     }
 }
 
-/// 編集中なら破棄する。一覧の差し替え・ソート・フィルタなど、表示 index が意味を失う操作の前に
+/// 編集中なら破棄する。一覧の差し替え・ソート・フィルターなど、表示 index が意味を失う操作の前に
 /// 呼ぶ。確定はしない（意図しない改名を起こさない側へ倒す）。
 pub(super) fn cancel(hwnd: HWND) {
     finish(hwnd, false);

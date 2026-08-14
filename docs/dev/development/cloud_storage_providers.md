@@ -236,7 +236,7 @@ id 系では合成もできないため。
 多数選択でその往復を件数ぶん無駄に払う。
 
 衝突が無いときの追加コストは `find_existing` の 1 往復。Dropbox は `get_metadata`（合成パス）、
-Box は子の列挙、Google Drive は name フィルタクエリ。**Google Drive は同一フォルダー内の同名を許す**
+Box は子の列挙、Google Drive は name フィルタークエリ。**Google Drive は同一フォルダー内の同名を許す**
 ため、検出しないと衝突はエラーにすらならず黙って同名が 2 つできる点に注意。
 
 ### メインファイル（型エイリアス）
@@ -510,7 +510,7 @@ impl AppConfig {
 ```
 
 さらに、この `enabled` トグルを**設定ダイアログから操作できるよう UI を配線する**。
-`cloud_services()` は `enabled` でフィルタするため、UI 配線を怠ると新サービスは設定画面から有効化
+`cloud_services()` は `enabled` でフィルターするため、UI 配線を怠ると新サービスは設定画面から有効化
 できず、ユーザーが手で `config.toml` を編集しない限りツリーにも一覧にも現れない。
 
 - **`src/presentation/dialogs/settings_dialog/category/panel_cloud.rs`** — サービス数が随所に固定で埋まっているため、

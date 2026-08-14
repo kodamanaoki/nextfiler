@@ -2023,7 +2023,7 @@ round_trip_table! {
             ),
             "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report",
         ),
-        // 退避形式でも詳細フィルタ（#650 / #800）が後続する。
+        // 退避形式でも詳細フィルター（#650 / #800）が後続する。
         rt(
             "search_sharing_link_base_with_all_filters",
             search_of(
@@ -2868,11 +2868,11 @@ fn test_search_address_bar_path_roundtrips() {
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
 }
 
-// ─── 詳細フィルタ（type / modified_since, #650） ───────────────────────
+// ─── 詳細フィルター（type / modified_since, #650） ───────────────────────
 
 #[test]
 fn test_search_url_omits_unset_filters() {
-    // 未指定のフィルタはキーごと省くため、term だけの URL は #482 当時と同一のまま。
+    // 未指定のフィルターはキーごと省くため、term だけの URL は #482 当時と同一のまま。
     let vp = VirtualPath::Search {
         base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
         query: super::SearchQuery::new("report"),

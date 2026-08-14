@@ -22,9 +22,9 @@ pub struct MockListView {
     pub handle: HWND,
     pub items: Arc<Mutex<Vec<String>>>,
     /// `set_model` で取り込んだ表示順の `FileItem`（#625 単一ソース化で `item_at`/`for_each_item`
-    /// を提供するため保持する）。即時フィルタ有効時は**可視分のみ**（本物のビューと同じ）。
+    /// を提供するため保持する）。即時フィルター有効時は**可視分のみ**（本物のビューと同じ）。
     pub model_items: Arc<Mutex<Vec<FileItem>>>,
-    /// `set_model` で取り込んだフィルタ非適用の全 `FileItem`（#861）。フォルダー比較の相手側は
+    /// `set_model` で取り込んだフィルター非適用の全 `FileItem`（#861）。フォルダー比較の相手側は
     /// 隠れている項目も含めて索引する必要があるため、可視分とは別に保持する。
     pub unfiltered_items: Arc<Mutex<Vec<FileItem>>>,
     pub calls: Arc<Mutex<Vec<String>>>,
@@ -79,12 +79,12 @@ pub struct MockListView {
     /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、差し込む前にこのハンドルを
     /// 複製して観測する（`inline_rename_at` と同じ）。
     pub inactive_dim: Arc<Mutex<u8>>,
-    /// 即時フィルタ（#642）が掛かっているか。実ビューの `filter_active()` はモデルの
+    /// 即時フィルター（#642）が掛かっているか。実ビューの `filter_active()` はモデルの
     /// `is_filtered()` そのものなので、`set_model` は渡されたモデルの値を、`set_filter` は
     /// 適用した照合語を写す（空白のみ・空は解除＝`NameMatcher::parse` と同じ扱い）。
     ///
-    /// トレイトの既定（常に `false`）のままにすると、フィルタ中かどうかで分岐する経路
-    /// （#1442 の「上へ」2 段階）がモック越しでは**常に非フィルタ側**を通り、実装を壊しても
+    /// トレイトの既定（常に `false`）のままにすると、フィルター中かどうかで分岐する経路
+    /// （#1442 の「上へ」2 段階）がモック越しでは**常に非フィルター側**を通り、実装を壊しても
     /// テストが緑のままになる。
     pub filtered: Arc<Mutex<bool>>,
 }
@@ -182,7 +182,7 @@ impl ListViewOperation for MockListView {
                 model_items.push(item.clone());
             }
         }
-        // フィルタ非適用の全項目も別に控える（#861 フォルダー比較の相手側用）。
+        // フィルター非適用の全項目も別に控える（#861 フォルダー比較の相手側用）。
         let mut unfiltered = self.unfiltered_items.lock().unwrap();
         unfiltered.clear();
         model.for_each_unfiltered(&mut |item| unfiltered.push(item.clone()));
@@ -230,7 +230,7 @@ impl ListViewOperation for MockListView {
             f(i, i + base, item);
         }
     }
-    /// 即時フィルタ（#642）の適用/解除。実ビューと同じく、空・空白のみは解除として扱う
+    /// 即時フィルター（#642）の適用/解除。実ビューと同じく、空・空白のみは解除として扱う
     /// （`NameMatcher::parse` の規約）。隠れる行そのものは模さず、掛かっているかだけを持つ。
     fn set_filter(&self, query: Option<&str>) {
         self.calls
@@ -243,7 +243,7 @@ impl ListViewOperation for MockListView {
         *self.filtered.lock().unwrap()
     }
     fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
-        // 可視分（`model_items`）ではなく `set_model` 時に控えた全項目を返す。フィルタ済みの
+        // 可視分（`model_items`）ではなく `set_model` 時に控えた全項目を返す。フィルター済みの
         // モデルを渡したテストで、両者の食い違いがそのまま観測できる。
         for item in self.unfiltered_items.lock().unwrap().iter() {
             f(item);

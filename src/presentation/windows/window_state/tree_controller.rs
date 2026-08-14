@@ -976,7 +976,7 @@ impl TreeController {
     }
 
     /// per-folder「隠しファイル表示」トグル（#835）等で、`path` のツリーノードが既にロード済みの
-    /// ときだけ子を再取得して隠しフィルタの変更を反映する。未ロード/不在なら何もしない
+    /// ときだけ子を再取得して隠しフィルターの変更を反映する。未ロード/不在なら何もしない
     /// （折りたたみ済みノードをトグルで勝手に展開しないため）。
     pub fn reload_loaded_folder_node(state: &mut WindowState, path: &Path) {
         let vpath = VirtualPath::from_string(&path.to_string_lossy());

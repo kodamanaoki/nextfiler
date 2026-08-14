@@ -39,7 +39,7 @@ pub trait DirectoryWatch: Send {
 
 - `on_change`: 変更検知時（デバウンス満了時）に呼ばれるコールバック。**UI メッセージを組み立てるのは
   presentation 側**で、infra 層は `WM_APP` を知らない（#685）。
-- `events`: `Some` のとき、変更内容を正規化済みの [`FsEvent`](#22-監視フィルタとイベント) 列として蓄積する。
+- `events`: `Some` のとき、変更内容を正規化済みの [`FsEvent`](#22-監視フィルターとイベント) 列として蓄積する。
   `None` なら解析せず `on_change` を呼ぶだけで、その通知をどう扱うかは呼び出し側次第（現在の唯一の利用先は
   表示フォルダー自身の消失を検知する親ディレクトリ監視 #552 で、受信側は存在確認のきっかけに使う）。
 - `Err` を返すのは、監視を開始できないことが**その場で判る**場合（未対応 FS・資源枯渇等）のみ。
@@ -96,7 +96,7 @@ pub fn new(
 | `GetOverlappedResult` | 完了した監視 I/O の結果とバイト数を取得 |
 | `CancelIoEx` | 停止時に保留中 I/O を中断 |
 
-### 2.2 監視フィルタとイベント
+### 2.2 監視フィルターとイベント
 
 `FILE_NOTIFY_CHANGE_FILE_NAME` / `DIR_NAME` / `SIZE` / `LAST_WRITE` / `ATTRIBUTES` を監視する。
 `events` を渡した場合、監視スレッドは `FILE_NOTIFY_INFORMATION` を解析し、監視ルート直下の**基底名**を運ぶ

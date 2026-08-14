@@ -1,13 +1,13 @@
 //! ビュー内プレースホルダー（#897）— 行が 1 件も無いときに「なぜ空なのか」を中央へ描く。
 //!
-//! 一覧が 0 件のとき、従来は背景一色で「空フォルダー」「列挙中」「エラー」「フィルタ 0 件」の
+//! 一覧が 0 件のとき、従来は背景一色で「空フォルダー」「列挙中」「エラー」「フィルター 0 件」の
 //! 区別が付かなかった。ここでは Fluent グリフ＋一行メッセージを行領域の中央へ描いて区別する。
 //!
 //! 状態の出どころは 2 系統ある:
 //!
 //! - [`ViewPlaceholder`][]: コントローラーが列挙のライフサイクル（開始/完了/失敗）に応じて
 //!   [`ItemListView::set_placeholder`](super::ItemListView::set_placeholder) で伝える。
-//! - フィルタ 0 件: [`ItemModel::is_filtered`][] から**ビュー側で導出**する。即時フィルタ（#642）
+//! - フィルター 0 件: [`ItemModel::is_filtered`][] から**ビュー側で導出**する。即時フィルター（#642）
 //!   はビュー内で完結する操作で、コントローラーを経由せずモデルの可視件数が変わるため。
 //!
 //! 描画するかどうかの判定は [`resolve`] に純関数として切り出してある（Win32 非依存でテスト可能）。
@@ -43,22 +43,22 @@ pub(super) enum PlaceholderVisual {
     Loading,
     EmptyFolder,
     NoSearchResults,
-    /// 即時フィルタ（#642）が有効で該当 0 件。ビュー側で導出する唯一の種別。
+    /// 即時フィルター（#642）が有効で該当 0 件。ビュー側で導出する唯一の種別。
     NoFilterMatch,
     Error,
 }
 
 /// 描くべきプレースホルダーを決める（#897）。
 ///
-/// `content_count` は `..`（ParentDir）を除いた可視行数、`filtered` は即時フィルタが有効か、
+/// `content_count` は `..`（ParentDir）を除いた可視行数、`filtered` は即時フィルターが有効か、
 /// `requested` はコントローラーが設定した状態。
 ///
 /// 優先順位は「事実 → 進行中 → 失敗 → 絞り込み → 確定した空」の順:
 ///
 /// 1. 1 件でも中身があれば描かない（何が起きていても一覧が見えている方が優先）。
 /// 2. `Loading` は他に勝つ。列挙中に「該当なし」「空です」と言い切ってはいけない。
-/// 3. `Error` はフィルタより優先。失敗した事実の方が利用者にとって重要。
-/// 4. `filtered` は `EmptyFolder` / `NoSearchResults` より優先。フィルタで隠しているだけの
+/// 3. `Error` はフィルターより優先。失敗した事実の方が利用者にとって重要。
+/// 4. `filtered` は `EmptyFolder` / `NoSearchResults` より優先。フィルターで隠しているだけの
 ///    フォルダーを「空です」と説明すると誤解を招く。
 pub(super) fn resolve(
     content_count: usize,
@@ -86,7 +86,7 @@ pub(super) fn resolve(
 
 /// [`resolve`] をモデル越しに呼ぶ。
 ///
-/// `model` が `None`（新規タブなど一度も列挙が成功していないビュー）は「中身 0 件・フィルタ
+/// `model` が `None`（新規タブなど一度も列挙が成功していないビュー）は「中身 0 件・フィルター
 /// 無し」として扱う。**ここでモデル無しを描画対象外にしてはならない**: 新しいタブで最初の
 /// 列挙が失敗すると `set_model` が一度も呼ばれず、説明の無い空白になる（実機で確認）。
 pub(super) fn resolve_for_model(
@@ -101,7 +101,7 @@ pub(super) fn resolve_for_model(
 /// `..`（ParentDir）を除いた可視行数。
 ///
 /// `..` は [`sort_in_display_order`](crate::application::item_model::sort_in_display_order) で
-/// 常に先頭へ置かれ、フィルタでも落ちない（#642）ため、先頭 1 件だけ見れば O(1) で判る
+/// 常に先頭へ置かれ、フィルターでも落ちない（#642）ため、先頭 1 件だけ見れば O(1) で判る
 /// （ステータスバーの件数表示と同じ手）。
 pub(super) fn content_row_count(model: &dyn ItemModel) -> usize {
     // グループ表示（#880）中は、畳んだぶんを含む総件数で数える。可視件数で数えると、
@@ -276,7 +276,7 @@ mod tests {
             assert_eq!(
                 resolve(1, true, &requested),
                 None,
-                "{requested:?}（フィルタ中）"
+                "{requested:?}（フィルター中）"
             );
         }
     }
@@ -295,14 +295,14 @@ mod tests {
             resolve(0, false, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
-        // フィルタ中でも Loading が勝つ。
+        // フィルター中でも Loading が勝つ。
         assert_eq!(
             resolve(0, true, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
     }
 
-    /// `Error` はフィルタより優先する（失敗の事実の方が重要）。
+    /// `Error` はフィルターより優先する（失敗の事実の方が重要）。
     #[test]
     fn resolve_prefers_error_over_filter() {
         let err = ViewPlaceholder::Error("access denied".to_string());
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(resolve(0, true, &err), Some(PlaceholderVisual::Error));
     }
 
-    /// フィルタが有効なら「空フォルダー」ではなく「該当なし」を出す。隠しているだけの
+    /// フィルターが有効なら「空フォルダー」ではなく「該当なし」を出す。隠しているだけの
     /// フォルダーを「空です」と説明しないため。
     #[test]
     fn resolve_prefers_filter_over_settled_empty() {
@@ -322,7 +322,7 @@ mod tests {
             resolve(0, true, &ViewPlaceholder::NoSearchResults),
             Some(PlaceholderVisual::NoFilterMatch)
         );
-        // フィルタ非適用なら要求どおり。
+        // フィルター非適用なら要求どおり。
         assert_eq!(
             resolve(0, false, &ViewPlaceholder::EmptyFolder),
             Some(PlaceholderVisual::EmptyFolder)
@@ -333,8 +333,8 @@ mod tests {
         );
     }
 
-    /// フィルタが有効なら、コントローラーが何も設定していなくても「該当なし」を出す
-    /// （即時フィルタはコントローラーを経由しないビュー内操作のため）。
+    /// フィルターが有効なら、コントローラーが何も設定していなくても「該当なし」を出す
+    /// （即時フィルターはコントローラーを経由しないビュー内操作のため）。
     #[test]
     fn resolve_derives_filter_no_match_without_controller() {
         assert_eq!(
@@ -451,8 +451,8 @@ mod tests {
         );
     }
 
-    /// `..` だけのフォルダーへフィルタを掛けても中身 0 件のままで、フィルタ由来の
-    /// メッセージになること（`..` はフィルタで落ちないので count() は 1 のまま）。
+    /// `..` だけのフォルダーへフィルターを掛けても中身 0 件のままで、フィルター由来の
+    /// メッセージになること（`..` はフィルターで落ちないので count() は 1 のまま）。
     #[test]
     fn filtered_folder_with_only_parent_dir_reports_no_match() {
         use crate::application::item_model::{FileItemModel, sort_in_display_order};

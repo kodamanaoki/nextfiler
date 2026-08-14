@@ -1232,7 +1232,7 @@ pub unsafe fn handle(
         state.services.jump_list_recent_enabled = config.jump_list_recent_enabled();
         crate::presentation::windows::window_state::JumpListController::refresh(state);
 
-        // 即時フィルタ中の「上へ」を 2 段階にするか（#1442）。打鍵のたびに config を読み直さない
+        // 即時フィルター中の「上へ」を 2 段階にするか（#1442）。打鍵のたびに config を読み直さない
         // ためのキャッシュなので、変更のたびにここで写す。
         state.ui.ui_components.filter_clear_on_go_up = config.filter_clear_on_go_up();
 

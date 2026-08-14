@@ -7,7 +7,7 @@
 //! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler) の
 //! `handle_escape_key` / `handle_return_key` が行う。
 //!
-//! フィルタモードと違い `↑` / `↓` は**握り潰さず素通し**する。候補ドロップダウンを開いた状態で
+//! フィルターモードと違い `↑` / `↓` は**握り潰さず素通し**する。候補ドロップダウンを開いた状態で
 //! 上下キーにより候補を選択できるようにするため（選択変更は `CBN_SELCHANGE`。EDIT の
 //! テキスト入力ではないので候補の再絞り込みは起きない）。
 
@@ -69,7 +69,7 @@ mod tests {
     }
 
     /// コマンドパレットモードの Omnibar 上での振り分け表（#895）。
-    /// フィルタモードと違い `↑` / `↓` / `F4` を握り潰さないことが要点。
+    /// フィルターモードと違い `↑` / `↓` / `F4` を握り潰さないことが要点。
     #[test]
     fn command_input_key_routing_table() {
         // (vkey, ctrl, 期待, 説明)
@@ -90,14 +90,14 @@ mod tests {
                 VK_UP.0,
                 false,
                 Outcome::PassThrough,
-                "↑ は候補選択のため素通し（フィルタモードは握り潰す）",
+                "↑ は候補選択のため素通し（フィルターモードは握り潰す）",
             ),
             (VK_DOWN.0, false, Outcome::PassThrough, "↓ も同様"),
             (
                 VK_F4.0,
                 false,
                 Outcome::PassThrough,
-                "F4 も握り潰さない（フィルタモードとの差）",
+                "F4 も握り潰さない（フィルターモードとの差）",
             ),
             (
                 KEY_A,

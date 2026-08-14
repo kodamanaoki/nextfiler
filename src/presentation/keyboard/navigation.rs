@@ -78,7 +78,7 @@ impl KeyboardHandler {
                     OmnibarController::execute_mark(state, window);
                     return Some(LRESULT(0));
                 }
-                // フィルタモード（#642 / Omnibar #644）: フィルタを維持したままリストへ
+                // フィルターモード（#642 / Omnibar #644）: フィルターを維持したままリストへ
                 // フォーカスを移し、絞り込み結果をキー操作できるようにする（パスモードへは戻さない）。
                 OmnibarMode::Filter => {
                     if let Some(pane) = state
@@ -777,12 +777,12 @@ impl KeyboardHandler {
 
     /// `Tab` / `Shift+Tab`: 巡回の隣へフォーカスを移す（#827 / #1532）。
     ///
-    /// アドレスバーは巡回の立ち寄り先であると同時に、フィルタ・コマンドパレット・検索・マークの
+    /// アドレスバーは巡回の立ち寄り先であると同時に、フィルター・コマンドパレット・検索・マークの
     /// 入力欄でもある（Omnibar, #644）。**どちらとして扱うかはモードで決める**（#1532）:
     ///
     /// - パンくず / パス編集（[`shows_current_path`](crate::presentation::components::omnibar::OmnibarMode::shows_current_path)）＝帯が現在地を表している姿。
     ///   このときのアドレスバーは巡回の一員なので、`Tab` は次（`Shift+Tab` は前）の立ち寄り先へ進む。
-    /// - フィルタ / コマンド / 検索 / マーク＝ビューから呼び出した一時的な入力モード。
+    /// - フィルター / コマンド / 検索 / マーク＝ビューから呼び出した一時的な入力モード。
     ///   `Tab` は**呼び出し元のビューへ戻る**（#827 以前からの挙動）。絞り込んだ結果を
     ///   キー操作したいのであって、巡回を続けたいわけではないため。
     fn handle_tab_key(state: &mut WindowState, window: HWND, shift: bool) -> Option<LRESULT> {
@@ -882,7 +882,7 @@ impl KeyboardHandler {
                 // 去るときの後始末は要らない。次の立ち寄り先へ `set_focus` した時点で COMBOBOX が
                 // `CBN_KILLFOCUS` を出し、`OmnibarController::on_edit_focus_lost` がパンくずへ戻す。
                 //
-                // フィルタ等の入力モードが生きたままここへ来ると `activate_edit` がそれを畳む
+                // フィルター等の入力モードが生きたままここへ来ると `activate_edit` がそれを畳む
                 // （`dismiss_*_if_active`）。パンくずクリック・コマンドパレットから入ったときと
                 // 同じ扱いで、入口が増えても「アドレスバーをパス入力にすると他モードは解除される」
                 // 規則は変わらない。
@@ -936,7 +936,7 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
 
-        // 即時フィルタモード中（#642 / Omnibar #644）の Esc はフィルタ解除（パスモードへ戻る）。終了確認は出さない。
+        // 即時フィルターモード中（#642 / Omnibar #644）の Esc はフィルター解除（パスモードへ戻る）。終了確認は出さない。
         if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
             crate::presentation::windows::window_state::OmnibarController::deactivate(
                 state, window,
@@ -958,7 +958,7 @@ impl KeyboardHandler {
 
         // 内部 D&D（#587）/ ラバーバンド矩形選択（#838）進行中の Esc はドラッグ中止のみ
         // （終了確認を出さない）。キャプチャを解放すると `WM_CAPTURECHANGED` がそのビューで走り、
-        // `cancel_drag` / `rubber_band::cancel` が状態を畳む。**このフィルタはビューの
+        // `cancel_drag` / `rubber_band::cancel` が状態を畳む。**このフィルターはビューの
         // `WM_KEYDOWN` より前に走る**ので、ビュー内の Esc 分岐だけでは終了確認を止められない。
         if crate::presentation::itemviews::item_list_view::is_drag_in_progress()
             || crate::presentation::itemviews::item_list_view::is_rubber_band_in_progress()
