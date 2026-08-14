@@ -34,7 +34,7 @@ use crate::presentation::windows::window_state::{MigemoState, MigemoStatus};
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（1000 番台はビューアが使用中）。
+// コントロール id はパネルごとに 100 番台の帯を分ける（1000 番台はビューアーが使用中）。
 pub const ID_MIGEMO_DESC_LABEL: i32 = 1200;
 pub const ID_MIGEMO_ENABLED_CHECK: i32 = 1201;
 pub const ID_MIGEMO_PATH_LABEL: i32 = 1202;

@@ -18,7 +18,7 @@ pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime";
 /// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
 const FIELDS_WITH_PARENTS: &str = "id,name,mimeType,size,modifiedTime,parents";
-/// ブラウザで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
+/// ブラウザーで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
 /// 必須で持つため、`webViewLink` だけを要求すると復元に失敗する。
 const FIELDS_WITH_WEB_VIEW_LINK: &str = "id,name,mimeType,webViewLink";
 /// 1 ページあたりの取得件数（Google Drive の上限）。
@@ -598,7 +598,7 @@ impl CloudProvider for GoogleDriveProvider {
         }
     }
 
-    /// `files.get` の `webViewLink`（Google が発行するブラウザ用の正式な URL）を返す（#858）。
+    /// `files.get` の `webViewLink`（Google が発行するブラウザー用の正式な URL）を返す（#858）。
     ///
     /// ID から `https://drive.google.com/open?id={id}` を合成することもできる（クリップボード
     /// コピーの [`crate::domain::cloud_web_url::google_drive_web_url`] はそうしている）が、

@@ -216,7 +216,7 @@ sequenceDiagram
     UI->>OA: std::thread::spawn()<br/>AuthenticationOrchestrator::run_login()
     OA->>DLG: AuthWaitDialog::show()（ブロッキング）
     OA->>IA: show() のコールバック内で std::thread::spawn()<br/>AuthService::start_login()
-    IA->>IA: OAuthフロー（ブラウザ起動・コールバック待機）
+    IA->>IA: OAuthフロー（ブラウザー起動・コールバック待機）
     IA-->>DLG: PostMessageW(WM_APP_AUTHORIZATION_COMPLETE)  %% 集約対象外の独立メッセージ
     DLG->>DLG: ダイアログを閉じる
     alt ダイアログ完了（成功）

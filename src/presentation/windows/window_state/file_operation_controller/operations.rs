@@ -1555,7 +1555,7 @@ impl FileOperationController {
     }
 
     /// `pane_index` に**並んでいる項目**が、外部プロセスへ渡せる OS のパスを持つか
-    /// （#1278、`V` の登録ビューア起動）。
+    /// （#1278、`V` の登録ビューアー起動）。
     ///
     /// [`local_physical_dest_ok`](Self::local_physical_dest_ok) と**対にして選ぶ**。
     /// あちらは「カレントが書き込み先になれるか」で、対象がカレントフォルダー自身の
@@ -2091,7 +2091,7 @@ impl FileOperationController {
     ///
     /// ファイルの実体を載せる [`handle_clipboard_transfer`](Self::handle_clipboard_transfer) と違い
     /// `CF_UNICODETEXT` に文字列だけを載せるため、ローカル FS 限定の制約は無い。クラウド / アーカイブ
-    /// など仮想パスの表現は [`path_text`] が FS ごとに決める（ブラウザで開ける URL か、NextFiler の
+    /// など仮想パスの表現は [`path_text`] が FS ごとに決める（ブラウザーで開ける URL か、NextFiler の
     /// アドレスバーへ貼り戻せる正規 URL か）。
     ///
     /// [`path_text`]: crate::presentation::itemviews::clipboard::path_text

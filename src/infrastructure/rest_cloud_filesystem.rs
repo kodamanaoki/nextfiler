@@ -309,10 +309,10 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         path
     }
 
-    /// 項目を既定ブラウザで表示するための Web URL（#858）。
+    /// 項目を既定ブラウザーで表示するための Web URL（#858）。
     ///
     /// 既定は「開く先が無い」。簡易REST三種はいずれもこれを実装し、Enter / ダブルクリック
-    /// での実行をブラウザ表示へつなげる。デスクトップ Office 用の直リンクは 3 者とも
+    /// での実行をブラウザー表示へつなげる。デスクトップ Office 用の直リンクは 3 者とも
     /// 持たないため、[`WebOpenableFileSystem::document_url`](crate::domain::file_system::WebOpenableFileSystem::document_url)
     /// は既定（`Err`）のままで、実行は必ずこちらへ落ちる。
     ///
@@ -784,7 +784,7 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Some(self)
     }
 
-    /// OS シェルで直接実行できない代わりに、ブラウザ経由の外部オープンに対応する（#858）。
+    /// OS シェルで直接実行できない代わりに、ブラウザー経由の外部オープンに対応する（#858）。
     /// 実際に URL を出せるかは provider の [`CloudProvider::browser_url`] 次第で、
     /// 出せない場合は実行時に「開く先が無い」旨が通知される。
     fn as_web_openable(&self) -> Option<&dyn crate::domain::file_system::WebOpenableFileSystem> {

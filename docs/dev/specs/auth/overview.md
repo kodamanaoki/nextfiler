@@ -78,7 +78,7 @@ pub struct AuthToken {
 start_login() 呼び出し
     │
     ├─ config.is_ready() == false ──→ Err(CredentialsNotConfigured(サービス名))
-    │                                  ← 資格情報の登録を促す（ブラウザは開かない）
+    │                                  ← 資格情報の登録を促す（ブラウザーは開かない）
     │
     └─ config.is_ready() == true
             │

@@ -55,7 +55,7 @@ impl ReleaseVersion {
     }
 }
 
-/// 取得できた最新リリースの情報。`html_url` はブラウザで開くリリースページ。
+/// 取得できた最新リリースの情報。`html_url` はブラウザーで開くリリースページ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     /// リリースタグ（`v1.2.3`）。通知の表示にも使う。

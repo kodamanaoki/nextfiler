@@ -88,9 +88,9 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
         item_path_as_url::<Self>(path)
     }
 
-    /// 項目を **既定ブラウザで表示する**ための URL を返す（#858）。
+    /// 項目を **既定ブラウザーで表示する**ための URL を返す（#858）。
     ///
-    /// 既定は項目パスそのもの。SharePoint / OneDrive for Business の直リンクはブラウザで
+    /// 既定は項目パスそのもの。SharePoint / OneDrive for Business の直リンクはブラウザーで
     /// 開けば Web ビューアーへリダイレクトされるため、Office 用と同じ URL でよい。
     fn browser_url(&self, _fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         item_path_as_url::<Self>(path)
@@ -1122,7 +1122,7 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
     }
 
     /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する
-    /// （#857 / #858）。Graph 双子はすべてブラウザ用 URL を用意できるため無条件に公開し、
+    /// （#857 / #858）。Graph 双子はすべてブラウザー用 URL を用意できるため無条件に公開し、
     /// Office 直リンクを持つかどうかは `document_url()` 側で判断する。
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
         Some(self)
@@ -1154,7 +1154,7 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
 /// 受け付けないため「指定されたコマンドを認識できなかった」で失敗する（実機で確認）。
 ///
 /// 共有リンク経由の一覧（`list_sharing_url`）だけは項目パスが Graph の `webUrl` 由来の
-/// ため同じ制約を受けうる。その場合も URL としては有効なので、ブラウザ経路は機能する。
+/// ため同じ制約を受けうる。その場合も URL としては有効なので、ブラウザー経路は機能する。
 pub(crate) fn item_path_as_url<P: GraphProvider>(path: &Path) -> Result<String, AppError> {
     let url = path.to_string_lossy();
     if url.starts_with("https://") || url.starts_with("http://") {

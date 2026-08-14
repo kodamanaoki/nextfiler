@@ -439,7 +439,7 @@ pub struct ShortcutResolvedPayload {
     /// 解決を要求したリンクファイル（`.lnk` / `.url`）。従来経路へフォールバックするとき、
     /// 実行対象になるのは解決後のパスではなく**このファイル自体**。
     pub link_path: PathBuf,
-    /// リンクファイルの表示名。従来経路がクラウドの Office URI / ブラウザ URL 振り分けに要る
+    /// リンクファイルの表示名。従来経路がクラウドの Office URI / ブラウザー URL 振り分けに要る
     /// （パスが不透明 ID の FS では `link_path` から実名を復元できない、#1062）。
     pub link_name: String,
     pub target: crate::domain::shortcut::ShortcutTarget,

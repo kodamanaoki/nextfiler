@@ -163,20 +163,20 @@ FS（クラウド）は `as_web_openable()` を実装すること。
 
 - `.lnk` の参照先がファイル → リンクファイル自体をシェルへ渡せないので解決後のローカルパスを
   実行する（`ShortcutTarget::LocalFile`。引数・作業ディレクトリは失われる）
-- `.url` の参照先が一般 Web URL → 解析した URL を `ShortcutTarget::WebUrl` で運びブラウザへ渡す
+- `.url` の参照先が一般 Web URL → 解析した URL を `ShortcutTarget::WebUrl` で運びブラウザーへ渡す
   （ローカルのように `.url` 自体をシェルへ委ねると、リンクファイルその物が開いてしまう）。
   直接渡すのは `http` / `https` に限る
 
 `WebOpenableFileSystem` は用途別に 2 メソッドを持つ（#858）。同じ項目でもデスクトップ
-Office に渡すべき URL とブラウザに渡すべき URL が別物になるサービスがあるため:
+Office に渡すべき URL とブラウザーに渡すべき URL が別物になるサービスがあるため:
 
 | メソッド | 必須 | 返すもの |
 | --- | --- | --- |
-| `browser_url(path)` | ✅ | 既定ブラウザで表示するための URL |
+| `browser_url(path)` | ✅ | 既定ブラウザーで表示するための URL |
 | `document_url(path)` | 既定 `Err` | デスクトップ Office で開くための**ドキュメント直リンク** |
 
 実行時は「Office 対象拡張子かつ `document_url()` が直リンクを返す」ときだけ Office URI
-（`ms-excel:ofe|u|{url}` 等）へ包み、それ以外は `browser_url()` をブラウザへ渡す。直リンクを
+（`ms-excel:ofe|u|{url}` 等）へ包み、それ以外は `browser_url()` をブラウザーへ渡す。直リンクを
 持たないサービス（Google Drive / Dropbox / Box）は `document_url()` を既定の `Err` のままに
 しておけばよい。
 
@@ -349,7 +349,7 @@ HTTP 接続の再利用は reqwest の内部プールが担うため、接続プ
 | 往復回数 | 削除・コピー・移動・改名・複製は**対象 1 件につき 1 リクエスト**（#960）。対象がコレクションかは調べない（`Depth` を送らず RFC 4918 §9.8.3 / §9.9.2 の既定 infinity に委ね、末尾 `/` はリダイレクト再試行で補う）。宛先の存在も先に確かめず、`Overwrite: F` の 412 で検出して衝突時だけ上書き再送する |
 | リダイレクト | 自動追従を**無効化**（reqwest 既定はメソッドを GET へ落とし `PROPFIND` が壊れる）。末尾 `/` を補って 1 回だけ再試行する。`DELETE` / `COPY` / `MOVE` はこの再試行に依存する（種別を調べないため） |
 | `name_equivalence` | `Exact`（#970）。リソースパスの大小を区別する前提で、一括リネームが「大小のみ変わる新名」を既存リソースと突き合わせる |
-| 外部オープン | `as_web_openable()` を実装（#1030）。項目 URL `https://{host}[:{port}]/{path}` が**拡張子で終わる直リンク**なので `browser_url` と `document_url` は同じ値（SharePoint と同型）。URL 合成は `domain::cloud_web_url::webdav_web_url`（パスコピー #863 と共用。既定ポートは省き、資格情報は載せない）。**NextFiler の資格情報・TOFU で受理した証明書は Office / ブラウザへ引き継がれない**うえ、`ShellExecuteW` は URI を渡した時点で成功を返すので**失敗を検出できない**（空の Office が起動して終わる）。そこで `document_url` は**匿名接続のときだけ**返し（HTTPS ではさらに「Windows が検証できる証明書」であることを要求）、他はブラウザへ倒す（ブラウザは 401 なら認証を尋ね、証明書が怪しければ警告する）。実機で確かめた表: 平文 + 匿名 = 開く／平文 + Basic・Digest = 401 のまま諦める／HTTPS（検証できる証明書）+ 匿名 = 開く（#1035）／HTTPS（同）+ Basic = TLS は越えるが `Authorization` を一度も送らず諦める（#1035。Windows に資格情報がキャッシュ済みでも同じで、`net use` なら同一サーバーへ Basic で入れるため、原因は Office の `ofe|u|` 経路が資格情報を尋ねないこと）／HTTPS + TOFU でだけ受理した証明書 = TLS ハンドシェイクで切断。HTTPS を判別できるのは、指紋 TOFU とは別に **Windows 証明書ストアでの連鎖検証をハンドシェイク中に**済ませているため（#1035、`infrastructure::cert_tofu::platform_trust`。Office / schannel と同じストアを見るので判定が食い違わない。`CERT_CHAIN_POLICY_SSL` でホスト名も照合する＝TOFU が名前を見ないぶんをここで埋める。AIA 取得・失効確認はハンドシェイクを待たせないため行わず、判定できなければブラウザ経路へ倒す） |
+| 外部オープン | `as_web_openable()` を実装（#1030）。項目 URL `https://{host}[:{port}]/{path}` が**拡張子で終わる直リンク**なので `browser_url` と `document_url` は同じ値（SharePoint と同型）。URL 合成は `domain::cloud_web_url::webdav_web_url`（パスコピー #863 と共用。既定ポートは省き、資格情報は載せない）。**NextFiler の資格情報・TOFU で受理した証明書は Office / ブラウザーへ引き継がれない**うえ、`ShellExecuteW` は URI を渡した時点で成功を返すので**失敗を検出できない**（空の Office が起動して終わる）。そこで `document_url` は**匿名接続のときだけ**返し（HTTPS ではさらに「Windows が検証できる証明書」であることを要求）、他はブラウザーへ倒す（ブラウザーは 401 なら認証を尋ね、証明書が怪しければ警告する）。実機で確かめた表: 平文 + 匿名 = 開く／平文 + Basic・Digest = 401 のまま諦める／HTTPS（検証できる証明書）+ 匿名 = 開く（#1035）／HTTPS（同）+ Basic = TLS は越えるが `Authorization` を一度も送らず諦める（#1035。Windows に資格情報がキャッシュ済みでも同じで、`net use` なら同一サーバーへ Basic で入れるため、原因は Office の `ofe|u|` 経路が資格情報を尋ねないこと）／HTTPS + TOFU でだけ受理した証明書 = TLS ハンドシェイクで切断。HTTPS を判別できるのは、指紋 TOFU とは別に **Windows 証明書ストアでの連鎖検証をハンドシェイク中に**済ませているため（#1035、`infrastructure::cert_tofu::platform_trust`。Office / schannel と同じストアを見るので判定が食い違わない。`CERT_CHAIN_POLICY_SSL` でホスト名も照合する＝TOFU が名前を見ないぶんをここで埋める。AIA 取得・失効確認はハンドシェイクを待たせないため行わず、判定できなければブラウザー経路へ倒す） |
 | タイムアウト | リクエスト全体の上限は置かない（大きな転送を打ち切らないため）。`connect_timeout` と `read_timeout`（無通信時間）のみ |
 
 ロック（`LOCK`/`UNLOCK`）・版管理（DeltaV）・Nextcloud 固有拡張（共有 API・チャンクアップロード）・
@@ -393,7 +393,7 @@ AWS SDK（`aws-sdk-s3`）は採らず、既存の reqwest + rustls + quick-xml �
 | 再帰操作 | フォルダーのコピー・削除は `delimiter` 無しの `ListObjectsV2` で配下のキーを全部集め、1 件ずつ処理する（`DeleteObjects` のバッチ削除は未使用。件数ベースの進捗とキャンセルを他 FS と揃えるため） |
 | `name_equivalence` | `Exact`（S3 のキーはバイト列として比較され大小を区別する） |
 | バケットの作成・削除 | **対象外**。ルート直下の作成・削除・転送は理由の分かるエラーで手前から止める（誤操作でバケットが消えない） |
-| 外部オープン | `as_web_openable()` を実装しない。S3 のオブジェクト URL は既定で非公開なのでブラウザへ渡しても 403 になる（署名付き URL は別 Issue） |
+| 外部オープン | `as_web_openable()` を実装しない。S3 のオブジェクト URL は既定で非公開なのでブラウザーへ渡しても 403 になる（署名付き URL は別 Issue） |
 | サーバーサイド検索 | 非対応（`supports_search` を偽のまま）。S3 の一覧はプレフィックス前方一致しかできず、`SearchQuery` を表現できない（#652 の「表現できない条件では偽を返す」に従う） |
 
 IAM ロール / STS AssumeRole / インスタンスプロファイル・ストレージクラス操作・バケットポリシー /

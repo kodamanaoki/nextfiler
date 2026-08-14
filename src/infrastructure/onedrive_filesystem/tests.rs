@@ -27,7 +27,7 @@ fn test_parse_consumer_onedrive_subfolder() {
 
 #[test]
 fn test_parse_consumer_onedrive_with_personal_user_id() {
-    // ブラウザの ?id= から展開された personal/{user_id}/{path} 形式
+    // ブラウザーの ?id= から展開された personal/{user_id}/{path} 形式
     let path = PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44/Documents/Temp");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
     assert_eq!(prefix, "https://onedrive.live.com");
@@ -123,7 +123,7 @@ fn test_build_onedrive_url_business() {
 
 #[test]
 fn test_parse_business_portal_url_my() {
-    // ブラウザのポータル URL (https://tenant-my.sharepoint.com/my) はルートとして扱う
+    // ブラウザーのポータル URL (https://tenant-my.sharepoint.com/my) はルートとして扱う
     let path = PathBuf::from("https://nkodamatest-my.sharepoint.com/my");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
     assert_eq!(prefix, "https://nkodamatest-my.sharepoint.com");
@@ -463,7 +463,7 @@ async fn test_create_file_sends_content_length_zero() {
 // ─── 外部オープン用 URL（#857 / #858）─────────────────────────────────────
 
 // Business の外部オープン用 URL は API 往復なしで**項目パスそのもの**（ドキュメントの直リンク）。
-// Office 用・ブラウザ用とも同じ URL でよい。
+// Office 用・ブラウザー用とも同じ URL でよい。
 //
 // Graph の `webUrl` フィールドは使わない。テナント設定次第で
 // `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&…` という Web ビューアー URL を返すことがあり、
@@ -626,7 +626,7 @@ fn test_personal_document_url_rejects_drive_root() {
     );
 }
 
-// ブラウザ用は Graph の `webUrl`（実 URL）。`d.docs.live.net` の直リンクはブラウザで
+// ブラウザー用は Graph の `webUrl`（実 URL）。`d.docs.live.net` の直リンクはブラウザーで
 // 開くと認証を求められるため流用できない。
 #[test]
 fn test_personal_browser_url_uses_graph_web_url() {
@@ -662,7 +662,7 @@ fn test_personal_browser_url_uses_graph_web_url() {
 //
 // #857 では項目パス `https://onedrive.live.com/{path}` が内部 locator でしかないため
 // 能力ごと非公開にして実行を無反応にしていた。#858 で CID から `d.docs.live.net` の
-// 直リンクを、ブラウザ用には Graph の `webUrl` を用意したのでガードを外す。
+// 直リンクを、ブラウザー用には Graph の `webUrl` を用意したのでガードを外す。
 #[test]
 fn test_personal_declares_web_openable_capability() {
     use crate::domain::FileSystem;

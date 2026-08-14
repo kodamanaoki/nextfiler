@@ -288,7 +288,7 @@ impl DialogHandler for DialogState {
                 self.hwnd_tree = hwnd_tree;
                 self.panels = panels;
 
-                // ボタンを持つパネル（登録フォルダーの追加/削除/並べ替え、ビューアの「参照…」）は
+                // ボタンを持つパネル（登録フォルダーの追加/削除/並べ替え、ビューアーの「参照…」）は
                 // パネル内の WM_COMMAND をダイアログ本体へ転送するようサブクラス化する。
                 // 対象は index の直書きではなく各パネル自身の申告（`forwards_commands`）で決める
                 // ——パネルを足すときに直す場所を 1 か所に保つため（#855）。

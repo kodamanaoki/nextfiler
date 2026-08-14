@@ -41,7 +41,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
-| `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューア）の登録。詳細は [1.6](#16-ビューアviewer) |
+| `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録。詳細は [1.6](#16-ビューアーviewer) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャーに並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
@@ -259,7 +259,7 @@ last_checked = "2026-07-29T09:00:00+00:00"
   レート制限で失敗しても、毎起動のたびに再試行しない。
 - 失敗（オフライン・レート制限・未リリース）はログに残すだけで通知しない。起動が遅くなったり
   エラーが出たりしない。
-- 新版があるときだけトーストを出し、クリックでリリースページを既定ブラウザで開く
+- 新版があるときだけトーストを出し、クリックでリリースページを既定ブラウザーで開く
   （[ToastNotification 仕様](../ui/toast_notification.md)）。
 - バージョン比較は `major.minor.patch` の 3 要素がそろったタグだけを対象にする。短縮タグ
   （`v1` / `v1.2`）・プレリリースタグ（`-` を含む）・解釈できないタグは、いずれも「新版なし」
@@ -304,14 +304,14 @@ recent_enabled = false
 `src/infrastructure/jump_list.rs`（`ICustomDestinationList` での登録）・
 `src/presentation/windows/window_state/jump_list_controller.rs`（更新の起点）。
 
-### 1.6 ビューア（viewer）
+### 1.6 ビューアー（viewer）
 
 `V` キーで、フォーカス中のファイルを「閲覧専用アプリ」で開く（#855）。Windows の関連付けに従う
 `X`（実行）や edit 動詞の `E`（編集）とは独立した枠で、拡張子に関わらず常に同じアプリへ渡す。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
-| `command` | `Option<String>` | ビューアを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」 |
+| `command` | `Option<String>` | ビューアーを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」 |
 
 ```toml
 [viewer]
@@ -321,7 +321,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 - 値は実行ファイルのパス**だけ**ではなく、コマンドラインの前置き。起動時にこの文字列をそのまま
   先頭へ置き、末尾へ**引用符で囲んだ対象ファイルのパス**を足す。したがって引数付きの登録が
   そのまま通る一方、前置き側の引用は利用者の責任になる（パスに空白を含む実行ファイルは自分で
-  `"` で囲む）。設定ダイアログの「一般 > ビューア」の「参照…」で選んだ場合は、必要なら
+  `"` で囲む）。設定ダイアログの「一般 > ビューアー」の「参照…」で選んだ場合は、必要なら
   自動で囲まれる。
 - 設定ダイアログで入力欄を空にすると `command = ""` として保存される（キーごと消すと旧値が
   残ってしまうため）。空文字列・空白のみは `AppConfig::viewer_command()` が未登録へ畳む。
@@ -362,7 +362,7 @@ args = "$MF"
 
 - **引用はすべて NextFiler が行う**。実行ファイルもマクロで差し込むパスも 1 引数として囲まれる
   ので、`args = '"$F"'` のように自分で囲む必要はない（囲むと二重引用になる）。テンプレートの
-  リテラル部分は囲まないため、`--input=$F` のような綴りも壊れない。ビューア（[1.6](#16-ビューアviewer)）が
+  リテラル部分は囲まないため、`--input=$F` のような綴りも壊れない。ビューアー（[1.6](#16-ビューアーviewer)）が
   「前置き 1 本・引用は利用者の責任」なのとは規約が違う。
 - 使えるマクロは [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)を参照。
   `$$` は `$` そのもの、未知の綴り（`$JAVA_HOME` など）はリテラルとして通る。
@@ -884,7 +884,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 一般 (idx=0)
   ├── 言語 (idx=1)
   ├── 表示 (idx=2)
-  ├── ビューア (idx=3)
+  ├── ビューアー (idx=3)
   ├── ユーザーコマンド (idx=4)
   ├── 自動更新 (idx=5)
   └── migemo (idx=6)
@@ -950,7 +950,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 2 種（連番を数値として比較 / 即時フィルター中の「上へ」でまず解除） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` / `filter.clear_on_go_up` |
-| ビューア (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
+| ビューアー (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
 | migemo (6) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
@@ -975,7 +975,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 パネルは `RegisteredFolderManager` を介して追加・削除・並べ替えを行い、ダイアログ内で即座にリストへ
 反映する。
 
-> ボタンを持つパネル（登録フォルダー・ビューア・ユーザーコマンド・migemo・書き出しと読み込み）は、子ボタンの `WM_COMMAND` が
+> ボタンを持つパネル（登録フォルダー・ビューアー・ユーザーコマンド・migemo・書き出しと読み込み）は、子ボタンの `WM_COMMAND` が
 > コンテナ止まりでダイアログ本体へ届かないため、コンテナをサブクラス化して転送する。対象は
 > `settings_dialog.rs` 側の index リストではなく各パネルの `forwards_commands()` の申告で決まる
 > （`on_command` を実装するパネルは必ずこれも `true` にする）。

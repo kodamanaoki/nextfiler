@@ -256,8 +256,8 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 
 > **`accel_key` を持たせる場合は、既定束縛を動かすたびに表記も直してください（#1288）。**
 > `accel-*` は自動生成ではなく手書きで、コマンドバーのツールチップと「…」オーバーフロー
-> メニューに出ます。#855 で `V` を登録ビューアへ移した際に `accel-copy-path = V` が取り残され、
-> 「`V` を押すとビューアが起動するのに『フルパスのコピー (V)』と出る」状態が残りました。
+> メニューに出ます。#855 で `V` を登録ビューアーへ移した際に `accel-copy-path = V` が取り残され、
+> 「`V` を押すとビューアーが起動するのに『フルパスのコピー (V)』と出る」状態が残りました。
 > `command_registry` の `accel_key_matches_the_binding_table` が ja / en 両カタログの実値と
 > `BINDINGS` を突き合わせて落とします。束縛テーブルを経由せずに効くキー（`IDM_NAV_UP` の
 > `Backspace`）だけは `ACCEL_WITHOUT_BINDING` へ理由付きで載せます。

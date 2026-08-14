@@ -1457,7 +1457,7 @@ fn browser_url_handles_root_level_file() {
     assert_eq!(url, "https://www.dropbox.com/home?preview=q4.xlsx");
 }
 
-/// Dropbox は Office 直リンクを持たないため、実行は必ずブラウザ経路へ落ちる（#858）。
+/// Dropbox は Office 直リンクを持たないため、実行は必ずブラウザー経路へ落ちる（#858）。
 #[test]
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");

@@ -313,7 +313,7 @@ impl OAuthTokenProvider {
         Ok((display_name, email, organization_name))
     }
 
-    /// ShellExecuteW でブラウザを開く
+    /// ShellExecuteW でブラウザーを開く
     fn open_browser(url: &str) -> Result<(), AppError> {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -335,7 +335,7 @@ impl OAuthTokenProvider {
 
         if result.0 as usize <= 32 {
             Err(AppError::AuthenticationError(
-                "ブラウザの起動に失敗しました".to_string(),
+                "ブラウザーの起動に失敗しました".to_string(),
             ))
         } else {
             Ok(())
@@ -487,7 +487,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
                 .port();
             let redirect_uri = format!("http://localhost:{}", port);
 
-            // 2. 認証URLを構築してブラウザを開く
+            // 2. 認証URLを構築してブラウザーを開く
             let extra_params = match config.service_type {
                 ServiceType::GoogleDrive => "&access_type=offline&prompt=consent",
                 ServiceType::Dropbox => "&token_access_type=offline",

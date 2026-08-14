@@ -331,7 +331,7 @@ pub struct AppConfig {
     /// （「最近」を載せる）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_list: Option<JumpListConfig>,
-    /// 閲覧専用アプリ（ビューア）の登録（#855）。セクションごと無い旧 config は「未登録」
+    /// 閲覧専用アプリ（ビューアー）の登録（#855）。セクションごと無い旧 config は「未登録」
     /// として扱う（`V` はトーストで知らせて何もしない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer: Option<ViewerConfig>,
@@ -551,7 +551,7 @@ impl AppConfig {
             .unwrap_or(&EMPTY)
     }
 
-    /// 登録済みビューアのコマンドライン前置き（#855）。未登録なら `None`。
+    /// 登録済みビューアーのコマンドライン前置き（#855）。未登録なら `None`。
     ///
     /// **空白のみの値は未登録として扱う**。設定ダイアログの入力欄を空にした結果は
     /// `Some("")` として保存されるため（書き出し側で `None` へ畳むと「消したのに残る」に
@@ -1009,10 +1009,10 @@ pub struct PaneConfig {
     pub inactive_opacity: Option<i64>,
 }
 
-/// 閲覧専用アプリ（ビューア）の登録（#855）。`[viewer]` セクション。
+/// 閲覧専用アプリ（ビューアー）の登録（#855）。`[viewer]` セクション。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ViewerConfig {
-    /// ビューアを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「未登録」で、
+    /// ビューアーを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「未登録」で、
     /// `V` を押しても起動せずトーストで知らせる。
     ///
     /// 実行ファイルのパスだけでなく引数も書ける（例:
@@ -1027,7 +1027,7 @@ pub struct ViewerConfig {
 
 /// ユーザー定義外部コマンド 1 件の登録（#867）。`[[user_commands]]` の 1 要素。
 ///
-/// ビューア（[`ViewerConfig`]）が「前置きの文字列 1 本」なのに対し、こちらは実行ファイルと
+/// ビューアー（[`ViewerConfig`]）が「前置きの文字列 1 本」なのに対し、こちらは実行ファイルと
 /// 引数を分けて持つ。引数はマクロ（`$F` / `$MF` …）で対象ファイルを差し込むテンプレートで、
 /// **どこに差し込むか**を利用者が決められる必要があるため（`-diff $F $O` のように末尾とは
 /// 限らない）。引用は組み立て側（[`user_command_launch`]）が行うので、テンプレートに

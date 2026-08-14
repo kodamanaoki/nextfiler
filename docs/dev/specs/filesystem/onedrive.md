@@ -134,7 +134,7 @@ SharePoint (`VirtualPath::SharePoint`) との違い: SharePoint はパーセン�
 | ホスト形式 | url_prefix | item_path |
 | --- | --- | --- |
 | `onedrive.live.com` （通常） | `https://onedrive.live.com` | `Documents/folder` |
-| `onedrive.live.com/personal/{user_id}/...` （ブラウザの ?id= 展開後） | `https://onedrive.live.com` | ユーザーID以降のパス |
+| `onedrive.live.com/personal/{user_id}/...` （ブラウザーの ?id= 展開後） | `https://onedrive.live.com` | ユーザーID以降のパス |
 | `{tenant}-my.sharepoint.com/personal/{user}/Documents/...` | `https://{host}/personal/{user}/Documents` | ライブラリ名以降のパス |
 | `{tenant}-my.sharepoint.com/my` （ポータル URL） | `https://{host}` | `""` （ルート扱い） |
 
@@ -253,7 +253,7 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 
 ### 4.3 アイテム ID からの正規パス解決
 
-`items/{id}` 形式の URL（ブラウザの `?id=` クエリから展開された場合など）が `item_path` として渡された場合:
+`items/{id}` 形式の URL（ブラウザーの `?id=` クエリから展開された場合など）が `item_path` として渡された場合:
 
 ```text
 1. /me/drive/items/{id} で parentReference.path を取得
@@ -287,7 +287,7 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /me/drive/root:/{path}:/children` |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /me/drive/root:/{path}:/content` |
 | Office 直リンク取得 | `document_url` | ✅ 実装済 | Business は項目パスそのもの（API 呼び出しなし）／Personal は `d.docs.live.net`（下記） |
-| ブラウザ URL 取得 | `browser_url` | ✅ 実装済 | Business は項目パスそのもの（API 呼び出しなし）／Personal は `GET /me/drive/root:/{path}?select=id,webUrl` |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | Business は項目パスそのもの（API 呼び出しなし）／Personal は `GET /me/drive/root:/{path}?select=id,webUrl` |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 
@@ -296,7 +296,7 @@ Graph API の `@odata.nextLink` による追加ページ取得に対応してい
 OneDrive 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
 `WebOpenableFileSystem` を提供する。Office ファイルは Office URI スキーム
 （`ms-excel:ofe|u|{直リンク}` 等）でデスクトップ Office を直接開き、それ以外は
-ブラウザ URL を既定ハンドラーへ渡す。経路は SharePoint と共通で、詳細は
+ブラウザー URL を既定ハンドラーへ渡す。経路は SharePoint と共通で、詳細は
 [sharepoint.md](sharepoint.md) の 5.1.1 を参照（Graph 双子共通の `GraphFileSystem` 実装）。
 
 **種別による差**: Business は項目パスがそのまま両用途に使えるのに対し、Personal は
@@ -321,7 +321,7 @@ CID の解決は `GET /me/drive` の 1 往復で、`id` を第一候補、同じ
 （アイテム ID 由来だと `155619F8C0A76AC3!123` のように大文字＋サフィックスが付く）、
 ログイン中は不変なので `OneDriveProvider` にキャッシュして 2 回目以降の往復を省く。
 
-ブラウザ用にこの直リンクは使えない（`d.docs.live.net` はブラウザで開くと認証を求められる）
+ブラウザー用にこの直リンクは使えない（`d.docs.live.net` はブラウザーで開くと認証を求められる）
 ため、`browser_url` は Graph の `webUrl` を別途取得する。
 
 ### 5.2 ファイルのダウンロード（`open_read`）

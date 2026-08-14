@@ -1,4 +1,4 @@
-//! 「一般 > ビューア」パネル（#855）。`V` で開く閲覧専用アプリを登録する。
+//! 「一般 > ビューアー」パネル（#855）。`V` で開く閲覧専用アプリを登録する。
 //!
 //! 保持するのは実行ファイルのパスではなく**コマンドラインの前置き**。引数付きの登録
 //! （`"C:\…\notepad++.exe" -multiInst`）をそのまま通すためで、対象ファイルのパスは起動時に
@@ -41,13 +41,13 @@ const ALL_IDS: [i32; 4] = [
     ID_VIEWER_BTN_BROWSE,
 ];
 
-/// ビューアカテゴリのパネル。
+/// ビューアーカテゴリのパネル。
 pub struct ViewerPanel {
     container: HWND,
     command: HWND,
 }
 
-/// ビューアパネルのコントロールを生成する。
+/// ビューアーパネルのコントロールを生成する。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -174,7 +174,7 @@ fn quote_if_needed(path: &str) -> String {
     }
 }
 
-/// ビューアの実行ファイルを選ぶファイルオープンダイアログ。キャンセルは `None`。
+/// ビューアーの実行ファイルを選ぶファイルオープンダイアログ。キャンセルは `None`。
 fn browse_viewer_executable(parent: HWND) -> Option<String> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};

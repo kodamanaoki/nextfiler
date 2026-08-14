@@ -110,7 +110,7 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_display::create(hwnd, font, dpi, deps.config)
         }),
     },
-    // ビューア（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
+    // ビューアー（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
     CategorySpec {
         id: "viewer",
         i18n_key: "dialog-settings-category-viewer",

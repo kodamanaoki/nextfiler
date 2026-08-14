@@ -1261,7 +1261,7 @@ pub struct ShortcutResolveRequest {
     /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
     pub view_id: crate::application::roles_updater::ViewId,
     pub link_path: PathBuf,
-    /// 表示名。従来経路へフォールバックするとき Office URI / ブラウザ URL の振り分けに要る
+    /// 表示名。従来経路へフォールバックするとき Office URI / ブラウザー URL の振り分けに要る
     /// （パスが不透明 ID の FS では `link_path` から実名を復元できない）。
     pub link_name: String,
     /// 投入側が判定した種類。ここで拡張子を見直さないのは、パスが不透明 ID の FS
@@ -1284,7 +1284,7 @@ pub struct ShortcutResolveJob {
     pub resolver: Arc<dyn ShortcutResolver>,
     /// `.url` のリンク先の種別を確かめ、ファイルなら開く URI を引くためのクラウド FS 保管庫
     /// （#1055 / #1063）。全ペイン/タブと共有する `Arc`。未ログイン等でスロットが空なら
-    /// 確認できないので、候補はそのまま扱わず従来経路（ブラウザ）へ落とす。
+    /// 確認できないので、候補はそのまま扱わず従来経路（ブラウザー）へ落とす。
     pub cloud_fs: Arc<CloudFileSystems>,
     pub shortcut_notifier: Arc<dyn super::ShortcutResolvedNotifier>,
 }
@@ -1326,7 +1326,7 @@ impl ShortcutResolveJob {
     ///
     /// 確認できない場合（FS 未投入＝未ログイン／項目が無い／API エラー／URL を引けない）は
     /// [`ShortcutTarget::Unresolved`] へ落とし、呼び出し側が `.url` 自体をシェルへ委譲する
-    /// （＝ブラウザで開く）。無反応にはしない。
+    /// （＝ブラウザーで開く）。無反応にはしない。
     ///
     /// 共有リンクは `get_item()` で引けない（Graph の共有リンク API は別経路）ため確認を
     /// 飛ばす。共有リンクは URL の種別マーカー（`/:f:/`）で既に判別済み。

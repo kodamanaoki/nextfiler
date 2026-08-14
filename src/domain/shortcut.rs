@@ -42,11 +42,11 @@ pub enum ShortcutTarget {
     ///
     /// ローカル参照先（`Directory`）と分けるのは、遷移の可否が**設定と認証状態に依存する**ため。
     /// 対象サービスが無効／未ログインなら遷移できないので、呼び出し側がその判定を行ったうえで
-    /// 遷移かシェル委譲（＝ブラウザ）かを決める。
+    /// 遷移かシェル委譲（＝ブラウザー）かを決める。
     Location(crate::domain::virtual_path::VirtualPath),
     /// 参照先がクラウド上の**ファイル**で、外部で開くための URI が確定した。`.url` 由来（#1063）。
     ///
-    /// `uri` はデスクトップ Office の URI（`ms-excel:ofe|u|<url>` 等）かブラウザ URL の
+    /// `uri` はデスクトップ Office の URI（`ms-excel:ofe|u|<url>` 等）かブラウザー URL の
     /// どちらかで、**振り分けは解決側で済んでいる**。個人用 OneDrive の直リンク取得は API 往復を
     /// 伴い UI スレッドで呼べないため、URI の組み立てまで背景ジョブで行う
     /// （[`web_open_uri`](crate::application::web_open::web_open_uri) が唯一の判断箇所）。
@@ -58,10 +58,10 @@ pub enum ShortcutTarget {
         location: crate::domain::virtual_path::VirtualPath,
         uri: String,
     },
-    /// 参照先が一般 Web URL で、そのままブラウザへ渡す。リモート FS 上の `.url` 由来（#1062）。
+    /// 参照先が一般 Web URL で、そのままブラウザーへ渡す。リモート FS 上の `.url` 由来（#1062）。
     ///
     /// ローカルの `.url` がこれを持たないのは、[`Unresolved`](Self::Unresolved) から `.url` 自体を
-    /// シェルへ渡せば埋め込み URL がブラウザで開くため。リモートでは `.url` 自体をシェルへ
+    /// シェルへ渡せば埋め込み URL がブラウザーで開くため。リモートでは `.url` 自体をシェルへ
     /// 渡せず、従来経路が開くのは**リンクファイルその物**（クラウドならその `browser_url()`、
     /// アーカイブなら「開く先が無い」）になってしまうので、解析した URL をここまで運ぶ。
     WebUrl(String),
@@ -140,7 +140,7 @@ pub trait ShortcutResolver: Send + Sync {
     ///
     /// 実装は `fs.open_read()` で実体を読み、一時ファイルへ書き出してから
     /// [`resolve`](Self::resolve) と同じ解釈にかける。読めない・大きすぎる場合は
-    /// [`ShortcutTarget::Unresolved`] を返し、呼び出し側が従来経路（クラウドならブラウザ）へ
+    /// [`ShortcutTarget::Unresolved`] を返し、呼び出し側が従来経路（クラウドならブラウザー）へ
     /// フォールバックできるようにする。無反応にはしない。
     ///
     /// `kind` は投入側（`FileExecuteController`）が判定した種類をそのまま受け取る。ここで

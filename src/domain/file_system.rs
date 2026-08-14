@@ -464,7 +464,7 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
-    /// 外部アプリ／ブラウザで開くための Web URL を提供できる FS を返す（#857 / #858）。既定 `None`
+    /// 外部アプリ／ブラウザーで開くための Web URL を提供できる FS を返す（#857 / #858）。既定 `None`
     /// （＝ローカル実体を持たず Web URL も持たない FS）。OS シェルで直接実行できない
     /// クラウド FS が `Some` を返し、実行経路は `as_shell_actionable()` が `None` のときの
     /// フォールバックとしてここを使う。
@@ -601,25 +601,25 @@ pub trait ShellActionFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 }
 
-/// ファイルを外部アプリ／ブラウザで開くための Web URL を提供する能力（#857 / #858）。
+/// ファイルを外部アプリ／ブラウザーで開くための Web URL を提供する能力（#857 / #858）。
 ///
 /// OS シェルで直接実行できない FS（クラウド）が実装する。実行（Enter / ダブルクリック）は
 /// まず [`ShellActionFileSystem`] を試し、無ければこの能力へフォールバックする。
 ///
 /// **URL は用途ごとに 2 本に分かれる**（#858）。同じ項目でもデスクトップ Office に渡すべき
-/// URL とブラウザに渡すべき URL が別物になるサービスがあるため:
+/// URL とブラウザーに渡すべき URL が別物になるサービスがあるため:
 ///
 /// - 個人用 OneDrive: Office 用は WebDAV エンドポイント `https://d.docs.live.net/{CID}/{path}`
-///   （ブラウザで開くと認証を求められるかダウンロードになる）、ブラウザ用は Graph の `webUrl`
-/// - Google Drive / Dropbox / Box: ブラウザ用しか存在しない（`document_url` は既定の `Err`）
+///   （ブラウザーで開くと認証を求められるかダウンロードになる）、ブラウザー用は Graph の `webUrl`
+/// - Google Drive / Dropbox / Box: ブラウザー用しか存在しない（`document_url` は既定の `Err`）
 /// - SharePoint / OneDrive for Business: 項目パス自体が両方を兼ねる
 ///
 /// どちらも「取得に API 呼び出しを要する FS がある」ため失敗しうる同期メソッドとする。
 /// URL を持たない項目は `Err` を返す（`Ok("")` は返さない）。
 pub trait WebOpenableFileSystem: Send + Sync {
-    /// `path`（FS 境界のパス）を **既定ブラウザで表示する**ための `https://` URL を返す。
+    /// `path`（FS 境界のパス）を **既定ブラウザーで表示する**ための `https://` URL を返す。
     ///
-    /// この能力を公開する FS は必ず実装する（ブラウザ表示は最後のフォールバック先であり、
+    /// この能力を公開する FS は必ず実装する（ブラウザー表示は最後のフォールバック先であり、
     /// これが無いと実行が無反応になるため）。
     fn browser_url(&self, path: &Path) -> Result<String, AppError>;
 
@@ -627,7 +627,7 @@ pub trait WebOpenableFileSystem: Send + Sync {
     ///
     /// [`crate::domain::office_uri::office_open_uri`] が `ms-excel:ofe|u|<url>` 等に包む前提の
     /// URL で、ドキュメント実体を指していなければならない（Web ビューアー URL は不可）。
-    /// 直リンクを持たないサービスは既定のまま（`Err`）にしておけば、実行はブラウザ経路へ
+    /// 直リンクを持たないサービスは既定のまま（`Err`）にしておけば、実行はブラウザー経路へ
     /// フォールバックする。
     fn document_url(&self, _path: &Path) -> Result<String, AppError> {
         Err(AppError::ExternalOpenUnavailable)

@@ -273,7 +273,7 @@ parentReference の組み立てだけを差し込む。
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/root:/{parentPath}:/children`（ライブラリルート直下は `POST /drives/{id}/root/children`） |
 | ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
 | Office 直リンク取得 | `document_url` | ✅ 実装済 | （API 呼び出しなし。項目パスがそのまま直リンク） |
-| ブラウザ URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスをそのまま使う） |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスをそのまま使う） |
 | タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
 | 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 
@@ -290,7 +290,7 @@ SharePoint では**どちらも項目パスそのもの**を返す（Graph API �
   `ShellExecuteW` で起動する。デスクトップ Office が直接開き、認証・保存同期は Office 側が
   担う（NextFiler のトークンは渡さない）。拡張子→スキームの対応表は `domain/office_uri.rs`。
 - それ以外（Office 対象外の拡張子 `.pdf` 等、または直リンクでない URL）
-  → `browser_url()` を既定ハンドラー（ブラウザ）へ渡す。
+  → `browser_url()` を既定ハンドラー（ブラウザー）へ渡す。
 
 この分岐は `.url`（インターネットショートカット）のリンク先が SharePoint 上のファイルだった
 場合（#1063）も同じ関数を通る。ペイン内で開いたときと `.url` 経由とで開き方が食い違わない
@@ -299,7 +299,7 @@ SharePoint では**どちらも項目パスそのもの**を返す（Graph API �
 直リンク判定は「クエリ／フラグメントを除いた URL の末尾が項目の拡張子で終わること」
 （`office_uri::office_open_uri`）。共有リンク経由の一覧（`list_sharing_url`）では項目パスが
 Graph の `webUrl` 由来のため下記 `Doc.aspx` 形式になりうるが、拡張子だけで Office URI に
-包むと失敗するため、この判定で弾いてブラウザ経路へ流す。
+包むと失敗するため、この判定で弾いてブラウザー経路へ流す。
 
 URL には **`build_sharepoint_url` が組み立てた項目パスそのもの**（`https://{site}/{library}/{item_path}`）
 を使い、Graph API は呼ばない。

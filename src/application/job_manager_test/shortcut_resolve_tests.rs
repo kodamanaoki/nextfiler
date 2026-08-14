@@ -4,7 +4,7 @@
 //! `cloud_location_for_url()` は URL の構文しか見ていないので、正規 URL がフォルダーか
 //! ファイルかを決められない。ジョブがリンク先の FS へ `get_item()` を投げ、ディレクトリなら
 //! 遷移対象（`Location`）、ファイルなら外部で開く URI つき（`CloudFile`）へ確定させる。
-//! どちらも確定できなければ `Unresolved`（＝`.url` 自体をシェルへ委譲＝ブラウザ）へ落とす。
+//! どちらも確定できなければ `Unresolved`（＝`.url` 自体をシェルへ委譲＝ブラウザー）へ落とす。
 
 use crate::application::job_manager::{
     JobManager, NoopShortcutResolvedNotifier, ShortcutResolveJob, ShortcutResolveRequest,
@@ -138,7 +138,7 @@ fn confirms_directory_target_against_link_filesystem() {
 
 /// リンク先がファイルなら、**外部で開く URI まで確定させて**返す（#1063）。
 ///
-/// Office 対象拡張子で直リンクが取れるので、ブラウザのダウンロードではなくデスクトップ
+/// Office 対象拡張子で直リンクが取れるので、ブラウザーのダウンロードではなくデスクトップ
 /// Office の URI になる（ペイン内で同じファイルを Enter したときと同じ結果）。
 #[test]
 fn resolves_office_file_target_to_desktop_office_uri() {
@@ -160,7 +160,7 @@ fn resolves_office_file_target_to_desktop_office_uri() {
     );
 }
 
-/// Office 対象外の拡張子はブラウザ URL で開く（#1063）。
+/// Office 対象外の拡張子はブラウザー URL で開く（#1063）。
 #[test]
 fn resolves_non_office_file_target_to_browser_url() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/spec.pdf";
@@ -250,7 +250,7 @@ fn falls_back_when_service_filesystem_is_absent() {
     assert_eq!(
         run_job(ShortcutTarget::Location(sharepoint(url)), None),
         ShortcutTarget::Unresolved,
-        "未ログインでは確認できないのでブラウザへ落とすべき"
+        "未ログインでは確認できないのでブラウザーへ落とすべき"
     );
 }
 
