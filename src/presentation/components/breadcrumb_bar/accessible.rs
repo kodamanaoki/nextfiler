@@ -60,7 +60,7 @@ fn item_kind_of(index: usize) -> ItemKind {
     }
 }
 
-/// このバーの実装を共通プロバイダへ渡す口。
+/// このバーの実装を共通プロバイダーへ渡す口。
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,

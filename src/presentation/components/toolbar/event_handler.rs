@@ -37,7 +37,7 @@ fn invalidate(window: HWND) {
     }
 }
 
-/// WM_MOUSEMOVE ハンドラ。hover を更新し、変化したときだけ再描画する。
+/// WM_MOUSEMOVE ハンドラー。hover を更新し、変化したときだけ再描画する。
 pub(crate) unsafe fn handle_mouse_move(
     state: &mut CommandBarState,
     window: HWND,
@@ -67,7 +67,7 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
-/// WM_MOUSELEAVE ハンドラ。hover を消す。
+/// WM_MOUSELEAVE ハンドラー。hover を消す。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut CommandBarState, window: HWND) -> LRESULT {
     state
         .hover
@@ -82,7 +82,7 @@ pub(crate) fn handle_hover_fade_tick(state: &mut CommandBarState, window: HWND) 
     LRESULT(0)
 }
 
-/// WM_LBUTTONDOWN ハンドラ。押下ボタンを記録し、キャプチャを取る。
+/// WM_LBUTTONDOWN ハンドラー。押下ボタンを記録し、キャプチャを取る。
 pub(crate) unsafe fn handle_lbutton_down(
     state: &mut CommandBarState,
     window: HWND,
@@ -104,7 +104,7 @@ pub(crate) unsafe fn handle_lbutton_down(
     }
 }
 
-/// WM_LBUTTONUP ハンドラ。押下したボタンの上で離されたときだけコマンドを実行する。
+/// WM_LBUTTONUP ハンドラー。押下したボタンの上で離されたときだけコマンドを実行する。
 pub(crate) unsafe fn handle_lbutton_up(
     state: &mut CommandBarState,
     window: HWND,
@@ -198,12 +198,12 @@ pub(crate) unsafe fn activate(state: &CommandBarState, window: HWND, index: usiz
     }
 }
 
-/// WM_GETDLGCODE ハンドラ。←→ と Space/Enter を自前で処理すると宣言する。
+/// WM_GETDLGCODE ハンドラー。←→ と Space/Enter を自前で処理すると宣言する。
 pub(crate) fn handle_getdlgcode() -> LRESULT {
     LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize)
 }
 
-/// WM_KEYDOWN ハンドラ。←→ でフォーカスを動かし、Space / Enter で実行する。
+/// WM_KEYDOWN ハンドラー。←→ でフォーカスを動かし、Space / Enter で実行する。
 ///
 /// 移動先は**有効なボタンだけ**を辿る（無効ボタンにフォーカスが止まると、押しても何も
 /// 起きないまま行き止まりになる）。
@@ -294,7 +294,7 @@ fn next_focus(state: &CommandBarState, step: i32) -> Option<usize> {
     None
 }
 
-/// WM_SETFOCUS ハンドラ。フォーカスが無いときは先頭の有効ボタンから始める。
+/// WM_SETFOCUS ハンドラー。フォーカスが無いときは先頭の有効ボタンから始める。
 pub(crate) unsafe fn handle_set_focus(state: &mut CommandBarState, window: HWND) -> LRESULT {
     if state.focused.is_none() {
         move_focus(state, window, 1);
@@ -303,7 +303,7 @@ pub(crate) unsafe fn handle_set_focus(state: &mut CommandBarState, window: HWND)
     LRESULT(0)
 }
 
-/// WM_KILLFOCUS ハンドラ。フォーカス枠を消す。
+/// WM_KILLFOCUS ハンドラー。フォーカス枠を消す。
 pub(crate) unsafe fn handle_kill_focus(state: &mut CommandBarState, window: HWND) -> LRESULT {
     state.focused = None;
     invalidate(window);

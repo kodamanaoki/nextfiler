@@ -210,8 +210,8 @@ pub trait ListViewOperation {
     /// を呼び、現れた行のアイコン／サムネイル解決を投入すること。呼ばないと、ユーザーが手で
     /// スクロールするまで仮アイコンのまま残る。
     ///
-    /// 通知を view 側から出せないのは、コントローラが `&mut WindowState` を保持したまま呼ぶ
-    /// 経路があるため（`SendMessage` で親ハンドラへ入ると `WindowState` の再借用になる）。
+    /// 通知を view 側から出せないのは、コントローラーが `&mut WindowState` を保持したまま呼ぶ
+    /// 経路があるため（`SendMessage` で親ハンドラーへ入ると `WindowState` の再借用になる）。
     fn ensure_visible(&self, index: i32);
     fn set_selected_item(&self, index: i32);
     fn get_item_count(&self) -> i32;

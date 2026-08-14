@@ -1,4 +1,4 @@
-//! 検索（`search://`）バックエンドのプロバイダレジストリ（#886）。
+//! 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）。
 //!
 //! `search://{base}?q=...` の検索実行を、単一のローカル再帰走査実装
 //! （[`SearchFileSystem`](crate::infrastructure::search_filesystem::SearchFileSystem)）へ

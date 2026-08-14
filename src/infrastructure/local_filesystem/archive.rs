@@ -625,7 +625,7 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
 /// アーカイブを展開する（#1275）。
 ///
 /// 対象は**作成できる 7 形式**（[`ArchiveFormat`]）。形式は書庫のファイル名から決める
-/// （作成側は UI で選ばれた形式を明示パラメータで運ぶが、展開側には「この書庫は何か」を
+/// （作成側は UI で選ばれた形式を明示パラメーターで運ぶが、展開側には「この書庫は何か」を
 /// 名前以外に伝えるものが無い）。閲覧だけできる `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮は
 /// [`AppError::UnsupportedArchiveFormat`] になり、従来どおり `archive://` として開いて
 /// 中身をコピーする経路で扱う。

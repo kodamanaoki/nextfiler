@@ -28,7 +28,7 @@ src/presentation/keyboard/
     ├── address_bar.rs
     ├── filter_input.rs    # Omnibar の Filter / Search / Mark モード
     ├── command_input.rs   # Omnibar の Command モード
-    └── test_support.rs    # #[cfg(test)]。記録用プロバイダと Outcome (#895)
+    └── test_support.rs    # #[cfg(test)]。記録用プロバイダーと Outcome (#895)
 ```
 
 （モジュール定義は `module.rs` + `module/` 規約どおり `keyboard.rs` / `binding.rs` / `handlers.rs`
@@ -66,7 +66,7 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       導出されない固定条件なので、既定キーを増減したら手で追随させる（#1526 で 4 を撤去）。
     │  ② フォーカス先（ActiveControl）を判定して 1 つの KeyHandler へ委譲
     │       ListView / TreeView / AddressBar / FilterInput / CommandInput
-    │       各ハンドラは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
+    │       各ハンドラーは「素通し / 転送 / 消費のみ」の 3 択に振り分ける。
     │       リスト・ツリーは is_(tree_)navigation_key を先に見て、intercept_exact_in_view
     │       （chord + scope の完全一致, #1575）が引ければ転送・引けなければ素通しする。
     │       残りを should_handle_in_list_view（束縛テーブル由来）で横取りする。
@@ -75,7 +75,7 @@ KeyEventFilter::process_keydown   (key_event_filter.rs)  ← 横取り段
     │       intercept_ctrl_in_view（Ctrl 押下時のみ, #1574）の 3 つを引く。
     │       テーブル外の併記は特殊段が実際に処理する '/' ':' 'S' Esc だけ
     │       （#1576 で Insert / F4 の「抑止のみ」併記を撤去）。
-    │  ※ WM_SYSKEYDOWN はどちらのハンドラへも渡さず、手前で打ち切る。フォーカス判定だけは
+    │  ※ WM_SYSKEYDOWN はどちらのハンドラーへも渡さず、手前で打ち切る。フォーカス判定だけは
     │     使い、リスト / ツリーにフォーカスがあるときだけ横取りして直接転送する
     │     （Omnibar のフィルター系モードでは Alt+↓/↑ の履歴ドロップダウンを抑止するのみ）。
     │     素通し集合のキー（矢印/PageUp/PageDown/F10）は Alt 押下の有無に依らず
@@ -125,7 +125,7 @@ dispatch()  特殊段 → 束縛テーブル の順
 | `Shift` 併用 | `binding::intercept_shift_in_view` | 同上（**`Shift` 押下時のみ**, #1494） |
 | `Ctrl` 併用 | `binding::intercept_ctrl_in_view` | 同上（**`Ctrl` 押下時のみ**） |
 | `Alt` 併用 | `binding::intercept_alt_in_view` | `KeyEventFilter`（`WM_SYSKEYDOWN` の `KF_ALTDOWN` 側） |
-| 素通し集合のキー（**修飾段に依らず**） | `binding::intercept_exact_in_view` | per-control ハンドラ（素通しの手前）と `KeyEventFilter`（`WM_SYSKEYDOWN` 全体） |
+| 素通し集合のキー（**修飾段に依らず**） | `binding::intercept_exact_in_view` | per-control ハンドラー（素通しの手前）と `KeyEventFilter`（`WM_SYSKEYDOWN` 全体） |
 
 レーンを分ける理由は、**修飾専用の割当が単独押下を奪わないようにする**ためです。`Ctrl` 束縛を
 修飾なしのレーンへ混ぜると、`Ctrl+PageUp`（タブ切替）の存在だけで単押しの `PageUp` が
@@ -376,7 +376,7 @@ id として束縛します。押下時の流れは次のとおりです。
   (B) `GlobalKeyHandler` がテーブルを経由せず固定コマンドを
   送る `Shift+Q`（クラウド管理、単独 `Q` は束縛可）、(C) OS がウィンドウ操作に
   使う `Alt+F4`・`Alt+Space`。`F11`（プレビュー）は #1531 で (B) から外れ、既定では未割当です。
-  単独の `PageUp`/`PageDown` はかつて「per-control ハンドラが素通しする」系統として予約して
+  単独の `PageUp`/`PageDown` はかつて「per-control ハンドラーが素通しする」系統として予約して
   いましたが、#1575 の完全一致レーンで割当可能になり、この系統ごと無くなりました。
 - **物理配列依存の刻印**: `:`(`VK_OEM_1`) / `^`(`VK_OEM_7`) / `\`(`VK_OEM_5`) は JIS 配列前提の
   刻印です。束縛テーブルが持つのは仮想キーコードで、UI/設定で刻印を提示する際は配列差に注意。

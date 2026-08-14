@@ -9,7 +9,7 @@
 //!
 //! ドラッグ進行フラグ・カーソルのプロセスグローバル（`DRAG_IN_PROGRESS` / `DRAG_CURSOR`）と、
 //! 外部 D&D 向けの入口（[`send_external_drag_over`](super::send_external_drag_over) 等）は親モジュール
-//! 側に残す。`wnd_proc` からは `pub(super)` の各ハンドラを呼ぶ。
+//! 側に残す。`wnd_proc` からは `pub(super)` の各ハンドラーを呼ぶ。
 
 use super::*;
 

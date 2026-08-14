@@ -24,7 +24,7 @@ fn invalidate(window: HWND) {
     }
 }
 
-/// WM_MOUSEMOVE ハンドラ。hover を立て、離脱通知を購読する。
+/// WM_MOUSEMOVE ハンドラー。hover を立て、離脱通知を購読する。
 pub(crate) unsafe fn handle_mouse_move(
     state: &DriveBarState,
     window: HWND,
@@ -52,7 +52,7 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
-/// WM_MOUSELEAVE ハンドラ。hover を消す。
+/// WM_MOUSELEAVE ハンドラー。hover を消す。
 pub(crate) unsafe fn handle_mouse_leave(state: &DriveBarState, window: HWND) -> LRESULT {
     state.set_hover(window, false);
     state.tracking_mouse.set(false);
@@ -65,7 +65,7 @@ pub(crate) fn on_hover_fade_tick(state: &DriveBarState, window: HWND) -> LRESULT
     LRESULT(0)
 }
 
-/// WM_LBUTTONDOWN ハンドラ。フォーカスを取り、ドロップダウンを開く。
+/// WM_LBUTTONDOWN ハンドラー。フォーカスを取り、ドロップダウンを開く。
 pub(crate) unsafe fn handle_lbutton_down(state: &DriveBarState, window: HWND) -> LRESULT {
     unsafe {
         let _ = SetFocus(Some(window));
@@ -74,12 +74,12 @@ pub(crate) unsafe fn handle_lbutton_down(state: &DriveBarState, window: HWND) ->
     }
 }
 
-/// WM_GETDLGCODE ハンドラ。矢印・Space/Enter を自前処理すると宣言する。
+/// WM_GETDLGCODE ハンドラー。矢印・Space/Enter を自前処理すると宣言する。
 pub(crate) fn handle_getdlgcode() -> LRESULT {
     LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize)
 }
 
-/// WM_KEYDOWN ハンドラ。下矢印 / F4 / Space / Enter でドロップダウンを開く。
+/// WM_KEYDOWN ハンドラー。下矢印 / F4 / Space / Enter でドロップダウンを開く。
 pub(crate) unsafe fn handle_key_down(
     state: &DriveBarState,
     window: HWND,
@@ -96,14 +96,14 @@ pub(crate) unsafe fn handle_key_down(
     }
 }
 
-/// WM_SETFOCUS ハンドラ。フォーカス枠を出す。
+/// WM_SETFOCUS ハンドラー。フォーカス枠を出す。
 pub(crate) unsafe fn handle_set_focus(state: &DriveBarState, window: HWND) -> LRESULT {
     state.focused.set(true);
     invalidate(window);
     LRESULT(0)
 }
 
-/// WM_KILLFOCUS ハンドラ。フォーカス枠を消す。
+/// WM_KILLFOCUS ハンドラー。フォーカス枠を消す。
 pub(crate) unsafe fn handle_kill_focus(state: &DriveBarState, window: HWND) -> LRESULT {
     state.focused.set(false);
     invalidate(window);

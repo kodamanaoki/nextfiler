@@ -155,7 +155,7 @@ dispatch_commands! {
 
     menu::IDM_VIEW_PREVIEW => {
         // プレビューペインの表示をトグルする（#795）。ホスト生成・レイアウト・初回生成投入は
-        // コントローラに集約する。
+        // コントローラーに集約する。
         crate::presentation::windows::window_state::PreviewController::toggle(state, window);
     }
 
@@ -224,7 +224,7 @@ dispatch_commands! {
 
     menu::IDM_NAV_UP => {
         // 親フォルダーへ移動。かつては KeyEvent{VK_BACK} を合成してキーボードの
-        // handle_navigation へ戻していたが、コントローラを直接呼ぶ（合成撤廃・#878）。
+        // handle_navigation へ戻していたが、コントローラーを直接呼ぶ（合成撤廃・#878）。
         let active_idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_go_up(state, window, active_idx);
     }

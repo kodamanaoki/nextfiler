@@ -43,7 +43,7 @@ fn service_refresh_timer_id(service: ServiceType) -> usize {
 /// サービス種別に対応するバックグラウンドトークン更新タイマーを起動する（#779）。
 ///
 /// タイマー ID は [`service_refresh_timer_id`]、間隔は `TOKEN_REFRESH_INTERVAL` から導出し、
-/// 起動ログも含めてここへ集約する。各ログイン成功ハンドラの重複した `SetTimer` 呼び出しを畳む。
+/// 起動ログも含めてここへ集約する。各ログイン成功ハンドラーの重複した `SetTimer` 呼び出しを畳む。
 ///
 /// # Safety
 /// Win32 `SetTimer` を呼ぶため unsafe。
@@ -621,9 +621,9 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     }
 
-    /// ログイン成功の共通ディスパッチ: サービス種別ごとの成功ハンドラへ振り分ける。
+    /// ログイン成功の共通ディスパッチ: サービス種別ごとの成功ハンドラーへ振り分ける。
     /// SharePoint / OneDrive Personal は OneDrive Business 同時有効化やサイト登録など固有処理が
-    /// あるため専用ハンドラ、GD / Dropbox / Box はサービス非依存の `on_simple_cloud_login` へ集約する（#779）。
+    /// あるため専用ハンドラー、GD / Dropbox / Box はサービス非依存の `on_simple_cloud_login` へ集約する（#779）。
     /// OneDrive for Business は SharePoint ログインに内包されるため、単独の LoginSuccess は届かない。
     fn on_login_success(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
         match service {

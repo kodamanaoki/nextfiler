@@ -1,8 +1,8 @@
-//! キーボードハンドラ群（#895）のテスト共有ヘルパ。
+//! キーボードハンドラー群（#895）のテスト共有ヘルパ。
 //!
 //! 各 [`KeyHandler`](super::KeyHandler) 実装は「キー 1 打を消費したか（戻り値 `bool`）」と
 //! 「メインウィンドウへ何を送ったか（[`KeyboardStateProvider::send_message`]）」の 2 つで
-//! 観測できる。ここには全ハンドラのテストで共通に要る記録型プロバイダと `MSG` 組み立てを置き、
+//! 観測できる。ここには全ハンドラーのテストで共通に要る記録型プロバイダーと `MSG` 組み立てを置き、
 //! 個々のファイルは自分の関心軸（どの chord がどう振り分けられるか）の表だけを持つ。
 //!
 //! [`key_event_filter`](crate::presentation::key_event_filter) のテストも同じモックを使う
@@ -25,7 +25,7 @@ pub(crate) fn test_hwnd(id: usize) -> HWND {
 }
 
 /// `WM_KEYDOWN` の `MSG` を組み立てる。`wParam` に仮想キーコードを載せる
-/// （ハンドラは転送時に引数の `vkey` ではなく `message.wParam` を読む）。
+/// （ハンドラーは転送時に引数の `vkey` ではなく `message.wParam` を読む）。
 pub(crate) fn key_msg(hwnd: HWND, vkey: u16) -> MSG {
     MSG {
         hwnd,
@@ -37,7 +37,7 @@ pub(crate) fn key_msg(hwnd: HWND, vkey: u16) -> MSG {
     }
 }
 
-/// ハンドラがメインウィンドウへ送ったメッセージ 1 件（デコード済み）。
+/// ハンドラーがメインウィンドウへ送ったメッセージ 1 件（デコード済み）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sent {
     /// [`send_key_event_via`](crate::presentation::windows::main_window::app_message::send_key_event_via)
@@ -52,7 +52,7 @@ pub(crate) enum Sent {
 /// 記録されたままの生メッセージ。`WM_APP_DISPATCH` の `LPARAM` は
 /// `Box::into_raw(Box<AppMessage>)` の生ポインタなので、回収は [`Inner::drain`] に一本化する。
 ///
-/// 宛先 `HWND` は保持しない。各ハンドラは構築時に受け取った `main_hwnd` へしか送らないため、
+/// 宛先 `HWND` は保持しない。各ハンドラーは構築時に受け取った `main_hwnd` へしか送らないため、
 /// 記録しても検証力が増えない。
 struct RawMessage {
     msg: u32,
@@ -226,7 +226,7 @@ impl KeyboardStateProvider for RecordingProvider {
     }
 }
 
-/// キー 1 打をハンドラへ通した結果。全ハンドラ共通の判定軸。
+/// キー 1 打をハンドラーへ通した結果。全ハンドラー共通の判定軸。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// 消費せず、コントロールの既定処理へ素通しする（`handle` が `false`）。

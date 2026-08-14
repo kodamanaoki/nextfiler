@@ -283,7 +283,7 @@ https://contoso-my.sharepoint.com/personal/user/Documents/?id=%2Fpersonal%2Fuser
   → https://contoso-my.sharepoint.com/personal/user/Documents/folder
 ```
 
-`onedrive.live.com` の `?viewid=` パラメータは Graph API アイテム ID として扱い、  
+`onedrive.live.com` の `?viewid=` パラメーターは Graph API アイテム ID として扱い、  
 `https://onedrive.live.com/items/{viewid}` 形式に変換する。
 
 ### 共有リンク保護の理由

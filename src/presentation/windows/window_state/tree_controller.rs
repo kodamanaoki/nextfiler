@@ -655,7 +655,7 @@ impl TreeController {
     }
 
     /// `TreeExpansionJob` から届いた子要素リストをツリーに挿入する。
-    /// `AppMessage::TreeExpandComplete` ハンドラ（`ExpansionTarget::TreeNode` 宛）から呼ばれる。
+    /// `AppMessage::TreeExpandComplete` ハンドラー（`ExpansionTarget::TreeNode` 宛）から呼ばれる。
     ///
     /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
     /// 深い階層のノードまで展開・選択を完了させる。

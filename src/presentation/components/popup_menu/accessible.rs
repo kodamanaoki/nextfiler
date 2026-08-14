@@ -23,7 +23,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// このポップアップの実装を共通プロバイダへ渡す口。
+/// このポップアップの実装を共通プロバイダーへ渡す口。
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
@@ -91,7 +91,7 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
 
 /// 項目 1 つを支援技術向けの (状態ビット, 既定アクション) へ写す。
 ///
-/// **既定アクションは実行できる項目にだけ付ける。** 無効項目にも付けると、共通プロバイダの
+/// **既定アクションは実行できる項目にだけ付ける。** 無効項目にも付けると、共通プロバイダーの
 /// `accDoDefaultAction` が「アクションがある」と見て呼び、[`do_default_action`] が弾いて
 /// `E_FAIL` になる——「淡色（`UNAVAILABLE`）」「押せると公開する」「実際に押せる」の 3 つが
 /// 別々の判断をしている状態になる。ここが 3 つの唯一の分岐点で、

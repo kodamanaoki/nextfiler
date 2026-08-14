@@ -370,7 +370,7 @@ UI の扱いが異なるものは専用バリアントへ落とす（下表）�
 
 ベース URL: `https://www.googleapis.com/drive/v3`
 
-| 操作 | メソッド | エンドポイント | 主なパラメータ |
+| 操作 | メソッド | エンドポイント | 主なパラメーター |
 | --- | --- | --- | --- |
 | 一覧取得 | GET | `/files` | `q`, `fields`, `pageSize`, `pageToken`, `orderBy` |
 | メタデータ取得 | GET | `/files/{id}` | `fields` |

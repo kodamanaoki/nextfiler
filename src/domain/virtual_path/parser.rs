@@ -205,7 +205,7 @@ impl VirtualPath {
                     url: path_str.to_string(),
                 };
             }
-            // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
+            // ポータルURLの ?id= クエリパラメーターを正規のパスに変換する
             // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
             //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
             // まずパスセグメントを正規化（decode→encode の冪等変換）してからクエリを解決する

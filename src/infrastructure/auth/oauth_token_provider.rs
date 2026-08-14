@@ -27,7 +27,7 @@ impl OAuthTokenProvider {
     }
 
     fn extract_code_from_request(request: &str) -> Result<String, AppError> {
-        // GET /?code=AUTH_CODE&... の形式からcodeパラメータを抽出
+        // GET /?code=AUTH_CODE&... の形式からcodeパラメーターを抽出
         let first_line = request.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
         let url = url::Url::parse(&format!("http://localhost{}", path))
@@ -37,7 +37,7 @@ impl OAuthTokenProvider {
             .find(|(k, _)| k == "code")
             .map(|(_, v)| v.to_string())
             .ok_or_else(|| {
-                // error パラメータの確認
+                // error パラメーターの確認
                 let error = url
                     .query_pairs()
                     .find(|(k, _)| k == "error_description")
@@ -75,7 +75,7 @@ impl OAuthTokenProvider {
 
     /// 認可コードフローで PKCE（code_challenge / code_verifier）を使うか。
     ///
-    /// Box は PKCE 非対応（authorize に code_challenge パラメータが定義されておらず、
+    /// Box は PKCE 非対応（authorize に code_challenge パラメーターが定義されておらず、
     /// confidential client として client_secret で信頼を担保する）ため `false`。
     /// その他のサービスは PKCE を併用する。
     fn uses_pkce(config: &AuthConfig) -> bool {

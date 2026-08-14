@@ -57,7 +57,7 @@ impl FileOperationController {
     /// `undo_stack` へ昇格させる。
     ///
     /// 属性/タイムスタンプ一括変更（#939）も同じ Forward 経路で登録するため、`window_state`
-    /// 配下の他コントローラ（`FilePropertiesController`）からも呼べるよう可視性を広げている。
+    /// 配下の他コントローラー（`FilePropertiesController`）からも呼べるよう可視性を広げている。
     pub(in crate::presentation::windows::window_state) fn with_job_manager_recorded<F>(
         state: &mut WindowState,
         record: Option<OperationRecord>,
@@ -1398,7 +1398,7 @@ impl FileOperationController {
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         // pinned:// 一覧のローカルピンはローカル FS へ付け替える（#657）。クラウドピンは
-        // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラのポリシーに合わせる）。
+        // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラーのポリシーに合わせる）。
         // 可否カーソル（`drop_effect_at`）も同じ導出を使う（#1252）。
         let Some(src_fs) = (match &frozen {
             Some(f) => f.src_fs.clone(),
@@ -1426,7 +1426,7 @@ impl FileOperationController {
         // ルート（ドライブ／クラウドサービスのルート／セクション見出し）は copy/move の転送元に
         // できない（#1164）。**Link 分岐の後**に置くこと——`.lnk` はルートを指せる（`C:\` の
         // ショートカットは Explorer でも作れる）ので、手前で弾くと `drop_effect_at` が Link を
-        // 許可しているのに何も起きない。`handle_transfer_paths` と同じ門番だが、本ハンドラは
+        // 許可しているのに何も起きない。`handle_transfer_paths` と同じ門番だが、本ハンドラーは
         // Eligible 以外を黙殺する方針なのでダイアログは出さない（可否はカーソルが提示済み）。
         if frozen
             .as_ref()
@@ -2560,7 +2560,7 @@ impl FileOperationController {
         Self::submit_delete(state, paths, names, src_fs, window, false);
     }
 
-    /// `AppMessage::VirtualEntriesFailed`（仮想エントリの収集失敗, #1521）のハンドラ。
+    /// `AppMessage::VirtualEntriesFailed`（仮想エントリの収集失敗, #1521）のハンドラー。
     ///
     /// 収集は背景スレッドで走るので、ドラッグ開始／クリップボード投入の時点では成否が分からない。
     /// 失敗したことだけをここで伝える（ドロップ／貼り付けは相手側でも失敗する）。
@@ -2574,7 +2574,7 @@ impl FileOperationController {
         }
     }
 
-    /// `AppMessage::VirtualMoveDelete`（非同期転送完了からの元削除要求）のハンドラ。
+    /// `AppMessage::VirtualMoveDelete`（非同期転送完了からの元削除要求）のハンドラー。
     pub fn handle_virtual_move_delete(
         state: &mut WindowState,
         window: HWND,

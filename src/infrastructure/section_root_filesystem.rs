@@ -2,7 +2,7 @@
 //!
 //! 3 セクションは `FileSystem` 実装が完全同一で、差は「自ルートパス」「見出しの
 //! ローカライズ名」「自ルート直下の子項目を供給するロジック」の 3 点だけ。この 3 点を
-//! パラメータ化した単一実装へ統合する（#664）。子供給は各セクションの `build_*_children`
+//! パラメーター化した単一実装へ統合する（#664）。子供給は各セクションの `build_*_children`
 //! （`drives_root_filesystem` / `cloud_root_filesystem` / `pinned_root_filesystem`）を
 //! クロージャで注入する。ルート解決・ツリー展開との配線は
 //! [`section_spec`](crate::application::navigator) のレジストリが担う。

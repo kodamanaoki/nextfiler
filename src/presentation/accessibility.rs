@@ -42,7 +42,7 @@ pub fn set_accessible_name(hwnd: HWND, name: &str) {
 
 /// [`set_accessible_name`] で載せた名前を読み戻す。
 ///
-/// 自前のプロバイダ（MSAA / UIA）がコンテナ自身の名前を返すときに使う。名前の載せ方と読み方を
+/// 自前のプロバイダー（MSAA / UIA）がコンテナ自身の名前を返すときに使う。名前の載せ方と読み方を
 /// 同じ場所に置くことで、載せ方を変えたときに読む側が取り残されないようにする。
 /// [`annotate_accessible_name`] で付けた名前はウィンドウテキストではないので、こちらでは読めない。
 pub fn accessible_name(hwnd: HWND) -> String {

@@ -298,14 +298,14 @@ SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解�
 
 ### 4.6 ポータル URL のクエリ解決 — `resolve_onedrive_id_query()`
 
-OneDrive ポータルの `?id=` / `?viewid=` クエリパラメータを正規のパス形式 URL に変換する。
+OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正規のパス形式 URL に変換する。
 
 ```text
 入力: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
 出力: "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
 ```
 
-`onedrive.live.com` の `viewid` パラメータは Graph API アイテム ID のため、`https://onedrive.live.com/items/{viewid}` 形式に変換する。
+`onedrive.live.com` の `viewid` パラメーターは Graph API アイテム ID のため、`https://onedrive.live.com/items/{viewid}` 形式に変換する。
 
 ---
 

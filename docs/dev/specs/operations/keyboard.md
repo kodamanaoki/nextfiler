@@ -211,7 +211,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
   同じく横取りされる（いずれもアクティブペインが対象）。奪われるのはその 2 通りの組み合わせ
   そのものだけで、単押しの **← / →**（折りたたみ / 展開）も **Shift+← / Ctrl+Shift+←** も
   従来どおりツリーへ素通しする。
-- コマンドキーは `should_handle_in_list_view()` の判定でメインハンドラへ **転送** されるが、転送された
+- コマンドキーは `should_handle_in_list_view()` の判定でメインハンドラーへ **転送** されるが、転送された
   すべてのキーが動作するわけではない。転送先で束縛を引けたものだけが実行され、引けなかったものは
   そのまま消費されて何も起きない。内訳は次の 4 通り。
 
@@ -232,7 +232,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
   ツリーでもリストと同じように働く。**Ctrl** 併用のタブ操作と **Shift+Q** はフォーカスに
   依らず先に処理される。
 - 実装: 転送判定は [`src/presentation/keyboard/key_mapping.rs`](../../../../src/presentation/keyboard/key_mapping.rs) の `should_handle_in_list_view()`、
-  ツリー側ハンドラは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs)、
+  ツリー側ハンドラーは [`src/presentation/keyboard/handlers/tree_view.rs`](../../../../src/presentation/keyboard/handlers/tree_view.rs)、
   転送先での束縛の引き当ては [`src/presentation/keyboard/binding.rs`](../../../../src/presentation/keyboard/binding.rs) の `BINDINGS` と `command_for()`。
 
 ## キーバインディングのカスタマイズ（#41）
@@ -418,7 +418,7 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
     飲み込まれます（`Shift` 段が #1494 以前に持っていたのと同じ穴。既定表に `Ctrl+Shift` の
     束縛は無いので、`[keybindings]` に書いたときだけ現れます）。
   - **`Ctrl`+矢印・`Ctrl+PageUp` などはこのレーンではなく完全一致レーンで効きます**（#1575）。
-    素通し集合のキーは per-control ハンドラがこのレーンより手前で判定するためで、割当が効くこと自体は
+    素通し集合のキーは per-control ハンドラーがこのレーンより手前で判定するためで、割当が効くこと自体は
     変わりません（`Ctrl+PageUp` / `Ctrl+PageDown` は既定でタブ切替、`Ctrl+←` / `Ctrl+→` は
     既定でドライブ巡回に埋まっています）。
   - #1574 以前は `Ctrl` レーンが無く、そのキーに非 `Ctrl` の束縛が別に無いと `Ctrl` 専用の割当が

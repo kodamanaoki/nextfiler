@@ -1420,7 +1420,7 @@ path = 'D:\\Another'
         );
     }
 
-    /// サブツリー一括適用（#485）の完了ハンドラの書き込みパスを、実 `ConfigRepository`
+    /// サブツリー一括適用（#485）の完了ハンドラーの書き込みパスを、実 `ConfigRepository`
     /// （`load`=`toml::Value::try_into` 経路 + `save`）で丸ごと再現する統合テスト。
     /// 開始フォルダーの実効設定を解決 → 子孫 URL 群へ全置換適用 → save → 再 load で、
     /// 子孫エントリが実ファイル往復後も正しく復元されることを保証する（domain 単体の
@@ -1438,7 +1438,7 @@ path = 'D:\\Another'
         config.set_folder_sort(start.to_string(), "size".to_string(), true);
         repo.save(&config).expect("初期保存に失敗");
 
-        // 完了ハンドラ相当: 実 load → 開始フォルダーの実効設定をスナップショット。
+        // 完了ハンドラー相当: 実 load → 開始フォルダーの実効設定をスナップショット。
         let loaded = repo.load();
         let snapshot = loaded.resolved_view_properties(start);
         assert_eq!(snapshot.sort_role, Some("size".to_string()));

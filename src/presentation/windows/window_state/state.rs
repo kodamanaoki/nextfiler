@@ -393,7 +393,7 @@ pub struct ActiveDirWatcher {
 
 /// ツリーに張る非再帰監視群 (#537 / #549)。展開中のローカルディレクトリごとに watcher を持ち、
 /// パスをキーに張り替える。各 watcher は自分専用の `events`（正規化済み [`FsEvent`] 列）へ変更を
-/// 蓄積し、受信ハンドラが親ディレクトリ（= map のキー）ごとにドレインして子ノードへ差分適用する
+/// 蓄積し、受信ハンドラーが親ディレクトリ（= map のキー）ごとにドレインして子ノードへ差分適用する
 /// (#549)。`Drop` で各 watcher が確実に停止する。
 #[derive(Default)]
 pub struct TreeWatch {

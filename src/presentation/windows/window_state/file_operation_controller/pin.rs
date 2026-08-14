@@ -1,4 +1,4 @@
-//! 「ピン留め」セクション（#657）の追加/解除ハンドラ。
+//! 「ピン留め」セクション（#657）の追加/解除ハンドラー。
 //!
 //! 登録フォルダー（[`folder_registration`](super::folder_registration)）と同型で、対象は
 //! `PinnedFolderManager`。追加/解除のたびに config へ即保存し、ピン留めセクションのノードだけ

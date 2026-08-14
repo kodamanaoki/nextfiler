@@ -1,6 +1,6 @@
-//! フラグメントルート（ビュー自身）のプロバイダ（#1223）。
+//! フラグメントルート（ビュー自身）のプロバイダー（#1223）。
 //!
-//! 一覧・ツリーそのものを表す要素で、木の入口になる。ここだけがホストプロバイダ
+//! 一覧・ツリーそのものを表す要素で、木の入口になる。ここだけがホストプロバイダー
 //! （`UiaHostProviderFromHwnd`）を返し、ウィンドウ由来のプロパティとランタイム ID の接頭辞を
 //! OS の実装へ委ねる。
 //!
@@ -96,7 +96,7 @@ impl IRawElementProviderSimple_Impl for RootProvider_Impl {
 
     /// 名前はウィンドウテキスト（`SetWindowTextW` で載せた i18n 名, #802）。
     ///
-    /// ここで返さなくてもホストプロバイダが同じ値を出すが、木を辿らずに名前だけを問い合わせる
+    /// ここで返さなくてもホストプロバイダーが同じ値を出すが、木を辿らずに名前だけを問い合わせる
     /// クライアントのために自前でも返す。
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         let hwnd = self.hwnd;
@@ -227,7 +227,7 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
 }
 
 impl ISelectionProvider_Impl for RootProvider_Impl {
-    /// 選択中の行すべてのプロバイダ。
+    /// 選択中の行すべてのプロバイダー。
     ///
     /// 全選択された数万件のフォルダーではその件数ぶんの要素を作ることになるが、これは
     /// クライアントが明示的に要求した集合であり、間引くとクライアントは「これで全部」と読む。

@@ -52,7 +52,7 @@ fn hovered_zone(state: &BreadcrumbState, pt: POINT) -> Option<HitZone> {
     }
 }
 
-/// WM_MOUSEMOVE ハンドラ。ホバー状態を更新し、変化時のみ再描画する。
+/// WM_MOUSEMOVE ハンドラー。ホバー状態を更新し、変化時のみ再描画する。
 pub(crate) unsafe fn handle_mouse_move(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -83,7 +83,7 @@ pub(crate) unsafe fn handle_mouse_move(
     }
 }
 
-/// WM_MOUSELEAVE ハンドラ。ホバーを消して再描画する。
+/// WM_MOUSELEAVE ハンドラー。ホバーを消して再描画する。
 pub(crate) unsafe fn handle_mouse_leave(state: &mut BreadcrumbState, window: HWND) -> LRESULT {
     state
         .hover
@@ -98,7 +98,7 @@ pub(crate) fn on_hover_fade_tick(state: &mut BreadcrumbState, window: HWND) -> L
     LRESULT(0)
 }
 
-/// WM_LBUTTONDOWN ハンドラ。押下位置を記録してキャプチャを取る。
+/// WM_LBUTTONDOWN ハンドラー。押下位置を記録してキャプチャを取る。
 pub(crate) unsafe fn handle_lbutton_down(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -116,7 +116,7 @@ pub(crate) unsafe fn handle_lbutton_down(
     }
 }
 
-/// WM_LBUTTONUP ハンドラ。
+/// WM_LBUTTONUP ハンドラー。
 ///
 /// 押下と同じ場所で離されたときだけ動作する（食い違いは誤クリック扱いで何もしない）。
 /// セグメントならその階層へ移動、シェブロン / 「…」ならフライアウト（#825）、空白部なら

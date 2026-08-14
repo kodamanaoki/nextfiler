@@ -1,4 +1,4 @@
-//! オーナードロー一覧ビューの MSAA（`IAccessible`）プロバイダ（#802）。
+//! オーナードロー一覧ビューの MSAA（`IAccessible`）プロバイダー（#802）。
 //!
 //! [`ItemListView`] はファイル一覧（List / Grid）とフォルダーツリー（Tree）の両方を担う独自
 //! ウィンドウクラスで、行は自前描画・子ウィンドウを一切持たない。そのため既定の
@@ -6,15 +6,15 @@
 //! スクリーンリーダーからは中身が存在しないのと同じだった。ここで `WM_GETOBJECT` に応答して
 //! 行を要素として公開する。
 //!
-//! # UIA ネイティブプロバイダとの関係
+//! # UIA ネイティブプロバイダーとの関係
 //!
-//! UIA は要素 1 つにつきプロバイダオブジェクト（`IRawElementProviderFragment`）が要るが、
+//! UIA は要素 1 つにつきプロバイダーオブジェクト（`IRawElementProviderFragment`）が要るが、
 //! `IAccessible` の子は **整数 ID（child id）だけ**で表せる。本ビューは数万件を全件
 //! materialize せずに描く仮想ビューなので、行ごとに COM オブジェクトを作らずに済む MSAA を
 //! #802 では先に実装した。
 //!
 //! ただしブリッジ越しでは選択集合・展開折りたたみ・列といったパターンの情報が落ちるため、
-//! #1223 で UIA ネイティブプロバイダ（[`uia`](super::uia)）を足した。両者は**併存**していて、
+//! #1223 で UIA ネイティブプロバイダー（[`uia`](super::uia)）を足した。両者は**併存**していて、
 //! `WM_GETOBJECT` の `OBJID_CLIENT` がここ、`UiaRootObjectId` があちら。MSAA クライアント
 //! （`tools/dump_accessibility_tree.ps1` を含む）の見え方はこのモジュールが決める。
 //!
@@ -535,7 +535,7 @@ fn target_from(variant: &VARIANT, state: &ViewState) -> windows::core::Result<Ta
 // IAccessible 実装
 // ============================================================
 
-/// [`ItemListView`] 1 つに対応する MSAA プロバイダ。
+/// [`ItemListView`] 1 つに対応する MSAA プロバイダー。
 ///
 /// 状態は持たず HWND だけを握る（モジュール冒頭「寿命と再入」）。`WM_GETOBJECT` のたびに
 /// 新しく作られ、クライアントが手放した時点で解放される。

@@ -1,6 +1,6 @@
 //! 一括リネームダイアログ（#935、親 #43）。
 //!
-//! 上段で操作（置換 / 連番 / 桁揃え / 大文字小文字）とそのパラメータを編集し、下段の ListView に
+//! 上段で操作（置換 / 連番 / 桁揃え / 大文字小文字）とそのパラメーターを編集し、下段の ListView に
 //! 「対象名 / 新しい名前 / 状態」をリアルタイムでプレビューする。ルールの構築とプランの
 //! 算出は [`crate::application::batch_rename`] に委ね、本ダイアログは入力の収集と結果の
 //! 描画だけを担う。
@@ -11,11 +11,11 @@
 //!
 //! 操作は**排他**にしている（#937）。連番は元の名前を捨てて `prefix + 番号 + suffix` を
 //! 合成するため置換と連鎖させても置換が無意味になり、4 種を同時に並べるとダイアログが
-//! 縦に伸びるだけになる。パラメータ行は操作ごとに同じ位置へ重ねて配置し、`ShowWindow`
+//! 縦に伸びるだけになる。パラメーター行は操作ごとに同じ位置へ重ねて配置し、`ShowWindow`
 //! で切り替える。検索モード（固定文字列/ワイルドカード/正規表現、#936）と
-//! 「大文字小文字を区別しない」は置換操作のパラメータなので、置換を選んだときだけ出す。
+//! 「大文字小文字を区別しない」は置換操作のパラメーターなので、置換を選んだときだけ出す。
 //! 大文字小文字変換（#938）も同じ枠組みで、変換の種類（大文字/小文字/タイトルケース）を
-//! パラメータ 1 行目に出す。拡張子を対象に含めるかは全操作共通のチェックボックスが担う。
+//! パラメーター 1 行目に出す。拡張子を対象に含めるかは全操作共通のチェックボックスが担う。
 //!
 //! 不正な正規表現はプレビュー段階でサマリ欄にメッセージを出し、実行を抑止する。
 
@@ -71,7 +71,7 @@ const ID_OP_SEQUENCE: i32 = 102;
 const ID_OP_PAD: i32 = 103;
 const ID_OP_CASE: i32 = 104;
 
-// 置換操作のパラメータ（#935 の検索/置換 + #936 の検索モード・大文字小文字）
+// 置換操作のパラメーター（#935 の検索/置換 + #936 の検索モード・大文字小文字）
 const ID_SEARCH_LABEL: i32 = 110;
 const ID_SEARCH_EDIT: i32 = 111;
 const ID_REPLACE_LABEL: i32 = 112;
@@ -82,7 +82,7 @@ const ID_MODE_WILDCARD: i32 = 116;
 const ID_MODE_REGEX: i32 = 117;
 const ID_CASE_CHECK: i32 = 118;
 
-// 連番操作のパラメータ（#937）
+// 連番操作のパラメーター（#937）
 const ID_SEQ_PREFIX_LABEL: i32 = 120;
 const ID_SEQ_PREFIX_EDIT: i32 = 121;
 const ID_SEQ_SUFFIX_LABEL: i32 = 122;
@@ -94,7 +94,7 @@ const ID_SEQ_STEP_EDIT: i32 = 127;
 const ID_SEQ_WIDTH_LABEL: i32 = 128;
 const ID_SEQ_WIDTH_EDIT: i32 = 129;
 
-// 桁揃え操作のパラメータ（#937）
+// 桁揃え操作のパラメーター（#937）
 const ID_PAD_WIDTH_LABEL: i32 = 140;
 const ID_PAD_AUTO_CHECK: i32 = 141;
 const ID_PAD_WIDTH_EDIT: i32 = 142;
@@ -105,7 +105,7 @@ const ID_PAD_TARGET_LAST: i32 = 146;
 const ID_PAD_TARGET_NTH: i32 = 147;
 const ID_PAD_NTH_EDIT: i32 = 148;
 
-// 大文字小文字変換のパラメータ（#938）。`ID_CASE_CHECK`（置換の「大文字小文字を区別しない」）
+// 大文字小文字変換のパラメーター（#938）。`ID_CASE_CHECK`（置換の「大文字小文字を区別しない」）
 // とは別物なので、こちらは `CASE_MODE` を接頭辞にして取り違えを防ぐ。
 const ID_CASE_MODE_LABEL: i32 = 150;
 const ID_CASE_MODE_UPPER: i32 = 151;
@@ -118,7 +118,7 @@ const ID_LISTVIEW: i32 = 161;
 const ID_SUMMARY: i32 = 162;
 
 /// 置換操作のときだけ表示するコントロール。検索モード（#936）と大文字小文字は
-/// 置換のパラメータなので、連番・桁揃えでは出さない。
+/// 置換のパラメーターなので、連番・桁揃えでは出さない。
 const REPLACE_IDS: &[i32] = &[
     ID_SEARCH_LABEL,
     ID_SEARCH_EDIT,
@@ -269,14 +269,14 @@ const FIELD_X: i32 = MARGIN_H + LABEL_W + 8;
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
 const OP_Y: i32 = 14;
-/// 操作ごとのパラメータ 1 行目。操作を跨いで同じ位置に重ねる。
+/// 操作ごとのパラメーター 1 行目。操作を跨いで同じ位置に重ねる。
 const ROW1_Y: i32 = OP_Y + 32;
-/// 操作ごとのパラメータ 2 行目。
+/// 操作ごとのパラメーター 2 行目。
 const ROW2_Y: i32 = ROW1_Y + 32;
 /// 検索モードの行（置換操作専用の 3 行目）。
 ///
-/// **置換のときだけ埋まる行**で、連番・桁揃え・大文字小文字ではここが空白になる（パラメータ行と
-/// `CHECK_Y` の間に隙間が見える）。大文字小文字はパラメータが `ROW1_Y` の 1 行だけなので、
+/// **置換のときだけ埋まる行**で、連番・桁揃え・大文字小文字ではここが空白になる（パラメーター行と
+/// `CHECK_Y` の間に隙間が見える）。大文字小文字はパラメーターが `ROW1_Y` の 1 行だけなので、
 /// `ROW2_Y` と合わせて空白は 2 行になる。いずれもレイアウトのバグではなく、操作を切り替えても
 /// 下段のコントロールを動かさない（`MoveWindow` を増やさない）ためのトレードオフ。
 const MODE_Y: i32 = ROW2_Y + 32;
@@ -368,7 +368,7 @@ enum Operation {
     Case,
 }
 
-/// 選べる操作の全て。パラメータ行の出し分けと、操作を横断するテストの網羅に使う。
+/// 選べる操作の全て。パラメーター行の出し分けと、操作を横断するテストの網羅に使う。
 const ALL_OPERATIONS: [Operation; 4] = [
     Operation::Replace,
     Operation::Sequence,
@@ -380,7 +380,7 @@ const ALL_OPERATIONS: [Operation; 4] = [
 ///
 /// `match` で引くことで、操作を足したときに ID 群を用意し忘れるとビルドが落ちる。
 /// `show_controls(..., op == Operation::X)` を操作の数だけ並べていた形だと、行を書き忘れても
-/// コンパイラもテストも気づかず、その操作を選んだときに前の操作のパラメータが残る。
+/// コンパイラもテストも気づかず、その操作を選んだときに前の操作のパラメーターが残る。
 fn op_control_ids(op: Operation) -> &'static [i32] {
     match op {
         Operation::Replace => REPLACE_IDS,
@@ -761,7 +761,7 @@ struct DialogState {
     /// 列挙できなかった場合（対象が複数フォルダーにまたがる・列挙失敗）は `None` とし、
     /// 従来どおり `fs.exists` へ落とす。
     existing: Option<HashSet<String>>,
-    /// 操作とそのパラメータ。コントロールから毎回読み直す。
+    /// 操作とそのパラメーター。コントロールから毎回読み直す。
     inputs: RuleInputs,
     scope: ExtensionScope,
     /// 直近に表示切替を適用した操作。同じ操作の間は `ShowWindow` を呼ばないためのメモ
@@ -886,7 +886,7 @@ impl DialogState {
             ],
         )?;
 
-        // ---- 置換のパラメータ ----
+        // ---- 置換のパラメーター ----
         label(
             &crate::fl!("batch-rename-search-label"),
             MARGIN_H,
@@ -932,7 +932,7 @@ impl DialogState {
             ],
         )?;
 
-        // ---- 連番のパラメータ ----
+        // ---- 連番のパラメーター ----
         label(
             &crate::fl!("batch-rename-seq-prefix"),
             MARGIN_H,
@@ -1005,7 +1005,7 @@ impl DialogState {
             number_style,
         )?;
 
-        // ---- 桁揃えのパラメータ ----
+        // ---- 桁揃えのパラメーター ----
         label(
             &crate::fl!("batch-rename-pad-width"),
             MARGIN_H,
@@ -1058,7 +1058,7 @@ impl DialogState {
             number_style,
         )?;
 
-        // ---- 大文字小文字変換のパラメータ（#938） ----
+        // ---- 大文字小文字変換のパラメーター（#938） ----
         label(
             &crate::fl!("batch-rename-case-label"),
             MARGIN_H,
@@ -1210,7 +1210,7 @@ impl DialogState {
         };
     }
 
-    /// 選択中の操作に応じてパラメータ行を出し分け、意味を持たない欄を無効化する。
+    /// 選択中の操作に応じてパラメーター行を出し分け、意味を持たない欄を無効化する。
     ///
     /// `ShowWindow` と文言差し替えは操作が変わったときだけ行う（入力 1 文字ごとに走る
     /// 経路なので、変化が無いのに全コントロールへメッセージを撒かない）。
@@ -1735,17 +1735,17 @@ mod tests {
         }
     }
 
-    /// 全ての操作にパラメータの表示 ID 群が対応していること。対応が漏れると、その操作を
-    /// 選んだときに前の操作のパラメータが出たままになる。
+    /// 全ての操作にパラメーターの表示 ID 群が対応していること。対応が漏れると、その操作を
+    /// 選んだときに前の操作のパラメーターが出たままになる。
     #[test]
     fn every_operation_has_a_control_group() {
         for op in ALL_OPERATIONS {
             let ids = op_control_ids(op);
             assert!(!ids.is_empty(), "{op:?} の表示 ID 群が空");
-            // 操作ラジオ自体は常時表示なので、パラメータ群に混ざっていてはいけない。
+            // 操作ラジオ自体は常時表示なので、パラメーター群に混ざっていてはいけない。
             assert!(
                 !ids.contains(&op_ctrl_id(op)),
-                "{op:?} の操作ラジオがパラメータ群に入っている"
+                "{op:?} の操作ラジオがパラメーター群に入っている"
             );
         }
     }

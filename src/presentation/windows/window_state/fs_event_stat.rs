@@ -4,7 +4,7 @@
 //!
 //! ディレクトリ監視（#536/#537）の [`FsEvent`] は**基底名しか運ばない**ため、一覧・ツリーへ
 //! 差分適用するには 1 件ごとに `get_item` でメタデータを取る必要がある。これが
-//! `AppMessage::FsChanged` / `TreeFsChanged` ハンドラ＝ UI スレッドで走っていた。
+//! `AppMessage::FsChanged` / `TreeFsChanged` ハンドラー＝ UI スレッドで走っていた。
 //!
 //! `get_item` の実体はローカル FS では `FindFirstFileW`。実機のマップネットワークドライブ
 //! （`\\NAS\Share` を `L:` へ割り当て）の `L:\pic` に対し 1 秒間隔で 29 サンプル取ると、通常

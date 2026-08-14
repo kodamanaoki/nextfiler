@@ -13,7 +13,7 @@
 //! **EOF（ダウンロード）／flush・drop（アップロード）で必ず finalize** し、未完了のまま drop
 //! された場合は poison して中途セッションをプールへ返さない。
 //!
-//! ストリーム型パラメータ `T`（実体は crate 非公開の `RustlsStream`）は名指しできないため、
+//! ストリーム型パラメーター `T`（実体は crate 非公開の `RustlsStream`）は名指しできないため、
 //! [`TlsStream`] 境界のジェネリックにして型推論に委ねる（`RustlsFtpStream` 由来の 1 種のみ）。
 
 use crate::domain::connection_provider::SessionLease;

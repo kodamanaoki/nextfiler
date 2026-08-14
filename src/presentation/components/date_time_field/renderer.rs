@@ -116,7 +116,7 @@ fn text_width(hdc: HDC, text: &str) -> i32 {
     }
 }
 
-/// `WM_PAINT` ハンドラ。ダブルバッファリングで枠・値・スピンボタンを描く。
+/// `WM_PAINT` ハンドラー。ダブルバッファリングで枠・値・スピンボタンを描く。
 pub(crate) unsafe fn paint(window: HWND, state: &FieldState) -> LRESULT {
     unsafe {
         let mut client = RECT::default();

@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nextfiler::infrastructure::i18n::{JA_TERMS, term_usage};
+use nextfiler::infrastructure::i18n::{JA_DOC_TERMS, JA_TERMS, term_usage};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -708,15 +708,24 @@ fn user_docs_do_not_link_outside_their_folder() {
 /// 表示文字列を `` ` `` で引用したときにこそ効かなくなる**——それは #1595 / #1598 が実際に
 /// 踏んだ穴そのものなので、逆に例示データのほうを正しい表記へ寄せてある
 /// （`box.md` などの `フォルダー1`）。
+///
+/// 読む表は 2 つ（#1637）。[`JA_TERMS`] は画面にも出る語、[`JA_DOC_TERMS`] は文書とコードの
+/// 中だけの語で、**文書から見れば区別は無いので両方を同じように走査する**。分かれているのは
+/// カタログ側の空回りガードの都合で、こちらは行ごとに同じガードを掛ける。
 #[test]
 fn markdown_uses_consistent_terminology() {
+    let terms: Vec<(&str, &str)> = JA_TERMS
+        .iter()
+        .chain(JA_DOC_TERMS.iter())
+        .copied()
+        .collect();
     let files = markdown_files();
     let mut total_lines = 0usize;
     let mut scanned_lines = 0usize;
     // 除外を足すときはここを増やす。下の 2 つの assert が数を合わせる門になる。
     let skipped_lines = 0usize;
     // 用語ごとの出現数（正しく書けている箇所も含む）。0 のまま終わると検査が空回りしている。
-    let mut occurrences = vec![0usize; JA_TERMS.len()];
+    let mut occurrences = vec![0usize; terms.len()];
     let mut hits = String::new();
 
     for path in &files {
@@ -725,7 +734,7 @@ fn markdown_uses_consistent_terminology() {
         for (no, line) in text.lines().enumerate() {
             total_lines += 1;
             scanned_lines += 1;
-            for (i, (canonical, prefix)) in JA_TERMS.iter().enumerate() {
+            for (i, (canonical, prefix)) in terms.iter().enumerate() {
                 let (found, wrong) = term_usage(line, canonical, prefix);
                 occurrences[i] += found;
                 if wrong > 0 {
@@ -750,7 +759,7 @@ fn markdown_uses_consistent_terminology() {
         "このテストは除外を持たない設計。除外を足すなら、その分類ごと明示すること"
     );
     // 用語が文書から消えると違反 0 件で緑になる。空回りはここで落とす。
-    for (i, (_, prefix)) in JA_TERMS.iter().enumerate() {
+    for (i, (_, prefix)) in terms.iter().enumerate() {
         assert!(
             occurrences[i] > 0,
             "`{prefix}` が Markdown に 1 件も無い。用語を変えたなら JA_TERMS も追随させる"

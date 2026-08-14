@@ -363,7 +363,7 @@ pub struct PreviewMeta {
 /// プレビュー解決結果。`PreviewJob` が [`crate::application::job_manager::PreviewReadyPayload`]
 /// に載せて UI スレッドへ運ぶ。すべて `Send`（画像は所有ハンドル、他は値）。
 ///
-/// 未対応形式は OS の IPreviewHandler ホスティング（PDF 等、#849）で `Handler` を試し、ハンドラ
+/// 未対応形式は OS の IPreviewHandler ホスティング（PDF 等、#849）で `Handler` を試し、ハンドラー
 /// 未登録なら `Meta` フォールバックへ落ちる。
 #[derive(Debug)]
 pub enum PreviewResult {
@@ -386,9 +386,9 @@ pub enum PreviewResult {
 /// その一時ディレクトリ guard をホスティングが解放されるまで生かす（`_tempdir`）。
 #[derive(Debug)]
 pub struct PreviewHandler {
-    /// プレビューハンドラの CLSID（`GUID` を `u128` で表現）。
+    /// プレビューハンドラーの CLSID（`GUID` を `u128` で表現）。
     pub clsid: u128,
-    /// ハンドラへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
+    /// ハンドラーへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
     pub file_path: PathBuf,
     /// 仮想ファイルを書き出した一時ディレクトリの guard。ローカル実ファイルでは `None`。
     /// ホスティング（結果保持）が生きている間 drop されないよう UI 側まで運ぶ。

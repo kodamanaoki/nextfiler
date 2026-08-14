@@ -1,7 +1,7 @@
 //! アイテム状態オーバーレイ（#479）の走査の起動と取り込み。
 //!
-//! [`OverlayProviderRegistry`] への問い合わせは**必ず背景スレッド**で行う。Git のプロバイダは
-//! `git` を起動するし、将来のクラウド/VCS プロバイダはネットワークへ出る——`Path::exists()`
+//! [`OverlayProviderRegistry`] への問い合わせは**必ず背景スレッド**で行う。Git のプロバイダーは
+//! `git` を起動するし、将来のクラウド/VCS プロバイダーはネットワークへ出る——`Path::exists()`
 //! ひとつで SMB が 47 秒ブロックした #1198 と同じ理由で、UI スレッドから呼んではならない。
 //! 結果は [`AppMessage::OverlayStatesScanned`] で戻し、UI スレッドは表へ入れて描き直すだけ。
 //!
@@ -140,7 +140,7 @@ impl OverlayController {
     /// 再列挙されて新しい項目を持っている場合にその項目が走査対象から外れ、そのペインの行に
     /// だけバッジが出ない（PR#1300 レビュー 3 巡目）。
     ///
-    /// 次のいずれかなら何もしない: バッジが無効（設定オフ・ハイコントラスト）／プロバイダ
+    /// 次のいずれかなら何もしない: バッジが無効（設定オフ・ハイコントラスト）／プロバイダー
     /// 未登録／結果の届け先が未確定／一覧が空／同じフォルダーを走査中。
     fn refresh_dir(state: &mut WindowState, dir: &VirtualPath) {
         if !state.ui.overlay_badges.is_active() || state.services.overlay_providers.is_empty() {
@@ -217,8 +217,8 @@ impl OverlayController {
         let spawned = std::thread::Builder::new()
             .name("nf-overlay-scan".to_string())
             .spawn(move || {
-                // シェルへ触るプロバイダ（将来のクラウド同期状態等）が COM を使えるようにする。
-                // Git のプロバイダは使わないが、初期化は安価で、プロバイダごとに書くと
+                // シェルへ触るプロバイダー（将来のクラウド同期状態等）が COM を使えるようにする。
+                // Git のプロバイダーは使わないが、初期化は安価で、プロバイダーごとに書くと
                 // 忘れたものだけが静かに失敗する。
                 let _com = crate::infrastructure::com_scope::ComScope::new();
                 let states = registry.scan(&dir, &items);

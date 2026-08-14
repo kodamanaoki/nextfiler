@@ -879,7 +879,7 @@ impl UndoState {
     }
 }
 
-/// Undo/Redo のコマンド投入・完了処理を担うコントローラ。
+/// Undo/Redo のコマンド投入・完了処理を担うコントローラー。
 pub struct UndoController;
 
 impl UndoController {

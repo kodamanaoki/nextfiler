@@ -140,7 +140,7 @@ impl CloudStatusIcons {
         }
     }
 
-    /// WM_DRAWITEM ハンドラから呼ぶ。
+    /// WM_DRAWITEM ハンドラーから呼ぶ。
     ///
     /// # Safety
     ///

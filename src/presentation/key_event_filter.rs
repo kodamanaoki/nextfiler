@@ -56,7 +56,7 @@ impl KeyEventFilter {
         }
     }
 
-    /// テスト用にプロバイダを指定して作成
+    /// テスト用にプロバイダーを指定して作成
     pub fn new_with_provider(main_hwnd: HWND, provider: Box<dyn KeyboardStateProvider>) -> Self {
         Self {
             main_hwnd,
@@ -109,7 +109,7 @@ impl KeyEventFilter {
         }
 
         // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
-        // モードでハンドラを振り分ける: フィルターモードは FilterInput（Esc/Enter を横取り）、
+        // モードでハンドラーを振り分ける: フィルターモードは FilterInput（Esc/Enter を横取り）、
         // それ以外はパス編集の AddressBar。
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
@@ -273,7 +273,7 @@ impl KeyEventFilter {
 
         // インラインリネーム（#899）中は一切横取りしない。重ねた EDIT はリストビューの子
         // ウィンドウで、`determine_active_control` はどれにも当たらず素通しになるが、その手前の
-        // グローバルハンドラが `Shift+Q` / `Tab` を奪ってしまう（`Q` を打つとクラウド管理
+        // グローバルハンドラーが `Shift+Q` / `Tab` を奪ってしまう（`Q` を打つとクラウド管理
         // ダイアログが開く）。編集中はここで打ち切り、EDIT の既定処理へ全部渡す。
         // **ここはフォーカス非依存コマンド（#906）も通さない。** 早期 return の手前で許可リストを
         // 評価すれば `F1` は編集中でも開くが、モーダルの生成でフォーカスが移った瞬間に EDIT が
@@ -297,7 +297,7 @@ impl KeyEventFilter {
             return true;
         }
 
-        // 2. アクティブコントロールを判定して個別ハンドラに委譲
+        // 2. アクティブコントロールを判定して個別ハンドラーに委譲
         match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
             ActiveControl::ListView => self.list_view_handler.handle(
                 vkey,
@@ -342,7 +342,7 @@ impl KeyEventFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // #895: プロバイダのモックと WindowState 生成は、キーボード層の共有ヘルパを使う
+    // #895: プロバイダーのモックと WindowState 生成は、キーボード層の共有ヘルパを使う
     // （かつては同型のものを本ファイルの中で私有していた）。
     use crate::presentation::keyboard::handlers::test_support::{
         RecordingProvider, Sent, key_msg, test_hwnd,

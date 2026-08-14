@@ -238,7 +238,7 @@ Upload Session のフロー:
 3. POST /files/upload_session/finish       (cursor + commit {path, mode:"overwrite", autorename:false, mute:true})
 ```
 
-`write()` は 4 MB に達するとブロッキングでチャンクを送信する。コンテンツ系の API パラメータは
+`write()` は 4 MB に達するとブロッキングでチャンクを送信する。コンテンツ系の API パラメーターは
 `Dropbox-API-Arg` ヘッダに JSON として載せる（ボディはファイルデータが占有するため）。日本語などの
 非 ASCII を含むパスは `header_safe_json()` で `\uXXXX` エスケープしてヘッダに格納する。
 

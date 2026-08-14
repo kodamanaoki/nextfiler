@@ -87,7 +87,7 @@ struct PaintCtx<'a> {
 static PREVIEW_CLASS_ONCE: Once = Once::new();
 const CLASS_NAME: PCWSTR = w!("NextFilerPreviewHost");
 
-/// ホストへ描画する解決済みプレビュー内容。i18n・整形は呼び出し側（コントローラ）が済ませ、
+/// ホストへ描画する解決済みプレビュー内容。i18n・整形は呼び出し側（コントローラー）が済ませ、
 /// ここには表示可能な文字列/ハンドルだけを渡す（コンポーネントを i18n 非依存に保つ）。
 pub enum PreviewContent {
     /// 中央に淡色で表示する短いメッセージ（未選択・読み込み中・エラー等）。
@@ -103,11 +103,11 @@ pub enum PreviewContent {
         lines: Vec<String>,
     },
     /// OS の IPreviewHandler でホストする（PDF 等、#849）。`set_content` が UI スレッド（STA）で
-    /// COM ハンドラを生成し `DoPreview` する。生成失敗時は `fallback`（メタ表示）へ落とす。
+    /// COM ハンドラーを生成し `DoPreview` する。生成失敗時は `fallback`（メタ表示）へ落とす。
     Handler {
-        /// プレビューハンドラの CLSID（`GUID` を `u128` で表現）。
+        /// プレビューハンドラーの CLSID（`GUID` を `u128` で表現）。
         clsid: u128,
-        /// ハンドラへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
+        /// ハンドラーへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
         file_path: std::path::PathBuf,
         /// 仮想ファイルの一時ディレクトリ guard。ホスティングが生きている間 drop されない。
         tempdir: Option<tempfile::TempDir>,
@@ -120,13 +120,13 @@ pub enum PreviewContent {
 /// guard。UI スレッド（STA）でのみ生成・破棄する（`IPreviewHandler` はアパートメント束縛）。
 struct HostedHandler {
     handler: IPreviewHandler,
-    /// ハンドラを収める自前の子ウィンドウ（PreviewHost の子）。ハンドラは `SetWindow(holder, …)` で
+    /// ハンドラーを収める自前の子ウィンドウ（PreviewHost の子）。ハンドラーは `SetWindow(holder, …)` で
     /// この中へ（サロゲート越しにクロスプロセスで）自身のウィンドウを作る。`Unload()`/`Release()`
-    /// では out-of-proc ハンドラ（例: Adobe PDF）のウィンドウが即座に消えないため、破棄時に
-    /// 自プロセス所有の `holder` を `DestroyWindow` し、ウィンドウマネージャにその子（ハンドラ窓）
+    /// では out-of-proc ハンドラー（例: Adobe PDF）のウィンドウが即座に消えないため、破棄時に
+    /// 自プロセス所有の `holder` を `DestroyWindow` し、ウィンドウマネージャにその子（ハンドラー窓）
     /// ごと片付けさせる。
     holder: HWND,
-    /// 仮想ファイルの一時ディレクトリ guard。ハンドラがファイルを掴んでいる間（この構造体が
+    /// 仮想ファイルの一時ディレクトリ guard。ハンドラーがファイルを掴んでいる間（この構造体が
     /// 生きている間）保持し、drop 時にファイルごと消える。
     _tempdir: Option<tempfile::TempDir>,
 }
@@ -134,8 +134,8 @@ struct HostedHandler {
 impl Drop for HostedHandler {
     fn drop(&mut self) {
         unsafe {
-            // まずハンドラへ Unload を促し、続けて holder を破棄する。holder は自プロセス所有なので
-            // DestroyWindow でき、その配下のハンドラ窓（別プロセス窓を含む）も一緒に破棄される。
+            // まずハンドラーへ Unload を促し、続けて holder を破棄する。holder は自プロセス所有なので
+            // DestroyWindow でき、その配下のハンドラー窓（別プロセス窓を含む）も一緒に破棄される。
             // これをしないと Unload/Release だけでは孤児のプレビュー窓がペインに残る。
             let _ = self.handler.Unload();
             if !self.holder.0.is_null() {
@@ -198,7 +198,7 @@ impl Drop for HostFonts {
 /// `WM_PAINT`・`WM_SIZE` は同一スレッドで直列）。
 struct HostState {
     content: PreviewContent,
-    /// ホスト中の IPreviewHandler。ハンドラ描画中は `Some`。内容差し替え時に drop（＝Unload）する。
+    /// ホスト中の IPreviewHandler。ハンドラー描画中は `Some`。内容差し替え時に drop（＝Unload）する。
     active_handler: Option<HostedHandler>,
     /// 単一ファイル選択時の詳細情報（#796）。`None` のときは詳細ストリップを描かない。
     details: Option<PreviewDetails>,
@@ -212,7 +212,7 @@ struct HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        // ハンドラを先に解放（Unload）してからフォントを片付ける（#849）。フォント自体の
+        // ハンドラーを先に解放（Unload）してからフォントを片付ける（#849）。フォント自体の
         // 解放は `fonts` の drop（このあとフィールド順に走る）が担う。
         self.active_handler = None;
     }
@@ -245,7 +245,7 @@ impl PreviewHost {
                 Default::default(),
                 CLASS_NAME,
                 w!(""),
-                // WS_CLIPCHILDREN: ハンドラがホスト内へ作る子ウィンドウ領域を自前の背景描画で
+                // WS_CLIPCHILDREN: ハンドラーがホスト内へ作る子ウィンドウ領域を自前の背景描画で
                 // 上書きしないようにする（PDF 等の描画とちらつきの競合を避ける）。
                 WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 0,
@@ -344,7 +344,7 @@ impl PreviewHost {
     ///
     /// [`PreviewContent::Handler`] を受けた場合は UI スレッド（STA）で IPreviewHandler を生成し
     /// `DoPreview` までを行う。生成に失敗したら `fallback`（メタ表示）へ落とす（クラッシュしない）。
-    /// いずれの内容へ切り替える場合も、まず旧ハンドラを `Unload` して解放する。
+    /// いずれの内容へ切り替える場合も、まず旧ハンドラーを `Unload` して解放する。
     pub fn set_content(&mut self, content: PreviewContent) {
         if self.state.is_null() {
             return;
@@ -353,7 +353,7 @@ impl PreviewHost {
         // WM_PAINT・WM_SIZE と直列するため排他は不要。
         unsafe {
             let state = &mut *self.state;
-            // 内容差し替え時は必ず旧ハンドラを解放（Drop で Unload + holder 破棄）してから進める。
+            // 内容差し替え時は必ず旧ハンドラーを解放（Drop で Unload + holder 破棄）してから進める。
             state.active_handler = None;
 
             match content {
@@ -369,7 +369,7 @@ impl PreviewHost {
                             holder,
                             _tempdir: tempdir,
                         });
-                        // ハンドラ子ウィンドウがクライアント領域を覆うため、自前描画は空にする。
+                        // ハンドラー子ウィンドウがクライアント領域を覆うため、自前描画は空にする。
                         state.content = PreviewContent::Message(String::new());
                     }
                     Err(_) => {
@@ -521,7 +521,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 LRESULT(0)
             }
             WM_SIZE => {
-                // ハンドラ保持中は holder 子ウィンドウとプレビューハンドラの描画矩形を新しい
+                // ハンドラー保持中は holder 子ウィンドウとプレビューハンドラーの描画矩形を新しい
                 // クライアント矩形へ追随させる。
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
                 if !state_ptr.is_null()
@@ -529,7 +529,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    // holder を host クライアント全体へ広げ、ハンドラへは holder ローカル矩形を渡す。
+                    // holder を host クライアント全体へ広げ、ハンドラーへは holder ローカル矩形を渡す。
                     let _ = MoveWindow(
                         hosted.holder,
                         rc.left,
@@ -630,8 +630,8 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             bottom: content_bottom,
         };
 
-        // ハンドラ描画中は自前の内容描画をしない（子ウィンドウがクライアント領域を覆う）。
-        // 背景/区切り線の塗りは WS_CLIPCHILDREN によりハンドラ子ウィンドウ領域を避けて行われる。
+        // ハンドラー描画中は自前の内容描画をしない（子ウィンドウがクライアント領域を覆う）。
+        // 背景/区切り線の塗りは WS_CLIPCHILDREN によりハンドラー子ウィンドウ領域を避けて行われる。
         if state.active_handler.is_some() {
             return;
         }
@@ -940,15 +940,15 @@ fn icon_size(dpi: u32) -> i32 {
 
 // ─── IPreviewHandler ホスティング（#849） ─────────────────────────────────────
 
-/// UI スレッド（STA）で CLSID からプレビューハンドラを生成し、`host` 内に作った holder 子ウィンドウ
-/// の中で `DoPreview` する。成功したら `(ハンドラ, holder)` を返す。
+/// UI スレッド（STA）で CLSID からプレビューハンドラーを生成し、`host` 内に作った holder 子ウィンドウ
+/// の中で `DoPreview` する。成功したら `(ハンドラー, holder)` を返す。
 ///
-/// ハンドラを `host` 直下ではなく専用 holder の中でホストするのは、out-of-proc ハンドラ（例: Adobe
+/// ハンドラーを `host` 直下ではなく専用 holder の中でホストするのは、out-of-proc ハンドラー（例: Adobe
 /// PDF）が `Unload()`/`Release()` してもウィンドウを即座に破棄しないため。破棄時に自プロセス所有の
-/// holder を `DestroyWindow` すれば、その配下のハンドラ窓ごと片付けられる。
+/// holder を `DestroyWindow` すれば、その配下のハンドラー窓ごと片付けられる。
 ///
 /// 生成した COM オブジェクトを `IInitializeWithFile` → `IInitializeWithItem` → `IInitializeWithStream`
-/// の順で初期化し（ハンドラが実装する初期化 IF に追随）、`IPreviewHandler` へ cast して
+/// の順で初期化し（ハンドラーが実装する初期化 IF に追随）、`IPreviewHandler` へ cast して
 /// `SetWindow`/`SetRect`/`DoPreview` する。いずれかで失敗したら holder を破棄して `Err` を返し、
 /// 呼び出し側はフォールバック（メタ表示）へ落とす。
 ///
@@ -966,10 +966,10 @@ unsafe fn create_hosted_handler(
 
     unsafe {
         let guid = GUID::from_u128(clsid);
-        // プレビューハンドラは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を前提に登録されて
+        // プレビューハンドラーは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を前提に登録されて
         // いるものが多く（AppID に DllSurrogate）、in-proc で生成すると DoPreview が失敗する
         // （例: Adobe PDF Preview Handler は E_FAIL）。Explorer と同様にサロゲート（LOCAL_SERVER）を
-        // 優先し、サロゲート未登録のハンドラのみ in-proc へフォールバックする。
+        // 優先し、サロゲート未登録のハンドラーのみ in-proc へフォールバックする。
         let obj: windows::core::IUnknown = match CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER)
         {
             Ok(o) => o,
@@ -979,7 +979,7 @@ unsafe fn create_hosted_handler(
         initialize_handler_object(&obj, file_path)?;
         let handler: IPreviewHandler = obj.cast()?;
 
-        // ハンドラを収める holder 子ウィンドウを host のクライアント全体に作る。
+        // ハンドラーを収める holder 子ウィンドウを host のクライアント全体に作る。
         let mut rc = RECT::default();
         let _ = GetClientRect(host, &mut rc);
         let holder = CreateWindowExW(
@@ -1015,10 +1015,10 @@ unsafe fn create_hosted_handler(
     }
 }
 
-/// プレビューハンドラの COM オブジェクトを、対応する初期化インターフェースで初期化する。
+/// プレビューハンドラーの COM オブジェクトを、対応する初期化インターフェースで初期化する。
 ///
 /// `IInitializeWithFile`（実ファイルパス）→ `IInitializeWithItem`（`IShellItem`）→
-/// `IInitializeWithStream`（`IStream`）の順に試し、いずれもハンドラが実装していなければ
+/// `IInitializeWithStream`（`IStream`）の順に試し、いずれもハンドラーが実装していなければ
 /// `E_NOINTERFACE` を返す。すべて読み取り専用（`STGM_READ`）で開く。
 ///
 /// # Safety

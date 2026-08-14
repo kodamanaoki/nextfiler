@@ -1,7 +1,7 @@
-//! ペイン系コントローラ（#889 分割）のテスト共有ヘルパ。
+//! ペイン系コントローラー（#889 分割）のテスト共有ヘルパ。
 //!
 //! 分割前は `pane_controller.rs` の `mod tests` に同居していた `create_test_state` 等を、
-//! 各コントローラのテストから使えるよう集約する。個々のコントローラファイルは自分の関心軸の
+//! 各コントローラーのテストから使えるよう集約する。個々のコントローラーファイルは自分の関心軸の
 //! テストだけを持ち、状態生成やモック差し込みの共通部はここへ寄せる。
 
 #![allow(dead_code)]
@@ -156,7 +156,7 @@ pub(crate) fn create_test_state_observing_dialogs(
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
-            // テストのペインでは状態オーバーレイのプロバイダを登録しない。登録すると
+            // テストのペインでは状態オーバーレイのプロバイダーを登録しない。登録すると
             // 一覧を組むテストがそのたびに外部プロセスを起こす。
             overlay_providers: Arc::new(
                 crate::application::overlay_provider::OverlayProviderRegistry::new(),

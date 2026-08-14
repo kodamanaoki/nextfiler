@@ -264,7 +264,7 @@ mod tests {
         VirtualPath::from_physical(PathBuf::from("C:\\repo"))
     }
 
-    /// 指定した名前へ指定した状態を返すだけのプロバイダ。
+    /// 指定した名前へ指定した状態を返すだけのプロバイダー。
     struct Fixed(Vec<(&'static str, OverlayState)>, OverlayCorner);
     struct FixedSession(Vec<(&'static str, OverlayState)>);
 

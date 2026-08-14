@@ -1179,7 +1179,7 @@ impl FileJob for SortJob {
 }
 
 // ─── PreviewJob (Concurrent レーン) ───────────────────────────────────────
-// 選択ファイルのプレビュー内容（画像/テキスト/ハンドラ/メタ）を非同期に生成する（#795）。
+// 選択ファイルのプレビュー内容（画像/テキスト/ハンドラー/メタ）を非同期に生成する（#795）。
 // 結果は専用の `PreviewReadyNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
 
 use crate::application::preview::{PreviewRequest, PreviewResolver, PreviewTarget};

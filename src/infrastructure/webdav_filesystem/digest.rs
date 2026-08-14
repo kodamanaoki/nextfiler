@@ -197,13 +197,13 @@ pub fn generate_cnonce() -> String {
     hex_lower(&bytes)
 }
 
-/// 1 つのチャレンジ（スキーム名＋パラメータ列）。
+/// 1 つのチャレンジ（スキーム名＋パラメーター列）。
 struct RawChallenge {
     scheme: String,
     params: Vec<(String, String)>,
 }
 
-/// パラメータ列から [`DigestChallenge`] を組み立てる。採用できないチャレンジは `None`。
+/// パラメーター列から [`DigestChallenge`] を組み立てる。採用できないチャレンジは `None`。
 ///
 /// 採用しないのは次の 3 つ。いずれも「無理に使うと誤った `Authorization` を送ることになる」ため、
 /// 黙って見送って 401 を表面化させる方が診断しやすい。
@@ -253,13 +253,13 @@ fn challenge_from_params(params: &[(String, String)]) -> Option<DigestChallenge>
 ///
 /// 1 行に複数スキームが並ぶ形（`Basic realm="x", Digest realm="y", nonce="z"`）も RFC 9110
 /// §11.6.1 が許しているため対応する。カンマ区切りの各要素を見て、
-/// **`スキーム名 パラメータ名=値` の形（`=` の前に空白がある）なら新しいチャレンジの始まり**、
-/// `パラメータ名=値` だけなら直前のチャレンジへの追加、と判定する。
+/// **`スキーム名 パラメーター名=値` の形（`=` の前に空白がある）なら新しいチャレンジの始まり**、
+/// `パラメーター名=値` だけなら直前のチャレンジへの追加、と判定する。
 fn split_challenges(value: &str) -> Vec<RawChallenge> {
     let mut challenges: Vec<RawChallenge> = Vec::new();
     for item in split_top_level_commas(value) {
         let Some(eq) = item.find('=') else {
-            // `=` を含まない＝パラメータを持たない裸のスキーム名（`Negotiate` 等）。
+            // `=` を含まない＝パラメーターを持たない裸のスキーム名（`Negotiate` 等）。
             challenges.push(RawChallenge {
                 scheme: item,
                 params: Vec::new(),
@@ -269,12 +269,12 @@ fn split_challenges(value: &str) -> Vec<RawChallenge> {
         let (name_part, value_part) = item.split_at(eq);
         let value_part = unquote(&value_part[1..]);
         match name_part.trim().rsplit_once(char::is_whitespace) {
-            // `Digest realm` → スキームとパラメータ名。新しいチャレンジが始まる。
+            // `Digest realm` → スキームとパラメーター名。新しいチャレンジが始まる。
             Some((scheme, name)) => challenges.push(RawChallenge {
                 scheme: scheme.trim().to_string(),
                 params: vec![(name.trim().to_string(), value_part)],
             }),
-            // 素のパラメータ。直前のチャレンジに属する（先頭に来たら捨てる）。
+            // 素のパラメーター。直前のチャレンジに属する（先頭に来たら捨てる）。
             None => {
                 if let Some(current) = challenges.last_mut() {
                     current

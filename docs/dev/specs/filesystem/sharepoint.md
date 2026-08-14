@@ -370,7 +370,7 @@ POST /drives/{driveId}/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=
 ```
 
 > [!IMPORTANT]
-> `conflictBehavior` は URL クエリパラメータとして渡す必要がある。リクエストボディに含めると SharePoint に無視され `nameAlreadyExists` エラーになる。
+> `conflictBehavior` は URL クエリパラメーターとして渡す必要がある。リクエストボディに含めると SharePoint に無視され `nameAlreadyExists` エラーになる。
 
 > [!IMPORTANT]
 > `conflictBehavior=replace` は**宛先に同名があり、ユーザーが上書きを選んだときだけ**付ける（#1102）。

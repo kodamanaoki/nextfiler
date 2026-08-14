@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 /// 空きがこの割合を下回ったら容量バーを警告色にする（Explorer と同じ「残りわずか」の閾値）。
 const LOW_SPACE_RATIO: f64 = 0.10;
 
-/// `WM_PAINT` ハンドラ。
+/// `WM_PAINT` ハンドラー。
 pub(crate) unsafe fn paint(window: HWND, state: &HomeViewState) -> LRESULT {
     unsafe {
         let mut client = RECT::default();

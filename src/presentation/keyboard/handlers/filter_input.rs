@@ -11,7 +11,7 @@
 //! 意味を持たないため（#644）。
 //!
 //! 検索モード（#649 / Omnibar `Search` モード）も同じキー処理（Esc/Enter 転送＋履歴キー握り潰し）
-//! を必要とするため本ハンドラを共用する。Enter/Esc の実処理はモードで分岐する
+//! を必要とするため本ハンドラーを共用する。Enter/Esc の実処理はモードで分岐する
 //! （`handle_return_key` / `handle_escape_key`）。
 
 use super::{KeyHandler, KeyboardStateProvider};
@@ -146,7 +146,7 @@ mod tests {
                 KEY_A,
                 true,
                 Outcome::PassThrough,
-                "Ctrl 併用も EDIT へ素通し（本ハンドラは ctrl を見ない）",
+                "Ctrl 併用も EDIT へ素通し（本ハンドラーは ctrl を見ない）",
             ),
         ];
 

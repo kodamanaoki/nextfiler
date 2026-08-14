@@ -1,4 +1,4 @@
-//! オーナードロー一覧ビューの UI Automation ネイティブプロバイダ（#1223）。
+//! オーナードロー一覧ビューの UI Automation ネイティブプロバイダー（#1223）。
 //!
 //! #802 で入れた MSAA（[`accessible`](super::accessible)）はナレーター / NVDA から
 //! **OS の MSAA-UIA ブリッジ越し**に読まれる。ブリッジは名前・ロール・状態しか運べないため、
@@ -12,22 +12,22 @@
 //!
 //! # 遅延生成
 //!
-//! MSAA の `IAccessible` は子を整数 ID だけで表せたが、UIA は要素 1 つにつきプロバイダ
+//! MSAA の `IAccessible` は子を整数 ID だけで表せたが、UIA は要素 1 つにつきプロバイダー
 //! オブジェクトを要求する。本ビューは数万件を全件 materialize せずに描く仮想ビューなので、
-//! **要求された要素だけ**をその場で作る。各プロバイダが持つのは HWND と
+//! **要求された要素だけ**をその場で作る。各プロバイダーが持つのは HWND と
 //! [`Element`](model::Element)（行番号・列番号）だけで、値は呼ばれるたびに `GWLP_USERDATA` から
 //! `ViewState` を読み直す。走査コストは 1 要素あたり定数で、木全体を保持しない。
 //!
 //! # 寿命と再入
 //!
 //! MSAA 実装と同じ規約。`WM_DESTROY` が `ViewState` を解放して `GWLP_USERDATA` を 0 にするため、
-//! ビュー破棄後に生き残ったプロバイダへの呼び出しは `UIA_E_ELEMENTNOTAVAILABLE` を返せばよい。
+//! ビュー破棄後に生き残ったプロバイダーへの呼び出しは `UIA_E_ELEMENTNOTAVAILABLE` を返せばよい。
 //! **`HWND` の値自体が別のウィンドウへ再利用される**ので、`GWLP_USERDATA` を読む前にウィンドウ
 //! クラスを照合する（[`live_state`]）。
 //!
 //! # スレッド
 //!
-//! UIA は既定でワーカースレッドからプロバイダを呼ぶ。`ViewState` は UI スレッド単一・非再入の
+//! UIA は既定でワーカースレッドからプロバイダーを呼ぶ。`ViewState` は UI スレッド単一・非再入の
 //! 前提で書かれているため、[`PROVIDER_OPTIONS`] に `ProviderOptions_UseComThreading` を立てて
 //! COM のアパートメント（UI スレッドの STA）へ寄せてもらう。これを落とすとデータ競合になる。
 //!
@@ -83,7 +83,7 @@ use windows::core::{BSTR, Interface};
 // 使うためのトレイト。各パターンの `GetPatternProvider` が要るので、子モジュールへも配る。
 use windows_core::IUnknownImpl;
 
-/// プロバイダの動作オプション。モジュール冒頭「スレッド」を参照。
+/// プロバイダーの動作オプション。モジュール冒頭「スレッド」を参照。
 const PROVIDER_OPTIONS: ProviderOptions =
     ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0);
 
@@ -119,7 +119,7 @@ unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState>
 
 /// 現在の世代（行の並びと列構成）。
 ///
-/// 各プロバイダは生成時のこの値を覚え、呼ばれるたびに**自分が依存する軸だけ**を突き合わせる
+/// 各プロバイダーは生成時のこの値を覚え、呼ばれるたびに**自分が依存する軸だけ**を突き合わせる
 /// （[`Generation`] / [`Element::depends_on`]）。ビューが既に無ければ既定値を返す——どのみち
 /// 以後の呼び出しは [`element_not_available`] で弾かれる。
 fn current_generation(hwnd: HWND) -> Generation {
@@ -133,7 +133,7 @@ fn generation_of(state: &ViewState) -> Generation {
 
 /// 生成時の世代 `created` が今も通用するかを確かめてから `ViewState` を渡す。
 ///
-/// 各プロバイダの `with_state` はこれを通る。素通しすると、並べ替え後や列の切替後に古い要素が
+/// 各プロバイダーの `with_state` はこれを通る。素通しすると、並べ替え後や列の切替後に古い要素が
 /// **別の項目・別の列**を読み・操作してしまう（#1223 レビュー）。
 fn with_generation<R>(
     hwnd: HWND,
@@ -179,10 +179,10 @@ fn roles_at(
 }
 
 // ============================================================
-// プロバイダの生成
+// プロバイダーの生成
 // ============================================================
 
-/// 要素に対応するフラグメントプロバイダをその場で作る（モジュール冒頭「遅延生成」）。
+/// 要素に対応するフラグメントプロバイダーをその場で作る（モジュール冒頭「遅延生成」）。
 ///
 /// ルート以外には**その時点の世代**（行の並び・列構成）を焼き込む。以後の呼び出しでは現在の値と
 /// 突き合わせ、自分が依存する軸で食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。並べ替えや列の
@@ -214,7 +214,7 @@ fn fragment_root_for(hwnd: HWND) -> IRawElementProviderFragmentRoot {
     root::RootProvider::new(hwnd).into()
 }
 
-/// ルートだけが返すホストプロバイダ。ウィンドウ由来のプロパティ（HWND・非クライアント領域・
+/// ルートだけが返すホストプロバイダー。ウィンドウ由来のプロパティ（HWND・非クライアント領域・
 /// ランタイム ID の接頭辞）を OS の実装に任せる。
 fn host_provider(hwnd: HWND) -> windows::core::Result<IRawElementProviderSimple> {
     unsafe { UiaHostProviderFromHwnd(hwnd) }
@@ -293,7 +293,7 @@ fn i32_array(values: &[i32]) -> windows::core::Result<*mut SAFEARRAY> {
     }
 }
 
-/// プロバイダの SAFEARRAY を作る（`GetSelection` / `GetColumnHeaders` 用）。
+/// プロバイダーの SAFEARRAY を作る（`GetSelection` / `GetColumnHeaders` 用）。
 ///
 /// `SafeArrayPutElement` は `VT_UNKNOWN` 要素に対して自前で `AddRef` するため、渡した
 /// インターフェースの参照は呼び出し側が保持したまま（`Vec` の drop で `Release`）でよい。
@@ -329,7 +329,7 @@ fn provider_array(
 fn client_rect_of(state: &ViewState, element: Element) -> Option<Rect> {
     let header_height = state.metrics.header_height;
     match element {
-        // ルートの矩形はホストプロバイダ（ウィンドウ）が持つ。
+        // ルートの矩形はホストプロバイダー（ウィンドウ）が持つ。
         Element::Root => None,
         Element::Header => Some(Rect {
             x: 0,
@@ -405,7 +405,7 @@ fn is_offscreen(hwnd: HWND, state: &ViewState, element: Element) -> bool {
 // 共通プロパティ
 // ============================================================
 
-/// どの要素にも共通する UIA プロパティ。各プロバイダが自分固有のプロパティを先に処理し、
+/// どの要素にも共通する UIA プロパティ。各プロバイダーが自分固有のプロパティを先に処理し、
 /// 拾わなかったものをここへ流す。知らないプロパティは `VT_EMPTY`（UIA が既定値へ落とす）。
 fn common_property(
     hwnd: HWND,
@@ -449,7 +449,7 @@ fn has_keyboard_focus(hwnd: HWND, state: &ViewState, element: Element) -> bool {
 
 /// `WM_GETOBJECT`（`UiaRootObjectId`）への応答。
 ///
-/// ルートプロバイダは `ViewState` に 1 つだけ持って使い回す。UIA はこれを何度も要求するので
+/// ルートプロバイダーは `ViewState` に 1 つだけ持って使い回す。UIA はこれを何度も要求するので
 /// 都度作ると無駄が出るのと、`WM_DESTROY` で [`on_destroy`] が**渡したのと同じオブジェクト**を
 /// `UiaDisconnectProvider` へ渡せるようにするため。
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -459,7 +459,7 @@ pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESU
     unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &root) }
 }
 
-/// `ViewState` が持つルートプロバイダ。初回に作って以降は使い回す。
+/// `ViewState` が持つルートプロバイダー。初回に作って以降は使い回す。
 fn cached_root(hwnd: HWND) -> Option<IRawElementProviderSimple> {
     let state = unsafe { live_state(hwnd) }.ok()?;
     if state.uia_root.is_none() {
@@ -473,7 +473,7 @@ fn cached_root(hwnd: HWND) -> Option<IRawElementProviderSimple> {
 /// 何が変わったかの判定は MSAA 側と同じ差分（[`accessible::PendingEvents`]）を使う。変化させた側に
 /// 通知を覚えさせない方式なので、送出先が 2 つに増えても取りこぼしの経路は増えない。
 ///
-/// 誰も聞いていないときはプロバイダを作らずに帰る。行が数万件あるビューでは、毎メッセージごとに
+/// 誰も聞いていないときはプロバイダーを作らずに帰る。行が数万件あるビューでは、毎メッセージごとに
 /// COM オブジェクトを作る費用が無視できない。
 pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
     if !events.any() || !unsafe { UiaClientsAreListening() }.as_bool() {
@@ -522,10 +522,10 @@ pub(super) fn notify_changes(hwnd: HWND, events: accessible::PendingEvents) {
 /// `WM_DESTROY` の先頭で呼ぶ。UIA へ渡した木を切り離すよう頼む。
 ///
 /// `ViewState` がまだ生きているうちに呼ぶこと。`GWLP_USERDATA` を 0 にした後だと
-/// `UiaDisconnectProvider` がプロバイダを辿れず、確実に空振りする。
+/// `UiaDisconnectProvider` がプロバイダーを辿れず、確実に空振りする。
 ///
 /// **best-effort**。ルートは自前のランタイム ID を持たない（ホストの HWND ベース ID を使う）ので、
-/// UIA 側が切り離しに失敗し得る。失敗しても、破棄後のプロバイダへの呼び出しは
+/// UIA 側が切り離しに失敗し得る。失敗しても、破棄後のプロバイダーへの呼び出しは
 /// `UIA_E_ELEMENTNOTAVAILABLE` を返す（モジュール冒頭「寿命と再入」）ため、クライアントから見た
 /// 最終的な状態は同じ。差は「いつ気付くか」だけなので、失敗は握り潰してよい。
 pub(super) fn on_destroy(hwnd: HWND) {

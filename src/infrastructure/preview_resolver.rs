@@ -3,9 +3,9 @@
 //! [`crate::application::preview::PreviewResolver`] の既定実装。拡張子で分類し、画像は WIC で
 //! 32bpp DIB へデコード、テキストは先頭プレフィックスを読んでエンコーディング判定する。いずれにも
 //! 該当しない形式は OS の IPreviewHandler（PDF 等）を試し、CLSID をレジストリから解決して
-//! [`PreviewResult::Handler`] を返す（#849）。ハンドラ未登録ならメタ表示へ落とす。
+//! [`PreviewResult::Handler`] を返す（#849）。ハンドラー未登録ならメタ表示へ落とす。
 //!
-//! ハンドラの実ホスティング（COM 生成・`DoPreview`）は STA 束縛のため UI スレッド（presentation
+//! ハンドラーの実ホスティング（COM 生成・`DoPreview`）は STA 束縛のため UI スレッド（presentation
 //! 層）が担い、本モジュールは「CLSID 解決」と「実ファイルの用意（仮想ファイルは一時ファイルへ
 //! spill）」までを担う。CLSID は `u128` で運び application 層を windows 非依存に保つ。
 //!
@@ -104,12 +104,12 @@ impl NativePreviewResolver {
 
     /// 未対応形式を OS の IPreviewHandler でホストするための材料を用意する（#849）。
     ///
-    /// 拡張子からプレビューハンドラの CLSID をレジストリで引き、見つからなければ `Meta(Unsupported)`。
+    /// 拡張子からプレビューハンドラーの CLSID をレジストリで引き、見つからなければ `Meta(Unsupported)`。
     /// 実ファイルは、ローカル実ファイルなら元パスをそのまま、仮想（クラウド/アーカイブ）なら
     /// 一時ファイルへ書き出して渡す（上限超過は `Meta(TooLarge)`）。実際の COM 生成・`DoPreview`
     /// は UI スレッド（presentation 層）が行う。
     fn resolve_handler(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        // 拡張子（ドット無し・小文字）。無ければハンドラは引けない。
+        // 拡張子（ドット無し・小文字）。無ければハンドラーは引けない。
         let Some(ext_bare) = logical_extension(request) else {
             return Ok(meta(request, MetaReason::Unsupported));
         };
@@ -119,7 +119,7 @@ impl NativePreviewResolver {
             return Ok(meta(request, MetaReason::Unsupported));
         };
 
-        // ハンドラへ渡す実ファイルを用意する。
+        // ハンドラーへ渡す実ファイルを用意する。
         let (file_path, tempdir) = if request.is_virtual {
             // 仮想ファイルは実体が無いため一時ファイルへ spill（上限ガード）。
             if request.size > MAX_HANDLER_SPILL_BYTES {
@@ -143,7 +143,7 @@ impl NativePreviewResolver {
             clsid,
             file_path,
             _tempdir: tempdir,
-            // UI 側ホスティング失敗時のフォールバック（ハンドラは登録済みなので DecodeFailed）。
+            // UI 側ホスティング失敗時のフォールバック（ハンドラーは登録済みなので DecodeFailed）。
             fallback_meta: meta_of(request, MetaReason::DecodeFailed),
         }))
     }
@@ -232,18 +232,18 @@ fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool
     Ok((buf, more))
 }
 
-/// 拡張子（先頭ドット付き・小文字、例 `".pdf"`）に対応するプレビューハンドラの CLSID を
+/// 拡張子（先頭ドット付き・小文字、例 `".pdf"`）に対応するプレビューハンドラーの CLSID を
 /// レジストリから解決する。見つからなければ `None`。CLSID は `u128` で返す（application 層を
 /// windows 非依存に保つ）。
 ///
 /// 探索順（`IPreviewHandler` の shellex カテゴリ GUID `{8895b1c6-...}` の既定値を読む）:
-/// 1. `HKCR\.ext\shellex\{...}`（拡張子直下に登録するハンドラ）
+/// 1. `HKCR\.ext\shellex\{...}`（拡張子直下に登録するハンドラー）
 /// 2. `HKCR\.ext`（既定値 = ProgID）→ `HKCR\<ProgID>\shellex\{...}`
 /// 3. `HKCR\SystemFileAssociations\.ext\shellex\{...}`（システム関連付け）
 fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
     use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
 
-    /// プレビューハンドラ shellex カテゴリの GUID（`IPreviewHandler` の IID）。
+    /// プレビューハンドラー shellex カテゴリの GUID（`IPreviewHandler` の IID）。
     const PREVIEW_SHELLEX: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 
     // 1. 拡張子直下の shellex。
