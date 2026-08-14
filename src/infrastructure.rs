@@ -12,6 +12,7 @@ pub mod cert_tofu;
 pub(crate) mod chunk_uploader;
 pub mod cloud_primitives;
 pub mod cloud_root_filesystem;
+pub mod code_page;
 pub mod com_scope;
 pub mod config_migration;
 pub mod config_repository;

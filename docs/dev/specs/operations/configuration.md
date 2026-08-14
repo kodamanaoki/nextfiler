@@ -37,7 +37,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | フォルダー単位のビュー設定。キーは `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
 | `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
 | `keybindings` | `Option<BTreeMap<String, String>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"` のマップで既定の割当を上書きする。詳細は [キーボード操作仕様](keyboard.md) |
-| `zip_filename_encoding` | `Option<u32>` | ZIP エントリ名復号に使う Windows コードページ番号。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
+| `zip_filename_encoding` | `Option<u32>` | 書庫のエントリ名復号に使う Windows コードページ番号（形式が自分の既定を申告していなければこれが既定）。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
 | `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
@@ -222,6 +222,12 @@ ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディン
 この設定は**上書きが無いときの既定**である。書庫 1 つ単位の上書きは
 [書庫の文字コードを指定](commands.md#書庫の文字コードを指定)から設定でき、そちらはセッション
 限りでこのファイルには残らない。
+
+**形式が自分の既定を申告していれば、この設定より優先する**（#1633）。優先順は
+**書庫ごとの上書き → 形式の既定 → この設定**（`ArchiveEncoding::code_page_for_format`）。
+現状の申告は LZH のみで CP932（`LZH_DEFAULT_CODE_PAGE`）。LZH ヘッダーは ZIP の UTF-8 フラグに
+相当するものを持たず、実在する書庫はほぼ日本語圏の道具で作られているため、閲覧者の ACP が
+1252 でも CP932 が当たる。ZIP は世界中の道具が作るので申告せず、この設定をそのまま既定にする。
 
 ### 1.4 更新チェック（update_check）
 

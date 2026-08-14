@@ -20,6 +20,19 @@
 //! [`ZipArchiveProvider`]: crate::infrastructure::zip_provider::ZipArchiveProvider
 //! [`LocalFileSystem`]: crate::infrastructure::local_filesystem::LocalFileSystem
 //!
+//! # 形式ごとの既定（#1633）
+//!
+//! 対象は ZIP だけではない。LZH はヘッダーに UTF-8 フラグに相当するものすら持たないので、
+//! 同じ救済が要る。ただし**既定は設定値ではない**——実在する LZH はほぼ日本語圏の道具で
+//! 作られており、閲覧者の ACP が 1252 でも CP932 が当たる。そこで形式側が
+//! [`ArchiveProvider::filename_code_page_default`] で自分の既定を申告し、
+//! [`code_page_for_format`](ArchiveEncoding::code_page_for_format) が
+//! **上書き → 形式の既定 → 設定**の順に落とす。ここを 1 か所にしてあるので、復号に使う値と
+//! ポップアップの「既定」表示が割れない。
+//!
+//! [`ArchiveProvider::filename_code_page_default`]:
+//!     crate::domain::archive_provider::ArchiveProvider::filename_code_page_default
+//!
 //! # 物理アーカイブ単位
 //!
 //! 上書きの単位は**物理ファイルとして存在するアーカイブ**である。書庫内書庫（ネスト）は
@@ -146,9 +159,29 @@ impl ArchiveEncoding {
     }
 
     /// `archive_path` のエントリ名を復号するコードページ。**閲覧側と展開側の唯一の決定点**。
+    ///
+    /// 形式ごとの既定を持たない形式（ZIP）用の入口。持つ形式は
+    /// [`code_page_for_format`](Self::code_page_for_format) を使う。
     pub fn code_page_for(&self, archive_path: &Path) -> u32 {
+        self.code_page_for_format(archive_path, None)
+    }
+
+    /// 形式の既定（[`ArchiveProvider::filename_code_page_default`]）を踏まえた決定点（#1633）。
+    ///
+    /// 優先順は **書庫ごとの上書き → 形式の既定 → 設定 `zip_filename_encoding`**。
+    /// 形式の既定を設定より優先するのは、それが「閲覧者の環境ではなく書庫の出自で決まる」と
+    /// 申告された値だからである（LZH の CP932）。利用者が明示的に選んだ上書きだけがそれを覆す。
+    ///
+    /// [`ArchiveProvider::filename_code_page_default`]:
+    ///     crate::domain::archive_provider::ArchiveProvider::filename_code_page_default
+    pub fn code_page_for_format(&self, archive_path: &Path, format_default: Option<u32>) -> u32 {
         self.override_for(archive_path)
-            .unwrap_or(self.default_code_page)
+            .unwrap_or_else(|| self.effective_default(format_default))
+    }
+
+    /// 上書きが無いときに使う値。指定ポップアップの「既定」表示もここを引く（#1633）。
+    pub fn effective_default(&self, format_default: Option<u32>) -> u32 {
+        format_default.unwrap_or(self.default_code_page)
     }
 
     /// `archive_path` に手動指定があればその値（無ければ `None`）。
@@ -192,7 +225,7 @@ impl Default for ArchiveEncoding {
     /// 設定なしで構築されるテスト・後方互換用フォールバック。ZIP のエントリ名を UTF-8 として
     /// 扱う（閲覧側 `ZipArchiveProvider::default` / 展開側 `LocalFileSystem::new` と同じ既定）。
     fn default() -> Self {
-        Self::new(crate::infrastructure::zip_utils::CP_UTF8)
+        Self::new(crate::infrastructure::code_page::CP_UTF8)
     }
 }
 
@@ -256,6 +289,53 @@ mod tests {
         // 解除も綴り違いで効く（片方の綴りの項目だけが残らない）。
         encoding.set_override(&PathBuf::from(r"C:\TEMP\A.ZIP"), None);
         assert_eq!(encoding.override_for(Path::new(r"C:\Temp\A.zip")), None);
+    }
+
+    /// **形式が既定を申告したら、設定 `zip_filename_encoding` より優先する**（#1633）。
+    ///
+    /// LZH は閲覧者の ACP ではなく CP932 が既定。設定値を優先すると、非日本語環境では
+    /// 従来（Shift_JIS 決め打ち）読めていた書庫が既定で化ける。
+    #[test]
+    fn a_format_default_wins_over_the_setting() {
+        let encoding = ArchiveEncoding::new(1252);
+
+        assert_eq!(
+            encoding.code_page_for_format(Path::new(r"C:\a.lzh"), Some(932)),
+            932
+        );
+        assert_eq!(encoding.effective_default(Some(932)), 932);
+
+        // 申告しない形式（ZIP）は設定値のまま。`code_page_for` は申告なしと同じ答えを返す。
+        assert_eq!(
+            encoding.code_page_for_format(Path::new(r"C:\a.zip"), None),
+            1252
+        );
+        assert_eq!(
+            encoding.effective_default(None),
+            encoding.default_code_page()
+        );
+        assert_eq!(
+            encoding.code_page_for(Path::new(r"C:\a.zip")),
+            encoding.code_page_for_format(Path::new(r"C:\a.zip"), None)
+        );
+    }
+
+    /// **利用者が選んだ上書きは形式の既定も覆す**（#1633）。覆せないと、CP932 以外で作られた
+    /// LZH を読み替える手段が無くなる。
+    #[test]
+    fn an_override_wins_over_the_format_default() {
+        let encoding = ArchiveEncoding::new(1252);
+        encoding.set_override(Path::new(r"C:\cn.lzh"), Some(936));
+
+        assert_eq!(
+            encoding.code_page_for_format(Path::new(r"C:\cn.lzh"), Some(932)),
+            936
+        );
+        assert_eq!(
+            encoding.code_page_for_format(Path::new(r"C:\jp.lzh"), Some(932)),
+            932,
+            "ほかの書庫は形式の既定のまま"
+        );
     }
 
     /// 既定と同じ値を**明示的に選んだ**状態は、指定なしと区別して覚える。

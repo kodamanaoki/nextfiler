@@ -680,7 +680,7 @@ mod tests {
     use super::*;
     use crate::domain::archive_provider::ArchiveProvider;
     use crate::domain::file_system::ProgressInfo;
-    use crate::infrastructure::zip_utils::CP_UTF8;
+    use crate::infrastructure::code_page::CP_UTF8;
     use crate::tests::zip_fixtures::{
         CP437_HYOU_DIR, CP437_NIHONGO_TXT, SJIS_HYOU, SJIS_NIHONGO_TXT,
         make_zip_with_raw_entry_names,

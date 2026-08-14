@@ -66,7 +66,10 @@ impl ArchiveEncodingController {
         };
 
         let current = state.services.archive_encoding.override_for(&archive);
-        let Some(index) = Self::show_encoding_menu(state, window, &archive, current) else {
+        let default_code_page = Self::default_for_display(state, &archive);
+        let Some(index) =
+            Self::show_encoding_menu(state, window, &archive, current, default_code_page)
+        else {
             return;
         };
         let Some(choice) = Self::code_page_for_index(index) else {
@@ -149,6 +152,28 @@ impl ArchiveEncodingController {
             .is_some_and(|provider| provider.uses_filename_code_page())
     }
 
+    /// ポップアップの先頭「既定」に併記するコードページ（#1633）。
+    ///
+    /// **復号側と同じ規則で決める**——形式が既定を申告していればそれ、無ければ設定
+    /// `zip_filename_encoding`（[`ArchiveEncoding::effective_default`]）。ここだけ設定値を
+    /// 直接見ると、LZH で「既定 (1252)」と出しながら CP932 で読む状態になり、利用者は何を
+    /// 選び直せばよいか判断できない。
+    ///
+    /// [`ArchiveEncoding::effective_default`]:
+    ///     crate::application::archive_encoding::ArchiveEncoding::effective_default
+    pub(crate) fn default_for_display(state: &WindowState, archive: &Path) -> u32 {
+        let format_default = state
+            .services
+            .archive_providers
+            .iter()
+            .find(|provider| provider.supports(archive))
+            .and_then(|provider| provider.filename_code_page_default());
+        state
+            .services
+            .archive_encoding
+            .effective_default(format_default)
+    }
+
     /// ポップアップの並び順 index を指定へ写す（#1502）。
     ///
     /// 先頭は「既定に戻す」なので `Some(None)`、以降が [`MENU_CANDIDATES`] の並び。範囲外
@@ -172,12 +197,12 @@ impl ArchiveEncodingController {
         window: HWND,
         archive: &Path,
         current: Option<u32>,
+        default_code_page: u32,
     ) -> Option<usize> {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::components::popup_menu::MenuPopupStyle;
 
         let anchor = Self::popup_anchor(state, window);
-        let default_code_page = state.services.archive_encoding.default_code_page();
         let name = archive
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -534,6 +559,62 @@ mod tests {
             None,
             "候補の外は何もしない"
         );
+    }
+
+    /// **ポップアップの「既定」は、その書庫を実際に読む値と一致する**（#1633）。
+    ///
+    /// LZH は設定 `zip_filename_encoding` ではなく形式の既定（CP932）で読む。表示だけ設定値を
+    /// 見ていると「既定 (1252)」と出しながら CP932 で読むことになり、化けていない名前を見て
+    /// 「1252 が効いている」と誤解させる。判定材料は**復号側と同じ provider の申告**。
+    #[test]
+    fn the_popup_default_is_the_value_the_archive_is_read_with() {
+        use crate::application::archive_encoding::ArchiveEncoding;
+        use crate::infrastructure::lzh_provider::LzhArchiveProvider;
+        use crate::infrastructure::sevenz_provider::SevenZArchiveProvider;
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        // 設定は 1252（非日本語環境）。本番と同じく 1 つの解決器を provider と共有する。
+        let encoding = Arc::new(ArchiveEncoding::new(1252));
+        state.services.archive_encoding = encoding.clone();
+        state.services.archive_providers = vec![
+            Arc::new(ZipArchiveProvider::new(encoding.clone())),
+            Arc::new(LzhArchiveProvider::new(encoding.clone())),
+            Arc::new(SevenZArchiveProvider),
+        ];
+
+        let lzh = Path::new(r"C:\work\old.lzh");
+        let zip = Path::new(r"C:\work\new.zip");
+
+        assert_eq!(
+            ArchiveEncodingController::default_for_display(&state, lzh),
+            932,
+            "LZH の既定は設定値ではなく形式の申告"
+        );
+        assert_eq!(
+            ArchiveEncodingController::default_for_display(&state, zip),
+            1252,
+            "ZIP は申告しないので設定値が既定"
+        );
+
+        // 導線の出し分けも provider の申告どおり（LZH でも開ける・7z では開かない）。
+        assert!(ArchiveEncodingController::uses_code_page(&state, lzh));
+        assert!(ArchiveEncodingController::uses_code_page(&state, zip));
+        assert!(!ArchiveEncodingController::uses_code_page(
+            &state,
+            Path::new(r"C:\work\a.7z")
+        ));
+
+        // 上書きは表示ではなくチェック位置に出る（「既定」は既定のまま）。
+        encoding.set_override(lzh, Some(65001));
+        assert_eq!(
+            ArchiveEncodingController::default_for_display(&state, lzh),
+            932
+        );
+        assert_eq!(encoding.override_for(lzh), Some(65001));
     }
 
     /// 候補に無いコードページ（設定ファイルへ手で書いた値）でも表示名が作れること。

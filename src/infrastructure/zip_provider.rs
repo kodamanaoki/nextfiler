@@ -1,6 +1,7 @@
 use crate::application::archive_encoding::ArchiveEncoding;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::code_page;
 use crate::infrastructure::zip_utils;
 use std::collections::HashMap;
 use std::fs::File;
@@ -79,7 +80,7 @@ impl Default for ZipArchiveProvider {
     /// 設定なしで構築されるテスト・後方互換用フォールバック。
     /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
     fn default() -> Self {
-        Self::with_code_page(zip_utils::CP_UTF8)
+        Self::with_code_page(code_page::CP_UTF8)
     }
 }
 

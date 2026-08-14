@@ -1,13 +1,6 @@
+use crate::infrastructure::code_page;
 use crate::infrastructure::dos_time;
 use std::time::SystemTime;
-
-/// UTF-8 を表す Windows コードページ番号 (`CP_UTF8`)。
-///
-/// 設定 `zip_filename_encoding` が未確定のときのフォールバック値。閲覧側
-/// ([`ZipArchiveProvider`](crate::infrastructure::zip_provider::ZipArchiveProvider)) と展開側
-/// ([`LocalFileSystem`](crate::infrastructure::local_filesystem::LocalFileSystem)) の双方が
-/// 使うため、`decode_entry_name` と同じ場所に 1 つだけ置く。
-pub const CP_UTF8: u32 = 65001;
 
 /// ZIPのエントリ名からMacOS固有のメタデータ（__MACOSX/等）かどうかを判定する
 pub fn is_macosx_metadata(name: &str) -> bool {
@@ -39,34 +32,7 @@ pub fn decode_entry_name(raw: &[u8], decoded_by_zip: &str, code_page: u32) -> St
         return decoded_by_zip.to_string();
     }
     // UTF-8 フラグ OFF: 設定コードページで再復号
-    decode_with_code_page(raw, code_page)
-}
-
-/// 指定された Windows コードページのバイト列を UTF-8 文字列に変換する。
-fn decode_with_code_page(bytes: &[u8], code_page: u32) -> String {
-    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
-
-    if bytes.is_empty() {
-        return String::new();
-    }
-
-    unsafe {
-        let wide_len =
-            MultiByteToWideChar(code_page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
-        if wide_len <= 0 {
-            return String::from_utf8_lossy(bytes).to_string();
-        }
-
-        let mut wide_buf = vec![0u16; wide_len as usize];
-        MultiByteToWideChar(
-            code_page,
-            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
-            bytes,
-            Some(&mut wide_buf),
-        );
-
-        String::from_utf16_lossy(&wide_buf)
-    }
+    code_page::decode(raw, code_page)
 }
 
 /// ZIP のエントリ名がディレクトリを表すか（末尾が `/` または `\`）。
@@ -101,6 +67,7 @@ pub fn zip_datetime_to_system_time(dt: zip::DateTime) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::code_page::CP_UTF8;
     use chrono::{Datelike, Timelike};
     use zip::DateTime;
 
