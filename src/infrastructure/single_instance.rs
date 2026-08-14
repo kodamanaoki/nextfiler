@@ -76,6 +76,79 @@ pub fn absolutize_arg(path: PathBuf) -> PathBuf {
     full_path_name(&path).unwrap_or(path)
 }
 
+/// 引用符に食われたパス区切りと**引数の境界**を復元する（#1641）。1 引数が複数へ割れうる。
+///
+/// `nextfiler.exe "C:\"` のように**末尾がパス区切りのパスを引用符で囲んで**渡されると、
+/// `CommandLineToArgvW`（[`std::env::args_os`] の解釈規則）は `\"` を「引用符そのもの」と
+/// 読む。[`jump_list::quote_argument`] が末尾の `\` を 2 倍にしているのと同じ規則の、
+/// **書き手が自分でないぶん手が出せない側**。
+///
+/// [`jump_list::quote_argument`]: crate::infrastructure::jump_list
+///
+/// 壊れるのは末尾の区切りだけではない。**引用が閉じないまま次の引数を巻き込む**ので、
+/// 区切りごと 1 引数へ融合する（2026-08-14 に `CommandLineToArgvW` へ直接食わせて実測）:
+///
+/// | 生のコマンドライン | 実際の argv |
+/// | --- | --- |
+/// | `"C:\"` | `C:"` |
+/// | `"C:\" "D:\data"` | `C:" D:\data`（1 引数） |
+/// | `"C:\" "D:\" "E:\x"` | `C:" D:"` と `E:\x` |
+/// | `"C:\My Dir\" "D:\x"` | `C:\My Dir" D:\x`（1 引数） |
+///
+/// したがって「末尾の `"` を戻す」だけでは足りず、**`"` の位置で割り直す**。`"` は
+/// 「元は `\` + 引数の区切り」だった跡なので、各断片へ `\` を戻し、続く空白を区切りとして落とす。
+///
+/// 引数の中の `"` は誤りだと**一意に決まる**——Windows のファイル名は `"` を使えないので、
+/// `"` を含む argv 要素は上の変換を経たものしかない。リモートの正規 URL もこの位置に生の `"` を
+/// 持たない（パーセントエンコードされる）。`"` を含まない引数は一切触らない。
+///
+/// **[`absolutize_arg`] より前**に行う必要がある。`C:"` は「ドライブ相対」に見えるため、
+/// 先に `GetFullPathNameW` へ渡すとカレントディレクトリ基準で解決され、**まったく別の場所**が
+/// 開く（実際、`C:\` を開いたつもりが worktree のディレクトリが開いた）。
+fn repair_shell_quoted_paths(path: PathBuf) -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    // `CommandLineToArgvW` が引数の区切りとみなす空白（空白とタブ）。
+    const DELIMITERS: [u16; 2] = [b' ' as u16, b'\t' as u16];
+
+    // UTF-16 単位で見るのは、`to_string_lossy` が非 UTF-8 のパスを潰すため（#1563）。
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if !units.contains(&QUOTE) {
+        return vec![path];
+    }
+
+    let pieces: Vec<&[u16]> = units.split(|unit| *unit == QUOTE).collect();
+    let last = pieces.len() - 1;
+    let mut out = Vec::with_capacity(pieces.len());
+    for (index, piece) in pieces.iter().enumerate() {
+        // 融合した引数では、`"` の**直後**に元の区切り（空白）が残っている。落としてよいのは
+        // そこだけ——**先頭の断片は最初の `"` より前、つまり元のパスそのもの**なので、
+        // 先頭の空白はファイル名の一部（Windows は先頭の空白を持つ名前を作れる）。
+        // ここを一律に trim すると、`" foo\"` が `foo\` になって別の場所を開く（PR#1642 レビュー）。
+        let piece = if index == 0 {
+            &piece[..]
+        } else {
+            let start = piece
+                .iter()
+                .position(|unit| !DELIMITERS.contains(unit))
+                .unwrap_or(piece.len());
+            &piece[start..]
+        };
+        if piece.is_empty() {
+            continue;
+        }
+        let mut restored = piece.to_vec();
+        // 最後の断片の後ろには `"` が無い＝区切りを食われていないので、`\` は戻さない。
+        if index != last {
+            restored.push(BACKSLASH);
+        }
+        out.push(PathBuf::from(OsString::from_wide(&restored)));
+    }
+    out
+}
+
 /// argv / IPC の引数が「ローカルの物理パスではない」形か。
 ///
 /// スキーム付き（`https://` / `sftp://` / `wsl://` …。判定は [`is_pseudo_root_path`]）と
@@ -228,16 +301,29 @@ where
 }
 
 /// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
-///
-/// 分類の前に [`absolutize_arg`] で完全修飾パスへ揃える（自プロセスで起動する場合も、
-/// 第 1 インスタンスへ転送する場合も、送り側のこの時点で解決しておく必要がある）。
 pub fn command_from_args() -> IpcCommand {
-    let paths: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
+    classify_paths(normalize_args(std::env::args_os().skip(1)), |p| p.is_dir())
+}
+
+/// argv（実行ファイル名を除く）を、[`IpcCommand`] へ載せられるパス列へ正規化する。
+///
+/// 順序が要件になっている:
+///
+/// 1. [`repair_shell_quoted_paths`] — 引用符に食われたパス区切りと引数の境界を戻す。
+///    **1 引数が複数へ割れうる**ので、後段の 1 対 1 変換より前に置く。
+/// 2. [`absolutize_arg`] — 完全修飾パスへ揃える（自プロセスで起動する場合も、第 1 インスタンスへ
+///    転送する場合も、送り側のこの時点で解決しておく必要がある）。
+///
+/// argv の入口をこの 1 本に閉じてあるのは、**片方だけ通す経路を作らせない**ため。
+pub fn normalize_args<I>(args: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    args.into_iter()
         .map(PathBuf::from)
+        .flat_map(repair_shell_quoted_paths)
         .map(absolutize_arg)
-        .collect();
-    classify_paths(paths, |p| p.is_dir())
+        .collect()
 }
 
 #[cfg(test)]
@@ -555,6 +641,152 @@ mod tests {
                 virtual_path_from_arg(&abs, no_archives)
             );
         }
+    }
+
+    /// 生のコマンドラインを**本物の `CommandLineToArgvW`**（`std::env::args_os` の下回り）で
+    /// 分割する（実行ファイル名は除く）。
+    ///
+    /// 分割規則を自分で書き写すと、**壊れ方の理解が間違っていても緑になる**。実際の壊れ方は
+    /// 「末尾の `"` が残る」だけではなく「引用が閉じず次の引数を巻き込む」で、後者は写経では
+    /// 出てこなかった（PR#1642 のレビュー指摘）。OS に分割させれば、その取り違えごと落ちる。
+    fn tokenize_command_line(command_line: &str) -> Vec<std::ffi::OsString> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+        let wide: Vec<u16> = command_line
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut count = 0i32;
+        // SAFETY: `wide` は NUL 終端済み。返る配列は `count` 個の有効な NUL 終端文字列。
+        unsafe {
+            let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
+            assert!(!argv.is_null(), "CommandLineToArgvW が失敗した");
+            (1..count as usize)
+                .map(|i| {
+                    let arg = *argv.add(i);
+                    let mut len = 0usize;
+                    while *arg.0.add(len) != 0 {
+                        len += 1;
+                    }
+                    OsString::from_wide(std::slice::from_raw_parts(arg.0, len))
+                })
+                .collect()
+        }
+    }
+
+    /// [`tokenize_command_line`] の結果を [`normalize_args`]（復元 + 完全修飾）へ通す。
+    fn paths_from_command_line(command_line: &str) -> Vec<PathBuf> {
+        normalize_args(tokenize_command_line(command_line))
+    }
+
+    /// **引用符に食われたパス区切りと引数の境界を戻す**（#1641）。
+    ///
+    /// 送り手（シェルの verb 登録など）は `%1` を置換するときにエスケープしないので、
+    /// 末尾が区切りのパスを引用符で囲むと `\"` が「引用符そのもの」と読まれる。戻さないと
+    /// `C:"` は「ドライブ相対」に見え、`GetFullPathNameW` がカレントディレクトリ基準で解決して
+    /// **まったく別の場所**を開く（実機で踏んだ症状そのもの）。
+    #[test]
+    fn quoted_trailing_separators_survive_tokenization() {
+        // 1 引数。末尾の区切りだけが食われる。
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "C:\""#),
+            vec![PathBuf::from(r"C:\")]
+        );
+        // **2 引数が 1 つへ融合する**（引用が閉じないまま次を巻き込む）。境界ごと戻す。
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "C:\" "D:\data""#),
+            vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\data")]
+        );
+        // 融合が連鎖する形。
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "C:\" "D:\" "E:\x""#),
+            vec![
+                PathBuf::from(r"C:\"),
+                PathBuf::from(r"D:\"),
+                PathBuf::from(r"E:\x")
+            ]
+        );
+        // 空白を含むパスでも境界を取り違えない（区切りは食われた `"` の直後にある）。
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "C:\My Dir\" "D:\x""#),
+            vec![PathBuf::from(r"C:\My Dir\"), PathBuf::from(r"D:\x")]
+        );
+        // UNC の共有ルート。
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "\\server\share\""#),
+            vec![PathBuf::from(r"\\server\share\")]
+        );
+    }
+
+    /// 生のコマンドラインを本物の `CommandLineToArgvW` で分割し、**復元だけ**を通した結果を返す。
+    ///
+    /// [`paths_from_command_line`] と違い [`absolutize_arg`] を通さないので、カレントディレクトリに
+    /// 依存せず相対パスのまま照合できる。
+    fn repaired_from_command_line(command_line: &str) -> Vec<PathBuf> {
+        tokenize_command_line(command_line)
+            .into_iter()
+            .map(PathBuf::from)
+            .flat_map(repair_shell_quoted_paths)
+            .collect()
+    }
+
+    /// **先頭の断片の空白は落とさない**（PR#1642 レビュー指摘）。
+    ///
+    /// 区切りの空白が残るのは食われた `"` の**後ろ**の断片だけで、先頭の断片は最初の `"` より前
+    /// ——つまり元のパスそのもの。Windows は先頭に空白を持つ名前を作れるので、ここを trim すると
+    /// ` foo` が `foo` になり、**別の場所**を開く。
+    #[test]
+    fn a_leading_space_in_the_first_piece_is_part_of_the_name() {
+        assert_eq!(
+            repaired_from_command_line("app.exe \" foo\\\""),
+            vec![PathBuf::from(" foo\\")]
+        );
+        // 融合したときも、先頭の断片だけは保たれる（2 つ目以降は区切りを落とす）。
+        assert_eq!(
+            repaired_from_command_line("app.exe \" foo\\\" \"C:\\x\""),
+            vec![PathBuf::from(" foo\\"), PathBuf::from(r"C:\x")]
+        );
+    }
+
+    /// 壊れていない引数は素通し。**`"` を含まない引数には一切触らない**という契約。
+    #[test]
+    fn well_formed_arguments_are_untouched() {
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "C:\a" "C:\b""#),
+            vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
+        );
+        assert_eq!(
+            paths_from_command_line(r#"app.exe "C:\My Documents\report.txt""#),
+            vec![PathBuf::from(r"C:\My Documents\report.txt")]
+        );
+        for p in [
+            r"C:\Windows\notepad.exe",
+            r"\\server\share\f.txt",
+            "gdrive://root",
+            "shell:Desktop",
+        ] {
+            assert_eq!(
+                repair_shell_quoted_paths(PathBuf::from(p)),
+                vec![PathBuf::from(p)],
+                "{p}"
+            );
+        }
+    }
+
+    /// 戻したドライブルートが「開ける場所」として扱われること。ここまで繋がって初めて
+    /// `nextfiler.exe "C:\"` がドライブルートを開く（戻すだけでは分類の先で落ちうる）。
+    #[test]
+    fn repaired_drive_root_opens_itself() {
+        let repaired = paths_from_command_line(r#"app.exe "C:\""#);
+        assert_eq!(
+            classify_paths(repaired.clone(), |p| p.as_path() == Path::new(r"C:\")),
+            IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\")])
+        );
+        let (open, name) = show_items_target(&repaired[0], no_archives);
+        assert_eq!(open, VirtualPath::from_physical(PathBuf::from(r"C:\")));
+        assert_eq!(name, None);
     }
 
     /// 完全修飾済みの絶対パス・UNC はそのまま。
