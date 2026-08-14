@@ -46,10 +46,9 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn,
-    FrameRect, GetDC, GetObjectW, HBITMAP, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT,
-    PS_SOLID, Polygon, Polyline, ReleaseDC, SRCCOPY, STRETCH_HALFTONE, ScreenToClient,
-    SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
-    TRANSPARENT,
+    FrameRect, GetObjectW, HBITMAP, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
+    Polygon, Polyline, SRCCOPY, STRETCH_HALFTONE, ScreenToClient, SelectClipRgn, SelectObject,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
 };
 use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Controls::{
@@ -83,6 +82,7 @@ mod dnd;
 mod group_focus;
 mod inline_edit;
 mod input;
+mod label_layout;
 mod node_ops;
 mod placeholder;
 mod ports;
@@ -171,8 +171,8 @@ const COL_MIN_WIDTH: i32 = 40;
 // ランプ（#670）とユーザー指定フォントで変わる。96 DPI 基準の定数を DPI 倍する形にすると、
 // 行高が変わった時点で追随できず——実際 #535 当時のフォント（行高 15px）の 2 行ぶんだった 34px
 // が Body 14px（行高 19px）に合わなくなり、折り返した名前が枠の下端で縦に切られていた。
-// 実測した行高（[`crate::presentation::text_draw::line_height`]）を [`ViewState::label_line_height`]
-// が持ち回り、ラベル枠・セル高・インラインリネームの `EDIT` はそこから導く。
+// 実測した行高（[`crate::presentation::text_draw::line_height`]）を [`ViewState::label`] が
+// 持ち回り、ラベル枠・セル高・インラインリネームの `EDIT` はそこから導く。
 /// サムネイル枠の左右の余白（片側）。
 const GRID_CELL_SIDE_PADDING: i32 = 12;
 /// サムネイル枠の上端の余白。
@@ -494,7 +494,7 @@ impl IconSize {
     }
 
     /// グリッド 1 セルの高さ（**スケール後の実 px**）。上余白＋サムネイル枠＋間隔＋ラベル領域＋
-    /// 下余白で、ラベル領域は実測したフォント 1 行ぶん（`label_line_height`・#1624）。
+    /// 下余白で、ラベル領域は実測したフォント 1 行ぶん（`LabelLayout::line_height`・#1624）。
     ///
     /// ここだけ 96 DPI 基準を返さないのは、行高が DPI 倍で導けないため（[`ViewState`] が
     /// [`crate::presentation::text_draw::line_height`] で実測して配る）。**引数で受けることで、
@@ -716,13 +716,17 @@ struct ViewState {
     inactive_dim: u8,
     /// 描画フォント（本ビューが所有・破棄する）。
     font: HFONT,
-    /// [`font`](Self::font) の 1 行の高さ（実 px・#1624）。フォントを作った直後に実測して持ち回り、
-    /// グリッドのラベル枠・セル高・インラインリネームの `EDIT` 高がここから導かれる。
+    /// [`font`](Self::font) 1 世代ぶんのラベルのレイアウト値——1 行の高さ（実 px・#1624）と
+    /// 中間省略の結果キャッシュ（#1625）。グリッドのラベル枠・セル高・インラインリネームの
+    /// `EDIT` 高が行高から導かれる。
     ///
     /// 96 DPI 基準の定数を持たないのは、行高がタイプランプ（#670）とユーザー指定フォント
     /// （`Theme::font_family` / `font_size`）で変わり、DPI 倍では導けないため。フォントを差し替える
-    /// 経路（生成・テーマ適用・DPI 変更）は必ずここも更新する。
-    label_line_height: i32,
+    /// 経路（生成・テーマ適用・DPI 変更）は [`LabelLayout::for_font`] を呼び直すしかないので、
+    /// 旧フォントで詰めた文字列が残ることは起こらない（[`label_layout`] の型で担保）。
+    ///
+    /// [`LabelLayout::for_font`]: label_layout::LabelLayout::for_font
+    label: label_layout::LabelLayout,
     /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
     image_list: HIMAGELIST,
     /// カスタムアイコン（クラウドルートの SVG 等）専用の独立イメージリスト。
@@ -1106,7 +1110,7 @@ fn sync_grid_layout(state: &mut ViewState) {
         state.layouter.set_grid_metrics(grid_metrics(
             state.dpi,
             state.icon_size,
-            state.label_line_height,
+            state.label.line_height(),
         ));
         state.layouter.set_viewport_width(state.client_width);
     } else {
@@ -1183,7 +1187,7 @@ fn apply_display_geometry(
         want_location,
         state.visible_columns.as_deref(),
         icon_size,
-        state.label_line_height,
+        state.label.line_height(),
     );
     // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
     apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
@@ -1375,14 +1379,14 @@ impl ItemListView {
         // アイコンサイズは既定（中）で作り、保存値の復元は seed_roles_updater_for_pane が行う（#883）。
         // グリッドのセル高はフォントの行高から導く（#1624）ため、フォントを先に作って実測する。
         let font = create_font(theme, dpi)?;
-        let label_line_height = measure_line_height(font);
+        let label = label_layout::LabelLayout::for_font(font);
         let metrics = build_metrics_for(
             mode,
             dpi,
             false,
             None,
             IconSize::default(),
-            label_line_height,
+            label.line_height(),
         );
         let headers = metrics
             .columns
@@ -1403,7 +1407,7 @@ impl ItemListView {
             palette: Palette::from_tokens(theme.colors()),
             inactive_dim: 0,
             font,
-            label_line_height,
+            label,
             image_list: icon_helper::get_system_image_list(true),
             custom_image_list: None,
             svg_icon_cache: HashMap::new(),
@@ -1507,7 +1511,7 @@ impl ItemListView {
                 want_location,
                 state.visible_columns.as_deref(),
                 state.icon_size,
-                state.label_line_height,
+                state.label.line_height(),
             );
             apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
             state.headers = metrics
@@ -1644,12 +1648,15 @@ impl ItemListView {
 
         // フォントは幾何より先に差し替える（#1624）。グリッドのセル高・ラベル枠は行高から
         // 導くので、旧フォントの行高で metrics を作ると新しいフォントと 1 世代ずれる。
+        // `LabelLayout` を作り直すことで中間省略のキャッシュ（#1625）も同時に空になる
+        // ——旧フォントで詰めた文字列を新フォントで描くと、`DT_END_ELLIPSIS` が拡張子を食う。
+        // フォントの生成に失敗したときは差し替えないので、キャッシュもそのままで正しい。
         if let Ok(font) = create_font(theme, dpi) {
             let old = std::mem::replace(&mut state.font, font);
             unsafe {
                 let _ = DeleteObject(old.into());
             }
-            state.label_line_height = measure_line_height(state.font);
+            state.label = label_layout::LabelLayout::for_font(state.font);
         }
 
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
@@ -1661,7 +1668,7 @@ impl ItemListView {
             state.show_location,
             state.visible_columns.as_deref(),
             state.icon_size,
-            state.label_line_height,
+            state.label.line_height(),
         );
         // 列幅の上書き（#834）は 96dpi 論理 px。新 DPI で換算し直して維持する。
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, dpi);
@@ -1945,27 +1952,6 @@ fn create_font(theme: &Theme, dpi: u32) -> Result<HFONT, windows::core::Error> {
         Err(windows::core::Error::from_thread())
     } else {
         Ok(font)
-    }
-}
-
-/// `font` を選択したときの 1 行の高さを実測する（#1624）。
-///
-/// 画面 DC で測る。フォントが同じなら描画先の DC（`WM_PAINT` のメモリ DC）と同じ値になる
-/// ——行高はフォントの `TEXTMETRIC` そのもので、DC の種類には依らない。**フォントを作る箇所と
-/// 対にして呼ぶ**（[`ViewState::label_line_height`] が古いままだとラベル枠だけ旧フォントの
-/// 行高で残る）。
-fn measure_line_height(font: HFONT) -> i32 {
-    unsafe {
-        let hdc = GetDC(None);
-        if hdc.is_invalid() {
-            // 取れない場合でもセル高が潰れないよう 1 を返す（呼び出し側で `max(1)`）。
-            return 1;
-        }
-        let old = SelectObject(hdc, HGDIOBJ(font.0));
-        let h = crate::presentation::text_draw::line_height(hdc);
-        SelectObject(hdc, old);
-        ReleaseDC(None, hdc);
-        h
     }
 }
 
