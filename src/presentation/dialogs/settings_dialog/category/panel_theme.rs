@@ -39,8 +39,9 @@ const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
 const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, 460, 20);
 const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, 460, 24);
 const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, 460, 24);
-// 説明は 3 行ぶん取る（最も嵩む言語で決める。#1375 の watch パネルと同じ見積もり）。
-const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, 460, 68);
+// 説明は **4 行ぶん**取る。高さは最も嵩む言語で決める（#1375 の watch パネルと同じ見積もり）
+// ——日本語は 2 行で収まるが、英語は 1 行あたりの文字数が多いぶん行数が増える。
+const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, 460, 88);
 
 const THEME_IDS: [i32; 7] = [
     ID_RADIO_THEME_SYSTEM,
@@ -115,8 +116,9 @@ pub fn create(
         .id(ID_RADIO_THEME_DARK)
         .build()?;
 
-    // 描画効果の手動 OFF（#1421）。ラジオのグループはここで切る（`WS_GROUP` を付けないと
-    // 矢印キーの巡回にチェックボックスまで巻き込まれる）。
+    // 描画効果の手動 OFF（#1421）。ラジオのグループは**次に `WS_GROUP` を持つコントロール**まで
+    // 続くので、下の `backdrop` チェックボックスに `WS_GROUP` を付けて切る。付け忘れると
+    // 矢印キーの巡回にチェックボックスまで巻き込まれる（STATIC のラベルは巡回の対象外）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-effects-label"))
         .rect(
