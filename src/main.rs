@@ -190,7 +190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 指定 UI の 3 者へ同じ `Arc` を渡す。
     let zip_code_page = config
         .zip_filename_encoding
-        .unwrap_or(nextfiler::infrastructure::zip_utils::CP_UTF8);
+        .unwrap_or(nextfiler::infrastructure::code_page::CP_UTF8);
     let archive_encoding =
         Arc::new(nextfiler::application::archive_encoding::ArchiveEncoding::new(zip_code_page));
 
@@ -210,7 +210,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lz4_provider = Arc::new(Lz4ArchiveProvider);
     let cab_provider = Arc::new(CabArchiveProvider);
     let iso_provider = Arc::new(IsoArchiveProvider);
-    let lzh_provider = Arc::new(LzhArchiveProvider);
+    // LZH もエントリ名の文字コードを書庫の中に持たないので、同じ解決器を配る（#1633）。
+    // 既定は設定値ではなく provider が申告する CP932（`LZH_DEFAULT_CODE_PAGE`）。
+    let lzh_provider = Arc::new(LzhArchiveProvider::new(archive_encoding.clone()));
     let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
         zip_provider,
         sevenz_provider,

@@ -1,45 +1,93 @@
+use crate::application::archive_encoding::ArchiveEncoding;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::AppError;
+use crate::infrastructure::code_page::CodePageDecoder;
 use crate::infrastructure::dos_time;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 // delharc extra header type identifiers
 const EXT_HEADER_FILENAME: u8 = 0x01;
 const EXT_HEADER_PATH: u8 = 0x02;
 
-#[derive(Default)]
-pub struct LzhArchiveProvider;
+/// 上書きが無いときに LZH のエントリ名を読むコードページ（#1633）。
+///
+/// **設定 `zip_filename_encoding`（＝閲覧者の ACP）へ落とさない。** LZH ヘッダーは ZIP の
+/// UTF-8 フラグに相当するものを持たず、実在する書庫はほぼ日本語圏の道具で作られた CP932。
+/// 閲覧者の環境が 1252 でも既定は CP932 が正しい（[`ArchiveProvider::filename_code_page_default`]
+/// の doc を参照）。ほかの文字コードで作られた書庫は書庫ごとの指定（#1502）で読み替える。
+pub const LZH_DEFAULT_CODE_PAGE: u32 = 932;
 
-/// LZH ヘッダーのファイル名バイト列を文字列にデコードする。
-/// まず UTF-8 を試み、失敗した場合は CP932 (Shift-JIS) にフォールバックする。
-fn decode_filename(raw: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(raw) {
-        return s.to_string();
+pub struct LzhArchiveProvider {
+    /// エントリ名の復号に使うコードページの決定点（#1502 / #1633）。
+    ///
+    /// **1 つの値ではなく解決器を持つ**。書庫ごとの上書きがあるため、コードページは
+    /// 「どの書庫を開いているか」で決まる。アプリで唯一の [`ArchiveEncoding`] を受け取る。
+    encoding: Arc<ArchiveEncoding>,
+    /// 上書きが無いときの値。本番は [`LZH_DEFAULT_CODE_PAGE`]。
+    default_code_page: u32,
+}
+
+impl LzhArchiveProvider {
+    pub fn new(encoding: Arc<ArchiveEncoding>) -> Self {
+        Self {
+            encoding,
+            default_code_page: LZH_DEFAULT_CODE_PAGE,
+        }
     }
-    let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(raw);
-    decoded.into_owned()
+
+    /// 上書きの無い書庫を固定のコードページで読む provider（テスト用の近道）。
+    ///
+    /// 申告（[`ArchiveProvider::filename_code_page_default`]）も同じ値を返すので、復号と
+    /// 「既定」の表示は本番と同じく一致する。
+    pub fn with_code_page(code_page: u32) -> Self {
+        Self {
+            encoding: Arc::new(ArchiveEncoding::default()),
+            default_code_page: code_page,
+        }
+    }
+
+    /// `archive_path` のエントリ名を復号する復号器。
+    ///
+    /// **呼び出しごとに 1 度だけ作る**（エントリごとではない）。先行バイト範囲の取得も
+    /// 上書き表の引き当ても、1 回の列挙で 1 度で足りる。
+    ///
+    /// 形式の既定は**申告と同じ式**（[`ArchiveProvider::filename_code_page_default`]）から取る。
+    /// フィールドを直に読むと、申告だけ書き換えたときに**「既定 (1252)」と表示しながら CP932 で
+    /// 読む**状態が作れてしまう（実機の対照ビルドで実際に再現した）。ここを通しておけば、
+    /// 表示と復号は構造として割れない。
+    fn decoder_for(&self, archive_path: &Path) -> CodePageDecoder {
+        CodePageDecoder::new(
+            self.encoding
+                .code_page_for_format(archive_path, self.filename_code_page_default()),
+        )
+    }
 }
 
-/// CP932 先行バイト (0x81–0x9F, 0xE0–0xFC) かどうかを判定する。
-fn is_cp932_lead(b: u8) -> bool {
-    matches!(b, 0x81..=0x9F | 0xE0..=0xFC)
+impl Default for LzhArchiveProvider {
+    /// 設定なしで構築されるテスト・後方互換用フォールバック。既定は [`LZH_DEFAULT_CODE_PAGE`]。
+    fn default() -> Self {
+        Self::new(Arc::new(ArchiveEncoding::default()))
+    }
 }
 
-/// CP932 を考慮してパス区切りで各コンポーネントに分割し、デコードして `/` 結合した文字列を返す。
+/// コードページを考慮してパス区切りで各コンポーネントに分割し、デコードして `/` 結合する。
 ///
 /// 区切り文字: `\` (0x5C)、`/` (0x2F)、`\xFF`。
-/// CP932 先行バイト (0x81–0x9F, 0xE0–0xFC) の直後の後続バイトは区切り文字と見なさない。
+/// **先行バイトの直後の 1 バイトは区切り文字と見なさない**（CP932 の「表」= `0x95 0x5C`)。
+/// どのバイトが先行バイトかは `decoder` が持つ——コードページを差し替えたら分割規則も一緒に
+/// 動かないと、2 バイト目が `0x5C` / `0x2F` の文字を含む名前でパスが誤分割される（#1633）。
 /// `.` / `..` コンポーネントはパストラバーサル防止のため除外する。
-fn decode_cp932_path_bytes(data: &[u8]) -> String {
+fn decode_path_bytes(data: &[u8], decoder: &CodePageDecoder) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     let mut i = 0;
 
     while i < data.len() {
         let b = data[i];
-        if is_cp932_lead(b) {
+        if decoder.is_lead_byte(b) {
             // 先行バイト: 後続バイトと合わせて 1 文字として扱う（後続バイトを区切りと見なさない）
             current.push(b);
             if i + 1 < data.len() {
@@ -54,7 +102,7 @@ fn decode_cp932_path_bytes(data: &[u8]) -> String {
                 && component.as_slice() != b"."
                 && component.as_slice() != b".."
             {
-                parts.push(decode_filename(&component));
+                parts.push(decoder.decode(&component));
             }
             i += 1;
         } else if b == 0x00 {
@@ -67,23 +115,23 @@ fn decode_cp932_path_bytes(data: &[u8]) -> String {
     }
 
     if !current.is_empty() && current.as_slice() != b"." && current.as_slice() != b".." {
-        parts.push(decode_filename(&current));
+        parts.push(decoder.decode(&current));
     }
 
     parts.join("/")
 }
 
-/// CP932 を考慮して単一ファイル名コンポーネントをデコードする。
+/// コードページを考慮して単一ファイル名コンポーネントをデコードする。
 ///
 /// `EXT_HEADER_FILENAME` はパスではなくファイル名単体を格納するため、
 /// パス区切り文字 (`\`, `/`, `\xFF`) は `_` に置換してコンポーネントの
 /// 分割・パストラバーサルを防ぐ。
-fn decode_cp932_filename_single(data: &[u8]) -> String {
+fn decode_filename_single(data: &[u8], decoder: &CodePageDecoder) -> String {
     let mut sanitized: Vec<u8> = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
         let b = data[i];
-        if is_cp932_lead(b) {
+        if decoder.is_lead_byte(b) {
             sanitized.push(b);
             if i + 1 < data.len() {
                 sanitized.push(data[i + 1]);
@@ -101,15 +149,15 @@ fn decode_cp932_filename_single(data: &[u8]) -> String {
             i += 1;
         }
     }
-    decode_filename(&sanitized)
+    decoder.decode(&sanitized)
 }
 
-/// ヘッダーからアーカイブ内パスを CP932 を考慮してデコードする。
+/// ヘッダーからアーカイブ内パスを、指定のコードページでデコードする。
 ///
 /// Level 0/1: `header.filename` に生バイトのフルパスが格納されている。
 /// Level 2/3: extra headers の `EXT_HEADER_PATH` (0x02) にディレクトリ、
 ///            `EXT_HEADER_FILENAME` (0x01) にファイル名が格納される。
-fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
+fn decode_lzh_path(header: &delharc::LhaHeader, decoder: &CodePageDecoder) -> String {
     let mut ext_filename: Option<Vec<u8>> = None;
     let mut ext_path: Option<Vec<u8>> = None;
 
@@ -135,7 +183,7 @@ fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
         };
 
         let mut path = if let Some(ref dir_bytes) = ext_path {
-            decode_cp932_path_bytes(dir_bytes)
+            decode_path_bytes(dir_bytes, decoder)
         } else {
             String::new()
         };
@@ -144,13 +192,13 @@ fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
             if !path.is_empty() {
                 path.push('/');
             }
-            path.push_str(&decode_cp932_filename_single(fname));
+            path.push_str(&decode_filename_single(fname, decoder));
         }
 
         path
     } else {
         // Level 0/1: header.filename にフルパスが格納されている
-        decode_cp932_path_bytes(&header.filename)
+        decode_path_bytes(&header.filename, decoder)
     }
 }
 
@@ -174,13 +222,16 @@ fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
 }
 
 /// LZH アーカイブの全エントリを列挙して返す。
-fn read_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+fn read_all_entries(
+    archive_path: &Path,
+    decoder: &CodePageDecoder,
+) -> Result<Vec<ArchiveEntry>, AppError> {
     let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
 
     let mut entries = Vec::new();
 
     loop {
-        let path_str = normalize_path(&decode_lzh_path(reader.header()));
+        let path_str = normalize_path(&decode_lzh_path(reader.header(), decoder));
 
         if !path_str.is_empty() {
             let is_dir = reader.header().is_directory();
@@ -214,8 +265,19 @@ impl ArchiveProvider for LzhArchiveProvider {
         &["lzh", "lha"]
     }
 
+    /// LZH ヘッダーは ZIP の UTF-8 フラグに相当するものを持たないので、エントリ名の文字コードは
+    /// 外から与えるしかない。書庫ごとの指定（#1502）が効く 2 つ目の形式（#1633）。
+    fn uses_filename_code_page(&self) -> bool {
+        true
+    }
+
+    /// 上書きが無いときは [`LZH_DEFAULT_CODE_PAGE`]（設定 `zip_filename_encoding` ではない）。
+    fn filename_code_page_default(&self) -> Option<u32> {
+        Some(self.default_code_page)
+    }
+
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        read_all_entries(archive_path)
+        read_all_entries(archive_path, &self.decoder_for(archive_path))
     }
 
     fn list_directory(
@@ -230,7 +292,7 @@ impl ArchiveProvider for LzhArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let all_entries = read_all_entries(archive_path)?;
+        let all_entries = read_all_entries(archive_path, &self.decoder_for(archive_path))?;
         let mut seen = HashSet::new();
         let mut entries: Vec<ArchiveEntry> = all_entries
             .into_iter()
@@ -288,7 +350,7 @@ impl ArchiveProvider for LzhArchiveProvider {
             return true;
         }
 
-        let Ok(entries) = read_all_entries(archive_path) else {
+        let Ok(entries) = read_all_entries(archive_path, &self.decoder_for(archive_path)) else {
             return false;
         };
 
@@ -301,7 +363,12 @@ impl ArchiveProvider for LzhArchiveProvider {
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, u64::MAX)
+        read_entry_limited(
+            archive_path,
+            entry_path,
+            u64::MAX,
+            &self.decoder_for(archive_path),
+        )
     }
 
     /// ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
@@ -311,22 +378,31 @@ impl ArchiveProvider for LzhArchiveProvider {
         entry_path: &Path,
         limit: u64,
     ) -> Result<Vec<u8>, AppError> {
-        read_entry_limited(archive_path, entry_path, limit)
+        read_entry_limited(
+            archive_path,
+            entry_path,
+            limit,
+            &self.decoder_for(archive_path),
+        )
     }
 }
 
 /// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+///
+/// 探すのは**列挙に出たのと同じ復号結果**なので、`decoder` は列挙側と同じものを渡す。
+/// 別のコードページで引くと、一覧に見えている名前で開けない。
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
     limit: u64,
+    decoder: &CodePageDecoder,
 ) -> Result<Vec<u8>, AppError> {
     let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
 
     let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
 
     loop {
-        let path_str = normalize_path(&decode_lzh_path(reader.header()));
+        let path_str = normalize_path(&decode_lzh_path(reader.header(), decoder));
 
         if path_str == target {
             return read_prefix(reader, limit);
@@ -347,6 +423,7 @@ fn read_entry_limited(
 mod tests {
     use super::*;
     use crate::infrastructure::archive_entry_test_support::summarize;
+    use crate::infrastructure::code_page::CP_UTF8;
 
     fn fixture_path() -> std::path::PathBuf {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -382,7 +459,7 @@ mod tests {
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let archive_path = fixture_path();
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
         let entry = provider
             .list_entries(&archive_path)
             .expect("list_entries")
@@ -435,7 +512,7 @@ mod tests {
         let archive_path = dir.path().join("stamped.lzh");
         std::fs::write(&archive_path, &raw).unwrap();
 
-        let entry = LzhArchiveProvider
+        let entry = LzhArchiveProvider::default()
             .list_entries(&archive_path)
             .expect("list_entries")
             .into_iter()
@@ -450,44 +527,54 @@ mod tests {
         );
     }
 
-    // --- decode_cp932_path_bytes のユニットテスト ---
+    // --- decode_path_bytes のユニットテスト ---
+
+    /// 既定（CP932）の復号器。書庫ごとの指定が無いときに provider が使うのと同じ値。
+    fn cp932() -> CodePageDecoder {
+        CodePageDecoder::new(LZH_DEFAULT_CODE_PAGE)
+    }
+
+    /// CP932 の「表」（`0x95 0x5C`）。**2 バイト目がパス区切りと同じ値**の材料。
+    const SJIS_HYOU: &[u8] = &[0x95, 0x5C];
 
     #[test]
-    fn test_decode_cp932_path_bytes_ascii() {
-        assert_eq!(decode_cp932_path_bytes(b"hello.txt"), "hello.txt");
+    fn test_decode_path_bytes_ascii() {
+        assert_eq!(decode_path_bytes(b"hello.txt", &cp932()), "hello.txt");
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_backslash_separator() {
+    fn test_decode_path_bytes_backslash_separator() {
         assert_eq!(
-            decode_cp932_path_bytes(b"subdir\\hello.txt"),
+            decode_path_bytes(b"subdir\\hello.txt", &cp932()),
             "subdir/hello.txt"
         );
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_slash_separator() {
+    fn test_decode_path_bytes_slash_separator() {
         assert_eq!(
-            decode_cp932_path_bytes(b"subdir/hello.txt"),
+            decode_path_bytes(b"subdir/hello.txt", &cp932()),
             "subdir/hello.txt"
         );
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_0xff_separator() {
-        assert_eq!(decode_cp932_path_bytes(b"dir\xFFfile.txt"), "dir/file.txt");
+    fn test_decode_path_bytes_0xff_separator() {
+        assert_eq!(
+            decode_path_bytes(b"dir\xFFfile.txt", &cp932()),
+            "dir/file.txt"
+        );
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_cp932_0x5c_trail() {
+    fn test_decode_path_bytes_cp932_0x5c_trail() {
         // CP932 の「表」= 0x95 0x5C: 後続バイト 0x5C をパス区切りと誤認してはいけない
         let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
-        let result = decode_cp932_path_bytes(bytes);
-        assert_eq!(result, "表.txt");
+        assert_eq!(decode_path_bytes(bytes, &cp932()), "表.txt");
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_cp932_dir_with_0x5c() {
+    fn test_decode_path_bytes_cp932_dir_with_0x5c() {
         // CP932 の「表\hello.txt」: ディレクトリ「表」とファイル「hello.txt」に分かれる
         // 「表」= 0x95 0x5C, 「\」= 0x5C（パス区切り）
         // ただし先行バイト 0x95 の後の 0x5C は後続バイトなので区切らない
@@ -497,54 +584,320 @@ mod tests {
             0x5C, // \ (ASCII パス区切り)
             b'h', b'e', b'l', b'l', b'o', b'.', b't', b'x', b't',
         ];
-        let result = decode_cp932_path_bytes(bytes);
-        assert_eq!(result, "表/hello.txt");
+        assert_eq!(decode_path_bytes(bytes, &cp932()), "表/hello.txt");
+    }
+
+    /// **分割規則は選ばれたコードページに追随する**（#1633 の非自明点）。
+    ///
+    /// `0xA8` は CP932 では単独の半角カナ、GBK（936）では先行バイト。同じ `0xA8 0x5C` が
+    /// 前者では「`¨` + 区切り」で 2 コンポーネントに割れ、後者では 1 文字になる。
+    /// 復号器だけ差し替えて先行バイト範囲を CP932 に固定したままだと、GBK の書庫で
+    /// **2 バイト目が `0x5C` の文字を含む名前がパスとして誤分割される**（ZIP が #1283 で
+    /// 踏んだのと同じ形）。
+    #[test]
+    fn test_decode_path_bytes_split_follows_the_code_page() {
+        let bytes: &[u8] = &[0xA8, 0x5C, b'a', b'.', b't', b'x', b't'];
+
+        let via_cp932 = decode_path_bytes(bytes, &cp932());
+        assert!(
+            via_cp932.contains('/'),
+            "CP932 では 0xA8 は先行バイトではないので 0x5C が区切りになる: {via_cp932}"
+        );
+
+        let via_gbk = decode_path_bytes(bytes, &CodePageDecoder::new(936));
+        assert!(
+            !via_gbk.contains('/'),
+            "GBK では 0xA8 0x5C で 1 文字なので区切ってはいけない: {via_gbk}"
+        );
+    }
+
+    /// 単一バイトのコードページでは、CP932 の 2 バイト文字も 2 つの文字として読まれ、
+    /// 2 バイト目が `0x5C` ならそこで割れる。「表.txt」が別物になるのは正しい挙動で、
+    /// 利用者はそれを見て別の候補を選ぶ。
+    #[test]
+    fn test_decode_path_bytes_single_byte_code_page_splits_at_0x5c() {
+        let mut bytes = SJIS_HYOU.to_vec();
+        bytes.extend_from_slice(b".txt");
+
+        assert_eq!(decode_path_bytes(&bytes, &cp932()), "表.txt");
+        assert_eq!(
+            decode_path_bytes(&bytes, &CodePageDecoder::new(1252)),
+            "•/.txt",
+            "CP1252 では 0x95 が 1 文字・0x5C が区切りになる"
+        );
+    }
+
+    /// **偶発的に妥当な UTF-8 でも、設定されたコードページで読む**（#1633）。
+    ///
+    /// 旧実装は「まず UTF-8 として読めたらそれを使う」だったため、CP932 の書庫でも
+    /// UTF-8 として妥当なバイト列だけ別の読みになっていた。LZH には ZIP の UTF-8 フラグに
+    /// 相当するものが無く、「読めた」は根拠にならない（#1283 が ZIP で出した結論）。
+    #[test]
+    fn test_decode_path_bytes_prefers_the_code_page_over_valid_utf8() {
+        // CP932 の「あ」= 0x82 0xA0。UTF-8 としても妥当な 2 バイト列ではないので、
+        // UTF-8 として妥当かつ CP932 でも読めるものを使う: 0xC2 0xA9（UTF-8 なら ©）。
+        let raw: &[u8] = b"\xc2\xa9.txt";
+        assert!(
+            std::str::from_utf8(raw).is_ok(),
+            "前提: raw は偶発的に妥当な UTF-8"
+        );
+
+        assert_eq!(
+            decode_path_bytes(raw, &cp932()),
+            "ﾂｩ.txt",
+            "CP932 指定なら 0xC2 0xA9 は半角カナ 2 文字として読む"
+        );
+        assert_eq!(
+            decode_path_bytes(raw, &CodePageDecoder::new(CP_UTF8)),
+            "©.txt",
+            "UTF-8 を選んだときだけ UTF-8 として読む"
+        );
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_percent_literal() {
+    fn test_decode_path_bytes_percent_literal() {
         // ファイル名に % が含まれる場合: そのまま通過すること（percent decode しない）
-        assert_eq!(decode_cp932_path_bytes(b"a%2Fb.txt"), "a%2Fb.txt");
+        assert_eq!(decode_path_bytes(b"a%2Fb.txt", &cp932()), "a%2Fb.txt");
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_dotdot_stripped() {
+    fn test_decode_path_bytes_dotdot_stripped() {
         // .. コンポーネントはパストラバーサル防止のため除外
-        assert_eq!(decode_cp932_path_bytes(b"../etc/passwd"), "etc/passwd");
+        assert_eq!(decode_path_bytes(b"../etc/passwd", &cp932()), "etc/passwd");
     }
 
     #[test]
-    fn test_decode_cp932_path_bytes_dot_stripped() {
-        assert_eq!(decode_cp932_path_bytes(b"./hello.txt"), "hello.txt");
+    fn test_decode_path_bytes_dot_stripped() {
+        assert_eq!(decode_path_bytes(b"./hello.txt", &cp932()), "hello.txt");
     }
 
-    // --- decode_cp932_filename_single のユニットテスト ---
+    // --- decode_filename_single のユニットテスト ---
 
     #[test]
-    fn test_decode_cp932_filename_single_plain() {
-        assert_eq!(decode_cp932_filename_single(b"hello.txt"), "hello.txt");
+    fn test_decode_filename_single_plain() {
+        assert_eq!(decode_filename_single(b"hello.txt", &cp932()), "hello.txt");
     }
 
     #[test]
-    fn test_decode_cp932_filename_single_separator_replaced() {
+    fn test_decode_filename_single_separator_replaced() {
         // パス区切りを含む場合は _ に置換（パストラバーサル防止）
-        assert_eq!(decode_cp932_filename_single(b"a/b.txt"), "a_b.txt");
-        assert_eq!(decode_cp932_filename_single(b"a\\b.txt"), "a_b.txt");
-        assert_eq!(decode_cp932_filename_single(b"a\xFFb.txt"), "a_b.txt");
+        assert_eq!(decode_filename_single(b"a/b.txt", &cp932()), "a_b.txt");
+        assert_eq!(decode_filename_single(b"a\\b.txt", &cp932()), "a_b.txt");
+        assert_eq!(decode_filename_single(b"a\xFFb.txt", &cp932()), "a_b.txt");
     }
 
     #[test]
-    fn test_decode_cp932_filename_single_cp932_0x5c_preserved() {
+    fn test_decode_filename_single_cp932_0x5c_preserved() {
         // CP932「表」(0x95 0x5C) の後続バイト 0x5C は _ に置換されてはいけない
         let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
-        assert_eq!(decode_cp932_filename_single(bytes), "表.txt");
+        assert_eq!(decode_filename_single(bytes, &cp932()), "表.txt");
+    }
+
+    /// ファイル名単体の置換規則も選ばれたコードページに追随する（`decode_path_bytes` と同じ穴）。
+    ///
+    /// **`'_'` を含むかでは測らない。** 置換してしまった `0x5F` が先行バイトの後続として
+    /// 別の 1 文字に化けると、結果に `'_'` は現れず「置換していない」と見分けが付かない
+    /// （変異検証で実際に緑のまま通った）。置換が起きていないことは**バイト列をそのまま
+    /// 復号した結果と一致するか**で見る。
+    #[test]
+    fn test_decode_filename_single_replacement_follows_the_code_page() {
+        let bytes: &[u8] = &[0xA8, 0x5C, b'a'];
+
+        let via_cp932 = decode_filename_single(bytes, &cp932());
+        assert_eq!(
+            via_cp932,
+            format!(
+                "{}_a",
+                crate::infrastructure::code_page::decode(&[0xA8], 932)
+            ),
+            "CP932 では 0x5C は単独の区切り＝ _ へ置換"
+        );
+
+        let gbk = CodePageDecoder::new(936);
+        assert_eq!(
+            decode_filename_single(bytes, &gbk),
+            gbk.decode(bytes),
+            "GBK では 0xA8 0x5C で 1 文字＝置換せずそのまま復号すべき"
+        );
+    }
+
+    // --- 書庫単位のエンコーディング指定（#1633） ---
+
+    /// MS-DOS / LZH の CRC16（多項式 0xA001）。組み立てたヘッダーに正しい値を入れるためだけの
+    /// 実装で、`delharc` が読み飛ばさないようにする。
+    fn crc16(data: &[u8]) -> u16 {
+        let mut crc: u16 = 0;
+        for &byte in data {
+            crc ^= byte as u16;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xA001
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc
+    }
+
+    /// **生バイトの名前**を 1 件だけ持つ level 0（無圧縮 `-lh0-`）の LZH を組み立てる。
+    ///
+    /// コミット済みの `test.lzh` は ASCII 名しか持たず、コードページを変えても表示が変わらない
+    /// ——名前の復号を provider 越しに見るには、2 バイト文字の名前を持つ書庫がここで要る。
+    ///
+    /// level 0 ヘッダー: `[0]`=ヘッダーサイズ（`[2]` 以降の長さ） `[1]`=チェックサム
+    /// `[2..7]`=圧縮法 `[7..11]`=圧縮後サイズ `[11..15]`=元サイズ `[15..19]`=MS-DOS 日時
+    /// `[19]`=属性 `[20]`=レベル `[21]`=名前長 `[22..]`=名前 + データの CRC16。
+    fn build_lzh_with_raw_name(raw_name: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut header: Vec<u8> = Vec::new();
+        header.extend_from_slice(b"-lh0-");
+        header.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes()); // 時刻
+        header.extend_from_slice(&0u16.to_le_bytes()); // 日付
+        header.push(0x20); // 属性
+        header.push(0x00); // level 0
+        header.push(raw_name.len() as u8);
+        header.extend_from_slice(raw_name);
+        header.extend_from_slice(&crc16(body).to_le_bytes());
+
+        let mut archive: Vec<u8> = Vec::new();
+        archive.push(header.len() as u8);
+        archive.push(header.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)));
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(body);
+        archive.push(0x00); // 終端（ヘッダーサイズ 0）
+        archive
+    }
+
+    /// 「表.txt」（CP932）の名前を持つ書庫を一時ディレクトリへ書き出す。
+    fn sjis_archive(dir: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
+        let mut raw = SJIS_HYOU.to_vec();
+        raw.extend_from_slice(b".txt");
+        let path = dir.join("jp.lzh");
+        std::fs::write(&path, build_lzh_with_raw_name(&raw, b"body")).expect("write archive");
+        (path, raw)
+    }
+
+    fn listed_paths(provider: &LzhArchiveProvider, archive: &std::path::Path) -> Vec<String> {
+        provider
+            .list_entries(archive)
+            .expect("list_entries")
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    }
+
+    /// **LZH の既定は設定 `zip_filename_encoding` ではなく CP932**（#1633 / 案 A）。
+    ///
+    /// 閲覧者の環境が CP1252 でも、LZH の名前は CP932 として読む。ここが設定値へ落ちると、
+    /// 非日本語環境では従来（Shift_JIS 決め打ち）読めていた書庫が既定で化ける。
+    #[test]
+    fn the_setting_does_not_override_the_lzh_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, _) = sjis_archive(dir.path());
+
+        let provider = LzhArchiveProvider::new(Arc::new(ArchiveEncoding::new(1252)));
+        assert_eq!(
+            listed_paths(&provider, &archive),
+            vec!["表.txt".to_string()]
+        );
+        assert_eq!(
+            provider.filename_code_page_default(),
+            Some(LZH_DEFAULT_CODE_PAGE)
+        );
+    }
+
+    /// 書庫ごとの指定が一覧まで届き、解除で既定へ戻る（#1502 の基盤 × LZH）。
+    #[test]
+    fn a_per_archive_override_changes_the_listed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, raw) = sjis_archive(dir.path());
+
+        let encoding = Arc::new(ArchiveEncoding::new(LZH_DEFAULT_CODE_PAGE));
+        let provider = LzhArchiveProvider::new(encoding.clone());
+        assert_eq!(
+            listed_paths(&provider, &archive),
+            vec!["表.txt".to_string()]
+        );
+
+        encoding.set_override(&archive, Some(950));
+        let via_big5 = listed_paths(&provider, &archive);
+        assert_eq!(
+            via_big5,
+            vec![decode_path_bytes(&raw, &CodePageDecoder::new(950))]
+        );
+        assert_ne!(via_big5, vec!["表.txt".to_string()], "指定が効いていない");
+        assert!(
+            !via_big5[0].contains('/'),
+            "Big5 でも 0x95 は先行バイト＝分割してはいけない: {via_big5:?}"
+        );
+
+        encoding.set_override(&archive, None);
+        assert_eq!(
+            listed_paths(&provider, &archive),
+            vec!["表.txt".to_string()],
+            "解除で LZH の既定へ戻る"
+        );
+    }
+
+    /// **申告した既定と、実際に復号に使う値は同じ**（#1633）。
+    ///
+    /// ポップアップの「既定」表示はこの申告を出す。片方だけ別の値を見ると「既定 (932)」と
+    /// 出しながら別のコードページで読む状態になり、利用者は何を選び直せばよいか判断できない。
+    #[test]
+    fn the_declared_default_is_the_one_actually_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, raw) = sjis_archive(dir.path());
+
+        for code_page in [932, 950, 1252] {
+            let provider = LzhArchiveProvider::with_code_page(code_page);
+            assert_eq!(provider.filename_code_page_default(), Some(code_page));
+            assert_eq!(
+                listed_paths(&provider, &archive),
+                vec![decode_path_bytes(&raw, &CodePageDecoder::new(code_page))],
+                "CP{code_page} の申告と復号がずれている"
+            );
+        }
+    }
+
+    /// 読み出しは**一覧に出た名前**で引ける（列挙と `read_entry` が同じ復号器を使う）。
+    #[test]
+    fn read_entry_finds_the_name_as_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (archive, _) = sjis_archive(dir.path());
+
+        let encoding = Arc::new(ArchiveEncoding::new(LZH_DEFAULT_CODE_PAGE));
+        let provider = LzhArchiveProvider::new(encoding.clone());
+        let listed = listed_paths(&provider, &archive);
+        assert_eq!(
+            provider
+                .read_entry(&archive, Path::new(&listed[0]))
+                .expect("read_entry"),
+            b"body"
+        );
+
+        encoding.set_override(&archive, Some(950));
+        let listed = listed_paths(&provider, &archive);
+        assert_eq!(
+            provider
+                .read_entry(&archive, Path::new(&listed[0]))
+                .expect("指定後も一覧の名前で開けるべき"),
+            b"body"
+        );
     }
 
     // --- LzhArchiveProvider の統合テスト ---
 
+    /// LZH はファイル名の文字コードを書庫の中に持たないので、書庫ごとの指定が効く（#1633）。
+    #[test]
+    fn test_lzh_uses_filename_code_page() {
+        assert!(LzhArchiveProvider::default().uses_filename_code_page());
+    }
+
     #[test]
     fn test_supports() {
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
         assert!(provider.supports(Path::new("archive.lzh")));
         assert!(provider.supports(Path::new("archive.lha")));
         assert!(provider.supports(Path::new("ARCHIVE.LZH")));
@@ -555,7 +908,9 @@ mod tests {
     /// ディレクトリエントリは含まれない（`test_lzh_implicit_directories` を参照）。
     #[test]
     fn test_lzh_list_entries() {
-        let entries = LzhArchiveProvider.list_entries(&fixture_path()).unwrap();
+        let entries = LzhArchiveProvider::default()
+            .list_entries(&fixture_path())
+            .unwrap();
 
         // list_entries の name はルートからのフルパス（= path と同値）。
         assert_eq!(
@@ -581,7 +936,7 @@ mod tests {
 
     #[test]
     fn test_lzh_list_directory_root() {
-        let entries = LzhArchiveProvider
+        let entries = LzhArchiveProvider::default()
             .list_directory(&fixture_path(), Path::new(""))
             .unwrap();
 
@@ -604,7 +959,7 @@ mod tests {
     #[test]
     fn test_lzh_list_directory_subdir() {
         let path = fixture_path();
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
 
         let sub = provider.list_directory(&path, Path::new(SUBDIR)).unwrap();
 
@@ -639,14 +994,14 @@ mod tests {
     #[test]
     fn test_lzh_exists_root() {
         let path = fixture_path();
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
         assert!(provider.exists(&path, Path::new("")));
     }
 
     #[test]
     fn test_lzh_exists_entry() {
         let path = fixture_path();
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
 
         // ルート直下のファイル・暗黙ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
         for entry_path in [ROOT_FILE, SUBDIR, INNER_PATH] {
@@ -672,7 +1027,7 @@ mod tests {
     #[test]
     fn test_lzh_implicit_directories() {
         let path = fixture_path();
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
 
         let entries = provider.list_entries(&path).unwrap();
         assert!(
@@ -707,7 +1062,7 @@ mod tests {
     #[test]
     fn test_lzh_read_entry() {
         let path = fixture_path();
-        let provider = LzhArchiveProvider;
+        let provider = LzhArchiveProvider::default();
 
         assert_eq!(
             provider.read_entry(&path, Path::new(ROOT_FILE)).unwrap(),

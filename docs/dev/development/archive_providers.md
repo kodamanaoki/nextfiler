@@ -143,9 +143,11 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   展開はプロバイダーを経由せず `zip` クレートを直接使うが、名前の復号だけは
   `zip_utils::decode_entry_name` を共有し、コードページも同じ 1 か所から引くので、一覧と
   展開結果の名前が一致する。
-  ファイル名の文字コードを書庫の中に持たない唯一の形式なので、
-  `ArchiveProvider::uses_filename_code_page()` を `true` で上書きするのもこのプロバイダーだけ
-  （指定 UI の出し分けはこの申告を見る。拡張子を UI 側へ書き写さない）。
+  ファイル名の文字コードを書庫の中に持たない形式なので、
+  `ArchiveProvider::uses_filename_code_page()` を `true` で上書きする（もう 1 つは
+  `LzhArchiveProvider`。指定 UI の出し分けはこの申告を見る。拡張子を UI 側へ書き写さない）。
+  `filename_code_page_default()` は既定のまま `None` ＝設定値をそのまま既定にする。ZIP は
+  世界中の道具が作るので、閲覧者の環境の ACP が最も当たりやすい。
 
 ### RarArchiveProvider
 
@@ -216,6 +218,20 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **対応拡張子**: `.lzh`, `.lha`
 - **依存クレート**: `delharc`（`lhx` feature 有効）
 - **特記事項**: LZH / LHA 形式。複数エントリを内包できる。
+  ZIP と並ぶ**もう 1 つのコンストラクタ引数を取るプロバイダー**で、`LzhArchiveProvider::new(encoding)`
+  に ZIP と同じ `Arc<ArchiveEncoding>` を渡す（#1633）。LZH ヘッダーは ZIP の UTF-8 フラグに
+  相当するものを持たず、エントリ名の文字コードは外から与えるしかないため
+  `uses_filename_code_page()` が `true`。
+  **既定は設定 `zip_filename_encoding` ではなく CP932**（`LZH_DEFAULT_CODE_PAGE`）で、
+  `filename_code_page_default()` がそれを申告する。実在する LZH はほぼ日本語圏の道具で
+  作られており、閲覧者の ACP が 1252 でも CP932 が当たる。優先順は
+  **書庫ごとの上書き → 形式の既定 → 設定**（`ArchiveEncoding::code_page_for_format`）。
+  復号そのものと**先行バイト範囲**は `infrastructure/code_page.rs` を共有する。パス区切りを
+  復号前のバイト列の上で探すため、どのバイトが 2 バイト文字の先行バイトかを
+  `GetCPInfo` から取ってコードページに追随させる（CP932 は `0x81–0x9F` / `0xE0–0xFC`、
+  GBK / UHC / Big5 は `0x81–0xFE`）。ここを固定にすると、2 バイト目が `0x5C` / `0x2F` の
+  文字を含む名前でパスが誤分割される。
+  展開・作成は非対応（`ArchiveFormat` に無い）なので、指定が効くのは一覧の表示だけ。
 
 ---
 

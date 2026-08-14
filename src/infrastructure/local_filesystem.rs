@@ -5,7 +5,7 @@ use crate::domain::file_system::{
     TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
-use crate::infrastructure::zip_utils;
+use crate::infrastructure::code_page;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -56,7 +56,7 @@ impl LocalFileSystem {
     /// これで問題なく展開できる。設定を反映するのはアプリ本体（`main.rs`）だけなので、
     /// そこは [`Self::with_zip_encoding`] を使う。
     pub fn new() -> Self {
-        Self::with_zip_code_page(zip_utils::CP_UTF8)
+        Self::with_zip_code_page(code_page::CP_UTF8)
     }
 
     /// ZIP エントリ名の復号にアプリ共通の [`ArchiveEncoding`] を使って構築する（#1502）。
