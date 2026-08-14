@@ -125,34 +125,26 @@ pub struct ArchiveEncoding {
 /// 「未対サロゲートを `PathBuf` のまま保持する」ことを固定しており、そういうパスは現に一覧から
 /// 流れてくる。よって鍵は UTF-16 のまま持つ。
 ///
-/// # 畳むのは ASCII の大文字小文字だけ
+/// # 大文字小文字は Windows の規則で畳む
 ///
-/// Windows のパスは大文字小文字を区別しないが、その規則は NTFS の大文字化テーブル（OS 呼び出し）
-/// で、ここは application 層なので持ち込まない。ASCII だけ畳むと、非 ASCII の大文字小文字しか
-/// 違わない綴りは別の書庫として扱われる——**そちらへ倒すのが安全**だからである。
+/// 同じ書庫へ届く表記は、経路によって綴りが揺れる。アドレスバーへ手入力したパスは
+/// `from_physical_entering_archives` が**入力表記のまま** `VirtualPath::Archive` に載せる一方、
+/// 親フォルダーの一覧から選んで展開すると `FindFirstFileW` が返す**実体の表記**が渡る。ASCII
+/// だけを自前で畳むと、この 2 つが非 ASCII の大文字小文字で食い違ったときに別のキーになり、
+/// **閲覧だけ上書きが効いて展開は既定へ落ちる**（＝ #1283 が禁じている「一覧の名前と展開される
+/// ファイル名の食い違い」が復活する。PR#1631 再レビュー）。
 ///
-/// - 畳みすぎ（今回直した lossy キー）＝ **別の書庫へ上書きが漏れる**
-/// - 畳み足りない ＝ その綴りで引けず**既定へ落ちるだけ**（一覧と展開は揃ったまま）
+/// 畳み込みは [`path_identity::case_folded_key`] へ委ねる。ファイルシステムへは触らないので、
+/// 8.3 短縮名やジャンクション越しの別名までは畳めない——そこまで寄せるには `GetLongPathNameW` /
+/// `canonicalize` が要り、**到達不能なパス 1 件で数十秒ブロックする**（#1192 / #1198）。
+/// この関数は書庫を列挙するたびに引かれるため、I/O は持ち込まない。
 ///
-/// UI（利用者が指した `VirtualPath::Physical`）と provider / 展開が受け取る物理パスは同じ
-/// 出所なので、実際には綴りが揺れること自体が稀である。これ以上の正規化（`canonicalize` など）を
-/// 行わないのも同じ判断で、到達不能なパスで数十秒ブロックしうる（#1192 の `Path::exists()` と
-/// 同じ理由）うえ、引き当てが失敗しても「既定で開く」という元の挙動に戻るだけで壊れない。
+/// [`path_identity::case_folded_key`]: crate::infrastructure::path_identity::case_folded_key
 ///
 /// 同一性を問う側（指定後にどのタブを掃き出すか）は [`same_archive`] を通すこと。畳み方を
 /// 書き写すと、**上書きは効いたのに掃き出しは走らない**（あるいはその逆）という形でずれる。
 fn key(archive_path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    archive_path
-        .as_os_str()
-        .encode_wide()
-        .map(|unit| match unit {
-            // b'A'..=b'Z' → 小文字。サロゲート域を含む他のコードユニットはそのまま通す。
-            0x41..=0x5A => unit + 0x20,
-            other => other,
-        })
-        .collect()
+    crate::infrastructure::path_identity::case_folded_key(archive_path)
 }
 
 /// 2 つのパスが同じ書庫を指すか。上書き表の引き当てと**同じ規則**で判定する（#1502）。
@@ -267,26 +259,29 @@ mod tests {
     /// Windows のパスは大文字小文字を区別しない。UI が指したパスと provider が受け取るパスで
     /// 綴りが揺れても同じ書庫として引けること。
     ///
-    /// 畳むのは **ASCII だけ**（[`key`] の doc を参照）。非 ASCII の大文字小文字しか違わない
-    /// 綴りは別の書庫として扱われ、上書きが引けず既定へ落ちる——安全側なので、その挙動も
-    /// ここで固定しておく（意図せず畳むようになったら気づけるように）。
+    /// **非 ASCII も畳む。** アドレスバーへ `C:\ärchiv\a.zip` と手入力して開き、そこで指定した
+    /// 上書きは、親フォルダーの一覧から実体表記 `C:\Ärchiv\a.zip` で展開したときにも効かないと
+    /// いけない——効かないと閲覧だけ新しいコードページで、展開は既定に戻る（PR#1631 再レビュー）。
     #[test]
-    fn lookup_ignores_ascii_path_case_only() {
+    fn lookup_ignores_path_case() {
         let encoding = ArchiveEncoding::new(932);
         encoding.set_override(&PathBuf::from(r"C:\Temp\Sample.ZIP"), Some(936));
-
         assert_eq!(
             encoding.code_page_for(Path::new(r"c:\temp\sample.zip")),
             936
         );
 
         let encoding = ArchiveEncoding::new(932);
-        encoding.set_override(&PathBuf::from(r"C:\Ärchiv\a.zip"), Some(936));
+        encoding.set_override(&PathBuf::from(r"C:\ärchiv\a.zip"), Some(936));
         assert_eq!(
-            encoding.code_page_for(Path::new(r"C:\ärchiv\a.zip")),
-            932,
-            "非 ASCII の大文字小文字は畳まない（引けずに既定へ落ちる＝安全側）"
+            encoding.code_page_for(Path::new(r"C:\Ärchiv\a.zip")),
+            936,
+            "手入力の表記で指定した上書きが、実体表記の展開に届いていない"
         );
+        assert!(same_archive(
+            Path::new(r"C:\ärchiv\a.zip"),
+            Path::new(r"C:\Ärchiv\a.zip")
+        ));
     }
 
     /// 未対サロゲートを含むパスで作った書庫パス。`lead` を変えると、`String` を経由する
