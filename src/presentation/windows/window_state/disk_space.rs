@@ -186,7 +186,7 @@ mod tests {
         );
 
         let answered = rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("結果は遅れて届くこと");
         assert_eq!(answered, p(r"L:\work"));
     }

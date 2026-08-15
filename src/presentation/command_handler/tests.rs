@@ -415,7 +415,7 @@ fn drive_bar_selection_navigates_active_pane_to_selected_drive() {
     );
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("選択したドライブの列挙要求が投入されるべき");
     assert_eq!(
         requested,
@@ -484,7 +484,7 @@ fn drive_cycling_commands_navigate_the_active_pane_to_the_neighbouring_drive() {
         assert_eq!(res, Some(LRESULT(0)), "id={id} はここで消費されるべき");
 
         let requested = requested_paths
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("巡回先の列挙要求が投入されるべき");
         assert_eq!(
             requested,
@@ -523,7 +523,7 @@ fn drive_cycling_uses_the_drive_bar_selection_when_the_current_drive_is_unknown(
     assert_eq!(res, Some(LRESULT(0)));
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("巡回先の列挙要求が投入されるべき");
     assert_eq!(
         requested,
@@ -567,7 +567,7 @@ fn pane_sync_to_other_navigates_the_other_pane_to_the_active_path() {
     assert_eq!(res, Some(LRESULT(0)));
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("逆ペインへの列挙要求が投入されるべき");
     assert_eq!(
         requested, active_path,
@@ -614,7 +614,7 @@ fn pane_sync_from_other_navigates_the_active_pane_to_the_other_path() {
     assert_eq!(res, Some(LRESULT(0)));
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("アクティブペインへの列挙要求が投入されるべき");
     assert_eq!(
         requested, other_path,
@@ -698,7 +698,7 @@ fn pane_swap_navigates_each_pane_to_the_other_path() {
     let mut requested_by_pane = std::collections::HashMap::new();
     for _ in 0..2 {
         let (pane_index, path) = requested
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("両ペインへ列挙要求が投入されるべき");
         assert!(
             requested_by_pane.insert(pane_index, path).is_none(),
@@ -786,7 +786,7 @@ fn nav_back_navigates_the_active_pane_to_the_previous_history_entry() {
     assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("履歴の一つ前への列挙要求が投入されるべき");
     assert_eq!(
         requested,
@@ -829,7 +829,7 @@ fn nav_forward_navigates_the_active_pane_to_the_next_history_entry() {
     assert_eq!(res, Some(LRESULT(0)), "コマンドはここで消費されるべき");
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("履歴の一つ先への列挙要求が投入されるべき");
     assert_eq!(
         requested,
@@ -861,7 +861,7 @@ fn nav_forward_without_history_falls_back_to_refreshing_the_current_path() {
     assert_eq!(res, Some(LRESULT(0)));
 
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("再列挙の要求が投入されるべき");
     assert_eq!(requested, current, "現在パスの再列挙にとどまるべき");
 }
@@ -2208,7 +2208,7 @@ fn backspace_clears_the_filter_first_then_goes_up() {
     send_list_notification(&mut setup, ILVN_BACKSPACE);
     assert!(listing_in_flight(&setup), "2 回目は列挙ジョブが載るべき");
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("親フォルダーへの列挙要求が投入されるべき");
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
@@ -2224,7 +2224,7 @@ fn backspace_goes_up_immediately_when_the_option_is_off() {
 
     assert!(listing_in_flight(&setup), "既定では 1 回で移動すべき");
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("親フォルダーへの列挙要求が投入されるべき");
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
@@ -2272,7 +2272,7 @@ fn the_go_up_command_from_the_palette_moves_in_one_press() {
         "隠れている行が無いのだから、パレットからの「上へ」は 1 回で移動すべき"
     );
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("親フォルダーへの列挙要求が投入されるべき");
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
@@ -2301,7 +2301,7 @@ fn go_up_is_not_swallowed_when_the_filter_mode_has_no_query() {
         "隠れている行が無いなら即座に移動すべき"
     );
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("親フォルダーへの列挙要求が投入されるべき");
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
@@ -2327,7 +2327,7 @@ fn activating_the_parent_dir_row_moves_even_while_filtering() {
     );
     assert!(listing_in_flight(&setup), "そのまま親へ移動すべき");
     let requested = requested_paths
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("親フォルダーへの列挙要求が投入されるべき");
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }

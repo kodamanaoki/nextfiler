@@ -1060,7 +1060,7 @@ mod tests {
             .expect("old list job should be submitted");
         // ワーカーが列挙に入り、キャンセルトークンをポーリングし始めるまで待つ。
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("old job should enter list_directory");
 
         // アクティブタブが旧ジョブを待っている状態にする。
@@ -1082,7 +1082,9 @@ mod tests {
 
         // 旧ジョブの完了通知が OperationCancelled で届くことを観測する（キャンセルの実観測）。
         let mut saw_old_cancelled = false;
-        while let Ok((jid, cancelled)) = done_rx.recv_timeout(Duration::from_secs(5)) {
+        while let Ok((jid, cancelled)) =
+            done_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+        {
             if jid == old_id {
                 saw_old_cancelled = cancelled;
                 break;

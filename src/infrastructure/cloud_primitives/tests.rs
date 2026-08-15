@@ -510,7 +510,7 @@ fn spawn_streaming_download_stops_downloading_when_reader_dropped() {
     drop(reader);
 
     match outcome
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("サーバースレッドが結果を返すはず")
     {
         // 期待: リーダーの drop → `tx.send` 失敗 → ダウンロード打ち切り → 接続断 → 書き込み失敗。

@@ -574,7 +574,7 @@ pub(crate) fn probing_fs(
 
 /// ワーカーが投げた存在確認を 1 件受け取る。届かなければタイムアウトで落ちる。
 pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<Probe>) -> Probe {
-    rx.recv_timeout(std::time::Duration::from_secs(10))
+    rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("ワーカーが存在確認を投げるはず")
 }
 

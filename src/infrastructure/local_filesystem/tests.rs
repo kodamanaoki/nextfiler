@@ -1235,7 +1235,7 @@ fn as_watchable_watch_detects_real_file_creation() {
     use crate::domain::watcher::FsEvent;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let watched = temp_dir.path().to_path_buf();
@@ -1261,23 +1261,15 @@ fn as_watchable_watch_detects_real_file_creation() {
     // 監視が実際に張られる（arming 完了）まで待ってから外部変更を起こす。固定 sleep だと高負荷で
     // 発行が間に合わず作成イベントを取りこぼし、後段のポーリングが空振りして落ちる (#1155)。
     assert!(
-        watch.wait_until_armed(Duration::from_secs(10)),
+        watch.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
         "watch() did not arm: the creation below would be missed"
     );
     File::create(watched.join("created.txt")).expect("create file");
 
-    // デバウンス満了 + 通知までポーリングで待つ（最大 5 秒）。
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if notified.load(Ordering::SeqCst) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    assert!(
-        notified.load(Ordering::SeqCst),
-        "on_change callback should fire after an external file creation"
+    // デバウンス満了 + 通知までポーリングで待つ。
+    crate::tests::wait::until(
+        || notified.load(Ordering::SeqCst),
+        "外部での作成に対する on_change 通知",
     );
     let collected = events.lock().unwrap();
     assert!(

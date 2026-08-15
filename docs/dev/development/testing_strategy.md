@@ -142,6 +142,35 @@ let fs = MockReadOnlyFs(MockFileSystem::new(vec!["C:\\foo"]));
 
 ---
 
+## 非同期の結果を待つ
+
+ワーカースレッドが返す結果（ジョブの完了通知・チャネル送信・監視の立ち上がり）を待つときは、
+**固定 `sleep` ではなく観測点でポーリングする**（#1076 / #1143）。その待ちに付ける上限は
+`nextfiler::tests::wait` の共通値を使う（#1689）。
+
+```rust
+// 完了通知を待つ（notifier モックのメソッド）
+notifier.wait_for_completion(file_op::HASH_FILES);
+
+// 任意の条件を待つ
+crate::tests::wait::until(|| !asked.lock().unwrap().is_empty(), "背景ジョブからの解決要求");
+
+// チャネル受信の上限
+rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT).expect("結果が届くべき");
+```
+
+**上限は「速さの検査」ではない。** 壊れたとき（通知を発行しない・スレッドを起こさない）に永久に
+待たないためだけに置くので、**短く取ってはいけない**。20 コア機の実測で、完了通知が届くまでの
+時間は無負荷なら最大 92ms、CPU を飽和させると 2.3s まで伸び、さらに負荷を上げると
+**5 秒を超えて実際にテストが落ちた**（落ちる顔ぶれは実行ごとに変わり、単独実行では必ず緑になる）。
+
+**「来ないこと」を見る負の確認は別。** `recv_timeout(Duration::from_millis(200))` で
+`Err(Timeout)` を期待する形は、待ち時間そのものが検査の中身なので延ばさない。
+
+秒単位のリテラルを締切に直書きしていないことは `tests/test_wait_budget_test.rs` が走査で押さえる。
+
+---
+
 ## Win32 API テストの CI 制約
 
 CI は `windows-latest` ランナーのみで実行される（`.github/workflows/` 参照）。

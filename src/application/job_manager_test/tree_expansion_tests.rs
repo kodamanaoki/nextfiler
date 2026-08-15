@@ -14,7 +14,6 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::tests::mocks::MockFileSystem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 /// 完了通知を受け取る `TreeExpansionNotifier`。
 struct CapturingNotifier(Mutex<mpsc::Sender<(ExpansionTarget, Vec<String>)>>);
@@ -73,7 +72,7 @@ fn run_directory_expansion(
         Arc::new(CapturingNotifier(Mutex::new(tx))),
         show_hidden,
     )));
-    rx.recv_timeout(Duration::from_secs(5))
+    rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("展開完了が通知されるべき")
 }
 
