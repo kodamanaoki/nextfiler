@@ -258,11 +258,7 @@ impl PreviewHost {
                 Some(Box::into_raw(state) as *mut _),
             )?
         };
-        // 支援技術向けの名前（#802）。このクラスはウィンドウテキストを描画しない。
-        crate::presentation::accessibility::set_accessible_name(
-            hwnd,
-            &crate::fl!("acc-name-preview-pane"),
-        );
+        Self::apply_accessible_name_to(hwnd);
         // WM_NCCREATE で USERDATA にセットされた生ポインタを取り戻して保持する。
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState };
         Ok(Self {
@@ -274,6 +270,21 @@ impl PreviewHost {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// 支援技術向けの名前（#802）を載せる。このクラスはウィンドウテキストを描画しない。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    fn apply_accessible_name_to(hwnd: HWND) {
+        crate::presentation::accessibility::set_accessible_name(
+            hwnd,
+            &crate::fl!("acc-name-preview-pane"),
+        );
+    }
+
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    pub fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.hwnd);
     }
 
     pub fn is_visible(&self) -> bool {

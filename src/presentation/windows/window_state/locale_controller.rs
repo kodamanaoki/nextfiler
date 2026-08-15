@@ -36,6 +36,7 @@ impl LocaleController {
     /// 1. メニューバー（項目テキストを `HMENU` へ置いてある）
     /// 2. 一覧の列ヘッダー（ヘッダーコントロールへ置いてある）
     /// 3. ステータスバー Part 0（合成済みテキストを `set_text` してある）
+    /// 4. 自前描画コントロールの**支援技術向けの名前**（#802。実体は `SetWindowTextW`）
     ///
     /// ここに**入れていない**もの:
     ///
@@ -86,6 +87,53 @@ impl LocaleController {
         //    直後に届く**利用者起点**の更新で、背景の問い合わせ完了のように入力中へ割り込む類では
         //    ないため（サーチが生きていたとしても、次の 1 打鍵でクエリ表示に戻る）。
         StatusUiController::update_status_info(state);
+
+        // 4. 支援技術向けの名前（#802）。`set_accessible_name` の実体は `SetWindowTextW` で、
+        //    生成時に 1 度だけ書き込むので**画面の文字列と同じ理由で取り残される**（PR#1676 の
+        //    レビュー指摘）。見た目が変わらないぶん気付けず、スクリーンリーダーの利用者だけが
+        //    旧言語を読まれ続ける。
+        Self::reapply_accessible_names(state);
+    }
+
+    /// 自前描画コントロールの名前（#802）を現在のロケールで載せ直す（#1667 / PR#1676 レビュー）。
+    ///
+    /// 各コンポーネントの `apply_accessible_name` は**生成時と同じ関数**を通すので、カタログの
+    /// キーがここと二重にはならない（二重に書くと片方だけ古くなる）。
+    ///
+    /// 名前を持つのは**帯・ペインの単位**だけで、個々のボタン・タブ・セグメントは自前描画で
+    /// 子ウィンドウを持たない（項目単位の公開は #1222 以降の後続 Issue）。
+    fn reapply_accessible_names(state: &mut WindowState) {
+        // コマンドバーと、その内側のドライブバー（#881）。**委譲は実装側へ持たせない**——
+        // 本番とモックの両方に写るので、この配線を落としてもテストが緑のままになる
+        // （変異検証で実際に素通りした）。配線はここに置き、ここが唯一の門番になる。
+        if let Some(tb) = &state.ui.ui_components.toolbar {
+            tb.apply_accessible_name();
+            if let Some(db) = tb.get_drive_bar() {
+                db.apply_accessible_name();
+            }
+        }
+        if let Some(bc) = &state.ui.ui_components.breadcrumb_bar {
+            bc.apply_accessible_name();
+        }
+        if let Some(ph) = &state.ui.ui_components.preview_host {
+            ph.apply_accessible_name();
+        }
+        if let Some(tree) = &state.ui.tree_view_state.view {
+            tree.apply_accessible_name();
+        }
+        for pane in state.ui.pane_manager.panes.iter() {
+            if let Some(tc) = &pane.tab_control {
+                tc.apply_accessible_name();
+            }
+            if let Some(hv) = &pane.home_view {
+                hv.apply_accessible_name();
+            }
+            for tab in &pane.tabs {
+                if let Some(lv) = &tab.list_view {
+                    lv.apply_accessible_name();
+                }
+            }
+        }
     }
 }
 
@@ -138,6 +186,68 @@ mod tests {
         assert!(
             calls.iter().any(|c| c == "selection_summary"),
             "ステータスバー Part 0 を合成し直していない（旧言語が残る）: {calls:?}"
+        );
+    }
+
+    /// 支援技術向けの名前（#802）も載せ直すこと（PR#1676 のレビュー指摘）。
+    ///
+    /// 名前は `SetWindowTextW` で置いてくるだけなので、**画面を見ていても取り残しに気付けない**
+    /// ——スクリーンリーダーの利用者だけが旧言語を読まれ続ける。したがってここで固定する。
+    ///
+    /// 観測できるのは trait 越しに持つ 4 つ（コマンドバー・その内側のドライブバー・ツリー・
+    /// タブバー・一覧）まで。パンくず／プレビュー／ホームは具象型（実 HWND が要る）で
+    /// テストに置けないため、**同じ 1 か所（`reapply_accessible_names`）へ並べる**ことで
+    /// 取り残しを防いでいる。
+    #[test]
+    fn language_change_reapplies_accessible_names() {
+        use crate::tests::mocks::{MockTabControl, MockToolbar, MockTreeView};
+
+        let mut state = create_test_state();
+        let views = attach_recording_views(&mut state);
+
+        let toolbar = MockToolbar::new();
+        let toolbar_calls = toolbar.accessible_name_calls.clone();
+        let drive_bar_calls = toolbar.drive_bar.accessible_name_calls.clone();
+        state.ui.ui_components.toolbar = Some(Box::new(toolbar));
+
+        let tree = MockTreeView::new(Vec::new());
+        let tree_calls = tree.accessible_name_calls.clone();
+        state.ui.tree_view_state.view = Some(Box::new(tree));
+
+        let tab_control = MockTabControl::new();
+        let tab_calls = tab_control.calls.clone();
+        state.ui.pane_manager.panes[0].tab_control = Some(Box::new(tab_control));
+
+        LocaleController::reapply(&mut state);
+
+        assert_eq!(
+            *toolbar_calls.lock().unwrap(),
+            1,
+            "コマンドバーの名前が旧言語のまま残る"
+        );
+        assert_eq!(
+            *drive_bar_calls.lock().unwrap(),
+            1,
+            "ドライブバーの名前が旧言語のまま残る（コマンドバーの内側なので委譲が要る）"
+        );
+        assert_eq!(
+            *tree_calls.lock().unwrap(),
+            1,
+            "ツリーの名前が旧言語のまま残る"
+        );
+        assert!(
+            tab_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "apply_accessible_name"),
+            "タブバーの名前が旧言語のまま残る"
+        );
+        assert!(
+            all_calls(&views)
+                .iter()
+                .any(|c| c == "apply_accessible_name"),
+            "一覧の名前が旧言語のまま残る"
         );
     }
 

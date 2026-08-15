@@ -109,15 +109,31 @@ impl BreadcrumbBar {
                 state.as_mut() as *mut BreadcrumbState as isize,
             );
 
-            // 支援技術向けの名前（#802）。セグメントは自前描画で子ウィンドウを持たないため、
-            // セグメント単位の公開は後続 Issue。
-            crate::presentation::accessibility::set_accessible_name(
-                handle,
-                &crate::fl!("acc-name-breadcrumb"),
-            );
+            Self::apply_accessible_name_to(handle);
 
             Ok(Self { handle, state })
         }
+    }
+
+    /// 支援技術向けの名前（#802）を帯へ載せる。セグメントは自前描画で子ウィンドウを持たない
+    /// ため、セグメント単位の公開は後続 Issue。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。** 帯の名前は
+    /// [`LocaleController::reapply`] が載せ直すが、**セグメントの文字列そのものは #1675**
+    /// （そちらは表示テキストの話で、この帯の名前とは別の取り残し）。
+    ///
+    /// [`LocaleController::reapply`]:
+    ///     crate::presentation::windows::window_state::LocaleController::reapply
+    fn apply_accessible_name_to(handle: HWND) {
+        crate::presentation::accessibility::set_accessible_name(
+            handle,
+            &crate::fl!("acc-name-breadcrumb"),
+        );
+    }
+
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    pub fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.handle);
     }
 
     /// ウィンドウプロシージャ本体。

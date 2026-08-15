@@ -1726,6 +1726,17 @@ impl ItemListView {
         unsafe { state_mut(self.handle) }.map(|s| s.mode)
     }
 
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    ///
+    /// 生成時（`ItemListView::new`）と同じ [`accessible::apply_accessible_name`] を通す。名前は
+    /// 表示モードで変わる（一覧かフォルダーツリーか）ので、**そのときのモードから引き直す**
+    /// ——生成時のモードを覚えて使うと、List ⇄ Grid ⇄ Tree の切り替え後に古い名前を載せる。
+    pub fn apply_accessible_name(&self) {
+        if let Some(mode) = self.view_mode() {
+            accessible::apply_accessible_name(self.handle, mode);
+        }
+    }
+
     /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。
     ///
     /// Tree モード（左ペイン）は別種のビューのため対象外（呼ばれても無視）。件数・ビューポート高・

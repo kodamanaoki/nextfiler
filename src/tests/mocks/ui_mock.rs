@@ -167,6 +167,14 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push("update_column_headers".to_string());
     }
+    /// 支援技術向けの名前の載せ直し（#1667）。実ビューは `SetWindowTextW` を呼ぶだけなので、
+    /// モックは呼ばれたことだけを記録する。
+    fn apply_accessible_name(&self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("apply_accessible_name".to_string());
+    }
     fn set_model(&self, model: Box<dyn ItemModel>) {
         // 一覧反映: 旧状態をクリアし、モデルから件数・表示名・FileItem を取り込む。
         self.calls.lock().unwrap().push("set_model".to_string());
@@ -625,6 +633,12 @@ impl TabControlOperation for MockTabControl {
     fn set_focus(&self) {
         self.calls.lock().unwrap().push("set_focus".to_string());
     }
+    fn apply_accessible_name(&self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("apply_accessible_name".to_string());
+    }
     fn invalidate(&self) {
         self.calls.lock().unwrap().push("invalidate".to_string());
     }
@@ -744,6 +758,9 @@ pub struct MockTreeView {
     pub inline_rename_at: Arc<Mutex<Option<usize>>>,
     /// `take_pending_rename_node` が返す確定内容（#1050）。確定経路のテストが仕込む。
     pub pending_rename: Arc<Mutex<Option<(usize, String)>>>,
+    /// `apply_accessible_name` が呼ばれた回数（#1667）。ロケール切替で「フォルダーツリー」の
+    /// 名前を載せ直しているかを、`Box<dyn TreeViewOperation>` へ入れた後も観測するためのハンドル。
+    pub accessible_name_calls: Arc<Mutex<usize>>,
 }
 
 impl MockTreeView {
@@ -758,6 +775,7 @@ impl MockTreeView {
             viewport: Arc::new(Mutex::new(None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
             pending_rename: Arc::new(Mutex::new(None)),
+            accessible_name_calls: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -772,6 +790,9 @@ impl MockTreeView {
 impl TreeViewOperation for MockTreeView {
     fn get_handle(&self) -> HWND {
         self.handle
+    }
+    fn apply_accessible_name(&self) {
+        *self.accessible_name_calls.lock().unwrap() += 1;
     }
     fn set_focus(&self) {}
     fn invalidate(&self) {}
@@ -992,6 +1013,9 @@ pub struct MockDriveBar {
     drives: Arc<Mutex<Vec<String>>>,
     /// 選択中の項目インデックス。未選択は `None`。
     selected: Arc<Mutex<Option<usize>>>,
+    /// `apply_accessible_name` が呼ばれた回数（#1667）。ドライブバーはコマンドバーの内側に
+    /// あり、ロケール切替の呼び出しはそちらの委譲でしか届かないので、別に数える。
+    pub accessible_name_calls: Arc<Mutex<usize>>,
 }
 
 impl MockDriveBar {
@@ -1020,6 +1044,9 @@ impl MockDriveBar {
 impl DriveBarOperation for MockDriveBar {
     fn get_handle(&self) -> HWND {
         HWND(null_mut())
+    }
+    fn apply_accessible_name(&self) {
+        *self.accessible_name_calls.lock().unwrap() += 1;
     }
     fn set_focus(&self) {}
     fn invalidate(&self) {}
@@ -1085,6 +1112,9 @@ pub struct MockToolbar {
     /// 本番と同じく DriveBar を内包する（#976）。観測したいテストは `Box` へ入れる前に
     /// `toolbar.drive_bar.clone()` でハンドルを取る。
     pub drive_bar: MockDriveBar,
+    /// `apply_accessible_name` が呼ばれた回数（#1667）。ロケール切替で名前を載せ直しているか
+    /// （＝スクリーンリーダーが旧言語を読み続けないか）を外から観測するためのハンドル。
+    pub accessible_name_calls: Arc<Mutex<usize>>,
 }
 
 impl MockToolbar {
@@ -1104,6 +1134,12 @@ impl ToolbarOperation for MockToolbar {
     }
     fn set_focus(&self) {
         *self.focus_calls.lock().unwrap() += 1;
+    }
+    /// 本番（`Toolbar`）と同じく**帯自身の名前だけ**を載せる（#1667）。内側の DriveBar は
+    /// 呼び出し側が `get_drive_bar()` 越しに載せ直す——ここで委譲すると、その配線を落としても
+    /// モックが肩代わりして緑のままになる（実際に変異検証で素通りした）。
+    fn apply_accessible_name(&self) {
+        *self.accessible_name_calls.lock().unwrap() += 1;
     }
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
         Some(&self.drive_bar)

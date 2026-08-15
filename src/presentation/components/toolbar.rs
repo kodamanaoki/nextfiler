@@ -73,12 +73,7 @@ pub struct Toolbar {
 impl Toolbar {
     pub fn new(parent: HWND, drive_bar_id: i32) -> Result<Self, windows::core::Error> {
         let handle = unsafe { Self::create_window(parent)? };
-        // 支援技術向けの名前（#802）。ボタンは自前描画で子ウィンドウを持たないため、
-        // 個々のボタンの公開は後続 Issue。まずは帯自体に名前を付ける。
-        crate::presentation::accessibility::set_accessible_name(
-            handle,
-            &crate::fl!("acc-name-command-bar"),
-        );
+        Self::apply_accessible_name_to(handle);
 
         let colors = CommandBarColors::default();
         let mut state = Box::new(CommandBarState {
@@ -244,6 +239,18 @@ impl Toolbar {
 
     pub fn get_drive_bar(&self) -> Option<&DriveBar> {
         self.drive_bar.as_ref()
+    }
+
+    /// 支援技術向けの名前（#802）を帯へ載せる。ボタンは自前描画で子ウィンドウを持たないため、
+    /// 個々のボタンの公開は後続 Issue。まずは帯自体に名前を付ける。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。** 生成の途中（`Self` を組む前）にも
+    /// 呼ぶため、`&self` ではなく HWND を受ける関連関数にしてある。
+    fn apply_accessible_name_to(handle: HWND) {
+        crate::presentation::accessibility::set_accessible_name(
+            handle,
+            &crate::fl!("acc-name-command-bar"),
+        );
     }
 
     fn scale(&self, px: i32) -> i32 {
@@ -524,6 +531,10 @@ impl super::specs::ToolbarOperation for Toolbar {
         self.drive_bar
             .as_ref()
             .map(|db| db as &dyn super::specs::DriveBarOperation)
+    }
+
+    fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.handle);
     }
 
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {

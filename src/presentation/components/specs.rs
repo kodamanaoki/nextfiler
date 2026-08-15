@@ -371,6 +371,11 @@ pub trait ListViewOperation {
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         crate::presentation::utils::SelectionSummary::default()
     }
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    ///
+    /// 名前は `SetWindowTextW` で**一度置いてくる**ため、言語を変えても書き戻らない。
+    /// 生成時と同じ関数を呼ぶ実装にすること（キーを 2 か所へ書くと片方だけ古くなる）。
+    fn apply_accessible_name(&self) {}
 }
 
 /// TabControl操作の抽象インターフェース
@@ -411,6 +416,9 @@ pub trait TabControlOperation {
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);
     fn set_dpi(&mut self, dpi: u32);
     fn hit_test(&self, pt: POINT) -> Option<usize>;
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    fn apply_accessible_name(&self) {}
 }
 
 /// TreeView 操作の抽象インターフェース（プレゼンテーション層のポート）。
@@ -522,6 +530,9 @@ pub trait TreeViewOperation {
     /// 自然順ソート（#1357）の切り替えを全ノードの子へ適用し、可視リストを作り直す。
     /// ルートは並べ替えない（固定配置を保つ）。既定 no-op。
     fn set_natural_sort(&self, _natural: bool) {}
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    fn apply_accessible_name(&self) {}
 }
 
 /// パンくずバー操作の抽象インターフェース（#676）。
@@ -624,6 +635,9 @@ pub trait DriveBarOperation {
     fn set_cur_sel(&self, index: usize);
     fn set_item_height(&self, index: i32, height: i32);
     fn apply_font(&self, font: HFONT);
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    fn apply_accessible_name(&self) {}
 }
 
 /// StatusBar操作の抽象インターフェース
@@ -673,4 +687,11 @@ pub trait ToolbarOperation {
     /// ヘッダー帯の Mica 延長可否（#822）を反映する。true のとき帯背景をグラスにし、
     /// アイコン・DriveBar 裏当てをアルファ付きで描く。既定は何もしない（テストモック用）。
     fn set_mica_active(&mut self, _active: bool) {}
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    ///
+    /// **帯自身の名前だけを載せる。** 内側の DriveBar（#881）は呼び出し側が
+    /// [`Self::get_drive_bar`] 越しに自分で載せ直す——ここで委譲すると、委譲そのものが
+    /// 実装側（本番とモックの両方）に写り、呼び出し側のテストでは落とせなくなる。
+    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    fn apply_accessible_name(&self) {}
 }
