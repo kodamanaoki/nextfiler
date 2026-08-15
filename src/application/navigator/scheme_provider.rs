@@ -963,6 +963,17 @@ mod tests {
     /// [`production_entry_point_passes_the_configured_limit`] が別途固定する。
     const TEST_LIMIT: u64 = 64;
 
+    /// 上限超過を伝えるエラーか（[`nested_too_large_error`] が作る形）。
+    ///
+    /// `ErrorDetail` の `Display` は**キーと引数をそのまま書く**（ローダーを引かない）ので、
+    /// 訳文ではなくキーの同一性で見る。キー文字列を直に書かず [`ErrorDetail::key`] を通すのは、
+    /// 「解決結果とキーを比べている」形と区別を付けるため（#1663）——あちらは i18n の
+    /// 初期化順に依存して稀に落ちる。
+    fn is_nested_too_large(err: &AppError) -> bool {
+        let key = ErrorDetail::key("archive-nested-too-large").to_string();
+        matches!(err, AppError::ArchiveError(m) if m.to_string().starts_with(&key))
+    }
+
     // ─── 未対応スキーム／URL の切り分け（#1302）──────────────────────────
 
     /// スキーム部だけを見せる側と URL 全体を見せる側の**振り分け**を突く。
@@ -1124,9 +1135,8 @@ mod tests {
             panic!("上限超過は進入させない");
         };
 
-        // `fl!` は i18n 未ロードのテスト環境ではキー文字列を返すので、訳文ではなくキーで見る。
         assert!(
-            matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive-nested-too-large")),
+            is_nested_too_large(&err),
             "上限超過だと分かるエラーであるべき: {err:?}"
         );
         // 親（outer.zip）の FS は作られるが、内側アーカイブの FS は作られない。
@@ -1256,7 +1266,7 @@ mod tests {
         };
 
         assert!(
-            matches!(&err, AppError::ArchiveError(m) if m.to_string().contains("archive-nested-too-large")),
+            is_nested_too_large(&err),
             "provider 側で弾かれた場合も同じ文言に揃えるべき: {err:?}"
         );
     }

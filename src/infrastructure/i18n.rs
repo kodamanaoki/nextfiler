@@ -142,6 +142,40 @@ pub fn tr_args(message_id: &str, args: &[(&str, String)]) -> String {
     }
 }
 
+/// `produce` の結果が `message_id` を [`tr`] と同じ経路で解決したものか。一致すればその値を
+/// `Ok` で返し、違えば実測を載せた `Err` を返す（#1663）。
+///
+/// # なぜ期待値を 2 回引くか
+///
+/// [`LOADER`] は**プロセス全体で 1 つ**で、単体テストでは未初期化のことが多い。未初期化なら
+/// `fl!` / `tr` はメッセージ ID をそのまま返すので、`assert_eq!(actual, "some-key")` と書けば
+/// 緑になる——が、同じテストバイナリの中に `init` を呼ぶテストが 9 か所あり、そちらが先に
+/// 走ると訳文が返ってテスト順で落ちる。
+///
+/// 期待値を `tr` で作れば「両辺とも未解決／両辺とも訳文」で揃う……のは**期待値と実値を同じ
+/// 状態で引けたときだけ**で、両者は別々に lock を取るため、その合間に `init` が完了すると
+/// 片方だけ訳文になる（PR #1679 のレビュー指摘）。窓は狭いが、消えてはいない。
+///
+/// そこで `produce` の**前後**で期待値を引き、どちらかと一致すればよいことにする。切り替えが
+/// 挟まっても、2 回のうち一方は必ず `produce` と同じ状態で引けている。
+///
+/// # 何を見ていないか
+///
+/// 引数を差し込むメッセージ（`fl!("…", n = 1)`）は [`tr`] では引けないので対象外。同じ形が
+/// 要るなら、呼び出し側で期待値を前後 2 回引く（`file_operation_logic` の
+/// `test_get_operation_name_unknown` が一例）。
+pub fn resolved_like(message_id: &str, produce: impl FnOnce() -> String) -> Result<String, String> {
+    let before = tr(message_id);
+    let actual = produce();
+    let after = tr(message_id);
+    if actual == before || actual == after {
+        return Ok(actual);
+    }
+    Err(format!(
+        "{actual:?} は {message_id:?} の解決結果ではない（前 {before:?} / 後 {after:?}）"
+    ))
+}
+
 /// Helper macro to get localized string
 #[macro_export]
 macro_rules! fl {

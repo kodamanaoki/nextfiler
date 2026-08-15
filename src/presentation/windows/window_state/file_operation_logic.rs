@@ -33,12 +33,21 @@ mod tests {
     use super::*;
     use crate::application::job_manager::file_op as op;
 
+    /// 各操作種別が**自分のラベル**を引くこと（未知フォールバックへ落ちない）。
+    ///
+    /// どのキーから来ているかは [`i18n::resolved_like`] で見る（#1663）。実値と期待値を
+    /// 1 回ずつ引く形は、`i18n::LOADER`（プロセス全体で 1 つ）を別のテストが初期化する瞬間を
+    /// 跨ぐと片方だけ訳文になるので、期待値は産出の前後 2 回引く。元は
+    /// `!name.contains("op-unknown")` だけを見ていたが、それは**初期化済みだと常に真**
+    /// （訳文にキーは現れない）で、対応が入れ替わっていても通る。
     #[test]
     fn test_get_operation_name() {
         let test_cases = vec![
             (op::CREATE_DIR, "toolbar-mkdir"),
             (op::CREATE_FILE, "op-create-file"),
+            (op::CREATE_FROM_TEMPLATE, "op-create-from-template"),
             (op::RENAME, "toolbar-rename"),
+            (op::BATCH_RENAME, "batch-rename-title"),
             (op::CHANGE_ATTRIBUTES, "op-change-attributes"),
             (op::DELETE_ITEMS, "toolbar-delete"),
             (op::COPY_ITEMS, "toolbar-copy"),
@@ -48,26 +57,36 @@ mod tests {
             (op::EXTRACT_ITEMS, "op-extract-title"),
             (op::SPLIT_FILE, "op-split-title"),
             (op::JOIN_FILES, "op-join-title"),
+            (op::RESTORE_ITEMS, "op-restore-title"),
+            (op::APPLY_VIEW_PROPS, "progress-operation-apply-viewprops"),
+            (op::SYNC_SCAN, "progress-operation-sync-scan"),
+            (op::SYNC_APPLY, "progress-operation-sync-apply"),
+            (op::HASH_FILES, "progress-operation-hash-files"),
         ];
 
-        for (op_type, _expected_key) in test_cases {
-            let name = FileOperationLogic::get_operation_name(op_type);
-            // Note: In tests, crate::fl! might return the key itself or a formatted string depending on setup.
-            // Since we use the real fl! macro which uses fluent-templates,
-            // the name should NOT be the "op-unknown" fallback for these cases.
-            assert!(
-                !name.contains("op-unknown"),
-                "Op type {} returned unknown",
-                op_type
-            );
+        for (op_type, expected_key) in test_cases {
+            crate::infrastructure::i18n::resolved_like(expected_key, || {
+                FileOperationLogic::get_operation_name(op_type)
+            })
+            .unwrap_or_else(|e| panic!("op_type={op_type} が引くラベル: {e}"));
         }
     }
 
+    /// 未知の種別は種別番号を差し込んだフォールバックへ落ちる。
+    ///
+    /// 引数を差し込むので [`i18n::resolved_like`]（引数なし解決）では引けない。同じ理由で
+    /// 期待値を産出の前後 2 回引き、どちらかと一致すればよいとする（#1663）。
     #[test]
     fn test_get_operation_name_unknown() {
-        let name = FileOperationLogic::get_operation_name(999);
-        // If it's the unknown fallback, it usually contains the op_type number
-        // or the message key itself depending on how fl! is mocked or configured.
-        assert!(name.contains("999") || name.contains("op-unknown"));
+        let expected = || crate::fl!("op-unknown", op_type = 999i32);
+        let (before, name, after) = (
+            expected(),
+            FileOperationLogic::get_operation_name(999),
+            expected(),
+        );
+        assert!(
+            name == before || name == after,
+            "未知の種別が op-unknown へ落ちていない: {name:?}（前 {before:?} / 後 {after:?}）"
+        );
     }
 }

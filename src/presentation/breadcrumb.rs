@@ -139,12 +139,23 @@ mod tests {
 
     /// WSL は「WSL > Ubuntu > home」と出す（#658）。共有ルートは `Path::file_name()` が
     /// `None` なので、フレンドリ名が無いと末尾が `\\wsl.localhost\Ubuntu` の生表示に落ちる。
+    ///
+    /// 先頭のセクション名は**キー文字列で書かない**（#1663）。`i18n::LOADER` はプロセス全体で
+    /// 1 つなので、同じテストバイナリの中で `i18n::init` を呼ぶテストが先に走ると `fl!` は
+    /// 訳文（`WSL`）を返す。キーを期待値に直書きするとテスト順で稀に落ちるので、解決結果か
+    /// どうかは [`i18n::resolved_like`] で見る（期待値を産出の前後 2 回引くので、初期化の
+    /// 瞬間を跨いでも成立する）。末尾 2 つは i18n を通らないのでそのまま比べる。
     #[test]
     fn wsl_segments_use_distribution_name() {
         let path = VirtualPath::from_string(r"\\wsl.localhost\Ubuntu\home");
-        let labels: Vec<String> = build_segments(&path).into_iter().map(|s| s.label).collect();
-        // fl! はテスト環境ではキー文字列を返す（i18n 未ロード）。
-        assert_eq!(labels, vec!["tree-section-wsl", "Ubuntu", "home"]);
+        crate::infrastructure::i18n::resolved_like("tree-section-wsl", || {
+            let segments = build_segments(&path);
+            let labels: Vec<&str> = segments.iter().map(|s| s.label.as_str()).collect();
+            assert_eq!(labels.len(), 3, "WSL > Ubuntu > home: {labels:?}");
+            assert_eq!(labels[1..], ["Ubuntu", "home"]);
+            segments[0].label.clone()
+        })
+        .expect("先頭は WSL セクションのローカライズ名");
     }
 
     #[test]
