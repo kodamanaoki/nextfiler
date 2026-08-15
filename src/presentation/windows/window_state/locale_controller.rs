@@ -112,10 +112,13 @@ impl LocaleController {
 
         // 6. タブの見出し（#1675）。`Tab::get_name` はセクション見出しをローカライズ名で返すので、
         //    `home://` や `drives://` を開いているタブは旧言語のまま残る。背面タブも含めて
-        //    全部やる（切り替えてから見えるのでは、そのタブだけ旧言語が残る）。
+        //    全部見る（切り替えてから見えるのでは、そのタブだけ旧言語が残る）。実際に書き換わる
+        //    のはセクション見出しのタブだけで、フォルダーのタブには触らない
+        //    （[`Pane::relabel_tab_for_locale`] に理由がある——一律の作り直しは実パスへの
+        //    シェル問い合わせを起こし、到達不能な場所のタブで UI スレッドが止まる）。
         for pane in state.ui.pane_manager.panes.iter_mut() {
             for index in 0..pane.tabs.len() {
-                pane.refresh_tab_label(index);
+                pane.relabel_tab_for_locale(index);
             }
         }
 
@@ -542,8 +545,10 @@ mod tests {
 
     /// セクション見出しを開いているタブの見出しも載せ直すこと（#1675）。
     ///
-    /// `Tab::get_name` はセクションをローカライズ名で返すので、`home://` のタブは
-    /// 旧言語のまま残る。フォルダーのタブ（`C:\`）は言語に依らないので変わらない。
+    /// `Tab::get_name` はセクションをローカライズ名で返すので、`home://` のタブは旧言語のまま
+    /// 残る。**背面タブ**（ここでは index 1）まで届くこと、そして**フォルダーのタブには
+    /// 触らない**ことの両方を測る。後者は速度ではなく安全の問題で、見出しの作り直しは FS へ
+    /// 表示名を問い合わせるため、到達不能な NAS のタブがあると UI スレッドが止まる。
     #[test]
     fn language_change_relabels_tabs_that_sit_on_a_section() {
         use crate::presentation::utils::section_display_name;
@@ -551,25 +556,29 @@ mod tests {
 
         let mut state = create_test_state();
         let home = VirtualPath::from_string("home://");
-        state.ui.pane_manager.panes[0].add_tab(home.clone());
+        let background = state.ui.pane_manager.panes[0].add_tab(home.clone());
+        assert_ne!(
+            background, state.ui.pane_manager.panes[0].active_tab_index,
+            "前提: ホームのタブは背面にある"
+        );
         let tab_control = MockTabControl::new();
         let calls = tab_control.calls.clone();
         state.ui.pane_manager.panes[0].tab_control = Some(Box::new(tab_control));
 
         LocaleController::reapply(&mut state);
 
+        let calls = calls.lock().unwrap().clone();
         let expected = format!(
-            "set_item_text(1, {})",
+            "set_item_text({background}, {})",
             section_display_name(&home).expect("ホームの見出し名が引けること")
         );
-        let calls = calls.lock().unwrap().clone();
         assert!(
             calls.contains(&expected),
-            "ホームを開いているタブの見出しが旧言語のまま残る: {calls:?}"
+            "ホームを開いている背面タブの見出しが旧言語のまま残る: {calls:?}"
         );
         assert!(
-            calls.contains(&"set_item_text(0, C:\\)".to_string()),
-            "背面タブを含めて全タブの見出しを作り直していない: {calls:?}"
+            !calls.iter().any(|c| c.starts_with("set_item_text(0,")),
+            "フォルダーのタブまで作り直している（言語で変わらないのに FS へ問い合わせる）: {calls:?}"
         );
     }
 

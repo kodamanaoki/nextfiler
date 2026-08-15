@@ -208,6 +208,30 @@ impl Pane {
         }
     }
 
+    /// `index` のタブの見出しを**ロケール切替のために**載せ直す（#1675）。
+    ///
+    /// [`refresh_tab_label`](Self::refresh_tab_label) と違い、**セクション見出し（`home://` 等）を
+    /// 開いているタブだけ**を、アイコンに触らず文字列だけ書き換える。言語で変わるのはその
+    /// 見出しだけで、フォルダーのタブはフォルダー名なので変わらないため。
+    ///
+    /// 「変わらないものも一律に作り直す」形にしないのは値段のため——見出しの合成
+    /// （`Navigator::get_display_name`）は FS へ表示名を問い合わせ、アイコンは実パスへ
+    /// `SHGetFileInfoW` を投げる。どちらも UI スレッドで走るので、**切断ドライブや到達不能な
+    /// NAS のタブが 1 つ開いているだけで、言語を変えた瞬間にアプリが固まる**。
+    pub fn relabel_tab_for_locale(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let Some(name) =
+            crate::presentation::utils::section_display_name(tab.navigator.get_current_path())
+        else {
+            return;
+        };
+        if let Some(tc) = self.tab_control.as_mut() {
+            tc.set_item_text(index, &name);
+        }
+    }
+
     pub fn update_active_tab_text(&mut self) {
         let index = self.active_tab_index;
         self.refresh_tab_label(index);
