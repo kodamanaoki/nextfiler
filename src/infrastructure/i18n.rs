@@ -349,6 +349,56 @@ pub fn contains_japanese(text: &str) -> bool {
     })
 }
 
+/// メニュー文言のアクセスキー表記（末尾の `(&X)`）を読む、検査専用の共有部品（#1666）。
+///
+/// 読み手を使う側が 2 か所ある——カタログだけで測れる規約（このファイルの検査群）と、
+/// 「どの項目が同じメニューに並ぶか」を知らないと測れない重複（[`components::menu`] の検査）。
+/// 表記の読み取りを両方へ書くと、**片方だけ緩めてももう片方が緑のまま**になる（門番を 2 か所に
+/// 割ると片方を外しても通る、#1625 と同じ形）ので、読み手はここ 1 つに保つ。
+///
+/// [`components::menu`]: crate::presentation::components::menu
+#[cfg(test)]
+pub(crate) mod menu_access_key {
+    use std::collections::BTreeMap;
+
+    /// 文言の末尾に置かれたアクセスキー表記から文字を取る。`ネットワーク(&N)` なら `'N'`。
+    ///
+    /// **末尾にアンカーして測る**のが要点。`(&` を含むかどうかで測ると
+    /// `OneDrive (&Personal) Login` のように括弧が語の一部である文言を「表記あり」と読んで
+    /// しまう（#1666 の起票時に実在した形）。末尾の省略記号（`...` / `…`）は表記の外側なので
+    /// 先に落とす。
+    ///
+    /// インライン形式（`&Network`）と、末尾表記のほかに `&` が残っている文言は `None`。
+    /// 「アクセスキーが末尾の 1 か所に閉じている」ことまで含めてここで判定する。
+    pub(crate) fn of(label: &str) -> Option<char> {
+        let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}']);
+        let (head, key) = trimmed.strip_suffix(')')?.rsplit_once("(&")?;
+        let mut keys = key.chars();
+        let access_key = keys.next()?;
+        if keys.next().is_some() || !access_key.is_ascii_alphanumeric() || head.contains('&') {
+            return None;
+        }
+        Some(access_key)
+    }
+
+    /// ロケールごとの `menu-*` の表示文字列。
+    ///
+    /// グローバルのローダー（[`init`](super::init)）は触らない——初期化順に依存するテストは
+    /// 並行実行で稀に落ちる（#1663）。
+    pub(crate) fn labels_by_locale() -> BTreeMap<String, BTreeMap<String, String>> {
+        super::tests::locales()
+            .into_iter()
+            .map(|locale| {
+                let labels = super::tests::message_texts(&locale)
+                    .into_iter()
+                    .filter(|(key, _)| key.starts_with("menu-"))
+                    .collect();
+                (locale, labels)
+            })
+            .collect()
+    }
+}
+
 /// カタログ間のキー整合検証（#697）。
 ///
 /// `fl!` はコンパイル時にキーの存在を検証するがフォールバック言語のカタログだけが対象で、
@@ -383,7 +433,7 @@ mod tests {
         files
     }
 
-    fn locales() -> BTreeSet<String> {
+    pub(super) fn locales() -> BTreeSet<String> {
         embedded_catalogs()
             .into_iter()
             .map(|(locale, _)| locale)
@@ -554,7 +604,7 @@ mod tests {
     ///
     /// 上のキー・変数の検証はメッセージの**中身**を見ないので、値だけを見る検査はここから引く。
     /// 拾う範囲は resolver が画面へ出すものに合わせる（[`collect_inline_text`] に一覧がある）。
-    fn message_texts(locale: &str) -> BTreeMap<String, String> {
+    pub(super) fn message_texts(locale: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (file_locale, path) in embedded_catalogs() {
             if file_locale != locale {
@@ -814,6 +864,156 @@ selected = { $n ->
                 );
             }
         }
+    }
+
+    /// アクセスキーを持たないことが正しい `menu-*`。
+    ///
+    /// **選べない項目だけ**が載る。`menu-tags-empty` は「タグがありません」のプレースホルダーで、
+    /// 無効項目として並ぶ（`add_disabled_item`）ため打鍵で選ばれることがない。実行できる項目を
+    /// ここへ足すと、その項目のアクセスキーが黙って消せるようになる。
+    const MENU_KEYS_WITHOUT_ACCESS_KEY: &[&str] = &["menu-tags-empty"];
+
+    /// [`menu_access_key::of`] が**末尾の表記だけ**を読むこと（#1666）。
+    ///
+    /// この読み手が緩むと、下のメニュー検査 3 本と `components::menu` の重複検査が同じぶんだけ
+    /// 緩む（緩んだ形の文言を足しても違反 0 件で通る）。形ごとにここで固定する。
+    #[test]
+    fn access_keys_are_read_only_from_the_end_of_the_label() {
+        use super::menu_access_key::of;
+        assert_eq!(of("ネットワーク(&N)"), Some('N'));
+        assert_eq!(of("Network(&N)"), Some('N'));
+        // 省略記号は表記の外側。`...` と `…` の両方がカタログにある。
+        assert_eq!(of("ファイルの分割(&S)..."), Some('S'));
+        assert_eq!(of("書庫の文字コードを指定(&Z)…"), Some('Z'));
+        // 数字も割り当ててある（`menu-view-group-*` / `menu-s3-connect`）。
+        assert_eq!(of("Group by Name(&1)"), Some('1'));
+        // インライン形式は「表記が無い」と読む。これが #1666 で画面から消えていた形。
+        assert_eq!(of("&Network"), None);
+        assert_eq!(of("Open in File E&xplorer"), None);
+        // 括弧が語の一部の文言。`(&` を含むかで測ると通ってしまう（起票時に実在した）。
+        assert_eq!(of("OneDrive (&Personal) Login"), None);
+        // 末尾に表記があっても、ほかに `&` が残っているものは通さない。
+        assert_eq!(of("Ta&gs(&G)"), None);
+        assert_eq!(of("アクセスキー無し"), None);
+        assert_eq!(of("末尾が閉じていない(&N"), None);
+        assert_eq!(of(""), None);
+    }
+
+    /// すべてのロケールの `menu-*` が末尾 `(&X)` のアクセスキー表記を持つこと（#1666）。
+    ///
+    /// 形式で**画面上の見え方が変わる**のが理由。`(&N)` は `&` が消えて `(N)` が文字として
+    /// 残るので常時見えるが、インライン `&` は下線頼みになり、メニューバーは Alt を押すまで、
+    /// 自前描画のポップアップ（`LABEL_TEXT_FLAGS` が `DT_HIDEPREFIX` 固定）に至っては
+    /// **一切**下線を出さない。起票時の en は 24 件がインライン形式で、英語のポップアップでは
+    /// アクセスキーの手がかりが画面上に皆無だった。
+    #[test]
+    fn menu_labels_carry_a_trailing_access_key() {
+        let labels_by_locale = super::menu_access_key::labels_by_locale();
+        assert!(
+            labels_by_locale.len() >= 2,
+            "突き合わせるロケールが足りない: {:?}",
+            labels_by_locale.keys().collect::<Vec<_>>()
+        );
+
+        let mut violations = Vec::new();
+        for (locale, labels) in &labels_by_locale {
+            // 空回り防止。キーの命名を変えたならこの下限も一緒に直す。
+            assert!(
+                labels.len() >= 90,
+                "{locale} カタログの `menu-*` が {} 件しかない",
+                labels.len()
+            );
+            for (key, label) in labels {
+                if MENU_KEYS_WITHOUT_ACCESS_KEY.contains(&key.as_str()) {
+                    assert!(
+                        !label.contains('&'),
+                        "  {locale}/{key} = {label}（許可リストにあるのにアクセスキーがある）"
+                    );
+                    continue;
+                }
+                if super::menu_access_key::of(label).is_none() {
+                    violations.push(format!("  {locale}/{key} = {label}"));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "メニュー文言は末尾 `(&X)` の形にすること（インライン `&` は画面に出ない）:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// 同じキーのアクセスキーがロケール間で一致すること（#1666）。
+    ///
+    /// 割り当てが割れていると、言語を切り替えただけで同じ操作の打鍵が変わる。起票時は
+    /// `menu-cloud-manage` が ja だけ `(&M)` を持ち en は無し、ログアウト 5 件は ja がサービスの
+    /// 頭文字・en が `Lo&gout` の `G` と、**有無と文字の両方**が食い違っていた。
+    #[test]
+    fn menu_access_keys_agree_across_locales() {
+        let labels_by_locale = super::menu_access_key::labels_by_locale();
+        let reference = labels_by_locale
+            .get(REFERENCE_LOCALE)
+            .unwrap_or_else(|| panic!("基準ロケール {REFERENCE_LOCALE} の `menu-*` が読めない"));
+
+        let mut violations = Vec::new();
+        for (locale, labels) in &labels_by_locale {
+            if locale == REFERENCE_LOCALE {
+                continue;
+            }
+            for (key, label) in labels {
+                // キー集合そのものの食い違いは `all_locales_have_identical_message_keys` が見る。
+                let Some(reference_label) = reference.get(key) else {
+                    continue;
+                };
+                if super::menu_access_key::of(reference_label) != super::menu_access_key::of(label)
+                {
+                    violations.push(format!(
+                        "  {key}: {REFERENCE_LOCALE} = {reference_label} / {locale} = {label}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "アクセスキーがロケール間で食い違っている:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// ログインとログアウトが同じアクセスキーを持つこと（#1666）。
+    ///
+    /// この 2 つは**メニューの同じ位置に差し替わる**（認証状態を見て `WM_INITMENUPOPUP` が
+    /// 入れ替える）。文字が違うと、同じ場所を同じキーで押せるかどうかが接続状態で変わる。
+    /// メニューバーのレイアウト（`MENUBAR`）にはログイン側しか載らないため、重複検査も
+    /// **ここが揃っていることを前提に**ログイン側だけを見ている。
+    #[test]
+    fn login_and_logout_share_their_access_key() {
+        let labels_by_locale = super::menu_access_key::labels_by_locale();
+        let mut pairs = 0usize;
+        let mut violations = Vec::new();
+        for (locale, labels) in &labels_by_locale {
+            for (key, login) in labels {
+                let Some(stem) = key.strip_suffix("-login") else {
+                    continue;
+                };
+                let logout_key = format!("{stem}-logout");
+                let Some(logout) = labels.get(&logout_key) else {
+                    violations.push(format!("  {locale}/{key} に対応する {logout_key} が無い"));
+                    continue;
+                };
+                pairs += 1;
+                if super::menu_access_key::of(login) != super::menu_access_key::of(logout) {
+                    violations.push(format!("  {locale}: {login} / {logout}"));
+                }
+            }
+        }
+        // 空回り防止。クラウド 5 系統ぶんがロケールごとに並ぶ。
+        assert!(pairs >= 10, "ログイン/ログアウトの対が {pairs} 組しかない");
+        assert!(
+            violations.is_empty(),
+            "同じ位置に差し替わる項目のアクセスキーが揃っていない:\n{}",
+            violations.join("\n")
+        );
     }
 
     /// `AppError` の payload へ差し込む詳細文（`error-detail-*`、#1652）が基準ロケールで
