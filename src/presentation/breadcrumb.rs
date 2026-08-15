@@ -139,12 +139,22 @@ mod tests {
 
     /// WSL は「WSL > Ubuntu > home」と出す（#658）。共有ルートは `Path::file_name()` が
     /// `None` なので、フレンドリ名が無いと末尾が `\\wsl.localhost\Ubuntu` の生表示に落ちる。
+    ///
+    /// 先頭のセクション名は**キー文字列で書かない**（#1663）。`i18n::LOADER` はプロセス全体で
+    /// 1 つなので、同じテストバイナリの中で `i18n::init` を呼ぶテストが先に走ると `fl!` は
+    /// 訳文（`WSL`）を返す。キーを期待値に直書きすると「まだ誰も初期化していない」ことに
+    /// 依存し、テスト順で稀に落ちる。期待値も同じ解決経路から作れば、ローダーの状態に
+    /// かかわらず成立する。
     #[test]
     fn wsl_segments_use_distribution_name() {
         let path = VirtualPath::from_string(r"\\wsl.localhost\Ubuntu\home");
         let labels: Vec<String> = build_segments(&path).into_iter().map(|s| s.label).collect();
-        // fl! はテスト環境ではキー文字列を返す（i18n 未ロード）。
-        assert_eq!(labels, vec!["tree-section-wsl", "Ubuntu", "home"]);
+        let wsl_section = section_display_name(&VirtualPath::from_string("wsl://"))
+            .expect("WSL セクション名が引けること");
+        assert_eq!(
+            labels,
+            vec![wsl_section, "Ubuntu".to_string(), "home".to_string()]
+        );
     }
 
     #[test]

@@ -738,26 +738,30 @@ mod tests {
         assert!(descriptor_for_service(ServiceType::OneDriveBusiness).is_none());
     }
 
+    /// 表示名の単一ソースが `tree-*` ラベルであること。
+    ///
+    /// 期待値は**キー文字列ではなく `fl!` で作る**（#1663）。`i18n::LOADER` はプロセス全体で
+    /// 1 つなので、キーを直書きすると「同じテストバイナリの中でまだ誰も `i18n::init` を
+    /// 呼んでいない」ことに依存し、テスト順で稀に落ちる。同じ解決経路から期待値を作れば、
+    /// ローダーが未初期化でも初期化済みでも「どのキーを引いているか」を押さえられる。
     #[test]
     fn test_service_display_label_folds_onedrive() {
-        // fl! はテスト環境ではキー文字列を返す（i18n 未ロード）。表示名の単一ソースが
-        // tree-* ラベルであることを確認する。
         assert_eq!(
-            service_display_label(ServiceType::GoogleDrive).as_deref(),
-            Some("tree-google-drive")
+            service_display_label(ServiceType::GoogleDrive),
+            Some(crate::fl!("tree-google-drive"))
         );
         assert_eq!(
-            service_display_label(ServiceType::Box).as_deref(),
-            Some("tree-box")
+            service_display_label(ServiceType::Box),
+            Some(crate::fl!("tree-box"))
         );
         // OneDrive personal/business は合成 OneDrive 記述子のラベルへ集約する。
         assert_eq!(
-            service_display_label(ServiceType::OneDrivePersonal).as_deref(),
-            Some("tree-onedrive")
+            service_display_label(ServiceType::OneDrivePersonal),
+            Some(crate::fl!("tree-onedrive"))
         );
         assert_eq!(
-            service_display_label(ServiceType::OneDriveBusiness).as_deref(),
-            Some("tree-onedrive")
+            service_display_label(ServiceType::OneDriveBusiness),
+            Some(crate::fl!("tree-onedrive"))
         );
     }
 
