@@ -1953,17 +1953,74 @@ mod tests {
         );
     }
 
+    /// 収集を**進ませない** FS。`list_directory` は送り手（テスト）が解放するまで返らないので、
+    /// [`EntrySet`] は確実に `Pending` のままになる（#1690）。
+    ///
+    /// 「`spawn` の直後に `cancel` すれば `Ready` にならない」は**競争**であって保証ではない。
+    /// 対象 1 件のモックでは収集が一瞬で終わり、`cancel` を書き込む前にワーカーが `finish` を
+    /// 終えていれば `Ready` になる（`finish` は `Pending` のときだけ書き換えるので後着は効かない）。
+    /// 実際、`spawn` の直後に 50ms 待つ変異を入れると必ず赤くなる。
+    ///
+    /// 待ちを `Receiver` にしているのは後始末のため。assert が panic して送り手が落ちても `recv`
+    /// は `Err` で返るので、関門を開ける後始末を書き忘れても待ちワーカーが残らない。
+    struct BlockingFs {
+        /// 解放の合図を受ける端。`Receiver` は `Sync` でないので `Mutex` に入れる。
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl FileSystem for BlockingFs {
+        fn list_directory(
+            &self,
+            _path: &std::path::Path,
+            _sink: &mut dyn crate::domain::ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), crate::domain::error::AppError> {
+            // キャンセルは見ない。見てしまうと「打ち切りが間に合うか」の競争に戻る。
+            let _ = self.gate.lock().expect("関門").recv();
+            Ok(())
+        }
+
+        fn exists(&self, _path: &std::path::Path) -> bool {
+            true
+        }
+
+        fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
+            Ok(Vec::new())
+        }
+
+        fn get_item(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<crate::domain::FileItem, crate::domain::error::AppError> {
+            panic!(
+                "#1521: 種別の決まっている項目に stat を撃っている: {}",
+                path.display()
+            );
+        }
+    }
+
     /// 収集が終わっていなければ 1 件も返さない（同期フォールバックが「運びきった」と誤認しない）。
+    ///
+    /// 未完了は**関門つき FS で確定させる**（[`BlockingFs`] 参照）。`spawn` → `cancel` の先着に
+    /// 頼ると、収集が先に終わって `Ready` になった実行が赤くなる（#1690）。
     #[test]
     fn deletable_move_sources_is_empty_while_pending() {
-        let fs = Arc::new(MockFileSystem::new(vec!["gdrive://d"]));
-        // 収集を始めた直後に打ち切る＝`Ready` にならない。
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let fs = Arc::new(BlockingFs {
+            gate: Mutex::new(gate),
+        });
         let set = EntrySet::spawn(fs, vec![dir_source("gdrive://d", "d")], None);
-        set.cancel();
-        let _ = set.wait();
         let sources = vec![(PathBuf::from("gdrive://d"), "d".to_string())];
 
+        assert!(
+            set.is_pending(),
+            "前提: 関門を開けていないので収集は終わらない"
+        );
         assert!(deletable_move_sources(&set, &sources).is_empty());
+
+        // 関門を開けてワーカーを畳んでから抜ける。
+        drop(release);
+        let _ = set.wait();
     }
 
     /// 収集が失敗していたら削除要求を出さない。記述子が渡っていない＝何も転送されていないのに
