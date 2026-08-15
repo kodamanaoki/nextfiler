@@ -586,12 +586,10 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
         VirtualPath::Physical(PathBuf::from(r"E:\$RECYCLE.BIN\S-1-5-21\$RABCDEF"))
             .is_recycle_bin_internal()
     );
-    // UNC も共有のルート直下なら実体（`Prefix` + `RootDir` を読み飛ばした最初の構成要素）。
+    // verbatim（`\\?\C:`）もドライブなので同じ扱い（長いパスの正規化で現れる）。
     assert!(
-        VirtualPath::Physical(PathBuf::from(
-            r"\\server\share\$Recycle.Bin\S-1-5-21\$RABCDEF"
-        ))
-        .is_recycle_bin_internal()
+        VirtualPath::Physical(PathBuf::from(r"\\?\C:\$Recycle.Bin\S-1-5-21\$RABCDEF"))
+            .is_recycle_bin_internal()
     );
     // `current.join(name)` が組み立てるシェル配下形（`IDM_FILE_OPEN` / パレット Open）。
     assert!(
@@ -633,6 +631,19 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
     assert!(
         !VirtualPath::Physical(PathBuf::from(r"\\server\share\docs\$Recycle.Bin\notes.txt"))
             .is_recycle_bin_internal()
+    );
+    // **UNC は共有のルート直下でも偽**（PR#1685 再レビュー）。ごみ箱の列挙が返すのは
+    // `SIGDN_DESKTOPABSOLUTEPARSING`＝ローカルドライブの絶対パスだけで、この形は出てこない。
+    // 一方 `\\server\share\$Recycle.Bin` は利用者が共有のルートに作れる普通のディレクトリ。
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"\\server\share\$Recycle.Bin\notes.txt"))
+            .is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(
+            r"\\server\share\$Recycle.Bin\S-1-5-21\$RABCDEF"
+        ))
+        .is_recycle_bin_internal()
     );
     // ルートを持たないパス（ドライブ相対・相対）は「ボリューム直下」だと言えない。
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:$Recycle.Bin")).is_recycle_bin_internal());

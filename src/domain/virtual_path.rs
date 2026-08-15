@@ -87,26 +87,38 @@ const RECYCLE_BIN_DIR_NAME: &str = "$Recycle.Bin";
 /// 利用者に見せる場所ではない。ごみ箱フォルダーそのもの（`C:\$Recycle.Bin`）も、その下の
 /// 任意の深さも同じ 1 つの規則で真になる。
 ///
-/// # 見るのは**ボリューム直下の最初の構成要素だけ**
+/// # 真になるのは**ローカルドライブのルート直下**だけ
 ///
-/// ごみ箱の実体は各ボリュームのルート直下にしか存在しない。一方 `$Recycle.Bin` は
-/// **一般のディレクトリ名として作成できる**ので、深さを問わずに構成要素を照合すると
-/// `C:\work\$Recycle.Bin\notes.txt` のような利用者のフォルダーまで開けなくなる
-/// （PR#1685 レビュー P2）。ルートを持たないパス（ドライブ相対 `C:foo` や相対パス）も、
-/// ボリューム直下だと言えないので偽。
+/// `$Recycle.Bin` は**一般のディレクトリ名として作成できる**ので、判定を緩めるほど利用者の
+/// フォルダーを巻き込む。ここが引き受けるのは #1564 で実測した 1 形——ごみ箱の列挙が返す
+/// `SIGDN_DESKTOPABSOLUTEPARSING` は必ずローカルドライブの絶対パスなので、次の 3 つを順に
+/// 満たすものだけを真にする（PR#1685 レビュー P2）:
+///
+/// 1. 先頭が**ドライブの [`Prefix`](std::path::Prefix)**（`C:` / verbatim の `\\?\C:`）。
+///    **UNC は対象外**——`\\server\share\$Recycle.Bin` は共有のルートに利用者が作れる普通の
+///    ディレクトリで、ごみ箱の列挙からこの形は出てこない。
+/// 2. 続く [`RootDir`](std::path::Component::RootDir)。ドライブ相対（`C:$Recycle.Bin`）や
+///    相対パスは「ルート直下」だと言えないので偽。
+/// 3. その次の構成要素が `$Recycle.Bin`。`C:\work\$Recycle.Bin\notes.txt` は偽。
 ///
 /// 前方一致でなく**構成要素**で見るのは、`C:\$Recycle.Bin.bak` のような普通の名前を
-/// 巻き込まないため。UNC（`\\server\share\$Recycle.Bin`）や verbatim
-/// （`\\?\C:\$Recycle.Bin`）でも、`Prefix` と `RootDir` を読み飛ばした最初の
-/// [`Normal`](std::path::Component::Normal) が同じ位置に来る。
+/// 巻き込まないため。大文字小文字はボリュームによって割れる（FAT32 は `$RECYCLE.BIN`）。
 pub fn is_recycle_bin_internal_path(path: &std::path::Path) -> bool {
-    if !path.has_root() {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return false;
+    }
+    if !matches!(components.next(), Some(Component::RootDir)) {
         return false;
     }
     matches!(
-        path.components()
-            .find(|c| matches!(c, std::path::Component::Normal(_))),
-        Some(std::path::Component::Normal(name))
+        components.next(),
+        Some(Component::Normal(name))
             if name.to_string_lossy().eq_ignore_ascii_case(RECYCLE_BIN_DIR_NAME)
     )
 }
