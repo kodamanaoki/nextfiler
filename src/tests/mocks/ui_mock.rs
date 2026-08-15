@@ -824,6 +824,9 @@ impl TreeViewOperation for MockTreeView {
     fn node_text(&self, node: usize) -> Option<String> {
         self.model.borrow().node_text(node)
     }
+    fn set_node_text(&self, node: usize, text: String) {
+        self.model.borrow_mut().set_node_text(node, text);
+    }
     fn node_parent(&self, node: usize) -> Option<usize> {
         self.model.borrow().node_parent(node)
     }

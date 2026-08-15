@@ -290,6 +290,31 @@ pub fn descriptor_for(path: &str) -> Option<SchemeDescriptor> {
         .find(|d| d.root_path == path)
 }
 
+/// `VirtualPath` に対応する統合記述子を返す（該当なしは `None`）。
+///
+/// **パスを文字列へ落としてから [`descriptor_for`] を引いてはいけない。** ID ベース
+/// （Google Drive / Box）はどちらの文字列化も登録キーと一致しない:
+///
+/// - `to_path_buf()` は**末尾 ID だけ**に潰れる（`root` / `0`）。
+/// - `to_canonical_url()` は**表示名を含む**（`gdrive://root:Google%20Drive`）。
+///
+/// 登録キーは `gdrive://root` / `box://0` なので、どちらで照合しても ID ベースの 2 サービス
+/// だけ静かに引けない（PR#1684 レビュー指摘）。ここでは記述子側の正規ルート
+/// （`root_vpath`）と**値で**突き合わせる——ツリーやタブが持つクラウドルートの
+/// `VirtualPath` は同じ `root_vpath` から作られるため、型ごとの文字列表現に依存せず一致する。
+///
+/// セクション見出し（`root_vpath` を持たない疑似ルート）は `Physical` のパス文字列で引く。
+pub fn descriptor_for_vpath(vpath: &VirtualPath) -> Option<SchemeDescriptor> {
+    scheme_descriptors()
+        .into_iter()
+        .find(|d| match d.root_vpath {
+            Some(make) => make() == *vpath,
+            None => {
+                matches!(vpath, VirtualPath::Physical(p) if p.to_string_lossy() == d.root_path)
+            }
+        })
+}
+
 /// ルートパス文字列に対応する正規ルート VirtualPath を返す（クラウドのみ、該当なしは `None`）。
 ///
 /// ログイン成功後のルートナビゲーション（`app_messages`）が、`GoogleDrive { segments: ... }`
@@ -529,6 +554,62 @@ pub fn build_cloud_children(config_store: &Option<Arc<dyn ConfigStore>>) -> Vec<
 mod tests {
     use super::*;
     use crate::domain::config::{BoxConfig, OneDriveConfig, SharePointConfig};
+
+    /// `VirtualPath` からの引き当ては**全サービスで**成立すること（#1675 / PR#1684 レビュー）。
+    ///
+    /// ID ベース（Google Drive / Box）を**パス文字列へ落として引くと外れる**ことも同時に
+    /// 固定する。外れ方が「その 2 つだけ静かに引けない」なので、URL 形のサービスだけで
+    /// 測っていると通り抜ける——実際 #1675 の初版がその形で、クラウド見出しのうち
+    /// Google Drive と Box だけロケール切替に追随しなかった。
+    #[test]
+    fn descriptor_for_vpath_matches_every_root_including_id_based_ones() {
+        for d in scheme_descriptors() {
+            let Some(make) = d.root_vpath else {
+                // セクション見出しは疑似ルートのパスそのもの。
+                let vpath = VirtualPath::Physical(PathBuf::from(d.root_path));
+                assert_eq!(
+                    descriptor_for_vpath(&vpath).map(|f| f.root_path),
+                    Some(d.root_path),
+                    "セクション見出し {} を引けない",
+                    d.root_path
+                );
+                continue;
+            };
+            let vpath = make();
+            assert_eq!(
+                descriptor_for_vpath(&vpath).map(|f| f.root_path),
+                Some(d.root_path),
+                "{} を正規ルートから引けない",
+                d.root_path
+            );
+            if d.id_based {
+                assert_ne!(
+                    vpath.to_path_buf().to_string_lossy(),
+                    d.root_path,
+                    "{} は to_path_buf() では末尾 ID に潰れるはず（前提が変わったらこの関数の存在意義を見直す）",
+                    d.root_path
+                );
+                assert_ne!(
+                    vpath.to_canonical_url(),
+                    d.root_path,
+                    "{} は to_canonical_url() では表示名を含むはず（同上）",
+                    d.root_path
+                );
+            }
+        }
+    }
+
+    /// レジストリに載っていないパスは `None`（見出しでないノードを訳し直さないため）。
+    #[test]
+    fn descriptor_for_vpath_ignores_ordinary_locations() {
+        assert!(descriptor_for_vpath(&VirtualPath::from_string(r"C:\Users")).is_none());
+        assert!(
+            descriptor_for_vpath(&VirtualPath::Shell(
+                "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()
+            ))
+            .is_none()
+        );
+    }
 
     // ─── セクション射影 ─────────────────────────────────────────────────
 

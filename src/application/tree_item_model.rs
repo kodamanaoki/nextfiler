@@ -340,6 +340,27 @@ impl TreeItemModel {
         self.rebuild_visible();
     }
 
+    /// ノード `node` の表示テキストだけを差し替える（ロケール切替の載せ直し用 #1675）。
+    /// 変化があったら `true`。範囲外・同一テキストなら `false`。
+    ///
+    /// [`update_child`](Self::update_child) と違い**並べ替えない**。ロケール切替で名前が変わる
+    /// のはセクション見出し（ルート）とその直下の固定順ノードだけで、どちらも並びが名前に
+    /// 依存しない——ルートは [`sort_all`](Self::sort_all) の対象外、クラウド直下は
+    /// `fixed_order`。並べ替えてしまうと、言語を変えただけで見出しの並び（ホーム→ピン留め→
+    /// ドライブ…）が入れ替わる。**名前で並ぶ兄弟には使わないこと**（そちらは `update_child`）。
+    ///
+    /// 可視リストも作り直さない（表示順も可視集合も変わらない）。再描画は呼び出し側の責務。
+    pub fn set_node_text(&mut self, node: usize, text: String) -> bool {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return false;
+        };
+        if n.item.name == text {
+            return false;
+        }
+        n.item.name = text;
+        true
+    }
+
     /// 自然順（#1357）の有効/無効を切り替える。変化があったら `true`。
     ///
     /// 全ノードの子を並べ替え直して可視リストを作り直す。ルートは
@@ -534,6 +555,33 @@ mod tests {
         assert!(model.pending_load(0).is_none());
         // 子の level は親+1。
         assert_eq!(model.data(1).unwrap().level, 1);
+    }
+
+    /// #1675: 見出しの載せ直しは**名前だけ**を差し替え、ルートの並びも展開状態も動かさない。
+    /// 並べ替えてしまうと、言語を変えただけで見出しの順序（ホーム→ドライブ）が入れ替わる。
+    #[test]
+    fn set_node_text_replaces_only_the_name() {
+        let mut model = TreeItemModel::new(vec![dir("ホーム"), dir("ドライブ")]);
+        model.set_expanded(0, true);
+        let home = model.root_nodes()[0];
+        model.set_children(home, vec![dir("child")]);
+
+        assert!(model.set_node_text(home, "Home".to_string()));
+        assert_eq!(
+            names(&model),
+            vec!["Home", "child", "ドライブ"],
+            "名前以外（ルートの並び・展開状態・子）まで動いた"
+        );
+        assert!(model.is_node_expanded(home));
+
+        assert!(
+            !model.set_node_text(home, "Home".to_string()),
+            "同じテキストなら変化なしを返す（無駄な再描画を呼ばない）"
+        );
+        assert!(
+            !model.set_node_text(9999, "x".to_string()),
+            "範囲外は無視する"
+        );
     }
 
     // #656: 固定順ノードの子は与えた順序を保つ（名前ソートされない）。
