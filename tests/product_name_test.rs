@@ -34,7 +34,7 @@ use nextfiler::infrastructure::i18n::{APP_NAME, spellings_of};
 /// 3 つとも [`APP_NAME`] の大小違いで、**用途が重ならない**：
 ///
 /// - `NextFiler` — 製品名そのもの（画面・文書の地の文）と、その接頭辞を持つ識別子
-///   （`NextFilerMainWindow` などのウィンドウクラス名 40 件・`NextFilerVirtualSource`）
+///   （`NextFilerMainWindow` などのウィンドウクラス名すべてと `NextFilerVirtualSource`）
 /// - `nextfiler` — クレート名 `nextfiler::`・`nextfiler.exe`・`%APPDATA%\nextfiler\`・
 ///   GitHub の URL。小文字が正しい場所で `NextFiler` と書くと**動かなくなる**
 /// - `NEXTFILER` — 環境変数名の接頭辞（`NEXTFILER_WEBDAV_HOST` など検証用）
@@ -55,7 +55,7 @@ const ALLOWED: &[(&str, &str)] = &[
 
 /// テキストとして読めないファイルが置かれてよい唯一の場所。
 ///
-/// 書庫の展開を検証するためのデータ（`.zip` / `.7z` / `.iso` ほか 11 件）。ここ以外に現れたら、
+/// 書庫の展開を検証するためのデータ（`.zip` / `.7z` / `.iso` など）。ここ以外に現れたら、
 /// それが本当に走査しなくてよいものか人が決める必要がある。
 const BINARY_ROOT: &str = "tests/fixtures/";
 
