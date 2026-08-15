@@ -310,6 +310,62 @@ mod tests {
         }
     }
 
+    /// 矢印キーの巡回がパネルの外へ出ない（#1697）。
+    ///
+    /// `WS_EX_CONTROLPARENT`（#1681）を付けて以降、ダイアログマネージャーはパネルの子を
+    /// **ダイアログの子と地続きの並び**として扱う。群は次に `WS_GROUP` を持つコントロールまで
+    /// 伸びるので、境界が無いとコンテナを越えて OK / キャンセル / カテゴリツリーへ抜ける
+    /// （Issue の実測: 登録フォルダーの「追加」から下矢印 6 回で ツリーまで到達した）。
+    ///
+    /// 測るのは `IsDialogMessageW` が矢印キーで使うのと同じ `GetNextDlgGroupItem`。
+    /// **どのパネルかを名指ししない**——`CATEGORIES` を引くので、後から足したパネルも
+    /// そのまま対象になる。ラベルや説明文（STATIC）も群の一員なので一緒に測る
+    /// （`GetNextDlgGroupItem` は Tab の `GetNextDlgTabItem` と違って `WS_TABSTOP` を見ない）。
+    #[test]
+    fn the_arrow_key_cycle_never_leaves_a_panel() {
+        use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+        use crate::presentation::windows::window_state::MigemoState;
+
+        let config = AppConfig::default();
+        let manager = Arc::new(RegisteredFolderManager::new());
+        let migemo = MigemoState::default();
+        let deps = PanelDeps {
+            config: &config,
+            registered_folder_manager: &manager,
+            migemo: &migemo,
+            parent_hwnd: HWND::default(),
+        };
+
+        for category in CATEGORIES {
+            let Some(make_panel) = category.make_panel else {
+                continue;
+            };
+            let host = PanelHost::visible();
+            make_panel(host.container(), HFONT::default(), 96, &deps)
+                .unwrap_or_else(|e| panic!("'{}' のパネルを作れない: {e}", category.id));
+
+            let controls = host.controls();
+            assert!(
+                !controls.is_empty(),
+                "'{}' のパネルにコントロールが 1 つも無い",
+                category.id
+            );
+            for (index, control) in controls.iter().enumerate() {
+                for (arrow, next) in [
+                    ("下", host.next_group_item(*control)),
+                    ("上", host.previous_group_item(*control)),
+                ] {
+                    assert!(
+                        host.is_inside_panel(next),
+                        "'{}' の {index} 番目のコントロールから{arrow}矢印でパネルの外へ出る\
+                         （OK / キャンセル / カテゴリツリーへ抜ける）",
+                        category.id
+                    );
+                }
+            }
+        }
+    }
+
     /// パネルを持たないカテゴリ（`EmptyPanel`）は必ず子を持つ。
     ///
     /// 子の無い `make_panel: None` は「クリックしても何も出ない行き止まりノード」になる。

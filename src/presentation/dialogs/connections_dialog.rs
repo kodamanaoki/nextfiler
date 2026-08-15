@@ -48,7 +48,7 @@ use crate::presentation::constants::id;
 use crate::presentation::dialogs::connect_flow::{
     ConnectFlow, ConnectOutcome, ConnectionHolders, ConnectionKind,
 };
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -263,14 +263,24 @@ impl DialogState {
             crate::fl!("common-close"),
         ];
         let btn_y = s(DIALOG_CLIENT_HEIGHT - BUTTON_BOTTOM - BUTTON_H, dpi);
-        for ((label, ctrl_id), x) in btn_labels.iter().zip(BUTTON_IDS.iter()).zip(btn_xs.iter()) {
-            ControlBuilder::new(window, dpi)
+        for (index, ((label, ctrl_id), x)) in btn_labels
+            .iter()
+            .zip(BUTTON_IDS.iter())
+            .zip(btn_xs.iter())
+            .enumerate()
+        {
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(label)
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(*x, btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
-                .id(*ctrl_id)
-                .build()?;
+                .id(*ctrl_id);
+            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            if index == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);

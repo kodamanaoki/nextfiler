@@ -20,7 +20,7 @@ use windows::core::w;
 
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
@@ -149,14 +149,19 @@ impl DialogState {
             ),
             (crate::fl!("common-close"), ID_BTN_CLOSE),
         ];
-        for ((label, ctrl_id), x) in btn_labels.iter().zip(btn_xs.iter()) {
-            ControlBuilder::new(window, dpi)
+        for (index, ((label, ctrl_id), x)) in btn_labels.iter().zip(btn_xs.iter()).enumerate() {
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(label)
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(*x, s(BUTTON_Y, dpi), s(96, dpi), s(BUTTON_H, dpi))
-                .id(*ctrl_id)
-                .build()?;
+                .id(*ctrl_id);
+            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            if index == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         // フォント適用

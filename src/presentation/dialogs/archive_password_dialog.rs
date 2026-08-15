@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::presentation::constants::id::{ID_CANCEL, ID_OK};
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -148,7 +148,7 @@ impl DialogHandler for DialogState {
         .into_iter()
         .enumerate()
         {
-            let _ = ControlBuilder::new(window, dpi)
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&text)
                 .style(style)
@@ -158,8 +158,13 @@ impl DialogHandler for DialogState {
                     s(BUTTON_WIDTH, dpi),
                     s(BUTTON_HEIGHT, dpi),
                 )
-                .id(id)
-                .build();
+                .id(id);
+            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            let _ = if index == 0 {
+                builder.build()
+            } else {
+                builder.group_member(GroupMember::Button).build()
+            };
         }
 
         DialogHelper::apply_font_to_controls(

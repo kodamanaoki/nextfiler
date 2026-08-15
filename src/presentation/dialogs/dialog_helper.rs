@@ -243,6 +243,11 @@ impl DialogHelper {
     /// `GetNextDlgTabItem` が拾うコントロール＝ `WS_TABSTOP` を持つものだけを対象にするため、
     /// 落ちるとキーボードだけで確定／取り消しを選べなくなる（#1665）。ビットは
     /// [`ControlBuilder`](super::control_builder::ControlBuilder) がクラスから付ける（#1682）。
+    ///
+    /// 矢印キーでは 2 つが 1 つの群として行き来する（キャンセルが
+    /// [`GroupMember::Button`](super::control_builder::GroupMember::Button) を宣言している）。
+    /// **OK 側が群を閉じることには別の役目もある**——ラジオ群がダイアログの末尾に来る形では、
+    /// ここで閉じないと群がその手前のコンテナを越えて OK まで伸びる（#1697 の実測）。
     pub fn create_ok_cancel_buttons(
         window: HWND,
         ok_x: i32,
@@ -255,7 +260,7 @@ impl DialogHelper {
         use crate::presentation::constants::id;
         use windows::Win32::UI::WindowsAndMessaging::BS_DEFPUSHBUTTON;
 
-        use super::control_builder::ControlBuilder;
+        use super::control_builder::{ControlBuilder, GroupMember};
 
         let btn_w = BUTTON_WIDTH * dpi as i32 / 96;
         let btn_h = BUTTON_HEIGHT * dpi as i32 / 96;
@@ -271,6 +276,7 @@ impl DialogHelper {
         ControlBuilder::new(window, dpi)
             .class(windows::core::w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
+            .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(cancel_x, cancel_y, btn_w, btn_h)
             .id(id::ID_CANCEL)
@@ -489,24 +495,17 @@ mod tests {
     }
 
     /// ボタンより前に作られる入力欄。巡回の起点になる。
+    ///
+    /// **`ControlBuilder` で作る**——素の `CreateWindowExW` で建てると `WS_GROUP` が無く、
+    /// 矢印キーの群がボタン帯からここへ回り込む（子リストの端は群の境界にならない。#1697）。
+    /// production のダイアログはどれもビルダー越しなので、足場だけ違う形にすると測る形が
+    /// 実物と変わる。
     fn edit(host: HWND) -> HWND {
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                0,
-                0,
-                200,
-                24,
-                Some(host),
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("検証用の入力欄を作れない")
+        crate::presentation::dialogs::control_builder::ControlBuilder::new(host, 96)
+            .class(w!("EDIT"))
+            .rect(0, 0, 200, 24)
+            .build()
+            .expect("検証用の入力欄を作れない")
     }
 
     fn style_of(hwnd: HWND) -> u32 {
@@ -566,6 +565,30 @@ mod tests {
             edit,
             "キャンセルから入力欄へ折り返さない"
         );
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 矢印キーはボタン帯の中だけを行き来し、入力欄へは出ない（#1697）。
+    ///
+    /// 測るのは `IsDialogMessageW` が矢印キーで使うのと同じ `GetNextDlgGroupItem`。
+    /// スタイルビットでは群がどこまで伸びているか分からない。
+    #[test]
+    fn the_arrow_keys_move_between_ok_and_cancel_only() {
+        use windows::Win32::UI::WindowsAndMessaging::GetNextDlgGroupItem;
+
+        let host = host();
+        let edit = edit(host);
+        let (ok, cancel) = buttons(host);
+        let next = |from: HWND| {
+            unsafe { GetNextDlgGroupItem(host, Some(from), false) }.expect("群内の移動先を取れない")
+        };
+
+        assert_eq!(next(ok), cancel, "OK からキャンセルへ移らない");
+        assert_eq!(next(cancel), ok, "キャンセルから OK へ折り返さない");
+        assert_eq!(next(edit), edit, "入力欄がボタン帯と同じ群に入っている");
 
         unsafe {
             let _ = DestroyWindow(host);

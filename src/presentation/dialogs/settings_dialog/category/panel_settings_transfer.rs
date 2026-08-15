@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::infrastructure::app_paths;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
@@ -92,6 +92,8 @@ pub fn create(
     ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-transfer-import-button"))
+        // 帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+        .group_member(GroupMember::Button)
         .rect(BTN_IMPORT.0, BTN_IMPORT.1, BTN_IMPORT.2, BTN_IMPORT.3)
         .id(ID_ST_BTN_IMPORT)
         .build()?;

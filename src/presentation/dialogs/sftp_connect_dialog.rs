@@ -21,13 +21,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     ES_AUTOHSCROLL, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE,
     SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::domain::credential::Credential;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -201,8 +201,8 @@ impl DialogState {
             &crate::fl!("sftp-connect-dialog-user"),
         )?;
 
-        // 認証方式のラジオ 3 個。先頭に WS_GROUP を置いてグループを開始し、直後に作る
-        // パスワードラベル（STATIC）の WS_GROUP でグループを閉じる。
+        // 認証方式のラジオ 3 個。2 個目以降だけが群の続きを宣言し、群は直後に作る
+        // パスワードラベル（STATIC）で閉じる（`ControlBuilder` の既定。#1697）。
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("sftp-connect-dialog-auth-method"))
             .rect(MARGIN_LEFT, AUTH_PASSWORD_Y + 2, LABEL_WIDTH, 20)
@@ -236,18 +236,16 @@ impl DialogState {
                 .id(ctrl_id);
             // Tab で止まるのは群の先頭だけ。中は矢印キーで移る。
             let builder = if i == 0 {
-                builder.style(radio_style | WS_GROUP)
+                builder.style(radio_style)
             } else {
-                builder
-                    .style(radio_style)
-                    .no_tab_stop(NoTabStop::RadioGroupMember)
+                builder.style(radio_style).group_member(GroupMember::Radio)
             };
             builder.build()?;
         }
 
         // パスワード行（パスワード認証時に有効）
         ControlBuilder::new(window, dpi)
-            .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+            .style(WS_CHILD | WS_VISIBLE)
             .text(&crate::fl!("sftp-connect-dialog-password"))
             .rect(MARGIN_LEFT, PASS_Y + 2, LABEL_WIDTH, 20)
             .id(ID_PASS_LABEL)
@@ -321,6 +319,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
+            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
             .id(ID_CANCEL_BTN)

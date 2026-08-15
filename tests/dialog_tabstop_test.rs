@@ -16,6 +16,11 @@
 //! #1681 の `WS_EX_CONTROLPARENT`（子を載せる入れ物の宣言）も同じ表に載せてある——こちらは
 //! 「付け忘れ」ですらなく、**子は `WS_TABSTOP` を持っているのに親が到達経路を塞ぐ**形だった。
 //!
+//! #1697 の `WS_GROUP`（矢印キーの群の境界）も同じ表にある。こちらの事故は**閉じ忘れ**で、
+//! 境界が無いと群はコンテナを越えて伸び、設定パネルの末尾から下矢印で OK / キャンセル /
+//! カテゴリツリーへ抜けていた。閉じる位置を 1 か所ずつ手で決める形だと、パネルを足すたびに
+//! 同じ判断が要る——既定を「閉じる」にして、続けるものだけが `.group_member(理由)` を書く。
+//!
 //! 「付けたビットが実際にウィンドウへ乗るか」は
 //! `src/presentation/dialogs/control_builder.rs` の単体テストが実物の `HWND` で測っている。
 
@@ -32,7 +37,7 @@ const STYLE_BIT_OWNER: &str = "control_builder.rs";
 ///
 /// どれも**スタイルの袋に紛れると判別できなくなる**ものだけを載せる。ビルダーが宣言的な
 /// API で面倒を見るので、呼び出し側はビットを知らなくてよい。
-const BUILDER_OWNED_BITS: [(&str, &str); 2] = [
+const BUILDER_OWNED_BITS: [(&str, &str); 3] = [
     (
         "WS_TABSTOP",
         "クラスから自動で付く。巡回から外すときだけ `.no_tab_stop(理由)` を書く（#1682）",
@@ -41,7 +46,18 @@ const BUILDER_OWNED_BITS: [(&str, &str); 2] = [
         "WS_EX_CONTROLPARENT",
         "子コントロールを載せる入れ物は `.hosts_controls()` で宣言する（#1681）",
     ),
+    (
+        "WS_GROUP",
+        "既定で付いて群を閉じる。前の群に続けるときだけ `.group_member(理由)` を書く（#1697）",
+    ),
 ];
+
+/// 右揃えのボタン帯を組むときに必ず通る関数。**帯を作った証拠**として使う。
+const BUTTON_ROW_MARKER: &str = "calc_right_aligned_buttons";
+
+/// ボタン帯の 2 個目以降が宣言すべきもの。共通ヘルパーは自分で宣言しているので、
+/// それを呼んでいるファイルは自分で書く必要が無い。
+const BUTTON_ROW_DECLARATIONS: [&str; 2] = ["GroupMember::Button", "create_ok_cancel_buttons"];
 
 /// `.class()` へ渡してよい値。ビルダーは**クラス名**で巡回対象かを決めるので、
 /// ここに無い形（変数渡しなど）が現れたら判断が効かなくなる。増やすときは
@@ -184,6 +200,75 @@ fn every_class_is_one_the_builder_can_judge() {
          `TAB_STOP_CLASSES` と、このテストの `KNOWN_CLASSES` を更新すること:\n{}",
         unknown.join("\n")
     );
+}
+
+/// ボタンを 2 個以上並べたダイアログは、2 個目以降が同じ群に属することを宣言している（#1697）。
+///
+/// `WS_GROUP` の既定化は**全コントロール**に効くので、宣言を書かないと帯の各ボタンが
+/// 1 要素の群になり、**矢印キーで隣のボタンへ移れなくなる**（Win32 の作法から外れる）。
+/// 数え方は `calc_right_aligned_buttons` の**個数引数**——帯を右揃えに置く唯一の関数なので、
+/// 場所を名指しせずに「帯を作ったファイル」を拾える。
+///
+/// この検査が届かないのは、この関数を使わずに x 座標を自前で計算する帯（`about_dialog` の
+/// ように幅が不揃いなもの）。そちらは `GroupMember::Button` を書いてあることを目視で確かめる。
+#[test]
+fn a_row_of_buttons_declares_which_ones_continue_the_group() {
+    let mut offenders = Vec::new();
+
+    for (name, text) in dialog_sources() {
+        if name == "dialog_helper.rs" {
+            continue; // 帯を組む関数そのもの（個数は呼び出し側が決める）
+        }
+        let production = production_part(&text).join("\n");
+        let has_row = production
+            .match_indices(BUTTON_ROW_MARKER)
+            .any(|(at, _)| button_count_arg(&production[at..]).is_none_or(|count| count != "1"));
+        if !has_row {
+            continue;
+        }
+        if BUTTON_ROW_DECLARATIONS
+            .iter()
+            .any(|d| production.contains(d))
+        {
+            continue;
+        }
+        offenders.push(name);
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "ボタンを 2 個以上並べているのに、2 個目以降の `.group_member(GroupMember::Button)` が \
+         書かれていない（矢印キーで隣のボタンへ移れなくなる。#1697）:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// `calc_right_aligned_buttons(...)` の 2 番目の引数（ボタンの個数）を返す。
+///
+/// 引数自身が `s(DIALOG_WIDTH, dpi)` のように括弧とカンマを含むので、**入れ子を数えて**
+/// 最上位のカンマだけで割る（最初の `)` で切ると幅の引数の途中で切れる）。
+fn button_count_arg(from_marker: &str) -> Option<&str> {
+    let open = from_marker.find('(')?;
+    let args = &from_marker[open + 1..];
+    let end = matching_paren(args)?;
+    let args = &args[..end];
+
+    let mut depth = 0usize;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(args[start..].trim());
+    parts.get(1).copied()
 }
 
 /// `.class(` の直後から数えて、対応する `)` の位置を返す。

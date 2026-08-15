@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_CONTROLPARENT,
+    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_CONTROLPARENT, WS_GROUP,
     WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
@@ -27,15 +27,44 @@ const TAB_STOP_CLASSES: [&str; 7] = [
 ///
 /// 外すこと自体は正しい場合があるが、**黙って外れる**のが #1665 / #1682 の事故だった。
 /// 理由を型で選ばせて、意図と付け忘れを読み分けられるようにする。
+///
+/// ラジオ群の 2 番目以降はここではなく [`GroupMember::Radio`] で宣言する——Tab から外れるのは
+/// 「前の群に属する」ことの結果なので、宣言を 2 か所に割らない（#1625）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoTabStop {
     /// 選択できないリスト（`LBS_NOSEL` 等）。読ませるだけで操作対象ではない。
     ReadOnlyList,
-    /// ラジオ群の 2 番目以降。Win32 の作法では群の先頭だけが `WS_GROUP | WS_TABSTOP` を持ち、
-    /// 群の中は矢印キーで移る。全員に付けると Tab がラジオの数だけ止まる。
-    RadioGroupMember,
     /// バディ（`UDS_AUTOBUDDY`）に従うスピナー。入力欄側が巡回に入っていれば足りる。
     BuddySpinner,
+}
+
+/// 直前のコントロールが始めた群に属することの宣言（＝ `WS_GROUP` を付けない）。
+///
+/// 矢印キーの巡回（`GetNextDlgGroupItem`）は「`WS_GROUP` を持つコントロールから次に
+/// `WS_GROUP` を持つコントロールまで」を 1 つの群として扱う。[`ControlBuilder::build`] は
+/// 既定で `WS_GROUP` を付ける（＝ 1 コントロール 1 群で、矢印キーはフォーカスを動かさない）
+/// ので、**続けたいときだけ**ここで理由を選ぶ。
+///
+/// 既定を「閉じる」にしてあるのは #1697 の事故がどれも**閉じ忘れ**だったから——境界が無いと
+/// 群はコンテナを越えて伸び、設定パネルの末尾から下矢印で OK / キャンセル / カテゴリツリーへ
+/// 抜けていた。`GetNextDlgGroupItem` は Tab の `GetNextDlgTabItem` と違って `WS_TABSTOP` を
+/// 見ないので、ラベルや説明文（STATIC）も群の一員になる点も効いている。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupMember {
+    /// ラジオ群の 2 番目以降。Win32 の作法では群の先頭だけが `WS_GROUP | WS_TABSTOP` を持ち、
+    /// 群の中は矢印キーで移るので、**`WS_TABSTOP` も落ちる**（全員に付けると Tab がラジオの
+    /// 数だけ止まる）。
+    Radio,
+    /// ボタン帯の 2 個目以降（OK の隣のキャンセルなど）。矢印キーで隣のボタンへ移れる
+    /// Win32 の作法を残すためのもので、Tab では 1 つずつ止まる（`WS_TABSTOP` は付いたまま）。
+    Button,
+}
+
+impl GroupMember {
+    /// この群の一員が Tab 巡回にも入るか。
+    fn keeps_tab_stop(self) -> bool {
+        matches!(self, GroupMember::Button)
+    }
 }
 
 /// DPI スケーリングを自動適用する Win32 コントロール生成ビルダー。
@@ -45,6 +74,8 @@ pub enum NoTabStop {
 ///
 /// `WS_TABSTOP` は [`style`](Self::style) では渡さない。クラスから自動で決まり
 /// （[`TAB_STOP_CLASSES`]）、外すときだけ [`no_tab_stop`](Self::no_tab_stop) を書く。
+/// `WS_GROUP` も同じで、既定で付き、続けるときだけ
+/// [`group_member`](Self::group_member) を書く。
 pub struct ControlBuilder {
     parent: HWND,
     dpi: u32,
@@ -59,6 +90,7 @@ pub struct ControlBuilder {
     scale: bool,
     id: Option<i32>,
     no_tab_stop: Option<NoTabStop>,
+    group_member: Option<GroupMember>,
 }
 
 impl ControlBuilder {
@@ -77,6 +109,7 @@ impl ControlBuilder {
             scale: true,
             id: None,
             no_tab_stop: None,
+            group_member: None,
         }
     }
 
@@ -132,6 +165,17 @@ impl ControlBuilder {
         self
     }
 
+    /// このコントロールを**直前のコントロールが始めた群に足す**（既定では 1 コントロールが
+    /// 1 つの群になり、矢印キーはフォーカスを動かさない）。
+    ///
+    /// 理由を選ぶことで、群を続ける意図と閉じ忘れを読み分けられる。[`GroupMember::Radio`] は
+    /// `WS_TABSTOP` も落とすので、ラジオ群の 2 番目以降に
+    /// [`no_tab_stop`](Self::no_tab_stop) を併記する必要はない。
+    pub fn group_member(mut self, reason: GroupMember) -> Self {
+        self.group_member = Some(reason);
+        self
+    }
+
     /// 子コントロールを載せる入れ物として作る（`WS_EX_CONTROLPARENT`）。
     ///
     /// `IsDialogMessageW` は非ダイアログ窓では `GetNextDlgTabItem` で巡回するが、この拡張
@@ -164,11 +208,17 @@ impl ControlBuilder {
     pub fn build(self) -> anyhow::Result<HWND> {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
-        let style = if self.no_tab_stop.is_none() && Self::takes_tab_stop(self.class_name) {
-            self.style | WS_TABSTOP
-        } else {
-            self.style
-        };
+        // 群は既定で閉じる。続けるものだけが `group_member` を宣言している（#1697）。
+        let mut style = self.style;
+        if self.group_member.is_none() {
+            style |= WS_GROUP;
+        }
+        let takes_tab_stop = self.no_tab_stop.is_none()
+            && self.group_member.is_none_or(GroupMember::keeps_tab_stop)
+            && Self::takes_tab_stop(self.class_name);
+        if takes_tab_stop {
+            style |= WS_TABSTOP;
+        }
 
         let (x, y, w, h) = if self.scale {
             let s = |v| scale_to_dpi(v, self.dpi);
@@ -341,11 +391,7 @@ mod tests {
     fn no_tab_stop_removes_an_interactive_control_from_the_cycle() {
         let host = host();
 
-        for reason in [
-            NoTabStop::ReadOnlyList,
-            NoTabStop::RadioGroupMember,
-            NoTabStop::BuddySpinner,
-        ] {
+        for reason in [NoTabStop::ReadOnlyList, NoTabStop::BuddySpinner] {
             let hwnd = ControlBuilder::new(host, 96)
                 .class(w!("BUTTON"))
                 .no_tab_stop(reason)
@@ -405,28 +451,114 @@ mod tests {
         );
     }
 
-    /// 自動付与は `.style()` で渡したビットを消さない。`WS_GROUP` が落ちるとラジオ群の
-    /// 区切りが壊れ、矢印キーでの巡回が隣のグループまで伸びる。
+    /// 自動付与は `.style()` で渡したビットを消さない。
     #[test]
     fn the_style_passed_by_the_caller_survives() {
-        use windows::Win32::UI::WindowsAndMessaging::{BS_AUTORADIOBUTTON, WS_GROUP};
+        use windows::Win32::UI::WindowsAndMessaging::BS_AUTORADIOBUTTON;
 
         let host = host();
         let hwnd = ControlBuilder::new(host, 96)
             .class(w!("BUTTON"))
-            .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32))
             .rect(0, 0, 80, 24)
             .build()
             .expect("ラジオを作れない");
 
         let style = style_of(hwnd);
-        assert_ne!(style & WS_GROUP.0, 0, "WS_GROUP が落ちた");
         assert_ne!(
             style & BS_AUTORADIOBUTTON as u32,
             0,
             "BS_AUTORADIOBUTTON が落ちた"
         );
         assert_ne!(style & WS_TABSTOP.0, 0, "WS_TABSTOP が付かない");
+        assert_ne!(style & WS_GROUP.0, 0, "WS_GROUP が付かない");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    fn has_group(hwnd: HWND) -> bool {
+        style_of(hwnd) & WS_GROUP.0 != 0
+    }
+
+    /// 呼び出し側が何も書かなければ群は閉じる。#1697 の欠落はどれも**閉じ忘れ**だったので、
+    /// 既定側を正解にして起こらなくする（表示専用のクラスも群の一員になるので同じ扱い）。
+    #[test]
+    fn every_control_closes_its_group_without_being_asked() {
+        let host = host();
+
+        for class in [w!("BUTTON"), w!("EDIT"), w!("COMBOBOX"), w!("STATIC")] {
+            let hwnd = build_on(host, class);
+            assert!(
+                has_group(hwnd),
+                "{} に WS_GROUP が付かない（前の群がここまで伸びる）",
+                class_name(class)
+            );
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 群を続ける宣言。ラジオは Tab からも外れ、ボタン帯は Tab に残る——**同じ 1 つの宣言から
+    /// 両方が決まる**ので、ラジオ群の 2 番目以降で `no_tab_stop` を書き忘れる形が無い。
+    #[test]
+    fn a_group_member_continues_the_previous_group() {
+        let host = host();
+
+        for (reason, keeps_tab) in [(GroupMember::Radio, false), (GroupMember::Button, true)] {
+            let hwnd = ControlBuilder::new(host, 96)
+                .class(w!("BUTTON"))
+                .group_member(reason)
+                .rect(0, 0, 80, 24)
+                .build()
+                .expect("コントロールを作れない");
+            assert!(!has_group(hwnd), "{reason:?} で群が閉じている");
+            assert_eq!(
+                has_tab_stop(hwnd),
+                keeps_tab,
+                "{reason:?} の Tab 巡回への入り方が違う"
+            );
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 矢印キーの行き先を実物の `HWND` で測る。スタイルビットを見るだけでは、群がどこまで
+    /// 伸びているかは分からない（#1697 の実測では OK 側だけに `WS_GROUP` を付けても
+    /// 群は閉じなかった）。
+    #[test]
+    fn the_arrow_key_cycle_stays_inside_the_group() {
+        use windows::Win32::UI::WindowsAndMessaging::GetNextDlgGroupItem;
+
+        let host = host();
+        let next = |from: HWND| {
+            unsafe { GetNextDlgGroupItem(host, Some(from), false) }.expect("群内の移動先を取れない")
+        };
+
+        // ラジオ 3 個の群と、その後ろに続く独立したチェックボックス。
+        let first = build_on(host, w!("BUTTON"));
+        let second = ControlBuilder::new(host, 96)
+            .class(w!("BUTTON"))
+            .group_member(GroupMember::Radio)
+            .rect(0, 0, 80, 24)
+            .build()
+            .expect("ラジオを作れない");
+        let third = ControlBuilder::new(host, 96)
+            .class(w!("BUTTON"))
+            .group_member(GroupMember::Radio)
+            .rect(0, 0, 80, 24)
+            .build()
+            .expect("ラジオを作れない");
+        let outside = build_on(host, w!("BUTTON"));
+
+        assert_eq!(next(first), second, "群の中を進まない");
+        assert_eq!(next(third), first, "群の末尾から先頭へ折り返さない");
+        assert_eq!(next(outside), outside, "群を閉じたコントロールから外れる");
 
         unsafe {
             let _ = DestroyWindow(host);
