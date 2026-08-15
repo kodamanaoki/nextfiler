@@ -300,6 +300,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn node_text(&self, node: usize) -> Option<String> {
         self.node_text(node)
     }
+    fn set_node_text(&self, node: usize, text: String) {
+        self.set_node_text(node, text);
+    }
     fn node_parent(&self, node: usize) -> Option<usize> {
         self.node_parent(node)
     }

@@ -1,4 +1,4 @@
-//! ロケール切替（#334 / #1667）で**作り直す表示面**を 1 か所へ集めたコントローラー。
+//! ロケール切替（#334 / #1667 / #1675）で**作り直す表示面**を 1 か所へ集めたコントローラー。
 //!
 //! `fl!` で作った文字列には 2 種類ある:
 //!
@@ -17,11 +17,16 @@
 //! 実測では、ローカルドライブ上のフォルダーだと言語を切り替えた 0.5 秒後には新しい言語になって
 //! いた——空き容量の非同期問い合わせ（[`StatusUiController::handle_disk_space_probed`]）が
 //! 戻ってきて Part 0 を描き直すため。取り残しがそのまま残るのは、空き容量も監視も走らない場所
-//! （ごみ箱などの Shell FS）で、そこでは修正前の実装が 12 秒後も旧言語のままだった。
+//! （ごみ箱などの Shell FS）で、そこでは修正前の実装が 12 秒後も旧言語のままだった。ツリーの
+//! 見出しとパンくずは**ナビゲーションを挟むと直る**（#1675）——どちらも「操作すると消える」型。
+//!
+//! **アプリの言語で訳し直してよいのは、アプリが名付けたものだけ。** シェルの表示名
+//! （デスクトップ／ダウンロード／ネットワーク／ごみ箱）は OS の表示言語に従うのが正しく、
+//! ここで上書きすると Explorer と食い違う。
 //!
 //! [`i18n::change_language`]: crate::infrastructure::i18n::change_language
 
-use super::{StatusUiController, WindowState};
+use super::{StatusUiController, TreeController, WindowState};
 
 pub struct LocaleController;
 
@@ -31,23 +36,22 @@ impl LocaleController {
     /// [`i18n::change_language`](crate::infrastructure::i18n::change_language) が**成功した後**に
     /// 呼ぶこと。順序が逆だと旧ロケールで作り直すだけになる。
     ///
-    /// 作り直すのは次の 3 つ。**利用者が操作しなくても目に入る常設表示**だけを対象にしている。
+    /// 作り直すのは次の 6 つ。**利用者が操作しなくても目に入る常設表示**だけを対象にしている。
     ///
     /// 1. メニューバー（項目テキストを `HMENU` へ置いてある）
     /// 2. 一覧の列ヘッダー（ヘッダーコントロールへ置いてある）
     /// 3. ステータスバー Part 0（合成済みテキストを `set_text` してある）
-    /// 4. 自前描画コントロールの**支援技術向けの名前**（#802。実体は `SetWindowTextW`）
+    /// 4. ツリーの見出し（起動時に `fl!` で作った `FileItem` を持ち回る, #1675）
+    /// 5. パンくずとアドレスバーとタブの見出し（セクション名を含む場所を開いていると残る, #1675）
+    /// 6. 自前描画コントロールの**支援技術向けの名前**（#802。実体は `SetWindowTextW`）
     ///
     /// ここに**入れていない**もの:
     ///
     /// - ダイアログ類の文言。開くたびに作るので、次に開いた時点で新しい言語になる。
-    /// - 描画のたびに `fl!` を引くオーナードローのラベル。再描画で追随する。
-    /// - **ツリーのセクション名（`tree-home` などの起動時投入）とパンくずのセグメント。実機で
-    ///   取り残しを確認済みだが、#1675 として分けてある**（#1667 の範囲はステータスバーまで）。
-    ///   ツリーはノードを作り直すと展開状態・選択・スクロールの保存と復元が要り、パンくずは
-    ///   `BreadcrumbBar::set_segments` の「同じ内容なら早期 return」を迂回する必要がある＝
-    ///   ステータスバーと同じ値段では済まないため。
-    /// - タブのラベル。フォルダー名なので言語に依らない（`fl!` はアクセシブル名だけ）。
+    /// - 描画のたびに `fl!` を引くオーナードローのラベル（ホーム画面のカード見出し等）。
+    ///   再描画で追随するので、最後に 1 度だけウィンドウ全体を無効化して取りに行かせる。
+    /// - シェルの表示名（デスクトップ／ダウンロード／ネットワーク／ごみ箱）。**OS の表示言語に
+    ///   従うのが正しい**ので、アプリの言語で訳し直してはならない。
     pub fn reapply(state: &mut WindowState) {
         // 1. メニューバーの再構築。実ウィンドウがあるときだけ（テストからは素通りする）。
         if let Some(hwnd) = state.ui.main_window {
@@ -88,11 +92,48 @@ impl LocaleController {
         //    ないため（サーチが生きていたとしても、次の 1 打鍵でクエリ表示に戻る）。
         StatusUiController::update_status_info(state);
 
-        // 4. 支援技術向けの名前（#802）。`set_accessible_name` の実体は `SetWindowTextW` で、
+        // 4. ツリーの見出し（#1675）。文言は scheme レジストリから引き直し、ノードのテキストだけ
+        //    差し替える。ここで `rebuild_tree_roots` を呼ぶと展開状態・選択・スクロール位置が
+        //    全部飛ぶ——言語を変えただけで見ていた場所を見失う。
+        TreeController::reapply_scheme_labels(state);
+
+        // 5. パンくず・アドレスバー（#1675）。どちらも現在地の表示名を**置いてくる**方式で、
+        //    セクション見出し（`home://` 等）を開いていると旧言語が残る。作り直しは
+        //    ナビゲーション時と同じ 1 か所（`refresh_address_drive_bar`）に任せる。
+        //
+        //    `force` は `false`。パンくずは force 判定より手前で必ず更新されるので取り残しは
+        //    残らず、アドレスバーだけは**入力中なら書き込まない**という既存の約束を守れる
+        //    （設定ダイアログを開く前に打ちかけたパスを、言語変更のついでに消さない）。
+        StatusUiController::refresh_address_drive_bar(state, false);
+
+        // 6. タブの見出し（#1675）。`Tab::get_name` はセクション見出しをローカライズ名で返すので、
+        //    `home://` や `drives://` を開いているタブは旧言語のまま残る。背面タブも含めて
+        //    全部やる（切り替えてから見えるのでは、そのタブだけ旧言語が残る）。
+        for pane in state.ui.pane_manager.panes.iter_mut() {
+            for index in 0..pane.tabs.len() {
+                pane.refresh_tab_label(index);
+            }
+        }
+
+        // 7. 支援技術向けの名前（#802）。`set_accessible_name` の実体は `SetWindowTextW` で、
         //    生成時に 1 度だけ書き込むので**画面の文字列と同じ理由で取り残される**（PR#1676 の
         //    レビュー指摘）。見た目が変わらないぶん気付けず、スクリーンリーダーの利用者だけが
         //    旧言語を読まれ続ける。
         Self::reapply_accessible_names(state);
+
+        // 最後に一度だけウィンドウ全体（子コントロール込み）を無効化する。**描くたびに `fl!` を
+        // 引くラベル**——ホーム画面のカード見出し（「ドライブ」「ピン留め」「最近使ったファイル」）や
+        // 一覧のプレースホルダー——は再描画さえ起きれば新しい言語になるが、言語変更そのものは
+        // どこも無効化しない。設定ダイアログが重なっていた範囲は閉じた時点で塗り直されるので、
+        // **ダイアログの位置しだいで直ったり直らなかったりする**（利用者から見れば同じ操作）。
+        if let Some(hwnd) = state.ui.main_window {
+            unsafe {
+                use windows::Win32::Graphics::Gdi::{
+                    RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow,
+                };
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
+        }
     }
 
     /// 自前描画コントロールの名前（#802）を現在のロケールで載せ直す（#1667 / PR#1676 レビュー）。
@@ -147,6 +188,7 @@ impl LocaleController {
 mod tests {
     use super::*;
     use crate::domain::virtual_path::VirtualPath;
+    use crate::presentation::components::specs::TreeViewOperation;
     use crate::presentation::windows::window_state::pane_test_support::create_test_state;
     use crate::tests::mocks::MockListView;
     use std::path::PathBuf;
@@ -263,6 +305,319 @@ mod tests {
                 .iter()
                 .any(|c| c == "apply_accessible_name"),
             "一覧の名前が旧言語のまま残る"
+        );
+    }
+
+    /// ツリーへ `roots`（`(item_map へ登録する VirtualPath, 見出しに置く名前)` 列）を据え、
+    /// ルートハンドルを入力順で返す。`Box<dyn TreeViewOperation>` へ入れた後もモデルは
+    /// `node_text` 越しに読めるので、観測ハンドルの複製は要らない。
+    fn install_tree(state: &mut WindowState, roots: &[(VirtualPath, &str)]) -> Vec<usize> {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::tests::mocks::MockTreeView;
+
+        let items: Vec<FileItem> = roots
+            .iter()
+            .map(|(vpath, name)| {
+                FileItem::new(
+                    (*name).to_string(),
+                    vpath.to_path_buf(),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        let view = MockTreeView::new(items);
+        let handles = view.root_nodes();
+        for ((vpath, _), &node) in roots.iter().zip(&handles) {
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(node, vpath.clone());
+        }
+        state.ui.tree_view_state.view = Some(Box::new(view));
+        handles
+    }
+
+    fn node_text(state: &WindowState, node: usize) -> String {
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .expect("ツリーを据えてある")
+            .node_text(node)
+            .expect("ノードが存在する")
+    }
+
+    /// ロケール切替でツリーのセクション見出しを載せ直すこと（#1675）。
+    ///
+    /// 期待値は `fl!` のキー文字列ではなく [`section_display_name`] と突き合わせる。前者は
+    /// 「i18n 未初期化なら `fl!` はキーを返す」という**同一プロセス内の他テスト次第で崩れる
+    /// 前提**（#1663）に乗ってしまい、並行実行の順序で色が変わる。
+    ///
+    /// [`section_display_name`]: crate::presentation::utils::section_display_name
+    #[test]
+    fn language_change_relabels_tree_section_headers() {
+        use crate::presentation::utils::section_display_name;
+
+        let mut state = create_test_state();
+        let home = VirtualPath::from_string("home://");
+        let drives = VirtualPath::from_string("drives://");
+        let roots = install_tree(
+            &mut state,
+            &[(home.clone(), "旧ホーム"), (drives.clone(), "旧ドライブ")],
+        );
+
+        LocaleController::reapply(&mut state);
+
+        assert_eq!(
+            node_text(&state, roots[0]),
+            section_display_name(&home).expect("ホームの見出し名が引けること"),
+            "ツリーのホームが旧言語のまま残る"
+        );
+        assert_eq!(
+            node_text(&state, roots[1]),
+            section_display_name(&drives).expect("ドライブの見出し名が引けること"),
+            "ツリーのドライブ見出しが旧言語のまま残る"
+        );
+    }
+
+    /// **シェルの表示名は訳し直さない**こと（#1675 の受け入れ条件）。ごみ箱・ネットワーク・
+    /// ピン留めしたユーザーフォルダーの名前は OS の表示言語に従うのが正しく、アプリの言語で
+    /// 上書きすると Explorer と食い違う。
+    #[test]
+    fn language_change_leaves_shell_display_names_alone() {
+        let mut state = create_test_state();
+        let recycle_bin =
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
+        let desktop = VirtualPath::from_string("C:\\Users\\test\\Desktop");
+        let roots = install_tree(
+            &mut state,
+            &[(recycle_bin, "ごみ箱"), (desktop, "デスクトップ")],
+        );
+
+        LocaleController::reapply(&mut state);
+
+        assert_eq!(node_text(&state, roots[0]), "ごみ箱");
+        assert_eq!(node_text(&state, roots[1]), "デスクトップ");
+    }
+
+    /// `parent` へ `children`（`(item_map へ登録する VirtualPath, 見出しに置く名前)` 列）を
+    /// 固定順で取り付け、子ハンドルを入力順で返す。
+    fn attach_children(
+        state: &mut WindowState,
+        parent: usize,
+        children: &[(VirtualPath, &str)],
+    ) -> Vec<usize> {
+        use crate::domain::file_system::{FileItem, FileType};
+
+        let items: Vec<FileItem> = children
+            .iter()
+            .map(|(vpath, name)| {
+                FileItem::new(
+                    (*name).to_string(),
+                    vpath.to_path_buf(),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+        let handles = {
+            let tv = state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .expect("ツリーを据えてある");
+            tv.set_children_ordered(parent, items)
+        };
+        for ((vpath, _), &node) in children.iter().zip(&handles) {
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(node, vpath.clone());
+        }
+        handles
+    }
+
+    /// クラウドセクション直下のサービス見出しも載せ直すこと。ブランド名は今のところ ja/en で
+    /// 同じ綴りだが、**文言はカタログにある**ので訳された時点で同じ取り残しになる。
+    ///
+    /// 一方**ピン留め直下は触らない**。ピンにはクラウドのサービスルートも登録でき、レジストリで
+    /// 引けてしまうが、そちらの表示名は `pinned_display_name` が決める別系統で、ここで上書き
+    /// すると同じ行の名前の出所が 2 つになる。
+    #[test]
+    fn language_change_relabels_cloud_services_but_not_pins() {
+        use crate::application::navigator::descriptor_for;
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
+
+        let mut state = create_test_state();
+        let roots = install_tree(
+            &mut state,
+            &[
+                (VirtualPath::from_string(CLOUD_ROOT_PATH), "旧クラウド"),
+                (VirtualPath::from_string(PINNED_ROOT_PATH), "旧ピン留め"),
+            ],
+        );
+        let service = attach_children(
+            &mut state,
+            roots[0],
+            &[(
+                VirtualPath::from_string(SHAREPOINT_ROOT_PATH),
+                "旧 SharePoint",
+            )],
+        );
+        // ピン留めしたクラウドのサービスルート。**レジストリで引ける**が対象外。
+        let pin = attach_children(
+            &mut state,
+            roots[1],
+            &[(
+                VirtualPath::from_string(SHAREPOINT_ROOT_PATH),
+                "ピンの表示名",
+            )],
+        );
+
+        LocaleController::reapply(&mut state);
+
+        let expected = (descriptor_for(SHAREPOINT_ROOT_PATH)
+            .expect("SharePoint の記述子が引けること")
+            .display_name)();
+        assert_eq!(
+            node_text(&state, service[0]),
+            expected,
+            "クラウドのサービス見出しが旧言語のまま残る"
+        );
+        assert_eq!(
+            node_text(&state, pin[0]),
+            "ピンの表示名",
+            "ピン留めの表示名を別系統の名前で上書きしている"
+        );
+    }
+
+    /// 見出しの載せ直しで**展開状態・選択・子ノードが動かない**こと（#1675 の受け入れ条件）。
+    /// ルートを作り直す実装（`rebuild_tree_roots`）だとここが落ちる——言語を変えただけで
+    /// 見ていた場所を見失う。
+    #[test]
+    fn relabeling_keeps_the_tree_where_the_user_left_it() {
+        use crate::domain::file_system::{FileItem, FileType};
+
+        let mut state = create_test_state();
+        let drives = VirtualPath::from_string("drives://");
+        let roots = install_tree(&mut state, &[(drives, "旧ドライブ")]);
+        let child = {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(roots[0]);
+            let handles = tv.set_children(
+                roots[0],
+                vec![FileItem::new(
+                    "C:\\".to_string(),
+                    std::path::PathBuf::from("C:\\"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )],
+            );
+            tv.select_node(handles[0]);
+            handles[0]
+        };
+
+        LocaleController::reapply(&mut state);
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            tv.is_node_expanded(roots[0]),
+            "展開したセクションが畳まれた"
+        );
+        assert_eq!(
+            tv.node_children(roots[0]),
+            vec![child],
+            "子ノードが作り直された"
+        );
+        assert_eq!(tv.selected_node(), Some(child), "選択が失われた");
+        assert_eq!(
+            tv.node_text(child).as_deref(),
+            Some("C:\\"),
+            "子の名前まで書き換えた"
+        );
+    }
+
+    /// セクション見出しを開いているタブの見出しも載せ直すこと（#1675）。
+    ///
+    /// `Tab::get_name` はセクションをローカライズ名で返すので、`home://` のタブは
+    /// 旧言語のまま残る。フォルダーのタブ（`C:\`）は言語に依らないので変わらない。
+    #[test]
+    fn language_change_relabels_tabs_that_sit_on_a_section() {
+        use crate::presentation::utils::section_display_name;
+        use crate::tests::mocks::MockTabControl;
+
+        let mut state = create_test_state();
+        let home = VirtualPath::from_string("home://");
+        state.ui.pane_manager.panes[0].add_tab(home.clone());
+        let tab_control = MockTabControl::new();
+        let calls = tab_control.calls.clone();
+        state.ui.pane_manager.panes[0].tab_control = Some(Box::new(tab_control));
+
+        LocaleController::reapply(&mut state);
+
+        let expected = format!(
+            "set_item_text(1, {})",
+            section_display_name(&home).expect("ホームの見出し名が引けること")
+        );
+        let calls = calls.lock().unwrap().clone();
+        assert!(
+            calls.contains(&expected),
+            "ホームを開いているタブの見出しが旧言語のまま残る: {calls:?}"
+        );
+        assert!(
+            calls.contains(&"set_item_text(0, C:\\)".to_string()),
+            "背面タブを含めて全タブの見出しを作り直していない: {calls:?}"
+        );
+    }
+
+    /// 現在地の表示（アドレスバー・パンくず）も載せ直すこと（#1675）。
+    ///
+    /// **パンくずは単体テストから観測できない**（`breadcrumb_bar` は実 `HWND` を要する具象型で、
+    /// テストでは `None`）。ただし作り直しはアドレスバーと同じ 1 か所
+    /// （`refresh_address_drive_bar`）に任せてあるので、ここが緑ならその呼び出しは配線されて
+    /// いる——パンくずの見た目そのものは実機で確認する。
+    #[test]
+    fn language_change_relabels_the_current_location() {
+        use crate::presentation::utils::section_display_name;
+
+        let mut state = create_test_state();
+        let home = VirtualPath::from_string("home://");
+        let index = state.ui.pane_manager.panes[0].add_tab(home.clone());
+        state.ui.pane_manager.panes[0].active_tab_index = index;
+
+        // 編集中かの判定はフォーカス窓との一致で行う（`refresh_address_drive_bar`）。既定の
+        // NULL ハンドルだと、ウィンドウを持たないテストスレッドの `GetFocus()`（＝ NULL）と
+        // 一致して「入力中だから書かない」に落ちるため、非 NULL の擬似ハンドルを据える。
+        let mut address_bar = crate::tests::mocks::MockAddressBar::new();
+        address_bar.handle = crate::presentation::keyboard::handlers::test_support::test_hwnd(1);
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar));
+
+        LocaleController::reapply(&mut state);
+
+        let shown = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .expect("アドレスバーを据えてある")
+            .get_path();
+        assert_eq!(
+            shown,
+            section_display_name(&home).expect("ホームの見出し名が引けること"),
+            "現在地の表示（アドレスバー／パンくず）が旧言語のまま残る"
         );
     }
 

@@ -34,6 +34,34 @@ impl ItemListView {
             .and_then(|t| t.node_text(node))
     }
 
+    /// ノード `node` の表示テキストを差し替える（ロケール切替の載せ直し用 #1675）。
+    ///
+    /// ツリーの文字列は HWND ではなくモデルが持ち、描画のたびに読まれる。よってモデルを
+    /// 書き換えて**その行だけ**再描画すれば足り、ノードを作り直さないので展開状態・選択・
+    /// スクロール位置は一切動かない（`apply_resolved_icon_for_node` と同じ形）。
+    ///
+    /// 並べ替えは起きない（[`TreeItemModel::set_node_text`] の制約）。
+    ///
+    /// [`TreeItemModel::set_node_text`]: crate::application::tree_item_model::TreeItemModel::set_node_text
+    pub fn set_node_text(&self, node: usize, text: String) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let visible_index = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            if !tree.set_node_text(node, text) {
+                return;
+            }
+            tree.visible_index_of(node)
+        };
+        // 可視行のみ部分再描画。不可視なら新しい名前はモデルに保持され、可視化時に描画される。
+        if let Some(index) = visible_index {
+            invalidate_item(self.handle, state, index);
+        }
+    }
+
     /// ノード `node` の親ハンドル（ルートは `None`）。所属セクションで決まる性質（`pinned://`
     /// 直下は改名不可 #1050）を駆動側が判定するのに使う。
     pub fn node_parent(&self, node: usize) -> Option<usize> {

@@ -461,6 +461,12 @@ pub trait TreeViewOperation {
     fn node_children(&self, node: usize) -> Vec<usize>;
     /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。
     fn node_text(&self, node: usize) -> Option<String>;
+    /// ノード `node` の表示テキストを差し替える（ロケール切替の載せ直し用 #1675）。
+    ///
+    /// ノードを作り直さないので**展開状態・選択・スクロール位置は動かない**。並べ替えも
+    /// 起きないため、**並びが名前に依存しないノード**（セクション見出し＝ルート、および
+    /// 固定順で取り付けた子）にだけ使うこと。名前で並ぶ兄弟の改名は `update_child`。
+    fn set_node_text(&self, node: usize, text: String);
     /// ノード `node` の親ハンドル（ルートは `None`）。ノードの性質にはパスからは判別できず
     /// **所属セクションで決まる**ものがある（`pinned://` 直下のピン留め項目は実フォルダーの
     /// パスを持つが改名させない #1050）。その判定に使う。既定 `None`。

@@ -287,6 +287,56 @@ impl TreeController {
             .collect()
     }
 
+    /// ツリーの見出し（セクション／クラウドサービス）を現在のロケールで載せ直す（#1675）。
+    ///
+    /// 見出しの文字列は起動時に `fl!` で作った `FileItem` がそのまま持ち回るため、
+    /// [`i18n::change_language`](crate::infrastructure::i18n::change_language) では書き戻らない。
+    /// 文言の単一ソースは scheme レジストリ（呼べば新しい言語で返る）なので、**引き直して
+    /// ノードのテキストだけ差し替える**。ノードを作り直さないので展開状態・選択・スクロール
+    /// 位置は動かない（`rebuild_tree_roots` はこれらを全部落とす）。
+    ///
+    /// 対象は**レジストリに載っている見出しだけ**——セクション見出し（ホーム／ピン留め／
+    /// ドライブ／クラウドドライブ／WSL）と、クラウドセクション直下のサービス見出し。
+    /// それ以外は引けないので自動的に対象外になる:
+    ///
+    /// - ネットワーク／ごみ箱・ピン留めしたユーザーフォルダー（デスクトップ等）は**シェルの
+    ///   表示名**で、OS の表示言語に従うのが正しい。アプリの言語で訳し直してはならない。
+    /// - ドライブ・WSL のディストリビューション・ピン留めの実体は元から言語に依らない。
+    ///
+    /// 子まで見るのはクラウドセクションだけにしてある。ピン留め直下にはクラウドのサービス
+    /// ルートを登録でき、レジストリで引けてしまうが、そちらの表示名は
+    /// [`pinned_display_name`](crate::infrastructure::pinned_root_filesystem::pinned_display_name)
+    /// が決める別の系統で、ここで上書きすると出所が二重になる。
+    pub fn reapply_scheme_labels(state: &WindowState) {
+        use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+
+        let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
+            return;
+        };
+        let registry_path = |node: NodeHandle| -> Option<String> {
+            let vpath = state.ui.tree_view_state.item_map.get(&node)?;
+            Some(vpath.to_path_buf().to_string_lossy().into_owned())
+        };
+        let relabel = |node: NodeHandle, path: &str| {
+            if let Some(d) = crate::application::navigator::descriptor_for(path) {
+                tv.set_node_text(node, (d.display_name)());
+            }
+        };
+        for root in tv.root_nodes() {
+            let Some(path) = registry_path(root) else {
+                continue;
+            };
+            relabel(root, &path);
+            if path == CLOUD_ROOT_PATH {
+                for child in tv.node_children(root) {
+                    if let Some(child_path) = registry_path(child) {
+                        relabel(child, &child_path);
+                    }
+                }
+            }
+        }
+    }
+
     /// 「ドライブ」セクション（`drives://`, #656）の子を現在の `list_drives()` へ差分同期する。
     ///
     /// `build_tree_roots` は起動時にドライブを pre-set して当該セクションを loaded 済みにするため、
