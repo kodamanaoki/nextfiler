@@ -380,6 +380,14 @@ impl FileExecuteController {
                 }
             }
             LinkOpen::ExecuteLocal(target) => {
+                // 参照先がごみ箱の中なら実行しない（#1672）。`open_file_item` のガードは
+                // **リンク項目自身**のパスを見るので、参照先だけが内部表現という組み合わせ
+                // （ごみ箱の外に置かれた `.lnk` が `$R…` を指す）はここを通る。フォルダーを
+                // 指す場合は `Navigate` 枝が `prepare_set_path` で止まるため、実行だけが残る。
+                if crate::domain::virtual_path::is_recycle_bin_internal_path(&target) {
+                    Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+                    return;
+                }
                 // 参照先は常にローカル物理パス（`.lnk` が保持できるのは `C:\…` / UNC のみ）
                 // なので、リンク項目が置かれているペインの FS ではなくローカル FS で実行する。
                 if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
@@ -835,6 +843,42 @@ mod tests {
                 .any(|c| matches!(c, CallLog::Execute(_))),
             "削除済みファイルを実行してはいけない: {:?}",
             pane_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "無反応にせず理由を知らせるべき"
+        );
+    }
+
+    /// **参照先**がごみ箱の中のショートカットも実行しない（#1672）。
+    ///
+    /// `open_file_item` のガードはリンク項目**自身**のパスを見るので、ごみ箱の外に置かれた
+    /// `.lnk` が `$R…` を指す組み合わせはそこを素通りし、解決結果の到着という別の入口から
+    /// 実行へ抜ける。実行はローカル FS（`services.file_system`）で行われる点にも注意。
+    #[test]
+    fn shortcut_resolved_refuses_a_target_inside_the_recycle_bin() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let target = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.txt");
+        let _asked = stub_resolver(&mut state, ShortcutTarget::LocalFile(target.clone()));
+
+        // リンク項目自身はごみ箱の外（＝`open_file_item` のガードには当たらない）。
+        let lnk = PathBuf::from(r"C:\work\deleted.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "deleted.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            !local_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "参照先がごみ箱の中なら実行してはいけない: {:?}",
+            local_fs.get_calls()
         );
         assert_eq!(
             dialog.error_calls.lock().unwrap().len(),
