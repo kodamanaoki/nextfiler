@@ -961,15 +961,14 @@ selected = { $n ->
                 continue;
             }
             for (key, label) in labels {
-                let expected = reference
-                    .get(key)
-                    .map(|text| super::menu_access_key::of(text));
-                let actual = Some(super::menu_access_key::of(label));
-                if expected != actual {
+                // キー集合そのものの食い違いは `all_locales_have_identical_message_keys` が見る。
+                let Some(reference_label) = reference.get(key) else {
+                    continue;
+                };
+                if super::menu_access_key::of(reference_label) != super::menu_access_key::of(label)
+                {
                     violations.push(format!(
-                        "  {key}: {REFERENCE_LOCALE} = {:?} / {locale} = {:?}",
-                        reference.get(key),
-                        label
+                        "  {key}: {REFERENCE_LOCALE} = {reference_label} / {locale} = {label}"
                     ));
                 }
             }
