@@ -276,8 +276,26 @@ impl Navigator {
     // list_for_request は `&self` を取らない関連関数で、Concurrent レーンで実行する。
 
     /// set_path 相当の要求を組み立てる。`list_directory` は呼ばず状態も変えない。
+    ///
+    /// # ごみ箱の内部表現はここで止める（#1672）
+    ///
+    /// ごみ箱の項目を開くと遷移先は `C:\$Recycle.Bin\{SID}\$R…`（#1564 の実測）になる。これは
+    /// 「削除された項目の置き場所」であって利用者に見せる場所ではなく、中身がリンク切れの
+    /// シンボリックリンクなら列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーにもなる。
+    ///
+    /// **入口ごとではなくここで塞ぐ。** 本番でこの関数を呼ぶのは `navigate_to_path` 1 か所だけで、
+    /// そこへ一覧の活性化・スプリング遷移・`IDM_FILE_OPEN`・コマンドパレット・**ツリーの選択**・
+    /// **アドレスバー直打ち**が全て集まる。入口ごとに手当てすると入口が増えたときに漏れる
+    /// （#1274 と同型）。判定は [`VirtualPath::is_recycle_bin_internal`] が単一の根拠。
+    ///
+    /// `normalize` の**後**に見るのは、`..` を含む入力が解決された後の実際の遷移先で判定するため。
+    /// FS 解決（`router.resolve`）の**前**に落とすのは、開けないと分かっている場所のために
+    /// FS を引かないため。
     pub fn prepare_set_path(&mut self, path: VirtualPath) -> Result<NavigationRequest, AppError> {
         let path = PathResolver::normalize(&self.current_path, path);
+        if path.is_recycle_bin_internal() {
+            return Err(AppError::RecycleBinItemNotOpenable);
+        }
         let fs = self
             .router
             .resolve(&path, &self.current_fs, &self.current_path)?;
@@ -616,6 +634,80 @@ mod tests {
             providers,
             VirtualPath::from_physical(PathBuf::from(start_path)),
         )
+    }
+
+    /// ごみ箱の内部表現へは遷移しない（#1672）。**入口を問わずここで止まる**のが要点で、
+    /// 一覧の活性化・ツリーの選択・アドレスバー直打ちは全てこの関数へ集まる。
+    ///
+    /// FS 解決の前に落ちるので、`MockFileSystem` に `$Recycle.Bin` を登録していなくても
+    /// 結果は「解決できない」ではなく専用のエラーになる（＝生の I/O エラーが文言に出ない）。
+    #[test]
+    fn prepare_set_path_refuses_the_recycle_bin_internal_representation() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+
+        // 一覧・ツリーが持つ子のパス（#1564 の実測形）。
+        let err = nav
+            .prepare_set_path(VirtualPath::from_physical(PathBuf::from(
+                r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
+            )))
+            .err()
+            .expect("ごみ箱の項目は開けない");
+        assert!(
+            matches!(err, AppError::RecycleBinItemNotOpenable),
+            "専用のエラーで止める（得られたのは {err:?}）"
+        );
+
+        // `current.join(name)` が組み立てるシェル配下形（`IDM_FILE_OPEN` / パレット Open）。
+        let err = nav
+            .prepare_set_path(VirtualPath::from_shell(format!(
+                r"{}\DeletedFolder",
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME
+            )))
+            .err()
+            .expect("配下の解析名も同じ扱い");
+        assert!(
+            matches!(err, AppError::RecycleBinItemNotOpenable),
+            "シェル配下形も同じ結論へ合流する（得られたのは {err:?}）"
+        );
+
+        // 状態は変えない（要求を組み立てるだけの関数なので、拒否してもカレントは動かない）。
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::from_physical(PathBuf::from("C:\\dir"))
+        );
+    }
+
+    /// **ごみ箱そのものは開ける。** ガードを「解析名に GUID を含むか」まで広げると、ごみ箱を
+    /// 開く導線（ツリーのノード・`IDM_GO_RECYCLE_BIN`・ジャンプリスト）が丸ごと死ぬ。
+    #[test]
+    fn prepare_set_path_still_accepts_the_recycle_bin_itself() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+
+        // Mock はシェル名前空間を列挙できないので Ok とは限らない。見るのは
+        // 「**このガードでは**落ちないこと」——失敗するとしても別の理由でなければならない。
+        let refused = nav
+            .prepare_set_path(VirtualPath::from_shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+            ))
+            .err();
+        assert!(
+            !matches!(refused, Some(AppError::RecycleBinItemNotOpenable)),
+            "ごみ箱そのものをここで塞いではいけない（得られたのは {refused:?}）"
+        );
+    }
+
+    /// **利用者が作った同名フォルダーは開ける**（PR#1685 レビュー P2）。ごみ箱の実体は
+    /// ボリュームのルート直下にしか無く、`$Recycle.Bin` は一般のディレクトリ名として作れる。
+    #[test]
+    fn prepare_set_path_accepts_a_same_named_folder_that_is_not_at_a_volume_root() {
+        let dir = r"C:\work\$Recycle.Bin";
+        let fs = Arc::new(MockFileSystem::new(vec![dir]));
+        let mut nav = make_navigator(fs, "C:\\work", vec![]);
+
+        nav.prepare_set_path(VirtualPath::from_physical(PathBuf::from(dir)))
+            .expect("ボリューム直下でなければ通常のフォルダー");
     }
 
     #[test]

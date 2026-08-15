@@ -197,6 +197,17 @@ impl FileExecuteController {
         name: &str,
         window: HWND,
     ) {
+        // ごみ箱の項目は開く対象ではない（#1672）。ここへ渡るのは `C:\$Recycle.Bin\{SID}\$R…`
+        // という内部表現で、素通しすると削除済みファイルが関連付けアプリで起動する
+        // （Explorer は実行しない）。フォルダー側の遷移を止める `prepare_set_path` と**同じ
+        // 述語**を使い、フォルダーは開けないのにファイルは開ける、という食い違いを作らない。
+        //
+        // リンク解決より**前**に落とす。後ろに置くと削除済みの `.lnk` で解決ジョブが走り、
+        // 解決結果の到着（`handle_shortcut_resolved`）という別の入口から実行へ抜ける。
+        if crate::domain::virtual_path::is_recycle_bin_internal_path(path) {
+            Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+            return;
+        }
         // 解決は止まりうるので背景ジョブへ投げ、ここでは実行を保留して戻る。
         if Self::request_link_resolution(state, pane_index, path, name) {
             return;
@@ -369,6 +380,14 @@ impl FileExecuteController {
                 }
             }
             LinkOpen::ExecuteLocal(target) => {
+                // 参照先がごみ箱の中なら実行しない（#1672）。`open_file_item` のガードは
+                // **リンク項目自身**のパスを見るので、参照先だけが内部表現という組み合わせ
+                // （ごみ箱の外に置かれた `.lnk` が `$R…` を指す）はここを通る。フォルダーを
+                // 指す場合は `Navigate` 枝が `prepare_set_path` で止まるため、実行だけが残る。
+                if crate::domain::virtual_path::is_recycle_bin_internal_path(&target) {
+                    Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+                    return;
+                }
                 // 参照先は常にローカル物理パス（`.lnk` が保持できるのは `C:\…` / UNC のみ）
                 // なので、リンク項目が置かれているペインの FS ではなくローカル FS で実行する。
                 if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
@@ -799,6 +818,94 @@ mod tests {
                 .any(|c| matches!(c, CallLog::Execute(_))),
             "グローバル FS は使われないべき: {:?}",
             global_fs.get_calls()
+        );
+    }
+
+    /// ごみ箱の項目は実行しない（#1672）。ごみ箱の一覧が持つパスは
+    /// `C:\$Recycle.Bin\{SID}\$R…` という内部表現で、素通しすると**削除済みファイルが関連付け
+    /// アプリで開く**（実体は残っているので `ShellExecuteW` は成功してしまう）。フォルダー側の
+    /// 遷移を止める `Navigator::prepare_set_path` と同じ述語で、同じ結論に揃える。
+    ///
+    /// ペインの FS はシェル能力ありにしてある——**能力が無いから開かない**のではなく、
+    /// **開ける FS でも開かない**ことがここの主張。
+    #[test]
+    fn open_file_item_refuses_items_in_the_recycle_bin() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+
+        let path = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.txt");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "report.txt", null_window());
+
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "削除済みファイルを実行してはいけない: {:?}",
+            pane_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "無反応にせず理由を知らせるべき"
+        );
+    }
+
+    /// **参照先**がごみ箱の中のショートカットも実行しない（#1672）。
+    ///
+    /// `open_file_item` のガードはリンク項目**自身**のパスを見るので、ごみ箱の外に置かれた
+    /// `.lnk` が `$R…` を指す組み合わせはそこを素通りし、解決結果の到着という別の入口から
+    /// 実行へ抜ける。実行はローカル FS（`services.file_system`）で行われる点にも注意。
+    #[test]
+    fn shortcut_resolved_refuses_a_target_inside_the_recycle_bin() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let target = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.txt");
+        let _asked = stub_resolver(&mut state, ShortcutTarget::LocalFile(target.clone()));
+
+        // リンク項目自身はごみ箱の外（＝`open_file_item` のガードには当たらない）。
+        let lnk = PathBuf::from(r"C:\work\deleted.lnk");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "deleted.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            !local_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "参照先がごみ箱の中なら実行してはいけない: {:?}",
+            local_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "無反応にせず理由を知らせるべき"
+        );
+    }
+
+    /// 利用者が作った同名フォルダーの中身は従来どおり開く（#1672 のガードが広すぎないこと。
+    /// PR#1685 レビュー P2）。
+    ///
+    /// `$Recycle.Bin` は一般のディレクトリ名として作成できる。実体はボリュームのルート直下に
+    /// しか無いので、深さを問わず照合すると `C:\work\$Recycle.Bin\notes.txt` が開けなくなる。
+    #[test]
+    fn open_file_item_still_opens_a_same_named_folder_that_is_not_at_a_volume_root() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+
+        let path = PathBuf::from(r"C:\work\$Recycle.Bin\notes.txt");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "notes.txt", null_window());
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Execute(path.clone())),
+            "ボリューム直下でなければ通常のフォルダー: {:?}",
+            pane_fs.get_calls()
         );
     }
 

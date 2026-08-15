@@ -552,6 +552,145 @@ fn descending_into_a_deleted_folder_lands_on_a_physical_path() {
         !child.is_recycle_bin(),
         "降りた先はシェル名前空間ではない＝個別の「元に戻す」を出してはいけない"
     );
+    // 導出はこの形のままだが、**この形へは遷移しない**（#1672）。作られたパスを開く側
+    // （`Navigator::prepare_set_path`）が下の述語で落とす。
+    assert!(child.is_recycle_bin_internal());
+}
+
+/// ごみ箱の**内部表現**の真理値表（#1672）。ここが唯一の根拠なので、真になる形と偽になる形を
+/// 1 か所に並べて固定する。
+#[test]
+fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces() {
+    // 一覧・ツリーが持つ子のパス（#1564 の実測形。SID と `$R…` 名は環境ごとに変わる）。
+    assert!(
+        VirtualPath::Physical(PathBuf::from(
+            r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA"
+        ))
+        .is_recycle_bin_internal()
+    );
+    // 深さは問わない（削除済みフォルダーの中まで降りた形）。
+    assert!(
+        VirtualPath::Physical(PathBuf::from(
+            r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA\sub\deep.txt"
+        ))
+        .is_recycle_bin_internal()
+    );
+    // ごみ箱フォルダーそのものと SID 層も内部表現（アドレスバー直打ちで到達しうる）。
+    assert!(VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin")).is_recycle_bin_internal());
+    assert!(
+        VirtualPath::Physical(PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21")).is_recycle_bin_internal(),
+        "ボリュームごとに実体があるので C: 限定にしてはいけない"
+    );
+    // 綴りの大小はボリュームによって割れる（FAT32 は `$RECYCLE.BIN`）。
+    assert!(
+        VirtualPath::Physical(PathBuf::from(r"E:\$RECYCLE.BIN\S-1-5-21\$RABCDEF"))
+            .is_recycle_bin_internal()
+    );
+    // verbatim（`\\?\C:`）もドライブなので同じ扱い（長いパスの正規化で現れる）。
+    assert!(
+        VirtualPath::Physical(PathBuf::from(r"\\?\C:\$Recycle.Bin\S-1-5-21\$RABCDEF"))
+            .is_recycle_bin_internal()
+    );
+    // `current.join(name)` が組み立てるシェル配下形（`IDM_FILE_OPEN` / パレット Open）。
+    assert!(
+        VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder"))
+            .is_recycle_bin_internal()
+    );
+    assert!(
+        VirtualPath::from_shell(format!(
+            "{}/DeletedFolder",
+            RECYCLE_BIN_PARSING_NAME.to_lowercase()
+        ))
+        .is_recycle_bin_internal(),
+        "GUID の大小文字と区切りの向きで判定が変わってはいけない"
+    );
+
+    // ── ここから偽 ──
+    // ごみ箱そのものは開ける場所（ここを真にすると、ごみ箱自体が開けなくなる）。
+    assert!(
+        !VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string()).is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\")).is_recycle_bin_internal(),
+        "末尾の区切りだけの違いはルート"
+    );
+    // 名前が似ているだけの普通のファイル・フォルダー（前方一致で見ると巻き込む）。
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin.bak")).is_recycle_bin_internal()
+    );
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work\report.txt")).is_recycle_bin_internal());
+    // **ボリューム直下でない同名フォルダー**（PR#1685 レビュー P2）。`$Recycle.Bin` は一般の
+    // ディレクトリ名として作れるので、深さを問わず照合すると利用者のフォルダーが開けなくなる。
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"C:\work\$Recycle.Bin")).is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"C:\work\$Recycle.Bin\notes.txt"))
+            .is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"\\server\share\docs\$Recycle.Bin\notes.txt"))
+            .is_recycle_bin_internal()
+    );
+    // **UNC は共有のルート直下でも偽**（PR#1685 再レビュー）。ごみ箱の列挙が返すのは
+    // `SIGDN_DESKTOPABSOLUTEPARSING`＝ローカルドライブの絶対パスだけで、この形は出てこない。
+    // 一方 `\\server\share\$Recycle.Bin` は利用者が共有のルートに作れる普通のディレクトリ。
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"\\server\share\$Recycle.Bin\notes.txt"))
+            .is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(
+            r"\\server\share\$Recycle.Bin\S-1-5-21\$RABCDEF"
+        ))
+        .is_recycle_bin_internal()
+    );
+    // ルートを持たないパス（ドライブ相対・相対）は「ボリューム直下」だと言えない。
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:$Recycle.Bin")).is_recycle_bin_internal());
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"$Recycle.Bin\$R1MRPYA")).is_recycle_bin_internal()
+    );
+    // 別のシェル名前空間。
+    assert!(
+        !VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string())
+            .is_recycle_bin_internal()
+    );
+}
+
+/// **ごみ箱を基点にした検索そのものは開ける**（#1586 と両立する, #1672）。
+///
+/// `Search` は基底へ再帰するので、基底がごみ箱ルートなら偽（検索結果の一覧は出る）、
+/// 基底が内部表現なら真（その項目を開く操作は止まる）。ここを一律に真へ倒すと、
+/// #1586 で通した「ごみ箱を検索して復元する」導線が丸ごと消える。
+#[test]
+fn is_recycle_bin_internal_passes_a_search_over_the_bin_but_not_its_results() {
+    let over_bin = VirtualPath::Search {
+        base: Box::new(VirtualPath::from_shell(
+            RECYCLE_BIN_PARSING_NAME.to_string(),
+        )),
+        query: SearchQuery::new("report"),
+    };
+    assert!(!over_bin.is_recycle_bin_internal(), "検索の一覧は開ける");
+    assert!(
+        over_bin.is_recycle_bin(),
+        "文脈としてはごみ箱のまま（#1586）"
+    );
+
+    // 検索結果の項目を開いたとき（`child_for_listing_item` は絶対パスをそのまま使う）。
+    let hit = over_bin.child_for_listing_item(
+        r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
+        "DeletedFolder",
+    );
+    assert!(hit.is_recycle_bin_internal());
+
+    // 入れ子アーカイブ（`archive://C:\$Recycle.Bin\…\$R….zip` を手打ちする経路）も基底で見る。
+    let in_archive = VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from(
+            r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.zip",
+        ))),
+        internal_path: PathBuf::from("inner"),
+    };
+    assert!(in_archive.is_recycle_bin_internal());
 }
 
 /// 「ごみ箱の文脈にいるか」と「解析名がごみ箱そのものか」は別の述語（#1586 / #1604）。

@@ -371,6 +371,9 @@ Explorer のごみ箱の検索も平坦。
 | --- | --- | --- | --- |
 | `VirtualPath::is_recycle_bin()` | `VirtualPath` | **基点まで透過** | **文脈**（復元系コマンドの有効条件・コンテキストメニュー） |
 | `is_recycle_bin_root_parsing_name()` | 生の解析名 | 透過しない | **検索基点として引き受けてよいか**（このバックエンドと `ShellFileSystem::supports_search`） |
+| `VirtualPath::is_recycle_bin_internal()` | `VirtualPath` | **基点まで透過** | **遷移先・実行先として拒むか**（#1672。`Navigator::prepare_set_path` と `FileExecuteController::open_file_item`） |
+
+3 つ目は上の 2 つと**真になる対象が重ならない**。ごみ箱そのものは前 2 者が真でこれは偽、削除された項目（`C:\$Recycle.Bin\{SID}\$R…`）はこれだけが真。ごみ箱を基点にした検索 `search://shell://::{645FF040-…}?q=…` は基点まで透過して偽になるので、**この検索結果の一覧は従来どおり開ける**——塞ぐのは結果の項目を開いたときだけ。
 
 基点の判定に透過する側を使ってはいけない。入れ子の `search://search://shell://…`（手打ちで
 到達できる）を引き受けてしまい、解析名でない `search://…` をシェルへ渡すことになる。

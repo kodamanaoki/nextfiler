@@ -46,6 +46,7 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `BoxError(String)` | エラーメッセージ | Box REST API エラー |
 | `Unsupported` | — | このファイルシステムで未実装の操作 |
 | `ShellEnumUnsupported(String)` | 表示名 | シェル名前空間の項目が列挙に対応していない（解析名は解決できるのに列挙ハンドラーへバインドできない。#1572） |
+| `RecycleBinItemNotOpenable` | — | ごみ箱の項目を開こうとした（#1672）。引数を持たないのは、渡ってくるのが `$R…` の内部表現で見せられる名前が無いため |
 | `ExternalOpenFailed(String)` | URI スキーム | 外部アプリ／ブラウザーの起動失敗（Office 未インストール等、#857） |
 | `ExternalOpenUnavailable` | — | 外部オープン先の URL をそもそも用意できない（Web URL を持たない FS、URL 解決失敗、#858） |
 | `SmbConnectionError` | `message: ErrorDetail, win32_code: Option<u32>` | SMB 接続失敗（Win32 エラーコード付き） |
