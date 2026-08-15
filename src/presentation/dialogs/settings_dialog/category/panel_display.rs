@@ -1,12 +1,10 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_VISIBLE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
 use windows::core::w;
 
 use crate::domain::config::{AppConfig as Config, NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME};
-use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -65,13 +63,10 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
 
-    // パネル先頭のコントロールにも `WS_GROUP` を付ける。付けないと群の先頭を探す走査が
-    // 子リストの端を回り込み、**最後の群とつながる**（下矢印での折り返し先が自然順ソートに
-    // なる。#1681 の実測）。
     let dual_pane = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-dual-pane"))
-        .style(check_style | WS_GROUP)
+        .style(check_style)
         .rect(16, 16, 220, 24)
         .id(ID_CHECK_DUAL_PANE)
         .build()?;
@@ -95,13 +90,10 @@ pub fn create(
         .id(ID_CHECK_DIM_INACTIVE_PANE)
         .build()?;
 
-    // 新規タブの初期表示（#1261）。上のチェックボックスとは別グループにするため、
-    // 先頭のラジオへ `WS_GROUP` を付ける。**このラベルにも付ける**——矢印キーが使う
-    // `GetNextDlgGroupItem` は `WS_TABSTOP` を見ないので STATIC も群の一員で、付けないと
-    // 上のチェックボックス群から下矢印でここへ着地する（#1681 の実測）。
+    // 新規タブの初期表示（#1261）。
     let new_tab_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-display-new-tab-label"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+        .style(WS_CHILD | WS_VISIBLE)
         .rect(16, 120, 300, 20)
         .id(ID_LABEL_NEW_TAB)
         .build()?;
@@ -109,7 +101,7 @@ pub fn create(
     let new_tab_current = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-current"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(16, 144, 300, 24)
         .id(ID_RADIO_NEW_TAB_CURRENT)
         .build()?;
@@ -117,24 +109,24 @@ pub fn create(
     let new_tab_home = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-home"))
-        .no_tab_stop(NoTabStop::RadioGroupMember)
+        .group_member(GroupMember::Radio)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(16, 172, 300, 24)
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
-    // 自然順ソート（#1357）。ラジオのグループを閉じるため `WS_GROUP` を付ける
-    // （付けないと矢印キーでの巡回がこのチェックボックスまで伸びる）。
+    // 自然順ソート（#1357）。ラジオの群はここで閉じる——`ControlBuilder` が既定で
+    // `WS_GROUP` を付けるので、閉じるために書くことは無い（#1697）。
     let natural_sort = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-natural-sort"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
         .rect(16, 212, 360, 24)
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;
 
     // 即時フィルター中の「上へ」（#1442）。一覧の絞り込みに関わる操作なので自然順ソートの並びへ
-    // 置く。`WS_GROUP` はラジオのグループを閉じた `natural_sort` で足りている。
+    // 置く。
     let filter_clear_on_go_up = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-filter-clear-on-go-up"))
@@ -377,11 +369,18 @@ mod tests {
             "群の末尾から先頭へ折り返さない（下のチェックボックスまで伸びている）"
         );
 
-        // STATIC も群の一員なので、ラベルで切らないと矢印キーがラベルへ着地する。
+        // ラジオ以外は 1 コントロール 1 群。**STATIC も群の一員になる**（`GetNextDlgGroupItem`
+        // は `WS_TABSTOP` を見ない）ので、閉じていないと矢印キーがラベルへ着地する（#1697）。
+        let dim = host.control(ID_CHECK_DIM_INACTIVE_PANE);
         assert_eq!(
-            host.next_group_item(host.control(ID_CHECK_DIM_INACTIVE_PANE)),
-            host.control(ID_CHECK_DUAL_PANE),
-            "上のチェックボックス群が新規タブのラベルまで伸びている"
+            host.next_group_item(dim),
+            dim,
+            "チェックボックスの群が新規タブのラベルまで伸びている"
+        );
+        assert_eq!(
+            host.next_group_item(natural),
+            natural,
+            "チェックボックスの群が隣まで伸びている"
         );
     }
 

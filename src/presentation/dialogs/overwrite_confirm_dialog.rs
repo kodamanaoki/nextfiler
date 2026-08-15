@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::domain::job_ui::{ConflictInfo, ConflictSide};
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, scale_to_dpi,
 };
@@ -530,7 +530,8 @@ impl DialogState {
         // ボタンは全部ここで作る。共通の `create_ok_cancel_buttons` は使わない——選択肢が
         // 3〜4 つあるダイアログで既定ラベルの「OK」は何が起きるか伝えない（実機で確認）。
         // ヘルパーを使わなくても Tab 巡回からは外れない——`WS_TABSTOP` は
-        // `ControlBuilder` がクラスから付ける（#1665 / #1682）。
+        // `ControlBuilder` がクラスから付ける（#1665 / #1682）。矢印キーでは帯の中だけを
+        // 行き来する（2 個目以降が同じ群に属することを宣言する。#1697）。
         for (i, id) in ids.iter().enumerate() {
             // 既定ボタン（Enter で発火）は上書き。
             let style = if *id == const_id::ID_OK {
@@ -538,13 +539,17 @@ impl DialogState {
             } else {
                 WS_CHILD | WS_VISIBLE
             };
-            ControlBuilder::new(window, dpi)
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&button_label(*id))
                 .style(style)
                 .rect_raw(x_positions[i], button_y, btn_w, btn_h)
-                .id(*id)
-                .build()?;
+                .id(*id);
+            if i == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         DialogHelper::apply_font_to_controls(window, &font_target_ids(show_checkbox), h_font);

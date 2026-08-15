@@ -84,23 +84,32 @@ pub mod test_support {
     //! `hosts_controls()` を落としても緑」になる（#1667 で踏んだ、門番をモックが肩代わりする形）。
 
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::HFONT;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GetDlgItem, GetNextDlgGroupItem, GetNextDlgTabItem,
         WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
-    use crate::presentation::dialogs::control_builder::ControlBuilder;
+    use crate::presentation::constants::id;
+    use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+    use crate::presentation::dialogs::dialog_helper::DialogHelper;
     use crate::presentation::dialogs::settings_dialog::layout::ID_PANEL_BASE;
 
-    /// ダイアログ本体・巡回の起点・カテゴリパネルの入れ物を建てた検証用の窓。
+    /// ダイアログ本体・巡回の起点・カテゴリパネルの入れ物・ボタン帯を建てた検証用の窓。
     ///
     /// 本体が登録クラスでないのは実物と同じで、`IsDialogMessageW` が見るのはクラスではなく
     /// 子のスタイルなのでこれで足りる。
+    ///
+    /// ボタン帯まで建てるのは、**パネルの外側が矢印キーの行き先になりうる**から（#1697）。
+    /// 入れ物の中だけを建てると、群がコンテナを越えて伸びていても「行き先が無い」ので
+    /// 気付けない。実物と同じ `create_ok_cancel_buttons` を呼ぶ。
     pub struct PanelHost {
         host: HWND,
         start: HWND,
         container: HWND,
+        ok: HWND,
+        cancel: HWND,
     }
 
     impl PanelHost {
@@ -150,10 +159,20 @@ pub mod test_support {
             )
             .expect("パネルの入れ物を作れない");
 
+            // 実物と同じ順序（ツリー → パネルの入れ物 → ボタン帯）で建てる。Z オーダーが
+            // 巡回順なので、ボタン帯を先に作ると測る形が実物と変わる。
+            DialogHelper::create_ok_cancel_buttons(host, 0, 470, 120, 470, HFONT::default(), 96)
+                .expect("OK / キャンセルを作れない");
+            let button = |ctrl_id: i32| {
+                unsafe { GetDlgItem(Some(host), ctrl_id) }.expect("ボタンが見つからない")
+            };
+
             Self {
                 host,
                 start,
                 container,
+                ok: button(id::ID_OK),
+                cancel: button(id::ID_CANCEL),
             }
         }
 
@@ -167,10 +186,39 @@ pub mod test_support {
             self.start
         }
 
+        /// ボタン帯。パネルの群がここまで伸びていないかを測るのに使う。
+        pub fn ok(&self) -> HWND {
+            self.ok
+        }
+
+        pub fn cancel(&self) -> HWND {
+            self.cancel
+        }
+
         /// 入れ物に載っているコントロールを id で引く。
         pub fn control(&self, id: i32) -> HWND {
             unsafe { GetDlgItem(Some(self.container), id) }
                 .unwrap_or_else(|_| panic!("id={id} のコントロールが入れ物に無い"))
+        }
+
+        /// 入れ物に載っているコントロールを作られた順（＝ Z オーダー＝巡回順）に並べる。
+        pub fn controls(&self) -> Vec<HWND> {
+            use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
+
+            let mut out = Vec::new();
+            let mut cur = unsafe { GetWindow(self.container, GW_CHILD) };
+            while let Ok(hwnd) = cur {
+                out.push(hwnd);
+                cur = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+            }
+            out
+        }
+
+        /// そのウィンドウが入れ物の中にあるか（矢印キーの行き先がパネルの外へ出ていないか）。
+        pub fn is_inside_panel(&self, hwnd: HWND) -> bool {
+            use windows::Win32::UI::WindowsAndMessaging::GetParent;
+
+            unsafe { GetParent(hwnd) }.is_ok_and(|parent| parent == self.container)
         }
 
         /// 入れ物へコントロールを 1 つ足す（パネルを作らずに到達性だけ測るとき用）。
@@ -183,14 +231,32 @@ pub mod test_support {
                 .expect("コントロールを作れない")
         }
 
+        /// 直前のコントロールと同じ群に属するものを足す（ラジオ群の 2 番目以降）。
+        pub fn add_group_member(&self, class: PCWSTR, id: i32) -> HWND {
+            ControlBuilder::new(self.container, 96)
+                .class(class)
+                .group_member(GroupMember::Radio)
+                .rect(0, 0, 80, 24)
+                .id(id)
+                .build()
+                .expect("コントロールを作れない")
+        }
+
         /// `IsDialogMessageW` が Tab の行き先を決めるのに使うのと同じ関数。
         pub fn next_tab_item(&self, from: HWND) -> HWND {
             unsafe { GetNextDlgTabItem(self.host, Some(from), false) }.expect("巡回先を取れない")
         }
 
-        /// `IsDialogMessageW` が矢印キーの行き先を決めるのに使うのと同じ関数。
+        /// `IsDialogMessageW` が矢印キー（→ / ↓）の行き先を決めるのに使うのと同じ関数。
         pub fn next_group_item(&self, from: HWND) -> HWND {
             unsafe { GetNextDlgGroupItem(self.host, Some(from), false) }
+                .expect("群内の移動先を取れない")
+        }
+
+        /// 同じく ← / ↑ の行き先。**両方向を測る**——群の境界は片側だけ壊れうる
+        /// （先頭の閉じ忘れは上方向にだけ現れ、走査が子リストの端を回り込む。#1681）。
+        pub fn previous_group_item(&self, from: HWND) -> HWND {
+            unsafe { GetNextDlgGroupItem(self.host, Some(from), true) }
                 .expect("群内の移動先を取れない")
         }
     }

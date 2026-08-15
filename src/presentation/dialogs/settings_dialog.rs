@@ -573,8 +573,9 @@ mod tests {
     use super::*;
     use panel::test_support::PanelHost;
 
-    /// パネル内のコントロールを引くための id（実物のパネルとは無関係の任意の値）。
-    const ID_PROBE: i32 = 1;
+    /// パネル内のコントロールを引くための id（実物のパネルとは無関係の任意の値。ただし
+    /// `PanelHost` が建てるボタン帯の `ID_OK` / `ID_CANCEL` とは重ねない）。
+    const ID_PROBE: i32 = 9001;
 
     /// #1681: パネル内のコントロールが Tab 巡回に入る。
     ///
@@ -605,6 +606,54 @@ mod tests {
             next, control,
             "隠れたパネルのコントロールが巡回に入っている"
         );
-        assert_eq!(next, host.start(), "巡回先が起点へ折り返さない");
+        assert_eq!(
+            next,
+            host.ok(),
+            "巡回先が入れ物を飛ばしてボタン帯へ行かない"
+        );
+    }
+
+    /// #1697: パネルの群がボタン帯まで伸びていない。
+    ///
+    /// 入れ物を越えて伸びると、パネル末尾のコントロールから下矢印で OK へ抜ける
+    /// （Issue の実測はここからさらにキャンセル・カテゴリツリーまで進んだ）。
+    #[test]
+    fn the_arrow_key_cycle_does_not_reach_the_button_row_from_a_panel() {
+        let host = PanelHost::visible();
+        let control = host.add_control(w!("BUTTON"), ID_PROBE);
+
+        assert_eq!(
+            host.next_group_item(control),
+            control,
+            "パネル内のコントロールから矢印キーでボタン帯へ抜ける"
+        );
+        assert_eq!(
+            host.next_group_item(host.ok()),
+            host.cancel(),
+            "ボタン帯の中では矢印キーで隣へ移る"
+        );
+        assert_eq!(
+            host.next_group_item(host.cancel()),
+            host.ok(),
+            "ボタン帯から先頭へ折り返さない（群がパネル側まで伸びている）"
+        );
+    }
+
+    /// #1697: 群を閉じる役目は**パネルの外にもある**。
+    ///
+    /// パネルの末尾がラジオ群だと、群を閉じる後続のコントロールがパネル内に無い。実測では
+    /// このとき OK 側の `WS_GROUP` が無いと群がコンテナを越えて OK まで伸びた——**パネルの
+    /// 先頭を閉じるだけでは足りない**。ボタン帯もビルダー既定で閉じているので成り立つ。
+    #[test]
+    fn a_radio_group_at_the_end_of_a_panel_is_closed_by_the_button_row() {
+        let host = PanelHost::visible();
+        let first = host.add_control(w!("BUTTON"), ID_PROBE);
+        let member = host.add_group_member(w!("BUTTON"), ID_PROBE + 1);
+
+        assert_eq!(
+            host.next_group_item(member),
+            first,
+            "末尾のラジオ群がボタン帯まで伸びている"
+        );
     }
 }

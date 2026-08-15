@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -90,6 +90,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("dialog-registered-folders-btn-close"))
+            .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect(BTN_CLOSE_X, BUTTON_Y, BTN_W, BTN_H)
             .id(ID_BTN_CLOSE)

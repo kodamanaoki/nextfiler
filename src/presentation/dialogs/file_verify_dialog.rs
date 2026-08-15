@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
     SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -47,7 +47,7 @@ use crate::application::file_hash::{
 };
 use crate::application::file_signature::{SignatureTrust, is_normally_signed};
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -489,7 +489,6 @@ impl DialogState {
                 WS_CHILD.0
                     | WS_VISIBLE.0
                     | WS_BORDER.0
-                    | WS_GROUP.0
                     | LVS_REPORT
                     | LVS_SHOWSELALWAYS
                     | LVS_SINGLESEL,
@@ -532,7 +531,7 @@ impl DialogState {
         }
 
         ControlBuilder::new(window, dpi)
-            .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(SS_PATHELLIPSIS))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
             .rect(MARGIN_H, SUMMARY_Y, CONTENT_W, ROW_H)
             .id(ID_SUMMARY)
             .build()?;
@@ -560,7 +559,7 @@ impl DialogState {
             .build()?;
 
         ControlBuilder::new(window, dpi)
-            .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(SS_PATHELLIPSIS))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
             .rect(MARGIN_H, VERDICT_Y, CONTENT_W, ROW_H)
             .id(ID_VERDICT)
             .build()?;
@@ -575,13 +574,18 @@ impl DialogState {
         .iter()
         .enumerate()
         {
-            ControlBuilder::new(window, dpi)
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+                .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
-                .id(*ctrl_id)
-                .build()?;
+                .id(*ctrl_id);
+            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く。
+            if index == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         DialogHelper::apply_font_to_controls(

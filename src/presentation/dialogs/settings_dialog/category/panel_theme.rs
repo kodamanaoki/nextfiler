@@ -1,12 +1,10 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_VISIBLE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
 use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
-use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -87,18 +85,16 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let theme_config = config.theme.clone().unwrap_or_default();
 
-    // パネル先頭のコントロールにも `WS_GROUP` を付ける。付けないと群の先頭を探す走査が
-    // 子リストの端を回り込み、最後の群とつながる（#1681 の実測。`panel_display` と同型）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-label"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+        .style(WS_CHILD | WS_VISIBLE)
         .rect(MODE_LABEL.0, MODE_LABEL.1, MODE_LABEL.2, MODE_LABEL.3)
         .build()?;
 
     let system = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-system"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(MODE_SYSTEM.0, MODE_SYSTEM.1, MODE_SYSTEM.2, MODE_SYSTEM.3)
         .id(ID_RADIO_THEME_SYSTEM)
         .build()?;
@@ -106,7 +102,7 @@ pub fn create(
     let light = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-light"))
-        .no_tab_stop(NoTabStop::RadioGroupMember)
+        .group_member(GroupMember::Radio)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(MODE_LIGHT.0, MODE_LIGHT.1, MODE_LIGHT.2, MODE_LIGHT.3)
         .id(ID_RADIO_THEME_LIGHT)
@@ -115,20 +111,17 @@ pub fn create(
     let dark = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-dark"))
-        .no_tab_stop(NoTabStop::RadioGroupMember)
+        .group_member(GroupMember::Radio)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(MODE_DARK.0, MODE_DARK.1, MODE_DARK.2, MODE_DARK.3)
         .id(ID_RADIO_THEME_DARK)
         .build()?;
 
-    // 描画効果の手動 OFF（#1421）。ラジオのグループは**次に `WS_GROUP` を持つコントロール**まで
-    // 続くので、直後のこのラベルで切る。**STATIC も群の一員になる**（矢印キーが使う
-    // `GetNextDlgGroupItem` は Tab の `GetNextDlgTabItem` と違って `WS_TABSTOP` を見ない）ので、
-    // 切るのは下の `backdrop` ではなくここでなければならない——`backdrop` で切ると、ダークから
-    // 下矢印を押した先がこのラベルになる（#1681 の実測）。
+    // 描画効果の手動 OFF（#1421）。ラジオの群はこのラベルで閉じる——`ControlBuilder` が
+    // 既定で `WS_GROUP` を付けるので、閉じるために書くことは無い（#1697）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-effects-label"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+        .style(WS_CHILD | WS_VISIBLE)
         .rect(
             EFFECTS_LABEL.0,
             EFFECTS_LABEL.1,
@@ -141,7 +134,7 @@ pub fn create(
     let backdrop = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-effects-backdrop"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
         .rect(
             EFFECTS_BACKDROP.0,
             EFFECTS_BACKDROP.1,
@@ -164,11 +157,9 @@ pub fn create(
         .id(ID_CHECK_THEME_ANIMATIONS)
         .build()?;
 
-    // 説明文もチェックボックスの群を切る（同上。切らないとアニメーションから下矢印で
-    // 説明文へ着地する）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-effects-description"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+        .style(WS_CHILD | WS_VISIBLE)
         .rect(
             EFFECTS_DESC.0,
             EFFECTS_DESC.1,
@@ -325,11 +316,18 @@ mod tests {
             "群の末尾から先頭へ折り返さない（描画効果のラベルまで伸びている）"
         );
 
-        // STATIC も群の一員なので、説明文で切らないと矢印キーが説明文へ着地する。
+        // ラジオ以外は 1 コントロール 1 群。**STATIC も群の一員になる**（`GetNextDlgGroupItem`
+        // は `WS_TABSTOP` を見ない）ので、閉じていないと矢印キーが説明文へ着地する（#1697）。
+        let animations = host.control(ID_CHECK_THEME_ANIMATIONS);
         assert_eq!(
-            host.next_group_item(host.control(ID_CHECK_THEME_ANIMATIONS)),
+            host.next_group_item(animations),
+            animations,
+            "描画効果のチェックボックスの群が隣まで伸びている"
+        );
+        assert_eq!(
+            host.next_group_item(backdrop),
             backdrop,
-            "描画効果のチェックボックス群が説明文まで伸びている"
+            "描画効果のチェックボックスの群が隣まで伸びている"
         );
     }
 

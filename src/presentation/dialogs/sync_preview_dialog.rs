@@ -23,14 +23,14 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_DEFPUSHBUTTON, GetDlgItem, SendMessageW, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::application::folder_sync::{SyncMode, SyncPlan, SyncScan};
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -180,8 +180,8 @@ impl DialogState {
             .id(ID_MODE_LABEL)
             .build()?;
 
-        // ラジオ群は先頭だけ `WS_GROUP`（矢印キーで群内移動・Tab は群をまたぐ
-        // Win32 の作法）。群の終端は次のコントロール（ListView）側で `WS_GROUP` を付ける。
+        // ラジオ群は 2 個目以降だけが続きを宣言する（矢印キーで群内移動・Tab は群をまたぐ
+        // Win32 の作法）。群の終端は次のコントロール（ListView）が既定で入れる（#1697）。
         // 終端が無いと自動ラジオの相互排他が後続へ及ぶ（#936）。
         for (index, (ctrl_id, text)) in [
             (ID_MODE_UPDATE, crate::fl!("sync-preview-mode-update")),
@@ -190,14 +190,10 @@ impl DialogState {
         .iter()
         .enumerate()
         {
-            let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
-            if index == 0 {
-                style |= WS_GROUP;
-            }
             let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(style)
+                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
                 .rect(
                     MARGIN_H + MODE_LABEL_W + MODE_RADIO_W * index as i32,
                     MODE_Y + 2,
@@ -208,7 +204,7 @@ impl DialogState {
             let builder = if index == 0 {
                 builder
             } else {
-                builder.no_tab_stop(NoTabStop::RadioGroupMember)
+                builder.group_member(GroupMember::Radio)
             };
             builder.build()?;
         }
@@ -223,12 +219,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
-                WS_CHILD.0
-                    | WS_VISIBLE.0
-                    | WS_BORDER.0
-                    | WS_GROUP.0
-                    | LVS_REPORT
-                    | LVS_SHOWSELALWAYS,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS,
             ))
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
@@ -274,7 +265,7 @@ impl DialogState {
         }
 
         ControlBuilder::new(window, dpi)
-            .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect(MARGIN_H, SUMMARY_Y, CONTENT_W, ROW_H)
             .id(ID_SUMMARY)
             .build()?;
@@ -285,7 +276,7 @@ impl DialogState {
             .class(w!("BUTTON"))
             .text(&crate::fl!("sync-preview-execute"))
             .style(WINDOW_STYLE(
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32,
+                WS_CHILD.0 | WS_VISIBLE.0 | BS_DEFPUSHBUTTON as u32,
             ))
             .rect_raw(btn_xs[0], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
             .id(id::ID_OK)
@@ -293,7 +284,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+            .group_member(GroupMember::Button)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
             .id(id::ID_CANCEL)
             .build()?;

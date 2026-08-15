@@ -31,14 +31,13 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, GetDlgItem, MoveWindow, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::application::duplicate_finder::DuplicateScan;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_WIDTH, DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -239,12 +238,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
-                WS_CHILD.0
-                    | WS_VISIBLE.0
-                    | WS_BORDER.0
-                    | WS_GROUP.0
-                    | LVS_REPORT
-                    | LVS_SHOWSELALWAYS,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS,
             ))
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
@@ -292,7 +286,7 @@ impl DialogState {
 
         for (ctrl_id, y) in [(ID_SUMMARY, SUMMARY_Y), (ID_SELECTION, SELECTION_Y)] {
             ControlBuilder::new(window, dpi)
-                .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(SS_PATHELLIPSIS))
+                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
                 .rect(MARGIN_H, y, CONTENT_W, ROW_H)
                 .id(ctrl_id)
                 .build()?;
@@ -308,18 +302,23 @@ impl DialogState {
         .iter()
         .enumerate()
         {
-            ControlBuilder::new(window, dpi)
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
+                .style(WS_CHILD | WS_VISIBLE)
                 .rect(
                     MARGIN_H + index as i32 * (WIDE_BUTTON_W + BUTTON_GAP),
                     BUTTON_Y,
                     WIDE_BUTTON_W,
                     BUTTON_H,
                 )
-                .id(*ctrl_id)
-                .build()?;
+                .id(*ctrl_id);
+            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く。
+            if index == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
@@ -332,8 +331,8 @@ impl DialogState {
         {
             // 既定ボタンは「閉じる」。一覧で Enter を押したときに削除が走るのは、
             // 取り消しの利く操作であっても意図から遠い。
-            let style = WS_CHILD | WS_VISIBLE | WS_GROUP;
-            ControlBuilder::new(window, dpi)
+            let style = WS_CHILD | WS_VISIBLE;
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
                 .style(if *default {
@@ -342,8 +341,12 @@ impl DialogState {
                     style
                 })
                 .rect_raw(btn_xs[index], btn_y, s(BUTTON_WIDTH, dpi), s(BUTTON_H, dpi))
-                .id(*ctrl_id)
-                .build()?;
+                .id(*ctrl_id);
+            if index == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         DialogHelper::apply_font_to_controls(
