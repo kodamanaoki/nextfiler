@@ -407,22 +407,35 @@ impl StatusUiController {
     ///
     /// [`selection_summary`]: crate::presentation::components::specs::ItemListViewOperation::selection_summary
     pub fn update_status_info(state: &WindowState) {
-        let Some(pane) = state
+        let Some(text) = StatusUiController::status_part0_text(state) else {
+            return;
+        };
+        if let Some(sb) = &state.ui.ui_components.status_bar {
+            sb.set_text(&text);
+        }
+    }
+
+    /// Part 0 に出す文字列を**現在のロケールで**組み立てる（#680 / #1667）。表示先が無ければ
+    /// 何も書かないが、組み立て自体はここで完結する——書き込みと合成を分けてあるので、
+    /// 実 Win32 のステータスバーを持てないテストからも合成の経路を通せる。
+    ///
+    /// 戻り値の `None` は「出す対象が無い」（アクティブペインが取れない）ことだけを意味する。
+    ///
+    /// **書き込み先の有無で合成を飛ばさない。** 飛ばすとテストからは常に素通りになり、合成を
+    /// 呼んでいるかどうかを外から確かめられなくなる（#1667 の門番が効かなくなる）。実行時に
+    /// ステータスバーが無いのはその生成に失敗したときだけで、合成の走査量は選択件数ぶん。
+    fn status_part0_text(state: &WindowState) -> Option<String> {
+        let pane = state
             .ui
             .pane_manager
             .panes
-            .get(state.ui.pane_manager.active_pane_index())
-        else {
-            return;
-        };
-        let Some(sb) = &state.ui.ui_components.status_bar else {
-            return;
-        };
+            .get(state.ui.pane_manager.active_pane_index())?;
 
         if state.ui.processing_tasks_count > 0 {
-            let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
-            sb.set_text(&text);
-            return;
+            return Some(crate::fl!(
+                "status-processing",
+                count = state.ui.processing_tasks_count
+            ));
         }
         // 自動更新の一時停止（#1375）はウィンドウ全体の状態なので、ペインやタブに依らず出す。
         let auto_update_paused = state.ui.watch.is_paused();
@@ -457,7 +470,7 @@ impl StatusUiController {
             state.ui.disk_space.value,
             auto_update_paused,
         );
-        sb.set_text(&compose_status_text(&segments));
+        Some(compose_status_text(&segments))
     }
 
     /// アクティブペインの状態からコマンドバーのボタン可否を更新する（#677）。

@@ -34,6 +34,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn update_column_headers(&self, _theme: &Theme) {
         self.update_column_headers();
     }
+    fn apply_accessible_name(&self) {
+        self.apply_accessible_name();
+    }
     fn set_model(&self, model: Box<dyn ItemModel>) {
         self.set_model(model);
     }
@@ -257,6 +260,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn set_natural_sort(&self, natural: bool) {
         self.set_natural_sort(natural);
+    }
+    fn apply_accessible_name(&self) {
+        self.apply_accessible_name();
     }
     fn set_focus(&self) {
         self.set_focus();

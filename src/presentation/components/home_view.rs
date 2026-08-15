@@ -101,12 +101,23 @@ impl HomeView {
             );
         }
 
-        // 支援技術向けの名前（#802）。カード単位の公開は後続（#1222 の自前描画バーと同様）。
-        crate::presentation::accessibility::set_accessible_name(handle, &crate::fl!("tree-home"));
+        Self::apply_accessible_name_to(handle);
 
         let view = Self { handle, state };
         view.apply_theme(theme);
         Ok(view)
+    }
+
+    /// 支援技術向けの名前（#802）を載せる。カード単位の公開は後続（#1222 の自前描画バーと同様）。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    fn apply_accessible_name_to(handle: HWND) {
+        crate::presentation::accessibility::set_accessible_name(handle, &crate::fl!("tree-home"));
+    }
+
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    pub fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.handle);
     }
 
     unsafe fn create_window(parent: HWND, id: i32) -> Result<HWND, windows::core::Error> {

@@ -93,6 +93,8 @@ FS 境界でのパス連結には `fs_boundary_path` の規約を用いる。
 
 **アプリの窓の外へ出す文字列も画面に出る。** OAuth のコールバックで利用者のブラウザーへ返す完了ページがそれで、`AppError` も Win32 の描画も通らないため既存の検査がどれも届かなかった（#1658。起票時は HTML に日本語が直書きで、en ロケールでも日本語のページが出ていた）。ページの組み立ては [oauth_callback_page.rs](../../../src/infrastructure/auth/oauth_callback_page.rs) に閉じ、文言はカタログ、マークアップは Rust 側という境界を保つ。縛りは `tests/browser_page_i18n_test.rs`（ブラウザーへ渡るリテラルに日本語が無いこと。**場所ではなく内容で判定する**ので、次に別の場所へページを書いても効く）と `tests/auth_callback_page_locale_test.rs`（実際に描いたページをロケールごとに見る）。詳細は [OAuth 2.0 認証仕様](../specs/auth/oauth.md#完了ページ) を参照。
 
+**コントロールへ「置いてくる」文字列は、言語切替のときに作り直す責任がある。** 言語変更は再起動なしで反映される（`i18n::change_language`）が、差し替わるのはローダーだけで、**既にコントロールへ書き込んだ文字列はそのまま残る**。描画のたびに `fl!` を引き直すオーナードローは放っておけば次の再描画で追随するが、`set_text` / `SetWindowTextW` / メニュー項目のように一度置いてくるものは、[`LocaleController::reapply`](../../../src/presentation/windows/window_state/locale_controller.rs) へ足すこと（#1667。起票時はステータスバーが取り残され、言語を切り替えた直後だけメニューが英語・件数表示が日本語という混在が出ていた）。**この種の取り残しは、たまたまその表示を書き直す操作をした瞬間に直る**ため、実機で打鍵しながらの確認では気付けない。
+
 ### 1.8 非同期処理
 
 - **ファイル操作を UI スレッドで実行しない。** `JobManager` にジョブとして投入し、専用スレッド（直列実行の `JobLane::Exclusive` ワーカーと、ジョブごとに起動する `JobLane::Concurrent` スレッド）で走らせる。

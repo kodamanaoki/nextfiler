@@ -94,14 +94,20 @@ impl DriveBar {
         // 空き容量ツールチップ（#881）。文字列と矩形は選択・リサイズ・hover 開始で張り替える。
         *state.tooltip.borrow_mut() = capacity::create_tooltip(parent, handle);
 
-        // 支援技術向けの名前（#802）。ドライブ項目は自前描画・ドロップダウンはポップアップ
-        // メニューのため、項目単位の公開は後続 Issue。
+        Self::apply_accessible_name_to(handle);
+
+        Ok(Self { handle, state })
+    }
+
+    /// 支援技術向けの名前（#802）を帯へ載せる。ドライブ項目は自前描画・ドロップダウンは
+    /// ポップアップメニューのため、項目単位の公開は後続 Issue。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    fn apply_accessible_name_to(handle: HWND) {
         crate::presentation::accessibility::set_accessible_name(
             handle,
             &crate::fl!("acc-name-drive-bar"),
         );
-
-        Ok(Self { handle, state })
     }
 
     unsafe fn create_window(parent: HWND, id: i32) -> Result<HWND, windows::core::Error> {
@@ -229,6 +235,10 @@ impl DriveBar {
 impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
     fn get_handle(&self) -> HWND {
         self.handle
+    }
+
+    fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.handle);
     }
 
     fn set_focus(&self) {

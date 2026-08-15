@@ -120,15 +120,21 @@ impl TabControl {
                 state.as_mut() as *mut TabState as isize,
             );
 
-            // 支援技術向けの名前（#802）。個々のタブは自前描画で子ウィンドウを持たないため、
-            // タブ単位の公開は後続 Issue。
-            crate::presentation::accessibility::set_accessible_name(
-                handle,
-                &crate::fl!("acc-name-tab-bar"),
-            );
+            Self::apply_accessible_name_to(handle);
 
             Ok(Self { handle, state })
         }
+    }
+
+    /// 支援技術向けの名前（#802）を帯へ載せる。個々のタブは自前描画で子ウィンドウを持たない
+    /// ため、タブ単位の公開は後続 Issue。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    fn apply_accessible_name_to(handle: HWND) {
+        crate::presentation::accessibility::set_accessible_name(
+            handle,
+            &crate::fl!("acc-name-tab-bar"),
+        );
     }
 
     /// ウィンドウプロシージャ本体。
@@ -294,6 +300,10 @@ impl TabControl {
 impl TabControlOperation for TabControl {
     fn get_handle(&self) -> HWND {
         self.handle
+    }
+
+    fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.handle);
     }
 
     fn set_focus(&self) {
