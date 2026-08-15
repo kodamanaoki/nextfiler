@@ -132,7 +132,14 @@ impl ControlBuilder {
     }
 
     /// クラス名が Tab 巡回の対象か。Win32 のクラス名は大文字小文字を区別しないので揃えて比べる。
+    ///
+    /// `PCWSTR` はクラス**アトム**（上位ワードが 0 の整数）も表せる。文字列として読むと
+    /// アドレス 0x0000xxxx を辿ってしまうので、その形は先に弾く。`.class()` へはクラス名しか
+    /// 渡さない決まりで（`tests/dialog_tabstop_test.rs` が縛る）、ここは最後の安全網。
     fn takes_tab_stop(class: PCWSTR) -> bool {
+        if (class.0 as usize) >> 16 == 0 {
+            return false;
+        }
         let Ok(name) = (unsafe { class.to_string() }) else {
             return false;
         };
@@ -284,6 +291,16 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(host);
         }
+    }
+
+    /// クラスアトムを渡されても、文字列として読みに行かない（読むと 0x0000xxxx を辿る）。
+    #[test]
+    fn a_class_atom_is_not_read_as_a_string() {
+        // 実在の窓は作らない。判定関数だけを直接叩く。
+        assert!(
+            !ControlBuilder::takes_tab_stop(PCWSTR(0xC017 as *const u16)),
+            "アトム値を文字列として読もうとしている"
+        );
     }
 
     /// `.class()` を書かない既定は STATIC（ラベル）。既定で巡回に入られては困る。

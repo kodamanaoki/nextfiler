@@ -92,7 +92,7 @@ fn production_part(text: &str) -> Vec<&str> {
     }
 }
 
-/// 行の `WS_TABSTOP` がコメントの中か。文書としての言及は禁じない。
+/// 行のその位置がコメントの中か。文書としての言及は禁じない。
 fn only_in_comment(line: &str, needle_at: usize) -> bool {
     line.find("//").is_some_and(|c| c < needle_at)
 }
@@ -137,6 +137,9 @@ fn every_class_is_one_the_builder_can_judge() {
             let Some(at) = line.find(".class(") else {
                 continue;
             };
+            if only_in_comment(line, at) {
+                continue;
+            }
             let rest = &line[at + ".class(".len()..];
             let Some(end) = matching_paren(rest) else {
                 unknown.push(format!("{name}:{}: 括弧の対応を取れない", i + 1));
