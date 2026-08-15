@@ -921,6 +921,10 @@ pub struct MockAddressBar {
     /// 編集フィールドの選択範囲（UTF-16 単位の `[start, end)`）。本物の `EM_GETSEL` が返す値に
     /// 相当する。`start == end` は選択なし＝その位置のキャレットを表す（#1547）。
     selection: Arc<Mutex<(usize, usize)>>,
+    /// `apply_accessible_name` が呼ばれた回数（#1667）。本物は動的アノテーション
+    /// （`IAccPropServices`）で名前を持ち、クロスプロセスでは読めないため、配線の有無は
+    /// ここで固定する。
+    pub accessible_name_calls: Arc<Mutex<usize>>,
 }
 
 impl MockAddressBar {
@@ -945,6 +949,9 @@ impl MockAddressBar {
 }
 
 impl AddressBarOperation for MockAddressBar {
+    fn apply_accessible_name(&self) {
+        *self.accessible_name_calls.lock().unwrap() += 1;
+    }
     fn get_handle(&self) -> HWND {
         self.handle
     }

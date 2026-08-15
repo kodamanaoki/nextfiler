@@ -607,6 +607,13 @@ pub trait AddressBarOperation {
     /// システム COMBOBOX をダークモードへ追随させる（#833）。テーマ適用時に呼ばれる。
     /// デフォルトは何もしない（テストモック等の後方互換）。
     fn apply_dark_mode(&self, _is_dark: bool, _text: COLORREF, _bg: COLORREF) {}
+    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    ///
+    /// **ここだけは `SetWindowTextW` ではなく動的アノテーション**（`IAccPropServices`）で
+    /// 名前を持つ。ウィンドウテキストが「表示中のパス」そのものだからで、載せ方が違っても
+    /// **1 度きり書き込む点は同じ**＝ローダーを差し替えても書き戻らない。
+    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    fn apply_accessible_name(&self) {}
 }
 
 /// 日時入力欄（`DateTimeField`）操作の抽象インターフェース

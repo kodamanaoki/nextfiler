@@ -112,6 +112,12 @@ impl LocaleController {
                 db.apply_accessible_name();
             }
         }
+        // アドレスバーだけは載せ方が違う（`SetWindowTextW` ではなく `IAccPropServices` の
+        // 動的アノテーション。ウィンドウテキストが表示中のパスそのものなので名前に使えない）。
+        // **1 度きり書き込む点は同じ**なので、ここで一緒に載せ直す（PR#1676 レビュー 2 巡目）。
+        if let Some(ab) = &state.ui.ui_components.address_bar {
+            ab.apply_accessible_name();
+        }
         if let Some(bc) = &state.ui.ui_components.breadcrumb_bar {
             bc.apply_accessible_name();
         }
@@ -210,6 +216,10 @@ mod tests {
         let drive_bar_calls = toolbar.drive_bar.accessible_name_calls.clone();
         state.ui.ui_components.toolbar = Some(Box::new(toolbar));
 
+        let address_bar = crate::tests::mocks::MockAddressBar::new();
+        let address_calls = address_bar.accessible_name_calls.clone();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar));
+
         let tree = MockTreeView::new(Vec::new());
         let tree_calls = tree.accessible_name_calls.clone();
         state.ui.tree_view_state.view = Some(Box::new(tree));
@@ -229,6 +239,11 @@ mod tests {
             *drive_bar_calls.lock().unwrap(),
             1,
             "ドライブバーの名前が旧言語のまま残る（コマンドバーの内側なので委譲が要る）"
+        );
+        assert_eq!(
+            *address_calls.lock().unwrap(),
+            1,
+            "アドレスバーの名前が旧言語のまま残る（載せ方が動的アノテーションでも 1 度きり）"
         );
         assert_eq!(
             *tree_calls.lock().unwrap(),

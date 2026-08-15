@@ -96,16 +96,23 @@ impl AddressBar {
                 theme as usize,
             );
 
-            // 支援技術向けの名前（#802）。この COMBOBOX はウィンドウテキストが「表示中のパス」
-            // そのものなので `SetWindowTextW` では名前を載せられない。動的アノテーションで
-            // 名前プロパティだけを差し替える（ラベル用の STATIC を増やさずに済む）。
-            crate::presentation::accessibility::annotate_accessible_name(
-                handle,
-                &crate::fl!("acc-name-address-bar"),
-            );
+            Self::apply_accessible_name_to(handle);
 
             Ok(Self { handle, theme })
         }
+    }
+
+    /// 支援技術向けの名前（#802）を載せる。この COMBOBOX はウィンドウテキストが「表示中の
+    /// パス」そのものなので `SetWindowTextW` では名前を載せられない。動的アノテーションで
+    /// 名前プロパティだけを差し替える（ラベル用の STATIC を増やさずに済む）。
+    ///
+    /// **生成時とロケール切替（#1667）の両方がここを通る。** 載せ方は他のコントロールと違うが、
+    /// 1 度きり書き込む点は同じで、ローダーの差し替えでは書き戻らない。
+    fn apply_accessible_name_to(handle: HWND) {
+        crate::presentation::accessibility::annotate_accessible_name(
+            handle,
+            &crate::fl!("acc-name-address-bar"),
+        );
     }
 
     /// COMBOBOX の EDIT 子（`COMBOBOXINFO::hwndItem`）。取得できなければ `None`。
@@ -130,6 +137,10 @@ impl AddressBar {
 }
 
 impl crate::presentation::components::specs::AddressBarOperation for AddressBar {
+    fn apply_accessible_name(&self) {
+        Self::apply_accessible_name_to(self.handle);
+    }
+
     /// システム COMBOBOX をダークモードへ追随させる（#833）。編集モードでヘッダー帯を不透明化
     /// （案A）しても、COMBOBOX 自体はダークテーマ未適用だと白背景黒文字のままになる。
     /// `DarkMode_CFD` テーマと `AllowDarkModeForWindow` を COMBOBOX 本体・EDIT 子・ドロップダウン
