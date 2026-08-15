@@ -32,7 +32,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, GetDlgItem, MoveWindow, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -242,7 +242,6 @@ impl DialogState {
                 WS_CHILD.0
                     | WS_VISIBLE.0
                     | WS_BORDER.0
-                    | WS_TABSTOP.0
                     | WS_GROUP.0
                     | LVS_REPORT
                     | LVS_SHOWSELALWAYS,
@@ -312,7 +311,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP)
+                .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
                 .rect(
                     MARGIN_H + index as i32 * (WIDE_BUTTON_W + BUTTON_GAP),
                     BUTTON_Y,
@@ -333,7 +332,7 @@ impl DialogState {
         {
             // 既定ボタンは「閉じる」。一覧で Enter を押したときに削除が走るのは、
             // 取り消しの利く操作であっても意図から遠い。
-            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP;
+            let style = WS_CHILD | WS_VISIBLE | WS_GROUP;
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)

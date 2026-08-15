@@ -8,7 +8,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, GetWindowTextLengthW, GetWindowTextW, SetWindowTextW, WINDOW_STYLE, WS_BORDER,
-    WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -72,7 +72,7 @@ pub fn create(
         .class(w!("EDIT"))
         .text(&command_init)
         // ES_AUTOHSCROLL: 長いパス + 引数を横スクロールで入力・表示できるようにする。
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(EDIT.0, EDIT.1, EDIT.2, EDIT.3)
         .id(ID_VIEWER_COMMAND_EDIT)
         .build()?;

@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetPropW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW,
     SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -496,13 +496,9 @@ impl DialogState {
                 } else {
                     CBS_DROPDOWNLIST
                 };
-                builder.class(windows::core::w!("COMBOBOX")).style(
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WS_TABSTOP
-                        | WS_VSCROLL
-                        | WINDOW_STYLE(combo_kind as u32),
-                )
+                builder
+                    .class(windows::core::w!("COMBOBOX"))
+                    .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(combo_kind as u32))
             }
             // `ES_AUTOHSCROLL` が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
             // パスワードは表示幅より長くなりうるため必須。
@@ -512,7 +508,6 @@ impl DialogState {
                 .style(
                     WS_CHILD
                         | WS_VISIBLE
-                        | WS_TABSTOP
                         | WINDOW_STYLE(ES_PASSWORD as u32)
                         | WINDOW_STYLE(
                             windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
@@ -621,16 +616,15 @@ impl DialogState {
 
         // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
         let edit_w = s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2;
-        // `WS_TABSTOP` が無いと `IsDialogMessageW` の Tab 巡回から外れ、いったん他の
-        // コントロールへ移ったあとキーボードでここへ戻れない（形式コンボ #866 を足して
-        // 初めて「戻る」操作が要るようになった）。
+        // Tab 巡回から外れると、いったん他のコントロールへ移ったあとキーボードでここへ
+        // 戻れない（形式コンボ #866 を足して初めて「戻る」操作が要るようになった）。
+        // `WS_TABSTOP` は `ControlBuilder` がクラスから付ける（#1682）。
         let edit_h = ControlBuilder::new(window, dpi)
             .class(windows::core::w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
             .style(
                 WS_CHILD
                     | WS_VISIBLE
-                    | WS_TABSTOP
                     | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32),
             )
             .rect_raw(s(DIALOG_MARGIN_X), s(EDIT_Y), edit_w, s(EDIT_H))

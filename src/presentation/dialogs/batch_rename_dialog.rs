@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, EN_CHANGE, ES_AUTOHSCROLL,
     ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SW_HIDE, SW_SHOW, SendMessageW,
     SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_CAPTION, WS_CHILD, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -53,7 +53,7 @@ use crate::application::batch_rename::{
 use crate::domain::FileSystem;
 use crate::domain::file_system::NameEquivalence;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -803,12 +803,7 @@ impl DialogState {
             Ok(())
         };
         let edit_style = WINDOW_STYLE(
-            WS_CHILD.0
-                | WS_VISIBLE.0
-                | WS_BORDER.0
-                | WS_TABSTOP.0
-                | WS_GROUP.0
-                | ES_AUTOHSCROLL as u32,
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_GROUP.0 | ES_AUTOHSCROLL as u32,
         );
         let number_style = WINDOW_STYLE(edit_style.0 | ES_NUMBER as u32);
         let edit = |text: &str,
@@ -826,7 +821,7 @@ impl DialogState {
                 .build()?;
             Ok(())
         };
-        // ラジオ群の先頭だけ `WS_GROUP | WS_TABSTOP`、2 つ目以降は素の自動ラジオにする
+        // ラジオ群の先頭だけ `WS_GROUP`、2 つ目以降は素の自動ラジオにする
         // （矢印キーで群内を移動でき、Tab は群をまたがない Win32 の作法）。
         //
         // スロットとラジオは `zip` で組む。添字引きだと、スロット表を伸ばさずにラジオを足した
@@ -842,15 +837,20 @@ impl DialogState {
                 for (i, ((ctrl_id, text), (dx, width))) in entries.iter().zip(slots).enumerate() {
                     let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
                     if i == 0 {
-                        style |= WS_GROUP | WS_TABSTOP;
+                        style |= WS_GROUP;
                     }
-                    ControlBuilder::new(window, dpi)
+                    let builder = ControlBuilder::new(window, dpi)
                         .class(w!("BUTTON"))
                         .text(text)
                         .style(style)
                         .rect(FIELD_X + dx, y + 2, *width, 20)
-                        .id(*ctrl_id)
-                        .build()?;
+                        .id(*ctrl_id);
+                    let builder = if i == 0 {
+                        builder
+                    } else {
+                        builder.no_tab_stop(NoTabStop::RadioGroupMember)
+                    };
+                    builder.build()?;
                 }
                 Ok(())
             };
@@ -859,7 +859,7 @@ impl DialogState {
                 .class(w!("BUTTON"))
                 .text(text)
                 .style(WINDOW_STYLE(
-                    WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_GROUP.0 | BS_AUTOCHECKBOX as u32,
+                    WS_CHILD.0 | WS_VISIBLE.0 | WS_GROUP.0 | BS_AUTOCHECKBOX as u32,
                 ))
                 .rect(FIELD_X + slot.0, y + 2, slot.1, 20)
                 .id(ctrl_id)
@@ -1090,9 +1090,8 @@ impl DialogState {
             ID_CASE_CHECK,
         )?;
 
-        let lv_style = WINDOW_STYLE(
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | WS_GROUP.0 | LVS_REPORT,
-        );
+        let lv_style =
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_GROUP.0 | LVS_REPORT);
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(lv_style.0 | LVS_SHOWSELALWAYS))
@@ -1146,7 +1145,7 @@ impl DialogState {
             .class(w!("BUTTON"))
             .text(&crate::fl!("batch-rename-execute"))
             .style(WINDOW_STYLE(
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_GROUP.0 | BS_DEFPUSHBUTTON as u32,
             ))
             .rect_raw(btn_xs[0], btn_y, s(96, dpi), s(BUTTON_H, dpi))
             .id(id::ID_OK)
@@ -1154,7 +1153,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("batch-rename-cancel"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP)
+            .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
             .rect_raw(btn_xs[1], btn_y, s(96, dpi), s(BUTTON_H, dpi))
             .id(id::ID_CANCEL)
             .build()?;

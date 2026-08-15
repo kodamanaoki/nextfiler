@@ -1,12 +1,12 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
+    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -95,7 +95,7 @@ pub fn create(
     let system = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-system"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(MODE_SYSTEM.0, MODE_SYSTEM.1, MODE_SYSTEM.2, MODE_SYSTEM.3)
         .id(ID_RADIO_THEME_SYSTEM)
         .build()?;
@@ -103,6 +103,7 @@ pub fn create(
     let light = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-light"))
+        .no_tab_stop(NoTabStop::RadioGroupMember)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(MODE_LIGHT.0, MODE_LIGHT.1, MODE_LIGHT.2, MODE_LIGHT.3)
         .id(ID_RADIO_THEME_LIGHT)
@@ -111,6 +112,7 @@ pub fn create(
     let dark = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-dark"))
+        .no_tab_stop(NoTabStop::RadioGroupMember)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(MODE_DARK.0, MODE_DARK.1, MODE_DARK.2, MODE_DARK.3)
         .id(ID_RADIO_THEME_DARK)
@@ -133,7 +135,7 @@ pub fn create(
     let backdrop = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-effects-backdrop"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTOCHECKBOX))
         .rect(
             EFFECTS_BACKDROP.0,
             EFFECTS_BACKDROP.1,
@@ -146,7 +148,7 @@ pub fn create(
     let animations = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-theme-effects-animations"))
-        .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
         .rect(
             EFFECTS_ANIMATIONS.0,
             EFFECTS_ANIMATIONS.1,

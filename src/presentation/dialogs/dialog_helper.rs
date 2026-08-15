@@ -5,7 +5,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     IsDialogMessageW, IsWindow, MSG, STM_SETICON, SendMessageW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -239,9 +239,10 @@ impl DialogHelper {
     ///
     /// ボタン幅・高さは `dpi` でスケーリングされる（96 を渡すとスケーリングなし）。
     ///
-    /// 両ボタンには `WS_TABSTOP` を必ず付ける。`IsDialogMessageW`（`run_modal_loop`）の巡回は
+    /// 両ボタンは Tab 巡回に入る。`IsDialogMessageW`（`run_modal_loop`）の巡回は
     /// `GetNextDlgTabItem` が拾うコントロール＝ `WS_TABSTOP` を持つものだけを対象にするため、
-    /// 落とすとキーボードだけで確定／取り消しを選べなくなる（#1665）。
+    /// 落ちるとキーボードだけで確定／取り消しを選べなくなる（#1665）。ビットは
+    /// [`ControlBuilder`](super::control_builder::ControlBuilder) がクラスから付ける（#1682）。
     pub fn create_ok_cancel_buttons(
         window: HWND,
         ok_x: i32,
@@ -262,7 +263,7 @@ impl DialogHelper {
         ControlBuilder::new(window, dpi)
             .class(windows::core::w!("BUTTON"))
             .text(&crate::fl!("common-ok"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
             .rect_raw(ok_x, ok_y, btn_w, btn_h)
             .id(id::ID_OK)
             .build()?;
@@ -270,7 +271,7 @@ impl DialogHelper {
         ControlBuilder::new(window, dpi)
             .class(windows::core::w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(cancel_x, cancel_y, btn_w, btn_h)
             .id(id::ID_CANCEL)
             .build()?;
@@ -461,7 +462,7 @@ mod tests {
     use crate::presentation::constants::id;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GWL_STYLE, GetDlgItem, GetNextDlgTabItem,
-        GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP,
+        GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP, WS_TABSTOP,
     };
     use windows::core::w;
 

@@ -289,3 +289,64 @@ impl AuthWaitDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::PCWSTR;
+
+    /// 検証用のダイアログ相当。`IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、
+    /// 登録クラスでないただの窓で足りる。
+    fn host() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                400,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    /// このダイアログは操作要素がキャンセル 1 個しかない。`WS_TABSTOP` を落とすと巡回先が
+    /// 1 つも無くなり、**Tab が完全に死ぬ**——ブラウザー認証の待ち受け中に出る窓なので、
+    /// キーボードだけでは取り消せなくなる（#1682）。
+    ///
+    /// 測るのは `GetNextDlgTabItem`（`IsDialogMessageW` が Tab の行き先を決めるのに使う関数）。
+    /// `None` を渡すと巡回の先頭が返る。
+    #[test]
+    fn the_only_control_is_reachable_by_tab() {
+        let host = host();
+        let mut state = AuthDialogState {
+            window: HWND::default(),
+            _parent: HWND::default(),
+            h_font: HFONT::default(),
+            owned_font: None,
+            cancelled: false,
+            dpi: BASE_DPI,
+            service_label: "Google Drive".to_string(),
+        };
+        state.on_create(host);
+
+        let cancel =
+            unsafe { GetDlgItem(Some(host), ID_CANCEL) }.expect("キャンセルが見つからない");
+        let first = unsafe { GetNextDlgTabItem(host, None, false) }
+            .expect("巡回先が 1 つも無い（Tab が死んでいる）");
+
+        assert_eq!(first, cancel, "Tab の行き先がキャンセルでない");
+
+        unsafe {
+            let _ = KillTimer(Some(host), AUTH_TIMEOUT_TIMER);
+            let _ = DestroyWindow(host);
+        }
+    }
+}

@@ -2,7 +2,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_PASSWORD, GetWindowTextLengthW, GetWindowTextW, WINDOW_STYLE, WS_BORDER,
-    WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -77,7 +77,7 @@ pub fn create(
         .class(w!("EDIT"))
         .text(&client_id_init)
         // ES_AUTOHSCROLL: 長い client_id を横スクロールで入力・表示できるようにする
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(16, 104, 460, 24)
         .id(ID_GD_CLIENT_ID_EDIT)
         .build()?;
@@ -92,11 +92,7 @@ pub fn create(
         .class(w!("EDIT"))
         .text(&secret_init)
         .style(
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_BORDER
-                | WS_TABSTOP
-                | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
         )
         .rect(16, 164, 460, 24)
         .id(ID_GD_CLIENT_SECRET_EDIT)

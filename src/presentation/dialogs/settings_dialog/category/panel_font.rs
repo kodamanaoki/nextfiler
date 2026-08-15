@@ -3,12 +3,12 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::UPDOWN_CLASS;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD,
-    WS_TABSTOP, WS_VISIBLE,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -63,7 +63,7 @@ pub fn create(
     let family_edit = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&theme_config.font_family.clone().unwrap_or_default())
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER)
         .rect(16, 40, 240, 24)
         .id(ID_FONT_FAMILY_EDIT)
         .build()?;
@@ -76,13 +76,14 @@ pub fn create(
 
     let size_edit = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER)
         .rect(16, 100, 60, 24)
         .id(ID_FONT_SIZE_EDIT)
         .build()?;
 
     let size_spin = ControlBuilder::new(parent, dpi)
         .class(UPDOWN_CLASS)
+        .no_tab_stop(NoTabStop::BuddySpinner)
         .style(
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS),
         )

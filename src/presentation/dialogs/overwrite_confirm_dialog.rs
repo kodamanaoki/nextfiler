@@ -22,7 +22,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetDlgCtrlID, GetDlgItem, HICON, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
     SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -508,7 +508,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&crate::fl!("confirmation-overwrite-apply-to-all"))
-                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX)
+                .style(WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX)
                 .rect_raw(
                     scale(MARGIN),
                     calc_checkbox_y(icon_size, &scale),
@@ -529,13 +529,14 @@ impl DialogState {
 
         // ボタンは全部ここで作る。共通の `create_ok_cancel_buttons` は使わない——選択肢が
         // 3〜4 つあるダイアログで既定ラベルの「OK」は何が起きるか伝えない（実機で確認）。
-        // ヘルパーを使わないぶん `WS_TABSTOP` も自分で付ける責任がある（#1665）。
+        // ヘルパーを使わなくても Tab 巡回からは外れない——`WS_TABSTOP` は
+        // `ControlBuilder` がクラスから付ける（#1665 / #1682）。
         for (i, id) in ids.iter().enumerate() {
             // 既定ボタン（Enter で発火）は上書き。
             let style = if *id == const_id::ID_OK {
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON
             } else {
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                WS_CHILD | WS_VISIBLE
             };
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))

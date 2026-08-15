@@ -1,15 +1,49 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
 use super::dialog_helper::scale_to_dpi;
 
+/// Tab 巡回に入るべきコントロールのクラス名（小文字）。
+///
+/// `IsDialogMessageW`（`DialogHelper::run_modal_loop`）の巡回は `GetNextDlgTabItem` が拾う
+/// もの＝ `WS_TABSTOP` を持つコントロールだけを対象にする。ここに載るクラスは
+/// [`ControlBuilder::build`] が `WS_TABSTOP` を自動で付けるので、**付け忘れが起こらない**。
+/// 巡回へ入れたくないものは [`ControlBuilder::no_tab_stop`] で理由つきに外す（#1682）。
+const TAB_STOP_CLASSES: [&str; 7] = [
+    "button",
+    "edit",
+    "combobox",
+    "listbox",
+    "syslistview32",   // WC_LISTVIEWW
+    "systreeview32",   // WC_TREEVIEWW
+    "msctls_updown32", // UPDOWN_CLASS
+];
+
+/// 対話コントロールを Tab 巡回から外す理由。
+///
+/// 外すこと自体は正しい場合があるが、**黙って外れる**のが #1665 / #1682 の事故だった。
+/// 理由を型で選ばせて、意図と付け忘れを読み分けられるようにする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoTabStop {
+    /// 選択できないリスト（`LBS_NOSEL` 等）。読ませるだけで操作対象ではない。
+    ReadOnlyList,
+    /// ラジオ群の 2 番目以降。Win32 の作法では群の先頭だけが `WS_GROUP | WS_TABSTOP` を持ち、
+    /// 群の中は矢印キーで移る。全員に付けると Tab がラジオの数だけ止まる。
+    RadioGroupMember,
+    /// バディ（`UDS_AUTOBUDDY`）に従うスピナー。入力欄側が巡回に入っていれば足りる。
+    BuddySpinner,
+}
+
 /// DPI スケーリングを自動適用する Win32 コントロール生成ビルダー。
 ///
 /// 座標・サイズは 96 DPI 基準の値を `rect()` で渡す（`build()` 内で自動スケール）。
 /// すでにスケール済みの値は `rect_raw()` で渡す。
+///
+/// `WS_TABSTOP` は [`style`](Self::style) では渡さない。クラスから自動で決まり
+/// （[`TAB_STOP_CLASSES`]）、外すときだけ [`no_tab_stop`](Self::no_tab_stop) を書く。
 pub struct ControlBuilder {
     parent: HWND,
     dpi: u32,
@@ -23,6 +57,7 @@ pub struct ControlBuilder {
     h: i32,
     scale: bool,
     id: Option<i32>,
+    no_tab_stop: Option<NoTabStop>,
 }
 
 impl ControlBuilder {
@@ -40,6 +75,7 @@ impl ControlBuilder {
             h: 0,
             scale: true,
             id: None,
+            no_tab_stop: None,
         }
     }
 
@@ -88,8 +124,29 @@ impl ControlBuilder {
         self
     }
 
+    /// このコントロールを Tab 巡回から外す（既定では [`TAB_STOP_CLASSES`] に載るクラスへ
+    /// `WS_TABSTOP` が付く）。理由を選ぶことで、意図的な離脱と付け忘れを読み分けられる。
+    pub fn no_tab_stop(mut self, reason: NoTabStop) -> Self {
+        self.no_tab_stop = Some(reason);
+        self
+    }
+
+    /// クラス名が Tab 巡回の対象か。Win32 のクラス名は大文字小文字を区別しないので揃えて比べる。
+    fn takes_tab_stop(class: PCWSTR) -> bool {
+        let Ok(name) = (unsafe { class.to_string() }) else {
+            return false;
+        };
+        TAB_STOP_CLASSES.contains(&name.to_ascii_lowercase().as_str())
+    }
+
     pub fn build(self) -> anyhow::Result<HWND> {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        let style = if self.no_tab_stop.is_none() && Self::takes_tab_stop(self.class_name) {
+            self.style | WS_TABSTOP
+        } else {
+            self.style
+        };
 
         let (x, y, w, h) = if self.scale {
             let s = |v| scale_to_dpi(v, self.dpi);
@@ -112,7 +169,7 @@ impl ControlBuilder {
                 self.ex_style,
                 self.class_name,
                 PCWSTR(self.text_wide.as_ptr()),
-                self.style,
+                style,
                 x,
                 y,
                 w,
@@ -128,6 +185,174 @@ impl ControlBuilder {
                     message = e.to_string()
                 ))
             })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Controls::{UPDOWN_CLASS, WC_LISTVIEWW, WC_TREEVIEWW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GWL_STYLE, GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP,
+    };
+    use windows::core::w;
+
+    /// 検証用の親窓。`dialog_helper` のテストと同じく、登録クラスではないただの窓で足りる。
+    fn host() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    fn style_of(hwnd: HWND) -> u32 {
+        unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+    }
+
+    fn has_tab_stop(hwnd: HWND) -> bool {
+        style_of(hwnd) & WS_TABSTOP.0 != 0
+    }
+
+    fn build_on(host: HWND, class: PCWSTR) -> HWND {
+        ControlBuilder::new(host, 96)
+            .class(class)
+            .rect(0, 0, 80, 24)
+            .build()
+            .expect("コントロールを作れない")
+    }
+
+    fn class_name(class: PCWSTR) -> String {
+        unsafe { class.to_string() }.unwrap_or_default()
+    }
+
+    /// 呼び出し側が `WS_TABSTOP` を書かなくても、対話コントロールなら巡回に入る。
+    /// #1665 / #1682 の欠落はどれも「書き忘れ」だったので、既定側を正解にして起こらなくする。
+    #[test]
+    fn interactive_classes_get_a_tab_stop_without_being_asked() {
+        let host = host();
+
+        for class in [
+            w!("BUTTON"),
+            w!("EDIT"),
+            w!("COMBOBOX"),
+            w!("LISTBOX"),
+            WC_LISTVIEWW,
+            WC_TREEVIEWW,
+            UPDOWN_CLASS,
+        ] {
+            let hwnd = build_on(host, class);
+            assert!(
+                has_tab_stop(hwnd),
+                "{} に WS_TABSTOP が付かない（Tab 巡回から外れる）",
+                class_name(class)
+            );
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 表示専用のクラスには付けない。付けると Tab がラベルやプログレスバーで止まる。
+    #[test]
+    fn display_only_classes_stay_out_of_the_cycle() {
+        let host = host();
+
+        for class in [w!("STATIC"), w!("msctls_progress32")] {
+            let hwnd = build_on(host, class);
+            assert!(
+                !has_tab_stop(hwnd),
+                "{} に WS_TABSTOP が付いてしまう",
+                class_name(class)
+            );
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// `.class()` を書かない既定は STATIC（ラベル）。既定で巡回に入られては困る。
+    #[test]
+    fn the_default_class_is_a_label_and_stays_out_of_the_cycle() {
+        let host = host();
+        let hwnd = ControlBuilder::new(host, 96)
+            .text("ラベル")
+            .rect(0, 0, 80, 24)
+            .build()
+            .expect("ラベルを作れない");
+
+        assert!(!has_tab_stop(hwnd), "既定クラスに WS_TABSTOP が付いている");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 意図的な離脱。理由の値そのものは挙動を変えない（読み手のための区別）ので、
+    /// どれを選んでも巡回から外れることを確かめる。
+    #[test]
+    fn no_tab_stop_removes_an_interactive_control_from_the_cycle() {
+        let host = host();
+
+        for reason in [
+            NoTabStop::ReadOnlyList,
+            NoTabStop::RadioGroupMember,
+            NoTabStop::BuddySpinner,
+        ] {
+            let hwnd = ControlBuilder::new(host, 96)
+                .class(w!("BUTTON"))
+                .no_tab_stop(reason)
+                .rect(0, 0, 80, 24)
+                .build()
+                .expect("コントロールを作れない");
+            assert!(!has_tab_stop(hwnd), "{reason:?} で外れていない");
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// 自動付与は `.style()` で渡したビットを消さない。`WS_GROUP` が落ちるとラジオ群の
+    /// 区切りが壊れ、矢印キーでの巡回が隣のグループまで伸びる。
+    #[test]
+    fn the_style_passed_by_the_caller_survives() {
+        use windows::Win32::UI::WindowsAndMessaging::{BS_AUTORADIOBUTTON, WS_GROUP};
+
+        let host = host();
+        let hwnd = ControlBuilder::new(host, 96)
+            .class(w!("BUTTON"))
+            .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32))
+            .rect(0, 0, 80, 24)
+            .build()
+            .expect("ラジオを作れない");
+
+        let style = style_of(hwnd);
+        assert_ne!(style & WS_GROUP.0, 0, "WS_GROUP が落ちた");
+        assert_ne!(
+            style & BS_AUTORADIOBUTTON as u32,
+            0,
+            "BS_AUTORADIOBUTTON が落ちた"
+        );
+        assert_ne!(style & WS_TABSTOP.0, 0, "WS_TABSTOP が付かない");
+
+        unsafe {
+            let _ = DestroyWindow(host);
         }
     }
 }

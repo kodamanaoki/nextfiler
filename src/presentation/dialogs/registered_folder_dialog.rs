@@ -455,3 +455,69 @@ impl RegisteredFolderDialog {
         (state.result.clone(), state.changed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetNextDlgTabItem, WS_CLIPCHILDREN,
+    };
+    use windows::core::PCWSTR;
+
+    /// 検証用のダイアログ相当。`IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、
+    /// 登録クラスでないただの窓で足りる。
+    fn host() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                480,
+                320,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    /// リストボックスは `LBS_NOTIFY` で選んで使うもの（`delete_confirm_dialog` の `LBS_NOSEL` と
+    /// 違って読むだけではない）。実行・閉じるを含めた 3 つが巡回に載っていること（#1682）。
+    #[test]
+    fn the_list_and_both_buttons_are_reachable_by_tab() {
+        let host = host();
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\".to_string());
+        unsafe {
+            DialogState::create_controls(host, &manager, HFONT::default(), 96, "移動")
+                .expect("コントロールを作れない");
+        }
+
+        let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("コントロールが無い");
+        // 巡回は生成順（Z オーダー）に従う。
+        let ring = [
+            control(ID_LISTBOX),
+            control(ID_BTN_GO),
+            control(ID_BTN_CLOSE),
+        ];
+
+        for (i, from) in ring.iter().enumerate() {
+            let next =
+                unsafe { GetNextDlgTabItem(host, Some(*from), false) }.expect("巡回先を取れない");
+            assert_eq!(
+                next,
+                ring[(i + 1) % ring.len()],
+                "巡回の {i} 番目から次へ回れない（WS_TABSTOP の欠落）"
+            );
+        }
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+}

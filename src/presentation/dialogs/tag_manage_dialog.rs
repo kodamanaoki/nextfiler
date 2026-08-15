@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONWARNING, MB_YESNO,
     MESSAGEBOX_RESULT, MessageBoxW, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, w};
 
@@ -154,7 +154,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("LISTBOX"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
+            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
             .rect(LIST_X, LIST_Y, LIST_W, LIST_H)
             .id(ID_LISTBOX)
             .build()?;
@@ -169,7 +169,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect(FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H)
             .id(ID_EDIT_NAME)
             .build()?;
@@ -186,7 +186,6 @@ impl DialogState {
             .style(
                 WS_CHILD
                     | WS_VISIBLE
-                    | WS_TABSTOP
                     | WS_VSCROLL
                     | WINDOW_STYLE(
                         windows::Win32::UI::WindowsAndMessaging::CBS_DROPDOWNLIST as u32,
@@ -218,7 +217,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&crate::infrastructure::i18n::tr(label_key))
-                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+                .style(WS_CHILD | WS_VISIBLE)
                 .rect(x, SMALL_BTN_Y, SMALL_BTN_W, SMALL_BTN_H)
                 .id(id)
                 .build()?;
@@ -227,7 +226,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("dialog-tags-btn-close"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect(BTN_CLOSE_X, BUTTON_Y, BTN_W, BTN_H)
             .id(ID_BTN_CLOSE)
             .build()?;
