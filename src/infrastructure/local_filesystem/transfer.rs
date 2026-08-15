@@ -5,6 +5,7 @@ use crate::infrastructure::local_filesystem::total_bytes;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::win32_path;
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -34,8 +35,14 @@ use windows::core::PCWSTR;
 ///
 /// 小文字化は `CharLowerBuffW`（UTF-16 バッファをその場で写像）で行う。サロゲート域は
 /// 触られないので未対サロゲートはそのまま残る。
+///
+/// `GetLongPathNameW` へは `\\?\` 付きで渡す（`MAX_PATH` 超で失敗させないため。#1327）が、
+/// **キーからは必ず剥がす**。突き合わせる相手はシェルが `SIGDN_FILESYSPATH` で返す通常形式の
+/// パスで、片側だけ接頭辞が付くと 1 件も一致しなくなる——長パスの copy/move/delete で
+/// Undo の宛先とごみ箱内パスを丸ごと取りこぼす。フォールバック（変換失敗時の入力そのまま）も
+/// 同じ理由で剥がしてから使う。
 pub(crate) fn match_key(path: &Path) -> Vec<u16> {
-    let wide = to_wide(path.as_os_str());
+    let wide = win32_path::file_api_wide(path);
     // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む。
     let key = unsafe {
         let len = GetLongPathNameW(PCWSTR(wide.as_ptr()), None);
@@ -48,7 +55,7 @@ pub(crate) fn match_key(path: &Path) -> Vec<u16> {
                 None
             } else {
                 buf.truncate(written as usize);
-                Some(buf)
+                Some(win32_path::strip_verbatim_prefix(&buf))
             }
         }
     };
