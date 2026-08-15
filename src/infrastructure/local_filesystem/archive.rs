@@ -682,14 +682,8 @@ fn verify_7z_password(
             // **`take` しない。** 末尾まで読み切って初めて CRC が照合される。
             // キャンセルは `read` のたびに見る——エントリの開始時だけだと、巨大なエントリ
             // （ソリッドなら巨大なブロック）1 つを復号し終えるまでボタンが効かない。
-            match drain_for_verification(body, cancellation_token) {
-                // **読めた量をヘッダーの申告と突き合わせる**（#1691）。エラーが出なかったこと
-                // だけでは「末尾まで読めた」にならない（doc の「早く終わる EOF」を参照）。
-                Ok(drained) if drained == entry.size() => Ok(true),
-                Ok(_) => {
-                    stopped = Some(VerifyStop::Content);
-                    Ok(false)
-                }
+            match drain_for_verification(body, entry.size(), cancellation_token) {
+                Ok(()) => Ok(true),
                 Err(stop) => {
                     stopped = Some(stop);
                     Ok(false)
@@ -805,24 +799,32 @@ fn is_environmental_io_error(kind: std::io::ErrorKind) -> bool {
 ///
 /// # 「エラーが出なかった」は「末尾まで読めた」ではない（#1691）
 ///
-/// **戻り値を必ずヘッダーの申告サイズと突き合わせること。** 復号器は、誤った鍵で出てきた
-/// 乱数同然のバイト列を**正常な終端と読み違えて 0 バイトで正常終了する**ことがある。実測では
-/// ヘッダーが平文の 7z（AES + LZMA2）で、誤鍵の復号結果の**先頭 1 バイトが `0x00`** になると
-/// LZMA2 がそれをストリーム終端マーカーと解釈し、1 バイトも出さずに `Ok(0)` を返した。
-/// 確率は 1/256 で、20 スレッド × 100 回の実測では 2000 試行あたり 6〜14 件出た。
+/// 復号器は、誤った鍵で出てきた乱数同然のバイト列を**正常な終端と読み違えて 0 バイトで
+/// 正常終了する**ことがある。実測ではヘッダーが平文の 7z（AES + LZMA2）で、誤鍵の復号結果の
+/// **先頭 1 バイトが `0x00`** になると LZMA2 がそれをストリーム終端マーカーと解釈し、
+/// 1 バイトも出さずに `Ok(0)` を返した。確率は 1/256 で、20 スレッド × 100 回の実測では
+/// 2000 試行あたり 6〜14 件出た。
 ///
 /// このとき CRC は**照合されない**。`sevenz-rust2` の `Crc32VerifyingReader` は「予定の
 /// バイト数を読み切った」ときにしか照合しないので、早く終わる EOF は素通りする。つまり
 /// 内側の門番は当てにできず、**読めた量を数える以外に「本当に末尾まで読んだ」を言う方法が無い**。
-/// 数えずに素通しにすると、誤った鍵が 1/256 で「通った鍵」として記憶され、展開結果は
-/// 空ファイルになる（[`extract_entry`] 側の照合はその最後の砦）。
+/// 素通しにすると、誤った鍵が 1/256 で「通った鍵」として記憶され、展開結果は空ファイルになる
+/// （[`extract_entry`] 側の照合はその最後の砦）。
+///
+/// # 照合はここでやる（呼び出し側に配らない）
+///
+/// `expected`（ヘッダーが申告するエントリのサイズ）を**引数で受け取って中で突き合わせる**。
+/// 読めた量を返して呼び出し側に照合させる形にすると、形式ごとの呼び出し（ZIP / 7z）の
+/// どれか 1 つで忘れた瞬間にそこだけ穴が残る——しかも通常の書庫では発火しないので、
+/// テストでも気付けない。**忘れられる余地を引数の形で消す。**
 ///
 /// キャンセルは**読み取りのたび**に見る。エントリの開始時だけだと、巨大なエントリ 1 件を
 /// 復号し終えるまでキャンセルボタンが効かない（しかもその後、本展開でもう一度復号する）。
 fn drain_for_verification(
     reader: &mut dyn Read,
+    expected: u64,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<u64, VerifyStop> {
+) -> Result<(), VerifyStop> {
     let mut drained = 0u64;
     // 展開ループの `io::copy` と同じ粒度で回す。
     let mut buffer = [0u8; 8192];
@@ -831,7 +833,9 @@ fn drain_for_verification(
             return Err(VerifyStop::Cancelled);
         }
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(drained),
+            // 早く終わる EOF は**照合失敗**であって正常終了ではない（doc を参照）。
+            Ok(0) if drained == expected => return Ok(()),
+            Ok(0) => return Err(VerifyStop::Content),
             Ok(n) => drained += n as u64,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             // **中身の照合失敗と実 I/O 失敗を分ける。** 既定は「中身」で、環境側と分かる種別
@@ -906,7 +910,8 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
         let mut entry = archive
             .by_index_decrypt(i, password.as_bytes())
             .map_err(|e| zip_utils::password_error(e, req.src))?;
-        if let Err(stop) = drain_for_verification(&mut entry, req.cancellation_token) {
+        let expected = entry.size();
+        if let Err(stop) = drain_for_verification(&mut entry, expected, req.cancellation_token) {
             // **ここで鍵のせいにしない。** パスワード検証値を通った時点で鍵は認証済みなので、
             // その先の失敗は破損か実 I/O エラー（[`verification_failure`] の doc を参照）。
             return Err(verification_failure(req.src, stop, false));
@@ -2506,6 +2511,39 @@ mod tests {
                 .is_ok(),
             "ヘッダーが平文でない材料になっている（誤鍵は open で弾かれてしまう）"
         );
+
+        // **肝心の性質まで確認する。** 誤鍵 `wrong` で読むと「エラー無しで 0 バイト」に
+        // なることがこの材料の存在意義で、ここが崩れるとテストは緑のまま何も守らなくなる
+        // （復号器の更新でストリーム終端の解釈が変われば起こりうる）。
+        let mut reader =
+            sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::new("wrong"))
+                .expect("ヘッダーが平文なので誤鍵でも開けるはず");
+        let mut drained = 0u64;
+        let mut errored = false;
+        let walked = reader.for_each_entries(
+            &mut |_entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn std::io::Read| {
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match body.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => drained += n as u64,
+                        Err(_) => {
+                            errored = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(true)
+            },
+        );
+        assert!(
+            walked.is_ok() && !errored && drained == 0,
+            "誤鍵が「エラー無しで 0 バイト」に化ける材料でなくなっている \
+             (walked_ok={} errored={errored} drained={drained})。\
+             この性質は 1/256 でしか作れないので、バイト列を作り直して差し替えてはいけない",
+            walked.is_ok()
+        );
+
         (archive_path, dest)
     }
 
@@ -3232,7 +3270,7 @@ mod tests {
             let mut reader = FailingReader(kind);
             assert!(
                 matches!(
-                    drain_for_verification(&mut reader, None),
+                    drain_for_verification(&mut reader, 0, None),
                     Err(VerifyStop::Content)
                 ),
                 "{kind:?} は中身の照合失敗として扱うべき"
@@ -3247,7 +3285,7 @@ mod tests {
             let mut reader = FailingReader(kind);
             assert!(
                 matches!(
-                    drain_for_verification(&mut reader, None),
+                    drain_for_verification(&mut reader, 0, None),
                     Err(VerifyStop::Io(_))
                 ),
                 "{kind:?} を中身の照合失敗に混ぜている（鍵を尋ね直すことになる）"
@@ -3302,7 +3340,10 @@ mod tests {
             reads: 0,
         };
 
-        let stopped = drain_for_verification(&mut reader, Some(&token));
+        // 申告サイズは「読み切れば足りる」値にしておく。ここで見たいのは**打ち切り**であって
+        // サイズの食い違いではないので、止まらなかった側が `Content` に化けないようにする。
+        let expected = (CancelAfterFirstRead::MAX_READS * 8192) as u64;
+        let stopped = drain_for_verification(&mut reader, expected, Some(&token));
 
         assert!(
             matches!(stopped, Err(VerifyStop::Cancelled)),
@@ -3320,8 +3361,40 @@ mod tests {
     fn verification_reads_to_the_end_when_nothing_cancels() {
         let data = vec![0u8; 40 * 1024];
         let mut reader = data.as_slice();
-        assert!(drain_for_verification(&mut reader, None).is_ok());
+        assert!(drain_for_verification(&mut reader, data.len() as u64, None).is_ok());
         assert!(reader.is_empty(), "末尾まで読み切っていない");
+    }
+
+    /// **申告より早く終わる `Ok(0)` は照合失敗**（#1691）。
+    ///
+    /// エラーを出さずに 0 バイトで終わる復号器がある（誤鍵の LZMA2）。「エラーが出なかった」を
+    /// 通過の条件にしていると、そこが**誤鍵の通り道**になる。読めた量で判定していることを、
+    /// 書庫を介さずここで直接押さえる。
+    #[test]
+    fn a_stream_that_ends_before_its_declared_size_is_a_content_failure() {
+        // 1 バイトも出さずに終わる（誤鍵の LZMA2 がこの形になる）。
+        let mut empty = &b""[..];
+        assert!(
+            matches!(
+                drain_for_verification(&mut empty, 10, None),
+                Err(VerifyStop::Content)
+            ),
+            "0 バイトで終わったのに通っている"
+        );
+
+        // 途中まで出して終わる（切り詰められたストリーム）。
+        let mut short = &b"0123"[..];
+        assert!(
+            matches!(
+                drain_for_verification(&mut short, 10, None),
+                Err(VerifyStop::Content)
+            ),
+            "申告より短いのに通っている"
+        );
+
+        // 申告どおりなら通る（「常に失敗」で緑にならないための対照）。
+        let mut exact = &b"0123456789"[..];
+        assert!(drain_for_verification(&mut exact, 10, None).is_ok());
     }
 
     /// **暗号化されていない書庫では調達先に一切触れない。**
