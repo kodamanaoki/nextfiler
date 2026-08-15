@@ -7,10 +7,14 @@
 //! 拾えず、**変数側には付いている**ものを偽陽性として数えるからだった。
 //!
 //! そこで `ControlBuilder` は `WS_TABSTOP` を**クラスから自動で付ける**ようにし、外すときだけ
-//! `.no_tab_stop(理由)` を書く形にした。ここで縛るのはその前提——`.style()` へ `WS_TABSTOP` を
-//! 書き戻す裏口が開いていないこと（`the_style_bag_no_longer_carries_a_tab_stop`）と、クラスが
-//! ビルダーの判断できる形で渡されていること（`every_class_is_one_the_builder_can_judge`）の 2 つ。
+//! `.no_tab_stop(理由)` を書く形にした。ここで縛るのはその前提——ビルダーが持つビットを
+//! `.style()` / `.ex_style()` へ書き戻す裏口が開いていないこと
+//! （`the_style_bag_no_longer_carries_builder_owned_bits`）と、クラスがビルダーの判断できる形で
+//! 渡されていること（`every_class_is_one_the_builder_can_judge`）の 2 つ。
 //! 場所を名指ししないので、次に足されるダイアログにもそのまま効く。
+//!
+//! #1681 の `WS_EX_CONTROLPARENT`（子を載せる入れ物の宣言）も同じ表に載せてある——こちらは
+//! 「付け忘れ」ですらなく、**子は `WS_TABSTOP` を持っているのに親が到達経路を塞ぐ**形だった。
 //!
 //! 「付けたビットが実際にウィンドウへ乗るか」は
 //! `src/presentation/dialogs/control_builder.rs` の単体テストが実物の `HWND` で測っている。
@@ -21,8 +25,23 @@ use std::path::{Path, PathBuf};
 /// 検査対象。`ControlBuilder` の呼び出しはすべてこの下にある。
 const DIALOGS_DIR: &str = "src/presentation/dialogs";
 
-/// `WS_TABSTOP` を書いてよい唯一の場所（自動付与の実装そのもの）。
-const TAB_STOP_OWNER: &str = "control_builder.rs";
+/// ビルダーが持つビットを書いてよい唯一の場所（付与の実装そのもの）。
+const STYLE_BIT_OWNER: &str = "control_builder.rs";
+
+/// `ControlBuilder` の外で書いてはいけないスタイルビットと、代わりに使う書き方。
+///
+/// どれも**スタイルの袋に紛れると判別できなくなる**ものだけを載せる。ビルダーが宣言的な
+/// API で面倒を見るので、呼び出し側はビットを知らなくてよい。
+const BUILDER_OWNED_BITS: [(&str, &str); 2] = [
+    (
+        "WS_TABSTOP",
+        "クラスから自動で付く。巡回から外すときだけ `.no_tab_stop(理由)` を書く（#1682）",
+    ),
+    (
+        "WS_EX_CONTROLPARENT",
+        "子コントロールを載せる入れ物は `.hosts_controls()` で宣言する（#1681）",
+    ),
+];
 
 /// `.class()` へ渡してよい値。ビルダーは**クラス名**で巡回対象かを決めるので、
 /// ここに無い形（変数渡しなど）が現れたら判断が効かなくなる。増やすときは
@@ -81,11 +100,17 @@ fn dialog_sources() -> Vec<(String, String)> {
 /// テストは `WS_TABSTOP` を自分で書く必要があるので、対象から外す。
 ///
 /// 関数に付いた `#[cfg(test)]` で切ってしまわないよう、`mod` が続くものだけを境界にする。
+/// `pub mod` も同じ扱い——検証用の足場を他のテストへ配るときはこの形になる
+/// （`settings_dialog/panel.rs` の `test_support`）。
 fn production_part(text: &str) -> Vec<&str> {
     let all: Vec<&str> = text.lines().collect();
-    let cut = all.windows(2).position(|w| {
-        w[0].trim_start().starts_with("#[cfg(test)]") && w[1].trim_start().starts_with("mod ")
-    });
+    let is_test_mod = |line: &str| {
+        let t = line.trim_start();
+        t.starts_with("mod ") || t.starts_with("pub mod ")
+    };
+    let cut = all
+        .windows(2)
+        .position(|w| w[0].trim_start().starts_with("#[cfg(test)]") && is_test_mod(w[1]));
     match cut {
         Some(i) => all[..i].to_vec(),
         None => all,
@@ -97,31 +122,32 @@ fn only_in_comment(line: &str, needle_at: usize) -> bool {
     line.find("//").is_some_and(|c| c < needle_at)
 }
 
-/// `WS_TABSTOP` を `.style()` へ書き戻せてしまうと、変数に隠れて判別できない元の状態に戻る。
-/// 自動付与と二重になっても動いてしまうぶん、気付く機会が無い。
+/// ビルダーが持つビットをスタイルへ書き戻せてしまうと、変数に隠れて判別できない元の状態に
+/// 戻る。付与と二重になっても動いてしまうぶん、気付く機会が無い。
 #[test]
-fn the_style_bag_no_longer_carries_a_tab_stop() {
+fn the_style_bag_no_longer_carries_builder_owned_bits() {
     let mut offenders = Vec::new();
 
     for (name, text) in dialog_sources() {
-        if name == TAB_STOP_OWNER {
+        if name == STYLE_BIT_OWNER {
             continue;
         }
         for (i, line) in production_part(&text).into_iter().enumerate() {
-            let Some(at) = line.find("WS_TABSTOP") else {
-                continue;
-            };
-            if only_in_comment(line, at) {
-                continue;
+            for (bit, instead) in BUILDER_OWNED_BITS {
+                let Some(at) = line.find(bit) else {
+                    continue;
+                };
+                if only_in_comment(line, at) {
+                    continue;
+                }
+                offenders.push(format!("{name}:{}: {} — {instead}", i + 1, line.trim()));
             }
-            offenders.push(format!("{name}:{}: {}", i + 1, line.trim()));
         }
     }
 
     assert!(
         offenders.is_empty(),
-        "`WS_TABSTOP` は `ControlBuilder` がクラスから付ける。\
-         スタイルへ書かず、外したいときだけ `.no_tab_stop(理由)` を使うこと:\n{}",
+        "`ControlBuilder` が持つスタイルビットを呼び出し側で書いている:\n{}",
         offenders.join("\n")
     );
 }

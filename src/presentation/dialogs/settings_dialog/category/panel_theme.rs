@@ -87,8 +87,11 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let theme_config = config.theme.clone().unwrap_or_default();
 
+    // パネル先頭のコントロールにも `WS_GROUP` を付ける。付けないと群の先頭を探す走査が
+    // 子リストの端を回り込み、最後の群とつながる（#1681 の実測。`panel_display` と同型）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-label"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
         .rect(MODE_LABEL.0, MODE_LABEL.1, MODE_LABEL.2, MODE_LABEL.3)
         .build()?;
 
@@ -119,10 +122,13 @@ pub fn create(
         .build()?;
 
     // 描画効果の手動 OFF（#1421）。ラジオのグループは**次に `WS_GROUP` を持つコントロール**まで
-    // 続くので、下の `backdrop` チェックボックスに `WS_GROUP` を付けて切る。付け忘れると
-    // 矢印キーの巡回にチェックボックスまで巻き込まれる（STATIC のラベルは巡回の対象外）。
+    // 続くので、直後のこのラベルで切る。**STATIC も群の一員になる**（矢印キーが使う
+    // `GetNextDlgGroupItem` は Tab の `GetNextDlgTabItem` と違って `WS_TABSTOP` を見ない）ので、
+    // 切るのは下の `backdrop` ではなくここでなければならない——`backdrop` で切ると、ダークから
+    // 下矢印を押した先がこのラベルになる（#1681 の実測）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-effects-label"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
         .rect(
             EFFECTS_LABEL.0,
             EFFECTS_LABEL.1,
@@ -158,8 +164,11 @@ pub fn create(
         .id(ID_CHECK_THEME_ANIMATIONS)
         .build()?;
 
+    // 説明文もチェックボックスの群を切る（同上。切らないとアニメーションから下矢印で
+    // 説明文へ着地する）。
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-effects-description"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
         .rect(
             EFFECTS_DESC.0,
             EFFECTS_DESC.1,
@@ -274,6 +283,47 @@ impl SettingsPanel for ThemePanel {
 mod tests {
     use super::*;
     use crate::domain::config::ThemeConfig;
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    /// #1681: パネル内のコントロールが Tab 巡回に入り、テーマのラジオは矢印キーで群内に閉じる
+    /// （`panel_display` と同型。ラジオを持つ設定パネルはこの 2 つだけ）。
+    #[test]
+    fn the_theme_radios_form_a_group_reachable_by_tab() {
+        let host = PanelHost::new();
+        create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("テーマパネルを作れない");
+
+        let system = host.control(ID_RADIO_THEME_SYSTEM);
+        let light = host.control(ID_RADIO_THEME_LIGHT);
+        let dark = host.control(ID_RADIO_THEME_DARK);
+        let backdrop = host.control(ID_CHECK_THEME_BACKDROP);
+
+        assert_eq!(
+            host.next_tab_item(host.start()),
+            system,
+            "先頭のラジオへ Tab が届かない（手前の STATIC は巡回の対象外）"
+        );
+        assert_eq!(
+            host.next_tab_item(system),
+            backdrop,
+            "Tab はラジオ群をまたいで描画効果のチェックボックスへ進む"
+        );
+
+        assert_eq!(host.next_group_item(system), light, "矢印キーで次のラジオへ移らない");
+        assert_eq!(host.next_group_item(light), dark, "矢印キーで次のラジオへ移らない");
+        assert_eq!(
+            host.next_group_item(dark),
+            system,
+            "群の末尾から先頭へ折り返さない（描画効果のラベルまで伸びている）"
+        );
+
+        // STATIC も群の一員なので、説明文で切らないと矢印キーが説明文へ着地する。
+        assert_eq!(
+            host.next_group_item(host.control(ID_CHECK_THEME_ANIMATIONS)),
+            backdrop,
+            "描画効果のチェックボックス群が説明文まで伸びている"
+        );
+    }
 
     /// チェックの有無が保存値へ写り、**その保存値を解決側がそのまま読む**（#1420 / #1375 と同じ形）。
     ///

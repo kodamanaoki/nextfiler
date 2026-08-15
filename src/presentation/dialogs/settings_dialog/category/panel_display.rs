@@ -65,10 +65,13 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
 
+    // パネル先頭のコントロールにも `WS_GROUP` を付ける。付けないと群の先頭を探す走査が
+    // 子リストの端を回り込み、**最後の群とつながる**（下矢印での折り返し先が自然順ソートに
+    // なる。#1681 の実測）。
     let dual_pane = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-dual-pane"))
-        .style(check_style)
+        .style(check_style | WS_GROUP)
         .rect(16, 16, 220, 24)
         .id(ID_CHECK_DUAL_PANE)
         .build()?;
@@ -93,9 +96,12 @@ pub fn create(
         .build()?;
 
     // 新規タブの初期表示（#1261）。上のチェックボックスとは別グループにするため、
-    // 先頭のラジオへ `WS_GROUP` を付ける。
+    // 先頭のラジオへ `WS_GROUP` を付ける。**このラベルにも付ける**——矢印キーが使う
+    // `GetNextDlgGroupItem` は `WS_TABSTOP` を見ないので STATIC も群の一員で、付けないと
+    // 上のチェックボックス群から下矢印でここへ着地する（#1681 の実測）。
     let new_tab_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-display-new-tab-label"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
         .rect(16, 120, 300, 20)
         .id(ID_LABEL_NEW_TAB)
         .build()?;
@@ -332,6 +338,52 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
 mod tests {
     use super::*;
     use crate::domain::config::{FilterConfig, PaneConfig};
+    use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    /// #1681: パネル内のコントロールが Tab 巡回に入り、ラジオは矢印キーで群内に閉じる。
+    ///
+    /// 測るのは `IsDialogMessageW` が Tab / 矢印キーの行き先を決めるのに使うのと同じ 2 関数。
+    /// パネルは入れ物（`WS_EX_CONTROLPARENT`）の中にあるので、**群の判定が入れ物越しでも
+    /// 効くこと**まで一緒に確かめている。
+    #[test]
+    fn the_new_tab_radios_form_a_group_reachable_by_tab() {
+        let host = PanelHost::new();
+        create(host.container(), HFONT::default(), 96, &Config::default())
+            .expect("表示パネルを作れない");
+
+        let current = host.control(ID_RADIO_NEW_TAB_CURRENT);
+        let home = host.control(ID_RADIO_NEW_TAB_HOME);
+        let natural = host.control(ID_CHECK_NATURAL_SORT);
+
+        assert_eq!(
+            host.next_tab_item(host.start()),
+            host.control(ID_CHECK_DUAL_PANE),
+            "パネル先頭のチェックボックスへ Tab が届かない"
+        );
+        assert_eq!(
+            host.next_tab_item(current),
+            natural,
+            "Tab はラジオ群をまたいで次のコントロールへ進む（群の 2 番目は飛ばす）"
+        );
+
+        assert_eq!(
+            host.next_group_item(current),
+            home,
+            "矢印キーで群内の次のラジオへ移らない"
+        );
+        assert_eq!(
+            host.next_group_item(home),
+            current,
+            "群の末尾から先頭へ折り返さない（下のチェックボックスまで伸びている）"
+        );
+
+        // STATIC も群の一員なので、ラベルで切らないと矢印キーがラベルへ着地する。
+        assert_eq!(
+            host.next_group_item(host.control(ID_CHECK_DIM_INACTIVE_PANE)),
+            host.control(ID_CHECK_DUAL_PANE),
+            "上のチェックボックス群が新規タブのラベルまで伸びている"
+        );
+    }
 
     /// #1429: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
     /// 生き残り、設定で切ったのに減光が続く。
