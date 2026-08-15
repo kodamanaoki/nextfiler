@@ -565,9 +565,9 @@ impl RolesController {
                     lv.apply_resolved_icon(index, icon);
                     Vec::new()
                 }
-                // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画
-                // （グリッド/大アイコン）は #535。詳細表示にはサムネイルを出さないため格納のみで
-                // 再描画はしない。容量超過で退避されたキーを受け取る。
+                // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画は
+                // グリッド（#535）だけで、ビュー側が可視ならそのセルを部分再描画する（#1661）。
+                // 容量超過で退避されたキーを受け取る。
                 (
                     crate::application::roles_updater::RoleKind::Thumbnail,
                     crate::application::roles_updater::RoleValue::Thumbnail(thumb),

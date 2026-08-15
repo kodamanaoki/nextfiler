@@ -7,6 +7,26 @@
 
 use super::*;
 
+/// 安定 ID `source_id` の項目が可視なら、その 1 件だけ部分再描画する（O(viewport)）。
+///
+/// 非同期に解決した値（アイコン・サムネイル・セルテキスト）をビューへ入れた**直後**に呼ぶ。
+/// 不可視なら何もしない——値は側テーブルに残り、スクロールで可視化されたときに描かれる
+/// （露出した帯が `WM_PAINT` を呼ぶため, #1661）。
+///
+/// 同じ走査を書いていた 3 経路を 1 か所へ寄せてある。散らしておくと、値を入れる経路を足した
+/// ときに再描画だけ書き忘れ、**次に何かが全面を無効化するまで古い絵が残る**——実際
+/// `apply_resolved_thumbnail` がその状態で、毎ノッチの全面再描画に隠れていた（#1661）。
+fn invalidate_resolved(hwnd: HWND, state: &ViewState, source_id: usize) {
+    let (start, end) = state.layouter.visible_range();
+    let model = state.model.as_deref();
+    for i in start..end {
+        if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
+            invalidate_item(hwnd, state, i);
+            break;
+        }
+    }
+}
+
 impl ItemListView {
     /// ルートノードのハンドル列（表示順）。`set_model` 直後に呼び root→VirtualPath を登録する。
     pub fn root_nodes(&self) -> Vec<usize> {
@@ -367,16 +387,7 @@ impl ItemListView {
             return;
         };
         state.icon_overrides.insert(source_id, icon);
-        // 可視範囲だけ走査して source_id の現在行を invalidate（O(viewport)）。
-        // 不可視ならアイコンは override に保持され、スクロールで可視化時に描画される。
-        let (start, end) = state.layouter.visible_range();
-        let model = state.model.as_deref();
-        for i in start..end {
-            if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
-                invalidate_item(self.handle, state, i);
-                break;
-            }
-        }
+        invalidate_resolved(self.handle, state, source_id);
     }
 
     /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列, #1105）。
@@ -397,21 +408,17 @@ impl ItemListView {
         if !state.metrics.columns.iter().any(|c| c.column == column) {
             return;
         }
-        // 可視範囲だけ走査して source_id の現在行を invalidate（O(viewport)）。
-        let (start, end) = state.layouter.visible_range();
-        let model = state.model.as_deref();
-        for i in start..end {
-            if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
-                invalidate_item(self.handle, state, i);
-                break;
-            }
-        }
+        invalidate_resolved(self.handle, state, source_id);
     }
 
     /// 非同期に生成されたサムネイル（所有 `HBITMAP`）を安定 ID キーでビュー側 LRU キャッシュへ
-    /// 格納する（#534 Phase 3）。実描画（グリッド/大アイコン）は #535 のため、ここでは格納のみ
-    /// で invalidate はしない（詳細表示にサムネイルは出さない）。ビュー未初期化時は `_thumb` を
+    /// 格納し、**グリッド（#535）で可視ならそのセルだけ描き直す**。ビュー未初期化時は `thumb` を
     /// drop して `HBITMAP` を解放する。
+    ///
+    /// 描き直しは #534 Phase 3 の時点では無かった（実描画が #535 まで無く、詳細表示には出さない
+    /// ため「格納のみ」で足りていた）。#535 の後も気付かなかったのは、**スクロールが毎ノッチ
+    /// 全面を無効化していて、次のスクロールが必ず塗り直していた**ため。#1661 でそれを露出した帯
+    /// だけに絞ったところ、可視セルに低解像度のプレースホルダーが残る形で表に出た。
     ///
     /// 戻り値は容量超過で退避された安定 ID の一覧。呼び出し側はこれを解決層の `resolved` から外し、
     /// 再可視化時に再投入できるようにする（キャッシュ miss で二度と復元できない事態を防ぐ, #534）。
@@ -424,7 +431,12 @@ impl ItemListView {
             // ビュー破棄後など: thumb はここで drop され HBITMAP が解放される。
             return Vec::new();
         };
-        state.thumbnails.insert(source_id, thumb)
+        let evicted = state.thumbnails.insert(source_id, thumb);
+        // サムネイルを実際に描くのはグリッドだけ（詳細表示は出さない）。
+        if state.mode == ViewMode::Grid {
+            invalidate_resolved(self.handle, state, source_id);
+        }
+        evicted
     }
 
     /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決済みアイコンへ反映する (#548)。
