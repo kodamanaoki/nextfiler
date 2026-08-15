@@ -57,12 +57,27 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// 既に成立していれば待たずに返る（ポーリング間隔ぶんも待たない）。
+    /// 既に成立していれば、条件を **1 回引いただけで**抜ける（ポーリング間隔ぶんも待たない）。
+    ///
+    /// **経過時間では測らない。** 「50ms 以内に返ること」と書くと、この検査自身が
+    /// **負荷で落ちる遅延の assert** になる——`until` が初回で返す正しい実装のままでも、
+    /// テストスレッドが 50ms 追い出されれば赤くなる（PR #1693 のレビュー指摘）。
+    /// 引いた回数なら、スケジューラに何をされても答えは変わらない。
     #[test]
-    fn a_condition_that_already_holds_returns_immediately() {
-        let started = std::time::Instant::now();
-        until(|| true, "既に成立している条件");
-        assert!(started.elapsed() < Duration::from_millis(50));
+    fn a_condition_that_already_holds_is_checked_once() {
+        let calls = std::cell::Cell::new(0usize);
+        until(
+            || {
+                calls.set(calls.get() + 1);
+                true
+            },
+            "既に成立している条件",
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "成立していれば 1 回引いて抜けるべき（sleep を挟まない）"
+        );
     }
 
     /// 後から成立した条件を拾う（＝ポーリングが効いている）。
