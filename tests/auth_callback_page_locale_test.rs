@@ -1,4 +1,5 @@
-//! OAuth の完了ページが**その時点のロケール**で描かれることを固定する（#1658）。
+//! OAuth のコールバックのページが**その時点のロケール**で描かれることを固定する
+//! （#1658・#1659）。
 //!
 //! # 何を守るか
 //!
@@ -10,6 +11,10 @@
 //! 日本語が無いこと」を見るが、判定がリテラル 1 個に閉じるので、マークアップと文言を別の
 //! リテラルへ割れば素通りする。ここは**実際に描いたページ**を見るので、組み立て方に依らない。
 //!
+//! ページは結果ごとに 3 枚ある（成功・拒否・失敗。#1659）。**3 枚とも同じ条件で見る**——
+//! 成功だけ整っていて失敗が雑、というのが #1659 の起票理由そのものなので、片方だけを
+//! 見る形にはしない。
+//!
 //! # なぜ独立したテストファイルなのか
 //!
 //! i18n のローダーは**プロセス全体で 1 つ**（`i18n::LOADER`）で、ここでは `change_language` で
@@ -17,62 +22,135 @@
 //! 変えてしまう。結合テストはファイルごとに別プロセスなので、この 1 ファイルを専有させて
 //! 隔離する（`tests/error_locale_deferral_test.rs` と同じ理由・同じ形で、テストは 1 本だけ）。
 
-use nextfiler::infrastructure::auth::oauth_callback_page::success_response;
+use nextfiler::infrastructure::auth::oauth_callback_page::{CallbackOutcome, response_for};
 use nextfiler::infrastructure::i18n::{self, APP_NAME, contains_japanese};
 
+/// 結果と、それぞれのロケールで見出しに出るはずの文言。
+///
+/// **文言そのものを書く**のは空回り防止のため。`fl!` はローダー未初期化ならキーをそのまま
+/// 返すので、「en に日本語が無い」だけならカタログが引けていなくても通ってしまう。
+fn cases() -> Vec<(CallbackOutcome, &'static str, &'static str)> {
+    vec![
+        (
+            CallbackOutcome::Success("the-code".to_string()),
+            "Authentication complete",
+            "認証が完了しました",
+        ),
+        (
+            CallbackOutcome::Denied,
+            "Authentication cancelled",
+            "認証をキャンセルしました",
+        ),
+        (
+            CallbackOutcome::Failed("boom".to_string()),
+            "Authentication could not be completed",
+            "認証を完了できませんでした",
+        ),
+    ]
+}
+
 #[test]
-fn the_page_is_rendered_in_the_current_locale() {
-    // --- en ---
-    i18n::change_language(Some("en".to_string())).expect("en へ切り替えられるはず");
-    let en = success_response();
+fn every_page_is_rendered_in_the_current_locale() {
+    for (outcome, en_title, ja_title) in cases() {
+        // --- en ---
+        i18n::change_language(Some("en".to_string())).expect("en へ切り替えられるはず");
+        let en = response_for(&outcome);
 
-    // 起票時の現象そのもの。en に切り替えても日本語が出ていた。
-    assert!(
-        !contains_japanese(&en),
-        "en ロケールのページに日本語が残っている:\n{en}"
-    );
-    assert!(
-        en.contains("Authentication complete"),
-        "en の文言がカタログから引けていない:\n{en}"
-    );
-    assert!(en.contains("lang=\"en\""), "lang 属性が en になっていない");
-
-    // --- ja ---
-    i18n::change_language(Some("ja".to_string())).expect("ja へ切り替えられるはず");
-    let ja = success_response();
-
-    // 空回り防止。`fl!` はローダー未初期化ならキーをそのまま返すので、それだけでも
-    // 「en に日本語が無い」は通ってしまう。ja が本当に訳されていることを併せて押さえる。
-    assert!(
-        ja.contains("認証が完了しました"),
-        "ja の文言がカタログから引けていない:\n{ja}"
-    );
-    assert!(
-        ja.contains("このタブは手動で閉じても安全です。"),
-        "2 文目がカタログから引けていない:\n{ja}"
-    );
-    assert!(ja.contains("lang=\"ja\""), "lang 属性が ja になっていない");
-    assert_ne!(en, ja, "言語を切り替えたのにページが変わっていない");
-
-    // `<title>` と見出しは同じキーから来る。別々に訳すと、片方だけ訳し忘れたときに
-    // 1 枚の中でロケールが割れる（起票の原因）。
-    for (locale, page) in [("en", &en), ("ja", &ja)] {
-        let title = between(page, "<title>", "</title>");
-        let heading = heading(page);
-        assert_eq!(
-            title, heading,
-            "{locale}: <title> と見出しの文言が食い違っている"
-        );
-        assert!(!title.is_empty(), "{locale}: <title> が空");
-    }
-
-    // アプリ名は `APP_NAME` と綴りを揃える（起票時は `Nextfiler` と書かれていた）。
-    for (locale, page) in [("en", &en), ("ja", &ja)] {
+        // 起票時の現象そのもの。en に切り替えても日本語が出ていた。
         assert!(
-            page.contains(APP_NAME),
-            "{locale}: ページに製品名 {APP_NAME} が出ていない:\n{page}"
+            !contains_japanese(&en),
+            "{outcome:?}: en ロケールのページに日本語が残っている:\n{en}"
         );
+        assert!(
+            en.contains(en_title),
+            "{outcome:?}: en の文言がカタログから引けていない:\n{en}"
+        );
+        assert!(
+            en.contains("It is safe to close this tab manually."),
+            "{outcome:?}: en の hint がカタログから引けていない:\n{en}"
+        );
+        assert!(
+            en.contains("lang=\"en\""),
+            "{outcome:?}: lang 属性が en になっていない"
+        );
+
+        // --- ja ---
+        i18n::change_language(Some("ja".to_string())).expect("ja へ切り替えられるはず");
+        let ja = response_for(&outcome);
+
+        assert!(
+            ja.contains(ja_title),
+            "{outcome:?}: ja の文言がカタログから引けていない:\n{ja}"
+        );
+        assert!(
+            ja.contains("このタブは手動で閉じても安全です。"),
+            "{outcome:?}: ja の hint がカタログから引けていない:\n{ja}"
+        );
+        assert!(
+            ja.contains("lang=\"ja\""),
+            "{outcome:?}: lang 属性が ja になっていない"
+        );
+        assert_ne!(
+            en, ja,
+            "{outcome:?}: 言語を切り替えたのにページが変わっていない"
+        );
+
+        // `<title>` と見出しは同じキーから来る。別々に訳すと、片方だけ訳し忘れたときに
+        // 1 枚の中でロケールが割れる（起票の原因）。
+        for (locale, page) in [("en", &en), ("ja", &ja)] {
+            let title = between(page, "<title>", "</title>");
+            let heading = heading(page);
+            assert_eq!(
+                title, heading,
+                "{outcome:?} / {locale}: <title> と見出しの文言が食い違っている"
+            );
+            assert!(!title.is_empty(), "{outcome:?} / {locale}: <title> が空");
+        }
+
+        // アプリ名は `APP_NAME` と綴りを揃える（起票時は `Nextfiler` と書かれていた）。
+        for (locale, page) in [("en", &en), ("ja", &ja)] {
+            assert!(
+                page.contains(APP_NAME),
+                "{outcome:?} / {locale}: ページに製品名 {APP_NAME} が出ていない:\n{page}"
+            );
+        }
+
+        // 申告した長さが本文のバイト長と合っていること。文字数で数えると本文が途中で切れる
+        // （日本語は 1 文字 3 バイト）。**ここは訳文が載った状態で見る**——単体テストは
+        // ローダー未初期化でキー名しか描かないので、多バイトの量が桁違いに少ない
+        // （実測では字形の ✓ / ✕ だけでも変異は捕まるが、それに寄りかからない）。
+        for (locale, response) in [("en", &en), ("ja", &ja)] {
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
+                panic!("{outcome:?} / {locale}: ヘッダーと本文が分かれていない")
+            });
+            let declared = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap_or_else(|| panic!("{outcome:?} / {locale}: Content-Length が無い"));
+            assert_eq!(
+                declared
+                    .parse::<usize>()
+                    .expect("Content-Length は数値のはず"),
+                body.len(),
+                "{outcome:?} / {locale}: 申告した長さが本文のバイト長と違う（文字数で数えていないか）"
+            );
+        }
     }
+
+    // 3 枚が**別々の見出し**を持つこと。片方のキーをもう片方に取り違えても、上の検査は
+    // 「その文言が出ている」ことしか見ないので通ってしまう。
+    let headings: Vec<String> = cases()
+        .iter()
+        .map(|(outcome, ..)| heading(&response_for(outcome)).to_string())
+        .collect();
+    let mut unique = headings.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        headings.len(),
+        "結果ごとの見出しが重複している（キーの取り違え）: {headings:?}"
+    );
 
     the_snapshot_holds_still_while_the_page_is_built();
 }
@@ -83,7 +161,7 @@ fn the_page_is_rendered_in_the_current_locale() {
 /// 文言 3 件と `<html lang>` を別々に引くと、その合間に `change_language` が入った瞬間だけ
 /// en と ja が混ざったページが出る。このページは OAuth のコールバックを最大 120 秒待つ
 /// ワーカースレッドで組み立てられ、利用者は待っている間に設定ダイアログで言語を変えられるので、
-/// 机上の話ではない。`success_page` は `i18n::with_loader` で read guard を 1 回だけ取り、
+/// 机上の話ではない。`page_for` は `i18n::with_loader` で read guard を 1 回だけ取り、
 /// 4 つともその中から出す。
 ///
 /// # なぜ競合そのものを突かないのか
@@ -100,7 +178,7 @@ fn the_page_is_rendered_in_the_current_locale() {
 /// 型のほうにあり、この検査が押さえているのは**その入口を実際に通っている**ことと、
 /// `RwLock` が読み手を持っている間は差し替えが完了しないという前提のほう。
 /// 残る退行の形は「`with_loader` を使うのをやめて `fl!` を直接 3 回呼ぶ」で、そこは
-/// `success_page` の doc で釘を刺してある（機械では押さえられていない）。
+/// `page_for` の doc で釘を刺してある（機械では押さえられていない）。
 fn the_snapshot_holds_still_while_the_page_is_built() {
     let (switcher, finished_inside_the_snapshot) = i18n::with_loader(|loader| {
         assert!(loader.is_some(), "ここではローダーが初期化されているはず");

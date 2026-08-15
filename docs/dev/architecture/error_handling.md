@@ -28,7 +28,7 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `PathNotFound(String)` | パス情報 | ファイル・ディレクトリが存在しない |
 | `AlreadyExists(String)` | パス情報 | 同名ファイル・ディレクトリが存在 |
 | `AuthenticationError(ErrorDetail)` | 詳細文（キー or 生文字列） | OAuth フロー失敗・トークン取得失敗 |
-| `AuthenticationCancelled` | — | ユーザーが認証ダイアログをキャンセル |
+| `AuthenticationCancelled` | — | ユーザーが OAuth の同意画面で拒否・キャンセル（コールバックの `error=access_denied`）。生成元は `oauth_token_provider::outcome_into_result` の 1 か所。`AuthenticationError` と分けるのは surface が違うから——こちらは `Notice`（情報トースト）で、自分で押した「拒否」にモーダルを出さない（#1659） |
 | `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
 | `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
 | `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
