@@ -3,12 +3,15 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType, ListingSink};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
+use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::process_launch::to_wide;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetLogicalDrives,
     GetLongPathNameW, WIN32_FIND_DATAW,
@@ -62,6 +65,58 @@ const BACKSLASH: u16 = b'\\' as u16;
 /// 1 回の `sink.push_batch` で渡すエントリ数。巨大ディレクトリでも全件スキャンの完了を
 /// 待たずに逐次表示でき、かつバッチ境界でキャンセルを確認できる粒度。
 const LISTING_BATCH_SIZE: usize = 256;
+
+/// `FindFirstFileW` の失敗が「一致するものが無かった」を指すか。
+///
+/// **これは「パスが存在しない」とは別物**。`FindFirstFileW` は、ドライブのルート
+/// （実測: `FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND`。#1620）や、実在するのに
+/// パターンに 1 件も当たらない場合にも同じコードを返す。不在を名乗るには
+/// [`Path::exists`] まで確かめる必要がある。
+///
+/// 比較を [`win32_error_codes::win32_code`] 経由にしているのが要点で、以前はここが
+/// `e.code().0 as u32` を `2` / `3` と比べていた。`Error::code()` が返すのは HRESULT
+/// （`0x80070002` / `0x80070003`）なので**この比較は永久に偽**であり、
+/// [`AppError::PathNotFound`] の枝も「空ディレクトリ」の枝も丸ごと死んでいた（#1673）。
+fn is_no_match(error: &windows::core::Error) -> bool {
+    matches!(
+        win32_error_codes::win32_code(error),
+        Some(code) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0
+    )
+}
+
+/// 分類に当たらなかった失敗を [`AppError::Io`] へ写す。
+///
+/// Win32 コードが取れるときは**それで** [`std::io::Error`] を組む。`windows::core::Error`
+/// をそのまま `into()` すると HRESULT が OS エラー番号として残り、利用者には
+/// `os error -2147024891` のような値が出る（#1673 の症状はこの形だった）。
+fn to_io_error(error: &windows::core::Error) -> AppError {
+    match win32_error_codes::win32_code(error) {
+        Some(code) => AppError::Io(std::io::Error::from_raw_os_error(code as i32)),
+        None => AppError::Io(error.clone().into()),
+    }
+}
+
+/// `FindFirstFileW` が失敗した列挙を締める。
+///
+/// `Err` と `INVALID_HANDLE_VALUE` の 2 経路から呼ぶ。**判定を 2 か所に割ると、片方だけ
+/// 直しても検査が緑になる**ので 1 本にまとめてある（#1673）。
+fn finish_failed_listing(
+    error: &windows::core::Error,
+    path: &Path,
+    batch: Vec<FileItem>,
+    sink: &mut dyn ListingSink,
+) -> Result<(), AppError> {
+    if is_no_match(error) {
+        if !path.exists() {
+            return Err(AppError::PathNotFound(path.display().to_string()));
+        }
+        // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
+        sink.push_batch(batch);
+        return Ok(());
+    }
+    // その他のエラー（アクセス拒否など）はエラーとして返す
+    Err(to_io_error(error))
+}
 
 pub fn list_directory(
     path: &Path,
@@ -117,33 +172,12 @@ pub fn list_directory(
     unsafe {
         let handle = match FindFirstFileW(PCWSTR(pattern_wide.as_ptr()), &mut find_data) {
             Ok(h) => h,
-            Err(e) => {
-                let err_code = e.code().0 as u32;
-                // 2: ERROR_FILE_NOT_FOUND, 3: ERROR_PATH_NOT_FOUND
-                if err_code == 2 || err_code == 3 {
-                    if !path.exists() {
-                        return Err(AppError::PathNotFound(path.display().to_string()));
-                    }
-                    // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
-                    sink.push_batch(batch);
-                    return Ok(());
-                }
-                // その他のエラー（アクセス拒否など）はエラーとして返す
-                return Err(AppError::Io(e.into()));
-            }
+            Err(e) => return finish_failed_listing(&e, &path, batch, sink),
         };
 
         if handle == INVALID_HANDLE_VALUE {
             let e = windows::core::Error::from_thread();
-            let err_code = e.code().0 as u32;
-            if err_code == 2 || err_code == 3 {
-                if !path.exists() {
-                    return Err(AppError::PathNotFound(path.display().to_string()));
-                }
-                sink.push_batch(batch);
-                return Ok(());
-            }
-            return Err(AppError::Io(e.into()));
+            return finish_failed_listing(&e, &path, batch, sink);
         }
 
         loop {
@@ -257,8 +291,21 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
-        let handle = FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data)
-            .map_err(|e| AppError::Io(e.into()))?;
+        // 不在は [`AppError::PathNotFound`] として分類する（#1673）。ただし
+        // [`is_no_match`] のとおりコードだけでは不在と言い切れず、実在するドライブの
+        // ルートもここへ来る（#1620）。`PathNotFound` は上位で「確かに無い」——表示中の
+        // フォルダーから離れてよい——と読まれる（`presence_from_app_error` 経由で
+        // `fs_path_presence` がこの `get_item` を叩く）ので、`path.exists()` が真なら
+        // 名乗らずに [`AppError::Io`]（＝判定不能な「在る側」）のままにする。
+        let handle = match FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data) {
+            Ok(h) => h,
+            Err(e) => {
+                if is_no_match(&e) && !path.exists() {
+                    return Err(AppError::PathNotFound(path.display().to_string()));
+                }
+                return Err(to_io_error(&e));
+            }
+        };
         if handle == INVALID_HANDLE_VALUE {
             return Err(AppError::PathNotFound(path.display().to_string()));
         }
@@ -297,5 +344,96 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             last_modified,
             find_data.dwFileAttributes,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::VecSink;
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::core::HRESULT;
+
+    /// `u32` の HRESULT からエラーを組む。実際に届く値（`0x80070003`）の見た目のまま書く。
+    fn error_from(hresult: u32) -> windows::core::Error {
+        windows::core::Error::from_hresult(HRESULT(hresult as i32))
+    }
+
+    /// 「一致無し」は **HRESULT でラップされた形**で届く。
+    #[test]
+    fn is_no_match_accepts_hresult_wrapped_codes() {
+        assert!(is_no_match(&error_from(0x80070002))); // ERROR_FILE_NOT_FOUND
+        assert!(is_no_match(&error_from(0x80070003))); // ERROR_PATH_NOT_FOUND
+    }
+
+    /// **生の Win32 コードは届かない**。`2` / `3` と比べていたのが #1673 の穴で、
+    /// この向きを測っておかないと元の書き方へ戻す変異が緑で通る。
+    #[test]
+    fn is_no_match_rejects_bare_win32_codes_and_other_failures() {
+        assert!(!is_no_match(&error_from(ERROR_FILE_NOT_FOUND.0)));
+        assert!(!is_no_match(&error_from(ERROR_PATH_NOT_FOUND.0)));
+        assert!(!is_no_match(&error_from(0x80070005))); // ERROR_ACCESS_DENIED
+        assert!(!is_no_match(&error_from(0x80004005))); // E_FAIL
+    }
+
+    /// 分類外の失敗は Win32 コードで [`std::io::Error`] を組む。HRESULT のまま渡すと
+    /// 利用者には `os error -2147024891` という値が出る（#1673）。
+    #[test]
+    fn to_io_error_uses_the_win32_code_not_the_raw_hresult() {
+        let AppError::Io(io) = to_io_error(&error_from(0x80070005)) else {
+            panic!("Io を期待");
+        };
+        assert_eq!(io.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+    }
+
+    /// 「一致無し」でもパスが実在するなら**空ディレクトリ**として正常終了し、蓄積済みの
+    /// `..` を渡す。実在するのに `ERROR_FILE_NOT_FOUND` が返る経路（空のドライブルート）は
+    /// 単体テストからは作れないので、失敗の分類だけをここで固定する。
+    #[test]
+    fn a_no_match_failure_on_an_existing_path_finishes_as_an_empty_directory() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut sink = VecSink::default();
+        let batch = vec![FileItem::new(
+            "..".to_string(),
+            temp.path().to_path_buf(),
+            FileType::ParentDir,
+            0,
+            None,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+        )];
+
+        let res = finish_failed_listing(&error_from(0x80070003), temp.path(), batch, &mut sink);
+
+        assert!(res.is_ok(), "空ディレクトリは失敗にしない: {res:?}");
+        assert_eq!(sink.items.len(), 1, "蓄積済みの `..` は渡される");
+    }
+
+    /// 同じコードでもパスが実在しなければ [`AppError::PathNotFound`]。
+    #[test]
+    fn a_no_match_failure_on_a_missing_path_is_path_not_found() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let missing = temp.path().join("no_such_dir_lkjasdf_123456789");
+        let mut sink = VecSink::default();
+
+        let res = finish_failed_listing(&error_from(0x80070003), &missing, Vec::new(), &mut sink);
+
+        assert!(
+            matches!(res, Err(AppError::PathNotFound(_))),
+            "expected PathNotFound, got {res:?}"
+        );
+        assert!(sink.items.is_empty(), "失敗した列挙は何も渡さない");
+    }
+
+    /// 分類に当たらない失敗は、パスが実在しなくても [`AppError::Io`] のまま。
+    /// アクセス拒否を「無い」と読むと、上位が表示中のフォルダーから離れてよいと判断する。
+    #[test]
+    fn other_failures_stay_io_even_when_the_path_is_missing() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let missing = temp.path().join("no_such_dir_lkjasdf_123456789");
+        let mut sink = VecSink::default();
+
+        let res = finish_failed_listing(&error_from(0x80070005), &missing, Vec::new(), &mut sink);
+
+        assert!(matches!(res, Err(AppError::Io(_))), "got {res:?}");
     }
 }

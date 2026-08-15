@@ -1025,16 +1025,49 @@ fn test_get_item() {
     assert_eq!(dir_item.path, dir_path);
 }
 
+/// 不在パスの `get_item` は [`AppError::PathNotFound`] に分類される（#1673）。
+///
+/// **`is_err()` だけを見ていたのがこの穴を通した**。`FindFirstFileW` の失敗を HRESULT の
+/// まま `2` / `3` と比べていたので分類は永久に当たらず、利用者には
+/// `入出力エラーが発生しました: … (os error -2147024893)` という生 HRESULT が出ていた。
 #[test]
 fn test_get_item_non_existent() {
     let fs = LocalFileSystem::new();
-    let res = fs.get_item(Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
-    assert!(res.is_err());
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let missing = temp_dir.path().join("non_existent_path_lkjasdf_123456789");
+
+    let res = fs.get_item(&missing);
+    assert!(
+        matches!(res, Err(crate::domain::error::AppError::PathNotFound(_))),
+        "expected PathNotFound, got {res:?}"
+    );
+
+    // 割り当ての無いドライブも同じ（こちらは経路が違い `ERROR_PATH_NOT_FOUND` ではなく
+    // `ERROR_INVALID_DRIVE` などになりうるので、失敗することだけを見る）。
+    assert!(
+        fs.get_item(Path::new("Z:\\non_existent_path_lkjasdf_123456789"))
+            .is_err()
+    );
 }
 
+/// 不在パスの列挙も同じく [`AppError::PathNotFound`]（#1673）。
+///
+/// ヘルパー単体のテストだけでは足りない。呼び出し側が生 HRESULT を比べ続けていても
+/// ヘルパーのテストは緑のままなので、**実際に `FindFirstFileW` を失敗させる**この経路で
+/// 分類を固定する。
 #[test]
 fn test_list_directory_non_existent() {
     let fs = LocalFileSystem::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let missing = temp_dir.path().join("non_existent_path_lkjasdf_123456789");
+
+    let res = collect_directory(&fs, &missing);
+    assert!(
+        matches!(res, Err(crate::domain::error::AppError::PathNotFound(_))),
+        "expected PathNotFound, got {:?}",
+        res.map(|items| items.len())
+    );
+
     let res = collect_directory(&fs, Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
     assert!(res.is_err());
 }
@@ -1727,9 +1760,19 @@ fn get_item_cannot_read_a_drive_root() {
         std::fs::metadata(root).is_ok(),
         "前提: ルート自体は実在し、別 API なら属性を読める"
     );
+    let res = fs.get_item(root);
     assert!(
-        fs.get_item(root).is_err(),
+        res.is_err(),
         "FindFirstFileW はルートを検索できない（読めるようになったら入口のガードを見直す）"
+    );
+    // ただし **`PathNotFound` は名乗らない**（#1673）。ルートは `ERROR_FILE_NOT_FOUND` で
+    // 失敗するが実在しており、`PathNotFound` は上位で「確かに無い」＝表示中のフォルダーから
+    // 離れてよい、と読まれる（`presence_from_app_error`。祖先を遡る `fs_path_presence` は
+    // この `get_item` を叩くので、ドライブルートまで遡れば必ずここへ来る）。コードだけで
+    // 分類するとそこが「消えた」側へ倒れる。
+    assert!(
+        !matches!(res, Err(crate::domain::error::AppError::PathNotFound(_))),
+        "実在するルートを不在として分類してはならない"
     );
 }
 

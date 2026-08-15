@@ -476,7 +476,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `shell_action.rs`        | シェルのアクション実行（`ShellActionFileSystem` の実装。開く/編集/プロパティ/ごみ箱の復元・恒久削除） |
 | `progress_sink.rs`       | `IFileOperationProgressSink` による進捗・実宛先の捕捉 |
 | `validation.rs`          | ファイル名バリデーション（予約語チェック等） |
-| `win32_error_codes.rs`   | シェル操作のキャンセルを示す HRESULT 定数と判定ヘルパー |
+| `win32_error_codes.rs`   | Win32 の失敗コードの判定ヘルパー。シェル操作のキャンセルを示す HRESULT 定数と、`windows::core::Error` から Win32 コードを取り出す `win32_code()`（`Error::code()` は HRESULT を返すので、生のコードと直接比べると分岐が丸ごと死ぬ。#1673）。ローカル FS 外——`terminal_launch.rs`——からも呼ぶ |
 | `tests.rs`               | LocalFileSystem のユニットテスト             |
 
 ---
