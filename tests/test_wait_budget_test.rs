@@ -129,7 +129,13 @@ fn hand_rolled_deadlines_do_not_add_a_literal_second_budget() {
         let mut from = 0usize;
         while let Some(hit) = lexed.masked[from..].find("Instant::now()") {
             let at = from + hit;
-            let tail = squeeze(&lexed.masked[at..(at + 80).min(lexed.masked.len())]);
+            // `masked` はコメント・リテラルを空白へ潰した結果なので実質 ASCII だが、切り出しは
+            // 文字境界まで戻してから行う（境界を割ると panic する）。
+            let mut end = (at + 80).min(lexed.masked.len());
+            while !lexed.masked.is_char_boundary(end) {
+                end -= 1;
+            }
+            let tail = squeeze(&lexed.masked[at..end]);
             let tail = tail.strip_prefix("Instant::now()+").unwrap_or("");
             let tail = tail.strip_prefix("std::time::").unwrap_or(tail);
             if let Some(rest) = tail.strip_prefix("Duration::from_secs(")

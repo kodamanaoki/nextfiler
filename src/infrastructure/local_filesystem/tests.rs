@@ -1269,7 +1269,7 @@ fn as_watchable_watch_detects_real_file_creation() {
     // デバウンス満了 + 通知までポーリングで待つ。
     crate::tests::wait::until(
         || notified.load(Ordering::SeqCst),
-        "外部での作成に対する on_change 通知",
+        "外部でのファイル作成に対する on_change 通知",
     );
     let collected = events.lock().unwrap();
     assert!(

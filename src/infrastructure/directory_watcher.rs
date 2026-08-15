@@ -704,7 +704,7 @@ mod tests {
         drop(watcher);
         crate::tests::wait::until(
             || Arc::strong_count(&events) == 1,
-            "watch_loop の終了（events の参照が手放されること）",
+            "watch_loop の終了（届かなければ、削除されたディレクトリの上で回り続けている）",
         );
 
         // 暴走していれば Overflow が無限に積まれる。健全なら高々数件。
