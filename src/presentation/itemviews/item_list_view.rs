@@ -67,13 +67,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW,
     IDC_NO, IDC_SIZEWE, KillTimer, LoadCursorW, MoveWindow, OBJID_CLIENT, RegisterClassW,
     SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW,
-    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_INVALIDATE,
+    SW_SHOW, ScrollWindowEx, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -2166,10 +2166,11 @@ unsafe extern "system" fn dispatch(
                     } else {
                         state.metrics.row_height
                     };
-                    let new_offset =
-                        state.layouter.scroll_offset() + wheel_offset_delta(wheel_delta, row_h);
-                    state.layouter.set_scroll_offset(new_offset);
-                    sync_scroll_pos(hwnd, state);
+                    let prev_offset = state.layouter.scroll_offset();
+                    state
+                        .layouter
+                        .set_scroll_offset(prev_offset + wheel_offset_delta(wheel_delta, row_h));
+                    sync_scroll_pos_scrolled(hwnd, state, prev_offset);
                 }
                 inline_edit::reposition(hwnd);
                 on_scroll_activity(hwnd);
@@ -2640,8 +2641,9 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     } else {
         pos
     };
+    let prev_offset = state.layouter.scroll_offset();
     state.layouter.set_scroll_offset(new_pos);
-    sync_scroll_pos(hwnd, state);
+    sync_scroll_pos_scrolled(hwnd, state, prev_offset);
 }
 
 /// 即時フィルター中（#642）にフォーカスが入った際、可視のフォーカス行が無ければ起点を作る。
@@ -2958,6 +2960,21 @@ fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
 /// PageDown・矢印移動の `ensure_visible`／`select_node` 等）で hover をカーソル直下へ追従させる
 /// ため、ここで一元的に hit-test し直す。カーソルがビュー外なら hover をクリアする（#731 レビュー）。
 fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
+    sync_scroll_pos_inner(hwnd, state, None);
+}
+
+/// スクロールだけが変わった経路（ホイール／スクロールバー／端ホバーの自動スクロール）用（#1661）。
+///
+/// 既存画素を移動量ぶんずらし、露出した帯だけを無効化する。**この口を使えるのは「他に映すものが
+/// 無い」経路だけ**で、選択やフォーカスも一緒に変えた呼び出し元は [`sync_scroll_pos`] のまま
+/// にする——`apply_outcome` のように、変更の再描画をこの関数の全面無効化へ委ねているため。
+fn sync_scroll_pos_scrolled(hwnd: HWND, state: &mut ViewState, prev_offset: i32) {
+    sync_scroll_pos_inner(hwnd, state, Some(prev_offset));
+}
+
+/// [`sync_scroll_pos`] と [`sync_scroll_pos_scrolled`] の本体。`prev_offset` があれば画素ずらしを
+/// 試し、無い／ずらせないなら全面を無効化する。
+fn sync_scroll_pos_inner(hwnd: HWND, state: &mut ViewState, prev_offset: Option<i32>) {
     let si = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
         fMask: SIF_POS,
@@ -2967,14 +2984,20 @@ fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
     unsafe {
         SetScrollInfo(hwnd, SB_VERT, &si, true);
     }
+    // **画素をずらすのは hover の追従より前**（#1661）。`apply_hot` は変化した項目だけを無効化
+    // するが、その矩形は既にスクロール後の座標で採られている。後から `ScrollWindowEx` を呼ぶと
+    // 更新領域まで**もう一度**ずらされ、hover の描き直しが 1 スクロールぶん外れた位置に出る。
+    let shifted = prev_offset.is_some_and(|prev| renderer::scroll_pixels(hwnd, state, prev));
+    if !shifted {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+    }
     let hot = cursor_hot_index(hwnd, state);
     if hot.is_some() {
         ensure_mouse_leave_tracked(hwnd, state);
     }
     apply_hot(hwnd, state, hot);
-    unsafe {
-        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-    }
 }
 
 // ============================================================

@@ -74,9 +74,14 @@ pub(super) struct InlineEdit {
 // 問い合わせ
 // ============================================================
 
+/// EDIT を重ねているか（編集中か）。
+pub(super) fn is_editing(state: &ViewState) -> bool {
+    state.inline.hwnd.is_some()
+}
+
 /// 表示順 `index` の行を編集中か（描画側が名前テキストを省くのに使う）。
 pub(super) fn is_editing_index(state: &ViewState, index: usize) -> bool {
-    state.inline.hwnd.is_some() && state.inline.index == index
+    is_editing(state) && state.inline.index == index
 }
 
 /// EDIT の背景ブラシ（`WM_CTLCOLOREDIT` 用）。
