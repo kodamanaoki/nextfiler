@@ -42,7 +42,7 @@ mod state;
 use state::DriveBarState;
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
-const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerDriveBar");
+const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerDriveBar");
 
 /// hover のフェード（#682）を進める `SetTimer` の ID。この島が張る唯一のタイマー。
 const HOVER_FADE_TIMER_ID: usize = 1;

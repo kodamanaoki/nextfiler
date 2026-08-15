@@ -1,6 +1,6 @@
 //! クラウド／アーカイブ FS → 外部アプリ（Explorer 等）へのドラッグ（遅延レンダリング, #597）。
 //!
-//! 既存の Nextfiler→外部ドラッグ（#589）は `CF_HDROP`（物理ファイルパスの配列）でデータを渡すため、
+//! 既存の NextFiler→外部ドラッグ（#589）は `CF_HDROP`（物理ファイルパスの配列）でデータを渡すため、
 //! `gdrive://<id>` 等の仮想パスやアーカイブ内の未展開ファイルは実体が無く渡せない。本モジュールは
 //! **遅延レンダリング**で非ローカルソースを外部へ供給する独自 [`IDataObject`] を提供する。
 //!
@@ -70,11 +70,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
 
-/// 「Nextfiler 自身が載せた仮想データ」を識別する私的クリップボード形式。内部ペインへ
+/// 「NextFiler 自身が載せた仮想データ」を識別する私的クリップボード形式。内部ペインへ
 /// ドロップ（#597）／貼り付け（#874）されたとき、受け側が遅延レンダリングではなく効率的な
 /// クロス FS 転送（`handle_internal_drop` / `submit_transfer`）へ合流できるよう、データには
 /// 自プロセス ID を載せて同一インスタンス由来かを確認する。
-const VIRTUAL_SOURCE_FORMAT: PCWSTR = w!("NextfilerVirtualSource");
+const VIRTUAL_SOURCE_FORMAT: PCWSTR = w!("NextFilerVirtualSource");
 
 /// 渡された `IDataObject` が「このプロセス自身の」仮想ファイルのドラッグ／クリップボード投入か
 /// 判定する。マーカー形式のデータ（自プロセス ID）が現在のプロセス ID と一致するときだけ `true`。
@@ -1495,7 +1495,7 @@ mod tests {
             Arc::new(MockFileSystem::new(vec![])),
             vec![file_entry("a", 1)],
         );
-        let cf = unsafe { RegisterClipboardFormatW(w!("NextfilerNoSuchFormat")) } as u16;
+        let cf = unsafe { RegisterClipboardFormatW(w!("NextFilerNoSuchFormat")) } as u16;
         let fmt = hglobal_format(cf);
         assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_FALSE);
         // `STGMEDIUM` は Debug を持たないため、成功側を捨ててからエラーを取り出す。
@@ -1673,7 +1673,7 @@ mod tests {
             // テストは並列に走るためクラス名を一意にする（同名の再登録は失敗する）。
             static SEQ: AtomicU32 = AtomicU32::new(0);
             let name: Vec<u16> = format!(
-                "NextfilerVirtualMoveDeleteTest{}\0",
+                "NextFilerVirtualMoveDeleteTest{}\0",
                 SEQ.fetch_add(1, Ordering::SeqCst)
             )
             .encode_utf16()

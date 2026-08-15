@@ -35,7 +35,9 @@ const SCANNED_ROOTS: &[&str] = &["src", "tests"];
 pub fn rust_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for root in SCANNED_ROOTS {
-        collect(&repo_root().join(root), &mut out);
+        collect(&repo_root().join(root), &mut out, &|path| {
+            path.extension().is_some_and(|e| e == "rs")
+        });
     }
     out.sort();
     assert!(
@@ -45,7 +47,23 @@ pub fn rust_files() -> Vec<PathBuf> {
     out
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+/// リポジトリ内のファイルを種類で絞らずに全部集める。
+///
+/// 製品名の綴り（`tests/product_name_test.rs`, #1662）は Rust にも Markdown にも設定サンプルにも
+/// PowerShell にも書かれるので、**拡張子の許可リストを持たない**。テキストかどうかは中身で見る
+/// ——拡張子で絞ると、新しい種類のファイルが黙って走査の外へ落ちる。
+pub fn all_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect(&repo_root(), &mut out, &|_| true);
+    out.sort();
+    assert!(
+        !out.is_empty(),
+        "ファイルが 1 つも見つからない。走査の起点かスキップ規則が壊れている"
+    );
+    out
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>, keep: &dyn Fn(&Path) -> bool) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
     for entry in entries {
         let path = entry.expect("ディレクトリエントリを読めない").path();
@@ -57,8 +75,8 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
             if SKIPPED_DIRS.contains(&name) {
                 continue;
             }
-            collect(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
+            collect(&path, out, keep);
+        } else if keep(&path) {
             out.push(path);
         }
     }

@@ -1,6 +1,6 @@
 # SMB接続 仕様書
 
-Nextfiler における SMB/CIFS ネットワーク共有へのアクセス機能の仕様。
+NextFiler における SMB/CIFS ネットワーク共有へのアクセス機能の仕様。
 Win32 `WNetAddConnection2W` で接続を確立し、資格情報は Windows DPAPI で暗号化して永続化する。
 
 SMB は資格情報の共通抽象（[`docs/dev/specs/auth/credentials.md`](../auth/credentials.md)）の

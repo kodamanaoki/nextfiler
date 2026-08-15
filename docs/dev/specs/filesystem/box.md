@@ -127,7 +127,7 @@ box://{id}:{name}/{id}:{name}/...
 ### 3.0 認証情報の登録（Bring-your-own credentials）
 
 Box 連携は **Bring-your-own credentials 方式**である。ユーザーが自分の Box Developer Console で作成した
-OAuth 2.0 アプリの `client_id` / `client_secret` を Nextfiler に登録して利用する。
+OAuth 2.0 アプリの `client_id` / `client_secret` を NextFiler に登録して利用する。
 
 > [!IMPORTANT]
 > Box の OAuth 2.0 は **confidential client（`client_secret` 必須）** であり、**PKCE 非対応**（authorize に
@@ -144,12 +144,12 @@ OAuth 2.0 アプリの `client_id` / `client_secret` を Nextfiler に登録し�
    - **アプリケーションスコープ** で「すべてのファイルとフォルダーの読み取り/書き込み」（`root_readwrite` 相当）を有効化する。
    - 変更を保存する。
 4. `client_id` / `client_secret` を取得する。
-5. Nextfiler の **設定ダイアログ → 「Box」** カテゴリで `client_id` / `client_secret` を入力して OK する。
+5. NextFiler の **設定ダイアログ → 「Box」** カテゴリで `client_id` / `client_secret` を入力して OK する。
    設定は再起動なしで即時反映される（`AuthService` の config を差し替え）。
 
 > [!IMPORTANT]
 > **リダイレクト URI はポートまで完全一致**で照合される。Box には Google のような「localhost ならポート
-> 任意」の特例が無いため、Nextfiler は Box 用に**固定ポート `48485`** を使用する
+> 任意」の特例が無いため、NextFiler は Box 用に**固定ポート `48485`** を使用する
 > （`oauth_token_provider.rs` の `bind_addr`、Dropbox と同方式）。Developer Console には必ず
 > `http://localhost:48485` を登録すること。
 >

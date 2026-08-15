@@ -1,6 +1,6 @@
 # エラーハンドリング方針
 
-Nextfiler のエラー処理は、`AppError` を中心とした型安全な設計で統一されている。
+NextFiler のエラー処理は、`AppError` を中心とした型安全な設計で統一されている。
 `thiserror` でドメイン型エラーを定義し、`?` 演算子と `map_err` による伝播で各層の責任を明確に分離する。
 
 実装: [`src/domain/error.rs`](../../../src/domain/error.rs)

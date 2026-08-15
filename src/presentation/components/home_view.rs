@@ -52,7 +52,7 @@ pub use state::HomeContent;
 use state::HomeViewState;
 
 /// ウィンドウクラス名。
-const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerHomeView");
+const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerHomeView");
 
 /// hover のフェード（#682）を進める `SetTimer` の ID。このビューが張る唯一のタイマー。
 const HOVER_FADE_TIMER_ID: usize = 1;

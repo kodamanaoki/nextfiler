@@ -107,7 +107,7 @@ fn every_page_is_rendered_in_the_current_locale() {
             assert!(!title.is_empty(), "{outcome:?} / {locale}: <title> が空");
         }
 
-        // アプリ名は `APP_NAME` と綴りを揃える（起票時は `Nextfiler` と書かれていた）。
+        // アプリ名は `APP_NAME` と綴りを揃える（起票時は f が小文字で書かれていた）。
         for (locale, page) in [("en", &en), ("ja", &ja)] {
             assert!(
                 page.contains(APP_NAME),

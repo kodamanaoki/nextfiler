@@ -1471,7 +1471,7 @@ impl ItemListView {
         // 見た目を変えずに「ファイル一覧」「フォルダーツリー」と呼ばせられる。
         accessible::apply_accessible_name(handle, mode);
 
-        // 外部（Explorer 等）→ Nextfiler ドロップ（#588）を受けるため IDropTarget を登録する。
+        // 外部（Explorer 等）→ NextFiler ドロップ（#588）を受けるため IDropTarget を登録する。
         // RegisterDragDrop が AddRef で COM オブジェクトを保持するため、ローカルの `target` を
         // drop してよい（WM_DESTROY の RevokeDragDrop で解放される）。OleInitialize 済みの UI
         // スレッドで生成される前提。

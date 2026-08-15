@@ -8,7 +8,7 @@
 
 コマンドの実体は [`menu`](../../../../src/presentation/components/menu.rs) の `IDM_*` で、クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけです。メニューバー・コマンドパレット（#42）と同じディスパッチへ合流するため、**コマンドバー専用の ID 空間も専用の実行経路も持ちません**。
 
-- **ウィンドウクラス:** 自前登録 `NextfilerCommandBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP`）
+- **ウィンドウクラス:** 自前登録 `NextFilerCommandBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP`）
 - **実装ファイル:** `src/presentation/components/toolbar.rs` ＋ `toolbar/{commands,state,renderer,event_handler}.rs`
 
 ---
@@ -26,7 +26,7 @@ pub struct Toolbar {
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
-| `handle` | `HWND` | 自前ウィンドウクラス `NextfilerCommandBar` のハンドル |
+| `handle` | `HWND` | 自前ウィンドウクラス `NextFilerCommandBar` のハンドル |
 | `state` | `Box<CommandBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
 | `drive_bar` | `Option<DriveBar>` | 帯の左端に置く `DriveBar`（親の子ウィンドウ） |
 | `tooltip` | `Option<Tooltip>` | 矩形単位のツールチップ（子 HWND が無いため「HWND ごと」ではなく「矩形ごと」に登録する） |

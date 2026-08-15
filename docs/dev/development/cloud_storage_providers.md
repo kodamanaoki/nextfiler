@@ -7,7 +7,7 @@
 
 ## アーキテクチャ概要
 
-Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、
+NextFiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、
 ローカルファイルシステムと同じ操作体系でナビゲートできる。
 
 各サービスは独立した `FileSystem` 実装ではなく、**2 つの汎用ファイルシステム基盤**の

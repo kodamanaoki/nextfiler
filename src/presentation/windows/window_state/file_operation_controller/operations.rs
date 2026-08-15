@@ -1813,7 +1813,7 @@ impl FileOperationController {
             && dest_fs.as_writable().is_some()
     }
 
-    /// 外部（Explorer 等）→ Nextfiler ドロップ（#588）のカーソル可否連動用。`paths` は
+    /// 外部（Explorer 等）→ NextFiler ドロップ（#588）のカーソル可否連動用。`paths` は
     /// `CF_HDROP` から得たローカルパス群。投入される効果を判定する（投入はしない）。
     /// ソース FS は共有ローカル FS（`state.services.file_system`）。宛先がローカルなら同一 FS
     /// となりボリューム比較、宛先がクラウド等なら別 FS のクロスコピーになる。
@@ -1864,11 +1864,11 @@ impl FileOperationController {
         }
     }
 
-    /// 外部（Explorer 等）→ Nextfiler ドロップ（#588）を処理する。`paths` は `CF_HDROP` の
+    /// 外部（Explorer 等）→ NextFiler ドロップ（#588）を処理する。`paths` は `CF_HDROP` の
     /// ローカルパス群。宛先ビュー上の座標からターゲットディレクトリを解決し、修飾キーで
     /// copy/move を確定して `submit_transfer` へ合流する。投入したら `true` を返す。
     ///
-    /// move でも Nextfiler 側のジョブが copy+delete を非同期に行うため、ドロップ元の削除は
+    /// move でも NextFiler 側のジョブが copy+delete を非同期に行うため、ドロップ元の削除は
     /// こちらが受け持つ。呼び出し側（IDropTarget::Drop）はソースに `DROPEFFECT_COPY` を返して
     /// 二重削除（ソースアプリ側の削除と本ジョブの削除の競合）を防ぐ。
     #[allow(clippy::too_many_arguments)]
@@ -1961,7 +1961,7 @@ impl FileOperationController {
         true
     }
 
-    /// Nextfiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ
+    /// NextFiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ
     /// パス群を返す。`CF_HDROP` は物理パス前提のため、クラウド／アーカイブ等の非ローカル FS や
     /// URL 形パス（`gdrive://…`）は `None`（呼び出し側は手動内部 D&D へフォールバックする）。
     pub fn drag_source_local_paths(state: &WindowState) -> Option<Vec<PathBuf>> {

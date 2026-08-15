@@ -1,6 +1,6 @@
 # OAuth 2.0 認証仕様
 
-Nextfiler が対応する全クラウドサービス（SharePoint / OneDrive for Business / OneDrive Personal /
+NextFiler が対応する全クラウドサービス（SharePoint / OneDrive for Business / OneDrive Personal /
 Google Drive / Dropbox / Box）に共通の OAuth 2.0 認可コードフローの実装仕様。
 共通アーキテクチャは [overview.md](overview.md) を参照。
 

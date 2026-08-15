@@ -1,3 +1,8 @@
+/// 製品名。i18n の対象にしない（訳す対象ではなく固有名）。
+///
+/// **綴りの単一ソース**（#1662）。カタログの表示文字列がここと一致することは
+/// `the_catalog_spells_the_product_name_the_same_way_everywhere`（`infrastructure::i18n`）が、
+/// リポジトリ全体の綴りは `tests/product_name_test.rs` が固定している。
 pub const APP_NAME: &str = "NextFiler";
 
 pub mod layout {

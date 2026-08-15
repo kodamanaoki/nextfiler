@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::presentation::constants::id;
+use crate::presentation::constants::{APP_NAME, id};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_GAP, BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, MARGIN_RIGHT, WindowCreateParams,
@@ -43,9 +43,6 @@ use crate::presentation::dialogs::dialog_helper::{
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
-
-/// 製品名。i18n の対象にしない（訳す対象ではなく固有名）。
-const APP_NAME: &str = "NextFiler";
 
 /// リポジトリの URL。更新チェック（#803）が見に行く先と同じリポジトリを指す
 /// （食い違わないことは本モジュールのテストで固定している）。

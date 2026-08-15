@@ -11,7 +11,7 @@
 //! この経路の実データはメール添付が主で小さいため、複雑さに見合わないと判断した。巨大なデータを
 //! 載せるアプリからの貼り付けでは、実体化の間 UI が止まる。
 //!
-//! 逆向き（Nextfiler のクラウド／アーカイブを他アプリへ渡す側）は
+//! 逆向き（NextFiler のクラウド／アーカイブを他アプリへ渡す側）は
 //! [`super::set_clipboard_virtual`] と [`virtual_data_object`](crate::presentation::itemviews::virtual_data_object)。
 
 use std::fs;

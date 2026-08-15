@@ -113,11 +113,11 @@ gdrive://{id}:{name}/{id}:{name}/...
 ### 3.0 認証情報の登録（Bring-your-own credentials）
 
 Google Drive 連携は **Bring-your-own credentials 方式**である。ユーザーが自分の Google Cloud
-プロジェクトで発行した OAuth クライアントの `client_id` / `client_secret` を Nextfiler に登録して利用する。
+プロジェクトで発行した OAuth クライアントの `client_id` / `client_secret` を NextFiler に登録して利用する。
 
 > [!IMPORTANT]
 > Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に `client_secret` が必須で、
-> 仕様上 secret をドロップできない（Dropbox の PKCE 移行とは異なる）。そのため Nextfiler は公式 secret を
+> 仕様上 secret をドロップできない（Dropbox の PKCE 移行とは異なる）。そのため NextFiler は公式 secret を
 > **同梱せず**、各ユーザーが自分の credentials を登録する方式を採る。配布バイナリ・公開ソースに Google の
 > `client_secret` は含まれない。
 
@@ -135,7 +135,7 @@ Google Drive 連携は **Bring-your-own credentials 方式**である。ユー�
      （追加しないと認可時に拒否される）。
 4. 「API とサービス → 認証情報 → 認証情報を作成 → OAuth クライアント ID」で、**アプリケーションの種類＝
    デスクトップアプリ**を選択して作成し、`client_id` と `client_secret` を取得する。
-5. Nextfiler の **設定ダイアログ → 「Google Drive」** カテゴリで `client_id` / `client_secret` を入力して
+5. NextFiler の **設定ダイアログ → 「Google Drive」** カテゴリで `client_id` / `client_secret` を入力して
    OK する。設定は再起動なしで即時反映される。
 
 #### 保存形式

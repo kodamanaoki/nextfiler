@@ -159,14 +159,14 @@ mod tests {
 
     #[test]
     fn open_returns_none_for_missing_key() {
-        assert!(RegKey::open(HKEY_LOCAL_MACHINE, r"SOFTWARE\NoSuchKey\Nextfiler\Test").is_none());
+        assert!(RegKey::open(HKEY_LOCAL_MACHINE, r"SOFTWARE\NoSuchKey\NextFiler\Test").is_none());
     }
 
     #[test]
     fn value_exists_distinguishes_present_and_absent() {
         let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("NT のキーは在る");
         assert!(key.value_exists("CurrentBuild"));
-        assert!(!key.value_exists("NextfilerNoSuchValue"));
+        assert!(!key.value_exists("NextFilerNoSuchValue"));
     }
 
     /// 期待する型で読めること、そして**型が違えば読まずに `None` を返す**こと。後者が無いと
@@ -205,9 +205,9 @@ mod tests {
     #[test]
     fn missing_value_reads_as_none() {
         let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("NT のキーは在る");
-        assert_eq!(key.read_string("NextfilerNoSuchValue"), None);
-        assert_eq!(key.read_dword("NextfilerNoSuchValue"), None);
-        assert_eq!(key.read_binary("NextfilerNoSuchValue"), None);
+        assert_eq!(key.read_string("NextFilerNoSuchValue"), None);
+        assert_eq!(key.read_dword("NextFilerNoSuchValue"), None);
+        assert_eq!(key.read_binary("NextFilerNoSuchValue"), None);
     }
 
     /// 空の値名でキーの**既定値**が読めること。`preview_resolver` の CLSID 解決はこの規約に
@@ -234,6 +234,6 @@ mod tests {
             !enum_subkeys(HKEY_CLASSES_ROOT, "").is_empty(),
             "HKCR 直下は非空"
         );
-        assert!(enum_subkeys(HKEY_CLASSES_ROOT, "NoSuchKey\\Nextfiler\\Test").is_empty());
+        assert!(enum_subkeys(HKEY_CLASSES_ROOT, "NoSuchKey\\NextFiler\\Test").is_empty());
     }
 }

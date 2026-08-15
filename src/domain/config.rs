@@ -1262,7 +1262,7 @@ pub struct OneDriveConfig {
 /// Google Drive の OAuth クライアント情報（Bring-your-own credentials）。
 ///
 /// Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に
-/// `client_secret` が必須なため secret をドロップできない。Nextfiler は公式 secret を
+/// `client_secret` が必須なため secret をドロップできない。NextFiler は公式 secret を
 /// 同梱せず、ユーザーが自分の GCP プロジェクトで発行した `client_id` / `client_secret` を
 /// 登録する方式を採る。
 ///
@@ -1298,7 +1298,7 @@ pub struct DropboxConfig {
 /// Box の OAuth クライアント情報（Bring-your-own credentials）。
 ///
 /// Box の OAuth 2.0 は token 交換に `client_secret` が必須（confidential client）で
-/// PKCE 非対応のため secret をドロップできない。Nextfiler は公式 secret を同梱せず、
+/// PKCE 非対応のため secret をドロップできない。NextFiler は公式 secret を同梱せず、
 /// ユーザーが自分の Box アプリで発行した `client_id` / `client_secret` を登録する方式を採る。
 ///
 /// `client_id` は公開識別子のため config.toml に平文で保存するが、`client_secret` は

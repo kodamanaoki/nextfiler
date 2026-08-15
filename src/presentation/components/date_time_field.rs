@@ -43,7 +43,7 @@ use state::FieldState;
 /// 既定の書式。`set_format` が来るまでこれで描く。
 const DEFAULT_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
 
-const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerDateTimeField");
+const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerDateTimeField");
 
 /// 自前描画の日時入力欄。
 pub struct DateTimeField {
