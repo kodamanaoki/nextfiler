@@ -1027,6 +1027,16 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 各パネルは右ペインに重ねて生成され、選択中のものだけを `ShowWindow` で表示する。
 レイアウト定数（ダイアログサイズ・左ペイン幅など）は `layout.rs` に集約され、DPI に応じてスケールする。
 
+入れ物を作るのは `DialogState::create_panel_container` **1 か所だけ**で、そこで
+`ControlBuilder::hosts_controls()`（`WS_EX_CONTROLPARENT`）を付ける。これが無いと、パネル内の
+コントロールは `WS_TABSTOP` を持っていても `GetNextDlgTabItem` の候補に入らず、Tab が OK と
+キャンセルだけを行き来する（#1681。決まりの全体は [UI仕様](../ui/layout.md) の
+「パス入力ダイアログ」節にまとめてある）。
+選択されていないカテゴリのコントロールが巡回に混ざらないのは、**不可視の入れ物には巡回が
+降りない**ため——`switch_panel` の `ShowWindow` にそのまま乗っている。到達性は
+`settings_dialog.rs` と `panel_display.rs` / `panel_theme.rs` のテストが実物の `HWND` で測る
+（`panel::test_support::PanelHost` が production と同じ入れ物を建てる）。
+
 ### 3.2 各パネルの責務
 
 各パネルは `panel.rs` の `SettingsPanel` トレイトを実装し、自身のコントロール HWND を内部に

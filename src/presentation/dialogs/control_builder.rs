@@ -1,6 +1,7 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_CONTROLPARENT,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -128,6 +129,20 @@ impl ControlBuilder {
     /// `WS_TABSTOP` が付く）。理由を選ぶことで、意図的な離脱と付け忘れを読み分けられる。
     pub fn no_tab_stop(mut self, reason: NoTabStop) -> Self {
         self.no_tab_stop = Some(reason);
+        self
+    }
+
+    /// 子コントロールを載せる入れ物として作る（`WS_EX_CONTROLPARENT`）。
+    ///
+    /// `IsDialogMessageW` は非ダイアログ窓では `GetNextDlgTabItem` で巡回するが、この拡張
+    /// スタイルを持たない子の**さらに子**へは降りない。宣言し忘れると、載せたコントロールは
+    /// `WS_TABSTOP` を持っていても巡回の候補に入らない——**付け忘れではなく到達経路の問題**
+    /// なので、外し方（[`no_tab_stop`](Self::no_tab_stop)）とは別に入れ物側で 1 回宣言する
+    /// （#1681）。
+    ///
+    /// 入れ物自身は巡回に入らない（既定クラスの STATIC に `WS_TABSTOP` は付かない）。
+    pub fn hosts_controls(mut self) -> Self {
+        self.ex_style |= WS_EX_CONTROLPARENT;
         self
     }
 
@@ -343,6 +358,51 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(host);
         }
+    }
+
+    /// 入れ物に載せた子へ、ダイアログ本体から `GetNextDlgTabItem` が届くか。
+    ///
+    /// 測るのは**スタイルビットではなく到達可能性**。#1681 の子は `WS_TABSTOP` を持っていた
+    /// のに巡回へ入らなかったので、ビットを見るだけの検査では素通りする。
+    fn child_of_container_is_reachable(declare: bool) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetNextDlgTabItem;
+
+        let host = host();
+        // 巡回の起点。入れ物より前に作る（Z オーダー＝巡回順）。
+        let start = build_on(host, w!("EDIT"));
+
+        let mut container = ControlBuilder::new(host, 96).rect(0, 0, 300, 200);
+        if declare {
+            container = container.hosts_controls();
+        }
+        let container = container.build().expect("入れ物を作れない");
+        let child = build_on(container, w!("BUTTON"));
+
+        let next =
+            unsafe { GetNextDlgTabItem(host, Some(start), false) }.expect("巡回先を取れない");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+        next == child
+    }
+
+    /// #1681 の再現。入れ物が名乗らないと、載せたコントロールは巡回から丸ごと落ちる。
+    #[test]
+    fn a_container_that_does_not_declare_itself_hides_its_children() {
+        assert!(
+            !child_of_container_is_reachable(false),
+            "宣言なしで孫へ届いてしまう（この前提が崩れたら hosts_controls は不要になる）"
+        );
+    }
+
+    /// `hosts_controls()` を書けば、入れ物の中のコントロールが巡回に入る。
+    #[test]
+    fn a_container_that_declares_itself_exposes_its_children() {
+        assert!(
+            child_of_container_is_reachable(true),
+            "hosts_controls() を付けても孫へ届かない"
+        );
     }
 
     /// 自動付与は `.style()` で渡したビットを消さない。`WS_GROUP` が落ちるとラジオ群の

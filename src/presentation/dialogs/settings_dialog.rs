@@ -86,6 +86,37 @@ impl DialogState {
         }
     }
 
+    /// カテゴリパネルの入れ物を 1 つ作る。
+    ///
+    /// **入れ物を作るのはここだけ**にしてある。`hosts_controls()` が要点で、付けないと
+    /// パネル内のコントロールは `WS_TABSTOP` を持っていても `GetNextDlgTabItem` の候補に
+    /// 入らず、Tab が OK とキャンセルだけを行き来する（#1681）。付け忘れではなく到達経路の
+    /// 問題なので、スタイルを 1 つずつ見ても気付けない——縛りは
+    /// `the_controls_inside_a_panel_container_join_the_tab_cycle` が実物の HWND で掛ける。
+    ///
+    /// `rect` はスケール済みの座標・サイズ。`visible` は起動時に見えているカテゴリだけ真で、
+    /// 以降の切替は `switch_panel` の `ShowWindow` が行う。
+    fn create_panel_container(
+        window: HWND,
+        dpi: u32,
+        panel_id: i32,
+        rect: (i32, i32, i32, i32),
+        visible: bool,
+    ) -> anyhow::Result<HWND> {
+        let style = if visible {
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
+        } else {
+            WS_CHILD | WS_CLIPSIBLINGS
+        };
+
+        ControlBuilder::new(window, dpi)
+            .hosts_controls()
+            .style(style)
+            .rect_raw(rect.0, rect.1, rect.2, rect.3)
+            .id(panel_id)
+            .build()
+    }
+
     /// ツリー・各カテゴリパネルを生成する。
     /// 戻り値: (ツリーの HWND, インデックス順のパネル群)。
     fn create_controls(
@@ -133,20 +164,14 @@ impl DialogState {
         // `CATEGORIES` の並び順そのもの。
         let mut containers: Vec<HWND> = Vec::with_capacity(CATEGORIES.len());
         for i in 0..CATEGORIES.len() {
-            let panel_id = ID_PANEL_BASE + i as i32;
             // 起動時に見えているのは先頭カテゴリのパネル（`current_panel` の初期値と対応）。
-            let style = if i == 0 {
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
-            } else {
-                WS_CHILD | WS_CLIPSIBLINGS
-            };
-            containers.push(
-                ControlBuilder::new(window, dpi)
-                    .style(style)
-                    .rect_raw(right_x, 0, right_w, right_h)
-                    .id(panel_id)
-                    .build()?,
-            );
+            containers.push(Self::create_panel_container(
+                window,
+                dpi,
+                ID_PANEL_BASE + i as i32,
+                (right_x, 0, right_w, right_h),
+                i == 0,
+            )?);
         }
 
         // ツリーノード挿入。親は `CATEGORIES` 上で必ず自分より前に定義されている
@@ -540,5 +565,46 @@ impl SettingsDialog {
         let _ = unsafe { Rc::from_raw(state_ptr) };
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use panel::test_support::PanelHost;
+
+    /// パネル内のコントロールを引くための id（実物のパネルとは無関係の任意の値）。
+    const ID_PROBE: i32 = 1;
+
+    /// #1681: パネル内のコントロールが Tab 巡回に入る。
+    ///
+    /// 測るのは**スタイルビットではなく到達可能性**——欠けていたときも子は `WS_TABSTOP` を
+    /// 持っていたので、ビットを 1 つずつ見る検査では素通りする。
+    #[test]
+    fn the_controls_inside_a_panel_container_join_the_tab_cycle() {
+        let host = PanelHost::visible();
+        let control = host.add_control(w!("BUTTON"), ID_PROBE);
+
+        assert_eq!(
+            host.next_tab_item(host.start()),
+            control,
+            "パネル内のコントロールへ Tab が届かない"
+        );
+    }
+
+    /// 隠れているカテゴリのコントロールは巡回に混ざらない。`switch_panel` は入れ物ごと
+    /// `ShowWindow` するので、**不可視の入れ物には降りない**という性質にそのまま乗っている。
+    /// 乗っている以上、性質のほうを固定しておく。
+    #[test]
+    fn a_hidden_panel_keeps_its_controls_out_of_the_cycle() {
+        let host = PanelHost::hidden();
+        let control = host.add_control(w!("BUTTON"), ID_PROBE);
+
+        let next = host.next_tab_item(host.start());
+        assert_ne!(
+            next, control,
+            "隠れたパネルのコントロールが巡回に入っている"
+        );
+        assert_eq!(next, host.start(), "巡回先が起点へ折り返さない");
     }
 }

@@ -74,3 +74,133 @@ impl SettingsPanel for EmptyPanel {
         self.container
     }
 }
+
+#[cfg(test)]
+pub mod test_support {
+    //! パネルのキーボード到達性を**実物の HWND** で測るための足場（#1681）。
+    //!
+    //! 入れ物は production と同じ [`DialogState::create_panel_container`] で作る。テスト側で
+    //! `ControlBuilder` を組み直すと、そこだけ正しく作られてしまい「実装から
+    //! `hosts_controls()` を落としても緑」になる（#1667 で踏んだ、門番をモックが肩代わりする形）。
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetDlgItem, GetNextDlgGroupItem, GetNextDlgTabItem,
+        WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+    };
+    use windows::core::{PCWSTR, w};
+
+    use crate::presentation::dialogs::control_builder::ControlBuilder;
+    use crate::presentation::dialogs::settings_dialog::layout::ID_PANEL_BASE;
+
+    /// ダイアログ本体・巡回の起点・カテゴリパネルの入れ物を建てた検証用の窓。
+    ///
+    /// 本体が登録クラスでないのは実物と同じで、`IsDialogMessageW` が見るのはクラスではなく
+    /// 子のスタイルなのでこれで足りる。
+    pub struct PanelHost {
+        host: HWND,
+        start: HWND,
+        container: HWND,
+    }
+
+    impl PanelHost {
+        /// 表示中のカテゴリ相当。
+        pub fn visible() -> Self {
+            Self::build(true)
+        }
+
+        /// 選択されていないカテゴリ相当（入れ物が不可視）。
+        pub fn hidden() -> Self {
+            Self::build(false)
+        }
+
+        fn build(visible: bool) -> Self {
+            let host = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR::null(),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    0,
+                    0,
+                    600,
+                    500,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("検証用ウィンドウを作れない");
+
+            // 巡回の起点。入れ物より前に作る（Z オーダーが巡回順）。実物ではカテゴリツリーが
+            // この位置に来る。
+            let start = ControlBuilder::new(host, 96)
+                .class(w!("EDIT"))
+                .rect(0, 0, 80, 24)
+                .build()
+                .expect("起点のコントロールを作れない");
+
+            let container = super::super::DialogState::create_panel_container(
+                host,
+                96,
+                ID_PANEL_BASE,
+                (100, 0, 480, 460),
+                visible,
+            )
+            .expect("パネルの入れ物を作れない");
+
+            Self {
+                host,
+                start,
+                container,
+            }
+        }
+
+        /// パネル生成関数へ渡す親。
+        pub fn container(&self) -> HWND {
+            self.container
+        }
+
+        /// 巡回の起点（実物のカテゴリツリーに相当）。
+        pub fn start(&self) -> HWND {
+            self.start
+        }
+
+        /// 入れ物に載っているコントロールを id で引く。
+        pub fn control(&self, id: i32) -> HWND {
+            unsafe { GetDlgItem(Some(self.container), id) }
+                .unwrap_or_else(|_| panic!("id={id} のコントロールが入れ物に無い"))
+        }
+
+        /// 入れ物へコントロールを 1 つ足す（パネルを作らずに到達性だけ測るとき用）。
+        pub fn add_control(&self, class: PCWSTR, id: i32) -> HWND {
+            ControlBuilder::new(self.container, 96)
+                .class(class)
+                .rect(0, 0, 80, 24)
+                .id(id)
+                .build()
+                .expect("コントロールを作れない")
+        }
+
+        /// `IsDialogMessageW` が Tab の行き先を決めるのに使うのと同じ関数。
+        pub fn next_tab_item(&self, from: HWND) -> HWND {
+            unsafe { GetNextDlgTabItem(self.host, Some(from), false) }.expect("巡回先を取れない")
+        }
+
+        /// `IsDialogMessageW` が矢印キーの行き先を決めるのに使うのと同じ関数。
+        pub fn next_group_item(&self, from: HWND) -> HWND {
+            unsafe { GetNextDlgGroupItem(self.host, Some(from), false) }
+                .expect("群内の移動先を取れない")
+        }
+    }
+
+    impl Drop for PanelHost {
+        fn drop(&mut self) {
+            // 子ごと破棄する。assert で落ちても窓が残らないように Drop に置く。
+            unsafe {
+                let _ = DestroyWindow(self.host);
+            }
+        }
+    }
+}
