@@ -29,7 +29,16 @@ use common::{lex, line_of, rel, rust_files};
 const OWNER: &str = "src/infrastructure/http_client.rs";
 
 /// `Client` を作る呼び出しの形。`reqwest::` が前置されていてもいなくても拾う。
-const NEEDLES: &[&str] = &["Client::new(", "Client::builder("];
+///
+/// `Client::builder()` だけ塞いでも `ClientBuilder::new()` が同じ物を返すので、
+/// **同じ結果になる綴りを全部並べる**。`Default` 実装も `new()` へ委譲している。
+const NEEDLES: &[&str] = &[
+    "Client::new(",
+    "Client::builder(",
+    "Client::default(",
+    "ClientBuilder::new(",
+    "ClientBuilder::default(",
+];
 
 /// `masked` から違反位置を列挙する。`Client` の直前が識別子の一部なら別の型とみなす。
 fn client_constructions(masked: &str) -> Vec<usize> {
@@ -90,6 +99,10 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "let c = reqwest::Client::new();",
         "let c = reqwest::Client::builder().build();",
         "use reqwest::Client;\nlet c = Client::builder().build();",
+        // `Client::builder()` と同じ物を返す綴り
+        "let c = reqwest::ClientBuilder::new().build();",
+        "let c = reqwest::ClientBuilder::default().build();",
+        "let c = reqwest::Client::default();",
     ] {
         assert!(
             !client_constructions(&lex(bad).masked).is_empty(),
@@ -104,6 +117,7 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         // 別の型。`Client` の直前が識別子の一部。
         "let c = S3Client::new(endpoint, credentials);",
         "let c = WebDavClient::builder();",
+        "let c = GraphClientBuilder::new();",
         // 説明としてコメントに書いた例（`lex` が潰す）
         "// reqwest::Client::new() を直に呼ばないこと",
         "let msg = \"reqwest::Client::builder()\";",

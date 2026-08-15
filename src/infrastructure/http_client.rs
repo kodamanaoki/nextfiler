@@ -83,7 +83,8 @@ fn retry_policy() -> reqwest::retry::Builder {
 /// `retry::for_host` の scope をホスト非依存にするための番人。
 ///
 /// 相手はクラウド各社・WebDAV・S3 互換・テストのモックと開きがあり、ホストで絞る意味が
-/// 無い。`Scope` トレイトは実装できない（引数型が非公開）ので、常に真の比較子を渡す。
+/// 無い。`retry::scope::Scope` を自前で実装するには `http` クレートを直接の依存に足して
+/// 引数型を書く必要があるので、依存を増やさずに済む「常に真の比較子」を渡す。
 struct AnyHost;
 
 impl PartialEq<&str> for AnyHost {
@@ -169,21 +170,21 @@ mod tests {
         assert!(is_transient_local_socket_error(Some(&e)));
     }
 
+    /// 拾わない側も、合成した `ErrorKind` ではなく OS が実際に返す番号で押さえる。
+    ///
+    /// - `WSAECONNREFUSED` (10061) — 相手が居ない。再試行しても居ないままで、失敗を待つ
+    ///   側のテストが上限回数ぶん待たされる。
+    /// - `WSAETIMEDOUT` (10060) — 相手が応答しない。**接続段階なので再送自体は安全だが**、
+    ///   到達不能なホストを指定した利用者の待ち時間が上限回数ぶん延びるので入れない。
     #[test]
-    fn a_refused_connection_is_not_transient() {
-        let e = wrap(3, io::Error::from(io::ErrorKind::ConnectionRefused));
-        assert!(!is_transient_local_socket_error(Some(&e)));
-    }
-
-    /// 相手が居ない側の代表として、実際に接続を拒否させて生のエラーで測る。
-    /// 合成した `ErrorKind` だけで塞ぐと、OS が返す番号が違ったときに素通しする。
-    #[test]
-    fn a_real_refused_connection_is_not_transient() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        drop(listener);
-        let err = std::net::TcpStream::connect(addr).expect_err("誰も待っていない");
-        assert!(!is_transient_local_socket_error(Some(&err)));
+    fn errors_from_the_far_end_are_not_transient() {
+        for code in [10061, 10060] {
+            let e = wrap(3, io::Error::from_raw_os_error(code));
+            assert!(
+                !is_transient_local_socket_error(Some(&e)),
+                "os error {code} を一過性として拾っている"
+            );
+        }
     }
 
     #[test]
