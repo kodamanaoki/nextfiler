@@ -927,7 +927,7 @@ const PROP_RADIO_OLD_PROC: PCWSTR = w!("nextfiler_dlg_radio_old_proc");
 /// ここへ `is_dark` を持ち込むと同じ条件が 2 か所に増える。
 fn needs_own_label(class: &str, style: u32) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_PUSHLIKE, BS_RADIOBUTTON, BS_TYPEMASK,
+        BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_MULTILINE, BS_PUSHLIKE, BS_RADIOBUTTON, BS_TYPEMASK,
     };
 
     if !class.eq_ignore_ascii_case("BUTTON") {
@@ -936,10 +936,11 @@ fn needs_own_label(class: &str, style: u32) -> bool {
     // 押しボタンとして描かれるラジオ（`BS_PUSHLIKE`）は `BP_PUSHBUTTON` パートで描かれ、
     // そちらはテーマが文字色を持つ（実測 `#FFFFFF`）ので触らない。
     //
-    // グリフを右へ置く形（`BS_LEFTTEXT`）も外す。[`paint_radio`] はグリフ左・ラベル右の
-    // 配置しか組まないので、引き受けると色が直る代わりに並びが崩れる。アプリのラジオ 12 個は
-    // どれもこの形を使っておらず、使い出したらここと [`paint_radio`] を対で足すことになる。
-    if style & (BS_PUSHLIKE as u32 | BS_LEFTTEXT as u32) != 0 {
+    // **[`paint_radio`] が組めない配置も外す**——グリフを右へ置く `BS_LEFTTEXT` と、ラベルを
+    // 折り返す `BS_MULTILINE`。引き受けると色が直る代わりに並びが崩れる（前者は左右が逆、
+    // 後者は 1 行に潰れて切れる）ので、色より配置を優先して既定描画へ残す。アプリのラジオ
+    // 12 個はどれもこの形を使っておらず、使い出したらここと [`paint_radio`] を対で足すことになる。
+    if style & (BS_PUSHLIKE as u32 | BS_LEFTTEXT as u32 | BS_MULTILINE as u32) != 0 {
         return false;
     }
     matches!(
@@ -1555,8 +1556,8 @@ mod tests {
     #[test]
     fn only_radio_buttons_draw_their_own_label() {
         use windows::Win32::UI::WindowsAndMessaging::{
-            BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_PUSHBUTTON, BS_PUSHLIKE,
-            BS_RADIOBUTTON,
+            BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_MULTILINE, BS_PUSHBUTTON,
+            BS_PUSHLIKE, BS_RADIOBUTTON,
         };
 
         let radio = BS_AUTORADIOBUTTON as u32;
@@ -1565,8 +1566,10 @@ mod tests {
         // 押しボタンとして描かれるラジオは `BP_PUSHBUTTON` パートで描かれ、そちらはテーマが
         // 文字色を持つ。奪うと押しボタンの見た目を自前で作り直す羽目になる。
         assert!(!needs_own_label("BUTTON", radio | BS_PUSHLIKE as u32));
-        // グリフ右・ラベル左の並びは `paint_radio` が組めない。色より並びのほうが壊れる。
+        // グリフ右・ラベル左の並びも、折り返しも `paint_radio` が組めない。
+        // 色より並びのほうが壊れるので引き受けない。
         assert!(!needs_own_label("BUTTON", radio | BS_LEFTTEXT as u32));
+        assert!(!needs_own_label("BUTTON", radio | BS_MULTILINE as u32));
         // チェックボックスと押しボタンはテーマの文字色が効いている（#1671 の症状が出ない側）。
         assert!(!needs_own_label("BUTTON", BS_AUTOCHECKBOX as u32));
         assert!(!needs_own_label("BUTTON", BS_PUSHBUTTON as u32));
