@@ -1,4 +1,4 @@
-# Nextfiler 設定ファイルのサンプル
+# NextFiler 設定ファイルのサンプル
 #
 # このファイルをコピーして `config.toml` にリネームし、`nextfiler.exe` と同じ
 # ディレクトリに置くと読み込まれます（`config.toml` は .gitignore 済みで、
@@ -147,7 +147,7 @@ mode = "system"
 # SharePoint（Microsoft 365）
 [sharepoint]
 # Azure に独自のアプリを登録した場合のみ client_id を設定します。
-# この行をコメントのままにする（または空文字にする）と Nextfiler 既定の
+# この行をコメントのままにする（または空文字にする）と NextFiler 既定の
 # パブリッククライアントが使われます。
 # client_id = "YOUR_AZURE_APP_CLIENT_ID"
 # tenant_id は未設定・空だと "common"（マルチテナント）で動作します。
@@ -179,7 +179,7 @@ mode = "system"
 # Dropbox（パブリッククライアント + PKCE）
 # App Console で取得した App key を client_id に設定します。
 # PKCE フローのため App secret は不要です（config.toml にも持ちません）。
-# この行をコメントのまま（キー自体を書かない）にすると Nextfiler 既定の client_id が
+# この行をコメントのまま（キー自体を書かない）にすると NextFiler 既定の client_id が
 # 使われます。空文字 "" は既定へフォールバックしないため設定しないでください。
 [dropbox]
 # client_id = "YOUR_DROPBOX_APP_KEY"
@@ -192,7 +192,7 @@ mode = "system"
 # client_secret は config.toml には書きません。設定ダイアログから入力すると
 # DPAPI で暗号化したファイルに保存されます。
 # Developer Console には redirect URI として "http://localhost:48485" を登録してください
-# （Box は redirect URI をポート含め完全一致で照合するため、Nextfiler は Box 用に
+# （Box は redirect URI をポート含め完全一致で照合するため、NextFiler は Box 用に
 # 固定ポート 48485 を使用します）。
 [box]
 # client_id = "YOUR_BOX_CLIENT_ID"

@@ -1,4 +1,4 @@
-//! 外部（Explorer 等）→ Nextfiler ドロップ（#588）。
+//! 外部（Explorer 等）→ NextFiler ドロップ（#588）。
 //!
 //! 各アイテムビュー（リストペイン／ツリー）の HWND に `RegisterDragDrop` で登録する
 //! `IDropTarget` 実装。`CF_HDROP` で渡されるローカルパス群を、宛先ビュー上の座標から解決した
@@ -42,7 +42,7 @@ pub struct ExternalDropTarget {
     /// ドラッグ中のソースパス群（`CF_HDROP` 由来。非ファイルドラッグ時は空）。
     paths: RefCell<Vec<PathBuf>>,
     /// OS 標準ドラッグ画像（半透明サムネイル）の描画を担うシェルヘルパー（#590）。生成失敗時は
-    /// `None`（画像なしで動作する）。ソース側（Explorer や Nextfiler の `IDragSourceHelper`）が
+    /// `None`（画像なしで動作する）。ソース側（Explorer や NextFiler の `IDragSourceHelper`）が
     /// `IDataObject` に仕込んだ画像ビットを、`DragEnter`/`Over`/`Leave`/`Drop` の委譲で OS に
     /// 描かせる。
     helper: Option<IDropTargetHelper>,
@@ -50,7 +50,7 @@ pub struct ExternalDropTarget {
     /// `MK_RBUTTON` を見たら立てる。`Drop` でこれが立っていればコピー/移動/ショートカットのメニューを
     /// 出す。`DragLeave`/`Drop` 完了で false へ戻す。
     right_drag: std::cell::Cell<bool>,
-    /// このドラッグが「Nextfiler 自身が起こした仮想ファイルドラッグ」（クラウド/アーカイブ→外部,
+    /// このドラッグが「NextFiler 自身が起こした仮想ファイルドラッグ」（クラウド/アーカイブ→外部,
     /// #597）か。`CF_HDROP` が無く実体パスを持たないため、内部ペインへのドロップ時はソースを
     /// アクティブペインの選択として `handle_internal_drop`（クロス FS 転送）へ合流させる。
     virtual_drag: std::cell::Cell<bool>,

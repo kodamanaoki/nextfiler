@@ -5,7 +5,7 @@
 `TabControl` は Win32 カスタムコントロールとして自前実装したタブバーです。
 OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
-- **ウィンドウクラス名:** `NextfilerTabBar`
+- **ウィンドウクラス名:** `NextFilerTabBar`
 - **ウィンドウスタイル:** `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`
 - **実装ファイル:** `src/presentation/components/tab_control.rs` と同名サブディレクトリ
   - `tab_control.rs` … ウィンドウ生成・`wnd_proc` のディスパッチ・`TabControlOperation` 実装
@@ -375,7 +375,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 `WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`MainWindow::run`）が `tab_control::retarget_wheel` で宛先を振り替えます。
 
-- 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextfilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
+- 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextFilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
 - バー側の `handle_mouse_wheel` は `scroll::wheel_delta` で送り量と端数（`wheel_accum`）を出します
 
 ---

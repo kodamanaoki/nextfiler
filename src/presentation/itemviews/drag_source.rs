@@ -1,4 +1,4 @@
-//! Nextfiler → 外部（Explorer 等）／別ペインへのドラッグ（#589, #590）。
+//! NextFiler → 外部（Explorer 等）／別ペインへのドラッグ（#589, #590）。
 //!
 //! ドラッグ元（アクティブペインの現在ディレクトリ）の `IShellFolder` から選択ファイルの
 //! **シェル製 `IDataObject`** を取得し（`GetUIObjectOf`）、`SHDoDragDrop` で起動する。シェル製の
@@ -14,7 +14,7 @@
 //! `drag_source_local_paths` で保証）。クラウド／アーカイブ等の非ローカルは遅延レンダリングの
 //! 独自 `IDataObject`（[`super::virtual_data_object`], #597）で外部・内部ドロップを処理する。
 //!
-//! 内部（Nextfiler 自身のビュー）へのドロップは Phase 2（#588）の登録済み `IDropTarget` が処理し、
+//! 内部（NextFiler 自身のビュー）へのドロップは Phase 2（#588）の登録済み `IDropTarget` が処理し、
 //! move でも `DROPEFFECT_COPY` を返すため、本モジュールの元削除（move 判定）とは二重にならない。
 
 use std::path::{Path, PathBuf};
@@ -103,7 +103,7 @@ fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
 /// 権威ある経路）。あればこれを最優先し、無いときだけ `returned`（`SHDoDragDrop` の返却
 /// `DROPEFFECT`）へフォールバックする。`MOVE`（通常 move＝ターゲットがコピー済みで source 削除が
 /// 必要）のときだけ `true`。`NONE`（最適化 move＝ターゲットが元削除済み・またはキャンセル）／
-/// `COPY` は削除しない（誤削除＝データ損失を防ぐ）。内部（Nextfiler）へのドロップは `IDropTarget`
+/// `COPY` は削除しない（誤削除＝データ損失を防ぐ）。内部（NextFiler）へのドロップは `IDropTarget`
 /// が `COPY` を返すため `false`。
 fn should_delete_source(returned: DROPEFFECT, performed: Option<DROPEFFECT>) -> bool {
     performed.unwrap_or(returned) == DROPEFFECT_MOVE
@@ -120,7 +120,7 @@ pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>], right: bool) -> boo
         return false;
     };
     // 右ボタンドラッグなら右ボタン解放でドロップ確定。ドロップ先がメニュー（コピー/移動/ショートカット）
-    // を出す（外部は Explorer、Nextfiler は ExternalDropTarget が表示, #590）。
+    // を出す（外部は Explorer、NextFiler は ExternalDropTarget が表示, #590）。
     let source = make_drop_source(right);
 
     let Ok(effect) = (unsafe {

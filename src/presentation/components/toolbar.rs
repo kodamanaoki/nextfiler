@@ -46,7 +46,7 @@ pub use commands::CommandContext;
 use state::{ButtonItem, ButtonLayout, CommandBarState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
-const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerCommandBar");
+const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerCommandBar");
 
 /// hover のフェード（#682）を進める `SetTimer` の ID。このバーが張る唯一のタイマー。
 const HOVER_FADE_TIMER_ID: usize = 1;

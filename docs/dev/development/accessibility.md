@@ -23,10 +23,10 @@ NextFiler の主要なコントロールは Win32 の標準コントロールで
 | 表示 | 実体 | クラス |
 | --- | --- | --- |
 | ファイル一覧 / フォルダーツリー | 自前描画・行は子ウィンドウを持たない | `NextFilerItemListView` |
-| コマンドバー | 自前描画・ボタンは子ウィンドウを持たない | `NextfilerCommandBar` |
-| タブバー | 同上 | `NextfilerTabBar` |
-| パンくず | 同上 | `NextfilerBreadcrumbBar` |
-| ドライブバー | 同上（ドロップダウンは `TrackPopupMenu`） | `NextfilerDriveBar` |
+| コマンドバー | 自前描画・ボタンは子ウィンドウを持たない | `NextFilerCommandBar` |
+| タブバー | 同上 | `NextFilerTabBar` |
+| パンくず | 同上 | `NextFilerBreadcrumbBar` |
+| ドライブバー | 同上（ドロップダウンは `TrackPopupMenu`） | `NextFilerDriveBar` |
 | アドレスバー | 標準 `COMBOBOX` | — |
 | ステータスバー | 標準 `msctls_statusbar32` | — |
 | ダイアログ | 標準 `BUTTON` / `EDIT` / `STATIC` / `SysListView32` | — |

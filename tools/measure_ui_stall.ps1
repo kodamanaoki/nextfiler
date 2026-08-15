@@ -64,7 +64,7 @@ Add-Type -Namespace NfStall -Name Win32 -MemberDefinition @'
 # 「他のインスタンスがいないか」を数えるための共通処理。単一インスタンス IPC (#487) により
 # 2 個目の起動は引数を先行インスタンスへ転送して即座に終了するため、計測中に他セッションの
 # NextFiler が現れると「起動したのに窓が出ない」「別プロセスの窓を測る」が起きる。
-function Get-NextfilerProcesses {
+function Get-NextFilerProcesses {
     @(Get-Process -Name nextfiler -ErrorAction SilentlyContinue)
 }
 
@@ -90,7 +90,7 @@ $windowMs = $null
 if ($AttachPid -eq 0) {
     if (-not (Test-Path $Exe)) { throw "exe not found: $Exe (run 'cargo build' first)" }
 
-    $existing = Get-NextfilerProcesses
+    $existing = Get-NextFilerProcesses
     if ($existing.Count -gt 0) {
         throw ("a NextFiler instance is already running (PID: {0}). " -f ($existing.Id -join ', ') +
                'Launching another would forward its args to that instance and exit. ' +
@@ -138,7 +138,7 @@ while ([DateTime]::UtcNow -lt $deadline) {
     }
     # 毎サンプルで他インスタンスの不在を確かめる。単一インスタンス IPC の転送が挟まると
     # 「自分が起動したのではないプロセス」を測ることになり、計測が汚染される (#1198)。
-    $others = @(Get-NextfilerProcesses | Where-Object { $_.Id -ne $targetPid })
+    $others = @(Get-NextFilerProcesses | Where-Object { $_.Id -ne $targetPid })
 
     $atMs = $origin.Elapsed.TotalMilliseconds
     $result = [IntPtr]::Zero

@@ -30,7 +30,7 @@ mod state;
 use state::{TabItem, TabState};
 
 /// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
-const CLASS_NAME: windows::core::PCWSTR = w!("NextfilerTabBar");
+const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerTabBar");
 
 /// 読み込み中スピナー（#679）を回す `SetTimer` の ID。
 const SPINNER_TIMER_ID: usize = 1;

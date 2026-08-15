@@ -14,12 +14,12 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | --- | --- | --- | --- | --- |
 | ListView | `itemviews/item_list_view.rs` | [listview.md](listview.md) | 自前 `NextFilerItemListView`（リストモード） | `ListViewOperation` |
 | TreeView | `itemviews/item_list_view.rs` | [treeview.md](treeview.md) | 自前 `NextFilerItemListView`（ツリーモード） | `TreeViewOperation` |
-| TabControl | `components/tab_control.rs` | [tab_control.md](tab_control.md) | 自前 `NextfilerTabBar` | `TabControlOperation` |
+| TabControl | `components/tab_control.rs` | [tab_control.md](tab_control.md) | 自前 `NextFilerTabBar` | `TabControlOperation` |
 | AddressBar（Omnibar #644） | `components/address_bar.rs` | [address_bar.md](address_bar.md) | システム `COMBOBOX`（`CBS_DROPDOWN` / `WS_BORDER` / `WS_VSCROLL`） | `AddressBarOperation` |
-| BreadcrumbBar（#676） | `components/breadcrumb_bar.rs` | [address_bar.md](address_bar.md) | 自前 `NextfilerBreadcrumbBar` | `BreadcrumbBarOperation` |
-| Toolbar＝コマンドバー（#677） | `components/toolbar.rs` | [toolbar.md](toolbar.md) | 自前 `NextfilerCommandBar` | `ToolbarOperation` |
-| DriveBar（#832） | `components/drive_bar.rs` | [drive_bar.md](drive_bar.md) | 自前 `NextfilerDriveBar` | `DriveBarOperation` |
-| HomeView（#681） | `components/home_view.rs` | [home_view.md](home_view.md) | 自前 `NextfilerHomeView`（`WS_CHILD` / `WS_VSCROLL`） | なし（ペインが直接保持） |
+| BreadcrumbBar（#676） | `components/breadcrumb_bar.rs` | [address_bar.md](address_bar.md) | 自前 `NextFilerBreadcrumbBar` | `BreadcrumbBarOperation` |
+| Toolbar＝コマンドバー（#677） | `components/toolbar.rs` | [toolbar.md](toolbar.md) | 自前 `NextFilerCommandBar` | `ToolbarOperation` |
+| DriveBar（#832） | `components/drive_bar.rs` | [drive_bar.md](drive_bar.md) | 自前 `NextFilerDriveBar` | `DriveBarOperation` |
+| HomeView（#681） | `components/home_view.rs` | [home_view.md](home_view.md) | 自前 `NextFilerHomeView`（`WS_CHILD` / `WS_VSCROLL`） | なし（ペインが直接保持） |
 | StatusBar | `components/status_bar.rs` | [status_bar.md](status_bar.md) | システム `STATUSCLASSNAMEW`（`CCS_NORESIZE`） | `StatusBarOperation` |
 | CloudStatusIcons | `components/cloud_status_icons.rs` | [status_bar.md](status_bar.md) | 独自クラス無し（ステータスバーのオーナードロー区画へ直接描画）＋ `TOOLTIPS_CLASS` | なし |
 | PreviewHost（#795） | `components/preview_host.rs` | — | 自前 `NextFilerPreviewHost`（`WS_CHILD`） | なし |
@@ -27,9 +27,9 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | InfoTip（#896） | `components/info_tip.rs` | — | 自前 `NextFilerInfoTip`（`WS_POPUP`） | なし |
 | PopupMenu（#853） | `components/popup_menu.rs`＋`components/menu_builder.rs` | [popup_menu.md](popup_menu.md) | 自前 `NextFilerPopupMenu`（`WS_POPUP` ×N） | なし（`MenuBuilder` が直接開く） |
 | Tooltip | `components/tooltip.rs` | [toolbar.md](toolbar.md) | システム `TOOLTIPS_CLASS` | なし |
-| DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextfilerDateTimeField` | `DateTimeFieldOperation` |
+| DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextFilerDateTimeField` | `DateTimeFieldOperation` |
 
-- ウィンドウクラス名はクラス登録時に渡している実文字列です。`Nextfiler*` と `NextFiler*` の綴りが混在しているため、参照するときは実体に合わせてください。
+- ウィンドウクラス名はクラス登録時に渡している実文字列で、すべて `NextFiler` 接頭辞に揃えてあります（#1662。綴りは `tests/product_name_test.rs` が機械で固定しています）。
 - **トレイトを実装していても差し替えられるとは限りません。** `Box<dyn ...>` として保持しているのは ListView / TreeView / TabControl / AddressBar / Toolbar の 5 つだけです。BreadcrumbBar・StatusBar・DateTimeField は保持側が具象型なので、トレイトはインターフェースの宣言にとどまり、テスト用モックへ差し替える余地はありません（DriveBar は `ToolbarOperation::get_drive_bar` が `&dyn DriveBarOperation` として公開するため、Toolbar ごと差し替えれば届きます）。
 
 ---

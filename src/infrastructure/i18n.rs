@@ -356,6 +356,35 @@ pub fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
     (occurrences, violations)
 }
 
+/// `text` の中で `name` を大小無視で探し、`(バイト位置, 実際の綴り)` を返す。
+///
+/// `to_lowercase()` した写しで位置を取ると、長さの変わる文字（`İ` など）が 1 つ入るだけで
+/// 以降の位置が元の文字列とずれる。元の文字列の上だけで見る。
+///
+/// # 誰が読むか
+///
+/// - `the_catalog_spells_the_product_name_the_same_way_everywhere`（このファイル）:
+///   カタログの**表示文字列**に出る製品名が [`APP_NAME`] と一致すること。
+/// - `the_product_name_is_spelled_one_of_three_ways`（`tests/product_name_test.rs`）:
+///   リポジトリ全体の綴りが 3 つの正形のどれかであること（#1662）。
+///
+/// 許される綴りは文脈で違う（カタログは [`APP_NAME`] のみ、リポジトリ全体は小文字・大文字も
+/// 正当）ので**方針は各検査が持つ**が、「どこに何と書かれているか」を読む部分を 2 つに割ると
+/// 片方だけ緩めてももう片方が緑のままになる（#1625 と同じ形）。読み手はここ 1 つに保つ。
+pub fn spellings_of<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
+    let mut out = Vec::new();
+    for at in 0..text.len() {
+        if !text.is_char_boundary(at) || !text.is_char_boundary(at + name.len()) {
+            continue;
+        }
+        let candidate = &text[at..at + name.len()];
+        if candidate.eq_ignore_ascii_case(name) {
+            out.push((at, candidate));
+        }
+    }
+    out
+}
+
 /// `text` に日本語の表示に使う文字（ひらがな・カタカナ・漢字・和文の約物・全角形）が
 /// 含まれるか。
 ///
@@ -441,7 +470,10 @@ pub(crate) mod menu_access_key {
 /// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
 #[cfg(test)]
 mod tests {
-    use super::{APP_NAME, JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, term_usage};
+    use super::{
+        APP_NAME, JA_DOC_TERMS, JA_TERMS, Localizations, contains_japanese, spellings_of,
+        term_usage,
+    };
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1087,34 +1119,16 @@ selected = { $n ->
         );
     }
 
-    /// `text` の中で `name` を大小無視で探し、`(バイト位置, 実際の綴り)` を返す。
-    ///
-    /// `to_lowercase()` した写しで位置を取ると、長さの変わる文字（`İ` など）が 1 つ入るだけで
-    /// 以降の位置が元の文字列とずれる。元の文字列の上だけで見る。
-    fn spellings_of<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
-        let mut out = Vec::new();
-        for at in 0..text.len() {
-            if !text.is_char_boundary(at) || !text.is_char_boundary(at + name.len()) {
-                continue;
-            }
-            let candidate = &text[at..at + name.len()];
-            if candidate.eq_ignore_ascii_case(name) {
-                out.push((at, candidate));
-            }
-        }
-        out
-    }
-
     /// カタログの表示文字列に出る製品名が [`APP_NAME`] と綴りまで一致すること（#1658）。
     ///
     /// 製品名は固有名詞なので変数にせず値へ直書きする規約（`ipc-forward-failed-message` /
     /// `settings-transfer-*` など 12 か所）。**書けるということは間違って書けるということ**で、
-    /// #1658 の OAuth 完了ページは実際に `Nextfiler`（小文字の f）と書かれていた。カタログの値は
-    /// 全部が表示文字列なので、ここは例外なく `APP_NAME` と一致してよい。
+    /// #1658 の OAuth 完了ページは実際に f が小文字で書かれていた。カタログの値は全部が
+    /// 表示文字列なので、ここは例外なく [`APP_NAME`] と一致してよい。
     ///
-    /// `src/` 全体には `NextfilerBreadcrumbBar` のようなウィンドウクラス名やクリップボード形式名
-    /// が別に 80 か所ほどあるが、あれは登録済みの識別子で表示文字列ではないため、この検査の
-    /// 対象にしない（別 Issue）。
+    /// リポジトリ全体の綴りは `tests/product_name_test.rs` が別に固定している（#1662）。
+    /// あちらは実行ファイル名やクレート名の小文字・環境変数名の大文字も正当と認めるため、
+    /// **「表示文字列は [`APP_NAME`] ちょうど」という強い規約はここでしか測れない**。
     #[test]
     fn the_catalog_spells_the_product_name_the_same_way_everywhere() {
         let mut occurrences = 0usize;

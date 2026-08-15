@@ -5,7 +5,7 @@
 //! # S3 にディレクトリは無い
 //!
 //! S3 のキー空間はフラットで、`photos/2026/a.jpg` は**1 本のキー**であって階層ではない。
-//! Nextfiler は `ListObjectsV2` に `delimiter=/` を渡したときの `CommonPrefixes` を
+//! NextFiler は `ListObjectsV2` に `delimiter=/` を渡したときの `CommonPrefixes` を
 //! フォルダーとして見せることで、通常の階層に見せている。
 //!
 //! そのため「フォルダー」には 2 種類ある:

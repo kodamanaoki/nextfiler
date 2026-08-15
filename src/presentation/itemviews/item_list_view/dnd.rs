@@ -101,7 +101,7 @@ fn clear_frozen_drag_source(view: HWND) {
     });
 }
 
-/// Nextfiler → 外部ドラッグ（#589 / #597）を試みる。ローカルソースは `CF_HDROP` でシェル製
+/// NextFiler → 外部ドラッグ（#589 / #597）を試みる。ローカルソースは `CF_HDROP` でシェル製
 /// `IDataObject`、非ローカル（クラウド/アーカイブ）は遅延レンダリングの独自 `IDataObject` で
 /// `DoDragDrop`（モーダル）を起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に
 /// 振り分けさせる。外部 move 確定なら元を削除する（ローカル＝完全削除 / クラウド＝delete ジョブ）。

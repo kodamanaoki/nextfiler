@@ -1266,7 +1266,7 @@ Copy-Item config.toml.example config.toml
 ```
 
 `config.toml.example` の `client_id` 行はすべて**コメントアウト済みの例**になっている。
-そのままコピーすると、SharePoint / OneDrive / Dropbox は Nextfiler 既定の `client_id` で動作し、
+そのままコピーすると、SharePoint / OneDrive / Dropbox は NextFiler 既定の `client_id` で動作し、
 Google Drive と Box は未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
 コメントを外して実値に置き換える。プレースホルダ文字列（`YOUR_...`）を有効化したままにすると、
 それが実際の `client_id` として送られてログインに失敗するため注意する。
@@ -1288,7 +1288,7 @@ Azure ポータルでアプリ（**パブリッククライアント**）を登�
 2. 「サポートされているアカウントの種類」で**任意の組織ディレクトリ＋個人の Microsoft アカウント**
    （マルチテナント）を選ぶと、`tenant_id` を `common` のまま運用できる。
 3. **リダイレクト URI** はプラットフォーム「**モバイルアプリケーションとデスクトップアプリケーション**」を
-   追加し、ループバック `http://localhost`（任意ポートのループバックを許可）を登録する。Nextfiler は
+   追加し、ループバック `http://localhost`（任意ポートのループバックを許可）を登録する。NextFiler は
    認証時に動的ポートで `http://localhost:{port}` を待ち受ける。
 4. 「認証」で**パブリッククライアントフロー（モバイルおよびデスクトップ）を許可**を有効にする
    （クライアントシークレットは作らない）。
@@ -1298,7 +1298,7 @@ Azure ポータルでアプリ（**パブリッククライアント**）を登�
    `common` で動作する。OneDrive for Business は `[sharepoint]` と同じ AuthService を共有するため、
    tenant は `[sharepoint].tenant_id` で決まる（[OAuth 仕様](../auth/oauth.md#tenant_id-の解決と配布既定)）。
 
-> `client_id` 未設定時は Nextfiler 既定のパブリッククライアントが使われるため、まず試すだけなら
+> `client_id` 未設定時は NextFiler 既定のパブリッククライアントが使われるため、まず試すだけなら
 > 設定なしでも動作する。独自アプリを使う場合のみ上記を登録する。
 
 ### 6.2 Google Drive

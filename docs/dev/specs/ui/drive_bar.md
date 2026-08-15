@@ -6,7 +6,7 @@
 
 以前は素の `WC_COMBOBOX`（`CBS_DROPDOWNLIST`）でしたが、ヘッダー帯へ Mica を広げた（#822）結果、システム COMBOBOX の描画がグラス面で退色したため、コマンドバー（#677）／パンくず（#676）と同じ流儀の自前描画ウィンドウへ置換しました（#832）。Mica 帯上で「不透明の島」（角丸フィールド）として描かれます。
 
-- **ウィンドウクラス:** 自前登録 `NextfilerDriveBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`）
+- **ウィンドウクラス:** 自前登録 `NextFilerDriveBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS`）
 - **実装ファイル:** `src/presentation/components/drive_bar.rs` ＋ `drive_bar/{state,layout,renderer,event_handler,capacity}.rs`
 
 ---
@@ -22,7 +22,7 @@ pub struct DriveBar {
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
-| `handle` | `HWND` | 自前ウィンドウクラス `NextfilerDriveBar` のハンドル |
+| `handle` | `HWND` | 自前ウィンドウクラス `NextFilerDriveBar` のハンドル |
 | `state` | `Box<DriveBarState>` | `GWLP_USERDATA` 経由で `wnd_proc` と共有する可変状態 |
 
 `DriveBarState` はドライブ一覧・選択・hover・フォーカス・配色・DPI・Mica 可否・フォント・空き容量ツールチップ（#881）を保持します。トレイトメソッドが `&self` のため、`drives` / `tooltip`（`RefCell`）と `selected` 他（`Cell`）は内部可変で持ちます（単一 UI スレッドで描画と更新が入れ子にならないため借用は競合しません）。

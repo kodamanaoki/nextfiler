@@ -2,7 +2,7 @@ use crate::domain::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// デフォルト Client ID（Nextfiler 公式）
+/// デフォルト Client ID（NextFiler 公式）
 ///
 /// パブリッククライアント（ネイティブ）＋PKCE 構成のため、`client_id` は公開識別子であり
 /// ソースへ埋め込んでも秘匿性の問題はない（`client_secret` は使用しない）。
@@ -233,7 +233,7 @@ impl AuthConfig {
     /// Google Drive 用 AuthConfig を生成する（Bring-your-own credentials）。
     ///
     /// Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に
-    /// `client_secret` が必須で、仕様上 secret をドロップできない。そのため Nextfiler は
+    /// `client_secret` が必須で、仕様上 secret をドロップできない。そのため NextFiler は
     /// 公式 secret を同梱せず、ユーザーが自分の GCP プロジェクトで発行した
     /// `client_id` / `client_secret` を登録する方式を採る。
     ///
@@ -253,7 +253,7 @@ impl AuthConfig {
     /// Box 用 AuthConfig を生成する（Bring-your-own credentials）。
     ///
     /// Box の OAuth 2.0 は confidential client（token 交換に `client_secret` 必須）で
-    /// PKCE 非対応のため、Google Drive と同じく secret をドロップできない。Nextfiler は
+    /// PKCE 非対応のため、Google Drive と同じく secret をドロップできない。NextFiler は
     /// 公式 secret を同梱せず、ユーザーが自分の Box アプリの `client_id` / `client_secret`
     /// を登録する方式を採る。未設定時は空の `client_id` と `None` の secret を持つ
     /// 「未構成」状態となり、[`AuthConfig::is_ready`] が `false` を返す。
