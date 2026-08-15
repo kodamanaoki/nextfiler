@@ -75,21 +75,11 @@ impl CapturingFileOperationNotifier {
     }
 
     /// `cond` が真になるまでポーリングする。タイムアウト時は何を待っていたかを示して panic する。
+    ///
+    /// 上限は [`crate::tests::wait`] の共通値。**ここで短く取ってはいけない**——この待ちは
+    /// 同期の手段であって、完了通知の速さの検査ではない（#1689）。
     fn wait_until(&self, cond: impl Fn() -> bool, waiting_for: &str) {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
-
-        let deadline = std::time::Instant::now() + TIMEOUT;
-        loop {
-            if cond() {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{waiting_for} が {TIMEOUT:?} 以内に届かなかった"
-            );
-            std::thread::sleep(POLL_INTERVAL);
-        }
+        crate::tests::wait::until(cond, waiting_for);
     }
 }
 

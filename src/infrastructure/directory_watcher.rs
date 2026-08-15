@@ -672,7 +672,6 @@ mod tests {
     #[test]
     fn drop_completes_promptly_when_watched_dir_deleted() {
         use std::sync::{Arc, Mutex};
-        use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
         let watched = dir.path().join("watched");
@@ -692,7 +691,7 @@ mod tests {
         // 高負荷で発行前に削除してしまい、「保留中の I/O がエラー完了する」という検証条件が成立
         // しないまま緑になる（#572 の退行を取り逃がす）ため、観測点で待って成立を保証する (#1155)。
         assert!(
-            watcher.wait_until_armed(Duration::from_secs(10)),
+            watcher.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
             "watcher did not arm: the deletion below would not exercise a pending I/O"
         );
 
@@ -703,14 +702,9 @@ mod tests {
         // Drop は即復帰する。暴走していると watch_loop が回り続け events の clone が手放されず、
         // タイムアウトまで strong_count が下がらないことで検出される。
         drop(watcher);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Arc::strong_count(&events) > 1 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(
-            Arc::strong_count(&events),
-            1,
-            "watch_loop did not exit: it spun on the deleted directory"
+        crate::tests::wait::until(
+            || Arc::strong_count(&events) == 1,
+            "watch_loop の終了（届かなければ、削除されたディレクトリの上で回り続けている）",
         );
 
         // 暴走していれば Overflow が無限に積まれる。健全なら高々数件。
@@ -776,9 +770,11 @@ mod tests {
         // 立ち上がりの正確な瞬間は観測できない（armed は false で確定済み）ので、変更を
         // 起こし続けながら通知をポーリングで待つ。1 回だけの作成だと「監視が張られる前」に
         // 落ちて取りこぼされ、リトライが機能していても偽赤になる。
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let started = Instant::now();
         let mut i = 0;
-        while !notified.load(Ordering::SeqCst) && Instant::now() < deadline {
+        while !notified.load(Ordering::SeqCst)
+            && started.elapsed() < crate::tests::wait::ASYNC_RESULT_TIMEOUT
+        {
             let _ = std::fs::write(watched.join(format!("f{i}.txt")), b"x");
             i += 1;
             std::thread::sleep(Duration::from_millis(200));

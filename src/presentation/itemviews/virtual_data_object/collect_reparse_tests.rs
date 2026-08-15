@@ -37,7 +37,7 @@ fn collect_from_local(top: Vec<SourceItem>) -> Collected {
         let _ = tx.send(out);
     });
     let out: Result<Collected, AppError> = rx
-        .recv_timeout(std::time::Duration::from_secs(30))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("収集が返らない — reparse point を辿って junction cycle に入っている (#1535)");
     handle.join().unwrap();
     out.expect("収集は成功する")

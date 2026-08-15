@@ -392,7 +392,7 @@ mod tests {
         // タイムアウトは同期化の手段ではなく、worker が居ない実装（＝退行）で
         // ハングさせず落とすための保険。
         reached_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("走査スレッドが関門に到達しない");
         assert_eq!(
             handle.status(),

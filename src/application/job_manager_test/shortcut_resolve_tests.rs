@@ -17,7 +17,6 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::tests::mocks::MockFileSystem;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
 /// リンクファイルをどちらの入口で解決したか（#1062）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +109,7 @@ fn run_job_on(
         shortcut_notifier: Arc::new(CapturingNotifier(Mutex::new(tx))),
     }));
     let target = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
         .expect("解決完了が通知されるべき");
     let entry = *resolver.entry.lock().unwrap();
     (target, entry)

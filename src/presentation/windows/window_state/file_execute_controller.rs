@@ -1059,10 +1059,10 @@ mod tests {
             pane_fs.get_calls()
         );
         // 解決はワーカースレッドで走るので、問い合わせが届くまで待つ。
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while asked.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        crate::tests::wait::until(
+            || !asked.lock().unwrap().is_empty(),
+            "背景ジョブからの解決要求",
+        );
         assert_eq!(
             *asked.lock().unwrap(),
             vec![lnk],
@@ -1094,10 +1094,10 @@ mod tests {
             "解決前にブラウザーへ渡すべきではない: {:?}",
             pane_fs.get_calls()
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while asked.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        crate::tests::wait::until(
+            || !asked.lock().unwrap().is_empty(),
+            "背景ジョブからの解決要求",
+        );
         assert_eq!(
             *asked.lock().unwrap(),
             vec![url],
@@ -1185,7 +1185,7 @@ mod tests {
         FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
 
         let requested = requested_paths
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("参照先フォルダーへの列挙が投入されるべき");
         assert_eq!(
             requested,
@@ -1513,10 +1513,10 @@ mod tests {
             "解決前にブラウザーへ渡すべきではない: {:?}",
             pane_fs.get_calls()
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while asked.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        crate::tests::wait::until(
+            || !asked.lock().unwrap().is_empty(),
+            "背景ジョブからの解決要求",
+        );
         assert_eq!(
             *asked.lock().unwrap(),
             vec![lnk],
@@ -1727,7 +1727,9 @@ mod tests {
         // 移動が実際に `request_navigation` を通ったことを列挙要求で押さえる。これが無いと、
         // ナビゲーション自体が空振りしていても下の assert が通ってしまう。
         assert!(
-            requested_paths.recv_timeout(Duration::from_secs(5)).is_ok(),
+            requested_paths
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .is_ok(),
             "ペイン 1 のナビゲーションが列挙まで到達しているべき"
         );
         assert_eq!(
