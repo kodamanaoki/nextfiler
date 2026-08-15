@@ -12,7 +12,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, GetWindowTextLengthW, GetWindowTextW,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -139,7 +139,6 @@ pub fn create(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
-                | WS_TABSTOP
                 | WINDOW_STYLE(ES_NUMBER as u32)
                 | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         )
@@ -170,7 +169,6 @@ pub fn create(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
-                | WS_TABSTOP
                 | WINDOW_STYLE(ES_NUMBER as u32)
                 | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         )
@@ -202,7 +200,6 @@ pub fn create(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
-                | WS_TABSTOP
                 | WS_VSCROLL
                 | WINDOW_STYLE(ES_MULTILINE as u32)
                 | WINDOW_STYLE(ES_WANTRETURN as u32),

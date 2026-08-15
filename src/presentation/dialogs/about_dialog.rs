@@ -31,8 +31,7 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, GetDlgItem, MoveWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -214,7 +213,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("about-open-repository"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(
                 open_x,
                 button_y,
@@ -228,7 +227,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-close"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
             .rect_raw(close_x, button_y, s(BUTTON_WIDTH), s(BUTTON_HEIGHT))
             .id(ID_BTN_CLOSE)
             .build()?;

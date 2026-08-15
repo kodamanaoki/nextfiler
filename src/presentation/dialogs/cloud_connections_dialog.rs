@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WM_SIZE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -203,7 +203,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(label)
-                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+                .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(*x, btn_y, s(96, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id)
                 .build()?;

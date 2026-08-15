@@ -1,12 +1,12 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
+    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::domain::config::{AppConfig as Config, NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME};
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -103,7 +103,7 @@ pub fn create(
     let new_tab_current = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-current"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(16, 144, 300, 24)
         .id(ID_RADIO_NEW_TAB_CURRENT)
         .build()?;
@@ -111,6 +111,7 @@ pub fn create(
     let new_tab_home = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-home"))
+        .no_tab_stop(NoTabStop::RadioGroupMember)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
         .rect(16, 172, 300, 24)
         .id(ID_RADIO_NEW_TAB_HOME)
@@ -121,7 +122,7 @@ pub fn create(
     let natural_sort = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-natural-sort"))
-        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WINDOW_STYLE(BS_AUTOCHECKBOX))
         .rect(16, 212, 360, 24)
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;

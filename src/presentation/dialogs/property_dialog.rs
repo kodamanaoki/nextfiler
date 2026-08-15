@@ -9,7 +9,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTO3STATE, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -121,7 +121,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTO3STATE as u32))
+                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTO3STATE as u32))
                 .rect(MARGIN_LEFT, *y, CHECKBOX_WIDTH, CHECKBOX_HEIGHT)
                 .id(*id)
                 .build()?;

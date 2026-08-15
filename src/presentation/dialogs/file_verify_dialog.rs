@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
     SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_EX_CLIENTEDGE, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -489,7 +489,6 @@ impl DialogState {
                 WS_CHILD.0
                     | WS_VISIBLE.0
                     | WS_BORDER.0
-                    | WS_TABSTOP.0
                     | WS_GROUP.0
                     | LVS_REPORT
                     | LVS_SHOWSELALWAYS
@@ -549,7 +548,7 @@ impl DialogState {
         // （Win32 既定）。SHA-256 の 64 桁は欄の幅に収まらないので必須（#985）。
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
             .rect(
                 MARGIN_H + EXPECTED_LABEL_W,
@@ -579,7 +578,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(text)
-                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP)
+                .style(WS_CHILD | WS_VISIBLE | WS_GROUP)
                 .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id)
                 .build()?;

@@ -75,7 +75,7 @@ fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) 
         + scale(BUTTON_BOTTOM_MARGIN)
 }
 
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, NoTabStop};
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, scale_to_dpi,
 };
@@ -146,6 +146,7 @@ impl DialogState {
         let listbox = ControlBuilder::new(window, dpi)
             .class(w!("LISTBOX"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .no_tab_stop(NoTabStop::ReadOnlyList)
             .style(listbox_style)
             .rect_raw(
                 scale(20),

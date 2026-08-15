@@ -25,7 +25,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_READONLY, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -116,7 +116,6 @@ pub fn create(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
-                | WS_TABSTOP
                 | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
                 | WINDOW_STYLE(ES_READONLY as u32),
         )

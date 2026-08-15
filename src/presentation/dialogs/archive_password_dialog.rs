@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE,
     SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -123,7 +123,6 @@ impl DialogHandler for DialogState {
             .style(
                 WS_CHILD
                     | WS_VISIBLE
-                    | WS_TABSTOP
                     | WS_BORDER
                     | WINDOW_STYLE(ES_PASSWORD as u32)
                     | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
@@ -138,12 +137,12 @@ impl DialogHandler for DialogState {
             (
                 ID_OK,
                 crate::fl!("common-ok"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
             ),
             (
                 ID_CANCEL,
                 crate::fl!("common-cancel"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                WS_CHILD | WS_VISIBLE,
             ),
         ]
         .into_iter()

@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowTextW,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -107,7 +107,7 @@ pub fn create(
     let enabled = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-migemo-enabled"))
-        .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
         .rect(ENABLED.0, ENABLED.1, ENABLED.2, ENABLED.3)
         .id(ID_MIGEMO_ENABLED_CHECK)
         .build()?;
@@ -130,7 +130,7 @@ pub fn create(
         .class(w!("EDIT"))
         .text(&path_init)
         // ES_AUTOHSCROLL: 長いパスを横スクロールで入力・表示できるようにする。
-        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(PATH_EDIT.0, PATH_EDIT.1, PATH_EDIT.2, PATH_EDIT.3)
         .id(ID_MIGEMO_PATH_EDIT)
         .build()?;

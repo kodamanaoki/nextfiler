@@ -45,7 +45,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgItem, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
     SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETMINMAXINFO, WM_NOTIFY, WM_SIZE, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PWSTR, w};
 
@@ -119,7 +119,6 @@ impl DialogState {
         let lv_style = WINDOW_STYLE(
             WS_CHILD.0
                 | WS_VISIBLE.0
-                | WS_TABSTOP.0
                 | WS_BORDER.0
                 | LVS_REPORT
                 | LVS_SINGLESEL
@@ -142,7 +141,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-close"))
-            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .style(WS_CHILD | WS_VISIBLE)
             .rect(MARGIN, MARGIN, BUTTON_WIDTH, BUTTON_HEIGHT)
             .id(ID_BTN_CLOSE)
             .build()?;

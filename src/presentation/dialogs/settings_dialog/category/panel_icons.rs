@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, GetWindowTextLengthW, GetWindowTextW,
-    SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -160,7 +160,7 @@ pub fn create(
 
     let mode = ControlBuilder::new(parent, dpi)
         .class(w!("COMBOBOX"))
-        .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CBS_DROPDOWNLIST))
         .rect(MODE_COMBO.0, MODE_COMBO.1, MODE_COMBO.2, MODE_COMBO.3)
         .id(ID_ICONS_MODE_COMBO)
         .build()?;
@@ -208,7 +208,6 @@ pub fn create(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
-                | WS_TABSTOP
                 | WINDOW_STYLE(ES_NUMBER as u32)
                 | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         )
@@ -240,7 +239,6 @@ pub fn create(
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
-                | WS_TABSTOP
                 | WS_VSCROLL
                 | WINDOW_STYLE(ES_MULTILINE as u32)
                 | WINDOW_STYLE(ES_WANTRETURN as u32),
