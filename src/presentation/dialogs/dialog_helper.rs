@@ -5,7 +5,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
     IsDialogMessageW, IsWindow, MSG, STM_SETICON, SendMessageW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -238,6 +238,10 @@ impl DialogHelper {
     /// OK/Cancelボタンを作成する
     ///
     /// ボタン幅・高さは `dpi` でスケーリングされる（96 を渡すとスケーリングなし）。
+    ///
+    /// 両ボタンには `WS_TABSTOP` を必ず付ける。`IsDialogMessageW`（`run_modal_loop`）の巡回は
+    /// `GetNextDlgTabItem` が拾うコントロール＝ `WS_TABSTOP` を持つものだけを対象にするため、
+    /// 落とすとキーボードだけで確定／取り消しを選べなくなる（#1665）。
     pub fn create_ok_cancel_buttons(
         window: HWND,
         ok_x: i32,
@@ -258,7 +262,7 @@ impl DialogHelper {
         ControlBuilder::new(window, dpi)
             .class(windows::core::w!("BUTTON"))
             .text(&crate::fl!("common-ok"))
-            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
             .rect_raw(ok_x, ok_y, btn_w, btn_h)
             .id(id::ID_OK)
             .build()?;
@@ -266,7 +270,7 @@ impl DialogHelper {
         ControlBuilder::new(window, dpi)
             .class(windows::core::w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            .style(WS_CHILD | WS_VISIBLE)
+            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
             .rect_raw(cancel_x, cancel_y, btn_w, btn_h)
             .id(id::ID_CANCEL)
             .build()?;
@@ -448,5 +452,122 @@ impl DialogHelper {
             )
         };
         result == IDOK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::constants::id;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetDlgItem, GetNextDlgTabItem,
+        GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP,
+    };
+    use windows::core::w;
+
+    /// 検証用のダイアログ相当。実物と同じく登録クラスではないただの窓で、
+    /// `IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、これで足りる。
+    fn host() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                400,
+                160,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    /// ボタンより前に作られる入力欄。巡回の起点になる。
+    fn edit(host: HWND) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                0,
+                0,
+                200,
+                24,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用の入力欄を作れない")
+    }
+
+    fn style_of(hwnd: HWND) -> u32 {
+        unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+    }
+
+    /// `IsDialogMessageW` が Tab で次のコントロールを決めるのに使うのと同じ関数。
+    fn next_tab_item(host: HWND, from: HWND) -> HWND {
+        unsafe { GetNextDlgTabItem(host, Some(from), false) }.expect("巡回先を取れない")
+    }
+
+    fn buttons(host: HWND) -> (HWND, HWND) {
+        DialogHelper::create_ok_cancel_buttons(host, 0, 40, 120, 40, HFONT::default(), 96)
+            .expect("OK/キャンセルを作れない");
+        unsafe {
+            (
+                GetDlgItem(Some(host), id::ID_OK).expect("OK が見つからない"),
+                GetDlgItem(Some(host), id::ID_CANCEL).expect("キャンセルが見つからない"),
+            )
+        }
+    }
+
+    #[test]
+    fn the_ok_and_cancel_buttons_carry_a_tab_stop() {
+        let host = host();
+        let (ok, cancel) = buttons(host);
+
+        assert_ne!(
+            style_of(ok) & WS_TABSTOP.0,
+            0,
+            "OK に WS_TABSTOP が無い（Tab 巡回から外れる）"
+        );
+        assert_ne!(
+            style_of(cancel) & WS_TABSTOP.0,
+            0,
+            "キャンセルに WS_TABSTOP が無い（Tab 巡回から外れる）"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// スタイルビットではなく**到達できること**を測る。`IsDialogMessageW` は
+    /// 登録クラスの窓（＝このアプリのダイアログ全部）では `GetNextDlgTabItem` +
+    /// `SetFocus` で巡回するので、ここが実際の経路と同じ判定になる。
+    #[test]
+    fn the_tab_cycle_runs_from_the_input_through_ok_to_cancel() {
+        let host = host();
+        let edit = edit(host);
+        let (ok, cancel) = buttons(host);
+
+        assert_eq!(next_tab_item(host, edit), ok, "入力欄の次が OK でない");
+        assert_eq!(next_tab_item(host, ok), cancel, "OK の次がキャンセルでない");
+        assert_eq!(
+            next_tab_item(host, cancel),
+            edit,
+            "キャンセルから入力欄へ折り返さない"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 }
