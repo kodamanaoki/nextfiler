@@ -197,6 +197,17 @@ impl FileExecuteController {
         name: &str,
         window: HWND,
     ) {
+        // ごみ箱の項目は開く対象ではない（#1672）。ここへ渡るのは `C:\$Recycle.Bin\{SID}\$R…`
+        // という内部表現で、素通しすると削除済みファイルが関連付けアプリで起動する
+        // （Explorer は実行しない）。フォルダー側の遷移を止める `prepare_set_path` と**同じ
+        // 述語**を使い、フォルダーは開けないのにファイルは開ける、という食い違いを作らない。
+        //
+        // リンク解決より**前**に落とす。後ろに置くと削除済みの `.lnk` で解決ジョブが走り、
+        // 解決結果の到着（`handle_shortcut_resolved`）という別の入口から実行へ抜ける。
+        if crate::domain::virtual_path::is_recycle_bin_internal_path(path) {
+            Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+            return;
+        }
         // 解決は止まりうるので背景ジョブへ投げ、ここでは実行を保留して戻る。
         if Self::request_link_resolution(state, pane_index, path, name) {
             return;
@@ -799,6 +810,54 @@ mod tests {
                 .any(|c| matches!(c, CallLog::Execute(_))),
             "グローバル FS は使われないべき: {:?}",
             global_fs.get_calls()
+        );
+    }
+
+    /// ごみ箱の項目は実行しない（#1672）。ごみ箱の一覧が持つパスは
+    /// `C:\$Recycle.Bin\{SID}\$R…` という内部表現で、素通しすると**削除済みファイルが関連付け
+    /// アプリで開く**（実体は残っているので `ShellExecuteW` は成功してしまう）。フォルダー側の
+    /// 遷移を止める `Navigator::prepare_set_path` と同じ述語で、同じ結論に揃える。
+    ///
+    /// ペインの FS はシェル能力ありにしてある——**能力が無いから開かない**のではなく、
+    /// **開ける FS でも開かない**ことがここの主張。
+    #[test]
+    fn open_file_item_refuses_items_in_the_recycle_bin() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+
+        let path = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.txt");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "report.txt", null_window());
+
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "削除済みファイルを実行してはいけない: {:?}",
+            pane_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "無反応にせず理由を知らせるべき"
+        );
+    }
+
+    /// 名前が似ているだけの実ファイルは従来どおり開く（#1672 のガードが広すぎないこと）。
+    #[test]
+    fn open_file_item_still_opens_a_file_merely_named_like_the_bin() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+
+        let path = PathBuf::from(r"C:\work\$Recycle.Bin.bak\notes.txt");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "notes.txt", null_window());
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Execute(path.clone())),
+            "構成要素が完全一致しない限り通常のファイル: {:?}",
+            pane_fs.get_calls()
         );
     }
 

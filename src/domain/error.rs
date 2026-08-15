@@ -309,6 +309,19 @@ pub enum AppError {
     #[error("Shell location cannot be listed: {0}")]
     ShellEnumUnsupported(String),
 
+    /// ごみ箱の項目を開こうとした（#1672）。ごみ箱の項目は**開く対象ではない**——Explorer も
+    /// 中へ降りず、削除済みファイルを実行もしない。
+    ///
+    /// 引数を持たないのは、**利用者に見せられる名前がこの経路には無い**ため。遷移先として
+    /// 渡ってくるのは `C:\$Recycle.Bin\{SID}\$R02NTE6` の内部表現で、`file_name()` を取っても
+    /// `$R02NTE6` という難読名にしかならない（元の名前はシェルの `SIGDN_PARENTRELATIVEFORUI`
+    /// にしか無い, #1564）。内部表現を文言に出さないこと自体が本 Issue の主旨なので、
+    /// 名前は載せずに次の一手（元に戻す）だけを伝える。
+    ///
+    /// 止めるだけで復帰は不要なのでトースト（`Recoverable`）。
+    #[error("Recycle Bin items cannot be opened")]
+    RecycleBinItemNotOpenable,
+
     /// ごみ箱からの復元で、対象の一部（または全部）を戻せなかった（#563 / #1326）。
     /// `0` は戻せなかった件数。
     ///
@@ -441,6 +454,7 @@ impl AppError {
             AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
             AppError::ShellEnumUnsupported(_) => "error-shell-enum-unsupported",
+            AppError::RecycleBinItemNotOpenable => "error-recycle-bin-item-not-openable",
             AppError::RestoreFailed(_) => "error-restore-failed",
             AppError::RecycleBinDeleteFailed(_) => "error-recycle-bin-delete-failed",
             AppError::ExternalOpenFailed(_) => "error-external-open",
@@ -513,6 +527,7 @@ impl AppError {
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone().into())],
             AppError::ShellEnumUnsupported(name) => vec![("name", name.clone().into())],
+            AppError::RecycleBinItemNotOpenable => vec![],
             AppError::RestoreFailed(count) => vec![("count", count.to_string().into())],
             AppError::RecycleBinDeleteFailed(count) => vec![("count", count.to_string().into())],
             AppError::ExternalOpenFailed(scheme) => vec![("scheme", scheme.clone().into())],
@@ -541,6 +556,7 @@ impl AppError {
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
             | AppError::ShellEnumUnsupported(_)
+            | AppError::RecycleBinItemNotOpenable
             | AppError::ExternalOpenFailed(_)
             | AppError::ElevationFailed(_)
             | AppError::ElevationUntrusted
@@ -633,6 +649,26 @@ mod tests {
         assert_eq!(
             AppError::ShellEnumUnsupported("Control Panel".into()).severity(),
             ErrorSeverity::Recoverable
+        );
+        // ごみ箱の項目を開こうとした（#1672）。操作を止めるだけで復帰は不要なのでトースト。
+        // モーダルにすると、削除済み項目が並ぶ一覧で Enter を押すたびに OK を押す羽目になる。
+        assert_eq!(
+            AppError::RecycleBinItemNotOpenable.severity(),
+            ErrorSeverity::Recoverable
+        );
+    }
+
+    /// ごみ箱の項目を開けない旨の文言に**差し込む値は無い**（#1672）。
+    ///
+    /// 渡ってくるのは `C:\$Recycle.Bin\{SID}\$R02NTE6` という内部表現で、そこから取れる名前は
+    /// 難読名にしかならない。内部表現を見せないことが本 Issue の主旨なので、引数を持たせない
+    /// こと自体が仕様。
+    #[test]
+    fn recycle_bin_item_not_openable_carries_no_arguments() {
+        assert_eq!(AppError::RecycleBinItemNotOpenable.message_args(), vec![]);
+        assert_eq!(
+            AppError::RecycleBinItemNotOpenable.message_key(),
+            "error-recycle-bin-item-not-openable"
         );
     }
 

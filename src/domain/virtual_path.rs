@@ -47,6 +47,11 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 ///   [`Physical`](VirtualPath::Physical)。`item_location.rs` の `join` 経路は
 ///   `is_shell()` で早期 return するため通らない。
 ///
+/// ただし `current.join(name)` を直接呼ぶ経路（`IDM_FILE_OPEN` / コマンドパレット Open）は
+/// この形の文字列を**組み立てる**。到達先が無い以上どちらにせよ開けないので、
+/// [`is_recycle_bin_internal`](VirtualPath::is_recycle_bin_internal) が
+/// `Physical` の内部表現と同じ結論（ごみ箱の項目は開かない, #1672）へ合流させる。
+///
 /// この前提は `shell_filesystem.rs` の `the_shell_does_not_resolve_a_path_below_the_bin` が
 /// 実 API で等式に固定してある。**落ちたとき**（＝配下形が解決するようになったとき）が、
 /// ここと [`VirtualPath::is_recycle_bin`] の判定を見直す合図。
@@ -69,6 +74,45 @@ pub fn is_recycle_bin_root_parsing_name(parsing_name: &str) -> bool {
     parsing_name
         .trim_end_matches(['\\', '/'])
         .eq_ignore_ascii_case(RECYCLE_BIN_PARSING_NAME)
+}
+
+/// ごみ箱の実体が置かれるボリューム直下のフォルダー名。NTFS / FAT32 のどちらでも同じ綴りで、
+/// 大文字小文字だけが環境によって割れる（`$RECYCLE.BIN` を返すボリュームがある）。
+const RECYCLE_BIN_DIR_NAME: &str = "$Recycle.Bin";
+
+/// 物理パスが**ごみ箱の内部表現**を指しているか（#1672）。
+///
+/// ごみ箱を列挙して得る子の解析名は `C:\$Recycle.Bin\{SID}\$R…` という絶対パスで
+/// （`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）、これは「削除された項目の置き場所」であって
+/// 利用者に見せる場所ではない。構成要素の一致で見るので、ごみ箱フォルダーそのもの
+/// （`C:\$Recycle.Bin`）も、その下の任意の深さも同じ 1 つの規則で偽になる。
+///
+/// 前方一致でなく**構成要素**で見るのは、`C:\work\$Recycle.Bin.bak` のような普通のファイル名を
+/// 巻き込まないため。
+pub fn is_recycle_bin_internal_path(path: &std::path::Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(name) => name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(RECYCLE_BIN_DIR_NAME),
+        _ => false,
+    })
+}
+
+/// シェルの解析名が**ごみ箱の配下**か（ルート自身は偽）。
+///
+/// [`RECYCLE_BIN_PARSING_NAME`] のとおりこの形はシェルが解決しないが、
+/// `current.join(name)` で組み立てる経路（`IDM_FILE_OPEN` / コマンドパレット Open）が実際に
+/// 作る。解決できずに `PathNotFound` のモーダルへ落ちるのを、ごみ箱の項目としての扱いへ
+/// 合流させるために見る。
+fn is_below_recycle_bin_parsing_name(parsing_name: &str) -> bool {
+    if is_recycle_bin_root_parsing_name(parsing_name) {
+        return false;
+    }
+    let Some(head) = parsing_name.get(..RECYCLE_BIN_PARSING_NAME.len()) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(RECYCLE_BIN_PARSING_NAME)
+        && parsing_name[RECYCLE_BIN_PARSING_NAME.len()..].starts_with(['\\', '/'])
 }
 
 /// 仮想パスを表す列挙型
@@ -486,12 +530,13 @@ impl VirtualPath {
     /// 真になるのは 2 つ:
     ///
     /// - ごみ箱（シェル名前空間）**そのもの**（[`is_recycle_bin_root_parsing_name`]）。
-    ///   配下は見ない。[`RECYCLE_BIN_PARSING_NAME`] のとおり配下の解析名は存在せず、ごみ箱の
-    ///   中のフォルダーへ入ったカレントは `C:\$Recycle.Bin\…\$R…` という
-    ///   [`Physical`](Self::Physical) になる——そこを偽にするのは意図で、復元の実体である
-    ///   `undelete` verb はごみ箱**直下**のエントリにしかなく、中身に「元に戻す」を出しても
-    ///   実らないため（#1586）。以前は「降りられるから」と配下を含む比較にしていたが、
-    ///   その理由づけは実測で成り立たなかった（#1604）。
+    ///   配下は見ない。[`RECYCLE_BIN_PARSING_NAME`] のとおり配下の解析名は存在せず、**ごみ箱の
+    ///   中のフォルダーはそもそもカレントになれない**——遷移は
+    ///   [`is_recycle_bin_internal`](Self::is_recycle_bin_internal) で止まる（#1672）。
+    ///   仮に届いたとしても偽であるべきで、それは復元の実体である `undelete` verb がごみ箱
+    ///   **直下**のエントリにしかなく、中身に「元に戻す」を出しても実らないため（#1586）。
+    ///   以前は「降りられるから」と配下を含む比較にしていたが、その理由づけは実測で成り立た
+    ///   なかった（#1604）し、いまは降りられもしない。
     /// - **ごみ箱を基点にした検索結果**（`search://shell://::{645FF040-…}?q=…`, #1586）。
     ///   検索結果のカレントは [`Search`](Self::Search) なので、ここを透過させないと
     ///   ごみ箱の中を検索して目的の項目を見つけても復元へ到達できない。
@@ -504,6 +549,38 @@ impl VirtualPath {
         match self {
             Self::Shell(s) => is_recycle_bin_root_parsing_name(s),
             Self::Search { base, .. } => base.is_recycle_bin(),
+            _ => false,
+        }
+    }
+
+    /// **ごみ箱の内部表現を指しているか**（#1672）。ごみ箱の項目を開こうとしたときに作られる
+    /// パスがこれで、[`is_recycle_bin`](Self::is_recycle_bin)（＝ごみ箱という場所にいるか）とは
+    /// **真になる対象が重ならない**——ごみ箱そのものは前者が真・後者が偽で、削除済み項目は逆。
+    ///
+    /// 真になる形は 2 つあり、どちらもごみ箱の一覧から「開く」操作をしたときにだけ生まれる:
+    ///
+    /// - [`Physical`](Self::Physical) の `C:\$Recycle.Bin\{SID}\$R…`
+    ///   （[`is_recycle_bin_internal_path`]）。一覧・ツリーが持つ子のパスで、そのまま開くと
+    ///   `$Recycle.Bin` の内部表現がアドレスバーに出る。リンク切れのシンボリックリンクなら
+    ///   列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーになる。
+    /// - [`Shell`](Self::Shell) の `::{645FF040-…}\<名前>`
+    ///   （[`is_below_recycle_bin_parsing_name`]）。`current.join(name)` で組み立てる経路が作る形。
+    ///
+    /// [`Search`](Self::Search) と [`Archive`](Self::Archive) は基底へ再帰する。**ごみ箱を基点に
+    /// した検索そのもの（`search://shell://::{645FF040-…}?q=…`）は偽**——基底がごみ箱ルートなので
+    /// 上の 2 形のどちらでもなく、検索結果を開く導線（#1586）はここで塞がらない。真になるのは
+    /// その検索結果の項目を開いたとき（基底が `Physical` の内部表現）。
+    ///
+    /// **判定対象は「遷移先」であって「いまいる場所」ではない。** ナビゲーションの合流点
+    /// （`Navigator::prepare_set_path`）とファイル実行の合流点
+    /// （`FileExecuteController::open_file_item`）がこれを見るので、一覧・ツリー・アドレスバー
+    /// 直打ち・履歴のどこから来ても同じ結論になる。
+    pub fn is_recycle_bin_internal(&self) -> bool {
+        match self {
+            Self::Physical(p) => is_recycle_bin_internal_path(p),
+            Self::Shell(s) => is_below_recycle_bin_parsing_name(s),
+            Self::Archive { archive_path, .. } => archive_path.is_recycle_bin_internal(),
+            Self::Search { base, .. } => base.is_recycle_bin_internal(),
             _ => false,
         }
     }
