@@ -35,7 +35,7 @@ use crate::infrastructure::cert_tofu::platform_trust::WindowsChainVerifier;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
-use crate::infrastructure::http_client::ensure_crypto_provider;
+use crate::infrastructure::http_client;
 use crate::infrastructure::webdav_filesystem::digest::{
     DigestChallenge, generate_cnonce, select_digest_challenge,
 };
@@ -146,11 +146,10 @@ impl WebDavClient {
         read_timeout: Duration,
         cert_mode: CertMode,
     ) -> Result<Self, AppError> {
-        ensure_crypto_provider();
         let scheme = if secure { "https" } else { "http" };
         let origin = format!("{scheme}://{host}:{port}");
 
-        let mut builder = reqwest::Client::builder()
+        let mut builder = http_client::builder()
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout)
             // リダイレクトでメソッドが GET へ落ちるのを防ぐ（モジュールドキュメント参照）。
