@@ -1,6 +1,6 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::infrastructure::auth::oauth_callback_page;
+use crate::infrastructure::auth::oauth_callback_page::{self, CallbackOutcome};
 use base64::Engine;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
@@ -27,25 +27,78 @@ impl OAuthTokenProvider {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)
     }
 
-    fn extract_code_from_request(request: &str) -> Result<String, AppError> {
-        // GET /?code=AUTH_CODE&... の形式からcodeパラメーターを抽出
+    /// コールバックの HTTP リクエスト 1 本を解釈する。
+    ///
+    /// **`Result` を返さない**のが要点（#1659）。起票時これは
+    /// `Result<String, AppError>` で、呼び出し側が `?` で抜けると `write_all` に到達
+    /// しないまま `stream` が drop され、ブラウザーは空応答を受け取って「このページは
+    /// 動作していません」の類を出していた。全域関数にすれば「返す物が無い」状態を
+    /// そもそも表せず、[`CallbackOutcome`] のどれかには必ずページが対応する
+    /// （`oauth_callback_page::response_for` の `match` は網羅）。
+    fn interpret_callback(request: &str) -> CallbackOutcome {
+        // GET /?code=AUTH_CODE&... の形式からパラメーターを取り出す
         let first_line = request.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
-        let url = url::Url::parse(&format!("http://localhost{}", path))
-            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+        let url = match url::Url::parse(&format!("http://localhost{}", path)) {
+            Ok(url) => url,
+            Err(e) => return CallbackOutcome::Failed(e.to_string()),
+        };
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.to_string())
+        };
 
-        url.query_pairs()
-            .find(|(k, _)| k == "code")
-            .map(|(_, v)| v.to_string())
-            .ok_or_else(|| {
-                // error パラメーターの確認
-                let error = url
-                    .query_pairs()
-                    .find(|(k, _)| k == "error_description")
-                    .map(|(_, v)| v.to_string())
-                    .unwrap_or_else(|| "authorization code not found".to_string());
-                AppError::AuthenticationError(error.into())
-            })
+        if let Some(code) = param("code") {
+            return CallbackOutcome::Success(code);
+        }
+        // 同意画面での拒否・キャンセル。`access_denied` は RFC 6749 §4.1.2.1 の認可エラー
+        // 応答で定義された値で、Microsoft / Google / Dropbox / Box いずれもこれを返す。
+        // 利用者自身の意思による正常な操作なので、失敗とは別に扱う。
+        if param("error").as_deref() == Some("access_denied") {
+            return CallbackOutcome::Denied;
+        }
+        // `error_description` が無いサービスもあるので `error` を次点に見る。どちらも
+        // 無ければコードが単に入っていない（リクエストが認可応答ですらない場合を含む）。
+        CallbackOutcome::Failed(
+            param("error_description")
+                .or_else(|| param("error"))
+                .unwrap_or_else(|| "authorization code not found".to_string()),
+        )
+    }
+
+    /// 解釈結果をアプリ側のエラー型へ写す。
+    ///
+    /// 拒否だけ `AuthenticationCancelled` にするのは、`severity()` が `Notice`
+    /// （情報トースト）で、`AuthenticationError` の `Blocking`（モーダル）と surface が
+    /// 違うから。利用者が自分で押した「拒否」にモーダルを出すのは筋が悪い。
+    fn outcome_into_result(outcome: CallbackOutcome) -> Result<String, AppError> {
+        match outcome {
+            CallbackOutcome::Success(code) => Ok(code),
+            CallbackOutcome::Denied => Err(AppError::AuthenticationCancelled),
+            CallbackOutcome::Failed(detail) => Err(AppError::AuthenticationError(detail.into())),
+        }
+    }
+
+    /// コールバックの接続 1 本を処理する。**必ずブラウザーへページを返してから**結果を返す。
+    ///
+    /// この関数に**書き込みより前の `?` は 1 つも無い**。読み取りの失敗すら
+    /// [`CallbackOutcome::Failed`] へ畳んでから書きにいく（相手が壊れていれば書き込みも
+    /// 失敗するだけで、害は無い）。#1659 の退行はまさに「書く前に抜ける」形なので、
+    /// ここへ早期 `return` を足さないこと——`tests` のソケット越しのテストが落とす。
+    async fn serve_callback(stream: &mut tokio::net::TcpStream) -> Result<String, AppError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut buf = vec![0u8; 4096];
+        let outcome = match stream.read(&mut buf).await {
+            Ok(n) => Self::interpret_callback(&String::from_utf8_lossy(&buf[..n])),
+            Err(e) => CallbackOutcome::Failed(e.to_string()),
+        };
+        let _ = stream
+            .write_all(oauth_callback_page::response_for(&outcome).as_bytes())
+            .await;
+        let _ = stream.flush().await;
+        Self::outcome_into_result(outcome)
     }
 
     /// トークンエンドポイント URL を返す
@@ -512,22 +565,12 @@ impl AuthTokenProvider for OAuthTokenProvider {
 
             // 3. コールバック待機（120秒タイムアウト）
             let accept = async {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let (mut stream, _) = listener
                     .accept()
                     .await
                     .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-                let mut buf = vec![0u8; 4096];
-                let n = stream
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-                let request = String::from_utf8_lossy(&buf[..n]);
-                let code = Self::extract_code_from_request(&request)?;
-                let _ = stream
-                    .write_all(oauth_callback_page::success_response().as_bytes())
-                    .await;
-                Ok::<String, AppError>(code)
+                // 接続できた後は、成功・拒否・失敗のいずれでも必ずページを返す（#1659）。
+                Self::serve_callback(&mut stream).await
             };
 
             let code = tokio::time::timeout(std::time::Duration::from_secs(120), accept)
@@ -924,6 +967,172 @@ mod tests {
                 service_type: st,
             };
             assert!(OAuthTokenProvider::uses_pkce(&config));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // コールバックの解釈と応答（#1659）
+    // -----------------------------------------------------------------------
+
+    /// ブラウザーが送ってくる形のリクエスト。
+    fn get_request(query: &str) -> String {
+        format!("GET /{query} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    }
+
+    #[test]
+    fn a_callback_with_a_code_is_a_success() {
+        assert_eq!(
+            OAuthTokenProvider::interpret_callback(&get_request("?code=AUTH_CODE&state=x")),
+            CallbackOutcome::Success("AUTH_CODE".to_string())
+        );
+    }
+
+    /// 同意画面での拒否・キャンセル。**失敗と混ぜない**（surface が違う）。
+    #[test]
+    fn a_declined_consent_is_told_apart_from_a_failure() {
+        let request = get_request("?error=access_denied&error_description=The+user+denied");
+        assert_eq!(
+            OAuthTokenProvider::interpret_callback(&request),
+            CallbackOutcome::Denied
+        );
+    }
+
+    /// サービス側のエラーは失敗。`error_description` を詳細として持つ。
+    #[test]
+    fn a_provider_error_is_a_failure_carrying_its_description() {
+        let request = get_request("?error=server_error&error_description=boom");
+        assert_eq!(
+            OAuthTokenProvider::interpret_callback(&request),
+            CallbackOutcome::Failed("boom".to_string())
+        );
+    }
+
+    /// `error_description` を返さないサービスでも、`error` の値が詳細として残ること。
+    ///
+    /// 起票時の実装は `error_description` しか見ておらず、この形は
+    /// 「authorization code not found」に化けて原因が消えていた。
+    #[test]
+    fn a_provider_error_without_a_description_still_names_the_error() {
+        assert_eq!(
+            OAuthTokenProvider::interpret_callback(&get_request("?error=temporarily_unavailable")),
+            CallbackOutcome::Failed("temporarily_unavailable".to_string())
+        );
+    }
+
+    /// 認可応答ですらないリクエスト（コードも `error` も無い）。
+    #[test]
+    fn a_callback_without_a_code_is_a_failure() {
+        assert_eq!(
+            OAuthTokenProvider::interpret_callback(&get_request("")),
+            CallbackOutcome::Failed("authorization code not found".to_string())
+        );
+    }
+
+    /// 拒否だけが `AuthenticationCancelled`（`Notice`）になること。
+    ///
+    /// 利用者が自分で押した「拒否」にブロッキングのモーダルを出さないための写像で、
+    /// アプリ側の見え方はここで決まる。
+    #[test]
+    fn only_a_declined_consent_maps_to_the_cancelled_error() {
+        use crate::domain::error::ErrorSeverity;
+
+        let cancelled = OAuthTokenProvider::outcome_into_result(CallbackOutcome::Denied)
+            .expect_err("拒否はエラーとして返るはず");
+        assert!(matches!(cancelled, AppError::AuthenticationCancelled));
+        assert_eq!(
+            cancelled.severity(),
+            ErrorSeverity::Notice,
+            "拒否は情報トーストであるべき（モーダルにしない）"
+        );
+
+        let failed =
+            OAuthTokenProvider::outcome_into_result(CallbackOutcome::Failed("boom".to_string()))
+                .expect_err("失敗はエラーとして返るはず");
+        assert!(matches!(failed, AppError::AuthenticationError(_)));
+
+        assert_eq!(
+            OAuthTokenProvider::outcome_into_result(CallbackOutcome::Success("c".to_string()))
+                .expect("成功はコードを返すはず"),
+            "c"
+        );
+    }
+
+    /// **ソケット越しに、失敗経路でもブラウザーがページを受け取ること**（#1659 の本題）。
+    ///
+    /// 起票時の実装は認可コードを取り出せないと `?` で抜け、`write_all` に到達しないまま
+    /// `stream` を drop していた。ブラウザーは空応答を受け取り「このページは動作していません」
+    /// の類を出す。**純粋関数のテストではこの形を捕まえられない**——ページが在ることと、
+    /// それがソケットへ書かれることは別の話なので、実際に読み側を置いて確かめる。
+    ///
+    /// `serve_callback` に書き込みより前の早期 `return` を足すと、ここが赤くなる。
+    #[tokio::test]
+    async fn every_outcome_reaches_the_browser_over_the_socket() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // (送るクエリ, 期待する結果) — 成功・拒否・失敗を 1 本ずつ通す。
+        let cases = [
+            ("?code=AUTH_CODE", Ok("AUTH_CODE".to_string())),
+            ("?error=access_denied", Err("cancelled")),
+            ("?error=server_error&error_description=boom", Err("error")),
+        ];
+
+        for (query, expected) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("ループバックに bind できるはず");
+            let addr = listener.local_addr().expect("アドレスが取れるはず");
+
+            // 利用者のブラウザー役。リクエストを送り、返ってきたものを最後まで読む。
+            let browser = tokio::spawn(async move {
+                let mut client = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .expect("接続できるはず");
+                client
+                    .write_all(get_request(query).as_bytes())
+                    .await
+                    .expect("リクエストを送れるはず");
+                let mut received = String::new();
+                client
+                    .read_to_string(&mut received)
+                    .await
+                    .expect("応答を読めるはず");
+                received
+            });
+
+            let (mut stream, _) = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, listener.accept())
+                .await
+                .expect("コールバックの接続が来るはず")
+                .expect("accept できるはず");
+            let result = OAuthTokenProvider::serve_callback(&mut stream).await;
+            // 相手が EOF を読めるように、こちら側を先に閉じる。
+            drop(stream);
+
+            let received = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+                .await
+                .expect("ブラウザー役が応答を読み終えるはず")
+                .expect("ブラウザー役が panic した");
+
+            assert!(
+                received.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{query}: ブラウザーが応答を受け取っていない（起票時の現象）: {received:?}"
+            );
+            assert!(
+                received.contains("<!DOCTYPE html>") && received.trim_end().ends_with("</html>"),
+                "{query}: 本文が最後まで届いていない: {received:?}"
+            );
+
+            match expected {
+                Ok(code) => assert_eq!(result.expect("成功するはず"), code, "{query}"),
+                Err("cancelled") => assert!(
+                    matches!(result, Err(AppError::AuthenticationCancelled)),
+                    "{query}: 拒否が {result:?} になっている"
+                ),
+                Err(_) => assert!(
+                    matches!(result, Err(AppError::AuthenticationError(_))),
+                    "{query}: 失敗が {result:?} になっている"
+                ),
+            }
         }
     }
 }

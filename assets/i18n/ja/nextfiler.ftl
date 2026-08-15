@@ -534,12 +534,21 @@ cloud-box-credentials-title = Box 認証情報
 auth-dialog-title = {$service} ログイン
 auth-dialog-message = ブラウザーで認証を完了してください
 auth-dialog-description = お使いのブラウザーで {$service} のログイン画面が開きます。認証が完了するまでこの画面を閉じないでください。
-# OAuth のコールバックでブラウザーへ返す完了ページ（#1658）。値は**プレーンテキスト**で書く
+# OAuth のコールバックでブラウザーへ返すページ（#1658・#1659）。値は**プレーンテキスト**で書く
 # ——HTML は infrastructure/auth/oauth_callback_page.rs だけが持ち、ここの値はエスケープして
 # 差し込む。title は <title> と見出しで共用する（1 枚の中でロケールが割れないように）。
+# 結果ごとに 1 枚ある。同意を拒否したときも、リクエストを読めなかったときもここへ来るので、
+# そのすべてがブラウザーへ答えを返す（#1659）。
 auth-callback-success-title = 認証が完了しました
 auth-callback-success-message = NextFiler に戻ってください。
-auth-callback-success-hint = このタブは手動で閉じても安全です。
+# 利用者が同意を拒否した場合。失敗ではないので、やり直しを促さず中立に書く。
+auth-callback-denied-title = 認証をキャンセルしました
+auth-callback-denied-message = ログインしていません。NextFiler に戻ってください。
+# コールバックは届いたが認可コードが無かった場合（サービス側のエラー、または読めないリクエスト）。
+auth-callback-failed-title = 認証を完了できませんでした
+auth-callback-failed-message = ログインしていません。NextFiler に戻ってやり直してください。
+# どの結果でも共用するので、キー名は特定の結果に寄せない。
+auth-callback-close-hint = このタブは手動で閉じても安全です。
 menu-network = ネットワーク(&N)
 menu-microsoft365-login = Microsoft 365 ログイン(&M)
 menu-microsoft365-logout = Microsoft 365 ログアウト(&M)

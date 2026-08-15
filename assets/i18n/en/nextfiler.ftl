@@ -536,12 +536,23 @@ cloud-box-credentials-title = Box Credentials
 auth-dialog-title = {$service} Login
 auth-dialog-message = Please complete the authentication in your browser
 auth-dialog-description = A {$service} login page will open in your default browser. Please do not close this window until the authentication is complete.
-# The OAuth callback page returned to the browser (#1658). Values are **plain text** — the markup
-# lives only in infrastructure/auth/oauth_callback_page.rs, which escapes these before inserting
-# them. The title is shared by <title> and the heading so one page cannot mix locales.
+# The OAuth callback page returned to the browser (#1658, #1659). Values are **plain text** — the
+# markup lives only in infrastructure/auth/oauth_callback_page.rs, which escapes these before
+# inserting them. The title is shared by <title> and the heading so one page cannot mix locales.
+# There is one page per outcome: the callback also lands here when the user declines consent or
+# when the request cannot be read, and every one of those must answer the browser (#1659).
 auth-callback-success-title = Authentication complete
 auth-callback-success-message = You can return to NextFiler.
-auth-callback-success-hint = It is safe to close this tab manually.
+# Consent declined by the user. Not a failure — the wording stays neutral and does not suggest
+# a retry, because declining is what they chose to do.
+auth-callback-denied-title = Authentication cancelled
+auth-callback-denied-message = You are not signed in. You can return to NextFiler.
+# The callback arrived but carried no authorization code (a provider-side error, or a request we
+# could not read).
+auth-callback-failed-title = Authentication could not be completed
+auth-callback-failed-message = You are not signed in. Return to NextFiler and try again.
+# Shared by every outcome, so the key is not named after any one of them.
+auth-callback-close-hint = It is safe to close this tab manually.
 menu-network = Network(&N)
 menu-microsoft365-login = Microsoft 365 Login(&M)
 menu-microsoft365-logout = Microsoft 365 Logout(&M)

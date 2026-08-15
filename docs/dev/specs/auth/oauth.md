@@ -27,8 +27,9 @@ Google Drive / Dropbox / Box）に共通の OAuth 2.0 認可コードフロー�
         ?client_id=...&response_type=code&redirect_uri=http://localhost:{port}
         &scope=...[&code_challenge={challenge}&code_challenge_method=S256][&追加パラメーター]
 [5] コールバック待機（タイムアウト: 120 秒）
-        GET /?code=AUTH_CODE
-        → 完了ページ（HTML）を返し、1.5 秒後に自動でタブを閉じる
+        GET /?code=AUTH_CODE          → 成功ページを返し、1.5 秒後に自動でタブを閉じる
+        GET /?error=access_denied     → キャンセルのページを返す（タブは閉じない）
+        GET /（コードも error も無い） → 失敗のページを返す（タブは閉じない）
 [6] トークンエンドポイントへ POST
         grant_type=authorization_code, client_id, scope, code, redirect_uri
         [, code_verifier][, client_secret]
@@ -40,14 +41,39 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
 `[6]` の応答に `error` が含まれる場合は `error: error_description` を `AppError::AuthenticationError`
 として返す。
 
-### 完了ページ
+### コールバックのページ
 
 `[5]` でブラウザーへ返す HTML は
 [oauth_callback_page.rs](../../../../src/infrastructure/auth/oauth_callback_page.rs) が組み立てる。
 
-- **文言はカタログ**（`auth-callback-success-*`）から `fl!` で引く。ロケールはアプリの設定言語で、
+**結果ごとに 1 枚ある**（#1659）。`interpret_callback` はリクエストを `CallbackOutcome`
+（`Success` / `Denied` / `Failed`）へ**全域で**写し、`response_for` の網羅 `match` がそれぞれに
+ページを返す。起票時は成功ページしか無く、認可コードを取り出せないと `?` で早期 `return` して
+`write_all` に到達しないまま接続が切れていたため、**利用者が同意を拒否するとブラウザーの
+エラー画面が出ていた**。「答えを返さない経路」を型で消してあるので、結果を増やしたらページを
+書くまでコンパイルが通らない。
+
+| 結果 | 判定 | ページ | アプリ側 |
+|---|---|---|---|
+| `Success` | `code` がある | ✓ 緑・1.5 秒後に自動で閉じる | 認可コードでトークン交換へ |
+| `Denied` | `error=access_denied`（RFC 6749 §4.1.2.1） | ✕ 灰・閉じない | `AuthenticationCancelled`（`Notice` ＝情報トースト） |
+| `Failed` | それ以外（`error` あり／コードが無い／解析不能） | ! 赤・閉じない | `AuthenticationError`（`Blocking` ＝モーダル） |
+
+- **拒否を失敗と分ける**のは、利用者自身の意思による正常な操作にブロッキングのモーダルを出す
+  のが筋が悪いから。`AppError` 側は元から型で分かれていたのに生成箇所が無く、`Notice` の分岐が
+  死んでいた。
+- **失敗側でタブを自動で閉じない。** 何が起きたのかを伝えるのがこのページの目的なので、読む前に
+  消えたら意味が無い。成功は伝えることが無いので閉じてよい。
+- **結果は色だけでなく字形でも分ける**（✓ / ✕ / !）。色が落ちる環境でも読み分けられるように。
+- **どの結果でもステータス行は `200 OK`。** 失敗したのは認可であって HTTP ではなく、`4xx` に
+  しても利用者に見えるのは同じ本文で、分岐が増えるだけ。
+- **`Failed` の詳細（サービスが返した `error_description`）はページに出さない。** 訳せない外部
+  由来の文字列で、出しても利用者の次の一手は変わらない。原因はアプリ側の通知が
+  `AppError::AuthenticationError` として持つので、同じ文字列を 2 か所に出さずに済む。
+- **文言はカタログ**（`auth-callback-*`）から `fl!` で引く。ロケールはアプリの設定言語で、
   リクエストの `Accept-Language` は見ない——利用者がアプリで「ログイン」を押した続きに出る画面
-  なので、アプリと同じ言語で揃える。`<html lang>` も同じ源（`i18n::current_language_code`）から出す。
+  なので、アプリと同じ言語で揃える。`<html lang>` も同じ源（`i18n::with_loader` の中で引く
+  `i18n::language_code`）から出す。
 - **マークアップはこのファイルにしか無い。** カタログの値はプレーンテキストで、`<br>` すら持たず
   2 文を別のキーに分ける。値は HTML エスケープしてから差し込むので、翻訳に `<` や `&` が入っても
   ページは壊れない（「値にマークアップを書かない」という規約は機械で守れない）。
@@ -55,11 +81,18 @@ redirect_uri は `http://localhost:{port}` の固定形式で、`[3]` で確保�
   中でロケールが割れる——#1658 の起票時がまさにその状態で、本文は日本語直書き・`<title>` だけが
   英語だった。
 
-縛りは 2 本ある。[`tests/browser_page_i18n_test.rs`](../../../../tests/browser_page_i18n_test.rs) が
+縛りは 3 本ある。文言については
+[`tests/browser_page_i18n_test.rs`](../../../../tests/browser_page_i18n_test.rs) が
 「ブラウザーへ渡る文字列リテラルに日本語が無いこと」をリポジトリ全体で静的に見て、
 [`tests/auth_callback_page_locale_test.rs`](../../../../tests/auth_callback_page_locale_test.rs) が
-実際に描いたページをロケールごとに見る。前者だけだと、マークアップと文言を別々のリテラルへ割った
+3 枚とも実際に描いてロケールごとに見る。前者だけだと、マークアップと文言を別々のリテラルへ割った
 形が素通りする。
+
+3 本目は**ページがソケットへ書かれること**を見る
+（`oauth_token_provider` の `every_outcome_reaches_the_browser_over_the_socket`）。ページが在ることと、
+それが実際にブラウザーへ届くことは別の話で、#1659 の退行はまさに後者だった——読み側を実際に置いて
+確かめないと捕まらない。`serve_callback` に**書き込みより前の早期 `return` を足すとここが赤くなる**
+（変異で確認済み。応答が空文字列になる）。
 
 ### サービス別の分岐
 
