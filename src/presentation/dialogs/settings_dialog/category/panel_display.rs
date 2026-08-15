@@ -347,7 +347,7 @@ mod tests {
     /// 効くこと**まで一緒に確かめている。
     #[test]
     fn the_new_tab_radios_form_a_group_reachable_by_tab() {
-        let host = PanelHost::new();
+        let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
             .expect("表示パネルを作れない");
 

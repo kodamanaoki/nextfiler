@@ -582,7 +582,7 @@ mod tests {
     /// 持っていたので、ビットを 1 つずつ見る検査では素通りする。
     #[test]
     fn the_controls_inside_a_panel_container_join_the_tab_cycle() {
-        let host = PanelHost::new();
+        let host = PanelHost::visible();
         let control = host.add_control(w!("BUTTON"), ID_PROBE);
 
         assert_eq!(
@@ -601,7 +601,10 @@ mod tests {
         let control = host.add_control(w!("BUTTON"), ID_PROBE);
 
         let next = host.next_tab_item(host.start());
-        assert_ne!(next, control, "隠れたパネルのコントロールが巡回に入っている");
+        assert_ne!(
+            next, control,
+            "隠れたパネルのコントロールが巡回に入っている"
+        );
         assert_eq!(next, host.start(), "巡回先が起点へ折り返さない");
     }
 }

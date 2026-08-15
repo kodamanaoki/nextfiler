@@ -378,7 +378,8 @@ mod tests {
         let container = container.build().expect("入れ物を作れない");
         let child = build_on(container, w!("BUTTON"));
 
-        let next = unsafe { GetNextDlgTabItem(host, Some(start), false) }.expect("巡回先を取れない");
+        let next =
+            unsafe { GetNextDlgTabItem(host, Some(start), false) }.expect("巡回先を取れない");
 
         unsafe {
             let _ = DestroyWindow(host);

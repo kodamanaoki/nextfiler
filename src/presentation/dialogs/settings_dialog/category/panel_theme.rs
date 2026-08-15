@@ -289,7 +289,7 @@ mod tests {
     /// （`panel_display` と同型。ラジオを持つ設定パネルはこの 2 つだけ）。
     #[test]
     fn the_theme_radios_form_a_group_reachable_by_tab() {
-        let host = PanelHost::new();
+        let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
             .expect("テーマパネルを作れない");
 
@@ -309,8 +309,16 @@ mod tests {
             "Tab はラジオ群をまたいで描画効果のチェックボックスへ進む"
         );
 
-        assert_eq!(host.next_group_item(system), light, "矢印キーで次のラジオへ移らない");
-        assert_eq!(host.next_group_item(light), dark, "矢印キーで次のラジオへ移らない");
+        assert_eq!(
+            host.next_group_item(system),
+            light,
+            "矢印キーで次のラジオへ移らない"
+        );
+        assert_eq!(
+            host.next_group_item(light),
+            dark,
+            "矢印キーで次のラジオへ移らない"
+        );
         assert_eq!(
             host.next_group_item(dark),
             system,

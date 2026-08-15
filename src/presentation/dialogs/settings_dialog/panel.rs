@@ -105,7 +105,7 @@ pub mod test_support {
 
     impl PanelHost {
         /// 表示中のカテゴリ相当。
-        pub fn new() -> Self {
+        pub fn visible() -> Self {
             Self::build(true)
         }
 
