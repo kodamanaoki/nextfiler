@@ -5,7 +5,7 @@ menu-pin-add = ピン留めに追加(&P)
 menu-pin-remove = ピン留めを解除(&P)
 menu-show-registered-folders = 登録フォルダー一覧(&L)
 menu-tags-submenu = タグ(&G)
-menu-tags-manage = タグの管理...
+menu-tags-manage = タグの管理(&M)...
 menu-tags-empty = タグがありません
 # トーストは単一行・末尾省略なので短く保つ（長いと肝心の結論が省略で消える, #652）。
 toast-tags-save-failed = タグを保存できませんでした。変更は失われます
@@ -97,7 +97,7 @@ menu-mark-pattern = パターンでマーク(&G)...
 menu-mark-pattern-toggle = 直前パターンのマークを切り替え(&O)
 menu-mark-invert = マークを反転(&I)
 menu-compare-mark = フォルダー比較でマーク(&W)...
-menu-folder-sync = フォルダーの同期(&Y)...
+menu-folder-sync = フォルダーの同期(&H)...
 menu-view = 表示(&V)
 menu-view-refresh = 最新の情報に更新(&R)
 # 止めている間だけチェックが付く。保存しないので、次の起動では自動更新が効いた状態に戻る（#1375）。
@@ -740,7 +740,7 @@ progress-remaining-jobs = {" "}（残り {$count} 件）
 # サブツリーへのビュー設定一括適用（#485・Dolphin ApplyViewPropsJob 相当）
 progress-operation-apply-viewprops = ビュー設定を適用中...
 apply-viewprops-progress = {$count} 個のフォルダーを処理中...
-menu-view-apply-viewprops = このフォルダー以下すべてに表示設定を適用
+menu-view-apply-viewprops = このフォルダー以下すべてに表示設定を適用(&S)
 confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？
 
@@ -938,7 +938,7 @@ ftp-connect-error-title = FTP 接続エラー
 ftp-connect-error-failed = 接続に失敗しました: { $message }
 
 # SMB接続管理ダイアログ
-menu-smb-connections = 接続済みSMB共有の管理(&M)...
+menu-smb-connections = 接続済みSMB共有の管理(&A)...
 smb-connections-dialog-title = SMB共有の管理
 smb-connections-dialog-col-server = サーバー
 smb-connections-dialog-col-share = 共有名
@@ -1122,7 +1122,7 @@ sharepoint-site-name-label = 表示名（任意）:
 sharepoint-site-dialog-error-empty-url = SharePoint サイトの URL を入力してください。
 
 # クラウドストレージ接続先管理ダイアログ
-menu-cloud-manage = 接続先の管理(&M)...
+menu-cloud-manage = 接続先の管理(&C)...
 cloud-connections-dialog-title = クラウドストレージ接続先の管理
 cloud-connections-col-service = サービス
 cloud-connections-col-label = 名前

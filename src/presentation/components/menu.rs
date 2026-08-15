@@ -1113,6 +1113,96 @@ mod tests {
         assert_eq!(user_alias_cmd_slot(SHELLNEW_CMD_FIRST), None);
     }
 
+    /// 同じ階層に並ぶ項目のアクセスキーが重複しないこと（#1666）。
+    ///
+    /// 重複しても打鍵は死なない（`find_by_mnemonic` が候補を巡回する）が、**1 回押しても実行
+    /// されない**項目が生まれ、どれが選ばれるかは並び順で決まる。起票時の ja はネットワーク
+    /// メニューで `M` が 3 項目（SMB 共有の管理 / Microsoft 365 ログイン / 接続先の管理）、
+    /// 編集メニューで `Y` が 2 項目（やり直し / フォルダーの同期）に割り当たっていた。
+    ///
+    /// 見るのは [`MENUBAR`] だけ。右クリックメニューは選択やロケーションに応じて実行時に
+    /// 組み立てるので、並ぶ組み合わせが静的に決まらない。ネットワークのログアウト項目も
+    /// ここには載らないが、`login_and_logout_share_their_access_key`（`i18n`）が
+    /// ログインと同じ文字であることを保証するので、差し替わった姿もこの検査で覆われる。
+    #[test]
+    fn menubar_access_keys_are_unique_within_each_menu() {
+        use crate::infrastructure::i18n::menu_access_key;
+        use crate::presentation::command_registry;
+
+        fn collect_duplicates(
+            locale: &str,
+            menu: &str,
+            entries: &[(&str, &String)],
+            out: &mut Vec<String>,
+        ) -> usize {
+            let mut seen: HashMap<char, &str> = HashMap::new();
+            let mut measured = 0usize;
+            for (key, label) in entries {
+                // 表記そのもの（末尾 `(&X)` か）は i18n 側の検査が見る。ここは重複だけ。
+                let Some(access_key) = menu_access_key::of(label) else {
+                    continue;
+                };
+                measured += 1;
+                let access_key = access_key.to_ascii_uppercase();
+                if let Some(previous) = seen.insert(access_key, key) {
+                    out.push(format!(
+                        "  {locale} / {menu}: {access_key} が {previous} と {key} で重複"
+                    ));
+                }
+            }
+            measured
+        }
+
+        let labels_by_locale = menu_access_key::labels_by_locale();
+        assert!(
+            labels_by_locale.len() >= 2,
+            "突き合わせるロケールが足りない: {:?}",
+            labels_by_locale.keys().collect::<Vec<_>>()
+        );
+
+        let mut violations = Vec::new();
+        let mut measured = 0usize;
+        for (locale, labels) in &labels_by_locale {
+            let label_of = |key: &'static str| {
+                labels
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{locale} カタログに {key} が無い"))
+            };
+            let titles: Vec<(&str, &String)> = MENUBAR
+                .iter()
+                .map(|section| (section.title_key, label_of(section.title_key)))
+                .collect();
+            measured += collect_duplicates(locale, "メニューバー", &titles, &mut violations);
+            for section in MENUBAR {
+                let items: Vec<(&str, &String)> = section
+                    .items
+                    .iter()
+                    .filter_map(|node| match node {
+                        MenuNode::Item(id) => {
+                            let key = command_registry::by_id(*id)
+                                .and_then(|command| command.menu_key)
+                                .unwrap_or_else(|| panic!("id {id} に menu_key が無い"));
+                            Some((key, label_of(key)))
+                        }
+                        MenuNode::Separator => None,
+                    })
+                    .collect();
+                measured +=
+                    collect_duplicates(locale, section.title_key, &items, &mut violations);
+            }
+        }
+        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 を測る。
+        assert!(
+            measured >= 150,
+            "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
+        );
+        assert!(
+            violations.is_empty(),
+            "同じメニューでアクセスキーが重複している:\n{}",
+            violations.join("\n")
+        );
+    }
+
     /// 一覧が空でない（マクロの展開が壊れていない）ことの番人。上の 2 テストは
     /// [`ALL_MENU_IDS`] が空でも通ってしまうため。
     #[test]
