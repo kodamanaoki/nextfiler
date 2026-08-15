@@ -442,12 +442,17 @@ mod tests {
     /// クラウドセクション直下のサービス見出しも載せ直すこと。ブランド名は今のところ ja/en で
     /// 同じ綴りだが、**文言はカタログにある**ので訳された時点で同じ取り残しになる。
     ///
+    /// **ID ベースの 2 サービス（Google Drive / Box）を必ず入れる**。ルートの `VirtualPath` を
+    /// パス文字列へ落として照合すると、この 2 つだけ登録キーと一致せず静かに取り残される
+    /// （PR#1684 のレビュー指摘。`to_path_buf()` は末尾 ID の `root` / `0` に潰れる）。
+    /// URL 形の SharePoint だけで測るとその経路を通り抜ける。
+    ///
     /// 一方**ピン留め直下は触らない**。ピンにはクラウドのサービスルートも登録でき、レジストリで
     /// 引けてしまうが、そちらの表示名は `pinned_display_name` が決める別系統で、ここで上書き
     /// すると同じ行の名前の出所が 2 つになる。
     #[test]
     fn language_change_relabels_cloud_services_but_not_pins() {
-        use crate::application::navigator::descriptor_for;
+        use crate::application::navigator::{descriptor_for, root_vpath_for};
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
@@ -460,13 +465,16 @@ mod tests {
                 (VirtualPath::from_string(PINNED_ROOT_PATH), "旧ピン留め"),
             ],
         );
+        // ツリーへ積むクラウドルートは本番（`build_tree_roots`）と同じく `root_vpath` から作る。
+        let root_vpath = |path: &str| root_vpath_for(path).expect("正規ルートが引けること");
         let service = attach_children(
             &mut state,
             roots[0],
-            &[(
-                VirtualPath::from_string(SHAREPOINT_ROOT_PATH),
-                "旧 SharePoint",
-            )],
+            &[
+                (root_vpath(SHAREPOINT_ROOT_PATH), "旧 SharePoint"),
+                (root_vpath("gdrive://root"), "旧 Google Drive"),
+                (root_vpath("box://0"), "旧 Box"),
+            ],
         );
         // ピン留めしたクラウドのサービスルート。**レジストリで引ける**が対象外。
         let pin = attach_children(
@@ -480,14 +488,19 @@ mod tests {
 
         LocaleController::reapply(&mut state);
 
-        let expected = (descriptor_for(SHAREPOINT_ROOT_PATH)
-            .expect("SharePoint の記述子が引けること")
-            .display_name)();
-        assert_eq!(
-            node_text(&state, service[0]),
-            expected,
-            "クラウドのサービス見出しが旧言語のまま残る"
-        );
+        for (node, key) in service
+            .iter()
+            .zip([SHAREPOINT_ROOT_PATH, "gdrive://root", "box://0"])
+        {
+            let expected = (descriptor_for(key)
+                .unwrap_or_else(|| panic!("{key} の記述子が引けること"))
+                .display_name)();
+            assert_eq!(
+                node_text(&state, *node),
+                expected,
+                "クラウドのサービス見出し（{key}）が旧言語のまま残る"
+            );
+        }
         assert_eq!(
             node_text(&state, pin[0]),
             "ピンの表示名",

@@ -308,30 +308,33 @@ impl TreeController {
     /// [`pinned_display_name`](crate::infrastructure::pinned_root_filesystem::pinned_display_name)
     /// が決める別の系統で、ここで上書きすると出所が二重になる。
     pub fn reapply_scheme_labels(state: &WindowState) {
+        use crate::application::navigator::descriptor_for_vpath;
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
 
         let Some(tv) = state.ui.tree_view_state.view.as_ref() else {
             return;
         };
-        let registry_path = |node: NodeHandle| -> Option<String> {
-            let vpath = state.ui.tree_view_state.item_map.get(&node)?;
-            Some(vpath.to_path_buf().to_string_lossy().into_owned())
-        };
-        let relabel = |node: NodeHandle, path: &str| {
-            if let Some(d) = crate::application::navigator::descriptor_for(path) {
+        let relabel = |node: NodeHandle| {
+            let Some(vpath) = state.ui.tree_view_state.item_map.get(&node) else {
+                return;
+            };
+            // 照合は `VirtualPath` のまま行う。パス文字列へ落とすと Google Drive / Box だけ
+            // 引けない（[`descriptor_for_vpath`] に理由がある）。
+            if let Some(d) = descriptor_for_vpath(vpath) {
                 tv.set_node_text(node, (d.display_name)());
             }
         };
+        let is_cloud_section = |node: NodeHandle| {
+            matches!(
+                state.ui.tree_view_state.item_map.get(&node),
+                Some(VirtualPath::Physical(p)) if p.to_string_lossy() == CLOUD_ROOT_PATH
+            )
+        };
         for root in tv.root_nodes() {
-            let Some(path) = registry_path(root) else {
-                continue;
-            };
-            relabel(root, &path);
-            if path == CLOUD_ROOT_PATH {
+            relabel(root);
+            if is_cloud_section(root) {
                 for child in tv.node_children(root) {
-                    if let Some(child_path) = registry_path(child) {
-                        relabel(child, &child_path);
-                    }
+                    relabel(child);
                 }
             }
         }
