@@ -453,6 +453,116 @@ fn item_touches(state: &ViewState, index: usize, dirty: RECT) -> bool {
     rect.is_some_and(|r| touches(r, dirty, overlay_bleed(state.dpi)))
 }
 
+/// 既存画素をずらすスクロール（#1661）から外す状況。
+///
+/// **クライアント座標に固定された描画があるかどうか**が基準で、あると画素をずらした結果が
+/// 「その場に留まるべきもの」まで動かしてしまう。`ViewState` から値を採るのは
+/// [`ScrollGuards::of`] の 1 か所だけで、判定は [`scroll_shift`] が持つ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScrollGuards {
+    /// ラバーバンド（#838）進行中。矩形は起点がコンテンツ座標・現在位置がクライアント座標なので、
+    /// スクロールすると**形そのものが変わる**（画素をずらしても合わない）。
+    pub rubber_band: bool,
+    /// 内部 D&D（#587）進行中、またはドロップ先ハイライトが出ている。
+    /// [`DropHighlight::View`] はビュー外周＝クライアント固定の枠。
+    pub dragging: bool,
+    /// インラインリネーム（#899）の `EDIT` を重ねている。子ウィンドウなので画素と一緒には動かず、
+    /// スクロール後に [`inline_edit::reposition`] が別途動かす。
+    pub inline_edit: bool,
+}
+
+impl ScrollGuards {
+    /// 現在のビューの状態から採る。
+    pub(super) fn of(state: &ViewState) -> Self {
+        Self {
+            rubber_band: rubber_band::is_active(state),
+            dragging: state.dnd.dragging
+                || !matches!(state.dnd.drop_highlight, DropHighlight::None),
+            inline_edit: inline_edit::is_editing(state),
+        }
+    }
+}
+
+/// スクロールで動かす画素（#1661）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ScrollShift {
+    /// 内容の移動量（px）。下向きが正＝上へスクロールして内容が下がる向き。
+    pub dy: i32,
+    /// ずらす範囲。ヘッダー（#834）は動かさないので、その下だけ。
+    pub area: RECT,
+}
+
+/// スクロール位置が `prev_offset` から `next_offset` へ動いたコマで、既存画素をずらして
+/// 露出した帯だけを描き直せるか（#1661）。`None` なら全面を無効化する。
+///
+/// **飛ばす条件はここ 1 か所だけに置く。** 呼び出し側にも条件を書くと、片方を外しても検査が
+/// 緑のまま通る（#1660 の `item_touches` と同じ理由）。
+///
+/// `None` へ倒すのは 4 つ:
+///
+/// 1. [`ScrollGuards`] のいずれか——クライアント固定の描画がある
+/// 2. 動いていない（`dy == 0`）——`sync_scroll_pos` は選択変更を伴う経路からも呼ばれ、
+///    再描画をこの関数の呼び出し元に委ねている。ここで何も無効化しないと選択が映らない
+/// 3. 行領域が無い（ヘッダーだけ・幅 0）
+/// 4. 移動量が行領域の高さ以上——残る画素が 1 行も無く、`ScrollWindowEx` の `BitBlt` が無駄になる
+fn scroll_shift(
+    prev_offset: i32,
+    next_offset: i32,
+    client: RECT,
+    header_h: i32,
+    guards: ScrollGuards,
+) -> Option<ScrollShift> {
+    if guards.rubber_band || guards.dragging || guards.inline_edit {
+        return None;
+    }
+    let area = RECT {
+        top: client.top.max(header_h),
+        ..client
+    };
+    let height = area.bottom - area.top;
+    if height <= 0 || area.right <= area.left {
+        return None;
+    }
+    // 内容は「スクロール位置が増えた向きの逆」へ動く。
+    let dy = prev_offset - next_offset;
+    (dy != 0 && dy.abs() < height).then_some(ScrollShift { dy, area })
+}
+
+/// スクロールのコマで既存画素をずらす（#1661）。ずらせたら `true`、全面再描画が要るなら `false`。
+///
+/// `ScrollWindowEx` は**画面の画素を直接ずらし、露出した帯だけを無効化する**（未描画の更新領域も
+/// 一緒にずらしてくれるので、非同期アイコンの反映待ちが残っていても位置が合う）。`SW_ERASE` は
+/// 付けない——`WM_ERASEBKGND` は `1` を返して何もしない設計で、背景は `paint` が塗る。
+/// `SW_SCROLLCHILDREN` も要らない（子は `EDIT` だけで、その間は [`ScrollGuards`] が全面へ倒す）。
+pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> bool {
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let Some(shift) = scroll_shift(
+        prev_offset,
+        state.layouter.scroll_offset(),
+        client,
+        state.metrics.header_height,
+        ScrollGuards::of(state),
+    ) else {
+        return false;
+    };
+    unsafe {
+        ScrollWindowEx(
+            hwnd,
+            0,
+            shift.dy,
+            Some(&shift.area),
+            Some(&shift.area),
+            None,
+            None,
+            SW_INVALIDATE,
+        );
+    }
+    true
+}
+
 /// `WM_PAINT` 本体。ダブルバッファでヘッダーと可視行を描く。
 pub(super) fn paint(hwnd: HWND, state: &ViewState) {
     unsafe {
@@ -1930,8 +2040,9 @@ fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        BackplateColors, Rect, dim_toward, dirty_rect, fit_name_for_width, grid_label_format,
-        grid_overlay_rect, overlay_badge_rect, overlay_bleed, overlay_step, touches,
+        BackplateColors, Rect, ScrollGuards, ScrollShift, dim_toward, dirty_rect,
+        fit_name_for_width, grid_label_format, grid_overlay_rect, overlay_badge_rect,
+        overlay_bleed, overlay_step, scroll_shift, touches,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -2167,6 +2278,111 @@ mod tests {
             None,
             "クライアントが 0 幅なら描くものは無い"
         );
+    }
+
+    // ------------------------------------------------------------
+    // スクロールの部分再描画（#1661）
+    // ------------------------------------------------------------
+
+    /// クライアント 800x600・ヘッダー 24px。行領域は y=24..600（高さ 576）。
+    const CLIENT: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    const HEADER_H: i32 = 24;
+
+    /// どの門番も立っていない状態。
+    const OPEN: ScrollGuards = ScrollGuards {
+        rubber_band: false,
+        dragging: false,
+        inline_edit: false,
+    };
+
+    fn shift(prev: i32, next: i32) -> Option<ScrollShift> {
+        scroll_shift(prev, next, CLIENT, HEADER_H, OPEN)
+    }
+
+    #[test]
+    fn scrolling_shifts_the_rows_area_by_the_offset_delta() {
+        // 下へスクロール（offset が増える）＝内容は上へ動くので dy は負。
+        let down = shift(0, 30).expect("ずらせる");
+        assert_eq!(down.dy, -30);
+        // 上へスクロール（offset が減る）＝内容は下へ動くので dy は正。
+        assert_eq!(shift(30, 0).expect("ずらせる").dy, 30);
+    }
+
+    #[test]
+    fn the_header_band_never_moves() {
+        // ヘッダー（#834）はスクロールしない。ここを `client` のままにすると、列見出しごと
+        // 上下へ流れて露出した帯にも描かれない（`paint` はヘッダーを常に y=0 から描くため）。
+        let area = shift(0, 30).expect("ずらせる").area;
+        assert_eq!(area.top, HEADER_H);
+        assert_eq!(
+            (area.left, area.right, area.bottom),
+            (CLIENT.left, CLIENT.right, CLIENT.bottom)
+        );
+    }
+
+    #[test]
+    fn a_frame_that_did_not_scroll_falls_back_to_a_full_repaint() {
+        // `sync_scroll_pos` は選択・フォーカスを変えた経路からも呼ばれ、その再描画をこの
+        // 全面無効化へ委ねている（`input::apply_outcome` は呼んだら `return` する）。
+        // 動いていないコマでずらす側へ倒すと、**何も無効化しないまま選択が映らない**。
+        assert_eq!(shift(120, 120), None);
+    }
+
+    #[test]
+    fn a_jump_larger_than_the_rows_area_falls_back_to_a_full_repaint() {
+        let height = CLIENT.bottom - HEADER_H;
+        assert_eq!(shift(0, height - 1).expect("ずらせる").dy, -(height - 1));
+        // ちょうど高さぶん動くと残る画素が 1 行も無い（`ScrollWindowEx` の `BitBlt` が無駄）。
+        assert_eq!(shift(0, height), None);
+        assert_eq!(shift(height + 500, 0), None);
+    }
+
+    #[test]
+    fn a_view_without_a_rows_area_falls_back_to_a_full_repaint() {
+        // ヘッダーがクライアントを埋めている / 幅が無い。
+        assert_eq!(scroll_shift(0, 30, CLIENT, CLIENT.bottom, OPEN), None);
+        let no_width = RECT { right: 0, ..CLIENT };
+        assert_eq!(scroll_shift(0, 30, no_width, HEADER_H, OPEN), None);
+    }
+
+    #[test]
+    fn client_fixed_drawing_falls_back_to_a_full_repaint() {
+        // クライアント座標に固定された描画があるコマは画素をずらせない。3 つを**別々に**
+        // 立てて確かめる——1 つにまとめると、判定から 1 つ落としても検査が緑のまま通る。
+        for (name, guards) in [
+            (
+                "ラバーバンド（#838）は起点がコンテンツ座標・現在位置がクライアント座標で形が変わる",
+                ScrollGuards {
+                    rubber_band: true,
+                    ..OPEN
+                },
+            ),
+            (
+                "D&D（#587）の DropHighlight::View はビュー外周の枠",
+                ScrollGuards {
+                    dragging: true,
+                    ..OPEN
+                },
+            ),
+            (
+                "インラインリネーム（#899）の EDIT は子ウィンドウで画素と一緒には動かない",
+                ScrollGuards {
+                    inline_edit: true,
+                    ..OPEN
+                },
+            ),
+        ] {
+            assert_eq!(
+                scroll_shift(0, 30, CLIENT, HEADER_H, guards),
+                None,
+                "{name}"
+            );
+        }
     }
 
     fn inner_rect() -> RECT {
