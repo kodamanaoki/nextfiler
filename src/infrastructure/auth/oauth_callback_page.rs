@@ -75,10 +75,25 @@ pub enum CallbackOutcome {
 ///
 /// 失敗したのは**認可**であって HTTP ではない。リクエストは受理できていて、意味のある
 /// ページを返している。`4xx` にしても利用者に見えるのは同じ本文で、分岐が増えるだけ。
+///
+/// # なぜ長さを明示するか
+///
+/// `Content-Length` が無い応答は、本文の終端が**接続が閉じたこと**でしか決まらない。
+/// 応答を書いた直後に接続を手放す実装なので実際には届くが、途中で切れたのか最後まで来たのかを
+/// ブラウザーが区別できない形ではある。このページの目的は「利用者に必ず何かを見せる」ことなので、
+/// 曖昧さは残さない。`Connection: close` は「1 本受けたら終わり」というこのサーバーの実態を
+/// そのまま伝えるもので、ブラウザーが keep-alive を期待して待つのを防ぐ。
 pub fn response_for(outcome: &CallbackOutcome) -> String {
+    let body = page_for(outcome);
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}",
-        page_for(outcome)
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {len}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        // 文字数ではなくバイト長。日本語のページは 1 文字が 3 バイトになる。
+        len = body.len(),
     )
 }
 
@@ -292,6 +307,13 @@ mod tests {
             assert!(
                 body.starts_with("<!DOCTYPE html>") && body.ends_with("</html>"),
                 "{outcome:?}: 本文が HTML 文書になっていない:\n{body}"
+            );
+            // 長さは**バイト**で数える。文字数で書くと日本語のページだけ本文が途中で
+            // 切れる（1 文字 3 バイト）——ロケールでしか出ない壊れ方なので機械で押さえる。
+            assert!(
+                headers.contains(&format!("Content-Length: {}", body.len())),
+                "{outcome:?}: Content-Length が本文のバイト長と合っていない（本文 {} バイト）: {headers:?}",
+                body.len()
             );
         }
     }

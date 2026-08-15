@@ -114,6 +114,27 @@ fn every_page_is_rendered_in_the_current_locale() {
                 "{outcome:?} / {locale}: ページに製品名 {APP_NAME} が出ていない:\n{page}"
             );
         }
+
+        // 申告した長さが本文のバイト長と合っていること。文字数で数えると本文が途中で切れる
+        // （日本語は 1 文字 3 バイト）。**ここは訳文が載った状態で見る**——単体テストは
+        // ローダー未初期化でキー名しか描かないので、多バイトの量が桁違いに少ない
+        // （実測では字形の ✓ / ✕ だけでも変異は捕まるが、それに寄りかからない）。
+        for (locale, response) in [("en", &en), ("ja", &ja)] {
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap_or_else(|| {
+                panic!("{outcome:?} / {locale}: ヘッダーと本文が分かれていない")
+            });
+            let declared = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap_or_else(|| panic!("{outcome:?} / {locale}: Content-Length が無い"));
+            assert_eq!(
+                declared
+                    .parse::<usize>()
+                    .expect("Content-Length は数値のはず"),
+                body.len(),
+                "{outcome:?} / {locale}: 申告した長さが本文のバイト長と違う（文字数で数えていないか）"
+            );
+        }
     }
 
     // 3 枚が**別々の見出し**を持つこと。片方のキーをもう片方に取り違えても、上の検査は
