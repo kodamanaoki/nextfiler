@@ -406,11 +406,18 @@ fn draw_frame(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: COLORR
 
 /// このコマで描く範囲（#1660）。`ps.rcPaint` をクライアント矩形と交差させたもので、空なら `None`。
 ///
-/// [`paint`] の**5 か所**——背景の `FillRect` / `mem_dc` のクリップ / 行のクリップを解いた後の
+/// [`paint`] の 5 か所——背景の `FillRect` / `mem_dc` のクリップ / 行のクリップを解いた後の
 /// 掛け直し / 減光 / 最後の `BitBlt`——と、行・セルを飛ばす門番（[`item_touches`]）は、すべて
-/// この 1 つの値を見る。**揃っていないと壊れる**: `mem_dc` は毎回作り直す未初期化のビットマップ
-/// なので、描く範囲だけ絞って全面を `BitBlt` するとゴミが出る。逆に `BitBlt` だけ絞っても
-/// 速くならない。
+/// この 1 つの値を見る。
+///
+/// **守るべき不変条件は「描く範囲が更新領域を覆っていること」**で、`rcPaint` はその外接矩形
+/// だから覆える。`FillRect`・クリップ・[`item_touches`] を `rcPaint` より狭めると、そのぶんが
+/// 描かれないまま画面へ出る。
+///
+/// 一方 **`BitBlt` を絞るのは速さのためだけ**で、正しさには要らない。`BeginPaint` が返す DC は
+/// 更新領域でクリップされているので、バックバッファの未初期化部分を全面転送しても画面には出ない
+/// （実機で確認: 全面 `BitBlt` に戻したビルドでも 13 通りの撮り比べが 1 画素も違わなかった）。
+/// それでも絞るのは、1 コマあたり数 MB の転送を丸ごと省けるため。
 fn dirty_rect(rc_paint: RECT, client: RECT) -> Option<RECT> {
     let rect = RECT {
         left: rc_paint.left.max(client.left),
