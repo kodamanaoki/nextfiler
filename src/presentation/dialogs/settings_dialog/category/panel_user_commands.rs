@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::domain::config::{AppConfig as Config, UserCommandConfig};
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::user_command_edit_dialog::UserCommandEditDialog;
 
@@ -98,7 +98,7 @@ pub fn create(
         .id(ID_UC_LISTBOX)
         .build()?;
 
-    for &(id, x, w) in BUTTONS {
+    for (index, &(id, x, w)) in BUTTONS.iter().enumerate() {
         let text = match id {
             ID_UC_BTN_ADD => crate::fl!("settings-user-commands-btn-add"),
             ID_UC_BTN_EDIT => crate::fl!("settings-user-commands-btn-edit"),
@@ -106,12 +106,17 @@ pub fn create(
             ID_UC_BTN_UP => crate::fl!("dialog-registered-folders-btn-up"),
             _ => crate::fl!("dialog-registered-folders-btn-down"),
         };
-        ControlBuilder::new(parent, dpi)
+        let builder = ControlBuilder::new(parent, dpi)
             .class(windows::core::w!("BUTTON"))
             .text(&text)
             .rect(x, BTN_Y, w, BTN_H)
-            .id(id)
-            .build()?;
+            .id(id);
+        // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+        if index == 0 {
+            builder.build()?
+        } else {
+            builder.group_member(GroupMember::Button).build()?
+        };
     }
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);

@@ -29,7 +29,7 @@ use windows::core::{HSTRING, w};
 
 use crate::application::tag_manager::TagManager;
 use crate::domain::tag::{TagColor, TagId, TagStore};
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -201,7 +201,7 @@ impl DialogState {
             let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
         }
 
-        for (id, label_key, x) in [
+        for (index, (id, label_key, x)) in [
             (ID_BTN_ADD, "dialog-tags-btn-add", FIELD_X),
             (
                 ID_BTN_UPDATE,
@@ -213,14 +213,22 @@ impl DialogState {
                 "dialog-tags-btn-delete",
                 FIELD_X + (SMALL_BTN_W + SMALL_BTN_GAP) * 2,
             ),
-        ] {
-            ControlBuilder::new(window, dpi)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&crate::infrastructure::i18n::tr(label_key))
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect(x, SMALL_BTN_Y, SMALL_BTN_W, SMALL_BTN_H)
-                .id(id)
-                .build()?;
+                .id(id);
+            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            if index == 0 {
+                builder.build()?
+            } else {
+                builder.group_member(GroupMember::Button).build()?
+            };
         }
 
         ControlBuilder::new(window, dpi)

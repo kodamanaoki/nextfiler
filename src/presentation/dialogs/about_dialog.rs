@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::presentation::constants::{APP_NAME, id};
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_GAP, BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, MARGIN_RIGHT, WindowCreateParams,
     scale_to_dpi,
@@ -224,6 +224,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-close"))
+            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
             .rect_raw(close_x, button_y, s(BUTTON_WIDTH), s(BUTTON_HEIGHT))
             .id(ID_BTN_CLOSE)

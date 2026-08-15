@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::config::AppConfig as Config;
-use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -82,21 +82,25 @@ pub fn create(
         .rect(BM_BTN_ADD_X, BM_BTN_Y, BM_BTN_ADD_W, BM_BTN_H)
         .id(ID_BM_BTN_ADD)
         .build()?;
+    // 以降は同じ帯の 2 個目以降。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
     ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-delete"))
+        .group_member(GroupMember::Button)
         .rect(BM_BTN_DELETE_X, BM_BTN_Y, BM_BTN_DELETE_W, BM_BTN_H)
         .id(ID_BM_BTN_DELETE)
         .build()?;
     ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-up"))
+        .group_member(GroupMember::Button)
         .rect(BM_BTN_UP_X, BM_BTN_Y, BM_BTN_UP_W, BM_BTN_H)
         .id(ID_BM_BTN_UP)
         .build()?;
     ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-down"))
+        .group_member(GroupMember::Button)
         .rect(BM_BTN_DOWN_X, BM_BTN_Y, BM_BTN_DOWN_W, BM_BTN_H)
         .id(ID_BM_BTN_DOWN)
         .build()?;
