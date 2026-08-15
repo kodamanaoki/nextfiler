@@ -22,7 +22,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetDlgCtrlID, GetDlgItem, HICON, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
     SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -508,7 +508,7 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&crate::fl!("confirmation-overwrite-apply-to-all"))
-                .style(WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX)
+                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX)
                 .rect_raw(
                     scale(MARGIN),
                     calc_checkbox_y(icon_size, &scale),
@@ -529,12 +529,13 @@ impl DialogState {
 
         // ボタンは全部ここで作る。共通の `create_ok_cancel_buttons` は使わない——選択肢が
         // 3〜4 つあるダイアログで既定ラベルの「OK」は何が起きるか伝えない（実機で確認）。
+        // ヘルパーを使わないぶん `WS_TABSTOP` も自分で付ける責任がある（#1665）。
         for (i, id) in ids.iter().enumerate() {
             // 既定ボタン（Enter で発火）は上書き。
             let style = if *id == const_id::ID_OK {
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON
             } else {
-                WS_CHILD | WS_VISIBLE
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP
             };
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
@@ -1139,6 +1140,72 @@ mod tests {
         let scale = |v: i32| v;
         let xs = DialogHelper::calc_right_aligned_buttons(DIALOG_WIDTH, 4, 96);
         assert!(xs[0] >= scale(MARGIN), "左端がマージンを割っている: {xs:?}");
+    }
+
+    /// 検証用のダイアログ相当。実物と同じく `#32770` ではないただの窓で、
+    /// `IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、これで足りる。
+    fn host() -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_CLIPCHILDREN};
+        use windows::core::PCWSTR;
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    /// `IsDialogMessageW` が Tab で次のコントロールを決めるのに使うのと同じ関数。
+    fn next_tab_item(host: HWND, from: HWND) -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::GetNextDlgTabItem;
+        unsafe { GetNextDlgTabItem(host, Some(from), false) }.expect("巡回先を取れない")
+    }
+
+    /// このダイアログはボタンを自前で作る（3〜4 択なので共通ヘルパーのラベルが使えない）ため、
+    /// `WS_TABSTOP` を落としてもヘルパー側の検査には掛からない。独立に測る（#1665）。
+    #[test]
+    fn every_choice_is_reachable_by_tab() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let host = host();
+        let conflict = ConflictInfo::named("a.txt");
+        let (_, icons) = unsafe {
+            DialogState::create_controls(host, &conflict, HFONT(std::ptr::null_mut()), true, 96)
+        }
+        .expect("コントロールを作れない");
+
+        let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("コントロールが無い");
+
+        // 巡回は生成順（Z オーダー）に従う: 「以降に適用」→ 上書き → スキップ → 別名 → キャンセル。
+        let mut ring = vec![control(ID_APPLY_ALL)];
+        ring.extend(button_ids(true).into_iter().map(control));
+
+        for (i, from) in ring.iter().enumerate() {
+            let expected = ring[(i + 1) % ring.len()];
+            assert_eq!(
+                next_tab_item(host, *from),
+                expected,
+                "巡回の {i} 番目から次へ回れない（WS_TABSTOP の欠落）"
+            );
+        }
+
+        unsafe {
+            for icon in icons {
+                let _ = DestroyIcon(icon);
+            }
+            let _ = DestroyWindow(host);
+        }
     }
 
     #[test]
