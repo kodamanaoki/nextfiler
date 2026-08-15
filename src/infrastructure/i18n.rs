@@ -961,7 +961,9 @@ selected = { $n ->
                 continue;
             }
             for (key, label) in labels {
-                let expected = reference.get(key).map(|text| super::menu_access_key::of(text));
+                let expected = reference
+                    .get(key)
+                    .map(|text| super::menu_access_key::of(text));
                 let actual = Some(super::menu_access_key::of(label));
                 if expected != actual {
                     violations.push(format!(

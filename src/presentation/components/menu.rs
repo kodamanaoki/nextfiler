@@ -1187,8 +1187,7 @@ mod tests {
                         MenuNode::Separator => None,
                     })
                     .collect();
-                measured +=
-                    collect_duplicates(locale, section.title_key, &items, &mut violations);
+                measured += collect_duplicates(locale, section.title_key, &items, &mut violations);
             }
         }
         // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 を測る。
