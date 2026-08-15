@@ -100,9 +100,14 @@ fn message_keys() -> BTreeSet<String> {
 ///
 /// `fl` / `tr` / `tr_args` は**同じ解決経路**、`key` / `key_with` / `*_key` は**キーそのもの**を
 /// 扱う。どちらもローダーの状態に依存しないので、そこに書かれたキーは通す。
+///
+/// `key` で始まるだけの名前（`keys_of` など）は通さない。除外は**検出漏れ側へ倒れる**ので、
+/// 語の途中で切れる一致は取らない。
 fn is_key_api(name: &str) -> bool {
     let name = name.trim_end_matches('!');
-    matches!(name, "fl" | "tr" | "tr_args") || name.starts_with("key") || name.ends_with("_key")
+    matches!(name, "fl" | "tr" | "tr_args" | "key")
+        || name.starts_with("key_")
+        || name.ends_with("_key")
 }
 
 /// パス付きの呼び出し名を構成しうるバイト（`crate::fl!` の `crate`・`::`・`!` を含む）。
@@ -372,6 +377,15 @@ fn the_scanner_ignores_an_assertion_about_the_key_itself() {
 fn the_scanner_ignores_an_assertion_about_a_key_returning_api() {
     let src = format!(r#"assert_eq!(format.label_key(), "{KEY}");"#);
     assert_eq!(violations(&src), Vec::<String>::new());
+    let src = format!(r#"assert_eq!(detail, ErrorDetail::key_with("{KEY}", args));"#);
+    assert_eq!(violations(&src), Vec::<String>::new());
+}
+
+#[test]
+fn the_key_api_check_does_not_match_a_name_that_merely_starts_with_key() {
+    // 除外は検出漏れ側へ倒れるので、`key` で始まるだけの名前まで通してはならない。
+    let src = format!(r#"assert_eq!(keys_of(x), "{KEY}");"#);
+    assert_eq!(violations(&src), vec![KEY.to_string()]);
 }
 
 #[test]
