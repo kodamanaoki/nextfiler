@@ -96,18 +96,44 @@ fn message_keys() -> BTreeSet<String> {
 // 走査
 // ---------------------------------------------------------------------------
 
-/// 呼び出し名が「キーを受け取る／返す API」か。
+/// 期待値にキー文字列を書いてよい呼び出し。**i18n のキーを受け取る／返すものだけ**を名指しする。
 ///
-/// `fl` / `tr` / `tr_args` は**同じ解決経路**、`key` / `key_with` / `*_key` は**キーそのもの**を
-/// 扱う。どちらもローダーの状態に依存しないので、そこに書かれたキーは通す。
+/// `*_key` / `key_*` という**名前の形では判定しない**。リポジトリには i18n と無関係な同形の
+/// 名前が多数あり（実測で `credential_key` 85・`contains_key` 51・`natural_key` 15・
+/// `name_key` 32・`dir_key` 24・`key_of` 8 ほか）、形で許すと関係ない呼び出しが 1 つ混ざる
+/// だけで [`asserts_about_a_key`] が真になり、同じアサーションの中の裸のキーを素通しする
+/// （PR #1679 のレビュー指摘）。**除外は検出漏れ側へ倒れる**ので、増やすときは
+/// 「ローダーの状態に依存しないか」を確かめてから足す。
 ///
-/// `key` で始まるだけの名前（`keys_of` など）は通さない。除外は**検出漏れ側へ倒れる**ので、
-/// 語の途中で切れる一致は取らない。
-fn is_key_api(name: &str) -> bool {
-    let name = name.trim_end_matches('!');
-    matches!(name, "fl" | "tr" | "tr_args" | "key")
-        || name.starts_with("key_")
-        || name.ends_with("_key")
+/// 表記は「末尾 1 セグメント」か「末尾 2 セグメント」。`tr` のような短い名前は修飾込みで
+/// 書く（`use` で裸に呼ぶと通らないが、そのときは修飾して書けばよい）。
+const KEY_APIS: &[&str] = &[
+    // 同じ解決経路（未初期化なら両辺ともキー、初期化済みなら両辺とも訳文）。
+    "fl!",
+    "i18n::tr",
+    "i18n::tr_args",
+    // 期待値を産出の前後 2 回引く述語（`src/infrastructure/i18n.rs`）。
+    "i18n::resolved_like",
+    // キーそのものを運ぶ・返す（ローダーを引かない）。
+    "ErrorDetail::key",
+    "ErrorDetail::key_with",
+    "label_key",
+    "message_key",
+];
+
+/// 呼び出しのパス（`crate::fl!` / `ErrorDetail::key` / `label_key`）が [`KEY_APIS`] のどれかか。
+fn is_key_api(path: &str) -> bool {
+    let segments: Vec<&str> = path.rsplit("::").take(2).collect();
+    let Some(last) = segments.first() else {
+        return false;
+    };
+    if KEY_APIS.contains(last) {
+        return true;
+    }
+    match segments.get(1) {
+        Some(prev) => KEY_APIS.contains(&format!("{prev}::{last}").as_str()),
+        None => false,
+    }
 }
 
 /// パス付きの呼び出し名を構成しうるバイト（`crate::fl!` の `crate`・`::`・`!` を含む）。
@@ -115,10 +141,10 @@ fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'!')
 }
 
-/// `at` の直前から遡って、`at` を囲んでいる関数／マクロ呼び出しの名前（`::` の最後の区切り）を返す。
+/// `at` の直前から遡って、`at` を囲んでいる関数／マクロ呼び出しのパスを返す。
 ///
 /// `[` や `{` が先に開いていれば呼び出しではない（`vec!["…"]` の要素など）ので `None`。
-fn enclosing_callee(masked: &str, at: usize) -> Option<String> {
+fn enclosing_callee(masked: &str, at: usize) -> Option<&str> {
     let bytes = masked.as_bytes();
     let mut depth = 0usize;
     let mut i = at;
@@ -127,13 +153,8 @@ fn enclosing_callee(masked: &str, at: usize) -> Option<String> {
         match bytes[i] {
             b')' | b']' | b'}' => depth += 1,
             b'(' if depth == 0 => {
-                let mut start = i;
-                while start > 0 && is_path_byte(bytes[start - 1]) {
-                    start -= 1;
-                }
-                let path = &masked[start..i];
-                let name = path.rsplit("::").next().unwrap_or(path);
-                return (!name.is_empty()).then(|| name.to_string());
+                let path = callee_before(masked, i);
+                return (!path.is_empty()).then_some(path);
             }
             b'[' | b'{' if depth == 0 => return None,
             b'(' | b'[' | b'{' => depth -= 1,
@@ -141,6 +162,17 @@ fn enclosing_callee(masked: &str, at: usize) -> Option<String> {
         }
     }
     None
+}
+
+/// `open`（開き括弧の位置）の直前にある呼び出しのパス。メソッド呼び出しは `.` で切れるので
+/// `label_key` のように受け手を含まない形になる。
+fn callee_before(text: &str, open: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = open;
+    while start > 0 && is_path_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    &text[start..open]
 }
 
 /// `masked` の中のアサーションマクロの引数範囲 `[開き括弧の次, 閉じ括弧)`。
@@ -201,16 +233,8 @@ fn matching(bytes: &[u8], open: usize, opener: u8, closer: u8) -> Option<usize> 
 /// 変数名やコメントに書いただけでは通らない。
 fn asserts_about_a_key(masked: &str, span: (usize, usize)) -> bool {
     let text = &masked[span.0..span.1];
-    text.match_indices('(').any(|(at, _)| {
-        let bytes = text.as_bytes();
-        let mut start = at;
-        while start > 0 && is_path_byte(bytes[start - 1]) {
-            start -= 1;
-        }
-        let path = &text[start..at];
-        let name = path.rsplit("::").next().unwrap_or(path);
-        !name.is_empty() && is_key_api(name)
-    })
+    text.match_indices('(')
+        .any(|(at, _)| is_key_api(callee_before(text, at)))
 }
 
 /// 走査の集計。空回りガードに使う。
@@ -239,7 +263,7 @@ fn violations_in(src: &str, keys: &BTreeSet<String>, tally: &mut Tally) -> Vec<(
         };
         tally.keys_in_asserts += 1;
         // 同じ解決経路（`fl!` / `tr`）か、キーを運ぶ API（`ErrorDetail::key`）の引数。
-        if enclosing_callee(&masked, literal.start - 1).is_some_and(|n| is_key_api(&n)) {
+        if enclosing_callee(&masked, literal.start - 1).is_some_and(is_key_api) {
             continue;
         }
         // 比べている値のほうがキー（`label_key()` など）。
@@ -382,10 +406,44 @@ fn the_scanner_ignores_an_assertion_about_a_key_returning_api() {
 }
 
 #[test]
-fn the_key_api_check_does_not_match_a_name_that_merely_starts_with_key() {
-    // 除外は検出漏れ側へ倒れるので、`key` で始まるだけの名前まで通してはならない。
-    let src = format!(r#"assert_eq!(keys_of(x), "{KEY}");"#);
+fn the_scanner_ignores_an_expectation_checked_by_the_two_sample_predicate() {
+    // `i18n::resolved_like` は期待値を産出の前後 2 回引く（`src/infrastructure/i18n.rs`）。
+    let src = format!(r#"assert!(i18n::resolved_like("{KEY}", || produce()).is_ok());"#);
+    assert_eq!(violations(&src), Vec::<String>::new());
+}
+
+#[test]
+fn the_key_api_check_does_not_match_unrelated_key_shaped_names() {
+    // 除外は検出漏れ側へ倒れる。リポジトリに多数ある i18n と無関係な `*_key` / `key_*` は
+    // 通してはならない（PR #1679 のレビュー指摘）。
+    for callee in [
+        "natural_key",
+        "credential_key",
+        "name_key",
+        "dir_key",
+        "keys_of",
+        "key_of",
+        "key_msg",
+    ] {
+        let src = format!(r#"assert_eq!({callee}(x), "{KEY}");"#);
+        assert_eq!(
+            violations(&src),
+            vec![KEY.to_string()],
+            "{callee} を i18n のキー API として通している"
+        );
+    }
+    // 同じアサーションの中に無関係な `*_key` が混ざっても素通ししない。
+    let src = format!(r#"assert_eq!(map.contains_key(x), true, "{KEY}");"#);
     assert_eq!(violations(&src), vec![KEY.to_string()]);
+}
+
+#[test]
+fn the_key_api_check_needs_the_qualifier_for_short_names() {
+    // `tr` のような短い名前は修飾込みでしか通らない（`attr` 等との取り違えを避ける）。
+    let src = format!(r#"assert_eq!(label, i18n::tr("{KEY}"));"#);
+    assert_eq!(violations(&src), Vec::<String>::new());
+    let src = format!(r#"assert_eq!(label, crate::infrastructure::i18n::tr("{KEY}"));"#);
+    assert_eq!(violations(&src), Vec::<String>::new());
 }
 
 #[test]

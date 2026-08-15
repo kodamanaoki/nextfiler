@@ -738,31 +738,26 @@ mod tests {
         assert!(descriptor_for_service(ServiceType::OneDriveBusiness).is_none());
     }
 
-    /// 表示名の単一ソースが `tree-*` ラベルであること。
+    /// 表示名の単一ソースが `tree-*` ラベルであること。OneDrive personal/business は合成
+    /// OneDrive 記述子のラベルへ集約する。
     ///
-    /// 期待値は**キー文字列ではなく `fl!` で作る**（#1663）。`i18n::LOADER` はプロセス全体で
-    /// 1 つなので、キーを直書きすると「同じテストバイナリの中でまだ誰も `i18n::init` を
-    /// 呼んでいない」ことに依存し、テスト順で稀に落ちる。同じ解決経路から期待値を作れば、
-    /// ローダーが未初期化でも初期化済みでも「どのキーを引いているか」を押さえられる。
+    /// どのキーから来ているかは [`i18n::resolved_like`] で見る（#1663）。`i18n::LOADER` は
+    /// プロセス全体で 1 つなので、キーを直書きしても `fl!` で期待値を作っても、実値と期待値を
+    /// 1 回ずつ引く形は `i18n::init` が完了する瞬間を跨いで稀に落ちる。`resolved_like` は
+    /// 期待値を産出の前後 2 回引くので、切り替えが挟まっても成立する。
     #[test]
     fn test_service_display_label_folds_onedrive() {
-        assert_eq!(
-            service_display_label(ServiceType::GoogleDrive),
-            Some(crate::fl!("tree-google-drive"))
-        );
-        assert_eq!(
-            service_display_label(ServiceType::Box),
-            Some(crate::fl!("tree-box"))
-        );
-        // OneDrive personal/business は合成 OneDrive 記述子のラベルへ集約する。
-        assert_eq!(
-            service_display_label(ServiceType::OneDrivePersonal),
-            Some(crate::fl!("tree-onedrive"))
-        );
-        assert_eq!(
-            service_display_label(ServiceType::OneDriveBusiness),
-            Some(crate::fl!("tree-onedrive"))
-        );
+        for (service, key) in [
+            (ServiceType::GoogleDrive, "tree-google-drive"),
+            (ServiceType::Box, "tree-box"),
+            (ServiceType::OneDrivePersonal, "tree-onedrive"),
+            (ServiceType::OneDriveBusiness, "tree-onedrive"),
+        ] {
+            crate::infrastructure::i18n::resolved_like(key, || {
+                service_display_label(service).expect("表示名が引けること")
+            })
+            .unwrap_or_else(|e| panic!("{service:?} の表示名: {e}"));
+        }
     }
 
     /// 認証待機ダイアログのタイトル・説明はこのラベルで組み立てる（#1515）。`None` を返す

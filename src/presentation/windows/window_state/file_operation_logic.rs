@@ -35,10 +35,11 @@ mod tests {
 
     /// 各操作種別が**自分のラベル**を引くこと（未知フォールバックへ落ちない）。
     ///
-    /// 期待値はキー文字列で書かない（#1663）。`i18n::tr` は `fl!` と同じ経路で解決するので、
-    /// ローダーが未初期化なら両辺ともキー、初期化済みなら両辺とも訳文になり、テスト順に
-    /// 依存しない。元は `!name.contains("op-unknown")` だけを見ていたが、それは
-    /// **初期化済みだと常に真**（訳文にキーは現れない）で、対応が入れ替わっていても通る。
+    /// どのキーから来ているかは [`i18n::resolved_like`] で見る（#1663）。実値と期待値を
+    /// 1 回ずつ引く形は、`i18n::LOADER`（プロセス全体で 1 つ）を別のテストが初期化する瞬間を
+    /// 跨ぐと片方だけ訳文になるので、期待値は産出の前後 2 回引く。元は
+    /// `!name.contains("op-unknown")` だけを見ていたが、それは**初期化済みだと常に真**
+    /// （訳文にキーは現れない）で、対応が入れ替わっていても通る。
     #[test]
     fn test_get_operation_name() {
         let test_cases = vec![
@@ -64,20 +65,28 @@ mod tests {
         ];
 
         for (op_type, expected_key) in test_cases {
-            assert_eq!(
-                FileOperationLogic::get_operation_name(op_type),
-                crate::infrastructure::i18n::tr(expected_key),
-                "op_type={op_type} が引くラベルが違う"
-            );
+            crate::infrastructure::i18n::resolved_like(expected_key, || {
+                FileOperationLogic::get_operation_name(op_type)
+            })
+            .unwrap_or_else(|e| panic!("op_type={op_type} が引くラベル: {e}"));
         }
     }
 
     /// 未知の種別は種別番号を差し込んだフォールバックへ落ちる。
+    ///
+    /// 引数を差し込むので [`i18n::resolved_like`]（引数なし解決）では引けない。同じ理由で
+    /// 期待値を産出の前後 2 回引き、どちらかと一致すればよいとする（#1663）。
     #[test]
     fn test_get_operation_name_unknown() {
-        assert_eq!(
+        let expected = || crate::fl!("op-unknown", op_type = 999i32);
+        let (before, name, after) = (
+            expected(),
             FileOperationLogic::get_operation_name(999),
-            crate::fl!("op-unknown", op_type = 999i32)
+            expected(),
+        );
+        assert!(
+            name == before || name == after,
+            "未知の種別が op-unknown へ落ちていない: {name:?}（前 {before:?} / 後 {after:?}）"
         );
     }
 }
