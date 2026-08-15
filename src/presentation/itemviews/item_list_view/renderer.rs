@@ -534,6 +534,11 @@ fn scroll_shift(
 /// 一緒にずらしてくれるので、非同期アイコンの反映待ちが残っていても位置が合う）。`SW_ERASE` は
 /// 付けない——`WM_ERASEBKGND` は `1` を返して何もしない設計で、背景は `paint` が塗る。
 /// `SW_SCROLLCHILDREN` も要らない（子は `EDIT` だけで、その間は [`ScrollGuards`] が全面へ倒す）。
+///
+/// **無効化された領域があったときだけ `true` を返す。** `ERROR`(0) と `NULLREGION`(1) は
+/// 「誰も塗り直さない」なので呼び出し側の全面無効化へ倒す——画素だけ動いて更新領域が空だと、
+/// 次に何かが無効化するまで露出した帯が地のまま残る。既にずらした後でも、全面再描画なら
+/// 辻褄は合う。
 pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> bool {
     let mut client = RECT::default();
     unsafe {
@@ -548,7 +553,7 @@ pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> 
     ) else {
         return false;
     };
-    unsafe {
+    let region = unsafe {
         ScrollWindowEx(
             hwnd,
             0,
@@ -558,9 +563,9 @@ pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> 
             None,
             None,
             SW_INVALIDATE,
-        );
-    }
-    true
+        )
+    };
+    region > windows::Win32::Graphics::Gdi::NULLREGION.0
 }
 
 /// `WM_PAINT` 本体。ダブルバッファでヘッダーと可視行を描く。
