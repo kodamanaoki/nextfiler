@@ -551,8 +551,19 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push("clear_all_selection_and_focus".to_string());
     }
-    /// 選択の要約（#680）。チェック済みの行をモデルから数え、ファイルぶんのサイズだけ足す
-    /// （本番 [`ItemListView::selection_summary`] と同じ規則）。
+    /// 選択の要約（#680）。**ハイライト選択**（`set_selected_item` が動かすほう）を数える。
+    ///
+    /// **チェックではない。** 実ビューの [`ItemListView::selection_summary`] は
+    /// `selection.selected_iter()`、つまりハイライト選択だけを畳み込む。ステータスバーの
+    /// 「N 個選択」もこれで、チェックの件数は出ない（#1667 の実機検証で確認: `select_all`＝
+    /// チェックでは表示が変わらず、行クリック＝ハイライトで「1 個選択」が出た）。ここへ
+    /// `checked_indices` を数える実装を書くと、モック越しのテストだけが別の量を見る。
+    ///
+    /// モックのハイライト選択は 1 行（`selected_index`）なので、件数は 0 か 1 になる。
+    ///
+    /// **畳み込みは本番（[`summarize_selection`]）へ委譲する。** `..` を落とすか・サイズを
+    /// ディレクトリ以外だけ足すかといった規則をここへ書き写すと、本番の規則を変えたときに
+    /// モック越しのテストが素通りする（`set_checks_by_path` と同じ方針）。
     ///
     /// **呼ばれたことを記録する。** ステータスバー Part 0 の合成は必ずここを通るため、実 Win32 の
     /// ステータスバーを持てないテストからは、この記録が「Part 0 を組み立て直したか」の観測点に
@@ -560,27 +571,18 @@ impl ListViewOperation for MockListView {
     ///
     /// [`ItemListView::selection_summary`]:
     ///     crate::presentation::itemviews::item_list_view::ItemListView::selection_summary
+    /// [`summarize_selection`]: crate::presentation::utils::summarize_selection
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         self.calls
             .lock()
             .unwrap()
             .push("selection_summary".to_string());
+        let selected = *self.selected_index.lock().unwrap();
         let items = self.model_items.lock().unwrap();
-        let mut summary = crate::presentation::utils::SelectionSummary::default();
-        for &index in self.checked_indices.lock().unwrap().iter() {
-            let Some(item) = usize::try_from(index).ok().and_then(|i| items.get(i)) else {
-                continue;
-            };
-            if item.file_type == crate::domain::file_system::FileType::ParentDir {
-                continue;
-            }
-            summary.count += 1;
-            if item.file_type != crate::domain::file_system::FileType::Directory {
-                summary.has_file = true;
-                summary.size += item.size;
-            }
-        }
-        summary
+        let item = selected
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| items.get(i));
+        crate::presentation::utils::summarize_selection(item.into_iter())
     }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
     fn set_inactive_dim(&self, alpha: u8) {
