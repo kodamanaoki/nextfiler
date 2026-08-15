@@ -84,18 +84,31 @@ const RECYCLE_BIN_DIR_NAME: &str = "$Recycle.Bin";
 ///
 /// ごみ箱を列挙して得る子の解析名は `C:\$Recycle.Bin\{SID}\$R…` という絶対パスで
 /// （`SIGDN_DESKTOPABSOLUTEPARSING`, #1564）、これは「削除された項目の置き場所」であって
-/// 利用者に見せる場所ではない。構成要素の一致で見るので、ごみ箱フォルダーそのもの
-/// （`C:\$Recycle.Bin`）も、その下の任意の深さも同じ 1 つの規則で偽になる。
+/// 利用者に見せる場所ではない。ごみ箱フォルダーそのもの（`C:\$Recycle.Bin`）も、その下の
+/// 任意の深さも同じ 1 つの規則で真になる。
 ///
-/// 前方一致でなく**構成要素**で見るのは、`C:\work\$Recycle.Bin.bak` のような普通のファイル名を
-/// 巻き込まないため。
+/// # 見るのは**ボリューム直下の最初の構成要素だけ**
+///
+/// ごみ箱の実体は各ボリュームのルート直下にしか存在しない。一方 `$Recycle.Bin` は
+/// **一般のディレクトリ名として作成できる**ので、深さを問わずに構成要素を照合すると
+/// `C:\work\$Recycle.Bin\notes.txt` のような利用者のフォルダーまで開けなくなる
+/// （PR#1685 レビュー P2）。ルートを持たないパス（ドライブ相対 `C:foo` や相対パス）も、
+/// ボリューム直下だと言えないので偽。
+///
+/// 前方一致でなく**構成要素**で見るのは、`C:\$Recycle.Bin.bak` のような普通の名前を
+/// 巻き込まないため。UNC（`\\server\share\$Recycle.Bin`）や verbatim
+/// （`\\?\C:\$Recycle.Bin`）でも、`Prefix` と `RootDir` を読み飛ばした最初の
+/// [`Normal`](std::path::Component::Normal) が同じ位置に来る。
 pub fn is_recycle_bin_internal_path(path: &std::path::Path) -> bool {
-    path.components().any(|c| match c {
-        std::path::Component::Normal(name) => name
-            .to_string_lossy()
-            .eq_ignore_ascii_case(RECYCLE_BIN_DIR_NAME),
-        _ => false,
-    })
+    if !path.has_root() {
+        return false;
+    }
+    matches!(
+        path.components()
+            .find(|c| matches!(c, std::path::Component::Normal(_))),
+        Some(std::path::Component::Normal(name))
+            if name.to_string_lossy().eq_ignore_ascii_case(RECYCLE_BIN_DIR_NAME)
+    )
 }
 
 /// シェルの解析名が**ごみ箱の配下**か（ルート自身は偽）。

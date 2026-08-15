@@ -586,6 +586,13 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
         VirtualPath::Physical(PathBuf::from(r"E:\$RECYCLE.BIN\S-1-5-21\$RABCDEF"))
             .is_recycle_bin_internal()
     );
+    // UNC も共有のルート直下なら実体（`Prefix` + `RootDir` を読み飛ばした最初の構成要素）。
+    assert!(
+        VirtualPath::Physical(PathBuf::from(
+            r"\\server\share\$Recycle.Bin\S-1-5-21\$RABCDEF"
+        ))
+        .is_recycle_bin_internal()
+    );
     // `current.join(name)` が組み立てるシェル配下形（`IDM_FILE_OPEN` / パレット Open）。
     assert!(
         VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder"))
@@ -611,10 +618,27 @@ fn is_recycle_bin_internal_covers_every_shape_that_opening_a_bin_item_produces()
     );
     // 名前が似ているだけの普通のファイル・フォルダー（前方一致で見ると巻き込む）。
     assert!(
-        !VirtualPath::Physical(PathBuf::from(r"C:\work\$Recycle.Bin.bak"))
-            .is_recycle_bin_internal()
+        !VirtualPath::Physical(PathBuf::from(r"C:\$Recycle.Bin.bak")).is_recycle_bin_internal()
     );
     assert!(!VirtualPath::Physical(PathBuf::from(r"C:\work\report.txt")).is_recycle_bin_internal());
+    // **ボリューム直下でない同名フォルダー**（PR#1685 レビュー P2）。`$Recycle.Bin` は一般の
+    // ディレクトリ名として作れるので、深さを問わず照合すると利用者のフォルダーが開けなくなる。
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"C:\work\$Recycle.Bin")).is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"C:\work\$Recycle.Bin\notes.txt"))
+            .is_recycle_bin_internal()
+    );
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"\\server\share\docs\$Recycle.Bin\notes.txt"))
+            .is_recycle_bin_internal()
+    );
+    // ルートを持たないパス（ドライブ相対・相対）は「ボリューム直下」だと言えない。
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:$Recycle.Bin")).is_recycle_bin_internal());
+    assert!(
+        !VirtualPath::Physical(PathBuf::from(r"$Recycle.Bin\$R1MRPYA")).is_recycle_bin_internal()
+    );
     // 別のシェル名前空間。
     assert!(
         !VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string())

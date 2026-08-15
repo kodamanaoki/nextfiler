@@ -887,20 +887,24 @@ mod tests {
         );
     }
 
-    /// 名前が似ているだけの実ファイルは従来どおり開く（#1672 のガードが広すぎないこと）。
+    /// 利用者が作った同名フォルダーの中身は従来どおり開く（#1672 のガードが広すぎないこと。
+    /// PR#1685 レビュー P2）。
+    ///
+    /// `$Recycle.Bin` は一般のディレクトリ名として作成できる。実体はボリュームのルート直下に
+    /// しか無いので、深さを問わず照合すると `C:\work\$Recycle.Bin\notes.txt` が開けなくなる。
     #[test]
-    fn open_file_item_still_opens_a_file_merely_named_like_the_bin() {
+    fn open_file_item_still_opens_a_same_named_folder_that_is_not_at_a_volume_root() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         let mut state = create_test_state_with_fs(pane_fs.clone());
 
-        let path = PathBuf::from(r"C:\work\$Recycle.Bin.bak\notes.txt");
+        let path = PathBuf::from(r"C:\work\$Recycle.Bin\notes.txt");
         FileExecuteController::open_file_item(&mut state, 0, &path, "notes.txt", null_window());
 
         assert!(
             pane_fs
                 .get_calls()
                 .contains(&CallLog::Execute(path.clone())),
-            "構成要素が完全一致しない限り通常のファイル: {:?}",
+            "ボリューム直下でなければ通常のフォルダー: {:?}",
             pane_fs.get_calls()
         );
     }

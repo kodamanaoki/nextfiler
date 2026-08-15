@@ -698,6 +698,18 @@ mod tests {
         );
     }
 
+    /// **利用者が作った同名フォルダーは開ける**（PR#1685 レビュー P2）。ごみ箱の実体は
+    /// ボリュームのルート直下にしか無く、`$Recycle.Bin` は一般のディレクトリ名として作れる。
+    #[test]
+    fn prepare_set_path_accepts_a_same_named_folder_that_is_not_at_a_volume_root() {
+        let dir = r"C:\work\$Recycle.Bin";
+        let fs = Arc::new(MockFileSystem::new(vec![dir]));
+        let mut nav = make_navigator(fs, "C:\\work", vec![]);
+
+        nav.prepare_set_path(VirtualPath::from_physical(PathBuf::from(dir)))
+            .expect("ボリューム直下でなければ通常のフォルダー");
+    }
+
     #[test]
     fn test_navigator_new() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
