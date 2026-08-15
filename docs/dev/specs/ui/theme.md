@@ -372,6 +372,43 @@ pub struct ThemeState {
 開いている窓は最後まで一貫し、**次に開いた窓から**新しいモードになる。ハイコントラストでの
 振る舞いは §2.5.3 を参照。
 
+### 4.5.1 ラジオボタンのラベルだけは自前で描く（#1671）
+
+テーマ済みの `BUTTON` はラベルを自分で描き、その文字色を
+`GetThemeColor(part, state, TMT_TEXTCOLOR)` から取る。ところが **`BP_RADIOBUTTON` パートは
+この属性を持たない**。実測（144dpi / OS ライト / アクセント既定）:
+
+| 開いたテーマ | `BP_CHECKBOX` の `TMT_TEXTCOLOR` | `BP_RADIOBUTTON` の同 |
+| --- | --- | --- |
+| `DarkMode_Explorer` | `#FFFFFF` | `E_ELEMENTNOTFOUND (0x80070490)` |
+| `DarkMode_CFD` / `DarkMode_ItemsView` / `DarkMode` / `Explorer` / 既定 | — | `E_ELEMENTNOTFOUND` |
+
+属性が無いと既定の黒へ落ちる。ライトではそれが正解なので露見しないが、ダークではラベルが
+地（`#202020`）に沈んで読めなくなる。**ダーク固有の欠落ではなく、常設の構造がダークで初めて
+牙を剥いた**形で、同じダイアログのチェックボックスと STATIC は白いまま——それが「ラジオだけ
+黒い」という症状になる。
+
+代替はすべて実測で潰してある:
+
+| 手 | グリフ | ラベル |
+| --- | --- | --- |
+| `WM_CTLCOLORSTATIC` で文字色を渡す | ✅ | ❌ 黒のまま（テーマ済みボタンは DC の色を見ない） |
+| `NM_CUSTOMDRAW` の `CDDS_PREPAINT` で `SetTextColor` → `CDRF_DODEFAULT` | ✅ | ❌ 黒のまま |
+| `pszSubIdList` を差し替える / テーマを外す | ❌ 古典描画の白い丸 | ✅ |
+| **グリフはテーマ・ラベルは自前** | ✅ | ✅ |
+
+したがって `darken_control` は、ラジオにだけラベル描画のサブクラス
+（`install_radio_label_subclass`）を重ねる。`WM_PAINT` と **`WM_PRINTCLIENT` の両方**で同じ絵を
+描くのが要点で、後者を落とすと `PrintWindow` で撮った検証画像だけが既定描画（黒文字）になる。
+グリフは `DrawThemeBackground(BP_RADIOBUTTON, state)` に描かせるので見た目は変わらない
+（実測でも画素まで一致）。ラベルの左端はグリフ幅の 1/4 を足した位置で、これは OS の描画を
+採寸して決めた（144dpi・グリフ幅 20px でラベル左端が +5px）。
+
+`BS_PUSHLIKE` のラジオは対象外——押しボタンとして `BP_PUSHBUTTON` パートで描かれ、そちらは
+テーマが文字色を持つ。テーマそのものが開けない環境でも対象外で、既定描画へ返す
+（そのときは `WM_CTLCOLORSTATIC` の文字色が効くので色は正しい）。ライトとハイコントラストは
+`darken_control` を通らないため、経路ごと無関係。
+
 ---
 
 ## 5. 設定変更と即時反映フロー

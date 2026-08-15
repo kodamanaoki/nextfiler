@@ -12,6 +12,9 @@
 //!
 //! の 3 点で実現する。本モジュールはその配色（[`DialogPalette`]）とブラシを一元管理する。
 //!
+//! 唯一 OS のテーマに任せられないのがラジオボタンのラベルで、そこだけ自前で描く
+//! （[`needs_own_label`] に理由と実測。#1671）。
+//!
 //! # ライトモードはほぼ現状維持
 //!
 //! 受け入れ条件はダークテーマのみを要求しており、19 種のダイアログのレイアウトは白地
@@ -597,9 +600,13 @@ fn darken_control(hwnd: HWND, class: &str, p: &DialogPalette) {
     dark_mode::allow_dark_mode_for_window(hwnd, true);
 
     match class {
-        // 押しボタン・チェック・ラジオ。グリフと文字色はテーマが暗色で描く。
+        // 押しボタン・チェック・ラジオ。グリフと文字色はテーマが暗色で描く——**ラジオの
+        // ラベルだけは例外**で、テーマがその文字色を持たないので自前で描く（#1671）。
         "Button" | "BUTTON" | "ScrollBar" | "SCROLLBAR" => {
             set_theme(hwnd, w!("DarkMode_Explorer"));
+            if needs_own_label(class, window_style(hwnd)) {
+                install_radio_label_subclass(hwnd);
+            }
         }
         // 枠付き入力欄。`CFD`（Common File Dialog）のダーク枠を借りる。LISTBOX もファイル
         // ダイアログの一覧と同じ扱いで、`DarkMode_Explorer` では `WS_EX_CLIENTEDGE` が
@@ -885,6 +892,274 @@ unsafe extern "system" fn container_subclass_proc(
         return res;
     }
     forward(window, PROP_OLD_PROC, message, wparam, lparam)
+}
+
+// ============================================================
+// ラジオボタンのラベル（#1671）
+// ============================================================
+
+/// `Button` テーマの `BP_RADIOBUTTON` パート。
+const BP_RADIOBUTTON: i32 = 2;
+/// `RBS_UNCHECKEDNORMAL`。未選択の基準状態で、ホット / 押下 / 無効が +1 / +2 / +3 と続く。
+const RBS_UNCHECKED_NORMAL: i32 = 1;
+/// `RBS_CHECKEDNORMAL`。選択済みの基準状態。並びは未選択側と同じ。
+const RBS_CHECKED_NORMAL: i32 = 5;
+
+/// サブクラス前の wnd_proc を退避するプロパティ名。ラジオのラベル描画用。
+const PROP_RADIO_OLD_PROC: PCWSTR = w!("nextfiler_dlg_radio_old_proc");
+
+/// ラベルを自前で描く必要があるコントロールか。
+///
+/// # なぜラジオだけなのか（#1671）
+///
+/// テーマ済みの `BUTTON` はラベルを自分で描き、その文字色は
+/// `GetThemeColor(part, state, TMT_TEXTCOLOR)` から取る。ところが **`BP_RADIOBUTTON` パートは
+/// この属性を持たない**——`DarkMode_Explorer` / `DarkMode_CFD` / `Explorer` / 既定のどれで開いても
+/// `E_ELEMENTNOTFOUND (0x80070490)` が返る（実測）。属性が無いと既定の黒へ落ちるため、ライトでは
+/// 正解だがダークでは地に沈む。`BP_CHECKBOX` は `#FFFFFF` を持つので同じテーマ名でも白く出る。
+///
+/// `WM_CTLCOLORSTATIC` で文字色を渡しても効かない（テーマ済みボタンは DC の色を見ない）。
+/// `NM_CUSTOMDRAW` の `CDDS_PREPAINT` で `SetTextColor` しても同じく黒のままで、テーマを外すと
+/// 文字色は直る代わりにグリフが古典描画（白い丸）へ落ちる——いずれも実測で潰した。残るのは
+/// **グリフはテーマに描かせ、ラベルだけ自前で描く**形だけで、それがこのサブクラスにあたる。
+///
+/// 判定に明暗を含めないのは、呼ぶ側が [`darken_control`]（ダークでしか通らない）1 か所だからで、
+/// ここへ `is_dark` を持ち込むと同じ条件が 2 か所に増える。
+fn needs_own_label(class: &str, style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_PUSHLIKE, BS_RADIOBUTTON, BS_TYPEMASK,
+    };
+
+    if !class.eq_ignore_ascii_case("BUTTON") {
+        return false;
+    }
+    // 押しボタンとして描かれるラジオ（`BS_PUSHLIKE`）は `BP_PUSHBUTTON` パートで描かれ、
+    // そちらはテーマが文字色を持つ（実測 `#FFFFFF`）ので触らない。
+    //
+    // グリフを右へ置く形（`BS_LEFTTEXT`）も外す。[`paint_radio`] はグリフ左・ラベル右の
+    // 配置しか組まないので、引き受けると色が直る代わりに並びが崩れる。アプリのラジオ 12 個は
+    // どれもこの形を使っておらず、使い出したらここと [`paint_radio`] を対で足すことになる。
+    if style & (BS_PUSHLIKE as u32 | BS_LEFTTEXT as u32) != 0 {
+        return false;
+    }
+    matches!(
+        (style & BS_TYPEMASK as u32) as i32,
+        BS_RADIOBUTTON | BS_AUTORADIOBUTTON
+    )
+}
+
+/// テーマのパート状態を決める。`RBS_*` は未選択 4 つ・選択済み 4 つが
+/// 「通常 / ホット / 押下 / 無効」の順に並ぶので、基準値からの相対で表せる。
+fn radio_part_state(checked: bool, enabled: bool, pushed: bool, hot: bool) -> i32 {
+    let base = if checked {
+        RBS_CHECKED_NORMAL
+    } else {
+        RBS_UNCHECKED_NORMAL
+    };
+    if !enabled {
+        base + 3
+    } else if pushed {
+        base + 2
+    } else if hot {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// グリフ幅からラベルの左端までの間隔。
+///
+/// OS の描画を採寸して決めた（144dpi・グリフ幅 20px でラベルの最左インクが x=26、
+/// `glyph_w / 4 == 5` を足した位置と一致）。DPI はグリフ幅に乗っているので、比で持てば
+/// 別の DPI でも追随する。
+fn radio_label_gap(glyph_width: i32) -> i32 {
+    glyph_width / 4
+}
+
+fn window_style(hwnd: HWND) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+}
+
+/// ラジオのラベルを自前で描くサブクラスを掛ける。ダークでのみ呼ぶ。
+fn install_radio_label_subclass(hwnd: HWND) {
+    if subclass(hwnd, PROP_RADIO_OLD_PROC, radio_label_subclass_proc) == 0 {
+        return;
+    }
+    // 描くのはこのコントロール自身なので、モードもここへ焼き付ける（[`palette_for`]）。
+    freeze_is_dark(hwnd, true);
+}
+
+unsafe extern "system" fn radio_label_subclass_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows::Win32::UI::Controls::{CloseThemeData, OpenThemeData};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_ERASEBKGND, WM_PAINT, WM_PRINTCLIENT};
+
+    // 描画に関わる 3 つ以外はテーマを開かずに素通しする（`OpenThemeData` はマウス移動の
+    // たびに払ってよい値段ではない）。
+    if !matches!(message, WM_ERASEBKGND | WM_PAINT | WM_PRINTCLIENT) {
+        return forward(window, PROP_RADIO_OLD_PROC, message, wparam, lparam);
+    }
+    // グリフはテーマにしか描けない。開けないなら自前描画へ入らず既定へ返す——テーマが
+    // 無いときは `WM_CTLCOLORSTATIC` の文字色がそのまま効くので、色は既定描画でも正しい（実測）。
+    let theme = unsafe { OpenThemeData(Some(window), w!("Button")) };
+    if theme.0 == 0 {
+        return forward(window, PROP_RADIO_OLD_PROC, message, wparam, lparam);
+    }
+
+    let result = match message {
+        // 地は `WM_PAINT` で全面塗り直すので、先に消させない（消してから描くまでの間が
+        // ちらつきの種になる。`WM_ERASEBKGND` は `WM_PAINT` とは別のメッセージで、そこだけ
+        // 合成に載ることがある）。
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let hdc = BeginPaint(window, &mut ps);
+                paint_radio(window, hdc, theme);
+                let _ = EndPaint(window, &ps);
+            }
+            LRESULT(0)
+        }
+        // `PrintWindow` / `WM_PRINTCLIENT` は画面と同じ絵を要求する経路。`WM_PAINT` と
+        // 同じ描画を通さないと、実機検証で撮った画像だけが既定描画（黒文字）になる。
+        _ => {
+            paint_radio(window, HDC(wparam.0 as *mut _), theme);
+            LRESULT(0)
+        }
+    };
+    unsafe {
+        let _ = CloseThemeData(theme);
+    }
+    result
+}
+
+/// ラジオ 1 個を描く。グリフはテーマ、ラベルはテーマの配色で自前描画する。
+fn paint_radio(window: HWND, hdc: HDC, theme: windows::Win32::UI::Controls::HTHEME) {
+    use windows::Win32::Foundation::{RECT, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        DT_HIDEPREFIX, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, HFONT, SelectObject,
+    };
+    use windows::Win32::UI::Controls::{DrawThemeBackground, GetThemePartSize, TS_DRAW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_GETSTATE, BST_FOCUS, BST_PUSHED, GetClientRect, SendMessageW, UISF_HIDEACCEL,
+        UISF_HIDEFOCUS, WM_GETFONT, WM_QUERYUISTATE,
+    };
+    // `BST_CHECKED` / `BST_HOT` は `Win32::UI::Controls` 側にある（前者は状態の列挙型）。
+    use windows::Win32::UI::Controls::{BST_CHECKED, BST_HOT};
+
+    let p = palette_for(window);
+    let mut rc = RECT::default();
+    unsafe {
+        if GetClientRect(window, &mut rc).is_err() {
+            return;
+        }
+        let _ = FillRect(hdc, &rc, window_brush(p.is_dark));
+    }
+
+    let btn_state = unsafe { SendMessageW(window, BM_GETSTATE, None, None) }.0 as u32;
+    let enabled = is_enabled(window);
+    let state = radio_part_state(
+        btn_state & BST_CHECKED.0 != 0,
+        enabled,
+        btn_state & BST_PUSHED != 0,
+        btn_state & BST_HOT != 0,
+    );
+
+    // グリフ。テーマが寸法を持たないことは無いが、持たなければラベルだけ描いて済ませる
+    // （文字が消えるより丸が消えるほうが軽い）。
+    let glyph: SIZE =
+        unsafe { GetThemePartSize(theme, Some(hdc), BP_RADIOBUTTON, state, None, TS_DRAW) }
+            .unwrap_or(SIZE { cx: 0, cy: 0 });
+    if glyph.cx > 0 {
+        let top = rc.top + (rc.bottom - rc.top - glyph.cy) / 2;
+        let glyph_rect = RECT {
+            left: rc.left,
+            top,
+            right: rc.left + glyph.cx,
+            bottom: top + glyph.cy,
+        };
+        unsafe {
+            let _ = DrawThemeBackground(theme, hdc, BP_RADIOBUTTON, state, &glyph_rect, None);
+        }
+    }
+
+    // ラベル。`&` の下線とフォーカス枠の出し方は OS の既定に合わせる（`WM_QUERYUISTATE`）。
+    let ui_state = unsafe { SendMessageW(window, WM_QUERYUISTATE, None, None) }.0 as u32;
+    let mut format = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
+    if ui_state & UISF_HIDEACCEL != 0 {
+        format |= DT_HIDEPREFIX;
+    }
+    let mut text = window_text(window);
+    if text.is_empty() {
+        return;
+    }
+    let mut text_rect = RECT {
+        left: rc.left + glyph.cx + radio_label_gap(glyph.cx),
+        ..rc
+    };
+
+    let font = HFONT(unsafe { SendMessageW(window, WM_GETFONT, None, None) }.0 as *mut _);
+    unsafe {
+        let old_font = (!font.is_invalid()).then(|| SelectObject(hdc, font.into()));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, if enabled { p.text } else { p.text_disabled });
+        DrawTextW(hdc, &mut text, &mut text_rect, format);
+
+        if btn_state & BST_FOCUS != 0 && ui_state & UISF_HIDEFOCUS == 0 {
+            draw_focus_rect(hdc, &rc, &text_rect, &mut text, format);
+        }
+        if let Some(old) = old_font {
+            SelectObject(hdc, old);
+        }
+    }
+}
+
+/// ラベルの実寸を測ってフォーカス枠を描く。
+fn draw_focus_rect(
+    hdc: HDC,
+    client: &windows::Win32::Foundation::RECT,
+    text_rect: &windows::Win32::Foundation::RECT,
+    text: &mut [u16],
+    format: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{DT_CALCRECT, DrawFocusRect, DrawTextW};
+
+    let mut measured = *text_rect;
+    unsafe {
+        DrawTextW(hdc, text, &mut measured, format | DT_CALCRECT);
+    }
+    let width = measured.right - measured.left;
+    let height = measured.bottom - measured.top;
+    let top = client.top + (client.bottom - client.top - height) / 2;
+    let focus = RECT {
+        left: text_rect.left - 1,
+        top: top - 1,
+        right: text_rect.left + width + 1,
+        bottom: top + height + 1,
+    };
+    unsafe {
+        let _ = DrawFocusRect(hdc, &focus);
+    }
+}
+
+/// ウィンドウテキストを終端 NUL 抜きで読む。
+fn window_text(window: HWND) -> Vec<u16> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let len = unsafe { GetWindowTextLengthW(window) };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let read = unsafe { GetWindowTextW(window, &mut buf) };
+    buf.truncate(read.max(0) as usize);
+    buf
 }
 
 #[cfg(test)]
@@ -1270,6 +1545,276 @@ mod tests {
         }
         for class in ["EDIT", "BUTTON", "STATIC", "LISTBOX"] {
             assert!(!is_composite(class), "{class} は複合コントロールではない");
+        }
+    }
+
+    // ============================================================
+    // ラジオボタンのラベル（#1671）
+    // ============================================================
+
+    #[test]
+    fn only_radio_buttons_draw_their_own_label() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_PUSHBUTTON, BS_PUSHLIKE,
+            BS_RADIOBUTTON,
+        };
+
+        let radio = BS_AUTORADIOBUTTON as u32;
+        assert!(needs_own_label("BUTTON", radio));
+        assert!(needs_own_label("Button", BS_RADIOBUTTON as u32));
+        // 押しボタンとして描かれるラジオは `BP_PUSHBUTTON` パートで描かれ、そちらはテーマが
+        // 文字色を持つ。奪うと押しボタンの見た目を自前で作り直す羽目になる。
+        assert!(!needs_own_label("BUTTON", radio | BS_PUSHLIKE as u32));
+        // グリフ右・ラベル左の並びは `paint_radio` が組めない。色より並びのほうが壊れる。
+        assert!(!needs_own_label("BUTTON", radio | BS_LEFTTEXT as u32));
+        // チェックボックスと押しボタンはテーマの文字色が効いている（#1671 の症状が出ない側）。
+        assert!(!needs_own_label("BUTTON", BS_AUTOCHECKBOX as u32));
+        assert!(!needs_own_label("BUTTON", BS_PUSHBUTTON as u32));
+        // BUTTON 以外は「ラジオのスタイル値」に見える bit が立っていても対象外。
+        assert!(!needs_own_label("STATIC", radio));
+        assert!(!needs_own_label("ScrollBar", radio));
+    }
+
+    #[test]
+    fn the_radio_part_state_follows_the_button_state() {
+        // `RBS_*` は未選択 4 つ・選択済み 4 つが「通常 / ホット / 押下 / 無効」の順に並ぶ。
+        // 優先順位（無効 > 押下 > ホット）も含めて固定する。
+        assert_eq!(radio_part_state(false, true, false, false), 1);
+        assert_eq!(radio_part_state(false, true, false, true), 2);
+        assert_eq!(radio_part_state(false, true, true, true), 3);
+        assert_eq!(radio_part_state(false, false, true, true), 4);
+        assert_eq!(radio_part_state(true, true, false, false), 5);
+        assert_eq!(radio_part_state(true, true, false, true), 6);
+        assert_eq!(radio_part_state(true, true, true, true), 7);
+        assert_eq!(radio_part_state(true, false, true, true), 8);
+    }
+
+    #[test]
+    fn the_label_gap_matches_the_os_layout() {
+        // OS の描画を採寸して決めた比（144dpi・グリフ幅 20px でラベル左端 +5px）。
+        assert_eq!(radio_label_gap(20), 5);
+        assert_eq!(radio_label_gap(13), 3);
+    }
+
+    /// 検証用のダイアログ相当。親はダイアログ本体と同じく暗色で答えるようにしておく。
+    fn dark_host() -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                400,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+        freeze_is_dark(host, true);
+        install_container_subclass(host, true);
+        host
+    }
+
+    fn button(host: HWND, style_bits: u32, text: PCWSTR, y: i32) -> HWND {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
+        };
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                text,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style_bits),
+                0,
+                y,
+                400,
+                28,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ボタンを作れない")
+    }
+
+    fn has_radio_subclass(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+        !unsafe { GetPropW(hwnd, PROP_RADIO_OLD_PROC) }.is_invalid()
+    }
+
+    #[test]
+    fn theming_installs_the_label_subclass_on_radios_only() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, DestroyWindow,
+        };
+
+        let host = dark_host();
+        let radio = button(host, BS_AUTORADIOBUTTON as u32, w!("radio"), 0);
+        let check = button(host, BS_AUTOCHECKBOX as u32, w!("check"), 30);
+
+        theme_children(host, &palette_of(true));
+
+        assert!(
+            has_radio_subclass(radio),
+            "ラジオにラベル描画のサブクラスが載っていない"
+        );
+        assert!(
+            !has_radio_subclass(check),
+            "チェックボックスまで奪っている（テーマの文字色が効く側）"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    #[test]
+    fn theming_leaves_light_mode_untouched() {
+        // ライト（とハイコントラスト）では既定描画の黒が正解。自前描画へ入れてはいけない。
+        use windows::Win32::UI::WindowsAndMessaging::{BS_AUTORADIOBUTTON, DestroyWindow};
+
+        let host = dark_host();
+        let radio = button(host, BS_AUTORADIOBUTTON as u32, w!("radio"), 0);
+
+        theme_children(host, &palette_of(false));
+
+        assert!(!has_radio_subclass(radio), "ライトでも自前描画へ入っている");
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// グリフの幅。ここが取れない＝ `Button` テーマが開けていないということで、そのときは
+    /// 既定描画へ落ちて症状自体が出ない（＝何も測れていない）ので、黙って通さず落とす。
+    fn radio_glyph_width(radio: HWND) -> i32 {
+        use windows::Win32::UI::Controls::{
+            CloseThemeData, GetThemePartSize, OpenThemeData, TS_DRAW,
+        };
+        unsafe {
+            let theme = OpenThemeData(Some(radio), w!("Button"));
+            assert_ne!(
+                theme.0, 0,
+                "Button テーマを開けない。この検証はテーマ済みボタンの描画を見るもので、\
+                 開けない環境では症状が再現しない"
+            );
+            let size = GetThemePartSize(
+                theme,
+                None,
+                BP_RADIOBUTTON,
+                RBS_UNCHECKED_NORMAL,
+                None,
+                TS_DRAW,
+            )
+            .expect("グリフの寸法を取れない");
+            let _ = CloseThemeData(theme);
+            size.cx
+        }
+    }
+
+    #[test]
+    fn the_dark_radio_label_is_drawn_in_the_palette_text_color() {
+        // #1671 の本体。テーマの `BP_RADIOBUTTON` は文字色を持たないため、既定描画のままだと
+        // ラベルが黒で出て地（#202020）に沈む。実際に描かせて画素で見る——判定を
+        // `SetWindowTheme` の呼び方や `GetThemeColor` の戻り値で代用すると、OS 側の事情が
+        // 変わったときに「緑のまま沈む」ことになる。
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, GetDC, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BS_AUTORADIOBUTTON, DestroyWindow, SendMessageW, WM_PRINTCLIENT,
+        };
+
+        const WIDTH: i32 = 400;
+        const HEIGHT: i32 = 28;
+        /// `PRF_CLIENT`。
+        const PRF_CLIENT: isize = 0x0000_0004;
+
+        let host = dark_host();
+        let radio = button(host, BS_AUTORADIOBUTTON as u32, w!("MMMMMMMM"), 0);
+        theme_children(host, &palette_of(true));
+
+        let p = palette_of(true);
+        let expected = p.text.0 & 0x00FF_FFFF;
+        let expected_ground = p.window_bg.0 & 0x00FF_FFFF;
+        // グリフは見ない。選択中の丸はアクセント色、未選択の輪は明るい灰で、どちらも
+        // 文字色に近い画素を含みうるため、ここを混ぜると「ラベルが黒でも緑」になる
+        // （変異検証で実際に踏んだ）。
+        let label_left = radio_glyph_width(radio);
+
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: WIDTH,
+                    // 上から下へ並ぶ DIB（走査線の向きを気にせず添字で引けるようにする）。
+                    biHeight: -HEIGHT,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dib = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("DIB を作れない");
+            let old = SelectObject(mem, dib.into());
+
+            SendMessageW(
+                radio,
+                WM_PRINTCLIENT,
+                Some(WPARAM(mem.0 as usize)),
+                Some(LPARAM(PRF_CLIENT)),
+            );
+
+            let pixels = std::slice::from_raw_parts(bits as *const u32, (WIDTH * HEIGHT) as usize);
+            let mut hits = 0usize;
+            let mut histogram: std::collections::HashMap<u32, u32> = Default::default();
+            for y in 0..HEIGHT {
+                for x in label_left..WIDTH {
+                    let color = pixels[(y * WIDTH + x) as usize] & 0x00FF_FFFF;
+                    *histogram.entry(color).or_insert(0) += 1;
+                    if color == expected {
+                        hits += 1;
+                    }
+                }
+            }
+            let ground = histogram
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(color, _)| *color)
+                .unwrap_or_default();
+
+            SelectObject(mem, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            let _ = DestroyWindow(host);
+
+            // 地と文字の両方を見る。片方だけだと「地が白で文字が黒」（＝既定描画に戻った
+            // 状態）を通してしまう——実際に変異検証で踏んだ。
+            assert_eq!(
+                ground, expected_ground,
+                "ラベルの地がダイアログの地ではない（既定描画に戻っている）"
+            );
+            assert!(
+                hits > 0,
+                "ダークのラジオのラベルがパレットの文字色 #{expected:06X} で描かれていない\
+                 （地に沈んでいる）"
+            );
         }
     }
 }
