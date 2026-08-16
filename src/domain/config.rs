@@ -1147,6 +1147,18 @@ pub struct UserCommandConfig {
     /// 対象は絶対パスで渡るので、通常は指定しなくても動く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// この登録を出す右クリックメニュー（#1440）。`["item", "background"]` のように書く。
+    ///
+    /// 未設定・空配列なら従来どおり `Shift+X` のランチャー専用で、右クリックメニューには
+    /// 出てこない（既存の設定を無変更のまま動かすため）。
+    ///
+    /// **`Vec<ContextMenuScope>` ではなく文字列の列で持つ。** serde に判定させると綴りを 1 つ
+    /// 間違えただけで `config.toml` 全体の解析が落ち、既定へ落ちた設定が次の保存で原本を
+    /// 上書きする（#1446）。読み替えは
+    /// [`parse_context_menus`](crate::domain::user_command::parse_context_menus) が行い、
+    /// 未知の綴りだけを落とす。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_menus: Option<Vec<String>>,
 }
 
 impl UserCommandConfig {
@@ -1180,6 +1192,18 @@ impl UserCommandConfig {
     /// ランチャーに出せる登録か（表示名と実行ファイルの両方がある）。
     pub fn is_runnable(&self) -> bool {
         self.display_name().is_some() && self.program().is_some()
+    }
+
+    /// この登録を出す右クリックメニュー（#1440）。未設定なら空＝どこにも出さない。
+    pub fn context_menus(&self) -> Vec<crate::domain::user_command::ContextMenuScope> {
+        crate::domain::user_command::parse_context_menus(
+            self.context_menus.as_deref().unwrap_or_default(),
+        )
+    }
+
+    /// この登録を `scope` の右クリックメニューへ出すか（#1440）。
+    pub fn shows_in(&self, scope: crate::domain::user_command::ContextMenuScope) -> bool {
+        self.context_menus().contains(&scope)
     }
 
     fn non_empty(value: Option<&str>) -> Option<&str> {

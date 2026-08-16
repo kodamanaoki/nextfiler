@@ -42,7 +42,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録。詳細は [1.6](#16-ビューアーviewer) |
-| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャーに並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
@@ -356,6 +356,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 | `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。空欄の登録は一覧に出さない |
 | `args` | `Option<String>` | 引数テンプレート（マクロが使える）。未設定・空欄は「引数なし」 |
 | `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート。未設定・空欄は NextFiler と同じ |
+| `context_menus` | `Option<Vec<String>>` | この登録を出す右クリックメニュー（#1440）。`"item"`（項目の上）/ `"background"`（余白の上）。未設定・空配列はランチャー専用 |
 
 ```toml
 [[user_commands]]
@@ -368,6 +369,7 @@ args = "$D $O"
 name = "エディターで開く"
 program = "notepad.exe"
 args = "$MF"
+context_menus = ["item"]
 ```
 
 - **引用はすべて NextFiler が行う**。実行ファイルもマクロで差し込むパスも 1 引数として囲まれる
@@ -386,8 +388,16 @@ args = "$MF"
   [コマンド仕様の「ユーザー定義コマンド」](commands.md#ユーザー定義コマンド1344)を参照。
   語形が規約外の値や内蔵と衝突する値は採用されず `log::warn!` に落ちる（設定ダイアログは
   入力時に理由を出して拒む）。
+- `context_menus` を書いた登録は、一覧の右クリックメニューの末尾へフラットに並ぶ（#1440）。
+  綴りは `"item"`（項目の上での右クリック）と `"background"`（余白での右クリック）で、大文字
+  小文字と前後の空白は無視される。**未知の綴りはその 1 つだけが落ち、設定の解析は落ちない**
+  ——`Vec<ContextMenuScope>` にして serde に判定させると、綴りを 1 つ間違えただけで
+  `config.toml` 全体が既定へ倒れ、次の保存で原本を消す（[保存前バックアップ](#保存前バックアップconfigtomlbak)）。
+  掲載の可否だけを決める欄なので、非ローカルやマクロの値欠けは**掲載時には見ない**（出したうえで、
+  実行時に既存のトーストが理由を言う）。
 
-実装: `src/domain/user_command.rs`（マクロの定義とテンプレートの解析）・
+実装: `src/domain/user_command.rs`（マクロの定義とテンプレートの解析・右クリックメニューの
+スコープ）・
 `src/infrastructure/user_command_launch.rs`（値の差し込み・引用・起動）・
 `src/infrastructure/process_launch.rs`（`CreateProcessW` と Win32 引用規則の共通部）・
 `src/presentation/command_registry/user_entries.rs`（エイリアスの採否判定・#1344）・

@@ -14,6 +14,11 @@
 //! `$` で始まる綴りが差し込み位置を表す。`$$` は `$` そのもの。未知の綴り（`$Z` など）は
 //! 差し込まずリテラルとして通す——外部ツールのオプションに `$` が現れることがあり、
 //! そこでエラーにすると「NextFiler が知らない綴りは書けない」ことになるため。
+//!
+//! # 右クリックメニューへの露出（#1440）
+//!
+//! 登録ごとに「どの右クリックメニューへ出すか」を [`ContextMenuScope`] で持つ。ここが持つのは
+//! **スコープの語彙と設定文字列の読み方**だけで、実際の掲載はメニューを組む側が行う。
 
 /// マクロの綴り・意味の説明キー・多値かどうかを **1 か所** から生成する。
 ///
@@ -61,6 +66,70 @@ command_macros! {
     Dir       => "$D",  "user-command-macro-dir",        false, "アクティブペインのカレントフォルダー。";
     Marked    => "$MF", "user-command-macro-marked",     true,  "チェック項目すべて（未チェックならカーソル項目）。";
     OtherPane => "$O",  "user-command-macro-other-pane", false, "逆ペインのカレントフォルダー。";
+}
+
+/// 右クリックメニューのスコープを **1 か所** から生成する（#1440）。
+///
+/// マクロ（[`command_macros!`]）と同じ理由でマクロにしてある。設定に書く綴り・設定ダイアログの
+/// チェックボックス・ドキュメント検査が、ここへ 1 行足すだけで追随する。別々に書くと
+/// 「設定には書けるのにダイアログで選べない」スコープができる。
+macro_rules! context_menu_scopes {
+    ($( $variant:ident => $key:literal, $label_key:literal, $doc:literal );* $(;)?) => {
+        /// ユーザーコマンドを出せる右クリックメニュー（#1440）。
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ContextMenuScope {
+            $( #[doc = $doc] $variant, )*
+        }
+
+        impl ContextMenuScope {
+            /// 全スコープ（宣言順）。設定ダイアログのチェックボックスもこの順で並べる。
+            pub const ALL: &'static [ContextMenuScope] = &[ $( ContextMenuScope::$variant, )* ];
+
+            /// 設定（`context_menus`）に書く綴り。
+            pub const fn config_key(self) -> &'static str {
+                match self { $( ContextMenuScope::$variant => $key, )* }
+            }
+
+            /// 設定ダイアログのチェックボックスに出す i18n キー（`user-command-scope-*`）。
+            ///
+            /// domain は i18n を引かない（層の依存方向）ので、ここが持つのはキー文字列だけ。
+            pub const fn label_key(self) -> &'static str {
+                match self { $( ContextMenuScope::$variant => $label_key, )* }
+            }
+
+            /// 設定の綴りからスコープを引く。大文字小文字と前後の空白は無視する。
+            pub fn from_config_key(value: &str) -> Option<ContextMenuScope> {
+                let value = value.trim();
+                ContextMenuScope::ALL
+                    .iter()
+                    .copied()
+                    .find(|scope| value.eq_ignore_ascii_case(scope.config_key()))
+            }
+        }
+    };
+}
+
+context_menu_scopes! {
+    Item       => "item",       "user-command-scope-item",       "一覧の**項目**を右クリックしたときのメニュー。";
+    Background => "background", "user-command-scope-background", "一覧の**余白**を右クリックしたときのメニュー。";
+}
+
+/// 設定に書かれた綴りの列を、スコープの集合（宣言順・重複なし）へ読み替える（#1440）。
+///
+/// **未知の綴りは黙って落とす。** 設定の型を `Vec<ContextMenuScope>` にして serde に判定させる
+/// と、綴りを 1 つ間違えただけで `config.toml` 全体の解析が落ち、既定へ落ちた設定が次の保存で
+/// 原本を上書きする（#1446）。露出先が 1 つ減るのと設定が丸ごと消えるのでは重さが違う。
+/// 綴りを覚えずに済ませる導線として設定ダイアログのチェックボックスがある。
+pub fn parse_context_menus(values: &[String]) -> Vec<ContextMenuScope> {
+    ContextMenuScope::ALL
+        .iter()
+        .copied()
+        .filter(|scope| {
+            values
+                .iter()
+                .any(|value| ContextMenuScope::from_config_key(value) == Some(*scope))
+        })
+        .collect()
 }
 
 /// 引数テンプレートを読み解いた結果の 1 要素。
@@ -302,6 +371,82 @@ mod tests {
             assert!(spelling.starts_with('$'), "{spelling} は $ で始まるべき");
             assert!(!seen.contains(&spelling), "綴り {spelling} が重複している");
             seen.push(spelling);
+        }
+    }
+
+    // ===== 右クリックメニューのスコープ（#1440）=====
+
+    fn keys(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    /// 設定の綴りをスコープへ読み替える（#1440）。
+    ///
+    /// **未設定・空配列は「どこにも出さない」**——従来の登録（`context_menus` を書いていない
+    /// 設定ファイル）が右クリックメニューへ勝手に現れないことが、この既定の意味である。
+    #[test]
+    fn context_menu_keys_map_to_scopes() {
+        use ContextMenuScope::{Background, Item};
+
+        // (説明, 設定に書かれた綴り, 期待するスコープ)
+        let cases: Vec<(&str, Vec<String>, Vec<ContextMenuScope>)> = vec![
+            ("空配列はどこにも出さない", keys(&[]), vec![]),
+            ("項目だけ", keys(&["item"]), vec![Item]),
+            ("背景だけ", keys(&["background"]), vec![Background]),
+            (
+                "両方",
+                keys(&["item", "background"]),
+                vec![Item, Background],
+            ),
+            // 並びは書いた順ではなく**宣言順**。掲載順が設定の書き方で揺れない。
+            (
+                "書いた順に依らず宣言順",
+                keys(&["background", "item"]),
+                vec![Item, Background],
+            ),
+            ("重複は畳む", keys(&["item", "item"]), vec![Item]),
+            // 手書きの設定を受けるので、綴りの揺れは吸収する。
+            (
+                "大文字小文字は無視",
+                keys(&["Item", "BACKGROUND"]),
+                vec![Item, Background],
+            ),
+            ("前後の空白は落とす", keys(&["  item  "]), vec![Item]),
+            // 未知の綴りだけを落とし、残りは生かす。ここで解析ごと落とすと設定が丸ごと
+            // 既定へ落ち、次の保存で原本を消す（#1446）。
+            ("未知の綴りは落とす", keys(&["tab"]), vec![]),
+            (
+                "未知が混ざっても残りは生きる",
+                keys(&["tab", "item", "tree"]),
+                vec![Item],
+            ),
+            ("空文字も落とす", keys(&["", "item"]), vec![Item]),
+        ];
+
+        for (desc, values, expected) in cases {
+            assert_eq!(parse_context_menus(&values), expected, "{desc}");
+        }
+    }
+
+    /// 綴りは重複せず、語形の規約（英小文字とハイフン）に沿う。
+    ///
+    /// スコープを足したときに、TOML へ書きにくい綴り（空白・大文字）が紛れ込むのを防ぐ。
+    #[test]
+    fn scope_keys_are_unique_and_well_formed() {
+        let mut seen: Vec<&str> = Vec::new();
+        for scope in ContextMenuScope::ALL {
+            let key = scope.config_key();
+            assert!(
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{key} は英小文字・数字・ハイフンで書くべき"
+            );
+            assert!(!seen.contains(&key), "綴り {key} が重複している");
+            seen.push(key);
+            // 自分自身の綴りで引けること（`from_config_key` と `config_key` の往復）。
+            assert_eq!(ContextMenuScope::from_config_key(key), Some(*scope));
         }
     }
 

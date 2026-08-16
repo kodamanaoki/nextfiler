@@ -67,17 +67,23 @@ mode = "system"
 # 内蔵コマンドが使っている語（copy, cp, new-folder …）は使えません（内蔵が優先され、
 # そのエイリアスは無視されます）。全コマンド名はコマンドパレット（:）に併記されています。
 #
+# context_menus（省略可、#1440）を書くと、その登録は一覧の右クリックメニューの末尾にも
+# 並びます。書けるのは "item"（項目の上での右クリック）と "background"（余白での右クリック）
+# で、両方書けば両方に出ます。書かなければ従来どおり Shift+X のランチャー専用です。
+#
 # [[user_commands]]
 # name = "差分を取る"
 # alias = "win-merge"         # : で "win-merge" と打つ / キーを割り当てる
 # program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 # args = "$D $O"
+# context_menus = ["background"]   # 余白の右クリックから（対象は左右のフォルダー）
 #
 # [[user_commands]]
 # name = "エディターで開く"
 # program = "notepad.exe"     # alias 無し = ランチャー専用（従来どおり）
 # args = "$MF"
 # working_dir = "$D"          # 省略可（既定は NextFiler と同じ）
+# context_menus = ["item"]    # 項目の右クリックから
 
 # --- 並べ替え --------------------------------------------------------------
 # ファイル名中の連番を数値として比較します（自然順）。#1357

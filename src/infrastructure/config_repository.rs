@@ -594,6 +594,34 @@ program = \"powershell.exe\"
             },
         },
         PartialCase {
+            // 右クリックメニューへの露出（#1440）。**綴りを間違えた値が混ざっても
+            // 設定は生き残る**ことがこのケースの主眼——`Vec<ContextMenuScope>` にして serde に
+            // 判定させると、ここで `try_into` が落ちて設定が丸ごと既定へ倒れ、次の保存で
+            // 利用者の `config.toml` を消す（#1446）。
+            name: "[[user_commands]] の context_menus に未知の綴りが混ざる（#1440）",
+            toml: "\
+[[user_commands]]
+name = \"差分\"
+program = \"diff.exe\"
+context_menus = [\"background\", \"tab\", \"item\"]
+",
+            check: |config| {
+                use crate::domain::user_command::ContextMenuScope;
+                let commands = config
+                    .user_commands
+                    .as_ref()
+                    .expect("user_commands が読めていない");
+                // 未知の綴り（"tab"）だけが落ち、残りは生きる。並びは宣言順。
+                assert_eq!(
+                    commands[0].context_menus(),
+                    vec![ContextMenuScope::Item, ContextMenuScope::Background]
+                );
+                // 他の欄が巻き添えになっていない。
+                assert_eq!(commands[0].program(), Some("diff.exe"));
+                assert_eq!(config.window.width, 1024);
+            },
+        },
+        PartialCase {
             name: "トップレベルの language だけ",
             toml: "language = \"ja\"\n",
             check: |config| {
