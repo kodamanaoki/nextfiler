@@ -49,6 +49,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
+| `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
 | `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
 
@@ -752,6 +753,42 @@ timeout_ms = 800
 **実パスをシェルへ渡す `get_file_icon` は `system_icon` モジュールの外から呼べません。**
 取得経路を 1 つ足すたびに「簡易モードが効かない経路」が静かに増えるのを、可視性で止めています。
 
+### 1.17 移動の既定動作（navigation）
+
+マウス・カーソルによる移動の既定動作（#1506）。セクションごと無い設定ファイルは既定（従来どおり
+余白のダブルクリックでは何も起きない）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `blank_double_click_go_up` | `Option<bool>` | 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか。未設定は**無効**（オプトイン） |
+
+```toml
+[navigation]
+blank_double_click_go_up = true
+```
+
+- **既定はオフ。** 余白は選択解除のために押す場所でもあり、素早く 2 回押しただけで場所が変わる
+  のは現行の操作感を変える方向なので、減光 `panes`・即時フィルター `filter` と同じオプトインに
+  してあります。設定ダイアログの「表示」に ON/OFF のチェックボックスがあります。
+- **「余白」の定義はヒットテスト（`Layouter::hit_test`）に委ねます。** 詳細表示なら列合計幅より
+  右の余りと行の無い下側、グリッド表示ならセルの外——いずれも「押しても行が選ばれない場所」で、
+  クリックで選択が解除される範囲と自動的に一致します。**列ヘッダー帯とグループ見出し帯は
+  対象外**です。前者はソート非対応の列（場所列 #653・状態列 #1105）と最終列より右がヒットテスト
+  でも `None` になるため明示的に除き、後者は折りたたみ／展開が先に捌きます（[listview.md の
+  グループ表示](../ui/listview.md)）。ツリービューには効きません。
+- 呼ぶのは[「上へ」](commands.md#親ディレクトリへ移動)と同じ `navigate_go_up` です。`..` 行の
+  Enter / ダブルクリックが使う `navigate_go_up_ignoring_filter` ではないので、`filter`
+  （[1.13](#113-即時フィルターfilter)）を on にしていれば絞り込み中の 1 回目はフィルター解除に
+  充てられます。余白は目で見て選んだ対象ではないため、「必ず移動」側には置きません。
+- 設定は**ダブルクリックのたびに読みます**（`ConfigStore::load`）。打鍵のたびに走る `BackSpace`
+  と違い TOML の解析を挟んでも体感に出ない頻度なので、`UIComponents` のキャッシュ（1.13）を
+  持たず、設定ダイアログで変えた直後の 1 回目から効きます（`window.new_tab_find_existing` と
+  同じ規約）。
+
+実装: `src/presentation/itemviews/item_list_view/input.rs`（`dblclick_notification`＝行の上と余白の
+振り分け）・`src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
+判定と「上へ」の呼び出し）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -1057,7 +1094,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 3 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
 | ビューアー (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |

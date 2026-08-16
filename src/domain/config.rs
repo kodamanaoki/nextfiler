@@ -366,6 +366,10 @@ pub struct AppConfig {
     /// （「上へ」でフィルターを解除しない＝従来どおり即座に親へ移動）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterConfig>,
+    /// マウス・カーソルによる移動の既定動作（#1506）。セクションごと無い旧 config は既定
+    /// （余白のダブルクリックでは移動しない＝従来どおり）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<NavigationConfig>,
     /// ディレクトリ監視（自動更新）のチューニング（#1375）。セクションごと無い旧 config は
     /// 既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,6 +452,23 @@ impl AppConfig {
         self.filter
             .as_ref()
             .and_then(|c| c.clear_on_go_up)
+            .unwrap_or(false)
+    }
+
+    /// 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか（#1506）。
+    /// **未設定は無効**＝従来どおり何も起きない（即時フィルターの #1442 と同じオプトイン設定）。
+    ///
+    /// on にすると、詳細表示・グリッド表示で行に当たらないダブルクリックが「上へ」と同じ
+    /// [`NavigationController::navigate_go_up`] を通る。誤爆したときの行き先が親フォルダー
+    /// （＝戻る手段が常にある場所）に限られるとはいえ、余白は選択解除のために押す場所でもある
+    /// ので、現行の操作感を変えずに済むオプトインにしてある。
+    ///
+    /// [`NavigationController::navigate_go_up`]:
+    ///     crate::presentation::windows::window_state::NavigationController::navigate_go_up
+    pub fn blank_double_click_goes_up(&self) -> bool {
+        self.navigation
+            .as_ref()
+            .and_then(|c| c.blank_double_click_go_up)
             .unwrap_or(false)
     }
 
@@ -1197,6 +1218,19 @@ pub struct FilterConfig {
     /// 現行の操作感を変えずに済むオプトインにしてある。
     #[serde(default)]
     pub clear_on_go_up: Option<bool>,
+}
+
+/// マウス・カーソルによる移動の既定動作（#1506）。`[navigation]` セクション。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct NavigationConfig {
+    /// 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか
+    /// （xplorer² / Files の定番操作）。`None`/未設定は**無効**（既定オフ＝従来どおり
+    /// 余白のダブルクリックでは何も起きない）。
+    ///
+    /// **既定はオフ**。余白は選択解除のために押す場所でもあり、素早く 2 回押しただけで
+    /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
+    #[serde(default)]
+    pub blank_double_click_go_up: Option<bool>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。

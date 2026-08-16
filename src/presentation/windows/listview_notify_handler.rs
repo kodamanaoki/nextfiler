@@ -1,27 +1,30 @@
 //! オーナードロー統一ビュー [`ItemListView`] が親へ送るカスタム通知（`ILVN_*`）を処理する。
 //!
 //! ネイティブ ListView の `LVN_*` / `NM_*` 通知に代わり、`ItemListView` は `WM_NOTIFY` に
-//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラーが分岐するのは以下の 12 コードで、
+//! 独自コード（[`ILVN_SCROLL_BEGIN`] 他）を載せて送る。本ハンドラーが分岐するのは以下の 16 コードで、
 //! それ以外（`ILVN_EXPAND_NEEDED` 等のツリー専用）は `None` を返して素通りさせる:
 //!
 //! - 可視範囲ロール解決: `ILVN_SCROLL_BEGIN`（pause）/ `ILVN_SCROLL_END`（resume）/
 //!   `ILVN_VIEWPORT_CHANGED`（update）
 //! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダー進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）/
 //!   `ILVN_SPRING_NAVIGATE`（ドラッグ滞留でのフォルダー進入 #902）/
-//!   `ILVN_MIDDLE_CLICK`（中クリックでフォルダーをバックグラウンドの新規タブへ #1418）
+//!   `ILVN_MIDDLE_CLICK`（中クリックでフォルダーをバックグラウンドの新規タブへ #1418）/
+//!   `ILVN_BLANK_DBLCLK`（余白のダブルクリックで親フォルダーへ #1506・設定で有効化）
 //! - ペイン・選択: `ILVN_GOT_FOCUS`（アクティブペイン切替）/ `ILVN_COMMAND_TARGET_CHANGED`
 //!   （コマンド可否・ステータスバー・プレビューの追随）
 //! - 一覧の操作: `ILVN_DROP`（内部 D&D の転送投入 #587）/ `ILVN_HEADER_CLICK`（ソート #540）/
-//!   `ILVN_COLUMN_RESIZED`（列幅保存 #834）/ `ILVN_RENAME_COMMIT`（インラインリネーム #899）
+//!   `ILVN_COLUMN_RESIZED`（列幅保存 #834）/ `ILVN_RENAME_COMMIT`（インラインリネーム #899）/
+//!   `ILVN_ICON_SIZE_CHANGED`（Ctrl+ホイールの表示段 #883）/ `ILVN_GROUP_CHANGED`（グループの
+//!   折りたたみ #880）
 //!
 //! [`ItemListView`]: crate::presentation::itemviews::item_list_view::ItemListView
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
-    ILVN_GROUP_CHANGED, ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED, ILVN_ITEM_ACTIVATED,
-    ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
+    ILVN_BACKSPACE, ILVN_BLANK_DBLCLK, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP,
+    ILVN_GOT_FOCUS, ILVN_GROUP_CHANGED, ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED,
+    ILVN_ITEM_ACTIVATED, ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
     ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
@@ -105,6 +108,10 @@ pub unsafe fn handle(
         }
         ILVN_MIDDLE_CLICK => {
             handle_middle_click(state, window, pane_index);
+            Some(LRESULT(0))
+        }
+        ILVN_BLANK_DBLCLK => {
+            handle_blank_dblclick(state, window, pane_index);
             Some(LRESULT(0))
         }
         ILVN_BACKSPACE => {
@@ -704,6 +711,33 @@ fn handle_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
     }
 }
 
+/// 一覧の余白のダブルクリック（`ILVN_BLANK_DBLCLK` = List/Grid で行に当たらないダブル
+/// クリック, #1506）。設定 `[navigation] blank_double_click_go_up` が on のときだけ親フォルダーへ
+/// 移動する。
+///
+/// **`..` 行の活性化ではなく「上へ」と同じ [`NavigationController::navigate_go_up`] を通す。**
+/// 余白は目で見て選んだ対象ではないので、即時フィルター（#1442）の 2 段階もそのまま適用される
+/// のが筋（`navigate_go_up_ignoring_filter` へ繋ぐと、フィルターで絞り込んでいる最中に余白を
+/// 叩いただけで絞り込みごと場所が変わる）。
+///
+/// 設定は押すたびに読む——`ConfigStore::load` を通すのは #1712（新しいタブで開く）と同じ規約で、
+/// 設定ダイアログで変えた直後の 1 回目から効かせるため。打鍵のたびに走る `ILVN_BACKSPACE` と
+/// 違い、ダブルクリックは TOML の解析を挟んでも体感に出ない頻度なのでキャッシュを持たない。
+fn handle_blank_dblclick(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let enabled = state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default()
+        .blank_double_click_goes_up();
+    if !enabled {
+        return;
+    }
+    state.ui.pane_manager.set_active_pane_index(pane_index);
+    NavigationController::navigate_go_up(state, window, pane_index);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +856,102 @@ mod tests {
             state.ui.pane_manager.panes[0].tabs.len(),
             1,
             "合成リスティングではタブを増やさない"
+        );
+    }
+
+    // ===== 余白のダブルクリックで「上へ」（#1506）=====
+
+    /// 余白のダブルクリック（#1506）を `on` / `off` にし、`C:\Work\Sub` を開いた状態を作る。
+    /// 戻り値は投入された列挙要求の受け口。
+    fn setup_blank_dblclick(on: bool) -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
+        use crate::domain::config::{AppConfig, NavigationConfig};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            FixedConfigStore, attach_listing_job_manager,
+        };
+
+        let mut state = create_test_state();
+        let config = AppConfig {
+            navigation: Some(NavigationConfig {
+                blank_double_click_go_up: Some(on),
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\Work\Sub")));
+        attach_list(&mut state, vec![item("child", FileType::Directory)]);
+        let requested = attach_listing_job_manager(&mut state);
+        (state, requested)
+    }
+
+    /// 「移動を始めたか」を**同期的に**観測する。列挙ジョブの投入そのものは非同期なので、
+    /// `Receiver::try_recv` で「来ていない」を見ると単なる競争になる（#1690）。`in_flight_listing`
+    /// はナビゲーションが戻る前に立つので、否定側の断定はこちらで行う。
+    fn listing_in_flight(state: &WindowState) -> bool {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_some()
+    }
+
+    /// 設定 on なら余白のダブルクリックで親フォルダーへ移動する（#1506）。
+    #[test]
+    fn a_blank_dblclick_goes_up_when_enabled() {
+        let (mut state, requested) = setup_blank_dblclick(true);
+
+        send(&mut state, ILVN_BLANK_DBLCLK);
+
+        assert!(listing_in_flight(&state), "移動を始めるべき");
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("親フォルダーへの列挙要求が投入されるべき");
+        assert_eq!(path, VirtualPath::from_physical(PathBuf::from(r"C:\Work")));
+    }
+
+    /// **既定（設定 off）では何も起きない。** 余白は選択解除のために押す場所でもあるので、
+    /// オプトインにしていないと今までどおり押した利用者の足元で場所が変わる。
+    #[test]
+    fn a_blank_dblclick_does_nothing_when_disabled() {
+        let (mut state, _requested) = setup_blank_dblclick(false);
+
+        send(&mut state, ILVN_BLANK_DBLCLK);
+
+        assert!(!listing_in_flight(&state), "設定 off では移動を始めない");
+    }
+
+    /// 余白のダブルクリックは **`..` 行の活性化ではなく「上へ」**（#1506）。
+    ///
+    /// 判別できるのは即時フィルター中の扱い（#1442）で、`navigate_go_up_ignoring_filter` へ
+    /// 繋ぎ替えると絞り込み中に余白を叩いただけで絞り込みごと場所が変わる。余白は目で見て
+    /// 選んだ対象ではないので、`..` 行と同じ「必ず移動」側には置かない。
+    #[test]
+    fn a_blank_dblclick_takes_the_filter_aware_go_up() {
+        let (mut state, _requested) = setup_blank_dblclick(true);
+        state.ui.ui_components.filter_clear_on_go_up = true;
+        let list_view = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_deref()
+            .expect("一覧ビューは据えてある");
+        list_view.set_filter(Some("child"));
+        assert!(list_view.filter_active(), "前提: 絞り込みが掛かっている");
+
+        send(&mut state, ILVN_BLANK_DBLCLK);
+
+        assert!(
+            !listing_in_flight(&state),
+            "絞り込み中の 1 回目はフィルター解除に充てる（移動しない）"
+        );
+        assert!(
+            !state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_deref()
+                .expect("一覧ビューは据えてある")
+                .filter_active(),
+            "解除には充てる"
         );
     }
 
