@@ -21,7 +21,7 @@ use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::presentation::components::info_tip::{self, InfoTip, TipPalette};
 use crate::presentation::components::specs::{
-    DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
+    DropDestination, DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
 };
 use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::icon_helper;

@@ -44,7 +44,7 @@
 | `shell_binding.rs` | 選択ローカルパス群からシェル製 COM オブジェクトを得る共有ヘルパー |
 | `shell_context_menu.rs` | シェルコンテキストメニュー統合（#797） |
 | `drag_source.rs` | NextFiler → 外部／別ペインへのドラッグ（#589・#590） |
-| `external_drop_target.rs` | 外部（Explorer 等）→ NextFiler ドロップ（#588）の `IDropTarget` |
+| `external_drop_target.rs` | OLE 経由で届くドロップの `IDropTarget`（#588）。**受ける面（`DropSurface`）が違うだけで中身は 1 つ**で、各ビューとタブバー（#1730）の両方に登録される |
 | `virtual_data_object.rs` | クラウド／アーカイブ FS → 外部への遅延レンダリングドラッグ（#597。`virtual_data_object/collect.rs` にエントリ列の背景収集, #1521） |
 | `clipboard.rs`（＋ `clipboard/`） | クリップボード連携（コピー/カット #872・貼り付け #873・仮想ファイル受け入れ #874・パス名テキスト #863） |
 
@@ -446,16 +446,21 @@ List / Grid のダブルクリックは、**ヒットテストの結果で 2 つ
 
 | 方向 | 実装 | 備考 |
 | --- | --- | --- |
-| ビュー間（リスト ⇄ ツリー・ペイン間） | `item_list_view/dnd.rs`（#587） | 修飾キーで `DropEffectKind` を決め、`take_pending_drop()` で `PendingDrop`（宛先ビュー・座標・操作種別）を引き渡す |
+| ビュー間（リスト ⇄ ツリー・ペイン間） | `item_list_view/dnd.rs`（#587） | 修飾キーで `DropEffectKind` を決め、`take_pending_drop()` で `PendingDrop`（宛先・操作種別）を引き渡す |
 | NextFiler → 外部（ローカル） | `drag_source.rs`（#589 / #590） | シェル製 `IDataObject` を `SHDoDragDrop` へ。OS 標準のドラッグ画像が出る |
 | NextFiler → 外部（クラウド／アーカイブ） | `virtual_data_object.rs`（#597 / #1521） | 遅延レンダリング。ドロップ先が要求した瞬間に `open_read` で供給。**渡す項目の一覧（フォルダーなら配下の再帰列挙）も背景スレッドで用意**し、記述子を要求したドロップ先のスレッドが待ち合わせる（ドラッグ開始で UI スレッドを止めない） |
-| 外部 → NextFiler | `external_drop_target.rs`（#588） | `RegisterDragDrop` で各ビューへ登録。内部 D&D と同じ `evaluate_drop` → `submit_transfer` に合流 |
-
-タブバーにも `IDropTarget` が登録されていますが（#1498）、そちらは**宛先ではなくタブの自動切替のため**で、効果は常に `DROPEFFECT_NONE` です（[tab_control.md](tab_control.md) 8.8）。
+| 外部 → NextFiler | `external_drop_target.rs`（#588 / #1730） | `RegisterDragDrop` で各ビューと**タブバー**へ登録。内部 D&D と同じ `evaluate_drop` → `submit_transfer` に合流 |
 
 `DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）が働きます（#590）。
 
-ドロップ先の判定は `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）で、ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です。
+#### 宛先の指し方（`DropDestination`, #1730）
+
+宛先は「ビュー上の点」か「ペインのタブ」のどちらかで、`FileOperationController::resolve_drop_target` が両方を `(target_dir, dest_fs)` へ落とします。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。
+
+- **ビュー上の点** … `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）。ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です
+- **タブ** … そのタブが開いている場所。タブは HWND も座標も持たない（帯の中の矩形にすぎない）ので、宛先の指し方そのものを広げてあります。FS も**そのタブの** `navigator` から引きます——背面タブは別の FS を開いていることがあり、アクティブタブの FS（`Pane::get_current_fs`）で代用すると別の場所へ書きます
+
+タブ側で明示的に弾くのは**検索結果（`search://`）だけ**です。読み取り専用の宛先（アーカイブ）と疑似ルートの合成リスティング（`drives://` / `cloud://` / `pinned://` / `onedrive-root://` / `home://` …）はいずれも FS が `as_writable()` を持たず、`evaluate_drop` が `DestReadOnly` で弾きます。検索結果だけは `SearchFileSystem` が `as_writable()` を**基底 FS へ委譲する**ため「書き込み可」と答えてしまい、宛先パスは実体を持たない `search://…` になります（リストの余白ドロップを拒否しているのと同じ理由）。
 
 可否判定（カーソル表示・`drop_effect_at`）と実際の投入（`handle_internal_drop`）は**同じソース FS**を見ます（#1252）。導出は `transfer_source_fs` に一本化されていて、`pinned://` 一覧のローカルピンは共有ローカル FS へ付け替え（#657。セクション疑似 FS は読み取り専用なので、そのままでは move もショートカット作成もできません）、クラウドピンを含む場合は「転送元にできない」＝ copy も含めて不可になります。片方だけが別の FS を見ると、禁止カーソルのまま移動が走る／許可カーソルを出した後に無反応、のどちらかになります。
 

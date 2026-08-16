@@ -19,7 +19,6 @@ use windows::core::w;
 
 mod accessible;
 pub(crate) mod drag;
-mod drop_target;
 mod event_handler;
 mod layout;
 mod new_tab_button;
@@ -51,20 +50,71 @@ const CLOSE_FADE_TIMER_ID: usize = 4;
 /// ファイルドラッグの滞留でタブを自動切替する（#1498）`SetTimer` の ID。
 const DRAG_SWITCH_TIMER_ID: usize = 5;
 
-// ---- ファイルドラッグ中に帯を駆動する private メッセージ（#1498）----
+// ---- ファイルドラッグ中に帯を駆動する private メッセージ（#1498 / #1730）----
 //
-// 登録した [`IDropTarget`](drop_target::TabDropTarget) が `DragOver` / `DragLeave` を翻訳して
-// このバーへ送る。COM 側は「ファイルドラッグか」を見て座標を渡すだけで、当たり判定もタイマーも
-// 帯が持つ——一覧が外部 D&D（#588）を `ILVM_DRAG_OVER` へ合流させているのと同じ作りで、
-// **外から Post して実機検証できる**入口にもなる（OLE ドラッグ自体は合成できない）。
+// 登録した [`IDropTarget`](crate::presentation::itemviews::external_drop_target) が
+// `DragOver` / `DragLeave` を翻訳してこのバーへ送る。COM 側は「ファイルドラッグか」を見て座標を
+// 渡すだけで、当たり判定もタイマーも帯が持つ——一覧が外部 D&D（#588）を `ILVM_DRAG_OVER` へ
+// 合流させているのと同じ作りで、**外から Send して実機検証できる**入口にもなる
+// （OLE ドラッグ自体は合成できない）。
 //
 // 接頭辞が `TCM_` でないのは、それが `SysTabControl32` の標準メッセージ（`TCM_FIRST = 0x1300`）の
 // 名前空間だから。この帯はまさにそれを使わない自前実装なので、同じ綴りにすると読み手が標準
 // メッセージと取り違える。`NFTB` は `NextFilerTabBar`（ウィンドウクラス名）から。
 /// ファイルドラッグが帯の上を通過中。`lparam` は帯のクライアント座標（`MAKELPARAM(x, y)`）。
+///
+/// 戻り値は `lparam` の下のタブ（#1730 の直接ドロップの宛先）を [`encode_drag_hit`] で
+/// 符号化したもの。**当たり判定を帯の外へ出さない**ための戻り値で、COM 側はこれを
+/// [`drop_destination_at`] 経由でしか読まない。
 pub(crate) const NFTB_DRAG_OVER: u32 = WM_USER + 0x100;
 /// ファイルドラッグが帯から外れた / 終わった。滞留と hover を畳む。
 pub(crate) const NFTB_DRAG_LEAVE: u32 = WM_USER + 0x101;
+
+/// [`NFTB_DRAG_OVER`] の戻り値の符号化（#1730）。`None`＝タブではない（+ ボタン・シェブロン・
+/// 窓の外）を `0`、タブ `i` を `i + 1` で表す。`LRESULT(0)` は「処理しなかった」とも読める値
+/// なので、**タブ 0 を 0 で返さない**のが要点。
+fn encode_drag_hit(hit: Option<usize>) -> isize {
+    hit.map_or(0, |i| i as isize + 1)
+}
+
+/// [`encode_drag_hit`] の逆。
+fn decode_drag_hit(value: isize) -> Option<usize> {
+    (value > 0).then(|| value as usize - 1)
+}
+
+/// ファイルドラッグの当たり判定を帯へ問い合わせ、ドロップの宛先を得る（#1730）。
+///
+/// **当たり判定は帯（`tab_at`）が持つ**という #1498 の分け方をそのまま使う——COM 側は
+/// タブの矩形も並び順も知らないまま、点を渡して答えだけを受け取る。副作用として滞留の計測と
+/// hover も進むが、これは `DragOver` のたびに帯へ伝えるべきものなので 1 通で足りる。
+pub(crate) fn drop_destination_at(
+    bar: HWND,
+    pt: POINT,
+) -> Option<crate::presentation::components::specs::DropDestination> {
+    let packed = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+    let hit = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            bar,
+            NFTB_DRAG_OVER,
+            Some(WPARAM(0)),
+            Some(LPARAM(packed as i32 as isize)),
+        )
+    };
+    let tab_index = decode_drag_hit(hit.0)?;
+    Some(
+        crate::presentation::components::specs::DropDestination::Tab {
+            pane_index: event_handler::pane_index_of(bar),
+            tab_index,
+        },
+    )
+}
+
+/// ファイルドラッグが帯から外れた / 終わったことを伝える（[`NFTB_DRAG_LEAVE`]）。
+pub(crate) fn send_drag_leave(bar: HWND) {
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(bar, NFTB_DRAG_LEAVE, None, None);
+    }
+}
 
 /// `WM_MOUSEWHEEL` の宛先が「カーソル下のタブバー」になるよう振り替える（#1257）。
 ///
@@ -141,13 +191,17 @@ impl TabControl {
 
             Self::apply_accessible_name_to(handle);
 
-            // ファイルドラッグ中の滞留を受け取るため `IDropTarget` を登録する（#1498）。帯自身は
-            // ドロップ先ではない（常に `DROPEFFECT_NONE` を返す）が、登録しないと**ドラッグ中の
-            // 通知が 1 つも届かない**。`RegisterDragDrop` が AddRef で COM オブジェクトを保持する
-            // ためローカルの `target` は drop してよく、解放は `Drop` の `RevokeDragDrop`。
-            // OleInitialize 済みの UI スレッドで生成される前提（一覧 #588 と同じ）。
+            // ファイルドラッグの滞留（#1498）とタブへの直接ドロップ（#1730）を受けるため
+            // `IDropTarget` を登録する。一覧・ツリーとまったく同じ COM 実装に**帯という面**を
+            // 渡すだけで、右ドラッグメニュー・仮想ドラッグ（#597）・move の二重削除抑止といった
+            // 門番隣接の規約を書き足さずに共有する。`RegisterDragDrop` が AddRef で COM
+            // オブジェクトを保持するためローカルの `target` は drop してよく、解放は `Drop` の
+            // `RevokeDragDrop`。OleInitialize 済みの UI スレッドで生成される前提（#588 と同じ）。
             let target: windows::Win32::System::Ole::IDropTarget =
-                drop_target::TabDropTarget::new(handle).into();
+                crate::presentation::itemviews::external_drop_target::ExternalDropTarget::for_tab_bar(
+                    handle,
+                )
+                .into();
             if let Err(e) = windows::Win32::System::Ole::RegisterDragDrop(handle, &target) {
                 log::warn!("RegisterDragDrop failed for tab bar: {:?}", e);
             }
@@ -213,10 +267,11 @@ impl TabControl {
                 ),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
                 // ファイルドラッグの滞留（#1498）。座標は帯のクライアント座標。
+                // 戻り値は `pt` の下のタブ（#1730）。
                 NFTB_DRAG_OVER => {
                     let pt = event_handler::lparam_to_point(lparam);
-                    event_handler::on_drag_over(&mut *state_ptr, window, pt);
-                    LRESULT(0)
+                    let hit = event_handler::on_drag_over(&mut *state_ptr, window, pt);
+                    LRESULT(encode_drag_hit(hit))
                 }
                 NFTB_DRAG_LEAVE => {
                     event_handler::on_drag_leave(&mut *state_ptr, window);
@@ -1693,5 +1748,26 @@ mod tests {
             y: 1,
         };
         assert_eq!(tc.hit_test(pt), Some(0));
+    }
+
+    /// `NFTB_DRAG_OVER` の戻り値（#1730）は往復する。
+    ///
+    /// **タブ 0 を `0` で返さない**のが要点——`LRESULT(0)` は「処理しなかった」とも読める値
+    /// なので、素直に index を返すと先頭タブへのドロップが「タブではない」に化ける。
+    #[test]
+    fn the_drag_hit_survives_the_round_trip_through_lresult() {
+        for hit in [None, Some(0), Some(1), Some(42)] {
+            assert_eq!(decode_drag_hit(encode_drag_hit(hit)), hit);
+        }
+        assert_eq!(
+            encode_drag_hit(None),
+            0,
+            "タブではない＝`LRESULT(0)`（既定の戻り値と同じ側）"
+        );
+        assert_ne!(
+            encode_drag_hit(Some(0)),
+            0,
+            "先頭タブは「タブではない」と区別できなければならない"
+        );
     }
 }

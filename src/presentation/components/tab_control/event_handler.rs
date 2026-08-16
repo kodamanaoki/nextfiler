@@ -204,7 +204,13 @@ pub(crate) fn hover_switch_target(state: &TabState, pt: POINT) -> Option<usize> 
 
 /// ファイルドラッグが帯の上を通過中（`NFTB_DRAG_OVER`）。滞留先を追い、変わったときだけ
 /// 自動切替タイマーを張り直す（同じタブに留まっている間は数え直させない）。
-pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
+///
+/// 戻り値は **`pt` の下のタブ**（#1730 の直接ドロップの宛先）。自動切替の対象
+/// （[`hover_switch_target`]）とは別物で、こちらは**選択中のタブも返す**——見えている場所へ
+/// 落とすのは意味のある操作なので、可否は宛先の門番（`evaluate_drop` の `Redundant` 判定）に
+/// 決めさせる。当たり判定は帯の唯一の入口 [`tab_at`] のままなので、+ ボタン・シェブロンの上と
+/// 窓の外はどちらの用途でも「タブではない」。
+pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) -> Option<usize> {
     // 滞留中の合図として hover を出す。OLE ドラッグ中はこのバーへ `WM_MOUSEMOVE` が届かない
     // ので、ここで動かさないと 700ms のあいだ何の反応も無い帯を見せることになる。
     sync_drag_hover_highlight(state, window, pt);
@@ -212,11 +218,11 @@ pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
     // 発火時に引き直すため、滞留している点そのものを覚えておく（配置が動きうるため）。
     state.drag_hover_pt = pt;
     let target = hover_switch_target(state, pt);
-    if !rearms_switch_timer(state.drag_hover_tab, target) {
-        return;
+    if rearms_switch_timer(state.drag_hover_tab, target) {
+        state.drag_hover_tab = target;
+        arm_drag_switch_timer(state, window);
     }
-    state.drag_hover_tab = target;
-    arm_drag_switch_timer(state, window);
+    tab_at(state, pt)
 }
 
 /// 滞留位置の強調（hover）を `pt` へ合わせる（#1498）。
@@ -316,11 +322,16 @@ pub(crate) fn take_drag_switch_message(state: &mut TabState, window: HWND) -> Op
         arm_drag_switch_timer(state, window);
         return None;
     }
-    let ctrl_id = unsafe { GetWindowLongPtrW(window, GWLP_ID) } as i32;
     Some(AppMessage::TabDragHoverSwitch {
-        pane_index: ctrl_id_to_pane_idx(ctrl_id),
+        pane_index: pane_index_of(window),
         tab_index,
     })
+}
+
+/// この帯が属するペインの index。帯はコントロール ID でしか自分の側を知らない。
+pub(crate) fn pane_index_of(bar: HWND) -> usize {
+    let ctrl_id = unsafe { GetWindowLongPtrW(bar, GWLP_ID) } as i32;
+    ctrl_id_to_pane_idx(ctrl_id)
 }
 
 /// `pt` の下にあるタブ。**タブの矩形からポインタを引くのはこの 1 か所だけ。**
@@ -784,6 +795,34 @@ mod tests {
         on_drag_over(&mut state, window, pt(50));
         assert_eq!(state.drag_hover_tab, None, "選択中のタブの上では止める");
         assert!(!state.drag_switch_timer, "数えるのをやめる");
+    }
+
+    /// `NFTB_DRAG_OVER` が返す「直接ドロップの宛先」（#1730）は、自動切替の対象とは別物。
+    ///
+    /// **選択中のタブも返す**——見えている場所へ落とすのは意味のある操作で、無意味なら宛先の
+    /// 門番（`evaluate_drop` の `Redundant`）が禁止カーソルを出す。ここで落とすと、いま見えて
+    /// いるフォルダーへだけドロップできないという歯抜けになる。当たり判定そのものは `tab_at`
+    /// と同じなので、+ ボタン・余白・窓の外は「タブではない」ままになる。
+    #[test]
+    fn dragging_across_the_strip_reports_the_tab_under_the_pointer() {
+        let mut state = strip_of_three(0);
+        let window = HWND(std::ptr::null_mut());
+
+        assert_eq!(on_drag_over(&mut state, window, pt(150)), Some(1));
+        assert_eq!(
+            on_drag_over(&mut state, window, pt(50)),
+            Some(0),
+            "選択中のタブも宛先になる（自動切替の対象ではないだけ）"
+        );
+        assert_eq!(
+            state.drag_hover_tab, None,
+            "自動切替は従来どおり選択中のタブでは数えない"
+        );
+        assert_eq!(
+            on_drag_over(&mut state, window, pt(390)),
+            None,
+            "タブが無い余白は宛先にならない"
+        );
     }
 
     /// 帯から外れた／ドロップした（`NFTB_DRAG_LEAVE`）ら滞留を畳む。OLE ドラッグ中は

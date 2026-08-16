@@ -291,7 +291,12 @@ fn drop_effect_for(
 ) -> Option<DropEffectKind> {
     let parent = unsafe { GetParent(source) }.ok()?;
     let state = unsafe { (GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState).as_mut() }?;
-    FileOperationController::drop_effect_at(state, target, x, y, ctrl, shift)
+    FileOperationController::drop_effect_at(
+        state,
+        DropDestination::View { view: target, x, y },
+        ctrl,
+        shift,
+    )
 }
 
 /// ドロップ確定。確定情報を保存してドラッグ状態を畳み、ハイライト消去・カーソル復帰の後に
@@ -315,9 +320,11 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
                 let _ = ScreenToClient(t, &mut c);
             }
             state.dnd.pending_drop = Some(PendingDrop {
-                target: t,
-                x: c.x,
-                y: c.y,
+                target: DropDestination::View {
+                    view: t,
+                    x: c.x,
+                    y: c.y,
+                },
                 effect,
             });
             notify = true;
