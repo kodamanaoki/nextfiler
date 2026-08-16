@@ -514,6 +514,43 @@ fn copy_reports_the_items_it_could_not_transfer() {
     assert!(fixture::exists(&con), "転送元は残っていること");
 }
 
+/// 取りこぼしがあっても、**転送できた分の実績は返す**こと（#1720 / PR#1729 のレビュー P1）。
+///
+/// 転送は 1 回の `IFileOperation` に全項目を積むので、`Err` で終わっても他の項目は実際に
+/// 転送されている。実績（`TransferDest`）を捨てると `CopyJob` / `MoveJob` は履歴に何も載せられず、
+/// **直後の Undo が一つ前の無関係な操作を取り消す**。捕捉漏れ（＝渡せなかった項目）は実績に
+/// 混ぜないことも対で見る——混ぜると存在しない宛先が Undo の対象になる。
+#[test]
+fn a_failed_transfer_still_reports_what_it_transferred() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, dest) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+    let dot = fixture::create_file(&src_dir, "dot.");
+
+    let (dests, result) = transfer::copy_items_partial(
+        &[normal.clone(), dot.clone()],
+        &dest,
+        None,
+        None,
+        None,
+        true,
+    );
+
+    assert!(
+        matches!(result, Err(AppError::ItemsNotTransferred(_))),
+        "取りこぼしは報告されること: {result:?}"
+    );
+    assert_eq!(dests.len(), 1, "転送できた分の実績が返ること: {dests:?}");
+    assert_eq!(dests[0].src, normal, "実績は転送できた項目のもの");
+    assert_eq!(dests[0].dest, dest.join("normal.txt"));
+    assert!(
+        !dests[0].overwrote,
+        "上書きしていない＝Undo 可能な実績であること"
+    );
+}
+
 /// 異常名**だけ**の転送でも、理由の分かるエラーで返すこと（#1720）。
 ///
 /// 旧実装は 1 件も queue できないまま `PerformOperations()` を呼び、`E_UNEXPECTED`

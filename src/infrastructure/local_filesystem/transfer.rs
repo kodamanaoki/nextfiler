@@ -90,6 +90,9 @@ enum TransferMode {
 
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
 ///
+/// **転送済みの実績まで要るならこちらではなく [`copy_items_partial`] を呼ぶこと**——`Err` に
+/// なった転送でも一部は転送済みでありうる（#1720）。この関数は失敗すると実績を捨てる。
+///
 /// `preapproved` は「上書きの可否をユーザーが実行前に承認済み」か（#940）。詳細は
 /// [`transfer_items`] のドキュメントを参照。
 pub fn copy_items(
@@ -100,6 +103,52 @@ pub fn copy_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     preapproved: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
+    let (dests, result) = copy_items_partial(
+        srcs,
+        dest,
+        owner,
+        progress_callback,
+        cancellation_token,
+        preapproved,
+    );
+    result.map(|()| dests)
+}
+
+/// move しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
+///
+/// 実績が要るときの注意は [`copy_items`] と同じ（[`move_items_partial`] を使う）。
+pub fn move_items(
+    srcs: &[PathBuf],
+    dest: &Path,
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    preapproved: bool,
+) -> Result<Vec<TransferDest>, AppError> {
+    let (dests, result) = move_items_partial(
+        srcs,
+        dest,
+        owner,
+        progress_callback,
+        cancellation_token,
+        preapproved,
+    );
+    result.map(|()| dests)
+}
+
+/// copy の「**失敗しても転送済みの実績を返す**」版（#1720）。
+///
+/// 取りこぼしがあっても他の項目は実際に転送されているので、実績を捨てると履歴に何も載らず、
+/// 直後の Undo が一つ前の無関係な操作を取り消す。詳細は
+/// [`WritableFileSystem::copy_items_partial`](crate::domain::file_system::WritableFileSystem::copy_items_partial)。
+pub fn copy_items_partial(
+    srcs: &[PathBuf],
+    dest: &Path,
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    preapproved: bool,
+) -> (Vec<TransferDest>, Result<(), AppError>) {
     transfer_items(
         srcs,
         dest,
@@ -111,15 +160,15 @@ pub fn copy_items(
     )
 }
 
-/// move しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
-pub fn move_items(
+/// move の「失敗しても転送済みの実績を返す」版（#1720）。意味は [`copy_items_partial`] と同じ。
+pub fn move_items_partial(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     preapproved: bool,
-) -> Result<Vec<TransferDest>, AppError> {
+) -> (Vec<TransferDest>, Result<(), AppError>) {
     transfer_items(
         srcs,
         dest,
@@ -178,7 +227,7 @@ fn transfer_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
     preapproved: bool,
-) -> Result<Vec<TransferDest>, AppError> {
+) -> (Vec<TransferDest>, Result<(), AppError>) {
     let srcs: Vec<PathBuf> = srcs
         .iter()
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
@@ -218,6 +267,11 @@ fn transfer_items(
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
 
+    // 実行**後**に決まる失敗（`PerformOperations` の失敗・キャンセル・中断）。ここで早期 return
+    // すると転送済みの実績を捨ててしまうので、出口を 1 つにして捕捉結果と一緒に返す（#1720）。
+    // 実行前に決まる失敗（COM・宛先の検証・宛先の作成）は何も転送していないので早期 return でよい。
+    let mut failure: Option<AppError> = None;
+
     // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
     // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF)＝「致命的なエラーです。」に
     // なり、理由の分からないエラーだけが利用者に出る（実測。`crud::run_delete` と同じ）。
@@ -235,10 +289,11 @@ fn transfer_items(
         let owner_hwnd = owner
             .map(|h| HWND(h as *mut _))
             .unwrap_or(HWND(std::ptr::null_mut()));
-        let file_op: IFileOperation = unsafe {
-            CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
-                .map_err(|e| AppError::Io(e.into()))?
-        };
+        let file_op: IFileOperation =
+            match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
+                Ok(op) => op,
+                Err(e) => return (Vec::new(), Err(AppError::Io(e.into()))),
+            };
 
         unsafe {
             if !owner_hwnd.0.is_null() {
@@ -248,9 +303,9 @@ fn transfer_items(
             if preapproved {
                 flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
             }
-            file_op
-                .SetOperationFlags(flags)
-                .map_err(|e| AppError::Io(e.into()))?;
+            if let Err(e) = file_op.SetOperationFlags(flags) {
+                return (Vec::new(), Err(AppError::Io(e.into())));
+            }
 
             let cancel_ptr = cancellation_token.map(|t| t as *const _);
             let cb_ptr = progress_callback.map(|cb| {
@@ -270,20 +325,25 @@ fn transfer_items(
             // 外すと `dotdir.` への転送が隣の `dotdir` へ着地して `Ok` を返す（実測。#1720 の
             // `transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour`）。
             // 判定を 2 か所に割ると片方を外しても緑になるので、ここを唯一の門番のままにする。
-            if let Some(name) = dest.file_name() {
-                validation::validate_new_file_name(&name.to_string_lossy())?;
+            if let Some(name) = dest.file_name()
+                && let Err(e) = validation::validate_new_file_name(&name.to_string_lossy())
+            {
+                return (Vec::new(), Err(e));
             }
 
             if !dest.exists()
                 && let Err(e) = std::fs::create_dir_all(&dest)
             {
                 log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
-                return Err(AppError::Io(e));
+                return (Vec::new(), Err(AppError::Io(e)));
             }
 
             let dst_wide = to_wide(dest.as_os_str());
-            let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)
-                .map_err(|e| AppError::Io(e.into()))?;
+            let dst_item: IShellItem =
+                match SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None) {
+                    Ok(item) => item,
+                    Err(e) => return (Vec::new(), Err(AppError::Io(e.into()))),
+                };
 
             // **飛ばした src は数えて持ち帰る**（#1720）。1 件でも queue できていれば
             // `PerformOperations()` は成功するので、ここで落とした項目を捨てると
@@ -328,24 +388,25 @@ fn transfer_items(
                 if cookie != 0 {
                     let _ = file_op.Unadvise(cookie);
                 }
-                if let Err(e) = op_result {
-                    let code = e.code().0 as u32;
-                    if win32_error_codes::is_cancelled(code) {
-                        return Err(AppError::OperationCancelled);
+                failure = match op_result {
+                    Err(e) => {
+                        let code = e.code().0 as u32;
+                        if win32_error_codes::is_cancelled(code) {
+                            Some(AppError::OperationCancelled)
+                        } else {
+                            Some(AppError::Io(e.into()))
+                        }
                     }
-                    return Err(AppError::Io(e.into()));
-                }
-                // PerformOperations はユーザーが OS のネイティブ競合ダイアログでキャンセル/中断
-                // しても成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、
-                // 成功扱いで履歴へ Opaque を積んで古い Undo を塞がないよう
-                // OperationCancelled を返す（#578）。
-                if file_op
-                    .GetAnyOperationsAborted()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(false)
-                {
-                    return Err(AppError::OperationCancelled);
-                }
+                    // PerformOperations はユーザーが OS のネイティブ競合ダイアログでキャンセル/中断
+                    // しても成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、
+                    // 成功扱いで履歴へ Opaque を積んで古い Undo を塞がないよう
+                    // OperationCancelled を返す（#578）。
+                    Ok(()) => file_op
+                        .GetAnyOperationsAborted()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false)
+                        .then_some(AppError::OperationCancelled),
+                };
             } else if cookie != 0 {
                 let _ = file_op.Unadvise(cookie);
             }
@@ -359,16 +420,28 @@ fn transfer_items(
     // 実体が消えていれば利用者の望んだ状態が既に成立しているのに対し、転送は**転送されていない
     // 時点で望んだ状態が成立していない**（src が消えていたとしても宛先には無い）。
     //
-    // 転送済み項目の `TransferDest`（＝この操作の Undo）は失われるが、取りこぼしがあると
-    // [`build_outcomes`] が捕捉漏れを `overwrote=true` にして
-    // `TransferUndoAccumulator` が非可逆と判定するため、元から Undo はできていない。
-    if !unresolved.is_empty() {
-        return Err(AppError::ItemsNotTransferred(display_names(&unresolved)));
-    }
+    // シェル自体の失敗（`PerformOperations`・キャンセル）を優先するのは、そちらのほうが
+    // 起きたことを説明できるから（`crud::run_delete` が `shell_failure` を先に返すのと同じ）。
+    let failure = failure.or_else(|| {
+        (!unresolved.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&unresolved)))
+    });
 
     // 捕捉した実宛先と事前存在スナップショットを突き合わせて TransferDest を組み立てる。
+    // **失敗しても実績は返す**（#1720）——転送済みの項目を捨てると履歴に何も載らず、直後の
+    // Undo が一つ前の無関係な操作を取り消す。ただし失敗時の捕捉漏れは
+    // [`Uncaptured::Drop`]＝「転送していない」として扱う（成功時の安全側の推定は、
+    // 全項目が queue できたと分かっているからこそ成り立つ）。
     let captured = captured.borrow();
-    Ok(build_outcomes(intended, &captured))
+    match failure {
+        Some(e) => (
+            build_outcomes(intended, &captured, Uncaptured::Drop),
+            Err(e),
+        ),
+        None => (
+            build_outcomes(intended, &captured, Uncaptured::AssumeTransferred),
+            Ok(()),
+        ),
+    }
 }
 
 /// `intended`（実行前スナップショット）と `captured`（全 Post イベントの src・実宛先）から
@@ -376,35 +449,56 @@ fn transfer_items(
 ///
 /// 照合は `match_key`（長形・小文字）で行い、短縮名↔長形やケース差を吸収する。配下項目は
 /// どの intended の `src_key` とも一致しないため自然に除外される。上書き判定 = 事前存在あり
-/// かつ 実宛先が想定宛先と一致（自動リネーム時は別パスのため上書きではない）。捕捉漏れは
-/// 安全側で上書き扱いにして可逆判定から外す。`captured` のキー化以外は純粋ロジック。
+/// かつ 実宛先が想定宛先と一致（自動リネーム時は別パスのため上書きではない）。`captured` の
+/// キー化以外は純粋ロジック。
+///
+/// 捕捉漏れの扱いは呼び出し側が決める（[`Uncaptured`]）。
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
+    uncaptured: Uncaptured,
 ) -> Vec<TransferDest> {
     intended
         .into_iter()
-        .map(|item| {
+        .filter_map(|item| {
             match captured
                 .iter()
                 .find(|(csrc, _)| match_key(csrc) == item.src_key)
             {
                 Some((_, actual_dest)) => {
                     let overwrote = item.pre_existed && match_key(actual_dest) == item.dest_key;
-                    TransferDest {
+                    Some(TransferDest {
                         src: item.src,
                         dest: actual_dest.clone(),
                         overwrote,
-                    }
+                    })
                 }
-                None => TransferDest {
-                    src: item.src,
-                    dest: item.intended_dest,
-                    overwrote: true,
+                None => match uncaptured {
+                    Uncaptured::AssumeTransferred => Some(TransferDest {
+                        src: item.src,
+                        dest: item.intended_dest,
+                        overwrote: true,
+                    }),
+                    Uncaptured::Drop => None,
                 },
             }
         })
         .collect()
+}
+
+/// 捕捉できなかったトップレベル項目をどう扱うか（#560 / #1720）。
+///
+/// 転送そのものは成功したのに Post イベントを取り逃がすことがある（`ProgressSink` は
+/// シェルからの通知に依存する）。**成功したと分かっているとき**は取りこぼしを「転送された」側に
+/// 倒し、上書き扱い＝非可逆にして安全側へ寄せる。一方**失敗したとき**は「転送されていない」ほうが
+/// 実態に近い——`queue` できなかった項目がそのまま捕捉漏れとして現れるので、転送された扱いに
+/// すると存在しない宛先を Undo の対象に載せることになる。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Uncaptured {
+    /// 転送されたものとして扱う（実宛先は想定宛先・上書き扱い）。成功時。
+    AssumeTransferred,
+    /// 実績から落とす。失敗時。
+    Drop,
 }
 
 /// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
@@ -502,7 +596,7 @@ mod tests {
         // 事前存在なし＆実宛先が想定どおり → overwrote=false。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
         assert_eq!(out.len(), 1);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a.txt"));
@@ -513,7 +607,7 @@ mod tests {
         // 事前存在あり＆実宛先＝想定宛先 → overwrote=true（OS が置換した）。大文字小文字差は無視。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
         assert!(out[0].overwrote);
     }
 
@@ -525,7 +619,7 @@ mod tests {
             PathBuf::from("C:\\s\\a.txt"),
             PathBuf::from("C:\\d\\a (2).txt"),
         )];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a (2).txt"));
     }
@@ -534,8 +628,29 @@ mod tests {
     fn build_outcomes_missing_capture_is_unclean() {
         // 捕捉漏れ（成功したが Post コールバック未到達）は安全側で overwrote=true。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
-        let out = build_outcomes(items, &[]);
+        let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred);
         assert!(out[0].overwrote);
+    }
+
+    /// 失敗時の捕捉漏れは**実績から落とす**（#1720）。
+    ///
+    /// 成功時の「安全側で転送された扱い」は全項目を queue できたと分かっているからこそ成り立つ。
+    /// 失敗時は queue できなかった項目がそのまま捕捉漏れとして現れるので、同じ扱いをすると
+    /// **存在しない宛先**を Undo の対象に載せることになる（copy の Undo は dest をごみ箱送りする）。
+    #[test]
+    fn build_outcomes_drops_uncaptured_items_on_failure() {
+        let items = vec![
+            intended("C:\\s\\ok.txt", "C:\\d\\ok.txt", false),
+            intended("C:\\s\\dot.", "C:\\d\\dot.", false),
+        ];
+        let captured = vec![(
+            PathBuf::from("C:\\s\\ok.txt"),
+            PathBuf::from("C:\\d\\ok.txt"),
+        )];
+        let out = build_outcomes(items, &captured, Uncaptured::Drop);
+        assert_eq!(out.len(), 1, "転送できた分だけが残ること: {out:?}");
+        assert_eq!(out[0].src, PathBuf::from("C:\\s\\ok.txt"));
+        assert!(!out[0].overwrote);
     }
 
     #[test]
@@ -549,7 +664,7 @@ mod tests {
                 PathBuf::from("C:\\d\\dir\\child.txt"),
             ),
         ];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
     }

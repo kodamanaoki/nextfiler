@@ -9,7 +9,9 @@ use super::super::{
     cross_fs_copy_items,
 };
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
+use crate::domain::file_system::{
+    FileItem, FileSystem, FileType, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+};
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
@@ -76,6 +78,227 @@ fn run_job_capture(
     let res = job.execute(&ctx);
     let undo = ctx.transfer_undo.borrow_mut().take();
     (res, undo)
+}
+
+/// ネイティブ転送が**部分成功したうえで失敗する** FS（#1720 / PR#1729 のレビュー P1）。
+///
+/// 実物（`LocalFileSystem`）は取りこぼしがあると `Err` を返しつつ転送済みの `TransferDest` を
+/// 持ち帰る。ここではその形だけを模す——`copy_items` / `move_items`（実績を捨てる側）は
+/// 呼ばれないこと自体が検証対象なので、**呼ばれたら panic させて経路を固定する**。
+struct PartialFailureFs {
+    inner: MockFileSystem,
+    /// 転送できた 1 件（`copy_items_partial` が実績として返す）。
+    transferred: TransferDest,
+}
+
+impl FileSystem for PartialFailureFs {
+    fn list_directory(
+        &self,
+        path: &std::path::Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(path, sink, cancel)
+    }
+    fn exists(&self, path: &std::path::Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+    fn get_item(&self, path: &std::path::Path) -> Result<FileItem, AppError> {
+        self.inner.get_item(path)
+    }
+    fn open_read(&self, path: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(path)
+    }
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+}
+
+impl WritableFileSystem for PartialFailureFs {
+    fn create_dir(
+        &self,
+        parent_path: &std::path::Path,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.inner.create_dir(parent_path, owner)
+    }
+    fn create_file(
+        &self,
+        parent_path: &std::path::Path,
+        base_name: &str,
+    ) -> Result<PathBuf, AppError> {
+        self.inner.create_file(parent_path, base_name)
+    }
+    fn rename(
+        &self,
+        target: &std::path::Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner.rename(target, new_name, owner)
+    }
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        self.inner
+            .delete_items(paths, names, owner, progress, cancel)
+    }
+    fn copy_items(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        panic!("ジョブ層は実績を捨てる copy_items ではなく copy_items_partial を呼ぶこと（#1720）");
+    }
+    fn move_items(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        panic!("ジョブ層は実績を捨てる move_items ではなく move_items_partial を呼ぶこと（#1720）");
+    }
+    fn copy_items_partial(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+        (
+            vec![self.transferred.clone()],
+            Err(AppError::ItemsNotTransferred("dot.".into())),
+        )
+    }
+    fn move_items_partial(
+        &self,
+        _srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        _dest: &std::path::Path,
+        _owner: Option<isize>,
+        _conflict: &mut ConflictResolver,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&AtomicBool>,
+    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+        (
+            vec![self.transferred.clone()],
+            Err(AppError::ItemsNotTransferred("dot.".into())),
+        )
+    }
+    fn duplicate_item(
+        &self,
+        src: &std::path::Path,
+        dest_dir: &std::path::Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner.duplicate_item(src, dest_dir, new_name, owner)
+    }
+    fn update_timestamps(
+        &self,
+        path: &std::path::Path,
+        created: Option<std::time::SystemTime>,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner
+            .update_timestamps(path, created, modified, accessed, owner)
+    }
+    fn set_attributes(&self, path: &std::path::Path, attributes: u32) -> Result<(), AppError> {
+        self.inner.set_attributes(path, attributes)
+    }
+    fn open_write(
+        &self,
+        path: &std::path::Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.inner
+            .open_write(path, size_hint, progress_callback, cancellation_token)
+    }
+}
+
+/// 部分成功した転送は、**ジョブが失敗しても**実績が `TransferUndoInfo` に載ること
+/// （#1720 / PR#1729 のレビュー P1）。
+///
+/// ここを落とすと `undo_info.items` が空になり、`UndoState::apply_completion` の失敗経路は
+/// 「実変更なし」と判定して何も記録しない——直後の `Z` が**一つ前の無関係な操作**を取り消す。
+#[test]
+fn a_partially_failed_native_transfer_still_records_what_moved() {
+    let src = PathBuf::from("C:\\src\\normal.txt");
+    let dest_dir = PathBuf::from("C:\\dest");
+    let transferred = TransferDest {
+        src: src.clone(),
+        dest: dest_dir.join("normal.txt"),
+        overwrote: false,
+    };
+    let fs: Arc<dyn FileSystem> = Arc::new(PartialFailureFs {
+        inner: MockFileSystem::new(vec![]),
+        transferred: transferred.clone(),
+    });
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    for is_move in [false, true] {
+        let items = vec![(src.clone(), String::new(), fs.clone())];
+        let (res, undo) = if is_move {
+            run_job_capture(
+                MoveJob {
+                    items,
+                    dest: dest_dir.clone(),
+                    dest_fs: fs.clone(),
+                    hwnd: None,
+                },
+                &ui,
+            )
+        } else {
+            run_job_capture(
+                CopyJob {
+                    items,
+                    dest: dest_dir.clone(),
+                    dest_fs: fs.clone(),
+                    hwnd: None,
+                },
+                &ui,
+            )
+        };
+
+        assert!(
+            matches!(res, Err(AppError::ItemsNotTransferred(_))),
+            "取りこぼしはジョブの失敗として伝わること (is_move={is_move}): {res:?}"
+        );
+        let undo = undo.expect("失敗でも TransferUndoInfo は書き出されること");
+        assert_eq!(
+            undo.items,
+            vec![(transferred.src.clone(), transferred.dest.clone())],
+            "転送できた分が履歴へ載ること (is_move={is_move})"
+        );
+        assert!(
+            !undo.overwrote,
+            "上書きしていない実績は可逆なまま (is_move={is_move})"
+        );
+    }
 }
 
 fn delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {

@@ -300,6 +300,30 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
+        let (dests, result) = copy_items_with_logging(
+            srcs,
+            dest,
+            owner,
+            progress_callback,
+            cancellation_token,
+            conflict.is_preapproved(),
+        );
+        result.map(|()| dests)
+    }
+
+    /// 失敗しても転送済みの実績を返す（#1720）。ジョブ層はこちらを呼ぶ——`copy_items` は
+    /// `Err` で実績を捨てるため、取りこぼしや途中キャンセルのときに**実際に転送された項目**が
+    /// 履歴へ載らない。実体はこの 1 本で、`copy_items` のほうが薄い包み。
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Vec<TransferDest>, Result<(), AppError>) {
         copy_items_with_logging(
             srcs,
             dest,
@@ -320,6 +344,30 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
+        let (dests, result) = move_items_with_logging(
+            srcs,
+            dest,
+            owner,
+            progress_callback,
+            cancellation_token,
+            conflict.is_preapproved(),
+        );
+        result.map(|()| dests)
+    }
+
+    /// 失敗しても転送済みの実績を返す（#1720）。意図は [`copy_items_partial`] と同じ。
+    ///
+    /// [`copy_items_partial`]: crate::domain::file_system::WritableFileSystem::copy_items_partial
+    fn move_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Vec<TransferDest>, Result<(), AppError>) {
         move_items_with_logging(
             srcs,
             dest,
@@ -496,29 +544,30 @@ fn copy_items_with_logging(
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     preapproved: bool,
-) -> Result<Vec<TransferDest>, AppError> {
+) -> (Vec<TransferDest>, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    match transfer::copy_items(
+    let (dests, result) = transfer::copy_items_partial(
         srcs,
         dest,
         owner,
         progress_callback,
         cancellation_token,
         preapproved,
-    ) {
-        Ok(dests) => {
-            log::info!("LocalFileSystem::copy_items: Success");
-            Ok(dests)
-        }
-        Err(e) => {
-            log::error!("LocalFileSystem::copy_items: Failed - {}", e);
-            Err(e)
-        }
+    );
+    match &result {
+        Ok(()) => log::info!("LocalFileSystem::copy_items: Success"),
+        // 失敗しても転送済みの件数を残す（#1720）。「失敗＝何も起きていない」ではない。
+        Err(e) => log::error!(
+            "LocalFileSystem::copy_items: Failed - {} ({} 件は転送済み)",
+            e,
+            dests.len()
+        ),
     }
+    (dests, result)
 }
 
 fn move_items_with_logging(
@@ -528,27 +577,27 @@ fn move_items_with_logging(
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     preapproved: bool,
-) -> Result<Vec<TransferDest>, AppError> {
+) -> (Vec<TransferDest>, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    match transfer::move_items(
+    let (dests, result) = transfer::move_items_partial(
         srcs,
         dest,
         owner,
         progress_callback,
         cancellation_token,
         preapproved,
-    ) {
-        Ok(dests) => {
-            log::info!("LocalFileSystem::move_items: Success");
-            Ok(dests)
-        }
-        Err(e) => {
-            log::error!("LocalFileSystem::move_items: Failed - {}", e);
-            Err(e)
-        }
+    );
+    match &result {
+        Ok(()) => log::info!("LocalFileSystem::move_items: Success"),
+        Err(e) => log::error!(
+            "LocalFileSystem::move_items: Failed - {} ({} 件は転送済み)",
+            e,
+            dests.len()
+        ),
     }
+    (dests, result)
 }

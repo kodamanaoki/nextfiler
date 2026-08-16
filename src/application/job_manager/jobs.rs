@@ -613,10 +613,14 @@ impl FileJob for CopyJob {
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
                     // `add_native` が件数不一致・上書きを非可逆と判定する。
-                    let dests = src_fs
+                    //
+                    // **失敗しても実績を先に取り込む**（#1720）。`?` で先に抜けると、実際に転送
+                    // された項目が履歴へ載らず、直後の Undo が一つ前の無関係な操作を取り消す。
+                    // 下のストリーミング経路（`(outcomes, res)`）と同じ形。
+                    let (dests, res) = src_fs
                         .as_writable()
                         .map(|w| {
-                            w.copy_items(
+                            w.copy_items_partial(
                                 &paths,
                                 Some(&names),
                                 &self.dest,
@@ -626,8 +630,9 @@ impl FileJob for CopyJob {
                                 Some(ctx.cancellation_token),
                             )
                         })
-                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                        .unwrap_or_else(|| (Vec::new(), Err(unsupported_write_err())));
                     undo.add_native(&paths, dests);
+                    res?;
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                     // 名前は cross_fs 側が FileItem から取得するため不要。
@@ -683,10 +688,13 @@ impl FileJob for MoveJob {
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
                     // `add_native` が件数不一致・上書きを非可逆と判定する。
-                    let dests = src_fs
+                    //
+                    // Copy と同じく**失敗しても実績を先に取り込む**（#1720）。move は取りこぼしが
+                    // あっても他の項目は実際に動いているので、履歴に載らないと戻す手段が消える。
+                    let (dests, res) = src_fs
                         .as_writable()
                         .map(|w| {
-                            w.move_items(
+                            w.move_items_partial(
                                 &paths,
                                 Some(&names),
                                 &self.dest,
@@ -696,8 +704,9 @@ impl FileJob for MoveJob {
                                 Some(ctx.cancellation_token),
                             )
                         })
-                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                        .unwrap_or_else(|| (Vec::new(), Err(unsupported_write_err())));
                     undo.add_native(&paths, dests);
+                    res?;
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                     // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
