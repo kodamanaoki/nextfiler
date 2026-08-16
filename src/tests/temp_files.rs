@@ -33,7 +33,8 @@ use crate::infrastructure::config_repository::ConfigRepository;
 ///
 /// 被テストが `<path>` の兄弟を作っても、ディレクトリの `Drop` が一緒に片付ける。
 pub struct TempFile {
-    /// 保持しているだけ。落とすとディレクトリごと消えるので、[`TempFile`] より長生きさせない。
+    /// 読まないが、[`TempFile`] と寿命を揃えるために持つ。これが落ちた時点で
+    /// `path` の指す先はディレクトリごと消える。
     _dir: tempfile::TempDir,
     path: PathBuf,
 }

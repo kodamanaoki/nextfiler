@@ -85,6 +85,9 @@ fn temp_files_are_never_created_loose_in_the_system_temp_dir() {
 ///
 /// 上の検査は「禁じた形が無い」しか言わないので、`temp_files.rs` を消しても緑になる。
 /// **何も守らないまま緑**にならないよう、代わりの形が在ることを別に確かめる。
+///
+/// 判定は**コメントを潰した本文**で行う。素の本文を検索すると、この節を説明している
+/// doc コメントが自分の名前を含むせいで、中身を空にしても緑のまま通る。
 #[test]
 fn the_sanctioned_helper_is_alive() {
     let owner = rust_files()
@@ -92,10 +95,11 @@ fn the_sanctioned_helper_is_alive() {
         .find(|path| rel(path) == OWNER)
         .unwrap_or_else(|| panic!("{OWNER} が無い。集約先が移動したなら OWNER を更新すること"));
     let src = std::fs::read_to_string(&owner).expect("集約先を読めない");
-    for name in ["TempFile", "TempConfig", "tempdir"] {
+    let code = lex(&src).masked;
+    for name in ["struct TempFile", "struct TempConfig", "tempdir("] {
         assert!(
-            src.contains(name),
-            "{OWNER} に `{name}` が見当たらない。集約先が空振りしている"
+            code.contains(name),
+            "{OWNER} の実装に `{name}` が見当たらない。集約先が空振りしている"
         );
     }
 }
