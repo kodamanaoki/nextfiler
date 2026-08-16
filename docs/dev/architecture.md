@@ -329,7 +329,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `WatchableFileSystem`     | `as_watchable()`        | ローカルのみ                            | 監視なし（手動更新のみ）                  |
 
 `SearchFileSystem`（`search://`）は自前では持たず、`as_writable()` / `as_shell_actionable()` を
-検索元 FS へそのまま委譲する（検索結果の項目パスは実体の絶対パスであるため）。ただし
+検索元 FS へそのまま委譲する（検索結果の項目パスは実体の完全なロケーション——ローカルなら
+絶対パス、クラウドなら URL やフラット ID——であるため。#1715）。ただし
 `as_compressible()` だけは明示的に `None` を返す（圧縮の宛先既定パスが検索 URL になり実体を
 持たないため）。
 

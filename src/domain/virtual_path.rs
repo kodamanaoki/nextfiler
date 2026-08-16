@@ -47,8 +47,9 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 ///   [`Physical`](VirtualPath::Physical)。`item_location.rs` の `join` 経路は
 ///   `is_shell()` で早期 return するため通らない。
 ///
-/// ただし `current.join(name)` を直接呼ぶ経路（`IDM_FILE_OPEN` / コマンドパレット Open）は
-/// この形の文字列を**組み立てる**。到達先が無い以上どちらにせよ開けないので、
+/// ただし `current.join(name)` を直接呼ぶ経路——**アドレス欄への相対名の直打ち**
+/// （`keyboard::navigation` が相対入力をカレントへ連結する）——はこの形の文字列を
+/// **組み立てる**。到達先が無い以上どちらにせよ開けないので、
 /// [`is_recycle_bin_internal`](VirtualPath::is_recycle_bin_internal) が
 /// `Physical` の内部表現と同じ結論（ごみ箱の項目は開かない, #1672）へ合流させる。
 ///
@@ -126,7 +127,7 @@ pub fn is_recycle_bin_internal_path(path: &std::path::Path) -> bool {
 /// シェルの解析名が**ごみ箱の配下**か（ルート自身は偽）。
 ///
 /// [`RECYCLE_BIN_PARSING_NAME`] のとおりこの形はシェルが解決しないが、
-/// `current.join(name)` で組み立てる経路（`IDM_FILE_OPEN` / コマンドパレット Open）が実際に
+/// `current.join(name)` で組み立てる経路（アドレス欄へ相対名を直打ちしたとき）が実際に
 /// 作る。解決できずに `PathNotFound` のモーダルへ落ちるのを、ごみ箱の項目としての扱いへ
 /// 合流させるために見る。
 fn is_below_recycle_bin_parsing_name(parsing_name: &str) -> bool {
@@ -582,14 +583,15 @@ impl VirtualPath {
     /// パスがこれで、[`is_recycle_bin`](Self::is_recycle_bin)（＝ごみ箱という場所にいるか）とは
     /// **真になる対象が重ならない**——ごみ箱そのものは前者が真・後者が偽で、削除済み項目は逆。
     ///
-    /// 真になる形は 2 つあり、どちらもごみ箱の一覧から「開く」操作をしたときにだけ生まれる:
+    /// 真になる形は 2 つある:
     ///
     /// - [`Physical`](Self::Physical) の `C:\$Recycle.Bin\{SID}\$R…`
-    ///   （[`is_recycle_bin_internal_path`]）。一覧・ツリーが持つ子のパスで、そのまま開くと
-    ///   `$Recycle.Bin` の内部表現がアドレスバーに出る。リンク切れのシンボリックリンクなら
-    ///   列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーになる。
+    ///   （[`is_recycle_bin_internal_path`]）。ごみ箱の一覧・ツリーが持つ子のパスで、そのまま
+    ///   開くと `$Recycle.Bin` の内部表現がアドレスバーに出る。リンク切れのシンボリック
+    ///   リンクなら列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーになる。
     /// - [`Shell`](Self::Shell) の `::{645FF040-…}\<名前>`
-    ///   （[`is_below_recycle_bin_parsing_name`]）。`current.join(name)` で組み立てる経路が作る形。
+    ///   （[`is_below_recycle_bin_parsing_name`]）。`current.join(name)` が作る形＝ごみ箱を
+    ///   開いた状態でアドレス欄へ相対名を直打ちしたとき。
     ///
     /// [`Search`](Self::Search) と [`Archive`](Self::Archive) は基底へ再帰する。**ごみ箱を基点に
     /// した検索そのもの（`search://shell://::{645FF040-…}?q=…`）は偽**——基底がごみ箱ルートなので
@@ -855,19 +857,36 @@ impl VirtualPath {
     }
 
     /// リスティング項目（`FileItem`）の生パス文字列と表示名から、その項目を指す子
-    /// `VirtualPath` を構築する。リストビューのダブルクリック・ナビゲート
-    /// （`listview_notify_handler`）と同一の導出規則を一本化したもの:
+    /// `VirtualPath` を構築する。一覧の活性化（ダブルクリック / Enter）・中クリックの
+    /// 「新しいタブで開く」・`IDM_FILE_OPEN` が共有する、導出規則の単一ソース:
     ///
+    /// 0. 現在地が検索結果（`search://`）なら、生パスがそのままロケーション。
     /// 1. 生パスがシェルパス（`::{...}`）または絶対パスなら、そのまま `from_string`。
     ///    （物理ファイル/シェル項目は `FileItem.path` が完全な絶対パス／パースネーム。）
     /// 2. ID ベースのクラウド（Google Drive / Box）なら `id_based_child`（`gdrive://` /
     ///    `box://` 断片から file_id を取り出し child を構築）。
     /// 3. それ以外（SharePoint / OneDrive / Dropbox など URL チェーン系）は表示名で `join`。
     ///
+    /// # 検索結果を先に見る理由（#1715）
+    ///
+    /// 検索の行は「現在地の子」ではなく**任意の場所にある実体**で、`item.path` が完全な
+    /// ロケーションになっている（ピン留め・タグのキー導出
+    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url) が合成一覧に
+    /// ついて置いているのと同じ規則）。ロケーションの形は基点の FS で変わる——ローカルなら
+    /// 絶対パスなので 1 で通るが、**クラウド基底の検索（#652）では URL やフラット ID** で、
+    /// 1 の `Path::is_absolute()` は Windows のパス判定なので偽になる。2 も `self` が
+    /// `Search` なので `None`。結果 3 の `Search::join` ＝ `base.join(表示名)` へ落ち、
+    /// `/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit` を開く（Google Drive / Box
+    /// では表示名を file_id として積んだ無効なパスになる）。
+    ///
     /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
     /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
     pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
-        if raw_child_path.starts_with("::{") || std::path::Path::new(raw_child_path).is_absolute() {
+        if self.is_search() {
+            Self::from_string(raw_child_path)
+        } else if raw_child_path.starts_with("::{")
+            || std::path::Path::new(raw_child_path).is_absolute()
+        {
             Self::from_string(raw_child_path)
         } else if let Some(child) = self.id_based_child(raw_child_path, display_name) {
             child

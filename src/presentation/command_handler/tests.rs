@@ -2469,3 +2469,71 @@ fn open_in_new_tab_does_nothing_on_a_file_row() {
         "ファイル行ではタブを増やさない"
     );
 }
+
+/// `IDM_FILE_OPEN`（右クリック「開く」／コマンドパレット）も、**クラウド基底の検索結果では
+/// 行の実体を開く**（#1715）。
+///
+/// 行き先の導出は一覧の活性化・中クリックと同じ `VirtualPath::child_for_listing_item` の
+/// 1 か所へ寄せてある。ここが `current.join(&item.name)` へ戻ると、基点 `/Work` の検索で
+/// `/Work/Sub/Hit` を見つけたのに `/Work/Hit` を開く（Google Drive / Box では表示名を
+/// file_id として積んだ無効なパスになる）。
+#[test]
+fn opening_a_cloud_search_hit_navigates_to_the_row_location() {
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::domain::virtual_path::SearchQuery;
+    use crate::tests::mocks::{MockFileSystem, MockListView};
+
+    let mut setup = TestSetup::new();
+    let requested_paths = setup.attach_job_manager();
+    // ログイン済み相当（`dropbox://` の解決先が無いと FS 解決で落ちて要求が飛ばない）。
+    setup
+        .state
+        .services
+        .cloud_fs
+        .set_dropbox(Some(Arc::new(MockFileSystem::new(vec![]))));
+
+    let base = VirtualPath::from_string("https://www.dropbox.com/home/Work");
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: SearchQuery::new("Hit"),
+        });
+    let mock = MockListView::new();
+    *mock.item_count.lock().unwrap() = 1;
+    *mock.model_items.lock().unwrap() = vec![FileItem::new(
+        "Hit".to_string(),
+        std::path::PathBuf::from("https://www.dropbox.com/home/Work/Sub/Hit"),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    )];
+    *mock.selected_index.lock().unwrap() = Some(0);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(mock));
+
+    let res = NavigationHandler::handle(
+        HWND(std::ptr::null_mut()),
+        &mut setup.state,
+        menu::IDM_FILE_OPEN as u32,
+    );
+    assert!(res.is_some(), "ハンドラーへ配線されているべき");
+
+    let requested = requested_paths
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+        .expect("フォーカス行の列挙要求が投入されるべき");
+    assert_eq!(
+        requested,
+        VirtualPath::from_string("https://www.dropbox.com/home/Work/Sub/Hit"),
+        "検索結果の行が指す実体（サブフォルダー配下）を開くべき"
+    );
+    assert_ne!(
+        requested,
+        base.join("Hit"),
+        "基点への連結（`Search::join`）に落ちている"
+    );
+}

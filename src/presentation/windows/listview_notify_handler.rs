@@ -339,10 +339,10 @@ fn synthetic_listing(state: &WindowState, pane_index: usize) -> Option<Synthetic
 
 /// 通常の（疑似ルートでない）ディレクトリ項目へ入る。活性化とスプリング遷移（#902）の共通経路。
 ///
-/// シェルパス（`::{...}`）/絶対パスはそのまま、ID ベースのクラウド（GDrive/Box）は file_id
-/// チェーン、それ以外は表示名で join。導出規則は `VirtualPath` 側に一本化（サブツリー一括適用
-/// #485 の走査と同一キーを得るための単一ソース）。描画・履歴登録・ツリー同期は
-/// `handle_list_dir_complete` に集約。
+/// 検索結果（`search://`）の行は行自身のロケーション、シェルパス（`::{...}`）/絶対パスは
+/// そのまま、ID ベースのクラウド（GDrive/Box）は file_id チェーン、それ以外は表示名で join。
+/// 導出規則は `VirtualPath` 側に一本化（サブツリー一括適用 #485 の走査と同一キーを得るための
+/// 単一ソース）。描画・履歴登録・ツリー同期は `handle_list_dir_complete` に集約。
 fn navigate_into_directory_item(
     state: &mut WindowState,
     window: HWND,
@@ -424,8 +424,8 @@ fn handle_spring_navigate(state: &mut WindowState, window: HWND, pane_index: usi
 /// 引く。疑似ルートの合成リスティング（`cloud://` / `pinned://` / OneDrive・SharePoint のトップ）
 /// は項目パスを通常の join で解決できず、未ログインならログイン確認モーダルへ落ちる経路がある
 /// ——見えている場所を変えないはずの操作からモーダルが飛び出すのは驚きが大きい。
-/// 検索結果（#482）は項目が絶対パスを持ち `child_for_listing_item` がそのまま通すので、
-/// 見つけたフォルダーをそのまま新規タブにできる。
+/// 検索結果（#482）は項目が実体のロケーションを持ち `child_for_listing_item` がそれを
+/// そのまま使うので、見つけたフォルダーをそのまま新規タブにできる。
 ///
 /// **アクティブペインは切り替えない**（スプリング遷移と同じ）。中クリックは見えている場所を
 /// 変えない操作なので、逆ペインを 1 回中クリックしただけで以後のコマンドの対象が移ると驚く。
@@ -457,14 +457,9 @@ fn handle_middle_click(state: &mut WindowState, window: HWND, pane_index: usize)
 /// 対象は `Directory` の行だけ。`..`（`ParentDir`）は「開く場所」ではなく移動操作、書庫
 /// （`Archive`）は進入に `enter_archive` の解決が要るので、どちらもこの 1 行導出には乗せない。
 /// パスの導出は `VirtualPath::child_for_listing_item`（#485 で一本化された単一ソース）。
-///
-/// **検索結果（`search://`）だけは行の実体パスを直接使う。** 検索の行は「現在地の子」ではなく
-/// 任意の場所にある実体で、`child_for_listing_item` の「絶対パスならそのまま」は
-/// `Path::is_absolute()` 判定——ローカルの `C:\…` は通るが、**クラウド基底の検索（#652）で
-/// 行が持つ URL やフラット ID は相対名として扱われ** `Search::join` →
-/// `base.join(表示名)` へ落ちる。`/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit`
-/// を開き、Google Drive / Box では表示名を file_id として積んだ無効なパスになる。
-/// `IDM_FILE_OPEN`（`NavigationHandler::open_focused_item`）が既に採っているのと同じ形。
+/// 検索結果（`search://`）の行が「現在地の子」ではなく任意の場所にある実体であることも、
+/// その 1 か所が引き受ける（#1715。ここに個別分岐を書くと、活性化・`IDM_FILE_OPEN` と
+/// 3 か所へ散って片方だけ直る）。
 pub(crate) fn new_tab_target_at(
     state: &WindowState,
     pane_index: usize,
@@ -490,9 +485,6 @@ pub(crate) fn new_tab_target_at(
         .navigator
         .get_current_path();
     let raw = item.path.to_string_lossy();
-    if current.is_search() {
-        return Some(VirtualPath::from_string(&raw));
-    }
     Some(current.child_for_listing_item(&raw, &item.name))
 }
 
@@ -920,6 +912,89 @@ mod tests {
                 .navigator
                 .get_current_path(),
             &VirtualPath::from_physical(PathBuf::from(r"C:\Work\Sub\Hit"))
+        );
+    }
+
+    /// 検索結果の 1 行を据え、その行を活性化（`ILVN_ITEM_ACTIVATED`）したときに投入された
+    /// 列挙要求のパスを返す。`base` の FS はクラウドなら呼び出し側が据える。
+    fn activate_search_hit(state: &mut WindowState, base: VirtualPath, path: &str) -> VirtualPath {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let requested = crate::presentation::windows::window_state::pane_test_support::
+            attach_listing_job_manager(state);
+        attach_listing_at(
+            state,
+            VirtualPath::Search {
+                base: Box::new(base),
+                query: SearchQuery::new("Hit"),
+            },
+            "Hit",
+            path,
+        );
+        // 活性化の対象はフォーカス行（`get_focused_item_index`）。
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_deref()
+            .expect("一覧ビューは据えてある")
+            .set_selected_item(0);
+
+        send(state, ILVN_ITEM_ACTIVATED);
+
+        requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("活性化した行の列挙要求が投入されるべき")
+    }
+
+    /// **クラウド基底の検索結果（#652）を活性化すると行の実体を開く**（#1715）。
+    ///
+    /// 導出は中クリック（`new_tab_target_at`）と同じ `child_for_listing_item` の 1 か所。
+    /// そこが検索結果を引き受けていないと `Search::join` → `base.join(表示名)` へ落ち、基点
+    /// `/Work` の検索で `/Work/Sub/Hit` を見つけたのに `/Work/Hit` を開く。
+    #[test]
+    fn activating_a_cloud_search_hit_navigates_to_the_row_location() {
+        let mut state = create_test_state();
+        // ログイン済み相当（`dropbox://` の解決先を据えないと FS 解決で落ちて要求が飛ばない）。
+        state
+            .services
+            .cloud_fs
+            .set_dropbox(Some(Arc::new(crate::tests::mocks::MockFileSystem::new(
+                vec![],
+            ))));
+        let base = VirtualPath::from_string("https://www.dropbox.com/home/Work");
+
+        let requested = activate_search_hit(
+            &mut state,
+            base.clone(),
+            "https://www.dropbox.com/home/Work/Sub/Hit",
+        );
+
+        assert_eq!(
+            requested,
+            VirtualPath::from_string("https://www.dropbox.com/home/Work/Sub/Hit"),
+            "検索結果の行が指す実体（サブフォルダー配下）を開くべき"
+        );
+        assert_ne!(
+            requested,
+            base.join("Hit"),
+            "基点への連結（`Search::join`）に落ちている"
+        );
+    }
+
+    /// ローカル基底の検索も同じ 1 本の規則で通る（従来は `Path::is_absolute()` 側で通っていた）。
+    #[test]
+    fn activating_a_local_search_hit_navigates_to_the_row_location() {
+        let mut state = create_test_state();
+
+        let requested = activate_search_hit(
+            &mut state,
+            VirtualPath::from_physical(PathBuf::from(r"C:\Work")),
+            r"C:\Work\Sub\Hit",
+        );
+
+        assert_eq!(
+            requested,
+            VirtualPath::from_physical(PathBuf::from(r"C:\Work\Sub\Hit"))
         );
     }
 

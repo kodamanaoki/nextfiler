@@ -207,6 +207,46 @@ pub(crate) fn create_test_state() -> WindowState {
     create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])))
 }
 
+/// 列挙要求のパスを記録するだけの `ListDirectoryNotifier`。
+struct CapturingListNotifier {
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<VirtualPath>>,
+}
+
+impl crate::application::job_manager::ListDirectoryNotifier for CapturingListNotifier {
+    fn notify_list_complete(&self, completion: crate::application::job_manager::ListDirCompletion) {
+        let _ = self.tx.lock().unwrap().send(completion.path);
+    }
+}
+
+/// 列挙ジョブを実行する `JobManager` を据え、**投入先パスの受信口**を返す（#977 の定型）。
+///
+/// テスト用 `WindowState` は `job_manager: None` で始まるため、これが無いと
+/// `NavigationController::request_navigation` がジョブ投入前に return してしまい、
+/// 「どこへ遷移しようとしたか」を観測できない（戻り値だけ見て常に緑になる）。
+///
+/// 列挙そのものは失敗してよい（`MockFileSystem` に無いパスでも通知は飛ぶ）。見たいのは
+/// **要求されたパス**であって列挙結果ではない。
+pub(crate) fn attach_listing_job_manager(
+    state: &mut WindowState,
+) -> std::sync::mpsc::Receiver<VirtualPath> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.services.job_manager = Some(crate::application::job_manager::JobManager::new_with_ui_delegate(
+        Arc::new(CapturingFileOperationNotifier::new()),
+        Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+        Arc::new(CapturingListNotifier {
+            tx: std::sync::Mutex::new(tx),
+        }),
+        Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+        Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+        Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+        Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+        Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+        Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+        Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+    ));
+    rx
+}
+
 /// `load()` が固定の `AppConfig` を返すテスト用 ConfigStore（保存は破棄）。
 pub(crate) struct FixedConfigStore(pub(crate) crate::domain::config::AppConfig);
 

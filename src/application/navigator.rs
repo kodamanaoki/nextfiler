@@ -658,7 +658,7 @@ mod tests {
             "専用のエラーで止める（得られたのは {err:?}）"
         );
 
-        // `current.join(name)` が組み立てるシェル配下形（`IDM_FILE_OPEN` / パレット Open）。
+        // `current.join(name)` が組み立てるシェル配下形（アドレス欄への相対名の直打ち）。
         let err = nav
             .prepare_set_path(VirtualPath::from_shell(format!(
                 r"{}\DeletedFolder",

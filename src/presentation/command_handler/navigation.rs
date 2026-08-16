@@ -126,6 +126,10 @@ impl NavigationHandler {
 
     /// フォーカス項目を開く（[`menu::IDM_FILE_OPEN`]）。ディレクトリ / アーカイブはその中へ
     /// 移動し、それ以外は関連付け実行へ回す。
+    ///
+    /// ディレクトリの行き先は [`VirtualPath::child_for_listing_item`] が導く——一覧の活性化
+    /// （ダブルクリック / Enter）・中クリックの「新しいタブで開く」と**同じ 1 か所**（#1715）。
+    /// ピン留め一覧だけは行き先の導出ではなくログイン導線を含む別経路なので手前で分ける。
     fn open_focused_item(state: &mut WindowState, window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let mut target_virtual_path = None;
@@ -150,29 +154,12 @@ impl NavigationHandler {
                         );
                         return;
                     }
-                    // Google Drive / Box は ID チェーン方式のため、子の box://{id} を親
-                    // segments に表示名つきで連結する（join だと表示名を item_id として
-                    // 積み、ナビゲーションに失敗する）。
+                    // 行から子パスを導く規則は `VirtualPath` の 1 か所（#485 / #1715）。
+                    // ID チェーンのクラウド（表示名を file_id として積まない）も、検索結果の
+                    // 行が任意の場所の実体である（`base` へ連結しない）ことも、そこが持つ。
                     let path_cow = item.path.to_string_lossy();
-                    target_virtual_path = Some(match current {
-                        VirtualPath::GoogleDrive { .. } => {
-                            let file_id = path_cow.strip_prefix("gdrive://").unwrap_or(&path_cow);
-                            current
-                                .google_drive_child(file_id, &item.name)
-                                .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
-                        }
-                        VirtualPath::Box { .. } => {
-                            let file_id = path_cow.strip_prefix("box://").unwrap_or(&path_cow);
-                            current
-                                .box_child(file_id, &item.name)
-                                .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
-                        }
-                        // 検索結果（#482）の項目は base 直下とは限らない（任意の
-                        // サブフォルダー）。join(name) だと base\name に誤解決するため、
-                        // item.path が持つ実体の絶対パスへ直接ナビゲートする。
-                        VirtualPath::Search { .. } => VirtualPath::from_string(&path_cow),
-                        _ => current.join(&item.name),
-                    });
+                    target_virtual_path =
+                        Some(current.child_for_listing_item(&path_cow, &item.name));
                 }
                 crate::domain::FileType::Archive => {
                     let current = active_pane.active_tab().navigator.get_current_path();

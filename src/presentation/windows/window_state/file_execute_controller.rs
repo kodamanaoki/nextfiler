@@ -663,7 +663,6 @@ impl FileExecuteController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
     use crate::presentation::windows::window_state::pane_test_support::{
         create_test_state_observing_dialogs, create_test_state_with_fs, push_second_pane,
     };
@@ -734,35 +733,12 @@ mod tests {
         }
     }
 
-    struct CapturingListNotifier {
-        tx: Mutex<mpsc::Sender<VirtualPath>>,
-    }
-
-    impl ListDirectoryNotifier for CapturingListNotifier {
-        fn notify_list_complete(&self, completion: ListDirCompletion) {
-            let _ = self.tx.lock().unwrap().send(completion.path);
-        }
-    }
-
     /// 列挙ジョブを実行する `JobManager` を据え、投入パスの受信口を返す（#977 の定型）。
-    ///
-    /// テスト用 `WindowState` は `job_manager: None` で始まるため、これが無いと
-    /// `request_navigation` がジョブ投入前に return してしまい遷移を観測できない。
+    /// 実体は `pane_test_support` の共有版（#1715 で 2 か所の同一実装を 1 つへ寄せた）。
     fn attach_job_manager(state: &mut WindowState) -> mpsc::Receiver<VirtualPath> {
-        let (tx, rx) = mpsc::channel();
-        state.services.job_manager = Some(JobManager::new_with_ui_delegate(
-            Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new()),
-            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
-            Arc::new(CapturingListNotifier { tx: Mutex::new(tx) }),
-            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
-            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
-            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
-            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
-            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
-            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
-            Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
-        ));
-        rx
+        crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(
+            state,
+        )
     }
 
     /// ターミナルの作業ディレクトリはアクティブペインのカレントで、選択項目には依らない（#877）。
