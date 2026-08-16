@@ -1050,6 +1050,7 @@ user-command-edit-label-workdir = Working directory (optional)
 user-command-edit-label-context-menus = Show on right-click menus (optional)
 user-command-scope-item = On an item
 user-command-scope-background = On empty space
+user-command-scope-tree = On the folder tree
 user-command-edit-browse-title = Select an executable
 user-command-edit-error-required = Display name and executable are required
 user-command-alias-malformed = Use lowercase letters, digits and hyphens for an alias (e.g. win-merge)

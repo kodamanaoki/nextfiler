@@ -1041,6 +1041,7 @@ user-command-edit-label-workdir = 作業ディレクトリ（省略可）
 user-command-edit-label-context-menus = 右クリックメニューに表示（省略可）
 user-command-scope-item = 項目の上
 user-command-scope-background = 余白の上
+user-command-scope-tree = フォルダーツリー
 user-command-edit-browse-title = 実行ファイルを選択
 user-command-edit-error-required = 表示名と実行ファイルは必須です
 user-command-alias-malformed = エイリアスは英小文字・数字とハイフンで書いてください（例: win-merge）
