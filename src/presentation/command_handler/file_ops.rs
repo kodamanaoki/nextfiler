@@ -98,8 +98,16 @@ dispatch_commands! {
 
     // ユーザー定義外部コマンドのランチャー（#867）。押した時点の設定でポップアップを組み、
     // 選ばれた登録を上の動的帯と同じ経路で起動する。
+    //
+    // **開くのは投函してから**（#1725）。ここは `&mut WindowState` を握っている最中で、
+    // ポップアップのモーダルループはその借用と重なる。
     menu::IDM_TOOLS_USER_COMMANDS => {
-        UserCommandController::open_launcher(state, window);
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
+                crate::presentation::windows::main_window::app_message::PopupMenuKind::UserCommandLauncher,
+            ),
+        );
     }
 
     // ファイル検証（#643）。計算ジョブを投げ、完了通知で結果ダイアログへ繋ぐ（#940 と同型）。

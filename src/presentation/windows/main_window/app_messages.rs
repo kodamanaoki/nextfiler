@@ -322,25 +322,25 @@ pub unsafe fn handle(
             // パンくずのフライアウトがツリー展開と同じジョブ・レーン・通知経路に相乗りした）。
             AppMessage::TreeExpandComplete(completion) => {
                 if !state_ptr.is_null() {
-                    let state = unsafe { &mut *state_ptr };
+                    // 借用は枝ごとに作る。フライアウト側はポップアップのモーダルループを
+                    // 回すので、`&mut WindowState` を 1 つも生かしたまま入れない（#1725）。
                     match completion.target {
                         ExpansionTarget::TreeNode(node) => {
                             TreeController::handle_tree_expansion_complete(
-                                state,
+                                unsafe { &mut *state_ptr },
                                 hwnd,
                                 node,
                                 completion.job_id,
                                 completion.result,
                             );
                         }
-                        ExpansionTarget::BreadcrumbFlyout => {
+                        ExpansionTarget::BreadcrumbFlyout => unsafe {
                             OmnibarController::on_breadcrumb_children_ready(
-                                state,
                                 hwnd,
                                 completion.job_id,
                                 completion.result,
                             );
-                        }
+                        },
                     }
                 }
             }
@@ -505,13 +505,24 @@ pub unsafe fn handle(
                 }
             }
 
-            AppMessage::ShowCommandOverflow { x, y } => {
-                if !state_ptr.is_null() {
-                    unsafe {
-                        StatusUiController::show_command_overflow(&mut *state_ptr, hwnd, x, y);
+            // ポップアップを開くアームは `&mut *state_ptr` を渡さない（#1725）。ハンドラーは
+            // モーダルループを回し、その間に別の `AppMessage` が同じ `state_ptr` から
+            // `&mut WindowState` を作って再入する。借用の区間割りは `popup_host` が持つ。
+            AppMessage::ShowCommandOverflow { x, y } => unsafe {
+                StatusUiController::show_command_overflow(hwnd, x, y);
+            },
+            AppMessage::ShowPopupMenu(kind) => unsafe {
+                use crate::presentation::windows::main_window::app_message::PopupMenuKind;
+                match kind {
+                    PopupMenuKind::PreviewEncoding => PreviewController::open_encoding_menu(hwnd),
+                    PopupMenuKind::ArchiveEncoding => {
+                        crate::presentation::windows::window_state::ArchiveEncodingController::open_menu(hwnd)
+                    }
+                    PopupMenuKind::UserCommandLauncher => {
+                        crate::presentation::windows::window_state::UserCommandController::open_launcher(hwnd)
                     }
                 }
-            }
+            },
 
             // --- パンくず（#676）---
             AppMessage::BreadcrumbSegmentClicked { segment_index } => {
@@ -537,16 +548,9 @@ pub unsafe fn handle(
                 x,
                 y,
             } => {
-                if !state_ptr.is_null() {
-                    unsafe {
-                        OmnibarController::on_breadcrumb_flyout_requested(
-                            &mut *state_ptr,
-                            hwnd,
-                            segment_index,
-                            x,
-                            y,
-                        );
-                    }
+                // ポップアップを開くので `&mut *state_ptr` を渡さない（#1725）。
+                unsafe {
+                    OmnibarController::on_breadcrumb_flyout_requested(hwnd, segment_index, x, y);
                 }
             }
 

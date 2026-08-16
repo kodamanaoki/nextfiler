@@ -13,8 +13,38 @@
 | 自前ポップアップ（#853） | `popup_menu::track` — 独自ウィンドウクラス `NextFilerPopupMenu` | `with_style` でテーマを与えたとき（通常はこちら） |
 | 標準メニュー | `TrackPopupMenu(TPM_RETURNCMD)` | `with_style` を与えていない／ポップアップの生成に失敗したとき |
 
-戻り値の意味論は両者で同一（**0 = 何も選ばれなかった**）。呼び出し側は `show_popup` の結果を
-`WM_COMMAND` へ回すなり自分で解釈するなりする点も変わらない。
+戻り値の意味論は両者で同一（**0 = 何も選ばれなかった**）。呼び出し側が結果を `WM_COMMAND` へ
+回すなり自分で解釈するなりする点も変わらない。
+
+## 1.1. 開くのは `popup_host` だけ（#1725）
+
+どちらの経路も**閉じるまで戻らないモーダルループ**で、自分が消費しないメッセージを
+`DispatchMessageW` する（標準メニューは OS の中で同じことをする）。つまりメニュー表示中に
+`ListDirComplete` のような通常の `AppMessage` が main の `wnd_proc` へ**再入**し、
+`GWLP_USERDATA` から別の `&mut WindowState` が作られる。**ポップアップを回している間、
+`WindowState` の排他参照を 1 つも生かしておけない**（重なれば Rust 上は未定義動作）。
+
+そこで `MenuBuilder::show_popup` を呼ぶのは
+`src/presentation/windows/window_state/popup_host.rs` の 1 か所だけにし、メニューを出したい側は
+次のどちらかを使う。
+
+| 入口 | いつ |
+| --- | --- |
+| `popup_host::open(menu, owner, at)` | `WindowState` を一切持たない経路（ドライブバーのドロップダウン・右ドラッグのドロップメニュー） |
+| `popup_host::with_state(window, build, act)` | `WindowState` を触る経路。借用を「開く前 / メニュー中 / 閉じた後」の 3 区間へ割る |
+
+`with_state` は `build` に `&mut WindowState` を渡してメニューを組ませ、**借用を閉じてから**開き、
+閉じた後に `GWLP_USERDATA` から**取り直して** `act` を呼ぶ（ループ中に窓が壊れていれば userdata が
+null になり、そこで止まれる）。`act` は「後でやること」をクロージャで返す——`WM_COMMAND` の送出や
+`IContextMenu::InvokeCommand` は**それ自体がまた再入する**ので、`act` の借用が閉じてから実行する。
+
+コマンド（`WM_COMMAND`）から開くメニューは、ディスパッチ経路が `&mut WindowState` を各ハンドラーへ
+渡すため直に開けない。`AppMessage::ShowPopupMenu` で**投函**してから、借用ゼロのアームが開く。
+
+> **門番**: `tests/popup_state_borrow_test.rs` が、(1) `.show_popup(` が `popup_host.rs` の外に
+> 現れないこと、(2) ポップアップを開く関数から**呼び出しを遡った推移閉包**に `WindowState` を
+> 参照で受け取る関数が無いこと、の 2 つを走査で固定している。関数 1 つを直しても呼び出し元が
+> 握っていれば借用は閉じないため、1 段だけの検査では足りない。
 
 ### なぜ `HMENU` を残しているのか
 

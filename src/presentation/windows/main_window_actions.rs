@@ -2,6 +2,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use crate::presentation::windows::window_state::{
     ArchiveEncodingController, FileOperationController, WindowState,
 };
@@ -10,9 +11,7 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyMenu, GetCursorPos, SendMessageW, WM_COMMAND,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetCursorPos};
 
 fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
     match vpath {
@@ -151,18 +150,63 @@ fn tags_submenu(
 
 pub struct MainWindowActions;
 
+/// 右クリックが起きた場所（#1725）。
+///
+/// 判定は `WindowState` を借りて行うが、メニューを開くのは借用を閉じた後——ポップアップは
+/// モーダルループで、その間に `wnd_proc` が同じ `WindowState` を借り直すため。
+enum ContextMenuSite {
+    /// 詳細表示の列ヘッダー帯（#836）。「表示する列」メニューを出す。
+    Header { pane_index: usize, point: POINT },
+    /// 一覧の中身（項目の上・余白のどちらも）。
+    List { pane_index: usize, point: POINT },
+}
+
 impl MainWindowActions {
+    /// 右クリックされた場所を決め、そこに応じたメニューを開く。
+    ///
+    /// `WindowState` を引数に取らないのは、どのメニューもモーダルループを回すため（#1725）。
+    /// 借用の区間割りは [`popup_host::with_state`] と [`Self::prepare_context_menu`] が持つ。
+    ///
     /// # Safety
     ///
     /// This function is unsafe because it handles Win32 context menu messages and raw pointer operations.
-    pub unsafe fn handle_wm_context_menu(
-        state: &mut WindowState,
-        window: HWND,
-        wparam: WPARAM,
-    ) -> LRESULT {
+    pub unsafe fn handle_wm_context_menu(window: HWND, wparam: WPARAM) -> LRESULT {
         unsafe {
             let hwnd_target = HWND(wparam.0 as *mut _);
+            let Some(state) = popup_host::state_of(window) else {
+                return LRESULT(0);
+            };
+            let site = Self::prepare_context_menu(state, window, hwnd_target);
 
+            // ここから先は借用を 1 つも持たない。
+            match site {
+                Some(ContextMenuSite::Header { pane_index, point }) => {
+                    Self::show_column_menu(window, hwnd_target, pane_index, point);
+                }
+                Some(ContextMenuSite::List { pane_index, point }) => {
+                    Self::show_list_context_menu(window, hwnd_target, pane_index, point);
+                }
+                None => Self::show_tree_context_menu(window, hwnd_target),
+            }
+            LRESULT(0)
+        }
+    }
+
+    /// 右クリックされた場所を決め、一覧の上なら**そのペインをアクティブにする**。
+    ///
+    /// 活性化と `PanelHost::url_changed` はメニューを開く前に済ませる副作用で、`WindowState` を
+    /// 触るのはここまで（#1725）。一覧のどのペインでもなければ `None`——呼び出し側がツリー側の
+    /// 判定へ回す。
+    ///
+    /// # Safety
+    ///
+    /// Win32 のウィンドウ階層を辿るため unsafe。UI スレッドから呼ぶこと。
+    unsafe fn prepare_context_menu(
+        state: &mut WindowState,
+        window: HWND,
+        hwnd_target: HWND,
+    ) -> Option<ContextMenuSite> {
+        unsafe {
             // リストビューのペインを特定 (親を遡って検索)
             let mut active_pane_idx = None;
             let mut current_hwnd = hwnd_target;
@@ -182,26 +226,79 @@ impl MainWindowActions {
                     .unwrap_or(HWND(std::ptr::null_mut()));
             }
 
-            if let Some(idx) = active_pane_idx {
-                state.ui.pane_manager.set_active_pane_index(idx);
-                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
-                PanelHost::url_changed(state, window);
+            let idx = active_pane_idx?;
+            state.ui.pane_manager.set_active_pane_index(idx);
+            // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+            PanelHost::url_changed(state, window);
 
-                let mut point = POINT::default();
-                let _ = GetCursorPos(&mut point);
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
 
-                // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
-                // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
-                let on_header = state.ui.pane_manager.panes[idx]
-                    .active_tab()
-                    .list_view
-                    .as_ref()
-                    .is_some_and(|lv| lv.point_in_header(point.x, point.y));
-                if on_header {
-                    Self::show_column_menu(state, window, hwnd_target, idx, point);
-                    return LRESULT(0);
+            // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
+            // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
+            let on_header = state.ui.pane_manager.panes[idx]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .is_some_and(|lv| lv.point_in_header(point.x, point.y));
+            Some(if on_header {
+                ContextMenuSite::Header {
+                    pane_index: idx,
+                    point,
                 }
+            } else {
+                ContextMenuSite::List {
+                    pane_index: idx,
+                    point,
+                }
+            })
+        }
+    }
 
+    /// 一覧の右クリックメニューを開き、選ばれた項目を実行する。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_list_context_menu(window: HWND, hwnd_target: HWND, idx: usize, point: POINT) {
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| Self::build_list_context_menu(state, window, hwnd_target, idx, point),
+                |state, cmd, ()| {
+                    // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
+                    // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
+                    // 出しうる＝また `wnd_proc` へ再入する（#1725）。
+                    let shell = (cmd != 0 && ShellContextMenu::contains(cmd as u32))
+                        .then(|| state.ui.active_shell_menu.take())
+                        .flatten();
+                    // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
+                    state.ui.active_shell_menu = None;
+                    move || match shell {
+                        Some(scm) => scm.invoke(cmd as u32, window),
+                        // 独自項目: 従来どおり `WM_COMMAND` へ回す。
+                        None => popup_host::forward_as_command(window, cmd),
+                    }
+                },
+            );
+        }
+    }
+
+    /// 一覧の右クリックメニューを組む。`WindowState` を触るのはここまでで、表示と実行は
+    /// [`popup_host::with_state`] が借用の外で行う（#1725）。
+    ///
+    /// # Safety
+    ///
+    /// Win32 のメニュー API と生ポインタを扱うため unsafe。UI スレッドから呼ぶこと。
+    unsafe fn build_list_context_menu(
+        state: &mut WindowState,
+        window: HWND,
+        hwnd_target: HWND,
+        idx: usize,
+        point: POINT,
+    ) -> Option<PopupRequest<()>> {
+        unsafe {
+            {
                 // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
                 //
                 // 判定は**カーソルの下に行があるか**（#884）。フォーカス行の有無では代用できない:
@@ -259,7 +356,8 @@ impl MainWindowActions {
                     state.ui.theme_state.theme.colors(),
                     state.ui.theme_state.theme.scale(16),
                 );
-                if let Ok(builder) = MenuBuilder::new_popup() {
+                {
+                    let builder = MenuBuilder::new_popup().ok()?;
                     // Windows 11 スタイルの自前ポップアップ（#853）で出す。サブメニューは
                     // 親のスタイルを引き継ぐので、ここだけに与えればよい。
                     let builder = builder
@@ -584,74 +682,60 @@ impl MainWindowActions {
                         hwnd_target
                     };
 
-                    // メニューを表示してコマンドを実行
-                    if let Ok(cmd) = builder.show_popup(owner, point.x, point.y) {
-                        let _ = DestroyMenu(builder.build());
-
-                        if cmd != 0 {
-                            let cmd_u32 = cmd as u32;
-                            if ShellContextMenu::contains(cmd_u32) {
-                                // シェル項目: `IContextMenu::InvokeCommand` で実行する。
-                                if let Some(scm) = &state.ui.active_shell_menu {
-                                    scm.invoke(cmd_u32, window);
-                                }
-                            } else {
-                                // 独自項目: 従来どおり `WM_COMMAND` へ回す。
-                                SendMessageW(
-                                    window,
-                                    WM_COMMAND,
-                                    Some(WPARAM(cmd)),
-                                    Some(LPARAM(0)),
-                                );
-                            }
-                        }
-                    } else {
-                        let _ = DestroyMenu(builder.build());
-                    }
-
-                    // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
-                    state.ui.active_shell_menu = None;
+                    Some(PopupRequest::new(builder, owner, (point.x, point.y)))
                 }
             }
+        }
+    }
 
-            // ツリービュー右クリック: 全ノード共通で「新しいタブで開く」（#1418）を出し、
-            // ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
-            if active_pane_idx.is_none()
-                && let Some(tv) = &state.ui.tree_view_state.view
-                && tv.get_handle() == hwnd_target
-                && let Some(node) = tv.selected_node()
-                && let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned()
-            {
-                // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
-                // 単独選択しているため、選択ノードをそのまま対象にする。
-                let mut screen_pt = POINT::default();
-                let _ = GetCursorPos(&mut screen_pt);
+    /// ツリービューの右クリックメニューを開く。全ノード共通で「新しいタブで開く」（#1418）を
+    /// 出し、ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_tree_context_menu(window: HWND, hwnd_target: HWND) {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
 
-                // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
-                // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
-                let is_pin_node = tv.root_nodes().iter().any(|&r| {
-                    state
-                        .ui
-                        .tree_view_state
-                        .item_map
-                        .get(&r)
-                        .is_some_and(crate::presentation::utils::is_pinned_root)
-                        && tv.node_children(r).contains(&node)
-                });
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let tv = state.ui.tree_view_state.view.as_ref()?;
+                    if tv.get_handle() != hwnd_target {
+                        return None;
+                    }
+                    let node = tv.selected_node()?;
+                    let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
 
-                // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
-                // ノード構造に依るのでここで解決する。
-                let node_specific: Option<(usize, String)> = if is_pin_node {
-                    Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
-                } else if is_cloud_root_vpath(&vpath) {
-                    Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
-                } else {
-                    None
-                };
+                    // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
+                    // 単独選択しているため、選択ノードをそのまま対象にする。
+                    let mut screen_pt = POINT::default();
+                    let _ = GetCursorPos(&mut screen_pt);
 
-                use crate::presentation::components::menu_builder::MenuBuilder;
-                use crate::presentation::components::popup_menu::MenuPopupStyle;
-                if let Ok(builder) = MenuBuilder::new_popup() {
+                    // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
+                    // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
+                    let is_pin_node = tv.root_nodes().iter().any(|&r| {
+                        state
+                            .ui
+                            .tree_view_state
+                            .item_map
+                            .get(&r)
+                            .is_some_and(crate::presentation::utils::is_pinned_root)
+                            && tv.node_children(r).contains(&node)
+                    });
+
+                    // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
+                    // ノード構造に依るのでここで解決する。
+                    let node_specific: Option<(usize, String)> = if is_pin_node {
+                        Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
+                    } else if is_cloud_root_vpath(&vpath) {
+                        Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
+                    } else {
+                        None
+                    };
+
                     // 「新しいタブで開く」は種類を問わず出す（#1418）。ツリーは `item_map` に
                     // 確定した `VirtualPath` を持っており、左クリックでナビゲートするのと同じ
                     // 場所をそのまま新規タブにできる——一覧側と違い、項目名から join して
@@ -660,7 +744,8 @@ impl MainWindowActions {
                     // 実行時の対象は `last_focused_pane`（`IDM_TAB_OPEN_IN_NEW_TAB` の
                     // ハンドラー）が選ぶ。右クリックは `WM_RBUTTONDOWN` でツリーへフォーカスを
                     // 移し、カーソル下のノードを単独選択済みなので、ここで見えている行と一致する。
-                    let builder = builder
+                    let builder = MenuBuilder::new_popup()
+                        .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
                         .add_item(
                             menu::IDM_TAB_OPEN_IN_NEW_TAB,
@@ -670,18 +755,14 @@ impl MainWindowActions {
                         Some((cmd_id, label)) => builder.add_separator().add_item(cmd_id, &label),
                         None => builder,
                     };
-                    if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
-                        let _ = DestroyMenu(builder.build());
-                        if cmd != 0 {
-                            SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
-                        }
-                    } else {
-                        let _ = DestroyMenu(builder.build());
-                    }
-                }
-            }
-
-            LRESULT(0)
+                    Some(PopupRequest::new(
+                        builder,
+                        hwnd_target,
+                        (screen_pt.x, screen_pt.y),
+                    ))
+                },
+                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+            );
         }
     }
 
@@ -692,61 +773,54 @@ impl MainWindowActions {
     /// [`ViewSettingsController::toggle_column`] が行う。`point` はスクリーン座標。
     ///
     /// # Safety
-    /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。
-    unsafe fn show_column_menu(
-        state: &mut WindowState,
-        window: HWND,
-        hwnd_target: HWND,
-        pane_index: usize,
-        point: POINT,
-    ) {
+    /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。`WindowState` を引数に
+    /// 取らないのはモーダルループを跨ぐため（#1725）。
+    unsafe fn show_column_menu(window: HWND, hwnd_target: HWND, pane_index: usize, point: POINT) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::itemviews::columns::{self, ColumnId};
 
-        // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
-        let visible = state.ui.pane_manager.panes[pane_index]
-            .active_tab()
-            .list_view
-            .as_ref()
-            .map(|lv| lv.visible_columns())
-            .unwrap_or_default();
-        let has = |c: ColumnId| visible.contains(&c);
-
-        let Ok(builder) = MenuBuilder::new_popup() else {
-            return;
-        };
-        // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む（#1317）。
-        // 以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を足してもここを
-        // 直し忘れると「定義はあるのに一生表示できない列」ができた。ラベルは動的キー解決
-        // （`tr`）で、コマンド id は `columns::toggle_command_id` が単一ソース。
-        //
-        // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を要求する
-        // ため列ごとのままだが、その抜けは `every_command_id_reaches_a_handler` が捕まえる。
-        let mut builder =
-            builder.with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-        for id in columns::toggleable_columns() {
-            let Some(cmd) = columns::toggle_command_id(id) else {
-                continue;
-            };
-            let label = columns::column_def(id)
-                .map(|d| crate::infrastructure::i18n::tr(d.label_key))
-                .unwrap_or_default();
-            // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
-            let required = id == columns::NAME;
-            builder = builder.add_check_item(cmd, &label, required || has(id), !required);
-        }
-        let builder = builder;
-
         unsafe {
-            if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
-                let _ = DestroyMenu(builder.build());
-                if cmd != 0 {
-                    SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
-                }
-            } else {
-                let _ = DestroyMenu(builder.build());
-            }
+            popup_host::with_state(
+                window,
+                |state| {
+                    // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
+                    let visible = state.ui.pane_manager.panes[pane_index]
+                        .active_tab()
+                        .list_view
+                        .as_ref()
+                        .map(|lv| lv.visible_columns())
+                        .unwrap_or_default();
+                    let has = |c: ColumnId| visible.contains(&c);
+
+                    // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む
+                    // （#1317）。以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を
+                    // 足してもここを直し忘れると「定義はあるのに一生表示できない列」ができた。
+                    // ラベルは動的キー解決（`tr`）で、コマンド id は `columns::toggle_command_id`
+                    // が単一ソース。
+                    //
+                    // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を
+                    // 要求するため列ごとのままだが、その抜けは
+                    // `every_command_id_reaches_a_handler` が捕まえる。
+                    let mut builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+                    for id in columns::toggleable_columns() {
+                        let Some(cmd) = columns::toggle_command_id(id) else {
+                            continue;
+                        };
+                        let label = columns::column_def(id)
+                            .map(|d| crate::infrastructure::i18n::tr(d.label_key))
+                            .unwrap_or_default();
+                        // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
+                        let required = id == columns::NAME;
+                        builder =
+                            builder.add_check_item(cmd, &label, required || has(id), !required);
+                    }
+                    Some(PopupRequest::new(builder, hwnd_target, (point.x, point.y)))
+                },
+                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+            );
         }
     }
 

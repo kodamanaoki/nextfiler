@@ -21,11 +21,13 @@
 //!
 //! [`ArchiveEncoding`]: crate::application::archive_encoding::ArchiveEncoding
 
+use super::popup_host::{self, PopupRequest};
 use super::{FsInvalidationController, NavigationController, WindowState};
 use crate::application::archive_encoding::{MENU_CANDIDATES, same_archive};
 use crate::domain::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::components::menu_builder::MenuBuilder;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
@@ -47,35 +49,62 @@ impl ArchiveEncodingController {
     /// 対象が決まらないときはトーストで返す。有効条件（`Command::enabled`）で塞がないのは
     /// #867 / #1361 と同じ理由で、`CommandContext` に「選択項目の provider 解決」を
     /// 持ち込まないため（選択が動くたびに評価される）。
-    pub fn open_menu(state: &mut WindowState, window: HWND) {
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（ポップアップのモーダルループを
+    /// 回すため `WindowState` を引数に取らない, #1725。コマンドディスパッチは `&mut WindowState`
+    /// を握ったまま呼ぶので、`AppMessage::ShowPopupMenu` で投函してから来る）。
+    pub unsafe fn open_menu(window: HWND) {
+        use crate::presentation::components::menu_builder::MenuIconStyle;
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let archive = match Self::resolve_target(state) {
-            Ok(archive) => archive,
-            Err(blocked) => {
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(match blocked {
-                        EncodingBlocked::NoTarget => crate::fl!("toast-archive-encoding-no-target"),
-                        EncodingBlocked::NotCodePageBased => {
-                            crate::fl!("toast-archive-encoding-unsupported")
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let archive = match Self::resolve_target(state) {
+                        Ok(archive) => archive,
+                        Err(blocked) => {
+                            if let Some(toast) = &mut state.ui.toast_manager {
+                                toast.show(ToastOptions::warning(match blocked {
+                                    EncodingBlocked::NoTarget => {
+                                        crate::fl!("toast-archive-encoding-no-target")
+                                    }
+                                    EncodingBlocked::NotCodePageBased => {
+                                        crate::fl!("toast-archive-encoding-unsupported")
+                                    }
+                                }));
+                            }
+                            return None;
                         }
-                    }));
-                }
-                return;
-            }
-        };
-
-        let current = state.services.archive_encoding.override_for(&archive);
-        let default_code_page = Self::default_for_display(state, &archive);
-        let Some(index) =
-            Self::show_encoding_menu(state, window, &archive, current, default_code_page)
-        else {
-            return;
-        };
-        let Some(choice) = Self::code_page_for_index(index) else {
-            return;
-        };
-        Self::apply(state, window, &archive, choice);
+                    };
+                    let current = state.services.archive_encoding.override_for(&archive);
+                    let default_code_page = Self::default_for_display(state, &archive);
+                    let anchor = Self::popup_anchor(state, window);
+                    let theme = &state.ui.theme_state.theme;
+                    let builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(MenuIconStyle::from_tokens(
+                            theme.colors(),
+                            theme.scale(16),
+                        ))
+                        .with_style(MenuPopupStyle::from_theme(theme));
+                    let builder =
+                        Self::build_encoding_menu(builder, &archive, current, default_code_page);
+                    Some(PopupRequest::new(builder, window, anchor).with_data(archive))
+                },
+                |state, cmd, archive| {
+                    if let Some(choice) =
+                        menu::archive_encoding_cmd_index(cmd).and_then(Self::code_page_for_index)
+                    {
+                        Self::apply(state, window, &archive, choice);
+                    }
+                    || {}
+                },
+            );
+        }
     }
 
     /// 対象の書庫を決める。
@@ -191,37 +220,25 @@ impl ArchiveEncodingController {
         }
     }
 
-    /// 候補のポップアップを出し、選ばれた項目の index を返す。閉じただけなら `None`。
+    /// 候補の項目を積む。表示位置は**アクティブペインの一覧の左上**（#867 / #1361 と同じ判断。
+    /// コマンドパレットやキーからも開くので、マウスカーソル位置に出すと別モニターのどこかに
+    /// 開きうる）で、そちらは [`popup_anchor`](Self::popup_anchor) が決める。
     ///
-    /// 表示位置は**アクティブペインの一覧の左上**（#867 / #1361 と同じ判断。コマンドパレットや
-    /// キーからも開くので、マウスカーソル位置に出すと別モニターのどこかに開きうる）。
-    fn show_encoding_menu(
-        state: &mut WindowState,
-        window: HWND,
+    /// `WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    fn build_encoding_menu(
+        builder: MenuBuilder,
         archive: &Path,
         current: Option<u32>,
         default_code_page: u32,
-    ) -> Option<usize> {
-        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
-        use crate::presentation::components::popup_menu::MenuPopupStyle;
-
-        let anchor = Self::popup_anchor(state, window);
+    ) -> MenuBuilder {
         let name = archive
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| archive.to_string_lossy().to_string());
 
-        let mut builder = MenuBuilder::new_popup()
-            .ok()?
-            .with_icon_style(MenuIconStyle::from_tokens(
-                state.ui.theme_state.theme.colors(),
-                state.ui.theme_state.theme.scale(16),
-            ))
-            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-
         // 見出しに対象の書庫名を出す。ここで選ぶのは「いま見ている一覧の設定」ではなく
         // 「この書庫の設定」なので、どれに効くのかを押す前に見せる。id 0 ＝ 選択なし扱い。
-        builder = builder
+        let mut builder = builder
             .add_disabled_item(0, &crate::fl!("archive-encoding-target", name = name))
             .add_separator();
 
@@ -244,13 +261,7 @@ impl ArchiveEncodingController {
                 true,
             );
         }
-
-        let cmd = builder.show_popup(window, anchor.0, anchor.1);
-        let h_menu = builder.build();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
-        }
-        cmd.ok().and_then(menu::archive_encoding_cmd_index)
+        builder
     }
 
     /// ポップアップを出す画面座標（アクティブペインの一覧の左上から少し内側）。

@@ -1732,16 +1732,20 @@ impl FileOperationController {
             .add_separator()
             .add_item(ID_CANCEL, &crate::fl!("drag-menu-cancel"));
 
-        let menu = builder.h_menu;
-        let cmd = builder.show_popup(window, screen_x, screen_y).ok();
-        // CreatePopupMenu で作ったメニューは破棄する。
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(menu);
-        }
+        // ポップアップはモーダルループなので、開くのは `popup_host` へ通す（#1725）。この関数は
+        // `WindowState` を引数に取らず、呼び出し元（`external_drop_target`）も `with_state` の
+        // クロージャを閉じてから呼ぶ——借用は 1 つも生きていない。
+        let cmd = unsafe {
+            crate::presentation::windows::window_state::popup_host::open(
+                builder,
+                window,
+                (screen_x, screen_y),
+            )
+        };
         match cmd {
-            Some(ID_COPY) => Some(DropEffectKind::Copy),
-            Some(ID_MOVE) => Some(DropEffectKind::Move),
-            Some(ID_LINK) => Some(DropEffectKind::Link),
+            ID_COPY => Some(DropEffectKind::Copy),
+            ID_MOVE => Some(DropEffectKind::Move),
+            ID_LINK => Some(DropEffectKind::Link),
             _ => None,
         }
     }
