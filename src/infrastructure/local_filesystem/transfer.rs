@@ -39,8 +39,10 @@ use windows::core::PCWSTR;
 /// `GetLongPathNameW` へは `\\?\` 付きで渡す（`MAX_PATH` 超で失敗させないため。#1327）が、
 /// **キーからは必ず剥がす**。突き合わせる相手はシェルが `SIGDN_FILESYSPATH` で返す通常形式の
 /// パスで、片側だけ接頭辞が付くと 1 件も一致しなくなる——長パスの copy/move/delete で
-/// Undo の宛先とごみ箱内パスを丸ごと取りこぼす。フォールバック（変換失敗時の入力そのまま）も
-/// 同じ理由で剥がしてから使う。
+/// Undo の宛先とごみ箱内パスを丸ごと取りこぼす。
+///
+/// 失敗時のフォールバックが `wide`（変換後）ではなく **`path` を読み直している**のも同じ理由。
+/// 変換後を使い回すと、`GetLongPathNameW` が失敗した長パスのキーにだけ接頭辞が残る。
 pub(crate) fn match_key(path: &Path) -> Vec<u16> {
     let wide = win32_path::file_api_wide(path);
     // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む。

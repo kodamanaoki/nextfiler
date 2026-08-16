@@ -190,6 +190,20 @@ fn match_key_does_not_leak_the_verbatim_prefix() {
         text.starts_with(&short_text),
         "深い側は浅い側を接頭辞に持つ: {text} / {short_text}"
     );
+
+    // **フォールバック経路**も接頭辞を持たないこと。`GetLongPathNameW` は実在しないパスで
+    // 失敗し、そのとき `match_key` は変換後の `wide` ではなく元の `path` を読み直す。
+    // 変換後を使い回す実装にすると、ここにだけ接頭辞が残って照合が静かに外れる。
+    let missing = deep.join("no-such-child");
+    let missing_text = String::from_utf16_lossy(&transfer::match_key(&missing));
+    assert!(
+        !missing_text.contains(r"\\?\"),
+        "フォールバックのキーに接頭辞が漏れている: {missing_text}"
+    );
+    assert!(
+        missing_text.ends_with("no-such-child"),
+        "フォールバックは元のパスから組む: {missing_text}"
+    );
 }
 
 /// 長いフォルダーでも監視が立ち上がること（`CreateFileW` で開けること）。
