@@ -22,6 +22,7 @@ pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
 pub const ID_CHECK_NEW_TAB_FIND_EXISTING: i32 = 408;
+pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
@@ -32,7 +33,7 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 9] = [
+const DISPLAY_IDS: [i32; 10] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_DIM_INACTIVE_PANE,
@@ -42,11 +43,13 @@ const DISPLAY_IDS: [i32; 9] = [
     ID_CHECK_NEW_TAB_FIND_EXISTING,
     ID_CHECK_NATURAL_SORT,
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
+    ID_CHECK_BLANK_DBLCLICK_GO_UP,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
 /// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、既存タブへの合流（#1712）・
-/// 自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）のチェックボックスを保持する。
+/// 自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・余白のダブルクリックで「上へ」
+/// （#1506）のチェックボックスを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
@@ -58,6 +61,7 @@ pub struct DisplayPanel {
     new_tab_find_existing: HWND,
     natural_sort: HWND,
     filter_clear_on_go_up: HWND,
+    blank_dblclick_go_up: HWND,
 }
 
 /// 表示パネルのコントロールを生成する。
@@ -151,6 +155,15 @@ pub fn create(
         .id(ID_CHECK_FILTER_CLEAR_ON_GO_UP)
         .build()?;
 
+    // 一覧の余白のダブルクリックで「上へ」（#1506）。同じ「上へ」の設定なので直上へ置く。
+    let blank_dblclick_go_up = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-blank-dblclick-go-up"))
+        .style(check_style)
+        .rect(16, 308, 420, 24)
+        .id(ID_CHECK_BLANK_DBLCLICK_GO_UP)
+        .build()?;
+
     unsafe {
         // #1442: 既定はオフ。`[filter]` セクションが無い旧 config も未チェックで開く。
         let filter_check = if config.filter_clear_on_go_up() {
@@ -162,6 +175,19 @@ pub fn create(
             filter_clear_on_go_up,
             BM_SETCHECK,
             Some(WPARAM(filter_check)),
+            Some(LPARAM(0)),
+        );
+
+        // #1506: 既定はオフ。`[navigation]` セクションが無い旧 config も未チェックで開く。
+        let blank_dblclick_check = if config.blank_double_click_goes_up() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            blank_dblclick_go_up,
+            BM_SETCHECK,
+            Some(WPARAM(blank_dblclick_check)),
             Some(LPARAM(0)),
         );
 
@@ -261,6 +287,7 @@ pub fn create(
         new_tab_find_existing,
         natural_sort,
         filter_clear_on_go_up,
+        blank_dblclick_go_up,
     }))
 }
 
@@ -305,6 +332,7 @@ impl SettingsPanel for DisplayPanel {
         config.sort.get_or_insert_with(Default::default).natural =
             Some(Self::is_checked(self.natural_sort));
         write_filter_clear_on_go_up(config, Self::is_checked(self.filter_clear_on_go_up));
+        write_blank_dblclick_go_up(config, Self::is_checked(self.blank_dblclick_go_up));
     }
 
     fn reposition(&self, dpi: u32) {
@@ -320,6 +348,7 @@ impl SettingsPanel for DisplayPanel {
                 (self.new_tab_find_existing, 204, 420, 24),
                 (self.natural_sort, 244, 360, 24),
                 (self.filter_clear_on_go_up, 276, 420, 24),
+                (self.blank_dblclick_go_up, 308, 420, 24),
             ] {
                 let _ = SetWindowPos(
                     hwnd,
@@ -367,10 +396,25 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
         .clear_on_go_up = Some(checked);
 }
 
+/// 一覧の余白のダブルクリックで親フォルダーへ移動するか（#1506）のチェック状態を config へ
+/// 書き出す。
+///
+/// 減光（#1429）・即時フィルター（#1442）と同じく**既定側（オフ）も明示的に書く**。書かないと、
+/// 一度オンにしてから戻したときに `blank_double_click_go_up = true` が残り、設定で切ったのに
+/// 余白のダブルクリックで場所が変わり続ける。
+///
+/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+fn write_blank_dblclick_go_up(config: &mut Config, checked: bool) {
+    config
+        .navigation
+        .get_or_insert_with(Default::default)
+        .blank_double_click_go_up = Some(checked);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::{FilterConfig, PaneConfig};
+    use crate::domain::config::{FilterConfig, NavigationConfig, PaneConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
     /// #1681: パネル内のコントロールが Tab 巡回に入り、ラジオは矢印キーで群内に閉じる。
@@ -505,5 +549,39 @@ mod tests {
         write_filter_clear_on_go_up(&mut config, true);
 
         assert!(config.filter_clear_on_go_up());
+    }
+
+    /// #1506: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
+    /// 生き残り、設定で切ったのに余白のダブルクリックで場所が変わり続ける（#1429/#1442 と同じ形）。
+    #[test]
+    fn turning_the_blank_dblclick_off_writes_false_instead_of_dropping_the_key() {
+        let mut config = Config {
+            navigation: Some(NavigationConfig {
+                blank_double_click_go_up: Some(true),
+            }),
+            ..Default::default()
+        };
+
+        write_blank_dblclick_go_up(&mut config, false);
+
+        assert_eq!(
+            config
+                .navigation
+                .as_ref()
+                .expect("[navigation] は残る")
+                .blank_double_click_go_up,
+            Some(false)
+        );
+        assert!(!config.blank_double_click_goes_up());
+    }
+
+    /// #1506: `[navigation]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    #[test]
+    fn turning_the_blank_dblclick_on_creates_the_section() {
+        let mut config = Config::default();
+
+        write_blank_dblclick_go_up(&mut config, true);
+
+        assert!(config.blank_double_click_goes_up());
     }
 }

@@ -1000,6 +1000,7 @@ settings-display-new-tab-home = ホーム
 settings-display-new-tab-find-existing = 同じフォルダーのタブがあれば新規タブを作らず切り替える
 settings-display-natural-sort = ファイル名の連番を数値として比較する（自然順）
 settings-display-filter-clear-on-go-up = 即時フィルター中の「上へ」でまずフィルターを解除する
+settings-display-blank-dblclick-go-up = 一覧の余白をダブルクリックしたら親フォルダーへ移動する
 dialog-settings-category-viewer = ビューアー
 settings-viewer-description = V キーで選択中のファイルを開く「閲覧専用アプリ」を登録します。実行ファイルのパスの後ろに引数も書けます（開くファイルのパスは末尾に自動で追加されます）。
 settings-viewer-command-label = ビューアーアプリ

@@ -293,6 +293,18 @@ pub const ILVN_GROUP_CHANGED: u32 = 0x1B10;
 /// 行に当たらなかった中クリックでは送らない（余白は対象なし）。
 pub const ILVN_MIDDLE_CLICK: u32 = 0x1B11;
 
+/// コンテンツペインの余白（行のない領域）がダブルクリックされた（#1506）。親は設定
+/// `[navigation] blank_double_click_go_up` が on のときだけ親フォルダーへ移動する。
+///
+/// [`ILVN_ITEM_ACTIVATED`] と**排他**で、どちらを送るかは
+/// [`input::dblclick_notification`] が 1 か所で決める。余白かどうかの判定は
+/// [`Layouter::hit_test`](crate::presentation::itemviews::layouter::Layouter::hit_test) に
+/// 委ねるので、列合計幅より右の余白・グリッドの末尾セル以降といった「押しても行が選ばれない
+/// 場所」の定義は選択操作と自動的に一致する。
+///
+/// 対象を運ばない（余白に行は無い）ので `take_pending_*` は持たない。
+pub const ILVN_BLANK_DBLCLK: u32 = 0x1B12;
+
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
 // ソースビューがマウスキャプチャ中に、カーソル直下の対象ビューへ送る。同一ウィンドウクラスの
@@ -2580,17 +2592,26 @@ unsafe extern "system" fn dispatch(
                     return LRESULT(0);
                 }
                 // グループ見出し行の再クリックも折りたたみ/展開として扱う（#880）。ここを
-                // 落とすと、素早い 2 連打の 2 打目が `WM_LBUTTONDBLCLK` として届き、下の
-                // `notify_activated` が**ヒットテストに関係なく**フォーカス行を活性化する
-                // ため、見出しを連打しただけで `..` が開いて親フォルダーへ飛ぶ。列ヘッダーの
+                // 落とすと、素早い 2 連打の 2 打目が `WM_LBUTTONDBLCLK` として届く。見出し行は
+                // `hit_test` が `None`（見出しはアイテムではない）なので下の判定では「一覧の
+                // 余白」に見え、設定が on なら見出しを連打しただけで親フォルダーへ飛ぶ（#1506。
+                // #880 当時は `notify_activated` がヒットテストに関係なくフォーカス行を活性化
+                // していたため、`..` が開くという別の形で同じ事故になっていた）。列ヘッダーの
                 // ソート（直上）と同じく、高速/低速の再クリックを同じ挙動に揃える。
                 if view_ops::toggle_group_header_at(hwnd, x, y) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
                     return LRESULT(0);
                 }
-                // コンテンツペイン（List/Grid, #535）のダブルクリックは活性化を親へ通知する。
-                let is_content = state_mut(hwnd)
-                    .is_some_and(|s| matches!(s.mode, ViewMode::List | ViewMode::Grid));
+                // コンテンツペイン（List/Grid, #535）のダブルクリックは、行の上なら活性化、
+                // 余白なら「上へ」（#1506）を親へ通知する。どちらを送るかは借用を手放す前に
+                // 確定させる（`handle_dblclick` はツリーの展開で表示 index を動かすため）。
+                let notification = state_mut(hwnd).and_then(|s| {
+                    input::dblclick_notification(
+                        s.mode,
+                        input::in_column_header(s, y),
+                        s.layouter.hit_test(x, y),
+                    )
+                });
                 if let Some(state) = state_mut(hwnd) {
                     input::handle_dblclick(hwnd, state, x, y);
                 }
@@ -2598,9 +2619,8 @@ unsafe extern "system" fn dispatch(
                 notify_tree_expansion_changed_if_pending(hwnd);
                 notify_tree_select_if_changed(hwnd);
                 notify_viewport_changed(hwnd);
-                // List/Grid モードのダブルクリックは項目の活性化（フォルダー進入・実行）を親へ通知する。
-                if is_content {
-                    notify_activated(hwnd);
+                if let Some(code) = notification {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), code);
                 }
                 LRESULT(0)
             }

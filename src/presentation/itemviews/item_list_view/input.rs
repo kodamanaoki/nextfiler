@@ -118,6 +118,47 @@ pub(super) fn handle_dblclick(hwnd: HWND, state: &mut ViewState, x: i32, y: i32)
     }
 }
 
+/// クライアント座標 `y` が列ヘッダー帯の中か。ヘッダーを持たない（ツリー・グリッド）ときは
+/// `header_height` が 0 なので常に `false`。
+///
+/// 判定を `header_click_to_pending_sort` から借りずに独立して持つのは、あちらが「ソート要求を
+/// **立てられたか**」を返す述語だから。ソート非対応の列（場所列 #653・状態列 #1105）と
+/// 最終列より右の余りでは `false` を返すので、ヘッダー帯かどうかの判定には使えない。
+pub(super) fn in_column_header(state: &ViewState, y: i32) -> bool {
+    let header_h = state.metrics.header_height;
+    header_h > 0 && y >= 0 && y < header_h
+}
+
+/// ダブルクリックで親へ送る通知を決める。`hit` は
+/// [`Layouter::hit_test`](crate::presentation::itemviews::layouter::Layouter::hit_test) の結果で、
+/// `in_column_header` は [`in_column_header`] の結果。
+///
+/// - 行の上（`Some`）→ [`ILVN_ITEM_ACTIVATED`]（フォルダー進入・実行）
+/// - 一覧の余白（`None`）→ [`ILVN_BLANK_DBLCLK`]（親フォルダーへ移動 #1506。可否は親が設定で決める）
+/// - 列ヘッダー帯 → `None`（ソートは呼び出し側が先に捌く。**ここまで来るのはソート非対応の列と
+///   最終列より右**で、そこは一覧の余白ではないので「上へ」の対象にしない）
+/// - ツリー → `None`（進入はノード選択が担う。展開は [`handle_dblclick`] の領分）
+///
+/// **ヒットテストの結果で二分するのはここだけ。** #1506 以前は List/Grid のダブルクリックが
+/// ヒットテストに関係なく `ILVN_ITEM_ACTIVATED` を送っており、余白でも害が出なかったのは
+/// 先行する `WM_LBUTTONDOWN` が `on_empty_click` でフォーカス行を消しているから——親側で
+/// 空振りしていただけで、規則としては書かれていなかった。余白に意味を持たせる以上、
+/// 「どちらを送るか」を状態に依存しない 1 つの式へ落とす。
+pub(super) fn dblclick_notification(
+    mode: ViewMode,
+    in_column_header: bool,
+    hit: Option<usize>,
+) -> Option<u32> {
+    match mode {
+        ViewMode::List | ViewMode::Grid => match hit {
+            Some(_) => Some(ILVN_ITEM_ACTIVATED),
+            None if in_column_header => None,
+            None => Some(ILVN_BLANK_DBLCLK),
+        },
+        ViewMode::Tree => None,
+    }
+}
+
 /// ツリーモードでノード `index` の展開状態をトグルする。件数変化に伴いレイアウタ・選択件数・
 /// スクロールバーを更新する。展開で子が未ロードなら `pending_expand` を立てる（親への
 /// `ILVN_EXPAND_NEEDED` 通知は借用を手放した後に [`notify_expand_if_pending`](super::notify_expand_if_pending) が行う）。
@@ -428,5 +469,44 @@ mod tests {
         assert_eq!(nav_from_vk(VK_RIGHT.0, true), Some(NavKey::Right));
         // 上下は両モード共通。
         assert_eq!(nav_from_vk(VK_UP.0, true), Some(NavKey::Up));
+    }
+
+    /// コンテンツペインのダブルクリックは、行の上なら活性化・余白なら「上へ」（#1506）。
+    ///
+    /// **ヒットテストを見ない実装へ戻すと落ちる。** #1506 以前は List/Grid で常に
+    /// `ILVN_ITEM_ACTIVATED` を送っており、余白の意味が規則として書かれていなかった。
+    #[test]
+    fn a_content_dblclick_splits_into_activation_and_go_up() {
+        for mode in [ViewMode::List, ViewMode::Grid] {
+            assert_eq!(
+                dblclick_notification(mode, false, Some(3)),
+                Some(ILVN_ITEM_ACTIVATED),
+                "{mode:?}: 行の上は活性化"
+            );
+            assert_eq!(
+                dblclick_notification(mode, false, None),
+                Some(ILVN_BLANK_DBLCLK),
+                "{mode:?}: 余白は「上へ」"
+            );
+        }
+    }
+
+    /// 列ヘッダー帯は一覧の余白ではない（#1506）。
+    ///
+    /// ここまで来るのは**ソート非対応の列（場所列 #653・状態列 #1105）と最終列より右**だけ
+    /// （ソートできる列は `header_click_to_pending_sort` が先に捌いて早期 return する）。
+    /// `hit_test` はヘッダー帯でも `None` を返すので、帯の判定を落とすとヘッダーの空き部分を
+    /// ダブルクリックしただけで親フォルダーへ飛ぶ。
+    #[test]
+    fn the_column_header_band_is_not_blank_space() {
+        assert_eq!(dblclick_notification(ViewMode::List, true, None), None);
+    }
+
+    /// ツリーは対象外。進入はノード選択（`ILVN_TREE_SELECTION_CHANGED`）が担い、
+    /// ダブルクリックは展開トグル（`handle_dblclick`）の領分。
+    #[test]
+    fn a_tree_dblclick_notifies_nothing() {
+        assert_eq!(dblclick_notification(ViewMode::Tree, false, Some(0)), None);
+        assert_eq!(dblclick_notification(ViewMode::Tree, false, None), None);
     }
 }

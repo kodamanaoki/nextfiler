@@ -334,7 +334,8 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | `ILVN_VIEWPORT_CHANGED` | 可視範囲の変化（スクロール中・リサイズ）。`update_viewport` する | list / tree |
 | `ILVN_EXPAND_NEEDED` | ツリーで展開されたが子が未ロード。`take_pending_expand` で引き取る | tree |
 | `ILVN_GOT_FOCUS` | このビューがフォーカスを得た。アクティブペインを切り替える | list / tree |
-| `ILVN_ITEM_ACTIVATED` | フォーカス行の活性化（ダブルクリック / Enter）。進入・実行へ | list |
+| `ILVN_ITEM_ACTIVATED` | フォーカス行の活性化（行の上のダブルクリック / Enter）。進入・実行へ | list |
+| `ILVN_BLANK_DBLCLK` | 余白（行のない領域）のダブルクリック。設定が on なら親フォルダーへ（#1506） | list |
 | `ILVN_BACKSPACE` | Backspace。検索中はクエリ末尾を削り、それ以外は親フォルダーへ | list / tree |
 | `ILVN_TREE_SELECTION_CHANGED` | ツリーの選択ノードがユーザー操作で変わった（プログラム的 `select_node` では送らない） | tree |
 | `ILVN_TREE_EXPANSION_CHANGED` | ツリーの展開/折りたたみがユーザー操作で変わった。監視の追従に使う（#537） | tree |
@@ -345,8 +346,10 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | `ILVN_ICON_SIZE_CHANGED` | Ctrl+ホイールでの表示段の変更確定。`take_pending_icon_size` で引き取る（#883） | list |
 | `ILVN_RENAME_COMMIT` | インラインリネームの確定。`take_pending_rename(_node)` で引き取る（#899 / #1050） | list / tree |
 | `ILVN_SPRING_NAVIGATE` | ドラッグ滞留によるフォルダー進入。`take_pending_spring` で引き取る（#902） | list |
+| `ILVN_GROUP_CHANGED` | グループ見出しの折りたたみ/展開でビュー内の表示順が変わった（#880） | list |
+| `ILVN_MIDDLE_CLICK` | 行の上で中ボタンが離された。`take_pending_middle_click(_node)` で引き取る（#1418） | list / tree |
 
-受け側は `listview_notify_handler.rs`（12 コード）と `treeview_notify_handler.rs`（8 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
+受け側は `listview_notify_handler.rs`（16 コード）と `treeview_notify_handler.rs`（9 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
 
 **送出は表示モードで分かれていません。** ビューは 3 モード共通の `wnd_proc` を持ち、送出側にモードガードがあるのは一部だけです。結果として、ツリーモードのビューが送るが `treeview_notify_handler.rs` に分岐が無く素通りするコードが 3 つあります。
 
@@ -414,6 +417,22 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 `set_filter(query)` で非該当行を隠します。並べ替えと違い項目が「隠れる」ため、選択は表示 index の再マップだけでは保てません。フィルター中は「フィルターが無いものとした全選択」を安定 ID で `filter_sel_backup` に保ち、解除時に全件へ復元します。バックアップは「前回バックアップのうち現在不可視のもの」＋「現在の可視選択」の和で更新するため、隠れた選択の保持・フィルター中の新規選択・可視項目の選択解除がすべて両立します。
 
 `filter_active()` と `total_item_count()`（`..` を除くフィルター無視の全件数）はステータスバーの「N / M」表示に使います。`filter_active()` は「上へ」を 2 段階にするか（#1442、設定 `[filter] clear_on_go_up`）の判定でも読みます——**行が隠れているか**で決めるので、`/` を押しただけで照合語が空の状態は対象外です。フィルター 0 件のプレースホルダーは、コントローラーからの通知ではなくモデルの `is_filtered()` からビュー側で導出します。
+
+### ダブルクリックの行き先（#1506）
+
+List / Grid のダブルクリックは、**ヒットテストの結果で 2 つに分かれます**。振り分けは `input::dblclick_notification` 1 か所で、送出側は `ViewState` の他の状態を見ません。
+
+| 押した場所 | 送る通知 | 親の動作 |
+| --- | --- | --- |
+| 行の上 | `ILVN_ITEM_ACTIVATED` | フォーカス行の進入・実行 |
+| 一覧の余白 | `ILVN_BLANK_DBLCLK` | 設定 `[navigation] blank_double_click_go_up` が on なら「上へ」（既定オフ＝何もしない） |
+| 列ヘッダー帯 | なし | ソートできる列は `header_click_to_pending_sort` が先に捌く（`ILVN_HEADER_CLICK`） |
+| グループ見出し帯 | なし | 折りたたみ/展開が先に捌く（`ILVN_GROUP_CHANGED`） |
+
+- 「余白」の判定は `Layouter::hit_test` に委ねるので、[矩形選択](#矩形ラバーバンド選択838)の開始点や余白クリックの選択解除と**同じ範囲**になります。詳細表示の列幅より右の余りもここに含まれます。
+- **列ヘッダー帯だけは明示的に除きます。** `hit_test` はヘッダー帯でも `None` を返し、`header_click_to_pending_sort` はソート非対応の列（場所列 #653・状態列 #1105）と最終列より右で `false` を返して素通しするため、除かないとヘッダーの空き部分をダブルクリックしただけで親フォルダーへ飛びます。
+- 親が呼ぶのは `..` 行の活性化と違い**フィルターを見る `navigate_go_up`** です（[commands.md](../operations/commands.md#親ディレクトリへ移動)）。余白は目で見て選んだ対象ではないためで、`[filter] clear_on_go_up` が on なら絞り込み中の 1 回目は解除に充てられます。
+- #1506 以前は List / Grid のダブルクリックがヒットテストに関係なく `ILVN_ITEM_ACTIVATED` を送っていました。余白で害が出なかったのは先行する `WM_LBUTTONDOWN` が `on_empty_click` でフォーカス行を消しているからで、親側で空振りしていただけです。
 
 ### インラインリネーム（#899 / #1050）
 
