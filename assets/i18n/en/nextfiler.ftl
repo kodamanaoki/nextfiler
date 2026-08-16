@@ -597,6 +597,10 @@ error-untrashable-name = These items cannot be moved to the recycle bin: {$names
 # that they were not deleted.
 error-items-not-deleted = These items were not deleted: {$names}
     They may already be gone, or another app may be using them.
+# Items a copy/move/duplicate could not transfer (#1720). The body does not name the verb —
+# the title already carries it, and all three entry points return this one error.
+error-items-not-transferred = These items were not transferred: {$names}
+    Removing a trailing dot or space, or avoiding reserved device names (CON and friends), makes them workable. They may also be gone already.
 error-title-default = Error
 error-unsupported = Unsupported operation.
 # Why a search:// location cannot run (#652). The presentation layer picks the reason and the

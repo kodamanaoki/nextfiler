@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
+use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
@@ -483,17 +484,6 @@ fn still_present(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .into_iter()
         .filter(|p| crate::infrastructure::local_filesystem::query::exists(p))
         .collect()
-}
-
-/// エラー表示用に、パスの並びを名前の並びへ落とす。上限つきの整形は
-/// [`crate::domain::error::summarize_names`] が唯一の作り方（#1706）。
-fn display_names(paths: &[PathBuf]) -> String {
-    crate::domain::error::summarize_names(paths.iter().map(|p| {
-        p.file_name()
-            .unwrap_or(p.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    }))
 }
 
 /// シェルで指せない名前の項目を恒久削除する（#1706）。

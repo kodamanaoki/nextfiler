@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
+use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, TransferCapture};
 use crate::infrastructure::local_filesystem::total_bytes;
 use crate::infrastructure::local_filesystem::validation;
@@ -148,6 +149,27 @@ pub fn move_items(
 /// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
 /// 二重表示になるため。`FOF_SILENT` は確認 UI・エラー UI とは独立したフラグなので、これだけでは
 /// 上書き確認は消えない。
+///
+/// # 転送できなかった src は黙って落とさない（#1720）
+///
+/// シェルの転送は 1 回の `IFileOperation` に全項目を積むので、**1 件でも積めていれば
+/// `PerformOperations()` は成功する**。積めなかった src を捨てると「コピーしたのに宛先に無い」が
+/// 無言で起きるため、集めて [`AppError::ItemsNotTransferred`] で返す。
+///
+/// # シェルで指せない名前は**渡す前に**外す
+///
+/// 異常名（末尾ピリオド / スペース・裸の予約デバイス名）を `SHCreateItemFromParsingName` へ
+/// 渡すと、失敗するとは限らない——通常名前空間が末尾を落として解決するため、同じ親に `dot` が
+/// 在れば `dot.` の要求が**隣の `dot`** を掴む。実測（2026-08-16）では copy が隣を複製し、
+/// move は**利用者が選んでいない隣を移動していた**。名前の形で分かるものは渡す前に外す
+/// （[`crud::run_delete`] と同じ構え。判定は
+/// [`win32_path::has_shell_unaddressable_component`]）。
+///
+/// 外した項目を非シェル経路（`CopyFileExW` 等）で救済するのは #1720 のスコープ外——上書き確認
+/// （#576）・進捗・シェル通知・Undo の捕捉を自前で持ち直すことになるため、まず取りこぼしを
+/// 可視化する。
+///
+/// [`crud::run_delete`]: crate::infrastructure::local_filesystem::crud
 fn transfer_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -163,9 +185,20 @@ fn transfer_items(
         .collect();
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
+    // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
+    let (shell_srcs, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = srcs
+        .iter()
+        .cloned()
+        .partition(|p| !win32_path::has_shell_unaddressable_component(p));
+
+    // 転送できなかった src。名前の形で分かるものは最初から入っている。
+    let mut unresolved: Vec<PathBuf> = unaddressable;
+    // シェルへ 1 件でも積めたか。積めていなければ `PerformOperations()` は呼ばない。
+    let mut queued = 0usize;
+
     // トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
     // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
-    let intended: Vec<IntendedItem> = srcs
+    let intended: Vec<IntendedItem> = shell_srcs
         .iter()
         .map(|src| {
             let intended_dest = match src.file_name() {
@@ -184,103 +217,150 @@ fn transfer_items(
         .collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
-    let transfer_capture = Some(TransferCapture {
-        captured: captured.clone(),
-    });
-    // 転送速度・残り時間の分母（#904 / #1234）。フォルダーが混ざるときは別スレッドが
-    // 走査し、確定するまでは「計算中」になる。ガードを持っている間だけ走査を続け、
-    // この関数を抜けた時点（成功・失敗・キャンセルのいずれでも）で中止する。
-    let total_bytes_scan = total_bytes::ScanGuard::start(&srcs);
 
-    let owner_hwnd = owner
-        .map(|h| HWND(h as *mut _))
-        .unwrap_or(HWND(std::ptr::null_mut()));
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
-
-    unsafe {
-        if !owner_hwnd.0.is_null() {
-            let _ = file_op.SetOwnerWindow(owner_hwnd);
-        }
-        let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
-        if preapproved {
-            flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
-        }
-        file_op
-            .SetOperationFlags(flags)
-            .map_err(|e| AppError::Io(e.into()))?;
-
-        let cancel_ptr = cancellation_token.map(|t| t as *const _);
-        let cb_ptr = progress_callback.map(|cb| {
-            let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
-            std::mem::transmute(p)
+    // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
+    // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF)＝「致命的なエラーです。」に
+    // なり、理由の分からないエラーだけが利用者に出る（実測。`crud::run_delete` と同じ）。
+    if !shell_srcs.is_empty() {
+        let transfer_capture = Some(TransferCapture {
+            captured: captured.clone(),
         });
-        let sink: IFileOperationProgressSink = ProgressSink::with_capture(
-            cancel_ptr,
-            cb_ptr,
-            transfer_capture,
-            Some(total_bytes_scan.handle()),
-        )
-        .into();
-        let cookie = file_op.Advise(&sink).unwrap_or(0);
+        // 転送速度・残り時間の分母（#904 / #1234）。フォルダーが混ざるときは別スレッドが
+        // 走査し、確定するまでは「計算中」になる。ガードを持っている間だけ走査を続け、
+        // この関数を抜けた時点（成功・失敗・キャンセルのいずれでも）で中止する。
+        // 走査するのは**シェルへ渡すものだけ**——外した分を数えると、転送されないバイトが
+        // 分母に残って進捗が 100% に届かない。
+        let total_bytes_scan = total_bytes::ScanGuard::start(&shell_srcs);
 
-        // 宛先ディレクトリのバリデーション
-        if let Some(name) = dest.file_name() {
-            validation::validate_new_file_name(&name.to_string_lossy())?;
-        }
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
+        let file_op: IFileOperation = unsafe {
+            CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+                .map_err(|e| AppError::Io(e.into()))?
+        };
 
-        if !dest.exists()
-            && let Err(e) = std::fs::create_dir_all(&dest)
-        {
-            log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
-            return Err(AppError::Io(e));
-        }
+        unsafe {
+            if !owner_hwnd.0.is_null() {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
+            if preapproved {
+                flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+            }
+            file_op
+                .SetOperationFlags(flags)
+                .map_err(|e| AppError::Io(e.into()))?;
 
-        let dst_wide = to_wide(dest.as_os_str());
-        let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)
-            .map_err(|e| AppError::Io(e.into()))?;
+            let cancel_ptr = cancellation_token.map(|t| t as *const _);
+            let cb_ptr = progress_callback.map(|cb| {
+                let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
+                std::mem::transmute(p)
+            });
+            let sink: IFileOperationProgressSink = ProgressSink::with_capture(
+                cancel_ptr,
+                cb_ptr,
+                transfer_capture,
+                Some(total_bytes_scan.handle()),
+            )
+            .into();
+            let cookie = file_op.Advise(&sink).unwrap_or(0);
 
-        for src in &srcs {
-            let src_wide = to_wide(src.as_os_str());
-            if let Ok(src_item) = SHCreateItemFromParsingName::<
-                PCWSTR,
-                Option<&windows::Win32::System::Com::IBindCtx>,
-                IShellItem,
-            >(PCWSTR(src_wide.as_ptr()), None)
+            // 宛先ディレクトリのバリデーション
+            if let Some(name) = dest.file_name() {
+                validation::validate_new_file_name(&name.to_string_lossy())?;
+            }
+
+            if !dest.exists()
+                && let Err(e) = std::fs::create_dir_all(&dest)
             {
-                match mode {
-                    TransferMode::Copy => {
-                        let _ = file_op.CopyItem(&src_item, &dst_item, None, None);
+                log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
+                return Err(AppError::Io(e));
+            }
+
+            let dst_wide = to_wide(dest.as_os_str());
+            let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)
+                .map_err(|e| AppError::Io(e.into()))?;
+
+            // **飛ばした src は数えて持ち帰る**（#1720）。1 件でも queue できていれば
+            // `PerformOperations()` は成功するので、ここで落とした項目を捨てると
+            // 「コピーしたのに宛先に無い」が無言になる。`CopyItem` / `MoveItem` の失敗も同じ。
+            for src in &shell_srcs {
+                let src_wide = to_wide(src.as_os_str());
+                let failure = match SHCreateItemFromParsingName::<
+                    PCWSTR,
+                    Option<&windows::Win32::System::Com::IBindCtx>,
+                    IShellItem,
+                >(PCWSTR(src_wide.as_ptr()), None)
+                {
+                    // 名前の形で落とせるものは上で分けてあるので、ここへ来るのは転送までの間に
+                    // 実体が消えた等の実行時の理由。
+                    Err(e) => Some(("解決できない", e.code())),
+                    Ok(src_item) => {
+                        let queue_result = match mode {
+                            TransferMode::Copy => {
+                                file_op.CopyItem(&src_item, &dst_item, None, None)
+                            }
+                            TransferMode::Move => {
+                                file_op.MoveItem(&src_item, &dst_item, None, None)
+                            }
+                        };
+                        match queue_result {
+                            Ok(()) => {
+                                queued += 1;
+                                None
+                            }
+                            Err(e) => Some(("queue できない", e.code())),
+                        }
                     }
-                    TransferMode::Move => {
-                        let _ = file_op.MoveItem(&src_item, &dst_item, None, None);
-                    }
+                };
+                if let Some((reason, code)) = failure {
+                    log::warn!("転送元を{reason}ため飛ばす: {src:?} ({code:?})");
+                    unresolved.push(src.clone());
                 }
             }
-        }
 
-        let op_result = file_op.PerformOperations();
-        if cookie != 0 {
-            let _ = file_op.Unadvise(cookie);
-        }
-        if let Err(e) = op_result {
-            let code = e.code().0 as u32;
-            if win32_error_codes::is_cancelled(code) {
-                return Err(AppError::OperationCancelled);
+            if queued > 0 {
+                let op_result = file_op.PerformOperations();
+                if cookie != 0 {
+                    let _ = file_op.Unadvise(cookie);
+                }
+                if let Err(e) = op_result {
+                    let code = e.code().0 as u32;
+                    if win32_error_codes::is_cancelled(code) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    return Err(AppError::Io(e.into()));
+                }
+                // PerformOperations はユーザーが OS のネイティブ競合ダイアログでキャンセル/中断
+                // しても成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、
+                // 成功扱いで履歴へ Opaque を積んで古い Undo を塞がないよう
+                // OperationCancelled を返す（#578）。
+                if file_op
+                    .GetAnyOperationsAborted()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Err(AppError::OperationCancelled);
+                }
+            } else if cookie != 0 {
+                let _ = file_op.Unadvise(cookie);
             }
-            return Err(AppError::Io(e.into()));
         }
-        // PerformOperations はユーザーが OS のネイティブ競合ダイアログでキャンセル/中断しても
-        // 成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、成功扱いで
-        // 履歴へ Opaque を積んで古い Undo を塞がないよう OperationCancelled を返す（#578）。
-        if file_op
-            .GetAnyOperationsAborted()
-            .map(|b| b.as_bool())
-            .unwrap_or(false)
-        {
-            return Err(AppError::OperationCancelled);
-        }
+    }
+
+    // 転送できた分は転送したうえで、**取りこぼしを名指しで返す**（#1720）。ここを `Ok` にすると
+    // 呼び出し側は全件転送できたものとして扱い、利用者には「宛先に無い」だけが残る。
+    //
+    // 削除（`crud::run_delete`）は「まだ在るか」で報告対象を絞るが、転送では絞らない——削除は
+    // 実体が消えていれば利用者の望んだ状態が既に成立しているのに対し、転送は**転送されていない
+    // 時点で望んだ状態が成立していない**（src が消えていたとしても宛先には無い）。
+    //
+    // 転送済み項目の `TransferDest`（＝この操作の Undo）は失われるが、取りこぼしがあると
+    // [`build_outcomes`] が捕捉漏れを `overwrote=true` にして
+    // `TransferUndoAccumulator` が非可逆と判定するため、元から Undo はできていない。
+    if !unresolved.is_empty() {
+        return Err(AppError::ItemsNotTransferred(display_names(&unresolved)));
     }
 
     // 捕捉した実宛先と事前存在スナップショットを突き合わせて TransferDest を組み立てる。
@@ -333,6 +413,15 @@ fn build_outcomes(
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     validation::validate_new_file_name(new_name)?;
     let src = crate::domain::virtual_path::normalize_path_buf(src);
+    // 複製も [`transfer_items`] と同じシェル解決を通るので、末尾ピリオド / スペースの名前を
+    // 渡すと**隣の項目を複製する**（実測 2026-08-16: `dot.` の複製が `Ok` を返し、できた
+    // ファイルの中身は隣の `dot` のものだった。エラーにならないぶん転送より気付けない）。
+    // 名前の形で分かるのでシェルへ渡す前に返す（#1720）。
+    if win32_path::has_shell_unaddressable_component(&src) {
+        return Err(AppError::ItemsNotTransferred(display_names(
+            std::slice::from_ref(&src),
+        )));
+    }
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -360,12 +449,16 @@ pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Resul
                 SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)
                     .map_err(|e| AppError::Io(e.into()))?;
 
-            let _ = file_op.CopyItem(
-                &src_item,
-                &parent_item,
-                PCWSTR(new_name_wide.as_ptr()),
-                None,
-            );
+            // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
+            // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
+            file_op
+                .CopyItem(
+                    &src_item,
+                    &parent_item,
+                    PCWSTR(new_name_wide.as_ptr()),
+                    None,
+                )
+                .map_err(|e| AppError::Io(e.into()))?;
             let op_res = file_op.PerformOperations();
             if let Err(e) = op_res {
                 let code = e.code().0 as u32;

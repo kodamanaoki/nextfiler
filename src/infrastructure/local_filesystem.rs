@@ -21,6 +21,20 @@ pub mod transfer;
 pub mod validation;
 pub mod win32_error_codes;
 
+/// エラー表示用に、パスの並びを名前の並びへ落とす（#1706 / #1720）。
+///
+/// 上限つきの整形は [`crate::domain::error::summarize_names`] が唯一の作り方。この関数自体も
+/// 削除（[`crud`]）と転送（[`transfer`]）の両方から使うので 1 つに寄せる——2 か所に持つと、
+/// 片方だけが上限や名前の取り方を変えたときに同じ選択が別の見え方をする。
+pub(crate) fn display_names(paths: &[PathBuf]) -> String {
+    crate::domain::error::summarize_names(paths.iter().map(|p| {
+        p.file_name()
+            .unwrap_or(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }))
+}
+
 #[cfg(test)]
 #[path = "local_filesystem/tests.rs"]
 mod tests;
