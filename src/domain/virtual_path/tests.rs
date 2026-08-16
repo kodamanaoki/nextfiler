@@ -731,7 +731,7 @@ fn is_recycle_bin_internal_passes_a_search_over_the_bin_but_not_its_results() {
         "文脈としてはごみ箱のまま（#1586）"
     );
 
-    // 検索結果の項目を開いたとき（`child_for_listing_item` は絶対パスをそのまま使う）。
+    // 検索結果の項目を開いたとき（`child_for_listing_item` は行のロケーションをそのまま使う）。
     let hit = over_bin.child_for_listing_item(
         r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
         "DeletedFolder",
@@ -3432,6 +3432,47 @@ fn test_child_for_listing_item_shell_parsing_name() {
     assert_eq!(
         child,
         VirtualPath::from_string("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+    );
+}
+
+/// 検索結果（`search://`）の行は**基点の子ではない**（#1715）。
+///
+/// クラウド基底の検索（#652）で行が持つのは URL やフラット ID で、`Path::is_absolute()`
+/// （Windows のパス判定）は偽になる。ここを分岐 1 で拾えるつもりにしておくと `Search::join`
+/// ＝ `base.join(表示名)` へ落ち、`/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit`
+/// を開く。**ローカル基底では分岐 1 でも通ってしまうので、そちらだけを見ても気付けない。**
+#[test]
+fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
+    let search_over = |base: VirtualPath| VirtualPath::Search {
+        base: Box::new(base),
+        query: SearchQuery::new("Hit"),
+    };
+
+    // URL 形式のクラウド（Dropbox / OneDrive / SharePoint）。
+    let dropbox = search_over(sample_dropbox());
+    let hit = dropbox.child_for_listing_item("https://www.dropbox.com/home/Work/Sub/Hit", "Hit");
+    assert_eq!(
+        hit,
+        VirtualPath::from_string("https://www.dropbox.com/home/Work/Sub/Hit"),
+        "サブフォルダー配下の実体を指すべき"
+    );
+    assert_ne!(
+        hit,
+        sample_dropbox().join("Hit"),
+        "基点への連結（`Search::join`）に落ちている"
+    );
+
+    // フラット ID のクラウド（Google Drive / Box）。表示名を file_id として積んではならない。
+    let gdrive = search_over(sample_google_drive());
+    let hit = gdrive.child_for_listing_item("gdrive://xyz789", "子フォルダー");
+    assert_eq!(hit, VirtualPath::from_string("gdrive://xyz789"));
+    assert_ne!(hit, sample_google_drive().join("子フォルダー"));
+
+    // ローカル基底は従来（分岐 1）と同じ値になる。
+    let local = search_over(VirtualPath::Physical(PathBuf::from(r"C:\Work")));
+    assert_eq!(
+        local.child_for_listing_item(r"C:\Work\Sub\Hit", "Hit"),
+        VirtualPath::Physical(PathBuf::from(r"C:\Work\Sub\Hit"))
     );
 }
 
