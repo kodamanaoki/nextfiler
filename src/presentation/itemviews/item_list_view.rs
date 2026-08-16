@@ -71,9 +71,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOW, ScrollWindowEx, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER,
+    WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -280,6 +281,17 @@ pub const ILVN_SPRING_NAVIGATE: u32 = 0x1B0E;
 /// メニューからのグループ基準変更は親（`ViewSettingsController`）が同じ再同期を直接呼ぶので、
 /// このコードはビュー内で完結する折りたたみ操作の口になる。
 pub const ILVN_GROUP_CHANGED: u32 = 0x1B10;
+
+/// 行の上で中ボタンが離された（#1418）。親はそのフォルダーをバックグラウンドの新規タブで開く。
+///
+/// 対象行は取り出し口が**モードで分かれる**: List/Grid は
+/// [`ItemListView::take_pending_middle_click`]（表示 index）、ツリーは
+/// [`ItemListView::take_pending_middle_click_node`]（ノードハンドル）。ツリー側で表示 index を
+/// 返しても親は `item_map` を引けない（あちらの鍵はノードハンドル）ので、インラインリネームの
+/// `take_pending_rename` / `take_pending_rename_node` と同じ分け方にしてある。
+///
+/// 行に当たらなかった中クリックでは送らない（余白は対象なし）。
+pub const ILVN_MIDDLE_CLICK: u32 = 0x1B11;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
@@ -785,6 +797,14 @@ struct ViewState {
     rubber: rubber_band::RubberBand,
     /// ソート要求の保留状態（#540）。ヘッダークリックで確定した要求とトグル判定基準。
     sort: SortRequest,
+    /// 中クリックされた行（#1418）。`WM_MBUTTONUP` で立て、`ILVN_MIDDLE_CLICK` を受けた親が
+    /// 取り出す（取り出すとクリア）。
+    ///
+    /// **値の意味はモードで変わる**: ツリーモードはノードハンドル、List/Grid は表示 index。
+    /// 取り出し口を [`ItemListView::take_pending_middle_click`] /
+    /// [`ItemListView::take_pending_middle_click_node`] に分け、どちらもモードが合わないときは
+    /// `None` を返すので、取り違えた側から読んでも別の空間の数値が漏れることはない。
+    pending_middle_click: Option<usize>,
     /// 即時フィルター（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルターで隠れた選択も
     /// 失わないよう、フィルター中は「フィルターが無いものとした全選択」を安定 ID で保持し、解除時に
     /// 全件へ復元する。フィルター無効時は `None`。
@@ -1424,6 +1444,7 @@ impl ItemListView {
             dnd: dnd::DndState::default(),
             rubber: rubber_band::RubberBand::default(),
             sort: SortRequest::default(),
+            pending_middle_click: None,
             filter_sel_backup: None,
             hover: HoverState::default(),
             info_tip: InfoTip::default(),
@@ -1627,6 +1648,27 @@ impl ItemListView {
     pub fn take_pending_spring(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         dnd::take_pending_spring(state)
+    }
+
+    /// 中クリックされた行の**表示 index** を取り出す（取り出すとクリア、#1418）。
+    /// `ILVN_MIDDLE_CLICK` 受信時に List/Grid のビューへ呼ぶ。ツリーモードでは常に `None`
+    /// （あちらが保持しているのはノードハンドルで、表示 index として読むと別物になる）。
+    pub fn take_pending_middle_click(&self) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        if state.mode == ViewMode::Tree {
+            return None;
+        }
+        state.pending_middle_click.take()
+    }
+
+    /// 中クリックされたツリーノードのハンドルを取り出す（取り出すとクリア、#1418）。
+    /// `ILVN_MIDDLE_CLICK` 受信時にツリーのビューへ呼ぶ。List/Grid では常に `None`。
+    pub fn take_pending_middle_click_node(&self) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        if state.mode != ViewMode::Tree {
+            return None;
+        }
+        state.pending_middle_click.take()
     }
 
     /// ツリーのインラインリネームが確定した `(ノードハンドル, 新しい名前)` を取り出す
@@ -2042,6 +2084,7 @@ unsafe extern "system" fn dispatch(
             WM_LBUTTONDOWN
                 | WM_LBUTTONDBLCLK
                 | WM_RBUTTONDOWN
+                | WM_MBUTTONUP
                 | WM_KEYDOWN
                 | WM_MOUSEWHEEL
                 | WM_VSCROLL
@@ -2443,6 +2486,37 @@ unsafe extern "system" fn dispatch(
                 // フォーカスを失ったら選択ハイライトを非アクティブ色（淡色）へ描き直す。
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
+            }
+            // 中クリック（#1418）。行の上で離されたら、その行を「バックグラウンドの新規タブで
+            // 開く」対象として親へ渡す。
+            //
+            // 押下ではなく**離した側**で決める（左ボタンのクローズ・タブバーの中クリックと同じ
+            // 規約）。フォーカスは移さない——見えている場所が変わらない操作なので、手元だけが
+            // 飛ぶのを避ける。行に当たらなければ通知ごと送らず `DefWindowProcW` へ通す。
+            //
+            // モード分岐はここ 1 か所。ツリーは表示 index をノードハンドルまで解決してから置く
+            // （親が引く `item_map` の鍵がノードで、表示 index では引けない）。
+            WM_MBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let hit = state_mut(hwnd).and_then(|s| {
+                    let index = s.layouter.hit_test(x, y)?;
+                    let target = if s.mode == ViewMode::Tree {
+                        s.model
+                            .as_deref()
+                            .and_then(|m| m.as_tree())
+                            .and_then(|t| t.node_at_visible(index))?
+                    } else {
+                        index
+                    };
+                    s.pending_middle_click = Some(target);
+                    Some(())
+                });
+                if hit.is_some() {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_MIDDLE_CLICK);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_RBUTTONDOWN => {
                 let _ = SetFocus(Some(hwnd));

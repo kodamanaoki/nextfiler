@@ -267,13 +267,31 @@ impl MainWindowActions {
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
                     let mut builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
-                        let builder = builder
-                            .add_icon_item(
-                                menu::IDM_FILE_OPEN,
-                                &crate::fl!("menu-file-open"),
-                                glyph::OPEN,
+                        let builder = builder.add_icon_item(
+                            menu::IDM_FILE_OPEN,
+                            &crate::fl!("menu-file-open"),
+                            glyph::OPEN,
+                        );
+                        // 「新しいタブで開く」（#1418）は「開く」の直後に並べる。開ける行でだけ
+                        // 出し、判定はコマンド・中クリックと同じ 1 か所（`focused_new_tab_target`）
+                        // から引く。フォルダー以外・合成リスティングでは**項目ごと出さない**
+                        // ——このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を
+                        // 通らないため、淡色化ではなく非掲載で揃える（ターミナル・ショートカット
+                        // 作成と同じ扱い）。
+                        let can_open_in_new_tab =
+                            crate::presentation::windows::listview_notify_handler::
+                                focused_new_tab_target(state, idx)
+                                .is_some();
+                        let builder = if can_open_in_new_tab {
+                            builder.add_icon_item(
+                                menu::IDM_TAB_OPEN_IN_NEW_TAB,
+                                &crate::fl!("menu-open-in-new-tab"),
+                                glyph::FOLDER,
                             )
-                            .add_separator();
+                        } else {
+                            builder
+                        };
+                        let builder = builder.add_separator();
                         let builder = if is_in_recycle_bin {
                             builder
                                 .add_icon_item(
@@ -596,8 +614,8 @@ impl MainWindowActions {
                 }
             }
 
-            // ツリービュー右クリック: ピンノードなら「ピン留めを解除」、クラウドルートなら
-            // 「接続先の管理」を表示する。
+            // ツリービュー右クリック: 全ノード共通で「新しいタブで開く」（#1418）を出し、
+            // ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
             if active_pane_idx.is_none()
                 && let Some(tv) = &state.ui.tree_view_state.view
                 && tv.get_handle() == hwnd_target
@@ -621,7 +639,9 @@ impl MainWindowActions {
                         && tv.node_children(r).contains(&node)
                 });
 
-                let menu_item: Option<(usize, String)> = if is_pin_node {
+                // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
+                // ノード構造に依るのでここで解決する。
+                let node_specific: Option<(usize, String)> = if is_pin_node {
                     Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
                 } else if is_cloud_root_vpath(&vpath) {
                     Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
@@ -629,26 +649,34 @@ impl MainWindowActions {
                     None
                 };
 
-                if let Some((cmd_id, label)) = menu_item {
-                    use crate::presentation::components::menu_builder::MenuBuilder;
-                    use crate::presentation::components::popup_menu::MenuPopupStyle;
-                    if let Ok(builder) = MenuBuilder::new_popup() {
-                        let builder = builder
-                            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
-                            .add_item(cmd_id, &label);
-                        if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
-                            let _ = DestroyMenu(builder.build());
-                            if cmd != 0 {
-                                SendMessageW(
-                                    window,
-                                    WM_COMMAND,
-                                    Some(WPARAM(cmd)),
-                                    Some(LPARAM(0)),
-                                );
-                            }
-                        } else {
-                            let _ = DestroyMenu(builder.build());
+                use crate::presentation::components::menu_builder::MenuBuilder;
+                use crate::presentation::components::popup_menu::MenuPopupStyle;
+                if let Ok(builder) = MenuBuilder::new_popup() {
+                    // 「新しいタブで開く」は種類を問わず出す（#1418）。ツリーは `item_map` に
+                    // 確定した `VirtualPath` を持っており、左クリックでナビゲートするのと同じ
+                    // 場所をそのまま新規タブにできる——一覧側と違い、項目名から join して
+                    // 導出する段が無いので出せない種類が無い。
+                    //
+                    // 実行時の対象は `last_focused_pane`（`IDM_TAB_OPEN_IN_NEW_TAB` の
+                    // ハンドラー）が選ぶ。右クリックは `WM_RBUTTONDOWN` でツリーへフォーカスを
+                    // 移し、カーソル下のノードを単独選択済みなので、ここで見えている行と一致する。
+                    let builder = builder
+                        .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
+                        .add_item(
+                            menu::IDM_TAB_OPEN_IN_NEW_TAB,
+                            &crate::fl!("menu-open-in-new-tab"),
+                        );
+                    let builder = match node_specific {
+                        Some((cmd_id, label)) => builder.add_separator().add_item(cmd_id, &label),
+                        None => builder,
+                    };
+                    if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
+                        let _ = DestroyMenu(builder.build());
+                        if cmd != 0 {
+                            SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
                         }
+                    } else {
+                        let _ = DestroyMenu(builder.build());
                     }
                 }
             }

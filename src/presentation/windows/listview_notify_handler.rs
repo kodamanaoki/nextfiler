@@ -7,7 +7,8 @@
 //! - 可視範囲ロール解決: `ILVN_SCROLL_BEGIN`（pause）/ `ILVN_SCROLL_END`（resume）/
 //!   `ILVN_VIEWPORT_CHANGED`（update）
 //! - ナビゲーション: `ILVN_ITEM_ACTIVATED`（フォルダー進入・実行）/ `ILVN_BACKSPACE`（上へ移動 / 検索）/
-//!   `ILVN_SPRING_NAVIGATE`（ドラッグ滞留でのフォルダー進入 #902）
+//!   `ILVN_SPRING_NAVIGATE`（ドラッグ滞留でのフォルダー進入 #902）/
+//!   `ILVN_MIDDLE_CLICK`（中クリックでフォルダーをバックグラウンドの新規タブへ #1418）
 //! - ペイン・選択: `ILVN_GOT_FOCUS`（アクティブペイン切替）/ `ILVN_COMMAND_TARGET_CHANGED`
 //!   （コマンド可否・ステータスバー・プレビューの追随）
 //! - 一覧の操作: `ILVN_DROP`（内部 D&D の転送投入 #587）/ `ILVN_HEADER_CLICK`（ソート #540）/
@@ -20,8 +21,8 @@ use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_COLUMN_RESIZED, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS,
     ILVN_GROUP_CHANGED, ILVN_HEADER_CLICK, ILVN_ICON_SIZE_CHANGED, ILVN_ITEM_ACTIVATED,
-    ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_SPRING_NAVIGATE,
-    ILVN_VIEWPORT_CHANGED,
+    ILVN_MIDDLE_CLICK, ILVN_RENAME_COMMIT, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
+    ILVN_SPRING_NAVIGATE, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -100,6 +101,10 @@ pub unsafe fn handle(
         }
         ILVN_ITEM_ACTIVATED => {
             handle_item_activated(state, window, pane_index);
+            Some(LRESULT(0))
+        }
+        ILVN_MIDDLE_CLICK => {
+            handle_middle_click(state, window, pane_index);
             Some(LRESULT(0))
         }
         ILVN_BACKSPACE => {
@@ -412,6 +417,106 @@ fn handle_spring_navigate(state: &mut WindowState, window: HWND, pane_index: usi
     }
 }
 
+/// 中クリック（`ILVN_MIDDLE_CLICK`、#1418）。カーソル下のフォルダーを、**そのペインの**
+/// バックグラウンド新規タブで開く。
+///
+/// 対象を絞る規則はスプリング遷移（[`handle_spring_navigate`]）と同じ [`synthetic_listing`] を
+/// 引く。疑似ルートの合成リスティング（`cloud://` / `pinned://` / OneDrive・SharePoint のトップ）
+/// は項目パスを通常の join で解決できず、未ログインならログイン確認モーダルへ落ちる経路がある
+/// ——見えている場所を変えないはずの操作からモーダルが飛び出すのは驚きが大きい。
+/// 検索結果（#482）は項目が絶対パスを持ち `child_for_listing_item` がそのまま通すので、
+/// 見つけたフォルダーをそのまま新規タブにできる。
+///
+/// **アクティブペインは切り替えない**（スプリング遷移と同じ）。中クリックは見えている場所を
+/// 変えない操作なので、逆ペインを 1 回中クリックしただけで以後のコマンドの対象が移ると驚く。
+/// タブは中クリックしたペインに増えるので、対象の取り違えも起きない。
+fn handle_middle_click(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let Some(index) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.take_pending_middle_click())
+    else {
+        return;
+    };
+    let Some(target) = new_tab_target_at(state, pane_index, index) else {
+        return;
+    };
+    unsafe {
+        crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
+            state, window, pane_index, target,
+        );
+    }
+}
+
+/// 一覧の表示 `index` の行を「新しいタブで開く」対象として解決する（#1418）。開けないなら `None`。
+///
+/// **中クリックとコマンド（`IDM_TAB_OPEN_IN_NEW_TAB`）はここ 1 か所を共有する。** 入口ごとに
+/// 書くと、除外条件を足したときに片方だけ直して食い違う。
+///
+/// 対象は `Directory` の行だけ。`..`（`ParentDir`）は「開く場所」ではなく移動操作、書庫
+/// （`Archive`）は進入に `enter_archive` の解決が要るので、どちらもこの 1 行導出には乗せない。
+/// パスの導出は `VirtualPath::child_for_listing_item`（#485 で一本化された単一ソース）。
+///
+/// **検索結果（`search://`）だけは行の実体パスを直接使う。** 検索の行は「現在地の子」ではなく
+/// 任意の場所にある実体で、`child_for_listing_item` の「絶対パスならそのまま」は
+/// `Path::is_absolute()` 判定——ローカルの `C:\…` は通るが、**クラウド基底の検索（#652）で
+/// 行が持つ URL やフラット ID は相対名として扱われ** `Search::join` →
+/// `base.join(表示名)` へ落ちる。`/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit`
+/// を開き、Google Drive / Box では表示名を file_id として積んだ無効なパスになる。
+/// `IDM_FILE_OPEN`（`NavigationHandler::open_focused_item`）が既に採っているのと同じ形。
+pub(crate) fn new_tab_target_at(
+    state: &WindowState,
+    pane_index: usize,
+    index: usize,
+) -> Option<VirtualPath> {
+    if synthetic_listing(state, pane_index).is_some() {
+        return None;
+    }
+    let item = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)?
+        .active_tab()
+        .list_view
+        .as_ref()?
+        .item_at(index)?;
+    if item.file_type != crate::domain::FileType::Directory {
+        return None;
+    }
+    let current = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .navigator
+        .get_current_path();
+    let raw = item.path.to_string_lossy();
+    if current.is_search() {
+        return Some(VirtualPath::from_string(&raw));
+    }
+    Some(current.child_for_listing_item(&raw, &item.name))
+}
+
+/// アクティブタブのフォーカス行を「新しいタブで開く」対象として解決する（#1418）。
+/// コマンド（`IDM_TAB_OPEN_IN_NEW_TAB`）と一覧の右クリックメニューが使う。
+pub(crate) fn focused_new_tab_target(
+    state: &WindowState,
+    pane_index: usize,
+) -> Option<VirtualPath> {
+    let index = state
+        .ui
+        .pane_manager
+        .panes
+        .get(pane_index)?
+        .active_tab()
+        .list_view
+        .as_ref()?
+        .get_focused_item_index()?;
+    if index < 0 {
+        return None;
+    }
+    new_tab_target_at(state, pane_index, index as usize)
+}
+
 /// 行の活性化（`ILVN_ITEM_ACTIVATED` = List のダブルクリック / Enter）。
 /// ネイティブ ListView の `NM_DBLCLK` / `NM_RETURN` 相当。
 fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usize) {
@@ -604,5 +709,228 @@ fn handle_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
         // 元フォルダー名 (target_name) は prepare_go_up が自動設定する。
         // 描画・履歴登録・ツリー同期は handle_list_dir_complete で実行される。
         NavigationController::navigate_go_up(state, window, pane_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::itemviews::item_list_view::ILVN_MIDDLE_CLICK;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::tests::mocks::MockListView;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::UI::Controls::NMHDR;
+
+    fn item(name: &str, file_type: FileType) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{name}")),
+            file_type,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// アクティブタブへ `items` を積んだ `MockListView` を差し込み、中クリックの保留値を
+    /// 仕込むためのハンドルを返す（`Box<dyn ...>` へ入れた後は中を覗けないため）。
+    fn attach_list(state: &mut WindowState, items: Vec<FileItem>) -> Arc<Mutex<Option<usize>>> {
+        let mock = MockListView::new();
+        *mock.item_count.lock().unwrap() = items.len() as i32;
+        *mock.model_items.lock().unwrap() = items;
+        let pending = mock.pending_middle_click.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        pending
+    }
+
+    /// 実際の `WM_NOTIFY` 経路で通知を送る（入口の配線まで含めて見るため、ハンドラーを直接
+    /// 叩かない）。
+    fn send(state: &mut WindowState, code: u32) {
+        let nmhdr = NMHDR {
+            hwndFrom: HWND(std::ptr::null_mut()),
+            idFrom: crate::presentation::constants::id::LIST_VIEW as usize,
+            code,
+        };
+        let lparam = LPARAM(&nmhdr as *const NMHDR as isize);
+        unsafe {
+            handle(state, HWND(std::ptr::null_mut()), lparam, &nmhdr, code);
+        }
+    }
+
+    fn tab_urls(state: &WindowState) -> Vec<String> {
+        state.ui.pane_manager.panes[0]
+            .tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().to_canonical_url())
+            .collect()
+    }
+
+    /// フォルダー行の中クリックはバックグラウンドの新規タブを開く（#1418）。
+    #[test]
+    fn middle_clicking_a_folder_opens_a_background_tab() {
+        let mut state = create_test_state();
+        let pending = attach_list(&mut state, vec![item("docs", FileType::Directory)]);
+        *pending.lock().unwrap() = Some(0);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        let urls = tab_urls(&state);
+        assert_eq!(urls.len(), 2, "タブが 1 枚増えるべき: {urls:?}");
+        assert!(
+            urls[1].to_lowercase().contains("docs"),
+            "増えたタブは中クリックしたフォルダーを指すべき: {urls:?}"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            "表示中のタブは切り替わらない"
+        );
+    }
+
+    /// フォルダー以外（ファイル・`..`・書庫）では何も起きない。フォルダー限定にしていないと、
+    /// ファイルの上での中クリックが開けない場所のタブを増やす。
+    #[test]
+    fn middle_clicking_a_non_folder_row_opens_nothing() {
+        for file_type in [FileType::File, FileType::ParentDir, FileType::Archive] {
+            let mut state = create_test_state();
+            let pending = attach_list(&mut state, vec![item("x", file_type)]);
+            *pending.lock().unwrap() = Some(0);
+
+            send(&mut state, ILVN_MIDDLE_CLICK);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                1,
+                "{file_type:?} の行ではタブを増やさない"
+            );
+        }
+    }
+
+    /// 疑似ルートの合成リスティング（`cloud://` 等）は対象外。項目パスを通常の連結で解決
+    /// できず、未ログインならログイン確認モーダルへ落ちる経路がある（スプリング遷移 #902 と
+    /// 同じ [`synthetic_listing`] を共有している）。
+    #[test]
+    fn middle_clicking_inside_a_synthetic_listing_opens_nothing() {
+        let mut state = create_test_state();
+        let cloud_root = VirtualPath::from_physical(PathBuf::from(
+            crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH,
+        ));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(cloud_root);
+        let pending = attach_list(&mut state, vec![item("OneDrive", FileType::Directory)]);
+        *pending.lock().unwrap() = Some(0);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            1,
+            "合成リスティングではタブを増やさない"
+        );
+    }
+
+    /// 一覧の現在地と、`path` を持つフォルダー行 1 件を据える（検索結果の検証用）。
+    fn attach_listing_at(
+        state: &mut WindowState,
+        current: VirtualPath,
+        name: &str,
+        path: &str,
+    ) -> Arc<Mutex<Option<usize>>> {
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(current);
+        let hit = FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        attach_list(state, vec![hit])
+    }
+
+    /// **クラウド基底の検索結果（#652）では行の実体パスをそのまま使う**（PR#1710 レビュー P2）。
+    ///
+    /// `child_for_listing_item` の「絶対パスならそのまま」は `Path::is_absolute()` 判定なので、
+    /// URL 形式の行は相対名として扱われ `Search::join` → `base.join(表示名)` へ落ちる。基点
+    /// `/Work` の検索で `/Work/Sub/Hit` を見つけたのに `/Work/Hit` を開いてしまう型の取り違え。
+    #[test]
+    fn middle_clicking_a_cloud_search_hit_opens_the_row_location() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let base = VirtualPath::from_string("https://www.dropbox.com/home/Work");
+        let pending = attach_listing_at(
+            &mut state,
+            VirtualPath::Search {
+                base: Box::new(base.clone()),
+                query: SearchQuery::new("Hit"),
+            },
+            "Hit",
+            "https://www.dropbox.com/home/Work/Sub/Hit",
+        );
+        *pending.lock().unwrap() = Some(0);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        let opened = state.ui.pane_manager.panes[0].tabs[1]
+            .navigator
+            .get_current_path()
+            .clone();
+        assert_eq!(
+            opened,
+            VirtualPath::from_string("https://www.dropbox.com/home/Work/Sub/Hit"),
+            "検索結果の行が指す実体（サブフォルダー配下）を開くべき。base への連結へ落ちると \
+             `.../Work/Hit` になる"
+        );
+        assert_ne!(
+            opened,
+            base.join("Hit"),
+            "基点への連結（`Search::join`）に落ちている"
+        );
+    }
+
+    /// ローカル基底の検索も同じ 1 本の規則で通る（従来は `Path::is_absolute()` 側で通っていた）。
+    #[test]
+    fn middle_clicking_a_local_search_hit_opens_the_row_location() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let pending = attach_listing_at(
+            &mut state,
+            VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\Work"))),
+                query: SearchQuery::new("Hit"),
+            },
+            "Hit",
+            r"C:\Work\Sub\Hit",
+        );
+        *pending.lock().unwrap() = Some(0);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .get_current_path(),
+            &VirtualPath::from_physical(PathBuf::from(r"C:\Work\Sub\Hit"))
+        );
+    }
+
+    /// 行に当たらなかった中クリック（保留値が無い）では何も起きない。
+    #[test]
+    fn middle_click_without_a_target_row_opens_nothing() {
+        let mut state = create_test_state();
+        attach_list(&mut state, vec![item("docs", FileType::Directory)]);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
     }
 }
