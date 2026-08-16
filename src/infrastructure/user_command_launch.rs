@@ -41,6 +41,13 @@ const SPACE: u16 = b' ' as u16;
 pub struct MacroValues {
     /// カーソル項目のフルパス（`$F` / `$N`）。無ければ `None`。
     pub focused: Option<PathBuf>,
+    /// `$N` に使う名前を**呼び出し側が明示する**ときの値（#1735）。未設定なら
+    /// [`focused`](Self::focused) の `file_name()` から作る。
+    ///
+    /// ツリーのドライブルート（`C:\`）のように、**対象としては正当なのに `file_name()` が
+    /// `None` になる**ものがあるため。パスから機械的に導けない名前を知っているのは、その
+    /// ノードを選んだ側だけである（一覧の項目は必ず名前を持つので供給しない）。
+    pub focused_name: Option<OsString>,
     /// アクティブペインのカレントフォルダー（`$D`）。
     pub current_dir: Option<PathBuf>,
     /// チェック項目すべて（`$MF`）。未チェックならカーソル項目 1 件が入る。
@@ -66,14 +73,18 @@ impl MacroValues {
     fn values(&self, command_macro: CommandMacro) -> Vec<OsString> {
         match command_macro {
             CommandMacro::FullPath => self.one(self.focused.as_deref()),
-            // 名前だけ（拡張子込み）。ドライブ直下のように親を持たないパスでは
-            // `file_name()` が `None` になるので、そのときは値なし扱いにする。
-            CommandMacro::Name => self.one(
-                self.focused
-                    .as_deref()
-                    .and_then(Path::file_name)
-                    .map(Path::new),
-            ),
+            // 名前だけ（拡張子込み）。呼び出し側が名前を明示していればそれを使い、
+            // 無ければパスから作る。ドライブ直下のように親を持たないパスでは `file_name()` が
+            // `None` になるので、明示も無ければ値なし扱いにする（#867 / #1735）。
+            CommandMacro::Name => match &self.focused_name {
+                Some(name) => vec![name.clone()],
+                None => self.one(
+                    self.focused
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .map(Path::new),
+                ),
+            },
             CommandMacro::Dir => self.one(self.current_dir.as_deref()),
             CommandMacro::Marked => self
                 .marked
@@ -240,6 +251,7 @@ mod tests {
                 PathBuf::from(r"C:\work\b c.txt"),
             ],
             other_pane: Some(PathBuf::from(r"D:\backup")),
+            ..Default::default()
         }
     }
 
@@ -400,6 +412,10 @@ mod tests {
     }
 
     /// ドライブ直下（`C:\`）が対象でも引用規則を通る。`$N` は名前を持たないので値なし。
+    ///
+    /// **これは「パスから名前を導けない」ことの規定**であって、「ドライブルートでは `$N` を
+    /// 使えない」という規定ではない。名前を知っている側が
+    /// [`MacroValues::focused_name`] で供給すればそちらが勝つ（#1735。下のテスト）。
     #[test]
     fn drive_roots_have_no_name_but_still_expand_as_a_path() {
         let values = MacroValues {
@@ -413,6 +429,35 @@ mod tests {
         assert_eq!(
             command_line_for("tool.exe", &parse_template("$N"), &values),
             Err(MissingMacro(CommandMacro::Name))
+        );
+    }
+
+    /// 明示された名前は `file_name()` より優先される（#1735）。
+    ///
+    /// ツリーのドライブルートのように、対象としては正当なのにパスから名前を導けないものを
+    /// 呼び出し側が救うための経路。これが無いと、`$N` を使う登録がドライブノードでだけ
+    /// 「値が取れない」で止まる。
+    #[test]
+    fn an_explicit_name_wins_over_the_path() {
+        let values = MacroValues {
+            focused: Some(PathBuf::from(r"C:\")),
+            focused_name: Some(OsString::from("C:")),
+            ..Default::default()
+        };
+        assert_eq!(
+            text(&command_line_for("tool.exe", &parse_template("$N"), &values).unwrap()),
+            r#""tool.exe" "C:""#
+        );
+
+        // 名前を持つ対象でも、明示された値が勝つ（供給側が 1 か所で決められる）。
+        let renamed = MacroValues {
+            focused: Some(PathBuf::from(r"C:\work\a.txt")),
+            focused_name: Some(OsString::from("表示名")),
+            ..Default::default()
+        };
+        assert_eq!(
+            text(&command_line_for("tool.exe", &parse_template("$N"), &renamed).unwrap()),
+            r#""tool.exe" "表示名""#
         );
     }
 }

@@ -430,8 +430,32 @@ impl UserCommandController {
         MacroValues {
             focused: node.clone(),
             current_dir: node.clone(),
+            focused_name: node.as_deref().and_then(Self::node_name),
             marked: node.into_iter().collect(),
             other_pane: Self::other_pane_dir(state, pane_index),
+        }
+    }
+
+    /// ツリーノードの `$N`（名前）。
+    ///
+    /// **`file_name()` だけでは足りない**（PR #1740 レビュー P2）。ツリーはドライブルート
+    /// （`C:\`）やネットワーク共有のルート（`\\server\share`）を**選べるノードとして持つ**が、
+    /// これらの `Path::file_name()` は `None` である。一覧では対象が必ず listing の中の項目
+    /// なのでこの穴に落ちず、#867 の「ドライブ直下は名前なし」はそのままでよかった。
+    /// 落ちたままにすると、`$N` を使う登録がドライブノードでだけ「値が取れない」で止まる
+    /// ——ローカルの実体はあり `$F` / `$D` は埋まっているので、利用者からは理由が見えない。
+    ///
+    /// 名前が取れないときは**接頭辞**（`Component::Prefix`）を使う。`C:\` なら `C:`、
+    /// UNC 共有なら `\\server\share` で、どちらもその根を OS がそう書く形そのもの。
+    fn node_name(path: &std::path::Path) -> Option<std::ffi::OsString> {
+        use std::path::Component;
+
+        if let Some(name) = path.file_name() {
+            return Some(name.to_os_string());
+        }
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_os_string()),
+            _ => None,
         }
     }
 
@@ -513,6 +537,9 @@ impl UserCommandController {
             focused,
             current_dir,
             marked,
+            // 一覧の項目は必ず名前を持つ（listing の中身なので `file_name()` が取れる）ため、
+            // `$N` はパスから導かせる。名前を明示するのはツリー起点だけ（#1735）。
+            focused_name: None,
             // 逆ペインは 2 ペイン表示のときだけ。こちらもローカルの実体フォルダーに限る。
             other_pane: Self::other_pane_dir(state, pane_index),
         }
@@ -1330,6 +1357,51 @@ mod tests {
                 "{desc}: マクロを使う登録は「ローカル限定」で止まる"
             );
         }
+    }
+
+    /// ドライブルートのノードでも `$N` が埋まる（PR #1740 レビュー P2）。
+    ///
+    /// ツリーは `C:\` を**選べるノードとして持つ**が `Path::file_name()` は `None` なので、
+    /// パス任せにすると `$N` を使う登録がドライブノードでだけ `Missing(Name)` で止まる
+    /// ——ローカルの実体はあり `$F` / `$D` は埋まっているため、利用者には理由が見えない。
+    /// 一覧起点（項目は必ず名前を持つ）でこの穴に落ちないことも対で押さえる。
+    #[test]
+    fn a_drive_root_node_still_supplies_a_name() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$N")]);
+
+        let values = UserCommandController::macro_values(&state, 0, &tree_node("C:\\"));
+        assert_eq!(
+            values.focused,
+            Some(PathBuf::from("C:\\")),
+            "$F はドライブルートそのもの"
+        );
+        assert_eq!(
+            values.focused_name,
+            Some(std::ffi::OsString::from("C:")),
+            "$N は接頭辞から作る（`file_name()` は None）"
+        );
+        assert!(
+            matches!(
+                action_at_for(&state, 0, &tree_node("C:\\")),
+                Some(RunAction::Launch(_))
+            ),
+            "$N を使う登録がドライブノードで止まってはならない"
+        );
+
+        // UNC 共有のルートも同じ（`\\server\share` に `file_name()` は無い）。
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0, &tree_node("\\\\server\\share"))
+                .focused_name,
+            Some(std::ffi::OsString::from("\\\\server\\share"))
+        );
+
+        // 名前を持つノードは従来どおりパス由来（明示しても値がずれない）。
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0, &tree_node("C:\\work\\proj"))
+                .focused_name,
+            Some(std::ffi::OsString::from("proj"))
+        );
     }
 
     /// ローカルノードなら、埋まらなかったマクロを名指しする（「ローカル限定」ではない）。
