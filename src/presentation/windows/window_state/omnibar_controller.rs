@@ -433,7 +433,7 @@ impl OmnibarController {
             .add_icon_item(
                 CMD_OTHER_PANE,
                 &crate::fl!("menu-open-in-other-pane"),
-                glyph::FOLDER,
+                glyph::DUAL_PANE,
             );
 
         let cmd = builder.show_popup(window, x, y);
