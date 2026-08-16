@@ -11,7 +11,9 @@
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::ItemModel;
 use crate::application::name_matcher::NameMatcher;
-use crate::presentation::itemviews::selection_manager::{SelectionManager, SelectionSnapshot};
+use crate::presentation::itemviews::selection_manager::{
+    ItemChanges, SelectionManager, SelectionSnapshot,
+};
 
 /// フォーカス移動を伴うキー入力の抽象。ビューが仮想キーコードから変換する。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -37,25 +39,10 @@ pub enum NavKey {
 /// 入力処理の結果。ビューはこれを見て再描画とスクロール追従を行う。
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct InputOutcome {
-    /// 再描画が必要か。
-    pub repaint: bool,
+    /// 描き直す範囲（#1695）。**表示が変わった項目だけ**か、全面か、不要か。
+    pub repaint: ItemChanges,
     /// 可視範囲に収めたいインデックス（あれば）。
     pub ensure_visible: Option<usize>,
-}
-
-impl InputOutcome {
-    /// 何も起きなかった（再描画もスクロールも不要）。
-    fn none() -> Self {
-        Self::default()
-    }
-
-    /// `index` を選択操作した直後の標準的な結果（再描画＋可視追従）。
-    fn changed(index: usize) -> Self {
-        Self {
-            repaint: true,
-            ensure_visible: Some(index),
-        }
-    }
 }
 
 /// `..`（親フォルダー）は表示順 0 にのみ現れる前提で、チェック保護対象かを判定する。
@@ -72,6 +59,26 @@ pub(crate) fn is_protected(model: &dyn ItemModel, index: usize) -> bool {
 pub struct ItemListController;
 
 impl ItemListController {
+    /// 選択操作 `op` を、**表示が変わった項目を記録しながら**実行する（#1695）。`op` が返した
+    /// インデックスがそのまま [`InputOutcome::ensure_visible`] になる（不要なら `None`）。
+    ///
+    /// [`InputOutcome`] を返す経路は**すべてここを通す**。どの項目の見た目が変わるかを知って
+    /// いるのは [`SelectionManager`] のミューテーターなので、記録もそちらに置いてある
+    /// （[`SelectionManager::track_changes`]）。ここで囲うだけにしておけば、分岐が増えても
+    /// 「記録し忘れ」が起きない——分岐ごとに集合を書き起こす形だと、忘れても症状は
+    /// 「古いハイライトが画面に残る」だけで、単体テストは緑のまま通る。
+    fn tracked(
+        sel: &mut SelectionManager,
+        op: impl FnOnce(&mut SelectionManager) -> Option<usize>,
+    ) -> InputOutcome {
+        sel.track_changes();
+        let ensure_visible = op(sel);
+        InputOutcome {
+            repaint: sel.take_changes(),
+            ensure_visible,
+        }
+    }
+
     /// 行（アイコン・ラベル領域）のクリック。修飾キーで単独 / トグル / 範囲を切り替える。
     ///
     /// Shift / Ctrl クリックではハイライト選択に**チェックマークも連動**させる（#600）。
@@ -89,33 +96,35 @@ impl ItemListController {
         ctrl: bool,
         shift: bool,
     ) -> InputOutcome {
-        if shift {
-            sel.select_range_to(index);
-            // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。
-            sel.clear_checks();
-            for i in sel.selected_indices() {
-                if !is_protected(model, i) {
-                    sel.set_checked(i, true);
-                }
-            }
-        } else if ctrl {
-            sel.toggle_select(index);
-            if sel.is_selected(index) {
-                // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
-                // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
+        Self::tracked(sel, |sel| {
+            if shift {
+                sel.select_range_to(index);
+                // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。
+                sel.clear_checks();
                 for i in sel.selected_indices() {
                     if !is_protected(model, i) {
                         sel.set_checked(i, true);
                     }
                 }
+            } else if ctrl {
+                sel.toggle_select(index);
+                if sel.is_selected(index) {
+                    // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
+                    // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
+                    for i in sel.selected_indices() {
+                        if !is_protected(model, i) {
+                            sel.set_checked(i, true);
+                        }
+                    }
+                } else {
+                    // 選択解除した行はチェックも外す。
+                    sel.set_checked(index, false);
+                }
             } else {
-                // 選択解除した行はチェックも外す。
-                sel.set_checked(index, false);
+                sel.select_single(index);
             }
-        } else {
-            sel.select_single(index);
-        }
-        InputOutcome::changed(index)
+            Some(index)
+        })
     }
 
     /// チェックボックス領域のクリック。`..` 以外で、行を単独選択しつつチェックを反転する。
@@ -127,22 +136,23 @@ impl ItemListController {
         model: &dyn ItemModel,
         index: usize,
     ) -> InputOutcome {
-        if is_protected(model, index) {
-            return InputOutcome::none();
-        }
-        sel.select_single(index);
-        sel.toggle_check(index);
-        InputOutcome::changed(index)
+        Self::tracked(sel, |sel| {
+            if is_protected(model, index) {
+                return None;
+            }
+            sel.select_single(index);
+            sel.toggle_check(index);
+            Some(index)
+        })
     }
 
     /// 余白（行のない領域）のクリック。ハイライト選択とチェックをすべて解除する。
     pub fn on_empty_click(sel: &mut SelectionManager) -> InputOutcome {
-        sel.clear_selection();
-        sel.clear_checks();
-        InputOutcome {
-            repaint: true,
-            ensure_visible: None,
-        }
+        Self::tracked(sel, |sel| {
+            sel.clear_selection();
+            sel.clear_checks();
+            None
+        })
     }
 
     /// ラバーバンド（余白からのドラッグ矩形）による選択（#838）。`rect_indices` は
@@ -166,37 +176,36 @@ impl ItemListController {
         rect_indices: &[usize],
         base: Option<&SelectionSnapshot>,
     ) -> InputOutcome {
-        // ハイライト選択: 加算なら開始時点との和、置換なら矩形のみ。
-        let mut selected = rect_indices.to_vec();
-        if let Some(base) = base {
-            selected.extend(base.selected.iter().copied());
-        }
-        sel.replace_selection(selected);
-
-        // チェックも同じ規則で作り直す（加算のベースは開始時点のチェック集合）。
-        sel.clear_checks();
-        if let Some(base) = base {
-            for &i in &base.checked {
-                sel.set_checked(i, true);
+        Self::tracked(sel, |sel| {
+            // ハイライト選択: 加算なら開始時点との和、置換なら矩形のみ。
+            let mut selected = rect_indices.to_vec();
+            if let Some(base) = base {
+                selected.extend(base.selected.iter().copied());
             }
-        }
-        for &i in rect_indices {
-            if !is_protected(model, i) {
-                sel.set_checked(i, true);
-            }
-        }
+            sel.replace_selection(selected);
 
-        match rect_indices.first() {
-            Some(&first) => sel.set_focus(first),
-            // 矩形が空になった無修飾ドラッグは余白クリックと同じ状態（選択もフォーカスも無し）へ。
-            // 加算中は開始時点のフォーカスを保つ。
-            None if base.is_none() => sel.clear_selection(),
-            None => {}
-        }
-        InputOutcome {
-            repaint: true,
-            ensure_visible: None,
-        }
+            // チェックも同じ規則で作り直す（加算のベースは開始時点のチェック集合）。
+            sel.clear_checks();
+            if let Some(base) = base {
+                for &i in &base.checked {
+                    sel.set_checked(i, true);
+                }
+            }
+            for &i in rect_indices {
+                if !is_protected(model, i) {
+                    sel.set_checked(i, true);
+                }
+            }
+
+            match rect_indices.first() {
+                Some(&first) => sel.set_focus(first),
+                // 矩形が空になった無修飾ドラッグは余白クリックと同じ状態（選択もフォーカスも無し）へ。
+                // 加算中は開始時点のフォーカスを保つ。
+                None if base.is_none() => sel.clear_selection(),
+                None => {}
+            }
+            None
+        })
     }
 
     /// 矢印・Home・End・PageUp/Down によるフォーカス移動。
@@ -212,69 +221,79 @@ impl ItemListController {
         page_rows: usize,
         columns: usize,
     ) -> InputOutcome {
-        let count = sel.count();
-        if count == 0 {
-            return InputOutcome::none();
-        }
-        let last = count - 1;
-        let page = page_rows.max(1);
-        let cols = columns.max(1);
-        // フォーカス未確定（empty クリック後など）からの最初の方向キーは先頭/末尾へ向かう。
-        // 相対移動キーは「先頭の手前」を起点とみなし row 0 を選ぶ（現行ネイティブ LV と同じ）。
-        let target = match key {
-            NavKey::Home => 0,
-            NavKey::End => last,
-            NavKey::Up => sel.current().map_or(0, |c| c.saturating_sub(cols)),
-            NavKey::Down => sel.current().map_or(0, |c| (c + cols).min(last)),
-            NavKey::Left => sel.current().map_or(0, |c| c.saturating_sub(1)),
-            NavKey::Right => sel.current().map_or(0, |c| (c + 1).min(last)),
-            NavKey::PageUp => sel.current().map_or(0, |c| c.saturating_sub(page * cols)),
-            NavKey::PageDown => sel.current().map_or(0, |c| (c + page * cols).min(last)),
-        };
-        sel.move_to(target, shift);
-        InputOutcome::changed(target)
+        Self::tracked(sel, |sel| {
+            let count = sel.count();
+            if count == 0 {
+                return None;
+            }
+            let last = count - 1;
+            let page = page_rows.max(1);
+            let cols = columns.max(1);
+            // フォーカス未確定（empty クリック後など）からの最初の方向キーは先頭/末尾へ向かう。
+            // 相対移動キーは「先頭の手前」を起点とみなし row 0 を選ぶ（現行ネイティブ LV と同じ）。
+            let target = match key {
+                NavKey::Home => 0,
+                NavKey::End => last,
+                NavKey::Up => sel.current().map_or(0, |c| c.saturating_sub(cols)),
+                NavKey::Down => sel.current().map_or(0, |c| (c + cols).min(last)),
+                NavKey::Left => sel.current().map_or(0, |c| c.saturating_sub(1)),
+                NavKey::Right => sel.current().map_or(0, |c| (c + 1).min(last)),
+                NavKey::PageUp => sel.current().map_or(0, |c| c.saturating_sub(page * cols)),
+                NavKey::PageDown => sel.current().map_or(0, |c| (c + page * cols).min(last)),
+            };
+            sel.move_to(target, shift);
+            Some(target)
+        })
+    }
+
+    /// 行き先が幾何から決まっているフォーカス移動（#1291 のグリッド・グループ表示）。
+    ///
+    /// [`Self::on_nav`] が可視 index の算術で行き先を出すのに対し、こちらは呼び出し側
+    /// （`Layouter`）が解いた `target` をそのまま適用する。**選択状態を変える経路を
+    /// コントローラーへ寄せるため**にここへ置く——ビュー側で `SelectionManager` を直接
+    /// 触ると [`Self::tracked`] の囲いから外れ、変更の記録が漏れる（#1695）。
+    pub fn on_move_to(sel: &mut SelectionManager, target: usize, shift: bool) -> InputOutcome {
+        Self::tracked(sel, |sel| {
+            sel.move_to(target, shift);
+            Some(target)
+        })
     }
 
     /// Space。フォーカス行のチェックを反転し（`..` は不可）、フォーカスを次行へ送る。
     ///
     /// 現行 `handle_space_key` と等価: チェックを切り替えてから 1 行下を単独選択する。
     pub fn on_space(sel: &mut SelectionManager, model: &dyn ItemModel) -> InputOutcome {
-        let Some(index) = sel.current() else {
-            return InputOutcome::none();
-        };
-        if is_protected(model, index) {
-            return InputOutcome::none();
-        }
-        sel.toggle_check(index);
-        let next = index + 1;
-        if next < sel.count() {
-            sel.select_single(next);
-            InputOutcome::changed(next)
-        } else {
-            InputOutcome {
-                repaint: true,
-                ensure_visible: None,
+        Self::tracked(sel, |sel| {
+            let index = sel.current()?;
+            if is_protected(model, index) {
+                return None;
             }
-        }
+            sel.toggle_check(index);
+            let next = index + 1;
+            if next < sel.count() {
+                sel.select_single(next);
+                return Some(next);
+            }
+            None
+        })
     }
 
     /// Ctrl+A（全選択トグル）。1 つでもチェックがあれば全解除、無ければ `..` 以外を全チェック。
     ///
     /// 現行 `handle_home_key`（`has_any_checked` で反転）と等価。
     pub fn on_toggle_check_all(sel: &mut SelectionManager, model: &dyn ItemModel) -> InputOutcome {
-        if sel.has_any_checked() {
-            sel.clear_checks();
-        } else {
-            for index in 0..sel.count() {
-                if !is_protected(model, index) {
-                    sel.set_checked(index, true);
+        Self::tracked(sel, |sel| {
+            if sel.has_any_checked() {
+                sel.clear_checks();
+            } else {
+                for index in 0..sel.count() {
+                    if !is_protected(model, index) {
+                        sel.set_checked(index, true);
+                    }
                 }
             }
-        }
-        InputOutcome {
-            repaint: true,
-            ensure_visible: None,
-        }
+            None
+        })
     }
 
     /// 全チェック / 全チェック解除（トグルではない）。`..` は常にチェックしない。
@@ -1009,7 +1028,7 @@ mod tests {
         assert_eq!(
             outcome,
             InputOutcome {
-                repaint: true,
+                repaint: ItemChanges::Items(vec![2, 3, 4]),
                 ensure_visible: None
             }
         );
@@ -1246,5 +1265,88 @@ mod tests {
             &paths_of(&["C:\\", "C:\\dir\\a.txt"]),
         );
         assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    // ─── 再描画の範囲（#1695） ─────────────────────────────────────
+    //
+    // 集合そのものの正しさは `SelectionManager` の総当たりテストが持つ。ここは
+    // **入力 1 回ぶんが `InputOutcome` に載って出てくる**ことと、絞れない入力が全面へ
+    // 倒れることを固定する。
+
+    #[test]
+    fn nav_repaints_only_the_two_rows_involved() {
+        let (mut sel, _m) = setup(200);
+        sel.select_single(10);
+        let out = ItemListController::on_nav(&mut sel, NavKey::Down, false, 3, 1);
+        // 矢印キー 1 打鍵で描き直すのは移動元と移動先だけ。
+        assert_eq!(out.repaint, ItemChanges::Items(vec![10, 11]));
+    }
+
+    #[test]
+    fn grid_group_nav_repaints_only_the_two_cells_involved() {
+        let (mut sel, _m) = setup(200);
+        sel.select_single(10);
+        // 行き先を幾何から解いて渡す経路（#1291）も同じ器に載る。
+        let out = ItemListController::on_move_to(&mut sel, 16, false);
+        assert_eq!(out.repaint, ItemChanges::Items(vec![10, 16]));
+    }
+
+    #[test]
+    fn a_wide_shift_range_repaints_everything() {
+        let (mut sel, _m) = setup(500);
+        sel.select_single(0);
+        let out = ItemListController::on_nav(&mut sel, NavKey::End, true, 3, 1);
+        // 上限を超える範囲拡張は全面へ倒す（判定は `SelectionManager` の記録器 1 か所）。
+        assert_eq!(out.repaint, ItemChanges::Full);
+    }
+
+    #[test]
+    fn a_narrow_shift_range_still_repaints_only_that_range() {
+        let (mut sel, _m) = setup(500);
+        sel.select_single(0);
+        let out = ItemListController::on_nav(&mut sel, NavKey::Down, true, 3, 1);
+        assert_eq!(out.repaint, ItemChanges::Items(vec![0, 1]));
+    }
+
+    #[test]
+    fn empty_click_repaints_the_rows_it_cleared() {
+        let (mut sel, m) = setup(100);
+        ItemListController::on_row_click(&mut sel, &m, 4, false, false);
+        let out = ItemListController::on_empty_click(&mut sel);
+        assert_eq!(out.repaint, ItemChanges::Items(vec![4]));
+    }
+
+    #[test]
+    fn an_input_that_changes_nothing_repaints_nothing() {
+        let (mut sel, m) = setup(100);
+        // `..`（表示順 0）のチェックボックスは操作できないので描き直すものが無い。
+        let out = ItemListController::on_checkbox_click(&mut sel, &m, 0);
+        assert_eq!(out.repaint, ItemChanges::None);
+        assert_eq!(out.ensure_visible, None);
+        // 空の一覧での矢印キーも同じ。
+        let (mut empty, _m) = setup(0);
+        let out = ItemListController::on_nav(&mut empty, NavKey::Down, false, 3, 1);
+        assert_eq!(out.repaint, ItemChanges::None);
+    }
+
+    #[test]
+    fn toggle_check_all_repaints_per_row_in_a_small_folder_and_fully_in_a_large_one() {
+        let (mut small, m) = setup(4);
+        let out = ItemListController::on_toggle_check_all(&mut small, &m);
+        // `..` を除く 3 行。
+        assert_eq!(out.repaint, ItemChanges::Items(vec![1, 2, 3]));
+
+        let (mut large, m) = setup(500);
+        let out = ItemListController::on_toggle_check_all(&mut large, &m);
+        assert_eq!(out.repaint, ItemChanges::Full);
+    }
+
+    #[test]
+    fn space_repaints_the_toggled_row_and_the_next_one() {
+        let (mut sel, m) = setup(100);
+        sel.select_single(1);
+        let out = ItemListController::on_space(&mut sel, &m);
+        // チェックを反転した行と、フォーカスが移った次の行。
+        assert_eq!(out.repaint, ItemChanges::Items(vec![1, 2]));
     }
 }

@@ -31,7 +31,7 @@ use crate::presentation::itemviews::layouter::{
     ColumnSpec, GridMetrics, GridSpot, GroupLayout, LayoutMetrics, LayoutMode, Layouter, Rect,
     RowKind,
 };
-use crate::presentation::itemviews::selection_manager::SelectionManager;
+use crate::presentation::itemviews::selection_manager::{ItemChanges, SelectionManager};
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{FileOperationController, WindowState};
@@ -2741,6 +2741,28 @@ fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
     }
 }
 
+/// 選択・フォーカスの変更（#1695）を無効化へ落とす。**表示が変わった項目の矩形だけ**を
+/// `InvalidateRect` し、全面へ倒れているときだけクライアント全体を無効化する。
+///
+/// 項目の矩形へ余裕（`renderer::overlay_bleed`）は足さない。矩形の外へはみ出して描かれるのは
+/// 隅バッジ（#887）だけで、**それは描く側の門番 `item_touches` が項目に余裕を足して判定する**
+/// ため、隣の項目のバッジはこの矩形に掛かった時点で描き直される。両側で足すと、グリッドでは
+/// 1 セルの無効化が周囲 8 セルを巻き込むぶんだけ無駄になる。選択の面・選択枠・フォーカス枠は
+/// いずれも行/セル矩形の内側に収まる（`renderer::draw_rows` の `bg`）。
+fn invalidate_changes(hwnd: HWND, state: &ViewState, changes: &ItemChanges) {
+    match changes {
+        ItemChanges::None => {}
+        ItemChanges::Items(items) => {
+            for &index in items {
+                invalidate_item(hwnd, state, index);
+            }
+        }
+        ItemChanges::Full => unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        },
+    }
+}
+
 /// [`invalidate_item`] が渡す矩形。空（面積 0）になるなら `None`。
 ///
 /// `InvalidateRect` から切り離してあるのは、**空矩形が黙って無視される**ため。幾何を間違えても
@@ -2960,21 +2982,40 @@ fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
 /// PageDown・矢印移動の `ensure_visible`／`select_node` 等）で hover をカーソル直下へ追従させる
 /// ため、ここで一元的に hit-test し直す。カーソルがビュー外なら hover をクリアする（#731 レビュー）。
 fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
-    sync_scroll_pos_inner(hwnd, state, None);
+    sync_scroll_pos_inner(hwnd, state, None, &ItemChanges::Full);
 }
 
 /// スクロールだけが変わった経路（ホイール／スクロールバー／端ホバーの自動スクロール）用（#1661）。
 ///
-/// 既存画素を移動量ぶんずらし、露出した帯だけを無効化する。**この口を使えるのは「他に映すものが
-/// 無い」経路だけ**で、選択やフォーカスも一緒に変えた呼び出し元は [`sync_scroll_pos`] のまま
-/// にする——`apply_outcome` のように、変更の再描画をこの関数の全面無効化へ委ねているため。
+/// 既存画素を移動量ぶんずらし、露出した帯だけを無効化する。他に映すものがある経路は
+/// [`sync_scroll_pos_changed`] を使う。
 fn sync_scroll_pos_scrolled(hwnd: HWND, state: &mut ViewState, prev_offset: i32) {
-    sync_scroll_pos_inner(hwnd, state, Some(prev_offset));
+    sync_scroll_pos_inner(hwnd, state, Some(prev_offset), &ItemChanges::None);
 }
 
-/// [`sync_scroll_pos`] と [`sync_scroll_pos_scrolled`] の本体。`prev_offset` があれば画素ずらしを
-/// 試し、無い／ずらせないなら全面を無効化する。
-fn sync_scroll_pos_inner(hwnd: HWND, state: &mut ViewState, prev_offset: Option<i32>) {
+/// 選択・フォーカスの変更でスクロールも動いたコマ（#1695）。
+///
+/// 画素ずらし（#1661）に**変わった項目の無効化**を重ねる。#1661 はこの経路を全面のまま
+/// 残していた——`apply_outcome` が変更の再描画を [`sync_scroll_pos`] の全面無効化へ委ねており、
+/// 画素ずらしだけに替えると露出した帯の外にある変更（＝移動元の行のハイライト解除）が
+/// 映らなくなるためで、`changes` が来るようになった今はその 2 つを重ねればよい。
+fn sync_scroll_pos_changed(
+    hwnd: HWND,
+    state: &mut ViewState,
+    prev_offset: i32,
+    changes: &ItemChanges,
+) {
+    sync_scroll_pos_inner(hwnd, state, Some(prev_offset), changes);
+}
+
+/// [`sync_scroll_pos`] 系 3 経路の本体。`prev_offset` があれば画素ずらしを試し、ずらせたら
+/// `changes` のぶんだけを、ずらせないなら全面を無効化する。
+fn sync_scroll_pos_inner(
+    hwnd: HWND,
+    state: &mut ViewState,
+    prev_offset: Option<i32>,
+    changes: &ItemChanges,
+) {
     let si = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
         fMask: SIF_POS,
@@ -2987,8 +3028,15 @@ fn sync_scroll_pos_inner(hwnd: HWND, state: &mut ViewState, prev_offset: Option<
     // **画素をずらすのは hover の追従より前**（#1661）。`apply_hot` は変化した項目だけを無効化
     // するが、その矩形は既にスクロール後の座標で採られている。後から `ScrollWindowEx` を呼ぶと
     // 更新領域まで**もう一度**ずらされ、hover の描き直しが 1 スクロールぶん外れた位置に出る。
-    let shifted = prev_offset.is_some_and(|prev| renderer::scroll_pixels(hwnd, state, prev));
-    if !shifted {
+    //
+    // どのみち全面を描き直すコマではずらさない（ずらした画素をそのまま捨てるため）。これは
+    // **速さのためだけの分岐**で、判定を誤っても下の全面無効化へ倒れる——「ずらしてよいか」の
+    // 門番は `renderer::scroll_shift` 1 か所のままである（#1661）。
+    let shifted = !matches!(changes, ItemChanges::Full)
+        && prev_offset.is_some_and(|prev| renderer::scroll_pixels(hwnd, state, prev));
+    if shifted {
+        invalidate_changes(hwnd, state, changes);
+    } else {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
