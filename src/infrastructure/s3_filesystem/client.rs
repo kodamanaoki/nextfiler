@@ -22,7 +22,7 @@
 //! [`UNSIGNED_PAYLOAD`](super::sigv4::UNSIGNED_PAYLOAD) は使わない。
 
 use crate::domain::error::AppError;
-use crate::infrastructure::http_client::ensure_crypto_provider;
+use crate::infrastructure::http_client;
 use crate::infrastructure::s3_filesystem::error::{map_error_response, map_reqwest_error};
 use crate::infrastructure::s3_filesystem::sigv4::{
     self, EMPTY_PAYLOAD_SHA256, SignableRequest, SigningCredentials,
@@ -265,8 +265,7 @@ pub struct S3Client {
 impl S3Client {
     /// エンドポイントと資格情報からクライアントを作る。
     pub fn new(endpoint: S3Endpoint, credentials: SigningCredentials) -> Result<Self, AppError> {
-        ensure_crypto_provider();
-        let http = reqwest::Client::builder()
+        let http = http_client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             // S3 のリダイレクト（`PermanentRedirect`）は「エンドポイントが違う」という

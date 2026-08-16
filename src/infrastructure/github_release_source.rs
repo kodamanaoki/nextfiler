@@ -44,9 +44,8 @@ impl GitHubReleaseSource {
 
     /// API ベース URL を差し替えて生成する（テストでモックサーバーへ向けるため）。
     pub fn with_api_base(api_base: impl Into<String>) -> Self {
-        http_client::ensure_crypto_provider();
         // GitHub API は User-Agent 必須（無いと 403）。バージョンを載せておく。
-        let client = reqwest::Client::builder()
+        let client = http_client::builder()
             .timeout(Duration::from_secs(TIMEOUT_SECS))
             .user_agent(concat!("nextfiler/", env!("CARGO_PKG_VERSION")))
             .build()
