@@ -164,6 +164,22 @@ pub enum AppError {
     #[error("Cannot move to the recycle bin: {0}")]
     UntrashableName(String),
 
+    /// 削除を要求した項目のうち、**消えないまま残ったもの**がある（#1706 / PR#1721 のレビュー
+    /// 指摘）。`0` は残った項目の名前（[`summarize_names`] で組む）。
+    ///
+    /// シェルの削除は 1 回の `IFileOperation` に複数項目を積むため、**1 件でも積めていれば
+    /// `PerformOperations()` は成功する**。積めなかった項目を捨てると、呼び出し側は全件消えた
+    /// ものとして扱い（履歴にも載る）、利用者には「消したのに残っている」だけが残る。
+    ///
+    /// 原因を名乗らないのは、積めない理由が 1 つに決まらないから——削除するまでの間に実体が
+    /// 消えた（[`AppError::PathNotFound`] 相当）ことも、ロックや権限で `DeleteItem` が拒まれた
+    /// ことも同じ形で届く。**確かなのは「これは消えていない」だけ**なので、そこだけを言う。
+    ///
+    /// 部分的にでも消えている以上、利用者が次に何をするかは一覧を見て決める。器に入る文言で
+    /// 確実に届ける必要があるので [`AppError::UntrashableName`] と同じくモーダル。
+    #[error("Some items were not deleted: {0}")]
+    ItemsNotDeleted(String),
+
     #[error("Operation cancelled")]
     OperationCancelled,
 
@@ -480,6 +496,7 @@ impl AppError {
             AppError::UnsupportedUrl(_) => "error-unsupported-url",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
+            AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
@@ -551,6 +568,7 @@ impl AppError {
             AppError::UnsupportedUrl(url) => vec![("url", url.clone().into())],
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
+            AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone().into())],

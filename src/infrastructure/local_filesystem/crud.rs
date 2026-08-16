@@ -328,6 +328,13 @@ fn run_delete(
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
 
+    // シェルへ渡せたのに実行で失敗した（`PerformOperations` の戻り）。
+    let mut shell_failure: Option<AppError> = None;
+    // シェルへ渡すところまで行けなかった対象。
+    let mut unresolved: Vec<PathBuf> = Vec::new();
+    // シェルへ 1 件でも積めたか。積めていなければ**この削除は何も起こしていない**。
+    let mut queued = 0usize;
+
     // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
     // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF) になる（実測）。
     if !shell_paths.is_empty() {
@@ -367,46 +374,41 @@ fn run_delete(
             file_op.Advise(&sink).unwrap_or(0)
         };
 
-        let mut queued = 0usize;
+        // **飛ばした対象は数えて持ち帰る。** 1 件でも queue できていれば
+        // `PerformOperations()` は成功するので、ここで落ちた項目を捨てると「消したのに
+        // 残っている」が無言になる（PR#1721 のレビュー指摘 P2）。`DeleteItem` の失敗も同じ。
         for path in &shell_paths {
             let path_wide = to_wide(path.as_os_str());
-            unsafe {
+            let failure = unsafe {
                 match SHCreateItemFromParsingName::<
                     PCWSTR,
                     Option<&windows::Win32::System::Com::IBindCtx>,
                     IShellItem,
                 >(PCWSTR(path_wide.as_ptr()), None)
                 {
-                    Ok(shell_item) => {
-                        if file_op.DeleteItem(&shell_item, None).is_ok() {
-                            queued += 1;
-                        }
-                    }
                     // 名前の形で落とせるものは上で分けてあるので、ここへ来るのは削除までの間に
-                    // 実体が消えた等の実行時の理由。飛ばした事実はログに残す（黙って成功扱いに
-                    // すると「消したのに残っている」が無言になる）。
-                    Err(e) => log::warn!(
-                        "削除対象を解決できなかったため飛ばす: {:?} ({:?})",
-                        path,
-                        e.code()
-                    ),
+                    // 実体が消えた等の実行時の理由。
+                    Err(e) => Some(("解決できない", e.code())),
+                    Ok(shell_item) => match file_op.DeleteItem(&shell_item, None) {
+                        Ok(()) => {
+                            queued += 1;
+                            None
+                        }
+                        Err(e) => Some(("queue できない", e.code())),
+                    },
                 }
+            };
+            if let Some((reason, code)) = failure {
+                log::warn!("削除対象を{reason}ため飛ばす: {path:?} ({code:?})");
+                unresolved.push(path.clone());
             }
         }
 
         // 1 件も queue できなかったら `PerformOperations()` は呼ばない（空で呼ぶと
         // `E_UNEXPECTED`(0x8000FFFF) になり、理由の分からないエラーだけが利用者に出る）。
-        // **ここで戻らない**のは、非シェル経路の対象まで巻き添えで消し残すから——シェル側の
-        // 取りこぼしは後段の結果に混ぜて返す。
-        let shell_failure = if queued == 0 {
-            unsafe {
-                if cookie != 0 {
-                    let _ = file_op.Unadvise(cookie);
-                }
-            }
-            Some(AppError::PathNotFound(display_names(&shell_paths)))
-        } else {
-            unsafe {
+        // その場合の失敗は `unresolved` が全件を持っているので、ここでは何も足さない。
+        if queued > 0 {
+            shell_failure = unsafe {
                 let op_res = file_op.PerformOperations();
                 if cookie != 0 {
                     let _ = file_op.Unadvise(cookie);
@@ -421,22 +423,66 @@ fn run_delete(
                         Some(AppError::Io(e.into()))
                     }
                 }
+            };
+        } else {
+            unsafe {
+                if cookie != 0 {
+                    let _ = file_op.Unadvise(cookie);
+                }
             }
-        };
-
-        if let Some(err) = shell_failure {
-            // シェル側が失敗しても、非シェル経路の対象は独立に消せる。順序は
-            // 「シェル → 非シェル」のまま（先に恒久削除してからシェル側で失敗すると、
-            // 戻せない側だけが先に消えた状態になる）。
-            delete_without_shell(&unaddressable, cancellation_token)?;
-            return Err(err);
         }
     }
 
+    // シェル側が失敗しても、非シェル経路の対象は独立に消せる。順序を「シェル → 非シェル」に
+    // 固定してあるのは、先に恒久削除してからシェル側で失敗すると**戻せない側だけが先に消えた**
+    // 状態になるから。
     delete_without_shell(&unaddressable, cancellation_token)?;
+
+    if let Some(err) = shell_failure {
+        return Err(err);
+    }
+    // 消せた分は消したうえで、**取りこぼしを名指しで返す**。ここを `Ok` にすると、呼び出し側は
+    // 全件消えたものとして扱い（履歴にも載る）、利用者には「消したのに残っている」だけが残る
+    // （PR#1721 のレビュー指摘 P2）。`TrashedItem` の捕捉（＝この削除の Undo）は失われるが、
+    // 消えた分はごみ箱にあるので復元手段は残る——黙って成功を名乗るより、伝えるほうを採る。
+    //
+    // **何を取りこぼしと呼ぶかは「積めたものが 1 つでもあるか」で変わる。**
+    //
+    // - 1 件も積めていない: この削除は**何も起こしていない**ので、実体が消えていたとしても
+    //   要求が 1 つも通らなかったことを伝える（旧実装は空の `PerformOperations()` が返す
+    //   `E_UNEXPECTED` でエラーにしていた。結果は同じでも理由が利用者に伝わらなかった）。
+    // - 一部は積めた: 積めなかった理由の大半は**削除するまでの間に実体が消えた**ことで、
+    //   そのときは利用者が望んだ状態が既に成立している。[`still_present`] で実際に残った
+    //   ものだけへ絞る（一覧と実体がずれただけの日常的な競合で毎回モーダルを出さない）。
+    let survived = if queued == 0 {
+        unresolved
+    } else {
+        still_present(unresolved)
+    };
+    if !survived.is_empty() {
+        return Err(AppError::ItemsNotDeleted(display_names(&survived)));
+    }
 
     let captured = captured.borrow().clone();
     Ok((src_keys, captured))
+}
+
+/// 積めなかった対象のうち、**まだ在るもの**だけを残す。
+///
+/// # 「積めなかった」と「消えていない」は別物
+///
+/// 積めない理由の大半は**削除するまでの間に実体が消えた**ことで、そのときは利用者が望んだ状態
+/// （消えている）が既に成立している。「削除されませんでした」と伝えるのは事実に反するうえ、
+/// 一覧と実体がずれただけの日常的な競合で毎回モーダルが出ることになる。ロックや権限で拒まれて
+/// **本当に残った**対象だけを報告する。
+///
+/// 判定を [`crate::infrastructure::local_filesystem::query::exists`] に寄せるのは、これが FS 自身の
+/// 「在る」の定義だから（異常名も同じ答えになる）。
+fn still_present(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| crate::infrastructure::local_filesystem::query::exists(p))
+        .collect()
 }
 
 /// エラー表示用に、パスの並びを名前の並びへ落とす。上限つきの整形は
@@ -622,6 +668,34 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].src, PathBuf::from("C:\\a.txt"));
         assert_eq!(out[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"));
+    }
+
+    /// 取りこぼしの報告対象は「積めなかったもの」ではなく **「まだ在るもの」**
+    /// （PR#1721 のレビュー指摘 P2 と、既存契約
+    /// `tests::test_delete_items_continues_after_nonexistent_path` の両立）。
+    ///
+    /// シェルの削除は 1 回の `IFileOperation` に複数項目を積むので、**1 件でも積めていれば
+    /// `PerformOperations()` は成功する**。積めなかった項目を捨てると「消したのに残っている」が
+    /// 無言になる——が、積めない理由の大半は**削除するまでの間に実体が消えた**ことで、そのときは
+    /// 利用者が望んだ状態が既に成立している。両者を分ける唯一の観測点が「まだ在るか」。
+    #[test]
+    fn still_present_reports_only_what_survived() {
+        use crate::tests::abnormal_names as fixture;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let alive = tmp.path().join("alive.txt");
+        std::fs::write(&alive, b"x").expect("write");
+        let ghost = tmp.path().join("ghost.txt"); // 作らない
+        // 異常名でも「在る」と答えること（`Path::exists()` は `dot.` を `dot` として照会する）。
+        let odd = fixture::create_file(tmp.path(), "dot.");
+
+        assert_eq!(
+            still_present(vec![alive.clone(), ghost.clone(), odd.clone()]),
+            vec![alive, odd],
+            "消えた対象は報告しない（一覧と実体がずれただけの競合で毎回モーダルを出さない）"
+        );
+        assert!(still_present(vec![ghost]).is_empty());
     }
 
     #[test]

@@ -587,6 +587,9 @@ error-invalid-file-name = 無効なファイル名です: {$name}
 # 単一行で、実機では「Shift+Delete」の途中で切れて次の一手が読めなかった）。
 error-untrashable-name = 次の項目はごみ箱へ送れません: {$names}
     Shift+Delete で完全に削除できます（元に戻せません）。
+# 削除を要求したのに残った項目（#1706）。原因は 1 つに決まらないので「消えていない」だけを言う。
+error-items-not-deleted = 次の項目は削除されませんでした: {$names}
+    既に削除されているか、ほかのアプリが使用中の可能性があります。
 error-title-default = エラー
 error-unsupported = サポートされていない操作です。
 # 検索（search://）を実行できない理由（#652）。理由の選択は presentation 側で行い、選んだ文を

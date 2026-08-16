@@ -1201,8 +1201,11 @@ fn test_rename_nonexistent_source_returns_error() {
 
 #[test]
 fn test_delete_items_only_nonexistent_path_returns_error() {
-    // SHCreateItemFromParsingName は存在しないパスでも Shell アイテムを生成するが、
-    // PerformOperations でファイルが見つからずエラーになる
+    // 不在のパスは `SHCreateItemFromParsingName` の時点で失敗するので 1 件も queue できず、
+    // **この削除は何も起こしていない**。実体が消えていたとしても、要求が 1 つも通らなかった
+    // ことは伝える（#1706）。以前はここが空の `PerformOperations()` が返す
+    // `E_UNEXPECTED`(0x8000FFFF) 頼みで、利用者には理由の分からないエラーだけが出ていた。
+    // 1 件でも queue できた混在の場合は下の `..._continues_after_nonexistent_path` のとおり成功。
     let _com = ComScope::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();

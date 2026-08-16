@@ -591,6 +591,10 @@ error-invalid-file-name = Invalid file name: {$name}
 # the toast is a single 320-logical-px line and cut the hint off mid-word on real hardware.
 error-untrashable-name = These items cannot be moved to the recycle bin: {$names}
     Use Shift+Delete to delete them permanently (this cannot be undone).
+# Items that survived a delete request (#1706). The cause is not one thing, so only state
+# that they were not deleted.
+error-items-not-deleted = These items were not deleted: {$names}
+    They may already be gone, or another app may be using them.
 error-title-default = Error
 error-unsupported = Unsupported operation.
 # Why a search:// location cannot run (#652). The presentation layer picks the reason and the
