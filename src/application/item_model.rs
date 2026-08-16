@@ -493,16 +493,6 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
     if descending { ord.reverse() } else { ord }
 }
 
-/// 計算済みフォルダーサイズ（#1426）の反映が表示順を動かすロールか。
-///
-/// 反映の入口（ビュー）と実際に並べ替えるモデルが**同じ述語**を引くための単一の判定。ビューは
-/// これが偽なら、インライン編集を畳んで選択を作り直す重い経路（`reorder_with_selection`）へ
-/// 入らずに値だけ書く。2 か所へ書き分けると、片方を直し忘れたときに「ビューは動かないと判断
-/// したのにモデルは並べ替えた」（またはその逆）で静かに食い違う。
-pub const fn measured_sizes_affect_order(role: SortRole) -> bool {
-    matches!(role, SortRole::Size)
-}
-
 /// `order`（source index 列）を事前計算済み `keys` で `role`/`descending` に整列する。
 /// [`FileItemModel::refresh_order`] と背景ソートジョブ ([`SortSnapshot::into_sorted_order`]) で共用する。
 fn sort_order(keys: &[SortKey], order: &mut [usize], sort: SortRole, descending: bool) {
@@ -861,8 +851,11 @@ impl FileItemModel {
     }
 
     /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
-    /// `(安定 ID ＝ source index, バイト数)` で、範囲外の ID は無視する。**表示順が変わったら
-    /// `true`** を返す（呼び出し側は選択の追従・再描画・`roles_updater` の再 seed を行う）。
+    /// `(安定 ID ＝ source index, バイト数)` で、範囲外の ID は無視する。**表示順が実際に
+    /// 変わったら `true`** を返す（呼び出し側は選択の追従・再描画・`roles_updater` の再 seed を
+    /// 行う）。ロールが `Size` でも並びが動かないことは普通にある（昇順で末尾のフォルダーを測る、
+    /// 対象が 1 件だけ、など）ので、**並べ替えた事実ではなく結果の差**を答える——動いていないのに
+    /// `true` を返すと、ビューが編集中のインラインリネーム（#899）を畳んでしまう。
     ///
     /// 現在のロールが `Size` のときは**このメソッド自身が並べ替える**。キーだけ書き換えて
     /// 呼び出し側の再ソートに委ねると、忘れた経路で「`order` は現在のロールで整列済み」という
@@ -883,11 +876,12 @@ impl FileItemModel {
             key.measured_size = Some(bytes);
             wrote = true;
         }
-        if !wrote || !measured_sizes_affect_order(self.sort) {
+        if !wrote || self.sort != SortRole::Size {
             return false;
         }
+        let before = self.order.clone();
         self.rebuild_order();
-        true
+        self.order != before
     }
 
     /// 背景ソート（#540 Phase 2b 経路B）用に現在のキーと表示順を O(1) で切り出す。
@@ -2102,9 +2096,9 @@ mod tests {
 
     /// サイズ列以外で並べ替えているときは並びを変えない（他のロールはサイズを見ない）。
     ///
-    /// **`false` を返すこと自体が契約**である。ビューは同じ判定（`measured_sizes_affect_order`）で
-    /// 「インライン編集を畳んで選択を作り直す」重い経路へ入るかを決めるので、ここが `true` を
-    /// 返すようになると、行が 1 つも動いていないのに編集中の改名が黙って捨てられる。
+    /// **`false` を返すこと自体が契約**である。ビューはこの戻り値で「インライン編集を畳んで
+    /// 選択を作り直す」後始末へ進むかを決めるので、ここが `true` を返すようになると、行が
+    /// 1 つも動いていないのに編集中の改名が黙って捨てられる。
     #[test]
     fn measuring_under_another_role_does_not_reorder() {
         let mut model = FileItemModel::new(folders_for_measurement());
@@ -2115,6 +2109,32 @@ mod tests {
         assert!(!model.set_measured_sizes([(a, 900)]));
 
         assert_eq!(names(&model), before);
+    }
+
+    /// サイズ列で並べ替えていても、**測った行が同じ位置に留まるなら `false`**。並べ替えた事実を
+    /// そのまま返すと、1 フォルダーだけ測った・末尾のフォルダーを測ったといった日常的な場合に、
+    /// 行が 1 つも動いていないのにビューが編集中のインラインリネームを畳んでしまう。
+    #[test]
+    fn measuring_a_folder_that_stays_put_reports_no_reorder() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Size);
+        // 昇順で末尾のフォルダー。実サイズが入っても後ろには誰もいないので位置は変わらない。
+        let c = sid(&model, "cdir");
+
+        assert!(!model.set_measured_sizes([(c, 900)]));
+
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "bdir", "cdir", "file.txt"]
+        );
+        // 値そのものは載っている（次に測った行との比較で効く）。
+        let a = sid(&model, "adir");
+        assert!(model.set_measured_sizes([(a, 1_500)]));
+        assert_eq!(
+            names(&model),
+            vec!["..", "bdir", "cdir", "adir", "file.txt"],
+            "先に測った cdir(900) の値が比較に効いているべき"
+        );
     }
 
     /// 一覧にいない安定 ID と空の入力は素通しする（走査中に消えた対象の結果が届きうる）。
