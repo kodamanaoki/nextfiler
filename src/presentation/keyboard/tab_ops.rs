@@ -270,6 +270,42 @@ pub unsafe fn activate_tab(
     trigger_layout(window, state);
 }
 
+/// ファイルドラッグがタブの上で滞留したので、そのタブへ切り替える（#1498）。
+///
+/// 一覧のスプリング遷移（#902, `handle_spring_navigate`）の**タブ版**で、守る規則も同じ 2 つ:
+///
+/// - **アクティブペインを切り替えない。** 選択由来ソースのドラッグ（#597 / 手動内部 D&D）は
+///   ドロップ時にアクティブペインの選択をソースとして読むため、ここで切り替えると別ペインの
+///   選択を転送してしまう。[`activate_tab`] はアクティブペインを触らないので、帯のクリック
+///   （`on_tab_selected`）ではなくこちらへ合流させる。
+/// - **切替の前にドラッグソースを凍結する。** 切替でそのペインの一覧・選択が入れ替わるため、
+///   凍結しないと選択由来ソースが失われる。切替が起きない場合（同じタブ・範囲外）にも凍結する
+///   が、そのとき凍結される値は「凍結が無いときに読まれる値」とまったく同じなので影響しない
+///   （凍結は 1 ドラッグにつき 1 回で、ドラッグ開始時に必ず捨てられる）。
+///
+/// フォーカスは [`TabFocus::KeepUnlessHidden`]——ドラッグ中はポインタが操作の主で、隠れる一覧が
+/// フォーカスを持っていたときだけ置き直せばよい。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn switch_tab_for_drag_hover(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    tab_index: usize,
+) {
+    crate::presentation::windows::window_state::FileOperationController::freeze_drag_source(state);
+    unsafe {
+        activate_tab(
+            state,
+            window,
+            pane_index,
+            tab_index,
+            TabFocus::KeepUnlessHidden,
+        )
+    };
+}
+
 /// 新規タブを開く場所を決める（#1261）。設定が「ホーム」なら `home://`、それ以外
 /// （未設定・未知の値を含む）は `current_path` をそのまま返す。
 fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
@@ -675,6 +711,87 @@ mod tests {
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
         assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
         assert_eq!(state.ui.pane_manager.panes[0].get_current_path(), &current);
+    }
+
+    /// 選択が 1 件載っているペインを持つテスト状態（ドラッグソース相当）。
+    fn state_with_selection() -> WindowState {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::FocusedPane;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state();
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        let lv = MockListView::new();
+        lv.model_items.lock().unwrap().push(FileItem::new(
+            "dragged.txt".to_string(),
+            std::path::PathBuf::from("C:\\src\\dragged.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        ));
+        *lv.item_count.lock().unwrap() = 1;
+        lv.checked_indices.lock().unwrap().push(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state
+    }
+
+    /// ドラッグ滞留での切替（#1498）は、**切り替える前にドラッグソースを凍結する**。
+    ///
+    /// 切替でその一覧が隠れて別のタブの一覧が表に出るため、凍結しないと選択由来ソース
+    /// （#597 / 手動内部 D&D）が失われ、ドロップ時に「何も選ばれていない」状態を読む。
+    /// 一覧のスプリング遷移（#902）が遷移前に凍結しているのとまったく同じ理由。
+    #[test]
+    fn drag_hover_switch_freezes_the_source_before_switching() {
+        let mut state = state_with_selection();
+        state.ui.pane_manager.panes[0].add_tab(vpath("D:\\work"));
+
+        unsafe {
+            switch_tab_for_drag_hover(&mut state, HWND(std::ptr::null_mut()), 0, 1);
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 1,
+            "滞留したタブへ切り替わる"
+        );
+        let frozen = state
+            .ui
+            .frozen_drag_source
+            .as_ref()
+            .expect("切替の前にソースを凍結しているべき");
+        assert_eq!(
+            frozen.items.len(),
+            1,
+            "凍結されるのは切替**前**の選択（切替後の一覧は空）"
+        );
+    }
+
+    /// **アクティブペインは動かさない**（#902 と同じ理由）。選択由来ソースのドラッグは
+    /// ドロップ時にアクティブペインの選択を読むので、逆ペインのタブへ滞留しただけで
+    /// アクティブが移ると、別ペインの選択を転送してしまう。
+    #[test]
+    fn drag_hover_switch_keeps_the_active_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = state_with_selection();
+        push_second_pane(&mut state);
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.pane_manager.panes[1].add_tab(vpath("D:\\work"));
+
+        unsafe {
+            switch_tab_for_drag_hover(&mut state, HWND(std::ptr::null_mut()), 1, 1);
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[1].active_tab_index, 1,
+            "滞留した側のタブは切り替わる"
+        );
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            0,
+            "アクティブペインは動かさない"
+        );
     }
 
     /// 明示的な `"current"` と未知の値はどちらもカレントパスへ倒す。

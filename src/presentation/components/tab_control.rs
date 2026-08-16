@@ -12,13 +12,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, RegisterClassExW,
     SetTimer, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND,
     WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    WM_PAINT, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
     WindowFromPoint,
 };
 use windows::core::w;
 
 mod accessible;
 pub(crate) mod drag;
+mod drop_target;
 mod event_handler;
 mod layout;
 mod new_tab_button;
@@ -46,6 +47,20 @@ const HOVER_FADE_TIMER_ID: usize = 3;
 /// タブ本体と分けるのは、× がタブの内側にあり**同時に hover する**ため
 /// （[`TabState::close_hover`](state::TabState::close_hover)）。
 const CLOSE_FADE_TIMER_ID: usize = 4;
+
+/// ファイルドラッグの滞留でタブを自動切替する（#1498）`SetTimer` の ID。
+const DRAG_SWITCH_TIMER_ID: usize = 5;
+
+// ---- ファイルドラッグ中に帯を駆動する private メッセージ（#1498）----
+//
+// 登録した [`IDropTarget`](drop_target::TabDropTarget) が `DragOver` / `DragLeave` を翻訳して
+// このバーへ送る。COM 側は「ファイルドラッグか」を見て座標を渡すだけで、当たり判定もタイマーも
+// 帯が持つ——一覧が外部 D&D（#588）を `ILVM_DRAG_OVER` へ合流させているのと同じ作りで、
+// **外から Post して実機検証できる**入口にもなる（OLE ドラッグ自体は合成できない）。
+/// ファイルドラッグが帯の上を通過中。`lparam` は帯のクライアント座標（`MAKELPARAM(x, y)`）。
+pub(crate) const TCM_DRAG_OVER: u32 = WM_USER + 0x100;
+/// ファイルドラッグが帯から外れた / 終わった。滞留と hover を畳む。
+pub(crate) const TCM_DRAG_LEAVE: u32 = WM_USER + 0x101;
 
 /// `WM_MOUSEWHEEL` の宛先が「カーソル下のタブバー」になるよう振り替える（#1257）。
 ///
@@ -122,6 +137,17 @@ impl TabControl {
 
             Self::apply_accessible_name_to(handle);
 
+            // ファイルドラッグ中の滞留を受け取るため `IDropTarget` を登録する（#1498）。帯自身は
+            // ドロップ先ではない（常に `DROPEFFECT_NONE` を返す）が、登録しないと**ドラッグ中の
+            // 通知が 1 つも届かない**。`RegisterDragDrop` が AddRef で COM オブジェクトを保持する
+            // ためローカルの `target` は drop してよく、解放は `Drop` の `RevokeDragDrop`。
+            // OleInitialize 済みの UI スレッドで生成される前提（一覧 #588 と同じ）。
+            let target: windows::Win32::System::Ole::IDropTarget =
+                drop_target::TabDropTarget::new(handle).into();
+            if let Err(e) = windows::Win32::System::Ole::RegisterDragDrop(handle, &target) {
+                log::warn!("RegisterDragDrop failed for tab bar: {:?}", e);
+            }
+
             Ok(Self { handle, state })
         }
     }
@@ -182,6 +208,16 @@ impl TabControl {
                     lparam,
                 ),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
+                // ファイルドラッグの滞留（#1498）。座標は帯のクライアント座標。
+                TCM_DRAG_OVER => {
+                    let pt = event_handler::lparam_to_point(lparam);
+                    event_handler::on_drag_over(&mut *state_ptr, window, pt);
+                    LRESULT(0)
+                }
+                TCM_DRAG_LEAVE => {
+                    event_handler::on_drag_leave(&mut *state_ptr, window);
+                    LRESULT(0)
+                }
                 WM_LBUTTONDOWN => {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
@@ -204,6 +240,15 @@ impl TabControl {
                 // ドラッグ中の端送り（#1257）。ポインタが止まっていても進む。
                 WM_TIMER if wparam.0 == DRAG_SCROLL_TIMER_ID => {
                     event_handler::on_drag_scroll_tick(&mut *state_ptr, window);
+                    LRESULT(0)
+                }
+                // ファイルドラッグの滞留でタブを切り替える（#1498）。**借用を手放してから送る**
+                // ——親はこの同期通知の中でこのバーの選択を書き換える。
+                WM_TIMER if wparam.0 == DRAG_SWITCH_TIMER_ID => {
+                    let message = event_handler::take_drag_switch_message(&mut *state_ptr, window);
+                    if let Some(message) = message {
+                        event_handler::send_to_parent(window, message);
+                    }
                     LRESULT(0)
                 }
                 // hover のフェードのコマ送り（#682）。
@@ -482,15 +527,22 @@ impl Drop for TabControl {
         // hover のフェード（#682）のタイマーも落とす。
         self.state.hover.stop(self.handle);
         self.state.close_hover.stop(self.handle);
-        // hover のフェード（#682）のタイマーも落とす。
-        self.state.hover.stop(self.handle);
-        self.state.close_hover.stop(self.handle);
         // ドラッグ中の端送り（#1257）も同様に対称へ畳む。
         if self.state.drag_scroll_timer {
             unsafe {
                 let _ = KillTimer(Some(self.handle), DRAG_SCROLL_TIMER_ID);
             }
             self.state.drag_scroll_timer = false;
+        }
+        // ファイルドラッグの自動切替（#1498）のタイマーと `IDropTarget` 登録も対称に外す。
+        if self.state.drag_switch_timer {
+            unsafe {
+                let _ = KillTimer(Some(self.handle), DRAG_SWITCH_TIMER_ID);
+            }
+            self.state.drag_switch_timer = false;
+        }
+        unsafe {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(self.handle);
         }
         // アイコンを解放
         for item in &mut self.state.items {

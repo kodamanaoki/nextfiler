@@ -103,6 +103,14 @@ pub(crate) struct TabState {
     pub(crate) wheel_accum: i32,
     /// ドラッグ中の端送り（#1257）用に `SetTimer` を張っているか。
     pub(crate) drag_scroll_timer: bool,
+    /// ファイルドラッグが今どのタブの上に滞留しているか（#1498）。`TCM_DRAG_OVER` で更新し、
+    /// **変わったときだけ**自動切替タイマーを張り直す（同じタブに留まっている間は数え続ける）。
+    ///
+    /// 選択中のタブは対象にしない（[`hover_switch_target`](super::event_handler::hover_switch_target)）
+    /// ため、1 度切り替わると同じ位置では二度と発火しない ＝ 連続発火の歯止めも兼ねる。
+    pub(crate) drag_hover_tab: Option<usize>,
+    /// 自動切替（#1498）用に `SetTimer` を張っているか。
+    pub(crate) drag_switch_timer: bool,
     /// 新規タブ(+)ボタンを押下中か（#679）。押下したボタンの上で離したときだけ発火させる。
     pub(crate) pressed_new_tab: bool,
     /// スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える。剰余は
@@ -139,6 +147,8 @@ impl Default for TabState {
             pressed_scroll: None,
             wheel_accum: 0,
             drag_scroll_timer: false,
+            drag_hover_tab: None,
+            drag_switch_timer: false,
             pressed_new_tab: false,
             spinner_phase: 0,
             spinner_timer: false,

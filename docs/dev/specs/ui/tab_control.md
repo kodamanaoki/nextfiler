@@ -14,6 +14,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
   - `tab_control/renderer.rs` … `WM_PAINT` 処理と全描画
   - `tab_control/event_handler.rs` … マウス系メッセージのハンドラー
   - `tab_control/drag.rs` … ドラッグ並べ替え（#901）の幾何と index 追随（純関数）
+  - `tab_control/drop_target.rs` … ファイルドラッグ中のタブ自動切替（#1498）を受ける `IDropTarget`
   - `tab_control/scroll.rs` … 横スクロール（#1257）の幾何と送り量（純関数 + `set_scroll`）
   - `tab_control/new_tab_button.rs` … 新規タブ(+)ボタン（#679）の配置（純関数）
   - `tab_control/spinner.rs` … 読み込み中スピナー（#679）の幾何とアニメーション可否
@@ -92,6 +93,8 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `pressed_scroll` | `Option<ScrollDir>` | 押下中のシェブロン（#1257） |
 | `wheel_accum` | `i32` | 高分解能ホイールの `WHEEL_DELTA` 未満の回転を溜める（#1257） |
 | `drag_scroll_timer` | `bool` | ドラッグ中の端送り用 `SetTimer` を張っているか（#1257） |
+| `drag_hover_tab` | `Option<usize>` | ファイルドラッグが滞留しているタブ（#1498）。変わったときだけ切替タイマーを張り直す |
+| `drag_switch_timer` | `bool` | 自動切替用 `SetTimer` を張っているか（#1498） |
 | `pressed_new_tab` | `bool` | + ボタンを押下中か（#679） |
 | `spinner_phase` | `u32` | スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える |
 | `spinner_timer` | `bool` | スピナー用 `SetTimer` を張っているか（#679） |
@@ -389,6 +392,30 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 - 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextFilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
 - バー側の `handle_mouse_wheel` は `scroll::wheel_delta` で送り量と端数（`wheel_accum`）を出します
 
+### 8.8 ファイルドラッグ中のタブ自動切替（#1498）
+
+ファイルをドラッグしたままタブの上に **700ms** 留まると、そのタブへ切り替わります。ドラッグを続けたまま切替先のフォルダーへ落とせるので、多タブ運用でもドラッグだけでタブ間の移動が完結します。尺は一覧のスプリングローディング（#590 / #902）と共有の `constants::drag::SPRING_DELAY_MS` です。
+
+**帯そのものはドロップ先ではありません。** 登録した `IDropTarget`（`drop_target.rs`）は常に `DROPEFFECT_NONE` を返すので、帯の上で離しても何も転送されません（宛先は切り替わった先の一覧）。登録するのは、しないと**ドラッグ中の通知が帯へ 1 つも届かない**ためです。
+
+役割は 2 段に分かれています。
+
+- **COM 側（`drop_target.rs`）** … 「ファイルのドラッグか」を `DragEnter` で 1 度だけ判定し（`CF_HDROP` か自インスタンス由来の仮想ドラッグ #597。ブラウザーからのテキストドラッグでタブを飛ばさないため）、通過位置を私的メッセージ `TCM_DRAG_OVER` / `TCM_DRAG_LEAVE`（`WM_USER + 0x100 / 0x101`、`lparam` は帯のクライアント座標）で帯へ渡すだけ。`IDropTargetHelper` へも委譲します（委譲しないと帯の上を通っている間だけドラッグ画像が取り残されます）
+- **帯側（`event_handler.rs`）** … 当たり判定・滞留の計測・親への通知
+
+この分け方により、内部ドラッグ（#589 / #597）も Explorer からのドラッグ（#588）も **OLE 経由の同じ 1 経路**に乗り、かつ **OLE ドラッグを合成できない実機検証でも `TCM_DRAG_OVER` を外から Post して駆動できます**（一覧が外部 D&D を `ILVM_DRAG_OVER` へ合流させているのと同じ作り）。
+
+規則は 4 つです。
+
+- 対象の判定は帯の唯一の当たり判定 `tab_at`（8.0）。+ ボタン・シェブロンの上と窓の外では切り替わりません
+- **選択中のタブは対象外**。切り替える先が無いのに加えて、これが「1 度切り替えたらそこでは二度と発火しない」歯止めになります（切り替えるとそのタブが選択中になるため）
+- タイマーを張り直すのは**滞留先が変わったときだけ**。`SetTimer` は同じ ID なら数え直しになるので、`DragOver` のたびに張り直すとポインタが震えている限り永久に発火しません。発火側は 1 回きり（周期タイマーなので取り出したら畳む）
+- 滞留中は hover を出します。OLE ドラッグ中はこの帯へ `WM_MOUSEMOVE` も `WM_MOUSELEAVE` も届かないため、hover の出入りは `TCM_DRAG_OVER` / `TCM_DRAG_LEAVE` でしか動きません
+
+切替の実体は親側（`tab_ops::switch_tab_for_drag_hover`）で、一覧のスプリング遷移（#902）と同じ 2 つを守ります。**アクティブペインを切り替えない**（選択由来ソースのドラッグはドロップ時にアクティブペインの選択を読むため、切り替えると別ペインの選択を転送してしまう）ことと、**切替の前に `FileOperationController::freeze_drag_source` でソースを凍結する**（切替でその一覧が隠れるため、凍結しないと選択由来ソースが失われる）ことです。したがって合流先は帯のクリック（`AppMessage::TabSelected` → `on_tab_selected`。あちらはアクティブペインも切り替える）ではなく `tab_ops::activate_tab` です。フォーカスは「切替で隠れる一覧が持っていたときだけ置き直す」（`TabFocus::KeepUnlessHidden`）——ドラッグ中はポインタが操作の主なので。
+
+手動内部 D&D（OLE の `IDataObject` をどちらも作れなかったときのフォールバック）はマウスキャプチャで駆動され OLE を通らないため、この経路には乗りません。
+
 ---
 
 ## 9. 親ウィンドウへの通知メッセージ
@@ -402,6 +429,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 | `AppMessage::CloseTab` | `{ pane_index, tab_index }` | ×クリックまたは中クリックで閉じた |
 | `AppMessage::TabReordered` | `{ pane_index, from_index, to_index }` | タブがドラッグで並べ替えられた（#901） |
 | `AppMessage::NewTab` | `{ pane_index }` | + ボタンが押された（#679） |
+| `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | ファイルドラッグがタブの上に 700ms 留まった（#1498） |
 
 - `pane_index`: ペインのインデックス（0 = 左/単独, 1 = 右）
 - `tab_index`: タブのインデックス
@@ -451,7 +479,7 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描�
 ## 12. リソース管理
 
 - タブの `HICON` は `TabControl` が所有し、不要になった時点で `DestroyIcon` を呼びます
-- `Drop` 実装で `GWLP_USERDATA` をゼロクリアし、スピナー（#679）とドラッグ端送り（#1257）のタイマーを `KillTimer` し、全アイコンを解放してから `DestroyWindow` します
+- `Drop` 実装で `GWLP_USERDATA` をゼロクリアし、スピナー（#679）・ドラッグ端送り（#1257）・自動切替（#1498）のタイマーを `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を外し、全アイコンを解放してから `DestroyWindow` します
 - GDI オブジェクト（ブラシ・ペン・リージョン・ビットマップ）は描画関数内で生成し、使用後に `DeleteObject` / `DeleteDC` で解放します
 - スピナーのタイマーは「読み込み中のタブが 1 枚も無くなった時点」で落とします。タブを閉じて最後の 1 枚が消えた場合も含みます
 
