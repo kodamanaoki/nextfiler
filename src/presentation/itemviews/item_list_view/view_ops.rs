@@ -339,10 +339,35 @@ impl ItemListView {
     /// `(安定 ID, バイト数)`。**表示順が変わったら `true`**（＝現在のソートがサイズ列だった）。
     ///
     /// 並べ替えが起きる場合は [`set_sort`](Self::set_sort) と同じ作法で、選択・チェック・
-    /// フォーカス・アンカーを安定 ID で追従させ、スクロール offset を保つ。並べ替えが起きない
-    /// ロールでは値をキーへ書くだけで、再描画も選択の作り直しもしない（見た目は何も変わらない
-    /// ——サイズ列の表示は `cell_overrides` 側が担う）。フラットモデル以外（ツリー）では何もしない。
+    /// フォーカス・アンカーを安定 ID で追従させ、スクロール offset を保つ。
+    ///
+    /// 並べ替えが起きないロールでは**値をキーへ書くだけ**で、`reorder_with_selection` へは
+    /// 入らない。あの経路は入口でインライン編集を畳む（#899）ので、通してしまうと「別の場所で
+    /// 始めた計算が終わった」だけで**編集中の改名が黙って捨てられる**——行は 1 つも動いていない
+    /// のに。動くかどうかの判定はモデルと同じ [`measured_sizes_affect_order`] を引く。
+    /// フラットモデル以外（ツリー）では何もしない。
+    ///
+    /// [`measured_sizes_affect_order`]: crate::application::item_model::measured_sizes_affect_order
     pub fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
+        use crate::application::item_model::measured_sizes_affect_order;
+
+        // 並べ替えが起きないなら、ここで値だけ書いて戻る（ビューの借用はこのブロックで閉じる）。
+        {
+            let Some(state) = (unsafe { state_mut(self.handle) }) else {
+                return false;
+            };
+            let affects_order = state
+                .model
+                .as_deref()
+                .is_some_and(|m| measured_sizes_affect_order(m.sort_role()));
+            if !affects_order {
+                if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
+                    flat.set_measured_sizes(sizes.iter().copied());
+                }
+                return false;
+            }
+        }
+
         let mut reordered = false;
         self.reorder_with_selection(|model| {
             let Some(flat) = model.as_flat_mut() else {

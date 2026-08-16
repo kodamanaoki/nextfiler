@@ -493,6 +493,16 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
     if descending { ord.reverse() } else { ord }
 }
 
+/// 計算済みフォルダーサイズ（#1426）の反映が表示順を動かすロールか。
+///
+/// 反映の入口（ビュー）と実際に並べ替えるモデルが**同じ述語**を引くための単一の判定。ビューは
+/// これが偽なら、インライン編集を畳んで選択を作り直す重い経路（`reorder_with_selection`）へ
+/// 入らずに値だけ書く。2 か所へ書き分けると、片方を直し忘れたときに「ビューは動かないと判断
+/// したのにモデルは並べ替えた」（またはその逆）で静かに食い違う。
+pub const fn measured_sizes_affect_order(role: SortRole) -> bool {
+    matches!(role, SortRole::Size)
+}
+
 /// `order`（source index 列）を事前計算済み `keys` で `role`/`descending` に整列する。
 /// [`FileItemModel::refresh_order`] と背景ソートジョブ ([`SortSnapshot::into_sorted_order`]) で共用する。
 fn sort_order(keys: &[SortKey], order: &mut [usize], sort: SortRole, descending: bool) {
@@ -873,7 +883,7 @@ impl FileItemModel {
             key.measured_size = Some(bytes);
             wrote = true;
         }
-        if !wrote || self.sort != SortRole::Size {
+        if !wrote || !measured_sizes_affect_order(self.sort) {
             return false;
         }
         self.rebuild_order();
@@ -2091,6 +2101,10 @@ mod tests {
     }
 
     /// サイズ列以外で並べ替えているときは並びを変えない（他のロールはサイズを見ない）。
+    ///
+    /// **`false` を返すこと自体が契約**である。ビューは同じ判定（`measured_sizes_affect_order`）で
+    /// 「インライン編集を畳んで選択を作り直す」重い経路へ入るかを決めるので、ここが `true` を
+    /// 返すようになると、行が 1 つも動いていないのに編集中の改名が黙って捨てられる。
     #[test]
     fn measuring_under_another_role_does_not_reorder() {
         let mut model = FileItemModel::new(folders_for_measurement());
