@@ -585,75 +585,36 @@ impl FileExecuteController {
             .map(|pane| pane.get_current_path().fs_boundary_path())
     }
 
+    /// `X`（[`menu::IDM_FILE_EXECUTE`](crate::presentation::components::menu::IDM_FILE_EXECUTE)）。
+    /// フォルダーならその中へ移動し、それ以外は関連付け実行へ回す。
+    ///
+    /// **フォルダーの行き先は活性化（ダブルクリック / Enter）・`IDM_FILE_OPEN` と同じ 1 か所**
+    /// （[`open_directory_listing_item`]）。以前はここに独自の導出（ピン留めだけ特別扱いし、
+    /// Google Drive / Box を手書きし、残りは `from_physical`）があり、疑似ルートの合成
+    /// リスティングでは行の実 URL を `Physical` に包むだけだったので `UnsupportedUrl` /
+    /// `UnsupportedScheme` で止まっていた（#1718）。
+    ///
+    /// `..` は「開く場所」ではなく移動操作なので、活性化と同じ「上へ」へ流す（フィルター中でも
+    /// 移動する #1442 の扱いまで揃う）。書庫（`Archive`）は `is_dir()` に含まれないため従来どおり
+    /// 関連付け実行——`X` は「実行」であって、中へ入るのは活性化側の役目。
+    ///
+    /// [`open_directory_listing_item`]:
+    ///     crate::presentation::windows::listview_notify_handler::open_directory_listing_item
     pub fn handle_execute_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let item_data = NavigationController::get_focused_item(state, active_idx).map(|item| {
-            (
-                item.path.clone(),
-                item.name.clone(),
-                item.file_type.is_dir(),
-            )
-        });
-
-        if let Some((path, name, is_dir)) = item_data {
-            if is_dir {
-                // Google Drive の場合: current_path を先に取得して segments 付き VirtualPath を生成する
-                let current_path = state
-                    .ui
-                    .pane_manager
-                    .panes
-                    .get(active_idx)
-                    .map(|pane| pane.active_tab().navigator.get_current_path().clone());
-
-                if let Some(current_path) = current_path {
-                    // ピン留め一覧（pinned://, #657）は項目が各ピンの実体。疑似ルートは
-                    // Physical 化できないため、activation と同一の共有経路へ合流する
-                    // （サービスルートのピンはログイン確認も経る）。
-                    if crate::presentation::utils::is_pinned_root(&current_path) {
-                        crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
-                            state,
-                            window,
-                            &path.to_string_lossy(),
-                        );
-                        return;
-                    }
-                    let virtual_path = match &current_path {
-                        VirtualPath::GoogleDrive { .. } => {
-                            let file_id_cow = path.to_string_lossy();
-                            let file_id = file_id_cow
-                                .strip_prefix("gdrive://")
-                                .unwrap_or(&file_id_cow)
-                                .to_string();
-                            current_path
-                                .google_drive_child(&file_id, &name)
-                                .unwrap_or_else(|| {
-                                    VirtualPath::from_string(&path.to_string_lossy())
-                                })
-                        }
-                        // Box も ID チェーン方式のため、box://{id} を親 segments に表示名つきで
-                        // 連結する（ダブルクリック経路と同じ変換。Physical に落とすと id 喪失）。
-                        VirtualPath::Box { .. } => {
-                            let file_id_cow = path.to_string_lossy();
-                            let file_id = file_id_cow
-                                .strip_prefix("box://")
-                                .unwrap_or(&file_id_cow)
-                                .to_string();
-                            current_path.box_child(&file_id, &name).unwrap_or_else(|| {
-                                VirtualPath::from_string(&path.to_string_lossy())
-                            })
-                        }
-                        _ => VirtualPath::from_physical(path.clone()),
-                    };
-                    // 非同期ナビゲーション（旧 set_path + refresh_pane を 1 回で）。
-                    NavigationController::navigate_to_path(
-                        state,
-                        window,
-                        active_idx,
-                        virtual_path,
-                        None,
-                    );
-                }
-            } else {
-                Self::open_file_item(state, active_idx, &path, &name, window);
+        let Some(item) = NavigationController::get_focused_item(state, active_idx) else {
+            return;
+        };
+        match item.file_type {
+            crate::domain::FileType::Directory => {
+                crate::presentation::windows::listview_notify_handler::open_directory_listing_item(
+                    state, window, active_idx, &item,
+                );
+            }
+            crate::domain::FileType::ParentDir => {
+                NavigationController::navigate_go_up_ignoring_filter(state, window, active_idx);
+            }
+            _ => {
+                Self::open_file_item(state, active_idx, &item.path, &item.name, window);
                 LayoutController::restore_focus(state);
             }
         }
