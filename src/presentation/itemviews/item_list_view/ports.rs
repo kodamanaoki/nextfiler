@@ -194,6 +194,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_spring(&self) -> Option<usize> {
         self.take_pending_spring()
     }
+    fn take_pending_middle_click(&self) -> Option<usize> {
+        self.take_pending_middle_click()
+    }
     fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
         self.apply_saved_column_widths(widths);
     }
@@ -344,6 +347,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn take_pending_expand(&self) -> Option<usize> {
         self.take_pending_expand()
+    }
+    fn take_pending_middle_click_node(&self) -> Option<usize> {
+        self.take_pending_middle_click_node()
     }
     fn begin_inline_rename_node(&self, node: usize) -> bool {
         self.begin_inline_rename_node(node)

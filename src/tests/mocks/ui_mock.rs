@@ -37,6 +37,10 @@ pub struct MockListView {
     pub placeholder: Arc<Mutex<ViewPlaceholder>>,
     /// `begin_inline_rename` が要求された表示 index（#899）。未要求は `None`。
     pub inline_rename_at: Arc<Mutex<Option<usize>>>,
+    /// 中クリックされた行の表示 index（#1418）。実ビューは `WM_MBUTTONUP` で立てる値で、
+    /// `take_pending_middle_click` が取り出すとクリアされる。テストはここへ仕込んでから
+    /// `ILVN_MIDDLE_CLICK` を送る。
+    pub pending_middle_click: Arc<Mutex<Option<usize>>>,
     /// 可視範囲の窓（表示 index の半開区間 `[start, end)`）。既定 `None`（#1116）。
     ///
     /// `None` は `viewport_range()` が `ViewportRange::default()`（空）を返す従来どおりの
@@ -110,6 +114,7 @@ impl MockListView {
             visible: Arc::new(Mutex::new(true)),
             placeholder: Arc::new(Mutex::new(ViewPlaceholder::None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
+            pending_middle_click: Arc::new(Mutex::new(None)),
             viewport: Arc::new(Mutex::new(None)),
             stable_id_base: Arc::new(Mutex::new(0)),
             visible_columns: Arc::new(Mutex::new(None)),
@@ -304,6 +309,9 @@ impl ListViewOperation for MockListView {
             .push(format!("begin_inline_rename({index})"));
         *self.inline_rename_at.lock().unwrap() = Some(index);
         true
+    }
+    fn take_pending_middle_click(&self) -> Option<usize> {
+        self.pending_middle_click.lock().unwrap().take()
     }
     fn set_placeholder(&self, placeholder: ViewPlaceholder) {
         self.calls
@@ -785,6 +793,9 @@ pub struct MockTreeView {
     pub inline_rename_at: Arc<Mutex<Option<usize>>>,
     /// `take_pending_rename_node` が返す確定内容（#1050）。確定経路のテストが仕込む。
     pub pending_rename: Arc<Mutex<Option<(usize, String)>>>,
+    /// 中クリックされたノードハンドル（#1418）。実ビューは `WM_MBUTTONUP` で立てる値で、
+    /// `take_pending_middle_click_node` が取り出すとクリアされる。
+    pub pending_middle_click: Arc<Mutex<Option<usize>>>,
     /// `apply_accessible_name` が呼ばれた回数（#1667）。ロケール切替で「フォルダーツリー」の
     /// 名前を載せ直しているかを、`Box<dyn TreeViewOperation>` へ入れた後も観測するためのハンドル。
     pub accessible_name_calls: Arc<Mutex<usize>>,
@@ -802,6 +813,7 @@ impl MockTreeView {
             viewport: Arc::new(Mutex::new(None)),
             inline_rename_at: Arc::new(Mutex::new(None)),
             pending_rename: Arc::new(Mutex::new(None)),
+            pending_middle_click: Arc::new(Mutex::new(None)),
             accessible_name_calls: Arc::new(Mutex::new(0)),
         }
     }
@@ -921,6 +933,9 @@ impl TreeViewOperation for MockTreeView {
     }
     fn take_pending_rename_node(&self) -> Option<(usize, String)> {
         self.pending_rename.lock().unwrap().take()
+    }
+    fn take_pending_middle_click_node(&self) -> Option<usize> {
+        self.pending_middle_click.lock().unwrap().take()
     }
     fn visible_nodes(&self) -> Vec<usize> {
         let model = self.model.borrow();

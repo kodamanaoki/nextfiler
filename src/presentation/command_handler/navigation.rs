@@ -75,6 +75,9 @@ dispatch_commands! {
     menu::IDM_TAB_NEXT => {
         unsafe { crate::presentation::keyboard::tab_ops::switch_tab(state, window, true) };
     }
+    menu::IDM_TAB_OPEN_IN_NEW_TAB => {
+        Self::open_focused_folder_in_new_tab(state, window);
+    }
 
     menu::IDM_FILE_OPEN => {
         Self::open_focused_item(state, window);
@@ -82,6 +85,45 @@ dispatch_commands! {
 }
 
 impl NavigationHandler {
+    /// カーソル位置のフォルダーをバックグラウンドの新規タブで開く
+    /// （[`menu::IDM_TAB_OPEN_IN_NEW_TAB`]、#1418）。中クリック・右クリックメニューと同じ
+    /// [`tab_ops::open_path_in_background_tab`] へ合流する。
+    ///
+    /// 対象はフォーカスのある側で決める（`last_focused_pane`。削除・コピーなど「対象を取る」
+    /// コマンドと同じ選び方）。ツリーなら選択ノードの `VirtualPath` をそのまま、それ以外は
+    /// アクティブペインのフォーカス行を [`focused_new_tab_target`] で解決する（中クリックと
+    /// 同じ 1 か所）。フォルダーでなければ何も起きない。
+    ///
+    /// タブが増える先は**どちらの経路でもアクティブペイン**。ツリーは 1 つしかなく、そこから
+    /// 開くタブの行き先は「いま操作しているペイン」以外に決めようがない。
+    ///
+    /// [`tab_ops::open_path_in_background_tab`]:
+    ///     crate::presentation::keyboard::tab_ops::open_path_in_background_tab
+    /// [`focused_new_tab_target`]:
+    ///     crate::presentation::windows::listview_notify_handler::focused_new_tab_target
+    fn open_focused_folder_in_new_tab(state: &mut WindowState, window: HWND) {
+        use crate::presentation::windows::window_state::FocusedPane;
+
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let target = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+            crate::presentation::windows::window_state::TreeController::get_tree_selected_vpath(
+                state,
+            )
+        } else {
+            crate::presentation::windows::listview_notify_handler::focused_new_tab_target(
+                state, pane_index,
+            )
+        };
+        let Some(target) = target else {
+            return;
+        };
+        unsafe {
+            crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
+                state, window, pane_index, target,
+            );
+        }
+    }
+
     /// フォーカス項目を開く（[`menu::IDM_FILE_OPEN`]）。ディレクトリ / アーカイブはその中へ
     /// 移動し、それ以外は関連付け実行へ回す。
     fn open_focused_item(state: &mut WindowState, window: HWND) {

@@ -82,6 +82,55 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
     }
 }
 
+/// `path` を `pane_index` の**バックグラウンド**新規タブとして開く（#1418）。中クリック・
+/// コマンド・右クリックメニューの共通経路。
+///
+/// [`NavigationController::open_path_in_new_tab`] との違いは「開いたタブへ移らない」こと。
+/// アクティブタブ・アクティブペイン・キーボードフォーカス・ディレクトリ監視・Panel 通知は
+/// **どれも触らない**——見えている場所が変わらない操作なので、変えると中クリックのたびに
+/// 手元が飛ぶ。
+///
+/// **列挙はここでは投入しない（遅延ロード）。** タブを活性化する経路は
+/// [`switch_tab`]（`Ctrl+PageUp`/`PageDown`）・タブバーのクリック（`on_tab_selected`）・
+/// タブクローズ（[`close_active_tab`]）の 3 つで、**いずれも切替後に `refresh_pane` を呼ぶ**。
+/// ここで列挙しても切替時にもう一度列挙されて捨てられるだけなので、開いた瞬間に走らせる意味が
+/// 無い（到達不能な NAS を中クリックで何枚も開いても、見に行くまで読みにいかない）。
+///
+/// ただし ListView は**ここで作る**。タブ切替の各経路は「タブは既にビューを持っている」前提で
+/// 可視を切り替えるだけなので、生成を先送りすると切り替えた先が永久に空白になる。生成直後の
+/// ウィンドウは `WS_VISIBLE` 付きなので隠し、`ViewPlaceholder::Loading` を載せておく
+/// （初回の列挙は `NavKind::Replace` で「読み込み中」を立てないため、載せないと切り替えた
+/// 瞬間だけ説明の無い空白が出る）。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn open_path_in_background_tab(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    path: VirtualPath,
+) {
+    use crate::presentation::components::specs::ListViewOperation;
+    use crate::presentation::constants::id;
+    use crate::presentation::itemviews::item_list_view::{ItemListView, ViewPlaceholder};
+
+    let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+        return;
+    };
+    let new_tab_index = pane.add_tab(path);
+    let listview_id = if pane_index == 0 {
+        id::LIST_VIEW
+    } else {
+        id::LIST_VIEW_2
+    };
+    if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
+        lv.set_visible(false);
+        lv.set_placeholder(ViewPlaceholder::Loading);
+        let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+        state.ui.pane_manager.panes[pane_index].tabs[new_tab_index].list_view = Some(boxed_lv);
+    }
+}
+
 /// 新規タブを開く場所を決める（#1261）。設定が「ホーム」なら `home://`、それ以外
 /// （未設定・未知の値を含む）は `current_path` をそのまま返す。
 fn new_tab_path(config: &AppConfig, current_path: VirtualPath) -> VirtualPath {
@@ -243,6 +292,82 @@ mod tests {
         let path = new_tab_path(&config_with(Some(NEW_TAB_LOCATION_HOME)), current());
         assert!(HomeController::is_home(&path));
         assert_eq!(path, HomeController::home_path());
+    }
+
+    /// バックグラウンドの新規タブ（#1418）。**開いても表示中のタブが変わらない**ことが
+    /// この経路の存在理由なので、増えた事実と「動いていない」ことを対で固定する。
+    ///
+    /// `ItemListView::new` は親ウィンドウが無いテストでは失敗して `list_view` が `None` の
+    /// ままになるが、ここで見たいのはタブの増え方とアクティブの据え置きなので影響しない。
+    #[test]
+    fn opening_a_background_tab_keeps_the_visible_tab_and_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state, push_second_pane,
+        };
+
+        let mut state = create_test_state();
+        push_second_pane(&mut state);
+        state.ui.pane_manager.set_active_pane_index(0);
+        let before = state.ui.pane_manager.panes[0].get_current_path().clone();
+        let target = VirtualPath::from_physical(std::path::PathBuf::from("D:\\work"));
+
+        // 非アクティブな 1 番ペインへ開く（逆ペインの中クリックに相当）。
+        unsafe {
+            open_path_in_background_tab(&mut state, HWND(std::ptr::null_mut()), 1, target.clone());
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs.len(),
+            2,
+            "指定したペインにタブが 1 枚増えるべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs[1]
+                .navigator
+                .get_current_path(),
+            &target,
+            "増えたタブは指定パスを指すべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].active_tab_index, 0,
+            "アクティブタブは動かさない（開いたタブへ移らないのがこの経路の要件）"
+        );
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            0,
+            "アクティブペインも動かさない（逆ペインを 1 回中クリックしただけで操作対象が移ると驚く）"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &before,
+            "見えている場所は変わらない"
+        );
+    }
+
+    /// バックグラウンドタブは**列挙を投入しない**（遅延ロード、#1418）。切替の全経路が
+    /// 切替後に `refresh_pane` を呼ぶので、ここで走らせても捨てられるだけ。投入を足すと
+    /// 中クリック 1 回ごとに到達の遅い場所を読みにいく。
+    #[test]
+    fn opening_a_background_tab_does_not_start_listing() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        unsafe {
+            open_path_in_background_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                VirtualPath::from_physical(std::path::PathBuf::from("D:\\work")),
+            );
+        }
+
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .tabs
+                .iter()
+                .all(|t| t.in_flight_listing.is_none()),
+            "開いた時点では列挙ジョブを載せない"
+        );
     }
 
     /// 明示的な `"current"` と未知の値はどちらもカレントパスへ倒す。

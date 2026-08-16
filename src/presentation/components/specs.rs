@@ -285,6 +285,11 @@ pub trait ListViewOperation {
     fn take_pending_spring(&self) -> Option<usize> {
         None
     }
+    /// 中クリックされた行の表示インデックスを取り出す（取り出すとクリアする、#1418）。
+    /// `ILVN_MIDDLE_CLICK` 受信時に呼ぶ。未対応ビューは `None`（既定）。
+    fn take_pending_middle_click(&self) -> Option<usize> {
+        None
+    }
     /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）を適用する。`widths` は列
     /// config キー（"name" 等）→ 96dpi 論理 px。未対応ビューは no-op。既定 no-op。
     fn apply_saved_column_widths(&self, _widths: &std::collections::BTreeMap<String, i32>) {}
@@ -509,6 +514,11 @@ pub trait TreeViewOperation {
     }
     /// 展開され子取得待ちのノードハンドルを取り出す（`ILVN_EXPAND_NEEDED` 受信時）。
     fn take_pending_expand(&self) -> Option<usize>;
+    /// 中クリックされたノードハンドルを取り出す（取り出すとクリアする、#1418）。
+    /// `ILVN_MIDDLE_CLICK` 受信時に呼ぶ。未対応ビューは `None`（既定）。
+    fn take_pending_middle_click_node(&self) -> Option<usize> {
+        None
+    }
     /// インラインリネーム（#1050）をノード `node` の行で開始する。名前セルの矩形に `EDIT` を
     /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
     /// 折り畳まれていて可視でない場合などは `false` を返し、呼び出し側は従来のリネーム

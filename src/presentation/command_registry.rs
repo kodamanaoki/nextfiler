@@ -1603,6 +1603,28 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // カーソル位置のフォルダーを新規タブで開く（#1418）。既定キーは配らない——修飾＋英字は
+    // 恒久予約（インクリメンタルサーチ）で、残りの空きも「空いているから」では配らない方針
+    // （#1379）。パレットとユーザー割当から届く。
+    //
+    // `enabled` を `needs_target` に留めるのは「迷ったら有効にする」ポリシー（可否判定の
+    // コメント参照）。`CommandContext` は対象がフォルダーかを持たないので、ここで厳密に
+    // 絞ろうとすると対象の種類を毎選択ごとに引く羽目になる。フォルダーでなければ実行が
+    // 空振りするだけで害は無い。
+    Command {
+        id: menu::IDM_TAB_OPEN_IN_NEW_TAB,
+        name: "open-in-new-tab",
+        name_key: "cmd-tab-open-in-new-tab",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Tab,
+        enabled: needs_target,
+        checked: None,
+    },
     // ツリーフォーカス版（リストの `I` / `A` / `T` とは別コマンド）。
     Command {
         id: menu::IDM_TREE_INFO,

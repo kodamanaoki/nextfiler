@@ -292,6 +292,13 @@ define_menu_ids! {
     IDM_TAB_PREV;
     /// `Ctrl+PageDown`: 次のタブへ。
     IDM_TAB_NEXT;
+    /// カーソル位置のフォルダーを**バックグラウンドの**新規タブで開く（#1418）。中クリック・
+    /// 右クリックメニューと同じ [`tab_ops::open_path_in_background_tab`] へ合流する。
+    /// 対象はフォーカスのある側（ツリーなら選択ノード、それ以外は一覧のフォーカス行）。
+    ///
+    /// [`tab_ops::open_path_in_background_tab`]:
+    ///     crate::presentation::keyboard::tab_ops::open_path_in_background_tab
+    IDM_TAB_OPEN_IN_NEW_TAB;
 
     /// 選択項目の一括リネームダイアログを開く（#935、親 #43）。単一/複数で分岐する
     /// [`IDM_EDIT_RENAME`]（`R`）とは別に、メニュー・コマンドパレットから常に

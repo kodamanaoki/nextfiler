@@ -2331,3 +2331,145 @@ fn activating_the_parent_dir_row_moves_even_while_filtering() {
         .expect("親フォルダーへの列挙要求が投入されるべき");
     assert_eq!(requested, VirtualPath::from_string("C:\\"));
 }
+
+// ===== 新しいタブで開く（#1418）=====
+
+/// 一覧に `list_dir` をフォーカス、ツリーに `C:\tree_dir` を選択で据えた状態を作る。
+/// `open-in-new-tab` の対象がどちらから採られるかを 1 回の実行で見分けられるよう、
+/// **両方に別々のフォルダーを置く**。
+fn setup_for_open_in_new_tab() -> TestSetup {
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::components::specs::TreeViewOperation;
+    use crate::tests::mocks::{MockListView, MockTreeView};
+    use std::path::PathBuf;
+
+    let mut setup = TestSetup::new();
+
+    let list_item = FileItem::new(
+        "list_dir".to_string(),
+        PathBuf::from(r"C:\list_dir"),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    );
+    let mock = MockListView::new();
+    *mock.item_count.lock().unwrap() = 1;
+    *mock.model_items.lock().unwrap() = vec![list_item];
+    *mock.selected_index.lock().unwrap() = Some(0);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(mock));
+
+    let tree_node = FileItem::new(
+        "tree_dir".to_string(),
+        PathBuf::from(r"C:\tree_dir"),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    );
+    let tv = MockTreeView::new(vec![tree_node]);
+    TreeViewOperation::select_node(&tv, 0);
+    setup.state.ui.tree_view_state.view = Some(Box::new(tv));
+    setup
+        .state
+        .ui
+        .tree_view_state
+        .item_map
+        .insert(0, VirtualPath::Physical(PathBuf::from(r"C:\tree_dir")));
+
+    setup
+}
+
+fn opened_tab_path(setup: &TestSetup) -> VirtualPath {
+    let tabs = &setup.state.ui.pane_manager.panes[0].tabs;
+    assert_eq!(tabs.len(), 2, "バックグラウンドタブが 1 枚増えるべき");
+    tabs[1].navigator.get_current_path().clone()
+}
+
+/// `open-in-new-tab`（#1418）の対象は**最後にフォーカスした側**で決まる。一覧側。
+#[test]
+fn open_in_new_tab_targets_the_focused_list_row() {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = setup_for_open_in_new_tab();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+    let res = NavigationHandler::handle(
+        HWND(std::ptr::null_mut()),
+        &mut setup.state,
+        menu::IDM_TAB_OPEN_IN_NEW_TAB as u32,
+    );
+
+    assert!(res.is_some(), "ハンドラーへ配線されているべき");
+    assert_eq!(
+        opened_tab_path(&setup),
+        VirtualPath::Physical(std::path::PathBuf::from(r"C:\list_dir"))
+    );
+    assert_eq!(
+        setup.state.ui.pane_manager.panes[0].active_tab_index, 0,
+        "バックグラウンドで開く（表示中のタブは切り替わらない）"
+    );
+}
+
+/// ツリーにフォーカスがあるときは選択ノードが対象。ここを一覧固定にすると、ツリーの
+/// 右クリックメニューから実行しても一覧のカーソル行が開く（見ている行と違う場所が開く）。
+#[test]
+fn open_in_new_tab_targets_the_selected_tree_node_when_the_tree_has_focus() {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = setup_for_open_in_new_tab();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+    NavigationHandler::handle(
+        HWND(std::ptr::null_mut()),
+        &mut setup.state,
+        menu::IDM_TAB_OPEN_IN_NEW_TAB as u32,
+    );
+
+    assert_eq!(
+        opened_tab_path(&setup),
+        VirtualPath::Physical(std::path::PathBuf::from(r"C:\tree_dir"))
+    );
+}
+
+/// フォーカス行がフォルダーでなければ何も起きない（コマンドは常に有効なので、実行が
+/// 空振りする側で受ける）。
+#[test]
+fn open_in_new_tab_does_nothing_on_a_file_row() {
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::FocusedPane;
+    use crate::tests::mocks::MockListView;
+
+    let mut setup = TestSetup::new();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    let mock = MockListView::new();
+    *mock.item_count.lock().unwrap() = 1;
+    *mock.model_items.lock().unwrap() = vec![FileItem::new(
+        "a.txt".to_string(),
+        std::path::PathBuf::from(r"C:\a.txt"),
+        FileType::File,
+        0,
+        None,
+        0,
+    )];
+    *mock.selected_index.lock().unwrap() = Some(0);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(mock));
+
+    NavigationHandler::handle(
+        HWND(std::ptr::null_mut()),
+        &mut setup.state,
+        menu::IDM_TAB_OPEN_IN_NEW_TAB as u32,
+    );
+
+    assert_eq!(
+        setup.state.ui.pane_manager.panes[0].tabs.len(),
+        1,
+        "ファイル行ではタブを増やさない"
+    );
+}

@@ -10,13 +10,15 @@
 //! - `ILVN_TREE_EXPANSION_CHANGED`（展開/折りたたみ）: ツリー監視の再追従＋可視ノードの投入。
 //! - `ILVN_DROP`: 内部 D&D（#587）のドロップ確定。転送を投入する。
 //! - `ILVN_RENAME_COMMIT`: その場編集（#1050）の確定。改名ジョブ経路へ流す。
+//! - `ILVN_MIDDLE_CLICK`: 中クリックされたノードをバックグラウンドの新規タブで開く（#1418）。
 //! - `ILVN_BACKSPACE`（`LVN_KEYDOWN`(VK_BACK) 相当）: 選択ノードの親へ移動（#656）。
 
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_RENAME_COMMIT,
-    ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_MIDDLE_CLICK,
+    ILVN_RENAME_COMMIT, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_SELECTION_CHANGED,
+    ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
@@ -70,6 +72,9 @@ pub unsafe fn handle(
     } else if code == ILVN_RENAME_COMMIT {
         handle_rename_commit(state, window);
         Some(LRESULT(0))
+    } else if code == ILVN_MIDDLE_CLICK {
+        handle_middle_click(state, window);
+        Some(LRESULT(0))
     } else if code == ILVN_BACKSPACE {
         // ツリーフォーカス時の BackSpace はハイライト中の選択ノードの親へ移動する（#656）。
         // current_path 基準ではなく選択ノード基準にすることで、未認証クラウドノード選択
@@ -91,6 +96,36 @@ pub unsafe fn handle(
         Some(LRESULT(0))
     } else {
         None
+    }
+}
+
+/// 中クリック（`ILVN_MIDDLE_CLICK`、#1418）。カーソル下のノードを**アクティブペインの**
+/// バックグラウンド新規タブで開く。
+///
+/// ツリーは選択を動かさない（`ILVN_TREE_SELECTION_CHANGED` を伴わない）ので、対象は選択ノード
+/// ではなくビューが控えた**中クリックされたノード**。ハイライトを動かさずに何枚でも開ける。
+///
+/// 一覧側（`listview_notify_handler::handle_middle_click`）と違い合成リスティングの除外が要らない
+/// ——ツリーは `item_map` に確定した `VirtualPath` を持っており、項目名から join して導出する
+/// 段が無いため。開く先はツリーが左クリックでナビゲートするのと同じパスになる。
+fn handle_middle_click(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
+    let Some(node) = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .and_then(|tv| tv.take_pending_middle_click_node())
+    else {
+        return;
+    };
+    let Some(path) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
+        return;
+    };
+    let pane_index = state.ui.pane_manager.active_pane_index();
+    unsafe {
+        crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
+            state, window, pane_index, path,
+        );
     }
 }
 
@@ -422,4 +457,97 @@ pub(crate) fn confirm_box_login_if_needed(
         );
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::tests::mocks::MockTreeView;
+    use std::path::PathBuf;
+    use windows::Win32::Foundation::HWND;
+
+    /// ノード 0 = `C:\dir` のツリーを据え、中クリックの保留値を仕込む。
+    fn setup(pending: Option<usize>) -> WindowState {
+        let mut state = create_test_state();
+        let node = FileItem::new(
+            "dir".to_string(),
+            PathBuf::from(r"C:\dir"),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let tv = MockTreeView::new(vec![node]);
+        *tv.pending_middle_click.lock().unwrap() = pending;
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from(r"C:\dir")));
+        state
+    }
+
+    fn send_middle_click(state: &mut WindowState) {
+        unsafe {
+            handle(
+                state,
+                HWND(std::ptr::null_mut()),
+                LPARAM(0),
+                std::ptr::null(),
+                ILVN_MIDDLE_CLICK,
+            );
+        }
+    }
+
+    /// ツリーの中クリックはアクティブペインへバックグラウンドの新規タブを開く（#1418）。
+    /// **対象は選択ノードではなく中クリックされたノード**——ツリーは中クリックで選択を
+    /// 動かさないので、選択を見ると常にハイライト行が開いてしまう。
+    #[test]
+    fn middle_clicking_a_node_opens_a_background_tab_in_the_active_pane() {
+        let mut state = setup(Some(0));
+        // 選択は別のところ（未選択）のまま。中クリックしたノードが開くことを見る。
+        assert_eq!(
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node()),
+            None,
+            "前提: 中クリックは選択を動かさない"
+        );
+
+        send_middle_click(&mut state);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            2,
+            "アクティブペインにタブが 1 枚増えるべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .get_current_path(),
+            &VirtualPath::Physical(PathBuf::from(r"C:\dir")),
+            "増えたタブは `item_map` のパスを指すべき"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            "表示中のタブは切り替わらない"
+        );
+    }
+
+    /// 行に当たらなかった中クリック（保留値が無い）では何も起きない。
+    #[test]
+    fn middle_click_without_a_target_node_opens_nothing() {
+        let mut state = setup(None);
+
+        send_middle_click(&mut state);
+
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+    }
 }
