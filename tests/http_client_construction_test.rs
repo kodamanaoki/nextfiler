@@ -66,6 +66,52 @@ fn ident_starts_at(s: &str, at: usize, ident: &str) -> bool {
             .is_none_or(|c| !is_ident_char(c))
 }
 
+/// `s[open]` の `{` に対応する `}` の位置。
+fn matching_brace(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `use` 項目のうち **`reqwest::` にぶら下がる枝**だけの範囲を返す。
+///
+/// `at` は `reqwest` の開始位置。直後が `{` なら対応する `}` の内側、そうでなければ
+/// 同じ深さの `,` か枝の終わりまで。`use {crate::foo::Client as D, reqwest::Method};`
+/// のような別 root 混在を、パス関係を見ずに巻き込まないためにこれが要る。
+fn reqwest_branch(item: &str, at: usize) -> Option<(usize, usize)> {
+    let mut p = at + "reqwest".len();
+    if !item[p..].starts_with("::") {
+        return None;
+    }
+    p += 2;
+    p += item[p..].len() - item[p..].trim_start().len();
+    if item[p..].starts_with('{') {
+        return matching_brace(item, p).map(|close| (p + 1, close));
+    }
+    let mut depth = 0usize;
+    for (i, c) in item[p..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some((p, p + i)),
+            '}' => depth -= 1,
+            ',' if depth == 0 => return Some((p, p + i)),
+            _ => {}
+        }
+    }
+    Some((p, item.len()))
+}
+
 /// `reqwest::Client` / `reqwest::ClientBuilder` に別名を与える宣言の位置。
 ///
 /// `use` 項目は `;` までを 1 単位として見るので、`use reqwest::{\n Client as C,\n …\n};` の
@@ -74,7 +120,7 @@ fn ident_starts_at(s: &str, at: usize, ident: &str) -> bool {
 fn reqwest_type_aliases(masked: &str) -> Vec<usize> {
     let mut out = Vec::new();
 
-    // `use …;` の中の `Client as` / `ClientBuilder as`
+    // `use …;` の中で、reqwest にぶら下がる枝の `Client as` / `ClientBuilder as`
     let mut from = 0usize;
     while let Some(hit) = masked[from..].find("use") {
         let at = from + hit;
@@ -87,15 +133,25 @@ fn reqwest_type_aliases(masked: &str) -> Vec<usize> {
             .map(|i| at + i)
             .unwrap_or(masked.len());
         let item = &masked[at..end];
-        if !(0..item.len()).any(|i| ident_starts_at(item, i, "reqwest")) {
-            continue;
-        }
-        for name in ALIASABLE {
-            for i in 0..item.len() {
-                if ident_starts_at(item, i, name)
-                    && item[i + name.len()..].trim_start().starts_with("as ")
-                {
-                    out.push(at + i);
+
+        let mut scan = 0usize;
+        while let Some(hit) = item[scan..].find("reqwest") {
+            let root = scan + hit;
+            scan = root + "reqwest".len();
+            if !ident_starts_at(item, root, "reqwest") {
+                continue;
+            }
+            let Some((start, stop)) = reqwest_branch(item, root) else {
+                continue;
+            };
+            let branch = &item[start..stop];
+            for name in ALIASABLE {
+                for i in 0..branch.len() {
+                    if ident_starts_at(branch, i, name)
+                        && branch[i + name.len()..].trim_start().starts_with("as ")
+                    {
+                        out.push(at + start + i);
+                    }
                 }
             }
         }
@@ -185,6 +241,10 @@ fn the_scan_rejects_aliases_of_the_reqwest_constructor_types() {
         "use reqwest::{\n    Client as HttpClient,\n    Method,\n};",
         "type HttpClient = reqwest::Client;",
         "type B = reqwest::ClientBuilder;",
+        // 別 root と混ざっていても、reqwest の枝の別名は挙げる
+        "use {crate::foo::Bar, reqwest::Client as HttpClient};",
+        // 入れ子の枝の中でも挙げる
+        "use reqwest::{header::HeaderMap, Client as HttpClient};",
     ] {
         assert!(
             !reqwest_type_aliases(&lex(bad).masked).is_empty(),
@@ -203,6 +263,13 @@ fn the_scan_rejects_aliases_of_the_reqwest_constructor_types() {
         "let c = reqwest::Client::new();",
         // 別のクレート・別の型の別名
         "use crate::infrastructure::webdav_filesystem::client::WebDavClient as Dav;",
+        // 同じ use 項目に別 root が混ざっていても、reqwest の枝に無い `as` は通す
+        "use {crate::foo::Client as DomainClient, reqwest::Method};",
+        "use {reqwest::Method, crate::foo::ClientBuilder as DomainBuilder};",
+        // reqwest の枝は入れ子でも、別名を付けていなければ通す
+        "use reqwest::{header::HeaderMap, Client, Method};",
+        // 名前に reqwest を含むだけの別モジュール
+        "use crate::reqwest_helpers::Client as C;",
     ] {
         assert!(
             reqwest_type_aliases(&lex(good).masked).is_empty(),

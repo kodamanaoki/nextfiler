@@ -244,15 +244,16 @@ mod tests {
     /// と分類器は「接続段階でない」と判断して**一度も発火しなくなる**（#1692 で一度踏んだ、
     /// 緑のまま素通りする形）。合成したエラーでは `reqwest::Error` を作れないので実物で測る。
     ///
-    /// 宛先は誰も listen していない予約ポート。動的ポート範囲を使わないので、並行して
-    /// 走るテストがポートを取り返す競争にはならない。
+    /// 宛先はポート 0。**サービスへ割り当てられない**と決まっているので、誰かが listen
+    /// していて接続が成功してしまう余地が無い（「今は空いていそうなポート」を選ぶと、
+    /// それ自体が環境依存の赤になる——このPRが消そうとしているものと同じ形）。
     #[tokio::test]
     async fn a_real_connect_failure_is_seen_as_the_connect_stage() {
         let err = new_client()
-            .get("http://127.0.0.1:1/")
+            .get("http://127.0.0.1:0/")
             .send()
             .await
-            .expect_err("誰も listen していないので接続できない");
+            .expect_err("ポート 0 へは接続できない");
         let as_dyn: &(dyn std::error::Error + 'static) = &err;
         assert!(
             is_connect_stage(Some(as_dyn)),
