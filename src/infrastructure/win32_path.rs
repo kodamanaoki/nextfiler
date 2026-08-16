@@ -263,6 +263,11 @@ pub fn exact_wide(path: &Path) -> Vec<u16> {
 /// 保護は既定側に残る。この入口を使うのは「その名前の項目を手にしている」呼び出しだけで、
 /// 利用者が打った文字列をそのまま解決する経路（`.` / `..` を含むパス）では使わない
 /// （`.` / `..` は [`has_shell_unaddressable_component`] が偽を返すのでここでも変換されない）。
+///
+/// ただし**異常名と `.` / `..` が同じパスに混ざると exact 側へ倒れ、そこでは `.` / `..` が
+/// 解決されない**（`C:\dotdir.\..\other`）。[`exact_wide`] と同じく、呼び出し前に
+/// `domain::virtual_path::normalize_path_buf` を通しておくこと（`list_directory` はそうしている）。
+/// この関数は正規化しない。
 pub fn existing_item_wide(path: &Path) -> Vec<u16> {
     if has_shell_unaddressable_component(path) {
         exact_wide(path)
