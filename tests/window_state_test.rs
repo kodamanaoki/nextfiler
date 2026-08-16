@@ -11,6 +11,7 @@ use nextfiler::presentation::windows::window_state::{
 use nextfiler::tests::mocks::{
     CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
 };
+use nextfiler::tests::temp_files::TempConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -19,9 +20,16 @@ use std::sync::Once;
 
 static INIT: Once = Once::new();
 
-fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogService>) {
-    let (state, fs, dialog_service, _notifier) = setup_window_state_with_notifier();
-    (state, fs, dialog_service)
+/// 設定ファイルの入れ物も返す。**呼び出し側はテストの終わりまで持ち続けること**——
+/// 落とすと `ConfigRepository` の書き込み先ごと消える（#1708）。
+fn setup_window_state() -> (
+    WindowState,
+    Arc<MockFileSystem>,
+    Arc<MockDialogService>,
+    TempConfig,
+) {
+    let (state, fs, dialog_service, _notifier, temp_config) = setup_window_state_with_notifier();
+    (state, fs, dialog_service, temp_config)
 }
 
 /// ジョブの完了通知先も返す `setup_window_state`。JobManager の非同期実行の完了を
@@ -31,6 +39,7 @@ fn setup_window_state_with_notifier() -> (
     Arc<MockFileSystem>,
     Arc<MockDialogService>,
     Arc<CapturingFileOperationNotifier>,
+    TempConfig,
 ) {
     INIT.call_once(|| {
         let _ = nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
@@ -43,9 +52,10 @@ fn setup_window_state_with_notifier() -> (
     let providers = vec![];
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let dialog_service = Arc::new(MockDialogService::new());
-    let config_store = Arc::new(
-        nextfiler::infrastructure::config_repository::ConfigRepository::new("test_config.toml"),
-    );
+    // 相対名を渡すと `test_config.toml` とその兄弟（`.bak` など）がテストプロセスの
+    // カレントディレクトリ＝リポジトリルートへ落ちる。一時ディレクトリごと所有する（#1708）。
+    let temp_config = TempConfig::new();
+    let config_store = temp_config.shared();
 
     let mut state = WindowState::new(
         &config,
@@ -81,12 +91,12 @@ fn setup_window_state_with_notifier() -> (
     let job_manager = JobManager::new(notifier.clone());
     state.services.job_manager = Some(job_manager);
 
-    (state, fs, dialog_service, notifier)
+    (state, fs, dialog_service, notifier, temp_config)
 }
 
 #[test]
 fn test_handle_file_op_complete_success() {
-    let (mut state, _, _) = setup_window_state();
+    let (mut state, _, _, _config) = setup_window_state();
     state.ui.processing_tasks_count = 1;
 
     // Simulate completion with success
@@ -108,7 +118,7 @@ fn test_handle_file_op_complete_success() {
 
 #[test]
 fn test_handle_file_op_complete_error() {
-    let (mut state, _, dialog_service) = setup_window_state();
+    let (mut state, _, dialog_service, _config) = setup_window_state();
     state.ui.processing_tasks_count = 1;
 
     // Simulate completion with error (AppError::Io)
@@ -143,7 +153,7 @@ fn test_handle_file_op_complete_error() {
 
 #[test]
 fn test_handle_delete_paths_triggers_service() {
-    let (mut state, fs, dialog_service, notifier) = setup_window_state_with_notifier();
+    let (mut state, fs, dialog_service, notifier, _config) = setup_window_state_with_notifier();
     let items = vec![(
         PathBuf::from("C:\\test\\file1.txt"),
         "file1.txt".to_string(),
@@ -177,7 +187,7 @@ fn test_handle_delete_paths_triggers_service() {
 /// 恒久削除（#862）は確認ダイアログへ permanent を伝え、`delete_items_permanently` を呼ぶ。
 #[test]
 fn test_handle_delete_paths_permanent_uses_permanent_delete() {
-    let (mut state, fs, dialog_service, notifier) = setup_window_state_with_notifier();
+    let (mut state, fs, dialog_service, notifier, _config) = setup_window_state_with_notifier();
     let items = vec![(
         PathBuf::from("C:\\test\\file1.txt"),
         "file1.txt".to_string(),
@@ -222,7 +232,7 @@ fn test_handle_delete_paths_permanent_uses_permanent_delete() {
 /// ごみ箱行き）では、Shift+Delete を通常削除へ倒す（#862）。「元に戻せません」と嘘をつかない。
 #[test]
 fn test_permanent_delete_falls_back_on_unsupported_fs() {
-    let (mut state, fs, dialog_service, notifier) = setup_window_state_with_notifier();
+    let (mut state, fs, dialog_service, notifier, _config) = setup_window_state_with_notifier();
     fs.set_permanent_delete_support(false);
     let items = vec![(
         PathBuf::from("C:\\test\\file1.txt"),
@@ -270,7 +280,7 @@ fn test_permanent_delete_falls_back_on_unsupported_fs() {
 /// 特に致命的（#862 / 穴の出所は #935 と同じ `get_selected_items` のフォールバック）。
 #[test]
 fn test_delete_skips_parent_dir_entry() {
-    let (mut state, fs, dialog_service) = setup_window_state();
+    let (mut state, fs, dialog_service, _config) = setup_window_state();
     // `..` の FileItem は path が親フォルダー自身になる。
     let items = vec![(PathBuf::from("C:\\test"), "..".to_string())];
 
@@ -304,7 +314,7 @@ fn test_delete_skips_parent_dir_entry() {
 /// 恒久削除は復元できないため `ForwardDelete` 文脈を登録しない（＝Undo 対象外。#862）。
 #[test]
 fn test_permanent_delete_registers_no_undo_context() {
-    let (mut state, fs, dialog_service) = setup_window_state();
+    let (mut state, fs, dialog_service, _config) = setup_window_state();
     let items = vec![(
         PathBuf::from("C:\\test\\file1.txt"),
         "file1.txt".to_string(),
@@ -341,7 +351,7 @@ fn test_permanent_delete_registers_no_undo_context() {
 
 #[test]
 fn test_handle_file_op_progress_creates_dialog() {
-    let (mut state, _, _) = setup_window_state();
+    let (mut state, _, _, _config) = setup_window_state();
     assert!(state.ui.progress_dialog.is_none());
 
     let payload = ProgressPayload {
@@ -372,7 +382,7 @@ fn test_handle_file_op_progress_creates_dialog() {
 /// 残り続ける（行を消す唯一の経路がこの呼び出し）。
 #[test]
 fn test_handle_file_op_progress_updates_the_rate_line() {
-    let (mut state, _, dialog_service) = setup_window_state();
+    let (mut state, _, dialog_service, _config) = setup_window_state();
 
     for processed in [200u64, 400] {
         FileOperationController::handle_file_op_progress(
@@ -398,7 +408,7 @@ fn test_handle_file_op_progress_updates_the_rate_line() {
 
 #[test]
 fn test_close_last_tab_dual_pane_left() {
-    let (mut state, fs, _dialog_service) = setup_window_state();
+    let (mut state, fs, _dialog_service, _config) = setup_window_state();
 
     // Manually setup dual-pane state to avoid real Win32 calls failing
     let factory = Box::new(MockFactory);
@@ -443,7 +453,7 @@ fn test_close_last_tab_dual_pane_left() {
 
 #[test]
 fn test_close_last_tab_dual_pane_right() {
-    let (mut state, fs, _dialog_service) = setup_window_state();
+    let (mut state, fs, _dialog_service, _config) = setup_window_state();
 
     let factory = Box::new(MockFactory);
     let providers = vec![];

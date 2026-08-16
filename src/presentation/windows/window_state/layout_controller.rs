@@ -762,15 +762,12 @@ mod tests {
     /// 見るテストにすると、次に幅を足したときに同じ書き忘れを繰り返しても緑のままになる。
     #[test]
     fn the_splitter_positions_are_written_to_the_config() {
-        use crate::infrastructure::config_repository::ConfigRepository;
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
-        use std::sync::Arc;
+        use crate::tests::temp_files::TempConfig;
 
-        let config_file = tempfile::NamedTempFile::new().unwrap();
+        let config_file = TempConfig::new();
         let mut state = create_test_state();
-        state.services.config_repository = Some(Arc::new(ConfigRepository::new(
-            config_file.path().to_str().unwrap(),
-        )));
+        state.services.config_repository = Some(config_file.shared());
 
         state.ui.layout_state.tree_splitter_pos = 0.42;
         state.ui.layout_state.pane_splitter_pos = 0.37;
@@ -798,12 +795,12 @@ mod tests {
     fn import_then_save_config_keeps_imported_values() {
         use crate::application::pinned_folder_manager::PinnedFolderManager;
         use crate::domain::config::{AppConfig, ConfigStore, HistoryConfig, RegisteredFolder};
-        use crate::infrastructure::config_repository::ConfigRepository;
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::temp_files::TempConfig;
         use std::sync::Arc;
 
-        let config_file = tempfile::NamedTempFile::new().unwrap();
-        let repo = Arc::new(ConfigRepository::new(config_file.path()));
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
         let mut state = create_test_state();
         state.services.config_repository = Some(repo.clone());
         state

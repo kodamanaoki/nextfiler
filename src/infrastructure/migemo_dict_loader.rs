@@ -53,14 +53,11 @@ fn decode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::temp_files::TempFile;
     use std::collections::BTreeSet;
-    use std::io::Write;
 
-    fn write_temp(bytes: &[u8]) -> tempfile::NamedTempFile {
-        let mut file = tempfile::NamedTempFile::new().expect("temp file");
-        file.write_all(bytes).expect("write");
-        file.flush().expect("flush");
-        file
+    fn write_temp(bytes: &[u8]) -> TempFile {
+        TempFile::with_contents("migemo-dict.txt", bytes)
     }
 
     fn words(dict: &MigemoDictionary, prefix: &str) -> BTreeSet<String> {
