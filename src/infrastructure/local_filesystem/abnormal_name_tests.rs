@@ -626,13 +626,12 @@ fn transfer_does_not_touch_the_normalized_neighbour() {
 ///
 /// それでもこのテストを置くのは、塞いでいるのが**転送の判定ではなく「名前を作る側の検証」**
 /// だから。その検証を外すと `dotdir.` への転送は**隣の `dotdir\normal.txt` へ着地して `Ok` を
-/// 返す**（変異で実測。空振りのテストではない）。#1719 で末尾ピリオド / スペースのフォルダーへ
-/// 入れるようになると、葉の検証を通る宛先（`dotdir.\sub`＝祖先だけが異常名）が作れるようになり、
-/// そこが素通りになる。
+/// 返す**（変異で実測。空振りのテストではない）。**どのエラーで止まるかは問わず**、「隣に
+/// 着地しない」という観測できる結果だけを固定する。
 ///
-/// 判定を転送側にも足して二重にすると、片方を外しても緑になって**どちらの門番も測れなくなる**
-/// （#1625 の教訓）。だから門番は 1 つのままにして、**どのエラーで止まるかは問わず**
-/// 「隣に着地しない」という観測できる結果だけを固定する。
+/// 葉ではなく**祖先**が異常名の宛先はこの検証を通り抜けるので、そちらは転送側の門番が受け持つ
+/// （[`transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_neighbour`]）。
+/// 2 つの門番は入力が重ならない＝片方を外せば必ずどちらかのテストが赤くなる。
 #[test]
 fn transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour() {
     let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -667,6 +666,45 @@ fn transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour() {
         "狙った宛先にも入っていないこと（救済はしていない）"
     );
     assert!(fixture::exists(&normal), "転送元が残っていること");
+}
+
+/// **祖先だけが異常名の宛先**でも隣のフォルダーへ着地しないこと（#1720）。
+///
+/// 宛先の葉は `validate_new_file_name` が止めるが、`dotdir.\sub` のように**葉が普通の名前**なら
+/// その検査は通る。そこから先はシェルの解決なので、隣に `dotdir` が在れば転送は
+/// **`dotdir\sub` へ着地して `Ok` を返す**（実測。`TransferDest` も隣のパスを指すので Undo まで
+/// 隣を向く）。#1719 で末尾ピリオドのフォルダーへ入れるようになったため、この宛先は UI から
+/// 到達できる。
+#[test]
+fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, _) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+
+    // 狙う宛先: `dotdir.\sub`（葉は普通の名前）。隣に同じ構造の `dotdir\sub` を置く。
+    let abnormal_parent = fixture::create_dir(tmp.path(), "dotdir.");
+    let dest = abnormal_parent.join("sub");
+    std::fs::create_dir(crate::infrastructure::win32_path::exact_path(&dest)).expect("sub");
+    let neighbour_sub = tmp.path().join("dotdir").join("sub");
+    std::fs::create_dir_all(&neighbour_sub).expect("neighbour");
+
+    let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
+
+    assert!(
+        matches!(result, Err(AppError::ItemsNotTransferred(_))),
+        "転送されなかったことが返ること: {result:?}"
+    );
+    assert!(
+        fixture::real_names(&neighbour_sub).is_empty(),
+        "隣のフォルダーへ着地していないこと: {:?}",
+        fixture::real_names(&neighbour_sub)
+    );
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "狙った宛先にも入っていないこと（救済はしていない）"
+    );
 }
 
 /// 複製も隣を掴まないこと（#1720）。

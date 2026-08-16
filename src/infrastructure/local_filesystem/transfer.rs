@@ -338,6 +338,21 @@ fn transfer_items(
                 return (Vec::new(), Err(AppError::Io(e)));
             }
 
+            // **宛先も同じ解決を通る**（#1720）。祖先が異常名だと通常名前空間が末尾を落とし、
+            // `dotdir.\sub` への転送が隣の `dotdir\sub` へ**着地して `Ok` を返す**（実測。#1719 で
+            // 末尾ピリオドのフォルダーへ入れるようになったため UI から到達できる）。
+            //
+            // 上の `validate_new_file_name` は宛先の**葉**しか見ないので、この検査と守備範囲が
+            // 重ならない（葉が異常名なら向こうが `InvalidFileName` で止める）。二重の門番ではなく、
+            // それぞれ別の入力で初めて効く。
+            if win32_path::has_shell_unaddressable_component(&dest) {
+                log::warn!("宛先をシェルで指せないため転送しない: {dest:?}");
+                return (
+                    Vec::new(),
+                    Err(AppError::ItemsNotTransferred(display_names(&srcs))),
+                );
+            }
+
             let dst_wide = to_wide(dest.as_os_str());
             let dst_item: IShellItem =
                 match SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None) {
