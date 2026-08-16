@@ -33,6 +33,10 @@ mod reparse_point_tests;
 #[path = "local_filesystem/acl_tests.rs"]
 mod acl_tests;
 
+#[cfg(test)]
+#[path = "local_filesystem/long_path_tests.rs"]
+mod long_path_tests;
+
 pub struct LocalFileSystem {
     /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページの決定点（設定
     /// `zip_filename_encoding` ＋ 書庫ごとの上書き）。展開コマンドが使う（#1283 / #1502）。

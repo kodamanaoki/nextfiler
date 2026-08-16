@@ -4,9 +4,9 @@ use crate::domain::file_system::{FileItem, FileType, ListingSink};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
-use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::win32_path;
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{
@@ -22,8 +22,13 @@ use windows::core::PCWSTR;
 /// GetLongPathNameW はフォルダー名のケーシングを実際のファイルシステム情報で正規化するが、
 /// ドライブレターのケーシングは変更しない仕様のため、別途大文字化する。
 /// パスが存在しない場合など失敗時は入力をそのまま返す。
+///
+/// **戻り値から `\\?\` を剥がす**（#1327）。verbatim を渡すと `GetLongPathNameW` は verbatim の
+/// まま返してくる（実測: 300 文字のディレクトリで戻り値 304 文字）。この関数の戻り値は
+/// `FileItem.path` や表示パスとしてアプリの中を流れるので、そこに接頭辞を混ぜると
+/// **同じフォルダーが経路によって別の文字列になる**。
 pub fn get_long_path_name(path: &Path) -> PathBuf {
-    let path_wide = to_wide(path.as_os_str());
+    let path_wide = win32_path::file_api_wide(path);
     let mut result = unsafe {
         // None を渡すと必要なバッファサイズ（null 終端含む）を返す
         let needed = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), None);
@@ -36,7 +41,7 @@ pub fn get_long_path_name(path: &Path) -> PathBuf {
             return path.to_path_buf();
         }
         buf.truncate(written as usize);
-        buf
+        win32_path::strip_verbatim_prefix(&buf)
     };
     // GetLongPathNameW はドライブレターのケーシングを変更しないため、
     // "X:\" 形式のパス先頭を大文字に正規化する。
@@ -58,9 +63,6 @@ fn uppercase_drive_letter(path: &mut [u16]) {
         path[0] = u16::from(letter.to_ascii_uppercase());
     }
 }
-
-/// パス区切り `\` の UTF-16 コードユニット。
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// 1 回の `sink.push_batch` で渡すエントリ数。巨大ディレクトリでも全件スキャンの完了を
 /// 待たずに逐次表示でき、かつバッチ境界でキャンセルを確認できる粒度。
@@ -159,14 +161,11 @@ pub fn list_directory(
         ));
     }
 
-    // 列挙パターン（`<dir>\*`）も UTF-16 のまま組む。`String` を挟むと、フォルダー名側に
-    // 未対サロゲートがあるときに存在しないディレクトリを列挙しにいく（#1563）。
-    let mut pattern_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if pattern_wide.last() != Some(&BACKSLASH) {
-        pattern_wide.push(BACKSLASH);
-    }
-    pattern_wide.push(u16::from(b'*'));
-    pattern_wide.push(0);
+    // 列挙パターン（`<dir>\*`）は UTF-16 のまま組む。`String` を挟むと、フォルダー名側に
+    // 未対サロゲートがあるときに存在しないディレクトリを列挙しにいく（#1563）。`\\?\` を
+    // 付けるのは `MAX_PATH` 超のフォルダーで `FindFirstFileW` が `ERROR_PATH_NOT_FOUND` に
+    // なるため（#1327）。**項目のパスは変換前の `path` から組む**ので、一覧に接頭辞は出ない。
+    let pattern_wide = win32_path::file_api_enum_pattern(&path);
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
@@ -287,7 +286,7 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             validation::validate_file_name(&name.to_string_lossy())?;
         }
     }
-    let path_wide = to_wide(path.as_os_str());
+    let path_wide = win32_path::file_api_wide(path);
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {

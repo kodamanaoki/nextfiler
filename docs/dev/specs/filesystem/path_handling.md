@@ -307,6 +307,24 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 
 `onedrive.live.com` の `viewid` パラメーターは Graph API アイテム ID のため、`https://onedrive.live.com/items/{viewid}` 形式に変換する。
 
+### 4.7 Win32 へ渡す形 — `\\?\` 変換 (Issue #1198 / #1327)
+
+ローカルパスを Win32 へ渡すとき、**API の系統によって扱いが正反対**になる。変換は `infrastructure::win32_path` に集約し、そこ以外では行わない。
+
+| API 系統 | 例 | `MAX_PATH`(260) 超 | `\\?\` を付けると |
+| --- | --- | --- | --- |
+| kernel32 のファイル API | `FindFirstFileW` / `CreateFileW` / `GetFileAttributesW` / `SetFileAttributesW` / `GetLongPathNameW` | 通常形式では `ERROR_PATH_NOT_FOUND` | **通る**（マニフェスト・レジストリに依存しない） |
+| シェル API | `SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW` | マニフェスト宣言とレジストリ次第 | **長さに関係なく `E_INVALIDARG`** |
+| `std::fs` | `File::open` / `read_dir` / `metadata` | std が内部で変換するので通る | （呼び出し側では何もしない） |
+
+- ファイル API へは `win32_path::file_api_wide()`（列挙パターンは `file_api_enum_pattern()`）を通す。
+- シェル API へは**通常形式のまま**渡す。「揃えよう」と変換を足すと短いパスの操作まで壊れる。この境界は `local_filesystem::long_path_tests::shell_api_rejects_verbatim_paths_at_any_length` が実測ごと固定している。
+- `nextfiler.exe.manifest` の `<longPathAware>true</longPathAware>` はシェル API 側のためにある。ただし効くのは OS 側の `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が 1 のときだけで、**既定は 0**。0 の機械では、シェル経由の操作（リネーム・削除・コピー / 移動・プロパティ）は 8.3 短縮名が生成されているボリュームでのみ長パスに耐える。
+
+**変換した形は呼び出し口の中で閉じる。** `GetLongPathNameW` のようにパスを返す API は `\\?\` 付きのまま返してくるので、`win32_path::strip_verbatim_prefix()` で戻してから外へ出す。漏らすとアプリが持つパスの形が経路ごとに変わり、`transfer::match_key`（アプリ側のパス）とシェルの `SIGDN_FILESYSPATH`（通常形式）の突き合わせが 1 件も一致しなくなる。
+
+**変換しないパスがある。** `\\?\` を付けると OS は一切正規化しないため、通常名前空間の解決に依存したパス——セグメントが `.` / `..` そのもの、または末尾がピリオド / スペース——は変換すると別のものを指す（`C:\foo.\bar` は通常なら `C:\foo\bar` に解決される）。これらは通常形式のまま渡す。失うのはその種の名前での長パス対応だけ。なお**この判断は異常名（末尾ピリオド / スペース、予約デバイス名）の救済とは正面から衝突する**——救済するには通常名前空間の解決を捨てる決定が要るため、別の課題として扱う。
+
 ---
 
 ## 5. 共有リンクの扱い

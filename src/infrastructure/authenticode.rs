@@ -23,6 +23,7 @@ use crate::application::file_signature::{
 };
 use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
+use crate::infrastructure::win32_path;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::SystemTime;
@@ -65,15 +66,29 @@ const MAX_NAME_CHARS: usize = 1024;
 
 pub struct AuthenticodeVerifier;
 
+/// 検証で Win32 へ渡す UTF-16（NUL 終端）を組む。途中に NUL があるパスは `None`。
+///
+/// `MAX_PATH`(260) 超でも通るよう [`win32_path::file_api_wide`] を通す（#1327）。ここは
+/// `CreateFileW`（kernel32）と `WinVerifyTrust`（wintrust）の両方へ同じバッファが行くが、
+/// **wintrust も `\\?\` を受け付ける**ことを実測で確かめてある——`WTD_CHOICE_FILE`
+/// （`a_signed_system_binary_yields_signer_chain_and_timestamp`）と `WTD_CHOICE_CATALOG`
+/// （`a_catalog_signed_binary_is_not_reported_as_unsigned`）の両経路が verbatim でも署名を
+/// 読めている。シェル API とは違う（あちらは長さに関係なく `E_INVALIDARG`）。
+///
+/// 途中の NUL を先に弾くのは、`PCWSTR` にした時点で別のパスになるから。黙って別ファイルを
+/// 検証するより、検証しなかったと言う。
+fn verification_wide(path: &Path) -> Option<Vec<u16>> {
+    if path.as_os_str().encode_wide().any(|u| u == 0) {
+        return None;
+    }
+    Some(win32_path::file_api_wide(path))
+}
+
 impl SignatureVerifier for AuthenticodeVerifier {
     fn verify(&self, path: &Path) -> Result<SignatureReport, AppError> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            // 途中に NUL があるパスは PCWSTR にした時点で別のパスになる。黙って別ファイルを
-            // 検証するより、検証しなかったと言う。
+        let Some(wide) = verification_wide(path) else {
             return Err(AppError::InvalidPath(path.display().to_string().into()));
-        }
-        wide.push(0);
+        };
 
         let embedded = unsafe { verify_embedded(&wide) };
         // **埋め込み署名が無いときだけカタログを探す。** 署名が付いていれば結論は既に出ており、
@@ -85,12 +100,7 @@ impl SignatureVerifier for AuthenticodeVerifier {
     }
 
     fn identity(&self, path: &Path) -> Option<FileIdentity> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return None;
-        }
-        wide.push(0);
-        unsafe { file_identity(&wide) }
+        unsafe { file_identity(&verification_wide(path)?) }
     }
 }
 
@@ -763,6 +773,64 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    /// `MAX_PATH`(260) 超のファイルでも目印を撮れること（#1327 / PR#1703 レビュー指摘 P2）。
+    ///
+    /// **失敗の出方が「検証エラー」ではなく「ハッシュ結果の消失」になる**のがこの穴の質の悪い
+    /// ところ。`file_identity` の `CreateFileW` が長パスで開けないと `identity` は前後とも
+    /// `None` を返し、[`FileHashJob::execute`] の
+    /// `(before, after)` 照合が `_` 枝——「変わっていないことを確かめられなかった」——へ落ちる。
+    /// そこは成功したハッシュ結果を `file-verify-identity-unknown` のエラーへ置き換え、署名結果も
+    /// 消すので、一覧も読み取りも通っているのに**ファイル検証機能だけが失敗する**。
+    ///
+    /// 前後 2 回撮って一致まで見るのは、片方だけ撮れても照合は `_` 枝へ落ちるため。
+    ///
+    /// [`FileHashJob::execute`]: crate::application::job_manager::jobs
+    #[test]
+    fn a_file_longer_than_max_path_still_yields_an_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = crate::tests::long_paths::deep_dir(dir.path());
+        let path = deep.join("payload.bin");
+        std::fs::write(&path, b"aaaa").unwrap();
+
+        let before = AuthenticodeVerifier
+            .identity(&path)
+            .expect("長パスでも目印を撮れること（撮れないとハッシュ結果ごと捨てられる）");
+        let after = AuthenticodeVerifier
+            .identity(&path)
+            .expect("2 回目も撮れること");
+        assert_eq!(before, after, "触っていないので目印は変わらない");
+    }
+
+    /// `MAX_PATH` 超のファイルでも署名を読めること（同 P2）。
+    ///
+    /// 署名済みバイナリを長パス配下へ複製して検証する。Authenticode は中身に対する署名なので、
+    /// 複製しても埋め込み署名は有効なまま——`WTD_CHOICE_FILE` の経路が長パスで通るかだけが
+    /// 出る。`WinVerifyTrust` へも `\\?\` 付きのバッファが渡る（[`verification_wide`]）ので、
+    /// **wintrust が verbatim を受け付ける**ことの裏取りも兼ねる。
+    #[test]
+    fn a_signed_binary_under_a_long_path_still_reports_its_signature() {
+        let source = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
+        if !source.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let deep = crate::tests::long_paths::deep_dir(dir.path());
+        let copy = deep.join("kernel32.dll");
+        std::fs::copy(source, &copy).expect("長パスへ複製できること");
+
+        let report = AuthenticodeVerifier.verify(&copy).unwrap();
+        assert!(
+            report.trust.has_signature(),
+            "長パス配下の署名済みバイナリを未署名と判定した: {:?}",
+            report.trust
+        );
+        assert!(
+            !report.chain.is_empty(),
+            "署名者を取り出せていない: {:?}",
+            report.chain
+        );
+    }
+
     /// 実在しないファイルの目印は撮れない（＝呼び出し側は「確かめられない」扱いにする）。
     #[test]
     fn a_missing_file_has_no_identity() {
@@ -778,8 +846,9 @@ mod tests {
         use crate::infrastructure::filetime_utils::system_time_to_filetime;
         use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, SetFileTime};
 
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
+        // 被テスト側と同じ変換を通す。ここだけ通常形式にすると、長パスの材料を使う検査が
+        // 「実装の穴」ではなく**ヘルパーの都合**で落ちる（#1327）。
+        let wide = win32_path::file_api_wide(path);
         let ft = system_time_to_filetime(time).unwrap();
         unsafe {
             let handle = CreateFileW(

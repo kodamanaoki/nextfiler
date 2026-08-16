@@ -4,6 +4,7 @@ use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::win32_path;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
@@ -19,7 +20,10 @@ use windows::Win32::UI::Shell::{
 use windows::core::PCWSTR;
 
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
-    let path_wide = to_wide(path.as_os_str());
+    // kernel32 のファイル API なので `\\?\` を付ける（`MAX_PATH` 超で失敗しないため。#1327）。
+    // 同じファイル内でも `SHCreateItemFromParsingName` へ渡す側は変換しない——シェルは
+    // `\\?\` を受け付けない（`infrastructure::win32_path` を参照）。
+    let path_wide = win32_path::file_api_wide(path);
 
     unsafe {
         SetFileAttributesW(
@@ -346,7 +350,8 @@ pub fn update_timestamps(
     };
 
     let path = crate::domain::virtual_path::normalize_path_buf(path);
-    let path_wide = to_wide(path.as_os_str());
+    // `CreateFileW` は kernel32 のファイル API。`\\?\` を付けないと `MAX_PATH` 超で開けない（#1327）。
+    let path_wide = win32_path::file_api_wide(&path);
 
     let created_ft = created.and_then(|t| system_time_to_filetime(t).ok());
     let modified_ft = modified.and_then(|t| system_time_to_filetime(t).ok());

@@ -30,11 +30,24 @@
     </dependentAssembly>
   </dependency>
   
-  <!-- DPI認識 -->
+  <!-- DPI認識 / 長パス認識 -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <!--
+        MAX_PATH(260) 超のパスを扱う（#1327）。ただしこの宣言が効くのは OS 側のレジストリ
+        HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled が 1 のときだけで、
+        既定は 0。**宣言だけでは足りない**。
+
+        - kernel32 のファイル API は infrastructure::win32_path::file_api_wide が付ける
+          `\\?\` で、レジストリ設定に関係なく通る。
+        - シェル API（IFileOperation 経由のリネーム / 削除 / コピー・移動、プロパティ）は
+          `\\?\` を受け付けない（短いパスでも E_INVALIDARG）ため、長パスで動くかどうかは
+          この宣言とレジストリの論理積に依存する。レジストリが 0 の機械では 8.3 短縮名が
+          在るボリュームでのみ成立する。
+      -->
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>
 </assembly>
