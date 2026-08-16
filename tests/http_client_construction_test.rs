@@ -1,4 +1,4 @@
-//! `reqwest::Client` を `http_client` 以外で組み立てさせない（#1692）。
+//! `reqwest::Client` を名前で書いて `http_client` 以外で組み立てさせない（#1692）。
 //!
 //! # なぜ機械で押さえるか
 //!
@@ -45,9 +45,22 @@
 //! - **構築そのものの追跡。** 別名を追って `HttpClient::new()` を挙げる、という解決は採らない
 //!   （文字列走査では import グラフを追えず、正しくやるなら構文解析が要る）。材料の持ち込みを
 //!   1 段目で塞げば、その綴りがそもそも存在しえないので契約としては同値になる。
-//! - **マクロが生成するコード。** 展開後のトークンは走査に映らない。文字列走査の限界として
-//!   受け入れる（現にこのリポジトリで `reqwest` を組み立てるマクロは無い）。
 //! - **コメントと文字列リテラル。** `lex` が潰すので、説明文に書いた例は違反にならない。
+//!
+//! # この走査が保証しないこと
+//!
+//! **「共通入口の外で `reqwest::Client` が生成されない」ことは保証できない。** 保証するのは
+//! 「**対象型を名前で書いた**構築・別名付け・型注釈つき束縛が入口を通ること」までである。
+//! 文字列走査に映らない生成経路が残る。
+//!
+//! - **型推論。** `fn make<T: Default>() -> T { T::default() }` を `make::<reqwest::Client>()`
+//!   や戻り値位置の推論で呼ぶと、生成側に対象型の綴りが出ない。型注釈を書いた形
+//!   （`let c: reqwest::Client = make();`）だけは初期化子を許可制にして拾っている。
+//! - **マクロが生成するコード。** 展開後のトークンは走査に映らない。
+//! - **トレイト経由の間接生成。** `Box<dyn Fn() -> reqwest::Client>` を配って呼ぶ形など。
+//!
+//! ここまで塞ぐには型情報を持つ lint（`dylint` 等）が要る。現状は「うっかり書く形」を全部
+//! 塞ぐことを目的にしていて、意図的な迂回を止める仕組みではない。
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
@@ -208,6 +221,41 @@ fn qualified_constructor_paths(masked: &str) -> Vec<usize> {
     out
 }
 
+/// 対象型で型注釈した束縛のうち、**共通入口を経由していない**ものの位置。
+///
+/// `let client: reqwest::Client = Default::default();` は、対象型の直後が `=` なので
+/// [`qualified_constructor_paths`] を通り、初期化子側には対象型の綴りが 1 つも無い。
+/// ここでも綴りを数えると `<_ as Default>::default()`、generic factory……と際限が無いので、
+/// **初期化子の側を許可制**にする——対象型だと名乗った束縛は `http_client::` を通ること。
+fn annotated_bindings_bypassing_the_entry(masked: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for name in ALIASABLE {
+        let path = format!("reqwest::{name}");
+        let mut from = 0usize;
+        while let Some(hit) = masked[from..].find(&path) {
+            let at = from + hit;
+            from = at + path.len();
+            if !ident_starts_at(masked, at, &path) {
+                continue;
+            }
+            let tail = masked[at + path.len()..].trim_start();
+            let Some(init) = tail.strip_prefix('=') else {
+                continue;
+            };
+            // `==` は型注釈ではない
+            if init.starts_with('=') {
+                continue;
+            }
+            let init = &init[..init.find(';').unwrap_or(init.len())];
+            if !init.contains("http_client::") {
+                out.push(at);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// `extern crate reqwest …;` の位置。`as` を付ければ crate 自体の別名になり、`use` だけを
 /// 見ている走査を丸ごと迂回できる。2024 edition で書く理由が無いので、形ごと禁じる。
 fn extern_crate_reqwest(masked: &str) -> Vec<usize> {
@@ -345,8 +393,12 @@ fn client_constructions(masked: &str) -> Vec<usize> {
     out
 }
 
+/// 対象型を**名前で書いた**構築・別名付け・型注釈つき束縛が、共通入口を通ること。
+///
+/// 名前に現れない生成（型推論・マクロ・トレイト経由）までは保証しない。モジュール
+/// ドキュメントの「この走査が保証しないこと」を参照。
 #[test]
-fn reqwest_clients_are_built_only_through_http_client() {
+fn named_reqwest_client_construction_goes_through_http_client() {
     let mut violations = Vec::new();
     let mut owner_seen = false;
     for path in rust_files() {
@@ -355,6 +407,7 @@ fn reqwest_clients_are_built_only_through_http_client() {
         let masked = lex(&src).masked;
         let mut built = client_constructions(&masked);
         built.extend(qualified_constructor_paths(&masked));
+        built.extend(annotated_bindings_bypassing_the_entry(&masked));
         built.sort_unstable();
         built.dedup();
         if relative == OWNER {
@@ -380,10 +433,11 @@ fn reqwest_clients_are_built_only_through_http_client() {
     );
     assert!(
         violations.is_empty(),
-        "`reqwest::Client` を共通入口の外で組み立てるか、その材料を名前で持ち込んでいる\
+        "`reqwest::Client` を名前で書いて共通入口の外で組み立てるか、その材料を持ち込んでいる\
          （ring provider の登録と接続の再試行が抜ける）。\
          `infrastructure::http_client::builder()` を通すこと。型として書きたいだけなら\
-         `reqwest::Client` と完全修飾すること:\n  {}",
+         `reqwest::Client` と完全修飾すること（走査が保証する範囲はモジュールドキュメント\
+         「この走査が保証しないこと」を参照）:\n  {}",
         violations.join("\n  ")
     );
 }
@@ -504,10 +558,16 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         // 資格化パス。綴りを足すのではなく「直後が `::` か `as`」で拾う。
         "let c = <reqwest::Client as Default>::default();",
         "let c = <reqwest::ClientBuilder as Default>::default().build();",
+        // 型注釈だけを頼りに、初期化子に対象型の綴りを 1 つも出さない形。
+        "let client: reqwest::Client = Default::default();",
+        "let b: reqwest::ClientBuilder = Default::default();",
+        "let client: reqwest::Client = make();",
+        "static C: reqwest::Client = Default::default();",
     ] {
         let masked = lex(bad).masked;
         let mut hits = client_constructions(&masked);
         hits.extend(qualified_constructor_paths(&masked));
+        hits.extend(annotated_bindings_bypassing_the_entry(&masked));
         assert!(!hits.is_empty(), "挙げるべき形を見逃した: {bad}");
     }
 
@@ -516,12 +576,14 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "pub struct S { client: reqwest::Client }",
         "fn f(client: &reqwest::Client) {}",
         "fn b() -> reqwest::ClientBuilder { http_client::builder() }",
+        // 型注釈があっても、共通入口を通っていれば通す。
         "let c: reqwest::Client = http_client::new_client();",
+        "let b: reqwest::ClientBuilder = http_client::builder().timeout(t);",
     ] {
-        assert!(
-            qualified_constructor_paths(&lex(good).masked).is_empty(),
-            "型として書いただけの形を挙げた: {good}"
-        );
+        let masked = lex(good).masked;
+        let mut hits = qualified_constructor_paths(&masked);
+        hits.extend(annotated_bindings_bypassing_the_entry(&masked));
+        assert!(hits.is_empty(), "通すべき形を挙げた: {good}");
     }
 
     for good in [
