@@ -211,6 +211,8 @@ pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
     let hovered = tab_at(state, pt).map(TabHoverTarget::Tab);
     state.hover.set_target(window, hovered, hc);
 
+    // 発火時に引き直すため、滞留している点そのものを覚えておく（配置が動きうるため）。
+    state.drag_hover_pt = pt;
     let target = hover_switch_target(state, pt);
     if !rearms_switch_timer(state.drag_hover_tab, target) {
         return;
@@ -278,10 +280,30 @@ fn arm_drag_switch_timer(state: &mut TabState, window: HWND) {
 ///
 /// **`SetTimer` は周期的**なので、滞留先を取り出したら必ずタイマーを畳む（1 回きり）。
 /// [`select_tab`] と同じく送出とは分けてある——親はこの通知の中でこのバーの選択を書き換える。
+///
+/// **張ってから配置が動いていないかを、滞留していた点で引き直して確かめる**（一覧のスプリング
+/// [`on_spring_tick`] が「対象がまだフォルダー行か」を確かめてから遷移するのと同じ）。
+/// キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので
+/// [`forget_press`](super::TabControl::forget_press) を通らず、ポインタが静止していれば次の
+/// `DragOver` も来ない。index だけを信じると**カーソルの下に無いタブ**へ切り替わる。
+///
+/// 別のタブへずれていたら、その点の滞留として数え直す（動いた先で 700ms 待てば切り替わる）。
+/// ここで発火させないだけにすると、ポインタを動かすまで二度と切り替わらない。
+///
+/// [`on_spring_tick`]: crate::presentation::itemviews::item_list_view
 pub(crate) fn take_drag_switch_message(state: &mut TabState, window: HWND) -> Option<AppMessage> {
-    let target = state.drag_hover_tab.take();
+    let pending = state.drag_hover_tab.take();
     arm_drag_switch_timer(state, window);
-    let tab_index = target?;
+    // 何も滞留していないのに発火した（＝取りこぼしたタイマー）なら、ここで畳んで終わり。
+    // 滞留を作り直すと、離脱（`NFTB_DRAG_LEAVE`）で消したはずの切替が生き返る。
+    let tab_index = pending?;
+
+    let current = hover_switch_target(state, state.drag_hover_pt);
+    if current != Some(tab_index) {
+        state.drag_hover_tab = current;
+        arm_drag_switch_timer(state, window);
+        return None;
+    }
     let ctrl_id = unsafe { GetWindowLongPtrW(window, GWLP_ID) } as i32;
     Some(AppMessage::TabDragHoverSwitch {
         pane_index: ctrl_id_to_pane_idx(ctrl_id),
@@ -790,5 +812,55 @@ mod tests {
             take_drag_switch_message(&mut state, window).is_none(),
             "取り出したあとの発火では何も送らない"
         );
+    }
+
+    /// タイマーを張ってから**配置が動いた**ら、その index では発火しない（レビュー P2）。
+    ///
+    /// キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので
+    /// `forget_press` を通らず、ポインタが静止していれば次の `DragOver` も来ない。index だけを
+    /// 信じると**カーソルの下に無いタブ**へ切り替わる。滞留していた点を引き直して確かめ、
+    /// ずれていたらその点の滞留として数え直す。
+    #[test]
+    fn a_layout_shift_under_a_still_pointer_does_not_switch_to_the_old_index() {
+        let mut state = strip_of_three(0);
+        let window = HWND(std::ptr::null_mut());
+
+        // x=150 はタブ 1 の上。ここで滞留を始める。
+        on_drag_over(&mut state, window, pt(150));
+        assert_eq!(state.drag_hover_tab, Some(1));
+
+        // 先頭タブのキャプションが伸びて配置が右へ 100 ずれた ＝ x=150 の下はタブ 0 になる。
+        for layout in &mut state.layouts[1..] {
+            layout.tab_rect.left += 100;
+            layout.tab_rect.right += 100;
+        }
+        state.layouts[0].tab_rect.right += 100;
+
+        assert!(
+            take_drag_switch_message(&mut state, window).is_none(),
+            "ずれた先（選択中のタブ 0）へは切り替えない"
+        );
+        assert_eq!(
+            state.drag_hover_tab, None,
+            "その点はもう切替対象ではないので数え直しも起きない"
+        );
+
+        // 別のタブへずれた場合は、その点の滞留として数え直す（動いた先で 700ms 待てば切り替わる）。
+        let mut state = strip_of_three(0);
+        on_drag_over(&mut state, window, pt(150));
+        for layout in &mut state.layouts {
+            layout.tab_rect.left -= 100;
+            layout.tab_rect.right -= 100;
+        }
+        assert!(
+            take_drag_switch_message(&mut state, window).is_none(),
+            "古い index では発火しない"
+        );
+        assert_eq!(
+            state.drag_hover_tab,
+            Some(2),
+            "いまその点にあるタブの滞留として数え直す"
+        );
+        assert!(state.drag_switch_timer);
     }
 }
