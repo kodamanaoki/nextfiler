@@ -13,9 +13,15 @@
 //!
 //! # 縛りの形
 //!
-//! - `Client::new(` / `Client::builder(` を [`http_client`] の外で書かない。
-//!   共通設定を載せた [`nextfiler::infrastructure::http_client`] の `builder()` / `new_client()`
-//!   を通す。個別の timeout やリダイレクト方針は返ってきた builder へ足せる。
+//! 綴りを 1 つずつ禁じにいくと際限が無い（`Client::builder()` を塞げば `ClientBuilder::new()`、
+//! それも塞げば `<reqwest::Client as Default>::default()`、`::reqwest::Client` の別名……と
+//! いくらでも書き換えられる）。**「対象型が現れてよい文脈」のほうを決める**。
+//!
+//! - **`reqwest::Client` / `reqwest::ClientBuilder` は、型として書くときだけ許す。**
+//!   直後に `::` か `as` が続く形はすべて挙げる。`::new()` も `::default()` も
+//!   `<… as Default>::default()` も、この 1 つの形に収まる。共通設定を載せた
+//!   [`nextfiler::infrastructure::http_client`] の `builder()` / `new_client()` を通すこと
+//!   （個別の timeout やリダイレクト方針は返ってきた builder へ足せる）。
 //!
 //! - **`reqwest::Client` / `reqwest::ClientBuilder` を名前で import しない。** 文字列走査は
 //!   型名の綴りしか見ないので、別名を挟まれると追えなくなる。しかも別名は**二段階で作れる**
@@ -23,7 +29,11 @@
 //!   `use http::Client as HttpClient;`）ので、`as` の付いた宣言だけ禁じても閉じない。
 //!   **名前で持ち込むこと自体**を禁じれば、別名の材料がそもそも手に入らない。型として
 //!   書きたいときは `reqwest::Client` と完全修飾すればよい（現に全箇所そうしている）。
-//! - **`use reqwest as X;` で crate 自体に別名を付けない。** 上の二段階の 1 段目になる。
+//! - **crate 自体に別名を付けない。** `use reqwest as X;` / `use reqwest::{self as X};` /
+//!   `extern crate reqwest as X;`。いずれも上の二段階の 1 段目になる。`extern crate` は
+//!   2024 edition で書く理由が無いので形ごと禁じる（`use` だけ見ていると丸ごと迂回される）。
+//! - **型別名の RHS は「`reqwest::Client` で終わるパス」で見る。** 前置は `::` / `self::` /
+//!   再エクスポート経由と際限が無いので、1 つずつ潰さず末尾 2 セグメントで押さえる。
 //!
 //! # 何を対象にしないか
 //!
@@ -35,6 +45,8 @@
 //! - **構築そのものの追跡。** 別名を追って `HttpClient::new()` を挙げる、という解決は採らない
 //!   （文字列走査では import グラフを追えず、正しくやるなら構文解析が要る）。材料の持ち込みを
 //!   1 段目で塞げば、その綴りがそもそも存在しえないので契約としては同値になる。
+//! - **マクロが生成するコード。** 展開後のトークンは走査に映らない。文字列走査の限界として
+//!   受け入れる（現にこのリポジトリで `reqwest` を組み立てるマクロは無い）。
 //! - **コメントと文字列リテラル。** `lex` が潰すので、説明文に書いた例は違反にならない。
 
 mod common;
@@ -150,17 +162,72 @@ fn type_alias_rhs(item: &str) -> Option<&str> {
     None
 }
 
-/// RHS が**まるごと**対象型かどうか。`::` 前置と括弧は剥がしてから見る。
+/// RHS が**まるごと**対象型かどうか。括弧と空白を剥がし、**末尾 2 セグメント**で見る。
 ///
-/// `Option<reqwest::Client>` のように包まれた形は、別名越しに `X::new()` で構築できないので
-/// 対象にしない。**別名がそのまま構築子として使える形だけ**を禁じる。
+/// 前置は 1 つずつ潰さない（`::reqwest::Client`、`self::reqwest::Client`、再エクスポート
+/// 経由の `crate::x::reqwest::Client` と、書き方はいくらでも増やせる）。「`reqwest::Client`
+/// で終わるパス」という形で一度に押さえる。
+///
+/// `Option<reqwest::Client>` のように包まれた形は対象にしない。別名越しに `X::new()` で
+/// 構築できず、完全修飾の型記述を許す方針とも整合する。
 fn rhs_is_constructor_type(rhs: &str) -> bool {
     let mut s: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
     while s.starts_with('(') && s.ends_with(')') {
         s = s[1..s.len() - 1].to_string();
     }
-    let s = s.strip_prefix("::").unwrap_or(&s);
-    ALIASABLE.iter().any(|name| s == format!("reqwest::{name}"))
+    ALIASABLE.iter().any(|name| {
+        let path = format!("reqwest::{name}");
+        s == path || s.ends_with(&format!("::{path}"))
+    })
+}
+
+/// 対象型を**構築や資格化に使っている**位置。
+///
+/// 型として名前を書くだけ（`client: reqwest::Client,`）は通し、直後に `::` か `as` が続く
+/// 形だけを挙げる。これで綴りを 1 つずつ足さずに済む——`reqwest::Client::new()`,
+/// `reqwest::Client::default()`, `<reqwest::Client as Default>::default()` は、どれも
+/// 「`reqwest::Client` の直後に `::` か `as`」という 1 つの形に収まる。
+fn qualified_constructor_paths(masked: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for name in ALIASABLE {
+        let path = format!("reqwest::{name}");
+        let mut from = 0usize;
+        while let Some(hit) = masked[from..].find(&path) {
+            let at = from + hit;
+            from = at + path.len();
+            if !ident_starts_at(masked, at, &path) {
+                continue;
+            }
+            let tail = masked[at + path.len()..].trim_start();
+            if tail.starts_with("::") || tail.starts_with("as ") || tail.starts_with("as\n") {
+                out.push(at);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// `extern crate reqwest …;` の位置。`as` を付ければ crate 自体の別名になり、`use` だけを
+/// 見ている走査を丸ごと迂回できる。2024 edition で書く理由が無いので、形ごと禁じる。
+fn extern_crate_reqwest(masked: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(hit) = masked[from..].find("extern") {
+        let at = from + hit;
+        from = at + "extern".len();
+        if !ident_starts_at(masked, at, "extern") {
+            continue;
+        }
+        let rest = masked[at + "extern".len()..].trim_start();
+        let Some(rest) = rest.strip_prefix("crate") else {
+            continue;
+        };
+        if rest.trim_start().starts_with("reqwest") {
+            out.push(at);
+        }
+    }
+    out
 }
 
 /// `type X = reqwest::Client;` の形の別名の位置（`type` の位置で返す）。
@@ -250,6 +317,7 @@ fn reqwest_constructor_imports(masked: &str) -> Vec<usize> {
 
     // `type X = reqwest::Client;`（構築ではなく型そのものへの別名）
     out.extend(constructor_type_aliases(masked));
+    out.extend(extern_crate_reqwest(masked));
 
     out.sort_unstable();
     out.dedup();
@@ -285,7 +353,10 @@ fn reqwest_clients_are_built_only_through_http_client() {
         let relative = rel(&path);
         let src = std::fs::read_to_string(&path).expect("Rust ソースを読めない");
         let masked = lex(&src).masked;
-        let built = client_constructions(&masked);
+        let mut built = client_constructions(&masked);
+        built.extend(qualified_constructor_paths(&masked));
+        built.sort_unstable();
+        built.dedup();
         if relative == OWNER {
             owner_seen = !built.is_empty();
             continue;
@@ -335,6 +406,8 @@ fn the_scan_rejects_named_imports_of_the_reqwest_constructor_types() {
         // crate 自体への別名。`use http::Client as HttpClient;` の 1 段目になる。
         "use reqwest as http;",
         "use reqwest::{self as http};",
+        "extern crate reqwest as http;",
+        "extern crate reqwest;",
         // 型別名。`=` の直後だけを見ると、絶対パスや括弧で表記を変えるだけで抜けられる。
         "type HttpClient = reqwest::Client;",
         "type B = reqwest::ClientBuilder;",
@@ -343,6 +416,10 @@ fn the_scan_rejects_named_imports_of_the_reqwest_constructor_types() {
         "type B = ((::reqwest::ClientBuilder));",
         "type HttpClient =\n    reqwest::Client;",
         "pub type HttpClient = ::reqwest::Client;",
+        // `use reqwest::{self, Method};` が作る binding 経由。前置は 1 つずつ潰さず、
+        // 「`reqwest::Client` で終わるパス」で押さえる。
+        "type HttpClient = self::reqwest::Client;",
+        "type HttpClient = crate::re::reqwest::ClientBuilder;",
         // 別 root と混ざっていても、reqwest の枝なら挙げる
         "use {crate::foo::Bar, reqwest::Client as HttpClient};",
         // 入れ子の枝の中でも挙げる
@@ -399,6 +476,10 @@ fn the_scan_closes_two_step_aliases() {
         // import を経ずに、型別名だけで材料を作る形
         "type HttpClient = ::reqwest::Client;\nlet c = HttpClient::new();",
         "type HttpClient = (reqwest::Client);\nlet c = HttpClient::new();",
+        // `use reqwest::{self, Method};` が作る binding を経由する形
+        "use reqwest::{self, Method};\ntype HttpClient = self::reqwest::Client;\nlet c = HttpClient::new();",
+        // `use` を通らない crate 別名
+        "extern crate reqwest as http;\nuse http::Client as HttpClient;\nlet c = HttpClient::new();",
     ] {
         let masked = lex(bypass).masked;
         assert!(
@@ -420,10 +501,26 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "let c = reqwest::ClientBuilder::new().build();",
         "let c = reqwest::ClientBuilder::default().build();",
         "let c = reqwest::Client::default();",
+        // 資格化パス。綴りを足すのではなく「直後が `::` か `as`」で拾う。
+        "let c = <reqwest::Client as Default>::default();",
+        "let c = <reqwest::ClientBuilder as Default>::default().build();",
+    ] {
+        let masked = lex(bad).masked;
+        let mut hits = client_constructions(&masked);
+        hits.extend(qualified_constructor_paths(&masked));
+        assert!(!hits.is_empty(), "挙げるべき形を見逃した: {bad}");
+    }
+
+    for good in [
+        // 型として名前を書くだけ。既存コードは全部この形。
+        "pub struct S { client: reqwest::Client }",
+        "fn f(client: &reqwest::Client) {}",
+        "fn b() -> reqwest::ClientBuilder { http_client::builder() }",
+        "let c: reqwest::Client = http_client::new_client();",
     ] {
         assert!(
-            !client_constructions(&lex(bad).masked).is_empty(),
-            "挙げるべき形を見逃した: {bad}"
+            qualified_constructor_paths(&lex(good).masked).is_empty(),
+            "型として書いただけの形を挙げた: {good}"
         );
     }
 
