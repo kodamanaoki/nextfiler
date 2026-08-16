@@ -18,6 +18,43 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
+/// 「その項目」を指す変換へ渡す前に、パスを **cwd 基準で解決した絶対パス**へ揃える（#1727）。
+///
+/// 一覧はプレフィックス（ドライブレター / UNC）を持たない相対パスを**そのまま**
+/// `FileItem.path` に載せる（`query::list_directory` 参照。`.` / `..` はプロセスのカレント
+/// ディレクトリ基準という意味を持つので正規化しない）。その相対パスをここで
+/// `normalize_path_buf` へ通すと、**先頭の `..` は空のバッファに対する `pop()` で黙って消え**、
+/// `..\name` が cwd 直下の `name` に化ける——親の項目を変えるつもりで別の項目を触る
+/// （PR#1738 のレビュー指摘 P2）。
+///
+/// かといって正規化を省くと `exact_wide` へ `.` / `..` を含むパスがそのまま渡る（verbatim では
+/// OS が解決しない）。**先に cwd へアンカーしてから正規化する**と両立し、相対パスでも異常名の
+/// 救済（verbatim 化）が効くようになる。アンカーできないとき（cwd が取れない）だけ、意味を
+/// 変えないよう入力をそのまま返す。
+///
+/// プレフィックスを持つパスは cwd と無関係なので正規化だけ行う。ドライブ相対（`X:name`）も
+/// ここで `X:\name` へ揃う（#958。`Path::join` はプレフィックス付きの相手で置き換わるので、
+/// アンカー側へ回しても結果は同じ）。
+pub(super) fn resolved_target(path: &Path) -> PathBuf {
+    use std::path::Component;
+    if matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return crate::domain::virtual_path::normalize_path_buf(path);
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => crate::domain::virtual_path::normalize_path_buf(&cwd.join(path)),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// [`resolved_target`] を通したうえで、`std::fs` へ渡す形（`existing_item_path`）にする。
+///
+/// 2 段あるのを 1 つの入口に畳んでおく——[`resolved_target`] だけ通して `std::fs` へ渡すと
+/// 正規化はされても**変換の選び分けが抜け**、異常名は通常名前空間のまま隣を指す（実際に
+/// この抜けで `open_write` が隣を truncate した）。
+pub(super) fn resolved_item_path(path: &Path) -> PathBuf {
+    win32_path::existing_item_path(&resolved_target(path))
+}
+
 /// 指定パスの属性を書き換える。
 ///
 /// 相手は**アプリが一覧から手にしている実在の項目**なので `existing_item_wide` を通す
@@ -26,14 +63,14 @@ use windows::core::PCWSTR;
 /// `Ok(())` が返り、狙った側は変わらない（実測）。削除・リネーム（#1706）と同じ形の事故だが、
 /// 消えないぶん**変わったことに気付けない**。
 ///
-/// `exact_wide` は `.` / `..` を解決しないので、選び分けの前に `normalize_path_buf` を通す
-/// （[`update_timestamps`] と同じ順序）。
+/// `exact_wide` は `.` / `..` を解決しないので、選び分けの前に [`resolved_target`] を通す
+/// （[`update_timestamps`] / [`read_timestamps`] と同じ順序）。
 ///
 /// kernel32 のファイル API なので `\\?\` が付く（`MAX_PATH` 超で失敗しないため。#1327）。
 /// 同じファイル内でも `SHCreateItemFromParsingName` へ渡す側は変換しない——シェルは
 /// `\\?\` を受け付けない（`infrastructure::win32_path` を参照）。
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
-    let path = crate::domain::virtual_path::normalize_path_buf(path);
+    let path = resolved_target(path);
     let path_wide = win32_path::existing_item_wide(&path);
 
     unsafe {
@@ -586,7 +623,7 @@ pub fn update_timestamps(
         FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
     };
 
-    let path = crate::domain::virtual_path::normalize_path_buf(path);
+    let path = resolved_target(path);
     // `CreateFileW` は kernel32 のファイル API。`\\?\` を付けないと `MAX_PATH` 超で開けない（#1327）。
     // 相手は一覧から手にしている実在の項目なので `existing_item_wide`（#1727）——既定の変換だと
     // 異常名の `dot.` が隣の `dot` に解決され、**隣の日時を書き換えて `Ok` を返す**。
@@ -646,9 +683,7 @@ pub fn update_timestamps(
 pub fn read_timestamps(
     path: &Path,
 ) -> Result<crate::domain::file_system::FileTimestamps, AppError> {
-    let path = crate::domain::virtual_path::normalize_path_buf(path);
-    let meta =
-        std::fs::symlink_metadata(win32_path::existing_item_path(&path)).map_err(AppError::Io)?;
+    let meta = std::fs::symlink_metadata(resolved_item_path(path)).map_err(AppError::Io)?;
     Ok(crate::domain::file_system::FileTimestamps {
         created: meta.created().ok(),
         modified: meta.modified().ok(),
