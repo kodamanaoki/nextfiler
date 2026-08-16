@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
 };
 use windows::core::w;
 
@@ -188,6 +188,10 @@ impl BreadcrumbBar {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
                 WM_LBUTTONUP => event_handler::handle_lbutton_up(&mut *state_ptr, window, lparam),
+                WM_RBUTTONDOWN => {
+                    event_handler::handle_rbutton_down(&mut *state_ptr, window, lparam)
+                }
+                WM_RBUTTONUP => event_handler::handle_rbutton_up(&mut *state_ptr, window, lparam),
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
         }
@@ -369,6 +373,7 @@ impl BreadcrumbBarOperation for BreadcrumbBar {
         // 光りながら消える。
         self.state.hover.clear();
         self.state.pressed = None;
+        self.state.right_pressed = None;
         // 別の場所へ移った時点で、待っている子一覧はその場所のものではない。取得結果は
         // 呼び出し元が陳腐化判定で捨てるので、ここでは「待っている」表示だけを畳む（#825）。
         self.state.pending_chevron = None;
@@ -664,6 +669,70 @@ mod tests {
             .map(|s| s.label.clone())
             .collect();
         assert_eq!(hidden, expected);
+    }
+
+    /// クライアント座標を `WM_*BUTTON*` の `lparam` の形へ詰める。
+    fn point_to_lparam(pt: POINT) -> LPARAM {
+        LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF))
+    }
+
+    /// 右ボタンの押下は**左とは別の入れ物**に記録する（#1714）。
+    ///
+    /// 1 つに混ぜると、左で押して右で離した（またはその逆）ときに押下と離上のゾーンが
+    /// 一致してしまい、押していないボタンの動作が走る。
+    #[test]
+    fn the_right_button_press_does_not_touch_the_left_button_state() {
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
+        bar.recompute_layout();
+        let on_segment_1 = mid(bar.state.layouts[1].segment_rect);
+
+        unsafe {
+            event_handler::handle_rbutton_down(
+                &mut bar.state,
+                HWND(std::ptr::null_mut()),
+                point_to_lparam(on_segment_1),
+            );
+        }
+
+        assert_eq!(
+            bar.state.right_pressed,
+            Some(state::HitZone::Segment(1)),
+            "右押下は right_pressed に記録すべき"
+        );
+        assert_eq!(
+            bar.state.pressed, None,
+            "右押下で左の押下状態を立ててはいけない（左クリックの動作が走る）"
+        );
+    }
+
+    /// 左押下中に右で押しても、左の押下状態は右に奪われない（#1714）。上のテストの逆向き。
+    #[test]
+    fn the_left_button_press_survives_a_right_button_press() {
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
+        bar.recompute_layout();
+        let on_segment_0 = mid(bar.state.layouts[0].segment_rect);
+        let on_segment_1 = mid(bar.state.layouts[1].segment_rect);
+
+        unsafe {
+            event_handler::handle_lbutton_down(
+                &mut bar.state,
+                HWND(std::ptr::null_mut()),
+                point_to_lparam(on_segment_0),
+            );
+            event_handler::handle_rbutton_down(
+                &mut bar.state,
+                HWND(std::ptr::null_mut()),
+                point_to_lparam(on_segment_1),
+            );
+        }
+
+        assert_eq!(
+            bar.state.pressed,
+            Some(state::HitZone::Segment(0)),
+            "左の押下位置が右押下で上書きされている"
+        );
     }
 
     #[test]

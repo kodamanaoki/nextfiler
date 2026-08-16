@@ -152,6 +152,47 @@ impl NavigationController {
         );
     }
 
+    /// 指定したフォルダーを**もう一方のペイン**で開く（#1714）。
+    ///
+    /// アクティブペインのパスを写す [`sync_pane_path`](Self::sync_pane_path) と違い、**対象を
+    /// 呼び出し側が渡す**。現在地に依らない場所（パンくずの祖先セグメント・一覧の選択行）を
+    /// 逆ペインへ送る操作がこれまで無かったため、その 1 か所として置く。#1496（一覧の右クリック
+    /// メニュー / コマンドからの「反対ペインで開く」）もここへ合流させる。
+    ///
+    /// 単一ペイン表示では開き先が無いので、警告トーストを出して何もしない（#869 の同期・
+    /// #1393 の交換と同じ前例）。逆ペインが既に同じ場所を開いていれば何もしない——結果は
+    /// 求められたとおりなのに、履歴だけが伸びるため。
+    ///
+    /// **フォーカスとアクティブペインは動かさない。** 同期・交換と同じ規約で、逆ペインの表示が
+    /// 変わるだけ。手元が飛ばないので、そのまま続けて別のフォルダーを送れる。
+    pub fn open_path_in_other_pane(state: &mut WindowState, window: HWND, path: VirtualPath) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if state.ui.pane_manager.panes.len() < 2 {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-open-in-other-pane-needs-dual"
+                )));
+            }
+            return;
+        }
+        let other_index = if state.ui.pane_manager.active_pane_index() == 0 {
+            1
+        } else {
+            0
+        };
+        if state.ui.pane_manager.panes[other_index].get_current_path() == &path {
+            return;
+        }
+        NavigationController::navigate_to_path(
+            state,
+            window,
+            other_index,
+            path,
+            Some(String::new()),
+        );
+    }
+
     /// 2 ペインの表示内容を交換する（#1393、Total Commander の `cm_Exchange` 相当）。
     ///
     /// 片方向に合わせる [`sync_pane_path`](Self::sync_pane_path) と違い、両ペインが**互いのパス
@@ -1362,5 +1403,153 @@ mod tests {
                 .checked_paths
                 .is_empty()
         );
+    }
+
+    /// 「もう一方のペインで開く」（#1714。#1496 と共有する合流点）。
+    mod open_path_in_other_pane {
+        use super::*;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, push_second_pane,
+        };
+
+        /// アクティブペイン `C:\test` / 逆ペイン `C:\` の 2 ペイン状態を作る。
+        ///
+        /// 列挙ジョブの受信口を返す。**ペインを整えたあとに**据えるのは、下ごしらえの
+        /// `set_path` が投げた列挙が検証対象に混ざらないようにするため。
+        fn dual_pane_state() -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
+            let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test", "C:\\target"]));
+            let mut state = create_test_state_with_fs(fs);
+            push_second_pane(&mut state);
+            NavigationController::set_path(
+                &mut state,
+                0,
+                VirtualPath::from_physical(PathBuf::from("C:\\test")),
+            )
+            .expect("アクティブペインを別パスへ寄せられるべき");
+            let rx = attach_listing_job_manager(&mut state);
+            (state, rx)
+        }
+
+        /// 渡したパスへ**逆ペインだけ**が動く。アクティブペインは動かない（#869 / #1393 と
+        /// 同じ規約）。ここが逆になると、パンくずを右クリックした側の表示が飛ぶ。
+        #[test]
+        fn the_other_pane_navigates_to_the_given_path() {
+            let (mut state, rx) = dual_pane_state();
+            let target = VirtualPath::from_physical(PathBuf::from("C:\\target"));
+
+            NavigationController::open_path_in_other_pane(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                target.clone(),
+            );
+
+            let requested = rx
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("逆ペインへの列挙要求が投入されるべき");
+            assert_eq!(requested, target, "渡したパスへ遷移すべき");
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
+                "逆ペインのアクティブタブに列挙ジョブが載るべき"
+            );
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "アクティブペインは動かないべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.active_pane_index(),
+                0,
+                "アクティブペインは切り替わらないべき"
+            );
+        }
+
+        /// 単一ペイン表示では開き先が無いので何もしない（警告トーストだけ）。ここを通すと、
+        /// 「もう一方」のつもりで押した項目がアクティブペイン自身を飛ばす。
+        #[test]
+        fn a_single_pane_navigates_nothing() {
+            let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\target"]));
+            let mut state = create_test_state_with_fs(fs);
+            assert_eq!(state.ui.pane_manager.panes.len(), 1, "前提は単一ペイン");
+            let rx = attach_listing_job_manager(&mut state);
+
+            NavigationController::open_path_in_other_pane(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                VirtualPath::from_physical(PathBuf::from("C:\\target")),
+            );
+
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "単一ペインでは何も遷移しないべき"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "列挙要求そのものが出ないべき（トーストだけ）"
+            );
+        }
+
+        /// 逆ペインが既にその場所を開いていれば何もしない（履歴だけ伸ばさない）。
+        #[test]
+        fn nothing_happens_when_the_other_pane_is_already_there() {
+            let (mut state, rx) = dual_pane_state();
+            let already = state.ui.pane_manager.panes[1].get_current_path().clone();
+
+            NavigationController::open_path_in_other_pane(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                already,
+            );
+
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "同じ場所への再遷移は投入しないべき"
+            );
+            assert!(rx.try_recv().is_err(), "列挙要求が出ないべき");
+        }
+
+        /// 「もう一方」はアクティブペインの反対側。アクティブが右（index 1）のときは左
+        /// （index 0）へ開く。index を決め打ちにすると、右ペインから押したときに自分自身が動く。
+        #[test]
+        fn the_other_pane_is_relative_to_the_active_pane() {
+            let (mut state, rx) = dual_pane_state();
+            state.ui.pane_manager.set_active_pane_index(1);
+            let target = VirtualPath::from_physical(PathBuf::from("C:\\target"));
+
+            NavigationController::open_path_in_other_pane(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                target.clone(),
+            );
+
+            let requested = rx
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("左ペインへの列挙要求が投入されるべき");
+            assert_eq!(requested, target);
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
+                "アクティブが右なら左ペインが動くべき"
+            );
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "アクティブペイン自身は動かないべき"
+            );
+        }
     }
 }

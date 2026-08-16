@@ -83,7 +83,7 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
 }
 
 /// `path` を `pane_index` の**バックグラウンド**新規タブとして開く（#1418）。中クリック・
-/// コマンド・右クリックメニューの共通経路。
+/// コマンド・右クリックメニュー（一覧 / ツリー / パンくずセグメント（#1714））の共通経路。
 ///
 /// **設定 `window.new_tab_find_existing`（#1712）が `"pane"` のときは、そのペインに同じ場所の
 /// タブが既にあれば新規タブを作らずそこへ切り替える。** 探す範囲をそのペインに限るのは

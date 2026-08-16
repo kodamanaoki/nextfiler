@@ -204,6 +204,20 @@ pub enum AppMessage {
         x: i32,
         y: i32,
     },
+    /// パンくずのセグメントが**右クリック**された（#1714）。そのセグメントが指すフォルダーを
+    /// 対象にしたコンテキストメニュー（新しいタブ / もう一方のペイン）を出す。
+    ///
+    /// `segment_index` は `BreadcrumbBarOperation::segment_target` へ渡して対象を引く
+    /// （`BreadcrumbSegmentClicked` と同じ引き方）。`(x, y)` はクリック位置の画面座標で、
+    /// メニューはそこから開く。
+    ///
+    /// `BreadcrumbFlyoutRequested` と同じく**投函**する。`TrackPopupMenu` は閉じるまで戻らない
+    /// モーダルループなので、同期送信するとバーの `wnd_proc` の内側で開くことになる。
+    BreadcrumbContextMenuRequested {
+        segment_index: usize,
+        x: i32,
+        y: i32,
+    },
 
     /// 新しいリリースが見つかった（#803）。起動時の更新チェックを行った背景スレッドが
     /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
@@ -274,8 +288,10 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
 /// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
-/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested /
-/// BreadcrumbFlyoutRequested）専用。KeyEvent も同期配送だが、テスト時に
+/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。
+/// パンくずの `BreadcrumbFlyoutRequested`（#825）と `BreadcrumbContextMenuRequested`（#1714）は
+/// 子ウィンドウ起点だが**投函**する（親の処理がバーの状態を書き換える / モーダルループを回す
+/// ため。各バリアントの説明を参照）。KeyEvent も同期配送だが、テスト時に
 /// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));
