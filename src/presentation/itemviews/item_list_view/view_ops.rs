@@ -335,6 +335,25 @@ impl ItemListView {
         });
     }
 
+    /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
+    /// `(安定 ID, バイト数)`。**表示順が変わったら `true`**（＝現在のソートがサイズ列だった）。
+    ///
+    /// 並べ替えが起きる場合は [`set_sort`](Self::set_sort) と同じ作法で、選択・チェック・
+    /// フォーカス・アンカーを安定 ID で追従させ、スクロール offset を保つ。並べ替えが起きない
+    /// ロールでは値をキーへ書くだけで、再描画も選択の作り直しもしない（見た目は何も変わらない
+    /// ——サイズ列の表示は `cell_overrides` 側が担う）。フラットモデル以外（ツリー）では何もしない。
+    pub fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
+        let mut reordered = false;
+        self.reorder_with_selection(|model| {
+            let Some(flat) = model.as_flat_mut() else {
+                return false;
+            };
+            reordered = flat.set_measured_sizes(sizes.iter().copied());
+            reordered
+        });
+        reordered
+    }
+
     /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
     /// 開いている一覧・ツリーへ即時反映する経路で使う。
     ///

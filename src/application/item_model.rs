@@ -419,6 +419,15 @@ pub(crate) struct SortKey {
     ext_lower: Option<OsString>,
     /// サイズ。`Size` ロールに使う。
     size: u64,
+    /// オンデマンドで計算した配下の合計サイズ（#39 / #1426）。`Some` なら `Size` ロールは
+    /// `size` の代わりにこちらで比較する。フォルダーの `size` は列挙では常に 0 なので、
+    /// これが無いと計算済みのフォルダーもサイズ列で並べ替えると 0 バイト扱いのまま並ぶ。
+    ///
+    /// [`from_item`](SortKey::from_item) は必ず `None` で作る。差分適用（`update_item` /
+    /// `rename_item`）はキーを作り直すため計算値がここで落ちるが、それが正しい——中身が
+    /// 変わった時点で合計は陳腐化しており、ビュー側の `cell_overrides`（サイズ列の表示）も
+    /// 同じ差分で破棄される。
+    measured_size: Option<u64>,
     /// 更新日時。`ModifiedTime` ロールに使う。
     mtime: Option<SystemTime>,
 }
@@ -436,8 +445,15 @@ impl SortKey {
             name_natural,
             ext_lower: item.path.extension().map(|e| e.to_ascii_lowercase()),
             size: item.size,
+            measured_size: None,
             mtime: item.last_modified,
         }
+    }
+
+    /// `Size` ロールの比較に使う値。計算済みフォルダーサイズ（#1426）があればそれを、
+    /// 無ければ列挙が返したサイズを使う（未計算のフォルダーは従来どおり 0）。
+    fn effective_size(&self) -> u64 {
+        self.measured_size.unwrap_or(self.size)
     }
 
     /// 名前で比較する。自然順（#1357）が有効なら照合キー、無効なら小文字名そのもの。
@@ -468,7 +484,7 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
     }
     let ord = match sort {
         SortRole::Name => a.name_cmp(b),
-        SortRole::Size => a.size.cmp(&b.size),
+        SortRole::Size => a.effective_size().cmp(&b.effective_size()),
         SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
         SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
     }
@@ -829,6 +845,36 @@ impl FileItemModel {
         let keys = Arc::make_mut(&mut self.keys);
         for (arena_id, key) in keys.iter_mut().enumerate() {
             *key = SortKey::from_item(&items[arena_id], natural);
+        }
+        self.rebuild_order();
+        true
+    }
+
+    /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
+    /// `(安定 ID ＝ source index, バイト数)` で、範囲外の ID は無視する。**表示順が変わったら
+    /// `true`** を返す（呼び出し側は選択の追従・再描画・`roles_updater` の再 seed を行う）。
+    ///
+    /// 現在のロールが `Size` のときは**このメソッド自身が並べ替える**。キーだけ書き換えて
+    /// 呼び出し側の再ソートに委ねると、忘れた経路で「`order` は現在のロールで整列済み」という
+    /// 不変条件が黙って破れ、次に届いた監視差分の二分探索（[`insertion_point`](Self::insertion_point)）が
+    /// 誤った位置へ挿入する。ロールが `Size` でなければ並びは変わらない（他のロールは
+    /// サイズを見ない）ので、キーを書くだけで不変条件は保たれる。
+    ///
+    /// 背景ソート（#540 経路B）が飛行中だと `keys` は `Arc` 共有なので `make_mut` が写しを取る
+    /// ＝ジョブは**計算前のキー**で並べ続ける。呼び出し側はタブの `sort_generation` を進めて、
+    /// その結果を世代不一致として捨てさせること（自然順切替 `apply_natural_sort` と同じ扱い）。
+    pub fn set_measured_sizes(&mut self, sizes: impl IntoIterator<Item = (usize, u64)>) -> bool {
+        let keys = Arc::make_mut(&mut self.keys);
+        let mut wrote = false;
+        for (arena_id, bytes) in sizes {
+            let Some(key) = keys.get_mut(arena_id) else {
+                continue;
+            };
+            key.measured_size = Some(bytes);
+            wrote = true;
+        }
+        if !wrote || self.sort != SortRole::Size {
+            return false;
         }
         self.rebuild_order();
         true
@@ -1976,6 +2022,169 @@ mod tests {
         // 古い snapshot は挿入前の 2 件のままで整列できる（陳腐化＝呼び出し側が世代で破棄）。
         let order = snapshot.sorted_order(SortRole::Name, false);
         assert_eq!(order.len(), 2);
+    }
+
+    // ============================================================
+    // 計算済みフォルダーサイズのソート反映（#1426）
+    // ============================================================
+
+    /// `..`・フォルダー 3 件・ファイル 1 件。フォルダーの `size` は列挙では常に 0 なので、
+    /// 計算しない限りサイズ列で並べ替えても 3 件の間に順序が付かない。
+    fn folders_for_measurement() -> Vec<FileItem> {
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 0),
+            item("bdir", FileType::Directory, 0, 0),
+            item("cdir", FileType::Directory, 0, 0),
+            item("file.txt", FileType::File, 500, 0),
+        ];
+        sort_in_display_order(&mut items);
+        items
+    }
+
+    /// 名前から安定 ID（source index）を引く。計算結果の宛先は表示 index ではなく安定 ID。
+    fn sid(model: &FileItemModel, name: &str) -> usize {
+        model.source_id_of(name).expect("測る対象が一覧にいるべき")
+    }
+
+    /// 計算済みのフォルダーが実サイズ順に並び、**未計算のフォルダーは 0 バイト扱いのまま**
+    /// 残る（計算していない行まで巻き込んで並べ替えない）。
+    #[test]
+    fn measured_folder_sizes_order_the_size_column() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Size);
+        // 計算前: フォルダーは全て 0 バイト扱いで、同値タイブレークの名前順に並ぶ。
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "bdir", "cdir", "file.txt"]
+        );
+
+        let (a, c) = (sid(&model, "adir"), sid(&model, "cdir"));
+        assert!(
+            model.set_measured_sizes([(a, 900), (c, 300)]),
+            "サイズ列で並べ替え中なら表示順が変わったと答えるべき"
+        );
+
+        assert_eq!(
+            names(&model),
+            vec!["..", "bdir", "cdir", "adir", "file.txt"],
+            "測った 2 件が実サイズ順へ、未計算の bdir は 0 のまま先頭へ"
+        );
+    }
+
+    /// 降順のトグルにも従う。`..` 先頭・ディレクトリ優先のグルーピングは反転しない。
+    ///
+    /// 併せて、**現在のロールがサイズ列でなくても値はキーへ載る**ことを見る（載せ損ねていると、
+    /// 計算後にサイズ列へ切り替えたときだけ 0 バイト扱いに戻る）。
+    #[test]
+    fn measured_sizes_follow_the_descending_toggle() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        let (a, c) = (sid(&model, "adir"), sid(&model, "cdir"));
+        // 既定ロール（Name）で測ってから、サイズ列の降順へ切り替える。
+        assert!(!model.set_measured_sizes([(a, 900), (c, 300)]));
+        model.set_sort(SortRole::Size, true);
+
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "cdir", "bdir", "file.txt"]
+        );
+    }
+
+    /// サイズ列以外で並べ替えているときは並びを変えない（他のロールはサイズを見ない）。
+    #[test]
+    fn measuring_under_another_role_does_not_reorder() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Name);
+        let before = names(&model);
+        let a = sid(&model, "adir");
+
+        assert!(!model.set_measured_sizes([(a, 900)]));
+
+        assert_eq!(names(&model), before);
+    }
+
+    /// 一覧にいない安定 ID と空の入力は素通しする（走査中に消えた対象の結果が届きうる）。
+    #[test]
+    fn an_unknown_stable_id_or_empty_input_changes_nothing() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Size);
+        let before = names(&model);
+
+        assert!(!model.set_measured_sizes([(999, 900)]));
+        assert!(!model.set_measured_sizes(Vec::<(usize, u64)>::new()));
+
+        assert_eq!(names(&model), before);
+    }
+
+    /// 差分更新で計算値は落ちる。中身が変わった時点で合計は陳腐化しており、サイズ列の表示
+    /// （ビュー側 `cell_overrides`）も同じ差分で捨てられる。片方だけ残すと、列は空なのに
+    /// 並びだけが古い合計を主張する。
+    #[test]
+    fn updating_an_item_drops_its_measured_size() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Size);
+        let a = sid(&model, "adir");
+        model.set_measured_sizes([(a, 900)]);
+        assert_eq!(
+            names(&model),
+            vec!["..", "bdir", "cdir", "adir", "file.txt"]
+        );
+
+        model.update_item("adir", item("adir", FileType::Directory, 0, 999));
+
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "bdir", "cdir", "file.txt"],
+            "計算値ごと 0 バイト扱いへ戻るべき"
+        );
+    }
+
+    /// 背景ソート（#540 経路B）も計算値で並べる。比較キーではなく別のサイドテーブルへ置くと、
+    /// スナップショットに乗らず**ワーカーだけが計算前の順序を返す**。
+    #[test]
+    fn the_background_sort_pipeline_carries_measured_sizes() {
+        for descending in [false, true] {
+            let expected = if descending {
+                vec!["..", "adir", "cdir", "bdir", "file.txt"]
+            } else {
+                vec!["..", "bdir", "cdir", "adir", "file.txt"]
+            };
+
+            // 同期版。
+            let mut sync_model = FileItemModel::new(folders_for_measurement());
+            let (a, c) = (sid(&sync_model, "adir"), sid(&sync_model, "cdir"));
+            sync_model.set_measured_sizes([(a, 900), (c, 300)]);
+            sync_model.set_sort(SortRole::Size, descending);
+
+            // 背景版: 計算値を載せてから snapshot → sorted_order（ワーカー相当）→ 適用。
+            let mut bg_model = FileItemModel::new(folders_for_measurement());
+            bg_model.set_measured_sizes([(a, 900), (c, 300)]);
+            let order = bg_model
+                .sort_snapshot()
+                .sorted_order(SortRole::Size, descending);
+            bg_model.apply_sorted_order(SortRole::Size, descending, order);
+
+            assert_eq!(names(&sync_model), expected, "descending={descending}");
+            assert_eq!(names(&bg_model), expected, "descending={descending}");
+        }
+    }
+
+    /// 計算値を載せた直後でも「`order` は現在のロールで整列済み」の不変条件が保たれている。
+    /// 破れていると、次に届いた監視差分の二分探索（`insertion_point`）が誤った位置へ挿入する
+    /// ——キーだけ書き換えて並べ替えを呼び出し側へ委ねると、忘れた経路でここが静かに壊れる。
+    #[test]
+    fn a_diff_after_measuring_still_inserts_at_the_sorted_position() {
+        let mut model = FileItemModel::new(folders_for_measurement());
+        model.set_sort_role(SortRole::Size);
+        let a = sid(&model, "adir");
+        model.set_measured_sizes([(a, 900)]);
+
+        model.insert_item(item("new.txt", FileType::File, 100, 0));
+
+        assert_eq!(
+            names(&model),
+            vec!["..", "bdir", "cdir", "adir", "new.txt", "file.txt"]
+        );
     }
 
     #[test]

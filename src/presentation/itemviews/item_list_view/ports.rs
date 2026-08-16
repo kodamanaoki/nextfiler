@@ -206,6 +206,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_natural_sort(&self, natural: bool) {
         self.set_natural_sort(natural);
     }
+    fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
+        self.apply_measured_sizes(sizes)
+    }
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
         self.sort_snapshot()
     }

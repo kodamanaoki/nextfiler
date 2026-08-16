@@ -164,16 +164,21 @@ impl FolderSizeController {
         (pane.get_current_fs(), targets)
     }
 
-    /// 対象ごとの結果をサイズ列へ載せる。
+    /// 対象ごとの結果をサイズ列へ載せ、並べ替えの比較キーにも載せる（#1426）。
     ///
     /// 行の特定は**表示 index ではなく名前**で行い、書き込みキーは安定 ID にする。走査中に
     /// 並べ替えや差分更新が入って行が動いていても、正しい行へ載せるため（#548 が避けた誤適用）。
     /// 読めなかった対象には何も書かない——0 バイトと書くと「空のフォルダー」に見える。
+    ///
+    /// 出し先は**表示（サイズ列のセルテキスト）と比較キー（数値）の 2 つ**で、同じ 1 回の走査から
+    /// 両方へ配る。文字列だけでは並べ替えられず、数値だけではフォルダー行の ` <dir>` が残るため、
+    /// どちらか片方に寄せることはできない。
     fn apply_to_size_column(state: &mut WindowState) {
         let Some(current) = state.ui.folder_size.as_ref() else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(current.pane_index) else {
+        let pane_index = current.pane_index;
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
         // 投入時と別のタブを見ているなら載せない（そのタブの行ではない）。
@@ -198,14 +203,33 @@ impl FolderSizeController {
             })
             .collect();
 
-        let mut updates: Vec<(usize, String)> = Vec::new();
+        let mut updates: Vec<(usize, u64)> = Vec::new();
         list_view.for_each_item(&mut |_index, stable_id, item| {
             if let Some((_, bytes)) = measured.iter().find(|(name, _)| *name == item.name) {
-                updates.push((stable_id, format_with_commas(*bytes)));
+                updates.push((stable_id, *bytes));
             }
         });
-        for (stable_id, text) in updates {
-            list_view.apply_resolved_cell_text(stable_id, columns::SIZE, text);
+        if updates.is_empty() {
+            return;
+        }
+        for &(stable_id, bytes) in &updates {
+            list_view.apply_resolved_cell_text(stable_id, columns::SIZE, format_with_commas(bytes));
+        }
+        let reordered = list_view.apply_measured_sizes(&updates);
+
+        // ここから先はビューの借用を手放してから触る。
+        //
+        // 世代は**並べ替えが起きたかに関わらず**進める。5 万件超で背景ソート（#540 経路B）が
+        // 飛行中だと、そのジョブは計算前のキーのスナップショットで並べており、世代を据え置くと
+        // 完了通知が世代一致と見なされて計算を反映しない order がモデルへ被さる。進めておけば
+        // `handle_sort_done` が世代不一致を見て、利用者の要求したロールで同期に掛け直す
+        // （自然順切替 `apply_natural_sort` と同じ扱い）。
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .bump_sort_generation();
+        if reordered {
+            // 表示順が変わったので解決層の並びも取り直す（`apply_sort_sync` と同じ後始末）。
+            super::RolesController::seed_roles_updater_for_pane(state, pane_index);
         }
     }
 
@@ -222,7 +246,7 @@ mod tests {
     use super::*;
     use crate::domain::FileItem;
     use crate::presentation::windows::window_state::pane_test_support::{
-        create_test_state, seed_list_with_viewport_observing_cells,
+        MeasurementHandles, create_test_state, seed_list_with_viewport_observing_measurement,
     };
     use std::path::PathBuf;
 
@@ -271,16 +295,13 @@ mod tests {
     }
 
     /// 一覧に `items` を載せ、`entries` を測り終えた状態の in-flight を据える。返すのは
-    /// セルテキストの観測ハンドル。
+    /// 結果の出し先（サイズ列のセルテキストと比較キー）の観測ハンドル。
     fn state_with_measurement(
         items: Vec<FileItem>,
         entries: Vec<FolderSizeEntry>,
-    ) -> (
-        WindowState,
-        crate::presentation::windows::window_state::pane_test_support::CellTextsHandle,
-    ) {
+    ) -> (WindowState, MeasurementHandles) {
         let mut state = create_test_state();
-        let cells = seed_list_with_viewport_observing_cells(&mut state, items, 10);
+        let cells = seed_list_with_viewport_observing_measurement(&mut state, items, 10);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.folder_size = Some(FolderSizeState {
             job_id: JobId::from_raw(1),
@@ -309,14 +330,14 @@ mod tests {
     /// （書くと、一覧が持つファイルサイズを計算結果で塗り替えることになる）。
     #[test]
     fn finishing_writes_the_measured_size_into_the_size_column() {
-        let (mut state, cells) = state_with_measurement(
+        let (mut state, handles) = state_with_measurement(
             vec![dir_item("sub"), file_item("a.txt", 10)],
             vec![entry("sub", 12_345)],
         );
 
         FolderSizeController::handle_update(&mut state, finished(12_345));
 
-        let cells = cells.lock().unwrap();
+        let cells = handles.cells.lock().unwrap();
         assert_eq!(
             cells.get(&(0, columns::SIZE)).map(String::as_str),
             Some("12,345"),
@@ -328,6 +349,112 @@ mod tests {
         );
     }
 
+    // ─── 並べ替えへの反映（#1426） ──────────────────────────────────────────
+    //
+    // 並べ替えそのものの正しさは `FileItemModel::set_measured_sizes` 側のテストが受け持つ
+    // （モックはモデルを持たないので、ここで並びを assert しても実装を壊した状態で緑になる）。
+    // ここで固定するのは配線——**何を・どのキーで・どの経路へ渡すか**である。
+
+    /// 完了で、測った行の**比較キー**にもバイト数が載る。表示用の文字列だけでは並べ替えられない。
+    #[test]
+    fn finishing_puts_the_measured_bytes_on_the_sort_key() {
+        let (mut state, handles) = state_with_measurement(
+            vec![dir_item("sub"), file_item("a.txt", 10)],
+            vec![entry("sub", 12_345)],
+        );
+
+        FolderSizeController::handle_update(&mut state, finished(12_345));
+
+        assert_eq!(
+            *handles.measured.lock().unwrap(),
+            vec![(0, 12_345)],
+            "測ったフォルダーの安定 ID へ、書式化した文字列ではなくバイト数が渡るべき"
+        );
+    }
+
+    /// 反映は進行中の背景ソート（#540 経路B）を無効化する。そのジョブは**計算前のキーの
+    /// スナップショット**で並べており、世代を据え置くと計算を反映しない order がモデルへ被さる
+    /// （`ViewSettingsController::apply_natural_sort` と同じ扱い）。
+    #[test]
+    fn finishing_invalidates_in_flight_background_sorts() {
+        let (mut state, _handles) =
+            state_with_measurement(vec![dir_item("sub")], vec![entry("sub", 999)]);
+        let job = JobId::from_raw(42);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_sort = Some(job);
+        let before = state.ui.pane_manager.panes[0].active_tab().sort_generation;
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert_ne!(
+            tab.sort_generation, before,
+            "世代が進んでいない（旧キーの order が被さる）"
+        );
+        assert_eq!(
+            tab.in_flight_sort,
+            Some(job),
+            "要求そのものは捨てない（世代不一致で同期に掛け直される）"
+        );
+    }
+
+    /// どの行にも結び付かない結果（走査中に対象が消えた等）では何もしない。無条件に世代を
+    /// 進めると、進行中の背景ソートを理由なく同期へ落とすことになる。
+    #[test]
+    fn a_measurement_that_matches_no_row_changes_nothing() {
+        let (mut state, handles) =
+            state_with_measurement(vec![dir_item("sub")], vec![entry("gone", 999)]);
+        let before = state.ui.pane_manager.panes[0].active_tab().sort_generation;
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        assert!(handles.measured.lock().unwrap().is_empty());
+        assert!(handles.cells.lock().unwrap().is_empty());
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().sort_generation,
+            before
+        );
+    }
+
+    /// 反映で行が動いた（＝サイズ列で並べ替え中だった）なら、解決層の並びも取り直す。
+    /// 取り直さないと、画面上の行と Icon / サムネイルの解決対象がずれる（#540 の
+    /// `apply_sort_sync` と同じ後始末）。
+    #[test]
+    fn a_reordering_measurement_reseeds_the_role_resolver() {
+        use crate::application::roles_updater::RoleKind;
+        use crate::presentation::windows::window_state::pane_test_support::in_flight_job;
+
+        let (mut state, handles) =
+            state_with_measurement(vec![dir_item("sub")], vec![entry("sub", 999)]);
+        *handles.reorder.lock().unwrap() = true;
+        let before = in_flight_job(&state, 0, RoleKind::Icon);
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        assert_ne!(
+            in_flight_job(&state, 0, RoleKind::Icon),
+            before,
+            "表示順が変わったのに解決層が再投入されていない"
+        );
+    }
+
+    /// 行が動かないロール（名前列など）では解決層に触らない。触ると、計算するたびに可視行の
+    /// アイコンとサムネイルが解決し直しになる。
+    #[test]
+    fn a_measurement_without_reordering_leaves_the_role_resolver_alone() {
+        use crate::application::roles_updater::RoleKind;
+        use crate::presentation::windows::window_state::pane_test_support::in_flight_job;
+
+        let (mut state, _handles) =
+            state_with_measurement(vec![dir_item("sub")], vec![entry("sub", 999)]);
+        let before = in_flight_job(&state, 0, RoleKind::Icon);
+
+        FolderSizeController::handle_update(&mut state, finished(999));
+
+        assert_eq!(in_flight_job(&state, 0, RoleKind::Icon), before);
+    }
+
     /// 読めなかった対象には何も書かない。`0` と書くと「空のフォルダー」に見え、
     /// 読めなかったことが表示から消える。
     #[test]
@@ -336,13 +463,17 @@ mod tests {
             target: target("sub", true),
             outcome: Err("アクセスが拒否されました".to_string()),
         };
-        let (mut state, cells) = state_with_measurement(vec![dir_item("sub")], vec![failed]);
+        let (mut state, handles) = state_with_measurement(vec![dir_item("sub")], vec![failed]);
 
         FolderSizeController::handle_update(&mut state, finished(0));
 
         assert!(
-            cells.lock().unwrap().is_empty(),
+            handles.cells.lock().unwrap().is_empty(),
             "読めなかった対象のセルは空のままにすべき"
+        );
+        assert!(
+            handles.measured.lock().unwrap().is_empty(),
+            "読めなかった対象は並べ替えの比較キーにも載せない（0 バイトの位置へ並ぶ）"
         );
     }
 
@@ -350,7 +481,7 @@ mod tests {
     /// 数字を書く（タブ切替はナビゲーション側のキャンセル対象外なので現実に起こる）。
     #[test]
     fn a_result_for_another_tab_does_not_touch_the_column() {
-        let (mut state, cells) =
+        let (mut state, handles) =
             state_with_measurement(vec![dir_item("sub")], vec![entry("sub", 999)]);
         // 完了までに別のタブへ切り替わった状況を作る。
         state.ui.folder_size.as_mut().unwrap().view_id = ViewId(u64::MAX);
@@ -358,8 +489,12 @@ mod tests {
         FolderSizeController::handle_update(&mut state, finished(999));
 
         assert!(
-            cells.lock().unwrap().is_empty(),
+            handles.cells.lock().unwrap().is_empty(),
             "別タブの行へ書いてはならない"
+        );
+        assert!(
+            handles.measured.lock().unwrap().is_empty(),
+            "別タブの並びを計算結果で変えてはならない"
         );
         assert!(
             !state.ui.folder_size.as_ref().unwrap().running,
