@@ -555,16 +555,17 @@ pub unsafe fn handle(
                 x,
                 y,
             } => {
-                if !state_ptr.is_null() {
-                    unsafe {
-                        OmnibarController::on_breadcrumb_context_menu_requested(
-                            &mut *state_ptr,
-                            hwnd,
-                            segment_index,
-                            x,
-                            y,
-                        );
-                    }
+                // ここだけ `&mut *state_ptr` を渡さない（#1714 のレビュー P2）。ハンドラーは
+                // ポップアップのモーダルループを回し、その間に別の `AppMessage` が同じ
+                // `state_ptr` から `&mut WindowState` を作って再入する。借用の区間は
+                // ハンドラー自身が `GWLP_USERDATA` から取り直して細切れに持つ。
+                unsafe {
+                    OmnibarController::on_breadcrumb_context_menu_requested(
+                        hwnd,
+                        segment_index,
+                        x,
+                        y,
+                    );
                 }
             }
 

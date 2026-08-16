@@ -374,55 +374,79 @@ impl OmnibarController {
     /// 投函（#1714 の `post_context_menu_request`）で 1 メッセージ遅れて来るので、その間に
     /// 編集モードへ移っていたら捨てる（フライアウトの陳腐化判定と同型。パンくずが見えていない
     /// のにパンくず由来のメニューが開くのを防ぐ）。
-    pub fn on_breadcrumb_context_menu_requested(
-        state: &mut WindowState,
+    ///
+    /// # `&mut WindowState` ではなく生ポインタを取る理由（PR#1724 レビュー P2）
+    ///
+    /// **ポップアップを回している間、`WindowState` の排他参照を 1 つも生かしておけない。**
+    /// `NextFilerPopupMenu` のモーダルループは自分が消費しないメッセージを `DispatchMessageW`
+    /// するので、メニュー表示中に `ListDirComplete` のような通常の `AppMessage` が main の
+    /// `wnd_proc` へ**再入**する。再入先は同じ `GWLP_USERDATA` から別の `&mut WindowState` を
+    /// 作るため、外側が `&mut` を握ったままだと排他参照が重なる（Rust 上は未定義動作）。
+    ///
+    /// そこで借用を 3 つの区間へ分ける:
+    ///
+    /// 1. **開く前**——対象と配色を値で取り出し、借用を閉じる。`MenuIconStyle` /
+    ///    `MenuPopupStyle` はどちらも `Copy` で `WindowState` を借りない（`popup_menu.rs` に
+    ///    その設計意図が書いてある）ので、ここで丸ごと持ち出せる。
+    /// 2. **メニュー中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
+    /// 3. **閉じた後**——`GWLP_USERDATA` から**取り直して**から実行する。引数のポインタを使い
+    ///    回さないのは、メニュー中に窓が壊れていれば userdata が null になっており、そこで
+    ///    止まれるため。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、`GWLP_USERDATA` に有効な `WindowState`（または null）が
+    /// 載っていること。UI スレッドから呼ぶこと。
+    pub unsafe fn on_breadcrumb_context_menu_requested(
         window: HWND,
         segment_index: usize,
         x: i32,
         y: i32,
     ) {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::glyph_icon::glyph;
-
-        if state.ui.ui_components.omnibar_mode.uses_edit_control() {
-            return;
-        }
-        let Some(target) = state
-            .ui
-            .ui_components
-            .breadcrumb_bar
-            .as_ref()
-            .and_then(|bc| bc.segment_target(segment_index))
-        else {
-            return;
-        };
 
         /// 「新しいタブで開く」。id 0 は「何も選ばれなかった」なので 1 始まり。
         const CMD_NEW_TAB: usize = 1;
         /// 「もう一方のペインで開く」。
         const CMD_OTHER_PANE: usize = 2;
 
-        // 待っているシェブロンのフライアウト（#825）はここで畳む。**メニューを開く前に**
-        // 落とすのが要点で、`NextFilerPopupMenu` のモーダルループは自分が消費しないメッセージを
-        // `DispatchMessageW` するため、開いている最中に列挙完了（`TreeExpandComplete`）が着弾
-        // すると `on_breadcrumb_children_ready` が走り、`&mut WindowState` を握ったままの再入で
-        // 2 枚目のポップアップが開く。`show_flyout_menu` は自分が pending を取り出した後に開く
-        // のでこれを踏まないが、こちらは pending が生きたままポップアップを回す唯一の経路。
-        Self::cancel_breadcrumb_flyout(state);
+        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        let Some((target, icon_style, popup_style)) =
+            (unsafe { Self::state_of(window) }).and_then(|state| {
+                if state.ui.ui_components.omnibar_mode.uses_edit_control() {
+                    return None;
+                }
+                let target = state
+                    .ui
+                    .ui_components
+                    .breadcrumb_bar
+                    .as_ref()
+                    .and_then(|bc| bc.segment_target(segment_index))?;
+                // 待っているシェブロンのフライアウト（#825）はここで畳む。借用を閉じても
+                // 再入は起こるので、**開く前に**列挙ジョブごと落としておく。残すと、メニュー
+                // 表示中に完了が着弾して `on_breadcrumb_children_ready` が 2 枚目のポップアップを
+                // 開く（`show_flyout_menu` は自分が pending を取り出した後に開くので踏まない）。
+                Self::cancel_breadcrumb_flyout(state);
+                let theme = &state.ui.theme_state.theme;
+                Some((
+                    target,
+                    MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)),
+                    MenuPopupStyle::from_theme(theme),
+                ))
+            })
+        else {
+            return;
+        };
 
+        // --- 2. メニュー中: WindowState の借用はゼロ ---
         let Ok(builder) = MenuBuilder::new_popup() else {
             return;
         };
         let builder = builder
-            .with_icon_style(MenuIconStyle::from_tokens(
-                state.ui.theme_state.theme.colors(),
-                state.ui.theme_state.theme.scale(16),
-            ))
-            .with_style(
-                crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
-                    &state.ui.theme_state.theme,
-                ),
-            )
+            .with_icon_style(icon_style)
+            .with_style(popup_style)
             .add_icon_item(
                 CMD_NEW_TAB,
                 &crate::fl!("menu-open-in-new-tab"),
@@ -442,9 +466,15 @@ impl OmnibarController {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
         }
 
+        // --- 3. 閉じた後: 取り直してから実行する ---
+        let Some(state) = (unsafe { Self::state_of(window) }) else {
+            return;
+        };
         match cmd {
             Ok(CMD_NEW_TAB) => {
                 // #1418 の合流点。設定 `new_tab_find_existing`（#1712）もそのまま効く。
+                // ペインはメニューを閉じた**時点**のアクティブを採る（再入で切り替わっていれば
+                // そちらが今の操作対象）。
                 let pane_index = state.ui.pane_manager.active_pane_index();
                 unsafe {
                     crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
@@ -457,6 +487,21 @@ impl OmnibarController {
             }
             _ => {}
         }
+    }
+
+    /// メインウィンドウの `GWLP_USERDATA` から `WindowState` を借りる（#1714 のレビュー P2）。
+    ///
+    /// モーダルループを跨ぐ処理が、借用を細切れにして持ち直すための入口。**引数で受け取った
+    /// 生ポインタを使い回さずここで取り直す**ことで、ループ中に窓が壊れた場合は `None` になる。
+    ///
+    /// # Safety
+    ///
+    /// 返した参照が生きている間、同じ窓の `WindowState` へ他から可変参照を作らないこと
+    /// （＝この参照を握ったままメッセージループを回さないこと）。
+    unsafe fn state_of<'a>(window: HWND) -> Option<&'a mut WindowState> {
+        use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
+        let ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut WindowState;
+        (!ptr.is_null()).then(|| unsafe { &mut *ptr })
     }
 
     /// 待っているフライアウト要求を捨てる（#825）。列挙ジョブも止める。
