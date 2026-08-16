@@ -426,7 +426,10 @@ const AUTOSCROLL_INTERVAL_MS: u32 = 80;
 /// （#590 ツリー展開 / #902 リスト遷移）。
 const SPRING_TIMER_ID: usize = 3;
 /// フォルダー上にドラッグ滞留してからスプリングローディングが発火するまでの遅延（ミリ秒）。
-const SPRING_DELAY_MS: u32 = 700;
+/// 値の定義元はタブバーの自動切替（#1498）と共有の [`constants::drag::SPRING_DELAY_MS`]。
+///
+/// [`constants::drag::SPRING_DELAY_MS`]: crate::presentation::constants::drag::SPRING_DELAY_MS
+const SPRING_DELAY_MS: u32 = crate::presentation::constants::drag::SPRING_DELAY_MS;
 /// インフォチップ（#896）の表示待ち `SetTimer` の ID。
 const INFOTIP_TIMER_ID: usize = 4;
 /// 行に hover してからインフォチップを出すまでの遅延（ミリ秒）。素通りしただけの行で

@@ -167,6 +167,17 @@ pub enum AppMessage {
     NewTab {
         pane_index: usize,
     },
+    /// ファイルドラッグがタブの上で滞留した（#1498）。そのタブへ切り替えて、ドラッグしたまま
+    /// 切替先のフォルダーへ落とせるようにする。
+    ///
+    /// **アクティブペインは動かさない。** 選択由来ソースのドラッグ（#597 / 手動内部 D&D）は
+    /// ドロップ時にアクティブペインの選択をソースとして読むため、ここで切り替えると別ペインの
+    /// 選択を転送してしまう（一覧のスプリング遷移 #902 と同じ理由）。受信側は切替の前に
+    /// ドラッグソースを凍結する。
+    TabDragHoverSwitch {
+        pane_index: usize,
+        tab_index: usize,
+    },
     /// タブがドラッグで並べ替えられた（#901）。バーは落とし先を伝えるだけで、順序の実体
     /// （`Pane::tabs`）とバーの並びは受け取った側が一度に入れ替える。
     ///
@@ -311,6 +322,7 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
 /// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
+/// TabDragHoverSwitch /
 /// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。
 /// パンくずの `BreadcrumbFlyoutRequested`（#825）と `BreadcrumbContextMenuRequested`（#1714）は
 /// 子ウィンドウ起点だが**投函**する（親の処理がバーの状態を書き換える / モーダルループを回す

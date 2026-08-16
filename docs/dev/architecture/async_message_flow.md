@@ -46,9 +46,10 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 - 送信は用途で 3 経路：
   - [`post_app_message`] … `PostMessageW`（非同期）。背景スレッド → UI の通知全般。
   - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド上の子ウィンドウ → 親ウィンドウの通知専用
-    （宛先が常に有効）。`CloseTab` / `TabSelected`（タブコントロール）・`ShowCommandOverflow`
+    （宛先が常に有効）。`CloseTab` / `TabSelected` / `NewTab` / `TabReordered` /
+    `TabDragHoverSwitch`（タブコントロール）・`ShowCommandOverflow`
     （コマンドバー）・`BreadcrumbSegmentClicked` / `BreadcrumbEditRequested`（パンくず）の
-    5 バリアントが使う。**例外はパンくずの `BreadcrumbFlyoutRequested`（#825）と
+    8 バリアントが使う。**例外はパンくずの `BreadcrumbFlyoutRequested`（#825）と
     `BreadcrumbContextMenuRequested`（#1714）で、子ウィンドウ起点だが投函する**——前者は親の
     処理がそのバーの状態を書き換えるため（同期にすると `wnd_proc` が握っている
     `&mut BreadcrumbState` の内側で同じ状態をもう一度可変借用することになる）、後者は親が

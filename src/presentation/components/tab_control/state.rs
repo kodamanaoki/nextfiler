@@ -103,6 +103,23 @@ pub(crate) struct TabState {
     pub(crate) wheel_accum: i32,
     /// ドラッグ中の端送り（#1257）用に `SetTimer` を張っているか。
     pub(crate) drag_scroll_timer: bool,
+    /// ファイルドラッグが今どのタブの上に滞留しているか（#1498）。`NFTB_DRAG_OVER` で更新し、
+    /// **変わったときだけ**自動切替タイマーを張り直す（同じタブに留まっている間は数え続ける）。
+    ///
+    /// 選択中のタブは対象にしない（[`hover_switch_target`](super::event_handler::hover_switch_target)）
+    /// ため、1 度切り替わると同じ位置では二度と発火しない ＝ 連続発火の歯止めも兼ねる。
+    pub(crate) drag_hover_tab: Option<usize>,
+    /// 自動切替（#1498）用に `SetTimer` を張っているか。
+    pub(crate) drag_switch_timer: bool,
+    /// 滞留している位置（帯のクライアント座標, #1498）。`NFTB_DRAG_OVER` のたびに更新する。
+    ///
+    /// **タイマーを張ってから配置が動くことがある**（キャプション更新・リサイズ・DPI 変更は
+    /// タブの増減を伴わないので `forget_press` を通らない）。ポインタが静止していると次の
+    /// `DragOver` も来ないため、index だけを持っていると**カーソルの下に無いタブへ切り替わる**。
+    /// 発火時にこの点を引き直して確かめる（[`take_drag_switch_message`]）。
+    ///
+    /// [`take_drag_switch_message`]: super::event_handler::take_drag_switch_message
+    pub(crate) drag_hover_pt: POINT,
     /// 新規タブ(+)ボタンを押下中か（#679）。押下したボタンの上で離したときだけ発火させる。
     pub(crate) pressed_new_tab: bool,
     /// スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える。剰余は
@@ -139,6 +156,9 @@ impl Default for TabState {
             pressed_scroll: None,
             wheel_accum: 0,
             drag_scroll_timer: false,
+            drag_hover_tab: None,
+            drag_switch_timer: false,
+            drag_hover_pt: POINT::default(),
             pressed_new_tab: false,
             spinner_phase: 0,
             spinner_timer: false,

@@ -187,6 +187,142 @@ pub(crate) fn on_drag_scroll_tick(state: &mut TabState, window: HWND) {
     }
 }
 
+// ============================================================
+// ファイルドラッグ中のタブ自動切替（#1498）
+// ============================================================
+
+/// `pt` に滞留したときに切り替える先のタブ。切り替えるものが無ければ `None`。
+///
+/// 当たり判定は帯の唯一の入口 [`tab_at`]（8.0）なので、+ ボタン・シェブロンの上と窓の外では
+/// 切り替わりません。**選択中のタブも対象外**——見えている場所が変わらない切替に意味が無い
+/// のに加えて、これが「1 度切り替えたらそこでは二度と発火しない」歯止めそのものになる
+/// （切り替えるとそのタブが選択中になるため）。
+pub(crate) fn hover_switch_target(state: &TabState, pt: POINT) -> Option<usize> {
+    let index = tab_at(state, pt)?;
+    (state.selected_index != Some(index)).then_some(index)
+}
+
+/// ファイルドラッグが帯の上を通過中（`NFTB_DRAG_OVER`）。滞留先を追い、変わったときだけ
+/// 自動切替タイマーを張り直す（同じタブに留まっている間は数え直させない）。
+pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
+    // 滞留中の合図として hover を出す。OLE ドラッグ中はこのバーへ `WM_MOUSEMOVE` が届かない
+    // ので、ここで動かさないと 700ms のあいだ何の反応も無い帯を見せることになる。
+    sync_drag_hover_highlight(state, window, pt);
+
+    // 発火時に引き直すため、滞留している点そのものを覚えておく（配置が動きうるため）。
+    state.drag_hover_pt = pt;
+    let target = hover_switch_target(state, pt);
+    if !rearms_switch_timer(state.drag_hover_tab, target) {
+        return;
+    }
+    state.drag_hover_tab = target;
+    arm_drag_switch_timer(state, window);
+}
+
+/// 滞留位置の強調（hover）を `pt` へ合わせる（#1498）。
+///
+/// 切替対象（[`hover_switch_target`]）ではなく [`tab_at`] で決める——hover は「いまどのタブを
+/// 指しているか」の表示なので、そのタブが選択中でも強調は出す（マウスの hover と同じ）。
+fn sync_drag_hover_highlight(state: &mut TabState, window: HWND, pt: POINT) {
+    let hc = state.colors.high_contrast;
+    let hovered = tab_at(state, pt).map(TabHoverTarget::Tab);
+    state.hover.set_target(window, hovered, hc);
+}
+
+/// 滞留先が変わったか ＝ 自動切替タイマーを張り直すか（#1498）。
+///
+/// **同じタブに留まっている間は張り直さない。** `SetTimer` は同じ ID なら数え直しになるので、
+/// `DragOver` のたびに張り直すと**ポインタが 1px でも震えている限り永久に発火しない**
+/// （OLE は移動のたびに `DragOver` を呼ぶ）。
+fn rearms_switch_timer(current: Option<usize>, target: Option<usize>) -> bool {
+    current != target
+}
+
+/// 滞留先（#1498）を捨ててタイマーを畳む。**タブの増減・並べ替えの前後で呼ぶ**
+/// （[`forget_press`](super::TabControl::forget_press) 経由）。
+///
+/// [`TabState::drag_hover_tab`] は表示順の index なので、並びが変わったまま 700ms が経つと
+/// **別のタブへ切り替わる**。hover は [`move_tab`] 側が `clear` で畳むのでここでは触らない。
+///
+/// [`move_tab`]: crate::presentation::components::specs::TabControlOperation::move_tab
+pub(crate) fn forget_drag_hover(state: &mut TabState, window: HWND) {
+    state.drag_hover_tab = None;
+    arm_drag_switch_timer(state, window);
+}
+
+/// ファイルドラッグが帯から外れた / 終わった（`NFTB_DRAG_LEAVE`）。
+///
+/// hover をここで消すのは、OLE ドラッグ中は `WM_MOUSELEAVE` も届かないため
+/// （[`handle_mouse_leave`] は通らない）。
+pub(crate) fn on_drag_leave(state: &mut TabState, window: HWND) {
+    let hc = state.colors.high_contrast;
+    state.hover.set_target(window, None, hc);
+    forget_drag_hover(state, window);
+}
+
+/// 自動切替タイマー（#1498）を [`TabState::drag_hover_tab`] へ合わせる。
+///
+/// 滞留先が**変わったとき**と発火後にだけ呼ぶ。`SetTimer` は同じ ID なら張り直し＝数え直しに
+/// なるので、滞留中に呼ぶといつまでも発火しない。
+fn arm_drag_switch_timer(state: &mut TabState, window: HWND) {
+    let want = state.drag_hover_tab.is_some();
+    // HWND を持たないダミー（単体テスト）は状態だけ持ち、OS のタイマーには触らない。
+    if !window.0.is_null() {
+        unsafe {
+            if want {
+                SetTimer(
+                    Some(window),
+                    super::DRAG_SWITCH_TIMER_ID,
+                    crate::presentation::constants::drag::SPRING_DELAY_MS,
+                    None,
+                );
+            } else if state.drag_switch_timer {
+                let _ = KillTimer(Some(window), super::DRAG_SWITCH_TIMER_ID);
+            }
+        }
+    }
+    state.drag_switch_timer = want;
+}
+
+/// 自動切替タイマーの発火（#1498）。親へ送るべき通知を返す。
+///
+/// **`SetTimer` は周期的**なので、滞留先を取り出したら必ずタイマーを畳む（1 回きり）。
+/// [`select_tab`] と同じく送出とは分けてある——親はこの通知の中でこのバーの選択を書き換える。
+///
+/// **張ってから配置が動いていないかを、滞留していた点で引き直して確かめる**（一覧のスプリング
+/// [`on_spring_tick`] が「対象がまだフォルダー行か」を確かめてから遷移するのと同じ）。
+/// キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので
+/// [`forget_press`](super::TabControl::forget_press) を通らず、ポインタが静止していれば次の
+/// `DragOver` も来ない。index だけを信じると**カーソルの下に無いタブ**へ切り替わる。
+///
+/// 別のタブへずれていたら、その点の滞留として数え直す（動いた先で 700ms 待てば切り替わる）。
+/// ここで発火させないだけにすると、ポインタを動かすまで二度と切り替わらない。
+///
+/// [`on_spring_tick`]: crate::presentation::itemviews::item_list_view
+pub(crate) fn take_drag_switch_message(state: &mut TabState, window: HWND) -> Option<AppMessage> {
+    let pending = state.drag_hover_tab.take();
+    arm_drag_switch_timer(state, window);
+    // 何も滞留していないのに発火した（＝取りこぼしたタイマー）なら、ここで畳んで終わり。
+    // 滞留を作り直すと、離脱（`NFTB_DRAG_LEAVE`）で消したはずの切替が生き返る。
+    let tab_index = pending?;
+
+    let current = hover_switch_target(state, state.drag_hover_pt);
+    if current != Some(tab_index) {
+        // 強調も引き直した点へ合わせる。**この分岐へ来る前提はポインタの静止**なので、
+        // 次の `DragOver` が来て自己修復することを当てにできない（放っておくと、ずれる前の
+        // タブを光らせたまま別のタブへの切替を数えることになる）。
+        sync_drag_hover_highlight(state, window, state.drag_hover_pt);
+        state.drag_hover_tab = current;
+        arm_drag_switch_timer(state, window);
+        return None;
+    }
+    let ctrl_id = unsafe { GetWindowLongPtrW(window, GWLP_ID) } as i32;
+    Some(AppMessage::TabDragHoverSwitch {
+        pane_index: ctrl_id_to_pane_idx(ctrl_id),
+        tab_index,
+    })
+}
+
 /// `pt` の下にあるタブ。**タブの矩形からポインタを引くのはこの 1 か所だけ。**
 ///
 /// 帯の付属物（+ ボタン #679・シェブロン #1257）の上と、窓の外は「タブではない」。窓の外を
@@ -507,5 +643,276 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
     POINT {
         x: (lparam.0 & 0xFFFF) as i16 as i32,
         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::components::tab_control::state::TabLayout;
+    use windows::Win32::Foundation::RECT;
+
+    /// 幅 100 のタブ 3 枚を [0,300) に並べ、帯の幅は 400 の状態。
+    ///
+    /// 帯を広く取るのは + ボタン（#679）がタブ列と重ならないようにするため——狭いと
+    /// 右端へクランプされた + が末尾タブに被り、当たり判定の意図が読めないテストになる。
+    fn strip_of_three(selected: usize) -> TabState {
+        let layouts = (0..3)
+            .map(|i| {
+                let rect = RECT {
+                    left: i * 100,
+                    top: 0,
+                    right: i * 100 + 100,
+                    bottom: 32,
+                };
+                TabLayout {
+                    tab_rect: rect,
+                    icon_rect: rect,
+                    text_rect: rect,
+                    close_btn_rect: rect,
+                }
+            })
+            .collect();
+        TabState {
+            client_width: 400,
+            layouts,
+            geometry: super::super::scroll::StripGeometry {
+                viewport_left: 0,
+                viewport_right: 400,
+                overflow: false,
+                max_scroll: 0,
+            },
+            selected_index: Some(selected),
+            ..Default::default()
+        }
+    }
+
+    fn pt(x: i32) -> POINT {
+        POINT { x, y: 16 }
+    }
+
+    /// 別のタブの上でだけ切り替わる。**選択中のタブは対象外**——切り替える先が無いのに加えて、
+    /// これが「1 度切り替えたらそこでは二度と発火しない」歯止めそのものになる（#1498）。
+    #[test]
+    fn hover_switch_targets_another_tab_but_not_the_selected_one() {
+        let state = strip_of_three(0);
+        assert_eq!(hover_switch_target(&state, pt(150)), Some(1));
+        assert_eq!(hover_switch_target(&state, pt(250)), Some(2));
+        assert_eq!(
+            hover_switch_target(&state, pt(50)),
+            None,
+            "選択中のタブでは切り替えない"
+        );
+    }
+
+    /// 判定は帯の唯一の当たり判定 [`tab_at`]（8.0）を通る。+ ボタンの上・タブ列より右の余白では
+    /// 切り替わらない。ここを自前のヒットテストにすると、入口の数だけ取りこぼしが再発する。
+    #[test]
+    fn hover_switch_ignores_the_bar_furniture_and_the_empty_space() {
+        let state = strip_of_three(0);
+        // + ボタンは末尾タブの右（[300+gap, …]）。その中心はタブではない。
+        let button = new_tab_button::rect_for(
+            &state.layouts,
+            &state.geometry,
+            state.client_width,
+            state.dpi,
+        );
+        let center = (button.left + button.right) / 2;
+        assert_eq!(
+            hover_switch_target(&state, pt(center)),
+            None,
+            "+ ボタンの上"
+        );
+        assert_eq!(hover_switch_target(&state, pt(390)), None, "タブが無い余白");
+    }
+
+    /// 横スクロールで窓の外へ出たタブは「タブではない」（#1257 の規則をそのまま引く）。
+    /// 見えていないタブへドラッグだけで切り替わってしまわないための関門。
+    #[test]
+    fn hover_switch_does_not_reach_a_tab_outside_the_viewport() {
+        let mut state = strip_of_three(2);
+        // 窓を [120,400) に狭め、先頭タブ [0,100) を窓の外（左シェブロンの裏）に置く。
+        state.geometry = super::super::scroll::StripGeometry {
+            viewport_left: 120,
+            viewport_right: 400,
+            overflow: true,
+            max_scroll: 200,
+        };
+        assert_eq!(hover_switch_target(&state, pt(50)), None, "窓の外のタブ");
+        assert_eq!(
+            hover_switch_target(&state, pt(150)),
+            Some(1),
+            "窓の中のタブ"
+        );
+    }
+
+    /// 滞留先が変わったときだけタイマーを張り直す（#1498）。
+    ///
+    /// 同じタブに留まっている間に張り直すと `SetTimer` が数え直しになり、ポインタが震えている
+    /// 限り**永久に発火しない**。逆に、変わったのに張り直さないと前のタブの尺で切り替わる。
+    #[test]
+    fn the_switch_timer_is_rearmed_only_when_the_hovered_tab_changes() {
+        let cases: &[(Option<usize>, Option<usize>, bool, &str)] = &[
+            (None, Some(1), true, "帯へ入った"),
+            (Some(1), Some(1), false, "同じタブに留まっている"),
+            (Some(1), Some(2), true, "隣のタブへ移った"),
+            (Some(1), None, true, "タブの外（+ ボタン・余白）へ出た"),
+            (None, None, false, "タブの外に留まっている"),
+        ];
+        for (current, target, expected, why) in cases {
+            assert_eq!(rearms_switch_timer(*current, *target), *expected, "{why}");
+        }
+    }
+
+    /// `NFTB_DRAG_OVER` の追随。ダミー HWND なので OS のタイマーには触らず、状態だけが動く。
+    #[test]
+    fn dragging_across_the_strip_follows_the_hovered_tab() {
+        let mut state = strip_of_three(0);
+        let window = HWND(std::ptr::null_mut());
+
+        on_drag_over(&mut state, window, pt(150));
+        assert_eq!(state.drag_hover_tab, Some(1));
+        assert!(state.drag_switch_timer, "滞留を数え始める");
+
+        on_drag_over(&mut state, window, pt(160));
+        assert_eq!(state.drag_hover_tab, Some(1), "同じタブの中の移動");
+        assert!(state.drag_switch_timer);
+
+        on_drag_over(&mut state, window, pt(250));
+        assert_eq!(state.drag_hover_tab, Some(2), "隣のタブへ移った");
+
+        on_drag_over(&mut state, window, pt(50));
+        assert_eq!(state.drag_hover_tab, None, "選択中のタブの上では止める");
+        assert!(!state.drag_switch_timer, "数えるのをやめる");
+    }
+
+    /// 帯から外れた／ドロップした（`NFTB_DRAG_LEAVE`）ら滞留を畳む。OLE ドラッグ中は
+    /// `WM_MOUSELEAVE` が届かないので、ここで畳まないとタイマーも hover も残る。
+    #[test]
+    fn leaving_the_bar_stops_the_switch_timer() {
+        let mut state = strip_of_three(0);
+        let window = HWND(std::ptr::null_mut());
+
+        on_drag_over(&mut state, window, pt(150));
+        assert!(state.drag_switch_timer);
+
+        on_drag_leave(&mut state, window);
+        assert_eq!(state.drag_hover_tab, None);
+        assert!(!state.drag_switch_timer);
+    }
+
+    /// 発火は 1 回きり。`SetTimer` は周期的なので、滞留先を取り出したらタイマーを畳む——
+    /// 畳まないと滞留し続けている間 700ms ごとにタブが切り替わり続ける。
+    #[test]
+    fn firing_the_switch_consumes_the_hovered_tab() {
+        let mut state = strip_of_three(0);
+        let window = HWND(std::ptr::null_mut());
+
+        on_drag_over(&mut state, window, pt(150));
+        let message = take_drag_switch_message(&mut state, window);
+        assert!(
+            matches!(
+                message,
+                Some(AppMessage::TabDragHoverSwitch { tab_index: 1, .. })
+            ),
+            "滞留していたタブへの切替を親へ渡す"
+        );
+        assert_eq!(state.drag_hover_tab, None);
+        assert!(!state.drag_switch_timer);
+
+        assert!(
+            take_drag_switch_message(&mut state, window).is_none(),
+            "取り出したあとの発火では何も送らない"
+        );
+    }
+
+    /// タイマーを張ってから**配置が動いた**ら、その index では発火しない（レビュー P2）。
+    ///
+    /// キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので
+    /// `forget_press` を通らず、ポインタが静止していれば次の `DragOver` も来ない。index だけを
+    /// 信じると**カーソルの下に無いタブ**へ切り替わる。滞留していた点を引き直して確かめ、
+    /// ずれていたらその点の滞留として数え直す。
+    #[test]
+    fn a_layout_shift_under_a_still_pointer_does_not_switch_to_the_old_index() {
+        let mut state = strip_of_three(0);
+        let window = HWND(std::ptr::null_mut());
+
+        // x=150 はタブ 1 の上。ここで滞留を始める。
+        on_drag_over(&mut state, window, pt(150));
+        assert_eq!(state.drag_hover_tab, Some(1));
+
+        // 先頭タブのキャプションが伸びて配置が右へ 100 ずれた ＝ x=150 の下はタブ 0 になる。
+        for layout in &mut state.layouts[1..] {
+            layout.tab_rect.left += 100;
+            layout.tab_rect.right += 100;
+        }
+        state.layouts[0].tab_rect.right += 100;
+
+        assert!(
+            take_drag_switch_message(&mut state, window).is_none(),
+            "ずれた先（選択中のタブ 0）へは切り替えない"
+        );
+        assert_eq!(
+            state.drag_hover_tab, None,
+            "その点はもう切替対象ではないので数え直しも起きない"
+        );
+
+        // 別のタブへずれた場合は、その点の滞留として数え直す（動いた先で 700ms 待てば切り替わる）。
+        let mut state = strip_of_three(0);
+        on_drag_over(&mut state, window, pt(150));
+        for layout in &mut state.layouts {
+            layout.tab_rect.left -= 100;
+            layout.tab_rect.right -= 100;
+        }
+        assert!(
+            take_drag_switch_message(&mut state, window).is_none(),
+            "古い index では発火しない"
+        );
+        assert_eq!(
+            state.drag_hover_tab,
+            Some(2),
+            "いまその点にあるタブの滞留として数え直す"
+        );
+        assert!(state.drag_switch_timer);
+    }
+
+    /// 配置がずれたら**強調も引き直す**（レビュー P3）。
+    ///
+    /// この分岐へ来る前提はポインタの静止なので、次の `NFTB_DRAG_OVER` による自己修復を
+    /// 当てにできない。放っておくと、ずれる前のタブを光らせたまま別のタブへの切替を数える。
+    #[test]
+    fn a_layout_shift_moves_the_highlight_with_the_dwell() {
+        let window = HWND(std::ptr::null_mut());
+        // (配置のずらし幅, 期待する強調, なぜ)
+        let cases: &[(i32, Option<TabHoverTarget>, &str)] = &[
+            (
+                -100,
+                Some(TabHoverTarget::Tab(2)),
+                "隣のタブへずれた（切替を数え直す先と一致させる）",
+            ),
+            (
+                100,
+                Some(TabHoverTarget::Tab(0)),
+                "選択中タブへずれた（切替対象ではないが、指しているタブは光らせる）",
+            ),
+            (
+                -10_000,
+                None,
+                "タブ列ごと窓の外へ出た（指しているタブが無い）",
+            ),
+        ];
+        for (dx, expected, why) in cases {
+            let mut state = strip_of_three(0);
+            on_drag_over(&mut state, window, pt(150));
+            assert_eq!(state.hover.target(), Some(TabHoverTarget::Tab(1)));
+
+            for layout in &mut state.layouts {
+                layout.tab_rect.left += dx;
+                layout.tab_rect.right += dx;
+            }
+            let _ = take_drag_switch_message(&mut state, window);
+
+            assert_eq!(state.hover.target(), *expected, "{why}");
+        }
     }
 }

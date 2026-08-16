@@ -209,6 +209,15 @@ pub mod time {
     pub const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 }
 
+pub mod drag {
+    /// ドラッグを滞留させてから「そこへ移る」までの待ち（ミリ秒）。
+    ///
+    /// 一覧・ツリーのスプリングローディング（#590 ツリー展開 / #902 リスト遷移）と、タブバーの
+    /// 自動切替（#1498）が**同じ値を共有する**。どれも「ドラッグしたまま滞留したら移動先を
+    /// 差し替える」という同じ操作なので、尺が場所ごとに違うと同じ手つきで結果が変わる。
+    pub const SPRING_DELAY_MS: u32 = 700;
+}
+
 pub mod timer {
     pub const SEARCH_TIMER_ID: usize = 1;
     pub const TOKEN_REFRESH_TIMER_ID: usize = 2;

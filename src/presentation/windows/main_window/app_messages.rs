@@ -488,6 +488,21 @@ pub unsafe fn handle(
                     }
                 }
             }
+            AppMessage::TabDragHoverSwitch {
+                pane_index,
+                tab_index,
+            } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        crate::presentation::keyboard::tab_ops::switch_tab_for_drag_hover(
+                            &mut *state_ptr,
+                            hwnd,
+                            pane_index,
+                            tab_index,
+                        );
+                    }
+                }
+            }
             AppMessage::TabReordered {
                 pane_index,
                 from_index,
