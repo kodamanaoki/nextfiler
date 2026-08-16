@@ -123,6 +123,36 @@ fn test_create_dir() {
     assert!(new_folder_path.exists());
 }
 
+/// 同名が既にあるときは [`AppError::AlreadyExists`] を返し、**別名を勝手に作らない**（#1705）。
+///
+/// 旧実装（`IFileOperation::NewItem`）は黙って `dup (2)` を作って `Ok` を返していた。この関数は
+/// 入力パスを返す契約（#958）なので戻り値と実体が食い違い、その `OperationRecord::Create` を
+/// Undo すると**既存の `dup` のほう**がごみ箱へ行く。ここで「作られた数」まで見るのは、
+/// 型だけ見ていると採番が復活しても気付けないため。
+#[test]
+fn create_dir_reports_a_collision_instead_of_renaming() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let fs = LocalFileSystem::new();
+    let target = temp_dir.path().join("dup");
+    fs.create_dir(&target, None).expect("1 回目は作れる");
+
+    let err = fs
+        .create_dir(&target, None)
+        .expect_err("2 回目は失敗すること");
+    assert!(
+        matches!(&err, AppError::AlreadyExists(name) if name == "dup"),
+        "既存名の衝突は AlreadyExists で返る: {err:?}"
+    );
+
+    let dups: Vec<String> = std::fs::read_dir(temp_dir.path())
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("dup"))
+        .collect();
+    assert_eq!(dups, vec!["dup".to_string()], "別名を作っていないこと");
+}
+
 #[test]
 fn test_create_dir_recursive() {
     let _com = ComScope::new();
