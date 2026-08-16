@@ -268,15 +268,13 @@ pub fn local_disk_query_path(vpath: &VirtualPath) -> Option<PathBuf> {
 /// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
 /// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
 pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::core::PCWSTR;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    // 問い合わせ先はドライブルートへ丸めず**現在パスそのもの**なので、`MAX_PATH`(260) 超の
+    // フォルダーを開いているとここへ長パスが来る。実測: 300 文字の実在ディレクトリで通常形式は
+    // `ERROR_PATH_NOT_FOUND`、`\\?\` 付きは成功（#1327）。失敗すると容量表示が黙って消える。
+    let wide = crate::infrastructure::win32_path::file_api_wide(path);
     let mut free_to_caller = 0u64;
     let mut total = 0u64;
     unsafe {
@@ -697,6 +695,30 @@ mod tests {
         // 同じ長さでも実在しないものは Missing のまま（変換で判定が甘くなっていない）。
         let gone = deep.join("no-such-child");
         assert_eq!(path_presence(&gone), PathPresence::Missing);
+    }
+
+    /// `MAX_PATH` 超のフォルダーを開いていても容量を問い合わせられること（#1327）。
+    ///
+    /// 問い合わせ先はドライブルートへ丸めず**現在パスそのもの**なので、深いフォルダーへ
+    /// 移動しただけでここへ長パスが来る。実測では通常形式が `ERROR_PATH_NOT_FOUND` を返し、
+    /// 失敗は `None` ＝ **ステータスバーの容量表示が黙って消える**（エラーは出ない）。
+    #[test]
+    fn disk_free_total_answers_for_paths_longer_than_max_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let deep = crate::tests::long_paths::deep_dir(tmp.path());
+
+        let deep_answer = disk_free_total(&deep);
+        assert!(
+            deep_answer.is_some(),
+            "長いフォルダーで容量を問い合わせられること"
+        );
+        // 同じボリュームなので総容量は浅いパスと一致する（別のものを測っていない）。
+        let shallow_answer = disk_free_total(tmp.path()).expect("浅いパスは従来どおり答える");
+        assert_eq!(
+            deep_answer.expect("deep").1,
+            shallow_answer.1,
+            "同じボリュームの総容量が一致すること"
+        );
     }
 
     #[test]

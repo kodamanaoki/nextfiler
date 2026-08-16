@@ -15,27 +15,8 @@
 
 use super::*;
 use crate::domain::file_system::{FileSystem, FileType, collect_directory};
-use std::path::{Path, PathBuf};
+use crate::tests::long_paths::deep_dir;
 use tempfile::TempDir;
-
-/// `MAX_PATH` を超えるまで掘った実在ディレクトリを作る。
-///
-/// 返すのは**通常形式**のパス（`\\?\` は付けない）。アプリが持つのはこの形で、変換は
-/// Win32 の呼び出し口の中だけで起きるという前提そのものを材料にしている。
-fn deep_dir(root: &Path) -> PathBuf {
-    let mut deep = root.to_path_buf();
-    let seg = "s".repeat(40);
-    while deep.as_os_str().len() < 300 {
-        deep.push(&seg);
-        std::fs::create_dir(&deep).expect("create_dir");
-    }
-    assert!(
-        deep.to_string_lossy().chars().count() > 260,
-        "前提: MAX_PATH 超（{} 文字）",
-        deep.to_string_lossy().chars().count()
-    );
-    deep
-}
 
 /// 長いフォルダーの一覧が取れること。**空にならない**のが要点で、`FindFirstFileW` が
 /// `ERROR_PATH_NOT_FOUND` を返すと `..` だけの一覧か `PathNotFound` になる。
