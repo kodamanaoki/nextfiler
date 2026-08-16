@@ -201,6 +201,19 @@ pub enum AppError {
     #[error("Some items were not transferred: {0}")]
     ItemsNotTransferred(String),
 
+    /// 転送の**宛先**がシェルで指せない名前を含んでいる（#1720）。`0` は原因になっている
+    /// フォルダー名（パス中で最初に該当したセグメント）。
+    ///
+    /// [`AppError::ItemsNotTransferred`] と分けるのは、**直す対象が違う**から。転送元なら
+    /// 「その項目の名前」を変えればよいが、宛先が原因のときに同じ案内を出すと、利用者は
+    /// 転送しようとしているファイルの名前を見て——そこは何ともないので——**何度でも同じ操作を
+    /// 繰り返す**。名指しするのは宛先のフォルダー名にする。
+    ///
+    /// 起きるのは祖先だけが異常名の宛先（`dotdir.\sub`）。葉が異常名なら
+    /// [`AppError::InvalidFileName`] が先に止める。
+    #[error("Destination cannot be addressed: {0}")]
+    UnaddressableDestination(String),
+
     #[error("Operation cancelled")]
     OperationCancelled,
 
@@ -519,6 +532,7 @@ impl AppError {
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
+            AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
@@ -592,6 +606,7 @@ impl AppError {
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
+            AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone().into())],
@@ -781,15 +796,29 @@ mod tests {
             err.message_args(),
             vec![("names", ErrorDetail::Raw("dot., CON".into()))]
         );
+        // 宛先が原因のときは**別の文言**（直す対象がフォルダー名なので、転送元の案内では
+        // 何ともない名前へ利用者を向かわせる）。
+        let dest_err = AppError::UnaddressableDestination("dotdir.".into());
+        assert_eq!(dest_err.severity(), ErrorSeverity::Blocking);
+        assert_eq!(dest_err.message_key(), "error-unaddressable-destination");
+        assert_eq!(
+            dest_err.message_args(),
+            vec![("name", ErrorDetail::Raw("dotdir.".into()))]
+        );
+
         for (locale, ftl) in [
             ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
             ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
         ] {
-            assert!(
-                ftl.lines()
-                    .any(|line| line.starts_with("error-items-not-transferred =")),
-                "{locale} に error-items-not-transferred が無い"
-            );
+            for key in [
+                "error-items-not-transferred =",
+                "error-unaddressable-destination =",
+            ] {
+                assert!(
+                    ftl.lines().any(|line| line.starts_with(key)),
+                    "{locale} に {key} が無い"
+                );
+            }
         }
     }
 

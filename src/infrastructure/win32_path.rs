@@ -68,7 +68,7 @@
 //! 返す。実測）。これらは [`existing_item_wide`] を通す——選び分けを 1 か所に置いてあり、
 //! 呼び出し側は「その項目を指したい」とだけ言えばよい。
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// パス区切り `\` の UTF-16 コードユニット。
@@ -155,11 +155,20 @@ pub fn is_shell_addressable(name: &OsStr) -> bool {
 /// 祖先が異常名なら、その配下の項目もシェルでは指せない（`C:\dot.\child.txt` の解析名は
 /// 祖先の解決で失敗する）。だから葉だけでなく全セグメントを見る。
 pub fn has_shell_unaddressable_component(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
+    first_shell_unaddressable_component(path).is_some()
+}
+
+/// パスの中で**最初に**シェルで指せない名前になっているセグメントを返す（#1720）。
+///
+/// [`has_shell_unaddressable_component`] の実体。エラー文言に「どの名前を直せばよいか」を
+/// 載せるために必要で、述語と別々に走査すると判定と表示がずれる（表示だけ別の規則になる）。
+pub fn first_shell_unaddressable_component(path: &Path) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     units
         .split(|&u| u == BACKSLASH || u == SLASH)
-        .any(is_shell_unaddressable_units)
+        .find(|seg| is_shell_unaddressable_units(seg))
+        .map(OsString::from_wide)
 }
 
 fn is_shell_unaddressable_units(seg: &[u16]) -> bool {

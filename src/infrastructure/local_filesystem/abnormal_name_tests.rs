@@ -692,10 +692,15 @@ fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_n
 
     let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
 
-    assert!(
-        matches!(result, Err(AppError::ItemsNotTransferred(_))),
-        "転送されなかったことが返ること: {result:?}"
-    );
+    // 名指しするのは**宛先のフォルダー名**。転送元の名前を挙げると、何ともないファイル名を
+    // 見た利用者が同じ操作を繰り返す。
+    match &result {
+        Err(AppError::UnaddressableDestination(name)) => assert_eq!(
+            name, "dotdir.",
+            "原因になっているフォルダー名を名指しすること"
+        ),
+        other => panic!("UnaddressableDestination であること: {other:?}"),
+    }
     assert!(
         fixture::real_names(&neighbour_sub).is_empty(),
         "隣のフォルダーへ着地していないこと: {:?}",

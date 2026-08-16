@@ -345,11 +345,16 @@ fn transfer_items(
             // 上の `validate_new_file_name` は宛先の**葉**しか見ないので、この検査と守備範囲が
             // 重ならない（葉が異常名なら向こうが `InvalidFileName` で止める）。二重の門番ではなく、
             // それぞれ別の入力で初めて効く。
-            if win32_path::has_shell_unaddressable_component(&dest) {
+            //
+            // 名指しするのは**宛先のフォルダー名**（転送元の名前ではない）。転送元と同じ文言に
+            // すると、何ともないファイル名を見て同じ操作を繰り返すことになる。
+            if let Some(bad) = win32_path::first_shell_unaddressable_component(&dest) {
                 log::warn!("宛先をシェルで指せないため転送しない: {dest:?}");
                 return (
                     Vec::new(),
-                    Err(AppError::ItemsNotTransferred(display_names(&srcs))),
+                    Err(AppError::UnaddressableDestination(
+                        bad.to_string_lossy().into_owned(),
+                    )),
                 );
             }
 
