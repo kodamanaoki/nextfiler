@@ -882,11 +882,12 @@ impl VirtualPath {
     /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
     /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
     pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
+        // 生パスが行のロケーションそのもの。以降の分岐（カレントを基点に子を組み立てる形）は
+        // どれも当てはまらないので、ここで抜ける。
         if self.is_search() {
-            Self::from_string(raw_child_path)
-        } else if raw_child_path.starts_with("::{")
-            || std::path::Path::new(raw_child_path).is_absolute()
-        {
+            return Self::from_string(raw_child_path);
+        }
+        if raw_child_path.starts_with("::{") || std::path::Path::new(raw_child_path).is_absolute() {
             Self::from_string(raw_child_path)
         } else if let Some(child) = self.id_based_child(raw_child_path, display_name) {
             child

@@ -955,12 +955,9 @@ mod tests {
     fn activating_a_cloud_search_hit_navigates_to_the_row_location() {
         let mut state = create_test_state();
         // ログイン済み相当（`dropbox://` の解決先を据えないと FS 解決で落ちて要求が飛ばない）。
-        state
-            .services
-            .cloud_fs
-            .set_dropbox(Some(Arc::new(crate::tests::mocks::MockFileSystem::new(
-                vec![],
-            ))));
+        state.services.cloud_fs.set_dropbox(Some(Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![]),
+        )));
         let base = VirtualPath::from_string("https://www.dropbox.com/home/Work");
 
         let requested = activate_search_hit(

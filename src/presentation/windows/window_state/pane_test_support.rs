@@ -230,20 +230,22 @@ pub(crate) fn attach_listing_job_manager(
     state: &mut WindowState,
 ) -> std::sync::mpsc::Receiver<VirtualPath> {
     let (tx, rx) = std::sync::mpsc::channel();
-    state.services.job_manager = Some(crate::application::job_manager::JobManager::new_with_ui_delegate(
-        Arc::new(CapturingFileOperationNotifier::new()),
-        Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
-        Arc::new(CapturingListNotifier {
-            tx: std::sync::Mutex::new(tx),
-        }),
-        Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
-        Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
-        Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
-        Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
-        Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
-        Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
-        Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
-    ));
+    state.services.job_manager = Some(
+        crate::application::job_manager::JobManager::new_with_ui_delegate(
+            Arc::new(CapturingFileOperationNotifier::new()),
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            Arc::new(CapturingListNotifier {
+                tx: std::sync::Mutex::new(tx),
+            }),
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+            Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+        ),
+    );
     rx
 }
 
