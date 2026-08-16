@@ -54,6 +54,10 @@ pub(crate) struct BreadcrumbState {
     /// 押下が始まった位置。`None` はボタンが押されていない状態で、
     /// `Some(HitZone::Blank)`（空白で押した）とは区別する。
     pub pressed: Option<HitZone>,
+    /// 右ボタンの押下が始まった位置（#1714）。左の [`Self::pressed`] とは**別に持つ**。
+    /// 1 つに混ぜると、左で押して右で離した（またはその逆）ときに押下と離上のゾーンが
+    /// 一致してしまい、押していないボタンの動作が走る。
+    pub right_pressed: Option<HitZone>,
     pub font: HFONT,
     pub dpi: u32,
     pub colors: BreadcrumbColors,
@@ -78,6 +82,7 @@ impl BreadcrumbState {
             hover: WindowHoverFade::new(super::HOVER_FADE_TIMER_ID),
             pending_chevron: None,
             pressed: None,
+            right_pressed: None,
             font: HFONT::default(),
             dpi: 96,
             colors: BreadcrumbColors::default(),

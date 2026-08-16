@@ -167,6 +167,83 @@ pub(crate) unsafe fn handle_lbutton_up(
     }
 }
 
+/// WM_RBUTTONDOWN ハンドラー（#1714）。押下位置を記録してキャプチャを取る。
+///
+/// 左と違い**押下バックプレートは描かない**（Explorer / Files もコンテキストメニューの
+/// 呼び出しでは手応えを出さない）。記録先も左とは別の
+/// [`BreadcrumbState::right_pressed`](super::state::BreadcrumbState::right_pressed)。
+pub(crate) unsafe fn handle_rbutton_down(
+    state: &mut BreadcrumbState,
+    window: HWND,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        state.right_pressed = Some(hit_test(state, lparam_to_point(lparam)));
+        SetCapture(window);
+        LRESULT(0)
+    }
+}
+
+/// WM_RBUTTONUP ハンドラー（#1714）。
+///
+/// 押下と同じセグメント上で離されたときだけコンテキストメニューを要求する。シェブロン・
+/// 「…」・空白では何も出さない——それぞれ左クリックに固有の意味（フライアウト / 編集モード）
+/// があり、そこへ「このフォルダーを開く」メニューを出すと対象が曖昧になる。
+pub(crate) unsafe fn handle_rbutton_up(
+    state: &mut BreadcrumbState,
+    window: HWND,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let _ = ReleaseCapture();
+        let point = lparam_to_point(lparam);
+        let released_on = hit_test(state, point);
+        let pressed = state.right_pressed.take();
+
+        let Ok(parent) = GetParent(window) else {
+            return LRESULT(0);
+        };
+        if let Some(index) = context_menu_segment(pressed, released_on) {
+            // アンカーはクリック位置そのもの（コンテキストメニューの作法）。矩形の左下から
+            // 開くシェブロンのフライアウト（#825）とはここが違う。
+            let mut anchor = point;
+            let _ = ClientToScreen(window, &mut anchor);
+            post_context_menu_request(parent, index, anchor);
+        }
+        LRESULT(0)
+    }
+}
+
+/// 右クリックがコンテキストメニューを出す条件（#1714）。出すなら対象セグメントの絶対
+/// インデックス。
+///
+/// 押下と離上が**同じセグメント**でなければ出さない。左クリックと同じ規律で、押した場所と
+/// 違うところで離すのは誤クリック扱い。セグメント以外のゾーン（シェブロン・「…」・空白）は
+/// そもそも対象のフォルダーを持たないので出さない。
+fn context_menu_segment(pressed: Option<HitZone>, released_on: HitZone) -> Option<usize> {
+    match (pressed, released_on) {
+        (Some(HitZone::Segment(p)), HitZone::Segment(r)) if p == r => Some(p),
+        _ => None,
+    }
+}
+
+/// コンテキストメニューの表示を親へ依頼する（#1714）。
+///
+/// フライアウト（[`post_flyout_request`]）と同じく**投函**する。`TrackPopupMenu` は閉じるまで
+/// 戻らないモーダルループなので、同期送信すると `wnd_proc` が握っている
+/// `&mut BreadcrumbState` の内側でメニューが回り、しかもマウスキャプチャを握ったままになる。
+/// 投函なら `wnd_proc` が戻り、キャプチャも解放されたあとで開く。
+fn post_context_menu_request(parent: HWND, segment_index: usize, anchor: POINT) {
+    post_app_message(
+        parent,
+        AppMessage::BreadcrumbContextMenuRequested {
+            segment_index,
+            x: anchor.x,
+            y: anchor.y,
+        },
+    );
+}
+
 /// フライアウトの出どころ。
 pub(crate) enum FlyoutOrigin {
     /// セグメント直後のシェブロン。値はセグメントの絶対インデックス。
@@ -231,4 +308,48 @@ pub(crate) fn post_flyout_request(parent: HWND, request: FlyoutRequest) {
             y: request.anchor.y,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// セグメント上で押して同じセグメントで離したときだけメニューを出す（#1714）。
+    #[test]
+    fn the_context_menu_targets_the_segment_that_was_pressed_and_released() {
+        assert_eq!(
+            context_menu_segment(Some(HitZone::Segment(2)), HitZone::Segment(2)),
+            Some(2)
+        );
+    }
+
+    /// 押下と離上のセグメントが違えば誤クリック（左クリックと同じ規律）。ここを緩めると、
+    /// 押した祖先ではなく指を離した先のフォルダーを対象にしたメニューが出る。
+    #[test]
+    fn a_release_on_another_segment_opens_nothing() {
+        assert_eq!(
+            context_menu_segment(Some(HitZone::Segment(0)), HitZone::Segment(1)),
+            None
+        );
+    }
+
+    /// セグメント以外のゾーンでは出さない。シェブロン・「…」は左クリックでフライアウト、
+    /// 空白は編集モードという固有の意味を持ち、対象のフォルダーも決まらない。
+    #[test]
+    fn non_segment_zones_open_nothing() {
+        for zone in [HitZone::Chevron(0), HitZone::Overflow, HitZone::Blank] {
+            assert_eq!(
+                context_menu_segment(Some(zone), zone),
+                None,
+                "{zone:?} でメニューを出してはいけない"
+            );
+        }
+    }
+
+    /// 右ボタンを押していない状態（`None`）で離上だけ届いても出さない。バーの外で押して
+    /// バーの上で離した場合がこれ（キャプチャを取っていない側のボタン）。
+    #[test]
+    fn a_release_without_a_press_opens_nothing() {
+        assert_eq!(context_menu_segment(None, HitZone::Segment(0)), None);
+    }
 }

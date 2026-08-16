@@ -550,6 +550,24 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::BreadcrumbContextMenuRequested {
+                segment_index,
+                x,
+                y,
+            } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        OmnibarController::on_breadcrumb_context_menu_requested(
+                            &mut *state_ptr,
+                            hwnd,
+                            segment_index,
+                            x,
+                            y,
+                        );
+                    }
+                }
+            }
+
             AppMessage::UpdateAvailable(release) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };

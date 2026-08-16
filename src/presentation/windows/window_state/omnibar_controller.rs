@@ -360,6 +360,105 @@ impl OmnibarController {
         NavigationController::navigate_to_path(state, window, idx, entry.target.clone(), None);
     }
 
+    // ===== パンくずセグメントのコンテキストメニュー（#1714）=====
+
+    /// セグメントが右クリックされたとき。そのセグメントが指すフォルダーを対象に
+    /// 「新しいタブで開く」「もう一方のペインで開く」を出す。
+    ///
+    /// メニューは `TrackPopupMenu`（同期）なので、フライアウト（[`Self::show_flyout_menu`]）と
+    /// 同じく**閉じた後に実行する**。`WM_COMMAND` を親へ回さないのはそのためで、Issue が挙げて
+    /// いた「対象を明示的に渡す経路」は要らない——対象はこの関数のスコープに居る。
+    /// `IDM_TAB_OPEN_IN_NEW_TAB` のハンドラー（`last_focused_pane` から対象を選ぶ）に乗せると、
+    /// 押したセグメントではなくフォーカス行が開いてしまう。
+    ///
+    /// 投函（#1714 の `post_context_menu_request`）で 1 メッセージ遅れて来るので、その間に
+    /// 編集モードへ移っていたら捨てる（フライアウトの陳腐化判定と同型。パンくずが見えていない
+    /// のにパンくず由来のメニューが開くのを防ぐ）。
+    pub fn on_breadcrumb_context_menu_requested(
+        state: &mut WindowState,
+        window: HWND,
+        segment_index: usize,
+        x: i32,
+        y: i32,
+    ) {
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::glyph_icon::glyph;
+
+        if state.ui.ui_components.omnibar_mode.uses_edit_control() {
+            return;
+        }
+        let Some(target) = state
+            .ui
+            .ui_components
+            .breadcrumb_bar
+            .as_ref()
+            .and_then(|bc| bc.segment_target(segment_index))
+        else {
+            return;
+        };
+
+        /// 「新しいタブで開く」。id 0 は「何も選ばれなかった」なので 1 始まり。
+        const CMD_NEW_TAB: usize = 1;
+        /// 「もう一方のペインで開く」。
+        const CMD_OTHER_PANE: usize = 2;
+
+        // 待っているシェブロンのフライアウト（#825）はここで畳む。**メニューを開く前に**
+        // 落とすのが要点で、`NextFilerPopupMenu` のモーダルループは自分が消費しないメッセージを
+        // `DispatchMessageW` するため、開いている最中に列挙完了（`TreeExpandComplete`）が着弾
+        // すると `on_breadcrumb_children_ready` が走り、`&mut WindowState` を握ったままの再入で
+        // 2 枚目のポップアップが開く。`show_flyout_menu` は自分が pending を取り出した後に開く
+        // のでこれを踏まないが、こちらは pending が生きたままポップアップを回す唯一の経路。
+        Self::cancel_breadcrumb_flyout(state);
+
+        let Ok(builder) = MenuBuilder::new_popup() else {
+            return;
+        };
+        let builder = builder
+            .with_icon_style(MenuIconStyle::from_tokens(
+                state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.scale(16),
+            ))
+            .with_style(
+                crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+                    &state.ui.theme_state.theme,
+                ),
+            )
+            .add_icon_item(
+                CMD_NEW_TAB,
+                &crate::fl!("menu-open-in-new-tab"),
+                glyph::FOLDER,
+            )
+            // 単一ペイン表示でも**項目は出す**。押すと警告トーストが出る（#869 の前例）。
+            // 隠すと「2 ペインなら送れる」ことが分からず、機能の発見性が下がる。
+            .add_icon_item(
+                CMD_OTHER_PANE,
+                &crate::fl!("menu-open-in-other-pane"),
+                glyph::FOLDER,
+            );
+
+        let cmd = builder.show_popup(window, x, y);
+        let h_menu = builder.build();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+        }
+
+        match cmd {
+            Ok(CMD_NEW_TAB) => {
+                // #1418 の合流点。設定 `new_tab_find_existing`（#1712）もそのまま効く。
+                let pane_index = state.ui.pane_manager.active_pane_index();
+                unsafe {
+                    crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
+                        state, window, pane_index, target,
+                    );
+                }
+            }
+            Ok(CMD_OTHER_PANE) => {
+                NavigationController::open_path_in_other_pane(state, window, target);
+            }
+            _ => {}
+        }
+    }
+
     /// 待っているフライアウト要求を捨てる（#825）。列挙ジョブも止める。
     fn cancel_breadcrumb_flyout(state: &mut WindowState) {
         if let Some(pending) = state.ui.ui_components.breadcrumb_flyout.take()
