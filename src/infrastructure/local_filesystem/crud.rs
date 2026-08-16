@@ -439,18 +439,15 @@ fn run_delete(
     Ok((src_keys, captured))
 }
 
-/// エラー表示用に、パスの並びを名前の並びへ落とす。
+/// エラー表示用に、パスの並びを名前の並びへ落とす。上限つきの整形は
+/// [`crate::domain::error::summarize_names`] が唯一の作り方（#1706）。
 fn display_names(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|p| {
-            p.file_name()
-                .unwrap_or(p.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    crate::domain::error::summarize_names(paths.iter().map(|p| {
+        p.file_name()
+            .unwrap_or(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }))
 }
 
 /// シェルで指せない名前の項目を恒久削除する（#1706）。

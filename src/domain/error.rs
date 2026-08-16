@@ -147,13 +147,20 @@ pub enum AppError {
     InvalidFileName(String),
 
     /// ごみ箱へ送れない名前の項目を、ごみ箱送りとして削除しようとした（#1706）。
-    /// `0` は対象の名前を `, ` で連ねたもの。
+    /// `0` は対象の名前（[`summarize_names`] で組む）。
     ///
     /// ごみ箱はシェルの機能で、末尾ピリオド / スペースの名前と裸の予約デバイス名は
     /// `IShellItem` を作れない＝シェルに渡せない（実測）。**恒久削除へ黙って倒さない**ために
     /// 型で返す——「ごみ箱へ移動します」と尋ねた後で戻せない削除をするのは、利用者が
-    /// 答えた問いと違うことをすることになる。恒久削除（`Shift+Delete`）なら消せるので、
-    /// 次の一手がある側＝トースト（`Recoverable`）。
+    /// 答えた問いと違うことをすることになる。
+    ///
+    /// # トーストではなくモーダル（`Blocking`）
+    ///
+    /// 「次の一手がある＝トースト」の分類に当てはまりそうに見えるが、**トーストには入らない**。
+    /// トーストは幅 320 論理 px の単一行・`DT_END_ELLIPSIS` なので、実機では
+    /// 「ごみ箱へ送れません（Shift+Delete」までで切れ、**肝心の次の一手と対象名が読めなかった**
+    /// （#1706 の実機検証で確認）。しかも症状は「選んだうち何件かが消えない」で、気付かれずに
+    /// 同じ操作を繰り返させる。伝えるべき情報が入る器で出す。
     #[error("Cannot move to the recycle bin: {0}")]
     UntrashableName(String),
 
@@ -421,6 +428,38 @@ pub enum ErrorSeverity {
     Blocking,
 }
 
+/// エラーメッセージに載せる名前の並びを組む（#1706）。
+///
+/// **上限を持たせるのはメッセージの器に上限があるから。** 選択は何百件にもなりうるので、
+/// そのまま `join` するとモーダルが画面外まで伸びる。先頭 [`NAME_LIST_LIMIT`] 件までを挙げ、
+/// 残りは `…` で示す（`…` は訳が要らないので、件数を訳文へ差し込む形にしない）。
+///
+/// 作る側が複数あると片方だけ上限を持つことになるので、ここを唯一の作り方にする。
+pub fn summarize_names<I, S>(names: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    let mut extra = false;
+    for name in names {
+        if out.len() == NAME_LIST_LIMIT {
+            extra = true;
+            break;
+        }
+        out.push(name.as_ref().to_string());
+    }
+    let joined = out.join(", ");
+    if extra {
+        format!("{joined}, …")
+    } else {
+        joined
+    }
+}
+
+/// [`summarize_names`] が挙げる名前の上限。
+const NAME_LIST_LIMIT: usize = 5;
+
 impl AppError {
     /// i18n メッセージキーを返します。バリアント→キーの写像はここを唯一の源とし、
     /// 通知側（`ErrorPresenter`）で再列挙しないこと。
@@ -565,8 +604,6 @@ impl AppError {
                 ErrorSeverity::Notice
             }
             AppError::AlreadyExists(_)
-            // ごみ箱へ送れないだけで、恒久削除なら消せる（#1706）。次の一手があるのでトースト。
-            | AppError::UntrashableName(_)
             | AppError::Unsupported
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
@@ -670,6 +707,32 @@ mod tests {
         assert_eq!(
             AppError::RecycleBinItemNotOpenable.severity(),
             ErrorSeverity::Recoverable
+        );
+    }
+
+    /// ごみ箱へ送れない項目の通知は**モーダル**（#1706）。
+    ///
+    /// 「次の一手があるからトースト」に見えるが、その次の一手（`Shift+Delete`）が本文に
+    /// 入りきらない。トーストは幅 320 論理 px の単一行・`DT_END_ELLIPSIS` で、実機では
+    /// 「ごみ箱へ送れません（Shift+Delete」までで切れた。**器に入らない案内は案内にならない。**
+    #[test]
+    fn untrashable_name_is_blocking_because_the_hint_must_be_readable() {
+        assert_eq!(
+            AppError::UntrashableName("dot.".into()).severity(),
+            ErrorSeverity::Blocking
+        );
+    }
+
+    /// 名前の並びは上限つきで組む（#1706）。選択は何百件にもなりうる。
+    #[test]
+    fn summarize_names_caps_the_list() {
+        assert_eq!(summarize_names(Vec::<String>::new()), "");
+        assert_eq!(summarize_names(["a", "b"]), "a, b");
+        // 上限ちょうどは `…` を付けない（付けると「まだ在る」と嘘になる）。
+        assert_eq!(summarize_names(["a", "b", "c", "d", "e"]), "a, b, c, d, e");
+        assert_eq!(
+            summarize_names(["a", "b", "c", "d", "e", "f"]),
+            "a, b, c, d, e, …"
         );
     }
 

@@ -587,8 +587,10 @@ error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 # Abnormal names (trailing dot/space, bare reserved device names) cannot go to the recycle
-# bin (#1706). Permanent delete still works, so point at the next move.
-error-untrashable-name = Cannot move to the recycle bin (use Shift+Delete to delete permanently): {$names}
+# bin (#1706). Permanent delete still works, so point at the next move. Shown as a modal —
+# the toast is a single 320-logical-px line and cut the hint off mid-word on real hardware.
+error-untrashable-name = These items cannot be moved to the recycle bin: {$names}
+    Use Shift+Delete to delete them permanently (this cannot be undone).
 error-title-default = Error
 error-unsupported = Unsupported operation.
 # Why a search:// location cannot run (#652). The presentation layer picks the reason and the

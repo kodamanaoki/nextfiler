@@ -810,14 +810,16 @@ impl FileOperationController {
             .partition(|(path, _)| writable.can_move_to_trash(path));
 
         if !untrashable.is_empty() {
-            let names: Vec<String> = untrashable.into_iter().map(|(_, name)| name).collect();
+            let names = crate::domain::error::summarize_names(
+                untrashable.into_iter().map(|(_, name)| name),
+            );
             let title = crate::fl!("error-title-with-op", opname = "delete");
             crate::presentation::error_notification::ErrorPresenter::notify(
                 state.services.dialog_service.as_ref(),
                 state.ui.toast_manager.as_mut(),
                 Some(window),
                 &title,
-                &crate::domain::error::AppError::UntrashableName(names.join(", ")),
+                &crate::domain::error::AppError::UntrashableName(names),
             );
         }
 
