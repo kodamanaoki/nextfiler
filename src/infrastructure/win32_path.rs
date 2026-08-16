@@ -2,10 +2,16 @@
 //!
 //! # ここが唯一の作り方
 //!
-//! ローカルのパスを Win32 のファイル API へ渡すときは [`file_api_wide`]（列挙パターンなら
-//! [`file_api_enum_pattern`]）だけを使う。`to_wide(path.as_os_str())` を直接渡すと、その
-//! 呼び出しは `MAX_PATH`(260) を超えたパスで黙って失敗する。**変換を 2 通り持つと、片方だけ
-//! 直しても検査が緑になる**ため入口を 1 つにしてある。
+//! ローカルのパスを Win32 のファイル API へ渡すときは、このモジュールの入口だけを使う。
+//! `to_wide(path.as_os_str())` を直接渡すと、その呼び出しは `MAX_PATH`(260) を超えたパスで
+//! 黙って失敗する。**変換を 2 通り持つと、片方だけ直しても検査が緑になる**ため入口を
+//! 集約してある。
+//!
+//! | 入口 | 何を指すか | 使う場所 |
+//! | --- | --- | --- |
+//! | [`file_api_wide`] | 通常名前空間の解決を保つ | 既定。利用者が打った文字列をそのまま解決する経路 |
+//! | [`existing_item_wide`] / [`existing_dir_enum_pattern`] | アプリが手にしている**その項目** | 一覧・照会・監視・容量。異常名なら自動で `exact_wide` へ倒す（#1719） |
+//! | [`exact_wide`] / [`exact_path`] | 名前そのもの（必ず verbatim 化） | 異常名の項目に対する操作（#1706） |
 //!
 //! # API 系統で扱いが正反対（#1327 の実測）
 //!
@@ -54,6 +60,13 @@
 //! ——これは**通常のパスを扱うための既定**で、異常名そのものを指したい呼び出しには合わない。
 //! 名前そのものを指す入口は [`exact_wide`] / [`exact_path`] のほうで、使ってよいのは
 //! [`is_shell_addressable`] が偽の項目に対する操作だけ。既定は変えない（#1198 の回帰防止）。
+//!
+//! # 「その項目」を指したい呼び出しは既定では足りない（#1719）
+//!
+//! 一覧・照会・監視のように**実在する項目を既に手にしている**呼び出しでは、既定の変換は
+//! 失敗するだけでなく**隣の項目を指す**（`C:\dir\dotdir.\*` の列挙は隣の `dotdir` の中身を
+//! 返す。実測）。これらは [`existing_item_wide`] を通す——選び分けを 1 か所に置いてあり、
+//! 呼び出し側は「その項目を指したい」とだけ言えばよい。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -221,6 +234,48 @@ pub fn exact_wide(path: &Path) -> Vec<u16> {
     convert(path, Resolution::ExactName)
 }
 
+/// アプリが持っている「**その項目**」を指す形へ変換する（#1719）。
+///
+/// [`file_api_wide`]（既定）と [`exact_wide`]（名前そのもの）の**選び分けをここ 1 か所に置く**。
+/// 一覧・ツリー・設定の復元パスのように「実在する項目を既に手にしていて、それを照会・監視・
+/// 列挙したい」呼び出しはこれを通す。異常名なら `exact_wide`、それ以外は `file_api_wide`。
+///
+/// # なぜ既定のままではいけないか（実測。Windows 11 26200 / ローカル NTFS, 2026-08-16）
+///
+/// 通常名前空間は**セグメント末尾のピリオドを、途中のセグメントでも落とす**。つまり
+/// `C:\dir\dotdir.\*` の列挙は `C:\dir\dotdir\*` になる——隣に普通の `dotdir` が在れば
+/// **エラーにならず隣の中身が返る**。`FindFirstFileW` も `GetFileAttributesW` も成功するので、
+/// アプリからは正しく開けたようにしか見えない。
+///
+/// | 実在するもの | 既定の変換で `dotdir.` を一覧 | この入口で一覧 |
+/// | --- | --- | --- |
+/// | `dotdir.` だけ | `ERROR_PATH_NOT_FOUND` | 自分の子 |
+/// | `dotdir.` と `dotdir` | **`dotdir` の子**（無言） | 自分の子 |
+///
+/// **末尾スペースは途中のセグメントでは落ちない**（`C:\dir\spacedir \child.txt` は通常形式でも
+/// 実体に届く）ので、症状が出るのは末尾ピリオドと、パス末尾のセグメント（照会・監視・容量）
+/// だけ。ただし判定を 2 通りに割らない——[`has_shell_unaddressable_component`] が
+/// 真なら `exact_wide` へ倒す。exact 形はどちらの名前でも常に正しい実体を指す（実測）。
+///
+/// # 既定（[`file_api_wide`]）はそのまま残す
+///
+/// `C:\foo.\bar` と打たれたとき通常名前空間なら `C:\foo\bar` に解決される、という #1198 の
+/// 保護は既定側に残る。この入口を使うのは「その名前の項目を手にしている」呼び出しだけで、
+/// 利用者が打った文字列をそのまま解決する経路（`.` / `..` を含むパス）では使わない
+/// （`.` / `..` は [`has_shell_unaddressable_component`] が偽を返すのでここでも変換されない）。
+///
+/// ただし**異常名と `.` / `..` が同じパスに混ざると exact 側へ倒れ、そこでは `.` / `..` が
+/// 解決されない**（`C:\dotdir.\..\other`）。[`exact_wide`] と同じく、呼び出し前に
+/// `domain::virtual_path::normalize_path_buf` を通しておくこと（`list_directory` はそうしている）。
+/// この関数は正規化しない。
+pub fn existing_item_wide(path: &Path) -> Vec<u16> {
+    if has_shell_unaddressable_component(path) {
+        exact_wide(path)
+    } else {
+        file_api_wide(path)
+    }
+}
+
 /// [`exact_wide`] と同じ変換を `PathBuf` で返す（`std::fs` へ渡す用）。
 ///
 /// `std::fs` は自前で `\\?\` を付けるが、その変換は通常名前空間の正規化を前提にした形なので、
@@ -294,12 +349,13 @@ fn convert(path: &Path, resolution: Resolution) -> Vec<u16> {
     }
 }
 
-/// ディレクトリの列挙パターン `<dir>\*`（NUL 終端）を組む。
+/// **実在するディレクトリ**の列挙パターン `<dir>\*`（NUL 終端）を組む。
 ///
-/// [`file_api_wide`] を通すので長パスでも `FindFirstFileW` が通る。パターンを別途
-/// `encode_wide()` から組み直すと、そこだけ変換が抜けて**長いフォルダーの一覧だけが空になる**。
-pub fn file_api_enum_pattern(dir: &Path) -> Vec<u16> {
-    let mut units = file_api_wide(dir);
+/// [`existing_item_wide`] を通すので、長パスでも（#1327）異常名でも（#1719）`FindFirstFileW`
+/// が実体に届く。パターンを別途 `encode_wide()` から組み直すと、そこだけ変換が抜けて
+/// **長いフォルダーの一覧だけが空になる**／**異常名のフォルダーで隣の中身が出る**。
+pub fn existing_dir_enum_pattern(dir: &Path) -> Vec<u16> {
+    let mut units = existing_item_wide(dir);
     // 末尾の NUL を外してから区切りとワイルドカードを足す。
     units.pop();
     if units.last() != Some(&BACKSLASH) {
@@ -413,13 +469,21 @@ mod tests {
         assert!(!got.contains(&0xFFFD), "置換文字が混ざってはいけない");
     }
 
+    /// NUL 終端を外して文字列で見る（`existing_item_wide` 版）。
+    fn existing(p: &str) -> String {
+        let w = existing_item_wide(Path::new(p));
+        assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+        String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    fn pattern(p: &str) -> String {
+        let w = existing_dir_enum_pattern(Path::new(p));
+        assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+        String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
     #[test]
     fn enum_pattern_appends_the_wildcard_to_the_converted_path() {
-        fn pattern(p: &str) -> String {
-            let w = file_api_enum_pattern(Path::new(p));
-            assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
-            String::from_utf16_lossy(&w[..w.len() - 1])
-        }
         assert_eq!(pattern(r"C:\foo"), r"\\?\C:\foo\*");
         // 既に区切りで終わっているなら足さない（`C:\` のルート）。
         assert_eq!(pattern(r"C:\"), r"\\?\C:\*");
@@ -430,6 +494,59 @@ mod tests {
         let long = format!(r"C:\{}", "s".repeat(300));
         assert!(pattern(&long).starts_with(r"\\?\C:\"));
         assert!(pattern(&long).ends_with(r"\*"));
+    }
+
+    /// 「その項目を指す」入口は異常名を必ず verbatim 化する（#1719）。
+    ///
+    /// **既定（[`file_api_wide`]）と対で見る。** 既定が一緒に変換し始めたら #1198 の回帰
+    /// （利用者が打った `C:\foo.\bar` が `C:\foo\bar` に解決されなくなる）なので、同じ入力を
+    /// 並べて両方を固定する。
+    #[test]
+    fn existing_item_wide_converts_abnormal_names_only() {
+        // 末尾ピリオド / スペース: 既定は据え置き、この入口は verbatim 化。
+        assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
+        assert_eq!(existing(r"C:\foo\bar."), r"\\?\C:\foo\bar.");
+        assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
+        assert_eq!(existing("C:\\foo\\bar "), "\\\\?\\C:\\foo\\bar ");
+        // 祖先が異常名でも同じ（配下の項目もその祖先を通らないと届かない）。
+        assert_eq!(text(r"C:\foo.\bar"), r"C:\foo.\bar");
+        assert_eq!(existing(r"C:\foo.\bar"), r"\\?\C:\foo.\bar");
+        assert_eq!(
+            existing(r"\\server\share\foo.\bar"),
+            r"\\?\UNC\server\share\foo.\bar"
+        );
+
+        // 普通のパスは既定と 1 ビットも違わない。
+        for p in [
+            r"C:\foo\bar",
+            r"\\server\share\foo",
+            r"C:\a.b\..c\d..e",
+            r"C:\foo\CON.txt",
+            r"docs\readme.txt",
+        ] {
+            assert_eq!(existing(p), text(p), "{p} は既定と同じ形で渡る");
+        }
+
+        // `.` / `..` はパスの構文。ここを変換すると通常名前空間の解決が消える（#1198）。
+        assert_eq!(existing(r"C:\foo\.\bar"), r"C:\foo\.\bar");
+        assert_eq!(existing(r"C:\foo\..\bar"), r"C:\foo\..\bar");
+        assert_eq!(existing(r"C:\foo\bar\.."), r"C:\foo\bar\..");
+    }
+
+    /// 列挙パターンも「その項目」を指すこと（#1719）。
+    ///
+    /// ここが既定の変換に戻ると、`C:\dir\dotdir.\*` は隣の `C:\dir\dotdir\*` を列挙する
+    /// ——**エラーにならず別のフォルダーの中身が出る**（実測）。
+    #[test]
+    fn enum_pattern_points_at_the_abnormal_directory_itself() {
+        assert_eq!(pattern(r"C:\dir\dotdir."), r"\\?\C:\dir\dotdir.\*");
+        assert_eq!(
+            pattern("C:\\dir\\spacedir "),
+            "\\\\?\\C:\\dir\\spacedir \\*"
+        );
+        assert_eq!(pattern(r"C:\dir\CON"), r"\\?\C:\dir\CON\*");
+        // 祖先が異常名のフォルダーを開く場合も同じ。
+        assert_eq!(pattern(r"C:\dotdir.\sub"), r"\\?\C:\dotdir.\sub\*");
     }
 
     #[test]

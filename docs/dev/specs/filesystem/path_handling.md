@@ -317,7 +317,7 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 | シェル API | `SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW` | マニフェスト宣言とレジストリ次第 | **長さに関係なく `E_INVALIDARG`** |
 | `std::fs` | `File::open` / `read_dir` / `metadata` | std が内部で変換するので通る | （呼び出し側では何もしない） |
 
-- ファイル API へは `win32_path::file_api_wide()`（列挙パターンは `file_api_enum_pattern()`）を通す。
+- ファイル API へは `win32_path::file_api_wide()`（アプリが手にしている実在項目なら `existing_item_wide()`、その列挙パターンは `existing_dir_enum_pattern()`。入口の選び分けは後述の §4.7）を通す。
 - シェル API へは**通常形式のまま**渡す。「揃えよう」と変換を足すと短いパスの操作まで壊れる。この境界は `local_filesystem::long_path_tests::shell_api_rejects_verbatim_paths_at_any_length` が実測ごと固定している。
 - `nextfiler.exe.manifest` の `<longPathAware>true</longPathAware>` はシェル API 側のためにある。効くのは OS 側の `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が 1 のときだけで、**既定は 0**。何が壊れるかは次項。
 
@@ -346,7 +346,8 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 
 | 入口 | 解決 | 使う場所 |
 | --- | --- | --- |
-| `win32_path::file_api_wide()` | 通常名前空間の解決を保つ | 既定。ほぼ全部 |
+| `win32_path::file_api_wide()` | 通常名前空間の解決を保つ | 既定。利用者が打った文字列をそのまま解決する経路 |
+| `win32_path::existing_item_wide()` / `existing_dir_enum_pattern()` | アプリが手にしている**その項目**（異常名なら自動で exact へ倒す） | 一覧・照会・監視・容量・表示パスの正規化 (#1719) |
 | `win32_path::exact_wide()` / `exact_path()` | 名前そのものを指す（必ず verbatim 化） | `is_shell_addressable()` が偽の項目に対する操作だけ |
 
 どの名前がその「異常名」かは実測で決まっている（Windows 11 26200 / ローカル NTFS, 2026-08-16）。
@@ -371,7 +372,33 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 
 `std::fs` も既定では通常名前空間を通る。`File::create(r"C:\dir\dot.")` は**成功する**が、できるのは `dot.` ではなく `dot`（実測）。`std::fs` へ渡す前に `exact_path()` を通すこと。
 
-**まだ救済していないもの**: 末尾ピリオド / スペースの**フォルダーへ入る**（`list_directory` の列挙パターンは既定の変換のまま）。裸の予約名のフォルダーは既定の変換で verbatim 化されるため入れる。コピー / 移動の対象に異常名を含めることも未対応（`transfer` は解決できない項目を黙って飛ばす）。
+#### 異常名のフォルダーへ入る (Issue #1719)
+
+**症状は「入れない」ではなく「隣の中身を見せる」だった。** 通常名前空間はセグメント末尾のピリオドを**途中のセグメントでも**落とすため、`C:\dir\dotdir.\*` の列挙は `C:\dir\dotdir\*` になる。隣に普通の `dotdir` が在れば `FindFirstFileW` は成功して**隣の中身を返し**、存在確認も「健在」と答える——エラーが出ないので、アプリからは正しく開けたようにしか見えない（実測, 2026-08-16）。
+
+| 実在するもの | 既定の変換で `dotdir.` を一覧 | `existing_dir_enum_pattern()` |
+| --- | --- | --- |
+| `dotdir.` だけ | `ERROR_PATH_NOT_FOUND` | 自分の子 |
+| `dotdir.` と `dotdir` | **`dotdir` の子**（無言） | 自分の子 |
+
+**末尾スペースは途中のセグメントでは落ちない。** `C:\dir\spacedir \child.txt` は通常形式でも実体に届き、シェル解析名・アイコン・プロパティストアもすべて通る（実測）。壊れるのはパス末尾のセグメントだけ——つまり `spacedir ` の**一覧は元から通っていて**、入れなかったのは 1 秒周期の存在確認 (#552 / #1198) が `Missing` と答えて祖先へ飛ばしていたから。列挙だけ直しても入れない。
+
+そのため #1719 は「実在する項目を指す」呼び出しを 5 か所まとめて `existing_item_wide()` へ載せ替えた: 列挙パターン・`path_presence()`・監視ハンドル (`ReadDirectoryChangesW` の `CreateFileW`)・`disk_free_total()`・`get_long_path_name()`。`get_item()` が #1706 で open-code していた同じ分岐もここへ畳んである。
+
+**中に入った先で何が効かないか**（実測）。祖先が末尾ピリオドまたは裸の予約名だと、配下の項目はシェル API で指せない。
+
+| 祖先 | 子への kernel32 通常形式 | 子へのシェル解析名 |
+| --- | --- | --- |
+| `dotdir.` | `ERROR_PATH_NOT_FOUND` | `0x80070002` |
+| `spacedir ` | OK | **OK** |
+| `AUX`（裸の予約名） | OK | `0x800704B0` |
+
+- **アイコン / サムネイル**: `resolves_as_virtual()` が異常名を含むパスを virtual 扱いにし、種別＋拡張子ベースへ落とす。`SHGetFileInfoW` は失敗しても戻り値を見ない実装なのでゼロ値から**索引 0 のアイコンが一律に並ぶ**——`AUX` フォルダーの中身が実際にそうなっていた（#1706 で入れるようになった時点から）。末尾スペースの祖先を持つ項目だけは実アイコンも引けるが、同じ一覧の中で行によって経路が変わらないよう判定は 1 通りにしてある。
+- **同期状態列**: `SHGetPropertyStoreFromParsingName` が失敗し「状態なし」（空セル）になる。0ms で返るのでブロックはしない。
+- **開く / プロパティ / コンテキストメニュー / コピー / 移動**: シェル依存なので効かない（エラーで返る）。#1706 で `AUX` の配下について既に出荷済みの状態と同じ。
+- **リネーム / 恒久削除は中からも通る**（#1706 の非シェル経路。`has_shell_unaddressable_component()` は祖先も見るため）。**入れるようにした目的はここ**——中の名前を直せば、そのフォルダーは普通のフォルダーに戻る。ごみ箱送りだけは原理的に不可で `UntrashableName` になる。
+
+**まだ救済していないもの**: コピー / 移動の対象に異常名を含めること（`transfer` は解決できない項目を黙って飛ばす。#1720）。`set_attributes()` / `set_times()` / 署名検証は既定の変換のままなので、異常名の項目に対しては**隣の項目を触りうる**（#1719 とは動詞が別なので分離）。
 
 ---
 

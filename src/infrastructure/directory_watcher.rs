@@ -172,7 +172,9 @@ impl DirectoryWatcher {
     ) -> windows::core::Result<Self> {
         // 監視ハンドルは `CreateFileW`（kernel32）で開くので `\\?\` を付ける。付けないと
         // `MAX_PATH` 超のフォルダーだけ**開けず、リトライし続けて永久に監視が立たない**（#1327）。
-        let wide = crate::infrastructure::win32_path::file_api_wide(path);
+        // 相手は表示中の実在フォルダーなので `existing_item_wide` を通す——既定の変換だと
+        // 異常名のフォルダーで**隣のフォルダーを監視する**（#1719）。
+        let wide = crate::infrastructure::win32_path::existing_item_wide(path);
         let path_for_log = path.to_path_buf();
 
         // 停止用の手動リセットイベント。Drop から SetEvent し、スレッドが待機を抜ける。
