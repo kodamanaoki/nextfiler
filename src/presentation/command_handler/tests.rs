@@ -2537,3 +2537,190 @@ fn opening_a_cloud_search_hit_navigates_to_the_row_location() {
         "基点への連結（`Search::join`）に落ちている"
     );
 }
+
+// ─── 疑似ルートの合成リスティングを「開く」（#1718） ───────────────────────────
+
+/// 疑似ルートの合成リスティング 1 種ぶんの据え付け。
+///
+/// 行の `path` は「現在地の子」ではなく各サービスの実体（実 URL）か、さらに下の疑似ルート。
+/// 現在地との連結は先頭が疑似スキームのゴミパスになる。
+struct SyntheticListingCase {
+    /// 現在地。疑似ルートは `VirtualPath::Physical` のパス文字列で表される。
+    current: &'static str,
+    row_name: &'static str,
+    row_path: &'static str,
+}
+
+/// 活性化と同じ 4 種（`pinned://` を含めて 5 例）。`drives://` は行が絶対パスなので通常の
+/// 導出で通り、ここには要らない。
+const SYNTHETIC_LISTINGS: &[SyntheticListingCase] = &[
+    SyntheticListingCase {
+        current: "onedrive-root://",
+        row_name: "OneDrive Business",
+        row_path: "https://contoso-my.sharepoint.com/personal/user/Documents",
+    },
+    SyntheticListingCase {
+        current: "sharepoint-root://",
+        row_name: "Team",
+        row_path: "sharepoint-site://https://contoso.sharepoint.com/sites/Team",
+    },
+    SyntheticListingCase {
+        current: "sharepoint-site://https://contoso.sharepoint.com/sites/Team",
+        row_name: "ドキュメント",
+        row_path: "https://contoso.sharepoint.com/sites/Team/Documents",
+    },
+    SyntheticListingCase {
+        current: "cloud://",
+        row_name: "OneDrive",
+        row_path: "onedrive-root://",
+    },
+    // ピン留めしたセクションルート。ローカルの絶対パスを刺すと、分岐を落としても
+    // `child_for_listing_item` の「絶対パスはそのまま」で通ってしまい、外したことに気付けない。
+    SyntheticListingCase {
+        current: "pinned://",
+        row_name: "OneDrive",
+        row_path: "onedrive-root://",
+    },
+];
+
+/// 「開く」の入口。同じ行に対してどれを撃っても行き先は 1 つでなければならない。
+#[derive(Clone, Copy, Debug)]
+enum OpenEntry {
+    /// 一覧の活性化（ダブルクリック / Enter）。
+    Activated,
+    /// 右クリック「開く」／コマンドパレット Open。
+    FileOpen,
+    /// `X`（実行）。
+    Execute,
+}
+
+/// `case` の行を `entry` で開き、投入された列挙要求のパスを返す。
+///
+/// 未ログインのプレースホルダー行（`onedrive-personal://` 等）は使わない——ログイン確認の
+/// `MessageBox` が開いてテストが復帰しなくなる。
+fn open_synthetic_row(case: &SyntheticListingCase, entry: OpenEntry) -> VirtualPath {
+    use crate::tests::mocks::MockListView;
+
+    let mut setup = TestSetup::new();
+    let requested_paths = setup.attach_job_manager();
+    // ログイン済み相当（行の実体がクラウド URL のとき、解決先が無いと要求が飛ばない）。
+    let cloud: Arc<MockFileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    setup
+        .state
+        .services
+        .cloud_fs
+        .set_onedrive_business(Some(cloud.clone()));
+    setup.state.services.cloud_fs.set_sharepoint(Some(cloud));
+
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(VirtualPath::Physical(std::path::PathBuf::from(
+            case.current,
+        )));
+    let mock = MockListView::new();
+    *mock.item_count.lock().unwrap() = 1;
+    *mock.model_items.lock().unwrap() = vec![FileItem::new(
+        case.row_name.to_string(),
+        std::path::PathBuf::from(case.row_path),
+        FileType::Directory,
+        0,
+        None,
+        0,
+    )];
+    *mock.selected_index.lock().unwrap() = Some(0);
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(mock));
+
+    let window = HWND(std::ptr::null_mut());
+    match entry {
+        OpenEntry::Activated => {
+            // 実際の `WM_NOTIFY` 経路で送る（入口の配線ごと見るため）。
+            let nmhdr = windows::Win32::UI::Controls::NMHDR {
+                hwndFrom: window,
+                idFrom: crate::presentation::constants::id::LIST_VIEW as usize,
+                code: crate::presentation::itemviews::item_list_view::ILVN_ITEM_ACTIVATED,
+            };
+            let lparam = windows::Win32::Foundation::LPARAM(
+                &nmhdr as *const windows::Win32::UI::Controls::NMHDR as isize,
+            );
+            unsafe {
+                crate::presentation::windows::listview_notify_handler::handle(
+                    &mut setup.state,
+                    window,
+                    lparam,
+                    &nmhdr,
+                    crate::presentation::itemviews::item_list_view::ILVN_ITEM_ACTIVATED,
+                );
+            }
+        }
+        OpenEntry::FileOpen => {
+            let res =
+                NavigationHandler::handle(window, &mut setup.state, menu::IDM_FILE_OPEN as u32);
+            assert!(
+                res.is_some(),
+                "`IDM_FILE_OPEN` がハンドラーへ配線されているべき"
+            );
+        }
+        OpenEntry::Execute => {
+            let res =
+                FileOpsHandler::handle(window, &mut setup.state, menu::IDM_FILE_EXECUTE as u32);
+            assert!(
+                res.is_some(),
+                "`IDM_FILE_EXECUTE` がハンドラーへ配線されているべき"
+            );
+        }
+    }
+
+    requested_paths
+        .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+        .unwrap_or_else(|_| {
+            panic!(
+                "{:?}: {} の行 `{}` で列挙要求が投入されるべき（現在地との連結はどの FS も \
+                 引き受けられず、`UnsupportedScheme` のモーダルで止まる）",
+                entry, case.current, case.row_path
+            )
+        })
+}
+
+/// **疑似ルートの合成リスティングでは、どの入口から開いても行の実体へ行く**（#1718）。
+///
+/// 行の `path` はサービスの実体そのもので、現在地との連結（`current.join(表示名)`）は
+/// `onedrive-root://\OneDrive Business` のようなどこも指さないパスになる。以前は活性化だけが
+/// 4 種を分岐していて、同じ行で Enter は開けるのに「開く」は
+/// `このスキームには対応していません: onedrive-root://` のモーダルになっていた。
+#[test]
+fn every_entry_opens_the_row_location_in_a_synthetic_listing() {
+    for case in SYNTHETIC_LISTINGS {
+        let expected = VirtualPath::from_string(case.row_path);
+        let joined =
+            VirtualPath::Physical(std::path::PathBuf::from(case.current)).join(case.row_name);
+
+        let mut opened = Vec::new();
+        for entry in [
+            OpenEntry::Activated,
+            OpenEntry::FileOpen,
+            OpenEntry::Execute,
+        ] {
+            let requested = open_synthetic_row(case, entry);
+            assert_eq!(
+                requested, expected,
+                "{:?}: {} の行は実体 `{}` を開くべき",
+                entry, case.current, case.row_path
+            );
+            assert_ne!(
+                requested, joined,
+                "{:?}: 現在地への連結に落ちている（{}）",
+                entry, case.current
+            );
+            opened.push((entry, requested));
+        }
+
+        // 入口ごとに分岐を書くと、ここが割れる（#1718 が踏んだ形）。
+        assert!(
+            opened.windows(2).all(|w| w[0].1 == w[1].1),
+            "同じ行なのに入口で行き先が違う: {opened:?}"
+        );
+    }
+}

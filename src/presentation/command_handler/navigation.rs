@@ -127,62 +127,52 @@ impl NavigationHandler {
     /// フォーカス項目を開く（[`menu::IDM_FILE_OPEN`]）。ディレクトリ / アーカイブはその中へ
     /// 移動し、それ以外は関連付け実行へ回す。
     ///
-    /// ディレクトリの行き先は [`VirtualPath::child_for_listing_item`] が導く——一覧の活性化
-    /// （ダブルクリック / Enter）・中クリックの「新しいタブで開く」と**同じ 1 か所**（#1715）。
-    /// ピン留め一覧だけは行き先の導出ではなくログイン導線を含む別経路なので手前で分ける。
+    /// **ディレクトリの行き先は一覧の活性化（ダブルクリック / Enter）・`X` と同じ 1 か所**
+    /// （[`open_directory_listing_item`]）。疑似ルートの合成リスティング（`onedrive-root://` /
+    /// `sharepoint-root://` / `sharepoint-site://` / `cloud://` / `pinned://`）の専用経路も、
+    /// 通常の場所の [`VirtualPath::child_for_listing_item`]（#485 / #1715）も、そこが持つ。
+    /// ここへ分岐を書き足すと、活性化では開ける行が「開く」ではエラーになる型の食い違いが
+    /// 再発する（#1718）。
+    ///
+    /// [`open_directory_listing_item`]:
+    ///     crate::presentation::windows::listview_notify_handler::open_directory_listing_item
     fn open_focused_item(state: &mut WindowState, window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
-        let mut target_virtual_path = None;
-        let active_pane = &state.ui.pane_manager.panes[active_idx];
-        if let Some(lv) = &active_pane.active_tab().list_view
-            && let Some(index) = lv.get_focused_item_index()
-            && let Some(item) = lv.item_at(index as usize)
-        {
-            match item.file_type {
-                crate::domain::FileType::Directory => {
-                    let current = active_pane.active_tab().navigator.get_current_path();
-                    // ピン留め一覧（pinned://, #657）は項目が各ピンの実体。疑似ルートとの
-                    // join はゴミパスになり、サービスルートのピンはログイン確認も要るため、
-                    // activation と同一の共有経路へ合流する。
-                    if crate::presentation::utils::is_pinned_root(current) {
-                        let path_str = item.path.to_string_lossy().to_string();
-                        if state.ui.search_state.is_searching {
-                            SearchController::end_search(state, window);
-                        }
-                        crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
-                            state, window, &path_str,
-                        );
-                        return;
-                    }
-                    // 行から子パスを導く規則は `VirtualPath` の 1 か所（#485 / #1715）。
-                    // ID チェーンのクラウド（表示名を file_id として積まない）も、検索結果の
-                    // 行が任意の場所の実体である（`base` へ連結しない）ことも、そこが持つ。
-                    let path_cow = item.path.to_string_lossy();
-                    target_virtual_path =
-                        Some(current.child_for_listing_item(&path_cow, &item.name));
-                }
-                crate::domain::FileType::Archive => {
-                    let current = active_pane.active_tab().navigator.get_current_path();
-                    target_virtual_path =
-                        Some(VirtualPath::enter_archive(current, item.path.clone()));
-                }
-                _ => {
-                    FileExecuteController::handle_execute_file(state, active_idx, window);
-                }
-            }
-        }
+        let Some(item) = NavigationController::get_focused_item(state, active_idx) else {
+            return;
+        };
 
-        if let Some(path) = target_virtual_path {
-            if state.ui.search_state.is_searching {
-                SearchController::end_search(state, window);
+        match item.file_type {
+            crate::domain::FileType::Directory => {
+                if state.ui.search_state.is_searching {
+                    SearchController::end_search(state, window);
+                }
+                crate::presentation::windows::listview_notify_handler::open_directory_listing_item(
+                    state, window, active_idx, &item,
+                );
             }
-            NavigationController::navigate_to_path(
-                state,
-                window,
-                active_idx,
-                path,
-                Some(String::new()),
-            );
+            crate::domain::FileType::Archive => {
+                let target = {
+                    let current = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path();
+                    VirtualPath::enter_archive(current, item.path.clone())
+                };
+                if state.ui.search_state.is_searching {
+                    SearchController::end_search(state, window);
+                }
+                NavigationController::navigate_to_path(
+                    state,
+                    window,
+                    active_idx,
+                    target,
+                    Some(String::new()),
+                );
+            }
+            _ => {
+                FileExecuteController::handle_execute_file(state, active_idx, window);
+            }
         }
     }
 }

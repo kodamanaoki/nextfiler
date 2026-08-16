@@ -539,34 +539,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             NavigationController::navigate_go_up_ignoring_filter(state, window, active_idx);
         }
         crate::domain::FileType::Directory => {
-            // 疑似ルートの合成リスティングは項目パスを通常の join で解決できないため、種別ごとの
-            // 専用経路（未ログインサービスのログイン確認を含む）へ分岐する。
-            match synthetic_listing(state, active_idx) {
-                Some(SyntheticListing::OneDriveRoot) => {
-                    handle_onedrive_root_child_activated(
-                        state,
-                        window,
-                        &item.path.to_string_lossy(),
-                    );
-                }
-                Some(SyntheticListing::SharePoint) => {
-                    let target = VirtualPath::from_string(&item.path.to_string_lossy());
-                    NavigationController::navigate_to_path(
-                        state,
-                        window,
-                        active_idx,
-                        target,
-                        Some(String::new()),
-                    );
-                }
-                Some(SyntheticListing::Pinned) => {
-                    open_pinned_listing_item(state, window, &item.path.to_string_lossy());
-                }
-                Some(SyntheticListing::Cloud) => {
-                    handle_cloud_root_child_activated(state, window, &item.path.to_string_lossy());
-                }
-                None => navigate_into_directory_item(state, window, active_idx, &item),
-            }
+            open_directory_listing_item(state, window, active_idx, &item);
         }
         crate::domain::FileType::Archive => {
             // アーカイブに入る。現在地が物理／アーカイブ内のいずれでも、
@@ -594,10 +567,63 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
     }
 }
 
+/// 一覧のフォルダー行（`FileType::Directory`）を開く。行き先の解決から遷移までの単一経路。
+///
+/// **入口はこれを共有する**——一覧の活性化（ダブルクリック / Enter）、`IDM_FILE_OPEN`
+/// （右クリック「開く」／コマンドパレット Open）、`IDM_FILE_EXECUTE`（`X`）。疑似ルートの
+/// 合成リスティングの行は「現在地の子」ではなく各サービスの実体を指すため、現在地との join は
+/// 先頭が疑似スキームのゴミパスになり `UnsupportedScheme` で止まる。**入口ごとに分岐を書くと
+/// 取りこぼしが入口の数だけ再発する**（#1718: 活性化は 4 種を分岐していたのに `IDM_FILE_OPEN`
+/// はピン留めしか持たず、`onedrive-root://` の同じ行で Enter は開けるのに「開く」は
+/// `このスキームには対応していません: onedrive-root://` のモーダルになっていた）。
+///
+/// 合成でない場所は [`navigate_into_directory_item`] 経由で
+/// [`VirtualPath::child_for_listing_item`] へ——検索結果・ID ベースのクラウドの規則はそちらが
+/// 持つ（#485 / #1715）。
+///
+/// ドラッグ中に走るスプリング遷移（#902）だけはここを通さない。合成リスティングには未ログイン
+/// サービスのログイン確認（モーダル）へ落ちる経路があり、ドラッグ中に出ると操作が詰まるため、
+/// あちらは同じ [`synthetic_listing`] を引いて**遷移しない**側に倒している。
+pub(crate) fn open_directory_listing_item(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    item: &crate::domain::FileItem,
+) {
+    let item_path = item.path.to_string_lossy();
+    match synthetic_listing(state, pane_index) {
+        Some(SyntheticListing::OneDriveRoot) => {
+            handle_onedrive_root_child_activated(state, window, pane_index, &item_path);
+        }
+        Some(SyntheticListing::SharePoint) => {
+            let target = VirtualPath::from_string(&item_path);
+            NavigationController::navigate_to_path(
+                state,
+                window,
+                pane_index,
+                target,
+                Some(String::new()),
+            );
+        }
+        Some(SyntheticListing::Pinned) => {
+            open_pinned_listing_item(state, window, pane_index, &item_path);
+        }
+        Some(SyntheticListing::Cloud) => {
+            handle_cloud_root_child_activated(state, window, pane_index, &item_path);
+        }
+        None => navigate_into_directory_item(state, window, pane_index, item),
+    }
+}
+
 /// OneDrive トップノードの ListView 列挙（#608）で、Personal / Business 項目が
 /// 実行（ダブルクリック / Enter）されたときの遷移。実 URL ならその URL へナビゲート、
 /// 未ログインのプレースホルダーならログイン確認ダイアログを出す（ツリーの leaf 選択と同じ）。
-fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, item_path: &str) {
+fn handle_onedrive_root_child_activated(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    item_path: &str,
+) {
     use crate::infrastructure::onedrive_root_filesystem::{
         ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
     };
@@ -605,7 +631,6 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
         LoginTarget, confirm_login_if_needed,
     };
 
-    let active_idx = state.ui.pane_manager.active_pane_index();
     if item_path == ONEDRIVE_PERSONAL_PATH {
         confirm_login_if_needed(state, window, LoginTarget::OneDrivePersonal);
         return;
@@ -615,7 +640,7 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
         return;
     }
     let target = VirtualPath::from_string(item_path);
-    NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+    NavigationController::navigate_to_path(state, window, pane_index, target, Some(String::new()));
 }
 
 /// クラウドセクション（`cloud://`）配下の項目ダブルクリック（#656）。
@@ -630,24 +655,31 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
 /// 確認を経由し、それ以外は `item.path` を実体へ復元してナビゲートする。
 ///
 /// 呼び出し側はカレントが `pinned://`（[`utils::is_pinned_root`]）のときだけ呼ぶ。
-pub(crate) fn open_pinned_listing_item(state: &mut WindowState, window: HWND, item_path: &str) {
+pub(crate) fn open_pinned_listing_item(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    item_path: &str,
+) {
     // クラウドサービスルートのピンは cloud:// 一覧と同じ起動経路（ログイン確認付き）へ。
     if crate::application::navigator::service_svg_id(item_path).is_some() {
-        handle_cloud_root_child_activated(state, window, item_path);
+        handle_cloud_root_child_activated(state, window, pane_index, item_path);
         return;
     }
-    let active_idx = state.ui.pane_manager.active_pane_index();
     let target = VirtualPath::from_string(item_path);
-    NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+    NavigationController::navigate_to_path(state, window, pane_index, target, Some(String::new()));
 }
 
-fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item_path: &str) {
+fn handle_cloud_root_child_activated(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    item_path: &str,
+) {
     use crate::presentation::windows::treeview_notify_handler::{
         LoginTarget, confirm_box_login_if_needed, confirm_dropbox_login_if_needed,
         confirm_google_drive_login_if_needed, confirm_login_if_needed,
     };
-
-    let active_idx = state.ui.pane_manager.active_pane_index();
 
     // SharePoint 疑似ルートは未認証ならログイン確認、認証済みなら疑似 FS へナビゲート。
     if item_path == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH {
@@ -679,7 +711,7 @@ fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item
     if matches!(target, VirtualPath::Box { .. }) && confirm_box_login_if_needed(state, window) {
         return;
     }
-    NavigationController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+    NavigationController::navigate_to_path(state, window, pane_index, target, Some(String::new()));
 }
 
 /// Backspace（`ILVN_BACKSPACE`）。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。

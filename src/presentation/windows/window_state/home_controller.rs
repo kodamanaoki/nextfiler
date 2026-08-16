@@ -268,6 +268,7 @@ impl HomeController {
             crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
                 state,
                 window,
+                pane_index,
                 &card.target.to_string_lossy(),
             );
         }
