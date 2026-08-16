@@ -319,7 +319,22 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 
 - ファイル API へは `win32_path::file_api_wide()`（列挙パターンは `file_api_enum_pattern()`）を通す。
 - シェル API へは**通常形式のまま**渡す。「揃えよう」と変換を足すと短いパスの操作まで壊れる。この境界は `local_filesystem::long_path_tests::shell_api_rejects_verbatim_paths_at_any_length` が実測ごと固定している。
-- `nextfiler.exe.manifest` の `<longPathAware>true</longPathAware>` はシェル API 側のためにある。ただし効くのは OS 側の `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が 1 のときだけで、**既定は 0**。0 の機械では、シェル経由の操作（リネーム・削除・コピー / 移動・プロパティ）は 8.3 短縮名が生成されているボリュームでのみ長パスに耐える。
+- `nextfiler.exe.manifest` の `<longPathAware>true</longPathAware>` はシェル API 側のためにある。効くのは OS 側の `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が 1 のときだけで、**既定は 0**。何が壊れるかは次項。
+
+#### 宣言が効かない機械で壊れるのは「作成」だけ (Issue #1705)
+
+宣言を外したプローブ（＝レジストリ 0 の機械の再現。`RtlAreLongPathsEnabled()` が `false`、通常形式の `GetFileAttributesW` が `ERROR_PATH_NOT_FOUND` になることで対照を取った）で、ローカル NTFS の 260 超のパスを実測した（Windows 11 26200, 2026-08-16）。
+
+| シェル経由の機能 | 呼び出し | 長パス非対応プロセスでの結果 |
+| --- | --- | --- |
+| リネーム / 削除（ごみ箱送りを含む）/ コピー / 移動 | `IFileOperation` の `RenameItem` / `DeleteItem` / `CopyItem` | 通る（実際に動く） |
+| プロパティ・既定動作・コンテキストメニュー | `SHParseDisplayName` / `ILCreateFromPathW` / `IContextMenu` | 通る |
+| アイコン・サムネイル・同期状態列 | `SHGetFileInfoW` / `IShellItemImageFactory` / `SHGetPropertyStoreFromParsingName` | 通る |
+| **フォルダーの新規作成** | `IFileOperation::NewItem` | **`PerformOperations()` が `Ok` を返すのに作られない** |
+
+そのため `local_filesystem::crud::create_dir` だけが `std::fs::create_dir` を使う（理由は同関数のドキュメントコメント）。作成系はこれで `create_file` と同じ系統に揃う。
+
+読み取り・リネーム・削除・転送が通るのは**実測であって契約ではない**。「8.3 短縮名へ退避しているから通る」でもない——8.3 短縮形が 314 文字になる（＝退避しても 260 を超える）深い木でも通り、シェルは長形のまま解決した。ドキュメントされた挙動ではないので**「長パス対応済み」とは書かない**。同時に、これを理由に `MoveFileExW` などの非シェル経路へ落とす改修（Undo #563・上書き確認 #576・シェル通知を失う）も**行わない**——支払う対価に見合う症状が実測で出ていない。
 
 **変換した形は呼び出し口の中で閉じる。** `GetLongPathNameW` のようにパスを返す API は `\\?\` 付きのまま返してくるので、`win32_path::strip_verbatim_prefix()` で戻してから外へ出す。漏らすとアプリが持つパスの形が経路ごとに変わり、`transfer::match_key`（アプリ側のパス）とシェルの `SIGDN_FILESYSPATH`（通常形式）の突き合わせが 1 件も一致しなくなる。
 

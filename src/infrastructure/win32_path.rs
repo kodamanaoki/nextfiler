@@ -18,7 +18,7 @@
 //! | `FindFirstFileW` | ERR(3) | **OK** | OK |
 //! | `CreateFileW` | ERR(3) | **OK** | OK |
 //! | `GetLongPathNameW` | ERR(3) | OK（`\\?\` 付きで返る） | OK |
-//! | `SHCreateItemFromParsingName` | OK（8.3 短縮名へ退避） | **ERR(0x80070057)** | OK |
+//! | `SHCreateItemFromParsingName` | OK | **ERR(0x80070057)** | OK |
 //!
 //! つまり:
 //!
@@ -26,9 +26,20 @@
 //!   ここが [`file_api_wide`] の担当。
 //! - **シェル API**（`SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW`）:
 //!   `\\?\` は **長さに関係なく `E_INVALIDARG`**。短いパスでも壊れるので**絶対に渡さない**。
-//!   長パスで動くかどうかはマニフェストの `longPathAware` と OS 側のレジストリ
-//!   （`HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`）の**論理積**に
-//!   依存する。この境界は `shell_api_rejects_verbatim_paths` で実測ごと固定してある。
+//!   通常形式なら長パスでも解決できる。この境界は `shell_api_rejects_verbatim_paths` で実測ごと
+//!   固定してある。
+//!
+//! # マニフェストが効かない機械で壊れるのは「作成」だけ（#1705 の実測）
+//!
+//! `longPathAware` 宣言と上記レジストリの**論理積**が偽のとき（レジストリの既定は 0）、
+//! 上表の「manifest 無し・通常形式」の列がそのまま起きる。ただしシェル側で実際に壊れるのは
+//! `IFileOperation::NewItem`（フォルダーの新規作成）**だけ**で、リネーム・削除・コピー / 移動・
+//! プロパティ・アイコン・サムネイル・同期状態はいずれも 260 超で通った。
+//!
+//! **8.3 短縮名への退避で説明してはいけない。** 短い名前を深く重ねて 8.3 短縮形が 314 文字に
+//! なる（＝退避しても 260 を超える）木でも通り、`SIGDN_FILESYSPATH` は長形のまま返った。
+//! これは実測であって契約ではないので、「長パス対応済み」とは書かない。詳細と、非シェル経路へ
+//! 落とさないと決めた理由は `docs/dev/specs/filesystem/path_handling.md` §4.7。
 //!
 //! # verbatim を外へ漏らさない
 //!

@@ -70,7 +70,8 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 2. Dispatch : JobManager が FileJob::lane() でレーンを選び、Exclusive は単一ワーカーのキューへ、
               Concurrent は専用スレッドへ流す（どちらのスレッドも STA で COM 初期化済み）
 3. Execution: FileJob::execute() が対象の FileSystem 実装へ委譲。ローカルは IFileOperation
-              (Win32 API)、クラウド / SFTP / FTP / WebDAV 等は各実装の転送処理を使う
+              (Win32 API。ただし作成系 create_dir / create_file だけは std::fs。#1705)、
+              クラウド / SFTP / FTP / WebDAV 等は各実装の転送処理を使う
 4. Progress : 進捗を AppMessage::FileOpProgress に載せ、WM_APP_DISPATCH でメインウィンドウへ
               PostMessageW する
 5. Update UI: メインウィンドウがメッセージを受け取り、UI を更新（リスト再読み込み等）

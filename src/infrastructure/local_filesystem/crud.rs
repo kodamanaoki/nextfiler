@@ -8,9 +8,7 @@ use crate::infrastructure::win32_path;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
-};
+use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
@@ -39,11 +37,54 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
 ///
 /// 戻り値は入力ではなく正規化後のパス。呼び出し側で正規化をやり直すと、この関数の
 /// 正規化を変えたときに作成先と戻り値が黙って食い違うため、単一のソースにする（#958）。
-pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-    let owner_hwnd = owner
-        .map(|h| HWND(h as *mut _))
-        .unwrap_or(HWND(std::ptr::null_mut()));
-
+///
+/// # なぜここだけシェルを使わないか（#1705）
+///
+/// 他の書き込み系（リネーム・削除・コピー / 移動）は `IFileOperation` を通すが、**作成だけは
+/// `std::fs`**。`IFileOperation::NewItem` は `MAX_PATH`(260) 超の親に対して失敗するためで、これは
+/// 長パス非対応のプロセス——つまり OS レジストリ
+/// `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が既定の 0 の機械——で
+/// 起きる。実測（#1705 のプローブ, 2026-08-16。宣言を外して `RtlAreLongPathsEnabled()` が
+/// `false` であることを確かめた対照つき）:
+///
+/// | 呼び出し | 長パス非対応プロセス | 対照（短いパス） |
+/// | --- | --- | --- |
+/// | `RenameItem` / `CopyItem` / `DeleteItem` | 260 超でも実際に動く | — |
+/// | `NewItem` | **作られない** | 作られる |
+///
+/// **失敗の出かたがフラグで変わる**のがこの欠陥の質の悪いところで、どちらの出かたも直せない:
+///
+/// - `FOF_NOERRORUI` を立てた場合: `PerformOperations()` は **`Ok`** を返す。失敗は
+///   `GetAnyOperationsAborted()` にしか出ないので、**`Ok` で「作っていないパス」を返す**。
+/// - この関数が使っていた実際のフラグ（`FOF_ALLOWUNDO | FOF_NOCONFIRMATION`）の場合: シェルの
+///   「対象のパスが長すぎます」モーダルが出て**呼び出しスレッドがそこで止まる**。ワーカー
+///   スレッドから出るこのダイアログは利用者にはどうしようもなく、閉じ方次第で `Ok` にもエラーにも
+///   なる（`WM_CLOSE` では `0x80270000`）。
+///
+/// 前者は成功として履歴（`OperationRecord::Create`）に載り、FS 跨ぎコピー（`job_manager` の
+/// 宛先掘り）では**親だけ下の `create_dir_all` が作って葉が欠ける**という食い違いになる。
+///
+/// 置き換えで失うのは**シェル自身の Undo スタック**（`FOF_ALLOWUNDO`）だけ。アプリの取り消しは
+/// `OperationRecord::Create` の自前履歴なので影響しない。中間ディレクトリはもともと下の
+/// `create_dir_all` ＝ `std::fs` が作っており、葉だけシェルという食い違いもここで消える。
+/// 空ファイルを作る [`create_file`] も同じく `std::fs` なので、作成系は 1 つの系統に揃う。
+/// COM を要求しなくなる副次的な差もある（旧実装は `CoCreateInstance` を通るため、COM を
+/// 初期化していないスレッドから呼ぶと `CO_E_NOTINITIALIZED` になっていた）。
+///
+/// # 既存名との衝突は「エラー」になる（旧実装からの変更。#1705）
+///
+/// `NewItem` は同名があると**黙って `dup (2)` を作って `Ok` を返していた**（実測）。この関数は
+/// 入力パス（`dup`）を返す契約（#958）なので、**戻り値と実際に作られたものが食い違っていた**——
+/// `OperationRecord::Create.created` が既存の `dup` を指し、その Undo は**利用者の既存フォルダーを
+/// ごみ箱へ送る**。名前は利用者が入力ダイアログで明示するものなので、勝手な採番より
+/// [`AppError::AlreadyExists`]（`Recoverable` ＝ エラートースト）で知らせるほうが正しい。
+/// 一意名の自動採番が要るのは基底名しか渡らない `CreateFileJob` のほうで、そちらはジョブが行う。
+///
+/// # リネーム・削除・転送まで非シェル経路へ落とす話ではない
+///
+/// それらは実測で 260 超でも通り、落とすと Undo（#563）・上書き確認（#576）・シェル通知を失う。
+/// 詳細は `docs/dev/specs/filesystem/path_handling.md` §4.7。
+pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
     let path_str = path.to_string_lossy();
     validation::validate_dir_path(&path_str)?;
 
@@ -52,55 +93,25 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError
     let parent = path
         .parent()
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
-    let folder_name = path
+    // 末尾が名前であることの検査（`C:\foo\..` 等を弾く）。衝突エラーの表示にも使うので、
+    // 2 度導出せず**ここで 1 回だけ**取って持っておく。
+    let name = path
         .file_name()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string().into()))?;
+        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string().into()))?
+        .to_string_lossy()
+        .into_owned();
 
     // 中間ディレクトリを std::fs::create_dir_all で作成する
     if !parent.exists() {
         std::fs::create_dir_all(parent).map_err(AppError::Io)?;
     }
 
-    let folder_name_wide = to_wide(folder_name);
-
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
-
-    unsafe {
-        file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)
-            .map_err(|e| AppError::Io(e.into()))?;
-        if !owner_hwnd.0.is_null() {
-            let _ = file_op.SetOwnerWindow(owner_hwnd);
-        }
-
-        let parent_wide = to_wide(parent.as_os_str());
-        let psi_parent: IShellItem = SHCreateItemFromParsingName(
-            PCWSTR(parent_wide.as_ptr()),
-            None::<&windows::Win32::System::Com::IBindCtx>,
-        )
-        .map_err(|e| AppError::Io(e.into()))?;
-
-        file_op
-            .NewItem(
-                &psi_parent,
-                FILE_ATTRIBUTE_DIRECTORY.0,
-                PCWSTR(folder_name_wide.as_ptr()),
-                None,
-                None,
-            )
-            .map_err(|e| AppError::Io(e.into()))?;
-
-        let op_res = file_op.PerformOperations();
-        if let Err(e) = op_res {
-            let code = e.code().0 as u32;
-            if win32_error_codes::is_cancelled(code) {
-                return Err(AppError::OperationCancelled);
-            }
-            return Err(AppError::Io(e.into()));
-        }
-    }
+    std::fs::create_dir(&path).map_err(|e| match e.kind() {
+        // 「既に在る」は続行不能ではないので、生の OS メッセージではなく専用の型へ写す
+        // （`Recoverable` ＝ エラートースト。旧実装との差は上のドキュメントを参照）。
+        std::io::ErrorKind::AlreadyExists => AppError::AlreadyExists(name),
+        _ => AppError::Io(e),
+    })?;
     Ok(path)
 }
 

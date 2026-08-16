@@ -77,6 +77,43 @@ fn get_item_resolves_paths_longer_than_max_path() {
     assert!(fs.get_item(&deep.join("no-such-child")).is_err());
 }
 
+/// 260 超のフォルダーの下に**新しいフォルダーを作れる**こと（#1705）。
+///
+/// `create_dir` を `IFileOperation::NewItem` から `std::fs::create_dir` へ移した箇所の門番。
+/// 検査を「`Err` でないこと」にしてはいけない——`NewItem` は長パス非対応のプロセスで
+/// `PerformOperations()` が **`Ok` を返したまま何も作らない**ので、**戻り値のほうが嘘になる**。
+/// 実体が在ることと、一覧に現れることの両方を見る。
+///
+/// **この検査は開発機では修正前でも緑になる**（`LongPathsEnabled=1` とマニフェスト宣言が
+/// 揃うと `NewItem` も通る）。効くのはレジストリ既定 0 の機械のほう。マニフェストから
+/// `longPathAware` を外す変異で、修正前は落ち修正後は通ることを確かめてある。
+#[test]
+fn create_dir_makes_a_directory_under_a_path_longer_than_max_path() {
+    let tmp = TempDir::new().expect("temp dir");
+    let deep = deep_dir(tmp.path());
+    let fs = LocalFileSystem::new();
+
+    let target = deep.join("newdir");
+    let created = fs
+        .create_dir(&target, None)
+        .expect("長いフォルダーの下に作れること");
+
+    assert_eq!(created, target, "戻り値は作成先そのもの（#958）");
+    assert!(
+        target.is_dir(),
+        "Ok が返っても実体が無ければ意味が無い（#1705 の無言失敗）"
+    );
+
+    let items = collect_directory(&fs, &deep).expect("list");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.name == "newdir" && i.file_type == FileType::Directory),
+        "一覧にも現れること: {:?}",
+        items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>()
+    );
+}
+
 /// 長いパスに対する属性の読み書き。読み側は `list_directory` の `dwFileAttributes`。
 #[test]
 fn set_attributes_works_on_paths_longer_than_max_path() {
