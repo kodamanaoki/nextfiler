@@ -402,19 +402,28 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
 
         // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。メニューが返した効果を
         // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡す。
-        let modifiers: Option<(bool, bool)> = if right {
-            let (allow_link, style) = target
-                .and_then(|target| {
-                    self.with_state(|_p, state| {
-                        let paths = self.paths.borrow();
-                        (
-                            FileOperationController::external_drop_effect_at(
-                                state, target, true, true, &paths,
-                            )
-                            .is_some(),
-                            MenuPopupStyle::from_theme(&state.ui.theme_state.theme),
+        //
+        // **宛先が無いなら右ドラッグでもメニューを出さない。** 帯では `tab_at` が + ボタン・
+        // シェブロン・タブの無い余白で `None` を返す（ビューは常に `Some`）。ここを素通しすると
+        // 禁止カーソルの場所で離してもメニューが開き、選んでも下の門番が転送を拒否する＝
+        // 押せるのに何も起きない項目を見せることになる（PR#1739 レビュー P2）。
+        let modifiers: Option<(bool, bool)> = target.and_then(|target| {
+            if !right {
+                return Some((
+                    grfkeystate.0 & MK_CONTROL.0 != 0,
+                    grfkeystate.0 & MK_SHIFT.0 != 0,
+                ));
+            }
+            let (allow_link, style) = self
+                .with_state(|_p, state| {
+                    let paths = self.paths.borrow();
+                    (
+                        FileOperationController::external_drop_effect_at(
+                            state, target, true, true, &paths,
                         )
-                    })
+                        .is_some(),
+                        MenuPopupStyle::from_theme(&state.ui.theme_state.theme),
+                    )
                 })
                 .map_or((false, None), |(allow, style)| (allow, Some(style)));
             unsafe { GetParent(self.surface.hwnd()) }
@@ -423,12 +432,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                     FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link, style)
                 })
                 .map(modifiers_for)
-        } else {
-            Some((
-                grfkeystate.0 & MK_CONTROL.0 != 0,
-                grfkeystate.0 & MK_SHIFT.0 != 0,
-            ))
-        };
+        });
 
         // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
         // 削除を抑止する（非同期転送と source 削除の競合・二重削除を防ぐ）。
