@@ -355,6 +355,61 @@ fn test_normalize_path_buf_drive_relative() {
     );
 }
 
+/// #1712: 「同じ場所を指しているか」の判定キーは **`normalize()` を通した `VirtualPath`
+/// 同士の `==`**。正規 URL 文字列（`to_canonical_url()`）では判定しない。
+///
+/// 正規 URL は**両方向に外す**:
+///
+/// - ドライブ相対（#958）を揃えない。`W:` と `W:\` は `file:///W:` / `file:///W:/` に
+///   分かれたままで、揃えるのは [`normalize_path_buf`] の側。
+/// - Google Drive / Box は綴りに `file_id:表示名` を含むため、**同じフォルダーでも表示名の
+///   解決が違う経路で別文字列**になる（`gdrive://` URL から復元した形は表示名が空）。
+///   [`VirtualPath`] の `PartialEq` は file_id チェーンだけを見るのでここを取りこぼさない。
+#[test]
+fn test_same_location_identity_uses_normalized_eq() {
+    // ドライブ相対と絶対は同じ場所を指す。
+    let relative = VirtualPath::Physical(PathBuf::from("W:"));
+    let absolute = VirtualPath::Physical(PathBuf::from(r"W:\"));
+    assert_ne!(
+        relative, absolute,
+        "正規化前に一致してしまうなら、そもそも正規化を挟む理由が無い"
+    );
+    assert_ne!(
+        relative.to_canonical_url(),
+        absolute.to_canonical_url(),
+        "正規 URL はドライブ相対を揃えない（同一性キーに使うと同じ場所を別物と見る）"
+    );
+    assert_eq!(
+        relative.normalize(),
+        absolute.normalize(),
+        "正規化した `VirtualPath` 同士は一致すべき"
+    );
+
+    // GD は file_id チェーンが同じなら同じ場所。表示名は綴りに出るので正規 URL は割れる。
+    let named = VirtualPath::GoogleDrive {
+        segments: vec![
+            ("root".to_string(), "マイドライブ".to_string()),
+            ("abc123".to_string(), "Work".to_string()),
+        ],
+    };
+    let unnamed = VirtualPath::GoogleDrive {
+        segments: vec![
+            ("root".to_string(), String::new()),
+            ("abc123".to_string(), String::new()),
+        ],
+    };
+    assert_ne!(
+        named.to_canonical_url(),
+        unnamed.to_canonical_url(),
+        "正規 URL は表示名込み（同一性キーに使うと経路違いで別物と見る）"
+    );
+    assert_eq!(
+        named.normalize(),
+        unnamed.normalize(),
+        "file_id チェーンが同じなら同じ場所"
+    );
+}
+
 // #958: `C://Windows`（ドライブレター + 二重スラッシュ）は疑似ルートではなく物理パス。
 // 判定は `normalize_path_buf` と `parent()` で共有しているので、両方で物理パスとして
 // 扱われる。単純な `contains("://")` に戻すと `parent()` がセクション見出し扱いで

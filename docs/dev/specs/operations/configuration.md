@@ -78,6 +78,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
+| `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
 
 #### ThemeConfig
 
@@ -793,6 +794,7 @@ preview_visible = true
 preview_width = 320
 collapsed_tree_sections = ["drives://"]
 new_tab_location = "home"
+new_tab_find_existing = "pane"
 
 [theme]
 mode = "dark"
@@ -1055,7 +1057,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 2 種（連番を数値として比較 / 即時フィルター中の「上へ」でまず解除） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `sort.natural` / `filter.clear_on_go_up` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 3 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` |
 | ビューアー (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |

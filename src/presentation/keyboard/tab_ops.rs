@@ -85,6 +85,13 @@ pub unsafe fn open_new_tab_in_pane(state: &mut WindowState, window: HWND, pane_i
 /// `path` を `pane_index` の**バックグラウンド**新規タブとして開く（#1418）。中クリック・
 /// コマンド・右クリックメニューの共通経路。
 ///
+/// **設定 `window.new_tab_find_existing`（#1712）が `"pane"` のときは、そのペインに同じ場所の
+/// タブが既にあれば新規タブを作らずそこへ切り替える。** 探す範囲をそのペインに限るのは
+/// 「タブが増えるのは中クリックしたペイン」という #1418 の規則と対称にするため。判定キーは
+/// [`find_tab_at`] を参照。`Ctrl+Insert` とタブバーの + （[`open_new_tab_in_pane`]）はこの
+/// 設定の対象外——あちらは「いま居る場所をもう 1 枚」＝**アクティブタブ自身と必ず一致する**
+/// ので、合流させるとタブの複製が永久にできなくなる。
+///
 /// [`NavigationController::open_path_in_new_tab`] との違いは「開いたタブへ移らない」こと。
 /// アクティブタブ・アクティブペイン・キーボードフォーカス・ディレクトリ監視・Panel 通知は
 /// **どれも触らない**——見えている場所が変わらない操作なので、変えると中クリックのたびに
@@ -114,6 +121,25 @@ pub unsafe fn open_path_in_background_tab(
     use crate::presentation::constants::id;
     use crate::presentation::itemviews::item_list_view::{ItemListView, ViewPlaceholder};
 
+    // 既存タブへの合流（#1712）。設定は開くたびに読む（`open_new_tab_in_pane` と同じ規約で、
+    // 設定ダイアログで変えた直後の 1 回目から効かせるため）。
+    let config = state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default();
+    if config.new_tab_finds_existing()
+        && let Some(pane) = state.ui.pane_manager.panes.get(pane_index)
+        && let Some(found) = find_tab_at(pane, &path)
+    {
+        // 切替はタブだけ。アクティブペインは動かさず、フォーカスも直前に持っていた側へ戻す
+        // （中クリックはツリーからも来る）。合流先が既にアクティブタブなら
+        // `activate_tab` が何もしないので、見えている場所はそのまま。
+        unsafe { activate_tab(state, window, pane_index, found, TabFocus::Restore) };
+        return;
+    }
+
     let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
         return;
     };
@@ -129,6 +155,98 @@ pub unsafe fn open_path_in_background_tab(
         let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
         state.ui.pane_manager.panes[pane_index].tabs[new_tab_index].list_view = Some(boxed_lv);
     }
+}
+
+/// `pane` のタブから `path` と**同じ場所**を開いているものを探す（#1712）。
+///
+/// 判定は [`VirtualPath::normalize`] を通した同士の `==`。**正規 URL 文字列
+/// （`to_canonical_url()`）では判定しない**——正規 URL は両方向に外れる:
+///
+/// - ドライブ相対（#958）を揃えない（`W:` と `W:\` が別文字列のまま残る）。揃えるのは
+///   `normalize_path_buf` の側。
+/// - Google Drive / Box は綴りに `file_id:表示名` を含むので、同じフォルダーでも表示名の
+///   解決が違う経路では別文字列になる。`VirtualPath` の `PartialEq` は file_id チェーンだけを
+///   見るのでそこを取りこぼさない。
+///
+/// 根拠は `domain::virtual_path` の
+/// `test_same_location_identity_uses_normalized_eq` で固定してある。
+fn find_tab_at(
+    pane: &crate::presentation::components::pane::Pane,
+    path: &VirtualPath,
+) -> Option<usize> {
+    let target = path.normalize();
+    pane.tabs
+        .iter()
+        .position(|tab| tab.navigator.get_current_path().normalize() == target)
+}
+
+/// タブを切り替えたあと、キーボードフォーカスをどこへ置くか（[`activate_tab`]）。
+pub enum TabFocus {
+    /// そのペインのコンテンツビュー（一覧／ホーム）へ寄せる。`Ctrl+PageUp`/`PageDown` は
+    /// ツリーから押しても一覧へ移る従来どおりの挙動。
+    ContentView,
+    /// 直前にフォーカスを持っていた側（ツリー／一覧）へ戻す。既存タブへの合流（#1712）は
+    /// こちら——中クリックはツリーからも来るので、合流のたびに一覧へ引き寄せない。
+    Restore,
+}
+
+/// `pane_index` のペインで `tab_index` のタブを表に出す。
+///
+/// タブ切替に必要な後始末——隠す／出す・帯の選択・ホームとの入れ替え・再列挙・監視の
+/// 張り替え・Panel 通知・レイアウト——を 1 か所に持つ。`Ctrl+PageUp`/`PageDown`
+/// （[`switch_tab`]）と、既存タブへの合流（#1712）が共有する。**合流が「本物のタブ切替」と
+/// 同じ手順を通ることをコードで保証する**のが狙いで、別々に書くと片方だけ監視の張り替えを
+/// 落とすといった食い違いが入る。
+///
+/// 既にアクティブなタブ・範囲外の index では何もしない。
+///
+/// `PanelHost::url_changed` は**そのペインがアクティブなときだけ**送る。非アクティブ側の
+/// タブが変わってもアクティブ URL は変わらないため（#1418 の中クリックは逆ペインにも届く）。
+///
+/// 切替先の可視とフォーカスは `HomeController::sync` → フォーカスの 2 段で決める（#681）。
+/// ここで一覧を直接 `set_visible(true)` + `SetFocus` してはいけない: 切替先が `home://` だと
+/// `sync` はその一覧を隠してホームを出すだけで**フォーカスは移さない**ため、フォーカスが
+/// 隠れた一覧に残って矢印／Enter／Space がホームへ届かなくなる。
+///
+/// # Safety
+/// Win32 window operations for tab management.
+pub unsafe fn activate_tab(
+    state: &mut WindowState,
+    window: HWND,
+    pane_index: usize,
+    tab_index: usize,
+    focus: TabFocus,
+) {
+    let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+        return;
+    };
+    if tab_index >= pane.tabs.len() || tab_index == pane.active_tab_index {
+        return;
+    }
+
+    if let Some(lv) = &pane.active_tab().list_view {
+        lv.set_visible(false);
+    }
+    pane.active_tab_index = tab_index;
+    if let Some(tc) = pane.tab_control.as_mut() {
+        tc.set_current_sel(tab_index);
+    }
+
+    // `refresh_pane` より前に置くのは、列挙が非同期で、完了時の同期（`apply_items_to_pane`）
+    // だけに任せると切り替えた瞬間に前のタブの見た目が残るため。
+    crate::presentation::windows::window_state::HomeController::sync(state, window, pane_index);
+    match focus {
+        TabFocus::ContentView => LayoutController::focus_content_view(state, pane_index),
+        TabFocus::Restore => LayoutController::restore_active_pane_focus(state),
+    }
+
+    let _ = NavigationController::refresh_pane(state, pane_index, None);
+    // 切替後タブのフォルダーへ監視を張り替える (#536)。
+    DirWatcherController::reattach_watcher(state, window, pane_index);
+    if pane_index == state.ui.pane_manager.active_pane_index() {
+        PanelHost::url_changed(state, window);
+    }
+    trigger_layout(window, state);
 }
 
 /// 新規タブを開く場所を決める（#1261）。設定が「ホーム」なら `home://`、それ以外
@@ -203,45 +321,19 @@ pub unsafe fn close_active_tab(state: &mut WindowState, window: HWND) {
 pub unsafe fn switch_tab(state: &mut WindowState, window: HWND, forward: bool) {
     let pane_idx = state.ui.pane_manager.active_pane_index();
 
-    let pane = &mut state.ui.pane_manager.panes[pane_idx];
+    let pane = &state.ui.pane_manager.panes[pane_idx];
     let tab_count = pane.tabs.len();
     if tab_count > 1 {
-        // Hide current
-        if let Some(lv) = &pane.active_tab().list_view {
-            lv.set_visible(false);
-        }
-
-        if forward {
+        let next = if forward {
             // Next (Ctrl+PageDown)
-            pane.active_tab_index = (pane.active_tab_index + 1) % tab_count;
+            (pane.active_tab_index + 1) % tab_count
         } else {
             // Previous (Ctrl+PageUp)
-            pane.active_tab_index = (pane.active_tab_index + tab_count - 1) % tab_count;
-        }
-
-        if let Some(tc) = pane.tab_control.as_mut() {
-            tc.set_current_sel(pane.active_tab_index);
-        }
-
-        // 切替先の可視とフォーカスは `HomeController::sync` →
-        // `LayoutController::focus_content_view` の 2 段で決める（#681）。
-        //
-        // ここで一覧を直接 `set_visible(true)` + `SetFocus` してはいけない。切替先が
-        // `home://` だと、後続の `sync` はその一覧を隠してホームを出すだけで**フォーカスは
-        // 移さない**ため、フォーカスが隠れた一覧に残って矢印／Enter／Space がホームへ届かない。
-        // 非同期の再列挙は `NavKind::Replace` なので、完了時にも補正されない。
-        //
-        // `refresh_pane` より前に置くのは、列挙が非同期で、完了時の同期
-        // （`apply_items_to_pane`）だけに任せると切り替えた瞬間に前のタブの見た目が残るため。
-        crate::presentation::windows::window_state::HomeController::sync(state, window, pane_idx);
-        LayoutController::focus_content_view(state, pane_idx);
-
-        let _ = NavigationController::refresh_pane(state, pane_idx, None);
-        // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
-        DirWatcherController::reattach_watcher(state, window, pane_idx);
-        // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。
-        PanelHost::url_changed(state, window);
-        trigger_layout(window, state);
+            (pane.active_tab_index + tab_count - 1) % tab_count
+        };
+        // 切替そのものは [`activate_tab`] が行う。キーの切替はツリーから押しても一覧へ
+        // フォーカスを寄せる（従来どおり）ので `ContentView`。
+        unsafe { activate_tab(state, window, pane_idx, next, TabFocus::ContentView) };
     }
 }
 
@@ -368,6 +460,200 @@ mod tests {
                 .all(|t| t.in_flight_listing.is_none()),
             "開いた時点では列挙ジョブを載せない"
         );
+    }
+
+    /// 固定の `AppConfig` を返す `ConfigStore`。設定の値だけを差し替えるために使う。
+    struct FixedConfigStore(AppConfig);
+
+    impl crate::domain::config::ConfigStore for FixedConfigStore {
+        fn load(&self) -> AppConfig {
+            self.0.clone()
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    /// 既存タブへの合流（#1712）を `on` / `off` にしたテスト状態。
+    fn state_with_find_existing(on: bool) -> WindowState {
+        use crate::domain::config::NEW_TAB_FIND_EXISTING_PANE;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+
+        let mut state = create_test_state();
+        let config = AppConfig {
+            window: WindowConfig {
+                new_tab_find_existing: on.then(|| NEW_TAB_FIND_EXISTING_PANE.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.services.config_repository = Some(std::sync::Arc::new(FixedConfigStore(config)));
+        state
+    }
+
+    fn vpath(path: &str) -> VirtualPath {
+        VirtualPath::from_physical(std::path::PathBuf::from(path))
+    }
+
+    /// 合流 ON で同じ場所を開くと、タブは増えず**そのタブへ切り替わる**（#1712）。
+    #[test]
+    fn find_existing_switches_to_the_tab_instead_of_adding_one() {
+        let mut state = state_with_find_existing(true);
+        state.ui.pane_manager.panes[0].add_tab(vpath("D:\\work"));
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
+
+        unsafe {
+            open_path_in_background_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                vpath("D:\\work"),
+            );
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            2,
+            "同じ場所のタブが既にあるなら増やさない"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 1,
+            "見つけたタブへ切り替える（合流の観測点）"
+        );
+    }
+
+    /// 合流の同一性は **`normalize()` を通した比較**（#1712）。ドライブ相対（`W:`, #958）で
+    /// 開いても、ドライブルートのタブへ合流する。
+    ///
+    /// 素の `==` でも正規 URL 文字列でも、この形は一致せずタブが増えてしまう
+    /// （どちらもドライブ相対を揃えない。`domain::virtual_path` の
+    /// `test_same_location_identity_uses_normalized_eq` で固定してある）。
+    #[test]
+    fn find_existing_matches_drive_relative_spelling() {
+        let mut state = state_with_find_existing(true);
+        state.ui.pane_manager.panes[0].add_tab(vpath("W:\\"));
+
+        unsafe {
+            open_path_in_background_tab(&mut state, HWND(std::ptr::null_mut()), 0, vpath("W:"));
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            2,
+            "`W:` と `W:\\` は同じ場所なので増やさない"
+        );
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 1);
+    }
+
+    /// 合流 OFF（既定）は同じ場所でも新しいタブを作り、表示中のタブも動かさない。
+    /// **設定を無視して常に合流する実装との差**がここで出る。
+    #[test]
+    fn without_find_existing_the_same_path_opens_another_tab() {
+        let mut state = state_with_find_existing(false);
+        state.ui.pane_manager.panes[0].add_tab(vpath("D:\\work"));
+
+        unsafe {
+            open_path_in_background_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                vpath("D:\\work"),
+            );
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            3,
+            "既定は従来どおり常に新規タブ"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab_index, 0,
+            "バックグラウンドで開くので表示中のタブは動かない"
+        );
+    }
+
+    /// 探す範囲は**そのペインのタブだけ**（#1418 の「タブが増えるのは中クリックしたペイン」と
+    /// 対称）。逆ペインに同じ場所のタブがあっても、こちらのペインには新しいタブが増える。
+    #[test]
+    fn find_existing_does_not_look_at_the_other_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = state_with_find_existing(true);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.pane_manager.panes[1].add_tab(vpath("D:\\work"));
+
+        unsafe {
+            open_path_in_background_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                0,
+                vpath("D:\\work"),
+            );
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs.len(),
+            2,
+            "逆ペインのタブは合流先にならない"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].active_tab_index, 0,
+            "逆ペインの表示は動かさない"
+        );
+    }
+
+    /// 逆ペインへの合流（逆ペインの中クリック）は、そのペインのタブだけを切り替える。
+    /// **アクティブペインは動かさない**——#1418 の「1 回中クリックしただけで操作対象が
+    /// 移らない」規則を合流経路でも守る。
+    #[test]
+    fn merging_into_the_other_pane_keeps_the_active_pane() {
+        use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
+
+        let mut state = state_with_find_existing(true);
+        push_second_pane(&mut state);
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.pane_manager.panes[1].add_tab(vpath("D:\\work"));
+
+        unsafe {
+            open_path_in_background_tab(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                1,
+                vpath("D:\\work"),
+            );
+        }
+
+        assert_eq!(
+            state.ui.pane_manager.panes[1].tabs.len(),
+            2,
+            "合流したのでタブは増えない"
+        );
+        assert_eq!(
+            state.ui.pane_manager.panes[1].active_tab_index, 1,
+            "そのペインのタブは切り替わる"
+        );
+        assert_eq!(
+            state.ui.pane_manager.active_pane_index(),
+            0,
+            "アクティブペインは動かさない"
+        );
+    }
+
+    /// 合流先が既にアクティブタブなら何も起きない（見えている場所がその場所なので、
+    /// 切り替える先が無い）。
+    #[test]
+    fn find_existing_on_the_active_tab_changes_nothing() {
+        let mut state = state_with_find_existing(true);
+        let current = state.ui.pane_manager.panes[0].get_current_path().clone();
+
+        unsafe {
+            open_path_in_background_tab(&mut state, HWND(std::ptr::null_mut()), 0, current.clone());
+        }
+
+        assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+        assert_eq!(state.ui.pane_manager.panes[0].active_tab_index, 0);
+        assert_eq!(state.ui.pane_manager.panes[0].get_current_path(), &current);
     }
 
     /// 明示的な `"current"` と未知の値はどちらもカレントパスへ倒す。
