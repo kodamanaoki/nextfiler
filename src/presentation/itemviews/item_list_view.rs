@@ -2603,8 +2603,13 @@ unsafe extern "system" fn dispatch(
                     return LRESULT(0);
                 }
                 // コンテンツペイン（List/Grid, #535）のダブルクリックは、行の上なら活性化、
-                // 余白なら「上へ」（#1506）を親へ通知する。どちらを送るかは借用を手放す前に
-                // 確定させる（`handle_dblclick` はツリーの展開で表示 index を動かすため）。
+                // 余白なら「上へ」（#1506）を親へ通知する。振り分けは
+                // `input::dblclick_notification` が 1 か所で決め、ここは結果を運ぶだけ。
+                //
+                // 通知の送出は `ViewState` の借用を手放した後（親ハンドラーが再借用する）。
+                // 判定を先に済ませておくのは、下の `handle_dblclick` が**ツリーでは**展開に
+                // 伴って表示 index を動かすため——今は index を運ばないので結果は変わらないが、
+                // 「判定はクリック時点の状態で行う」という順序をここで固定しておく。
                 let notification = state_mut(hwnd).and_then(|s| {
                     input::dblclick_notification(
                         s.mode,
