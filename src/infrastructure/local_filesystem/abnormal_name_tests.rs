@@ -580,6 +580,58 @@ fn transfer_does_not_touch_the_normalized_neighbour() {
     );
 }
 
+/// **宛先**が異常名のときも隣へ着地しないこと（#1720）。
+///
+/// `SHCreateItemFromParsingName` に渡すのは src だけではないので、`dotdir.` への転送が隣の
+/// `dotdir` へ着地しうる形になっている。**実測では起きない**——宛先の葉は
+/// `validate_new_file_name` が末尾ピリオド / スペースで弾くため、シェルへ渡る前に止まる
+/// （`InvalidFileName`）。
+///
+/// それでもこのテストを置くのは、塞いでいるのが**転送の判定ではなく「名前を作る側の検証」**
+/// だから。その検証を外すと `dotdir.` への転送は**隣の `dotdir\normal.txt` へ着地して `Ok` を
+/// 返す**（変異で実測。空振りのテストではない）。#1719 で末尾ピリオド / スペースのフォルダーへ
+/// 入れるようになると、葉の検証を通る宛先（`dotdir.\sub`＝祖先だけが異常名）が作れるようになり、
+/// そこが素通りになる。
+///
+/// 判定を転送側にも足して二重にすると、片方を外しても緑になって**どちらの門番も測れなくなる**
+/// （#1625 の教訓）。だから門番は 1 つのままにして、**どのエラーで止まるかは問わず**
+/// 「隣に着地しない」という観測できる結果だけを固定する。
+#[test]
+fn transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, _) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+    // 宛先は末尾ピリオドのフォルダー。隣に同名の通常フォルダーを置いて取り違えを検出する。
+    let abnormal_dest = fixture::create_dir(tmp.path(), "dotdir.");
+    let neighbour_dest = tmp.path().join("dotdir");
+    std::fs::create_dir(&neighbour_dest).expect("neighbour dir");
+
+    let result = transfer::copy_items(
+        std::slice::from_ref(&normal),
+        &abnormal_dest,
+        None,
+        None,
+        None,
+        true,
+    );
+    assert!(
+        result.is_err(),
+        "宛先へ届かないことがエラーで返ること: {result:?}"
+    );
+    assert!(
+        fixture::real_names(&neighbour_dest).is_empty(),
+        "隣のフォルダーへ入っていないこと: {:?}",
+        fixture::real_names(&neighbour_dest)
+    );
+    assert!(
+        fixture::real_names(&abnormal_dest).is_empty(),
+        "狙った宛先にも入っていないこと（救済はしていない）"
+    );
+    assert!(fixture::exists(&normal), "転送元が残っていること");
+}
+
 /// 複製も隣を掴まないこと（#1720）。
 ///
 /// 修正前は `Ok(())` を返し、できたファイルの**中身が隣のもの**だった（実測）。転送と違って

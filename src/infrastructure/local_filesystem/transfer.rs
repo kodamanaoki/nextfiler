@@ -266,7 +266,10 @@ fn transfer_items(
             .into();
             let cookie = file_op.Advise(&sink).unwrap_or(0);
 
-            // 宛先ディレクトリのバリデーション
+            // 宛先ディレクトリのバリデーション。**この検査が転送の取り違えも止めている**——
+            // 外すと `dotdir.` への転送が隣の `dotdir` へ着地して `Ok` を返す（実測。#1720 の
+            // `transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour`）。
+            // 判定を 2 か所に割ると片方を外しても緑になるので、ここを唯一の門番のままにする。
             if let Some(name) = dest.file_name() {
                 validation::validate_new_file_name(&name.to_string_lossy())?;
             }
