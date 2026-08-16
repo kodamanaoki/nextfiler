@@ -34,6 +34,10 @@
 //!   2024 edition で書く理由が無いので形ごと禁じる（`use` だけ見ていると丸ごと迂回される）。
 //! - **型別名の RHS は「`reqwest::Client` で終わるパス」で見る。** 前置は `::` / `self::` /
 //!   再エクスポート経由と際限が無いので、1 つずつ潰さず末尾 2 セグメントで押さえる。
+//! - **対象型だと名乗った束縛・関数・クロージャは、入口を通ったものを返す。** 初期化子や
+//!   本体に対象型の綴りが 1 つも無い形（`let c: reqwest::Client = Default::default();`、
+//!   `fn make() -> reqwest::Client { Default::default() }`）は、生成側の綴りを数えても
+//!   捕まらない。**受け取る側が名乗っている**ことを手掛かりに、中身のほうを許可制にする。
 //!
 //! # 何を対象にしないか
 //!
@@ -256,6 +260,53 @@ fn annotated_bindings_bypassing_the_entry(masked: &str) -> Vec<usize> {
     out
 }
 
+/// 対象型を戻り値型に書いた関数・クロージャのうち、本体が**共通入口を経由していない**位置。
+///
+/// `fn make() -> reqwest::Client { Default::default() }` は、対象型の直後が `{` なので
+/// [`qualified_constructor_paths`] を通り、本体に対象型の綴りが無いので
+/// [`annotated_bindings_bypassing_the_entry`] にも掛からない。束縛と同じ考えで、
+/// **本体の側を許可制**にする。`|| -> reqwest::Client { … }` も `->` の形が同じなので入る。
+///
+/// 本体の判定は綴りによる近似である。`http_client::` を通すのが本筋だが、既にある
+/// クライアントを配り直すだけの本体（`c.clone()`）も通す。どちらも無い本体は、新しく
+/// 作っているとみなして挙げる。
+fn return_types_bypassing_the_entry(masked: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for name in ALIASABLE {
+        let path = format!("reqwest::{name}");
+        let mut from = 0usize;
+        while let Some(hit) = masked[from..].find(&path) {
+            let at = from + hit;
+            from = at + path.len();
+            if !ident_starts_at(masked, at, &path) {
+                continue;
+            }
+            // 戻り値位置だけを見る（`Box<reqwest::Client>` の中などは対象外）。
+            if !masked[..at].trim_end().ends_with("->") {
+                continue;
+            }
+            let rest = &masked[at + path.len()..];
+            let Some(brace) = rest.find('{') else {
+                continue;
+            };
+            // `;` が先に来るならシグネチャだけで本体が無い。
+            if rest.find(';').is_some_and(|semi| semi < brace) {
+                continue;
+            }
+            let open = at + path.len() + brace;
+            let Some(close) = matching_brace(masked, open) else {
+                continue;
+            };
+            let body = &masked[open..close];
+            if !body.contains("http_client::") && !body.contains(".clone()") {
+                out.push(at);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// `extern crate reqwest …;` の位置。`as` を付ければ crate 自体の別名になり、`use` だけを
 /// 見ている走査を丸ごと迂回できる。2024 edition で書く理由が無いので、形ごと禁じる。
 fn extern_crate_reqwest(masked: &str) -> Vec<usize> {
@@ -408,6 +459,7 @@ fn named_reqwest_client_construction_goes_through_http_client() {
         let mut built = client_constructions(&masked);
         built.extend(qualified_constructor_paths(&masked));
         built.extend(annotated_bindings_bypassing_the_entry(&masked));
+        built.extend(return_types_bypassing_the_entry(&masked));
         built.sort_unstable();
         built.dedup();
         if relative == OWNER {
@@ -563,11 +615,16 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "let b: reqwest::ClientBuilder = Default::default();",
         "let client: reqwest::Client = make();",
         "static C: reqwest::Client = Default::default();",
+        // 戻り値型で名乗り、本体には対象型の綴りを出さない形。
+        "fn make() -> reqwest::Client { Default::default() }",
+        "fn make() -> reqwest::ClientBuilder { Default::default() }",
+        "let f = || -> reqwest::Client { Default::default() };",
     ] {
         let masked = lex(bad).masked;
         let mut hits = client_constructions(&masked);
         hits.extend(qualified_constructor_paths(&masked));
         hits.extend(annotated_bindings_bypassing_the_entry(&masked));
+        hits.extend(return_types_bypassing_the_entry(&masked));
         assert!(!hits.is_empty(), "挙げるべき形を見逃した: {bad}");
     }
 
@@ -575,14 +632,20 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         // 型として名前を書くだけ。既存コードは全部この形。
         "pub struct S { client: reqwest::Client }",
         "fn f(client: &reqwest::Client) {}",
+        // 型注釈・戻り値型があっても、共通入口を通っていれば通す（既存 helper の形）。
         "fn b() -> reqwest::ClientBuilder { http_client::builder() }",
-        // 型注釈があっても、共通入口を通っていれば通す。
+        "fn client() -> reqwest::Client {\n    crate::infrastructure::http_client::new_client()\n}",
         "let c: reqwest::Client = http_client::new_client();",
         "let b: reqwest::ClientBuilder = http_client::builder().timeout(t);",
+        // 既にあるクライアントを配り直すだけの本体
+        "fn share(&self) -> reqwest::Client { self.http.clone() }",
+        // 本体の無いシグネチャ
+        "trait T {\n    fn client(&self) -> reqwest::Client;\n}",
     ] {
         let masked = lex(good).masked;
         let mut hits = qualified_constructor_paths(&masked);
         hits.extend(annotated_bindings_bypassing_the_entry(&masked));
+        hits.extend(return_types_bypassing_the_entry(&masked));
         assert!(hits.is_empty(), "通すべき形を挙げた: {good}");
     }
 
