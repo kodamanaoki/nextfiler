@@ -42,10 +42,14 @@ pub unsafe fn handle(
     if state_ptr.is_null() {
         return None;
     }
-    let state = unsafe { &mut *state_ptr };
 
+    // 借用は**アームごとに**作る（#1725）。ここで 1 つ作ってから分配すると、ポップアップの
+    // モーダルループを回すアーム（`WM_CONTEXTMENU`）でも借用が生きたままになり、再入した
+    // `wnd_proc` が同じポインタから作る `&mut WindowState` と重なる。`app_messages.rs` の
+    // `TreeExpandComplete` と同じ形にしてある。
     match msg {
         WM_LBUTTONDOWN => {
+            let state = unsafe { &mut *state_ptr };
             let x = (lparam.0 & 0xFFFF) as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
             if unsafe { MainWindowLayout::handle_lbutton_down(hwnd, state, x, y) } {
@@ -63,19 +67,19 @@ pub unsafe fn handle(
             }
         }
         WM_LBUTTONUP => {
-            unsafe { MainWindowLayout::handle_lbutton_up(hwnd, state) };
+            unsafe { MainWindowLayout::handle_lbutton_up(hwnd, &mut *state_ptr) };
             None
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
-            unsafe { MainWindowLayout::handle_mouse_move(hwnd, state, x, y) };
+            unsafe { MainWindowLayout::handle_mouse_move(hwnd, &mut *state_ptr, x, y) };
             None
         }
         WM_MBUTTONUP => {
-            Some(unsafe { MainWindowActions::handle_wm_mbutton_up(state, hwnd, lparam) })
+            Some(unsafe { MainWindowActions::handle_wm_mbutton_up(&mut *state_ptr, hwnd, lparam) })
         }
-        // ポップアップのモーダルループを回すので `state` を渡さない（#1725）。ハンドラーが
+        // ポップアップのモーダルループを回すので `state` を作らない（#1725）。ハンドラーが
         // `GWLP_USERDATA` から取り直して、借用を「開く前 / メニュー中 / 閉じた後」へ割る。
         WM_CONTEXTMENU => Some(unsafe { MainWindowActions::handle_wm_context_menu(hwnd, wparam) }),
         // マウスの戻る / 進むボタン（XBUTTON1 / XBUTTON2）で履歴移動（#900）。
@@ -93,7 +97,7 @@ pub unsafe fn handle(
             unsafe {
                 crate::presentation::command_handler::CommandHandler::handle(
                     hwnd,
-                    state,
+                    &mut *state_ptr,
                     WPARAM(id),
                     LPARAM(0),
                 )

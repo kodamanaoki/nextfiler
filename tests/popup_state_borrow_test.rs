@@ -15,13 +15,17 @@
 //!    関数が 1 つも無いこと。1 段だけ見る検査では、今回の事故そのもの（`show_encoding_menu` は
 //!    `&mut` を取らないが `open_menu` が握っている）を素通しする。
 //!
-//! # 閉包の終端
+//! # 閉包の終端と、そこに開いていた穴
 //!
 //! 遡りは `*mut WindowState` を受け取る関数で止める。`wnd_proc` の分配関数（`input::handle` /
 //! `app_messages::handle`）がそれで、**借用はアームごとに作られてアームの中で閉じる**——ここは
-//! 引数に借用を持たないので、上へ遡る意味が無い。裏を返すと、その分配関数の中で
-//! `&mut *state_ptr` を作ったままポップアップを開くアームを書けばこの検査は素通しする。
-//! ポップアップを開くアームには `#1725` の注記を置いてあるので、増やすときは合わせて読むこと。
+//! 引数に借用を持たないので、上へ遡る意味が無い。
+//!
+//! ただしそれは「アームごとに作っている」ことが前提で、**`match msg` の手前で 1 つ作ってから
+//! 分配していると、ポップアップを開くアームでも借用が生きたまま**になる（PR#1732 のレビュー
+//! P2。`input::handle` が実際にその形で、引数から `state` を外しただけでは閉じていなかった）。
+//! 遡りを止める以上、この形はここで直接見るしかない
+//! （`the_message_dispatchers_borrow_per_arm`）。
 //!
 //! 同種の「書き方の側で縛る」検査として `tests/dialog_tabstop_test.rs`（#1682 / #1681 / #1697）が
 //! ある。場所を名指ししないので、次に足すメニューにもそのまま効く。
@@ -327,6 +331,37 @@ fn only_the_popup_host_opens_menus() {
         "`show_popup` を直に呼んでいる。ポップアップは `popup_host::open` / \
          `popup_host::with_state` を通すこと（モーダルループ中は `WindowState` の排他参照を \
          1 つも生かしておけない, #1725）:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// `wnd_proc` の分配関数が、借用を**アームごとに**作っていること（PR#1732 レビュー P2）。
+///
+/// `nothing_holds_window_state_across_a_popup` は `*mut WindowState` を受け取る関数で遡りを
+/// 止める——「引数に借用が無い＝アームの中で作って閉じる」という前提に立っているため。その
+/// 前提が崩れるのが**`match msg` の手前で 1 つ作ってから分配する形**で、そうなっているとどの
+/// アームでも借用が生きたままになり、ポップアップを開くアームで排他参照が重なる。引数から
+/// `state` を外しても閉じないので、実際に `input::handle` がこの形で残っていた。
+#[test]
+fn the_message_dispatchers_borrow_per_arm() {
+    let offenders: Vec<String> = all_functions()
+        .into_iter()
+        .filter(|f| f.signature.contains("*mut WindowState"))
+        .filter_map(|f| {
+            // `match msg` を持つものだけが分配関数。持たないもの（`handle_wm_destroy` など）は
+            // 関数まるごとが 1 つの処理なので、先頭で借りてよい。
+            let at = f.body.find("match msg")?;
+            f.body[..at]
+                .contains("&mut *")
+                .then(|| format!("{}: {}", f.file, f.signature.trim()))
+        })
+        .collect();
+
+    assert!(
+        offenders.is_empty(),
+        "`wnd_proc` の分配関数が `match msg` の手前で `WindowState` を借りている。ポップアップを \
+         開くアームでも借用が生きたままになり、再入した `wnd_proc` が同じポインタから作る \
+         `&mut WindowState` と重なる（#1725）。`&mut *state_ptr` は使うアームの中でだけ作ること:\n{}",
         offenders.join("\n")
     );
 }
