@@ -217,11 +217,14 @@ fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
         )
     }
     .map_err(|e| {
-        let code = e.code().0 as u32 & 0xFFFF;
-        if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 {
-            AppError::AlreadyExists(new_name.to_string())
-        } else {
-            AppError::Io(e.into())
+        // Win32 コードの取り出しは [`win32_error_codes::win32_code`] の 1 本に集約されている。
+        // ここで `code().0 as u32 & 0xFFFF` と自前に剥くと、FACILITY_WIN32 でない HRESULT の
+        // 下位 16 ビットがたまたま 183 / 80 になったときに「既に存在します」と誤って名乗る。
+        match win32_error_codes::win32_code(&e) {
+            Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
+                AppError::AlreadyExists(new_name.to_string())
+            }
+            _ => AppError::Io(e.into()),
         }
     })?;
     Ok(())
@@ -391,27 +394,42 @@ fn run_delete(
             }
         }
 
-        if queued == 0 {
+        // 1 件も queue できなかったら `PerformOperations()` は呼ばない（空で呼ぶと
+        // `E_UNEXPECTED`(0x8000FFFF) になり、理由の分からないエラーだけが利用者に出る）。
+        // **ここで戻らない**のは、非シェル経路の対象まで巻き添えで消し残すから——シェル側の
+        // 取りこぼしは後段の結果に混ぜて返す。
+        let shell_failure = if queued == 0 {
             unsafe {
                 if cookie != 0 {
                     let _ = file_op.Unadvise(cookie);
                 }
             }
-            return Err(AppError::PathNotFound(display_names(&shell_paths)));
-        }
-
-        unsafe {
-            let op_res = file_op.PerformOperations();
-            if cookie != 0 {
-                let _ = file_op.Unadvise(cookie);
-            }
-            if let Err(e) = op_res {
-                let code = e.code().0 as u32;
-                if win32_error_codes::is_cancelled(code) {
-                    return Err(AppError::OperationCancelled);
+            Some(AppError::PathNotFound(display_names(&shell_paths)))
+        } else {
+            unsafe {
+                let op_res = file_op.PerformOperations();
+                if cookie != 0 {
+                    let _ = file_op.Unadvise(cookie);
                 }
-                return Err(AppError::Io(e.into()));
+                match op_res {
+                    Ok(()) => None,
+                    Err(e) => {
+                        let code = e.code().0 as u32;
+                        if win32_error_codes::is_cancelled(code) {
+                            return Err(AppError::OperationCancelled);
+                        }
+                        Some(AppError::Io(e.into()))
+                    }
+                }
             }
+        };
+
+        if let Some(err) = shell_failure {
+            // シェル側が失敗しても、非シェル経路の対象は独立に消せる。順序は
+            // 「シェル → 非シェル」のまま（先に恒久削除してからシェル側で失敗すると、
+            // 戻せない側だけが先に消えた状態になる）。
+            delete_without_shell(&unaddressable, cancellation_token)?;
+            return Err(err);
         }
     }
 

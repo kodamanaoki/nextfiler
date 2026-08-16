@@ -57,6 +57,25 @@ fn listing_and_get_item_reach_abnormal_names() {
     assert!(!query::exists(&tmp.path().join("dot")));
 }
 
+/// 裸の予約デバイス名の**フォルダーの中身も一覧できる**こと（#1706）。
+///
+/// 予約名は `relies_on_win32_normalization` に掛からないので列挙パターンは既定の変換でも
+/// verbatim 化される。塞いでいたのは `validate_file_name` の予約名チェックだけで、検証を
+/// 分けた時点で通るようになった——`path_handling.md` §4.7 がそう書いているので、**文章では
+/// なく実際の一覧で固定する**。末尾ピリオド / スペースのフォルダーは列挙パターンの変換が
+/// 既定のままなので入れない（#1719）。
+#[test]
+fn listing_enters_a_directory_named_after_a_reserved_device() {
+    let tmp = TempDir::new().expect("temp dir");
+    let aux = fixture::create_dir(tmp.path(), "AUX");
+    std::fs::write(aux.join("inside.txt"), b"x").expect("write");
+
+    let fs = LocalFileSystem::new();
+    let items = collect_directory(&fs, &aux).expect("予約名のフォルダーを一覧できること");
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"inside.txt"), "{names:?}");
+}
+
 /// 異常名をリネームで直せること。**隣の項目を巻き添えにしない**。
 #[test]
 fn rename_rescues_abnormal_names_without_touching_neighbours() {
