@@ -249,6 +249,11 @@ fn apply(hwnd: HWND, state: &mut ViewState) -> bool {
     if let Some(model) = state.model.as_deref() {
         ItemListController::on_rubber_band(&mut state.selection, model, &indices, base.as_ref());
     }
+    // **戻り値（変わった項目, #1695）は使わず、必ず全面を無効化する。** 矩形そのものが
+    // 前のコマの位置から動いており、選択が 1 件も変わらないコマでも消し跡が残るため。
+    // ここを「変わった項目だけ」に絞ると、選択が変わらない間だけ矩形が伸びない形で壊れる
+    // （`scroll_shift` がラバーバンド中の画素ずらしを禁じているのと同じ理由）。
+    //
     // `InvalidateRect` は `WM_PAINT` をキューに積むだけで再入しないため、借用中でも安全。
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
