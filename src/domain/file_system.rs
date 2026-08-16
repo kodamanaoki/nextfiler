@@ -776,6 +776,20 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
+    /// この項目をごみ箱へ送れるか（#1706）。既定は真。
+    ///
+    /// `supports_permanent_delete` が **FS 全体**の性質を宣言するのに対し、こちらは
+    /// **項目ごと**に変わる。`LocalFileSystem` では名前の形で決まる——ごみ箱はシェルの機能で、
+    /// 末尾ピリオド / スペースの名前と裸の予約デバイス名はシェルに渡す `IShellItem` を
+    /// 作れないため、その項目だけごみ箱へ送れない。
+    ///
+    /// 呼び出し側（UI）はこれが偽の項目を**ごみ箱送りの対象から外す**。外さずに投げても
+    /// [`AppError::UntrashableName`] で止まるだけで恒久削除には化けないが、それだと選択に
+    /// 1 件混ざっただけで残り全部が消せなくなる。
+    fn can_move_to_trash(&self, _path: &Path) -> bool {
+        true
+    }
+
     /// ごみ箱を経由しない恒久削除（#862）。引数の意味は
     /// [`delete_items`](Self::delete_items) と同じ。
     ///

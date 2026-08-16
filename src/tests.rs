@@ -1,3 +1,4 @@
+pub mod abnormal_names;
 pub mod links;
 pub mod long_paths;
 pub mod mocks;

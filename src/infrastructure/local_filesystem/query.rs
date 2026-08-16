@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetLogicalDrives,
-    GetLongPathNameW, WIN32_FIND_DATAW,
+    GetLongPathNameW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -139,10 +139,10 @@ pub fn list_directory(
         _ => path.to_path_buf(),
     };
 
-    // パスの各コンポーネントを検証
+    // パスの各コンポーネントを検証（既に在る場所を開くので、名前の形では弾かない。#1706）
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
-            validation::validate_file_name(&name.to_string_lossy())?;
+            validation::validate_existing_path_component(&name.to_string_lossy())?;
         }
     }
 
@@ -247,12 +247,16 @@ pub fn list_directory(
     Ok(())
 }
 
+/// パスが実在するか。
+///
+/// パスとして成立しない成分（禁止文字・制御文字）を含むものは照会せず偽を返す——シグネチャが
+/// `bool` なので、エラーを分けて伝えられない。**異常名（末尾ピリオド / スペース・予約デバイス名）
+/// はここで弾かない**（#1706）。実在するのに「無い」と答えると、その項目に対する操作が
+/// 上位で全部前提から崩れる。
 pub fn exists(path: &Path) -> bool {
-    // 予約名などが含まれるパスの場合は、存在しないものとして扱う（あるいはバリデーションエラーにするべきだが、
-    // シグネチャが bool なので false を返すのが安全）
     let has_invalid_component = path.components().any(|component| {
         if let std::path::Component::Normal(name) = component {
-            validation::validate_file_name(&name.to_string_lossy()).is_err()
+            validation::validate_existing_path_component(&name.to_string_lossy()).is_err()
         } else {
             false
         }
@@ -261,7 +265,21 @@ pub fn exists(path: &Path) -> bool {
     if has_invalid_component {
         return false;
     }
+    // `Path::exists()` は通常名前空間で解決するため、末尾ピリオド / スペースの名前には届かない。
+    // 名前そのものを指す形で照会する（#1706）。
+    if win32_path::has_shell_unaddressable_component(path) {
+        return exact_attributes(path).is_some();
+    }
     path.exists()
+}
+
+/// 名前そのものを指す形で属性を読む（#1706）。`None` は不在。
+fn exact_attributes(path: &Path) -> Option<u32> {
+    let wide = win32_path::exact_wide(path);
+    let attrs = unsafe {
+        windows::Win32::Storage::FileSystem::GetFileAttributesW(PCWSTR(wide.as_ptr()))
+    };
+    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
 }
 
 pub fn list_drives() -> Result<Vec<String>, AppError> {
@@ -283,10 +301,16 @@ pub fn list_drives() -> Result<Vec<String>, AppError> {
 pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
-            validation::validate_file_name(&name.to_string_lossy())?;
+            validation::validate_existing_path_component(&name.to_string_lossy())?;
         }
     }
-    let path_wide = win32_path::file_api_wide(path);
+    // 異常名は通常名前空間では別のものに解決される（`C:\dir\CON.` は実在する `CON` を指す）ので、
+    // 名前そのものを指す形で照会する（#1706）。
+    let path_wide = if win32_path::has_shell_unaddressable_component(path) {
+        win32_path::exact_wide(path)
+    } else {
+        win32_path::file_api_wide(path)
+    };
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
@@ -294,12 +318,12 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
         // [`is_no_match`] のとおりコードだけでは不在と言い切れず、実在するドライブの
         // ルートもここへ来る（#1620）。`PathNotFound` は上位で「確かに無い」——表示中の
         // フォルダーから離れてよい——と読まれる（`presence_from_app_error` 経由で
-        // `fs_path_presence` がこの `get_item` を叩く）ので、`path.exists()` が真なら
+        // `fs_path_presence` がこの `get_item` を叩く）ので、`exists()` が真なら
         // 名乗らずに [`AppError::Io`]（＝判定不能な「在る側」）のままにする。
         let handle = match FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data) {
             Ok(h) => h,
             Err(e) => {
-                if is_no_match(&e) && !path.exists() {
+                if is_no_match(&e) && !exists(path) {
                     return Err(AppError::PathNotFound(path.display().to_string()));
                 }
                 return Err(to_io_error(&e));

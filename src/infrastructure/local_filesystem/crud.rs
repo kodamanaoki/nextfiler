@@ -116,7 +116,7 @@ pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppErro
 }
 
 pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-    validation::validate_file_name(base_name)?;
+    validation::validate_new_file_name(base_name)?;
     // 他の crud 操作と同じく入口で正規化する。ドライブ相対（`X:`）のまま join すると
     // 戻り値が `X:name`（区切り無し）になり、新規項目に対する後続操作が壊れる（#958）。
     let parent_path = crate::domain::virtual_path::normalize_path_buf(parent_path);
@@ -125,9 +125,24 @@ pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppEr
     Ok(target_path)
 }
 
+/// 項目を同じ親フォルダーの中で改名する。
+///
+/// # 異常名の対象はシェルを通さない（#1706）
+///
+/// 末尾ピリオド / スペースの名前と裸の予約デバイス名は、`SHCreateItemFromParsingName` /
+/// `ILCreateFromPathW` / `SHCreateItemFromRelativeName` の**どれでも `IShellItem` を作れない**
+/// （実測）。親フォルダーのシェル列挙だけは異常名の子も返すが、そこから作った `IShellItem` を
+/// `IFileOperation::RenameItem` へ渡しても末尾ピリオド / スペースでは `aborted=true` で何も
+/// 起きない。よってシェル経路では原理的に救済できず、[`rename_without_shell`] へ落とす。
+///
+/// **新しい名前の検証は緩めない。** 通すのは「実在する異常名を**直す**」方向だけで、`foo.txt` を
+/// `foo.` へ改名する（＝異常名を**作る**）のは引き続き `validate_new_file_name` が弾く。
 pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
-    validation::validate_file_name(new_name)?;
+    validation::validate_new_file_name(new_name)?;
     let target = crate::domain::virtual_path::normalize_path_buf(target);
+    if win32_path::has_shell_unaddressable_component(&target) {
+        return rename_without_shell(&target, new_name);
+    }
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -164,6 +179,51 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
             return Err(AppError::Io(e.into()));
         }
     }
+    Ok(())
+}
+
+/// シェルで指せない名前の項目を `MoveFileExW` で改名する（#1706）。
+///
+/// # 上書きしない
+///
+/// `MOVEFILE_REPLACE_EXISTING` は**付けない**。付けると同名の既存項目をごみ箱にも残さず消す
+/// ——シェル経路（[`rename`]）は `FOF_RENAMEONCOLLISION` で自動採番するので、そもそも既存を
+/// 潰さない。衝突は [`AppError::AlreadyExists`]（`Recoverable` ＝ エラートースト）で返し、
+/// 別名を打ち直せば進めるようにする。
+///
+/// # `SHChangeNotify` は投げない
+///
+/// 投げる相手はパス文字列で、シェルはその文字列を解析できない（この関数へ来ている時点で
+/// 解析できないと分かっている）。アプリ自身の一覧は `ReadDirectoryChangesW` 由来の監視
+/// （#536）で追随するので、通知が無くても表示は更新される。
+fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), AppError> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
+    let dest = parent.join(new_name);
+
+    // 変換は**両側**に要る。宛先が通常の名前でも、親が異常名なら通常形式では届かない。
+    let from = win32_path::exact_wide(target);
+    let to = win32_path::exact_wide(&dest);
+
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| {
+        let code = e.code().0 as u32 & 0xFFFF;
+        if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 {
+            AppError::AlreadyExists(new_name.to_string())
+        } else {
+            AppError::Io(e.into())
+        }
+    })?;
     Ok(())
 }
 
@@ -225,6 +285,13 @@ type CapturedTrash = Vec<(PathBuf, PathBuf)>;
 
 /// 削除の実体。削除前のトップレベル項目の照合キー（スナップショット）と、
 /// ProgressSink が捕捉した `(元パス, ごみ箱内パス)` を返す。
+///
+/// # シェルで指せない名前は別経路（#1706）
+///
+/// 異常名（末尾ピリオド / スペース・裸の予約デバイス名）は `IShellItem` を作れないため
+/// `IFileOperation` では消せない。**ごみ箱はシェルの機能なので、この種の項目は原理的に
+/// ごみ箱へ送れない**——[`DeleteMode::Trash`] で来たら黙って恒久削除へ化けさせず
+/// [`AppError::UntrashableName`] で返す（呼び出し側が「完全に削除しますか」を尋ねる）。
 fn run_delete(
     paths: &[PathBuf],
     mode: DeleteMode,
@@ -242,76 +309,174 @@ fn run_delete(
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
         .collect();
 
+    let (shell_paths, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .iter()
+        .cloned()
+        .partition(|p| !win32_path::has_shell_unaddressable_component(p));
+
+    if mode == DeleteMode::Trash && !unaddressable.is_empty() {
+        return Err(AppError::UntrashableName(display_names(&unaddressable)));
+    }
+
     // トップレベル項目の照合キーを削除前にスナップショットする
     // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
     let src_keys: Vec<(PathBuf, Vec<u16>)> =
         paths.iter().map(|p| (p.clone(), match_key(p))).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
-    let delete_capture = Some(TransferCapture {
-        captured: captured.clone(),
-    });
 
-    let owner_hwnd = owner
-        .map(|h| HWND(h as *mut _))
-        .unwrap_or(HWND(std::ptr::null_mut()));
-    let file_op: IFileOperation = unsafe {
-        CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
-    };
-
-    let cookie = unsafe {
-        if !owner_hwnd.0.is_null() {
-            let _ = file_op.SetOwnerWindow(owner_hwnd);
-        }
-        let base_flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-        let flags = match mode {
-            DeleteMode::Trash => base_flags | FOF_ALLOWUNDO,
-            DeleteMode::Permanent => base_flags,
-        };
-        file_op
-            .SetOperationFlags(flags)
-            .map_err(|e| AppError::Io(e.into()))?;
-
-        let cancel_ptr = cancellation_token.map(|t| t as *const _);
-        let cb_ptr = progress_callback.map(|cb| {
-            let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
-            std::mem::transmute(p)
+    // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
+    // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF) になる（実測）。
+    if !shell_paths.is_empty() {
+        let delete_capture = Some(TransferCapture {
+            captured: captured.clone(),
         });
-        // 削除はバイト量を転送しないので総バイト数は持たせない（速度・残り時間は出ない）。
-        let sink: IFileOperationProgressSink =
-            ProgressSink::with_capture(cancel_ptr, cb_ptr, delete_capture, None).into();
-        file_op.Advise(&sink).unwrap_or(0)
-    };
 
-    for path in &paths {
-        let path_wide = to_wide(path.as_os_str());
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
+        let file_op: IFileOperation = unsafe {
+            CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+                .map_err(|e| AppError::Io(e.into()))?
+        };
+
+        let cookie = unsafe {
+            if !owner_hwnd.0.is_null() {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            let base_flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+            let flags = match mode {
+                DeleteMode::Trash => base_flags | FOF_ALLOWUNDO,
+                DeleteMode::Permanent => base_flags,
+            };
+            file_op
+                .SetOperationFlags(flags)
+                .map_err(|e| AppError::Io(e.into()))?;
+
+            let cancel_ptr = cancellation_token.map(|t| t as *const _);
+            let cb_ptr = progress_callback.map(|cb| {
+                let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
+                std::mem::transmute(p)
+            });
+            // 削除はバイト量を転送しないので総バイト数は持たせない（速度・残り時間は出ない）。
+            let sink: IFileOperationProgressSink =
+                ProgressSink::with_capture(cancel_ptr, cb_ptr, delete_capture, None).into();
+            file_op.Advise(&sink).unwrap_or(0)
+        };
+
+        let mut queued = 0usize;
+        for path in &shell_paths {
+            let path_wide = to_wide(path.as_os_str());
+            unsafe {
+                match SHCreateItemFromParsingName::<
+                    PCWSTR,
+                    Option<&windows::Win32::System::Com::IBindCtx>,
+                    IShellItem,
+                >(PCWSTR(path_wide.as_ptr()), None)
+                {
+                    Ok(shell_item) => {
+                        if file_op.DeleteItem(&shell_item, None).is_ok() {
+                            queued += 1;
+                        }
+                    }
+                    // 名前の形で落とせるものは上で分けてあるので、ここへ来るのは削除までの間に
+                    // 実体が消えた等の実行時の理由。飛ばした事実はログに残す（黙って成功扱いに
+                    // すると「消したのに残っている」が無言になる）。
+                    Err(e) => log::warn!(
+                        "削除対象を解決できなかったため飛ばす: {:?} ({:?})",
+                        path,
+                        e.code()
+                    ),
+                }
+            }
+        }
+
+        if queued == 0 {
+            unsafe {
+                if cookie != 0 {
+                    let _ = file_op.Unadvise(cookie);
+                }
+            }
+            return Err(AppError::PathNotFound(display_names(&shell_paths)));
+        }
+
         unsafe {
-            if let Ok(shell_item) = SHCreateItemFromParsingName::<
-                PCWSTR,
-                Option<&windows::Win32::System::Com::IBindCtx>,
-                IShellItem,
-            >(PCWSTR(path_wide.as_ptr()), None)
-            {
-                let _ = file_op.DeleteItem(&shell_item, None);
+            let op_res = file_op.PerformOperations();
+            if cookie != 0 {
+                let _ = file_op.Unadvise(cookie);
+            }
+            if let Err(e) = op_res {
+                let code = e.code().0 as u32;
+                if win32_error_codes::is_cancelled(code) {
+                    return Err(AppError::OperationCancelled);
+                }
+                return Err(AppError::Io(e.into()));
             }
         }
     }
-    unsafe {
-        let op_res = file_op.PerformOperations();
-        if cookie != 0 {
-            let _ = file_op.Unadvise(cookie);
-        }
-        if let Err(e) = op_res {
-            let code = e.code().0 as u32;
-            if win32_error_codes::is_cancelled(code) {
-                return Err(AppError::OperationCancelled);
-            }
-            return Err(AppError::Io(e.into()));
-        }
-    }
+
+    delete_without_shell(&unaddressable, cancellation_token)?;
 
     let captured = captured.borrow().clone();
     Ok((src_keys, captured))
+}
+
+/// エラー表示用に、パスの並びを名前の並びへ落とす。
+fn display_names(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// シェルで指せない名前の項目を恒久削除する（#1706）。
+///
+/// # リパースポイントは中身を辿らない
+///
+/// ジャンクション / シンボリックリンクのディレクトリに `remove_dir_all` を掛けると、実装に
+/// よっては**リンク先の実体**を消しにいく。属性を見てリンク自体だけを外す（#1402 と同じ理由で、
+/// 判定には `symlink_metadata` ＝ リンクを辿らない照会を使う）。
+///
+/// 進捗は通知しない。この経路へ来るのは異常名の項目だけで件数が少なく、進捗ダイアログは
+/// 最初の通知で初めて生成される（`docs/dev/specs/ui/dialogs/progress.md`）ため、通知しなければ
+/// ダイアログも出ない。キャンセルだけは項目の境界で見る。
+fn delete_without_shell(
+    paths: &[PathBuf],
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    for path in paths {
+        if cancellation_token
+            .is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(AppError::OperationCancelled);
+        }
+        // `std::fs` は自前で `\\?\` を付けるが、その変換は通常名前空間の解決を前提にしていて
+        // 末尾ピリオド / スペースの名前には届かない。先に名前そのものを指す形へ変換して渡す。
+        let exact = win32_path::exact_path(path);
+        let meta = std::fs::symlink_metadata(&exact).map_err(AppError::Io)?;
+        let is_reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+
+        if meta.is_dir() {
+            if is_reparse {
+                std::fs::remove_dir(&exact)
+            } else {
+                std::fs::remove_dir_all(&exact)
+            }
+        } else {
+            std::fs::remove_file(&exact)
+        }
+        .map_err(AppError::Io)?;
+    }
+    Ok(())
 }
 
 /// `src_keys`（削除前スナップショット）と `captured`（全 PostDeleteItem の元パス・ごみ箱内パス）

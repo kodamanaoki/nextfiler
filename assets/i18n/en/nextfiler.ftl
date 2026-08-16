@@ -586,6 +586,9 @@ error-box = Box error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
+# Abnormal names (trailing dot/space, bare reserved device names) cannot go to the recycle
+# bin (#1706). Permanent delete still works, so point at the next move.
+error-untrashable-name = Cannot move to the recycle bin (use Shift+Delete to delete permanently): {$names}
 error-title-default = Error
 error-unsupported = Unsupported operation.
 # Why a search:// location cannot run (#652). The presentation layer picks the reason and the

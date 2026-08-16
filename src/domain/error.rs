@@ -146,6 +146,17 @@ pub enum AppError {
     #[error("Invalid file name: {0}")]
     InvalidFileName(String),
 
+    /// ごみ箱へ送れない名前の項目を、ごみ箱送りとして削除しようとした（#1706）。
+    /// `0` は対象の名前を `, ` で連ねたもの。
+    ///
+    /// ごみ箱はシェルの機能で、末尾ピリオド / スペースの名前と裸の予約デバイス名は
+    /// `IShellItem` を作れない＝シェルに渡せない（実測）。**恒久削除へ黙って倒さない**ために
+    /// 型で返す——「ごみ箱へ移動します」と尋ねた後で戻せない削除をするのは、利用者が
+    /// 答えた問いと違うことをすることになる。恒久削除（`Shift+Delete`）なら消せるので、
+    /// 次の一手がある側＝トースト（`Recoverable`）。
+    #[error("Cannot move to the recycle bin: {0}")]
+    UntrashableName(String),
+
     #[error("Operation cancelled")]
     OperationCancelled,
 
@@ -429,6 +440,7 @@ impl AppError {
             AppError::UnsupportedScheme(_) => "error-unsupported-scheme",
             AppError::UnsupportedUrl(_) => "error-unsupported-url",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
+            AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
@@ -499,6 +511,7 @@ impl AppError {
             AppError::UnsupportedScheme(scheme) => vec![("scheme", scheme.clone().into())],
             AppError::UnsupportedUrl(url) => vec![("url", url.clone().into())],
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
+            AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone().into())],
@@ -552,6 +565,8 @@ impl AppError {
                 ErrorSeverity::Notice
             }
             AppError::AlreadyExists(_)
+            // ごみ箱へ送れないだけで、恒久削除なら消せる（#1706）。次の一手があるのでトースト。
+            | AppError::UntrashableName(_)
             | AppError::Unsupported
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)

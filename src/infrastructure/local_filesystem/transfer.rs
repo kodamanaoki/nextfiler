@@ -227,7 +227,7 @@ fn transfer_items(
 
         // 宛先ディレクトリのバリデーション
         if let Some(name) = dest.file_name() {
-            validation::validate_file_name(&name.to_string_lossy())?;
+            validation::validate_new_file_name(&name.to_string_lossy())?;
         }
 
         if !dest.exists()
@@ -331,7 +331,7 @@ fn build_outcomes(
 /// 進捗ダイアログは生成されない（生成条件は最初の進捗通知受信。`docs/dev/specs/ui/dialogs/progress.md`）。
 /// ここでシェル進捗まで消すと、大きなファイルの複製中に進捗もキャンセル手段も無くなる。
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
-    validation::validate_file_name(new_name)?;
+    validation::validate_new_file_name(new_name)?;
     let src = crate::domain::virtual_path::normalize_path_buf(src);
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))

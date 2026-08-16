@@ -582,6 +582,9 @@ error-box = Boxエラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
+# 異常名（末尾ピリオド／スペース・裸の予約デバイス名）はごみ箱へ送れない（#1706）。
+# 恒久削除なら消せるので、次の一手をそのまま示す。
+error-untrashable-name = ごみ箱へ送れません（Shift+Delete で完全に削除できます）: {$names}
 error-title-default = エラー
 error-unsupported = サポートされていない操作です。
 # 検索（search://）を実行できない理由（#652）。理由の選択は presentation 側で行い、選んだ文を
