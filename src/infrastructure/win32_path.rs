@@ -47,8 +47,16 @@
 //! API は `\\?\` 付きのまま返してくるので、[`strip_verbatim_prefix`] で戻す。漏らすと
 //! アプリの持つパスの形が経路ごとに変わり、パス同士の突き合わせ（`transfer::match_key` と
 //! シェル捕捉側の `SIGDN_FILESYSPATH`）が一致しなくなる。
+//!
+//! # シェルで指せない名前がある（#1706）
+//!
+//! [`file_api_wide`] は「通常名前空間の解決に依存するパスは変換しない」と決めている
+//! ——これは**通常のパスを扱うための既定**で、異常名そのものを指したい呼び出しには合わない。
+//! 名前そのものを指す入口は [`exact_wide`] / [`exact_path`] のほうで、使ってよいのは
+//! [`is_shell_addressable`] が偽の項目に対する操作だけ。既定は変えない（#1198 の回帰防止）。
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 /// パス区切り `\` の UTF-16 コードユニット。
 const BACKSLASH: u16 = b'\\' as u16;
@@ -92,6 +100,88 @@ fn relies_on_win32_normalization(units: &[u16]) -> bool {
     })
 }
 
+/// 拡張子を持たない**裸の**予約デバイス名（#1706）。
+///
+/// `CON.txt` のように拡張子が付くと通常のファイルとして扱われる——kernel32 もシェルも
+/// `IFileOperation` も通る（実測）。弾く必要があるのは裸の形だけ。作成時の入力検証
+/// （`local_filesystem::validation::validate_new_file_name`）が語幹まで見て広く弾くのは別の
+/// 話で、あちらは「利用者が打ち間違えた」を止めるためのもの。
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// この名前をシェル API で指せるか（#1706）。
+///
+/// 指せない名前に対しては `SHCreateItemFromParsingName` / `ILCreateFromPathW` /
+/// `SHCreateItemFromRelativeName` のいずれも失敗し、`IFileOperation` へ渡す `IShellItem` を
+/// 作れない。Windows 11 26200 / ローカル NTFS での実測（2026-08-16）:
+///
+/// | 名前 | 一覧 | kernel32 通常形式 | kernel32 `\\?\` | シェル解析名 |
+/// | --- | --- | --- | --- | --- |
+/// | `foo.` / `foo ` | 実表記で返る | `ERROR_FILE_NOT_FOUND` | OK | `0x80070002` |
+/// | `CON` / `AUX` / `COM1`（裸） | 実表記で返る | OK（実体を指す） | OK | `0x800704B0` |
+/// | `CON.txt` / `PRN.txt` | 実表記で返る | OK | OK | **OK** |
+///
+/// **末尾ピリオド / スペースでは通常形式が別のものを指しうる**のが厄介なところで、
+/// `CON.` の通常形式は末尾を落として実在する `CON` に解決される。だからこの述語が真の
+/// 項目に対しては [`exact_wide`] / [`exact_path`] を使う（通常形式で操作すると、
+/// **利用者が選んでいない別の項目**を消したりリネームしたりする）。
+///
+/// 判定は生の UTF-16 コード単位で行う。`to_string_lossy()` を挟むと未対サロゲートを含む名前が
+/// U+FFFD へ置換されて別の名前になる（#1563）。区切りも `.` もスペースも予約名も ASCII なので、
+/// サロゲートの下位単位と取り違える余地は無い。
+pub fn is_shell_addressable(name: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let units: Vec<u16> = name.encode_wide().collect();
+    !is_shell_unaddressable_units(&units)
+}
+
+/// パスのいずれかのセグメントがシェルで指せない名前か（#1706）。
+///
+/// 祖先が異常名なら、その配下の項目もシェルでは指せない（`C:\dot.\child.txt` の解析名は
+/// 祖先の解決で失敗する）。だから葉だけでなく全セグメントを見る。
+pub fn has_shell_unaddressable_component(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    units
+        .split(|&u| u == BACKSLASH || u == SLASH)
+        .any(is_shell_unaddressable_units)
+}
+
+fn is_shell_unaddressable_units(seg: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    const SPACE: u16 = b' ' as u16;
+    if seg.is_empty() {
+        return false;
+    }
+    // `.` / `..` はパスの構文であって名前ではない。ここで真にすると、相対指定を含むパスが
+    // まるごと「異常名」に化けて exact 経路へ落ちる。
+    if seg == [DOT] || seg == [DOT, DOT] {
+        return false;
+    }
+    if matches!(seg.last(), Some(&DOT) | Some(&SPACE)) {
+        return true;
+    }
+    // 予約デバイス名は ASCII なので、コード単位をそのまま ASCII として比べられる。
+    RESERVED_DEVICE_NAMES.iter().any(|reserved| {
+        reserved.len() == seg.len()
+            && reserved
+                .as_bytes()
+                .iter()
+                .zip(seg)
+                .all(|(&r, &u)| u16::from(r.to_ascii_lowercase()) == to_ascii_lower(u))
+    })
+}
+
+fn to_ascii_lower(u: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&u) {
+        u + 32
+    } else {
+        u
+    }
+}
+
 /// パスを Win32 の**ファイル API** へ渡す UTF-16（NUL 終端）へ変換する。可能なら
 /// **extended-length 形式**（`\\?\C:\…` / `\\?\UNC\server\share\…`）にする。
 ///
@@ -112,6 +202,50 @@ fn relies_on_win32_normalization(units: &[u16]) -> bool {
 /// U+FFFD へ置換され、**存在しない別のパス**を Win32 へ渡すことになる（#1563）。接頭辞の付加も
 /// `/`→`\` の置換も ASCII のコード単位だけを触るので、サロゲートに触れずに済む。
 pub fn file_api_wide(path: &Path) -> Vec<u16> {
+    convert(path, Resolution::ViaNormalNamespace)
+}
+
+/// パスを「**名前そのもの**」として Win32 のファイル API へ渡す UTF-16（NUL 終端）へ変換する。
+///
+/// [`file_api_wide`] との違いは、通常名前空間の正規化に依存するパス（末尾ピリオド / スペース）も
+/// **必ず** verbatim 化すること。`C:\dir\foo.` は正規化後の `C:\dir\foo` ではなく `foo.` という
+/// 名前の項目そのものを指す。
+///
+/// 使ってよいのは [`is_shell_addressable`] が偽の項目に対する操作だけ（#1706）。通常のパスに
+/// 使うと `C:\foo.\bar` のような「通常名前空間なら解決できるパス」を取り逃がし、#1198 の
+/// 「表示中フォルダーが消えた」回帰を再現する。
+///
+/// `.` / `..` は verbatim では解決されないので、**呼び出し前に正規化しておく**こと
+/// （`domain::virtual_path::normalize_path_buf`）。この関数は正規化しない。
+pub fn exact_wide(path: &Path) -> Vec<u16> {
+    convert(path, Resolution::ExactName)
+}
+
+/// [`exact_wide`] と同じ変換を `PathBuf` で返す（`std::fs` へ渡す用）。
+///
+/// `std::fs` は自前で `\\?\` を付けるが、その変換は通常名前空間の正規化を前提にした形なので、
+/// 末尾ピリオド / スペースの名前には届かない。**先に verbatim 形へ変換して渡す**と、std は
+/// 既に verbatim なパスをそのまま使う。再帰削除（`remove_dir_all`）のようにパスを自分で
+/// 組み立てて降りていく API でも、接頭辞は子へ引き継がれる。
+pub fn exact_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut units = exact_wide(path);
+    units.pop(); // NUL 終端を外す
+    PathBuf::from(OsString::from_wide(&units))
+}
+
+/// パスの解決をどちらに寄せるか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    /// 通常名前空間の解決を保つ（既定。`C:\foo.\bar` は `C:\foo\bar` を指したまま）。
+    ViaNormalNamespace,
+    /// 名前そのものを指す（異常名の救済。#1706）。
+    ExactName,
+}
+
+fn convert(path: &Path, resolution: Resolution) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
 
@@ -126,7 +260,7 @@ pub fn file_api_wide(path: &Path) -> Vec<u16> {
         return terminated(units);
     }
     // 通常名前空間の正規化に依存するパスは verbatim 化すると別のものを指す。
-    if relies_on_win32_normalization(&units) {
+    if resolution == Resolution::ViaNormalNamespace && relies_on_win32_normalization(&units) {
         return terminated(units);
     }
 
@@ -310,6 +444,152 @@ mod tests {
         assert_eq!(strip(r"C:\foo\bar"), r"C:\foo\bar");
         assert_eq!(strip(r"\\server\share\foo"), r"\\server\share\foo");
         assert_eq!(strip(""), "");
+    }
+
+    /// 何がシェルで指せないか（#1706）。
+    ///
+    /// **粒度が要点**——`CON` は指せないが `CON.txt` は指せる（実測。拡張子が付くと
+    /// kernel32 もシェルも `IFileOperation` も通常のファイルとして扱う）。ここを「語幹が
+    /// 予約名」で判定すると、普通に扱える項目まで非シェル経路へ落ちて、ごみ箱送りも
+    /// シェル通知も理由なく失われる。
+    #[test]
+    fn shell_unaddressable_names_are_the_measured_set() {
+        use std::ffi::OsString;
+
+        for name in [
+            // 末尾のピリオド / スペース（通常名前空間が落とす）
+            "dot.", "space ", "a..", "a  ", "CON.", "CON ",
+            // 裸の予約デバイス名（大文字小文字は問わない）
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9",
+        ] {
+            assert!(
+                !is_shell_addressable(&OsString::from(name)),
+                "{name:?} はシェルで指せない"
+            );
+        }
+
+        for name in [
+            "normal.txt",
+            // 予約名 + 拡張子は普通のファイル
+            "CON.txt",
+            "con.TXT",
+            "PRN.txt",
+            "COM1.log",
+            // 予約名を**含む**だけ
+            "CONTACT",
+            "COM10",
+            "COM0",
+            "LPT",
+            // 名前の途中のピリオド / スペース
+            "a.b",
+            "a b",
+            ".hidden",
+            "..leading",
+        ] {
+            assert!(
+                is_shell_addressable(&OsString::from(name)),
+                "{name:?} は普通に指せる"
+            );
+        }
+    }
+
+    /// 祖先が異常名なら配下もシェルでは指せない。`.` / `..` はパスの構文であって名前ではない。
+    #[test]
+    fn unaddressable_component_looks_at_every_segment() {
+        for path in [
+            r"C:\dir\dot.",
+            r"C:\dot.\child.txt",
+            r"C:\dir\CON",
+            r"C:\CON\child.txt",
+            "C:\\dir\\space ",
+        ] {
+            assert!(
+                has_shell_unaddressable_component(Path::new(path)),
+                "{path} は異常名を含む"
+            );
+        }
+        for path in [
+            r"C:\dir\normal.txt",
+            r"C:\dir\CON.txt",
+            // 相対指定はパスの構文。ここを真にすると通常のパスが exact 経路へ落ちる。
+            r"C:\foo\.\bar",
+            r"C:\foo\..\bar",
+            r"C:\foo\bar\..",
+        ] {
+            assert!(
+                !has_shell_unaddressable_component(Path::new(path)),
+                "{path} は異常名を含まない"
+            );
+        }
+    }
+
+    /// `exact_wide` は [`file_api_wide`] が**あえて変換しない**ものを変換する（#1706）。
+    ///
+    /// 2 つの入口の差がこの 1 点だけであることを、同じ入力を並べて固定する。既定側
+    /// （`file_api_wide`）が一緒に変換し始めたら #1198 の回帰なので、両方を同時に見る。
+    #[test]
+    fn exact_wide_converts_what_file_api_wide_leaves_alone() {
+        fn exact(p: &str) -> String {
+            let w = exact_wide(Path::new(p));
+            assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+            String::from_utf16_lossy(&w[..w.len() - 1])
+        }
+
+        // 末尾ピリオド / スペースは exact 側だけが verbatim 化する。
+        assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
+        assert_eq!(exact(r"C:\foo\bar."), r"\\?\C:\foo\bar.");
+        assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
+        assert_eq!(exact("C:\\foo\\bar "), "\\\\?\\C:\\foo\\bar ");
+        assert_eq!(text(r"C:\foo.\bar"), r"C:\foo.\bar");
+        assert_eq!(exact(r"C:\foo.\bar"), r"\\?\C:\foo.\bar");
+        assert_eq!(exact(r"\\server\share\foo."), r"\\?\UNC\server\share\foo.");
+
+        // 予約名は既定側でも元から変換される（`relies_on_win32_normalization` に掛からない）。
+        assert_eq!(text(r"C:\foo\CON"), r"\\?\C:\foo\CON");
+        assert_eq!(exact(r"C:\foo\CON"), r"\\?\C:\foo\CON");
+
+        // 変換できないもの（相対・既に verbatim）は exact でもそのまま。
+        assert_eq!(exact(r"docs\readme.txt"), r"docs\readme.txt");
+        assert_eq!(exact(r"\\?\C:\foo."), r"\\?\C:\foo.");
+    }
+
+    /// `exact_path` は `exact_wide` と同じ形を `PathBuf` で返す（`std::fs` へ渡す用）。
+    ///
+    /// **`std::fs` に通常形式のまま渡してはいけない**——`File::create(r"C:\dir\dot.")` は
+    /// 成功するが、できるのは `dot`（実測）。変換を挟まないと、消したい項目ではなく
+    /// **正規化後の別の名前**を触ることになる。
+    #[test]
+    fn exact_path_is_the_form_std_fs_needs() {
+        assert_eq!(
+            exact_path(Path::new(r"C:\foo\bar.")),
+            PathBuf::from(r"\\?\C:\foo\bar.")
+        );
+        assert_eq!(
+            exact_path(Path::new("C:\\foo\\bar ")),
+            PathBuf::from("\\\\?\\C:\\foo\\bar ")
+        );
+        // NUL 終端が混ざっていないこと（`PathBuf` に残ると存在しないパスになる）。
+        let p = exact_path(Path::new(r"C:\foo\bar."));
+        assert!(!p.to_string_lossy().contains('\0'), "{p:?}");
+    }
+
+    /// 判定も変換も未対サロゲートを壊さないこと（#1563）。
+    #[test]
+    fn abnormal_name_checks_keep_lone_surrogates() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        // 未対サロゲート 1 つだけの名前。末尾はピリオドでもスペースでもなく予約名でもない。
+        let name = OsString::from_wide(&[0xD800]);
+        assert!(is_shell_addressable(&name));
+
+        // 未対サロゲート + 末尾ピリオドは異常名。変換後もサロゲートが残ること。
+        let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x002E]; // `C:\<サロゲート>.`
+        let path = OsString::from_wide(&raw);
+        assert!(has_shell_unaddressable_component(Path::new(&path)));
+        let got = exact_wide(Path::new(&path));
+        assert!(!got.contains(&0xFFFD), "置換文字が混ざってはいけない");
+        assert!(got.contains(&0xD800), "サロゲートが残ること");
     }
 
     /// 変換 → 剥がしで元へ戻ること（漏らさない側の往復）。

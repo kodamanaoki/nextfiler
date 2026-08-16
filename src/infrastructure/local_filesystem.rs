@@ -37,6 +37,10 @@ mod acl_tests;
 #[path = "local_filesystem/long_path_tests.rs"]
 mod long_path_tests;
 
+#[cfg(test)]
+#[path = "local_filesystem/abnormal_name_tests.rs"]
+mod abnormal_name_tests;
+
 pub struct LocalFileSystem {
     /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページの決定点（設定
     /// `zip_filename_encoding` ＋ 書庫ごとの上書き）。展開コマンドが使う（#1283 / #1502）。
@@ -249,6 +253,12 @@ impl WritableFileSystem for LocalFileSystem {
     /// `FOF_ALLOWUNDO` を外して削除するため恒久削除を保証できる（#862）。
     fn supports_permanent_delete(&self) -> bool {
         true
+    }
+
+    /// ごみ箱送りは `IFileOperation`＝シェル経由なので、シェルで指せない名前の項目は送れない
+    /// （#1706）。判定は名前の形だけで決まり、ディスクには触らない。
+    fn can_move_to_trash(&self, path: &Path) -> bool {
+        !crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
     }
 
     fn delete_items_permanently(

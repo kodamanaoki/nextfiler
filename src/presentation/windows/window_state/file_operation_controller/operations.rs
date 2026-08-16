@@ -750,6 +750,24 @@ impl FileOperationController {
                 .as_writable()
                 .is_some_and(|w| w.supports_permanent_delete());
 
+        // ごみ箱へ送れない項目（異常名。#1706）は、ごみ箱送りの対象から**外す**。
+        //
+        // 選択全体を恒久削除へ倒すことはしない——「ごみ箱へ移動しますか」に答えた利用者に
+        // 対して、戻せない削除を巻き添えでするのは答えた問いと違う。外した分は次の一手
+        // （`Shift+Delete`）ごとトーストで知らせる。恒久削除ならこの経路は通らないので、
+        // 異常名も含めてそのまま消せる。
+        let items = if permanent {
+            items
+        } else {
+            match Self::split_off_untrashable(state, window, items, &active_fs) {
+                Some(remaining) => remaining,
+                None => {
+                    LayoutController::restore_focus(state);
+                    return;
+                }
+            }
+        };
+
         let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
 
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
@@ -771,6 +789,41 @@ impl FileOperationController {
         // 恒久削除（#862）は復元できないため `submit_delete` 側で登録しない。
         Self::submit_delete(state, paths, names, active_fs, window, permanent);
         LayoutController::restore_focus(state);
+    }
+
+    /// ごみ箱へ送れない項目（#1706）を対象から外し、外した分をトーストで知らせる。
+    ///
+    /// 戻り値はごみ箱へ送る対象。全部外れて何も残らなければ `None`（呼び出し側は削除を
+    /// 始めない）。**確認ダイアログより前**に呼ぶこと——「削除しますか」に答えた後で
+    /// 対象が減ると、利用者が承認した内容と実際の操作がずれる。
+    fn split_off_untrashable(
+        state: &mut WindowState,
+        window: HWND,
+        items: Vec<(PathBuf, String)>,
+        active_fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> Option<Vec<(PathBuf, String)>> {
+        let Some(writable) = active_fs.as_writable() else {
+            return Some(items);
+        };
+        let (trashable, untrashable): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|(path, _)| writable.can_move_to_trash(path));
+
+        if !untrashable.is_empty() {
+            let names = crate::domain::error::summarize_names(
+                untrashable.into_iter().map(|(_, name)| name),
+            );
+            let title = crate::fl!("error-title-with-op", opname = "delete");
+            crate::presentation::error_notification::ErrorPresenter::notify(
+                state.services.dialog_service.as_ref(),
+                state.ui.toast_manager.as_mut(),
+                Some(window),
+                &title,
+                &crate::domain::error::AppError::UntrashableName(names),
+            );
+        }
+
+        (!trashable.is_empty()).then_some(trashable)
     }
 
     /// インラインリネーム（#899、`F2`）の入口。フォーカスのあるペインの対象でその場編集を

@@ -18,6 +18,13 @@ pub struct MockFileSystem {
     /// 恒久削除に対応すると宣言するか（#862）。既定は `true`（ローカル FS 相当）。
     /// クラウド相当（ごみ箱送り）の挙動を再現したいテストは `set_permanent_delete_support(false)`。
     pub permanent_delete_supported: Arc<Mutex<bool>>,
+    /// ごみ箱へ送れないと宣言するパス（#1706）。既定は空＝全部送れる。
+    ///
+    /// **名前の形から自分で判定させない。** 判定そのものは実 FS
+    /// （`LocalFileSystem::can_move_to_trash`）の検査が持っており、モックが同じ規則を
+    /// 持つと UI の検査がモックの賢さで緑になる。ここは「この項目は送れない」という
+    /// 事実だけをテストが宣言する。
+    pub untrashable_paths: Arc<Mutex<Vec<PathBuf>>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
@@ -200,6 +207,7 @@ impl MockFileSystem {
             calls: Arc::new(Mutex::new(Vec::new())),
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
+            untrashable_paths: Arc::new(Mutex::new(Vec::new())),
             errors: Arc::new(Mutex::new(HashMap::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
             bounded_too_large: Arc::new(Mutex::new(Vec::new())),
@@ -306,6 +314,11 @@ impl MockFileSystem {
     /// 恒久削除の対応可否を切り替える（#862）。
     pub fn set_permanent_delete_support(&self, supported: bool) {
         *self.permanent_delete_supported.lock().unwrap() = supported;
+    }
+
+    /// この項目はごみ箱へ送れない、と宣言する（#1706）。
+    pub fn set_untrashable(&self, path: PathBuf) {
+        self.untrashable_paths.lock().unwrap().push(path);
     }
 
     pub fn set_error(&self, path: PathBuf, error: String) {
@@ -776,6 +789,15 @@ impl WritableFileSystem for MockFileSystem {
 
     fn supports_permanent_delete(&self) -> bool {
         *self.permanent_delete_supported.lock().unwrap()
+    }
+
+    fn can_move_to_trash(&self, path: &Path) -> bool {
+        !self
+            .untrashable_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == path)
     }
 
     fn delete_items_permanently(
