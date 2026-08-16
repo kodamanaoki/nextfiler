@@ -55,10 +55,18 @@ pub(crate) fn new_client() -> reqwest::Client {
 /// どれかが赤くなる。本番でも同じ経路で偽のエラーになりうるので、クライアント生成を
 /// 一本化したこの場所で吸収する。
 ///
-/// 分類を [`is_transient_local_socket_error`] だけに絞るのが要点。**ローカルポートの
-/// 確保に失敗した＝接続が確立しておらず、リクエストは 1 バイトも送られていない**ので、
-/// 再送は POST でも安全である。逆に `ConnectionRefused` のような「相手が居ない」失敗まで
-/// 拾うと、失敗を待つ側のテストが待たされるうえ、本物の障害を隠す。
+/// 判定は [`should_retry`] の**2 条件の論理積**にするのが要点。
+///
+/// 1. **接続確立段階の失敗であること**（[`is_connect_stage`]）
+/// 2. チェーンに上の OS エラー番号が居ること（[`has_local_socket_shortage`]）
+///
+/// 片方だけでは足りない。`WSAENOBUFS` は「ローカル bind に失敗した」専用の番号ではなく、
+/// **確立済みソケットの送信でも返る**。番号だけで拾うと、サーバーへ届いた後に同じ番号で
+/// 失敗した作成・移動・削除の POST を再送し、二重実行させうる。「リクエストは 1 バイトも
+/// 送られていない」が言えるのは接続段階に限った性質なので、その前提自体を条件に入れる。
+///
+/// 逆に `ConnectionRefused` のような「相手が居ない」失敗まで拾わないのは、失敗を待つ側の
+/// テストが待たされるうえ、本物の障害を隠すから。
 ///
 /// 実測では 1 回の再送で全件（5/5）拾えたが、上限は既定と同じ 2 回のまま明示しておく。
 /// 併せて reqwest 側の予算（既定で 20% の追加負荷まで）が効くので、相手が継続的に落ちて
@@ -70,14 +78,26 @@ pub(crate) fn new_client() -> reqwest::Client {
 fn retry_policy() -> reqwest::retry::Builder {
     reqwest::retry::for_host(AnyHost)
         .classify_fn(|req_rep| {
-            let transient = is_transient_local_socket_error(req_rep.error());
-            if transient {
+            let err = req_rep.error();
+            if should_retry(is_connect_stage(err), err) {
                 req_rep.retryable()
             } else {
                 req_rep.success()
             }
         })
         .max_retries_per_request(2)
+}
+
+/// 接続確立段階の失敗か。段階の判定は reqwest 自身に引かせる
+/// （`hyper_util` の接続エラーがチェーンに居るかを見ている）。
+fn is_connect_stage(err: Option<&(dyn std::error::Error + 'static)>) -> bool {
+    err.and_then(|e| e.downcast_ref::<reqwest::Error>())
+        .is_some_and(reqwest::Error::is_connect)
+}
+
+/// 再試行してよいか。2 条件の論理積である理由は [`retry_policy`] に書いた。
+fn should_retry(connect_stage: bool, err: Option<&(dyn std::error::Error + 'static)>) -> bool {
+    connect_stage && has_local_socket_shortage(err)
 }
 
 /// `retry::for_host` の scope をホスト非依存にするための番人。
@@ -103,7 +123,7 @@ const WSAENOBUFS: i32 = 10055;
 ///
 /// reqwest のエラーは `reqwest::Error` → hyper-util の接続エラー → `std::io::Error` と
 /// 包まれて届くため、`source()` を辿って `io::Error` を取り出す必要がある。
-fn is_transient_local_socket_error(err: Option<&(dyn std::error::Error + 'static)>) -> bool {
+fn has_local_socket_shortage(err: Option<&(dyn std::error::Error + 'static)>) -> bool {
     let mut current = err;
     while let Some(e) = current {
         if let Some(io) = e.downcast_ref::<std::io::Error>()
@@ -159,15 +179,35 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_addr_in_use_is_transient() {
+    fn a_nested_addr_in_use_is_a_local_shortage() {
         let e = wrap(3, io::Error::from_raw_os_error(WSAEADDRINUSE));
-        assert!(is_transient_local_socket_error(Some(&e)));
+        assert!(has_local_socket_shortage(Some(&e)));
     }
 
     #[test]
-    fn a_nested_no_buffer_space_is_transient() {
+    fn a_nested_no_buffer_space_is_a_local_shortage() {
         let e = wrap(3, io::Error::from_raw_os_error(WSAENOBUFS));
-        assert!(is_transient_local_socket_error(Some(&e)));
+        assert!(has_local_socket_shortage(Some(&e)));
+    }
+
+    /// 再試行の可否は「接続段階」と「ローカルポート不足」の**両方**が要る。
+    ///
+    /// とくに **接続段階でない × 同じ OS エラー番号** を落とすことが要点。`WSAENOBUFS` は
+    /// 確立済みソケットの送信でも返るので、番号だけで拾うとサーバーへ届いた後の
+    /// 作成・移動・削除の POST を再送し、二重実行させうる。
+    #[test]
+    fn retrying_needs_both_the_connect_stage_and_a_local_shortage() {
+        let shortage = wrap(3, io::Error::from_raw_os_error(WSAENOBUFS));
+        let other = wrap(3, io::Error::from_raw_os_error(10061));
+
+        assert!(should_retry(true, Some(&shortage)));
+        assert!(
+            !should_retry(false, Some(&shortage)),
+            "送信段階で同じ番号が出ても再送してはいけない"
+        );
+        assert!(!should_retry(true, Some(&other)));
+        assert!(!should_retry(false, Some(&other)));
+        assert!(!should_retry(true, None));
     }
 
     /// 拾わない側も、合成した `ErrorKind` ではなく OS が実際に返す番号で押さえる。
@@ -177,24 +217,48 @@ mod tests {
     /// - `WSAETIMEDOUT` (10060) — 相手が応答しない。**接続段階なので再送自体は安全だが**、
     ///   到達不能なホストを指定した利用者の待ち時間が上限回数ぶん延びるので入れない。
     #[test]
-    fn errors_from_the_far_end_are_not_transient() {
+    fn errors_from_the_far_end_are_not_a_local_shortage() {
         for code in [10061, 10060] {
             let e = wrap(3, io::Error::from_raw_os_error(code));
             assert!(
-                !is_transient_local_socket_error(Some(&e)),
+                !has_local_socket_shortage(Some(&e)),
                 "os error {code} を一過性として拾っている"
             );
         }
     }
 
     #[test]
-    fn a_chain_without_a_matching_code_is_not_transient() {
+    fn a_chain_without_a_matching_code_is_not_a_local_shortage() {
         let e = wrap(3, io::Error::from(io::ErrorKind::TimedOut));
-        assert!(!is_transient_local_socket_error(Some(&e)));
+        assert!(!has_local_socket_shortage(Some(&e)));
     }
 
     #[test]
-    fn no_error_is_not_transient() {
-        assert!(!is_transient_local_socket_error(None));
+    fn no_error_is_not_a_local_shortage() {
+        assert!(!has_local_socket_shortage(None));
+    }
+
+    /// 段階の判定が**実物の `reqwest::Error` で引けること**を押さえる。
+    ///
+    /// `is_connect_stage` はダウンキャストを通してから `is_connect()` を引く。ここが崩れる
+    /// と分類器は「接続段階でない」と判断して**一度も発火しなくなる**（#1692 で一度踏んだ、
+    /// 緑のまま素通りする形）。合成したエラーでは `reqwest::Error` を作れないので実物で測る。
+    ///
+    /// 宛先は誰も listen していない予約ポート。動的ポート範囲を使わないので、並行して
+    /// 走るテストがポートを取り返す競争にはならない。
+    #[tokio::test]
+    async fn a_real_connect_failure_is_seen_as_the_connect_stage() {
+        let err = new_client()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .expect_err("誰も listen していないので接続できない");
+        let as_dyn: &(dyn std::error::Error + 'static) = &err;
+        assert!(
+            is_connect_stage(Some(as_dyn)),
+            "接続段階の失敗として見えるべき: {err:?}"
+        );
+        // 段階は合っていても番号が違うので再試行はしない（拒否は相手が居ないだけ）。
+        assert!(!should_retry(is_connect_stage(Some(as_dyn)), Some(as_dyn)));
     }
 }

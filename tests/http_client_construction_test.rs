@@ -17,9 +17,15 @@
 //!   共通設定を載せた [`nextfiler::infrastructure::http_client`] の `builder()` / `new_client()`
 //!   を通す。個別の timeout やリダイレクト方針は返ってきた builder へ足せる。
 //!
+//! - **`reqwest::Client` / `reqwest::ClientBuilder` に別名を付けない。** 文字列走査は型名の
+//!   綴りしか見ないので、`use reqwest::Client as HttpClient;` を足せば `HttpClient::new()` が
+//!   走査をすり抜ける。別名を作る宣言のほうを禁じて、綴りを 1 つに保つ。
+//!
 //! # 何を対象にしないか
 //!
 //! - **`S3Client::new(` のような別の型。** `Client` の直前が識別子の一部なら別物として通す。
+//! - **型として名前を書くこと。** `http: reqwest::Client` のようなフィールドや戻り値の型は
+//!   構築しないので通す。禁じるのは**構築**と**別名付け**だけ。
 //! - **コメントと文字列リテラル。** `lex` が潰すので、説明文に書いた例は違反にならない。
 
 mod common;
@@ -39,6 +45,79 @@ const NEEDLES: &[&str] = &[
     "ClientBuilder::new(",
     "ClientBuilder::default(",
 ];
+
+/// 別名を付けられると綴りで追えなくなる型。
+const ALIASABLE: &[&str] = &["Client", "ClientBuilder"];
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `at` から `ident` がちょうど 1 つの識別子（またはパス）として始まっているか。
+fn ident_starts_at(s: &str, at: usize, ident: &str) -> bool {
+    s[at..].starts_with(ident)
+        && s[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c))
+        && s[at + ident.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c))
+}
+
+/// `reqwest::Client` / `reqwest::ClientBuilder` に別名を与える宣言の位置。
+///
+/// `use` 項目は `;` までを 1 単位として見るので、`use reqwest::{\n Client as C,\n …\n};` の
+/// ように複数行へ折れていても拾える。型別名は `= reqwest::Client;` の形（直後が `::` なら
+/// 構築なので [`client_constructions`] の担当）で見る。
+fn reqwest_type_aliases(masked: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+
+    // `use …;` の中の `Client as` / `ClientBuilder as`
+    let mut from = 0usize;
+    while let Some(hit) = masked[from..].find("use") {
+        let at = from + hit;
+        from = at + 3;
+        if !ident_starts_at(masked, at, "use") {
+            continue;
+        }
+        let end = masked[at..]
+            .find(';')
+            .map(|i| at + i)
+            .unwrap_or(masked.len());
+        let item = &masked[at..end];
+        if !(0..item.len()).any(|i| ident_starts_at(item, i, "reqwest")) {
+            continue;
+        }
+        for name in ALIASABLE {
+            for i in 0..item.len() {
+                if ident_starts_at(item, i, name)
+                    && item[i + name.len()..].trim_start().starts_with("as ")
+                {
+                    out.push(at + i);
+                }
+            }
+        }
+    }
+
+    // `type X = reqwest::Client;`（構築ではなく型そのものへの別名）
+    for name in ALIASABLE {
+        let path = format!("reqwest::{name}");
+        for i in 0..masked.len() {
+            if ident_starts_at(masked, i, &path)
+                && masked[..i].trim_end().ends_with('=')
+                && !masked[i + path.len()..].starts_with("::")
+            {
+                out.push(i);
+            }
+        }
+    }
+
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 /// `masked` から違反位置を列挙する。`Client` の直前が識別子の一部なら別の型とみなす。
 fn client_constructions(masked: &str) -> Vec<usize> {
@@ -68,13 +147,17 @@ fn reqwest_clients_are_built_only_through_http_client() {
     for path in rust_files() {
         let relative = rel(&path);
         let src = std::fs::read_to_string(&path).expect("Rust ソースを読めない");
-        let hits = client_constructions(&lex(&src).masked);
+        let masked = lex(&src).masked;
+        let built = client_constructions(&masked);
         if relative == OWNER {
-            owner_seen = !hits.is_empty();
+            owner_seen = !built.is_empty();
             continue;
         }
-        for at in hits {
-            violations.push(format!("{}:{}", relative, line_of(&src, at)));
+        for at in built {
+            violations.push(format!("{}:{} — 直接構築", relative, line_of(&src, at)));
+        }
+        for at in reqwest_type_aliases(&masked) {
+            violations.push(format!("{}:{} — 別名付け", relative, line_of(&src, at)));
         }
     }
     // 例外に挙げた側が実際に組み立てていること。移動や改名でここが空になると、走査は
@@ -85,10 +168,47 @@ fn reqwest_clients_are_built_only_through_http_client() {
     );
     assert!(
         violations.is_empty(),
-        "`reqwest::Client` を直に組み立てている（ring provider の登録と接続の再試行が抜ける）。\
+        "`reqwest::Client` を共通入口の外で組み立て / 別名付けしている\
+         （ring provider の登録と接続の再試行が抜ける）。\
          `infrastructure::http_client::builder()` を通すこと:\n  {}",
         violations.join("\n  ")
     );
+}
+
+/// 別名走査の固定テスト。**挙げる形と通す形を両方**押さえる。
+#[test]
+fn the_scan_rejects_aliases_of_the_reqwest_constructor_types() {
+    for bad in [
+        "use reqwest::Client as HttpClient;",
+        "use reqwest::ClientBuilder as B;",
+        "use reqwest::{Client as HttpClient, Method};",
+        "use reqwest::{\n    Client as HttpClient,\n    Method,\n};",
+        "type HttpClient = reqwest::Client;",
+        "type B = reqwest::ClientBuilder;",
+    ] {
+        assert!(
+            !reqwest_type_aliases(&lex(bad).masked).is_empty(),
+            "挙げるべき別名を見逃した: {bad}"
+        );
+    }
+
+    for good in [
+        // 別名を作らない import
+        "use reqwest::{Method, RequestBuilder, StatusCode};",
+        "use reqwest::Method as M;",
+        // 型として名前を書くだけ（構築しない）
+        "pub struct S3Client {\n    http: reqwest::Client,\n}",
+        "fn b() -> reqwest::ClientBuilder { http_client::builder() }",
+        // 構築は client_constructions の担当。別名走査では挙げない。
+        "let c = reqwest::Client::new();",
+        // 別のクレート・別の型の別名
+        "use crate::infrastructure::webdav_filesystem::client::WebDavClient as Dav;",
+    ] {
+        assert!(
+            reqwest_type_aliases(&lex(good).masked).is_empty(),
+            "通すべき形を別名として挙げた: {good}"
+        );
+    }
 }
 
 /// 走査そのものの固定テスト。**挙げる形と通す形を両方**押さえる——挙げる側だけだと、
