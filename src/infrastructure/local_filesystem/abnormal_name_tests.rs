@@ -712,6 +712,43 @@ fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_n
     );
 }
 
+/// 祖先が異常名の宛先で、**隣のフォルダーを作りもしない**こと（#1720 / PR#1729 のレビュー P2）。
+///
+/// 隣を先に作っておくテストではこの穴を検出できない。`dest.exists()` も `create_dir_all` も
+/// 通常形式で解決するので、**隣がまだ無いとき**は「宛先が無い」と判定して隣の `dotdir\sub` を
+/// 作ってしまう——転送はしないのに、エラーになった操作が利用者のフォルダーツリーに
+/// 意図しないフォルダーを残す。
+#[test]
+fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_create_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, _) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+
+    let abnormal_parent = fixture::create_dir(tmp.path(), "dotdir.");
+    let dest = abnormal_parent.join("sub");
+    std::fs::create_dir(win32_path::exact_path(&dest)).expect("sub");
+    // 隣（`dotdir`）は**作らない**。ここが P2 の判別点。
+    let neighbour = tmp.path().join("dotdir");
+
+    let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
+
+    assert!(
+        matches!(result, Err(AppError::UnaddressableDestination(_))),
+        "転送されなかったことが返ること: {result:?}"
+    );
+    assert!(
+        !neighbour.exists(),
+        "隣のフォルダーを新規作成していないこと: {:?}",
+        fixture::real_names(tmp.path())
+    );
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "狙った宛先にも入っていないこと"
+    );
+}
+
 /// 複製も隣を掴まないこと（#1720）。
 ///
 /// 修正前は `Ok(())` を返し、できたファイルの**中身が隣のもの**だった（実測）。転送と違って

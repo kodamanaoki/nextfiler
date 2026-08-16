@@ -331,13 +331,6 @@ fn transfer_items(
                 return (Vec::new(), Err(e));
             }
 
-            if !dest.exists()
-                && let Err(e) = std::fs::create_dir_all(&dest)
-            {
-                log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
-                return (Vec::new(), Err(AppError::Io(e)));
-            }
-
             // **宛先も同じ解決を通る**（#1720）。祖先が異常名だと通常名前空間が末尾を落とし、
             // `dotdir.\sub` への転送が隣の `dotdir\sub` へ**着地して `Ok` を返す**（実測。#1719 で
             // 末尾ピリオドのフォルダーへ入れるようになったため UI から到達できる）。
@@ -348,6 +341,10 @@ fn transfer_items(
             //
             // 名指しするのは**宛先のフォルダー名**（転送元の名前ではない）。転送元と同じ文言に
             // すると、何ともないファイル名を見て同じ操作を繰り返すことになる。
+            //
+            // **下の `create_dir_all` より前に置くこと**（PR#1729 のレビュー P2）。`dest.exists()` も
+            // `create_dir_all` も通常形式で解決するので、隣がまだ無いときは「宛先が無い」と判定して
+            // **隣の `dotdir\sub` を作ってから**エラーを返すことになる——転送しないのに隣へ触る。
             if let Some(bad) = win32_path::first_shell_unaddressable_component(&dest) {
                 log::warn!("宛先をシェルで指せないため転送しない: {dest:?}");
                 return (
@@ -356,6 +353,13 @@ fn transfer_items(
                         bad.to_string_lossy().into_owned(),
                     )),
                 );
+            }
+
+            if !dest.exists()
+                && let Err(e) = std::fs::create_dir_all(&dest)
+            {
+                log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
+                return (Vec::new(), Err(AppError::Io(e)));
             }
 
             let dst_wide = to_wide(dest.as_os_str());
