@@ -133,10 +133,10 @@ pub unsafe fn open_path_in_background_tab(
         && let Some(pane) = state.ui.pane_manager.panes.get(pane_index)
         && let Some(found) = find_tab_at(pane, &path)
     {
-        // 切替はタブだけ。アクティブペインは動かさず、フォーカスも直前に持っていた側へ戻す
-        // （中クリックはツリーからも来る）。合流先が既にアクティブタブなら
+        // 切替はタブだけ。アクティブペインもフォーカスも動かさない（隠れる一覧が
+        // フォーカスを持っていたときだけ置き直す）。合流先が既にアクティブタブなら
         // `activate_tab` が何もしないので、見えている場所はそのまま。
-        unsafe { activate_tab(state, window, pane_index, found, TabFocus::Restore) };
+        unsafe { activate_tab(state, window, pane_index, found, TabFocus::KeepUnlessHidden) };
         return;
     }
 
@@ -182,12 +182,17 @@ fn find_tab_at(
 
 /// タブを切り替えたあと、キーボードフォーカスをどこへ置くか（[`activate_tab`]）。
 pub enum TabFocus {
-    /// そのペインのコンテンツビュー（一覧／ホーム）へ寄せる。`Ctrl+PageUp`/`PageDown` は
-    /// ツリーから押しても一覧へ移る従来どおりの挙動。
+    /// そのペインのコンテンツビュー（一覧／ホーム）へ**必ず**寄せる。`Ctrl+PageUp`/`PageDown`
+    /// はツリーから押しても一覧へ移る従来どおりの挙動。
     ContentView,
-    /// 直前にフォーカスを持っていた側（ツリー／一覧）へ戻す。既存タブへの合流（#1712）は
-    /// こちら——中クリックはツリーからも来るので、合流のたびに一覧へ引き寄せない。
-    Restore,
+    /// **隠れる側がフォーカスを持っていたときだけ**置き直す。既存タブへの合流（#1712）は
+    /// こちら。
+    ///
+    /// 中クリックはツリーやアドレス欄に手を置いたまま押せるので、合流のたびにフォーカスを
+    /// 一覧へ引き寄せない（新規タブを作る側は #1418 でフォーカスを触らないと決めてあり、
+    /// 合流だけ動くと同じ操作の結果が設定で変わる）。ただし**隠した窓がフォーカスを持ったまま
+    /// だとキー入力の宛先が消える**ので、そのときだけ新しいコンテンツビューへ移す。
+    KeepUnlessHidden,
 }
 
 /// `pane_index` のペインで `tab_index` のタブを表に出す。
@@ -224,6 +229,19 @@ pub unsafe fn activate_tab(
         return;
     }
 
+    // 「これから隠す側がフォーカスを持っているか」は**隠す前**に見る（[`TabFocus`]）。
+    // ホームビューはタブではなくペインが持つので、`home://` のタブから離れるときは
+    // そちらがフォーカス保持者になる。
+    let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+    let hiding_the_focus = !focused.0.is_null()
+        && (pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.get_handle())
+            == Some(focused)
+            || pane.home_view.as_ref().map(|hv| hv.handle()) == Some(focused));
+
     if let Some(lv) = &pane.active_tab().list_view {
         lv.set_visible(false);
     }
@@ -237,7 +255,10 @@ pub unsafe fn activate_tab(
     crate::presentation::windows::window_state::HomeController::sync(state, window, pane_index);
     match focus {
         TabFocus::ContentView => LayoutController::focus_content_view(state, pane_index),
-        TabFocus::Restore => LayoutController::restore_active_pane_focus(state),
+        TabFocus::KeepUnlessHidden if hiding_the_focus => {
+            LayoutController::focus_content_view(state, pane_index)
+        }
+        TabFocus::KeepUnlessHidden => {}
     }
 
     let _ = NavigationController::refresh_pane(state, pane_index, None);
