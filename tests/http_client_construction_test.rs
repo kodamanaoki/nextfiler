@@ -38,6 +38,9 @@
 //!   本体に対象型の綴りが 1 つも無い形（`let c: reqwest::Client = Default::default();`、
 //!   `fn make() -> reqwest::Client { Default::default() }`）は、生成側の綴りを数えても
 //!   捕まらない。**受け取る側が名乗っている**ことを手掛かりに、中身のほうを許可制にする。
+//!   関数・クロージャの判定は本体全体ではなく**実際に返される式**（`return X;` の X と
+//!   末尾式）で行う。本体のどこかに `.clone()` があれば通す、では `config.clone()` を
+//!   1 行挟むだけで抜けられる。
 //!
 //! # 何を対象にしないか
 //!
@@ -62,6 +65,8 @@
 //!   （`let c: reqwest::Client = make();`）だけは初期化子を許可制にして拾っている。
 //! - **マクロが生成するコード。** 展開後のトークンは走査に映らない。
 //! - **トレイト経由の間接生成。** `Box<dyn Fn() -> reqwest::Client>` を配って呼ぶ形など。
+//! - **返る式が `if` / `match` のブロックである本体。** 各腕までは追えないので、追えないものは
+//!   違反として挙げる（緑のまま見逃すより赤くする）。入口経由なら `return` で書けば通る。
 //!
 //! ここまで塞ぐには型情報を持つ lint（`dylint` 等）が要る。現状は「うっかり書く形」を全部
 //! 塞ぐことを目的にしていて、意図的な迂回を止める仕組みではない。
@@ -260,6 +265,52 @@ fn annotated_bindings_bypassing_the_entry(masked: &str) -> Vec<usize> {
     out
 }
 
+/// 本体から「返される式」の候補を取り出す。`return X;` の X と、末尾式。
+///
+/// `;` は入れ子の外側だけを数える（`{}` / `()` / `[]` の中の `;` は本体の区切りではない）。
+fn returned_expressions(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+
+    // `return X;`
+    let mut from = 0usize;
+    while let Some(hit) = body[from..].find("return") {
+        let at = from + hit;
+        from = at + "return".len();
+        if !ident_starts_at(body, at, "return") {
+            continue;
+        }
+        let rest = &body[at + "return".len()..];
+        let end = rest.find(';').unwrap_or(rest.len());
+        out.push(rest[..end].trim());
+    }
+
+    // 末尾式（外側の最後の `;` より後ろ）
+    let mut depth = 0usize;
+    let mut last_semi = None;
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => last_semi = Some(i),
+            _ => {}
+        }
+    }
+    let tail = match last_semi {
+        Some(i) => body[i + 1..].trim(),
+        None => body.trim(),
+    };
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// 返される式が共通入口を通っているか（既にあるクライアントの clone も可）。
+fn expression_uses_the_entry(expr: &str) -> bool {
+    let e = expr.trim();
+    e.contains("http_client::") || e.ends_with(".clone()")
+}
+
 /// 対象型を戻り値型に書いた関数・クロージャのうち、本体が**共通入口を経由していない**位置。
 ///
 /// `fn make() -> reqwest::Client { Default::default() }` は、対象型の直後が `{` なので
@@ -267,9 +318,13 @@ fn annotated_bindings_bypassing_the_entry(masked: &str) -> Vec<usize> {
 /// [`annotated_bindings_bypassing_the_entry`] にも掛からない。束縛と同じ考えで、
 /// **本体の側を許可制**にする。`|| -> reqwest::Client { … }` も `->` の形が同じなので入る。
 ///
-/// 本体の判定は綴りによる近似である。`http_client::` を通すのが本筋だが、既にある
-/// クライアントを配り直すだけの本体（`c.clone()`）も通す。どちらも無い本体は、新しく
-/// 作っているとみなして挙げる。
+/// 判定は本体全体ではなく**実際に返される式**に結び付ける。本体のどこかに `.clone()` が
+/// あれば通す、では `let _copy = config.clone(); Default::default()` が抜ける（設定値を
+/// clone しているだけで、返しているのは新しい Client）。返る式は `return X;` の X と末尾式
+/// で取り、そのすべてが `http_client::` を通っているか既存の clone であることを要求する。
+///
+/// 末尾式が `if` / `match` のようなブロックだと、この走査では中の各腕を追えない。**追えない
+/// ものは挙げる**（緑のまま見逃すより、赤くして人に見てもらうほうを選ぶ）。
 fn return_types_bypassing_the_entry(masked: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for name in ALIASABLE {
@@ -297,8 +352,9 @@ fn return_types_bypassing_the_entry(masked: &str) -> Vec<usize> {
             let Some(close) = matching_brace(masked, open) else {
                 continue;
             };
-            let body = &masked[open..close];
-            if !body.contains("http_client::") && !body.contains(".clone()") {
+            let body = &masked[open + 1..close];
+            let returned = returned_expressions(body);
+            if returned.is_empty() || !returned.iter().all(|e| expression_uses_the_entry(e)) {
                 out.push(at);
             }
         }
@@ -619,6 +675,12 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "fn make() -> reqwest::Client { Default::default() }",
         "fn make() -> reqwest::ClientBuilder { Default::default() }",
         "let f = || -> reqwest::Client { Default::default() };",
+        // 本体のどこかに `.clone()` / `http_client::` があるだけでは通さない。
+        // 返しているのは新しい Client で、clone しているのは設定値。
+        "fn make(config: &Config) -> reqwest::Client {\n    let _copy = config.clone();\n    Default::default()\n}",
+        "fn make() -> reqwest::Client {\n    let _warm = http_client::new_client();\n    Default::default()\n}",
+        // `return` で返す側も見る
+        "fn make() -> reqwest::Client {\n    if x {\n        return Default::default();\n    }\n    http_client::new_client()\n}",
     ] {
         let masked = lex(bad).masked;
         let mut hits = client_constructions(&masked);
@@ -639,6 +701,9 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "let b: reqwest::ClientBuilder = http_client::builder().timeout(t);",
         // 既にあるクライアントを配り直すだけの本体
         "fn share(&self) -> reqwest::Client { self.http.clone() }",
+        // 手前に別の処理があっても、返す式が入口経由なら通す
+        "fn client() -> reqwest::Client {\n    let _ = warm_up();\n    http_client::new_client()\n}",
+        "fn client() -> reqwest::Client {\n    if x {\n        return http_client::new_client();\n    }\n    self.http.clone()\n}",
         // 本体の無いシグネチャ
         "trait T {\n    fn client(&self) -> reqwest::Client;\n}",
     ] {
