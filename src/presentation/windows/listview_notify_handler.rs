@@ -457,6 +457,14 @@ fn handle_middle_click(state: &mut WindowState, window: HWND, pane_index: usize)
 /// 対象は `Directory` の行だけ。`..`（`ParentDir`）は「開く場所」ではなく移動操作、書庫
 /// （`Archive`）は進入に `enter_archive` の解決が要るので、どちらもこの 1 行導出には乗せない。
 /// パスの導出は `VirtualPath::child_for_listing_item`（#485 で一本化された単一ソース）。
+///
+/// **検索結果（`search://`）だけは行の実体パスを直接使う。** 検索の行は「現在地の子」ではなく
+/// 任意の場所にある実体で、`child_for_listing_item` の「絶対パスならそのまま」は
+/// `Path::is_absolute()` 判定——ローカルの `C:\…` は通るが、**クラウド基底の検索（#652）で
+/// 行が持つ URL やフラット ID は相対名として扱われ** `Search::join` →
+/// `base.join(表示名)` へ落ちる。`/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit`
+/// を開き、Google Drive / Box では表示名を file_id として積んだ無効なパスになる。
+/// `IDM_FILE_OPEN`（`NavigationHandler::open_focused_item`）が既に採っているのと同じ形。
 pub(crate) fn new_tab_target_at(
     state: &WindowState,
     pane_index: usize,
@@ -477,13 +485,15 @@ pub(crate) fn new_tab_target_at(
     if item.file_type != crate::domain::FileType::Directory {
         return None;
     }
-    Some(
-        state.ui.pane_manager.panes[pane_index]
-            .active_tab()
-            .navigator
-            .get_current_path()
-            .child_for_listing_item(&item.path.to_string_lossy(), &item.name),
-    )
+    let current = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .navigator
+        .get_current_path();
+    let raw = item.path.to_string_lossy();
+    if current.is_search() {
+        return Some(VirtualPath::from_string(&raw));
+    }
+    Some(current.child_for_listing_item(&raw, &item.name))
 }
 
 /// アクティブタブのフォーカス行を「新しいタブで開く」対象として解決する（#1418）。
@@ -820,6 +830,96 @@ mod tests {
             state.ui.pane_manager.panes[0].tabs.len(),
             1,
             "合成リスティングではタブを増やさない"
+        );
+    }
+
+    /// 一覧の現在地と、`path` を持つフォルダー行 1 件を据える（検索結果の検証用）。
+    fn attach_listing_at(
+        state: &mut WindowState,
+        current: VirtualPath,
+        name: &str,
+        path: &str,
+    ) -> Arc<Mutex<Option<usize>>> {
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(current);
+        let hit = FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        attach_list(state, vec![hit])
+    }
+
+    /// **クラウド基底の検索結果（#652）では行の実体パスをそのまま使う**（PR#1710 レビュー P2）。
+    ///
+    /// `child_for_listing_item` の「絶対パスならそのまま」は `Path::is_absolute()` 判定なので、
+    /// URL 形式の行は相対名として扱われ `Search::join` → `base.join(表示名)` へ落ちる。基点
+    /// `/Work` の検索で `/Work/Sub/Hit` を見つけたのに `/Work/Hit` を開いてしまう型の取り違え。
+    #[test]
+    fn middle_clicking_a_cloud_search_hit_opens_the_row_location() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let base = VirtualPath::from_string("https://www.dropbox.com/home/Work");
+        let pending = attach_listing_at(
+            &mut state,
+            VirtualPath::Search {
+                base: Box::new(base.clone()),
+                query: SearchQuery::new("Hit"),
+            },
+            "Hit",
+            "https://www.dropbox.com/home/Work/Sub/Hit",
+        );
+        *pending.lock().unwrap() = Some(0);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        let opened = state.ui.pane_manager.panes[0].tabs[1]
+            .navigator
+            .get_current_path()
+            .clone();
+        assert_eq!(
+            opened,
+            VirtualPath::from_string("https://www.dropbox.com/home/Work/Sub/Hit"),
+            "検索結果の行が指す実体（サブフォルダー配下）を開くべき。base への連結へ落ちると \
+             `.../Work/Hit` になる"
+        );
+        assert_ne!(
+            opened,
+            base.join("Hit"),
+            "基点への連結（`Search::join`）に落ちている"
+        );
+    }
+
+    /// ローカル基底の検索も同じ 1 本の規則で通る（従来は `Path::is_absolute()` 側で通っていた）。
+    #[test]
+    fn middle_clicking_a_local_search_hit_opens_the_row_location() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let pending = attach_listing_at(
+            &mut state,
+            VirtualPath::Search {
+                base: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\Work"))),
+                query: SearchQuery::new("Hit"),
+            },
+            "Hit",
+            r"C:\Work\Sub\Hit",
+        );
+        *pending.lock().unwrap() = Some(0);
+
+        send(&mut state, ILVN_MIDDLE_CLICK);
+
+        assert_eq!(
+            state.ui.pane_manager.panes[0].tabs[1]
+                .navigator
+                .get_current_path(),
+            &VirtualPath::from_physical(PathBuf::from(r"C:\Work\Sub\Hit"))
         );
     }
 
