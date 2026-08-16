@@ -93,9 +93,13 @@ pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppErro
     let parent = path
         .parent()
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string().into()))?;
-    // 値は使わないが、末尾が名前であることの検査はここで済ませる（`C:\foo\..` 等を弾く）。
-    path.file_name()
-        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string().into()))?;
+    // 末尾が名前であることの検査（`C:\foo\..` 等を弾く）。衝突エラーの表示にも使うので、
+    // 2 度導出せず**ここで 1 回だけ**取って持っておく。
+    let name = path
+        .file_name()
+        .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string().into()))?
+        .to_string_lossy()
+        .into_owned();
 
     // 中間ディレクトリを std::fs::create_dir_all で作成する
     if !parent.exists() {
@@ -105,12 +109,7 @@ pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppErro
     std::fs::create_dir(&path).map_err(|e| match e.kind() {
         // 「既に在る」は続行不能ではないので、生の OS メッセージではなく専用の型へ写す
         // （`Recoverable` ＝ エラートースト。旧実装との差は上のドキュメントを参照）。
-        std::io::ErrorKind::AlreadyExists => AppError::AlreadyExists(
-            path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        std::io::ErrorKind::AlreadyExists => AppError::AlreadyExists(name),
         _ => AppError::Io(e),
     })?;
     Ok(path)
