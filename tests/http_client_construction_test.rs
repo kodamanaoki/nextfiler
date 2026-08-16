@@ -121,6 +121,71 @@ fn reqwest_branch(item: &str, at: usize) -> Option<(usize, usize)> {
     Some((p, item.len()))
 }
 
+/// `type` 項目の RHS（`=` から `;` まで）。`=` は総称引数の中のもの（`<T = u8>`、
+/// `<Item = u8>`）と `->` を避けて、外側の 1 つ目だけを取る。
+fn type_alias_rhs(item: &str) -> Option<&str> {
+    let mut angle = 0usize;
+    let bytes: Vec<char> = item.chars().collect();
+    let mut byte_at = 0usize;
+    for (idx, c) in bytes.iter().enumerate() {
+        match c {
+            '<' => angle += 1,
+            '>' => {
+                // `->` の `>` は総称の閉じではない
+                if idx == 0 || bytes[idx - 1] != '-' {
+                    angle = angle.saturating_sub(1);
+                }
+            }
+            '=' if angle == 0 => {
+                let prev = if idx == 0 { ' ' } else { bytes[idx - 1] };
+                let next = *bytes.get(idx + 1).unwrap_or(&' ');
+                if !matches!(prev, '!' | '<' | '>' | '=') && !matches!(next, '=' | '>') {
+                    return Some(&item[byte_at + c.len_utf8()..]);
+                }
+            }
+            _ => {}
+        }
+        byte_at += c.len_utf8();
+    }
+    None
+}
+
+/// RHS が**まるごと**対象型かどうか。`::` 前置と括弧は剥がしてから見る。
+///
+/// `Option<reqwest::Client>` のように包まれた形は、別名越しに `X::new()` で構築できないので
+/// 対象にしない。**別名がそのまま構築子として使える形だけ**を禁じる。
+fn rhs_is_constructor_type(rhs: &str) -> bool {
+    let mut s: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
+    while s.starts_with('(') && s.ends_with(')') {
+        s = s[1..s.len() - 1].to_string();
+    }
+    let s = s.strip_prefix("::").unwrap_or(&s);
+    ALIASABLE.iter().any(|name| s == format!("reqwest::{name}"))
+}
+
+/// `type X = reqwest::Client;` の形の別名の位置（`type` の位置で返す）。
+fn constructor_type_aliases(masked: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(hit) = masked[from..].find("type") {
+        let at = from + hit;
+        from = at + "type".len();
+        if !ident_starts_at(masked, at, "type") {
+            continue;
+        }
+        let end = masked[at..]
+            .find(';')
+            .map(|i| at + i)
+            .unwrap_or(masked.len());
+        if let Some(rhs) = type_alias_rhs(&masked[at..end])
+            && rhs_is_constructor_type(rhs)
+        {
+            out.push(at);
+        }
+    }
+    out
+}
+
 /// 構築の材料を名前で持ち込む宣言の位置。
 ///
 /// 拾うのは 3 つ。いずれも **reqwest に錨を打つ**ので、他クレートの `Client` は巻き込まない。
@@ -184,17 +249,7 @@ fn reqwest_constructor_imports(masked: &str) -> Vec<usize> {
     }
 
     // `type X = reqwest::Client;`（構築ではなく型そのものへの別名）
-    for name in ALIASABLE {
-        let path = format!("reqwest::{name}");
-        for i in 0..masked.len() {
-            if ident_starts_at(masked, i, &path)
-                && masked[..i].trim_end().ends_with('=')
-                && !masked[i + path.len()..].starts_with("::")
-            {
-                out.push(i);
-            }
-        }
-    }
+    out.extend(constructor_type_aliases(masked));
 
     out.sort_unstable();
     out.dedup();
@@ -280,9 +335,14 @@ fn the_scan_rejects_named_imports_of_the_reqwest_constructor_types() {
         // crate 自体への別名。`use http::Client as HttpClient;` の 1 段目になる。
         "use reqwest as http;",
         "use reqwest::{self as http};",
-        // 型別名
+        // 型別名。`=` の直後だけを見ると、絶対パスや括弧で表記を変えるだけで抜けられる。
         "type HttpClient = reqwest::Client;",
         "type B = reqwest::ClientBuilder;",
+        "type HttpClient = ::reqwest::Client;",
+        "type HttpClient = (reqwest::Client);",
+        "type B = ((::reqwest::ClientBuilder));",
+        "type HttpClient =\n    reqwest::Client;",
+        "pub type HttpClient = ::reqwest::Client;",
         // 別 root と混ざっていても、reqwest の枝なら挙げる
         "use {crate::foo::Bar, reqwest::Client as HttpClient};",
         // 入れ子の枝の中でも挙げる
@@ -310,6 +370,13 @@ fn the_scan_rejects_named_imports_of_the_reqwest_constructor_types() {
         "use {crate::foo::Client as DomainClient, reqwest::Method};",
         "use {reqwest::Method, crate::foo::ClientBuilder as DomainBuilder};",
         "type Dav = crate::infrastructure::webdav_filesystem::client::WebDavClient;",
+        // 包まれた形は別名越しに構築できない（`MaybeClient::new()` は Client を作らない）
+        "type MaybeClient = Option<reqwest::Client>;",
+        "type Pair = (reqwest::Client, reqwest::Method);",
+        "type R = std::result::Result<reqwest::Response, AppError>;",
+        // 総称の既定値や `->` があっても RHS の切り出しを誤らない
+        "type Boxed<T = u8> = Box<dyn Iterator<Item = T>>;",
+        "type F = fn(u8) -> reqwest::Method;",
         // 名前に reqwest を含むだけの別モジュール
         "use crate::reqwest_helpers::Client as C;",
     ] {
@@ -329,6 +396,9 @@ fn the_scan_closes_two_step_aliases() {
     for bypass in [
         "use reqwest::Client;\ntype HttpClient = Client;\nlet c = HttpClient::new();",
         "use reqwest as http;\nuse http::Client as HttpClient;\nlet c = HttpClient::new();",
+        // import を経ずに、型別名だけで材料を作る形
+        "type HttpClient = ::reqwest::Client;\nlet c = HttpClient::new();",
+        "type HttpClient = (reqwest::Client);\nlet c = HttpClient::new();",
     ] {
         let masked = lex(bypass).masked;
         assert!(
