@@ -10,7 +10,10 @@
 
 use super::*;
 use crate::presentation::paint::fill_translucent;
-use windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT;
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DRAW_TEXT_FORMAT, ExtSelectClipRgn, GetUpdateRgn, HRGN, NULLREGION, RGN_AND,
+    RectInRegion,
+};
 
 /// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
 ///
@@ -439,18 +442,83 @@ fn touches(item: Rect, dirty: RECT, bleed: i32) -> bool {
         && item.y + item.height + bleed > dirty.top
 }
 
+/// このコマで描く範囲（#1660 / #1695）。外接矩形と、**実際の更新領域**の対。
+///
+/// `ps.rcPaint` は更新領域の外接矩形でしかない。1 か所しか無効化しないコマ（#1660 の hover・
+/// #1661 のスクロール帯）ではそれで十分だったが、**離れた 2 か所を無効化するコマ**——
+/// スクロールで露出した帯（全幅・薄い）と、選択が変わったセル（狭い・離れた位置）——では、
+/// 外接矩形が両者の間を全部飲み込む。グリッドの実測で、1 打鍵ぶんの更新が 45 セル・29ms に
+/// 膨らんでいた（本来は 3 セル）。
+///
+/// そこで項目を飛ばす判定（[`PaintArea::touches`]）とバックバッファのクリップは**実領域**で
+/// 行い、外接矩形は「必ず領域を覆う」性質が要る用途——背景の `FillRect` と最後の `BitBlt`——
+/// だけに使う。
+pub(super) struct PaintArea {
+    /// 更新領域の外接矩形（クライアント矩形で切り詰め済み）。
+    bounds: RECT,
+    /// 実際の更新領域（クライアント座標）。取得できなければ `None` で、外接矩形と同じ扱い
+    /// ＝ #1660 までの挙動へ落ちる（描きすぎる側なので表示は変わらない）。
+    region: Option<HRGN>,
+}
+
+impl PaintArea {
+    /// 外接矩形。
+    fn bounds(&self) -> RECT {
+        self.bounds
+    }
+
+    /// 項目の矩形 `item`（`bleed` の余裕つき）がこのコマの更新領域に掛かるか。
+    ///
+    /// 外接矩形で先に落としてから領域へ問う（`RectInRegion` は矩形比較より高いので、
+    /// 大多数を占める「範囲外」を安く弾く）。
+    fn touches(&self, item: Rect, bleed: i32) -> bool {
+        if !touches(item, self.bounds, bleed) {
+            return false;
+        }
+        let Some(region) = self.region else {
+            return true;
+        };
+        let rect = RECT {
+            left: item.x - bleed,
+            top: item.y - bleed,
+            right: item.x + item.width + bleed,
+            bottom: item.y + item.height + bleed,
+        };
+        unsafe { RectInRegion(region, &rect).as_bool() }
+    }
+
+    /// バックバッファ `hdc` をこのコマの範囲へクリップする。
+    ///
+    /// **クリップを解いた後は必ず掛け直す**（`SelectClipRgn(None)` は更新矩形のクリップまで
+    /// 外す, #1660）。呼ぶのは 2 か所で、どちらもこの関数を通す。
+    fn clip(&self, hdc: windows::Win32::Graphics::Gdi::HDC) {
+        unsafe {
+            IntersectClipRect(
+                hdc,
+                self.bounds.left,
+                self.bounds.top,
+                self.bounds.right,
+                self.bounds.bottom,
+            );
+            if let Some(region) = self.region {
+                ExtSelectClipRgn(hdc, Some(region), RGN_AND);
+            }
+        }
+    }
+}
+
 /// 表示順 `index` の項目を今回のコマで描くか（#1660）。
 ///
 /// **門番はここ 1 か所だけ。** 描画はバックプレート（GDI+ のパス 1）と中身（GDI のパス 2）で
 /// 同じ範囲を 2 周するので、判定を 2 か所に書くと片方だけ外れたときに「面は出ているのに文字が
 /// 消える」形で壊れ、しかもどちらの検査も緑のまま通る。
-fn item_touches(state: &ViewState, index: usize, dirty: RECT) -> bool {
+fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
     let rect = if state.mode == ViewMode::Grid {
         state.layouter.cell_rect(index)
     } else {
         state.layouter.row_rect(index)
     };
-    rect.is_some_and(|r| touches(r, dirty, overlay_bleed(state.dpi)))
+    rect.is_some_and(|r| area.touches(r, overlay_bleed(state.dpi)))
 }
 
 /// 既存画素をずらすスクロール（#1661）から外す状況。
@@ -576,13 +644,23 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         let width = client.right;
         let height = client.bottom;
 
+        // 実際の更新領域は `BeginPaint` が検証（＝消去）してしまうので、その前に控える（#1695）。
+        let region = CreateRectRgn(0, 0, 0, 0);
+        // `NULLREGION`(1) / `ERROR`(0) は「使える領域が無い」。そのときは外接矩形へ落とす。
+        let has_region = GetUpdateRgn(hwnd, region, false).0 > NULLREGION.0;
+
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         // 更新矩形が空なら描くものが無い（`EndPaint` だけは必ず呼ぶ）。
-        if let Some(dirty) = dirty_rect(ps.rcPaint, client) {
-            paint_dirty(hwnd, state, hdc, dirty, width, height);
+        if let Some(bounds) = dirty_rect(ps.rcPaint, client) {
+            let area = PaintArea {
+                bounds,
+                region: has_region.then_some(region),
+            };
+            paint_dirty(hwnd, state, hdc, &area, width, height);
         }
         let _ = EndPaint(hwnd, &ps);
+        let _ = DeleteObject(region.into());
     }
 }
 
@@ -591,17 +669,18 @@ fn paint_dirty(
     hwnd: HWND,
     state: &ViewState,
     hdc: windows::Win32::Graphics::Gdi::HDC,
-    dirty: RECT,
+    area: &PaintArea,
     width: i32,
     height: i32,
 ) {
+    let dirty = area.bounds();
     unsafe {
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width.max(1), height.max(1));
         let old_bmp = SelectObject(mem_dc, bmp.into());
-        // バックバッファ全体のうち、これから触るのは更新矩形だけ。外は未初期化のまま残るので、
-        // 転送も同じ矩形に限る（下の `BitBlt`）。
-        IntersectClipRect(mem_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        // バックバッファ全体のうち、これから触るのは更新領域だけ。外は未初期化のまま残るので、
+        // 転送は外接矩形に限る（下の `BitBlt`）。
+        area.clip(mem_dc);
 
         // 背景（更新矩形のぶんだけ）。
         let bg_brush = CreateSolidBrush(state.palette.bg);
@@ -623,9 +702,9 @@ fn paint_dirty(
         IntersectClipRect(mem_dc, 0, header_h, width, height);
         // グリッド（#535）は多列セル描画へ分岐。それ以外は行ベース描画。
         if state.mode == ViewMode::Grid {
-            draw_grid(mem_dc, state, has_focus, dirty);
+            draw_grid(mem_dc, state, has_focus, area);
         } else {
-            draw_rows(mem_dc, state, has_focus, dirty);
+            draw_rows(mem_dc, state, has_focus, area);
         }
         // 行が 1 件も無いときは「なぜ空なのか」を中央へ描く（#897）。行と同じクリップ内で
         // 描き、ヘッダーへはみ出さないようにする。行があれば内部で早期 return する。
@@ -640,10 +719,10 @@ fn paint_dirty(
         // ラバーバンド（#838）の選択矩形は行の上に重ねる。ヘッダーへはみ出さないよう、行と同じ
         // クリップの内側で描く。
         draw_rubber_band(mem_dc, state);
-        // 行のクリップを解く。`SelectClipRgn(None)` は**更新矩形のクリップまで外す**ので、
+        // 行のクリップを解く。`SelectClipRgn(None)` は**更新領域のクリップまで外す**ので、
         // 掛け直してから続きを描く（#1660）。
         SelectClipRgn(mem_dc, None);
-        IntersectClipRect(mem_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        area.clip(mem_dc);
 
         // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
         draw_drop_highlight(mem_dc, state, width, height);
@@ -832,7 +911,7 @@ fn draw_row_backplates(
     has_focus: bool,
     first: usize,
     last: usize,
-    dirty: RECT,
+    area: &PaintArea,
 ) {
     // 選択・hover の配色: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
     // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
@@ -889,7 +968,7 @@ fn draw_row_backplates(
         let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
 
         for index in first..last {
-            if !item_touches(state, index, dirty) {
+            if !item_touches(state, index, area) {
                 continue;
             }
             let Some(row_rect) = state.layouter.row_rect(index) else {
@@ -982,7 +1061,7 @@ fn draw_group_headers(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
     has_focus: bool,
-    dirty: RECT,
+    area: &PaintArea,
 ) {
     let Some(model) = state.model.as_deref() else {
         return;
@@ -1006,15 +1085,14 @@ fn draw_group_headers(
                 continue;
             };
             // 見出しは列の合計幅ではなく**クライアント幅いっぱい**に描く（区切り線・フォーカス
-            // 枠）ので、更新矩形に掛かるかもその幅で測る（#1660）。項目と違い枠の外へはみ出す
+            // 枠）ので、更新領域に掛かるかもその幅で測る（#1660）。項目と違い枠の外へはみ出す
             // ものは無いので余裕は 0。
-            if !touches(
+            if !area.touches(
                 Rect {
                     x: 0,
                     width: state.client_width,
                     ..rect
                 },
-                dirty,
                 0,
             ) {
                 continue;
@@ -1075,7 +1153,7 @@ fn draw_rows(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
     has_focus: bool,
-    dirty: RECT,
+    area: &PaintArea,
 ) {
     let Some(model) = state.model.as_deref() else {
         return;
@@ -1083,10 +1161,10 @@ fn draw_rows(
     let (first, last) = state.layouter.visible_range();
 
     // パス 1: GDI+ で背景・枠を（更新矩形に掛かる行だけ）描き切る（GDI と混ぜられないため）。
-    draw_row_backplates(hdc, state, has_focus, first, last, dirty);
+    draw_row_backplates(hdc, state, has_focus, first, last, area);
 
     // グループ見出し（#880）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
-    draw_group_headers(hdc, state, has_focus, dirty);
+    draw_group_headers(hdc, state, has_focus, area);
 
     // パス 2: 以降は GDI のみ。チェックボックス／展開トグル・アイコン・文字を描く。
     unsafe {
@@ -1100,7 +1178,7 @@ fn draw_rows(
 
         for index in first..last {
             // 更新矩形に掛からない行は `data()` を引く前に飛ばす（#1660）。
-            if !item_touches(state, index, dirty) {
+            if !item_touches(state, index, area) {
                 continue;
             }
             let Some(row_rect) = state.layouter.row_rect(index) else {
@@ -1258,7 +1336,7 @@ fn draw_grid(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
     has_focus: bool,
-    dirty: RECT,
+    area: &PaintArea,
 ) {
     let Some(model) = state.model.as_deref() else {
         return;
@@ -1266,17 +1344,17 @@ fn draw_grid(
     let (first, last) = state.layouter.visible_range();
 
     // パス 1: GDI+ で選択/hover/フォーカスのバックプレートを描き切る（GDI と混ぜられない）。
-    draw_grid_backplates(hdc, state, has_focus, first, last, dirty);
+    draw_grid_backplates(hdc, state, has_focus, first, last, area);
 
     // グループ見出し（#1291）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
     // 詳細表示と同じ関数を通す＝見出しの見た目は表示モードによらず同じになる。
-    draw_group_headers(hdc, state, has_focus, dirty);
+    draw_group_headers(hdc, state, has_focus, area);
 
     // パス 2: 以降は GDI。サムネイル/大アイコンとラベル。
     for index in first..last {
         // 更新矩形に掛からないセルは `data()` を引く前に飛ばす（#1660）。ラベルの実描画が
         // 1 セル 68〜204µs（#1651 実測）なので、ここを通す/通さないが 1 コマの大半を決める。
-        if !item_touches(state, index, dirty) {
+        if !item_touches(state, index, area) {
             continue;
         }
         let Some(cell) = state.layouter.cell_rect(index) else {
@@ -1297,7 +1375,7 @@ fn draw_grid_backplates(
     has_focus: bool,
     first: usize,
     last: usize,
-    dirty: RECT,
+    area: &PaintArea,
 ) {
     let sel_bg = if has_focus {
         state.palette.sel_bg
@@ -1332,7 +1410,7 @@ fn draw_grid_backplates(
         let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
 
         for index in first..last {
-            if !item_touches(state, index, dirty) {
+            if !item_touches(state, index, area) {
                 continue;
             }
             let Some(cell) = state.layouter.cell_rect(index) else {
@@ -2045,13 +2123,14 @@ fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        BackplateColors, Rect, ScrollGuards, ScrollShift, dim_toward, dirty_rect,
+        BackplateColors, PaintArea, Rect, ScrollGuards, ScrollShift, dim_toward, dirty_rect,
         fit_name_for_width, grid_label_format, grid_overlay_rect, overlay_badge_rect,
         overlay_bleed, overlay_step, scroll_shift, touches,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
     use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::CreateRectRgn;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_WORDBREAK, DeleteDC,
         DeleteObject, HDC, HGDIOBJ, SelectObject,
@@ -2396,6 +2475,55 @@ mod tests {
             top: 10,
             right: 20,
             bottom: 20,
+        }
+    }
+
+    /// 離れた 2 か所を無効化したコマでは、**外接矩形に入るだけ**の項目は描かない（#1695）。
+    ///
+    /// スクロールで露出した帯（全幅・薄い）と、選択が変わったセル（狭い・離れた位置）を
+    /// 同じコマで無効化する形。外接矩形だけで判定していた頃は、間に挟まれた項目まで
+    /// 描き直していた（グリッドの実測で 3 セルのはずが 45 セル）。
+    #[test]
+    fn an_item_inside_the_bounds_but_outside_the_region_is_skipped() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 400,
+        };
+        // 上端の帯（0..400 x 0..50）と、左下のセル（0..50 x 350..400）。
+        let between = item(100, 175);
+        unsafe {
+            let region = CreateRectRgn(0, 0, 400, 50);
+            let cell = CreateRectRgn(0, 350, 50, 400);
+            windows::Win32::Graphics::Gdi::CombineRgn(
+                Some(region),
+                Some(region),
+                Some(cell),
+                windows::Win32::Graphics::Gdi::RGN_OR,
+            );
+            let area = PaintArea {
+                bounds,
+                region: Some(region),
+            };
+            // 帯・セルに掛かる項目は描く。
+            assert!(area.touches(item(100, 0), 0), "露出した帯の項目");
+            assert!(area.touches(item(0, 350), 0), "選択が変わったセル");
+            // 外接矩形の内側だが領域の外＝描かない。
+            assert!(!area.touches(between, 0), "帯とセルの間の項目");
+            // 余裕（隅バッジ）は領域の判定にも効く。
+            assert!(area.touches(item(100, 51), 25), "帯へはみ出す項目");
+
+            // 領域を持たない（`GetUpdateRgn` が使えなかった）ときは外接矩形へ落ちる
+            // ＝ #1660 までの挙動。同じ項目を描いてしまう側なので表示は変わらない。
+            let bounds_only = PaintArea {
+                bounds,
+                region: None,
+            };
+            assert!(bounds_only.touches(between, 0));
+
+            let _ = DeleteObject(region.into());
+            let _ = DeleteObject(cell.into());
         }
     }
 

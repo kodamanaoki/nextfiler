@@ -34,6 +34,111 @@ pub struct SelectionSnapshot {
     pub anchor: Option<usize>,
 }
 
+/// 表示が変わった項目を index で数え上げる上限（#1695）。超えたら [`ItemChanges::Full`] へ倒す。
+///
+/// 目安は「4K 最大化で見えている項目数」（詳細 60 行 / グリッド 150 セル）。無効化した矩形の
+/// **外接矩形**が `WM_PAINT` の `ps.rcPaint` になるため、離れた項目を数十件も積むと結局
+/// クライアント全面を描くことになり、絞る意味が無くなる。上限で倒しておけば、そこから先は
+/// 領域演算のぶんだけ全面より高くつく、ということも起きない。
+const MAX_CHANGED_ITEMS: usize = 64;
+
+/// 選択・フォーカス・チェックの変更で**表示が変わった項目**（#1695）。
+///
+/// [`SelectionManager::track_changes`] から [`SelectionManager::take_changes`] までの間に
+/// 触れた表示順 index を集めたもの。ビューはこれを見て、全面ではなく項目の矩形だけを
+/// 無効化する。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ItemChanges {
+    /// 表示は変わっていない（再描画不要）。
+    #[default]
+    None,
+    /// この表示順 index の項目だけが変わった（昇順・重複なし）。
+    Items(Vec<usize>),
+    /// 全面を描き直す（[`MAX_CHANGED_ITEMS`] 超過・構造変更）。
+    Full,
+}
+
+/// 表示が変わった項目の記録（#1695）。
+///
+/// **絞ってよいかを決める門番はここ 1 か所だけ。** 記録を [`SelectionManager`] の各ミューテーター
+/// へ寄せてあるのは、「どの項目の見た目が変わるか」を知っているのがそこだからで、
+/// [`controller`](crate::presentation::itemviews::controller) の分岐ごとに書き起こすと、分岐を
+/// 足した人が記録し忘れても**画面に古いハイライトが残るだけ**で検査は緑のまま通る。
+#[derive(Debug, Default)]
+struct ChangeLog {
+    /// 記録中か。入力経路（[`SelectionManager::track_changes`]）だけが立てる。既定は OFF で、
+    /// 一括マークのような全面再描画で足りる経路に費用を掛けない。
+    tracking: bool,
+    /// 触れた表示順 index。
+    items: std::collections::BTreeSet<usize>,
+    /// 上限を超えた（＝全面へ倒す）。
+    overflow: bool,
+}
+
+impl ChangeLog {
+    /// 項目 `index` の表示が変わったと記録する。
+    fn mark(&mut self, index: usize) {
+        if !self.tracking || self.overflow {
+            return;
+        }
+        self.items.insert(index);
+        if self.items.len() > MAX_CHANGED_ITEMS {
+            self.mark_full();
+        }
+    }
+
+    /// フォーカスのように `Option` で持つ位置を記録する。
+    fn mark_opt(&mut self, index: Option<usize>) {
+        if let Some(index) = index {
+            self.mark(index);
+        }
+    }
+
+    /// `len` 件の集合をまとめて記録する。
+    ///
+    /// **件数を先に見て倒す。** 10 万件を全選択した状態からの単独選択のように、記録する側が
+    /// 上限を大きく超えることは普通に起きる。`mark` の中で気付く形だと、そこまでの走査
+    /// （`BTreeSet` の全周）が 1 打鍵ごとに乗ってしまう。
+    fn mark_all(&mut self, len: usize, indices: impl IntoIterator<Item = usize>) {
+        if !self.tracking || self.overflow {
+            return;
+        }
+        if len > MAX_CHANGED_ITEMS {
+            self.mark_full();
+            return;
+        }
+        for index in indices {
+            self.mark(index);
+        }
+    }
+
+    /// `lo..=hi` の連続範囲を記録する。
+    fn mark_range(&mut self, lo: usize, hi: usize) {
+        self.mark_all(hi + 1 - lo, lo..=hi);
+    }
+
+    /// 全面へ倒す。以後の記録は積まない（積んでも使わないため捨てる）。
+    fn mark_full(&mut self) {
+        if !self.tracking {
+            return;
+        }
+        self.overflow = true;
+        self.items.clear();
+    }
+
+    /// 記録を [`ItemChanges`] として取り出す。
+    fn take(&mut self) -> ItemChanges {
+        let log = std::mem::take(self);
+        if log.overflow {
+            ItemChanges::Full
+        } else if log.items.is_empty() {
+            ItemChanges::None
+        } else {
+            ItemChanges::Items(log.items.into_iter().collect())
+        }
+    }
+}
+
 /// 行の選択・フォーカス・チェック状態を保持する。インデックスは表示順の 0 始まり連番。
 #[derive(Debug, Default)]
 pub struct SelectionManager {
@@ -66,6 +171,8 @@ pub struct SelectionManager {
     /// 件数の比較では足りず、この 2 メソッドを通す規約にしているのは、**並びを変える側に「通知を
     /// 覚える」責務を持たせない**ため。経路が増えても、選択を追従させるためにどのみちここを通る。
     structure_epoch: u64,
+    /// 表示が変わった項目の記録（#1695）。[`Self::track_changes`] を呼んだ間だけ集まる。
+    changes: ChangeLog,
 }
 
 impl SelectionManager {
@@ -98,6 +205,23 @@ impl SelectionManager {
         self.structure_epoch
     }
 
+    /// 表示が変わった項目の記録を始める（#1695）。それまでの記録は捨てる。
+    ///
+    /// 入力 1 回ぶんを囲って使う（[`ItemListController`](crate::presentation::itemviews::controller::ItemListController)
+    /// の `on_*`）。囲いの外では記録しないので、一括マークや差分適用のように全面再描画で足りる
+    /// 経路には費用が乗らず、記録が持ち越されることもない。
+    pub fn track_changes(&mut self) {
+        self.changes = ChangeLog {
+            tracking: true,
+            ..ChangeLog::default()
+        };
+    }
+
+    /// [`Self::track_changes`] 以降に表示が変わった項目を取り出し、記録を終える（#1695）。
+    pub fn take_changes(&mut self) -> ItemChanges {
+        self.changes.take()
+    }
+
     /// 並びが変わったことを記録する。[`Self::set_count`] / [`Self::remap`] から呼ぶ。
     ///
     /// `epoch` と同じく、実際に並びが変わったかは見ずに常に進める（保守的側に倒す）。取りこぼすと
@@ -111,6 +235,8 @@ impl SelectionManager {
     /// 一覧の差し替え時に呼ぶ。フォーカス・アンカー・各集合のうち新しい件数を
     /// 超えるものを取り除く。
     pub fn set_count(&mut self, count: usize) {
+        // 並び替え・差し替えは項目の中身ごと変わる（#1695）。index の集合では表せないので全面。
+        self.changes.mark_full();
         self.bump_structure();
         self.count = count;
         self.current = self.current.filter(|&i| i < count);
@@ -131,6 +257,8 @@ impl SelectionManager {
         current: Option<usize>,
         anchor: Option<usize>,
     ) {
+        // 差分適用は index の意味そのものが変わる（#1695）。
+        self.changes.mark_full();
         self.bump_structure();
         self.count = count;
         *self.sel_mut() = selected.into_iter().filter(|&i| i < count).collect();
@@ -146,6 +274,7 @@ impl SelectionManager {
 
     /// 一覧の差し替えに伴い全状態を初期化する。
     pub fn reset(&mut self) {
+        self.changes.mark_full();
         self.current = None;
         self.anchor = None;
         self.sel_mut().clear();
@@ -197,6 +326,11 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
+        // 消える側（今のハイライト）と、点く側（`index`）と、外れる側（今のフォーカス枠）。
+        self.changes
+            .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
+        self.changes.mark_opt(self.current);
+        self.changes.mark(index);
         self.sel_mut().clear();
         self.sel_mut().insert(index);
         self.current = Some(index);
@@ -208,6 +342,8 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
+        self.changes.mark_opt(self.current);
+        self.changes.mark(index);
         if !self.sel_mut().remove(&index) {
             self.sel_mut().insert(index);
         }
@@ -224,12 +360,17 @@ impl SelectionManager {
             return;
         }
         let anchor = self.anchor.unwrap_or(index);
-        self.sel_mut().clear();
         let (lo, hi) = if anchor <= index {
             (anchor, index)
         } else {
             (index, anchor)
         };
+        // 置き換えなので、今のハイライト全部と新しい範囲の両方が変わる（#1695）。
+        self.changes
+            .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
+        self.changes.mark_opt(self.current);
+        self.changes.mark_range(lo, hi);
+        self.sel_mut().clear();
         for i in lo..=hi {
             self.sel_mut().insert(i);
         }
@@ -255,6 +396,8 @@ impl SelectionManager {
         } else {
             (index, anchor)
         };
+        self.changes.mark_opt(self.current);
+        self.changes.mark_range(lo, hi);
         let set = self.sel_mut();
         for i in lo..=hi {
             if remove {
@@ -273,7 +416,12 @@ impl SelectionManager {
     /// フォーカスは矩形の端に置き続けたいため、両者の更新契機を分けている。
     pub fn replace_selection(&mut self, indices: impl IntoIterator<Item = usize>) {
         let count = self.count;
+        // 入れ替えなので前後の両方（差集合ではなく和集合）が変わり得る（#1695）。
+        self.changes
+            .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
         *self.sel_mut() = indices.into_iter().filter(|&i| i < count).collect();
+        self.changes
+            .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
     }
 
     /// 現在の選択状態一式を控える（#838）。
@@ -290,6 +438,8 @@ impl SelectionManager {
     /// 減っていた場合に備え、範囲外は防御的に除外する。
     pub fn restore(&mut self, snapshot: &SelectionSnapshot) {
         let count = self.count;
+        // 写しへの巻き戻しは選択もチェックも丸ごと入れ替わる（#1695）。
+        self.changes.mark_full();
         self.replace_selection(snapshot.selected.iter().copied());
         self.checked = snapshot
             .checked
@@ -318,12 +468,17 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
+        self.changes.mark_opt(self.current);
+        self.changes.mark(index);
         self.current = Some(index);
         self.anchor = Some(index);
     }
 
     /// ハイライト選択とフォーカス・アンカーをすべて解除する（チェックは保持）。
     pub fn clear_selection(&mut self) {
+        self.changes
+            .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
+        self.changes.mark_opt(self.current);
         self.sel_mut().clear();
         self.current = None;
         self.anchor = None;
@@ -334,6 +489,8 @@ impl SelectionManager {
     /// `index` がフォーカス行・アンカーなら併せて解除する。ネイティブ ListView の
     /// `remove_selection_and_focus`（`LVIS_SELECTED | LVIS_FOCUSED` を 1 行ぶん落とす）相当。
     pub fn deselect(&mut self, index: usize) {
+        // フォーカス・アンカーが落ちるのは `index` と同じときだけなので、記録は 1 件で足りる。
+        self.changes.mark(index);
         self.sel_mut().remove(&index);
         if self.current == Some(index) {
             self.current = None;
@@ -365,6 +522,7 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
+        self.changes.mark(index);
         if checked {
             self.checked.insert(index);
         } else {
@@ -377,6 +535,7 @@ impl SelectionManager {
         if !self.in_range(index) {
             return;
         }
+        self.changes.mark(index);
         if !self.checked.remove(&index) {
             self.checked.insert(index);
         }
@@ -384,6 +543,8 @@ impl SelectionManager {
 
     /// 全チェックを解除する。
     pub fn clear_checks(&mut self) {
+        self.changes
+            .mark_all(self.checked.len(), self.checked.iter().copied());
         self.checked.clear();
     }
 }
@@ -729,5 +890,237 @@ mod tests {
 
         m.remap(10, [1usize], [], Some(1), Some(1));
         assert_ne!(m.structure_epoch(), after_set_count);
+    }
+
+    // ─── 表示が変わった項目の記録（#1695） ─────────────────────────────
+
+    /// 決定的な擬似乱数（線形合同法）。同じ操作列を毎回再現するため外部クレートに依らない。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// 描画が 1 項目ぶんに見ている状態（選択・チェック・フォーカス枠）。
+    fn visual_state(m: &SelectionManager, count: usize) -> Vec<(bool, bool, bool)> {
+        (0..count)
+            .map(|i| (m.is_selected(i), m.is_checked(i), m.current() == Some(i)))
+            .collect()
+    }
+
+    /// 選択状態を変える操作を 1 つ選んで適用し、何をしたかを返す。
+    fn random_op(m: &mut SelectionManager, rng: &mut Rng, count: usize) -> String {
+        // `count` 自身（範囲外）も混ぜて、範囲ガードで抜ける経路も踏む。
+        let index = rng.below(count + 1);
+        match rng.below(11) {
+            0 => {
+                m.select_single(index);
+                format!("select_single({index})")
+            }
+            1 => {
+                m.toggle_select(index);
+                format!("toggle_select({index})")
+            }
+            2 => {
+                m.select_range_to(index);
+                format!("select_range_to({index})")
+            }
+            3 => {
+                let remove = rng.below(2) == 0;
+                m.extend_range_to(index, remove);
+                format!("extend_range_to({index}, {remove})")
+            }
+            4 => {
+                let picked: Vec<usize> = (0..count).filter(|_| rng.below(2) == 0).collect();
+                m.replace_selection(picked.iter().copied());
+                format!("replace_selection({picked:?})")
+            }
+            5 => {
+                m.set_focus(index);
+                format!("set_focus({index})")
+            }
+            6 => {
+                m.clear_selection();
+                "clear_selection()".into()
+            }
+            7 => {
+                m.deselect(index);
+                format!("deselect({index})")
+            }
+            8 => {
+                let checked = rng.below(2) == 0;
+                m.set_checked(index, checked);
+                format!("set_checked({index}, {checked})")
+            }
+            9 => {
+                m.toggle_check(index);
+                format!("toggle_check({index})")
+            }
+            _ => {
+                m.clear_checks();
+                "clear_checks()".into()
+            }
+        }
+    }
+
+    /// **記録は、実際に見た目が変わった項目を必ず含む**（#1695）。
+    ///
+    /// これがこの機構の唯一の安全性で、破れると「古いハイライトが画面に残る」形で壊れる
+    /// ——しかも各ミューテーターの単体テストは選択集合しか見ないので緑のまま通る。総当たりの
+    /// 前後比較と突き合わせておけば、どのミューテーターの `mark` を落としても赤くなる。
+    #[test]
+    fn tracked_changes_cover_every_item_whose_look_changed() {
+        const COUNT: usize = 12;
+        let mut m = manager(COUNT);
+        let mut rng = Rng(0x1695);
+        for step in 0..3000 {
+            let before = visual_state(&m, COUNT);
+            m.track_changes();
+            let op = random_op(&mut m, &mut rng, COUNT);
+            let changes = m.take_changes();
+            let after = visual_state(&m, COUNT);
+            let differing: Vec<usize> = (0..COUNT).filter(|&i| before[i] != after[i]).collect();
+            match &changes {
+                // 全面はどんな差分も覆う。
+                ItemChanges::Full => {}
+                ItemChanges::None => assert!(
+                    differing.is_empty(),
+                    "step {step} {op}: 変化 {differing:?} があるのに記録が空"
+                ),
+                ItemChanges::Items(items) => {
+                    for i in &differing {
+                        assert!(
+                            items.contains(i),
+                            "step {step} {op}: 項目 {i} の変化が記録 {items:?} に無い"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_focus_move_marks_only_the_two_rows_involved() {
+        let mut m = manager(100);
+        m.select_single(10);
+        m.track_changes();
+        m.move_to(11, false);
+        // 矢印キー 1 打鍵の本命。移動元と移動先の 2 件だけ。
+        assert_eq!(m.take_changes(), ItemChanges::Items(vec![10, 11]));
+    }
+
+    #[test]
+    fn a_check_toggle_marks_only_that_row() {
+        let mut m = manager(100);
+        m.track_changes();
+        m.toggle_check(7);
+        assert_eq!(m.take_changes(), ItemChanges::Items(vec![7]));
+    }
+
+    #[test]
+    fn a_range_over_the_cap_falls_back_to_a_full_repaint() {
+        let mut m = manager(1000);
+        m.select_single(0);
+        m.track_changes();
+        m.select_range_to(MAX_CHANGED_ITEMS + 1);
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+    }
+
+    #[test]
+    fn a_range_at_the_cap_still_lists_its_items() {
+        let mut m = manager(1000);
+        m.select_single(0);
+        m.track_changes();
+        // 0..=63 の 64 件（上限ちょうど）。
+        m.select_range_to(MAX_CHANGED_ITEMS - 1);
+        assert_eq!(
+            m.take_changes(),
+            ItemChanges::Items((0..MAX_CHANGED_ITEMS).collect())
+        );
+    }
+
+    /// 1 件ずつ積んで上限を越える場合も倒れる。
+    ///
+    /// 集合をまとめて渡す経路（[`ChangeLog::mark_all`]）は件数を先に見て倒すが、1 回の入力が
+    /// 何度も `mark` を呼んで積み上がることがある（Shift クリックの「範囲＋チェックの張り直し」）。
+    /// 積む側にも上限が要る。
+    #[test]
+    fn marks_accumulated_one_by_one_also_fall_back_to_a_full_repaint() {
+        let mut m = manager(1000);
+        m.track_changes();
+        for index in 0..=MAX_CHANGED_ITEMS {
+            m.toggle_check(index);
+        }
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+    }
+
+    #[test]
+    fn replacing_a_huge_selection_falls_back_to_a_full_repaint() {
+        let mut m = manager(10_000);
+        m.replace_selection(0..10_000);
+        m.track_changes();
+        m.select_single(5);
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+    }
+
+    #[test]
+    fn a_structural_change_falls_back_to_a_full_repaint() {
+        let mut m = manager(10);
+        m.track_changes();
+        m.set_count(20);
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+
+        m.track_changes();
+        m.remap(20, [1usize], [2usize], Some(1), Some(1));
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+
+        m.track_changes();
+        m.reset();
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+
+        m.track_changes();
+        m.restore(&SelectionSnapshot::default());
+        assert_eq!(m.take_changes(), ItemChanges::Full);
+    }
+
+    #[test]
+    fn nothing_is_recorded_outside_a_tracking_scope() {
+        let mut m = manager(10);
+        // 追跡していない間の変更は積まない（一括マーク等は全面再描画で足りる）。
+        m.select_single(3);
+        m.toggle_check(4);
+        assert_eq!(m.take_changes(), ItemChanges::None);
+    }
+
+    #[test]
+    fn track_changes_drops_what_an_earlier_scope_recorded() {
+        let mut m = manager(10);
+        m.track_changes();
+        m.select_single(3);
+        // 次の入力の記録に前回ぶんが混ざらない。
+        m.track_changes();
+        m.toggle_check(5);
+        assert_eq!(m.take_changes(), ItemChanges::Items(vec![5]));
+    }
+
+    #[test]
+    fn an_operation_that_changes_nothing_records_nothing() {
+        let mut m = manager(10);
+        m.select_single(3);
+        m.track_changes();
+        // 範囲外は状態を変えないので記録も空（＝再描画しない）。
+        m.select_single(99);
+        m.toggle_check(99);
+        assert_eq!(m.take_changes(), ItemChanges::None);
     }
 }

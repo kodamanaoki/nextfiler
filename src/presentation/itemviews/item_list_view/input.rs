@@ -264,15 +264,8 @@ fn grid_group_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, p
     };
     match target {
         Some(GridSpot::Item(target)) => {
-            state.selection.move_to(target, shift);
-            apply_outcome(
-                hwnd,
-                state,
-                InputOutcome {
-                    repaint: true,
-                    ensure_visible: Some(target),
-                },
-            );
+            let outcome = ItemListController::on_move_to(&mut state.selection, target, shift);
+            apply_outcome(hwnd, state, outcome);
         }
         Some(GridSpot::Header(g)) => group_focus::move_to_header(hwnd, state, g),
         // 行き先が無い（先頭ブロックの先頭行から ↑ 等）。選択もスクロールも動かさない。
@@ -391,20 +384,22 @@ fn nav_from_vk(vk: u16, grid: bool) -> Option<NavKey> {
 }
 
 /// 入力処理結果に従いスクロール追従・再描画を行う。
+///
+/// 再描画は**表示が変わった項目の矩形だけ**へ絞る（#1695）。矢印キーを押している間はこれが
+/// 1 打鍵に 1 コマ出るため、全面を描き直すと 4K 最大化のグリッドで 1 コマ 31ms（UI スレッド
+/// 占有 78%）掛かっていた。
 fn apply_outcome(hwnd: HWND, state: &mut ViewState, outcome: InputOutcome) {
     if let Some(index) = outcome.ensure_visible {
+        let prev_offset = state.layouter.scroll_offset();
         let offset = state.layouter.offset_to_reveal(index);
-        if offset != state.layouter.scroll_offset() {
+        if offset != prev_offset {
             state.layouter.set_scroll_offset(offset);
-            sync_scroll_pos(hwnd, state); // スクロールバー反映＋再描画
+            // スクロールバー反映＋画素ずらし＋変わった項目の無効化。
+            sync_scroll_pos_changed(hwnd, state, prev_offset, &outcome.repaint);
             return;
         }
     }
-    if outcome.repaint {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-        }
-    }
+    invalidate_changes(hwnd, state, &outcome.repaint);
 }
 
 #[cfg(test)]
