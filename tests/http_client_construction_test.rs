@@ -284,18 +284,25 @@ fn returned_expressions(body: &str) -> Vec<&str> {
         out.push(rest[..end].trim());
     }
 
-    // 末尾式（外側の最後の `;` より後ろ）
+    // 末尾式（外側の最後の文の区切りより後ろ）。
+    // 区切りは `;` だけでなく**深さ 0 で閉じた `}`** も含める——`if x { … }` を文として
+    // 書いた後ろに末尾式が続く形は、`;` が入れ子の中にしか無い。
     let mut depth = 0usize;
-    let mut last_semi = None;
+    let mut boundary = None;
     for (i, c) in body.char_indices() {
         match c {
             '{' | '(' | '[' => depth += 1,
-            '}' | ')' | ']' => depth = depth.saturating_sub(1),
-            ';' if depth == 0 => last_semi = Some(i),
+            '}' | ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && c == '}' {
+                    boundary = Some(i);
+                }
+            }
+            ';' if depth == 0 => boundary = Some(i),
             _ => {}
         }
     }
-    let tail = match last_semi {
+    let tail = match boundary {
         Some(i) => body[i + 1..].trim(),
         None => body.trim(),
     };
@@ -306,8 +313,16 @@ fn returned_expressions(body: &str) -> Vec<&str> {
 }
 
 /// 返される式が共通入口を通っているか（既にあるクライアントの clone も可）。
+///
+/// **ブロック式（`if` / `match` / `{ … }`）は一律で偽**にする。中に `{` があるものを
+/// `contains("http_client::")` で許すと、
+/// `if x { http_client::new_client() } else { Default::default() }` のように**片方の腕だけ
+/// 入口を通る形**が通ってしまう。各腕を追わない方針なら、追えない形は許可式として扱わない。
 fn expression_uses_the_entry(expr: &str) -> bool {
     let e = expr.trim();
+    if e.contains('{') {
+        return false;
+    }
     e.contains("http_client::") || e.ends_with(".clone()")
 }
 
@@ -681,6 +696,10 @@ fn the_scan_distinguishes_client_construction_from_look_alikes() {
         "fn make() -> reqwest::Client {\n    let _warm = http_client::new_client();\n    Default::default()\n}",
         // `return` で返す側も見る
         "fn make() -> reqwest::Client {\n    if x {\n        return Default::default();\n    }\n    http_client::new_client()\n}",
+        // 末尾が `if` / `match` のブロック式。片方の腕だけ入口を通る形を通さない。
+        "fn make(u: bool) -> reqwest::Client {\n    if u {\n        http_client::new_client()\n    } else {\n        Default::default()\n    }\n}",
+        "fn make(u: bool) -> reqwest::Client {\n    return if u {\n        http_client::new_client()\n    } else {\n        Default::default()\n    };\n}",
+        "fn make(u: u8) -> reqwest::Client {\n    match u {\n        0 => http_client::new_client(),\n        _ => Default::default(),\n    }\n}",
     ] {
         let masked = lex(bad).masked;
         let mut hits = client_constructions(&masked);
