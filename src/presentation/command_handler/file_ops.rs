@@ -28,16 +28,19 @@ dispatch_commands! {
             FileOperationController::handle_create_from_template(state, index);
             return Some(LRESULT(0));
         }
-        // ユーザー定義外部コマンド（#867）。こちらも固定 id ではなく設定の並び順に振った
-        // 動的帯なので、index へ戻して同じ設定を引く。ランチャーのポップアップは
-        // `TPM_RETURNCMD` で同期に id を受け取るが、実行はこの経路と同じ関数へ合流する。
-        if let Some(index) = menu::user_cmd_index(id_val) {
-            UserCommandController::run_by_index(state, index);
-            return Some(LRESULT(0));
-        }
-        // `[keybindings]` から名指しされたユーザー定義コマンド（#1344）。上の帯と違って
-        // 運ぶのは並び順 index ではなく**エイリアスの slot** で、どの登録かはここで
-        // その時点の設定から引き直す（設定ダイアログでの並べ替えに追随するため）。
+        // ユーザー定義外部コマンド（#867 / #1440）の帯（`USER_CMD_FIRST`）は**ここで捌かない**。
+        //
+        // この帯の id は設定の並び順 index を写しただけなので、実行するには
+        // 「その id を並べたときの設定」が要る。`WM_COMMAND` は id しか運ばないため、ここで
+        // 受けると設定を読み直すことになり、メニューを開いている隙に `config.toml` が
+        // 並べ替わっていれば**利用者が見てクリックした名前とは別の外部プロセスが起動する**
+        // （PR #1733 レビュー P2）。ポップアップは選ばれた id を同期に返すので、
+        // `popup_host::with_state` の `data` でスナップショットを持ち越し、
+        // `UserCommandController::entry_for_command_id` → `run_entry` と解決する。
+        // したがってこの帯の id が `WM_COMMAND` に現れることは無い。
+        // `[keybindings]` から名指しされたユーザー定義コマンド（#1344）。こちらが `WM_COMMAND`
+        // で運べるのは、**並び順 index ではなくエイリアスの slot** だからである。どの登録かは
+        // ここでその時点の設定から引き直してよい（エイリアスは並べ替えても同じ登録を指す）。
         if let Some(alias) = binding::user_command_alias(id_val) {
             UserCommandController::run_by_alias(state, alias);
             return Some(LRESULT(0));

@@ -327,6 +327,7 @@ mod tests {
             program: program.map(str::to_string),
             args: None,
             working_dir: None,
+            context_menus: None,
         }
     }
 

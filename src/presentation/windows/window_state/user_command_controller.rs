@@ -88,9 +88,15 @@ impl UserCommandController {
     /// ランチャーのポップアップを開き、選ばれた登録を起動する（`Shift+X`）。
     ///
     /// `TrackPopupMenu` は同期（閉じるまで戻らない）なので、**閉じた後に**起動する
-    /// （#825 のブレッドクラムフライアウトと同じ形）。項目 id は動的帯
-    /// （[`menu::USER_CMD_FIRST`]）で振り、選択された id を `user_cmd_index` で index へ
-    /// 戻す——`WM_COMMAND` で同じ id が届いたときとまったく同じ経路で実行するため。
+    /// （#825 のブレッドクラムフライアウトと同じ形）。
+    ///
+    /// **設定は 1 度だけ読み、選ばれた id は並べたときのスナップショットへ突き合わせる**
+    /// （PR #1733 レビュー P2）。id は並び順 index を写しただけの動的帯
+    /// （[`menu::USER_CMD_FIRST`]）なので、開いている隙に `config.toml` が並べ替わると、
+    /// 読み直した側では**利用者が見てクリックした名前とは別の登録**を指す。index が有効な
+    /// 範囲に収まっている限り範囲検査でも防げず、起動するのは任意の外部プロセスである。
+    /// 運び先は [`PopupRequest`] の `data`——`WindowState` を借りていない値だけが載る枠で、
+    /// まさにここで要るもの。
     ///
     /// # Safety
     ///
@@ -102,7 +108,8 @@ impl UserCommandController {
             popup_host::with_state(
                 window,
                 |state| {
-                    let (names, dropped) = match Self::launcher_action(state) {
+                    let config = Self::config(state);
+                    let (names, dropped) = match Self::launcher_action(&config) {
                         LauncherAction::Show { names, dropped } => (names, dropped),
                         LauncherAction::Warn(reason) => {
                             Self::warn(state, reason);
@@ -111,11 +118,11 @@ impl UserCommandController {
                     };
                     let anchor = Self::popup_anchor(state, window);
                     let builder = Self::build_launcher_menu(state, &names, dropped)?;
-                    Some(PopupRequest::new(builder, window, anchor))
+                    Some(PopupRequest::new(builder, window, anchor).with_data(config))
                 },
-                |state, cmd, ()| {
-                    if let Some(index) = menu::user_cmd_index(cmd) {
-                        Self::run_by_index(state, index);
+                |state, cmd, config| {
+                    if let Some(entry) = Self::entry_for_command_id(&config, cmd) {
+                        Self::run_entry(state, entry);
                     }
                     || {}
                 },
@@ -127,8 +134,10 @@ impl UserCommandController {
     ///
     /// 帯に載る上限（[`menu::USER_CMD_CAPACITY`]）を超える分は落とすが、**落としたことは
     /// ポップアップ側で明示する**（黙って消すと「全部出ている」と誤読される）。
-    fn launcher_action(state: &WindowState) -> LauncherAction {
-        let config = Self::config(state);
+    ///
+    /// 設定を自分で読まず受け取るのは、**並べたのと同じスナップショットから id を解決する**
+    /// ため（[`open_launcher`](Self::open_launcher) の doc を参照）。
+    fn launcher_action(config: &crate::domain::config::AppConfig) -> LauncherAction {
         let runnable = config.user_commands();
         let names: Vec<String> = runnable
             .iter()
@@ -143,6 +152,41 @@ impl UserCommandController {
             dropped: runnable.len() - names.len(),
             names,
         }
+    }
+
+    /// 右クリックメニュー（#1440）へ載せる登録を `(コマンド id, 表示名)` で返す。
+    ///
+    /// **id まで組んで返すのが肝。** 帯 id の元になる index は `config.user_commands()`
+    /// ——ランチャー・パレットが引くのと同じ列——での位置でなければならない。呼び出し側へ
+    /// 「絞り込んだ結果」を渡して id を振らせると、絞り込み後の位置を index にしてしまい、
+    /// **選んだのと違うコマンドが起動する**。ここで元の列の enumerate から id を作り切る
+    /// ことで、その取り違えが構造的に起きない。
+    ///
+    /// 選択後は、**ここへ渡したのと同じ `config`** を
+    /// [`entry_for_command_id`](Self::entry_for_command_id) へ渡して起動対象を決めること
+    /// （右クリックメニューは `PopupRequest` の `data` で運ぶ）。
+    ///
+    /// 帯（[`menu::USER_CMD_CAPACITY`]）に載らない位置の登録は落とす（id を振れないため。
+    /// エイリアスの [`AliasProblem::OutOfBand`] と同じ境界）。
+    ///
+    /// [`AliasProblem::OutOfBand`]:
+    ///     crate::presentation::command_registry::user_entries::AliasProblem::OutOfBand
+    pub fn context_menu_items(
+        config: &crate::domain::config::AppConfig,
+        scope: crate::domain::user_command::ContextMenuScope,
+    ) -> Vec<(usize, String)> {
+        config
+            .user_commands()
+            .iter()
+            .enumerate()
+            .take(menu::USER_CMD_CAPACITY)
+            .filter(|(_, entry)| entry.shows_in(scope))
+            .filter_map(|(index, entry)| {
+                entry
+                    .display_name()
+                    .map(|name| (menu::USER_CMD_FIRST + index, name.to_string()))
+            })
+            .collect()
     }
 
     /// ランチャーの項目を積む。表示位置は**アクティブペインの一覧の左上**にする（キーボード
@@ -236,18 +280,26 @@ impl UserCommandController {
             .map(|entry| (*entry).clone())
     }
 
-    /// 帯 id から戻した index の登録を起動する（ポップアップ選択と `WM_COMMAND` の共通経路）。
-    pub fn run_by_index(state: &mut WindowState, index: usize) {
-        // 設定を差し替えた直後の遅れた選択。無効な index で別のコマンドを起動しない。
-        let Some(entry) = Self::entry_at(state, index) else {
-            return;
-        };
-        Self::run_entry(state, entry);
-    }
-
-    /// index が指す登録（範囲外なら `None`）。
-    fn entry_at(state: &WindowState, index: usize) -> Option<UserCommandConfig> {
-        Self::config(state)
+    /// 帯 id が指す登録を、**その id を並べたときのスナップショット**から引く。
+    /// 帯の外・範囲外なら `None`（PR #1733 レビュー P2）。
+    ///
+    /// # `state` を取らないのが肝
+    ///
+    /// 引数が `&AppConfig` だけなので、**ここで設定を読み直す実装は書けない**。以前は
+    /// `state` から読み直しており、メニューを開いたまま外部エディタで `config.toml` を
+    /// 並べ替えて保存すると、利用者が見てクリックした名前とは別の登録が起動した——index が
+    /// 有効な範囲に収まっている限り範囲検査でも防げず、起動するのは任意の外部プロセスである。
+    /// エイリアス経路（[`entry_for_alias`](Self::entry_for_alias)）が
+    /// 「1 つのスナップショットから取り切る」形になっているのと同じ理由（PR #1534 レビュー P2）。
+    ///
+    /// 呼び出し側は `context_menu_items` / `build_launcher_menu` へ渡したのと**同じ** `config`
+    /// を渡すこと（どちらの経路も `PopupRequest` の `data` で運ぶ）。
+    pub fn entry_for_command_id(
+        config: &crate::domain::config::AppConfig,
+        id: usize,
+    ) -> Option<UserCommandConfig> {
+        let index = menu::user_cmd_index(id)?;
+        config
             .user_commands()
             .get(index)
             .map(|entry| (*entry).clone())
@@ -255,7 +307,7 @@ impl UserCommandController {
 
     /// 引き当て済みの登録 1 件を起動する。**ここから先は設定を読み直さない**——どの登録を
     /// 起動するかは呼び出し側が既に確定させている。
-    fn run_entry(state: &mut WindowState, entry: UserCommandConfig) {
+    pub fn run_entry(state: &mut WindowState, entry: UserCommandConfig) {
         match Self::run_action(state, entry) {
             RunAction::Launch(launch) => {
                 let Launch { entry, values } = *launch;
@@ -467,6 +519,7 @@ mod tests {
             program: Some(program.to_string()),
             args: (!args.is_empty()).then(|| args.to_string()),
             working_dir: None,
+            context_menus: None,
         }
     }
 
@@ -483,13 +536,21 @@ mod tests {
         create_test_state_with_fs(fs)
     }
 
-    /// index が指す登録で起動判定を行う（実行経路の `run_by_index` と同じ 2 段）。
+    /// index が指す登録で起動判定を行う（実行経路と同じ 2 段）。
     ///
     /// 本体（`run_action`）は登録そのものを受け取る形になった（PR #1534 レビュー P2）。
     /// 設定を読み直さないので、呼び出し側が確定させた登録が必ずそのまま判定される。
     fn action_at(state: &WindowState, index: usize) -> Option<RunAction> {
-        UserCommandController::entry_at(state, index)
-            .map(|entry| UserCommandController::run_action(state, entry))
+        let config = UserCommandController::config(state);
+        config
+            .user_commands()
+            .get(index)
+            .map(|entry| UserCommandController::run_action(state, (*entry).clone()))
+    }
+
+    /// その state が今返す設定（ランチャーの掲載判定に渡す）。
+    fn cfg(state: &WindowState) -> AppConfig {
+        UserCommandController::config(state)
     }
 
     fn focus_item(state: &mut WindowState, item: crate::domain::FileItem) {
@@ -523,7 +584,7 @@ mod tests {
     fn the_launcher_reports_when_nothing_is_registered() {
         let state = local_state();
         assert_eq!(
-            UserCommandController::launcher_action(&state),
+            UserCommandController::launcher_action(&cfg(&state)),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "config に user_commands が無ければ未登録"
         );
@@ -531,7 +592,7 @@ mod tests {
         let mut state = local_state();
         set_user_commands(&mut state, vec![]);
         assert_eq!(
-            UserCommandController::launcher_action(&state),
+            UserCommandController::launcher_action(&cfg(&state)),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "空の配列も未登録"
         );
@@ -549,7 +610,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            UserCommandController::launcher_action(&state),
+            UserCommandController::launcher_action(&cfg(&state)),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "実行できない登録だけならランチャーは開かない"
         );
@@ -572,7 +633,7 @@ mod tests {
         );
 
         assert_eq!(
-            UserCommandController::launcher_action(&state),
+            UserCommandController::launcher_action(&cfg(&state)),
             LauncherAction::Show {
                 names: vec!["差分".to_string(), "エディタ".to_string()],
                 dropped: 0,
@@ -595,6 +656,198 @@ mod tests {
         focus_item(&mut state, file_item("a.txt"));
 
         assert!(action_at(&state, 1).is_none());
+    }
+
+    // ===== 右クリックメニューへの掲載（#1440）=====
+
+    use crate::domain::user_command::ContextMenuScope;
+
+    /// 右クリックメニューのスコープを指定した登録 1 件。
+    fn scoped(name: &str, scopes: &[&str]) -> UserCommandConfig {
+        UserCommandConfig {
+            context_menus: Some(scopes.iter().map(|s| s.to_string()).collect()),
+            ..entry(name, "tool.exe", "")
+        }
+    }
+
+    fn items(config: &AppConfig, scope: ContextMenuScope) -> Vec<(usize, String)> {
+        UserCommandController::context_menu_items(config, scope)
+    }
+
+    fn with(entries: Vec<UserCommandConfig>) -> AppConfig {
+        AppConfig {
+            user_commands: Some(entries),
+            ..Default::default()
+        }
+    }
+
+    /// 掲載されるのは**そのスコープを書いた登録だけ**（#1440）。
+    ///
+    /// `context_menus` を書いていない登録（＝既存の設定ファイル）が右クリックメニューへ
+    /// 勝手に現れないことが、この機能をオプトインにしている意味である。
+    #[test]
+    fn only_entries_that_opted_into_the_scope_are_listed() {
+        let config = with(vec![
+            scoped("項目だけ", &["item"]),
+            scoped("余白だけ", &["background"]),
+            scoped("両方", &["item", "background"]),
+            entry("ランチャー専用", "tool.exe", ""),
+            scoped("空の指定", &[]),
+        ]);
+
+        let names = |scope| {
+            items(&config, scope)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(ContextMenuScope::Item), vec!["項目だけ", "両方"]);
+        assert_eq!(
+            names(ContextMenuScope::Background),
+            vec!["余白だけ", "両方"]
+        );
+    }
+
+    /// **id の元になる index は `user_commands()` での位置**で、絞り込み後の位置ではない（#1440）。
+    ///
+    /// ここを絞り込み後の位置にすると、起動側（`entry_for_command_id`）が引くのは元の列なので、
+    /// **選んだのと違うコマンドが起動する**。id をそのまま起動側へ通して、指す先が掲載した
+    /// 登録と一致することまで見る（id の数値だけを見ると、両側を同じ間違いで書いたときに
+    /// 緑のまま通る）。
+    #[test]
+    fn the_command_id_points_back_at_the_same_entry() {
+        let config = with(vec![
+            scoped("先頭", &["item"]),
+            entry("あいだ", "tool.exe", ""),
+            scoped("あと", &["item"]),
+        ]);
+
+        let listed = items(&config, ContextMenuScope::Item);
+        assert_eq!(
+            listed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![menu::USER_CMD_FIRST, menu::USER_CMD_FIRST + 2],
+            "掲載しない登録も index を消費する"
+        );
+
+        for (id, name) in listed {
+            assert_eq!(
+                UserCommandController::entry_for_command_id(&config, id)
+                    .and_then(|e| e.display_name().map(str::to_string)),
+                Some(name.clone()),
+                "id {id:#x} が別の登録を指している"
+            );
+        }
+    }
+
+    /// **起動対象は「メニューを並べたときの設定」から決まる**（PR #1733 レビュー P2）。
+    ///
+    /// 帯 id は並び順 index を写しただけなので、開いている隙に `config.toml` が並べ替わると、
+    /// 読み直した側では利用者が見てクリックした名前とは別の登録を指す。index は有効な範囲に
+    /// 収まったままなので、範囲検査では防げない——起動するのは任意の外部プロセスである。
+    ///
+    /// `entry_for_command_id` が `&AppConfig` しか受け取らないことがこの性質の担保だが、
+    /// **署名だけで満足すると呼び出し側が別の設定を渡す形で同じ事故が戻る**ので、
+    /// 「並べた設定」と「今の設定」が食い違う状況を作って指す先を固定する。
+    #[test]
+    fn a_reorder_while_the_menu_is_open_does_not_change_the_target() {
+        // メニューを組んだ時点の設定。
+        let shown = with(vec![scoped("差分", &["item"]), scoped("端末", &["item"])]);
+        let listed = items(&shown, ContextMenuScope::Item);
+        assert_eq!(listed[0].1, "差分");
+
+        // その後、外部エディタで並べ替えて保存された設定。同じ id が別の登録を指す。
+        let reordered = with(vec![scoped("端末", &["item"]), scoped("差分", &["item"])]);
+        assert_eq!(
+            UserCommandController::entry_for_command_id(&reordered, listed[0].0)
+                .and_then(|e| e.display_name().map(str::to_string)),
+            Some("端末".to_string()),
+            "前提: 読み直すと別の登録を指す並びであること"
+        );
+
+        // 起動対象は並べたときのスナップショットから決まる。
+        assert_eq!(
+            UserCommandController::entry_for_command_id(&shown, listed[0].0)
+                .and_then(|e| e.display_name().map(str::to_string)),
+            Some("差分".to_string()),
+        );
+    }
+
+    /// 帯の外・範囲外の id は起動対象を持たない（#1440）。
+    ///
+    /// 設定を差し替えた直後の遅れた選択で、`IDM_*` や別の帯の id を index として読まない。
+    #[test]
+    fn an_id_outside_the_band_resolves_to_nothing() {
+        let config = with(vec![scoped("唯一", &["item"])]);
+
+        assert!(
+            UserCommandController::entry_for_command_id(&config, menu::USER_CMD_FIRST).is_some()
+        );
+        // 帯の中だが登録が無い位置（遅れた選択）。
+        assert!(
+            UserCommandController::entry_for_command_id(&config, menu::USER_CMD_FIRST + 1)
+                .is_none()
+        );
+        // 帯の外。
+        assert!(
+            UserCommandController::entry_for_command_id(&config, menu::USER_CMD_FIRST - 1)
+                .is_none()
+        );
+        assert!(
+            UserCommandController::entry_for_command_id(&config, menu::USER_CMD_LAST + 1).is_none()
+        );
+    }
+
+    /// 実行できない登録（表示名か実行ファイルを欠く）は index を消費しない（#1440）。
+    ///
+    /// 走査するのが `user_commands()`（実行できる行だけの列）である以上、ランチャー・パレットと
+    /// 同じ基準になる。生の配列を見ると、編集途中の空行が index をずらす。
+    #[test]
+    fn unrunnable_entries_do_not_shift_the_context_menu_ids() {
+        let config = with(vec![
+            UserCommandConfig {
+                name: Some("打ちかけ".to_string()),
+                context_menus: Some(vec!["item".to_string()]),
+                ..Default::default() // program 無し = 実行できない
+            },
+            scoped("使える登録", &["item"]),
+        ]);
+
+        assert_eq!(
+            items(&config, ContextMenuScope::Item),
+            vec![(menu::USER_CMD_FIRST, "使える登録".to_string())],
+        );
+    }
+
+    /// 帯（[`menu::USER_CMD_CAPACITY`]）に載らない位置の登録は掲載しない（#1440）。
+    ///
+    /// id を振れない位置なので、載せると帯の外の値が `WM_COMMAND` へ流れる。境界の向きを
+    /// 取り違えていないことを、ちょうど収まる位置と 1 つ溢れた位置の対で見る。
+    #[test]
+    fn entries_beyond_the_band_are_not_listed() {
+        let filler: Vec<UserCommandConfig> = (0..menu::USER_CMD_CAPACITY - 1)
+            .map(|i| entry(&format!("登録{i}"), "tool.exe", ""))
+            .collect();
+
+        let mut last = filler.clone();
+        last.push(scoped("最後の枠", &["item"]));
+        assert_eq!(
+            items(&with(last), ContextMenuScope::Item),
+            vec![(
+                menu::USER_CMD_FIRST + menu::USER_CMD_CAPACITY - 1,
+                "最後の枠".to_string()
+            )],
+        );
+
+        let mut overflow = filler;
+        overflow.push(entry("枠の最後", "tool.exe", ""));
+        overflow.push(scoped("溢れた", &["item"]));
+        assert!(items(&with(overflow), ContextMenuScope::Item).is_empty());
+    }
+
+    /// 登録が無い設定でも空を返すだけ（メニューは区切り線も足さない）。
+    #[test]
+    fn an_empty_config_lists_nothing() {
+        assert!(items(&AppConfig::default(), ContextMenuScope::Item).is_empty());
     }
 
     // ===== エイリアスによる名指し（#1344）=====
@@ -789,6 +1042,7 @@ mod tests {
                 program: Some("tool.exe".to_string()),
                 args: None,
                 working_dir: Some("$D".to_string()),
+                context_menus: None,
             }],
         );
 
@@ -856,6 +1110,7 @@ mod tests {
                 program: Some("build.exe".to_string()),
                 args: None,
                 working_dir: Some(r"C:\work".to_string()),
+                context_menus: None,
             }],
         );
 

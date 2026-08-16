@@ -7,7 +7,7 @@ use crate::presentation::windows::window_state::{
     ArchiveEncodingController, FileOperationController, WindowState,
 };
 use crate::presentation::windows::window_state::{
-    NavigationController, PaneLifecycleController, StatusUiController,
+    NavigationController, PaneLifecycleController, StatusUiController, UserCommandController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -265,7 +265,7 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| Self::build_list_context_menu(state, window, hwnd_target, idx, point),
-                |state, cmd, ()| {
+                |state, cmd, user_command_config| {
                     // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
                     // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
                     // 出しうる＝また `wnd_proc` へ再入する（#1725）。
@@ -275,11 +275,28 @@ impl MainWindowActions {
                         .flatten();
                     // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
                     state.ui.active_shell_menu = None;
+
+                    // ユーザー定義外部コマンド（#1440）は**メニューを組んだときの設定**から
+                    // 起動対象を決める。`WM_COMMAND` へ回すと受信側が config を読み直し、
+                    // 開いている隙に設定が並べ替わっていれば別の登録が起動する
+                    // （PR #1733 レビュー P2）。帯の id である以上その先に他の解釈は無いので、
+                    // 引き当てられなくても `WM_COMMAND` へは流さない。**ここで実行してよい**
+                    // のは `CreateProcessW` が `wnd_proc` へ再入しないため（シェル項目・
+                    // `WM_COMMAND` との違い）。
+                    let is_user_command = !is_shell && menu::user_cmd_index(cmd).is_some();
+                    if is_user_command
+                        && let Some(entry) =
+                            UserCommandController::entry_for_command_id(&user_command_config, cmd)
+                    {
+                        UserCommandController::run_entry(state, entry);
+                    }
+
                     move || match shell {
                         Some(scm) => scm.invoke(cmd as u32, window),
                         // シェルの id は自前のディスパッチ表に無い。装着が外れていた場合は
                         // **何もしない**（`WM_COMMAND` へ回すと無関係のコマンドに化ける）。
-                        None if is_shell => {}
+                        // ユーザーコマンドは上で実行済み。
+                        None if is_shell || is_user_command => {}
                         // 独自項目: 従来どおり `WM_COMMAND` へ回す。
                         None => popup_host::forward_as_command(window, cmd),
                     }
@@ -300,7 +317,7 @@ impl MainWindowActions {
         hwnd_target: HWND,
         idx: usize,
         point: POINT,
-    ) -> Option<PopupRequest<()>> {
+    ) -> Option<PopupRequest<crate::domain::config::AppConfig>> {
         unsafe {
             // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
             //
@@ -630,6 +647,43 @@ impl MainWindowActions {
                         .add_disabled_item(0, &crate::fl!("menu-file-properties"))
                 };
 
+                // ユーザー定義外部コマンドの掲載（#1440）。`[[user_commands]]` の
+                // `context_menus` に書いたスコープのメニューへ、登録を末尾へフラットに
+                // 並べる（サブメニューへ畳むと `Shift+X` のランチャーと手数が変わらず、
+                // 右クリックへ出す意味が薄れる）。
+                //
+                // **項目向け / フォルダー向けの分岐を抜けた合流点に置く。** 掲載条件は
+                // 「どちらのメニューか」だけなので、上の 2 つの枝へ書くと同じ判断が 2 か所へ
+                // 割れる（#1718 と同型の取りこぼしを作らない）。
+                //
+                // 出せるかどうか（非ローカル・マクロの値欠け）は**ここでは見ない**。他の項目
+                // （ターミナル・ショートカット作成）を非掲載で揃えているのは「その場所では
+                // 構造的に成り立たない」ものだが、こちらは利用者が明示的にこのメニューへ
+                // 出すと書いた登録である。黙って消すと「設定したのに出ない」になるので、
+                // 出したうえで実行時に既存のトーストが理由を言う（判定は `run_action` の
+                // 1 か所のまま）。
+                let scope = if has_selection {
+                    crate::domain::user_command::ContextMenuScope::Item
+                } else {
+                    crate::domain::user_command::ContextMenuScope::Background
+                };
+                // 設定はキャッシュを持たない（`config.toml` の読み込みと TOML 解析が走る）。
+                // 右クリック 1 回につき 1 度だけ読み、**このスナップショットを選択の確定まで
+                // 持ち回る**（PR #1733 レビュー P2）。運び先は `PopupRequest` の `data`
+                // ——`WindowState` を借りていない値だけが載る枠で、まさにここで要るもの。
+                // 読み直すと、メニューを開いたまま外部エディタで登録を並べ替えて保存した
+                // ときに、見てクリックした名前とは別の登録が起動する（帯 id は並び順 index を
+                // 写しただけなので、index が有効な範囲に収まっている限り範囲検査でも防げない）。
+                let user_command_config = UserCommandController::config(state);
+                let user_items =
+                    UserCommandController::context_menu_items(&user_command_config, scope);
+                if !user_items.is_empty() {
+                    builder = builder.add_separator();
+                    for (id, name) in &user_items {
+                        builder = builder.add_item(*id, name);
+                    }
+                }
+
                 // 書庫のファイル名エンコーディング指定（#1502）。Issue が挙げる導線がここ
                 // （書庫の中で右クリック）で、書庫を選んだ状態の右クリックからも同じ項目へ
                 // 届く。対象が決まらない場所（普通のフォルダーで選択なし・クラウド等）や
@@ -679,7 +733,11 @@ impl MainWindowActions {
                     hwnd_target
                 };
 
-                Some(PopupRequest::new(builder, owner, (point.x, point.y)))
+                // 起動対象を決めるための設定スナップショットを、選択の確定まで持ち越す（#1440）。
+                Some(
+                    PopupRequest::new(builder, owner, (point.x, point.y))
+                        .with_data(user_command_config),
+                )
             }
         }
     }

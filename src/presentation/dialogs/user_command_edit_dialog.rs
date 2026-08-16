@@ -18,14 +18,15 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, GetDlgItem,
+    GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::domain::config::UserCommandConfig;
-use crate::domain::user_command::CommandMacro;
+use crate::domain::user_command::{CommandMacro, ContextMenuScope};
 use crate::presentation::command_registry::user_entries;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
@@ -47,6 +48,12 @@ const ID_ARGS_EDIT: i32 = 107;
 const ID_WORKDIR_LABEL: i32 = 108;
 const ID_WORKDIR_EDIT: i32 = 109;
 const ID_MACRO_LEGEND: i32 = 110;
+const ID_SCOPE_LABEL: i32 = 113;
+/// 右クリックメニューのスコープ（#1440）のチェックボックス id の先頭。
+///
+/// [`ContextMenuScope::ALL`] の並び順 index を足して振る。スコープを足しても id を手で
+/// 増やさずに済む（既存の欄の id とぶつからないよう、上の連番から離した位置に置く）。
+const ID_SCOPE_CHECK_FIRST: i32 = 120;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
@@ -73,7 +80,16 @@ const ARGS_LABEL_Y: i32 = PROGRAM_EDIT_Y + EDIT_H + FIELD_GAP;
 const ARGS_EDIT_Y: i32 = ARGS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const WORKDIR_LABEL_Y: i32 = ARGS_EDIT_Y + EDIT_H + FIELD_GAP;
 const WORKDIR_EDIT_Y: i32 = WORKDIR_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const LEGEND_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
+const SCOPE_LABEL_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
+const SCOPE_FIRST_Y: i32 = SCOPE_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+/// チェックボックス 1 行の高さ。
+const CHECK_H: i32 = 20;
+/// チェックボックスは見出しより少し内側へ寄せて、どの見出しに属するかを見せる。
+const CHECK_INDENT: i32 = 12;
+/// スコープのチェックボックスは**縦に**並べる。横並びにするとスコープを足したときに幅が
+/// 足りなくなり、凡例（[`LEGEND_H`]）と同じ「足した分が静かに切れる」形になる。
+const SCOPE_BLOCK_H: i32 = CHECK_H * ContextMenuScope::ALL.len() as i32;
+const LEGEND_Y: i32 = SCOPE_FIRST_Y + SCOPE_BLOCK_H + FIELD_GAP;
 /// 凡例は「見出し 1 行 + マクロ 1 行ずつ」。行数から高さを出すので、マクロを足しても
 /// 切れない（定数で持つと足した分だけ静かに隠れる）。
 ///
@@ -86,25 +102,40 @@ const BUTTON_Y: i32 = LEGEND_Y + LEGEND_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-const ALL_CONTROL_IDS: [i32; 14] = [
-    ID_NAME_LABEL,
-    ID_NAME_EDIT,
-    ID_ALIAS_LABEL,
-    ID_ALIAS_EDIT,
-    ID_PROGRAM_LABEL,
-    ID_PROGRAM_EDIT,
-    ID_PROGRAM_BROWSE,
-    ID_ARGS_LABEL,
-    ID_ARGS_EDIT,
-    ID_WORKDIR_LABEL,
-    ID_WORKDIR_EDIT,
-    ID_MACRO_LEGEND,
-    ID_OK_BTN,
-    ID_CANCEL_BTN,
-];
+/// フォントを適用するコントロール。**レイアウトから導出する**ので、スコープの
+/// チェックボックス（#1440）を足しても書き足す必要がない（漏れるとその行だけ
+/// システムフォントで描かれる）。
+fn all_control_ids() -> Vec<i32> {
+    field_layout()
+        .into_iter()
+        .map(|(id, ..)| id)
+        .chain([ID_OK_BTN, ID_CANCEL_BTN])
+        .collect()
+}
+
+/// 固定欄に続けてスコープのチェックボックス（#1440）を並べた完全なレイアウト。
+///
+/// チェックボックスの行は [`ContextMenuScope::ALL`] から作る。ここへ手で書き写すと、
+/// スコープを足したときに「設定には書けるのにダイアログに出ない」ものができる。
+fn field_layout() -> Vec<(i32, i32, i32, i32, i32)> {
+    let mut layout = FIELD_LAYOUT.to_vec();
+    for index in 0..ContextMenuScope::ALL.len() {
+        layout.push((
+            ID_SCOPE_CHECK_FIRST + index as i32,
+            FIELD_X + CHECK_INDENT,
+            SCOPE_FIRST_Y + CHECK_H * index as i32,
+            FIELD_W - CHECK_INDENT,
+            CHECK_H,
+        ));
+    }
+    layout
+}
 
 /// (id, x, y, w, h) の 96 DPI 基準レイアウト。生成と DPI 変更時の再配置で共有する
 /// （別々に書くと、片方だけ直して「DPI を変えるとレイアウトが崩れる」になる）。
+///
+/// スコープのチェックボックスは件数が [`ContextMenuScope::ALL`] 次第なので、ここではなく
+/// [`field_layout`] が足す。
 const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_NAME_LABEL, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
     (ID_NAME_EDIT, FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H),
@@ -129,8 +160,17 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_ARGS_EDIT, FIELD_X, ARGS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_WORKDIR_LABEL, FIELD_X, WORKDIR_LABEL_Y, FIELD_W, LABEL_H),
     (ID_WORKDIR_EDIT, FIELD_X, WORKDIR_EDIT_Y, FIELD_W, EDIT_H),
+    (ID_SCOPE_LABEL, FIELD_X, SCOPE_LABEL_Y, FIELD_W, LABEL_H),
     (ID_MACRO_LEGEND, FIELD_X, LEGEND_Y, FIELD_W, LEGEND_H),
 ];
+
+/// コントロール id がスコープのチェックボックス（#1440）なら、そのスコープを返す。
+///
+/// 生成・初期表示・収集がここ 1 か所を通ることで、id とスコープの対応が 3 か所へ割れない。
+fn scope_at(ctrl_id: i32) -> Option<ContextMenuScope> {
+    let index = usize::try_from(ctrl_id - ID_SCOPE_CHECK_FIRST).ok()?;
+    ContextMenuScope::ALL.get(index).copied()
+}
 
 /// 使えるマクロの一覧（1 行 1 マクロ）。[`CommandMacro::ALL`] から組み立てる。
 fn macro_legend() -> String {
@@ -168,7 +208,7 @@ impl DialogState {
         // 長いパスと引数を扱うのでどの欄にも要る。
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
 
-        for &(ctrl_id, x, y, w, h) in FIELD_LAYOUT {
+        for (ctrl_id, x, y, w, h) in field_layout() {
             let text = match ctrl_id {
                 ID_NAME_LABEL => crate::fl!("user-command-edit-label-name"),
                 ID_ALIAS_LABEL => crate::fl!("user-command-edit-label-alias"),
@@ -176,8 +216,11 @@ impl DialogState {
                 ID_PROGRAM_BROWSE => crate::fl!("settings-viewer-browse"),
                 ID_ARGS_LABEL => crate::fl!("user-command-edit-label-args"),
                 ID_WORKDIR_LABEL => crate::fl!("user-command-edit-label-workdir"),
+                ID_SCOPE_LABEL => crate::fl!("user-command-edit-label-context-menus"),
                 ID_MACRO_LEGEND => macro_legend(),
-                _ => String::new(),
+                _ => scope_at(ctrl_id)
+                    .map(|scope| crate::infrastructure::i18n::tr(scope.label_key()))
+                    .unwrap_or_default(),
             };
             let mut builder = ControlBuilder::new(window, dpi)
                 .text(&text)
@@ -191,6 +234,12 @@ impl DialogState {
                         .style(edit_style)
                 }
                 ID_PROGRAM_BROWSE => builder.class(w!("BUTTON")).style(WS_CHILD | WS_VISIBLE),
+                // スコープのチェックボックス（#1440）。互いに独立なので**ラジオ群にしない**
+                // ——`ControlBuilder` の既定（1 コントロール 1 群）のまま、Tab で 1 つずつ
+                // 止まり、どれでも単独で入り切りできる。
+                _ if scope_at(ctrl_id).is_some() => builder
+                    .class(w!("BUTTON"))
+                    .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)),
                 _ => builder,
             };
             builder.build()?;
@@ -214,7 +263,7 @@ impl DialogState {
             .id(ID_CANCEL_BTN)
             .build()?;
 
-        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
+        DialogHelper::apply_font_to_controls(window, &all_control_ids(), h_font);
         Ok(())
     }
 
@@ -224,6 +273,28 @@ impl DialogState {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                 let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(encoded.as_ptr()));
             }
+        }
+    }
+
+    /// スコープのチェック状態を設定する（#1440）。
+    fn set_checked(window: HWND, ctrl_id: i32, checked: bool) {
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                SendMessageW(
+                    ctrl,
+                    BM_SETCHECK,
+                    Some(WPARAM(usize::from(checked))),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+    }
+
+    /// スコープのチェック状態を読む（#1440）。
+    fn is_checked(window: HWND, ctrl_id: i32) -> bool {
+        unsafe {
+            GetDlgItem(Some(window), ctrl_id)
+                .is_ok_and(|ctrl| SendMessageW(ctrl, BM_GETCHECK, None, None).0 != 0)
         }
     }
 
@@ -273,12 +344,22 @@ impl DialogState {
         let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
         let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
 
+        // 右クリックメニューのスコープ（#1440）。1 つも選ばれていなければ `None` にして
+        // config へ書かない（未設定＝どこにも出さない、と同じ意味なので無い状態を保つ）。
+        let context_menus: Vec<String> = ContextMenuScope::ALL
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Self::is_checked(window, ID_SCOPE_CHECK_FIRST + *index as i32))
+            .map(|(_, scope)| scope.config_key().to_string())
+            .collect();
+
         let candidate = UserCommandConfig {
             name: Some(name),
             alias: (!alias.is_empty()).then_some(alias),
             program: Some(program),
             args: (!args.is_empty()).then_some(args),
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
+            context_menus: (!context_menus.is_empty()).then_some(context_menus),
         };
 
         if let Some(problem) =
@@ -338,6 +419,17 @@ impl DialogHandler for DialogState {
             ID_WORKDIR_EDIT,
             initial.working_dir.as_deref().unwrap_or(""),
         );
+        // 初期表示は**設定を読み替えた結果**（`context_menus()`）から引く。生の文字列列を
+        // 見ると、綴りを間違えた値が入ったままチェックが付かず、保存で消えたことに
+        // 気付けない——読み替えを通しておけば「効いていない値は最初から外れて見える」。
+        let scopes = initial.context_menus();
+        for (index, scope) in ContextMenuScope::ALL.iter().enumerate() {
+            Self::set_checked(
+                window,
+                ID_SCOPE_CHECK_FIRST + index as i32,
+                scopes.contains(scope),
+            );
+        }
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_NAME_EDIT) {
                 let _ = SetFocus(Some(ctrl));
@@ -375,7 +467,7 @@ impl DialogHandler for DialogState {
         self.dpi = new_dpi;
 
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
-            DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
+            DialogHelper::apply_font_to_controls(window, &all_control_ids(), new_font);
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
                     let _ = DeleteObject(old.into());
@@ -394,7 +486,7 @@ impl DialogHandler for DialogState {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
 
-            for &(ctrl_id, x, y, w, h) in FIELD_LAYOUT {
+            for (ctrl_id, x, y, w, h) in field_layout() {
                 if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                     let _ = SetWindowPos(
                         ctrl,
@@ -609,6 +701,55 @@ mod tests {
             CommandMacro::ALL.len() + 1,
             "見出し 1 行 + マクロ 1 行ずつ"
         );
+    }
+
+    /// スコープのチェックボックスは [`ContextMenuScope::ALL`] から作る（#1440）。
+    ///
+    /// レイアウト・id・ラベルの 3 つが 1 つの表から出ていることを、**id からスコープを
+    /// 引き直す往復**で見る。手で書き写す形に戻すと、スコープを足したときに「設定には
+    /// 書けるのにダイアログで選べない」ものができる。
+    #[test]
+    fn every_scope_gets_a_checkbox() {
+        static INIT_I18N: std::sync::Once = std::sync::Once::new();
+        INIT_I18N.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+
+        let layout = field_layout();
+        for (index, scope) in ContextMenuScope::ALL.iter().enumerate() {
+            let ctrl_id = ID_SCOPE_CHECK_FIRST + index as i32;
+            assert_eq!(
+                scope_at(ctrl_id),
+                Some(*scope),
+                "id {ctrl_id} が別のスコープを指している"
+            );
+            let row = layout
+                .iter()
+                .find(|(id, ..)| *id == ctrl_id)
+                .unwrap_or_else(|| panic!("{} の行がレイアウトに無い", scope.config_key()));
+            assert!(
+                row.2 >= SCOPE_FIRST_Y && row.2 + row.4 <= LEGEND_Y,
+                "{} の行が見出しと凡例のあいだに収まっていない",
+                scope.config_key()
+            );
+            let label = crate::infrastructure::i18n::tr(scope.label_key());
+            assert_ne!(
+                label,
+                scope.label_key(),
+                "{} のラベルが i18n に無い（キーがそのまま返っている）",
+                scope.config_key()
+            );
+        }
+        // 帯の外の id を拾わない（`scope_at` を無条件の `Some` にしていない）。
+        assert_eq!(scope_at(ID_SCOPE_CHECK_FIRST - 1), None);
+        assert_eq!(
+            scope_at(ID_SCOPE_CHECK_FIRST + ContextMenuScope::ALL.len() as i32),
+            None
+        );
+        // 固定欄の id とぶつからない（ぶつかると片方が作られない）。
+        for &(id, ..) in FIELD_LAYOUT {
+            assert_eq!(scope_at(id), None, "固定欄 {id} がスコープ帯に入っている");
+        }
     }
 
     /// 凡例の高さは行数から出す（マクロを足すと自動で伸びる）。
