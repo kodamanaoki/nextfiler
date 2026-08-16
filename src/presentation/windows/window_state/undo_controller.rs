@@ -1254,6 +1254,7 @@ impl UndoController {
 mod tests {
     use super::*;
     use crate::tests::mocks::file_system_mock::MockFileSystem;
+    use crate::tests::temp_files::TempConfig;
 
     fn opaque() -> OperationRecord {
         OperationRecord::Opaque { op_type: 999 }
@@ -2393,9 +2394,9 @@ mod tests {
     // ─── #703 perform_undo/perform_redo の in-flight ガード統合テスト ─────────────
 
     /// `perform_undo`/`perform_redo` を叩くための最小 `WindowState` を組む。
-    /// `command_handler` テストの `TestSetup` を踏襲した重量級コンストラクタ。tempfile は
+    /// `command_handler` テストの `TestSetup` を踏襲した重量級コンストラクタ。一時ファイルは
     /// config ストアの実体がテスト中に生存する必要があるため呼び出し側で保持する。
-    fn make_window_state() -> (WindowState, tempfile::NamedTempFile) {
+    fn make_window_state() -> (WindowState, TempConfig) {
         use crate::domain::config::AppConfig;
         use crate::tests::mocks::{CapturingFileOperationNotifier, MockFactory};
 
@@ -2404,12 +2405,8 @@ mod tests {
         let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
         let registered_folder_manager =
             Arc::new(crate::application::registered_folder_manager::RegisteredFolderManager::new());
-        let config_file = tempfile::NamedTempFile::new().unwrap();
-        let config_store = Arc::new(
-            crate::infrastructure::config_repository::ConfigRepository::new(
-                config_file.path().to_str().unwrap(),
-            ),
-        );
+        let config_file = TempConfig::new();
+        let config_store = config_file.shared();
 
         let state = WindowState::new(
             &config,

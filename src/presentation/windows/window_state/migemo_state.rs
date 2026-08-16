@@ -240,13 +240,10 @@ impl MigemoState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::tests::temp_files::TempFile;
 
-    fn write_dict(contents: &str) -> tempfile::NamedTempFile {
-        let mut file = tempfile::NamedTempFile::new().expect("temp file");
-        file.write_all(contents.as_bytes()).expect("write");
-        file.flush().expect("flush");
-        file
+    fn write_dict(contents: &str) -> TempFile {
+        TempFile::with_contents("migemo-dict.txt", contents)
     }
 
     /// 読み込みはワーカースレッドなので、固定 sleep ではなく状態そのものを観測点にする

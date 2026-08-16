@@ -379,18 +379,16 @@ impl ConfigRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::temp_files::TempConfig;
 
     /// テスト用の一時設定ファイルと ConfigRepository を作成するヘルパー。
-    /// `NamedTempFile` を返すことでスコープ終了時に自動削除される。
-    fn setup_temp_config() -> (tempfile::NamedTempFile, ConfigRepository) {
-        let temp_file =
-            tempfile::NamedTempFile::new().expect("テスト用一時ファイルの作成に失敗しました");
-        let file_path = temp_file
-            .path()
-            .to_str()
-            .expect("一時ファイルパスの文字列変換に失敗しました")
-            .to_string();
-        let repo = ConfigRepository::new(&file_path);
+    ///
+    /// 返すのは一時**ディレクトリごと**設定ファイルを所有する [`TempConfig`] で、スコープ
+    /// 終了時に `save` が作った `<path>.bak` まで一緒に消える（#1708）。以前の
+    /// `NamedTempFile` は自分 1 ファイルしか消さないため、兄弟が `%TEMP%` 直下に残り続けた。
+    fn setup_temp_config() -> (TempConfig, ConfigRepository) {
+        let temp_file = TempConfig::new();
+        let repo = temp_file.repository();
         (temp_file, repo)
     }
 
@@ -398,7 +396,7 @@ mod tests {
     fn test_save_and_load() {
         let (_temp_file, repo) = setup_temp_config();
 
-        // NamedTempFile は空ファイルを作成するため、存在するが空の状態
+        // setup_temp_config は空ファイルを作成するため、存在するが空の状態
         // 空ファイルは TOML パース失敗 → デフォルト値を返す
         let default_config = repo.load();
         assert_eq!(default_config.window.width, 1024); // Default

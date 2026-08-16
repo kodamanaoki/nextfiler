@@ -60,6 +60,26 @@ fn test_create_dir_creates_directory() {
 let _com = ComScope::new();
 ```
 
+#### 被テストへ渡すパスは、テストが所有するディレクトリの中に置く
+
+一時ファイルを `tempfile::NamedTempFile::new()` で作らない。`Drop` が消すのは**そのファイル
+1 個だけ**で、しかも `%TEMP%` 直下に置かれるため、被テストが同じ場所へ別の名前で書いたものは
+誰の所有でもなく残る。実際に `ConfigRepository` の兄弟（`<path>.bak` / `.bak.tmp` /
+`.invalid`）が `cargo test` 1 回につき 6 個ずつ溜まっていた（#1708）。**テストは赤くならない**
+ので、緑を何回回しても気付けない。
+
+渡した先が兄弟を書くかどうかは渡す側からは見えないので、いま作らない被テストでも同じ形で書く:
+
+```rust
+use nextfiler::tests::temp_files::{TempConfig, TempFile};
+
+let dict = TempFile::with_contents("migemo-dict.txt", b"\xe3\x81\x8b\tka\n");
+let config = TempConfig::new(); // 一時ディレクトリ内の空 config.toml + ConfigRepository
+```
+
+`tests/temp_file_ownership_test.rs` が走査で縛っている（除外なし）。置き換え先を呼び出し側が
+決める `NamedTempFile::new_in(dir)` は対象外——本番コードの原子的な書き込みはこの形でよい。
+
 **書くべき場面:** Win32 API 依存の操作（ファイル作成・削除・コピー・属性変更）の動作確認
 
 **書かなくてよい場面:** ビジネスロジックの分岐検証（それはユニットテストで行う）
@@ -181,7 +201,7 @@ Win32 API を呼び出すコードを含むテストは他プラットフォー�
 - `tests/` に置く（`src/` 内 `#[cfg(test)]` ではなく）
 - `use windows::...` のインポートが必要な場合は `Cargo.toml` の `dev-dependencies` を確認する
 - COM を使う場合は各テスト関数の先頭で `let _com = ComScope::new();`（初期化 API を直接呼ばない）
-- `tempfile` で一時ディレクトリを作成し、テスト後は自動削除されることを確認する
+- `tempfile` で一時**ディレクトリ**を作成し、被テストへ渡すパスはその中に置く（`NamedTempFile::new()` は使わない、#1708）
 
 ---
 

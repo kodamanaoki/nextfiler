@@ -53,7 +53,7 @@ struct TestSetup {
     state: WindowState,
     /// ペインの現在 FS でもある `MockFileSystem`。読み出す中身を仕込む用（#643）。
     fs: Arc<MockFileSystem>,
-    _config_file: tempfile::NamedTempFile,
+    _config_file: crate::tests::temp_files::TempConfig,
 }
 
 impl TestSetup {
@@ -77,12 +77,8 @@ impl TestSetup {
         let factory = Box::new(MockFactory);
         let providers = vec![];
         let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
-        let config_file = tempfile::NamedTempFile::new().unwrap();
-        let config_store = Arc::new(
-            crate::infrastructure::config_repository::ConfigRepository::new(
-                config_file.path().to_str().unwrap(),
-            ),
-        );
+        let config_file = crate::tests::temp_files::TempConfig::new();
+        let config_store = config_file.shared();
 
         let state = WindowState::new(
             &config,
