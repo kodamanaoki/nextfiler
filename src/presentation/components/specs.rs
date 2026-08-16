@@ -299,6 +299,12 @@ pub trait ListViewOperation {
     /// 自然順ソート（#1357）の切り替えを適用し、表示順を再構築する。選択・スクロールを保持する。
     /// 一覧・ツリーの**両方**に効く。既定 no-op。
     fn set_natural_sort(&self, _natural: bool) {}
+    /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
+    /// `(安定 ID, バイト数)`。現在のソートがサイズ列なら並べ替えが起きて `true` を返す（選択・
+    /// スクロールは保持する）。既定 `false`（＝並べ替えなし）。
+    fn apply_measured_sizes(&self, _sizes: &[(usize, u64)]) -> bool {
+        false
+    }
     /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキー・表示順のスナップショットを取り出す。
     /// フラットモデルのみ `Some`。既定 `None`（背景ソート非対応＝同期にフォールバック）。
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {

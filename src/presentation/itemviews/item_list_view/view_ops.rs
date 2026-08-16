@@ -335,6 +335,28 @@ impl ItemListView {
         });
     }
 
+    /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
+    /// `(安定 ID, バイト数)`。**表示順が変わったら `true`**（＝現在のソートがサイズ列だった）。
+    ///
+    /// 行が動いた場合は [`set_sort`](Self::set_sort) と同じ作法で、選択・チェック・フォーカス・
+    /// アンカーを安定 ID で追従させ、スクロール offset を保つ。
+    ///
+    /// 動かなかった場合（サイズ列で並べ替えていない／測った行が同じ位置に留まった）は、値を
+    /// キーへ書くだけで**後始末を 1 つも行わない**——`reorder_with_selection` は行が動いたときだけ
+    /// 編集中のインラインリネームを畳むので、この経路を通っても入力は消えない。
+    /// フラットモデル以外（ツリー）では何もしない。
+    pub fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
+        let mut reordered = false;
+        self.reorder_with_selection(|model| {
+            let Some(flat) = model.as_flat_mut() else {
+                return false;
+            };
+            reordered = flat.set_measured_sizes(sizes.iter().copied());
+            reordered
+        });
+        reordered
+    }
+
     /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
     /// 開いている一覧・ツリーへ即時反映する経路で使う。
     ///
@@ -552,39 +574,50 @@ pub(super) fn reorder_with_selection<F>(handle: HWND, mutate: F)
 where
     F: FnOnce(&mut dyn ItemModel) -> bool,
 {
-    // 並べ替えで全 index がずれる。編集中のインラインリネーム（#899）は畳む。
+    // 変更前の選択状態を安定 ID で退避してから適用する（並べ替えで全 index がずれるため、
+    // 退避は必ず `mutate` の前）。`mutate` が false（フラットモデル以外／並びが変わらなかった）
+    // なら**ここで終わり**——後始末は 1 つも行わない。
+    let Some((sel_sids, chk_sids, cur_sid, anc_sid)) = ({
+        let Some(state) = (unsafe { state_mut(handle) }) else {
+            return;
+        };
+        let model_ref = state.model.as_deref();
+        let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
+            idxs.into_iter()
+                .filter_map(|i| m.and_then(|m| m.stable_id(i)))
+                .collect()
+        };
+        let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
+        let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
+        let cur_sid = state
+            .selection
+            .current()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let anc_sid = state
+            .selection
+            .anchor()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let changed = match state.model.as_deref_mut() {
+            Some(model) => mutate(model),
+            None => false,
+        };
+        changed.then_some((sel_sids, chk_sids, cur_sid, anc_sid))
+    }) else {
+        return;
+    };
+
+    // 並べ替えで全 index がずれるので、編集中のインラインリネーム（#899）は畳む。
+    //
+    // **畳むのは行が実際に動いたときだけ**（#1426）。`mutate` の前に無条件で畳むと、並びを 1 つも
+    // 変えなかった呼び出し——計算済みフォルダーサイズの反映で位置が変わらなかった、自然順の
+    // 設定が同値だった——でも入力中の改名が黙って捨てられる。`state` の借用を手放してから
+    // 呼ぶこと（`inline_edit::finish` が自分で取り直す）。取り消しは表示 index を見ないので、
+    // 並べ替えた後に呼んでも結果は変わらない。
     inline_edit::cancel(handle);
+
     let Some(state) = (unsafe { state_mut(handle) }) else {
         return;
     };
-    // 変更前の選択状態を安定 ID で退避（並べ替えで全 index がずれるため）。
-    let model_ref = state.model.as_deref();
-    let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
-        idxs.into_iter()
-            .filter_map(|i| m.and_then(|m| m.stable_id(i)))
-            .collect()
-    };
-    let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
-    let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
-    let cur_sid = state
-        .selection
-        .current()
-        .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
-    let anc_sid = state
-        .selection
-        .anchor()
-        .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
-
-    // 並べ替えを適用。`mutate` が false（フラットモデル以外）なら何もしない。
-    {
-        let Some(model) = state.model.as_deref_mut() else {
-            return;
-        };
-        if !mutate(model) {
-            return;
-        }
-    }
-
     // 退避した安定 ID を新しい表示 index へ再マップする。グループを畳んで可視 index から
     // 消えた項目は `visible_index_of` が `None` を返し、選択から自然に脱落する（#880）。
     let count = state.model.as_deref().map_or(0, |m| m.count());

@@ -389,14 +389,38 @@ pub(crate) fn seed_list_with_viewport_observing_cells(
     items: Vec<FileItem>,
     rows: usize,
 ) -> CellTextsHandle {
+    seed_list_with_viewport_observing_measurement(state, items, rows).cells
+}
+
+/// 一覧へ載った計算結果（#39 / #1426）を、モックを `Box` へ入れた後も覗くためのハンドル束。
+pub(crate) struct MeasurementHandles {
+    /// サイズ列のセルテキスト（`(安定 ID, 列)` → 表示文字列）。
+    pub cells: CellTextsHandle,
+    /// 比較キーへ載せられた `(安定 ID, バイト数)`（#1426）。
+    pub measured: Arc<std::sync::Mutex<Vec<(usize, u64)>>>,
+    /// 反映で並べ替えが起きる状態にするスイッチ（実ビューはサイズ列で並べ替え中なら並べ替える）。
+    pub reorder: Arc<std::sync::Mutex<bool>>,
+}
+
+/// [`seed_list_with_viewport`] の計算結果観測付き版（#1105 / #1426）。表示（セルテキスト）と
+/// 比較キー（数値）のどちらへ、どの安定 ID で反映されたかを検証するテスト用。
+pub(crate) fn seed_list_with_viewport_observing_measurement(
+    state: &mut WindowState,
+    items: Vec<FileItem>,
+    rows: usize,
+) -> MeasurementHandles {
     let mock = MockListView::new();
     mock.set_viewport(0, rows);
-    let cell_texts = mock.cell_texts.clone();
+    let handles = MeasurementHandles {
+        cells: mock.cell_texts.clone(),
+        measured: mock.measured_sizes.clone(),
+        reorder: mock.measured_sizes_reorder.clone(),
+    };
     state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
     enable_role_resolve_jobs(state);
     super::DirectoryListingController::apply_items_to_pane(state, 0, items, None, true)
         .expect("apply_items_to_pane should succeed");
-    cell_texts
+    handles
 }
 
 /// アクティブタブの一覧で、安定 ID `index` の行へアイコン解決が投入済みか（#1116）。

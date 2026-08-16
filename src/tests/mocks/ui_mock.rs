@@ -74,6 +74,13 @@ pub struct MockListView {
     /// `apply_resolved_cell_text` で反映された非同期セルテキスト（#1105）。キーは
     /// **(安定 ID, 列)** で実ビューの `cell_overrides` と同じ。空文字は削除として扱う。
     pub cell_texts: Arc<Mutex<HashMap<(usize, ColumnId), String>>>,
+    /// `apply_measured_sizes` で渡された計算済みフォルダーサイズ（#1426）。`(安定 ID, バイト数)`。
+    pub measured_sizes: Arc<Mutex<Vec<(usize, u64)>>>,
+    /// `apply_measured_sizes` が「並べ替えが起きた」と答えるか（#1426）。既定 `false`。
+    ///
+    /// 実ビューはモデルの現在のソートがサイズ列のときだけ `true` を返す。モックはモデルを
+    /// 保持しないので、そのロールにいる状況は [`Self::set_measured_sizes_reorder`] で作る。
+    pub measured_sizes_reorder: Arc<Mutex<bool>>,
     /// `set_inactive_dim` で配られた減光量（#1429）。既定 0＝減光なし。
     ///
     /// `Box<dyn ListViewOperation>` へ入れた後は中を覗けないため、差し込む前にこのハンドルを
@@ -110,6 +117,8 @@ impl MockListView {
             icon_size: Arc::new(Mutex::new(IconSize::default())),
             group_role: Arc::new(Mutex::new(None)),
             cell_texts: Arc::new(Mutex::new(HashMap::new())),
+            measured_sizes: Arc::new(Mutex::new(Vec::new())),
+            measured_sizes_reorder: Arc::new(Mutex::new(false)),
             inactive_dim: Arc::new(Mutex::new(0)),
             filtered: Arc::new(Mutex::new(false)),
         }
@@ -125,6 +134,13 @@ impl MockListView {
     /// 呼び出し側がどちらをキーに使っているかをテストで固定するために使う。
     pub fn set_stable_id_base(&self, base: usize) {
         *self.stable_id_base.lock().unwrap() = base;
+    }
+
+    /// 計算済みフォルダーサイズの反映（#1426）で並べ替えが起きる状態にする。実ビューは現在の
+    /// ソートがサイズ列のときだけ並べ替えるので、その分岐の呼び出し側（`roles_updater` の
+    /// 再 seed）を検証するテストはこれを立てる。
+    pub fn set_measured_sizes_reorder(&self, reorder: bool) {
+        *self.measured_sizes_reorder.lock().unwrap() = reorder;
     }
 
     /// 可視範囲を表示 index の半開区間 `[start, end)` に固定する（#1116）。以後
@@ -304,6 +320,17 @@ impl ListViewOperation for MockListView {
             .lock()
             .unwrap()
             .push(format!("set_natural_sort({natural})"));
+    }
+    /// 計算済みフォルダーサイズの比較キーへの反映（#1426）。並べ替えの中身は
+    /// `FileItemModel::set_measured_sizes` 側のテストが受け持つので、モックは渡された値を
+    /// 控え、並べ替えの有無は [`MockListView::set_measured_sizes_reorder`] の設定で答える。
+    fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("apply_measured_sizes({sizes:?})"));
+        self.measured_sizes.lock().unwrap().extend_from_slice(sizes);
+        *self.measured_sizes_reorder.lock().unwrap()
     }
     fn apply_resolved_icon(&self, index: usize, icon: crate::application::item_model::IconRef) {
         self.calls.lock().unwrap().push(format!(
