@@ -471,6 +471,18 @@ impl AppConfig {
         self.window.new_tab_location.as_deref() == Some(NEW_TAB_LOCATION_HOME)
     }
 
+    /// 「新しいタブで開く」（#1418）で、同じ場所のタブが既にあれば合流するか（#1712）。
+    /// **未設定は無効**＝常に新規タブを作る（従来の挙動）。`"pane"` 以外の値（未知の文字列を
+    /// 含む）はすべて既定へ倒す。
+    ///
+    /// 効くのは #1418 の 3 入口（中クリック / コマンド `open-in-new-tab` / 右クリック
+    /// メニュー）だけで、`Ctrl+Insert` とタブバーの + （[`Self::new_tab_opens_home`] の経路）は
+    /// 対象外。あちらは「いま居る場所をもう 1 枚開く」＝**アクティブタブ自身と必ず一致する**
+    /// ので、合流させるとタブの複製ができなくなる。
+    pub fn new_tab_finds_existing(&self) -> bool {
+        self.window.new_tab_find_existing.as_deref() == Some(NEW_TAB_FIND_EXISTING_PANE)
+    }
+
     /// 拡張子グループごとの色分け表示を行うか（#865）。**未設定は有効**（更新チェックと
     /// 同じオプトアウト設定で、Issue の「既定のグループ/色セットを内蔵し」に対応する）。
     pub fn file_colors_enabled(&self) -> bool {
@@ -1373,12 +1385,26 @@ pub struct WindowConfig {
     /// 未設定・未知の値はいずれも既定＝カレントパスになる。
     #[serde(default)]
     pub new_tab_location: Option<String>,
+    /// 「新しいタブで開く」（#1418）で、同じ場所のタブが既にあるとき合流するか（#1712）。
+    /// `"never"`（常に新規タブ・既定）か `"pane"`（そのペインのタブから探して切り替える）。
+    /// 読み取りは [`AppConfig::new_tab_finds_existing`] を使う。
+    ///
+    /// `new_tab_location` と同じく enum ではなく文字列で持つ（未知の値で config 全体が
+    /// 既定へ落ちるのを避けるため）。真偽値にしないのは、探す範囲を後から広げる
+    /// （全ペイン）余地を値として残しておくため。
+    #[serde(default)]
+    pub new_tab_find_existing: Option<String>,
 }
 
 /// [`WindowConfig::new_tab_location`] の値: カレントパス（既定）。
 pub const NEW_TAB_LOCATION_CURRENT: &str = "current";
 /// [`WindowConfig::new_tab_location`] の値: ホーム画面（`home://`, #681）。
 pub const NEW_TAB_LOCATION_HOME: &str = "home";
+
+/// [`WindowConfig::new_tab_find_existing`] の値: 合流しない（常に新規タブ・既定）。
+pub const NEW_TAB_FIND_EXISTING_NEVER: &str = "never";
+/// [`WindowConfig::new_tab_find_existing`] の値: **そのペインの**タブから探して合流する。
+pub const NEW_TAB_FIND_EXISTING_PANE: &str = "pane";
 
 impl Default for WindowConfig {
     fn default() -> Self {
@@ -1402,6 +1428,7 @@ impl Default for WindowConfig {
             preview_width: None,
             collapsed_tree_sections: None,
             new_tab_location: None,
+            new_tab_find_existing: None,
         }
     }
 }
@@ -1451,6 +1478,8 @@ mod tests {
         assert_eq!(config.collapsed_tree_sections, None);
         // 既定は未設定＝カレントパスで新規タブを開く (#1261)
         assert_eq!(config.new_tab_location, None);
+        // 既定は未設定＝既存タブへ合流せず常に新規タブを作る (#1712)
+        assert_eq!(config.new_tab_find_existing, None);
     }
 
     /// 新規タブの初期表示（#1261）。既定はカレントパスで、`"home"` のときだけホームになる。
@@ -1493,6 +1522,52 @@ new_tab_location = "{value}"
             assert!(
                 !loaded.new_tab_opens_home(),
                 "{value:?} should fall back to the current path"
+            );
+            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            assert_eq!(loaded.window.width, 1024);
+        }
+    }
+
+    /// 既存タブへの合流（#1712）。既定は無効で、`"pane"` のときだけ有効になる。
+    #[test]
+    fn test_new_tab_finds_existing_defaults_to_false() {
+        assert!(!AppConfig::default().new_tab_finds_existing());
+
+        let config = AppConfig {
+            window: WindowConfig {
+                new_tab_find_existing: Some(NEW_TAB_FIND_EXISTING_PANE.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(config.new_tab_finds_existing());
+        // TOML 往復で設定が保たれる（再起動後も効く）。
+        assert!(roundtrip(config).new_tab_finds_existing());
+    }
+
+    /// 明示された `"never"` と、未知の値はどちらも既定（常に新規タブ）へ倒す（#1712）。
+    /// 未知の値で config 全体がデフォルトへ落ちないことも併せて確かめる（#1261 と同型）。
+    #[test]
+    fn test_new_tab_find_existing_unknown_value_falls_back_to_never() {
+        for value in [NEW_TAB_FIND_EXISTING_NEVER, "Pane", "all-panes", "true", ""] {
+            let toml_str = format!(
+                r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+new_tab_find_existing = "{value}"
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert!(
+                !loaded.new_tab_finds_existing(),
+                "{value:?} should fall back to always opening a new tab"
             );
             // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
             assert_eq!(loaded.window.width, 1024);

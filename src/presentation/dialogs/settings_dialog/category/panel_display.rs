@@ -3,7 +3,10 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
 use windows::core::w;
 
-use crate::domain::config::{AppConfig as Config, NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME};
+use crate::domain::config::{
+    AppConfig as Config, NEW_TAB_FIND_EXISTING_NEVER, NEW_TAB_FIND_EXISTING_PANE,
+    NEW_TAB_LOCATION_CURRENT, NEW_TAB_LOCATION_HOME,
+};
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
@@ -18,6 +21,7 @@ pub const ID_RADIO_NEW_TAB_HOME: i32 = 404;
 pub const ID_CHECK_DIM_INACTIVE_PANE: i32 = 405;
 pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
+pub const ID_CHECK_NEW_TAB_FIND_EXISTING: i32 = 408;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
@@ -28,20 +32,21 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 8] = [
+const DISPLAY_IDS: [i32; 9] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
     ID_CHECK_DIM_INACTIVE_PANE,
     ID_LABEL_NEW_TAB,
     ID_RADIO_NEW_TAB_CURRENT,
     ID_RADIO_NEW_TAB_HOME,
+    ID_CHECK_NEW_TAB_FIND_EXISTING,
     ID_CHECK_NATURAL_SORT,
     ID_CHECK_FILTER_CLEAR_ON_GO_UP,
 ];
 
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
-/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、自然順ソート（#1357）・
-/// 即時フィルター中の「上へ」（#1442）のチェックボックスを保持する。
+/// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、既存タブへの合流（#1712）・
+/// 自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）のチェックボックスを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
@@ -50,6 +55,7 @@ pub struct DisplayPanel {
     new_tab_label: HWND,
     new_tab_current: HWND,
     new_tab_home: HWND,
+    new_tab_find_existing: HWND,
     natural_sort: HWND,
     filter_clear_on_go_up: HWND,
 }
@@ -115,13 +121,23 @@ pub fn create(
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
-    // 自然順ソート（#1357）。ラジオの群はここで閉じる——`ControlBuilder` が既定で
-    // `WS_GROUP` を付けるので、閉じるために書くことは無い（#1697）。
+    // 既存タブへの合流（#1712）。「新しいタブで開く」の設定なので新規タブの並びへ置く。
+    // ラジオの群はここで閉じる——`ControlBuilder` が既定で `WS_GROUP` を付けるので、
+    // 閉じるために書くことは無い（#1697）。
+    let new_tab_find_existing = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-new-tab-find-existing"))
+        .style(check_style)
+        .rect(16, 204, 420, 24)
+        .id(ID_CHECK_NEW_TAB_FIND_EXISTING)
+        .build()?;
+
+    // 自然順ソート（#1357）。
     let natural_sort = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-natural-sort"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
-        .rect(16, 212, 360, 24)
+        .rect(16, 244, 360, 24)
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;
 
@@ -131,7 +147,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-filter-clear-on-go-up"))
         .style(check_style)
-        .rect(16, 244, 420, 24)
+        .rect(16, 276, 420, 24)
         .id(ID_CHECK_FILTER_CLEAR_ON_GO_UP)
         .build()?;
 
@@ -217,6 +233,19 @@ pub fn create(
             Some(WPARAM(if home { BST_CHECKED } else { BST_UNCHECKED })),
             Some(LPARAM(0)),
         );
+
+        // #1712: 既定はオフ。未設定・未知の値はどちらも「常に新規タブ」で開く。
+        let find_existing_check = if config.new_tab_finds_existing() {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            new_tab_find_existing,
+            BM_SETCHECK,
+            Some(WPARAM(find_existing_check)),
+            Some(LPARAM(0)),
+        );
     }
 
     DialogHelper::apply_font_to_controls(parent, &DISPLAY_IDS, h_font);
@@ -229,6 +258,7 @@ pub fn create(
         new_tab_label,
         new_tab_current,
         new_tab_home,
+        new_tab_find_existing,
         natural_sort,
         filter_clear_on_go_up,
     }))
@@ -260,6 +290,16 @@ impl SettingsPanel for DisplayPanel {
             }
             .to_string(),
         );
+        // 既定側も明示的に書き出す（#1712）。書かないと、合流を切ったつもりが `None` へ
+        // 戻らず旧値のまま残る（#1261 と同じ理由）。
+        config.window.new_tab_find_existing = Some(
+            if Self::is_checked(self.new_tab_find_existing) {
+                NEW_TAB_FIND_EXISTING_PANE
+            } else {
+                NEW_TAB_FIND_EXISTING_NEVER
+            }
+            .to_string(),
+        );
         // 既定（ON）側も明示的に書き出す。`natural_sort_enabled()` は未設定を ON と読むので、
         // 書かないと OFF にしたつもりが次回起動で ON へ戻る (#1357)。
         config.sort.get_or_insert_with(Default::default).natural =
@@ -277,8 +317,9 @@ impl SettingsPanel for DisplayPanel {
                 (self.new_tab_label, 120, 300, 20),
                 (self.new_tab_current, 144, 300, 24),
                 (self.new_tab_home, 172, 300, 24),
-                (self.natural_sort, 212, 360, 24),
-                (self.filter_clear_on_go_up, 244, 420, 24),
+                (self.new_tab_find_existing, 204, 420, 24),
+                (self.natural_sort, 244, 360, 24),
+                (self.filter_clear_on_go_up, 276, 420, 24),
             ] {
                 let _ = SetWindowPos(
                     hwnd,
@@ -346,6 +387,7 @@ mod tests {
         let current = host.control(ID_RADIO_NEW_TAB_CURRENT);
         let home = host.control(ID_RADIO_NEW_TAB_HOME);
         let natural = host.control(ID_CHECK_NATURAL_SORT);
+        let find_existing = host.control(ID_CHECK_NEW_TAB_FIND_EXISTING);
 
         assert_eq!(
             host.next_tab_item(host.start()),
@@ -354,7 +396,7 @@ mod tests {
         );
         assert_eq!(
             host.next_tab_item(current),
-            natural,
+            find_existing,
             "Tab はラジオ群をまたいで次のコントロールへ進む（群の 2 番目は飛ばす）"
         );
 
@@ -381,6 +423,11 @@ mod tests {
             host.next_group_item(natural),
             natural,
             "チェックボックスの群が隣まで伸びている"
+        );
+        assert_eq!(
+            host.next_group_item(find_existing),
+            find_existing,
+            "合流のチェックボックス（#1712）がラジオの群を閉じていない"
         );
     }
 

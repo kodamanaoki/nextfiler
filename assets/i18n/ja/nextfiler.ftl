@@ -997,6 +997,7 @@ settings-display-dim-inactive-pane = 非アクティブペインを減光する
 settings-display-new-tab-label = 新規タブで開く場所
 settings-display-new-tab-current = 現在のフォルダー
 settings-display-new-tab-home = ホーム
+settings-display-new-tab-find-existing = 同じフォルダーのタブがあれば新規タブを作らず切り替える
 settings-display-natural-sort = ファイル名の連番を数値として比較する（自然順）
 settings-display-filter-clear-on-go-up = 即時フィルター中の「上へ」でまずフィルターを解除する
 dialog-settings-category-viewer = ビューアー

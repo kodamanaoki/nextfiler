@@ -1005,6 +1005,7 @@ settings-display-dim-inactive-pane = Dim the inactive pane
 settings-display-new-tab-label = New tabs open at
 settings-display-new-tab-current = Current folder
 settings-display-new-tab-home = Home
+settings-display-new-tab-find-existing = Switch to the existing tab instead of opening a duplicate
 settings-display-natural-sort = Compare numbers in file names numerically (natural order)
 settings-display-filter-clear-on-go-up = Go Up clears the quick filter first
 dialog-settings-category-viewer = Viewer
