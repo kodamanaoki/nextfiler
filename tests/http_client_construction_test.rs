@@ -17,15 +17,24 @@
 //!   共通設定を載せた [`nextfiler::infrastructure::http_client`] の `builder()` / `new_client()`
 //!   を通す。個別の timeout やリダイレクト方針は返ってきた builder へ足せる。
 //!
-//! - **`reqwest::Client` / `reqwest::ClientBuilder` に別名を付けない。** 文字列走査は型名の
-//!   綴りしか見ないので、`use reqwest::Client as HttpClient;` を足せば `HttpClient::new()` が
-//!   走査をすり抜ける。別名を作る宣言のほうを禁じて、綴りを 1 つに保つ。
+//! - **`reqwest::Client` / `reqwest::ClientBuilder` を名前で import しない。** 文字列走査は
+//!   型名の綴りしか見ないので、別名を挟まれると追えなくなる。しかも別名は**二段階で作れる**
+//!   （`use reqwest::Client;` + `type HttpClient = Client;`、`use reqwest as http;` +
+//!   `use http::Client as HttpClient;`）ので、`as` の付いた宣言だけ禁じても閉じない。
+//!   **名前で持ち込むこと自体**を禁じれば、別名の材料がそもそも手に入らない。型として
+//!   書きたいときは `reqwest::Client` と完全修飾すればよい（現に全箇所そうしている）。
+//! - **`use reqwest as X;` で crate 自体に別名を付けない。** 上の二段階の 1 段目になる。
 //!
 //! # 何を対象にしないか
 //!
 //! - **`S3Client::new(` のような別の型。** `Client` の直前が識別子の一部なら別物として通す。
-//! - **型として名前を書くこと。** `http: reqwest::Client` のようなフィールドや戻り値の型は
-//!   構築しないので通す。禁じるのは**構築**と**別名付け**だけ。
+//!   他クレートの `Client` への別名（`use crate::foo::Client as DomainClient;`）も、走査が
+//!   reqwest の枝に錨を打っているので通る。
+//! - **完全修飾で型を書くこと。** `http: reqwest::Client` のようなフィールドや戻り値の型は
+//!   構築せず、別名の材料にもならないので通す。
+//! - **構築そのものの追跡。** 別名を追って `HttpClient::new()` を挙げる、という解決は採らない
+//!   （文字列走査では import グラフを追えず、正しくやるなら構文解析が要る）。材料の持ち込みを
+//!   1 段目で塞げば、その綴りがそもそも存在しえないので契約としては同値になる。
 //! - **コメントと文字列リテラル。** `lex` が潰すので、説明文に書いた例は違反にならない。
 
 mod common;
@@ -112,15 +121,18 @@ fn reqwest_branch(item: &str, at: usize) -> Option<(usize, usize)> {
     Some((p, item.len()))
 }
 
-/// `reqwest::Client` / `reqwest::ClientBuilder` に別名を与える宣言の位置。
+/// 構築の材料を名前で持ち込む宣言の位置。
 ///
-/// `use` 項目は `;` までを 1 単位として見るので、`use reqwest::{\n Client as C,\n …\n};` の
-/// ように複数行へ折れていても拾える。型別名は `= reqwest::Client;` の形（直後が `::` なら
-/// 構築なので [`client_constructions`] の担当）で見る。
-fn reqwest_type_aliases(masked: &str) -> Vec<usize> {
+/// 拾うのは 3 つ。いずれも **reqwest に錨を打つ**ので、他クレートの `Client` は巻き込まない。
+///
+/// 1. reqwest の枝の中の `Client` / `ClientBuilder`（`as` の有無を問わない）
+/// 2. `use reqwest as X;` / `use reqwest::{self as X};`（crate 自体への別名）
+/// 3. `type X = reqwest::Client;`（直後が `::` なら構築なので [`client_constructions`] の担当）
+///
+/// `use` 項目は `;` までを 1 単位として見るので、複数行へ折れた brace list も拾える。
+fn reqwest_constructor_imports(masked: &str) -> Vec<usize> {
     let mut out = Vec::new();
 
-    // `use …;` の中で、reqwest にぶら下がる枝の `Client as` / `ClientBuilder as`
     let mut from = 0usize;
     while let Some(hit) = masked[from..].find("use") {
         let at = from + hit;
@@ -141,17 +153,31 @@ fn reqwest_type_aliases(masked: &str) -> Vec<usize> {
             if !ident_starts_at(item, root, "reqwest") {
                 continue;
             }
+            // `use reqwest as http;` — crate 自体への別名
+            if item[root + "reqwest".len()..]
+                .trim_start()
+                .starts_with("as ")
+            {
+                out.push(at + root);
+                continue;
+            }
             let Some((start, stop)) = reqwest_branch(item, root) else {
                 continue;
             };
             let branch = &item[start..stop];
-            for name in ALIASABLE {
+            // `use reqwest::{self as http};` も crate 自体への別名
+            for name in ALIASABLE.iter().chain(std::iter::once(&"self")) {
                 for i in 0..branch.len() {
-                    if ident_starts_at(branch, i, name)
-                        && branch[i + name.len()..].trim_start().starts_with("as ")
-                    {
-                        out.push(at + start + i);
+                    if !ident_starts_at(branch, i, name) {
+                        continue;
                     }
+                    // `self` は別名を付けたときだけ材料になる（`use reqwest::{self, Method}` は
+                    // reqwest という綴りを増やさない）。型のほうは import した時点で材料。
+                    if *name == "self" && !branch[i + name.len()..].trim_start().starts_with("as ")
+                    {
+                        continue;
+                    }
+                    out.push(at + start + i);
                 }
             }
         }
@@ -212,8 +238,12 @@ fn reqwest_clients_are_built_only_through_http_client() {
         for at in built {
             violations.push(format!("{}:{} — 直接構築", relative, line_of(&src, at)));
         }
-        for at in reqwest_type_aliases(&masked) {
-            violations.push(format!("{}:{} — 別名付け", relative, line_of(&src, at)));
+        for at in reqwest_constructor_imports(&masked) {
+            violations.push(format!(
+                "{}:{} — 名前で import",
+                relative,
+                line_of(&src, at)
+            ));
         }
     }
     // 例外に挙げた側が実際に組み立てていること。移動や改名でここが空になると、走査は
@@ -224,56 +254,86 @@ fn reqwest_clients_are_built_only_through_http_client() {
     );
     assert!(
         violations.is_empty(),
-        "`reqwest::Client` を共通入口の外で組み立て / 別名付けしている\
+        "`reqwest::Client` を共通入口の外で組み立てるか、その材料を名前で持ち込んでいる\
          （ring provider の登録と接続の再試行が抜ける）。\
-         `infrastructure::http_client::builder()` を通すこと:\n  {}",
+         `infrastructure::http_client::builder()` を通すこと。型として書きたいだけなら\
+         `reqwest::Client` と完全修飾すること:\n  {}",
         violations.join("\n  ")
     );
 }
 
-/// 別名走査の固定テスト。**挙げる形と通す形を両方**押さえる。
+/// import 走査の固定テスト。**挙げる形と通す形を両方**押さえる。
 #[test]
-fn the_scan_rejects_aliases_of_the_reqwest_constructor_types() {
+fn the_scan_rejects_named_imports_of_the_reqwest_constructor_types() {
     for bad in [
+        // 別名あり
         "use reqwest::Client as HttpClient;",
         "use reqwest::ClientBuilder as B;",
         "use reqwest::{Client as HttpClient, Method};",
         "use reqwest::{\n    Client as HttpClient,\n    Method,\n};",
+        // 別名なしでも「材料を名前で持ち込む」ので挙げる。これを通すと
+        // `type HttpClient = Client;` の 2 段階で迂回できてしまう。
+        "use reqwest::Client;",
+        "use reqwest::{Client, Method};",
+        "use reqwest::ClientBuilder;",
+        "use reqwest::blocking::Client;",
+        // crate 自体への別名。`use http::Client as HttpClient;` の 1 段目になる。
+        "use reqwest as http;",
+        "use reqwest::{self as http};",
+        // 型別名
         "type HttpClient = reqwest::Client;",
         "type B = reqwest::ClientBuilder;",
-        // 別 root と混ざっていても、reqwest の枝の別名は挙げる
+        // 別 root と混ざっていても、reqwest の枝なら挙げる
         "use {crate::foo::Bar, reqwest::Client as HttpClient};",
         // 入れ子の枝の中でも挙げる
         "use reqwest::{header::HeaderMap, Client as HttpClient};",
     ] {
         assert!(
-            !reqwest_type_aliases(&lex(bad).masked).is_empty(),
-            "挙げるべき別名を見逃した: {bad}"
+            !reqwest_constructor_imports(&lex(bad).masked).is_empty(),
+            "挙げるべき import を見逃した: {bad}"
         );
     }
 
     for good in [
-        // 別名を作らない import
+        // 構築の材料にならない import
         "use reqwest::{Method, RequestBuilder, StatusCode};",
         "use reqwest::Method as M;",
-        // 型として名前を書くだけ（構築しない）
+        "use reqwest::{self, Method};",
+        "use reqwest::header::HeaderMap;",
+        // 型として完全修飾で書くだけ（構築しない）
         "pub struct S3Client {\n    http: reqwest::Client,\n}",
         "fn b() -> reqwest::ClientBuilder { http_client::builder() }",
-        // 構築は client_constructions の担当。別名走査では挙げない。
+        // 構築は client_constructions の担当。import 走査では挙げない。
         "let c = reqwest::Client::new();",
-        // 別のクレート・別の型の別名
+        // 別のクレート・別の型
         "use crate::infrastructure::webdav_filesystem::client::WebDavClient as Dav;",
-        // 同じ use 項目に別 root が混ざっていても、reqwest の枝に無い `as` は通す
         "use {crate::foo::Client as DomainClient, reqwest::Method};",
         "use {reqwest::Method, crate::foo::ClientBuilder as DomainBuilder};",
-        // reqwest の枝は入れ子でも、別名を付けていなければ通す
-        "use reqwest::{header::HeaderMap, Client, Method};",
+        "type Dav = crate::infrastructure::webdav_filesystem::client::WebDavClient;",
         // 名前に reqwest を含むだけの別モジュール
         "use crate::reqwest_helpers::Client as C;",
     ] {
         assert!(
-            reqwest_type_aliases(&lex(good).masked).is_empty(),
-            "通すべき形を別名として挙げた: {good}"
+            reqwest_constructor_imports(&lex(good).masked).is_empty(),
+            "通すべき形を違反として挙げた: {good}"
+        );
+    }
+}
+
+/// レビューで挙がった**二段階の迂回**を、走査のどこかが必ず捕まえること（#1692 / PR#1702）。
+///
+/// 1 段目（材料の持ち込み）で落とすのが要点。構築の綴りだけを見ていると
+/// `HttpClient::new()` は `Client` の直前が識別子なので通ってしまう。
+#[test]
+fn the_scan_closes_two_step_aliases() {
+    for bypass in [
+        "use reqwest::Client;\ntype HttpClient = Client;\nlet c = HttpClient::new();",
+        "use reqwest as http;\nuse http::Client as HttpClient;\nlet c = HttpClient::new();",
+    ] {
+        let masked = lex(bypass).masked;
+        assert!(
+            !reqwest_constructor_imports(&masked).is_empty(),
+            "二段階の 1 段目を見逃した: {bypass}"
         );
     }
 }
