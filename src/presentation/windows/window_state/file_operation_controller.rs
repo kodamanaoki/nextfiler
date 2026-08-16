@@ -2552,9 +2552,13 @@ mod tests {
         set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
 
         // MockListView の handle は全て NULL なので、宛先はペイン 0（＝カレント C:\dst）に解決する。
-        let target = HWND(std::ptr::null_mut());
+        let target = crate::presentation::components::specs::DropDestination::View {
+            view: HWND(std::ptr::null_mut()),
+            x: 0,
+            y: 0,
+        };
         assert_eq!(
-            FileOperationController::drop_effect_at(&mut state, target, 0, 0, false, false),
+            FileOperationController::drop_effect_at(&mut state, target, false, false),
             Some(crate::presentation::components::specs::DropEffectKind::Move),
             "凍結された遷移前の選択が宛先へ移動できる"
         );
@@ -2562,7 +2566,7 @@ mod tests {
         // 凍結を捨てると生の選択を読み、宛先と同じ親なので Redundant＝不可になる。
         FileOperationController::clear_drag_source(&mut state);
         assert_eq!(
-            FileOperationController::drop_effect_at(&mut state, target, 0, 0, false, false),
+            FileOperationController::drop_effect_at(&mut state, target, false, false),
             None,
             "凍結が無ければ遷移後の選択を読む（＝本 Issue で塞いだ穴）"
         );

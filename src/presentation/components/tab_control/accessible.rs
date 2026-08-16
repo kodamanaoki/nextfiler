@@ -279,14 +279,8 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
                 return moved;
             }
             Some(ItemAction::NewTab) => {
-                let ctrl_id = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                        hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::GWLP_ID,
-                    )
-                } as i32;
                 crate::presentation::windows::main_window::app_message::AppMessage::NewTab {
-                    pane_index: event_handler::ctrl_id_to_pane_idx(ctrl_id),
+                    pane_index: event_handler::pane_index_of(hwnd),
                 }
             }
             Some(ItemAction::SelectTab(i)) => event_handler::select_tab(state, hwnd, *i),

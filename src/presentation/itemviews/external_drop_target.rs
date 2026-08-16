@@ -1,17 +1,24 @@
-//! 外部（Explorer 等）→ NextFiler ドロップ（#588）。
+//! OLE 経由で届くドロップの受け口（#588 / #1730）。
 //!
-//! 各アイテムビュー（リストペイン／ツリー）の HWND に `RegisterDragDrop` で登録する
-//! `IDropTarget` 実装。`CF_HDROP` で渡されるローカルパス群を、宛先ビュー上の座標から解決した
-//! ディレクトリへコピー／移動する。可否判定・転送投入は
+//! `RegisterDragDrop` で登録する `IDropTarget` 実装。**受ける面（[`DropSurface`]）が違うだけで
+//! 中身は 1 つ**で、アイテムビュー（リストペイン／ツリー）とタブバーの両方に登録される。
+//! `CF_HDROP` で渡されるローカルパス群、または自インスタンス由来の仮想ドラッグ（#597）の選択を、
+//! 面から解決した宛先へコピー／移動する。可否判定・転送投入は
 //! [`FileOperationController`](crate::presentation::windows::window_state::FileOperationController)
 //! に委譲し、内部 D&D（#587）と同じ門番（`evaluate_drop`）・合流（`submit_transfer`）に乗せる。
 //!
-//! ハイライト表示は内部 D&D と同じ私的メッセージ（`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE`）を
-//! 対象ビューへ送って駆動する。ドラッグ中のカーソルは OLE 既定（返した `DROPEFFECT` に追従して
-//! コピー／移動／禁止が自動表示される）に委ねるため、自前のカーソル制御は行わない。
+//! 面を 2 つに増やしても分岐が 2 か所（宛先の解決とハイライトの通知）で済むのは、宛先の指し方を
+//! [`DropDestination`] が吸収しているため。右ドラッグメニュー（#590）・仮想ドラッグ（#597）・
+//! move でもソースへ `COPY` を返す二重削除の抑止といった規約は、面によらず 1 つの実装が持つ。
+//!
+//! ハイライト表示は内部 D&D と同じ私的メッセージ（ビューは `ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE`、
+//! 帯は `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE`）を送って駆動する。ドラッグ中のカーソルは OLE 既定
+//! （返した `DROPEFFECT` に追従してコピー／移動／禁止が自動表示される）に委ねるため、自前の
+//! カーソル制御は行わない。
 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
-use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
+use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
+use crate::presentation::components::tab_control;
 use crate::presentation::itemviews::item_list_view::{
     send_external_drag_leave, send_external_drag_over,
 };
@@ -32,13 +39,86 @@ use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetParent, GetWindowLongPtrW};
 use windows::core::{Ref, implement};
 
-/// アイテムビュー 1 つに対応する `IDropTarget`。`RegisterDragDrop` が AddRef で保持し、
+/// ドロップを受ける面（#1730）。COM 側と門番の間で「宛先をどう指すか」の違いを吸収する。
+#[derive(Clone, Copy)]
+pub enum DropSurface {
+    /// アイテムビュー（リストペイン／ツリー, #588）。宛先はビュー上の点。
+    View(HWND),
+    /// タブバー（#1730）。宛先は帯が当たり判定したタブで、**矩形も並び順も帯だけが知っている**。
+    TabBar(HWND),
+}
+
+impl DropSurface {
+    /// `RegisterDragDrop` の登録先＝座標変換とドラッグ画像の基準になる窓。
+    fn hwnd(self) -> HWND {
+        match self {
+            Self::View(h) | Self::TabBar(h) => h,
+        }
+    }
+
+    /// クライアント座標 `client` の宛先。`armed` はこのドラッグがファイルのドラッグか。
+    ///
+    /// **帯は武装していなければ問い合わせない。** 帯への問い合わせは滞留の計測も進める
+    /// （#1498）ので、ブラウザーからのテキストドラッグで訊くとタブが勝手に切り替わる。
+    /// ビュー側は座標がそのまま宛先なので `armed` を見ない——見ると、可否に依らず続けるべき
+    /// 端の自動スクロール（#590）まで止まる。
+    fn resolve_target(self, client: POINT, armed: bool) -> Option<DropDestination> {
+        match self {
+            Self::View(view) => Some(DropDestination::View {
+                view,
+                x: client.x,
+                y: client.y,
+            }),
+            Self::TabBar(bar) => armed
+                .then(|| tab_control::drop_destination_at(bar, client))
+                .flatten(),
+        }
+    }
+
+    /// ドラッグ位置を面へ通知する（ハイライト・端の自動スクロール）。
+    ///
+    /// 帯側が no-op なのは、[`Self::resolve_target`] の問い合わせが同じ通知を兼ねているため
+    /// （帯の hover は可否ではなく「いまどのタブを指しているか」で決まるので、`droppable` を
+    /// 渡す必要も無い）。
+    fn notify_drag_over(self, client: POINT, droppable: bool) {
+        match self {
+            Self::View(view) => send_external_drag_over(view, client.x, client.y, droppable),
+            Self::TabBar(_) => {}
+        }
+    }
+
+    /// ドラッグが離れた / 終わったことを面へ通知する。
+    fn notify_drag_leave(self) {
+        match self {
+            Self::View(view) => send_external_drag_leave(view),
+            Self::TabBar(bar) => tab_control::send_drag_leave(bar),
+        }
+    }
+
+    /// モーダル（右ドラッグメニュー #590）へ入る前に、面が持つ**タイマー**を畳む。
+    ///
+    /// 帯の 700ms 自動切替（#1498）はメニューのメッセージ配布で発火するので、畳まないと
+    /// 押している最中にタブが切り替わる（宛先は解決済みなので転送先は変わらないが、表示が
+    /// 動くのは驚きが大きい）。`NFTB_DRAG_LEAVE` は冪等なので、ドロップ終端でもう一度
+    /// 送られても構わない。
+    ///
+    /// **ビュー側は何もしない。** あちらで畳めるのはドロップ先ハイライトで、これはメニューが
+    /// 出ている間こそ「どこへ落ちるか」を見せるもの。消すのは従来どおりドロップの最後。
+    fn cancel_dwell_before_modal(self) {
+        match self {
+            Self::View(_) => {}
+            Self::TabBar(bar) => tab_control::send_drag_leave(bar),
+        }
+    }
+}
+
+/// 面 1 つに対応する `IDropTarget`。`RegisterDragDrop` が AddRef で保持し、
 /// `RevokeDragDrop` で解放される。`paths` は `DragEnter` で抽出した `CF_HDROP` のキャッシュ
 /// （`DragOver` 毎の再抽出を避ける）。
 #[implement(IDropTarget)]
 pub struct ExternalDropTarget {
-    /// 登録先（ドロップを受ける）ビューの HWND。
-    view: HWND,
+    /// ドロップを受ける面。
+    surface: DropSurface,
     /// ドラッグ中のソースパス群（`CF_HDROP` 由来。非ファイルドラッグ時は空）。
     paths: RefCell<Vec<PathBuf>>,
     /// OS 標準ドラッグ画像（半透明サムネイル）の描画を担うシェルヘルパー（#590）。生成失敗時は
@@ -57,12 +137,22 @@ pub struct ExternalDropTarget {
 }
 
 impl ExternalDropTarget {
+    /// アイテムビュー（リストペイン／ツリー, #588）に登録する受け口。
     pub fn new(view: HWND) -> Self {
+        Self::for_surface(DropSurface::View(view))
+    }
+
+    /// タブバー（#1730）に登録する受け口。
+    pub fn for_tab_bar(bar: HWND) -> Self {
+        Self::for_surface(DropSurface::TabBar(bar))
+    }
+
+    fn for_surface(surface: DropSurface) -> Self {
         // OleInitialize 済みの UI スレッドで生成する。失敗しても D&D 自体は機能する。
         let helper =
             unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
         Self {
-            view,
+            surface,
             paths: RefCell::new(Vec::new()),
             helper,
             right_drag: std::cell::Cell::new(false),
@@ -75,10 +165,17 @@ impl ExternalDropTarget {
     /// 転送完了メッセージの送信先（`submit_transfer` の `window`）として使う。
     fn with_state<R>(&self, f: impl FnOnce(HWND, &mut WindowState) -> R) -> Option<R> {
         unsafe {
-            let parent = GetParent(self.view).ok()?;
+            let parent = GetParent(self.surface.hwnd()).ok()?;
             let state = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState).as_mut()?;
             Some(f(parent, state))
         }
+    }
+
+    /// このドラッグがファイルのドラッグか（#1498）。`CF_HDROP` を持つか、自インスタンス由来の
+    /// 仮想ドラッグ（#597）ならば真。**保持せず毎回導出する**——`DragEnter` で立てて `Drop` で
+    /// 畳む状態を別に持つと、`paths` を取り出したあとの判定が食い違う。
+    fn armed(&self) -> bool {
+        self.virtual_drag.get() || !self.paths.borrow().is_empty()
     }
 
     /// `*pdweffect` へ効果を書き込む。`IDropTarget` のトレイトメソッドは `unsafe` にできない
@@ -90,11 +187,11 @@ impl ExternalDropTarget {
     }
 
     /// 自インスタンス由来の仮想ドラッグ（#597）の内部ドロップを確定する。ソース＝アクティブペインの
-    /// 選択、宛先＝ドロップ座標のターゲット。効果は左ドラッグなら修飾キー、右ドラッグならドロップ時
-    /// メニューで決め、`handle_internal_drop`（クロス FS 転送）へ合流する。投入したら `true`。
+    /// 選択、宛先＝`target`。効果は左ドラッグなら修飾キー、右ドラッグならドロップ時メニューで決め、
+    /// `handle_internal_drop`（クロス FS 転送）へ合流する。投入したら `true`。
     fn submit_virtual_internal_drop(
         &self,
-        client: POINT,
+        target: DropDestination,
         pt: &POINTL,
         right: bool,
         ctrl: bool,
@@ -104,23 +201,21 @@ impl ExternalDropTarget {
             let (allow_link, style) = self
                 .with_state(|_p, state| {
                     (
-                        FileOperationController::drop_effect_at(
-                            state, self.view, client.x, client.y, true, true,
-                        )
-                        .is_some(),
+                        FileOperationController::drop_effect_at(state, target, true, true)
+                            .is_some(),
                         MenuPopupStyle::from_theme(&state.ui.theme_state.theme),
                     )
                 })
                 .map_or((false, None), |(allow, style)| (allow, Some(style)));
-            unsafe { GetParent(self.view) }.ok().and_then(|p| {
-                FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link, style)
-            })
+            unsafe { GetParent(self.surface.hwnd()) }
+                .ok()
+                .and_then(|p| {
+                    FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link, style)
+                })
         } else {
             // 修飾キーから内部 D&D と同じ判定（可否・既定 move/copy を含む）で効果を求める。
             self.with_state(|_p, state| {
-                FileOperationController::drop_effect_at(
-                    state, self.view, client.x, client.y, ctrl, shift,
-                )
+                FileOperationController::drop_effect_at(state, target, ctrl, shift)
             })
             .flatten()
         };
@@ -128,22 +223,17 @@ impl ExternalDropTarget {
             return false;
         };
         self.with_state(|parent, state| {
-            let drop = PendingDrop {
-                target: self.view,
-                x: client.x,
-                y: client.y,
-                effect,
-            };
+            let drop = PendingDrop { target, effect };
             FileOperationController::handle_internal_drop(state, parent, drop);
         })
         .is_some()
     }
 
-    /// スクリーン座標の `POINTL` を、登録先ビューのクライアント座標へ変換する。
+    /// スクリーン座標の `POINTL` を、登録先の窓のクライアント座標へ変換する。
     fn to_client(&self, pt: &POINTL) -> POINT {
         let mut p = POINT { x: pt.x, y: pt.y };
         unsafe {
-            let _ = ScreenToClient(self.view, &mut p);
+            let _ = ScreenToClient(self.surface.hwnd(), &mut p);
         }
         p
     }
@@ -165,31 +255,33 @@ impl ExternalDropTarget {
         }
         let client = self.to_client(pt);
         let virtual_drag = self.virtual_drag.get();
+        let target = self.surface.resolve_target(client, self.armed());
         let paths = self.paths.borrow();
 
         // 自インスタンス由来の仮想ドラッグ（#597）はソースがアクティブペインの選択。物理パスが無いため
         // `drop_effect_at`（内部 D&D と同じ active-pane ソース判定）を使う。それ以外は `CF_HDROP` の
         // ローカルパスをソースとする外部ドロップ判定。
-        let effect = self.with_state(|_parent, state| {
-            if virtual_drag {
-                FileOperationController::drop_effect_at(
-                    state, self.view, client.x, client.y, ctrl, shift,
-                )
-            } else {
-                FileOperationController::external_drop_effect_at(
-                    state, self.view, client.x, client.y, ctrl, shift, &paths,
-                )
-            }
+        let effect = target.and_then(|target| {
+            self.with_state(|_parent, state| {
+                if virtual_drag {
+                    FileOperationController::drop_effect_at(state, target, ctrl, shift)
+                } else {
+                    FileOperationController::external_drop_effect_at(
+                        state, target, ctrl, shift, &paths,
+                    )
+                }
+            })
+            .flatten()
         });
 
         // 可否に依らず毎回ドラッグ位置を対象へ通知する（不可でも端の自動スクロールを継続させるため,
         // #590）。ハイライトは可否フラグで出し分け。離脱・ドロップ時のハイライト消去は OLE の
-        // `DragLeave`/`Drop` が `send_external_drag_leave` で行う。
-        let (dweffect, droppable) = match effect.flatten() {
+        // `DragLeave`/`Drop` が `notify_drag_leave` で行う。
+        let (dweffect, droppable) = match effect {
             Some(kind) => (effect_to_dropeffect(kind), true),
             None => (DROPEFFECT_NONE, false),
         };
-        send_external_drag_over(self.view, client.x, client.y, droppable);
+        self.surface.notify_drag_over(client, droppable);
         self.write_effect(pdweffect, dweffect);
         dweffect
     }
@@ -230,7 +322,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         if let (Some(helper), Some(data)) = (&self.helper, data) {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe {
-                let _ = helper.DragEnter(self.view, data, &p, effect);
+                let _ = helper.DragEnter(self.surface.hwnd(), data, &p, effect);
             }
         }
         Ok(())
@@ -256,7 +348,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         self.paths.borrow_mut().clear();
         self.right_drag.set(false);
         self.virtual_drag.set(false);
-        send_external_drag_leave(self.view);
+        self.surface.notify_drag_leave();
         if let Some(helper) = &self.helper {
             unsafe {
                 let _ = helper.DragLeave();
@@ -274,7 +366,12 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
     ) -> windows::core::Result<()> {
         let client = self.to_client(pt);
         let right = self.right_drag.replace(false);
+        // **宛先は武装を解く前に解決する。** `paths` を取り出したり `virtual_drag` を畳んだ後だと
+        // `armed()` が偽になり、帯への問い合わせ（＝当たり判定）が通らなくなる。
+        let target = self.surface.resolve_target(client, self.armed());
         let virtual_drag = self.virtual_drag.replace(false);
+        // 宛先が決まったら、モーダルへ入る前に面のタイマーを畳む（右ドラッグメニューは下）。
+        self.surface.cancel_dwell_before_modal();
 
         // ドラッグ画像の描画を先に終了させる（右ドラッグのメニュー表示前にゴーストを消す）。
         if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
@@ -290,53 +387,61 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         if virtual_drag {
             let ctrl = grfkeystate.0 & MK_CONTROL.0 != 0;
             let shift = grfkeystate.0 & MK_SHIFT.0 != 0;
-            let submitted = self.submit_virtual_internal_drop(client, pt, right, ctrl, shift);
+            let submitted = target.is_some_and(|target| {
+                self.submit_virtual_internal_drop(target, pt, right, ctrl, shift)
+            });
             let effect = if submitted {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
             };
             self.write_effect(pdweffect, effect);
-            send_external_drag_leave(self.view);
+            self.surface.notify_drag_leave();
             return Ok(());
         }
 
         // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。メニューが返した効果を
         // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡す。
-        let modifiers: Option<(bool, bool)> = if right {
+        //
+        // **宛先が無いなら右ドラッグでもメニューを出さない。** 帯では `tab_at` が + ボタン・
+        // シェブロン・タブの無い余白で `None` を返す（ビューは常に `Some`）。ここを素通しすると
+        // 禁止カーソルの場所で離してもメニューが開き、選んでも下の門番が転送を拒否する＝
+        // 押せるのに何も起きない項目を見せることになる（PR#1739 レビュー P2）。
+        let modifiers: Option<(bool, bool)> = target.and_then(|target| {
+            if !right {
+                return Some((
+                    grfkeystate.0 & MK_CONTROL.0 != 0,
+                    grfkeystate.0 & MK_SHIFT.0 != 0,
+                ));
+            }
             let (allow_link, style) = self
                 .with_state(|_p, state| {
                     let paths = self.paths.borrow();
                     (
                         FileOperationController::external_drop_effect_at(
-                            state, self.view, client.x, client.y, true, true, &paths,
+                            state, target, true, true, &paths,
                         )
                         .is_some(),
                         MenuPopupStyle::from_theme(&state.ui.theme_state.theme),
                     )
                 })
                 .map_or((false, None), |(allow, style)| (allow, Some(style)));
-            unsafe { GetParent(self.view) }
+            unsafe { GetParent(self.surface.hwnd()) }
                 .ok()
                 .and_then(|p| {
                     FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link, style)
                 })
                 .map(modifiers_for)
-        } else {
-            Some((
-                grfkeystate.0 & MK_CONTROL.0 != 0,
-                grfkeystate.0 & MK_SHIFT.0 != 0,
-            ))
-        };
+        });
 
         // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
         // 削除を抑止する（非同期転送と source 削除の競合・二重削除を防ぐ）。
         let paths = std::mem::take(&mut *self.paths.borrow_mut());
-        let submitted = match modifiers {
-            Some((ctrl, shift)) if !paths.is_empty() => self
+        let submitted = match (modifiers, target) {
+            (Some((ctrl, shift)), Some(target)) if !paths.is_empty() => self
                 .with_state(|parent, state| {
                     FileOperationController::handle_external_drop(
-                        state, parent, paths, self.view, client.x, client.y, ctrl, shift,
+                        state, parent, paths, target, ctrl, shift,
                     )
                 })
                 .unwrap_or(false),
@@ -349,7 +454,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             DROPEFFECT_NONE
         };
         self.write_effect(pdweffect, effect);
-        send_external_drag_leave(self.view);
+        self.surface.notify_drag_leave();
         Ok(())
     }
 }

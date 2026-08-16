@@ -7,7 +7,7 @@ use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_tr
 use crate::domain::file_system::{is_same_filesystem, is_same_shell_backend};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
+use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
 use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
@@ -1461,9 +1461,7 @@ impl FileOperationController {
             return;
         };
 
-        let Some((target_dir, dest_fs)) =
-            Self::resolve_drop_target(state, drop.target, drop.x, drop.y)
-        else {
+        let Some((target_dir, dest_fs)) = Self::resolve_drop_target(state, drop.target) else {
             return;
         };
 
@@ -1785,9 +1783,7 @@ impl FileOperationController {
     /// 不可（対象解決不可・読取専用宛先・自己/子への move・冗長 no-op）なら `None` を返す。
     pub fn drop_effect_at(
         state: &mut WindowState,
-        target: HWND,
-        x: i32,
-        y: i32,
+        target: DropDestination,
         ctrl: bool,
         shift: bool,
     ) -> Option<DropEffectKind> {
@@ -1813,7 +1809,7 @@ impl FileOperationController {
             None => Self::transfer_source_fs(state, &paths),
         }?;
 
-        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
+        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target)?;
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。リンク先・宛先がともにローカルで宛先が書き込み可の
         // ときだけ Link、不可なら None（コピー/移動へはフォールバックしない）。
@@ -1876,9 +1872,7 @@ impl FileOperationController {
     /// となりボリューム比較、宛先がクラウド等なら別 FS のクロスコピーになる。
     pub fn external_drop_effect_at(
         state: &mut WindowState,
-        target: HWND,
-        x: i32,
-        y: i32,
+        target: DropDestination,
         ctrl: bool,
         shift: bool,
         paths: &[PathBuf],
@@ -1886,7 +1880,7 @@ impl FileOperationController {
         if paths.is_empty() {
             return None;
         }
-        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
+        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target)?;
         let src_fs = state.services.file_system.clone();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。外部ソースは常にローカル（CF_HDROP）なので、
@@ -1928,21 +1922,18 @@ impl FileOperationController {
     /// move でも NextFiler 側のジョブが copy+delete を非同期に行うため、ドロップ元の削除は
     /// こちらが受け持つ。呼び出し側（IDropTarget::Drop）はソースに `DROPEFFECT_COPY` を返して
     /// 二重削除（ソースアプリ側の削除と本ジョブの削除の競合）を防ぐ。
-    #[allow(clippy::too_many_arguments)]
     pub fn handle_external_drop(
         state: &mut WindowState,
         window: HWND,
         paths: Vec<PathBuf>,
-        target: HWND,
-        x: i32,
-        y: i32,
+        target: DropDestination,
         ctrl: bool,
         shift: bool,
     ) -> bool {
         if paths.is_empty() {
             return false;
         }
-        let Some((target_dir, dest_fs)) = Self::resolve_drop_target(state, target, x, y) else {
+        let Some((target_dir, dest_fs)) = Self::resolve_drop_target(state, target) else {
             return false;
         };
         let src_fs = state.services.file_system.clone();
@@ -2656,14 +2647,26 @@ impl FileOperationController {
         }
     }
 
-    /// ドロップ先ビュー（HWND）とクライアント座標から、ターゲットディレクトリと宛先 FS を解決する。
-    /// ツリー: カーソル下のノード。リスト: フォルダー行ならそのフォルダー、ファイル/余白なら現在ディレクトリ。
+    /// ドロップの宛先から、ターゲットディレクトリと宛先 FS を解決する。
+    ///
+    /// ビュー上の点（[`DropDestination::View`]）— ツリー: カーソル下のノード。リスト:
+    /// フォルダー行ならそのフォルダー、ファイル/余白なら現在ディレクトリ。
+    /// タブ（[`DropDestination::Tab`], #1730）— そのタブが開いている場所。
+    ///
+    /// **可否カーソルも投入もこの 1 か所を通る。** 別々に宛先を導くと、禁止カーソルのまま
+    /// 転送が走る／許可を出した後に無反応、のどちらかになる。
     fn resolve_drop_target(
         state: &mut WindowState,
-        target: HWND,
-        x: i32,
-        y: i32,
+        target: DropDestination,
     ) -> Option<(PathBuf, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+        let (target, x, y) = match target {
+            DropDestination::View { view, x, y } => (view, x, y),
+            DropDestination::Tab {
+                pane_index,
+                tab_index,
+            } => return Self::resolve_tab_drop_target(state, pane_index, tab_index),
+        };
+
         // ツリーが対象か。
         if let Some(tv) = state.ui.tree_view_state.view.as_ref()
             && tv.get_handle() == target
@@ -2717,6 +2720,38 @@ impl FileOperationController {
             return Some((target_dir, dest_fs));
         }
         None
+    }
+
+    /// タブへの直接ドロップ（#1730）の宛先。**そのタブの** navigator から現在地と FS を引く。
+    ///
+    /// アクティブタブの FS（`Pane::get_current_fs`）では代用できない——背面タブは別の FS を
+    /// 開いていることがあり、パスだけ背面タブ・FS はアクティブタブ、という組で転送すると
+    /// まったく別の場所へ書く。
+    ///
+    /// 弾くのは検索結果（#482）だけで足りる。読み取り専用の宛先（アーカイブ）と疑似ルートの
+    /// 合成リスティング（`drives://` / `cloud://` / `pinned://` / `onedrive-root://` /
+    /// `home://` …）は、いずれも FS が `as_writable()` を持たないので `evaluate_drop` が
+    /// `DestReadOnly` で弾く＝既存の門番に委ねられる。検索結果だけは
+    /// [`SearchFileSystem`](crate::infrastructure::search_filesystem) が `as_writable()` を
+    /// **基底 FS へ委譲する**ので「書き込み可」と答えてしまい、宛先パスは実体を持たない
+    /// `search://…` になる（一覧の余白ドロップを拒否しているのと同じ理由）。
+    fn resolve_tab_drop_target(
+        state: &WindowState,
+        pane_index: usize,
+        tab_index: usize,
+    ) -> Option<(PathBuf, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+        let tab = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)?
+            .tabs
+            .get(tab_index)?;
+        let path = tab.navigator.get_current_path();
+        if path.is_search() {
+            return None;
+        }
+        Some((path.fs_boundary_path(), tab.navigator.get_current_fs()))
     }
 
     pub fn handle_transfer_to_registered_folder(
@@ -4799,9 +4834,11 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(
                     &mut state,
-                    HWND::default(),
-                    0,
-                    0,
+                    DropDestination::View {
+                        view: HWND::default(),
+                        x: 0,
+                        y: 0,
+                    },
                     *ctrl,
                     *shift
                 ),
@@ -4845,9 +4882,11 @@ mod tests {
                 &mut state,
                 HWND::default(),
                 PendingDrop {
-                    target: HWND::default(),
-                    x: 0,
-                    y: 0,
+                    target: DropDestination::View {
+                        view: HWND::default(),
+                        x: 0,
+                        y: 0,
+                    },
                     effect: *effect,
                 },
             );
@@ -5022,9 +5061,11 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(
                     &mut state,
-                    HWND::default(),
-                    0,
-                    0,
+                    DropDestination::View {
+                        view: HWND::default(),
+                        x: 0,
+                        y: 0,
+                    },
                     *ctrl,
                     *shift
                 ),
@@ -5038,9 +5079,11 @@ mod tests {
                 &mut state,
                 HWND::default(),
                 PendingDrop {
-                    target: HWND::default(),
-                    x: 0,
-                    y: 0,
+                    target: DropDestination::View {
+                        view: HWND::default(),
+                        x: 0,
+                        y: 0,
+                    },
                     effect: *effect,
                 },
             );
@@ -5291,5 +5334,211 @@ mod tests {
             None,
             std::path::Path::new("gdrive://xyz")
         ));
+    }
+
+    // ─── タブへの直接ドロップ（#1730）─────────────────────────────────────
+
+    /// ペイン 0 に「`C:\src\a.txt` を選択したアクティブタブ」を据え、背面タブを 1 枚足す。
+    /// 戻り値は背面タブの index。
+    fn state_with_background_tab(
+        background: &str,
+        background_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> (WindowState, usize) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::{MockFileSystem, MockListView};
+        use std::sync::Arc;
+
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        let lv = MockListView::new();
+        lv.set_model(Box::new(
+            crate::application::item_model::FileItemModel::new(vec![FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from(r"C:\src\a.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            )]),
+        ));
+        lv.checked_indices.lock().unwrap().push(0);
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\src")));
+        pane.active_tab_mut().list_view = Some(Box::new(lv));
+
+        let index = pane.add_tab(VirtualPath::from_string(background));
+        let nav = &mut pane.tabs[index].navigator;
+        nav.set_current_path_for_test(VirtualPath::from_string(background));
+        nav.set_current_fs_for_test(background_fs);
+        (state, index)
+    }
+
+    /// [`state_with_background_tab`] の、背面タブが**アクティブタブと同じ FS インスタンス**を
+    /// 開いている版（同一 FS 側の対照）。
+    fn state_with_background_tab_on_same_fs(background: &str) -> (WindowState, usize) {
+        use crate::tests::mocks::MockFileSystem;
+        let (mut state, index) =
+            state_with_background_tab(background, std::sync::Arc::new(MockFileSystem::new(vec![])));
+        let active_fs = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_fs();
+        state.ui.pane_manager.panes[0].tabs[index]
+            .navigator
+            .set_current_fs_for_test(active_fs);
+        (state, index)
+    }
+
+    fn tab_target(tab_index: usize) -> DropDestination {
+        DropDestination::Tab {
+            pane_index: 0,
+            tab_index,
+        }
+    }
+
+    /// 宛先は**そのタブが開いている場所**（#1730）。
+    ///
+    /// アクティブタブ（選択の親と同じ `C:\src`）と背面タブ（`C:\dst`）で結果が割れることで、
+    /// どちらのタブを読んだかが一意に決まる——アクティブタブを見ていれば `Redundant` で不可に
+    /// なり、背面タブを見ていれば移動できる。
+    #[test]
+    fn tab_drop_target_is_the_location_of_that_tab() {
+        let (mut state, background) = state_with_background_tab_on_same_fs(r"C:\dst");
+
+        assert_eq!(
+            FileOperationController::drop_effect_at(
+                &mut state,
+                tab_target(background),
+                false,
+                false
+            ),
+            Some(DropEffectKind::Move),
+            "背面タブが開いている `C:\\dst` へ移動できる"
+        );
+        assert_eq!(
+            FileOperationController::drop_effect_at(&mut state, tab_target(0), false, false),
+            None,
+            "アクティブタブは選択の親そのものなので Redundant＝不可（宛先がタブごとに違う証拠）"
+        );
+    }
+
+    /// FS も**そのタブのもの**を使う（#1730）。背面タブだけ別 FS にすると、同一 FS 前提の
+    /// 既定（移動）ではなくクロス FS の既定（コピー）になる。`Pane::get_current_fs`（＝
+    /// アクティブタブの FS）で代用すると同一 FS と判定され、ここが `Move` に化ける。
+    #[test]
+    fn tab_drop_target_uses_the_filesystem_of_that_tab() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let other: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, background) = state_with_background_tab(r"C:\dst", other);
+
+        assert_eq!(
+            FileOperationController::drop_effect_at(
+                &mut state,
+                tab_target(background),
+                false,
+                false
+            ),
+            Some(DropEffectKind::Copy),
+            "背面タブの FS が別インスタンスならクロス FS コピー"
+        );
+    }
+
+    /// 検索結果タブは宛先にできない（#1730）。
+    ///
+    /// **`SearchFileSystem` は `as_writable()` を基底 FS へ委譲する**ので、`evaluate_drop` は
+    /// 「書き込み可」と答えてしまう。宛先パスは実体を持たない `search://…` なので、ここで
+    /// 弾かないと存在しない場所へ転送を投入する（一覧の余白ドロップを拒否しているのと同じ
+    /// 理由）。FS は書き込み可なもの（ローカル）を据えて、**門番では止まらない**ことを固定する。
+    #[test]
+    fn search_result_tabs_are_not_drop_targets() {
+        let (mut state, background) =
+            state_with_background_tab("search://file:///C:/dst?q=report", {
+                use crate::tests::mocks::MockFileSystem;
+                std::sync::Arc::new(MockFileSystem::new(vec![]))
+            });
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[background]
+                .navigator
+                .get_current_fs()
+                .as_writable()
+                .is_some(),
+            "前提: 据えた FS は書き込み可（門番だけでは弾けない状況を作る）"
+        );
+
+        assert_eq!(
+            FileOperationController::drop_effect_at(
+                &mut state,
+                tab_target(background),
+                false,
+                false
+            ),
+            None,
+            "検索結果タブへは落とせない"
+        );
+    }
+
+    /// 疑似ルートの合成リスティング（`drives://` 等）と読み取り専用の宛先は、**既存の門番へ
+    /// 委ねる**（#1730）。これらの FS は `as_writable()` を持たないので `evaluate_drop` が
+    /// `DestReadOnly` を返す＝タブ側に判定を書き足す必要がない、という前提そのものを固定する。
+    #[test]
+    fn pseudo_root_tabs_are_rejected_by_the_existing_gate() {
+        use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
+        use std::sync::Arc;
+
+        let drives: Arc<dyn crate::domain::FileSystem> = Arc::new(SectionRootFileSystem::new(
+            "drives://",
+            || "Drives".to_string(),
+            Box::new(Vec::new),
+        ));
+        assert!(
+            drives.as_writable().is_none(),
+            "前提: 疑似ルートの FS は書き込み不可（これが成り立つから追加の門番が要らない）"
+        );
+
+        let (mut state, background) = state_with_background_tab("drives://", drives);
+        assert_eq!(
+            FileOperationController::drop_effect_at(
+                &mut state,
+                tab_target(background),
+                false,
+                false
+            ),
+            None,
+            "疑似ルートのタブへは落とせない"
+        );
+    }
+
+    /// 存在しないタブ（帯とペインの食い違い）は宛先にならない。`panes[i].tabs[j]` を
+    /// 添字で引くので、ここを `Option` で受けないとタブを閉じた直後のドロップで panic する。
+    #[test]
+    fn out_of_range_tab_is_not_a_drop_target() {
+        use crate::tests::mocks::MockFileSystem;
+        let (mut state, background) = state_with_background_tab(r"C:\dst", {
+            std::sync::Arc::new(MockFileSystem::new(vec![]))
+        });
+
+        for target in [
+            DropDestination::Tab {
+                pane_index: 0,
+                tab_index: background + 1,
+            },
+            DropDestination::Tab {
+                pane_index: 99,
+                tab_index: 0,
+            },
+        ] {
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, false, false),
+                None,
+            );
+        }
     }
 }

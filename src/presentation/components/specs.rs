@@ -55,14 +55,27 @@ pub enum DropEffectKind {
     Default,
 }
 
+/// ドロップの宛先の指し方（#1730）。
+///
+/// D&D の門番（`FileOperationController` の `resolve_drop_target` とそれを引く 4 か所）は
+/// もともと「ドロップ先ビューの HWND とクライアント座標」しか受け取れなかった。タブは
+/// HWND も座標も持たない（帯の中の矩形にすぎない）ので、**宛先の指し方そのもの**をここで
+/// 広げ、`(target_dir, dest_fs)` を作るところまでの違いに閉じ込める。可否判定
+/// （`evaluate_drop`）と投入（`submit_transfer`）は両者で完全に共有される。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropDestination {
+    /// アイテムビュー上の点（リストペイン or ツリー）。座標は `view` のクライアント座標。
+    View { view: HWND, x: i32, y: i32 },
+    /// ペイン `pane_index` のタブ `tab_index`（#1730）。**そのタブが開いている場所**が
+    /// 宛先で、アクティブタブとは限らない（背面タブは別 FS を開いていることがある）。
+    Tab { pane_index: usize, tab_index: usize },
+}
+
 /// 内部 D&D（#587）のドロップ確定情報。ソースビューが `WM_LBUTTONUP` で確定して保持し、
 /// 親は `ILVN_DROP` 受信時に `take_pending_drop()` で引き取って転送を投入する。
 pub struct PendingDrop {
-    /// ドロップ先のビュー HWND（リストペイン or ツリー）。
-    pub target: HWND,
-    /// 対象ビューのクライアント座標（`target` 基準）。
-    pub x: i32,
-    pub y: i32,
+    /// ドロップ先。
+    pub target: DropDestination,
     /// 修飾キーによる操作種別。
     pub effect: DropEffectKind,
 }
