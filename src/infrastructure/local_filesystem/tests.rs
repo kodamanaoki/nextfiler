@@ -315,6 +315,29 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
     result.expect("Failed to copy items to nonexistent dest with trailing slash");
 }
 
+/// 転送元が既に消えていたら、**理由の分かるエラー**で返すこと（#1720）。
+///
+/// 名前の形では落とせない（普通の名前）ので、`SHCreateItemFromParsingName` の失敗として
+/// 実行時に集まる経路。1 件も queue できないまま `PerformOperations()` を呼ぶと
+/// `E_UNEXPECTED`（0x8000FFFF ＝「致命的なエラーです。」）になり、利用者には理由が伝わらない。
+///
+/// 一覧と実体がずれた選択（他のアプリが消した直後）で普通に起きる状況で、`ItemsNotTransferred`
+/// なら「その項目は転送されていない」と名指しで届く。
+#[test]
+fn test_copy_items_with_a_vanished_source_reports_it() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dest = temp_dir.path().join("dest");
+    std::fs::create_dir(&dest).expect("dest");
+    let ghost = temp_dir.path().join("ghost.txt"); // 作らない
+
+    let result = transfer::copy_items(std::slice::from_ref(&ghost), &dest, None, None, None, true);
+    assert!(
+        matches!(result, Err(AppError::ItemsNotTransferred(ref names)) if names.contains("ghost.txt")),
+        "ItemsNotTransferred で名指しされること: {result:?}"
+    );
+}
+
 #[test]
 fn test_move_items() {
     let _com = ComScope::new();

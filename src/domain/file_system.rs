@@ -534,6 +534,20 @@ pub struct TransferDest {
     pub overwrote: bool,
 }
 
+/// `Result<Vec<TransferDest>, _>` を「実績」と「結果」の対へ開く（#1720）。
+///
+/// `Err` は実績を持てないので空の実績になる。部分成功を返せる FS が
+/// [`WritableFileSystem::copy_items_partial`] を override するときの**既定側**の意味を
+/// 1 か所に置くための関数で、既定実装 2 つが同じ変換を書き写さないようにする。
+pub fn split_transfer_result(
+    result: Result<Vec<TransferDest>, AppError>,
+) -> (Vec<TransferDest>, Result<(), AppError>) {
+    match result {
+        Ok(dests) => (dests, Ok(())),
+        Err(e) => (Vec::new(), Err(e)),
+    }
+}
+
 /// 削除でごみ箱に送られたトップレベル項目 1 件の捕捉結果（#563）。
 ///
 /// `src` は削除した元パス（Redo の再削除・進捗表示に使う）、`trash` は OS がごみ箱内に
@@ -857,6 +871,63 @@ pub trait WritableFileSystem: Send + Sync {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError>;
+
+    /// [`copy_items`](Self::copy_items) の「**失敗しても実績を返す**」版（#1720）。
+    ///
+    /// 転送は 1 回で全項目を扱うため、**エラーで終わっても一部は転送済み**でありうる
+    /// （シェルは 1 件でも積めれば `PerformOperations()` が成功し、積めなかった項目だけが
+    /// 取りこぼしとして返る）。`Result` は成功と実績を同じ枠に載せているので、`Err` にすると
+    /// 転送済み項目の [`TransferDest`] がジョブ層へ届かない——履歴に何も載らず、直後の Undo が
+    /// **一つ前の無関係な操作**を取り消す（#544 が FS 跨ぎ経路で
+    /// `cross_fs_copy_items` の `(outcomes, result)` を返しているのと同じ理由）。
+    ///
+    /// 既定は [`copy_items`](Self::copy_items) への委譲（失敗＝実績なし）。**部分成功を返せる FS
+    /// だけが override する**。ジョブ層はこちらを呼ぶこと。
+    #[allow(clippy::too_many_arguments)]
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+        split_transfer_result(self.copy_items(
+            srcs,
+            names,
+            dest,
+            owner,
+            conflict,
+            progress_callback,
+            cancellation_token,
+        ))
+    }
+
+    /// [`move_items`](Self::move_items) の「失敗しても実績を返す」版（#1720）。
+    /// 意味は [`copy_items_partial`](Self::copy_items_partial) と同じ。
+    #[allow(clippy::too_many_arguments)]
+    fn move_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+        split_transfer_result(self.move_items(
+            srcs,
+            names,
+            dest,
+            owner,
+            conflict,
+            progress_callback,
+            cancellation_token,
+        ))
+    }
 
     /// duplicate item
     ///

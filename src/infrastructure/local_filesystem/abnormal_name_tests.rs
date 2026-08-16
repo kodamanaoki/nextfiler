@@ -457,6 +457,321 @@ fn permanent_delete_does_not_hit_the_normalized_neighbour() {
     );
 }
 
+// ---- コピー / 移動 / 複製（#1720） ----
+//
+// 転送はシェルで指せない名前を**渡す前に**外し、取りこぼしを名指しで返す。ここで見るのは
+// 「Err になること」だけではなく、**隣の項目に手を出していないこと**（`dot.` の要求が実在する
+// `dot` に解決される）。転送は削除と違って「消えた」で判定できないので、対にするのは
+// 「宛先に増えていない」と「移動元に残っている」。
+
+/// 転送元と宛先を作り、`(移動元, 宛先)` を返す。
+fn transfer_dirs(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let src = tmp.path().join("src");
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir_all(&src).expect("src dir");
+    std::fs::create_dir_all(&dest).expect("dest dir");
+    (src, dest)
+}
+
+/// 転送できなかった項目を**黙って飛ばさない**こと（#1720）。
+///
+/// シェルの転送は 1 回の `IFileOperation` に全項目を積むので、通常名の 1 件が積めていれば
+/// `PerformOperations()` は成功する。旧実装はそれを `Ok` として返しており、**宛先に無いことに
+/// 気付けなかった**。積めた分は転送したうえで取りこぼしを返す、が期待。
+#[test]
+fn copy_reports_the_items_it_could_not_transfer() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, dest) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+    let dot = fixture::create_file(&src_dir, "dot.");
+    let con = fixture::create_file(&src_dir, "CON");
+
+    let err = transfer::copy_items(
+        &[normal.clone(), dot.clone(), con.clone()],
+        &dest,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect_err("取りこぼしは報告されること");
+
+    match &err {
+        AppError::ItemsNotTransferred(names) => {
+            assert!(names.contains("dot."), "対象の名前が入ること: {names}");
+            assert!(names.contains("CON"), "対象の名前が入ること: {names}");
+        }
+        other => panic!("ItemsNotTransferred であること: {other:?}"),
+    }
+    assert_eq!(
+        fixture::real_names(&dest),
+        vec!["normal.txt".to_string()],
+        "積めた分は転送済み（報告のために全部を止めない）"
+    );
+    assert!(fixture::exists(&dot), "転送元は残っていること");
+    assert!(fixture::exists(&con), "転送元は残っていること");
+}
+
+/// 取りこぼしがあっても、**転送できた分の実績は返す**こと（#1720 / PR#1729 のレビュー P1）。
+///
+/// 転送は 1 回の `IFileOperation` に全項目を積むので、`Err` で終わっても他の項目は実際に
+/// 転送されている。実績（`TransferDest`）を捨てると `CopyJob` / `MoveJob` は履歴に何も載せられず、
+/// **直後の Undo が一つ前の無関係な操作を取り消す**。捕捉漏れ（＝渡せなかった項目）は実績に
+/// 混ぜないことも対で見る——混ぜると存在しない宛先が Undo の対象になる。
+#[test]
+fn a_failed_transfer_still_reports_what_it_transferred() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, dest) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+    let dot = fixture::create_file(&src_dir, "dot.");
+
+    let (dests, result) = transfer::copy_items_partial(
+        &[normal.clone(), dot.clone()],
+        &dest,
+        None,
+        None,
+        None,
+        true,
+    );
+
+    assert!(
+        matches!(result, Err(AppError::ItemsNotTransferred(_))),
+        "取りこぼしは報告されること: {result:?}"
+    );
+    assert_eq!(dests.len(), 1, "転送できた分の実績が返ること: {dests:?}");
+    assert_eq!(dests[0].src, normal, "実績は転送できた項目のもの");
+    assert_eq!(dests[0].dest, dest.join("normal.txt"));
+    assert!(
+        !dests[0].overwrote,
+        "上書きしていない＝Undo 可能な実績であること"
+    );
+}
+
+/// 異常名**だけ**の転送でも、理由の分かるエラーで返すこと（#1720）。
+///
+/// 旧実装は 1 件も queue できないまま `PerformOperations()` を呼び、`E_UNEXPECTED`
+/// （0x8000FFFF ＝「致命的なエラーです。」）だけを利用者に見せていた。
+#[test]
+fn transferring_only_abnormal_names_reports_them_instead_of_a_fatal_error() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, dest) = transfer_dirs(&tmp);
+    let dot = fixture::create_file(&src_dir, "dot.");
+    let space = fixture::create_file(&src_dir, "space ");
+
+    for result in [
+        transfer::copy_items(&[dot.clone(), space.clone()], &dest, None, None, None, true),
+        transfer::move_items(&[dot.clone(), space.clone()], &dest, None, None, None, true),
+    ] {
+        assert!(
+            matches!(result, Err(AppError::ItemsNotTransferred(_))),
+            "ItemsNotTransferred であること: {result:?}"
+        );
+    }
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "宛先に何も作られていないこと"
+    );
+}
+
+/// 転送が**隣の項目**を巻き添えにしないこと（#1720）。
+///
+/// `dot.` をシェルへ渡すと通常名前空間が末尾を落とし、実在する `dot` を掴む。実測（修正前）は
+/// copy が隣を宛先へ複製し、**move は利用者が選んでいない隣を移動していた**。エラーになるかでは
+/// 判別できない（旧実装は `Ok` を返した）ので、「宛先に増えていない」と「隣が残っている」で見る。
+#[test]
+fn transfer_does_not_touch_the_normalized_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, dest) = transfer_dirs(&tmp);
+    let dot = fixture::create_file(&src_dir, "dot.");
+    let neighbour = src_dir.join("dot");
+    std::fs::write(&neighbour, b"neighbour").expect("write");
+
+    assert!(
+        transfer::copy_items(std::slice::from_ref(&dot), &dest, None, None, None, true).is_err(),
+        "コピーは取りこぼしとして返ること"
+    );
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "宛先に隣の複製ができていないこと: {:?}",
+        fixture::real_names(&dest)
+    );
+
+    assert!(
+        transfer::move_items(std::slice::from_ref(&dot), &dest, None, None, None, true).is_err(),
+        "移動は取りこぼしとして返ること"
+    );
+    assert_eq!(
+        fixture::real_names(&src_dir),
+        vec!["dot".to_string(), "dot.".to_string()],
+        "隣も対象も移動元に残っていること"
+    );
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "宛先に何も作られていないこと"
+    );
+}
+
+/// **宛先**が異常名のときも隣へ着地しないこと（#1720）。
+///
+/// `SHCreateItemFromParsingName` に渡すのは src だけではないので、`dotdir.` への転送が隣の
+/// `dotdir` へ着地しうる形になっている。**実測では起きない**——宛先の葉は
+/// `validate_new_file_name` が末尾ピリオド / スペースで弾くため、シェルへ渡る前に止まる
+/// （`InvalidFileName`）。
+///
+/// それでもこのテストを置くのは、塞いでいるのが**転送の判定ではなく「名前を作る側の検証」**
+/// だから。その検証を外すと `dotdir.` への転送は**隣の `dotdir\normal.txt` へ着地して `Ok` を
+/// 返す**（変異で実測。空振りのテストではない）。**どのエラーで止まるかは問わず**、「隣に
+/// 着地しない」という観測できる結果だけを固定する。
+///
+/// 葉ではなく**祖先**が異常名の宛先はこの検証を通り抜けるので、そちらは転送側の門番が受け持つ
+/// （[`transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_neighbour`]）。
+/// 2 つの門番は入力が重ならない＝片方を外せば必ずどちらかのテストが赤くなる。
+#[test]
+fn transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, _) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+    // 宛先は末尾ピリオドのフォルダー。隣に同名の通常フォルダーを置いて取り違えを検出する。
+    let abnormal_dest = fixture::create_dir(tmp.path(), "dotdir.");
+    let neighbour_dest = tmp.path().join("dotdir");
+    std::fs::create_dir(&neighbour_dest).expect("neighbour dir");
+
+    let result = transfer::copy_items(
+        std::slice::from_ref(&normal),
+        &abnormal_dest,
+        None,
+        None,
+        None,
+        true,
+    );
+    assert!(
+        result.is_err(),
+        "宛先へ届かないことがエラーで返ること: {result:?}"
+    );
+    assert!(
+        fixture::real_names(&neighbour_dest).is_empty(),
+        "隣のフォルダーへ入っていないこと: {:?}",
+        fixture::real_names(&neighbour_dest)
+    );
+    assert!(
+        fixture::real_names(&abnormal_dest).is_empty(),
+        "狙った宛先にも入っていないこと（救済はしていない）"
+    );
+    assert!(fixture::exists(&normal), "転送元が残っていること");
+}
+
+/// **祖先だけが異常名の宛先**でも隣のフォルダーへ着地しないこと（#1720）。
+///
+/// 宛先の葉は `validate_new_file_name` が止めるが、`dotdir.\sub` のように**葉が普通の名前**なら
+/// その検査は通る。そこから先はシェルの解決なので、隣に `dotdir` が在れば転送は
+/// **`dotdir\sub` へ着地して `Ok` を返す**（実測。`TransferDest` も隣のパスを指すので Undo まで
+/// 隣を向く）。#1719 で末尾ピリオドのフォルダーへ入れるようになったため、この宛先は UI から
+/// 到達できる。
+#[test]
+fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, _) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+
+    // 狙う宛先: `dotdir.\sub`（葉は普通の名前）。隣に同じ構造の `dotdir\sub` を置く。
+    let abnormal_parent = fixture::create_dir(tmp.path(), "dotdir.");
+    let dest = abnormal_parent.join("sub");
+    std::fs::create_dir(crate::infrastructure::win32_path::exact_path(&dest)).expect("sub");
+    let neighbour_sub = tmp.path().join("dotdir").join("sub");
+    std::fs::create_dir_all(&neighbour_sub).expect("neighbour");
+
+    let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
+
+    // 名指しするのは**宛先のフォルダー名**。転送元の名前を挙げると、何ともないファイル名を
+    // 見た利用者が同じ操作を繰り返す。
+    match &result {
+        Err(AppError::UnaddressableDestination(name)) => assert_eq!(
+            name, "dotdir.",
+            "原因になっているフォルダー名を名指しすること"
+        ),
+        other => panic!("UnaddressableDestination であること: {other:?}"),
+    }
+    assert!(
+        fixture::real_names(&neighbour_sub).is_empty(),
+        "隣のフォルダーへ着地していないこと: {:?}",
+        fixture::real_names(&neighbour_sub)
+    );
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "狙った宛先にも入っていないこと（救済はしていない）"
+    );
+}
+
+/// 祖先が異常名の宛先で、**隣のフォルダーを作りもしない**こと（#1720 / PR#1729 のレビュー P2）。
+///
+/// 隣を先に作っておくテストではこの穴を検出できない。`dest.exists()` も `create_dir_all` も
+/// 通常形式で解決するので、**隣がまだ無いとき**は「宛先が無い」と判定して隣の `dotdir\sub` を
+/// 作ってしまう——転送はしないのに、エラーになった操作が利用者のフォルダーツリーに
+/// 意図しないフォルダーを残す。
+#[test]
+fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_create_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let (src_dir, _) = transfer_dirs(&tmp);
+    let normal = src_dir.join("normal.txt");
+    std::fs::write(&normal, b"x").expect("write");
+
+    let abnormal_parent = fixture::create_dir(tmp.path(), "dotdir.");
+    let dest = abnormal_parent.join("sub");
+    std::fs::create_dir(win32_path::exact_path(&dest)).expect("sub");
+    // 隣（`dotdir`）は**作らない**。ここが P2 の判別点。
+    let neighbour = tmp.path().join("dotdir");
+
+    let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
+
+    assert!(
+        matches!(result, Err(AppError::UnaddressableDestination(_))),
+        "転送されなかったことが返ること: {result:?}"
+    );
+    assert!(
+        !neighbour.exists(),
+        "隣のフォルダーを新規作成していないこと: {:?}",
+        fixture::real_names(tmp.path())
+    );
+    assert!(
+        fixture::real_names(&dest).is_empty(),
+        "狙った宛先にも入っていないこと"
+    );
+}
+
+/// 複製も隣を掴まないこと（#1720）。
+///
+/// 修正前は `Ok(())` を返し、できたファイルの**中身が隣のもの**だった（実測）。転送と違って
+/// エラーにすらならないので、判定は中身まで見る。
+#[test]
+fn duplicate_refuses_an_abnormal_name_instead_of_copying_the_neighbour() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let tmp = TempDir::new().expect("temp dir");
+    let dot = fixture::create_file(tmp.path(), "dot.");
+    std::fs::write(tmp.path().join("dot"), b"neighbour").expect("write neighbour");
+
+    let err = transfer::duplicate_item(&dot, "dup.txt", None).expect_err("複製できないこと");
+    assert!(
+        matches!(err, AppError::ItemsNotTransferred(_)),
+        "ItemsNotTransferred であること: {err:?}"
+    );
+    assert_eq!(
+        fixture::real_names(tmp.path()),
+        vec!["dot".to_string(), "dot.".to_string()],
+        "隣の複製が作られていないこと"
+    );
+}
+
 /// UI がごみ箱送りの対象から外すための宣言（#1706）。
 #[test]
 fn can_move_to_trash_reports_the_abnormal_ones() {

@@ -180,6 +180,40 @@ pub enum AppError {
     #[error("Some items were not deleted: {0}")]
     ItemsNotDeleted(String),
 
+    /// コピー / 移動 / 複製で、**転送できなかった項目**がある（#1720）。`0` は対象の名前
+    /// （[`summarize_names`] で組む）。
+    ///
+    /// [`AppError::ItemsNotDeleted`] と同じ形の欠陥に対する型で、シェルの転送も 1 回の
+    /// `IFileOperation` に複数項目を積むため、**1 件でも積めていれば `PerformOperations()` は
+    /// 成功する**。積めなかった項目を捨てると「コピーしたのに宛先に無い」「移動したつもりが
+    /// 元のまま」が無言で起きる。
+    ///
+    /// 原因を名乗らないのは、積めない理由が 1 つに決まらないから——シェルで指せない名前
+    /// （末尾ピリオド / スペース・裸の予約デバイス名）も、転送するまでの間に実体が消えたことも、
+    /// ロックで拒まれたことも同じ形で届く。**確かなのは「これは転送されていない」だけ**。
+    ///
+    /// 文言が操作の動詞（コピー / 移動 / 複製）を名乗らないのは、この 3 つの入口が同じ型を返す
+    /// ため。動詞はタイトル（`error-title-with-op`）が既に持っている。
+    ///
+    /// [`AppError::ItemsNotDeleted`] と同じくモーダル（`Blocking`）。症状が「選んだうち何件かが
+    /// 宛先に無い」で、気付かれずに同じ操作を繰り返させるうえ、次の一手（名前を変更する）まで
+    /// 含めるとトーストの 1 行には入らない（#1706 の実機検証）。
+    #[error("Some items were not transferred: {0}")]
+    ItemsNotTransferred(String),
+
+    /// 転送の**宛先**がシェルで指せない名前を含んでいる（#1720）。`0` は原因になっている
+    /// フォルダー名（パス中で最初に該当したセグメント）。
+    ///
+    /// [`AppError::ItemsNotTransferred`] と分けるのは、**直す対象が違う**から。転送元なら
+    /// 「その項目の名前」を変えればよいが、宛先が原因のときに同じ案内を出すと、利用者は
+    /// 転送しようとしているファイルの名前を見て——そこは何ともないので——**何度でも同じ操作を
+    /// 繰り返す**。名指しするのは宛先のフォルダー名にする。
+    ///
+    /// 起きるのは祖先だけが異常名の宛先（`dotdir.\sub`）。葉が異常名なら
+    /// [`AppError::InvalidFileName`] が先に止める。
+    #[error("Destination cannot be addressed: {0}")]
+    UnaddressableDestination(String),
+
     #[error("Operation cancelled")]
     OperationCancelled,
 
@@ -497,6 +531,8 @@ impl AppError {
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
+            AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
+            AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
             AppError::ArchiveEntryTooLarge(_) => "error-archive-entry-too-large",
@@ -569,6 +605,8 @@ impl AppError {
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
+            AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
+            AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],
             AppError::ArchiveEntryTooLarge(name) => vec![("name", name.clone().into())],
@@ -739,6 +777,49 @@ mod tests {
             AppError::UntrashableName("dot.".into()).severity(),
             ErrorSeverity::Blocking
         );
+    }
+
+    /// 転送できなかった項目の通知も**モーダル**（#1720）。
+    ///
+    /// 症状が「選んだうち何件かが宛先に無い」で、気付かれないまま同じ操作を繰り返させる。
+    /// 次の一手（名前を変更する）まで含めるとトーストの単一行には入らない（#1706 の実機検証）。
+    /// 文言は ja / en の両方に要る——片方だけだと、そのロケールでキーがそのまま出る。
+    #[test]
+    fn items_not_transferred_is_blocking_and_localized() {
+        assert_eq!(
+            AppError::ItemsNotTransferred("dot.".into()).severity(),
+            ErrorSeverity::Blocking
+        );
+        let err = AppError::ItemsNotTransferred("dot., CON".into());
+        assert_eq!(err.message_key(), "error-items-not-transferred");
+        assert_eq!(
+            err.message_args(),
+            vec![("names", ErrorDetail::Raw("dot., CON".into()))]
+        );
+        // 宛先が原因のときは**別の文言**（直す対象がフォルダー名なので、転送元の案内では
+        // 何ともない名前へ利用者を向かわせる）。
+        let dest_err = AppError::UnaddressableDestination("dotdir.".into());
+        assert_eq!(dest_err.severity(), ErrorSeverity::Blocking);
+        assert_eq!(dest_err.message_key(), "error-unaddressable-destination");
+        assert_eq!(
+            dest_err.message_args(),
+            vec![("name", ErrorDetail::Raw("dotdir.".into()))]
+        );
+
+        for (locale, ftl) in [
+            ("ja", include_str!("../../assets/i18n/ja/nextfiler.ftl")),
+            ("en", include_str!("../../assets/i18n/en/nextfiler.ftl")),
+        ] {
+            for key in [
+                "error-items-not-transferred =",
+                "error-unaddressable-destination =",
+            ] {
+                assert!(
+                    ftl.lines().any(|line| line.starts_with(key)),
+                    "{locale} に {key} が無い"
+                );
+            }
+        }
     }
 
     /// 名前の並びは上限つきで組む（#1706）。選択は何百件にもなりうる。
