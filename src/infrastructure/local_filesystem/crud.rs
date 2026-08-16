@@ -18,11 +18,23 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
+/// 指定パスの属性を書き換える。
+///
+/// 相手は**アプリが一覧から手にしている実在の項目**なので `existing_item_wide` を通す
+/// （#1727）。既定の変換だと `C:\dir\dot.` は通常名前空間で `C:\dir\dot` に解決され、
+/// 隣に普通の `dot` が在れば `SetFileAttributesW` は**成功して隣の属性を書き換える**——
+/// `Ok(())` が返り、狙った側は変わらない（実測）。削除・リネーム（#1706）と同じ形の事故だが、
+/// 消えないぶん**変わったことに気付けない**。
+///
+/// `exact_wide` は `.` / `..` を解決しないので、選び分けの前に `normalize_path_buf` を通す
+/// （[`update_timestamps`] と同じ順序）。
+///
+/// kernel32 のファイル API なので `\\?\` が付く（`MAX_PATH` 超で失敗しないため。#1327）。
+/// 同じファイル内でも `SHCreateItemFromParsingName` へ渡す側は変換しない——シェルは
+/// `\\?\` を受け付けない（`infrastructure::win32_path` を参照）。
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
-    // kernel32 のファイル API なので `\\?\` を付ける（`MAX_PATH` 超で失敗しないため。#1327）。
-    // 同じファイル内でも `SHCreateItemFromParsingName` へ渡す側は変換しない——シェルは
-    // `\\?\` を受け付けない（`infrastructure::win32_path` を参照）。
-    let path_wide = win32_path::file_api_wide(path);
+    let path = crate::domain::virtual_path::normalize_path_buf(path);
+    let path_wide = win32_path::existing_item_wide(&path);
 
     unsafe {
         SetFileAttributesW(
@@ -576,7 +588,9 @@ pub fn update_timestamps(
 
     let path = crate::domain::virtual_path::normalize_path_buf(path);
     // `CreateFileW` は kernel32 のファイル API。`\\?\` を付けないと `MAX_PATH` 超で開けない（#1327）。
-    let path_wide = win32_path::file_api_wide(&path);
+    // 相手は一覧から手にしている実在の項目なので `existing_item_wide`（#1727）——既定の変換だと
+    // 異常名の `dot.` が隣の `dot` に解決され、**隣の日時を書き換えて `Ok` を返す**。
+    let path_wide = win32_path::existing_item_wide(&path);
 
     let created_ft = created.and_then(|t| system_time_to_filetime(t).ok());
     let modified_ft = modified.and_then(|t| system_time_to_filetime(t).ok());
@@ -624,11 +638,17 @@ pub fn update_timestamps(
 /// 書き込み側 [`update_timestamps`] がリンク自体を対象にするため、読み書きの対象を
 /// 揃える必要がある（辿ってしまうと Undo がリンク先の旧値をリンク自体へ書く）。
 /// 一覧の `last_modified` も `FindFirstFileW` 由来＝リンク自体の日時なので、表示とも一致する。
+///
+/// `std::fs` は通常名前空間を通るので、**書き側と同じ入口**（`existing_item_path`）を通す
+/// （#1727）。ここだけ既定のままにすると、異常名の項目のダイアログに**隣の日時**が初期値として
+/// 出るうえ、Undo の旧値も隣のものになる——書き側を直した後は、その旧値が**狙った項目へ**
+/// 書き戻される（直す前は読み書きとも隣だったので往復だけは辻褄が合っていた）。
 pub fn read_timestamps(
     path: &Path,
 ) -> Result<crate::domain::file_system::FileTimestamps, AppError> {
     let path = crate::domain::virtual_path::normalize_path_buf(path);
-    let meta = std::fs::symlink_metadata(&path).map_err(AppError::Io)?;
+    let meta =
+        std::fs::symlink_metadata(win32_path::existing_item_path(&path)).map_err(AppError::Io)?;
     Ok(crate::domain::file_system::FileTimestamps {
         created: meta.created().ok(),
         modified: meta.modified().ok(),

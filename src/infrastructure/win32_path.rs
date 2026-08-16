@@ -10,7 +10,7 @@
 //! | 入口 | 何を指すか | 使う場所 |
 //! | --- | --- | --- |
 //! | [`file_api_wide`] | 通常名前空間の解決を保つ | 既定。利用者が打った文字列をそのまま解決する経路 |
-//! | [`existing_item_wide`] / [`existing_dir_enum_pattern`] | アプリが手にしている**その項目** | 一覧・照会・監視・容量。異常名なら自動で `exact_wide` へ倒す（#1719） |
+//! | [`existing_item_wide`] / [`existing_dir_enum_pattern`] / [`existing_item_path`] | アプリが手にしている**その項目** | 一覧・照会・監視・容量（#1719）・属性 / 日時 / 署名検証（#1727）。異常名なら自動で `exact_wide` へ倒す |
 //! | [`exact_wide`] / [`exact_path`] | 名前そのもの（必ず verbatim 化） | 異常名の項目に対する操作（#1706） |
 //!
 //! # API 系統で扱いが正反対（#1327 の実測）
@@ -292,10 +292,30 @@ pub fn existing_item_wide(path: &Path) -> Vec<u16> {
 /// 既に verbatim なパスをそのまま使う。再帰削除（`remove_dir_all`）のようにパスを自分で
 /// 組み立てて降りていく API でも、接頭辞は子へ引き継がれる。
 pub fn exact_path(path: &Path) -> PathBuf {
+    path_from_wide(exact_wide(path))
+}
+
+/// アプリが持っている「**その項目**」を指す形を `PathBuf` で返す（`std::fs` へ渡す用。#1727）。
+///
+/// [`existing_item_wide`] の `std::fs` 版で、選び分けは同じ 1 か所（この関数は
+/// [`has_shell_unaddressable_component`] を自分で判定しない）。`std::fs` は自前で `\\?\` を
+/// 付けるが、その変換は通常名前空間の正規化を前提にした形なので、末尾ピリオド / スペースの
+/// 名前には届かず**隣の項目の情報を返す**（`symlink_metadata(r"C:\dir\dot.")` は `dot` を読む）。
+///
+/// [`exact_path`] と同じく `.` / `..` は解決されないので、呼び出し前に
+/// `domain::virtual_path::normalize_path_buf` を通しておくこと。
+pub fn existing_item_path(path: &Path) -> PathBuf {
+    path_from_wide(existing_item_wide(path))
+}
+
+/// NUL 終端の UTF-16 を `PathBuf` へ戻す（`std::fs` へ渡す形）。
+///
+/// 終端を外す手順を [`exact_path`] と [`existing_item_path`] で 2 度書かない——片方だけ
+/// 外し忘れると、名前の末尾に NUL の付いた**存在しないパス**を `std::fs` へ渡すことになる。
+fn path_from_wide(mut units: Vec<u16>) -> PathBuf {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
-    let mut units = exact_wide(path);
     units.pop(); // NUL 終端を外す
     PathBuf::from(OsString::from_wide(&units))
 }
@@ -696,6 +716,41 @@ mod tests {
         );
         // NUL 終端が混ざっていないこと（`PathBuf` に残ると存在しないパスになる）。
         let p = exact_path(Path::new(r"C:\foo\bar."));
+        assert!(!p.to_string_lossy().contains('\0'), "{p:?}");
+    }
+
+    /// `existing_item_path` は `existing_item_wide` と同じ選び分けを `PathBuf` で返す（#1727）。
+    ///
+    /// **`exact_path` と対で見る。** こちらまで一律 verbatim 化したら、`std::fs` を通る読み取り
+    /// （`read_timestamps`）が `C:\foo.\bar` のような「通常名前空間なら解決できるパス」を
+    /// 取り逃がす＝ #1198 の回帰。異常名だけが exact 側へ倒れること。
+    #[test]
+    fn existing_item_path_is_the_selection_in_pathbuf_form() {
+        // 異常名は verbatim（`exact_path` と同じ形）。
+        for p in [
+            r"C:\foo\bar.",
+            "C:\\foo\\bar ",
+            r"C:\foo.\bar",
+            r"C:\foo\CON",
+        ] {
+            assert_eq!(
+                existing_item_path(Path::new(p)),
+                exact_path(Path::new(p)),
+                "{p:?} は名前そのものを指す形になること"
+            );
+        }
+        // 通常名前空間の解決に依存するパスは既定のまま（変換しない）。
+        assert_eq!(
+            existing_item_path(Path::new(r"C:\foo\.\bar")),
+            PathBuf::from(r"C:\foo\.\bar")
+        );
+        // 普通のパスは長パス対応の verbatim 形になる。
+        assert_eq!(
+            existing_item_path(Path::new(r"C:\foo\bar")),
+            PathBuf::from(r"\\?\C:\foo\bar")
+        );
+        // NUL 終端が混ざっていないこと（`PathBuf` に残ると存在しないパスになる）。
+        let p = existing_item_path(Path::new(r"C:\foo\bar."));
         assert!(!p.to_string_lossy().contains('\0'), "{p:?}");
     }
 
