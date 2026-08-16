@@ -276,9 +276,8 @@ pub fn exists(path: &Path) -> bool {
 /// 名前そのものを指す形で属性を読む（#1706）。`None` は不在。
 fn exact_attributes(path: &Path) -> Option<u32> {
     let wide = win32_path::exact_wide(path);
-    let attrs = unsafe {
-        windows::Win32::Storage::FileSystem::GetFileAttributesW(PCWSTR(wide.as_ptr()))
-    };
+    let attrs =
+        unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
 }
 

@@ -454,9 +454,7 @@ fn delete_without_shell(
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     for path in paths {
-        if cancellation_token
-            .is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(AppError::OperationCancelled);
         }
         // `std::fs` は自前で `\\?\` を付けるが、その変換は通常名前空間の解決を前提にしていて

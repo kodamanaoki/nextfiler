@@ -2724,3 +2724,159 @@ fn every_entry_opens_the_row_location_in_a_synthetic_listing() {
         );
     }
 }
+
+// ---- ごみ箱へ送れない項目の扱い（#1706） ----
+//
+// 「ごみ箱へ移動しますか」に答えた利用者に対して、戻せない削除を巻き添えでしないこと。
+// 送れない項目は**ごみ箱送りの対象から外して**残りを消し、外した分はトーストで知らせる。
+// 名前の形から「送れるか」を決める規則そのものは実 FS 側の検査
+// （`local_filesystem::abnormal_name_tests::can_move_to_trash_reports_the_abnormal_ones`）が
+// 持っており、ここではモックに事実だけを宣言させて UI の振り分けを見る。
+
+/// 削除の対象（`(パス, 表示名)` の並び）を組む。
+fn delete_targets(names: &[&str]) -> Vec<(std::path::PathBuf, String)> {
+    names
+        .iter()
+        .map(|n| {
+            (
+                std::path::PathBuf::from(format!(r"C:\test_dir\{n}")),
+                (*n).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 送れない項目が混ざっていても、**残りはごみ箱へ送る**。確認ダイアログに出るのも残りだけ。
+#[test]
+fn trashing_skips_the_untrashable_and_keeps_deleting_the_rest() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs
+        .delete_confirm_results
+        .lock()
+        .unwrap()
+        .push_back(true);
+
+    let fs = setup.fs.clone();
+    fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
+
+    FileOperationController::handle_delete_paths_with_fs(
+        &mut setup.state,
+        delete_targets(&["a.txt", "dot."]),
+        fs.clone(),
+        HWND(std::ptr::null_mut()),
+        false,
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
+
+    assert_eq!(
+        *dialogs.delete_confirm_names.lock().unwrap(),
+        vec!["a.txt".to_string()],
+        "確認ダイアログに出るのは実際に消す分だけ"
+    );
+    assert_eq!(
+        *dialogs.delete_confirm_permanent.lock().unwrap(),
+        Some(false),
+        "選択全体を恒久削除へ倒してはいけない"
+    );
+    assert!(
+        fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(paths) if paths == &vec![std::path::PathBuf::from(r"C:\test_dir\a.txt")]
+        )),
+        "送れる分だけを削除すべき: {:?}",
+        fs.get_calls()
+    );
+    assert!(
+        !fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_))),
+        "恒久削除へ化けてはいけない: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// 送れない項目しか無いなら、確認ダイアログまで進まない（消すものが 1 件も無い）。
+#[test]
+fn trashing_only_untrashable_items_never_reaches_the_confirm_dialog() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_job_manager();
+    dialogs
+        .delete_confirm_results
+        .lock()
+        .unwrap()
+        .push_back(true);
+
+    let fs = setup.fs.clone();
+    fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
+
+    FileOperationController::handle_delete_paths_with_fs(
+        &mut setup.state,
+        delete_targets(&["dot."]),
+        fs.clone(),
+        HWND(std::ptr::null_mut()),
+        false,
+    );
+
+    assert!(
+        dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+        "消すものが無いなら確認しない"
+    );
+    assert!(
+        !fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_)
+        )),
+        "何も削除しない: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// 恒久削除（`Shift+Delete`）なら送れない項目も**外さない**。
+///
+/// 外す理由はごみ箱に入らないことなので、はじめからごみ箱を使わない経路では対象のまま。
+#[test]
+fn permanent_delete_keeps_the_untrashable_items() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup.attach_dialog_service();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs
+        .delete_confirm_results
+        .lock()
+        .unwrap()
+        .push_back(true);
+
+    let fs = setup.fs.clone();
+    fs.set_untrashable(std::path::PathBuf::from(r"C:\test_dir\dot."));
+
+    FileOperationController::handle_delete_paths_with_fs(
+        &mut setup.state,
+        delete_targets(&["a.txt", "dot."]),
+        fs.clone(),
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
+
+    assert_eq!(
+        *dialogs.delete_confirm_names.lock().unwrap(),
+        vec!["a.txt".to_string(), "dot.".to_string()],
+        "恒久削除では両方が対象"
+    );
+    assert!(
+        fs.get_calls().iter().any(|c| matches!(
+            c,
+            CallLog::DeleteItemsPermanently(paths) if paths.len() == 2
+        )),
+        "両方を恒久削除すべき: {:?}",
+        fs.get_calls()
+    );
+}

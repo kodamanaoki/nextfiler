@@ -33,7 +33,10 @@ fn listing_and_get_item_reach_abnormal_names() {
     let items = collect_directory(&fs, tmp.path()).expect("一覧できること");
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     for expected in ["dot.", "space ", "CON", "AUX"] {
-        assert!(names.contains(&expected), "{expected:?} が一覧に無い: {names:?}");
+        assert!(
+            names.contains(&expected),
+            "{expected:?} が一覧に無い: {names:?}"
+        );
     }
 
     for path in [&dot, &space, &con, &condir] {
@@ -230,7 +233,10 @@ fn permanent_delete_handles_a_mixed_selection() {
     fs.delete_items_permanently(&[normal.clone(), dot.clone()], None, None, None, None)
         .expect("恒久削除できること");
 
-    assert_eq!(fixture::real_names(tmp.path()), vec!["keep.txt".to_string()]);
+    assert_eq!(
+        fixture::real_names(tmp.path()),
+        vec!["keep.txt".to_string()]
+    );
 }
 
 /// 削除が**隣の項目**を巻き添えにしないこと。

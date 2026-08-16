@@ -210,7 +210,9 @@ mod tests {
     /// そのものを検証で作ってしまう。
     #[test]
     fn existing_components_allow_abnormal_names() {
-        for name in ["dot.", "space ", "CON", "con", "AUX", "COM1", "CON.", "CON "] {
+        for name in [
+            "dot.", "space ", "CON", "con", "AUX", "COM1", "CON.", "CON ",
+        ] {
             assert!(
                 validate_existing_path_component(name).is_ok(),
                 "{name:?} は既存項目として通ること"
@@ -225,8 +227,9 @@ mod tests {
     /// パスとして成立しない形は**どちらの検証でも**弾く。
     #[test]
     fn existing_components_still_reject_impossible_names() {
-        for name in ["", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\x01b"]
-        {
+        for name in [
+            "", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\x01b",
+        ] {
             assert!(
                 validate_existing_path_component(name).is_err(),
                 "{name:?} はパスとして成立しないので弾くこと"
