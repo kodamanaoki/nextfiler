@@ -14,8 +14,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_F4, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetDlgCtrlID, GetParent, SendMessageW, WM_COMMAND,
+    CBN_SELCHANGE, DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GetClientRect, GetDlgCtrlID,
+    GetParent, SendMessageW, WM_COMMAND,
 };
 
 fn invalidate(window: HWND) {
@@ -141,8 +141,6 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
         for (i, label) in labels.iter().enumerate() {
             builder = builder.add_check_item(i + 1, label, selected == Some(i), true);
         }
-        let menu = builder.h_menu;
-
         let mut rc = RECT::default();
         let _ = GetClientRect(window, &mut rc);
         let mut pt = POINT {
@@ -151,8 +149,13 @@ unsafe fn open_dropdown(state: &DriveBarState, window: HWND) {
         };
         let _ = ClientToScreen(window, &mut pt);
 
-        let cmd = builder.show_popup(window, pt.x, pt.y).unwrap_or(0);
-        let _ = DestroyMenu(menu);
+        // ポップアップはモーダルループなので、開くのは `popup_host` へ通す（#1725）。ここは
+        // `WindowState` を一切持たない経路（バー自身の状態しか触らない）。
+        let cmd = crate::presentation::windows::window_state::popup_host::open(
+            builder,
+            window,
+            (pt.x, pt.y),
+        );
 
         if cmd == 0 {
             return; // キャンセル

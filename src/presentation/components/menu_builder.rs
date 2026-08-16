@@ -286,11 +286,26 @@ impl MenuBuilder {
     /// [`with_style`](Self::with_style) が与えられていれば Windows 11 スタイルの自前ポップアップ
     /// （#853）で表示する。スタイルが無いときと、ウィンドウを作れなかったときは従来どおり
     /// `TrackPopupMenu` で表示する（見た目が OS 標準へ落ちるだけで、動作と戻り値は同じ）。
-    pub fn show_popup(&self, window: HWND, x: i32, y: i32) -> Result<usize, windows::core::Error> {
+    ///
+    /// # ここを直に呼ばないこと（#1725）
+    ///
+    /// どちらの経路も**モーダルループ**で、中で他ウィンドウのメッセージが配られる。つまり
+    /// 呼び出し中は `WindowState` の排他参照を 1 つも生かしておけない。それを型で守るため、
+    /// 呼んでよいのは `window_state::popup_host` だけにしてある（`tests/popup_state_borrow_test.rs`
+    /// が走査して縛る）。メニューを出したいコードは
+    /// [`popup_host::open`](crate::presentation::windows::window_state::popup_host::open) か
+    /// [`popup_host::with_state`](crate::presentation::windows::window_state::popup_host::with_state)
+    /// を使うこと。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` は有効なウィンドウであること。呼び出し中に
+    /// `WindowState` の可変参照が生きていないこと（上記のとおり再入する）。
+    pub(crate) unsafe fn show_popup(&self, window: HWND, x: i32, y: i32) -> usize {
         if let Some(style) = self.style
             && let Some(cmd) = unsafe { popup_menu::track(&self.items, style, window, (x, y)) }
         {
-            return Ok(cmd);
+            return cmd;
         }
         let cmd = unsafe {
             TrackPopupMenu(
@@ -306,7 +321,7 @@ impl MenuBuilder {
                 None,
             )
         };
-        Ok(cmd.0 as usize)
+        cmd.0 as usize
     }
 }
 

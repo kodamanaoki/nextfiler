@@ -2,6 +2,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use crate::presentation::windows::window_state::{
     ArchiveEncodingController, FileOperationController, WindowState,
 };
@@ -10,9 +11,7 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyMenu, GetCursorPos, SendMessageW, WM_COMMAND,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetCursorPos};
 
 fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
     match vpath {
@@ -151,18 +150,63 @@ fn tags_submenu(
 
 pub struct MainWindowActions;
 
+/// 右クリックが起きた場所（#1725）。
+///
+/// 判定は `WindowState` を借りて行うが、メニューを開くのは借用を閉じた後——ポップアップは
+/// モーダルループで、その間に `wnd_proc` が同じ `WindowState` を借り直すため。
+enum ContextMenuSite {
+    /// 詳細表示の列ヘッダー帯（#836）。「表示する列」メニューを出す。
+    Header { pane_index: usize, point: POINT },
+    /// 一覧の中身（項目の上・余白のどちらも）。
+    List { pane_index: usize, point: POINT },
+}
+
 impl MainWindowActions {
+    /// 右クリックされた場所を決め、そこに応じたメニューを開く。
+    ///
+    /// `WindowState` を引数に取らないのは、どのメニューもモーダルループを回すため（#1725）。
+    /// 借用の区間割りは [`popup_host::with_state`] と [`Self::prepare_context_menu`] が持つ。
+    ///
     /// # Safety
     ///
     /// This function is unsafe because it handles Win32 context menu messages and raw pointer operations.
-    pub unsafe fn handle_wm_context_menu(
-        state: &mut WindowState,
-        window: HWND,
-        wparam: WPARAM,
-    ) -> LRESULT {
+    pub unsafe fn handle_wm_context_menu(window: HWND, wparam: WPARAM) -> LRESULT {
         unsafe {
             let hwnd_target = HWND(wparam.0 as *mut _);
+            let Some(state) = popup_host::state_of(window) else {
+                return LRESULT(0);
+            };
+            let site = Self::prepare_context_menu(state, window, hwnd_target);
 
+            // ここから先は借用を 1 つも持たない。
+            match site {
+                Some(ContextMenuSite::Header { pane_index, point }) => {
+                    Self::show_column_menu(window, hwnd_target, pane_index, point);
+                }
+                Some(ContextMenuSite::List { pane_index, point }) => {
+                    Self::show_list_context_menu(window, hwnd_target, pane_index, point);
+                }
+                None => Self::show_tree_context_menu(window, hwnd_target),
+            }
+            LRESULT(0)
+        }
+    }
+
+    /// 右クリックされた場所を決め、一覧の上なら**そのペインをアクティブにする**。
+    ///
+    /// 活性化と `PanelHost::url_changed` はメニューを開く前に済ませる副作用で、`WindowState` を
+    /// 触るのはここまで（#1725）。一覧のどのペインでもなければ `None`——呼び出し側がツリー側の
+    /// 判定へ回す。
+    ///
+    /// # Safety
+    ///
+    /// Win32 のウィンドウ階層を辿るため unsafe。UI スレッドから呼ぶこと。
+    unsafe fn prepare_context_menu(
+        state: &mut WindowState,
+        window: HWND,
+        hwnd_target: HWND,
+    ) -> Option<ContextMenuSite> {
+        unsafe {
             // リストビューのペインを特定 (親を遡って検索)
             let mut active_pane_idx = None;
             let mut current_hwnd = hwnd_target;
@@ -182,476 +226,512 @@ impl MainWindowActions {
                     .unwrap_or(HWND(std::ptr::null_mut()));
             }
 
-            if let Some(idx) = active_pane_idx {
-                state.ui.pane_manager.set_active_pane_index(idx);
-                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
-                PanelHost::url_changed(state, window);
+            let idx = active_pane_idx?;
+            state.ui.pane_manager.set_active_pane_index(idx);
+            // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+            PanelHost::url_changed(state, window);
 
-                let mut point = POINT::default();
-                let _ = GetCursorPos(&mut point);
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
 
-                // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
-                // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
-                let on_header = state.ui.pane_manager.panes[idx]
-                    .active_tab()
-                    .list_view
-                    .as_ref()
-                    .is_some_and(|lv| lv.point_in_header(point.x, point.y));
-                if on_header {
-                    Self::show_column_menu(state, window, hwnd_target, idx, point);
-                    return LRESULT(0);
+            // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
+            // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
+            let on_header = state.ui.pane_manager.panes[idx]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .is_some_and(|lv| lv.point_in_header(point.x, point.y));
+            Some(if on_header {
+                ContextMenuSite::Header {
+                    pane_index: idx,
+                    point,
                 }
+            } else {
+                ContextMenuSite::List {
+                    pane_index: idx,
+                    point,
+                }
+            })
+        }
+    }
 
-                // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
-                //
-                // 判定は**カーソルの下に行があるか**（#884）。フォーカス行の有無では代用できない:
-                // 一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしてもそれは動かない
-                // ため、常に項目向けメニューになって「新規作成」へ辿り着けなかった（実機で確認）。
-                // Explorer と同じく、余白の右クリックはフォルダー向けメニューを出す。行の上での
-                // 右クリックは `WM_RBUTTONDOWN` / `WM_RBUTTONUP` が既にその行を単独選択している。
-                let mut has_selection = false;
-                let mut selected_is_dir = false;
-                let mut selected_is_registered = false;
-                let mut selected_is_pinned = false;
-                if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
-                    && let Some(index) = lv.index_at_point(point.x, point.y)
-                {
-                    has_selection = true;
-                    if let Some(item) = lv.item_at(index)
-                        && item.file_type == crate::domain::FileType::Directory
-                    {
-                        selected_is_dir = true;
+    /// 一覧の右クリックメニューを開き、選ばれた項目を実行する。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_list_context_menu(window: HWND, hwnd_target: HWND, idx: usize, point: POINT) {
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| Self::build_list_context_menu(state, window, hwnd_target, idx, point),
+                |state, cmd, ()| {
+                    // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
+                    // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
+                    // 出しうる＝また `wnd_proc` へ再入する（#1725）。
+                    let is_shell = cmd != 0 && ShellContextMenu::contains(cmd as u32);
+                    let shell = is_shell
+                        .then(|| state.ui.active_shell_menu.take())
+                        .flatten();
+                    // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
+                    state.ui.active_shell_menu = None;
+                    move || match shell {
+                        Some(scm) => scm.invoke(cmd as u32, window),
+                        // シェルの id は自前のディスパッチ表に無い。装着が外れていた場合は
+                        // **何もしない**（`WM_COMMAND` へ回すと無関係のコマンドに化ける）。
+                        None if is_shell => {}
+                        // 独自項目: 従来どおり `WM_COMMAND` へ回す。
+                        None => popup_host::forward_as_command(window, cmd),
                     }
-                }
-                // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
-                // トグルハンドラー（pin.rs / folder_registration.rs）と同一の導出で、
-                // メニューラベルと実際の動作を一致させる。
-                if selected_is_dir
-                    && let Some(item_path) =
-                        NavigationController::focused_dir_canonical_url(state, idx)
+                },
+            );
+        }
+    }
+
+    /// 一覧の右クリックメニューを組む。`WindowState` を触るのはここまでで、表示と実行は
+    /// [`popup_host::with_state`] が借用の外で行う（#1725）。
+    ///
+    /// # Safety
+    ///
+    /// Win32 のメニュー API と生ポインタを扱うため unsafe。UI スレッドから呼ぶこと。
+    unsafe fn build_list_context_menu(
+        state: &mut WindowState,
+        window: HWND,
+        hwnd_target: HWND,
+        idx: usize,
+        point: POINT,
+    ) -> Option<PopupRequest<()>> {
+        unsafe {
+            // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
+            //
+            // 判定は**カーソルの下に行があるか**（#884）。フォーカス行の有無では代用できない:
+            // 一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしてもそれは動かない
+            // ため、常に項目向けメニューになって「新規作成」へ辿り着けなかった（実機で確認）。
+            // Explorer と同じく、余白の右クリックはフォルダー向けメニューを出す。行の上での
+            // 右クリックは `WM_RBUTTONDOWN` / `WM_RBUTTONUP` が既にその行を単独選択している。
+            let mut has_selection = false;
+            let mut selected_is_dir = false;
+            let mut selected_is_registered = false;
+            let mut selected_is_pinned = false;
+            if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
+                && let Some(index) = lv.index_at_point(point.x, point.y)
+            {
+                has_selection = true;
+                if let Some(item) = lv.item_at(index)
+                    && item.file_type == crate::domain::FileType::Directory
                 {
-                    selected_is_registered = state
-                        .services
-                        .registered_folder_manager
-                        .get()
-                        .iter()
-                        .any(|f| f.path == item_path);
-                    selected_is_pinned = state
-                        .services
-                        .cloud_fs
-                        .pinned_folder_manager()
-                        .is_some_and(|m| m.contains(&item_path));
+                    selected_is_dir = true;
                 }
+            }
+            // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
+            // トグルハンドラー（pin.rs / folder_registration.rs）と同一の導出で、
+            // メニューラベルと実際の動作を一致させる。
+            if selected_is_dir
+                && let Some(item_path) = NavigationController::focused_dir_canonical_url(state, idx)
+            {
+                selected_is_registered = state
+                    .services
+                    .registered_folder_manager
+                    .get()
+                    .iter()
+                    .any(|f| f.path == item_path);
+                selected_is_pinned = state
+                    .services
+                    .cloud_fs
+                    .pinned_folder_manager()
+                    .is_some_and(|m| m.contains(&item_path));
+            }
 
-                // ごみ箱内かどうかを確認
-                let is_in_recycle_bin = state.ui.pane_manager.panes[idx]
-                    .get_current_path()
-                    .is_recycle_bin();
+            // ごみ箱内かどうかを確認
+            let is_in_recycle_bin = state.ui.pane_manager.panes[idx]
+                .get_current_path()
+                .is_recycle_bin();
 
-                // ポップアップメニューを作成
-                use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
-                use crate::presentation::components::popup_menu::MenuPopupStyle;
-                use crate::presentation::glyph_icon::glyph;
-                // アイコン（#678）はテーマ追従色（text_primary）・DPI スケール 16px で描く。
-                // ハイコントラストでは `None`（アイコンなし, #1110）。メニューは開くたびに
-                // 組み直すので、テーマ切替は次に開いた時点で自然に反映される。
-                let icon_style = MenuIconStyle::from_tokens(
-                    state.ui.theme_state.theme.colors(),
-                    state.ui.theme_state.theme.scale(16),
-                );
-                if let Ok(builder) = MenuBuilder::new_popup() {
-                    // Windows 11 スタイルの自前ポップアップ（#853）で出す。サブメニューは
-                    // 親のスタイルを引き継ぐので、ここだけに与えればよい。
-                    let builder = builder
-                        .with_icon_style(icon_style)
-                        .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-                    let mut builder = if has_selection {
-                        // 選択あり: ファイル操作メニュー
-                        let builder = builder.add_icon_item(
-                            menu::IDM_FILE_OPEN,
-                            &crate::fl!("menu-file-open"),
-                            glyph::OPEN,
-                        );
-                        // 「新しいタブで開く」（#1418）は「開く」の直後に並べる。開ける行でだけ
-                        // 出し、判定はコマンド・中クリックと同じ 1 か所（`focused_new_tab_target`）
-                        // から引く。フォルダー以外・合成リスティングでは**項目ごと出さない**
-                        // ——このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を
-                        // 通らないため、淡色化ではなく非掲載で揃える（ターミナル・ショートカット
-                        // 作成と同じ扱い）。
-                        let can_open_in_new_tab =
+            // ポップアップメニューを作成
+            use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+            use crate::presentation::components::popup_menu::MenuPopupStyle;
+            use crate::presentation::glyph_icon::glyph;
+            // アイコン（#678）はテーマ追従色（text_primary）・DPI スケール 16px で描く。
+            // ハイコントラストでは `None`（アイコンなし, #1110）。メニューは開くたびに
+            // 組み直すので、テーマ切替は次に開いた時点で自然に反映される。
+            let icon_style = MenuIconStyle::from_tokens(
+                state.ui.theme_state.theme.colors(),
+                state.ui.theme_state.theme.scale(16),
+            );
+            {
+                let builder = MenuBuilder::new_popup().ok()?;
+                // Windows 11 スタイルの自前ポップアップ（#853）で出す。サブメニューは
+                // 親のスタイルを引き継ぐので、ここだけに与えればよい。
+                let builder = builder
+                    .with_icon_style(icon_style)
+                    .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+                let mut builder = if has_selection {
+                    // 選択あり: ファイル操作メニュー
+                    let builder = builder.add_icon_item(
+                        menu::IDM_FILE_OPEN,
+                        &crate::fl!("menu-file-open"),
+                        glyph::OPEN,
+                    );
+                    // 「新しいタブで開く」（#1418）は「開く」の直後に並べる。開ける行でだけ
+                    // 出し、判定はコマンド・中クリックと同じ 1 か所（`focused_new_tab_target`）
+                    // から引く。フォルダー以外・合成リスティングでは**項目ごと出さない**
+                    // ——このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を
+                    // 通らないため、淡色化ではなく非掲載で揃える（ターミナル・ショートカット
+                    // 作成と同じ扱い）。
+                    let can_open_in_new_tab =
                             crate::presentation::windows::listview_notify_handler::
                                 focused_new_tab_target(state, idx)
                                 .is_some();
-                        let builder = if can_open_in_new_tab {
+                    let builder = if can_open_in_new_tab {
+                        builder.add_icon_item(
+                            menu::IDM_TAB_OPEN_IN_NEW_TAB,
+                            &crate::fl!("menu-open-in-new-tab"),
+                            glyph::FOLDER,
+                        )
+                    } else {
+                        builder
+                    };
+                    let builder = builder.add_separator();
+                    let builder = if is_in_recycle_bin {
+                        builder
+                            .add_icon_item(
+                                menu::IDM_EDIT_RESTORE,
+                                &crate::fl!("menu-edit-restore"),
+                                glyph::RESTORE,
+                            )
+                            .add_separator()
+                    } else {
+                        let builder = builder
+                            .add_icon_item(
+                                menu::IDM_EDIT_COPY,
+                                &crate::fl!("menu-edit-copy"),
+                                glyph::COPY,
+                            )
+                            .add_icon_item(
+                                menu::IDM_EDIT_CUT,
+                                &crate::fl!("menu-edit-move"),
+                                glyph::MOVE,
+                            )
+                            // クリップボード（OS）へのコピー/切り取り（#872）。ペイン間転送の
+                            // 上記 2 項目とは別動作で、Explorer など他アプリへ渡す。
+                            .add_icon_item(
+                                menu::IDM_CLIPBOARD_COPY,
+                                &crate::fl!("menu-clipboard-copy"),
+                                glyph::COPY,
+                            )
+                            .add_icon_item(
+                                menu::IDM_CLIPBOARD_CUT,
+                                &crate::fl!("menu-clipboard-cut"),
+                                glyph::CUT,
+                            );
+                        // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
+                        // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
+                        // 黙って省く（他の項目は通常どおり使える）。
+                        let builder = match copy_path_submenu(icon_style) {
+                            Some(submenu) => {
+                                builder.add_submenu(submenu, &crate::fl!("menu-copy-path-submenu"))
+                            }
+                            None => builder,
+                        };
+                        // ショートカット（`.lnk`）作成（#882）。ローカルのカレント以外では
+                        // 作れないため、その場合は項目ごと出さない（グレー表示の代わり。
+                        // このメニューは `WM_INITMENUPOPUP` によるレジストリ連動の外にある）。
+                        // 判定はコマンドの有効条件と同じ 1 か所を共有する。
+                        let builder = if FileOperationController::local_physical_dest_ok(state, idx)
+                        {
                             builder.add_icon_item(
-                                menu::IDM_TAB_OPEN_IN_NEW_TAB,
-                                &crate::fl!("menu-open-in-new-tab"),
-                                glyph::FOLDER,
+                                menu::IDM_FILE_CREATE_SHORTCUT,
+                                &crate::fl!("menu-create-shortcut"),
+                                glyph::LINK,
                             )
                         } else {
                             builder
                         };
-                        let builder = builder.add_separator();
-                        let builder = if is_in_recycle_bin {
-                            builder
-                                .add_icon_item(
-                                    menu::IDM_EDIT_RESTORE,
-                                    &crate::fl!("menu-edit-restore"),
-                                    glyph::RESTORE,
-                                )
+                        builder.add_separator()
+                    };
+                    // 削除・名前の変更（#1328）。アーカイブ等の読み取り専用 FS では実行できない
+                    // ので淡色にする。このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP`
+                    // 経由）を通らないため、貼り付け（#873）と同じくレジストリの判定を自前で
+                    // 引いて出し分ける（条件をここに書き写さない）。
+                    //
+                    // **ごみ箱では「完全に削除」を出す**（#1600）。ごみ箱の項目に対する削除は
+                    // どちらのコマンドでも恒久削除になるので、「削除」と出すと戻せる操作に
+                    // 見えてしまう。名前の変更はごみ箱項目に `rename` verb が無いため淡色のまま。
+                    let write_ctx = StatusUiController::command_context(state);
+                    let (delete_id, delete_label) = if is_in_recycle_bin {
+                        (
+                            menu::IDM_EDIT_DELETE_PERMANENT,
+                            crate::fl!("menu-edit-delete-permanent"),
+                        )
+                    } else {
+                        (menu::IDM_EDIT_DELETE, crate::fl!("menu-edit-delete"))
+                    };
+                    let builder = [
+                        (delete_id, delete_label, glyph::DELETE),
+                        (
+                            menu::IDM_EDIT_RENAME,
+                            crate::fl!("menu-edit-rename"),
+                            glyph::RENAME,
+                        ),
+                    ]
+                    .into_iter()
+                    .fold(builder, |builder, (id, label, glyph)| {
+                        if crate::presentation::command_registry::enabled(id, &write_ctx) {
+                            builder.add_icon_item(id, &label, glyph)
+                        } else {
+                            builder.add_disabled_item(id, &label)
+                        }
+                    });
+                    let builder = builder.add_separator().add_icon_item(
+                        menu::IDM_FILE_PROPERTIES,
+                        &crate::fl!("menu-file-properties"),
+                        glyph::PROPERTIES,
+                    );
+                    // タグ（#1317）。ごみ箱の中の項目は元の場所へ戻る前提のもので、
+                    // 今のパスに付けても復元後には残らないため出さない。設定オフ・
+                    // ハイコントラストでも出さない（付けても見えないため）。
+                    let builder = if !is_in_recycle_bin && state.ui.tags.is_active() {
+                        match tags_submenu(state, icon_style) {
+                            Some(submenu) => builder
                                 .add_separator()
-                        } else {
-                            let builder = builder
-                                .add_icon_item(
-                                    menu::IDM_EDIT_COPY,
-                                    &crate::fl!("menu-edit-copy"),
-                                    glyph::COPY,
-                                )
-                                .add_icon_item(
-                                    menu::IDM_EDIT_CUT,
-                                    &crate::fl!("menu-edit-move"),
-                                    glyph::MOVE,
-                                )
-                                // クリップボード（OS）へのコピー/切り取り（#872）。ペイン間転送の
-                                // 上記 2 項目とは別動作で、Explorer など他アプリへ渡す。
-                                .add_icon_item(
-                                    menu::IDM_CLIPBOARD_COPY,
-                                    &crate::fl!("menu-clipboard-copy"),
-                                    glyph::COPY,
-                                )
-                                .add_icon_item(
-                                    menu::IDM_CLIPBOARD_CUT,
-                                    &crate::fl!("menu-clipboard-cut"),
-                                    glyph::CUT,
-                                );
-                            // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
-                            // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
-                            // 黙って省く（他の項目は通常どおり使える）。
-                            let builder = match copy_path_submenu(icon_style) {
-                                Some(submenu) => builder
-                                    .add_submenu(submenu, &crate::fl!("menu-copy-path-submenu")),
-                                None => builder,
-                            };
-                            // ショートカット（`.lnk`）作成（#882）。ローカルのカレント以外では
-                            // 作れないため、その場合は項目ごと出さない（グレー表示の代わり。
-                            // このメニューは `WM_INITMENUPOPUP` によるレジストリ連動の外にある）。
-                            // 判定はコマンドの有効条件と同じ 1 か所を共有する。
-                            let builder =
-                                if FileOperationController::local_physical_dest_ok(state, idx) {
-                                    builder.add_icon_item(
-                                        menu::IDM_FILE_CREATE_SHORTCUT,
-                                        &crate::fl!("menu-create-shortcut"),
-                                        glyph::LINK,
-                                    )
-                                } else {
-                                    builder
-                                };
-                            builder.add_separator()
-                        };
-                        // 削除・名前の変更（#1328）。アーカイブ等の読み取り専用 FS では実行できない
-                        // ので淡色にする。このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP`
-                        // 経由）を通らないため、貼り付け（#873）と同じくレジストリの判定を自前で
-                        // 引いて出し分ける（条件をここに書き写さない）。
-                        //
-                        // **ごみ箱では「完全に削除」を出す**（#1600）。ごみ箱の項目に対する削除は
-                        // どちらのコマンドでも恒久削除になるので、「削除」と出すと戻せる操作に
-                        // 見えてしまう。名前の変更はごみ箱項目に `rename` verb が無いため淡色のまま。
-                        let write_ctx = StatusUiController::command_context(state);
-                        let (delete_id, delete_label) = if is_in_recycle_bin {
-                            (
-                                menu::IDM_EDIT_DELETE_PERMANENT,
-                                crate::fl!("menu-edit-delete-permanent"),
-                            )
-                        } else {
-                            (menu::IDM_EDIT_DELETE, crate::fl!("menu-edit-delete"))
-                        };
-                        let builder = [
-                            (delete_id, delete_label, glyph::DELETE),
-                            (
-                                menu::IDM_EDIT_RENAME,
-                                crate::fl!("menu-edit-rename"),
-                                glyph::RENAME,
-                            ),
-                        ]
-                        .into_iter()
-                        .fold(builder, |builder, (id, label, glyph)| {
-                            if crate::presentation::command_registry::enabled(id, &write_ctx) {
-                                builder.add_icon_item(id, &label, glyph)
-                            } else {
-                                builder.add_disabled_item(id, &label)
-                            }
-                        });
-                        let builder = builder.add_separator().add_icon_item(
-                            menu::IDM_FILE_PROPERTIES,
-                            &crate::fl!("menu-file-properties"),
-                            glyph::PROPERTIES,
-                        );
-                        // タグ（#1317）。ごみ箱の中の項目は元の場所へ戻る前提のもので、
-                        // 今のパスに付けても復元後には残らないため出さない。設定オフ・
-                        // ハイコントラストでも出さない（付けても見えないため）。
-                        let builder = if !is_in_recycle_bin && state.ui.tags.is_active() {
-                            match tags_submenu(state, icon_style) {
-                                Some(submenu) => builder
-                                    .add_separator()
-                                    .add_submenu(submenu, &crate::fl!("menu-tags-submenu")),
-                                None => builder,
-                            }
-                        } else {
-                            builder
-                        };
-                        if selected_is_dir && !is_in_recycle_bin {
-                            let reg_label = if selected_is_registered {
-                                crate::fl!("menu-unregister-folder")
-                            } else {
-                                crate::fl!("menu-register-folder")
-                            };
-                            let pin_label = if selected_is_pinned {
-                                crate::fl!("menu-pin-remove")
-                            } else {
-                                crate::fl!("menu-pin-add")
-                            };
-                            builder
-                                .add_separator()
-                                .add_icon_item(
-                                    menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM,
-                                    &reg_label,
-                                    glyph::FAVORITE_FOLDER,
-                                )
-                                .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN)
-                        } else {
-                            builder
+                                .add_submenu(submenu, &crate::fl!("menu-tags-submenu")),
+                            None => builder,
                         }
                     } else {
-                        // 選択なし: 新規作成・更新メニュー
-                        //
-                        // 「新規作成」はサブメニュー（#884）。フォルダー / 空ファイルに加えて、
-                        // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
-                        // 失敗したらフラットな従来項目へ戻す）。
-                        let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
-                        // このメニューの可否判定はすべてこの 1 つの文脈から引く。取り直すと
-                        // クリップボードの形式問い合わせが項目ごとに走るうえ、その間に中身が
-                        // 変われば同じメニュー内で判定がずれる。
-                        let ctx = StatusUiController::command_context(state);
-                        // 読み取り専用（アーカイブ等）では作れないので淡色にする（#1328）。判定は
-                        // メニューバー・コマンドバーと同じレジストリから引く。
-                        let can_create =
-                            crate::presentation::command_registry::enabled(menu::IDM_DIR_NEW, &ctx);
-                        let new_label = crate::fl!("menu-dir-new");
-                        let builder = match new_item_submenu(icon_style, local_ok, can_create) {
-                            Some(submenu) => {
-                                builder.add_submenu(submenu, &crate::fl!("menu-new-submenu"))
-                            }
-                            None if can_create => builder.add_icon_item(
-                                menu::IDM_DIR_NEW,
-                                &new_label,
-                                glyph::NEW_FOLDER,
-                            ),
-                            None => builder.add_disabled_item(menu::IDM_DIR_NEW, &new_label),
-                        };
-                        let builder = builder.add_separator().add_icon_item(
-                            menu::IDM_VIEW_REFRESH,
-                            &crate::fl!("menu-view-refresh-context"),
-                            glyph::REFRESH,
-                        );
-                        // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
-                        // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
-                        // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。
-                        let applicable = crate::presentation::utils::supports_apply_view_props(
-                            state.ui.pane_manager.panes[idx].get_current_path(),
-                        );
-                        let builder = if applicable {
-                            builder.add_item(
-                                menu::IDM_VIEW_APPLY_VIEWPROPS,
-                                &crate::fl!("menu-view-apply-viewprops"),
-                            )
+                        builder
+                    };
+                    if selected_is_dir && !is_in_recycle_bin {
+                        let reg_label = if selected_is_registered {
+                            crate::fl!("menu-unregister-folder")
                         } else {
-                            builder
+                            crate::fl!("menu-register-folder")
                         };
-                        // クリップボードからの貼り付け（#873）。このコンテキストメニューは
-                        // `apply_menu_enable`（WM_INITMENUPOPUP 経由）を通らないため、Explorer と
-                        // 同じく「常に出して不可なら淡色」を自前で出し分ける。可否はメニューバー・
-                        // コマンドバーと同じレジストリの判定を引き、条件がずれないようにする
-                        // （`command_context` はアクティブペイン基準。上で `idx` をアクティブ化済み）。
-                        let paste_label = crate::fl!("menu-clipboard-paste");
-                        let can_paste = crate::presentation::command_registry::enabled(
-                            menu::IDM_CLIPBOARD_PASTE,
-                            &ctx,
-                        );
-                        let builder = builder.add_separator();
-                        let builder = if can_paste {
-                            builder.add_icon_item(
-                                menu::IDM_CLIPBOARD_PASTE,
-                                &paste_label,
-                                glyph::PASTE,
-                            )
+                        let pin_label = if selected_is_pinned {
+                            crate::fl!("menu-pin-remove")
                         } else {
-                            builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE, &paste_label)
-                        };
-                        // ターミナルをここで開く（#877）。Explorer の余白右クリックと同じ位置づけ。
-                        // 開けるのはローカルのカレントだけなので、それ以外では項目ごと出さない
-                        // （ショートカット作成と同じ扱い。判定も同じ 1 か所を共有する）。
-                        // 「エクスプローラーで開く」（#1360）も同じ帯に並べる。管理者ターミナルは
-                        // ここには載せない——Explorer の余白メニューにも無く、UAC を伴う操作を
-                        // 右クリック直下の常設項目にすると誤操作が重い（ツールメニューと
-                        // コマンドパレットから起動する）。
-                        let builder = if local_ok {
-                            builder
-                                .add_separator()
-                                .add_icon_item(
-                                    menu::IDM_TOOLS_OPEN_TERMINAL,
-                                    &crate::fl!("menu-open-terminal"),
-                                    glyph::TERMINAL,
-                                )
-                                .add_icon_item(
-                                    menu::IDM_TOOLS_OPEN_IN_EXPLORER,
-                                    &crate::fl!("menu-open-in-explorer"),
-                                    glyph::FOLDER,
-                                )
-                        } else {
-                            builder
-                        };
-                        // ごみ箱の余白（#1326）。Explorer と同じく、選択していなくても
-                        // 「すべて元に戻す」「ごみ箱を空にする」へ届くようにする。ごみ箱では
-                        // 上の新規作成・貼り付け・ターミナルがどれも使えないため、ここが余白
-                        // メニューの実質的な中身になる。
-                        let builder = if is_in_recycle_bin {
-                            builder
-                                .add_separator()
-                                .add_icon_item(
-                                    menu::IDM_EDIT_RESTORE_ALL,
-                                    &crate::fl!("menu-edit-restore-all"),
-                                    glyph::RESTORE,
-                                )
-                                .add_icon_item(
-                                    menu::IDM_EDIT_EMPTY_RECYCLE_BIN,
-                                    &crate::fl!("menu-edit-empty-recycle-bin"),
-                                    glyph::DELETE,
-                                )
-                        } else {
-                            builder
+                            crate::fl!("menu-pin-add")
                         };
                         builder
                             .add_separator()
-                            .add_disabled_item(0, &crate::fl!("menu-file-properties"))
-                    };
-
-                    // 書庫のファイル名エンコーディング指定（#1502）。Issue が挙げる導線がここ
-                    // （書庫の中で右クリック）で、書庫を選んだ状態の右クリックからも同じ項目へ
-                    // 届く。対象が決まらない場所（普通のフォルダーで選択なし・クラウド等）や
-                    // コードページを使わない形式では**項目ごと出さない**——このメニューは
-                    // `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく
-                    // 非掲載で揃える（ターミナル・ショートカット作成と同じ扱い）。判定は
-                    // コマンド本体と同じ 1 か所を共有する。
-                    if ArchiveEncodingController::resolve_target(state).is_ok() {
-                        builder = builder.add_separator().add_item(
-                            menu::IDM_ARCHIVE_ENCODING,
-                            &crate::fl!("menu-archive-encoding"),
-                        );
+                            .add_icon_item(
+                                menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM,
+                                &reg_label,
+                                glyph::FAVORITE_FOLDER,
+                            )
+                            .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN)
+                    } else {
+                        builder
                     }
-
-                    // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／
-                    // シェル拡張）を「その他」サブメニューへ合成する (#797)。クラウド／アーカイブ／疑似 FS
-                    // では `drag_source_local_paths` が `None` を返すため、独自メニューのみのまま。
+                } else {
+                    // 選択なし: 新規作成・更新メニュー
                     //
-                    // ただし pinned:// 一覧は例外扱い: `drag_source_local_paths` は各ピンの実体絶対パスを
-                    // 通すが、ピンは別々の親フォルダーにあり得る。本シェルメニューは単一親前提のため、
-                    // 疑似 FS たる pinned:// 一覧は従来メニューのまま（Issue の「疑似 FS は据え置き」に合わせる）。
-                    let is_pinned_listing = crate::presentation::utils::is_pinned_root(
+                    // 「新規作成」はサブメニュー（#884）。フォルダー / 空ファイルに加えて、
+                    // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
+                    // 失敗したらフラットな従来項目へ戻す）。
+                    let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
+                    // このメニューの可否判定はすべてこの 1 つの文脈から引く。取り直すと
+                    // クリップボードの形式問い合わせが項目ごとに走るうえ、その間に中身が
+                    // 変われば同じメニュー内で判定がずれる。
+                    let ctx = StatusUiController::command_context(state);
+                    // 読み取り専用（アーカイブ等）では作れないので淡色にする（#1328）。判定は
+                    // メニューバー・コマンドバーと同じレジストリから引く。
+                    let can_create =
+                        crate::presentation::command_registry::enabled(menu::IDM_DIR_NEW, &ctx);
+                    let new_label = crate::fl!("menu-dir-new");
+                    let builder = match new_item_submenu(icon_style, local_ok, can_create) {
+                        Some(submenu) => {
+                            builder.add_submenu(submenu, &crate::fl!("menu-new-submenu"))
+                        }
+                        None if can_create => {
+                            builder.add_icon_item(menu::IDM_DIR_NEW, &new_label, glyph::NEW_FOLDER)
+                        }
+                        None => builder.add_disabled_item(menu::IDM_DIR_NEW, &new_label),
+                    };
+                    let builder = builder.add_separator().add_icon_item(
+                        menu::IDM_VIEW_REFRESH,
+                        &crate::fl!("menu-view-refresh-context"),
+                        glyph::REFRESH,
+                    );
+                    // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
+                    // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱）では
+                    // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。
+                    let applicable = crate::presentation::utils::supports_apply_view_props(
                         state.ui.pane_manager.panes[idx].get_current_path(),
                     );
-                    if has_selection
+                    let builder = if applicable {
+                        builder.add_item(
+                            menu::IDM_VIEW_APPLY_VIEWPROPS,
+                            &crate::fl!("menu-view-apply-viewprops"),
+                        )
+                    } else {
+                        builder
+                    };
+                    // クリップボードからの貼り付け（#873）。このコンテキストメニューは
+                    // `apply_menu_enable`（WM_INITMENUPOPUP 経由）を通らないため、Explorer と
+                    // 同じく「常に出して不可なら淡色」を自前で出し分ける。可否はメニューバー・
+                    // コマンドバーと同じレジストリの判定を引き、条件がずれないようにする
+                    // （`command_context` はアクティブペイン基準。上で `idx` をアクティブ化済み）。
+                    let paste_label = crate::fl!("menu-clipboard-paste");
+                    let can_paste = crate::presentation::command_registry::enabled(
+                        menu::IDM_CLIPBOARD_PASTE,
+                        &ctx,
+                    );
+                    let builder = builder.add_separator();
+                    let builder = if can_paste {
+                        builder.add_icon_item(menu::IDM_CLIPBOARD_PASTE, &paste_label, glyph::PASTE)
+                    } else {
+                        builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE, &paste_label)
+                    };
+                    // ターミナルをここで開く（#877）。Explorer の余白右クリックと同じ位置づけ。
+                    // 開けるのはローカルのカレントだけなので、それ以外では項目ごと出さない
+                    // （ショートカット作成と同じ扱い。判定も同じ 1 か所を共有する）。
+                    // 「エクスプローラーで開く」（#1360）も同じ帯に並べる。管理者ターミナルは
+                    // ここには載せない——Explorer の余白メニューにも無く、UAC を伴う操作を
+                    // 右クリック直下の常設項目にすると誤操作が重い（ツールメニューと
+                    // コマンドパレットから起動する）。
+                    let builder = if local_ok {
+                        builder
+                            .add_separator()
+                            .add_icon_item(
+                                menu::IDM_TOOLS_OPEN_TERMINAL,
+                                &crate::fl!("menu-open-terminal"),
+                                glyph::TERMINAL,
+                            )
+                            .add_icon_item(
+                                menu::IDM_TOOLS_OPEN_IN_EXPLORER,
+                                &crate::fl!("menu-open-in-explorer"),
+                                glyph::FOLDER,
+                            )
+                    } else {
+                        builder
+                    };
+                    // ごみ箱の余白（#1326）。Explorer と同じく、選択していなくても
+                    // 「すべて元に戻す」「ごみ箱を空にする」へ届くようにする。ごみ箱では
+                    // 上の新規作成・貼り付け・ターミナルがどれも使えないため、ここが余白
+                    // メニューの実質的な中身になる。
+                    let builder = if is_in_recycle_bin {
+                        builder
+                            .add_separator()
+                            .add_icon_item(
+                                menu::IDM_EDIT_RESTORE_ALL,
+                                &crate::fl!("menu-edit-restore-all"),
+                                glyph::RESTORE,
+                            )
+                            .add_icon_item(
+                                menu::IDM_EDIT_EMPTY_RECYCLE_BIN,
+                                &crate::fl!("menu-edit-empty-recycle-bin"),
+                                glyph::DELETE,
+                            )
+                    } else {
+                        builder
+                    };
+                    builder
+                        .add_separator()
+                        .add_disabled_item(0, &crate::fl!("menu-file-properties"))
+                };
+
+                // 書庫のファイル名エンコーディング指定（#1502）。Issue が挙げる導線がここ
+                // （書庫の中で右クリック）で、書庫を選んだ状態の右クリックからも同じ項目へ
+                // 届く。対象が決まらない場所（普通のフォルダーで選択なし・クラウド等）や
+                // コードページを使わない形式では**項目ごと出さない**——このメニューは
+                // `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく
+                // 非掲載で揃える（ターミナル・ショートカット作成と同じ扱い）。判定は
+                // コマンド本体と同じ 1 か所を共有する。
+                if ArchiveEncodingController::resolve_target(state).is_ok() {
+                    builder = builder.add_separator().add_item(
+                        menu::IDM_ARCHIVE_ENCODING,
+                        &crate::fl!("menu-archive-encoding"),
+                    );
+                }
+
+                // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／
+                // シェル拡張）を「その他」サブメニューへ合成する (#797)。クラウド／アーカイブ／疑似 FS
+                // では `drag_source_local_paths` が `None` を返すため、独自メニューのみのまま。
+                //
+                // ただし pinned:// 一覧は例外扱い: `drag_source_local_paths` は各ピンの実体絶対パスを
+                // 通すが、ピンは別々の親フォルダーにあり得る。本シェルメニューは単一親前提のため、
+                // 疑似 FS たる pinned:// 一覧は従来メニューのまま（Issue の「疑似 FS は据え置き」に合わせる）。
+                let is_pinned_listing = crate::presentation::utils::is_pinned_root(
+                    state.ui.pane_manager.panes[idx].get_current_path(),
+                );
+                if has_selection
                         && !is_pinned_listing
                         && let Some(paths) = FileOperationController::drag_source_local_paths(state)
                         // シェルが `HMENU` へ直接埋める中身は項目モデルを持たないため、
                         // このサブメニューだけは標準メニューで開く（#853 / #797）。
                         && let Ok(sub) = MenuBuilder::new_popup().map(MenuBuilder::mark_os_populated)
-                    {
-                        if let Some(scm) = ShellContextMenu::query(&paths, sub.h_menu, 0) {
-                            builder = builder
-                                .add_separator()
-                                .add_submenu(sub, &crate::fl!("menu-shell-more"));
-                            state.ui.active_shell_menu = Some(scm);
-                        } else {
-                            let _ = DestroyMenu(sub.build());
-                        }
-                    }
-
-                    // シェルメニュー装着時は、メニューメッセージ（`WM_INITMENUPOPUP` 等）転送のために
-                    // オーナーをメインウィンドウにする。未装着時は従来どおりリストビューをオーナーにする。
-                    let owner = if state.ui.active_shell_menu.is_some() {
-                        window
+                {
+                    if let Some(scm) = ShellContextMenu::query(&paths, sub.h_menu, 0) {
+                        builder = builder
+                            .add_separator()
+                            .add_submenu(sub, &crate::fl!("menu-shell-more"));
+                        state.ui.active_shell_menu = Some(scm);
                     } else {
-                        hwnd_target
-                    };
-
-                    // メニューを表示してコマンドを実行
-                    if let Ok(cmd) = builder.show_popup(owner, point.x, point.y) {
-                        let _ = DestroyMenu(builder.build());
-
-                        if cmd != 0 {
-                            let cmd_u32 = cmd as u32;
-                            if ShellContextMenu::contains(cmd_u32) {
-                                // シェル項目: `IContextMenu::InvokeCommand` で実行する。
-                                if let Some(scm) = &state.ui.active_shell_menu {
-                                    scm.invoke(cmd_u32, window);
-                                }
-                            } else {
-                                // 独自項目: 従来どおり `WM_COMMAND` へ回す。
-                                SendMessageW(
-                                    window,
-                                    WM_COMMAND,
-                                    Some(WPARAM(cmd)),
-                                    Some(LPARAM(0)),
-                                );
-                            }
-                        }
-                    } else {
-                        let _ = DestroyMenu(builder.build());
+                        let _ = DestroyMenu(sub.build());
                     }
-
-                    // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
-                    state.ui.active_shell_menu = None;
                 }
-            }
 
-            // ツリービュー右クリック: 全ノード共通で「新しいタブで開く」（#1418）を出し、
-            // ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
-            if active_pane_idx.is_none()
-                && let Some(tv) = &state.ui.tree_view_state.view
-                && tv.get_handle() == hwnd_target
-                && let Some(node) = tv.selected_node()
-                && let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned()
-            {
-                // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
-                // 単独選択しているため、選択ノードをそのまま対象にする。
-                let mut screen_pt = POINT::default();
-                let _ = GetCursorPos(&mut screen_pt);
-
-                // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
-                // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
-                let is_pin_node = tv.root_nodes().iter().any(|&r| {
-                    state
-                        .ui
-                        .tree_view_state
-                        .item_map
-                        .get(&r)
-                        .is_some_and(crate::presentation::utils::is_pinned_root)
-                        && tv.node_children(r).contains(&node)
-                });
-
-                // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
-                // ノード構造に依るのでここで解決する。
-                let node_specific: Option<(usize, String)> = if is_pin_node {
-                    Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
-                } else if is_cloud_root_vpath(&vpath) {
-                    Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
+                // シェルメニュー装着時は、メニューメッセージ（`WM_INITMENUPOPUP` 等）転送のために
+                // オーナーをメインウィンドウにする。未装着時は従来どおりリストビューをオーナーにする。
+                let owner = if state.ui.active_shell_menu.is_some() {
+                    window
                 } else {
-                    None
+                    hwnd_target
                 };
 
-                use crate::presentation::components::menu_builder::MenuBuilder;
-                use crate::presentation::components::popup_menu::MenuPopupStyle;
-                if let Ok(builder) = MenuBuilder::new_popup() {
+                Some(PopupRequest::new(builder, owner, (point.x, point.y)))
+            }
+        }
+    }
+
+    /// ツリービューの右クリックメニューを開く。全ノード共通で「新しいタブで開く」（#1418）を
+    /// 出し、ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_tree_context_menu(window: HWND, hwnd_target: HWND) {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
+
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let tv = state.ui.tree_view_state.view.as_ref()?;
+                    if tv.get_handle() != hwnd_target {
+                        return None;
+                    }
+                    let node = tv.selected_node()?;
+                    let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
+
+                    // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
+                    // 単独選択しているため、選択ノードをそのまま対象にする。
+                    let mut screen_pt = POINT::default();
+                    let _ = GetCursorPos(&mut screen_pt);
+
+                    // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
+                    // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
+                    let is_pin_node = tv.root_nodes().iter().any(|&r| {
+                        state
+                            .ui
+                            .tree_view_state
+                            .item_map
+                            .get(&r)
+                            .is_some_and(crate::presentation::utils::is_pinned_root)
+                            && tv.node_children(r).contains(&node)
+                    });
+
+                    // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
+                    // ノード構造に依るのでここで解決する。
+                    let node_specific: Option<(usize, String)> = if is_pin_node {
+                        Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
+                    } else if is_cloud_root_vpath(&vpath) {
+                        Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
+                    } else {
+                        None
+                    };
+
                     // 「新しいタブで開く」は種類を問わず出す（#1418）。ツリーは `item_map` に
                     // 確定した `VirtualPath` を持っており、左クリックでナビゲートするのと同じ
                     // 場所をそのまま新規タブにできる——一覧側と違い、項目名から join して
@@ -660,7 +740,8 @@ impl MainWindowActions {
                     // 実行時の対象は `last_focused_pane`（`IDM_TAB_OPEN_IN_NEW_TAB` の
                     // ハンドラー）が選ぶ。右クリックは `WM_RBUTTONDOWN` でツリーへフォーカスを
                     // 移し、カーソル下のノードを単独選択済みなので、ここで見えている行と一致する。
-                    let builder = builder
+                    let builder = MenuBuilder::new_popup()
+                        .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
                         .add_item(
                             menu::IDM_TAB_OPEN_IN_NEW_TAB,
@@ -670,18 +751,14 @@ impl MainWindowActions {
                         Some((cmd_id, label)) => builder.add_separator().add_item(cmd_id, &label),
                         None => builder,
                     };
-                    if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
-                        let _ = DestroyMenu(builder.build());
-                        if cmd != 0 {
-                            SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
-                        }
-                    } else {
-                        let _ = DestroyMenu(builder.build());
-                    }
-                }
-            }
-
-            LRESULT(0)
+                    Some(PopupRequest::new(
+                        builder,
+                        hwnd_target,
+                        (screen_pt.x, screen_pt.y),
+                    ))
+                },
+                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+            );
         }
     }
 
@@ -692,61 +769,54 @@ impl MainWindowActions {
     /// [`ViewSettingsController::toggle_column`] が行う。`point` はスクリーン座標。
     ///
     /// # Safety
-    /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。
-    unsafe fn show_column_menu(
-        state: &mut WindowState,
-        window: HWND,
-        hwnd_target: HWND,
-        pane_index: usize,
-        point: POINT,
-    ) {
+    /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。`WindowState` を引数に
+    /// 取らないのはモーダルループを跨ぐため（#1725）。
+    unsafe fn show_column_menu(window: HWND, hwnd_target: HWND, pane_index: usize, point: POINT) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::itemviews::columns::{self, ColumnId};
 
-        // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
-        let visible = state.ui.pane_manager.panes[pane_index]
-            .active_tab()
-            .list_view
-            .as_ref()
-            .map(|lv| lv.visible_columns())
-            .unwrap_or_default();
-        let has = |c: ColumnId| visible.contains(&c);
-
-        let Ok(builder) = MenuBuilder::new_popup() else {
-            return;
-        };
-        // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む（#1317）。
-        // 以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を足してもここを
-        // 直し忘れると「定義はあるのに一生表示できない列」ができた。ラベルは動的キー解決
-        // （`tr`）で、コマンド id は `columns::toggle_command_id` が単一ソース。
-        //
-        // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を要求する
-        // ため列ごとのままだが、その抜けは `every_command_id_reaches_a_handler` が捕まえる。
-        let mut builder =
-            builder.with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-        for id in columns::toggleable_columns() {
-            let Some(cmd) = columns::toggle_command_id(id) else {
-                continue;
-            };
-            let label = columns::column_def(id)
-                .map(|d| crate::infrastructure::i18n::tr(d.label_key))
-                .unwrap_or_default();
-            // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
-            let required = id == columns::NAME;
-            builder = builder.add_check_item(cmd, &label, required || has(id), !required);
-        }
-        let builder = builder;
-
         unsafe {
-            if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
-                let _ = DestroyMenu(builder.build());
-                if cmd != 0 {
-                    SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
-                }
-            } else {
-                let _ = DestroyMenu(builder.build());
-            }
+            popup_host::with_state(
+                window,
+                |state| {
+                    // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
+                    let visible = state.ui.pane_manager.panes[pane_index]
+                        .active_tab()
+                        .list_view
+                        .as_ref()
+                        .map(|lv| lv.visible_columns())
+                        .unwrap_or_default();
+                    let has = |c: ColumnId| visible.contains(&c);
+
+                    // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む
+                    // （#1317）。以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を
+                    // 足してもここを直し忘れると「定義はあるのに一生表示できない列」ができた。
+                    // ラベルは動的キー解決（`tr`）で、コマンド id は `columns::toggle_command_id`
+                    // が単一ソース。
+                    //
+                    // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を
+                    // 要求するため列ごとのままだが、その抜けは
+                    // `every_command_id_reaches_a_handler` が捕まえる。
+                    let mut builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+                    for id in columns::toggleable_columns() {
+                        let Some(cmd) = columns::toggle_command_id(id) else {
+                            continue;
+                        };
+                        let label = columns::column_def(id)
+                            .map(|d| crate::infrastructure::i18n::tr(d.label_key))
+                            .unwrap_or_default();
+                        // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
+                        let required = id == columns::NAME;
+                        builder =
+                            builder.add_check_item(cmd, &label, required || has(id), !required);
+                    }
+                    Some(PopupRequest::new(builder, hwnd_target, (point.x, point.y)))
+                },
+                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+            );
         }
     }
 

@@ -23,6 +23,7 @@
 //!
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
+use super::popup_host::{self, PopupRequest};
 use super::ui_components::BreadcrumbFlyoutPending;
 use super::{LayoutController, WindowState};
 use crate::application::job_manager::ExpansionTarget;
@@ -128,49 +129,66 @@ impl OmnibarController {
     /// I/O になるため非同期で取りに行き、届いてから
     /// [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) がメニューを開く。
     /// `None`（「…」）なら畳まれた祖先を出す。こちらは手元のセグメント列だけで作れるので同期。
-    pub fn on_breadcrumb_flyout_requested(
-        state: &mut WindowState,
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（`None` の枝はポップアップの
+    /// モーダルループを回すため `WindowState` を引数に取らない, #1725）。
+    pub unsafe fn on_breadcrumb_flyout_requested(
         window: HWND,
         segment_index: Option<usize>,
         x: i32,
         y: i32,
     ) {
         match segment_index {
-            Some(index) => Self::request_breadcrumb_children(state, window, index, (x, y)),
-            None => Self::show_hidden_ancestors_flyout(state, window, (x, y)),
+            // 列挙を投げるだけ（ポップアップは開かない）ので、ここで借りて閉じる。
+            Some(index) => {
+                if let Some(state) = unsafe { popup_host::state_of(window) } {
+                    Self::request_breadcrumb_children(state, window, index, (x, y));
+                }
+            }
+            None => unsafe { Self::show_hidden_ancestors_flyout(window, (x, y)) },
         }
     }
 
     /// 「…」のフライアウト。幅不足で畳まれた祖先をそのまま並べる（#825）。
     ///
     /// 列挙は要らない（ラベルも移動先も既にセグメント列が持っている）ので、押した場で開く。
-    fn show_hidden_ancestors_flyout(state: &mut WindowState, window: HWND, anchor: (i32, i32)) {
-        let entries: Vec<FlyoutEntry> = state
-            .ui
-            .ui_components
-            .breadcrumb_bar
-            .as_ref()
-            .map(|bc| bc.hidden_ancestors())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|segment| FlyoutEntry {
-                label: segment.label,
-                target: segment.target,
-            })
-            .collect();
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_hidden_ancestors_flyout(window: HWND, anchor: (i32, i32)) {
+        let entries: Vec<FlyoutEntry> = match unsafe { popup_host::state_of(window) } {
+            Some(state) => state
+                .ui
+                .ui_components
+                .breadcrumb_bar
+                .as_ref()
+                .map(|bc| bc.hidden_ancestors())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|segment| FlyoutEntry {
+                    label: segment.label,
+                    target: segment.target,
+                })
+                .collect(),
+            None => return,
+        };
         if entries.is_empty() {
             // 押せたということは省略があったはずだが、レイアウトが入れ替わっていれば空になる。
             return;
         }
-        Self::show_flyout_menu(
-            state,
-            window,
-            FlyoutChildren {
-                entries,
-                dropped: 0,
-            },
-            anchor,
-        );
+        unsafe {
+            Self::show_flyout_menu(
+                window,
+                FlyoutChildren {
+                    entries,
+                    dropped: 0,
+                },
+                anchor,
+            )
+        };
     }
 
     /// シェブロンの子フォルダー一覧を非同期に取りに行く（#825）。
@@ -248,25 +266,47 @@ impl OmnibarController {
     /// 取得中にユーザーは別の場所へ移れるので、**投入したジョブか**・**押したタブのままか**・
     /// **同じセグメントが今も同じ場所を指しているか**・**まだパンくずモードか**を確かめてから
     /// 開く。どれかが崩れていれば結果を捨てる（押した覚えのない場所の一覧が突然開くのを防ぐ）。
-    pub fn on_breadcrumb_children_ready(
-        state: &mut WindowState,
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（ポップアップのモーダルループを
+    /// 回すため `WindowState` を引数に取らない, #1725）。
+    pub unsafe fn on_breadcrumb_children_ready(
         window: HWND,
         job_id: crate::application::job_manager::JobId,
         result: Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError>,
     ) {
-        let Some(pending) = state.ui.ui_components.breadcrumb_flyout.take() else {
+        // 受理の判定は借用を閉じてから開く（判定自体はポップアップを開かない）。
+        let Some((children, anchor)) = (unsafe { popup_host::state_of(window) })
+            .and_then(|state| Self::accept_breadcrumb_children(state, window, job_id, result))
+        else {
             return;
         };
+        unsafe { Self::show_flyout_menu(window, children, anchor) };
+    }
+
+    /// 届いた列挙結果を受理するか決め、受理するならメニューの中身と表示位置を返す。
+    ///
+    /// [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) から切り出したのは、
+    /// **ポップアップを開く前に借用を閉じる**ため（#1725）。ここは `WindowState` を触るだけで
+    /// メニューは開かない。
+    fn accept_breadcrumb_children(
+        state: &mut WindowState,
+        window: HWND,
+        job_id: crate::application::job_manager::JobId,
+        result: Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError>,
+    ) -> Option<(FlyoutChildren, (i32, i32))> {
+        let pending = state.ui.ui_components.breadcrumb_flyout.take()?;
         if pending.job_id != job_id {
             // 別の（＝より新しい）要求が待っている。取り出した pending を戻して古い結果を捨てる。
             state.ui.ui_components.breadcrumb_flyout = Some(pending);
-            return;
+            return None;
         }
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.set_pending_chevron(None);
         }
         if state.ui.ui_components.omnibar_mode.uses_edit_control() {
-            return;
+            return None;
         }
         // 押したタブと今のアクティブタブ、押した階層と今のセグメントの両方を照合する。
         let active_view = state
@@ -282,7 +322,7 @@ impl OmnibarController {
             .as_ref()
             .and_then(|bc| bc.segment_target(pending.segment_index));
         if !pending.still_targets(active_view, segment_now.as_ref()) {
-            return;
+            return None;
         }
         // 列挙の失敗（アクセス拒否・通信断）は**空一覧として扱わない**。「サブフォルダーは
         // ありません」と出すと、読めなかっただけのフォルダーを「空」と偽って伝えてしまう。
@@ -291,73 +331,80 @@ impl OmnibarController {
         // 弾かれてここへは来ない。
         let dirs = match result {
             Ok(dirs) => dirs,
-            Err(crate::domain::error::AppError::OperationCancelled) => return,
+            Err(crate::domain::error::AppError::OperationCancelled) => return None,
             Err(error) => {
                 Self::notify_error(state, window, &error);
-                return;
+                return None;
             }
         };
         let children = flyout_children(&pending.target, &dirs, FLYOUT_ITEM_LIMIT);
-        Self::show_flyout_menu(state, window, children, pending.anchor);
+        Some((children, pending.anchor))
     }
 
     /// フライアウトのメニューを開き、選ばれたフォルダーへ移動する（#825）。
     ///
-    /// `TrackPopupMenu` は同期（閉じるまで戻らない）なので、ここでは `&mut WindowState` を
-    /// 握ったままメニューを回さない設計上の制約がある——アイコン付きの項目を組んで出し、
-    /// **閉じた後に**移動する。
-    fn show_flyout_menu(
-        state: &mut WindowState,
-        window: HWND,
-        children: FlyoutChildren,
-        anchor: (i32, i32),
-    ) {
+    /// ポップアップは同期（閉じるまで戻らない）モーダルループなので、`&mut WindowState` を
+    /// 握ったまま回さない——アイコン付きの項目を組んで出し、**閉じた後に**取り直して移動する
+    /// （#1725。区間割りは [`popup_host::with_state`]）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn show_flyout_menu(window: HWND, children: FlyoutChildren, anchor: (i32, i32)) {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::glyph_icon::glyph;
 
-        let Ok(builder) = MenuBuilder::new_popup() else {
-            return;
-        };
-        // アイコン（#678）はテーマ追従色・DPI スケール 16px。ハイコントラストでは付かない（#1110）。
-        let mut builder = builder
-            .with_icon_style(MenuIconStyle::from_tokens(
-                state.ui.theme_state.theme.colors(),
-                state.ui.theme_state.theme.scale(16),
-            ))
-            .with_style(
-                crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
-                    &state.ui.theme_state.theme,
-                ),
-            );
-        if children.entries.is_empty() {
-            builder = builder.add_disabled_item(0, &crate::fl!("breadcrumb-flyout-empty"));
-        }
-        for (i, entry) in children.entries.iter().enumerate() {
-            // id 0 は「何も選ばれなかった」を表すので、項目は 1 始まりにする。
-            builder = builder.add_icon_item(i + 1, &entry.label, glyph::FOLDER);
-        }
-        if children.dropped > 0 {
-            // 上限で落とした分は黙って消さない（「全部出ている」と誤読させない）。
-            builder = builder.add_separator().add_disabled_item(
-                0,
-                &crate::fl!("breadcrumb-flyout-truncated", count = children.dropped),
-            );
-        }
-
-        let cmd = builder.show_popup(window, anchor.0, anchor.1);
-        let h_menu = builder.build();
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+            popup_host::with_state(
+                window,
+                |state| {
+                    // アイコン（#678）はテーマ追従色・DPI スケール 16px。ハイコントラストでは
+                    // 付かない（#1110）。
+                    let theme = &state.ui.theme_state.theme;
+                    let mut builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(MenuIconStyle::from_tokens(
+                            theme.colors(),
+                            theme.scale(16),
+                        ))
+                        .with_style(
+                            crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+                                theme,
+                            ),
+                        );
+                    if children.entries.is_empty() {
+                        builder =
+                            builder.add_disabled_item(0, &crate::fl!("breadcrumb-flyout-empty"));
+                    }
+                    for (i, entry) in children.entries.iter().enumerate() {
+                        // id 0 は「何も選ばれなかった」を表すので、項目は 1 始まりにする。
+                        builder = builder.add_icon_item(i + 1, &entry.label, glyph::FOLDER);
+                    }
+                    if children.dropped > 0 {
+                        // 上限で落とした分は黙って消さない（「全部出ている」と誤読させない）。
+                        builder = builder.add_separator().add_disabled_item(
+                            0,
+                            &crate::fl!("breadcrumb-flyout-truncated", count = children.dropped),
+                        );
+                    }
+                    Some(PopupRequest::new(builder, window, anchor).with_data(children))
+                },
+                |state, cmd, children| {
+                    if let Some(entry) = (cmd > 0).then(|| children.entries.get(cmd - 1)).flatten()
+                    {
+                        let idx = state.ui.pane_manager.active_pane_index();
+                        NavigationController::navigate_to_path(
+                            state,
+                            window,
+                            idx,
+                            entry.target.clone(),
+                            None,
+                        );
+                    }
+                    || {}
+                },
+            );
         }
-        let Some(entry) = cmd
-            .ok()
-            .filter(|cmd| *cmd > 0)
-            .and_then(|cmd| children.entries.get(cmd - 1))
-        else {
-            return;
-        };
-        let idx = state.ui.pane_manager.active_pane_index();
-        NavigationController::navigate_to_path(state, window, idx, entry.target.clone(), None);
     }
 
     // ===== パンくずセグメントのコンテキストメニュー（#1714）=====
@@ -375,23 +422,11 @@ impl OmnibarController {
     /// 編集モードへ移っていたら捨てる（フライアウトの陳腐化判定と同型。パンくずが見えていない
     /// のにパンくず由来のメニューが開くのを防ぐ）。
     ///
-    /// # `&mut WindowState` ではなく生ポインタを取る理由（PR#1724 レビュー P2）
+    /// # `&mut WindowState` を引数に取らない理由（PR#1724 レビュー P2 → #1725）
     ///
     /// **ポップアップを回している間、`WindowState` の排他参照を 1 つも生かしておけない。**
-    /// `NextFilerPopupMenu` のモーダルループは自分が消費しないメッセージを `DispatchMessageW`
-    /// するので、メニュー表示中に `ListDirComplete` のような通常の `AppMessage` が main の
-    /// `wnd_proc` へ**再入**する。再入先は同じ `GWLP_USERDATA` から別の `&mut WindowState` を
-    /// 作るため、外側が `&mut` を握ったままだと排他参照が重なる（Rust 上は未定義動作）。
-    ///
-    /// そこで借用を 3 つの区間へ分ける:
-    ///
-    /// 1. **開く前**——対象と配色を値で取り出し、借用を閉じる。`MenuIconStyle` /
-    ///    `MenuPopupStyle` はどちらも `Copy` で `WindowState` を借りない（`popup_menu.rs` に
-    ///    その設計意図が書いてある）ので、ここで丸ごと持ち出せる。
-    /// 2. **メニュー中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
-    /// 3. **閉じた後**——`GWLP_USERDATA` から**取り直して**から実行する。引数のポインタを使い
-    ///    回さないのは、メニュー中に窓が壊れていれば userdata が null になっており、そこで
-    ///    止まれるため。
+    /// 区間割りは [`popup_host::with_state`] が持つ（理由と 3 区間の意味はそちらのモジュール
+    /// コメント）。
     ///
     /// # Safety
     ///
@@ -412,96 +447,67 @@ impl OmnibarController {
         /// 「もう一方のペインで開く」。
         const CMD_OTHER_PANE: usize = 2;
 
-        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
-        let Some((target, icon_style, popup_style)) =
-            (unsafe { Self::state_of(window) }).and_then(|state| {
-                if state.ui.ui_components.omnibar_mode.uses_edit_control() {
-                    return None;
-                }
-                let target = state
-                    .ui
-                    .ui_components
-                    .breadcrumb_bar
-                    .as_ref()
-                    .and_then(|bc| bc.segment_target(segment_index))?;
-                // 待っているシェブロンのフライアウト（#825）はここで畳む。借用を閉じても
-                // 再入は起こるので、**開く前に**列挙ジョブごと落としておく。残すと、メニュー
-                // 表示中に完了が着弾して `on_breadcrumb_children_ready` が 2 枚目のポップアップを
-                // 開く（`show_flyout_menu` は自分が pending を取り出した後に開くので踏まない）。
-                Self::cancel_breadcrumb_flyout(state);
-                let theme = &state.ui.theme_state.theme;
-                Some((
-                    target,
-                    MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)),
-                    MenuPopupStyle::from_theme(theme),
-                ))
-            })
-        else {
-            return;
-        };
-
-        // --- 2. メニュー中: WindowState の借用はゼロ ---
-        let Ok(builder) = MenuBuilder::new_popup() else {
-            return;
-        };
-        let builder = builder
-            .with_icon_style(icon_style)
-            .with_style(popup_style)
-            .add_icon_item(
-                CMD_NEW_TAB,
-                &crate::fl!("menu-open-in-new-tab"),
-                glyph::FOLDER,
-            )
-            // 単一ペイン表示でも**項目は出す**。押すと警告トーストが出る（#869 の前例）。
-            // 隠すと「2 ペインなら送れる」ことが分からず、機能の発見性が下がる。
-            .add_icon_item(
-                CMD_OTHER_PANE,
-                &crate::fl!("menu-open-in-other-pane"),
-                glyph::DUAL_PANE,
-            );
-
-        let cmd = builder.show_popup(window, x, y);
-        let h_menu = builder.build();
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
+            popup_host::with_state(
+                window,
+                |state| {
+                    if state.ui.ui_components.omnibar_mode.uses_edit_control() {
+                        return None;
+                    }
+                    let target = state
+                        .ui
+                        .ui_components
+                        .breadcrumb_bar
+                        .as_ref()
+                        .and_then(|bc| bc.segment_target(segment_index))?;
+                    // 待っているシェブロンのフライアウト（#825）はここで畳む。借用を閉じても
+                    // 再入は起こるので、**開く前に**列挙ジョブごと落としておく。残すと、メニュー
+                    // 表示中に完了が着弾して `on_breadcrumb_children_ready` が 2 枚目のポップアップを
+                    // 開く（`show_flyout_menu` は自分が pending を取り出した後に開くので踏まない）。
+                    Self::cancel_breadcrumb_flyout(state);
+                    let theme = &state.ui.theme_state.theme;
+                    let builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(MenuIconStyle::from_tokens(
+                            theme.colors(),
+                            theme.scale(16),
+                        ))
+                        .with_style(MenuPopupStyle::from_theme(theme))
+                        .add_icon_item(
+                            CMD_NEW_TAB,
+                            &crate::fl!("menu-open-in-new-tab"),
+                            glyph::FOLDER,
+                        )
+                        // 単一ペイン表示でも**項目は出す**。押すと警告トーストが出る（#869 の
+                        // 前例）。隠すと「2 ペインなら送れる」ことが分からず、機能の発見性が
+                        // 下がる。
+                        .add_icon_item(
+                            CMD_OTHER_PANE,
+                            &crate::fl!("menu-open-in-other-pane"),
+                            glyph::DUAL_PANE,
+                        );
+                    Some(PopupRequest::new(builder, window, (x, y)).with_data(target))
+                },
+                |state, cmd, target| {
+                    match cmd {
+                        CMD_NEW_TAB => {
+                            // #1418 の合流点。設定 `new_tab_find_existing`（#1712）もそのまま効く。
+                            // ペインはメニューを閉じた**時点**のアクティブを採る（再入で
+                            // 切り替わっていればそちらが今の操作対象）。
+                            let pane_index = state.ui.pane_manager.active_pane_index();
+                            crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
+                                state, window, pane_index, target,
+                            );
+                        }
+                        CMD_OTHER_PANE => {
+                            NavigationController::open_path_in_other_pane(state, window, target);
+                        }
+                        _ => {}
+                    }
+                    || {}
+                },
+            );
         }
-
-        // --- 3. 閉じた後: 取り直してから実行する ---
-        let Some(state) = (unsafe { Self::state_of(window) }) else {
-            return;
-        };
-        match cmd {
-            Ok(CMD_NEW_TAB) => {
-                // #1418 の合流点。設定 `new_tab_find_existing`（#1712）もそのまま効く。
-                // ペインはメニューを閉じた**時点**のアクティブを採る（再入で切り替わっていれば
-                // そちらが今の操作対象）。
-                let pane_index = state.ui.pane_manager.active_pane_index();
-                unsafe {
-                    crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
-                        state, window, pane_index, target,
-                    );
-                }
-            }
-            Ok(CMD_OTHER_PANE) => {
-                NavigationController::open_path_in_other_pane(state, window, target);
-            }
-            _ => {}
-        }
-    }
-
-    /// メインウィンドウの `GWLP_USERDATA` から `WindowState` を借りる（#1714 のレビュー P2）。
-    ///
-    /// モーダルループを跨ぐ処理が、借用を細切れにして持ち直すための入口。**引数で受け取った
-    /// 生ポインタを使い回さずここで取り直す**ことで、ループ中に窓が壊れた場合は `None` になる。
-    ///
-    /// # Safety
-    ///
-    /// 返した参照が生きている間、同じ窓の `WindowState` へ他から可変参照を作らないこと
-    /// （＝この参照を握ったままメッセージループを回さないこと）。
-    unsafe fn state_of<'a>(window: HWND) -> Option<&'a mut WindowState> {
-        use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
-        let ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut WindowState;
-        (!ptr.is_null()).then(|| unsafe { &mut *ptr })
     }
 
     /// 待っているフライアウト要求を捨てる（#825）。列挙ジョブも止める。

@@ -162,17 +162,26 @@ dispatch_commands! {
     menu::IDM_PREVIEW_ENCODING => {
         // プレビュー中のテキストを別の文字コードで読み直す（#1361）。押した時点の内容で候補の
         // ポップアップを組み、選ばれた文字コードで保持済みのバイト列を復号し直す。
-        crate::presentation::windows::window_state::PreviewController::open_encoding_menu(
-            state, window,
+        //
+        // **開くのは投函してから**（#1725）。ここは `&mut WindowState` を握っている最中で、
+        // ポップアップのモーダルループはその借用と重なる。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
+                crate::presentation::windows::main_window::app_message::PopupMenuKind::PreviewEncoding,
+            ),
         );
     }
 
     menu::IDM_ARCHIVE_ENCODING => {
         // 書庫のファイル名を別のコードページで読み直す（#1502）。押した時点の対象（選択中の
         // 書庫 / いま居る書庫）で候補のポップアップを組み、選ばれたコードページをその書庫だけに
-        // 効かせる。指定は一覧と展開の双方へ同時に効く。
-        crate::presentation::windows::window_state::ArchiveEncodingController::open_menu(
-            state, window,
+        // 効かせる。指定は一覧と展開の双方へ同時に効く。投函する理由は上と同じ（#1725）。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
+                crate::presentation::windows::main_window::app_message::PopupMenuKind::ArchiveEncoding,
+            ),
         );
     }
 

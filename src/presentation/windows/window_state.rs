@@ -31,6 +31,7 @@ pub mod pane_controller;
 pub mod pane_lifecycle_controller;
 #[cfg(test)]
 pub(crate) mod pane_test_support;
+pub mod popup_host;
 pub mod preview_controller;
 pub mod roles_controller;
 pub mod search_controller;

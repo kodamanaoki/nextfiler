@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::popup_host::{self, PopupRequest};
 use super::{
     disk_space, file_operation_controller::FileOperationController, state::FocusedPane,
     tree_controller::TreeController, view_settings_controller::ViewSettingsController,
@@ -13,8 +14,7 @@ use crate::presentation::utils::{
     spawn_disk_free_total,
 };
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows::Win32::Foundation::HWND;
 
 /// ステータスバー Part 0 のセグメント間の区切り（#680）。ネイティブのくぼみ枠を持つ
 /// マルチパートではなく 1 パートへフラットに合成するため（#670 Fluent 方針）、視覚的な
@@ -606,42 +606,39 @@ impl StatusUiController {
     ///
     /// 選ばれた項目は `WM_COMMAND` としてメインウィンドウへ送り、メニューバーやコマンド
     /// パレットと同じディスパッチへ合流させる（`TPM_RETURNCMD` は自動送出しないため）。
-    pub fn show_command_overflow(state: &mut WindowState, window: HWND, x: i32, y: i32) {
+    ///
+    /// `WindowState` を引数に取らないのは、ポップアップのモーダルループを跨いで排他参照を
+    /// 生かせないため（#1725）。借用の区間割りは [`popup_host::with_state`] が持つ。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn show_command_overflow(window: HWND, x: i32, y: i32) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::toolbar::commands;
 
-        let Some(tb) = &state.ui.ui_components.toolbar else {
-            return;
-        };
-        let items = tb.overflow_items();
-        let Ok(mut menu) = MenuBuilder::new_popup() else {
-            return;
-        };
-        menu = menu.with_style(
-            crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
-                &state.ui.theme_state.theme,
-            ),
-        );
-        for (id, enabled) in items {
-            let text = commands::display_name(id);
-            menu = if enabled {
-                menu.add_item(id, &text)
-            } else {
-                menu.add_disabled_item(id, &text)
-            };
-        }
-
-        if let Ok(cmd) = menu.show_popup(window, x, y)
-            && cmd != 0
-        {
-            unsafe {
-                SendMessageW(
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
-                    Some(WPARAM(cmd & 0xFFFF)),
-                    Some(LPARAM(0)),
-                );
-            }
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let items = state.ui.ui_components.toolbar.as_ref()?.overflow_items();
+                    let mut menu = MenuBuilder::new_popup().ok()?.with_style(
+                        crate::presentation::components::popup_menu::MenuPopupStyle::from_theme(
+                            &state.ui.theme_state.theme,
+                        ),
+                    );
+                    for (id, enabled) in items {
+                        let text = commands::display_name(id);
+                        menu = if enabled {
+                            menu.add_item(id, &text)
+                        } else {
+                            menu.add_disabled_item(id, &text)
+                        };
+                    }
+                    Some(PopupRequest::new(menu, window, (x, y)))
+                },
+                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+            );
         }
     }
 }

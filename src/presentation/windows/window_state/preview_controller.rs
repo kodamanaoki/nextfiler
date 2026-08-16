@@ -31,6 +31,7 @@ use crate::presentation::components::preview_host::{
 use crate::presentation::utils::format_size;
 use crate::presentation::windows::window_state::WindowState;
 use crate::presentation::windows::window_state::layout_state::{PreviewShown, PreviewTextSource};
+use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
 
 pub struct PreviewController;
@@ -425,31 +426,58 @@ impl PreviewController {
     ///
     /// テキストを表示していないときはトーストで返す。有効条件（`Command::enabled`）で塞がないのは
     /// #867 と同じ理由で、`CommandContext` にプレビューの内部状態を持ち込まないため。
-    pub fn open_encoding_menu(state: &mut WindowState, window: HWND) {
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（ポップアップのモーダルループを
+    /// 回すため `WindowState` を引数に取らない, #1725。コマンドディスパッチは `&mut WindowState`
+    /// を握ったまま呼ぶので、`AppMessage::ShowPopupMenu` で投函してから来る）。
+    pub unsafe fn open_encoding_menu(window: HWND) {
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        // 右ペインが非表示なら、復号元が残っていても指定のしようがない。ペインを閉じても
-        // `preview_text_source` はそのままなので、ここを見ないと「メニューは開くのに何も
-        // 起きない」になる。
-        let source = Self::is_active(state)
-            .then(|| state.ui.layout_state.preview_text_source.clone())
-            .flatten();
-        let Some(source) = source else {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-preview-encoding-unavailable"
-                )));
-            }
-            return;
-        };
-        let current = state.ui.layout_state.preview_encoding_override;
-        let Some(index) = Self::show_encoding_menu(state, window, &source, current) else {
-            return;
-        };
-        let Some(choice) = Self::encoding_for_index(index) else {
-            return;
-        };
-        Self::apply_encoding(state, choice);
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    // 右ペインが非表示なら、復号元が残っていても指定のしようがない。ペインを
+                    // 閉じても `preview_text_source` はそのままなので、ここを見ないと「メニューは
+                    // 開くのに何も起きない」になる。
+                    let source = Self::is_active(state)
+                        .then(|| state.ui.layout_state.preview_text_source.clone())
+                        .flatten();
+                    let Some(source) = source else {
+                        if let Some(toast) = &mut state.ui.toast_manager {
+                            toast.show(ToastOptions::warning(crate::fl!(
+                                "toast-preview-encoding-unavailable"
+                            )));
+                        }
+                        return None;
+                    };
+                    let current = state.ui.layout_state.preview_encoding_override;
+                    let anchor = Self::popup_anchor(state, window);
+                    let theme = &state.ui.theme_state.theme;
+                    let builder = MenuBuilder::new_popup()
+                        .ok()?
+                        .with_icon_style(MenuIconStyle::from_tokens(
+                            theme.colors(),
+                            theme.scale(16),
+                        ))
+                        .with_style(MenuPopupStyle::from_theme(theme));
+                    let builder = Self::build_encoding_menu(builder, &source, current);
+                    Some(PopupRequest::new(builder, window, anchor))
+                },
+                |state, cmd, ()| {
+                    if let Some(choice) =
+                        menu::encoding_cmd_index(cmd).and_then(Self::encoding_for_index)
+                    {
+                        Self::apply_encoding(state, choice);
+                    }
+                    || {}
+                },
+            );
+        }
     }
 
     /// ポップアップの並び順 index を指定へ写す（#1361）。
@@ -466,31 +494,19 @@ impl PreviewController {
         }
     }
 
-    /// 候補のポップアップを出し、選ばれた項目の index を返す。閉じただけなら `None`。
+    /// 候補の項目を積む。表示位置は**描画先ホストの左上**にする（コマンドパレットやキーからも
+    /// 開くので、マウスカーソル位置に出すと「別モニターのどこか」に開きうる, #867 と同じ判断。
+    /// 右クリックで開いた場合もプレビューの角なので、目線からは遠くない）——そちらは
+    /// [`popup_anchor`](Self::popup_anchor) が決める。
     ///
-    /// 表示位置は**描画先ホストの左上**にする。コマンドパレットやキーからも開くので、マウス
-    /// カーソル位置に出すと「別モニターのどこか」に開きうる（#867 と同じ判断）。右クリックで
-    /// 開いた場合もプレビューの角なので、目線からは遠くない。
-    fn show_encoding_menu(
-        state: &mut WindowState,
-        window: HWND,
+    /// `WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    fn build_encoding_menu(
+        builder: crate::presentation::components::menu_builder::MenuBuilder,
         source: &PreviewTextSource,
         current: Option<TextEncoding>,
-    ) -> Option<usize> {
-        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
-        use crate::presentation::components::popup_menu::MenuPopupStyle;
-
-        let anchor = Self::popup_anchor(state, window);
-        let mut builder = MenuBuilder::new_popup()
-            .ok()?
-            .with_icon_style(MenuIconStyle::from_tokens(
-                state.ui.theme_state.theme.colors(),
-                state.ui.theme_state.theme.scale(16),
-            ))
-            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
         // 先頭は「自動判別へ戻す」。判別結果を併記して、戻したときに何になるかを見せる。
-        builder = builder.add_check_item(
+        let mut builder = builder.add_check_item(
             menu::ENCODING_CMD_FIRST,
             &crate::fl!(
                 "preview-encoding-auto",
@@ -508,13 +524,7 @@ impl PreviewController {
                 true,
             );
         }
-
-        let cmd = builder.show_popup(window, anchor.0, anchor.1);
-        let h_menu = builder.build();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
-        }
-        cmd.ok().and_then(menu::encoding_cmd_index)
+        builder
     }
 
     /// ポップアップを出す画面座標（描画先ホストの左上から少し内側）。ホストがまだ無ければ

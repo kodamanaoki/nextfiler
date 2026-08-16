@@ -182,6 +182,14 @@ pub enum AppMessage {
         x: i32,
         y: i32,
     },
+    /// コマンド（`WM_COMMAND`）から要求されたポップアップを開く（#1725）。
+    ///
+    /// **コマンドのディスパッチ経路から直に開けない**ため、いったん投函して借用を切る。
+    /// `command_chain!` / `dispatch_commands!` は `&mut WindowState` を各ハンドラーへ渡すので、
+    /// ハンドラーの中でポップアップのモーダルループを回すと、再入した `wnd_proc` が同じ
+    /// `GWLP_USERDATA` から作る `&mut WindowState` と重なる。投函すればコマンドの処理が
+    /// 終わってから開くので、そのときは借用が 1 つも生きていない。
+    ShowPopupMenu(PopupMenuKind),
     /// パンくずのセグメントがクリックされた（#676）。`segment_index` は
     /// `BreadcrumbBarOperation::segment_target` へ渡して移動先を引く。
     BreadcrumbSegmentClicked {
@@ -265,6 +273,21 @@ pub enum AppMessage {
     IpcCommand(crate::infrastructure::single_instance::IpcCommand),
 }
 
+/// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。
+///
+/// どれも「押した時点の状態でメニューを組み、閉じた後に実行する」形で、コマンド id からは
+/// 対象が決まらない（選択・プレビューの中身・設定を見て決める）。だから `WM_COMMAND` の
+/// ディスパッチ表へは残したまま、開く場所だけを借用の外へ出している。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupMenuKind {
+    /// プレビュー中のテキストの文字コード指定（#1361）。
+    PreviewEncoding,
+    /// 書庫のファイル名エンコーディング指定（#1502）。
+    ArchiveEncoding,
+    /// ユーザー定義外部コマンドのランチャー（#867）。
+    UserCommandLauncher,
+}
+
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。
 ///
 /// 成功時はメッセージキューへ所有権が渡り、受信側 [`from_lparam`] が回収する。`PostMessageW` が
@@ -291,7 +314,9 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 /// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。
 /// パンくずの `BreadcrumbFlyoutRequested`（#825）と `BreadcrumbContextMenuRequested`（#1714）は
 /// 子ウィンドウ起点だが**投函**する（親の処理がバーの状態を書き換える / モーダルループを回す
-/// ため。各バリアントの説明を参照）。KeyEvent も同期配送だが、テスト時に
+/// ため。各バリアントの説明を参照）。`ShowPopupMenu`（#1725）はコマンドのディスパッチ起点で、
+/// こちらも投函専用（同期で送ると呼び出し元の `&mut WindowState` を握ったまま開いてしまう）。
+/// KeyEvent も同期配送だが、テスト時に
 /// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));

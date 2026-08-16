@@ -26,6 +26,7 @@
 //! [`FileType::ParentDir`]: crate::domain::FileType::ParentDir
 //! [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
 
+use super::popup_host::{self, PopupRequest};
 use super::{NavigationController, WindowState};
 use crate::domain::config::UserCommandConfig;
 use crate::domain::user_command::CommandMacro;
@@ -90,19 +91,36 @@ impl UserCommandController {
     /// （#825 のブレッドクラムフライアウトと同じ形）。項目 id は動的帯
     /// （[`menu::USER_CMD_FIRST`]）で振り、選択された id を `user_cmd_index` で index へ
     /// 戻す——`WM_COMMAND` で同じ id が届いたときとまったく同じ経路で実行するため。
-    pub fn open_launcher(state: &mut WindowState, window: HWND) {
-        let (names, dropped) = match Self::launcher_action(state) {
-            LauncherAction::Show { names, dropped } => (names, dropped),
-            LauncherAction::Warn(reason) => {
-                Self::warn(state, reason);
-                return;
-            }
-        };
-
-        let Some(index) = Self::show_launcher_menu(state, window, &names, dropped) else {
-            return;
-        };
-        Self::run_by_index(state, index);
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（ポップアップのモーダルループを
+    /// 回すため `WindowState` を引数に取らない, #1725。コマンドディスパッチは `&mut WindowState`
+    /// を握ったまま呼ぶので、`AppMessage::ShowPopupMenu` で投函してから来る）。
+    pub unsafe fn open_launcher(window: HWND) {
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    let (names, dropped) = match Self::launcher_action(state) {
+                        LauncherAction::Show { names, dropped } => (names, dropped),
+                        LauncherAction::Warn(reason) => {
+                            Self::warn(state, reason);
+                            return None;
+                        }
+                    };
+                    let anchor = Self::popup_anchor(state, window);
+                    let builder = Self::build_launcher_menu(state, &names, dropped)?;
+                    Some(PopupRequest::new(builder, window, anchor))
+                },
+                |state, cmd, ()| {
+                    if let Some(index) = menu::user_cmd_index(cmd) {
+                        Self::run_by_index(state, index);
+                    }
+                    || {}
+                },
+            );
+        }
     }
 
     /// ランチャーに並べる表示名。登録が 1 件も無ければ理由を返す。
@@ -127,29 +145,23 @@ impl UserCommandController {
         }
     }
 
-    /// ポップアップを出し、選ばれた項目の index を返す。閉じただけなら `None`。
-    ///
-    /// 表示位置は**アクティブペインの一覧の左上**にする。キーボード（`Shift+X`）やコマンド
-    /// パレットからも開くコマンドなので、マウスカーソル位置に出すと「別モニターのどこか」に
-    /// 開きうる。一覧の角なら常に画面内で、操作対象の近くになる。
-    fn show_launcher_menu(
-        state: &mut WindowState,
-        window: HWND,
+    /// ランチャーの項目を積む。表示位置は**アクティブペインの一覧の左上**にする（キーボード
+    /// `Shift+X` やコマンドパレットからも開くので、マウスカーソル位置に出すと「別モニターの
+    /// どこか」に開きうる。一覧の角なら常に画面内で、操作対象の近くになる）——そちらは
+    /// [`popup_anchor`](Self::popup_anchor) が決める。
+    fn build_launcher_menu(
+        state: &WindowState,
         names: &[String],
         dropped: usize,
-    ) -> Option<usize> {
+    ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::components::popup_menu::MenuPopupStyle;
 
-        let anchor = Self::popup_anchor(state, window);
-
+        let theme = &state.ui.theme_state.theme;
         let mut builder = MenuBuilder::new_popup()
             .ok()?
-            .with_icon_style(MenuIconStyle::from_tokens(
-                state.ui.theme_state.theme.colors(),
-                state.ui.theme_state.theme.scale(16),
-            ))
-            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+            .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
+            .with_style(MenuPopupStyle::from_theme(theme));
         for (index, name) in names.iter().enumerate() {
             builder = builder.add_item(menu::USER_CMD_FIRST + index, name);
         }
@@ -159,13 +171,7 @@ impl UserCommandController {
                 // 無効項目の id は「何も選ばれなかった」と同じ 0 にする。
                 .add_disabled_item(0, &crate::fl!("user-commands-truncated", count = dropped));
         }
-
-        let cmd = builder.show_popup(window, anchor.0, anchor.1);
-        let h_menu = builder.build();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(h_menu);
-        }
-        cmd.ok().and_then(menu::user_cmd_index)
+        Some(builder)
     }
 
     /// ポップアップを出す画面座標（アクティブペインの一覧の左上から少し内側）。
