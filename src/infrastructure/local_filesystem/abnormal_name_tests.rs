@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::domain::file_system::{FileSystem, collect_directory};
+use crate::infrastructure::win32_path;
 use crate::tests::abnormal_names as fixture;
 use tempfile::TempDir;
 
@@ -62,8 +63,7 @@ fn listing_and_get_item_reach_abnormal_names() {
 /// 予約名は `relies_on_win32_normalization` に掛からないので列挙パターンは既定の変換でも
 /// verbatim 化される。塞いでいたのは `validate_file_name` の予約名チェックだけで、検証を
 /// 分けた時点で通るようになった——`path_handling.md` §4.7 がそう書いているので、**文章では
-/// なく実際の一覧で固定する**。末尾ピリオド / スペースのフォルダーは列挙パターンの変換が
-/// 既定のままなので入れない（#1719）。
+/// なく実際の一覧で固定する**。
 #[test]
 fn listing_enters_a_directory_named_after_a_reserved_device() {
     let tmp = TempDir::new().expect("temp dir");
@@ -74,6 +74,182 @@ fn listing_enters_a_directory_named_after_a_reserved_device() {
     let items = collect_directory(&fs, &aux).expect("予約名のフォルダーを一覧できること");
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains(&"inside.txt"), "{names:?}");
+}
+
+/// 末尾ピリオド / スペースのフォルダーへ入れること、その配下へも降りられること（#1719）。
+#[test]
+fn listing_enters_a_directory_with_a_trailing_period_or_space() {
+    let tmp = TempDir::new().expect("temp dir");
+    let fs = LocalFileSystem::new();
+
+    for dir_name in ["dotdir.", "spacedir "] {
+        let dir = fixture::create_dir(tmp.path(), dir_name);
+        std::fs::write(win32_path::exact_path(&dir.join("inside.txt")), b"x").expect("write");
+        // 祖先が異常名になる 1 段下も作る。
+        let sub = dir.join("sub");
+        std::fs::create_dir(win32_path::exact_path(&sub)).expect("create sub");
+        std::fs::write(win32_path::exact_path(&sub.join("deep.txt")), b"x").expect("write deep");
+
+        let names = listed_names(&fs, &dir);
+        assert!(
+            names.contains(&"inside.txt".to_string()),
+            "{dir_name:?} を一覧できること: {names:?}"
+        );
+        let deep = listed_names(&fs, &sub);
+        assert!(
+            deep.contains(&"deep.txt".to_string()),
+            "{dir_name:?} の配下へも降りられること: {deep:?}"
+        );
+    }
+}
+
+/// **隣のフォルダーの中身を見せないこと**（#1719 の本丸）。
+///
+/// 既定の変換のままだと `C:\dir\dotdir.\*` は通常名前空間で `C:\dir\dotdir\*` に解決される。
+/// 隣に普通の `dotdir` が在ると `FindFirstFileW` は**成功して隣の中身を返す**——エラーが
+/// 出ないので、アプリからは正しく開けたようにしか見えない（実測）。だから検査は
+/// 「自分の子が出る」と「隣の子が出ない」を**対で**置く。
+#[test]
+fn listing_does_not_fall_through_to_the_normalized_neighbour() {
+    let tmp = TempDir::new().expect("temp dir");
+    let fs = LocalFileSystem::new();
+
+    for (abnormal, neighbour) in [("dotdir.", "dotdir"), ("spacedir ", "spacedir")] {
+        let plain = tmp.path().join(neighbour);
+        std::fs::create_dir(&plain).expect("create neighbour");
+        std::fs::write(plain.join("NEIGHBOUR.txt"), b"x").expect("write neighbour child");
+
+        let dir = fixture::create_dir(tmp.path(), abnormal);
+        std::fs::write(win32_path::exact_path(&dir.join("MINE.txt")), b"x").expect("write own");
+
+        let names = listed_names(&fs, &dir);
+        assert!(
+            names.contains(&"MINE.txt".to_string()),
+            "{abnormal:?} 自身の子が出ること: {names:?}"
+        );
+        assert!(
+            !names.contains(&"NEIGHBOUR.txt".to_string()),
+            "{abnormal:?} の一覧に隣（{neighbour:?}）の子が混ざってはいけない: {names:?}"
+        );
+
+        // 隣の側は隣の側で正しく見えていること（片方だけ見て「直った」と読まない）。
+        let neighbour_names = listed_names(&fs, &plain);
+        assert!(
+            neighbour_names.contains(&"NEIGHBOUR.txt".to_string())
+                && !neighbour_names.contains(&"MINE.txt".to_string()),
+            "{neighbour:?} は自分の子だけ見えること: {neighbour_names:?}"
+        );
+    }
+}
+
+/// 表示中フォルダーの存在確認が異常名のフォルダーを取り違えないこと（#1719）。
+///
+/// これが通らないと、列挙を直しても **1 秒周期の確認（#552 / #1198）が祖先へ飛ばす**。
+/// 逆に隣が在るときは「隣が在るから健在」と答えてしまい、消えたのに気付けない。
+#[test]
+fn folder_existence_check_points_at_the_abnormal_directory_itself() {
+    use crate::presentation::utils::path_presence;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let dotdir = fixture::create_dir(tmp.path(), "dotdir.");
+    let spacedir = fixture::create_dir(tmp.path(), "spacedir ");
+
+    assert!(
+        !path_presence(&dotdir).is_missing(),
+        "実在する `dotdir.` を「消えた」と言わないこと"
+    );
+    assert!(
+        !path_presence(&spacedir).is_missing(),
+        "実在する `spacedir ` を「消えた」と言わないこと"
+    );
+
+    // 隣を残したまま異常名の側だけ消す。通常形式で照会していると隣を見て「健在」と答える。
+    std::fs::create_dir(tmp.path().join("dotdir")).expect("create neighbour");
+    std::fs::remove_dir(win32_path::exact_path(&dotdir)).expect("remove dotdir.");
+    assert!(
+        path_presence(&dotdir).is_missing(),
+        "隣の `dotdir` が在っても、消えた `dotdir.` は Missing であること"
+    );
+}
+
+/// 実在しない異常名のパスは「空フォルダー」ではなく `PathNotFound` になること（#1719）。
+///
+/// 列挙の失敗が「一致なし」だったとき、不在かどうかを `Path::exists()` で確かめると
+/// **通常名前空間が隣を見つけて「在る」と答える**。その枝は「実在するが空」の扱いなので、
+/// 症状は**存在しないフォルダーが空フォルダーとして開く**になる。
+#[test]
+fn a_nonexistent_abnormal_path_is_reported_as_missing_not_empty() {
+    let tmp = TempDir::new().expect("temp dir");
+    // 隣（`foo\bar`）だけを作る。`foo.` という名前の項目は存在しない。
+    std::fs::create_dir_all(tmp.path().join("foo").join("bar")).expect("create_dir_all");
+
+    let fs = LocalFileSystem::new();
+    let err = collect_directory(&fs, &tmp.path().join("foo.").join("bar"))
+        .expect_err("`foo.\\bar` は開けないこと");
+    assert!(
+        matches!(err, AppError::PathNotFound(_)),
+        "PathNotFound であること: {err:?}"
+    );
+
+    // 対照: 実在する空の異常名フォルダーは（エラーではなく）空の一覧になる。
+    let empty = fixture::create_dir(tmp.path(), "empty.");
+    assert!(
+        listed_names(&fs, &empty).is_empty(),
+        "実在する空フォルダーは空の一覧になること"
+    );
+}
+
+/// 異常名のフォルダーでも監視が立ち上がること（#1719）。
+///
+/// 開けないとワーカーは再オープンを**永久にリトライし続ける**ので、症状はエラーではなく
+/// 「そのフォルダーだけ更新が反映されない」になる。隣を置かないのが要点——隣が在ると通常形式
+/// でも開けてしまい（**隣を監視する**）、立ち上がったこと自体は判別材料にならない。
+#[test]
+fn directory_watch_arms_on_an_abnormal_directory() {
+    use std::time::Duration;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let fs = LocalFileSystem::new();
+    let watchable = <LocalFileSystem as FileSystem>::as_watchable(&fs).expect("watchable");
+
+    for dir_name in ["dotdir.", "spacedir "] {
+        let dir = fixture::create_dir(tmp.path(), dir_name);
+        let watch = watchable
+            .watch(&dir, Box::new(|| {}), None, Duration::from_millis(150))
+            .expect("監視ハンドルを作れること");
+        assert!(
+            watch.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
+            "{dir_name:?} でも ReadDirectoryChangesW まで到達すること"
+        );
+    }
+}
+
+/// 異常名のフォルダーを開いていてもステータスバーの容量が出ること（#1719）。
+///
+/// 失敗しても例外にならず**表示が黙って消える**だけなので、実表示では気付きにくい（#1327 の
+/// レビュー指摘と同型）。
+#[test]
+fn disk_capacity_is_available_inside_an_abnormal_directory() {
+    let tmp = TempDir::new().expect("temp dir");
+    for dir_name in ["dotdir.", "spacedir "] {
+        let dir = fixture::create_dir(tmp.path(), dir_name);
+        assert!(
+            crate::presentation::utils::disk_free_total(&dir).is_some(),
+            "{dir_name:?} でも容量を問い合わせられること"
+        );
+    }
+}
+
+/// 一覧の名前を並べる（`..` は除く）。
+fn listed_names(fs: &LocalFileSystem, dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = collect_directory(fs, dir)
+        .unwrap_or_else(|e| panic!("{dir:?} を一覧できること: {e}"))
+        .iter()
+        .map(|i| i.name.clone())
+        .filter(|n| n != "..")
+        .collect();
+    names.sort();
+    names
 }
 
 /// 異常名をリネームで直せること。**隣の項目を巻き添えにしない**。

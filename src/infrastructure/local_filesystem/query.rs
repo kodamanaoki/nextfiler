@@ -28,7 +28,9 @@ use windows::core::PCWSTR;
 /// `FileItem.path` や表示パスとしてアプリの中を流れるので、そこに接頭辞を混ぜると
 /// **同じフォルダーが経路によって別の文字列になる**。
 pub fn get_long_path_name(path: &Path) -> PathBuf {
-    let path_wide = win32_path::file_api_wide(path);
+    // 相手は「アプリが手にしている実在の項目」なので `existing_item_wide`（#1719）。既定の
+    // 変換だと `C:\dir\dotdir.` が隣の `dotdir` に解決され、**別のフォルダーの表記**を返す。
+    let path_wide = win32_path::existing_item_wide(path);
     let mut result = unsafe {
         // None を渡すと必要なバッファサイズ（null 終端含む）を返す
         let needed = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), None);
@@ -109,7 +111,11 @@ fn finish_failed_listing(
     sink: &mut dyn ListingSink,
 ) -> Result<(), AppError> {
     if is_no_match(error) {
-        if !path.exists() {
+        // 不在の判定は [`exists`] で行う。`Path::exists()` は通常名前空間で解決するので、
+        // 列挙が「その名前のフォルダーは無い」と言っているのに**隣を見て「在る」と答える**
+        // ——`C:\foo.\bar` が実在する `C:\foo\bar` に解決される形で、症状は
+        // 「存在しないフォルダーが空フォルダーとして開く」になる（#1719）。
+        if !exists(path) {
             return Err(AppError::PathNotFound(path.display().to_string()));
         }
         // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
@@ -164,8 +170,9 @@ pub fn list_directory(
     // 列挙パターン（`<dir>\*`）は UTF-16 のまま組む。`String` を挟むと、フォルダー名側に
     // 未対サロゲートがあるときに存在しないディレクトリを列挙しにいく（#1563）。`\\?\` を
     // 付けるのは `MAX_PATH` 超のフォルダーで `FindFirstFileW` が `ERROR_PATH_NOT_FOUND` に
-    // なるため（#1327）。**項目のパスは変換前の `path` から組む**ので、一覧に接頭辞は出ない。
-    let pattern_wide = win32_path::file_api_enum_pattern(&path);
+    // なるため（#1327）と、異常名のフォルダーで**隣の中身が返る**のを避けるため（#1719）。
+    // **項目のパスは変換前の `path` から組む**ので、一覧に接頭辞は出ない。
+    let pattern_wide = win32_path::existing_dir_enum_pattern(&path);
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
@@ -304,12 +311,8 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
         }
     }
     // 異常名は通常名前空間では別のものに解決される（`C:\dir\CON.` は実在する `CON` を指す）ので、
-    // 名前そのものを指す形で照会する（#1706）。
-    let path_wide = if win32_path::has_shell_unaddressable_component(path) {
-        win32_path::exact_wide(path)
-    } else {
-        win32_path::file_api_wide(path)
-    };
+    // 名前そのものを指す形で照会する（#1706）。選び分けは `existing_item_wide` が持つ（#1719）。
+    let path_wide = win32_path::existing_item_wide(path);
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {

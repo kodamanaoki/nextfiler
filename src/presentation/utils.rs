@@ -274,7 +274,8 @@ pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
     // 問い合わせ先はドライブルートへ丸めず**現在パスそのもの**なので、`MAX_PATH`(260) 超の
     // フォルダーを開いているとここへ長パスが来る。実測: 300 文字の実在ディレクトリで通常形式は
     // `ERROR_PATH_NOT_FOUND`、`\\?\` 付きは成功（#1327）。失敗すると容量表示が黙って消える。
-    let wide = crate::infrastructure::win32_path::file_api_wide(path);
+    // 異常名のフォルダーでも同じ症状になるので `existing_item_wide` を通す（#1719）。
+    let wide = crate::infrastructure::win32_path::existing_item_wide(path);
     let mut free_to_caller = 0u64;
     let mut total = 0u64;
     unsafe {
@@ -429,7 +430,12 @@ pub fn path_presence(path: &std::path::Path) -> PathPresence {
     // `MAX_PATH`(260) 超のパスは `\\?\` 付きでないと `ERROR_PATH_NOT_FOUND` になる。err=3 は
     // [`presence_from_error`] が `Missing` に振り分けるコードなので、変換を外すと**健在な深い
     // フォルダーを「消えた」と誤判定して祖先へ飛ばす**（#1198 / #1327）。
-    let wide = crate::infrastructure::win32_path::file_api_wide(path);
+    //
+    // 異常名のフォルダーでも同じことが起きる（`C:\dir\dotdir.` は通常形式では err=2）。相手は
+    // 表示中の実在フォルダーなので `existing_item_wide` を通す——**これが無いと列挙を直しても
+    // 1 秒周期の確認が祖先へ飛ばす**し、隣に `dotdir` が在れば逆に「隣が在るから健在」と
+    // 答えてしまう（#1719）。
+    let wide = crate::infrastructure::win32_path::existing_item_wide(path);
     crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
         let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
         if attrs != INVALID_FILE_ATTRIBUTES {
@@ -628,42 +634,62 @@ mod tests {
         assert_eq!(path_presence(&gone), PathPresence::Missing);
     }
 
-    /// 末尾ピリオド / スペースを含むパスで、通常名前空間の解決結果を変えないこと（PR#1204 レビュー指摘）。
+    /// 末尾ピリオド / スペースを含むパスは**その名前の項目**について答えること（#1719）。
     ///
-    /// 通常名前空間はセグメント末尾のピリオド・スペースを落とすので `foo.\bar` は `foo\bar` を指す。
-    /// verbatim 化するとその正規化が無効になり、実在する `foo` を取り逃がして `Missing` になる。
-    /// **実在する `foo` を `foo.` 経由で照会する**形で、置き換え前の `Path::exists()` と同じ答えに
-    /// なることを実ファイルシステム上で固定する。
+    /// # PR#1204 のときとは答えが変わっている
+    ///
+    /// 元はここが「置き換え前の `Path::exists()`（＝通常名前空間）と同じ答えになること」を
+    /// 固定していた。通常名前空間は `foo.\bar` を `foo\bar` に解決するので、`foo` しか無くても
+    /// `Present` を返すのが正しい、という契約だった。
+    ///
+    /// #1706 / #1719 でその前提が消えた。一覧も照会も「その名前の項目」を指すようになったため、
+    /// `foo.\bar` は**開けない**（`PathNotFound`）。ここだけ通常名前空間に合わせると
+    /// **開けないフォルダーを「健在」と答える**ことになり、しかも隣が消えた / 増えたときに
+    /// 表示中フォルダーの生死を隣で判定してしまう。よって基準は
+    /// [`query::exists`](crate::infrastructure::local_filesystem::query::exists) 側へ揃える。
+    ///
+    /// #1198 が守っているのは `.` / `..` を含むパス（`path_presence_handles_dot_segments_in_real_paths`）
+    /// で、そちらは今も通常名前空間の解決を保つ。
     #[test]
-    fn path_presence_matches_win32_normalization_for_trailing_dot_and_space() {
+    fn path_presence_answers_about_the_named_item_for_trailing_dot_and_space() {
+        use crate::infrastructure::local_filesystem::query;
+        use crate::infrastructure::win32_path;
+
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join("foo").join("bar")).expect("create_dir_all");
 
-        // 中間セグメントの末尾ピリオド: 通常名前空間では `foo\bar` に解決される。
+        // `foo.` という名前の項目は無い（在るのは `foo`）ので Missing。
         let via_dot = tmp.path().join("foo.").join("bar");
-        assert_eq!(path_presence(&via_dot), PathPresence::Present);
-        // 末尾セグメントのピリオド / スペースも同様。
+        assert_eq!(path_presence(&via_dot), PathPresence::Missing);
         assert_eq!(
             path_presence(&tmp.path().join("foo").join("bar.")),
-            PathPresence::Present
+            PathPresence::Missing
         );
         assert_eq!(
             path_presence(&tmp.path().join("foo").join("bar ")),
-            PathPresence::Present
+            PathPresence::Missing
         );
 
-        // いずれも置き換え前の判定（`Path::exists()`）と一致していること。
+        // 実在する異常名なら Present（「常に Missing」で通る実装になっていないこと）。
+        let real_dot = tmp.path().join("dotdir.");
+        std::fs::create_dir(win32_path::exact_path(&real_dot)).expect("create dotdir.");
+        assert_eq!(path_presence(&real_dot), PathPresence::Present);
+
+        // 判定基準は一覧・照会側（`query::exists`）と一致していること。ここが割れると、
+        // 「開けるのに消えたと言われる」か「開けないのに健在と言われる」のどちらかになる。
         for p in [
             via_dot,
             tmp.path().join("foo").join("bar."),
             tmp.path().join("foo").join("bar "),
             // 中間セグメントの末尾スペースは通常名前空間でも解決されない（＝どちらも「無い」）。
             tmp.path().join("foo ").join("bar"),
+            real_dot,
+            tmp.path().join("foo").join("bar"),
         ] {
             assert_eq!(
                 path_presence(&p) != PathPresence::Missing,
-                p.exists(),
-                "{p:?} は Path::exists() と同じ答えになるべき"
+                query::exists(&p),
+                "{p:?} は query::exists() と同じ答えになるべき"
             );
         }
     }

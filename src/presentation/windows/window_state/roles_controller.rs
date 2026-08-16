@@ -7,7 +7,7 @@ use std::path::Path;
 /// （[`RoleItem::is_virtual`](crate::application::roles_updater::RoleItem::is_virtual)）。
 ///
 /// 真なら `get_file_icon_index_virtual`（種別＋名前ベース）で解決し、`SHGetFileInfoW` /
-/// `IShellItemImageFactory` は呼ばない。対象は 3 種:
+/// `IShellItemImageFactory` は呼ばない。対象は 4 種:
 ///
 /// - クラウドの URL / ID アドレス（`https://` / `gdrive://`）— そもそもローカル実体が無い
 /// - **WSL のディストリビューション共有ルート**（`\\wsl.localhost\Ubuntu`）— 絶対パスだが
@@ -16,6 +16,12 @@ use std::path::Path;
 ///   共有ルート**ちょうど**だけが対象で、配下（`…\Ubuntu\home`）は列挙時点で既にマウント
 ///   済みなので通常どおり実アイコンを解決する
 /// - 相対パス（アーカイブ内など）— シェルパースネーム（`::{GUID}`）は実解決できるので除く
+/// - **異常名を含むパス**（末尾ピリオド / スペース・裸の予約デバイス名。#1706 / #1719）—
+///   シェルはこの名前を指せないので `SHGetFileInfoW` は失敗する。戻り値を見ずにゼロ値の
+///   `SHFILEINFOW` を使うと**索引 0 のアイコンが一律に並ぶ**（`AUX` フォルダーの中身で
+///   実際にそうなっていた）。種別＋拡張子ベースへ落とせば普通のアイコンが出る。
+///   末尾スペースの祖先を持つ項目だけは実アイコンも引けるが、**判定を 2 通り持たない**
+///   （同じ一覧の中で行によって経路が変わるのを避ける）。
 ///
 /// `seed_roles_updater_for_pane` から切り出した純粋関数。判定漏れがそのまま
 /// 「意図せず実パスへ触る」バグになるため、ここを直接テストする。
@@ -25,6 +31,7 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
         || path_str.starts_with("gdrive://")
         || crate::domain::virtual_path::is_wsl_distro_root(path)
         || (path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str))
+        || crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
 }
 
 /// ビューの 1 行から、解決層へ登録する [`RoleItem`](crate::application::roles_updater::RoleItem)
@@ -853,6 +860,30 @@ mod tests {
             r"\\wsl.localhost\Ubuntu\home",
             r"\\wsl.localhost\Ubuntu\etc\hosts",
         ] {
+            assert!(!resolves_as_virtual(&PathBuf::from(p)), "{p}");
+        }
+    }
+
+    /// 異常名を含むパスは virtual 扱い＝シェル API に渡さない（#1719）。
+    ///
+    /// `SHGetFileInfoW` はこの名前で失敗し、戻り値を見ない `get_file_icon` はゼロ値の
+    /// `SHFILEINFOW` から**索引 0 のアイコン**を作る。判定に入れておけば種別＋拡張子ベースの
+    /// 普通のアイコンが出る。**葉だけでなく祖先も見る**——`dotdir.` の中身は全部シェルで
+    /// 指せない。
+    #[test]
+    fn paths_with_abnormal_names_resolve_as_virtual() {
+        for p in [
+            r"C:\dir\dot.",
+            "C:\\dir\\space ",
+            r"C:\dir\CON",
+            // 祖先が異常名なら配下も指せない
+            r"C:\dotdir.\child.txt",
+            r"C:\AUX\sub\deep.txt",
+        ] {
+            assert!(resolves_as_virtual(&PathBuf::from(p)), "{p}");
+        }
+        // 予約名 + 拡張子は普通のファイル（#1706 の粒度をここでも崩さない）。
+        for p in [r"C:\dir\CON.txt", r"C:\dir\a.b", "C:\\dir\\a b"] {
             assert!(!resolves_as_virtual(&PathBuf::from(p)), "{p}");
         }
     }
