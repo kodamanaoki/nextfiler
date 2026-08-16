@@ -202,7 +202,7 @@ pub(crate) fn hover_switch_target(state: &TabState, pt: POINT) -> Option<usize> 
     (state.selected_index != Some(index)).then_some(index)
 }
 
-/// ファイルドラッグが帯の上を通過中（`TCM_DRAG_OVER`）。滞留先を追い、変わったときだけ
+/// ファイルドラッグが帯の上を通過中（`NFTB_DRAG_OVER`）。滞留先を追い、変わったときだけ
 /// 自動切替タイマーを張り直す（同じタブに留まっている間は数え直させない）。
 pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
     // 滞留中の合図として hover を出す。OLE ドラッグ中はこのバーへ `WM_MOUSEMOVE` が届かない
@@ -228,15 +228,26 @@ fn rearms_switch_timer(current: Option<usize>, target: Option<usize>) -> bool {
     current != target
 }
 
-/// ファイルドラッグが帯から外れた / 終わった（`TCM_DRAG_LEAVE`）。
+/// 滞留先（#1498）を捨ててタイマーを畳む。**タブの増減・並べ替えの前後で呼ぶ**
+/// （[`forget_press`](super::TabControl::forget_press) 経由）。
+///
+/// [`TabState::drag_hover_tab`] は表示順の index なので、並びが変わったまま 700ms が経つと
+/// **別のタブへ切り替わる**。hover は [`move_tab`] 側が `clear` で畳むのでここでは触らない。
+///
+/// [`move_tab`]: crate::presentation::components::specs::TabControlOperation::move_tab
+pub(crate) fn forget_drag_hover(state: &mut TabState, window: HWND) {
+    state.drag_hover_tab = None;
+    arm_drag_switch_timer(state, window);
+}
+
+/// ファイルドラッグが帯から外れた / 終わった（`NFTB_DRAG_LEAVE`）。
 ///
 /// hover をここで消すのは、OLE ドラッグ中は `WM_MOUSELEAVE` も届かないため
 /// （[`handle_mouse_leave`] は通らない）。
 pub(crate) fn on_drag_leave(state: &mut TabState, window: HWND) {
     let hc = state.colors.high_contrast;
     state.hover.set_target(window, None, hc);
-    state.drag_hover_tab = None;
-    arm_drag_switch_timer(state, window);
+    forget_drag_hover(state, window);
 }
 
 /// 自動切替タイマー（#1498）を [`TabState::drag_hover_tab`] へ合わせる。
@@ -719,7 +730,7 @@ mod tests {
         }
     }
 
-    /// `TCM_DRAG_OVER` の追随。ダミー HWND なので OS のタイマーには触らず、状態だけが動く。
+    /// `NFTB_DRAG_OVER` の追随。ダミー HWND なので OS のタイマーには触らず、状態だけが動く。
     #[test]
     fn dragging_across_the_strip_follows_the_hovered_tab() {
         let mut state = strip_of_three(0);
@@ -741,7 +752,7 @@ mod tests {
         assert!(!state.drag_switch_timer, "数えるのをやめる");
     }
 
-    /// 帯から外れた／ドロップした（`TCM_DRAG_LEAVE`）ら滞留を畳む。OLE ドラッグ中は
+    /// 帯から外れた／ドロップした（`NFTB_DRAG_LEAVE`）ら滞留を畳む。OLE ドラッグ中は
     /// `WM_MOUSELEAVE` が届かないので、ここで畳まないとタイマーも hover も残る。
     #[test]
     fn leaving_the_bar_stops_the_switch_timer() {

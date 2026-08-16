@@ -14,7 +14,7 @@
 //! 武装するのは**ファイルのドラッグ**（`CF_HDROP` か自インスタンス由来の仮想ドラッグ #597）の
 //! ときだけ。ブラウザーからのテキストドラッグのような無関係なドラッグでタブが飛ぶのを防ぐ。
 
-use super::{TCM_DRAG_LEAVE, TCM_DRAG_OVER};
+use super::{NFTB_DRAG_LEAVE, NFTB_DRAG_OVER};
 use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -72,7 +72,7 @@ impl TabDropTarget {
         unsafe {
             SendMessageW(
                 self.bar,
-                TCM_DRAG_OVER,
+                NFTB_DRAG_OVER,
                 Some(WPARAM(0)),
                 Some(LPARAM(packed)),
             );
@@ -85,7 +85,7 @@ impl TabDropTarget {
             return;
         }
         unsafe {
-            SendMessageW(self.bar, TCM_DRAG_LEAVE, None, None);
+            SendMessageW(self.bar, NFTB_DRAG_LEAVE, None, None);
         }
     }
 

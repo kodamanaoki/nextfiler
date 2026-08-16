@@ -103,7 +103,7 @@ pub(crate) struct TabState {
     pub(crate) wheel_accum: i32,
     /// ドラッグ中の端送り（#1257）用に `SetTimer` を張っているか。
     pub(crate) drag_scroll_timer: bool,
-    /// ファイルドラッグが今どのタブの上に滞留しているか（#1498）。`TCM_DRAG_OVER` で更新し、
+    /// ファイルドラッグが今どのタブの上に滞留しているか（#1498）。`NFTB_DRAG_OVER` で更新し、
     /// **変わったときだけ**自動切替タイマーを張り直す（同じタブに留まっている間は数え続ける）。
     ///
     /// 選択中のタブは対象にしない（[`hover_switch_target`](super::event_handler::hover_switch_target)）
