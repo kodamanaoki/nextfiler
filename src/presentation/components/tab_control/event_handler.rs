@@ -207,9 +207,7 @@ pub(crate) fn hover_switch_target(state: &TabState, pt: POINT) -> Option<usize> 
 pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
     // 滞留中の合図として hover を出す。OLE ドラッグ中はこのバーへ `WM_MOUSEMOVE` が届かない
     // ので、ここで動かさないと 700ms のあいだ何の反応も無い帯を見せることになる。
-    let hc = state.colors.high_contrast;
-    let hovered = tab_at(state, pt).map(TabHoverTarget::Tab);
-    state.hover.set_target(window, hovered, hc);
+    sync_drag_hover_highlight(state, window, pt);
 
     // 発火時に引き直すため、滞留している点そのものを覚えておく（配置が動きうるため）。
     state.drag_hover_pt = pt;
@@ -219,6 +217,16 @@ pub(crate) fn on_drag_over(state: &mut TabState, window: HWND, pt: POINT) {
     }
     state.drag_hover_tab = target;
     arm_drag_switch_timer(state, window);
+}
+
+/// 滞留位置の強調（hover）を `pt` へ合わせる（#1498）。
+///
+/// 切替対象（[`hover_switch_target`]）ではなく [`tab_at`] で決める——hover は「いまどのタブを
+/// 指しているか」の表示なので、そのタブが選択中でも強調は出す（マウスの hover と同じ）。
+fn sync_drag_hover_highlight(state: &mut TabState, window: HWND, pt: POINT) {
+    let hc = state.colors.high_contrast;
+    let hovered = tab_at(state, pt).map(TabHoverTarget::Tab);
+    state.hover.set_target(window, hovered, hc);
 }
 
 /// 滞留先が変わったか ＝ 自動切替タイマーを張り直すか（#1498）。
@@ -300,6 +308,10 @@ pub(crate) fn take_drag_switch_message(state: &mut TabState, window: HWND) -> Op
 
     let current = hover_switch_target(state, state.drag_hover_pt);
     if current != Some(tab_index) {
+        // 強調も引き直した点へ合わせる。**この分岐へ来る前提はポインタの静止**なので、
+        // 次の `DragOver` が来て自己修復することを当てにできない（放っておくと、ずれる前の
+        // タブを光らせたまま別のタブへの切替を数えることになる）。
+        sync_drag_hover_highlight(state, window, state.drag_hover_pt);
         state.drag_hover_tab = current;
         arm_drag_switch_timer(state, window);
         return None;
@@ -862,5 +874,45 @@ mod tests {
             "いまその点にあるタブの滞留として数え直す"
         );
         assert!(state.drag_switch_timer);
+    }
+
+    /// 配置がずれたら**強調も引き直す**（レビュー P3）。
+    ///
+    /// この分岐へ来る前提はポインタの静止なので、次の `NFTB_DRAG_OVER` による自己修復を
+    /// 当てにできない。放っておくと、ずれる前のタブを光らせたまま別のタブへの切替を数える。
+    #[test]
+    fn a_layout_shift_moves_the_highlight_with_the_dwell() {
+        let window = HWND(std::ptr::null_mut());
+        // (配置のずらし幅, 期待する強調, なぜ)
+        let cases: &[(i32, Option<TabHoverTarget>, &str)] = &[
+            (
+                -100,
+                Some(TabHoverTarget::Tab(2)),
+                "隣のタブへずれた（切替を数え直す先と一致させる）",
+            ),
+            (
+                100,
+                Some(TabHoverTarget::Tab(0)),
+                "選択中タブへずれた（切替対象ではないが、指しているタブは光らせる）",
+            ),
+            (
+                -10_000,
+                None,
+                "タブ列ごと窓の外へ出た（指しているタブが無い）",
+            ),
+        ];
+        for (dx, expected, why) in cases {
+            let mut state = strip_of_three(0);
+            on_drag_over(&mut state, window, pt(150));
+            assert_eq!(state.hover.target(), Some(TabHoverTarget::Tab(1)));
+
+            for layout in &mut state.layouts {
+                layout.tab_rect.left += dx;
+                layout.tab_rect.right += dx;
+            }
+            let _ = take_drag_switch_message(&mut state, window);
+
+            assert_eq!(state.hover.target(), *expected, "{why}");
+        }
     }
 }
