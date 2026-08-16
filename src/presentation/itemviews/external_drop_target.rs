@@ -94,6 +94,22 @@ impl DropSurface {
             Self::TabBar(bar) => tab_control::send_drag_leave(bar),
         }
     }
+
+    /// モーダル（右ドラッグメニュー #590）へ入る前に、面が持つ**タイマー**を畳む。
+    ///
+    /// 帯の 700ms 自動切替（#1498）はメニューのメッセージ配布で発火するので、畳まないと
+    /// 押している最中にタブが切り替わる（宛先は解決済みなので転送先は変わらないが、表示が
+    /// 動くのは驚きが大きい）。`NFTB_DRAG_LEAVE` は冪等なので、ドロップ終端でもう一度
+    /// 送られても構わない。
+    ///
+    /// **ビュー側は何もしない。** あちらで畳めるのはドロップ先ハイライトで、これはメニューが
+    /// 出ている間こそ「どこへ落ちるか」を見せるもの。消すのは従来どおりドロップの最後。
+    fn cancel_dwell_before_modal(self) {
+        match self {
+            Self::View(_) => {}
+            Self::TabBar(bar) => tab_control::send_drag_leave(bar),
+        }
+    }
 }
 
 /// 面 1 つに対応する `IDropTarget`。`RegisterDragDrop` が AddRef で保持し、
@@ -354,11 +370,8 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         // `armed()` が偽になり、帯への問い合わせ（＝当たり判定）が通らなくなる。
         let target = self.surface.resolve_target(client, self.armed());
         let virtual_drag = self.virtual_drag.replace(false);
-        // 解決したら**すぐ**面のドラッグ状態を畳む。右ドラッグのメニュー（下）はモーダルで
-        // メッセージを配るので、ここで畳まないと帯の 700ms がメニュー表示中に発火して
-        // タブが切り替わる（#1498 の自動切替）。宛先はもう確定しているので転送先は変わらないが、
-        // 押している最中に表示が動くのは驚きが大きい。
-        self.surface.notify_drag_leave();
+        // 宛先が決まったら、モーダルへ入る前に面のタイマーを畳む（右ドラッグメニューは下）。
+        self.surface.cancel_dwell_before_modal();
 
         // ドラッグ画像の描画を先に終了させる（右ドラッグのメニュー表示前にゴーストを消す）。
         if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
@@ -383,6 +396,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                 DROPEFFECT_NONE
             };
             self.write_effect(pdweffect, effect);
+            self.surface.notify_drag_leave();
             return Ok(());
         }
 
@@ -436,6 +450,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             DROPEFFECT_NONE
         };
         self.write_effect(pdweffect, effect);
+        self.surface.notify_drag_leave();
         Ok(())
     }
 }
