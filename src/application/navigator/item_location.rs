@@ -46,7 +46,14 @@ pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<Stri
 ///
 /// 横断集約ビュー（`tag://`, #1318）を足すときは**ここへ 1 つ足す**。足し忘れると、集約ビュー
 /// 上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では付いていないように見える。
-fn is_synthetic_listing(current: &VirtualPath) -> bool {
+///
+/// この述語は正規 URL の導出以外にも効く（#1644）。合成一覧では
+///
+/// - 転送のソース FS が**項目ごとに違いうる**（`selection_transfer_sources`）
+/// - move の Undo 戻し先が 1 つに定まらない（`selection_src_parent`）
+///
+/// ——どちらも「項目が別の場所の実体を指す」という同じ性質から出るので、判定は 1 か所に置く。
+pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
     if matches!(current, VirtualPath::Search { .. }) {
         return true;
     }

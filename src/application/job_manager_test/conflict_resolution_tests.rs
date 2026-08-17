@@ -1,6 +1,6 @@
 use super::super::{JobManager, cross_fs_copy_items, file_op};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem};
+use crate::domain::file_system::{FileItem, FileSystem, TransferSource};
 use crate::domain::job_ui::ConflictResolver;
 use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::{
@@ -484,9 +484,7 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
     let service = JobManager::new(notifier.clone());
 
     service.request_move_items(
-        vec![file_path],
-        vec![],
-        src_fs,
+        TransferSource::all_from(vec![file_path], Vec::new(), &src_fs),
         PathBuf::from("C:\\dest"),
         dest_fs,
         None,
@@ -519,9 +517,7 @@ fn test_request_copy_readonly_dest() {
     let service = JobManager::new(notifier.clone());
 
     service.request_copy_items(
-        vec![file_path],
-        vec![],
-        src_fs,
+        TransferSource::all_from(vec![file_path], Vec::new(), &src_fs),
         PathBuf::from("C:\\dest"),
         dest_fs,
         None,
@@ -554,9 +550,7 @@ fn test_request_move_readonly_dest() {
     let service = JobManager::new(notifier.clone());
 
     service.request_move_items(
-        vec![file_path],
-        vec![],
-        src_fs,
+        TransferSource::all_from(vec![file_path], Vec::new(), &src_fs),
         PathBuf::from("C:\\dest"),
         dest_fs,
         None,

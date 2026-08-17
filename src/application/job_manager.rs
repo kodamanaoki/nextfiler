@@ -1,7 +1,7 @@
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileTimestamps, ProgressInfo};
+use crate::domain::file_system::{FileTimestamps, ProgressInfo, TransferSource};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
@@ -186,30 +186,6 @@ pub mod file_op {
         /// 選ばれた対象に対して別途 `DELETE` を投入する（そちらは当然再列挙する）。
         FIND_DUPLICATES => GenericNoRefresh;
     }
-}
-
-/// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
-/// 現状の呼び出し元は全項目が同一 FS のため `src_fs` を各項目に複製して付与する。
-/// 名前が不足する場合はパスの `file_name()` でフォールバックする。
-fn zip_items(
-    srcs: Vec<PathBuf>,
-    mut names: Vec<String>,
-    src_fs: &Arc<dyn FileSystem>,
-) -> Vec<(PathBuf, String, Arc<dyn FileSystem>)> {
-    names.resize_with(srcs.len(), String::new);
-    srcs.into_iter()
-        .zip(names)
-        .map(|(path, name)| {
-            let name = if name.is_empty() {
-                path.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            } else {
-                name
-            };
-            (path, name, src_fs.clone())
-        })
-        .collect()
 }
 
 // UI スレッドへの通知メッセージは #685 で `AppMessage` enum + 単一 `WM_APP_DISPATCH` へ集約した。
@@ -942,20 +918,21 @@ impl JobManager {
         }))
     }
 
+    /// コピーを投入する。`items` は**項目ごとに出所 FS を持つ**（#1644）。
+    ///
+    /// 全項目が同一 FS の呼び出し元は [`TransferSource::all_from`] で組み立てる。合成一覧
+    /// （`pinned://`）のように FS が混ざる選択はそのまま渡してよく、
+    /// [`CopyJob`] が FS ごとに束ね直して実行する。
     pub fn request_copy_items(
         &self,
-        srcs: Vec<PathBuf>,
-        names: Vec<String>,
-        src_fs: Arc<dyn FileSystem>,
+        items: Vec<TransferSource>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
-        if srcs.is_empty() {
+        if items.is_empty() {
             return None;
         }
-        // 現状の呼び出し元は全項目同一 FS。項目ごとに (表示名, src_fs) を付けて per-item FS の器に載せる。
-        let items = zip_items(srcs, names, &src_fs);
         Some(self.submit(Box::new(CopyJob {
             items,
             dest: dst,
@@ -964,20 +941,17 @@ impl JobManager {
         })))
     }
 
+    /// 移動を投入する。`items` の規約は [`request_copy_items`](Self::request_copy_items) と同じ。
     pub fn request_move_items(
         &self,
-        srcs: Vec<PathBuf>,
-        names: Vec<String>,
-        src_fs: Arc<dyn FileSystem>,
+        items: Vec<TransferSource>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
-        if srcs.is_empty() {
+        if items.is_empty() {
             return None;
         }
-        // 現状の呼び出し元は全項目同一 FS。項目ごとに (表示名, src_fs) を付けて per-item FS の器に載せる。
-        let items = zip_items(srcs, names, &src_fs);
         Some(self.submit(Box::new(MoveJob {
             items,
             dest: dst,

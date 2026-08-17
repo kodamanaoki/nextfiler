@@ -4,6 +4,12 @@ use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSyste
 use std::sync::Arc;
 use std::time::Duration;
 
+/// 全項目が同一 FS の転送項目列（`Arc<MockFileSystem>` をそのまま渡せる薄い包み）。
+fn local_sources<F: FileSystem + 'static>(paths: Vec<PathBuf>, fs: &Arc<F>) -> Vec<TransferSource> {
+    let fs: Arc<dyn FileSystem> = fs.clone();
+    TransferSource::all_from(paths, Vec::new(), &fs)
+}
+
 #[test]
 fn test_request_create_dir() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -170,9 +176,7 @@ fn test_request_copy_items() {
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
     service.request_copy_items(
-        srcs.clone(),
-        vec![],
-        fs.clone(),
+        local_sources(srcs.clone(), &fs),
         dst.clone(),
         fs.clone(),
         None,
@@ -209,9 +213,7 @@ fn test_request_move_items() {
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
     service.request_move_items(
-        srcs.clone(),
-        vec![],
-        fs.clone(),
+        local_sources(srcs.clone(), &fs),
         dst.clone(),
         fs.clone(),
         None,
@@ -824,26 +826,12 @@ fn test_request_empty_lists_no_call() {
     );
     assert!(
         service
-            .request_copy_items(
-                vec![],
-                vec![],
-                fs.clone(),
-                PathBuf::from("C:\\dst"),
-                fs.clone(),
-                None,
-            )
+            .request_copy_items(vec![], PathBuf::from("C:\\dst"), fs.clone(), None)
             .is_none()
     );
     assert!(
         service
-            .request_move_items(
-                vec![],
-                vec![],
-                fs.clone(),
-                PathBuf::from("C:\\dst"),
-                fs.clone(),
-                None,
-            )
+            .request_move_items(vec![], PathBuf::from("C:\\dst"), fs.clone(), None)
             .is_none()
     );
     assert!(
@@ -997,9 +985,7 @@ fn test_error_notification_op_types_for_critical_ops() {
 
     // Copy error
     service.request_copy_items(
-        vec![PathBuf::from("C:\\src.txt")],
-        vec![],
-        fs.clone(),
+        local_sources(vec![PathBuf::from("C:\\src.txt")], &fs),
         PathBuf::from("C:\\dst"),
         fs.clone(),
         None,
@@ -1007,9 +993,7 @@ fn test_error_notification_op_types_for_critical_ops() {
 
     // Move error
     service.request_move_items(
-        vec![PathBuf::from("C:\\src.txt")],
-        vec![],
-        fs.clone(),
+        local_sources(vec![PathBuf::from("C:\\src.txt")], &fs),
         PathBuf::from("C:\\dst"),
         fs.clone(),
         None,

@@ -585,6 +585,77 @@ pub struct TrashedItem {
     pub trash: PathBuf,
 }
 
+/// コピー/移動の対象 1 件（#1644）。
+///
+/// `path` は**その項目を持つ FS の境界形**、`name` は進捗ダイアログ用の表示名（#467。
+/// `gdrive://{id}` のようにパスから実名を導けない FS で使う）、`fs` はその項目の**出所 FS**。
+///
+/// # なぜ FS を項目ごとに持つのか
+///
+/// 合成一覧（`pinned://`、将来の `tag://`）の項目は**それぞれ別の場所の実体**を指しており、
+/// 1 回の選択がローカルとクラウドにまたがりうる。ジョブ側は
+/// [`group_by_src_fs`](crate::application::job_manager) で FS ごとに束ね直して実行するので、
+/// 転送の可否判定（[`evaluate_drop`](crate::domain::drop_target::evaluate_drop)）も
+/// **項目ごとの FS** を見なければ答えを間違える——「いずれか 1 つが読み取り専用なら move 不可」
+/// と「宛先と同じ FS の項目についてだけ自己/子孫を見る」は、代表 1 つでは表せない。
+///
+/// 単一 FS の呼び出し元（通常の一覧・ツリー・`CF_HDROP`）は [`Self::all_from`] で作る。
+#[derive(Clone)]
+pub struct TransferSource {
+    pub path: PathBuf,
+    pub name: String,
+    pub fs: Arc<dyn FileSystem>,
+}
+
+impl TransferSource {
+    /// 全項目が同一 FS の `(パス列, 表示名列)` から項目列を作る。
+    ///
+    /// 表示名が足りない分はパスの `file_name()` で埋める（呼び出し元が名前を持たない
+    /// `CF_HDROP` 経路のため）。
+    pub fn all_from(
+        paths: Vec<PathBuf>,
+        mut names: Vec<String>,
+        fs: &Arc<dyn FileSystem>,
+    ) -> Vec<Self> {
+        names.resize_with(paths.len(), String::new);
+        paths
+            .into_iter()
+            .zip(names)
+            .map(|(path, name)| {
+                let name = if name.is_empty() {
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                } else {
+                    name
+                };
+                Self {
+                    path,
+                    name,
+                    fs: fs.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// 項目列からパスだけを取り出す（宛先判定・進捗表示など、FS を要さない用途）。
+    pub fn paths(sources: &[Self]) -> Vec<PathBuf> {
+        sources.iter().map(|s| s.path.clone()).collect()
+    }
+}
+
+impl std::fmt::Debug for TransferSource {
+    /// `fs` はトレイトオブジェクトで `Debug` を持たないため、インスタンス同一性の代わりに
+    /// ポインタを出す（グループ分けの検証でどの FS だったかを追えるようにする）。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferSource")
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("fs", &Arc::as_ptr(&self.fs).cast::<()>())
+            .finish()
+    }
+}
+
 /// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力
 pub trait ShellActionFileSystem: Send + Sync {
     /// デフォルトのアクション（通常は「開く」）でアイテムを実行します

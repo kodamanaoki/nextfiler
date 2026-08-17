@@ -7,7 +7,7 @@ use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileTimestamps, ProgressInfo, is_same_filesystem,
+    ByteProgressScope, FileTimestamps, ProgressInfo, TransferSource, is_same_filesystem,
 };
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
 use std::path::PathBuf;
@@ -102,9 +102,6 @@ impl TransferUndoAccumulator {
     }
 }
 
-/// コピー/移動の 1 項目: `(パス, 表示名, 出所 FS)`。表示名は進捗ダイアログ用（#467）。
-type TransferItem = (PathBuf, String, Arc<dyn FileSystem>);
-
 /// `group_by_src_fs` のグループ: 出所 FS と、その配下の `(パス, 表示名)` 群。
 type SrcFsGroup = (Arc<dyn FileSystem>, Vec<(PathBuf, String)>);
 
@@ -125,16 +122,19 @@ fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> boo
 ///
 /// 各項目は `(パス, 表示名)` のペアで保持する。表示名は進捗ダイアログ用で、Google Drive の
 /// ように `gdrive://{id}` パスから実名を導けない FS で使う（#467）。
-fn group_by_src_fs(items: &[TransferItem]) -> Vec<SrcFsGroup> {
+fn group_by_src_fs(items: &[TransferSource]) -> Vec<SrcFsGroup> {
     let mut groups: Vec<SrcFsGroup> = Vec::new();
-    for (path, name, fs) in items {
+    for item in items {
         if let Some((_, pairs)) = groups
             .iter_mut()
-            .find(|(group_fs, _)| is_same_filesystem(group_fs.as_ref(), fs.as_ref()))
+            .find(|(group_fs, _)| is_same_filesystem(group_fs.as_ref(), item.fs.as_ref()))
         {
-            pairs.push((path.clone(), name.clone()));
+            pairs.push((item.path.clone(), item.name.clone()));
         } else {
-            groups.push((fs.clone(), vec![(path.clone(), name.clone())]));
+            groups.push((
+                item.fs.clone(),
+                vec![(item.path.clone(), item.name.clone())],
+            ));
         }
     }
     groups
@@ -596,7 +596,7 @@ impl FileJob for RestoreAllItemsJob {
 
 pub struct CopyJob {
     /// コピー対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
-    pub items: Vec<TransferItem>,
+    pub items: Vec<TransferSource>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -673,7 +673,7 @@ impl FileJob for CopyJob {
 
 pub struct MoveJob {
     /// 移動対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
-    pub items: Vec<TransferItem>,
+    pub items: Vec<TransferSource>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,

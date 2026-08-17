@@ -9,7 +9,8 @@
 use super::super::{CopyJob, FileJob, JobContext};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+    FileItem, FileSystem, ProgressInfo, TransferDest, TransferSource, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -149,7 +150,7 @@ fn run_copy(
         transfer_undo: std::cell::RefCell::new(None),
     };
     let job = CopyJob {
-        items: vec![(src, String::new(), src_fs)],
+        items: TransferSource::all_from(vec![src], Vec::new(), &src_fs),
         dest: dest_dir,
         dest_fs,
         hwnd: None,

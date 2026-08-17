@@ -10,7 +10,8 @@ use super::super::{
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+    FileItem, FileSystem, FileType, ProgressInfo, TransferDest, TransferSource, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -45,6 +46,14 @@ impl JobUiDelegate for CountingDelegate {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.choice
     }
+}
+
+/// `(パス, 表示名, 出所 FS)` のタプル列を転送項目列へ直す（テストの読みやすさ用）。
+fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSource> {
+    items
+        .into_iter()
+        .map(|(path, name, fs)| TransferSource { path, name, fs })
+        .collect()
 }
 
 /// ジョブを 1 件実行する（進捗 no-op・キャンセル無し）。
@@ -261,7 +270,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     for is_move in [false, true] {
-        let items = vec![(src.clone(), String::new(), fs.clone())];
+        let items = srcs(vec![(src.clone(), String::new(), fs.clone())]);
         let (res, undo) = if is_move {
             run_job_capture(
                 MoveJob {
@@ -329,10 +338,10 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
     let fs_b_calls = fs_b_inner.calls.clone();
     let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
 
-    let items = vec![
+    let items = srcs(vec![
         (p_native.clone(), String::new(), fs_a.clone()),
         (p_stream.clone(), String::new(), fs_b.clone()),
-    ];
+    ]);
     let job = CopyJob {
         items,
         dest: PathBuf::from("C:\\dest"),
@@ -392,7 +401,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
     src_c.set_read_data(p2.clone(), b"two".to_vec());
     let fs_c: Arc<dyn FileSystem> = Arc::new(src_c);
 
-    let items = vec![(p1, String::new(), fs_b), (p2, String::new(), fs_c)];
+    let items = srcs(vec![(p1, String::new(), fs_b), (p2, String::new(), fs_c)]);
     let job = CopyJob {
         items,
         dest: PathBuf::from("C:\\dest"),
@@ -438,10 +447,10 @@ fn move_deletes_only_copied_items_on_partial_failure() {
     let src_calls = src_inner.calls.clone();
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
-    let items = vec![
+    let items = srcs(vec![
         (ok_item.clone(), String::new(), src_fs.clone()),
         (bad_item.clone(), String::new(), src_fs.clone()),
-    ];
+    ]);
     let job = MoveJob {
         items,
         dest: PathBuf::from("C:\\dest"),
@@ -499,7 +508,7 @@ fn move_does_not_delete_directory_when_child_is_skipped() {
     let src_calls = src_inner.calls.clone();
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
-    let items = vec![(dir.clone(), String::new(), src_fs.clone())];
+    let items = srcs(vec![(dir.clone(), String::new(), src_fs.clone())]);
     let job = MoveJob {
         items,
         dest: PathBuf::from("C:\\dest"),
@@ -565,7 +574,7 @@ fn move_does_not_delete_directory_when_a_link_is_skipped() {
     let src_calls = src_inner.calls.clone();
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
-    let items = vec![(dir.clone(), String::new(), src_fs.clone())];
+    let items = srcs(vec![(dir.clone(), String::new(), src_fs.clone())]);
     let job = MoveJob {
         items,
         dest: PathBuf::from("C:\\dest"),
@@ -649,7 +658,7 @@ fn cross_fs_move_emits_clean_transfer_undo() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
     let job = MoveJob {
-        items: vec![(file.clone(), String::new(), src_fs.clone())],
+        items: srcs(vec![(file.clone(), String::new(), src_fs.clone())]),
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
         hwnd: None,
@@ -705,7 +714,7 @@ fn undo_of_cross_fs_move_restores_and_removes_destination() {
 
     // 逆 move: items は移動先(cloud)、戻し先 dest は元の親(local)。
     let job = MoveJob {
-        items: vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())],
+        items: srcs(vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())]),
         dest: PathBuf::from("C:\\src"),
         dest_fs: local_fs.clone(),
         hwnd: None,
@@ -737,7 +746,7 @@ fn undo_of_cross_fs_move_failure_preserves_destination() {
     let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
 
     let job = MoveJob {
-        items: vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())],
+        items: srcs(vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())]),
         dest: PathBuf::from("C:\\src"),
         dest_fs: local_fs.clone(),
         hwnd: None,
@@ -770,10 +779,10 @@ fn undo_of_cross_fs_move_partial_restore_is_safe() {
     let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
 
     let job = MoveJob {
-        items: vec![
+        items: srcs(vec![
             (ok.clone(), "ok.txt".to_string(), cloud_fs.clone()),
             (bad.clone(), "bad.txt".to_string(), cloud_fs.clone()),
-        ],
+        ]),
         dest: PathBuf::from("C:\\src"),
         dest_fs: local_fs.clone(),
         hwnd: None,
@@ -814,10 +823,10 @@ fn copy_partial_failure_carries_completed_items() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = CopyJob {
-        items: vec![
+        items: srcs(vec![
             (good.clone(), String::new(), src_fs.clone()),
             (bad.clone(), String::new(), src_fs.clone()),
-        ],
+        ]),
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
         hwnd: None,
@@ -850,10 +859,10 @@ fn move_partial_failure_carries_completed_items() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = MoveJob {
-        items: vec![
+        items: srcs(vec![
             (good.clone(), String::new(), src_fs.clone()),
             (bad.clone(), String::new(), src_fs.clone()),
-        ],
+        ]),
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
         hwnd: None,
@@ -889,10 +898,10 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = MoveJob {
-        items: vec![
+        items: srcs(vec![
             (a.clone(), String::new(), src_fs.clone()),
             (b.clone(), String::new(), src_fs.clone()),
-        ],
+        ]),
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
         hwnd: None,

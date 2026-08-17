@@ -137,11 +137,17 @@ pub struct JobContext<'a> {
 `execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
 呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
 
-### per-item FS とグルーピング（#457）
+### per-item FS とグルーピング（#457 / #1644）
 
-`CopyJob` / `MoveJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<(PathBuf, Arc<dyn FileSystem>)>`
-を受け取る。1 ユーザー操作＝1 ジョブを保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に
-扱える（多 FS 選択を生成する UI は別途。当面は全項目同一 FS を入れる運用でも器は活きる）。
+`CopyJob` / `MoveJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<TransferSource>`
+（`{ path（FS 境界形）, name（表示名）, fs（出所 FS） }`）を受け取る。1 ユーザー操作＝1 ジョブを
+保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に扱える。
+
+多 FS の選択を作るのは合成一覧（`pinned://`、将来の `tag://`）で、UI 側の解決は
+`FileOperationController::selection_transfer_sources` に閉じている（#1644。詳細は
+[listview.md](../specs/ui/listview.md) の内部 D&D の節）。全項目が同一 FS の呼び出し元
+（通常の一覧・ツリー・`CF_HDROP`）は `TransferSource::all_from` で組み立てる——**入口は 1 つ**で、
+単一 FS 用の別 API は持たない。
 
 `execute()` は items を出所 FS の **インスタンス同一性**（`is_same_filesystem` = `Arc::ptr_eq`）で
 グループ化し、グループ単位で次のいずれかへ振り分ける。
@@ -253,7 +259,8 @@ pub trait JobUiDelegate: Send + Sync {
 ## JobManager
 
 ```rust
-let id: Option<JobId> = job_manager.request_copy_items(srcs, names, src_fs, dst, dest_fs, hwnd);
+let items = TransferSource::all_from(srcs, names, &src_fs); // 混在なら自前で組む（#1644）
+let id: Option<JobId> = job_manager.request_copy_items(items, dst, dest_fs, hwnd);
 let status: Option<JobStatus> = job_manager.job_status(id);
 ```
 
