@@ -2871,7 +2871,7 @@ impl FileOperationController {
     /// `src.parent()` から複製先を導出するため）。自己包含にならないのでエラーもトーストも
     /// 出ずに完走し、複製物はカレントの一覧に現れない（#1103）。
     ///
-    /// [`Pane::get_selected_file_items`]: crate::presentation::components::Pane::get_selected_file_items
+    /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
     /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
     /// [`duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {

@@ -195,6 +195,20 @@ fn report_item_progress(ctx: &JobContext, total: usize, processed: usize, path: 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    report_named_item_progress(ctx, total, processed, current_item_name);
+}
+
+/// 表示名が分かっている場合の [`report_item_progress`]（#1427）。
+///
+/// パスから名前を導けない FS があるため、呼び出し側が実名を持っているならそれを使う
+/// ——フラット ID のクラウド（Google Drive / Box）では `file_name()` が file id になり、
+/// 進捗ダイアログに `1a2B3c…` と出る。
+fn report_named_item_progress(
+    ctx: &JobContext,
+    total: usize,
+    processed: usize,
+    current_item_name: String,
+) {
     (ctx.progress)(ProgressInfo {
         total_items: total,
         processed_items: processed,
@@ -834,7 +848,7 @@ impl FileJob for DuplicateJob {
                 cancelled = true;
                 break;
             }
-            report_item_progress(ctx, total, i, &item.source);
+            report_named_item_progress(ctx, total, i, item.display_name.clone());
             match w.duplicate_item(&item.source, &self.dest_dir, &item.new_name, self.hwnd) {
                 // 生成物のパスは合成する——`duplicate_item` は実パスを返さない。名前は
                 // 解決済みで衝突しないので、`dest_dir` との結合で一意に定まる。`join_child`
@@ -865,10 +879,13 @@ impl FileJob for DuplicateJob {
         if cancelled {
             return Err(AppError::OperationCancelled);
         }
-        match (skipped.is_empty(), created.is_empty()) {
-            (true, _) => Ok(()),
-            (false, true) => Err(first_error.unwrap_or(AppError::Unsupported)),
-            (false, false) => Err(AppError::ItemsNotTransferred(
+        // `first_error` が `Some` であることと `skipped` が非空であることは同値（同じ腕で積む）。
+        // ここを `skipped.is_empty()` で分岐すると、到達しない「エラーが無いのに失敗」の枝を
+        // 埋めることになる。
+        match first_error {
+            None => Ok(()),
+            Some(e) if created.is_empty() => Err(e),
+            Some(_) => Err(AppError::ItemsNotTransferred(
                 crate::domain::error::summarize_names(skipped),
             )),
         }
@@ -938,7 +955,7 @@ impl FileJob for DuplicateNameResolveJob {
         // ジョブが残りの往復を最後まで続けてしまう（既存の複製が多いフォルダーで連打・移動を
         // すると、捨てた解決の同期 HTTP が新しい解決と重なる）。キャンセル後は「空いている」と
         // 答えて探索を打ち切り、結果はこの直後の確認で捨てる。複数選択（#1427）では項目数だけ
-        // 探索が伸びるので、確認の粒度が効くのは単一のときより効く。
+        // 往復が伸びるので、この粒度の確認は単一のときより効く。
         let display_names: Vec<String> = req.items.iter().map(|(_, name)| name.clone()).collect();
         let unique_names = resolve_duplicate_names(&display_names, |n| {
             !cancelled() && name_exists(req.fs.as_ref(), &req.dest_dir, n)
