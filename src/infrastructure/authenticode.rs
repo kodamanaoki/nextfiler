@@ -68,7 +68,13 @@ pub struct AuthenticodeVerifier;
 
 /// 検証で Win32 へ渡す UTF-16（NUL 終端）を組む。途中に NUL があるパスは `None`。
 ///
-/// `MAX_PATH`(260) 超でも通るよう [`win32_path::file_api_wide`] を通す（#1327）。ここは
+/// 相手は一覧から手にしている実在の項目なので [`win32_path::existing_item_wide`] を通す
+/// （#1327 の長パスと #1727 の異常名を同時に満たす）。既定の変換だと `C:\dir\dot.` は通常
+/// 名前空間で `C:\dir\dot` に解決されるので、隣に署名済みの `dot` が在ると**その署名を
+/// この項目のものとして報告する**——書き込みではないぶん静かだが、誤報は「署名を確かめた」と
+/// いう画面の結論そのものを裏切る。
+///
+/// `MAX_PATH`(260) 超でも通るよう verbatim 形にする（#1327）。ここは
 /// `CreateFileW`（kernel32）と `WinVerifyTrust`（wintrust）の両方へ同じバッファが行くが、
 /// **wintrust も `\\?\` を受け付ける**ことを実測で確かめてある——`WTD_CHOICE_FILE`
 /// （`a_signed_system_binary_yields_signer_chain_and_timestamp`）と `WTD_CHOICE_CATALOG`
@@ -81,7 +87,7 @@ fn verification_wide(path: &Path) -> Option<Vec<u16>> {
     if path.as_os_str().encode_wide().any(|u| u == 0) {
         return None;
     }
-    Some(win32_path::file_api_wide(path))
+    Some(win32_path::existing_item_wide(path))
 }
 
 impl SignatureVerifier for AuthenticodeVerifier {
@@ -831,6 +837,70 @@ mod tests {
         );
     }
 
+    /// 異常名のファイルの署名検証が**隣の項目**を見ないこと（#1727）。
+    ///
+    /// 既定の変換だと `C:\dir\sig.` は通常名前空間で `C:\dir\sig` に解決される。隣が在れば
+    /// `CreateFileW` も `WinVerifyTrust` も**成功して隣の署名を報告する**——書き込みではない
+    /// ぶん静かだが、「この実行ファイルは署名されている」という結論そのものが別のファイルの
+    /// ものになる。
+    ///
+    /// **署名済みの側を異常名にする。** 逆（異常名＝未署名）だけだと、`\\?\` 付きの異常名で
+    /// wintrust が開けなかった場合も「未署名」に見えて合格してしまう。署名済みを異常名側に
+    /// 置けば、報告が出ること自体が**verbatim + 異常名で署名を読めた**ことの裏取りになる。
+    /// 逆向き（未署名の異常名が隣の署名を借りない）も同じ材料の対で見る。
+    #[test]
+    fn signature_verification_does_not_look_at_the_normalized_neighbour() {
+        use crate::tests::abnormal_names as fixture;
+
+        let source = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
+        if !source.exists() {
+            return;
+        }
+
+        // 署名済みが異常名 / 未署名が隣。
+        let dir = tempfile::tempdir().unwrap();
+        let neighbour = dir.path().join("sig");
+        std::fs::write(&neighbour, b"not a signed binary").expect("隣を作れること");
+        let odd = fixture::create_file(dir.path(), "sig.");
+        std::fs::copy(source, win32_path::exact_path(&odd)).expect("異常名へ複製できること");
+
+        let report = AuthenticodeVerifier.verify(&odd).unwrap();
+        assert!(
+            report.trust.has_signature(),
+            "異常名の側の署名を読めていない（隣の未署名ファイルを見ている）: {:?}",
+            report.trust
+        );
+        let odd_id = AuthenticodeVerifier
+            .identity(&odd)
+            .expect("異常名でも目印を撮れること");
+        let neighbour_id = AuthenticodeVerifier
+            .identity(&neighbour)
+            .expect("隣の目印も撮れること");
+        assert_ne!(odd_id, neighbour_id, "隣と同じ実体を撮ってはいけない");
+
+        // 逆向き: 未署名が異常名 / 署名済みが隣。隣の署名をこの項目のものとして報告しない。
+        let dir = tempfile::tempdir().unwrap();
+        let neighbour = dir.path().join("sig");
+        std::fs::copy(source, &neighbour).expect("隣へ複製できること");
+        let odd = fixture::create_file(dir.path(), "sig.");
+        std::fs::write(win32_path::exact_path(&odd), b"not a signed binary").expect("write");
+
+        assert!(
+            AuthenticodeVerifier
+                .verify(&neighbour)
+                .unwrap()
+                .trust
+                .has_signature(),
+            "材料の裏取り: 隣は署名済みであること"
+        );
+        let report = AuthenticodeVerifier.verify(&odd).unwrap();
+        assert!(
+            !report.trust.has_signature(),
+            "隣の署名をこの項目のものとして報告してはいけない: {:?}",
+            report.trust
+        );
+    }
+
     /// 実在しないファイルの目印は撮れない（＝呼び出し側は「確かめられない」扱いにする）。
     #[test]
     fn a_missing_file_has_no_identity() {
@@ -846,9 +916,9 @@ mod tests {
         use crate::infrastructure::filetime_utils::system_time_to_filetime;
         use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, SetFileTime};
 
-        // 被テスト側と同じ変換を通す。ここだけ通常形式にすると、長パスの材料を使う検査が
-        // 「実装の穴」ではなく**ヘルパーの都合**で落ちる（#1327）。
-        let wide = win32_path::file_api_wide(path);
+        // 被テスト側と同じ変換を通す。ここだけ通常形式にすると、長パス（#1327）や異常名
+        // （#1727）の材料を使う検査が「実装の穴」ではなく**ヘルパーの都合**で落ちる。
+        let wide = win32_path::existing_item_wide(path);
         let ft = system_time_to_filetime(time).unwrap();
         unsafe {
             let handle = CreateFileW(

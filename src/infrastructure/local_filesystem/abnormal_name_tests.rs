@@ -834,3 +834,331 @@ fn shell_api_cannot_address_abnormal_names() {
         );
     }
 }
+
+/// 属性を**名前そのものを指す形で**読む（測定側。#1727）。
+///
+/// 被テスト側と同じ入口（`get_item`）で測ると、両方が同時に隣を向いたときに気付けない。
+/// 材料づくりと同じ `exact_path` 経由で読む。
+fn attributes_of(path: &std::path::Path) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(win32_path::exact_path(path))
+        .unwrap_or_else(|e| panic!("{path:?} の属性を読めない: {e}"))
+        .file_attributes()
+}
+
+/// 更新日時を**名前そのものを指す形で**読む（測定側。#1727）。
+fn modified_of(path: &std::path::Path) -> std::time::SystemTime {
+    std::fs::symlink_metadata(win32_path::exact_path(path))
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|e| panic!("{path:?} の更新日時を読めない: {e}"))
+}
+
+/// 更新日時を**名前そのものを指す形で**書く（材料づくり。#1727）。
+///
+/// 被テスト側（`update_timestamps`）で材料を作ると、その実装が隣を向いたまま読み側も隣を
+/// 向いていれば辻褄が合ってしまう。
+fn set_modified(path: &std::path::Path, time: std::time::SystemTime) {
+    let file = std::fs::File::options()
+        .write(true)
+        .open(win32_path::exact_path(path))
+        .unwrap_or_else(|e| panic!("{path:?} を開けない: {e}"));
+    file.set_times(std::fs::FileTimes::new().set_modified(time))
+        .unwrap_or_else(|e| panic!("{path:?} の更新日時を書けない: {e}"));
+}
+
+/// ファイル検証の 1 行が**同じ実体**を指すこと（#1727 / #1728。PR#1738 のレビュー指摘 P2）。
+///
+/// `FileHashJob::hash_one` はハッシュを `FileSystem::open_read` から、署名と実体の目印を
+/// `SignatureVerifier` から取り、それを 1 行として並べる。`open_read` だけ通常名前空間の
+/// ままにすると、`dot.` の行は**隣の `dot` のハッシュとこの項目の署名**という、どのファイルにも
+/// 対応しない行になる。しかも `identity` は前後とも異常名側で一致するので、検証中の差し替えを
+/// 見張る既存のガードも素通りする。
+///
+/// 材料は**署名済みを異常名側**に置く（`kernel32.dll` の複製）。隣を未署名にしておけば、
+/// 「読めた中身が署名済みバイナリと同じ」ことと「署名が読めた」ことの両方が同じ実体を
+/// 指した証拠になる。
+#[test]
+fn hash_and_signature_come_from_the_same_file_for_abnormal_names() {
+    use crate::application::file_signature::SignatureVerifier;
+    use crate::infrastructure::authenticode::AuthenticodeVerifier;
+    use std::io::Read;
+
+    let source = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
+    if !source.exists() {
+        eprintln!("署名済みの材料が無い環境（未検証で通す）");
+        return;
+    }
+    let tmp = TempDir::new().expect("temp dir");
+    let neighbour = tmp.path().join("sig");
+    std::fs::write(&neighbour, b"not a signed binary").expect("隣を作れること");
+    let odd = fixture::create_file(tmp.path(), "sig.");
+    std::fs::copy(source, win32_path::exact_path(&odd)).expect("異常名へ複製できること");
+
+    let fs = LocalFileSystem::new();
+    let mut hashed = Vec::new();
+    fs.open_read(&odd)
+        .expect("異常名を読めること")
+        .read_to_end(&mut hashed)
+        .expect("読み切れること");
+    let expected = std::fs::read(win32_path::exact_path(&odd)).expect("実体を読めること");
+    assert_eq!(
+        hashed.len(),
+        expected.len(),
+        "ハッシュの元が隣のファイルになっている（隣は {} バイト）",
+        std::fs::metadata(&neighbour).map(|m| m.len()).unwrap_or(0)
+    );
+    assert_eq!(hashed, expected, "読めた中身が実体と一致すること");
+
+    // 同じ行に載る署名側も同じ実体であること。
+    let report = AuthenticodeVerifier
+        .verify(&odd)
+        .expect("署名を検証できること");
+    assert!(
+        report.trust.has_signature(),
+        "署名側が隣（未署名）を見ている: {:?}",
+        report.trust
+    );
+    assert_ne!(
+        AuthenticodeVerifier.identity(&odd),
+        AuthenticodeVerifier.identity(&neighbour),
+        "目印が隣と同じ実体を指してはいけない"
+    );
+}
+
+/// 書き込み側（`open_write`）も隣を掴まないこと（#1727 / #1728）。
+///
+/// 宛先が `dot.` のとき通常形式のままだと**隣の `dot` を truncate して書く**。転送はエラーに
+/// ならないので、症状は「コピーしたのに中身が違う」ではなく「関係ないファイルが壊れる」。
+#[test]
+fn open_write_does_not_truncate_the_normalized_neighbour() {
+    use std::io::Write;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let neighbour = tmp.path().join("dot");
+    std::fs::write(&neighbour, b"neighbour payload").expect("隣を作れること");
+    let odd = tmp.path().join("dot."); // まだ作らない（新規作成の経路を見る）
+
+    let fs = LocalFileSystem::new();
+    fs.open_write(&odd, None, None, None)
+        .expect("異常名の宛先を開けること")
+        .write_all(b"mine")
+        .expect("書けること");
+
+    assert_eq!(
+        std::fs::read(&neighbour).expect("隣を読めること"),
+        b"neighbour payload",
+        "隣の中身が書き換わってはいけない"
+    );
+    assert_eq!(
+        std::fs::read(win32_path::exact_path(&odd)).expect("異常名を読めること"),
+        b"mine",
+        "狙った側に書かれること"
+    );
+}
+
+/// `target` を **cwd からの相対パス**（先頭が `..`）で表す。別ドライブなら `None`。
+///
+/// cwd は書き換えない（プロセス全体の状態なので、並行して走る他のテストを巻き込む）。
+/// 材料は `%TEMP%` に置いたまま、**そこを指す相対パスを組み立てる**ことで、一覧が相対パスを
+/// 返す状態（`list_directory(Path::new(".."))`）と同じ入力を作る。
+fn relative_from_cwd(target: &Path) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut c = cwd.components().peekable();
+    let mut t = target.components().peekable();
+    // プレフィックス（ドライブ）が違うと相対では表せない。
+    if c.peek() != t.peek() {
+        return None;
+    }
+    while c.peek().is_some() && c.peek() == t.peek() {
+        c.next();
+        t.next();
+    }
+    let mut rel = PathBuf::new();
+    for _ in c {
+        rel.push("..");
+    }
+    for comp in t {
+        rel.push(comp);
+    }
+    Some(rel)
+}
+
+/// 一覧が返す**相対パス**の実体を、属性変更・日時の読み書きが保つこと
+/// （#1727 / PR#1738 のレビュー指摘 P2）。
+///
+/// `list_directory` はプレフィックスを持たない相対パス（`..\name`）をそのまま `FileItem.path`
+/// に載せる（`.` / `..` は cwd 基準という意味を持つため正規化しない）。この形のパスを
+/// `normalize_path_buf` へ通すと**先頭の `..` が黙って消え**、`..\name` が cwd 直下の `name`
+/// に化ける——親の項目を変えるつもりで、まったく別の場所を触る。
+///
+/// 異常名の側も対で見る。相対のままだと `exact_wide` は verbatim 化できず（相対パスには
+/// 起点が無い）、隣の `dot` を掴んだままになる。cwd へアンカーしてから正規化することで
+/// 初めて、相対パスでも救済が効く。
+#[test]
+fn item_changes_keep_relative_paths_pointing_at_the_same_item() {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let plain = tmp.path().join("plain.txt");
+    std::fs::write(&plain, b"x").expect("write");
+    let neighbour = tmp.path().join("dot");
+    std::fs::write(&neighbour, b"x").expect("write");
+    let odd = fixture::create_file(tmp.path(), "dot.");
+
+    let (Some(rel_plain), Some(rel_odd)) = (relative_from_cwd(&plain), relative_from_cwd(&odd))
+    else {
+        eprintln!("cwd と %TEMP% が別ドライブのためこのテストは成立しない（未検証で通す）");
+        return;
+    };
+    assert!(
+        rel_plain.starts_with(".."),
+        "先頭が `..` の相対パスになっていること: {rel_plain:?}"
+    );
+
+    let fs = LocalFileSystem::new();
+
+    // 通常名: 相対パスの実体を保つこと（`..` が消えると不在のパスになり失敗する）。
+    fs.set_attributes(&rel_plain, FILE_ATTRIBUTE_HIDDEN.0)
+        .unwrap_or_else(|e| panic!("相対パスで属性を変更できること: {e}"));
+    assert!(
+        attributes_of(&plain) & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+        "相対パスで指した項目が隠しになること"
+    );
+
+    // 異常名: 相対パスでも隣を巻き込まないこと。
+    let neighbour_before = attributes_of(&neighbour);
+    fs.set_attributes(&rel_odd, FILE_ATTRIBUTE_HIDDEN.0)
+        .unwrap_or_else(|e| panic!("相対パスで異常名の属性を変更できること: {e}"));
+    assert_eq!(
+        attributes_of(&neighbour),
+        neighbour_before,
+        "隣の `dot` の属性が変わってはいけない"
+    );
+    assert!(
+        attributes_of(&odd) & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+        "狙った `dot.` が隠しになること"
+    );
+
+    // 日時も同じ入口を通る（読み・書きの両方）。
+    let wanted = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_400_000_000);
+    let neighbour_mtime = modified_of(&neighbour);
+    fs.update_timestamps(&rel_odd, None, Some(wanted), None, None)
+        .unwrap_or_else(|e| panic!("相対パスで日時を変更できること: {e}"));
+    assert_eq!(
+        modified_of(&neighbour),
+        neighbour_mtime,
+        "隣の `dot` の更新日時が変わってはいけない"
+    );
+    assert_eq!(
+        modified_of(&odd),
+        wanted,
+        "狙った `dot.` の日時が変わること"
+    );
+    assert_eq!(
+        fs.read_timestamps(&rel_odd)
+            .expect("相対パスで日時を読めること")
+            .modified,
+        Some(wanted),
+        "読み側も相対パスの実体を保つこと"
+    );
+}
+
+/// 属性変更が**隣の項目**を書き換えないこと（#1727）。
+///
+/// 既定の変換だと `SetFileAttributesW(r"…\dot.")` は通常名前空間で `dot` に解決され、
+/// **`Ok(())` を返して隣を隠しにする**（実測: 前 `dot=0x20 dot.=0x20` → 後
+/// `dot=0x2 dot.=0x20`）。削除・リネーム（#1706）と同型だが、消えないぶん気付けない。
+/// だから検査は「狙った側が変わった」と「隣が変わっていない」を**対で**置く。
+#[test]
+fn set_attributes_changes_the_abnormal_item_not_the_neighbour() {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    let fs = LocalFileSystem::new();
+    for (abnormal, neighbour) in [("dot.", "dot"), ("space ", "space")] {
+        let tmp = TempDir::new().expect("temp dir");
+        let plain = tmp.path().join(neighbour);
+        std::fs::write(&plain, b"x").expect("create neighbour");
+        let odd = fixture::create_file(tmp.path(), abnormal);
+        let neighbour_before = attributes_of(&plain);
+
+        fs.set_attributes(&odd, FILE_ATTRIBUTE_HIDDEN.0)
+            .unwrap_or_else(|e| panic!("{abnormal:?} の属性を変更できること: {e}"));
+
+        assert_eq!(
+            attributes_of(&plain),
+            neighbour_before,
+            "隣の {neighbour:?} の属性が変わってはいけない"
+        );
+        assert!(
+            attributes_of(&odd) & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+            "狙った {abnormal:?} が隠しになること（実際の属性は {:#x}）",
+            attributes_of(&odd)
+        );
+    }
+}
+
+/// 日時変更が**隣の項目**を書き換えないこと（#1727）。
+///
+/// 属性と同じ形で、`CreateFileW` が隣を開いて `SetFileTime` が隣に効く。日時は一覧の列に
+/// 出るだけなので、変わったことに気付く手がかりがさらに少ない。
+#[test]
+fn update_timestamps_writes_the_abnormal_item_not_the_neighbour() {
+    use std::time::{Duration, SystemTime};
+
+    let fs = LocalFileSystem::new();
+    for (abnormal, neighbour) in [("dot.", "dot"), ("space ", "space")] {
+        let tmp = TempDir::new().expect("temp dir");
+        let plain = tmp.path().join(neighbour);
+        std::fs::write(&plain, b"x").expect("create neighbour");
+        let odd = fixture::create_file(tmp.path(), abnormal);
+        let neighbour_before = modified_of(&plain);
+        let wanted = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+
+        fs.update_timestamps(&odd, None, Some(wanted), None, None)
+            .unwrap_or_else(|e| panic!("{abnormal:?} の日時を変更できること: {e}"));
+
+        assert_eq!(
+            modified_of(&plain),
+            neighbour_before,
+            "隣の {neighbour:?} の更新日時が変わってはいけない"
+        );
+        assert_eq!(
+            modified_of(&odd),
+            wanted,
+            "狙った {abnormal:?} の更新日時が変わること"
+        );
+    }
+}
+
+/// 日時の**読み取り**も隣を見ないこと（#1727）。
+///
+/// `read_timestamps` はダイアログの初期値と **Undo の旧値**の供給元
+/// （`FilePropertiesController::capture_old_timestamps`）。ここが隣を読むと、書き側を直した
+/// 後は**隣の旧日時が狙った項目へ書き戻される**——直す前は読み書きとも隣だったので往復だけは
+/// 辻褄が合っていた。片側だけ直すと壊れる組み合わせなので、書き側と対で置く。
+#[test]
+fn read_timestamps_reads_the_abnormal_item_not_the_neighbour() {
+    use std::time::{Duration, SystemTime};
+
+    let fs = LocalFileSystem::new();
+    for (abnormal, neighbour) in [("dot.", "dot"), ("space ", "space")] {
+        let tmp = TempDir::new().expect("temp dir");
+        let plain = tmp.path().join(neighbour);
+        std::fs::write(&plain, b"x").expect("create neighbour");
+        let odd = fixture::create_file(tmp.path(), abnormal);
+
+        let neighbour_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let odd_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_200_000_000);
+        set_modified(&plain, neighbour_time);
+        set_modified(&odd, odd_time);
+
+        let got = fs
+            .read_timestamps(&odd)
+            .unwrap_or_else(|e| panic!("{abnormal:?} の日時を読めること: {e}"));
+        assert_eq!(
+            got.modified,
+            Some(odd_time),
+            "狙った {abnormal:?} の更新日時を返すこと（隣の {neighbour:?} は {neighbour_time:?}）"
+        );
+    }
+}

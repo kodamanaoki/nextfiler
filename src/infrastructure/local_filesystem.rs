@@ -144,8 +144,12 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
+    /// 相手は一覧から手にしている実在の項目なので、他の項目単位の操作と同じ入口を通す
+    /// （#1727 / #1728）。`std::fs` に通常形式のまま渡すと `dot.` は隣の `dot` を開く——
+    /// **エラーにならず隣の中身が読める**ので、FS 跨ぎコピーは隣のデータを宛先へ書き、
+    /// ファイル検証は隣のハッシュをこの項目の署名と並べて表示する（PR#1738 のレビュー P2）。
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        let file = std::fs::File::open(path).map_err(AppError::Io)?;
+        let file = std::fs::File::open(crud::resolved_item_path(path)).map_err(AppError::Io)?;
         Ok(Box::new(file))
     }
 
@@ -425,7 +429,10 @@ impl WritableFileSystem for LocalFileSystem {
         _cancellation_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         // Create a new file or truncate existing
-        let file = std::fs::File::create(path).map_err(AppError::Io)?;
+        // 読み側（`open_read`）と同じ入口を通す（#1727 / #1728）。通常形式のままだと、宛先が
+        // `dot.` のとき**隣の `dot` を truncate して書く**——書いた先が違うので転送は成功に
+        // 見えるのに、利用者のファイルが 1 つ壊れる。
+        let file = std::fs::File::create(crud::resolved_item_path(path)).map_err(AppError::Io)?;
         Ok(Box::new(file))
     }
 }
