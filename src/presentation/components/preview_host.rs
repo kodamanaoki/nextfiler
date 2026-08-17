@@ -30,10 +30,10 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::IPreviewHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOTOWNER, GWLP_USERDATA,
-    GetAncestor, GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_VISIBLE,
+    GetAncestor, GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MoveWindow,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
