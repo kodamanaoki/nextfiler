@@ -2973,21 +2973,17 @@ impl FileOperationController {
         // 生成物のパスはジョブが `join_child(dest_dir, new_name)` で組み、実績として完了通知に
         // 載せる（`Duplicate` レコードはそれを見て確定する）。ここで先に合成して記録しないのは、
         // 複数選択では 1 件ずつ独立に成否が決まり、投入時点では何が作られるか決まらないため。
-        let pending = crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
-            fs: payload.fs.clone(),
-            dest_dir: payload.dest_dir.clone(),
-            items: items.clone(),
-        };
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
+                fs: payload.fs.clone(),
+                dest_dir: payload.dest_dir.clone(),
+                items: items.clone(),
+            };
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardDuplicate(pending)),
             |jm| {
-                jm.request_duplicate_items(
-                    items,
-                    payload.dest_dir,
-                    payload.fs,
-                    Some(window.into()),
-                )
+                jm.request_duplicate_items(items, payload.dest_dir, payload.fs, Some(window.into()))
             },
         );
         LayoutController::restore_focus(state);

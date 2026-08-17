@@ -1550,17 +1550,15 @@ mod tests {
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
             items: names
                 .iter()
-                .map(
-                    |name| crate::application::job_manager::DuplicateItem {
-                        source: PathBuf::from(format!("{CLOUD_DIR}/{name}")),
-                        display_name: name.to_string(),
-                        new_name: format!(
-                            "{}~1.{}",
-                            name.rsplit_once('.').unwrap().0,
-                            name.rsplit_once('.').unwrap().1
-                        ),
-                    },
-                )
+                .map(|name| crate::application::job_manager::DuplicateItem {
+                    source: PathBuf::from(format!("{CLOUD_DIR}/{name}")),
+                    display_name: name.to_string(),
+                    new_name: format!(
+                        "{}~1.{}",
+                        name.rsplit_once('.').unwrap().0,
+                        name.rsplit_once('.').unwrap().1
+                    ),
+                })
                 .collect(),
             dest_dir: PathBuf::from(CLOUD_DIR),
             fs,
@@ -1657,9 +1655,7 @@ mod tests {
     }
 
     /// 解決ジョブが 1 件通知するまで待ち、その項目の `(表示名, 解決名)` を返す。
-    fn wait_for_resolved_items(
-        notifier: &CapturingDuplicateNameNotifier,
-    ) -> Vec<(String, String)> {
+    fn wait_for_resolved_items(notifier: &CapturingDuplicateNameNotifier) -> Vec<(String, String)> {
         crate::tests::wait::until(
             || !notifier.0.lock().unwrap().is_empty(),
             "複製の一意名解決の完了通知",

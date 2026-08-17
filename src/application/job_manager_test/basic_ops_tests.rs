@@ -589,7 +589,10 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
         .collect();
     assert_eq!(
         created,
-        vec![format!("{CLOUD_DIR}/a~1.txt"), format!("{CLOUD_DIR}/b~1.txt")],
+        vec![
+            format!("{CLOUD_DIR}/a~1.txt"),
+            format!("{CLOUD_DIR}/b~1.txt")
+        ],
         "FS 境界のパスは `/` で組み立てるべき"
     );
     let sources: Vec<&PathBuf> = info.items.iter().map(|(src, _)| src).collect();
@@ -628,7 +631,10 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
 
     assert_eq!(fs.get_calls().len(), 2, "失敗した次の項目も試みること");
     let completions = notifier.completions.lock().unwrap();
-    let err = completions[0].1.as_ref().expect_err("部分失敗は Err で返す");
+    let err = completions[0]
+        .1
+        .as_ref()
+        .expect_err("部分失敗は Err で返す");
     assert_eq!(
         err,
         &crate::domain::error::AppError::ItemsNotTransferred("a.txt".to_string()).to_string(),

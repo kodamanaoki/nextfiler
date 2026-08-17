@@ -2486,7 +2486,8 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
         };
-        let record = build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
+        let record =
+            build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
         match record {
             OperationRecord::Duplicate { items, .. } => {
                 assert_eq!(items.len(), 1, "作れた分だけを記録すること");
@@ -2791,7 +2792,10 @@ mod tests {
         crate::tests::wait::until(
             || {
                 fs.get_calls().iter().any(|c| {
-                    matches!(c, crate::tests::mocks::file_system_mock::CallLog::DeleteItems(_))
+                    matches!(
+                        c,
+                        crate::tests::mocks::file_system_mock::CallLog::DeleteItems(_)
+                    )
                 })
             },
             "複製の Undo による削除ジョブ",
