@@ -1326,6 +1326,12 @@ impl FileOperationController {
 
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
         let active_index = state.ui.pane_manager.active_pane_index();
+        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
+        // 「ルートは転送できません」を出さないため。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
         // ルート自体はコピー/移動できない（Explorer 準拠, #656 / #1164）。ドライブ（`C:\`）に
         // 加え、クラウドサービスのルート（ツリーの「Dropbox」ノード等）とセクション見出しも
         // 対象。ここで止めないと FS へ「親のないパス」がそのまま渡り、生の API エラーになる
@@ -1341,7 +1347,9 @@ impl FileOperationController {
             return;
         }
         // 対象と出所 FS は項目ごとに一組で決める（#1545 / #1644）。合成一覧ではローカルと
-        // クラウドが混在しうるので、ここで per-item に解決しておく。
+        // クラウドが混在しうるので、ここで per-item に解決しておく。**ルート判定の後**に置く
+        // ——解決はルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）
+        // ので、どのみち弾く対象のためにそれを起こさない。
         let Some(sources) = Self::selection_transfer_sources(state) else {
             // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧なら
             // そのピンのサービスを解決できない #1644）。どちらも同じ案内で正しい。
@@ -1353,10 +1361,6 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        if sources.is_empty() {
-            LayoutController::restore_focus(state);
-            return;
-        }
         // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
         // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
         // **1 つでも**書き込み不可があれば止める——消せない項目が混ざった選択は、選択全体
