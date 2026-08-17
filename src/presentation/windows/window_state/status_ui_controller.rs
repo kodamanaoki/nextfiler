@@ -534,10 +534,12 @@ impl StatusUiController {
                 FocusedPane::ListView => writable,
                 FocusedPane::TreeView => true,
             },
-            // 合成一覧（#1644）。項目の FS はカレント（読み取り専用のセクション疑似 FS）では
+            // 横断集約一覧（#1644）。項目の FS はカレント（読み取り専用のセクション疑似 FS）では
             // ないので、`target_writable` が偽でも移動できる。ツリーと同じ「一致が確定しない
             // ときは真のまま通す」扱いにするための材料で、判定はパスの形だけを見る。
-            synthetic_listing: crate::application::navigator::is_synthetic_listing(
+            // 検索結果は含めない——あちらの対象 FS はペインの `SearchFileSystem` そのもので、
+            // `target_writable` が既に正しく答えている。
+            cross_fs_listing: crate::application::navigator::is_cross_fs_listing(
                 pane.get_current_path(),
             ),
             has_parent: pane.get_current_path().parent().is_some(),

@@ -11,7 +11,9 @@ mod sharing_url_resolver;
 pub use ancestry::ancestor_chain;
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
-pub use item_location::{is_synthetic_listing, item_canonical_url, item_identity_key};
+pub use item_location::{
+    is_cross_fs_listing, is_synthetic_listing, item_canonical_url, item_identity_key,
+};
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
 pub use scheme_registry::{

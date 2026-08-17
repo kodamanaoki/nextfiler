@@ -1219,8 +1219,10 @@ impl FileOperationController {
     /// 引く（#1545）。アクティブペインの現在 FS を返すと、ペインとツリーが別の場所を指して
     /// いる組み合わせで別 FS へ転送を投げることになる。
     ///
-    /// 通常の一覧は従来どおり全項目にペインの現在 FS を配る。**合成一覧（`pinned://`、
-    /// 将来の `tag://`）だけ**が項目ごとの解決を要する——項目は別々の場所の実体を指しており、
+    /// 通常の一覧は従来どおり全項目にペインの現在 FS を配る。**横断集約一覧（`pinned://`、
+    /// 将来の `tag://`）だけ**が項目ごとの解決を要する（`is_cross_fs_listing`）——検索結果は
+    /// 合成一覧だが基底 FS が 1 つなので**ここには含めない**（含めると、ごみ箱基点の検索 #1586 や
+    /// アーカイブ基点の検索で、項目パスから引いた別の FS へすり替わる）。項目は別々の場所の実体を指しており、
     /// ペインの現在 FS（読み取り専用のセクション疑似 FS）をソースにすると `get_item` /
     /// 再帰列挙が必ず失敗する。以前はローカルピン（全項目が絶対パス）だけを共有ローカル FS へ
     /// 付け替え、クラウドピンが 1 つでも混ざれば選択全体を転送不可にしていた。
@@ -1254,16 +1256,16 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
-        if crate::application::navigator::is_synthetic_listing(&current) {
-            return Self::synthetic_listing_sources(state, items);
+        if crate::application::navigator::is_cross_fs_listing(&current) {
+            return Self::cross_fs_listing_sources(state, items);
         }
         let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         let (paths, names) = unzip_items(items);
         Some(TransferSource::all_from(paths, names, &fs))
     }
 
-    /// 合成一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
-    fn synthetic_listing_sources(
+    /// 横断集約一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
+    fn cross_fs_listing_sources(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
     ) -> Option<Vec<TransferSource>> {
