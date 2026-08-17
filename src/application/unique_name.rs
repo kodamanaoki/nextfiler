@@ -24,7 +24,7 @@
 //! [`FileSystem::exists`]: crate::domain::file_system::FileSystem::exists
 //! [`WritableFileSystem::resolve_existing`]: crate::domain::file_system::WritableFileSystem::resolve_existing
 
-use crate::domain::file_system::FileSystem;
+use crate::domain::file_system::{FileSystem, NameEquivalence};
 use crate::domain::fs_boundary_path::join_child;
 use std::path::Path;
 
@@ -88,6 +88,46 @@ where
         unique_name = format!("{}~{}{}", base_name, counter, extension);
     }
     unique_name
+}
+
+/// 複数項目の複製名をまとめて解決する（#1427）。`display_names` と同順・同数で返す。
+///
+/// [`resolve_duplicate_name`] を 1 件ずつ呼ぶだけでは**バッチの中で名前がぶつかる**。判定は
+/// 生成より前に全件走るので、`foo.txt` と `foo~1.txt` を同時に複製すると（`foo~1.txt` は
+/// 実在するので）前者は `foo~2.txt`、後者も連番を引き継いで `foo~2.txt` になり、同じ名前を
+/// 2 つ投入することになる。ここで返した名前を確保集合に積み、次の項目の `exists` に織り込む
+/// ことで塞ぐ。
+///
+/// **確保集合の照合は `equivalence` で畳む**（PR#1744 レビュー P2）。生の文字列で比べると、
+/// 既存名の判定（[`name_exists`] → FS 側の探索）が [`NameEquivalence`] に従うのと食い違う。
+/// Box（`IgnoreCaseAndAccents`）で `foo.txt` と `FOO~1.txt` を同時に選ぶと、前者は既存の
+/// `FOO~1.txt` を避けて `foo~2.txt` になるのに、後者は確保済みの `foo~2.txt` を見落として
+/// `FOO~2.txt` を返す——Box 上では同じ名前なので、後から作るほうが失敗する。バッチ内重複を
+/// キーで畳むのは一括リネーム（[`build_plan`]）・分割（[`split_plan`]）と同じ規約。
+///
+/// 確保集合を先に見るのは短絡のため——`exists` はクラウド FS で同期 HTTP になる（モジュール
+/// ドキュメント）。**UI スレッドから呼んではいけない**のは単数版と同じ。
+///
+/// [`build_plan`]: crate::application::batch_rename::build_plan
+/// [`split_plan`]: crate::application::file_split::split_plan
+pub fn resolve_duplicate_names<F>(
+    display_names: &[String],
+    equivalence: NameEquivalence,
+    exists: F,
+) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut reserved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(display_names.len());
+    for display_name in display_names {
+        let name = resolve_duplicate_name(display_name, |n| {
+            reserved.contains(&equivalence.name_key(n)) || exists(n)
+        });
+        reserved.insert(equivalence.name_key(&name));
+        resolved.push(name);
+    }
+    resolved
 }
 
 /// フォルダー `dir` 直下に名前 `name` が既に存在するかを、FS 能力に応じて判定する。
@@ -176,6 +216,78 @@ mod tests {
         assert_eq!(
             resolve_duplicate_name(".gitignore", |_n| false),
             ".gitignore~1"
+        );
+    }
+
+    /// #1427: 同時に複製する項目どうしで名前がぶつからないこと。
+    ///
+    /// `foo.txt` と `foo~1.txt`（どちらも実在）を選んだ場合、単数版を 2 回呼ぶと**両方とも
+    /// `foo~2.txt`** になる（判定は生成より前に走るので、1 件目が確保した名前が 2 件目からは
+    /// 見えない）。確保集合を外すとこの検査が赤になる。
+    #[test]
+    fn resolve_duplicate_names_reserves_within_batch() {
+        let existing: std::collections::HashSet<&str> =
+            ["foo.txt", "foo~1.txt"].into_iter().collect();
+        let names = vec!["foo.txt".to_string(), "foo~1.txt".to_string()];
+        let resolved =
+            resolve_duplicate_names(&names, NameEquivalence::Exact, |n| existing.contains(n));
+        assert_eq!(resolved, vec!["foo~2.txt", "foo~3.txt"]);
+    }
+
+    /// #1427（PR#1744 レビュー P2）: 確保済みの名前も FS の名前同値規則で畳むこと。
+    ///
+    /// 既存名の判定は FS 側（Box の `find_existing` は `name_key` で畳む）に従うので、確保集合
+    /// だけ生の文字列で比べると規則が食い違う。Box で `foo.txt` と `FOO~1.txt` を同時に選ぶと、
+    /// 前者は既存の `FOO~1.txt` を避けて `foo~2.txt`、後者は**確保済みの `foo~2.txt` を
+    /// 見落として** `FOO~2.txt` を返す——Box 上では同じ名前なので後から作るほうが失敗する。
+    #[test]
+    fn resolve_duplicate_names_folds_reservations_by_name_equivalence() {
+        let equivalence = NameEquivalence::IgnoreCaseAndAccents;
+        let existing: Vec<&str> = vec!["foo.txt", "FOO~1.txt"];
+        let names = vec!["foo.txt".to_string(), "FOO~1.txt".to_string()];
+        let resolved = resolve_duplicate_names(&names, equivalence, |n| {
+            existing
+                .iter()
+                .any(|e| equivalence.name_key(e) == equivalence.name_key(n))
+        });
+        assert_eq!(resolved, vec!["foo~2.txt", "FOO~3.txt"]);
+    }
+
+    /// 分音記号だけが違う名前も Box では同じ名前（`IgnoreCaseAndAccents`）。
+    #[test]
+    fn resolve_duplicate_names_folds_reservations_by_accent() {
+        let names = vec!["test.txt".to_string(), "tèst.txt".to_string()];
+        let resolved =
+            resolve_duplicate_names(&names, NameEquivalence::IgnoreCaseAndAccents, |_n| false);
+        assert_eq!(resolved, vec!["test~1.txt", "tèst~2.txt"]);
+    }
+
+    /// 区別する FS（`Exact`。sftp / ftp / webdav / Google Drive）では畳まない——`readme.txt` と
+    /// `README.TXT` が共存できるので、畳むと空いている名前を使えなくなる。
+    #[test]
+    fn resolve_duplicate_names_keeps_case_apart_on_exact_filesystems() {
+        let names = vec!["foo.txt".to_string(), "FOO.txt".to_string()];
+        let resolved = resolve_duplicate_names(&names, NameEquivalence::Exact, |_n| false);
+        assert_eq!(resolved, vec!["foo~1.txt", "FOO~1.txt"]);
+    }
+
+    /// 基底名が異なる項目は互いに影響しない（確保集合が過剰に効いていないこと）。
+    #[test]
+    fn resolve_duplicate_names_keeps_independent_bases_at_first_slot() {
+        let names = vec!["a.txt".to_string(), "b.txt".to_string()];
+        let resolved = resolve_duplicate_names(&names, NameEquivalence::Exact, |_n| false);
+        assert_eq!(resolved, vec!["a~1.txt", "b~1.txt"]);
+    }
+
+    /// 1 件だけ渡したときは単数版と同じ結果になる（単一複製の経路も同じ関数に乗るため）。
+    #[test]
+    fn resolve_duplicate_names_matches_single_for_one_item() {
+        let existing: std::collections::HashSet<&str> = ["foo~1.txt"].into_iter().collect();
+        let names = vec!["foo.txt".to_string()];
+        assert_eq!(
+            resolve_duplicate_names(&names, NameEquivalence::IgnoreCase, |n| existing
+                .contains(n)),
+            vec![resolve_duplicate_name("foo.txt", |n| existing.contains(n))]
         );
     }
 

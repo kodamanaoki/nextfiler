@@ -1533,16 +1533,53 @@ mod tests {
         job_id: crate::application::job_manager::JobId,
         fs: Arc<dyn crate::domain::FileSystem>,
     ) -> crate::application::job_manager::DuplicateNameResolvedPayload {
+        duplicate_payload_for(state, job_id, fs, &["foo.txt"])
+    }
+
+    /// 解決済みの名前を持つペイロードを組む。`names` の各要素 `foo.txt` に対し、複製元を
+    /// `{CLOUD_DIR}/foo.txt`、解決名を `foo~1.txt` とする（#1427）。
+    fn duplicate_payload_for(
+        state: &WindowState,
+        job_id: crate::application::job_manager::JobId,
+        fs: Arc<dyn crate::domain::FileSystem>,
+        names: &[&str],
+    ) -> crate::application::job_manager::DuplicateNameResolvedPayload {
         crate::application::job_manager::DuplicateNameResolvedPayload {
             job_id,
             pane_index: 0,
             view_id: state.ui.pane_manager.panes[0].active_tab().view_id,
-            source: PathBuf::from(format!("{CLOUD_DIR}/foo.txt")),
-            display_name: "foo.txt".to_string(),
+            items: names
+                .iter()
+                .map(|name| crate::application::job_manager::DuplicateItem {
+                    source: PathBuf::from(format!("{CLOUD_DIR}/{name}")),
+                    display_name: name.to_string(),
+                    new_name: format!(
+                        "{}~1.{}",
+                        name.rsplit_once('.').unwrap().0,
+                        name.rsplit_once('.').unwrap().1
+                    ),
+                })
+                .collect(),
             dest_dir: PathBuf::from(CLOUD_DIR),
             fs,
-            unique_name: "foo~1.txt".to_string(),
         }
+    }
+
+    /// 投入された複製（`ForwardDuplicate`）の項目を取り出す。
+    fn pending_duplicate_items(
+        state: &WindowState,
+    ) -> Vec<crate::application::job_manager::DuplicateItem> {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        state
+            .ui
+            .undo
+            .pending
+            .values()
+            .find_map(|ctx| match ctx {
+                JobHistoryContext::ForwardDuplicate(pd) => Some(pd.items.clone()),
+                _ => None,
+            })
+            .expect("複製の pending（ForwardDuplicate）があるべき")
     }
 
     /// #1087: 複製の投入側は一意名を解決しない（＝UI スレッドで FS を触らない）。
@@ -1576,6 +1613,104 @@ mod tests {
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
             "名前が決まる前に入力ダイアログを開いてはいけない"
+        );
+    }
+
+    /// 解決ジョブが UI へ返すペイロードを溜める通知先（#1427）。
+    #[derive(Default)]
+    struct CapturingDuplicateNameNotifier(
+        std::sync::Mutex<Vec<crate::application::job_manager::DuplicateNameResolvedPayload>>,
+    );
+
+    impl crate::application::job_manager::DuplicateNameResolvedNotifier
+        for CapturingDuplicateNameNotifier
+    {
+        fn notify_duplicate_name_resolved(
+            &self,
+            payload: crate::application::job_manager::DuplicateNameResolvedPayload,
+        ) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    /// 解決ジョブの結果を捕まえられる `JobManager` を state へ据える。
+    fn install_duplicate_name_capture(
+        state: &mut WindowState,
+    ) -> Arc<CapturingDuplicateNameNotifier> {
+        use crate::application::job_manager::*;
+        let notifier = Arc::new(CapturingDuplicateNameNotifier::default());
+        state.services.job_manager = Some(JobManager::new_with_ui_delegate(
+            state.services.file_operation_notifier.clone(),
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            Arc::new(NoopListDirectoryNotifier),
+            Arc::new(NoopTreeExpansionNotifier),
+            Arc::new(NoopRoleResolvedNotifier),
+            Arc::new(NoopSortDoneNotifier),
+            Arc::new(NoopPreviewReadyNotifier),
+            Arc::new(NoopShortcutResolvedNotifier),
+            notifier.clone(),
+            Arc::new(NoopFolderSizeNotifier),
+        ));
+        notifier
+    }
+
+    /// 解決ジョブが 1 件通知するまで待ち、その項目の `(表示名, 解決名)` を返す。
+    fn wait_for_resolved_items(notifier: &CapturingDuplicateNameNotifier) -> Vec<(String, String)> {
+        crate::tests::wait::until(
+            || !notifier.0.lock().unwrap().is_empty(),
+            "複製の一意名解決の完了通知",
+        );
+        notifier.0.lock().unwrap()[0]
+            .items
+            .iter()
+            .map(|i| (i.display_name.clone(), i.new_name.clone()))
+            .collect()
+    }
+
+    /// #1427: 複製の対象は**チェックした項目すべて**。
+    ///
+    /// 以前はチェックを見ず常にカーソル行 1 件だったため、複数チェックしていても 1 件しか
+    /// 複製されなかった（本 Issue）。対象の採り方をカーソル固定へ戻すと、解決ジョブへ届く
+    /// 項目が 1 件になってここが赤になる。
+    #[test]
+    fn duplicate_targets_every_checked_item() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let lv = multi_selected_lv(&[("a.txt", "C:\\a.txt"), ("b.txt", "C:\\b.txt")]);
+        // カーソルは 1 件目。チェックは 2 件とも入っている。
+        lv.selected_index.lock().unwrap().replace(0);
+        pane.active_tab_mut().list_view = Some(lv);
+        let notifier = install_duplicate_name_capture(&mut state);
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert_eq!(
+            wait_for_resolved_items(&notifier),
+            vec![
+                ("a.txt".to_string(), "a~1.txt".to_string()),
+                ("b.txt".to_string(), "b~1.txt".to_string()),
+            ],
+            "チェックした全項目を対象にすべき"
+        );
+    }
+
+    /// #1427: チェックが無いときは従来どおりカーソル行 1 件（挙動変更なし）。
+    #[test]
+    fn duplicate_falls_back_to_the_cursor_row_when_nothing_is_checked() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let lv = multi_selected_lv(&[("a.txt", "C:\\a.txt"), ("b.txt", "C:\\b.txt")]);
+        lv.checked_indices.lock().unwrap().clear();
+        lv.selected_index.lock().unwrap().replace(1);
+        pane.active_tab_mut().list_view = Some(lv);
+        let notifier = install_duplicate_name_capture(&mut state);
+
+        FileOperationController::handle_duplicate_file(&mut state, 0);
+
+        assert_eq!(
+            wait_for_resolved_items(&notifier),
+            vec![("b.txt".to_string(), "b~1.txt".to_string())],
+            "チェックが無ければカーソル行 1 件"
         );
     }
 
@@ -1671,19 +1806,16 @@ mod tests {
     }
 
     /// #1087: 解決結果を受け取ってからダイアログを開き、初期値に一意名を入れる。
-    /// 確定後の `OperationRecord::Create.created` は `join_child` で組み立てること
-    /// （`dest_dir.join(name)` は Windows で `\` を挿し、URL に対して規約を破る。#1086 と同型）。
+    /// 確定した名前がそのまま投入されること（生成物のパス組み立て `join_child` はジョブ側の
+    /// 責務なので `job_manager_test::basic_ops_tests` が見る）。
     #[test]
-    fn duplicate_opens_dialog_with_resolved_name_and_joins_with_slash() {
-        use crate::presentation::windows::window_state::undo_controller::{
-            CreateKind, JobHistoryContext, OperationRecord,
-        };
+    fn duplicate_opens_dialog_with_resolved_name_and_submits_confirmed_name() {
         let (mut state, dialog_service, fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
-        dialog_service.push_input_result(Some("foo~1.txt".to_string()));
+        dialog_service.push_input_result(Some("renamed.txt".to_string()));
         let job_id = crate::application::job_manager::JobId::from_raw(1);
         state.ui.in_flight_duplicate_name = Some((0, job_id));
         let payload = duplicate_payload(&state, job_id, fs.clone());
@@ -1698,26 +1830,69 @@ mod tests {
             "受理した解決は待ちから外すべき"
         );
 
-        let created = state
-            .ui
-            .undo
-            .pending
-            .values()
-            .find_map(|ctx| match ctx {
-                JobHistoryContext::Forward(OperationRecord::Create {
-                    created,
-                    kind: CreateKind::Duplicate { .. },
-                    ..
-                }) => Some(created.clone()),
-                _ => None,
-            })
-            .expect("複製の Create レコードが pending にあるべき");
-        // `PathBuf` の `==` は Windows で `/` と `\` を同一視するため素通りする（#958 / #1086）。
-        // 文字列で見ること。
+        let items = pending_duplicate_items(&state);
+        assert_eq!(items.len(), 1);
         assert_eq!(
-            created.to_string_lossy(),
-            format!("{CLOUD_DIR}/foo~1.txt"),
-            "FS 境界のパスは `/` で組み立てるべき"
+            items[0].new_name, "renamed.txt",
+            "ダイアログで確定した名前で投入すべき"
+        );
+        assert_eq!(
+            items[0].source,
+            PathBuf::from(format!("{CLOUD_DIR}/foo.txt"))
+        );
+    }
+
+    /// #1427: 対象が複数のときは名前を訊かず、解決した一意名でそのまま全件投入する。
+    ///
+    /// 件数ぶん問いを重ねるのは操作として成り立たず、1 つの名前を訊いても複数の生成物には
+    /// 配れない（リネームが複数選択で一括リネームへ切り替わるのと同じ形）。
+    #[test]
+    fn duplicate_of_multiple_items_skips_the_dialog_and_submits_all() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload_for(&state, job_id, fs.clone(), &["foo.txt", "bar.txt"]);
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        assert!(
+            dialog_service.input_calls.lock().unwrap().is_empty(),
+            "複数選択では名前を訊かない"
+        );
+        let items = pending_duplicate_items(&state);
+        let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
+        assert_eq!(names, vec!["foo~1.txt", "bar~1.txt"], "全件を投入すべき");
+    }
+
+    /// #1427: ダイアログで元の名前のまま確定した／空にした／閉じた場合は何も投入しない
+    /// （「複製先のファイル名が複製元と同じ場合、何もしない」という既存の契約）。
+    #[test]
+    fn duplicate_submits_nothing_when_the_name_is_unchanged() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        dialog_service.push_input_result(Some("foo.txt".to_string()));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload(&state, job_id, fs.clone());
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        assert!(
+            !state
+                .ui
+                .undo
+                .pending
+                .values()
+                .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
+            "複製元と同じ名前では投入しない"
         );
     }
 

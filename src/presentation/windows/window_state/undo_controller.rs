@@ -42,8 +42,19 @@ pub enum CreateKind {
         parent: PathBuf,
         template: crate::domain::shell_new::ShellNewTemplate,
     },
-    /// `duplicate_item(source, dest_dir, name)` で再生成。
-    Duplicate { source: PathBuf, dest_dir: PathBuf },
+}
+
+/// 複製 1 件の実績（#1427）。Undo は `created` を消し、Redo は `item` を再投入する。
+///
+/// `created` を再合成せずジョブの報告（`TransferUndoInfo`）から持つのは、**実際に作れた分だけ**
+/// を記録するため。複数選択の複製は 1 件ずつ独立に成否が決まるので、投入した一覧をそのまま
+/// 積むと、失敗した項目の生成物を Undo が消しに行く（#1079 / #935 と同じ「実績で確定する」型）。
+#[derive(Clone)]
+pub struct DuplicateRecordItem {
+    /// 何をどんな名前で複製したか。Redo はこれをそのまま前向きジョブへ戻す。
+    pub item: crate::application::job_manager::DuplicateItem,
+    /// 生成物（FS 境界形）。Undo が消しに行く対象。
+    pub created: PathBuf,
 }
 
 /// 属性一括変更（#939）の 1 項目。旧値 = Undo、新値 = Redo に使う。いずれも「設定する完全な
@@ -140,6 +151,20 @@ pub enum OperationRecord {
         items: Vec<(PathBuf, PathBuf)>,
         src_parent: PathBuf,
     },
+    /// 複製（#1087 / #1427）。**1 回の複製操作 = 1 レコード**で、複数選択なら実際に作れた
+    /// 全件を持つ。Undo = 生成物群をごみ箱送り。Redo = `items` を同じ名前で作り直す。
+    ///
+    /// [`Create`](Self::Create) と分けるのは、生成物が複数になりうるから。`Create` は生成物を
+    /// 1 つしか持てず、単一複製の頃はそれで足りていた（`CreateKind::Duplicate`）。件数ぶんの
+    /// `Create` を積む形にはしない——1 回の操作が `Z` を N 回要求するのは、一括リネーム
+    /// （[`BatchRename`](Self::BatchRename)）や一括属性変更が「1 バッチ = 1 操作」を選んだのと
+    /// 同じ理由で不誠実になる。
+    Duplicate {
+        fs: Arc<dyn FileSystem>,
+        /// 複製先フォルダー（FS 境界形）。Redo の投入先。
+        dest_dir: PathBuf,
+        items: Vec<DuplicateRecordItem>,
+    },
     /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
     /// Undo = 生成した `.lnk` 群をごみ箱送り。Redo = `items` から再生成。ローカル宛先限定。
     Shortcut {
@@ -189,6 +214,11 @@ impl OperationRecord {
             // 戻す対象が 1 件も無い（全件失敗等で実績が空）なら Undo しても意味が無いため不可とする。
             OperationRecord::BatchRename { fs, undo } => {
                 !undo.is_empty() && fs.as_shell_actionable().is_some()
+            }
+            // 複製（#1427）は `Create` と同じ可逆条件（生成物のごみ箱送りなのでローカル FS 限定）。
+            // 加えて実績が空なら消す対象が無いので不可（一括リネームと同じ扱い）。
+            OperationRecord::Duplicate { fs, items, .. } => {
+                !items.is_empty() && fs.as_shell_actionable().is_some()
             }
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
@@ -260,6 +290,57 @@ pub struct PendingCreateFile {
     /// 投入時に渡した基底名（`New File`）。実パスから表示名を導けないとき（id 系クラウド）の
     /// フォールバックに使う。
     pub base_name: String,
+}
+
+/// 複製の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作れた `(複製元, 生成物)` の対）と
+/// 突き合わせて `Duplicate` レコードを確定するための文脈（#1427）。
+///
+/// 投入した一覧をそのまま記録にしないのは、複数選択の複製が**1 件ずつ独立に成否を持つ**から。
+/// 異常名の項目が 1 つ混ざっていても他は作られるので、投入時に確定させると Undo が存在しない
+/// パスを消しに行き、`Z` は「対象がありません」で 1 段だけ進む。
+pub struct PendingDuplicate {
+    pub fs: Arc<dyn FileSystem>,
+    /// 複製先フォルダー（FS 境界形）。Redo の投入先。
+    pub dest_dir: PathBuf,
+    /// 投入した項目。実績と `source` で突き合わせる。
+    pub items: Vec<crate::application::job_manager::DuplicateItem>,
+}
+
+/// `PendingDuplicate` と完了時の `TransferUndoInfo` から `Duplicate` レコードを確定する（#1427）。
+///
+/// 実績（`undo_info.items`）は `(複製元, 生成物)` の対。**投入した項目のうち実績に現れたものだけ**
+/// を記録する。1 件も作れていなければ実変更が無いので `None`（記録自体を積まない）——空の
+/// レコードを積むと `Z` が「取り消せません」で 1 段消費し、その手前の操作へ届かなくなる。
+///
+/// 突き合わせのキーを `source` にするのは、生成物のパスが FS 境界形の合成である一方、複製元は
+/// 投入した値がそのまま返ってくるため。同じ項目を 2 回選ぶことはできない（一覧の選択なので
+/// `source` は一意）。WindowState を介さない純粋ロジック。
+fn build_duplicate_record(
+    pd: PendingDuplicate,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let created: Vec<(PathBuf, PathBuf)> = undo_info.map(|i| i.items).unwrap_or_default();
+    let items: Vec<DuplicateRecordItem> = pd
+        .items
+        .into_iter()
+        .filter_map(|item| {
+            created
+                .iter()
+                .find(|(source, _)| *source == item.source)
+                .map(|(_, dest)| DuplicateRecordItem {
+                    item,
+                    created: dest.clone(),
+                })
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(OperationRecord::Duplicate {
+        fs: pd.fs,
+        dest_dir: pd.dest_dir,
+        items,
+    })
 }
 
 /// `PendingCreateFile` と完了時の `TransferUndoInfo` から `Create` レコードを確定する（#1079）。
@@ -505,15 +586,21 @@ fn target_paths(
             },
             Redo,
         ) => {
-            // 再生成は「容れ物」が要る: Dir/File は親ディレクトリ、Duplicate は複製元。
+            // 再生成は「容れ物」が要る: Dir は親ディレクトリ、File/FromTemplate も親。
             let needed = match kind {
                 CreateKind::Dir => created.parent().map(|p| p.to_path_buf()),
                 CreateKind::File { parent } | CreateKind::FromTemplate { parent, .. } => {
                     Some(parent.clone())
                 }
-                CreateKind::Duplicate { source, .. } => Some(source.clone()),
             };
             Some((fs, needed.into_iter().collect()))
+        }
+        // 複製（#1427）: Undo は生成物を消し、Redo は複製元が在ることを要する。
+        (OperationRecord::Duplicate { fs, items, .. }, Undo) => {
+            Some((fs, items.iter().map(|i| i.created.clone()).collect()))
+        }
+        (OperationRecord::Duplicate { fs, items, .. }, Redo) => {
+            Some((fs, items.iter().map(|i| i.item.source.clone()).collect()))
         }
         (
             OperationRecord::Delete {
@@ -730,6 +817,11 @@ pub enum JobHistoryContext {
     /// 新規ファイル作成の前向き操作（#1079）。成功時に完了通知の生成パス（`TransferUndoInfo`）と
     /// 突き合わせて `Create` を確定し `undo_stack` へ push、`redo_stack` をクリアする。
     ForwardCreateFile(PendingCreateFile),
+    /// 複製の前向き操作（#1427）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
+    /// 突き合わせ、実際に作れた分だけの `Duplicate` を `undo_stack` へ push する。複数選択では
+    /// 1 件ずつ独立に成否が決まるので、部分失敗でも作れた分を 1 バッチとして取り消せるように
+    /// するため（一括リネームと同じ扱い）。
+    ForwardDuplicate(PendingDuplicate),
     /// 一括リネームの前向き操作（#935）。**成否に関わらず**完了通知の実績（`TransferUndoInfo`）と
     /// 突き合わせ、実際に改名できた分だけの `BatchRename` を `undo_stack` へ push する。
     /// 途中キャンセル・部分失敗でも成功分を 1 バッチとして取り消せるようにするため。
@@ -813,6 +905,15 @@ impl UndoState {
                     // 実際に作られたパスから Create を確定して積む（実績が無ければ Opaque）。
                     self.undo_stack
                         .push(build_create_file_record(pc, undo_info));
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardDuplicate(pd) => {
+                // 成功・部分失敗・キャンセルのいずれでも、実際に作れた分があれば 1 バッチとして
+                // 記録する（#1427）。成功時のみ記録にすると、5 件中 4 件だけ作れた状態が履歴に
+                // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
+                if let Some(record) = build_duplicate_record(pd, undo_info) {
+                    self.undo_stack.push(record);
                     self.redo_stack.clear();
                 }
             }
@@ -1088,6 +1189,13 @@ impl UndoController {
                     hwnd,
                 )
             }
+            // 複製の Undo: 生成物群をごみ箱送り（#1427）。単一複製の頃は `Create` の Undo が
+            // 1 件を消していたのと同じ動作を、実際に作れた全件へ広げたもの。
+            OperationRecord::Duplicate { fs, items, .. } => {
+                let created: Vec<PathBuf> = items.iter().map(|i| i.created.clone()).collect();
+                let names = items.iter().map(|i| i.item.new_name.clone()).collect();
+                jm.request_delete_items(created, names, fs.clone(), hwnd)
+            }
             // Shortcut の Undo: 生成した .lnk 群をごみ箱送り（#590）。
             OperationRecord::Shortcut { fs, items } => {
                 let lnks: Vec<PathBuf> = items.iter().map(|(_, lnk)| lnk.clone()).collect();
@@ -1147,14 +1255,20 @@ impl UndoController {
                 CreateKind::FromTemplate { template, .. } => {
                     jm.request_create_from_template(template.clone(), created.clone())
                 }
-                CreateKind::Duplicate { source, dest_dir } => jm.request_duplicate_item(
-                    source.clone(),
-                    dest_dir.clone(),
-                    name.clone(),
-                    fs.clone(),
-                    hwnd,
-                ),
             },
+            // 複製の Redo: 記録した項目を同じ名前で作り直す（#1427）。名前は解決済みのものを
+            // そのまま使う——Undo でごみ箱へ送った後なので空いており、採番し直すと Redo の
+            // 結果が元と別名になる。
+            OperationRecord::Duplicate {
+                fs,
+                dest_dir,
+                items,
+            } => jm.request_duplicate_items(
+                items.iter().map(|i| i.item.clone()).collect(),
+                dest_dir.clone(),
+                fs.clone(),
+                hwnd,
+            ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {
                 fs, paths, names, ..
@@ -2333,6 +2447,142 @@ mod tests {
         assert!(!targets_present(&absent, HistoryDirection::Undo));
     }
 
+    // ─── 複製（#1427）───────────────────────────────────────────────────────
+
+    /// `(複製元, 生成する名前)` から投入項目を組む。
+    fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::DuplicateItem {
+        crate::application::job_manager::DuplicateItem {
+            source: PathBuf::from(source),
+            display_name: PathBuf::from(source)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            new_name: new_name.to_string(),
+        }
+    }
+
+    /// #1427: 記録するのは**実際に作れた分だけ**。
+    ///
+    /// 複数選択の複製は 1 件ずつ独立に成否が決まる。投入した一覧をそのまま積むと、失敗した
+    /// 項目の生成物を Undo が消しに行き、`Z` が「対象がありません」で 1 段だけ進む。
+    #[test]
+    fn duplicate_record_keeps_only_the_items_that_were_created() {
+        let pending = PendingDuplicate {
+            fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dir"),
+            items: vec![
+                dup_item("C:\\dir\\a.txt", "a~1.txt"),
+                dup_item("C:\\dir\\b.txt", "b~1.txt"),
+            ],
+        };
+        // 実績は b だけ（a は異常名などで作れなかった）。
+        let undo_info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\dir\\b.txt"),
+                PathBuf::from("C:\\dir/b~1.txt"),
+            )],
+            clean: false,
+            overwrote: false,
+            move_source_retained: false,
+        };
+        let record =
+            build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
+        match record {
+            OperationRecord::Duplicate { items, .. } => {
+                assert_eq!(items.len(), 1, "作れた分だけを記録すること");
+                assert_eq!(items[0].item.new_name, "b~1.txt");
+                assert_eq!(
+                    items[0].created.to_string_lossy(),
+                    "C:\\dir/b~1.txt",
+                    "生成物はジョブの報告をそのまま持つこと"
+                );
+            }
+            other => panic!("Duplicate であること: {:?}", other.is_undoable()),
+        }
+    }
+
+    /// #1427: 1 件も作れていなければ記録しない。空のレコードを積むと `Z` が
+    /// 「取り消せません」で 1 段消費し、その手前の操作へ届かなくなる。
+    #[test]
+    fn duplicate_record_is_absent_when_nothing_was_created() {
+        let pending = PendingDuplicate {
+            fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dir"),
+            items: vec![dup_item("C:\\dir\\a.txt", "a~1.txt")],
+        };
+        assert!(build_duplicate_record(pending, None).is_none());
+    }
+
+    /// #1427: 可逆条件は `Create` と同じ（生成物のごみ箱送りなのでローカル FS 限定）。
+    #[test]
+    fn duplicate_is_undoable_only_on_a_shell_actionable_fs() {
+        let items = vec![DuplicateRecordItem {
+            item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
+            created: PathBuf::from("C:\\dir\\a~1.txt"),
+        }];
+        let local = OperationRecord::Duplicate {
+            fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dir"),
+            items: items.clone(),
+        };
+        assert!(local.is_undoable());
+        // クラウド（ごみ箱能力なし）は Undo の削除が恒久削除になるため不可。
+        let cloud = OperationRecord::Duplicate {
+            fs: Arc::new(MockFileSystem::new(vec![])),
+            dest_dir: PathBuf::from("C:\\dir"),
+            items,
+        };
+        assert!(!cloud.is_undoable());
+        // 実績が空なら消す対象が無い。
+        let empty = OperationRecord::Duplicate {
+            fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dir"),
+            items: vec![],
+        };
+        assert!(!empty.is_undoable());
+    }
+
+    /// #1427: Undo は生成物、Redo は複製元の存在を要する。**全件**を見ること——片方だけ
+    /// 数えると、外部で消された生成物を消しにいく／消えた複製元を作り直そうとして失敗する。
+    #[test]
+    fn undo_duplicate_checks_created_redo_checks_sources() {
+        let items = vec![
+            DuplicateRecordItem {
+                item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
+                created: PathBuf::from("C:\\dir\\a~1.txt"),
+            },
+            DuplicateRecordItem {
+                item: dup_item("C:\\dir\\b.txt", "b~1.txt"),
+                created: PathBuf::from("C:\\dir\\b~1.txt"),
+            },
+        ];
+        let rec = |fs| OperationRecord::Duplicate {
+            fs,
+            dest_dir: PathBuf::from("C:\\dir"),
+            items: items.clone(),
+        };
+        let created = vec!["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"];
+        let sources = vec!["C:\\dir\\a.txt", "C:\\dir\\b.txt"];
+        assert!(targets_present(
+            &rec(local_with(created.clone())),
+            HistoryDirection::Undo
+        ));
+        assert!(targets_present(
+            &rec(local_with(sources.clone())),
+            HistoryDirection::Redo
+        ));
+        // 片方だけ在る状態では成立しない。
+        assert!(!targets_present(
+            &rec(local_with(vec![created[0]])),
+            HistoryDirection::Undo
+        ));
+        assert!(!targets_present(
+            &rec(local_with(vec![sources[0]])),
+            HistoryDirection::Redo
+        ));
+    }
+
     #[test]
     fn undo_delete_checks_trash_paths() {
         // Undo（ごみ箱から復元）は捕捉した trash_paths の存在が必要。
@@ -2506,6 +2756,62 @@ mod tests {
             state.ui.undo.pending.len(),
             1,
             "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
+        );
+    }
+
+    /// #1427: 複製の Undo は生成物を**全件**ごみ箱へ送る。
+    ///
+    /// 1 件目だけ／最後の 1 件だけを消す形へ変えるとここが赤になる。単一複製の頃は `Create` の
+    /// Undo が 1 件を消していたので、件数を数えていない実装でも緑になってしまう。
+    #[test]
+    fn undo_of_a_duplicate_deletes_every_created_item() {
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+        state.services.job_manager = Some(JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let created = ["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"];
+        let fs = Arc::new(MockFileSystem::new(created.to_vec()).shell_actionable());
+        state.ui.undo.undo_stack.push(OperationRecord::Duplicate {
+            fs: fs.clone(),
+            dest_dir: PathBuf::from("C:\\dir"),
+            items: vec![
+                DuplicateRecordItem {
+                    item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
+                    created: PathBuf::from(created[0]),
+                },
+                DuplicateRecordItem {
+                    item: dup_item("C:\\dir\\b.txt", "b~1.txt"),
+                    created: PathBuf::from(created[1]),
+                },
+            ],
+        });
+
+        UndoController::perform_undo(&mut state, window);
+
+        crate::tests::wait::until(
+            || {
+                fs.get_calls().iter().any(|c| {
+                    matches!(
+                        c,
+                        crate::tests::mocks::file_system_mock::CallLog::DeleteItems(_)
+                    )
+                })
+            },
+            "複製の Undo による削除ジョブ",
+        );
+        let deleted = fs
+            .get_calls()
+            .into_iter()
+            .find_map(|c| match c {
+                crate::tests::mocks::file_system_mock::CallLog::DeleteItems(paths) => Some(paths),
+                _ => None,
+            })
+            .expect("削除ジョブが投入されるべき");
+        assert_eq!(
+            deleted,
+            created.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            "生成物を全件ごみ箱へ送ること"
         );
     }
 

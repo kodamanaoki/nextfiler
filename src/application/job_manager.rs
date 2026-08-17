@@ -462,6 +462,22 @@ pub trait DuplicateNameResolvedNotifier: Send + Sync {
     fn notify_duplicate_name_resolved(&self, payload: DuplicateNameResolvedPayload);
 }
 
+/// 「どの項目を、どんな名前で複製するか」の 1 件（#1427）。
+///
+/// 一意名の解決（[`DuplicateNameResolveJob`]）から複製ジョブ（[`DuplicateJob`]）、Undo レコード
+/// （`OperationRecord::Duplicate`）まで**同じ形のまま流れる**。3 つの層で別々の組を作ると、
+/// 表示名だけが落ちる／新しい名前だけが落ちるといった取りこぼしが層の境界ごとに生まれる。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateItem {
+    /// 複製元の項目のパス（FS 境界形）。
+    pub source: PathBuf,
+    /// 複製元の表示名。入力ダイアログの「変更されていない」判定と、取りこぼしの報告に使う
+    /// （`source.file_name()` はフラット ID のクラウドで file_id になる）。
+    pub display_name: String,
+    /// 解決した一意名。単一複製では入力ダイアログの初期値になり、複数複製ではそのまま生成名。
+    pub new_name: String,
+}
+
 /// 複製の一意名解決結果のペイロード（#1087）。
 ///
 /// 陳腐化判定は `.lnk` の解決（[`ShortcutResolvedPayload`]）と同じ 2 段（`job_id` / `view_id`）。
@@ -472,16 +488,12 @@ pub struct DuplicateNameResolvedPayload {
     pub pane_index: usize,
     /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 複製元の項目のパス（FS 境界形）。
-    pub source: PathBuf,
-    /// 複製元の表示名。入力ダイアログの「変更されていない」判定に使う。
-    pub display_name: String,
+    /// 複製する項目と解決した名前。要求と同順・同数（#1427）。
+    pub items: Vec<DuplicateItem>,
     /// 複製先フォルダー（FS 境界形）。
     pub dest_dir: PathBuf,
     /// 複製元と `dest_dir` が属する FS。
     pub fs: Arc<dyn FileSystem>,
-    /// 解決した一意名。入力ダイアログの初期値になる。
-    pub unique_name: String,
 }
 
 /// テスト/ヘッドレス向けの no-op `DuplicateNameResolvedNotifier`。
@@ -974,18 +986,21 @@ impl JobManager {
         })))
     }
 
-    pub fn request_duplicate_item(
+    /// 複製を投入する（#1427 で複数件へ拡張）。対象が空なら投入しない——ジョブが 1 件も
+    /// 触らずに完了すると、進捗ダイアログと再列挙だけが起きて履歴に空のレコードが積まれる。
+    pub fn request_duplicate_items(
         &self,
-        source: PathBuf,
+        items: Vec<DuplicateItem>,
         dest_dir: PathBuf,
-        new_name: String,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
         Some(self.submit(Box::new(DuplicateJob {
-            source,
+            items,
             dest_dir,
-            new_name,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
