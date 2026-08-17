@@ -30,10 +30,10 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::IPreviewHandler;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOTOWNER, GWLP_USERDATA,
-    GetAncestor, GetClientRect, GetWindowLongPtrW, MoveWindow, PostMessageW, RegisterClassW,
-    SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_VISIBLE,
+    GetAncestor, GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -502,6 +502,13 @@ fn ensure_class_registered() {
             lpfnWndProc: Some(preview_wnd_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
+            // クラスカーソル（#1746）。`hCursor` が NULL の窓は「カーソルは直前の形のまま」を
+            // 宣言しているのと同じで、`DefWindowProc` は `WM_SETCURSOR` で `SetCursor` を呼ばない。
+            // このペインは常にクライアント右端に置かれる（`main_window_layout` の
+            // `set_bounds(width - preview_width, …)`）ため**窓の右リサイズ枠と直接接して**おり、
+            // 枠から左へ入ると `IDC_SIZEWE` がペイン内へ持ち込まれたまま戻らない。#1741 の
+            // ポップアップと違いマウス捕捉は無いので、クラスカーソルで直る通常経路。
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -1086,6 +1093,7 @@ mod tests {
     use super::*;
     use crate::presentation::theme::{AccentColors, SystemColors};
     use windows::Win32::Graphics::Gdi::{GetObjectW, LOGFONTW};
+    use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;
 
     fn light() -> PreviewColors {
         PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT))
@@ -1197,5 +1205,25 @@ mod tests {
         assert!(icon_size(144) > icon_size(96));
         assert!(line_height(144) > line_height(96));
         assert!(details_region_height(144, 3) > details_region_height(96, 3));
+    }
+
+    /// クラスカーソルが矢印であること（#1746）。
+    ///
+    /// `hCursor` が NULL だと `DefWindowProc` は `WM_SETCURSOR` で `SetCursor` を呼ばず、この窓へ
+    /// 入る直前のカーソル形が残る。ペインは常にクライアント右端＝窓の右リサイズ枠と接するので、
+    /// 枠から入った `IDC_SIZEWE` がペイン全域に残っていた。窓を作らずクラスの登録内容を直接読む
+    /// ので、テーマもオーナー窓も要らない。症状そのものは実カーソルを運ぶ実機検証で見る。
+    #[test]
+    fn preview_host_class_has_the_arrow_cursor() {
+        ensure_class_registered();
+        let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let mut wc = WNDCLASSW::default();
+        unsafe { GetClassInfoW(Some(instance.into()), CLASS_NAME, &mut wc) }
+            .expect("プレビューホストのクラスが登録されている");
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("IDC_ARROW");
+        assert_eq!(
+            wc.hCursor, arrow,
+            "クラスカーソルが矢印でないと、右リサイズ枠から入ったリサイズカーソルがペイン内に残る"
+        );
     }
 }
