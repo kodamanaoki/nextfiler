@@ -398,18 +398,24 @@ mod tests {
     /// （`std::fs::Metadata::created` = `GetFileInformationByHandle` 系）の答えと一致すること。
     ///
     /// 「`Some` である」だけを見ると `ftLastWriteTime` を読む取り違えが緑で通るので、
-    /// 独立した経路の値と突き合わせる。
+    /// 独立した経路の値と突き合わせる。**更新日時を 10 年前へ書き換えて両者を離す**のが要点で、
+    /// 作って書くだけでは作成日時と更新日時が同じ 100ns 値になり、取り違えても一致してしまう。
     #[test]
     fn listing_and_get_item_supply_the_creation_time_from_find_data() {
-        use std::io::Write;
-
         let temp = tempfile::TempDir::new().expect("temp dir");
         let file = temp.path().join("created.txt");
-        {
-            let mut f = std::fs::File::create(&file).expect("create");
-            // 作成直後に書き込んで、作成日時と更新日時が同値になりにくくする。
-            f.write_all(b"x").expect("write");
-        }
+        std::fs::write(&file, b"x").expect("write");
+
+        let long_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 365 * 24 * 60 * 60);
+        crate::infrastructure::local_filesystem::crud::update_timestamps(
+            &file,
+            None,
+            Some(long_ago),
+            None,
+            None,
+        )
+        .expect("更新日時の書き換え");
 
         let truth = std::fs::metadata(&file)
             .expect("metadata")
@@ -427,6 +433,10 @@ mod tests {
             listed.created,
             Some(truth),
             "列挙の作成日時が別 API の答えと違う"
+        );
+        assert_ne!(
+            listed.created, listed.last_modified,
+            "作成日時が更新日時の写しになっている"
         );
 
         let single = get_item(&file).expect("get_item");

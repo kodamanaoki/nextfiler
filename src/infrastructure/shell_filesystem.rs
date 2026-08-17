@@ -870,6 +870,64 @@ mod live_shell_tests {
         std::fs::set_permissions(&file, perms).expect("clear readonly");
     }
 
+    /// 作成日時（#1500）が `PKEY_DateCreated` から入り、**更新日時の写しではない**こと。
+    ///
+    /// 値の突き合わせ相手は `std::fs::Metadata::created()` で、シェルのプロパティストアとは
+    /// 別経路。**更新日時を 10 年前へ書き換えて両者を離してある**のが要点で、`props.created` を
+    /// `props.last_modified` で埋める取り違えはここで落ちる。作って書くだけでは作成日時と
+    /// 更新日時が同じ秒に収まり、取り違えても値が一致して**変異が緑で通る**（実測）。
+    ///
+    /// 基点を一時フォルダーにする理由は上のテストと同じ（ごみ箱は CI で常に空）。
+    #[test]
+    fn listing_carries_the_creation_time_from_the_property_store() {
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("created.bin");
+        std::fs::write(&file, b"x").expect("write");
+
+        // 更新日時だけを大きく過去へずらす（作成日時は触らない）。
+        let long_ago = SystemTime::now() - std::time::Duration::from_secs(10 * 365 * 24 * 60 * 60);
+        crate::infrastructure::local_filesystem::crud::update_timestamps(
+            &file,
+            None,
+            Some(long_ago),
+            None,
+            None,
+        )
+        .expect("更新日時の書き換え");
+
+        let truth = std::fs::metadata(&file)
+            .expect("metadata")
+            .created()
+            .expect("NTFS は作成日時を持つ");
+
+        let items = collect_directory(&ShellFileSystem::new(), dir.path()).expect("列挙");
+        let item = items
+            .iter()
+            .find(|i| i.name.starts_with("created"))
+            .unwrap_or_else(|| panic!("置いたファイルが返らない: {items:?}"));
+
+        // プロパティストアは秒精度へ丸めることがあるので、突き合わせは 2 秒の窓で行う
+        // （10 年の差が付いているので、更新日時の写しかどうかを見分けるには十分に狭い）。
+        let shell_created = item.created.expect("作成日時が入る");
+        let diff = shell_created
+            .duration_since(truth)
+            .or_else(|_| truth.duration_since(shell_created))
+            .expect("どちらか向きの差は取れる");
+        assert!(
+            diff.as_secs() <= 2,
+            "作成日時が別 API の答えとずれている: {diff:?}"
+        );
+        assert_ne!(
+            item.created, item.last_modified,
+            "作成日時が更新日時の写しになっている"
+        );
+
+        // `get_item` も同じ経路を通る（列挙側だけ直すと片肺になる）。
+        let single = ShellFileSystem::new().get_item(&file).expect("get_item");
+        assert_eq!(single.created, item.created);
+    }
+
     /// **PC のドライブは実属性を載せてはいけない**（#1571）。`C:` の実属性は
     /// `0x16`（HIDDEN|SYSTEM|DIRECTORY）で、メディアの無い DVD ドライブと到達できない NAS は
     /// `0xFFFFFFFF` を返す（どちらも実測 2026-08-13）。素通しすると隠しファイル非表示のときに
