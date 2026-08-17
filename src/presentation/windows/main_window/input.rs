@@ -81,7 +81,9 @@ pub unsafe fn handle(
         }
         // ポップアップのモーダルループを回すので `state` を作らない（#1725）。ハンドラーが
         // `GWLP_USERDATA` から取り直して、借用を「開く前 / メニュー中 / 閉じた後」へ割る。
-        WM_CONTEXTMENU => Some(unsafe { MainWindowActions::handle_wm_context_menu(hwnd, wparam) }),
+        WM_CONTEXTMENU => {
+            Some(unsafe { MainWindowActions::handle_wm_context_menu(hwnd, wparam, lparam) })
+        }
         // マウスの戻る / 進むボタン（XBUTTON1 / XBUTTON2）で履歴移動（#900）。
         //
         // `WM_XBUTTONUP` は受けない。押下時にフォーカスがある子（リスト / ツリー / Omnibar）が

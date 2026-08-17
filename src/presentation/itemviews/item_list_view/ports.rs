@@ -369,6 +369,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn node_at(&self, x: i32, y: i32) -> Option<usize> {
         self.node_at(x, y)
     }
+    fn node_at_point(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
+        self.node_at_point(screen_x, screen_y)
+    }
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         self.take_pending_drop()
     }

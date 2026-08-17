@@ -162,6 +162,73 @@ enum ContextMenuSite {
     List { pane_index: usize, point: POINT },
 }
 
+/// `WM_CONTEXTMENU` の出どころ（#1742）。
+///
+/// マウス由来なら `lparam` が押した点（スクリーン座標）を運ぶ。キーボード由来
+/// （`Shift+F10`。[`key_event_filter`](crate::presentation::key_event_filter) が未割当の
+/// `WM_SYSKEYDOWN` を既定処理へ委ね、`DefWindowProc` が生む）は `(-1, -1)` で、**押した場所が
+/// 無い**。この 2 つを混ぜると、ヒットテストで対象を決めた途端にキーボードからメニューを
+/// 開けなくなる（カーソルがどこにあるかは打鍵と無関係）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContextMenuOrigin {
+    /// マウス由来。押した点のスクリーン座標。
+    Mouse(i32, i32),
+    /// キーボード由来。押した場所が無いので、対象は選択・位置はカーソルへ落とす。
+    Keyboard,
+}
+
+impl ContextMenuOrigin {
+    /// `WM_CONTEXTMENU` の `lparam` を読み分ける。キーボード由来は両ワードが `-1`。
+    fn from_lparam(lparam: LPARAM) -> Self {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        if x == -1 && y == -1 {
+            Self::Keyboard
+        } else {
+            Self::Mouse(x, y)
+        }
+    }
+
+    /// メニューを開くスクリーン座標。キーボード由来は現在のカーソル位置へ落とす
+    /// （`(-1, -1)` に開くわけにいかない）。
+    ///
+    /// # Safety
+    ///
+    /// `GetCursorPos` を呼ぶため unsafe。UI スレッドから呼ぶこと。
+    unsafe fn popup_point(self) -> POINT {
+        match self {
+            Self::Mouse(x, y) => POINT { x, y },
+            Self::Keyboard => {
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                pt
+            }
+        }
+    }
+}
+
+/// ツリーの右クリックメニューが対象にするノード（#1742）。`None` ならメニューを出さない。
+///
+/// **マウス由来は押した点のヒットテストだけで決める。** 選択ノードでは代用できない——
+/// `WM_RBUTTONDOWN` はヒットテストが当たったときしか選択を動かさないので、余白を右クリック
+/// すると「離れた場所の選択ノード」向けのメニューが開き、#1735 で載せたユーザーコマンドが
+/// **押していないフォルダーを対象に外部プロセスを起動する**。一覧側が「カーソルの下に行が
+/// あるか」で項目/余白を分けている（#884）のと同じ判定を、ツリーにも置く。
+///
+/// **キーボード由来だけは選択ノードへ落とす。** 打鍵とカーソル位置は無関係なので、ここを
+/// ヒットテストに揃えると「カーソルがたまたま余白にある間は `Shift+F10` が効かない」という
+/// 別の穴が開く。
+fn tree_context_menu_node(
+    origin: ContextMenuOrigin,
+    node_at_point: &dyn Fn(i32, i32) -> Option<usize>,
+    selected_node: &dyn Fn() -> Option<usize>,
+) -> Option<usize> {
+    match origin {
+        ContextMenuOrigin::Mouse(x, y) => node_at_point(x, y),
+        ContextMenuOrigin::Keyboard => selected_node(),
+    }
+}
+
 impl MainWindowActions {
     /// 右クリックされた場所を決め、そこに応じたメニューを開く。
     ///
@@ -171,7 +238,7 @@ impl MainWindowActions {
     /// # Safety
     ///
     /// This function is unsafe because it handles Win32 context menu messages and raw pointer operations.
-    pub unsafe fn handle_wm_context_menu(window: HWND, wparam: WPARAM) -> LRESULT {
+    pub unsafe fn handle_wm_context_menu(window: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             let hwnd_target = HWND(wparam.0 as *mut _);
             let Some(state) = popup_host::state_of(window) else {
@@ -187,7 +254,11 @@ impl MainWindowActions {
                 Some(ContextMenuSite::List { pane_index, point }) => {
                     Self::show_list_context_menu(window, hwnd_target, pane_index, point);
                 }
-                None => Self::show_tree_context_menu(window, hwnd_target),
+                None => Self::show_tree_context_menu(
+                    window,
+                    hwnd_target,
+                    ContextMenuOrigin::from_lparam(lparam),
+                ),
             }
             LRESULT(0)
         }
@@ -747,10 +818,15 @@ impl MainWindowActions {
     /// 出し、ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
     /// 末尾には `context_menus = ["tree"]` を書いたユーザーコマンドが並ぶ（#1735）。
     ///
+    /// **対象は押したノードで、決めるのは [`tree_context_menu_node`]**（#1742）。ノードの無い
+    /// 余白ではメニューを出さない——ここに出せる項目はすべてノード依存で、場所に依らない項目が
+    /// 1 つも無いため（Explorer は余白で「すべてのフォルダーの表示」等の表示オプションだけを
+    /// 出すが、それは持ち込む項目が別に要る話なので切り分ける）。
+    ///
     /// # Safety
     ///
     /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
-    unsafe fn show_tree_context_menu(window: HWND, hwnd_target: HWND) {
+    unsafe fn show_tree_context_menu(window: HWND, hwnd_target: HWND, origin: ContextMenuOrigin) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::popup_menu::MenuPopupStyle;
 
@@ -762,13 +838,13 @@ impl MainWindowActions {
                     if tv.get_handle() != hwnd_target {
                         return None;
                     }
-                    let node = tv.selected_node()?;
+                    let node =
+                        tree_context_menu_node(origin, &|x, y| tv.node_at_point(x, y), &|| {
+                            tv.selected_node()
+                        })?;
                     let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
 
-                    // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
-                    // 単独選択しているため、選択ノードをそのまま対象にする。
-                    let mut screen_pt = POINT::default();
-                    let _ = GetCursorPos(&mut screen_pt);
+                    let screen_pt = origin.popup_point();
 
                     // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
                     // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
@@ -798,8 +874,12 @@ impl MainWindowActions {
                     // 導出する段が無いので出せない種類が無い。
                     //
                     // 実行時の対象は `last_focused_pane`（`IDM_TAB_OPEN_IN_NEW_TAB` の
-                    // ハンドラー）が選ぶ。右クリックは `WM_RBUTTONDOWN` でツリーへフォーカスを
-                    // 移し、カーソル下のノードを単独選択済みなので、ここで見えている行と一致する。
+                    // ハンドラー）が選ぶ。つまり**この項目だけは `node` ではなく選択ノードで
+                    // 動く**が、両者は必ず一致する: マウス由来なら `WM_RBUTTONDOWN` /
+                    // `WM_RBUTTONUP` がヒットした表示 index を単独選択済みで、`node` は同じ
+                    // index から引いたノード。キーボード由来なら `node` が選択ノードそのもの
+                    // （#1742）。**一致しない場合はメニューを出さない**（余白）ので、ここに
+                    // 「押していない場所が開く」経路は残らない。
                     let builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
@@ -1018,5 +1098,99 @@ impl MainWindowActions {
         }
 
         LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// マウス由来の対象は**押した点のノード**。選択ノードは引かない。
+    #[test]
+    fn mouse_context_menu_targets_the_node_under_the_cursor() {
+        let hit_calls = Cell::new(0usize);
+        let selected_calls = Cell::new(0usize);
+        let node = tree_context_menu_node(
+            ContextMenuOrigin::Mouse(120, 240),
+            &|_, _| {
+                hit_calls.set(hit_calls.get() + 1);
+                Some(7)
+            },
+            &|| {
+                selected_calls.set(selected_calls.get() + 1);
+                Some(3)
+            },
+        );
+        assert_eq!(node, Some(7));
+        assert_eq!(hit_calls.get(), 1);
+        // 選択ノードを引いた時点で「押した場所と違うノード」への逆戻り（#1742）。
+        assert_eq!(selected_calls.get(), 0);
+    }
+
+    /// **余白（ヒットテストが外れる位置）ではメニューを出さない。**
+    ///
+    /// 選択ノードがあっても `None`。ここを選択ノードへフォールバックさせると、#1735 で載せた
+    /// ユーザーコマンドが押していないフォルダーを対象に外部プロセスを起動する経路が戻る。
+    #[test]
+    fn mouse_context_menu_over_blank_opens_nothing() {
+        let selected_calls = Cell::new(0usize);
+        let node =
+            tree_context_menu_node(ContextMenuOrigin::Mouse(120, 4000), &|_, _| None, &|| {
+                selected_calls.set(selected_calls.get() + 1);
+                Some(3)
+            });
+        assert_eq!(node, None);
+        assert_eq!(selected_calls.get(), 0);
+    }
+
+    /// キーボード由来（`Shift+F10`）は選択ノード。カーソルがどこにあっても開ける。
+    #[test]
+    fn keyboard_context_menu_targets_the_selected_node() {
+        let hit_calls = Cell::new(0usize);
+        let node = tree_context_menu_node(
+            ContextMenuOrigin::Keyboard,
+            &|_, _| {
+                hit_calls.set(hit_calls.get() + 1);
+                None
+            },
+            &|| Some(3),
+        );
+        assert_eq!(node, Some(3));
+        // 打鍵とカーソル位置は無関係なので、ヒットテストは引かない。
+        assert_eq!(hit_calls.get(), 0);
+    }
+
+    /// キーボード由来で選択が無ければ出さない（対象の無いメニューを開かない）。
+    #[test]
+    fn keyboard_context_menu_without_selection_opens_nothing() {
+        let node = tree_context_menu_node(ContextMenuOrigin::Keyboard, &|_, _| Some(7), &|| None);
+        assert_eq!(node, None);
+    }
+
+    /// `lparam` の読み分け。キーボード由来は両ワードが `-1`。
+    #[test]
+    fn context_menu_origin_reads_lparam() {
+        assert_eq!(
+            ContextMenuOrigin::from_lparam(LPARAM(-1isize)),
+            ContextMenuOrigin::Keyboard
+        );
+        // 座標は符号付き 16bit ずつ。**マルチモニターでは負になる**ので、符号を落とすと
+        // 副ディスプレイ上の右クリックがヒットテストを外して「余白」に化ける。
+        let packed =
+            |x: i32, y: i32| LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize);
+        assert_eq!(
+            ContextMenuOrigin::from_lparam(packed(120, 240)),
+            ContextMenuOrigin::Mouse(120, 240)
+        );
+        assert_eq!(
+            ContextMenuOrigin::from_lparam(packed(-1920, -100)),
+            ContextMenuOrigin::Mouse(-1920, -100)
+        );
+        // 片方だけ `-1` はキーボード由来ではない（x = -1 の列上のクリック）。
+        assert_eq!(
+            ContextMenuOrigin::from_lparam(packed(-1, 240)),
+            ContextMenuOrigin::Mouse(-1, 240)
+        );
     }
 }
