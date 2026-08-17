@@ -157,9 +157,18 @@ pub struct MainWindowActions;
 /// モーダルループで、その間に `wnd_proc` が同じ `WindowState` を借り直すため。
 enum ContextMenuSite {
     /// 詳細表示の列ヘッダー帯（#836）。「表示する列」メニューを出す。
+    ///
+    /// **マウス由来からしか出ない**（[`context_menu_on_header`]）ので、点は確定している。
     Header { pane_index: usize, point: POINT },
     /// 一覧の中身（項目の上・余白のどちらも）。
-    List { pane_index: usize, point: POINT },
+    ///
+    /// 点ではなく出どころを運ぶ（#1753）。対象の行を決めるヒットテストと、メニューを開く
+    /// スクリーン座標は**キーボード由来では別物**になるため——前者は押した場所が無いので
+    /// フォーカス行へ落とし、後者は `(-1, -1)` に開くわけにいかないのでカーソルへ落とす。
+    List {
+        pane_index: usize,
+        origin: ContextMenuOrigin,
+    },
 }
 
 /// `WM_CONTEXTMENU` の出どころ（#1742）。
@@ -207,25 +216,46 @@ impl ContextMenuOrigin {
     }
 }
 
-/// ツリーの右クリックメニューが対象にするノード（#1742）。`None` ならメニューを出さない。
+/// 右クリックメニューが対象にする行 / ノード（#1742 ツリー・#1753 一覧）。`None` は「対象が
+/// 無い」——ツリーはメニューごと出さず、一覧は余白向け（新規作成・貼り付け）メニューを出す。
 ///
-/// **マウス由来は押した点のヒットテストだけで決める。** 選択ノードでは代用できない——
-/// `WM_RBUTTONDOWN` はヒットテストが当たったときしか選択を動かさないので、余白を右クリック
-/// すると「離れた場所の選択ノード」向けのメニューが開き、#1735 で載せたユーザーコマンドが
-/// **押していないフォルダーを対象に外部プロセスを起動する**。一覧側が「カーソルの下に行が
-/// あるか」で項目/余白を分けている（#884）のと同じ判定を、ツリーにも置く。
+/// **マウス由来は押した点のヒットテストだけで決める。** 現在の対象（ツリーの選択ノード・
+/// 一覧のフォーカス行）では代用できない——右クリックはヒットテストが当たったときしか選択を
+/// 動かさないので、余白を右クリックしても現在の対象は動かない。ツリーでは「離れた場所の
+/// 選択ノード」向けのメニューが開いて #1735 のユーザーコマンドが**押していないフォルダーを
+/// 対象に外部プロセスを起動し**、一覧では常に項目向けメニューになって「新規作成」へ辿り
+/// 着けなくなる（#884。どちらも実機で確認済み）。
 ///
-/// **キーボード由来だけは選択ノードへ落とす。** 打鍵とカーソル位置は無関係なので、ここを
+/// **キーボード由来だけは現在の対象へ落とす。** 打鍵とカーソル位置は無関係なので、ここを
 /// ヒットテストに揃えると「カーソルがたまたま余白にある間は `Shift+F10` が効かない」という
-/// 別の穴が開く。
-fn tree_context_menu_node(
+/// 別の穴が開く。逆にヒットテスト側へ実カーソルを持ち込むと、**打鍵したときにマウスが
+/// どこにあったか**でメニューの種類が決まる（#1753 で一覧がこの状態だった）。
+///
+/// ツリーと一覧で**同じ 1 か所**にしてあるのは、規則が同型で、割ると片方だけ直る余地が
+/// 残るため。場所ごとの理由（余白で何を出すか）は呼び出し側が持つ。
+fn context_menu_target(
     origin: ContextMenuOrigin,
-    node_at_point: &dyn Fn(i32, i32) -> Option<usize>,
-    selected_node: &dyn Fn() -> Option<usize>,
+    target_at_point: &dyn Fn(i32, i32) -> Option<usize>,
+    current_target: &dyn Fn() -> Option<usize>,
 ) -> Option<usize> {
     match origin {
-        ContextMenuOrigin::Mouse(x, y) => node_at_point(x, y),
-        ContextMenuOrigin::Keyboard => selected_node(),
+        ContextMenuOrigin::Mouse(x, y) => target_at_point(x, y),
+        ContextMenuOrigin::Keyboard => current_target(),
+    }
+}
+
+/// 一覧の右クリックが列ヘッダー帯の上かどうか（#836 / #1753）。
+///
+/// **キーボード由来では判定しない。** 押した場所が無いので帯の内外という問いが成り立たず、
+/// 実カーソルで代用すると「マウスがヘッダーの上にある間は `Shift+F10` が列メニューを出す」
+/// ——一覧を操作しているのに一覧のメニューが開けない状態になる（#1753）。
+fn context_menu_on_header(
+    origin: ContextMenuOrigin,
+    point_in_header: &dyn Fn(i32, i32) -> bool,
+) -> bool {
+    match origin {
+        ContextMenuOrigin::Mouse(x, y) => point_in_header(x, y),
+        ContextMenuOrigin::Keyboard => false,
     }
 }
 
@@ -241,24 +271,24 @@ impl MainWindowActions {
     pub unsafe fn handle_wm_context_menu(window: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             let hwnd_target = HWND(wparam.0 as *mut _);
+            // 出どころは**どの枝より前に 1 回だけ**読む（#1753）。ここで読まずに枝の中で
+            // `GetCursorPos` を引くと、キーボード由来のメニューが「打鍵したときにマウスが
+            // どこにあったか」で決まる。
+            let origin = ContextMenuOrigin::from_lparam(lparam);
             let Some(state) = popup_host::state_of(window) else {
                 return LRESULT(0);
             };
-            let site = Self::prepare_context_menu(state, window, hwnd_target);
+            let site = Self::prepare_context_menu(state, window, hwnd_target, origin);
 
             // ここから先は借用を 1 つも持たない。
             match site {
                 Some(ContextMenuSite::Header { pane_index, point }) => {
                     Self::show_column_menu(window, hwnd_target, pane_index, point);
                 }
-                Some(ContextMenuSite::List { pane_index, point }) => {
-                    Self::show_list_context_menu(window, hwnd_target, pane_index, point);
+                Some(ContextMenuSite::List { pane_index, origin }) => {
+                    Self::show_list_context_menu(window, hwnd_target, pane_index, origin);
                 }
-                None => Self::show_tree_context_menu(
-                    window,
-                    hwnd_target,
-                    ContextMenuOrigin::from_lparam(lparam),
-                ),
+                None => Self::show_tree_context_menu(window, hwnd_target, origin),
             }
             LRESULT(0)
         }
@@ -277,6 +307,7 @@ impl MainWindowActions {
         state: &mut WindowState,
         window: HWND,
         hwnd_target: HWND,
+        origin: ContextMenuOrigin,
     ) -> Option<ContextMenuSite> {
         unsafe {
             // リストビューのペインを特定 (親を遡って検索)
@@ -303,25 +334,27 @@ impl MainWindowActions {
             // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
             PanelHost::url_changed(state, window);
 
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-
             // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
             // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
-            let on_header = state.ui.pane_manager.panes[idx]
-                .active_tab()
-                .list_view
-                .as_ref()
-                .is_some_and(|lv| lv.point_in_header(point.x, point.y));
+            //
+            // 判定にかけるのは **`WM_CONTEXTMENU` が運んだ点**で、実カーソルではない（#1753）。
+            // キーボード由来はそもそも帯の判定を行わない（[`context_menu_on_header`]）。
+            let on_header = context_menu_on_header(origin, &|x, y| {
+                state.ui.pane_manager.panes[idx]
+                    .active_tab()
+                    .list_view
+                    .as_ref()
+                    .is_some_and(|lv| lv.point_in_header(x, y))
+            });
             Some(if on_header {
                 ContextMenuSite::Header {
                     pane_index: idx,
-                    point,
+                    point: origin.popup_point(),
                 }
             } else {
                 ContextMenuSite::List {
                     pane_index: idx,
-                    point,
+                    origin,
                 }
             })
         }
@@ -332,11 +365,16 @@ impl MainWindowActions {
     /// # Safety
     ///
     /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
-    unsafe fn show_list_context_menu(window: HWND, hwnd_target: HWND, idx: usize, point: POINT) {
+    unsafe fn show_list_context_menu(
+        window: HWND,
+        hwnd_target: HWND,
+        idx: usize,
+        origin: ContextMenuOrigin,
+    ) {
         unsafe {
             popup_host::with_state(
                 window,
-                |state| Self::build_list_context_menu(state, window, hwnd_target, idx, point),
+                |state| Self::build_list_context_menu(state, window, hwnd_target, idx, origin),
                 |state, cmd, user_command_config| {
                     // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
                     // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
@@ -388,25 +426,46 @@ impl MainWindowActions {
         window: HWND,
         hwnd_target: HWND,
         idx: usize,
-        point: POINT,
+        origin: ContextMenuOrigin,
     ) -> Option<PopupRequest<crate::domain::config::AppConfig>> {
         unsafe {
+            // メニューを開くスクリーン座標。**対象の行を決めるヒットテストとは別物**（#1753）
+            // ——キーボード由来は押した場所が無いので、位置だけカーソルへ落とす。
+            let point = origin.popup_point();
+
             // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
             //
-            // 判定は**カーソルの下に行があるか**（#884）。フォーカス行の有無では代用できない:
-            // 一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしてもそれは動かない
-            // ため、常に項目向けメニューになって「新規作成」へ辿り着けなかった（実機で確認）。
-            // Explorer と同じく、余白の右クリックはフォルダー向けメニューを出す。行の上での
-            // 右クリックは `WM_RBUTTONDOWN` / `WM_RBUTTONUP` が既にその行を単独選択している。
+            // マウス由来の判定は**押した点の下に行があるか**（#884）。フォーカス行の有無では
+            // 代用できない: 一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしても
+            // それは動かないため、常に項目向けメニューになって「新規作成」へ辿り着けなかった
+            // （実機で確認）。Explorer と同じく、余白の右クリックはフォルダー向けメニューを出す。
+            // 行の上での右クリックは `WM_RBUTTONDOWN` / `WM_RBUTTONUP` が既にその行を単独選択
+            // している。
+            //
+            // **キーボード由来（`Shift+F10`）だけはフォーカス行**（#1753）。押した場所が無い
+            // ので、代わりに実カーソルを引くと「打鍵したときにマウスがどこにあったか」でメニュー
+            // が決まる。フォーカス行を対象にするのは実行側とも揃う——選択が空なら
+            // `Pane::get_selected_file_items` がフォーカス行 1 件へフォールバックする（#1274）。
+            // フォーカス行が無ければ `None`＝フォルダー向けメニュー。
+            let target = state.ui.pane_manager.panes[idx]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .and_then(|lv| {
+                    context_menu_target(origin, &|x, y| lv.index_at_point(x, y), &|| {
+                        lv.get_focused_item_index()
+                            .and_then(|i| usize::try_from(i).ok())
+                    })
+                });
+
             let mut has_selection = false;
             let mut selected_is_dir = false;
             let mut selected_is_registered = false;
             let mut selected_is_pinned = false;
-            if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
-                && let Some(index) = lv.index_at_point(point.x, point.y)
-            {
+            if let Some(index) = target {
                 has_selection = true;
-                if let Some(item) = lv.item_at(index)
+                if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
+                    && let Some(item) = lv.item_at(index)
                     && item.file_type == crate::domain::FileType::Directory
                 {
                     selected_is_dir = true;
@@ -818,10 +877,11 @@ impl MainWindowActions {
     /// 出し、ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
     /// 末尾には `context_menus = ["tree"]` を書いたユーザーコマンドが並ぶ（#1735）。
     ///
-    /// **対象は押したノードで、決めるのは [`tree_context_menu_node`]**（#1742）。ノードの無い
-    /// 余白ではメニューを出さない——ここに出せる項目はすべてノード依存で、場所に依らない項目が
-    /// 1 つも無いため（Explorer は余白で「すべてのフォルダーの表示」等の表示オプションだけを
-    /// 出すが、それは持ち込む項目が別に要る話なので切り分ける）。
+    /// **対象は押したノードで、決めるのは [`context_menu_target`]**（#1742。一覧と共有する
+    /// 1 か所, #1753）。ノードの無い余白ではメニューを出さない——ここに出せる項目はすべて
+    /// ノード依存で、場所に依らない項目が 1 つも無いため（Explorer は余白で「すべての
+    /// フォルダーの表示」等の表示オプションだけを出すが、それは持ち込む項目が別に要る話なので
+    /// 切り分ける）。
     ///
     /// # Safety
     ///
@@ -839,7 +899,7 @@ impl MainWindowActions {
                         return None;
                     }
                     let node =
-                        tree_context_menu_node(origin, &|x, y| tv.node_at_point(x, y), &|| {
+                        context_menu_target(origin, &|x, y| tv.node_at_point(x, y), &|| {
                             tv.selected_node()
                         })?;
                     let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
@@ -1112,49 +1172,50 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    /// マウス由来の対象は**押した点のノード**。選択ノードは引かない。
+    /// マウス由来の対象は**押した点の行 / ノード**。現在の対象（選択・フォーカス）は引かない。
     #[test]
     fn mouse_context_menu_targets_the_node_under_the_cursor() {
         let hit_calls = Cell::new(0usize);
-        let selected_calls = Cell::new(0usize);
-        let node = tree_context_menu_node(
+        let current_calls = Cell::new(0usize);
+        let node = context_menu_target(
             ContextMenuOrigin::Mouse(120, 240),
             &|_, _| {
                 hit_calls.set(hit_calls.get() + 1);
                 Some(7)
             },
             &|| {
-                selected_calls.set(selected_calls.get() + 1);
+                current_calls.set(current_calls.get() + 1);
                 Some(3)
             },
         );
         assert_eq!(node, Some(7));
         assert_eq!(hit_calls.get(), 1);
-        // 選択ノードを引いた時点で「押した場所と違うノード」への逆戻り（#1742）。
-        assert_eq!(selected_calls.get(), 0);
+        // 現在の対象を引いた時点で「押した場所と違うノード」への逆戻り（#1742）。
+        assert_eq!(current_calls.get(), 0);
     }
 
-    /// **余白（ヒットテストが外れる位置）ではメニューを出さない。**
+    /// **余白（ヒットテストが外れる位置）では対象なし。**
     ///
-    /// 選択ノードがあっても `None`。ここを選択ノードへフォールバックさせると、#1735 で載せた
-    /// ユーザーコマンドが押していないフォルダーを対象に外部プロセスを起動する経路が戻る。
+    /// 現在の対象があっても `None`。ここをフォールバックさせると、ツリーでは #1735 で載せた
+    /// ユーザーコマンドが押していないフォルダーを対象に外部プロセスを起動する経路が戻り、
+    /// 一覧では余白を右クリックしても「新規作成」へ辿り着けなくなる（#884）。
     #[test]
     fn mouse_context_menu_over_blank_opens_nothing() {
-        let selected_calls = Cell::new(0usize);
-        let node =
-            tree_context_menu_node(ContextMenuOrigin::Mouse(120, 4000), &|_, _| None, &|| {
-                selected_calls.set(selected_calls.get() + 1);
-                Some(3)
-            });
+        let current_calls = Cell::new(0usize);
+        let node = context_menu_target(ContextMenuOrigin::Mouse(120, 4000), &|_, _| None, &|| {
+            current_calls.set(current_calls.get() + 1);
+            Some(3)
+        });
         assert_eq!(node, None);
-        assert_eq!(selected_calls.get(), 0);
+        assert_eq!(current_calls.get(), 0);
     }
 
-    /// キーボード由来（`Shift+F10`）は選択ノード。カーソルがどこにあっても開ける。
+    /// キーボード由来（`Shift+F10`）は現在の対象（ツリーの選択ノード / 一覧のフォーカス行）。
+    /// カーソルがどこにあっても開ける。
     #[test]
     fn keyboard_context_menu_targets_the_selected_node() {
         let hit_calls = Cell::new(0usize);
-        let node = tree_context_menu_node(
+        let node = context_menu_target(
             ContextMenuOrigin::Keyboard,
             &|_, _| {
                 hit_calls.set(hit_calls.get() + 1);
@@ -1163,15 +1224,50 @@ mod tests {
             &|| Some(3),
         );
         assert_eq!(node, Some(3));
-        // 打鍵とカーソル位置は無関係なので、ヒットテストは引かない。
+        // 打鍵とカーソル位置は無関係なので、ヒットテストは引かない。**ここが引かれていたのが
+        // #1753**——一覧は実カーソルの下の行でメニューが決まっていた。
         assert_eq!(hit_calls.get(), 0);
     }
 
-    /// キーボード由来で選択が無ければ出さない（対象の無いメニューを開かない）。
+    /// キーボード由来で現在の対象が無ければ `None`。
+    ///
+    /// ツリーはメニューごと出さず、一覧はフォルダー向け（新規作成・貼り付け）メニューを出す。
     #[test]
     fn keyboard_context_menu_without_selection_opens_nothing() {
-        let node = tree_context_menu_node(ContextMenuOrigin::Keyboard, &|_, _| Some(7), &|| None);
+        let node = context_menu_target(ContextMenuOrigin::Keyboard, &|_, _| Some(7), &|| None);
         assert_eq!(node, None);
+    }
+
+    /// 列ヘッダー帯の判定は**マウス由来だけ**（#1753）。
+    ///
+    /// キーボード由来でここが引かれると、マウスがヘッダーの上にある間は `Shift+F10` が
+    /// 「表示する列」メニューを出し、一覧のメニューへ辿り着けない。
+    #[test]
+    fn header_is_only_judged_for_mouse_origin() {
+        let header_calls = Cell::new(0usize);
+        let count = |x: i32, y: i32| {
+            header_calls.set(header_calls.get() + 1);
+            // 帯の中を必ず真にする問い合わせ。キーボード由来なら 1 度も呼ばれない。
+            let _ = (x, y);
+            true
+        };
+        assert!(context_menu_on_header(
+            ContextMenuOrigin::Mouse(120, 8),
+            &count
+        ));
+        assert_eq!(header_calls.get(), 1);
+
+        assert!(!context_menu_on_header(ContextMenuOrigin::Keyboard, &count));
+        assert_eq!(header_calls.get(), 1);
+    }
+
+    /// マウス由来でも帯の外なら偽（従来どおり `point_in_header` の答えをそのまま使う）。
+    #[test]
+    fn header_follows_the_hit_test_for_mouse_origin() {
+        assert!(!context_menu_on_header(
+            ContextMenuOrigin::Mouse(120, 400),
+            &|_, _| false
+        ));
     }
 
     /// `lparam` の読み分け。キーボード由来は両ワードが `-1`。
