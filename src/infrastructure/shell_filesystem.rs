@@ -121,9 +121,12 @@ const NAMESPACE_OWNED_ATTRIBUTES: u32 =
 struct ShellItemProperties {
     size: u64,
     last_modified: Option<SystemTime>,
-    /// 作成日時（#1500）。`PKEY_DateCreated` から取る。ローカルの `WIN32_FIND_DATAW` と違い
-    /// **ここでは 1 プロパティぶん実費が増える**（同じストアからの `GetValue` が 1 回）。
-    /// `PKEY_DateModified` と同じストア・同じフラグなので、遅いハンドラーを新たに踏むことはない。
+    /// 作成日時（#1500）。`PKEY_DateCreated` から取る。
+    ///
+    /// **`GetValue` が 1 回増えるが実測では計測できる差にならない**。547 件のフォルダーを
+    /// `list_directory` した best-of-5 が 4 プロパティで 19.34ms / 3 プロパティ（この値を
+    /// 読まない版）で 19.30ms、同じ 4 プロパティ版の実行間ばらつきが 19.3〜21.4ms
+    /// （2026-08-17 実測）。開くのは変わらず 1 回で、支配項はストアを開くほうにある。
     created: Option<SystemTime>,
     /// `PKEY_FileAttributes` の生値（[`INVALID_FILE_ATTRIBUTES`] を含む）。**ここで濾さない**——
     /// 何を `attributes` へ載せるかの判断は [`merge_attributes`] 1 か所に集める。手前で濾すと、
@@ -310,9 +313,12 @@ unsafe fn classify_shell_item(item: &IShellItem, sfgao: u32) -> FileType {
 /// # なぜプロパティストアを 1 回だけ開くのか
 ///
 /// `IShellItem2::GetUInt64` / `GetFileTime` / `GetUInt32` はプロパティごとに内部でストアを開く。
-/// ごみ箱 547 件の実測で、ストアを 1 回開いて 3 回 `GetValue` する形が 44ms、個別 getter が 64ms
-/// （#1500 で作成日時が加わり `GetValue` は 4 回になったが、開くのは変わらず 1 回）。
+/// ごみ箱 547 件の実測で、ストアを 1 回開いて 3 回 `GetValue` する形が 44ms、個別 getter が 64ms。
 /// 加えて個別 getter はフラグを選べないので、上記の遅延を避けられない。
+///
+/// **コストを決めているのは `GetValue` の回数ではなくストアを開く回数**（#1500 で 4 回目を
+/// 足したときの実測は [`ShellItemProperties::created`] 参照）。プロパティを足すときは
+/// この関数の中へ入れること。
 ///
 /// # Safety
 /// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
