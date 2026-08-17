@@ -16,6 +16,73 @@ pub struct MainWindowLayout;
 /// プレビューペインの最小幅（96 DPI 論理px）。splitter でこれ未満には縮められない（#796）。
 const PREVIEW_MIN_WIDTH_PX: i32 = 220;
 
+/// ヘッダーとステータスバーに挟まれた領域を横に割る境界。**layout と splitter のヒットテストは
+/// この 1 つの計算だけを見る**（#1747）。
+///
+/// どの境界にも、左右の子ウィンドウの間に**親のクライアント画素を `gap` ぶん露出させる**。
+/// 境界に独立した splitter ウィンドウを置かず親のマウスメッセージでヒットテストする形（#796）
+/// なので、子が隙間なく接すると `WM_MOUSEMOVE` も `WM_LBUTTONDOWN` も親へ届かず、判定コードが
+/// 在っても**実マウスからは到達不能**になる。プレビュー境界がまさにそれで、幅は永続化されるのに
+/// ドラッグで変えられなかった（#1747）。ツリー境界は `content_x = tree_width + gap` で初めから
+/// 露出していたため機能していた。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentSplit {
+    /// プレビューペインの実効幅。0 なら非表示（境界も無い）。
+    preview_width: i32,
+    /// プレビュー境界の x ＝ プレビューホストの左端。露出帯は `preview_split_x - gap` から
+    /// `preview_split_x` の手前まで。
+    preview_split_x: i32,
+    /// ツリーと一覧が使える幅（プレビュー幅と境界の余白を除いた残り）。
+    work_width: i32,
+    tree_width: i32,
+    content_x: i32,
+    content_width: i32,
+}
+
+impl ContentSplit {
+    /// 唯一の作り方。Win32 に触れないので単体テストできる。`gap` / `preview_width` は物理px。
+    fn new(
+        width: i32,
+        gap: i32,
+        preview_width: i32,
+        show_tree_view: bool,
+        tree_splitter_pos: f32,
+    ) -> Self {
+        let preview_split_x = width - preview_width;
+        // プレビューが出ているときだけ、境界のぶん作業幅を削る。非表示のときに削ると
+        // 右端に使い道の無い帯が残る。
+        let work_width = if preview_width > 0 {
+            (preview_split_x - gap).max(0)
+        } else {
+            width.max(0)
+        };
+
+        let tree_width = if show_tree_view {
+            (work_width as f32 * tree_splitter_pos) as i32
+        } else {
+            0
+        };
+        // ツリーが無いときは境界も無いので余白を取らない（レイアウトとヒットテストで
+        // 食い違っていた・#1747）。
+        let content_x = if show_tree_view { tree_width + gap } else { 0 };
+        let content_width = (work_width - content_x).max(0);
+
+        Self {
+            preview_width,
+            preview_split_x,
+            work_width,
+            tree_width,
+            content_x,
+            content_width,
+        }
+    }
+
+    /// 2 ペイン時のペイン境界の x。
+    fn pane_split_x(&self, pane_splitter_pos: f32) -> i32 {
+        self.content_x + (pane_splitter_pos * self.content_width as f32) as i32
+    }
+}
+
 impl MainWindowLayout {
     /// プレビューペインが確保する実効物理幅。表示 ON かつホスト生成済みのときだけ幅を返し、
     /// それ以外は 0。**現在のクライアント幅 `total_width` に対して毎回再クランプする**（#796）:
@@ -33,6 +100,19 @@ impl MainWindowLayout {
         let hi = (total_width * 7 / 10).max(0);
         let lo = theme.scale(PREVIEW_MIN_WIDTH_PX).min(hi);
         desired.clamp(lo, hi)
+    }
+
+    /// 現在の状態とクライアント幅から境界を引く。layout もヒットテストもここを通す（#1747）。
+    fn content_split(state: &WindowState, width: i32) -> ContentSplit {
+        let preview_width = Self::preview_pane_width(state, width);
+        let theme = &state.ui.theme_state.theme;
+        ContentSplit::new(
+            width,
+            theme.scale(layout::SIDE_MARGIN),
+            preview_width,
+            state.ui.layout_state.show_tree_view,
+            state.ui.layout_state.tree_splitter_pos,
+        )
     }
 
     /// # Safety
@@ -154,7 +234,7 @@ impl MainWindowLayout {
         header_height: i32,
         sb_height: i32,
     ) {
-        let gap = state.ui.theme_state.theme.scale(layout::SIDE_MARGIN);
+        let split = Self::content_split(state, width);
         let list_y = header_height;
         let list_height = if height > header_height + sb_height {
             height - header_height - sb_height
@@ -163,30 +243,22 @@ impl MainWindowLayout {
         };
 
         // #795: 右端にプレビューペインを確保する。表示 ON かつホスト生成済みのときだけ幅を取り、
-        // ツリー/一覧はプレビュー分を差し引いた作業幅（`work_width`）に収める。幅は現在のクライアント
-        // 幅に対して再クランプ済み（#796・`preview_pane_width`）。ホストの配置と表示切替はここで直接
-        // 行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
-        let preview_width = Self::preview_pane_width(state, width);
-        let preview_visible = preview_width > 0;
+        // ツリー/一覧はプレビュー分と境界の余白を差し引いた作業幅（`work_width`）に収める。幅は
+        // 現在のクライアント幅に対して再クランプ済み（#796・`preview_pane_width`）。ホストの配置と
+        // 表示切替はここで直接行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            if preview_visible {
-                host.set_bounds(width - preview_width, list_y, preview_width, list_height);
+            if split.preview_width > 0 {
+                host.set_bounds(
+                    split.preview_split_x,
+                    list_y,
+                    split.preview_width,
+                    list_height,
+                );
                 host.set_visible(true);
             } else {
                 host.set_visible(false);
             }
         }
-        let work_width = if width > preview_width {
-            width - preview_width
-        } else {
-            0
-        };
-
-        let tree_width = if state.ui.layout_state.show_tree_view {
-            (work_width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
-        } else {
-            0
-        };
 
         if let Some(tv) = &state.ui.tree_view_state.view {
             let cmd = if state.ui.layout_state.show_tree_view {
@@ -206,7 +278,7 @@ impl MainWindowLayout {
                         None,
                         0,
                         list_y,
-                        tree_width,
+                        split.tree_width,
                         list_height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )
@@ -215,20 +287,15 @@ impl MainWindowLayout {
             }
         }
 
-        // List View Content Area（プレビュー分を除いた作業幅内に収める）。
-        let content_x = if state.ui.layout_state.show_tree_view {
-            tree_width + gap
-        } else {
-            0
-        };
-        let content_width = if work_width > content_x {
-            work_width - content_x
-        } else {
-            0
-        };
-
         unsafe {
-            Self::layout_panes(hdwp, state, content_x, content_width, list_y, list_height);
+            Self::layout_panes(
+                hdwp,
+                state,
+                split.content_x,
+                split.content_width,
+                list_y,
+                list_height,
+            );
         }
     }
 
@@ -268,17 +335,16 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let preview_width = Self::preview_pane_width(state, width);
-        let theme = &state.ui.theme_state.theme;
-        let gap = theme.scale(layout::SIDE_MARGIN);
-        // ツリー/一覧はプレビュー分を差し引いた作業幅内に収まる（layout_content と一致）。
-        let work_width = (width - preview_width).max(0);
+        // 境界は layout_content と同じ計算から引く（#1747）。
+        let split = Self::content_split(state, width);
+        let tolerance = state
+            .ui
+            .theme_state
+            .theme
+            .scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
 
         // Check Preview Splitter（右端プレビューペインの左境界・#796）。
-        if preview_width > 0
-            && (x - (width - preview_width)).abs()
-                < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE)
-        {
+        if split.preview_width > 0 && (x - split.preview_split_x).abs() < tolerance {
             state.ui.layout_state.is_dragging_preview_splitter = true;
             unsafe {
                 SetCapture(window);
@@ -286,22 +352,8 @@ impl MainWindowLayout {
             return true;
         }
 
-        let tree_width = if state.ui.layout_state.show_tree_view {
-            (work_width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
-        } else {
-            0
-        };
-        let content_x = tree_width + gap;
-        let content_width = if work_width > content_x {
-            work_width - content_x
-        } else {
-            0
-        };
-
         // Check Tree Splitter
-        if state.ui.layout_state.show_tree_view
-            && (x - tree_width).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE)
-        {
+        if state.ui.layout_state.show_tree_view && (x - split.tree_width).abs() < tolerance {
             state.ui.layout_state.is_dragging_tree_splitter = true;
             unsafe {
                 SetCapture(window);
@@ -311,11 +363,9 @@ impl MainWindowLayout {
 
         // Check Pane Splitter
         if count == 2 {
-            let split_x_rel =
-                (state.ui.layout_state.pane_splitter_pos * content_width as f32) as i32;
-            let split_x_abs = content_x + split_x_rel;
+            let split_x_abs = split.pane_split_x(state.ui.layout_state.pane_splitter_pos);
 
-            if (x - split_x_abs).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE) {
+            if (x - split_x_abs).abs() < tolerance {
                 state.ui.layout_state.is_dragging_pane_splitter = true;
                 unsafe {
                     SetCapture(window);
@@ -362,39 +412,24 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let preview_width = Self::preview_pane_width(state, width);
+        // 境界は layout_content と同じ計算から引く（#1747）。
+        let split = Self::content_split(state, width);
         let theme = &state.ui.theme_state.theme;
-        let gap = theme.scale(layout::SIDE_MARGIN);
         let dpi = theme.dpi() as i32;
         let tolerance = theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
-        // ツリー/一覧はプレビュー分を差し引いた作業幅内に収まる（layout_content と一致）。
-        let work_width = (width - preview_width).max(0);
 
-        let tree_width = if state.ui.layout_state.show_tree_view {
-            (work_width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
+        let split_x_abs = if count == 2 {
+            split.pane_split_x(state.ui.layout_state.pane_splitter_pos)
         } else {
-            0
+            split.content_x
         };
-        let content_x = tree_width + gap;
-        let content_width = if work_width > content_x {
-            work_width - content_x
-        } else {
-            0
-        };
-
-        let split_x_rel = if count == 2 {
-            (state.ui.layout_state.pane_splitter_pos * content_width as f32) as i32
-        } else {
-            0
-        };
-        let split_x_abs = content_x + split_x_rel;
 
         // Cursor change logic
         let near_tree_split =
-            state.ui.layout_state.show_tree_view && (x - tree_width).abs() < tolerance;
+            state.ui.layout_state.show_tree_view && (x - split.tree_width).abs() < tolerance;
         let near_pane_split = count == 2 && (x - split_x_abs).abs() < tolerance;
         let near_preview_split =
-            preview_width > 0 && (x - (width - preview_width)).abs() < tolerance;
+            split.preview_width > 0 && (x - split.preview_split_x).abs() < tolerance;
 
         if state.ui.layout_state.is_dragging_pane_splitter
             || state.ui.layout_state.is_dragging_tree_splitter
@@ -410,8 +445,8 @@ impl MainWindowLayout {
         }
 
         // Handle Tree Resize
-        if state.ui.layout_state.is_dragging_tree_splitter && work_width > 0 {
-            let mut new_pos = x as f32 / work_width as f32;
+        if state.ui.layout_state.is_dragging_tree_splitter && split.work_width > 0 {
+            let mut new_pos = x as f32 / split.work_width as f32;
             // 上限 50%（ツリーが一覧を押し潰さないように）。範囲は config からの復元と共有する（#1420）。
             new_pos = new_pos.clamp(layout::TREE_SPLITTER_MIN, layout::TREE_SPLITTER_MAX);
             state.ui.layout_state.tree_splitter_pos = new_pos;
@@ -425,10 +460,10 @@ impl MainWindowLayout {
         }
 
         // Handle Pane Resize
-        if state.ui.layout_state.is_dragging_pane_splitter && content_width > 0 {
+        if state.ui.layout_state.is_dragging_pane_splitter && split.content_width > 0 {
             // Rel position relative to content area
-            let rel_x = x - content_x; // x relative to content start
-            let mut new_pos = rel_x as f32 / content_width as f32;
+            let rel_x = x - split.content_x; // x relative to content start
+            let mut new_pos = rel_x as f32 / split.content_width as f32;
             new_pos = new_pos.clamp(layout::PANE_SPLITTER_MIN, layout::PANE_SPLITTER_MAX);
             state.ui.layout_state.pane_splitter_pos = new_pos;
             unsafe {
@@ -440,7 +475,8 @@ impl MainWindowLayout {
             }
         }
 
-        // Handle Preview Resize（#796）: 右端から x までを幅とし、論理px で保持する。ウィンドウ幅の
+        // Handle Preview Resize（#796）: 右端から x までを幅とし、論理px で保持する。境界 x の
+        // 定義（`ContentSplit::preview_split_x` ＝ `width - preview_width`）の逆算。ウィンドウ幅の
         // 70% を上限、`PREVIEW_MIN_WIDTH_PX` を下限にクランプする。
         if state.ui.layout_state.is_dragging_preview_splitter && width > 0 {
             let max_phys = (width * 7 / 10).max(1);
@@ -454,6 +490,128 @@ impl MainWindowLayout {
                 let h = rect.bottom - rect.top;
                 Self::layout(window, state, w, h);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Theme::scale`（`theme.rs`）と同じ換算。DPI を振って境界を組み立てるために置く。
+    fn scaled(value: i32, dpi: i32) -> i32 {
+        value * dpi / 96
+    }
+
+    fn split_at(dpi: i32, width: i32, preview_width: i32, show_tree_view: bool) -> ContentSplit {
+        ContentSplit::new(
+            width,
+            scaled(layout::SIDE_MARGIN, dpi),
+            preview_width,
+            show_tree_view,
+            0.25,
+        )
+    }
+
+    const DPIS: [i32; 4] = [96, 120, 144, 192];
+
+    /// プレビュー境界に**親ウィンドウのクライアント画素が露出する**（#1747 の中身）。
+    ///
+    /// 一覧の右端がホストの左端と同じ x だと、その帯には子ウィンドウしか居らず親へ
+    /// `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` が届かない＝ヒットテストのコードが在っても実マウスから
+    /// 到達できない。**幅の値ではなく「隙間が空いているか」を見る**のはそのため。
+    #[test]
+    fn the_preview_boundary_exposes_a_band_of_the_parent_window() {
+        for dpi in DPIS {
+            let gap = scaled(layout::SIDE_MARGIN, dpi);
+            let split = split_at(dpi, 1600, scaled(320, dpi), true);
+
+            assert!(gap > 0, "dpi={dpi}: 余白が 0 では帯が作れない");
+            assert_eq!(
+                split.content_x + split.content_width,
+                split.preview_split_x - gap,
+                "dpi={dpi}: 一覧の右端がプレビュー境界に接している（親へマウスが届かない）"
+            );
+        }
+    }
+
+    /// 露出帯のどの x でも境界のヒット判定に入る（帯が広すぎて掴めない x が無い）。
+    #[test]
+    fn every_x_in_the_exposed_band_hits_the_preview_splitter() {
+        for dpi in DPIS {
+            let gap = scaled(layout::SIDE_MARGIN, dpi);
+            let tolerance = scaled(layout::SPLITTER_HIT_TEST_TOLERANCE, dpi);
+            let split = split_at(dpi, 1600, scaled(320, dpi), true);
+
+            for x in (split.preview_split_x - gap)..split.preview_split_x {
+                assert!(
+                    (x - split.preview_split_x).abs() < tolerance,
+                    "dpi={dpi}: 露出帯の x={x} が判定範囲の外（掴めない画素が残る）"
+                );
+            }
+        }
+    }
+
+    /// ツリー境界の露出帯は従来どおり `SIDE_MARGIN`（プレビュー側を直した巻き添えで消えない）。
+    #[test]
+    fn the_tree_boundary_keeps_its_exposed_band() {
+        for dpi in DPIS {
+            let gap = scaled(layout::SIDE_MARGIN, dpi);
+            let split = split_at(dpi, 1600, scaled(320, dpi), true);
+
+            assert_eq!(
+                split.content_x - split.tree_width,
+                gap,
+                "dpi={dpi}: ツリー境界の帯が変わった"
+            );
+        }
+    }
+
+    /// プレビュー非表示なら境界そのものが無いので、右端に余白を取らない。
+    #[test]
+    fn a_hidden_preview_pane_takes_no_margin() {
+        let split = split_at(144, 1600, 0, true);
+
+        assert_eq!(split.work_width, 1600);
+        assert_eq!(split.content_x + split.content_width, 1600);
+    }
+
+    /// ツリー非表示なら一覧は左端から始まる。
+    ///
+    /// ヒットテスト側だけ `tree_width + gap`（ツリーが無くても `gap`）を使っており、ペイン境界の
+    /// 判定が layout と食い違っていた。境界の計算を 1 つにしたので値も一致する（#1747）。
+    #[test]
+    fn a_hidden_tree_view_starts_the_content_at_the_left_edge() {
+        let split = split_at(144, 1600, scaled(320, 144), false);
+
+        assert_eq!(split.tree_width, 0);
+        assert_eq!(split.content_x, 0);
+        assert_eq!(split.content_width, split.work_width);
+    }
+
+    /// ドラッグで指した x に境界が戻る（`handle_mouse_move` の逆算 `width - x` と往復する）。
+    #[test]
+    fn dragging_to_an_x_puts_the_boundary_back_on_that_x() {
+        let width = 1600;
+        for x in [500, 900, 1277] {
+            let preview_width = width - x; // handle_mouse_move の new_phys
+            let split = ContentSplit::new(width, 3, preview_width, true, 0.25);
+
+            assert_eq!(split.preview_split_x, x, "境界がドラッグ位置とずれる");
+        }
+    }
+
+    /// 上限（クライアント幅の 70%）までプレビューを広げても、一覧が消えない。
+    #[test]
+    fn the_widest_preview_pane_still_leaves_room_for_the_list() {
+        for dpi in DPIS {
+            let width = 1600;
+            let split = split_at(dpi, width, width * 7 / 10, true);
+
+            assert!(
+                split.content_width > 0,
+                "dpi={dpi}: 一覧の幅が無くなった（掴む相手も消える）"
+            );
         }
     }
 }
