@@ -875,11 +875,17 @@ impl MainWindowActions {
                     //
                     // 実行時の対象は `last_focused_pane`（`IDM_TAB_OPEN_IN_NEW_TAB` の
                     // ハンドラー）が選ぶ。つまり**この項目だけは `node` ではなく選択ノードで
-                    // 動く**が、両者は必ず一致する: マウス由来なら `WM_RBUTTONDOWN` /
-                    // `WM_RBUTTONUP` がヒットした表示 index を単独選択済みで、`node` は同じ
-                    // index から引いたノード。キーボード由来なら `node` が選択ノードそのもの
-                    // （#1742）。**一致しない場合はメニューを出さない**（余白）ので、ここに
-                    // 「押していない場所が開く」経路は残らない。
+                    // 動く**が、両者は一致する（#1742）:
+                    //
+                    // - マウス由来: `WM_RBUTTONDOWN` / `WM_RBUTTONUP` は**押した点でヒット
+                    //   テストした表示 index**を単独選択し、`WM_CONTEXTMENU` にもその押下点を
+                    //   載せる。`node` は同じ点から引くので同じノードになる。右ドラッグ保留を
+                    //   経る経路が解放位置を載せていたのがレビュー P2 で、そこを押下点へ揃えた
+                    //   ——揃えないと、このメニューは中身が解放位置・この項目が押下行になる。
+                    // - キーボード由来: `node` が選択ノードそのもの。
+                    //
+                    // **一致しない場合はメニューを出さない**（余白）ので、ここに「押していない
+                    // 場所が開く」経路は残らない。
                     let builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
