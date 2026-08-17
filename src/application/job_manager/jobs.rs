@@ -956,10 +956,14 @@ impl FileJob for DuplicateNameResolveJob {
         // すると、捨てた解決の同期 HTTP が新しい解決と重なる）。キャンセル後は「空いている」と
         // 答えて探索を打ち切り、結果はこの直後の確認で捨てる。複数選択（#1427）では項目数だけ
         // 往復が伸びるので、この粒度の確認は単一のときより効く。
+        // 確保済みの名前は FS の名前同値規則で畳む（PR#1744 レビュー P2）。既存名の判定
+        // （`name_exists`）が畳むのに確保集合だけ生の文字列で比べると、Box で `foo~2.txt` と
+        // `FOO~2.txt` を別物と見なして同じ名前を 2 つ投入する。
         let display_names: Vec<String> = req.items.iter().map(|(_, name)| name.clone()).collect();
-        let unique_names = resolve_duplicate_names(&display_names, |n| {
-            !cancelled() && name_exists(req.fs.as_ref(), &req.dest_dir, n)
-        });
+        let unique_names =
+            resolve_duplicate_names(&display_names, req.fs.name_equivalence(), |n| {
+                !cancelled() && name_exists(req.fs.as_ref(), &req.dest_dir, n)
+            });
         // 解決後の確認。応答しない FS で長く待った後の結果は、その間にユーザーが移動していれば
         // 捨てる（通知すると今いる場所と無関係な複製ダイアログが突然開く）。打ち切った探索の
         // 中途半端な名前を通知しないのも、この確認の役目。
