@@ -1531,9 +1531,11 @@ impl FileOperationController {
             DropEffectKind::Move => true,
             DropEffectKind::Link => return, // 上で分岐済み。
             // 既定: 同一ボリューム（ドライブ）なら移動・別ボリュームならコピー（Explorer 準拠）。
-            DropEffectKind::Default => {
-                default_is_move(same_fs, sources.first().map(|s| &s.path), &target_dir)
-            }
+            DropEffectKind::Default => default_is_move(
+                same_fs,
+                sources.iter().map(|s| s.path.as_path()),
+                &target_dir,
+            ),
         };
 
         // Eligible のみ投入。Redundant / DestReadOnly / IntoSelfOrChild は黙って無視
@@ -1858,7 +1860,11 @@ impl FileOperationController {
         } else if shift {
             true
         } else {
-            default_is_move(same_fs, sources.first().map(|s| &s.path), &target_dir)
+            default_is_move(
+                same_fs,
+                sources.iter().map(|s| s.path.as_path()),
+                &target_dir,
+            )
         };
 
         match evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref()) {
@@ -1931,7 +1937,7 @@ impl FileOperationController {
         } else if shift {
             true
         } else {
-            default_is_move(same_fs, paths.first(), &target_dir)
+            default_is_move(same_fs, paths.iter().map(|p| p.as_path()), &target_dir)
         };
 
         match evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref()) {
@@ -1991,7 +1997,7 @@ impl FileOperationController {
         } else if shift {
             true
         } else {
-            default_is_move(same_fs, paths.first(), &target_dir)
+            default_is_move(same_fs, paths.iter().map(|p| p.as_path()), &target_dir)
         };
 
         // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダー由来）。全 source の親が
@@ -3640,14 +3646,32 @@ fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
 
 /// 修飾なしドロップの既定 copy/move 判定。同一 FS かつ同一ボリューム（ドライブ）なら移動、
 /// それ以外はコピー。ボリュームが判定できない（非ローカル等）場合は同一 FS なら移動とする。
-fn default_is_move(same_fs: bool, src: Option<&PathBuf>, dst: &std::path::Path) -> bool {
+///
+/// **全ソースを見る**（#1644 レビュー P2）。1 回の選択が複数ボリュームにまたがりうるため
+/// ——横断集約一覧（`pinned://`）では `C:\…` と `D:\…` のピンを同時に選べ、どちらも共有
+/// ローカル FS なので `same_fs` は真になる。先頭 1 件で決めると、宛先が `C:\dest` のとき
+/// **並び順で結果が変わる**（C: が先頭ならバッチ全体が move ＝ D: の項目まで出所が消え、
+/// D: が先頭なら copy）。1 件でも別ボリュームがあれば copy へ倒す。
+///
+/// 効果は選択全体で 1 つに決める（Explorer も同じ）。項目ごとに move/copy を混ぜると、
+/// 可否カーソルが提示する 1 つの効果と実際の操作が食い違う。
+fn default_is_move<'a>(
+    same_fs: bool,
+    srcs: impl IntoIterator<Item = &'a std::path::Path>,
+    dst: &std::path::Path,
+) -> bool {
     if !same_fs {
         return false;
     }
-    match (src.and_then(|p| volume_of(p)), volume_of(dst)) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-        _ => true,
-    }
+    let Some(dest_volume) = volume_of(dst) else {
+        // 宛先のボリュームが分からない（非ローカル）なら、同一 FS なので move。
+        return true;
+    };
+    srcs.into_iter().all(|p| match volume_of(p) {
+        Some(v) => v.eq_ignore_ascii_case(&dest_volume),
+        // ボリュームを判定できない source は宛先と同一とみなす（従来と同じ）。
+        None => true,
+    })
 }
 
 /// 貼り付け（#873）の move が **全トップレベル項目について完了したか**（Win32 非依存・純粋）。
@@ -5555,53 +5579,79 @@ mod tests {
         assert_eq!(volume_of(std::path::Path::new("foo\\bar")), None);
     }
 
+    /// `default_is_move` へ渡す source 列（テストの読みやすさ用）。
+    fn vols(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    fn is_move_default(same_fs: bool, srcs: &[PathBuf], dst: &str) -> bool {
+        default_is_move(
+            same_fs,
+            srcs.iter().map(|p| p.as_path()),
+            std::path::Path::new(dst),
+        )
+    }
+
     #[test]
     fn default_is_move_same_volume_moves() {
-        let src = PathBuf::from("C:\\a\\file.txt");
         // 同一 FS・同一ドライブ → 移動。
-        assert!(default_is_move(
-            true,
-            Some(&src),
-            std::path::Path::new("C:\\b")
-        ));
+        assert!(is_move_default(true, &vols(&["C:\\a\\file.txt"]), "C:\\b"));
     }
 
     #[test]
     fn default_is_move_other_volume_copies() {
-        let src = PathBuf::from("C:\\a\\file.txt");
         // 同一 FS でも別ドライブ → コピー。
-        assert!(!default_is_move(
-            true,
-            Some(&src),
-            std::path::Path::new("D:\\b")
-        ));
+        assert!(!is_move_default(true, &vols(&["C:\\a\\file.txt"]), "D:\\b"));
         // 大文字小文字は無視する。
-        let src_lower = PathBuf::from("c:\\a\\file.txt");
-        assert!(default_is_move(
-            true,
-            Some(&src_lower),
-            std::path::Path::new("C:\\b")
-        ));
+        assert!(is_move_default(true, &vols(&["c:\\a\\file.txt"]), "C:\\b"));
     }
 
     #[test]
     fn default_is_move_cross_fs_copies() {
-        let src = PathBuf::from("C:\\a\\file.txt");
         // 別 FS は常にコピー。
-        assert!(!default_is_move(
+        assert!(!is_move_default(
             false,
-            Some(&src),
-            std::path::Path::new("C:\\b")
+            &vols(&["C:\\a\\file.txt"]),
+            "C:\\b"
         ));
     }
 
     #[test]
     fn default_is_move_unknown_volume_moves_on_same_fs() {
         // ボリューム不明（非ローカル等）は同一 FS なら移動。
-        assert!(default_is_move(
+        assert!(is_move_default(true, &vols(&[]), "gdrive://xyz"));
+        assert!(is_move_default(
             true,
-            None,
-            std::path::Path::new("gdrive://xyz")
+            &vols(&["gdrive://abc"]),
+            "gdrive://xyz"
+        ));
+    }
+
+    /// 既定効果は**全ソース**のボリュームで決める（#1644 レビュー P2）。
+    ///
+    /// 横断集約一覧（`pinned://`）では `C:\…` と `D:\…` のピンを同時に選べ、どちらも共有
+    /// ローカル FS なので `same_fs` は真になる。先頭 1 件で決めていたときは、宛先が `C:\dest`
+    /// なら**並び順で結果が変わっていた**——C: が先頭ならバッチ全体が move ＝ **D: の項目まで
+    /// 出所が消える**。1 件でも別ボリュームがあれば copy へ倒す。
+    ///
+    /// 並びを入れ替えた対で見るのが要点で、片方だけだと先頭を見る実装でも緑になる。
+    #[test]
+    fn default_is_move_needs_every_source_on_the_dest_volume() {
+        let dest = "C:\\dest";
+        for order in [
+            vols(&["C:\\a\\one.txt", "D:\\b\\two.txt"]),
+            vols(&["D:\\b\\two.txt", "C:\\a\\one.txt"]),
+        ] {
+            assert!(
+                !is_move_default(true, &order, dest),
+                "別ボリュームが 1 件でも混ざれば copy: {order:?}"
+            );
+        }
+        // 全件が宛先と同じボリュームなら従来どおり move。
+        assert!(is_move_default(
+            true,
+            &vols(&["C:\\a\\one.txt", "C:\\b\\two.txt"]),
+            dest
         ));
     }
 
