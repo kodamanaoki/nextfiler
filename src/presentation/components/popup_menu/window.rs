@@ -14,9 +14,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_SAVEBITS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_TOPMOST, IsWindow, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowLongPtrW, SetWindowPos, WM_DESTROY, WM_ERASEBKGND, WM_GETOBJECT, WM_PAINT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassW,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -356,6 +356,17 @@ fn ensure_class_registered() {
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
+            // クラスカーソル（#1741）。`hCursor` が NULL の窓は「カーソルは直前の形のまま」を
+            // 宣言しているのと同じで、`DefWindowProc` は `WM_SETCURSOR` で何も設定しない。
+            //
+            // **ただしこれ自体は #1741 の症状を直さない。** マウスはこの窓へ `SetCapture` される
+            // ので `WM_SETCURSOR` はそもそも来ず（実測: これだけ入れた対照では、実カーソルを
+            // メニューの上へ運んでも列幅変更カーソルのまま）、`DefWindowProc` がここを引く機会が
+            // 無い。直しているのは `menu_builder::show_popup` が開く直前に呼ぶ `SetCursor` の
+            // ほうで、縛っているのも `tests/popup_state_borrow_test.rs` のそちら側。
+            // それでも NULL のままにはしない——捕捉が外れた状態でこの窓が `WM_SETCURSOR` を
+            // 受けたときに戻す先が無くなる。
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -388,5 +399,33 @@ unsafe extern "system" fn wnd_proc(
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;
+
+    /// クラスカーソルが矢印であること（#1741）。
+    ///
+    /// `hCursor` が NULL の窓は「カーソルは直前の形のまま」を宣言しているのと同じ
+    /// （`DefWindowProc` は `WM_SETCURSOR` で何も設定しない）。**#1741 の症状を直しているのは
+    /// これではなく `menu_builder::show_popup` の `SetCursor`**（捕捉中は `WM_SETCURSOR` が来ない
+    /// ので、ここは引かれない）で、そちらは `tests/popup_state_borrow_test.rs` が縛る。この検査は
+    /// 宣言が消えていないことだけを見る。窓を作らずクラスの登録内容を直接読むので、テーマも
+    /// オーナー窓も要らない。
+    #[test]
+    fn popup_class_has_the_arrow_cursor() {
+        ensure_class_registered();
+        let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let mut wc = WNDCLASSW::default();
+        unsafe { GetClassInfoW(Some(instance.into()), CLASS_NAME, &mut wc) }
+            .expect("ポップアップのクラスが登録されている");
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("IDC_ARROW");
+        assert_eq!(
+            wc.hCursor, arrow,
+            "クラスカーソルが矢印でないと、開く直前のカーソル形が表示中ずっと残る"
+        );
     }
 }

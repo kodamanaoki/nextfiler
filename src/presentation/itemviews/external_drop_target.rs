@@ -14,7 +14,11 @@
 //! ハイライト表示は内部 D&D と同じ私的メッセージ（ビューは `ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE`、
 //! 帯は `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE`）を送って駆動する。ドラッグ中のカーソルは OLE 既定
 //! （返した `DROPEFFECT` に追従してコピー／移動／禁止が自動表示される）に委ねるため、自前の
-//! カーソル制御は行わない。
+//! カーソル制御は行わない。**右ドラッグメニュー表示中も同じ**——OLE が効果カーソルを元へ戻すのは
+//! `DoDragDrop` が復帰するとき（＝`Drop` の中で開いたメニューを閉じた後）だが、その間を矢印へ
+//! 直すのはここではなくメニュー側の仕事（#1741。`components::menu_builder::show_popup` が開く
+//! 直前に `SetCursor` する）。「メニューは開く直前のカーソル形を引き継ぐ」はドラッグ固有の話では
+//! ないので、面ごとにもドロップ経路にも書かない。
 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};

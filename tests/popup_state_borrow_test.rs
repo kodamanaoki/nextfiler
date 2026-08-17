@@ -29,6 +29,15 @@
 //!
 //! 同種の「書き方の側で縛る」検査として `tests/dialog_tabstop_test.rs`（#1682 / #1681 / #1697）が
 //! ある。場所を名指ししないので、次に足すメニューにもそのまま効く。
+//!
+//! # カーソルの規約も同じ合流点の性質（#1741）
+//!
+//! `show_popup` が唯一の入口である（上の 1.）ことを足場に、**開く直前にカーソルを矢印へ戻して
+//! いる**ことも縛る（`the_popup_funnel_resets_the_cursor`）。これが無いとメニューは開く直前の
+//! 形を引き継ぎ、右ボタンドラッグのドロップメニューは OLE の「移動」カーソルのまま、列境界で
+//! 開いた列ヘッダーメニューは列幅変更カーソルのままになる。**ポップアップのクラスカーソルでは
+//! 代われない**——実測（#1741）では、捕捉がポップアップにある間は `WM_SETCURSOR` が来ないので
+//! `DefWindowProc` がクラスカーソルを引く機会が無い。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -42,6 +51,12 @@ const POPUP_OWNER: &str = "windows/window_state/popup_host.rs";
 
 /// ポップアップを開く合流点の呼び出し。ここを含む関数が推移閉包の起点になる。
 const POPUP_ENTRIES: [&str; 2] = ["popup_host::open(", "popup_host::with_state("];
+
+/// 自前ポップアップと標準 `TrackPopupMenu` の両方が通る唯一の入口（#1741 のカーソル規約の置き場）。
+const POPUP_FUNNEL: &str = "components/menu_builder.rs";
+
+/// 開く直前にカーソルを矢印へ戻す関数（#1741）。
+const CURSOR_RESET: &str = "reset_cursor_to_arrow(";
 
 /// 借用を跨がせない対象。`*mut WindowState`（生ポインタ）は借用ではないので含めない。
 const BORROWED_STATE: [&str; 2] = ["&mut WindowState", "&WindowState"];
@@ -333,6 +348,49 @@ fn only_the_popup_host_opens_menus() {
          1 つも生かしておけない, #1725）:\n{}",
         offenders.join("\n")
     );
+}
+
+/// 合流点がメニューを出す前にカーソルを矢印へ戻していること（#1741）。
+///
+/// `only_the_popup_host_opens_menus` が「`show_popup` 以外からは開けない」を保証するので、
+/// **ここ 1 か所を見れば全部のメニューに効く**。順序も見る——`TrackPopupMenu` / `popup_menu::track`
+/// はどちらも閉じるまで戻らないので、後ろに置いたリセットはメニューが閉じてから走る。
+#[test]
+fn the_popup_funnel_resets_the_cursor() {
+    let funcs = all_functions();
+    let funnel = funcs
+        .iter()
+        .find(|f| f.name == "show_popup" && f.file == POPUP_FUNNEL)
+        .expect("`show_popup` が見つからない。走査が壊れている");
+
+    let reset = funnel.body.find(CURSOR_RESET).unwrap_or_else(|| {
+        panic!(
+            "`show_popup` が `{CURSOR_RESET}` を呼んでいない。メニューは開く直前のカーソル形を \
+             引き継ぐので、右ドラッグのドロップメニューが「移動」カーソルのまま出る（#1741）"
+        )
+    });
+    let opens = ["popup_menu::track(", "TrackPopupMenu("]
+        .iter()
+        .filter_map(|p| funnel.body.find(p))
+        .min()
+        .expect("`show_popup` がメニューを出していない。走査が壊れている");
+    assert!(
+        reset < opens,
+        "カーソルのリセットがメニューを出した後に置かれている。どちらのループも閉じるまで \
+         戻らないので、表示中ずっと前の形が残る（#1741）"
+    );
+
+    // リセット自体が中身を失っていないこと（`SetCursor` を消せば呼び出しだけ残る）。
+    let helper = funcs
+        .iter()
+        .find(|f| f.name == "reset_cursor_to_arrow" && f.file == POPUP_FUNNEL)
+        .expect("`reset_cursor_to_arrow` が見つからない");
+    for needle in ["SetCursor(", "IDC_ARROW"] {
+        assert!(
+            helper.body.contains(needle),
+            "`reset_cursor_to_arrow` が `{needle}` を使っていない（#1741）"
+        );
+    }
 }
 
 /// `wnd_proc` の分配関数が、借用を**アームごとに**作っていること（PR#1732 レビュー P2）。

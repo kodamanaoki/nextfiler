@@ -2,10 +2,10 @@ use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreatePopupMenu, HMENU, MENU_ITEM_FLAGS, MENUITEMINFOW, MF_CHECKED,
-    MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, SetMenuItemInfoW,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
+    AppendMenuW, CreateMenu, CreatePopupMenu, HMENU, IDC_ARROW, LoadCursorW, MENU_ITEM_FLAGS,
+    MENUITEMINFOW, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MIIM_BITMAP, SetCursor, SetMenuItemInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
 };
 use windows::core::PCWSTR;
 
@@ -297,11 +297,24 @@ impl MenuBuilder {
     /// [`popup_host::with_state`](crate::presentation::windows::window_state::popup_host::with_state)
     /// を使うこと。
     ///
+    /// # 開く直前にカーソルを矢印へ戻す（#1741）
+    ///
+    /// メニューは**開く直前の形をそのまま引き継ぐ**。右ボタンドラッグのドロップメニューなら
+    /// OLE が設定した「移動」カーソルのまま（OLE が元へ戻すのは `DoDragDrop` が復帰するとき＝
+    /// メニューを閉じた後）、列境界で開いた列ヘッダーメニューなら列幅変更カーソルのままになる。
+    ///
+    /// **ポップアップのクラスカーソルでは代われない。** 自前ポップアップはマウスを自分へ
+    /// `SetCapture` するため `WM_SETCURSOR` が来ず、`DefWindowProc` がクラスカーソルを引く機会が
+    /// 無い（#1741 の実測: クラスカーソルだけ入れた対照では、実カーソルをメニューの上へ運んでも
+    /// 列幅変更カーソルのまま）。ここで 1 回設定するのが唯一効く手当てで、指を動かさずに開いた
+    /// 場合も最初のコマから矢印になる。
+    ///
     /// # Safety
     ///
     /// UI スレッドから呼ぶこと。`window` は有効なウィンドウであること。呼び出し中に
     /// `WindowState` の可変参照が生きていないこと（上記のとおり再入する）。
     pub(crate) unsafe fn show_popup(&self, window: HWND, x: i32, y: i32) -> usize {
+        reset_cursor_to_arrow();
         if let Some(style) = self.style
             && let Some(cmd) = unsafe { popup_menu::track(&self.items, style, window, (x, y)) }
         {
@@ -322,6 +335,20 @@ impl MenuBuilder {
             )
         };
         cmd.0 as usize
+    }
+}
+
+/// メニューを開く直前にカーソルを矢印へ戻す（#1741）。
+///
+/// 呼ぶのは [`MenuBuilder::show_popup`] だけ——自前ポップアップと標準 `TrackPopupMenu` の
+/// **両方が通る唯一の入口**なので、メニューの種類ごとに写経しないで済む。理由は
+/// [`show_popup`](MenuBuilder::show_popup) のドキュメントに書いた。
+fn reset_cursor_to_arrow() {
+    // 取れなければ何もしない（`SetCursor(None)` はカーソルを消すので渡してはいけない）。
+    if let Ok(arrow) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+        unsafe {
+            SetCursor(Some(arrow));
+        }
     }
 }
 
