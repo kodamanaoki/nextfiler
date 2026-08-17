@@ -20,14 +20,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, RegisterClassW,
-    SW_SHOWNA, SetTimer, SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE,
-    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, KillTimer, LoadCursorW,
+    RegisterClassW, SW_SHOWNA, SetTimer, SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP,
+    WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use crate::presentation::glyph_icon::{self, glyph};
 use crate::presentation::theme::ColorTokens;
+
+/// トーストのウィンドウクラス名。
+const CLASS_NAME: PCWSTR = w!("NextFilerToast");
 
 // ---- レイアウト定数 (96 DPI 基準の論理ピクセル値) ----
 const TOAST_WIDTH: i32 = 320;
@@ -251,7 +255,7 @@ impl ToastManager {
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("NextFilerToast"),
+                CLASS_NAME,
                 w!(""),
                 WS_POPUP,
                 x,
@@ -372,7 +376,14 @@ fn ensure_class_registered() {
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(toast_wnd_proc),
             hInstance: instance.into(),
-            lpszClassName: w!("NextFilerToast"),
+            lpszClassName: CLASS_NAME,
+            // クラスカーソル（#1746）。`hCursor` が NULL の窓は「カーソルは直前の形のまま」を
+            // 宣言しているのと同じで、`DefWindowProc` は `WM_SETCURSOR` で `SetCursor` を呼ばない。
+            // トーストは窓の左下（`next_position`）に出るので、窓幅によっては `IDC_SIZEWE` を出す
+            // ツリー境界帯と x 範囲が重なり、境界帯からそのまま降りると左右リサイズカーソルが
+            // トースト内へ持ち込まれる。`WM_LBUTTONUP` でクリック URI を開く実マウス対象なので
+            // インフォチップ（#896）のように `HTTRANSPARENT` で透過させることはできない。
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -553,6 +564,7 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
 mod tests {
     use super::*;
     use crate::presentation::theme::{AccentColors, SystemColors};
+    use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;
 
     const KINDS: [ToastKind; 4] = [
         ToastKind::Info,
@@ -670,5 +682,25 @@ mod tests {
                 assert_ne!(a.glyph(), b.glyph());
             }
         }
+    }
+
+    /// クラスカーソルが矢印であること（#1746）。
+    ///
+    /// `hCursor` が NULL だと `DefWindowProc` は `WM_SETCURSOR` で `SetCursor` を呼ばず、この窓へ
+    /// 入る直前のカーソル形が残る。トーストは窓の左下に出るので `IDC_SIZEWE` を出すツリー境界帯と
+    /// x 範囲が重なりうる。窓を作らずクラスの登録内容を直接読むので、親窓もタイマーも要らない。
+    /// 症状そのものは実カーソルを運ぶ実機検証で見る。
+    #[test]
+    fn toast_class_has_the_arrow_cursor() {
+        ensure_class_registered();
+        let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let mut wc = WNDCLASSW::default();
+        unsafe { GetClassInfoW(Some(instance.into()), CLASS_NAME, &mut wc) }
+            .expect("トーストのクラスが登録されている");
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("IDC_ARROW");
+        assert_eq!(
+            wc.hCursor, arrow,
+            "クラスカーソルが矢印でないと、ツリー境界帯から入ったリサイズカーソルがトースト内に残る"
+        );
     }
 }
