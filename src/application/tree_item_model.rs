@@ -406,6 +406,7 @@ fn compare_items(a: &FileItem, b: &FileItem, sort: SortRole, natural: bool) -> O
         SortRole::Name => name_cmp(),
         SortRole::Size => a.size.cmp(&b.size),
         SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
+        SortRole::CreatedTime => a.created.cmp(&b.created),
         SortRole::Type => {
             let ea = a.path.extension().map(|e| e.to_ascii_lowercase());
             let eb = b.path.extension().map(|e| e.to_ascii_lowercase());

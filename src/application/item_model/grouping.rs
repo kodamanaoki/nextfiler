@@ -22,6 +22,7 @@ use super::SortRole;
 use crate::domain::file_system::{FileItem, FileType};
 use chrono::{DateTime, Datelike, Duration, Local};
 use std::collections::HashSet;
+use std::time::SystemTime;
 
 /// グループの安定キー。折りたたみ状態の同定と、グループ同士の並び順を担う。
 ///
@@ -120,7 +121,8 @@ pub(crate) fn group_key_of(
     Some(match role {
         SortRole::Name => name_key(&item.name),
         SortRole::Type => type_key(item),
-        SortRole::ModifiedTime => GroupKey::plain(date_order(item, now)),
+        SortRole::ModifiedTime => GroupKey::plain(date_order(item.last_modified, now)),
+        SortRole::CreatedTime => GroupKey::plain(date_order(item.created, now)),
         SortRole::Size => GroupKey::plain(size_order(item)),
     })
 }
@@ -158,12 +160,13 @@ fn type_key(item: &FileItem) -> GroupKey {
     GroupKey::new(TYPE_ORDER_FILE, ext)
 }
 
-/// 更新日時によるバケット順（昇順＝古い順）。
-fn date_order(item: &FileItem, now: DateTime<Local>) -> u32 {
-    let Some(modified) = item.last_modified else {
+/// 日時によるバケット順（昇順＝古い順）。更新日時（#880）と作成日時（#1500）で共用するため、
+/// `FileItem` ではなく日時そのものを受け取る。値を持たない項目は `DATE_ORDER_UNKNOWN`。
+fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
+    let Some(at) = at else {
         return DATE_ORDER_UNKNOWN;
     };
-    let dt: DateTime<Local> = modified.into();
+    let dt: DateTime<Local> = at.into();
     let date = dt.date_naive();
     let today = now.date_naive();
     // 未来日時（時計ずれ・アーカイブの壊れた時刻）は「今日」へ寄せる。
@@ -222,7 +225,9 @@ fn group_label(key: &GroupKey, role: SortRole) -> String {
                 crate::fl!("file-type-file", ext = key.text.to_uppercase())
             }
         }
-        SortRole::ModifiedTime => match key.order {
+        // 日時ロール（更新日時 #880 / 作成日時 #1500）はバケットの意味が同じなので、
+        // 見出しラベルも同じものを共有する。
+        SortRole::ModifiedTime | SortRole::CreatedTime => match key.order {
             DATE_ORDER_TODAY => crate::fl!("group-date-today"),
             DATE_ORDER_YESTERDAY => crate::fl!("group-date-yesterday"),
             DATE_ORDER_THIS_WEEK => crate::fl!("group-date-this-week"),
@@ -517,7 +522,10 @@ mod tests {
             file("older", 1, at(2020, 1, 1)),
             file("unknown", 1, None),
         ];
-        let orders: Vec<u32> = items.iter().map(|i| date_order(i, now())).collect();
+        let orders: Vec<u32> = items
+            .iter()
+            .map(|i| date_order(i.last_modified, now()))
+            .collect();
         assert_eq!(orders[0], DATE_ORDER_TODAY);
         assert_eq!(orders[1], DATE_ORDER_YESTERDAY);
         assert_eq!(orders[2], DATE_ORDER_THIS_WEEK);
@@ -531,7 +539,40 @@ mod tests {
     fn a_future_timestamp_falls_into_today() {
         // 時計ずれや壊れたアーカイブ時刻で未来日時が来ても、専用バケットを作らず「今日」へ寄せる。
         let f = file("future", 1, at(2030, 1, 1));
-        assert_eq!(date_order(&f, now()), DATE_ORDER_TODAY);
+        assert_eq!(date_order(f.last_modified, now()), DATE_ORDER_TODAY);
+    }
+
+    /// 作成日時でのグループ化（#1500）は `created` を見ること。更新日時と別の値を持たせて、
+    /// 取り違えたらバケットが変わるようにしてある。
+    #[test]
+    fn created_grouping_uses_created_not_modified() {
+        // 更新日時は「今日」、作成日時は「昨日」。
+        let item = file("a.txt", 1, at(2026, 8, 5)).with_created(at(2026, 8, 4));
+        assert_eq!(
+            group_key_of(&item, SortRole::CreatedTime, now()),
+            Some(GroupKey::plain(DATE_ORDER_YESTERDAY))
+        );
+        assert_eq!(
+            group_key_of(&item, SortRole::ModifiedTime, now()),
+            Some(GroupKey::plain(DATE_ORDER_TODAY))
+        );
+
+        // 見出しラベルは更新日時と同じ表を共有する。
+        let by_created = group_all(&[item], SortRole::CreatedTime, false);
+        assert_eq!(
+            labels(&by_created),
+            vec![crate::fl!("group-date-yesterday")]
+        );
+    }
+
+    /// 作成日時を供給しない FS では、全件が「不明」の 1 グループになること（#1500）。
+    #[test]
+    fn created_grouping_falls_into_unknown_when_unsupplied() {
+        let items = [file("a.txt", 1, at(2026, 8, 5)), file("b.txt", 1, None)];
+        assert!(items.iter().all(|i| i.created.is_none()));
+        let g = group_all(&items, SortRole::CreatedTime, false);
+        assert_eq!(g.groups.len(), 1);
+        assert_eq!(labels(&g), vec![crate::fl!("group-date-unknown")]);
     }
 
     #[test]

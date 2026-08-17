@@ -68,6 +68,9 @@ impl DriveFile {
             file_type,
             size: self.size,
             last_modified,
+            // 作成日時（#1500）は未供給。Drive API は `createdTime` を持つが `fields=` の要求と
+            // 応答パースを足す必要があり、クラウド各社ぶんまとめて別 Issue で埋める。
+            created: None,
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,

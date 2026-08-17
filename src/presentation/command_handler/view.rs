@@ -137,6 +137,12 @@ dispatch_commands! {
         ViewSettingsController::set_group_role(state, Some(SortRole::ModifiedTime));
     }
 
+    menu::IDM_VIEW_GROUP_CREATED => {
+        // 作成日時でグループ化する（#1500）。供給しない FS では全件が「不明」の 1 グループになる。
+        use crate::application::item_model::SortRole;
+        ViewSettingsController::set_group_role(state, Some(SortRole::CreatedTime));
+    }
+
     menu::IDM_VIEW_GROUP_SIZE => {
         use crate::application::item_model::SortRole;
         ViewSettingsController::set_group_role(state, Some(SortRole::Size));
@@ -199,6 +205,13 @@ dispatch_commands! {
         ViewSettingsController::toggle_column(
             state,
             crate::presentation::itemviews::columns::MODIFIED,
+        );
+    }
+    menu::IDM_VIEW_COL_CREATED => {
+        // 作成日時（#1500）。値は列挙結果から同期で引けるので、解決の投入ゲートは要らない。
+        ViewSettingsController::toggle_column(
+            state,
+            crate::presentation::itemviews::columns::CREATED,
         );
     }
     menu::IDM_VIEW_COL_STATUS => {

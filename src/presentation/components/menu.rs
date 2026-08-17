@@ -117,13 +117,15 @@ define_menu_ids! {
     IDM_VIEW_ICON_SIZE_LARGE;
     /// グリッド表示のアイコンサイズを特大（枠 192px）にする（#883）。
     IDM_VIEW_ICON_SIZE_EXTRA_LARGE;
-    /// 詳細表示のグループ表示（#880）の基準。5 つで排他のラジオ扱いにし、フォルダー単位で
+    /// 詳細表示のグループ表示（#880）の基準。6 つで排他のラジオ扱いにし、フォルダー単位で
     /// `ViewProperties.group_role`（#478 経路）へ永続化する。グループ内の並びは現在のソートの
     /// まま（グループ化はソート済みの表示順を安定に再分配する後段の射影）。
     IDM_VIEW_GROUP_NONE;
     IDM_VIEW_GROUP_NAME;
     IDM_VIEW_GROUP_TYPE;
     IDM_VIEW_GROUP_MODIFIED;
+    /// 作成日時でグループ化する（#1500）。見出しのバケットは更新日時と同じ（今日/昨日/今週…）。
+    IDM_VIEW_GROUP_CREATED;
     IDM_VIEW_GROUP_SIZE;
     /// 隠しファイル（`FILE_ATTRIBUTE_HIDDEN`）の表示/非表示をトグルする（#835）。フォルダー単位で
     /// `ViewProperties.show_hidden`（#478 経路）へ永続化する。
@@ -136,6 +138,8 @@ define_menu_ids! {
     IDM_VIEW_COL_SIZE;
     IDM_VIEW_COL_TYPE;
     IDM_VIEW_COL_MODIFIED;
+    /// 「作成日時」列（#1500）。既定非表示で、ここから出し入れする。
+    IDM_VIEW_COL_CREATED;
     /// クラウド同期状態の「状態」列（#1105）。既定非表示で、ここから出し入れする。
     IDM_VIEW_COL_STATUS;
     /// ファイルタグの「タグ」列（#1317）。既定非表示で、ここから出し入れする。
@@ -716,12 +720,13 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_VIEW_ICON_SIZE_LARGE),
             MenuNode::Item(IDM_VIEW_ICON_SIZE_EXTRA_LARGE),
             MenuNode::Separator,
-            // グループ表示の基準（#880）。`MenuNode` はサブメニューを持たないため、「なし」を
-            // 先頭にした 5 項目のラジオとして平置きする。
+            // グループ表示の基準（#880 / #1500）。`MenuNode` はサブメニューを持たないため、
+            // 「なし」を先頭にした 6 項目のラジオとして平置きする。
             MenuNode::Item(IDM_VIEW_GROUP_NONE),
             MenuNode::Item(IDM_VIEW_GROUP_NAME),
             MenuNode::Item(IDM_VIEW_GROUP_TYPE),
             MenuNode::Item(IDM_VIEW_GROUP_MODIFIED),
+            MenuNode::Item(IDM_VIEW_GROUP_CREATED),
             MenuNode::Item(IDM_VIEW_GROUP_SIZE),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_SHOW_HIDDEN),

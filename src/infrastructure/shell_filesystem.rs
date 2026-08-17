@@ -11,7 +11,9 @@ use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_FileAttributes, PKEY_Size};
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_DateCreated, PKEY_DateModified, PKEY_FileAttributes, PKEY_Size,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
@@ -119,6 +121,13 @@ const NAMESPACE_OWNED_ATTRIBUTES: u32 =
 struct ShellItemProperties {
     size: u64,
     last_modified: Option<SystemTime>,
+    /// 作成日時（#1500）。`PKEY_DateCreated` から取る。
+    ///
+    /// **`GetValue` が 1 回増えるが実測では計測できる差にならない**。547 件のフォルダーを
+    /// `list_directory` した best-of-5 が 4 プロパティで 19.34ms / 3 プロパティ（この値を
+    /// 読まない版）で 19.30ms、同じ 4 プロパティ版の実行間ばらつきが 19.3〜21.4ms
+    /// （2026-08-17 実測）。開くのは変わらず 1 回で、支配項はストアを開くほうにある。
+    created: Option<SystemTime>,
     /// `PKEY_FileAttributes` の生値（[`INVALID_FILE_ATTRIBUTES`] を含む）。**ここで濾さない**——
     /// 何を `attributes` へ載せるかの判断は [`merge_attributes`] 1 か所に集める。手前で濾すと、
     /// 判断が COM を触る関数の中に隠れて純粋関数のテストから届かなくなる。
@@ -307,6 +316,10 @@ unsafe fn classify_shell_item(item: &IShellItem, sfgao: u32) -> FileType {
 /// ごみ箱 547 件の実測で、ストアを 1 回開いて 3 回 `GetValue` する形が 44ms、個別 getter が 64ms。
 /// 加えて個別 getter はフラグを選べないので、上記の遅延を避けられない。
 ///
+/// **コストを決めているのは `GetValue` の回数ではなくストアを開く回数**（#1500 で 4 回目を
+/// 足したときの実測は [`ShellItemProperties::created`] 参照）。プロパティを足すときは
+/// この関数の中へ入れること。
+///
 /// # Safety
 /// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
 unsafe fn read_item_properties(item: &IShellItem) -> ShellItemProperties {
@@ -333,11 +346,16 @@ unsafe fn read_item_properties(item: &IShellItem) -> ShellItemProperties {
             .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
             .and_then(filetime_to_system_time);
 
+        let created = value(&PKEY_DateCreated)
+            .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
+            .and_then(filetime_to_system_time);
+
         let real_attributes = value(&PKEY_FileAttributes).and_then(|v| u32::try_from(&v).ok());
 
         ShellItemProperties {
             size,
             last_modified,
+            created,
             real_attributes,
         }
     }
@@ -465,20 +483,23 @@ impl FileSystem for ShellFileSystem {
                     // SAFETY: `child` は列挙が返した有効な IShellItem（外側の unsafe ブロック内）。
                     let file_type = classify_shell_item(child, sfgao.0);
 
-                    // サイズ・更新日時・実ファイル属性（#1571）。値を持たない名前空間では
-                    // 既定値（0 / None / 実属性なし）に落ちる。
+                    // サイズ・更新日時・作成日時（#1500）・実ファイル属性（#1571）。値を持たない
+                    // 名前空間では既定値（0 / None / None / 実属性なし）に落ちる。
                     let props = read_item_properties(child);
 
-                    items.push(FileItem::new(
-                        name,
-                        PathBuf::from(parsing_name),
-                        file_type,
-                        props.size,
-                        props.last_modified,
-                        // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
-                        // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
-                        merge_attributes(sfgao.0, props.real_attributes),
-                    ));
+                    items.push(
+                        FileItem::new(
+                            name,
+                            PathBuf::from(parsing_name),
+                            file_type,
+                            props.size,
+                            props.last_modified,
+                            // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
+                            // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
+                            merge_attributes(sfgao.0, props.real_attributes),
+                        )
+                        .with_created(props.created),
+                    );
                 }
             }
 
@@ -545,7 +566,8 @@ impl FileSystem for ShellFileSystem {
                 props.last_modified,
                 // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564 / #1571）。
                 merge_attributes(sfgao.0, props.real_attributes),
-            ))
+            )
+            .with_created(props.created))
         }
     }
 
@@ -852,6 +874,64 @@ mod live_shell_tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&file, perms).expect("clear readonly");
+    }
+
+    /// 作成日時（#1500）が `PKEY_DateCreated` から入り、**更新日時の写しではない**こと。
+    ///
+    /// 値の突き合わせ相手は `std::fs::Metadata::created()` で、シェルのプロパティストアとは
+    /// 別経路。**更新日時を 10 年前へ書き換えて両者を離してある**のが要点で、`props.created` を
+    /// `props.last_modified` で埋める取り違えはここで落ちる。作って書くだけでは作成日時と
+    /// 更新日時が同じ秒に収まり、取り違えても値が一致して**変異が緑で通る**（実測）。
+    ///
+    /// 基点を一時フォルダーにする理由は上のテストと同じ（ごみ箱は CI で常に空）。
+    #[test]
+    fn listing_carries_the_creation_time_from_the_property_store() {
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file = dir.path().join("created.bin");
+        std::fs::write(&file, b"x").expect("write");
+
+        // 更新日時だけを大きく過去へずらす（作成日時は触らない）。
+        let long_ago = SystemTime::now() - std::time::Duration::from_secs(10 * 365 * 24 * 60 * 60);
+        crate::infrastructure::local_filesystem::crud::update_timestamps(
+            &file,
+            None,
+            Some(long_ago),
+            None,
+            None,
+        )
+        .expect("更新日時の書き換え");
+
+        let truth = std::fs::metadata(&file)
+            .expect("metadata")
+            .created()
+            .expect("NTFS は作成日時を持つ");
+
+        let items = collect_directory(&ShellFileSystem::new(), dir.path()).expect("列挙");
+        let item = items
+            .iter()
+            .find(|i| i.name.starts_with("created"))
+            .unwrap_or_else(|| panic!("置いたファイルが返らない: {items:?}"));
+
+        // プロパティストアは秒精度へ丸めることがあるので、突き合わせは 2 秒の窓で行う
+        // （10 年の差が付いているので、更新日時の写しかどうかを見分けるには十分に狭い）。
+        let shell_created = item.created.expect("作成日時が入る");
+        let diff = shell_created
+            .duration_since(truth)
+            .or_else(|_| truth.duration_since(shell_created))
+            .expect("どちらか向きの差は取れる");
+        assert!(
+            diff.as_secs() <= 2,
+            "作成日時が別 API の答えとずれている: {diff:?}"
+        );
+        assert_ne!(
+            item.created, item.last_modified,
+            "作成日時が更新日時の写しになっている"
+        );
+
+        // `get_item` も同じ経路を通る（列挙側だけ直すと片肺になる）。
+        let single = ShellFileSystem::new().get_item(&file).expect("get_item");
+        assert_eq!(single.created, item.created);
     }
 
     /// **PC のドライブは実属性を載せてはいけない**（#1571）。`C:` の実属性は

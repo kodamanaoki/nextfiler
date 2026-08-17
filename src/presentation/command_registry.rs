@@ -409,7 +409,7 @@ fn is_icon_size_extra_large(ctx: &CommandContext) -> bool {
     ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::ExtraLarge
 }
 
-/// グループ表示の基準が `role`（`None` はグループ化しない）か（#880）。5 項目は排他。
+/// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
 fn is_group_role(
     ctx: &CommandContext,
     role: Option<crate::application::item_model::SortRole>,
@@ -429,6 +429,12 @@ fn is_group_modified(ctx: &CommandContext) -> bool {
     is_group_role(
         ctx,
         Some(crate::application::item_model::SortRole::ModifiedTime),
+    )
+}
+fn is_group_created(ctx: &CommandContext) -> bool {
+    is_group_role(
+        ctx,
+        Some(crate::application::item_model::SortRole::CreatedTime),
     )
 }
 fn is_group_size(ctx: &CommandContext) -> bool {
@@ -1805,7 +1811,7 @@ pub const COMMANDS: &[Command] = &[
         category: Category::View,
         // グループ表示の基準（#880）も表示モードのトグルと同じく選択・件数に依らず常に有効。
         enabled: always,
-        // 現在の基準にだけチェックを付ける（#1266 の経路へ相乗り）。5 項目は排他。
+        // 現在の基準にだけチェックを付ける（#1266 の経路へ相乗り）。6 項目は排他。
         checked: Some(is_group_none),
     },
     Command {
@@ -1849,6 +1855,20 @@ pub const COMMANDS: &[Command] = &[
         category: Category::View,
         enabled: always,
         checked: Some(is_group_modified),
+    },
+    Command {
+        id: menu::IDM_VIEW_GROUP_CREATED,
+        name: "group-by-created",
+        name_key: "cmd-view-group-created",
+        menu_key: Some("menu-view-group-created"),
+        glyph: None,
+        accel_key: None,
+        aliases: &[],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_group_created),
     },
     Command {
         id: menu::IDM_VIEW_GROUP_SIZE,
@@ -3236,8 +3256,8 @@ mod tests {
         }
     }
 
-    /// グループ表示の基準（#880）のチェック対象。アイコンサイズ段と同じくラジオで、どの文脈でも
-    /// 5 つのうち必ず 1 つだけがチェックされる（「グループ化しない」も 1 つの状態）。
+    /// グループ表示の基準（#880 / #1500）のチェック対象。アイコンサイズ段と同じくラジオで、
+    /// どの文脈でも 6 つのうち必ず 1 つだけがチェックされる（「グループ化しない」も 1 つの状態）。
     const CHECK_GROUP_RADIOS: &[(usize, Option<crate::application::item_model::SortRole>)] = &[
         (menu::IDM_VIEW_GROUP_NONE, None),
         (
@@ -3253,14 +3273,60 @@ mod tests {
             Some(crate::application::item_model::SortRole::ModifiedTime),
         ),
         (
+            menu::IDM_VIEW_GROUP_CREATED,
+            Some(crate::application::item_model::SortRole::CreatedTime),
+        ),
+        (
             menu::IDM_VIEW_GROUP_SIZE,
             Some(crate::application::item_model::SortRole::Size),
         ),
     ];
 
+    /// ロール → グループ化メニュー id。**`match` が網羅なので、`SortRole` にバリアントを足すと
+    /// ここがコンパイルエラーになる**（#1500）。[`CHECK_GROUP_RADIOS`] は手書きの表なので、
+    /// これが無いと新しいロールを足したときに黙って掲載漏れする——ロールとしては動くのに
+    /// メニューから一生選べない、という #887 の `toggle_command_id` と同じ穴が空く。
+    fn group_command_for(role: crate::application::item_model::SortRole) -> usize {
+        use crate::application::item_model::SortRole;
+        match role {
+            SortRole::Name => menu::IDM_VIEW_GROUP_NAME,
+            SortRole::Type => menu::IDM_VIEW_GROUP_TYPE,
+            SortRole::ModifiedTime => menu::IDM_VIEW_GROUP_MODIFIED,
+            SortRole::CreatedTime => menu::IDM_VIEW_GROUP_CREATED,
+            SortRole::Size => menu::IDM_VIEW_GROUP_SIZE,
+        }
+    }
+
+    /// 全 [`SortRole`](crate::application::item_model::SortRole) がグループ化メニューに載っていること
+    /// （#1500）。網羅 `match` の [`group_command_for`] を唯一の対応表とし、手書きの
+    /// [`CHECK_GROUP_RADIOS`] と食い違ったらここで落とす。
+    #[test]
+    fn every_sort_role_has_a_group_menu_command() {
+        use crate::application::item_model::SortRole;
+        for role in [
+            SortRole::Name,
+            SortRole::Type,
+            SortRole::ModifiedTime,
+            SortRole::CreatedTime,
+            SortRole::Size,
+        ] {
+            let expected = group_command_for(role);
+            let listed = CHECK_GROUP_RADIOS
+                .iter()
+                .find(|(_, r)| *r == Some(role))
+                .unwrap_or_else(|| panic!("{role:?} がグループ化メニューのラジオ表に無い"))
+                .0;
+            assert_eq!(listed, expected, "{role:?} のメニュー id");
+            assert!(
+                by_id(expected).is_some(),
+                "{role:?} のグループ化コマンドがレジストリに無い"
+            );
+        }
+    }
+
     /// グループ表示の基準（#880）は、どの基準でも**ちょうど 1 つだけ**チェックされること。
     ///
-    /// 「グループ化しない」を含めて 5 項目が排他。ここが 2 つ点くと現在の基準が読めなくなり、
+    /// 「グループ化しない」を含めて 6 項目が排他。ここが 2 つ点くと現在の基準が読めなくなり、
     /// どれも点かないと「今グループ化されているのか」がメニューから判らない。
     #[test]
     fn group_role_radios_check_exactly_the_current_role() {

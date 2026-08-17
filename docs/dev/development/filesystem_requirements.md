@@ -76,6 +76,17 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 | `list_drives()` | ドライブ一覧 | 概念が無ければ `Ok(vec![])`。 |
 | `get_item(path)` | 単一項目のメタデータ | `FileItem`（name/path/file_type/size/last_modified/attributes）を返す。 |
 
+**作成日時（`FileItem::created`、#1500）は任意**。`FileItem::new` の引数ではなく後付けの
+`with_created()` で載せる形なので、供給できない FS は**何も書かなくてよい**（`None` が既定で、
+「作成日時」列は `----` になる）。
+
+載せる条件は「列挙のコストが目に見えて増えないこと」で、**判断は実測で行う**。ローカル FS は
+`WIN32_FIND_DATAW.ftCreationTime` が既に手元にあり追加コストゼロ。`ShellFileSystem` は既に開いて
+いるプロパティストアへの `GetValue` が 1 回増えるが、547 件の `list_directory` で 19.30ms →
+19.34ms（実行間のばらつき 19.3〜21.4ms に埋もれる。2026-08-17 実測）。逆に、**項目ごとの往復や
+API 呼び出しを新たに増やしてまで載せてはならない**——列は既定非表示なので、払ったコストが
+誰にも使われないフォルダーのほうが多い。
+
 **`FileItem::attributes` は Win32 の `FILE_ATTRIBUTE_*` のビット集合**である。相当する概念が無い
 FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない**。シェルの `SFGAO_*` は
 `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のようにビット値が衝突しており、生で載せると

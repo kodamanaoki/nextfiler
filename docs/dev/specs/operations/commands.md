@@ -252,6 +252,7 @@ args = "$D $O"
 | `group-by-name` | — | 名前でグループ化 | ○ |
 | `group-by-type` | `group-by-extension` | 種類でグループ化 | ○ |
 | `group-by-modified` | `group-by-date` | 更新日時でグループ化 | ○ |
+| `group-by-created` | — | 作成日時でグループ化 | ○ |
 | `group-by-size` | — | サイズでグループ化 | ○ |
 | `toggle-hidden` | `hidden` `dotfiles` `show-hidden` | 隠しファイルの表示切替 | ○ |
 | `toggle-preview` | `preview` `peek` | プレビューの表示切替 | ○ |

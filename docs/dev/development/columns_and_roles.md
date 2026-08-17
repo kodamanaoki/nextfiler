@@ -91,8 +91,17 @@ config 文字列（`as_str()`）として使える。旧 `Column` enum は撤廃
 3. i18n: `assets/i18n/{en,ja}/nextfiler.ftl` に `label_key` のメッセージを足す。
 4. トグル可能にするなら、ヘッダーメニュー（`main_window_actions.rs`）とコマンド分岐
    （`command_handler/view.rs`）へ項目を足す（メニュー ID は `menu.rs`）。
+5. 新しい `SortRole` を伴うなら、`as_config_str` / `from_config_str` と `SortKey`（比較用の
+   事前計算値）、`grouping.rs` の `group_key_of` / `group_label`、`tree_item_model` の
+   `compare_items` も足す。**`SortRole` は `_ =>` を持たない enum なので、これらの `match` は
+   コンパイルエラーで漏れが出る**。ロールをグループ化メニューへ載せる分だけは `match` で
+   守れないため、`command_registry` の `every_sort_role_has_a_group_menu_command` が受け持つ。
 
 renderer・layouter・config 永続化・ソートインジケータは**変更不要**（レジストリ経由で自動追従）。
+
+**実例（#1500「作成日時」列）**: レジストリ 1 行 + `toggle_command_id` 1 アーム + メニュー ID +
+コマンド分岐 + i18n 1 キーで列が出る。手間が掛かったのは列側ではなく**値の供給**で、
+`FileItem` に `created` を足し（次節の方式 A）、値を出せる FS だけが `with_created()` を呼ぶ形にした。
 
 ### 値が非同期解決になる列を足す手順（#1105）
 
@@ -291,7 +300,7 @@ Dolphin の 3 メソッド契約との対応は `beginRetrieval`→`begin` / `it
 ## FileItem メタデータの拡張方針（設計判断）
 
 `FileItem`（`src/domain/file_system.rs`）は name / path / file_type / size / last_modified /
-attributes の固定フィールドを持つ。追加のメタデータをどこへ置くか、2 方式を比較する。
+created / attributes の固定フィールドを持つ。追加のメタデータをどこへ置くか、2 方式を比較する。
 
 ### 方式 A: `FileItem` へフィールドを追加する
 
@@ -309,7 +318,12 @@ attributes の固定フィールドを持つ。追加のメタデータをどこ
 
 ### 判断
 
-- **列挙で自然に得られる属性**（サイズ・更新日時・属性ビット等）は方式 A（`FileItem` フィールド）。
+- **列挙で自然に得られる属性**（サイズ・更新日時・作成日時 #1500・属性ビット等）は方式 A
+  （`FileItem` フィールド）。**構築点への波及は `FileItem::new` のシグネチャを据え置き、供給できる
+  FS だけが呼ぶ後付けビルダー（`with_created()` / `with_relative_dir()`）にすれば避けられる**
+  ——`FileItem::new` は 240 か所から呼ばれており、その大半はその属性を持たない FS・合成項目・
+  テスト補助で、引数に足すと全箇所へ `None` を書いて回ることになる。**呼ばない = 既定値**が正しい。
+  供給できない FS が残る点は方式 A の欠点ではなく前提で、列は `----` として出る。
 - **データソースが FS 外にある属性**（タグ #641、フォルダー比較結果 #861、状態オーバーレイ #479、
   クラウド同期状態 #1105）は **方式 B（サイドテーブル）を既定とする**。`FileItem` を汚さず、
   全 FS 実装に触れずに載せられる。

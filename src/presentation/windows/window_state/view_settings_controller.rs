@@ -709,6 +709,57 @@ mod tests {
         );
     }
 
+    /// 「作成日時」列（#1500）はヘッダーメニューから出し入れでき、可視集合がフォルダーへ
+    /// 保存されること。既定では出ないので、出し入れの両方向を測る。
+    ///
+    /// 保存キーは `ColumnId::as_str()` の `"created"` で、これが変わると既存 config の列設定が
+    /// 読めなくなる——文字列そのものをここで固定する。
+    #[test]
+    fn toggling_the_created_column_applies_and_persists_it() {
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        seed(&mut state, 20, 5);
+        let store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        let url = active_url(&state);
+
+        let visible = |state: &WindowState| {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("詳細ビュー")
+                .visible_columns()
+        };
+        assert!(
+            !visible(&state).contains(&columns::CREATED),
+            "既定の可視カラムに「作成日時」列は無い（前提）"
+        );
+
+        ViewSettingsController::toggle_column(&mut state, columns::CREATED);
+        assert!(visible(&state).contains(&columns::CREATED), "ビューへ適用");
+        let saved = {
+            use crate::domain::config::ConfigStore;
+            store.load()
+        };
+        let cols = saved
+            .resolved_visible_columns(&url)
+            .expect("列設定が保存されること");
+        assert!(cols.contains(&"created".to_string()), "保存値: {cols:?}");
+
+        // もう一度押すと外れ、外した集合が保存される（「消したのに戻る」を防ぐ）。
+        ViewSettingsController::toggle_column(&mut state, columns::CREATED);
+        assert!(!visible(&state).contains(&columns::CREATED));
+        let saved = {
+            use crate::domain::config::ConfigStore;
+            store.load()
+        };
+        let cols = saved.resolved_visible_columns(&url).expect("列設定");
+        assert!(!cols.contains(&"created".to_string()), "保存値: {cols:?}");
+    }
+
     /// 「状態」列を足すと、その場で可視範囲へ同期状態の解決が投入される（#1105）。
     /// 列トグルの直後に再投入しないと、次にフォルダーを開き直すまで値が埋まらない。
     #[test]
