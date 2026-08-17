@@ -761,8 +761,8 @@ mod tests {
             .as_ref()
             .expect("切替の前にソースを凍結しているべき");
         assert_eq!(
-            frozen.items.len(),
-            1,
+            frozen.sources.as_ref().map(|s| s.len()),
+            Some(1),
             "凍結されるのは切替**前**の選択（切替後の一覧は空）"
         );
     }

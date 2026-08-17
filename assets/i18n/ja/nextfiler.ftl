@@ -168,7 +168,6 @@ breadcrumb-flyout-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
-error-pinned-cloud-not-transferable = クラウドのピンはピン留め一覧から直接コピーまたは移動できません。フォルダーを開いてから操作してください
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
 
 # コマンドパレット（#42）のコマンド表示名

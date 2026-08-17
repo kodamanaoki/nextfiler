@@ -4,8 +4,8 @@
 //! 「宛先へ転送を投入してよいか」の純粋な判定ロジックを提供する。Win32 非依存で
 //! 単体テスト可能。実際のジョブ投入や UI 反映は呼び出し側が行う。
 
-use super::file_system::{FileSystem, is_same_filesystem};
-use std::path::{Path, PathBuf};
+use super::file_system::{FileSystem, TransferSource, is_same_filesystem};
+use std::path::Path;
 
 /// 宛先へコピー/移動を投入してよいかの判定結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,22 +22,49 @@ pub enum DropEligibility {
     IntoSelfOrChild,
 }
 
-/// 同一 FS かつ全 source の親ディレクトリが宛先と一致するなら `true`（投入しても無意味）。
+/// 全 source が宛先と同一 FS なら `true`（#1644）。
 ///
-/// `submit_transfer` 前段の早期終了ガードと完全に同値。`same_fs` は呼び出し側で
-/// [`is_same_filesystem`] を評価した結果を渡す。
-pub fn is_redundant_transfer(same_fs: bool, paths: &[PathBuf], target_dir: &Path) -> bool {
-    same_fs && paths.iter().all(|p| p.parent() == Some(target_dir))
+/// 合成一覧（`pinned://`）の選択は FS 混在でありうるので、代表 1 つでは答えられない。
+/// 「同一ボリュームなら move」の既定（`default_is_move`）や冗長判定の前提になる値で、
+/// **1 つでも別 FS が混ざれば偽**——混在をまとめて「同一 FS」と見なすと、別 FS の項目に
+/// 対してパスの包含関係だけで自己/子孫判定をしてしまう。
+///
+/// 空の選択は真（判定の対象が無いので「混ざっていない」）。呼び出し側は空を先に弾く。
+pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem) -> bool {
+    sources
+        .iter()
+        .all(|s| is_same_filesystem(s.fs.as_ref(), dest_fs))
 }
 
-/// ドロップ可否を判定する。`paths` は転送対象（source）、`target_dir` は宛先ディレクトリ。
+/// 全 source が宛先と同一 FS で、かつ全 source の親ディレクトリが宛先と一致するなら `true`
+/// （投入しても無意味）。
+///
+/// `submit_transfer` 前段の早期終了ガードと完全に同値。
+pub fn is_redundant_transfer(
+    sources: &[TransferSource],
+    target_dir: &Path,
+    dest_fs: &dyn FileSystem,
+) -> bool {
+    all_same_filesystem(sources, dest_fs)
+        && sources.iter().all(|s| s.path.parent() == Some(target_dir))
+}
+
+/// ドロップ可否を判定する。`sources` は転送対象（項目ごとに出所 FS を持つ）、`target_dir` は
+/// 宛先ディレクトリ。
 ///
 /// 判定順は「読み取り専用宛先 → 読み取り専用出所での move → 冗長（no-op）→ 自己/子孫への move → 投入可」。
+///
+/// 出所が複数 FS にまたがる場合（合成一覧, #1644）の規則:
+///
+/// - `SrcReadOnly` は **1 つでも**書き込み不可があれば返す。move は出所の削除を伴うので、
+///   消せない項目が 1 件でも混ざっていれば選択全体として成立しない。
+/// - 自己/子孫（`IntoSelfOrChild`）は**宛先と同一 FS の項目についてだけ**見る。別 FS の
+///   パスと宛先パスの包含関係には意味が無く（`gdrive://abc` と `C:\work`）、見ると偶然の
+///   前方一致で無関係な転送を弾く。
 pub fn evaluate_drop(
     is_move: bool,
-    paths: &[PathBuf],
+    sources: &[TransferSource],
     target_dir: &Path,
-    src_fs: &dyn FileSystem,
     dest_fs: &dyn FileSystem,
 ) -> DropEligibility {
     // 宛先が書き込み不可（アーカイブ等）なら投入できない。
@@ -47,19 +74,21 @@ pub fn evaluate_drop(
 
     // move は copy 後に出所を削除する。出所 FS が書き込み不可（アーカイブ等）だと削除できず
     // 入出力エラーになるため、move は禁止する（copy は許可）。
-    if is_move && src_fs.as_writable().is_none() {
+    if is_move && sources.iter().any(|s| s.fs.as_writable().is_none()) {
         return DropEligibility::SrcReadOnly;
     }
 
-    let same_fs = is_same_filesystem(src_fs, dest_fs);
-
-    if is_redundant_transfer(same_fs, paths, target_dir) {
+    if is_redundant_transfer(sources, target_dir, dest_fs) {
         return DropEligibility::Redundant;
     }
 
     // move では自分自身/子孫フォルダーを宛先にできない。パスの包含関係でしか判定できないため
-    // 同一 FS のときのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
-    if is_move && same_fs && paths.iter().any(|src| target_dir.starts_with(src)) {
+    // 宛先と同一 FS の項目についてのみ評価する（`starts_with` は宛先＝source 自身のケースも含む）。
+    if is_move
+        && sources
+            .iter()
+            .any(|s| is_same_filesystem(s.fs.as_ref(), dest_fs) && target_dir.starts_with(&s.path))
+    {
         return DropEligibility::IntoSelfOrChild;
     }
 
@@ -70,40 +99,89 @@ pub fn evaluate_drop(
 mod tests {
     use super::*;
     use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+    use std::path::PathBuf;
     use std::sync::Arc;
+
+    fn mock_fs() -> Arc<dyn FileSystem> {
+        Arc::new(MockFileSystem::new(vec![]))
+    }
+
+    fn read_only_fs() -> Arc<dyn FileSystem> {
+        Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])))
+    }
+
+    /// 全項目が同一 FS の source 列。
+    fn srcs(paths: &[&str], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
+        TransferSource::all_from(paths.iter().map(PathBuf::from).collect(), Vec::new(), fs)
+    }
+
+    /// `(パス, その項目の FS)` を並べた混在 source 列（合成一覧, #1644）。
+    fn mixed(items: &[(&str, &Arc<dyn FileSystem>)]) -> Vec<TransferSource> {
+        items
+            .iter()
+            .map(|(path, fs)| TransferSource {
+                path: PathBuf::from(path),
+                name: String::new(),
+                fs: (*fs).clone(),
+            })
+            .collect()
+    }
 
     #[test]
     fn redundant_when_same_fs_and_parents_match() {
-        let paths = vec![
-            PathBuf::from("C:\\foo\\a.txt"),
-            PathBuf::from("C:\\foo\\b.txt"),
-        ];
-        assert!(is_redundant_transfer(true, &paths, Path::new("C:\\foo")));
+        let fs = mock_fs();
+        assert!(is_redundant_transfer(
+            &srcs(&["C:\\foo\\a.txt", "C:\\foo\\b.txt"], &fs),
+            Path::new("C:\\foo"),
+            fs.as_ref()
+        ));
     }
 
     #[test]
     fn not_redundant_when_parent_differs() {
-        let paths = vec![PathBuf::from("C:\\foo\\a.txt")];
-        assert!(!is_redundant_transfer(true, &paths, Path::new("C:\\bar")));
+        let fs = mock_fs();
+        assert!(!is_redundant_transfer(
+            &srcs(&["C:\\foo\\a.txt"], &fs),
+            Path::new("C:\\bar"),
+            fs.as_ref()
+        ));
     }
 
     #[test]
     fn not_redundant_when_cross_fs() {
-        let paths = vec![PathBuf::from("C:\\foo\\a.txt")];
-        assert!(!is_redundant_transfer(false, &paths, Path::new("C:\\foo")));
+        let src = mock_fs();
+        let dest = mock_fs();
+        assert!(!is_redundant_transfer(
+            &srcs(&["C:\\foo\\a.txt"], &src),
+            Path::new("C:\\foo"),
+            dest.as_ref()
+        ));
+    }
+
+    /// 冗長（no-op）は**全項目**が宛先と同一 FS のときだけ。1 件でも別 FS が混ざれば、
+    /// パスの親が宛先と一致していても実際には転送が起きる（#1644）。
+    #[test]
+    fn not_redundant_when_only_some_sources_share_the_dest_fs() {
+        let dest = mock_fs();
+        let other = mock_fs();
+        let sources = mixed(&[("C:\\foo\\a.txt", &dest), ("C:\\foo\\b.txt", &other)]);
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            dest.as_ref()
+        ));
+        assert!(!all_same_filesystem(&sources, dest.as_ref()));
     }
 
     #[test]
     fn dest_read_only_is_rejected() {
-        let src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let dest: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
-        let paths = vec![PathBuf::from("C:\\foo\\a.txt")];
+        let src = mock_fs();
+        let dest = read_only_fs();
         assert_eq!(
             evaluate_drop(
                 false,
-                &paths,
+                &srcs(&["C:\\foo\\a.txt"], &src),
                 Path::new("C:\\bar"),
-                src.as_ref(),
                 dest.as_ref()
             ),
             DropEligibility::DestReadOnly
@@ -113,33 +191,53 @@ mod tests {
     #[test]
     fn move_from_read_only_source_is_rejected() {
         // 出所がアーカイブ等の読み取り専用 FS のとき、move は禁止（出所を削除できないため）。
-        let src: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
-        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("archive/sub/a.txt")];
+        let src = read_only_fs();
+        let dest = mock_fs();
         assert_eq!(
             evaluate_drop(
                 true,
-                &paths,
+                &srcs(&["archive/sub/a.txt"], &src),
                 Path::new("C:\\bar"),
-                src.as_ref(),
                 dest.as_ref()
             ),
             DropEligibility::SrcReadOnly
         );
     }
 
+    /// 混在では**1 件でも**読み取り専用があれば move 不可（#1644）。move は出所の削除を
+    /// 伴うので、消せない項目が混ざった選択は全体として成立しない。代表 1 つ（先頭）を見る
+    /// 実装だと、書き込み可の項目が先頭に来た瞬間に素通りする。
+    #[test]
+    fn move_is_rejected_when_any_source_is_read_only() {
+        let writable = mock_fs();
+        let read_only = read_only_fs();
+        let dest = mock_fs();
+        // 書き込み可を先頭に置く（代表 1 つを見る実装が素通りする並び）。
+        let sources = mixed(&[
+            ("C:\\foo\\a.txt", &writable),
+            ("archive/sub/b.txt", &read_only),
+        ]);
+        assert_eq!(
+            evaluate_drop(true, &sources, Path::new("C:\\bar"), dest.as_ref()),
+            DropEligibility::SrcReadOnly
+        );
+        // copy は出所削除を伴わないので同じ選択でも可。
+        assert_eq!(
+            evaluate_drop(false, &sources, Path::new("C:\\bar"), dest.as_ref()),
+            DropEligibility::Eligible
+        );
+    }
+
     #[test]
     fn copy_from_read_only_source_is_eligible() {
         // copy は出所削除を伴わないため、読み取り専用 FS からでも許可する。
-        let src: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
-        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("archive/sub/a.txt")];
+        let src = read_only_fs();
+        let dest = mock_fs();
         assert_eq!(
             evaluate_drop(
                 false,
-                &paths,
+                &srcs(&["archive/sub/a.txt"], &src),
                 Path::new("C:\\bar"),
-                src.as_ref(),
                 dest.as_ref()
             ),
             DropEligibility::Eligible
@@ -148,14 +246,12 @@ mod tests {
 
     #[test]
     fn redundant_drop_onto_current_parent() {
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("C:\\foo\\a.txt")];
+        let fs = mock_fs();
         assert_eq!(
             evaluate_drop(
                 false,
-                &paths,
+                &srcs(&["C:\\foo\\a.txt"], &fs),
                 Path::new("C:\\foo"),
-                fs.as_ref(),
                 fs.as_ref()
             ),
             DropEligibility::Redundant
@@ -164,14 +260,12 @@ mod tests {
 
     #[test]
     fn move_into_self_is_rejected() {
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("C:\\foo\\sub")];
+        let fs = mock_fs();
         assert_eq!(
             evaluate_drop(
                 true,
-                &paths,
+                &srcs(&["C:\\foo\\sub"], &fs),
                 Path::new("C:\\foo\\sub"),
-                fs.as_ref(),
                 fs.as_ref()
             ),
             DropEligibility::IntoSelfOrChild
@@ -180,15 +274,43 @@ mod tests {
 
     #[test]
     fn move_into_child_is_rejected() {
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("C:\\foo\\sub")];
+        let fs = mock_fs();
         assert_eq!(
             evaluate_drop(
                 true,
-                &paths,
+                &srcs(&["C:\\foo\\sub"], &fs),
                 Path::new("C:\\foo\\sub\\deep"),
-                fs.as_ref(),
                 fs.as_ref()
+            ),
+            DropEligibility::IntoSelfOrChild
+        );
+    }
+
+    /// 自己/子孫は**宛先と同一 FS の項目についてだけ**見る（#1644）。別 FS の項目とは
+    /// パスの包含関係に意味が無く、見ると偶然の前方一致で正当な転送を弾く——ここでは
+    /// 別 FS 側の項目が宛先の祖先の綴りを持つ（`C:\foo\sub`）が、実体は別の場所にある。
+    #[test]
+    fn self_or_child_ignores_sources_on_another_fs() {
+        let dest_fs = mock_fs();
+        let other_fs = mock_fs();
+        let sources = mixed(&[("C:\\foo\\sub", &other_fs), ("C:\\bar\\x.txt", &dest_fs)]);
+        assert_eq!(
+            evaluate_drop(
+                true,
+                &sources,
+                Path::new("C:\\foo\\sub\\deep"),
+                dest_fs.as_ref()
+            ),
+            DropEligibility::Eligible
+        );
+        // 同じパスでも、その項目が宛先と同一 FS なら従来どおり弾く（対照）。
+        let same_fs_sources = mixed(&[("C:\\foo\\sub", &dest_fs)]);
+        assert_eq!(
+            evaluate_drop(
+                true,
+                &same_fs_sources,
+                Path::new("C:\\foo\\sub\\deep"),
+                dest_fs.as_ref()
             ),
             DropEligibility::IntoSelfOrChild
         );
@@ -196,14 +318,12 @@ mod tests {
 
     #[test]
     fn move_into_sibling_is_eligible() {
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("C:\\foo\\sub")];
+        let fs = mock_fs();
         assert_eq!(
             evaluate_drop(
                 true,
-                &paths,
+                &srcs(&["C:\\foo\\sub"], &fs),
                 Path::new("C:\\foo\\other"),
-                fs.as_ref(),
                 fs.as_ref()
             ),
             DropEligibility::Eligible
@@ -213,14 +333,12 @@ mod tests {
     #[test]
     fn copy_into_self_is_eligible() {
         // self/child 制約は move 限定。copy はフォルダー内へのコピーを許容する。
-        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let paths = vec![PathBuf::from("C:\\foo\\sub")];
+        let fs = mock_fs();
         assert_eq!(
             evaluate_drop(
                 false,
-                &paths,
+                &srcs(&["C:\\foo\\sub"], &fs),
                 Path::new("C:\\foo\\sub\\deep"),
-                fs.as_ref(),
                 fs.as_ref()
             ),
             DropEligibility::Eligible

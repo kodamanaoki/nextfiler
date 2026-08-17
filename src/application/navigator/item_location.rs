@@ -46,10 +46,34 @@ pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<Stri
 ///
 /// 横断集約ビュー（`tag://`, #1318）を足すときは**ここへ 1 つ足す**。足し忘れると、集約ビュー
 /// 上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では付いていないように見える。
-fn is_synthetic_listing(current: &VirtualPath) -> bool {
+///
+/// この述語は正規 URL の導出以外にも効く（#1644）。合成一覧では **move の Undo 戻し先が
+/// 1 つに定まらない**（`selection_src_parent`）——項目ごとに親が違うので、カレント
+/// （`pinned://` / `search://…`）を返すとどこも指さない文字列が戻し転送の宛先になる。
+pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
     if matches!(current, VirtualPath::Search { .. }) {
         return true;
     }
+    is_cross_fs_listing(current)
+}
+
+/// 項目ごとに**出所 FS が違いうる**一覧か（#1644）。`pinned://`（将来の `tag://`）。
+///
+/// [`is_synthetic_listing`] との差は**検索結果**で、こちらには含めない。検索は
+/// 「1 つの基底 FS を再帰走査した結果」なので、項目の FS は必ずその基底 1 つ——ペインが
+/// 持つ `SearchFileSystem` が基底へ委譲する形が正しい。
+///
+/// # なぜ検索を混ぜてはいけないか
+///
+/// 検索結果の項目パスは**その項目自身の FS を表さない**。ごみ箱を基点にした検索（#1586）の
+/// 行が持つのは `C:\$Recycle.Bin\…\$R…` という**ローカルの物理パス**で、基底 FS は
+/// `ShellFileSystem` である。アーカイブ基点の検索も同様に `書庫.zip\内部` の形で、
+/// `VirtualPath::from_string` はこれをアーカイブとして解釈しない（ローカルへ落ちる）。
+/// 項目ごとに引き直すと、**基点を見なければ分からない出所 FS を取り違える**。
+///
+/// 横断集約ビュー（`tag://`, #1318）を足すときは**ここへ 1 つ足す**。あちらは本当に
+/// 項目ごとに FS が違う（ローカルとクラウドのタグが同じ一覧に並ぶ）。
+pub fn is_cross_fs_listing(current: &VirtualPath) -> bool {
     matches!(current, VirtualPath::Physical(p)
         if p.to_string_lossy() == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH)
 }
@@ -230,6 +254,31 @@ mod tests {
         let dir = physical(r"C:\work");
         let it = item("a.txt", r"C:\work\a.txt");
         assert_eq!(item_identity_key(&dir, &it), item_canonical_url(&dir, &it));
+    }
+
+    /// 検索結果は「合成一覧」だが「横断集約一覧」ではない（#1644）。
+    ///
+    /// 2 つを 1 つの述語で兼ねると、転送の出所 FS を**項目パスから**引き直すことになる。
+    /// 検索結果の項目パスはその項目自身の FS を表さない——ごみ箱基点の検索（#1586）の行は
+    /// `C:\$Recycle.Bin\…\$R…` というローカルの物理パスだが、基底 FS は `ShellFileSystem` で、
+    /// アーカイブ基点の検索の `書庫.zip\内部` を `from_string` はアーカイブとして解釈しない。
+    /// どちらも「基点を見なければ分からない」ので、検索は基底 1 つに委ねる側へ残す。
+    #[test]
+    fn a_search_listing_is_synthetic_but_not_cross_fs() {
+        let search = VirtualPath::from_string("search://file:///C:/work?q=report");
+        assert!(matches!(search, VirtualPath::Search { .. }), "{search:?}");
+        assert!(is_synthetic_listing(&search), "検索は合成一覧");
+        assert!(!is_cross_fs_listing(&search), "検索は横断集約一覧ではない");
+
+        // ピン留めは両方とも真（項目ごとに FS が違いうる本命）。
+        let pinned = physical("pinned://");
+        assert!(is_synthetic_listing(&pinned));
+        assert!(is_cross_fs_listing(&pinned));
+
+        // 普通のフォルダーはどちらでもない。
+        let dir = physical(r"C:\work");
+        assert!(!is_synthetic_listing(&dir));
+        assert!(!is_cross_fs_listing(&dir));
     }
 
     /// セクション見出しの配下は導出できない。個別列挙ではなくレジストリへ委ねているので、

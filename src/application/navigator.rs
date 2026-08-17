@@ -11,7 +11,9 @@ mod sharing_url_resolver;
 pub use ancestry::ancestor_chain;
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
-pub use item_location::{item_canonical_url, item_identity_key};
+pub use item_location::{
+    is_cross_fs_listing, is_synthetic_listing, item_canonical_url, item_identity_key,
+};
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
 pub use scheme_registry::{
@@ -590,7 +592,12 @@ impl Navigator {
 
 #[cfg(test)]
 impl Navigator {
-    fn inject_onedrive_personal_fs(&mut self, fs: Arc<dyn FileSystem>) {
+    /// Consumer OneDrive の FS をモックへ差し替える（テスト専用）。
+    ///
+    /// presentation 層のテスト（合成一覧の per-item FS 解決, #1644）からも使うため
+    /// `pub(crate)`。`https://onedrive.live.com/…` を「実在するクラウド」として解決させる
+    /// 唯一の手段で、これが無いと「クラウドピンを転送できる」ことを単体では確かめられない。
+    pub(crate) fn inject_onedrive_personal_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.router.inject_onedrive_personal_fs(fs);
     }
 

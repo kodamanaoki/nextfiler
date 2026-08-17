@@ -16,7 +16,7 @@ use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
-use crate::domain::file_system::{FileTimestamps, is_same_filesystem};
+use crate::domain::file_system::{FileTimestamps, TransferSource, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::StatusUiController;
@@ -258,7 +258,10 @@ impl OperationRecord {
 /// Copy/Move レコードを確定するための文脈（#560）。
 pub struct PendingTransfer {
     pub is_move: bool,
-    pub src_fs: Arc<dyn FileSystem>,
+    /// 出所 FS。`None` は出所が**複数の FS にまたがる**（合成一覧からの転送, #1644）ことを
+    /// 表し、その転送は非可逆（`Opaque`）として記録される。代表 1 つを載せると、逆操作が
+    /// 別 FS のパスをその FS へ投げることになる（#1545 の事故形）ので、材料そのものを持たせない。
+    pub src_fs: Option<Arc<dyn FileSystem>>,
     pub dest_fs: Arc<dyn FileSystem>,
     pub dest_dir: PathBuf,
     /// コピー元ディレクトリ（FS 境界形）。move の Undo の戻し先に使う（#542）。投入時の
@@ -713,7 +716,11 @@ fn build_transfer_record(
     }
 
     let items = info.items;
-    let same_fs = is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref());
+    // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので非可逆。
+    let Some(src_fs) = pt.src_fs else {
+        return opaque;
+    };
+    let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
         // 同一 FS（#560）はごみ箱能力（ローカル）を要件とする。FS跨ぎ（#542）は逆 move が
         // 「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路（`request_move_items` が自動選択）を
@@ -727,7 +734,7 @@ fn build_transfer_record(
             return opaque;
         };
         OperationRecord::Move {
-            src_fs: pt.src_fs,
+            src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
@@ -742,7 +749,7 @@ fn build_transfer_record(
             return opaque;
         }
         OperationRecord::Copy {
-            src_fs: pt.src_fs,
+            src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
@@ -768,7 +775,9 @@ fn build_partial_transfer_record(
         return None;
     }
     let items = info.items;
-    let same_fs = is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref());
+    // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので記録しない。
+    let src_fs = pt.src_fs?;
+    let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
         // 出所削除に失敗した move は「コピー済みだが出所も残る」中間状態。dest を出所へ戻す
         // Undo が現存する出所と衝突するため記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
@@ -783,7 +792,7 @@ fn build_partial_transfer_record(
         // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは記録しない。
         let src_parent = pt.src_dir?;
         Some(OperationRecord::Move {
-            src_fs: pt.src_fs,
+            src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
@@ -795,7 +804,7 @@ fn build_partial_transfer_record(
             return None;
         }
         Some(OperationRecord::Copy {
-            src_fs: pt.src_fs,
+            src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
@@ -1180,10 +1189,10 @@ impl UndoController {
             } => {
                 let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
                 let names = file_names(&dests);
+                // 戻し転送の出所は「生成物のある宛先 FS」で 1 つ（レコードが可逆＝単一 FS の
+                // 転送であることは `build_transfer_record` が保証している, #1644）。
                 jm.request_move_items(
-                    dests,
-                    names,
-                    dest_fs.clone(),
+                    TransferSource::all_from(dests, names, dest_fs),
                     src_parent.clone(),
                     src_fs.clone(),
                     hwnd,
@@ -1283,9 +1292,7 @@ impl UndoController {
                 let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
                 let names = file_names(&srcs);
                 jm.request_copy_items(
-                    srcs,
-                    names,
-                    src_fs.clone(),
+                    TransferSource::all_from(srcs, names, src_fs),
                     dest_dir.clone(),
                     dest_fs.clone(),
                     hwnd,
@@ -1302,9 +1309,7 @@ impl UndoController {
                 let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
                 let names = file_names(&srcs);
                 jm.request_move_items(
-                    srcs,
-                    names,
-                    src_fs.clone(),
+                    TransferSource::all_from(srcs, names, src_fs),
                     dest_dir.clone(),
                     dest_fs.clone(),
                     hwnd,
@@ -1827,7 +1832,7 @@ mod tests {
     fn pending_copy(fs: &Arc<dyn FileSystem>, is_move: bool) -> PendingTransfer {
         PendingTransfer {
             is_move,
-            src_fs: fs.clone(),
+            src_fs: Some(fs.clone()),
             dest_fs: fs.clone(),
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -1934,6 +1939,54 @@ mod tests {
         assert_eq!(dir, PathBuf::from("C:\\fallback"));
     }
 
+    /// 出所が複数 FS にまたがる転送は、完全成功でも非可逆（`Opaque`）として記録する（#1644）。
+    ///
+    /// 逆操作の出所 FS が 1 つに定まらないため、材料そのものを持たせない（`src_fs: None`）。
+    /// 代表 1 つを載せると、逆 move が**別 FS のパスをその FS へ投げる**（#1545 の事故形）。
+    /// **記録は落とさない**——履歴に乗らないと、直後の `Z` が一つ前の無関係な操作を取り消す。
+    #[test]
+    fn a_transfer_spanning_multiple_source_filesystems_is_not_reversible() {
+        let fs = local_fs();
+        for is_move in [false, true] {
+            let pending = PendingTransfer {
+                src_fs: None,
+                ..pending_copy(&fs, is_move)
+            };
+            let rec = build_transfer_record(pending, Some(clean_info()));
+            assert!(
+                matches!(rec, OperationRecord::Opaque { .. }),
+                "混在転送は Opaque（is_move={is_move}）"
+            );
+            assert!(!rec.is_undoable(), "is_move={is_move}");
+
+            // 部分失敗の手動 Undo（#544）でも同じ——こちらは記録そのものを作らない。
+            let partial = PendingTransfer {
+                src_fs: None,
+                ..pending_copy(&fs, is_move)
+            };
+            assert!(
+                build_partial_transfer_record(partial, Some(clean_info())).is_none(),
+                "混在転送は部分 Undo も作らない（is_move={is_move}）"
+            );
+        }
+    }
+
+    /// 合成一覧の戻し先は `None`（#1644）。`pinned://` を戻し転送の宛先にしてはならない。
+    ///
+    /// ツリー側は疑似ルート（`"://"` を含む）を除外していたが、一覧側にその除外が無かった。
+    /// 一覧の分岐そのものは `source_parent_dir` の外（`selection_src_parent`）が持つので、
+    /// ここでは「除外が無ければ `pinned://` が返る」という**直さなければならなかった値**を
+    /// 固定して、判定の置き場所を取り違えないようにする。
+    #[test]
+    fn source_parent_dir_of_a_pinned_listing_would_be_the_pseudo_root() {
+        let pinned = VirtualPath::from_string("pinned://");
+        assert_eq!(
+            source_parent_dir(FocusedPane::ListView, &pinned, None),
+            PathBuf::from("pinned://"),
+            "合成一覧を素通しするとどこも指さない文字列が戻し先になる"
+        );
+    }
+
     #[test]
     fn clean_same_fs_copy_builds_copy_record() {
         let fs = local_fs();
@@ -2004,7 +2057,7 @@ mod tests {
         let dest: Arc<dyn FileSystem> = local_fs();
         let pt = PendingTransfer {
             is_move: false,
-            src_fs: src,
+            src_fs: Some(src),
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -2019,7 +2072,7 @@ mod tests {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let pt = PendingTransfer {
             is_move: false,
-            src_fs: fs.clone(),
+            src_fs: Some(fs.clone()),
             dest_fs: fs,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -2038,7 +2091,7 @@ mod tests {
         let dest: Arc<dyn FileSystem> = local_fs();
         let pt = PendingTransfer {
             is_move: true,
-            src_fs: src,
+            src_fs: Some(src),
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -2062,7 +2115,7 @@ mod tests {
         let cloud_dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let pt = PendingTransfer {
             is_move: true,
-            src_fs: src,
+            src_fs: Some(src),
             dest_fs: cloud_dest,
             dest_dir: PathBuf::from("gdrive://folder"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -2090,7 +2143,7 @@ mod tests {
         };
         let pt = PendingTransfer {
             is_move: true,
-            src_fs: cloud_src,
+            src_fs: Some(cloud_src),
             dest_fs: local_dest,
             dest_dir: PathBuf::from("C:\\dst"),
             // 投入時に捕捉した出所フォルダーの実 ID。
@@ -2209,7 +2262,7 @@ mod tests {
         let dest: Arc<dyn FileSystem> = local_fs();
         let pt = PendingTransfer {
             is_move: false,
-            src_fs: src,
+            src_fs: Some(src),
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -2224,7 +2277,7 @@ mod tests {
         let dest: Arc<dyn FileSystem> = local_fs();
         let pt = PendingTransfer {
             is_move: true,
-            src_fs: src,
+            src_fs: Some(src),
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: Some(PathBuf::from("C:\\src")),
@@ -2278,7 +2331,7 @@ mod tests {
             id,
             JobHistoryContext::ForwardTransfer(PendingTransfer {
                 is_move: false,
-                src_fs: src,
+                src_fs: Some(src),
                 dest_fs: dest,
                 dest_dir: PathBuf::from("C:\\dst"),
                 src_dir: Some(PathBuf::from("C:\\src")),

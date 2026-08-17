@@ -3,8 +3,10 @@ use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::application::job_manager::DuplicateNameResolveRequest;
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
-use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
-use crate::domain::file_system::{is_same_filesystem, is_same_shell_backend};
+use crate::domain::drop_target::{
+    DropEligibility, all_same_filesystem, evaluate_drop, is_redundant_transfer,
+};
+use crate::domain::file_system::{TransferSource, is_same_filesystem, is_same_shell_backend};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
@@ -121,16 +123,30 @@ impl FileOperationController {
     /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。
     /// ListView 選択は現在ディレクトリ、TreeView 選択はノード自身が対象でその親が戻し先になる。
     /// FS 境界形（GD は実フォルダー ID）で返す。メニュー操作・内部 D&D（#587）で使う。
-    pub(super) fn selection_src_parent(state: &WindowState) -> PathBuf {
+    ///
+    /// **合成一覧（`pinned://` / `search://`）では `None`**（#1644）。合成一覧の項目は
+    /// それぞれ別の場所の実体を指しているので「戻し先のディレクトリ」が 1 つに定まらない。
+    /// カレントをそのまま返すと、`pinned://` という**どこも指さない文字列**が戻し転送の
+    /// 宛先になる（ツリー側は疑似ルートを除外していたが、一覧側にその除外が無かった）。
+    /// `None` を受けた `submit_transfer` はその move を非可逆として記録する——外部ドロップで
+    /// 複数の親が混ざるとき（`common_parent` が `None`）とまったく同じ扱い。
+    pub(super) fn selection_src_parent(state: &WindowState) -> Option<PathBuf> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
+        if state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+            && crate::application::navigator::is_synthetic_listing(&current_path)
+        {
+            return None;
+        }
         let tree_selected = TreeController::get_tree_selected_vpath(state);
-        crate::presentation::windows::window_state::undo_controller::source_parent_dir(
-            state.ui.layout_state.last_focused_pane,
-            &current_path,
-            tree_selected.as_ref(),
+        Some(
+            crate::presentation::windows::window_state::undo_controller::source_parent_dir(
+                state.ui.layout_state.last_focused_pane,
+                &current_path,
+                tree_selected.as_ref(),
+            ),
         )
     }
 
@@ -139,53 +155,43 @@ impl FileOperationController {
     ///
     /// `undo_src_dir` は move の Undo 戻し先（FS 境界形）。`None` は戻し先を一意に定められない
     /// ことを表し、その move は非可逆（`Opaque`）として記録される。外部ドロップ（#588）で
-    /// CF_HDROP が複数の親を含む場合に `None` を渡す。copy では使われない。
+    /// CF_HDROP が複数の親を含む場合と、合成一覧からの転送（#1644。項目ごとに親が違う）で
+    /// `None` を渡す。copy では使われない。
+    ///
+    /// `sources` が**複数の FS にまたがる**場合、戻し先 FS も 1 つに定まらないので
+    /// `PendingTransfer::src_fs` に `None` を載せる（#1644）。代表 1 つを載せると、逆操作が
+    /// 別 FS のパスをその FS へ投げることになる（#1545 の事故形）。ジョブ側も複数グループの
+    /// 転送を非可逆として記録する（`TransferUndoAccumulator::note_group_count`）ので、
+    /// 判定は二重だが**逆操作の材料そのものを持たせない**のがここの役目。
     ///
     /// 採番された `JobId` を返す（投入できなければ `None`）。完了通知と紐付けたい呼び出し側
     /// （クリップボード貼り付け #873 の move 申告）が使う。
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
         is_move: bool,
-        paths: Vec<PathBuf>,
-        names: Vec<String>,
-        src_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        sources: Vec<TransferSource>,
         target_dir: PathBuf,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         undo_src_dir: Option<PathBuf>,
     ) -> Option<crate::application::job_manager::JobId> {
-        let src_dir = undo_src_dir;
+        let src_fs = single_source_fs(&sources);
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer {
                 is_move,
-                src_fs: src_fs.clone(),
+                src_fs,
                 dest_fs: dest_fs.clone(),
                 dest_dir: target_dir.clone(),
-                src_dir,
+                src_dir: undo_src_dir,
             };
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
             |jm| {
                 if is_move {
-                    jm.request_move_items(
-                        paths,
-                        names,
-                        src_fs,
-                        target_dir,
-                        dest_fs,
-                        Some(window.into()),
-                    )
+                    jm.request_move_items(sources, target_dir, dest_fs, Some(window.into()))
                 } else {
-                    jm.request_copy_items(
-                        paths,
-                        names,
-                        src_fs,
-                        target_dir,
-                        dest_fs,
-                        Some(window.into()),
-                    )
+                    jm.request_copy_items(sources, target_dir, dest_fs, Some(window.into()))
                 }
             },
         )
@@ -1207,34 +1213,84 @@ impl FileOperationController {
         );
     }
 
-    /// 転送ソース FS を解決する（#657 レビュー）。
+    /// 転送の対象を「項目ごとの `(境界パス, 表示名, 出所 FS)`」で解決する（#657 レビュー / #1644）。
     ///
     /// ツリーにフォーカスがあるときのソースはツリーのノードなので、FS も**ノードのパス**から
     /// 引く（#1545）。アクティブペインの現在 FS を返すと、ペインとツリーが別の場所を指して
     /// いる組み合わせで別 FS へ転送を投げることになる。
     ///
-    /// 一覧側は従来どおり。`pinned://` 一覧の項目は実フォルダーへのピンで、ペインの現在 FS
-    /// （読み取り専用の `pinned://` セクション疑似 FS）をソースにすると `get_item` /
-    /// 再帰列挙が必ず失敗する。ローカルピン（全項目が絶対パス）はローカル FS へ
-    /// 付け替えて転送を機能させ、クラウドピンを含む場合は `None`（合成一覧から
-    /// 直接は転送できない）。通常のペインは現在 FS をそのまま返す。
-    fn transfer_source_fs(
-        state: &mut WindowState,
-        paths: &[PathBuf],
-    ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
+    /// 通常の一覧は従来どおり全項目にペインの現在 FS を配る。**横断集約一覧（`pinned://`、
+    /// 将来の `tag://`）だけ**が項目ごとの解決を要する（`is_cross_fs_listing`）——検索結果は
+    /// 合成一覧だが基底 FS が 1 つなので**ここには含めない**（含めると、ごみ箱基点の検索 #1586 や
+    /// アーカイブ基点の検索で、項目パスから引いた別の FS へすり替わる）。項目は別々の場所の実体を指しており、
+    /// ペインの現在 FS（読み取り専用のセクション疑似 FS）をソースにすると `get_item` /
+    /// 再帰列挙が必ず失敗する。以前はローカルピン（全項目が絶対パス）だけを共有ローカル FS へ
+    /// 付け替え、クラウドピンが 1 つでも混ざれば選択全体を転送不可にしていた。
+    ///
+    /// 合成一覧での解決は `VirtualPath::from_string` → [`Navigator::resolve_fs`] →
+    /// [`VirtualPath::fs_boundary_path`] の 1 経路に閉じる。項目のパスは**その項目自身の
+    /// 完全なロケーション**（ローカルピンは絶対パス、クラウドピンは round-trip 可能な正規 URL）
+    /// なので、これで FS とパス形が必ず対で決まる（#1545 / #963）。
+    ///
+    /// # 戻り値
+    ///
+    /// - `Some(空でない列)` … 転送できる
+    /// - `Some(空)` … 選択が空（呼び出し側は黙って戻る）
+    /// - `None` … 対象の FS を解決できない（ツリーならサインアウト・接続断 #1545、合成一覧なら
+    ///   そのピンのサービスが解決できない）。**1 件でも解決できなければ選択全体を拒否する**——
+    ///   解決できた分だけ運ぶと、利用者が選んだうちの一部だけが黙って転送される。
+    ///
+    /// [`Navigator::resolve_fs`]: crate::application::navigator::Navigator::resolve_fs
+    fn selection_transfer_sources(state: &mut WindowState) -> Option<Vec<TransferSource>> {
+        let items = Self::selection_operation_items(state);
+        if items.is_empty() {
+            return Some(Vec::new());
+        }
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let vpath = TreeController::get_tree_selected_vpath(state)?;
-            return Self::resolve_tree_node_fs(state, &vpath);
+            let fs = Self::resolve_tree_node_fs(state, &vpath)?;
+            let (paths, names) = unzip_items(items);
+            return Some(TransferSource::all_from(paths, names, &fs));
         }
         let active_index = state.ui.pane_manager.active_pane_index();
-        let current = state.ui.pane_manager.panes[active_index].get_current_path();
-        if crate::presentation::utils::is_pinned_root(current) {
-            if paths.iter().all(|p| p.is_absolute()) {
-                return Some(state.services.file_system.clone());
-            }
-            return None;
+        let current = state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .clone();
+        if crate::application::navigator::is_cross_fs_listing(&current) {
+            return Self::cross_fs_listing_sources(state, items);
         }
-        Some(state.ui.pane_manager.panes[active_index].get_current_fs())
+        let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        let (paths, names) = unzip_items(items);
+        Some(TransferSource::all_from(paths, names, &fs))
+    }
+
+    /// 横断集約一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
+    fn cross_fs_listing_sources(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, String)>,
+    ) -> Option<Vec<TransferSource>> {
+        let active_index = state.ui.pane_manager.active_pane_index();
+        let mut sources = Vec::with_capacity(items.len());
+        for (path, name) in items {
+            let vpath = VirtualPath::from_string(&path.to_string_lossy());
+            let fs = match state.ui.pane_manager.panes[active_index]
+                .active_tab_mut()
+                .navigator
+                .resolve_fs(&vpath)
+            {
+                Ok(fs) => fs,
+                Err(e) => {
+                    log::error!("合成一覧の項目 {} の FS を解決できない: {}", name, e);
+                    return None;
+                }
+            };
+            sources.push(TransferSource {
+                path: vpath.fs_boundary_path(),
+                name,
+                fs,
+            });
+        }
+        Some(sources)
     }
 
     /// 転送元候補を `VirtualPath` として解決する（ルート判定専用, #1164）。
@@ -1271,17 +1327,13 @@ impl FileOperationController {
     }
 
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
-        // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
-        // FS へ渡す対象なので境界形で取る（#1545）。
-        let items = Self::selection_operation_items(state);
-        if items.is_empty() {
+        let active_index = state.ui.pane_manager.active_pane_index();
+        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
+        // 「ルートは転送できません」を出さないため。
+        if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
-
-        let active_index = state.ui.pane_manager.active_pane_index();
         // ルート自体はコピー/移動できない（Explorer 準拠, #656 / #1164）。ドライブ（`C:\`）に
         // 加え、クラウドサービスのルート（ツリーの「Dropbox」ノード等）とセクション見出しも
         // 対象。ここで止めないと FS へ「親のないパス」がそのまま渡り、生の API エラーになる
@@ -1296,28 +1348,27 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        // pinned:// 一覧のローカルピンはローカル FS へ付け替え、クラウドピンは事前拒否（#657）。
-        let Some(active_fs) = Self::transfer_source_fs(state, &paths) else {
-            // `None` になる理由は 2 つあり、案内を取り違えると嘘になる。ツリーフォーカス時は
-            // 対象ノードの FS を引けなかったとき（サインアウト・接続断など。#1545）、一覧なら
-            // `pinned://` のクラウドピン（#657）。
-            let message = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
-                crate::fl!("error-source-fs-unavailable")
-            } else {
-                crate::fl!("error-pinned-cloud-not-transferable")
-            };
+        // 対象と出所 FS は項目ごとに一組で決める（#1545 / #1644）。合成一覧ではローカルと
+        // クラウドが混在しうるので、ここで per-item に解決しておく。**ルート判定の後**に置く
+        // ——解決はルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）
+        // ので、どのみち弾く対象のためにそれを起こさない。
+        let Some(sources) = Self::selection_transfer_sources(state) else {
+            // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧なら
+            // そのピンのサービスを解決できない #1644）。どちらも同じ案内で正しい。
             state.services.dialog_service.show_error_message(
                 Some(window),
                 &crate::fl!("error-title-default"),
-                &message,
+                &crate::fl!("error-source-fs-unavailable"),
             );
             LayoutController::restore_focus(state);
             return;
         };
         // 移動は出所の削除を伴うので、読み取り専用の場所（アーカイブ等）からは行えない（#1328）。
         // コピーは同じ状況でも正当（書庫の中身を外へ取り出す）ため、`is_move` のときだけ見る。
+        // **1 つでも**書き込み不可があれば止める——消せない項目が混ざった選択は、選択全体
+        // としては move が成立しない（`evaluate_drop` の `SrcReadOnly` と同じ規則, #1644）。
         // 宛先側の可否は転送経路（`evaluate_drop` の `DestReadOnly`）が持つ。
-        if is_move && !Self::writable_or_warn(state, &active_fs) {
+        if is_move && !Self::sources_writable_or_warn(state, &sources) {
             return;
         }
 
@@ -1403,11 +1454,7 @@ impl FileOperationController {
 
         if let Some((target_dir, dest_fs)) = target_info {
             // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
-            if is_redundant_transfer(
-                is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref()),
-                &paths,
-                &target_dir,
-            ) {
+            if is_redundant_transfer(&sources, &target_dir, dest_fs.as_ref()) {
                 LayoutController::restore_focus(state);
                 return;
             }
@@ -1417,13 +1464,11 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
-            let undo_src_dir = Some(Self::selection_src_parent(state));
+            let undo_src_dir = Self::selection_src_parent(state);
             Self::submit_transfer(
                 state,
                 is_move,
-                paths,
-                names,
-                active_fs,
+                sources,
                 target_dir,
                 dest_fs,
                 window,
@@ -1441,22 +1486,14 @@ impl FileOperationController {
         // ただしスプリング遷移（#902）が起きていれば、遷移前に凍結したソースを使う——遷移で
         // このペインの一覧・選択が作り直されているため、いま読むと別のファイルを転送する。
         let frozen = state.ui.frozen_drag_source.take();
-        let items = match &frozen {
-            Some(f) => f.items.clone(),
-            None => Self::selection_operation_items(state),
-        };
-        if items.is_empty() {
-            return;
-        }
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
-        // pinned:// 一覧のローカルピンはローカル FS へ付け替える（#657）。クラウドピンは
+        // 合成一覧では項目ごとに出所 FS が違いうる（#1644）。解決できない項目が混ざる選択は
         // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラーのポリシーに合わせる）。
         // 可否カーソル（`drop_effect_at`）も同じ導出を使う（#1252）。
-        let Some(src_fs) = (match &frozen {
-            Some(f) => f.src_fs.clone(),
-            None => Self::transfer_source_fs(state, &paths),
-        }) else {
+        let sources = match &frozen {
+            Some(f) => f.sources.clone(),
+            None => Self::selection_transfer_sources(state),
+        };
+        let Some(sources) = sources.filter(|s| !s.is_empty()) else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -1467,7 +1504,8 @@ impl FileOperationController {
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。copy/move とは別経路。
         if drop.effect == DropEffectKind::Link {
-            if Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref()) {
+            if Self::link_sources_eligible(state, &sources, dest_fs.as_ref()) {
+                let (paths, names) = unzip_sources(&sources);
                 Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs);
             }
             LayoutController::restore_focus(state);
@@ -1487,40 +1525,37 @@ impl FileOperationController {
             return;
         }
 
-        let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
+        let same_fs = all_same_filesystem(&sources, dest_fs.as_ref());
         let is_move = match drop.effect {
             DropEffectKind::Copy => false,
             DropEffectKind::Move => true,
             DropEffectKind::Link => return, // 上で分岐済み。
             // 既定: 同一ボリューム（ドライブ）なら移動・別ボリュームならコピー（Explorer 準拠）。
-            DropEffectKind::Default => default_is_move(same_fs, paths.first(), &target_dir),
+            DropEffectKind::Default => default_is_move(
+                same_fs,
+                sources.iter().map(|s| s.path.as_path()),
+                &target_dir,
+            ),
         };
 
         // Eligible のみ投入。Redundant / DestReadOnly / IntoSelfOrChild は黙って無視
         // （ハイライトで既に可否を提示している）。
-        if evaluate_drop(
-            is_move,
-            &paths,
-            &target_dir,
-            src_fs.as_ref(),
-            dest_fs.as_ref(),
-        ) == DropEligibility::Eligible
+        if evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
+            == DropEligibility::Eligible
         {
             state.ui.current_op_label = Some(if is_move {
                 crate::fl!("progress-operation-move")
             } else {
                 crate::fl!("progress-operation-copy")
             });
-            let undo_src_dir = Some(match &frozen {
+            let undo_src_dir = match &frozen {
                 Some(f) => f.src_parent.clone(),
                 None => Self::selection_src_parent(state),
-            });
+            };
             Self::submit_transfer(
                 state,
                 is_move,
-                paths,
-                names,
-                src_fs,
+                sources,
                 target_dir,
                 dest_fs,
                 window,
@@ -1758,16 +1793,15 @@ impl FileOperationController {
         if state.ui.frozen_drag_source.is_some() {
             return;
         }
-        let items = Self::selection_operation_items(state);
-        if items.is_empty() {
+        let sources = Self::selection_transfer_sources(state);
+        // 選択が空なら凍結しない（凍結しないときと同じく、ドロップ側が選択を読んで空振りする）。
+        if sources.as_ref().is_some_and(|s| s.is_empty()) {
             return;
         }
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         state.ui.frozen_drag_source = Some(FrozenDragSource {
-            src_fs: Self::transfer_source_fs(state, &paths),
+            sources,
             contains_root: Self::selection_contains_root(state),
             src_parent: Self::selection_src_parent(state),
-            items,
         });
     }
 
@@ -1790,31 +1824,23 @@ impl FileOperationController {
         // スプリング遷移（#902）後は凍結したソースで判定する（`handle_internal_drop` と同じ理由・
         // 同じ材料。ここで生の選択を読むと、カーソルの可否表示と実際に投入されるものが食い違う）。
         let frozen = state.ui.frozen_drag_source.clone();
-        let items = match &frozen {
-            Some(f) => f.items.clone(),
-            None => Self::selection_operation_items(state),
+        // ソースは**投入（`handle_internal_drop`）とまったく同じ導出**を使う（#1252）。
+        // ここでアクティブペインの現在 FS を直に読むと、合成一覧（`pinned://`）で読み取り専用の
+        // セクション疑似 FS を見てしまい（`selection_transfer_sources` は項目ごとの実 FS を引く）、
+        // カーソルは move を不可にするのに投入は通る、という食い違いになる。解決できない選択は
+        // 投入側も弾くので不可。**Link 分岐より手前**に置くのも投入側と揃えるため。
+        let sources = match &frozen {
+            Some(f) => f.sources.clone(),
+            None => Self::selection_transfer_sources(state),
         };
-        if items.is_empty() {
-            return None;
-        }
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        // ソース FS は**投入（`handle_internal_drop`）とまったく同じ導出**を使う（#1252）。
-        // ここでアクティブペインの現在 FS を直に読むと、`pinned://` 一覧のローカルピンで
-        // 読み取り専用のセクション疑似 FS を見てしまい（`transfer_source_fs` はローカル FS へ
-        // 付け替える）、カーソルは move を不可にするのに投入は通る、という食い違いになる。
-        // `None`（`pinned://` のクラウドピン）は投入側も弾くので不可。**Link 分岐より手前**に
-        // 置くのも投入側と揃えるため。
-        let src_fs = match &frozen {
-            Some(f) => f.src_fs.clone(),
-            None => Self::transfer_source_fs(state, &paths),
-        }?;
+        let sources = sources.filter(|s| !s.is_empty())?;
 
         let (target_dir, dest_fs) = Self::resolve_drop_target(state, target)?;
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。リンク先・宛先がともにローカルで宛先が書き込み可の
         // ときだけ Link、不可なら None（コピー/移動へはフォールバックしない）。
         if ctrl && shift {
-            return Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref())
+            return Self::link_sources_eligible(state, &sources, dest_fs.as_ref())
                 .then_some(DropEffectKind::Link);
         }
 
@@ -1828,22 +1854,20 @@ impl FileOperationController {
             return None;
         }
 
-        let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
+        let same_fs = all_same_filesystem(&sources, dest_fs.as_ref());
         let is_move = if ctrl {
             false
         } else if shift {
             true
         } else {
-            default_is_move(same_fs, paths.first(), &target_dir)
+            default_is_move(
+                same_fs,
+                sources.iter().map(|s| s.path.as_path()),
+                &target_dir,
+            )
         };
 
-        match evaluate_drop(
-            is_move,
-            &paths,
-            &target_dir,
-            src_fs.as_ref(),
-            dest_fs.as_ref(),
-        ) {
+        match evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref()) {
             DropEligibility::Eligible => Some(if is_move {
                 DropEffectKind::Move
             } else {
@@ -1864,6 +1888,21 @@ impl FileOperationController {
         is_same_filesystem(src_fs, local)
             && is_same_filesystem(dest_fs, local)
             && dest_fs.as_writable().is_some()
+    }
+
+    /// 項目ごとに出所 FS を持つ選択に対する [`Self::link_eligible`]（#1644）。
+    ///
+    /// `.lnk` はローカル物理パスしか指せないので、**全項目**がローカルでなければ作れない。
+    /// 合成一覧ではローカルピンとクラウドピンが混ざりうるため、代表 1 つでは答えられない。
+    fn link_sources_eligible(
+        state: &WindowState,
+        sources: &[TransferSource],
+        dest_fs: &dyn crate::domain::FileSystem,
+    ) -> bool {
+        !sources.is_empty()
+            && sources
+                .iter()
+                .all(|s| Self::link_eligible(state, s.fs.as_ref(), dest_fs))
     }
 
     /// 外部（Explorer 等）→ NextFiler ドロップ（#588）のカーソル可否連動用。`paths` は
@@ -1890,22 +1929,18 @@ impl FileOperationController {
                 .then_some(DropEffectKind::Link);
         }
 
+        // 外部ソースは全項目がローカル（`CF_HDROP`）なので、同一 FS の項目列として組む。
+        let sources = TransferSource::all_from(paths.to_vec(), Vec::new(), &src_fs);
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
         let is_move = if ctrl {
             false
         } else if shift {
             true
         } else {
-            default_is_move(same_fs, paths.first(), &target_dir)
+            default_is_move(same_fs, paths.iter().map(|p| p.as_path()), &target_dir)
         };
 
-        match evaluate_drop(
-            is_move,
-            paths,
-            &target_dir,
-            src_fs.as_ref(),
-            dest_fs.as_ref(),
-        ) {
+        match evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref()) {
             DropEligibility::Eligible => Some(if is_move {
                 DropEffectKind::Move
             } else {
@@ -1962,32 +1997,21 @@ impl FileOperationController {
         } else if shift {
             true
         } else {
-            default_is_move(same_fs, paths.first(), &target_dir)
+            default_is_move(same_fs, paths.iter().map(|p| p.as_path()), &target_dir)
         };
 
-        if evaluate_drop(
-            is_move,
-            &paths,
-            &target_dir,
-            src_fs.as_ref(),
-            dest_fs.as_ref(),
-        ) != DropEligibility::Eligible
-        {
-            return false;
-        }
-
-        let names: Vec<String> = paths
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-            .collect();
         // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダー由来）。全 source の親が
         // 同一のときだけ確定し、複数親（例: C:\a\x と C:\b\y を同時 move）のときは None。None の move は
         // 単一 src_parent へ戻す Move Undo が一部を誤った親へ復元するため、非可逆として記録される。
         let undo_src_dir = common_parent(&paths);
+        // 外部ソースは全項目がローカル（`CF_HDROP`）。表示名はパス由来でよい。
+        let sources = TransferSource::all_from(paths, Vec::new(), &src_fs);
+
+        if evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
+            != DropEligibility::Eligible
+        {
+            return false;
+        }
 
         state.ui.current_op_label = Some(if is_move {
             crate::fl!("progress-operation-move")
@@ -1997,9 +2021,7 @@ impl FileOperationController {
         Self::submit_transfer(
             state,
             is_move,
-            paths,
-            names,
-            src_fs,
+            sources,
             target_dir,
             dest_fs,
             window,
@@ -2408,16 +2430,12 @@ impl FileOperationController {
         let target_dir = pane.get_current_path().fs_boundary_path();
         let dest_fs = pane.get_current_fs();
 
+        // 貼り付け元は 3 経路とも単一 FS（`CF_HDROP` はローカル、自前の仮想データは切り取り元の FS）。
+        let sources = TransferSource::all_from(paths, names, &src_fs);
         let eligible = if is_search_listing {
             DropEligibility::DestReadOnly
         } else {
-            evaluate_drop(
-                is_move,
-                &paths,
-                &target_dir,
-                src_fs.as_ref(),
-                dest_fs.as_ref(),
-            )
+            evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
         };
         match eligible {
             DropEligibility::Eligible => {}
@@ -2441,9 +2459,7 @@ impl FileOperationController {
         Self::submit_transfer(
             state,
             is_move,
-            paths,
-            names,
-            src_fs,
+            sources,
             target_dir,
             dest_fs,
             window,
@@ -2809,12 +2825,9 @@ impl FileOperationController {
             Ok(dest_fs) => {
                 // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
                 let target_dir = vp.fs_boundary_path();
+                let sources = TransferSource::all_from(paths, names, &active_fs);
 
-                if is_redundant_transfer(
-                    is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref()),
-                    &paths,
-                    &target_dir,
-                ) {
+                if is_redundant_transfer(&sources, &target_dir, dest_fs.as_ref()) {
                     LayoutController::restore_focus(state);
                     return;
                 }
@@ -2824,13 +2837,11 @@ impl FileOperationController {
                 } else {
                     crate::fl!("progress-operation-copy")
                 });
-                let undo_src_dir = Some(Self::selection_src_parent(state));
+                let undo_src_dir = Self::selection_src_parent(state);
                 Self::submit_transfer(
                     state,
                     is_move,
-                    paths,
-                    names,
-                    active_fs,
+                    sources,
                     target_dir,
                     dest_fs,
                     window,
@@ -3318,6 +3329,20 @@ impl FileOperationController {
         false
     }
 
+    /// 項目ごとに出所 FS を持つ選択に対する [`Self::writable_or_warn`]（#1644）。
+    ///
+    /// **1 つでも**書き込み不可があれば警告して偽を返す。move は出所の削除を伴うので、消せない
+    /// 項目が 1 件混ざっていればその選択の move は成立しない（`evaluate_drop` の `SrcReadOnly`
+    /// と同じ規則）。「書き込み可の項目だけ動かす」にはしない——利用者が選んだ集合と実際に
+    /// 動くものがずれる。
+    fn sources_writable_or_warn(state: &mut WindowState, sources: &[TransferSource]) -> bool {
+        if sources.iter().all(|s| s.fs.as_writable().is_some()) {
+            return true;
+        }
+        Self::warn_and_restore(state, crate::fl!("toast-readonly-location"));
+        false
+    }
+
     /// 警告トーストを出してフォーカスを一覧へ戻す（書き込み系ガード・分割・結合の早期 return 用）。
     fn warn_and_restore(state: &mut WindowState, message: String) {
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -3579,6 +3604,34 @@ impl FileOperationController {
     }
 }
 
+/// 全項目が同一 FS のときだけその FS を返す（#1644）。空・複数 FS では `None`。
+///
+/// move の Undo は「戻し先 FS へ戻し転送する」形なので、出所が割れている転送には
+/// 逆操作の材料が無い。代表 1 つを選ぶと別 FS のパスをその FS へ投げることになるため、
+/// **選ばない**ことを型で表す。
+fn single_source_fs(
+    sources: &[TransferSource],
+) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
+    let first = sources.first()?;
+    sources
+        .iter()
+        .all(|s| is_same_filesystem(s.fs.as_ref(), first.fs.as_ref()))
+        .then(|| first.fs.clone())
+}
+
+/// `(パス, 表示名)` の列を、同順の 2 本の列へ開く（全項目が同一 FS の経路で使う）。
+fn unzip_items(items: Vec<(PathBuf, String)>) -> (Vec<PathBuf>, Vec<String>) {
+    items.into_iter().unzip()
+}
+
+/// 項目列を `(パス列, 表示名列)` へ開く（ショートカット作成など FS を要さない経路用）。
+fn unzip_sources(sources: &[TransferSource]) -> (Vec<PathBuf>, Vec<String>) {
+    sources
+        .iter()
+        .map(|s| (s.path.clone(), s.name.clone()))
+        .unzip()
+}
+
 /// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
 /// ときは `None`。外部ドロップ（#588）の move Undo 戻し先の確定に使う（単一親のときのみ可逆）。
 fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -3593,14 +3646,32 @@ fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
 
 /// 修飾なしドロップの既定 copy/move 判定。同一 FS かつ同一ボリューム（ドライブ）なら移動、
 /// それ以外はコピー。ボリュームが判定できない（非ローカル等）場合は同一 FS なら移動とする。
-fn default_is_move(same_fs: bool, src: Option<&PathBuf>, dst: &std::path::Path) -> bool {
+///
+/// **全ソースを見る**（#1644 レビュー P2）。1 回の選択が複数ボリュームにまたがりうるため
+/// ——横断集約一覧（`pinned://`）では `C:\…` と `D:\…` のピンを同時に選べ、どちらも共有
+/// ローカル FS なので `same_fs` は真になる。先頭 1 件で決めると、宛先が `C:\dest` のとき
+/// **並び順で結果が変わる**（C: が先頭ならバッチ全体が move ＝ D: の項目まで出所が消え、
+/// D: が先頭なら copy）。1 件でも別ボリュームがあれば copy へ倒す。
+///
+/// 効果は選択全体で 1 つに決める（Explorer も同じ）。項目ごとに move/copy を混ぜると、
+/// 可否カーソルが提示する 1 つの効果と実際の操作が食い違う。
+fn default_is_move<'a>(
+    same_fs: bool,
+    srcs: impl IntoIterator<Item = &'a std::path::Path>,
+    dst: &std::path::Path,
+) -> bool {
     if !same_fs {
         return false;
     }
-    match (src.and_then(|p| volume_of(p)), volume_of(dst)) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-        _ => true,
-    }
+    let Some(dest_volume) = volume_of(dst) else {
+        // 宛先のボリュームが分からない（非ローカル）なら、同一 FS なので move。
+        return true;
+    };
+    srcs.into_iter().all(|p| match volume_of(p) {
+        Some(v) => v.eq_ignore_ascii_case(&dest_volume),
+        // ボリュームを判定できない source は宛先と同一とみなす（従来と同じ）。
+        None => true,
+    })
 }
 
 /// 貼り付け（#873）の move が **全トップレベル項目について完了したか**（Win32 非依存・純粋）。
@@ -4932,6 +5003,19 @@ mod tests {
         local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
         pin: &str,
     ) -> WindowState {
+        pinned_source_state_with(local, &[pin], None)
+    }
+
+    /// [`pinned_source_state`] の一般形（#1644）。ピンを複数選択でき、Consumer OneDrive の FS を
+    /// モックへ差し替えられる。
+    ///
+    /// `cloud` を注ぐと `https://onedrive.live.com/…` のピンが**実在するクラウド**として
+    /// 解決するようになる。注がないと解決に失敗し、per-item 解決の成功経路を通れない。
+    fn pinned_source_state_with(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        pins: &[&str],
+        cloud: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+    ) -> WindowState {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::presentation::components::pane::Pane;
@@ -4960,36 +5044,46 @@ mod tests {
             Some(Box::new(MockListView::new()));
 
         let lv = MockListView::new();
-        lv.model_items.lock().unwrap().push(FileItem::new(
-            "pin".to_string(),
-            PathBuf::from(pin),
-            FileType::Directory,
-            0,
-            None,
-            0,
-        ));
-        *lv.item_count.lock().unwrap() = 1;
-        lv.checked_indices.lock().unwrap().push(0);
+        for (i, pin) in pins.iter().enumerate() {
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                format!("pin{i}"),
+                PathBuf::from(*pin),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = pins.len() as i32;
         state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(lv));
+        if let Some(cloud) = cloud {
+            // 解決はソースペイン（`pinned://`）の navigator を通る。
+            state.ui.pane_manager.panes[1]
+                .active_tab_mut()
+                .navigator
+                .inject_onedrive_personal_fs(cloud);
+        }
         state
     }
 
-    /// ローカルピン（`transfer_source_fs` が共有ローカル FS へ付け替える, #657）。
+    /// ローカルピン（項目のパスが実体の絶対パス, #657）。
     const LOCAL_PIN: &str = "C:\\pinned\\folder";
-    /// クラウドピン（`is_absolute()` が偽＝`transfer_source_fs` が `None` を返す）。ルート
-    /// （`gdrive://root`）ではない id を使う——ルートだと #1164 の門番で落ちて、ソース FS の
-    /// 分岐まで到達しない。
-    const CLOUD_PIN: &str = "gdrive://abc123:docs";
+    /// クラウドピン（`is_absolute()` が偽）。ルートではない子パスを使う——ルートだと
+    /// #1164 の門番で落ちて、ソース FS の分岐まで到達しない。Consumer OneDrive にしてあるのは
+    /// テストからモック FS を注げる唯一のクラウドだから（`inject_onedrive_personal_fs`）。
+    const CLOUD_PIN: &str = "https://onedrive.live.com/root/docs";
+    /// FS を解決できないピン（サインアウト・未対応スキーム相当）。
+    const UNRESOLVABLE_PIN: &str = "gdrive://abc123:docs";
 
-    /// 可否カーソル（`drop_effect_at`）と投入（`handle_internal_drop`）は**同じソース FS**を
+    /// 可否カーソル（`drop_effect_at`）と投入（`handle_internal_drop`）は**同じソース解決**を
     /// 見る（#1252）。片方だけがアクティブペインの現在 FS を読むと、`pinned://` 一覧で
     /// 両方向の食い違いが出る——`pinned://` の実体は読み取り専用のセクション疑似 FS だが、
-    /// `transfer_source_fs` はローカルピンだけを共有ローカル FS へ付け替え（#657）、
-    /// クラウドピン混在では `None`（転送元にできない）を返すため：
+    /// `selection_transfer_sources` は項目ごとに実 FS を引くため：
     ///
     /// - ローカルピンの **move**: ペイン FS を読むと `SrcReadOnly`＝カーソル不可。投入は
-    ///   付け替え済みなので通る（禁止カーソルのまま移動が走る）
-    /// - クラウドピンの **copy**: ペイン FS を読むと読み取り専用ソースからの copy は
+    ///   解決済みなので通る（禁止カーソルのまま移動が走る）
+    /// - 解決できないピンの **copy**: ペイン FS を読むと読み取り専用ソースからの copy は
     ///   `Eligible`＝カーソル可。投入は `None` で黙って何もしない（許可カーソルの後に無反応）
     ///
     /// 表 1 つから両方を回すことで、どちらの向きの食い違いも 1 本で押さえる。
@@ -5046,22 +5140,22 @@ mod tests {
                 why: "ローカルピンの copy は従来どおり可（対照）",
             },
             Case {
-                pin: CLOUD_PIN,
+                pin: UNRESOLVABLE_PIN,
                 ctrl: false,
                 shift: true,
                 effect: DropEffectKind::Move,
                 cursor: None,
                 submitted: false,
-                why: "クラウドピンは転送元にできない（move）",
+                why: "FS を解決できないピンは転送元にできない（move）",
             },
             Case {
-                pin: CLOUD_PIN,
+                pin: UNRESOLVABLE_PIN,
                 ctrl: true,
                 shift: false,
                 effect: DropEffectKind::Copy,
                 cursor: None,
                 submitted: false,
-                why: "クラウドピンは copy も不可（ペイン FS を読むとカーソルだけが可になる）",
+                why: "解決できないピンは copy も不可（ペイン FS を読むとカーソルだけが可になる）",
             },
         ];
 
@@ -5117,24 +5211,28 @@ mod tests {
         }
     }
 
-    /// スプリング遷移（#902）が凍結するソース FS も 1 つ（#1252）。凍結側で可否用と投入用を
+    /// スプリング遷移（#902）が凍結するソースも 1 つ（#1252）。凍結側で可否用と投入用を
     /// 分けて持つと、遷移を挟んだドラッグでだけ食い違いが復活する。
     ///
-    /// 凍結値が**ペインの現在 FS ではなく `transfer_source_fs` の結果**であることを、
+    /// 凍結値が**ペインの現在 FS ではなく `selection_transfer_sources` の結果**であることを、
     /// `pinned://`（ペイン FS は読み取り専用のセクション疑似 FS）で見分ける。
     #[test]
     fn frozen_drag_source_holds_one_source_fs() {
         use crate::tests::mocks::MockFileSystem;
         use std::sync::Arc;
 
-        // (ピン, 凍結される src_fs があるか, 説明)
+        // (ピン, 凍結される sources があるか, 説明)
         let cases: &[(&str, bool, &str)] = &[
             (
                 LOCAL_PIN,
                 true,
-                "ローカルピンは共有ローカル FS へ付け替わる（読み取り専用のペイン FS ではない）",
+                "ローカルピンは共有ローカル FS へ解決される（読み取り専用のペイン FS ではない）",
             ),
-            (CLOUD_PIN, false, "クラウドピンは転送元にできない"),
+            (
+                UNRESOLVABLE_PIN,
+                false,
+                "FS を解決できないピンは転送元にできない",
+            ),
         ];
 
         for (pin, has_fs, why) in cases {
@@ -5148,14 +5246,187 @@ mod tests {
                 .frozen_drag_source
                 .as_ref()
                 .expect("凍結されている");
-            assert_eq!(frozen.src_fs.is_some(), *has_fs, "{why}");
-            if let Some(src_fs) = &frozen.src_fs {
+            assert_eq!(frozen.sources.is_some(), *has_fs, "{why}");
+            if let Some(sources) = &frozen.sources {
                 assert!(
-                    is_same_filesystem(src_fs.as_ref(), local.as_ref()),
+                    sources
+                        .iter()
+                        .all(|s| is_same_filesystem(s.fs.as_ref(), local.as_ref())),
                     "{why}（共有ローカル FS そのもの）"
                 );
             }
         }
+    }
+
+    /// FS 混在の選択でも、可否カーソルと投入は一致する（#1252 / #1644）。
+    ///
+    /// 「1 件でも読み取り専用なら move 不可」「宛先と同一 FS の項目だけ自己/子孫を見る」を
+    /// 門番が per-item に評価しているかは、**混在させないと**確かめられない——単一 FS の表
+    /// （`drop_cursor_and_submit_share_the_source_fs`）はどちらの規則にも触れない。
+    #[test]
+    fn drop_cursor_and_submit_agree_on_a_mixed_fs_selection() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::HWND;
+
+        const SENTINEL: &str = "not-submitted";
+        let target = DropDestination::View {
+            view: HWND::default(),
+            x: 0,
+            y: 0,
+        };
+        let state_with = || {
+            let cloud: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+            pinned_source_state_with(
+                Arc::new(MockFileSystem::new(vec![])),
+                &[LOCAL_PIN, CLOUD_PIN],
+                Some(cloud),
+            )
+        };
+
+        let cases = &[
+            MixedCase {
+                ctrl: true,
+                shift: false,
+                effect: DropEffectKind::Copy,
+                cursor: Some(DropEffectKind::Copy),
+                submitted: true,
+                why: "混在のコピーは可（クラウドが 1 つ混ざるだけで全体が不可、が本 Issue）",
+            },
+            MixedCase {
+                ctrl: false,
+                shift: true,
+                effect: DropEffectKind::Move,
+                cursor: Some(DropEffectKind::Move),
+                submitted: true,
+                why: "混在の移動も可（両 FS とも書き込み可なので `SrcReadOnly` にならない）",
+            },
+        ];
+
+        for MixedCase {
+            ctrl,
+            shift,
+            effect,
+            cursor,
+            submitted,
+            why,
+        } in cases
+        {
+            let mut state = state_with();
+            assert_eq!(
+                FileOperationController::drop_effect_at(&mut state, target, *ctrl, *shift),
+                *cursor,
+                "カーソル: {why}"
+            );
+
+            let mut state = state_with();
+            state.ui.current_op_label = Some(SENTINEL.to_string());
+            FileOperationController::handle_internal_drop(
+                &mut state,
+                HWND::default(),
+                PendingDrop {
+                    target,
+                    effect: *effect,
+                },
+            );
+            assert_eq!(
+                state.ui.current_op_label.as_deref() != Some(SENTINEL),
+                *submitted,
+                "投入: {why}"
+            );
+        }
+    }
+
+    /// [`drop_cursor_and_submit_agree_on_a_mixed_fs_selection`] の 1 ケース。
+    /// カーソル側は修飾キー、投入側は確定済みの効果を受け取るので、両者を対で書く。
+    struct MixedCase {
+        ctrl: bool,
+        shift: bool,
+        effect: DropEffectKind,
+        cursor: Option<DropEffectKind>,
+        submitted: bool,
+        why: &'static str,
+    }
+
+    /// 合成一覧の選択は**項目ごとに**出所 FS を解決する（#1644）。
+    ///
+    /// ローカルピンとクラウドピンを 1 つずつ選び、
+    ///
+    /// - 項目の FS が食い違うこと（＝代表 1 つに潰していない）
+    /// - クラウド側のパスが**正規 URL ではなく FS 境界形**であること（#963。境界形でないと
+    ///   FS は自分の知らない綴りを受け取る）
+    /// - 選択全体が転送可能になること（以前はクラウドが 1 つ混ざるだけで全体が不可だった）
+    ///
+    /// を一度に押さえる。`is_absolute()` で分けていた旧実装は、クラウド側で `None` を返すので
+    /// 1 つ目の `expect` で落ちる。
+    #[test]
+    fn a_synthetic_listing_resolves_the_filesystem_per_item() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let cloud: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let mut state =
+            pinned_source_state_with(local.clone(), &[LOCAL_PIN, CLOUD_PIN], Some(cloud.clone()));
+
+        let sources = FileOperationController::selection_transfer_sources(&mut state)
+            .expect("ローカル + クラウドの混在選択は転送元にできる");
+        assert_eq!(sources.len(), 2, "選択した 2 件がそのまま対象になる");
+
+        assert_eq!(sources[0].path, PathBuf::from(LOCAL_PIN));
+        assert!(
+            is_same_filesystem(sources[0].fs.as_ref(), local.as_ref()),
+            "ローカルピンは共有ローカル FS"
+        );
+
+        assert!(
+            is_same_filesystem(sources[1].fs.as_ref(), cloud.as_ref()),
+            "クラウドピンは注入したクラウド FS（ローカルへ潰れていない）"
+        );
+        assert_eq!(
+            sources[1].path,
+            VirtualPath::from_string(CLOUD_PIN).fs_boundary_path(),
+            "クラウド側は FS 境界形で渡す"
+        );
+        assert!(
+            !is_same_filesystem(sources[0].fs.as_ref(), sources[1].fs.as_ref()),
+            "2 項目の FS は別物（代表 1 つに潰していない）"
+        );
+    }
+
+    /// 混在選択のうち **1 件でも解決できなければ選択全体を拒否する**（#1644）。
+    ///
+    /// 解決できた分だけ運ぶと、利用者が選んだうちの一部が黙って転送される。
+    #[test]
+    fn a_synthetic_listing_rejects_the_whole_selection_when_one_item_is_unresolvable() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = pinned_source_state_with(local, &[LOCAL_PIN, UNRESOLVABLE_PIN], None);
+
+        assert!(
+            FileOperationController::selection_transfer_sources(&mut state).is_none(),
+            "解決できない項目が 1 件でもあれば選択全体が転送元にならない"
+        );
+    }
+
+    /// 合成一覧からの move は Undo の戻し先を持たない（#1644）。
+    ///
+    /// ピンはそれぞれ別の場所の実体を指すので「戻し先のディレクトリ」が 1 つに定まらない。
+    /// カレントをそのまま返していた頃は、`pinned://` という**どこも指さない文字列**が
+    /// 戻し転送の宛先になっていた（ツリー側だけが疑似ルートを除外していた）。
+    #[test]
+    fn a_synthetic_listing_has_no_undo_source_dir() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let state = pinned_source_state(Arc::new(MockFileSystem::new(vec![])), LOCAL_PIN);
+        assert_eq!(
+            FileOperationController::selection_src_parent(&state),
+            None,
+            "合成一覧の戻し先は一意に定まらない（`pinned://` を返してはならない）"
+        );
     }
 
     /// リネーム確定は「改名後の名前」を対象ペインのタブへ積む（#1049）。完了後の再列挙で
@@ -5308,53 +5579,79 @@ mod tests {
         assert_eq!(volume_of(std::path::Path::new("foo\\bar")), None);
     }
 
+    /// `default_is_move` へ渡す source 列（テストの読みやすさ用）。
+    fn vols(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    fn is_move_default(same_fs: bool, srcs: &[PathBuf], dst: &str) -> bool {
+        default_is_move(
+            same_fs,
+            srcs.iter().map(|p| p.as_path()),
+            std::path::Path::new(dst),
+        )
+    }
+
     #[test]
     fn default_is_move_same_volume_moves() {
-        let src = PathBuf::from("C:\\a\\file.txt");
         // 同一 FS・同一ドライブ → 移動。
-        assert!(default_is_move(
-            true,
-            Some(&src),
-            std::path::Path::new("C:\\b")
-        ));
+        assert!(is_move_default(true, &vols(&["C:\\a\\file.txt"]), "C:\\b"));
     }
 
     #[test]
     fn default_is_move_other_volume_copies() {
-        let src = PathBuf::from("C:\\a\\file.txt");
         // 同一 FS でも別ドライブ → コピー。
-        assert!(!default_is_move(
-            true,
-            Some(&src),
-            std::path::Path::new("D:\\b")
-        ));
+        assert!(!is_move_default(true, &vols(&["C:\\a\\file.txt"]), "D:\\b"));
         // 大文字小文字は無視する。
-        let src_lower = PathBuf::from("c:\\a\\file.txt");
-        assert!(default_is_move(
-            true,
-            Some(&src_lower),
-            std::path::Path::new("C:\\b")
-        ));
+        assert!(is_move_default(true, &vols(&["c:\\a\\file.txt"]), "C:\\b"));
     }
 
     #[test]
     fn default_is_move_cross_fs_copies() {
-        let src = PathBuf::from("C:\\a\\file.txt");
         // 別 FS は常にコピー。
-        assert!(!default_is_move(
+        assert!(!is_move_default(
             false,
-            Some(&src),
-            std::path::Path::new("C:\\b")
+            &vols(&["C:\\a\\file.txt"]),
+            "C:\\b"
         ));
     }
 
     #[test]
     fn default_is_move_unknown_volume_moves_on_same_fs() {
         // ボリューム不明（非ローカル等）は同一 FS なら移動。
-        assert!(default_is_move(
+        assert!(is_move_default(true, &vols(&[]), "gdrive://xyz"));
+        assert!(is_move_default(
             true,
-            None,
-            std::path::Path::new("gdrive://xyz")
+            &vols(&["gdrive://abc"]),
+            "gdrive://xyz"
+        ));
+    }
+
+    /// 既定効果は**全ソース**のボリュームで決める（#1644 レビュー P2）。
+    ///
+    /// 横断集約一覧（`pinned://`）では `C:\…` と `D:\…` のピンを同時に選べ、どちらも共有
+    /// ローカル FS なので `same_fs` は真になる。先頭 1 件で決めていたときは、宛先が `C:\dest`
+    /// なら**並び順で結果が変わっていた**——C: が先頭ならバッチ全体が move ＝ **D: の項目まで
+    /// 出所が消える**。1 件でも別ボリュームがあれば copy へ倒す。
+    ///
+    /// 並びを入れ替えた対で見るのが要点で、片方だけだと先頭を見る実装でも緑になる。
+    #[test]
+    fn default_is_move_needs_every_source_on_the_dest_volume() {
+        let dest = "C:\\dest";
+        for order in [
+            vols(&["C:\\a\\one.txt", "D:\\b\\two.txt"]),
+            vols(&["D:\\b\\two.txt", "C:\\a\\one.txt"]),
+        ] {
+            assert!(
+                !is_move_default(true, &order, dest),
+                "別ボリュームが 1 件でも混ざれば copy: {order:?}"
+            );
+        }
+        // 全件が宛先と同じボリュームなら従来どおり move。
+        assert!(is_move_default(
+            true,
+            &vols(&["C:\\a\\one.txt", "C:\\b\\two.txt"]),
+            dest
         ));
     }
 

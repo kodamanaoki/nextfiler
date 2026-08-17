@@ -169,6 +169,19 @@ pub struct CommandContext {
     /// 書き込み（#1477）が入って `ArchiveFileSystem::as_writable()` が `Some` を返すように
     /// なれば、ここも実行時ガードも自動的に開く。
     pub target_writable: bool,
+    /// アクティブペインのカレントが**横断集約一覧**（`pinned://`、将来の `tag://`）か（#1644）。
+    ///
+    /// 横断集約一覧の項目は別の場所の実体を指しており、その FS はカレントの FS（読み取り専用の
+    /// セクション疑似 FS）ではない。つまり [`target_writable`](Self::target_writable) が偽でも
+    /// **対象そのものは書き換えられる**——ツリーにフォーカスがあるときと同じ形の食い違いで、
+    /// 同じ扱い（真のまま通し、実行側の最後の砦に任せる）にする。
+    ///
+    /// **検索結果は含めない**。あちらの対象 FS はペインの `SearchFileSystem` そのもの
+    /// （基底 FS へ委譲する）なので、`target_writable` が既に正しく答えている。
+    ///
+    /// 判定はカレントパスの形だけを見る（`is_cross_fs_listing`）ので、選択が動くたびに通る
+    /// ホットパス（#1266）へ入れても FS には触らない。
+    pub cross_fs_listing: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
     /// Windows クリップボードに貼り付け可能なファイル（`CF_HDROP`）が載っている（#873）。
@@ -278,6 +291,19 @@ fn needs_writable(ctx: &CommandContext) -> bool {
 /// ならずに実行でき、警告トーストで返る。
 fn needs_writable_target(ctx: &CommandContext) -> bool {
     ctx.has_target && ctx.target_writable
+}
+/// 操作対象があり、それを**移動できる**ときだけ有効（移動, #1644）。
+///
+/// [`needs_writable_target`] に**横断集約一覧を足したもの**。`pinned://` の項目は別の場所の
+/// 実体を指すので、カレントの FS（読み取り専用のセクション疑似 FS）が書き込み不可でも移動
+/// できる。ここを `needs_writable_target` のままにすると、FS 横断の移動が**メニューからは
+/// 永久に押せない**（D&D では効く、という食い違いになる）。
+///
+/// **移動だけに足す**。削除・恒久削除・リネーム・複製・タイムスタンプは対象の実 FS を
+/// 引かないと可否が決まらず、実行側にも per-item に解く経路が無い——有効にしても
+/// 「押せるのに警告で返る」を作るだけになる（削除の器は #1755）。
+fn needs_movable_target(ctx: &CommandContext) -> bool {
+    ctx.has_target && (ctx.target_writable || ctx.cross_fs_listing)
 }
 /// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600）。
 ///
@@ -647,12 +673,13 @@ pub const COMMANDS: &[Command] = &[
         glyph: Some(glyph::MOVE),
         accel_key: Some("accel-edit-move"),
         // 移動は出所の削除を伴うため、読み取り専用の場所からは行えない（#1328）。同じ状況でも
-        // コピーは行えるので、そちらは `needs_target` のまま。
+        // コピーは行えるので、そちらは `needs_target` のまま。横断集約一覧（`pinned://`）は
+        // カレントの FS が読み取り専用でも対象は移動できる（#1644）。
         aliases: &["mv"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::FileOps,
-        enabled: needs_writable_target,
+        enabled: needs_movable_target,
         checked: None,
     },
     Command {
@@ -2643,6 +2670,9 @@ mod tests {
             has_items: true,
             writable: true,
             target_writable: true,
+            // 横断集約一覧（#1644）は「揃った状態」ではない——普通のフォルダーを開いている
+            // 前提で、移動は `target_writable` だけで有効になる。分岐は専用テストで崩す。
+            cross_fs_listing: false,
             has_parent: true,
             clipboard_has_files: true,
             has_real_dest: true,
@@ -2937,6 +2967,56 @@ mod tests {
         // カレントへ書くものは `writable` を見るので、こちらは塞がったまま。
         assert!(!enabled(menu::IDM_DIR_NEW, &ctx));
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
+    }
+
+    /// 横断集約一覧（`pinned://`）では、カレントの FS が読み取り専用でも**移動だけ**が有効になる
+    /// （#1644）。
+    ///
+    /// 横断集約一覧の項目は別の場所の実体を指すので、対象の FS はカレント（読み取り専用の
+    /// セクション疑似 FS）ではない——ツリーにフォーカスがあるときと同じ食い違いで、同じ扱いに
+    /// する。ここが閉じていると FS 横断の移動が**メニューからは永久に押せない**（D&D では
+    /// 効く、という食い違いになる）。
+    ///
+    /// **緩めた範囲が移動に留まること**も併せて固定する。削除・リネーム・複製・タイムスタンプは
+    /// 実行側に per-item に解く経路が無いので、開けると「押せるのに警告で返る」だけ
+    /// になる（削除の器は #1644 のスコープ外）。
+    #[test]
+    fn only_move_opens_up_inside_a_cross_fs_listing() {
+        let pinned = CommandContext {
+            writable: false,
+            target_writable: false,
+            cross_fs_listing: true,
+            in_recycle_bin: false,
+            ..full()
+        };
+        assert!(
+            enabled(menu::IDM_EDIT_MOVE, &pinned),
+            "横断集約一覧で移動が淡色のまま"
+        );
+        for id in [
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_BATCH_RENAME,
+            menu::IDM_FILE_DUPLICATE,
+            menu::IDM_FILE_TIMESTAMP,
+        ] {
+            assert!(
+                !enabled(id, &pinned),
+                "横断集約一覧で id={id} まで開いている"
+            );
+        }
+        // カレントへ書くもの（新規フォルダー・貼り付け）は横断集約一覧では依然できない。
+        assert!(!enabled(menu::IDM_DIR_NEW, &pinned));
+        assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &pinned));
+        // 対象が無ければ移動も無効（横断集約一覧を開いているだけでは押せない）。
+        assert!(!enabled(
+            menu::IDM_EDIT_MOVE,
+            &CommandContext {
+                has_target: false,
+                ..pinned
+            }
+        ));
     }
 
     /// 対象が無ければ、書き込み可能な場所でも対象を書き換えるコマンドは無効（#1328）。

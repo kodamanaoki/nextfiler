@@ -2626,6 +2626,17 @@ mod tests {
     // スプリング遷移（#902）のドラッグソース凍結
     // ================================================================
 
+    /// 凍結したソースのパス列（凍結できていなければ空）。
+    fn frozen_paths(
+        frozen: &crate::presentation::windows::window_state::state::FrozenDragSource,
+    ) -> Vec<PathBuf> {
+        frozen
+            .sources
+            .as_ref()
+            .map(|s| s.iter().map(|i| i.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// ペイン 0 を「カレント `current` / 選択 1 件 `(name, path)`」の状態にする。
     /// スプリング遷移の前後を作り分けるために使う。
     fn set_pane0(state: &mut WindowState, current: &str, name: &str, path: &str) {
@@ -2655,8 +2666,8 @@ mod tests {
             .as_ref()
             .expect("凍結されている");
         assert_eq!(
-            frozen.items,
-            vec![(PathBuf::from(r"C:\src\a.txt"), "a.txt".to_string())],
+            frozen_paths(frozen),
+            vec![PathBuf::from(r"C:\src\a.txt")],
             "遷移前の選択を保持する"
         );
         assert!(!frozen.contains_root, "通常のファイルはルートでない");
@@ -2679,8 +2690,8 @@ mod tests {
         FileOperationController::freeze_drag_source(&mut state);
 
         assert_eq!(
-            state.ui.frozen_drag_source.as_ref().unwrap().items,
-            vec![(PathBuf::from(r"C:\src\a.txt"), "a.txt".to_string())],
+            frozen_paths(state.ui.frozen_drag_source.as_ref().unwrap()),
+            vec![PathBuf::from(r"C:\src\a.txt")],
             "最初の凍結が残る"
         );
     }

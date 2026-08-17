@@ -377,16 +377,15 @@ pub struct UIState {
 /// 出しているのに投入は通る（あるいはその逆）という食い違いを凍結側にも写してしまう。
 #[derive(Clone)]
 pub struct FrozenDragSource {
-    /// 転送対象の `(パス, 表示名)`（`get_selected_items` の戻り値）。
-    pub items: Vec<(std::path::PathBuf, String)>,
-    /// 可否判定（`drop_effect_at`）と投入（`handle_internal_drop`）が共有するソース FS
-    /// （`transfer_source_fs` の結果）。`None` は転送元にできない組み合わせ
-    /// （`pinned://` のクラウドピン）で、両者とも「不可」になる。
-    pub src_fs: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+    /// 可否判定（`drop_effect_at`）と投入（`handle_internal_drop`）が共有する転送対象
+    /// （`selection_transfer_sources` の結果。項目ごとに `(境界パス, 表示名, 出所 FS)`）。
+    /// `None` は転送元にできない組み合わせ（対象 FS を解決できない）で、両者とも「不可」になる。
+    pub sources: Option<Vec<crate::domain::file_system::TransferSource>>,
     /// 選択にルート（ドライブ／クラウドサービスのルート／セクション見出し）が含まれるか（#1164）。
     pub contains_root: bool,
-    /// move の Undo 戻し先（`selection_src_parent` の結果）。
-    pub src_parent: std::path::PathBuf,
+    /// move の Undo 戻し先（`selection_src_parent` の結果）。`None` は戻し先を一意に定められない
+    /// （合成一覧＝項目ごとに親が違う）ことを表し、その move は非可逆として記録される。
+    pub src_parent: Option<std::path::PathBuf>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着
