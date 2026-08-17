@@ -45,6 +45,7 @@ Application   JobManager (job_manager.rs)
 | --- | --- | --- | --- |
 | `Rename` | `fs` / `old_path` / `old_name` / `new_path` / `new_name` | `new_path` を `old_name` へ戻す | `old_path` を `new_name` へ |
 | `Create` | `fs` / `created` / `name` / `kind`（`CreateKind`） | `created` を削除（ごみ箱送り） | `kind` に応じて元の生成操作を再実行 |
+| `Duplicate` | `fs` / `dest_dir` / `items`（`(複製元・表示名・生成名, 生成物)` の列） | 生成物を全件ごみ箱送り | `items` を同じ名前で作り直す |
 | `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
 | `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
 | `Move` | 上記に加え `src_parent`（戻し先） | `dest` 群を `src_parent` へ move | `src` 群を `dest_dir` へ再 move |
@@ -57,7 +58,13 @@ Application   JobManager (job_manager.rs)
   Undo はいずれも `created` の削除で共通だが、Redo は分岐する。
   - `Dir` → `create_dir(created)`
   - `File { parent }` → `create_file(parent, name)`
-  - `Duplicate { source, dest_dir }` → `duplicate_item(source, dest_dir, name)`
+  - `FromTemplate { parent, template }` → テンプレートから再生成（`create_file` に流すと中身が失われる）
+- **`Duplicate`**（#1087 / #1427）は複製を **1 回の操作 = 1 レコード**として記録する。`Create` と
+  分けるのは生成物が複数になりうるからで、単一複製の頃は `Create` の `CreateKind::Duplicate` で
+  足りていた。件数ぶんの `Create` を積む形にはしない——1 回の操作が `Z` を N 回要求するのは、
+  `BatchRename` や一括属性変更が「1 バッチ = 1 操作」を選んだのと同じ理由で不誠実になる。
+  複数選択では 1 件ずつ独立に成否が決まるので、確定は完了時に `ForwardDuplicate` 文脈で行い、
+  ジョブが報告した「実際に作れた `(複製元, 生成物)`」だけへ絞る（batch rename と同じ扱い）。
 - **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開、および可逆条件を満たさなかった
   copy/move）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が先頭にあるときの Undo は
   「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
@@ -107,6 +114,7 @@ Application   JobManager (job_manager.rs)
 | --- | --- |
 | `Rename` / `Create` | `fs` がごみ箱能力を持つ（ローカル） |
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ |
+| `Duplicate` | `items` が非空（1 件以上作成済み）かつ `fs` がごみ箱能力を持つ（#1427） |
 | `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `SetAttributes` | `items` が非空。逆適用は絶対値設定で削除を伴わないため、ごみ箱能力は不要（#939） |
@@ -150,6 +158,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 履歴に積まない（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
+| 複製（#1427） | `handle_duplicate_name_resolved` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 
 完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
@@ -246,7 +255,8 @@ FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」
 | --- | --- | --- |
 | `Rename` | `new_path` | `old_path` |
 | `BatchRename` | 全項目の `new_path` | 全項目の `old_path` |
-| `Create` | `created` | 親ディレクトリ／複製元（`CreateKind` 別） |
+| `Create` | `created` | 親ディレクトリ（`CreateKind` 別） |
+| `Duplicate` | 全項目の生成物 | 全項目の複製元 |
 | `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
 | `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |
 | `SetAttributes` / `UpdateTimestamps` | 全項目の `path`（向きに依らず同じ） | 全項目の `path` |

@@ -2845,7 +2845,7 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// フォーカス項目の複製を始める（`B` / `IDM_FILE_DUPLICATE`）。
+    /// 選択項目（無ければカーソル行）の複製を始める（`B` / `IDM_FILE_DUPLICATE`）。
     ///
     /// **一意名の解決はここで行わない**（#1087）。判定は `exists` / `resolve_existing` の
     /// 呼び出しで、クラウド FS では `block_on_async` の同期 HTTP になる。しかも探索は既存の
@@ -2858,20 +2858,20 @@ impl FileOperationController {
     /// （[`Self::handle_duplicate_name_resolved`]）。`.lnk` の参照先解決（#1054）と同じ形。
     ///
     /// 新規ファイル作成（#1079）のように解決ごとジョブへ委ねられないのは、複製名が**入力
-    /// ダイアログの初期値**だから。名前はユーザーが確定してから投入するので、Undo レコードは
-    /// 従来どおり投入時に組み立てられる（完了通知での確定は要らない）。
+    /// ダイアログの初期値**だから（対象が 1 件のとき）。
     ///
     /// `JobManager` が無い場合（テスト・ヘッドレス）は解決を投入できないので何もしない。
     ///
-    /// **`..`（`ParentDir`）にカーソルがあるときは何もしない**（#1103）。`..` の `FileItem` は
-    /// **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）なので、通すと親フォルダー
-    /// そのものを複製する操作になる。しかも複製先はカレントではなく**祖父フォルダー**になる——
-    /// ローカル FS の [`duplicate_item`] は `dest_dir` を使わず `src.parent()` から複製先を導出
-    /// するため（階層パス FS は Graph / Dropbox も同様）。実機では自己包含にならないので
-    /// エラーもトーストも出ずに完走し、複製物はカレントの一覧に現れないまま親フォルダー一式の
-    /// コピーが隣に残る。インラインリネーム（`start_inline_rename_at`）・一括リネーム
-    /// （#935）・削除（#862）と同じく入口で落とす。
+    /// **対象は選択（チェック）項目、無ければカーソル行 1 件**（#1427）。以前はチェックを見ず
+    /// 常にカーソル行だったため、複数チェックしていても 1 件しか複製されなかった。規則は
+    /// [`Pane::get_selected_file_items`] が持つものをそのまま使う——削除・圧縮・一括リネーム等と
+    /// 同じ 1 か所で、`..`（`ParentDir`）の除外もそこに含まれる（#1274）。`..` を通すと
+    /// 親フォルダーそのものを複製する操作になり、しかも複製先はカレントではなく**祖父
+    /// フォルダー**になる（ローカル FS の [`duplicate_item`] は `dest_dir` を使わず
+    /// `src.parent()` から複製先を導出するため）。自己包含にならないのでエラーもトーストも
+    /// 出ずに完走し、複製物はカレントの一覧に現れない（#1103）。
     ///
+    /// [`Pane::get_selected_file_items`]: crate::presentation::components::Pane::get_selected_file_items
     /// [`DuplicateNameResolveJob`]: crate::application::job_manager::DuplicateNameResolveJob
     /// [`duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize) {
@@ -2889,18 +2889,19 @@ impl FileOperationController {
         {
             jm.request_cancel(old);
         }
-        let Some((source, display_name)) =
-            NavigationController::get_focused_item(state, active_idx)
-                .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
-                .map(|item| (item.path.clone(), item.name.clone()))
-        else {
-            LayoutController::restore_focus(state);
-            return;
-        };
         let Some(pane) = state.ui.pane_manager.panes.get(active_idx) else {
             LayoutController::restore_focus(state);
             return;
         };
+        // 対象は**このペインの**選択（無ければカーソル行）。フォーカス側で分岐する
+        // `Self::get_selected_items` は使わない——ツリーにフォーカスがあるときの対象は
+        // ツリーのノードで、それを下の `pane.get_current_fs()` と組ませると #1545 の
+        // 「対象と FS の取り違え」を作ることになる（複製はもともとペイン固定）。
+        let items = pane.get_selected_items();
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
         // 複製先は「いま開いているフォルダー」。GD のフラット ID パス (`gdrive://{id}`) では
         // `src.parent()` が複製先を導けないため、現在ディレクトリを明示的に渡す。複製先も
         // FS 境界のパスで渡す（接続型で正規 URL になるのを避ける）。
@@ -2918,16 +2919,19 @@ impl FileOperationController {
         let job_id = jm.request_resolve_duplicate_name(DuplicateNameResolveRequest {
             pane_index: active_idx,
             view_id,
-            source,
-            display_name,
+            items,
             dest_dir,
             fs,
         });
         state.ui.in_flight_duplicate_name = Some((active_idx, job_id));
     }
 
-    /// 背景ジョブが解決した複製の一意名を受け取り、入力ダイアログを開いて複製を投入する
-    /// （#1087）。
+    /// 背景ジョブが解決した複製の一意名を受け取り、複製を投入する（#1087 / #1427）。
+    ///
+    /// **名前を訊くのは対象が 1 件のときだけ。** 複数のときはダイアログを出さず、解決した名前
+    /// （`foo~1.txt`）でそのまま作る。件数ぶん問いを重ねるのは操作として成り立たず、まとめて
+    /// 1 つの名前を訊いても複数の生成物には配れないため——リネームが複数選択で一括リネームへ
+    /// 切り替わる（#43）のと同じ形で、対象の数がモードを決める。
     ///
     /// 陳腐化した結果は捨てる。判定は `.lnk` の参照先解決（#1054）と同じ 2 段:
     ///
@@ -2958,14 +2962,58 @@ impl FileOperationController {
             return;
         }
 
+        let items = match Self::confirm_duplicate_names(state, window, payload.items) {
+            Some(items) => items,
+            None => {
+                LayoutController::restore_focus(state);
+                return;
+            }
+        };
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
+        // 生成物のパスはジョブが `join_child(dest_dir, new_name)` で組み、実績として完了通知に
+        // 載せる（`Duplicate` レコードはそれを見て確定する）。ここで先に合成して記録しないのは、
+        // 複数選択では 1 件ずつ独立に成否が決まり、投入時点では何が作られるか決まらないため。
+        let pending = crate::presentation::windows::window_state::undo_controller::PendingDuplicate {
+            fs: payload.fs.clone(),
+            dest_dir: payload.dest_dir.clone(),
+            items: items.clone(),
+        };
+        Self::with_job_manager_history(
+            state,
+            Some(JobHistoryContext::ForwardDuplicate(pending)),
+            |jm| {
+                jm.request_duplicate_items(
+                    items,
+                    payload.dest_dir,
+                    payload.fs,
+                    Some(window.into()),
+                )
+            },
+        );
+        LayoutController::restore_focus(state);
+    }
+
+    /// 複製する名前を確定する（#1427）。投入するものが無ければ `None`。
+    ///
+    /// 1 件なら入力ダイアログで訊き、複数なら解決済みの名前をそのまま使う。ダイアログを
+    /// 閉じた（キャンセル）・空にした・元の名前のまま確定した場合は `None`——最後の 1 つが
+    /// 「複製先のファイル名が複製元と同じ場合、何もしない」という既存の契約である。
+    fn confirm_duplicate_names(
+        state: &mut WindowState,
+        window: HWND,
+        items: Vec<crate::application::job_manager::DuplicateItem>,
+    ) -> Option<Vec<crate::application::job_manager::DuplicateItem>> {
+        let [single] = items.as_slice() else {
+            return (!items.is_empty()).then_some(items);
+        };
         let ctx = OperationContext::from_state(state);
         let title = crate::fl!("op-duplicate-title");
-        if let Some(new_name) = ctx
+        let new_name = ctx
             .dialog_service
             .show_input_dialog(
                 window,
                 title.as_str(),
-                &payload.unique_name,
+                &single.new_name,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -2975,33 +3023,11 @@ impl FileOperationController {
                 log::error!("show_input_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &payload.display_name && !name.is_empty())
-        {
-            state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
-            // FS 境界のパスは `join_child` で組み立てる。`dest_dir.join(name)` は Windows で
-            // `\` を挿し、URL / サーバー絶対パス / ID チェーンに対して規約を破る（#1086 と同型。
-            // ここは `OperationRecord::Create.created` ＝ Undo が消しに行く対象）。
-            let created = join_child(&payload.dest_dir, &new_name);
-            let record = OperationRecord::Create {
-                fs: payload.fs.clone(),
-                created,
-                name: new_name.clone(),
-                kind: CreateKind::Duplicate {
-                    source: payload.source.clone(),
-                    dest_dir: payload.dest_dir.clone(),
-                },
-            };
-            Self::with_job_manager_recorded(state, Some(record), |jm| {
-                jm.request_duplicate_item(
-                    payload.source,
-                    payload.dest_dir,
-                    new_name,
-                    payload.fs,
-                    Some(window.into()),
-                )
-            });
-        }
-        LayoutController::restore_focus(state);
+            .filter(|name| name != &single.display_name && !name.is_empty())?;
+        Some(vec![crate::application::job_manager::DuplicateItem {
+            new_name,
+            ..single.clone()
+        }])
     }
 
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {

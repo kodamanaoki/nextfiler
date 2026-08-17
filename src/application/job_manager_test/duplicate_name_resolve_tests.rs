@@ -40,15 +40,15 @@ fn run_job(
     cancelled: bool,
 ) -> Vec<DuplicateNameResolvedPayload> {
     let token = AtomicBool::new(cancelled);
-    run_job_with_token(fs, dest_dir, display_name, &token)
+    run_job_with_token(fs, dest_dir, &[display_name], &token)
 }
 
 /// 呼び出し側が用意したキャンセルトークンでジョブを実行する（解決の**途中で**キャンセルされる
-/// 状況を作るため）。
+/// 状況を作るため）。対象は複数渡せる（#1427）。
 fn run_job_with_token(
     fs: Arc<dyn crate::domain::FileSystem>,
     dest_dir: &str,
-    display_name: &str,
+    display_names: &[&str],
     token: &AtomicBool,
 ) -> Vec<DuplicateNameResolvedPayload> {
     let notifier = Arc::new(CapturingNotifier::default());
@@ -56,8 +56,10 @@ fn run_job_with_token(
         request: DuplicateNameResolveRequest {
             pane_index: 0,
             view_id: ViewId(1),
-            source: PathBuf::from(dest_dir).join(display_name),
-            display_name: display_name.to_string(),
+            items: display_names
+                .iter()
+                .map(|name| (PathBuf::from(dest_dir).join(name), name.to_string()))
+                .collect(),
             dest_dir: PathBuf::from(dest_dir),
             fs,
         },
@@ -92,12 +94,47 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     ]));
     let payloads = run_job(fs, "C:\\dir", "foo.txt", false);
     assert_eq!(payloads.len(), 1);
-    assert_eq!(payloads[0].unique_name, "foo~2.txt");
+    assert_eq!(payloads[0].items.len(), 1);
+    assert_eq!(payloads[0].items[0].new_name, "foo~2.txt");
     // 投入元の識別子と複製先はそのまま運ぶ（受信側の陳腐化判定と投入に要る）。
     assert_eq!(payloads[0].job_id, JobId::from_raw(7));
     assert_eq!(payloads[0].view_id, ViewId(1));
     assert_eq!(payloads[0].dest_dir, PathBuf::from("C:\\dir"));
-    assert_eq!(payloads[0].display_name, "foo.txt");
+    assert_eq!(payloads[0].items[0].display_name, "foo.txt");
+    assert_eq!(
+        payloads[0].items[0].source,
+        PathBuf::from("C:\\dir").join("foo.txt")
+    );
+}
+
+/// #1427: 複数対象の名前は**1 回の要求で**まとめて解決し、要求と同順で返すこと。
+///
+/// バッチ内で名前がぶつからないことも同時に見る——`foo.txt` と `foo~1.txt` はどちらも
+/// 実在するので、1 件ずつ独立に解決すると両方 `foo~2.txt` になる（採番の確保集合を外すと
+/// ここが赤になる）。
+#[test]
+fn resolves_all_requested_names_in_order_without_collision() {
+    let fs = Arc::new(MockFileSystem::new(vec![
+        "C:\\dir\\foo.txt",
+        "C:\\dir\\foo~1.txt",
+        "C:\\dir\\bar.txt",
+    ]));
+    let token = AtomicBool::new(false);
+    let payloads = run_job_with_token(fs, "C:\\dir", &["foo.txt", "foo~1.txt", "bar.txt"], &token);
+    assert_eq!(payloads.len(), 1, "通知は 1 回にまとめること");
+    let names: Vec<&str> = payloads[0]
+        .items
+        .iter()
+        .map(|i| i.new_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["foo~2.txt", "foo~3.txt", "bar~1.txt"]);
+    // 表示名と複製元は要求のものがそのまま対応して返ること（対応がずれると別の項目を複製する）。
+    let sources: Vec<&str> = payloads[0]
+        .items
+        .iter()
+        .map(|i| i.display_name.as_str())
+        .collect();
+    assert_eq!(sources, vec!["foo.txt", "foo~1.txt", "bar.txt"]);
 }
 
 #[test]
@@ -110,7 +147,7 @@ fn resolves_name_on_flat_id_cloud_via_resolve_existing() {
     );
     let payloads = run_job(fs, "box://0", "foo.txt", false);
     assert_eq!(payloads.len(), 1);
-    assert_eq!(payloads[0].unique_name, "foo~2.txt");
+    assert_eq!(payloads[0].items[0].new_name, "foo~2.txt");
 }
 
 /// 1 回目の `exists` でキャンセルを立て、問い合わせ回数を数える FS。
@@ -180,7 +217,7 @@ fn cancellation_stops_further_probes_mid_search() {
         token: token.clone(),
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let payloads = run_job_with_token(fs.clone(), "C:\\dir", "foo.txt", &token);
+    let payloads = run_job_with_token(fs.clone(), "C:\\dir", &["foo.txt"], &token);
 
     assert_eq!(
         fs.calls.load(std::sync::atomic::Ordering::Relaxed),

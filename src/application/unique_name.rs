@@ -90,6 +90,30 @@ where
     unique_name
 }
 
+/// 複数項目の複製名をまとめて解決する（#1427）。`display_names` と同順・同数で返す。
+///
+/// [`resolve_duplicate_name`] を 1 件ずつ呼ぶだけでは**バッチの中で名前がぶつかる**。判定は
+/// 生成より前に全件走るので、`foo.txt` と `foo~1.txt` を同時に複製すると（`foo~1.txt` は
+/// 実在するので）前者は `foo~2.txt`、後者も連番を引き継いで `foo~2.txt` になり、同じ名前を
+/// 2 つ投入することになる。ここで返した名前を確保集合に積み、次の項目の `exists` に織り込む
+/// ことで塞ぐ。
+///
+/// 確保集合を先に見るのは短絡のため——`exists` はクラウド FS で同期 HTTP になる（モジュール
+/// ドキュメント）。**UI スレッドから呼んではいけない**のは単数版と同じ。
+pub fn resolve_duplicate_names<F>(display_names: &[String], exists: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut reserved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(display_names.len());
+    for display_name in display_names {
+        let name = resolve_duplicate_name(display_name, |n| reserved.contains(n) || exists(n));
+        reserved.insert(name.clone());
+        resolved.push(name);
+    }
+    resolved
+}
+
 /// フォルダー `dir` 直下に名前 `name` が既に存在するかを、FS 能力に応じて判定する。
 ///
 /// フラットID系クラウド(Box/GD)は合成パスが有効な id にならず `exists` が常に false を返すため、
@@ -176,6 +200,39 @@ mod tests {
         assert_eq!(
             resolve_duplicate_name(".gitignore", |_n| false),
             ".gitignore~1"
+        );
+    }
+
+    /// #1427: 同時に複製する項目どうしで名前がぶつからないこと。
+    ///
+    /// `foo.txt` と `foo~1.txt`（どちらも実在）を選んだ場合、単数版を 2 回呼ぶと**両方とも
+    /// `foo~2.txt`** になる（判定は生成より前に走るので、1 件目が確保した名前が 2 件目からは
+    /// 見えない）。確保集合を外すとこの検査が赤になる。
+    #[test]
+    fn resolve_duplicate_names_reserves_within_batch() {
+        let existing: std::collections::HashSet<&str> =
+            ["foo.txt", "foo~1.txt"].into_iter().collect();
+        let names = vec!["foo.txt".to_string(), "foo~1.txt".to_string()];
+        let resolved = resolve_duplicate_names(&names, |n| existing.contains(n));
+        assert_eq!(resolved, vec!["foo~2.txt", "foo~3.txt"]);
+    }
+
+    /// 基底名が異なる項目は互いに影響しない（確保集合が過剰に効いていないこと）。
+    #[test]
+    fn resolve_duplicate_names_keeps_independent_bases_at_first_slot() {
+        let names = vec!["a.txt".to_string(), "b.txt".to_string()];
+        let resolved = resolve_duplicate_names(&names, |_n| false);
+        assert_eq!(resolved, vec!["a~1.txt", "b~1.txt"]);
+    }
+
+    /// 1 件だけ渡したときは単数版と同じ結果になる（単一複製の経路も同じ関数に乗るため）。
+    #[test]
+    fn resolve_duplicate_names_matches_single_for_one_item() {
+        let existing: std::collections::HashSet<&str> = ["foo~1.txt"].into_iter().collect();
+        let names = vec!["foo.txt".to_string()];
+        assert_eq!(
+            resolve_duplicate_names(&names, |n| existing.contains(n)),
+            vec![resolve_duplicate_name("foo.txt", |n| existing.contains(n))]
         );
     }
 

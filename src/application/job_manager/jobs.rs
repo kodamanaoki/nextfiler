@@ -2,7 +2,7 @@ use super::file_op;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
 use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
-use crate::application::unique_name::{name_exists, resolve_duplicate_name, resolve_unique_name};
+use crate::application::unique_name::{name_exists, resolve_duplicate_names, resolve_unique_name};
 use crate::domain::FileSystem;
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
@@ -787,9 +787,10 @@ impl FileJob for MoveJob {
 }
 
 pub struct DuplicateJob {
-    pub source: PathBuf,
+    /// 複製する項目。1 件でも複数でも同じ形（#1427）。名前は投入前に
+    /// [`DuplicateNameResolveJob`] が解決済みで、バッチ内で重複しないことが保証されている。
+    pub items: Vec<super::DuplicateItem>,
     pub dest_dir: PathBuf,
-    pub new_name: String,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -799,11 +800,78 @@ impl FileJob for DuplicateJob {
         file_op::DUPLICATE_ITEM
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_writable()
-            .map(|w| w.duplicate_item(&self.source, &self.dest_dir, &self.new_name, self.hwnd))
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    /// 各項目を順に複製し、**実際に作れた分**を Undo 基盤へ運ぶ（#1427）。
+    ///
+    /// 1 件の失敗で残りを捨てないのは、複数選択の複製が「独立した N 個の生成」だから
+    /// （転送のように 1 つの宛先へ積む操作ではない）。異常名（末尾ピリオド等）は
+    /// [`WritableFileSystem::duplicate_item`] がシェルへ渡す前に弾くので、選択に 1 つ混ざって
+    /// いるだけで他が全部落ちるのは筋が通らない（#1720）。
+    ///
+    /// 返すエラーの決め方は 3 通り。**1 件も作れなかったときは最初のエラーをそのまま返す**
+    /// ——理由が唯一の手掛かりで、握り潰すと単一複製の失敗が現行より粗くなる。1 件でも
+    /// 作れていれば、取りこぼした**複製元の名前**を挙げて [`AppError::ItemsNotTransferred`]
+    /// で返す（「これは作られていない」が確かなことの全て）。キャンセルはどちらより優先する
+    /// ——利用者自身の操作なので、そこで打ち切った旨だけを返す。
+    ///
+    /// 成功分の書き出しは**成否に関わらず**行う。積まないと部分実行が履歴に残らず、次の `Z`
+    /// が 1 つ前の無関係な操作を取り消す（#935 / #1720 と同じ理由）。
+    ///
+    /// [`WritableFileSystem::duplicate_item`]: crate::domain::WritableFileSystem::duplicate_item
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let total = self.items.len();
+        let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut cancelled = false;
+        for (i, item) in self.items.iter().enumerate() {
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                cancelled = true;
+                break;
+            }
+            report_item_progress(ctx, total, i, &item.source);
+            match w.duplicate_item(&item.source, &self.dest_dir, &item.new_name, self.hwnd) {
+                // 生成物のパスは合成する——`duplicate_item` は実パスを返さない。名前は
+                // 解決済みで衝突しないので、`dest_dir` との結合で一意に定まる。`join_child`
+                // なのは FS 境界の規約（`dest_dir.join()` は URL / ID チェーンに `\` を挿す）。
+                Ok(()) => created.push((
+                    item.source.clone(),
+                    crate::domain::fs_boundary_path::join_child(&self.dest_dir, &item.new_name),
+                )),
+                // シェルの確認ダイアログで「キャンセル」を押した場合。残りを続けない。
+                Err(AppError::OperationCancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    skipped.push(item.display_name.clone());
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let clean = !cancelled && skipped.is_empty();
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            items: created.clone(),
+            clean,
+            // 複製は一意名を解決してから作るので上書きは起きず、move の出所残存とも無縁。
+            overwrote: false,
+            move_source_retained: false,
+        });
+        if cancelled {
+            return Err(AppError::OperationCancelled);
+        }
+        match (skipped.is_empty(), created.is_empty()) {
+            (true, _) => Ok(()),
+            (false, true) => Err(first_error.unwrap_or(AppError::Unsupported)),
+            (false, false) => Err(AppError::ItemsNotTransferred(
+                crate::domain::error::summarize_names(skipped),
+            )),
+        }
     }
 }
 
@@ -820,11 +888,11 @@ pub struct DuplicateNameResolveRequest {
     pub pane_index: usize,
     /// 投入元のタブ。受信側が現在の active tab と照合して陳腐化を判定する。
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 複製元の項目のパス（FS 境界形）。
-    pub source: PathBuf,
-    /// 複製元の**表示名**。一意名はこれを基底に作る。パス由来の `file_name()` を使わないのは、
-    /// Google Drive / Box では既定名が file_id になるため（#1087 以前からの規約）。
-    pub display_name: String,
+    /// 複製する項目の `(パス（FS 境界形）, 表示名)`。一意名は表示名を基底に作る。パス由来の
+    /// `file_name()` を使わないのは、Google Drive / Box では既定名が file_id になるため
+    /// （#1087 以前からの規約）。複数選択（#1427）でも 1 要求にまとめる——1 件ごとに要求を
+    /// 分けると、UI 側が待ちを 1 つしか持たない設計（連打の破棄）と噛み合わない。
+    pub items: Vec<(PathBuf, String)>,
     /// 複製先フォルダー（FS 境界形）。階層パスの FS なら `source.parent()` と一致するが、
     /// フラット ID の FS では導出できないので明示的に運ぶ。
     pub dest_dir: PathBuf,
@@ -869,8 +937,10 @@ impl FileJob for DuplicateNameResolveJob {
         // `foo~1`, `foo~2` … を 1 つずつ潰していくので、開始時だけの確認では、捨てたはずの
         // ジョブが残りの往復を最後まで続けてしまう（既存の複製が多いフォルダーで連打・移動を
         // すると、捨てた解決の同期 HTTP が新しい解決と重なる）。キャンセル後は「空いている」と
-        // 答えて探索を打ち切り、結果はこの直後の確認で捨てる。
-        let unique_name = resolve_duplicate_name(&req.display_name, |n| {
+        // 答えて探索を打ち切り、結果はこの直後の確認で捨てる。複数選択（#1427）では項目数だけ
+        // 探索が伸びるので、確認の粒度が効くのは単一のときより効く。
+        let display_names: Vec<String> = req.items.iter().map(|(_, name)| name.clone()).collect();
+        let unique_names = resolve_duplicate_names(&display_names, |n| {
             !cancelled() && name_exists(req.fs.as_ref(), &req.dest_dir, n)
         });
         // 解決後の確認。応答しない FS で長く待った後の結果は、その間にユーザーが移動していれば
@@ -884,11 +954,18 @@ impl FileJob for DuplicateNameResolveJob {
                 job_id: ctx.job_id,
                 pane_index: req.pane_index,
                 view_id: req.view_id,
-                source: req.source.clone(),
-                display_name: req.display_name.clone(),
+                items: req
+                    .items
+                    .iter()
+                    .zip(unique_names)
+                    .map(|((source, display_name), new_name)| super::DuplicateItem {
+                        source: source.clone(),
+                        display_name: display_name.clone(),
+                        new_name,
+                    })
+                    .collect(),
                 dest_dir: req.dest_dir.clone(),
                 fs: req.fs.clone(),
-                unique_name,
             },
         );
         Ok(())

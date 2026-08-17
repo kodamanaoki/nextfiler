@@ -495,6 +495,19 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
     assert_eq!(applied, vec![&a], "成功した 1 件目だけが適用済み");
 }
 
+/// `(複製元, 表示名, 生成する名前)` から投入用の項目を組む（#1427）。
+fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::DuplicateItem {
+    crate::application::job_manager::DuplicateItem {
+        source: PathBuf::from(source),
+        display_name: PathBuf::from(source)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        new_name: new_name.to_string(),
+    }
+}
+
 #[test]
 fn test_request_duplicate_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -504,10 +517,9 @@ fn test_request_duplicate_item() {
     let source = PathBuf::from("C:\\test\\source.txt");
     let dest_dir = PathBuf::from("C:\\test");
     let new_name = "copy.txt".to_string();
-    service.request_duplicate_item(
-        source.clone(),
+    service.request_duplicate_items(
+        vec![dup_item("C:\\test\\source.txt", "copy.txt")],
         dest_dir.clone(),
-        new_name.clone(),
         fs.clone(),
         None,
     );
@@ -532,6 +544,151 @@ fn test_request_duplicate_item() {
         crate::application::job_manager::file_op::DUPLICATE_ITEM
     );
     assert!(completions[0].1.is_ok());
+}
+
+/// #1427: 複数対象は 1 ジョブで全件複製し、実績（`(複製元, 生成物)`）を載せること。
+///
+/// 生成物のパスは `join_child(dest_dir, new_name)` で組む——`dest_dir.join()` は URL / ID
+/// チェーンに `\` を挿すので、FS 境界の規約を破る（#1086 と同型）。ここは Undo が消しに行く
+/// 対象なので、形が崩れると `Z` が何も消せない。
+#[test]
+fn duplicate_job_processes_every_item_and_reports_created_paths() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    // 宛先は SharePoint 相当の URL。`dest_dir.join(name)` だと `…/Folder1\a~1.txt` になる。
+    const CLOUD_DIR: &str = "https://example.sharepoint.com/Shared%20Documents/Folder1";
+    service.request_duplicate_items(
+        vec![
+            dup_item(&format!("{CLOUD_DIR}/a.txt"), "a~1.txt"),
+            dup_item(&format!("{CLOUD_DIR}/b.txt"), "b~1.txt"),
+        ],
+        PathBuf::from(CLOUD_DIR),
+        fs.clone(),
+        None,
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 2, "選んだ件数ぶん複製すること");
+    assert!(matches!(&calls[1], CallLog::DuplicateItem(s, n)
+        if s == &PathBuf::from(format!("{CLOUD_DIR}/b.txt")) && n == "b~1.txt"));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert!(completions[0].1.is_ok());
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert!(info.clean, "全件成功なので clean=true");
+    // `PathBuf` の `==` は Windows で `/` と `\` を同一視するため素通りする（#958 / #1086）。
+    // 文字列で見ること。
+    let created: Vec<String> = info
+        .items
+        .iter()
+        .map(|(_, dest)| dest.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        created,
+        vec![format!("{CLOUD_DIR}/a~1.txt"), format!("{CLOUD_DIR}/b~1.txt")],
+        "FS 境界のパスは `/` で組み立てるべき"
+    );
+    let sources: Vec<&PathBuf> = info.items.iter().map(|(src, _)| src).collect();
+    assert_eq!(
+        sources,
+        vec![
+            &PathBuf::from(format!("{CLOUD_DIR}/a.txt")),
+            &PathBuf::from(format!("{CLOUD_DIR}/b.txt"))
+        ],
+        "複製元は投入した値をそのまま返すこと（Undo レコードの突き合わせキー）"
+    );
+}
+
+/// #1427: 1 件失敗しても残りは複製し、**作れた分**を実績に載せて取りこぼしを名指しすること。
+///
+/// 複数選択の複製は独立した N 個の生成なので、異常名（末尾ピリオド等）が 1 つ混ざっただけで
+/// 他が全部落ちるのは筋が通らない。実績を載せないと、作られた分が履歴に残らず直後の `Z` が
+/// 1 つ前の無関係な操作を取り消す（#1720 の教訓）。
+#[test]
+fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_error(PathBuf::from("C:\\test\\a.txt"), "boom".to_string());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![
+            dup_item("C:\\test\\a.txt", "a~1.txt"),
+            dup_item("C:\\test\\b.txt", "b~1.txt"),
+        ],
+        PathBuf::from("C:\\test"),
+        fs.clone(),
+        None,
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    assert_eq!(fs.get_calls().len(), 2, "失敗した次の項目も試みること");
+    let completions = notifier.completions.lock().unwrap();
+    let err = completions[0].1.as_ref().expect_err("部分失敗は Err で返す");
+    assert_eq!(
+        err,
+        &crate::domain::error::AppError::ItemsNotTransferred("a.txt".to_string()).to_string(),
+        "作れなかった複製元を名指しすること"
+    );
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos[0].as_ref().expect("実績が載っていること");
+    assert!(!info.clean, "部分失敗なので clean=false");
+    let created: Vec<&PathBuf> = info.items.iter().map(|(src, _)| src).collect();
+    assert_eq!(
+        created,
+        vec![&PathBuf::from("C:\\test\\b.txt")],
+        "成功した分だけが実績になること"
+    );
+}
+
+/// #1427: 1 件も作れなかったときは最初のエラーをそのまま返すこと。
+///
+/// 名前を挙げる形（`ItemsNotTransferred`）へ丸めると、単一複製の失敗が現行より粗くなる
+/// ——理由が唯一の手掛かりなので握り潰さない。
+#[test]
+fn duplicate_job_surfaces_the_original_error_when_nothing_was_created() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_error(PathBuf::from("C:\\test\\a.txt"), "boom".to_string());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_duplicate_items(
+        vec![dup_item("C:\\test\\a.txt", "a~1.txt")],
+        PathBuf::from("C:\\test"),
+        fs.clone(),
+        None,
+    );
+    notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
+
+    let completions = notifier.completions.lock().unwrap();
+    let err = completions[0].1.as_ref().expect_err("失敗は Err で返す");
+    assert!(err.contains("boom"), "元のエラーをそのまま返すこと: {err}");
+    assert!(
+        !err.contains(
+            &crate::domain::error::AppError::ItemsNotTransferred(String::new()).to_string()
+        ),
+        "名前を挙げる形へ丸めないこと: {err}"
+    );
+}
+
+/// #1427: 対象が空なら投入しない。ジョブが 1 件も触らずに完了すると、進捗ダイアログと
+/// 再列挙だけが起きて履歴に空のレコードが積まれる。
+#[test]
+fn duplicate_request_with_no_items_is_not_submitted() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    assert!(
+        service
+            .request_duplicate_items(vec![], PathBuf::from("C:\\test"), fs.clone(), None)
+            .is_none()
+    );
+    assert!(fs.get_calls().is_empty());
 }
 
 #[test]
