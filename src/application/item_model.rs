@@ -33,6 +33,9 @@ pub enum SortRole {
     Size,
     /// 更新日時。
     ModifiedTime,
+    /// 作成日時（#1500）。供給しない FS では全項目が同値（`None`）になり、名前タイブレークだけが
+    /// 効いた並びになる。
+    CreatedTime,
     /// 種別（拡張子）。
     Type,
 }
@@ -45,6 +48,7 @@ impl SortRole {
             SortRole::Name => "name",
             SortRole::Size => "size",
             SortRole::ModifiedTime => "modified",
+            SortRole::CreatedTime => "created",
             SortRole::Type => "type",
         }
     }
@@ -56,6 +60,7 @@ impl SortRole {
             "name" => Some(SortRole::Name),
             "size" => Some(SortRole::Size),
             "modified" => Some(SortRole::ModifiedTime),
+            "created" => Some(SortRole::CreatedTime),
             "type" => Some(SortRole::Type),
             _ => None,
         }
@@ -141,6 +146,9 @@ pub struct ItemRoles {
     pub type_text: String,
     /// 更新日時列のテキスト。`ParentDir` は空、未取得は `<unknown>`。
     pub modified_text: String,
+    /// 作成日時列のテキスト（#1500）。書式は `modified_text` と同じ。`ParentDir` は空。
+    /// **作成日時を供給しない FS（クラウド・書庫・SFTP 等）では常に `<unknown>`** になる。
+    pub created_text: String,
     /// 場所列のテキスト（#653）。検索結果（`search://`）表示時のみ、各項目の所在フォルダーを
     /// 検索起点 `base` 基準の相対パスで表す。通常のディレクトリ一覧・ツリーでは常に空。
     /// base 直下の項目は空（＝検索起点そのもの）。
@@ -430,6 +438,11 @@ pub(crate) struct SortKey {
     measured_size: Option<u64>,
     /// 更新日時。`ModifiedTime` ロールに使う。
     mtime: Option<SystemTime>,
+    /// 作成日時。`CreatedTime` ロールに使う（#1500）。
+    ///
+    /// キーはアイテムにつき 1 回だけ作られロール切替では作り直さないので、`mtime` と両方持つ
+    /// 必要がある（10 万件で +1.6MB 程度）。供給しない FS では全件 `None`。
+    ctime: Option<SystemTime>,
 }
 
 impl SortKey {
@@ -447,6 +460,7 @@ impl SortKey {
             size: item.size,
             measured_size: None,
             mtime: item.last_modified,
+            ctime: item.created,
         }
     }
 
@@ -486,6 +500,7 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
         SortRole::Name => a.name_cmp(b),
         SortRole::Size => a.effective_size().cmp(&b.effective_size()),
         SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
+        SortRole::CreatedTime => a.ctime.cmp(&b.ctime),
         SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
     }
     // 同値時は名前で安定化。
@@ -1104,14 +1119,20 @@ pub fn file_item_roles(
         crate::fl!("file-type-file-generic")
     };
 
-    let modified_text = if item.file_type == FileType::ParentDir {
-        String::new()
-    } else if let Some(modified) = item.last_modified {
-        let dt: DateTime<Local> = modified.into();
-        dt.format("%Y/%m/%d %H:%M").to_string()
-    } else {
-        crate::fl!("file-date-unknown")
+    // 日時列（更新日時 / 作成日時 #1500）は同じ規則で整形する。`..`（ParentDir）は空、
+    // 値を持たない項目は `<unknown>`。作成日時を供給しない FS では後者になる。
+    let format_date = |at: Option<std::time::SystemTime>| {
+        if item.file_type == FileType::ParentDir {
+            String::new()
+        } else if let Some(at) = at {
+            let dt: DateTime<Local> = at.into();
+            dt.format("%Y/%m/%d %H:%M").to_string()
+        } else {
+            crate::fl!("file-date-unknown")
+        }
     };
+    let modified_text = format_date(item.last_modified);
+    let created_text = format_date(item.created);
 
     // 検索結果（#653）のみ場所を出す。所在を決めるのは列挙側（#1303）で、ここは載っている値を
     // 表示するだけ。`..`（ParentDir）は所在を持たないため空。起点直下のヒットも空
@@ -1126,6 +1147,7 @@ pub fn file_item_roles(
         size_text,
         type_text,
         modified_text,
+        created_text,
         location_text,
         // タグは FS の列挙では得られない（データソースが外にある）ので、ここでは空。
         // 付いていれば `TagDecorator` が埋める（#1317）。
@@ -1279,6 +1301,11 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
 
+    /// 作成日時（#1500）は**更新日時と逆向き**に振る。両者を取り違えた実装（`CreatedTime` で
+    /// `last_modified` を読む等）はこの並びの違いで落ちる——同じ向きに揃えると、どちらを読んでも
+    /// 同じ順序になってしまい門番として働かない。
+    const CTIME_BASE: u64 = 1_000_000;
+
     fn item(name: &str, ft: FileType, size: u64, mtime_secs: u64) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -1288,17 +1315,44 @@ mod tests {
             Some(UNIX_EPOCH + Duration::from_secs(mtime_secs)),
             0,
         )
+        .with_created(Some(
+            UNIX_EPOCH + Duration::from_secs(CTIME_BASE - mtime_secs),
+        ))
+    }
+
+    /// 全ソートロール。ロールを増やしたらここへ足す——[`all_sort_roles_is_exhaustive`] の
+    /// 網羅 `match` と件数比較が対で、更新し忘れをコンパイルエラーとテスト失敗の順に赤くする。
+    const ALL_SORT_ROLES: &[SortRole] = &[
+        SortRole::Name,
+        SortRole::Size,
+        SortRole::ModifiedTime,
+        SortRole::CreatedTime,
+        SortRole::Type,
+    ];
+
+    /// [`ALL_SORT_ROLES`] が全バリアントを網羅していること（#1500）。
+    ///
+    /// `match` の網羅性はバリアント追加をコンパイルエラーにするが、それだけでは**表への追記**は
+    /// 強制できない。件数の突き合わせを添えて、両方を直すまで緑にならないようにする。
+    #[test]
+    fn all_sort_roles_is_exhaustive() {
+        let mut counted = 0;
+        for role in ALL_SORT_ROLES {
+            match role {
+                SortRole::Name
+                | SortRole::Size
+                | SortRole::ModifiedTime
+                | SortRole::CreatedTime
+                | SortRole::Type => counted += 1,
+            }
+        }
+        assert_eq!(counted, 5, "ロールを足したら ALL_SORT_ROLES にも足すこと");
     }
 
     #[test]
     fn sort_role_config_str_roundtrips_all_variants() {
         // #478: 全バリアントが as_config_str → from_config_str で往復すること。
-        for role in [
-            SortRole::Name,
-            SortRole::Size,
-            SortRole::ModifiedTime,
-            SortRole::Type,
-        ] {
+        for &role in ALL_SORT_ROLES {
             let s = role.as_config_str();
             assert_eq!(
                 SortRole::from_config_str(s),
@@ -1314,6 +1368,7 @@ mod tests {
         assert_eq!(SortRole::Name.as_config_str(), "name");
         assert_eq!(SortRole::Size.as_config_str(), "size");
         assert_eq!(SortRole::ModifiedTime.as_config_str(), "modified");
+        assert_eq!(SortRole::CreatedTime.as_config_str(), "created");
         assert_eq!(SortRole::Type.as_config_str(), "type");
     }
 
@@ -1883,6 +1938,82 @@ mod tests {
         assert_eq!(names(&model), vec!["old", "mid", "new"]);
     }
 
+    /// 作成日時列のテキスト（#1500）は `created` から作られ、更新日時列と混ざらないこと。
+    /// `..`（ParentDir）はどちらも空、供給されない項目は更新日時と同じ「不明」表記になる。
+    #[test]
+    fn created_text_comes_from_created_and_is_distinct_from_modified() {
+        let items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("a.txt", FileType::File, 0, 200),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_sort_role(SortRole::Name);
+
+        let parent = model.data(0).expect("`..` の行");
+        assert_eq!(parent.created_text, "");
+        assert_eq!(parent.modified_text, "");
+
+        let file = model.data(1).expect("a.txt の行");
+        assert!(!file.created_text.is_empty());
+        // フィクスチャの作成日時は更新日時と逆向きなので、同じ値になったら取り違えている。
+        assert_ne!(file.created_text, file.modified_text);
+
+        // 作成日時を供給しない項目は、更新日時が無いときと同じ「不明」表記へ落ちる。
+        let bare = FileItem::new(
+            "b.txt".to_string(),
+            PathBuf::from("b.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        let unsupplied = FileItemModel::new(vec![bare]).data(0).expect("b.txt の行");
+        assert_eq!(unsupplied.created_text, unsupplied.modified_text);
+        assert!(!unsupplied.created_text.is_empty());
+    }
+
+    /// 作成日時ソート（#1500）は `created` で並び、**更新日時とは独立**であること。
+    ///
+    /// フィクスチャの作成日時は更新日時と逆向き（[`CTIME_BASE`]）なので、`CreatedTime` で
+    /// 誤って `last_modified` を読む実装はここで逆順になって落ちる。
+    #[test]
+    fn sort_by_created_time_orders_ascending_and_is_independent_of_modified() {
+        let items = vec![
+            item("mtime-new", FileType::File, 0, 300),
+            item("mtime-old", FileType::File, 0, 100),
+            item("mtime-mid", FileType::File, 0, 200),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_sort_role(SortRole::ModifiedTime);
+        assert_eq!(names(&model), vec!["mtime-old", "mtime-mid", "mtime-new"]);
+        // 作成日時は逆向きに振ってあるので、並びも反対になる。
+        model.set_sort_role(SortRole::CreatedTime);
+        assert_eq!(names(&model), vec!["mtime-new", "mtime-mid", "mtime-old"]);
+        model.set_sort(SortRole::CreatedTime, true);
+        assert_eq!(names(&model), vec!["mtime-old", "mtime-mid", "mtime-new"]);
+    }
+
+    /// 作成日時を供給しない FS（全件 `None`）でも全順序が壊れず、名前タイブレークだけが
+    /// 効いた並びになること（#1500）。クラウド・書庫でヘッダーを押したときの挙動。
+    #[test]
+    fn sort_by_created_time_falls_back_to_name_when_unsupplied() {
+        let bare = |name: &str| {
+            FileItem::new(
+                name.to_string(),
+                PathBuf::from(name),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        };
+        let items = vec![bare("c.txt"), bare("a.txt"), bare("b.txt")];
+        assert!(items.iter().all(|i| i.created.is_none()));
+        let mut model = FileItemModel::new(items);
+        model.set_sort_role(SortRole::CreatedTime);
+        assert_eq!(names(&model), vec!["a.txt", "b.txt", "c.txt"]);
+    }
+
     /// 事前計算キーによる比較 ([`key_cmp`]) が、`FileItem` を直接比較する素朴な参照実装と
     /// **全ロールで同一順序**を返すことを検証する（#540: アロケーション排除のリグレッション防止）。
     ///
@@ -1905,6 +2036,7 @@ mod tests {
                 SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 SortRole::Size => a.size.cmp(&b.size),
                 SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
+                SortRole::CreatedTime => a.created.cmp(&b.created),
                 SortRole::Type => a
                     .path
                     .extension()
@@ -1930,12 +2062,7 @@ mod tests {
             .iter()
             .map(|it| SortKey::from_item(it, false))
             .collect();
-        for role in [
-            SortRole::Name,
-            SortRole::Size,
-            SortRole::ModifiedTime,
-            SortRole::Type,
-        ] {
+        for &role in ALL_SORT_ROLES {
             for (i, ai) in items.iter().enumerate() {
                 for (j, bj) in items.iter().enumerate() {
                     assert_eq!(
@@ -1986,12 +2113,7 @@ mod tests {
             item("Apple.zip", FileType::File, 10, 300),
             item("banana.txt", FileType::File, 20, 200),
         ];
-        for role in [
-            SortRole::Name,
-            SortRole::Size,
-            SortRole::ModifiedTime,
-            SortRole::Type,
-        ] {
+        for &role in ALL_SORT_ROLES {
             for descending in [false, true] {
                 // 同期版。
                 let mut sync_model = FileItemModel::new(base.clone());

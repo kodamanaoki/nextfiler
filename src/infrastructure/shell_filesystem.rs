@@ -11,7 +11,9 @@ use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
-use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_FileAttributes, PKEY_Size};
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_DateCreated, PKEY_DateModified, PKEY_FileAttributes, PKEY_Size,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
@@ -119,6 +121,10 @@ const NAMESPACE_OWNED_ATTRIBUTES: u32 =
 struct ShellItemProperties {
     size: u64,
     last_modified: Option<SystemTime>,
+    /// 作成日時（#1500）。`PKEY_DateCreated` から取る。ローカルの `WIN32_FIND_DATAW` と違い
+    /// **ここでは 1 プロパティぶん実費が増える**（同じストアからの `GetValue` が 1 回）。
+    /// `PKEY_DateModified` と同じストア・同じフラグなので、遅いハンドラーを新たに踏むことはない。
+    created: Option<SystemTime>,
     /// `PKEY_FileAttributes` の生値（[`INVALID_FILE_ATTRIBUTES`] を含む）。**ここで濾さない**——
     /// 何を `attributes` へ載せるかの判断は [`merge_attributes`] 1 か所に集める。手前で濾すと、
     /// 判断が COM を触る関数の中に隠れて純粋関数のテストから届かなくなる。
@@ -304,7 +310,8 @@ unsafe fn classify_shell_item(item: &IShellItem, sfgao: u32) -> FileType {
 /// # なぜプロパティストアを 1 回だけ開くのか
 ///
 /// `IShellItem2::GetUInt64` / `GetFileTime` / `GetUInt32` はプロパティごとに内部でストアを開く。
-/// ごみ箱 547 件の実測で、ストアを 1 回開いて 3 回 `GetValue` する形が 44ms、個別 getter が 64ms。
+/// ごみ箱 547 件の実測で、ストアを 1 回開いて 3 回 `GetValue` する形が 44ms、個別 getter が 64ms
+/// （#1500 で作成日時が加わり `GetValue` は 4 回になったが、開くのは変わらず 1 回）。
 /// 加えて個別 getter はフラグを選べないので、上記の遅延を避けられない。
 ///
 /// # Safety
@@ -333,11 +340,16 @@ unsafe fn read_item_properties(item: &IShellItem) -> ShellItemProperties {
             .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
             .and_then(filetime_to_system_time);
 
+        let created = value(&PKEY_DateCreated)
+            .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
+            .and_then(filetime_to_system_time);
+
         let real_attributes = value(&PKEY_FileAttributes).and_then(|v| u32::try_from(&v).ok());
 
         ShellItemProperties {
             size,
             last_modified,
+            created,
             real_attributes,
         }
     }
@@ -465,20 +477,23 @@ impl FileSystem for ShellFileSystem {
                     // SAFETY: `child` は列挙が返した有効な IShellItem（外側の unsafe ブロック内）。
                     let file_type = classify_shell_item(child, sfgao.0);
 
-                    // サイズ・更新日時・実ファイル属性（#1571）。値を持たない名前空間では
-                    // 既定値（0 / None / 実属性なし）に落ちる。
+                    // サイズ・更新日時・作成日時（#1500）・実ファイル属性（#1571）。値を持たない
+                    // 名前空間では既定値（0 / None / None / 実属性なし）に落ちる。
                     let props = read_item_properties(child);
 
-                    items.push(FileItem::new(
-                        name,
-                        PathBuf::from(parsing_name),
-                        file_type,
-                        props.size,
-                        props.last_modified,
-                        // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
-                        // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
-                        merge_attributes(sfgao.0, props.real_attributes),
-                    ));
+                    items.push(
+                        FileItem::new(
+                            name,
+                            PathBuf::from(parsing_name),
+                            file_type,
+                            props.size,
+                            props.last_modified,
+                            // `FileItem::attributes` の契約は FILE_ATTRIBUTE_* なので必ず変換する。
+                            // SFGAO を生で入れると `SFGAO_CANMOVE`(0x2) が隠し扱いになる（#1564）。
+                            merge_attributes(sfgao.0, props.real_attributes),
+                        )
+                        .with_created(props.created),
+                    );
                 }
             }
 
@@ -545,7 +560,8 @@ impl FileSystem for ShellFileSystem {
                 props.last_modified,
                 // `list_directory` と同じ理由で FILE_ATTRIBUTE_* へ変換する（#1564 / #1571）。
                 merge_attributes(sfgao.0, props.real_attributes),
-            ))
+            )
+            .with_created(props.created))
         }
     }
 

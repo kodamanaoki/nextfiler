@@ -162,10 +162,10 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `view_mode` | `Option<String>` | 表示モード（`"details"` / `"grid"`） |
-| `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"type"`） |
+| `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"created"` / `"type"`） |
 | `sort_descending` | `Option<bool>` | ソートが降順か |
 | `show_hidden` | `Option<bool>` | 隠しファイルを表示するか |
-| `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び） |
+| `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び。`"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"tags"`） |
 | `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
 | `icon_size` | `Option<String>` | グリッドのアイコンサイズ段（`"medium"` / `"large"` / `"extra-large"`） |
 | `group_role` | `Option<String>` | グループ表示の基準（`sort_role` と同じ文字列 / `"none"`） |

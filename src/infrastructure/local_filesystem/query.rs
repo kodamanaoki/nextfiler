@@ -217,16 +217,23 @@ pub fn list_directory(
                 let size =
                     ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
                 let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
+                // 作成日時（#1500）は同じ `WIN32_FIND_DATAW` に既に載っているので、追加の
+                // I/O もハンドルも要らない。FAT 等で未設定なら 0 が入り、
+                // `filetime_to_system_time` が `None` を返す。
+                let created = filetime_to_system_time(find_data.ftCreationTime);
                 let full_path = path.join(OsString::from_wide(name_wide));
 
-                batch.push(FileItem::new(
-                    name,
-                    full_path,
-                    file_type,
-                    size,
-                    last_modified,
-                    find_data.dwFileAttributes,
-                ));
+                batch.push(
+                    FileItem::new(
+                        name,
+                        full_path,
+                        file_type,
+                        size,
+                        last_modified,
+                        find_data.dwFileAttributes,
+                    )
+                    .with_created(created),
+                );
 
                 // バッチが満ちたら逐次配信する。境界でキャンセルを確認し、
                 // セットされていれば FindClose 後に中断する。
@@ -360,6 +367,8 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
 
         let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
         let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
+        // 作成日時（#1500）。一覧と同じ `WIN32_FIND_DATAW` から追加 I/O 無しで取る。
+        let created = filetime_to_system_time(find_data.ftCreationTime);
 
         Ok(FileItem::new(
             name,
@@ -368,7 +377,8 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             size,
             last_modified,
             find_data.dwFileAttributes,
-        ))
+        )
+        .with_created(created))
     }
 }
 
@@ -382,6 +392,57 @@ mod tests {
     /// `u32` の HRESULT からエラーを組む。実際に届く値（`0x80070003`）の見た目のまま書く。
     fn error_from(hresult: u32) -> windows::core::Error {
         windows::core::Error::from_hresult(HRESULT(hresult as i32))
+    }
+
+    /// 列挙と単一取得の双方が作成日時（#1500）を載せ、値が **`FindFirstFileW` とは別 API**
+    /// （`std::fs::Metadata::created` = `GetFileInformationByHandle` 系）の答えと一致すること。
+    ///
+    /// 「`Some` である」だけを見ると `ftLastWriteTime` を読む取り違えが緑で通るので、
+    /// 独立した経路の値と突き合わせる。
+    #[test]
+    fn listing_and_get_item_supply_the_creation_time_from_find_data() {
+        use std::io::Write;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let file = temp.path().join("created.txt");
+        {
+            let mut f = std::fs::File::create(&file).expect("create");
+            // 作成直後に書き込んで、作成日時と更新日時が同値になりにくくする。
+            f.write_all(b"x").expect("write");
+        }
+
+        let truth = std::fs::metadata(&file)
+            .expect("metadata")
+            .created()
+            .expect("NTFS は作成日時を持つ");
+
+        let mut sink = VecSink::default();
+        list_directory(temp.path(), &mut sink, None).expect("list");
+        let listed = sink
+            .items
+            .iter()
+            .find(|i| i.name == "created.txt")
+            .expect("列挙結果に対象が居る");
+        assert_eq!(
+            listed.created,
+            Some(truth),
+            "列挙の作成日時が別 API の答えと違う"
+        );
+
+        let single = get_item(&file).expect("get_item");
+        assert_eq!(
+            single.created,
+            Some(truth),
+            "単一取得の作成日時が別 API の答えと違う"
+        );
+
+        // `..` は合成項目なので日時を持たない。
+        let parent = sink
+            .items
+            .iter()
+            .find(|i| i.name == "..")
+            .expect("`..` が居る");
+        assert_eq!(parent.created, None);
     }
 
     /// 「一致無し」は **HRESULT でラップされた形**で届く。

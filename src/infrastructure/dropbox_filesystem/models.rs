@@ -84,6 +84,9 @@ impl DropboxEntry {
             file_type,
             size: self.size,
             last_modified,
+            // 作成日時（#1500）は未供給。Dropbox のメタデータに「作成日時」に相当する項目は
+            // 無い（`client_modified` はクライアント側の更新日時であって作成日時ではない）。
+            created: None,
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,

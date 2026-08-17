@@ -69,6 +69,9 @@ pub const SIZE: ColumnId = ColumnId("size");
 pub const TYPE: ColumnId = ColumnId("type");
 /// 更新日時列（`ItemRoles.modified_text`）。
 pub const MODIFIED: ColumnId = ColumnId("modified");
+/// 作成日時列（`ItemRoles.created_text`, #1500）。値は列挙から同期的に引けるが、**供給する FS が
+/// ローカルとシェル名前空間に限られる**ため既定非表示。
+pub const CREATED: ColumnId = ColumnId("created");
 /// クラウド同期状態列（#1105）。値は非同期のロール解決（`RoleKind::SyncStatus`）で埋まるため
 /// `ItemRoles` には対応フィールドが無い。既定非表示。
 pub const STATUS: ColumnId = ColumnId("status");
@@ -78,8 +81,9 @@ pub const TAGS: ColumnId = ColumnId("tags");
 /// 場所列（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる自動軸（#653）。
 pub const LOCATION: ColumnId = ColumnId("location");
 
-/// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順（Name→Size→Type→Modified→Status）」
-/// で、末尾に自動軸の場所列を置く。列を足すときはここへ [`ColumnDef`] を 1 行追加する。
+/// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順
+/// （Name→Size→Type→Modified→Created→Status→Tags）」で、末尾に自動軸の場所列を置く。
+/// 列を足すときはここへ [`ColumnDef`] を 1 行追加する。
 static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
         id: NAME,
@@ -123,6 +127,21 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         value: |r| &r.modified_text,
         toggleable: true,
         default_visible: true,
+        resolved_role: None,
+    },
+    ColumnDef {
+        id: CREATED,
+        label_key: "label-col-created",
+        // 更新日時と同じ書式（`%Y/%m/%d %H:%M`）なので同じ幅で足りる。
+        default_width: 152,
+        right_aligned: false,
+        sort_role: Some(SortRole::CreatedTime),
+        value: |r| &r.created_text,
+        toggleable: true,
+        // 既定では出さない。Explorer / Files も「作成日時」は既定非表示で、供給する FS が
+        // 限られる（クラウド・書庫では `----` にしかならない）ぶん既定に置く価値が薄い。
+        default_visible: false,
+        // 値は列挙結果（`FileItem.created`）から同期的に引ける。非同期解決の経路は通らない。
         resolved_role: None,
     },
     ColumnDef {
@@ -194,6 +213,7 @@ pub fn toggle_command_id(id: ColumnId) -> Option<usize> {
         SIZE => Some(menu::IDM_VIEW_COL_SIZE),
         TYPE => Some(menu::IDM_VIEW_COL_TYPE),
         MODIFIED => Some(menu::IDM_VIEW_COL_MODIFIED),
+        CREATED => Some(menu::IDM_VIEW_COL_CREATED),
         STATUS => Some(menu::IDM_VIEW_COL_STATUS),
         TAGS => Some(menu::IDM_VIEW_COL_TAGS),
         _ => None,
@@ -297,12 +317,13 @@ mod tests {
     #[test]
     fn config_str_roundtrips_all_builtins() {
         // 全組み込み列が as_str → column_by_config_str で往復すること（config 永続化の安定性）。
-        for id in [NAME, SIZE, TYPE, MODIFIED, STATUS, LOCATION] {
+        for id in [NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, TAGS, LOCATION] {
             assert_eq!(column_by_config_str(id.as_str()), Some(id));
         }
         // 安定文字列値を固定（変えると既存 config が読めなくなる）。
         assert_eq!(NAME.as_str(), "name");
         assert_eq!(MODIFIED.as_str(), "modified");
+        assert_eq!(CREATED.as_str(), "created");
         assert_eq!(STATUS.as_str(), "status");
         assert_eq!(LOCATION.as_str(), "location");
         // 未知・空・大文字は None。
@@ -313,7 +334,7 @@ mod tests {
 
     #[test]
     fn column_index_is_unique_and_bounded_by_the_registry() {
-        let ids = [NAME, SIZE, TYPE, MODIFIED, STATUS, TAGS, LOCATION];
+        let ids = [NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, TAGS, LOCATION];
         let mut seen = Vec::new();
         for id in ids {
             let index = column_index(id).expect("組み込み列は必ず引ける");
@@ -350,22 +371,25 @@ mod tests {
 
     #[test]
     fn toggleable_columns_are_canonical_base_set() {
-        // トグル可能列は Name→Size→Type→Modified→Status→Tags の正準順、場所列は
-        // 含まない（#836 / #653 / #1317）。
+        // トグル可能列は Name→Size→Type→Modified→Created→Status→Tags の正準順、場所列は
+        // 含まない（#836 / #653 / #1317 / #1500）。
         let cols: Vec<ColumnId> = toggleable_columns().collect();
-        assert_eq!(cols, vec![NAME, SIZE, TYPE, MODIFIED, STATUS, TAGS]);
+        assert_eq!(
+            cols,
+            vec![NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, TAGS]
+        );
         assert!(!cols.contains(&LOCATION));
     }
 
     /// 既定表示はトグル可能列より狭い。「状態」列（#1105）は 1 アイテムごとの I/O を伴うため、
-    /// 「タグ」列（#1317）はタグを使っていなければ空列にしかならないため、メニューには並ぶが
-    /// 最初は出ない。
+    /// 「タグ」列（#1317）はタグを使っていなければ空列にしかならないため、「作成日時」列（#1500）は
+    /// 供給する FS が限られるため、メニューには並ぶが最初は出ない。
     #[test]
-    fn default_columns_exclude_the_status_and_tags_columns() {
+    fn default_columns_exclude_the_optional_columns() {
         let defaults: Vec<ColumnId> = default_columns().collect();
         assert_eq!(defaults, vec![NAME, SIZE, TYPE, MODIFIED]);
         let toggleable: Vec<ColumnId> = toggleable_columns().collect();
-        for hidden in [STATUS, TAGS] {
+        for hidden in [CREATED, STATUS, TAGS] {
             assert!(toggleable.contains(&hidden), "{hidden:?}");
             assert!(!defaults.contains(&hidden), "{hidden:?}");
         }
@@ -379,7 +403,7 @@ mod tests {
         assert_eq!(resolved_role(STATUS), Some(RoleKind::SyncStatus));
         // タグ（#1317）は供給元が FS の外だが、値はメモリ上のストアから同期で引ける
         // （`RowDecorator` が `ItemRoles` へ埋める）ので非同期解決の経路は通らない。
-        for id in [NAME, SIZE, TYPE, MODIFIED, TAGS, LOCATION] {
+        for id in [NAME, SIZE, TYPE, MODIFIED, CREATED, TAGS, LOCATION] {
             assert_eq!(resolved_role(id), None, "{id:?}");
         }
     }
@@ -397,13 +421,16 @@ mod tests {
 
     #[test]
     fn sort_role_maps_columns_and_location_is_unsortable() {
-        // 場所列（#653）と状態列（#1105）はソートロールを持たない。他 4 列は対応ロールを返す。
+        // 場所列（#653）・状態列（#1105）・タグ列（#1317）はソートロールを持たない。
+        // 他 5 列は対応ロールを返す。
         assert_eq!(sort_role(LOCATION), None);
         assert_eq!(sort_role(STATUS), None);
+        assert_eq!(sort_role(TAGS), None);
         assert_eq!(sort_role(NAME), Some(SortRole::Name));
         assert_eq!(sort_role(SIZE), Some(SortRole::Size));
         assert_eq!(sort_role(TYPE), Some(SortRole::Type));
         assert_eq!(sort_role(MODIFIED), Some(SortRole::ModifiedTime));
+        assert_eq!(sort_role(CREATED), Some(SortRole::CreatedTime));
     }
 
     #[test]
@@ -413,6 +440,7 @@ mod tests {
             SortRole::Size,
             SortRole::Type,
             SortRole::ModifiedTime,
+            SortRole::CreatedTime,
         ] {
             let id = column_for_sort_role(role).expect("every sort role maps to a column");
             assert_eq!(sort_role(id), Some(role));
@@ -426,6 +454,7 @@ mod tests {
             size_text: "1,234".into(),
             type_text: "TXT".into(),
             modified_text: "2026/05/30 12:00".into(),
+            created_text: "2026/01/02 09:30".into(),
             location_text: "reports\\2024".into(),
             ..Default::default()
         };
@@ -433,6 +462,8 @@ mod tests {
         assert_eq!(cell_text(SIZE, &roles), "1,234");
         assert_eq!(cell_text(TYPE, &roles), "TXT");
         assert_eq!(cell_text(MODIFIED, &roles), "2026/05/30 12:00");
+        // 更新日時と取り違えていないこと（同じ書式なので値を変えて区別する）。
+        assert_eq!(cell_text(CREATED, &roles), "2026/01/02 09:30");
         assert_eq!(cell_text(LOCATION, &roles), "reports\\2024");
     }
 

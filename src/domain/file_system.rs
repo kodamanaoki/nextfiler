@@ -158,6 +158,17 @@ pub struct FileItem {
     pub file_type: FileType,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
+    /// 作成日時（#1500）。**持たない FS は `None`**。
+    ///
+    /// 列挙で自然に得られる属性なので `FileItem` のフィールドとして持つ（方式 A。
+    /// `docs/dev/development/columns_and_roles.md` の「FileItem メタデータの拡張方針」）。
+    /// ローカル FS は `WIN32_FIND_DATAW.ftCreationTime` から**追加 I/O ゼロ**で埋め、シェル
+    /// 名前空間は既に開いているプロパティストアの `PKEY_DateCreated` から埋める。
+    ///
+    /// `None` になるのは 2 通りで、どちらも「作成日時列が `----`」として同じに見える——
+    /// 概念を持たない FS（S3・SFTP/FTP・書庫・合成項目）と、まだ供給を実装していない
+    /// クラウド FS。後者は別 Issue で埋める。
+    pub created: Option<SystemTime>,
     /// **Win32 の `FILE_ATTRIBUTE_*` のビット集合**。持たない FS は 0 を入れる。
     ///
     /// FS 固有のフラグを生で載せてはならない。シェルの `SFGAO_*` は
@@ -195,6 +206,7 @@ impl FileItem {
             file_type,
             size,
             last_modified,
+            created: None,
             attributes,
             relative_dir: None,
         }
@@ -204,6 +216,16 @@ impl FileItem {
     /// （`SearchFileSystem` の走査）だけが呼ぶ。`rel` は同じフォルダーの全項目で使い回す。
     pub fn with_relative_dir(mut self, rel: Option<Arc<str>>) -> Self {
         self.relative_dir = rel;
+        self
+    }
+
+    /// 作成日時 [`created`](Self::created) を載せる（#1500）。供給できる FS だけが呼ぶ。
+    ///
+    /// [`new`](Self::new) の引数にせず後付けのビルダーにしてあるのは、`FileItem::new` の
+    /// 呼び出しが 240 か所あり、その大半（作成日時の概念を持たない FS・合成項目・テスト補助）が
+    /// `None` を渡すだけになるため。**呼ばない = `None`** が既定で正しい。
+    pub fn with_created(mut self, created: Option<SystemTime>) -> Self {
+        self.created = created;
         self
     }
 
@@ -266,8 +288,9 @@ pub enum TimestampSupport {
 
 /// ファイルの 3 種タイムスタンプ（#939）。
 ///
-/// `FileItem` は `last_modified` しか持たないため、作成/アクセス日時を含む全種を
-/// 取得する用途（ダイアログの初期値・Undo の旧値捕捉）に使う。取得できない種別は `None`。
+/// `FileItem` は列挙で得られる `last_modified` / `created`（#1500）しか持たないため、
+/// アクセス日時を含む全種を取得する用途（ダイアログの初期値・Undo の旧値捕捉）に使う。
+/// 取得できない種別は `None`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileTimestamps {
     pub created: Option<SystemTime>,
