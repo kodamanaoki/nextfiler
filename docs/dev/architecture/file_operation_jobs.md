@@ -143,7 +143,7 @@ pub struct JobContext<'a> {
 （`{ path（FS 境界形）, name（表示名）, fs（出所 FS） }`）を受け取る。1 ユーザー操作＝1 ジョブを
 保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に扱える。
 
-多 FS の選択を作るのは合成一覧（`pinned://`、将来の `tag://`）で、UI 側の解決は
+多 FS の選択を作るのは横断集約一覧（`pinned://`、将来の `tag://`）で、UI 側の解決は
 `FileOperationController::selection_transfer_sources` に閉じている（#1644。詳細は
 [listview.md](../specs/ui/listview.md) の内部 D&D の節）。全項目が同一 FS の呼び出し元
 （通常の一覧・ツリー・`CF_HDROP`）は `TransferSource::all_from` で組み立てる——**入口は 1 つ**で、
