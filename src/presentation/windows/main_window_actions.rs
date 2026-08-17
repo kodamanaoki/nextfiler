@@ -7,7 +7,8 @@ use crate::presentation::windows::window_state::{
     ArchiveEncodingController, FileOperationController, WindowState,
 };
 use crate::presentation::windows::window_state::{
-    NavigationController, PaneLifecycleController, StatusUiController, UserCommandController,
+    MacroTarget, NavigationController, PaneLifecycleController, StatusUiController,
+    UserCommandController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -288,7 +289,7 @@ impl MainWindowActions {
                         && let Some(entry) =
                             UserCommandController::entry_for_command_id(&user_command_config, cmd)
                     {
-                        UserCommandController::run_entry(state, entry);
+                        UserCommandController::run_entry(state, entry, MacroTarget::ActivePane);
                     }
 
                     move || match shell {
@@ -744,6 +745,7 @@ impl MainWindowActions {
 
     /// ツリービューの右クリックメニューを開く。全ノード共通で「新しいタブで開く」（#1418）を
     /// 出し、ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
+    /// 末尾には `context_menus = ["tree"]` を書いたユーザーコマンドが並ぶ（#1735）。
     ///
     /// # Safety
     ///
@@ -805,17 +807,58 @@ impl MainWindowActions {
                             menu::IDM_TAB_OPEN_IN_NEW_TAB,
                             &crate::fl!("menu-open-in-new-tab"),
                         );
-                    let builder = match node_specific {
+                    let mut builder = match node_specific {
                         Some((cmd_id, label)) => builder.add_separator().add_item(cmd_id, &label),
                         None => builder,
                     };
-                    Some(PopupRequest::new(
-                        builder,
-                        hwnd_target,
-                        (screen_pt.x, screen_pt.y),
-                    ))
+
+                    // ユーザー定義外部コマンドの掲載（#1735）。一覧側（#1440）と同じ規約
+                    // ——末尾へ区切り線 + フラット、掲載時に起動できるかは見ない（非ローカル
+                    // ノードでは実行時のトーストが理由を言う）、id は `user_commands()` 基準の
+                    // 動的帯。設定は右クリック 1 回につき 1 度だけ読み、**押したノードごと**
+                    // 選択の確定まで持ち回る（`PopupRequest` の `data`）。読み直すと、開いて
+                    // いる隙に設定が並べ替わったときに別の外部プロセスが起動する。
+                    let user_command_config = UserCommandController::config(state);
+                    let user_items = UserCommandController::context_menu_items(
+                        &user_command_config,
+                        crate::domain::user_command::ContextMenuScope::Tree,
+                    );
+                    if !user_items.is_empty() {
+                        builder = builder.add_separator();
+                        for (id, name) in &user_items {
+                            builder = builder.add_item(*id, name);
+                        }
+                    }
+
+                    Some(
+                        PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
+                            .with_data((user_command_config, vpath)),
+                    )
                 },
-                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+                |state, cmd, (user_command_config, vpath)| {
+                    // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧側と
+                    // 同じ理由。`WM_COMMAND` は id しか運べず、受信側は設定を読み直すしかない）。
+                    // マクロの対象は**このノード**で、アクティブペインの一覧ではない（#1735）。
+                    // ここで実行してよいのは `CreateProcessW` が `wnd_proc` へ再入しないため。
+                    let is_user_command = menu::user_cmd_index(cmd).is_some();
+                    if is_user_command
+                        && let Some(entry) =
+                            UserCommandController::entry_for_command_id(&user_command_config, cmd)
+                    {
+                        UserCommandController::run_entry(
+                            state,
+                            entry,
+                            MacroTarget::TreeNode(vpath),
+                        );
+                    }
+                    move || {
+                        // 帯の id である以上その先に他の解釈は無いので、引き当てられなくても
+                        // `WM_COMMAND` へは流さない（無関係のコマンドに化ける）。
+                        if !is_user_command {
+                            popup_host::forward_as_command(window, cmd);
+                        }
+                    }
+                },
             );
         }
     }

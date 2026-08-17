@@ -22,6 +22,9 @@
 //!   `local_physical_source_ok`（#1278 と同じ観点）、フォルダーは `local_physical_dest_ok`
 //!   （#877 と同じ観点）で絞る。**両者を取り違えると検索結果（`search://`）で食い違う**。
 //!
+//! ツリーの右クリック（#1735）だけは対象が一覧ではなく**押したノード**になる。どちらから
+//! 起動したかは [`MacroTarget`] が運び、値の作り方は `macro_values` の 1 か所で分かれる。
+//!
 //! [`menu::create_menu`]: crate::presentation::components::menu::create_menu
 //! [`FileType::ParentDir`]: crate::domain::FileType::ParentDir
 //! [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
@@ -82,6 +85,23 @@ enum UserCommandBlocked {
     LaunchFailed,
 }
 
+/// マクロへ差し込む値を**どこから**取るか（#1735）。
+///
+/// 呼び出し側は必ずどちらかを**明示する**（既定値を置かない）。次に右クリックメニューを足す人が
+/// 「何を対象にするか」を決めないまま書けてしまうと、その場で取り違えが入る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacroTarget {
+    /// アクティブペインの一覧（`Shift+X` のランチャー / 一覧の右クリック / エイリアス）。
+    ActivePane,
+    /// ツリーで右クリックしたノード（#1735）。
+    ///
+    /// 一覧のフォーカス行で埋めてはならない——ツリーはアクティブペインとは**別の場所**を
+    /// 指しうるので、利用者が押したノードと無関係な対象で外部ツールが動く（#1103 / #1113 と
+    /// 同型）。ノードは `PopupRequest` の `data` で運ぶので、メニューを開いている間に選択が
+    /// 動いても押した行のままである。
+    TreeNode(crate::domain::virtual_path::VirtualPath),
+}
+
 pub struct UserCommandController;
 
 impl UserCommandController {
@@ -122,7 +142,7 @@ impl UserCommandController {
                 },
                 |state, cmd, config| {
                     if let Some(entry) = Self::entry_for_command_id(&config, cmd) {
-                        Self::run_entry(state, entry);
+                        Self::run_entry(state, entry, MacroTarget::ActivePane);
                     }
                     || {}
                 },
@@ -256,7 +276,7 @@ impl UserCommandController {
     /// [`user_entries::find_by_alias`]: crate::presentation::command_registry::user_entries::find_by_alias
     pub fn run_by_alias(state: &mut WindowState, alias: &str) {
         match Self::entry_for_alias(state, alias) {
-            Some(entry) => Self::run_entry(state, entry),
+            Some(entry) => Self::run_entry(state, entry, MacroTarget::ActivePane),
             None => Self::warn(state, UserCommandBlocked::UnknownAlias),
         }
     }
@@ -305,10 +325,14 @@ impl UserCommandController {
             .map(|entry| (*entry).clone())
     }
 
-    /// 引き当て済みの登録 1 件を起動する。**ここから先は設定を読み直さない**——どの登録を
-    /// 起動するかは呼び出し側が既に確定させている。
-    pub fn run_entry(state: &mut WindowState, entry: UserCommandConfig) {
-        match Self::run_action(state, entry) {
+    /// 引き当て済みの登録 1 件を、`target` から作った値で起動する。**ここから先は設定を
+    /// 読み直さない**——どの登録を起動するかは呼び出し側が既に確定させている。
+    ///
+    /// `target` に既定値を置かないのは、**どの対象で動かすかを入口ごとに決めさせる**ため
+    /// （#1735）。省略できると、次に足す右クリックメニューが黙ってアクティブペイン基準で
+    /// 動き、押した場所と違う対象で外部ツールが走る。
+    pub fn run_entry(state: &mut WindowState, entry: UserCommandConfig, target: MacroTarget) {
+        match Self::run_action(state, entry, &target) {
             RunAction::Launch(launch) => {
                 let Launch { entry, values } = *launch;
                 let result = crate::infrastructure::user_command_launch::run_user_command(
@@ -337,9 +361,13 @@ impl UserCommandController {
     ///
     /// 登録は**引数で受け取る**（設定を読み直さない）。ここで index から引き直すと、
     /// 呼び出し側が確定させたのとは別の登録を判定・起動しうる。
-    fn run_action(state: &WindowState, entry: UserCommandConfig) -> RunAction {
+    fn run_action(
+        state: &WindowState,
+        entry: UserCommandConfig,
+        target: &MacroTarget,
+    ) -> RunAction {
         let pane_index = state.ui.pane_manager.active_pane_index();
-        let values = Self::macro_values(state, pane_index);
+        let values = Self::macro_values(state, pane_index, target);
 
         // 可否は「**実際に使っているマクロ**へ差し込む値があるか」で決める（PR #1286
         // レビュー P2）。アクティブペインがローカルかどうかで一括に決めると、`$O` しか
@@ -360,7 +388,7 @@ impl UserCommandController {
             // 理由は利用者が次に取れる行動で選ぶ。ローカルの実体をまったく開いていない
             // なら「ローカルのみ」（場所を移せば解決する）、開いているのに値が無いなら
             // どのマクロが埋まらなかったか（選択やペイン構成の問題）を示す。
-            return RunAction::Warn(if Self::has_any_local_target(state, pane_index) {
+            return RunAction::Warn(if Self::has_any_local_target(state, pane_index, target) {
                 UserCommandBlocked::Missing(missing)
             } else {
                 UserCommandBlocked::NotLocal
@@ -370,8 +398,111 @@ impl UserCommandController {
         RunAction::Launch(Box::new(Launch { entry, values }))
     }
 
-    /// 現在のペインからマクロへ差し込める値を集める。
-    fn macro_values(state: &WindowState, pane_index: usize) -> MacroValues {
+    /// `target` からマクロへ差し込める値を集める。
+    fn macro_values(state: &WindowState, pane_index: usize, target: &MacroTarget) -> MacroValues {
+        match target {
+            MacroTarget::ActivePane => Self::pane_macro_values(state, pane_index),
+            MacroTarget::TreeNode(vpath) => Self::tree_macro_values(state, pane_index, vpath),
+        }
+    }
+
+    /// ツリーで右クリックしたノードから作る値（#1735）。
+    ///
+    /// # ノードは「項目」であると同時に「場所」である
+    ///
+    /// 一覧では `$F`（カーソル項目）と `$D`（カレントフォルダー）が別物だが、ツリーのノードは
+    /// **それ自体が場所**で、中身を覗いている容れ物が別にあるわけではない。したがって `$F` も
+    /// `$D` も押したノードにする。`$D` を親フォルダーにすると、利用者が押していないフォルダーが
+    /// 対象になり、まさに #1103 / #1113 の「別の対象で動く」になる。
+    ///
+    /// `$MF` はノード 1 件。ツリーに複数チェックは無いので、一覧側の「未チェックならカーソル行
+    /// 1 件へ落とす」規則をそのまま当てはめる（値なしにすると `$MF` を書いた登録だけがツリーで
+    /// 黙って動かない）。
+    ///
+    /// `$O` だけは一覧側と同じ導出（逆ペインのカレント）を使う。ツリーは左右どちらのペインの
+    /// ものでもないので、「逆」の意味はアクティブペインから見た側のままにする。
+    fn tree_macro_values(
+        state: &WindowState,
+        pane_index: usize,
+        vpath: &crate::domain::virtual_path::VirtualPath,
+    ) -> MacroValues {
+        let node = Self::local_node_path(vpath);
+        MacroValues {
+            focused: node.clone(),
+            current_dir: node.clone(),
+            focused_name: node.as_deref().and_then(Self::node_name),
+            marked: node.into_iter().collect(),
+            other_pane: Self::other_pane_dir(state, pane_index),
+        }
+    }
+
+    /// ツリーノードの `$N`（名前）。
+    ///
+    /// **`file_name()` だけでは足りない**（PR #1740 レビュー P2）。ツリーはドライブルート
+    /// （`C:\`）やネットワーク共有のルート（`\\server\share`）を**選べるノードとして持つ**が、
+    /// これらの `Path::file_name()` は `None` である。一覧では対象が必ず listing の中の項目
+    /// なのでこの穴に落ちず、#867 の「ドライブ直下は名前なし」はそのままでよかった。
+    /// 落ちたままにすると、`$N` を使う登録がドライブノードでだけ「値が取れない」で止まる
+    /// ——ローカルの実体はあり `$F` / `$D` は埋まっているので、利用者からは理由が見えない。
+    ///
+    /// 名前が取れないときは**接頭辞**（`Component::Prefix`）を使う。`C:\` なら `C:`、
+    /// UNC 共有なら `\\server\share` で、どちらもその根を OS がそう書く形そのもの。
+    fn node_name(path: &std::path::Path) -> Option<std::ffi::OsString> {
+        use std::path::Component;
+
+        if let Some(name) = path.file_name() {
+            return Some(name.to_os_string());
+        }
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_os_string()),
+            _ => None,
+        }
+    }
+
+    /// ツリーノードを外部プロセスへ渡せる OS の絶対パスとして取る。取れなければ `None`
+    /// （＝そのノードでは `$F` / `$N` / `$D` / `$MF` に値が無い, #1735）。
+    ///
+    /// **判定は 1 つ**——「`VirtualPath::Physical` の絶対パスか」。外部プロセスへ渡せるのは OS の
+    /// ファイルシステムパスだけで、それ以外は渡した先で別の場所として解釈されるためである。
+    /// これで落ちるものを並べておく。
+    ///
+    /// - 疑似ルート（セクション見出し `pinned://` / `drives://` / `cloud://`、クラウドの合成
+    ///   ルート `onedrive-root://` 等）。`Physical` に載るが `スキーム://` の形なので絶対パスに
+    ///   ならない。ツリーの他の入口（タイムスタンプ変更 #1527 / 属性変更 #1620）は
+    ///   `is_pseudo_root_vpath` を使うが、ここでそれを併記しても**外しても緑のまま**だった
+    ///   （実測）ので置かない。落とす集合は、このモジュールの表テスト
+    ///   `a_tree_node_without_a_local_path_supplies_no_values` が名指しで押さえる。
+    /// - クラウド（`GoogleDrive` / SFTP 等）・アーカイブ内（`Archive`）・ごみ箱（`Shell`）。
+    ///   `Physical` ですらない。
+    fn local_node_path(
+        vpath: &crate::domain::virtual_path::VirtualPath,
+    ) -> Option<std::path::PathBuf> {
+        use crate::domain::virtual_path::VirtualPath;
+
+        match vpath {
+            VirtualPath::Physical(path) if path.is_absolute() => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// 逆ペインのカレントフォルダー（`$O`）。2 ペイン表示で、そちらがローカルの実体フォルダーの
+    /// ときだけ値になる。一覧起点とツリー起点が**同じ導出**を使うための 1 か所。
+    fn other_pane_dir(state: &WindowState, pane_index: usize) -> Option<std::path::PathBuf> {
+        use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
+
+        let panes = &state.ui.pane_manager.panes;
+        let other_index = (panes.len() > 1).then(|| usize::from(pane_index == 0));
+        other_index
+            .filter(|&other| FileOperationController::local_physical_dest_ok(state, other))
+            .and_then(|other| {
+                panes
+                    .get(other)
+                    .map(|pane| pane.get_current_path().fs_boundary_path())
+            })
+    }
+
+    /// アクティブペインの一覧から作る値。
+    fn pane_macro_values(state: &WindowState, pane_index: usize) -> MacroValues {
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
 
         let source_ok = FileOperationController::local_physical_source_ok(state, pane_index);
@@ -402,34 +533,34 @@ impl UserCommandController {
             })
             .flatten();
 
-        // 逆ペインは 2 ペイン表示のときだけ。こちらもローカルの実体フォルダーに限る。
-        let other_index = (panes.len() > 1).then(|| usize::from(pane_index == 0));
-        let other_pane = other_index
-            .filter(|&other| FileOperationController::local_physical_dest_ok(state, other))
-            .and_then(|other| {
-                panes
-                    .get(other)
-                    .map(|pane| pane.get_current_path().fs_boundary_path())
-            });
-
         MacroValues {
             focused,
             current_dir,
             marked,
-            other_pane,
+            // 一覧の項目は必ず名前を持つ（listing の中身なので `file_name()` が取れる）ため、
+            // `$N` はパスから導かせる。名前を明示するのはツリー起点だけ（#1735）。
+            focused_name: None,
+            // 逆ペインは 2 ペイン表示のときだけ。こちらもローカルの実体フォルダーに限る。
+            other_pane: Self::other_pane_dir(state, pane_index),
         }
     }
 
-    /// マクロへ渡せるローカルの実体が、項目側かフォルダー側のどちらかにあるか。
+    /// マクロへ渡せるローカルの実体が `target` にあるか（無ければ理由は「ローカル限定」）。
     ///
-    /// 両方を見るのは、検索結果（`search://`）ではカレントが実体を持たない一方で項目は
+    /// 一覧起点で両方を見るのは、検索結果（`search://`）ではカレントが実体を持たない一方で項目は
     /// 実ローカルファイルであり、逆に `..` しかない空フォルダーでは項目が無くてもカレントは
     /// 渡せるため。片方だけで判定すると、そのどちらかで「ローカルなのに使えない」になる。
-    fn has_any_local_target(state: &WindowState, pane_index: usize) -> bool {
+    /// ツリー起点はノード 1 つが項目でも場所でもあるので、見るのはそのノードだけ（#1735）。
+    fn has_any_local_target(state: &WindowState, pane_index: usize, target: &MacroTarget) -> bool {
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
 
-        FileOperationController::local_physical_source_ok(state, pane_index)
-            || FileOperationController::local_physical_dest_ok(state, pane_index)
+        match target {
+            MacroTarget::ActivePane => {
+                FileOperationController::local_physical_source_ok(state, pane_index)
+                    || FileOperationController::local_physical_dest_ok(state, pane_index)
+            }
+            MacroTarget::TreeNode(vpath) => Self::local_node_path(vpath).is_some(),
+        }
     }
 
     /// その時点の設定。**キャッシュを持たない**（`config.toml` の読み込みと TOML 解析が走る）
@@ -541,11 +672,16 @@ mod tests {
     /// 本体（`run_action`）は登録そのものを受け取る形になった（PR #1534 レビュー P2）。
     /// 設定を読み直さないので、呼び出し側が確定させた登録が必ずそのまま判定される。
     fn action_at(state: &WindowState, index: usize) -> Option<RunAction> {
+        action_at_for(state, index, &MacroTarget::ActivePane)
+    }
+
+    /// 対象を指定して起動判定を行う（ツリー起点, #1735）。
+    fn action_at_for(state: &WindowState, index: usize, target: &MacroTarget) -> Option<RunAction> {
         let config = UserCommandController::config(state);
         config
             .user_commands()
             .get(index)
-            .map(|entry| UserCommandController::run_action(state, (*entry).clone()))
+            .map(|entry| UserCommandController::run_action(state, (*entry).clone(), target))
     }
 
     /// その state が今返す設定（ランチャーの掲載判定に渡す）。
@@ -693,6 +829,8 @@ mod tests {
             scoped("両方", &["item", "background"]),
             entry("ランチャー専用", "tool.exe", ""),
             scoped("空の指定", &[]),
+            scoped("ツリーだけ", &["tree"]),
+            scoped("項目とツリー", &["item", "tree"]),
         ]);
 
         let names = |scope| {
@@ -701,10 +839,19 @@ mod tests {
                 .map(|(_, name)| name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(ContextMenuScope::Item), vec!["項目だけ", "両方"]);
+        assert_eq!(
+            names(ContextMenuScope::Item),
+            vec!["項目だけ", "両方", "項目とツリー"]
+        );
         assert_eq!(
             names(ContextMenuScope::Background),
             vec!["余白だけ", "両方"]
+        );
+        // ツリー（#1735）。一覧のスコープを書いた登録は**ツリーへ出さない**——出す先は
+        // 利用者が明示した集合そのもので、右クリックできる場所すべてではない。
+        assert_eq!(
+            names(ContextMenuScope::Tree),
+            vec!["ツリーだけ", "項目とツリー"]
         );
     }
 
@@ -953,7 +1100,7 @@ mod tests {
         focus_item(&mut state, file_item("a.txt"));
         push_second_pane(&mut state);
 
-        let values = UserCommandController::macro_values(&state, 0);
+        let values = UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane);
         assert_eq!(values.focused, Some(PathBuf::from("C:\\a.txt")));
         assert_eq!(values.marked, vec![PathBuf::from("C:\\a.txt")]);
         assert_eq!(values.current_dir, Some(PathBuf::from("C:\\")));
@@ -971,7 +1118,7 @@ mod tests {
         set_user_commands(&mut state, vec![entry("差分", "diff.exe", "$D $O")]);
 
         assert_eq!(
-            UserCommandController::macro_values(&state, 0).other_pane,
+            UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane).other_pane,
             None
         );
     }
@@ -986,7 +1133,7 @@ mod tests {
         set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$F")]);
         focus_item(&mut state, parent_dir_item());
 
-        let values = UserCommandController::macro_values(&state, 0);
+        let values = UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane);
         assert_eq!(values.focused, None, "`..` は $F の値にしない");
         assert!(values.marked.is_empty(), "`..` は $MF にも入らない");
         assert_eq!(
@@ -1067,7 +1214,7 @@ mod tests {
         set_user_commands(&mut state, vec![entry("逆ペインを開く", "tool.exe", "$O")]);
 
         assert_eq!(
-            UserCommandController::macro_values(&state, 0).other_pane,
+            UserCommandController::macro_values(&state, 0, &MacroTarget::ActivePane).other_pane,
             Some(PathBuf::from("C:\\")),
             "逆ペインの値は取れているはず"
         );
@@ -1118,5 +1265,181 @@ mod tests {
             panic!("マクロを含まない登録は場所に依らず起動できるべき");
         };
         assert_eq!(launch.entry.display_name(), Some("ビルド"));
+    }
+
+    // ===== ツリーの右クリック（#1735）=====
+
+    use crate::domain::virtual_path::VirtualPath;
+
+    fn tree_node(path: &str) -> MacroTarget {
+        MacroTarget::TreeNode(VirtualPath::Physical(PathBuf::from(path)))
+    }
+
+    /// ツリーから起動したときの `$F` / `$N` / `$D` / `$MF` は**押したノード**から取る（#1735）。
+    ///
+    /// アクティブペインは別の場所（`C:\`）を開き、カーソルも別の項目（`C:\a.txt`）に置いた
+    /// 状態で測る。一覧側の導出が漏れていれば、どの値もペイン由来の別のパスになる。
+    /// `$D` を「ノードの親」にする実装でも落ちる（`C:\work` になる）。
+    #[test]
+    fn tree_macro_values_come_from_the_clicked_node() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$F")]);
+        focus_item(&mut state, file_item("a.txt"));
+        push_second_pane(&mut state);
+
+        let node = PathBuf::from("C:\\work\\proj");
+        let values = UserCommandController::macro_values(&state, 0, &tree_node("C:\\work\\proj"));
+        assert_eq!(values.focused, Some(node.clone()), "$F はノード自身");
+        assert_eq!(
+            values.current_dir,
+            Some(node.clone()),
+            "$D もノード自身（親にすると押していないフォルダーが対象になる）"
+        );
+        assert_eq!(values.marked, vec![node], "$MF はノード 1 件");
+        assert!(
+            values.has_value(CommandMacro::Name),
+            "$N はノード名から取れる"
+        );
+        assert_eq!(
+            values.other_pane,
+            Some(PathBuf::from("C:\\")),
+            "$O だけは一覧側と同じ導出（逆ペインのカレント）"
+        );
+    }
+
+    /// 実体を持たないノードでは値を 1 つも供給しない（#1735）。
+    ///
+    /// 供給してしまうと、`pinned://` のような文字列や ID ベースの合成パスが外部ツールへ渡る。
+    /// 値がゼロなら、マクロを使う登録は既存の「ローカル限定」トーストで止まる。
+    #[test]
+    fn a_tree_node_without_a_local_path_supplies_no_values() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$F")]);
+
+        // (説明, 押したノード)
+        let cases: Vec<(&str, MacroTarget)> = vec![
+            ("セクション見出し（ピン留め）", tree_node("pinned://")),
+            ("セクション見出し（ドライブ）", tree_node("drives://")),
+            ("セクション見出し（クラウド）", tree_node("cloud://")),
+            ("クラウドの合成ルート", tree_node("onedrive-root://")),
+            (
+                "クラウドの実フォルダー",
+                MacroTarget::TreeNode(VirtualPath::GoogleDrive {
+                    segments: vec![
+                        ("root".to_string(), "Google Drive".to_string()),
+                        ("abc123".to_string(), "資料".to_string()),
+                    ],
+                }),
+            ),
+            (
+                "ごみ箱（シェル名前空間）",
+                MacroTarget::TreeNode(VirtualPath::Shell(
+                    crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                )),
+            ),
+            (
+                "アーカイブの中",
+                MacroTarget::TreeNode(VirtualPath::Archive {
+                    archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\a.zip"))),
+                    internal_path: PathBuf::from("docs"),
+                }),
+            ),
+        ];
+
+        for (desc, target) in cases {
+            let values = UserCommandController::macro_values(&state, 0, &target);
+            assert_eq!(values.focused, None, "{desc}: $F");
+            assert_eq!(values.current_dir, None, "{desc}: $D");
+            assert!(values.marked.is_empty(), "{desc}: $MF");
+            assert_eq!(
+                action_at_for(&state, 0, &target),
+                Some(RunAction::Warn(UserCommandBlocked::NotLocal)),
+                "{desc}: マクロを使う登録は「ローカル限定」で止まる"
+            );
+        }
+    }
+
+    /// ドライブルートのノードでも `$N` が埋まる（PR #1740 レビュー P2）。
+    ///
+    /// ツリーは `C:\` を**選べるノードとして持つ**が `Path::file_name()` は `None` なので、
+    /// パス任せにすると `$N` を使う登録がドライブノードでだけ `Missing(Name)` で止まる
+    /// ——ローカルの実体はあり `$F` / `$D` は埋まっているため、利用者には理由が見えない。
+    /// 一覧起点（項目は必ず名前を持つ）でこの穴に落ちないことも対で押さえる。
+    #[test]
+    fn a_drive_root_node_still_supplies_a_name() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("ツール", "tool.exe", "$N")]);
+
+        let values = UserCommandController::macro_values(&state, 0, &tree_node("C:\\"));
+        assert_eq!(
+            values.focused,
+            Some(PathBuf::from("C:\\")),
+            "$F はドライブルートそのもの"
+        );
+        assert_eq!(
+            values.focused_name,
+            Some(std::ffi::OsString::from("C:")),
+            "$N は接頭辞から作る（`file_name()` は None）"
+        );
+        assert!(
+            matches!(
+                action_at_for(&state, 0, &tree_node("C:\\")),
+                Some(RunAction::Launch(_))
+            ),
+            "$N を使う登録がドライブノードで止まってはならない"
+        );
+
+        // UNC 共有のルートも同じ（`\\server\share` に `file_name()` は無い）。
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0, &tree_node("\\\\server\\share"))
+                .focused_name,
+            Some(std::ffi::OsString::from("\\\\server\\share"))
+        );
+
+        // 名前を持つノードは従来どおりパス由来（明示しても値がずれない）。
+        assert_eq!(
+            UserCommandController::macro_values(&state, 0, &tree_node("C:\\work\\proj"))
+                .focused_name,
+            Some(std::ffi::OsString::from("proj"))
+        );
+    }
+
+    /// ローカルノードなら、埋まらなかったマクロを名指しする（「ローカル限定」ではない）。
+    ///
+    /// ツリー起点の「ローカルの実体があるか」をアクティブペイン基準のままにすると、
+    /// ペインがクラウドのときにローカルノードを押しても `NotLocal` になる。
+    #[test]
+    fn a_local_tree_node_names_the_missing_macro_even_when_the_pane_is_not_local() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_user_commands(&mut state, vec![entry("差分", "diff.exe", "$D $O")]);
+
+        assert_eq!(
+            action_at_for(&state, 0, &tree_node("C:\\work")),
+            Some(RunAction::Warn(UserCommandBlocked::Missing(
+                CommandMacro::OtherPane
+            ))),
+            "$D はノードから埋まり、足りないのは 1 ペイン表示の $O だけ"
+        );
+    }
+
+    /// ペインがクラウドでも、ツリーのローカルノードを押した登録は起動できる（#1735）。
+    #[test]
+    fn a_tree_command_runs_from_a_local_node_while_the_pane_is_elsewhere() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_user_commands(&mut state, vec![entry("エディタ", "notepad.exe", "$F")]);
+
+        let Some(RunAction::Launch(launch)) = action_at_for(&state, 0, &tree_node("C:\\work"))
+        else {
+            panic!("ローカルノードなら起動できるべき");
+        };
+        assert_eq!(
+            launch.values.focused,
+            Some(PathBuf::from("C:\\work")),
+            "起動に使う値もノード由来"
+        );
     }
 }

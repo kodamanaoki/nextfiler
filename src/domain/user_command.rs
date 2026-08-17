@@ -112,6 +112,7 @@ macro_rules! context_menu_scopes {
 context_menu_scopes! {
     Item       => "item",       "user-command-scope-item",       "一覧の**項目**を右クリックしたときのメニュー。";
     Background => "background", "user-command-scope-background", "一覧の**余白**を右クリックしたときのメニュー。";
+    Tree       => "tree",       "user-command-scope-tree",       "フォルダー**ツリー**を右クリックしたときのメニュー（#1735）。マクロの対象は一覧ではなく選択ノードになる。";
 }
 
 /// 設定に書かれた綴りの列を、スコープの集合（宣言順・重複なし）へ読み替える（#1440）。
@@ -386,13 +387,14 @@ mod tests {
     /// 設定ファイル）が右クリックメニューへ勝手に現れないことが、この既定の意味である。
     #[test]
     fn context_menu_keys_map_to_scopes() {
-        use ContextMenuScope::{Background, Item};
+        use ContextMenuScope::{Background, Item, Tree};
 
         // (説明, 設定に書かれた綴り, 期待するスコープ)
         let cases: Vec<(&str, Vec<String>, Vec<ContextMenuScope>)> = vec![
             ("空配列はどこにも出さない", keys(&[]), vec![]),
             ("項目だけ", keys(&["item"]), vec![Item]),
             ("背景だけ", keys(&["background"]), vec![Background]),
+            ("ツリーだけ", keys(&["tree"]), vec![Tree]),
             (
                 "両方",
                 keys(&["item", "background"]),
@@ -401,24 +403,27 @@ mod tests {
             // 並びは書いた順ではなく**宣言順**。掲載順が設定の書き方で揺れない。
             (
                 "書いた順に依らず宣言順",
-                keys(&["background", "item"]),
-                vec![Item, Background],
+                keys(&["tree", "background", "item"]),
+                vec![Item, Background, Tree],
             ),
             ("重複は畳む", keys(&["item", "item"]), vec![Item]),
             // 手書きの設定を受けるので、綴りの揺れは吸収する。
             (
                 "大文字小文字は無視",
-                keys(&["Item", "BACKGROUND"]),
-                vec![Item, Background],
+                keys(&["Item", "BACKGROUND", "Tree"]),
+                vec![Item, Background, Tree],
             ),
             ("前後の空白は落とす", keys(&["  item  "]), vec![Item]),
             // 未知の綴りだけを落とし、残りは生かす。ここで解析ごと落とすと設定が丸ごと
-            // 既定へ落ち、次の保存で原本を消す（#1446）。
+            // 既定へ落ち、次の保存で原本を消す（#1446）。**綴りは今どこにも無いものを
+            // 選ぶこと**——`"tab"` は #1734 が実装すると既知になるので、そのときは
+            // 別の綴りへ差し替える（未知の例が知らぬ間に既知へ変わると、この行は
+            // 「未知を落とす」を測らなくなる）。
             ("未知の綴りは落とす", keys(&["tab"]), vec![]),
             (
                 "未知が混ざっても残りは生きる",
                 keys(&["tab", "item", "tree"]),
-                vec![Item],
+                vec![Item, Tree],
             ),
             ("空文字も落とす", keys(&["", "item"]), vec![Item]),
         ];

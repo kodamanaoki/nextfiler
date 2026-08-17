@@ -85,6 +85,6 @@ pub use tab::{PendingSelection, SelectionRestore};
 pub use tag_controller::TagController;
 pub use tree_controller::TreeController;
 pub use undo_controller::{OperationRecord, UndoController};
-pub use user_command_controller::UserCommandController;
+pub use user_command_controller::{MacroTarget, UserCommandController};
 pub use view_settings_controller::ViewSettingsController;
 pub use watch_state::WatchState;
