@@ -558,6 +558,19 @@ pub trait TreeViewOperation {
     fn node_at(&self, _x: i32, _y: i32) -> Option<usize> {
         None
     }
+    /// **スクリーン**座標の下にあるツリーノードハンドル（#1742）。ノードの無い余白なら `None`。
+    ///
+    /// [`node_at`](Self::node_at) の座標系違いで、右クリックメニューの対象決定に使う——
+    /// `WM_CONTEXTMENU` が運ぶのはスクリーン座標なので、変換をここへ寄せて呼び出し側が
+    /// `ScreenToClient` を持たないようにする。一覧側の
+    /// [`ListViewOperation::index_at_point`] と対称。
+    ///
+    /// **選択ノードでは代用できない**（#1742）。`WM_RBUTTONDOWN` はヒットテストが当たったときしか
+    /// 選択を動かさないので、余白を右クリックすると離れた場所の選択ノードが対象になる。既定
+    /// `None`（＝余白扱い）。
+    fn node_at_point(&self, _screen_x: i32, _screen_y: i32) -> Option<usize> {
+        None
+    }
     /// 内部 D&D（#587）。ドロップ確定情報を取り出す（取り出すとクリアする）。既定 `None`。
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         None

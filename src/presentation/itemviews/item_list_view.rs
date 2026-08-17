@@ -2562,10 +2562,19 @@ unsafe extern "system" fn dispatch(
             }
             WM_RBUTTONUP => {
                 // 右ボタンドラッグの保留が閾値未満のまま離された＝通常の右クリック。キャプチャを解放し、
-                // カーソル下を単独選択してコンテキストメニュー（WM_CONTEXTMENU）を手動発火する
+                // 押下行を単独選択してコンテキストメニュー（WM_CONTEXTMENU）を手動発火する
                 // （保留中はキャプチャで WM_RBUTTONUP を受けており、DefWindowProc では出ないため）。
+                //
+                // **`WM_CONTEXTMENU` へ載せるのは押下点（`start`）で、解放位置ではない**（#1742
+                // レビュー P2）。選択するのは押下行（`grabbed`）なので、解放位置を載せると
+                // 受け手が再ヒットテストしたときに**選択と別のノードを指す**——行境界の近くで
+                // 押して閾値未満だけ動かして離すと、メニューの中身（ユーザーコマンドの対象・
+                // ピン留め判定）は解放位置の行、`IDM_TAB_OPEN_IN_NEW_TAB` のような選択で動く
+                // コマンドは押下行、と**同じメニューの中で対象が分裂する**。解放位置が余白なら
+                // ツリーではメニューごと出なくなる。押下点と選択を同じ行に揃えておけば、
+                // ヒットテストし直しても必ず同じノードに着く。
                 let pending = state_mut(hwnd).and_then(|s| s.dnd.rdrag.take());
-                if let Some((_start, grabbed)) = pending {
+                if let Some((start, grabbed)) = pending {
                     let _ = ReleaseCapture();
                     if let Some(state) = state_mut(hwnd) {
                         state.selection.select_single(grabbed);
@@ -2573,13 +2582,11 @@ unsafe extern "system" fn dispatch(
                             windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                     }
                     notify_tree_select_if_changed(hwnd);
-                    let mut screen = POINT::default();
-                    let _ = GetCursorPos(&mut screen);
                     SendMessageW(
                         hwnd,
                         WM_CONTEXTMENU,
                         Some(WPARAM(hwnd.0 as usize)),
-                        Some(LPARAM(dnd::pack_point(screen.x, screen.y))),
+                        Some(LPARAM(dnd::pack_point(start.x, start.y))),
                     );
                     return LRESULT(0);
                 }

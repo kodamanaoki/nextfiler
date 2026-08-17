@@ -169,6 +169,23 @@ impl ItemListView {
         dnd::tree_node_at(state, x, y)
     }
 
+    /// スクリーン座標の下にあるツリーノードハンドル（#1742）。ノードの無い余白なら `None`。
+    ///
+    /// 右クリックメニューの対象決定に使う。`WM_CONTEXTMENU` はスクリーン座標を運ぶので、
+    /// [`node_at`](Self::node_at) との差は `ScreenToClient` だけ。一覧側の
+    /// [`index_at_point`](Self::index_at_point) と対称。
+    pub fn node_at_point(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        if unsafe { ScreenToClient(self.handle, &mut pt) }.0 == 0 {
+            return None;
+        }
+        dnd::tree_node_at(state, pt.x, pt.y)
+    }
+
     /// 内部 D&D（#587）。確定したドロップ情報を取り出す（取り出すとクリアする）。
     pub fn take_pending_drop(&self) -> Option<PendingDrop> {
         let state = unsafe { state_mut(self.handle) }?;
