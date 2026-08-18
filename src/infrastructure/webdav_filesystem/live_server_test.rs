@@ -35,6 +35,12 @@
 //! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8082） | 7/7 成功 |
 //! | wsgidav 4.3.5 | HTTPS 自己署名・**Digest のみ**（ポート 8444、証明書 TOFU と併用） | 7/7 成功 |
 //!
+//! 作成日時（#1748）は 2026-08-18 に wsgidav 4.3.5（平文 8080）で実測した。`DAV:creationdate` を
+//! PROPFIND の要求に足しても一覧は壊れず、9/9 の項目が値を返し、**更新日時を後から変えた
+//! ファイルでは作成日時と別の時刻**になることを確認している（同じ応答の中で、コレクションの
+//! `getcontentlength` が 404 の propstat で返っている＝「要求したが供給できないプロパティ」の
+//! 経路もそこで実際に通っている）。
+//!
 //! Digest の 2 行は「Basic を一切受け付けないサーバー」で、列挙・1 MiB のストリーミング往復・
 //! サーバーサイド COPY/MOVE・衝突解決までを含めて通ることを確認したもの（#961）。
 //! チャレンジは `Digest realm="/", nonce="...", algorithm=MD5, qop="auth"`。
@@ -146,6 +152,55 @@ fn connect() -> Option<(tempfile::TempDir, Arc<dyn FileSystem>, String)> {
         )
         .expect("register webdav endpoint");
     Some((dir, fs, cfg.base_path))
+}
+
+/// 作成日時（#1748）を実サーバーの PROPFIND から取れること。
+///
+/// **`DAV:creationdate` は RFC 4918 の任意プロパティ**なので、対応しているサーバーでは値が
+/// 入り、対応していないサーバーでは `None` になる（どちらも正常）。ここで確かめたいのは
+/// **要求に足したせいで一覧そのものが壊れないこと**——サイズ・更新日時・種別が従来どおり
+/// 取れることを併せて見る。値が入ったときは更新日時と別々に解決されていることも見る。
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_list_reports_creation_date_without_breaking_the_listing() {
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+
+    let items = collect_directory(fs.as_ref(), Path::new(&base)).expect("list base path");
+    assert!(!items.is_empty(), "一覧が空になっていないこと");
+
+    let mut with_created = 0usize;
+    let mut differing = 0usize;
+    for item in &items {
+        eprintln!(
+            "  {} {} created={:?} modified={:?}",
+            if item.is_dir() { "[D]" } else { "[F]" },
+            item.name,
+            item.created,
+            item.last_modified
+        );
+        if item.created.is_some() {
+            with_created += 1;
+            if item.created != item.last_modified {
+                differing += 1;
+            }
+        }
+    }
+
+    // 更新日時は creationdate を足す前から取れていた。ここが空になっていたら、要求を
+    // 増やしたせいで応答の解釈が壊れている。
+    assert!(
+        items.iter().any(|i| i.last_modified.is_some()),
+        "更新日時は従来どおり取れているべき"
+    );
+    eprintln!(
+        "creationdate: {}/{} items carry a value ({} differ from last_modified)",
+        with_created,
+        items.len(),
+        differing
+    );
 }
 
 #[test]
