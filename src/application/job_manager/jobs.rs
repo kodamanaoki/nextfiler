@@ -49,8 +49,12 @@ impl TransferUndoAccumulator {
         self.move_source_retained = true;
     }
 
-    /// 複数の src_fs グループにまたがる操作は「同一 FS で完結」していないため非可逆扱い。
-    fn note_group_count(&mut self, count: usize) {
+    /// 複数の出所 FS にまたがる操作は「同一 FS で完結」していないため非可逆扱い。
+    ///
+    /// **数えるのはグループ数ではなく FS の異なり数**（#1645）。階層再現コピーはグループを
+    /// `(出所 FS, 相対階層)` で切るので、出所が 1 つでもグループは複数になりうる。グループ数で
+    /// 数えると、同一 FS で完結した転送が相対階層を持つだけで Undo 対象から落ちる。
+    fn note_src_fs_count(&mut self, count: usize) {
         if count != 1 {
             self.clean = false;
         }
@@ -102,8 +106,15 @@ impl TransferUndoAccumulator {
     }
 }
 
-/// `group_by_src_fs` のグループ: 出所 FS と、その配下の `(パス, 表示名)` 群。
-type SrcFsGroup = (Arc<dyn FileSystem>, Vec<(PathBuf, String)>);
+/// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名)` 群。
+pub(super) struct TransferGroup {
+    /// このグループの出所 FS。
+    pub(super) fs: Arc<dyn FileSystem>,
+    /// 宛先ディレクトリの下に切るサブフォルダーのセグメント列（#1645）。空 ＝ 宛先直下。
+    pub(super) rel_dir: Vec<String>,
+    /// `(パス, 表示名)` の組。表示名は進捗ダイアログ用（#467）。
+    pub(super) items: Vec<(PathBuf, String)>,
+}
 
 /// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
 /// 使えるかを判定する。同一インスタンスかつ src 側が `supports_native_transfer()`
@@ -116,28 +127,89 @@ fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> boo
             .is_some_and(|w| w.supports_native_transfer())
 }
 
-/// コピー/移動対象の項目を、出所 FS のインスタンス同一性（`is_same_filesystem` = `Arc::ptr_eq`）で
-/// グループ化する。各グループ内は同一 FS インスタンスなので、ネイティブ一括転送（`copy_items` /
+/// コピー/移動対象の項目を、**出所 FS のインスタンス同一性**（`is_same_filesystem` =
+/// `Arc::ptr_eq`）と**宛先の相対階層**（[`TransferSource::rel_dir`], #1645）でグループ化する。
+/// 各グループ内は同一 FS インスタンス・同一宛先なので、ネイティブ一括転送（`copy_items` /
 /// `move_items`）かストリーミングかをグループ単位で振り分けられる。最初に現れた順序を保つ。
 ///
 /// 各項目は `(パス, 表示名)` のペアで保持する。表示名は進捗ダイアログ用で、Google Drive の
 /// ように `gdrive://{id}` パスから実名を導けない FS で使う（#467）。
-fn group_by_src_fs(items: &[TransferSource]) -> Vec<SrcFsGroup> {
-    let mut groups: Vec<SrcFsGroup> = Vec::new();
+pub(super) fn group_transfer_items(items: &[TransferSource]) -> Vec<TransferGroup> {
+    let mut groups: Vec<TransferGroup> = Vec::new();
     for item in items {
-        if let Some((_, pairs)) = groups
-            .iter_mut()
-            .find(|(group_fs, _)| is_same_filesystem(group_fs.as_ref(), item.fs.as_ref()))
-        {
-            pairs.push((item.path.clone(), item.name.clone()));
+        if let Some(group) = groups.iter_mut().find(|g| {
+            is_same_filesystem(g.fs.as_ref(), item.fs.as_ref()) && g.rel_dir == item.rel_dir
+        }) {
+            group.items.push((item.path.clone(), item.name.clone()));
         } else {
-            groups.push((
-                item.fs.clone(),
-                vec![(item.path.clone(), item.name.clone())],
-            ));
+            groups.push(TransferGroup {
+                fs: item.fs.clone(),
+                rel_dir: item.rel_dir.clone(),
+                items: vec![(item.path.clone(), item.name.clone())],
+            });
         }
     }
     groups
+}
+
+/// グループ列に現れる**出所 FS の異なり数**（[`TransferUndoAccumulator::note_src_fs_count`] 用）。
+pub(super) fn distinct_src_fs_count(groups: &[TransferGroup]) -> usize {
+    let mut seen: Vec<&Arc<dyn FileSystem>> = Vec::new();
+    for group in groups {
+        if !seen
+            .iter()
+            .any(|fs| is_same_filesystem(fs.as_ref(), group.fs.as_ref()))
+        {
+            seen.push(&group.fs);
+        }
+    }
+    seen.len()
+}
+
+/// 宛先 `base` の下に相対階層 `rel_dir` を作り、**実際に作られた宛先**を返す（#1645）。
+///
+/// 作成回数を相対パスの実数に抑えるため、作った（または既にあった）プレフィックスを `cache` に
+/// 覚える——中間フォルダーの作成はクラウドでも遅い（#445）。`rel_dir` が空なら `base` をそのまま
+/// 返し、API を 1 回も呼ばない（＝従来経路のコストは変わらない）。
+///
+/// 作法は [`copy_one_item`](crate::application::job_manager) のディレクトリ作成と同じ:
+/// **戻り値を次の親にする**（ID ベース FS では合成パスが無効 id になるため）。既存の同名
+/// フォルダーは先に `resolve_existing` で拾う——ID ベース FS はこれが無いと毎回作ってしまい、
+/// パスベース FS は `Ok(None)` を返すので `create_dir` の失敗を「既にある」と読んで合成パスで続ける。
+pub(super) fn ensure_dest_subdir(
+    dest_fs: &dyn FileSystem,
+    base: &std::path::Path,
+    rel_dir: &[String],
+    cache: &mut std::collections::HashMap<Vec<String>, PathBuf>,
+) -> Result<PathBuf, AppError> {
+    if rel_dir.is_empty() {
+        return Ok(base.to_path_buf());
+    }
+    let Some(w_dest_fs) = dest_fs.as_writable() else {
+        return Err(unsupported_write_err());
+    };
+    let mut prefix: Vec<String> = Vec::with_capacity(rel_dir.len());
+    let mut current = base.to_path_buf();
+    for segment in rel_dir {
+        prefix.push(segment.clone());
+        if let Some(known) = cache.get(&prefix) {
+            current = known.clone();
+            continue;
+        }
+        let target = crate::domain::fs_boundary_path::join_child(&current, segment);
+        current = match w_dest_fs.resolve_existing(&current, segment)? {
+            Some(existing) => existing,
+            None => match w_dest_fs.create_dir(&target, None) {
+                Ok(created) => created,
+                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
+                Err(e) if w_dest_fs.requires_create_before_write() => return Err(e),
+                // パスベース FS は「既にある」が最頻の失敗理由なので合成パスで続行する。
+                Err(_) => target,
+            },
+        };
+        cache.insert(prefix.clone(), current.clone());
+    }
+    Ok(current)
 }
 
 /// ジョブ実行時に渡されるコンテキスト。進捗・キャンセル・UI 委譲先を束ねる。
@@ -614,14 +686,29 @@ impl FileJob for CopyJob {
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
         let mut undo = TransferUndoAccumulator::new();
-        let groups = group_by_src_fs(&self.items);
-        undo.note_group_count(groups.len());
+        let groups = group_transfer_items(&self.items);
+        undo.note_src_fs_count(distinct_src_fs_count(&groups));
+        // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
+        // 共通プレフィックスを 1 回だけ作る。
+        let mut dir_cache = std::collections::HashMap::new();
 
         // 途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず最後に
         // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
         // 失うため、可変借用を閉じたクロージャでループを実行し、結果を捕捉してから finish する。
         let result = (|| -> Result<(), AppError> {
-            for (src_fs, pairs) in groups {
+            for group in groups {
+                let TransferGroup {
+                    fs: src_fs,
+                    rel_dir,
+                    items: pairs,
+                } = group;
+                // このグループの実宛先。相対階層が空なら `self.dest` そのもの（従来経路）。
+                let dest = ensure_dest_subdir(
+                    self.dest_fs.as_ref(),
+                    &self.dest,
+                    &rel_dir,
+                    &mut dir_cache,
+                )?;
                 let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
@@ -637,7 +724,7 @@ impl FileJob for CopyJob {
                             w.copy_items_partial(
                                 &paths,
                                 Some(&names),
-                                &self.dest,
+                                &dest,
                                 self.hwnd,
                                 &mut conflict,
                                 Some(ctx.progress),
@@ -653,7 +740,7 @@ impl FileJob for CopyJob {
                     let (outcomes, res) = cross_fs_copy_items(
                         paths,
                         src_fs,
-                        self.dest.clone(),
+                        dest,
                         self.dest_fs.clone(),
                         ctx.progress,
                         Some(ctx.cancellation_token),
@@ -690,13 +777,26 @@ impl FileJob for MoveJob {
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();
-        let groups = group_by_src_fs(&self.items);
-        undo.note_group_count(groups.len());
+        let groups = group_transfer_items(&self.items);
+        undo.note_src_fs_count(distinct_src_fs_count(&groups));
+        // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。
+        let mut dir_cache = std::collections::HashMap::new();
 
         // Copy と同様、途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず
         // 最後に `undo.finish()` を通す（#544）。可変借用を閉じたクロージャでループを実行する。
         let result = (|| -> Result<(), AppError> {
-            for (src_fs, pairs) in groups {
+            for group in groups {
+                let TransferGroup {
+                    fs: src_fs,
+                    rel_dir,
+                    items: pairs,
+                } = group;
+                let dest = ensure_dest_subdir(
+                    self.dest_fs.as_ref(),
+                    &self.dest,
+                    &rel_dir,
+                    &mut dir_cache,
+                )?;
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
@@ -711,7 +811,7 @@ impl FileJob for MoveJob {
                             w.move_items_partial(
                                 &paths,
                                 Some(&names),
-                                &self.dest,
+                                &dest,
                                 self.hwnd,
                                 &mut conflict,
                                 Some(ctx.progress),
@@ -731,7 +831,7 @@ impl FileJob for MoveJob {
                     let (outcomes, copy_res) = cross_fs_copy_items(
                         paths,
                         src_fs.clone(),
-                        self.dest.clone(),
+                        dest,
                         self.dest_fs.clone(),
                         ctx.progress,
                         Some(ctx.cancellation_token),

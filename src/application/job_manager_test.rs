@@ -18,6 +18,8 @@ mod folder_sync_tests;
 mod google_drive_copy_tests;
 #[path = "job_manager_test/id_based_cross_fs_tests.rs"]
 mod id_based_cross_fs_tests;
+#[path = "job_manager_test/keep_folders_tests.rs"]
+mod keep_folders_tests;
 #[path = "job_manager_test/mock_cross_fs_tests.rs"]
 mod mock_cross_fs_tests;
 #[path = "job_manager_test/native_transfer_routing_tests.rs"]

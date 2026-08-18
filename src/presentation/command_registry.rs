@@ -682,6 +682,44 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_movable_target,
         checked: None,
     },
+    // 階層再現コピー / 移動（#1645。PPx `-keepdir` 相当）。宛先の下に、一覧が載せた所在
+    // （`FileItem::relative_dir`）でサブフォルダーを切ってから運ぶ。所在を持つのは再帰列挙の
+    // 一覧（検索結果）だけで、通常のフォルダーでは `copy` / `move` と同じ結果になる。
+    //
+    // **`Scope::List` にしてある。** 所在は一覧の項目が持つもので、ツリーの選択には無い
+    // （そこで実行しても素のコピーになる）。同じ結果になるコマンドが 2 つ候補に出ると
+    // 選び分けられないため、ツリーにフォーカスがある間はパレットに出さない。
+    //
+    // **メニューバーには載せない**（`menu_key: None`）。既定のキー割当も持たない——
+    // 空きがあっても配らないのが #1379 以降の方針で、必要なら `[keybindings]` で割り当てる。
+    Command {
+        id: menu::IDM_EDIT_COPY_KEEP_FOLDERS,
+        name: "copy-keep-folders",
+        name_key: "cmd-edit-copy-keep-folders",
+        menu_key: None,
+        glyph: Some(glyph::COPY),
+        accel_key: None,
+        aliases: &["copy-keepdir"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_EDIT_MOVE_KEEP_FOLDERS,
+        name: "move-keep-folders",
+        name_key: "cmd-edit-move-keep-folders",
+        menu_key: None,
+        glyph: Some(glyph::MOVE),
+        accel_key: None,
+        aliases: &["move-keepdir"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_movable_target,
+        checked: None,
+    },
     Command {
         id: menu::IDM_EDIT_DELETE,
         name: "delete",

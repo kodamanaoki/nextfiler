@@ -12,6 +12,7 @@
 
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
+use crate::domain::file_system::RelativeLocation;
 use crate::domain::file_system::{
     ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
     SearchableFileSystem, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
@@ -24,6 +25,7 @@ use crate::infrastructure::cloud_primitives::relative_location;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
 };
+use crate::infrastructure::search_filesystem::CLOUD_LOCATION_SEPARATOR;
 use crate::infrastructure::transfer_utils::{check_cancellation, notify_progress};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
@@ -434,7 +436,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let mut items = Vec::with_capacity(received);
         // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。大量ヒットでも確保が
         // ヒット件数ではなくフォルダー数で済む（走査経路と同じ考え方）。
-        let mut locations: HashMap<String, Option<Arc<str>>> = HashMap::new();
+        let mut locations: HashMap<String, Option<RelativeLocation>> = HashMap::new();
         for gi in json.value {
             // 置き場所を決められない項目は捨てる。推測でパスを組み立てると、開けも消せも
             // しない項目が結果に並ぶ。
@@ -467,7 +469,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                         &parent_item_path,
                         <Self as FileSystem>::name_equivalence(self),
                     );
-                    (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
+                    // サーバーの item path 由来なので `/` で割るのは可逆——Graph は名前に
+                    // `/` も `\` も許さない（#1645 の `RelativeLocation` を参照）。
+                    RelativeLocation::from_joined(&rel, CLOUD_LOCATION_SEPARATOR)
                 })
                 .clone();
             items.push(

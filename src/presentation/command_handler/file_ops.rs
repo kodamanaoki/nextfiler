@@ -1,3 +1,4 @@
+use crate::domain::file_system::TransferPlacement::{Flat, KeepFolders};
 use crate::presentation::components::menu;
 use crate::presentation::keyboard::binding;
 use crate::presentation::windows::window_state::{
@@ -59,10 +60,18 @@ dispatch_commands! {
     }
 
     menu::IDM_EDIT_COPY => {
-        FileOperationController::handle_transfer_paths(state, window, false);
+        FileOperationController::handle_transfer_paths(state, window, false, Flat);
     }
     menu::IDM_EDIT_MOVE | menu::IDM_EDIT_CUT => {
-        FileOperationController::handle_transfer_paths(state, window, true);
+        FileOperationController::handle_transfer_paths(state, window, true, Flat);
+    }
+
+    // 階層再現コピー / 移動（#1645）。宛先の決め方は上のコピー / 移動と同じで、置き方だけが違う。
+    menu::IDM_EDIT_COPY_KEEP_FOLDERS => {
+        FileOperationController::handle_transfer_paths(state, window, false, KeepFolders);
+    }
+    menu::IDM_EDIT_MOVE_KEEP_FOLDERS => {
+        FileOperationController::handle_transfer_paths(state, window, true, KeepFolders);
     }
 
     // クリップボード（OS）へのコピー / 切り取り（#872）。上のペイン間転送とは別動作で、

@@ -99,6 +99,12 @@ pub struct MockFileSystem {
     /// 記録しておかないと「同期が承認済みとして転送しているか」をテストで固定できず、
     /// 実機でしか気付けない（承認したはずの上書きで OS ダイアログが出て同期が止まる）。
     pub copy_preapproved: Arc<Mutex<Vec<bool>>>,
+    /// `copy_items` / `move_items` が実宛先（[`TransferDest`]）を捕捉して返すか（#1645）。
+    ///
+    /// 既定は `false`（クラウド相当＝捕捉非対応で空 `Vec`）。`true` にするとローカル FS 相当に
+    /// なり、src と同数の `TransferDest` を返す。**Undo の可逆判定（`clean`）は件数の一致で
+    /// 決まる**ので、捕捉しないままではその判定を検証できない。
+    pub capture_transfer_dests: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,7 +235,14 @@ impl MockFileSystem {
             watchable: false,
             watch_log: Arc::new(Mutex::new(Vec::new())),
             copy_preapproved: Arc::new(Mutex::new(Vec::new())),
+            capture_transfer_dests: false,
         }
+    }
+
+    /// `copy_items` / `move_items` に実宛先を捕捉させる（ローカル FS 相当, #1645）。
+    pub fn capture_transfer_dests(mut self) -> Self {
+        self.capture_transfer_dests = true;
+        self
     }
 
     /// `timestamp_change_support()` の戻り値を差し替える（#1527）。
@@ -590,6 +603,23 @@ impl WebOpenableFileSystem for MockFileSystem {
 }
 
 impl MockFileSystem {
+    /// 転送の実宛先（#1645）。捕捉すると宣言していなければ空 `Vec`（クラウド相当＝Undo 対象外）。
+    fn transfer_dests(&self, srcs: &[PathBuf], dest: &Path) -> Vec<TransferDest> {
+        if !self.capture_transfer_dests {
+            return Vec::new();
+        }
+        srcs.iter()
+            .map(|src| TransferDest {
+                dest: crate::domain::fs_boundary_path::join_child(
+                    dest,
+                    &src.file_name().unwrap_or_default().to_string_lossy(),
+                ),
+                src: src.clone(),
+                overwrote: false,
+            })
+            .collect()
+    }
+
     fn lookup_url(
         urls: &Arc<Mutex<HashMap<PathBuf, String>>>,
         path: &Path,
@@ -876,8 +906,7 @@ impl WritableFileSystem for MockFileSystem {
             ));
         }
         report_item_progress(_progress, driver_srcs);
-        // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
-        Ok(Vec::new())
+        Ok(self.transfer_dests(driver_srcs, dest))
     }
 
     fn move_items(
@@ -916,8 +945,7 @@ impl WritableFileSystem for MockFileSystem {
                 "Mock error: move_items".to_string().into(),
             ));
         }
-        // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
-        Ok(Vec::new())
+        Ok(self.transfer_dests(driver_srcs, dest))
     }
 
     fn duplicate_item(

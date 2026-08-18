@@ -1138,7 +1138,9 @@ pub fn file_item_roles(
     // 表示するだけ。`..`（ParentDir）は所在を持たないため空。起点直下のヒットも空
     // （`relative_dir` が `None`）で、これは「場所＝検索起点そのもの」を意味する。
     let location_text = match &item.relative_dir {
-        Some(rel) if show_location && item.file_type != FileType::ParentDir => rel.to_string(),
+        Some(rel) if show_location && item.file_type != FileType::ParentDir => {
+            rel.display().to_string()
+        }
         _ => String::new(),
     };
 
@@ -2700,7 +2702,9 @@ mod tests {
             Some(UNIX_EPOCH),
             0,
         )
-        .with_relative_dir(rel.map(Arc::from))
+        .with_relative_dir(
+            rel.and_then(|r| crate::domain::file_system::RelativeLocation::from_joined(r, '\\')),
+        )
     }
 
     #[test]

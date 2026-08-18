@@ -5,7 +5,8 @@
 //! 単体テスト可能。実際のジョブ投入や UI 反映は呼び出し側が行う。
 
 use super::file_system::{FileSystem, TransferSource, is_same_filesystem};
-use std::path::Path;
+use super::fs_boundary_path::join_child;
+use std::path::{Path, PathBuf};
 
 /// 宛先へコピー/移動を投入してよいかの判定結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,17 +37,47 @@ pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem)
         .all(|s| is_same_filesystem(s.fs.as_ref(), dest_fs))
 }
 
-/// 全 source が宛先と同一 FS で、かつ全 source の親ディレクトリが宛先と一致するなら `true`
-/// （投入しても無意味）。
+/// 全 source が宛先と同一 FS で、かつ全 source の親ディレクトリが**実効宛先**と一致するなら
+/// `true`（投入しても無意味）。
 ///
 /// `submit_transfer` 前段の早期終了ガードと完全に同値。
+///
+/// **見るのは `target_dir` ではなく実効宛先**（[`effective_dest`], #1645）。階層再現では項目が
+/// `target_dir/rel_dir` へ入るので、`target_dir` と比べると 2 方向に間違える——
+///
+/// - `rel_dir` を無視すると、`dest/rel/名前` という**別の場所へ運ぶ**操作を no-op と判定して
+///   黙って捨てる（早期 return はメッセージを出さない）。
+/// - 逆に「`rel_dir` があれば常に非 no-op」とすると、**検索起点そのものを宛先に選んだとき**の
+///   自己転送が素通りする。`C:\src` の検索結果 `C:\src\a\x.txt`（`rel_dir = ["a"]`）を `C:\src`
+///   へ階層再現すると実効宛先は `C:\src\a` ＝ 元の親で、通常転送ではこのガードが防いでいる
+///   自己転送（複製・上書き確認・失敗）が階層再現でだけ再発する。
+///
+/// `rel_dir` が空なら実効宛先は `target_dir` そのものなので、従来の判定と同値のまま。
+///
+/// 実効宛先は**パスの合成**なので、ID ベース FS（`gdrive://{id}`）では意味を持たない
+/// ——が、それは `s.path.parent()` を見る従来の判定でも同じで、[`all_same_filesystem`] を
+/// 先に要求していることと合わせて、危険側（no-op と誤判定して捨てる）へは倒れない。
 pub fn is_redundant_transfer(
     sources: &[TransferSource],
     target_dir: &Path,
     dest_fs: &dyn FileSystem,
 ) -> bool {
     all_same_filesystem(sources, dest_fs)
-        && sources.iter().all(|s| s.path.parent() == Some(target_dir))
+        && sources
+            .iter()
+            .all(|s| s.path.parent() == Some(effective_dest(target_dir, &s.rel_dir).as_path()))
+}
+
+/// 項目が実際に入る場所 ＝ 宛先ディレクトリに相対階層を継ぎ足したもの（#1645）。
+///
+/// 継ぎ方はジョブ側の `ensure_dest_subdir` と同じ [`join_child`]。空の `rel_dir` では
+/// `target_dir` をそのまま返す。
+fn effective_dest(target_dir: &Path, rel_dir: &[String]) -> PathBuf {
+    rel_dir
+        .iter()
+        .fold(target_dir.to_path_buf(), |dir, segment| {
+            join_child(&dir, segment)
+        })
 }
 
 /// ドロップ可否を判定する。`sources` は転送対象（項目ごとに出所 FS を持つ）、`target_dir` は
@@ -98,6 +129,7 @@ pub fn evaluate_drop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::RelativeLocation;
     use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -108,6 +140,11 @@ mod tests {
 
     fn read_only_fs() -> Arc<dyn FileSystem> {
         Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])))
+    }
+
+    /// 一覧が載せた所在（ローカル検索の区切りは `\`）。
+    fn rel(joined: &str) -> RelativeLocation {
+        RelativeLocation::from_joined(joined, '\\').expect("空でない所在")
     }
 
     /// 全項目が同一 FS の source 列。
@@ -123,6 +160,7 @@ mod tests {
                 path: PathBuf::from(path),
                 name: String::new(),
                 fs: (*fs).clone(),
+                rel_dir: Vec::new(),
             })
             .collect()
     }
@@ -171,6 +209,61 @@ mod tests {
             dest.as_ref()
         ));
         assert!(!all_same_filesystem(&sources, dest.as_ref()));
+    }
+
+    /// 宛先の下にサブフォルダーを切る項目は、親が宛先と一致していても no-op ではない（#1645）。
+    /// `dest/rel/名前` という別の場所へ運ぶ操作なので、ここで冗長と判定すると階層再現が
+    /// **黙って何も起きない**（早期 return はメッセージを出さない）。
+    #[test]
+    fn not_redundant_when_the_item_gets_its_own_subfolder() {
+        let fs = mock_fs();
+        let sources: Vec<TransferSource> = srcs(&["C:\\foo\\a.txt"], &fs)
+            .into_iter()
+            .map(|s| s.with_rel_dir(Some(&rel("src\\a"))))
+            .collect();
+        assert_eq!(sources[0].rel_dir, vec!["src", "a"]);
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            fs.as_ref()
+        ));
+    }
+
+    /// **検索起点そのものを宛先に選ぶと、階層再現は元の場所へ戻す no-op になる**（#1645 レビュー）。
+    ///
+    /// `C:\src` の検索結果 `C:\src\a\x.txt`（`rel_dir = ["a"]`）を `C:\src` へ階層再現すると、
+    /// 実効宛先は `C:\src\a` ＝ 元の親。`target_dir` とだけ比べる実装はここを素通りさせ、
+    /// 通常転送ではこのガードが防いでいる自己転送（複製・上書き確認・失敗）が階層再現でだけ再発する。
+    #[test]
+    fn redundant_when_the_subfolder_lands_back_on_the_original_parent() {
+        let fs = mock_fs();
+        let sources: Vec<TransferSource> = srcs(&["C:\\src\\a\\x.txt"], &fs)
+            .into_iter()
+            .map(|s| s.with_rel_dir(Some(&rel("a"))))
+            .collect();
+        assert!(is_redundant_transfer(
+            &sources,
+            Path::new("C:\\src"),
+            fs.as_ref()
+        ));
+    }
+
+    /// 相対階層を持つ項目と持たない項目が混ざると、**全部が実効宛先と一致したときだけ** no-op。
+    /// 1 件でも実際に動く項目があれば投入する。
+    #[test]
+    fn not_redundant_when_only_some_items_land_back_on_their_parent() {
+        let fs = mock_fs();
+        let mut sources: Vec<TransferSource> = srcs(&["C:\\src\\a\\x.txt"], &fs)
+            .into_iter()
+            .map(|s| s.with_rel_dir(Some(&rel("a"))))
+            .collect();
+        // 起点直下の項目は宛先直下へ入るので、こちらは実際に動く（親は `C:\src\b`）。
+        sources.extend(srcs(&["C:\\src\\b\\y.txt"], &fs));
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\src"),
+            fs.as_ref()
+        ));
     }
 
     #[test]

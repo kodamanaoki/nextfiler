@@ -6,7 +6,9 @@ use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::drop_target::{
     DropEligibility, all_same_filesystem, evaluate_drop, is_redundant_transfer,
 };
-use crate::domain::file_system::{TransferSource, is_same_filesystem, is_same_shell_backend};
+use crate::domain::file_system::{
+    TransferPlacement, TransferSource, is_same_filesystem, is_same_shell_backend,
+};
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
@@ -31,6 +33,14 @@ use windows::Win32::Foundation::HWND;
 type SelectionTarget = (
     Vec<(PathBuf, String)>,
     std::sync::Arc<dyn crate::domain::FileSystem>,
+);
+
+/// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在)`（#1645）。
+/// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
+type SelectionEntry = (
+    PathBuf,
+    String,
+    Option<crate::domain::file_system::RelativeLocation>,
 );
 
 /// インラインリネーム（#899）の開始判断。
@@ -175,15 +185,15 @@ impl FileOperationController {
         window: HWND,
         undo_src_dir: Option<PathBuf>,
     ) -> Option<crate::application::job_manager::JobId> {
-        let src_fs = single_source_fs(&sources);
+        // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
-            crate::presentation::windows::window_state::undo_controller::PendingTransfer {
+            crate::presentation::windows::window_state::undo_controller::PendingTransfer::from_sources(
                 is_move,
-                src_fs,
-                dest_fs: dest_fs.clone(),
-                dest_dir: target_dir.clone(),
-                src_dir: undo_src_dir,
-            };
+                &sources,
+                dest_fs.clone(),
+                target_dir.clone(),
+                undo_src_dir,
+            );
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
@@ -299,13 +309,35 @@ impl FileOperationController {
     /// （#1545 / #963）。FS は必ず [`Self::selection_operation_target`] か
     /// [`Self::transfer_source_fs`] と対で決めること——単独で使うと本 Issue の不整合が戻る。
     fn selection_operation_items(state: &WindowState) -> Vec<(PathBuf, String)> {
+        Self::selection_operation_entries(state)
+            .into_iter()
+            .map(|(path, name, _)| (path, name))
+            .collect()
+    }
+
+    /// [`Self::selection_operation_items`] に**一覧が載せた所在**を添えて返す（#1645）。
+    ///
+    /// 3 つめは [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)——再帰列挙の
+    /// 起点から見た、その項目の所在フォルダー（#1303）。階層再現コピーだけが読む。
+    ///
+    /// **対象の決め方はここ 1 か所**。所在を要る側と要らない側で別々に選択を辿ると、`..` の
+    /// 除外やフォーカス行へのフォールバックのような規則が 2 か所に散り、片方を直したときに
+    /// もう片方が取り残される（#1753 と同じ型）。
+    ///
+    /// ツリーのノードには所在が無い（`None`）。ツリーの選択は 1 件でありその場所そのものなので、
+    /// 宛先の下に切るサブフォルダーは存在しない。
+    fn selection_operation_entries(state: &WindowState) -> Vec<SelectionEntry> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => TreeController::get_tree_selected_boundary_item(state)
                 .into_iter()
+                .map(|(path, name)| (path, name, None))
                 .collect(),
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
-            .get_selected_items(),
+            .get_selected_file_items()
+            .into_iter()
+            .map(|item| (item.path, item.name, item.relative_dir))
+            .collect(),
         }
     }
 
@@ -1316,38 +1348,83 @@ impl FileOperationController {
     ///   そのピンのサービスが解決できない）。**1 件でも解決できなければ選択全体を拒否する**——
     ///   解決できた分だけ運ぶと、利用者が選んだうちの一部だけが黙って転送される。
     ///
+    /// # 宛先での配置（#1645）
+    ///
+    /// `placement` が [`TransferPlacement::KeepFolders`] のときだけ、一覧が載せた所在
+    /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を
+    /// [`TransferSource::rel_dir`] へ写す。所在を載せない一覧では空のままで、配置は従来と同じ。
+    ///
+    /// **写すのは最後の 1 か所**（[`Self::apply_placement`]）。ソースの組み立ては 3 経路
+    /// （ツリー / 通常の一覧 / 合成一覧）に分かれるので、経路ごとに写すと片方を直したときに
+    /// もう片方が取り残される（#1753 と同じ型）。どの経路も配置を知らないまま項目列を返し、
+    /// 所在を載せるのはここだけにしてある。
+    ///
     /// [`Navigator::resolve_fs`]: crate::application::navigator::Navigator::resolve_fs
-    fn selection_transfer_sources(state: &mut WindowState) -> Option<Vec<TransferSource>> {
-        let items = Self::selection_operation_items(state);
+    fn selection_transfer_sources(
+        state: &mut WindowState,
+        placement: TransferPlacement,
+    ) -> Option<Vec<TransferSource>> {
+        let items = Self::selection_operation_entries(state);
         if items.is_empty() {
             return Some(Vec::new());
         }
-        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+        let sources = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let vpath = TreeController::get_tree_selected_vpath(state)?;
             let fs = Self::resolve_tree_node_fs(state, &vpath)?;
-            let (paths, names) = unzip_items(items);
-            return Some(TransferSource::all_from(paths, names, &fs));
+            Self::same_fs_sources(&items, &fs)
+        } else {
+            let active_index = state.ui.pane_manager.active_pane_index();
+            let current = state.ui.pane_manager.panes[active_index]
+                .get_current_path()
+                .clone();
+            if crate::application::navigator::is_cross_fs_listing(&current) {
+                Self::cross_fs_listing_sources(state, &items)?
+            } else {
+                let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+                Self::same_fs_sources(&items, &fs)
+            }
+        };
+        Some(Self::apply_placement(sources, &items, placement))
+    }
+
+    /// 全項目が同一 FS の選択を項目列へ組み立てる。配置は [`Self::apply_placement`] が後から載せる。
+    fn same_fs_sources(
+        items: &[SelectionEntry],
+        fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) -> Vec<TransferSource> {
+        let (paths, names) = unzip_items(
+            items
+                .iter()
+                .map(|(path, name, _)| (path.clone(), name.clone()))
+                .collect(),
+        );
+        TransferSource::all_from(paths, names, fs)
+    }
+
+    /// 一覧が載せた所在を `sources` へ写す（#1645）。`items` と `sources` は同順・同数。
+    fn apply_placement(
+        sources: Vec<TransferSource>,
+        items: &[SelectionEntry],
+        placement: TransferPlacement,
+    ) -> Vec<TransferSource> {
+        if placement == TransferPlacement::Flat {
+            return sources;
         }
-        let active_index = state.ui.pane_manager.active_pane_index();
-        let current = state.ui.pane_manager.panes[active_index]
-            .get_current_path()
-            .clone();
-        if crate::application::navigator::is_cross_fs_listing(&current) {
-            return Self::cross_fs_listing_sources(state, items);
-        }
-        let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-        let (paths, names) = unzip_items(items);
-        Some(TransferSource::all_from(paths, names, &fs))
+        sources
+            .into_iter()
+            .zip(items)
+            .map(|(source, (_, _, rel))| source.with_rel_dir(rel.as_ref()))
+            .collect()
     }
 
     /// 横断集約一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
     fn cross_fs_listing_sources(
         state: &mut WindowState,
-        items: Vec<(PathBuf, String)>,
+        items: &[SelectionEntry],
     ) -> Option<Vec<TransferSource>> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let mut sources = Vec::with_capacity(items.len());
-        for (path, name) in items {
+        for (path, name, _) in items {
             let vpath = VirtualPath::from_string(&path.to_string_lossy());
             let fs = match state.ui.pane_manager.panes[active_index]
                 .active_tab_mut()
@@ -1362,8 +1439,9 @@ impl FileOperationController {
             };
             sources.push(TransferSource {
                 path: vpath.fs_boundary_path(),
-                name,
+                name: name.clone(),
                 fs,
+                rel_dir: Vec::new(),
             });
         }
         Some(sources)
@@ -1402,7 +1480,17 @@ impl FileOperationController {
             .any(|vp| vp.is_root_location())
     }
 
-    pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
+    /// 反対ペイン（1 ペインなら入力したパス）へコピー / 移動する。
+    ///
+    /// `placement` は宛先での配置（#1645）。[`TransferPlacement::KeepFolders`] のときだけ、
+    /// 一覧が載せた所在を宛先の下に再現する（階層再現コピー / 移動）。それ以外の入口
+    /// （D&D・貼り付け・登録フォルダーへの転送）は従来どおり [`TransferPlacement::Flat`]。
+    pub fn handle_transfer_paths(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+        placement: TransferPlacement,
+    ) {
         let active_index = state.ui.pane_manager.active_pane_index();
         // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
         // 「ルートは転送できません」を出さないため。
@@ -1428,7 +1516,7 @@ impl FileOperationController {
         // クラウドが混在しうるので、ここで per-item に解決しておく。**ルート判定の後**に置く
         // ——解決はルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）
         // ので、どのみち弾く対象のためにそれを起こさない。
-        let Some(sources) = Self::selection_transfer_sources(state) else {
+        let Some(sources) = Self::selection_transfer_sources(state, placement) else {
             // 対象の FS を引けなかった（ツリーならサインアウト・接続断 #1545、合成一覧なら
             // そのピンのサービスを解決できない #1644）。どちらも同じ案内で正しい。
             state.services.dialog_service.show_error_message(
@@ -1567,7 +1655,7 @@ impl FileOperationController {
         // 可否カーソル（`drop_effect_at`）も同じ導出を使う（#1252）。
         let sources = match &frozen {
             Some(f) => f.sources.clone(),
-            None => Self::selection_transfer_sources(state),
+            None => Self::selection_transfer_sources(state, TransferPlacement::Flat),
         };
         let Some(sources) = sources.filter(|s| !s.is_empty()) else {
             LayoutController::restore_focus(state);
@@ -1869,7 +1957,7 @@ impl FileOperationController {
         if state.ui.frozen_drag_source.is_some() {
             return;
         }
-        let sources = Self::selection_transfer_sources(state);
+        let sources = Self::selection_transfer_sources(state, TransferPlacement::Flat);
         // 選択が空なら凍結しない（凍結しないときと同じく、ドロップ側が選択を読んで空振りする）。
         if sources.as_ref().is_some_and(|s| s.is_empty()) {
             return;
@@ -1907,7 +1995,7 @@ impl FileOperationController {
         // 投入側も弾くので不可。**Link 分岐より手前**に置くのも投入側と揃えるため。
         let sources = match &frozen {
             Some(f) => f.sources.clone(),
-            None => Self::selection_transfer_sources(state),
+            None => Self::selection_transfer_sources(state, TransferPlacement::Flat),
         };
         let sources = sources.filter(|s| !s.is_empty())?;
 
@@ -3680,21 +3768,6 @@ impl FileOperationController {
     }
 }
 
-/// 全項目が同一 FS のときだけその FS を返す（#1644）。空・複数 FS では `None`。
-///
-/// move の Undo は「戻し先 FS へ戻し転送する」形なので、出所が割れている転送には
-/// 逆操作の材料が無い。代表 1 つを選ぶと別 FS のパスをその FS へ投げることになるため、
-/// **選ばない**ことを型で表す。
-fn single_source_fs(
-    sources: &[TransferSource],
-) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
-    let first = sources.first()?;
-    sources
-        .iter()
-        .all(|s| is_same_filesystem(s.fs.as_ref(), first.fs.as_ref()))
-        .then(|| first.fs.clone())
-}
-
 /// `(パス, 表示名)` の列を、同順の 2 本の列へ開く（全項目が同一 FS の経路で使う）。
 fn unzip_items(items: Vec<(PathBuf, String)>) -> (Vec<PathBuf>, Vec<String>) {
     items.into_iter().unzip()
@@ -4765,7 +4838,12 @@ mod tests {
                     "{entry}: {why}（D&D 側もこの判定を共有する）"
                 );
 
-                FileOperationController::handle_transfer_paths(&mut state, HWND::default(), false);
+                FileOperationController::handle_transfer_paths(
+                    &mut state,
+                    HWND::default(),
+                    false,
+                    TransferPlacement::Flat,
+                );
 
                 assert_eq!(
                     dialog_service.error_calls.lock().unwrap().len(),
@@ -5445,8 +5523,11 @@ mod tests {
         let mut state =
             pinned_source_state_with(local.clone(), &[LOCAL_PIN, CLOUD_PIN], Some(cloud.clone()));
 
-        let sources = FileOperationController::selection_transfer_sources(&mut state)
-            .expect("ローカル + クラウドの混在選択は転送元にできる");
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("ローカル + クラウドの混在選択は転送元にできる");
         assert_eq!(sources.len(), 2, "選択した 2 件がそのまま対象になる");
 
         assert_eq!(sources[0].path, PathBuf::from(LOCAL_PIN));
@@ -5482,8 +5563,125 @@ mod tests {
         let mut state = pinned_source_state_with(local, &[LOCAL_PIN, UNRESOLVABLE_PIN], None);
 
         assert!(
-            FileOperationController::selection_transfer_sources(&mut state).is_none(),
+            FileOperationController::selection_transfer_sources(
+                &mut state,
+                TransferPlacement::Flat
+            )
+            .is_none(),
             "解決できない項目が 1 件でもあれば選択全体が転送元にならない"
+        );
+    }
+
+    /// 所在（`FileItem::relative_dir`, #1303）を載せた一覧の選択を、`(パス, 所在)` の組で
+    /// 用意した状態にする（#1645）。所在が `None` の項目も混ぜられる。
+    fn located_selection_state(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        items: &[(&str, Option<&str>)],
+    ) -> WindowState {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state_with_fs(local);
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        let lv = MockListView::new();
+        for (i, (path, rel)) in items.iter().enumerate() {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            lv.model_items.lock().unwrap().push(
+                FileItem::new(name, PathBuf::from(*path), FileType::File, 0, None, 0)
+                    .with_relative_dir(rel.and_then(|r| {
+                        crate::domain::file_system::RelativeLocation::from_joined(r, '\\')
+                    })),
+            );
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = items.len() as i32;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state
+    }
+
+    /// 階層再現（#1645）の相対階層は**一覧が載せた所在**から来る。
+    ///
+    /// 選択のパスから共通祖先を割り出す方式は採らない——ここで見ているのは「所在を持つ項目だけが
+    /// サブフォルダーを得る」こと。パス演算なら `C:\proj\readme.md` にも `C:\proj` 基準の相対が
+    /// 付いてしまい、`x.rs` の 2 件も共通祖先が `C:\proj\src` へずれて `src` が落ちる。
+    #[test]
+    fn keep_folders_carries_the_listing_location_into_the_sources() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let items = [
+            ("C:\\proj\\src\\a\\x.rs", Some("src\\a")),
+            ("C:\\proj\\src\\b\\x.rs", Some("src\\b")),
+            ("C:\\proj\\readme.md", None),
+        ];
+        let mut state = located_selection_state(Arc::new(MockFileSystem::new(vec![])), &items);
+
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::KeepFolders,
+        )
+        .expect("通常の一覧は転送元にできる");
+        let rel_dirs: Vec<Vec<String>> = sources.iter().map(|s| s.rel_dir.clone()).collect();
+        assert_eq!(
+            rel_dirs,
+            vec![
+                vec!["src".to_string(), "a".to_string()],
+                vec!["src".to_string(), "b".to_string()],
+                Vec::new(),
+            ],
+            "所在を持つ項目だけが宛先の下にサブフォルダーを得る"
+        );
+    }
+
+    /// 既定（`Flat`）では所在を写さない——従来のコピー / 移動の配置は変わらない（#1645）。
+    ///
+    /// 所在は検索結果なら常に載っているので、`placement` を見ずに写す実装にすると
+    /// **素の `copy` の宛先が黙って変わる**。
+    #[test]
+    fn flat_placement_ignores_the_listing_location() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let items = [("C:\\proj\\src\\a\\x.rs", Some("src\\a"))];
+        let mut state = located_selection_state(Arc::new(MockFileSystem::new(vec![])), &items);
+
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::Flat,
+        )
+        .expect("通常の一覧は転送元にできる");
+        assert!(
+            sources[0].rel_dir.is_empty(),
+            "Flat では所在を写さない（従来の配置のまま）"
+        );
+    }
+
+    /// 合成一覧（`pinned://`）の per-item 解決は `KeepFolders` でも壊れない（#1644 / #1645）。
+    ///
+    /// ピンの項目は所在を持たないので結果は宛先直下——階層再現のコマンドを、階層の無い一覧で
+    /// 実行しても素のコピーとして成立する（＝コマンドがそこで死なない）。
+    #[test]
+    fn keep_folders_reaches_the_synthetic_listing_branch_too() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = pinned_source_state_with(local, &[LOCAL_PIN], None);
+
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::KeepFolders,
+        )
+        .expect("ローカルピンは転送元にできる");
+        assert!(
+            sources[0].rel_dir.is_empty(),
+            "ピンの項目は所在を持たないので宛先直下"
         );
     }
 

@@ -1398,7 +1398,12 @@ mod tests {
         ));
 
         // Attempt Move (transfer) to pane 1 (which also has "C:\")
-        FileOperationController::handle_transfer_paths(&mut state, window, true);
+        FileOperationController::handle_transfer_paths(
+            &mut state,
+            window,
+            true,
+            crate::domain::file_system::TransferPlacement::Flat,
+        );
 
         // Verify NO tasks started (early exit)
         assert_eq!(state.ui.processing_tasks_count, 0);

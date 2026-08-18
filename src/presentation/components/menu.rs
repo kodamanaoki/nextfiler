@@ -96,6 +96,11 @@ define_menu_ids! {
     IDM_UNPIN;
     IDM_EDIT_COPY;
     IDM_EDIT_MOVE;
+    /// 階層再現コピー（#1645）。選択項目を、一覧が載せた所在ごと宛先の下へ再現して運ぶ。
+    /// メニューバーには載せず、コマンドパレットと `[keybindings]` から呼ぶ。
+    IDM_EDIT_COPY_KEEP_FOLDERS;
+    /// 階層再現移動（#1645）。[`IDM_EDIT_COPY_KEEP_FOLDERS`] の移動版。
+    IDM_EDIT_MOVE_KEEP_FOLDERS;
     IDM_EDIT_DELETE;
     /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Shift+D`）。Undo 対象外。
     IDM_EDIT_DELETE_PERMANENT;
