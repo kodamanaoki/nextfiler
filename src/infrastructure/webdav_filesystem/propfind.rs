@@ -99,6 +99,20 @@ fn parse_http_date(text: &str) -> Option<SystemTime> {
     }
 }
 
+/// `<creationdate>` を [`SystemTime`] へ変換する（#1748）。
+///
+/// **Unix エポック（`1970-01-01T00:00:00Z`）は「値なし」として捨てる。** Nextcloud は
+/// コレクションの作成日時を持たないが `creationdate` 自体は返し、値にエポックを入れてくる
+/// （実測 2026-08-18、Nextcloud 33: 一覧のフォルダー 4 件すべて）。そのまま採ると全フォルダーの
+/// 作成日時が「1970/01/01」と表示され、実際の日時のように見えてしまう。番兵であって作成日時では
+/// ないので `None`（列は `----`）にする。
+///
+/// 更新日時（`getlastmodified`）側は従来の解釈のままにしてある。こちらは値を持たないときに
+/// プロパティごと返さないサーバーが普通で、エポックを詰める実装を実測していない。
+fn parse_creation_date(text: &str) -> Option<SystemTime> {
+    parse_http_date(text).filter(|t| *t != UNIX_EPOCH)
+}
+
 /// マルチステータス XML を [`DavEntry`] の並びへ解析する。
 ///
 /// 解釈できない要素は読み飛ばす（サーバー独自の拡張プロパティが混ざっても壊れない）。
@@ -196,7 +210,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                     }
                     Field::CreationDate => {
                         if let Some(p) = props.as_mut() {
-                            p.created = parse_http_date(&text);
+                            p.created = parse_creation_date(&text);
                         }
                     }
                     Field::Status => {
@@ -323,6 +337,69 @@ mod tests {
         assert_ne!(
             file.created, file.last_modified,
             "作成日時と更新日時は別々に解決すべき"
+        );
+    }
+
+    /// Nextcloud は**コレクションの作成日時を持たないのに `creationdate` は返す**。値は
+    /// Unix エポックで、そのまま採ると全フォルダーが「1970/01/01」と表示される（実測
+    /// 2026-08-18、Nextcloud 33）。番兵として捨て、`----` になること。
+    ///
+    /// 本文は実サーバーの応答から起こしてある（`oc:` 拡張プロパティ混じり・`d:` 接頭）。
+    #[test]
+    fn test_epoch_creationdate_is_treated_as_no_value() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:getlastmodified>Mon, 21 Jul 2025 12:32:52 GMT</d:getlastmodified>
+        <d:creationdate>1970-01-01T00:00:00+00:00</d:creationdate>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Readme.md</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>136</d:getcontentlength>
+        <d:getlastmodified>Mon, 21 Jul 2025 12:32:51 GMT</d:getlastmodified>
+        <d:creationdate>2025-07-21T12:32:51+00:00</d:creationdate>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(
+            entries[0].created, None,
+            "エポックの creationdate は値なし扱い（列は `----`）"
+        );
+        assert!(
+            entries[0].last_modified.is_some(),
+            "更新日時は従来どおり取れる（作成日時を捨てても巻き添えにしない）"
+        );
+        assert!(
+            entries[1].created.is_some(),
+            "実日時を返す項目は従来どおり採る"
+        );
+    }
+
+    /// エポックの 1 秒後は実際の日時として採る（番兵の判定を広げすぎない）。
+    #[test]
+    fn test_one_second_after_epoch_is_kept() {
+        let xml = r#"<multistatus xmlns="DAV:"><response>
+            <href>/dav/a.txt</href>
+            <propstat><prop><creationdate>1970-01-01T00:00:01Z</creationdate></prop>
+            <status>HTTP/1.1 200 OK</status></propstat>
+        </response></multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(
+            entries[0].created,
+            Some(UNIX_EPOCH + Duration::from_secs(1))
         );
     }
 
