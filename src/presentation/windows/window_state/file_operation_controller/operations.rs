@@ -181,15 +181,15 @@ impl FileOperationController {
         window: HWND,
         undo_src_dir: Option<PathBuf>,
     ) -> Option<crate::application::job_manager::JobId> {
-        let src_fs = single_source_fs(&sources);
+        // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
-            crate::presentation::windows::window_state::undo_controller::PendingTransfer {
+            crate::presentation::windows::window_state::undo_controller::PendingTransfer::from_sources(
                 is_move,
-                src_fs,
-                dest_fs: dest_fs.clone(),
-                dest_dir: target_dir.clone(),
-                src_dir: undo_src_dir,
-            };
+                &sources,
+                dest_fs.clone(),
+                target_dir.clone(),
+                undo_src_dir,
+            );
         Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
@@ -3762,21 +3762,6 @@ impl FileOperationController {
             Some(String::new()),
         );
     }
-}
-
-/// 全項目が同一 FS のときだけその FS を返す（#1644）。空・複数 FS では `None`。
-///
-/// move の Undo は「戻し先 FS へ戻し転送する」形なので、出所が割れている転送には
-/// 逆操作の材料が無い。代表 1 つを選ぶと別 FS のパスをその FS へ投げることになるため、
-/// **選ばない**ことを型で表す。
-fn single_source_fs(
-    sources: &[TransferSource],
-) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
-    let first = sources.first()?;
-    sources
-        .iter()
-        .all(|s| is_same_filesystem(s.fs.as_ref(), first.fs.as_ref()))
-        .then(|| first.fs.clone())
 }
 
 /// `(パス, 表示名)` の列を、同順の 2 本の列へ開く（全項目が同一 FS の経路で使う）。

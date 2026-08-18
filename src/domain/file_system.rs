@@ -688,6 +688,17 @@ impl TransferSource {
         self
     }
 
+    /// **検証済みの**セグメント列をそのまま写す（#1645）。
+    ///
+    /// 使うのは Undo/Redo が記録から前向き転送を組み直す経路だけ。記録に載っている列は
+    /// [`Self::with_rel_dir`] を通っており、実名としての検査は済んでいる。所在の文字列は
+    /// 記録に残らない（FS ごとの区切りを含む表示用の形なので、往復させる価値が無い）ため、
+    /// そこへ `with_rel_dir` を通す形にはできない。
+    pub fn with_rel_segments(mut self, rel_dir: Vec<String>) -> Self {
+        self.rel_dir = rel_dir;
+        self
+    }
+
     /// 項目列からパスだけを取り出す（宛先判定・進捗表示など、FS を要さない用途）。
     pub fn paths(sources: &[Self]) -> Vec<PathBuf> {
         sources.iter().map(|s| s.path.clone()).collect()
