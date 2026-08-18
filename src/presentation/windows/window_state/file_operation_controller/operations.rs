@@ -1350,6 +1350,11 @@ impl FileOperationController {
     /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を
     /// [`TransferSource::rel_dir`] へ写す。所在を載せない一覧では空のままで、配置は従来と同じ。
     ///
+    /// **写すのは最後の 1 か所**（[`Self::apply_placement`]）。ソースの組み立ては 3 経路
+    /// （ツリー / 通常の一覧 / 合成一覧）に分かれるので、経路ごとに写すと片方を直したときに
+    /// もう片方が取り残される（#1753 と同じ型）。どの経路も配置を知らないまま項目列を返し、
+    /// 所在を載せるのはここだけにしてある。
+    ///
     /// [`Navigator::resolve_fs`]: crate::application::navigator::Navigator::resolve_fs
     fn selection_transfer_sources(
         state: &mut WindowState,
@@ -1359,27 +1364,29 @@ impl FileOperationController {
         if items.is_empty() {
             return Some(Vec::new());
         }
-        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+        let sources = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let vpath = TreeController::get_tree_selected_vpath(state)?;
             let fs = Self::resolve_tree_node_fs(state, &vpath)?;
-            return Some(Self::same_fs_sources(items, &fs, placement));
-        }
-        let active_index = state.ui.pane_manager.active_pane_index();
-        let current = state.ui.pane_manager.panes[active_index]
-            .get_current_path()
-            .clone();
-        if crate::application::navigator::is_cross_fs_listing(&current) {
-            return Self::cross_fs_listing_sources(state, items, placement);
-        }
-        let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-        Some(Self::same_fs_sources(items, &fs, placement))
+            Self::same_fs_sources(&items, &fs)
+        } else {
+            let active_index = state.ui.pane_manager.active_pane_index();
+            let current = state.ui.pane_manager.panes[active_index]
+                .get_current_path()
+                .clone();
+            if crate::application::navigator::is_cross_fs_listing(&current) {
+                Self::cross_fs_listing_sources(state, &items)?
+            } else {
+                let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+                Self::same_fs_sources(&items, &fs)
+            }
+        };
+        Some(Self::apply_placement(sources, &items, placement))
     }
 
-    /// 全項目が同一 FS の選択を項目列へ組み立てる（#1645）。
+    /// 全項目が同一 FS の選択を項目列へ組み立てる。配置は [`Self::apply_placement`] が後から載せる。
     fn same_fs_sources(
-        items: Vec<SelectionEntry>,
+        items: &[SelectionEntry],
         fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
-        placement: TransferPlacement,
     ) -> Vec<TransferSource> {
         let (paths, names) = unzip_items(
             items
@@ -1387,8 +1394,7 @@ impl FileOperationController {
                 .map(|(path, name, _)| (path.clone(), name.clone()))
                 .collect(),
         );
-        let sources = TransferSource::all_from(paths, names, fs);
-        Self::apply_placement(sources, &items, placement)
+        TransferSource::all_from(paths, names, fs)
     }
 
     /// 一覧が載せた所在を `sources` へ写す（#1645）。`items` と `sources` は同順・同数。
@@ -1410,12 +1416,11 @@ impl FileOperationController {
     /// 横断集約一覧の選択を項目ごとに解決する（#1644）。1 件でも解決できなければ `None`。
     fn cross_fs_listing_sources(
         state: &mut WindowState,
-        items: Vec<SelectionEntry>,
-        placement: TransferPlacement,
+        items: &[SelectionEntry],
     ) -> Option<Vec<TransferSource>> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let mut sources = Vec::with_capacity(items.len());
-        for (path, name, rel) in items {
+        for (path, name, _) in items {
             let vpath = VirtualPath::from_string(&path.to_string_lossy());
             let fs = match state.ui.pane_manager.panes[active_index]
                 .active_tab_mut()
@@ -1428,15 +1433,11 @@ impl FileOperationController {
                     return None;
                 }
             };
-            let source = TransferSource {
+            sources.push(TransferSource {
                 path: vpath.fs_boundary_path(),
-                name,
+                name: name.clone(),
                 fs,
                 rel_dir: Vec::new(),
-            };
-            sources.push(match placement {
-                TransferPlacement::Flat => source,
-                TransferPlacement::KeepFolders => source.with_rel_dir(rel.as_deref()),
             });
         }
         Some(sources)
@@ -5670,10 +5671,10 @@ mod tests {
         );
     }
 
-    /// 合成一覧（`pinned://`）でも `placement` は効く（#1644 の per-item 解決と両立する, #1645）。
+    /// 合成一覧（`pinned://`）の per-item 解決は `KeepFolders` でも壊れない（#1644 / #1645）。
     ///
-    /// ピンの項目は所在を持たないので、結果は Flat と同じ「宛先直下」になる。per-item 解決の
-    /// 分岐にだけ配置を写す処理を書き忘れると、片方の一覧でしか効かないコマンドになる。
+    /// ピンの項目は所在を持たないので結果は宛先直下——階層再現のコマンドを、階層の無い一覧で
+    /// 実行しても素のコピーとして成立する（＝コマンドがそこで死なない）。
     #[test]
     fn keep_folders_reaches_the_synthetic_listing_branch_too() {
         use crate::tests::mocks::MockFileSystem;
