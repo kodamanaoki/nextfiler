@@ -1142,3 +1142,56 @@ impl CompressibleFileSystem for MockFileSystem {
         Ok(())
     }
 }
+
+/// 能力を基底 FS へ丸ごと委譲するラッパー（検索結果の `SearchFileSystem` と同じ形, #1763）。
+///
+/// 「同一 FS か」を見る述語（`is_same_filesystem` とその上に載る冗長ガード・自己/子孫判定・
+/// ネイティブ転送の振り分け）が、**ラッパー越しでも基底で答えるか**を測るために使う。
+///
+/// 宣言するのは [`FileSystem::delegation_base`] と `as_writable` の委譲だけで、
+/// **「検索かどうか」をモック自身に見分けさせない**。モックが賢いと、被テスト側の判定を
+/// 外してもモックが肩代わりして緑になる。
+pub struct MockDelegatingFs {
+    base: Arc<dyn FileSystem>,
+}
+
+impl MockDelegatingFs {
+    pub fn new(base: Arc<dyn FileSystem>) -> Self {
+        Self { base }
+    }
+}
+
+impl FileSystem for MockDelegatingFs {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.base.list_directory(path, sink, cancel)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.base.exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.base.list_drives()
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.base.get_item(path)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.base.open_read(path)
+    }
+
+    fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        Some(self.base.as_ref())
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        self.base.as_writable()
+    }
+}

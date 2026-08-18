@@ -410,6 +410,24 @@ pub fn collect_directory(fs: &dyn FileSystem, path: &Path) -> Result<Vec<FileIte
     Ok(sink.items)
 }
 
+/// 委譲ラッパー（[`FileSystem::delegation_base`]）を剥がす段数の上限。
+///
+/// 実際の入れ子は 1 段（`search://` の基底が実 FS）で、手打ちの `search://search://…` でも
+/// せいぜい数段。自分自身を基底として返す実装を書いてしまっても回り続けないよう蓋をする。
+const MAX_DELEGATION_DEPTH: usize = 8;
+
+/// 同一性判定で実際に見る FS ＝ [`FileSystem::delegation_base`] を辿り切った先（#1763）。
+fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
+    let mut current = fs;
+    for _ in 0..MAX_DELEGATION_DEPTH {
+        match current.delegation_base() {
+            Some(base) => current = base,
+            None => return current,
+        }
+    }
+    current
+}
+
 /// Returns true if `a` and `b` are the **same filesystem instance**.
 ///
 /// Uses pointer (instance) identity only. Two independently-constructed
@@ -417,7 +435,13 @@ pub fn collect_directory(fs: &dyn FileSystem, path: &Path) -> Result<Vec<FileIte
 /// account) are intentionally treated as *different* filesystems, so that
 /// cross-account copies fall back to streaming via `cross_fs_copy_items`
 /// instead of attempting a server-side copy across accounts.
+///
+/// **委譲ラッパーは先に剥がす**（#1763）。[`FileSystem::delegation_base`] を名乗る FS
+/// （検索結果の `SearchFileSystem`）は読み書きも OS シェル操作も基底へそのまま流すので、
+/// ラッパー自身の番地で答えると「基底が同じなのに別の FS」になる。剥がすのは委譲の層だけで、
+/// 上の「別インスタンスは別 FS」は剥がした後の基底どうしにそのまま効く。
 pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
+    let (a, b) = (identity_base(a), identity_base(b));
     std::ptr::eq(
         a as *const dyn FileSystem as *const (),
         b as *const dyn FileSystem as *const (),
@@ -553,6 +577,25 @@ pub trait FileSystem: Send + Sync {
     }
 
     // ========== Capabilities (Accessors) ==========
+
+    /// この FS が**能力を丸ごと委譲するラッパー**なら、その基底 FS（#1763）。既定は `None`。
+    ///
+    /// 下の `as_*` を「別の FS インスタンスへそのまま転送する」FS——現状は検索結果の
+    /// `SearchFileSystem` だけ——がここで基底を名乗る。読み書きも OS シェル操作も実際には
+    /// 基底が行うのに、[`is_same_filesystem`] の同一性だけがラッパー自身の番地で答えると、
+    /// **基底がまったく同じでも「別の FS」になる**。冗長（no-op）ガード・自己/子孫への move
+    /// 拒否・D&D の既定 move・ネイティブ転送の振り分けが、検索結果を出所にした途端に軒並み
+    /// 効かなくなっていたのがその実害（#1763）。
+    ///
+    /// 名乗るのは**委譲の層だけ**で、[`is_same_filesystem`] の「別インスタンスは別 FS」という
+    /// 規約（別アカウント間のサーバーサイド copy を防ぐための意図的な設計）はそのまま残る
+    /// ——個人 OneDrive を基底にした検索は職場 OneDrive とは依然として別 FS になる。
+    ///
+    /// 入れ子（手打ちでのみ到達する `search://search://…`）は
+    /// [`is_same_filesystem`] 側が繰り返し剥がすので、実装は**自分の 1 段下**を返せばよい。
+    fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        None
+    }
 
     /// Get as writable file system if supported
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -1621,5 +1664,85 @@ mod tests {
         let local: Arc<dyn FileSystem> = Arc::new(FsA);
         let remote: Arc<dyn FileSystem> = Arc::new(FsB);
         assert!(!is_same_filesystem(local.as_ref(), remote.as_ref()));
+    }
+
+    /// 委譲ラッパー（#1763）。基底を名乗るだけで、他は何も持たない。
+    struct Wrapper(Arc<dyn FileSystem>);
+
+    impl FileSystem for Wrapper {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &mut dyn ListingSink,
+            _: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, _: &Path) -> bool {
+            unimplemented!()
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            unimplemented!()
+        }
+        fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+        fn delegation_base(&self) -> Option<&dyn FileSystem> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    /// 能力を基底へ委譲するラッパーは、同一性でも基底で答える（#1763）。
+    ///
+    /// 検索結果（`search://`）の `SearchFileSystem` がこの形。ラッパー自身の番地で答えると、
+    /// 基底がまったく同じローカル FS でも「別の FS」になり、冗長（no-op）ガード・自己/子孫への
+    /// move 拒否・D&D の既定 move・ネイティブ転送の振り分けが軒並み効かなくなる。
+    #[test]
+    fn a_delegating_wrapper_is_the_same_filesystem_as_its_base() {
+        let base: Arc<dyn FileSystem> = Arc::new(FsA);
+        let wrapper: Arc<dyn FileSystem> = Arc::new(Wrapper(base.clone()));
+
+        assert!(
+            is_same_filesystem(wrapper.as_ref(), base.as_ref()),
+            "委譲ラッパーは基底と同一 FS"
+        );
+        assert!(
+            is_same_filesystem(base.as_ref(), wrapper.as_ref()),
+            "向きを変えても同じ"
+        );
+    }
+
+    /// 剥がすのは**委譲の層だけ**で、「別インスタンスは別 FS」の規約は残る（#1763）。
+    ///
+    /// この歯が抜けると、個人 OneDrive を基点にした検索の結果を職場 OneDrive へ運ぶときに
+    /// 別アカウント間のサーバーサイド copy を試みることになる。
+    #[test]
+    fn wrappers_over_different_bases_are_still_different_filesystems() {
+        let base1: Arc<dyn FileSystem> = Arc::new(FsA);
+        let base2: Arc<dyn FileSystem> = Arc::new(FsA);
+        let wrapper1: Arc<dyn FileSystem> = Arc::new(Wrapper(base1.clone()));
+        let wrapper2: Arc<dyn FileSystem> = Arc::new(Wrapper(base2));
+
+        assert!(!is_same_filesystem(wrapper1.as_ref(), wrapper2.as_ref()));
+        assert!(!is_same_filesystem(wrapper1.as_ref(), base2_ref(&wrapper2)));
+        assert!(
+            is_same_filesystem(wrapper1.as_ref(), base1.as_ref()),
+            "自分の基底とだけ一致する"
+        );
+    }
+
+    /// 上のテストで「相手の基底」を取り出すヘルパー（剥がした先を直接比べるため）。
+    fn base2_ref(wrapper: &Arc<dyn FileSystem>) -> &dyn FileSystem {
+        wrapper.delegation_base().expect("委譲ラッパー")
+    }
+
+    /// 入れ子の委譲も剥がし切る（手打ちでのみ到達する `search://search://…`, #1763）。
+    #[test]
+    fn nested_delegation_unwraps_all_the_way_down() {
+        let base: Arc<dyn FileSystem> = Arc::new(FsA);
+        let inner: Arc<dyn FileSystem> = Arc::new(Wrapper(base.clone()));
+        let outer: Arc<dyn FileSystem> = Arc::new(Wrapper(inner));
+
+        assert!(is_same_filesystem(outer.as_ref(), base.as_ref()));
     }
 }

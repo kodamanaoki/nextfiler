@@ -130,7 +130,7 @@ pub fn evaluate_drop(
 mod tests {
     use super::*;
     use crate::domain::file_system::RelativeLocation;
-    use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+    use crate::tests::mocks::{MockDelegatingFs, MockFileSystem, MockReadOnlyFs};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -194,6 +194,96 @@ mod tests {
             Path::new("C:\\foo"),
             dest.as_ref()
         ));
+    }
+
+    /// 検索結果（`search://`）を出所とする自己転送は冗長（no-op）である（#1763）。
+    ///
+    /// 出所 FS はペインが持つ `SearchFileSystem` ＝ **基底 FS へ能力を委譲するラッパー**で、
+    /// 実際に読み書きするのは基底そのもの。ラッパーの番地で同一性を答えていたため
+    /// `all_same_filesystem` が最初の条件から落ち、**検索の起点をそのまま宛先に選んだ転送が
+    /// 早期終了せず、自分自身への上書き確認ダイアログになっていた**。
+    #[test]
+    fn redundant_when_the_source_is_a_search_over_the_dest_fs() {
+        let base = mock_fs();
+        let search: Arc<dyn FileSystem> = Arc::new(MockDelegatingFs::new(base.clone()));
+        let sources = srcs(&["C:\\foo\\a.txt", "C:\\foo\\b.txt"], &search);
+
+        assert!(
+            all_same_filesystem(&sources, base.as_ref()),
+            "検索の出所は基底 FS と同一 FS"
+        );
+        assert!(is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            base.as_ref()
+        ));
+    }
+
+    /// 階層再現（#1645）で検索の起点そのものを宛先に選んだ場合も同じ（#1763）。
+    ///
+    /// 実効宛先は `宛先 + 所在` ＝ 元の親なので、運ぶ先は元の場所そのものになる。
+    #[test]
+    fn redundant_when_a_search_result_keeps_folders_back_onto_its_own_base() {
+        let base = mock_fs();
+        let search: Arc<dyn FileSystem> = Arc::new(MockDelegatingFs::new(base.clone()));
+        let sources: Vec<TransferSource> = srcs(&["C:\\src\\a\\x.txt"], &search)
+            .into_iter()
+            .map(|s| s.with_rel_dir(Some(&rel("a"))))
+            .collect();
+
+        assert!(is_redundant_transfer(
+            &sources,
+            Path::new("C:\\src"),
+            base.as_ref()
+        ));
+    }
+
+    /// 剥がすのは委譲の層だけで、**基底が違えば別 FS のまま**（#1763）。
+    ///
+    /// ごみ箱基点の検索（#1586）がこれに当たる——項目パスは `C:\$Recycle.Bin\…` という
+    /// ローカルの物理パスに見えるが、基底は `ShellFileSystem` である。ここが緩むと、
+    /// パスの前方一致だけで無関係な転送を no-op と誤判定して黙って捨てることになる。
+    #[test]
+    fn not_redundant_when_the_search_base_is_a_different_fs() {
+        let other_base = mock_fs();
+        let dest = mock_fs();
+        let search: Arc<dyn FileSystem> = Arc::new(MockDelegatingFs::new(other_base));
+
+        assert!(!is_redundant_transfer(
+            &srcs(&["C:\\foo\\a.txt"], &search),
+            Path::new("C:\\foo"),
+            dest.as_ref()
+        ));
+    }
+
+    /// 検索結果を出所とする move でも、自分自身/子孫を宛先にする組は弾く（#1763）。
+    ///
+    /// 判定は**宛先と同一 FS の項目についてだけ**見るので（別 FS のパスの包含関係には意味が
+    /// 無い, #1644）、同一 FS と判定されない限りこの門番は素通りしていた。
+    #[test]
+    fn a_search_sourced_move_into_its_own_subtree_is_rejected() {
+        let base = mock_fs();
+        let search: Arc<dyn FileSystem> = Arc::new(MockDelegatingFs::new(base.clone()));
+
+        assert_eq!(
+            evaluate_drop(
+                true,
+                &srcs(&["C:\\src\\a"], &search),
+                Path::new("C:\\src\\a\\b"),
+                base.as_ref()
+            ),
+            DropEligibility::IntoSelfOrChild
+        );
+        // copy は自分の子孫へでも成立する（従来どおり）。
+        assert_eq!(
+            evaluate_drop(
+                false,
+                &srcs(&["C:\\src\\a"], &search),
+                Path::new("C:\\src\\a\\b"),
+                base.as_ref()
+            ),
+            DropEligibility::Eligible
+        );
     }
 
     /// 冗長（no-op）は**全項目**が宛先と同一 FS のときだけ。1 件でも別 FS が混ざれば、
