@@ -1056,7 +1056,7 @@ impl UndoState {
             .any(|c| matches!(c, JobHistoryContext::Undo(_) | JobHistoryContext::Redo(_)))
     }
 
-    /// 非可逆な前向き操作（copy/move/compress/extract/属性/timestamp）を記録のみの
+    /// 非可逆な前向き操作（copy/move/compress/extract/恒久削除）を記録のみの
     /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
     /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
     fn record_opaque(&mut self, op_type: usize) {
@@ -1085,7 +1085,7 @@ impl UndoController {
     /// 完了通知受信時の履歴解決。
     ///
     /// 1. 当該ジョブが前向き/Undo/Redo に関与していればスタック間でレコードを移動する。
-    /// 2. 関与せず成功し、かつ変更系の非可逆操作（copy/move/compress/extract/属性/timestamp）
+    /// 2. 関与せず成功し、かつ変更系の非可逆操作（copy/move/compress/extract/恒久削除）
     ///    なら `Opaque` として記録する。これで全操作が履歴に乗り、厳密逆順が保たれる。
     pub fn handle_completion(
         state: &mut WindowState,
@@ -1139,7 +1139,7 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardBatchRename(pending));
     }
 
-    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate と、
+    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/duplicate と、
     /// #939 の属性/タイムスタンプ一括変更は pending 経由で実レコードを記録するためここには
     /// 含めない）。
     fn is_recordable_mutation(op_type: usize) -> bool {
@@ -1154,6 +1154,12 @@ impl UndoController {
                 // 無いが、生成物を消す逆操作は持たないため「記録するだけ」に留める。
                 | op::SPLIT_FILE
                 | op::JOIN_FILES
+                // 削除でここへ来るのは**恒久削除（#862）だけ**（#1758）。通常削除・Undo/Redo
+                // 由来の削除・仮想 move の元削除（#597）はいずれも pending 文脈を持ち
+                // `apply_completion` が消費するので、ここまで来ない＝二重記録にならない。
+                // 取り返しのつかない操作こそ履歴を飛び越えさせない（#541 の柱）ため、逆操作を
+                // 持たない `Opaque` として積む。
+                | op::DELETE_ITEMS
         )
     }
 
@@ -1875,9 +1881,133 @@ mod tests {
         use crate::application::job_manager::file_op as op;
         assert!(UndoController::is_recordable_mutation(op::COPY_ITEMS));
         assert!(UndoController::is_recordable_mutation(op::MOVE_ITEMS));
+        // 削除でここへ来るのは恒久削除だけ（通常削除は pending 文脈が消費する）。取り返しの
+        // つかない操作を履歴から落とさないため記録対象に含める（#1758）。
+        assert!(UndoController::is_recordable_mutation(op::DELETE_ITEMS));
         // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。
         assert!(!UndoController::is_recordable_mutation(op::RENAME));
-        assert!(!UndoController::is_recordable_mutation(op::DELETE_ITEMS));
+    }
+
+    /// 恒久削除（#862）の完了は履歴に `Opaque` として載ること（#1758）。
+    ///
+    /// 恒久削除は `ForwardDelete` 文脈を登録しないので、完了通知はどの pending にも該当しない。
+    /// ここで記録しないと直後の `Z` が**一つ前の無関係な操作**を取り消す（#541 の厳密逆順が破れる）。
+    #[test]
+    fn permanent_delete_completion_records_an_entry_that_blocks_undo() {
+        let (mut state, _cfg) = make_window_state();
+        // 一つ前の操作として「取り消せる」レコードを積んでおく。恒久削除が履歴に載らないと、
+        // 直後の `Z` はこれを取り消してしまう。
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()));
+        state.ui.undo.redo_stack.push(opaque());
+
+        UndoController::handle_completion(
+            &mut state,
+            JobId::from_raw(1758),
+            crate::application::job_manager::file_op::DELETE_ITEMS,
+            true,
+            None,
+        );
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            2,
+            "恒久削除も履歴に積まれる（一つ前の操作を先頭から押し下げる）"
+        );
+        assert!(
+            !state.ui.undo.undo_stack.last().unwrap().is_undoable(),
+            "積まれるが取り消せない（`Opaque`）"
+        );
+        assert!(
+            state.ui.undo.redo_stack.is_empty(),
+            "新規の前向き操作なので redo 系列は無効化される"
+        );
+    }
+
+    /// 通常削除は `ForwardDelete` 文脈が消費するので、`Opaque` と**二重には積まれない**こと（#1758）。
+    #[test]
+    fn trash_delete_completion_records_exactly_one_entry() {
+        let (mut state, _cfg) = make_window_state();
+        let fs = local_fs();
+        let job_id = JobId::from_raw(1758);
+        UndoController::register_forward_delete(
+            &mut state,
+            job_id,
+            PendingDelete {
+                fs,
+                paths: vec![PathBuf::from("C:\\a.txt")],
+                names: vec!["a.txt".to_string()],
+            },
+        );
+
+        UndoController::handle_completion(
+            &mut state,
+            job_id,
+            crate::application::job_manager::file_op::DELETE_ITEMS,
+            true,
+            Some(TransferUndoInfo {
+                items: vec![(
+                    PathBuf::from("C:\\a.txt"),
+                    PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
+                )],
+                clean: true,
+                overwrote: false,
+                move_source_retained: false,
+            }),
+        );
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "文脈由来の `Delete` 1 件だけ（`Opaque` を重ねない）"
+        );
+        assert!(
+            state.ui.undo.undo_stack[0].is_undoable(),
+            "ごみ箱内パスを捕捉した通常削除は取り消せる"
+        );
+    }
+
+    /// **投入側の門番**（#1758）。`Opaque` を積んでよいのは「文脈を持たない削除＝恒久削除だけ」
+    /// という前提そのものを固定する。
+    ///
+    /// この前提が崩れる（恒久削除も文脈を登録する／通常削除が登録しなくなる）と、完了時の記録は
+    /// 二重になるか消えるかのどちらかになるが、`handle_completion` 側のテストは投入側を通らない
+    /// ので素通りする。実際の投入関数（`submit_delete`）を通して確かめる。
+    #[test]
+    fn only_the_permanent_delete_is_submitted_without_a_history_context() {
+        for permanent in [false, true] {
+            let (mut state, _cfg) = make_window_state();
+            // ジョブが採番されないと文脈は登録されない（投入側の分岐より手前で落ちる）ため、
+            // 実際に採番する JobManager を挿す。
+            let _rx = crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager(&mut state);
+            let fs = state.services.file_system.clone();
+            crate::presentation::windows::window_state::FileOperationController::submit_delete(
+                &mut state,
+                vec![PathBuf::from("C:\\a.txt")],
+                vec!["a.txt".to_string()],
+                fs,
+                HWND(std::ptr::null_mut()),
+                permanent,
+            );
+
+            let registered = state
+                .ui
+                .undo
+                .pending
+                .values()
+                .filter(|c| matches!(c, JobHistoryContext::ForwardDelete(_)))
+                .count();
+            if permanent {
+                assert_eq!(
+                    registered, 0,
+                    "恒久削除は文脈を持たない（完了時に `Opaque` として積まれる側）"
+                );
+            } else {
+                assert_eq!(
+                    registered, 1,
+                    "通常削除は文脈を持つ（完了時に `Delete` を確定する側）"
+                );
+            }
+        }
     }
 
     // ─── #560 copy/move Undo ────────────────────────────────────────────────

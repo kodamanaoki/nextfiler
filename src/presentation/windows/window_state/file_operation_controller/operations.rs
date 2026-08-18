@@ -211,7 +211,9 @@ impl FileOperationController {
     /// ごみ箱内パス（`TransferUndoInfo`）と突き合わせて、捕捉できた削除のみ可逆 Delete を記録する。
     ///
     /// `permanent` が true の恒久削除（#862）はごみ箱内パスが生まれず復元できないため、
-    /// `ForwardDelete` 文脈を登録せず Undo 履歴にも積まない。
+    /// `ForwardDelete` 文脈を登録しない。**ただし履歴には載る**——文脈が無いまま完了通知が
+    /// 届くと `UndoController::handle_completion` が `Opaque`（Undo 不可）として積む（#1758）。
+    /// ここで文脈を登録し直すと、その `Opaque` と二重に積まれる。
     pub(in crate::presentation::windows::window_state) fn submit_delete(
         state: &mut WindowState,
         paths: Vec<PathBuf>,
@@ -225,7 +227,8 @@ impl FileOperationController {
             paths: paths.clone(),
             names: names.clone(),
         };
-        // 恒久削除（#862）はごみ箱内パスが生まれず復元できないため文脈を登録しない。
+        // 恒久削除（#862）はごみ箱内パスが生まれず復元できないため文脈を登録しない。完了時に
+        // `Opaque` として積まれる（#1758）ので、履歴を飛び越えられることは無い。
         let ctx = (!permanent).then(|| JobHistoryContext::ForwardDelete(pending));
         let _ = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
@@ -900,7 +903,8 @@ impl FileOperationController {
         });
         // Delete の Undo（#563）。完了時にごみ箱内パスの捕捉結果と突き合わせて Delete レコードを
         // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
-        // 恒久削除（#862）は復元できないため `submit_delete` 側で登録しない。
+        // 恒久削除（#862）は復元できないため `submit_delete` 側で文脈を登録しないが、完了時に
+        // `Opaque` として履歴には積まれる（#1758）。
         Self::submit_delete(state, paths, names, active_fs, window, permanent);
         LayoutController::restore_focus(state);
     }
