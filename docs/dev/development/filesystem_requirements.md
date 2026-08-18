@@ -103,7 +103,7 @@ API 呼び出しを新たに増やしてまで載せてはならない**——�
 | OneDrive / SharePoint | ✅ | `createdDateTime`（driveItem の既定プロパティ） |
 | Google Drive | ✅ | `createdTime` |
 | Box | ✅ | `created_at`（`content_created_at` ではない。あちらは任意申告） |
-| WebDAV | ✅ | `DAV:creationdate`（RFC 4918 の**任意**プロパティ。未対応サーバーは 404 propstat で返すので `None`） |
+| WebDAV | ✅ | `DAV:creationdate`（RFC 4918 の**任意**プロパティ。未対応サーバーは 404 propstat で返すので `None`。**値に Unix エポックを詰めてくるサーバーがある**——Nextcloud 33 はコレクションがそれで、番兵として捨てないと全フォルダーが「1970/01/01」と表示される） |
 | S3 | ❌ | オブジェクトに作成日時の概念が無い（`LastModified` のみ） |
 | SFTP / FTP | ❌ | POSIX に作成日時が無い |
 | 書庫 | ❌ | 大半の形式が格納していない（`ArchiveEntry` にも無い） |
