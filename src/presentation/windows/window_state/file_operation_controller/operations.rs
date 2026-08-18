@@ -700,6 +700,13 @@ impl FileOperationController {
     ///
     /// 空の `Vec` は「レコードだが対象が無い」（選択なし）で、`None`（レコードではない）とは
     /// 意味が違う。
+    ///
+    /// 一覧側の判定は `is_pinned_root` で、[`is_cross_fs_listing`] **ではない**。合成一覧を
+    /// まとめて扱う述語をここへ持ち込むと、`tag://`（#1318）を足した日に**タグ一覧の削除が
+    /// 黙ってタグ外しへ化ける**——あちらの行はファイル実体なので実体の削除が正しく、必要なのは
+    /// FS 横断削除の器（#1757）のほう。
+    ///
+    /// [`is_cross_fs_listing`]: crate::application::navigator::is_cross_fs_listing
     fn pin_record_selection(state: &WindowState) -> Option<Vec<String>> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::ListView => {
