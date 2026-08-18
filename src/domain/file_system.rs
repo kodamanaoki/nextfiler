@@ -163,11 +163,14 @@ pub struct FileItem {
     /// 列挙で自然に得られる属性なので `FileItem` のフィールドとして持つ（方式 A。
     /// `docs/dev/development/columns_and_roles.md` の「FileItem メタデータの拡張方針」）。
     /// ローカル FS は `WIN32_FIND_DATAW.ftCreationTime` から**追加 I/O ゼロ**で埋め、シェル
-    /// 名前空間は既に開いているプロパティストアの `PKEY_DateCreated` から埋める。
+    /// 名前空間は既に開いているプロパティストアの `PKEY_DateCreated` から埋める。クラウドは
+    /// 既に投げている要求のフィールドを 1 つ増やすだけで埋まる（#1748。Graph は
+    /// `createdDateTime`・Google Drive は `createdTime`・Box は `created_at`・WebDAV は
+    /// `DAV:creationdate`）。
     ///
-    /// `None` になるのは 2 通りで、どちらも「作成日時列が `----`」として同じに見える——
-    /// 概念を持たない FS（S3・SFTP/FTP・書庫・合成項目）と、まだ供給を実装していない
-    /// クラウド FS。後者は別 Issue で埋める。
+    /// `None` になるのは**概念を持たない FS**（S3・SFTP/FTP・書庫・Dropbox・合成項目）と、
+    /// **値を持たない個々の項目**（WebDAV の任意プロパティを返さないサーバー等）。供給する/しない
+    /// の一覧と理由は `docs/dev/development/filesystem_requirements.md` にある。
     pub created: Option<SystemTime>,
     /// **Win32 の `FILE_ATTRIBUTE_*` のビット集合**。持たない FS は 0 を入れる。
     ///
