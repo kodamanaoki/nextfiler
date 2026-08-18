@@ -10,7 +10,7 @@
 use super::super::jobs::{distinct_src_fs_count, ensure_dest_subdir, group_transfer_items};
 use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferUndoInfo};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, ProgressInfo, TransferSource};
+use crate::domain::file_system::{FileSystem, ProgressInfo, RelativeLocation, TransferSource};
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
 use std::collections::HashMap;
@@ -22,11 +22,16 @@ fn mock_fs() -> Arc<dyn FileSystem> {
     Arc::new(MockFileSystem::new(vec![]))
 }
 
+/// 一覧が載せた所在。ローカル検索の区切り（`\`）で書く。空文字は「所在なし」。
+fn rel(joined: &str) -> Option<RelativeLocation> {
+    RelativeLocation::from_joined(joined, '\\')
+}
+
 /// `(パス, 相対階層)` から、全項目が同一 FS の転送項目列を作る。
 fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
     items
         .iter()
-        .map(|(path, rel)| {
+        .map(|(path, joined)| {
             let name = Path::new(path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -37,7 +42,7 @@ fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource>
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
             }
-            .with_rel_dir((!rel.is_empty()).then_some(rel))
+            .with_rel_dir(rel(joined).as_ref())
         })
         .collect()
 }
@@ -105,15 +110,14 @@ fn moved(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
 
 // ---- 相対階層の組み立て（TransferSource::with_rel_dir） ----
 
-/// 所在は FS ごとの区切りで組まれる表示用文字列なので、`/` と `\` の**両方**で割る。
-/// ローカル検索は `\`・クラウド検索は `/` を使う。
+/// 所在のセグメントがそのまま宛先のサブフォルダーになる。
 #[test]
-fn rel_dir_splits_on_both_separators() {
+fn rel_dir_comes_from_the_location_segments() {
     let fs = mock_fs();
-    let backslash = srcs(&[("C:\\proj\\src\\a\\x.rs", "src\\a")], &fs);
-    let slash = srcs(&[("dropbox:///proj/src/a/x.rs", "src/a")], &fs);
-    assert_eq!(backslash[0].rel_dir, vec!["src", "a"]);
-    assert_eq!(slash[0].rel_dir, vec!["src", "a"]);
+    assert_eq!(
+        srcs(&[("C:\\proj\\src\\a\\x.rs", "src\\a")], &fs)[0].rel_dir,
+        vec!["src", "a"]
+    );
 }
 
 /// 所在が無い項目（通常のフォルダー・`pinned://`・ツリー）は宛先直下。
@@ -123,18 +127,35 @@ fn rel_dir_is_empty_without_a_location() {
     assert!(srcs(&[("C:\\proj\\x.rs", "")], &fs)[0].rel_dir.is_empty());
 }
 
-/// 実名として使えないセグメントが 1 つでもあれば**所在ごと捨てる**（宛先直下へ倒す）。
+/// 宛先で実名にできないセグメントが 1 つでもあれば**所在ごと捨てる**（宛先直下へ倒す）。
 ///
-/// 所在は名前を連ねて組むので、名前に区切りや `:` を許す FS（Google Drive 等）では宛先の外
-/// （`..\`）や代替データストリーム（`report.pdf:x`）を指す綴りになりうる。半端に整形して
-/// **別の場所へ書く**より、従来どおりの配置へ倒して同名衝突を上書き確認へ委ねるほうが安全側。
+/// **区切りを含む名前もここで落ちる**（#1645 レビュー）。Google Drive はフォルダー名に `/` を
+/// 置けるので、`2024/Q1` という 1 つのフォルダーが所在に現れうる——それを割って 2 段にすると
+/// **元の階層とは別の場所へ書く**。半端に整形するより、従来どおりの配置へ倒して同名衝突を
+/// 上書き確認へ委ねるほうが安全側になる。
+///
+/// **セグメントは 1 つずつ渡す**（`RelativeLocation::new` の経路）。ここを `from_joined` で
+/// 組むと、テスト側が検証対象と同じ取り違えをしてしまい、区切り入りの名前を作れない。
 #[test]
 fn rel_dir_is_dropped_when_a_segment_is_not_a_plain_name() {
     let fs = mock_fs();
-    for rel in ["..", "src\\..\\..", "a:b", "src\\a:b"] {
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("親フォルダーそのものを指す", vec![".."]),
+        ("途中で遡る", vec!["src", "..", ".."]),
+        ("代替データストリーム", vec!["a:b"]),
+        ("名前に / を含む（Google Drive）", vec!["2024/Q1"]),
+        ("名前に \\ を含む", vec!["a\\b"]),
+    ];
+    for (why, segments) in cases {
+        let location = RelativeLocation::new(segments.iter().map(|s| Arc::from(*s)).collect(), '/')
+            .expect("空でない所在");
+        let source =
+            TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
+                .remove(0)
+                .with_rel_dir(Some(&location));
         assert!(
-            srcs(&[("C:\\proj\\x.rs", rel)], &fs)[0].rel_dir.is_empty(),
-            "所在 {rel:?} は実名として使えないので宛先直下へ倒すべき"
+            source.rel_dir.is_empty(),
+            "{why}: 所在 {segments:?} は宛先でフォルダー名にできないので直下へ倒すべき"
         );
     }
 }

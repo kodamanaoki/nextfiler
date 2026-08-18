@@ -5,6 +5,7 @@ use super::models::{
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
+use crate::domain::file_system::RelativeLocation;
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::cloud_primitives::{
@@ -13,6 +14,7 @@ use crate::infrastructure::cloud_primitives::{
 use crate::infrastructure::rest_cloud_filesystem::{
     CloudHttp, CloudProvider, RestCloudFileSystem, sort_folders_first,
 };
+use crate::infrastructure::search_filesystem::CLOUD_LOCATION_SEPARATOR;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -189,7 +191,7 @@ impl CloudProvider for DropboxProvider {
 
         // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。
         let base_api_path = url_to_api_path(&base.to_string_lossy());
-        let mut locations: HashMap<String, Option<Arc<str>>> = HashMap::new();
+        let mut locations: HashMap<String, Option<RelativeLocation>> = HashMap::new();
         let items: Vec<FileItem> = r
             .matches
             .iter()
@@ -215,7 +217,9 @@ impl CloudProvider for DropboxProvider {
                                     &parent,
                                     self.name_equivalence(),
                                 );
-                                (!rel.is_empty()).then(|| Arc::from(rel.as_str()))
+                                // `path_display` 由来なので `/` で割るのは可逆——Dropbox は
+                                // 名前に `/` を許さない（#1645 の `RelativeLocation` を参照）。
+                                RelativeLocation::from_joined(&rel, CLOUD_LOCATION_SEPARATOR)
                             })
                             .clone()
                     });

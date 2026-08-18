@@ -37,7 +37,11 @@ type SelectionTarget = (
 
 /// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在)`（#1645）。
 /// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
-type SelectionEntry = (PathBuf, String, Option<std::sync::Arc<str>>);
+type SelectionEntry = (
+    PathBuf,
+    String,
+    Option<crate::domain::file_system::RelativeLocation>,
+);
 
 /// インラインリネーム（#899）の開始判断。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1409,7 +1413,7 @@ impl FileOperationController {
         sources
             .into_iter()
             .zip(items)
-            .map(|(source, (_, _, rel))| source.with_rel_dir(rel.as_deref()))
+            .map(|(source, (_, _, rel))| source.with_rel_dir(rel.as_ref()))
             .collect()
     }
 
@@ -5590,7 +5594,9 @@ mod tests {
                 .unwrap_or_default();
             lv.model_items.lock().unwrap().push(
                 FileItem::new(name, PathBuf::from(*path), FileType::File, 0, None, 0)
-                    .with_relative_dir(rel.map(std::sync::Arc::from)),
+                    .with_relative_dir(rel.and_then(|r| {
+                        crate::domain::file_system::RelativeLocation::from_joined(r, '\\')
+                    })),
             );
             lv.checked_indices.lock().unwrap().push(i as i32);
         }

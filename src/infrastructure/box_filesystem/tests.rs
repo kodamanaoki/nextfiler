@@ -1122,7 +1122,7 @@ fn search_results_carry_their_location_relative_to_the_base() {
         .map(|i| {
             (
                 i.name.clone(),
-                i.relative_dir.as_ref().map(|r| r.to_string()),
+                i.relative_dir.as_ref().map(|r| r.display().to_string()),
             )
         })
         .collect();

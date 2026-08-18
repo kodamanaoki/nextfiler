@@ -129,6 +129,7 @@ pub fn evaluate_drop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::RelativeLocation;
     use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -139,6 +140,11 @@ mod tests {
 
     fn read_only_fs() -> Arc<dyn FileSystem> {
         Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])))
+    }
+
+    /// 一覧が載せた所在（ローカル検索の区切りは `\`）。
+    fn rel(joined: &str) -> RelativeLocation {
+        RelativeLocation::from_joined(joined, '\\').expect("空でない所在")
     }
 
     /// 全項目が同一 FS の source 列。
@@ -213,7 +219,7 @@ mod tests {
         let fs = mock_fs();
         let sources: Vec<TransferSource> = srcs(&["C:\\foo\\a.txt"], &fs)
             .into_iter()
-            .map(|s| s.with_rel_dir(Some("src\\a")))
+            .map(|s| s.with_rel_dir(Some(&rel("src\\a"))))
             .collect();
         assert_eq!(sources[0].rel_dir, vec!["src", "a"]);
         assert!(!is_redundant_transfer(
@@ -233,7 +239,7 @@ mod tests {
         let fs = mock_fs();
         let sources: Vec<TransferSource> = srcs(&["C:\\src\\a\\x.txt"], &fs)
             .into_iter()
-            .map(|s| s.with_rel_dir(Some("a")))
+            .map(|s| s.with_rel_dir(Some(&rel("a"))))
             .collect();
         assert!(is_redundant_transfer(
             &sources,
@@ -249,7 +255,7 @@ mod tests {
         let fs = mock_fs();
         let mut sources: Vec<TransferSource> = srcs(&["C:\\src\\a\\x.txt"], &fs)
             .into_iter()
-            .map(|s| s.with_rel_dir(Some("a")))
+            .map(|s| s.with_rel_dir(Some(&rel("a"))))
             .collect();
         // 起点直下の項目は宛先直下へ入るので、こちらは実際に動く（親は `C:\src\b`）。
         sources.extend(srcs(&["C:\\src\\b\\y.txt"], &fs));

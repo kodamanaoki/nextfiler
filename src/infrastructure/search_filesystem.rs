@@ -32,8 +32,8 @@
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem,
-    VecSink, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, RelativeLocation,
+    ShellActionFileSystem, VecSink, WritableFileSystem,
 };
 use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
 use crate::domain::virtual_path::{
@@ -80,18 +80,10 @@ fn location_separator(base: &VirtualPath) -> char {
     }
 }
 
-/// 所在の相対表示パスへ 1 段下のフォルダー名を足す（#1303）。`parent` が空（＝検索起点）
-/// なら `name` そのもの。
-///
-/// **パスとして結合しない。** 組み立てるのは表示用の名前チェーンで、フラット id の
-/// クラウド FS では項目の `path`（`gdrive://{id}`）と階層構造がそもそも一致しない。
-fn join_location(parent: &str, name: &str, separator: char) -> String {
-    if parent.is_empty() {
-        name.to_string()
-    } else {
-        format!("{parent}{separator}{name}")
-    }
-}
+// 所在へ 1 段下のフォルダー名を足すのは [`RelativeLocation::child`]（#1303 / #1645）。
+// かつてはここで表示用の文字列を連結していたが、**連結した文字列は区切りで割り戻せない**
+// ——名前に区切りを置ける FS（Google Drive）で階層再現の宛先を取り違えるため、所在は
+// セグメント列として持ち回り、表示用の値はそこから導く形へ移した。
 
 /// 一致項目を集める手段（#1301）。委譲（書き込み・シェル・外部オープン・読み取り）は
 /// どちらでも同じなので、変わるのは検索ロケーション自身を列挙するときだけ。
@@ -212,10 +204,14 @@ impl SearchFileSystem {
     /// `is_root` のとき（検索起点 base 自身）の列挙エラーは呼び出し元へ伝播し、
     /// 配下のエラー（アクセス拒否等）は黙ってスキップして走査を続ける。
     ///
-    /// `rel` は検索起点から見た `dir` の相対表示パス（起点自身は空）。このフレームから流す
+    /// `rel` は検索起点から見た `dir` の所在（起点自身は `None`）。このフレームから流す
     /// 項目すべてに [`FileItem::relative_dir`] として載せ、「場所」列（#653 / #1303）の
-    /// テキストにする。**所在は降りてきた道から組む。** 項目の `path` から復元する形にすると、
+    /// テキストと、階層再現コピー（#1645）の宛先サブフォルダーになる。
+    /// **所在は降りてきた道から組む。** 項目の `path` から復元する形にすると、
     /// フラット id のクラウド FS（`gdrive://{id}`）では親を辿れず列が出せない。
+    ///
+    /// **名前は連結せずセグメントのまま積む**（#1645）。連結してから区切りで割り直す形は、
+    /// 名前に区切りを置ける FS（Google Drive）で境界を失う。
     ///
     /// 戻り値は「`dir` が**実質空**か」（#941）。実質空 ＝ ファイルを 1 つも含まず、含む
     /// サブフォルダーがすべて実質空。空フォルダー条件が無いときも値は返るが使われない。
@@ -224,7 +220,7 @@ impl SearchFileSystem {
     fn walk(
         &self,
         dir: &Path,
-        rel: &str,
+        rel: Option<&RelativeLocation>,
         matcher: &SearchMatcher<'_>,
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
@@ -246,9 +242,9 @@ impl SearchFileSystem {
 
         let empty_only = matcher.empty_folders_only();
         let content_needle = matcher.content_needle();
-        // このフレームの項目が共有する所在（#1303）。フォルダーごとに 1 本だけ確保し、
-        // 同じフォルダーで見つかった項目は Arc を複製して指す。起点直下は `None`。
-        let rel_arc: Option<Arc<str>> = (!rel.is_empty()).then(|| Arc::from(rel));
+        // このフレームの項目が共有する所在（#1303）。フォルダーごとに 1 本だけ作り、
+        // 同じフォルダーで見つかった項目は内部の Arc を複製して指す。起点直下は `None`。
+        let rel_arc: Option<RelativeLocation> = rel.cloned();
         let mut matches: Vec<FileItem> = Vec::new();
         let mut subdirs: Vec<FileItem> = Vec::new();
         // 自身が実質空になり得ないと確定させる要因（ファイル・reparse point の存在）。
@@ -309,8 +305,15 @@ impl SearchFileSystem {
         // になる。自身も空なら親へ判断を委ね、ここでは列挙しない（親ごと削除されるため）。
         let mut empty_children: Vec<FileItem> = Vec::new();
         for subdir in subdirs {
-            let child_rel = join_location(rel, &subdir.name, self.separator);
-            if self.walk(&subdir.path, &child_rel, matcher, sink, cancel, false)? {
+            let child_rel = RelativeLocation::child(rel, &subdir.name, self.separator);
+            if self.walk(
+                &subdir.path,
+                child_rel.as_ref(),
+                matcher,
+                sink,
+                cancel,
+                false,
+            )? {
                 empty_children.push(subdir);
             } else {
                 all_children_empty = false;
@@ -410,7 +413,7 @@ impl FileSystem for SearchFileSystem {
             // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
             // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
             SearchStrategy::Walk => {
-                self.walk(&self.base_path, "", &matcher, sink, cancel, true)?;
+                self.walk(&self.base_path, None, &matcher, sink, cancel, true)?;
                 Ok(())
             }
         }
@@ -1790,6 +1793,87 @@ mod tests {
 
     // ─── 結果項目の所在＝「場所」列（#1303）───────────────────────────────
 
+    /// パスごとの列挙を仕込める基底 FS。ローカルでは作れない名前（区切りを含む等）で
+    /// 走査を試すために使う。
+    struct WalkMock {
+        listings: std::collections::HashMap<PathBuf, Vec<FileItem>>,
+    }
+
+    impl FileSystem for WalkMock {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            if let Some(items) = self.listings.get(path) {
+                sink.push_batch(items.clone());
+            }
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _path: &Path) -> Result<FileItem, AppError> {
+            Err(AppError::PathNotFound(String::new()))
+        }
+    }
+
+    /// **区切りを含むフォルダー名でも所在の段が割れない**（#1645 レビュー）。
+    ///
+    /// Google Drive はフォルダー名に `/` を置ける。所在を「区切りで連結した 1 本の文字列」で
+    /// 運んでいた頃は、`2024/Q1` という 1 つのフォルダーが階層再現コピーで `2024` → `Q1` の
+    /// 2 段として作られた——しかも割った各片は実名として妥当なので、後段の検査でも気付けない。
+    /// 走査はセグメントのまま積むので、ここは 1 段のままでなければならない。
+    #[test]
+    fn a_folder_name_containing_the_separator_stays_one_segment() {
+        let root = PathBuf::from("gdrive://root");
+        let sub = PathBuf::from("gdrive://sub");
+        let mut listings = std::collections::HashMap::new();
+        listings.insert(
+            root.clone(),
+            vec![FileItem::new(
+                "2024/Q1".to_string(),
+                sub.clone(),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )],
+        );
+        listings.insert(
+            sub,
+            vec![FileItem::new(
+                "report.txt".to_string(),
+                PathBuf::from("gdrive://file"),
+                FileType::File,
+                0,
+                None,
+                0,
+            )],
+        );
+
+        let fs = SearchFileSystem::new(
+            Arc::new(WalkMock { listings }),
+            root,
+            SearchQuery::new("report"),
+            CLOUD_LOCATION_SEPARATOR,
+        );
+        let hits = collect_directory(&fs, &search_url()).unwrap();
+        assert_eq!(hits.len(), 1, "配下のファイルが 1 件見つかるべき");
+        let location = hits[0].relative_dir.as_ref().expect("所在を持つ");
+        assert_eq!(
+            location.segments().len(),
+            1,
+            "区切りを含む名前でも 1 段（割れると別の場所へ配置される）"
+        );
+        assert_eq!(location.segments()[0].as_ref(), "2024/Q1");
+        assert_eq!(location.display(), "2024/Q1", "表示は名前そのもの");
+    }
+
     /// 結果を `(名前, 所在)` の組で名前昇順に集める。所在は [`FileItem::relative_dir`]。
     fn found_locations(fs: &dyn FileSystem) -> Vec<(String, Option<String>)> {
         let mut rows: Vec<(String, Option<String>)> = collect_directory(fs, &search_url())
@@ -1798,7 +1882,7 @@ mod tests {
             .map(|i| {
                 (
                     i.name.clone(),
-                    i.relative_dir.as_ref().map(|r| r.to_string()),
+                    i.relative_dir.as_ref().map(|r| r.display().to_string()),
                 )
             })
             .collect();

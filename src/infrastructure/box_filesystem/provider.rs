@@ -2,11 +2,12 @@ use super::models::{
     BoxEntry, BoxFolderItems, BoxSearchResults, BoxUploadResult, BoxUploadSession, ROOT_ID,
 };
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::domain::file_system::{FileItem, NameEquivalence};
+use crate::domain::file_system::{FileItem, NameEquivalence, RelativeLocation};
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
+use crate::infrastructure::search_filesystem::CLOUD_LOCATION_SEPARATOR;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -219,19 +220,23 @@ async fn get_box_folder(http: &CloudHttp<'_>, id: &str) -> Result<BoxEntry, AppE
 ///
 /// 起点 id が見つからない場合（`ancestor_folder_ids` の外から返った等）は、チェーン全体を
 /// ルートから繋いだものを所在にする。相対にはできないが「どこにあるか」は正しく伝わる。
-fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<Arc<str>> {
+/// **名前をそのままセグメントとして渡す**（#1645）。`path_collection` は名前が既に離散して
+/// いるので、連結してから割り直す必要がない——連結した文字列を割る形は、名前に区切りを含める
+/// FS で境界を失う（[`RelativeLocation`] を参照）。
+fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocation> {
     let entries = &entry.path_collection.as_ref()?.entries;
     let start = entries
         .iter()
         .position(|p| p.id == base_id)
         .map(|i| i + 1)
         .unwrap_or(0);
-    let names: Vec<&str> = entries[start.min(entries.len())..]
+    let names: Vec<Arc<str>> = entries[start.min(entries.len())..]
         .iter()
         .map(|p| p.name.as_str())
         .filter(|n| !n.is_empty())
+        .map(Arc::from)
         .collect();
-    (!names.is_empty()).then(|| Arc::from(names.join("/").as_str()))
+    RelativeLocation::new(names, CLOUD_LOCATION_SEPARATOR)
 }
 
 /// Box 固有点を実装する provider。

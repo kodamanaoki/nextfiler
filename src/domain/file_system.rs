@@ -151,6 +151,82 @@ pub struct ProgressInfo {
     pub byte_scope: ByteProgressScope,
 }
 
+/// 再帰列挙の起点から見た、その項目の所在フォルダー（#1303）。
+///
+/// # なぜセグメント列を正にするのか（#1645）
+///
+/// 表示だけなら区切りで連結した 1 本の文字列で足りるが、**階層再現コピーはこの値で宛先に
+/// フォルダーを作る**ので、境界がどこだったかを後から復元できなければならない。連結した
+/// 文字列を区切りで割り直す形は、**名前に区切りを含められる FS で壊れる**——Google Drive は
+/// フォルダー名に `/` を置けるので、`2024/Q1` という 1 つのフォルダーが `2024` → `Q1` の
+/// 2 段として作られ、しかも割った各片は実名として妥当なので検査でも気付けない。
+///
+/// そこで**セグメント列を正**とし、表示用の文字列はそこから導く。2 つを別々に持たせないのは、
+/// 片方だけ更新される形を作らないため（#1727 の「対を数える」）。
+#[derive(Debug, Clone)]
+pub struct RelativeLocation {
+    segments: Arc<[Arc<str>]>,
+    /// [`segments`](Self::segments) を区切りで連結した表示用の値。「場所」列（#653）が
+    /// 1 行ごとに組み直さずに済むよう保持する。
+    display: Arc<str>,
+}
+
+impl RelativeLocation {
+    /// 起点から降りてきた**名前の列**から作る。空なら `None`（＝所在は起点そのもの）。
+    ///
+    /// 走査で階層を降りる列挙（[`SearchFileSystem`] / Box の祖先チェーン）はこちらを使う。
+    /// 名前がそのまま届くので、区切りを含む名前でも境界を失わない。
+    ///
+    /// [`SearchFileSystem`]: crate::infrastructure::search_filesystem::SearchFileSystem
+    pub fn new(segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
+        if segments.is_empty() {
+            return None;
+        }
+        let display: String = segments
+            .iter()
+            .map(|s| s.as_ref())
+            .collect::<Vec<_>>()
+            .join(&separator.to_string());
+        Some(Self {
+            segments: Arc::from(segments),
+            display: Arc::from(display),
+        })
+    }
+
+    /// この所在の下へ 1 段降りた所在を作る（走査が階層を降りるときに使う）。
+    pub fn child(parent: Option<&Self>, name: &str, separator: char) -> Option<Self> {
+        let mut segments: Vec<Arc<str>> = parent.map(|p| p.segments.to_vec()).unwrap_or_default();
+        segments.push(Arc::from(name));
+        Self::new(segments, separator)
+    }
+
+    /// **区切りで連結済みの文字列**から作る。空（または区切りだけ）なら `None`。
+    ///
+    /// 使ってよいのは、**名前にその区切りを含められないと分かっている FS だけ**——サーバーが
+    /// 返すパス（Dropbox の `path_display` / Graph の item path）由来の経路がこれに当たる。
+    /// どちらの API も名前に `/` を許さないので、`/` で割るのは可逆である。名前に区切りを
+    /// 置ける FS（Google Drive）でこれを使ってはならない。境界を復元できず、
+    /// [`new`](Self::new) が防いでいる取り違えがそのまま戻る。
+    pub fn from_joined(joined: &str, separator: char) -> Option<Self> {
+        let segments: Vec<Arc<str>> = joined
+            .split(separator)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from)
+            .collect();
+        Self::new(segments, separator)
+    }
+
+    /// 所在を構成するフォルダー名の列（起点に近い順）。**空にはならない**。
+    pub fn segments(&self) -> &[Arc<str>] {
+        &self.segments
+    }
+
+    /// 「場所」列（#653）へ出す表示用の値。
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileItem {
     pub name: String,
@@ -176,19 +252,21 @@ pub struct FileItem {
     /// 生で載せると [`is_hidden`](Self::is_hidden) が誤判定してごみ箱の一覧が丸ごと消えた
     /// （#1564）。変換は各 FS 実装の責任。
     pub attributes: u32,
-    /// **再帰列挙の起点から見た、この項目の所在フォルダーの相対表示パス**（#1303）。
+    /// **再帰列挙の起点から見た、この項目の所在フォルダー**（#1303）。
     ///
     /// 起点直下の項目と、起点＝表示フォルダーである通常の一覧では `None`。検索結果
-    /// （`search://`）の「場所」列（#653）はこの値をそのまま表示する。
+    /// （`search://`）の「場所」列（#653）は
+    /// [`RelativeLocation::display`] を表示し、階層再現コピー（#1645）は
+    /// [`RelativeLocation::segments`] で宛先にフォルダーを作る。
     ///
     /// **所在を決めるのは列挙する側**という契約にしてある。項目の `path` から親を辿る
     /// 復元は、フラット id のクラウド FS（`gdrive://{id}` / `box://{id}`）では原理的に
     /// できない——id から親へ遡る手段が無い。走査は降りてきた道を知っているので、そこで
     /// 名前チェーンを組むほうが全 FS で同じ 1 本の経路になる。
     ///
-    /// フォルダー単位で 1 本作って同じフォルダーの全項目で共有できるよう `Arc<str>` にして
+    /// フォルダー単位で 1 本作って同じフォルダーの全項目で共有できるよう内部を `Arc` にして
     /// ある（大量ヒットでも確保がヒット件数でなくフォルダー数で済む）。
-    pub relative_dir: Option<Arc<str>>,
+    pub relative_dir: Option<RelativeLocation>,
 }
 
 impl FileItem {
@@ -213,8 +291,9 @@ impl FileItem {
     }
 
     /// 所在フォルダー [`relative_dir`](Self::relative_dir) を載せる（#1303）。再帰列挙
-    /// （`SearchFileSystem` の走査）だけが呼ぶ。`rel` は同じフォルダーの全項目で使い回す。
-    pub fn with_relative_dir(mut self, rel: Option<Arc<str>>) -> Self {
+    /// （`SearchFileSystem` の走査）と、サーバーサイド検索を持つ FS だけが呼ぶ。
+    /// `rel` は同じフォルダーの全項目で使い回す。
+    pub fn with_relative_dir(mut self, rel: Option<RelativeLocation>) -> Self {
         self.relative_dir = rel;
         self
     }
@@ -673,18 +752,19 @@ impl TransferSource {
     }
 
     /// 一覧が載せた所在（[`FileItem::relative_dir`]）を、宛先の下に切るサブフォルダーとして
-    /// 載せる（#1645）。`None` / 空文字なら宛先直下のまま。
+    /// 載せる（#1645）。`None` なら宛先直下のまま。
     ///
-    /// **区切りは `/` と `\` の両方で割る。** 所在は列挙側が FS ごとの区切りで組んだ**表示用の
-    /// 文字列**で、ローカルは `\`・クラウドは `/` になる。
+    /// **受け取るのは [`RelativeLocation`] であって表示用の文字列ではない。** 連結済みの文字列を
+    /// 区切りで割り直すと、名前に区切りを置ける FS（Google Drive）で境界を取り違える
+    /// ——理由は [`RelativeLocation`] の説明にある。
     ///
     /// セグメントに [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
-    /// を満たさない綴りが 1 つでもあれば**所在ごと捨てて宛先直下へ置く**。所在は名前を連ねて
-    /// 組むため、名前に区切りや `:` を許す FS（Google Drive 等）では宛先の外や代替データ
-    /// ストリーム（`report.pdf:x`）を指す綴りになりうる。半端に整形して**別の場所へ書く**より、
-    /// 従来どおりの配置へ倒して同名衝突を上書き確認へ委ねるほうが安全側になる。
-    pub fn with_rel_dir(mut self, rel: Option<&str>) -> Self {
-        self.rel_dir = rel.map(split_rel_dir).unwrap_or_default();
+    /// を満たさない綴りが 1 つでもあれば**所在ごと捨てて宛先直下へ置く**。名前に `:` や区切りを
+    /// 許す FS から来た所在は、宛先ではフォルダー名にできない（`report.pdf:x` は代替データ
+    /// ストリーム、`a/b` は 2 段）。半端に整形して**別の場所へ書く**より、従来どおりの配置へ
+    /// 倒して同名衝突を上書き確認へ委ねるほうが安全側になる。
+    pub fn with_rel_dir(mut self, rel: Option<&RelativeLocation>) -> Self {
+        self.rel_dir = rel.map(placement_segments).unwrap_or_default();
         self
     }
 
@@ -705,19 +785,22 @@ impl TransferSource {
     }
 }
 
-/// 所在文字列をセグメント列へ割る（[`TransferSource::with_rel_dir`] の実体）。
+/// 所在を宛先で切るサブフォルダー列へ直す（[`TransferSource::with_rel_dir`] の実体）。
 ///
-/// 1 つでも実名として使えないセグメントがあれば空を返す（＝宛先直下）。
-fn split_rel_dir(rel: &str) -> Vec<String> {
-    let segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-    if segments
+/// 1 つでも宛先で実名にできないセグメントがあれば空を返す（＝宛先直下）。
+fn placement_segments(rel: &RelativeLocation) -> Vec<String> {
+    if rel
+        .segments()
         .iter()
         .any(|s| !crate::domain::fs_boundary_path::is_plain_child_name(s))
     {
-        log::warn!("所在 {rel:?} に実名として使えないセグメントがあるため宛先直下へ置く");
+        log::warn!(
+            "所在 {:?} に宛先で実名にできないセグメントがあるため宛先直下へ置く",
+            rel.display()
+        );
         return Vec::new();
     }
-    segments.into_iter().map(str::to_string).collect()
+    rel.segments().iter().map(|s| s.to_string()).collect()
 }
 
 impl std::fmt::Debug for TransferSource {
@@ -1243,6 +1326,64 @@ pub trait CompressibleFileSystem: Send + Sync {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // ---- 所在（RelativeLocation, #1303 / #1645）----
+
+    /// 表示用の値はセグメント列から導く。区切りは基底で決まる（ローカル `\` / クラウド `/`）。
+    #[test]
+    fn a_location_renders_its_segments_with_the_separator() {
+        let local = RelativeLocation::new(vec![Arc::from("src"), Arc::from("a")], '\\')
+            .expect("空でない所在");
+        assert_eq!(local.display(), "src\\a");
+        assert_eq!(local.segments(), [Arc::from("src"), Arc::from("a")]);
+
+        let cloud = RelativeLocation::new(vec![Arc::from("Work"), Arc::from("Sub")], '/')
+            .expect("空でない");
+        assert_eq!(cloud.display(), "Work/Sub");
+    }
+
+    /// 空のセグメント列は「所在＝起点そのもの」。`None` で表す（「場所」列は空欄）。
+    #[test]
+    fn an_empty_location_is_none() {
+        assert!(RelativeLocation::new(Vec::new(), '/').is_none());
+        assert!(RelativeLocation::from_joined("", '/').is_none());
+        assert!(RelativeLocation::from_joined("///", '/').is_none());
+    }
+
+    /// **名前に区切りが入っていても境界を失わない**（#1645 レビュー）。
+    ///
+    /// Google Drive はフォルダー名に `/` を置ける。`new` は名前を 1 セグメントとして受け取るので
+    /// `segments()` は 1 件のまま——ここが 2 件になると、階層再現が元と別の場所へ書く。
+    /// 表示用の値だけは区切りと見分けが付かなくなるが、それは表示の限界であって配置には効かない。
+    #[test]
+    fn a_segment_may_contain_the_separator_without_splitting() {
+        let location =
+            RelativeLocation::new(vec![Arc::from("2024/Q1")], '/').expect("空でない所在");
+        assert_eq!(location.segments().len(), 1);
+        assert_eq!(location.segments()[0].as_ref(), "2024/Q1");
+        assert_eq!(location.display(), "2024/Q1");
+    }
+
+    /// [`RelativeLocation::child`] は 1 段だけ足す。走査が階層を降りるときの唯一の作り方。
+    #[test]
+    fn child_appends_one_segment() {
+        let root = RelativeLocation::child(None, "src", '\\').expect("空でない所在");
+        assert_eq!(root.segments(), [Arc::from("src")]);
+        let nested = RelativeLocation::child(Some(&root), "a", '\\').expect("空でない所在");
+        assert_eq!(nested.segments(), [Arc::from("src"), Arc::from("a")]);
+        assert_eq!(nested.display(), "src\\a");
+        // 親は変わらない（フォルダーごとに 1 本作って共有する使い方の前提）。
+        assert_eq!(root.segments().len(), 1);
+    }
+
+    /// [`RelativeLocation::from_joined`] は連結済みの文字列を割る。**区切りを名前に含められない
+    /// FS 専用**（Dropbox の `path_display` / Graph の item path）で、そこでは可逆。
+    #[test]
+    fn from_joined_splits_a_server_path() {
+        let location = RelativeLocation::from_joined("Work/Sub", '/').expect("空でない所在");
+        assert_eq!(location.segments(), [Arc::from("Work"), Arc::from("Sub")]);
+        assert_eq!(location.display(), "Work/Sub");
+    }
 
     #[test]
     fn file_item_is_hidden_reflects_attribute_bit() {

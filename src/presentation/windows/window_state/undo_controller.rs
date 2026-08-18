@@ -1961,7 +1961,9 @@ mod tests {
                 fs: fs.clone(),
                 rel_dir: Vec::new(),
             }
-            .with_rel_dir(Some("src\\a")),
+            .with_rel_dir(
+                crate::domain::file_system::RelativeLocation::from_joined("src\\a", '\\').as_ref(),
+            ),
             TransferSource {
                 path: PathBuf::from("C:\\proj\\top.txt"),
                 name: "top.txt".to_string(),
