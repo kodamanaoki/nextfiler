@@ -129,3 +129,58 @@ async fn check_graph_response_wraps_error_body_with_context() {
         other => panic!("make_err が指定した variant で返るべき: {:?}", other),
     }
 }
+
+// ─── driveItem の日時（#1748）────────────────────────────────────────────
+
+/// `createdDateTime` を JSON から復元し、`lastModifiedDateTime` と**別々に**解釈すること。
+///
+/// 2 つを取り違えた実装（`created := last_modified`）は、同じ時刻を申告する応答では
+/// 値の一致で緑になってしまう。フィクスチャは意図的に別の時刻にしてある。
+#[test]
+fn graph_item_parses_created_and_modified_independently() {
+    let gi: GraphItem = serde_json::from_str(
+        r#"{"name":"memo.txt","size":7,
+             "lastModifiedDateTime":"2026-01-02T03:04:05Z",
+             "createdDateTime":"2025-11-05T09:02:03Z"}"#,
+    )
+    .expect("driveItem を復元できるべき");
+
+    let created = gi.created_time().expect("作成日時を解釈できるべき");
+    let modified = gi.last_modified_time().expect("更新日時を解釈できるべき");
+    assert_eq!(
+        created,
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_333_323)
+    );
+    assert_eq!(
+        modified,
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_767_323_045)
+    );
+    assert_ne!(created, modified, "作成日時と更新日時は別々に解決すべき");
+}
+
+/// `createdDateTime` を返さない応答でもデシリアライズは通り、作成日時は `None` になる。
+///
+/// アップロードや copy の応答は最小限のフィールドしか返さない。ここで必須にすると、
+/// 作成日時とは無関係の経路が丸ごと壊れる。
+#[test]
+fn graph_item_without_created_date_time_deserializes_to_none() {
+    let gi: GraphItem = serde_json::from_str(
+        r#"{"name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-02T03:04:05Z"}"#,
+    )
+    .expect("createdDateTime が無くても復元できるべき");
+
+    assert_eq!(gi.created_time(), None);
+    assert!(gi.last_modified_time().is_some());
+}
+
+/// 解釈できない日時文字列は `None`（項目ごと捨てたりはしない）。
+#[test]
+fn graph_item_rejects_unparsable_created_date_time() {
+    let gi: GraphItem = serde_json::from_str(
+        r#"{"name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-02T03:04:05Z",
+             "createdDateTime":"not a date"}"#,
+    )
+    .expect("復元自体は通るべき");
+
+    assert_eq!(gi.created_time(), None);
+}

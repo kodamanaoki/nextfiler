@@ -147,7 +147,7 @@ pub struct ItemRoles {
     /// 更新日時列のテキスト。`ParentDir` は空、未取得は `<unknown>`。
     pub modified_text: String,
     /// 作成日時列のテキスト（#1500）。書式は `modified_text` と同じ。`ParentDir` は空。
-    /// **作成日時を供給しない FS（クラウド・書庫・SFTP 等）では常に `<unknown>`** になる。
+    /// **作成日時を供給しない FS（S3・SFTP/FTP・書庫・Dropbox 等）では常に `<unknown>`** になる。
     pub created_text: String,
     /// 場所列のテキスト（#653）。検索結果（`search://`）表示時のみ、各項目の所在フォルダーを
     /// 検索起点 `base` 基準の相対パスで表す。通常のディレクトリ一覧・ツリーでは常に空。
@@ -1994,7 +1994,7 @@ mod tests {
     }
 
     /// 作成日時を供給しない FS（全件 `None`）でも全順序が壊れず、名前タイブレークだけが
-    /// 効いた並びになること（#1500）。クラウド・書庫でヘッダーを押したときの挙動。
+    /// 効いた並びになること（#1500）。書庫・S3・SFTP でヘッダーを押したときの挙動。
     #[test]
     fn sort_by_created_time_falls_back_to_name_when_unsupplied() {
         let bare = |name: &str| {

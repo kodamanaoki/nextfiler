@@ -20,6 +20,9 @@ pub struct DriveFile {
     pub size: u64,
     #[serde(rename = "modifiedTime", default)]
     pub modified_time: Option<String>,
+    /// 作成日時（#1748）。`fields=` に `createdTime` を含めて要求したときだけ返る。
+    #[serde(rename = "createdTime", default)]
+    pub created_time: Option<String>,
     #[serde(default)]
     pub parents: Vec<String>,
     /// ブラウザーで開くための URL（#858）。`fields` に含めて要求したときだけ返る。
@@ -44,6 +47,18 @@ pub struct FileListResponse {
     pub next_page_token: Option<String>,
 }
 
+/// Drive が返す RFC 3339 の日時を [`SystemTime`] へ変換する。
+///
+/// 更新日時と作成日時で**同じ 1 つの関数**を通す。片方だけ別の書き方をすると、綴りを
+/// 取り違えても値の形が同じで気付けない（#1748）。
+fn parse_drive_time(text: Option<&str>) -> Option<SystemTime> {
+    let dt = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
+    Some(
+        SystemTime::UNIX_EPOCH
+            + std::time::Duration::new(dt.timestamp().max(0) as u64, dt.timestamp_subsec_nanos()),
+    )
+}
+
 impl DriveFile {
     pub fn to_file_item(&self) -> FileItem {
         let file_type = if self.mime_type == FOLDER_MIME {
@@ -51,26 +66,15 @@ impl DriveFile {
         } else {
             FileType::File
         };
-        let last_modified = self
-            .modified_time
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| {
-                SystemTime::UNIX_EPOCH
-                    + std::time::Duration::new(
-                        dt.timestamp().max(0) as u64,
-                        dt.timestamp_subsec_nanos(),
-                    )
-            });
+        let last_modified = parse_drive_time(self.modified_time.as_deref());
+        let created = parse_drive_time(self.created_time.as_deref());
         FileItem {
             name: self.name.clone(),
             path: PathBuf::from(format!("gdrive://{}", self.id)),
             file_type,
             size: self.size,
             last_modified,
-            // 作成日時（#1500）は未供給。Drive API は `createdTime` を持つが `fields=` の要求と
-            // 応答パースを足す必要があり、クラウド各社ぶんまとめて別 Issue で埋める。
-            created: None,
+            created,
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,

@@ -87,6 +87,28 @@ NextFiler に**新しい種類のファイルシステム**（クラウド・接
 API 呼び出しを新たに増やしてまで載せてはならない**——列は既定非表示なので、払ったコストが
 誰にも使われないフォルダーのほうが多い。
 
+クラウド FS（#1748）は**既に投げている要求のフィールドを 1 つ増やすだけ**なので、この条件を
+満たす。Graph（OneDrive / SharePoint）は `createdDateTime` が driveItem の既定プロパティで、
+`$select` を付けていないため要求すら増えない。Google Drive は `fields=` に `createdTime`、Box は
+`fields=` に `created_at`、WebDAV は PROPFIND の要求プロパティに `DAV:creationdate` を足す。
+往復の回数はどれも変わらない。
+
+**供給しない FS はそう決まっている理由まで書く。** 「まだ実装していない」と「概念が無い」は
+どちらも列が `----` になるので、コードだけ見ても区別が付かない。
+
+| FS | 作成日時 | 理由 |
+| --- | --- | --- |
+| ローカル / SMB | ✅ | `WIN32_FIND_DATAW.ftCreationTime`（追加 I/O ゼロ） |
+| シェル名前空間 | ✅ | 既に開いているプロパティストアの `PKEY_DateCreated` |
+| OneDrive / SharePoint | ✅ | `createdDateTime`（driveItem の既定プロパティ） |
+| Google Drive | ✅ | `createdTime` |
+| Box | ✅ | `created_at`（`content_created_at` ではない。あちらは任意申告） |
+| WebDAV | ✅ | `DAV:creationdate`（RFC 4918 の**任意**プロパティ。未対応サーバーは 404 propstat で返すので `None`。**値に Unix エポックを詰めてくるサーバーがある**——Nextcloud 33 はコレクションがそれで、番兵として捨てないと全フォルダーが「1970/01/01」と表示される） |
+| S3 | ❌ | オブジェクトに作成日時の概念が無い（`LastModified` のみ） |
+| SFTP / FTP | ❌ | POSIX に作成日時が無い |
+| 書庫 | ❌ | 大半の形式が格納していない（`ArchiveEntry` にも無い） |
+| Dropbox | ❌ | メタデータに相当する項目が無い（`client_modified` は**クライアント側の更新日時**であって作成日時ではない） |
+
 **`FileItem::attributes` は Win32 の `FILE_ATTRIBUTE_*` のビット集合**である。相当する概念が無い
 FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない**。シェルの `SFGAO_*` は
 `SFGAO_CANMOVE == FILE_ATTRIBUTE_HIDDEN == 0x2` のようにビット値が衝突しており、生で載せると

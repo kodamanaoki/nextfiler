@@ -14,10 +14,10 @@ use std::time::SystemTime;
 /// Google Drive REST API v3 のベース URL。
 pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 
-/// 一覧・メタデータ取得で要求するフィールド。
-const FIELDS: &str = "id,name,mimeType,size,modifiedTime";
+/// 一覧・メタデータ取得で要求するフィールド。作成日時（#1748）は `createdTime` で返る。
+const FIELDS: &str = "id,name,mimeType,size,modifiedTime,createdTime";
 /// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
-const FIELDS_WITH_PARENTS: &str = "id,name,mimeType,size,modifiedTime,parents";
+const FIELDS_WITH_PARENTS: &str = "id,name,mimeType,size,modifiedTime,createdTime,parents";
 /// ブラウザーで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
 /// 必須で持つため、`webViewLink` だけを要求すると復元に失敗する。
 const FIELDS_WITH_WEB_VIEW_LINK: &str = "id,name,mimeType,webViewLink";
@@ -525,9 +525,9 @@ impl CloudProvider for GoogleDriveProvider {
         // 合成パスは有効な id にならず `exists` が常に false になるため、name フィルター
         // クエリで親フォルダー直下の同名アイテムを引き、その **実 id** を返す。判定手段を
         // 1 つに保つため探索そのものは非同期版の `find_existing` に持たせ、こちらはその
-        // 同期ラッパーにする（#1153）。要求フィールドが `files(id)` から一覧と同じ
-        // `files(id,name,mimeType,size,modifiedTime)` に増えるが、応答は `DriveFile` として
-        // そのまま復元できる（`files(id)` だけだと name/mimeType 欠落で復元できなかった）。
+        // 同期ラッパーにする（#1153）。要求フィールドが `files(id)` から一覧と同じ [`FIELDS`]
+        // に増えるが、応答は `DriveFile` としてそのまま復元できる（`files(id)` だけだと
+        // name/mimeType 欠落で復元できなかった）。
         block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);

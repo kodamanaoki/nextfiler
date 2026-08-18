@@ -27,6 +27,12 @@ pub struct DavEntry {
     pub content_length: u64,
     /// `<getlastmodified>`（RFC 1123 形式）を解釈した時刻。
     pub last_modified: Option<SystemTime>,
+    /// `<creationdate>`（RFC 4918 §15.1。ISO 8601 形式）を解釈した時刻（#1748）。
+    ///
+    /// **このプロパティは任意**で、対応していないサーバーは 404 の propstat に入れて返す
+    /// （その場合は `None` のまま＝作成日時列が `----`）。要求に足しても PROPFIND 全体が
+    /// 失敗しないことは実サーバーで確かめてある（`live_server_test` の「検証済みのサーバー」）。
+    pub created: Option<SystemTime>,
 }
 
 /// 解析中に注目しているテキスト要素。
@@ -36,6 +42,7 @@ enum Field {
     DisplayName,
     ContentLength,
     LastModified,
+    CreationDate,
     Status,
 }
 
@@ -46,6 +53,7 @@ struct PendingProps {
     is_collection: bool,
     content_length: Option<u64>,
     last_modified: Option<SystemTime>,
+    created: Option<SystemTime>,
     /// `<status>` が 2xx か（既定は true。`<status>` を返さないサーバーの値を捨てないため）。
     ok: bool,
 }
@@ -89,6 +97,20 @@ fn parse_http_date(text: &str) -> Option<SystemTime> {
         // 1970 年より前は扱わない（表示上の意味が薄く、SystemTime 減算の失敗を避ける）。
         None
     }
+}
+
+/// `<creationdate>` を [`SystemTime`] へ変換する（#1748）。
+///
+/// **Unix エポック（`1970-01-01T00:00:00Z`）は「値なし」として捨てる。** Nextcloud は
+/// コレクションの作成日時を持たないが `creationdate` 自体は返し、値にエポックを入れてくる
+/// （実測 2026-08-18、Nextcloud 33: 一覧のフォルダー 4 件すべて）。そのまま採ると全フォルダーの
+/// 作成日時が「1970/01/01」と表示され、実際の日時のように見えてしまう。番兵であって作成日時では
+/// ないので `None`（列は `----`）にする。
+///
+/// 更新日時（`getlastmodified`）側は従来の解釈のままにしてある。こちらは値を持たないときに
+/// プロパティごと返さないサーバーが普通で、エポックを詰める実装を実測していない。
+fn parse_creation_date(text: &str) -> Option<SystemTime> {
+    parse_http_date(text).filter(|t| *t != UNIX_EPOCH)
 }
 
 /// マルチステータス XML を [`DavEntry`] の並びへ解析する。
@@ -142,6 +164,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                     "displayname" => field = Some(Field::DisplayName),
                     "getcontentlength" => field = Some(Field::ContentLength),
                     "getlastmodified" => field = Some(Field::LastModified),
+                    "creationdate" => field = Some(Field::CreationDate),
                     "status" => field = Some(Field::Status),
                     _ => {}
                 }
@@ -185,6 +208,11 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                             p.last_modified = parse_http_date(&text);
                         }
                     }
+                    Field::CreationDate => {
+                        if let Some(p) = props.as_mut() {
+                            p.created = parse_creation_date(&text);
+                        }
+                    }
                     Field::Status => {
                         if let Some(p) = props.as_mut() {
                             p.ok = status_line_is_ok(&text);
@@ -212,6 +240,9 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                             }
                             if let Some(mtime) = p.last_modified {
                                 en.last_modified = Some(mtime);
+                            }
+                            if let Some(ctime) = p.created {
+                                en.created = Some(ctime);
                             }
                         }
                     }
@@ -261,6 +292,7 @@ mod tests {
         <d:resourcetype/>
         <d:getcontentlength>52428</d:getcontentlength>
         <d:getlastmodified>Wed, 02 Jul 2025 08:30:00 GMT</d:getlastmodified>
+        <d:creationdate>2025-06-01T12:00:00Z</d:creationdate>
         <d:displayname>report.pdf</d:displayname>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
@@ -284,6 +316,113 @@ mod tests {
         assert!(!file.is_collection);
         assert_eq!(file.content_length, 52428);
         assert_eq!(file.display_name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn test_parses_creation_date_separately_from_last_modified() {
+        // 作成日時（#1748）。**更新日時とは別の時刻**を申告するフィクスチャにしてある——
+        // 同値だと `created := last_modified` の取り違えが値の一致で緑になる。
+        let entries = parse_multistatus(NEXTCLOUD_XML).unwrap();
+        let file = &entries[1];
+        assert_eq!(
+            file.created,
+            Some(UNIX_EPOCH + Duration::from_secs(1_748_779_200)),
+            "creationdate を作成日時として採るべき"
+        );
+        assert_eq!(
+            file.last_modified,
+            Some(UNIX_EPOCH + Duration::from_secs(1_751_445_000)),
+            "更新日時は従来どおり getlastmodified"
+        );
+        assert_ne!(
+            file.created, file.last_modified,
+            "作成日時と更新日時は別々に解決すべき"
+        );
+    }
+
+    /// Nextcloud は**コレクションの作成日時を持たないのに `creationdate` は返す**。値は
+    /// Unix エポックで、そのまま採ると全フォルダーが「1970/01/01」と表示される（実測
+    /// 2026-08-18、Nextcloud 33）。番兵として捨て、`----` になること。
+    ///
+    /// 本文は実サーバーの応答から起こしてある（`oc:` 拡張プロパティ混じり・`d:` 接頭）。
+    #[test]
+    fn test_epoch_creationdate_is_treated_as_no_value() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Documents/</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype><d:collection/></d:resourcetype>
+        <d:getlastmodified>Mon, 21 Jul 2025 12:32:52 GMT</d:getlastmodified>
+        <d:creationdate>1970-01-01T00:00:00+00:00</d:creationdate>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/alice/Readme.md</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>136</d:getcontentlength>
+        <d:getlastmodified>Mon, 21 Jul 2025 12:32:51 GMT</d:getlastmodified>
+        <d:creationdate>2025-07-21T12:32:51+00:00</d:creationdate>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(
+            entries[0].created, None,
+            "エポックの creationdate は値なし扱い（列は `----`）"
+        );
+        assert!(
+            entries[0].last_modified.is_some(),
+            "更新日時は従来どおり取れる（作成日時を捨てても巻き添えにしない）"
+        );
+        assert!(
+            entries[1].created.is_some(),
+            "実日時を返す項目は従来どおり採る"
+        );
+    }
+
+    /// エポックの 1 秒後は実際の日時として採る（番兵の判定を広げすぎない）。
+    #[test]
+    fn test_one_second_after_epoch_is_kept() {
+        let xml = r#"<multistatus xmlns="DAV:"><response>
+            <href>/dav/a.txt</href>
+            <propstat><prop><creationdate>1970-01-01T00:00:01Z</creationdate></prop>
+            <status>HTTP/1.1 200 OK</status></propstat>
+        </response></multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(
+            entries[0].created,
+            Some(UNIX_EPOCH + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn test_server_without_creationdate_leaves_created_none() {
+        // `creationdate` は RFC 4918 の任意プロパティ。対応していないサーバーはそれだけを
+        // 404 の propstat へ入れて返す。**他のプロパティは無傷**で、作成日時だけが `None`
+        // （＝列が `----`）になること。要求に足したせいで一覧が壊れてはならない。
+        let xml = r#"<multistatus xmlns="DAV:"><response>
+            <href>/dav/a.txt</href>
+            <propstat><prop>
+                <resourcetype/>
+                <getcontentlength>9</getcontentlength>
+                <getlastmodified>Tue, 01 Jul 2025 10:00:00 GMT</getlastmodified>
+            </prop><status>HTTP/1.1 200 OK</status></propstat>
+            <propstat><prop><creationdate/></prop>
+            <status>HTTP/1.1 404 Not Found</status></propstat>
+        </response></multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].created, None, "未対応サーバーでは None");
+        assert_eq!(entries[0].content_length, 9, "他のプロパティは無傷");
+        assert!(entries[0].last_modified.is_some(), "更新日時も無傷");
     }
 
     #[test]

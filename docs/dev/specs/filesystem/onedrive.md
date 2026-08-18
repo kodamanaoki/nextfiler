@@ -243,6 +243,7 @@ SharePoint 上の OneDrive for Business フォルダーの「リンクのコピ�
 | `size` | `size` | バイト数 |
 | `folder`（存在有無） | `file_type` | `Some` → `Directory`, `None` → `File` |
 | `lastModifiedDateTime` | `last_modified` | ISO 8601 → `SystemTime` 変換 |
+| `createdDateTime` | `created` | 作成日時（#1748）。ISO 8601 → `SystemTime` 変換。driveItem の既定プロパティで、`$select` を付けないため一覧・検索・単一取得のどれでも返る |
 | `webUrl` | `path` (PathBuf) | 子アイテムのパス。`None` の場合は `url_prefix + "/" + item_path + "/" + name` で構築 |
 
 **`..` アイテムの生成**: `item_path` が空（ドライブルート）でない場合、一覧の先頭に `FileType::ParentDir` の `..` アイテムを自動追加する。

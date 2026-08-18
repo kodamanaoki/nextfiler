@@ -69,8 +69,8 @@ pub const SIZE: ColumnId = ColumnId("size");
 pub const TYPE: ColumnId = ColumnId("type");
 /// 更新日時列（`ItemRoles.modified_text`）。
 pub const MODIFIED: ColumnId = ColumnId("modified");
-/// 作成日時列（`ItemRoles.created_text`, #1500）。値は列挙から同期的に引けるが、**供給する FS が
-/// ローカルとシェル名前空間に限られる**ため既定非表示。
+/// 作成日時列（`ItemRoles.created_text`, #1500）。値は列挙から同期的に引けるが、**概念を持たず
+/// 供給できない FS がある**ため既定非表示（S3・SFTP/FTP・書庫・Dropbox。#1748）。
 pub const CREATED: ColumnId = ColumnId("created");
 /// クラウド同期状態列（#1105）。値は非同期のロール解決（`RoleKind::SyncStatus`）で埋まるため
 /// `ItemRoles` には対応フィールドが無い。既定非表示。
@@ -138,8 +138,8 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: Some(SortRole::CreatedTime),
         value: |r| &r.created_text,
         toggleable: true,
-        // 既定では出さない。Explorer / Files も「作成日時」は既定非表示で、供給する FS が
-        // 限られる（クラウド・書庫では `----` にしかならない）ぶん既定に置く価値が薄い。
+        // 既定では出さない。Explorer / Files も「作成日時」は既定非表示で、供給できない FS が
+        // ある（S3・SFTP/FTP・書庫・Dropbox では `----` にしかならない）ぶん既定に置く価値が薄い。
         default_visible: false,
         // 値は列挙結果（`FileItem.created`）から同期的に引ける。非同期解決の経路は通らない。
         resolved_role: None,

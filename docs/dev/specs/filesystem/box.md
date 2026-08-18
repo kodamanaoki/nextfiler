@@ -33,7 +33,7 @@ REST API レスポンスのデシリアライズに使用する内部 serde 型�
 
 | 型 | 用途 |
 | --- | --- |
-| `BoxEntry` | ファイル/フォルダーのメタデータ（`type`, `id`, `name`, `size`, `modified_at`, `parent`） |
+| `BoxEntry` | ファイル/フォルダーのメタデータ（`type`, `id`, `name`, `size`, `modified_at`, `created_at`, `parent`） |
 | `BoxFolderItems` | `{ "entries": [...], "total_count", "offset", "limit" }` の一覧レスポンス |
 | `BoxUploadResult` | simple upload の `{ "entries": [file] }` レスポンス |
 | `BoxUploadSession` | chunked upload セッション（`id`, `part_size`, `session_endpoints`） |
@@ -196,10 +196,10 @@ Box/フォルダー1            # 人間可読の表示パス（resolve_cloud_di
 ### 4.1 一覧の取得
 
 ```text
-GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at&limit=1000&offset={offset}
+GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at,created_at&limit=1000&offset={offset}
 ```
 
-- `fields`: `id,name,type,size,modified_at`
+- `fields`: `id,name,type,size,modified_at,created_at`
 - `limit=1000`（Box の上限）
 
 ### 4.2 レスポンスのマッピング
@@ -210,6 +210,7 @@ GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at&limit=1000&o
 | `size` | `size` | バイト数（フォルダー等は省略され `0`） |
 | `type` | `file_type` | `"folder"` → `Directory`、その他 → `File` |
 | `modified_at` | `last_modified` | RFC 3339（オフセット付き）→ `SystemTime` 変換 |
+| `created_at` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。**`content_created_at` ではない**（あちらはアップロード時にクライアントが申告した元ファイルの作成日時で、申告が無ければ `null`）|
 | `id` | `path` (PathBuf) | `box://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
 
 > [!NOTE]

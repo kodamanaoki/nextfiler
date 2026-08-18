@@ -14,6 +14,7 @@ use mockito::{Matcher, Server};
 use provider::{BoxProvider, extract_file_id};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 // ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
@@ -57,18 +58,21 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "0",
         write_parent_id: "0",
         list: ListPageFixture {
-            url_pattern: r"^/folders/0/items",
+            // `created_at` を要求していることまで URL で縛る（#1748）。
+            url_pattern: r"^/folders/0/items\?fields=[^&]*created_at",
             body: r#"{
                 "total_count": 2,
                 "offset": 0,
                 "limit": 1000,
                 "entries": [
                     {"type":"folder","id":"11","name":"docs","size":0,"modified_at":"2024-01-02T03:04:05-08:00"},
-                    {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2024-01-02T03:04:05-08:00"}
+                    {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2024-01-02T03:04:05-08:00","created_at":"2023-11-05T01:02:03-08:00"}
                 ]
             }"#,
             // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z
             file_modified_epoch: 1_704_193_445,
+            // 2023-11-05T01:02:03-08:00 = 2023-11-05T09:02:03Z（更新日時とは別の時刻）
+            file_created_epoch: 1_699_174_923,
         },
         pagination: PaginationFixture {
             // total_count がページ件数を超える間、offset を進めて取りに行く。
@@ -946,14 +950,18 @@ fn search_scopes_to_the_base_folder_by_name_only() {
         .mock(
             "GET",
             Matcher::Regex(
-                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&".to_string(),
+                // `created_at`（#1748）を要求していることまで縛る。mockito は `fields=` を
+                // 解釈せず本文をそのまま返すので、URL 側で見ないと要求を落としても緑になる。
+                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&fields=[^&]*created_at"
+                    .to_string(),
             ),
         )
         .with_status(200)
         .with_body(
             r#"{"entries": [
                  {"type": "file", "id": "22", "name": "report.txt", "size": 42,
-                  "modified_at": "2026-01-02T03:04:05+00:00"}
+                  "modified_at": "2026-01-02T03:04:05+00:00",
+                  "created_at": "2025-11-05T09:02:03+00:00"}
                ], "total_count": 1, "offset": 0}"#,
         )
         .expect(1)
@@ -974,6 +982,15 @@ fn search_scopes_to_the_base_folder_by_name_only() {
     assert_eq!(sink.items[0].name, "report.txt");
     // 結果のパスは `box://{id}`。裸 id のままだと再帰列挙や外部オープンが繋がらない。
     assert_eq!(sink.items[0].path, PathBuf::from("box://22"));
+    // 検索結果にも作成日時が載る（#1748）。「場所」列と同じく `search://` で見える。
+    assert_eq!(
+        sink.items[0].created,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_333_323))
+    );
+    assert_ne!(
+        sink.items[0].created, sink.items[0].last_modified,
+        "作成日時と更新日時は別々に解決すべき"
+    );
 }
 
 /// `content:` を指定したときだけ `file_content` を対象に加える。

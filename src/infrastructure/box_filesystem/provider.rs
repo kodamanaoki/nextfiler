@@ -19,16 +19,16 @@ pub const BASE_URL: &str = "https://api.box.com/2.0";
 const UPLOAD_BASE_URL: &str = "https://upload.box.com/api/2.0";
 
 /// 一覧・メタデータ取得で要求するフィールド。
-const ITEM_FIELDS: &str = "id,name,type,size,modified_at";
+const ITEM_FIELDS: &str = "id,name,type,size,modified_at,created_at";
 /// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
-const FIELDS_WITH_PARENT: &str = "id,name,type,size,modified_at,parent";
+const FIELDS_WITH_PARENT: &str = "id,name,type,size,modified_at,created_at,parent";
 /// 1 ページあたりの取得件数（Box の上限）。
 const PAGE_LIMIT: u64 = 1000;
 /// 検索（#1301）で要求するフィールド。
 ///
 /// 一覧と違い **`path_collection` を足す**。検索は任意の深さから項目を返すので、
 /// 「場所」列（#1303）に出す所在を `parent` 1 段だけでは組み立てられない。
-const SEARCH_FIELDS: &str = "id,name,type,size,modified_at,path_collection";
+const SEARCH_FIELDS: &str = "id,name,type,size,modified_at,created_at,path_collection";
 
 /// 検索（#1301）の 1 ページあたり取得件数。`/search` の上限は 200 で、一覧の 1000 より小さい。
 const SEARCH_PAGE_LIMIT: u64 = 200;

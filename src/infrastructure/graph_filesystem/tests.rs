@@ -620,6 +620,44 @@ fn open_read_surfaces_error_status_on_first_read() {
     );
 }
 
+// ─── 作成日時（#1748）─────────────────────────────────────────────────────
+
+/// 単一項目取得も `createdDateTime` を載せること。一覧・検索と 3 経路そろえないと、
+/// プロパティ表示やナビゲーション直後の 1 件だけ作成日時が欠ける。
+#[tokio::test]
+async fn get_item_supplies_created_time_separately_from_modified() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", "/drives/testdrive/root:/folder/a.txt")
+        .with_status(200)
+        .with_body(
+            r#"{"id": "1", "name": "a.txt", "size": 7,
+                 "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                 "createdDateTime": "2025-11-05T09:02:03Z"}"#,
+        )
+        .create_async()
+        .await;
+
+    let fs = test_fs(&server.url());
+    let item = fs
+        .get_item_async(&target())
+        .await
+        .expect("単一項目取得は成功するべき");
+
+    assert_eq!(
+        item.created,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_333_323))
+    );
+    assert_eq!(
+        item.last_modified,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_767_323_045))
+    );
+    assert_ne!(
+        item.created, item.last_modified,
+        "作成日時と更新日時は別々に解決すべき"
+    );
+}
+
 // ─── サーバーサイド検索（#1301）──────────────────────────────────────────
 
 /// フィクスチャが申告する更新時刻（`2026-01-02T03:04:05Z`）の UNIX 秒。
@@ -630,9 +668,14 @@ fn search_hit(name: &str, parent: &str) -> String {
     format!(
         r#"{{"id": "1", "name": "{name}", "size": 7,
              "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+             "createdDateTime": "2025-11-05T09:02:03Z",
              "parentReference": {{ "path": "{parent}" }}}}"#
     )
 }
+
+/// [`search_hit`] が申告する作成時刻（`2025-11-05T09:02:03Z`）の UNIX 秒（#1748）。
+/// [`HIT_MODIFIED_EPOCH`] とは**別の時刻**にしてある。
+const HIT_CREATED_EPOCH: u64 = 1_762_333_323;
 
 /// 検索は `…/root:/{item_path}:/search(q='…')` を叩く。
 ///
@@ -679,6 +722,15 @@ fn search_requests_the_subtree_endpoint() {
     assert_eq!(
         sink.items[0].last_modified,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(HIT_MODIFIED_EPOCH))
+    );
+    // 作成日時（#1748）。`$select` を付けていないので既定プロパティとして返る。
+    assert_eq!(
+        sink.items[0].created,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(HIT_CREATED_EPOCH))
+    );
+    assert_ne!(
+        sink.items[0].created, sink.items[0].last_modified,
+        "作成日時と更新日時は別々に解決すべき"
     );
 }
 

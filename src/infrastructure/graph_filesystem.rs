@@ -333,9 +333,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     FileType::File
                 };
 
-                let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
-                    .ok()
-                    .map(SystemTime::from);
+                let last_modified = gi.last_modified_time();
+                let created = gi.created_time();
 
                 let new_item_path = if item_path.is_empty() {
                     gi.name.clone()
@@ -343,14 +342,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     format!("{}/{}", item_path, gi.name)
                 };
 
-                items.push(FileItem::new(
-                    gi.name,
-                    P::build_result_path(&ctx, &new_item_path),
-                    file_type,
-                    gi.size,
-                    last_modified,
-                    0,
-                ));
+                items.push(
+                    FileItem::new(
+                        gi.name,
+                        P::build_result_path(&ctx, &new_item_path),
+                        file_type,
+                        gi.size,
+                        last_modified,
+                        0,
+                    )
+                    .with_created(created),
+                );
             }
 
             next_url = json.next_link;
@@ -453,9 +455,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             } else {
                 FileType::File
             };
-            let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
-                .ok()
-                .map(SystemTime::from);
+            let last_modified = gi.last_modified_time();
+            let created = gi.created_time();
             let relative_dir = locations
                 .entry(parent_item_path.clone())
                 .or_insert_with(|| {
@@ -471,6 +472,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .clone();
             items.push(
                 FileItem::new(gi.name, path, file_type, gi.size, last_modified, 0)
+                    .with_created(created)
                     .with_relative_dir(relative_dir),
             );
         }
@@ -620,9 +622,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             FileType::File
         };
 
-        let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
-            .ok()
-            .map(SystemTime::from);
+        let last_modified = gi.last_modified_time();
+        let created = gi.created_time();
 
         Ok(FileItem::new(
             gi.name,
@@ -631,7 +632,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             gi.size,
             last_modified,
             0,
-        ))
+        )
+        .with_created(created))
     }
 
     // ─── exists ──────────────────────────────────────────────────────────
