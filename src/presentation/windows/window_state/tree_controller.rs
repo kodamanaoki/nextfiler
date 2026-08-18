@@ -2226,6 +2226,29 @@ impl TreeController {
         Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
+    /// そのノードが「ピン留め」セクション（`pinned://`, #657）直下のピンノードか。
+    ///
+    /// **判定は vpath でなく構造で行う**。ピンノードの `item_map` が持つのは参照先の実 vpath
+    /// なので、同じフォルダーが実階層にも現れていると vpath だけでは区別できない。「`pinned://`
+    /// セクションの子か」で見れば、クラウドサービスのルートをピン留めした場合も取り違えない。
+    ///
+    /// **右クリックメニュー（「ピン留めを解除」の掲出）と削除（#1755）が共有する 1 か所**。
+    /// 同型の規則を 2 か所に持つと、片方を直した時点でもう片方が取り残される（#1753）。
+    pub fn is_pinned_section_node(state: &WindowState, node: NodeHandle) -> bool {
+        let pinned_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        ));
+        let Some(h_pinned) = Self::find_tree_item_by_virtual_path(state, &pinned_root) else {
+            return false;
+        };
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.node_children(h_pinned).contains(&node))
+    }
+
     /// 「ピン留め」セクション（`pinned://`, #657）から `pin_path`（正規 URL）一致のピンノードを
     /// 差分削除する。`add_pin_to_tree` と同じく `rebuild_tree_roots` を使わずツリー全体の
     /// 展開状態・現在の選択を保つ（`remove_child` は選択ノードを維持したまま再描画する）。
@@ -3681,6 +3704,139 @@ mod tests {
                 *expected,
                 "{why}"
             );
+        }
+    }
+
+    // ---- ピンノードの構造判定と削除 (#1755) ---------------------------------
+
+    /// 「ピン留め」セクション直下の 1 件と、実階層の同じフォルダーを持つツリーを作る（#1755）。
+    ///
+    /// 返り値: `(state, ピン管理, ダイアログ観測, セクション見出し, ピンノード, 実階層ノード)`。
+    /// ピン留めしているのと同じフォルダーが実階層にも見えている——`item_map` の vpath は
+    /// **どちらも同じ**なので、区別できるのは構造だけ、という状況を作る。
+    #[allow(clippy::type_complexity)]
+    fn pinned_and_real_tree() -> (
+        WindowState,
+        Arc<crate::application::pinned_folder_manager::PinnedFolderManager>,
+        Arc<crate::tests::mocks::MockDialogService>,
+        NodeHandle,
+        NodeHandle,
+        NodeHandle,
+    ) {
+        use crate::application::pinned_folder_manager::PinnedFolderManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        use crate::tests::mocks::MockDialogService;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(PINNED_ROOT_PATH),
+                (
+                    VirtualPath::Physical(PathBuf::from("C:\\dir")),
+                    dir_item("C:\\dir"),
+                ),
+            ],
+        );
+        let pinned = expand_and_load(&mut state, roots[0], vec![dir_item("C:\\dir\\sub")]);
+        let real = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\dir\\sub")]);
+
+        let mgr = Arc::new(PinnedFolderManager::new());
+        mgr.load_state(&["C:\\dir\\sub".to_string()]);
+        state
+            .services
+            .cloud_fs
+            .set_pinned_folder_manager(mgr.clone());
+        let dialogs = Arc::new(MockDialogService::new());
+        state.services.dialog_service = dialogs.clone();
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::TreeView;
+
+        (state, mgr, dialogs, roots[0], pinned[0], real[0])
+    }
+
+    /// ピンノードの判定は**構造**（`pinned://` セクション直下か）で行う（#1755）。
+    ///
+    /// `item_map` の vpath は参照先の実 vpath なので、同じフォルダーが実階層にも現れていると
+    /// vpath だけでは区別できない。[`renamable_selected_tree_node_rejects_pinned_entry`] と
+    /// 同じ 3 ケースを、右クリックメニューと削除が共有する述語の側で固定する（#1753）。
+    #[test]
+    fn is_pinned_section_node_distinguishes_the_record_from_the_real_folder() {
+        let (state, _mgr, _dialogs, section, pinned, real) = pinned_and_real_tree();
+
+        // (ノード, ピンノードか, 説明)
+        let cases: &[(NodeHandle, bool, &str)] = &[
+            (pinned, true, "ピン留めセクション直下はピンノード"),
+            (real, false, "実階層の同じフォルダーはピンノードではない"),
+            (section, false, "セクション見出し自身はピンノードではない"),
+        ];
+        for (node, expected, why) in cases {
+            assert_eq!(
+                TreeController::is_pinned_section_node(&state, *node),
+                *expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// ツリーのピンノードの `Delete` は**ピン留めの解除**で、参照先の実フォルダーは消さない
+    /// （#1755）。実階層の同じフォルダーを選んでいるときは従来どおり実体の削除へ進む。
+    ///
+    /// 修正前は前者も実体の削除へ進んでいた（`get_tree_selected_vpath` が返すのは参照先の実
+    /// vpath で、そこから実 FS が解決され読み取り専用ガードも通過する）。リネームは
+    /// `is_renamable_tree_node` で同じ取り違えを除外済みで、削除だけが取りこぼしていた。
+    #[test]
+    fn deleting_a_pinned_tree_node_unpins_while_the_real_folder_still_deletes() {
+        use windows::Win32::Foundation::HWND;
+
+        // (選択するノードの取り方, ピンが残るか, 確認ダイアログに出る名前, 説明)
+        type Pick = fn(NodeHandle, NodeHandle) -> NodeHandle;
+        let cases: &[(Pick, bool, &[&str], &str)] = &[
+            (
+                |pinned, _real| pinned,
+                false,
+                &[],
+                "ピンノードは解除だけ——実体の削除の確認も出さない",
+            ),
+            (
+                |_pinned, real| real,
+                true,
+                &["sub"],
+                "実階層の同じフォルダーは従来どおり実体の削除",
+            ),
+        ];
+
+        for (pick, pin_remains, confirmed, why) in cases {
+            let (mut state, mgr, dialogs, _section, pinned, real) = pinned_and_real_tree();
+            dialogs
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .push_back(true);
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .unwrap()
+                .select_node(pick(pinned, real));
+
+            crate::presentation::windows::window_state::FileOperationController::handle_delete_paths(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+            );
+
+            // 先に確認ダイアログを見る——「削除しますか」に答えさせた時点で、実体を消す道へ
+            // 入っている（修正前のピンノードはここへ来ていた）。
+            assert_eq!(
+                *dialogs.delete_confirm_names.lock().unwrap(),
+                confirmed
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>(),
+                "確認ダイアログ: {why}"
+            );
+            assert_eq!(!mgr.to_vec().is_empty(), *pin_remains, "ピンの残り: {why}");
         }
     }
 

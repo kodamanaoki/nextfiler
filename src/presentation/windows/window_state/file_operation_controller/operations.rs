@@ -645,6 +645,13 @@ impl FileOperationController {
             Self::delete_recycle_bin_selection(state, window);
             return;
         }
+        // ピンは**登録レコード**で、参照先のフォルダーではない（#1755）。`pinned://` 一覧の行と
+        // ツリーのピンノードを消すのは、そのレコードを消すこと——実体には触らない。
+        // **通常削除も恒久削除もここへ来る**（レコードに「恒久」という段階は無い）。
+        if Self::unpin_selection_if_pin_record(state) {
+            LayoutController::restore_focus(state);
+            return;
+        }
         let Some((items, active_fs)) = Self::selection_operation_target(state) else {
             LayoutController::restore_focus(state);
             return;
@@ -666,6 +673,68 @@ impl FileOperationController {
             && state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
                 .get_current_path()
                 .is_recycle_bin()
+    }
+
+    /// 削除の対象が「ピンというレコード」なら解除して真を返す（#1755）。
+    ///
+    /// 真を返したら**実体の削除へは進ませない**。解除できた件数は見ない——既に消えている
+    /// ピンを選んでいた（一覧が古い）ときに実フォルダーの削除へ落ちてはいけないので、
+    /// 分岐は「対象がレコードか」だけで決める。
+    ///
+    /// 参照先に触れないので、読み取り専用ガードも確認ダイアログも Undo 履歴も通らない。
+    /// 解除は `^`（トグル）と同じくすぐ戻せるもので、Explorer のクイックアクセスもピン外しに
+    /// 確認を出さない。
+    fn unpin_selection_if_pin_record(state: &mut WindowState) -> bool {
+        let Some(paths) = Self::pin_record_selection(state) else {
+            return false;
+        };
+        Self::unpin_paths(state, &paths);
+        true
+    }
+
+    /// 選択が「ピンというレコード」なら、その正規 URL 群を返す（#1755）。
+    ///
+    /// 対象は 2 つ——`pinned://` 一覧の選択（複数可）と、ツリーの「ピン留め」セクション直下の
+    /// ノード。**実階層に現れる同じフォルダーは対象外**で、そちらは従来どおり実体の削除。
+    /// ツリー側の判定は右クリックの「ピン留めを解除」と同じ述語を共有する（#1753）。
+    ///
+    /// 空の `Vec` は「レコードだが対象が無い」（選択なし）で、`None`（レコードではない）とは
+    /// 意味が違う。
+    fn pin_record_selection(state: &WindowState) -> Option<Vec<String>> {
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::ListView => {
+                let idx = state.ui.pane_manager.active_pane_index();
+                let current = state.ui.pane_manager.panes[idx].get_current_path();
+                if !crate::presentation::utils::is_pinned_root(current) {
+                    return None;
+                }
+                // 正規 URL の導出はメニューのラベル判定（`focused_dir_canonical_url`）と同じ
+                // [`item_canonical_url`] に乗せる——表示（「ピン留めを解除」と出るか）と動作を
+                // 同じソースから決める。
+                Some(
+                    state.ui.pane_manager.panes[idx]
+                        .get_selected_file_items()
+                        .iter()
+                        .filter_map(|item| {
+                            crate::application::navigator::item_canonical_url(current, item)
+                        })
+                        .collect(),
+                )
+            }
+            FocusedPane::TreeView => {
+                let node = state
+                    .ui
+                    .tree_view_state
+                    .view
+                    .as_ref()
+                    .and_then(|tv| tv.selected_node())?;
+                if !TreeController::is_pinned_section_node(state, node) {
+                    return None;
+                }
+                let vpath = state.ui.tree_view_state.item_map.get(&node)?;
+                Some(vec![vpath.to_canonical_url()])
+            }
+        }
     }
 
     /// ごみ箱の選択項目を恒久削除する（#1600）。
@@ -5427,6 +5496,76 @@ mod tests {
             None,
             "合成一覧の戻し先は一意に定まらない（`pinned://` を返してはならない）"
         );
+    }
+
+    /// `pinned://` 一覧を開いて `pins` を全選択し、ピン管理とダイアログ観測を据えた状態（#1755）。
+    fn pinned_listing_state(
+        pins: &[&str],
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::application::pinned_folder_manager::PinnedFolderManager>,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+    ) {
+        use crate::application::pinned_folder_manager::PinnedFolderManager;
+        use crate::tests::mocks::{MockDialogService, MockFileSystem};
+        use std::sync::Arc;
+
+        let mut state = pinned_source_state_with(Arc::new(MockFileSystem::new(vec![])), pins, None);
+        let mgr = Arc::new(PinnedFolderManager::new());
+        // `load_state` は各文字列を正規 URL へ揃える（config 読み込みと同じ経路）。
+        mgr.load_state(&pins.iter().map(|p| (*p).to_string()).collect::<Vec<_>>());
+        state
+            .services
+            .cloud_fs
+            .set_pinned_folder_manager(mgr.clone());
+        let dialogs = Arc::new(MockDialogService::new());
+        state.services.dialog_service = dialogs.clone();
+        (state, mgr, dialogs)
+    }
+
+    /// `pinned://` 一覧の行は「ピン」という登録レコードで、参照先のフォルダーではない（#1755）。
+    ///
+    /// 複数選択の `Delete` は選んだピンを**全部**解除し、実体の削除へは進まない。**恒久削除
+    /// （`Shift+Delete`）も同じ**——レコードに「恒久」という段階は無い。
+    ///
+    /// 「進まない」の観測点は**確認ダイアログ**にする。出ていれば「削除しますか」に答えさせた
+    /// 末に実体を消す道へ入っている（ジョブの有無だけを見ると、確認で止まった場合と区別できない）。
+    #[test]
+    fn deleting_in_the_pinned_listing_unpins_instead_of_deleting_the_folders() {
+        use windows::Win32::Foundation::HWND;
+
+        for permanent in [false, true] {
+            let (mut state, mgr, dialogs) = pinned_listing_state(&[LOCAL_PIN, CLOUD_PIN]);
+            // 確認が出たら「はい」と答える。出ないことを主張するテストだが、答えを用意して
+            // おかないと「既定の false で止まっただけ」と区別できない。
+            dialogs
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .push_back(true);
+
+            if permanent {
+                FileOperationController::handle_delete_paths_permanently(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                );
+            } else {
+                FileOperationController::handle_delete_paths(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                );
+            }
+
+            assert!(
+                mgr.to_vec().is_empty(),
+                "選んだピンは全部解除される（permanent={permanent}）: {:?}",
+                mgr.to_vec()
+            );
+            assert!(
+                dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+                "実体の削除の確認を出してはいけない（permanent={permanent}）"
+            );
+        }
     }
 
     /// リネーム確定は「改名後の名前」を対象ペインのタブへ積む（#1049）。完了後の再列挙で

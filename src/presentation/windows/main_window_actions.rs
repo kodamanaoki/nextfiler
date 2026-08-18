@@ -7,7 +7,7 @@ use crate::presentation::windows::window_state::{
     ArchiveEncodingController, FileOperationController, WindowState,
 };
 use crate::presentation::windows::window_state::{
-    MacroTarget, NavigationController, PaneLifecycleController, StatusUiController,
+    MacroTarget, NavigationController, PaneLifecycleController, StatusUiController, TreeController,
     UserCommandController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -908,15 +908,8 @@ impl MainWindowActions {
 
                     // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
                     // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
-                    let is_pin_node = tv.root_nodes().iter().any(|&r| {
-                        state
-                            .ui
-                            .tree_view_state
-                            .item_map
-                            .get(&r)
-                            .is_some_and(crate::presentation::utils::is_pinned_root)
-                            && tv.node_children(r).contains(&node)
-                    });
+                    // 削除（#1755）と同じ述語を共有する（#1753）。
+                    let is_pin_node = TreeController::is_pinned_section_node(state, node);
 
                     // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
                     // ノード構造に依るのでここで解決する。

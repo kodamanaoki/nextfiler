@@ -57,17 +57,36 @@ impl FileOperationController {
         let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
             return;
         };
-        let path_str = vpath.to_canonical_url();
+        Self::unpin_paths(state, &[vpath.to_canonical_url()]);
+    }
+
+    /// 指定パス群（正規 URL）のピン留めを解除し、解除できた件数を返す（#1755）。
+    ///
+    /// 解除の**唯一の実行点**。右クリックの「ピン留めを解除」・`^` のトグル・`pinned://` 一覧と
+    /// ツリーのピンノードの `Delete` が、いずれもここへ合流する。後始末（config 即保存・
+    /// ジャンプリスト・ツリー差分・一覧とホームの追従・トースト）は 1 つずつしか無い。
+    ///
+    /// 実体には触れない。ピンは**登録レコード**で、参照先のフォルダーではない——Explorer の
+    /// クイックアクセスもピン項目に `削除` verb を持たず「ピン留めを外す」だけを出す（実測）。
+    pub(super) fn unpin_paths(state: &mut WindowState, paths: &[String]) -> usize {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
-            return;
+            return 0;
         };
-        if mgr.remove(&path_str) {
-            persist_pins(state);
-            publish_jump_list(state);
-            TreeController::remove_pin_from_tree(state, &path_str);
-            refresh_pinned_listings(state);
-            show_pin_toast(state, false);
+        // 解除できたものだけを後始末の対象にする（既に消えているピンでツリーを触らない）。
+        let removed: Vec<String> = paths.iter().filter(|p| mgr.remove(p)).cloned().collect();
+        if removed.is_empty() {
+            return 0;
         }
+        persist_pins(state);
+        publish_jump_list(state);
+        // ツリー全体を再構築せず、ピン留めセクションのノードだけ差分更新する
+        // （現在の選択・他セクションの展開状態を保つ, #657）。
+        for path_str in &removed {
+            TreeController::remove_pin_from_tree(state, path_str);
+        }
+        refresh_pinned_listings(state);
+        show_unpin_toast(state, removed.len());
+        removed.len()
     }
 
     /// 指定パス（正規 URL）のピン留めをトグルし、config 保存・ツリー差分反映・toast まで行う。
@@ -75,23 +94,16 @@ impl FileOperationController {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
             return;
         };
-        let added = !mgr.contains(&path_str);
-        if added {
-            mgr.add(path_str.clone());
-        } else {
-            mgr.remove(&path_str);
+        if mgr.contains(&path_str) {
+            Self::unpin_paths(state, &[path_str]);
+            return;
         }
+        mgr.add(path_str.clone());
         persist_pins(state);
         publish_jump_list(state);
-        // ツリー全体を再構築せず、ピン留めセクションのノードだけ差分更新する
-        // （現在の選択・他セクションの展開状態を保つ, #657）。
-        if added {
-            TreeController::add_pin_to_tree(state, &path_str);
-        } else {
-            TreeController::remove_pin_from_tree(state, &path_str);
-        }
+        TreeController::add_pin_to_tree(state, &path_str);
         refresh_pinned_listings(state);
-        show_pin_toast(state, added);
+        show_pin_toast(state, true);
     }
 }
 
@@ -146,4 +158,19 @@ fn show_pin_toast(state: &mut WindowState, added: bool) {
         };
         toast.show(ToastOptions::success(key));
     }
+}
+
+/// 解除のトースト。複数件は件数を出す（`pinned://` 一覧では一度に何件でも解除できる, #1755）。
+fn show_unpin_toast(state: &mut WindowState, count: usize) {
+    use crate::presentation::components::toast_notification::ToastOptions;
+    if count > 1 {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::success(crate::fl!(
+                "toast-pinned-removed-count",
+                count = count
+            )));
+        }
+        return;
+    }
+    show_pin_toast(state, false);
 }
