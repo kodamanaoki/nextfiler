@@ -417,6 +417,10 @@ pub fn collect_directory(fs: &dyn FileSystem, path: &Path) -> Result<Vec<FileIte
 const MAX_DELEGATION_DEPTH: usize = 8;
 
 /// 同一性判定で実際に見る FS ＝ [`FileSystem::delegation_base`] を辿り切った先（#1763）。
+///
+/// 上限に当たったら**辿り切れていない**ので、返す値は「基底」ではなく途中のラッパーになる
+/// ＝ 同一性の答えが黙って狂う。実装の誤り（循環する `delegation_base`）でしか起きないため、
+/// リリースでは打ち切って進みつつ、デバッグでは落として気付けるようにする。
 fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
     let mut current = fs;
     for _ in 0..MAX_DELEGATION_DEPTH {
@@ -425,6 +429,10 @@ fn identity_base(fs: &dyn FileSystem) -> &dyn FileSystem {
             None => return current,
         }
     }
+    debug_assert!(
+        false,
+        "delegation_base が {MAX_DELEGATION_DEPTH} 段で終わらない（循環している疑い）"
+    );
     current
 }
 

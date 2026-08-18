@@ -17,7 +17,6 @@
 //! （基底が違えば別 FS）は `src/domain/file_system.rs` と
 //! `src/infrastructure/search_filesystem.rs` の単体テストが測っている。
 
-use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,19 +32,9 @@ const DELEGATED_CAPABILITIES: [&str; 3] = ["as_writable", "as_shell_actionable",
 /// 委譲ラッパーが基底を名乗るためのフック（`FileSystem::delegation_base`）。
 const IDENTITY_HOOK: &str = "fn delegation_base";
 
-/// 見つかるべき `impl FileSystem for …` の最低数。**解析が黙って空振りするのを防ぐ**ための
-/// 自己検査で、許可リストではない（名前を並べると、その名前を避けるだけで素通りする）。
-/// FS の実装は増えこそすれ、この数を割ることは無い。
-const MIN_IMPL_BLOCKS: usize = 10;
-
 #[test]
 fn every_delegating_filesystem_declares_its_identity_base() {
     let blocks = collect_impl_blocks();
-    assert!(
-        blocks.len() >= MIN_IMPL_BLOCKS,
-        "`impl FileSystem for …` を {} 個しか拾えていない（解析が壊れている疑い）",
-        blocks.len()
-    );
 
     let mut offenders = Vec::new();
     for block in &blocks {
@@ -73,6 +62,32 @@ fn every_delegating_filesystem_declares_its_identity_base() {
     );
 }
 
+/// 解析が **`impl` 行を 1 つも取りこぼしていない**ことを確かめる（#1763）。
+///
+/// 数を決め打ちにはしない（実装は増えるし、数だけ合わせても中身は保証されない）。
+/// 代わりに「`FileSystem for` を含む `impl` 行」を素朴に数え、切り出せた本文の数と**一致**する
+/// ことを要求する。ジェネリック（`impl<P: CloudProvider> FileSystem for …`）やパス修飾
+/// （`impl crate::domain::FileSystem for …`）といった**書き方の揺れで黙って見落とす**のを、
+/// この等式が止める。実際、最初の実装は正規表現でこの 2 形を落としていた。
+#[test]
+fn the_parser_sees_every_filesystem_impl_line() {
+    let mut header_lines = 0usize;
+    for file in rust_sources(Path::new(SRC_DIR)) {
+        let text = fs::read_to_string(&file).expect("ソースを読めること");
+        header_lines += text.lines().filter(|line| is_impl_header(line)).count();
+    }
+
+    assert_eq!(
+        collect_impl_blocks().len(),
+        header_lines,
+        "`impl … FileSystem for …` の行数と切り出せた本文の数が食い違う（解析の取りこぼし）"
+    );
+    assert!(
+        header_lines > 0,
+        "`impl FileSystem for` が 1 つも見つからない"
+    );
+}
+
 /// 委譲ラッパーが実在することを確かめる。0 件なら上のテストは何も見ていない（#1663 の
 /// 「常に真」を作らないための対）。
 #[test]
@@ -96,21 +111,61 @@ struct ImplBlock {
     body: String,
 }
 
-/// `impl FileSystem for <型> { … }` を切り出す。`impl FileSystem for` を含む行から
+/// `FileSystem` トレイトの実装ヘッダー行か。
+///
+/// 判定は**行の形だけ**で行い、正規表現は使わない。ジェネリック
+/// （`impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {`）とパス修飾
+/// （`impl crate::domain::FileSystem for ProbingFileSystem {`）が実在するため、
+/// `impl` の直後にトレイト名が来ることを前提にすると落ちる。
+///
+/// `WritableFileSystem` 等の**別トレイト**を拾わないよう、`FileSystem` の直前が
+/// 語を構成する文字でないことまで見る。
+fn is_impl_header(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("impl") {
+        return false;
+    }
+    trait_name_at(trimmed).is_some()
+}
+
+/// ヘッダー行の中で `FileSystem for ` が始まる位置（別トレイトの語尾なら `None`）。
+fn trait_name_at(line: &str) -> Option<usize> {
+    line.match_indices("FileSystem for ").find_map(|(at, _)| {
+        let preceded_by_word = line[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        (!preceded_by_word).then_some(at)
+    })
+}
+
+/// `impl … FileSystem for <型> { … }` を切り出す。ヘッダー行の後の最初の `{` から
 /// 対応する閉じ括弧までを本文とする。
 fn collect_impl_blocks() -> Vec<ImplBlock> {
-    let header = Regex::new(r"impl\s+FileSystem\s+for\s+([A-Za-z0-9_:<>' ,]+?)\s*\{").unwrap();
     let mut blocks = Vec::new();
     for file in rust_sources(Path::new(SRC_DIR)) {
         let text = fs::read_to_string(&file).expect("ソースを読めること");
-        for m in header.captures_iter(&text) {
-            let open = m.get(0).expect("マッチ全体").end() - 1;
+        let mut offset = 0usize;
+        for line in text.split_inclusive('\n') {
+            let line_start = offset;
+            offset += line.len();
+            let Some(at) = trait_name_at(line.trim_start()) else {
+                continue;
+            };
+            if !is_impl_header(line) {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            let after = line_start + indent + at + "FileSystem for ".len();
+            let Some(open) = text[after..].find('{').map(|i| after + i) else {
+                panic!("{}: `impl FileSystem` の本文が始まらない", file.display());
+            };
             let Some(body) = balanced_block(&text[open..]) else {
                 panic!("{}: `impl FileSystem` の括弧が閉じていない", file.display());
             };
             blocks.push(ImplBlock {
                 file: file.clone(),
-                type_name: m[1].trim().to_string(),
+                type_name: text[after..open].trim().to_string(),
                 body,
             });
         }

@@ -1148,9 +1148,10 @@ impl CompressibleFileSystem for MockFileSystem {
 /// 「同一 FS か」を見る述語（`is_same_filesystem` とその上に載る冗長ガード・自己/子孫判定・
 /// ネイティブ転送の振り分け）が、**ラッパー越しでも基底で答えるか**を測るために使う。
 ///
-/// 宣言するのは [`FileSystem::delegation_base`] と `as_writable` の委譲だけで、
-/// **「検索かどうか」をモック自身に見分けさせない**。モックが賢いと、被テスト側の判定を
-/// 外してもモックが肩代わりして緑になる。
+/// `SearchFileSystem` と同じく、読み取りと `as_writable` はそのまま基底へ流し、
+/// [`FileSystem::delegation_base`] で基底を名乗る。**それ以上のことはしない**
+/// ——「検索かどうか」をモック自身に見分けさせると、被テスト側の判定を外してもモックが
+/// 肩代わりして緑になる。
 pub struct MockDelegatingFs {
     base: Arc<dyn FileSystem>,
 }
