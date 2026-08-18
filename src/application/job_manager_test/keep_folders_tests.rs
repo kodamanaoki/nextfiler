@@ -8,7 +8,7 @@
 //! 相対階層の**中身**（一覧が載せた所在を写す）は presentation 側の責務なので、ここでは扱わない。
 
 use super::super::jobs::{distinct_src_fs_count, ensure_dest_subdir, group_transfer_items};
-use super::super::{CopyJob, FileJob, JobContext, MoveJob};
+use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferUndoInfo};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo, TransferSource};
 use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
@@ -44,6 +44,11 @@ fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource>
 
 /// ジョブを 1 件実行する（進捗 no-op・キャンセル無し・上書きは常に「上書き」）。
 fn run_job(job: impl FileJob) -> Result<(), AppError> {
+    run_job_capture(job).0
+}
+
+/// ジョブを実行し、結果と捕捉した `transfer_undo`（#560）の両方を返す。
+fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -54,7 +59,9 @@ fn run_job(job: impl FileJob) -> Result<(), AppError> {
         ui: &ui as &dyn JobUiDelegate,
         transfer_undo: std::cell::RefCell::new(None),
     };
-    job.execute(&ctx)
+    let res = job.execute(&ctx);
+    let undo = ctx.transfer_undo.borrow_mut().take();
+    (res, undo)
 }
 
 /// `fs` に記録された `CreateDir` のパス列（作成順）。
@@ -337,6 +344,80 @@ fn move_places_items_under_their_own_location() {
                 PathBuf::from("D:\\out\\src\\b")
             ),
         ]
+    );
+}
+
+/// 相対階層で割ってもグループは同一 FS で完結しているので、**転送は可逆のまま**（#1645）。
+///
+/// グループ数で「複数 FS にまたがったか」を数える実装だと、階層再現のコピーが常に非可逆に
+/// なり、直後の `Z`（Undo）が一つ前の無関係な操作を取り消す。捕捉した宛先は所在ごとの
+/// サブフォルダーを指しており、逆操作はそこを消せばよい。
+#[test]
+fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
+    let fs = Arc::new(MockFileSystem::new(vec![]).capture_transfer_dests());
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        items: srcs(
+            &[
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+                ("C:\\proj\\src\\b\\x.rs", "src\\b"),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    let (res, undo) = run_job_capture(job);
+    res.expect("コピーは成功するべき");
+
+    let undo = undo.expect("転送は Undo 情報を残すべき");
+    assert!(
+        undo.clean,
+        "同一 FS で完結した転送は、所在ごとに割れていても可逆"
+    );
+    assert_eq!(
+        undo.items,
+        vec![
+            (
+                PathBuf::from("C:\\proj\\src\\a\\x.rs"),
+                PathBuf::from("D:\\out\\src\\a\\x.rs")
+            ),
+            (
+                PathBuf::from("C:\\proj\\src\\b\\x.rs"),
+                PathBuf::from("D:\\out\\src\\b\\x.rs")
+            ),
+        ],
+        "逆操作の対象は所在ごとのサブフォルダーの中"
+    );
+}
+
+/// 出所 FS が本当に 2 つに分かれていれば従来どおり非可逆（#560 の規則は変わっていない）。
+#[test]
+fn a_transfer_across_two_filesystems_stays_irreversible() {
+    let one = Arc::new(MockFileSystem::new(vec![]).capture_transfer_dests());
+    // 別 FS 側はストリーミング経路（`cross_fs_copy_items`）を通るので中身を読ませる。
+    let other = Arc::new(MockFileSystem::new(vec!["C:\\other\\y.rs"]).capture_transfer_dests());
+    other
+        .read_data
+        .lock()
+        .unwrap()
+        .insert(PathBuf::from("C:\\other\\y.rs"), b"y".to_vec());
+    let one_dyn: Arc<dyn FileSystem> = one.clone();
+    let other_dyn: Arc<dyn FileSystem> = other;
+    let mut items = srcs(&[("C:\\proj\\x.rs", "src\\a")], &one_dyn);
+    items.extend(srcs(&[("C:\\other\\y.rs", "src\\a")], &other_dyn));
+    let job = CopyJob {
+        items,
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: one_dyn.clone(),
+        hwnd: None,
+    };
+    let (res, undo) = run_job_capture(job);
+    res.expect("コピーは成功するべき");
+    assert!(
+        !undo.expect("転送は Undo 情報を残すべき").clean,
+        "出所が 2 つの FS にまたがる転送は同一 FS で完結していない"
     );
 }
 
