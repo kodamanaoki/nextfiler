@@ -27,6 +27,12 @@ pub struct DavEntry {
     pub content_length: u64,
     /// `<getlastmodified>`（RFC 1123 形式）を解釈した時刻。
     pub last_modified: Option<SystemTime>,
+    /// `<creationdate>`（RFC 4918 §15.1。ISO 8601 形式）を解釈した時刻（#1748）。
+    ///
+    /// **このプロパティは任意**で、対応していないサーバーは 404 の propstat に入れて返す
+    /// （その場合は `None` のまま＝作成日時列が `----`）。要求に足しても PROPFIND 全体が
+    /// 失敗しないことは実サーバーで確かめてある（`live_server_test` の「検証済みのサーバー」）。
+    pub created: Option<SystemTime>,
 }
 
 /// 解析中に注目しているテキスト要素。
@@ -36,6 +42,7 @@ enum Field {
     DisplayName,
     ContentLength,
     LastModified,
+    CreationDate,
     Status,
 }
 
@@ -46,6 +53,7 @@ struct PendingProps {
     is_collection: bool,
     content_length: Option<u64>,
     last_modified: Option<SystemTime>,
+    created: Option<SystemTime>,
     /// `<status>` が 2xx か（既定は true。`<status>` を返さないサーバーの値を捨てないため）。
     ok: bool,
 }
@@ -142,6 +150,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                     "displayname" => field = Some(Field::DisplayName),
                     "getcontentlength" => field = Some(Field::ContentLength),
                     "getlastmodified" => field = Some(Field::LastModified),
+                    "creationdate" => field = Some(Field::CreationDate),
                     "status" => field = Some(Field::Status),
                     _ => {}
                 }
@@ -185,6 +194,11 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                             p.last_modified = parse_http_date(&text);
                         }
                     }
+                    Field::CreationDate => {
+                        if let Some(p) = props.as_mut() {
+                            p.created = parse_http_date(&text);
+                        }
+                    }
                     Field::Status => {
                         if let Some(p) = props.as_mut() {
                             p.ok = status_line_is_ok(&text);
@@ -212,6 +226,9 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                             }
                             if let Some(mtime) = p.last_modified {
                                 en.last_modified = Some(mtime);
+                            }
+                            if let Some(ctime) = p.created {
+                                en.created = Some(ctime);
                             }
                         }
                     }
@@ -261,6 +278,7 @@ mod tests {
         <d:resourcetype/>
         <d:getcontentlength>52428</d:getcontentlength>
         <d:getlastmodified>Wed, 02 Jul 2025 08:30:00 GMT</d:getlastmodified>
+        <d:creationdate>2025-06-01T12:00:00Z</d:creationdate>
         <d:displayname>report.pdf</d:displayname>
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
@@ -284,6 +302,50 @@ mod tests {
         assert!(!file.is_collection);
         assert_eq!(file.content_length, 52428);
         assert_eq!(file.display_name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn test_parses_creation_date_separately_from_last_modified() {
+        // 作成日時（#1748）。**更新日時とは別の時刻**を申告するフィクスチャにしてある——
+        // 同値だと `created := last_modified` の取り違えが値の一致で緑になる。
+        let entries = parse_multistatus(NEXTCLOUD_XML).unwrap();
+        let file = &entries[1];
+        assert_eq!(
+            file.created,
+            Some(UNIX_EPOCH + Duration::from_secs(1_748_779_200)),
+            "creationdate を作成日時として採るべき"
+        );
+        assert_eq!(
+            file.last_modified,
+            Some(UNIX_EPOCH + Duration::from_secs(1_751_445_000)),
+            "更新日時は従来どおり getlastmodified"
+        );
+        assert_ne!(
+            file.created, file.last_modified,
+            "作成日時と更新日時は別々に解決すべき"
+        );
+    }
+
+    #[test]
+    fn test_server_without_creationdate_leaves_created_none() {
+        // `creationdate` は RFC 4918 の任意プロパティ。対応していないサーバーはそれだけを
+        // 404 の propstat へ入れて返す。**他のプロパティは無傷**で、作成日時だけが `None`
+        // （＝列が `----`）になること。要求に足したせいで一覧が壊れてはならない。
+        let xml = r#"<multistatus xmlns="DAV:"><response>
+            <href>/dav/a.txt</href>
+            <propstat><prop>
+                <resourcetype/>
+                <getcontentlength>9</getcontentlength>
+                <getlastmodified>Tue, 01 Jul 2025 10:00:00 GMT</getlastmodified>
+            </prop><status>HTTP/1.1 200 OK</status></propstat>
+            <propstat><prop><creationdate/></prop>
+            <status>HTTP/1.1 404 Not Found</status></propstat>
+        </response></multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].created, None, "未対応サーバーでは None");
+        assert_eq!(entries[0].content_length, 9, "他のプロパティは無傷");
+        assert!(entries[0].last_modified.is_some(), "更新日時も無傷");
     }
 
     #[test]

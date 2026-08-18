@@ -56,12 +56,15 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "root",
         write_parent_id: "PARENT_ID",
         list: ListPageFixture {
-            url_pattern: r"^/files\?q=",
+            // `createdTime` を要求していることまで URL で縛る（#1748）。
+            url_pattern: r"^/files\?q=.*createdTime",
             body: r#"{"files":[
                 {"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder"},
-                {"id":"22","name":"memo.txt","mimeType":"text/plain","size":"42","modifiedTime":"2024-01-02T03:04:05Z"}
+                {"id":"22","name":"memo.txt","mimeType":"text/plain","size":"42","modifiedTime":"2024-01-02T03:04:05Z","createdTime":"2023-11-05T09:02:03Z"}
             ]}"#,
             file_modified_epoch: 1_704_164_645,
+            // 更新日時とは別の時刻にしてある（同値だと取り違えが緑になる）。
+            file_created_epoch: 1_699_174_923,
         },
         pagination: PaginationFixture {
             // 1 ページ目は pageToken 無しの初回リクエスト。URL は `orderBy=folder,name` で

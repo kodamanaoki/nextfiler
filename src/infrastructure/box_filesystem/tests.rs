@@ -57,18 +57,21 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "0",
         write_parent_id: "0",
         list: ListPageFixture {
-            url_pattern: r"^/folders/0/items",
+            // `created_at` を要求していることまで URL で縛る（#1748）。
+            url_pattern: r"^/folders/0/items\?fields=[^&]*created_at",
             body: r#"{
                 "total_count": 2,
                 "offset": 0,
                 "limit": 1000,
                 "entries": [
                     {"type":"folder","id":"11","name":"docs","size":0,"modified_at":"2024-01-02T03:04:05-08:00"},
-                    {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2024-01-02T03:04:05-08:00"}
+                    {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2024-01-02T03:04:05-08:00","created_at":"2023-11-05T01:02:03-08:00"}
                 ]
             }"#,
             // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z
             file_modified_epoch: 1_704_193_445,
+            // 2023-11-05T01:02:03-08:00 = 2023-11-05T09:02:03Z（更新日時とは別の時刻）
+            file_created_epoch: 1_699_174_923,
         },
         pagination: PaginationFixture {
             // total_count がページ件数を超える間、offset を進めて取りに行く。

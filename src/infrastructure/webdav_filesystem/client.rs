@@ -55,10 +55,15 @@ pub const WEBDAV_DEFAULT_PORT_HTTP: u16 = 80;
 pub const WEBDAV_DEFAULT_PORT_HTTPS: u16 = 443;
 
 /// PROPFIND で要求するプロパティ。`allprop` はサーバー独自プロパティまで返して重いため、
-/// 一覧表示に必要な 4 つだけを明示的に要求する。
+/// 一覧表示に必要な 5 つだけを明示的に要求する。
+///
+/// `creationdate` は作成日時列（#1748）用で、**RFC 4918 の任意プロパティ**。対応していない
+/// サーバーはそれだけを 404 の propstat へ入れて返す（`parse_multistatus` が 2xx 側の値だけを
+/// 採るので他のプロパティは無傷）。要求に足しても PROPFIND 全体が失敗しないことは
+/// wsgidav / Nextcloud で実測済み。
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop>
-<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/>
+<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/><D:creationdate/>
 </D:prop></D:propfind>"#;
 
 /// WebDAV サーバー 1 台に対する HTTP クライアント。
@@ -1121,6 +1126,33 @@ mod tests {
         for mock in untouched {
             mock.assert_async().await;
         }
+    }
+
+    /// PROPFIND が作成日時（#1748）を**要求している**こと。
+    ///
+    /// 応答側のテストだけでは守れない——mockito は要求本文を解釈せず、こちらが
+    /// `creationdate` を要求していなくても `creationdate` 入りの応答を返す。要求を落とすと
+    /// 実サーバーでだけ静かに空になるので、送っている本文そのものを見る。
+    #[tokio::test]
+    async fn test_propfind_requests_the_creation_date() {
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("PROPFIND", mockito::Matcher::Any)
+            // `<D:creationdate/>` を DAV: 名前空間の空要素として送っていること。
+            .match_body(mockito::Matcher::Regex(r"<D:creationdate\s*/>".to_string()))
+            .with_status(207)
+            .with_body(r#"<multistatus xmlns="DAV:"></multistatus>"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = mock_client(&server);
+        client
+            .propfind("/dav", 1)
+            .await
+            .expect("PROPFIND は成功するべき");
+
+        m.assert_async().await;
     }
 
     /// エラーは**どのエンドポイントを手放したのか**まで伝える（`webdav://` / `davs://` の

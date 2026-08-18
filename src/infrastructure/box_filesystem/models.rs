@@ -24,6 +24,14 @@ pub struct BoxEntry {
     /// RFC 3339（タイムゾーンオフセット付き）。
     #[serde(default)]
     pub modified_at: Option<String>,
+    /// 作成日時（#1748）。RFC 3339（タイムゾーンオフセット付き）。`fields=` に `created_at` を
+    /// 含めて要求したときだけ返る。
+    ///
+    /// **`content_created_at` ではない。** あちらはアップロード時にクライアントが申告した
+    /// 「元ファイルの作成日時」で、申告が無ければ `null` になる。読み側が更新日時に
+    /// `modified_at`（＝Box 側の時刻）を使っているのと揃えて、こちらも Box 側の時刻を採る。
+    #[serde(default)]
+    pub created_at: Option<String>,
     /// 親フォルダー（resolve_virtual_path で親チェーンを補完するために使う）。
     #[serde(default)]
     pub parent: Option<BoxParent>,
@@ -102,6 +110,18 @@ pub struct BoxUploadSessionEndpoints {
     pub commit: String,
 }
 
+/// Box が返す RFC 3339 の日時を [`SystemTime`] へ変換する。
+///
+/// 更新日時と作成日時で**同じ 1 つの関数**を通す。片方だけ別の書き方をすると、綴りを
+/// 取り違えても値の形が同じで気付けない（#1748）。
+fn parse_box_time(text: Option<&str>) -> Option<SystemTime> {
+    let dt = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
+    Some(
+        SystemTime::UNIX_EPOCH
+            + std::time::Duration::new(dt.timestamp().max(0) as u64, dt.timestamp_subsec_nanos()),
+    )
+}
+
 impl BoxEntry {
     pub fn is_folder(&self) -> bool {
         self.entry_type == FOLDER_TYPE
@@ -113,26 +133,15 @@ impl BoxEntry {
         } else {
             FileType::File
         };
-        let last_modified = self
-            .modified_at
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| {
-                SystemTime::UNIX_EPOCH
-                    + std::time::Duration::new(
-                        dt.timestamp().max(0) as u64,
-                        dt.timestamp_subsec_nanos(),
-                    )
-            });
+        let last_modified = parse_box_time(self.modified_at.as_deref());
+        let created = parse_box_time(self.created_at.as_deref());
         FileItem {
             name: self.name.clone(),
             path: PathBuf::from(format!("box://{}", self.id)),
             file_type,
             size: self.size,
             last_modified,
-            // 作成日時（#1500）は未供給。Box API は `created_at` を持つが `fields=` の要求と
-            // 応答パースを足す必要があり、クラウド各社ぶんまとめて別 Issue で埋める。
-            created: None,
+            created,
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,

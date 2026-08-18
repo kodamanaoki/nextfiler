@@ -11,7 +11,6 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
 pub(crate) fn is_sharing_url(url_str: &str) -> bool {
@@ -129,9 +128,8 @@ pub(crate) async fn list_sharing_url_async(
             FileType::File
         };
 
-        let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
-            .ok()
-            .map(SystemTime::from);
+        let last_modified = gi.last_modified_time();
+        let created = gi.created_time();
 
         // webUrl があればそれをパスとして使用し、なければ親パスから構築する
         let child_path = if let Some(web_url) = gi.web_url {
@@ -140,14 +138,10 @@ pub(crate) async fn list_sharing_url_async(
             PathBuf::from(format!("{}/{}", folder_web_url, gi.name))
         };
 
-        items.push(FileItem::new(
-            gi.name,
-            child_path,
-            file_type,
-            gi.size,
-            last_modified,
-            0,
-        ));
+        items.push(
+            FileItem::new(gi.name, child_path, file_type, gi.size, last_modified, 0)
+                .with_created(created),
+        );
     }
 
     Ok(items)

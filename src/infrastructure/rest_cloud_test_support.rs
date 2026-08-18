@@ -61,6 +61,11 @@ pub struct EndpointFixture {
 /// 1 ページに収まる一覧応答。
 pub struct ListPageFixture {
     /// 一覧要求にマッチする正規表現。
+    ///
+    /// **作成日時の要求フィールド（#1748）まで含めること。** mockito は `fields=` を解釈せず
+    /// 本文をそのまま返すため、URL 側で要求を縛らないと、フィールドを落としても本文の
+    /// `created_at` / `createdTime` が読めてしまい緑になる。マッチしなければ mockito は
+    /// 501 を返すのでテストが落ちる。
     pub url_pattern: &'static str,
     /// [`DIR_ID`]/[`DIR_NAME`] のフォルダーと [`FILE_ID`]/[`FILE_NAME`]/[`FILE_SIZE`] の
     /// ファイルを 1 ページで返す本文。継続カーソルは含めないこと。
@@ -70,6 +75,11 @@ pub struct ListPageFixture {
     /// provider ごとに綴りも時間帯も違う（Box は `modified_at` のオフセット付き、
     /// Google Drive は `modifiedTime` の Z）ので、期待値は本文と一緒に持たせる。
     pub file_modified_epoch: u64,
+    /// 上の本文が [`FILE_NAME`] に申告している**作成時刻**（UNIX 秒。#1748）。
+    ///
+    /// **[`file_modified_epoch`](Self::file_modified_epoch) と違う値にすること。** 同値だと
+    /// `created := last_modified` の取り違えが値の一致で緑になる。
+    pub file_created_epoch: u64,
 }
 
 /// 2 ページに分かれる一覧応答。1 ページ 1 件で、名前は [`PAGE1_NAME`]/[`PAGE2_NAME`]。
@@ -203,6 +213,19 @@ async fn assert_list_page_maps_entries<P: CloudProvider>(case: &RestCloudProvide
         items[1].last_modified,
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(case.list.file_modified_epoch)),
         "{label}: 更新時刻は時間帯まで解釈して UTC の同一時点になるべき"
+    );
+    assert_eq!(
+        items[1].created,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(case.list.file_created_epoch)),
+        "{label}: 作成時刻（#1748）を載せるべき"
+    );
+    assert_ne!(
+        items[1].created, items[1].last_modified,
+        "{label}: 作成日時と更新日時は別々に解決すべき（フィクスチャは別の時刻を申告している）"
+    );
+    assert_eq!(
+        items[0].created, None,
+        "{label}: 作成日時を申告しない項目は None のまま（列は `----`）"
     );
     assert_eq!(
         items[1].path,

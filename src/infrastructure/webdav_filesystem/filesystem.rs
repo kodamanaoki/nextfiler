@@ -254,6 +254,7 @@ fn to_file_item(entry: &DavEntry, server_path: &str) -> FileItem {
         entry.last_modified,
         0,
     )
+    .with_created(entry.created)
 }
 
 /// 衝突解決を持たない転送（改名・複製）の結果を [`Result`] へ畳む。
@@ -900,6 +901,7 @@ mod tests {
             // サーバーがコレクションに長さを返しても表示は 0 にする。
             content_length: 4096,
             last_modified: None,
+            created: None,
         };
         let item = to_file_item(&entry, "/dav/docs");
         assert_eq!(item.name, "docs");
@@ -917,12 +919,50 @@ mod tests {
             is_collection: false,
             content_length: 52428,
             last_modified: Some(mtime),
+            created: None,
         };
         let item = to_file_item(&entry, "/dav/report.pdf");
         assert_eq!(item.name, "report.pdf");
         assert!(!item.is_dir());
         assert_eq!(item.size, 52428);
         assert_eq!(item.last_modified, Some(mtime));
+    }
+
+    #[test]
+    fn test_to_file_item_carries_created_separately_from_mtime() {
+        // 作成日時（#1748）。**更新日時とは別の時刻**にしてある——同値だと
+        // `created := last_modified` の取り違えが値の一致で緑になる。
+        let ctime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_748_779_200);
+        let mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_751_445_000);
+        let entry = DavEntry {
+            href: "/dav/report.pdf".to_string(),
+            display_name: None,
+            is_collection: false,
+            content_length: 52428,
+            last_modified: Some(mtime),
+            created: Some(ctime),
+        };
+        let item = to_file_item(&entry, "/dav/report.pdf");
+        assert_eq!(item.created, Some(ctime));
+        assert_eq!(item.last_modified, Some(mtime));
+        assert_ne!(
+            item.created, item.last_modified,
+            "作成日時と更新日時は別々に載せるべき"
+        );
+    }
+
+    /// `creationdate` を返さないサーバーでは作成日時が `None`（列は `----`）。
+    #[test]
+    fn test_to_file_item_without_creation_date_has_no_created() {
+        let entry = DavEntry {
+            href: "/dav/a.txt".to_string(),
+            display_name: None,
+            is_collection: false,
+            content_length: 1,
+            last_modified: Some(SystemTime::UNIX_EPOCH),
+            created: None,
+        };
+        assert_eq!(to_file_item(&entry, "/dav/a.txt").created, None);
     }
 
     #[test]
@@ -934,6 +974,7 @@ mod tests {
             is_collection: false,
             content_length: 1,
             last_modified: None,
+            created: None,
         };
         assert_eq!(to_file_item(&entry, "/dav/a.txt").name, "a.txt");
     }
@@ -946,6 +987,7 @@ mod tests {
             is_collection: true,
             content_length: 0,
             last_modified: None,
+            created: None,
         };
         assert_eq!(to_file_item(&entry, "/").name, "/");
     }

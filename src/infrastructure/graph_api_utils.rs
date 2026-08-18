@@ -4,6 +4,7 @@
 
 use crate::domain::error::AppError;
 use serde::Deserialize;
+use std::time::SystemTime;
 
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,14 @@ pub(crate) struct GraphItem {
     pub(crate) folder: Option<serde_json::Value>,
     #[serde(rename = "lastModifiedDateTime")]
     pub(crate) last_modified: String,
+    /// 作成日時（#1748）。driveItem の既定プロパティなので、**`$select` を付けない限り
+    /// 一覧・検索・単一取得のどれでも返る**（本 FS はどの経路でも `$select` を使わない）。
+    ///
+    /// `Option` にしてあるのは、driveItem を返す応答がすべてこの型で受かるため——
+    /// アップロードや copy の応答のように最小限のフィールドしか返らない経路でも
+    /// デシリアライズを落とさない。返らなければ作成日時列が `----` になるだけで済む。
+    #[serde(rename = "createdDateTime", default)]
+    pub(crate) created: Option<String>,
     #[serde(rename = "webUrl")]
     pub(crate) web_url: Option<String>,
     /// 親フォルダーの参照（#1301）。
@@ -34,6 +43,28 @@ pub(crate) struct GraphItem {
     /// パスを組み立てられない。**`$select` で明示的に要求しないと返らない**。
     #[serde(rename = "parentReference")]
     pub(crate) parent_reference: Option<GraphParentReference>,
+}
+
+impl GraphItem {
+    /// `lastModifiedDateTime` を [`SystemTime`] へ解釈する。解釈できなければ `None`。
+    pub(crate) fn last_modified_time(&self) -> Option<SystemTime> {
+        parse_graph_time(Some(self.last_modified.as_str()))
+    }
+
+    /// `createdDateTime` を [`SystemTime`] へ解釈する（#1748）。無いか解釈できなければ `None`。
+    pub(crate) fn created_time(&self) -> Option<SystemTime> {
+        parse_graph_time(self.created.as_deref())
+    }
+}
+
+/// Graph が返す ISO 8601 の日時を [`SystemTime`] へ変換する。
+///
+/// 更新日時と作成日時で**同じ 1 つの関数**を通す。片方だけ別の書き方をすると、綴りを
+/// 取り違えても値の形が同じで気付けない（#1748）。
+fn parse_graph_time(text: Option<&str>) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc3339(text?)
+        .ok()
+        .map(SystemTime::from)
 }
 
 /// driveItem の `parentReference`（#1301）。

@@ -386,6 +386,68 @@ async fn test_list_directory_item_type_conversion() {
     _mock.assert_async().await;
 }
 
+// ─── 作成日時（#1748）─────────────────────────────────────────────────────
+
+/// 一覧が `createdDateTime` を `FileItem::created` へ載せ、**更新日時とは別々に**解決すること。
+///
+/// `$select` を付けていないため driveItem の既定プロパティとして返る。フィクスチャは
+/// 作成日時 ≠ 更新日時にしてある——同値だと `created := last_modified` の取り違えが
+/// 値の一致で緑になる。
+#[tokio::test]
+async fn list_directory_supplies_created_time_separately_from_modified() {
+    let mut server = Server::new_async().await;
+
+    let _mock = server
+        .mock("GET", "/me/drive/root/children")
+        .with_status(200)
+        .with_body(
+            r#"{
+                "value": [
+                    {
+                        "name": "document.docx",
+                        "size": 1024,
+                        "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                        "createdDateTime": "2025-11-05T09:02:03Z"
+                    },
+                    {
+                        "name": "legacy.txt",
+                        "size": 1,
+                        "lastModifiedDateTime": "2026-01-02T03:04:05Z"
+                    }
+                ]
+            }"#,
+        )
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Personal);
+    let items = fs
+        .list_directory_async(&PathBuf::from("https://onedrive.live.com"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        items[0].created,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_762_333_323)),
+        "createdDateTime を作成日時として載せるべき"
+    );
+    assert_eq!(
+        items[0].last_modified,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_323_045)),
+        "更新日時は従来どおり lastModifiedDateTime"
+    );
+    assert_ne!(
+        items[0].created, items[0].last_modified,
+        "作成日時と更新日時は別々に解決すべき"
+    );
+    assert_eq!(
+        items[1].created, None,
+        "createdDateTime を返さない項目は None のまま（列は `----`）"
+    );
+
+    _mock.assert_async().await;
+}
+
 // ─── 429 レート制限テスト ─────────────────────────────────────────────────
 
 // 429 Too Many Requests レスポンス時はエラーを返すこと

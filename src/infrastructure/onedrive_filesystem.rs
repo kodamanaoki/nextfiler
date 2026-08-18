@@ -16,7 +16,6 @@ use crate::infrastructure::graph_filesystem::{
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
 #[cfg(test)]
 #[path = "onedrive_filesystem/tests.rs"]
@@ -379,9 +378,8 @@ impl GraphFileSystem<OneDriveProvider> {
                     FileType::File
                 };
 
-                let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
-                    .ok()
-                    .map(SystemTime::from);
+                let last_modified = gi.last_modified_time();
+                let created = gi.created_time();
 
                 // webUrl があればそれをパスとして使用し、なければ親パスから構築する
                 let child_path = if let Some(web_url) = gi.web_url {
@@ -394,14 +392,10 @@ impl GraphFileSystem<OneDriveProvider> {
                     ))
                 };
 
-                items.push(FileItem::new(
-                    gi.name,
-                    child_path,
-                    file_type,
-                    gi.size,
-                    last_modified,
-                    0,
-                ));
+                items.push(
+                    FileItem::new(gi.name, child_path, file_type, gi.size, last_modified, 0)
+                        .with_created(created),
+                );
             }
 
             next_url = json.next_link;

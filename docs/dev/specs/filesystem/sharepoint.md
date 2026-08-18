@@ -221,6 +221,7 @@ VirtualPath::SharePoint { url } => {
 | `size` | `size` | バイト数 |
 | `folder` (存在有無) | `file_type` | `Some` → `Directory`, `None` → `File` |
 | `lastModifiedDateTime` | `last_modified` | ISO 8601 → `SystemTime` 変換 |
+| `createdDateTime` | `created` | 作成日時（#1748）。ISO 8601 → `SystemTime` 変換。driveItem の既定プロパティで、`$select` を付けないため一覧・検索・単一取得のどれでも返る |
 | `webUrl` | `path` (PathBuf) | 子アイテムのパスとして使用。`None` の場合は親パス + `/{name}` で構築 |
 | `id` | — | アイテム識別子（コピー/移動の宛先解決に使用） |
 

@@ -194,7 +194,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 ```
 
 - クエリ: `'{parent_id}' in parents and trashed = false`
-- `fields`: `id,name,mimeType,size,modifiedTime`
+- `fields`: `id,name,mimeType,size,modifiedTime,createdTime`
 - `pageSize=1000`（Drive API の上限）
 
 ### 4.2 レスポンスのマッピング
@@ -205,6 +205,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | `size` | `size` | バイト数（Google Docs などネイティブ形式は `0`） |
 | `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`、その他 → `File` |
 | `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` 変換 |
+| `createdTime` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。`fields` に含めて要求したときだけ返る |
 | `id` | `path` (PathBuf) | `gdrive://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
 
 > [!NOTE]
