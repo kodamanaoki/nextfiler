@@ -52,7 +52,12 @@ impl JobUiDelegate for CountingDelegate {
 fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSource> {
     items
         .into_iter()
-        .map(|(path, name, fs)| TransferSource { path, name, fs })
+        .map(|(path, name, fs)| TransferSource {
+            path,
+            name,
+            fs,
+            rel_dir: Vec::new(),
+        })
         .collect()
 }
 

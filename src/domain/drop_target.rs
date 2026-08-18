@@ -40,13 +40,18 @@ pub fn all_same_filesystem(sources: &[TransferSource], dest_fs: &dyn FileSystem)
 /// （投入しても無意味）。
 ///
 /// `submit_transfer` 前段の早期終了ガードと完全に同値。
+///
+/// **宛先の下にサブフォルダーを切る項目（[`TransferSource::rel_dir`], #1645）は無意味ではない。**
+/// 親が宛先と一致していても、階層再現では `dest/rel/名前` という別の場所へ運ぶ操作になる。
 pub fn is_redundant_transfer(
     sources: &[TransferSource],
     target_dir: &Path,
     dest_fs: &dyn FileSystem,
 ) -> bool {
     all_same_filesystem(sources, dest_fs)
-        && sources.iter().all(|s| s.path.parent() == Some(target_dir))
+        && sources
+            .iter()
+            .all(|s| s.rel_dir.is_empty() && s.path.parent() == Some(target_dir))
 }
 
 /// ドロップ可否を判定する。`sources` は転送対象（項目ごとに出所 FS を持つ）、`target_dir` は
@@ -123,6 +128,7 @@ mod tests {
                 path: PathBuf::from(path),
                 name: String::new(),
                 fs: (*fs).clone(),
+                rel_dir: Vec::new(),
             })
             .collect()
     }
@@ -171,6 +177,24 @@ mod tests {
             dest.as_ref()
         ));
         assert!(!all_same_filesystem(&sources, dest.as_ref()));
+    }
+
+    /// 宛先の下にサブフォルダーを切る項目は、親が宛先と一致していても no-op ではない（#1645）。
+    /// `dest/rel/名前` という別の場所へ運ぶ操作なので、ここで冗長と判定すると階層再現が
+    /// **黙って何も起きない**（早期 return はメッセージを出さない）。
+    #[test]
+    fn not_redundant_when_the_item_gets_its_own_subfolder() {
+        let fs = mock_fs();
+        let sources: Vec<TransferSource> = srcs(&["C:\\foo\\a.txt"], &fs)
+            .into_iter()
+            .map(|s| s.with_rel_dir(Some("src\\a")))
+            .collect();
+        assert_eq!(sources[0].rel_dir, vec!["src", "a"]);
+        assert!(!is_redundant_transfer(
+            &sources,
+            Path::new("C:\\foo"),
+            fs.as_ref()
+        ));
     }
 
     #[test]

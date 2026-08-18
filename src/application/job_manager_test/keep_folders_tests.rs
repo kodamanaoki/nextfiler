@@ -1,0 +1,367 @@
+//! 階層再現コピー / 移動（#1645）の検証。
+//!
+//! 転送は宛先を 1 つしか持たないので、階層再現は**項目ごとの相対階層**
+//! （[`TransferSource::rel_dir`]）をジョブ層のグループ分けに足す形で実現している。ここで見るのは
+//! 「どこへ運んだか」と「中間フォルダーをいくつ作ったか」の 2 つで、どちらもモック FS の
+//! [`CallLog`] から機械判定できる。
+//!
+//! 相対階層の**中身**（一覧が載せた所在を写す）は presentation 側の責務なので、ここでは扱わない。
+
+use super::super::jobs::{distinct_src_fs_count, ensure_dest_subdir, group_transfer_items};
+use super::super::{CopyJob, FileJob, JobContext, MoveJob};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, ProgressInfo, TransferSource};
+use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+fn mock_fs() -> Arc<dyn FileSystem> {
+    Arc::new(MockFileSystem::new(vec![]))
+}
+
+/// `(パス, 相対階層)` から、全項目が同一 FS の転送項目列を作る。
+fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
+    items
+        .iter()
+        .map(|(path, rel)| {
+            let name = Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            TransferSource {
+                path: PathBuf::from(path),
+                name,
+                fs: fs.clone(),
+                rel_dir: Vec::new(),
+            }
+            .with_rel_dir((!rel.is_empty()).then_some(rel))
+        })
+        .collect()
+}
+
+/// ジョブを 1 件実行する（進捗 no-op・キャンセル無し・上書きは常に「上書き」）。
+fn run_job(job: impl FileJob) -> Result<(), AppError> {
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui as &dyn JobUiDelegate,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx)
+}
+
+/// `fs` に記録された `CreateDir` のパス列（作成順）。
+fn created_dirs(fs: &MockFileSystem) -> Vec<PathBuf> {
+    fs.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CreateDir(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `fs` に記録された `CopyItems` の `(元パス列, 宛先)` 列。
+fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
+    fs.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CopyItems(srcs, dest) => Some((srcs.clone(), dest.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `fs` に記録された `MoveItems` の `(元パス列, 宛先)` 列。
+fn moved(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
+    fs.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::MoveItems(srcs, dest) => Some((srcs.clone(), dest.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---- 相対階層の組み立て（TransferSource::with_rel_dir） ----
+
+/// 所在は FS ごとの区切りで組まれる表示用文字列なので、`/` と `\` の**両方**で割る。
+/// ローカル検索は `\`・クラウド検索は `/` を使う。
+#[test]
+fn rel_dir_splits_on_both_separators() {
+    let fs = mock_fs();
+    let backslash = srcs(&[("C:\\proj\\src\\a\\x.rs", "src\\a")], &fs);
+    let slash = srcs(&[("dropbox:///proj/src/a/x.rs", "src/a")], &fs);
+    assert_eq!(backslash[0].rel_dir, vec!["src", "a"]);
+    assert_eq!(slash[0].rel_dir, vec!["src", "a"]);
+}
+
+/// 所在が無い項目（通常のフォルダー・`pinned://`・ツリー）は宛先直下。
+#[test]
+fn rel_dir_is_empty_without_a_location() {
+    let fs = mock_fs();
+    assert!(srcs(&[("C:\\proj\\x.rs", "")], &fs)[0].rel_dir.is_empty());
+}
+
+/// 実名として使えないセグメントが 1 つでもあれば**所在ごと捨てる**（宛先直下へ倒す）。
+///
+/// 所在は名前を連ねて組むので、名前に区切りや `:` を許す FS（Google Drive 等）では宛先の外
+/// （`..\`）や代替データストリーム（`report.pdf:x`）を指す綴りになりうる。半端に整形して
+/// **別の場所へ書く**より、従来どおりの配置へ倒して同名衝突を上書き確認へ委ねるほうが安全側。
+#[test]
+fn rel_dir_is_dropped_when_a_segment_is_not_a_plain_name() {
+    let fs = mock_fs();
+    for rel in ["..", "src\\..\\..", "a:b", "src\\a:b"] {
+        assert!(
+            srcs(&[("C:\\proj\\x.rs", rel)], &fs)[0].rel_dir.is_empty(),
+            "所在 {rel:?} は実名として使えないので宛先直下へ倒すべき"
+        );
+    }
+}
+
+// ---- グループ分け ----
+
+/// グループは `(出所 FS, 相対階層)` で切る。同じ所在の項目は 1 グループに束ね、出現順を保つ。
+#[test]
+fn groups_split_by_rel_dir_and_keep_first_appearance_order() {
+    let fs = mock_fs();
+    let items = srcs(
+        &[
+            ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+            ("C:\\proj\\y.rs", ""),
+            ("C:\\proj\\src\\a\\z.rs", "src\\a"),
+            ("C:\\proj\\src\\b\\w.rs", "src\\b"),
+        ],
+        &fs,
+    );
+    let groups = group_transfer_items(&items);
+    let shape: Vec<(Vec<String>, usize)> = groups
+        .iter()
+        .map(|g| (g.rel_dir.clone(), g.items.len()))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (vec!["src".to_string(), "a".to_string()], 2),
+            (Vec::new(), 1),
+            (vec!["src".to_string(), "b".to_string()], 1),
+        ]
+    );
+}
+
+/// 可逆判定が数えるのは**グループ数ではなく出所 FS の異なり数**（#1645）。
+///
+/// グループ数で数えると、同一 FS で完結した転送が相対階層を持つだけで「複数 FS にまたがった」
+/// 扱いになり、Undo 対象から黙って落ちる。
+#[test]
+fn distinct_src_fs_count_ignores_the_rel_dir_split() {
+    let one = mock_fs();
+    let other = mock_fs();
+    let single_fs = srcs(
+        &[
+            ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+            ("C:\\proj\\src\\b\\y.rs", "src\\b"),
+        ],
+        &one,
+    );
+    assert_eq!(group_transfer_items(&single_fs).len(), 2);
+    assert_eq!(distinct_src_fs_count(&group_transfer_items(&single_fs)), 1);
+
+    let mut mixed = single_fs;
+    mixed.extend(srcs(&[("C:\\other\\z.rs", "src\\a")], &other));
+    assert_eq!(distinct_src_fs_count(&group_transfer_items(&mixed)), 2);
+}
+
+// ---- 中間フォルダーの作成 ----
+
+/// 作成は**所在の実数**だけ。共通プレフィックス（`src`）は 1 回しか作らず、同じ所在が何度
+/// 現れてもキャッシュが効く。中間フォルダーの作成はクラウドでも遅い（#445）。
+#[test]
+fn ensure_dest_subdir_creates_each_prefix_once() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let base = Path::new("D:\\out");
+    let mut cache: HashMap<Vec<String>, PathBuf> = HashMap::new();
+    let a = vec!["src".to_string(), "a".to_string()];
+    let b = vec!["src".to_string(), "b".to_string()];
+
+    let first = ensure_dest_subdir(fs.as_ref(), base, &a, &mut cache).expect("作れるべき");
+    let again = ensure_dest_subdir(fs.as_ref(), base, &a, &mut cache).expect("作れるべき");
+    let second = ensure_dest_subdir(fs.as_ref(), base, &b, &mut cache).expect("作れるべき");
+
+    assert_eq!(first, PathBuf::from("D:\\out\\src\\a"));
+    assert_eq!(again, first);
+    assert_eq!(second, PathBuf::from("D:\\out\\src\\b"));
+    assert_eq!(
+        created_dirs(&fs),
+        vec![
+            PathBuf::from("D:\\out\\src"),
+            PathBuf::from("D:\\out\\src\\a"),
+            PathBuf::from("D:\\out\\src\\b"),
+        ],
+        "共通プレフィックスは 1 回だけ・同じ所在の 2 回目は API を叩かない"
+    );
+}
+
+/// 相対階層が空なら宛先そのもの。API を 1 回も呼ばない（従来経路のコストを変えない）。
+#[test]
+fn ensure_dest_subdir_is_a_no_op_without_a_rel_dir() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let mut cache = HashMap::new();
+    let dest = ensure_dest_subdir(fs.as_ref(), Path::new("D:\\out"), &[], &mut cache)
+        .expect("宛先をそのまま返すべき");
+    assert_eq!(dest, PathBuf::from("D:\\out"));
+    assert!(created_dirs(&fs).is_empty());
+    assert!(cache.is_empty());
+}
+
+// ---- ジョブ全体 ----
+
+/// コピーは所在ごとのサブフォルダーへ運ぶ。**別フォルダーの同名ファイルが同じ宛先に並ばない**
+/// ことが本 Issue の目的なので、宛先が所在ごとに割れていることを見る。
+#[test]
+fn copy_places_items_under_their_own_location() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        items: srcs(
+            &[
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+                ("C:\\proj\\src\\b\\x.rs", "src\\b"),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![
+            (
+                vec![PathBuf::from("C:\\proj\\src\\a\\x.rs")],
+                PathBuf::from("D:\\out\\src\\a")
+            ),
+            (
+                vec![PathBuf::from("C:\\proj\\src\\b\\x.rs")],
+                PathBuf::from("D:\\out\\src\\b")
+            ),
+        ]
+    );
+}
+
+/// 所在を持つ項目と持たない項目が混ざる選択では、持たない側が宛先直下へ行く。
+#[test]
+fn copy_places_items_without_a_location_directly_under_the_destination() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        items: srcs(
+            &[
+                ("C:\\proj\\readme.md", ""),
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![
+            (
+                vec![PathBuf::from("C:\\proj\\readme.md")],
+                PathBuf::from("D:\\out")
+            ),
+            (
+                vec![PathBuf::from("C:\\proj\\src\\a\\x.rs")],
+                PathBuf::from("D:\\out\\src\\a")
+            ),
+        ]
+    );
+    assert_eq!(
+        created_dirs(&fs),
+        vec![
+            PathBuf::from("D:\\out\\src"),
+            PathBuf::from("D:\\out\\src\\a")
+        ],
+        "所在を持たない側のために余分なフォルダーを作らない"
+    );
+}
+
+/// 移動も同じ規則で運ぶ（Copy と Move で置き場所の決め方が割れていない）。
+#[test]
+fn move_places_items_under_their_own_location() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = MoveJob {
+        items: srcs(
+            &[
+                ("C:\\proj\\src\\a\\x.rs", "src\\a"),
+                ("C:\\proj\\src\\b\\x.rs", "src\\b"),
+            ],
+            &fs_dyn,
+        ),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("移動は成功するべき");
+
+    assert_eq!(
+        moved(&fs),
+        vec![
+            (
+                vec![PathBuf::from("C:\\proj\\src\\a\\x.rs")],
+                PathBuf::from("D:\\out\\src\\a")
+            ),
+            (
+                vec![PathBuf::from("C:\\proj\\src\\b\\x.rs")],
+                PathBuf::from("D:\\out\\src\\b")
+            ),
+        ]
+    );
+}
+
+/// 従来の呼び出し（相対階層なし）は 1 グループ 1 回の転送のまま。中間フォルダーも作らない。
+#[test]
+fn transfer_without_rel_dirs_is_unchanged() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let fs_dyn: Arc<dyn FileSystem> = fs.clone();
+    let job = CopyJob {
+        items: srcs(&[("C:\\proj\\a.txt", ""), ("C:\\proj\\b.txt", "")], &fs_dyn),
+        dest: PathBuf::from("D:\\out"),
+        dest_fs: fs_dyn.clone(),
+        hwnd: None,
+    };
+    run_job(job).expect("コピーは成功するべき");
+
+    assert_eq!(
+        copied(&fs),
+        vec![(
+            vec![
+                PathBuf::from("C:\\proj\\a.txt"),
+                PathBuf::from("C:\\proj\\b.txt")
+            ],
+            PathBuf::from("D:\\out")
+        )]
+    );
+    assert!(created_dirs(&fs).is_empty());
+}

@@ -585,6 +585,26 @@ pub struct TrashedItem {
     pub trash: PathBuf,
 }
 
+/// 転送した項目を宛先のどこへ置くか（#1645）。
+///
+/// 選択を [`TransferSource`] へ組み立てるときに 1 回だけ効き、以降はジョブ層が
+/// [`TransferSource::rel_dir`] だけを見る。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TransferPlacement {
+    /// 宛先ディレクトリの直下へ置く（従来の配置）。
+    #[default]
+    Flat,
+    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を宛先の下に再現する
+    /// （階層再現コピー / 移動。PPx `-keepdir` 相当）。
+    ///
+    /// **所在を決めるのは列挙する側**という [`FileItem::relative_dir`] の契約にそのまま乗る。
+    /// 選択のパスから共通祖先を割り出す形は採らない——フラット ID のクラウド FS
+    /// （`gdrive://{id}` / `box://{id}`）では親を辿れず、ドライブや FS が混ざれば祖先自体が
+    /// 存在しない。所在を載せていない一覧（通常のフォルダー・`pinned://`）では
+    /// [`Flat`](Self::Flat) と同じ配置になる。
+    KeepFolders,
+}
+
 /// コピー/移動の対象 1 件（#1644）。
 ///
 /// `path` は**その項目を持つ FS の境界形**、`name` は進捗ダイアログ用の表示名（#467。
@@ -594,24 +614,37 @@ pub struct TrashedItem {
 ///
 /// 合成一覧（`pinned://`、将来の `tag://`）の項目は**それぞれ別の場所の実体**を指しており、
 /// 1 回の選択がローカルとクラウドにまたがりうる。ジョブ側は
-/// [`group_by_src_fs`](crate::application::job_manager) で FS ごとに束ね直して実行するので、
+/// `group_transfer_items` で FS ごとに束ね直して実行するので、
 /// 転送の可否判定（[`evaluate_drop`](crate::domain::drop_target::evaluate_drop)）も
 /// **項目ごとの FS** を見なければ答えを間違える——「いずれか 1 つが読み取り専用なら move 不可」
 /// と「宛先と同じ FS の項目についてだけ自己/子孫を見る」は、代表 1 つでは表せない。
 ///
 /// 単一 FS の呼び出し元（通常の一覧・ツリー・`CF_HDROP`）は [`Self::all_from`] で作る。
+///
+/// # 宛先の下で切るサブフォルダー（#1645）
+///
+/// `rel_dir` は宛先ディレクトリの下に切るサブフォルダーの**セグメント列**で、空なら宛先直下
+/// （従来の平坦な配置）。階層再現コピー（PPx `-keepdir` 相当）だけがここを埋める。
+/// ジョブ側は `(出所 FS, rel_dir)` で束ね直し、グループごとに `dest/rel_dir` を作ってから
+/// 既存の一括転送へ渡す。
 #[derive(Clone)]
 pub struct TransferSource {
     pub path: PathBuf,
     pub name: String,
     pub fs: Arc<dyn FileSystem>,
+    /// 宛先の下に切るサブフォルダーのセグメント列（#1645）。空 ＝ 宛先直下。
+    ///
+    /// 各セグメントは [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
+    /// を満たす実名でなければならない。作るのは [`Self::with_rel_dir`] だけにしてあり、
+    /// そこで満たさない綴りを落とす。
+    pub rel_dir: Vec<String>,
 }
 
 impl TransferSource {
     /// 全項目が同一 FS の `(パス列, 表示名列)` から項目列を作る。
     ///
     /// 表示名が足りない分はパスの `file_name()` で埋める（呼び出し元が名前を持たない
-    /// `CF_HDROP` 経路のため）。
+    /// `CF_HDROP` 経路のため）。配置は宛先直下（`rel_dir` は空）。
     pub fn all_from(
         paths: Vec<PathBuf>,
         mut names: Vec<String>,
@@ -633,15 +666,47 @@ impl TransferSource {
                     path,
                     name,
                     fs: fs.clone(),
+                    rel_dir: Vec::new(),
                 }
             })
             .collect()
+    }
+
+    /// 一覧が載せた所在（[`FileItem::relative_dir`]）を、宛先の下に切るサブフォルダーとして
+    /// 載せる（#1645）。`None` / 空文字なら宛先直下のまま。
+    ///
+    /// **区切りは `/` と `\` の両方で割る。** 所在は列挙側が FS ごとの区切りで組んだ**表示用の
+    /// 文字列**で、ローカルは `\`・クラウドは `/` になる。
+    ///
+    /// セグメントに [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name)
+    /// を満たさない綴りが 1 つでもあれば**所在ごと捨てて宛先直下へ置く**。所在は名前を連ねて
+    /// 組むため、名前に区切りや `:` を許す FS（Google Drive 等）では宛先の外や代替データ
+    /// ストリーム（`report.pdf:x`）を指す綴りになりうる。半端に整形して**別の場所へ書く**より、
+    /// 従来どおりの配置へ倒して同名衝突を上書き確認へ委ねるほうが安全側になる。
+    pub fn with_rel_dir(mut self, rel: Option<&str>) -> Self {
+        self.rel_dir = rel.map(split_rel_dir).unwrap_or_default();
+        self
     }
 
     /// 項目列からパスだけを取り出す（宛先判定・進捗表示など、FS を要さない用途）。
     pub fn paths(sources: &[Self]) -> Vec<PathBuf> {
         sources.iter().map(|s| s.path.clone()).collect()
     }
+}
+
+/// 所在文字列をセグメント列へ割る（[`TransferSource::with_rel_dir`] の実体）。
+///
+/// 1 つでも実名として使えないセグメントがあれば空を返す（＝宛先直下）。
+fn split_rel_dir(rel: &str) -> Vec<String> {
+    let segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segments
+        .iter()
+        .any(|s| !crate::domain::fs_boundary_path::is_plain_child_name(s))
+    {
+        log::warn!("所在 {rel:?} に実名として使えないセグメントがあるため宛先直下へ置く");
+        return Vec::new();
+    }
+    segments.into_iter().map(str::to_string).collect()
 }
 
 impl std::fmt::Debug for TransferSource {
@@ -652,6 +717,7 @@ impl std::fmt::Debug for TransferSource {
             .field("path", &self.path)
             .field("name", &self.name)
             .field("fs", &Arc::as_ptr(&self.fs).cast::<()>())
+            .field("rel_dir", &self.rel_dir)
             .finish()
     }
 }
