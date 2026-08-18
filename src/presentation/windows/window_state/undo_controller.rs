@@ -1899,6 +1899,10 @@ mod tests {
         // 直後の `Z` はこれを取り消してしまう。
         state.ui.undo.undo_stack.push(rename_rec(local_fs()));
         state.ui.undo.redo_stack.push(opaque());
+        assert!(
+            state.ui.undo.undo_stack[0].is_undoable(),
+            "前提: 一つ前の操作は取り消せる（そうでないとこのテストのシナリオが成立しない）"
+        );
 
         UndoController::handle_completion(
             &mut state,

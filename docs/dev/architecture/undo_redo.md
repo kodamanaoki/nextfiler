@@ -184,7 +184,7 @@ Undo 可能にするという #541 の柱に反する。取り消せないこと
 いずれも pending 文脈を持ち、`apply_completion` が消費するためである。この前提（完全削除だけが
 文脈を持たない）は投入側の `submit_delete` を通すテストで固定してある。
 
-ただしこの扱いになるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
+ただし完全削除として実行されるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
 （OneDrive / SharePoint / Box / Dropbox — 削除がサーバー側のごみ箱行き）では
 `delete_paths_inner` が通常削除へ倒すため、従来どおり `ForwardDelete` を登録する。
 なお登録はされるが、これらの FS の `delete_items` はごみ箱内パスを捕捉できず空 `Vec` を返すため、
