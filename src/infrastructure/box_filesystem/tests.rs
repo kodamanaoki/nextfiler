@@ -14,6 +14,7 @@ use mockito::{Matcher, Server};
 use provider::{BoxProvider, extract_file_id};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 // ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
@@ -949,14 +950,18 @@ fn search_scopes_to_the_base_folder_by_name_only() {
         .mock(
             "GET",
             Matcher::Regex(
-                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&".to_string(),
+                // `created_at`（#1748）を要求していることまで縛る。mockito は `fields=` を
+                // 解釈せず本文をそのまま返すので、URL 側で見ないと要求を落としても緑になる。
+                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&fields=[^&]*created_at"
+                    .to_string(),
             ),
         )
         .with_status(200)
         .with_body(
             r#"{"entries": [
                  {"type": "file", "id": "22", "name": "report.txt", "size": 42,
-                  "modified_at": "2026-01-02T03:04:05+00:00"}
+                  "modified_at": "2026-01-02T03:04:05+00:00",
+                  "created_at": "2025-11-05T09:02:03+00:00"}
                ], "total_count": 1, "offset": 0}"#,
         )
         .expect(1)
@@ -977,6 +982,15 @@ fn search_scopes_to_the_base_folder_by_name_only() {
     assert_eq!(sink.items[0].name, "report.txt");
     // 結果のパスは `box://{id}`。裸 id のままだと再帰列挙や外部オープンが繋がらない。
     assert_eq!(sink.items[0].path, PathBuf::from("box://22"));
+    // 検索結果にも作成日時が載る（#1748）。「場所」列と同じく `search://` で見える。
+    assert_eq!(
+        sink.items[0].created,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_333_323))
+    );
+    assert_ne!(
+        sink.items[0].created, sink.items[0].last_modified,
+        "作成日時と更新日時は別々に解決すべき"
+    );
 }
 
 /// `content:` を指定したときだけ `file_content` を対象に加える。

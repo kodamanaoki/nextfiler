@@ -525,9 +525,9 @@ impl CloudProvider for GoogleDriveProvider {
         // 合成パスは有効な id にならず `exists` が常に false になるため、name フィルター
         // クエリで親フォルダー直下の同名アイテムを引き、その **実 id** を返す。判定手段を
         // 1 つに保つため探索そのものは非同期版の `find_existing` に持たせ、こちらはその
-        // 同期ラッパーにする（#1153）。要求フィールドが `files(id)` から一覧と同じ
-        // [`FIELDS`] に増えるが、応答は `DriveFile` として
-        // そのまま復元できる（`files(id)` だけだと name/mimeType 欠落で復元できなかった）。
+        // 同期ラッパーにする（#1153）。要求フィールドが `files(id)` から一覧と同じ [`FIELDS`]
+        // に増えるが、応答は `DriveFile` としてそのまま復元できる（`files(id)` だけだと
+        // name/mimeType 欠落で復元できなかった）。
         block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
