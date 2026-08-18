@@ -13,6 +13,7 @@ toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
 toast-pinned-added = Pinned to sidebar
 toast-pinned-removed = Pin removed
+toast-pinned-removed-count = Removed { $count } pins
 toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
 toast-compress-unsupported = Compression is not supported in this location

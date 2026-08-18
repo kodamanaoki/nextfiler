@@ -13,6 +13,7 @@ toast-folder-registered = 登録フォルダーに追加しました
 toast-folder-unregistered = 登録フォルダーから削除しました
 toast-pinned-added = ピン留めに追加しました
 toast-pinned-removed = ピン留めを解除しました
+toast-pinned-removed-count = { $count } 件のピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
 toast-compress-unsupported = この場所は圧縮に対応していません
