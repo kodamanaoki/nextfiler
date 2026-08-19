@@ -163,7 +163,7 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
 | 属性/タイムスタンプ一括変更 | `with_job_manager_history` → `register_pending` | `ForwardBulkChange(record)` | `build_bulk_change_record` で**実際に適用できた分だけ**に絞って確定（成否を問わない, #939） |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
-| delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
+| delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定（出所 FS が複数なら `Opaque`。下記） |
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 | 複製（#1427） | `handle_duplicate_name_resolved` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
@@ -184,9 +184,49 @@ Undo 可能にするという #541 の柱に反する。取り消せないこと
 いずれも pending 文脈を持ち、`apply_completion` が消費するためである。この前提（完全削除だけが
 文脈を持たない）は投入側の `submit_delete` を通すテストで固定してある。
 
+### 出所 FS が複数にまたがる削除（#1757）
+
+横断集約一覧（`tag://{id}`, #1318）からの削除は、1 回の選択がローカルとクラウドにまたがりうる。
+このとき `PendingDelete::fs` は `None` になり（`from_sources` が `single_source_fs` で導く）、
+`build_delete_record` は `Opaque { DELETE_ITEMS }` を積む。
+
+`trash_paths` を空にした `Delete` レコードにはしない。`Delete` は Undo（`restore_items`）も
+Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを載せると Redo が別 FS のパスをその FS へ
+投げることになる（#1545 の事故形）。転送側で `PendingTransfer::src_fs` を `Option` にしたのと
+同じ扱いで、**逆操作の材料そのものを持たせない**のがここの役目である（#1644）。
+
+記録自体は落とさない——`DELETE_ITEMS` は `is_recordable_mutation` に入っているので、「文脈を
+登録しない」で非可逆に倒すと記録ごと履歴から消える（#1758）。
+
+### 失敗した削除も、消えたものがあれば記録する（#1757）
+
+複数 FS にまたがる削除は FS ごとに順に実行するので、**グループ 1 が成功しグループ 2 が失敗する**。
+`success` だけを見る形では、実体が消えているのに履歴へ何も載らず、直後の `Z` が一つ前の
+無関係な操作を取り消す（#1720 と同じ失敗条件）。
+
+判定は `TransferUndoInfo::deleted_any`（ジョブ層がグループの成功ごとに立てる）1 本に乗せる。
+消費するのは 2 か所で、通常削除は `apply_completion` の `ForwardDelete` 腕、恒久削除は文脈を
+持たない（#1758）ので `handle_completion` の `Opaque` 記録の側。
+
+**`items` の件数で「消えたか」を測ってはいけない。** 復元の材料を持たない削除が 2 種類あり
+（恒久削除はごみ箱内パスが生まれない／捕捉非対応の FS は成功しても `Ok(Vec::new())` を返す）、
+件数で見るとどちらも「何も起きなかった」と読める。`items` は復元の材料、`deleted_any` は
+実変更の印、と役割を分けてある。
+
+積むのは `Opaque` で、可逆な部分レコードにはしない。`Delete` レコードは `paths` 全件を Redo で
+消し直す形なので、消えなかった項目まで巻き込む——「実績分だけを記録する」形
+（`build_duplicate_record` / #1427 と同型）へ直すのは #1764。転送の失敗経路が `Opaque` を
+積まない（古い Undo を塞がない）のと分かれるのは、**削除は取り返しがつかない側**だから。
+
+**グループ内での部分失敗は依然として載らない**（ローカルの `delete_items` は取りこぼしがあると
+`Err` を返し、消せた分を戻り値へ載せない）。それも #1764 の範囲。
+
 ただし完全削除として実行されるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
 （OneDrive / SharePoint / Box / Dropbox — 削除がサーバー側のごみ箱行き）では
 `delete_paths_inner` が通常削除へ倒すため、従来どおり `ForwardDelete` を登録する。
+判定は**選択全体で 1 つ**——1 件でも宣言していない FS が混ざれば全体を通常削除にする（#1757）。
+利用者が答える確認は 1 つなので、項目ごとに分けると「元に戻せません」と答えたのに一部だけ戻せる
+（あるいはその逆）ことになる。
 なお登録はされるが、これらの FS の `delete_items` はごみ箱内パスを捕捉できず空 `Vec` を返すため、
 確定する `Delete` レコードは `trash_paths` が空＝**Undo 不可**（記録のみ）になる。サーバー側の
 ごみ箱から復元できることと、NextFiler の `Z` で戻せることは別物なので混同しないこと。

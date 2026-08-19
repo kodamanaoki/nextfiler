@@ -25,6 +25,13 @@ pub struct MockFileSystem {
     /// 持つと UI の検査がモックの賢さで緑になる。ここは「この項目は送れない」という
     /// 事実だけをテストが宣言する。
     pub untrashable_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// `delete_items` がごみ箱内パスを捕捉して返すか（#563 / #1757）。既定は `false`
+    /// ＝捕捉非対応（クラウド相当）で空 Vec を返す。`true` にすると 1 件ごとに
+    /// `$Recycle.Bin` 風のパスを作って返し、ローカル FS 相当の「可逆な削除」を模す。
+    ///
+    /// 捕捉するパスの綴りに意味は無い（呼び出し側は往復させるだけ）。ここで作るのは
+    /// **件数と対応関係**だけで、実 FS の捕捉規則はローカル FS 側の検査が持つ。
+    pub trash_capture: Arc<Mutex<bool>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// Pre-populated byte data served by `open_read()`.
     pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
@@ -214,6 +221,7 @@ impl MockFileSystem {
             should_fail: Arc::new(Mutex::new(false)),
             permanent_delete_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
+            trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
             bounded_too_large: Arc::new(Mutex::new(Vec::new())),
@@ -332,6 +340,11 @@ impl MockFileSystem {
     /// この項目はごみ箱へ送れない、と宣言する（#1706）。
     pub fn set_untrashable(&self, path: PathBuf) {
         self.untrashable_paths.lock().unwrap().push(path);
+    }
+
+    /// `delete_items` にごみ箱内パスを捕捉させる（#563 / #1757）。ローカル FS 相当。
+    pub fn set_trash_capture(&self, capture: bool) {
+        *self.trash_capture.lock().unwrap() = capture;
     }
 
     pub fn set_error(&self, path: PathBuf, error: String) {
@@ -813,6 +826,17 @@ impl WritableFileSystem for MockFileSystem {
             ));
         }
         report_item_progress(_progress, paths);
+        if *self.trash_capture.lock().unwrap() {
+            // ローカル FS 相当（捕捉対応）。`(元パス, ごみ箱内パス)` を全件返す＝可逆。
+            return Ok(paths
+                .iter()
+                .enumerate()
+                .map(|(i, src)| TrashedItem {
+                    src: src.clone(),
+                    trash: PathBuf::from(format!("C:\\$Recycle.Bin\\mock\\$R{i}")),
+                })
+                .collect());
+        }
         // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
         Ok(Vec::new())
     }

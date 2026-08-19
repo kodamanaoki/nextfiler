@@ -214,27 +214,32 @@ impl FileOperationController {
     /// `ForwardDelete` 文脈を登録しない。**ただし履歴には載る**——文脈が無いまま完了通知が
     /// 届くと `UndoController::handle_completion` が `Opaque`（Undo 不可）として積む（#1758）。
     /// ここで文脈を登録し直すと、その `Opaque` と二重に積まれる。
+    ///
+    /// `sources` が**複数の FS にまたがる**場合（横断集約一覧からの削除, #1757）、逆操作の
+    /// 戻し先 FS も再削除先 FS も 1 つに定まらないので `PendingDelete::fs` に `None` が載り、
+    /// その削除は `Opaque` として記録される（[`PendingDelete::from_sources`]）。
+    ///
+    /// [`PendingDelete::from_sources`]:
+    ///     crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources
     pub(in crate::presentation::windows::window_state) fn submit_delete(
         state: &mut WindowState,
-        paths: Vec<PathBuf>,
-        names: Vec<String>,
-        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        sources: Vec<TransferSource>,
         window: HWND,
         permanent: bool,
     ) {
-        let pending = crate::presentation::windows::window_state::undo_controller::PendingDelete {
-            fs: active_fs.clone(),
-            paths: paths.clone(),
-            names: names.clone(),
-        };
+        // 対象 FS も paths/names も、**ジョブへ渡すのと同じ項目列**から導く（#1757）。
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources(
+                &sources,
+            );
         // 恒久削除（#862）はごみ箱内パスが生まれず復元できないため文脈を登録しない。完了時に
         // `Opaque` として積まれる（#1758）ので、履歴を飛び越えられることは無い。
         let ctx = (!permanent).then(|| JobHistoryContext::ForwardDelete(pending));
         let _ = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
-                jm.request_delete_items_permanently(paths, names, active_fs, Some(window.into()))
+                jm.request_delete_items_permanently(sources, Some(window.into()))
             } else {
-                jm.request_delete_items(paths, names, active_fs, Some(window.into()))
+                jm.request_delete_items(sources, Some(window.into()))
             }
         });
     }
@@ -667,10 +672,16 @@ impl FileOperationController {
 
     /// いまフォーカスのある側の**選択**を対象に削除する。
     ///
-    /// 対象と FS は [`Self::selection_operation_target`] が**一組で**返す（#1545）。以前は対象
-    /// だけがフォーカスで切り替わり、FS はアクティブペインのカレント固定だったため、ツリーの
-    /// ノードを別 FS へ投げていた。対象 FS が常に確定するので、読み取り専用ガード（#1328）も
-    /// フォーカスに関係なく適用できる。
+    /// 対象と FS は [`Self::selection_transfer_sources`] が**項目ごとに一組で**返す
+    /// （#1545 / #1757）。以前は対象だけがフォーカスで切り替わり、FS はアクティブペインの
+    /// カレント固定だったため、ツリーのノードを別 FS へ投げていた。対象 FS が常に確定するので、
+    /// 読み取り専用ガード（#1328）もフォーカスに関係なく適用できる。
+    ///
+    /// **収集は転送と同じ 1 か所**。横断集約一覧（`tag://{id}`, #1318）の行はローカルとクラウドが
+    /// 同居するので、対象は項目ごとに FS を解決しなければならない——それをここで別に書くと、
+    /// `..` の除外やフォーカス行へのフォールバックの規則が 2 か所に散り、片方を直したときに
+    /// もう片方が取り残される（#1753 と同じ型）。削除に宛先は無いので配置は常に
+    /// [`TransferPlacement::Flat`]。
     fn handle_delete_selection(state: &mut WindowState, window: HWND, permanent: bool) {
         // ごみ箱の項目を消せるのはシェルの `delete` verb だけ（#1600）。`WritableFileSystem` の
         // 経路（下）は `ShellFileSystem` が `as_writable()` を持たないので必ず警告で返る。
@@ -687,11 +698,35 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let Some((items, active_fs)) = Self::selection_operation_target(state) else {
+        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
+        // 「ルートは削除できません」を出さないため（`handle_transfer_paths` と同じ順）。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        // ルート自体は削除できない（#1759）。ドライブ（`C:\`）に加え、クラウドサービスの
+        // ルート（ツリーの「Dropbox」ノード等）とセクション見出しも対象。**転送（#1164）に
+        // 入れた同じ門番を削除にも置く**——ここで止めないと FS へ「親のないパス」がそのまま
+        // 渡り、生の API エラーになる。
+        //
+        // 一覧側で露見していなかったのは疑似ルート一覧（`drives://` 等）のカレント FS が
+        // 読み取り専用で `writable_or_warn` が止めていたからで、**対象がルートだからでは
+        // ない**（＝偶然）。横断集約一覧（`tag://{id}`）の行は項目ごとに実 FS を引くので
+        // その偶然が効かず、ルートを指すキーがあれば実 FS の削除 API まで届く。
+        if Self::selection_contains_root(state) {
+            state.services.dialog_service.show_error_message(
+                Some(window),
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-root-not-deletable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let Some(sources) = Self::selection_transfer_sources(state, TransferPlacement::Flat) else {
             LayoutController::restore_focus(state);
             return;
         };
-        Self::delete_paths_inner(state, items, active_fs, window, permanent);
+        Self::delete_paths_inner(state, sources, window, permanent);
     }
 
     /// 削除の対象が**ごみ箱の一覧の選択**か（#1600）。
@@ -829,14 +864,20 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
-        Self::delete_paths_inner(state, items, active_fs, window, permanent);
+        let (paths, names) = unzip_items(items);
+        Self::delete_paths_inner(
+            state,
+            TransferSource::all_from(paths, names, &active_fs),
+            window,
+            permanent,
+        );
     }
 
-    /// 削除の実体。`active_fs` は**対象そのものの FS**（呼び出し口が対象と一組で決める）。
+    /// 削除の実体。`sources` は項目ごとに**その項目自身の FS** を持つ（#1757。呼び出し口が
+    /// 対象と FS を一組で決める）。
     fn delete_paths_inner(
         state: &mut WindowState,
-        items: Vec<(PathBuf, String)>,
-        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        sources: Vec<TransferSource>,
         window: HWND,
         permanent: bool,
     ) {
@@ -845,27 +886,36 @@ impl FileOperationController {
         // [`Pane::get_selected_file_items`] が中央で落とす（#1274）が、この関数は重複ファイル
         // 検索（#879）の結果ダイアログからも呼ばれる——**選択とは別のソース**なので中央の
         // フィルターが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
-        // 別ソースの経路にもガードを残す。`(パス, 表示名)` しか無い層なので判定は名前で行う。
-        let items: Vec<(PathBuf, String)> =
-            items.into_iter().filter(|(_, name)| name != "..").collect();
-        if items.is_empty() {
+        // 別ソースの経路にもガードを残す。この層に届くのは `TransferSource`（パス・表示名・
+        // 出所 FS）だけで種別の印を持たないため、判定は名前で行う。
+        let sources: Vec<TransferSource> = sources.into_iter().filter(|s| s.name != "..").collect();
+        if sources.is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
 
         // 読み取り専用の場所（アーカイブ等）では消せない（#1328）。**確認ダイアログより前**に
         // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。
-        if !Self::writable_or_warn(state, &active_fs) {
+        //
+        // 判定は**項目ごとの FS**で、1 つでも書き込み不可なら選択全体を拒否する（#1644 の
+        // move と同じ規則, #1757）。「消せる項目だけ消す」にはしない——利用者が選んだ集合と
+        // 実際に消えるものがずれる。
+        if !Self::sources_writable_or_warn(state, &sources) {
             return;
         }
 
         // 恒久削除を保証できない FS では通常削除へ倒す（#862）。OneDrive / SharePoint / Box /
         // Dropbox の削除はサーバー側のごみ箱行きで復元できてしまうため、そのまま恒久削除として
         // 扱うと UI が「元に戻せません」と嘘をつき、Undo 文脈も無駄に捨てることになる。
+        //
+        // **1 つでも保証できない FS が混ざれば選択全体を通常削除へ倒す**（#1757）。利用者が
+        // 答える確認は 1 つなので、判定も 1 つに倒す——項目ごとに分けると、「元に戻せません」と
+        // 答えたのに一部だけ戻せる（あるいはその逆）ことになる。
         let permanent = permanent
-            && active_fs
-                .as_writable()
-                .is_some_and(|w| w.supports_permanent_delete());
+            && sources.iter().all(|s| {
+                s.fs.as_writable()
+                    .is_some_and(|w| w.supports_permanent_delete())
+            });
 
         // ごみ箱へ送れない項目（異常名。#1706）は、ごみ箱送りの対象から**外す**。
         //
@@ -873,10 +923,10 @@ impl FileOperationController {
         // 対して、戻せない削除を巻き添えでするのは答えた問いと違う。外した分は次の一手
         // （`Shift+Delete`）ごとトーストで知らせる。恒久削除ならこの経路は通らないので、
         // 異常名も含めてそのまま消せる。
-        let items = if permanent {
-            items
+        let sources = if permanent {
+            sources
         } else {
-            match Self::split_off_untrashable(state, window, items, &active_fs) {
+            match Self::split_off_untrashable(state, window, sources) {
                 Some(remaining) => remaining,
                 None => {
                     LayoutController::restore_focus(state);
@@ -885,7 +935,7 @@ impl FileOperationController {
             }
         };
 
-        let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
+        let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
 
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
@@ -895,7 +945,6 @@ impl FileOperationController {
             return;
         }
 
-        let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
         state.ui.current_op_label = Some(if permanent {
             crate::fl!("progress-operation-delete-permanent")
         } else {
@@ -905,7 +954,7 @@ impl FileOperationController {
         // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
         // 恒久削除（#862）は復元できないため `submit_delete` 側で文脈を登録しないが、完了時に
         // `Opaque` として履歴には積まれる（#1758）。
-        Self::submit_delete(state, paths, names, active_fs, window, permanent);
+        Self::submit_delete(state, sources, window, permanent);
         LayoutController::restore_focus(state);
     }
 
@@ -914,23 +963,24 @@ impl FileOperationController {
     /// 戻り値はごみ箱へ送る対象。全部外れて何も残らなければ `None`（呼び出し側は削除を
     /// 始めない）。**確認ダイアログより前**に呼ぶこと——「削除しますか」に答えた後で
     /// 対象が減ると、利用者が承認した内容と実際の操作がずれる。
+    ///
+    /// 判定は**項目ごとの FS**で行う（#1757）。ごみ箱へ送れるかは FS の実装ごとに違うので、
+    /// 代表 1 つで判定すると、横断集約一覧の選択で別 FS の項目が誤って外れる／通る。
+    /// 書き込み能力を持たない FS の項目はここでは触らない（手前の
+    /// [`Self::sources_writable_or_warn`] が既に弾いている）。
     fn split_off_untrashable(
         state: &mut WindowState,
         window: HWND,
-        items: Vec<(PathBuf, String)>,
-        active_fs: &std::sync::Arc<dyn crate::domain::FileSystem>,
-    ) -> Option<Vec<(PathBuf, String)>> {
-        let Some(writable) = active_fs.as_writable() else {
-            return Some(items);
-        };
-        let (trashable, untrashable): (Vec<_>, Vec<_>) = items
-            .into_iter()
-            .partition(|(path, _)| writable.can_move_to_trash(path));
+        sources: Vec<TransferSource>,
+    ) -> Option<Vec<TransferSource>> {
+        let (trashable, untrashable): (Vec<_>, Vec<_>) = sources.into_iter().partition(|s| {
+            s.fs.as_writable()
+                .is_none_or(|w| w.can_move_to_trash(&s.path))
+        });
 
         if !untrashable.is_empty() {
-            let names = crate::domain::error::summarize_names(
-                untrashable.into_iter().map(|(_, name)| name),
-            );
+            let names =
+                crate::domain::error::summarize_names(untrashable.into_iter().map(|s| s.name));
             let title = crate::fl!("error-title-with-op", opname = "delete");
             crate::presentation::error_notification::ErrorPresenter::notify(
                 state.services.dialog_service.as_ref(),
@@ -2797,10 +2847,14 @@ impl FileOperationController {
         if src_fs.as_writable().is_none() || items.is_empty() {
             return;
         }
-        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
-        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
+        let (paths, names) = unzip_items(items);
         state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
-        Self::submit_delete(state, paths, names, src_fs, window, false);
+        Self::submit_delete(
+            state,
+            TransferSource::all_from(paths, names, &src_fs),
+            window,
+            false,
+        );
     }
 
     /// `AppMessage::VirtualEntriesFailed`（仮想エントリの収集失敗, #1521）のハンドラー。
@@ -5185,16 +5239,49 @@ mod tests {
         pins: &[&str],
         cloud: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
     ) -> WindowState {
-        use crate::domain::file_system::{FileItem, FileType};
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        cross_fs_source_state_with(
+            local,
+            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            pins,
+            cloud,
+        )
+    }
+
+    /// [`pinned_source_state_with`] の一般形（#1757）。カレントを `tag://{id}` にも据えられる。
+    ///
+    /// 横断集約一覧はピンとタグの 2 つがあり、**入口の分岐はカレントの形で決まる**
+    /// （`pinned://` は解除 #1755、`tag://{id}` は実体の削除 #1757）。同じ器を両方から見るので、
+    /// 状態の作り方は 1 つにして「カレントだけが違う」ことを保つ。
+    fn cross_fs_source_state_with(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        current: VirtualPath,
+        pins: &[&str],
+        cloud: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+    ) -> WindowState {
+        cross_fs_source_state_observing_dialogs(local, current, pins, cloud).0
+    }
+
+    /// [`cross_fs_source_state_with`] と同じ状態を作り、据えた `MockDialogService` も返す。
+    /// 削除の確認ダイアログを観測・応答したいテスト用。
+    fn cross_fs_source_state_observing_dialogs(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        current: VirtualPath,
+        pins: &[&str],
+        cloud: Option<std::sync::Arc<dyn crate::domain::FileSystem>>,
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+    ) {
+        use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::components::pane::Pane;
-        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
         use crate::tests::mocks::MockListView;
 
-        let mut state = create_test_state_with_fs(local);
+        let (mut state, dialogs) = create_test_state_observing_dialogs(local);
         let p0 = &state.ui.pane_manager.panes[0];
         let pinned_pane = Pane::new(
-            VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+            current,
             p0.fs.clone(),
             p0.shell_fs.clone(),
             p0.cloud_fs.clone(),
@@ -5227,13 +5314,13 @@ mod tests {
         *lv.item_count.lock().unwrap() = pins.len() as i32;
         state.ui.pane_manager.panes[1].active_tab_mut().list_view = Some(Box::new(lv));
         if let Some(cloud) = cloud {
-            // 解決はソースペイン（`pinned://`）の navigator を通る。
+            // 解決はソースペイン（`pinned://` / `tag://{id}`）の navigator を通る。
             state.ui.pane_manager.panes[1]
                 .active_tab_mut()
                 .navigator
                 .inject_onedrive_personal_fs(cloud);
         }
-        state
+        (state, dialogs)
     }
 
     /// ローカルピン（項目のパスが実体の絶対パス, #657）。
@@ -5566,6 +5653,203 @@ mod tests {
         );
     }
 
+    /// タグの横断集約一覧（`tag://{id}`）からの削除は、**項目ごとの FS**で投入されること
+    /// （#1757 / #1318）。
+    ///
+    /// タグ一覧の行はファイル実体（Explorer の検索結果と同じ）なので、そこでの削除は実体の削除が
+    /// 正しい——`pinned://` の行が登録レコードでピン解除に倒れる（#1755）のとは別物。1 回の選択が
+    /// ローカルとクラウドにまたがるので、
+    ///
+    /// - 確認ダイアログまで進むこと（カレントの FS は読み取り専用の疑似 FS だが、対象の FS は違う）
+    /// - 逆操作の材料を持たないこと（`PendingDelete::fs` が `None`＝完了時に `Opaque`）
+    ///
+    /// を対で押さえる。前者だけだと「押せるが履歴が壊れる」、後者だけだと「履歴は正しいが押せない」
+    /// のどちらかを見落とす。
+    #[test]
+    fn a_tag_listing_deletes_the_real_items_per_filesystem() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let cloud: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[LOCAL_PIN, CLOUD_PIN],
+            Some(cloud),
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+
+        assert_eq!(
+            dialogs.delete_confirm_names.lock().unwrap().len(),
+            2,
+            "選んだ 2 件について確認ダイアログまで進むこと（実体の削除であってタグ外しではない）"
+        );
+        let ctx = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .next()
+            .expect("削除ジョブが投入され Undo 文脈が登録されること");
+        match ctx {
+            JobHistoryContext::ForwardDelete(pd) => {
+                assert!(
+                    pd.fs.is_none(),
+                    "複数 FS にまたがる削除は逆操作の材料を持たない（#1545 の事故形を封じる）"
+                );
+                assert_eq!(pd.paths.len(), 2, "対象は選んだ 2 件");
+            }
+            _ => panic!("削除は ForwardDelete 文脈で登録されるべき"),
+        }
+    }
+
+    /// **ルートが 1 件でも混ざれば削除を拒否する**（#1759 / PR#1773 レビュー P1）。
+    ///
+    /// 転送（#1164）に入れた `selection_contains_root` を削除にも置いた。一覧側で露見して
+    /// いなかったのは疑似ルート一覧のカレント FS が読み取り専用だったから＝**偶然**で、
+    /// 横断集約一覧の行は項目ごとに実 FS を引くのでその偶然が効かない。
+    ///
+    /// **確認ダイアログより前**に返ること（通すと「削除しますか」に答えた後で FS へ
+    /// 「親のないパス」が渡り、生の API エラーになる）。
+    #[test]
+    fn a_selection_containing_a_root_is_refused_before_the_confirm_dialog() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        for permanent in [false, true] {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                // 通常のファイルとドライブルートが同居する選択。
+                &[LOCAL_PIN, "C:\\"],
+                None,
+            );
+            let _rx = attach_listing_job_manager(&mut state);
+            dialogs.push_delete_confirm_result(true);
+
+            if permanent {
+                FileOperationController::handle_delete_paths_permanently(
+                    &mut state,
+                    HWND::default(),
+                );
+            } else {
+                FileOperationController::handle_delete_paths(&mut state, HWND::default());
+            }
+
+            assert!(
+                dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+                "ルートが混ざれば確認ダイアログを開かない (permanent={permanent})"
+            );
+            assert!(
+                state.ui.undo.pending.is_empty(),
+                "削除ジョブも投入されない (permanent={permanent})"
+            );
+            assert!(
+                !dialogs.error_calls.lock().unwrap().is_empty(),
+                "案内は出す（無反応にしない） (permanent={permanent})"
+            );
+        }
+    }
+
+    /// 空の選択に「ルートは削除できません」を出さないこと（#1759。判定の順序）。
+    ///
+    /// ルート判定を空選択の確認より前に置くと、`..` にカーソルがあるだけの状態で `Delete` を
+    /// 押しただけで案内が出る。
+    #[test]
+    fn an_empty_selection_does_not_raise_the_root_warning() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            None,
+        );
+
+        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "空の選択では案内を出さず黙って戻る"
+        );
+        assert!(dialogs.delete_confirm_names.lock().unwrap().is_empty());
+    }
+
+    /// 横断集約一覧の削除で、**1 件でも書き込み不可なら選択全体を拒否する**（#1757）。
+    ///
+    /// 規則は移動（`sources_writable_or_warn`）と同じ。「消せる項目だけ消す」にすると、利用者が
+    /// 選んだ集合と実際に消えるものがずれる。**確認ダイアログより前**に返すこと——通すと
+    /// 「削除しますか」に答えたあとでジョブが失敗する（#1328）。
+    #[test]
+    fn a_tag_listing_delete_is_rejected_when_one_item_is_read_only() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let readonly: Arc<dyn crate::domain::FileSystem> =
+            Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[LOCAL_PIN, CLOUD_PIN],
+            Some(readonly),
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+
+        assert!(
+            dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+            "書き込み不可が 1 件でも混ざれば確認ダイアログを開かない"
+        );
+        assert!(state.ui.undo.pending.is_empty(), "削除ジョブも投入されない");
+    }
+
+    /// 恒久削除の可否も**選択全体で 1 つに倒す**（#862 / #1757）。
+    ///
+    /// 恒久削除を保証できない FS（クラウド相当）が 1 件でも混ざれば、選択全体を通常削除にする
+    /// ——利用者が答える確認は 1 つなので、判定も 1 つ。項目ごとに分けると「元に戻せません」と
+    /// 答えたのに一部だけ戻せる（あるいはその逆）ことになる。
+    #[test]
+    fn a_mixed_selection_falls_back_to_the_trash_when_one_fs_cannot_delete_permanently() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![])); // 既定で恒久削除に対応
+        let cloud_inner = MockFileSystem::new(vec![]);
+        cloud_inner.set_permanent_delete_support(false); // サーバー側ごみ箱行き
+        let cloud: Arc<dyn crate::domain::FileSystem> = Arc::new(cloud_inner);
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[LOCAL_PIN, CLOUD_PIN],
+            Some(cloud),
+        );
+        let _rx = attach_listing_job_manager(&mut state);
+        dialogs.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths_permanently(&mut state, HWND::default());
+
+        assert_eq!(
+            *dialogs.delete_confirm_permanent.lock().unwrap(),
+            Some(false),
+            "1 件でも恒久削除を保証できなければ、確認も削除も通常削除へ倒す"
+        );
+    }
+
     /// 混在選択のうち **1 件でも解決できなければ選択全体を拒否する**（#1644）。
     ///
     /// 解決できた分だけ運ぶと、利用者が選んだうちの一部が黙って転送される。
@@ -5878,6 +6162,8 @@ mod tests {
             clean: moved > 0,
             overwrote: false,
             move_source_retained,
+            // 転送は「戻せない形で失う」操作ではない（#1757）。
+            deleted_any: false,
         }
     }
 

@@ -172,6 +172,7 @@ search-result-name = Search: {$term}
 tag-view-name = Tag: {$name}
 error-transfer-into-view = Cannot copy or move items into search results or tag views
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
+error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
 
 # Command palette (#42) command display names

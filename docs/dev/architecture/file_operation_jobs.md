@@ -137,20 +137,47 @@ pub struct JobContext<'a> {
 `execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
 呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
 
-### per-item FS とグルーピング（#457 / #1644）
+### per-item FS とグルーピング（#457 / #1644 / #1757）
 
-`CopyJob` / `MoveJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<TransferSource>`
+`CopyJob` / `MoveJob` / `DeleteJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<TransferSource>`
 （`{ path（FS 境界形）, name（表示名）, fs（出所 FS） }`）を受け取る。1 ユーザー操作＝1 ジョブを
 保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に扱える。
 
-多 FS の選択を作るのは横断集約一覧（`pinned://`、将来の `tag://`）で、UI 側の解決は
+多 FS の選択を作るのは横断集約一覧（`pinned://` / `tag://{id}`）で、UI 側の解決は
 `FileOperationController::selection_transfer_sources` に閉じている（#1644。詳細は
 [listview.md](../specs/ui/listview.md) の内部 D&D の節）。全項目が同一 FS の呼び出し元
 （通常の一覧・ツリー・`CF_HDROP`）は `TransferSource::all_from` で組み立てる——**入口は 1 つ**で、
 単一 FS 用の別 API は持たない。
 
 `execute()` は items を出所 FS の **インスタンス同一性**（`is_same_filesystem` = `Arc::ptr_eq`）で
-グループ化し、グループ単位で次のいずれかへ振り分ける。
+グループ化する。転送は `(出所 FS, 宛先の相対階層)` で切り（`group_transfer_items`。相対階層は
+階層再現コピー #1645）、**削除は出所 FS だけで切る**（`group_by_src_fs`）——削除には宛先が無く、
+したがって「宛先の下に切るサブフォルダー」も無いので、`rel_dir` で割ると同じ FS の項目が意味の
+無い理由で複数グループに分かれる。
+
+`DeleteJob` はグループごとに `delete_items` / `delete_items_permanently` を呼ぶ。**途中の
+グループで失敗しても、そこまでの実績を `?` の前に `transfer_undo` へ書く**（#1720 の型）。
+これを書かないと、実体が消えているのに履歴へ何も載らず、直後の `Z` が一つ前の無関係な操作を
+取り消す。
+
+`TransferUndoInfo` の 2 つの枠は役割が違う。
+
+| 枠 | 意味 |
+| --- | --- |
+| `items` | **復元の材料**（捕捉した `(元パス, ごみ箱内パス)`） |
+| `deleted_any` | **実体が 1 件以上消えたか**（グループが `Ok` を返すたびに立てる） |
+
+**「消えたか」を `items` の件数で測ってはいけない。** 材料を持たない削除が 2 種類ある——恒久
+削除はごみ箱内パスがそもそも生まれず、捕捉非対応の FS（クラウド等）は削除に成功しても
+`delete_items` が `Ok(Vec::new())` を返す。件数で見ると、どちらも「何も起きなかった」と読める。
+
+**グループ内での部分失敗は伝わらない。** ローカルの `delete_items` は取りこぼしがあると `Err`
+を返し、消せた分を戻り値へ載せないためで、そこを直すのは #1764（FS 実装全体へ波及する）。
+
+出所 FS が複数なら全件捕捉できても `clean=false` にする——逆操作も再削除も単一 FS へ投げる形
+なので、可逆レコードには載せられない（投入側の `PendingDelete::from_sources` と二重に倒してある）。
+
+転送（`CopyJob` / `MoveJob`）はグループ単位で次のいずれかへ振り分ける。
 
 - ネイティブ転送: グループの出所 FS が宛先と **同一インスタンス** かつ
   `WritableFileSystem::supports_native_transfer()`（既定 `true`）のとき、ネイティブの

@@ -114,7 +114,7 @@ fn test_request_delete_items() {
         PathBuf::from("C:\\test\\file1.txt"),
         PathBuf::from("C:\\test\\file2.txt"),
     ];
-    service.request_delete_items(targets.clone(), vec![], fs.clone(), None);
+    service.request_delete_items(local_sources(targets.clone(), &fs), None);
 
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
@@ -147,7 +147,7 @@ fn test_request_delete_items_permanently() {
         PathBuf::from("C:\\test\\file1.txt"),
         PathBuf::from("C:\\test\\file2.txt"),
     ];
-    service.request_delete_items_permanently(targets.clone(), vec![], fs.clone(), None);
+    service.request_delete_items_permanently(local_sources(targets.clone(), &fs), None);
 
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
@@ -819,11 +819,7 @@ fn test_request_empty_lists_no_call() {
     // 待つ対象が無いため待ち合わせは不要だが、その代わりに「投入されなかったこと」を
     // 戻り値の `None` で直接押さえる。`fs.get_calls()` が空であることだけを見ていると、
     // ジョブが投入されていてもワーカーが動く前に読んだだけで緑になり得る。
-    assert!(
-        service
-            .request_delete_items(vec![], vec![], fs.clone(), None)
-            .is_none()
-    );
+    assert!(service.request_delete_items(vec![], None).is_none());
     assert!(
         service
             .request_copy_items(vec![], PathBuf::from("C:\\dst"), fs.clone(), None)
@@ -911,7 +907,7 @@ fn test_permission_denied_error() {
     let target_path = PathBuf::from("C:\\test\\protected");
     fs.set_error(target_path.clone(), "Permission denied".to_string());
 
-    service.request_delete_items(vec![target_path], vec![], fs.clone(), None);
+    service.request_delete_items(local_sources(vec![target_path], &fs), None);
 
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
@@ -955,7 +951,7 @@ fn test_locked_file_error() {
     let locked_file = PathBuf::from("C:\\test\\locked.txt");
     fs.set_error(locked_file.clone(), "File is locked".to_string());
 
-    service.request_delete_items(vec![locked_file], vec![], fs.clone(), None);
+    service.request_delete_items(local_sources(vec![locked_file], &fs), None);
 
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
 
