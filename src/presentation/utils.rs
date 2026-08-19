@@ -106,6 +106,16 @@ pub fn section_listing_svg_id(current: &VirtualPath, item_path: &str) -> Option<
     None
 }
 
+/// その一覧が [`section_listing_svg_id`] の対象になりうるか（**行を見ずにカレントだけで決まる**）。
+///
+/// 行ごとの判定より前に 1 度だけ引くための入口。通常のフォルダーでは偽になるので、10 万件の
+/// 一覧で全行を舐めずに済む（アイコン適用は列挙のたびに走るホットパス, #1266）。
+///
+/// 定義を [`section_listing_svg_id`] と**同じ述語の組**から導くので、片方だけ増えることはない。
+pub fn is_section_listing(current: &VirtualPath) -> bool {
+    is_cloud_root(current) || is_tag_root(current)
+}
+
 /// 「ドライブ」セクション見出し（`drives://`, #656）か。
 pub fn is_drives_root(vpath: &VirtualPath) -> bool {
     matches!(

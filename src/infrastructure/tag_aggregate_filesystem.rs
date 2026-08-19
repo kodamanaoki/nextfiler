@@ -97,9 +97,7 @@ fn tag_location(id: &TagId) -> String {
 /// 「場所」列（#1303）の区切り文字を、その項目の出所で決める。
 ///
 /// バックスラッシュの世界は物理パスとアーカイブ内部パスだけで、残り（URL 系クラウド・
-/// SFTP / FTP / WebDAV / S3）は `/`。**どちらも名前に区切りを含められない**ので、
-/// [`RelativeLocation::from_joined`] で割り戻してよい（フォルダー名に `/` を置ける
-/// Google Drive / Box は、そもそも所在を出さない——[`item_location_of`] 参照）。
+/// SFTP / FTP / WebDAV / S3）は `/`。
 fn location_separator(vpath: &VirtualPath) -> char {
     match vpath {
         VirtualPath::Physical(_) | VirtualPath::Archive { .. } => '\\',
@@ -113,17 +111,28 @@ fn location_separator(vpath: &VirtualPath) -> char {
 /// 無いのだから相対にしようがなく、`C:\work\docs` の `docs` だけを見せても、別ドライブの
 /// 同名フォルダーと区別が付かない。
 ///
-/// # フラット ID のクラウドでは出さない
+/// # 割り戻せない表記では出さない
 ///
-/// タグの付与キーは Google Drive / Box では**その項目自身の不透明 ID**（#1317）で、親は
-/// 入っていない。所在を出すには 1 件ごとに追加の API 往復が要るうえ、`2024/Q1` のように
-/// 名前へ区切りを置けるので割り戻しも成り立たない（#1645）。空欄にする。
+/// [`RelativeLocation`] は**セグメント列を正**とし、表示はそこから区切りで連結して導く
+/// （#1645。名前に区切りを置ける FS で階層再現の宛先を取り違えないための設計）。したがって
+/// **連結で元へ戻らない表記は載せられない**——URL 形式の `sftp://host/…` は `://` が区切りの
+/// 2 連なので、割ると空セグメントが落ちて `sftp:/host/…` に化ける。
+///
+/// そこで**組んでから割り戻せたか確かめ**、一致しないものは所在なし（空欄）にする。バリアント
+/// ごとの許可リストを持たないのが要点で、スキームが増えても勝手に正しい側へ倒れる。末尾の
+/// 区切り（ドライブルート `C:\`）だけは連結側が持たないので、比較の前に落とす。
+///
+/// この結果、所在が出るのはローカルとアーカイブ内部で、クラウド・接続型は空欄になる。
+/// フラット ID のクラウド（Google Drive / Box）はそれ以前に親を持たない——付与キーが
+/// **その項目自身の不透明 ID**（#1317）なので、所在を出すには 1 件ごとに追加の API 往復が要る。
 fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
     if vpath.is_id_based() {
         return None;
     }
-    let parent = vpath.parent()?;
-    RelativeLocation::from_joined(&parent.address_bar_path(), location_separator(vpath))
+    let separator = location_separator(vpath);
+    let display = vpath.parent()?.address_bar_path();
+    let location = RelativeLocation::from_joined(&display, separator)?;
+    (location.display() == display.trim_end_matches(separator)).then_some(location)
 }
 
 /// 1 つのタグに付いたアイテムを、あらゆる場所から集めて見せる読み取り専用の疑似 FS。
@@ -689,5 +698,76 @@ mod tests {
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
         assert!(items[0].relative_dir.is_none());
+    }
+    /// ドライブ直下のファイルも所在を持つ。末尾の区切り（`C:\`）は連結側が持たないため、
+    /// 割り戻しの照合はそこを落としてから行う——落とさないと、この 1 ケースだけが空欄になる。
+    #[test]
+    fn an_item_at_a_drive_root_still_carries_its_location() {
+        let local = StubFs::new(&[(r"C:\report.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&local_url(r"C:\report.txt")]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        assert_eq!(rel.display(), "C:");
+    }
+
+    /// **URL 形式の場所には所在を載せない。** [`RelativeLocation`] は区切りで連結して表示を
+    /// 導くので、`://` を割ると空セグメントが落ちて `sftp:/host/…` に化ける（#1645 の
+    /// 「セグメント列が正」の裏返し）。化けた文字列を出すくらいなら空欄にする。
+    ///
+    /// バリアントごとの許可リストではなく**割り戻せたかの照合**で決めているので、この 1 件が
+    /// URL 形式一般を代表する。ローカルと**対で**見るのが要点——照合ごと外れると、両方に
+    /// 所在が載って片方が化ける。
+    #[test]
+    fn url_form_locations_are_left_empty_instead_of_being_mangled() {
+        let sftp_key = VirtualPath::Sftp {
+            host: "example.com".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+            path: "/home/alice/report.txt".to_string(),
+        }
+        .to_canonical_url();
+        let remote = StubFs::new(&[("/home/alice/report.txt", FileType::File, 1)]);
+        let local = StubFs::new(&[(r"C:\work\report.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&sftp_key, &local_url(r"C:\work\report.txt")]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(
+                StubResolver::default()
+                    .with("sftp://", remote)
+                    .with("file://", local),
+            ),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let mut located: Vec<(String, Option<String>)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i.path.to_string_lossy().to_string(),
+                    i.relative_dir.as_ref().map(|r| r.display().to_string()),
+                )
+            })
+            .collect();
+        located.sort();
+        assert_eq!(
+            located,
+            vec![
+                (
+                    r"C:\work\report.txt".to_string(),
+                    Some(r"C:\work".to_string())
+                ),
+                (
+                    "sftp://alice@example.com:22/home/alice/report.txt".to_string(),
+                    None
+                ),
+            ]
+        );
     }
 }

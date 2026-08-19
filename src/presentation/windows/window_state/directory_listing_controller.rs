@@ -698,6 +698,11 @@ impl DirectoryListingController {
     /// 決定点で、解決層の除外判定と同じ答えを見る。
     fn apply_section_listing_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
         let current = tab.navigator.get_current_path().clone();
+        // 対象の一覧でなければ行を 1 つも見ない。ここは列挙のたびに走るので、通常のフォルダー
+        // （10 万件ありうる）で全行を舐めさせない（#1266 のホットパス規律）。
+        if !crate::presentation::utils::is_section_listing(&current) {
+            return;
+        }
         let Some(lv) = &tab.list_view else {
             return;
         };
