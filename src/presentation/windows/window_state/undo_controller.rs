@@ -311,11 +311,11 @@ impl PendingTransfer {
     }
 }
 
-/// 全項目が同一 FS のときだけその FS を返す（#1644）。空・複数 FS では `None`。
+/// 全項目が同一 FS のときだけその FS を返す（#1644 / #1757）。空・複数 FS では `None`。
 ///
 /// move の Undo は「戻し先 FS へ戻し転送する」形なので、出所が割れている転送には
 /// 逆操作の材料が無い。代表 1 つを選ぶと別 FS のパスをその FS へ投げることになるため、
-/// **選ばない**ことを型で表す。
+/// **選ばない**ことを型で表す。削除の Undo（`restore_items`）/ Redo（再削除）も同じ。
 fn single_source_fs(sources: &[TransferSource]) -> Option<Arc<dyn FileSystem>> {
     let first = sources.first()?;
     sources
@@ -327,9 +327,30 @@ fn single_source_fs(sources: &[TransferSource]) -> Option<Arc<dyn FileSystem>> {
 /// delete 投入時に保持し、完了通知の `TransferUndoInfo`（捕捉したごみ箱内パス）と突き合わせて
 /// Delete レコードを確定するための文脈（#563）。元 `paths`/`names` は Redo の再削除・進捗表示に使う。
 pub struct PendingDelete {
-    pub fs: Arc<dyn FileSystem>,
+    /// 対象 FS。`None` は削除が**複数の FS にまたがる**（横断集約一覧からの削除, #1757）ことを
+    /// 表し、その削除は非可逆（`Opaque`）として記録される。
+    ///
+    /// 代表 1 つを載せると、Redo（再削除）が別 FS のパスをその FS へ投げることになる
+    /// （#1545 の事故形）。Undo（`restore_items`）も同じで、戻し先 FS は 1 つに定まらない。
+    /// [`PendingTransfer::src_fs`] と同型——**逆操作の材料そのものを持たせない**。
+    pub fs: Option<Arc<dyn FileSystem>>,
     pub paths: Vec<PathBuf>,
     pub names: Vec<String>,
+}
+
+impl PendingDelete {
+    /// ジョブへ渡すのと**同じ項目列**から文脈を組む（#1757）。
+    ///
+    /// 対象 FS も paths/names も項目列から導かれる値なので、呼び出し側に組み立てさせない
+    /// ——**同じ材料から 2 度導く形にすると、片方だけ更新し忘れる**（#1645 の
+    /// [`PendingTransfer::from_sources`] と同じ理由）。
+    pub fn from_sources(sources: &[TransferSource]) -> Self {
+        Self {
+            fs: single_source_fs(sources),
+            paths: sources.iter().map(|s| s.path.clone()).collect(),
+            names: sources.iter().map(|s| s.name.clone()).collect(),
+        }
+    }
 }
 
 /// 新規ファイル作成の投入時に保持し、完了通知の `TransferUndoInfo`（実際に作られたパス）と
@@ -522,15 +543,25 @@ fn build_batch_rename_record(
 /// 削除時に全トップレベル項目のごみ箱内パスを捕捉でき（`clean`）、復元能力を持つローカル FS の
 /// ときのみ可逆な `trash_paths` を載せる。捕捉漏れ／恒久削除／クラウドは `trash_paths` を空にし、
 /// 記録のみ・Undo 不可とする（厳密逆順は維持）。WindowState を介さない純粋ロジック。
+///
+/// **対象 FS が 1 つに定まらない削除（`fs: None`, #1757）は `Opaque` を積む。** `Delete` レコードは
+/// Undo（`restore_items`）も Redo（再削除）も単一 FS へ投げる形なので、複数 FS の削除は
+/// そこへ載せられない——`trash_paths` を空にした `Delete` にすると Redo が別 FS のパスを
+/// 1 つの FS へ投げる（#1545 の事故形）。記録そのものは落とさない（#541 / #1758）。
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
+    let Some(fs) = pd.fs else {
+        return OperationRecord::Opaque {
+            op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
+        };
+    };
     let trash_paths = match undo_info {
-        Some(info) if info.clean && pd.fs.as_shell_actionable().is_some() => {
+        Some(info) if info.clean && fs.as_shell_actionable().is_some() => {
             info.items.into_iter().map(|(_, trash)| trash).collect()
         }
         _ => Vec::new(),
     };
     OperationRecord::Delete {
-        fs: pd.fs,
+        fs,
         paths: pd.paths,
         names: pd.names,
         trash_paths,
@@ -557,7 +588,15 @@ fn rebuild_redo_record(
     match record {
         OperationRecord::Delete {
             fs, paths, names, ..
-        } => build_delete_record(PendingDelete { fs, paths, names }, undo_info),
+        } => build_delete_record(
+            PendingDelete {
+                // `Delete` レコードが在ること自体が「対象 FS は 1 つ」の証（#1757）。
+                fs: Some(fs),
+                paths,
+                names,
+            },
+            undo_info,
+        ),
         OperationRecord::Create {
             fs,
             created,
@@ -1248,9 +1287,10 @@ impl UndoController {
             } => jm.request_rename(new_path.clone(), old_name.clone(), fs.clone(), hwnd),
             OperationRecord::Create {
                 fs, created, name, ..
-            } => {
-                jm.request_delete_items(vec![created.clone()], vec![name.clone()], fs.clone(), hwnd)
-            }
+            } => jm.request_delete_items(
+                TransferSource::all_from(vec![created.clone()], vec![name.clone()], fs),
+                hwnd,
+            ),
             // Delete の Undo: 捕捉したごみ箱内パス（trash_paths）へ restore_items（undelete verb）。
             // 元 paths では復元できない（消えている）ため、ごみ箱内シェルパスを使う（#563）。
             OperationRecord::Delete {
@@ -1260,7 +1300,7 @@ impl UndoController {
             OperationRecord::Copy { dest_fs, items, .. } => {
                 let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
                 let names = file_names(&dests);
-                jm.request_delete_items(dests, names, dest_fs.clone(), hwnd)
+                jm.request_delete_items(TransferSource::all_from(dests, names, dest_fs), hwnd)
             }
             // Move の Undo: dest 群を出所の親（src_parent）へ戻す（#560/#542）。
             OperationRecord::Move {
@@ -1286,13 +1326,13 @@ impl UndoController {
             OperationRecord::Duplicate { fs, items, .. } => {
                 let created: Vec<PathBuf> = items.iter().map(|i| i.created.clone()).collect();
                 let names = items.iter().map(|i| i.item.new_name.clone()).collect();
-                jm.request_delete_items(created, names, fs.clone(), hwnd)
+                jm.request_delete_items(TransferSource::all_from(created, names, fs), hwnd)
             }
             // Shortcut の Undo: 生成した .lnk 群をごみ箱送り（#590）。
             OperationRecord::Shortcut { fs, items } => {
                 let lnks: Vec<PathBuf> = items.iter().map(|(_, lnk)| lnk.clone()).collect();
                 let names = file_names(&lnks);
-                jm.request_delete_items(lnks, names, fs.clone(), hwnd)
+                jm.request_delete_items(TransferSource::all_from(lnks, names, fs), hwnd)
             }
             // 一括リネームの Undo: 逆向きのプラン（new_path → old_name を逆順）を、前向きと
             // 同じ一括リネームジョブとして投入する（#935）。
@@ -1364,7 +1404,10 @@ impl UndoController {
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {
                 fs, paths, names, ..
-            } => jm.request_delete_items(paths.clone(), names.clone(), fs.clone(), hwnd),
+            } => jm.request_delete_items(
+                TransferSource::all_from(paths.clone(), names.clone(), fs),
+                hwnd,
+            ),
             // Copy の Redo: src 群を dest_dir へ**同じ配置で**再コピー（#1645）。
             OperationRecord::Copy {
                 src_fs,
@@ -1743,7 +1786,7 @@ mod tests {
         // 全件捕捉（clean）＋ローカル FS → trash_paths を載せた可逆 Delete。
         let fs = local_fs();
         let pd = PendingDelete {
-            fs: fs.clone(),
+            fs: Some(fs.clone()),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
         };
@@ -1774,7 +1817,7 @@ mod tests {
         // 一部恒久削除（clean=false）→ trash_paths 空・非可逆（厳密逆順は Delete 記録で維持）。
         let fs = local_fs();
         let pd = PendingDelete {
-            fs: fs.clone(),
+            fs: Some(fs.clone()),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
         };
@@ -1797,11 +1840,83 @@ mod tests {
         // 捕捉情報なし（クラウド等）→ 非可逆 Delete。
         let fs = local_fs();
         let pd = PendingDelete {
-            fs,
+            fs: Some(fs),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
         };
         let rec = build_delete_record(pd, None);
+        assert!(!rec.is_undoable());
+    }
+
+    /// 投入時の文脈は、**ジョブへ渡すのと同じ項目列**から対象 FS と paths/names を導く（#1757）。
+    ///
+    /// 出所が割れていれば `fs` は `None`——代表 1 つを載せると、Redo（再削除）が別 FS のパスを
+    /// その FS へ投げる（#1545 の事故形）。
+    #[test]
+    fn a_pending_delete_derives_its_fs_from_the_item_list() {
+        let local = local_fs();
+        let cloud: Arc<dyn FileSystem> = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+        let src = |path: &str, name: &str, fs: &Arc<dyn FileSystem>| TransferSource {
+            path: PathBuf::from(path),
+            name: name.to_string(),
+            fs: fs.clone(),
+            rel_dir: Vec::new(),
+        };
+
+        let single = PendingDelete::from_sources(&[
+            src("C:\\a.txt", "a.txt", &local),
+            src("C:\\b.txt", "b.txt", &local),
+        ]);
+        assert!(single.fs.is_some(), "同一 FS の選択なら対象 FS は定まる");
+        assert_eq!(
+            single.paths,
+            vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")]
+        );
+        assert_eq!(single.names, vec!["a.txt", "b.txt"]);
+
+        let mixed = PendingDelete::from_sources(&[
+            src("C:\\a.txt", "a.txt", &local),
+            src("gdrive://x", "報告書", &cloud),
+        ]);
+        assert!(
+            mixed.fs.is_none(),
+            "複数 FS にまたがる削除は逆操作の材料を持たない"
+        );
+        assert_eq!(mixed.names, vec!["a.txt", "報告書"], "表示名は項目列のもの");
+    }
+
+    /// 対象 FS が 1 つに定まらない削除は `Opaque` として積む（#1757）。
+    ///
+    /// `trash_paths` を空にした `Delete` にすると、記録としては残るが **Redo が別 FS のパスを
+    /// 1 つの FS へ投げる**。記録そのものは落とさない（#541 / #1758——`Opaque` なので直後の
+    /// `Z` は「取り消せません」で止まり、一つ前の操作を飛び越えない）。
+    #[test]
+    fn a_multi_fs_delete_is_recorded_as_opaque() {
+        let pd = PendingDelete {
+            fs: None,
+            paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("gdrive://x")],
+            names: vec!["a.txt".to_string(), "報告書".to_string()],
+        };
+        // 実績（ごみ箱内パス）が載っていても、可逆な Delete へは倒さない。
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
+            )],
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+        };
+        let rec = build_delete_record(pd, Some(info));
+        assert!(
+            matches!(
+                rec,
+                OperationRecord::Opaque {
+                    op_type: crate::application::job_manager::file_op::DELETE_ITEMS
+                }
+            ),
+            "複数 FS の削除は DELETE_ITEMS の Opaque として積む"
+        );
         assert!(!rec.is_undoable());
     }
 
@@ -1854,7 +1969,7 @@ mod tests {
         s.pending.insert(
             id,
             JobHistoryContext::ForwardDelete(PendingDelete {
-                fs: fs.clone(),
+                fs: Some(fs.clone()),
                 paths: vec![PathBuf::from("C:\\a.txt")],
                 names: vec!["a.txt".to_string()],
             }),
@@ -1937,7 +2052,7 @@ mod tests {
             &mut state,
             job_id,
             PendingDelete {
-                fs,
+                fs: Some(fs),
                 paths: vec![PathBuf::from("C:\\a.txt")],
                 names: vec!["a.txt".to_string()],
             },
@@ -1986,9 +2101,11 @@ mod tests {
             let fs = state.services.file_system.clone();
             crate::presentation::windows::window_state::FileOperationController::submit_delete(
                 &mut state,
-                vec![PathBuf::from("C:\\a.txt")],
-                vec!["a.txt".to_string()],
-                fs,
+                TransferSource::all_from(
+                    vec![PathBuf::from("C:\\a.txt")],
+                    vec!["a.txt".to_string()],
+                    &fs,
+                ),
                 HWND(std::ptr::null_mut()),
                 permanent,
             );

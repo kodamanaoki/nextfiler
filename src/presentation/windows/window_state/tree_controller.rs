@@ -4696,9 +4696,11 @@ mod tests {
         let fs = state.services.file_system.clone();
         crate::presentation::windows::window_state::FileOperationController::submit_delete(
             &mut state,
-            vec![f2.to_path_buf()],
-            vec!["Folder2".to_string()],
-            fs,
+            crate::domain::file_system::TransferSource::all_from(
+                vec![f2.to_path_buf()],
+                vec!["Folder2".to_string()],
+                &fs,
+            ),
             HWND(std::ptr::null_mut()),
             false,
         );

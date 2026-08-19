@@ -844,42 +844,39 @@ impl JobManager {
         Some(self.submit(Box::new(ChangeAttributesJob { entries, fs })))
     }
 
+    /// 削除（ごみ箱送り）を投入する。`items` は項目ごとに出所 FS を持つ（#1757）——
+    /// 横断集約一覧（`tag://{id}`, #1318）の 1 回の選択はローカルとクラウドにまたがりうる。
+    ///
+    /// **単一 FS の呼び出し元も同じ入口を使う**（[`TransferSource::all_from`] で包む）。
+    /// 「単一 FS 用」を別に残すと、per-item に解けていない経路がどれか分からなくなる。
     pub fn request_delete_items(
         &self,
-        paths: Vec<PathBuf>,
-        names: Vec<String>,
-        fs: Arc<dyn FileSystem>,
+        items: Vec<TransferSource>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
-        self.submit_delete(paths, names, fs, hwnd, false)
+        self.submit_delete(items, hwnd, false)
     }
 
     /// ごみ箱を経由しない恒久削除を投入する（#862）。Undo 対象外。
     pub fn request_delete_items_permanently(
         &self,
-        paths: Vec<PathBuf>,
-        names: Vec<String>,
-        fs: Arc<dyn FileSystem>,
+        items: Vec<TransferSource>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
-        self.submit_delete(paths, names, fs, hwnd, true)
+        self.submit_delete(items, hwnd, true)
     }
 
     fn submit_delete(
         &self,
-        paths: Vec<PathBuf>,
-        names: Vec<String>,
-        fs: Arc<dyn FileSystem>,
+        items: Vec<TransferSource>,
         hwnd: Option<WindowHandle>,
         permanent: bool,
     ) -> Option<JobId> {
-        if paths.is_empty() {
+        if items.is_empty() {
             return None;
         }
         Some(self.submit(Box::new(DeleteJob {
-            paths,
-            names,
-            fs,
+            items,
             hwnd: hwnd.map(|h| h.0),
             permanent,
         })))

@@ -299,15 +299,16 @@ fn needs_writable_target(ctx: &CommandContext) -> bool {
 /// できる。ここを `needs_writable_target` のままにすると、FS 横断の移動が**メニューからは
 /// 永久に押せない**（D&D では効く、という食い違いになる）。
 ///
-/// **移動だけに足す**。削除・恒久削除・リネーム・複製・タイムスタンプは対象の実 FS を
-/// 引かないと可否が決まらず、実行側にも per-item に解く経路が無い——有効にしても
-/// 「押せるのに警告で返る」を作るだけになる（削除の器は #1755）。
+/// **移動と削除に足す**。リネーム・複製・タイムスタンプは対象の実 FS を引かないと可否が
+/// 決まらず、実行側にも per-item に解く経路が無い——有効にしても「押せるのに警告で返る」を
+/// 作るだけになる。削除は #1757 で per-item の器が入ったので
+/// [`needs_deletable_target`] 側も同じ扱いにしてある。
 fn needs_movable_target(ctx: &CommandContext) -> bool {
     ctx.has_target && (ctx.target_writable || ctx.cross_fs_listing)
 }
-/// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600）。
+/// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600 / #1757）。
 ///
-/// [`needs_writable_target`] に**ごみ箱を足したもの**。ごみ箱の項目は `WritableFileSystem` を
+/// [`needs_writable_target`] に**ごみ箱と横断集約一覧を足したもの**。ごみ箱の項目は `WritableFileSystem` を
 /// 通らない（`ShellFileSystem` は `as_writable()` を持たない）が、シェルの `delete` verb で
 /// 恒久削除できる——実測でごみ箱項目が持つ verb は `undelete` / `cut` / `delete` /
 /// `properties` の 4 つで、SFGAO にも `SFGAO_CANDELETE` が立つ（#1564 の実測表）。
@@ -319,8 +320,15 @@ fn needs_movable_target(ctx: &CommandContext) -> bool {
 /// ごみ箱では通常削除も恒久削除として実行する（既にごみ箱にある項目をごみ箱へ送る意味が無い。
 /// Explorer も同じ）。その分岐は実行側（`FileOperationController::handle_delete_selection`）が
 /// 持ち、ここは「消せるか」だけを答える。
+///
+/// **横断集約一覧を足すのは #1757 から**。それまでは per-item FS の削除の器が無く、有効に
+/// しても「押せるのに警告で返る」だけだった。器が入った今は移動と同じ扱いで、`tag://{id}` の
+/// 行は実体の削除、`pinned://` の行はピン留めの解除（#1755）へ実行側が振り分ける
+/// ——どちらも押せて実る。
 fn needs_deletable_target(ctx: &CommandContext) -> bool {
-    needs_writable_target(ctx) || needs_recycle_bin_target(ctx)
+    needs_writable_target(ctx)
+        || needs_recycle_bin_target(ctx)
+        || (ctx.has_target && ctx.cross_fs_listing)
 }
 /// 親フォルダーがあるときだけ有効（上へ）。
 fn needs_parent(ctx: &CommandContext) -> bool {
@@ -3007,19 +3015,19 @@ mod tests {
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &ctx));
     }
 
-    /// 横断集約一覧（`pinned://`）では、カレントの FS が読み取り専用でも**移動だけ**が有効になる
-    /// （#1644）。
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）では、カレントの FS が読み取り専用でも
+    /// **移動と削除**が有効になる（#1644 / #1757）。
     ///
     /// 横断集約一覧の項目は別の場所の実体を指すので、対象の FS はカレント（読み取り専用の
     /// セクション疑似 FS）ではない——ツリーにフォーカスがあるときと同じ食い違いで、同じ扱いに
     /// する。ここが閉じていると FS 横断の移動が**メニューからは永久に押せない**（D&D では
-    /// 効く、という食い違いになる）。
+    /// 効く、という食い違いになる）。削除は #1757 で per-item FS の器が入ったので同じ扱い。
     ///
-    /// **緩めた範囲が移動に留まること**も併せて固定する。削除・リネーム・複製・タイムスタンプは
-    /// 実行側に per-item に解く経路が無いので、開けると「押せるのに警告で返る」だけ
-    /// になる（削除の器は #1644 のスコープ外）。
+    /// **緩めた範囲がそこに留まること**も併せて固定する。リネーム・一括リネーム・複製・
+    /// タイムスタンプは実行側に per-item に解く経路が無いので、開けると「押せるのに警告で
+    /// 返る」だけになる。
     #[test]
-    fn only_move_opens_up_inside_a_cross_fs_listing() {
+    fn move_and_delete_open_up_inside_a_cross_fs_listing() {
         let pinned = CommandContext {
             writable: false,
             target_writable: false,
@@ -3027,13 +3035,14 @@ mod tests {
             in_recycle_bin: false,
             ..full()
         };
-        assert!(
-            enabled(menu::IDM_EDIT_MOVE, &pinned),
-            "横断集約一覧で移動が淡色のまま"
-        );
         for id in [
+            menu::IDM_EDIT_MOVE,
             menu::IDM_EDIT_DELETE,
             menu::IDM_EDIT_DELETE_PERMANENT,
+        ] {
+            assert!(enabled(id, &pinned), "横断集約一覧で id={id} が淡色のまま");
+        }
+        for id in [
             menu::IDM_EDIT_RENAME,
             menu::IDM_BATCH_RENAME,
             menu::IDM_FILE_DUPLICATE,
@@ -3042,6 +3051,19 @@ mod tests {
             assert!(
                 !enabled(id, &pinned),
                 "横断集約一覧で id={id} まで開いている"
+            );
+        }
+        // 対象が無ければ削除も無効（一覧を開いているだけでは押せない）。
+        for id in [menu::IDM_EDIT_DELETE, menu::IDM_EDIT_DELETE_PERMANENT] {
+            assert!(
+                !enabled(
+                    id,
+                    &CommandContext {
+                        has_target: false,
+                        ..pinned
+                    }
+                ),
+                "対象が無いのに id={id} が押せる"
             );
         }
         // カレントへ書くもの（新規フォルダー・貼り付け）は横断集約一覧では依然できない。

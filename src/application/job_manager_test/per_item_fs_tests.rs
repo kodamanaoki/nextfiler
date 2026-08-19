@@ -5,8 +5,8 @@
 //! ジョブ単位で 1 つの `ConflictResolver` を共有し、項目単位の結果（`ItemOutcome`）を記録する。
 
 use super::super::{
-    CopyJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, TransferUndoInfo,
-    cross_fs_copy_items,
+    CopyJob, DeleteJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob,
+    TransferUndoInfo, cross_fs_copy_items,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
@@ -921,4 +921,191 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
         undo.move_source_retained,
         "出所削除失敗で move_source_retained が立つべき (#544 Phase 2)"
     );
+}
+
+// -------------------------------------------------------------------------
+// 削除の per-item FS 化（#1757）
+// -------------------------------------------------------------------------
+
+/// 恒久削除の呼び出しを取り出す（[`delete_call_paths`] の恒久版）。
+fn permanent_delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::DeleteItemsPermanently(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 複数 FS にまたがる削除は、**FS ごとに束ね直して**それぞれの `delete_items` へ届くこと（#1757）。
+///
+/// 横断集約一覧（`tag://{id}`, #1318）の 1 回の選択はローカルとクラウドにまたがりうる。代表 1 つの
+/// FS へ全パスを投げると、別 FS のパスをその FS が消しにいく（#1545 の事故形）。
+#[test]
+fn delete_job_groups_by_src_fs() {
+    let fs_a_inner = MockFileSystem::new(vec![]);
+    let fs_a_calls = fs_a_inner.calls.clone();
+    let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    let fs_b_calls = fs_b_inner.calls.clone();
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let a1 = PathBuf::from("C:\\a\\1.txt");
+    let b1 = PathBuf::from("gdrive://b1");
+    let a2 = PathBuf::from("C:\\a\\2.txt");
+
+    // 交互に並べても、届く単位は FS ごとにまとまる（1 FS あたり 1 回）。
+    let job = DeleteJob {
+        items: srcs(vec![
+            (a1.clone(), "1.txt".into(), fs_a.clone()),
+            (b1.clone(), "報告書".into(), fs_b.clone()),
+            (a2.clone(), "2.txt".into(), fs_a.clone()),
+        ]),
+        hwnd: None,
+        permanent: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    run_job(job, &ui).expect("どちらの FS も成功する");
+
+    assert_eq!(
+        delete_call_paths(&fs_a_calls.lock().unwrap()),
+        vec![vec![a1, a2]],
+        "fs_a には自分の分だけが 1 回で届く"
+    );
+    assert_eq!(
+        delete_call_paths(&fs_b_calls.lock().unwrap()),
+        vec![vec![b1]],
+        "fs_b には自分の分だけが 1 回で届く"
+    );
+}
+
+/// 恒久削除も同じくグループ単位で `delete_items_permanently` へ届くこと（#862 / #1757）。
+#[test]
+fn permanent_delete_job_groups_by_src_fs() {
+    let fs_a_inner = MockFileSystem::new(vec![]);
+    let fs_a_calls = fs_a_inner.calls.clone();
+    let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    let fs_b_calls = fs_b_inner.calls.clone();
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let a1 = PathBuf::from("C:\\a\\1.txt");
+    let b1 = PathBuf::from("gdrive://b1");
+    let job = DeleteJob {
+        items: srcs(vec![
+            (a1.clone(), "1.txt".into(), fs_a.clone()),
+            (b1.clone(), "報告書".into(), fs_b.clone()),
+        ]),
+        hwnd: None,
+        permanent: true,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    run_job(job, &ui).expect("どちらの FS も成功する");
+
+    assert_eq!(
+        permanent_delete_call_paths(&fs_a_calls.lock().unwrap()),
+        vec![vec![a1]]
+    );
+    assert_eq!(
+        permanent_delete_call_paths(&fs_b_calls.lock().unwrap()),
+        vec![vec![b1]]
+    );
+}
+
+/// **グループの途中で失敗しても、そこまでに消えた分は `transfer_undo` に載ること**（#1720 の型）。
+///
+/// ここを落とすと `undo_info.items` が空になり、実際には消えた項目が履歴へ載らない
+/// ——直後の `Z` が**一つ前の無関係な操作**を取り消す。
+#[test]
+fn a_partially_failed_delete_still_records_what_was_trashed() {
+    let fs_a_inner = MockFileSystem::new(vec![]);
+    fs_a_inner.set_trash_capture(true); // ローカル相当（捕捉対応）
+    let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
+    let b1 = PathBuf::from("gdrive://b1");
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    fs_b_inner.set_error(b1.clone(), "delete denied".to_string());
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let a1 = PathBuf::from("C:\\a\\1.txt");
+    let job = DeleteJob {
+        items: srcs(vec![
+            (a1.clone(), "1.txt".into(), fs_a),
+            (b1, "報告書".into(), fs_b),
+        ]),
+        hwnd: None,
+        permanent: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
+    let undo = undo.expect("失敗でも transfer_undo は載る（#1720）");
+    assert_eq!(
+        undo.items.iter().map(|(src, _)| src).collect::<Vec<_>>(),
+        vec![&a1],
+        "消えた分だけが実績として載ること"
+    );
+    assert!(!undo.clean, "失敗した削除は可逆にしない");
+}
+
+/// 出所 FS が複数なら、**全件捕捉できても**可逆にしないこと（#1757）。
+///
+/// 逆操作（`restore_items`）も再削除も 1 つの FS へ投げる形なので、複数 FS の削除は
+/// 可逆レコードに載せられない。投入側（`PendingDelete::from_sources`）と二重に倒しておく。
+#[test]
+fn a_multi_fs_delete_is_never_clean() {
+    let fs_a_inner = MockFileSystem::new(vec![]);
+    fs_a_inner.set_trash_capture(true);
+    let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    fs_b_inner.set_trash_capture(true);
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (PathBuf::from("C:\\a\\1.txt"), "1.txt".into(), fs_a),
+            (PathBuf::from("D:\\b\\1.txt"), "1.txt".into(), fs_b),
+        ]),
+        hwnd: None,
+        permanent: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_ok(), "どちらも成功する");
+    let undo = undo.expect("transfer_undo は載る");
+    assert_eq!(undo.items.len(), 2, "実績は両 FS 分そろう");
+    assert!(!undo.clean, "出所 FS が複数の削除は可逆にしない");
+}
+
+/// 単一 FS の削除は従来どおり——1 回の呼び出しで、全件捕捉できれば可逆（#563）。
+#[test]
+fn a_single_fs_delete_stays_reversible() {
+    let inner = MockFileSystem::new(vec![]);
+    inner.set_trash_capture(true);
+    let calls = inner.calls.clone();
+    let fs: Arc<dyn FileSystem> = Arc::new(inner);
+    let a1 = PathBuf::from("C:\\a\\1.txt");
+    let a2 = PathBuf::from("C:\\a\\2.txt");
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (a1.clone(), "1.txt".into(), fs.clone()),
+            (a2.clone(), "2.txt".into(), fs.clone()),
+        ]),
+        hwnd: None,
+        permanent: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_ok());
+    assert_eq!(
+        delete_call_paths(&calls.lock().unwrap()),
+        vec![vec![a1, a2]],
+        "単一 FS なら呼び出しは 1 回のまま"
+    );
+    let undo = undo.expect("transfer_undo は載る");
+    assert!(undo.clean, "単一 FS で全件捕捉できたなら可逆");
 }
