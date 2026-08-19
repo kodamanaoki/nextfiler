@@ -171,6 +171,65 @@ impl TagManager {
             .map(|(key, _)| key.clone())
             .collect()
     }
+
+    /// 付与表が持つすべてのキー（順序は不定）。
+    ///
+    /// 残骸の掃除（#1319）が走査元に使う。実体が消えたキーを探すのはここから始まる。
+    pub fn assigned_keys(&self) -> Vec<String> {
+        self.lock().assignments.keys().cloned().collect()
+    }
+
+    /// `key` に付いているタグ ID を**付与順**で返す。付いていなければ空。
+    ///
+    /// [`TagStore::tags_for`] とは別物。あちらは表示のために定義順の [`Tag`] を返し、定義から
+    /// 消えた ID を落とす。追従（#1319）が要るのは「この操作で何を動かしたか」の控えで、
+    /// 落とすと Undo で戻す対象が欠ける。
+    pub fn assigned_ids(&self, key: &str) -> Vec<TagId> {
+        self.lock()
+            .assignments
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// `ids` をまとめて付与する。既に付いている ID と定義の無い ID は飛ばし、1 つでも付いたら
+    /// `true`。付与済みの並びは保ち、新しい ID を末尾へ足す。
+    ///
+    /// 追従（#1319）は宛先の既存の付与を**消さない**。上書きコピーで宛先に既にタグが付いて
+    /// いたとき、出所のタグで置き換えると利用者が宛先へ付けたタグが黙って消える。
+    pub fn assign_all(&self, key: &str, ids: &[TagId]) -> bool {
+        let mut guard = self.lock();
+        let known: Vec<TagId> = guard.tags.iter().map(|t| t.id.clone()).collect();
+        // 付けられる ID が 1 つも無いなら、空のキーを作らずに抜ける（`entry` は挿してしまう）。
+        if !ids.iter().any(|id| known.contains(id)) {
+            return false;
+        }
+        let entry = guard.assignments.entry(key.to_string()).or_default();
+        let mut changed = false;
+        for id in ids {
+            if known.contains(id) && !entry.contains(id) {
+                entry.push(id.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// `ids` をまとめて解除する。空になったキーは持たない。1 つでも外れたら `true`。
+    pub fn unassign_all(&self, key: &str, ids: &[TagId]) -> bool {
+        let mut guard = self.lock();
+        let Some(entry) = guard.assignments.get_mut(key) else {
+            return false;
+        };
+        let before = entry.len();
+        entry.retain(|i| !ids.contains(i));
+        let changed = entry.len() != before;
+        // 空のキーは残さない（保存のたびに空エントリが増えるのを防ぐ）。
+        if entry.is_empty() {
+            guard.assignments.remove(key);
+        }
+        changed
+    }
 }
 
 impl TagStore for TagManager {
@@ -328,6 +387,54 @@ mod tests {
 
         let ids: Vec<_> = mgr.tags_for(KEY).into_iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![red, blue]);
+    }
+
+    /// 追従（#1319）の控えは**付与順**で取る。定義順の [`TagStore::tags_for`] と違い、
+    /// 定義から消えた ID も落とさない——落とすと Undo で戻す対象が欠ける。
+    #[test]
+    fn assigned_ids_keeps_the_assignment_order() {
+        let (mgr, red, blue) = manager_with_two_tags();
+        // 後から定義した blue を先に付ける。
+        mgr.assign(KEY, &blue);
+        mgr.assign(KEY, &red);
+        assert_eq!(mgr.assigned_ids(KEY), vec![blue.clone(), red.clone()]);
+        // 表示側は定義順（並びが違うことをここで固定する）。
+        let shown: Vec<_> = mgr.tags_for(KEY).into_iter().map(|t| t.id).collect();
+        assert_eq!(shown, vec![red, blue]);
+    }
+
+    /// 追従は宛先の既存の付与を**消さない**。置き換える形にすると、上書きコピーで宛先へ
+    /// 付けていたタグが黙って消える。
+    #[test]
+    fn assign_all_merges_into_the_destinations_existing_tags() {
+        let (mgr, red, blue) = manager_with_two_tags();
+        mgr.assign(KEY, &blue);
+        assert!(mgr.assign_all(KEY, &[red.clone()]));
+        assert_eq!(mgr.assigned_ids(KEY), vec![blue, red.clone()]);
+        // 既に付いている ID だけなら変化なし。
+        assert!(!mgr.assign_all(KEY, &[red]));
+    }
+
+    /// 定義の無い ID しか渡されなかったときに、空のキーを作らない。作ると
+    /// `unassign_all` を通らないまま `tags.toml` に空エントリが残る。
+    #[test]
+    fn assign_all_of_undefined_tags_leaves_no_key_behind() {
+        let (mgr, _, _) = manager_with_two_tags();
+        assert!(!mgr.assign_all(KEY, &[TagId::new("t99")]));
+        assert!(mgr.snapshot().assignments.is_empty());
+    }
+
+    #[test]
+    fn unassign_all_drops_the_key_when_it_empties() {
+        let (mgr, red, blue) = manager_with_two_tags();
+        mgr.assign(KEY, &red);
+        mgr.assign(KEY, &blue);
+        assert!(mgr.unassign_all(KEY, &[red.clone()]));
+        assert_eq!(mgr.assigned_ids(KEY), vec![blue.clone()]);
+        assert!(mgr.unassign_all(KEY, &[blue]));
+        assert!(mgr.snapshot().assignments.is_empty());
+        // 付いていない ID の解除は変化なし。
+        assert!(!mgr.unassign_all(KEY, &[red]));
     }
 
     /// 手編集された `tags.toml` の生パスも、読み込み時に正規 URL へ揃える。揃えないと

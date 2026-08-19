@@ -1,0 +1,550 @@
+//! ファイル操作へのタグ追従（#1319）。
+//!
+//! タグの付与先は正規 URL（#1317）なので、実体を動かすとキーが変わる。追従させないと
+//! 「整理したらタグが全部外れた」になり、タグを付ける動機そのものが失われる。
+//!
+//! # 実績で確定する
+//!
+//! 追従は**投入時に組み、完了時に実績と突き合わせて適用する**（[`TagFollowPlan`]）。投入時に
+//! 確定させられないのは、宛先の名前がワーカー側で決まるから——一意名の解決（`a (2).txt`）も
+//! 部分失敗もそこで起きる。投入した一覧をそのまま信じると、作られなかった宛先へタグが移る
+//! （#1079 / #935 / #1427 と同じ「実績で確定する」型）。
+//!
+//! # 逆向きは導出し直さない
+//!
+//! Undo / Redo の投入経路（`UndoController::submit_reverse` / `submit_forward`）は前向きの
+//! 合流点（`submit_transfer` など）を**通らない**。そこで逆向きの導出をもう一度書くと、
+//! 経路の数だけ取りこぼしが再発する。代わりに、前向きで実際に動かした対を
+//! [`TagKeyChange`] として履歴の 1 段（`HistoryEntry`）へ載せ、Undo は
+//! [`TagKeyChange::revert`] を適用するだけにしてある——逆適用に FS の形の知識が要らない。
+//!
+//! # フォルダーは配下ごと動く
+//!
+//! フォルダーを 1 つ動かすだけで配下の付与すべてが対象になる。実体を列挙する必要は無く、
+//! 付与表（`tags.toml` の中身＝小さい）を走査して接頭辞で拾えばよい。
+
+use crate::application::navigator::{
+    is_key_at_or_under, rebase_identity_key, renamed_identity_key, transferred_identity_key,
+};
+use crate::application::tag_manager::TagManager;
+use crate::domain::tag::TagId;
+use crate::domain::virtual_path::VirtualPath;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// 1 つの操作がタグの付与へ加えた変更 1 件（#1319）。
+///
+/// 履歴の 1 段が**実績として**持つ。Undo は [`revert`](Self::revert) したものを適用する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagKeyChange {
+    /// 付け替え（移動 / リネーム）。出所の付与は消える。
+    Moved {
+        from: String,
+        to: String,
+        tags: Vec<TagId>,
+    },
+    /// 複写（コピー / 複製）。出所の付与はそのまま残る。
+    Copied { to: String, tags: Vec<TagId> },
+    /// 消去（恒久削除 / 残骸の掃除）。
+    Forgotten { key: String, tags: Vec<TagId> },
+}
+
+impl TagKeyChange {
+    /// この変更を打ち消す変更。
+    ///
+    /// **全域関数**にしてあるのが要点で、Undo 側は種別ごとの分岐を持たない。動かした対を
+    /// そのまま覚えているので、逆向きのキーを導出し直す必要も無い。
+    pub fn revert(&self) -> Self {
+        match self {
+            Self::Moved { from, to, tags } => Self::Moved {
+                from: to.clone(),
+                to: from.clone(),
+                tags: tags.clone(),
+            },
+            Self::Copied { to, tags } => Self::Forgotten {
+                key: to.clone(),
+                tags: tags.clone(),
+            },
+            Self::Forgotten { key, tags } => Self::Copied {
+                to: key.clone(),
+                tags: tags.clone(),
+            },
+        }
+    }
+
+    /// ストアへ適用する。1 つでも付与が変われば `true`（呼び出し側の保存・再描画の判断に使う）。
+    ///
+    /// 定義から消えたタグは [`TagManager::assign_all`] が黙って飛ばす。操作と Undo の間に
+    /// タグそのものを消した場合で、消えたタグが蘇らないのが正しい。
+    pub fn apply(&self, store: &TagManager) -> bool {
+        match self {
+            Self::Moved { from, to, tags } => {
+                let removed = store.unassign_all(from, tags);
+                // 付け替えは「外して付ける」。付ける側だけが効くこともある（出所の付与が
+                // 別経路で先に消えていた場合）ので、変化の有無は両方の OR で見る。
+                store.assign_all(to, tags) || removed
+            }
+            Self::Copied { to, tags } => store.assign_all(to, tags),
+            Self::Forgotten { key, tags } => store.unassign_all(key, tags),
+        }
+    }
+}
+
+/// 変更列をまとめて適用する。1 件でも変化があれば `true`。
+pub fn apply_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
+    changes.iter().fold(false, |acc, c| c.apply(store) | acc)
+}
+
+/// 変更列を打ち消す（Undo）。適用順の逆で戻す。
+pub fn revert_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
+    changes
+        .iter()
+        .rev()
+        .fold(false, |acc, c| c.revert().apply(store) | acc)
+}
+
+/// 投入時に組み、完了時に実績と突き合わせて適用する追従計画（#1319）。
+///
+/// 出所側のキーは**投入時にしか導けない**（一覧のカレントを見ないと `sftp://host/...` の
+/// ような正規 URL を組めず、完了通知が返す FS 境界パスからは復元できない）。宛先側は逆に
+/// **完了時にしか確定しない**。両端の材料が別の時点にあるので、計画という形で橋渡しする。
+#[derive(Debug, Clone)]
+pub enum TagFollowPlan {
+    /// コピー / 移動。実績の `(出所, 宛先)` 対から宛先キーを組む。
+    Transfer {
+        is_move: bool,
+        /// 宛先ロケーション。FS 境界パスではなく**正規 URL を組める側**を持つ。
+        dest_dir: VirtualPath,
+        /// 出所の FS 境界パス → その項目の同一性キー。実績は出所の境界パスで返るので、
+        /// 突き合わせのキーはこちら。
+        sources: HashMap<PathBuf, String>,
+        /// 階層再現（#1645）の配置。出所の境界パス → 宛先の下へ切ったセグメント列。
+        /// 通さないと**追従だけが黙って平坦化する**。
+        rel_dirs: HashMap<PathBuf, Vec<String>>,
+    },
+    /// 単一リネーム。実績を持たない操作なので、成功をもってこの 1 件が確定する。
+    Rename { key: String, new_name: String },
+    /// 一括リネーム（#935）。実績の `(旧パス, 新パス)` 対のうち、投入した項目に現れたものだけ
+    /// を適用する（途中キャンセル・部分失敗で残りへ触らない）。
+    BatchRename {
+        /// 出所の FS 境界パス → その項目の同一性キー。
+        sources: HashMap<PathBuf, String>,
+    },
+    /// 恒久削除。成功時に付与を落とす。ごみ箱送りはここへ来ない——あちらは「退避」で、
+    /// 復元（Undo でも Explorer からでも）したときにタグが残っているべきだから。
+    Forget { keys: Vec<String> },
+}
+
+impl TagFollowPlan {
+    /// 計画が 1 件も対象を持たないか。空なら登録しない（完了時の突き合わせが無駄になる）。
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Transfer { sources, .. } | Self::BatchRename { sources } => sources.is_empty(),
+            Self::Rename { key, .. } => key.is_empty(),
+            Self::Forget { keys } => keys.is_empty(),
+        }
+    }
+
+    /// 完了した操作の実績と突き合わせ、実際に適用すべき変更列を組む。
+    ///
+    /// `outcome` はジョブが報告した `(出所, 宛先)` の対（`TransferUndoInfo::items`）。
+    /// リネーム以外の**成功したのに実績が空**な経路は、確定材料が無いので何も追従させない
+    /// ——投入した一覧で代用すると、作られなかった宛先へタグが移る。
+    pub fn resolve(&self, store: &TagManager, outcome: &[(PathBuf, PathBuf)]) -> Vec<TagKeyChange> {
+        // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
+        let keys = store.assigned_keys();
+        match self {
+            Self::Transfer {
+                is_move,
+                dest_dir,
+                sources,
+                rel_dirs,
+            } => {
+                let mut changes = Vec::new();
+                for (src, dest) in outcome {
+                    let Some(from) = sources.get(src) else {
+                        continue; // 投入していない項目（配下の 1 件など）は対象外。
+                    };
+                    let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
+                    let Some(to) = transferred_identity_key(dest_dir, rel, dest) else {
+                        continue; // 宛先の同一性キーを導けない（フラット ID のクラウド）。
+                    };
+                    changes.extend(subtree_changes(store, &keys, from, &to, *is_move));
+                }
+                changes
+            }
+            Self::Rename { key, new_name } => {
+                let Some(to) = renamed_identity_key(key, new_name) else {
+                    return Vec::new();
+                };
+                subtree_changes(store, &keys, key, &to, true)
+            }
+            Self::BatchRename { sources } => {
+                let mut changes = Vec::new();
+                for (old, new) in outcome {
+                    let Some(from) = sources.get(old) else {
+                        continue;
+                    };
+                    let Some(new_name) = new.file_name().map(|n| n.to_string_lossy().to_string())
+                    else {
+                        continue;
+                    };
+                    let Some(to) = renamed_identity_key(from, &new_name) else {
+                        continue;
+                    };
+                    changes.extend(subtree_changes(store, &keys, from, &to, true));
+                }
+                changes
+            }
+            Self::Forget { keys: targets } => targets
+                .iter()
+                .flat_map(|target| forget_subtree(store, &keys, target))
+                .collect(),
+        }
+    }
+}
+
+/// `from` とその配下の付与を `to` の下へ動かす（`is_move`）／複写する変更を組む。
+///
+/// `keys` は付与表の全キー（1 操作につき 1 回だけ取る）。`from` にも配下にも付与が無ければ空。
+fn subtree_changes(
+    store: &TagManager,
+    keys: &[String],
+    from: &str,
+    to: &str,
+    is_move: bool,
+) -> Vec<TagKeyChange> {
+    if from == to {
+        return Vec::new(); // 同じ場所への転送（名前も変わらない）。動かすものが無い。
+    }
+    keys.iter()
+        .filter(|key| is_key_at_or_under(key, from))
+        .filter_map(|key| {
+            let dest = rebase_identity_key(key, from, to)?;
+            let tags = store.assigned_ids(key);
+            if tags.is_empty() {
+                return None;
+            }
+            Some(if is_move {
+                TagKeyChange::Moved {
+                    from: key.clone(),
+                    to: dest,
+                    tags,
+                }
+            } else {
+                TagKeyChange::Copied { to: dest, tags }
+            })
+        })
+        .collect()
+}
+
+/// `target` とその配下の付与を落とす変更を組む。
+fn forget_subtree(store: &TagManager, keys: &[String], target: &str) -> Vec<TagKeyChange> {
+    keys.iter()
+        .filter(|key| is_key_at_or_under(key, target))
+        .filter_map(|key| {
+            let tags = store.assigned_ids(key);
+            (!tags.is_empty()).then(|| TagKeyChange::Forgotten {
+                key: key.clone(),
+                tags,
+            })
+        })
+        .collect()
+}
+
+/// 出所の項目列から「FS 境界パス → 同一性キー」の表を組む（#1319）。
+///
+/// `entries` は `(FS 境界パス, 表示名)`。**ジョブへ渡すのと同じ項目列**から組むこと——
+/// 一覧の `FileItem` を別途引き直すと、同じ材料から 2 度導く形になり片方だけ古くなる（#1645）。
+/// キーを導けない項目（セクション見出しの配下など）は落ちる。
+pub fn source_keys<'a>(
+    current: &VirtualPath,
+    entries: impl IntoIterator<Item = (&'a Path, &'a str)>,
+) -> HashMap<PathBuf, String> {
+    entries
+        .into_iter()
+        .filter_map(|(path, name)| {
+            crate::application::navigator::identity_key_of(current, name, path)
+                .map(|key| (path.to_path_buf(), key))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::tag::TagColor;
+
+    fn physical(p: &str) -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(p))
+    }
+
+    fn url(p: &str) -> String {
+        physical(p).to_canonical_url()
+    }
+
+    /// 2 タグを定義し、`assignments` の各キーへ最初のタグを付けたストア。
+    fn store_with(assigned: &[&str]) -> (TagManager, TagId, TagId) {
+        let store = TagManager::new();
+        let red = store.create("作業中", TagColor::Red).id;
+        let blue = store.create("あとで読む", TagColor::Blue).id;
+        for key in assigned {
+            store.assign_all(key, &[red.clone()]);
+        }
+        (store, red, blue)
+    }
+
+    fn transfer(is_move: bool, dest: &str, srcs: &[(&str, &str)]) -> TagFollowPlan {
+        TagFollowPlan::Transfer {
+            is_move,
+            dest_dir: physical(dest),
+            sources: srcs
+                .iter()
+                .map(|(path, key)| (PathBuf::from(path), (*key).to_string()))
+                .collect(),
+            rel_dirs: HashMap::new(),
+        }
+    }
+
+    fn outcome(pairs: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
+        pairs
+            .iter()
+            .map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)))
+            .collect()
+    }
+
+    #[test]
+    fn a_move_carries_the_tag_to_the_new_key() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red]);
+    }
+
+    /// コピーは出所のタグを**残したまま**複製先にも付ける（Finder / DOpus と同じ挙動）。
+    #[test]
+    fn a_copy_tags_the_new_item_without_losing_the_source() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red]);
+    }
+
+    /// 宛先の名前は**実績**から取る。一意名の解決（`a (2).txt`）はワーカー側で起きるので、
+    /// 投入した名前で組むと存在しないキーへタグが移る。
+    #[test]
+    fn the_destination_name_comes_from_the_outcome_not_from_the_source() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]));
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\a (2).txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
+    }
+
+    /// 実績に現れなかった項目（失敗・スキップ）へは触らない。投入した一覧をそのまま信じると、
+    /// 作られなかった宛先へタグが移り、実在するほうからは消える。
+    #[test]
+    fn items_missing_from_the_outcome_keep_their_tags() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt"), &url(r"C:\work\b.txt")]);
+        let plan = transfer(
+            true,
+            r"D:\dst",
+            &[
+                (r"C:\work\a.txt", &url(r"C:\work\a.txt")),
+                (r"C:\work\b.txt", &url(r"C:\work\b.txt")),
+            ],
+        );
+
+        // b.txt は失敗して実績に現れない。
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\dst\b.txt")).is_empty());
+    }
+
+    /// フォルダーを動かすと配下の付与ごと動く。1 件ずつの移動より起きやすい経路で、
+    /// 「整理したらタグが全部外れた」の主犯。
+    #[test]
+    fn moving_a_folder_carries_the_tags_of_everything_under_it() {
+        let (store, red, _) = store_with(&[
+            &url(r"C:\work"),
+            &url(r"C:\work\docs\a.txt"),
+            &url(r"C:\work2\other.txt"),
+        ]);
+        let plan = transfer(true, r"D:\dst", &[(r"C:\work", &url(r"C:\work"))]);
+
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work", r"D:\dst\work")]));
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\work")), vec![red.clone()]);
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\dst\work\docs\a.txt")),
+            vec![red.clone()]
+        );
+        // 名前が伸びただけの隣のフォルダーは巻き込まない。
+        assert_eq!(store.assigned_ids(&url(r"C:\work2\other.txt")), vec![red]);
+    }
+
+    /// 階層再現（#1645）の配置を通す。通さないと追従だけが平坦化し、別フォルダーの同名
+    /// ファイル 2 件が 1 つのキーへ集まって片方のタグが消える。
+    #[test]
+    fn the_recreated_hierarchy_is_carried_into_the_new_key() {
+        let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
+        let plan = TagFollowPlan::Transfer {
+            is_move: true,
+            dest_dir: physical(r"D:\dst"),
+            sources: [(PathBuf::from(r"C:\src\2024\a.txt"), url(r"C:\src\2024\a.txt"))].into(),
+            rel_dirs: [(PathBuf::from(r"C:\src\2024\a.txt"), vec!["2024".to_string()])].into(),
+        };
+
+        let changes = plan.resolve(
+            &store,
+            &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024\a.txt")]),
+        );
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\2024\a.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
+    }
+
+    #[test]
+    fn a_rename_moves_the_key_to_the_new_name() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = TagFollowPlan::Rename {
+            key: url(r"C:\work\a.txt"),
+            new_name: "b.txt".to_string(),
+        };
+
+        let changes = plan.resolve(&store, &[]);
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
+    }
+
+    /// 一括リネーム（#935）は**実際に改名できた分だけ**。途中キャンセルで残った項目へ触ると、
+    /// 画面上は旧名のままなのにタグだけ新名へ移る。
+    #[test]
+    fn a_batch_rename_follows_only_what_actually_got_renamed() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt"), &url(r"C:\work\b.txt")]);
+        let plan = TagFollowPlan::BatchRename {
+            sources: [
+                (PathBuf::from(r"C:\work\a.txt"), url(r"C:\work\a.txt")),
+                (PathBuf::from(r"C:\work\b.txt"), url(r"C:\work\b.txt")),
+            ]
+            .into(),
+        };
+
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]));
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"C:\work\001.txt")), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
+    }
+
+    /// 恒久削除は配下ごと落とす。
+    #[test]
+    fn a_permanent_delete_forgets_the_subtree() {
+        let (store, _, _) = store_with(&[&url(r"C:\work"), &url(r"C:\work\docs\a.txt")]);
+        let plan = TagFollowPlan::Forget {
+            keys: vec![url(r"C:\work")],
+        };
+
+        let changes = plan.resolve(&store, &[]);
+        apply_all(&store, &changes);
+        assert!(store.snapshot().assignments.is_empty());
+    }
+
+    /// Undo は前向きの実績を打ち消すだけ。逆向きのキーを導出し直さないので、Undo/Redo の
+    /// 投入経路が前向きの合流点を通らなくても取りこぼさない。
+    #[test]
+    fn reverting_a_move_puts_the_tag_back() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        apply_all(&store, &changes);
+
+        assert!(revert_all(&store, &changes));
+        assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
+
+        // Redo（もう一度適用）で元へ戻る。
+        apply_all(&store, &changes);
+        assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
+    }
+
+    /// コピーの Undo は複製先の付与だけを落とす。出所には触らない。
+    #[test]
+    fn reverting_a_copy_only_drops_the_new_items_tags() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        apply_all(&store, &changes);
+
+        revert_all(&store, &changes);
+        assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
+    }
+
+    /// 宛先に元から付いていたタグは、追従で消えない（上書きコピーで踏む）。
+    #[test]
+    fn the_destinations_own_tags_survive_the_follow() {
+        let (store, red, blue) = store_with(&[&url(r"C:\work\a.txt")]);
+        store.assign_all(&url(r"D:\dst\a.txt"), &[blue.clone()]);
+        let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        apply_all(&store, &changes);
+
+        assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![blue, red]);
+    }
+
+    /// 付与の無い項目の転送では、追従の対象が 1 件も出ない（保存も再描画も起こさない）。
+    #[test]
+    fn a_transfer_of_untagged_items_changes_nothing() {
+        let (store, _, _) = store_with(&[]);
+        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        assert!(changes.is_empty());
+        assert!(!apply_all(&store, &changes));
+    }
+
+    /// 出所の項目列からキーを組む。合成一覧（`tag://{id}`）の行は項目パス自身がロケーション。
+    #[test]
+    fn source_keys_follow_the_listings_own_rules() {
+        let local = physical(r"C:\work");
+        let keys = source_keys(&local, [(Path::new(r"C:\work\a.txt"), "a.txt")]);
+        assert_eq!(
+            keys.get(Path::new(r"C:\work\a.txt")).map(String::as_str),
+            Some(url(r"C:\work\a.txt").as_str())
+        );
+
+        let aggregate = VirtualPath::from_string("tag://t1");
+        let cross = source_keys(
+            &aggregate,
+            [(Path::new("sftp://host/home/alice/a.txt"), "a.txt")],
+        );
+        // 合成一覧の行が持つのは正規 URL そのもの。往復で正規形（既定ポートの補完など）へ揃う。
+        let canonical = VirtualPath::from_string("sftp://host/home/alice/a.txt").to_canonical_url();
+        assert_eq!(
+            cross
+                .get(Path::new("sftp://host/home/alice/a.txt"))
+                .map(String::as_str),
+            Some(canonical.as_str())
+        );
+        assert!(canonical.starts_with("sftp://"), "{canonical}");
+    }
+}
