@@ -15,7 +15,12 @@ use super::WindowState;
 use crate::application::navigator::item_identity_key;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::presentation::components::toast_notification::ToastOptions;
+use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONWARNING, MB_YESNO, MESSAGEBOX_RESULT, MessageBoxW,
+};
+use windows::core::HSTRING;
 
 pub struct TagController;
 
@@ -116,6 +121,108 @@ impl TagController {
         }
     }
 
+    /// 実体が見つからない付与を掃除する（#1319）。
+    ///
+    /// 移動・リネーム・恒久削除はアプリ側で追従する（[`TagFollowPlan`]）が、アプリの外で
+    /// 消された・動かされたアイテムのキーは残り続ける。**列挙のたびに自動で落とす形は採らない**
+    /// ——未接続のドライブや未ログインのクラウドでは実体の有無を確かめられず、そこを「無い」と
+    /// 読むとその場所のタグが一斉に消える。利用者が明示的に始めたときだけ走らせる。
+    ///
+    /// **キー → FS の解決は UI スレッドで済ませ、実体の有無だけを背景スレッドへ出す。** 解決は
+    /// スキームのレジストリを引くだけで I/O を伴わないのに対し、`exists` は到達できない NAS で
+    /// 1 件が数十秒ブロックしうる（#881 / #1192）。掃除を選んだだけでウィンドウが固まっては
+    /// 掃除にならない。
+    ///
+    /// **FS を解決できないキーは対象から外す。** 未ログインのクラウド・未設定の接続先を
+    /// 「無い」と読むと同じ事故になる（集約ビューがそのキーを黙って落とすのと同じ判断, #1318）。
+    ///
+    /// [`TagFollowPlan`]: crate::application::tag_follow::TagFollowPlan
+    pub fn handle_sweep_missing(state: &mut WindowState, window: HWND) {
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
+        let idx = state.ui.pane_manager.active_pane_index();
+        let mut targets: Vec<(String, std::sync::Arc<dyn crate::domain::FileSystem>, PathBuf)> =
+            Vec::new();
+        for key in store.assigned_keys() {
+            let vpath = VirtualPath::from_string(&key);
+            // 実体を持たない場所（手編集された `tags.toml` の `tag://…` 等）は確かめようがない。
+            if vpath.is_synthetic_view() {
+                continue;
+            }
+            let Ok(fs) = state.ui.pane_manager.panes[idx]
+                .active_tab_mut()
+                .navigator
+                .resolve_fs(&vpath)
+            else {
+                continue;
+            };
+            targets.push((key, fs, vpath.fs_boundary_path()));
+        }
+        if targets.is_empty() {
+            Self::finish_sweep(state, window, Vec::new());
+            return;
+        }
+        let hwnd_val = window.0 as isize;
+        std::thread::spawn(move || {
+            let missing: Vec<String> = targets
+                .into_iter()
+                .filter(|(_, fs, path)| !fs.exists(path))
+                .map(|(key, _, _)| key)
+                .collect();
+            let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+            post_app_message(hwnd, AppMessage::TagSweepFinished(missing));
+        });
+    }
+
+    /// 掃除の走査結果を受け取り、**件数を出して確認してから**落とす（#1319）。
+    ///
+    /// 履歴（`undo_stack`）には積まない。付け外しと同じくタグの付与そのものの編集で、
+    /// ファイル操作の厳密逆順に混ぜる種類の変更ではない。取り返しは効かないので、確認を
+    /// 挟むのはそのため。
+    pub fn finish_sweep(state: &mut WindowState, window: HWND, keys: Vec<String>) {
+        use crate::application::tag_follow::{self, TagKeyChange};
+
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
+        let changes: Vec<TagKeyChange> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let tags = store.assigned_ids(&key);
+                (!tags.is_empty()).then_some(TagKeyChange::Forgotten { key, tags })
+            })
+            .collect();
+        if changes.is_empty() {
+            Self::toast(state, ToastOptions::info(crate::fl!("toast-tags-sweep-none")));
+            return;
+        }
+        if !confirm_sweep(window, changes.len()) {
+            return;
+        }
+        if tag_follow::apply_all(&store, &changes) {
+            Self::persist_and_refresh(state);
+        }
+        Self::toast(
+            state,
+            ToastOptions::info(crate::fl!(
+                "toast-tags-sweep-done",
+                count = changes.len().to_string()
+            )),
+        );
+    }
+
+    fn toast(state: &mut WindowState, options: ToastOptions) {
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(options);
+        }
+    }
+
     /// `tags.toml` へ保存し、タグを見せている場所を追従させる。
     ///
     /// 普通の一覧はモデルを組み直さない。装飾器は `Arc` 越しに同じストアを見ているので、
@@ -163,4 +270,19 @@ impl TagController {
         }
         super::TreeController::refresh_tag_section(state);
     }
+}
+
+/// 掃除の確認。件数を出すのは、1 件と 200 件とで判断が変わるため（タグ削除の確認と同じ形）。
+fn confirm_sweep(window: HWND, count: usize) -> bool {
+    let text = crate::fl!("dialog-tags-sweep-confirm", count = count.to_string());
+    let title = crate::fl!("dialog-tags-sweep-confirm-title");
+    let result = unsafe {
+        MessageBoxW(
+            Some(window),
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    result == MESSAGEBOX_RESULT(6) // IDYES
 }

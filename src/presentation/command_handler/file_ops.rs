@@ -318,6 +318,10 @@ dispatch_commands! {
         TagController::handle_manage_tags(state, window);
     }
 
+    menu::IDM_TAGS_SWEEP => {
+        TagController::handle_sweep_missing(state, window);
+    }
+
     menu::IDM_UNPIN => {
         FileOperationController::handle_unpin_tree_node(state, window);
     }
