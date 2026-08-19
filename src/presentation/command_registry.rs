@@ -294,8 +294,8 @@ fn needs_writable_target(ctx: &CommandContext) -> bool {
 }
 /// 操作対象があり、それを**移動できる**ときだけ有効（移動, #1644）。
 ///
-/// [`needs_writable_target`] に**横断集約一覧を足したもの**。`pinned://` の項目は別の場所の
-/// 実体を指すので、カレントの FS（読み取り専用のセクション疑似 FS）が書き込み不可でも移動
+/// [`needs_writable_target`] に**横断集約一覧を足したもの**。`pinned://` / `tag://{id}` の項目は
+/// 別の場所の実体を指すので、カレントの FS（読み取り専用のセクション疑似 FS）が書き込み不可でも移動
 /// できる。ここを `needs_writable_target` のままにすると、FS 横断の移動が**メニューからは
 /// 永久に押せない**（D&D では効く、という食い違いになる）。
 ///
@@ -308,8 +308,8 @@ fn needs_movable_target(ctx: &CommandContext) -> bool {
 }
 /// 操作対象があり、それを**消せる**ときだけ有効（削除 / 完全削除, #1328 / #1600 / #1757）。
 ///
-/// [`needs_writable_target`] に**ごみ箱と横断集約一覧を足したもの**。ごみ箱の項目は `WritableFileSystem` を
-/// 通らない（`ShellFileSystem` は `as_writable()` を持たない）が、シェルの `delete` verb で
+/// [`needs_writable_target`] に**ごみ箱と横断集約一覧を足したもの**。ごみ箱の項目は
+/// `WritableFileSystem` を通らない（`ShellFileSystem` は `as_writable()` を持たない）が、シェルの `delete` verb で
 /// 恒久削除できる——実測でごみ箱項目が持つ verb は `undelete` / `cut` / `delete` /
 /// `properties` の 4 つで、SFGAO にも `SFGAO_CANDELETE` が立つ（#1564 の実測表）。
 ///
@@ -3053,8 +3053,12 @@ mod tests {
                 "横断集約一覧で id={id} まで開いている"
             );
         }
-        // 対象が無ければ削除も無効（一覧を開いているだけでは押せない）。
-        for id in [menu::IDM_EDIT_DELETE, menu::IDM_EDIT_DELETE_PERMANENT] {
+        // 対象が無ければどれも無効（横断集約一覧を開いているだけでは押せない）。
+        for id in [
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_DELETE_PERMANENT,
+        ] {
             assert!(
                 !enabled(
                     id,
@@ -3069,14 +3073,6 @@ mod tests {
         // カレントへ書くもの（新規フォルダー・貼り付け）は横断集約一覧では依然できない。
         assert!(!enabled(menu::IDM_DIR_NEW, &pinned));
         assert!(!enabled(menu::IDM_CLIPBOARD_PASTE, &pinned));
-        // 対象が無ければ移動も無効（横断集約一覧を開いているだけでは押せない）。
-        assert!(!enabled(
-            menu::IDM_EDIT_MOVE,
-            &CommandContext {
-                has_target: false,
-                ..pinned
-            }
-        ));
     }
 
     /// 対象が無ければ、書き込み可能な場所でも対象を書き換えるコマンドは無効（#1328）。

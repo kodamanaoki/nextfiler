@@ -862,7 +862,8 @@ impl FileOperationController {
         // [`Pane::get_selected_file_items`] が中央で落とす（#1274）が、この関数は重複ファイル
         // 検索（#879）の結果ダイアログからも呼ばれる——**選択とは別のソース**なので中央の
         // フィルターが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
-        // 別ソースの経路にもガードを残す。`(パス, 表示名)` しか無い層なので判定は名前で行う。
+        // 別ソースの経路にもガードを残す。この層に届くのは `TransferSource`（パス・表示名・
+        // 出所 FS）だけで種別の印を持たないため、判定は名前で行う。
         let sources: Vec<TransferSource> = sources.into_iter().filter(|s| s.name != "..").collect();
         if sources.is_empty() {
             LayoutController::restore_focus(state);

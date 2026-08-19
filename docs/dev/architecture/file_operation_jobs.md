@@ -137,20 +137,32 @@ pub struct JobContext<'a> {
 `execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
 呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
 
-### per-item FS とグルーピング（#457 / #1644）
+### per-item FS とグルーピング（#457 / #1644 / #1757）
 
-`CopyJob` / `MoveJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<TransferSource>`
+`CopyJob` / `MoveJob` / `DeleteJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<TransferSource>`
 （`{ path（FS 境界形）, name（表示名）, fs（出所 FS） }`）を受け取る。1 ユーザー操作＝1 ジョブを
 保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に扱える。
 
-多 FS の選択を作るのは横断集約一覧（`pinned://`、将来の `tag://`）で、UI 側の解決は
+多 FS の選択を作るのは横断集約一覧（`pinned://` / `tag://{id}`）で、UI 側の解決は
 `FileOperationController::selection_transfer_sources` に閉じている（#1644。詳細は
 [listview.md](../specs/ui/listview.md) の内部 D&D の節）。全項目が同一 FS の呼び出し元
 （通常の一覧・ツリー・`CF_HDROP`）は `TransferSource::all_from` で組み立てる——**入口は 1 つ**で、
 単一 FS 用の別 API は持たない。
 
 `execute()` は items を出所 FS の **インスタンス同一性**（`is_same_filesystem` = `Arc::ptr_eq`）で
-グループ化し、グループ単位で次のいずれかへ振り分ける。
+グループ化する。転送は `(出所 FS, 宛先の相対階層)` で切り（`group_transfer_items`。相対階層は
+階層再現コピー #1645）、**削除は出所 FS だけで切る**（`group_by_src_fs`）——削除には宛先が無く、
+したがって「宛先の下に切るサブフォルダー」も無いので、`rel_dir` で割ると同じ FS の項目が意味の
+無い理由で複数グループに分かれる。
+
+`DeleteJob` はグループごとに `delete_items` / `delete_items_permanently` を呼ぶ。**途中の
+グループで失敗しても、そこまでの実績（捕捉したごみ箱内パス）を `?` の前に `transfer_undo` へ
+書く**（#1720 の型。実績を捨てると、実際に消えた項目が履歴へ載らず直後の `Z` が一つ前の無関係な
+操作を取り消す）。出所 FS が複数なら全件捕捉できても `clean=false` にする——逆操作も再削除も
+単一 FS へ投げる形なので、可逆レコードには載せられない（投入側の `PendingDelete::from_sources`
+と二重に倒してある）。
+
+転送（`CopyJob` / `MoveJob`）はグループ単位で次のいずれかへ振り分ける。
 
 - ネイティブ転送: グループの出所 FS が宛先と **同一インスタンス** かつ
   `WritableFileSystem::supports_native_transfer()`（既定 `true`）のとき、ネイティブの
