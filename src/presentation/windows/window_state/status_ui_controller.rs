@@ -207,7 +207,12 @@ impl StatusUiController {
 
         // パンくずのセグメント列を更新する（#676）。COMBOBOX と違い入力を持たないため、
         // 編集中フォーカスによるスキップ（下の force 判定）の対象外で、常に現在パスへ追従させる。
-        let segments = crate::presentation::breadcrumb::build_segments(pane.get_current_path());
+        let mut segments = crate::presentation::breadcrumb::build_segments(pane.get_current_path());
+        // タグ集約（#1318）だけは URL が ID しか持たないため、名前を定義表から載せ直す。
+        crate::presentation::breadcrumb::apply_tag_labels(
+            &mut segments,
+            state.ui.tags.store().map(|s| s.as_ref()),
+        );
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.set_segments(segments);
         }

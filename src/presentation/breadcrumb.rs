@@ -9,8 +9,11 @@
 //! セクション名が英語固定になるため、単独では使わない。
 
 use crate::application::navigator::ancestor_chain;
+use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
+use crate::domain::tag::TagId;
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::tag_aggregate_filesystem::tag_display_name;
 use crate::presentation::utils::section_display_name;
 
 /// パンくずの 1 セグメント。
@@ -50,6 +53,25 @@ pub fn segment_label(segment: &VirtualPath) -> String {
         .file_name()
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| segment.address_bar_path())
+}
+
+/// タグ集約（`tag://{id}`, #1318）のセグメントに**タグ名**を載せ直す。
+///
+/// [`segment_label`] だけでは出せない唯一の例外。ラベルの決定順は最後が
+/// `address_bar_path()` で、タグの URL が持つのは安定 ID なので `tag://t1` がそのまま出る。
+/// 名前は定義表を引かないと分からず、[`segment_label`] は `VirtualPath` だけを見る純粋関数な
+/// ので、外から与える。
+///
+/// 出すのは**素の名前**（`タグ > 作業中`）。タブ名の `タグ: 作業中` を持ち込むと
+/// 「タグ > タグ: 作業中」になる——親のセグメントが既に「タグ」で文脈を出しているので、
+/// 葉が自前で文脈を繰り返す必要は無い（ツリーのノードと同じ表記になる）。名前そのものは
+/// [`tag_display_name`] が単一ソース。
+pub fn apply_tag_labels(segments: &mut [BreadcrumbSegment], store: Option<&TagManager>) {
+    for segment in segments {
+        if let VirtualPath::TagQuery { id } = &segment.target {
+            segment.label = tag_display_name(store, &TagId::new(id.clone()));
+        }
+    }
 }
 
 /// `current` のパンくずセグメント列を、**最上位の祖先が先頭・`current` 自身が末尾**で返す。
@@ -417,5 +439,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// タグ集約（#1318）のパンくずは**タグ名**を出す。
+    ///
+    /// [`segment_label`] だけでは `tag://t1` という生の URL になる（ラベルの決定順の最後が
+    /// `address_bar_path()` で、タグの URL が持つのは安定 ID だから）。タブが「タグ: 作業中」と
+    /// 出すのと食い違うので、[`apply_tag_labels`] が定義表から載せ直す。
+    ///
+    /// 出すのは**素の名前**で、タブ名の「タグ: 作業中」ではない（親が既に「タグ」なので
+    /// 葉が文脈を繰り返さない）。期待値は同じ解決経路（[`tag_display_name`]）から作る。
+    #[test]
+    fn tag_segments_show_the_tag_name_instead_of_the_raw_url() {
+        use crate::domain::tag::TagColor;
+
+        let store = TagManager::new();
+        let tag = store.create("作業中", TagColor::Red).id;
+        let mut segments = build_segments(&VirtualPath::TagQuery {
+            id: tag.as_str().to_string(),
+        });
+
+        // 載せ直す前は生の URL。ここが変わったらこのテストの前提ごと見直す。
+        let raw = segments.last().expect("末尾は自分自身").label.clone();
+        assert_eq!(raw, format!("tag://{tag}"));
+
+        apply_tag_labels(&mut segments, Some(&store));
+        assert_eq!(
+            segments.last().unwrap().label,
+            tag_display_name(Some(&store), &tag)
+        );
+        // 見出し（`tag://`）は `Physical` の疑似ルートなので載せ直しの対象外。
+        assert_eq!(segments.len(), 2, "見出し + 集約: {segments:?}");
+        assert!(matches!(segments[0].target, VirtualPath::Physical(_)));
+    }
+
+    /// ストアが無い（タグ機能が配線されていない）構成でも、生の URL のままにはしない。
+    /// 定義を引けなければ ID へ落ちる（空文字にはしない, #487）。
+    #[test]
+    fn tag_segments_fall_back_to_the_id_without_a_store() {
+        let mut segments = build_segments(&VirtualPath::TagQuery {
+            id: "t9".to_string(),
+        });
+        apply_tag_labels(&mut segments, None);
+        assert_eq!(
+            segments.last().unwrap().label,
+            tag_display_name(None, &TagId::new("t9"))
+        );
     }
 }

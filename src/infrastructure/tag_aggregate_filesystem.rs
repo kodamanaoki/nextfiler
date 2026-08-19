@@ -94,6 +94,34 @@ fn tag_location(id: &TagId) -> String {
     format!("{TAG_URL_PREFIX}{id}")
 }
 
+/// タグの**名前**を定義表から引く（#1318）。`tag://{id}` の URL は安定 ID しか持たないので、
+/// 名前はここを通さないと出せない。
+///
+/// **名前を出す全経路がここを通る**——タブ名（[`tag_view_label`] 経由）・パンくず
+/// （`breadcrumb::apply_tag_labels`）・ツリーのノード（[`build_tag_children`] が
+/// `TagStore::tags()` から直に取る同じ値）。
+///
+/// 定義が見つからなければ ID へフォールバックする。開いたままタグを削除した場合に通る経路で、
+/// 空文字を返さないのが要点（名前の無い項目は描画側で扱いに困る, #487）。
+pub fn tag_display_name(store: Option<&TagManager>, id: &TagId) -> String {
+    store
+        .and_then(|s| s.tags().into_iter().find(|t| &t.id == id))
+        .map(|t| t.name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// タグ集約ロケーションの**単独で意味が通る表示名**（`タグ: 作業中`）。
+///
+/// タブ名・`get_item` の名前に使う。**そこだけが「タグの中に居る」という文脈を自前で
+/// 示す必要がある**——タブは 1 枚で場所を表すので、名前だけだと普通のフォルダーと区別が
+/// 付かない。パンくずとツリーは親（「タグ」見出し）が文脈を出しているので、
+/// [`tag_display_name`] の素の名前を使う（「タグ > タグ: 作業中」にしない）。
+pub fn tag_view_label(store: Option<&TagManager>, id: &TagId) -> String {
+    let name = tag_display_name(store, id);
+    crate::fl!("tag-view-name", name = name.as_str())
+}
+
 /// 「場所」列（#1303）の区切り文字を、その項目の出所で決める。
 ///
 /// バックスラッシュの世界は物理パスとアーカイブ内部パスだけで、残り（URL 系クラウド・
@@ -177,15 +205,7 @@ impl TagAggregateFileSystem {
     /// 開いたままタグを削除した場合に通る。空文字を返さないのが要点で、名前の無い項目は
     /// 描画側で扱いに困る（#487）。
     fn label(&self) -> String {
-        let name = self
-            .store
-            .tags()
-            .into_iter()
-            .find(|t| t.id == self.tag)
-            .map(|t| t.name)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| self.tag.to_string());
-        crate::fl!("tag-view-name", name = name.as_str())
+        tag_view_label(Some(&self.store), &self.tag)
     }
 
     /// 実体パス（結果項目）を、その項目自身の FS と FS 境界パスへ解決する。
