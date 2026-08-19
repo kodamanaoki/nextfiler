@@ -145,12 +145,28 @@ impl TagFollowPlan {
         }
     }
 
+    /// 実績（`TransferUndoInfo`）を持たない操作か。
+    ///
+    /// 持つ操作は**実績のぶんだけ**追う（成否に関わらず。部分失敗でも実際に動いたものは
+    /// 動いている）。持たない操作は確定材料が成否しかないので、**成功したときだけ**適用する。
+    fn needs_success(&self) -> bool {
+        matches!(self, Self::Rename { .. } | Self::Forget { .. })
+    }
+
     /// 完了した操作の実績と突き合わせ、実際に適用すべき変更列を組む。
     ///
-    /// `outcome` はジョブが報告した `(出所, 宛先)` の対（`TransferUndoInfo::items`）。
-    /// リネーム以外の**成功したのに実績が空**な経路は、確定材料が無いので何も追従させない
-    /// ——投入した一覧で代用すると、作られなかった宛先へタグが移る。
-    pub fn resolve(&self, store: &TagManager, outcome: &[(PathBuf, PathBuf)]) -> Vec<TagKeyChange> {
+    /// `outcome` はジョブが報告した `(出所, 宛先)` の対（`TransferUndoInfo::items`）。実績を
+    /// 持つ操作でそこに現れなかった項目には触らない——投入した一覧で代用すると、作られな
+    /// かった宛先へタグが移り、実在するほうからは消える。
+    pub fn resolve(
+        &self,
+        store: &TagManager,
+        success: bool,
+        outcome: &[(PathBuf, PathBuf)],
+    ) -> Vec<TagKeyChange> {
+        if self.needs_success() && !success {
+            return Vec::new();
+        }
         // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
         let keys = store.assigned_keys();
         match self {
@@ -318,7 +334,7 @@ mod tests {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
 
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         assert!(apply_all(&store, &changes));
 
         assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
@@ -331,7 +347,7 @@ mod tests {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
 
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red.clone()]);
@@ -345,7 +361,7 @@ mod tests {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
 
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]));
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a (2).txt")), vec![red]);
@@ -367,7 +383,7 @@ mod tests {
         );
 
         // b.txt は失敗して実績に現れない。
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red.clone()]);
@@ -386,7 +402,7 @@ mod tests {
         ]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work", &url(r"C:\work"))]);
 
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work", r"D:\dst\work")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work", r"D:\dst\work")]));
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\work")), vec![red.clone()]);
@@ -412,6 +428,7 @@ mod tests {
 
         let changes = plan.resolve(
             &store,
+            true,
             &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024\a.txt")]),
         );
         apply_all(&store, &changes);
@@ -428,7 +445,7 @@ mod tests {
             new_name: "b.txt".to_string(),
         };
 
-        let changes = plan.resolve(&store, &[]);
+        let changes = plan.resolve(&store, true, &[]);
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
@@ -448,7 +465,7 @@ mod tests {
             .into(),
         };
 
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]));
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\001.txt")), vec![red.clone()]);
@@ -463,7 +480,7 @@ mod tests {
             keys: vec![url(r"C:\work")],
         };
 
-        let changes = plan.resolve(&store, &[]);
+        let changes = plan.resolve(&store, true, &[]);
         apply_all(&store, &changes);
         assert!(store.snapshot().assignments.is_empty());
     }
@@ -474,7 +491,7 @@ mod tests {
     fn reverting_a_move_puts_the_tag_back() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         apply_all(&store, &changes);
 
         assert!(revert_all(&store, &changes));
@@ -491,7 +508,7 @@ mod tests {
     fn reverting_a_copy_only_drops_the_new_items_tags() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         apply_all(&store, &changes);
 
         revert_all(&store, &changes);
@@ -506,7 +523,7 @@ mod tests {
         store.assign_all(&url(r"D:\dst\a.txt"), &[blue.clone()]);
         let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
 
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![blue, red]);
@@ -517,7 +534,7 @@ mod tests {
     fn a_transfer_of_untagged_items_changes_nothing() {
         let (store, _, _) = store_with(&[]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
-        let changes = plan.resolve(&store, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
         assert!(changes.is_empty());
         assert!(!apply_all(&store, &changes));
     }

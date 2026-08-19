@@ -75,7 +75,7 @@ impl TagController {
 
     /// タグ帯（[`TAG_CMD_FIRST`](crate::presentation::components::menu::TAG_CMD_FIRST)）の
     /// 項目が選ばれたときの処理。`index` は [`tags`](Self::tags) の並び順。
-    pub fn handle_toggle_tag(state: &mut WindowState, index: usize, window: HWND) {
+    pub fn handle_toggle_tag(state: &mut WindowState, index: usize) {
         let Some(store) = state.ui.tags.store().cloned() else {
             return;
         };
@@ -100,7 +100,7 @@ impl TagController {
             };
         }
         if changed {
-            Self::persist_and_refresh(state, window);
+            Self::persist_and_refresh(state);
         }
     }
 
@@ -112,7 +112,7 @@ impl TagController {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let changed = crate::presentation::dialogs::tag_manage_dialog::show(window, &store, h_font);
         if changed {
-            Self::persist_and_refresh(state, window);
+            Self::persist_and_refresh(state);
         }
     }
 
@@ -131,7 +131,7 @@ impl TagController {
     /// 黙って続けると画面には成功として出たまま、そのセッションのタグが次回起動で消える
     /// （exe の隣が書き込み不可・ディスク枯渇・退避に失敗して保存を止めている場合に起こる）。
     /// 「消えたこと」に気づけるのが次の起動時では遅い。
-    fn persist_and_refresh(state: &mut WindowState, _window: HWND) {
+    pub(super) fn persist_and_refresh(state: &mut WindowState) {
         let failure = match (state.ui.tags.store(), &state.services.tag_repository) {
             (Some(store), Some(repo)) => repo.save(&store.snapshot()).err(),
             // ストアかリポジトリが無い＝タグ機能が配線されていない（テスト等）。
