@@ -160,8 +160,37 @@ impl FileOperationController {
         )
     }
 
+    /// 選択項目が並んでいた**一覧のロケーション**（#1319）。タグの同一性キーの導出に使う。
+    ///
+    /// 対象の決め方は [`selection_src_parent`](Self::selection_src_parent) と同じ規則
+    /// （`source_parent_location`）だが、**合成一覧を弾かない**。あちらが弾くのは move の
+    /// 戻し先を一意に定められないからで、キーの導出には支障が無い——合成一覧の項目は
+    /// `item.path` 自身が完全なロケーションなので、`identity_key_of` がそのまま解釈できる。
+    pub(super) fn selection_listing(state: &WindowState) -> VirtualPath {
+        let active_index = state.ui.pane_manager.active_pane_index();
+        let current_path = state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .clone();
+        let tree_selected = TreeController::get_tree_selected_vpath(state);
+        crate::presentation::windows::window_state::undo_controller::source_parent_location(
+            state.ui.layout_state.last_focused_pane,
+            &current_path,
+            tree_selected.as_ref(),
+        )
+    }
+
     /// copy/move を投入し、Undo 基盤（#560）へ `ForwardTransfer` 文脈を登録する。
     /// 完了通知の実宛先（`TransferUndoInfo`）と突き合わせて可逆なら Copy/Move を記録する。
+    ///
+    /// `dest` は宛先の**ロケーション**。FS 境界形はここで 1 回だけ落とす——タグの同一性キー
+    /// （#1319）は境界パスからは組めない（接続型 FS の境界形は `/home/alice` で、正規 URL の
+    /// `sftp://host/home/alice` と別物）ので、落とす前の値が要る。
+    ///
+    /// `src_listing` は出所項目が並んでいた一覧のロケーション（[`selection_listing`]）。
+    /// `None` はアプリの一覧を経由しない出所（外部ドロップ・クリップボードの `CF_HDROP`）で、
+    /// 項目パス自身をロケーションとして解釈する——これらはローカル物理パスなので同値になる。
+    ///
+    /// [`selection_listing`]: Self::selection_listing
     ///
     /// `undo_src_dir` は move の Undo 戻し先（FS 境界形）。`None` は戻し先を一意に定められない
     /// ことを表し、その move は非可逆（`Opaque`）として記録される。外部ドロップ（#588）で
@@ -176,15 +205,18 @@ impl FileOperationController {
     ///
     /// 採番された `JobId` を返す（投入できなければ `None`）。完了通知と紐付けたい呼び出し側
     /// （クリップボード貼り付け #873 の move 申告）が使う。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
         is_move: bool,
         sources: Vec<TransferSource>,
-        target_dir: PathBuf,
+        dest: VirtualPath,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
         undo_src_dir: Option<PathBuf>,
+        src_listing: Option<VirtualPath>,
     ) -> Option<crate::application::job_manager::JobId> {
+        let target_dir = dest.fs_boundary_path();
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer::from_sources(
@@ -194,7 +226,10 @@ impl FileOperationController {
                 target_dir.clone(),
                 undo_src_dir,
             );
-        Self::with_job_manager_history(
+        // タグ追従（#1319）も同じ項目列から。出所のキーは投入時にしか導けない（完了通知が
+        // 返すのは FS 境界パスで、そこから正規 URL は復元できない）。
+        let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, src_listing);
+        let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
             |jm| {
@@ -204,6 +239,36 @@ impl FileOperationController {
                     jm.request_copy_items(sources, target_dir, dest_fs, Some(window.into()))
                 }
             },
+        );
+        if let (Some(id), Some(plan)) = (job_id, follow) {
+            UndoController::register_tag_follow(state, id, plan);
+        }
+        job_id
+    }
+
+    /// 転送のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
+    ///
+    /// 出所のキーは**ジョブへ渡すのと同じ項目列**から導く。一覧の `FileItem` を引き直すと、
+    /// 同じ材料から 2 度導く形になって片方だけ古くなる（#1645）。
+    fn transfer_tag_follow(
+        state: &WindowState,
+        is_move: bool,
+        sources: &[TransferSource],
+        dest: &VirtualPath,
+        src_listing: Option<VirtualPath>,
+    ) -> Option<crate::application::tag_follow::TagFollowPlan> {
+        let store = state.ui.tags.store()?;
+        // タグを使っていない利用者にはキーの導出コストも掛けない（#1317 の `is_empty` と同じ入口）。
+        if store.is_empty() {
+            return None;
+        }
+        Some(
+            crate::application::tag_follow::TagFollowPlan::from_transfer_sources(
+                is_move,
+                sources,
+                dest.clone(),
+                src_listing.as_ref(),
+            ),
         )
     }
 
@@ -218,6 +283,12 @@ impl FileOperationController {
     /// `sources` が**複数の FS にまたがる**場合（横断集約一覧からの削除, #1757）、逆操作の
     /// 戻し先 FS も再削除先 FS も 1 つに定まらないので `PendingDelete::fs` に `None` が載り、
     /// その削除は `Opaque` として記録される（[`PendingDelete::from_sources`]）。
+    ///
+    /// **恒久削除のタグ追従（#1319）は「対象が現在の選択である」ことを前提にする。** キーの
+    /// 導出に [`selection_listing`](Self::selection_listing) を使うためで、選択と無関係な
+    /// 対象で `permanent = true` を呼ぶ経路を足すなら、キーの出所も一緒に渡すこと。現状の
+    /// 呼び出しは削除コマンド（選択が対象）だけで、仮想 move の出所削除（#597）は
+    /// `permanent = false` なのでここへ来ない。
     ///
     /// [`PendingDelete::from_sources`]:
     ///     crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources
@@ -235,13 +306,56 @@ impl FileOperationController {
         // 恒久削除（#862）はごみ箱内パスが生まれず復元できないため文脈を登録しない。完了時に
         // `Opaque` として積まれる（#1758）ので、履歴を飛び越えられることは無い。
         let ctx = (!permanent).then(|| JobHistoryContext::ForwardDelete(pending));
-        let _ = Self::with_job_manager_history(state, ctx, |jm| {
+        // タグ追従（#1319）は**恒久削除だけ**。ごみ箱送りは「退避」で、Undo でも Explorer から
+        // でも復元されうるので、付与を残しておくのが正しい。
+        let follow = permanent
+            .then(|| Self::permanent_delete_tag_follow(state, &sources))
+            .flatten();
+        let job_id = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
                 jm.request_delete_items_permanently(sources, Some(window.into()))
             } else {
                 jm.request_delete_items(sources, Some(window.into()))
             }
         });
+        if let (Some(id), Some(plan)) = (job_id, follow) {
+            UndoController::register_tag_follow(state, id, plan);
+        }
+    }
+
+    /// 恒久削除のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
+    ///
+    /// 消すのは対象**とその配下**の付与（`TagFollowPlan::Forget` が接頭辞で拾う）。恒久削除は
+    /// 実績（`TransferUndoInfo`）を持たないので、適用はジョブが成功したときだけ——部分失敗で
+    /// 残ったファイルのタグまで落とすと、実体は在るのにタグだけ黙って消える。
+    ///
+    /// #1757 の [`TransferUndoInfo::deleted_any`] は「**何かは**消えた」までしか言わないので、
+    /// 部分失敗の判定材料にはならない（どれが消えたかが分からない）。全件成功に賭けて落とすより、
+    /// 残骸を残して[掃除](super::super::TagController::handle_sweep_missing)へ回すほうが安全側。
+    ///
+    /// [`TransferUndoInfo::deleted_any`]:
+    ///     crate::application::job_manager::TransferUndoInfo::deleted_any
+    ///
+    /// キーは**ジョブへ渡すのと同じ項目列**（`sources`）から導く（#1757 と同じ規約。同じ材料
+    /// から 2 度導くと片方を忘れる, #1645）。横断集約一覧（`tag://{id}`）からの削除では項目
+    /// ごとに FS が違うが、そこは合成一覧なので項目パス自身がロケーションになり、`source_keys`
+    /// が一覧の規則どおりに解釈する。
+    fn permanent_delete_tag_follow(
+        state: &WindowState,
+        sources: &[TransferSource],
+    ) -> Option<crate::application::tag_follow::TagFollowPlan> {
+        let store = state.ui.tags.store()?;
+        if store.is_empty() {
+            return None;
+        }
+        let listing = Self::selection_listing(state);
+        let keys = crate::application::tag_follow::source_keys(
+            Some(&listing),
+            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+        );
+        Some(crate::application::tag_follow::TagFollowPlan::Forget {
+            keys: keys.into_values().collect(),
+        })
     }
 
     pub(super) fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
@@ -1113,6 +1227,11 @@ impl FileOperationController {
         };
         // 編集開始から確定までの間に一覧が入れ替わった場合に備え、確定時点の行を真とする。
         // 一覧差分（`apply_diff`）はインライン編集を畳むため、ここへ来るのは同一行のまま。
+        let old_key = crate::application::navigator::identity_key_of(
+            pane.get_current_path(),
+            &item.name,
+            &item.path,
+        );
         Self::submit_single_rename(
             state,
             window,
@@ -1121,6 +1240,7 @@ impl FileOperationController {
             item.name,
             new_name,
             fs,
+            old_key,
         );
     }
 
@@ -1161,6 +1281,8 @@ impl FileOperationController {
         // 見えている場合はその行へ、見えていなければ一覧の元のカーソル位置が保たれる。
         // FS へ渡すのは境界形（#963）。`to_path_buf()` は接続型で正規 URL を返すため、そのまま
         // 渡すと `sftp://user@host/upload/x` をサーバーパスとして送ることになる（#870 と同じ形）。
+        // 対象はノードそのもの。一覧の行ではないので、場所から直接キーを導く（#1319）。
+        let old_key = crate::application::navigator::location_identity_key(&vpath);
         Self::submit_single_rename(
             state,
             window,
@@ -1169,6 +1291,7 @@ impl FileOperationController {
             current_name,
             new_name,
             fs,
+            old_key,
         );
     }
 
@@ -1225,7 +1348,21 @@ impl FileOperationController {
             })
         {
             let active_idx = state.ui.pane_manager.active_pane_index();
-            Self::submit_single_rename(state, window, active_idx, path, current_name, new_name, fs);
+            let old_key = crate::application::navigator::identity_key_of(
+                &Self::selection_listing(state),
+                &current_name,
+                &path,
+            );
+            Self::submit_single_rename(
+                state,
+                window,
+                active_idx,
+                path,
+                current_name,
+                new_name,
+                fs,
+                old_key,
+            );
         }
         LayoutController::restore_focus(state);
     }
@@ -1237,6 +1374,11 @@ impl FileOperationController {
     /// （アクティブペインとは限らない。[`Self::commit_inline_rename`] 参照）。`pane_index` も
     /// 同じペイン。改名後の完了 refresh でそのペインのカーソルを新しい名前へ追従させる（#1049）。
     /// 前後空白を落として空・無変更なら何もしない。
+    ///
+    /// `old_key` は改名対象の**タグ同一性キー**（#1319）。呼び出し側が「その項目を実際に
+    /// 特定した材料」から導く——一覧の行なら `identity_key_of`、ツリーのノードなら
+    /// `location_identity_key`。ここで `pane_index` から引き直すと、ツリー経路
+    /// （対象はアクティブペインの一覧ではない）で別の項目のキーになる。
     #[allow(clippy::too_many_arguments)]
     fn submit_single_rename(
         state: &mut WindowState,
@@ -1246,6 +1388,7 @@ impl FileOperationController {
         current_name: String,
         new_name: String,
         fs: std::sync::Arc<dyn crate::domain::file_system::FileSystem>,
+        old_key: Option<String>,
     ) {
         let new_name_trimmed = new_name.trim();
         if new_name_trimmed.is_empty() || new_name_trimmed == current_name {
@@ -1271,9 +1414,22 @@ impl FileOperationController {
             new_path,
             new_name: new_name.clone(),
         };
-        Self::with_job_manager_recorded(state, Some(record), |jm| {
-            jm.request_rename(path, new_name, fs, Some(window.into()))
-        });
+        // タグを使っていない利用者には計画を持たせない（転送・削除側の入口と揃える）。
+        let follow = old_key
+            .filter(|_| state.ui.tags.store().is_some_and(|s| !s.is_empty()))
+            .map(
+                |key| crate::application::tag_follow::TagFollowPlan::Rename {
+                    key,
+                    new_name: new_name.clone(),
+                },
+            );
+        let job_id =
+            Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |jm| {
+                jm.request_rename(path, new_name, fs, Some(window.into()))
+            });
+        if let (Some(id), Some(plan)) = (job_id, follow) {
+            UndoController::register_tag_follow(state, id, plan);
+        }
     }
 
     /// 一括リネーム（#935、親 #43）の入口。現在の選択を対象にダイアログを開く。
@@ -1346,8 +1502,10 @@ impl FileOperationController {
                 })
                 .collect(),
         };
+        // タグ追従（#1319）の出所キーは、ダイアログへ渡した対象と同じ一覧から導く。
+        let follow = Self::batch_rename_tag_follow(state, &undo);
         state.ui.current_op_label = Some(crate::fl!("progress-operation-batch-rename"));
-        Self::submit_batch_rename(state, plan, undo, active_fs);
+        Self::submit_batch_rename(state, plan, undo, active_fs, follow);
         LayoutController::restore_focus(state);
     }
 
@@ -1362,17 +1520,44 @@ impl FileOperationController {
         plan: crate::application::batch_rename::RenamePlan,
         undo: BatchRenameUndo,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        follow: Option<crate::application::tag_follow::TagFollowPlan>,
     ) {
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingBatchRename {
                 fs: active_fs.clone(),
                 undo,
             };
-        let _ = Self::with_job_manager_history(
+        let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBatchRename(pending)),
             |jm| jm.request_batch_rename(plan, active_fs),
         );
+        if let (Some(id), Some(plan)) = (job_id, follow) {
+            UndoController::register_tag_follow(state, id, plan);
+        }
+    }
+
+    /// 一括リネームのタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
+    ///
+    /// 出所キーは**投入する対象と同じリスト**（`BatchRenameUndo` の各エントリ）から導く。
+    /// 完了時は実績（実際に改名できた対）で絞られるので、ここは全件で構わない。
+    fn batch_rename_tag_follow(
+        state: &WindowState,
+        undo: &BatchRenameUndo,
+    ) -> Option<crate::application::tag_follow::TagFollowPlan> {
+        let store = state.ui.tags.store()?;
+        if store.is_empty() {
+            return None;
+        }
+        let listing = Self::selection_listing(state);
+        Some(crate::application::tag_follow::TagFollowPlan::BatchRename {
+            sources: crate::application::tag_follow::source_keys(
+                Some(&listing),
+                undo.entries
+                    .iter()
+                    .map(|e| (e.old_path.as_path(), e.old_name.as_str())),
+            ),
+        })
     }
 
     /// 転送の対象を「項目ごとの `(境界パス, 表示名, 出所 FS)`」で解決する（#657 レビュー / #1644）。
@@ -1602,7 +1787,9 @@ impl FileOperationController {
 
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
-            let vp = state.ui.pane_manager.panes[target_index].get_current_path();
+            let vp = state.ui.pane_manager.panes[target_index]
+                .get_current_path()
+                .clone();
             // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。
             // 事前に拒否する
             if vp.is_synthetic_view() {
@@ -1614,11 +1801,8 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
                 return;
             }
-            // 宛先ディレクトリは FS 境界形（SharePoint=生 URL / Archive=internal_path /
-            // ID ベース=末尾 file_id / その他=正規 URL）へ落とす（#778 で一本化）。
-            let target_dir = vp.fs_boundary_path();
             Some((
-                target_dir,
+                vp,
                 state.ui.pane_manager.panes[target_index].get_current_fs(),
             ))
         } else {
@@ -1666,11 +1850,7 @@ impl FileOperationController {
                     .resolve_fs(&vp);
 
                 match dest_fs_result {
-                    Ok(dest_fs) => {
-                        // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
-                        let target_dir = vp.fs_boundary_path();
-                        Some((target_dir, dest_fs))
-                    }
+                    Ok(dest_fs) => Some((vp, dest_fs)),
                     Err(e) => {
                         log::error!("Failed to resolve destination filesystem: {}", e);
                         None
@@ -1681,7 +1861,10 @@ impl FileOperationController {
             }
         };
 
-        if let Some((target_dir, dest_fs)) = target_info {
+        if let Some((dest, dest_fs)) = target_info {
+            // 宛先ディレクトリは FS 境界形（SharePoint=生 URL / Archive=internal_path /
+            // ID ベース=末尾 file_id / その他=正規 URL）へ落とす（#778 で一本化）。
+            let target_dir = dest.fs_boundary_path();
             // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
             if is_redundant_transfer(&sources, &target_dir, dest_fs.as_ref()) {
                 LayoutController::restore_focus(state);
@@ -1694,14 +1877,16 @@ impl FileOperationController {
                 crate::fl!("progress-operation-copy")
             });
             let undo_src_dir = Self::selection_src_parent(state);
+            let src_listing = Self::selection_listing(state);
             Self::submit_transfer(
                 state,
                 is_move,
                 sources,
-                target_dir,
+                dest,
                 dest_fs,
                 window,
                 undo_src_dir,
+                Some(src_listing),
             );
         }
         LayoutController::restore_focus(state);
@@ -1727,9 +1912,10 @@ impl FileOperationController {
             return;
         };
 
-        let Some((target_dir, dest_fs)) = Self::resolve_drop_target(state, drop.target) else {
+        let Some((dest, dest_fs)) = Self::resolve_drop_target(state, drop.target) else {
             return;
         };
+        let target_dir = dest.fs_boundary_path();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。copy/move とは別経路。
         if drop.effect == DropEffectKind::Link {
@@ -1777,18 +1963,22 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
-            let undo_src_dir = match &frozen {
-                Some(f) => f.src_parent.clone(),
-                None => Self::selection_src_parent(state),
+            let (undo_src_dir, src_listing) = match &frozen {
+                Some(f) => (f.src_parent.clone(), f.src_listing.clone()),
+                None => (
+                    Self::selection_src_parent(state),
+                    Some(Self::selection_listing(state)),
+                ),
             };
             Self::submit_transfer(
                 state,
                 is_move,
                 sources,
-                target_dir,
+                dest,
                 dest_fs,
                 window,
                 undo_src_dir,
+                src_listing,
             );
         }
         LayoutController::restore_focus(state);
@@ -2031,6 +2221,7 @@ impl FileOperationController {
             sources,
             contains_root: Self::selection_contains_root(state),
             src_parent: Self::selection_src_parent(state),
+            src_listing: Some(Self::selection_listing(state)),
         });
     }
 
@@ -2064,7 +2255,8 @@ impl FileOperationController {
         };
         let sources = sources.filter(|s| !s.is_empty())?;
 
-        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target)?;
+        let (dest, dest_fs) = Self::resolve_drop_target(state, target)?;
+        let target_dir = dest.fs_boundary_path();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。リンク先・宛先がともにローカルで宛先が書き込み可の
         // ときだけ Link、不可なら None（コピー/移動へはフォールバックしない）。
@@ -2148,7 +2340,8 @@ impl FileOperationController {
         if paths.is_empty() {
             return None;
         }
-        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target)?;
+        let (dest, dest_fs) = Self::resolve_drop_target(state, target)?;
+        let target_dir = dest.fs_boundary_path();
         let src_fs = state.services.file_system.clone();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。外部ソースは常にローカル（CF_HDROP）なので、
@@ -2197,9 +2390,10 @@ impl FileOperationController {
         if paths.is_empty() {
             return false;
         }
-        let Some((target_dir, dest_fs)) = Self::resolve_drop_target(state, target) else {
+        let Some((dest, dest_fs)) = Self::resolve_drop_target(state, target) else {
             return false;
         };
+        let target_dir = dest.fs_boundary_path();
         let src_fs = state.services.file_system.clone();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。外部ソースは CF_HDROP（ローカル）。
@@ -2251,10 +2445,13 @@ impl FileOperationController {
             state,
             is_move,
             sources,
-            target_dir,
+            dest,
             dest_fs,
             window,
             undo_src_dir,
+            // 外部ソースは全項目がローカル物理パス（`CF_HDROP`）。一覧を経由しないので、
+            // 項目パス自身をロケーションとして読ませる。
+            None,
         );
         LayoutController::restore_focus(state);
         true
@@ -2367,8 +2564,14 @@ impl FileOperationController {
             return;
         }
         // 自インスタンス内で貼り付けたときに遅延レンダリングを経由せず既存のクロス FS 転送へ
-        // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。
-        state.ui.clipboard.mark_virtual_copy(src_fs, items);
+        // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。タグ追従
+        // （#1319）の出所キーは境界パスからは組めないので、**コピーした時点の**一覧の
+        // ロケーションも一緒に写す（貼り付けは選択やペインが変わった後にも起きる）。
+        let listing = Self::selection_listing(state);
+        state
+            .ui
+            .clipboard
+            .mark_virtual_copy(src_fs, items, Some(listing));
         if had_prev_cut {
             Self::invalidate_all_list_views(state);
         }
@@ -2540,6 +2743,8 @@ impl FileOperationController {
             paths,
             names,
             undo_src_dir,
+            // `CF_HDROP` はローカル物理パス。一覧を経由しないので項目パス自身がロケーション。
+            None,
         );
 
         // 投入できた move だけを完了通知の対象として預ける。投入自体が失敗（`None`）した場合は
@@ -2572,7 +2777,18 @@ impl FileOperationController {
         let names: Vec<String> = source.items.iter().map(|(_, n)| n.clone()).collect();
 
         // copy なので Undo の戻し先（move 用）は不要。
-        Self::submit_clipboard_paste(state, window, false, source.fs, paths, names, None);
+        Self::submit_clipboard_paste(
+            state,
+            window,
+            false,
+            source.fs,
+            paths,
+            names,
+            None,
+            // コピーした時点の一覧。接続型 FS の項目パスは境界形なので、これが無いと
+            // 出所の付与（`sftp://host/…`）を引けない（#1319）。
+            source.listing,
+        );
         LayoutController::restore_focus(state);
     }
 
@@ -2614,8 +2830,17 @@ impl FileOperationController {
         let src_fs = state.services.file_system.clone();
         // 実体化物のコピー。元は一時ディレクトリなので move にはせず（元削除は temp 掃除が担う）、
         // Undo の戻し先（move 用）も持たない。
-        let job_id =
-            Self::submit_clipboard_paste(state, window, false, src_fs, group.paths, names, None);
+        let job_id = Self::submit_clipboard_paste(
+            state,
+            window,
+            false,
+            src_fs,
+            group.paths,
+            names,
+            None,
+            // 実体化済みの一時ファイル＝ローカル物理パス。一覧を経由しない。
+            None,
+        );
 
         match job_id {
             Some(id) => {
@@ -2639,6 +2864,10 @@ impl FileOperationController {
     /// 3 経路（`CF_HDROP` / 自前の仮想データ / FileGroupDescriptor）で共通の後半部分。宛先は
     /// 書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用のアーカイブ／
     /// 疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。投入できたら `JobId` を返す。
+    /// `src_listing` は貼り付け元の項目が並んでいた一覧のロケーション（タグ追従 #1319 の
+    /// キー導出用）。`CF_HDROP` / FileGroupDescriptor はローカル物理パスなので `None`、自前の
+    /// 仮想データはコピー時に写した `VirtualClipboardSource::listing` を渡す。
+    #[allow(clippy::too_many_arguments)]
     fn submit_clipboard_paste(
         state: &mut WindowState,
         window: HWND,
@@ -2647,6 +2876,7 @@ impl FileOperationController {
         paths: Vec<PathBuf>,
         names: Vec<String>,
         undo_src_dir: Option<PathBuf>,
+        src_listing: Option<VirtualPath>,
     ) -> Option<crate::application::job_manager::JobId> {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -2656,7 +2886,8 @@ impl FileOperationController {
         // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
         // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
         let is_synthetic_listing = pane.get_current_path().is_synthetic_view();
-        let target_dir = pane.get_current_path().fs_boundary_path();
+        let dest = pane.get_current_path().clone();
+        let target_dir = dest.fs_boundary_path();
         let dest_fs = pane.get_current_fs();
 
         // 貼り付け元は 3 経路とも単一 FS（`CF_HDROP` はローカル、自前の仮想データは切り取り元の FS）。
@@ -2689,10 +2920,11 @@ impl FileOperationController {
             state,
             is_move,
             sources,
-            target_dir,
+            dest,
             dest_fs,
             window,
             undo_src_dir,
+            src_listing,
         )
     }
 
@@ -2907,7 +3139,7 @@ impl FileOperationController {
     fn resolve_drop_target(
         state: &mut WindowState,
         target: DropDestination,
-    ) -> Option<(PathBuf, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+    ) -> Option<(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>)> {
         let (target, x, y) = match target {
             DropDestination::View { view, x, y } => (view, x, y),
             DropDestination::Tab {
@@ -2928,7 +3160,7 @@ impl FileOperationController {
                 .navigator
                 .resolve_fs(&vpath)
                 .ok()?;
-            return Some((vpath.fs_boundary_path(), dest_fs));
+            return Some((vpath, dest_fs));
         }
 
         // リストペインが対象か。
@@ -2949,13 +3181,20 @@ impl FileOperationController {
                 .and_then(|lv| lv.folder_index_at(x, y));
             let dest_fs = state.ui.pane_manager.panes[idx].get_current_fs();
             let pane = &state.ui.pane_manager.panes[idx];
-            let target_dir = match folder_idx {
+            let dest = match folder_idx {
                 Some(i) => {
                     let item = pane.active_tab().list_view.as_ref()?.item_at(i)?;
-                    // フォルダー行の宛先は item.path（その FS ネイティブの識別子）を、現在パスと同じ
-                    // VirtualPath→FS 境界変換で落とす。表示名から再構築すると、GD の `gdrive://{id}`
-                    // のようにパスと表示名が乖離する FS で誤った親（名前を id 扱い）になるため。
-                    VirtualPath::from_string(&item.path.to_string_lossy()).fs_boundary_path()
+                    // フォルダー行の宛先は**カレントと行から**組む（`child_location_of`）。
+                    // `item.path` を `from_string` するだけでは、接続型 FS の項目パス
+                    // （`/home/alice/sub`）が `Physical` に化けて出所のスキームを失う——
+                    // 境界形は同じなので転送は成功し、タグの追従（#1319）だけが
+                    // `file:///home/…` という誰も指さないキーへ流れる。フラット ID の
+                    // クラウド（GD の `gdrive://{id}`）の規約も同じ関数が持っている。
+                    crate::application::navigator::child_location_of(
+                        pane.get_current_path(),
+                        &item.name,
+                        &item.path,
+                    )?
                 }
                 None => {
                     // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）への余白ドロップは
@@ -2963,10 +3202,10 @@ impl FileOperationController {
                     if pane.get_current_path().is_synthetic_view() {
                         return None;
                     }
-                    pane.get_current_path().fs_boundary_path()
+                    pane.get_current_path().clone()
                 }
             };
-            return Some((target_dir, dest_fs));
+            return Some((dest, dest_fs));
         }
         None
     }
@@ -2988,7 +3227,7 @@ impl FileOperationController {
         state: &WindowState,
         pane_index: usize,
         tab_index: usize,
-    ) -> Option<(PathBuf, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+    ) -> Option<(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>)> {
         let tab = state
             .ui
             .pane_manager
@@ -3000,7 +3239,7 @@ impl FileOperationController {
         if path.is_synthetic_view() {
             return None;
         }
-        Some((path.fs_boundary_path(), tab.navigator.get_current_fs()))
+        Some((path.clone(), tab.navigator.get_current_fs()))
     }
 
     pub fn handle_transfer_to_registered_folder(
@@ -3071,14 +3310,16 @@ impl FileOperationController {
                     crate::fl!("progress-operation-copy")
                 });
                 let undo_src_dir = Self::selection_src_parent(state);
+                let src_listing = Self::selection_listing(state);
                 Self::submit_transfer(
                     state,
                     is_move,
                     sources,
-                    target_dir,
+                    vp,
                     dest_fs,
                     window,
                     undo_src_dir,
+                    Some(src_listing),
                 );
             }
             Err(e) => {
@@ -3223,14 +3464,54 @@ impl FileOperationController {
                 dest_dir: payload.dest_dir.clone(),
                 items: items.clone(),
             };
-        Self::with_job_manager_history(
+        // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
+        //
+        // 宛先はペインの**現在地**を読んでよい。`view_id` はタブごとの id でナビゲーションでは
+        // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
+        // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
+        // 照合を通った時点で「投入時と同じ場所」が確定している。
+        let follow = Self::duplicate_tag_follow(state, payload.pane_index, &items);
+        let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardDuplicate(pending)),
             |jm| {
                 jm.request_duplicate_items(items, payload.dest_dir, payload.fs, Some(window.into()))
             },
         );
+        if let (Some(id), Some(plan)) = (job_id, follow) {
+            UndoController::register_tag_follow(state, id, plan);
+        }
         LayoutController::restore_focus(state);
+    }
+
+    /// 複製のタグ追従計画（#1319）。複製元と複製先は同じフォルダーなので、宛先も出所も
+    /// 投入元ペインの現在地。
+    fn duplicate_tag_follow(
+        state: &WindowState,
+        pane_index: usize,
+        items: &[crate::application::job_manager::DuplicateItem],
+    ) -> Option<crate::application::tag_follow::TagFollowPlan> {
+        let store = state.ui.tags.store()?;
+        if store.is_empty() {
+            return None;
+        }
+        let listing = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)?
+            .get_current_path();
+        Some(crate::application::tag_follow::TagFollowPlan::Transfer {
+            is_move: false,
+            dest_dir: listing.clone(),
+            sources: crate::application::tag_follow::source_keys(
+                Some(listing),
+                items
+                    .iter()
+                    .map(|i| (i.source.as_path(), i.display_name.as_str())),
+            ),
+            rel_dirs: std::collections::HashMap::new(),
+        })
     }
 
     /// 複製する名前を確定する（#1427）。投入するものが無ければ `None`。
@@ -6502,6 +6783,208 @@ mod tests {
             assert_eq!(
                 FileOperationController::drop_effect_at(&mut state, target, false, false),
                 None,
+            );
+        }
+    }
+
+    // ===== 移動・リネームへのタグ追従（#1319） =====
+
+    /// タグを 1 つ定義して `key` へ付けた状態の `WindowState` を作る。
+    fn state_with_tagged(
+        key: &str,
+        existing: Vec<&str>,
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::application::tag_manager::TagManager>,
+        crate::domain::tag::TagId,
+    ) {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let mut state =
+            create_test_state_with_fs(std::sync::Arc::new(MockFileSystem::new(existing)));
+        let store = std::sync::Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        store.assign(key, &tag);
+        state.ui.tags = TagState::new(store.clone());
+        (state, store, tag)
+    }
+
+    fn transfer_outcome(
+        src: &str,
+        dest: &str,
+    ) -> crate::application::job_manager::TransferUndoInfo {
+        crate::application::job_manager::TransferUndoInfo {
+            items: vec![(PathBuf::from(src), PathBuf::from(dest))],
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            deleted_any: false,
+        }
+    }
+
+    /// 投入 → 完了 → `Z` の一巡で、タグが実体に付いていって戻ってくる。
+    ///
+    /// **投入側と完了側を通す**のが要点。純ロジック（`TagFollowPlan`）だけを検証すると、
+    /// 計画を登録し忘れても完了時に適用し忘れても緑のままになる。
+    #[test]
+    fn a_move_carries_its_tag_and_undo_brings_it_back() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let src_key = VirtualPath::from_string(r"C:\src\a.txt").to_canonical_url();
+        let dest_key = VirtualPath::from_string(r"D:\dst\a.txt").to_canonical_url();
+        // `Z` は逆操作の対象が実在することを確かめてから投入する（#561）。
+        let (mut state, store, tag) = state_with_tagged(&src_key, vec![r"D:\dst\a.txt"]);
+        let _rx = attach_listing_job_manager(&mut state);
+        let src_fs = state.services.file_system.clone();
+        // 宛先は別インスタンス＝FS 跨ぎの move。同一 FS の move が可逆になる条件は
+        // ごみ箱能力（`build_transfer_record`）で、モックはそれを持たない。
+        let dest_fs: std::sync::Arc<dyn crate::domain::FileSystem> =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
+                r"D:\dst\a.txt",
+            ]));
+
+        let sources = TransferSource::all_from(
+            vec![PathBuf::from(r"C:\src\a.txt")],
+            vec!["a.txt".to_string()],
+            &src_fs,
+        );
+        let job = FileOperationController::submit_transfer(
+            &mut state,
+            true,
+            sources,
+            VirtualPath::from_string(r"D:\dst"),
+            dest_fs,
+            HWND(std::ptr::null_mut()),
+            Some(PathBuf::from(r"C:\src")),
+            Some(VirtualPath::from_string(r"C:\src")),
+        )
+        .expect("ジョブが採番される");
+
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            true,
+            Some(transfer_outcome(r"C:\src\a.txt", r"D:\dst\a.txt")),
+        );
+        assert!(store.tags_for(&src_key).is_empty(), "出所からは外れる");
+        assert_eq!(store.tags_for(&dest_key).len(), 1, "宛先へ付く");
+
+        // `Z`。逆操作ジョブの完了で、記録した実績が逆向きに当たる。
+        UndoController::perform_undo(&mut state, HWND(std::ptr::null_mut()));
+        let undo_job = *state
+            .ui
+            .undo
+            .pending
+            .keys()
+            .next()
+            .expect("逆操作ジョブが投入される");
+        UndoController::handle_completion(
+            &mut state,
+            undo_job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            true,
+            None,
+        );
+        assert_eq!(
+            store.tags_for(&src_key).first().map(|t| &t.id),
+            Some(&tag),
+            "Undo で出所へ戻る"
+        );
+        assert!(store.tags_for(&dest_key).is_empty());
+    }
+
+    /// 転送の追従は**実績**で確定する。投入した項目でも実績に現れなければ触らない。
+    #[test]
+    fn a_move_that_reports_no_outcome_leaves_the_tag_alone() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let src_key = VirtualPath::from_string(r"C:\src\a.txt").to_canonical_url();
+        let (mut state, store, _) = state_with_tagged(&src_key, vec![]);
+        let _rx = attach_listing_job_manager(&mut state);
+        let fs = state.services.file_system.clone();
+
+        let sources = TransferSource::all_from(
+            vec![PathBuf::from(r"C:\src\a.txt")],
+            vec!["a.txt".to_string()],
+            &fs,
+        );
+        let job = FileOperationController::submit_transfer(
+            &mut state,
+            true,
+            sources,
+            VirtualPath::from_string(r"D:\dst"),
+            fs,
+            HWND(std::ptr::null_mut()),
+            Some(PathBuf::from(r"C:\src")),
+            Some(VirtualPath::from_string(r"C:\src")),
+        )
+        .expect("ジョブが採番される");
+
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            false,
+            None,
+        );
+        assert_eq!(store.tags_for(&src_key).len(), 1, "出所のタグはそのまま");
+        assert!(
+            store
+                .tags_for(&VirtualPath::from_string(r"D:\dst\a.txt").to_canonical_url())
+                .is_empty(),
+            "作られていない宛先へタグを移さない"
+        );
+    }
+
+    /// ごみ箱送りでは付与を落とさない（復元でタグが残っているべき）。恒久削除では落とす。
+    #[test]
+    fn only_the_permanent_delete_forgets_the_tag() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        for permanent in [false, true] {
+            let key = VirtualPath::from_string(r"C:\a.txt").to_canonical_url();
+            let (mut state, store, _) = state_with_tagged(&key, vec![]);
+            let _rx = attach_listing_job_manager(&mut state);
+            let fs = state.services.file_system.clone();
+
+            FileOperationController::submit_delete(
+                &mut state,
+                TransferSource::all_from(
+                    vec![PathBuf::from(r"C:\a.txt")],
+                    vec!["a.txt".to_string()],
+                    &fs,
+                ),
+                HWND(std::ptr::null_mut()),
+                permanent,
+            );
+            let job = *state
+                .ui
+                .undo
+                .tag_follow
+                .keys()
+                .next()
+                .or_else(|| state.ui.undo.pending.keys().next())
+                .expect("ジョブが採番される");
+            UndoController::handle_completion(
+                &mut state,
+                job,
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+                true,
+                None,
+            );
+
+            assert_eq!(
+                store.tags_for(&key).is_empty(),
+                permanent,
+                "permanent={permanent}"
             );
         }
     }

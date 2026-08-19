@@ -15,6 +15,7 @@ use super::WindowState;
 use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
+use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
 use crate::domain::FileSystem;
 use crate::domain::file_system::{FileTimestamps, TransferSource, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
@@ -778,6 +779,19 @@ pub(crate) fn source_parent_dir(
     current_path: &VirtualPath,
     tree_selected: Option<&VirtualPath>,
 ) -> PathBuf {
+    source_parent_location(focused, current_path, tree_selected).fs_boundary_path()
+}
+
+/// 出所ディレクトリの**ロケーション**（#1319）。[`source_parent_dir`] はこれを FS 境界形へ
+/// 落としたもの。
+///
+/// タグの同一性キーは境界パスからは組めない——接続型 FS の境界形は `/home/alice` で、
+/// 正規 URL（`sftp://host/home/alice`）と別物だから。落とす前の値が要るのはそのため。
+pub(crate) fn source_parent_location(
+    focused: FocusedPane,
+    current_path: &VirtualPath,
+    tree_selected: Option<&VirtualPath>,
+) -> VirtualPath {
     match focused {
         FocusedPane::TreeView => tree_selected
             .and_then(|vp| vp.parent())
@@ -786,9 +800,8 @@ pub(crate) fn source_parent_dir(
             .filter(
                 |p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")),
             )
-            .map(|p| p.fs_boundary_path())
-            .unwrap_or_else(|| current_path.fs_boundary_path()),
-        FocusedPane::ListView => current_path.fs_boundary_path(),
+            .unwrap_or_else(|| current_path.clone()),
+        FocusedPane::ListView => current_path.clone(),
     }
 }
 
@@ -940,6 +953,37 @@ fn build_partial_transfer_record(
     }
 }
 
+/// 履歴の 1 段。操作そのものと、**その操作が実際に動かしたタグの付与**（#1319）。
+///
+/// タグの変更を記録に載せるのは、Undo / Redo の投入経路（[`UndoController::submit_reverse`] /
+/// [`submit_forward`](UndoController::submit_forward)）が前向きの合流点
+/// （`FileOperationController::submit_transfer` など）を**通らない**から。そこで逆向きの
+/// キー導出をもう一度書くと、経路の数だけ取りこぼしが再発する。動かした対をそのまま覚えて
+/// おけば、逆適用は [`TagKeyChange::revert`] を当てるだけで済む（FS の形の知識が要らない）。
+#[derive(Clone)]
+pub struct HistoryEntry {
+    pub record: OperationRecord,
+    /// この操作が付け替え／複写／消去したタグの付与。追従の対象が無ければ空。
+    pub tag_changes: Vec<TagKeyChange>,
+}
+
+impl From<OperationRecord> for HistoryEntry {
+    fn from(record: OperationRecord) -> Self {
+        Self {
+            record,
+            tag_changes: Vec::new(),
+        }
+    }
+}
+
+impl HistoryEntry {
+    /// この段が現在 Undo 可能か。判断材料は操作そのものだけで、タグの実績は関係しない
+    /// （タグの付け替えは可逆性を増やしも減らしもしない）。
+    pub fn is_undoable(&self) -> bool {
+        self.record.is_undoable()
+    }
+}
+
 /// 投入済みジョブ（`JobId`）が Undo/Redo 履歴のどの遷移に属するかを示す。
 /// 完了通知受信時にこの文脈を見てスタック間でレコードを移動する。
 pub enum JobHistoryContext {
@@ -969,37 +1013,51 @@ pub enum JobHistoryContext {
     /// 部分失敗でも適用済み分を正確に取り消せるようにするため。
     ForwardBulkChange(OperationRecord),
     /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
-    Undo(OperationRecord),
+    Undo(HistoryEntry),
     /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
-    Redo(OperationRecord),
+    Redo(HistoryEntry),
 }
 
 /// Undo/Redo の状態。`UIState` が 1 つ保持する。
 #[derive(Default)]
 pub struct UndoState {
-    pub undo_stack: Vec<OperationRecord>,
-    pub redo_stack: Vec<OperationRecord>,
+    pub undo_stack: Vec<HistoryEntry>,
+    pub redo_stack: Vec<HistoryEntry>,
     /// 投入中ジョブの履歴文脈。完了通知で参照して解決する。
     pub pending: HashMap<JobId, JobHistoryContext>,
+    /// 投入中ジョブのタグ追従計画（#1319）。完了通知で**実績と突き合わせて**確定する。
+    ///
+    /// `pending` と別の表にしてあるのは、履歴文脈を持たない投入（恒久削除は `Opaque` として
+    /// 積まれるので `pending` に載らない, #1758）にも追従が要るため。
+    pub tag_follow: HashMap<JobId, TagFollowPlan>,
 }
 
 impl UndoState {
     /// 完了したジョブの履歴文脈を解決し、成否に応じてスタック間でレコードを移動する。
     /// 当該ジョブが履歴に関与していれば（pending を消費したら）`true` を返す。無関係なら
     /// `false`（呼び出し側が非可逆操作の記録判断に使う）。WindowState を介さない純粋ロジック。
+    ///
+    /// `tag_changes` はこの操作が実際に動かしたタグの付与（#1319）。**前向きの記録にだけ**
+    /// 載る——Undo / Redo は積み直すレコードが既に自分の分を持っており、逆適用そのものは
+    /// 呼び出し側（[`UndoController::handle_completion`]）がストアへ当てる。
     pub fn apply_completion(
         &mut self,
         job_id: JobId,
         success: bool,
         undo_info: Option<TransferUndoInfo>,
+        tag_changes: Vec<TagKeyChange>,
     ) -> bool {
         let Some(ctx) = self.pending.remove(&job_id) else {
             return false;
         };
+        let entry = |record: OperationRecord| HistoryEntry {
+            record,
+            tag_changes: tag_changes.clone(),
+        };
         match ctx {
             JobHistoryContext::Forward(record) => {
                 if success {
-                    self.undo_stack.push(record);
+                    self.undo_stack.push(entry(record));
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
                     self.redo_stack.clear();
                 }
@@ -1007,7 +1065,8 @@ impl UndoState {
             JobHistoryContext::ForwardTransfer(pt) => {
                 if success {
                     // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
-                    self.undo_stack.push(build_transfer_record(pt, undo_info));
+                    self.undo_stack
+                        .push(entry(build_transfer_record(pt, undo_info)));
                     self.redo_stack.clear();
                 } else {
                     // 失敗でも実ファイルが部分的に変更されたか（完了済み項目／上書き／move 出所残存）。
@@ -1021,7 +1080,7 @@ impl UndoState {
                         // 完了済みの可逆な部分集合は手動 Undo（`Z`）で取り消せるよう記録する
                         // （#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。可逆なレコードが
                         // 得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
-                        self.undo_stack.push(record);
+                        self.undo_stack.push(entry(record));
                         self.redo_stack.clear();
                     } else if mutated {
                         // 可逆レコードは作らないが実変更は残った。履歴の分岐破壊を防ぐため redo のみ無効化。
@@ -1033,7 +1092,8 @@ impl UndoState {
                 if success {
                     // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
                     // （`trash_paths` 空）を積む（厳密逆順を維持）。
-                    self.undo_stack.push(build_delete_record(pd, undo_info));
+                    self.undo_stack
+                        .push(entry(build_delete_record(pd, undo_info)));
                     self.redo_stack.clear();
                 } else if deleted_something(&undo_info) {
                     // **失敗でも、消えたものがあれば履歴に載せる**（#1757）。複数 FS にまたがる
@@ -1046,9 +1106,9 @@ impl UndoState {
                     // ——「実績分だけを記録する」形（`build_duplicate_record` / #1427 と同型）へ
                     // 直すのは #1764。転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）
                     // のと分かれるのは、**削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
-                    self.undo_stack.push(OperationRecord::Opaque {
+                    self.undo_stack.push(entry(OperationRecord::Opaque {
                         op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
-                    });
+                    }));
                     self.redo_stack.clear();
                 }
             }
@@ -1056,7 +1116,7 @@ impl UndoState {
                 if success {
                     // 実際に作られたパスから Create を確定して積む（実績が無ければ Opaque）。
                     self.undo_stack
-                        .push(build_create_file_record(pc, undo_info));
+                        .push(entry(build_create_file_record(pc, undo_info)));
                     self.redo_stack.clear();
                 }
             }
@@ -1065,7 +1125,7 @@ impl UndoState {
                 // 記録する（#1427）。成功時のみ記録にすると、5 件中 4 件だけ作れた状態が履歴に
                 // 載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 if let Some(record) = build_duplicate_record(pd, undo_info) {
-                    self.undo_stack.push(record);
+                    self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -1075,7 +1135,7 @@ impl UndoState {
                 // 履歴に載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう
                 // （厳密逆順の破れ）。1 件も改名できていなければ実変更が無いので記録しない。
                 if let Some(record) = build_batch_rename_record(pb, undo_info) {
-                    self.undo_stack.push(record);
+                    self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -1085,26 +1145,29 @@ impl UndoState {
                 // 履歴へ載らず、次の Undo が「その 1 つ前の操作」を取り消してしまう（厳密逆順の破れ）。
                 // 逆に全件を記録すると、適用されなかった項目まで Redo で変更してしまう。
                 if let Some(record) = build_bulk_change_record(record, undo_info) {
-                    self.undo_stack.push(record);
+                    self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
             }
-            JobHistoryContext::Undo(record) => {
+            JobHistoryContext::Undo(done) => {
                 if success {
-                    self.redo_stack.push(record);
+                    self.redo_stack.push(done);
                 } else {
                     // 逆操作が失敗したらレコードを undo スタックへ戻し、状態整合を保つ。
-                    self.undo_stack.push(record);
+                    self.undo_stack.push(done);
                 }
             }
-            JobHistoryContext::Redo(record) => {
+            JobHistoryContext::Redo(done) => {
                 if success {
                     // Delete の Redo（再削除）は新しいごみ箱位置（$R パス）を生むため、元レコードの
                     // 古い `trash_paths` をそのまま戻すと次の Undo が存在しないパスを復元しようとして
                     // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
-                    self.undo_stack.push(rebuild_redo_record(record, undo_info));
+                    self.undo_stack.push(HistoryEntry {
+                        record: rebuild_redo_record(done.record, undo_info),
+                        tag_changes: done.tag_changes,
+                    });
                 } else {
-                    self.redo_stack.push(record);
+                    self.redo_stack.push(done);
                 }
             }
         }
@@ -1126,7 +1189,8 @@ impl UndoState {
     /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
     /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
     fn record_opaque(&mut self, op_type: usize) {
-        self.undo_stack.push(OperationRecord::Opaque { op_type });
+        self.undo_stack
+            .push(OperationRecord::Opaque { op_type }.into());
         // 新規前向き操作なので redo 系列を無効化する。
         self.redo_stack.clear();
     }
@@ -1164,10 +1228,74 @@ impl UndoController {
         undo_info: Option<TransferUndoInfo>,
     ) {
         let deleted_any = undo_info.as_ref().is_some_and(|i| i.deleted_any);
-        let consumed = state.ui.undo.apply_completion(job_id, success, undo_info);
+        // タグ追従は履歴文脈を**消費する前**に決める（向きが文脈で決まるため）。
+        let tag_changes = Self::follow_tags(state, job_id, success, undo_info.as_ref());
+        let consumed = state
+            .ui
+            .undo
+            .apply_completion(job_id, success, undo_info, tag_changes);
         if !consumed && (success || deleted_any) && Self::is_recordable_mutation(op_type) {
             state.ui.undo.record_opaque(op_type);
         }
+    }
+
+    /// 完了したジョブのタグ追従を確定してストアへ当て、前向きの記録に載せる分を返す（#1319）。
+    ///
+    /// 向きは履歴文脈が決める:
+    ///
+    /// - **前向き**: 投入時の計画（[`UndoState::tag_follow`]）を**実績**と突き合わせる。
+    ///   成否に関わらず実績のぶんだけ追うのは、部分失敗でも実際に動いたものは動いたから。
+    /// - **Undo / Redo**: 積まれているレコードが持つ実績を、逆向き／同じ向きへ当て直す。
+    ///   ここで導出をやり直さないのが要点（[`HistoryEntry`] のドキュメント参照）。失敗時は
+    ///   実体が動いていないので、ストアにも触らない。
+    fn follow_tags(
+        state: &mut WindowState,
+        job_id: JobId,
+        success: bool,
+        undo_info: Option<&TransferUndoInfo>,
+    ) -> Vec<TagKeyChange> {
+        // 計画は成否に関わらず引き取る（残すと投入中ジョブの表が育つ）。
+        let plan = state.ui.undo.tag_follow.remove(&job_id);
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return Vec::new(); // タグ機能が配線されていない（テスト等）。
+        };
+        // Undo / Redo は自分の実績を持っている。前向きの計画とは排他。
+        let history = match state.ui.undo.pending.get(&job_id) {
+            Some(JobHistoryContext::Undo(e)) => Some((true, e.tag_changes.clone())),
+            Some(JobHistoryContext::Redo(e)) => Some((false, e.tag_changes.clone())),
+            _ => None,
+        };
+        let (changes, changed) = match history {
+            Some((reverse, done)) => {
+                let changed = success
+                    && if reverse {
+                        tag_follow::revert_all(&store, &done)
+                    } else {
+                        tag_follow::apply_all(&store, &done)
+                    };
+                (Vec::new(), changed)
+            }
+            None => {
+                let outcome = undo_info.map(|i| i.items.as_slice()).unwrap_or(&[]);
+                let changes = plan
+                    .map(|p| p.resolve(&store, success, outcome))
+                    .unwrap_or_default();
+                let changed = tag_follow::apply_all(&store, &changes);
+                (changes, changed)
+            }
+        };
+        if changed {
+            super::TagController::persist_and_refresh(state);
+        }
+        changes
+    }
+
+    /// 操作の投入時にタグ追従計画を登録する（#1319）。対象が無ければ登録しない。
+    pub fn register_tag_follow(state: &mut WindowState, job_id: JobId, plan: TagFollowPlan) {
+        if plan.is_empty() {
+            return;
+        }
+        state.ui.undo.tag_follow.insert(job_id, plan);
     }
 
     /// copy/move 投入時に `ForwardTransfer` 文脈を pending 登録する（#560）。完了成功で
@@ -1253,8 +1381,8 @@ impl UndoController {
                 Self::toast_warning(state, crate::fl!("toast-undo-target-missing"));
             }
             StepDecision::Ready => {
-                let record = state.ui.undo.undo_stack.pop().unwrap();
-                Self::submit_reverse(state, window, record);
+                let entry = state.ui.undo.undo_stack.pop().unwrap();
+                Self::submit_reverse(state, window, entry);
             }
         }
     }
@@ -1274,15 +1402,15 @@ impl UndoController {
                 Self::toast_warning(state, crate::fl!("toast-redo-target-missing"));
             }
             StepDecision::Ready => {
-                let record = state.ui.undo.redo_stack.pop().unwrap();
-                Self::submit_forward(state, window, record);
+                let entry = state.ui.undo.redo_stack.pop().unwrap();
+                Self::submit_forward(state, window, entry);
             }
         }
     }
 
     /// スタック先頭レコードを投入前判定する（#561）。空・非可逆・対象不在・実行可を区別する。
-    fn classify(top: Option<&OperationRecord>, dir: HistoryDirection) -> StepDecision {
-        match top {
+    fn classify(top: Option<&HistoryEntry>, dir: HistoryDirection) -> StepDecision {
+        match top.map(|e| &e.record) {
             None => StepDecision::Empty,
             Some(record) if !record.is_undoable() => StepDecision::NotReversible,
             Some(record) if !targets_present(record, dir) => StepDecision::TargetMissing,
@@ -1307,9 +1435,9 @@ impl UndoController {
     }
 
     /// レコードの逆操作を JobManager へ投入し、`Undo` 文脈で pending 登録する。
-    fn submit_reverse(state: &mut WindowState, window: HWND, record: OperationRecord) {
+    fn submit_reverse(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
-        let job_id = Self::with_jm(state, |jm| match &record {
+        let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
                 old_name,
@@ -1388,15 +1516,15 @@ impl UndoController {
         Self::finish_submit(
             state,
             job_id,
-            JobHistoryContext::Undo(record),
+            JobHistoryContext::Undo(entry),
             crate::fl!("progress-operation-undo"),
         );
     }
 
     /// レコードの前向き操作を再適用し、`Redo` 文脈で pending 登録する。
-    fn submit_forward(state: &mut WindowState, window: HWND, record: OperationRecord) {
+    fn submit_forward(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
-        let job_id = Self::with_jm(state, |jm| match &record {
+        let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
                 old_path,
@@ -1490,7 +1618,7 @@ impl UndoController {
         Self::finish_submit(
             state,
             job_id,
-            JobHistoryContext::Redo(record),
+            JobHistoryContext::Redo(entry),
             crate::fl!("progress-operation-redo"),
         );
     }
@@ -1545,11 +1673,11 @@ mod tests {
     fn forward_success_pushes_undo_and_clears_redo() {
         let mut s = UndoState::default();
         // 既存の redo 系列を用意し、前向き操作成功でクリアされることを確認する。
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
 
-        s.apply_completion(id, true, None);
+        s.apply_completion(id, true, None, Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -1562,7 +1690,7 @@ mod tests {
         let id = JobId::from_raw(2);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
 
-        s.apply_completion(id, false, None);
+        s.apply_completion(id, false, None, Vec::new());
 
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
@@ -1572,9 +1700,10 @@ mod tests {
     fn undo_success_moves_to_redo() {
         let mut s = UndoState::default();
         let id = JobId::from_raw(3);
-        s.pending.insert(id, JobHistoryContext::Undo(opaque()));
+        s.pending
+            .insert(id, JobHistoryContext::Undo(opaque().into()));
 
-        s.apply_completion(id, true, None);
+        s.apply_completion(id, true, None, Vec::new());
 
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1);
@@ -1584,9 +1713,10 @@ mod tests {
     fn undo_failure_restores_undo_stack() {
         let mut s = UndoState::default();
         let id = JobId::from_raw(4);
-        s.pending.insert(id, JobHistoryContext::Undo(opaque()));
+        s.pending
+            .insert(id, JobHistoryContext::Undo(opaque().into()));
 
-        s.apply_completion(id, false, None);
+        s.apply_completion(id, false, None, Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -1596,9 +1726,10 @@ mod tests {
     fn redo_success_moves_to_undo() {
         let mut s = UndoState::default();
         let id = JobId::from_raw(5);
-        s.pending.insert(id, JobHistoryContext::Redo(opaque()));
+        s.pending
+            .insert(id, JobHistoryContext::Redo(opaque().into()));
 
-        s.apply_completion(id, true, None);
+        s.apply_completion(id, true, None, Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -1607,7 +1738,7 @@ mod tests {
     #[test]
     fn unrelated_job_is_ignored() {
         let mut s = UndoState::default();
-        let consumed = s.apply_completion(JobId::from_raw(42), true, None);
+        let consumed = s.apply_completion(JobId::from_raw(42), true, None, Vec::new());
         assert!(!consumed);
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
@@ -1618,7 +1749,7 @@ mod tests {
         let mut s = UndoState::default();
         let id = JobId::from_raw(7);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
-        assert!(s.apply_completion(id, true, None));
+        assert!(s.apply_completion(id, true, None, Vec::new()));
     }
 
     #[test]
@@ -1773,7 +1904,7 @@ mod tests {
     #[test]
     fn forward_batch_rename_pushes_on_cancelled_job() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(40);
         s.pending.insert(
             id,
@@ -1781,7 +1912,7 @@ mod tests {
         );
 
         // success = false（OperationCancelled 相当）でも 2 件は改名済み。
-        s.apply_completion(id, false, Some(renamed_info(2, false)));
+        s.apply_completion(id, false, Some(renamed_info(2, false)), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1, "成功分が履歴へ積まれるべき");
         assert!(s.undo_stack[0].is_undoable());
@@ -1927,7 +2058,7 @@ mod tests {
     #[test]
     fn a_failed_delete_that_trashed_something_still_lands_in_the_history() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1757);
         s.pending.insert(
             id,
@@ -1949,10 +2080,10 @@ mod tests {
             deleted_any: true,
         };
 
-        assert!(s.apply_completion(id, false, Some(info)));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert!(
             matches!(
-                s.undo_stack.last(),
+                s.undo_stack.last().map(|e| &e.record),
                 Some(OperationRecord::Opaque {
                     op_type: crate::application::job_manager::file_op::DELETE_ITEMS
                 })
@@ -1975,7 +2106,7 @@ mod tests {
     #[test]
     fn a_failed_delete_lands_in_the_history_even_when_nothing_was_captured() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1764);
         s.pending.insert(
             id,
@@ -1994,7 +2125,7 @@ mod tests {
             deleted_any: true,
         };
 
-        assert!(s.apply_completion(id, false, Some(info)));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert_eq!(
             s.undo_stack.len(),
             1,
@@ -2011,7 +2142,7 @@ mod tests {
     #[test]
     fn a_failed_delete_that_removed_nothing_is_not_recorded() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1758);
         s.pending.insert(
             id,
@@ -2029,7 +2160,7 @@ mod tests {
             deleted_any: false,
         };
 
-        assert!(s.apply_completion(id, false, Some(info)));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert!(s.undo_stack.is_empty(), "何も消えていない失敗は積まない");
         assert_eq!(s.redo_stack.len(), 1, "redo 系列もそのまま");
     }
@@ -2083,7 +2214,7 @@ mod tests {
             trash_paths: vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$ROLD.txt")],
         };
         let id = JobId::from_raw(30);
-        s.pending.insert(id, JobHistoryContext::Redo(stale));
+        s.pending.insert(id, JobHistoryContext::Redo(stale.into()));
         let fresh = TransferUndoInfo {
             items: vec![(
                 PathBuf::from("C:\\a.txt"),
@@ -2095,10 +2226,10 @@ mod tests {
             deleted_any: false,
         };
 
-        s.apply_completion(id, true, Some(fresh));
+        s.apply_completion(id, true, Some(fresh), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        match &s.undo_stack[0] {
+        match &s.undo_stack[0].record {
             OperationRecord::Delete { trash_paths, .. } => {
                 assert_eq!(
                     trash_paths,
@@ -2114,7 +2245,7 @@ mod tests {
     #[test]
     fn forward_delete_clean_pushes_undoable_delete() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let fs = local_fs();
         let id = JobId::from_raw(20);
         s.pending.insert(
@@ -2136,7 +2267,7 @@ mod tests {
             deleted_any: false,
         };
 
-        s.apply_completion(id, true, Some(info));
+        s.apply_completion(id, true, Some(info), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
@@ -2164,8 +2295,8 @@ mod tests {
         let (mut state, _cfg) = make_window_state();
         // 一つ前の操作として「取り消せる」レコードを積んでおく。恒久削除が履歴に載らないと、
         // 直後の `Z` はこれを取り消してしまう。
-        state.ui.undo.undo_stack.push(rename_rec(local_fs()));
-        state.ui.undo.redo_stack.push(opaque());
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+        state.ui.undo.redo_stack.push(opaque().into());
         assert!(
             state.ui.undo.undo_stack[0].is_undoable(),
             "前提: 一つ前の操作は取り消せる（そうでないとこのテストのシナリオが成立しない）"
@@ -2203,8 +2334,8 @@ mod tests {
     #[test]
     fn a_failed_permanent_delete_that_destroyed_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
-        state.ui.undo.undo_stack.push(rename_rec(local_fs()));
-        state.ui.undo.redo_stack.push(opaque());
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+        state.ui.undo.redo_stack.push(opaque().into());
 
         let deleted_any = |deleted_any: bool| TransferUndoInfo {
             items: Vec::new(),
@@ -2805,7 +2936,7 @@ mod tests {
     #[test]
     fn forward_transfer_clean_pushes_copy_record() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let fs = local_fs();
         let id = JobId::from_raw(10);
         s.pending.insert(
@@ -2813,10 +2944,13 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
 
-        s.apply_completion(id, true, Some(clean_info()));
+        s.apply_completion(id, true, Some(clean_info()), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        assert!(matches!(s.undo_stack[0], OperationRecord::Copy { .. }));
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Copy { .. }
+        ));
         assert!(s.redo_stack.is_empty());
     }
 
@@ -2834,10 +2968,13 @@ mod tests {
             ..clean_info()
         };
 
-        s.apply_completion(id, true, Some(info));
+        s.apply_completion(id, true, Some(info), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        assert!(matches!(s.undo_stack[0], OperationRecord::Opaque { .. }));
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Opaque { .. }
+        ));
     }
 
     // ─── #544 部分失敗ロールバック（Explorer 準拠の手動 Undo 記録） ─────────────
@@ -2854,10 +2991,13 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
 
-        s.apply_completion(id, false, Some(clean_info()));
+        s.apply_completion(id, false, Some(clean_info()), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        assert!(matches!(s.undo_stack[0], OperationRecord::Copy { .. }));
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Copy { .. }
+        ));
         assert!(s.undo_stack[0].is_undoable());
     }
 
@@ -2876,7 +3016,7 @@ mod tests {
             ..clean_info()
         };
 
-        s.apply_completion(id, false, Some(empty));
+        s.apply_completion(id, false, Some(empty), Vec::new());
 
         assert!(s.undo_stack.is_empty());
     }
@@ -2893,7 +3033,7 @@ mod tests {
             JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
         );
 
-        s.apply_completion(id, false, Some(overwrite_info()));
+        s.apply_completion(id, false, Some(overwrite_info()), Vec::new());
 
         assert!(s.undo_stack.is_empty());
     }
@@ -2969,7 +3109,7 @@ mod tests {
         // 可逆レコードを作れない失敗（cross-FS copy = dest をごみ箱送りできない）でも、完了済み
         // 項目が残るなら新たな前向き変更として redo を無効化する（履歴の分岐破壊を防ぐ）。
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let src: Arc<dyn FileSystem> = local_fs();
         let dest: Arc<dyn FileSystem> = local_fs(); // 別インスタンス → cross-FS copy
         let id = JobId::from_raw(15);
@@ -2985,7 +3125,7 @@ mod tests {
             }),
         );
 
-        s.apply_completion(id, false, Some(clean_info()));
+        s.apply_completion(id, false, Some(clean_info()), Vec::new());
 
         assert!(
             s.undo_stack.is_empty(),
@@ -3001,7 +3141,7 @@ mod tests {
     fn forward_transfer_failure_without_changes_keeps_redo() {
         // 実変更が無い失敗（items 空・上書きなし・出所残存なし）は redo を保持する。
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let fs = local_fs();
         let id = JobId::from_raw(16);
         s.pending.insert(
@@ -3013,7 +3153,7 @@ mod tests {
             ..clean_info()
         };
 
-        s.apply_completion(id, false, Some(empty));
+        s.apply_completion(id, false, Some(empty), Vec::new());
 
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1, "実変更が無い失敗は redo を保持する");
@@ -3043,18 +3183,21 @@ mod tests {
         // 3 つの前向き操作（最新が 3）を積み、連続 Undo→連続 Redo で元の順序へ厳密復帰すること。
         let mut s = UndoState::default();
         for n in [1, 2, 3] {
-            s.undo_stack.push(tagged(n));
+            s.undo_stack.push(tagged(n).into());
         }
         // 連続 Undo: 先頭を pop して Undo 成功を適用。
         for _ in 0..3 {
             let rec = s.undo_stack.pop().unwrap();
             let id = JobId::from_raw(100);
             s.pending.insert(id, JobHistoryContext::Undo(rec));
-            s.apply_completion(id, true, None);
+            s.apply_completion(id, true, None, Vec::new());
         }
         // redo_stack は Undo した順（3,2,1）。
         assert_eq!(
-            s.redo_stack.iter().map(op_type_of).collect::<Vec<_>>(),
+            s.redo_stack
+                .iter()
+                .map(|e| op_type_of(&e.record))
+                .collect::<Vec<_>>(),
             vec![3, 2, 1]
         );
         assert!(s.undo_stack.is_empty());
@@ -3063,11 +3206,14 @@ mod tests {
             let rec = s.redo_stack.pop().unwrap();
             let id = JobId::from_raw(101);
             s.pending.insert(id, JobHistoryContext::Redo(rec));
-            s.apply_completion(id, true, None);
+            s.apply_completion(id, true, None, Vec::new());
         }
         // undo_stack は元の順序（1,2,3）に復帰。
         assert_eq!(
-            s.undo_stack.iter().map(op_type_of).collect::<Vec<_>>(),
+            s.undo_stack
+                .iter()
+                .map(|e| op_type_of(&e.record))
+                .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
         assert!(s.redo_stack.is_empty());
@@ -3083,7 +3229,7 @@ mod tests {
         assert!(!s.has_inflight_history_job());
         // Undo/Redo は in-flight として検出される。
         s.pending
-            .insert(JobId::from_raw(2), JobHistoryContext::Undo(opaque()));
+            .insert(JobId::from_raw(2), JobHistoryContext::Undo(opaque().into()));
         assert!(s.has_inflight_history_job());
     }
 
@@ -3408,13 +3554,12 @@ mod tests {
             .ui
             .undo
             .undo_stack
-            .push(rename_rec(local_with(vec!["C:\\new.txt"])));
+            .push(rename_rec(local_with(vec!["C:\\new.txt"])).into());
         // in-flight な Undo ジョブを pending に登録（ガードのトリガ）。
-        state
-            .ui
-            .undo
-            .pending
-            .insert(JobId::from_raw(700), JobHistoryContext::Undo(opaque()));
+        state.ui.undo.pending.insert(
+            JobId::from_raw(700),
+            JobHistoryContext::Undo(opaque().into()),
+        );
 
         UndoController::perform_undo(&mut state, window);
 
@@ -3442,13 +3587,12 @@ mod tests {
             .ui
             .undo
             .redo_stack
-            .push(rename_rec(local_with(vec!["C:\\old.txt"])));
+            .push(rename_rec(local_with(vec!["C:\\old.txt"])).into());
         // in-flight な Redo ジョブを pending に登録（ガードのトリガ）。
-        state
-            .ui
-            .undo
-            .pending
-            .insert(JobId::from_raw(701), JobHistoryContext::Redo(opaque()));
+        state.ui.undo.pending.insert(
+            JobId::from_raw(701),
+            JobHistoryContext::Redo(opaque().into()),
+        );
 
         UndoController::perform_redo(&mut state, window);
 
@@ -3477,20 +3621,23 @@ mod tests {
         ));
         let created = ["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"];
         let fs = Arc::new(MockFileSystem::new(created.to_vec()).shell_actionable());
-        state.ui.undo.undo_stack.push(OperationRecord::Duplicate {
-            fs: fs.clone(),
-            dest_dir: PathBuf::from("C:\\dir"),
-            items: vec![
-                DuplicateRecordItem {
-                    item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
-                    created: PathBuf::from(created[0]),
-                },
-                DuplicateRecordItem {
-                    item: dup_item("C:\\dir\\b.txt", "b~1.txt"),
-                    created: PathBuf::from(created[1]),
-                },
-            ],
-        });
+        state.ui.undo.undo_stack.push(
+            OperationRecord::Duplicate {
+                fs: fs.clone(),
+                dest_dir: PathBuf::from("C:\\dir"),
+                items: vec![
+                    DuplicateRecordItem {
+                        item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
+                        created: PathBuf::from(created[0]),
+                    },
+                    DuplicateRecordItem {
+                        item: dup_item("C:\\dir\\b.txt", "b~1.txt"),
+                        created: PathBuf::from(created[1]),
+                    },
+                ],
+            }
+            .into(),
+        );
 
         UndoController::perform_undo(&mut state, window);
 
@@ -3741,10 +3888,10 @@ mod tests {
         let fwd = JobId::from_raw(940);
         s.pending
             .insert(fwd, JobHistoryContext::ForwardBulkChange(rec));
-        s.apply_completion(fwd, true, Some(applied_info(&["C:\\a.txt"])));
+        s.apply_completion(fwd, true, Some(applied_info(&["C:\\a.txt"])), Vec::new());
         assert_eq!(s.undo_stack.len(), 1);
         assert!(matches!(
-            s.undo_stack.last(),
+            s.undo_stack.last().map(|e| &e.record),
             Some(OperationRecord::SetAttributes { .. })
         ));
 
@@ -3752,7 +3899,7 @@ mod tests {
         let undo_id = JobId::from_raw(941);
         let popped = s.undo_stack.pop().unwrap();
         s.pending.insert(undo_id, JobHistoryContext::Undo(popped));
-        s.apply_completion(undo_id, true, None);
+        s.apply_completion(undo_id, true, None, Vec::new());
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1);
 
@@ -3760,7 +3907,7 @@ mod tests {
         let redo_id = JobId::from_raw(942);
         let popped = s.redo_stack.pop().unwrap();
         s.pending.insert(redo_id, JobHistoryContext::Redo(popped));
-        s.apply_completion(redo_id, true, None);
+        s.apply_completion(redo_id, true, None, Vec::new());
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
     }
@@ -3784,10 +3931,15 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::ForwardBulkChange(rec));
 
-        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt", "C:\\b.txt"])));
+        s.apply_completion(
+            id,
+            false,
+            Some(applied_info(&["C:\\a.txt", "C:\\b.txt"])),
+            Vec::new(),
+        );
 
         assert_eq!(s.undo_stack.len(), 1, "失敗でも適用済み分は記録する");
-        match s.undo_stack.last() {
+        match s.undo_stack.last().map(|e| &e.record) {
             Some(OperationRecord::SetAttributes { items, .. }) => {
                 let paths: Vec<&PathBuf> = items.iter().map(|i| &i.path).collect();
                 assert_eq!(
@@ -3819,7 +3971,7 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::ForwardBulkChange(rec));
 
-        s.apply_completion(id, false, Some(applied_info(&[])));
+        s.apply_completion(id, false, Some(applied_info(&[])), Vec::new());
 
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
@@ -3835,12 +3987,12 @@ mod tests {
         };
         let mut s = UndoState::default();
         // 既存の redo 系列は新たな前向き変更で無効化される。
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(952);
         s.pending
             .insert(id, JobHistoryContext::ForwardBulkChange(rec));
 
-        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt"])));
+        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt"])), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
@@ -3938,14 +4090,19 @@ mod tests {
     #[test]
     fn create_file_success_pushes_record_and_clears_redo() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1079);
         s.pending.insert(
             id,
             JobHistoryContext::ForwardCreateFile(pending_create(local_fs())),
         );
 
-        assert!(s.apply_completion(id, true, Some(created_info("C:\\dir\\New File"))));
+        assert!(s.apply_completion(
+            id,
+            true,
+            Some(created_info("C:\\dir\\New File")),
+            Vec::new()
+        ));
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
@@ -3969,12 +4126,17 @@ mod tests {
                 parent: PathBuf::from("C:\\dir"),
             },
         };
-        s.pending.insert(id, JobHistoryContext::Redo(record));
+        s.pending.insert(id, JobHistoryContext::Redo(record.into()));
 
         // 再作成では既存の "New File" を避けて "New File (2)" が生まれた。
-        s.apply_completion(id, true, Some(created_info("C:\\dir\\New File (2)")));
+        s.apply_completion(
+            id,
+            true,
+            Some(created_info("C:\\dir\\New File (2)")),
+            Vec::new(),
+        );
 
-        match &s.undo_stack[0] {
+        match &s.undo_stack[0].record {
             OperationRecord::Create { created, name, .. } => {
                 assert_eq!(created, &PathBuf::from("C:\\dir\\New File (2)"));
                 assert_eq!(name, "New File (2)");
@@ -3991,19 +4153,22 @@ mod tests {
         let id = JobId::from_raw(1082);
         s.pending.insert(
             id,
-            JobHistoryContext::Redo(OperationRecord::Create {
-                fs: local_fs(),
-                created: PathBuf::from("C:\\dir\\New File"),
-                name: "New File".to_string(),
-                kind: CreateKind::File {
-                    parent: PathBuf::from("C:\\dir"),
-                },
-            }),
+            JobHistoryContext::Redo(
+                OperationRecord::Create {
+                    fs: local_fs(),
+                    created: PathBuf::from("C:\\dir\\New File"),
+                    name: "New File".to_string(),
+                    kind: CreateKind::File {
+                        parent: PathBuf::from("C:\\dir"),
+                    },
+                }
+                .into(),
+            ),
         );
 
-        s.apply_completion(id, true, None);
+        s.apply_completion(id, true, None, Vec::new());
 
-        match &s.undo_stack[0] {
+        match &s.undo_stack[0].record {
             OperationRecord::Create { created, .. } => {
                 assert_eq!(created, &PathBuf::from("C:\\dir\\New File"));
             }
@@ -4021,7 +4186,7 @@ mod tests {
             JobHistoryContext::ForwardCreateFile(pending_create(local_fs())),
         );
 
-        assert!(s.apply_completion(id, false, None));
+        assert!(s.apply_completion(id, false, None, Vec::new()));
 
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());

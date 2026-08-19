@@ -145,7 +145,8 @@ fn tags_submenu(
     Some(
         builder
             .add_separator()
-            .add_item(menu::IDM_TAGS_MANAGE, &crate::fl!("menu-tags-manage")),
+            .add_item(menu::IDM_TAGS_MANAGE, &crate::fl!("menu-tags-manage"))
+            .add_item(menu::IDM_TAGS_SWEEP, &crate::fl!("menu-tags-sweep")),
     )
 }
 

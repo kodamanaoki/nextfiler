@@ -49,7 +49,7 @@ dispatch_commands! {
         // ファイルタグの付与/解除（#1317）。これも固定 id ではなくタグ一覧の並び順に振った
         // 動的帯なので、index へ戻して同じ一覧を引く。
         if let Some(index) = menu::tag_cmd_index(id_val) {
-            TagController::handle_toggle_tag(state, index, window);
+            TagController::handle_toggle_tag(state, index);
             return Some(LRESULT(0));
         }
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -316,6 +316,10 @@ dispatch_commands! {
 
     menu::IDM_TAGS_MANAGE => {
         TagController::handle_manage_tags(state, window);
+    }
+
+    menu::IDM_TAGS_SWEEP => {
+        TagController::handle_sweep_missing(state, window);
     }
 
     menu::IDM_UNPIN => {

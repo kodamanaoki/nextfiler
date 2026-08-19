@@ -21,25 +21,50 @@
 
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
+use std::path::Path;
 
 /// カレント `current` を表示中の一覧にある `item` の正規 URL。導出できない場所なら `None`。
 ///
 /// `item` の種別（ファイル／ディレクトリ）は問わない。ディレクトリだけを対象にしたい
 /// 呼び出し側（ピン留め）は、呼ぶ前に自分で絞る。
 pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<String> {
+    canonical_url_of(current, &item.name, &item.path)
+}
+
+/// [`item_canonical_url`] と同じ規則を、`FileItem` を組まずに `(表示名, ロケーション)` から引く。
+///
+/// 導出が読むのは元から名前とパスの 2 つだけ。項目列（`TransferSource`）しか手元に無い
+/// 呼び出し側（#1319 の転送追従）が、一覧の `FileItem` を**引き直さずに**同じ規則を通せる
+/// ようにするための口——同じ材料から 2 度導く形にすると、片方だけ更新し忘れる（#1645）。
+pub fn canonical_url_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
+    Some(child_location_of(current, name, path)?.to_canonical_url())
+}
+
+/// 一覧の 1 項目が指す**ロケーション**。導出できない場所なら `None`。
+/// [`canonical_url_of`] はこれを [`VirtualPath::to_canonical_url`] したもの。
+///
+/// # 文字列へ落とさずに欲しい呼び出し側がある
+///
+/// 内部 D&D の宛先（フォルダー行, `resolve_drop_target`）は、行の `item.path` を
+/// `VirtualPath::from_string` するだけでは足りない——接続型 FS の項目パスは
+/// `/home/alice/sub` という **FS 境界形**なので、そう解釈すると `Physical` に化けて出所の
+/// スキームを失う。転送そのものは同じ境界パスを渡すので成功してしまい、**タグの追従
+/// （#1319）だけが `file:///home/alice/sub/a.txt` という誰も指さないキーへ流れる**。
+///
+/// カレントから組めば、フラット ID のクラウドの ID 規約も含めて 1 つの規則で決まる。
+pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Option<VirtualPath> {
     // 合成一覧の項目は、それ自身が完全なロケーション。
     if is_synthetic_listing(current) {
-        return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
+        return Some(VirtualPath::from_string(&path.to_string_lossy()));
     }
     if current.is_shell() || is_section_listing(current) {
         return None;
     }
-    let child = match current {
-        VirtualPath::GoogleDrive { .. } => flat_id_child(current, item, "gdrive://"),
-        VirtualPath::Box { .. } => flat_id_child(current, item, "box://"),
-        _ => current.join(&item.name),
-    };
-    Some(child.to_canonical_url())
+    Some(match current {
+        VirtualPath::GoogleDrive { .. } => flat_id_child(current, name, path, "gdrive://"),
+        VirtualPath::Box { .. } => flat_id_child(current, name, path, "box://"),
+        _ => current.join(name),
+    })
 }
 
 /// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果 / `tag://{id}`）。
@@ -110,29 +135,153 @@ fn is_section_listing(current: &VirtualPath) -> bool {
 /// ローカル・その他の FS では [`item_canonical_url`] と同じ値になる（パスが同一性そのもの）。
 /// そちらの移動追従は #1319 が扱う。
 pub fn item_identity_key(current: &VirtualPath, item: &FileItem) -> Option<String> {
+    identity_key_of(current, &item.name, &item.path)
+}
+
+/// [`item_identity_key`] と同じ規則を、`FileItem` を組まずに `(表示名, ロケーション)` から引く。
+/// 使い分けの理由は [`canonical_url_of`] を参照。
+pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
     if matches!(
         current,
         VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
     ) {
-        // `item.path` は `gdrive://{id}` / `box://{id}`。表示名セグメントを持たないので、
+        // `path` は `gdrive://{id}` / `box://{id}`。表示名セグメントを持たないので、
         // `from_string` → `to_canonical_url` の往復で ID だけの正規形に落ちる。合成一覧
         // （検索結果）から来た同じ項目も、この経路で同じ文字列になる。
-        return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
+        return Some(VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url());
     }
-    item_canonical_url(current, item)
+    canonical_url_of(current, name, path)
+}
+
+/// 合成一覧（`pinned://` / 検索結果 / `tag://{id}`）の 1 行の同一性キー。
+///
+/// 行が持つ `path` 自身が完全なロケーションなので、正規形へ均すだけ
+/// （[`child_location_of`] の合成一覧の枝を文字列にしたもの）。
+///
+/// **検索結果の絞り込み（`tag:`, #1319）もここを通す。** 一覧のバッジ・付与メニューと
+/// 同じ値になることが要件で、別の式で組むと「バッジが出ているのに `tag:` で絞ると消える」
+/// という食い違いが起きる。
+pub fn synthetic_listing_key(path: &Path) -> String {
+    VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url()
+}
+
+/// **ロケーションそのもの**の同一性キー（#1319）。導けないなら `None`。
+///
+/// 一覧の行ではなく場所が対象のとき——ツリーのノード（#1050 のその場改名）——に使う。
+/// 一覧の行と違って「どの一覧に居たか」は要らないが、フラット ID のクラウドだけは
+/// 正規 URL が祖先と表示名を連ねた形（`gdrive://root:Drive/abc:報告書`）なので、
+/// [`item_identity_key`] と同じく**末尾の ID だけ**へ落とす。
+pub fn location_identity_key(location: &VirtualPath) -> Option<String> {
+    let flat_id = match location {
+        VirtualPath::GoogleDrive { segments } => Some(("gdrive://", segments)),
+        VirtualPath::Box { segments } => Some(("box://", segments)),
+        _ => None,
+    };
+    if let Some((scheme, segments)) = flat_id {
+        let (id, _) = segments.last()?;
+        return Some(VirtualPath::from_string(&format!("{scheme}{id}")).to_canonical_url());
+    }
+    if location.is_shell() || is_section_listing(location) || is_synthetic_listing(location) {
+        return None;
+    }
+    Some(location.to_canonical_url())
+}
+
+/// 転送（コピー / 移動）で宛先に生まれた実体の**同一性キー**（#1319）。導けないなら `None`。
+///
+/// `rel_dir` は階層再現（#1645）で宛先の下へ切ったセグメント列（空 ＝ 宛先直下）。
+/// `dest_boundary` はジョブが報告した**実際の生成先**（FS 境界形）で、名前はここから取る
+/// ——一意名の解決（`a (2).txt`）はワーカー側で起きるので、投入時には決められない。
+///
+/// # 宛先がフラット ID のクラウドなら追従しない
+///
+/// Google Drive / Box の同一性キーは項目自身の不透明 ID で、宛先ディレクトリと名前からは
+/// 組めない。ジョブは実 ID を報告するが、ネイティブ転送（同一 FS 内）では合成パスを返す
+/// こともある——**取り違えると、実在しないキーへタグが付く**（元のファイルからは消え、
+/// どこにも出てこない）。導けないことを `None` で表し、追従させない。
+///
+/// 実害はほぼ無い。フラット ID の FS **内部**の移動・リネームは ID が変わらない＝キーも
+/// 変わらないので、そもそも追従が要らない（P1 が ID をキーに選んだ理由そのもの）。残るのは
+/// 「階層パスの FS からフラット ID のクラウドへ移した」場合だけで、出所のキーが残骸として
+/// 残る（掃除の対象になる）。
+pub fn transferred_identity_key(
+    dest_dir: &VirtualPath,
+    rel_dir: &[String],
+    dest_boundary: &Path,
+) -> Option<String> {
+    if matches!(
+        dest_dir,
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+    ) {
+        return None;
+    }
+    // 実体を持たない場所へは転送できない。ここへ来るのは想定外だが、`join` で
+    // どこも指さないキーを作らないよう入口で落とす（[`item_canonical_url`] と同じ規約）。
+    if dest_dir.is_shell() || is_section_listing(dest_dir) || is_synthetic_listing(dest_dir) {
+        return None;
+    }
+    let name = dest_boundary.file_name()?.to_string_lossy().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut target = dest_dir.clone();
+    for seg in rel_dir {
+        target = target.join(seg);
+    }
+    Some(target.join(&name).to_canonical_url())
+}
+
+/// リネーム後の同一性キー（#1319）。導けないなら `None`。
+///
+/// フラット ID のクラウド（Google Drive / Box）のキーは項目自身の不透明 ID なので、
+/// **リネームしても変わらない**。`None` は「導けない」と「変わらない」を兼ねる——呼び出し側は
+/// どちらでも付け替えないのが正しい。
+pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
+    let old = VirtualPath::from_string(old_key);
+    if matches!(
+        old,
+        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+    ) {
+        return None;
+    }
+    Some(old.parent()?.join(new_name).to_canonical_url())
+}
+
+/// `key` が `ancestor` 自身か、その配下か（#1319）。
+///
+/// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。「整理したらタグが全部
+/// 外れた」の主犯はこちらで、1 件ずつの移動より起きやすい。
+///
+/// 判定に区切りを足すのは、正規 URL がセグメントを `/` で連ねた形（`file:///C:/work/a.txt`）
+/// だから。足さずに接頭辞一致にすると `file:///C:/work2` が `file:///C:/work` の配下に見え、
+/// 隣のフォルダーのタグまで巻き込む。
+pub fn is_key_at_or_under(key: &str, ancestor: &str) -> bool {
+    key == ancestor
+        || (key.starts_with(ancestor) && key.as_bytes().get(ancestor.len()) == Some(&b'/'))
+}
+
+/// `key` の `ancestor` の部分を `new_ancestor` へ差し替える（#1319）。配下でなければ `None`。
+///
+/// 残りのセグメントはそのまま繋ぐ。正規 URL はセグメント単位でパーセントエンコード済み
+/// （`file:///C:/My%20Docs/a.txt`）なので、切って繋いでも符号化が壊れない。
+pub fn rebase_identity_key(key: &str, ancestor: &str, new_ancestor: &str) -> Option<String> {
+    if !is_key_at_or_under(key, ancestor) {
+        return None;
+    }
+    Some(format!("{new_ancestor}{}", &key[ancestor.len()..]))
 }
 
 /// フラット ID のクラウド（Google Drive / Box）で、`item.path` の ID から子パスを組む。
 ///
 /// child を組めない（カレントがそのサービスのパスでない等）ときは `item.path` をそのまま
 /// 解釈する。表示名セグメントは落ちるが、ID は保たれるので指す先は変わらない。
-fn flat_id_child(current: &VirtualPath, item: &FileItem, scheme: &str) -> VirtualPath {
-    let raw = item.path.to_string_lossy();
+fn flat_id_child(current: &VirtualPath, name: &str, path: &Path, scheme: &str) -> VirtualPath {
+    let raw = path.to_string_lossy();
     let file_id = raw.strip_prefix(scheme).unwrap_or(&raw);
     let child = if scheme == "gdrive://" {
-        current.google_drive_child(file_id, &item.name)
+        current.google_drive_child(file_id, name)
     } else {
-        current.box_child(file_id, &item.name)
+        current.box_child(file_id, name)
     };
     child.unwrap_or_else(|| VirtualPath::from_string(&raw))
 }
@@ -338,6 +487,178 @@ mod tests {
                 &VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),
                 &item("x", "x")
             ),
+            None
+        );
+    }
+
+    // ===== 移動・リネームへの追従（#1319） =====
+
+    /// 宛先の名前は**実績**から取る。投入時に決められない（一意名の解決 `a (2).txt` は
+    /// ワーカー側で起きる）ので、投入した名前で組むと存在しないキーへタグが移る。
+    #[test]
+    fn a_transferred_key_takes_its_name_from_the_actual_destination() {
+        let key = transferred_identity_key(
+            &physical(r"C:\dst"),
+            &[],
+            std::path::Path::new(r"C:\dst\a (2).txt"),
+        )
+        .expect("導けるはず");
+        assert_eq!(key, physical(r"C:\dst\a (2).txt").to_canonical_url());
+    }
+
+    /// 階層再現（#1645）の配置を通す。通さないと、**追従だけが黙って平坦化する**
+    /// ——別フォルダーの同名ファイル 2 件が 1 つのキーへ集まり、片方のタグが消える。
+    #[test]
+    fn a_transferred_key_goes_under_the_recreated_hierarchy() {
+        let key = transferred_identity_key(
+            &physical(r"C:\dst"),
+            &["2024".to_string(), "Q1".to_string()],
+            std::path::Path::new(r"C:\dst\2024\Q1\a.txt"),
+        )
+        .expect("導けるはず");
+        assert_eq!(key, physical(r"C:\dst\2024\Q1\a.txt").to_canonical_url());
+    }
+
+    /// 接続型 FS は境界パス（`/home/alice/a.txt`）と正規 URL（`sftp://host/home/alice/a.txt`）が
+    /// 別物。名前だけを実績から取り、キーは**宛先ロケーション**の側から組む。
+    #[test]
+    fn a_transferred_key_on_a_connection_fs_is_built_from_the_destination_location() {
+        let dest = VirtualPath::from_string("sftp://host/home/alice");
+        assert!(matches!(dest, VirtualPath::Sftp { .. }), "{dest:?}");
+        let key = transferred_identity_key(&dest, &[], std::path::Path::new("/home/alice/a.txt"))
+            .expect("導けるはず");
+        assert_eq!(key, dest.join("a.txt").to_canonical_url());
+        assert!(key.starts_with("sftp://"), "{key}");
+    }
+
+    /// 宛先がフラット ID のクラウドなら追従しない。ID は宛先ディレクトリと名前からは組めず、
+    /// 取り違えると実在しないキーへタグが付く（元のファイルからは消える）。
+    #[test]
+    fn a_flat_id_destination_is_not_followed() {
+        let gdrive = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        assert_eq!(
+            transferred_identity_key(&gdrive, &[], std::path::Path::new("newid123")),
+            None
+        );
+        let box_dir = VirtualPath::Box {
+            segments: vec![("0".into(), "Box".into())],
+        };
+        assert_eq!(
+            transferred_identity_key(&box_dir, &[], std::path::Path::new("99887")),
+            None
+        );
+    }
+
+    /// 合成一覧（`pinned://` / `tag://{id}` / 検索結果）は実体を持たないので宛先にならない。
+    #[test]
+    fn a_synthetic_listing_is_never_a_transfer_destination() {
+        for dest in [
+            physical(crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH),
+            VirtualPath::from_string("tag://t1"),
+            VirtualPath::from_string("search://file:///C:/work?q=a"),
+        ] {
+            assert_eq!(
+                transferred_identity_key(&dest, &[], std::path::Path::new(r"C:\dst\a.txt")),
+                None,
+                "dest={dest:?}"
+            );
+        }
+    }
+
+    /// 接続型 FS のフォルダー行を**ロケーション**として取り出すとき、出所のスキームを保つ。
+    ///
+    /// 項目パスは FS 境界形（`/home/alice/sub`）なので、`from_string` するだけでは `Physical` に
+    /// 化ける。境界形は同じなので転送そのものは成功してしまい、**タグの追従だけが
+    /// `file:///home/…` という誰も指さないキーへ流れる**（PR #1775 レビュー P2）。
+    #[test]
+    fn a_connection_fs_row_keeps_its_scheme_as_a_location() {
+        let current = VirtualPath::from_string("sftp://host/home/alice");
+        let row = child_location_of(&current, "sub", Path::new("/home/alice/sub")).expect("導ける");
+        assert!(matches!(row, VirtualPath::Sftp { .. }), "{row:?}");
+        // 境界形は素の解釈と同じ（転送の宛先は変わらない＝この差は転送では見えない）。
+        assert_eq!(row.fs_boundary_path(), PathBuf::from("/home/alice/sub"));
+        assert!(matches!(
+            VirtualPath::from_string("/home/alice/sub"),
+            VirtualPath::Physical(_)
+        ));
+        // 宛先ロケーションとして使えば、追従先も `sftp://` のまま。
+        let key = transferred_identity_key(&row, &[], Path::new("/home/alice/sub/a.txt"))
+            .expect("導ける");
+        assert!(key.starts_with("sftp://"), "{key}");
+    }
+
+    /// フラット ID のクラウドのフォルダー行は、表示名ではなく ID で子を組む（従来の規約）。
+    #[test]
+    fn a_flat_id_row_keeps_addressing_by_id() {
+        let current = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        let row =
+            child_location_of(&current, "報告書", Path::new("gdrive://abc123")).expect("導ける");
+        assert!(matches!(row, VirtualPath::GoogleDrive { .. }), "{row:?}");
+        // 境界形は末尾の実 ID。表示名を id の位置へ連結してしまうと API が 404 を返す。
+        assert_eq!(row.fs_boundary_path(), PathBuf::from("abc123"));
+    }
+
+    #[test]
+    fn a_renamed_key_replaces_the_last_segment() {
+        let old = physical(r"C:\work\a.txt").to_canonical_url();
+        assert_eq!(
+            renamed_identity_key(&old, "b.txt").as_deref(),
+            Some(physical(r"C:\work\b.txt").to_canonical_url().as_str())
+        );
+    }
+
+    /// フラット ID のクラウドはリネームでキーが変わらない。`None` は「導けない」ではなく
+    /// 「付け替える必要が無い」を表す（P1 が ID をキーに選んだ理由そのもの）。
+    #[test]
+    fn renaming_a_flat_id_item_does_not_move_its_key() {
+        assert_eq!(
+            renamed_identity_key("gdrive://abc123", "新しい名前.docx"),
+            None
+        );
+        assert_eq!(renamed_identity_key("box://99887", "new.docx"), None);
+    }
+
+    /// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。1 件ずつの移動より
+    /// 起きやすい経路で、「整理したらタグが全部外れた」の主犯。
+    #[test]
+    fn descendant_keys_move_with_their_folder() {
+        let from = physical(r"C:\work").to_canonical_url();
+        let to = physical(r"D:\archive\work").to_canonical_url();
+        let child = physical(r"C:\work\docs\a.txt").to_canonical_url();
+
+        assert!(is_key_at_or_under(&child, &from));
+        assert_eq!(
+            rebase_identity_key(&child, &from, &to).as_deref(),
+            Some(
+                physical(r"D:\archive\work\docs\a.txt")
+                    .to_canonical_url()
+                    .as_str()
+            )
+        );
+        // フォルダー自身も対象。
+        assert_eq!(
+            rebase_identity_key(&from, &from, &to).as_deref(),
+            Some(to.as_str())
+        );
+    }
+
+    /// 区切りを足さずに接頭辞一致で判定すると、名前が伸びただけの**隣のフォルダー**を
+    /// 配下と読む。`C:\work2` のタグが `C:\work` の移動で巻き込まれることになる。
+    #[test]
+    fn a_sibling_with_a_longer_name_is_not_under_the_folder() {
+        let from = physical(r"C:\work").to_canonical_url();
+        let sibling = physical(r"C:\work2\a.txt").to_canonical_url();
+        assert!(
+            sibling.starts_with(&from),
+            "接頭辞としては一致する: {sibling}"
+        );
+        assert!(!is_key_at_or_under(&sibling, &from));
+        assert_eq!(
+            rebase_identity_key(&sibling, &from, &physical(r"D:\x").to_canonical_url()),
             None
         );
     }

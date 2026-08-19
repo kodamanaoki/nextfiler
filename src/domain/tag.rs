@@ -142,6 +142,16 @@ pub trait TagStore: Send + Sync {
     fn unassign(&self, key: &str, tag: &TagId) -> bool;
 }
 
+/// 付与表を**その都度**引く口（#1319）。
+///
+/// 検索の `tag:` 絞り込みが使う。バックエンドのレジストリはアプリ起動時に 1 度だけ組むのに
+/// 対し、付与表はその後で差し込まれる——値で受け取るとレジストリを組んだ時点の `None` が
+/// 焼き付き、`tag:` が永久に効かなくなる。「まだ無いかもしれないもの」を渡すための形。
+pub trait TagStoreSource: Send + Sync {
+    /// 現在の付与表。タグ機能が配線されていなければ `None`。
+    fn tag_store(&self) -> Option<std::sync::Arc<dyn TagStore>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

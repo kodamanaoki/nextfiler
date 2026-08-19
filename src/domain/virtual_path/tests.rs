@@ -2206,6 +2206,15 @@ round_trip_table! {
             ),
             "search://file:///C:/work?q=tmp&modified_since=2026-01-01&empty=folders",
         ),
+        // タグ絞り込み（#1319）。群ごとに同じキーを繰り返して AND、群の中はカンマで OR。
+        rt(
+            "search_tag_groups",
+            search_of(
+                VirtualPath::Physical(PathBuf::from(r"C:\work")),
+                super::SearchQuery::parse_omnibar_text("報告 tag:作業中,あとで読む tag:重要"),
+            ),
+            "search://file:///C:/work?q=%E5%A0%B1%E5%91%8A&tag=%E4%BD%9C%E6%A5%AD%E4%B8%AD%2C%E3%81%82%E3%81%A8%E3%81%A7%E8%AA%AD%E3%82%80&tag=%E9%87%8D%E8%A6%81",
+        ),
         // base 自身がクエリを持つ場合は `base=` へ退避して境界の衝突を避ける（#1026）。
         rt(
             "search_sharepoint_sharing_link_base",

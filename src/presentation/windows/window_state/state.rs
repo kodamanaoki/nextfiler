@@ -386,6 +386,9 @@ pub struct FrozenDragSource {
     /// move の Undo 戻し先（`selection_src_parent` の結果）。`None` は戻し先を一意に定められない
     /// （合成一覧＝項目ごとに親が違う）ことを表し、その move は非可逆として記録される。
     pub src_parent: Option<std::path::PathBuf>,
+    /// 出所項目が並んでいた一覧のロケーション（`selection_listing` の結果, #1319）。
+    /// タグの同一性キーの導出に使う。`src_parent` と違って合成一覧でも値を持つ。
+    pub src_listing: Option<crate::domain::virtual_path::VirtualPath>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

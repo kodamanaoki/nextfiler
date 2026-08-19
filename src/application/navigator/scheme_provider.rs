@@ -954,7 +954,13 @@ pub(super) fn build_scheme_providers(
         providers: providers.clone(),
     });
     providers.push(Arc::new(SearchSchemeProvider {
-        backends: build_search_backends(search_local_fs, location_resolver.clone()),
+        backends: build_search_backends(
+            search_local_fs,
+            location_resolver.clone(),
+            // `tag:` の照合先（#1319）。付与表は起動途中で差し込まれるので、値ではなく
+            // 入れ物を渡す（`CloudFileSystems` が `TagStoreSource` を実装している）。
+            tag_cloud_fs.clone(),
+        ),
     }));
     providers.push(Arc::new(TagQuerySchemeProvider {
         cloud_fs: tag_cloud_fs,

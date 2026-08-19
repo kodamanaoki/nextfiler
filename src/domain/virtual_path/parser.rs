@@ -188,6 +188,15 @@ impl VirtualPath {
                         query.empty_folders =
                             super::search_query::parse_empty(&decode_segment(value))
                     }
+                    // タグ（#1319）は**同じキーを繰り返して** AND を表す（`&tag=a,b&tag=c`）。
+                    // 群の中はカンマ区切りの OR。
+                    "tag" => {
+                        if let Some(group) =
+                            super::search_query::parse_tag_group(&decode_segment(value))
+                        {
+                            query.tags.push(group);
+                        }
+                    }
                     "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
                     _ => {}
                 }

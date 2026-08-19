@@ -387,6 +387,13 @@ pub struct VirtualClipboardSource {
     /// top-level の（パス, 表示名）。フラット ID の FS（Google Drive）では名前をパスから
     /// 復元できないため、選択時点の表示名を併せて持つ（#467 と同じ理由）。
     pub items: Vec<(PathBuf, String)>,
+    /// コピー時に項目が並んでいた**一覧のロケーション**（#1319）。タグの同一性キーの導出に使う。
+    ///
+    /// `items` のパスは FS 境界形なので、接続型 FS（`/remote/a.txt`）ではそれ単体から正規 URL
+    /// （`sftp://host/remote/a.txt`）を復元できない。貼り付けは選択やペインが変わった後にも
+    /// 起きるため、**コピーした時点の**一覧をここへ写しておく（`FrozenDragSource` と同型）。
+    /// 導出できない場所（セクション見出しの配下など）なら `None`。
+    pub listing: Option<crate::domain::virtual_path::VirtualPath>,
 }
 
 impl ClipboardState {
@@ -426,9 +433,14 @@ impl ClipboardState {
 
     /// 仮想データ（クラウド／アーカイブ, #874）のコピー投入を記録する。`OleSetClipboard` 成功の
     /// **直後**に呼ぶこと。カットは無いので薄表示は扱わない。
-    pub fn mark_virtual_copy(&mut self, fs: Arc<dyn FileSystem>, items: Vec<(PathBuf, String)>) {
+    pub fn mark_virtual_copy(
+        &mut self,
+        fs: Arc<dyn FileSystem>,
+        items: Vec<(PathBuf, String)>,
+        listing: Option<crate::domain::virtual_path::VirtualPath>,
+    ) {
         self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
-        self.virtual_source = Some(VirtualClipboardSource { fs, items });
+        self.virtual_source = Some(VirtualClipboardSource { fs, items, listing });
     }
 
     /// 自分が載せた仮想データがまだクリップボード上にあるときだけ、その元ソースを返す（#874）。
@@ -657,12 +669,33 @@ mod tests {
         state.mark_virtual_copy(
             mock_fs(),
             vec![(PathBuf::from("gdrive://1"), "a.txt".to_string())],
+            None,
         );
         assert!(!state.is_cut_active());
         assert!(!dimmed(&state.decorator(), "gdrive://1"));
         let source = state.own_virtual_source().expect("記録されている");
         assert_eq!(source.items.len(), 1);
         assert_eq!(source.items[0].1, "a.txt");
+    }
+
+    /// コピー時の一覧を覚える（#1319 / PR #1775 レビュー P2）。
+    ///
+    /// 接続型 FS の `items` は境界形（`/remote/a.txt`）なので、これが無いと貼り付け側が
+    /// 出所の付与（`sftp://host/remote/a.txt`）を引けない。貼り付けは選択やペインが変わった
+    /// 後にも起きるため、**その時点の一覧を見に行く形では間に合わない**。
+    #[test]
+    fn virtual_copy_remembers_the_listing_it_was_copied_from() {
+        use crate::domain::virtual_path::VirtualPath;
+
+        let listing = VirtualPath::from_string("sftp://host/remote");
+        let mut state = ClipboardState::new();
+        state.mark_virtual_copy(
+            mock_fs(),
+            vec![(PathBuf::from("/remote/a.txt"), "a.txt".to_string())],
+            Some(listing.clone()),
+        );
+        let source = state.own_virtual_source().expect("記録されている");
+        assert_eq!(source.listing.as_ref(), Some(&listing));
     }
 
     #[test]
@@ -673,6 +706,7 @@ mod tests {
         state.mark_virtual_copy(
             mock_fs(),
             vec![(PathBuf::from("gdrive://1"), "a.txt".to_string())],
+            None,
         );
         state.mark_copy();
         assert!(state.own_virtual_source().is_none());
@@ -680,6 +714,7 @@ mod tests {
         state.mark_virtual_copy(
             mock_fs(),
             vec![(PathBuf::from("gdrive://1"), "a.txt".to_string())],
+            None,
         );
         state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
         assert!(state.own_virtual_source().is_none());

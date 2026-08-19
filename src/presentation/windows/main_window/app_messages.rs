@@ -595,6 +595,15 @@ pub unsafe fn handle(
                 }
             }
 
+            AppMessage::TagSweepFinished(keys) => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    crate::presentation::windows::window_state::TagController::finish_sweep(
+                        state, hwnd, keys,
+                    );
+                }
+            }
+
             AppMessage::ConfigLoadFailed {
                 failure,
                 backup_dir,

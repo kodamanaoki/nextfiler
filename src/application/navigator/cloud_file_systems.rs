@@ -136,6 +136,18 @@ impl CloudFileSystems {
     }
 }
 
+/// 検索の `tag:` 絞り込み（#1319）へ付与表を渡す口。
+///
+/// 検索バックエンドのレジストリは起動時に 1 度だけ組むのに対し、付与表はその後
+/// [`set_tag_manager`](CloudFileSystems::set_tag_manager) で差し込まれる。値ではなく
+/// **この入れ物**を渡すことで、組んだ時点の `None` が焼き付かない。
+impl crate::domain::tag::TagStoreSource for CloudFileSystems {
+    fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>> {
+        self.tag_manager()
+            .map(|m| m as Arc<dyn crate::domain::tag::TagStore>)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
