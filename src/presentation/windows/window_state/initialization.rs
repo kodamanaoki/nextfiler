@@ -127,6 +127,10 @@ impl WindowState {
         tag_repository.preserve_if_unreadable(tag_failure);
         let tag_manager = Arc::new(crate::application::tag_manager::TagManager::new());
         tag_manager.load_state(tag_snapshot);
+        // 「タグ」セクション（`tag://`）と横断集約（`tag://{id}`, #1318）が同じ付与表を見る
+        // ように、表示側（`TagState`）へ渡す**前に**共有ホルダーへも投入する。別の実体を
+        // 持たせると、付け外しが集約ビューへ反映されないまま行のバッジだけが変わる。
+        cloud_fs.set_tag_manager(tag_manager.clone());
         let tag_state = crate::presentation::itemviews::tag_badges::TagState::new(tag_manager);
 
         // SFTP（sftp://）接続の共有ホルダー。専用 tokio ランタイム・known_hosts・接続キャッシュを

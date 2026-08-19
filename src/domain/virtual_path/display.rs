@@ -275,6 +275,11 @@ impl VirtualPathDisplay for VirtualPath {
                 }
                 url
             }
+            // タグ集約（#1318）。id は `t1` 形式の ASCII なのでエンコードは要らないが、
+            // 手編集された `tags.toml` 由来の任意の文字列も id になり得るため通しておく
+            // （`from_string` 側は生の rest をそのまま id にするので、ここでエンコードすると
+            // 往復が壊れる——だから**エンコードしない**のが正しい）。
+            Self::TagQuery { id } => format!("{}{}", super::TAG_URL_PREFIX, id),
         }
     }
 
@@ -302,6 +307,7 @@ impl VirtualPathDisplay for VirtualPath {
                     "drives://" => Some("Drives"),
                     "cloud://" => Some("Cloud Drives"),
                     "wsl://" => Some("WSL"),
+                    "tag://" => Some("Tags"),
                     _ => None,
                 };
                 if let Some(name) = section_english {
@@ -437,6 +443,11 @@ impl VirtualPathDisplay for VirtualPath {
             // 検索ロケーションは正規 URL をそのまま表示する。アドレスバーで Enter
             // したとき from_string で復元して同じ検索を再実行できる（round-trip 保証）。
             Self::Search { .. } => self.to_canonical_url(),
+            // タグ集約も同じ扱い（`tag://t1` をそのまま出す）。**タグ名へは置き換えない**——
+            // 名前は改名で変わるので、アドレスバーの表示から `from_string` で戻したときに
+            // 同じ場所へ行けなくなる。名前で見せるのはタブ名（FS の `get_display_name`）と
+            // ツリーのノードで、そちらは復元の経路に載っていない（#1318）。
+            Self::TagQuery { .. } => self.to_canonical_url(),
         }
     }
 }

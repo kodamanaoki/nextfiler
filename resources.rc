@@ -1,5 +1,5 @@
 // SVG Resources
-// 107-115 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
+// 107-116 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
 // （旧 101-106）は Segoe Fluent Icons グリフ描画（glyph_icon.rs）へ移行済み。
 107 RCDATA "assets/icons/sharepoint.svg"
 108 RCDATA "assets/icons/onedrive.svg"
@@ -10,3 +10,4 @@
 113 RCDATA "assets/icons/cloud.svg"
 114 RCDATA "assets/icons/pin.svg"
 115 RCDATA "assets/icons/linux.svg"
+116 RCDATA "assets/icons/tag.svg"

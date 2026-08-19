@@ -29,6 +29,7 @@ impl MainWindowInitializer {
         use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         use crate::infrastructure::system_icon::resolve_icon;
+        use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
 
         // アイコン取得のチューニング（#1374）。ここはツリー構築＝**UI スレッド**なので、
@@ -65,6 +66,15 @@ impl MainWindowInitializer {
         }
 
         let mut specs: Vec<RootSpec> = Vec::new();
+
+        // 設定は複数のセクション（タグの有無 #1318 / クラウドの有効サービス #639 /
+        // 見出しの折りたたみ #659）が見るため、specs を組む前に 1 度だけ読む。
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
 
         // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
         // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
@@ -202,6 +212,60 @@ impl MainWindowInitializer {
             resolved: true,
         });
 
+        // 1.6) タグ — セクション見出し（tag:// 疑似 FS, #1318）。ピン留めの直後に置く
+        //    （「場所に依らない整理軸」を上、実在の入れ物を下、というスキームレジストリの
+        //    表示順と同じ並び）。子は定義済みタグで、行き先は `tag://{id}`。
+        //
+        //    **子は `build_tag_children` から引く。** `tag://` を ListView で開いたときの
+        //    合成リスティングと同一ソースにするためで、ツリーと一覧で並び・件数が食い違わない
+        //    （`pinned://` と同じ作法, #657 / #664）。
+        //
+        //    タグが 0 件でも見出しは出す（ピン留めと同じ）。`[tags] enabled = false` は
+        //    利用者自身の明示的なオプトアウトなので、そのときだけ節ごと出さない——バッジも列も
+        //    メニューも止まっている状態で、ツリーにだけタグが残るのは説明が付かない。
+        //
+        //    ノードは疑似パスなのでロール解決へ回さず（resolved=true）、見出しと同じ値札 SVG を
+        //    当てる。**タグの色は出さない**——色ごとのアイコンを持つには 7 色ぶんの
+        //    ラスタライズが要り、色の手掛かりは行のバッジ（#1317）が既に担っている。
+        let tags_enabled = config.tags_enabled();
+        let tag_children: Vec<RootSpec> = if tags_enabled {
+            crate::infrastructure::tag_aggregate_filesystem::build_tag_children(
+                &state.services.cloud_fs.tag_manager(),
+            )
+            .into_iter()
+            .map(|item| {
+                let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
+                RootSpec {
+                    item,
+                    vpath,
+                    icon: load_cloud_icon(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
+                    resolved: true,
+                }
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let tag_idx = if tags_enabled {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-tags"),
+                    std::path::PathBuf::from(TAG_ROOT_PATH),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from(TAG_ROOT_PATH)),
+                icon: header_icon(TAG_ROOT_PATH),
+                resolved: true,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
         // 2) ドライブ — セクション見出し（drives:// 疑似 FS）。旧「PC」ノードの置き換えで、
         //    アイコンは PC シェルフォルダーのシステムアイコンを流用する。
         let drives_idx = specs.len();
@@ -221,13 +285,6 @@ impl MainWindowInitializer {
 
         // クラウドセクションの子。設定で有効化されたサービスのみ表示する（#639）。
         // 認証状態は問わず、enabled なサービスは未ログインでも表示する。
-        let config = state
-            .services
-            .config_repository
-            .as_ref()
-            .map(|repo| repo.load())
-            .unwrap_or_default();
-
         // セクション見出しの折りたたみ状態を復元する（#659）。config は「折りたたみ側」だけを
         // 保持するため、**一覧に無いセクションは既定＝展開**になる。クラウド無効化やセクション
         // 追加で構成が変わっても、欠損キーは自動的に展開へフォールバックする。
@@ -430,6 +487,25 @@ impl MainWindowInitializer {
                 register(state, *node, spec);
             }
             expand_section(PINNED_ROOT_PATH, pinned_node);
+        }
+
+        // タグセクション直下に定義済みタグを展開済みで追加する（#1318）。
+        // 並びは定義順（作成順）＝`build_tag_children` が返す順なので名前ソートしない。
+        if let Some(idx) = tag_idx
+            && let Some(&tag_node) = root_handles.get(idx)
+        {
+            let items: Vec<FileItem> = tag_children.iter().map(|s| s.item.clone()).collect();
+            let handles = tv.set_children_ordered(tag_node, items);
+            for (node, spec) in handles.iter().zip(tag_children.iter()) {
+                register(state, *node, spec);
+                // **タグのノードは末端にする。** 種別がディレクトリなので放っておくと展開
+                // トグルが出るが、その先は `tag://{id}` の集約＝実体ではなくビューで、
+                // ツリーの展開（`load_tree_children`）はローカル FS へ流れて必ず空になる。
+                // 空の子を取り付けて「ロード済み・子 0 件」にすると三角自体が消える。
+                // Finder / Files のサイドバーでもタグは選ぶだけの末端で、降りる対象ではない。
+                tv.set_children(*node, Vec::new());
+            }
+            expand_section(TAG_ROOT_PATH, tag_node);
         }
 
         // クラウドセクション直下に有効サービスを展開済みで追加する。

@@ -14,9 +14,10 @@
 //! 先取りされる。その**直前**に [`UnsupportedSchemeProvider`] を置き、疑似ルートを全部通り
 //! 過ぎた `scheme://` を未対応として止める（#1302）。順序がこの 2 者の役割そのものなので、
 //! 新しい `Physical` プロバイダーは必ずこの 2 つより前へ挿す。
-//! 検索（[`SearchSchemeProvider`]）だけは基底の解決に他のプロバイダーを必要と
-//! するため、それらが揃ってから最後に積む（#652）。`VirtualPath::Search` にしか一致しないので、
-//! キャッチオールより後ろでも取り違えは起きない。
+//! 検索（[`SearchSchemeProvider`]）とタグ集約（[`TagQuerySchemeProvider`]）だけは、対象の
+//! 解決に他のプロバイダーを必要とするため、それらが揃ってから最後に積む（#652 / #1318）。
+//! `VirtualPath::Search` / `VirtualPath::TagQuery` にしか一致しないので、キャッチオールより
+//! 後ろでも取り違えは起きない。
 
 use super::{CloudFileSystems, is_section_root, section_spec_for};
 use crate::application::auth_service::AuthService;
@@ -27,7 +28,9 @@ use crate::domain::archive_provider::{
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
+use crate::domain::fs_resolver::LocationFileSystemResolver;
+use crate::domain::search_backend::SearchBackendProvider;
+use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{VirtualPath, url_scheme};
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
@@ -42,6 +45,7 @@ use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::infrastructure::sharepoint_root_filesystem::{
     SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX, SharePointRootFileSystem,
 };
+use crate::infrastructure::tag_aggregate_filesystem::TagAggregateFileSystem;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -282,31 +286,36 @@ impl SchemeProvider for SectionSchemeProvider {
     }
 }
 
-/// 検索起点 `base` を、その場所を実際に読める FS へ解決する [`SearchBaseResolver`]（#652）。
+/// ロケーションを、そこを読める FS へ解決する [`LocationFileSystemResolver`]（#652 / #1318）。
 ///
-/// 保持するのは **`SearchSchemeProvider` 以外**のプロバイダー一覧。`search://` の基底が
-/// `search://` になることは無い（Omnibar の再検索は base を引き継ぐ）ので取りこぼしは無く、
-/// 自分自身を含めないことで解決が循環しないことが構造で保証される。
+/// 使う側は 2 つある——`search://` のバックエンド（起点を 1 回）と `tag://{id}` の集約 FS
+/// （項目ごとに）。どちらも「レジストリへ戻って解決する」だけなので実装は 1 つで足りる。
 ///
-/// 現在地の文脈（[`ResolveContext::current`]）は渡さない。検索起点は現在地と無関係に URL から
+/// 保持するのは **合成ビュー自身のプロバイダー（検索・タグ）を除いた**一覧。これらの合成
+/// ビューが解決の相手になることは無い——`search://` の基底が `search://` になることは無く
+/// （Omnibar の再検索は base を引き継ぐ）、タグの付与キーは実体の正規 URL なので `tag://`
+/// にならない。自分自身を含めないことで、**解決が循環しないことが構造で保証される**
+/// （含めると、手打ちの `tag://t1` を付与キーに持つ `tags.toml` で無限再帰する）。
+///
+/// 現在地の文脈（[`ResolveContext::current`]）は渡さない。対象は現在地と無関係に URL から
 /// 復元されるため、アーカイブ FS の再利用のような文脈依存の最適化を効かせる根拠が無い
 /// （#1199 と同じ理由で、解決対象自身を現在地として渡してはいけない）。
-struct SchemeBaseResolver {
+struct SchemeLocationResolver {
     providers: Vec<Arc<dyn SchemeProvider>>,
 }
 
-impl SearchBaseResolver for SchemeBaseResolver {
-    fn resolve_base(&self, base: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+impl LocationFileSystemResolver for SchemeLocationResolver {
+    fn resolve_location(&self, location: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         let ctx = ResolveContext { current: None };
         for provider in &self.providers {
-            if provider.supports(base) {
-                return provider.resolve(base, &ctx);
+            if provider.supports(location) {
+                return provider.resolve(location, &ctx);
             }
         }
         Err(AppError::InvalidPath(
             format!(
-                "No scheme provider for search base: {}",
-                base.to_string_lossy()
+                "No scheme provider for location: {}",
+                location.to_string_lossy()
             )
             .into(),
         ))
@@ -359,6 +368,51 @@ impl SchemeProvider for SearchSchemeProvider {
         // 利用者は今その場所に立っているので、場所を繰り返す価値も薄い。
         Err(AppError::SearchUnsupported(ErrorDetail::key(
             "search-unsupported-base",
+        )))
+    }
+}
+
+/// タグの横断集約ロケーション（`tag://{id}`, #1318）。付与表と、項目ごとの FS 解決口を
+/// 束ねた [`TagAggregateFileSystem`] を返す。
+///
+/// タグごとに見ている対象が違うので**解決のたび構築する**（`search://` と同じ扱い）。
+/// [`VirtualPath::TagQuery`] にしか一致しないため、キャッチオール（[`LocalSchemeProvider`]）
+/// より後ろに積んでも取り違えは起きない。
+///
+/// 付与表（`tag_manager`）が未投入なのはタグ機能が配線されていない構成（テスト・
+/// ヘッドレス）だけで、そのときは**そもそもツリーに「タグ」の子が出ない**ため通常は
+/// 到達しない。手打ちの `tag://t1` で到達しうるので、明示エラーで止める。
+struct TagQuerySchemeProvider {
+    cloud_fs: Arc<CloudFileSystems>,
+    /// 集約の項目 1 件ごとに出所 FS を引く口。**このプロバイダー自身を含まない**一覧で
+    /// 作られているので、解決が自分へ戻る循環は構造で起きない。
+    resolver: Arc<dyn LocationFileSystemResolver>,
+}
+
+impl SchemeProvider for TagQuerySchemeProvider {
+    fn supports(&self, path: &VirtualPath) -> bool {
+        matches!(path, VirtualPath::TagQuery { .. })
+    }
+
+    fn resolve(
+        &self,
+        path: &VirtualPath,
+        _ctx: &ResolveContext,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        let VirtualPath::TagQuery { id } = path else {
+            return Err(AppError::InvalidPath(
+                format!("Not a tag path: {}", path.to_string_lossy()).into(),
+            ));
+        };
+        let Some(store) = self.cloud_fs.tag_manager() else {
+            return Err(AppError::InvalidPath(
+                format!("Tags are not available: {}", path.to_string_lossy()).into(),
+            ));
+        };
+        Ok(Arc::new(TagAggregateFileSystem::new(
+            store,
+            TagId::new(id.clone()),
+            self.resolver.clone(),
         )))
     }
 }
@@ -743,9 +797,11 @@ impl SchemeProvider for S3SchemeProvider {
 /// 受ける [`LocalSchemeProvider`] を **`Physical` を受けるものの中で末尾**に置く。非 `Physical`
 /// バリアント（Search / Archive / Shell / クラウド）は互いに衝突しないため順序は自由。
 ///
-/// 検索（[`SearchSchemeProvider`]）だけは**他のプロバイダーが揃ってから**組む（#652）。検索起点が
-/// クラウドフォルダーのとき、走査にはそのサービスの FS が要り、その解決は他のプロバイダーが
-/// 持っているためで、[`SchemeBaseResolver`] として渡す。自分自身を含めないので解決は循環しない。
+/// 検索（[`SearchSchemeProvider`]）とタグ集約（[`TagQuerySchemeProvider`]）は**他のプロバイダーが
+/// 揃ってから**組む（#652 / #1318）。検索起点がクラウドフォルダーのとき走査にはそのサービスの
+/// FS が要り、タグ集約は項目 1 件ごとに出所 FS が要る。どちらの解決も他のプロバイダーが
+/// 持っているので、[`SchemeLocationResolver`] として渡す。**その一覧に自分たち 2 つを含めない**
+/// ので、解決は循環しない。
 ///
 /// 各クラウドの `AuthService` は [`AuthServices`] レジストリから [`ServiceType`] で引く
 /// （旧: 6 個の `Option<Arc<AuthService>>` 引数）。
@@ -763,6 +819,9 @@ pub(super) fn build_scheme_providers(
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
     let search_local_fs = local_fs.clone();
+    // タグ集約は付与表を `CloudFileSystems` から引く。下の `CloudSchemeProvider` が
+    // `cloud_fs` を最後に move するため、ここで複製を取っておく。
+    let tag_cloud_fs = cloud_fs.clone();
     let mut providers: Vec<Arc<dyn SchemeProvider>> = vec![
         // ── 疑似ルート（Physical の特殊文字列）。Local より前で先取りする ──
         Arc::new(OneDriveRootSchemeProvider {
@@ -887,13 +946,19 @@ pub(super) fn build_scheme_providers(
         Arc::new(LocalSchemeProvider { local_fs }),
     ];
 
-    // 検索は上で組んだ一覧を基底の解決に使う。`VirtualPath::Search` にしか一致しないため、
-    // `LocalSchemeProvider` より後ろに積んでもキャッチオールの規約とは干渉しない。
-    let base_resolver = Arc::new(SchemeBaseResolver {
+    // 検索とタグ集約は、上で組んだ一覧を対象の解決に使う。`VirtualPath::Search` /
+    // `VirtualPath::TagQuery` にしか一致しないため、`LocalSchemeProvider` より後ろに
+    // 積んでもキャッチオールの規約とは干渉しない。**この 2 つは解決器の一覧に入らない**
+    // ので、合成ビューが自分自身へ解決を戻すことがない。
+    let location_resolver = Arc::new(SchemeLocationResolver {
         providers: providers.clone(),
     });
     providers.push(Arc::new(SearchSchemeProvider {
-        backends: build_search_backends(search_local_fs, base_resolver),
+        backends: build_search_backends(search_local_fs, location_resolver.clone()),
+    }));
+    providers.push(Arc::new(TagQuerySchemeProvider {
+        cloud_fs: tag_cloud_fs,
+        resolver: location_resolver,
     }));
     providers
 }

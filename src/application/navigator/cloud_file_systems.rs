@@ -1,5 +1,6 @@
 use crate::application::pinned_folder_manager::PinnedFolderManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::application::tag_manager::TagManager;
 use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
@@ -32,6 +33,13 @@ pub struct CloudFileSystems {
     /// 起動時に 1 度だけ投入され、ルーターが `pinned://` セクション疑似 FS を生成する際
     /// （`section_spec`）に参照する。
     pinned_folder_manager: RwLock<Option<Arc<PinnedFolderManager>>>,
+    /// 「タグ」セクション（`tag://`）の合成リスティングと、各タグの横断集約
+    /// （`tag://{id}`）で付与表を引くためのタグ管理（#1318）。起動時に 1 度だけ投入され、
+    /// ルーターが疑似 FS を生成する際に参照する。
+    ///
+    /// **表示側（`TagState`）と同じ実体を共有する。** 別に持つと、付け外しが集約ビューへ
+    /// 反映されないまま行のバッジだけが変わる。
+    tag_manager: RwLock<Option<Arc<TagManager>>>,
 }
 
 #[derive(Default)]
@@ -115,6 +123,16 @@ impl CloudFileSystems {
     /// ピン留めセクション合成リスティング用のピン管理を投入する。
     pub fn set_pinned_folder_manager(&self, mgr: Arc<PinnedFolderManager>) {
         *self.pinned_folder_manager.write().unwrap() = Some(mgr);
+    }
+
+    /// タグセクション／横断集約用のタグ管理を返す（未投入なら `None`）。
+    pub fn tag_manager(&self) -> Option<Arc<TagManager>> {
+        self.tag_manager.read().unwrap().clone()
+    }
+
+    /// タグセクション／横断集約用のタグ管理を投入する。
+    pub fn set_tag_manager(&self, mgr: Arc<TagManager>) {
+        *self.tag_manager.write().unwrap() = Some(mgr);
     }
 }
 

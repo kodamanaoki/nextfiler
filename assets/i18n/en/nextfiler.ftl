@@ -168,7 +168,9 @@ omnibar-mark-placeholder = Pattern to mark (*.txt)
 breadcrumb-flyout-empty = No subfolders
 breadcrumb-flyout-truncated = {$count} more not shown
 search-result-name = Search: {$term}
-error-transfer-into-search = Cannot copy or move items into search results
+# Tab / breadcrumb name for a tag aggregate view (tag://{id}, #1318).
+tag-view-name = Tag: {$name}
+error-transfer-into-view = Cannot copy or move items into search results or tag views
 error-root-not-transferable = Drives and cloud service roots cannot be copied or moved
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
 
@@ -1146,6 +1148,7 @@ shell-recycle-bin = Recycle Bin
 # Tree view node labels
 tree-home = Home
 tree-section-pinned = Pinned
+tree-section-tags = Tags
 tree-section-drives = Drives
 tree-section-cloud = Cloud Drives
 tree-section-wsl = WSL

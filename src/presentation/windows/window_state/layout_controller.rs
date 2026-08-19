@@ -578,9 +578,14 @@ impl LayoutController {
 /// 開ける場所だけを残す、というのが基準。
 ///
 /// セクション見出しやクラウドのルートを表す疑似パス（`drives://` / `cloud://` / `pinned://` /
-/// `wsl://` / `onedrive-root://` / `sharepoint-root://`）は `VirtualPath::Physical` に載る
-/// 合成ビューなので**残る**。これらは `to_canonical_url()` が `scheme://` 形をそのまま通し、
+/// `wsl://` / `tag://` / `onedrive-root://` / `sharepoint-root://`）は `VirtualPath::Physical` に
+/// 載る合成ビューなので**残る**。これらは `to_canonical_url()` が `scheme://` 形をそのまま通し、
 /// `from_string()` で往復できるため、復元側は疑似 FS の一覧をそのまま再表示できる。
+///
+/// タグの集約（`tag://{id}`, #1318）も残す。`Physical` ではないが基準は同じ——ログインも接続も
+/// 要らず、付与表はローカルの `tags.toml` なので次回起動でそのまま開ける。`search://` を
+/// 落とすのとは事情が違い、タグは**その場限りの条件ではなく保存された定義**である。
+/// 開き直したときにタグが消えていれば空の一覧になるだけで、実害は無い。
 ///
 /// Archive パスは get_tab_paths() 側で親ディレクトリに変換済みのため、ここでは Physical として扱われる。
 fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
@@ -588,7 +593,7 @@ fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
         .iter()
         .filter(|p| {
             let vp = VirtualPath::from_string(p);
-            matches!(vp, VirtualPath::Physical(_)) && !vp.is_smb()
+            matches!(vp, VirtualPath::Physical(_) | VirtualPath::TagQuery { .. }) && !vp.is_smb()
         })
         .cloned()
         .collect()
@@ -709,6 +714,7 @@ mod tests {
     use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
     use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
+    use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
 
     fn strings(paths: &[&str]) -> Vec<String> {
@@ -899,6 +905,18 @@ mod tests {
         }
     }
 
+    /// タグの集約（`tag://{id}`, #1318）は復元対象として残る。`Physical` ではないが、
+    /// ログインも接続も要らず付与表はローカルなので次回起動でそのまま開ける。**その場限りの
+    /// 条件である `search://` とは扱いが違う**ことを、対で固定する。
+    #[test]
+    fn test_filter_keeps_tag_locations_but_not_searches() {
+        assert!(is_kept("tag://t1"), "タグの集約が復元対象から落ちた");
+        assert!(
+            !is_kept("search://file:///C:/dir?q=foo"),
+            "検索結果が復元対象に残った"
+        );
+    }
+
     /// ローカルでない場所は除外される。ログイン・接続を伴う場所を保存しても
     /// 次回起動でそのままは開けないため。
     #[test]
@@ -960,9 +978,10 @@ mod tests {
         // 疑似ルート（セクション見出し・クラウドのルート）は Physical に載る合成ビューで、
         // 一覧を出すのに認証が要らず from_string で往復できるため残す。
         // 一方 URL / ID ベースのクラウドルートは実サービスの場所そのものなので落とす。
-        let expected: [(&str, bool); 10] = [
+        let expected: [(&str, bool); 11] = [
             (HOME_ROOT_PATH, true),
             (PINNED_ROOT_PATH, true),
+            (TAG_ROOT_PATH, true),
             (DRIVES_ROOT_PATH, true),
             (CLOUD_ROOT_PATH, true),
             (WSL_ROOT_PATH, true),

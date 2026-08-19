@@ -818,6 +818,7 @@ mod tests {
                 VirtualPath::WebDav { .. } => "WebDav",
                 VirtualPath::S3 { .. } => "S3",
                 VirtualPath::Search { .. } => "Search",
+                VirtualPath::TagQuery { .. } => "TagQuery",
             }
         }
 
@@ -839,6 +840,9 @@ mod tests {
             ("webdav://host/dav", "WebDav"),
             ("davs://host/dav", "WebDav"),
             ("search://file:///C:/dir?q=foo", "Search"),
+            // タグ集約（#1318）。id 付きだけがこのバリアントで、見出し `tag://` は Physical
+            // （`virtual_path_from_arg_keeps_physical_paths` が対で押さえている）。
+            ("tag://t1", "TagQuery"),
             ("archive://C:/a.zip!/dir", "Archive"),
             ("shell://Desktop", "Shell"),
             ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "Shell"),
@@ -860,6 +864,8 @@ mod tests {
             "C://Windows",
             "drives://",
             "wsl://",
+            // タグの**見出し**。id が無いので `TagQuery` にならず、`pinned://` 等と同じ疑似ルート。
+            "tag://",
             r"\\wsl.localhost\Ubuntu\home",
         ] {
             assert_eq!(

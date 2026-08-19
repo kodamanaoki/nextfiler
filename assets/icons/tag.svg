@@ -1,0 +1,6 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tags">
+  <!-- 値札（タグセクション見出し・タグ集約ビュー用）。16px で穴が潰れないよう
+       穴は本体と同じ path の evenodd で抜いている（別 circle で白を重ねると、
+       ダーク下地に白い点が残る） -->
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M8.6 1.5H14c.28 0 .5.22.5.5v5.4c0 .4-.16.78-.44 1.06l-5.6 5.6c-.59.59-1.54.59-2.12 0L1.94 9.66c-.59-.59-.59-1.54 0-2.12l5.6-5.6c.28-.28.66-.44 1.06-.44zm3.15 2a1.25 1.25 0 100 2.5 1.25 1.25 0 000-2.5z" fill="#4A90D9"/>
+</svg>

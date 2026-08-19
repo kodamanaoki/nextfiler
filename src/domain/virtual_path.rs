@@ -26,6 +26,18 @@ pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_dis
 /// 解析される（あるいはその逆）ため、この 2 者は必ずここを共有する。
 const ARCHIVE_URL_PREFIX: &str = "archive://";
 
+/// タグ（#1318）のスキーム接頭辞。**この 1 つの綴りが 2 つのものを表す**:
+///
+/// - `tag://` そのもの … ツリーの「タグ」セクション見出し（`Physical` の疑似ルート）。
+///   [`TAG_ROOT_PATH`](crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH) が
+///   この定数をそのまま使う。
+/// - `tag://{id}` … そのタグの横断集約ロケーション（[`VirtualPath::TagQuery`]）。
+///
+/// 見出しと集約で別々の綴りを持たせない（`tags://` と `tag://` のような対）のは、
+/// 「見出しの子＝集約」という関係が URL の形からそのまま読めるようにするため。分けると、
+/// 判定・生成・ドキュメントのすべてで 2 つの綴りの対応表を持つことになる。
+pub const TAG_URL_PREFIX: &str = "tag://";
+
 /// ごみ箱（Recycle Bin）シェル名前空間のパース名（`CLSID_RecycleBin`）。
 ///
 /// ツリーのごみ箱ノード（`main_window_initializer`）・シェル API へ渡す解析名
@@ -271,6 +283,23 @@ pub enum VirtualPath {
         base: Box<VirtualPath>,
         query: SearchQuery,
     },
+    /// タグの横断集約ロケーション（#1318）。`id` は [`TagId`](crate::domain::tag::TagId) の
+    /// 文字列（`t1` / `t2` …）。正規 URL 形式は `tag://{id}`。
+    ///
+    /// このロケーションが並べるのは、そのタグが付いた**あらゆる場所の実体**で、項目ごとに
+    /// 出所 FS が違う（ローカルとクラウドが同じ一覧に並ぶ）。したがって「行ける場所」を
+    /// 表す通常のパスとは違い、**配下に降りる操作を持たない**——[`join`] は子を完全な
+    /// ロケーションとして解釈し、[`parent`] はタグ見出し（`tag://`）を返す。
+    ///
+    /// `tag://`（id が空）は**このバリアントにならない**。あちらはツリーの「タグ」セクション
+    /// 見出しで、`pinned://` と同じ `Physical` の疑似ルートとして扱う（[`from_string`] は
+    /// 非空の id のときだけこのバリアントを作る）。1 つのスキームで見出しと集約を兼ねる形に
+    /// してあるので、綴りは 1 つしか無い。
+    ///
+    /// [`join`]: crate::domain::virtual_path::VirtualPathOps::join
+    /// [`parent`]: crate::domain::virtual_path::VirtualPathOps::parent
+    /// [`from_string`]: VirtualPath::from_string
+    TagQuery { id: String },
 }
 
 impl PartialEq for VirtualPath {
@@ -371,6 +400,7 @@ impl PartialEq for VirtualPath {
                     query: q2,
                 },
             ) => b1 == b2 && q1 == q2,
+            (Self::TagQuery { id: a }, Self::TagQuery { id: b }) => a == b,
             _ => false,
         }
     }
@@ -662,6 +692,43 @@ impl VirtualPath {
         matches!(self, Self::Search { .. })
     }
 
+    /// タグの横断集約ロケーション（`tag://{id}`）かどうか（#1318）。
+    ///
+    /// **「タグ」セクション見出し（`tag://`）は含まない。** あちらは `Physical` の疑似ルート
+    /// で、判定はセクションレジストリ（`is_section_root`）が持つ。
+    pub fn is_tag_query(&self) -> bool {
+        matches!(self, Self::TagQuery { .. })
+    }
+
+    /// **実体を持たない合成ビュー**（`search://` / `tag://{id}`）か（#482 / #1318）。
+    ///
+    /// どちらも「別の場所にある実体を集めて見せている」ロケーションで、そこ自身に物を
+    /// 置く場所が無い。転送・貼り付けの**宛先にできない**判定はこの 1 つを見る。
+    ///
+    /// 2 つを個別に並べる（`is_search() || is_tag_query()`）形にしないのは、宛先ガードが
+    /// 複数あり、片方だけ足した日に「検索へは貼れないのにタグの一覧へは貼れる」という
+    /// 食い違いが出るため（#1753 と同じ型）。
+    ///
+    /// セクション見出し（`pinned://` 等）はここに含めない。あちらは読み取り専用の疑似 FS
+    /// として `as_writable()` が `None` を返すので、通常の書き込みガードが受け持つ。
+    pub fn is_synthetic_view(&self) -> bool {
+        match self {
+            Self::Search { .. } | Self::TagQuery { .. } => true,
+            Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::GoogleDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Box { .. }
+            | Self::Sftp { .. }
+            | Self::Ftp { .. }
+            | Self::WebDav { .. }
+            | Self::S3 { .. } => false,
+        }
+    }
+
     /// 検索ロケーション（`search://`）の検索起点 `base` を返す。検索でなければ `None`。
     /// 検索結果の「場所」列（#653）が、各項目の実体パスを base 基準の相対パスへ
     /// 変換するために base の実体パスを引く用途。
@@ -694,7 +761,11 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
-            | Self::Search { .. } => false,
+            | Self::Search { .. }
+            // タグ集約はクラウドではない。**中身にクラウド項目が並ぶこと**とは別の話で、
+            // ここが真になると「このロケーションはクラウド上にある」を前提にした分岐
+            // （認証・URL 区切り・サービス解決）が一斉に効いてしまう（#1318）。
+            | Self::TagQuery { .. } => false,
         }
     }
 
@@ -722,7 +793,8 @@ impl VirtualPath {
             | Self::Physical(_)
             | Self::Archive { .. }
             | Self::Shell(_)
-            | Self::Search { .. } => None,
+            | Self::Search { .. }
+            | Self::TagQuery { .. } => None,
         }
     }
 
@@ -741,7 +813,10 @@ impl VirtualPath {
             | Self::Ftp { .. }
             | Self::WebDav { .. }
             | Self::S3 { .. }
-            | Self::Search { .. } => false,
+            | Self::Search { .. }
+            // タグの**付与キー**はフラット ID を採る（#1317）が、それは項目側の話。
+            // ロケーションとしての `tag://{id}` は ID チェーンを持たない。
+            | Self::TagQuery { .. } => false,
         }
     }
 
@@ -766,7 +841,8 @@ impl VirtualPath {
             | Self::OneDrive { .. }
             | Self::Dropbox { .. }
             | Self::Shell(_)
-            | Self::Search { .. } => self.to_path_buf(),
+            | Self::Search { .. }
+            | Self::TagQuery { .. } => self.to_path_buf(),
         }
     }
 
@@ -802,7 +878,8 @@ impl VirtualPath {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. }
-            | VirtualPath::Search { .. } => None,
+            | VirtualPath::Search { .. }
+            | VirtualPath::TagQuery { .. } => None,
         }
     }
 
@@ -882,9 +959,9 @@ impl VirtualPath {
     /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
     /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
     pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
-        // 生パスが行のロケーションそのもの。以降の分岐（カレントを基点に子を組み立てる形）は
-        // どれも当てはまらないので、ここで抜ける。
-        if self.is_search() {
+        // 生パスが行のロケーションそのもの（検索結果 #482 / タグ集約 #1318）。以降の分岐
+        // （カレントを基点に子を組み立てる形）はどれも当てはまらないので、ここで抜ける。
+        if self.is_synthetic_view() {
             return Self::from_string(raw_child_path);
         }
         if raw_child_path.starts_with("::{") || std::path::Path::new(raw_child_path).is_absolute() {
@@ -922,6 +999,10 @@ impl VirtualPath {
             | VirtualPath::S3 { path, .. } => PathBuf::from(path),
             // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
             VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
+            // タグ集約も同じ。FS（`TagAggregateFileSystem`）は渡されたパスが
+            // 自ロケーションかどうかを**この文字列の形**で判別するので、id だけを
+            // 渡すと「実体のパス」と区別が付かなくなる（#1318）。
+            VirtualPath::TagQuery { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }
 
@@ -973,7 +1054,9 @@ impl VirtualPath {
             | VirtualPath::Ftp { .. }
             | VirtualPath::WebDav { .. }
             | VirtualPath::S3 { .. } => PathBuf::from(self.to_canonical_url()),
-            VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
+            VirtualPath::Search { .. } | VirtualPath::TagQuery { .. } => {
+                PathBuf::from(self.to_canonical_url())
+            }
         }
     }
 

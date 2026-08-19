@@ -8,6 +8,7 @@ pub mod credential;
 pub mod drop_target;
 pub mod error;
 pub mod fs_boundary_path;
+pub mod fs_resolver;
 
 pub mod file_name;
 pub mod file_system;
@@ -41,7 +42,8 @@ pub mod watcher;
 
 pub use archive_format::ArchiveFormat;
 pub use archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
-pub use search_backend::{SearchBackendProvider, SearchBaseResolver};
+pub use fs_resolver::LocationFileSystemResolver;
+pub use search_backend::SearchBackendProvider;
 
 #[cfg(test)]
 mod tests {

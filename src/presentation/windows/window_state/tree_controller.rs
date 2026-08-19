@@ -2226,6 +2226,94 @@ impl TreeController {
         Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
+    /// 「タグ」セクション（`tag://`, #1318）直下の子を作り直す。
+    ///
+    /// ピン留めが 1 件ずつの差分更新（[`add_pin_to_tree`](Self::add_pin_to_tree) /
+    /// [`remove_pin_from_tree`](Self::remove_pin_from_tree)）なのに対し、こちらは**まとめて
+    /// 作り直す**。タグの管理ダイアログは 1 回の確定で作成・改名・色変更・削除が混ざりうるので、
+    /// 差分を組み立てるほうがかえって取りこぼす。子はタグそのもの（展開しても中身を持たない
+    /// 疑似ノード）なので、作り直しても失われる状態が無い。
+    ///
+    /// `rebuild_tree_roots` は使わない。あちらはツリー全体の展開状態・選択・スクロール位置を
+    /// 落とすので、タグを 1 つ足しただけで今いる場所を見失う（#657 と同じ理由）。
+    ///
+    /// **並びが同じなら何もしない。** 呼び出し元はタグの付け外しでも通るが、付け外しで変わるのは
+    /// 付与であって定義ではない。無条件に作り直すと、タグを 1 つ付けるたびにタグノードが
+    /// 破棄・再生成され、そのとき選択していたノードが消える。
+    ///
+    /// タグ機能が無効（`[tags] enabled = false`）なら見出しノード自体が無いので何もしない。
+    pub fn refresh_tag_section(state: &mut WindowState) {
+        let tag_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH,
+        ));
+        let Some(h_tag) = Self::find_tree_item_by_virtual_path(state, &tag_root) else {
+            return;
+        };
+
+        // 子は一覧（`tag://` の合成リスティング）と同一ソースから引く。
+        let items = crate::infrastructure::tag_aggregate_filesystem::build_tag_children(
+            &state.services.cloud_fs.tag_manager(),
+        );
+        let vpaths: Vec<VirtualPath> = items
+            .iter()
+            .map(|i| VirtualPath::from_string(&i.path.to_string_lossy()))
+            .collect();
+
+        let old_children = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .map(|tv| tv.node_children(h_tag))
+            .unwrap_or_default();
+        // **同じ並びなら何もしない。** 呼び出し元（`persist_and_refresh`）はタグの付け外しでも
+        // 通るが、付け外しで変わるのは付与であって定義ではない。無条件に作り直すと、タグを
+        // 1 つ付けるたびにツリーのタグノードが破棄・再生成され、**そのとき選択していたタグ
+        // ノードが消える**（集約ビューを開いたまま行にタグを付けると起きる）。
+        //
+        // 呼び出し側にフラグを持たせず、ここで現物と突き合わせるのは、入口が増えても
+        // 判断が 1 か所に残るため（#1753 と同じ型）。
+        let unchanged = old_children.len() == vpaths.len()
+            && state.ui.tree_view_state.view.as_ref().is_some_and(|tv| {
+                old_children
+                    .iter()
+                    .zip(&vpaths)
+                    .zip(&items)
+                    .all(|((node, vpath), item)| {
+                        state.ui.tree_view_state.item_map.get(node) == Some(vpath)
+                            && tv.node_text(*node).as_deref() == Some(item.name.as_str())
+                    })
+            });
+        if unchanged {
+            return;
+        }
+
+        // 既存の子は bookkeeping ごと落とす。`item_map` に残ると、再利用された数値ハンドルが
+        // 別ノードとして解決されうる（`build_tree_roots` が再構築前に台帳を掃除するのと同じ理由）。
+        for child in old_children {
+            Self::remove_tree_child(state, h_tag, child);
+        }
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            // 定義順（作成順）を保つため名前ソートしない（`build_tree_roots` と同じ）。
+            let handles = tv.set_children_ordered(h_tag, items);
+            let icon = crate::application::item_model::IconRef::plain(
+                tv.custom_icon_from_svg(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID),
+            );
+            for (node, vpath) in handles.iter().zip(vpaths) {
+                if icon.index >= 0 {
+                    tv.apply_resolved_icon_for_node(*node, icon);
+                }
+                state.ui.tree_view_state.item_map.insert(*node, vpath);
+                // 疑似パスなのでロール解決へ回さない（回すと汎用フォルダーアイコンで潰れる）。
+                state.ui.tree_view_state.resolved_role_handles.insert(*node);
+                // 末端にする（`build_tree_roots` と同じ理由。展開の先は実体ではなくビュー）。
+                tv.set_children(*node, Vec::new());
+            }
+        }
+        // 件数が変わると下の行が繰り上がり／繰り下がる（#1104）。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
+    }
+
     /// そのノードが「ピン留め」セクション（`pinned://`, #657）直下のピンノードか。
     ///
     /// **判定は vpath でなく構造で行う**。ピンノードの `item_map` が持つのは参照先の実 vpath

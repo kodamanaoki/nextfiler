@@ -325,6 +325,12 @@ impl VirtualPathOps for VirtualPath {
             }
             // 検索結果の親は検索を開始したフォルダー（base）
             Self::Search { base, .. } => Some((**base).clone()),
+            // タグ集約の親は「タグ」セクション見出し（#1318）。ツリーの階層
+            // （見出し → 各タグ）と一致させる——クラウドサービスのトップが `cloud://` を
+            // 親に返すのと同じ扱いで、`..`（上へ）・パンくず・ツリー同期がそのまま揃う。
+            Self::TagQuery { .. } => Some(Self::Physical(std::path::PathBuf::from(
+                super::TAG_URL_PREFIX,
+            ))),
         }
     }
 
@@ -370,7 +376,13 @@ impl VirtualPathOps for VirtualPath {
             | Self::S3 { .. } => self.parent().is_none(),
             // アーカイブのルートは「圧縮ファイルそのもの」＝親フォルダーの中の 1 項目なので
             // 転送できる。シェル名前空間・検索結果も入れ物ではない。
-            Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => false,
+            //
+            // タグ集約（`tag://{id}`）も入れ物ではない。**見出し `tag://` のほうは
+            // `Physical` の疑似ルート**なので、上の `Physical` の枝が `is_pseudo_root_path`
+            // で拾ってルート扱いにする（＝転送元にできない）。ここで扱うのは集約側だけ。
+            Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } | Self::TagQuery { .. } => {
+                false
+            }
         }
     }
 
@@ -492,6 +504,11 @@ impl VirtualPathOps for VirtualPath {
             }
             // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）
             Self::Search { base, .. } => base.join(child),
+            // タグ集約に「配下」は無い。並ぶ項目は**あらゆる場所の実体**で、行の
+            // `item.path` 自体が完全なロケーションなので、名前を連ねるのではなく
+            // そのまま復元する（`is_synthetic_listing` が正規 URL の導出をここへ
+            // 落とさないようにしてあるが、`join` 単体で呼ばれても壊れない形にしておく）。
+            Self::TagQuery { .. } => VirtualPath::from_string(child),
         }
     }
 
@@ -582,6 +599,12 @@ impl VirtualPathOps for VirtualPath {
             // get_display_name が担う）。term だけの条件なら検索語そのものになり、
             // 検索語なしの条件（`type:image` 等）でも名前が空にならない。
             Self::Search { query, .. } => Some(query.to_omnibar_text()),
+            // タグ集約の表示名は**パスから導けない**。URL が持つのは安定 ID（`t1`）だけで、
+            // 名前は改名で変わる別の属性だから（#1317 が ID 参照にした理由そのもの）。
+            // `t1` をそのまま返すと、タブにもパンくずにも意味のない文字列が出る。名前を
+            // 供給するのは定義表を見られる FS の `get_display_name` の役目で、そちらが
+            // 応えられなければ `address_bar_path()`（`tag://t1`）へフォールバックする。
+            Self::TagQuery { .. } => None,
         }
     }
 
@@ -740,6 +763,8 @@ impl VirtualPathOps for VirtualPath {
                 base: Box::new(base.normalize()),
                 query: query.clone(),
             },
+            // id は `.` / `..` を解決する対象を持たない不透明な文字列（#1317 の安定 ID）。
+            Self::TagQuery { id } => Self::TagQuery { id: id.clone() },
         }
     }
 }

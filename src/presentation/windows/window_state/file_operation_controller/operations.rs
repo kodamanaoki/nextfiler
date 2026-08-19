@@ -1358,6 +1358,10 @@ impl FileOperationController {
     /// （[`FileItem::relative_dir`](crate::domain::FileItem::relative_dir), #1303）を
     /// [`TransferSource::rel_dir`] へ写す。所在を載せない一覧では空のままで、配置は従来と同じ。
     ///
+    /// **横断集約一覧（`tag://{id}`）は所在を載せるが階層再現の対象にしない**（#1318）。
+    /// あちらの所在は起点相対ではなく絶対なので、再現するとドライブレターがフォルダー名に
+    /// なってしまう。判定は下の分岐 1 か所で、`placement` をそこで倒す。
+    ///
     /// **写すのは最後の 1 か所**（[`Self::apply_placement`]）。ソースの組み立ては 3 経路
     /// （ツリー / 通常の一覧 / 合成一覧）に分かれるので、経路ごとに写すと片方を直したときに
     /// もう片方が取り残される（#1753 と同じ型）。どの経路も配置を知らないまま項目列を返し、
@@ -1372,6 +1376,7 @@ impl FileOperationController {
         if items.is_empty() {
             return Some(Vec::new());
         }
+        let mut placement = placement;
         let sources = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let vpath = TreeController::get_tree_selected_vpath(state)?;
             let fs = Self::resolve_tree_node_fs(state, &vpath)?;
@@ -1382,6 +1387,11 @@ impl FileOperationController {
                 .get_current_path()
                 .clone();
             if crate::application::navigator::is_cross_fs_listing(&current) {
+                // 横断集約一覧の所在は**絶対**（#1318）——起点が無いので相対にしようがない。
+                // これを階層再現（#1645）へ渡すと、宛先の下に `C:` という名前のフォルダーを
+                // 作ろうとして必ず失敗する（`:` は Windows のファイル名に使えない）。素の
+                // コピー / 移動へ倒す。
+                placement = TransferPlacement::Flat;
                 Self::cross_fs_listing_sources(state, &items)?
             } else {
                 let fs = state.ui.pane_manager.panes[active_index].get_current_fs();
@@ -1543,12 +1553,13 @@ impl FileOperationController {
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
             let vp = state.ui.pane_manager.panes[target_index].get_current_path();
-            // 検索結果ロケーション（#482）は実体を持たないため宛先にできない。事前に拒否する
-            if vp.is_search() {
+            // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。
+            // 事前に拒否する
+            if vp.is_synthetic_view() {
                 state.services.dialog_service.show_error_message(
                     Some(window),
                     &crate::fl!("error-title-default"),
-                    &crate::fl!("error-transfer-into-search"),
+                    &crate::fl!("error-transfer-into-view"),
                 );
                 LayoutController::restore_focus(state);
                 return;
@@ -1589,12 +1600,12 @@ impl FileOperationController {
                 })
             {
                 let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
-                // 検索結果ロケーション（#482）は宛先にできない
-                if vp.is_search() {
+                // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない
+                if vp.is_synthetic_view() {
                     ctx.dialog_service.show_error_message(
                         Some(window),
                         &crate::fl!("error-title-default"),
-                        &crate::fl!("error-transfer-into-search"),
+                        &crate::fl!("error-transfer-into-view"),
                     );
                     LayoutController::restore_focus(state);
                     return;
@@ -2591,16 +2602,16 @@ impl FileOperationController {
 
         let active_idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[active_idx];
-        // 検索結果ロケーション（#482）は実体を持たないため貼り付け先にできない
+        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は貼り付け先にできない
         // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
         // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
-        let is_search_listing = pane.get_current_path().is_search();
+        let is_synthetic_listing = pane.get_current_path().is_synthetic_view();
         let target_dir = pane.get_current_path().fs_boundary_path();
         let dest_fs = pane.get_current_fs();
 
         // 貼り付け元は 3 経路とも単一 FS（`CF_HDROP` はローカル、自前の仮想データは切り取り元の FS）。
         let sources = TransferSource::all_from(paths, names, &src_fs);
-        let eligible = if is_search_listing {
+        let eligible = if is_synthetic_listing {
             DropEligibility::DestReadOnly
         } else {
             evaluate_drop(is_move, &sources, &target_dir, dest_fs.as_ref())
@@ -2893,9 +2904,9 @@ impl FileOperationController {
                     VirtualPath::from_string(&item.path.to_string_lossy()).fs_boundary_path()
                 }
                 None => {
-                    // 検索結果ロケーション（#482）は実体を持たないため余白へのドロップは拒否
-                    // （フォルダー行への直接ドロップは実体パスなので許可される）
-                    if pane.get_current_path().is_search() {
+                    // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）への余白ドロップは
+                    // 拒否（フォルダー行への直接ドロップは実体パスなので許可される）
+                    if pane.get_current_path().is_synthetic_view() {
                         return None;
                     }
                     pane.get_current_path().fs_boundary_path()
@@ -2932,7 +2943,7 @@ impl FileOperationController {
             .tabs
             .get(tab_index)?;
         let path = tab.navigator.get_current_path();
-        if path.is_search() {
+        if path.is_synthetic_view() {
             return None;
         }
         Some((path.fs_boundary_path(), tab.navigator.get_current_fs()))
@@ -3469,7 +3480,7 @@ impl FileOperationController {
         fs.as_writable().is_some()
             && !state.ui.pane_manager.panes[active_idx]
                 .get_current_path()
-                .is_search()
+                .is_synthetic_view()
     }
 
     /// 書き込み系操作の「最後の砦」。`fs` が書き込みに対応していなければ警告トーストを出して

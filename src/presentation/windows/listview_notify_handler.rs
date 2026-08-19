@@ -306,6 +306,9 @@ enum SyntheticListing {
     Pinned,
     /// クラウドセクション（`cloud://`, #656）。
     Cloud,
+    /// タグセクション（`tag://`, #1318）。子は各タグの集約ロケーション（`tag://{id}`）で、
+    /// カレントとの `join` では組み立てられない（表示名を連ねてしまう）。
+    Tags,
 }
 
 /// ペイン `pane_index` の現在パスが疑似ルートの合成リスティングならその種別。
@@ -340,6 +343,9 @@ fn synthetic_listing(state: &WindowState, pane_index: usize) -> Option<Synthetic
     }
     if crate::presentation::utils::is_cloud_root(current) {
         return Some(SyntheticListing::Cloud);
+    }
+    if crate::presentation::utils::is_tag_root(current) {
+        return Some(SyntheticListing::Tags);
     }
     None
 }
@@ -392,10 +398,11 @@ fn handle_spring_navigate(state: &mut WindowState, window: HWND, pane_index: usi
     else {
         return;
     };
-    // 実体を持たない一覧（検索結果 #482 / 疑似ルートの合成リスティング）ではスプリングしない。
+    // 実体を持たない一覧（検索結果 #482 / タグ集約 #1318 / 疑似ルートの合成リスティング）では
+    // スプリングしない。
     if state.ui.pane_manager.panes[pane_index]
         .get_current_path()
-        .is_search()
+        .is_synthetic_view()
         || synthetic_listing(state, pane_index).is_some()
     {
         return;
@@ -617,6 +624,17 @@ pub(crate) fn open_directory_listing_item(
         }
         Some(SyntheticListing::Cloud) => {
             handle_cloud_root_child_activated(state, window, pane_index, &item_path);
+        }
+        Some(SyntheticListing::Tags) => {
+            // 行が持つのは `tag://{id}` そのもの。復元してそのままナビゲートする（#1318）。
+            let target = VirtualPath::from_string(&item_path);
+            NavigationController::navigate_to_path(
+                state,
+                window,
+                pane_index,
+                target,
+                Some(String::new()),
+            );
         }
         None => navigate_into_directory_item(state, window, pane_index, item),
     }

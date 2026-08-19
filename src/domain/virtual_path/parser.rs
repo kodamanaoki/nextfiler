@@ -141,6 +141,18 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → shell://");
             return Self::Shell(rest.to_string());
         }
+        // タグの横断集約（#1318）。**id が非空のときだけ**このバリアントになる。
+        // `tag://` そのものはツリーの「タグ」セクション見出しで、`pinned://` と同じく
+        // 末尾の fallback で `Physical("tag://")` へ落ちる（そちらを `TagQuery { id: "" }`
+        // にすると、見出しの疑似 FS が受けるべきパスを集約 FS が受けてしまう）。
+        if let Some(rest) = path_str.strip_prefix(super::TAG_URL_PREFIX)
+            && !rest.is_empty()
+        {
+            debug!("[VirtualPath::from_string] → tag://");
+            return Self::TagQuery {
+                id: rest.to_string(),
+            };
+        }
         if let Some(rest) = path_str.strip_prefix("search://") {
             debug!("[VirtualPath::from_string] → search://");
             // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}][&content={内容語}][&empty=folders]
