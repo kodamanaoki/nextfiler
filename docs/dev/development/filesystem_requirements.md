@@ -169,6 +169,14 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
 - `as_web_openable()` → 外部オープン用 Web URL の提供（#857 / #858）
 - `as_watchable()` → 外部変更監視（#693）
 
+**これらを別の FS インスタンスへ丸ごと委譲するなら、`delegation_base()` で基底 FS を名乗ること**
+（#1763）。同一性判定（`is_same_filesystem`）はインスタンスの番地で答えるので、名乗らないと
+「読み書きも OS シェル操作も基底が行うのに、基底とは別の FS」という状態になる。冗長（no-op）
+ガード・自己/子孫への move 拒否・D&D の既定 move・ネイティブ転送の振り分けが**その FS を出所に
+した途端に軒並み効かなくなる**——検索結果（`SearchFileSystem`）で実際に起きた。名乗るのは自分の
+1 段下だけでよく、入れ子は `is_same_filesystem` 側が剥がし切る。書き忘れは
+`tests/filesystem_delegation_identity_test.rs` が落とす。
+
 `as_shell_actionable()` と `as_web_openable()` は**実行（Enter / ダブルクリック）の受け皿**で、
 `FileExecuteController::open_file_item` がアクティブペインの FS に対して
 シェル能力 → Web URL 能力 の順に評価する。どちらも `None` の FS では開く先が無いため

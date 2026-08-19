@@ -470,6 +470,24 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read_bounded(path, limit)
     }
 
+    /// 同一性判定でも基底 FS で答える（#1763）。
+    ///
+    /// 下の `as_*` を委譲している以上、読み書きも OS シェル操作も実際に行うのは基底 FS で、
+    /// この FS は**その入口を検索結果の形で見せているだけ**である。にもかかわらず
+    /// `is_same_filesystem` がこのラッパーの番地で答えていたため、基底がまったく同じ
+    /// ローカル FS でも常に「別の FS」になり、同一 FS を前提にした判断
+    /// ——冗長（no-op）ガード・自己/子孫への move 拒否・D&D の既定 move・ネイティブ転送の
+    /// 振り分け——が検索結果を出所にした途端に軒並み効かなくなっていた。
+    ///
+    /// 名乗るのは基底 1 つだけで、基底そのものは**すり替えない**。ごみ箱基点の検索（#1586）は
+    /// `ShellFileSystem`、クラウド基点は各クラウド FS を返すので、宛先がローカルなら従来どおり
+    /// 別 FS のままになる（検索結果の**項目パス**から FS を引き直す形にしないのはこのため
+    /// ——ごみ箱の行は `C:\$Recycle.Bin\…` というローカルの物理パスに見える。
+    /// `application::navigator::is_cross_fs_listing` の注記を参照）。
+    fn delegation_base(&self) -> Option<&dyn FileSystem> {
+        Some(self.base_fs.as_ref())
+    }
+
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         self.base_fs.as_writable()
     }
@@ -747,7 +765,7 @@ pub fn build_search_backends(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::file_system::{SearchableFileSystem, collect_directory};
+    use crate::domain::file_system::{SearchableFileSystem, collect_directory, is_same_filesystem};
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
     use std::fs;
@@ -1418,6 +1436,78 @@ mod tests {
             CLOUD_LOCATION_SEPARATOR,
         );
         assert!(plain_search.as_web_openable().is_none());
+    }
+
+    /// 同一性判定も基底 FS で答える（#1763）。
+    ///
+    /// ローカル基点の検索では `base_fs` は**ペインが使うローカル FS そのもの**
+    /// （`scheme_provider` が同じ `Arc` を配る）。ここが剥がれないと、基底がまったく同じでも
+    /// 「別の FS」になり、冗長（no-op）ガード・自己/子孫への move 拒否・D&D の既定 move・
+    /// ネイティブ転送の振り分けが検索結果を出所にした途端に軒並み効かなくなる。
+    #[test]
+    fn identity_resolves_to_the_base_fs() {
+        let base: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let search: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
+            base.clone(),
+            PathBuf::from(r"C:\work"),
+            SearchQuery::new("report"),
+            LOCAL_LOCATION_SEPARATOR,
+        ));
+
+        assert!(
+            is_same_filesystem(search.as_ref(), base.as_ref()),
+            "検索 FS は基底 FS と同一 FS"
+        );
+        assert!(
+            is_same_filesystem(base.as_ref(), search.as_ref()),
+            "向きを変えても同じ"
+        );
+    }
+
+    /// 基底は**すり替えない**（#1763）。
+    ///
+    /// ごみ箱基点の検索（#1586）は基底が `ShellFileSystem`、クラウド基点は各クラウド FS で、
+    /// どれも宛先のローカル FS とは別インスタンスのまま。検索結果の**項目パス**から FS を
+    /// 引き直す形にしないのもこのためで、ごみ箱の行は `C:\$Recycle.Bin\…` というローカルの
+    /// 物理パスに見える（`application::navigator::is_cross_fs_listing` の注記）。
+    #[test]
+    fn identity_does_not_leak_across_different_bases() {
+        let recycle_like: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let search: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
+            recycle_like.clone(),
+            PathBuf::from("::{645FF040-5081-101B-9F08-00AA002F954E}"),
+            SearchQuery::new("report"),
+            LOCAL_LOCATION_SEPARATOR,
+        ));
+
+        assert!(
+            !is_same_filesystem(search.as_ref(), local.as_ref()),
+            "基底が違う検索は宛先ローカル FS と別 FS のまま"
+        );
+        assert!(is_same_filesystem(search.as_ref(), recycle_like.as_ref()));
+    }
+
+    /// 2 つの検索タブが同じ基底を走査していれば、互いに同一 FS（#1763）。
+    /// ラッパーは検索条件ごとに作り直されるので、ここがインスタンス同一性のままだと
+    /// 「同じフォルダーを 2 通りに検索しただけ」で別 FS 扱いになる。
+    #[test]
+    fn two_searches_over_the_same_base_are_the_same_filesystem() {
+        let base: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let one: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
+            base.clone(),
+            PathBuf::from(r"C:\work"),
+            SearchQuery::new("report"),
+            LOCAL_LOCATION_SEPARATOR,
+        ));
+        let two: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
+            base,
+            PathBuf::from(r"C:\work\sub"),
+            SearchQuery::new("draft"),
+            LOCAL_LOCATION_SEPARATOR,
+        ));
+
+        assert!(is_same_filesystem(one.as_ref(), two.as_ref()));
     }
 
     // ─── 検索バックエンドレジストリ（#886）────────────────────────────────

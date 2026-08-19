@@ -161,6 +161,12 @@ pub struct JobContext<'a> {
   グループは「コピー → コピー成功項目のみ削除」で実現する。
   - インスタンス同一性で判定するため、別アカウントの同種クラウド（例: 個人 OneDrive ＋ 職場 OneDrive）が
     誤って「同一 FS」と判定され、別アカウント間でサーバーサイド copy を試みることはない（#456）。
+  - **委譲ラッパーは同一性を答える前に剥がす**（#1763）。`FileSystem::delegation_base` を名乗る FS
+    ——検索結果の `SearchFileSystem`——は `as_writable` / `as_shell_actionable` / `as_web_openable` を
+    基底 FS へそのまま流すので、実際に `copy_items` を実行するのは基底である。ラッパー自身の番地で
+    答えると基底がまったく同じでも「別の FS」になり、ローカル→ローカルの転送までストリーミング経路を
+    通っていた。剥がすのは委譲の層だけで、剥がした後の基底どうしには上の規約がそのまま効く
+    （ごみ箱基点の検索は `ShellFileSystem`、クラウド基点は各クラウド FS のままである）。
 
 ### 共有 ConflictResolver と項目単位の結果記録（#457）
 

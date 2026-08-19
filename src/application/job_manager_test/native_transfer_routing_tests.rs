@@ -13,7 +13,7 @@ use crate::domain::file_system::{
     WritableFileSystem,
 };
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
-use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
+use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockDelegatingFs, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -181,6 +181,77 @@ fn same_instance_without_native_transfer_uses_streaming() {
         !log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
         "ネイティブ copy_items は呼ばれないはず: {:?}",
         *log
+    );
+}
+
+/// 検索結果（`search://`）を出所とする転送も、基底が宛先と同じならネイティブ転送へ流す（#1763）。
+///
+/// ペインが持つ `SearchFileSystem` は基底 FS へ能力を委譲するラッパーで、実際に `copy_items` を
+/// 実行するのは基底そのもの。にもかかわらずラッパーの番地で同一性を答えていたため、
+/// **ローカル→ローカルでもストリーミング経路**を通っていた。その結果、
+/// `docs/dev/specs/operations/commands.md` が規定する「OS のシェル転送で完結する場合は
+/// Windows 標準の競合ダイアログ」ではなくアプリ自前の上書き確認が出る、という食い違いになる。
+#[test]
+fn a_search_sourced_transfer_onto_its_own_base_uses_native() {
+    let inner = MockFileSystem::new(vec![]);
+    let calls = inner.calls.clone();
+    let base: Arc<dyn FileSystem> = Arc::new(inner);
+    let search: Arc<dyn FileSystem> = Arc::new(MockDelegatingFs::new(base.clone()));
+
+    let src = PathBuf::from("C:\\src\\hello.txt");
+    let res = run_copy(search, base, src, PathBuf::from("C:\\dest"));
+    assert!(res.is_ok(), "native copy failed: {:?}", res);
+
+    let log = calls.lock().unwrap();
+    assert!(
+        log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
+        "検索の基底が宛先と同一なら copy_items が呼ばれるはず: {:?}",
+        *log
+    );
+    assert!(
+        !log.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        "ネイティブ経路では open_write は呼ばれないはず: {:?}",
+        *log
+    );
+}
+
+/// 剥がすのは委譲の層だけ——**基底が違えば従来どおりストリーミング**（#1763）。
+///
+/// ごみ箱基点・クラウド基点の検索から別 FS へ運ぶ場合がこれに当たる。ここが緩むと、
+/// 別アカウント間でサーバーサイド copy を試みる（`is_same_filesystem` が防いでいる事故）。
+#[test]
+fn a_search_over_another_base_still_streams() {
+    let src_inner = MockFileSystem::new(vec![]);
+    let src = PathBuf::from("C:\\src\\hello.txt");
+    src_inner.set_read_data(src.clone(), b"hello".to_vec());
+    let src_calls = src_inner.calls.clone();
+    let other_base: Arc<dyn FileSystem> = Arc::new(src_inner);
+    let search: Arc<dyn FileSystem> = Arc::new(MockDelegatingFs::new(other_base));
+
+    let dest_inner = MockFileSystem::new(vec![]);
+    let dest_calls = dest_inner.calls.clone();
+    let dest: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let res = run_copy(search, dest, src, PathBuf::from("C:\\dest"));
+    assert!(res.is_ok(), "streaming copy failed: {:?}", res);
+
+    assert!(
+        dest_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenWrite(_))),
+        "基底が違えばストリーミング経路のはず: {:?}",
+        *dest_calls.lock().unwrap()
+    );
+    assert!(
+        !src_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, CallLog::CopyItems(_, _))),
+        "ネイティブ copy_items は呼ばれないはず: {:?}",
+        *src_calls.lock().unwrap()
     );
 }
 

@@ -166,6 +166,12 @@ mockito = "1.7.2"
 # `i18n-embed` の依存として既に同じ 0.12 が解決済みのため、新規にコンパイルされる
 # クレートは増えない。
 fluent-syntax = "0.12"
+# 委譲ラッパー FS の同一性宣言テスト（#1763）。`impl FileSystem for …` を数えるのに行ベースの
+# 自前解析を使うと、`impl<P: …>` と `FileSystem for X<P>` が別行に折れた正当な書き方を
+# **数える側と本文を取る側が揃って見落とす**（PR#1767 レビュー P2）。実際の Rust パーサーの
+# AST を辿れば書き方の揺れに依らず、構文エラーも同じ経路で失敗になる。
+# 2.0.x は proc-macro 群の依存として同じ機能セットが既に解決済み。
+syn = { version = "2", features = ["full", "parsing", "visit"] }
 
 [build-dependencies]
 winres = "0.1.12"
