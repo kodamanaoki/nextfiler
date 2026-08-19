@@ -37,19 +37,34 @@ pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<Stri
 /// 呼び出し側（#1319 の転送追従）が、一覧の `FileItem` を**引き直さずに**同じ規則を通せる
 /// ようにするための口——同じ材料から 2 度導く形にすると、片方だけ更新し忘れる（#1645）。
 pub fn canonical_url_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
+    Some(child_location_of(current, name, path)?.to_canonical_url())
+}
+
+/// 一覧の 1 項目が指す**ロケーション**。導出できない場所なら `None`。
+/// [`canonical_url_of`] はこれを [`VirtualPath::to_canonical_url`] したもの。
+///
+/// # 文字列へ落とさずに欲しい呼び出し側がある
+///
+/// 内部 D&D の宛先（フォルダー行, `resolve_drop_target`）は、行の `item.path` を
+/// `VirtualPath::from_string` するだけでは足りない——接続型 FS の項目パスは
+/// `/home/alice/sub` という **FS 境界形**なので、そう解釈すると `Physical` に化けて出所の
+/// スキームを失う。転送そのものは同じ境界パスを渡すので成功してしまい、**タグの追従
+/// （#1319）だけが `file:///home/alice/sub/a.txt` という誰も指さないキーへ流れる**。
+///
+/// カレントから組めば、フラット ID のクラウドの ID 規約も含めて 1 つの規則で決まる。
+pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Option<VirtualPath> {
     // 合成一覧の項目は、それ自身が完全なロケーション。
     if is_synthetic_listing(current) {
-        return Some(synthetic_listing_key(path));
+        return Some(VirtualPath::from_string(&path.to_string_lossy()));
     }
     if current.is_shell() || is_section_listing(current) {
         return None;
     }
-    let child = match current {
+    Some(match current {
         VirtualPath::GoogleDrive { .. } => flat_id_child(current, name, path, "gdrive://"),
         VirtualPath::Box { .. } => flat_id_child(current, name, path, "box://"),
         _ => current.join(name),
-    };
-    Some(child.to_canonical_url())
+    })
 }
 
 /// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果 / `tag://{id}`）。
@@ -140,7 +155,8 @@ pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option
 
 /// 合成一覧（`pinned://` / 検索結果 / `tag://{id}`）の 1 行の同一性キー。
 ///
-/// 行が持つ `path` 自身が完全なロケーションなので、正規形へ均すだけ。
+/// 行が持つ `path` 自身が完全なロケーションなので、正規形へ均すだけ
+/// （[`child_location_of`] の合成一覧の枝を文字列にしたもの）。
 ///
 /// **検索結果の絞り込み（`tag:`, #1319）もここを通す。** 一覧のバッジ・付与メニューと
 /// 同じ値になることが要件で、別の式で組むと「バッジが出ているのに `tag:` で絞ると消える」
@@ -549,6 +565,41 @@ mod tests {
                 "dest={dest:?}"
             );
         }
+    }
+
+    /// 接続型 FS のフォルダー行を**ロケーション**として取り出すとき、出所のスキームを保つ。
+    ///
+    /// 項目パスは FS 境界形（`/home/alice/sub`）なので、`from_string` するだけでは `Physical` に
+    /// 化ける。境界形は同じなので転送そのものは成功してしまい、**タグの追従だけが
+    /// `file:///home/…` という誰も指さないキーへ流れる**（PR #1775 レビュー P2）。
+    #[test]
+    fn a_connection_fs_row_keeps_its_scheme_as_a_location() {
+        let current = VirtualPath::from_string("sftp://host/home/alice");
+        let row = child_location_of(&current, "sub", Path::new("/home/alice/sub")).expect("導ける");
+        assert!(matches!(row, VirtualPath::Sftp { .. }), "{row:?}");
+        // 境界形は素の解釈と同じ（転送の宛先は変わらない＝この差は転送では見えない）。
+        assert_eq!(row.fs_boundary_path(), PathBuf::from("/home/alice/sub"));
+        assert!(matches!(
+            VirtualPath::from_string("/home/alice/sub"),
+            VirtualPath::Physical(_)
+        ));
+        // 宛先ロケーションとして使えば、追従先も `sftp://` のまま。
+        let key = transferred_identity_key(&row, &[], Path::new("/home/alice/sub/a.txt"))
+            .expect("導ける");
+        assert!(key.starts_with("sftp://"), "{key}");
+    }
+
+    /// フラット ID のクラウドのフォルダー行は、表示名ではなく ID で子を組む（従来の規約）。
+    #[test]
+    fn a_flat_id_row_keeps_addressing_by_id() {
+        let current = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        let row =
+            child_location_of(&current, "報告書", Path::new("gdrive://abc123")).expect("導ける");
+        assert!(matches!(row, VirtualPath::GoogleDrive { .. }), "{row:?}");
+        // 境界形は末尾の実 ID。表示名を id の位置へ連結してしまうと API が 404 を返す。
+        assert_eq!(row.fs_boundary_path(), PathBuf::from("abc123"));
     }
 
     #[test]

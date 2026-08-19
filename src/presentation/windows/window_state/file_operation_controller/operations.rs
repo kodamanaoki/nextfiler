@@ -2557,8 +2557,14 @@ impl FileOperationController {
             return;
         }
         // 自インスタンス内で貼り付けたときに遅延レンダリングを経由せず既存のクロス FS 転送へ
-        // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。
-        state.ui.clipboard.mark_virtual_copy(src_fs, items);
+        // 合流できるよう、投入時点のソース（FS と top-level 項目）を記録する。タグ追従
+        // （#1319）の出所キーは境界パスからは組めないので、**コピーした時点の**一覧の
+        // ロケーションも一緒に写す（貼り付けは選択やペインが変わった後にも起きる）。
+        let listing = Self::selection_listing(state);
+        state
+            .ui
+            .clipboard
+            .mark_virtual_copy(src_fs, items, Some(listing));
         if had_prev_cut {
             Self::invalidate_all_list_views(state);
         }
@@ -2730,6 +2736,8 @@ impl FileOperationController {
             paths,
             names,
             undo_src_dir,
+            // `CF_HDROP` はローカル物理パス。一覧を経由しないので項目パス自身がロケーション。
+            None,
         );
 
         // 投入できた move だけを完了通知の対象として預ける。投入自体が失敗（`None`）した場合は
@@ -2762,7 +2770,18 @@ impl FileOperationController {
         let names: Vec<String> = source.items.iter().map(|(_, n)| n.clone()).collect();
 
         // copy なので Undo の戻し先（move 用）は不要。
-        Self::submit_clipboard_paste(state, window, false, source.fs, paths, names, None);
+        Self::submit_clipboard_paste(
+            state,
+            window,
+            false,
+            source.fs,
+            paths,
+            names,
+            None,
+            // コピーした時点の一覧。接続型 FS の項目パスは境界形なので、これが無いと
+            // 出所の付与（`sftp://host/…`）を引けない（#1319）。
+            source.listing,
+        );
         LayoutController::restore_focus(state);
     }
 
@@ -2804,8 +2823,17 @@ impl FileOperationController {
         let src_fs = state.services.file_system.clone();
         // 実体化物のコピー。元は一時ディレクトリなので move にはせず（元削除は temp 掃除が担う）、
         // Undo の戻し先（move 用）も持たない。
-        let job_id =
-            Self::submit_clipboard_paste(state, window, false, src_fs, group.paths, names, None);
+        let job_id = Self::submit_clipboard_paste(
+            state,
+            window,
+            false,
+            src_fs,
+            group.paths,
+            names,
+            None,
+            // 実体化済みの一時ファイル＝ローカル物理パス。一覧を経由しない。
+            None,
+        );
 
         match job_id {
             Some(id) => {
@@ -2829,6 +2857,10 @@ impl FileOperationController {
     /// 3 経路（`CF_HDROP` / 自前の仮想データ / FileGroupDescriptor）で共通の後半部分。宛先は
     /// 書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用のアーカイブ／
     /// 疑似 FS は `evaluate_drop` が `DestReadOnly` で弾く）。投入できたら `JobId` を返す。
+    /// `src_listing` は貼り付け元の項目が並んでいた一覧のロケーション（タグ追従 #1319 の
+    /// キー導出用）。`CF_HDROP` / FileGroupDescriptor はローカル物理パスなので `None`、自前の
+    /// 仮想データはコピー時に写した `VirtualClipboardSource::listing` を渡す。
+    #[allow(clippy::too_many_arguments)]
     fn submit_clipboard_paste(
         state: &mut WindowState,
         window: HWND,
@@ -2837,6 +2869,7 @@ impl FileOperationController {
         paths: Vec<PathBuf>,
         names: Vec<String>,
         undo_src_dir: Option<PathBuf>,
+        src_listing: Option<VirtualPath>,
     ) -> Option<crate::application::job_manager::JobId> {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -2884,10 +2917,7 @@ impl FileOperationController {
             dest_fs,
             window,
             undo_src_dir,
-            // 貼り付け元は一覧ではなくクリップボード。`CF_HDROP`（ローカル物理パス）は項目
-            // パス自身がロケーションになる。切り取り元が接続型 FS の自前データだった場合は
-            // 境界パスしか無いのでキーを導けず、タグは出所に残る（掃除の対象）。
-            None,
+            src_listing,
         )
     }
 
@@ -3147,10 +3177,17 @@ impl FileOperationController {
             let dest = match folder_idx {
                 Some(i) => {
                     let item = pane.active_tab().list_view.as_ref()?.item_at(i)?;
-                    // フォルダー行の宛先は item.path（その FS ネイティブの識別子）を解釈する。
-                    // 表示名から再構築すると、GD の `gdrive://{id}` のようにパスと表示名が
-                    // 乖離する FS で誤った親（名前を id 扱い）になるため。
-                    VirtualPath::from_string(&item.path.to_string_lossy())
+                    // フォルダー行の宛先は**カレントと行から**組む（`child_location_of`）。
+                    // `item.path` を `from_string` するだけでは、接続型 FS の項目パス
+                    // （`/home/alice/sub`）が `Physical` に化けて出所のスキームを失う——
+                    // 境界形は同じなので転送は成功し、タグの追従（#1319）だけが
+                    // `file:///home/…` という誰も指さないキーへ流れる。フラット ID の
+                    // クラウド（GD の `gdrive://{id}`）の規約も同じ関数が持っている。
+                    crate::application::navigator::child_location_of(
+                        pane.get_current_path(),
+                        &item.name,
+                        &item.path,
+                    )?
                 }
                 None => {
                     // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）への余白ドロップは

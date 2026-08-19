@@ -669,6 +669,24 @@ mod tests {
             Some(&aggregate),
             [(Path::new("sftp://host/home/alice/a.txt"), "a.txt")],
         );
+        // 接続型 FS の通常一覧: 項目パスは**境界形**なので、一覧のロケーションが無いと
+        // キーを導けない。クリップボードがコピー時の一覧を覚えている理由がこれ
+        // （`VirtualClipboardSource::listing`, PR #1775 レビュー P2）。
+        let sftp = VirtualPath::from_string("sftp://host/remote");
+        let with_listing = source_keys(Some(&sftp), [(Path::new("/remote/a.txt"), "a.txt")]);
+        assert_eq!(
+            with_listing
+                .get(Path::new("/remote/a.txt"))
+                .map(String::as_str),
+            Some(sftp.join("a.txt").to_canonical_url().as_str())
+        );
+        let without_listing = source_keys(None, [(Path::new("/remote/a.txt"), "a.txt")]);
+        assert!(
+            without_listing[Path::new("/remote/a.txt")].starts_with("file://"),
+            "一覧が分からないと `file://` に化ける: {:?}",
+            without_listing
+        );
+
         // 合成一覧の行が持つのは正規 URL そのもの。往復で正規形（既定ポートの補完など）へ揃う。
         let canonical = VirtualPath::from_string("sftp://host/home/alice/a.txt").to_canonical_url();
         assert_eq!(
