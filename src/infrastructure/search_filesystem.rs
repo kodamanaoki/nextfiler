@@ -103,7 +103,7 @@ enum SearchStrategy {
 /// 絞り込みを sink 側に置くのは、バッチが届くたびに——全ページが揃うのを待たずに——
 /// 適用するため。ページごとの逐次表示は残しつつ、条件外の項目が一瞬でも一覧に出ることを防ぐ。
 struct FilteringSink<'a, 'm> {
-    matcher: &'a SearchMatcher<'m>,
+    filter: &'a ItemFilter<'a, 'm>,
     sink: &'a mut dyn ListingSink,
 }
 
@@ -111,11 +111,104 @@ impl ListingSink for FilteringSink<'_, '_> {
     fn push_batch(&mut self, items: Vec<FileItem>) {
         let kept: Vec<FileItem> = items
             .into_iter()
-            .filter(|item| item.file_type != FileType::ParentDir && self.matcher.matches(item))
+            .filter(|item| item.file_type != FileType::ParentDir && self.filter.matches(item))
             .collect();
         if !kept.is_empty() {
             self.sink.push_batch(kept);
         }
+    }
+}
+
+/// タグ条件（`tag:`, #1319）の照合。
+///
+/// `SearchMatcher` に持たせられないのは、項目 → 同一性キーの導出が application 層
+/// （`item_location` の単一ソース）にあり、domain から呼べないため。domain は条件を
+/// [`SearchMatcher::required_tags`] で渡すところまでを担う（`content` と同じ分担）。
+struct TagCondition {
+    store: Arc<dyn crate::domain::tag::TagStore>,
+    /// AND の各要素が OR のタグ名（小文字化済み）。
+    groups: Vec<Vec<String>>,
+}
+
+impl TagCondition {
+    /// 条件と付与表が揃っているときだけ作る。**タグ機能が配線されていなければ `None` ではなく
+    /// 「常に不一致」側へ倒す**のは呼び出し側（[`ItemFilter::new`]）の役目——条件を黙って
+    /// 落とすと、絞ったつもりの一覧に全件が並ぶ。
+    fn new(store: Arc<dyn crate::domain::tag::TagStore>, groups: &[Vec<String>]) -> Self {
+        Self {
+            store,
+            groups: groups
+                .iter()
+                .map(|g| g.iter().map(|n| n.to_lowercase()).collect())
+                .collect(),
+        }
+    }
+
+    fn matches(&self, item: &FileItem) -> bool {
+        let key = crate::application::navigator::synthetic_listing_key(&item.path);
+        let names: Vec<String> = self
+            .store
+            .tags_for(&key)
+            .into_iter()
+            .map(|t| t.name.to_lowercase())
+            .collect();
+        self.groups
+            .iter()
+            .all(|group| group.iter().any(|want| names.contains(want)))
+    }
+}
+
+/// 1 項目が結果に載るかの判定を**1 本化する**（#1319）。
+///
+/// メタデータ条件（[`SearchMatcher::matches`]）とタグ条件は別の層が持つが、呼ぶ場所を
+/// 分けると片方だけ通る経路ができる。`SearchFileSystem` の中では `matcher.matches` を
+/// 直接呼ばず、必ずこれを通す。
+struct ItemFilter<'a, 'm> {
+    matcher: &'a SearchMatcher<'m>,
+    tags: Option<TagCondition>,
+    /// タグ条件があるのに付与表が無い（タグ機能が配線されていない）。**全件不一致**にする。
+    /// 条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ——「確かめられないものは
+    /// 除外する」という更新日時の扱い（`matches`）と同じ倒し方。
+    unverifiable: bool,
+}
+
+impl<'a, 'm> ItemFilter<'a, 'm> {
+    fn new(
+        matcher: &'a SearchMatcher<'m>,
+        store: Option<&Arc<dyn crate::domain::tag::TagStore>>,
+    ) -> Self {
+        let groups = matcher.required_tags();
+        match (groups.is_empty(), store) {
+            (true, _) => Self {
+                matcher,
+                tags: None,
+                unverifiable: false,
+            },
+            (false, Some(store)) => Self {
+                matcher,
+                tags: Some(TagCondition::new(store.clone(), groups)),
+                unverifiable: false,
+            },
+            (false, None) => Self {
+                matcher,
+                tags: None,
+                unverifiable: true,
+            },
+        }
+    }
+
+    fn matches(&self, item: &FileItem) -> bool {
+        !self.unverifiable
+            && self.matcher.matches(item)
+            && self.tags.as_ref().is_none_or(|t| t.matches(item))
+    }
+
+    fn empty_folders_only(&self) -> bool {
+        self.matcher.empty_folders_only()
+    }
+
+    fn content_needle(&self) -> Option<&str> {
+        self.matcher.content_needle()
     }
 }
 
@@ -132,6 +225,8 @@ pub struct SearchFileSystem {
     separator: char,
     /// 一致項目の集め方
     strategy: SearchStrategy,
+    /// タグ絞り込み（`tag:`, #1319）の照合先。タグ機能が配線されていなければ `None`。
+    tags: Option<Arc<dyn crate::domain::tag::TagStore>>,
 }
 
 impl SearchFileSystem {
@@ -148,6 +243,7 @@ impl SearchFileSystem {
             query,
             separator,
             strategy: SearchStrategy::Walk,
+            tags: None,
         }
     }
 
@@ -171,7 +267,17 @@ impl SearchFileSystem {
             query,
             separator,
             strategy: SearchStrategy::Server,
+            tags: None,
         }
+    }
+
+    /// タグ絞り込み（`tag:`, #1319）の照合先を付ける。
+    ///
+    /// `None` を渡せば付かない（タグ機能が配線されていない場合）。そのとき `tag:` を含む
+    /// 検索は**全件不一致**になる——条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ。
+    pub fn with_tag_store(mut self, tags: Option<Arc<dyn crate::domain::tag::TagStore>>) -> Self {
+        self.tags = tags;
+        self
     }
 
     /// サーバーサイド検索 API に検索を任せ、返った項目を条件で再照合して sink へ流す。
@@ -186,7 +292,7 @@ impl SearchFileSystem {
     /// 理由そのものが消える。
     fn search_via_server(
         &self,
-        matcher: &SearchMatcher<'_>,
+        filter: &ItemFilter<'_, '_>,
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
@@ -197,7 +303,7 @@ impl SearchFileSystem {
                 self.base_path.display()
             ).into())
             })?;
-        let mut filtered = FilteringSink { matcher, sink };
+        let mut filtered = FilteringSink { filter, sink };
         searchable.search(&self.base_path, &self.query, &mut filtered, cancel)
     }
 
@@ -222,7 +328,7 @@ impl SearchFileSystem {
         &self,
         dir: &Path,
         rel: Option<&RelativeLocation>,
-        matcher: &SearchMatcher<'_>,
+        filter: &ItemFilter<'_, '_>,
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
         is_root: bool,
@@ -241,8 +347,8 @@ impl SearchFileSystem {
             Err(_) => return Ok(false),
         }
 
-        let empty_only = matcher.empty_folders_only();
-        let content_needle = matcher.content_needle();
+        let empty_only = filter.empty_folders_only();
+        let content_needle = filter.content_needle();
         // このフレームの項目が共有する所在（#1303）。フォルダーごとに 1 本だけ作り、
         // 同じフォルダーで見つかった項目は内部の Arc を複製して指す。起点直下は `None`。
         let rel_arc: Option<RelativeLocation> = rel.cloned();
@@ -274,7 +380,7 @@ impl SearchFileSystem {
             // 候補はサブフォルダーの走査結果から決まり（後順）、条件の照合はその時点で適用する。
             let hit = !empty_only
                 // まずメタデータ条件（名前・種類・更新日時）で絞る。
-                && matcher.matches(&item)
+                && filter.matches(&item)
                 // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
                 // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
                 && match content_needle {
@@ -310,7 +416,7 @@ impl SearchFileSystem {
             if self.walk(
                 &subdir.path,
                 child_rel.as_ref(),
-                matcher,
+                filter,
                 sink,
                 cancel,
                 false,
@@ -331,7 +437,7 @@ impl SearchFileSystem {
         if empty_only && content_needle.is_none() && (!self_empty || is_root) {
             let batch: Vec<FileItem> = empty_children
                 .into_iter()
-                .filter(|item| matcher.matches(item))
+                .filter(|item| filter.matches(item))
                 .collect();
             if !batch.is_empty() {
                 sink.push_batch(batch);
@@ -409,12 +515,13 @@ impl FileSystem for SearchFileSystem {
             return Ok(());
         }
         let matcher = self.query.matcher();
+        let filter = ItemFilter::new(&matcher, self.tags.as_ref());
         match self.strategy {
-            SearchStrategy::Server => self.search_via_server(&matcher, sink, cancel),
+            SearchStrategy::Server => self.search_via_server(&filter, sink, cancel),
             // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
             // 起点の所在は空＝base 直下の項目は「場所」列が空欄になる（#653）。
             SearchStrategy::Walk => {
-                self.walk(&self.base_path, None, &matcher, sink, cancel, true)?;
+                self.walk(&self.base_path, None, &filter, sink, cancel, true)?;
                 Ok(())
             }
         }
@@ -528,11 +635,12 @@ impl FileSystem for SearchFileSystem {
 pub struct RecursiveWalkSearchBackend {
     /// 走査・委譲先の基底 FS（ローカル FS）。
     local_fs: Arc<dyn FileSystem>,
+    tags: Arc<dyn TagStoreSource>,
 }
 
 impl RecursiveWalkSearchBackend {
-    pub fn new(local_fs: Arc<dyn FileSystem>) -> Self {
-        Self { local_fs }
+    pub fn new(local_fs: Arc<dyn FileSystem>, tags: Arc<dyn TagStoreSource>) -> Self {
+        Self { local_fs, tags }
     }
 }
 
@@ -555,12 +663,15 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
                 .into(),
             ));
         };
-        Ok(Arc::new(SearchFileSystem::new(
-            self.local_fs.clone(),
-            p.clone(),
-            query.clone(),
-            location_separator(base),
-        )))
+        Ok(Arc::new(
+            SearchFileSystem::new(
+                self.local_fs.clone(),
+                p.clone(),
+                query.clone(),
+                location_separator(base),
+            )
+            .with_tag_store(self.tags.tag_store()),
+        ))
     }
 }
 
@@ -589,11 +700,12 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
 pub struct CloudSearchBackend {
     /// 基底 `VirtualPath` を、認証済みのクラウド FS へ解決する入口。
     resolver: Arc<dyn LocationFileSystemResolver>,
+    tags: Arc<dyn TagStoreSource>,
 }
 
 impl CloudSearchBackend {
-    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>) -> Self {
-        Self { resolver }
+    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>, tags: Arc<dyn TagStoreSource>) -> Self {
+        Self { resolver, tags }
     }
 }
 
@@ -628,12 +740,15 @@ impl SearchBackendProvider for CloudSearchBackend {
             .is_some_and(|s| s.supports_search(&base_path, query));
 
         if server_capable {
-            return Ok(Arc::new(SearchFileSystem::with_server_search(
-                base_fs,
-                base_path,
-                query.clone(),
-                location_separator(base),
-            )));
+            return Ok(Arc::new(
+                SearchFileSystem::with_server_search(
+                    base_fs,
+                    base_path,
+                    query.clone(),
+                    location_separator(base),
+                )
+                .with_tag_store(self.tags.tag_store()),
+            ));
         }
         // 走査へ落ちるなら内容検索は引き受けられない。再帰走査での内容照合は「名前・種類・
         // 更新日時の条件を通った全ファイルを 1 件ずつダウンロードする」ことを意味し、条件
@@ -643,12 +758,15 @@ impl SearchBackendProvider for CloudSearchBackend {
                 "search-unsupported-cloud-content",
             )));
         }
-        Ok(Arc::new(SearchFileSystem::new(
-            base_fs,
-            base_path,
-            query.clone(),
-            location_separator(base),
-        )))
+        Ok(Arc::new(
+            SearchFileSystem::new(
+                base_fs,
+                base_path,
+                query.clone(),
+                location_separator(base),
+            )
+            .with_tag_store(self.tags.tag_store()),
+        ))
     }
 }
 
@@ -672,11 +790,12 @@ impl SearchBackendProvider for CloudSearchBackend {
 pub struct RecycleBinSearchBackend {
     /// 基底 `VirtualPath` を、それを読める FS（`ShellFileSystem`）へ解決する入口。
     resolver: Arc<dyn LocationFileSystemResolver>,
+    tags: Arc<dyn TagStoreSource>,
 }
 
 impl RecycleBinSearchBackend {
-    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>) -> Self {
-        Self { resolver }
+    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>, tags: Arc<dyn TagStoreSource>) -> Self {
+        Self { resolver, tags }
     }
 }
 
@@ -736,14 +855,17 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
                 "search-unsupported-recycle-condition",
             )));
         }
-        Ok(Arc::new(SearchFileSystem::with_server_search(
-            base_fs,
-            base_path,
-            query.clone(),
-            // ごみ箱は平坦に列挙するので「場所」列は出ないが、区切りの決定は
-            // 他のバックエンドと同じ単一ソース（[`location_separator`]）に通す。
-            location_separator(base),
-        )))
+        Ok(Arc::new(
+            SearchFileSystem::with_server_search(
+                base_fs,
+                base_path,
+                query.clone(),
+                // ごみ箱は平坦に列挙するので「場所」列は出ないが、区切りの決定は
+                // 他のバックエンドと同じ単一ソース（[`location_separator`]）に通す。
+                location_separator(base),
+            )
+            .with_tag_store(self.tags.tag_store()),
+        ))
     }
 }
 
@@ -752,20 +874,48 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
 /// **新バックエンドの追加はこのベクタへ 1 行足すだけで完結する**（Everything #651）。より
 /// 特殊なバックエンドを前に、汎用のフォールバック（現状は [`RecursiveWalkSearchBackend`]）を
 /// 末尾に置く。
+/// `tags` はタグ絞り込み（`tag:`, #1319）の照合先を**その都度**引く口。値ではなく引き口を
+/// 渡すのは、付与表がアプリの起動途中で差し込まれる（`set_tag_manager`）ため——ここで値を
+/// 固めると、レジストリを組んだ時点の `None` が焼き付く。
 pub fn build_search_backends(
     local_fs: Arc<dyn FileSystem>,
     base_resolver: Arc<dyn LocationFileSystemResolver>,
+    tags: Arc<dyn TagStoreSource>,
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
-        Arc::new(RecycleBinSearchBackend::new(base_resolver.clone())),
-        Arc::new(CloudSearchBackend::new(base_resolver)),
-        Arc::new(RecursiveWalkSearchBackend::new(local_fs)),
+        Arc::new(RecycleBinSearchBackend::new(
+            base_resolver.clone(),
+            tags.clone(),
+        )),
+        Arc::new(CloudSearchBackend::new(base_resolver, tags.clone())),
+        Arc::new(RecursiveWalkSearchBackend::new(local_fs, tags)),
     ]
+}
+
+/// タグの付与表を**その都度**引く口（#1319）。
+///
+/// 検索バックエンドのレジストリはアプリ起動時に 1 度だけ組むが、付与表はその後に差し込まれる
+/// （`CloudFileSystems::set_tag_manager`）。値で持つとレジストリを組んだ時点の `None` が
+/// 焼き付き、`tag:` が永久に効かなくなる。
+pub trait TagStoreSource: Send + Sync {
+    fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// タグ機能を配線しない検索（既存テストの前提）。`tag:` を含まないクエリでは
+    /// 挙動に影響しない。
+    struct NoTags;
+    impl TagStoreSource for NoTags {
+        fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>> {
+            None
+        }
+    }
+    fn no_tags() -> Arc<dyn TagStoreSource> {
+        Arc::new(NoTags)
+    }
     use crate::domain::file_system::{SearchableFileSystem, collect_directory, is_same_filesystem};
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
@@ -805,6 +955,96 @@ mod tests {
     /// 検索ロケーション自身を表すパス（list_directory 等に渡す形）
     fn search_url() -> PathBuf {
         PathBuf::from("search://file:///C:/ignored?q=x")
+    }
+
+    // ===== タグ絞り込み（`tag:`, #1319）=====
+
+    /// `base` 配下に `names` を作り、`tagged` の各 `(ファイル名, タグ名列)` にタグを付けた
+    /// 付与表を返す。
+    fn tagged_store(base: &Path, tagged: &[(&str, &[&str])]) -> Arc<dyn crate::domain::tag::TagStore> {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+
+        let store = TagManager::new();
+        let mut ids = std::collections::HashMap::new();
+        for (_, tags) in tagged {
+            for name in *tags {
+                ids.entry(name.to_string())
+                    .or_insert_with(|| store.create(name, TagColor::Red).id);
+            }
+        }
+        for (file, tags) in tagged {
+            let key = VirtualPath::Physical(base.join(file)).to_canonical_url();
+            for name in *tags {
+                store.assign(&key, &ids[*name]);
+            }
+        }
+        Arc::new(store)
+    }
+
+    fn make_tag_filtered_fs(
+        base: &Path,
+        omnibar_text: &str,
+        store: Option<Arc<dyn crate::domain::tag::TagStore>>,
+    ) -> SearchFileSystem {
+        SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            base.to_path_buf(),
+            SearchQuery::parse_omnibar_text(omnibar_text),
+            LOCAL_LOCATION_SEPARATOR,
+        )
+        .with_tag_store(store)
+    }
+
+    /// カンマ区切りは OR、トークンの繰り返しは AND。
+    #[test]
+    fn a_tag_condition_filters_by_and_of_ors() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(base.join(name), b"x").unwrap();
+        }
+        let store = tagged_store(
+            base,
+            &[
+                ("a.txt", &["作業中", "重要"]),
+                ("b.txt", &["あとで読む", "重要"]),
+                ("c.txt", &["作業中"]),
+                ("d.txt", &["重要"]),
+            ],
+        );
+
+        // 「作業中 か あとで読む」かつ「重要」→ a.txt と b.txt。
+        let fs_and = make_tag_filtered_fs(
+            base,
+            "tag:作業中,あとで読む tag:重要",
+            Some(store.clone()),
+        );
+        assert_eq!(found_names(&fs_and), vec!["a.txt", "b.txt"]);
+
+        // 単独の群は OR だけ。
+        let fs_or = make_tag_filtered_fs(base, "tag:作業中,あとで読む", Some(store.clone()));
+        assert_eq!(found_names(&fs_or), vec!["a.txt", "b.txt", "c.txt"]);
+
+        // 他の条件（名前）とも AND で重なる。
+        let fs_mixed = make_tag_filtered_fs(base, "a tag:重要", Some(store));
+        assert_eq!(found_names(&fs_mixed), vec!["a.txt"]);
+    }
+
+    /// タグ機能が配線されていないと `tag:` は**確かめられない**。条件を黙って落として
+    /// 全件を並べるより、0 件で「効いていない」と分かるほうがましである（更新日時が
+    /// 取れない項目を除外するのと同じ倒し方）。
+    #[test]
+    fn a_tag_condition_without_a_store_matches_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("a.txt"), b"x").unwrap();
+
+        let without = make_tag_filtered_fs(base, "tag:作業中", None);
+        assert!(found_names(&without).is_empty());
+        // タグ条件が無ければ付与表の有無に関わらず従来どおり。
+        let plain = make_tag_filtered_fs(base, "a", None);
+        assert_eq!(found_names(&plain), vec!["a.txt"]);
     }
 
     #[test]
@@ -1520,7 +1760,7 @@ mod tests {
 
     #[test]
     fn recursive_walk_backend_supports_absolute_local_base() {
-        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
         // 任意のクエリ条件でも、対応可否は絶対ローカル基底かどうかだけで決まる。
         assert!(backend.supports(&abs_local_base(), &SearchQuery::new("x")));
         assert!(backend.supports(&abs_local_base(), &SearchQuery::default()));
@@ -1528,7 +1768,7 @@ mod tests {
 
     #[test]
     fn recursive_walk_backend_rejects_relative_and_pseudo_root_base() {
-        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
         let q = SearchQuery::new("x");
         // 相対パス（CWD 依存）は非対応。
         assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from(r"work\sub")), &q));
@@ -1553,7 +1793,7 @@ mod tests {
         fs::write(temp.path().join("report.txt"), b"x").unwrap();
         fs::write(temp.path().join("other.txt"), b"x").unwrap();
 
-        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
         let base = VirtualPath::Physical(temp.path().to_path_buf());
         let search_fs = backend.create(&base, &SearchQuery::new("report")).unwrap();
         // 生成された FS は現行の SearchFileSystem と同じく検索を実行できる。
@@ -1564,7 +1804,7 @@ mod tests {
 
     #[test]
     fn recursive_walk_backend_create_rejects_non_local_base() {
-        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()));
+        let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
         let result = backend.create(
             &VirtualPath::Dropbox {
                 url: "dropbox://root".to_string(),
@@ -1577,7 +1817,7 @@ mod tests {
 
     #[test]
     fn registry_selects_default_backend_for_local_base() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
         // 既定レジストリには少なくとも再帰走査バックエンドが 1 つ登録されている。
         assert!(!backends.is_empty());
         let q = SearchQuery::new("x");
@@ -1640,7 +1880,7 @@ mod tests {
     /// `create` の中で判断する（[`cloud_backend_rejects_content_search_without_server_search`]）。
     #[test]
     fn cloud_backend_supports_every_cloud_base_regardless_of_conditions() {
-        let backend = CloudSearchBackend::new(stub_resolver(None));
+        let backend = CloudSearchBackend::new(stub_resolver(None), no_tags());
         let q = SearchQuery::new("x");
         let cloud_bases = [
             VirtualPath::GoogleDrive {
@@ -1680,7 +1920,7 @@ mod tests {
     #[test]
     fn cloud_backend_supports_does_not_depend_on_authentication() {
         // resolver がエラーしか返さない（＝未ログイン）状態でも能力宣言は真。
-        let backend = CloudSearchBackend::new(stub_resolver(None));
+        let backend = CloudSearchBackend::new(stub_resolver(None), no_tags());
         let base = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
         };
@@ -1711,7 +1951,7 @@ mod tests {
             vec![cloud_item("Annual_Report.docx", "gdrive://f2", false)],
         );
 
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let base = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -1744,7 +1984,7 @@ mod tests {
         let mock = Arc::new(MockFileSystem::new(vec![]));
         mock.set_directory_listing(PathBuf::from("workid"), vec![]);
 
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let base = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -1797,7 +2037,7 @@ mod tests {
             )],
         );
 
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let base = VirtualPath::SharePoint {
             url: base_url.to_string(),
         };
@@ -1837,7 +2077,7 @@ mod tests {
             ],
         );
 
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)), no_tags());
         let base = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
@@ -1853,7 +2093,7 @@ mod tests {
     #[test]
     fn cloud_backend_create_rejects_non_cloud_base() {
         let resolver = stub_resolver(Some(Arc::new(MockFileSystem::new(vec![]))));
-        let backend = CloudSearchBackend::new(resolver.clone());
+        let backend = CloudSearchBackend::new(resolver.clone(), no_tags());
         let result = backend.create(&abs_local_base(), &SearchQuery::new("x"));
         assert!(matches!(result, Err(AppError::InvalidPath(_))));
         // 非対応の基底では解決へ行かない（無用な認証要求を出さない）。
@@ -1862,7 +2102,7 @@ mod tests {
 
     #[test]
     fn registry_selects_cloud_backend_for_cloud_base() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
         let base = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
         };
@@ -2030,7 +2270,7 @@ mod tests {
             vec![cloud_item("report3.txt", "gdrive://f3", false)],
         );
 
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let base = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -2134,7 +2374,7 @@ mod tests {
             )],
         );
 
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let base = VirtualPath::Dropbox {
             url: home.to_string(),
         };
@@ -2250,7 +2490,7 @@ mod tests {
                 false,
             )],
         );
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let search_fs = backend
             .create(&dropbox_base(), &SearchQuery::new("report"))
             .unwrap();
@@ -2277,7 +2517,7 @@ mod tests {
             "https://www.dropbox.com/home/Work/report.txt",
             false,
         )]);
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let search_fs = backend
             .create(&dropbox_base(), &SearchQuery::new("report"))
             .unwrap();
@@ -2296,7 +2536,7 @@ mod tests {
     #[test]
     fn cloud_backend_rejects_content_search_without_server_search() {
         let mock = SearchableMock::walkable(vec![]);
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)), no_tags());
         let result = backend.create(
             &dropbox_base(),
             &SearchQuery::parse_omnibar_text("content:needle"),
@@ -2312,7 +2552,7 @@ mod tests {
     #[test]
     fn cloud_backend_accepts_content_search_with_server_search() {
         let mock = SearchableMock::new(true, vec![]);
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let query = SearchQuery::parse_omnibar_text("content:needle");
         let search_fs = backend.create(&dropbox_base(), &query).unwrap();
         collect_directory(search_fs.as_ref(), &search_url()).unwrap();
@@ -2339,7 +2579,7 @@ mod tests {
                 cloud_item("report.txt", "box://f3", false),
             ],
         );
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)), no_tags());
         let base = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
@@ -2375,7 +2615,7 @@ mod tests {
                 ),
             ],
         );
-        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)));
+        let backend = CloudSearchBackend::new(stub_resolver(Some(mock)), no_tags());
         let search_fs = backend
             .create(
                 &dropbox_base(),
@@ -2519,7 +2759,7 @@ mod tests {
     /// （引き受けてしまうと、PC やネットワークの検索がシェル越しの列挙に化ける）。
     #[test]
     fn recycle_bin_backend_supports_only_the_bin() {
-        let backend = RecycleBinSearchBackend::new(stub_resolver(None));
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
         let q = SearchQuery::new("x");
         assert!(backend.supports(&recycle_bin_base(), &q));
         // 条件では外さない（可否の宣言は基底 FS が持つ）。
@@ -2547,7 +2787,7 @@ mod tests {
     /// 一致へ揃えたため、ここは 2 つの述語が食い違わないことも併せて固定する。
     #[test]
     fn recycle_bin_backend_rejects_a_base_below_the_bin_root() {
-        let backend = RecycleBinSearchBackend::new(stub_resolver(None));
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
         let q = SearchQuery::new("x");
         let below = VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder"));
         assert!(
@@ -2556,7 +2796,7 @@ mod tests {
         );
         assert!(!backend.supports(&below, &q));
         // レジストリ全体でも誰も引き受けない。
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
         assert!(backends.iter().all(|b| !b.supports(&below, &q)));
     }
 
@@ -2569,7 +2809,7 @@ mod tests {
     /// 引き受けなければ全バックエンドを素通りして「この場所では検索できません」のトーストになる。
     #[test]
     fn recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin() {
-        let backend = RecycleBinSearchBackend::new(stub_resolver(None));
+        let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
         let nested = VirtualPath::Search {
             base: Box::new(recycle_bin_base()),
             query: SearchQuery::new("inner"),
@@ -2583,7 +2823,7 @@ mod tests {
             "基点まで透過する述語で引き受けると、解析名でない値をシェルへ渡すことになる"
         );
         // レジストリ全体でも誰も引き受けない＝`SearchUnsupported` のトーストへ落ちる。
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
         assert!(
             backends
                 .iter()
@@ -2596,7 +2836,7 @@ mod tests {
     /// 終わっていた（＝結果一覧が出ないので、導線の判定を直しても届かない）。
     #[test]
     fn registry_routes_the_recycle_bin_to_the_recycle_bin_backend() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None));
+        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
         let base = recycle_bin_base();
         let q = SearchQuery::new("x");
         let hit = backends
@@ -2627,7 +2867,7 @@ mod tests {
                 bin_item("memo.txt", "$R0EJWML.txt"),
             ],
         );
-        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let search_fs = backend
             .create(&recycle_bin_base(), &SearchQuery::new("report"))
             .unwrap();
@@ -2658,7 +2898,7 @@ mod tests {
     #[test]
     fn recycle_bin_backend_reports_conditions_it_cannot_answer() {
         let mock = RecycleBinMock::new(false, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
-        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())));
+        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock.clone())), no_tags());
         let result = backend.create(
             &recycle_bin_base(),
             &SearchQuery::parse_omnibar_text("report content:needle"),
@@ -2682,7 +2922,7 @@ mod tests {
     #[test]
     fn recycle_bin_search_results_expose_shell_actions_for_restore() {
         let mock = RecycleBinMock::new(true, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
-        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock)));
+        let backend = RecycleBinSearchBackend::new(stub_resolver(Some(mock)), no_tags());
         let search_fs = backend
             .create(&recycle_bin_base(), &SearchQuery::new("report"))
             .unwrap();

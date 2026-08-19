@@ -39,7 +39,7 @@ pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<Stri
 pub fn canonical_url_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
     // 合成一覧の項目は、それ自身が完全なロケーション。
     if is_synthetic_listing(current) {
-        return Some(VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url());
+        return Some(synthetic_listing_key(path));
     }
     if current.is_shell() || is_section_listing(current) {
         return None;
@@ -136,6 +136,17 @@ pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option
         return Some(VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url());
     }
     canonical_url_of(current, name, path)
+}
+
+/// 合成一覧（`pinned://` / 検索結果 / `tag://{id}`）の 1 行の同一性キー。
+///
+/// 行が持つ `path` 自身が完全なロケーションなので、正規形へ均すだけ。
+///
+/// **検索結果の絞り込み（`tag:`, #1319）もここを通す。** 一覧のバッジ・付与メニューと
+/// 同じ値になることが要件で、別の式で組むと「バッジが出ているのに `tag:` で絞ると消える」
+/// という食い違いが起きる。
+pub fn synthetic_listing_key(path: &Path) -> String {
+    VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url()
 }
 
 /// **ロケーションそのもの**の同一性キー（#1319）。導けないなら `None`。

@@ -34,6 +34,16 @@ const KEY_MODIFIED_SINCE: &str = "modified_since";
 const KEY_CONTENT: &str = "content";
 /// 空フォルダー検索のキー（#941）。URL クエリのキー名と同一。
 const KEY_EMPTY: &str = "empty";
+/// タグ絞り込みのキー（#1319）。URL クエリのキー名と同一。
+///
+/// 値は**タグ名**で、ID ではない。`tag://{id}` が ID を載せるのは次回起動でも復元するからで
+/// （改名で迷子にならないため）、`search://` は復元しない**その場限りの条件**なので事情が違う。
+/// 名前で持つと、打った文法がそのままタブ名に現れる（`type:` / `after:` と同じ往復規約）。
+const KEY_TAG: &str = "tag";
+/// 1 つの `tag:` トークン内で複数のタグを並べる区切り。カンマ区切りは **OR**、トークンを
+/// 重ねると **AND**（`tag:a,b tag:c` ＝「a か b」かつ「c」）。GitHub の `label:` と同じ規約で、
+/// Files のカンマ区切り複数指定（#1341）もこの形で通る。
+const TAG_OR_SEPARATOR: char = ',';
 /// [`KEY_EMPTY`] に指定できる唯一の値。将来 `empty:files`（0 バイトファイル）等を足せるよう、
 /// 値を取る形にしておく（値が違えば条件なし扱い）。
 const EMPTY_VALUE_FOLDERS: &str = "folders";
@@ -112,6 +122,12 @@ pub struct SearchQuery {
     /// ファイルは一切現れない。「実質空」＝ファイルを 1 つも含まず、含むサブフォルダーが
     /// すべて実質空であること。判定には配下の再帰走査が必要なため infrastructure 層が担う。
     pub empty_folders: bool,
+    /// タグ絞り込み（#1319）。外側が **AND**、内側が **OR**（`tag:a,b tag:c` ＝
+    /// 「a か b」かつ「c」）。空なら絞らない。値はタグ**名**（生の入力のまま持つ）。
+    ///
+    /// 照合には付与表（[`TagStore`](crate::domain::tag::TagStore)）が要るため、判定は
+    /// infrastructure 層が担う（[`content`](Self::content) と同じ分担）。
+    pub tags: Vec<Vec<String>>,
 }
 
 impl SearchQuery {
@@ -131,6 +147,7 @@ impl SearchQuery {
             && self.modified_since.is_none()
             && self.content.is_empty()
             && !self.empty_folders
+            && self.tags.is_empty()
     }
 
     /// サーバーサイド検索 API（#1301）へ渡す**唯一の検索語**。条件が 1 語も無ければ `None`。
@@ -195,6 +212,14 @@ impl SearchQuery {
                         query.empty_folders = parse_empty(value);
                         continue;
                     }
+                    KEY_TAG => {
+                        // 空の値（`tag:`）や区切りだけ（`tag:,`）は条件なし扱い。空の群を
+                        // 積むと「どのタグにも一致しない」＝常に 0 件になる。
+                        if let Some(group) = parse_tag_group(value) {
+                            query.tags.push(group);
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -222,8 +247,25 @@ impl SearchQuery {
         if self.empty_folders {
             parts.push(format!("{KEY_EMPTY}:{EMPTY_VALUE_FOLDERS}"));
         }
+        for group in &self.tags {
+            parts.push(format!("{KEY_TAG}:{}", group.join(&TAG_OR_SEPARATOR.to_string())));
+        }
         parts.join(" ")
     }
+}
+
+/// `tag:` の値（`作業中,あとで読む`）を OR の群へ解釈する（#1319）。
+///
+/// 前後の空白を落とし、空の要素は捨てる。1 つも残らなければ `None`（条件なし扱い）——空の群を
+/// 積むと「どのタグにも一致しない」になり、`tag:` と打ち間違えただけで 0 件になる。
+/// URL クエリ側（`parser`）と共用する。
+pub fn parse_tag_group(value: &str) -> Option<Vec<String>> {
+    let names: Vec<String> = value
+        .split(TAG_OR_SEPARATOR)
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    (!names.is_empty()).then_some(names)
 }
 
 /// 前処理済みの照合器（[`SearchQuery::matcher`] で作る）。
@@ -277,6 +319,15 @@ impl SearchMatcher<'_> {
     /// それだけを候補にしたうえで [`Self::matches`] の条件を追加の AND として適用する。
     pub fn empty_folders_only(&self) -> bool {
         self.query.empty_folders
+    }
+
+    /// タグ条件（#1319）。外側が AND、内側が OR。空なら絞らない。
+    ///
+    /// [`matches`](Self::matches) では判定しない。項目 → 付与の照合には付与表と、項目から
+    /// 同一性キーを導く規則（`item_location` の単一ソース）が要り、どちらも domain には無い。
+    /// [`content_needle`](Self::content_needle) と同じく、条件を渡すところまでが役目。
+    pub fn required_tags(&self) -> &[Vec<String>] {
+        &self.query.tags
     }
 }
 
@@ -665,11 +716,55 @@ mod tests {
             "report type:rs after:2026-01-01 content:VirtualPath",
             "empty:folders",
             "tmp after:2026-01-01 empty:folders",
+            "tag:作業中",
+            "tag:作業中,あとで読む",
+            "report tag:作業中 tag:重要",
+            "report type:pdf tag:作業中,あとで読む",
         ] {
             let q = SearchQuery::parse_omnibar_text(text);
             assert_eq!(q.to_omnibar_text(), text, "round-trip failed for {text:?}");
             assert_eq!(SearchQuery::parse_omnibar_text(&q.to_omnibar_text()), q);
         }
+    }
+
+    // ===== タグ絞り込み（#1319） =====
+
+    /// カンマ区切りは **OR**、トークンを重ねると **AND**（GitHub の `label:` と同じ規約）。
+    #[test]
+    fn omnibar_text_parses_tag_tokens_as_and_of_ors() {
+        let q = SearchQuery::parse_omnibar_text("報告 tag:作業中,あとで読む tag:重要");
+        assert_eq!(q.term, "報告");
+        assert_eq!(
+            q.tags,
+            vec![
+                vec!["作業中".to_string(), "あとで読む".to_string()],
+                vec!["重要".to_string()],
+            ]
+        );
+    }
+
+    /// 空の値（`tag:`）や区切りだけ（`tag:,`）は条件なし扱い。空の群を積むと「どのタグにも
+    /// 一致しない」＝打ち間違えただけで 0 件になる。
+    #[test]
+    fn an_empty_tag_token_is_no_condition() {
+        for text in ["tag:", "tag:,", "tag: ,  ,"] {
+            let q = SearchQuery::parse_omnibar_text(text);
+            assert!(q.tags.is_empty(), "{text:?}");
+        }
+        // 名前の前後の空白は落とす。
+        assert_eq!(
+            SearchQuery::parse_omnibar_text("tag:作業中,,重要").tags,
+            vec![vec!["作業中".to_string(), "重要".to_string()]]
+        );
+    }
+
+    /// タグ条件だけの検索も「条件あり」。空扱いにすると走査そのものが打ち切られる。
+    #[test]
+    fn a_tag_condition_makes_the_query_non_empty() {
+        let q = SearchQuery::parse_omnibar_text("tag:作業中");
+        assert!(!q.is_empty());
+        // 照合器は条件を渡すところまでを担う（判定は infrastructure）。
+        assert_eq!(q.matcher().required_tags(), q.tags.as_slice());
     }
 
     #[test]

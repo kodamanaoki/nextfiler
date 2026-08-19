@@ -273,6 +273,14 @@ impl VirtualPathDisplay for VirtualPath {
                 if query.empty_folders {
                     url.push_str("&empty=folders");
                 }
+                // タグ（#1319）は群ごとに同じキーを繰り返す。カンマまで含めてエンコードし、
+                // 読む側は復号してから割る（名前に `&` や `=` が入っても境界が壊れない）。
+                for group in &query.tags {
+                    url.push_str(&format!(
+                        "&tag={}",
+                        urlencoding::encode(&group.join(","))
+                    ));
+                }
                 url
             }
             // タグ集約（#1318）。id は `t1` 形式の ASCII なのでエンコードは要らないが、
