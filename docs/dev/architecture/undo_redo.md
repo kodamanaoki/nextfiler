@@ -65,9 +65,10 @@ Application   JobManager (job_manager.rs)
   `BatchRename` や一括属性変更が「1 バッチ = 1 操作」を選んだのと同じ理由で不誠実になる。
   複数選択では 1 件ずつ独立に成否が決まるので、確定は完了時に `ForwardDuplicate` 文脈で行い、
   ジョブが報告した「実際に作れた `(複製元, 生成物)`」だけへ絞る（batch rename と同じ扱い）。
-- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開、および可逆条件を満たさなかった
-  copy/move）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が先頭にあるときの Undo は
-  「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
+- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開、可逆条件を満たさなかった
+  copy/move、および完全削除）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が先頭にある
+  ときの Undo は「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
+  **取り返しのつかない操作こそ、飛び越えさせてはいけない側**（#1758）。
 - **`SetAttributes` / `UpdateTimestamps`**（#939）は属性/タイムスタンプの一括変更を **1 ダイアログ適用 =
   1 操作**として記録する。旧値は投入前（UI スレッド、属性はキャッシュ済み `FileItem.attributes`、日時は
   `read_timestamps` / `last_modified`）に確定できるので投入時にレコードを組み立てるが、**確定は完了時**に
@@ -163,18 +164,27 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 属性/タイムスタンプ一括変更 | `with_job_manager_history` → `register_pending` | `ForwardBulkChange(record)` | `build_bulk_change_record` で**実際に適用できた分だけ**に絞って確定（成否を問わない, #939） |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
 | delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
-| 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 履歴に積まない（下記） |
+| 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 | 複製（#1427） | `handle_duplicate_name_resolved` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 
 完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
 （ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` は
-`TransferUndoInfo` を書かず、`submit_delete` も `ForwardDelete` を登録しないため、履歴には
-`Delete` レコードも `Opaque` も積まれない（`DELETE_ITEMS` は `is_recordable_mutation` の
-対象外）。取り消せない操作は履歴に見せないという方針。
+`TransferUndoInfo` を書かず、`submit_delete` も `ForwardDelete` を登録しない。そのため完了通知は
+どの pending にも該当せず、`Opaque`（記録のみ・Undo 不可）として履歴に積まれる（#1758）。
 
-ただしこの扱いになるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
+**`Opaque` すら積まないという扱いにはしない。** 履歴に何も残さないと、直後の `Z` が完全削除を
+飛び越えて**一つ前の無関係な操作**を取り消す——全操作を統一履歴に載せ、逆操作が定義済みのものだけ
+Undo 可能にするという #541 の柱に反する。取り消せないことは `Z` を押したときの
+「取り消せません」（`toast-undo-not-reversible`）で伝える。
+
+`DELETE_ITEMS` を `is_recordable_mutation` に含めても**二重記録にはならない**。文脈を登録しない
+削除ジョブは完全削除だけで、通常削除・Undo/Redo 由来の削除・仮想 move の元削除（#597）は
+いずれも pending 文脈を持ち、`apply_completion` が消費するためである。この前提（完全削除だけが
+文脈を持たない）は投入側の `submit_delete` を通すテストで固定してある。
+
+ただし完全削除として実行されるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
 （OneDrive / SharePoint / Box / Dropbox — 削除がサーバー側のごみ箱行き）では
 `delete_paths_inner` が通常削除へ倒すため、従来どおり `ForwardDelete` を登録する。
 なお登録はされるが、これらの FS の `delete_items` はごみ箱内パスを捕捉できず空 `Vec` を返すため、
@@ -190,9 +200,9 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 `UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。
 
 - どの pending にも該当せず（`apply_completion` が `false`）成功し、かつ変更系の非可逆操作
-  （copy/move/compress/extract）なら `record_opaque` で `Opaque` を積む。可逆系
-  （create/rename/delete/duplicate）と #939 の属性/タイムスタンプ一括変更は `Forward` 経由で実
-  レコードを記録するためここには含めない（含めると `record_opaque` と二重記録になる）。
+  （copy/move/compress/extract/完全削除）なら `record_opaque` で `Opaque` を積む。可逆系
+  （create/rename/duplicate、および文脈を持つ通常削除）と #939 の属性/タイムスタンプ一括変更は
+  `Forward` 経由で実レコードを記録するためここには含めない（含めると `record_opaque` と二重記録になる）。
 - 新規前向き操作が `undo_stack` に積まれると `redo_stack` をクリアする（標準的な undo セマンティクス）。
 - **失敗でも実ファイルが変わったとき**（完了済み項目あり／上書き／move 出所残存）は履歴の分岐
   破壊を防ぐために対応する。完了済みの可逆な部分集合があれば `build_partial_transfer_record` で
