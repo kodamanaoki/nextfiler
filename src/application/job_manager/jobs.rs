@@ -605,6 +605,10 @@ impl FileJob for DeleteJob {
         if self.permanent {
             // 恒久削除（#862）。ごみ箱内パスは生まれないため `transfer_undo` は書かず、
             // 呼び出し側（UI）も Undo 文脈を登録しない。
+            //
+            // グループ 1 が成功しグループ 2 が失敗すると、消えたものがあるのに履歴へ何も
+            // 載らない（完了通知の `Opaque` 記録も `success` 条件付き）。単一 FS でも同じ形が
+            // 起きており、直すのは #1764。ここは従来どおり最初の失敗で抜ける。
             for group in groups {
                 let (paths, names): (Vec<PathBuf>, Vec<String>) = group.items.into_iter().unzip();
                 group
@@ -628,9 +632,15 @@ impl FileJob for DeleteJob {
         // 返す（非可逆）。捕捉件数が全件に満たなければ非可逆として Undo 基盤（#563）へ載せる。
         //
         // **グループの途中で失敗しても、そこまでの実績を先に取り込む**（#1720）。`?` で先に
-        // 抜けると、実際に消えた項目が履歴へ載らず、直後の Undo が一つ前の無関係な操作を
-        // 取り消す。可変借用を閉じたクロージャでループを回し、結果を捕捉してから書く
-        // ——copy/move の `TransferUndoAccumulator::finish` と同じ形。
+        // 抜けると、実際に消えた項目を伝える手段が無くなる。可変借用を閉じたクロージャで
+        // ループを回し、結果を捕捉してから書く——copy/move の
+        // `TransferUndoAccumulator::finish` と同じ形。
+        //
+        // **現時点でこの実績を失敗経路で読む消費者はまだ居ない**（#1764）。
+        // `UndoState::apply_completion` の `ForwardDelete` 腕は `success` のときだけ積むので、
+        // 部分失敗した削除は履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
+        // ここで書くのはその材料——#1764 は消費側（と、FS ごとの取りこぼしを伝える
+        // `delete_items` の戻り値）を直す。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
         // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
         // 判定は投入側（`PendingDelete::from_sources`）にもあるが、二重に倒しておく

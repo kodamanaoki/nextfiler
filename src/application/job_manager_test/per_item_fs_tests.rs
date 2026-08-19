@@ -1015,8 +1015,10 @@ fn permanent_delete_job_groups_by_src_fs() {
 
 /// **グループの途中で失敗しても、そこまでに消えた分は `transfer_undo` に載ること**（#1720 の型）。
 ///
-/// ここを落とすと `undo_info.items` が空になり、実際には消えた項目が履歴へ載らない
-/// ——直後の `Z` が**一つ前の無関係な操作**を取り消す。
+/// ここを落とすと `undo_info.items` が空になり、実際に消えた項目を伝える手段が無くなる。
+/// **失敗経路でこれを読む消費者はまだ居ない**（`apply_completion` の `ForwardDelete` 腕は
+/// `success` のときだけ積む）——それを直すのは #1764 で、本テストが固定するのは
+/// 「材料がジョブ層で失われないこと」だけである。
 #[test]
 fn a_partially_failed_delete_still_records_what_was_trashed() {
     let fs_a_inner = MockFileSystem::new(vec![]);

@@ -157,10 +157,13 @@ pub struct JobContext<'a> {
 
 `DeleteJob` はグループごとに `delete_items` / `delete_items_permanently` を呼ぶ。**途中の
 グループで失敗しても、そこまでの実績（捕捉したごみ箱内パス）を `?` の前に `transfer_undo` へ
-書く**（#1720 の型。実績を捨てると、実際に消えた項目が履歴へ載らず直後の `Z` が一つ前の無関係な
-操作を取り消す）。出所 FS が複数なら全件捕捉できても `clean=false` にする——逆操作も再削除も
-単一 FS へ投げる形なので、可逆レコードには載せられない（投入側の `PendingDelete::from_sources`
-と二重に倒してある）。
+書く**（#1720 の型。実績を捨てると、実際に消えた項目を伝える手段が無くなる）。ただし
+**その実績を失敗経路で読む消費者はまだ無い**——`UndoState::apply_completion` の `ForwardDelete`
+腕は `success` のときだけ積むため、部分失敗した削除は履歴に載らない（#1764 が消費側と
+`delete_items` の戻り値を直す）。
+
+出所 FS が複数なら全件捕捉できても `clean=false` にする——逆操作も再削除も単一 FS へ投げる形
+なので、可逆レコードには載せられない（投入側の `PendingDelete::from_sources` と二重に倒してある）。
 
 転送（`CopyJob` / `MoveJob`）はグループ単位で次のいずれかへ振り分ける。
 
