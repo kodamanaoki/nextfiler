@@ -779,6 +779,19 @@ pub(crate) fn source_parent_dir(
     current_path: &VirtualPath,
     tree_selected: Option<&VirtualPath>,
 ) -> PathBuf {
+    source_parent_location(focused, current_path, tree_selected).fs_boundary_path()
+}
+
+/// 出所ディレクトリの**ロケーション**（#1319）。[`source_parent_dir`] はこれを FS 境界形へ
+/// 落としたもの。
+///
+/// タグの同一性キーは境界パスからは組めない——接続型 FS の境界形は `/home/alice` で、
+/// 正規 URL（`sftp://host/home/alice`）と別物だから。落とす前の値が要るのはそのため。
+pub(crate) fn source_parent_location(
+    focused: FocusedPane,
+    current_path: &VirtualPath,
+    tree_selected: Option<&VirtualPath>,
+) -> VirtualPath {
     match focused {
         FocusedPane::TreeView => tree_selected
             .and_then(|vp| vp.parent())
@@ -787,9 +800,8 @@ pub(crate) fn source_parent_dir(
             .filter(
                 |p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")),
             )
-            .map(|p| p.fs_boundary_path())
-            .unwrap_or_else(|| current_path.fs_boundary_path()),
-        FocusedPane::ListView => current_path.fs_boundary_path(),
+            .unwrap_or_else(|| current_path.clone()),
+        FocusedPane::ListView => current_path.clone(),
     }
 }
 

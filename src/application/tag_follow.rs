@@ -136,6 +136,34 @@ pub enum TagFollowPlan {
 }
 
 impl TagFollowPlan {
+    /// 転送の計画を、**ジョブへ渡すのと同じ項目列**から組む（#1319）。
+    ///
+    /// 出所キーも配置（`rel_dir`）もここでしか導かない。呼び出し側に組み立てさせると、
+    /// 同じ材料から 2 度導く形になって片方だけ更新し忘れる（#1645 で実際に踏んだ）。
+    ///
+    /// `src_listing` は出所項目が並んでいた一覧のロケーション。`None` の意味は
+    /// [`source_keys`] を参照。
+    pub fn from_transfer_sources(
+        is_move: bool,
+        sources: &[crate::domain::file_system::TransferSource],
+        dest_dir: VirtualPath,
+        src_listing: Option<&VirtualPath>,
+    ) -> Self {
+        Self::Transfer {
+            is_move,
+            dest_dir,
+            sources: source_keys(
+                src_listing,
+                sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
+            ),
+            rel_dirs: sources
+                .iter()
+                .filter(|s| !s.rel_dir.is_empty())
+                .map(|s| (s.path.clone(), s.rel_dir.clone()))
+                .collect(),
+        }
+    }
+
     /// 計画が 1 件も対象を持たないか。空なら登録しない（完了時の突き合わせが無駄になる）。
     pub fn is_empty(&self) -> bool {
         match self {
@@ -273,15 +301,24 @@ fn forget_subtree(store: &TagManager, keys: &[String], target: &str) -> Vec<TagK
 /// `entries` は `(FS 境界パス, 表示名)`。**ジョブへ渡すのと同じ項目列**から組むこと——
 /// 一覧の `FileItem` を別途引き直すと、同じ材料から 2 度導く形になり片方だけ古くなる（#1645）。
 /// キーを導けない項目（セクション見出しの配下など）は落ちる。
+///
+/// `current` が `None` なのは、アプリの一覧を経由しない出所（外部ドロップ・クリップボードの
+/// `CF_HDROP`）。項目パス自身をロケーションとして解釈する——これらはローカル物理パスなので、
+/// 一覧を通した場合と同じキーになる。
 pub fn source_keys<'a>(
-    current: &VirtualPath,
+    current: Option<&VirtualPath>,
     entries: impl IntoIterator<Item = (&'a Path, &'a str)>,
 ) -> HashMap<PathBuf, String> {
     entries
         .into_iter()
         .filter_map(|(path, name)| {
-            crate::application::navigator::identity_key_of(current, name, path)
-                .map(|key| (path.to_path_buf(), key))
+            let key = match current {
+                Some(listing) => {
+                    crate::application::navigator::identity_key_of(listing, name, path)?
+                }
+                None => VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url(),
+            };
+            Some((path.to_path_buf(), key))
         })
         .collect()
 }
@@ -543,7 +580,7 @@ mod tests {
     #[test]
     fn source_keys_follow_the_listings_own_rules() {
         let local = physical(r"C:\work");
-        let keys = source_keys(&local, [(Path::new(r"C:\work\a.txt"), "a.txt")]);
+        let keys = source_keys(Some(&local), [(Path::new(r"C:\work\a.txt"), "a.txt")]);
         assert_eq!(
             keys.get(Path::new(r"C:\work\a.txt")).map(String::as_str),
             Some(url(r"C:\work\a.txt").as_str())
@@ -551,7 +588,7 @@ mod tests {
 
         let aggregate = VirtualPath::from_string("tag://t1");
         let cross = source_keys(
-            &aggregate,
+            Some(&aggregate),
             [(Path::new("sftp://host/home/alice/a.txt"), "a.txt")],
         );
         // 合成一覧の行が持つのは正規 URL そのもの。往復で正規形（既定ポートの補完など）へ揃う。

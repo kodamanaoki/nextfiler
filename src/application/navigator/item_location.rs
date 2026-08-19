@@ -138,6 +138,28 @@ pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option
     canonical_url_of(current, name, path)
 }
 
+/// **ロケーションそのもの**の同一性キー（#1319）。導けないなら `None`。
+///
+/// 一覧の行ではなく場所が対象のとき——ツリーのノード（#1050 のその場改名）——に使う。
+/// 一覧の行と違って「どの一覧に居たか」は要らないが、フラット ID のクラウドだけは
+/// 正規 URL が祖先と表示名を連ねた形（`gdrive://root:Drive/abc:報告書`）なので、
+/// [`item_identity_key`] と同じく**末尾の ID だけ**へ落とす。
+pub fn location_identity_key(location: &VirtualPath) -> Option<String> {
+    let flat_id = match location {
+        VirtualPath::GoogleDrive { segments } => Some(("gdrive://", segments)),
+        VirtualPath::Box { segments } => Some(("box://", segments)),
+        _ => None,
+    };
+    if let Some((scheme, segments)) = flat_id {
+        let (id, _) = segments.last()?;
+        return Some(VirtualPath::from_string(&format!("{scheme}{id}")).to_canonical_url());
+    }
+    if location.is_shell() || is_section_listing(location) || is_synthetic_listing(location) {
+        return None;
+    }
+    Some(location.to_canonical_url())
+}
+
 /// 転送（コピー / 移動）で宛先に生まれた実体の**同一性キー**（#1319）。導けないなら `None`。
 ///
 /// `rel_dir` は階層再現（#1645）で宛先の下へ切ったセグメント列（空 ＝ 宛先直下）。
