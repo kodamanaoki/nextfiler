@@ -6721,4 +6721,198 @@ mod tests {
             );
         }
     }
+
+    // ===== 移動・リネームへのタグ追従（#1319） =====
+
+    /// タグを 1 つ定義して `key` へ付けた状態の `WindowState` を作る。
+    fn state_with_tagged(
+        key: &str,
+        existing: Vec<&str>,
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::application::tag_manager::TagManager>,
+        crate::domain::tag::TagId,
+    ) {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockFileSystem;
+
+        let mut state = create_test_state_with_fs(std::sync::Arc::new(MockFileSystem::new(existing)));
+        let store = std::sync::Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        store.assign(key, &tag);
+        state.ui.tags = TagState::new(store.clone());
+        (state, store, tag)
+    }
+
+    fn transfer_outcome(src: &str, dest: &str) -> crate::application::job_manager::TransferUndoInfo {
+        crate::application::job_manager::TransferUndoInfo {
+            items: vec![(PathBuf::from(src), PathBuf::from(dest))],
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+        }
+    }
+
+    /// 投入 → 完了 → `Z` の一巡で、タグが実体に付いていって戻ってくる。
+    ///
+    /// **投入側と完了側を通す**のが要点。純ロジック（`TagFollowPlan`）だけを検証すると、
+    /// 計画を登録し忘れても完了時に適用し忘れても緑のままになる。
+    #[test]
+    fn a_move_carries_its_tag_and_undo_brings_it_back() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let src_key = VirtualPath::from_string(r"C:\src\a.txt").to_canonical_url();
+        let dest_key = VirtualPath::from_string(r"D:\dst\a.txt").to_canonical_url();
+        // `Z` は逆操作の対象が実在することを確かめてから投入する（#561）。
+        let (mut state, store, tag) = state_with_tagged(&src_key, vec![r"D:\dst\a.txt"]);
+        let _rx = attach_listing_job_manager(&mut state);
+        let src_fs = state.services.file_system.clone();
+        // 宛先は別インスタンス＝FS 跨ぎの move。同一 FS の move が可逆になる条件は
+        // ごみ箱能力（`build_transfer_record`）で、モックはそれを持たない。
+        let dest_fs: std::sync::Arc<dyn crate::domain::FileSystem> = std::sync::Arc::new(
+            crate::tests::mocks::MockFileSystem::new(vec![r"D:\dst\a.txt"]),
+        );
+
+        let sources = TransferSource::all_from(
+            vec![PathBuf::from(r"C:\src\a.txt")],
+            vec!["a.txt".to_string()],
+            &src_fs,
+        );
+        let job = FileOperationController::submit_transfer(
+            &mut state,
+            true,
+            sources,
+            VirtualPath::from_string(r"D:\dst"),
+            dest_fs,
+            HWND(std::ptr::null_mut()),
+            Some(PathBuf::from(r"C:\src")),
+            Some(VirtualPath::from_string(r"C:\src")),
+        )
+        .expect("ジョブが採番される");
+
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            true,
+            Some(transfer_outcome(r"C:\src\a.txt", r"D:\dst\a.txt")),
+        );
+        assert!(store.tags_for(&src_key).is_empty(), "出所からは外れる");
+        assert_eq!(store.tags_for(&dest_key).len(), 1, "宛先へ付く");
+
+        // `Z`。逆操作ジョブの完了で、記録した実績が逆向きに当たる。
+        UndoController::perform_undo(&mut state, HWND(std::ptr::null_mut()));
+        let undo_job = *state
+            .ui
+            .undo
+            .pending
+            .keys()
+            .next()
+            .expect("逆操作ジョブが投入される");
+        UndoController::handle_completion(
+            &mut state,
+            undo_job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            true,
+            None,
+        );
+        assert_eq!(
+            store.tags_for(&src_key).first().map(|t| &t.id),
+            Some(&tag),
+            "Undo で出所へ戻る"
+        );
+        assert!(store.tags_for(&dest_key).is_empty());
+    }
+
+    /// 転送の追従は**実績**で確定する。投入した項目でも実績に現れなければ触らない。
+    #[test]
+    fn a_move_that_reports_no_outcome_leaves_the_tag_alone() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let src_key = VirtualPath::from_string(r"C:\src\a.txt").to_canonical_url();
+        let (mut state, store, _) = state_with_tagged(&src_key, vec![]);
+        let _rx = attach_listing_job_manager(&mut state);
+        let fs = state.services.file_system.clone();
+
+        let sources = TransferSource::all_from(
+            vec![PathBuf::from(r"C:\src\a.txt")],
+            vec!["a.txt".to_string()],
+            &fs,
+        );
+        let job = FileOperationController::submit_transfer(
+            &mut state,
+            true,
+            sources,
+            VirtualPath::from_string(r"D:\dst"),
+            fs,
+            HWND(std::ptr::null_mut()),
+            Some(PathBuf::from(r"C:\src")),
+            Some(VirtualPath::from_string(r"C:\src")),
+        )
+        .expect("ジョブが採番される");
+
+        UndoController::handle_completion(
+            &mut state,
+            job,
+            crate::application::job_manager::file_op::MOVE_ITEMS,
+            false,
+            None,
+        );
+        assert_eq!(store.tags_for(&src_key).len(), 1, "出所のタグはそのまま");
+        assert!(
+            store
+                .tags_for(&VirtualPath::from_string(r"D:\dst\a.txt").to_canonical_url())
+                .is_empty(),
+            "作られていない宛先へタグを移さない"
+        );
+    }
+
+    /// ごみ箱送りでは付与を落とさない（復元でタグが残っているべき）。恒久削除では落とす。
+    #[test]
+    fn only_the_permanent_delete_forgets_the_tag() {
+        use crate::domain::tag::TagStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        for permanent in [false, true] {
+            let key = VirtualPath::from_string(r"C:\a.txt").to_canonical_url();
+            let (mut state, store, _) = state_with_tagged(&key, vec![]);
+            let _rx = attach_listing_job_manager(&mut state);
+            let fs = state.services.file_system.clone();
+
+            FileOperationController::submit_delete(
+                &mut state,
+                vec![PathBuf::from(r"C:\a.txt")],
+                vec!["a.txt".to_string()],
+                fs,
+                HWND(std::ptr::null_mut()),
+                permanent,
+            );
+            let job = *state
+                .ui
+                .undo
+                .tag_follow
+                .keys()
+                .next()
+                .or_else(|| state.ui.undo.pending.keys().next())
+                .expect("ジョブが採番される");
+            UndoController::handle_completion(
+                &mut state,
+                job,
+                crate::application::job_manager::file_op::DELETE_ITEMS,
+                true,
+                None,
+            );
+
+            assert_eq!(
+                store.tags_for(&key).is_empty(),
+                permanent,
+                "permanent={permanent}"
+            );
+        }
+    }
 }
