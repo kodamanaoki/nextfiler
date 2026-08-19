@@ -1051,6 +1051,62 @@ fn a_partially_failed_delete_still_records_what_was_trashed() {
     assert!(!undo.clean, "失敗した削除は可逆にしない");
 }
 
+/// 恒久削除が**途中で失敗しても「失った」ことは伝わる**こと（#1757 / PR#1773 レビュー P1）。
+///
+/// 恒久削除にごみ箱内パスは生まれないので、`items` の空・非空では「消えた」を表せない。
+/// [`TransferUndoInfo::destroyed`] が立たないと、完了通知は `success == false` だけを見て
+/// 履歴に何も積まず、**戻せない形で消えているのに**直後の `Z` が一つ前の操作を取り消す。
+#[test]
+fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
+    let fs_a: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    let b1 = PathBuf::from("sftp://host/b1");
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    fs_b_inner.set_error(b1.clone(), "delete denied".to_string());
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (PathBuf::from("C:\\a\\1.txt"), "1.txt".into(), fs_a),
+            (b1, "b1".into(), fs_b),
+        ]),
+        hwnd: None,
+        permanent: true,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
+    let undo = undo.expect("失った実績は失敗でも載る");
+    assert!(undo.destroyed, "1 グループでも消えたら destroyed が立つ");
+    assert!(
+        undo.items.is_empty() && !undo.clean,
+        "恒久削除に復元の材料は無い"
+    );
+}
+
+/// 1 グループめで失敗した恒久削除は「失った」と言わないこと（実変更が無い）。
+#[test]
+fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
+    let a1 = PathBuf::from("C:\\a\\1.txt");
+    let inner = MockFileSystem::new(vec![]);
+    inner.set_error(a1.clone(), "delete denied".to_string());
+    let fs: Arc<dyn FileSystem> = Arc::new(inner);
+
+    let job = DeleteJob {
+        items: srcs(vec![(a1, "1.txt".into(), fs)]),
+        hwnd: None,
+        permanent: true,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err());
+    assert!(
+        undo.is_none_or(|u| !u.destroyed),
+        "1 件も消えていないなら destroyed は立たない"
+    );
+}
+
 /// 出所 FS が複数なら、**全件捕捉できても**可逆にしないこと（#1757）。
 ///
 /// 逆操作（`restore_items`）も再削除も 1 つの FS へ投げる形なので、複数 FS の削除は

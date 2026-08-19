@@ -171,6 +171,7 @@ search-result-name = 検索: {$term}
 tag-view-name = タグ: {$name}
 error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動できません
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
+error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
 
 # コマンドパレット（#42）のコマンド表示名

@@ -102,6 +102,7 @@ impl TransferUndoAccumulator {
             clean: self.clean,
             overwrote: self.overwrote,
             move_source_retained: self.move_source_retained,
+            destroyed: false,
         });
     }
 }
@@ -327,6 +328,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
         overwrote: false,
         move_source_retained: false,
+        destroyed: false,
     });
 }
 
@@ -343,6 +345,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         // 生成は上書きも move の出所残存も伴わない。
         overwrote: false,
         move_source_retained: false,
+        destroyed: false,
     });
 }
 
@@ -522,6 +525,7 @@ impl FileJob for BatchRenameJob {
             // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
             overwrote: false,
             move_source_retained: false,
+            destroyed: false,
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -603,44 +607,60 @@ impl FileJob for DeleteJob {
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let groups = group_by_src_fs(&self.items);
         if self.permanent {
-            // 恒久削除（#862）。ごみ箱内パスは生まれないため `transfer_undo` は書かず、
-            // 呼び出し側（UI）も Undo 文脈を登録しない。
+            // 恒久削除（#862）。ごみ箱内パスは生まれないため復元の材料は無く、呼び出し側（UI）も
+            // Undo 文脈を登録しない。
             //
-            // グループ 1 が成功しグループ 2 が失敗すると、消えたものがあるのに履歴へ何も
-            // 載らない（完了通知の `Opaque` 記録も `success` 条件付き）。単一 FS でも同じ形が
-            // 起きており、直すのは #1764。ここは従来どおり最初の失敗で抜ける。
-            for group in groups {
-                let (paths, names): (Vec<PathBuf>, Vec<String>) = group.items.into_iter().unzip();
-                group
-                    .fs
-                    .as_writable()
-                    .map(|w| {
-                        w.delete_items_permanently(
-                            &paths,
-                            Some(&names),
-                            self.hwnd,
-                            Some(ctx.progress),
-                            Some(ctx.cancellation_token),
-                        )
-                    })
-                    .unwrap_or_else(|| Err(unsupported_write_err()))?;
+            // **失っても「失った」ことは記録する**（#1757）。グループ 1 が成功しグループ 2 が
+            // 失敗すると、実体が戻せない形で消えているのに履歴へ何も載らず、直後の `Z` が
+            // 一つ前の無関係な操作を取り消す。`destroyed` を立てて完了通知へ運び、失敗でも
+            // `Opaque` が積まれるようにする（グループ内の部分失敗を伝えるのは #1764）。
+            let mut destroyed = false;
+            let result = (|| -> Result<(), AppError> {
+                for group in groups {
+                    let (paths, names): (Vec<PathBuf>, Vec<String>) =
+                        group.items.into_iter().unzip();
+                    group
+                        .fs
+                        .as_writable()
+                        .map(|w| {
+                            w.delete_items_permanently(
+                                &paths,
+                                Some(&names),
+                                self.hwnd,
+                                Some(ctx.progress),
+                                Some(ctx.cancellation_token),
+                            )
+                        })
+                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                    destroyed = true;
+                }
+                Ok(())
+            })();
+            if destroyed {
+                *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+                    // 復元の材料は無い（ごみ箱内パスが生まれない）ので `items` は空・`clean` は偽。
+                    items: Vec::new(),
+                    clean: false,
+                    overwrote: false,
+                    move_source_retained: false,
+                    destroyed: true,
+                });
             }
-            return Ok(());
+            return result;
         }
         // `delete_items` は削除したトップレベル項目ごとに `(元パス, ごみ箱内パス)` を返す。ごみ箱内
         // パスを捕捉できるローカル FS は全件を返し（可逆）、捕捉非対応の FS（クラウド等）は空 Vec を
         // 返す（非可逆）。捕捉件数が全件に満たなければ非可逆として Undo 基盤（#563）へ載せる。
         //
         // **グループの途中で失敗しても、そこまでの実績を先に取り込む**（#1720）。`?` で先に
-        // 抜けると、実際に消えた項目を伝える手段が無くなる。可変借用を閉じたクロージャで
-        // ループを回し、結果を捕捉してから書く——copy/move の
-        // `TransferUndoAccumulator::finish` と同じ形。
+        // 抜けると、実際に消えた項目が履歴へ載らず、直後の `Z` が一つ前の無関係な操作を
+        // 取り消す。可変借用を閉じたクロージャでループを回し、結果を捕捉してから書く
+        // ——copy/move の `TransferUndoAccumulator::finish` と同じ形。
         //
-        // **現時点でこの実績を失敗経路で読む消費者はまだ居ない**（#1764）。
-        // `UndoState::apply_completion` の `ForwardDelete` 腕は `success` のときだけ積むので、
-        // 部分失敗した削除は履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
-        // ここで書くのはその材料——#1764 は消費側（と、FS ごとの取りこぼしを伝える
-        // `delete_items` の戻り値）を直す。
+        // 失敗時にこれを消費するのは `UndoState::apply_completion` の `ForwardDelete` 腕で、
+        // 実績があれば `Opaque` を積む（#1757）。**グループ内での部分失敗は伝わらない**
+        // ——ローカルの `delete_items` は取りこぼしがあると `Err` を返し、消せた分を戻り値へ
+        // 載せない。そこを直すのは #1764（FS 実装全体へ波及する）。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
         // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
         // 判定は投入側（`PendingDelete::from_sources`）にもあるが、二重に倒しておく
@@ -678,6 +698,8 @@ impl FileJob for DeleteJob {
             // delete は上書き・move 出所残存いずれも無い（#544）。
             overwrote: false,
             move_source_retained: false,
+            // ごみ箱送りは戻せる（`items` が復元の材料）ので「失った」ではない。
+            destroyed: false,
         });
         result
     }
@@ -1038,6 +1060,7 @@ impl FileJob for DuplicateJob {
             // 複製は一意名を解決してから作るので上書きは起きず、move の出所残存とも無縁。
             overwrote: false,
             move_source_retained: false,
+            destroyed: false,
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

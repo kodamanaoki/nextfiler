@@ -698,6 +698,30 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
+        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
+        // 「ルートは削除できません」を出さないため（`handle_transfer_paths` と同じ順）。
+        if Self::selection_operation_items(state).is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        // ルート自体は削除できない（#1759）。ドライブ（`C:\`）に加え、クラウドサービスの
+        // ルート（ツリーの「Dropbox」ノード等）とセクション見出しも対象。**転送（#1164）に
+        // 入れた同じ門番を削除にも置く**——ここで止めないと FS へ「親のないパス」がそのまま
+        // 渡り、生の API エラーになる。
+        //
+        // 一覧側で露見していなかったのは疑似ルート一覧（`drives://` 等）のカレント FS が
+        // 読み取り専用で `writable_or_warn` が止めていたからで、**対象がルートだからでは
+        // ない**（＝偶然）。横断集約一覧（`tag://{id}`）の行は項目ごとに実 FS を引くので
+        // その偶然が効かず、ルートを指すキーがあれば実 FS の削除 API まで届く。
+        if Self::selection_contains_root(state) {
+            state.services.dialog_service.show_error_message(
+                Some(window),
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-root-not-deletable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         let Some(sources) = Self::selection_transfer_sources(state, TransferPlacement::Flat) else {
             LayoutController::restore_focus(state);
             return;
@@ -5685,6 +5709,82 @@ mod tests {
         }
     }
 
+    /// **ルートが 1 件でも混ざれば削除を拒否する**（#1759 / PR#1773 レビュー P1）。
+    ///
+    /// 転送（#1164）に入れた `selection_contains_root` を削除にも置いた。一覧側で露見して
+    /// いなかったのは疑似ルート一覧のカレント FS が読み取り専用だったから＝**偶然**で、
+    /// 横断集約一覧の行は項目ごとに実 FS を引くのでその偶然が効かない。
+    ///
+    /// **確認ダイアログより前**に返ること（通すと「削除しますか」に答えた後で FS へ
+    /// 「親のないパス」が渡り、生の API エラーになる）。
+    #[test]
+    fn a_selection_containing_a_root_is_refused_before_the_confirm_dialog() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        for permanent in [false, true] {
+            let local = Arc::new(MockFileSystem::new(vec![]));
+            let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+                local,
+                VirtualPath::from_string("tag://t1"),
+                // 通常のファイルとドライブルートが同居する選択。
+                &[LOCAL_PIN, "C:\\"],
+                None,
+            );
+            let _rx = attach_listing_job_manager(&mut state);
+            dialogs.push_delete_confirm_result(true);
+
+            if permanent {
+                FileOperationController::handle_delete_paths_permanently(
+                    &mut state,
+                    HWND::default(),
+                );
+            } else {
+                FileOperationController::handle_delete_paths(&mut state, HWND::default());
+            }
+
+            assert!(
+                dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+                "ルートが混ざれば確認ダイアログを開かない (permanent={permanent})"
+            );
+            assert!(
+                state.ui.undo.pending.is_empty(),
+                "削除ジョブも投入されない (permanent={permanent})"
+            );
+            assert!(
+                !dialogs.error_calls.lock().unwrap().is_empty(),
+                "案内は出す（無反応にしない） (permanent={permanent})"
+            );
+        }
+    }
+
+    /// 空の選択に「ルートは削除できません」を出さないこと（#1759。判定の順序）。
+    ///
+    /// ルート判定を空選択の確認より前に置くと、`..` にカーソルがあるだけの状態で `Delete` を
+    /// 押しただけで案内が出る。
+    #[test]
+    fn an_empty_selection_does_not_raise_the_root_warning() {
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let local = Arc::new(MockFileSystem::new(vec![]));
+        let (mut state, dialogs) = cross_fs_source_state_observing_dialogs(
+            local,
+            VirtualPath::from_string("tag://t1"),
+            &[],
+            None,
+        );
+
+        FileOperationController::handle_delete_paths(&mut state, HWND::default());
+
+        assert!(
+            dialogs.error_calls.lock().unwrap().is_empty(),
+            "空の選択では案内を出さず黙って戻る"
+        );
+        assert!(dialogs.delete_confirm_names.lock().unwrap().is_empty());
+    }
+
     /// 横断集約一覧の削除で、**1 件でも書き込み不可なら選択全体を拒否する**（#1757）。
     ///
     /// 規則は移動（`sources_writable_or_warn`）と同じ。「消せる項目だけ消す」にすると、利用者が
@@ -6062,6 +6162,8 @@ mod tests {
             clean: moved > 0,
             overwrote: false,
             move_source_retained,
+            // 転送は「戻せない形で失う」操作ではない（#1757）。
+            destroyed: false,
         }
     }
 
