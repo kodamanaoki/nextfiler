@@ -167,7 +167,9 @@ omnibar-mark-placeholder = マークするパターン (*.txt)
 breadcrumb-flyout-empty = サブフォルダーはありません
 breadcrumb-flyout-truncated = 他 {$count} 件は表示していません
 search-result-name = 検索: {$term}
-error-transfer-into-search = 検索結果へはコピー/移動できません
+# タグ集約ビュー（tag://{id}, #1318）のタブ名／パンくず表示。
+tag-view-name = タグ: {$name}
+error-transfer-into-view = 検索結果やタグの一覧へはコピー/移動できません
 error-root-not-transferable = ドライブやクラウドサービスのルートはコピーまたは移動できません
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
 
@@ -1137,6 +1139,7 @@ shell-recycle-bin = ごみ箱
 # ツリービューノードのラベル
 tree-home = ホーム
 tree-section-pinned = ピン留め
+tree-section-tags = タグ
 tree-section-drives = ドライブ
 tree-section-cloud = クラウドドライブ
 tree-section-wsl = WSL

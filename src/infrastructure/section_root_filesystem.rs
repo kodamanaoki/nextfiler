@@ -97,13 +97,15 @@ mod tests {
     use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
     use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
     use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+    use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
 
     /// 本 FS を使う実セクションの疑似ルート（表示順）。実装は完全に共通なので、ガードは
     /// **実際に配線される定数**を差し替えて同じ検査を回す（リテラル手打ち 1 本だと、
     /// `drives://` に固有の綴りへ依存した実装へ退行しても気づけない）。
-    const SECTION_ROOTS: [&str; 4] = [
+    const SECTION_ROOTS: [&str; 5] = [
         PINNED_ROOT_PATH,
+        TAG_ROOT_PATH,
         DRIVES_ROOT_PATH,
         CLOUD_ROOT_PATH,
         WSL_ROOT_PATH,
@@ -169,6 +171,9 @@ mod tests {
                 // 自ルートを接頭辞に持つパス。判定を前方一致へ緩めると通ってしまう。
                 format!("{root}sub"),
                 format!("{root}\\sub"),
+                // 「タグ」見出しの子は `tag://{id}` という**別の合成ビュー**（#1318）。
+                // 見出しの疑似 FS が引き受けると、集約の中身を見出しの一覧として返す。
+                format!("{TAG_ROOT_PATH}t1"),
                 // 空パス（判定を「ルートで始まる」等にした場合の抜け道）。
                 String::new(),
             ];

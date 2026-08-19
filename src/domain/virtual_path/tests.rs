@@ -2253,6 +2253,23 @@ round_trip_table! {
             "search://?base=search%3A%2F%2Ffile%3A%2F%2F%2FC%3A%2FUsers%2Ffoo%3Fq%3Dreport&q=draft",
         ),
     ],
+    TagQuery: VirtualPath::TagQuery { .. } => [
+        rt(
+            "tag_query",
+            VirtualPath::TagQuery { id: "t1".into() },
+            "tag://t1",
+        ),
+        // 手編集された `tags.toml` 由来の任意の id も往復する。**エンコードしない**のが
+        // 要点で、書き出し側でエスケープすると `from_string`（生の rest をそのまま id に
+        // する）と食い違って戻らなくなる（#1318）。
+        rt(
+            "tag_query_non_ascii_id",
+            VirtualPath::TagQuery {
+                id: "作業中 2024".into(),
+            },
+            "tag://作業中 2024",
+        ),
+    ],
 }
 
 fn search_of(base: VirtualPath, query: super::SearchQuery) -> VirtualPath {

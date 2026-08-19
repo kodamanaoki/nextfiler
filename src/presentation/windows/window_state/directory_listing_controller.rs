@@ -135,10 +135,13 @@ impl DirectoryListingController {
         saved_group: Option<SortRole>,
         decorators: RowDecorators,
     ) -> Box<dyn ItemModel> {
-        // 「場所」列を出すのは検索結果か否かだけで決まる（#1303）。基底が実体パスを持つか
-        // （＝ローカルか）は見ない——所在の値は列挙側が項目へ載せて来るので、クラウド基底でも
-        // そのまま出せる。
-        let mut model = FileItemModel::with_location(items, path.search_base().is_some());
+        // 「場所」列を出すのは**実体を持たない合成ビュー**（検索結果 #482 / タグ集約 #1318）か
+        // 否かだけで決まる（#1303）。基底が実体パスを持つか（＝ローカルか）は見ない——所在の
+        // 値は列挙側が項目へ載せて来るので、クラウド基底でもそのまま出せる。
+        //
+        // 検索の所在は起点からの相対、タグ集約の所在は絶対だが、列としては同じ「どこにあるか」
+        // で、表示側は載っている値を出すだけ（`file_item_roles`）。
+        let mut model = FileItemModel::with_location(items, path.is_synthetic_view());
         if let Some((role, descending)) = saved_sort {
             // presorted は Name 昇順表示順。既定（Name 昇順）と一致するなら再ソート不要。
             let is_default_order = role == SortRole::Name && !descending;
@@ -601,8 +604,8 @@ impl DirectoryListingController {
                     SelectionStrategy::Restore(restore)
                 };
 
-                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
-                DirectoryListingController::apply_cloud_section_icons(tab);
+                // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
+                DirectoryListingController::apply_section_listing_icons(tab);
 
                 if let SelectionStrategy::TempIndex(_) = strategy {
                     tab.temp_focused_index = None;
@@ -686,21 +689,24 @@ impl DirectoryListingController {
         Ok(())
     }
 
-    /// クラウドセクション（`cloud://`, #656）の一覧に各サービスの SVG アイコンを適用する。
-    /// 疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと同じ SVG を
-    /// 行アイコンとして直接設定する（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
-    fn apply_cloud_section_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
-        if !crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path()) {
-            return;
-        }
+    /// セクション見出しの一覧（クラウド `cloud://` #656 / タグ `tag://` #1318）に、行アイコンの
+    /// SVG を直接適用する。疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと
+    /// 同じ SVG を当てる（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
+    ///
+    /// どの行にどのリソースを当てるかは
+    /// [`section_listing_svg_id`](crate::presentation::utils::section_listing_svg_id) が唯一の
+    /// 決定点で、解決層の除外判定と同じ答えを見る。
+    fn apply_section_listing_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
+        let current = tab.navigator.get_current_path().clone();
         let Some(lv) = &tab.list_view else {
             return;
         };
         let mut targets: Vec<(usize, u16)> = Vec::new();
         lv.for_each_item(&mut |_i, stable_id, item| {
-            if let Some(res_id) =
-                crate::application::navigator::service_svg_id(&item.path.to_string_lossy())
-            {
+            if let Some(res_id) = crate::presentation::utils::section_listing_svg_id(
+                &current,
+                &item.path.to_string_lossy(),
+            ) {
                 targets.push((stable_id, res_id));
             }
         });
@@ -1008,8 +1014,8 @@ impl DirectoryListingController {
                     decorators,
                 );
                 lv.set_model(model);
-                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
-                DirectoryListingController::apply_cloud_section_icons(tab);
+                // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
+                DirectoryListingController::apply_section_listing_icons(tab);
             }
             return;
         }

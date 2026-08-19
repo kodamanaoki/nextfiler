@@ -35,8 +35,10 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
 }
 
 /// ビューの 1 行から、解決層へ登録する [`RoleItem`](crate::application::roles_updater::RoleItem)
-/// を作る。クラウドセクション（`cloud://`, #656）のサービス項目は SVG アイコン適用済みなので
-/// `None`（解決対象外。フォルダーアイコンで上書きされるのを防ぐ）。
+/// を作る。セクション見出しの一覧（クラウド `cloud://` #656 / タグ `tag://` #1318）の行は
+/// SVG アイコン適用済みなので `None`（解決対象外。フォルダーアイコンで上書きされるのを防ぐ）。
+/// 対象の判定は表示側と同じ
+/// [`section_listing_svg_id`](crate::presentation::utils::section_listing_svg_id)。
 ///
 /// 列挙完了時の全件 seed（[`RolesController::seed_role_items_for_pane`]）とストリーミング後続
 /// バッチの追記（[`RolesController::append_role_items_for_pane`]）が**同じ規則で登録する**ための
@@ -48,11 +50,11 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
 fn build_role_item(
     stable_id: usize,
     item: &crate::domain::FileItem,
-    is_cloud_section: bool,
+    current: &crate::domain::virtual_path::VirtualPath,
     thumb_size: i32,
 ) -> Option<crate::application::roles_updater::RoleItem> {
     let path_str = item.path.to_string_lossy();
-    if is_cloud_section && crate::application::navigator::service_svg_id(&path_str).is_some() {
+    if crate::presentation::utils::section_listing_svg_id(current, &path_str).is_some() {
         return None;
     }
     let is_virtual = resolves_as_virtual(&item.path);
@@ -292,13 +294,12 @@ impl RolesController {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let tab = pane.active_tab();
         let view_id = tab.view_id;
-        let is_cloud_section =
-            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
+        let current = tab.navigator.get_current_path().clone();
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
         let mut viewport = crate::application::roles_updater::ViewportRange::default();
         if let Some(lv) = tab.list_view.as_ref() {
             lv.for_each_item(&mut |_i, stable_id, item| {
-                if let Some(role) = build_role_item(stable_id, item, is_cloud_section, thumb_size) {
+                if let Some(role) = build_role_item(stable_id, item, &current, thumb_size) {
                     role_items.push(role);
                 }
             });
@@ -328,8 +329,7 @@ impl RolesController {
         };
         let tab = pane.active_tab();
         let view_id = tab.view_id;
-        let is_cloud_section =
-            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
+        let current = tab.navigator.get_current_path().clone();
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
@@ -342,7 +342,7 @@ impl RolesController {
                 continue;
             };
             let stable_id = lv.stable_id(i).unwrap_or(i);
-            if let Some(role) = build_role_item(stable_id, &item, is_cloud_section, thumb_size) {
+            if let Some(role) = build_role_item(stable_id, &item, &current, thumb_size) {
                 appended.push((i, role));
             }
         }

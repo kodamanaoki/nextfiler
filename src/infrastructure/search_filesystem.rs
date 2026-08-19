@@ -35,7 +35,8 @@ use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, RelativeLocation,
     ShellActionFileSystem, VecSink, WritableFileSystem,
 };
-use crate::domain::search_backend::{SearchBackendProvider, SearchBaseResolver};
+use crate::domain::fs_resolver::LocationFileSystemResolver;
+use crate::domain::search_backend::SearchBackendProvider;
 use crate::domain::virtual_path::{
     SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
@@ -569,11 +570,11 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
 ///   時点（`create` の中）で、条件を黙って落とさずに [`AppError::SearchUnsupported`] を返す。
 pub struct CloudSearchBackend {
     /// 基底 `VirtualPath` を、認証済みのクラウド FS へ解決する入口。
-    resolver: Arc<dyn SearchBaseResolver>,
+    resolver: Arc<dyn LocationFileSystemResolver>,
 }
 
 impl CloudSearchBackend {
-    pub fn new(resolver: Arc<dyn SearchBaseResolver>) -> Self {
+    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>) -> Self {
         Self { resolver }
     }
 }
@@ -599,7 +600,7 @@ impl SearchBackendProvider for CloudSearchBackend {
         }
         // 未ログイン・未設定ならここで、そのフォルダーへ直接ナビゲートしたときと同じ
         // エラーが返る（認証誘導の見え方を既存経路に合わせる）。
-        let base_fs = self.resolver.resolve_base(base)?;
+        let base_fs = self.resolver.resolve_location(base)?;
         // 検索の起点は FS 境界の表記（URL 系は URL、フラット id 系は裸 id）。走査でも
         // サーバーサイド検索でも、基底 FS が読める形はこの 1 つ。ここを正規 URL にすると
         // 実在しない id を引くことになり、型は通るのに結果が静かに 0 件になる。
@@ -652,11 +653,11 @@ impl SearchBackendProvider for CloudSearchBackend {
 /// 理由を返す——ごみ箱では走査という代替手段が無いため。
 pub struct RecycleBinSearchBackend {
     /// 基底 `VirtualPath` を、それを読める FS（`ShellFileSystem`）へ解決する入口。
-    resolver: Arc<dyn SearchBaseResolver>,
+    resolver: Arc<dyn LocationFileSystemResolver>,
 }
 
 impl RecycleBinSearchBackend {
-    pub fn new(resolver: Arc<dyn SearchBaseResolver>) -> Self {
+    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>) -> Self {
         Self { resolver }
     }
 }
@@ -702,7 +703,7 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
                 .into(),
             ));
         }
-        let base_fs = self.resolver.resolve_base(base)?;
+        let base_fs = self.resolver.resolve_location(base)?;
         // シェルの解析名（`::{645FF040-…}`）。ごみ箱は URL 化せずこの形のまま
         // `SHCreateItemFromParsingName` へ渡る。
         let base_path = base.to_fs_path();
@@ -735,7 +736,7 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
 /// 末尾に置く。
 pub fn build_search_backends(
     local_fs: Arc<dyn FileSystem>,
-    base_resolver: Arc<dyn SearchBaseResolver>,
+    base_resolver: Arc<dyn LocationFileSystemResolver>,
 ) -> Vec<Arc<dyn SearchBackendProvider>> {
     vec![
         Arc::new(RecycleBinSearchBackend::new(base_resolver.clone())),
@@ -1499,15 +1500,15 @@ mod tests {
 
     // ─── クラウド基底の検索（#652）─────────────────────────────────────────
 
-    /// テスト用の [`SearchBaseResolver`]。`fs` が `None` なら未ログイン相当のエラーを返す。
+    /// テスト用の [`LocationFileSystemResolver`]。`fs` が `None` なら未ログイン相当のエラーを返す。
     /// 要求された base を記録するので、「何を解決しに行ったか」まで固定できる。
     struct StubBaseResolver {
         fs: Option<Arc<dyn FileSystem>>,
         seen: std::sync::Mutex<Vec<String>>,
     }
 
-    impl SearchBaseResolver for StubBaseResolver {
-        fn resolve_base(&self, base: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+    impl LocationFileSystemResolver for StubBaseResolver {
+        fn resolve_location(&self, base: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
             self.seen.lock().unwrap().push(base.to_string_lossy());
             match &self.fs {
                 Some(fs) => Ok(fs.clone()),

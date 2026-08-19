@@ -27,6 +27,7 @@ use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_driv
 use crate::infrastructure::home_root_filesystem::{HOME_ROOT_PATH, build_home_children};
 use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
 use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
+use crate::infrastructure::tag_aggregate_filesystem::{TAG_ROOT_PATH, build_tag_children};
 use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, build_wsl_children};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,7 +81,7 @@ pub struct SchemeDescriptor {
     pub requires_login: bool,
 }
 
-/// セクション見出し（表示順: ピン留め→ドライブ→クラウドドライブ→WSL）＋クラウドサービス
+/// セクション見出し（表示順: ピン留め→タグ→ドライブ→クラウドドライブ→WSL）＋クラウドサービス
 /// （SharePoint→OneDrive→Google Drive→Dropbox→Box）の統合定義列。**唯一の記述子ソース**。
 ///
 /// スキーム／サービスの追加・変更はここ 1 箇所で完結する（ルート解決・ツリー展開・見出し名・
@@ -123,6 +124,35 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
                     PINNED_ROOT_PATH,
                     || crate::fl!("tree-section-pinned"),
                     Box::new(move || build_pinned_children(&manager)),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        // タグ（#1318）。ピン留めの直後＝「場所に依らない整理軸」を上に、実在の入れ物
+        // （ドライブ・クラウド・WSL）を下に置く並び。子は登録済みタグで、行き先は
+        // `tag://{id}`（そこから先は `TagAggregateFileSystem` が受ける）。
+        //
+        // **タグが 0 件でも見出しは出す**（`build_tag_children` が空を返すだけ）。ピン留めと
+        // 同じ扱いで、`cloud://` / `wsl://` が空のとき消えるのとは意味が違う——あちらは
+        // 「使える構成が無い」、こちらは「まだ使っていない」。設定 `[tags] enabled = false`
+        // での非表示は presentation 層（ツリー構築）が判断する。
+        SchemeDescriptor {
+            root_path: TAG_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-tags"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            make_fs: Some(|_local_fs, cloud_fs| {
+                let store = cloud_fs.tag_manager();
+                Arc::new(SectionRootFileSystem::new(
+                    TAG_ROOT_PATH,
+                    || crate::fl!("tree-section-tags"),
+                    Box::new(move || build_tag_children(&store)),
                 ))
             }),
             is_cloud: false,
@@ -634,14 +664,21 @@ mod tests {
         assert!(section_spec_for("C:\\").is_none());
     }
 
-    /// セクション見出しは表示順（ピン留め→ドライブ→クラウドドライブ→WSL）で射影される。
+    /// セクション見出しは表示順（ピン留め→タグ→ドライブ→クラウドドライブ→WSL）で射影される。
     /// 件数だけを見ていると、追加したセクションが末尾以外へ紛れ込んでも気づけない。
     #[test]
     fn test_section_specs_are_in_display_order() {
         let roots: Vec<_> = section_specs().iter().map(|s| s.root_path).collect();
         assert_eq!(
             roots,
-            vec!["home://", "pinned://", "drives://", "cloud://", "wsl://"]
+            vec![
+                "home://",
+                "pinned://",
+                "tag://",
+                "drives://",
+                "cloud://",
+                "wsl://"
+            ]
         );
     }
 
@@ -967,7 +1004,7 @@ mod tests {
             .into_iter()
             .filter(|d| d.kind == SchemeKind::Section)
             .collect();
-        assert_eq!(sections.len(), 5, "セクションの増減時はガード対象も見直す");
+        assert_eq!(sections.len(), 6, "セクションの増減時はガード対象も見直す");
 
         for d in &sections {
             let make_fs = d.make_fs.expect("セクションは make_fs を持つ");
@@ -990,6 +1027,10 @@ mod tests {
                 "gdrive://root".to_string(),
                 format!("{root}sub"),
             ];
+            // 「タグ」見出しの配下は `tag://{id}` という**別の合成ビュー**（#1318）。見出しの
+            // 疑似 FS がこれを引き受けると、集約の中身を見出しの一覧として返してしまう。
+            // 他の見出しにとっても管轄外なので、全セクションで同じ検査を回す。
+            non_roots.push(format!("{TAG_ROOT_PATH}t1"));
             non_roots.extend(
                 sections
                     .iter()

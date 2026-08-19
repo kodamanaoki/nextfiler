@@ -1,0 +1,693 @@
+//! タグの横断集約（`tag://{id}`）を供給する読み取り専用の疑似 FS（#1318）。
+//!
+//! ツリーの「タグ」セクションからタグを選ぶと、そのタグが付いた**あらゆる場所の実体**が
+//! 1 つの一覧に並ぶ。付与表（[`TagManager`]）が持つのはアイテムの正規 URL（#1317）なので、
+//! ここはそれを [`VirtualPath::from_string`] で復元し、**項目ごとに出所 FS を解決して**
+//! `get_item` で実体を引く。
+//!
+//! # `pinned://` との違い
+//!
+//! 「タグ」セクション見出し（`tag://`）そのものは `pinned://` と同型で、
+//! [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) に
+//! [`build_tag_children`] を注げば済む。違うのは**その子**——ピンの子は行き先が実体
+//! フォルダーで終わるが、タグの子は `tag://{id}` という**もう 1 段の合成ビュー**になる。
+//! この 1 段のために本モジュールがある。
+//!
+//! また `build_pinned_children` は全項目を `FileType::Directory` 固定・サイズ 0 で返す
+//! （ピンはフォルダーだけなので成り立つ）。タグはファイルが主対象なので、種別・サイズ・
+//! 日時を実体から埋めなければ一覧として使えない。**保存はしない**——`tags.toml` に写した
+//! 値は別プロセスの更新で古くなり、画面が嘘をつく。そもそも「実体が消えたキーは列挙から
+//! 落とす」という要件が `get_item` を要求するので、写しても往復は減らない。
+//!
+//! # path 引数のディスパッチ規約
+//!
+//! [`SearchFileSystem`](crate::infrastructure::search_filesystem) と同じ形をとる。渡された
+//! パスが**自分の集約ロケーション**（`tag://{id}`）なら合成応答、それ以外（結果項目の実体
+//! パス）は**その項目自身の FS へ委譲**する。委譲しないと「任意のパスに集約全体を返す」
+//! ことになり、再帰列挙（`collect_directory`）が無限再帰する。
+//!
+//! 違いは委譲先で、あちらは基底 FS 1 つ、こちらは**パスごとに解決**する
+//! （[`LocationFileSystemResolver`]）。タグの一覧はローカルとクラウドが同居する。
+//!
+//! # 能力アクセサを持たない理由
+//!
+//! `as_writable()` / `as_shell_actionable()` などは**引数にパスを取らない**。項目ごとに
+//! FS が違う一覧では、どの FS の能力を返せばよいか決めようがない——先頭項目の FS を返せば、
+//! 2 件目以降が黙って別の FS の実装で処理される。したがってすべて `None`（既定）にし、
+//! 項目ごとの解決が要る操作は**呼び出し側で**行う:
+//!
+//! - コピー / 移動 … `is_cross_fs_listing` の経路（#1644）が項目ごとに FS を解決する。
+//! - 開く（実行・外部オープン）… `FileExecuteController` が同じ判定で項目の FS を引く。
+//! - 削除 … FS 横断削除の器がまだ無い（#1757）。`as_writable()` が `None` なので、
+//!   読み取り専用の場所として通常のガードが弾く。
+//!
+//! 集約ビュー「への」貼り付け・新規作成は、実体を持たない場所なので presentation 層が
+//! 事前に拒否する（`has_real_dest`）。
+
+use crate::application::tag_manager::TagManager;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink, RelativeLocation};
+use crate::domain::fs_resolver::LocationFileSystemResolver;
+use crate::domain::tag::{TagId, TagStore};
+use crate::domain::virtual_path::{TAG_URL_PREFIX, VirtualPath};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 「タグ」セクション見出しの疑似パス。スキーム接頭辞（domain の単一定義）そのもの。
+///
+/// `pinned://` 等と違って**別の綴りを作らない**のは、集約ロケーション `tag://{id}` と
+/// 同じスキームで階層を表すため（詳細は [`TAG_URL_PREFIX`]）。
+pub const TAG_ROOT_PATH: &str = TAG_URL_PREFIX;
+
+/// 一度に sink へ流す件数。クラウドの項目は 1 件につき 1 往復かかるので、全件そろうまで
+/// 待たずに届いた分から一覧へ出す（#533 のストリーミング列挙と同じ契約）。
+const BATCH_SIZE: usize = 32;
+
+/// 「タグ」セクション（`tag://`）直下の項目＝定義済みタグを表示順（作成順）で構築する。
+///
+/// 行き先は `tag://{id}`。**名前ではなく ID を載せる**のは、改名で行き先が変わらない
+/// ようにするため（#1317 が付与表を ID 参照にしたのと同じ理由）——タブや履歴に残った
+/// ロケーションが、タグを改名しただけで迷子にならない。
+pub fn build_tag_children(store: &Option<Arc<TagManager>>) -> Vec<FileItem> {
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    store
+        .tags()
+        .into_iter()
+        .map(|tag| {
+            FileItem::new(
+                tag.name,
+                PathBuf::from(tag_location(&tag.id)),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        })
+        .collect()
+}
+
+/// タグ 1 件の集約ロケーション文字列（`tag://{id}`）。
+fn tag_location(id: &TagId) -> String {
+    format!("{TAG_URL_PREFIX}{id}")
+}
+
+/// 「場所」列（#1303）の区切り文字を、その項目の出所で決める。
+///
+/// バックスラッシュの世界は物理パスとアーカイブ内部パスだけで、残り（URL 系クラウド・
+/// SFTP / FTP / WebDAV / S3）は `/`。**どちらも名前に区切りを含められない**ので、
+/// [`RelativeLocation::from_joined`] で割り戻してよい（フォルダー名に `/` を置ける
+/// Google Drive / Box は、そもそも所在を出さない——[`item_location_of`] 参照）。
+fn location_separator(vpath: &VirtualPath) -> char {
+    match vpath {
+        VirtualPath::Physical(_) | VirtualPath::Archive { .. } => '\\',
+        _ => '/',
+    }
+}
+
+/// 項目の「場所」＝親ロケーションの表示（#1303 / #1318）。導出できないものは `None`。
+///
+/// 検索結果の所在が**起点からの相対**なのに対し、タグ集約の所在は**絶対**になる。起点が
+/// 無いのだから相対にしようがなく、`C:\work\docs` の `docs` だけを見せても、別ドライブの
+/// 同名フォルダーと区別が付かない。
+///
+/// # フラット ID のクラウドでは出さない
+///
+/// タグの付与キーは Google Drive / Box では**その項目自身の不透明 ID**（#1317）で、親は
+/// 入っていない。所在を出すには 1 件ごとに追加の API 往復が要るうえ、`2024/Q1` のように
+/// 名前へ区切りを置けるので割り戻しも成り立たない（#1645）。空欄にする。
+fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
+    if vpath.is_id_based() {
+        return None;
+    }
+    let parent = vpath.parent()?;
+    RelativeLocation::from_joined(&parent.address_bar_path(), location_separator(vpath))
+}
+
+/// 1 つのタグに付いたアイテムを、あらゆる場所から集めて見せる読み取り専用の疑似 FS。
+pub struct TagAggregateFileSystem {
+    /// 付与表。列挙のたびに引き直す（付け外しは別ペインからも起こる）。
+    store: Arc<TagManager>,
+    /// このビューが見ているタグ。
+    tag: TagId,
+    /// 項目 1 件ごとの出所 FS を解決する口。**このビュー自身は解決先に含まれない**ので、
+    /// 委譲が自分へ戻る循環は構造で起きない（`SchemeLocationResolver` 参照）。
+    resolver: Arc<dyn LocationFileSystemResolver>,
+}
+
+impl TagAggregateFileSystem {
+    pub fn new(
+        store: Arc<TagManager>,
+        tag: TagId,
+        resolver: Arc<dyn LocationFileSystemResolver>,
+    ) -> Self {
+        Self {
+            store,
+            tag,
+            resolver,
+        }
+    }
+
+    /// このビュー自身のロケーション文字列。
+    fn own_location(&self) -> String {
+        tag_location(&self.tag)
+    }
+
+    /// 渡されたパスがこのビュー自身か。偽なら結果項目の実体パスであり、委譲する。
+    ///
+    /// **接頭辞一致にしない。** `tag://` で始まるだけの別のタグ（`tag://t2`）をこの FS が
+    /// 引き受けると、開いているのと違うタグの中身が返る。判定は自分の 1 点だけ。
+    fn is_own_location(&self, path: &Path) -> bool {
+        path.to_string_lossy() == self.own_location()
+    }
+
+    /// 表示名（タブ名・`get_item` の名前）。定義が消えていれば ID にフォールバックする。
+    ///
+    /// 開いたままタグを削除した場合に通る。空文字を返さないのが要点で、名前の無い項目は
+    /// 描画側で扱いに困る（#487）。
+    fn label(&self) -> String {
+        let name = self
+            .store
+            .tags()
+            .into_iter()
+            .find(|t| t.id == self.tag)
+            .map(|t| t.name)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| self.tag.to_string());
+        crate::fl!("tag-view-name", name = name.as_str())
+    }
+
+    /// 実体パス（結果項目）を、その項目自身の FS と FS 境界パスへ解決する。
+    ///
+    /// `tag://…` は**ここへ来てはならない**。来たら（手編集された `tags.toml` に集約 URL が
+    /// 書かれていた等）明示エラーで止める——素通しすると解決が自分へ戻り、
+    /// `collect_directory` が無限再帰する。
+    fn delegate(&self, path: &Path) -> Result<(Arc<dyn FileSystem>, PathBuf), AppError> {
+        let raw = path.to_string_lossy();
+        let vpath = VirtualPath::from_string(&raw);
+        if matches!(vpath, VirtualPath::TagQuery { .. }) {
+            return Err(AppError::PathNotFound(raw.to_string()));
+        }
+        let fs = self.resolver.resolve_location(&vpath)?;
+        Ok((fs, vpath.fs_boundary_path()))
+    }
+
+    /// 付与済みキー 1 件を、一覧に出す [`FileItem`] へ起こす。出せないものは `None`。
+    ///
+    /// `None` になるのは 3 通りで、いずれも**黙って落とす**のが正しい:
+    ///
+    /// - キーが集約 URL 自身（手編集された `tags.toml`）… 再帰の入口なので入れない。
+    /// - 出所 FS を解決できない（未ログインのクラウド・未設定の接続先）… その 1 件のために
+    ///   一覧全体をエラーにすると、ローカルのタグまで見えなくなる。
+    /// - 実体が無い（`get_item` が失敗）… 移動・削除された項目。`tags.toml` からの掃除は
+    ///   移動追従（#1319）の担当で、列挙は現状を見せるだけにする。
+    fn item_for_key(&self, key: &str) -> Option<FileItem> {
+        let vpath = VirtualPath::from_string(key);
+        if matches!(vpath, VirtualPath::TagQuery { .. }) {
+            return None;
+        }
+        let fs = self.resolver.resolve_location(&vpath).ok()?;
+        let resolved = fs.get_item(&vpath.fs_boundary_path()).ok()?;
+
+        // 行が持つパスは**その項目自身の完全なロケーション**にする（`pinned://` と同じ規約）。
+        // ローカルは実体の絶対パスにして、ダブルクリック・転送・ロール解決が通常のローカル
+        // 項目と同じ経路で動くようにする。それ以外は round-trip 可能な正規 URL のまま
+        // （`to_path_buf()` は GD / Box で ID に潰れて情報を失う）。
+        let item_path = match &vpath {
+            VirtualPath::Physical(p) => p.clone(),
+            _ => PathBuf::from(vpath.to_canonical_url()),
+        };
+        // 名前・種別・サイズ・日時は実体から。**`resolved.path` は使わない**——FS ごとに
+        // 何を載せるかが違う（ID だけ返す FS がある）ので、ロケーションはこちらで決める。
+        Some(
+            FileItem::new(
+                resolved.name,
+                item_path,
+                resolved.file_type,
+                resolved.size,
+                resolved.last_modified,
+                resolved.attributes,
+            )
+            .with_created(resolved.created)
+            .with_relative_dir(item_location_of(&vpath)),
+        )
+    }
+}
+
+impl FileSystem for TagAggregateFileSystem {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        if !self.is_own_location(path) {
+            return self
+                .delegate(path)
+                .and_then(|(fs, target)| fs.list_directory(&target, sink, cancel));
+        }
+        let mut batch: Vec<FileItem> = Vec::with_capacity(BATCH_SIZE);
+        for key in self.store.items_with(&self.tag) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Ok(());
+            }
+            let Some(item) = self.item_for_key(&key) else {
+                continue;
+            };
+            batch.push(item);
+            if batch.len() >= BATCH_SIZE {
+                sink.push_batch(std::mem::take(&mut batch));
+                batch.reserve(BATCH_SIZE);
+            }
+        }
+        if !batch.is_empty() {
+            sink.push_batch(batch);
+        }
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        if self.is_own_location(path) {
+            // 定義が残っているあいだは存在する。付与が 0 件でも「空のタグ」として開ける
+            // （空だから場所ごと消える、では削除との区別が付かない）。
+            return self.store.tags().iter().any(|t| t.id == self.tag);
+        }
+        self.delegate(path)
+            .map(|(fs, target)| fs.exists(&target))
+            .unwrap_or(false)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        Ok(vec![])
+    }
+
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        if self.is_own_location(path) {
+            return Some(self.label());
+        }
+        self.delegate(path)
+            .ok()
+            .and_then(|(fs, target)| fs.get_display_name(&target))
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        if self.is_own_location(path) {
+            return Ok(FileItem::new(
+                self.label(),
+                path.to_path_buf(),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
+        }
+        let (fs, target) = self.delegate(path)?;
+        fs.get_item(&target)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let (fs, target) = self.delegate(path)?;
+        fs.open_read(&target)
+    }
+
+    /// 委譲先へそのまま転送する（#1091 と同じ理由）。既定実装（`open_read()` + `take()`）に
+    /// すると、項目がアーカイブ内のファイルだったときに全量展開へ戻る。
+    fn open_read_bounded(
+        &self,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let (fs, target) = self.delegate(path)?;
+        fs.open_read_bounded(&target, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::collect_directory;
+    use crate::domain::tag::TagColor;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// 実体を持つ場所だけに応える最小の FS。`list_directory` に来たパスを記録して、
+    /// 委譲が**その FS へ**届いたことを確かめられるようにする。
+    struct StubFs {
+        /// パス → (種別, サイズ)。ここに無いパスは `get_item` が失敗する（＝実体が無い）。
+        items: HashMap<String, (FileType, u64)>,
+        listed: Mutex<Vec<String>>,
+    }
+
+    impl StubFs {
+        fn new(items: &[(&str, FileType, u64)]) -> Arc<Self> {
+            Arc::new(Self {
+                items: items
+                    .iter()
+                    .map(|(p, t, s)| ((*p).to_string(), (*t, *s)))
+                    .collect(),
+                listed: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn listed(&self) -> Vec<String> {
+            self.listed.lock().unwrap().clone()
+        }
+    }
+
+    impl FileSystem for StubFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            _sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.listed
+                .lock()
+                .unwrap()
+                .push(path.to_string_lossy().to_string());
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.items.contains_key(path.to_string_lossy().as_ref())
+        }
+
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            let key = path.to_string_lossy().to_string();
+            let Some((file_type, size)) = self.items.get(&key) else {
+                return Err(AppError::PathNotFound(key));
+            };
+            let name = key.rsplit(['\\', '/']).next().unwrap_or(&key).to_string();
+            Ok(FileItem::new(
+                name,
+                PathBuf::from(&key),
+                *file_type,
+                *size,
+                None,
+                0,
+            ))
+        }
+    }
+
+    /// 接頭辞で FS を振り分けるスタブ解決器。**どれにも一致しないロケーションはエラー**で、
+    /// 未ログインのクラウド・未設定の接続先に相当する。
+    #[derive(Default)]
+    struct StubResolver {
+        by_prefix: Vec<(String, Arc<dyn FileSystem>)>,
+    }
+
+    impl StubResolver {
+        fn with(mut self, prefix: &str, fs: Arc<dyn FileSystem>) -> Self {
+            self.by_prefix.push((prefix.to_string(), fs));
+            self
+        }
+    }
+
+    impl LocationFileSystemResolver for StubResolver {
+        fn resolve_location(
+            &self,
+            location: &VirtualPath,
+        ) -> Result<Arc<dyn FileSystem>, AppError> {
+            let url = location.to_canonical_url();
+            match self
+                .by_prefix
+                .iter()
+                .find(|(prefix, _)| url.starts_with(prefix.as_str()))
+            {
+                Some((_, fs)) => Ok(fs.clone()),
+                None => Err(AppError::PathNotFound(url)),
+            }
+        }
+    }
+
+    /// タグ 1 つと、`keys` の付与を持つストア。
+    fn store_with(keys: &[&str]) -> (Arc<TagManager>, TagId) {
+        let store = Arc::new(TagManager::new());
+        let tag = store.create("作業中", TagColor::Red).id;
+        for key in keys {
+            store.assign(key, &tag);
+        }
+        (store, tag)
+    }
+
+    fn names(items: &[FileItem]) -> Vec<String> {
+        let mut out: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+        out.sort();
+        out
+    }
+
+    fn local_url(path: &str) -> String {
+        VirtualPath::from_string(path).to_canonical_url()
+    }
+
+    // ─── build_tag_children（「タグ」見出しの中身）────────────────────────────
+
+    #[test]
+    fn tag_children_point_at_the_id_not_the_name() {
+        let store = Arc::new(TagManager::new());
+        let first = store.create("作業中", TagColor::Red).id;
+        let second = store.create("あとで読む", TagColor::Blue).id;
+        let items = build_tag_children(&Some(store));
+
+        // 表示は名前、行き先は ID。改名で行き先が変わらないための分担（#1317）。
+        assert_eq!(
+            items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["作業中", "あとで読む"],
+            "定義順（作成順）で並ぶ"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.path.to_string_lossy().to_string())
+                .collect::<Vec<_>>(),
+            vec![format!("tag://{first}"), format!("tag://{second}")]
+        );
+    }
+
+    #[test]
+    fn tag_children_are_empty_without_a_store() {
+        assert!(build_tag_children(&None).is_empty());
+    }
+
+    // ─── 集約の列挙 ─────────────────────────────────────────────────────────
+
+    /// 付与されたアイテムが、**別々の FS にまたがっていても** 1 つの一覧に並ぶ。
+    /// 種別・サイズは実体から埋まる（`build_pinned_children` のようにディレクトリ固定にしない）。
+    #[test]
+    fn lists_items_across_filesystems_with_real_metadata() {
+        let local = StubFs::new(&[(r"C:\work\report.txt", FileType::File, 42)]);
+        let cloud = StubFs::new(&[("abc123", FileType::Directory, 0)]);
+        let (store, tag) = store_with(&[&local_url(r"C:\work\report.txt"), "gdrive://abc123"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(
+                StubResolver::default()
+                    .with("file://", local)
+                    .with("gdrive://", cloud),
+            ),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(names(&items), vec!["abc123", "report.txt"]);
+        let report = items.iter().find(|i| i.name == "report.txt").unwrap();
+        assert_eq!(report.file_type, FileType::File);
+        assert_eq!(report.size, 42);
+        // 行のパスは**その項目自身の完全なロケーション**（ローカルは実体の絶対パス）。
+        assert_eq!(report.path, PathBuf::from(r"C:\work\report.txt"));
+        let cloud_item = items.iter().find(|i| i.name == "abc123").unwrap();
+        assert_eq!(cloud_item.path, PathBuf::from("gdrive://abc123"));
+    }
+
+    /// 実体が消えたキーは列挙から落ちる。**残りは出る**のが要点で、1 件の欠落で一覧全体を
+    /// エラーにすると、消えたファイルが 1 つあるだけでタグが使えなくなる。
+    #[test]
+    fn drops_keys_whose_entity_is_gone() {
+        let local = StubFs::new(&[(r"C:\work\alive.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[
+            &local_url(r"C:\work\alive.txt"),
+            &local_url(r"C:\work\deleted.txt"),
+        ]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(names(&items), vec!["alive.txt"]);
+    }
+
+    /// 出所 FS を解決できないキー（未ログインのクラウド等）も落ちる。ローカルのタグまで
+    /// 見えなくなってはいけない。
+    #[test]
+    fn drops_keys_whose_filesystem_cannot_be_resolved() {
+        let local = StubFs::new(&[(r"C:\work\alive.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&local_url(r"C:\work\alive.txt"), "gdrive://abc123"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(names(&items), vec!["alive.txt"]);
+    }
+
+    /// 手編集された `tags.toml` に集約 URL が入っていても、**自分自身を列挙し返さない**。
+    /// 素通しすると解決が自分へ戻り、再帰列挙がスタックオーバーフローする（#660 と同型）。
+    #[test]
+    fn never_recurses_through_a_tag_url_key() {
+        let local = StubFs::new(&[(r"C:\work\alive.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&local_url(r"C:\work\alive.txt"), "tag://t1", "tag://t9"]);
+        let resolver = Arc::new(StubResolver::default().with("file://", local));
+        let fs = TagAggregateFileSystem::new(store, tag.clone(), resolver);
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(names(&items), vec!["alive.txt"]);
+    }
+
+    // ─── path 引数のディスパッチ規約 ─────────────────────────────────────────
+
+    /// 自ロケーション以外は**その項目自身の FS へ委譲**する。委譲しないと「任意のパスに
+    /// 集約全体を返す」ことになり、再帰列挙が無限再帰する。
+    #[test]
+    fn delegates_real_paths_to_the_items_own_filesystem() {
+        let local = StubFs::new(&[(r"C:\work\dir", FileType::Directory, 0)]);
+        let cloud = StubFs::new(&[("abc123", FileType::Directory, 0)]);
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(
+                StubResolver::default()
+                    .with("file://", local.clone())
+                    .with("gdrive://", cloud.clone()),
+            ),
+        );
+
+        assert!(collect_directory(&fs, Path::new(r"C:\work\dir")).is_ok());
+        assert_eq!(local.listed(), vec![r"C:\work\dir".to_string()]);
+        assert!(fs.exists(Path::new(r"C:\work\dir")));
+        assert_eq!(fs.get_item(Path::new(r"C:\work\dir")).unwrap().name, "dir");
+
+        // クラウドの行は **FS 境界形**（末尾 id）で届く。ロケーションのまま渡すと 404 になる。
+        assert!(collect_directory(&fs, Path::new("gdrive://abc123")).is_ok());
+        assert_eq!(cloud.listed(), vec!["abc123".to_string()]);
+    }
+
+    /// **別のタグの集約ロケーションには応えない。** 接頭辞一致で引き受けると、開いているのと
+    /// 違うタグの中身が返る。
+    #[test]
+    fn does_not_answer_for_another_tags_location() {
+        let (store, tag) = store_with(&[&local_url(r"C:\a.txt")]);
+        let other = format!("tag://{tag}other");
+        let fs = TagAggregateFileSystem::new(store, tag, Arc::new(StubResolver::default()));
+
+        // 解決器がタグを引き受けないので委譲も失敗する＝自分の中身は絶対に返らない。
+        assert!(collect_directory(&fs, Path::new(&other)).is_err());
+        assert!(!fs.exists(Path::new(&other)));
+        assert!(fs.get_item(Path::new(&other)).is_err());
+    }
+
+    /// 自ロケーションだけが合成応答を返す（名前はタグ名、種別はディレクトリ）。
+    #[test]
+    fn answers_for_its_own_location() {
+        let (store, tag) = store_with(&[]);
+        let own = format!("tag://{tag}");
+        let fs = TagAggregateFileSystem::new(store, tag, Arc::new(StubResolver::default()));
+
+        assert!(fs.exists(Path::new(&own)), "定義があるあいだは存在する");
+        let item = fs.get_item(Path::new(&own)).unwrap();
+        assert_eq!(item.file_type, FileType::Directory);
+        assert_eq!(item.name, crate::fl!("tag-view-name", name = "作業中"));
+        assert_eq!(
+            fs.get_display_name(Path::new(&own)),
+            Some(crate::fl!("tag-view-name", name = "作業中"))
+        );
+    }
+
+    /// 開いたままタグを削除しても、名前は空にならず ID へ落ちる（#487: 空文字は描画側で困る）。
+    #[test]
+    fn falls_back_to_the_id_when_the_tag_is_deleted() {
+        let (store, tag) = store_with(&[]);
+        let own = format!("tag://{tag}");
+        store.delete(&tag);
+        let fs = TagAggregateFileSystem::new(store, tag.clone(), Arc::new(StubResolver::default()));
+
+        assert!(!fs.exists(Path::new(&own)), "定義が消えたら存在しない");
+        assert_eq!(
+            fs.get_item(Path::new(&own)).unwrap().name,
+            crate::fl!("tag-view-name", name = tag.as_str())
+        );
+    }
+
+    // ─── 能力アクセサ ───────────────────────────────────────────────────────
+
+    /// 能力アクセサは**すべて `None`**（#1318）。項目ごとに FS が違う一覧では、パスを取らない
+    /// アクセサでどの FS を返すか決めようがない。ここが `Some` になると、先頭項目の FS の
+    /// 実装で 2 件目以降が黙って処理される。
+    #[test]
+    fn exposes_no_capabilities() {
+        let local = StubFs::new(&[(r"C:\a.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+        assert!(fs.as_writable().is_none());
+        assert!(fs.as_shell_actionable().is_none());
+        assert!(fs.as_web_openable().is_none());
+        assert!(fs.as_compressible().is_none());
+        assert!(fs.as_watchable().is_none());
+    }
+
+    // ─── 「場所」列（#1303 / #1318）─────────────────────────────────────────
+
+    /// 所在は**親の絶対ロケーション**。起点が無いので相対にしようがない。
+    #[test]
+    fn items_carry_their_absolute_parent_as_location() {
+        let local = StubFs::new(&[(r"C:\work\docs\report.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&local_url(r"C:\work\docs\report.txt")]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        assert_eq!(rel.display(), r"C:\work\docs");
+        // 階層再現（#1645）が使うのはセグメント列。区切りで割り戻せる FS でだけ所在を出す。
+        assert_eq!(
+            rel.segments()
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["C:", "work", "docs"]
+        );
+    }
+
+    /// フラット ID のクラウドは所在を持たない。キーが項目自身の ID で、親が入っていない
+    /// （出すには 1 件ごとに API 往復が要る）。
+    #[test]
+    fn flat_id_cloud_items_have_no_location() {
+        let cloud = StubFs::new(&[("abc123", FileType::File, 1)]);
+        let (store, tag) = store_with(&["gdrive://abc123"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("gdrive://", cloud)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert!(items[0].relative_dir.is_none());
+    }
+}

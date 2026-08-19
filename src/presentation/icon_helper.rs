@@ -153,6 +153,13 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             | VirtualPath::S3 { .. } => load_stock_icon_copy(SIID_MYNETWORK),
             // 検索結果タブは検索のストックアイコン（虫めがね）
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
+            // タグ集約タブは「タグ」セクション見出しと同じ値札 SVG（#1318）。**タグの色は
+            // 出さない**——タブアイコンは 16px の 1 枚で、7 色ぶんのラスタライズを抱えるより、
+            // 色はバッジ（行の右上）と一覧の中で示すほうが一貫する。見出しと同じ絵にすることで
+            // 「いまタグの中に居る」がタブだけで読める。
+            VirtualPath::TagQuery { .. } => {
+                load_svg_icon_or_stock(TAG_SECTION_SVG_RES_ID, SIID_FOLDER)
+            }
         }
     }
 }
@@ -167,6 +174,12 @@ fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
 /// タブ（`HICON`）とツリー見出し（イメージリスト索引）で解決方法は異なるが、
 /// 「どのリソースを使うか」の対応はここへ集約し、両呼び出し元が
 /// [`section_header_icon`] から引く。
+/// 「タグ」セクション見出しと `tag://{id}` タブが共有する値札 SVG のリソース ID（#1318）。
+///
+/// [`section_header_icon`] とタブアイコンの両方から引く。片方にリテラルを書くと、絵を
+/// 差し替えた日に見出しとタブで別の絵が出る。
+pub const TAG_SECTION_SVG_RES_ID: u16 = 116;
+
 pub enum SectionHeaderIcon {
     /// カスタム SVG リソース（`res_id`）。取得不能時は `stock` ストックアイコンへ。
     Svg { res_id: u16, stock: SHSTOCKICONID },
@@ -204,6 +217,12 @@ pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
         Some(SectionHeaderIcon::ShellFolder(
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ))
+    } else if path_str == crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH {
+        // 「タグ」は値札 SVG（res 116, #1318）。集約ビューのタブと同じリソースを引く。
+        Some(SectionHeaderIcon::Svg {
+            res_id: TAG_SECTION_SVG_RES_ID,
+            stock: SIID_FOLDER,
+        })
     } else if path_str == WSL_ROOT_PATH {
         // 「WSL」はペンギン SVG（res 115, #658）。実 UNC パスのシェルアイコンを引くと
         // 9P マウントでディストリビューションが起動してしまうため、パスには触らない。

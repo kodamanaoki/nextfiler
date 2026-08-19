@@ -227,18 +227,13 @@ impl FileExecuteController {
         name: &str,
         window: HWND,
     ) {
-        let Some(fs) = state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .map(|pane| pane.get_current_fs())
-        else {
+        let Some((fs, target)) = Self::open_target(state, pane_index, path) else {
+            Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
             return;
         };
 
         if let Some(shell_fs) = fs.as_shell_actionable() {
-            let _ = shell_fs.execute(path, Some(window.0 as isize));
+            let _ = shell_fs.execute(&target, Some(window.0 as isize));
             return;
         }
 
@@ -250,13 +245,55 @@ impl FileExecuteController {
         // Office URI かブラウザー URL かの振り分けは `.url` のリンク先を開く経路（#1063）と
         // 共有する（同じファイルが経路によって違う開き方をしないため）。
         let result =
-            crate::application::web_open::web_open_uri(web_fs, path, name).and_then(|uri| {
+            crate::application::web_open::web_open_uri(web_fs, &target, name).and_then(|uri| {
                 crate::infrastructure::external_open::open_uri(&uri, Some(window.0 as isize))
             });
 
         if let Err(error) = result {
             Self::notify_error(state, window, &error);
         }
+    }
+
+    /// 項目を開くときに使う **FS と、その FS へ渡すパス**を決める（#1318）。
+    ///
+    /// 通常の一覧では「置き場所の FS」＝ペインの現在 FS で、パスは行のものをそのまま渡す。
+    ///
+    /// **横断集約一覧（`pinned://` / `tag://{id}`）だけが例外**（#1644 の `is_cross_fs_listing`）。
+    /// 行は別々の場所の実体を指しており、ペインの現在 FS はその項目を読めない——タグの一覧は
+    /// ローカルとクラウドが同居するので、そもそも 1 つの FS では表せない。能力アクセサ
+    /// （`as_shell_actionable()` / `as_web_openable()`）は**引数にパスを取らない**ため
+    /// 疑似 FS の側では項目ごとに答えようがなく、判断はここでする。
+    ///
+    /// **開く動詞の合流点はここ 1 つ**にしてある（実行・ダブルクリック・右クリックの「開く」・
+    /// リンク解決の投入が全部通る）。入口ごとに書くと、増えた入口の数だけ取りこぼしが再発する。
+    ///
+    /// パスも一緒に返すのが要点。項目のロケーション（`gdrive://{id}` 等）と、その FS が受け取る
+    /// 形（末尾 id）は別物で、FS だけ差し替えてパスをそのまま渡すと 404 になる（#963）。
+    fn open_target(
+        state: &mut WindowState,
+        pane_index: usize,
+        path: &Path,
+    ) -> Option<(
+        std::sync::Arc<dyn crate::domain::FileSystem>,
+        std::path::PathBuf,
+    )> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        if !crate::application::navigator::is_cross_fs_listing(pane.get_current_path()) {
+            return Some((pane.get_current_fs(), path.to_path_buf()));
+        }
+        let vpath = crate::domain::virtual_path::VirtualPath::from_string(&path.to_string_lossy());
+        let boundary = vpath.fs_boundary_path();
+        let fs = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)?
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&vpath)
+            .map_err(|e| log::error!("合成一覧の項目 {:?} の FS を解決できない: {}", path, e))
+            .ok()?;
+        Some((fs, boundary))
     }
 
     /// リンク項目（`.lnk` / `.url`）なら参照先解決を背景ジョブへ投入し、`true`（＝実行を保留
@@ -289,10 +326,21 @@ impl FileExecuteController {
         let Some(kind) = crate::domain::shortcut::link_kind(path, name) else {
             return false;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+        let Some(view_id) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.active_tab().view_id)
+        else {
             return false;
         };
-        let (view_id, source_fs) = (pane.active_tab().view_id, pane.get_current_fs());
+        // 解決に使う FS も**行の出所**で決める（#1318）。横断集約一覧に置かれた `.lnk` /
+        // `.url` を、ペインの読み取り専用な疑似 FS で読もうとすると必ず失敗する。
+        // 解決できなければ従来経路（`open_directly`）へ落とし、無反応にはしない（#1062）。
+        let Some((source_fs, path)) = Self::open_target(state, pane_index, path) else {
+            return false;
+        };
         let Some(jm) = state.services.job_manager.as_ref() else {
             return false;
         };

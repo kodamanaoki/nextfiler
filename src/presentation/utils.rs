@@ -70,6 +70,42 @@ pub fn is_pinned_root(vpath: &VirtualPath) -> bool {
     )
 }
 
+/// 「タグ」セクション見出し（`tag://`, #1318）か。
+///
+/// **集約ロケーション（`tag://{id}`）は偽。** あちらは `VirtualPath::TagQuery` で、判定は
+/// [`VirtualPath::is_tag_query`] が持つ。見出しの子はタグ、集約の子は実体、と扱いが正反対
+/// なので、1 つの述語で兼ねてはいけない。
+pub fn is_tag_root(vpath: &VirtualPath) -> bool {
+    matches!(
+        vpath,
+        VirtualPath::Physical(p)
+            if p.to_string_lossy()
+                == crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH
+    )
+}
+
+/// セクション見出しの一覧（`cloud://` / `tag://`）で、**行アイコンへ直接当てる** SVG
+/// リソース（該当なしは `None`, #656 / #1318）。
+///
+/// これらの行は疑似パスを持つのでロール解決に回すと汎用フォルダーアイコンへ落ちる。そこで
+/// 一覧表示側は SVG を直接設定し（`apply_section_listing_icons`）、解決層は同じ行を対象から
+/// 外す（`build_role_item`）。**その 2 つが同じ答えを見るための単一ソース**——別々に書くと、
+/// 片方だけ足した日に「SVG を当てた直後にロール解決がフォルダーアイコンで上書きする」
+/// （あるいはその逆で、当たらないまま解決からも外れて空アイコンになる）。
+///
+/// タグ（`tag://`）は行ごとの出し分けが無く、すべての行が同じ値札アイコンになる。**タグの色は
+/// 使わない**——色ごとの SVG を 7 枚抱えることになるうえ、色の手掛かりは行のバッジ（#1317）が
+/// 既に担っている。
+pub fn section_listing_svg_id(current: &VirtualPath, item_path: &str) -> Option<u16> {
+    if is_cloud_root(current) {
+        return crate::application::navigator::service_svg_id(item_path);
+    }
+    if is_tag_root(current) {
+        return Some(crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID);
+    }
+    None
+}
+
 /// 「ドライブ」セクション見出し（`drives://`, #656）か。
 pub fn is_drives_root(vpath: &VirtualPath) -> bool {
     matches!(
@@ -94,7 +130,9 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
 /// 「実ディレクトリツリー」か。走査は開始時の `FileSystem` を子孫にも使い続けるため、
 /// ルート（や site）以外を `PathNotFound` にする疑似 FS を起点にすると走査が直下で破綻し、
 /// 子孫を全置換だけしてサブツリーには適用しない不整合が起きる。以下は対象外とする:
-/// - 検索結果（`search://`）: 一時ビュー。
+/// - 検索結果（`search://`）とタグ集約（`tag://{id}`, #1318）: 実体を持たない合成ビュー。
+///   タグ集約は `TagAggregateFileSystem` が自ロケーション以外を項目ごとの FS へ委譲するため、
+///   走査は「開始時の FS を使い続ける」前提から外れる。
 /// - セクション見出し（`pinned://` / `drives://` / `cloud://` / `wsl://`）: `SectionRootFileSystem`
 ///   はルート以外を `PathNotFound` にする。判定はスキームレジストリ（`is_section_root`）へ委ねる
 ///   ので、セクションが増えてもここは変更不要（#658）。
@@ -103,7 +141,7 @@ pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
 ///   開始時の疑似 FS ではルート/site 以外（実ドライブ/ライブラリ URL）を列挙できない。
 /// - ごみ箱（Shell の RecycleBin）: 再帰適用の意味を持たない。
 pub fn supports_apply_view_props(vpath: &VirtualPath) -> bool {
-    if vpath.search_base().is_some() {
+    if vpath.is_synthetic_view() {
         return false;
     }
     // セクション見出しと、合成ルート（子で実 FS へ切り替わる疑似 FS）。いずれも

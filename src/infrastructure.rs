@@ -78,6 +78,7 @@ pub mod smb_connection_repository;
 pub mod smb_filesystem;
 pub mod sync_status;
 pub mod system_icon;
+pub mod tag_aggregate_filesystem;
 pub mod tag_repository;
 pub mod tar_provider;
 pub mod temp_spill;

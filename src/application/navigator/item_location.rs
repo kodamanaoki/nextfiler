@@ -42,10 +42,10 @@ pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<Stri
     Some(child.to_canonical_url())
 }
 
-/// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果）。
+/// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果 / `tag://{id}`）。
 ///
-/// 横断集約ビュー（`tag://`, #1318）を足すときは**ここへ 1 つ足す**。足し忘れると、集約ビュー
-/// 上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では付いていないように見える。
+/// 足し忘れると、集約ビュー上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では
+/// 付いていないように見える。
 ///
 /// この述語は正規 URL の導出以外にも効く（#1644）。合成一覧では **move の Undo 戻し先が
 /// 1 つに定まらない**（`selection_src_parent`）——項目ごとに親が違うので、カレント
@@ -57,7 +57,7 @@ pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
     is_cross_fs_listing(current)
 }
 
-/// 項目ごとに**出所 FS が違いうる**一覧か（#1644）。`pinned://`（将来の `tag://`）。
+/// 項目ごとに**出所 FS が違いうる**一覧か（#1644 / #1318）。`pinned://` と `tag://{id}`。
 ///
 /// [`is_synthetic_listing`] との差は**検索結果**で、こちらには含めない。検索は
 /// 「1 つの基底 FS を再帰走査した結果」なので、項目の FS は必ずその基底 1 つ——ペインが
@@ -71,11 +71,18 @@ pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
 /// `VirtualPath::from_string` はこれをアーカイブとして解釈しない（ローカルへ落ちる）。
 /// 項目ごとに引き直すと、**基点を見なければ分からない出所 FS を取り違える**。
 ///
-/// 横断集約ビュー（`tag://`, #1318）を足すときは**ここへ 1 つ足す**。あちらは本当に
-/// 項目ごとに FS が違う（ローカルとクラウドのタグが同じ一覧に並ぶ）。
+/// タグの横断集約（`tag://{id}`, #1318）は本当に項目ごとに FS が違う（ローカルとクラウドの
+/// タグが同じ一覧に並ぶ）ので、こちらに入る。**「タグ」セクション見出し（`tag://`）は入らない**
+/// ——あちらの子はタグそのもの（`tag://{id}`）で、実体を指す項目ではないため、
+/// [`is_section_listing`] が対象外として弾くのが正しい。
 pub fn is_cross_fs_listing(current: &VirtualPath) -> bool {
-    matches!(current, VirtualPath::Physical(p)
-        if p.to_string_lossy() == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH)
+    match current {
+        VirtualPath::Physical(p) => {
+            p.to_string_lossy() == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
+        }
+        VirtualPath::TagQuery { .. } => true,
+        _ => false,
+    }
 }
 
 /// カレントがセクション見出し（`drives://` 等）か。判定はスキームレジストリの単一ソースへ委ねる。
@@ -279,6 +286,35 @@ mod tests {
         let dir = physical(r"C:\work");
         assert!(!is_synthetic_listing(&dir));
         assert!(!is_cross_fs_listing(&dir));
+    }
+
+    /// タグの**集約**（`tag://{id}`）は両方とも真、**見出し**（`tag://`）はどちらも偽（#1318）。
+    ///
+    /// 同じスキームの 2 段を 1 つの述語で兼ねてはいけない。見出しの子はタグそのもの
+    /// （実体を指さない合成ノード）なので、正規 URL の導出も転送の出所解決も成り立たない
+    /// ——`item_canonical_url` は見出しをセクションとして `None` に落とすのが正しい。
+    #[test]
+    fn a_tag_aggregate_is_cross_fs_but_its_section_header_is_not() {
+        let aggregate = VirtualPath::from_string("tag://t1");
+        assert!(
+            matches!(aggregate, VirtualPath::TagQuery { .. }),
+            "{aggregate:?}"
+        );
+        assert!(is_synthetic_listing(&aggregate), "集約は合成一覧");
+        assert!(is_cross_fs_listing(&aggregate), "集約は横断集約一覧");
+
+        let header = VirtualPath::from_string("tag://");
+        assert!(matches!(header, VirtualPath::Physical(_)), "{header:?}");
+        assert!(!is_synthetic_listing(&header), "見出しは合成一覧ではない");
+        assert!(
+            !is_cross_fs_listing(&header),
+            "見出しは横断集約一覧ではない"
+        );
+        assert_eq!(
+            item_canonical_url(&header, &item("作業中", "tag://t1")),
+            None,
+            "見出しの子は正規 URL を持たない（セクションとして対象外）"
+        );
     }
 
     /// セクション見出しの配下は導出できない。個別列挙ではなくレジストリへ委ねているので、

@@ -142,6 +142,7 @@ src/
 │   ├── smb_filesystem.rs          # SMB 共有の接続管理（+ connection.rs）。FS 実装ではない
 │   ├── shell_filesystem.rs        # シェルネームスペース（ごみ箱等）
 │   ├── search_filesystem.rs       # 検索結果（`search://`）を供給する疑似 FS
+│   ├── tag_aggregate_filesystem.rs # タグの横断集約（`tag://{id}`）を供給する疑似 FS
 │   ├── section_root_filesystem.rs # セクション疑似ルート共通実装
 │   ├── drives_root_filesystem.rs / cloud_root_filesystem.rs / pinned_root_filesystem.rs /
 │   │   wsl_root_filesystem.rs     #   各セクションの子供給（`drives://` 等）
@@ -300,6 +301,8 @@ src/
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイトと拡張子判定          |
 | `file_name.rs`        | 「どこからが拡張子か」の単一規則 `split_stem_ext`。一括リネーム（#43）の拡張子保持と、名前列・グリッドのラベルの中間省略（#1470 / #1554）が共有する |
 | `search_backend.rs`   | 検索（`search://`）バックエンドのプロバイダーレジストリ（#886）           |
+| `fs_resolver.rs`      | ロケーション → `FileSystem` の解決口 `LocationFileSystemResolver`（#652 / #1318）。合成ビュー（検索の起点・タグ集約の項目）が application 層のスキームレジストリへ戻るための一方向のトレイト |
+| `tag.rs`              | ファイルタグ（#641 / #1317）のモデル `Tag` / `TagId` / `TagColor` と保持口 `TagStore`。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
 | `auth.rs`             | 認証関連のドメインモデル（アカウント種別・トークン等）                  |
 | `credential.rs` / `connection_profile.rs` | 資格情報 `Credential` と接続プロファイル `ConnectionProfile`、およびその永続化トレイト（`CredentialStore` / `ConnectionProfileStore`） |
 | `connection_provider.rs` | 接続型（非HTTP）FS のプロトコル固有点を切り出すトレイト（#890）      |
@@ -333,6 +336,15 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 絶対パス、クラウドなら URL やフラット ID——であるため。#1715）。ただし
 `as_compressible()` だけは明示的に `None` を返す（圧縮の宛先既定パスが検索 URL になり実体を
 持たないため）。
+
+`TagAggregateFileSystem`（`tag://{id}`, #1318）は同じ委譲規約を `FileSystem` の各メソッドでは
+守るが（渡されたパスが自ロケーションなら合成応答、それ以外は**そのパス自身の FS** へ委譲）、
+**ケイパビリティ・アクセサはすべて `None`** にしてある。アクセサは引数にパスを取らないため、
+項目ごとに出所 FS が違う一覧では「どの FS の能力か」を決めようがない（先頭項目の FS を返すと、
+2 件目以降が黙って別の FS の実装で処理される）。項目ごとの解決が要る操作は呼び出し側が行う
+——コピー / 移動は `is_cross_fs_listing` の経路（#1644）、開く / 外部オープンは
+`FileExecuteController::open_target`、削除は FS 横断削除の器（#1757）待ちで、いまは
+読み取り専用として通常のガードが弾く。
 
 `WritableFileSystem` は書き込み系（作成・リネーム・削除・コピー/移動）に加え、FS ごとの差異を
 表す判定メソッドも持つ（`requires_create_before_write()` / `supports_native_transfer()` /
@@ -381,8 +393,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `navigation_history.rs`  | ナビゲーションの前後移動スタック。永続化と入力履歴は `history_manager.rs` の担当で、ここでは扱わない |
 | `sharing_url_resolver.rs`| SharePoint / OneDrive の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し） |
 
-`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 11 種
-（登録されるインスタンスは 16 個）で、**登録順がそのまま優先順**になる。「任意の `Physical` を
+`build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 12 種
+（登録されるインスタンスは 17 個）で、**登録順がそのまま優先順**になる。「任意の `Physical` を
 受ける」`LocalSchemeProvider` は必ず末尾に置き、疑似ルート（`onedrive-root://` 等、`://` を含む
 `Physical`）がそれより前で先取りされるようにする。
 
@@ -390,15 +402,16 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | -- | ----------------------------- | -------------------------------------------------------- |
 | 1  | `OneDriveRootSchemeProvider`  | `onedrive-root://`（Personal / Business を束ねる合成ビュー） |
 | 2  | `SharePointRootSchemeProvider`| `sharepoint-root://` / `sharepoint-site://{url}`          |
-| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `wsl://`） |
+| 3  | `SectionSchemeProvider`       | セクション疑似ルート（`home://` / `drives://` / `cloud://` / `pinned://` / `wsl://` / `tag://`） |
 | 4  | `SearchSchemeProvider`        | `VirtualPath::Search`（`search://`）                      |
-| 5  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
-| 6  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
-| 7  | `SftpSchemeProvider`          | `VirtualPath::Sftp`（`sftp://`）                          |
-| 8  | `FtpSchemeProvider`           | `VirtualPath::Ftp`（`ftp://` / `ftps://`）                |
-| 9  | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
-| 10 | `CloudSchemeProvider` × 6     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / OneDrive Business の**汎用実装 6 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
-| 11 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**キャッチオール。必ず末尾**） |
+| 5  | `TagQuerySchemeProvider`      | `VirtualPath::TagQuery`（`tag://{id}`）                    |
+| 6  | `ArchiveSchemeProvider`       | `VirtualPath::Archive`（拡張子で `ArchiveProvider` を選択） |
+| 7  | `ShellSchemeProvider`         | `VirtualPath::Shell`（シェルネームスペース）              |
+| 8  | `SftpSchemeProvider`          | `VirtualPath::Sftp`（`sftp://`）                          |
+| 9  | `FtpSchemeProvider`           | `VirtualPath::Ftp`（`ftp://` / `ftps://`）                |
+| 10 | `WebDavSchemeProvider`        | `VirtualPath::WebDav`（`webdav://` / `davs://`）          |
+| 11 | `CloudSchemeProvider` × 6     | クラウド各サービス。SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / OneDrive Business の**汎用実装 6 インスタンス**（OneDrive の 2 つは同じ `OneDrive` バリアントを URL で判別する） |
+| 12 | `LocalSchemeProvider`         | 任意の `VirtualPath::Physical`（**キャッチオール。必ず末尾**） |
 
 ### 非同期ファイル操作アーキテクチャ
 
@@ -443,7 +456,8 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）への**接続ライフサイクル管理**（`SmbConnectionManager`）。UNC パスのファイル操作自体は `LocalFileSystem` が扱うため、これ自体は `FileSystem` 実装ではない |
 | `shell_filesystem.rs`                       | シェルネームスペース（ごみ箱等）の `FileSystem` 実装     |
 | `search_filesystem.rs`                      | 検索結果（`search://`）を供給する疑似 FS（#482 / #650）      |
-| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `wsl_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `wsl://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
+| `tag_aggregate_filesystem.rs`               | タグの横断集約（`tag://{id}`）を供給する読み取り専用の疑似 FS と、「タグ」見出し（`tag://`）の子供給（#1318）。付与されたアイテムは場所を選ばないため、**項目ごとに**出所 FS を解決する（`LocationFileSystemResolver`）。詳細: [`specs/ui/tags.md`](specs/ui/tags.md) |
+| `section_root_filesystem.rs` / `drives_root_filesystem.rs` / `cloud_root_filesystem.rs` / `pinned_root_filesystem.rs` / `wsl_root_filesystem.rs` / `home_root_filesystem.rs` | ツリーのセクション見出し（`drives://` / `cloud://` / `pinned://` / `wsl://` / `tag://`）を ListView で開いたときの中身を供給する読み取り専用の疑似 FS（#656 / #657 / #658 / #1318）。共通の実装を `SectionRootFileSystem` に集約し、各ファイルは子項目の供給だけを担う。`home://`（#681）も同じ形で載るが**子を持たない**——中身は列挙ではなくカードビューが描く（[`specs/ui/home_view.md`](specs/ui/home_view.md)） |
 | `recent_files.rs`                           | ホーム画面の「最近のファイル」（#681）。シェルの Recent フォルダー（`FOLDERID_Recent`）の `.lnk` を新しい順に解決する |
 | `onedrive_root_filesystem.rs` / `sharepoint_root_filesystem.rs` | OneDrive トップ（`onedrive-root://`、#608）と SharePoint トップ／サイト（`sharepoint-root://` / `sharepoint-site://`、#609）の合成ビューを供給する疑似 FS |
 | `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`）、コールバックでブラウザーへ返すページ（`oauth_callback_page`）。詳細: [`specs/auth/overview.md`](specs/auth/overview.md) |

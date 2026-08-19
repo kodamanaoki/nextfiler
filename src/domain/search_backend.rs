@@ -46,21 +46,3 @@ pub trait SearchBackendProvider: Send + Sync {
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError>;
 }
-
-/// 検索起点 `base` を、その場所を実際に読める [`FileSystem`] へ解決する（#652）。
-///
-/// ローカル基底のバックエンドは `local_fs` を直接持てば済むが、クラウド基底
-/// （Google Drive / OneDrive / SharePoint / Dropbox / Box）の走査には、認証済みトークンを
-/// 抱えたそのサービスの FS が要る。生成は遅延・認証依存で、その配線は既に
-/// `SchemeProvider` レジストリが持っている。**そこへ戻って解決するための一方向の入口**が
-/// このトレイトで、infrastructure 側のバックエンドが application 層の具体レジストリに
-/// 依存しないようにする。
-///
-/// 解決は「まだどこにも居ない時点」の解決と同じ扱い（現在地の文脈は渡さない）。検索起点は
-/// 現在地と無関係に URL から復元されるためで、アーカイブ FS の再利用のような文脈依存の
-/// 最適化は効かせない。
-pub trait SearchBaseResolver: Send + Sync {
-    /// `base` の場所を読める `FileSystem` を返す。未ログイン・未設定のクラウドでは、その
-    /// フォルダーへ直接ナビゲートしたときと**同じエラー**を返す。
-    fn resolve_base(&self, base: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError>;
-}

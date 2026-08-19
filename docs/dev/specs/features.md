@@ -16,7 +16,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（読み取り専用。ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。アーカイブ内のアーカイブも多段で開ける |
 | **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box（iCloud 等は未対応）。サービスごとに有効／無効を設定でき、既定はすべて無効 |
 | **ネットワーク**         | SMB（UNC パスとして扱う）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`） |
-| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `drives://` / `cloud://`）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`） |
+| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://`）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
 
 - ローカル・リモート・仮想を問わず、パスは [`VirtualPath`](../architecture/virtual_path.md) で統一して表現します。
 - パスからファイルシステム実装への解決は `SchemeProvider` レジストリが担い、スキームの追加は
@@ -149,10 +149,14 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 - **ビュー設定の永続化**: 表示モード・ソート・隠しファイル・可視カラム・列幅はフォルダーごとに保存され、
   「フォルダー個別 → グローバル既定 → ハードコード既定」の階層フォールバックで解決されます。
   現在フォルダーの設定を配下すべてへ再帰適用することもできます。
+- **ファイルタグ**: ファイル/フォルダーに色付きのタグを付けられます。アイコンの右上に色の丸、
+  「タグ」列とインフォチップにタグ名が出ます。ツリーの「タグ」セクションからタグを選ぶと、
+  そのタグが付いた項目がフォルダー・ドライブ・クラウドを横断して 1 つの一覧に並び、「場所」列に
+  それぞれの置き場所が出ます。
 - **ウィンドウ構成**: 1 画面 / 2 画面分割、タブ、フォルダーツリーを切り替えられます。ツリーは
-  「ピン留め」「ドライブ」「クラウドドライブ」のセクションを持ちます。
+  「ピン留め」「タグ」「ドライブ」「クラウドドライブ」のセクションを持ちます。
 
-詳細仕様: [ListView](ui/listview.md) / [TreeView](ui/treeview.md) / [レイアウト](ui/layout.md) / [設定・構成](operations/configuration.md)
+詳細仕様: [ListView](ui/listview.md) / [TreeView](ui/treeview.md) / [ファイルタグ](ui/tags.md) / [レイアウト](ui/layout.md) / [設定・構成](operations/configuration.md)
 
 ---
 

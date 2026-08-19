@@ -116,10 +116,16 @@ impl TagController {
         }
     }
 
-    /// `tags.toml` へ保存し、一覧を描き直す。
+    /// `tags.toml` へ保存し、タグを見せている場所を追従させる。
     ///
-    /// モデルは組み直さない。装飾器は `Arc` 越しに同じストアを見ているので、再描画するだけで
-    /// 新しい付与が出る（#865 / #479 の色表更新と同じ理屈）。
+    /// 普通の一覧はモデルを組み直さない。装飾器は `Arc` 越しに同じストアを見ているので、
+    /// 再描画するだけで新しい付与が出る（#865 / #479 の色表更新と同じ理屈）。
+    ///
+    /// **横断集約ビュー（`tag://`, #1318）だけは再描画では足りない。** あちらは付与そのものが
+    /// 行の集合なので、列挙し直さないと付けた項目が現れず、外した項目が残る。「タグ」見出しの
+    /// 一覧（`tag://`）とツリーの子も、タグの作成・改名・削除で並びが変わる。合成ビューは
+    /// ファイル監視の対象外（疑似パスは watcher に載らない）なので、ピン留めと同じく
+    /// 変更したこちら側から明示的に追従させる（#657 の `refresh_pinned_listings`）。
     ///
     /// **保存の失敗はログに落とさず利用者へ見せる。** 変更は先にメモリ上へ入っているので、
     /// 黙って続けると画面には成功として出たまま、そのセッションのタグが次回起動で消える
@@ -138,5 +144,23 @@ impl TagController {
             }
         }
         super::FileOperationController::invalidate_all_list_views(state);
+        Self::refresh_tag_views(state);
+    }
+
+    /// タグを**行の集合として**見せている場所を追従させる（#1318）。
+    ///
+    /// 対象は 2 つ——「タグ」見出しとその配下（`tag://` / `tag://{id}`）を開いているペインと、
+    /// ツリーの「タグ」セクションの子。どちらも合成ビューでファイル監視が効かない。
+    fn refresh_tag_views(state: &mut WindowState) {
+        let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
+            .filter(|&i| {
+                let current = state.ui.pane_manager.panes[i].get_current_path();
+                current.is_tag_query() || crate::presentation::utils::is_tag_root(current)
+            })
+            .collect();
+        for i in targets {
+            let _ = super::NavigationController::refresh_pane(state, i, None);
+        }
+        super::TreeController::refresh_tag_section(state);
     }
 }
