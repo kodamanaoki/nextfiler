@@ -284,6 +284,12 @@ impl FileOperationController {
     /// 戻し先 FS も再削除先 FS も 1 つに定まらないので `PendingDelete::fs` に `None` が載り、
     /// その削除は `Opaque` として記録される（[`PendingDelete::from_sources`]）。
     ///
+    /// **恒久削除のタグ追従（#1319）は「対象が現在の選択である」ことを前提にする。** キーの
+    /// 導出に [`selection_listing`](Self::selection_listing) を使うためで、選択と無関係な
+    /// 対象で `permanent = true` を呼ぶ経路を足すなら、キーの出所も一緒に渡すこと。現状の
+    /// 呼び出しは削除コマンド（選択が対象）だけで、仮想 move の出所削除（#597）は
+    /// `permanent = false` なのでここへ来ない。
+    ///
     /// [`PendingDelete::from_sources`]:
     ///     crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources
     pub(in crate::presentation::windows::window_state) fn submit_delete(
@@ -303,7 +309,7 @@ impl FileOperationController {
         // タグ追従（#1319）は**恒久削除だけ**。ごみ箱送りは「退避」で、Undo でも Explorer から
         // でも復元されうるので、付与を残しておくのが正しい。
         let follow = permanent
-            .then(|| Self::permanent_delete_tag_follow(state, &paths, &names))
+            .then(|| Self::permanent_delete_tag_follow(state, &sources))
             .flatten();
         let job_id = Self::with_job_manager_history(state, ctx, |jm| {
             if permanent {
@@ -322,10 +328,14 @@ impl FileOperationController {
     /// 消すのは対象**とその配下**の付与（`TagFollowPlan::Forget` が接頭辞で拾う）。恒久削除は
     /// 実績（`TransferUndoInfo`）を持たないので、適用はジョブが成功したときだけ——部分失敗で
     /// 残ったファイルのタグまで落とすと、実体は在るのにタグだけ黙って消える。
+    ///
+    /// キーは**ジョブへ渡すのと同じ項目列**（`sources`）から導く（#1757 と同じ規約。同じ材料
+    /// から 2 度導くと片方を忘れる, #1645）。横断集約一覧（`tag://{id}`）からの削除では項目
+    /// ごとに FS が違うが、そこは合成一覧なので項目パス自身がロケーションになり、`source_keys`
+    /// が一覧の規則どおりに解釈する。
     fn permanent_delete_tag_follow(
         state: &WindowState,
-        paths: &[PathBuf],
-        names: &[String],
+        sources: &[TransferSource],
     ) -> Option<crate::application::tag_follow::TagFollowPlan> {
         let store = state.ui.tags.store()?;
         if store.is_empty() {
@@ -334,10 +344,7 @@ impl FileOperationController {
         let listing = Self::selection_listing(state);
         let keys = crate::application::tag_follow::source_keys(
             Some(&listing),
-            paths
-                .iter()
-                .map(PathBuf::as_path)
-                .zip(names.iter().map(String::as_str)),
+            sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
         );
         Some(crate::application::tag_follow::TagFollowPlan::Forget {
             keys: keys.into_values().collect(),
@@ -1360,6 +1367,7 @@ impl FileOperationController {
     /// （アクティブペインとは限らない。[`Self::commit_inline_rename`] 参照）。`pane_index` も
     /// 同じペイン。改名後の完了 refresh でそのペインのカーソルを新しい名前へ追従させる（#1049）。
     /// 前後空白を落として空・無変更なら何もしない。
+    ///
     /// `old_key` は改名対象の**タグ同一性キー**（#1319）。呼び出し側が「その項目を実際に
     /// 特定した材料」から導く——一覧の行なら `identity_key_of`、ツリーのノードなら
     /// `location_identity_key`。ここで `pane_index` から引き直すと、ツリー経路
@@ -1399,12 +1407,15 @@ impl FileOperationController {
             new_path,
             new_name: new_name.clone(),
         };
-        let follow = old_key.map(
-            |key| crate::application::tag_follow::TagFollowPlan::Rename {
-                key,
-                new_name: new_name.clone(),
-            },
-        );
+        // タグを使っていない利用者には計画を持たせない（転送・削除側の入口と揃える）。
+        let follow = old_key
+            .filter(|_| state.ui.tags.store().is_some_and(|s| !s.is_empty()))
+            .map(
+                |key| crate::application::tag_follow::TagFollowPlan::Rename {
+                    key,
+                    new_name: new_name.clone(),
+                },
+            );
         let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |jm| {
                 jm.request_rename(path, new_name, fs, Some(window.into()))
@@ -3409,8 +3420,12 @@ impl FileOperationController {
                 dest_dir: payload.dest_dir.clone(),
                 items: items.clone(),
             };
-        // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。宛先は投入元の場所——
-        // ここまでで `view_id` の一致を確かめてあるので、そのペインの現在地が投入元と同じ。
+        // 複製はコピーなので、生成物にも出所のタグを付ける（#1319）。
+        //
+        // 宛先はペインの**現在地**を読んでよい。`view_id` はタブごとの id でナビゲーションでは
+        // 変わらないが、投入元ペインが移動した時点で `NavigationController` が
+        // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
+        // 照合を通った時点で「投入時と同じ場所」が確定している。
         let follow = Self::duplicate_tag_follow(state, payload.pane_index, &items);
         let job_id = Self::with_job_manager_history(
             state,
