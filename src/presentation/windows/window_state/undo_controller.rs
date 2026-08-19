@@ -13,9 +13,9 @@
 
 use super::WindowState;
 use crate::application::batch_rename::BatchRenameUndo;
-use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
 use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
+use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
 use crate::domain::FileSystem;
 use crate::domain::file_system::{FileTimestamps, TransferSource, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
@@ -1092,7 +1092,8 @@ impl UndoState {
                 if success {
                     // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
                     // （`trash_paths` 空）を積む（厳密逆順を維持）。
-                    self.undo_stack.push(entry(build_delete_record(pd, undo_info)));
+                    self.undo_stack
+                        .push(entry(build_delete_record(pd, undo_info)));
                     self.redo_stack.clear();
                 } else if deleted_something(&undo_info) {
                     // **失敗でも、消えたものがあれば履歴に載せる**（#1757）。複数 FS にまたがる
@@ -1699,7 +1700,8 @@ mod tests {
     fn undo_success_moves_to_redo() {
         let mut s = UndoState::default();
         let id = JobId::from_raw(3);
-        s.pending.insert(id, JobHistoryContext::Undo(opaque().into()));
+        s.pending
+            .insert(id, JobHistoryContext::Undo(opaque().into()));
 
         s.apply_completion(id, true, None, Vec::new());
 
@@ -1711,7 +1713,8 @@ mod tests {
     fn undo_failure_restores_undo_stack() {
         let mut s = UndoState::default();
         let id = JobId::from_raw(4);
-        s.pending.insert(id, JobHistoryContext::Undo(opaque().into()));
+        s.pending
+            .insert(id, JobHistoryContext::Undo(opaque().into()));
 
         s.apply_completion(id, false, None, Vec::new());
 
@@ -1723,7 +1726,8 @@ mod tests {
     fn redo_success_moves_to_undo() {
         let mut s = UndoState::default();
         let id = JobId::from_raw(5);
-        s.pending.insert(id, JobHistoryContext::Redo(opaque().into()));
+        s.pending
+            .insert(id, JobHistoryContext::Redo(opaque().into()));
 
         s.apply_completion(id, true, None, Vec::new());
 
@@ -2943,7 +2947,10 @@ mod tests {
         s.apply_completion(id, true, Some(clean_info()), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        assert!(matches!(s.undo_stack[0].record, OperationRecord::Copy { .. }));
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Copy { .. }
+        ));
         assert!(s.redo_stack.is_empty());
     }
 
@@ -2964,7 +2971,10 @@ mod tests {
         s.apply_completion(id, true, Some(info), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        assert!(matches!(s.undo_stack[0].record, OperationRecord::Opaque { .. }));
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Opaque { .. }
+        ));
     }
 
     // ─── #544 部分失敗ロールバック（Explorer 準拠の手動 Undo 記録） ─────────────
@@ -2984,7 +2994,10 @@ mod tests {
         s.apply_completion(id, false, Some(clean_info()), Vec::new());
 
         assert_eq!(s.undo_stack.len(), 1);
-        assert!(matches!(s.undo_stack[0].record, OperationRecord::Copy { .. }));
+        assert!(matches!(
+            s.undo_stack[0].record,
+            OperationRecord::Copy { .. }
+        ));
         assert!(s.undo_stack[0].is_undoable());
     }
 
@@ -3176,12 +3189,15 @@ mod tests {
         for _ in 0..3 {
             let rec = s.undo_stack.pop().unwrap();
             let id = JobId::from_raw(100);
-            s.pending.insert(id, JobHistoryContext::Undo(rec.into()));
+            s.pending.insert(id, JobHistoryContext::Undo(rec));
             s.apply_completion(id, true, None, Vec::new());
         }
         // redo_stack は Undo した順（3,2,1）。
         assert_eq!(
-            s.redo_stack.iter().map(|e| op_type_of(&e.record)).collect::<Vec<_>>(),
+            s.redo_stack
+                .iter()
+                .map(|e| op_type_of(&e.record))
+                .collect::<Vec<_>>(),
             vec![3, 2, 1]
         );
         assert!(s.undo_stack.is_empty());
@@ -3189,12 +3205,15 @@ mod tests {
         for _ in 0..3 {
             let rec = s.redo_stack.pop().unwrap();
             let id = JobId::from_raw(101);
-            s.pending.insert(id, JobHistoryContext::Redo(rec.into()));
+            s.pending.insert(id, JobHistoryContext::Redo(rec));
             s.apply_completion(id, true, None, Vec::new());
         }
         // undo_stack は元の順序（1,2,3）に復帰。
         assert_eq!(
-            s.undo_stack.iter().map(|e| op_type_of(&e.record)).collect::<Vec<_>>(),
+            s.undo_stack
+                .iter()
+                .map(|e| op_type_of(&e.record))
+                .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
         assert!(s.redo_stack.is_empty());
@@ -3537,11 +3556,10 @@ mod tests {
             .undo_stack
             .push(rename_rec(local_with(vec!["C:\\new.txt"])).into());
         // in-flight な Undo ジョブを pending に登録（ガードのトリガ）。
-        state
-            .ui
-            .undo
-            .pending
-            .insert(JobId::from_raw(700), JobHistoryContext::Undo(opaque().into()));
+        state.ui.undo.pending.insert(
+            JobId::from_raw(700),
+            JobHistoryContext::Undo(opaque().into()),
+        );
 
         UndoController::perform_undo(&mut state, window);
 
@@ -3571,11 +3589,10 @@ mod tests {
             .redo_stack
             .push(rename_rec(local_with(vec!["C:\\old.txt"])).into());
         // in-flight な Redo ジョブを pending に登録（ガードのトリガ）。
-        state
-            .ui
-            .undo
-            .pending
-            .insert(JobId::from_raw(701), JobHistoryContext::Redo(opaque().into()));
+        state.ui.undo.pending.insert(
+            JobId::from_raw(701),
+            JobHistoryContext::Redo(opaque().into()),
+        );
 
         UndoController::perform_redo(&mut state, window);
 
@@ -3604,20 +3621,23 @@ mod tests {
         ));
         let created = ["C:\\dir\\a~1.txt", "C:\\dir\\b~1.txt"];
         let fs = Arc::new(MockFileSystem::new(created.to_vec()).shell_actionable());
-        state.ui.undo.undo_stack.push(OperationRecord::Duplicate {
-            fs: fs.clone(),
-            dest_dir: PathBuf::from("C:\\dir"),
-            items: vec![
-                DuplicateRecordItem {
-                    item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
-                    created: PathBuf::from(created[0]),
-                },
-                DuplicateRecordItem {
-                    item: dup_item("C:\\dir\\b.txt", "b~1.txt"),
-                    created: PathBuf::from(created[1]),
-                },
-            ],
-        }.into());
+        state.ui.undo.undo_stack.push(
+            OperationRecord::Duplicate {
+                fs: fs.clone(),
+                dest_dir: PathBuf::from("C:\\dir"),
+                items: vec![
+                    DuplicateRecordItem {
+                        item: dup_item("C:\\dir\\a.txt", "a~1.txt"),
+                        created: PathBuf::from(created[0]),
+                    },
+                    DuplicateRecordItem {
+                        item: dup_item("C:\\dir\\b.txt", "b~1.txt"),
+                        created: PathBuf::from(created[1]),
+                    },
+                ],
+            }
+            .into(),
+        );
 
         UndoController::perform_undo(&mut state, window);
 
@@ -3878,7 +3898,7 @@ mod tests {
         // Undo 成功 → redo_stack へ移動。
         let undo_id = JobId::from_raw(941);
         let popped = s.undo_stack.pop().unwrap();
-        s.pending.insert(undo_id, JobHistoryContext::Undo(popped.into()));
+        s.pending.insert(undo_id, JobHistoryContext::Undo(popped));
         s.apply_completion(undo_id, true, None, Vec::new());
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1);
@@ -3886,7 +3906,7 @@ mod tests {
         // Redo 成功 → undo_stack へ戻る。
         let redo_id = JobId::from_raw(942);
         let popped = s.redo_stack.pop().unwrap();
-        s.pending.insert(redo_id, JobHistoryContext::Redo(popped.into()));
+        s.pending.insert(redo_id, JobHistoryContext::Redo(popped));
         s.apply_completion(redo_id, true, None, Vec::new());
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -3911,7 +3931,12 @@ mod tests {
         s.pending
             .insert(id, JobHistoryContext::ForwardBulkChange(rec));
 
-        s.apply_completion(id, false, Some(applied_info(&["C:\\a.txt", "C:\\b.txt"])), Vec::new());
+        s.apply_completion(
+            id,
+            false,
+            Some(applied_info(&["C:\\a.txt", "C:\\b.txt"])),
+            Vec::new(),
+        );
 
         assert_eq!(s.undo_stack.len(), 1, "失敗でも適用済み分は記録する");
         match s.undo_stack.last().map(|e| &e.record) {
@@ -4072,7 +4097,12 @@ mod tests {
             JobHistoryContext::ForwardCreateFile(pending_create(local_fs())),
         );
 
-        assert!(s.apply_completion(id, true, Some(created_info("C:\\dir\\New File")), Vec::new()));
+        assert!(s.apply_completion(
+            id,
+            true,
+            Some(created_info("C:\\dir\\New File")),
+            Vec::new()
+        ));
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.undo_stack[0].is_undoable());
@@ -4099,7 +4129,12 @@ mod tests {
         s.pending.insert(id, JobHistoryContext::Redo(record.into()));
 
         // 再作成では既存の "New File" を避けて "New File (2)" が生まれた。
-        s.apply_completion(id, true, Some(created_info("C:\\dir\\New File (2)")), Vec::new());
+        s.apply_completion(
+            id,
+            true,
+            Some(created_info("C:\\dir\\New File (2)")),
+            Vec::new(),
+        );
 
         match &s.undo_stack[0].record {
             OperationRecord::Create { created, name, .. } => {
@@ -4118,14 +4153,17 @@ mod tests {
         let id = JobId::from_raw(1082);
         s.pending.insert(
             id,
-            JobHistoryContext::Redo(OperationRecord::Create {
-                fs: local_fs(),
-                created: PathBuf::from("C:\\dir\\New File"),
-                name: "New File".to_string(),
-                kind: CreateKind::File {
-                    parent: PathBuf::from("C:\\dir"),
-                },
-            }.into()),
+            JobHistoryContext::Redo(
+                OperationRecord::Create {
+                    fs: local_fs(),
+                    created: PathBuf::from("C:\\dir\\New File"),
+                    name: "New File".to_string(),
+                    kind: CreateKind::File {
+                        parent: PathBuf::from("C:\\dir"),
+                    },
+                }
+                .into(),
+            ),
         );
 
         s.apply_completion(id, true, None, Vec::new());

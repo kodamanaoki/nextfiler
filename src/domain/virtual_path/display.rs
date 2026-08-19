@@ -276,10 +276,7 @@ impl VirtualPathDisplay for VirtualPath {
                 // タグ（#1319）は群ごとに同じキーを繰り返す。カンマまで含めてエンコードし、
                 // 読む側は復号してから割る（名前に `&` や `=` が入っても境界が壊れない）。
                 for group in &query.tags {
-                    url.push_str(&format!(
-                        "&tag={}",
-                        urlencoding::encode(&group.join(","))
-                    ));
+                    url.push_str(&format!("&tag={}", urlencoding::encode(&group.join(","))));
                 }
                 url
             }

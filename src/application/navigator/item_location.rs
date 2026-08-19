@@ -509,9 +509,8 @@ mod tests {
     fn a_transferred_key_on_a_connection_fs_is_built_from_the_destination_location() {
         let dest = VirtualPath::from_string("sftp://host/home/alice");
         assert!(matches!(dest, VirtualPath::Sftp { .. }), "{dest:?}");
-        let key =
-            transferred_identity_key(&dest, &[], std::path::Path::new("/home/alice/a.txt"))
-                .expect("導けるはず");
+        let key = transferred_identity_key(&dest, &[], std::path::Path::new("/home/alice/a.txt"))
+            .expect("導けるはず");
         assert_eq!(key, dest.join("a.txt").to_canonical_url());
         assert!(key.starts_with("sftp://"), "{key}");
     }
@@ -565,7 +564,10 @@ mod tests {
     /// 「付け替える必要が無い」を表す（P1 が ID をキーに選んだ理由そのもの）。
     #[test]
     fn renaming_a_flat_id_item_does_not_move_its_key() {
-        assert_eq!(renamed_identity_key("gdrive://abc123", "新しい名前.docx"), None);
+        assert_eq!(
+            renamed_identity_key("gdrive://abc123", "新しい名前.docx"),
+            None
+        );
         assert_eq!(renamed_identity_key("box://99887", "new.docx"), None);
     }
 
@@ -580,12 +582,17 @@ mod tests {
         assert!(is_key_at_or_under(&child, &from));
         assert_eq!(
             rebase_identity_key(&child, &from, &to).as_deref(),
-            Some(physical(r"D:\archive\work\docs\a.txt")
-                .to_canonical_url()
-                .as_str())
+            Some(
+                physical(r"D:\archive\work\docs\a.txt")
+                    .to_canonical_url()
+                    .as_str()
+            )
         );
         // フォルダー自身も対象。
-        assert_eq!(rebase_identity_key(&from, &from, &to).as_deref(), Some(to.as_str()));
+        assert_eq!(
+            rebase_identity_key(&from, &from, &to).as_deref(),
+            Some(to.as_str())
+        );
     }
 
     /// 区切りを足さずに接頭辞一致で判定すると、名前が伸びただけの**隣のフォルダー**を
@@ -594,7 +601,10 @@ mod tests {
     fn a_sibling_with_a_longer_name_is_not_under_the_folder() {
         let from = physical(r"C:\work").to_canonical_url();
         let sibling = physical(r"C:\work2\a.txt").to_canonical_url();
-        assert!(sibling.starts_with(&from), "接頭辞としては一致する: {sibling}");
+        assert!(
+            sibling.starts_with(&from),
+            "接頭辞としては一致する: {sibling}"
+        );
         assert!(!is_key_at_or_under(&sibling, &from));
         assert_eq!(
             rebase_identity_key(&sibling, &from, &physical(r"D:\x").to_canonical_url()),

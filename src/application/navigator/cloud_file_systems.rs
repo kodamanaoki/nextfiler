@@ -141,7 +141,7 @@ impl CloudFileSystems {
 /// 検索バックエンドのレジストリは起動時に 1 度だけ組むのに対し、付与表はその後
 /// [`set_tag_manager`](CloudFileSystems::set_tag_manager) で差し込まれる。値ではなく
 /// **この入れ物**を渡すことで、組んだ時点の `None` が焼き付かない。
-impl crate::infrastructure::search_filesystem::TagStoreSource for CloudFileSystems {
+impl crate::domain::tag::TagStoreSource for CloudFileSystems {
     fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>> {
         self.tag_manager()
             .map(|m| m as Arc<dyn crate::domain::tag::TagStore>)

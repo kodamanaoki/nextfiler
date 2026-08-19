@@ -37,6 +37,7 @@ use crate::domain::file_system::{
 };
 use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::search_backend::SearchBackendProvider;
+use crate::domain::tag::{TagStore, TagStoreSource};
 use crate::domain::virtual_path::{
     SearchMatcher, SearchQuery, VirtualPath, is_recycle_bin_root_parsing_name,
 };
@@ -125,7 +126,7 @@ impl ListingSink for FilteringSink<'_, '_> {
 /// （`item_location` の単一ソース）にあり、domain から呼べないため。domain は条件を
 /// [`SearchMatcher::required_tags`] で渡すところまでを担う（`content` と同じ分担）。
 struct TagCondition {
-    store: Arc<dyn crate::domain::tag::TagStore>,
+    store: Arc<dyn TagStore>,
     /// AND の各要素が OR のタグ名（小文字化済み）。
     groups: Vec<Vec<String>>,
 }
@@ -134,7 +135,7 @@ impl TagCondition {
     /// 条件と付与表が揃っているときだけ作る。**タグ機能が配線されていなければ `None` ではなく
     /// 「常に不一致」側へ倒す**のは呼び出し側（[`ItemFilter::new`]）の役目——条件を黙って
     /// 落とすと、絞ったつもりの一覧に全件が並ぶ。
-    fn new(store: Arc<dyn crate::domain::tag::TagStore>, groups: &[Vec<String>]) -> Self {
+    fn new(store: Arc<dyn TagStore>, groups: &[Vec<String>]) -> Self {
         Self {
             store,
             groups: groups
@@ -173,10 +174,7 @@ struct ItemFilter<'a, 'm> {
 }
 
 impl<'a, 'm> ItemFilter<'a, 'm> {
-    fn new(
-        matcher: &'a SearchMatcher<'m>,
-        store: Option<&Arc<dyn crate::domain::tag::TagStore>>,
-    ) -> Self {
+    fn new(matcher: &'a SearchMatcher<'m>, store: Option<&Arc<dyn TagStore>>) -> Self {
         let groups = matcher.required_tags();
         match (groups.is_empty(), store) {
             (true, _) => Self {
@@ -226,7 +224,7 @@ pub struct SearchFileSystem {
     /// 一致項目の集め方
     strategy: SearchStrategy,
     /// タグ絞り込み（`tag:`, #1319）の照合先。タグ機能が配線されていなければ `None`。
-    tags: Option<Arc<dyn crate::domain::tag::TagStore>>,
+    tags: Option<Arc<dyn TagStore>>,
 }
 
 impl SearchFileSystem {
@@ -275,7 +273,7 @@ impl SearchFileSystem {
     ///
     /// `None` を渡せば付かない（タグ機能が配線されていない場合）。そのとき `tag:` を含む
     /// 検索は**全件不一致**になる——条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ。
-    pub fn with_tag_store(mut self, tags: Option<Arc<dyn crate::domain::tag::TagStore>>) -> Self {
+    pub fn with_tag_store(mut self, tags: Option<Arc<dyn TagStore>>) -> Self {
         self.tags = tags;
         self
     }
@@ -704,7 +702,10 @@ pub struct CloudSearchBackend {
 }
 
 impl CloudSearchBackend {
-    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>, tags: Arc<dyn TagStoreSource>) -> Self {
+    pub fn new(
+        resolver: Arc<dyn LocationFileSystemResolver>,
+        tags: Arc<dyn TagStoreSource>,
+    ) -> Self {
         Self { resolver, tags }
     }
 }
@@ -759,13 +760,8 @@ impl SearchBackendProvider for CloudSearchBackend {
             )));
         }
         Ok(Arc::new(
-            SearchFileSystem::new(
-                base_fs,
-                base_path,
-                query.clone(),
-                location_separator(base),
-            )
-            .with_tag_store(self.tags.tag_store()),
+            SearchFileSystem::new(base_fs, base_path, query.clone(), location_separator(base))
+                .with_tag_store(self.tags.tag_store()),
         ))
     }
 }
@@ -794,7 +790,10 @@ pub struct RecycleBinSearchBackend {
 }
 
 impl RecycleBinSearchBackend {
-    pub fn new(resolver: Arc<dyn LocationFileSystemResolver>, tags: Arc<dyn TagStoreSource>) -> Self {
+    pub fn new(
+        resolver: Arc<dyn LocationFileSystemResolver>,
+        tags: Arc<dyn TagStoreSource>,
+    ) -> Self {
         Self { resolver, tags }
     }
 }
@@ -892,15 +891,6 @@ pub fn build_search_backends(
     ]
 }
 
-/// タグの付与表を**その都度**引く口（#1319）。
-///
-/// 検索バックエンドのレジストリはアプリ起動時に 1 度だけ組むが、付与表はその後に差し込まれる
-/// （`CloudFileSystems::set_tag_manager`）。値で持つとレジストリを組んだ時点の `None` が
-/// 焼き付き、`tag:` が永久に効かなくなる。
-pub trait TagStoreSource: Send + Sync {
-    fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,7 +899,7 @@ mod tests {
     /// 挙動に影響しない。
     struct NoTags;
     impl TagStoreSource for NoTags {
-        fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>> {
+        fn tag_store(&self) -> Option<Arc<dyn TagStore>> {
             None
         }
     }
@@ -961,7 +951,7 @@ mod tests {
 
     /// `base` 配下に `names` を作り、`tagged` の各 `(ファイル名, タグ名列)` にタグを付けた
     /// 付与表を返す。
-    fn tagged_store(base: &Path, tagged: &[(&str, &[&str])]) -> Arc<dyn crate::domain::tag::TagStore> {
+    fn tagged_store(base: &Path, tagged: &[(&str, &[&str])]) -> Arc<dyn TagStore> {
         use crate::application::tag_manager::TagManager;
         use crate::domain::tag::{TagColor, TagStore};
 
@@ -985,7 +975,7 @@ mod tests {
     fn make_tag_filtered_fs(
         base: &Path,
         omnibar_text: &str,
-        store: Option<Arc<dyn crate::domain::tag::TagStore>>,
+        store: Option<Arc<dyn TagStore>>,
     ) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
@@ -1015,11 +1005,8 @@ mod tests {
         );
 
         // 「作業中 か あとで読む」かつ「重要」→ a.txt と b.txt。
-        let fs_and = make_tag_filtered_fs(
-            base,
-            "tag:作業中,あとで読む tag:重要",
-            Some(store.clone()),
-        );
+        let fs_and =
+            make_tag_filtered_fs(base, "tag:作業中,あとで読む tag:重要", Some(store.clone()));
         assert_eq!(found_names(&fs_and), vec!["a.txt", "b.txt"]);
 
         // 単独の群は OR だけ。
@@ -1817,7 +1804,11 @@ mod tests {
 
     #[test]
     fn registry_selects_default_backend_for_local_base() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
+        let backends = build_search_backends(
+            Arc::new(LocalFileSystem::new()),
+            stub_resolver(None),
+            no_tags(),
+        );
         // 既定レジストリには少なくとも再帰走査バックエンドが 1 つ登録されている。
         assert!(!backends.is_empty());
         let q = SearchQuery::new("x");
@@ -2102,7 +2093,11 @@ mod tests {
 
     #[test]
     fn registry_selects_cloud_backend_for_cloud_base() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
+        let backends = build_search_backends(
+            Arc::new(LocalFileSystem::new()),
+            stub_resolver(None),
+            no_tags(),
+        );
         let base = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
         };
@@ -2796,7 +2791,11 @@ mod tests {
         );
         assert!(!backend.supports(&below, &q));
         // レジストリ全体でも誰も引き受けない。
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
+        let backends = build_search_backends(
+            Arc::new(LocalFileSystem::new()),
+            stub_resolver(None),
+            no_tags(),
+        );
         assert!(backends.iter().all(|b| !b.supports(&below, &q)));
     }
 
@@ -2823,7 +2822,11 @@ mod tests {
             "基点まで透過する述語で引き受けると、解析名でない値をシェルへ渡すことになる"
         );
         // レジストリ全体でも誰も引き受けない＝`SearchUnsupported` のトーストへ落ちる。
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
+        let backends = build_search_backends(
+            Arc::new(LocalFileSystem::new()),
+            stub_resolver(None),
+            no_tags(),
+        );
         assert!(
             backends
                 .iter()
@@ -2836,7 +2839,11 @@ mod tests {
     /// 終わっていた（＝結果一覧が出ないので、導線の判定を直しても届かない）。
     #[test]
     fn registry_routes_the_recycle_bin_to_the_recycle_bin_backend() {
-        let backends = build_search_backends(Arc::new(LocalFileSystem::new()), stub_resolver(None), no_tags());
+        let backends = build_search_backends(
+            Arc::new(LocalFileSystem::new()),
+            stub_resolver(None),
+            no_tags(),
+        );
         let base = recycle_bin_base();
         let q = SearchQuery::new("x");
         let hit = backends

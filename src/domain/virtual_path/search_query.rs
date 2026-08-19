@@ -248,7 +248,10 @@ impl SearchQuery {
             parts.push(format!("{KEY_EMPTY}:{EMPTY_VALUE_FOLDERS}"));
         }
         for group in &self.tags {
-            parts.push(format!("{KEY_TAG}:{}", group.join(&TAG_OR_SEPARATOR.to_string())));
+            parts.push(format!(
+                "{KEY_TAG}:{}",
+                group.join(&TAG_OR_SEPARATOR.to_string())
+            ));
         }
         parts.join(" ")
     }

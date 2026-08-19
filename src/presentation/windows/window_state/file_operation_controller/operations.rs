@@ -1399,15 +1399,16 @@ impl FileOperationController {
             new_path,
             new_name: new_name.clone(),
         };
-        let follow = old_key.map(|key| crate::application::tag_follow::TagFollowPlan::Rename {
-            key,
-            new_name: new_name.clone(),
-        });
-        let job_id = Self::with_job_manager_history(
-            state,
-            Some(JobHistoryContext::Forward(record)),
-            |jm| jm.request_rename(path, new_name, fs, Some(window.into())),
+        let follow = old_key.map(
+            |key| crate::application::tag_follow::TagFollowPlan::Rename {
+                key,
+                new_name: new_name.clone(),
+            },
         );
+        let job_id =
+            Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |jm| {
+                jm.request_rename(path, new_name, fs, Some(window.into()))
+            });
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
         }
@@ -3435,7 +3436,12 @@ impl FileOperationController {
         if store.is_empty() {
             return None;
         }
-        let listing = state.ui.pane_manager.panes.get(pane_index)?.get_current_path();
+        let listing = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)?
+            .get_current_path();
         Some(crate::application::tag_follow::TagFollowPlan::Transfer {
             is_move: false,
             dest_dir: listing.clone(),
@@ -6739,7 +6745,8 @@ mod tests {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
         use crate::tests::mocks::MockFileSystem;
 
-        let mut state = create_test_state_with_fs(std::sync::Arc::new(MockFileSystem::new(existing)));
+        let mut state =
+            create_test_state_with_fs(std::sync::Arc::new(MockFileSystem::new(existing)));
         let store = std::sync::Arc::new(TagManager::new());
         let tag = store.create("作業中", TagColor::Red).id;
         store.assign(key, &tag);
@@ -6747,7 +6754,10 @@ mod tests {
         (state, store, tag)
     }
 
-    fn transfer_outcome(src: &str, dest: &str) -> crate::application::job_manager::TransferUndoInfo {
+    fn transfer_outcome(
+        src: &str,
+        dest: &str,
+    ) -> crate::application::job_manager::TransferUndoInfo {
         crate::application::job_manager::TransferUndoInfo {
             items: vec![(PathBuf::from(src), PathBuf::from(dest))],
             clean: true,
@@ -6773,9 +6783,10 @@ mod tests {
         let src_fs = state.services.file_system.clone();
         // 宛先は別インスタンス＝FS 跨ぎの move。同一 FS の move が可逆になる条件は
         // ごみ箱能力（`build_transfer_record`）で、モックはそれを持たない。
-        let dest_fs: std::sync::Arc<dyn crate::domain::FileSystem> = std::sync::Arc::new(
-            crate::tests::mocks::MockFileSystem::new(vec![r"D:\dst\a.txt"]),
-        );
+        let dest_fs: std::sync::Arc<dyn crate::domain::FileSystem> =
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![
+                r"D:\dst\a.txt",
+            ]));
 
         let sources = TransferSource::all_from(
             vec![PathBuf::from(r"C:\src\a.txt")],

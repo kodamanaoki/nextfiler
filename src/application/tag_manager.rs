@@ -409,7 +409,7 @@ mod tests {
     fn assign_all_merges_into_the_destinations_existing_tags() {
         let (mgr, red, blue) = manager_with_two_tags();
         mgr.assign(KEY, &blue);
-        assert!(mgr.assign_all(KEY, &[red.clone()]));
+        assert!(mgr.assign_all(KEY, std::slice::from_ref(&red)));
         assert_eq!(mgr.assigned_ids(KEY), vec![blue, red.clone()]);
         // 既に付いている ID だけなら変化なし。
         assert!(!mgr.assign_all(KEY, &[red]));
@@ -429,7 +429,7 @@ mod tests {
         let (mgr, red, blue) = manager_with_two_tags();
         mgr.assign(KEY, &red);
         mgr.assign(KEY, &blue);
-        assert!(mgr.unassign_all(KEY, &[red.clone()]));
+        assert!(mgr.unassign_all(KEY, std::slice::from_ref(&red)));
         assert_eq!(mgr.assigned_ids(KEY), vec![blue.clone()]);
         assert!(mgr.unassign_all(KEY, &[blue]));
         assert!(mgr.snapshot().assignments.is_empty());

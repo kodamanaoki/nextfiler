@@ -147,8 +147,11 @@ impl TagController {
             return;
         };
         let idx = state.ui.pane_manager.active_pane_index();
-        let mut targets: Vec<(String, std::sync::Arc<dyn crate::domain::FileSystem>, PathBuf)> =
-            Vec::new();
+        let mut targets: Vec<(
+            String,
+            std::sync::Arc<dyn crate::domain::FileSystem>,
+            PathBuf,
+        )> = Vec::new();
         for key in store.assigned_keys() {
             let vpath = VirtualPath::from_string(&key);
             // 実体を持たない場所（手編集された `tags.toml` の `tag://…` 等）は確かめようがない。
@@ -199,7 +202,10 @@ impl TagController {
             })
             .collect();
         if changes.is_empty() {
-            Self::toast(state, ToastOptions::info(crate::fl!("toast-tags-sweep-none")));
+            Self::toast(
+                state,
+                ToastOptions::info(crate::fl!("toast-tags-sweep-none")),
+            );
             return;
         }
         if !confirm_sweep(window, changes.len()) {

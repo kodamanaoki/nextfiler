@@ -342,7 +342,7 @@ mod tests {
         let red = store.create("作業中", TagColor::Red).id;
         let blue = store.create("あとで読む", TagColor::Blue).id;
         for key in assigned {
-            store.assign_all(key, &[red.clone()]);
+            store.assign_all(key, std::slice::from_ref(&red));
         }
         (store, red, blue)
     }
@@ -369,9 +369,17 @@ mod tests {
     #[test]
     fn a_move_carries_the_tag_to_the_new_key() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
-        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let plan = transfer(
+            true,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         assert!(apply_all(&store, &changes));
 
         assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
@@ -382,12 +390,23 @@ mod tests {
     #[test]
     fn a_copy_tags_the_new_item_without_losing_the_source() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
-        let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let plan = transfer(
+            false,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         apply_all(&store, &changes);
 
-        assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red.clone()]);
+        assert_eq!(
+            store.assigned_ids(&url(r"C:\work\a.txt")),
+            vec![red.clone()]
+        );
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red]);
     }
 
@@ -396,9 +415,17 @@ mod tests {
     #[test]
     fn the_destination_name_comes_from_the_outcome_not_from_the_source() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
-        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        let plan = transfer(
+            true,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]));
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]),
+        );
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a (2).txt")), vec![red]);
@@ -420,7 +447,11 @@ mod tests {
         );
 
         // b.txt は失敗して実績に現れない。
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red.clone()]);
@@ -459,8 +490,16 @@ mod tests {
         let plan = TagFollowPlan::Transfer {
             is_move: true,
             dest_dir: physical(r"D:\dst"),
-            sources: [(PathBuf::from(r"C:\src\2024\a.txt"), url(r"C:\src\2024\a.txt"))].into(),
-            rel_dirs: [(PathBuf::from(r"C:\src\2024\a.txt"), vec!["2024".to_string()])].into(),
+            sources: [(
+                PathBuf::from(r"C:\src\2024\a.txt"),
+                url(r"C:\src\2024\a.txt"),
+            )]
+            .into(),
+            rel_dirs: [(
+                PathBuf::from(r"C:\src\2024\a.txt"),
+                vec!["2024".to_string()],
+            )]
+            .into(),
         };
 
         let changes = plan.resolve(
@@ -502,10 +541,17 @@ mod tests {
             .into(),
         };
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]));
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]),
+        );
         apply_all(&store, &changes);
 
-        assert_eq!(store.assigned_ids(&url(r"C:\work\001.txt")), vec![red.clone()]);
+        assert_eq!(
+            store.assigned_ids(&url(r"C:\work\001.txt")),
+            vec![red.clone()]
+        );
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
     }
 
@@ -527,8 +573,16 @@ mod tests {
     #[test]
     fn reverting_a_move_puts_the_tag_back() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
-        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let plan = transfer(
+            true,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         apply_all(&store, &changes);
 
         assert!(revert_all(&store, &changes));
@@ -544,8 +598,16 @@ mod tests {
     #[test]
     fn reverting_a_copy_only_drops_the_new_items_tags() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
-        let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let plan = transfer(
+            false,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         apply_all(&store, &changes);
 
         revert_all(&store, &changes);
@@ -557,10 +619,18 @@ mod tests {
     #[test]
     fn the_destinations_own_tags_survive_the_follow() {
         let (store, red, blue) = store_with(&[&url(r"C:\work\a.txt")]);
-        store.assign_all(&url(r"D:\dst\a.txt"), &[blue.clone()]);
-        let plan = transfer(false, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+        store.assign_all(&url(r"D:\dst\a.txt"), std::slice::from_ref(&blue));
+        let plan = transfer(
+            false,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![blue, red]);
@@ -570,8 +640,16 @@ mod tests {
     #[test]
     fn a_transfer_of_untagged_items_changes_nothing() {
         let (store, _, _) = store_with(&[]);
-        let plan = transfer(true, r"D:\dst", &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]));
+        let plan = transfer(
+            true,
+            r"D:\dst",
+            &[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))],
+        );
+        let changes = plan.resolve(
+            &store,
+            true,
+            &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+        );
         assert!(changes.is_empty());
         assert!(!apply_all(&store, &changes));
     }
