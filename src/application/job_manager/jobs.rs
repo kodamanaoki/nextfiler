@@ -102,7 +102,7 @@ impl TransferUndoAccumulator {
             clean: self.clean,
             overwrote: self.overwrote,
             move_source_retained: self.move_source_retained,
-            destroyed: false,
+            deleted_any: false,
         });
     }
 }
@@ -328,7 +328,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
         overwrote: false,
         move_source_retained: false,
-        destroyed: false,
+        deleted_any: false,
     });
 }
 
@@ -345,7 +345,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         // 生成は上書きも move の出所残存も伴わない。
         overwrote: false,
         move_source_retained: false,
-        destroyed: false,
+        deleted_any: false,
     });
 }
 
@@ -525,7 +525,7 @@ impl FileJob for BatchRenameJob {
             // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -612,9 +612,9 @@ impl FileJob for DeleteJob {
             //
             // **失っても「失った」ことは記録する**（#1757）。グループ 1 が成功しグループ 2 が
             // 失敗すると、実体が戻せない形で消えているのに履歴へ何も載らず、直後の `Z` が
-            // 一つ前の無関係な操作を取り消す。`destroyed` を立てて完了通知へ運び、失敗でも
+            // 一つ前の無関係な操作を取り消す。`deleted_any` を立てて完了通知へ運び、失敗でも
             // `Opaque` が積まれるようにする（グループ内の部分失敗を伝えるのは #1764）。
-            let mut destroyed = false;
+            let mut deleted_any = false;
             let result = (|| -> Result<(), AppError> {
                 for group in groups {
                     let (paths, names): (Vec<PathBuf>, Vec<String>) =
@@ -632,18 +632,18 @@ impl FileJob for DeleteJob {
                             )
                         })
                         .unwrap_or_else(|| Err(unsupported_write_err()))?;
-                    destroyed = true;
+                    deleted_any = true;
                 }
                 Ok(())
             })();
-            if destroyed {
+            if deleted_any {
                 *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
                     // 復元の材料は無い（ごみ箱内パスが生まれない）ので `items` は空・`clean` は偽。
                     items: Vec::new(),
                     clean: false,
                     overwrote: false,
                     move_source_retained: false,
-                    destroyed: true,
+                    deleted_any: true,
                 });
             }
             return result;
@@ -658,10 +658,15 @@ impl FileJob for DeleteJob {
         // ——copy/move の `TransferUndoAccumulator::finish` と同じ形。
         //
         // 失敗時にこれを消費するのは `UndoState::apply_completion` の `ForwardDelete` 腕で、
-        // 実績があれば `Opaque` を積む（#1757）。**グループ内での部分失敗は伝わらない**
+        // 実変更があれば `Opaque` を積む（#1757）。**グループ内での部分失敗は伝わらない**
         // ——ローカルの `delete_items` は取りこぼしがあると `Err` を返し、消せた分を戻り値へ
         // 載せない。そこを直すのは #1764（FS 実装全体へ波及する）。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // **「消えたか」は捕捉件数では測れない**（PR#1773 レビュー P1 の再指摘）。捕捉非対応の
+        // FS（クラウド等）は削除に成功しても `Ok(Vec::new())` を返すので、そのグループが
+        // 成功したあと別グループで失敗すると `trashed` は空のまま——件数で見ると「何も
+        // 起きなかった」と読めてしまう。グループが `Ok` を返したこと自体を印にする。
+        let mut deleted_any = false;
         // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
         // 判定は投入側（`PendingDelete::from_sources`）にもあるが、二重に倒しておく
         // （`TransferUndoAccumulator::note_src_fs_count` と同じ扱い）。
@@ -682,6 +687,8 @@ impl FileJob for DeleteJob {
                         )
                     })
                     .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                // `Ok` はそのグループの全件を消したという契約（取りこぼしは `Err`）。
+                deleted_any = true;
                 if done.len() != paths.len() {
                     clean = false;
                 }
@@ -698,8 +705,7 @@ impl FileJob for DeleteJob {
             // delete は上書き・move 出所残存いずれも無い（#544）。
             overwrote: false,
             move_source_retained: false,
-            // ごみ箱送りは戻せる（`items` が復元の材料）ので「失った」ではない。
-            destroyed: false,
+            deleted_any,
         });
         result
     }
@@ -1060,7 +1066,7 @@ impl FileJob for DuplicateJob {
             // 複製は一意名を解決してから作るので上書きは起きず、move の出所残存とも無縁。
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

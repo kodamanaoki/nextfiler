@@ -548,15 +548,16 @@ fn build_batch_rename_record(
 /// Undo（`restore_items`）も Redo（再削除）も単一 FS へ投げる形なので、複数 FS の削除は
 /// そこへ載せられない——`trash_paths` を空にした `Delete` にすると Redo が別 FS のパスを
 /// 1 つの FS へ投げる（#1545 の事故形）。記録そのものは落とさない（#541 / #1758）。
-/// 完了通知の実績が「実体が 1 件でも消えた」ことを表しているか（#1757）。
+/// 完了通知が「実体が 1 件でも消えた」ことを表しているか（#1757）。
 ///
-/// ごみ箱送りは捕捉したごみ箱内パス（`items`）が、恒久削除は
-/// [`TransferUndoInfo::destroyed`] が印になる。恒久削除にごみ箱内パスは生まれないので、
-/// `items` の空・非空だけでは前者しか見られない。
+/// **捕捉件数（`items`）では測れない。** 捕捉非対応の FS（クラウド等）は削除に成功しても
+/// `delete_items` が `Ok(Vec::new())` を返すので、そのグループが消えたあと別グループで
+/// 失敗すると `items` は空のまま——件数で見ると「何も起きなかった」と読める。恒久削除も
+/// 同じくごみ箱内パスを持たない。判定はジョブ層が立てる
+/// [`TransferUndoInfo::deleted_any`] だけに乗せる（`items` は復元の材料であって、
+/// 実変更があったかの印ではない）。
 fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
-    undo_info
-        .as_ref()
-        .is_some_and(|i| !i.items.is_empty() || i.destroyed)
+    undo_info.as_ref().is_some_and(|i| i.deleted_any)
 }
 
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
@@ -1162,9 +1163,9 @@ impl UndoController {
         success: bool,
         undo_info: Option<TransferUndoInfo>,
     ) {
-        let destroyed = undo_info.as_ref().is_some_and(|i| i.destroyed);
+        let deleted_any = undo_info.as_ref().is_some_and(|i| i.deleted_any);
         let consumed = state.ui.undo.apply_completion(job_id, success, undo_info);
-        if !consumed && (success || destroyed) && Self::is_recordable_mutation(op_type) {
+        if !consumed && (success || deleted_any) && Self::is_recordable_mutation(op_type) {
             state.ui.undo.record_opaque(op_type);
         }
     }
@@ -1723,7 +1724,7 @@ mod tests {
             clean,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         }
     }
 
@@ -1829,7 +1830,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
         let rec = build_delete_record(pd, Some(info));
         match &rec {
@@ -1861,7 +1862,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
         let rec = build_delete_record(pd, Some(info));
         assert!(matches!(rec, OperationRecord::Delete { .. }));
@@ -1945,7 +1946,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: true,
         };
 
         assert!(s.apply_completion(id, false, Some(info)));
@@ -1959,6 +1960,47 @@ mod tests {
             "消えたものがあるなら失敗でも履歴に積む: {:?}",
             s.undo_stack.len()
         );
+        assert!(
+            s.redo_stack.is_empty(),
+            "実変更があったので redo 系列は無効"
+        );
+    }
+
+    /// **捕捉非対応の FS が先に成功した削除も履歴に載ること**（PR#1773 レビュー P1 の再指摘）。
+    ///
+    /// クラウド FS の `delete_items` は成功しても `Ok(Vec::new())` を返す。その後のグループが
+    /// 失敗すると `items` は空のままなので、**捕捉件数で「消えたか」を測ると
+    /// 「何も起きなかった」と読める**——サーバー側ごみ箱へ移動済みなのに履歴へ載らず、
+    /// 直後の `Z` が一つ前の無関係な操作を取り消す。判定は `deleted_any` に乗せる。
+    #[test]
+    fn a_failed_delete_lands_in_the_history_even_when_nothing_was_captured() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let id = JobId::from_raw(1764);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardDelete(PendingDelete {
+                fs: None,
+                paths: vec![PathBuf::from("gdrive://x"), PathBuf::from("C:\\a.txt")],
+                names: vec!["報告書".to_string(), "a.txt".to_string()],
+            }),
+        );
+        // グループ 1（クラウド）は消せたが捕捉非対応で実績は空。グループ 2 で失敗。
+        let info = TransferUndoInfo {
+            items: Vec::new(),
+            clean: false,
+            overwrote: false,
+            move_source_retained: false,
+            deleted_any: true,
+        };
+
+        assert!(s.apply_completion(id, false, Some(info)));
+        assert_eq!(
+            s.undo_stack.len(),
+            1,
+            "捕捉できていなくても、消えたなら履歴に積む"
+        );
+        assert!(!s.undo_stack[0].is_undoable(), "積まれるが取り消せない");
         assert!(
             s.redo_stack.is_empty(),
             "実変更があったので redo 系列は無効"
@@ -1984,7 +2026,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
 
         assert!(s.apply_completion(id, false, Some(info)));
@@ -2013,7 +2055,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
         let rec = build_delete_record(pd, Some(info));
         assert!(
@@ -2050,7 +2092,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
 
         s.apply_completion(id, true, Some(fresh));
@@ -2091,7 +2133,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
 
         s.apply_completion(id, true, Some(info));
@@ -2157,19 +2199,19 @@ mod tests {
     ///
     /// 恒久削除は文脈を持たない（#1758）ので、`success` だけを見る形では、複数 FS にまたがる
     /// 削除でグループ 1 が消えてグループ 2 が失敗したときに履歴へ何も載らない。ごみ箱内パスは
-    /// 生まれないので判定材料は [`TransferUndoInfo::destroyed`] のほう。
+    /// 生まれないので判定材料は [`TransferUndoInfo::deleted_any`] のほう。
     #[test]
     fn a_failed_permanent_delete_that_destroyed_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
         state.ui.undo.undo_stack.push(rename_rec(local_fs()));
         state.ui.undo.redo_stack.push(opaque());
 
-        let destroyed = |destroyed: bool| TransferUndoInfo {
+        let deleted_any = |deleted_any: bool| TransferUndoInfo {
             items: Vec::new(),
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            destroyed,
+            deleted_any,
         };
 
         // 1 件も消えていない失敗は積まない（実変更が無い）。
@@ -2178,7 +2220,7 @@ mod tests {
             JobId::from_raw(1),
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
-            Some(destroyed(false)),
+            Some(deleted_any(false)),
         );
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -2192,7 +2234,7 @@ mod tests {
             JobId::from_raw(2),
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
-            Some(destroyed(true)),
+            Some(deleted_any(true)),
         );
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -2238,7 +2280,7 @@ mod tests {
                 clean: true,
                 overwrote: false,
                 move_source_retained: false,
-                destroyed: false,
+                deleted_any: false,
             }),
         );
 
@@ -2316,7 +2358,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         }
     }
 
@@ -2626,7 +2668,7 @@ mod tests {
             clean: false,
             overwrote: true,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         }
     }
 
@@ -2739,7 +2781,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -2908,7 +2950,7 @@ mod tests {
         let fs = local_fs();
         let info = TransferUndoInfo {
             move_source_retained: true,
-            destroyed: false,
+            deleted_any: false,
             ..clean_info()
         };
         assert!(build_partial_transfer_record(pending_copy(&fs, true), Some(info)).is_none());
@@ -3143,7 +3185,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
@@ -3682,7 +3724,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         }
     }
 
@@ -3822,7 +3864,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            destroyed: false,
+            deleted_any: false,
         }
     }
 
@@ -3868,7 +3910,7 @@ mod tests {
                 clean: true,
                 overwrote: false,
                 move_source_retained: false,
-                destroyed: false,
+                deleted_any: false,
             }),
         );
         match &rec {

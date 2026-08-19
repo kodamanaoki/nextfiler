@@ -6163,7 +6163,7 @@ mod tests {
             overwrote: false,
             move_source_retained,
             // 転送は「戻せない形で失う」操作ではない（#1757）。
-            destroyed: false,
+            deleted_any: false,
         }
     }
 

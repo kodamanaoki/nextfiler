@@ -1048,13 +1048,54 @@ fn a_partially_failed_delete_still_records_what_was_trashed() {
         vec![&a1],
         "消えた分だけが実績として載ること"
     );
+    assert!(undo.deleted_any, "消えたので実変更の印が立つ");
     assert!(!undo.clean, "失敗した削除は可逆にしない");
+}
+
+/// **捕捉非対応の FS が先に成功した削除でも「消えた」と伝わること**
+/// （PR#1773 レビュー P1 の再指摘）。
+///
+/// クラウド FS の `delete_items` は成功しても `Ok(Vec::new())` を返すので、捕捉件数で
+/// 「消えたか」を測ると 0 件＝何も起きなかった、と読める。実際にはサーバー側ごみ箱へ
+/// 移動済みで、その後のグループが失敗すると履歴に何も載らず直後の `Z` が一つ前の操作を
+/// 取り消す。順序（捕捉非対応が先）ごと固定する。
+#[test]
+fn a_failed_delete_reports_the_change_even_when_the_first_group_captured_nothing() {
+    // 捕捉非対応（既定のモック）＝ `Ok(Vec::new())` を返す。
+    let fs_cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+    let local_path = PathBuf::from("C:\\a\\1.txt");
+    let local_inner = MockFileSystem::new(vec![]);
+    local_inner.set_trash_capture(true);
+    local_inner.set_error(local_path.clone(), "delete denied".to_string());
+    let fs_local: Arc<dyn FileSystem> = Arc::new(local_inner);
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (PathBuf::from("gdrive://x"), "報告書".into(), fs_cloud),
+            (local_path, "1.txt".into(), fs_local),
+        ]),
+        hwnd: None,
+        permanent: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
+    let undo = undo.expect("失敗でも transfer_undo は載る");
+    assert!(
+        undo.items.is_empty(),
+        "前提: 捕捉非対応なので復元の材料は 1 件も無い"
+    );
+    assert!(
+        undo.deleted_any,
+        "捕捉できていなくても消えたのだから実変更の印は立つ"
+    );
 }
 
 /// 恒久削除が**途中で失敗しても「失った」ことは伝わる**こと（#1757 / PR#1773 レビュー P1）。
 ///
 /// 恒久削除にごみ箱内パスは生まれないので、`items` の空・非空では「消えた」を表せない。
-/// [`TransferUndoInfo::destroyed`] が立たないと、完了通知は `success == false` だけを見て
+/// [`TransferUndoInfo::deleted_any`] が立たないと、完了通知は `success == false` だけを見て
 /// 履歴に何も積まず、**戻せない形で消えているのに**直後の `Z` が一つ前の操作を取り消す。
 #[test]
 fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
@@ -1077,7 +1118,10 @@ fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
 
     assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
     let undo = undo.expect("失った実績は失敗でも載る");
-    assert!(undo.destroyed, "1 グループでも消えたら destroyed が立つ");
+    assert!(
+        undo.deleted_any,
+        "1 グループでも消えたら deleted_any が立つ"
+    );
     assert!(
         undo.items.is_empty() && !undo.clean,
         "恒久削除に復元の材料は無い"
@@ -1102,8 +1146,8 @@ fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
 
     assert!(res.is_err());
     assert!(
-        undo.is_none_or(|u| !u.destroyed),
-        "1 件も消えていないなら destroyed は立たない"
+        undo.is_none_or(|u| !u.deleted_any),
+        "1 件も消えていないなら deleted_any は立たない"
     );
 }
 
