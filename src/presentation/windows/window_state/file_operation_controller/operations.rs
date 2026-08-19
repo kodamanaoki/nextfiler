@@ -329,6 +329,13 @@ impl FileOperationController {
     /// 実績（`TransferUndoInfo`）を持たないので、適用はジョブが成功したときだけ——部分失敗で
     /// 残ったファイルのタグまで落とすと、実体は在るのにタグだけ黙って消える。
     ///
+    /// #1757 の [`TransferUndoInfo::deleted_any`] は「**何かは**消えた」までしか言わないので、
+    /// 部分失敗の判定材料にはならない（どれが消えたかが分からない）。全件成功に賭けて落とすより、
+    /// 残骸を残して[掃除](super::super::TagController::handle_sweep_missing)へ回すほうが安全側。
+    ///
+    /// [`TransferUndoInfo::deleted_any`]:
+    ///     crate::application::job_manager::TransferUndoInfo::deleted_any
+    ///
     /// キーは**ジョブへ渡すのと同じ項目列**（`sources`）から導く（#1757 と同じ規約。同じ材料
     /// から 2 度導くと片方を忘れる, #1645）。横断集約一覧（`tag://{id}`）からの削除では項目
     /// ごとに FS が違うが、そこは合成一覧なので項目パス自身がロケーションになり、`source_keys`
@@ -6815,6 +6822,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
+            deleted_any: false,
         }
     }
 
@@ -6949,9 +6957,11 @@ mod tests {
 
             FileOperationController::submit_delete(
                 &mut state,
-                vec![PathBuf::from(r"C:\a.txt")],
-                vec!["a.txt".to_string()],
-                fs,
+                TransferSource::all_from(
+                    vec![PathBuf::from(r"C:\a.txt")],
+                    vec!["a.txt".to_string()],
+                    &fs,
+                ),
                 HWND(std::ptr::null_mut()),
                 permanent,
             );

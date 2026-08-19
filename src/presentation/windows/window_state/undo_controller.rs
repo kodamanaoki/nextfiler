@@ -1106,9 +1106,9 @@ impl UndoState {
                     // ——「実績分だけを記録する」形（`build_duplicate_record` / #1427 と同型）へ
                     // 直すのは #1764。転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）
                     // のと分かれるのは、**削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
-                    self.undo_stack.push(OperationRecord::Opaque {
+                    self.undo_stack.push(entry(OperationRecord::Opaque {
                         op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
-                    });
+                    }));
                     self.redo_stack.clear();
                 }
             }
@@ -2058,7 +2058,7 @@ mod tests {
     #[test]
     fn a_failed_delete_that_trashed_something_still_lands_in_the_history() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1757);
         s.pending.insert(
             id,
@@ -2080,10 +2080,10 @@ mod tests {
             deleted_any: true,
         };
 
-        assert!(s.apply_completion(id, false, Some(info)));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert!(
             matches!(
-                s.undo_stack.last(),
+                s.undo_stack.last().map(|e| &e.record),
                 Some(OperationRecord::Opaque {
                     op_type: crate::application::job_manager::file_op::DELETE_ITEMS
                 })
@@ -2106,7 +2106,7 @@ mod tests {
     #[test]
     fn a_failed_delete_lands_in_the_history_even_when_nothing_was_captured() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1764);
         s.pending.insert(
             id,
@@ -2125,7 +2125,7 @@ mod tests {
             deleted_any: true,
         };
 
-        assert!(s.apply_completion(id, false, Some(info)));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert_eq!(
             s.undo_stack.len(),
             1,
@@ -2142,7 +2142,7 @@ mod tests {
     #[test]
     fn a_failed_delete_that_removed_nothing_is_not_recorded() {
         let mut s = UndoState::default();
-        s.redo_stack.push(opaque());
+        s.redo_stack.push(opaque().into());
         let id = JobId::from_raw(1758);
         s.pending.insert(
             id,
@@ -2160,7 +2160,7 @@ mod tests {
             deleted_any: false,
         };
 
-        assert!(s.apply_completion(id, false, Some(info)));
+        assert!(s.apply_completion(id, false, Some(info), Vec::new()));
         assert!(s.undo_stack.is_empty(), "何も消えていない失敗は積まない");
         assert_eq!(s.redo_stack.len(), 1, "redo 系列もそのまま");
     }
@@ -2334,8 +2334,8 @@ mod tests {
     #[test]
     fn a_failed_permanent_delete_that_destroyed_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
-        state.ui.undo.undo_stack.push(rename_rec(local_fs()));
-        state.ui.undo.redo_stack.push(opaque());
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+        state.ui.undo.redo_stack.push(opaque().into());
 
         let deleted_any = |deleted_any: bool| TransferUndoInfo {
             items: Vec::new(),
