@@ -541,9 +541,17 @@ fn build_batch_rename_record(
 
 /// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
 ///
-/// 削除時に全トップレベル項目のごみ箱内パスを捕捉でき（`clean`）、復元能力を持つローカル FS の
-/// ときのみ可逆な `trash_paths` を載せる。捕捉漏れ／恒久削除／クラウドは `trash_paths` を空にし、
-/// 記録のみ・Undo 不可とする（厳密逆順は維持）。WindowState を介さない純粋ロジック。
+/// **記録するのは「実際に消えた分」だけ**（#1764。`build_duplicate_record` / #1427 と同型）。
+/// 2 件選んで 1 件がロックで残ったとき、全件を載せると Redo が残った側まで消しにいき、
+/// 逆に何も載せないと直後の `Z` が一つ前の無関係な操作を取り消す。ごみ箱内パスを捕捉でき、
+/// 復元能力を持つローカル FS のときだけ、捕捉できた項目に絞った可逆な `trash_paths` を載せる。
+///
+/// 材料を持たない削除（恒久削除・捕捉非対応のクラウド）は `trash_paths` を空にし、投入した
+/// 全件を載せた記録のみ・Undo 不可のレコードにする（厳密逆順は維持）。**そこで実績分へ
+/// 絞ってはいけない**——材料の欠如は「消えなかった」ではない（#1757）。
+///
+/// 1 件も消えなかった失敗は `None`（記録自体を積まない）。空のレコードを積むと `Z` が
+/// 「取り消せません」で 1 段消費し、その手前の操作へ届かなくなる。WindowState を介さない純粋ロジック。
 ///
 /// **対象 FS が 1 つに定まらない削除（`fs: None`, #1757）は `Opaque` を積む。** `Delete` レコードは
 /// Undo（`restore_items`）も Redo（再削除）も単一 FS へ投げる形なので、複数 FS の削除は
@@ -561,24 +569,71 @@ fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
     undo_info.as_ref().is_some_and(|i| i.deleted_any)
 }
 
-fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
+fn build_delete_record(
+    pd: PendingDelete,
+    undo_info: Option<TransferUndoInfo>,
+    success: bool,
+) -> Option<OperationRecord> {
+    // 1 件も消えなかった失敗は積まない（実変更が無いので履歴に載せる理由がない）。成功は
+    // 実績の有無に関わらず積む——通知を載せない経路（`undo_info` が無い）でも操作は起きている。
+    if !success && !deleted_something(&undo_info) {
+        return None;
+    }
     let Some(fs) = pd.fs else {
-        return OperationRecord::Opaque {
+        return Some(OperationRecord::Opaque {
             op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
-        };
+        });
     };
-    let trash_paths = match undo_info {
-        Some(info) if info.clean && fs.as_shell_actionable().is_some() => {
-            info.items.into_iter().map(|(_, trash)| trash).collect()
-        }
+    // 復元の材料。出所 FS が 1 つ（`clean`）で、ごみ箱内パスを捕捉でき、かつ復元能力を持つ
+    // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
+    // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
+    let captured: Vec<(PathBuf, PathBuf)> = match undo_info {
+        Some(info) if info.clean && fs.as_shell_actionable().is_some() => info.items,
         _ => Vec::new(),
     };
-    OperationRecord::Delete {
-        fs,
-        paths: pd.paths,
-        names: pd.names,
-        trash_paths,
+    if captured.is_empty() {
+        // 材料が無い（恒久削除・捕捉非対応の FS・捕捉に全部失敗した）。**投入した全件**を
+        // 載せた記録のみのレコードにする。ここで実績分へ絞れないのは、材料の欠如が
+        // 「消えなかった」を意味しないから——絞ると成功したクラウド削除が空になる（#1757）。
+        return Some(OperationRecord::Delete {
+            fs,
+            paths: pd.paths,
+            names: pd.names,
+            trash_paths: Vec::new(),
+        });
     }
+    // **実績分だけを記録する**（#1764。`build_duplicate_record` / #1427 と同型）。
+    //
+    // `paths` / `names` も一緒に絞るのが要点。`trash_paths` だけ絞ると、Redo（再削除）が
+    // **消えなかった項目まで**消しにいく——記録は「この操作が実際にしたこと」でなければ、
+    // 逆向きにも同じ向きにも正しく再生できない。
+    let (paths, (names, trash_paths)): (Vec<PathBuf>, (Vec<String>, Vec<PathBuf>)) = pd
+        .paths
+        .into_iter()
+        .zip(pd.names)
+        .filter_map(|(path, name)| {
+            captured
+                .iter()
+                .find(|(src, _)| *src == path)
+                .map(|(_, trash)| (path, (name, trash.clone())))
+        })
+        .unzip();
+    if paths.is_empty() {
+        // 捕捉はあったのにトップレベルのどれとも一致しない（起こらないはずだが、起きたなら
+        // 実績を名指しできない）。記録のみへ落とす——履歴から落とすよりは安全側。
+        return Some(OperationRecord::Delete {
+            fs,
+            paths: captured.into_iter().map(|(src, _)| src).collect(),
+            names: Vec::new(),
+            trash_paths: Vec::new(),
+        });
+    }
+    Some(OperationRecord::Delete {
+        fs,
+        paths,
+        names,
+        trash_paths,
+    })
 }
 
 /// Redo（再適用）成功後にスタックへ戻すレコードを、再実行で捕捉した `undo_info` で更新する（#563）。
@@ -600,16 +655,31 @@ fn rebuild_redo_record(
 ) -> OperationRecord {
     match record {
         OperationRecord::Delete {
-            fs, paths, names, ..
-        } => build_delete_record(
-            PendingDelete {
-                // `Delete` レコードが在ること自体が「対象 FS は 1 つ」の証（#1757）。
-                fs: Some(fs),
-                paths,
-                names,
-            },
-            undo_info,
-        ),
+            fs,
+            paths,
+            names,
+            trash_paths,
+        } => {
+            // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直しに失敗して
+            // 記録を落とすと、まだ生きている Undo 対象を履歴から取りこぼす（`Create` と同じ守り）。
+            let fallback = OperationRecord::Delete {
+                fs: fs.clone(),
+                paths: paths.clone(),
+                names: names.clone(),
+                trash_paths,
+            };
+            build_delete_record(
+                PendingDelete {
+                    // `Delete` レコードが在ること自体が「対象 FS は 1 つ」の証（#1757）。
+                    fs: Some(fs),
+                    paths,
+                    names,
+                },
+                undo_info,
+                true,
+            )
+            .unwrap_or(fallback)
+        }
         OperationRecord::Create {
             fs,
             created,
@@ -1089,26 +1159,15 @@ impl UndoState {
                 }
             }
             JobHistoryContext::ForwardDelete(pd) => {
-                if success {
-                    // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
-                    // （`trash_paths` 空）を積む（厳密逆順を維持）。
-                    self.undo_stack
-                        .push(entry(build_delete_record(pd, undo_info)));
-                    self.redo_stack.clear();
-                } else if deleted_something(&undo_info) {
-                    // **失敗でも、消えたものがあれば履歴に載せる**（#1757）。複数 FS にまたがる
-                    // 削除は FS ごとに順に実行するので、グループ 1 が成功しグループ 2 が失敗する
-                    // ——実体が消えているのに何も積まないと、直後の `Z` が一つ前の無関係な操作を
-                    // 取り消す（#1720 と同じ失敗条件）。
-                    //
-                    // 積むのは `Opaque` で、可逆な部分レコードにはしない。`Delete` は
-                    // `paths` 全件を Redo で消し直す形なので、消えなかった項目まで巻き込む
-                    // ——「実績分だけを記録する」形（`build_duplicate_record` / #1427 と同型）へ
-                    // 直すのは #1764。転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）
-                    // のと分かれるのは、**削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
-                    self.undo_stack.push(entry(OperationRecord::Opaque {
-                        op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
-                    }));
+                // **成功・部分失敗のいずれでも、実際に消えた分を 1 バッチとして記録する**
+                // （#1764）。成功時のみ記録にすると、2 件中 1 件がロックで残った削除が履歴に
+                // 載らず、直後の `Z` が一つ前の無関係な操作を取り消す（#1720 / #1758 と同じ
+                // 失敗条件）。逆に全件を記録すると、消えなかった項目まで Redo で消してしまう。
+                //
+                // 転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）のと分かれるのは、
+                // **削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
+                if let Some(record) = build_delete_record(pd, undo_info, success) {
+                    self.undo_stack.push(entry(record));
                     self.redo_stack.clear();
                 }
             }
@@ -1944,73 +2003,144 @@ mod tests {
         );
     }
 
+    /// ごみ箱内パス（復元の鍵）を組む。`$R` 名だけ渡せば済むようにしてある。
+    fn trash(name: &str) -> PathBuf {
+        PathBuf::from(format!("C:\\$Recycle.Bin\\x\\{name}"))
+    }
+
+    /// 削除の完了通知を組む。`captured` は `(元パス, ごみ箱内の $R 名)`。
+    ///
+    /// `deleted_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
+    /// してある——ここを件数から導くと、テストの側で欠陥を再現できなくなる。
+    fn delete_info(captured: &[(&str, &str)]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: captured
+                .iter()
+                .map(|(src, name)| (PathBuf::from(src), trash(name)))
+                .collect(),
+            // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            deleted_any: true,
+        }
+    }
+
+    /// 全件捕捉＋ローカル FS → trash_paths を載せた可逆 Delete（従来どおり）。
     #[test]
     fn build_delete_record_clean_capture_is_undoable() {
-        // 全件捕捉（clean）＋ローカル FS → trash_paths を載せた可逆 Delete。
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs.clone()),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
         };
-        let info = TransferUndoInfo {
-            items: vec![(
-                PathBuf::from("C:\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
-            )],
-            clean: true,
-            overwrote: false,
-            move_source_retained: false,
-            deleted_any: false,
-        };
-        let rec = build_delete_record(pd, Some(info));
+        let rec = build_delete_record(pd, Some(delete_info(&[("C:\\a.txt", "$R1.txt")])), true)
+            .expect("成功した削除は必ず記録される");
         match &rec {
-            OperationRecord::Delete { trash_paths, .. } => {
-                assert_eq!(
-                    trash_paths,
-                    &vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")]
-                );
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(paths, &vec![PathBuf::from("C:\\a.txt")]);
+                assert_eq!(names, &vec!["a.txt".to_string()]);
+                assert_eq!(trash_paths, &vec![trash("$R1.txt")]);
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
         assert!(rec.is_undoable());
     }
 
+    /// **部分的にしか消えなかった削除は、消えた分だけを可逆に記録する**（#1764）。
+    ///
+    /// 2 件選んで 1 件がロックで残ったとき、旧実装は全件を載せたうえで `trash_paths` を空に
+    /// していた＝消えた側も復元できず、`Z` は「取り消せません」で 1 段消費するだけだった。
+    /// `paths` / `names` も一緒に絞るのが要点——`trash_paths` だけ絞ると、Redo（再削除）が
+    /// **消えなかった項目まで**消しにいく（`build_duplicate_record` / #1427 と同型）。
     #[test]
-    fn build_delete_record_unclean_capture_is_not_undoable() {
-        // 一部恒久削除（clean=false）→ trash_paths 空・非可逆（厳密逆順は Delete 記録で維持）。
+    fn build_delete_record_records_only_what_was_actually_deleted() {
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs.clone()),
-            paths: vec![PathBuf::from("C:\\a.txt")],
-            names: vec!["a.txt".to_string()],
+            paths: vec![
+                PathBuf::from("C:\\gone.txt"),
+                PathBuf::from("C:\\locked.txt"),
+            ],
+            names: vec!["gone.txt".to_string(), "locked.txt".to_string()],
         };
-        let info = TransferUndoInfo {
-            items: vec![(
-                PathBuf::from("C:\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
-            )],
-            clean: false,
-            overwrote: false,
-            move_source_retained: false,
-            deleted_any: false,
+        // 捕捉できたのは 1 件だけ（もう 1 件はロックで残った）。
+        let rec = build_delete_record(pd, Some(delete_info(&[("C:\\gone.txt", "$R1.txt")])), true)
+            .expect("消えた分があるなら記録される");
+        match &rec {
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(
+                    paths,
+                    &vec![PathBuf::from("C:\\gone.txt")],
+                    "残った側を Redo で巻き込まない"
+                );
+                assert_eq!(names, &vec!["gone.txt".to_string()]);
+                assert_eq!(trash_paths, &vec![trash("$R1.txt")]);
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable(), "消えた側は Z で戻せる");
+    }
+
+    /// **材料が無いことは「消えなかった」ではない**（#1757）。捕捉非対応の FS は成功しても
+    /// 実績が空なので、そこで実績分へ絞ると成功した削除が空のレコードになる。
+    #[test]
+    fn build_delete_record_without_material_keeps_every_submitted_path() {
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")],
+            names: vec!["a.txt".to_string(), "b.txt".to_string()],
         };
-        let rec = build_delete_record(pd, Some(info));
-        assert!(matches!(rec, OperationRecord::Delete { .. }));
-        assert!(!rec.is_undoable());
+        let rec = build_delete_record(pd, Some(delete_info(&[])), true).expect("成功は記録される");
+        match &rec {
+            OperationRecord::Delete {
+                paths, trash_paths, ..
+            } => {
+                assert_eq!(paths.len(), 2, "材料が無いだけで消えている");
+                assert!(trash_paths.is_empty());
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(!rec.is_undoable(), "復元の鍵が無いので取り消せない");
     }
 
     #[test]
     fn build_delete_record_missing_info_is_not_undoable() {
-        // 捕捉情報なし（クラウド等）→ 非可逆 Delete。
+        // 捕捉情報なし（通知を載せない経路）→ 非可逆 Delete。
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
         };
-        let rec = build_delete_record(pd, None);
+        let rec = build_delete_record(pd, None, true).expect("成功は記録される");
         assert!(!rec.is_undoable());
+    }
+
+    /// 1 件も消えなかった失敗は記録しない（実変更が無いので履歴に載せる理由がない）。
+    #[test]
+    fn build_delete_record_of_a_failure_that_removed_nothing_is_none() {
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("C:\\a.txt")],
+            names: vec!["a.txt".to_string()],
+        };
+        let mut info = delete_info(&[]);
+        info.deleted_any = false;
+        assert!(build_delete_record(pd, Some(info), false).is_none());
     }
 
     /// 投入時の文脈は、**ジョブへ渡すのと同じ項目列**から対象 FS と paths/names を導く（#1757）。
@@ -2138,6 +2268,56 @@ mod tests {
         );
     }
 
+    /// **グループ内で部分的に失敗した削除は、消えた分を可逆に積む**（#1764）。
+    ///
+    /// 2 件選んで 1 件がロックで残った削除は `Err` で返るが、もう 1 件はごみ箱にある。旧実装は
+    /// ここで何も積まず（`success` のときだけ積んでいた）、直後の `Z` が一つ前の無関係な操作を
+    /// 取り消した。#1757 で `Opaque` は積むようになったが、それだと**消えた側も戻せない**。
+    #[test]
+    fn a_partially_failed_delete_is_still_undoable_for_what_it_removed() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(1764);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardDelete(PendingDelete {
+                fs: Some(local_fs()),
+                paths: vec![
+                    PathBuf::from("C:\\gone.txt"),
+                    PathBuf::from("C:\\locked.txt"),
+                ],
+                names: vec!["gone.txt".to_string(), "locked.txt".to_string()],
+            }),
+        );
+
+        // 1 件だけ消えて（捕捉あり）、もう 1 件はロックで残った＝ジョブは Err。
+        assert!(s.apply_completion(
+            id,
+            false,
+            Some(delete_info(&[("C:\\gone.txt", "$R1.txt")])),
+            Vec::new()
+        ));
+        let record = &s.undo_stack.last().expect("消えた分は履歴に積む").record;
+        match record {
+            OperationRecord::Delete {
+                paths, trash_paths, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    &vec![PathBuf::from("C:\\gone.txt")],
+                    "Redo が残った側を巻き込まない"
+                );
+                assert_eq!(trash_paths.len(), 1);
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(record.is_undoable(), "消えた側は Z で戻せる");
+        assert!(
+            s.redo_stack.is_empty(),
+            "実変更があったので redo 系列は無効"
+        );
+    }
+
     /// 1 件も消えなかった失敗は積まない（実変更が無いので履歴に載せる理由がない）。
     #[test]
     fn a_failed_delete_that_removed_nothing_is_not_recorded() {
@@ -2178,17 +2358,8 @@ mod tests {
             names: vec!["a.txt".to_string(), "報告書".to_string()],
         };
         // 実績（ごみ箱内パス）が載っていても、可逆な Delete へは倒さない。
-        let info = TransferUndoInfo {
-            items: vec![(
-                PathBuf::from("C:\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
-            )],
-            clean: true,
-            overwrote: false,
-            move_source_retained: false,
-            deleted_any: false,
-        };
-        let rec = build_delete_record(pd, Some(info));
+        let rec = build_delete_record(pd, Some(delete_info(&[("C:\\a.txt", "$R1.txt")])), true)
+            .expect("成功は記録される");
         assert!(
             matches!(
                 rec,

@@ -36,8 +36,8 @@
 use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
-    TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+    ProgressInfo, TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
@@ -529,24 +529,45 @@ impl WritableFileSystem for WebDavFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // WebDAV にごみ箱の標準は無い（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+            .1
+            .map(|()| Vec::new())
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
+    /// そこまでは消えている**——恒久削除なので、履歴から落とすと戻せないまま `Z` が
+    /// 一つ前の無関係な操作を取り消す。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
         _names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        let total = paths.len();
-        for (i, path) in paths.iter().enumerate() {
-            if is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        let mut deleted = 0usize;
+        let result = (|| -> Result<(), AppError> {
+            let total = paths.len();
+            for (i, path) in paths.iter().enumerate() {
+                if is_cancelled(cancellation_token) {
+                    return Err(AppError::OperationCancelled);
+                }
+                let server_path = to_server_path(path);
+                // コレクションの DELETE は配下ごと削除される（RFC 4918 §9.6）。種別は問わないので
+                // 事前の PROPFIND は要らない（#960）。
+                block_on_async(self.client.delete(&server_path))??;
+                deleted += 1;
+                emit_progress(progress_callback, path, i, total);
             }
-            let server_path = to_server_path(path);
-            // コレクションの DELETE は配下ごと削除される（RFC 4918 §9.6）。種別は問わないので
-            // 事前の PROPFIND は要らない（#960）。
-            block_on_async(self.client.delete(&server_path))??;
-            emit_progress(progress_callback, path, i, total);
-        }
-        // WebDAV にごみ箱の標準は無い（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
-        Ok(Vec::new())
+            Ok(())
+        })();
+        (DeleteOutcome::without_material(deleted, &result), result)
     }
 
     fn copy_items(

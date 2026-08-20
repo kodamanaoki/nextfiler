@@ -116,7 +116,7 @@ Application   JobManager (job_manager.rs)
 | `Rename` / `Create` | `fs` がごみ箱能力を持つ（ローカル） |
 | `BatchRename` | `undo` が非空（1 件以上改名済み）かつ `fs` がごみ箱能力を持つ |
 | `Duplicate` | `items` が非空（1 件以上作成済み）かつ `fs` がごみ箱能力を持つ（#1427） |
-| `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
+| `Delete` | `trash_paths` が非空（消えた分を捕捉できた）かつ `fs` がごみ箱能力を持つ |
 | `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
 | `SetAttributes` | `items` が非空。逆適用は絶対値設定で削除を伴わないため、ごみ箱能力は不要（#939） |
 | `UpdateTimestamps` | `items` が非空**かつ全項目が「変更した種別の旧値」を持つ**（#1621） |
@@ -150,9 +150,10 @@ Application   JobManager (job_manager.rs)
 永続削除になりスコープ外のため）。つまり「FS 跨ぎ copy が非可逆」なのは `clean` の責務ではなく
 `build_transfer_record` の可逆性判定による（ワーカー側で `clean` を落とすわけではない）。
 
-Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のごみ箱内パスを捕捉できたか）で
-可逆性を切り替える。一部でも恒久削除されると `clean = false` となり `trash_paths` を空にする
-（記録のみ・Undo 不可だが、厳密逆順を保つため `Delete` レコード自体は積む）。
+Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表す（#1757 / #1764）。取りこぼしを
+ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形だから——全件捕捉を条件にすると、
+2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。捕捉できた項目との突き合わせは
+`build_delete_record` が `items` に対して行う（下記）。
 
 ## 前向き操作の配線（履歴への記録）
 
@@ -163,16 +164,17 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 | 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
 | 属性/タイムスタンプ一括変更 | `with_job_manager_history` → `register_pending` | `ForwardBulkChange(record)` | `build_bulk_change_record` で**実際に適用できた分だけ**に絞って確定（成否を問わない, #939） |
 | copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
-| delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定（出所 FS が複数なら `Opaque`。下記） |
+| delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で**実際に消えた分だけ**の可逆/非可逆 `Delete` を確定（成否を問わない。出所 FS が複数なら `Opaque`。下記） |
 | 完全削除（#862） | `submit_delete(permanent = true)` | 登録しない | 文脈を持たないまま完了するので `Opaque` を積む（下記） |
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 | 複製（#1427） | `handle_duplicate_name_resolved` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
 
 完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
-（ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` は
-`TransferUndoInfo` を書かず、`submit_delete` も `ForwardDelete` を登録しない。そのため完了通知は
-どの pending にも該当せず、`Opaque`（記録のみ・Undo 不可）として履歴に積まれる（#1758）。
+（ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` が
+`TransferUndoInfo` に載せるのは「実体が消えた」という印（`deleted_any`）だけで、復元の材料は
+持たない。`submit_delete` も `ForwardDelete` を登録しないため、完了通知はどの pending にも
+該当せず、`Opaque`（記録のみ・Undo 不可）として履歴に積まれる（#1758）。
 
 **`Opaque` すら積まないという扱いにはしない。** 履歴に何も残さないと、直後の `Z` が完全削除を
 飛び越えて**一つ前の無関係な操作**を取り消す——全操作を統一履歴に載せ、逆操作が定義済みのものだけ
@@ -213,13 +215,30 @@ Redo（再削除）も**単一 FS へ投げる**形なので、代表 1 つを�
 件数で見るとどちらも「何も起きなかった」と読める。`items` は復元の材料、`deleted_any` は
 実変更の印、と役割を分けてある。
 
-積むのは `Opaque` で、可逆な部分レコードにはしない。`Delete` レコードは `paths` 全件を Redo で
-消し直す形なので、消えなかった項目まで巻き込む——「実績分だけを記録する」形
-（`build_duplicate_record` / #1427 と同型）へ直すのは #1764。転送の失敗経路が `Opaque` を
-積まない（古い Undo を塞がない）のと分かれるのは、**削除は取り返しがつかない側**だから。
+転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）のと分かれるのは、**削除は
+取り返しがつかない側**だから。
 
-**グループ内での部分失敗は依然として載らない**（ローカルの `delete_items` は取りこぼしがあると
-`Err` を返し、消せた分を戻り値へ載せない）。それも #1764 の範囲。
+### 記録するのは「実際に消えた分」だけ（#1764）
+
+`build_delete_record` は、捕捉できた項目に `paths` / `names` / `trash_paths` を**揃えて絞る**
+（`build_duplicate_record` / #1427 と同型）。2 件選んで 1 件がロックで残った削除は、
+
+- 全件を載せると Redo（再削除）が**残った側まで**消しにいく
+- 何も載せないと直後の `Z` が**一つ前の無関係な操作**を取り消す
+- `trash_paths` だけ空にすると（旧実装）、ごみ箱に入った側も**復元できなくなる**
+
+の 3 つを同時に外す形が「実績分だけ」になる。1 件も消えていない失敗は記録自体を積まない
+（`None`）——空のレコードを積むと `Z` が「取り消せません」で 1 段消費し、その手前の操作へ
+届かなくなる。
+
+**材料が無いことは「消えなかった」ではない。** 恒久削除と捕捉非対応の FS は消えても `items` が
+空なので、そこで実績分へ絞ると成功した削除が空のレコードになる（#1757）。材料が空のときは
+投入した全件を載せた記録のみ・Undo 不可のレコードにする。
+
+グループ内での部分失敗も同じ経路で載る。FS 境界の `delete_items` は「`Ok` なら全件」の契約で
+グループ内の部分失敗を `Result` では表せないため、ジョブ層は実績同梱の
+`delete_items_partial` / `delete_items_permanently_partial` を呼ぶ（`copy_items_partial` /
+#1720 と同型）。
 
 ただし完全削除として実行されるのは `supports_permanent_delete` を宣言した FS だけで、宣言していない FS
 （OneDrive / SharePoint / Box / Dropbox — 削除がサーバー側のごみ箱行き）では
@@ -263,8 +282,10 @@ copy/move ジョブは実行中に `TransferUndoAccumulator`（`jobs.rs`）で�
   検出する。集約結果を `finish` が `JobContext.transfer_undo` へ書き出し、`notify_complete` →
   `CompletePayload.transfer_undo` として UI へ運ばれる。
 
-delete ジョブも同様に、全トップレベル項目の `(元パス, ごみ箱内パス)` を `transfer_undo` へ載せる
-（全件捕捉できたときのみ可逆）。
+delete ジョブも同様に、捕捉できたトップレベル項目の `(元パス, ごみ箱内パス)` を `transfer_undo`
+へ載せる。**失敗しても、そこまでに消えた分は載せる**——FS 境界の `delete_items_partial` /
+`delete_items_permanently_partial` が実績（`DeleteOutcome`）と結果を分けて返すので、`?` で
+抜けても実績が失われない（#1764。`copy_items_partial` / #1720 と同型）。
 
 ## FS 跨ぎ move の戻し先（#542）
 

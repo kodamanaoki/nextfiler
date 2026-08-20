@@ -240,6 +240,20 @@ UI スレッドを待たせないこと。
 - `copy_items` / `move_items` は**トップレベル項目ごと**に `TransferDest`（実宛先・上書き有無）を返す。
   実宛先を捕捉できない FS（クラウド/接続型）は空 `Vec` を返し、呼び出し側はそれを非可逆
   （Undo 対象外）として扱う。`delete_items` も同様に `TrashedItem`（ごみ箱内パス）を返す。
+- **1 回の呼び出しで途中まで進める FS は `*_partial` を上書きすること**（#1720 / #1764）。
+  `copy_items_partial` / `move_items_partial` / `delete_items_partial` /
+  `delete_items_permanently_partial` は「失敗しても実績を返す」版で、ジョブ層はこちらを呼ぶ。
+  既定は非 partial 版への委譲（成功＝全件・失敗＝実績なし）なので、**1 件ずつ独立に成否が
+  決まる FS だけ**が上書きすればよい。`Result` は「成功」と「実績」を同じ枠に載せているため、
+  `Err` にすると実際に転送/削除できた分がジョブ層へ届かず、履歴に何も載らないまま直後の Undo が
+  **一つ前の無関係な操作**を取り消す。
+  - 削除の実績は `DeleteOutcome` で、`trashed`（**復元の材料**）と `deleted_any`
+    （**実変更の印**）を分けて持つ。ごみ箱内パスを捕捉できない FS でも `deleted_any` は立てる
+    こと——材料が無いことは「消えなかった」ではない。件数から導くと、成功したクラウド削除が
+    「何も起きなかった」に化ける（`DeleteOutcome::without_material` が規則を 1 か所に置いている）。
+  - `delete_items_permanently_partial` の既定は `delete_items_permanently` へ委譲する。
+    `delete_items_partial` へ委譲してはいけない——恒久削除だけを別実装で持つ FS
+    （ローカルの `FOF_ALLOWUNDO` を外す経路）では、それだとごみ箱送りに化ける。
 - **`supports_native_transfer` が `true` なら、`copy_items` / `move_items` は渡された
   `ConflictResolver` を必ず使うこと**（#1153）。この経路はジョブ層の `cross_fs_copy_items`
   （＝競合を尋ねる場所）を通らないので、宛先の同名検出と `Overwrite` / `Skip` / `KeepBoth` /

@@ -718,6 +718,71 @@ pub struct TrashedItem {
     pub trash: PathBuf,
 }
 
+/// 削除が**実際に何をしたか**（#1764）。
+///
+/// `Result` は「成功」と「実績」を同じ枠に載せているので、`Err` にすると消えた分が
+/// ジョブ層へ届かない——履歴に何も載らず、直後の Undo が**一つ前の無関係な操作**を
+/// 取り消す（#1720 と同じ失敗条件）。実績はこちらへ分けて必ず返す。
+///
+/// **2 つの枠は役割が違う**（#1757）。
+///
+/// - [`trashed`](Self::trashed) … **復元の材料**。捕捉できたごみ箱内パスで、Undo の鍵になる。
+/// - [`deleted_any`](Self::deleted_any) … **実変更の印**。材料を持たない削除でも真になりうる
+///   （恒久削除はごみ箱内パスがそもそも生まれず、捕捉非対応の FS は成功しても空を返す）。
+///
+/// 件数で「消えたか」を測ってはいけないのはこのため——空の `trashed` は「何も起きなかった」
+/// ではなく「材料が無い」を意味することがある。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    /// 捕捉できたトップレベル項目の `(元パス, ごみ箱内パス)`。捕捉非対応の FS・恒久削除は空。
+    pub trashed: Vec<TrashedItem>,
+    /// この削除で実体が 1 件以上消えたか。
+    pub deleted_any: bool,
+}
+
+impl DeleteOutcome {
+    /// 何も起きなかった（実績なし）。
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// 全件消えた（材料は `trashed`。捕捉非対応なら空でも `deleted_any` は真）。
+    pub fn all(trashed: Vec<TrashedItem>) -> Self {
+        Self {
+            trashed,
+            deleted_any: true,
+        }
+    }
+
+    /// **復元の材料を持たない FS**（クラウド・接続型・恒久削除）の実績を組む。
+    ///
+    /// `Ok` は「全件消した」という契約なので件数を問わず印が立つ——`deleted` が 0 でも
+    /// 捕捉していないだけのことがある。`Err` のときだけ実際に消した件数を見る。この規則を
+    /// 各 FS が書き写すと片方だけ直し忘れるので、1 か所に置く（#1645 の教訓）。
+    pub fn without_material(deleted: usize, result: &Result<(), AppError>) -> Self {
+        Self {
+            trashed: Vec::new(),
+            deleted_any: result.is_ok() || deleted > 0,
+        }
+    }
+}
+
+/// `Result<Vec<TrashedItem>, _>` を「実績」と「結果」の対へ開く（#1764）。
+///
+/// `Ok` は**そのグループの全件を消した**という [`WritableFileSystem::delete_items`] の契約なので
+/// `deleted_any` が立つ（捕捉非対応で `Ok(Vec::new())` が返っても同じ）。`Err` は実績を持てない
+/// ので空になる。部分成功を返せる FS が [`WritableFileSystem::delete_items_partial`] を
+/// override するときの**既定側**の意味を 1 か所に置くための関数で、既定実装 2 つが同じ変換を
+/// 書き写さないようにする（[`split_transfer_result`] と同じ役割）。
+pub fn split_delete_result(
+    result: Result<Vec<TrashedItem>, AppError>,
+) -> (DeleteOutcome, Result<(), AppError>) {
+    match result {
+        Ok(trashed) => (DeleteOutcome::all(trashed), Ok(())),
+        Err(e) => (DeleteOutcome::none(), Err(e)),
+    }
+}
+
 /// 転送した項目を宛先のどこへ置くか（#1645）。
 ///
 /// 選択を [`TransferSource`] へ組み立てるときに 1 回だけ効き、以降はジョブ層が
@@ -1078,6 +1143,33 @@ pub trait WritableFileSystem: Send + Sync {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError>;
 
+    /// [`delete_items`](Self::delete_items) の「**失敗しても実績を返す**」版（#1764）。
+    ///
+    /// 削除は 1 回で全項目を扱うため、**エラーで終わっても一部は消えている**でありうる
+    /// （シェルは 1 件でも積めれば `PerformOperations()` が成功し、積めなかった項目だけが
+    /// 取りこぼしとして返る。クラウドは 1 件ずつ消していく途中で落ちる）。`Err` にすると
+    /// 消えた項目が [`DeleteOutcome`] ごとジョブ層へ届かず、履歴に何も載らないまま
+    /// 直後の Undo が**一つ前の無関係な操作**を取り消す（#1720 / #1758 と同じ失敗条件）。
+    ///
+    /// 既定は [`delete_items`](Self::delete_items) への委譲（成功＝全件・失敗＝実績なし）。
+    /// **部分成功を返せる FS だけが override する**。ジョブ層はこちらを呼ぶこと。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        split_delete_result(self.delete_items(
+            paths,
+            names,
+            owner,
+            progress_callback,
+            cancellation_token,
+        ))
+    }
+
     /// この FS が「ごみ箱を経由しない恒久削除」を保証できるか（#862）。
     ///
     /// **既定は `false`（保証できない）**。`true` を宣言してよいのは、
@@ -1138,6 +1230,39 @@ pub trait WritableFileSystem: Send + Sync {
         }
         self.delete_items(paths, names, owner, progress_callback, cancellation_token)
             .map(|_| ())
+    }
+
+    /// [`delete_items_permanently`](Self::delete_items_permanently) の「失敗しても実績を返す」版
+    /// （#1764）。意味は [`delete_items_partial`](Self::delete_items_partial) と同じ。
+    ///
+    /// 恒久削除は復元の材料を持たない（ごみ箱内パスが生まれない）ので、
+    /// [`DeleteOutcome::trashed`] は常に空——返る意味があるのは
+    /// [`DeleteOutcome::deleted_any`] だけ。それでも返す価値があるのは、**戻せない形で
+    /// 実体が失われたこと自体を履歴へ載せる**ため（#1758 / #541 の柱）。
+    ///
+    /// 既定は [`delete_items_permanently`](Self::delete_items_permanently) への委譲
+    /// （成功＝全件・失敗＝実績なし）。**`delete_items_partial` へ委譲してはいけない**——
+    /// `LocalFileSystem` のように恒久削除だけを別実装で持つ FS では、それだとごみ箱送りに
+    /// 化ける。部分成功を返せる FS は**両方**を override すること。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        match self.delete_items_permanently(
+            paths,
+            names,
+            owner,
+            progress_callback,
+            cancellation_token,
+        ) {
+            // 復元の材料は無いので `trashed` は空のまま。実変更の印だけを立てる。
+            Ok(()) => (DeleteOutcome::all(Vec::new()), Ok(())),
+            Err(e) => (DeleteOutcome::none(), Err(e)),
+        }
     }
 
     /// batch copy

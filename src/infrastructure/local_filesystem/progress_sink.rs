@@ -96,6 +96,11 @@ impl ProgressSink {
     /// 元パスは `SIGDN_FILESYSPATH`、ごみ箱内アイテムは `restore_items` が再パースして
     /// undelete verb を実行できる `SIGDN_DESKTOPABSOLUTEPARSING`（ごみ箱内の正規パース名）で取得する。
     /// トップレベル絞り込みは crud 側が元パスの照合で行う（ここでは全件貯める）。
+    ///
+    /// **ごみ箱内パスが取れなくても、消えたこと自体は捕捉する**（#1764）。恒久削除では
+    /// `psinewlycreated` が来ないので 2 要素目は空パスになる——「復元の材料」は無いが
+    /// 「実体が消えた」という印は要る（戻せない削除ほど履歴から落としてはいけない）。
+    /// 材料として使えないものを落とすのは受け取り側（`build_trashed_items`）の仕事。
     fn capture_delete(
         &self,
         src_item: windows::core::Result<&IShellItem>,
@@ -107,10 +112,10 @@ impl ProgressSink {
             return;
         }
         let src_path = Self::get_item_path(src_item);
-        let trash_path = Self::get_display_name_of(trash_item, SIGDN_DESKTOPABSOLUTEPARSING);
-        if src_path.is_empty() || trash_path.is_empty() {
+        if src_path.is_empty() {
             return;
         }
+        let trash_path = Self::get_display_name_of(trash_item, SIGDN_DESKTOPABSOLUTEPARSING);
         cap.captured
             .borrow_mut()
             .push((PathBuf::from(src_path), PathBuf::from(trash_path)));

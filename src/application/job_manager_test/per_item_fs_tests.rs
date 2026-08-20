@@ -1151,6 +1151,76 @@ fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
     );
 }
 
+/// **1 つの FS の中で部分的に失敗した削除も、消えた分を実績として運ぶこと**（#1764）。
+///
+/// FS 境界の `delete_items` は「`Ok` なら全件」の契約なので、グループ内の部分失敗を
+/// `Result` では表せない——`Err` にすると消えた項目の [`TrashedItem`] がジョブ層へ届かず、
+/// 履歴に何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。実績同梱の
+/// `delete_items_partial` を呼ぶのはそのため。**グループ間の失敗（#1757）とは別の穴**で、
+/// 単一 FS しか使わない通常の削除ではこちらしか通らない。
+#[test]
+fn a_delete_that_fails_midway_through_one_fs_still_reports_what_it_removed() {
+    let gone = PathBuf::from("C:\\a\\gone.txt");
+    let locked = PathBuf::from("C:\\a\\locked.txt");
+    let inner = MockFileSystem::new(vec![]);
+    inner.set_trash_capture(true);
+    inner.set_error(locked.clone(), "delete denied".to_string());
+    let fs: Arc<dyn FileSystem> = Arc::new(inner);
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (gone.clone(), "gone.txt".into(), fs.clone()),
+            (locked, "locked.txt".into(), fs),
+        ]),
+        hwnd: None,
+        permanent: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "取りこぼしがあればジョブは Err");
+    let undo = undo.expect("失敗でも実績は載る");
+    assert_eq!(
+        undo.items.iter().map(|(src, _)| src).collect::<Vec<_>>(),
+        vec![&gone],
+        "消えた側のごみ箱内パスが復元の材料として届く"
+    );
+    assert!(undo.deleted_any, "実変更の印も立つ");
+    assert!(undo.clean, "出所 FS は 1 つ（取りこぼしとは別の軸）");
+}
+
+/// 恒久削除も同じ——1 つの FS の中で途中まで消えたなら、それを伝えること（#1764）。
+///
+/// 復元の材料は生まれないので、伝わるのは [`TransferUndoInfo::deleted_any`] だけ。それが
+/// 立たないと、**戻せない形で消えているのに**履歴へ何も積まれない（#1758 / #541 の柱）。
+#[test]
+fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction() {
+    let gone = PathBuf::from("sftp://host/gone");
+    let locked = PathBuf::from("sftp://host/locked");
+    let inner = MockFileSystem::new(vec![]);
+    inner.set_error(locked.clone(), "delete denied".to_string());
+    let fs: Arc<dyn FileSystem> = Arc::new(inner);
+
+    let job = DeleteJob {
+        items: srcs(vec![
+            (gone, "gone".into(), fs.clone()),
+            (locked, "locked".into(), fs),
+        ]),
+        hwnd: None,
+        permanent: true,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err());
+    let undo = undo.expect("失った実績は失敗でも載る");
+    assert!(
+        undo.deleted_any,
+        "1 件でも恒久削除できたなら「失った」と伝える"
+    );
+    assert!(undo.items.is_empty(), "恒久削除に復元の材料は無い");
+}
+
 /// 出所 FS が複数なら、**全件捕捉できても**可逆にしないこと（#1757）。
 ///
 /// 逆操作（`restore_items`）も再削除も 1 つの FS へ投げる形なので、複数 FS の削除は

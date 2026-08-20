@@ -25,8 +25,8 @@ pub use pool::ConnectionPool;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, ListingSink, NameEquivalence, ProgressInfo,
-    TransferDest, TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, ListingSink, NameEquivalence,
+    ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -171,22 +171,43 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // 接続型 FS はごみ箱を持たない（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+            .1
+            .map(|()| Vec::new())
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
+    /// そこまでは消えている**——恒久削除なので、履歴から落とすと戻せないまま `Z` が
+    /// 一つ前の無関係な操作を取り消す。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
         _names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        let total = paths.len();
-        for (i, path) in paths.iter().enumerate() {
-            if is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        let mut deleted = 0usize;
+        let result = (|| -> Result<(), AppError> {
+            let total = paths.len();
+            for (i, path) in paths.iter().enumerate() {
+                if is_cancelled(cancellation_token) {
+                    return Err(AppError::OperationCancelled);
+                }
+                self.pool
+                    .with_session_write(|s| self.pool.provider().delete_one(s, path))?;
+                deleted += 1;
+                self.emit_progress(progress_callback, path, i, total);
             }
-            self.pool
-                .with_session_write(|s| self.pool.provider().delete_one(s, path))?;
-            self.emit_progress(progress_callback, path, i, total);
-        }
-        // 接続型 FS はごみ箱を持たない（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
-        Ok(Vec::new())
+            Ok(())
+        })();
+        (DeleteOutcome::without_material(deleted, &result), result)
     }
 
     fn copy_items(

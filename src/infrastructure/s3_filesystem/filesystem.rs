@@ -30,8 +30,8 @@
 use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
-    TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+    ProgressInfo, TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
@@ -694,36 +694,59 @@ impl WritableFileSystem for S3FileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // ごみ箱が無い → 空 Vec を返し非可逆（Undo 対象外）とする。
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+            .1
+            .map(|()| Vec::new())
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
+    /// そこまでは消えている**——`Err` にすると戻せない削除が履歴から落ち、直後の Undo が
+    /// 一つ前の無関係な操作を取り消す。復元の材料（ごみ箱内パス）は持てないので、
+    /// 返るのは「消えたか」の印だけ。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
         _names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        let total = paths.len();
-        for (i, path) in paths.iter().enumerate() {
-            if is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
-            }
-            let location = parse_location(path);
-            let (Some(bucket), key) = (location.bucket(), location.key()) else {
-                return Err(reject_bucket_level("delete the bucket list"));
-            };
-            if key.is_empty() {
-                return Err(reject_bucket_level("delete a bucket"));
-            }
-
-            // フォルダーなら配下の全キー（マーカーを含む）、ファイルならそのキー 1 件。
-            let (keys, _is_dir) = self.expand_source(bucket, key, cancellation_token)?;
-            for (target, _) in &keys {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        let mut deleted = 0usize;
+        let result = (|| -> Result<(), AppError> {
+            let total = paths.len();
+            for (i, path) in paths.iter().enumerate() {
                 if is_cancelled(cancellation_token) {
                     return Err(AppError::OperationCancelled);
                 }
-                block_on_async(self.client.delete_object(bucket, target))??;
+                let location = parse_location(path);
+                let (Some(bucket), key) = (location.bucket(), location.key()) else {
+                    return Err(reject_bucket_level("delete the bucket list"));
+                };
+                if key.is_empty() {
+                    return Err(reject_bucket_level("delete a bucket"));
+                }
+
+                // フォルダーなら配下の全キー（マーカーを含む）、ファイルならそのキー 1 件。
+                let (keys, _is_dir) = self.expand_source(bucket, key, cancellation_token)?;
+                for (target, _) in &keys {
+                    if is_cancelled(cancellation_token) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    block_on_async(self.client.delete_object(bucket, target))??;
+                    // 配下を 1 つでも消したら実体は変わっている（トップレベルが残っていても）。
+                    deleted += 1;
+                }
+                emit_progress(progress_callback, &key_base_name(key), i, total);
             }
-            emit_progress(progress_callback, &key_base_name(key), i, total);
-        }
-        // ごみ箱が無い → 空 Vec を返し非可逆（Undo 対象外）とする。
-        Ok(Vec::new())
+            Ok(())
+        })();
+        (DeleteOutcome::without_material(deleted, &result), result)
     }
 
     fn copy_items(

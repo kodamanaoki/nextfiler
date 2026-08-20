@@ -195,6 +195,11 @@ pub mod file_op {
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
 /// 上書きが 1 件も無かったか（＝逆操作で既存を失わず安全に Undo できる状態か）。
 /// `clean == false` のときは記録のみ（Undo 対象外）とする。
+///
+/// **削除での `clean` は「出所 FS が 1 つか」だけを表す**（#1757 / #1764）。取りこぼしを
+/// ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形になったから——全件捕捉を
+/// 条件にすると、2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。突き合わせは
+/// `build_delete_record` が `items` に対して行う。
 #[derive(Debug, Clone)]
 pub struct TransferUndoInfo {
     pub items: Vec<(PathBuf, PathBuf)>,
