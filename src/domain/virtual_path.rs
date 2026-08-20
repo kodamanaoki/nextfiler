@@ -965,15 +965,17 @@ impl VirtualPath {
     /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
     /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
     pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
-        // 生パスが行のロケーションそのもの（検索結果 #482 / タグ集約 #1318）。以降の分岐
+        // 合成一覧（検索結果 #482 / タグ集約 #1318）の行は別の場所の実体を指す。以降の分岐
         // （カレントを基点に子を組み立てる形）はどれも当てはまらないので、ここで抜ける。
         //
-        // 検索だけは基点から復元する（#1774）。行が持つのは**基底 FS の境界パス**で、
-        // スキームを境界へ持ち込まない FS（SFTP / FTP / WebDAV / S3 / アーカイブ）では
-        // `from_string` が `Physical` と読み、実在しないローカルパスを開くことになる。
+        // 検索は基点から復元する（#1774）。行が持つのは**基底 FS の境界パス**で、スキームを
+        // 境界へ持ち込まない FS（SFTP / FTP / WebDAV / S3 / アーカイブ）では `from_string` が
+        // `Physical` と読み、実在しないローカルパスを開くことになる。
         if let Self::Search { base, .. } = self {
             return base.sibling_from_fs_path(Path::new(raw_child_path));
         }
+        // 残る合成一覧はタグ集約（`tag://{id}`）。項目ごとに出所 FS が違うので復元する基点が
+        // 無い代わりに、行の値がすでに完全なロケーションになっている。
         if self.is_synthetic_view() {
             return Self::from_string(raw_child_path);
         }
@@ -1105,7 +1107,19 @@ impl VirtualPath {
                 path: raw.into_owned(),
                 secure: *secure,
             },
-            _ => Self::from_string(&raw),
+            // 以下は境界形がそのまま正規 URL へ戻る（あるいは戻せない）。**ワイルドカードに
+            // しない**——バリアントが増えたときに黙ってここへ落ちると、まさに「入口の数だけ
+            // 取りこぼす」形になる。名指しにしておけば追加した側がコンパイルエラーで気付く。
+            Self::Physical(_)
+            | Self::Shell(_)
+            | Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::GoogleDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Box { .. }
+            // 検索・タグ集約は「同じ FS 上の別の場所」という関係を持たない（基点にならない）。
+            | Self::Search { .. }
+            | Self::TagQuery { .. } => Self::from_string(&raw),
         }
     }
 
