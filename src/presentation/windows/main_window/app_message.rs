@@ -304,6 +304,8 @@ pub enum PopupMenuKind {
     ArchiveEncoding,
     /// ユーザー定義外部コマンドのランチャー（#867）。
     UserCommandLauncher,
+    /// タグのクイック付与（#1410）。数字キー付きのタグ一覧。
+    TagQuickAssign,
 }
 
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。

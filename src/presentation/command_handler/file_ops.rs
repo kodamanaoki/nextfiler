@@ -322,6 +322,22 @@ dispatch_commands! {
         TagController::handle_sweep_missing(state, window);
     }
 
+    // タグのクイック付与ポップアップ（#1410）。**開くのは投函してから**（#1725）——ここは
+    // `&mut WindowState` を握っている最中で、ポップアップのモーダルループはその借用と重なる。
+    menu::IDM_TAGS_QUICK => {
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu(
+                crate::presentation::windows::main_window::app_message::PopupMenuKind::TagQuickAssign,
+            ),
+        );
+    }
+
+    // 選択項目のタグをすべて外す（#1410）。
+    menu::IDM_TAGS_CLEAR => {
+        TagController::handle_clear_tags(state);
+    }
+
     menu::IDM_UNPIN => {
         FileOperationController::handle_unpin_tree_node(state, window);
     }

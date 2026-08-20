@@ -29,9 +29,13 @@
 //!
 //! # 門番
 //!
-//! `MenuBuilder::show_popup` を呼んでよいのはこのモジュールだけで、ここを通る関数は
-//! `WindowState` を引数に取らない。どちらも `tests/popup_state_borrow_test.rs` が走査して
-//! 縛っている（場所を名指ししないので、次に足すメニューにもそのまま効く）。
+//! `MenuBuilder::show_popup` を呼んでよいのはこのモジュールだけで、**開く関数**（[`open`] /
+//! [`with_state`]）は `WindowState` を引数に取らない。どちらも
+//! `tests/popup_state_borrow_test.rs` が走査して縛っている（場所を名指ししないので、次に足す
+//! メニューにもそのまま効く）。
+//!
+//! 開く前の支度（[`active_list_anchor`]）だけは `WindowState` を借りる。これは `build` の中
+//! ——上の区間 1——で呼ぶもので、モーダルループを跨がない。
 //!
 //! [`pump`]: crate::presentation::components::popup_menu
 
@@ -146,6 +150,37 @@ pub unsafe fn with_state<T, A: FnOnce()>(
 
     // --- 4. 借用を閉じてから、再入しうるものを実行する ---
     after();
+}
+
+/// ポップアップを出す画面座標（アクティブペインの一覧の左上から少し内側）。
+///
+/// **カーソル位置には出さない。** これを使うのはキーボード / コマンドパレットからも開ける
+/// ポップアップ（ユーザーコマンドのランチャー #867・タグのクイック付与 #1410）で、マウス
+/// カーソルの位置に出すと「別モニターのどこか」に開きうる。一覧の角なら常に画面内で、
+/// 操作対象の近くになる。
+///
+/// 一覧がまだ無い（起動直後・ヘッドレス）ときはウィンドウの左上へ落とす。
+pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let target = state
+        .ui
+        .pane_manager
+        .panes
+        .get(state.ui.pane_manager.active_pane_index())
+        .and_then(|pane| pane.active_tab().list_view.as_ref())
+        .map(|list_view| list_view.get_handle())
+        .filter(|hwnd| !hwnd.0.is_null())
+        .unwrap_or(window);
+
+    let mut rect = RECT::default();
+    // SAFETY: 有効なウィンドウハンドルと、書き込み先の RECT を渡している。
+    if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+        return (0, 0);
+    }
+    let offset = state.ui.theme_state.theme.scale(8);
+    (rect.left + offset, rect.top + offset)
 }
 
 /// メインウィンドウの `GWLP_USERDATA` から `WindowState` を借りる。

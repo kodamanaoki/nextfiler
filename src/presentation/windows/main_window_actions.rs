@@ -129,22 +129,28 @@ fn tags_submenu(
     let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
     let tags = TagController::tags(state);
     let shown = tags.len().min(menu::TAG_CMD_CAPACITY);
+    // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
+    // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
+    let keys = TagController::selected_keys(state);
     if shown == 0 {
         // 「タグがありません」を無効項目として出す。空のサブメニューは、開いても何も無い
         // 理由が分からない。
         builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
     } else {
-        // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
-        // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
-        let keys = TagController::selected_keys(state);
         for (index, tag) in tags[..shown].iter().enumerate() {
             let checked = TagController::all_have(state, &keys, &tag.id);
-            builder = builder.add_check_item(menu::TAG_CMD_FIRST + index, &tag.name, checked, true);
+            builder = builder.add_check_item(
+                menu::TAG_CMD_FIRST + index,
+                &TagController::menu_label(index, &tag.name),
+                checked,
+                true,
+            );
         }
     }
+    // 「すべてのタグを外す」の可否はクイック付与ポップアップと同じ判定を通す（#1410）。
+    let builder = TagController::add_clear_item(builder.add_separator(), state, &keys);
     Some(
         builder
-            .add_separator()
             .add_item(menu::IDM_TAGS_MANAGE, &crate::fl!("menu-tags-manage"))
             .add_item(menu::IDM_TAGS_SWEEP, &crate::fl!("menu-tags-sweep")),
     )

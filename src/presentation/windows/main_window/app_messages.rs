@@ -536,6 +536,9 @@ pub unsafe fn handle(
                     PopupMenuKind::UserCommandLauncher => {
                         crate::presentation::windows::window_state::UserCommandController::open_launcher(hwnd)
                     }
+                    PopupMenuKind::TagQuickAssign => {
+                        crate::presentation::windows::window_state::TagController::open_quick_popup(hwnd)
+                    }
                 }
             },
 

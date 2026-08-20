@@ -1144,6 +1144,46 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // ファイルタグのクイック付与（#1410）。押した時点のタグ一覧でポップアップを組み、数字キーで
+    // トグルする。既定キーは持たない（#1379 の原則 1「空いているからといって配らない」）——
+    // 常設の入口は右クリックの「タグ」サブメニューとコマンドパレットで、`[keybindings]` からは
+    // `tag-items` として好きな chord へ割り当てられる（#1530）。
+    //
+    // `enabled` は選択の有無だけを見る。タグ機能のオン/オフとごみ箱内かどうかは `TagController`
+    // 側でトーストにして返す——`CommandContext` にタグの状態は載っておらず、載せると選択が動く
+    // たびに判定が増える（#1266 と同じ理由）。
+    Command {
+        id: menu::IDM_TAGS_QUICK,
+        name: "tag-items",
+        name_key: "cmd-tag-items",
+        // メニューバーには載せない（入口は右クリックの「タグ」サブメニューとパレット）。
+        menu_key: None,
+        // 「ツール」系と同じくコマンドバーには載せない。
+        glyph: None,
+        accel_key: None,
+        aliases: &["quick-tag"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
+    // 選択項目のタグをすべて外す（#1410）。個々のトグルを繰り返す代わりの一発操作で、
+    // こちらも既定キーは持たない。
+    Command {
+        id: menu::IDM_TAGS_CLEAR,
+        name: "clear-tags",
+        name_key: "cmd-clear-tags",
+        menu_key: Some("menu-tags-clear"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["untag", "remove-tags"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_target,
+        checked: None,
+    },
     // ===== ごみ箱（#1326）=====
     Command {
         id: menu::IDM_EDIT_RESTORE,

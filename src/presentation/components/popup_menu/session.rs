@@ -189,7 +189,18 @@ impl Session<'_> {
                     true
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    self.on_key(msg.wParam.0 as u16);
+                    // **送りのキーでなければ `WM_CHAR` へ翻訳する**（#1410）。`WM_CHAR` を作るのは
+                    // `TranslateMessage` だけなので、ここを通さないと下の `WM_CHAR` アーム＝
+                    // アクセラレータ（`layout::find_by_mnemonic`）へ**一生届かない**。実際 #1410 の
+                    // 実機検証まで、自前ポップアップの文字キーは仕様に書いてあるのに 1 度も
+                    // 効いていなかった（↑↓ + Enter は `on_key` で完結するので露見しなかった）。
+                    //
+                    // 翻訳するのを「`on_key` が使わなかったキー」だけに絞るのは、Enter / Space が
+                    // 実行で階層を畳んだ後に `WM_CHAR` を**キューへ置き去る**のを避けるため
+                    // （置き去った分はループを抜けた後に下のビューへ配送される）。
+                    if !self.on_key(msg.wParam.0 as u16) {
+                        let _ = TranslateMessage(msg);
+                    }
                     true
                 }
                 WM_CHAR => {
@@ -349,7 +360,13 @@ impl Session<'_> {
     // キーボード
     // ------------------------------------------------------------
 
-    unsafe fn on_key(&mut self, vk: u16) {
+    /// 送りのキーを処理する。**このメニューの操作として使ったら `true`**。
+    ///
+    /// 戻り値は「アクセラレータへ回してよいか」の判断に使う（[`handle`](Self::handle)）。
+    /// 使わなかったキーだけが `TranslateMessage` を通って `WM_CHAR` になる。
+    /// **実際に動いたかではなく、この帯のキーかどうかで返す**——サブメニューを持たない項目での
+    /// `→` は何も起こさないが、文字として読み直してよいキーではない。
+    unsafe fn on_key(&mut self, vk: u16) -> bool {
         let level = self.top();
         match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk) {
             VK_ESCAPE => {
@@ -358,6 +375,7 @@ impl Session<'_> {
                 } else {
                     self.close_below(level - 1);
                 }
+                true
             }
             VK_UP | VK_DOWN => {
                 let forward = vk == VK_DOWN.0;
@@ -366,17 +384,20 @@ impl Session<'_> {
                 if let Some(next) = layout::step_selection(&flags, current, forward) {
                     self.select_by_keyboard(level, next);
                 }
+                true
             }
             VK_HOME | VK_END => {
                 let flags = self.selectable_flags(level);
                 if let Some(next) = layout::edge_selection(&flags, vk == VK_HOME.0) {
                     self.select_by_keyboard(level, next);
                 }
+                true
             }
             VK_LEFT => {
                 if level > 0 {
                     self.close_below(level - 1);
                 }
+                true
             }
             VK_RIGHT => {
                 if let Some(index) = self.selected(level)
@@ -387,13 +408,15 @@ impl Session<'_> {
                 {
                     unsafe { self.activate(level, index) };
                 }
+                true
             }
             VK_RETURN | VK_SPACE => {
                 if let Some(index) = self.selected(level) {
                     unsafe { self.activate(level, index) };
                 }
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -740,5 +763,50 @@ fn work_area(anchor: POINT) -> RECT {
                 bottom: i32::MAX / 2,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `on_key` が使わなかったキーが `TranslateMessage` を通ること（#1410）。
+    ///
+    /// **`WM_CHAR` を作るのは `TranslateMessage` だけ**なので、ここが抜けると下の `WM_CHAR`
+    /// アーム——アクセラレータ（[`on_char`] → [`layout::find_by_mnemonic`]）——は実行時に
+    /// 一度も呼ばれない。#1410 の実機検証で見つかるまで、[popup_menu.md] の入力表に載って
+    /// いるのに文字キーは 1 度も効いていなかった（↑↓ + Enter は `on_key` の中で完結するので
+    /// 露見しなかったし、`find_by_mnemonic` には単体テストが 3 本あった）。
+    ///
+    /// モーダルループは HWND 無しでは回せないので、**書き方の側で縛る**
+    /// （`tests/popup_state_borrow_test.rs` / `tests/dialog_tabstop_test.rs` と同じ形）。
+    /// コメントは落として見る——文言だけで通ると、実装を消しても緑のままになる。
+    ///
+    /// [`on_char`]: Session::on_char
+    /// [popup_menu.md]: ../../../../docs/dev/specs/ui/popup_menu.md
+    #[test]
+    fn keys_that_navigation_did_not_consume_are_translated_to_wm_char() {
+        const SRC: &str = include_str!("session.rs");
+
+        let arm = SRC
+            .split("WM_KEYDOWN | WM_SYSKEYDOWN =>")
+            .nth(1)
+            .expect("`WM_KEYDOWN` のアームが見つからない。走査が壊れている");
+        let end = arm
+            .find("WM_CHAR =>")
+            .expect("`WM_CHAR` のアームが後ろに無い。走査が壊れている");
+        let code: String = arm[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+
+        assert!(
+            code.contains("if !self.on_key("),
+            "`WM_KEYDOWN` のアームが `on_key` の戻り値を見ていない（#1410）:
+{code}"
+        );
+        assert!(
+            code.contains("TranslateMessage("),
+            "`WM_KEYDOWN` のアームが `TranslateMessage` を呼んでいない。`WM_CHAR` が作られず、             ポップアップのアクセラレータ（文字キー）が一切効かなくなる（#1410）:
+{code}"
+        );
     }
 }
