@@ -136,7 +136,7 @@ impl UserCommandController {
                             return None;
                         }
                     };
-                    let anchor = Self::popup_anchor(state, window);
+                    let anchor = popup_host::active_list_anchor(state, window);
                     let builder = Self::build_launcher_menu(state, &names, dropped)?;
                     Some(PopupRequest::new(builder, window, anchor).with_data(config))
                 },
@@ -212,7 +212,7 @@ impl UserCommandController {
     /// ランチャーの項目を積む。表示位置は**アクティブペインの一覧の左上**にする（キーボード
     /// `Shift+X` やコマンドパレットからも開くので、マウスカーソル位置に出すと「別モニターの
     /// どこか」に開きうる。一覧の角なら常に画面内で、操作対象の近くになる）——そちらは
-    /// [`popup_anchor`](Self::popup_anchor) が決める。
+    /// [`popup_host::active_list_anchor`] が決める。
     fn build_launcher_menu(
         state: &WindowState,
         names: &[String],
@@ -236,32 +236,6 @@ impl UserCommandController {
                 .add_disabled_item(0, &crate::fl!("user-commands-truncated", count = dropped));
         }
         Some(builder)
-    }
-
-    /// ポップアップを出す画面座標（アクティブペインの一覧の左上から少し内側）。
-    ///
-    /// 一覧がまだ無い（起動直後・ヘッドレス）ときはウィンドウの左上へ落とす。
-    fn popup_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-        let target = state
-            .ui
-            .pane_manager
-            .panes
-            .get(state.ui.pane_manager.active_pane_index())
-            .and_then(|pane| pane.active_tab().list_view.as_ref())
-            .map(|list_view| list_view.get_handle())
-            .filter(|hwnd| !hwnd.0.is_null())
-            .unwrap_or(window);
-
-        let mut rect = RECT::default();
-        // SAFETY: 有効なウィンドウハンドルと、書き込み先の RECT を渡している。
-        if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
-            return (0, 0);
-        }
-        let offset = state.ui.theme_state.theme.scale(8);
-        (rect.left + offset, rect.top + offset)
     }
 
     /// エイリアスで名指しされた登録を起動する（#1344、`[keybindings]` からの経路）。

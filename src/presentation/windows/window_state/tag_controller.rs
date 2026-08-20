@@ -10,8 +10,17 @@
 //! いる」状態からは付ける側へ倒す——外す側へ倒すと、付けようとして押したのに何も付かず、
 //! しかも既に付いていたものまで消える。メニューのチェックも同じ判定（全部に付いているときだけ
 //! チェック）なので、見えている状態と押した結果が一致する。
+//!
+//! # クイック付与（#1410）
+//!
+//! [`open_quick_popup`](TagController::open_quick_popup) は同じタグ一覧をポップアップへ並べ、
+//! 先頭 9 件に数字キーのアクセラレータを付ける。**選ばれた項目は帯 id のまま通常の
+//! `WM_COMMAND` ディスパッチへ戻す**ので、トグルの意味論はここに 1 つしかない。
+//! [`handle_clear_tags`](TagController::handle_clear_tags) は「付いているタグを全部外す」で、
+//! 個々のトグルを繰り返す代わりの一発操作。
 
 use super::WindowState;
+use super::popup_host::{self, PopupRequest};
 use crate::application::navigator::item_identity_key;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::presentation::components::toast_notification::ToastOptions;
@@ -107,6 +116,192 @@ impl TagController {
         if changed {
             Self::persist_and_refresh(state);
         }
+    }
+
+    /// `keys` の**どれか 1 つでも**タグが付いているか（「すべてのタグを外す」の可否）。
+    ///
+    /// [`all_have`](Self::all_have) と同じく、キーは呼び出し側が 1 回だけ求めたものを渡す。
+    pub fn any_tagged(state: &WindowState, keys: &[String]) -> bool {
+        let Some(store) = state.ui.tags.store() else {
+            return false;
+        };
+        keys.iter().any(|key| !store.assigned_ids(key).is_empty())
+    }
+
+    /// ポップアップ / サブメニューに出すタグ 1 件のラベル（#1410）。
+    ///
+    /// 先頭 9 件には数字キーのアクセラレータ（`&1`〜`&9`）を付ける。自前ポップアップは
+    /// `DT_HIDEPREFIX` で描くので `&` は画面に出ず、「`1 作業中`」のように番号だけが見える。
+    /// **10 件目以降に番号を振らない**のは、`10` の 1 打鍵目が `1` と区別できず、先頭 9 件と
+    /// 取り合いになるため（打鍵で即決まる範囲だけを番号にする）。
+    ///
+    /// **タグ名の中の `&` は `&&` へ逃がす。** 逃がさないと名前の一部が画面から消え
+    /// （`A&B` → `AB`）、消えた文字がそのままアクセラレータとして横取りされる。名前は利用者が
+    /// 付けるので、`&` は普通に入りうる。
+    ///
+    /// 番号を付けない側の項目は `&` を持たないため、アクセラレータは
+    /// [`mnemonic`](crate::presentation::components::popup_menu::layout) の既定どおり名前の
+    /// 先頭文字になる（従来のサブメニューと同じ）。
+    pub fn menu_label(index: usize, name: &str) -> String {
+        let escaped = name.replace('&', "&&");
+        match index {
+            0..=8 => format!("&{} {escaped}", index + 1),
+            _ => escaped,
+        }
+    }
+
+    /// タグのクイック付与ポップアップを開く（#1410）。
+    ///
+    /// 項目は右クリックの「タグ」サブメニューとまったく同じ帯（`TAG_CMD_FIRST`）で振り、
+    /// 選ばれた id は [`popup_host::forward_as_command`] で通常のディスパッチへ戻す。
+    /// **トグルの意味論をここへ写さない**ためで、付ける / 外すの判断は
+    /// [`handle_toggle_tag`](Self::handle_toggle_tag) 1 か所に残る。
+    ///
+    /// 転送が同期送信（`SendMessageW`）なのが効いている——ポップアップが閉じてから
+    /// `WM_COMMAND` が捌かれるまでにメッセージが 1 通も挟まらないので、受信側が引き直す
+    /// タグ一覧は並べたときと同じものになる（並び順 index を帯に載せる #1440 の条件）。
+    ///
+    /// # Safety
+    ///
+    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    pub unsafe fn open_quick_popup(window: HWND) {
+        unsafe {
+            popup_host::with_state(
+                window,
+                |state| {
+                    if let Some(reason) = Self::blocked(state) {
+                        Self::warn(state, reason);
+                        return None;
+                    }
+                    let anchor = popup_host::active_list_anchor(state, window);
+                    let builder = Self::build_quick_menu(state)?;
+                    Some(PopupRequest::new(builder, window, anchor))
+                },
+                // 転送はホストが借用を閉じてから走らせる（`act` の中で送ると、同期送信が
+                // また `wnd_proc` へ再入して `&mut WindowState` が重なる）。`unsafe` は外側の
+                // ブロックが覆う——閉包の本体は字句上その中にある。
+                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+            );
+        }
+    }
+
+    /// クイック付与ポップアップの項目を積む。
+    ///
+    /// 並びとチェックの規則は右クリックの「タグ」サブメニューと同じ（`tags_submenu`）。
+    /// 違うのはラベルの番号と、末尾に「すべてのタグを外す」を置くことだけ。
+    fn build_quick_menu(
+        state: &WindowState,
+    ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
+        use crate::presentation::components::menu::{TAG_CMD_CAPACITY, TAG_CMD_FIRST};
+        use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
+        use crate::presentation::components::popup_menu::MenuPopupStyle;
+
+        let theme = &state.ui.theme_state.theme;
+        let mut builder = MenuBuilder::new_popup()
+            .ok()?
+            .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
+            .with_style(MenuPopupStyle::from_theme(theme));
+
+        let tags = Self::tags(state);
+        let shown = tags.len().min(TAG_CMD_CAPACITY);
+        // 選択項目のキーは**ここで 1 回だけ**求める（タグごとに求め直すと選択数 × タグ数）。
+        let keys = Self::selected_keys(state);
+        if shown == 0 {
+            // 0 件でも開く。「タグの管理...」が同じポップアップにあるので、ここから作れる。
+            builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
+        } else {
+            for (index, tag) in tags[..shown].iter().enumerate() {
+                let checked = Self::all_have(state, &keys, &tag.id);
+                builder = builder.add_check_item(
+                    TAG_CMD_FIRST + index,
+                    &Self::menu_label(index, &tag.name),
+                    checked,
+                    true,
+                );
+            }
+        }
+        let builder = Self::add_clear_item(builder.add_separator(), state, &keys);
+        Some(builder.add_item(
+            crate::presentation::components::menu::IDM_TAGS_MANAGE,
+            &crate::fl!("menu-tags-manage"),
+        ))
+    }
+
+    /// 「すべてのタグを外す」を積む（#1410）。付いているタグが 1 つも無ければ無効項目。
+    ///
+    /// クイック付与ポップアップと右クリックの「タグ」サブメニューの**両方**がここを通る。
+    /// 可否の判定を 2 か所に書くと、片方だけ押せる状態が生まれる。
+    pub fn add_clear_item(
+        builder: crate::presentation::components::menu_builder::MenuBuilder,
+        state: &WindowState,
+        keys: &[String],
+    ) -> crate::presentation::components::menu_builder::MenuBuilder {
+        use crate::presentation::components::menu::IDM_TAGS_CLEAR;
+
+        let label = crate::fl!("menu-tags-clear");
+        if Self::any_tagged(state, keys) {
+            builder.add_item(IDM_TAGS_CLEAR, &label)
+        } else {
+            builder.add_disabled_item(IDM_TAGS_CLEAR, &label)
+        }
+    }
+
+    /// 選択項目に付いているタグを**すべて**外す（#1410）。
+    ///
+    /// 付け外しと同じくトグルの一種なので、確認は挟まず履歴にも積まない（付け直せる）。
+    /// 対象はタグ帯のトグルとまったく同じ「アクティブペインの選択」。
+    pub fn handle_clear_tags(state: &mut WindowState) {
+        let Some(store) = state.ui.tags.store().cloned() else {
+            return;
+        };
+        if let Some(reason) = Self::blocked(state) {
+            Self::warn(state, reason);
+            return;
+        }
+        let mut changed = false;
+        for key in Self::selected_keys(state) {
+            let ids = store.assigned_ids(&key);
+            if ids.is_empty() {
+                continue;
+            }
+            changed |= store.unassign_all(&key, &ids);
+        }
+        if changed {
+            Self::persist_and_refresh(state);
+        }
+    }
+
+    /// タグを付け外しできない理由（#1410）。無ければ `None`。
+    ///
+    /// **押せる場所（コマンドパレット・`[keybindings]`）からは黙って落とさない。** 右クリックの
+    /// サブメニューは条件が揃わなければ**出ない**ので理由が要らないが、キーやパレットからは
+    /// いつでも起動でき、何も起きないと「効かないキー」に見える。
+    fn blocked(state: &WindowState) -> Option<TagBlocked> {
+        if !state.ui.tags.is_active() {
+            return Some(TagBlocked::Disabled);
+        }
+        let idx = state.ui.pane_manager.active_pane_index();
+        // ごみ箱の中の項目は元の場所へ戻る前提のもので、今のパスに付けても復元後には残らない
+        // （右クリックの「タグ」サブメニューを出さないのと同じ判定）。
+        if state.ui.pane_manager.panes[idx]
+            .get_current_path()
+            .is_recycle_bin()
+        {
+            return Some(TagBlocked::RecycleBin);
+        }
+        if Self::selected_keys(state).is_empty() {
+            return Some(TagBlocked::NoTarget);
+        }
+        None
+    }
+
+    fn warn(state: &mut WindowState, reason: TagBlocked) {
+        let message = match reason {
+            TagBlocked::Disabled => crate::fl!("toast-tags-disabled"),
+            TagBlocked::RecycleBin => crate::fl!("toast-tags-recycle-bin"),
+            TagBlocked::NoTarget => crate::fl!("toast-tags-no-target"),
+        };
+        Self::toast(state, ToastOptions::warning(message));
     }
 
     /// タグの管理（作成・改名・色変更・削除）ダイアログを開く。
@@ -278,6 +473,21 @@ impl TagController {
     }
 }
 
+/// タグを付け外しできない理由（#1410）。
+///
+/// 右クリックの「タグ」サブメニューは条件が揃わなければ出ないので理由が要らないが、
+/// コマンドパレットと `[keybindings]` からはいつでも起動できる。そちらで黙って何も起きないと
+/// 「効かないキー」に見えるため、理由をトーストで返す。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagBlocked {
+    /// `[tags] enabled = false`（利用者自身のオプトアウト）、またはタグ機能が未配線。
+    Disabled,
+    /// ごみ箱の中。今のパスに付けても復元後には残らない。
+    RecycleBin,
+    /// 選択が無い、または覚えられない場所の項目しか選ばれていない。
+    NoTarget,
+}
+
 /// 掃除の確認。件数を出すのは、1 件と 200 件とで判断が変わるため（タグ削除の確認と同じ形）。
 fn confirm_sweep(window: HWND, count: usize) -> bool {
     let text = crate::fl!("dialog-tags-sweep-confirm", count = count.to_string());
@@ -291,4 +501,54 @@ fn confirm_sweep(window: HWND, count: usize) -> bool {
         )
     };
     result == MESSAGEBOX_RESULT(6) // IDYES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TagController;
+    use crate::presentation::components::popup_menu::layout;
+
+    /// 先頭 9 件だけが数字キーで選べること（#1410）。
+    ///
+    /// 見るのは `menu_label` の出力そのものではなく、**ポップアップが実際に引く読み手**
+    /// （`layout::mnemonic`）が返す文字。ラベルの綴り方（`&1 名前` か `名前(&1)` か）を変えても
+    /// 「1 を押せばこの項目」が保たれているかで測るため。
+    #[test]
+    fn the_first_nine_tags_answer_to_the_number_keys() {
+        for index in 0..9 {
+            let label = TagController::menu_label(index, "作業中");
+            let want = char::from_digit(index as u32 + 1, 10);
+            assert_eq!(
+                layout::mnemonic(&label),
+                want,
+                "index={index} のラベル {label:?} が数字キーに応じない"
+            );
+        }
+    }
+
+    /// 10 件目以降は番号を持たず、従来どおり名前の先頭文字がアクセラレータになること。
+    ///
+    /// `&10` と書くと打鍵の 1 文字目が `1` になり、1 件目と取り合いになる。
+    #[test]
+    fn the_tenth_tag_onward_falls_back_to_the_first_letter() {
+        let label = TagController::menu_label(9, "resume");
+        assert!(!label.contains('&'), "10 件目に番号が付いている: {label:?}");
+        assert_eq!(layout::mnemonic(&label), Some('r'));
+    }
+
+    /// タグ名の `&` が画面から消えず、アクセラレータも奪わないこと。
+    ///
+    /// 逃がさないと `A&B` は「AB」と描かれ、`B` がその項目のアクセラレータになる——番号を
+    /// 振った項目でも `mnemonic` は**最初の** `&` を読むので、番号のほうが無効になる。
+    #[test]
+    fn an_ampersand_in_a_tag_name_is_escaped() {
+        let numbered = TagController::menu_label(0, "A&B");
+        assert_eq!(numbered, "&1 A&&B");
+        assert_eq!(layout::mnemonic(&numbered), Some('1'));
+
+        // 番号の付かない側も同じ。ここを逃がし忘れると `B` が拾われる。
+        let plain = TagController::menu_label(9, "A&B");
+        assert_eq!(plain, "A&&B");
+        assert_eq!(layout::mnemonic(&plain), Some('A'));
+    }
 }
