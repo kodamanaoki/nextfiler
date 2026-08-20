@@ -169,12 +169,15 @@ impl TagController {
             popup_host::with_state(
                 window,
                 |state| {
-                    if let Some(reason) = Self::blocked(state) {
-                        Self::warn(state, reason);
-                        return None;
-                    }
+                    let keys = match Self::targets(state) {
+                        Ok(keys) => keys,
+                        Err(reason) => {
+                            Self::warn(state, reason);
+                            return None;
+                        }
+                    };
                     let anchor = popup_host::active_list_anchor(state, window);
-                    let builder = Self::build_quick_menu(state)?;
+                    let builder = Self::build_quick_menu(state, &keys)?;
                     Some(PopupRequest::new(builder, window, anchor))
                 },
                 // 転送はホストが借用を閉じてから走らせる（`act` の中で送ると、同期送信が
@@ -189,8 +192,11 @@ impl TagController {
     ///
     /// 並びとチェックの規則は右クリックの「タグ」サブメニューと同じ（`tags_submenu`）。
     /// 違うのはラベルの番号と、末尾に「すべてのタグを外す」を置くことだけ。
+    /// **キーは呼び出し側が 1 回だけ求めたものを渡す**（[`selected_keys`](Self::selected_keys) の
+    /// doc）。ここで求め直すと、可否判定のぶんと合わせて 1 回開くごとに 2 度導出することになる。
     fn build_quick_menu(
         state: &WindowState,
+        keys: &[String],
     ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
         use crate::presentation::components::menu::{TAG_CMD_CAPACITY, TAG_CMD_FIRST};
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
@@ -204,14 +210,12 @@ impl TagController {
 
         let tags = Self::tags(state);
         let shown = tags.len().min(TAG_CMD_CAPACITY);
-        // 選択項目のキーは**ここで 1 回だけ**求める（タグごとに求め直すと選択数 × タグ数）。
-        let keys = Self::selected_keys(state);
         if shown == 0 {
             // 0 件でも開く。「タグの管理...」が同じポップアップにあるので、ここから作れる。
             builder = builder.add_disabled_item(0, &crate::fl!("menu-tags-empty"));
         } else {
             for (index, tag) in tags[..shown].iter().enumerate() {
-                let checked = Self::all_have(state, &keys, &tag.id);
+                let checked = Self::all_have(state, keys, &tag.id);
                 builder = builder.add_check_item(
                     TAG_CMD_FIRST + index,
                     &Self::menu_label(index, &tag.name),
@@ -220,7 +224,7 @@ impl TagController {
                 );
             }
         }
-        let builder = Self::add_clear_item(builder.add_separator(), state, &keys);
+        let builder = Self::add_clear_item(builder.add_separator(), state, keys);
         Some(builder.add_item(
             crate::presentation::components::menu::IDM_TAGS_MANAGE,
             &crate::fl!("menu-tags-manage"),
@@ -254,12 +258,15 @@ impl TagController {
         let Some(store) = state.ui.tags.store().cloned() else {
             return;
         };
-        if let Some(reason) = Self::blocked(state) {
-            Self::warn(state, reason);
-            return;
-        }
+        let keys = match Self::targets(state) {
+            Ok(keys) => keys,
+            Err(reason) => {
+                Self::warn(state, reason);
+                return;
+            }
+        };
         let mut changed = false;
-        for key in Self::selected_keys(state) {
+        for key in keys {
             let ids = store.assigned_ids(&key);
             if ids.is_empty() {
                 continue;
@@ -271,14 +278,18 @@ impl TagController {
         }
     }
 
-    /// タグを付け外しできない理由（#1410）。無ければ `None`。
+    /// 付け外しの対象キー。できないときは理由を返す（#1410）。
+    ///
+    /// **可否とキーを 1 つの呼び出しで返す**のが肝。可否だけを返す形にすると、呼び出し側が
+    /// キーをもう一度求めることになり、1 回開くごとに選択数 × 2 の導出になる
+    /// （[`selected_keys`](Self::selected_keys) の doc）。
     ///
     /// **押せる場所（コマンドパレット・`[keybindings]`）からは黙って落とさない。** 右クリックの
     /// サブメニューは条件が揃わなければ**出ない**ので理由が要らないが、キーやパレットからは
     /// いつでも起動でき、何も起きないと「効かないキー」に見える。
-    fn blocked(state: &WindowState) -> Option<TagBlocked> {
+    fn targets(state: &WindowState) -> Result<Vec<String>, TagBlocked> {
         if !state.ui.tags.is_active() {
-            return Some(TagBlocked::Disabled);
+            return Err(TagBlocked::Disabled);
         }
         let idx = state.ui.pane_manager.active_pane_index();
         // ごみ箱の中の項目は元の場所へ戻る前提のもので、今のパスに付けても復元後には残らない
@@ -287,12 +298,13 @@ impl TagController {
             .get_current_path()
             .is_recycle_bin()
         {
-            return Some(TagBlocked::RecycleBin);
+            return Err(TagBlocked::RecycleBin);
         }
-        if Self::selected_keys(state).is_empty() {
-            return Some(TagBlocked::NoTarget);
+        let keys = Self::selected_keys(state);
+        if keys.is_empty() {
+            return Err(TagBlocked::NoTarget);
         }
-        None
+        Ok(keys)
     }
 
     fn warn(state: &mut WindowState, reason: TagBlocked) {
