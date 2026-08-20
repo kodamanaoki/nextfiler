@@ -16,7 +16,7 @@ use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, Selecte
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::{
-    FrozenDragSource, PendingPasteMove, WindowState,
+    FrozenDragSource, PendingMoveIntoNewDir, PendingPasteMove, WindowState,
 };
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
@@ -487,7 +487,23 @@ impl FileOperationController {
         }
     }
 
+    /// 新規フォルダーを作る（`K` / `IDM_DIR_NEW`）。
     pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
+        Self::create_dir(state, window, false);
+    }
+
+    /// 新規フォルダーを作り、選択項目をその中へまとめて移動する
+    /// （`IDM_DIR_NEW_WITH_SELECTION`, #1412）。
+    ///
+    /// 開くダイアログは `K` と同じで、「選択項目をこのフォルダーへ移動する」に最初から
+    /// チェックが入っている点だけが違う。ダイアログ側の Shift+Enter と結末は同じ——
+    /// 修飾キーに隠れない入口をメニューとパレットへ出すためのもの（Dolphin #1340 の提案）。
+    pub fn handle_create_dir_with_selection(state: &mut WindowState, window: HWND) {
+        Self::create_dir(state, window, true);
+    }
+
+    /// 新規フォルダー作成の本体。`prefer_move` はダイアログのチェックボックスの初期値。
+    fn create_dir(state: &mut WindowState, window: HWND, prefer_move: bool) {
         let ctx = OperationContext::from_state(state);
         // 読み取り専用の場所（アーカイブ等）には作れない（#1328）。メニュー・パレットは
         // `needs_writable` でグレーになるが、`[keybindings]` のキーはそこを通らない。
@@ -495,39 +511,156 @@ impl FileOperationController {
             return;
         }
         let active_idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .clone();
         // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
         // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
         // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する。
         // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
         // 委譲するので、挙動は変わらない。
-        let current_path = state.ui.pane_manager.panes[active_idx]
-            .get_current_path()
-            .fs_boundary_path();
+        let current_path = current.fs_boundary_path();
         let title = crate::fl!("toolbar-mkdir");
+        // チェックボックスを出すかは**安い判定だけ**で決める（#1412）。項目ごとの FS 解決は
+        // ルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）ので、
+        // 素の作成のたびに起こしてよいものではない。実際の解決はダイアログの後。
+        let offer_move = Self::can_offer_move_into_new_dir(state);
 
-        if let Some(new_name) = ctx
+        let Some((new_name, move_selection)) = ctx
             .dialog_service
-            .show_input_dialog(
+            .show_create_dir_dialog(
                 window,
                 &title,
-                "",
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
                 ctx.registered_folder_manager,
+                offer_move,
+                prefer_move && offer_move,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
+                log::error!("show_create_dir_dialog failed: {}", e);
                 None
             })
-        {
-            let (new_path, record) =
-                Self::create_dir_submission(ctx.active_fs.clone(), &current_path, &new_name);
-            Self::with_job_manager_recorded(state, Some(record), |fs| {
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+
+        // 移動の材料はここで揃える。**作成は必ず行う**——材料が揃わなくてもフォルダーを
+        // 作らずに戻ると、利用者が打った名前ごと捨てることになる（部分失敗を自動で巻き戻さない
+        // 既存方針, #543 / #544 と同じ）。揃わない理由はトーストで知らせる。
+        let pending = move_selection
+            .then(|| Self::plan_move_into_new_dir(state, &current, &new_name))
+            .flatten();
+
+        let (new_path, record) =
+            Self::create_dir_submission(ctx.active_fs.clone(), &current_path, &new_name);
+        let job_id =
+            Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
                 fs.request_create_dir(new_path, ctx.active_fs, Some(window.into()))
             });
+        if let (Some(job_id), Some(pending)) = (job_id, pending) {
+            state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
         LayoutController::restore_focus(state);
+    }
+
+    /// 「選択項目をこのフォルダーへ移動する」を提示してよいか（#1412）。
+    ///
+    /// **一覧にフォーカスがあり、選択が空でないとき**だけ。ツリーを外すのは、ツリーの選択が
+    /// 「その場所そのもの」だから——カレントの直下に作ったフォルダーへ、そのカレント自身
+    /// （やその祖先）を入れる形になりうる。1 件の場所を動かしたいなら移動コマンドの仕事で、
+    /// 「散らばった選択をまとめる」というこの機能の意味からも外れる。
+    ///
+    /// ここでは FS を引かない（[`Self::create_dir`] のコメント参照）。
+    fn can_offer_move_into_new_dir(state: &WindowState) -> bool {
+        state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+            && !Self::selection_operation_items(state).is_empty()
+    }
+
+    /// 作成に続けて投入する move の材料を組む（#1412）。組めなければトーストを出して `None`。
+    ///
+    /// 門番は [`evaluate_drop`] へ寄せる——自己 / 子孫・冗長・出所や宛先の読み取り専用は
+    /// D&D と同じ規則で判定されるべきで、ここで書き直すと 2 か所に割れる（#1753 の型）。
+    /// 宛先そのものはまだ存在しないので、**判定にはこれから作る場所の合成パス**を使う。
+    /// 実際に転送へ渡す宛先は完了通知が運ぶ実パスから組み直す（[`PendingMoveIntoNewDir`]）。
+    fn plan_move_into_new_dir(
+        state: &mut WindowState,
+        parent: &VirtualPath,
+        name: &str,
+    ) -> Option<PendingMoveIntoNewDir> {
+        // ルート（ドライブ / クラウドサービスのルート）は転送元にできない（#1164）。
+        if Self::selection_contains_root(state) {
+            Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
+            return None;
+        }
+        let sources = Self::selection_transfer_sources(state, TransferPlacement::Flat)
+            .filter(|s| !s.is_empty());
+        let Some(sources) = sources else {
+            // 出所 FS を引けなかった（サインアウト・接続断 #1545 / 合成一覧 #1644）か、
+            // 提示した後に選択が消えた。どちらも同じ案内で正しい。
+            Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
+            return None;
+        };
+        let dest_fs =
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
+        let planned = parent.join(name);
+        if evaluate_drop(
+            true,
+            &sources,
+            &planned.fs_boundary_path(),
+            dest_fs.as_ref(),
+        ) != DropEligibility::Eligible
+        {
+            Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
+            return None;
+        }
+        Some(PendingMoveIntoNewDir {
+            sources,
+            parent: parent.clone(),
+            name: name.to_string(),
+            dest_fs,
+            undo_src_dir: Self::selection_src_parent(state),
+            src_listing: Self::selection_listing(state),
+        })
+    }
+
+    /// 作成が終わったフォルダーへ、控えておいた選択項目を移動する（#1412）。
+    ///
+    /// `created` は完了通知が運ぶ**実際に作られた場所**（FS 境界形）。合成した
+    /// `{親}/{名前}` を使わないのは [`WritableFileSystem::create_dir`] の規約どおり——
+    /// ローカルでは正規化後のパス、id ベースのクラウドでは新しく振られた id で、どちらも
+    /// 投入時には分からない。
+    ///
+    /// [`WritableFileSystem::create_dir`]: crate::domain::file_system::WritableFileSystem::create_dir
+    pub(super) fn move_into_created_dir(
+        state: &mut WindowState,
+        window: HWND,
+        pending: PendingMoveIntoNewDir,
+        created: Option<PathBuf>,
+    ) {
+        let Some(created) = created else {
+            // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
+            // クラウドで別の場所（存在しない id）へ投げるので、移動はしない。
+            log::error!("作成は成功したが生成物のパスが完了通知に無い（移動を中止）");
+            Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
+            return;
+        };
+        let dest = pending
+            .parent
+            .child_for_listing_item(&created.to_string_lossy(), &pending.name);
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
+        Self::submit_transfer(
+            state,
+            true,
+            pending.sources,
+            dest,
+            pending.dest_fs,
+            window,
+            pending.undo_src_dir,
+            Some(pending.src_listing),
+        );
     }
 
     /// 新規フォルダー作成の「FS へ渡すパス」と「Undo レコード」を組み立てる（#1086）。

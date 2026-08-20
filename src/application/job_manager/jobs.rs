@@ -384,11 +384,23 @@ impl FileJob for CreateDirJob {
         file_op::CREATE_DIR
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_writable()
-            .map(|w| w.create_dir(&self.path, self.hwnd).map(|_| ()))
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(w) = self.fs.as_writable() else {
+            return Err(unsupported_write_err());
+        };
+        let created = w.create_dir(&self.path, self.hwnd)?;
+        // **実際に作られた場所**を完了通知へ載せる（#1412）。
+        // [`WritableFileSystem::create_dir`] の規約どおり、この中へ子を入れる側は合成した
+        // `{親}/{名前}` ではなくこの値を親に使わなければならない——ローカルは正規化後のパス
+        // （ドライブ相対 `X:new` → `X:\new`, #958）、id ベースのクラウドは新しく振られた id で、
+        // どちらも投入時には分からない。作成に続けて選択項目を移動する経路（#1412）が
+        // 宛先としてこれを引く。
+        //
+        // 履歴側（`OperationRecord::Create`）はこれを見ない（`JobHistoryContext::Forward` は
+        // 実績と突き合わせない）ので、この追加で Undo の挙動は変わらない。
+        let parent = self.path.parent().unwrap_or(&self.path);
+        write_created_item(ctx, parent, created);
+        Ok(())
     }
 }
 

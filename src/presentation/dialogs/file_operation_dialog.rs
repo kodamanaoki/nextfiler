@@ -3,15 +3,15 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    EnableWindow, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST,
-    CallWindowProcW, DefWindowProcW, ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem,
-    GetPropW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW,
-    SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST, CallWindowProcW, DefWindowProcW, ES_PASSWORD,
+    GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -52,6 +52,11 @@ const EXTRA_COMBO_DROPPED_H: i32 = 220;
 /// `WM_COMMAND` の通知（`CBN_SELCHANGE`）から**行番号を引き戻す**ため。
 const ID_EXTRA_LABEL_BASE: i32 = 300;
 const ID_EXTRA_CONTROL_BASE: i32 = 400;
+
+/// `BM_GETCHECK` / `BM_SETCHECK` の値。windows クレートは `WPARAM` へそのまま渡せる形で
+/// 公開していないので、`batch_rename_dialog` と同じく数値で持つ。
+const BST_UNCHECKED: usize = 0;
+const BST_CHECKED: usize = 1;
 
 const fn id_extra_label(index: usize) -> i32 {
     ID_EXTRA_LABEL_BASE + index as i32
@@ -103,6 +108,10 @@ enum ExtraShape {
     Combo { editable: bool },
     /// 伏せ字の EDIT（#1650）。
     PasswordEdit,
+    /// チェックボックス（#1412）。**文字は自分で描く**ので左のラベル列を使わず、行の幅を
+    /// まるごと使う（`BS_AUTOCHECKBOX` は `needs_own_label` が偽＝ボタン自身がテキストを持つ、
+    /// [`dialog_theme`](crate::presentation::dialogs::dialog_theme) の規約）。
+    Checkbox,
 }
 
 impl ExtraShape {
@@ -110,7 +119,16 @@ impl ExtraShape {
     const fn create_h(&self) -> i32 {
         match self {
             Self::Combo { .. } => EXTRA_COMBO_DROPPED_H,
-            Self::PasswordEdit => EXTRA_CONTROL_H,
+            Self::PasswordEdit | Self::Checkbox => EXTRA_CONTROL_H,
+        }
+    }
+
+    /// 左に別のラベルコントロールを置くか。偽なら行のテキストは本体が自分で持ち、本体の矩形は
+    /// ラベル列ぶんまで左へ広がる。
+    const fn has_label(&self) -> bool {
+        match self {
+            Self::Combo { .. } | Self::PasswordEdit => true,
+            Self::Checkbox => false,
         }
     }
 }
@@ -135,15 +153,23 @@ enum ExtraRowKind {
     /// 名前欄と違い、ここは**履歴に残ってはいけない**種類の入力である
     /// （[`ArchivePasswordDialog`](crate::presentation::dialogs::archive_password_dialog) と同じ規約）。
     Password(String),
+    /// 作ったフォルダーへ選択項目をまとめて移動するか（#1412）。
+    ///
+    /// この行を持たせるのは新規フォルダー作成だけで、しかも**移動できる選択があるときだけ**。
+    /// 行の有無が「Shift+Enter に意味があるか」も兼ねている——リネームや圧縮の Enter が
+    /// 修飾キーで別物へ化けないのは、そちらにこの行が無いからである。
+    MoveSelection(bool),
 }
 
 impl ExtraRowKind {
-    /// 行ラベルの i18n キー。
-    fn label_key(&self) -> &'static str {
+    /// 行のテキストの i18n キー。ラベルを持つ行（[`ExtraShape::has_label`]）では左のラベルへ、
+    /// 持たない行（チェックボックス）では本体コントロール自身へ入る。
+    fn text_key(&self) -> &'static str {
         match self {
             Self::Format(_) => "op-compress-format-label",
             Self::Size { .. } => "op-split-size-label",
             Self::Password(_) => "op-compress-password-label",
+            Self::MoveSelection(_) => "op-create-dir-move-selection",
         }
     }
 
@@ -153,6 +179,7 @@ impl ExtraRowKind {
             Self::Format(_) => ExtraShape::Combo { editable: false },
             Self::Size { .. } => ExtraShape::Combo { editable: true },
             Self::Password(_) => ExtraShape::PasswordEdit,
+            Self::MoveSelection(_) => ExtraShape::Checkbox,
         }
     }
 
@@ -165,7 +192,7 @@ impl ExtraRowKind {
                 .map(|f| f.label().to_string())
                 .collect(),
             Self::Size { choices, .. } => choices.clone(),
-            Self::Password(_) => Vec::new(),
+            Self::Password(_) | Self::MoveSelection(_) => Vec::new(),
         }
     }
 
@@ -173,16 +200,24 @@ impl ExtraRowKind {
     fn initial_index(&self) -> Option<usize> {
         match self {
             Self::Format(selected) => ArchiveFormat::ALL.iter().position(|f| f == selected),
-            Self::Size { .. } | Self::Password(_) => None,
+            Self::Size { .. } | Self::Password(_) | Self::MoveSelection(_) => None,
         }
     }
 
     /// 最初に入れる文字列。候補の選択で初期化する種別では `None`。
     fn initial_text(&self) -> Option<&str> {
         match self {
-            Self::Format(_) => None,
+            Self::Format(_) | Self::MoveSelection(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) => Some(text),
+        }
+    }
+
+    /// 最初のチェック状態。チェックボックス以外の種別では `None`。
+    fn initial_check(&self) -> Option<bool> {
+        match self {
+            Self::MoveSelection(checked) => Some(*checked),
+            Self::Format(_) | Self::Size { .. } | Self::Password(_) => None,
         }
     }
 
@@ -197,15 +232,38 @@ impl ExtraRowKind {
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
             Self::Password(text) => *text = DialogState::get_edit_text(control),
+            Self::MoveSelection(checked) => *checked = DialogState::is_checked(control),
         }
     }
 }
 
+/// 作った任意行のハンドル ＝ `(ラベル（持つ行だけ）, 本体)`。
+type ExtraRowHandles = (Option<HWND>, HWND);
+
 /// 任意行の状態（HWND は `on_create` で埋まる）。
 struct ExtraRow {
-    label: HWND,
+    /// 左のラベル。自分でテキストを持つ種別（チェックボックス）では `None`。
+    label: Option<HWND>,
     control: HWND,
     kind: ExtraRowKind,
+}
+
+/// 「選択項目を移動する」行の位置（#1412）。持たないダイアログでは `None`。
+///
+/// Shift+Enter の意味づけ（この行のチェックを立ててから確定する）と、戻り値の組み立ての
+/// **両方がこの 1 つの述語を引く**。別々に列挙すると、行を持たないダイアログで Shift+Enter が
+/// 素の Enter と違う結末になる形を作れてしまう。
+fn move_selection_row(kinds: &[ExtraRowKind]) -> Option<usize> {
+    kinds
+        .iter()
+        .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
+}
+
+/// 任意行の確定値から「選択項目を移動する」の答えを取り出す（#1412）。行が無ければ偽。
+fn move_selection_value(kinds: &[ExtraRowKind]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| matches!(kind, ExtraRowKind::MoveSelection(true)))
 }
 
 enum DialogMode {
@@ -280,6 +338,24 @@ impl DialogState {
             let vk = wparam.0 as u16;
 
             if vk == VK_RETURN.0 {
+                // Shift+Enter は「選択項目を移動する」行を立ててから確定する（#1412）。行を
+                // 持たないダイアログ（リネーム・圧縮・分割・展開先）では素の Enter と同じ——
+                // 修飾キーで確定の意味が変わるのは、その行がある新規フォルダー作成だけ。
+                //
+                // 実キー入力の最中なので `GetKeyState` で読める（`WM_KEYDOWN` はキュー経由でも
+                // メッセージごとの修飾状態が同期される）。**チェックを立てるだけ**で値の確定は
+                // 触らない——`on_command` が全行を `refresh_from` で読み直すので、経路が 1 本に
+                // 保たれる。
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if shift && let Ok(state) = unsafe { (*state_ptr).try_borrow() } {
+                    let kinds: Vec<ExtraRowKind> =
+                        state.extra_rows.iter().map(|r| r.kind.clone()).collect();
+                    if let Some(index) = move_selection_row(&kinds) {
+                        let control = state.extra_rows[index].control;
+                        drop(state);
+                        DialogState::set_checked(control, true);
+                    }
+                }
                 unsafe {
                     let _ = SendMessageW(
                         parent_hwnd,
@@ -443,9 +519,16 @@ impl DialogState {
     }
 
     /// 任意行の本体コントロールの矩形（実 DPI）。作成時も DPI 変更時も**同じ式**を通す。
+    ///
+    /// ラベルを持たない行（チェックボックス）はラベル列ぶんまで左へ広がる——文字を自分で
+    /// 描くので、ラベル列を空けたままだと 64 論理 px ぶん右へずれた行に見える。
     fn extra_control_rect(index: usize, shape: &ExtraShape, dpi: u32) -> (i32, i32, i32, i32) {
         let s = |v: i32| v * dpi as i32 / 96;
-        let x = s(DIALOG_MARGIN_X) + s(EXTRA_LABEL_W) + s(EXTRA_LABEL_GAP);
+        let x = if shape.has_label() {
+            s(DIALOG_MARGIN_X) + s(EXTRA_LABEL_W) + s(EXTRA_LABEL_GAP)
+        } else {
+            s(DIALOG_MARGIN_X)
+        };
         (
             x,
             s(extra_row_y_96(index)),
@@ -466,24 +549,31 @@ impl DialogState {
         )
     }
 
-    /// `index` 行目を作る。ラベルと本体の HWND を返す。
+    /// `index` 行目を作る。ラベル（持つ行だけ）と本体の HWND を返す。
     unsafe fn create_extra_row(
         window: HWND,
         h_font: HFONT,
         dpi: u32,
         index: usize,
         kind: &ExtraRowKind,
-    ) -> anyhow::Result<(HWND, HWND)> {
-        let (label_x, label_y, label_w, label_h) = Self::extra_label_rect(index, dpi);
-        let label = ControlBuilder::new(window, dpi)
-            .class(windows::core::w!("STATIC"))
-            .text(&crate::infrastructure::i18n::tr(kind.label_key()))
-            .style(WS_CHILD | WS_VISIBLE)
-            .rect_raw(label_x, label_y, label_w, label_h)
-            .id(id_extra_label(index))
-            .build()?;
-
+    ) -> anyhow::Result<ExtraRowHandles> {
         let shape = kind.shape();
+        let text = crate::infrastructure::i18n::tr(kind.text_key());
+        let label = if shape.has_label() {
+            let (label_x, label_y, label_w, label_h) = Self::extra_label_rect(index, dpi);
+            Some(
+                ControlBuilder::new(window, dpi)
+                    .class(windows::core::w!("STATIC"))
+                    .text(&text)
+                    .style(WS_CHILD | WS_VISIBLE)
+                    .rect_raw(label_x, label_y, label_w, label_h)
+                    .id(id_extra_label(index))
+                    .build()?,
+            )
+        } else {
+            None
+        };
+
         let (x, y, w, h) = Self::extra_control_rect(index, &shape, dpi);
         let mut builder = ControlBuilder::new(window, dpi)
             .rect_raw(x, y, w, h)
@@ -513,11 +603,17 @@ impl DialogState {
                             windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
                         ),
                 ),
+            // 文字はボタン自身が持つ（左のラベルは作らない）。`WS_TABSTOP` はクラス由来で
+            // 付く（#1682）ので、ここでは指定しない。
+            ExtraShape::Checkbox => builder
+                .class(windows::core::w!("BUTTON"))
+                .text(&text)
+                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)),
         };
         let control = builder.build()?;
 
         unsafe {
-            for h in [label, control] {
+            for h in label.into_iter().chain(std::iter::once(control)) {
                 let _ = SendMessageW(
                     h,
                     WM_SETFONT,
@@ -545,6 +641,9 @@ impl DialogState {
             if let Some(text) = kind.initial_text() {
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = SetWindowTextW(control, PCWSTR(wide.as_ptr()));
+            }
+            if let Some(checked) = kind.initial_check() {
+                Self::set_checked(control, checked);
             }
         }
 
@@ -598,6 +697,20 @@ impl DialogState {
         }
     }
 
+    /// チェックボックスが今チェックされているか（#1412）。
+    fn is_checked(control: HWND) -> bool {
+        let state = unsafe { SendMessageW(control, BM_GETCHECK, None, None) };
+        state.0 as usize == BST_CHECKED
+    }
+
+    /// チェックボックスのチェック状態を設定する（#1412）。
+    fn set_checked(control: HWND, checked: bool) {
+        let state = if checked { BST_CHECKED } else { BST_UNCHECKED };
+        unsafe {
+            let _ = SendMessageW(control, BM_SETCHECK, Some(WPARAM(state)), Some(LPARAM(0)));
+        }
+    }
+
     /// コンボの現在選択から形式を引く。選択が無い（`CB_ERR`）ときは `None`。
     fn selected_format(combo: HWND) -> Option<ArchiveFormat> {
         let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))) };
@@ -611,7 +724,7 @@ impl DialogState {
         h_font: HFONT,
         dpi: u32,
         extra: &[ExtraRowKind],
-    ) -> anyhow::Result<(HWND, Vec<(HWND, HWND)>)> {
+    ) -> anyhow::Result<(HWND, Vec<ExtraRowHandles>)> {
         let s = |v: i32| v * dpi as i32 / 96;
 
         // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
@@ -787,8 +900,10 @@ impl DialogHandler for DialogState {
             // 任意行を再配置（作成時と**同じ式**で組み立てる。位置の決め方が 2 か所に割れると
             // 片方だけ直したときに DPI を跨いだ瞬間だけずれる）
             for (index, row) in self.extra_rows.iter().enumerate() {
-                let (lx, ly, lw, lh) = Self::extra_label_rect(index, new_dpi);
-                let _ = MoveWindow(row.label, lx, ly, lw, lh, true);
+                if let Some(label) = row.label {
+                    let (lx, ly, lw, lh) = Self::extra_label_rect(index, new_dpi);
+                    let _ = MoveWindow(label, lx, ly, lw, lh, true);
+                }
                 let (cx, cy, cw, ch) = Self::extra_control_rect(index, &row.kind.shape(), new_dpi);
                 let _ = MoveWindow(row.control, cx, cy, cw, ch, true);
             }
@@ -924,6 +1039,32 @@ impl FileOperationDialog {
             .map(|(name, _)| name))
     }
 
+    /// 新規フォルダー作成として表示する（#1412）。
+    ///
+    /// `offer_move` が真のときだけ「選択項目をこのフォルダーへ移動する」チェックボックスを
+    /// 1 行足す。`initially_checked` はその初期値で、専用コマンド（`IDM_DIR_NEW_WITH_SELECTION`）
+    /// から開いたときに真になる。
+    ///
+    /// 戻り値の 2 つめは確定時のチェック状態。行が無い（`offer_move` が偽）なら常に偽——
+    /// Shift+Enter もその場合は素の Enter と同じ結末になる。
+    pub fn show_create_dir(
+        &self,
+        title: &str,
+        history: Vec<String>,
+        h_font: HFONT,
+        offer_move: bool,
+        initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        let rows = if offer_move {
+            vec![ExtraRowKind::MoveSelection(initially_checked)]
+        } else {
+            Vec::new()
+        };
+        Ok(self
+            .show_inner(title, "", history, h_font, rows)?
+            .map(|(name, extra)| (name, move_selection_value(&extra))))
+    }
+
     /// 分割サイズのコンボ付きで表示する（分割専用、#868）。
     ///
     /// 戻り値は「入力されたパートの基底名」と「サイズ欄の文字列」の組。文字列のまま返すのは、
@@ -990,7 +1131,7 @@ impl FileOperationDialog {
                     match kind {
                         ExtraRowKind::Format(f) => format = Some(f),
                         ExtraRowKind::Password(p) => password = p,
-                        ExtraRowKind::Size { .. } => {}
+                        ExtraRowKind::Size { .. } | ExtraRowKind::MoveSelection(_) => {}
                     }
                 }
                 // 形式行が消える経路は無いが、既定（ZIP）へ倒して型で穴を塞いでおく。
@@ -1032,7 +1173,7 @@ impl FileOperationDialog {
                 .iter()
                 .cloned()
                 .map(|kind| ExtraRow {
-                    label: HWND(std::ptr::null_mut()),
+                    label: None,
                     control: HWND(std::ptr::null_mut()),
                     kind,
                 })
@@ -1149,7 +1290,8 @@ mod tests {
                 .position(|f| *f == ArchiveFormat::SevenZ)
         );
         assert_eq!(format.items().len(), ArchiveFormat::ALL.len());
-        assert_eq!(format.label_key(), "op-compress-format-label");
+        assert_eq!(format.text_key(), "op-compress-format-label");
+        assert_eq!(format.initial_check(), None);
 
         let size = ExtraRowKind::Size {
             text: "10 MB".to_string(),
@@ -1159,14 +1301,72 @@ mod tests {
         assert_eq!(size.initial_text(), Some("10 MB"));
         assert_eq!(size.initial_index(), None);
         assert_eq!(size.items(), vec!["1440 KB", "10 MB"]);
-        assert_eq!(size.label_key(), "op-split-size-label");
+        assert_eq!(size.text_key(), "op-split-size-label");
+        assert_eq!(size.initial_check(), None);
 
         let password = ExtraRowKind::Password("hunter2".to_string());
         assert!(matches!(password.shape(), ExtraShape::PasswordEdit));
         assert_eq!(password.initial_text(), Some("hunter2"));
         assert_eq!(password.initial_index(), None);
         assert!(password.items().is_empty());
-        assert_eq!(password.label_key(), "op-compress-password-label");
+        assert_eq!(password.text_key(), "op-compress-password-label");
+        assert_eq!(password.initial_check(), None);
+
+        // 移動の可否（#1412）はチェックボックス。文字列でも候補でもなくチェック状態で初期化する。
+        let move_selection = ExtraRowKind::MoveSelection(true);
+        assert!(matches!(move_selection.shape(), ExtraShape::Checkbox));
+        assert_eq!(move_selection.initial_text(), None);
+        assert_eq!(move_selection.initial_index(), None);
+        assert!(move_selection.items().is_empty());
+        assert_eq!(move_selection.text_key(), "op-create-dir-move-selection");
+        assert_eq!(move_selection.initial_check(), Some(true));
+    }
+
+    /// チェックボックスの行だけがラベル列を使わず、行の幅をまるごと使う（#1412）。
+    ///
+    /// ラベルを作らない種別で左端がずれたままだと、文字を自分で描くぶん 64 論理 px 右へ
+    /// 押し出された行に見える。作成時と DPI 変更時が**同じ式**を通ることも併せて固定する。
+    #[test]
+    fn only_the_checkbox_row_spans_the_label_column() {
+        assert!(ExtraShape::Combo { editable: false }.has_label());
+        assert!(ExtraShape::PasswordEdit.has_label());
+        assert!(!ExtraShape::Checkbox.has_label());
+
+        for dpi in [96, 144] {
+            let s = |v: i32| v * dpi / 96;
+            let (cx, _, cw, _) =
+                DialogState::extra_control_rect(0, &ExtraShape::Checkbox, dpi as u32);
+            assert_eq!(cx, s(DIALOG_MARGIN_X));
+            assert_eq!(cw, s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) - cx);
+
+            let (px, _, _, _) =
+                DialogState::extra_control_rect(0, &ExtraShape::PasswordEdit, dpi as u32);
+            assert!(px > cx, "ラベルを持つ行はラベル列のぶん右から始まる");
+        }
+    }
+
+    /// 「選択項目を移動する」行の引き当てと確定値の読み取り（#1412）。
+    ///
+    /// 行が無いダイアログで真になってはいけない——Shift+Enter の意味づけも戻り値も同じ
+    /// 述語を引くので、ここが緩むとリネームの Shift+Enter が別物へ化ける。
+    #[test]
+    fn the_move_selection_row_is_found_only_when_it_is_there() {
+        let without = [
+            ExtraRowKind::Format(ArchiveFormat::Zip),
+            ExtraRowKind::Password(String::new()),
+        ];
+        assert_eq!(move_selection_row(&without), None);
+        assert!(!move_selection_value(&without));
+        assert_eq!(move_selection_row(&[]), None);
+        assert!(!move_selection_value(&[]));
+
+        let unchecked = [ExtraRowKind::MoveSelection(false)];
+        assert_eq!(move_selection_row(&unchecked), Some(0));
+        assert!(!move_selection_value(&unchecked));
+
+        let checked = [ExtraRowKind::MoveSelection(true)];
+        assert_eq!(move_selection_row(&checked), Some(0));
+        assert!(move_selection_value(&checked));
     }
 
     /// COMBOBOX だけは作成時の高さが「開いたときの高さ」として解釈される（EDIT は行の高さ

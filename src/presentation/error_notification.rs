@@ -194,6 +194,22 @@ mod tests {
             Ok(None)
         }
 
+        fn show_create_dir_dialog(
+            &self,
+            _parent: HWND,
+            _title: &str,
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
+            _offer_move: bool,
+            _initially_checked: bool,
+        ) -> anyhow::Result<Option<(String, bool)>> {
+            Ok(None)
+        }
+
         fn show_compress_dialog(
             &self,
             _parent: HWND,

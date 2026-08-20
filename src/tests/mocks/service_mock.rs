@@ -141,6 +141,8 @@ type CompressDialogResult = (String, ArchiveFormat, String);
 type SplitDialogResult = (String, String);
 /// 分割ダイアログへ渡された引数 ＝ (初期名, 初期サイズ, プリセット候補)。
 type SplitDialogCall = (String, String, Vec<String>);
+/// 新規フォルダー作成ダイアログ（#1412）の戻り値 ＝ (入力されたフォルダー名, 移動するか)。
+type CreateDirDialogResult = (String, bool);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -209,6 +211,13 @@ pub struct MockDialogService {
     /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
     /// 記録する**のは、プリセットが訳文込みで組み立てられて届くことをテストで確かめるため。
     pub split_calls: Arc<Mutex<Vec<SplitDialogCall>>>,
+    /// 新規フォルダー作成ダイアログ（#1412）の戻り値 `(名前, 選択項目を移動するか)`。
+    /// `None` を積むとキャンセル相当。
+    pub create_dir_results: Arc<Mutex<VecDeque<Option<CreateDirDialogResult>>>>,
+    /// 新規フォルダー作成ダイアログに渡された `(移動を提示したか, 初期チェック状態)` の記録。
+    /// **提示の有無まで記録する**のは、選択が無いときにチェックボックスを出さないことを
+    /// テストで確かめるため。
+    pub create_dir_calls: Arc<Mutex<Vec<(bool, bool)>>>,
 }
 
 impl MockDialogService {
@@ -244,11 +253,21 @@ impl MockDialogService {
             archive_password_calls: Arc::new(Mutex::new(Vec::new())),
             split_results: Arc::new(Mutex::new(VecDeque::new())),
             split_calls: Arc::new(Mutex::new(Vec::new())),
+            create_dir_results: Arc::new(Mutex::new(VecDeque::new())),
+            create_dir_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn push_input_result(&self, result: Option<String>) {
         self.input_results.lock().unwrap().push_back(result);
+    }
+
+    /// 新規フォルダー作成ダイアログの戻り値を積む（#1412）。`None` はキャンセル相当。
+    pub fn push_create_dir_result(&self, result: Option<(&str, bool)>) {
+        self.create_dir_results
+            .lock()
+            .unwrap()
+            .push_back(result.map(|(name, move_selection)| (name.to_string(), move_selection)));
     }
 
     pub fn push_compress_result(&self, result: Option<CompressDialogResult>) {
@@ -361,6 +380,39 @@ impl DialogService for MockDialogService {
             .unwrap()
             .push((title.to_string(), initial_value.to_string()));
         Ok(self.input_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_create_dir_dialog(
+        &self,
+        _parent: HWND,
+        title: &str,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+        offer_move: bool,
+        initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        // タイトルと初期値は入力ダイアログと同じ列へ積む。「ダイアログを開いたか」を見る
+        // 既存のテスト（読み取り専用ガード）が `input_calls` を基準にしているため。
+        self.input_calls
+            .lock()
+            .unwrap()
+            .push((title.to_string(), String::new()));
+        self.create_dir_calls
+            .lock()
+            .unwrap()
+            .push((offer_move, initially_checked));
+        let result = self
+            .create_dir_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .flatten();
+        // 移動を提示していないのにチェックが真で返る組み合わせは実物では起こらない。
+        Ok(result.map(|(name, move_selection)| (name, move_selection && offer_move)))
     }
 
     fn show_compress_dialog(

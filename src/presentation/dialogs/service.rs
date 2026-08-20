@@ -44,6 +44,29 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
+    /// 新規フォルダー作成ダイアログを表示する（#1412）。
+    ///
+    /// `show_input_dialog` と別の入口にしてあるのは、「選択項目をこのフォルダーへ移動する」
+    /// チェックボックスと Shift+Enter を**新規フォルダー作成にだけ**載せるため。共通の入力
+    /// ダイアログへ足すと、リネームや展開先の Enter が修飾キーで別物へ化ける余地ができる。
+    ///
+    /// `offer_move` が偽ならチェックボックスは出ず、戻り値の 2 つめは常に偽。
+    /// `initially_checked` は専用コマンドから開いたときに真。
+    #[allow(clippy::too_many_arguments)]
+    fn show_create_dir_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+        offer_move: bool,
+        initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool)>>;
+
     /// 圧縮ダイアログを表示する（#866 / #1650）。アーカイブ名の入力欄に加えて、形式選択コンボと
     /// パスワード欄を持つ。
     ///
@@ -274,6 +297,27 @@ impl DialogService for WindowsDialogService {
             registered_folder_manager,
         );
         dialog.show(title, initial_value, history, h_font)
+    }
+
+    fn show_create_dir_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+        offer_move: bool,
+        initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        );
+        dialog.show_create_dir(title, history, h_font, offer_move, initially_checked)
     }
 
     fn show_compress_dialog(

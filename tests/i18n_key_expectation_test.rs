@@ -25,8 +25,8 @@
 //! - **同じ解決経路から期待値を作る**（`crate::fl!("…")` / `i18n::tr("…")`）。未初期化なら
 //!   両辺ともキー、初期化済みなら両辺とも訳文になるので、どちらでも成立する。
 //! - **キーそのものを見ていると読める**（`ErrorDetail::key("…")` / `label_key()` /
-//!   `message_key()`）。これらはローダーを引かず、キーを運ぶ・返す API なので、期待値が
-//!   キー文字列なのが正しい。
+//!   `message_key()` / `text_key()`）。これらはローダーを引かず、キーを運ぶ・返す API なので、
+//!   期待値がキー文字列なのが正しい。
 //!
 //! # 何を対象にしないか
 //!
@@ -119,6 +119,7 @@ const KEY_APIS: &[&str] = &[
     "ErrorDetail::key_with",
     "label_key",
     "message_key",
+    "text_key",
 ];
 
 /// 呼び出しのパス（`crate::fl!` / `ErrorDetail::key` / `label_key`）が [`KEY_APIS`] のどれかか。

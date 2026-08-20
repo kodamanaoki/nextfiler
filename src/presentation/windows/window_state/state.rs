@@ -43,6 +43,34 @@ pub struct PendingPasteMove {
     pub top_level: usize,
 }
 
+/// 新規フォルダー作成に続けて投入する move（#1412）1 件分の材料。
+///
+/// 作成はジョブなので、宛先が実在するのは完了通知が届いた後になる。**項目列は投入時に
+/// 解決したものをそのまま抱える**——完了時に選択を読み直すと、その間に走る再列挙
+/// （`refresh_ui_after_op`）が選択を動かしうるうえ、Issue の言う「コマンド起動時に選択されて
+/// いた項目」でもなくなる。
+///
+/// 逆に**宛先はここに持たない**。作られた場所は投入時には分からない
+/// （[`WritableFileSystem::create_dir`](crate::domain::file_system::WritableFileSystem::create_dir)
+/// の規約——ローカルは正規化後のパス、id ベースのクラウドは新しい id）ので、完了通知が運ぶ
+/// 実パスと `parent` / `name` から [`VirtualPath::child_for_listing_item`] で組み立てる。
+///
+/// [`VirtualPath::child_for_listing_item`]: crate::domain::virtual_path::VirtualPath::child_for_listing_item
+pub struct PendingMoveIntoNewDir {
+    /// 移動する項目（出所 FS を項目ごとに持つ。#1644）。
+    pub sources: Vec<crate::domain::file_system::TransferSource>,
+    /// 作成先のフォルダー（＝新しいフォルダーの親）のロケーション。
+    pub parent: crate::domain::virtual_path::VirtualPath,
+    /// 入力されたフォルダー名。宛先ロケーションの表示名として使う。
+    pub name: String,
+    /// 宛先 FS（＝作成先の FS）。
+    pub dest_fs: Arc<dyn crate::domain::FileSystem>,
+    /// move の Undo 戻し先（FS 境界形）。一意に定められないなら `None`。
+    pub undo_src_dir: Option<std::path::PathBuf>,
+    /// 出所項目が並んでいた一覧のロケーション（タグ追従 #1319 の同一性キー用）。
+    pub src_listing: crate::domain::virtual_path::VirtualPath,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedPane {
     ListView,
@@ -244,6 +272,10 @@ pub struct UIState {
     /// ディレクトリ。実体化 → 転送の 2 段構えなので、転送ジョブの完了（成功・失敗・キャンセルの
     /// いずれでも）を待って削除する。
     pub pending_paste_temp: HashMap<JobId, std::path::PathBuf>,
+    /// 新規フォルダー作成（#1412）で「選択項目をこのフォルダーへ移動する」を選んだときの、
+    /// 作成ジョブごとの続きの move。完了通知で**作成が成功したときだけ**引いて投入する。
+    /// エントリはどの結末でも取り除く。
+    pub pending_move_into_new_dir: HashMap<JobId, PendingMoveIntoNewDir>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。
