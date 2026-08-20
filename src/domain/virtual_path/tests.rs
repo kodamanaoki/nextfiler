@@ -3516,7 +3516,9 @@ fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
 
     // 接続型 FS。境界は `/home/alice/Sub/Hit` というサーバー上の絶対パス。
     let base = sample_sftp("/home/alice");
-    let browsing = base.join("Sub").child_for_listing_item("/home/alice/Sub/Hit", "Hit");
+    let browsing = base
+        .join("Sub")
+        .child_for_listing_item("/home/alice/Sub/Hit", "Hit");
     let hit = search_over(base).child_for_listing_item("/home/alice/Sub/Hit", "Hit");
     assert_eq!(hit, browsing);
     assert!(matches!(hit, VirtualPath::Sftp { .. }), "{hit:?}");

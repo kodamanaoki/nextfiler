@@ -1723,8 +1723,7 @@ mod tests {
 
         // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
         let plain = Arc::new(MockFileSystem::new(vec![]));
-        let plain_search =
-            SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
+        let plain_search = SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
         assert!(plain_search.as_web_openable().is_none());
     }
 
