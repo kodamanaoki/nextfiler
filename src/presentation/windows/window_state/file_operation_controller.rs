@@ -1233,6 +1233,50 @@ mod tests {
         );
     }
 
+    /// チェックボックスを出す規則は、メニューの可否（`needs_writable_and_list_target`）と
+    /// **食い違ってはいけない**（#1412）。
+    ///
+    /// 2 か所に同型の規則を持つので、片方を直したときにもう片方が取り残される（#1753 の型）。
+    /// ここでは「提示するなら必ずメニューも押せる」を固定する——逆向き（押せるのに提示しない）
+    /// は許す。メニュー側は選択が動くたびに通るホットパスなので `..`（親ディレクトリ）だけの
+    /// フォーカスを除外できず（#1274 の意図的な例外）、実行側のほうが精密になるためである。
+    #[test]
+    fn offering_the_checkbox_implies_the_menu_command_is_enabled() {
+        use crate::presentation::command_registry::enabled;
+        use crate::presentation::components::menu;
+
+        let cases: Vec<(&str, WindowState)> = vec![
+            ("一覧に選択がある", pane_with_selection_for_create_dir().0),
+            ("選択が無い", setup_test_state().0),
+            ("ツリーにフォーカス", {
+                let (mut s, _) = pane_with_selection_for_create_dir();
+                select_tree_node(&mut s, "C:\\dir", "dir");
+                s.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+                s
+            }),
+        ];
+        let mut offered_at_least_once = false;
+        for (why, mut state) in cases {
+            if why == "選択が無い" {
+                state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+            }
+            let offered = FileOperationController::can_offer_move_into_new_dir(&state);
+            let menu_enabled = enabled(
+                menu::IDM_DIR_NEW_WITH_SELECTION,
+                &super::StatusUiController::command_context(&state),
+            );
+            offered_at_least_once |= offered;
+            assert!(
+                !offered || menu_enabled,
+                "{why}: チェックボックスを出すのにメニューが押せない"
+            );
+        }
+        assert!(
+            offered_at_least_once,
+            "1 件も提示しない前提では含意の検査にならない"
+        );
+    }
+
     /// チェックを入れて確定すると、作成ジョブに紐づけて続きの move が控えられる（#1412）。
     ///
     /// 控えるのは**投入時に解決した項目列**。完了時に選択を読み直す実装だと、その間に走る

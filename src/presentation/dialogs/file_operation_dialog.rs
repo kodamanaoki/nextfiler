@@ -253,9 +253,9 @@ struct ExtraRow {
 /// Shift+Enter の意味づけ（この行のチェックを立ててから確定する）と、戻り値の組み立ての
 /// **両方がこの 1 つの述語を引く**。別々に列挙すると、行を持たないダイアログで Shift+Enter が
 /// 素の Enter と違う結末になる形を作れてしまう。
-fn move_selection_row(kinds: &[ExtraRowKind]) -> Option<usize> {
+fn move_selection_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> Option<usize> {
     kinds
-        .iter()
+        .into_iter()
         .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
 }
 
@@ -934,13 +934,7 @@ impl DialogHandler for DialogState {
             // [`move_selection_row`] が `None` を返すので、Shift の有無で結末は変わらない。
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             if shift
-                && let Some(index) = move_selection_row(
-                    &self
-                        .extra_rows
-                        .iter()
-                        .map(|r| r.kind.clone())
-                        .collect::<Vec<_>>(),
-                )
+                && let Some(index) = move_selection_row(self.extra_rows.iter().map(|r| &r.kind))
             {
                 Self::set_checked(self.extra_rows[index].control, true);
             }
@@ -1372,6 +1366,14 @@ mod tests {
         let checked = [ExtraRowKind::MoveSelection(true)];
         assert_eq!(move_selection_row(&checked), Some(0));
         assert!(move_selection_value(&checked));
+
+        // 行の位置は決め打ちしない（圧縮のように前へ別の行が並ぶ用途が足されても引ける）。
+        let after_others = [
+            ExtraRowKind::Format(ArchiveFormat::Zip),
+            ExtraRowKind::MoveSelection(true),
+        ];
+        assert_eq!(move_selection_row(&after_others), Some(1));
+        assert!(move_selection_value(&after_others));
     }
 
     /// COMBOBOX だけは作成時の高さが「開いたときの高さ」として解釈される（EDIT は行の高さ

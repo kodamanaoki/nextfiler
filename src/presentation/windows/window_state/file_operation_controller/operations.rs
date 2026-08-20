@@ -574,7 +574,7 @@ impl FileOperationController {
     /// 「散らばった選択をまとめる」というこの機能の意味からも外れる。
     ///
     /// ここでは FS を引かない（[`Self::create_dir`] のコメント参照）。
-    fn can_offer_move_into_new_dir(state: &WindowState) -> bool {
+    pub(super) fn can_offer_move_into_new_dir(state: &WindowState) -> bool {
         state.ui.layout_state.last_focused_pane == FocusedPane::ListView
             && !Self::selection_operation_items(state).is_empty()
     }
@@ -585,6 +585,11 @@ impl FileOperationController {
     /// D&D と同じ規則で判定されるべきで、ここで書き直すと 2 か所に割れる（#1753 の型）。
     /// 宛先そのものはまだ存在しないので、**判定にはこれから作る場所の合成パス**を使う。
     /// 実際に転送へ渡す宛先は完了通知が運ぶ実パスから組み直す（[`PendingMoveIntoNewDir`]）。
+    ///
+    /// **合成パスが実物と一致しない FS では、パスの包含で見る判定（自己 / 子孫・冗長）だけが
+    /// 近似になる**——id ベースのクラウド（Google Drive / Box）の `join` は新しい id を知らず
+    /// フォルダー名を積むため。近似が外れる向きは「通してしまう」側で、その先はジョブが実 id で
+    /// 正しく扱う。読み取り専用の判定は FS そのものを見るのでここでも厳密。
     fn plan_move_into_new_dir(
         state: &mut WindowState,
         parent: &VirtualPath,
