@@ -236,41 +236,72 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
 /// `pszrootpath` に `None` を渡すと**全ドライブ**のごみ箱が対象になる。Explorer の
 /// 「ごみ箱を空にする」と同じ挙動で、ドライブごとに分けて空にする UI は持たない。
 ///
-/// **実績（[`DeleteOutcome`]）を `Result` と別に返す**（#1765）。キャンセルは失敗ではないので
-/// `Ok` のまま返すが、履歴に積んではいけない——キャンセルでも積むと「何もしていない操作」で
-/// `Z` が塞がれる。ここが両者を分ける唯一の場所なので、成功に畳む前に印を落とさない。
+/// **実績（[`DeleteOutcome`]）を `Result` と別に返す**（#1765）。履歴に積むかはこの実績だけが
+/// 決めるので、判定材料を成功へ畳む前に取り出す。
+///
+/// **戻り値ではキャンセルを判別できない。** Windows 11 の実測では、確認ダイアログで「いいえ」を
+/// 選んでも `S_OK` が返る（#1326 に記録した `HRESULT_FROM_WIN32(ERROR_CANCELLED)` は現在の
+/// シェルでは返らない。実機でも、戻り値で判断すると**キャンセルしただけで `Z` が塞がれた**）。
+/// そこで実績は実体で測る——呼ぶ前にごみ箱の**先頭 1 件**を標本として控え、呼んだ後にそれが
+/// 消えているかを見る（[`recycle_bin_first_item_path`]）。
+///
+/// - 標本が消えた → 何かは失われた（記録する）
+/// - 標本が残っている → キャンセル（記録しない）
+/// - 元から空 → 失うものが無い（記録しない）
 ///
 /// 実績に載るのは [`DeleteOutcome::deleted_any`] だけ。この API は何を消したかを返さないので、
-/// 名指しできるもの（`deleted`）は無い。
-///
-/// なお**ごみ箱が元から空だったときにこの API が何を返すかは未確認**（開発機のごみ箱を空に
-/// しないと測れない）。`S_OK` なら「消した」として扱うため、その場合だけ空振りで記録が
-/// 1 件積まれうる。
+/// 名指しできるもの（`deleted`）は無い——標本 1 件を載せると「それだけが消えた」に読めてしまう。
 pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
     let hwnd = window.map(|w| HWND(w as *mut _));
+
+    // 呼ぶ前に標本を控える。失敗しても致命ではない（下で強気側へ倒す）。
+    let sample = recycle_bin_first_item_path();
+    if let Err(e) = &sample {
+        log::warn!("ごみ箱の標本を取れませんでした: {e}");
+    }
 
     // SAFETY: `hwnd` は呼び出し元のウィンドウか None。`pszrootpath` に PCWSTR::null() を渡すのは
     //         「全ドライブ」を意味する正規の指定（ドキュメント通り）。この API は同期実行で、
     //         確認ダイアログを自前で出すため UI スレッドから呼ぶ。
-    match unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) } {
-        Ok(()) => (
-            DeleteOutcome {
-                deleted_any: true,
-                ..DeleteOutcome::none()
-            },
-            Ok(()),
-        ),
+    let result = match unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) } {
+        Ok(()) => Ok(()),
         // 確認ダイアログで「いいえ」を選んだだけ。**失敗ではない**ので通知もしない
         // （ここを素通しにすると、キャンセルするたび「入出力エラー」のモーダルが出る）。
-        // 実体は 1 件も失われていないので、実績も立てない。
-        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => (DeleteOutcome::none(), Ok(())),
-        Err(e) => (
-            DeleteOutcome::none(),
-            Err(AppError::Io(std::io::Error::other(format!(
-                "Failed to empty Recycle Bin: {}",
-                e
-            )))),
-        ),
+        // 現在のシェルはこれを返さないが、返す環境でも成功扱いのままにする。
+        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => Ok(()),
+        Err(e) => Err(AppError::Io(std::io::Error::other(format!(
+            "Failed to empty Recycle Bin: {}",
+            e
+        )))),
+    };
+
+    let deleted_any = empty_deleted_any(&sample, result.is_ok());
+
+    (
+        DeleteOutcome {
+            deleted_any,
+            ..DeleteOutcome::none()
+        },
+        result,
+    )
+}
+
+/// 「ごみ箱を空にする」で**実体が失われたか**（#1765）。判断の規則はここ 1 か所に置く。
+///
+/// `sample` は呼び出し**前**に控えたごみ箱の先頭 1 件
+/// （[`recycle_bin_first_item_path`]）、`api_ok` は `SHEmptyRecycleBin` が成功を返したか。
+///
+/// `api_ok` を主材料にしないのは、**キャンセルでも `S_OK` が返る**ため（Windows 11 で実測）。
+/// 使うのは標本を取れなかったときだけで、そこでは**強気に倒す**——名指しできないだけで実体が
+/// 失われていることがあり、「何も起きなかった」に畳むと直後の Undo が一つ前の無関係な操作を
+/// 取り消す（#1764 の「印」の側の規則）。
+fn empty_deleted_any(sample: &Result<Option<PathBuf>, AppError>, api_ok: bool) -> bool {
+    match sample {
+        // 標本が消えていれば、何かは失われた。残っていればキャンセル。
+        Ok(Some(path)) => probe_delete_outcome(std::slice::from_ref(path)).deleted_any,
+        // 元から空なら失うものが無い。
+        Ok(None) => false,
+        Err(_) => api_ok,
     }
 }
 
@@ -278,6 +309,59 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result
 /// 「いいえ」を選んだときに返る（#1326）。
 const HRESULT_FROM_WIN32_ERROR_CANCELLED: windows::core::HRESULT =
     windows::core::HRESULT(0x800704C7u32 as i32);
+
+/// ごみ箱の**先頭 1 件の実体パス**（`C:\$Recycle.Bin\…\$R…`）。空なら `None`（#1765）。
+///
+/// 「ごみ箱を空にする」が実際に何かを消したかを測るための標本。列挙子を 1 件だけ進めるので、
+/// 全件を集める [`enumerate_recycle_bin`] とも `SHQueryRecycleBin`（実測 8170 件で 375〜530ms）
+/// とも違い、件数に依らない定数コストで済む（実測 8367 件で初回 32.9ms・以降 0.2ms 未満）。
+///
+/// **件数ではなく「この 1 件が消えたか」で測る**のは、`SHEmptyRecycleBin` がキャンセルでも
+/// `S_OK` を返すため（Windows 11 で実測。#1326 の「キャンセルは `ERROR_CANCELLED`」は
+/// 現在のシェルでは成立しない）。件数の前後比較は UI スレッドには重すぎる。
+pub(crate) fn recycle_bin_first_item_path() -> Result<Option<PathBuf>, AppError> {
+    let bin_wide: Vec<u16> = RECYCLE_BIN_PARSING_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `bin_wide` は null 終端 UTF-16。COM 初期化済みのスレッドから呼ぶ。
+    let bin: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(bin_wide.as_ptr()), None) }
+        .map_err(|e| {
+        AppError::Io(std::io::Error::other(format!(
+            "Failed to open Recycle Bin: {}",
+            e
+        )))
+    })?;
+    // SAFETY: `bin` は有効な IShellItem。BHID_EnumItems は列挙ハンドラーの正しい BHID。
+    let enum_items: IEnumShellItems =
+        unsafe { bin.BindToHandler(None, &BHID_EnumItems) }.map_err(|e| {
+            AppError::Io(std::io::Error::other(format!(
+                "Failed to enumerate Recycle Bin: {}",
+                e
+            )))
+        })?;
+    let mut child: [Option<IShellItem>; 1] = [None];
+    let mut fetched = 0u32;
+    // SAFETY: `enum_items` は有効。1 件だけ要求する。fetched==1 のとき child[0]=Some。
+    unsafe { enum_items.Next(&mut child, Some(&mut fetched)) }.map_err(|e| {
+        AppError::Io(std::io::Error::other(format!(
+            "Failed to read the Recycle Bin: {}",
+            e
+        )))
+    })?;
+    let Some(item) = child[0].take().filter(|_| fetched == 1) else {
+        return Ok(None); // 空のごみ箱。
+    };
+    // ごみ箱項目は FILESYSPATH と DESKTOPABSOLUTEPARSING のいずれかが実体パスを返す
+    // （突き合わせ [`match_recycle_bin_items`] と同じ規則）。
+    for kind in [SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING] {
+        let name = display_name(&item, kind);
+        if !name.is_empty() {
+            return Ok(Some(PathBuf::from(name)));
+        }
+    }
+    Ok(None)
+}
 
 /// ごみ箱シェル名前空間を列挙して全項目を集める（#1326）。
 ///
@@ -589,6 +673,39 @@ mod probe_tests {
             "残った項目を消えたことにしてはいけない"
         );
         assert!(partial.deleted_any, "1 件でも消えていれば印は立つ");
+    }
+
+    /// 「ごみ箱を空にする」の実績は、**標本が消えたか**で決まる（戻り値では決めない）。
+    ///
+    /// `SHEmptyRecycleBin` はキャンセルでも `S_OK` を返す（Windows 11 で実測。実機でも、
+    /// 戻り値で判断した版はキャンセルしただけで `Z` が塞がれた）。ここを戻り値へ戻す変更は
+    /// 「標本が残っている」ケースで落ちる。
+    #[test]
+    fn emptying_is_measured_by_the_sample_not_by_the_return_value() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let gone = dir.path().join("$RGONE.txt");
+        let left = dir.path().join("$RLEFT.txt");
+        std::fs::write(&left, b"x").expect("write");
+
+        assert!(
+            empty_deleted_any(&Ok(Some(gone)), true),
+            "標本が消えていれば実体は失われた"
+        );
+        assert!(
+            !empty_deleted_any(&Ok(Some(left)), true),
+            "標本が残っているのはキャンセル——成功が返っていても積んではいけない"
+        );
+        assert!(
+            !empty_deleted_any(&Ok(None), true),
+            "元から空なら失うものが無い"
+        );
+        // 標本を取れなかったときだけ戻り値に頼る（印は強気側へ）。
+        let err = || Err(AppError::Io(std::io::Error::other("probe failed")));
+        assert!(empty_deleted_any(&err(), true), "測れないなら強気に倒す");
+        assert!(
+            !empty_deleted_any(&err(), false),
+            "API 自体が失敗したなら実体は失われていない"
+        );
     }
 
     /// 対象が空（突き合わせで 1 件も見つからなかった）なら実績も空。

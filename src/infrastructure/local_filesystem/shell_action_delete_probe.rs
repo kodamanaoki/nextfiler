@@ -203,3 +203,15 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
     shell_action::restore_items(&trash, None).expect("元の場所へ戻せる");
     assert!(file.exists(), "復元されていない");
 }
+
+/// 「ごみ箱に項目があるか」を 1 件だけ列挙して測る（#1765 の実測用）。
+#[test]
+#[ignore = "実ごみ箱の中身に依存する計測（CI 非対象）"]
+fn delete_probe_measure_has_items_cost() {
+    let _com = ComScope::new();
+    for i in 0..3 {
+        let t0 = Instant::now();
+        let has = shell_action::recycle_bin_first_item_path().expect("列挙できる");
+        println!("try{i}: first={has:?} elapsed={:?}", t0.elapsed());
+    }
+}
