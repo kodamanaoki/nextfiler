@@ -163,11 +163,28 @@ pub struct ProgressInfo {
 ///
 /// そこで**セグメント列を正**とし、表示用の文字列はそこから導く。2 つを別々に持たせないのは、
 /// 片方だけ更新される形を作らないため（#1727 の「対を数える」）。
+///
+/// # 割り戻せない頭を持つ「絶対所在」（#1772）
+///
+/// タグ集約（`tag://{id}`）のように**起点を持たない**一覧では、所在は絶対になる。その頭
+/// ——ドライブルート `C:\`・サーバールート `sftp://alice@host:22/`・SharePoint のライブラリ
+/// ルート——は区切りで割り戻せない。`://` は区切りの 2 連なので、割ると空セグメントが落ちて
+/// `sftp:/host/…` に化ける。
+///
+/// そこで頭だけを [`root`](Self::root) として**セグメントの外**へ置き、名前の列はそのまま
+/// 保つ。表示は `(root, segments)` から [`compose`] 1 か所で導くので、2 つが別々に更新される
+/// 形（#1727 の「対を数える」）にはならない。
+///
+/// **`root` を持つ所在は表示専用**で、階層再現コピー（#1645）の配置には使わない
+/// （[`placement_segments`] が明示的に落とす）。絶対所在を宛先の下へ再現しても意味が無い。
 #[derive(Debug, Clone)]
 pub struct RelativeLocation {
+    /// 区切りで割り戻せない**表示専用の頭**（#1772）。`Some` なら絶対所在で、相対所在
+    /// （検索結果）は `None`。
+    root: Option<Arc<str>>,
     segments: Arc<[Arc<str>]>,
-    /// [`segments`](Self::segments) を区切りで連結した表示用の値。「場所」列（#653）が
-    /// 1 行ごとに組み直さずに済むよう保持する。
+    /// [`root`](Self::root) と [`segments`](Self::segments) を区切りで連結した表示用の値。
+    /// 「場所」列（#653）が 1 行ごとに組み直さずに済むよう保持する。
     display: Arc<str>,
 }
 
@@ -179,15 +196,28 @@ impl RelativeLocation {
     ///
     /// [`SearchFileSystem`]: crate::infrastructure::search_filesystem::SearchFileSystem
     pub fn new(segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
-        if segments.is_empty() {
+        Self::build(None, segments, separator)
+    }
+
+    /// 起点を持たない一覧（タグ集約, #1772）の**絶対所在**を作る。
+    ///
+    /// `root` は区切りで割り戻せない頭（ドライブルート・サーバールート・ライブラリルート）。
+    /// `segments` はその下の名前の列で、**空でもよい**——所在が `root` そのもの
+    /// （ドライブ直下・サーバールート直下）のときに空になる。`root` が空文字なら
+    /// [`new`](Self::new) と同じ相対所在になる。
+    pub fn absolute(root: &str, segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
+        let root = (!root.is_empty()).then(|| Arc::from(root));
+        Self::build(root, segments, separator)
+    }
+
+    /// 唯一の実体。`root` も `segments` も空なら `None`（＝所在なし）。
+    fn build(root: Option<Arc<str>>, segments: Vec<Arc<str>>, separator: char) -> Option<Self> {
+        if root.is_none() && segments.is_empty() {
             return None;
         }
-        let display: String = segments
-            .iter()
-            .map(|s| s.as_ref())
-            .collect::<Vec<_>>()
-            .join(&separator.to_string());
+        let display = compose(root.as_deref(), &segments, separator);
         Some(Self {
+            root,
             segments: Arc::from(segments),
             display: Arc::from(display),
         })
@@ -216,14 +246,43 @@ impl RelativeLocation {
         Self::new(segments, separator)
     }
 
-    /// 所在を構成するフォルダー名の列（起点に近い順）。**空にはならない**。
+    /// 所在を構成するフォルダー名の列（起点／[`root`](Self::root) に近い順）。
+    ///
+    /// 相対所在（`root` が `None`）では**空にならない**。絶対所在（#1772）では、所在が
+    /// `root` そのものであるとき空になる。
     pub fn segments(&self) -> &[Arc<str>] {
         &self.segments
+    }
+
+    /// 区切りで割り戻せない頭（#1772）。`Some` なら**絶対所在**＝表示専用で、
+    /// 階層再現（#1645）の配置には使わない。
+    pub fn root(&self) -> Option<&str> {
+        self.root.as_deref()
     }
 
     /// 「場所」列（#653）へ出す表示用の値。
     pub fn display(&self) -> &str {
         &self.display
+    }
+}
+
+/// 表示用の値を `(root, segments)` から組む。**[`RelativeLocation::display`] を作る唯一の
+/// 場所**（#1772）——ここが 2 か所に割れると、片方だけ直した時点で表示と実体がずれる。
+///
+/// `root` が既に区切りで終わっている（ドライブルート `C:\`・サーバールート `…:22/`）ときに
+/// 区切りを二重に置かない。セグメントが無ければ `root` 単独になり、その末尾の区切りは落とす
+/// ——「場所」列に出すのは `C:\` ではなく `C:`。
+fn compose(root: Option<&str>, segments: &[Arc<str>], separator: char) -> String {
+    let joined = segments
+        .iter()
+        .map(|s| s.as_ref())
+        .collect::<Vec<_>>()
+        .join(&separator.to_string());
+    match root {
+        None => joined,
+        Some(root) if segments.is_empty() => root.trim_end_matches(separator).to_string(),
+        Some(root) if root.ends_with(separator) => format!("{root}{joined}"),
+        Some(root) => format!("{root}{separator}{joined}"),
     }
 }
 
@@ -956,7 +1015,21 @@ impl TransferSource {
 /// 所在を宛先で切るサブフォルダー列へ直す（[`TransferSource::with_rel_dir`] の実体）。
 ///
 /// 1 つでも宛先で実名にできないセグメントがあれば空を返す（＝宛先直下）。
+///
+/// # 絶対所在は配置に使わない（#1772）
+///
+/// 起点を持たない一覧（タグ集約 `tag://{id}`）の所在は絶対で、宛先の下に再現しても意味が
+/// 無い——一覧は素のコピー / 移動へ倒す（`docs/dev/specs/ui/tags.md`）。
+///
+/// **これを「`C:` が実名にならないこと」に頼らない。** 以前はセグメント列の先頭が `C:` に
+/// なるおかげで下の実名検査が落としていたが、それは偶然であって規則ではなかった——
+/// 割り戻せない頭を [`RelativeLocation::root`] へ移した時点で残りは `work` / `docs` と
+/// いう実名として通ってしまう（#1757 の「ガードとして効いていたのが偶然なら、形を変えた
+/// 時点でその偶然は消える」）。だから所在の側の宣言で落とす。
 fn placement_segments(rel: &RelativeLocation) -> Vec<String> {
+    if rel.root().is_some() {
+        return Vec::new();
+    }
     if rel
         .segments()
         .iter()
@@ -1608,6 +1681,92 @@ mod tests {
         let location = RelativeLocation::from_joined("Work/Sub", '/').expect("空でない所在");
         assert_eq!(location.segments(), [Arc::from("Work"), Arc::from("Sub")]);
         assert_eq!(location.display(), "Work/Sub");
+    }
+
+    // ---- 絶対所在（root 付き, #1772）----
+
+    /// **割り戻せない頭は root に載せ、表示はそこから導く。**
+    ///
+    /// 頭が区切りで終わっているかで連結の仕方が変わる（ドライブルート `C:\` は持ち、
+    /// SharePoint のライブラリルートは持たない）。ここを 1 か所に閉じていないと、
+    /// 片方だけ `C:\\work` / `…Documents Reports` のように崩れる。
+    #[test]
+    fn an_absolute_location_composes_its_root_with_the_segments() {
+        let drive =
+            RelativeLocation::absolute(r"C:\", vec![Arc::from("work"), Arc::from("docs")], '\\')
+                .expect("空でない所在");
+        assert_eq!(drive.display(), r"C:\work\docs");
+        assert_eq!(drive.root(), Some(r"C:\"));
+        assert_eq!(drive.segments(), [Arc::from("work"), Arc::from("docs")]);
+
+        let server = RelativeLocation::absolute(
+            "sftp://alice@example.com:22/",
+            vec![Arc::from("home"), Arc::from("alice")],
+            '/',
+        )
+        .expect("空でない所在");
+        assert_eq!(server.display(), "sftp://alice@example.com:22/home/alice");
+
+        // 区切りで終わらない頭（SharePoint のライブラリルート / UNC 共有ルート）には足す。
+        let library = RelativeLocation::absolute(
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents",
+            vec![Arc::from("Reports")],
+            '/',
+        )
+        .expect("空でない所在");
+        assert_eq!(
+            library.display(),
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports"
+        );
+    }
+
+    /// **セグメントが空でも所在になる**（#1772）。所在が root そのもののとき——ドライブ直下・
+    /// サーバールート直下——で、末尾の区切りは表示から落とす（`C:\` ではなく `C:`）。
+    ///
+    /// `root` を持たない相対所在（検索結果）は従来どおり空なら `None`。
+    #[test]
+    fn a_root_only_location_drops_its_trailing_separator() {
+        let drive = RelativeLocation::absolute(r"C:\", Vec::new(), '\\').expect("空でない所在");
+        assert_eq!(drive.display(), "C:");
+        assert!(drive.segments().is_empty());
+
+        let server = RelativeLocation::absolute("sftp://alice@example.com:22/", Vec::new(), '/')
+            .expect("空でない所在");
+        assert_eq!(server.display(), "sftp://alice@example.com:22");
+
+        // 頭も名前も無ければ所在は無い。
+        assert!(RelativeLocation::absolute("", Vec::new(), '/').is_none());
+        // 頭が空なら相対所在（`new` と同じ）。
+        let relative =
+            RelativeLocation::absolute("", vec![Arc::from("Work")], '/').expect("空でない所在");
+        assert_eq!(relative.root(), None);
+        assert_eq!(relative.display(), "Work");
+    }
+
+    /// **絶対所在は階層再現（#1645）の配置に使わない。**
+    ///
+    /// タグ集約の一覧は素のコピー / 移動へ倒す（`docs/dev/specs/ui/tags.md`）。以前これを
+    /// 成立させていたのは「セグメント先頭が `C:` で実名検査に落ちる」という偶然で、割り戻せない
+    /// 頭を root へ移した時点で残りは `work` / `docs` という実名として通ってしまう
+    /// （#1757）。**下の相対所在と対で見るのが要点**——`root` の判定ごと外すと、
+    /// タグ集約からのコピーが宛先に `work\docs` を作り始める。
+    #[test]
+    fn an_absolute_location_never_becomes_placement_folders() {
+        let absolute =
+            RelativeLocation::absolute(r"C:\", vec![Arc::from("work"), Arc::from("docs")], '\\')
+                .expect("空でない所在");
+        assert!(
+            placement_segments(&absolute).is_empty(),
+            "絶対所在は宛先直下へ倒す"
+        );
+
+        // 同じセグメント列でも、起点からの相対所在（検索結果）なら配置に使う。
+        let relative = RelativeLocation::new(vec![Arc::from("work"), Arc::from("docs")], '\\')
+            .expect("空でない所在");
+        assert_eq!(
+            placement_segments(&relative),
+            vec!["work".to_string(), "docs".to_string()]
+        );
     }
 
     #[test]

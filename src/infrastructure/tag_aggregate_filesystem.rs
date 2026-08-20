@@ -49,7 +49,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink, RelativeLocation};
 use crate::domain::fs_resolver::LocationFileSystemResolver;
 use crate::domain::tag::{TagId, TagStore};
-use crate::domain::virtual_path::{TAG_URL_PREFIX, VirtualPath};
+use crate::domain::virtual_path::{TAG_URL_PREFIX, VirtualPath, is_pseudo_root_path};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,15 +122,55 @@ pub fn tag_view_label(store: Option<&TagManager>, id: &TagId) -> String {
     crate::fl!("tag-view-name", name = name.as_str())
 }
 
+/// 所在を遡るときのループ上限。パスの深さは実際にはこれよりずっと浅いので、効くのは
+/// `parent()` が縮まない形を返す FS を将来足してしまったときだけ（保険）。
+const MAX_LOCATION_DEPTH: usize = 256;
+
 /// 「場所」列（#1303）の区切り文字を、その項目の出所で決める。
 ///
-/// バックスラッシュの世界は物理パスとアーカイブ内部パスだけで、残り（URL 系クラウド・
-/// SFTP / FTP / WebDAV / S3）は `/`。
+/// バックスラッシュの世界は物理パス・アーカイブ内部パス・シェル名前空間で、残り
+/// （URL 系クラウド・SFTP / FTP / WebDAV / S3）は `/`。
 fn location_separator(vpath: &VirtualPath) -> char {
     match vpath {
-        VirtualPath::Physical(_) | VirtualPath::Archive { .. } => '\\',
+        VirtualPath::Physical(_) | VirtualPath::Archive { .. } | VirtualPath::Shell(_) => '\\',
         _ => '/',
     }
+}
+
+/// ロケーションがセクション見出し（`drives://` / `cloud://` / `tag://` …）か。
+///
+/// 見出しは実体のある場所ではないので、所在を遡るのはその 1 つ手前で止める。
+fn is_section_root(vpath: &VirtualPath) -> bool {
+    matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
+}
+
+/// 所在を「割り戻せない頭」と「名前の列」へ分ける（#1772）。
+///
+/// **文字列を割らずに [`VirtualPath::parent`] / [`VirtualPath::file_name`] で遡る。** 名前に
+/// 区切りを置ける FS（Google Drive はフォルダー名に `/` を置ける）でも境界を失わないのが
+/// 要点で、これは `RelativeLocation::from_joined` にはできない（#1645）。
+///
+/// 遡りはセクション見出しの 1 つ手前で止め、そこを頭にする——ドライブルート `C:\`・
+/// サーバールート `sftp://alice@host:22/`・SharePoint のライブラリルート。頭は区切りの 2 連
+/// （`://`）を含みうるので割り戻せず、[`RelativeLocation::absolute`] の root として載せる。
+fn decompose(location: &VirtualPath) -> (String, Vec<Arc<str>>) {
+    let mut segments: Vec<Arc<str>> = Vec::new();
+    let mut current = location.clone();
+    for _ in 0..MAX_LOCATION_DEPTH {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if is_section_root(&parent) {
+            break;
+        }
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        segments.push(Arc::from(name.as_str()));
+        current = parent;
+    }
+    segments.reverse();
+    (current.address_bar_path(), segments)
 }
 
 /// 項目の「場所」＝親ロケーションの表示（#1303 / #1318）。導出できないものは `None`。
@@ -139,27 +179,38 @@ fn location_separator(vpath: &VirtualPath) -> char {
 /// 無いのだから相対にしようがなく、`C:\work\docs` の `docs` だけを見せても、別ドライブの
 /// 同名フォルダーと区別が付かない。
 ///
-/// # 割り戻せない表記では出さない
+/// # 割り戻せない頭はセグメントの外へ置く（#1772）
 ///
 /// [`RelativeLocation`] は**セグメント列を正**とし、表示はそこから区切りで連結して導く
 /// （#1645。名前に区切りを置ける FS で階層再現の宛先を取り違えないための設計）。したがって
-/// **連結で元へ戻らない表記は載せられない**——URL 形式の `sftp://host/…` は `://` が区切りの
-/// 2 連なので、割ると空セグメントが落ちて `sftp:/host/…` に化ける。
+/// **連結で元へ戻らない表記はセグメントにできない**——URL 形式の `sftp://host/…` は `://` が
+/// 区切りの 2 連なので、割ると空セグメントが落ちて `sftp:/host/…` に化ける。ローカルの
+/// `C:` や UNC の `\\server\share` も同じで、これらは「フォルダー名」ではない。
 ///
-/// そこで**組んでから割り戻せたか確かめ**、一致しないものは所在なし（空欄）にする。バリアント
-/// ごとの許可リストを持たないのが要点で、スキームが増えても勝手に正しい側へ倒れる。末尾の
-/// 区切り（ドライブルート `C:\`）だけは連結側が持たないので、比較の前に落とす。
+/// そこで**割らずに [`decompose`] で遡り**、割り戻せない頭は
+/// [`RelativeLocation::absolute`] の root（表示専用）に、残りは真の名前の列として載せる。
 ///
-/// この結果、所在が出るのはローカルとアーカイブ内部で、クラウド・接続型は空欄になる。
-/// フラット ID のクラウド（Google Drive / Box）はそれ以前に親を持たない——付与キーが
-/// **その項目自身の不透明 ID**（#1317）なので、所在を出すには 1 件ごとに追加の API 往復が要る。
+/// 導いた表示が元の [`VirtualPath::address_bar_path`] と一致するかは最後に照合する。
+/// **バリアントごとの許可リストを持たない**のが要点で、遡りが噛み合わない FS を将来足しても
+/// 化けた文字列を出さずに空欄へ倒れる。末尾の区切り（ドライブルート `C:\`）だけは
+/// [`RelativeLocation`] 側が持たないので、比較の前に落とす。
+///
+/// # 親がセクション見出しなら所在は無い
+///
+/// フラット ID のクラウド（Google Drive / Box）がここへ落ちる。付与キーが**その項目自身の
+/// 不透明 ID**（#1317）で祖先が入っていないため、親を引くと実体のある場所ではなく
+/// 「クラウドドライブ」見出し（`cloud://`）へ飛ぶ。所在を出すには 1 件ごとに追加の API 往復が
+/// 要る（#1772 の残差）。**バリアント名では判定しない**——`gdrive://` でも祖先チェーンが
+/// 揃っていれば所在は出せるので、見ているのは「親が見出しか」だけにする。
 fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
-    if vpath.is_id_based() {
+    let parent = vpath.parent()?;
+    if is_section_root(&parent) {
         return None;
     }
     let separator = location_separator(vpath);
-    let display = vpath.parent()?.address_bar_path();
-    let location = RelativeLocation::from_joined(&display, separator)?;
+    let (root, segments) = decompose(&parent);
+    let location = RelativeLocation::absolute(&root, segments, separator)?;
+    let display = parent.address_bar_path();
     (location.display() == display.trim_end_matches(separator)).then_some(location)
 }
 
@@ -694,18 +745,24 @@ mod tests {
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
         let rel = items[0].relative_dir.as_ref().expect("所在が載る");
         assert_eq!(rel.display(), r"C:\work\docs");
-        // 階層再現（#1645）が使うのはセグメント列。区切りで割り戻せる FS でだけ所在を出す。
+        // **ドライブレターはセグメントではない**（#1772）。`C:` はフォルダー名ではないので、
+        // 割り戻せない頭として root に載せ、セグメントには真のフォルダー名だけを置く。
+        assert_eq!(rel.root(), Some(r"C:\"));
         assert_eq!(
             rel.segments()
                 .iter()
                 .map(|s| s.as_ref())
                 .collect::<Vec<_>>(),
-            vec!["C:", "work", "docs"]
+            vec!["work", "docs"]
         );
     }
 
     /// フラット ID のクラウドは所在を持たない。キーが項目自身の ID で、親が入っていない
     /// （出すには 1 件ごとに API 往復が要る）。
+    ///
+    /// **落ちる理由はバリアント名ではなく「親がセクション見出し」**（#1772）。祖先を持たない
+    /// `gdrive://{id}` の親は実体のある場所ではなく「クラウドドライブ」見出し（`cloud://`）に
+    /// なる。ここをバリアントで弾くと、祖先チェーンが揃った GD パスまで巻き添えになる。
     #[test]
     fn flat_id_cloud_items_have_no_location() {
         let cloud = StubFs::new(&[("abc123", FileType::File, 1)]);
@@ -736,15 +793,17 @@ mod tests {
         assert_eq!(rel.display(), "C:");
     }
 
-    /// **URL 形式の場所には所在を載せない。** [`RelativeLocation`] は区切りで連結して表示を
-    /// 導くので、`://` を割ると空セグメントが落ちて `sftp:/host/…` に化ける（#1645 の
-    /// 「セグメント列が正」の裏返し）。化けた文字列を出すくらいなら空欄にする。
+    /// **URL 形式の所在は、頭を表示専用の root に載せて出す**（#1772）。
     ///
-    /// バリアントごとの許可リストではなく**割り戻せたかの照合**で決めているので、この 1 件が
-    /// URL 形式一般を代表する。ローカルと**対で**見るのが要点——照合ごと外れると、両方に
-    /// 所在が載って片方が化ける。
+    /// `://` は区切りの 2 連なので、連結済み文字列を割る形（`from_joined`）では空セグメントが
+    /// 落ちて `sftp:/host/…` に化ける（#1645 の「セグメント列が正」の裏返し）。そこで割らずに
+    /// 遡り、割り戻せない頭 `sftp://alice@example.com:22/` は
+    /// [`RelativeLocation::root`]、その下は真のフォルダー名だけをセグメントに置く。
+    ///
+    /// ローカルと**対で**見るのが要点——頭の切り出しを間違えると、両方に所在が載って片方が
+    /// 化ける。
     #[test]
-    fn url_form_locations_are_left_empty_instead_of_being_mangled() {
+    fn url_form_locations_keep_their_unsplittable_head_as_a_root() {
         let sftp_key = VirtualPath::Sftp {
             host: "example.com".to_string(),
             port: 22,
@@ -785,9 +844,222 @@ mod tests {
                 ),
                 (
                     "sftp://alice@example.com:22/home/alice/report.txt".to_string(),
-                    None
+                    Some("sftp://alice@example.com:22/home/alice".to_string())
                 ),
             ]
+        );
+
+        // セグメントは**真のフォルダー名だけ**。`sftp:`・`alice@example.com:22` は
+        // フォルダー名ではないので、割って混ぜてはならない。
+        let remote_rel = items
+            .iter()
+            .find(|i| i.path.to_string_lossy().starts_with("sftp://"))
+            .and_then(|i| i.relative_dir.as_ref())
+            .expect("所在が載る");
+        assert_eq!(
+            remote_rel
+                .segments()
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["home", "alice"]
+        );
+    }
+
+    /// 接続型・クラウドの各スキームが**同じ 1 本の一覧**で所在を出す（#1772）。
+    ///
+    /// スキームごとに別々のテストへ割らないのは、タグの一覧が「ローカルとクラウドが同居する」
+    /// ものだから——1 件だけ通るのに混在で崩れる形（頭の切り出しが片方のスキームに引きずられる）
+    /// を、この 1 本で拾う。
+    ///
+    /// UNC も入れてあるのは、**これも `\\` が区切りの 2 連で今まで空欄だった**ため（Issue 本文に
+    /// は無い実測結果）。「URL 形式」だけの話ではないことをここで固定する。
+    #[test]
+    fn every_scheme_carries_its_absolute_location_in_one_listing() {
+        let webdav_key = VirtualPath::WebDav {
+            host: "cloud.example.com".to_string(),
+            port: 443,
+            user: "alice".to_string(),
+            path: "/remote.php/dav/files/alice/Docs/note.md".to_string(),
+            secure: true,
+        }
+        .to_canonical_url();
+        let s3_key = VirtualPath::S3 {
+            host: "s3.ap-northeast-1.amazonaws.com".to_string(),
+            port: 443,
+            user: "AKIAEXAMPLE".to_string(),
+            path: "/my-bucket/reports/q1.csv".to_string(),
+            secure: true,
+        }
+        .to_canonical_url();
+        let sharepoint_key = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/q1.xlsx"
+                .to_string(),
+        }
+        .to_canonical_url();
+
+        let dav = StubFs::new(&[(
+            "/remote.php/dav/files/alice/Docs/note.md",
+            FileType::File,
+            1,
+        )]);
+        let s3 = StubFs::new(&[("/my-bucket/reports/q1.csv", FileType::File, 1)]);
+        let sp = StubFs::new(&[(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/q1.xlsx",
+            FileType::File,
+            1,
+        )]);
+        let unc = StubFs::new(&[(r"\\server\share\folder\a.txt", FileType::File, 1)]);
+
+        let (store, tag) = store_with(&[
+            &webdav_key,
+            &s3_key,
+            &sharepoint_key,
+            &local_url(r"\\server\share\folder\a.txt"),
+        ]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(
+                StubResolver::default()
+                    .with("davs://", dav)
+                    .with("s3://", s3)
+                    .with("https://", sp)
+                    .with("file://", unc),
+            ),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let mut located: Vec<(String, Option<String>)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i.name.clone(),
+                    i.relative_dir.as_ref().map(|r| r.display().to_string()),
+                )
+            })
+            .collect();
+        located.sort();
+        assert_eq!(
+            located,
+            vec![
+                (
+                    "a.txt".to_string(),
+                    Some(r"\\server\share\folder".to_string())
+                ),
+                (
+                    "note.md".to_string(),
+                    Some(
+                        "davs://alice@cloud.example.com:443/remote.php/dav/files/alice/Docs"
+                            .to_string()
+                    )
+                ),
+                (
+                    "q1.csv".to_string(),
+                    Some(
+                        "s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com:443/my-bucket/reports"
+                            .to_string()
+                    )
+                ),
+                (
+                    "q1.xlsx".to_string(),
+                    Some(
+                        "https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports"
+                            .to_string()
+                    )
+                ),
+            ]
+        );
+    }
+
+    /// **サーバールート直下の項目も所在を持つ。** セグメントが空でも頭だけで場所は決まる
+    /// （#1772）——ドライブ直下（`C:`）の URL 版で、ここが `None` に倒れると
+    /// 「所在は root そのもの」を表せなくなる。
+    #[test]
+    fn an_item_at_a_server_root_carries_the_root_alone() {
+        let key = VirtualPath::Sftp {
+            host: "example.com".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+            path: "/report.txt".to_string(),
+        }
+        .to_canonical_url();
+        let remote = StubFs::new(&[("/report.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&key]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("sftp://", remote)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        assert_eq!(rel.display(), "sftp://alice@example.com:22");
+        assert!(rel.segments().is_empty());
+    }
+
+    /// **アドレス欄と食い違う所在は出さない**（#1772 の照合ガード）。
+    ///
+    /// ここが効いている実例が Dropbox で、`address_bar_path` は URL をパーセントエンコード
+    /// されたまま返すのに `file_name` は復号する。遡って組むと `…/My Work`、アドレス欄は
+    /// `…/My%20Work` になり、**同じ場所なのに綴りが 2 通り**になる。どちらを出すかを
+    /// ここで決めてしまうと画面ごとに違う綴りが並ぶので、空欄に倒す。
+    ///
+    /// エンコードの要らない名前では出るので、**対で**見るのが要点——ガードごと外れると
+    /// 両方に載って片方がアドレス欄と食い違う。
+    ///
+    /// 綴りが 1 通りに揃う SharePoint / OneDrive（`address_bar_path` も復号する）は素通り
+    /// するので、これは「Dropbox の綴りが 2 通りある」という別の欠陥の影である。
+    #[test]
+    fn a_location_that_disagrees_with_the_address_bar_is_left_empty() {
+        let encoded = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/My%20Work/a.txt".to_string(),
+        };
+        assert!(item_location_of(&encoded).is_none());
+
+        let plain = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/Work/a.txt".to_string(),
+        };
+        assert_eq!(
+            item_location_of(&plain).map(|r| r.display().to_string()),
+            Some("https://www.dropbox.com/home/Work".to_string())
+        );
+
+        // OneDrive は `address_bar_path` も復号するため、同じ名前でも綴りが 1 通りに揃う。
+        let onedrive = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt"
+                .to_string(),
+        };
+        assert_eq!(
+            item_location_of(&onedrive).map(|r| r.display().to_string()),
+            Some("https://contoso-my.sharepoint.com/personal/u/Documents/My Work".to_string())
+        );
+    }
+
+    /// アーカイブ内部は**書庫ファイル自身がセグメントの 1 つ**になる（#1772）。
+    ///
+    /// 遡りは「セクション見出しの 1 つ手前」で止めるので、書庫の境界（`Archive` →
+    /// `Physical`）は素通しして最外のドライブルートまで届く。ここで止め方を間違えると、
+    /// 書庫の中の項目だけ所在が `C:\a.zip` で切れる。
+    #[test]
+    fn archive_internal_items_carry_the_archive_as_a_segment() {
+        let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[r"archive:///C:/a.zip!/dir/x.txt"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("archive://", inner)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        assert_eq!(rel.display(), r"C:\a.zip\dir");
+        assert_eq!(
+            rel.segments()
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["a.zip", "dir"]
         );
     }
 }
