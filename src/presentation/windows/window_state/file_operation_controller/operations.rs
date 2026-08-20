@@ -6220,6 +6220,84 @@ mod tests {
         );
     }
 
+    /// **タグ集約（`tag://{id}`）の絶対所在は `KeepFolders` でも配置に使わない**（#1772）。
+    ///
+    /// 上の検索結果は起点からの相対なのでサブフォルダーになるが、タグ集約の所在は絶対
+    /// （`C:\work\docs` / `sftp://alice@host:22/home/alice`）で、宛先の下へ再現しても意味が
+    /// 無い（`docs/dev/specs/ui/tags.md`）。**上の相対のケースと対で見るのが要点**——
+    /// `RelativeLocation::root` の判定が外れると、こちらだけが黙って `work\docs` を作り始める。
+    ///
+    /// これを「`C:` が実名にならないこと」に頼っていたのが #1772 以前の形で、割り戻せない頭を
+    /// `root` へ移した時点でその偶然は消えた（#1757）。
+    #[test]
+    fn keep_folders_does_not_reproduce_an_absolute_location() {
+        use crate::domain::file_system::RelativeLocation;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let items = [
+            (
+                "C:\\work\\docs\\report.txt",
+                RelativeLocation::absolute(
+                    "C:\\",
+                    vec![Arc::from("work"), Arc::from("docs")],
+                    '\\',
+                ),
+            ),
+            (
+                "sftp://alice@example.com:22/home/alice/note.md",
+                RelativeLocation::absolute(
+                    "sftp://alice@example.com:22/",
+                    vec![Arc::from("home"), Arc::from("alice")],
+                    '/',
+                ),
+            ),
+        ];
+        let mut state =
+            absolute_located_selection_state(Arc::new(MockFileSystem::new(vec![])), &items);
+
+        let sources = FileOperationController::selection_transfer_sources(
+            &mut state,
+            TransferPlacement::KeepFolders,
+        )
+        .expect("タグ集約の項目は転送元にできる");
+        assert!(
+            sources.iter().all(|s| s.rel_dir.is_empty()),
+            "絶対所在は宛先直下へ倒す: {:?}",
+            sources.iter().map(|s| &s.rel_dir).collect::<Vec<_>>()
+        );
+    }
+
+    /// 絶対所在（#1772）を載せた一覧の選択を用意する（[`located_selection_state`] の絶対版）。
+    fn absolute_located_selection_state(
+        local: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+        items: &[(&str, Option<crate::domain::file_system::RelativeLocation>)],
+    ) -> WindowState {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state_with_fs(local);
+        state.ui.pane_manager.set_active_pane_index(0);
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        let lv = MockListView::new();
+        for (i, (path, rel)) in items.iter().enumerate() {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            lv.model_items.lock().unwrap().push(
+                FileItem::new(name, PathBuf::from(*path), FileType::File, 0, None, 0)
+                    .with_relative_dir(rel.clone()),
+            );
+            lv.checked_indices.lock().unwrap().push(i as i32);
+        }
+        *lv.item_count.lock().unwrap() = items.len() as i32;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state
+    }
+
     /// 既定（`Flat`）では所在を写さない——従来のコピー / 移動の配置は変わらない（#1645）。
     ///
     /// 所在は検索結果なら常に載っているので、`placement` を見ずに写す実装にすると
