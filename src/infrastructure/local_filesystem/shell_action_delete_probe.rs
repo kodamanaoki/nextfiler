@@ -115,9 +115,10 @@ fn answer_confirm_dialog(
 /// プローブ用のファイルを 1 つ作ってごみ箱へ送り、`(temp, 元パス, ごみ箱内パス)` を返す。
 fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let file = dir
-        .path()
-        .join(format!("nextfiler_delete_probe_{tag}_{}.txt", std::process::id()));
+    let file = dir.path().join(format!(
+        "nextfiler_delete_probe_{tag}_{}.txt",
+        std::process::id()
+    ));
     std::fs::write(&file, b"probe").expect("write");
     let trash: Vec<PathBuf> = LocalFileSystem::new()
         .delete_items(std::slice::from_ref(&file), None, None, None, None)
@@ -143,8 +144,9 @@ fn delete_probe_verb_is_synchronous() {
     let (_dir, file, trash) = recycled_probe_file("yes");
     let name = file.file_name().unwrap().to_string_lossy().to_string();
 
-    let clicker =
-        std::thread::spawn(move || answer_confirm_dialog(tid, &name, true, Duration::from_secs(30)));
+    let clicker = std::thread::spawn(move || {
+        answer_confirm_dialog(tid, &name, true, Duration::from_secs(30))
+    });
 
     let (outcome, result) = shell_action::delete_recycle_bin_items(&trash, None);
     let gone_immediately = !trash[0].exists();

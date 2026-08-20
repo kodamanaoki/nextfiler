@@ -2741,14 +2741,20 @@ mod tests {
         fn empty_recycle_bin(
             &self,
             _window: Option<isize>,
-        ) -> (crate::domain::file_system::DeleteOutcome, Result<(), AppError>) {
+        ) -> (
+            crate::domain::file_system::DeleteOutcome,
+            Result<(), AppError>,
+        ) {
             (crate::domain::file_system::DeleteOutcome::none(), Ok(()))
         }
         fn delete_recycle_bin_items(
             &self,
             _paths: &[PathBuf],
             _window: Option<isize>,
-        ) -> (crate::domain::file_system::DeleteOutcome, Result<(), AppError>) {
+        ) -> (
+            crate::domain::file_system::DeleteOutcome,
+            Result<(), AppError>,
+        ) {
             (crate::domain::file_system::DeleteOutcome::none(), Ok(()))
         }
     }

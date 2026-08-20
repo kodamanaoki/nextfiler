@@ -124,7 +124,10 @@ fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
             Ok(false) => deleted.push(path.clone()),
             Ok(true) => {}
             Err(e) => {
-                log::warn!("削除の実績を確認できませんでした（{}）: {e}", path.display());
+                log::warn!(
+                    "削除の実績を確認できませんでした（{}）: {e}",
+                    path.display()
+                );
                 unknown = true;
             }
         }
@@ -260,9 +263,7 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result
         // 確認ダイアログで「いいえ」を選んだだけ。**失敗ではない**ので通知もしない
         // （ここを素通しにすると、キャンセルするたび「入出力エラー」のモーダルが出る）。
         // 実体は 1 件も失われていないので、実績も立てない。
-        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => {
-            (DeleteOutcome::none(), Ok(()))
-        }
+        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => (DeleteOutcome::none(), Ok(())),
         Err(e) => (
             DeleteOutcome::none(),
             Err(AppError::Io(std::io::Error::other(format!(

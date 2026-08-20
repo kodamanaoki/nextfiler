@@ -4757,7 +4757,10 @@ mod tests {
                     HWND(std::ptr::null_mut()),
                 );
             } else {
-                FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+                FileOperationController::handle_delete_paths(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                );
             }
 
             assert_eq!(
