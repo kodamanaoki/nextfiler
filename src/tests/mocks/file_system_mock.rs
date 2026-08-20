@@ -57,6 +57,12 @@ pub struct MockFileSystem {
     /// **実体を 1 件も消さずに `Ok` で返る**（#1765）。実機ではシェルの確認ダイアログを
     /// 「いいえ」で閉じたときがこれで、戻り値からは成功と区別できない。
     pub shell_delete_cancelled: bool,
+    /// 0 でなければ `delete_recycle_bin_items` が「**渡した分は消えたが n 件はごみ箱に
+    /// 見つからなかった**」を返す（#1765）。実績（消えた分）と `Err` が同時に返る形で、
+    /// どちらか一方しか運べない実装だと消えた分が履歴から落ちる（#1764 と同じ失敗）。
+    ///
+    /// どの項目が見つからなかったかまではモデル化しない（実装は突き合わせで決める）。
+    pub shell_delete_missing: usize,
     /// When true, `as_web_openable()` returns `Some(self)`（クラウド相当、#857）。
     /// `document_url()` / `browser_url()` は対応するマップに登録が無ければ
     /// `PathNotFound` を返す。
@@ -235,6 +241,7 @@ impl MockFileSystem {
             dir_paths: Arc::new(Mutex::new(Vec::new())),
             shell_actionable: false,
             shell_delete_cancelled: false,
+            shell_delete_missing: 0,
             web_openable: false,
             document_urls: Arc::new(Mutex::new(HashMap::new())),
             browser_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -299,6 +306,13 @@ impl MockFileSystem {
     /// する（#1765）。シェルの確認ダイアログを「いいえ」で閉じた状態に相当する。
     pub fn shell_delete_cancelled(mut self) -> Self {
         self.shell_delete_cancelled = true;
+        self
+    }
+
+    /// ごみ箱の恒久削除が**部分的に失敗する**（消えた分はあるが `n` 件はごみ箱に見つからず
+    /// `Err` も返る）モックにする（#1765）。
+    pub fn shell_delete_missing(mut self, count: usize) -> Self {
+        self.shell_delete_missing = count;
         self
     }
 
@@ -725,7 +739,12 @@ impl ShellActionFileSystem for MockFileSystem {
                 ..DeleteOutcome::none()
             }
         };
-        (outcome, Ok(()))
+        let result = if self.shell_delete_missing > 0 {
+            Err(AppError::RecycleBinDeleteFailed(self.shell_delete_missing))
+        } else {
+            Ok(())
+        };
+        (outcome, result)
     }
 }
 

@@ -4813,6 +4813,37 @@ mod tests {
         );
     }
 
+    /// 一部がごみ箱に見つからず `Err` になっても、**消えた分は履歴へ載る**こと（#1765）。
+    ///
+    /// `Result` と実績は別枠（#1764 の教訓）。`Err` を理由に記録を落とすと、実体は消えているのに
+    /// 履歴に何も残らず、直後の `Z` が一つ前の無関係な操作を取り消す。エラーの通知は通知で行う。
+    #[test]
+    fn a_partially_failed_recycle_bin_delete_still_records_what_vanished() {
+        use crate::tests::mocks::MockFileSystem;
+
+        let (mut state, dialogs, _fs) = recycle_bin_list_state_with_fs(
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()),
+            std::sync::Arc::new(
+                MockFileSystem::new(vec![])
+                    .shell_actionable()
+                    .shell_delete_missing(1),
+            ),
+        );
+        dialogs.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "失敗を理由に、消えた分の記録まで落としている"
+        );
+        assert!(
+            !dialogs.error_calls.lock().unwrap().is_empty(),
+            "見つからなかった件数が利用者へ通知されていない"
+        );
+    }
+
     /// ごみ箱を空にしたら記録が積まれ、キャンセルなら積まれないこと（#1765）。
     ///
     /// `SHEmptyRecycleBin` はキャンセルを `HRESULT_FROM_WIN32(ERROR_CANCELLED)` で返すが、
