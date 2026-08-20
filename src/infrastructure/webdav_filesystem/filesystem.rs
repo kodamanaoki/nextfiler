@@ -570,6 +570,28 @@ impl WritableFileSystem for WebDavFileSystem {
         (DeleteOutcome::without_material(deleted, &result), result)
     }
 
+    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    ///
+    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
+    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
+    /// 宣言できているかの門は既定と同じくここで通す。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        if !self.supports_permanent_delete() {
+            return (
+                DeleteOutcome::none(),
+                Err(crate::domain::file_system::unsupported_permanent_delete_err()),
+            );
+        }
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],

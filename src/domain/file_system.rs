@@ -767,6 +767,18 @@ impl DeleteOutcome {
     }
 }
 
+/// 恒久削除を保証できない FS へ恒久削除を要求されたときのエラー（#862）。
+///
+/// [`WritableFileSystem::delete_items_permanently`] と
+/// [`delete_items_permanently_partial`](WritableFileSystem::delete_items_permanently_partial)
+/// の両方が返すので 1 か所に置く——文言が割れると、呼び出し側が経路によって別の理由を見る。
+pub fn unsupported_permanent_delete_err() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "File system does not support permanent delete",
+    ))
+}
+
 /// `Result<Vec<TrashedItem>, _>` を「実績」と「結果」の対へ開く（#1764）。
 ///
 /// `Ok` は**そのグループの全件を消した**という [`WritableFileSystem::delete_items`] の契約なので
@@ -1223,10 +1235,7 @@ pub trait WritableFileSystem: Send + Sync {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         if !self.supports_permanent_delete() {
-            return Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "File system does not support permanent delete",
-            )));
+            return Err(unsupported_permanent_delete_err());
         }
         self.delete_items(paths, names, owner, progress_callback, cancellation_token)
             .map(|_| ())

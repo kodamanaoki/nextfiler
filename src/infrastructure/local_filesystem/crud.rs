@@ -436,16 +436,28 @@ fn run_delete(
 ) -> (DeleteReport, Result<(), AppError>) {
     use crate::infrastructure::local_filesystem::transfer::match_key;
 
-    let paths: Vec<PathBuf> = paths
+    let normalized: Vec<PathBuf> = paths
         .iter()
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
         .collect();
 
     // トップレベル項目の照合キーを削除前にスナップショットする
     // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
-    let src_keys: Vec<(PathBuf, Vec<u16>)> =
-        paths.iter().map(|p| (p.clone(), match_key(p))).collect();
+    //
+    // **返す `src` は呼び出し側が渡したパスそのもの**（照合キーだけ正規化形から作る）。
+    //
+    // 呼び出し側はこの `src` を投入したパスと `PathBuf` の等値で突き合わせて記録を絞る
+    // （`build_delete_record` / タグ追従）。`Path` の等値は components 比較なので区切りの
+    // 種類・末尾のセパレーター・`.` は元から差にならないが、**`..` の畳み込みは差になる**
+    // ——正規化形を返すと、そこで突き合わせが外れて「消えたのに材料を名指しできない」＝
+    // 可逆な削除が Undo 不可へ落ちる（#1764）。正規化が恒等である前提に暗黙に寄りかからない。
+    let src_keys: Vec<(PathBuf, Vec<u16>)> = paths
+        .iter()
+        .zip(&normalized)
+        .map(|(original, norm)| (original.clone(), match_key(norm)))
+        .collect();
     let mut report = DeleteReport::new(src_keys);
+    let paths = normalized;
 
     // 捕捉バッファは**呼び出し側**が持つ。中で `?` が走っても、抜けた後にここで拾えば
     // そこまでの実績が残る（実績を捨てないための要）。
@@ -887,6 +899,29 @@ mod tests {
         let src_keys = vec![(PathBuf::from("C:\\a.txt"), key)];
         let out = build_trashed_items(src_keys, &[]);
         assert!(out.is_empty());
+    }
+
+    /// **返す `src` は呼び出し側が渡したパスそのもの**（#1764）。
+    ///
+    /// 呼び出し側（`build_delete_record` / タグ追従）は投入したパスとの `PathBuf` 等値で
+    /// 突き合わせて記録を絞る。`Path` の等値は components 比較なので区切りや末尾の
+    /// セパレーターは差にならないが、**`..` の畳み込みは差になる**——正規化形を返すと
+    /// そこで突き合わせが外れ、「消えたのに材料を名指しできない」＝可逆な削除が Undo 不可へ
+    /// 落ちる。照合キー側だけ正規化形から作ればよい。
+    #[test]
+    fn build_trashed_items_answers_in_the_callers_own_paths() {
+        use crate::infrastructure::local_filesystem::transfer::match_key;
+
+        // 呼び出し側は `..` を含む形で渡し、捕捉側（シェル）は畳んだ形で返す。
+        let requested = PathBuf::from("C:\\dir\\..\\a.txt");
+        let normalized = crate::domain::virtual_path::normalize_path_buf(&requested);
+        assert_ne!(requested, normalized, "前提: 正規化で表記が変わる");
+
+        let src_keys = vec![(requested.clone(), match_key(&normalized))];
+        let captured = vec![(normalized, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"))];
+        let out = build_trashed_items(src_keys, &captured);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].src, requested, "投入したパスのまま返す");
     }
 
     /// ごみ箱内パスを持たない捕捉（恒久削除・捕捉に失敗したごみ箱送り）は材料にしない。
