@@ -137,9 +137,12 @@ fn location_separator(vpath: &VirtualPath) -> char {
     }
 }
 
-/// ロケーションがセクション見出し（`drives://` / `cloud://` / `tag://` …）か。
+/// ロケーションが疑似ルートか——セクション見出し（`drives://` / `cloud://` / `tag://` …）と
+/// サービスの疑似ルート（`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://`）。
 ///
-/// 見出しは実体のある場所ではないので、所在を遡るのはその 1 つ手前で止める。
+/// どちらも `Physical` にスキーム付きの文字列を入れた形で表され（#797）、判定は
+/// [`is_pseudo_root_path`] の 1 つに乗る。**実体のある場所ではない**ので、所在を遡るのは
+/// その 1 つ手前で止め、遡った先がここなら所在そのものを出さない。
 fn is_section_root(vpath: &VirtualPath) -> bool {
     matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
 }
