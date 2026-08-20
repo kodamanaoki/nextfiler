@@ -1,8 +1,8 @@
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ListingSink, ProgressInfo, ShellActionFileSystem,
-    TransferDest, TrashedItem, WritableFileSystem,
+    CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, ListingSink, ProgressInfo,
+    ShellActionFileSystem, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use crate::infrastructure::code_page;
@@ -265,6 +265,22 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
+        let (outcome, result) =
+            delete_items_with_logging(paths, owner, progress_callback, cancellation_token);
+        result.map(|()| outcome.trashed)
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。ジョブ層はこちらを呼ぶ——`delete_items` は
+    /// `Err` で実績を捨てるため、取りこぼしや途中キャンセルのときに**実際に消えた項目**が
+    /// 履歴へ載らない。実体はこの 1 本で、`delete_items` のほうが薄い包み。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
+        _names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         delete_items_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
@@ -288,6 +304,19 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        delete_items_permanently_with_logging(paths, owner, progress_callback, cancellation_token).1
+    }
+
+    /// 恒久削除の「失敗しても実績を返す」版（#1764）。既定は `delete_items_permanently` へ
+    /// 委譲するだけなので、`FOF_ALLOWUNDO` を外すこちらでも**部分実績**を返せるよう override する。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
+        _names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         delete_items_permanently_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
@@ -508,18 +537,19 @@ fn delete_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Vec<TrashedItem>, AppError> {
+) -> (DeleteOutcome, Result<(), AppError>) {
     log::info!("LocalFileSystem::delete_items: paths={:?}", paths);
-    match crud::delete_items(paths, owner, progress_callback, cancellation_token) {
-        Ok(trashed) => {
-            log::info!("LocalFileSystem::delete_items: Success");
-            Ok(trashed)
-        }
-        Err(e) => {
-            log::error!("LocalFileSystem::delete_items: Failed - {}", e);
-            Err(e)
-        }
+    let (outcome, result) =
+        crud::delete_items_partial(paths, owner, progress_callback, cancellation_token);
+    match &result {
+        Ok(()) => log::info!("LocalFileSystem::delete_items: Success"),
+        Err(e) => log::error!(
+            "LocalFileSystem::delete_items: Failed - {} (deleted_any={})",
+            e,
+            outcome.deleted_any
+        ),
     }
+    (outcome, result)
 }
 
 fn delete_items_permanently_with_logging(
@@ -527,21 +557,22 @@ fn delete_items_permanently_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
+) -> (DeleteOutcome, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::delete_items_permanently: paths={:?}",
         paths
     );
-    match crud::delete_items_permanently(paths, owner, progress_callback, cancellation_token) {
-        Ok(()) => {
-            log::info!("LocalFileSystem::delete_items_permanently: Success");
-            Ok(())
-        }
-        Err(e) => {
-            log::error!("LocalFileSystem::delete_items_permanently: Failed - {}", e);
-            Err(e)
-        }
+    let (outcome, result) =
+        crud::delete_items_permanently_partial(paths, owner, progress_callback, cancellation_token);
+    match &result {
+        Ok(()) => log::info!("LocalFileSystem::delete_items_permanently: Success"),
+        Err(e) => log::error!(
+            "LocalFileSystem::delete_items_permanently: Failed - {} (deleted_any={})",
+            e,
+            outcome.deleted_any
+        ),
     }
+    (outcome, result)
 }
 
 fn copy_items_with_logging(

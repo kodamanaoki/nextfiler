@@ -30,8 +30,8 @@
 use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
-    TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+    ProgressInfo, TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
@@ -694,36 +694,89 @@ impl WritableFileSystem for S3FileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // ごみ箱が無い → 空 Vec を返し非可逆（Undo 対象外）とする。
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+            .1
+            .map(|()| Vec::new())
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
+    /// そこまでは消えている**——`Err` にすると戻せない削除が履歴から落ち、直後の Undo が
+    /// 一つ前の無関係な操作を取り消す。復元の材料（ごみ箱内パス）は持てないので、
+    /// 返るのは「消えたか」の印だけ。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
         _names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        let total = paths.len();
-        for (i, path) in paths.iter().enumerate() {
-            if is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
-            }
-            let location = parse_location(path);
-            let (Some(bucket), key) = (location.bucket(), location.key()) else {
-                return Err(reject_bucket_level("delete the bucket list"));
-            };
-            if key.is_empty() {
-                return Err(reject_bucket_level("delete a bucket"));
-            }
-
-            // フォルダーなら配下の全キー（マーカーを含む）、ファイルならそのキー 1 件。
-            let (keys, _is_dir) = self.expand_source(bucket, key, cancellation_token)?;
-            for (target, _) in &keys {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        // **トップレベルが消え切ったか**と**配下キーだけ消えたか**は別物（#1764）。前者は
+        // 履歴とタグ追従が「この項目に触ってよい」と読む同一性、後者は「何かは失われた」の印。
+        // 兼ねると、フォルダーの配下だけ消えた状態でそのフォルダーのタグまで落ちる。
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut destroyed = false;
+        let result = (|| -> Result<(), AppError> {
+            let total = paths.len();
+            for (i, path) in paths.iter().enumerate() {
                 if is_cancelled(cancellation_token) {
                     return Err(AppError::OperationCancelled);
                 }
-                block_on_async(self.client.delete_object(bucket, target))??;
+                let location = parse_location(path);
+                let (Some(bucket), key) = (location.bucket(), location.key()) else {
+                    return Err(reject_bucket_level("delete the bucket list"));
+                };
+                if key.is_empty() {
+                    return Err(reject_bucket_level("delete a bucket"));
+                }
+
+                // フォルダーなら配下の全キー（マーカーを含む）、ファイルならそのキー 1 件。
+                let (keys, _is_dir) = self.expand_source(bucket, key, cancellation_token)?;
+                for (target, _) in &keys {
+                    if is_cancelled(cancellation_token) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    block_on_async(self.client.delete_object(bucket, target))??;
+                    // 配下を 1 つでも消したら実体は変わっている（トップレベルが残っていても）。
+                    destroyed = true;
+                }
+                emit_progress(progress_callback, &key_base_name(key), i, total);
+                // 配下を消し切ったのでこのトップレベル項目は消えた。
+                deleted.push(path.clone());
             }
-            emit_progress(progress_callback, &key_base_name(key), i, total);
+            Ok(())
+        })();
+        (
+            DeleteOutcome::without_material(paths, deleted, destroyed, &result),
+            result,
+        )
+    }
+    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    ///
+    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
+    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
+    /// 宣言できているかの門は既定と同じくここで通す。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        if !self.supports_permanent_delete() {
+            return (
+                DeleteOutcome::none(),
+                Err(crate::domain::file_system::unsupported_permanent_delete_err()),
+            );
         }
-        // ごみ箱が無い → 空 Vec を返し非可逆（Undo 対象外）とする。
-        Ok(Vec::new())
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
     }
 
     fn copy_items(

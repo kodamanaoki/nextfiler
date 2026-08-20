@@ -24,8 +24,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileItem, FileSystem, FileType, ListingSink, NameEquivalence, ProgressInfo,
-    SearchableFileSystem, TransferDest, TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+    ProgressInfo, SearchableFileSystem, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -420,25 +420,35 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
     }
 
+    /// 戻り値は `(消せたトップレベル項目, 結果)`（#1764）。1 件ずつ消していくので**途中で
+    /// 落ちてもそこまでは消えている**——`?` で抜けると実績が伝わらず、実体が消えたのに履歴へ
+    /// 何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。件数でなくパスを返すのは、
+    /// 消費者（履歴の絞り込み・タグ追従）が**どれが消えたか**を要るため。
     async fn delete_all(
         &self,
         paths: &[PathBuf],
         names: Option<&[String]>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        let token = self.get_token()?;
-        let http = self.http(&token);
-        let total = paths.len();
-        for (i, path) in paths.iter().enumerate() {
-            if Self::is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
+    ) -> (Vec<PathBuf>, Result<(), AppError>) {
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let result = async {
+            let token = self.get_token()?;
+            let http = self.http(&token);
+            let total = paths.len();
+            for (i, path) in paths.iter().enumerate() {
+                if Self::is_cancelled(cancellation_token) {
+                    return Err(AppError::OperationCancelled);
+                }
+                self.provider.delete_one(&http, path).await?;
+                deleted.push(path.clone());
+                let name = self.provider.item_name(path, names, i);
+                self.emit_progress(progress_callback, &name, i, total);
             }
-            self.provider.delete_one(&http, path).await?;
-            let name = self.provider.item_name(path, names, i);
-            self.emit_progress(progress_callback, &name, i, total);
+            Ok(())
         }
-        Ok(())
+        .await;
+        (deleted, result)
     }
 
     async fn copy_all(
@@ -899,13 +909,57 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         &self,
         paths: &[PathBuf],
         names: Option<&[String]>,
-        _owner: Option<isize>,
+        owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
         // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(self.delete_all(paths, names, progress_callback, cancellation_token))?
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
+            .1
             .map(|()| Vec::new())
+    }
+
+    /// 失敗しても消せた分の実績を返す（#1764）。復元の材料（ごみ箱内パス）は持てないので、
+    /// 返るのは「消えたか」の印だけ——それでも要るのは、サーバー側ごみ箱へ移った実体が
+    /// 履歴から落ちると直後の `Z` が一つ前の無関係な操作を取り消すから。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        match block_on_async(self.delete_all(paths, names, progress_callback, cancellation_token)) {
+            // ランタイムを起こせなかった＝1 件も消していない。
+            Err(e) => (DeleteOutcome::none(), Err(e)),
+            Ok((deleted, result)) => (
+                DeleteOutcome::without_material(paths, deleted, false, &result),
+                result,
+            ),
+        }
+    }
+
+    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    ///
+    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
+    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
+    /// 宣言できているかの門は既定と同じくここで通す。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (DeleteOutcome, Result<(), AppError>) {
+        if !self.supports_permanent_delete() {
+            return (
+                DeleteOutcome::none(),
+                Err(crate::domain::file_system::unsupported_permanent_delete_err()),
+            );
+        }
+        self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
     }
 
     /// 同一アカウント内のサーバーサイドコピー。`conflict` の扱いは

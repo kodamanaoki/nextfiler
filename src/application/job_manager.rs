@@ -195,6 +195,11 @@ pub mod file_op {
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
 /// 上書きが 1 件も無かったか（＝逆操作で既存を失わず安全に Undo できる状態か）。
 /// `clean == false` のときは記録のみ（Undo 対象外）とする。
+///
+/// **削除での `clean` は「出所 FS が 1 つか」だけを表す**（#1757 / #1764）。取りこぼしを
+/// ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形になったから——全件捕捉を
+/// 条件にすると、2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。突き合わせは
+/// `build_delete_record` が `items` に対して行う。
 #[derive(Debug, Clone)]
 pub struct TransferUndoInfo {
     pub items: Vec<(PathBuf, PathBuf)>,
@@ -223,6 +228,19 @@ pub struct TransferUndoInfo {
     /// `apply_completion` の `ForwardTransfer` 腕が `items` / `overwrote` /
     /// `move_source_retained` から導く。
     pub deleted_any: bool,
+    /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
+    ///
+    /// [`deleted_any`](Self::deleted_any) が「何かは失われた」までしか言わないのに対し、
+    /// こちらは**どれが**を言う。消費者は 2 つ:
+    ///
+    /// - 履歴（`build_delete_record`）… 実績分だけのレコードにする。材料（ごみ箱内パス）を
+    ///   持たない FS でも、ここがあれば「投入した全件」へ戻さずに済む。
+    /// - タグ追従（`TagFollowPlan::Forget`）… 消えた項目の付与だけを落とす。全件成功に
+    ///   賭けて落とすと、**実体は在るのにタグだけ黙って消える**。
+    ///
+    /// **控えめであること**が枠の役目。名指しできないだけで消えたものは
+    /// [`deleted_any`](Self::deleted_any) が拾うので、迷ったらここへは載せない。
+    pub deleted_paths: Vec<PathBuf>,
 }
 
 pub trait FileOperationNotifier: Send + Sync {

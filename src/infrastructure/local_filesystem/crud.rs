@@ -1,4 +1,5 @@
 use crate::domain::error::AppError;
+use crate::domain::file_system::DeleteOutcome;
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
@@ -6,7 +7,9 @@ use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::process_launch::to_wide;
 use crate::infrastructure::win32_path;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
@@ -293,14 +296,39 @@ pub fn delete_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
-    let (src_keys, captured) = run_delete(
+    let (outcome, result) =
+        delete_items_partial(paths, owner, progress_callback, cancellation_token);
+    result.map(|()| outcome.trashed)
+}
+
+/// 失敗しても消せた分の実績を返す（#1764）。ジョブ層はこちらを呼ぶ——[`delete_items`] は
+/// `Err` で実績を捨てるため、取りこぼしや途中キャンセルのときに**実際に消えた項目**が
+/// 履歴へ載らない。実体はこの 1 本で、[`delete_items`] のほうが薄い包み
+/// （[`copy_items_partial`] と同じ形）。
+///
+/// [`copy_items_partial`]: crate::infrastructure::local_filesystem::transfer::copy_items_partial
+pub fn delete_items_partial(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> (DeleteOutcome, Result<(), AppError>) {
+    let (report, result) = run_delete(
         paths,
         DeleteMode::Trash,
         owner,
         progress_callback,
         cancellation_token,
-    )?;
-    Ok(build_trashed_items(src_keys, &captured))
+    );
+    let (deleted, trashed) = report.resolve();
+    let outcome = DeleteOutcome::from_progress(
+        paths,
+        deleted,
+        report.destroyed_without_identity,
+        trashed,
+        &result,
+    );
+    (outcome, result)
 }
 
 /// ごみ箱を経由せず恒久削除する（#862）。`FOF_ALLOWUNDO` を外す点だけが
@@ -311,14 +339,31 @@ pub fn delete_items_permanently(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
-    run_delete(
+    delete_items_permanently_partial(paths, owner, progress_callback, cancellation_token).1
+}
+
+/// 恒久削除の「失敗しても実績を返す」版（#1764）。復元の材料は無いので
+/// [`DeleteOutcome::trashed`] は常に空で、返る意味があるのは
+/// [`DeleteOutcome::deleted_any`] だけ——**戻せない形で実体が失われたこと自体**を履歴へ
+/// 載せるために要る（#1758 / #541 の柱）。
+pub fn delete_items_permanently_partial(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> (DeleteOutcome, Result<(), AppError>) {
+    let (report, result) = run_delete(
         paths,
         DeleteMode::Permanent,
         owner,
         progress_callback,
         cancellation_token,
-    )?;
-    Ok(())
+    );
+    // 恒久削除に復元の材料は無い（ごみ箱内パスが生まれない）ので、返るのは同一性と印だけ。
+    let (deleted, _) = report.resolve();
+    let outcome =
+        DeleteOutcome::without_material(paths, deleted, report.destroyed_without_identity, &result);
+    (outcome, result)
 }
 
 /// 削除の可逆性。`IFileOperation` の `FOF_ALLOWUNDO` の有無に対応する。
@@ -333,8 +378,77 @@ enum DeleteMode {
 /// 削除前にスナップショットしたトップレベル項目の `(元パス, 照合キー)`。
 type DeleteSrcKeys = Vec<(PathBuf, Vec<u16>)>;
 
-/// ProgressSink が捕捉した `(元パス, ごみ箱内パス)`。恒久削除では常に空。
+/// ProgressSink が捕捉した `(元パス, ごみ箱内パス)`。ごみ箱内パスを持たない削除
+/// （恒久削除・捕捉に失敗したごみ箱送り）は 2 要素目が空パスになる。
 type CapturedTrash = Vec<(PathBuf, PathBuf)>;
+
+/// [`run_delete`] が持ち帰る「実際に何をしたか」（#1764）。
+///
+/// `Result` と分けてあるのは、**エラーで終わっても一部は消えている**から。`?` で先に抜けると
+/// 消えた項目が履歴へ載らず、直後の `Z` が一つ前の無関係な操作を取り消す（#1720 と同じ形）。
+struct DeleteReport {
+    /// 削除前にスナップショットしたトップレベル項目。
+    src_keys: DeleteSrcKeys,
+    /// ProgressSink が捕捉した削除成功イベント。
+    captured: CapturedTrash,
+    /// シェルを通さない経路（[`delete_without_shell`]）で消せたトップレベル項目。
+    /// `IFileOperation` を通らないので ProgressSink のイベントが出ない＝捕捉には現れない。
+    deleted_without_shell: Vec<PathBuf>,
+    /// **同一性を名指しできない実変更**があったか。`Advise` が通らず 1 件も捕捉できなかった
+    /// 場合に、要求と残存の差から立てる（どれが消えたかは言えないが、消えたことは言える）。
+    destroyed_without_identity: bool,
+}
+
+impl DeleteReport {
+    fn new(src_keys: DeleteSrcKeys) -> Self {
+        Self {
+            src_keys,
+            captured: Vec::new(),
+            deleted_without_shell: Vec::new(),
+            destroyed_without_identity: false,
+        }
+    }
+
+    /// 捕捉と非シェル経路を「消えたトップレベル項目」と「復元の材料」へ分ける。
+    fn resolve(&self) -> (Vec<PathBuf>, Vec<crate::domain::file_system::TrashedItem>) {
+        resolve_captured(&self.src_keys, &self.captured, &self.deleted_without_shell)
+    }
+}
+
+/// 捕捉を「消えたトップレベル項目」と「復元の材料」へ分ける（#1764）。
+///
+/// **落ちる基準が 2 つある。** 捕捉には配下項目のイベントも混ざるのでトップレベルの照合キー
+/// （`match_key`＝長形・小文字）で絞り、そのうえで**ごみ箱内パスを持つものだけ**が材料になる
+/// ——恒久削除では `psinewlycreated` が来ないので 2 要素目が空になる。**基準を別々の関数に
+/// 書くと、片方だけ直したときにもう片方が取り残される**（#1727 の「入口でなく対を数える」）
+/// ので 1 度の走査で両方を出す。
+///
+/// **ここが落とすのは「材料が無いもの」であって「消えなかったもの」ではない。** 材料が無くても
+/// 消えた事実は残るので、同一性のほうには載せる。
+fn resolve_captured(
+    src_keys: &[(PathBuf, Vec<u16>)],
+    captured: &[(PathBuf, PathBuf)],
+    deleted_without_shell: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<crate::domain::file_system::TrashedItem>) {
+    use crate::domain::file_system::TrashedItem;
+    use crate::infrastructure::local_filesystem::transfer::match_key;
+
+    let mut deleted = deleted_without_shell.to_vec();
+    let mut trashed = Vec::new();
+    for (src, key) in src_keys {
+        let Some((_, trash)) = captured.iter().find(|(csrc, _)| match_key(csrc) == *key) else {
+            continue;
+        };
+        deleted.push(src.clone());
+        if !trash.as_os_str().is_empty() {
+            trashed.push(TrashedItem {
+                src: src.clone(),
+                trash: trash.clone(),
+            });
+        }
+    }
+    (deleted, trashed)
+}
 
 /// 削除の実体。削除前のトップレベル項目の照合キー（スナップショット）と、
 /// ProgressSink が捕捉した `(元パス, ごみ箱内パス)` を返す。
@@ -351,16 +465,62 @@ fn run_delete(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(DeleteSrcKeys, CapturedTrash), AppError> {
-    use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
+) -> (DeleteReport, Result<(), AppError>) {
     use crate::infrastructure::local_filesystem::transfer::match_key;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    let paths: Vec<PathBuf> = paths
+    let normalized: Vec<PathBuf> = paths
         .iter()
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
         .collect();
+
+    // トップレベル項目の照合キーを削除前にスナップショットする
+    // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
+    //
+    // **返す `src` は呼び出し側が渡したパスそのもの**（照合キーだけ正規化形から作る）。
+    //
+    // 呼び出し側はこの `src` を投入したパスと `PathBuf` の等値で突き合わせて記録を絞る
+    // （`build_delete_record` / タグ追従）。`Path` の等値は components 比較なので区切りの
+    // 種類・末尾のセパレーター・`.` は元から差にならないが、**`..` の畳み込みは差になる**
+    // ——正規化形を返すと、そこで突き合わせが外れて「消えたのに材料を名指しできない」＝
+    // 可逆な削除が Undo 不可へ落ちる（#1764）。正規化が恒等である前提に暗黙に寄りかからない。
+    let src_keys: Vec<(PathBuf, Vec<u16>)> = paths
+        .iter()
+        .zip(&normalized)
+        .map(|(original, norm)| (original.clone(), match_key(norm)))
+        .collect();
+    let mut report = DeleteReport::new(src_keys);
+    let paths = normalized;
+
+    // 捕捉バッファは**呼び出し側**が持つ。中で `?` が走っても、抜けた後にここで拾えば
+    // そこまでの実績が残る（実績を捨てないための要）。
+    let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
+    let result = run_delete_into(
+        &mut report,
+        &captured,
+        &paths,
+        mode,
+        owner,
+        progress_callback,
+        cancellation_token,
+    );
+    report.captured = captured.borrow().clone();
+    (report, result)
+}
+
+/// [`run_delete`] の実体。実績は `report` へ書き、結果だけを返す。
+///
+/// 「実績を書く」と「途中で抜ける」を同じ関数に同居させると `?` が実績を捨てるので、
+/// **書き込み先を引数に持たせて `?` を許す**形にしている（`TransferUndoAccumulator` と同じ手）。
+fn run_delete_into(
+    report: &mut DeleteReport,
+    captured: &Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
+    paths: &[PathBuf],
+    mode: DeleteMode,
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), AppError> {
+    use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
 
     let (shell_paths, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = paths
         .iter()
@@ -370,13 +530,6 @@ fn run_delete(
     if mode == DeleteMode::Trash && !unaddressable.is_empty() {
         return Err(AppError::UntrashableName(display_names(&unaddressable)));
     }
-
-    // トップレベル項目の照合キーを削除前にスナップショットする
-    // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
-    let src_keys: Vec<(PathBuf, Vec<u16>)> =
-        paths.iter().map(|p| (p.clone(), match_key(p))).collect();
-
-    let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
 
     // シェルへ渡せたのに実行で失敗した（`PerformOperations` の戻り）。
     let mut shell_failure: Option<AppError> = None;
@@ -486,7 +639,13 @@ fn run_delete(
     // シェル側が失敗しても、非シェル経路の対象は独立に消せる。順序を「シェル → 非シェル」に
     // 固定してあるのは、先に恒久削除してからシェル側で失敗すると**戻せない側だけが先に消えた**
     // 状態になるから。
-    delete_without_shell(&unaddressable, cancellation_token)?;
+    //
+    // この経路は `IFileOperation` を通らないので ProgressSink のイベントが出ない。消せた項目を
+    // 直接受け取る（捕捉件数で測ると「何も起きなかった」に化ける）。
+    let (unshell_deleted, unshell_result) =
+        delete_without_shell(&unaddressable, cancellation_token);
+    report.deleted_without_shell = unshell_deleted;
+    unshell_result?;
 
     if let Some(err) = shell_failure {
         return Err(err);
@@ -510,11 +669,17 @@ fn run_delete(
         still_present(unresolved)
     };
     if !survived.is_empty() {
+        // 取りこぼしがあっても**残り全部は消えている**。`Advise` が通らず 1 件も捕捉できて
+        // いない場合に備え、要求と残存の差で印を立てる（捕捉に依らない証拠）。どれが消えたかは
+        // ここからは言えない——`survived` は「積めなかったうえに残ったもの」であって、
+        // 積んだうえで実行時に失敗したものを含まないので、差を実績として名指しできない。
+        if survived.len() < paths.len() {
+            report.destroyed_without_identity = true;
+        }
         return Err(AppError::ItemsNotDeleted(display_names(&survived)));
     }
 
-    let captured = captured.borrow().clone();
-    Ok((src_keys, captured))
+    Ok(())
 }
 
 /// 積めなかった対象のうち、**まだ在るもの**だけを残す。
@@ -546,24 +711,31 @@ fn still_present(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// 進捗は通知しない。この経路へ来るのは異常名の項目だけで件数が少なく、進捗ダイアログは
 /// 最初の通知で初めて生成される（`docs/dev/specs/ui/dialogs/progress.md`）ため、通知しなければ
 /// ダイアログも出ない。キャンセルだけは項目の境界で見る。
+/// 戻り値は `(消せたトップレベル項目, 結果)`（#1764）。`?` で抜けると**そこまでに消した分**が
+/// 伝わらず、戻せない削除が履歴から落ちる。件数でなくパスを返すのは、消費者（履歴の絞り込み・
+/// タグ追従）が**どれが消えたか**を要るため。
 fn delete_without_shell(
     paths: &[PathBuf],
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
+) -> (Vec<PathBuf>, Result<(), AppError>) {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+    let mut deleted: Vec<PathBuf> = Vec::new();
     for path in paths {
         if cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(AppError::OperationCancelled);
+            return (deleted, Err(AppError::OperationCancelled));
         }
         // `std::fs` は自前で `\\?\` を付けるが、その変換は通常名前空間の解決を前提にしていて
         // 末尾ピリオド / スペースの名前には届かない。先に名前そのものを指す形へ変換して渡す。
         let exact = win32_path::exact_path(path);
-        let meta = std::fs::symlink_metadata(&exact).map_err(AppError::Io)?;
+        let meta = match std::fs::symlink_metadata(&exact) {
+            Ok(meta) => meta,
+            Err(e) => return (deleted, Err(AppError::Io(e))),
+        };
         let is_reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
 
-        if meta.is_dir() {
+        let removed = if meta.is_dir() {
             if is_reparse {
                 std::fs::remove_dir(&exact)
             } else {
@@ -571,35 +743,13 @@ fn delete_without_shell(
             }
         } else {
             std::fs::remove_file(&exact)
+        };
+        if let Err(e) = removed {
+            return (deleted, Err(AppError::Io(e)));
         }
-        .map_err(AppError::Io)?;
+        deleted.push(path.clone());
     }
-    Ok(())
-}
-
-/// `src_keys`（削除前スナップショット）と `captured`（全 PostDeleteItem の元パス・ごみ箱内パス）
-/// から、トップレベル項目ごとの `TrashedItem` を組む。照合は `match_key`（長形・小文字）で行い、
-/// 配下項目はどのトップレベル `src_key` とも一致しないため除外される。ごみ箱内パスを捕捉
-/// できなかった項目（恒久削除等）は結果から落とす（呼び出し側が件数で可逆性を判定する）。
-fn build_trashed_items(
-    src_keys: Vec<(PathBuf, Vec<u16>)>,
-    captured: &[(PathBuf, PathBuf)],
-) -> Vec<crate::domain::file_system::TrashedItem> {
-    use crate::domain::file_system::TrashedItem;
-    use crate::infrastructure::local_filesystem::transfer::match_key;
-
-    src_keys
-        .into_iter()
-        .filter_map(|(src, key)| {
-            captured
-                .iter()
-                .find(|(csrc, _)| match_key(csrc) == key)
-                .map(|(_, trash)| TrashedItem {
-                    src,
-                    trash: trash.clone(),
-                })
-        })
-        .collect()
+    (deleted, Ok(()))
 }
 
 /// 指定パスの作成/更新/アクセス日時を書き換える。
@@ -698,7 +848,7 @@ mod tests {
     // 合成パス（非存在）の照合キーは match_key のフォールバック（小文字化）になる。
     // 捕捉側も同じ match_key を通すため一致する（transfer::build_outcomes のテストと同方針）。
     #[test]
-    fn build_trashed_items_pairs_top_level_with_trash() {
+    fn resolve_captured_pairs_top_level_with_trash() {
         let src_keys = vec![(
             PathBuf::from("C:\\a.txt"),
             crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
@@ -709,10 +859,14 @@ mod tests {
             PathBuf::from("C:\\a.txt"),
             PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
         )];
-        let out = build_trashed_items(src_keys, &captured);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].src, PathBuf::from("C:\\a.txt"));
-        assert_eq!(out[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"));
+        let (deleted, trashed) = resolve_captured(&src_keys, &captured, &[]);
+        assert_eq!(deleted, vec![PathBuf::from("C:\\a.txt")]);
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].src, PathBuf::from("C:\\a.txt"));
+        assert_eq!(
+            trashed[0].trash,
+            PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")
+        );
     }
 
     /// 取りこぼしの報告対象は「積めなかったもの」ではなく **「まだ在るもの」**
@@ -744,18 +898,77 @@ mod tests {
     }
 
     #[test]
-    fn build_trashed_items_drops_uncaptured() {
-        // ごみ箱内パスを捕捉できなかった（恒久削除等）トップレベル項目は結果から落ちる。
+    fn resolve_captured_drops_uncaptured() {
+        // イベントが 1 件も来ていないなら、消えたとも材料があるとも言えない。
         let key = crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
             "C:\\a.txt",
         ));
         let src_keys = vec![(PathBuf::from("C:\\a.txt"), key)];
-        let out = build_trashed_items(src_keys, &[]);
-        assert!(out.is_empty());
+        let (deleted, trashed) = resolve_captured(&src_keys, &[], &[]);
+        assert!(deleted.is_empty());
+        assert!(trashed.is_empty());
+    }
+
+    /// シェルを通らない経路（異常名）で消したものは、捕捉が出ないので別に運ばれる（#1764）。
+    #[test]
+    fn resolve_captured_includes_items_deleted_without_the_shell() {
+        let odd = PathBuf::from("C:\\dot.");
+        let (deleted, trashed) = resolve_captured(&[], &[], std::slice::from_ref(&odd));
+        assert_eq!(deleted, vec![odd], "同一性は名指しできる");
+        assert!(trashed.is_empty(), "ごみ箱へは送れない経路なので材料は無い");
+    }
+
+    /// **返す `src` は呼び出し側が渡したパスそのもの**（#1764）。
+    ///
+    /// 呼び出し側（`build_delete_record` / タグ追従）は投入したパスとの `PathBuf` 等値で
+    /// 突き合わせて記録を絞る。`Path` の等値は components 比較なので区切りや末尾の
+    /// セパレーターは差にならないが、**`..` の畳み込みは差になる**——正規化形を返すと
+    /// そこで突き合わせが外れ、「消えたのに材料を名指しできない」＝可逆な削除が Undo 不可へ
+    /// 落ちる。照合キー側だけ正規化形から作ればよい。
+    #[test]
+    fn resolve_captured_answers_in_the_callers_own_paths() {
+        use crate::infrastructure::local_filesystem::transfer::match_key;
+
+        // 呼び出し側は `..` を含む形で渡し、捕捉側（シェル）は畳んだ形で返す。
+        let requested = PathBuf::from("C:\\dir\\..\\a.txt");
+        let normalized = crate::domain::virtual_path::normalize_path_buf(&requested);
+        assert_ne!(requested, normalized, "前提: 正規化で表記が変わる");
+
+        let src_keys = vec![(requested.clone(), match_key(&normalized))];
+        let captured = vec![(normalized, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"))];
+        let (deleted, trashed) = resolve_captured(&src_keys, &captured, &[]);
+        assert_eq!(
+            deleted,
+            vec![requested.clone()],
+            "同一性も投入したパスのまま"
+        );
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].src, requested, "投入したパスのまま返す");
+    }
+
+    /// ごみ箱内パスを持たない捕捉（恒久削除・捕捉に失敗したごみ箱送り）は材料にしない。
+    ///
+    /// **落とすのは「材料が無いもの」であって「消えなかったもの」ではない**（#1764）。
+    /// 恒久削除では `psinewlycreated` が来ないので 2 要素目が空になるが、実体は消えている
+    /// ——だから同一性のほうには載る。ここを兼ねると、恒久削除の実績が丸ごと消える。
+    #[test]
+    fn resolve_captured_keeps_identity_for_captures_without_a_trash_path() {
+        let key = crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
+            "C:\\a.txt",
+        ));
+        let src_keys = vec![(PathBuf::from("C:\\a.txt"), key)];
+        let captured = vec![(PathBuf::from("C:\\a.txt"), PathBuf::new())];
+        let (deleted, trashed) = resolve_captured(&src_keys, &captured, &[]);
+        assert_eq!(
+            deleted,
+            vec![PathBuf::from("C:\\a.txt")],
+            "材料が無くても消えたことは言える"
+        );
+        assert!(trashed.is_empty(), "復元の鍵にはならない");
     }
 
     #[test]
-    fn build_trashed_items_ignores_descendants() {
+    fn resolve_captured_ignores_descendants() {
         // 配下項目の Post イベントはトップレベル src と一致しないため除外される。
         let key =
             crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from("C:\\dir"));
@@ -770,8 +983,13 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1\\child.txt"),
             ),
         ];
-        let out = build_trashed_items(src_keys, &captured);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1"));
+        let (deleted, trashed) = resolve_captured(&src_keys, &captured, &[]);
+        assert_eq!(
+            deleted,
+            vec![PathBuf::from("C:\\dir")],
+            "配下は実績にしない"
+        );
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1"));
     }
 }

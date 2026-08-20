@@ -325,16 +325,19 @@ impl FileOperationController {
 
     /// 恒久削除のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
     ///
-    /// 消すのは対象**とその配下**の付与（`TagFollowPlan::Forget` が接頭辞で拾う）。恒久削除は
-    /// 実績（`TransferUndoInfo`）を持たないので、適用はジョブが成功したときだけ——部分失敗で
-    /// 残ったファイルのタグまで落とすと、実体は在るのにタグだけ黙って消える。
+    /// 消すのは対象**とその配下**の付与（`TagFollowPlan::Forget` が接頭辞で拾う）。適用は
+    /// **実際に消えた項目だけ**——部分失敗で残ったファイルのタグまで落とすと、実体は在るのに
+    /// タグだけ黙って消える。
     ///
-    /// #1757 の [`TransferUndoInfo::deleted_any`] は「**何かは**消えた」までしか言わないので、
-    /// 部分失敗の判定材料にはならない（どれが消えたかが分からない）。全件成功に賭けて落とすより、
-    /// 残骸を残して[掃除](super::super::TagController::handle_sweep_missing)へ回すほうが安全側。
+    /// 突き合わせの材料は [`TransferUndoInfo::deleted_paths`]（#1764）。#1757 の
+    /// [`TransferUndoInfo::deleted_any`] は「**何かは**消えた」までしか言わないので判定材料に
+    /// ならず、以前はジョブ全体の成功を条件にしていた——それだと部分失敗で**消えた側のタグが
+    /// 残り**、[掃除](super::super::TagController::handle_sweep_missing)へ回すしかなかった。
     ///
     /// [`TransferUndoInfo::deleted_any`]:
     ///     crate::application::job_manager::TransferUndoInfo::deleted_any
+    /// [`TransferUndoInfo::deleted_paths`]:
+    ///     crate::application::job_manager::TransferUndoInfo::deleted_paths
     ///
     /// キーは**ジョブへ渡すのと同じ項目列**（`sources`）から導く（#1757 と同じ規約。同じ材料
     /// から 2 度導くと片方を忘れる, #1645）。横断集約一覧（`tag://{id}`）からの削除では項目
@@ -353,9 +356,7 @@ impl FileOperationController {
             Some(&listing),
             sources.iter().map(|s| (s.path.as_path(), s.name.as_str())),
         );
-        Some(crate::application::tag_follow::TagFollowPlan::Forget {
-            keys: keys.into_values().collect(),
-        })
+        Some(crate::application::tag_follow::TagFollowPlan::Forget { sources: keys })
     }
 
     pub(super) fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
@@ -6445,6 +6446,7 @@ mod tests {
             move_source_retained,
             // 転送は「戻せない形で失う」操作ではない（#1757）。
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -6823,6 +6825,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 

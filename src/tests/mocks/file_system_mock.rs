@@ -1,8 +1,8 @@
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink,
-    ProgressInfo, ShellActionFileSystem, TimestampSupport, TransferDest, TrashedItem,
+    ByteProgressScope, CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, FileType,
+    ListingSink, ProgressInfo, ShellActionFileSystem, TimestampSupport, TransferDest, TrashedItem,
     WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
@@ -799,13 +799,31 @@ impl WritableFileSystem for MockFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        let (outcome, result) = self.delete_items_partial(paths, names, owner, progress, cancel);
+        result.map(|()| outcome.trashed)
+    }
+
+    /// 実体はこちら（`delete_items` は薄い包み）。**1 件ずつ独立に成否が決まる**形にしてある
+    /// ——名指しのエラーに当たったらそこで止め、**そこまでの実績**を返す（#1764）。
+    ///
+    /// 実 FS もそう振る舞う（シェルは 1 件でも積めれば `PerformOperations()` が成功し、
+    /// クラウドは 1 件ずつ消していく途中で落ちる）。全件まとめて `Err` にするモックだと、
+    /// 部分失敗の欠陥をテストで再現できない。
+    fn delete_items_partial(
+        &self,
+        paths: &[PathBuf],
         _names: Option<&[String]>,
         _: Option<isize>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(AppError::OperationCancelled);
+            return (DeleteOutcome::none(), Err(AppError::OperationCancelled));
         }
 
         self.calls
@@ -813,32 +831,40 @@ impl WritableFileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::DeleteItems(paths.to_vec()));
 
-        let errors = self.errors.lock().unwrap();
-        for path in paths {
-            if let Some(err) = errors.get(path) {
-                return Err(AppError::Unknown(err.clone().into()));
-            }
+        if *self.should_fail.lock().unwrap() {
+            // FS 全体が使えない（1 件も消えない）。
+            return (
+                DeleteOutcome::none(),
+                Err(AppError::Unknown(
+                    "Mock error: delete_items".to_string().into(),
+                )),
+            );
         }
 
-        if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown(
-                "Mock error: delete_items".to_string().into(),
-            ));
-        }
-        report_item_progress(_progress, paths);
-        if *self.trash_capture.lock().unwrap() {
-            // ローカル FS 相当（捕捉対応）。`(元パス, ごみ箱内パス)` を全件返す＝可逆。
-            return Ok(paths
-                .iter()
-                .enumerate()
-                .map(|(i, src)| TrashedItem {
-                    src: src.clone(),
+        let errors = self.errors.lock().unwrap();
+        // ローカル FS 相当（捕捉対応）なら `(元パス, ごみ箱内パス)` を返す＝可逆。捕捉非対応の
+        // モックはごみ箱内パスを持たないので空のまま（Undo 対象外）。
+        let capture = *self.trash_capture.lock().unwrap();
+        let mut trashed: Vec<TrashedItem> = Vec::new();
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut result = Ok(());
+        for (i, path) in paths.iter().enumerate() {
+            if let Some(err) = errors.get(path) {
+                result = Err(AppError::Unknown(err.clone().into()));
+                break;
+            }
+            deleted.push(path.clone());
+            if capture {
+                trashed.push(TrashedItem {
+                    src: path.clone(),
                     trash: PathBuf::from(format!("C:\\$Recycle.Bin\\mock\\$R{i}")),
-                })
-                .collect());
+                });
+            }
         }
-        // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
-        Ok(Vec::new())
+        drop(errors);
+        report_item_progress(_progress, &paths[..deleted.len()]);
+        let outcome = DeleteOutcome::from_progress(paths, deleted, false, trashed, &result);
+        (outcome, result)
     }
 
     fn supports_permanent_delete(&self) -> bool {
@@ -857,13 +883,28 @@ impl WritableFileSystem for MockFileSystem {
     fn delete_items_permanently(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.delete_items_permanently_partial(paths, names, owner, progress, cancel)
+            .1
+    }
+
+    /// 実体はこちら（`delete_items_permanently` は薄い包み）。恒久削除も
+    /// [`Self::delete_items_partial`] と同じく**1 件ずつ独立に成否が決まる**（#1764）。
+    /// 復元の材料は生まれないので、返るのは「消えたか」の印だけ。
+    fn delete_items_permanently_partial(
+        &self,
+        paths: &[PathBuf],
         _names: Option<&[String]>,
         _: Option<isize>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(AppError::OperationCancelled);
+            return (DeleteOutcome::none(), Err(AppError::OperationCancelled));
         }
 
         self.calls
@@ -871,20 +912,30 @@ impl WritableFileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::DeleteItemsPermanently(paths.to_vec()));
 
+        if *self.should_fail.lock().unwrap() {
+            return (
+                DeleteOutcome::none(),
+                Err(AppError::Unknown(
+                    "Mock error: delete_items_permanently".to_string().into(),
+                )),
+            );
+        }
+
         let errors = self.errors.lock().unwrap();
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut result = Ok(());
         for path in paths {
             if let Some(err) = errors.get(path) {
-                return Err(AppError::Unknown(err.clone().into()));
+                result = Err(AppError::Unknown(err.clone().into()));
+                break;
             }
+            deleted.push(path.clone());
         }
         drop(errors);
-
-        if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown(
-                "Mock error: delete_items_permanently".to_string().into(),
-            ));
-        }
-        Ok(())
+        (
+            DeleteOutcome::without_material(paths, deleted, false, &result),
+            result,
+        )
     }
 
     fn copy_items(

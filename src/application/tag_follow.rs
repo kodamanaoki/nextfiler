@@ -130,9 +130,18 @@ pub enum TagFollowPlan {
         /// 出所の FS 境界パス → その項目の同一性キー。
         sources: HashMap<PathBuf, String>,
     },
-    /// 恒久削除。成功時に付与を落とす。ごみ箱送りはここへ来ない——あちらは「退避」で、
-    /// 復元（Undo でも Explorer からでも）したときにタグが残っているべきだから。
-    Forget { keys: Vec<String> },
+    /// 恒久削除。**実際に消えた項目**の付与を落とす（#1764）。ごみ箱送りはここへ来ない
+    /// ——あちらは「退避」で、復元（Undo でも Explorer からでも）したときにタグが残って
+    /// いるべきだから。
+    ///
+    /// 成功だけを条件にすると、部分失敗で**消えた側のタグが残る**。逆に部分失敗でも全件
+    /// 落とすと、**実体は在るのにタグだけ黙って消える**。成功は「投入した全件を消した」と
+    /// いう契約なのでそのまま全件、失敗のときだけ実績で絞る。突き合わせのキーは実績と同じ
+    /// FS 境界パス（`BatchRename` と同型）。
+    Forget {
+        /// 消えた項目の FS 境界パス → その項目の同一性キー。
+        sources: HashMap<PathBuf, String>,
+    },
 }
 
 impl TagFollowPlan {
@@ -167,9 +176,10 @@ impl TagFollowPlan {
     /// 計画が 1 件も対象を持たないか。空なら登録しない（完了時の突き合わせが無駄になる）。
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Transfer { sources, .. } | Self::BatchRename { sources } => sources.is_empty(),
+            Self::Transfer { sources, .. }
+            | Self::BatchRename { sources }
+            | Self::Forget { sources } => sources.is_empty(),
             Self::Rename { key, .. } => key.is_empty(),
-            Self::Forget { keys } => keys.is_empty(),
         }
     }
 
@@ -177,20 +187,27 @@ impl TagFollowPlan {
     ///
     /// 持つ操作は**実績のぶんだけ**追う（成否に関わらず。部分失敗でも実際に動いたものは
     /// 動いている）。持たない操作は確定材料が成否しかないので、**成功したときだけ**適用する。
+    /// 実績を持たない操作か。持たないものだけ、成功をもって適用を決める。
+    ///
+    /// `Forget` はここに含めない（#1764）——恒久削除は実績（どれが消えたか）を返すように
+    /// なったので、部分失敗でも消えた分だけを落とせる。
     fn needs_success(&self) -> bool {
-        matches!(self, Self::Rename { .. } | Self::Forget { .. })
+        matches!(self, Self::Rename { .. })
     }
 
     /// 完了した操作の実績と突き合わせ、実際に適用すべき変更列を組む。
     ///
-    /// `outcome` はジョブが報告した `(出所, 宛先)` の対（`TransferUndoInfo::items`）。実績を
+    /// `outcome` はジョブが報告した `(出所, 宛先)` の対（`TransferUndoInfo::items`）、`deleted`
+    /// は**実際に消えたトップレベル項目**（`TransferUndoInfo::deleted_paths`、#1764）。実績を
     /// 持つ操作でそこに現れなかった項目には触らない——投入した一覧で代用すると、作られな
-    /// かった宛先へタグが移り、実在するほうからは消える。
+    /// かった宛先へタグが移り、実在するほうからは消える。削除も同じで、消えていない項目の
+    /// 付与を落とすと**実体は在るのにタグだけ黙って消える**。
     pub fn resolve(
         &self,
         store: &TagManager,
         success: bool,
         outcome: &[(PathBuf, PathBuf)],
+        deleted: &[PathBuf],
     ) -> Vec<TagKeyChange> {
         if self.needs_success() && !success {
             return Vec::new();
@@ -240,10 +257,23 @@ impl TagFollowPlan {
                 }
                 changes
             }
-            Self::Forget { keys: targets } => targets
-                .iter()
-                .flat_map(|target| forget_subtree(store, &keys, target))
-                .collect(),
+            Self::Forget { sources } => {
+                // **`Ok` は「投入した全件を消した」という契約**（`DeleteOutcome::from_progress`
+                // と同じ規則）。成功したときに実績を数え直すと、実績を載せない経路で
+                // 消えた項目のタグが残る。失敗したときだけ、消えたと言えるものへ絞る。
+                let targets: Vec<&String> = if success {
+                    sources.values().collect()
+                } else {
+                    deleted
+                        .iter()
+                        .filter_map(|path| sources.get(path))
+                        .collect()
+                };
+                targets
+                    .into_iter()
+                    .flat_map(|target| forget_subtree(store, &keys, target))
+                    .collect()
+            }
         }
     }
 }
@@ -379,6 +409,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         assert!(apply_all(&store, &changes));
 
@@ -400,6 +431,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -425,6 +457,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a (2).txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -451,6 +484,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -470,7 +504,7 @@ mod tests {
         ]);
         let plan = transfer(true, r"D:\dst", &[(r"C:\work", &url(r"C:\work"))]);
 
-        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work", r"D:\dst\work")]));
+        let changes = plan.resolve(&store, true, &outcome(&[(r"C:\work", r"D:\dst\work")]), &[]);
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"D:\dst\work")), vec![red.clone()]);
@@ -506,6 +540,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\src\2024\a.txt", r"D:\dst\2024\a.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -521,7 +556,7 @@ mod tests {
             new_name: "b.txt".to_string(),
         };
 
-        let changes = plan.resolve(&store, true, &[]);
+        let changes = plan.resolve(&store, true, &[], &[]);
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
@@ -545,6 +580,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"C:\work\001.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -555,17 +591,65 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
     }
 
+    /// 恒久削除の計画を組む。`entries` は `(FS 境界パス, 同一性キー)`。
+    fn forget(entries: &[(&str, &str)]) -> TagFollowPlan {
+        TagFollowPlan::Forget {
+            sources: entries
+                .iter()
+                .map(|(path, key)| (PathBuf::from(path), (*key).to_string()))
+                .collect(),
+        }
+    }
+
     /// 恒久削除は配下ごと落とす。
     #[test]
     fn a_permanent_delete_forgets_the_subtree() {
         let (store, _, _) = store_with(&[&url(r"C:\work"), &url(r"C:\work\docs\a.txt")]);
-        let plan = TagFollowPlan::Forget {
-            keys: vec![url(r"C:\work")],
-        };
+        let plan = forget(&[(r"C:\work", &url(r"C:\work"))]);
 
-        let changes = plan.resolve(&store, true, &[]);
+        let changes = plan.resolve(&store, true, &[], &[PathBuf::from(r"C:\work")]);
         apply_all(&store, &changes);
         assert!(store.snapshot().assignments.is_empty());
+    }
+
+    /// **部分的にしか消えなかった恒久削除は、消えた分のタグだけを落とす**（#1764）。
+    ///
+    /// 以前はジョブ全体の成功を条件にしていたので、2 件のうち 1 件だけ消えた削除では
+    /// **消えた側のタグが残った**（`deleted_any` は「何かは消えた」までしか言わないので
+    /// 判定材料にできなかった）。逆に成功へ賭けて全件落とすと、実体は在るのにタグだけ
+    /// 黙って消える——だから実績（どれが消えたか）で絞る。
+    #[test]
+    fn a_partially_failed_permanent_delete_forgets_only_what_it_destroyed() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\gone.txt"), &url(r"C:\work\left.txt")]);
+        let plan = forget(&[
+            (r"C:\work\gone.txt", &url(r"C:\work\gone.txt")),
+            (r"C:\work\left.txt", &url(r"C:\work\left.txt")),
+        ]);
+
+        // 1 件目は消えて 2 件目が失敗＝ジョブは Err。
+        let changes = plan.resolve(&store, false, &[], &[PathBuf::from(r"C:\work\gone.txt")]);
+        apply_all(&store, &changes);
+
+        assert!(
+            store.assigned_ids(&url(r"C:\work\gone.txt")).is_empty(),
+            "消えた側の付与は落とす"
+        );
+        assert_eq!(
+            store.assigned_ids(&url(r"C:\work\left.txt")),
+            vec![red],
+            "残った側の付与は触らない"
+        );
+    }
+
+    /// 1 件も消えていなければ何も落とさない（成功していても実績が無ければ触らない）。
+    #[test]
+    fn a_permanent_delete_that_destroyed_nothing_forgets_nothing() {
+        let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
+        let plan = forget(&[(r"C:\work\a.txt", &url(r"C:\work\a.txt"))]);
+
+        let changes = plan.resolve(&store, false, &[], &[]);
+        apply_all(&store, &changes);
+        assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
     }
 
     /// Undo は前向きの実績を打ち消すだけ。逆向きのキーを導出し直さないので、Undo/Redo の
@@ -582,6 +666,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -607,6 +692,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -630,6 +716,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         apply_all(&store, &changes);
 
@@ -649,6 +736,7 @@ mod tests {
             &store,
             true,
             &outcome(&[(r"C:\work\a.txt", r"D:\dst\a.txt")]),
+            &[],
         );
         assert!(changes.is_empty());
         assert!(!apply_all(&store, &changes));

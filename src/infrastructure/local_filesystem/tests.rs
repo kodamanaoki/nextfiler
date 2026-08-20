@@ -1266,6 +1266,57 @@ fn test_delete_items_continues_after_nonexistent_path() {
     assert!(!existing.exists(), "existing file should be deleted");
 }
 
+/// **1 件がロックで残っても、消えた側の実績は返ること**（#1764）。
+///
+/// シェルの削除は 1 回の `IFileOperation` に複数項目を積むので、**1 件でも積めれば
+/// `PerformOperations()` は成功する**——ロックで消せなかった項目は `PostDeleteItem` の
+/// `hrDelete` がエラーになるだけで、全体は `Ok` で返る。ここで捕捉件数が投入件数に満たない
+/// ことを「全部だめ」と読むと、ごみ箱に入った側まで復元できなくなる（旧実装は `clean` を
+/// 落として `trash_paths` を空にしていた）。
+///
+/// ロックは `share_mode(0)` で作る——`File::open` の既定は `FILE_SHARE_DELETE` を含むので
+/// 削除を止められない。
+#[test]
+fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let gone = temp_path.join("gone.txt");
+    File::create(&gone).expect("Failed to create file");
+    let locked = temp_path.join("locked.txt");
+    File::create(&locked).expect("Failed to create file");
+    // 共有を一切許さない handle を開いたままにする＝シェルからは消せない。
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("Failed to lock file");
+
+    let fs = LocalFileSystem::new();
+    let (outcome, result) =
+        fs.delete_items_partial(&[gone.clone(), locked.clone()], None, None, None, None);
+
+    assert!(
+        result.is_ok(),
+        "1 件でも積めればシェルの削除は成功する（ロックは個別項目の失敗）: {result:?}"
+    );
+    assert!(!gone.exists(), "ロックされていない側は消える");
+    assert!(locked.exists(), "前提: ロックした側は残る");
+    assert_eq!(
+        outcome
+            .trashed
+            .iter()
+            .map(|t| t.src.clone())
+            .collect::<Vec<_>>(),
+        vec![gone],
+        "消えた側のごみ箱内パスだけが復元の材料として返る"
+    );
+    assert!(outcome.deleted_any, "実体は変わっている");
+}
+
 #[test]
 fn test_update_timestamps_nonexistent_file_returns_error() {
     let _com = ComScope::new();

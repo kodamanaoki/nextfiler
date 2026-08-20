@@ -541,9 +541,19 @@ fn build_batch_rename_record(
 
 /// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
 ///
-/// 削除時に全トップレベル項目のごみ箱内パスを捕捉でき（`clean`）、復元能力を持つローカル FS の
-/// ときのみ可逆な `trash_paths` を載せる。捕捉漏れ／恒久削除／クラウドは `trash_paths` を空にし、
-/// 記録のみ・Undo 不可とする（厳密逆順は維持）。WindowState を介さない純粋ロジック。
+/// **記録するのは「実際に消えた分」だけ**（#1764。`build_duplicate_record` / #1427 と同型）。
+/// 2 件選んで 1 件がロックで残ったとき、全件を載せると Redo が残った側まで消しにいき、
+/// 逆に何も載せないと直後の `Z` が一つ前の無関係な操作を取り消す。ごみ箱内パスを捕捉でき、
+/// 復元能力を持つローカル FS のときだけ、捕捉できた項目に絞った可逆な `trash_paths` を載せる。
+///
+/// 材料を持たない削除（恒久削除・捕捉非対応のクラウド）は `trash_paths` を空にし、投入した
+/// 全件を載せた記録のみ・Undo 不可のレコードにする（厳密逆順は維持）。**そこで実績分へ
+/// 絞ってはいけない**——材料の欠如は「消えなかった」ではない（#1757）。
+///
+/// **「そもそも記録するか」はここでは決めない**（呼び出し側の [`UndoState::apply_completion`]
+/// が成否と `deleted_any` で決める）。実変更の有無はレコードの中身から導けないので、材料が
+/// 空でも「消えたが材料が無い」のか「何も消えなかった」のかをここでは区別できない。
+/// WindowState を介さない純粋ロジック。
 ///
 /// **対象 FS が 1 つに定まらない削除（`fs: None`, #1757）は `Opaque` を積む。** `Delete` レコードは
 /// Undo（`restore_items`）も Redo（再削除）も単一 FS へ投げる形なので、複数 FS の削除は
@@ -562,23 +572,103 @@ fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
 }
 
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
-    let Some(fs) = pd.fs else {
+    // `pd.fs` を先に取り出すと以降 `pd` を借りられなくなるので、丸ごと分解しておく。
+    let PendingDelete {
+        fs,
+        paths: submitted,
+        names: submitted_names,
+    } = pd;
+    let Some(fs) = fs else {
         return OperationRecord::Opaque {
             op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
         };
     };
-    let trash_paths = match undo_info {
-        Some(info) if info.clean && fs.as_shell_actionable().is_some() => {
-            info.items.into_iter().map(|(_, trash)| trash).collect()
+    // 復元の材料。出所 FS が 1 つ（`clean`）で、ごみ箱内パスを捕捉でき、かつ復元能力を持つ
+    // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
+    // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
+    let restorable = fs.as_shell_actionable().is_some();
+    let (captured, deleted) = match undo_info {
+        Some(info) => {
+            let captured = if info.clean && restorable {
+                info.items
+            } else {
+                Vec::new()
+            };
+            (captured, info.deleted_paths)
         }
-        _ => Vec::new(),
+        None => (Vec::new(), Vec::new()),
+    };
+
+    // **実績分だけを記録する**（#1764。`build_duplicate_record` / #1427 と同型）。
+    //
+    // `paths` / `names` も一緒に絞るのが要点。`trash_paths` だけ絞ると、Redo（再削除）が
+    // **消えなかった項目まで**消しにいく——記録は「この操作が実際にしたこと」でなければ、
+    // 逆向きにも同じ向きにも正しく再生できない。
+    //
+    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS だけだが、
+    // 「どれが消えたか」（`deleted`）は捕捉非対応の FS でも分かる。鍵で絞れないときに全件へ
+    // 戻すと、クラウドの部分失敗が「全部消した」という記録になる。
+    let with_key = subset(&submitted, &submitted_names, |path| {
+        captured
+            .iter()
+            .find(|(src, _)| src == path)
+            .map(|(_, trash)| trash.clone())
+    });
+    if !with_key.trash_paths.is_empty() {
+        return OperationRecord::Delete {
+            fs,
+            paths: with_key.paths,
+            names: with_key.names,
+            trash_paths: with_key.trash_paths,
+        };
+    }
+    // 鍵は無い（恒久削除・捕捉非対応の FS・捕捉に全部失敗した）。同一性が分かる分だけ記録し、
+    // それも分からなければ投入した全件へ戻す——材料の欠如は「消えなかった」ではない（#1757）。
+    let named = subset(&submitted, &submitted_names, |path| {
+        deleted.contains(path).then(PathBuf::new)
+    });
+    let (paths, names) = if named.paths.is_empty() {
+        (submitted, submitted_names)
+    } else {
+        (named.paths, named.names)
     };
     OperationRecord::Delete {
         fs,
-        paths: pd.paths,
-        names: pd.names,
-        trash_paths,
+        paths,
+        names,
+        trash_paths: Vec::new(),
     }
+}
+
+/// [`build_delete_record`] が投入項目を絞った結果。`trash_paths` は `paths` と同順・同数で、
+/// `pick` が `None` を返した項目は 3 つとも落ちる。
+struct DeleteSubset {
+    paths: Vec<PathBuf>,
+    names: Vec<String>,
+    trash_paths: Vec<PathBuf>,
+}
+
+/// 投入項目を `pick` が拾ったものだけへ絞る。**3 つの列を同じ 1 回の走査で作る**——別々に
+/// 作ると、片方を直したときにもう片方が取り残されて長さがずれる（#1727 の「対を数える」）。
+fn subset(
+    submitted: &[PathBuf],
+    names: &[String],
+    pick: impl Fn(&PathBuf) -> Option<PathBuf>,
+) -> DeleteSubset {
+    let mut out = DeleteSubset {
+        paths: Vec::new(),
+        names: Vec::new(),
+        trash_paths: Vec::new(),
+    };
+    for (path, name) in submitted.iter().zip(names) {
+        let Some(trash) = pick(path) else { continue };
+        out.paths.push(path.clone());
+        out.names.push(name.clone());
+        if !trash.as_os_str().is_empty() {
+            out.trash_paths.push(trash);
+        }
+    }
+    out
 }
 
 /// Redo（再適用）成功後にスタックへ戻すレコードを、再実行で捕捉した `undo_info` で更新する（#563）。
@@ -600,16 +690,32 @@ fn rebuild_redo_record(
 ) -> OperationRecord {
     match record {
         OperationRecord::Delete {
-            fs, paths, names, ..
-        } => build_delete_record(
-            PendingDelete {
-                // `Delete` レコードが在ること自体が「対象 FS は 1 つ」の証（#1757）。
-                fs: Some(fs),
-                paths,
-                names,
-            },
-            undo_info,
-        ),
+            fs,
+            paths,
+            names,
+            trash_paths,
+        } => {
+            // 実績が無ければ（通知を載せない経路）元のレコードを保つ。作り直すと
+            // `trash_paths` が空になり、まだ生きている Undo 対象を履歴から取りこぼす
+            // （`Create` と同じ守り）。
+            if undo_info.is_none() {
+                return OperationRecord::Delete {
+                    fs,
+                    paths,
+                    names,
+                    trash_paths,
+                };
+            }
+            build_delete_record(
+                PendingDelete {
+                    // `Delete` レコードが在ること自体が「対象 FS は 1 つ」の証（#1757）。
+                    fs: Some(fs),
+                    paths,
+                    names,
+                },
+                undo_info,
+            )
+        }
         OperationRecord::Create {
             fs,
             created,
@@ -1089,26 +1195,20 @@ impl UndoState {
                 }
             }
             JobHistoryContext::ForwardDelete(pd) => {
-                if success {
-                    // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
-                    // （`trash_paths` 空）を積む（厳密逆順を維持）。
+                // **成功・部分失敗のいずれでも、実際に消えた分を 1 バッチとして記録する**
+                // （#1764）。成功時のみ記録にすると、2 件中 1 件がロックで残った削除が履歴に
+                // 載らず、直後の `Z` が一つ前の無関係な操作を取り消す（#1720 / #1758 と同じ
+                // 失敗条件）。逆に全件を記録すると、消えなかった項目まで Redo で消してしまう。
+                //
+                // 転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）のと分かれるのは、
+                // **削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
+                // 1 件も消えなかった失敗は積まない（実変更が無いので履歴に載せる理由がない）。
+                // 空のレコードを積むと `Z` が「取り消せません」で 1 段消費し、その手前の操作へ
+                // 届かなくなる。成功は実績の有無に関わらず積む——通知を載せない経路でも
+                // 操作は起きている。
+                if success || deleted_something(&undo_info) {
                     self.undo_stack
                         .push(entry(build_delete_record(pd, undo_info)));
-                    self.redo_stack.clear();
-                } else if deleted_something(&undo_info) {
-                    // **失敗でも、消えたものがあれば履歴に載せる**（#1757）。複数 FS にまたがる
-                    // 削除は FS ごとに順に実行するので、グループ 1 が成功しグループ 2 が失敗する
-                    // ——実体が消えているのに何も積まないと、直後の `Z` が一つ前の無関係な操作を
-                    // 取り消す（#1720 と同じ失敗条件）。
-                    //
-                    // 積むのは `Opaque` で、可逆な部分レコードにはしない。`Delete` は
-                    // `paths` 全件を Redo で消し直す形なので、消えなかった項目まで巻き込む
-                    // ——「実績分だけを記録する」形（`build_duplicate_record` / #1427 と同型）へ
-                    // 直すのは #1764。転送の失敗経路が `Opaque` を積まない（古い Undo を塞がない）
-                    // のと分かれるのは、**削除は取り返しがつかない側**だから（#541 の柱 / #1758）。
-                    self.undo_stack.push(entry(OperationRecord::Opaque {
-                        op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
-                    }));
                     self.redo_stack.clear();
                 }
             }
@@ -1277,8 +1377,10 @@ impl UndoController {
             }
             None => {
                 let outcome = undo_info.map(|i| i.items.as_slice()).unwrap_or(&[]);
+                // 削除の実績（どれが消えたか）。転送は空のまま（あちらは `outcome` で足りる）。
+                let deleted = undo_info.map(|i| i.deleted_paths.as_slice()).unwrap_or(&[]);
                 let changes = plan
-                    .map(|p| p.resolve(&store, success, outcome))
+                    .map(|p| p.resolve(&store, success, outcome, deleted))
                     .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
                 (changes, changed)
@@ -1856,6 +1958,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -1944,65 +2047,169 @@ mod tests {
         );
     }
 
+    /// ごみ箱内パス（復元の鍵）を組む。`$R` 名だけ渡せば済むようにしてある。
+    fn trash(name: &str) -> PathBuf {
+        PathBuf::from(format!("C:\\$Recycle.Bin\\x\\{name}"))
+    }
+
+    /// 削除の完了通知を組む。`captured` は `(元パス, ごみ箱内の $R 名)`。
+    ///
+    /// `deleted_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
+    /// してある——ここを件数から導くと、テストの側で欠陥を再現できなくなる。
+    fn delete_info(captured: &[(&str, &str)]) -> TransferUndoInfo {
+        // 捕捉できたものは当然「消えたもの」でもある（材料と同一性は別の枠だが、
+        // ローカル FS の通常の削除では同じ集合になる）。
+        let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
+        TransferUndoInfo {
+            items: captured
+                .iter()
+                .map(|(src, name)| (PathBuf::from(src), trash(name)))
+                .collect(),
+            deleted_paths: deleted.iter().map(PathBuf::from).collect(),
+            // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            deleted_any: true,
+        }
+    }
+
+    /// **復元の材料を持たない FS**（捕捉非対応のクラウド・恒久削除）の完了通知。
+    /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
+    fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: Vec::new(),
+            deleted_paths: deleted.iter().map(PathBuf::from).collect(),
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            deleted_any: true,
+        }
+    }
+
+    /// 全件捕捉＋ローカル FS → trash_paths を載せた可逆 Delete（従来どおり）。
     #[test]
     fn build_delete_record_clean_capture_is_undoable() {
-        // 全件捕捉（clean）＋ローカル FS → trash_paths を載せた可逆 Delete。
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs.clone()),
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
         };
-        let info = TransferUndoInfo {
-            items: vec![(
-                PathBuf::from("C:\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
-            )],
-            clean: true,
-            overwrote: false,
-            move_source_retained: false,
-            deleted_any: false,
-        };
-        let rec = build_delete_record(pd, Some(info));
+        let rec = build_delete_record(pd, Some(delete_info(&[("C:\\a.txt", "$R1.txt")])));
         match &rec {
-            OperationRecord::Delete { trash_paths, .. } => {
-                assert_eq!(
-                    trash_paths,
-                    &vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")]
-                );
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(paths, &vec![PathBuf::from("C:\\a.txt")]);
+                assert_eq!(names, &vec!["a.txt".to_string()]);
+                assert_eq!(trash_paths, &vec![trash("$R1.txt")]);
             }
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
         assert!(rec.is_undoable());
     }
 
+    /// **部分的にしか消えなかった削除は、消えた分だけを可逆に記録する**（#1764）。
+    ///
+    /// 2 件選んで 1 件がロックで残ったとき、旧実装は全件を載せたうえで `trash_paths` を空に
+    /// していた＝消えた側も復元できず、`Z` は「取り消せません」で 1 段消費するだけだった。
+    /// `paths` / `names` も一緒に絞るのが要点——`trash_paths` だけ絞ると、Redo（再削除）が
+    /// **消えなかった項目まで**消しにいく（`build_duplicate_record` / #1427 と同型）。
     #[test]
-    fn build_delete_record_unclean_capture_is_not_undoable() {
-        // 一部恒久削除（clean=false）→ trash_paths 空・非可逆（厳密逆順は Delete 記録で維持）。
+    fn build_delete_record_records_only_what_was_actually_deleted() {
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs.clone()),
-            paths: vec![PathBuf::from("C:\\a.txt")],
-            names: vec!["a.txt".to_string()],
+            paths: vec![
+                PathBuf::from("C:\\gone.txt"),
+                PathBuf::from("C:\\locked.txt"),
+            ],
+            names: vec!["gone.txt".to_string(), "locked.txt".to_string()],
         };
-        let info = TransferUndoInfo {
-            items: vec![(
-                PathBuf::from("C:\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
-            )],
-            clean: false,
-            overwrote: false,
-            move_source_retained: false,
-            deleted_any: false,
+        // 捕捉できたのは 1 件だけ（もう 1 件はロックで残った）。
+        let rec = build_delete_record(pd, Some(delete_info(&[("C:\\gone.txt", "$R1.txt")])));
+        match &rec {
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(
+                    paths,
+                    &vec![PathBuf::from("C:\\gone.txt")],
+                    "残った側を Redo で巻き込まない"
+                );
+                assert_eq!(names, &vec!["gone.txt".to_string()]);
+                assert_eq!(trash_paths, &vec![trash("$R1.txt")]);
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable(), "消えた側は Z で戻せる");
+    }
+
+    /// **材料が無いことは「消えなかった」ではない**（#1757）。捕捉非対応の FS は成功しても
+    /// 実績が空なので、そこで実績分へ絞ると成功した削除が空のレコードになる。
+    ///
+    /// 同一性すら名指しできない（`deleted_paths` も空）ときは投入した全件を載せる。
+    #[test]
+    fn build_delete_record_without_material_keeps_every_submitted_path() {
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")],
+            names: vec!["a.txt".to_string(), "b.txt".to_string()],
         };
-        let rec = build_delete_record(pd, Some(info));
-        assert!(matches!(rec, OperationRecord::Delete { .. }));
+        let rec = build_delete_record(pd, Some(delete_info_without_material(&[])));
+        match &rec {
+            OperationRecord::Delete {
+                paths, trash_paths, ..
+            } => {
+                assert_eq!(paths.len(), 2, "材料が無いだけで消えている");
+                assert!(trash_paths.is_empty());
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(!rec.is_undoable(), "復元の鍵が無いので取り消せない");
+    }
+
+    /// **復元の鍵が無くても、同一性が分かれば実績分だけを記録する**（#1764 / PR#1776 レビュー）。
+    ///
+    /// 捕捉非対応の FS（クラウド・接続型）は 1 件ずつ消していくので途中で失敗しうる。鍵が
+    /// 無いことを理由に投入した全件へ戻すと、**残っている項目まで「消した」という記録**になり、
+    /// 履歴が実際の操作を表さなくなる。
+    #[test]
+    fn build_delete_record_without_material_still_narrows_to_what_was_deleted() {
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("C:\\gone.txt"), PathBuf::from("C:\\left.txt")],
+            names: vec!["gone.txt".to_string(), "left.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, Some(delete_info_without_material(&["C:\\gone.txt"])));
+        match &rec {
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(paths, &vec![PathBuf::from("C:\\gone.txt")]);
+                assert_eq!(names, &vec!["gone.txt".to_string()]);
+                assert!(trash_paths.is_empty(), "復元の鍵は無い");
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
         assert!(!rec.is_undoable());
     }
 
     #[test]
     fn build_delete_record_missing_info_is_not_undoable() {
-        // 捕捉情報なし（クラウド等）→ 非可逆 Delete。
+        // 捕捉情報なし（通知を載せない経路）→ 非可逆 Delete。
         let fs = local_fs();
         let pd = PendingDelete {
             fs: Some(fs),
@@ -2078,6 +2285,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: true,
+            deleted_paths: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2123,6 +2331,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: true,
+            deleted_paths: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2132,6 +2341,56 @@ mod tests {
             "捕捉できていなくても、消えたなら履歴に積む"
         );
         assert!(!s.undo_stack[0].is_undoable(), "積まれるが取り消せない");
+        assert!(
+            s.redo_stack.is_empty(),
+            "実変更があったので redo 系列は無効"
+        );
+    }
+
+    /// **グループ内で部分的に失敗した削除は、消えた分を可逆に積む**（#1764）。
+    ///
+    /// 2 件選んで 1 件がロックで残った削除は `Err` で返るが、もう 1 件はごみ箱にある。旧実装は
+    /// ここで何も積まず（`success` のときだけ積んでいた）、直後の `Z` が一つ前の無関係な操作を
+    /// 取り消した。#1757 で `Opaque` は積むようになったが、それだと**消えた側も戻せない**。
+    #[test]
+    fn a_partially_failed_delete_is_still_undoable_for_what_it_removed() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque().into());
+        let id = JobId::from_raw(1764);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardDelete(PendingDelete {
+                fs: Some(local_fs()),
+                paths: vec![
+                    PathBuf::from("C:\\gone.txt"),
+                    PathBuf::from("C:\\locked.txt"),
+                ],
+                names: vec!["gone.txt".to_string(), "locked.txt".to_string()],
+            }),
+        );
+
+        // 1 件だけ消えて（捕捉あり）、もう 1 件はロックで残った＝ジョブは Err。
+        assert!(s.apply_completion(
+            id,
+            false,
+            Some(delete_info(&[("C:\\gone.txt", "$R1.txt")])),
+            Vec::new()
+        ));
+        let record = &s.undo_stack.last().expect("消えた分は履歴に積む").record;
+        match record {
+            OperationRecord::Delete {
+                paths, trash_paths, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    &vec![PathBuf::from("C:\\gone.txt")],
+                    "Redo が残った側を巻き込まない"
+                );
+                assert_eq!(trash_paths.len(), 1);
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(record.is_undoable(), "消えた側は Z で戻せる");
         assert!(
             s.redo_stack.is_empty(),
             "実変更があったので redo 系列は無効"
@@ -2158,6 +2417,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2178,17 +2438,7 @@ mod tests {
             names: vec!["a.txt".to_string(), "報告書".to_string()],
         };
         // 実績（ごみ箱内パス）が載っていても、可逆な Delete へは倒さない。
-        let info = TransferUndoInfo {
-            items: vec![(
-                PathBuf::from("C:\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
-            )],
-            clean: true,
-            overwrote: false,
-            move_source_retained: false,
-            deleted_any: false,
-        };
-        let rec = build_delete_record(pd, Some(info));
+        let rec = build_delete_record(pd, Some(delete_info(&[("C:\\a.txt", "$R1.txt")])));
         assert!(
             matches!(
                 rec,
@@ -2224,6 +2474,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -2265,6 +2516,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -2343,6 +2595,8 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any,
+            // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
+            deleted_paths: Vec::new(),
         };
 
         // 1 件も消えていない失敗は積まない（実変更が無い）。
@@ -2412,6 +2666,7 @@ mod tests {
                 overwrote: false,
                 move_source_retained: false,
                 deleted_any: false,
+                deleted_paths: Vec::new(),
             }),
         );
 
@@ -2490,6 +2745,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -2800,6 +3056,7 @@ mod tests {
             overwrote: true,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -2913,6 +3170,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -3091,6 +3349,7 @@ mod tests {
         let info = TransferUndoInfo {
             move_source_retained: true,
             deleted_any: false,
+            deleted_paths: Vec::new(),
             ..clean_info()
         };
         assert!(build_partial_transfer_record(pending_copy(&fs, true), Some(info)).is_none());
@@ -3332,6 +3591,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
@@ -3872,6 +4132,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -4017,6 +4278,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -4063,6 +4325,7 @@ mod tests {
                 overwrote: false,
                 move_source_retained: false,
                 deleted_any: false,
+                deleted_paths: Vec::new(),
             }),
         );
         match &rec {
