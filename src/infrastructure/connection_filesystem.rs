@@ -193,7 +193,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        let mut deleted = 0usize;
+        let mut deleted: Vec<PathBuf> = Vec::new();
         let result = (|| -> Result<(), AppError> {
             let total = paths.len();
             for (i, path) in paths.iter().enumerate() {
@@ -202,12 +202,15 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 }
                 self.pool
                     .with_session_write(|s| self.pool.provider().delete_one(s, path))?;
-                deleted += 1;
+                deleted.push(path.clone());
                 self.emit_progress(progress_callback, path, i, total);
             }
             Ok(())
         })();
-        (DeleteOutcome::without_material(deleted, &result), result)
+        (
+            DeleteOutcome::without_material(paths, deleted, false, &result),
+            result,
+        )
     }
 
     /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。

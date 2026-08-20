@@ -717,7 +717,11 @@ impl WritableFileSystem for S3FileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        let mut deleted = 0usize;
+        // **トップレベルが消え切ったか**と**配下キーだけ消えたか**は別物（#1764）。前者は
+        // 履歴とタグ追従が「この項目に触ってよい」と読む同一性、後者は「何かは失われた」の印。
+        // 兼ねると、フォルダーの配下だけ消えた状態でそのフォルダーのタグまで落ちる。
+        let mut deleted: Vec<PathBuf> = Vec::new();
+        let mut destroyed = false;
         let result = (|| -> Result<(), AppError> {
             let total = paths.len();
             for (i, path) in paths.iter().enumerate() {
@@ -740,13 +744,18 @@ impl WritableFileSystem for S3FileSystem {
                     }
                     block_on_async(self.client.delete_object(bucket, target))??;
                     // 配下を 1 つでも消したら実体は変わっている（トップレベルが残っていても）。
-                    deleted += 1;
+                    destroyed = true;
                 }
                 emit_progress(progress_callback, &key_base_name(key), i, total);
+                // 配下を消し切ったのでこのトップレベル項目は消えた。
+                deleted.push(path.clone());
             }
             Ok(())
         })();
-        (DeleteOutcome::without_material(deleted, &result), result)
+        (
+            DeleteOutcome::without_material(paths, deleted, destroyed, &result),
+            result,
+        )
     }
     /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
     ///

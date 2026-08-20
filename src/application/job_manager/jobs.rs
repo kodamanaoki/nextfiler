@@ -103,6 +103,7 @@ impl TransferUndoAccumulator {
             overwrote: self.overwrote,
             move_source_retained: self.move_source_retained,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         });
     }
 }
@@ -329,6 +330,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         overwrote: false,
         move_source_retained: false,
         deleted_any: false,
+        deleted_paths: Vec::new(),
     });
 }
 
@@ -346,6 +348,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         overwrote: false,
         move_source_retained: false,
         deleted_any: false,
+        deleted_paths: Vec::new(),
     });
 }
 
@@ -526,6 +529,7 @@ impl FileJob for BatchRenameJob {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -617,10 +621,12 @@ impl FileJob for DeleteJob {
         // `trashed` と `deleted_any` は役割が違う（#1757）:
         //
         // - `trashed` … **復元の材料**。ごみ箱内パスを捕捉できるローカル FS だけが返す。
-        // - `deleted_any` … **実変更の印**。材料を持たない削除（恒久削除・捕捉非対応の FS）
-        //   でも立つ。「消えたか」を捕捉件数で測ると、成功したクラウド削除が
-        //   「何も起きなかった」に化ける。
+        // - `deleted` … **消えたものの同一性**。材料を持たない削除でも埋まり、履歴の絞り込みと
+        //   タグ追従がこれを読む。
+        // - `deleted_any` … **実変更の印**。同一性を名指しできない実変更でも立つ。「消えたか」を
+        //   捕捉件数で測ると、成功したクラウド削除が「何も起きなかった」に化ける。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut deleted_paths: Vec<PathBuf> = Vec::new();
         let mut deleted_any = false;
         let groups = group_by_src_fs(&self.items);
         // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
@@ -656,6 +662,7 @@ impl FileJob for DeleteJob {
                     )
                 };
                 deleted_any |= outcome.deleted_any;
+                deleted_paths.extend(outcome.deleted);
                 trashed.extend(outcome.trashed.into_iter().map(|t| (t.src, t.trash)));
                 group_result?;
             }
@@ -668,6 +675,7 @@ impl FileJob for DeleteJob {
             overwrote: false,
             move_source_retained: false,
             deleted_any,
+            deleted_paths,
         });
         result
     }
@@ -1029,6 +1037,7 @@ impl FileJob for DuplicateJob {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

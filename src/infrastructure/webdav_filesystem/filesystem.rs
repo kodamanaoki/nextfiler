@@ -551,7 +551,7 @@ impl WritableFileSystem for WebDavFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        let mut deleted = 0usize;
+        let mut deleted: Vec<PathBuf> = Vec::new();
         let result = (|| -> Result<(), AppError> {
             let total = paths.len();
             for (i, path) in paths.iter().enumerate() {
@@ -562,12 +562,15 @@ impl WritableFileSystem for WebDavFileSystem {
                 // コレクションの DELETE は配下ごと削除される（RFC 4918 §9.6）。種別は問わないので
                 // 事前の PROPFIND は要らない（#960）。
                 block_on_async(self.client.delete(&server_path))??;
-                deleted += 1;
+                deleted.push(path.clone());
                 emit_progress(progress_callback, path, i, total);
             }
             Ok(())
         })();
-        (DeleteOutcome::without_material(deleted, &result), result)
+        (
+            DeleteOutcome::without_material(paths, deleted, false, &result),
+            result,
+        )
     }
 
     /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。

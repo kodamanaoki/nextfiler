@@ -420,17 +420,18 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
     }
 
-    /// 戻り値は `(消せた件数, 結果)`（#1764）。1 件ずつ消していくので**途中で落ちても
-    /// そこまでは消えている**——`?` で抜けると実績が伝わらず、実体が消えたのに履歴へ
-    /// 何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。
+    /// 戻り値は `(消せたトップレベル項目, 結果)`（#1764）。1 件ずつ消していくので**途中で
+    /// 落ちてもそこまでは消えている**——`?` で抜けると実績が伝わらず、実体が消えたのに履歴へ
+    /// 何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。件数でなくパスを返すのは、
+    /// 消費者（履歴の絞り込み・タグ追従）が**どれが消えたか**を要るため。
     async fn delete_all(
         &self,
         paths: &[PathBuf],
         names: Option<&[String]>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> (usize, Result<(), AppError>) {
-        let mut deleted = 0usize;
+    ) -> (Vec<PathBuf>, Result<(), AppError>) {
+        let mut deleted: Vec<PathBuf> = Vec::new();
         let result = async {
             let token = self.get_token()?;
             let http = self.http(&token);
@@ -440,7 +441,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     return Err(AppError::OperationCancelled);
                 }
                 self.provider.delete_one(&http, path).await?;
-                deleted += 1;
+                deleted.push(path.clone());
                 let name = self.provider.item_name(path, names, i);
                 self.emit_progress(progress_callback, &name, i, total);
             }
@@ -932,7 +933,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         match block_on_async(self.delete_all(paths, names, progress_callback, cancellation_token)) {
             // ランタイムを起こせなかった＝1 件も消していない。
             Err(e) => (DeleteOutcome::none(), Err(e)),
-            Ok((deleted, result)) => (DeleteOutcome::without_material(deleted, &result), result),
+            Ok((deleted, result)) => (
+                DeleteOutcome::without_material(paths, deleted, false, &result),
+                result,
+            ),
         }
     }
 

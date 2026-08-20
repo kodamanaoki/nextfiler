@@ -846,14 +846,14 @@ impl WritableFileSystem for MockFileSystem {
         // モックはごみ箱内パスを持たないので空のまま（Undo 対象外）。
         let capture = *self.trash_capture.lock().unwrap();
         let mut trashed: Vec<TrashedItem> = Vec::new();
-        let mut deleted = 0usize;
+        let mut deleted: Vec<PathBuf> = Vec::new();
         let mut result = Ok(());
         for (i, path) in paths.iter().enumerate() {
             if let Some(err) = errors.get(path) {
                 result = Err(AppError::Unknown(err.clone().into()));
                 break;
             }
-            deleted += 1;
+            deleted.push(path.clone());
             if capture {
                 trashed.push(TrashedItem {
                     src: path.clone(),
@@ -862,15 +862,9 @@ impl WritableFileSystem for MockFileSystem {
             }
         }
         drop(errors);
-        report_item_progress(_progress, &paths[..deleted]);
-        (
-            DeleteOutcome {
-                trashed,
-                // `Ok` は全件消したという契約。`Err` でも消せた件数があれば実変更の印を立てる。
-                deleted_any: result.is_ok() || deleted > 0,
-            },
-            result,
-        )
+        report_item_progress(_progress, &paths[..deleted.len()]);
+        let outcome = DeleteOutcome::from_progress(paths, deleted, false, trashed, &result);
+        (outcome, result)
     }
 
     fn supports_permanent_delete(&self) -> bool {
@@ -928,17 +922,20 @@ impl WritableFileSystem for MockFileSystem {
         }
 
         let errors = self.errors.lock().unwrap();
-        let mut deleted = 0usize;
+        let mut deleted: Vec<PathBuf> = Vec::new();
         let mut result = Ok(());
         for path in paths {
             if let Some(err) = errors.get(path) {
                 result = Err(AppError::Unknown(err.clone().into()));
                 break;
             }
-            deleted += 1;
+            deleted.push(path.clone());
         }
         drop(errors);
-        (DeleteOutcome::without_material(deleted, &result), result)
+        (
+            DeleteOutcome::without_material(paths, deleted, false, &result),
+            result,
+        )
     }
 
     fn copy_items(

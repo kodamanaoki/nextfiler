@@ -1185,6 +1185,11 @@ fn a_delete_that_fails_midway_through_one_fs_still_reports_what_it_removed() {
         vec![&gone],
         "消えた側のごみ箱内パスが復元の材料として届く"
     );
+    assert_eq!(
+        undo.deleted_paths,
+        vec![gone],
+        "どれが消えたかも運ぶ（履歴の絞り込みとタグ追従がこれを読む）"
+    );
     assert!(undo.deleted_any, "実変更の印も立つ");
     assert!(undo.clean, "出所 FS は 1 つ（取りこぼしとは別の軸）");
 }
@@ -1203,7 +1208,7 @@ fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction()
 
     let job = DeleteJob {
         items: srcs(vec![
-            (gone, "gone".into(), fs.clone()),
+            (gone.clone(), "gone".into(), fs.clone()),
             (locked, "locked".into(), fs),
         ]),
         hwnd: None,
@@ -1219,6 +1224,11 @@ fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction()
         "1 件でも恒久削除できたなら「失った」と伝える"
     );
     assert!(undo.items.is_empty(), "恒久削除に復元の材料は無い");
+    assert_eq!(
+        undo.deleted_paths,
+        vec![gone],
+        "材料が無くても**どれが**消えたかは運ぶ（タグ追従がこれで絞る）"
+    );
 }
 
 /// 出所 FS が複数なら、**全件捕捉できても**可逆にしないこと（#1757）。

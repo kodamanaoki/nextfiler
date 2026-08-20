@@ -228,6 +228,19 @@ pub struct TransferUndoInfo {
     /// `apply_completion` の `ForwardTransfer` 腕が `items` / `overwrote` /
     /// `move_source_retained` から導く。
     pub deleted_any: bool,
+    /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
+    ///
+    /// [`deleted_any`](Self::deleted_any) が「何かは失われた」までしか言わないのに対し、
+    /// こちらは**どれが**を言う。消費者は 2 つ:
+    ///
+    /// - 履歴（`build_delete_record`）… 実績分だけのレコードにする。材料（ごみ箱内パス）を
+    ///   持たない FS でも、ここがあれば「投入した全件」へ戻さずに済む。
+    /// - タグ追従（`TagFollowPlan::Forget`）… 消えた項目の付与だけを落とす。全件成功に
+    ///   賭けて落とすと、**実体は在るのにタグだけ黙って消える**。
+    ///
+    /// **控えめであること**が枠の役目。名指しできないだけで消えたものは
+    /// [`deleted_any`](Self::deleted_any) が拾うので、迷ったらここへは載せない。
+    pub deleted_paths: Vec<PathBuf>,
 }
 
 pub trait FileOperationNotifier: Send + Sync {

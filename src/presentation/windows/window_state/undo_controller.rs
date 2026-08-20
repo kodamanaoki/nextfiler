@@ -572,7 +572,13 @@ fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
 }
 
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
-    let Some(fs) = pd.fs else {
+    // `pd.fs` を先に取り出すと以降 `pd` を借りられなくなるので、丸ごと分解しておく。
+    let PendingDelete {
+        fs,
+        paths: submitted,
+        names: submitted_names,
+    } = pd;
+    let Some(fs) = fs else {
         return OperationRecord::Opaque {
             op_type: crate::application::job_manager::file_op::DELETE_ITEMS,
         };
@@ -580,42 +586,89 @@ fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -
     // 復元の材料。出所 FS が 1 つ（`clean`）で、ごみ箱内パスを捕捉でき、かつ復元能力を持つ
     // FS のときだけ意味を持つ。`clean` を見るのは複数 FS を可逆にしないための二重ガード
     // （投入側の `pd.fs` と合わせて 2 か所。#1757）。
-    let captured: Vec<(PathBuf, PathBuf)> = match undo_info {
-        Some(info) if info.clean && fs.as_shell_actionable().is_some() => info.items,
-        _ => Vec::new(),
+    let restorable = fs.as_shell_actionable().is_some();
+    let (captured, deleted) = match undo_info {
+        Some(info) => {
+            let captured = if info.clean && restorable {
+                info.items
+            } else {
+                Vec::new()
+            };
+            (captured, info.deleted_paths)
+        }
+        None => (Vec::new(), Vec::new()),
     };
+
     // **実績分だけを記録する**（#1764。`build_duplicate_record` / #1427 と同型）。
     //
     // `paths` / `names` も一緒に絞るのが要点。`trash_paths` だけ絞ると、Redo（再削除）が
     // **消えなかった項目まで**消しにいく——記録は「この操作が実際にしたこと」でなければ、
     // 逆向きにも同じ向きにも正しく再生できない。
-    let mut paths = Vec::new();
-    let mut names = Vec::new();
-    let mut trash_paths = Vec::new();
-    for (path, name) in pd.paths.iter().zip(&pd.names) {
-        if let Some((_, trash)) = captured.iter().find(|(src, _)| src == path) {
-            paths.push(path.clone());
-            names.push(name.clone());
-            trash_paths.push(trash.clone());
-        }
-    }
-    if trash_paths.is_empty() {
-        // 材料が無い（恒久削除・捕捉非対応の FS・捕捉に全部失敗した）。**投入した全件**を
-        // 載せた記録のみのレコードにする。ここで実績分へ絞れないのは、材料の欠如が
-        // 「消えなかった」を意味しないから——絞ると成功したクラウド削除が空になる（#1757）。
+    //
+    // **絞る材料は 2 段ある。** 復元の鍵（`captured`）を持てるのはローカル FS だけだが、
+    // 「どれが消えたか」（`deleted`）は捕捉非対応の FS でも分かる。鍵で絞れないときに全件へ
+    // 戻すと、クラウドの部分失敗が「全部消した」という記録になる。
+    let with_key = subset(&submitted, &submitted_names, |path| {
+        captured
+            .iter()
+            .find(|(src, _)| src == path)
+            .map(|(_, trash)| trash.clone())
+    });
+    if !with_key.trash_paths.is_empty() {
         return OperationRecord::Delete {
             fs,
-            paths: pd.paths,
-            names: pd.names,
-            trash_paths: Vec::new(),
+            paths: with_key.paths,
+            names: with_key.names,
+            trash_paths: with_key.trash_paths,
         };
     }
+    // 鍵は無い（恒久削除・捕捉非対応の FS・捕捉に全部失敗した）。同一性が分かる分だけ記録し、
+    // それも分からなければ投入した全件へ戻す——材料の欠如は「消えなかった」ではない（#1757）。
+    let named = subset(&submitted, &submitted_names, |path| {
+        deleted.contains(path).then(PathBuf::new)
+    });
+    let (paths, names) = if named.paths.is_empty() {
+        (submitted, submitted_names)
+    } else {
+        (named.paths, named.names)
+    };
     OperationRecord::Delete {
         fs,
         paths,
         names,
-        trash_paths,
+        trash_paths: Vec::new(),
     }
+}
+
+/// [`build_delete_record`] が投入項目を絞った結果。`trash_paths` は `paths` と同順・同数で、
+/// `pick` が `None` を返した項目は 3 つとも落ちる。
+struct DeleteSubset {
+    paths: Vec<PathBuf>,
+    names: Vec<String>,
+    trash_paths: Vec<PathBuf>,
+}
+
+/// 投入項目を `pick` が拾ったものだけへ絞る。**3 つの列を同じ 1 回の走査で作る**——別々に
+/// 作ると、片方を直したときにもう片方が取り残されて長さがずれる（#1727 の「対を数える」）。
+fn subset(
+    submitted: &[PathBuf],
+    names: &[String],
+    pick: impl Fn(&PathBuf) -> Option<PathBuf>,
+) -> DeleteSubset {
+    let mut out = DeleteSubset {
+        paths: Vec::new(),
+        names: Vec::new(),
+        trash_paths: Vec::new(),
+    };
+    for (path, name) in submitted.iter().zip(names) {
+        let Some(trash) = pick(path) else { continue };
+        out.paths.push(path.clone());
+        out.names.push(name.clone());
+        if !trash.as_os_str().is_empty() {
+            out.trash_paths.push(trash);
+        }
+    }
+    out
 }
 
 /// Redo（再適用）成功後にスタックへ戻すレコードを、再実行で捕捉した `undo_info` で更新する（#563）。
@@ -1324,8 +1377,10 @@ impl UndoController {
             }
             None => {
                 let outcome = undo_info.map(|i| i.items.as_slice()).unwrap_or(&[]);
+                // 削除の実績（どれが消えたか）。転送は空のまま（あちらは `outcome` で足りる）。
+                let deleted = undo_info.map(|i| i.deleted_paths.as_slice()).unwrap_or(&[]);
                 let changes = plan
-                    .map(|p| p.resolve(&store, success, outcome))
+                    .map(|p| p.resolve(&store, success, outcome, deleted))
                     .unwrap_or_default();
                 let changed = tag_follow::apply_all(&store, &changes);
                 (changes, changed)
@@ -1903,6 +1958,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -2001,12 +2057,29 @@ mod tests {
     /// `deleted_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
     /// してある——ここを件数から導くと、テストの側で欠陥を再現できなくなる。
     fn delete_info(captured: &[(&str, &str)]) -> TransferUndoInfo {
+        // 捕捉できたものは当然「消えたもの」でもある（材料と同一性は別の枠だが、
+        // ローカル FS の通常の削除では同じ集合になる）。
+        let deleted: Vec<&str> = captured.iter().map(|(src, _)| *src).collect();
         TransferUndoInfo {
             items: captured
                 .iter()
                 .map(|(src, name)| (PathBuf::from(src), trash(name)))
                 .collect(),
+            deleted_paths: deleted.iter().map(PathBuf::from).collect(),
             // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
+            clean: true,
+            overwrote: false,
+            move_source_retained: false,
+            deleted_any: true,
+        }
+    }
+
+    /// **復元の材料を持たない FS**（捕捉非対応のクラウド・恒久削除）の完了通知。
+    /// 消えた同一性だけを載せる。`deleted` が空なら「何かは消えたがどれとは言えない」。
+    fn delete_info_without_material(deleted: &[&str]) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: Vec::new(),
+            deleted_paths: deleted.iter().map(PathBuf::from).collect(),
             clean: true,
             overwrote: false,
             move_source_retained: false,
@@ -2081,6 +2154,8 @@ mod tests {
 
     /// **材料が無いことは「消えなかった」ではない**（#1757）。捕捉非対応の FS は成功しても
     /// 実績が空なので、そこで実績分へ絞ると成功した削除が空のレコードになる。
+    ///
+    /// 同一性すら名指しできない（`deleted_paths` も空）ときは投入した全件を載せる。
     #[test]
     fn build_delete_record_without_material_keeps_every_submitted_path() {
         let fs = local_fs();
@@ -2089,7 +2164,7 @@ mod tests {
             paths: vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.txt")],
             names: vec!["a.txt".to_string(), "b.txt".to_string()],
         };
-        let rec = build_delete_record(pd, Some(delete_info(&[])));
+        let rec = build_delete_record(pd, Some(delete_info_without_material(&[])));
         match &rec {
             OperationRecord::Delete {
                 paths, trash_paths, ..
@@ -2100,6 +2175,36 @@ mod tests {
             other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
         }
         assert!(!rec.is_undoable(), "復元の鍵が無いので取り消せない");
+    }
+
+    /// **復元の鍵が無くても、同一性が分かれば実績分だけを記録する**（#1764 / PR#1776 レビュー）。
+    ///
+    /// 捕捉非対応の FS（クラウド・接続型）は 1 件ずつ消していくので途中で失敗しうる。鍵が
+    /// 無いことを理由に投入した全件へ戻すと、**残っている項目まで「消した」という記録**になり、
+    /// 履歴が実際の操作を表さなくなる。
+    #[test]
+    fn build_delete_record_without_material_still_narrows_to_what_was_deleted() {
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: Some(fs),
+            paths: vec![PathBuf::from("C:\\gone.txt"), PathBuf::from("C:\\left.txt")],
+            names: vec!["gone.txt".to_string(), "left.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, Some(delete_info_without_material(&["C:\\gone.txt"])));
+        match &rec {
+            OperationRecord::Delete {
+                paths,
+                names,
+                trash_paths,
+                ..
+            } => {
+                assert_eq!(paths, &vec![PathBuf::from("C:\\gone.txt")]);
+                assert_eq!(names, &vec!["gone.txt".to_string()]);
+                assert!(trash_paths.is_empty(), "復元の鍵は無い");
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(!rec.is_undoable());
     }
 
     #[test]
@@ -2180,6 +2285,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: true,
+            deleted_paths: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2225,6 +2331,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: true,
+            deleted_paths: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2310,6 +2417,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2366,6 +2474,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -2407,6 +2516,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -2485,6 +2595,8 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any,
+            // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
+            deleted_paths: Vec::new(),
         };
 
         // 1 件も消えていない失敗は積まない（実変更が無い）。
@@ -2554,6 +2666,7 @@ mod tests {
                 overwrote: false,
                 move_source_retained: false,
                 deleted_any: false,
+                deleted_paths: Vec::new(),
             }),
         );
 
@@ -2632,6 +2745,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -2942,6 +3056,7 @@ mod tests {
             overwrote: true,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -3055,6 +3170,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -3233,6 +3349,7 @@ mod tests {
         let info = TransferUndoInfo {
             move_source_retained: true,
             deleted_any: false,
+            deleted_paths: Vec::new(),
             ..clean_info()
         };
         assert!(build_partial_transfer_record(pending_copy(&fs, true), Some(info)).is_none());
@@ -3474,6 +3591,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
@@ -4014,6 +4132,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -4159,6 +4278,7 @@ mod tests {
             overwrote: false,
             move_source_retained: false,
             deleted_any: false,
+            deleted_paths: Vec::new(),
         }
     }
 
@@ -4205,6 +4325,7 @@ mod tests {
                 overwrote: false,
                 move_source_retained: false,
                 deleted_any: false,
+                deleted_paths: Vec::new(),
             }),
         );
         match &rec {
