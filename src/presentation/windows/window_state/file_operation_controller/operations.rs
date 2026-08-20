@@ -1,7 +1,7 @@
 use super::FileOperationController;
 use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
-use crate::application::job_manager::DuplicateNameResolveRequest;
+use crate::application::job_manager::{DuplicateNameResolveRequest, file_op};
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::drop_target::{
     DropEligibility, all_same_filesystem, evaluate_drop, is_redundant_transfer,
@@ -935,9 +935,16 @@ impl FileOperationController {
     /// （`CMIC_MASK_FLAG_NO_UI` を立てても抑止されない、実測）、重ねると同じ問いが 2 回になる。
     /// [`Self::handle_empty_recycle_bin`] と同じ扱い。
     ///
-    /// [取り消し](Self::submit_delete)の履歴には積まない（恒久削除で戻せない）。同期実行なのは
-    /// [`Self::handle_restore_items`] と同じ理由——シェルの確認がモーダルで出ている間、利用者は
-    /// 他の操作をしない。
+    /// 同期実行なのは [`Self::handle_restore_items`] と同じ理由——シェルの確認がモーダルで
+    /// 出ている間、利用者は他の操作をしない。
+    ///
+    /// [取り消し](Self::submit_delete)の履歴には**記録だけを積む**（恒久削除なので戻せない。
+    /// #1765）。積むのは実体が消えたと確かめられたときだけで、シェルの確認をキャンセルした
+    /// ときは積まない——キャンセルでも `InvokeCommand` は `Ok` を返すので、戻り値ではなく
+    /// 実績（[`DeleteOutcome::deleted_any`]）で決める。積まないと直後の `Z` が一つ前の
+    /// 無関係な操作を取り消し、積みすぎると何もしていない操作で `Z` が塞がれる。
+    ///
+    /// [`DeleteOutcome::deleted_any`]: crate::domain::file_system::DeleteOutcome::deleted_any
     fn delete_recycle_bin_selection(state: &mut WindowState, window: HWND) {
         let paths = Self::get_selected_paths(state);
         if paths.is_empty() {
@@ -949,17 +956,24 @@ impl FileOperationController {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
-        if let Some(shell_fs) = active_fs.as_shell_actionable()
-            && let Err(e) = shell_fs.delete_recycle_bin_items(&paths, Some(window.0 as isize))
-        {
-            let title = crate::fl!("error-title-with-op", opname = "delete-permanent");
-            crate::presentation::error_notification::ErrorPresenter::notify(
-                state.services.dialog_service.as_ref(),
-                state.ui.toast_manager.as_mut(),
-                Some(window),
-                &title,
-                &e,
-            );
+        if let Some(shell_fs) = active_fs.as_shell_actionable() {
+            let (outcome, result) =
+                shell_fs.delete_recycle_bin_items(&paths, Some(window.0 as isize));
+            // **記録はエラー通知より先**。通知はモーダルになりうるので、実績を先に確定させる
+            // （一部が見つからず `Err` でも、消えた分は履歴へ載せる。#1764 と同じ理由）。
+            if outcome.deleted_any {
+                UndoController::record_forward_opaque(state, file_op::DELETE_ITEMS);
+            }
+            if let Err(e) = result {
+                let title = crate::fl!("error-title-with-op", opname = "delete-permanent");
+                crate::presentation::error_notification::ErrorPresenter::notify(
+                    state.services.dialog_service.as_ref(),
+                    state.ui.toast_manager.as_mut(),
+                    Some(window),
+                    &title,
+                    &e,
+                );
+            }
         }
 
         // 同期実行の後始末（完了通知を持たない経路）。[`Self::handle_restore_items`] と同じ。
@@ -4072,19 +4086,28 @@ impl FileOperationController {
     /// 確認・進捗・完了音はシェルが出すので、アプリ側の確認ダイアログは重ねない。同期実行
     /// （UI スレッド）なのは、シェルの確認ダイアログがモーダルで出ている間ユーザーは他の
     /// 操作をしないため——ジョブへ載せると、確認ダイアログだけが別スレッドから浮く。
+    ///
+    /// ジョブを起こさない＝完了通知を持たないので、履歴への記録もここで積む（#1765）。
     pub fn handle_empty_recycle_bin(state: &mut WindowState, window: HWND) {
         let shell_fs = state.services.shell_fs.clone();
-        if let Some(shell) = shell_fs.as_shell_actionable()
-            && let Err(e) = shell.empty_recycle_bin(Some(window.0 as isize))
-        {
-            let title = crate::fl!("error-title-with-op", opname = "empty-recycle-bin");
-            crate::presentation::error_notification::ErrorPresenter::notify(
-                state.services.dialog_service.as_ref(),
-                state.ui.toast_manager.as_mut(),
-                Some(window),
-                &title,
-                &e,
-            );
+        if let Some(shell) = shell_fs.as_shell_actionable() {
+            let (outcome, result) = shell.empty_recycle_bin(Some(window.0 as isize));
+            // 恒久削除なので戻せない。実際に空にしたときだけ**記録だけを積む**（#1765）。
+            // `SHEmptyRecycleBin` はキャンセルでも `Ok` を返すため、戻り値ではなく実績で決める
+            // ——キャンセルでも積むと、何もしていない操作で `Z` が塞がれる。
+            if outcome.deleted_any {
+                UndoController::record_forward_opaque(state, file_op::DELETE_ITEMS);
+            }
+            if let Err(e) = result {
+                let title = crate::fl!("error-title-with-op", opname = "empty-recycle-bin");
+                crate::presentation::error_notification::ErrorPresenter::notify(
+                    state.services.dialog_service.as_ref(),
+                    state.ui.toast_manager.as_mut(),
+                    Some(window),
+                    &title,
+                    &e,
+                );
+            }
         }
 
         // 空にした後のごみ箱を開いたままにしない（同期実行なので完了通知は来ない）。
@@ -4704,6 +4727,138 @@ mod tests {
         }
     }
 
+    /// ごみ箱の項目を恒久削除したら、**取り消せない記録**が履歴に積まれること（#1765）。
+    ///
+    /// この経路はシェルの API を UI スレッドで直接呼ぶ＝ジョブを起こさないので、記録の規則を
+    /// 持つ `handle_completion` を通らない（#1758 の修正が効かない）。積まないと、直後の `Z` が
+    /// **一つ前の無関係な操作**を取り消す——取り返しのつかない削除ほど履歴を飛び越えさせては
+    /// いけない（#541 の柱）。
+    ///
+    /// **門番は投入側にも置く**（#1758 の教訓）。シェルの戻り値だけを見るテストにすると、
+    /// 「キャンセルでも積む」向きの退行を素通しする（下のキャンセルのテストと対で守る）。
+    #[test]
+    fn permanently_deleting_in_the_recycle_bin_records_an_unundoable_entry() {
+        for permanent in [false, true] {
+            let (mut state, dialogs, _fs) = recycle_bin_list_state(VirtualPath::Shell(
+                crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+            ));
+            dialogs.push_delete_confirm_result(true);
+            // 直前に Redo できる系列があった状態を作る。新しい前向き操作なので無効化される。
+            state.ui.undo.redo_stack.push(
+                crate::presentation::windows::window_state::undo_controller::OperationRecord::Opaque {
+                    op_type: file_op::COPY_ITEMS,
+                }
+                .into(),
+            );
+
+            if permanent {
+                FileOperationController::handle_delete_paths_permanently(
+                    &mut state,
+                    HWND(std::ptr::null_mut()),
+                );
+            } else {
+                FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+            }
+
+            assert_eq!(
+                state.ui.undo.undo_stack.len(),
+                1,
+                "permanent={permanent}: ごみ箱の恒久削除が履歴に載っていない"
+            );
+            assert!(
+                !state.ui.undo.undo_stack[0].is_undoable(),
+                "permanent={permanent}: 恒久削除は取り消せない記録でなければならない"
+            );
+            assert!(
+                state.ui.undo.redo_stack.is_empty(),
+                "permanent={permanent}: 新しい前向き操作なので redo 系列は無効化される"
+            );
+        }
+    }
+
+    /// シェルの確認を**キャンセル**したら履歴を汚さないこと（#1765）。
+    ///
+    /// `InvokeCommand` は「はい」でも「いいえ」でも `Ok` を返す（実測）ので、戻り値だけを見て
+    /// 積むと**何もしていない操作で `Z` が塞がれる**——「取り消せません」と言われるのに、
+    /// そもそも何も起きていない。判断は実績（消えたことを実体で確かめた結果）で行う。
+    #[test]
+    fn a_cancelled_recycle_bin_delete_leaves_the_history_alone() {
+        use crate::tests::mocks::MockFileSystem;
+
+        let (mut state, dialogs, fs) = recycle_bin_list_state_with_fs(
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()),
+            std::sync::Arc::new(
+                MockFileSystem::new(vec![])
+                    .shell_actionable()
+                    .shell_delete_cancelled(),
+            ),
+        );
+        dialogs.push_delete_confirm_result(true);
+
+        FileOperationController::handle_delete_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            fs.get_calls()
+                .contains(&crate::tests::mocks::CallLog::RecycleBinDelete(vec![
+                    PathBuf::from(RECYCLED_ITEM)
+                ])),
+            "シェルの削除自体は呼ばれている（キャンセルは戻り値に出ない）"
+        );
+        assert!(
+            state.ui.undo.undo_stack.is_empty(),
+            "何も消えていないのに履歴が積まれている（次の Z が「取り消せません」で塞がる）"
+        );
+    }
+
+    /// ごみ箱を空にしたら記録が積まれ、キャンセルなら積まれないこと（#1765）。
+    ///
+    /// `SHEmptyRecycleBin` はキャンセルを `HRESULT_FROM_WIN32(ERROR_CANCELLED)` で返すが、
+    /// 実装はそれを成功に畳む（キャンセルのたびにエラーモーダルが出るのを避けるため, #1326）。
+    /// **畳む前に実績へ落としておかないと、この 2 つを区別する材料がここには残らない。**
+    #[test]
+    fn emptying_the_recycle_bin_records_only_when_it_actually_emptied() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
+        use crate::tests::mocks::{CallLog, MockFileSystem};
+
+        for cancelled in [false, true] {
+            let current = std::sync::Arc::new(MockFileSystem::new(vec!["C:\\"]));
+            let mut state = create_test_state_with_fs(current);
+            let shell = MockFileSystem::new(vec![]).shell_actionable();
+            let shell = std::sync::Arc::new(if cancelled {
+                shell.shell_delete_cancelled()
+            } else {
+                shell
+            });
+            state.services.shell_fs = shell.clone();
+
+            FileOperationController::handle_empty_recycle_bin(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+            );
+
+            assert!(
+                shell.get_calls().contains(&CallLog::EmptyRecycleBin),
+                "cancelled={cancelled}: シェルへ届いていない"
+            );
+            if cancelled {
+                assert!(
+                    state.ui.undo.undo_stack.is_empty(),
+                    "キャンセルしたのに履歴が積まれている"
+                );
+            } else {
+                assert_eq!(
+                    state.ui.undo.undo_stack.len(),
+                    1,
+                    "空にしたのに履歴へ載っていない（直後の Z が一つ前の操作を取り消す）"
+                );
+                assert!(
+                    !state.ui.undo.undo_stack[0].is_undoable(),
+                    "ごみ箱を空にする操作は取り消せない"
+                );
+            }
+        }
+    }
+
     /// ごみ箱を**基点にした検索結果**（#1586）でも同じ経路に乗ること（#1600）。
     ///
     /// 検索結果の行が持つのは `C:\$Recycle.Bin\…` というローカルの物理パスなので、**項目側からは
@@ -4795,12 +4950,29 @@ mod tests {
         std::sync::Arc<crate::tests::mocks::MockDialogService>,
         std::sync::Arc<crate::tests::mocks::MockFileSystem>,
     ) {
+        use crate::tests::mocks::MockFileSystem;
+
+        recycle_bin_list_state_with_fs(
+            current,
+            std::sync::Arc::new(MockFileSystem::new(vec![]).shell_actionable()),
+        )
+    }
+
+    /// [`recycle_bin_list_state`] の、ごみ箱の FS を差し替えられる版（#1765）。
+    ///
+    /// シェルの確認をキャンセルした状態（`Ok` だが実体は 1 件も消えていない）を作るのに使う。
+    fn recycle_bin_list_state_with_fs(
+        current: VirtualPath,
+        fs: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+    ) -> (
+        WindowState,
+        std::sync::Arc<crate::tests::mocks::MockDialogService>,
+        std::sync::Arc<crate::tests::mocks::MockFileSystem>,
+    ) {
         use crate::application::item_model::FileItemModel;
         use crate::presentation::components::specs::ListViewOperation;
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
-        use crate::tests::mocks::MockFileSystem;
 
-        let fs = std::sync::Arc::new(MockFileSystem::new(vec![]).shell_actionable());
         let (mut state, dialogs) = create_test_state_observing_dialogs(fs.clone());
 
         let items = vec![crate::domain::FileItem::new(

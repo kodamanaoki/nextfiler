@@ -16,6 +16,9 @@ pub mod crud;
 pub mod progress_sink;
 pub mod query;
 pub mod shell_action;
+// ごみ箱の `delete` verb を実際に実行して測るライブ検証（`#[ignore]`、CI 非対象。#1765）。
+#[cfg(test)]
+mod shell_action_delete_probe;
 pub mod total_bytes;
 pub mod transfer;
 pub mod validation;
@@ -222,7 +225,7 @@ impl ShellActionFileSystem for LocalFileSystem {
         shell_action::restore_all_items(window)
     }
 
-    fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError> {
+    fn empty_recycle_bin(&self, window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
         shell_action::empty_recycle_bin(window)
     }
 
@@ -230,7 +233,7 @@ impl ShellActionFileSystem for LocalFileSystem {
         &self,
         paths: &[PathBuf],
         window: Option<isize>,
-    ) -> Result<(), AppError> {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         // 復元と同じく純粋なパスベース処理で、`ShellFileSystem` と共有する（#1600）。
         shell_action::delete_recycle_bin_items(paths, window)
     }

@@ -1,4 +1,5 @@
 use crate::domain::error::AppError;
+use crate::domain::file_system::DeleteOutcome;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
@@ -50,7 +51,7 @@ pub(crate) fn restore_items(
         .unwrap_or(HWND(std::ptr::null_mut()));
 
     let (matched, missing) = match_recycle_bin_items(trash_paths)?;
-    for child in &matched {
+    for child in &matched.items {
         invoke_undelete(child, hwnd)?;
     }
 
@@ -72,27 +73,67 @@ pub(crate) fn restore_items(
 pub(crate) fn delete_recycle_bin_items(
     trash_paths: &[PathBuf],
     window: Option<isize>,
-) -> Result<(), AppError> {
+) -> (DeleteOutcome, Result<(), AppError>) {
     if trash_paths.is_empty() {
-        return Ok(());
+        return (DeleteOutcome::none(), Ok(()));
     }
     let hwnd = window
         .map(|w| HWND(w as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
 
-    let (matched, missing) = match_recycle_bin_items(trash_paths)?;
+    let (matched, missing) = match match_recycle_bin_items(trash_paths) {
+        Ok(v) => v,
+        Err(e) => return (DeleteOutcome::none(), Err(e)),
+    };
+    let mut result = Ok(());
     if !matched.is_empty() {
-        invoke_delete(&matched, hwnd)?;
+        result = invoke_delete(&matched.items, hwnd);
     }
 
-    // 見つからなかった項目だけを失敗として返す。**シェルの確認で「いいえ」を選んだ場合は
-    // ここに現れない**——その選択でも `InvokeCommand` は `Ok` を返し、消えたかどうかは戻り値に
-    // 出ない（実測）。再列挙して残っている件数を失敗として数える形にすると、キャンセルのたびに
-    // エラーが出ることになるので取らない。
-    if missing > 0 {
-        return Err(AppError::RecycleBinDeleteFailed(missing));
+    // **実績は戻り値ではなく実体で測る**（#1765）。シェルの確認で「いいえ」を選んでも
+    // `InvokeCommand` は `Ok` を返すので、戻り値からキャンセルと成功は区別できない（実測）。
+    // 見るのは**突き合わせた項目だけ**——見つからなかった項目はこの呼び出しが消したものでは
+    // ないので、その不在を実績に数えると「他のアプリが先に消していた」が自分の実績に化ける。
+    //
+    // 再列挙ではなく `paths.len()` 回の存在確認にするのは、ごみ箱の列挙が実測 8170 件で
+    // 数百 ms〜秒かかるため（#1571）。ここは UI スレッドの同期経路。
+    let outcome = probe_delete_outcome(&matched.paths);
+
+    // 見つからなかった項目だけを失敗として返す。verb 自体の失敗はそちらを優先する。
+    if result.is_ok() && missing > 0 {
+        result = Err(AppError::RecycleBinDeleteFailed(missing));
     }
-    Ok(())
+    (outcome, result)
+}
+
+/// 消えたことを**実際に確かめて**削除の実績を組む（#1765）。
+///
+/// [`DeleteOutcome::from_progress`] の「`Ok` はそのグループの全件」という規則がここでは
+/// 成り立たない——シェルはキャンセルでも `Ok` を返すため。3 つの枠の意味は
+/// [`DeleteOutcome`] のとおりで、`trashed`（復元の材料）は恒久削除なので常に空:
+///
+/// - `deleted` … **消えたと確かに言える**もの。存在確認が「無い」と答えたものだけを載せる。
+/// - `deleted_any` … **実変更の印**。確認そのものに失敗した項目があれば、名指しできなくても
+///   立てる（消えているかもしれないものを「何も起きなかった」に畳むと、直後の Undo が
+///   一つ前の無関係な操作を取り消す）。
+fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
+    let mut deleted = Vec::new();
+    let mut unknown = false;
+    for path in paths {
+        match path.try_exists() {
+            Ok(false) => deleted.push(path.clone()),
+            Ok(true) => {}
+            Err(e) => {
+                log::warn!("削除の実績を確認できませんでした（{}）: {e}", path.display());
+                unknown = true;
+            }
+        }
+    }
+    DeleteOutcome {
+        trashed: Vec::new(),
+        deleted_any: unknown || !deleted.is_empty(),
+        deleted,
+    }
 }
 
 /// 実体パス群に対応する**ごみ箱名前空間項目**を集める（復元 #1326 と恒久削除 #1600 で共有）。
@@ -105,14 +146,16 @@ pub(crate) fn delete_recycle_bin_items(
 /// 列挙は先に全件済ませる（#1326）。以前は「対象が揃った時点で `Next` をやめる」形だったが、
 /// `undelete` は列挙中のごみ箱の中身を書き換えるため、列挙子を進めながら復元していた。
 /// 重い `GetDisplayName` はこのループ内なので、早期打ち切りは実質そのまま効く。
-fn match_recycle_bin_items(trash_paths: &[PathBuf]) -> Result<(Vec<IShellItem>, usize), AppError> {
-    // 残り対象（小文字化した実体パス）。名前空間項目にマッチしたら除去する。
-    let mut remaining: Vec<String> = trash_paths
+fn match_recycle_bin_items(
+    trash_paths: &[PathBuf],
+) -> Result<(MatchedRecycleBinItems, usize), AppError> {
+    // 残り対象（小文字化した実体パス, 元のパス）。名前空間項目にマッチしたら除去する。
+    let mut remaining: Vec<(String, PathBuf)> = trash_paths
         .iter()
-        .map(|p| p.to_string_lossy().to_lowercase())
+        .map(|p| (p.to_string_lossy().to_lowercase(), p.clone()))
         .collect();
 
-    let mut matched = Vec::with_capacity(trash_paths.len());
+    let mut matched = MatchedRecycleBinItems::with_capacity(trash_paths.len());
     for child in enumerate_recycle_bin()? {
         if remaining.is_empty() {
             break;
@@ -121,12 +164,36 @@ fn match_recycle_bin_items(trash_paths: &[PathBuf]) -> Result<(Vec<IShellItem>, 
         // FILESYSPATH と DESKTOPABSOLUTEPARSING のいずれかが実体パスを返すため両方を見る。
         let fkey = display_name(&child, SIGDN_FILESYSPATH).to_lowercase();
         let pkey = display_name(&child, SIGDN_DESKTOPABSOLUTEPARSING).to_lowercase();
-        if let Some(pos) = remaining.iter().position(|t| *t == fkey || *t == pkey) {
-            matched.push(child);
-            remaining.swap_remove(pos);
+        if let Some(pos) = remaining.iter().position(|(t, _)| *t == fkey || *t == pkey) {
+            matched.items.push(child);
+            matched.paths.push(remaining.swap_remove(pos).1);
         }
     }
     Ok((matched, remaining.len()))
+}
+
+/// 突き合わせで見つかったごみ箱名前空間項目と、**それに対応する実体パス**。
+///
+/// パスを併せて持つのは、恒久削除の実績を実体の存在で測るため（#1765）。名前空間項目
+/// （`IShellItem`）からは消えたかどうかを問い合わせられない——削除後の `GetDisplayName` は
+/// 成功しうるし、突き合わせに使った実体パスのほうが「消えたか」を直接表す。
+struct MatchedRecycleBinItems {
+    items: Vec<IShellItem>,
+    /// `items` と**同じ順序・同じ長さ**の実体パス（`C:\$Recycle.Bin\…\$R…`）。
+    paths: Vec<PathBuf>,
+}
+
+impl MatchedRecycleBinItems {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(capacity),
+            paths: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
 }
 
 /// ごみ箱の全項目を元のパスへ復元する（#1326）。
@@ -165,21 +232,44 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
 ///
 /// `pszrootpath` に `None` を渡すと**全ドライブ**のごみ箱が対象になる。Explorer の
 /// 「ごみ箱を空にする」と同じ挙動で、ドライブごとに分けて空にする UI は持たない。
-pub(crate) fn empty_recycle_bin(window: Option<isize>) -> Result<(), AppError> {
+///
+/// **実績（[`DeleteOutcome`]）を `Result` と別に返す**（#1765）。キャンセルは失敗ではないので
+/// `Ok` のまま返すが、履歴に積んではいけない——キャンセルでも積むと「何もしていない操作」で
+/// `Z` が塞がれる。ここが両者を分ける唯一の場所なので、成功に畳む前に印を落とさない。
+///
+/// 実績に載るのは [`DeleteOutcome::deleted_any`] だけ。この API は何を消したかを返さないので、
+/// 名指しできるもの（`deleted`）は無い。
+///
+/// なお**ごみ箱が元から空だったときにこの API が何を返すかは未確認**（開発機のごみ箱を空に
+/// しないと測れない）。`S_OK` なら「消した」として扱うため、その場合だけ空振りで記録が
+/// 1 件積まれうる。
+pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
     let hwnd = window.map(|w| HWND(w as *mut _));
 
     // SAFETY: `hwnd` は呼び出し元のウィンドウか None。`pszrootpath` に PCWSTR::null() を渡すのは
     //         「全ドライブ」を意味する正規の指定（ドキュメント通り）。この API は同期実行で、
     //         確認ダイアログを自前で出すため UI スレッドから呼ぶ。
     match unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0) } {
-        Ok(()) => Ok(()),
+        Ok(()) => (
+            DeleteOutcome {
+                deleted_any: true,
+                ..DeleteOutcome::none()
+            },
+            Ok(()),
+        ),
         // 確認ダイアログで「いいえ」を選んだだけ。**失敗ではない**ので通知もしない
         // （ここを素通しにすると、キャンセルするたび「入出力エラー」のモーダルが出る）。
-        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => Ok(()),
-        Err(e) => Err(AppError::Io(std::io::Error::other(format!(
-            "Failed to empty Recycle Bin: {}",
-            e
-        )))),
+        // 実体は 1 件も失われていないので、実績も立てない。
+        Err(e) if e.code() == HRESULT_FROM_WIN32_ERROR_CANCELLED => {
+            (DeleteOutcome::none(), Ok(()))
+        }
+        Err(e) => (
+            DeleteOutcome::none(),
+            Err(AppError::Io(std::io::Error::other(format!(
+                "Failed to empty Recycle Bin: {}",
+                e
+            )))),
+        ),
     }
 }
 
@@ -464,6 +554,50 @@ fn shell_execute(
     Ok(())
 }
 
+/// 削除の実績を実体で測る規則のテスト（#1765）。シェルを起こさずに固定できる部分。
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// 消えたものだけが `deleted` に載り、1 件でも消えていれば印が立つ。
+    ///
+    /// **残っている項目を `deleted` に載せてはいけない**——シェルの確認をキャンセルすると全件
+    /// 残るので、そこで印が立つと「何もしていない操作」で `Z` が塞がれる。
+    #[test]
+    fn only_the_vanished_paths_are_counted_as_deleted() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let gone = dir.path().join("$RGONE.txt");
+        let left = dir.path().join("$RLEFT.txt");
+        std::fs::write(&left, b"x").expect("write");
+
+        let all_gone = probe_delete_outcome(std::slice::from_ref(&gone));
+        assert_eq!(all_gone.deleted, vec![gone.clone()]);
+        assert!(all_gone.deleted_any, "消えていれば印が立つ");
+        assert!(all_gone.trashed.is_empty(), "恒久削除に復元の材料は無い");
+
+        let cancelled = probe_delete_outcome(std::slice::from_ref(&left));
+        assert!(
+            cancelled.deleted.is_empty() && !cancelled.deleted_any,
+            "全部残っているなら実績は無い（キャンセル相当）"
+        );
+
+        let partial = probe_delete_outcome(&[gone.clone(), left.clone()]);
+        assert_eq!(
+            partial.deleted,
+            vec![gone],
+            "残った項目を消えたことにしてはいけない"
+        );
+        assert!(partial.deleted_any, "1 件でも消えていれば印は立つ");
+    }
+
+    /// 対象が空（突き合わせで 1 件も見つからなかった）なら実績も空。
+    #[test]
+    fn nothing_matched_means_no_outcome() {
+        let outcome = probe_delete_outcome(&[]);
+        assert_eq!(outcome, DeleteOutcome::none());
+    }
+}
+
 /// 実際のごみ箱名前空間を叩くテスト（#1600）。
 ///
 /// ここで固定するのは**このモジュールが名前で呼んでいる verb が実在するか**という前提。
@@ -555,7 +689,7 @@ mod live_shell_tests {
 
         let (matched, missing) = match_recycle_bin_items(&trash_paths).expect("ごみ箱を列挙できる");
         assert_eq!(missing, 0, "送ったばかりの項目がごみ箱で見つからない");
-        let verbs = canonical_verbs(&matched[0]);
+        let verbs = canonical_verbs(&matched.items[0]);
 
         // **実装が渡す定数そのもの**と突き合わせる。ここで文字列リテラルを書き直すと、
         // 実装の綴りを変えてもテストは緑のままになる。

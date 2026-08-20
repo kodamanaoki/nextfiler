@@ -1339,6 +1339,23 @@ impl UndoController {
         }
     }
 
+    /// 完了通知を持たない**同期実行**の前向き操作を `Opaque` として記録する（#1765）。
+    ///
+    /// ごみ箱の項目の恒久削除（#1600）と「ごみ箱を空にする」（#1326）はシェルの API を UI
+    /// スレッドで直接呼ぶ——シェルの確認がモーダルで出ている間、利用者は他の操作をしない——
+    /// のでジョブを起こさず、[`Self::handle_completion`] を通らない。記録の規則
+    /// （[`Self::is_recordable_mutation`]）は完了通知の側にあるため、**この経路は自分で積む
+    /// しかない**。積まなければ、取り返しのつかない削除の直後の `Z` が一つ前の無関係な操作を
+    /// 取り消す（#541 の柱・#1758 と同じ失敗）。
+    ///
+    /// 呼ぶのは**実体が失われたと確かめたときだけ**。シェルの確認をキャンセルしても `Ok` が
+    /// 返るので、戻り値ではなく実績（[`DeleteOutcome::deleted_any`]）で決める。
+    ///
+    /// [`DeleteOutcome::deleted_any`]: crate::domain::file_system::DeleteOutcome::deleted_any
+    pub fn record_forward_opaque(state: &mut WindowState, op_type: usize) {
+        state.ui.undo.record_opaque(op_type);
+    }
+
     /// 完了したジョブのタグ追従を確定してストアへ当て、前向きの記録に載せる分を返す（#1319）。
     ///
     /// 向きは履歴文脈が決める:

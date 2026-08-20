@@ -3,7 +3,8 @@
 use crate::domain::{
     error::AppError,
     file_system::{
-        FileItem, FileSystem, FileType, ListingSink, SearchableFileSystem, ShellActionFileSystem,
+        DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, SearchableFileSystem,
+        ShellActionFileSystem,
     },
     virtual_path::{SearchQuery, is_recycle_bin_root_parsing_name},
 };
@@ -745,7 +746,7 @@ impl ShellActionFileSystem for ShellFileSystem {
         crate::infrastructure::local_filesystem::shell_action::restore_all_items(window)
     }
 
-    fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError> {
+    fn empty_recycle_bin(&self, window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
         crate::infrastructure::local_filesystem::shell_action::empty_recycle_bin(window)
     }
 
@@ -753,7 +754,7 @@ impl ShellActionFileSystem for ShellFileSystem {
         &self,
         paths: &[PathBuf],
         window: Option<isize>,
-    ) -> Result<(), AppError> {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の delete verb, #1600）。
         crate::infrastructure::local_filesystem::shell_action::delete_recycle_bin_items(
             paths, window,

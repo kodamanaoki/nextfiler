@@ -53,6 +53,10 @@ pub struct MockFileSystem {
     /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
     /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
     pub shell_actionable: bool,
+    /// When true, ごみ箱の恒久削除（`empty_recycle_bin` / `delete_recycle_bin_items`）が
+    /// **実体を 1 件も消さずに `Ok` で返る**（#1765）。実機ではシェルの確認ダイアログを
+    /// 「いいえ」で閉じたときがこれで、戻り値からは成功と区別できない。
+    pub shell_delete_cancelled: bool,
     /// When true, `as_web_openable()` returns `Some(self)`（クラウド相当、#857）。
     /// `document_url()` / `browser_url()` は対応するマップに登録が無ければ
     /// `PathNotFound` を返す。
@@ -230,6 +234,7 @@ impl MockFileSystem {
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
             shell_actionable: false,
+            shell_delete_cancelled: false,
             web_openable: false,
             document_urls: Arc::new(Mutex::new(HashMap::new())),
             browser_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -287,6 +292,13 @@ impl MockFileSystem {
     /// `as_shell_actionable()` が `Some` を返す（ローカル FS 相当）モックにする。
     pub fn shell_actionable(mut self) -> Self {
         self.shell_actionable = true;
+        self
+    }
+
+    /// ごみ箱の恒久削除が**キャンセルされた**（`Ok` だが実体は 1 件も消えていない）モックに
+    /// する（#1765）。シェルの確認ダイアログを「いいえ」で閉じた状態に相当する。
+    pub fn shell_delete_cancelled(mut self) -> Self {
+        self.shell_delete_cancelled = true;
         self
     }
 
@@ -685,21 +697,35 @@ impl ShellActionFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn empty_recycle_bin(&self, _window: Option<isize>) -> Result<(), AppError> {
+    fn empty_recycle_bin(&self, _window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::EmptyRecycleBin);
-        Ok(())
+        // 対象を名指ししない操作なので、実績に載るのは印だけ（#1765）。
+        let outcome = DeleteOutcome {
+            deleted_any: !self.shell_delete_cancelled,
+            ..DeleteOutcome::none()
+        };
+        (outcome, Ok(()))
     }
 
     fn delete_recycle_bin_items(
         &self,
         paths: &[PathBuf],
         _window: Option<isize>,
-    ) -> Result<(), AppError> {
+    ) -> (DeleteOutcome, Result<(), AppError>) {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::RecycleBinDelete(paths.to_vec()));
-        Ok(())
+        let outcome = if self.shell_delete_cancelled {
+            DeleteOutcome::none()
+        } else {
+            DeleteOutcome {
+                deleted: paths.to_vec(),
+                deleted_any: true,
+                ..DeleteOutcome::none()
+            }
+        };
+        (outcome, Ok(()))
     }
 }
 

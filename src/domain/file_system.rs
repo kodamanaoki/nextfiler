@@ -1009,7 +1009,16 @@ pub trait ShellActionFileSystem: Send + Sync {
     ///
     /// 恒久削除だがアプリ側では確認しない。シェルが件数入りの確認ダイアログと進捗表示を
     /// 出すため、自前の確認を重ねると同じ問いを 2 回することになる。
-    fn empty_recycle_bin(&self, window: Option<isize>) -> Result<(), AppError>;
+    ///
+    /// **実績を [`DeleteOutcome`] で別に返す**（#1765）。この経路はジョブを起こさない同期実行で
+    /// 完了通知を持たないため、履歴へ積むかどうかはここで返す実績だけが決める。シェルの確認を
+    /// キャンセルしても `Ok` が返る（`SHEmptyRecycleBin` は
+    /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` を返し、実装がそれを成功として畳む）ので、
+    /// **`Result` だけを見ると「何もしていない操作」で `Z` が塞がれる**。
+    ///
+    /// 返る実績のうち意味があるのは [`DeleteOutcome::deleted_any`] だけ——対象を名指ししない
+    /// 操作なので [`deleted`](DeleteOutcome::deleted) は常に空になる。
+    fn empty_recycle_bin(&self, window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>);
 
     /// ごみ箱内の**選択項目**を恒久削除します（シェルの `delete` verb, #1600）。
     ///
@@ -1030,11 +1039,17 @@ pub trait ShellActionFileSystem: Send + Sync {
     /// そのダイアログは「はい」でも「いいえ」でも `InvokeCommand` が `Ok` を返すため、
     /// **戻り値からキャンセルと成功は区別できない**。`Err` になるのは verb の実行自体に
     /// 失敗したとき、および `paths` の一部がごみ箱に見つからなかったときだけ。
+    ///
+    /// だから**実績は戻り値ではなく実体を見て決める**（#1765）。`InvokeCommand` は同期で、
+    /// 返った時点で消えた項目の実体（`C:\$Recycle.Bin\…\$R…`）は既に無い（実測）。
+    /// [`DeleteOutcome`] を `Result` と**別枠で**返すのは、一部がごみ箱に見つからず `Err` に
+    /// なるときでも、消えた分の実績が呼び出し側へ届かなければならないため（#1764 と同じ理由。
+    /// 届かないと直後の Undo が一つ前の無関係な操作を取り消す）。
     fn delete_recycle_bin_items(
         &self,
         paths: &[PathBuf],
         window: Option<isize>,
-    ) -> Result<(), AppError>;
+    ) -> (DeleteOutcome, Result<(), AppError>);
 }
 
 /// ファイルを外部アプリ／ブラウザーで開くための Web URL を提供する能力（#857 / #858）。
