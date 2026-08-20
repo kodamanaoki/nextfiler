@@ -127,6 +127,11 @@ impl ListingSink for FilteringSink<'_, '_> {
 /// [`SearchMatcher::required_tags`] で渡すところまでを担う（`content` と同じ分担）。
 struct TagCondition {
     store: Arc<dyn TagStore>,
+    /// この行が並んでいる一覧のロケーション（`search://{base}?…`）。
+    ///
+    /// キーの導出を**一覧のバッジと同じ関数**（`item_identity_key`）へ通すために持つ。
+    /// 行が持つ `path` は基底 FS の境界パスなので、基点を知らないと復元できない（#1774）。
+    listing: VirtualPath,
     /// AND の各要素が OR のタグ名（小文字化済み）。
     groups: Vec<Vec<String>>,
 }
@@ -135,9 +140,10 @@ impl TagCondition {
     /// 条件と付与表が揃っているときだけ作る。**タグ機能が配線されていなければ `None` ではなく
     /// 「常に不一致」側へ倒す**のは呼び出し側（[`ItemFilter::new`]）の役目——条件を黙って
     /// 落とすと、絞ったつもりの一覧に全件が並ぶ。
-    fn new(store: Arc<dyn TagStore>, groups: &[Vec<String>]) -> Self {
+    fn new(store: Arc<dyn TagStore>, groups: &[Vec<String>], listing: VirtualPath) -> Self {
         Self {
             store,
+            listing,
             groups: groups
                 .iter()
                 .map(|g| g.iter().map(|n| n.to_lowercase()).collect())
@@ -146,7 +152,12 @@ impl TagCondition {
     }
 
     fn matches(&self, item: &FileItem) -> bool {
-        let key = crate::application::navigator::synthetic_listing_key(&item.path);
+        let Some(key) = crate::application::navigator::item_identity_key(&self.listing, item)
+        else {
+            // 同一性キーを作れない場所では「そのタグが付いている」と確かめられない。
+            // 確かめられないものは除外する（[`ItemFilter::unverifiable`] と同じ倒し方）。
+            return false;
+        };
         let names: Vec<String> = self
             .store
             .tags_for(&key)
@@ -174,7 +185,11 @@ struct ItemFilter<'a, 'm> {
 }
 
 impl<'a, 'm> ItemFilter<'a, 'm> {
-    fn new(matcher: &'a SearchMatcher<'m>, store: Option<&Arc<dyn TagStore>>) -> Self {
+    fn new(
+        matcher: &'a SearchMatcher<'m>,
+        store: Option<&Arc<dyn TagStore>>,
+        listing: &VirtualPath,
+    ) -> Self {
         let groups = matcher.required_tags();
         match (groups.is_empty(), store) {
             (true, _) => Self {
@@ -184,7 +199,7 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
             },
             (false, Some(store)) => Self {
                 matcher,
-                tags: Some(TagCondition::new(store.clone(), groups)),
+                tags: Some(TagCondition::new(store.clone(), groups, listing.clone())),
                 unverifiable: false,
             },
             (false, None) => Self {
@@ -213,13 +228,18 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
 pub struct SearchFileSystem {
     /// 走査・委譲先の基底 FS（ローカル FS またはクラウド FS）
     base_fs: Arc<dyn FileSystem>,
+    /// 検索の基点ロケーション。
+    ///
+    /// **`base_path` と `separator` はここから導く**——同じ材料から 2 度導く形にすると、
+    /// 片方だけ更新し忘れる（#1645）。行 → ロケーションの復元（#1774）もこの値を通すため、
+    /// 境界パスだけでは足りない。
+    base: VirtualPath,
     /// 検索対象のルートフォルダーを `base_fs` が読める形で表したもの（ローカルは実体の
-    /// 絶対パス、クラウドは URL または裸の id）
+    /// 絶対パス、クラウドは URL または裸の id）。[`base`](Self::base) の写し。
     base_path: PathBuf,
     /// 検索条件
     query: SearchQuery,
-    /// 「場所」列（#1303）が階層を区切る文字。基底の種別で決まる（[`location_separator`]）ため、
-    /// 走査する側では持ち回るだけ。
+    /// 「場所」列（#1303）が階層を区切る文字。基底の種別で決まる（[`location_separator`]）。
     separator: char,
     /// 一致項目の集め方
     strategy: SearchStrategy,
@@ -229,17 +249,13 @@ pub struct SearchFileSystem {
 
 impl SearchFileSystem {
     /// 基底 FS を再帰走査する検索 FS。
-    pub fn new(
-        base_fs: Arc<dyn FileSystem>,
-        base_path: PathBuf,
-        query: SearchQuery,
-        separator: char,
-    ) -> Self {
+    pub fn new(base_fs: Arc<dyn FileSystem>, base: VirtualPath, query: SearchQuery) -> Self {
         Self {
+            base_path: base.to_fs_path(),
+            separator: location_separator(&base),
             base_fs,
-            base_path,
+            base,
             query,
-            separator,
             strategy: SearchStrategy::Walk,
             tags: None,
         }
@@ -250,20 +266,21 @@ impl SearchFileSystem {
     /// 呼び出し元（[`CloudSearchBackend`]）は `base_fs.as_searchable()` が
     /// `supports_search(base_path, query)` に真を返したときだけこちらを使う。
     ///
-    /// `separator` は走査経路と同じく持ち回るだけ。「場所」列（#1303）の値そのものは
-    /// **各クラウド FS の `search` 実装が載せる**（所在を決めるのは列挙する側、という
-    /// [`FileItem::relative_dir`](crate::domain::file_system::FileItem::relative_dir) の契約）。
+    /// 「場所」列（#1303）の値そのものは**各クラウド FS の `search` 実装が載せる**
+    /// （所在を決めるのは列挙する側、という
+    /// [`FileItem::relative_dir`](crate::domain::file_system::FileItem::relative_dir) の契約）
+    /// ため、`separator` はこちらの経路では使われない。
     pub fn with_server_search(
         base_fs: Arc<dyn FileSystem>,
-        base_path: PathBuf,
+        base: VirtualPath,
         query: SearchQuery,
-        separator: char,
     ) -> Self {
         Self {
+            base_path: base.to_fs_path(),
+            separator: location_separator(&base),
             base_fs,
-            base_path,
+            base,
             query,
-            separator,
             strategy: SearchStrategy::Server,
             tags: None,
         }
@@ -488,6 +505,17 @@ impl SearchFileSystem {
             .contains(needle_lower)
     }
 
+    /// この検索結果ロケーション自身（`search://{base}?…`）＝ペインが表示している一覧の場所。
+    ///
+    /// 行 → 同一性キーの導出（#1774）は基点を要るので、`base` と条件から組み直す。ペインの
+    /// カレントと同じ値になり、タグ絞り込みが**一覧のバッジと同じ関数**を通せる。
+    fn listing(&self) -> VirtualPath {
+        VirtualPath::Search {
+            base: Box::new(self.base.clone()),
+            query: self.query.clone(),
+        }
+    }
+
     /// 検索ロケーション自身の表示名。条件は Omnibar のトークン文法で見せるため、
     /// ユーザーが打った表記がそのままタブ名に現れる。
     fn label(&self) -> String {
@@ -513,7 +541,7 @@ impl FileSystem for SearchFileSystem {
             return Ok(());
         }
         let matcher = self.query.matcher();
-        let filter = ItemFilter::new(&matcher, self.tags.as_ref());
+        let filter = ItemFilter::new(&matcher, self.tags.as_ref(), &self.listing());
         match self.strategy {
             SearchStrategy::Server => self.search_via_server(&filter, sink, cancel),
             // 戻り値（base 自身が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
@@ -652,7 +680,7 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
         base: &VirtualPath,
         query: &SearchQuery,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        let VirtualPath::Physical(p) = base else {
+        if !self.supports(base, query) {
             return Err(AppError::InvalidPath(
                 format!(
                     "recursive-walk search backend supports only absolute local folders: {}",
@@ -660,15 +688,10 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
                 )
                 .into(),
             ));
-        };
+        }
         Ok(Arc::new(
-            SearchFileSystem::new(
-                self.local_fs.clone(),
-                p.clone(),
-                query.clone(),
-                location_separator(base),
-            )
-            .with_tag_store(self.tags.tag_store()),
+            SearchFileSystem::new(self.local_fs.clone(), base.clone(), query.clone())
+                .with_tag_store(self.tags.tag_store()),
         ))
     }
 }
@@ -742,13 +765,8 @@ impl SearchBackendProvider for CloudSearchBackend {
 
         if server_capable {
             return Ok(Arc::new(
-                SearchFileSystem::with_server_search(
-                    base_fs,
-                    base_path,
-                    query.clone(),
-                    location_separator(base),
-                )
-                .with_tag_store(self.tags.tag_store()),
+                SearchFileSystem::with_server_search(base_fs, base.clone(), query.clone())
+                    .with_tag_store(self.tags.tag_store()),
             ));
         }
         // 走査へ落ちるなら内容検索は引き受けられない。再帰走査での内容照合は「名前・種類・
@@ -760,7 +778,7 @@ impl SearchBackendProvider for CloudSearchBackend {
             )));
         }
         Ok(Arc::new(
-            SearchFileSystem::new(base_fs, base_path, query.clone(), location_separator(base))
+            SearchFileSystem::new(base_fs, base.clone(), query.clone())
                 .with_tag_store(self.tags.tag_store()),
         ))
     }
@@ -855,15 +873,8 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
             )));
         }
         Ok(Arc::new(
-            SearchFileSystem::with_server_search(
-                base_fs,
-                base_path,
-                query.clone(),
-                // ごみ箱は平坦に列挙するので「場所」列は出ないが、区切りの決定は
-                // 他のバックエンドと同じ単一ソース（[`location_separator`]）に通す。
-                location_separator(base),
-            )
-            .with_tag_store(self.tags.tag_store()),
+            SearchFileSystem::with_server_search(base_fs, base.clone(), query.clone())
+                .with_tag_store(self.tags.tag_store()),
         ))
     }
 }
@@ -915,9 +926,8 @@ mod tests {
     fn make_search_fs(base: &Path, term: &str) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
-            base.to_path_buf(),
+            VirtualPath::Physical(base.to_path_buf()),
             SearchQuery::new(term),
-            LOCAL_LOCATION_SEPARATOR,
         )
     }
 
@@ -925,9 +935,8 @@ mod tests {
     fn make_filtered_fs(base: &Path, omnibar_text: &str) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
-            base.to_path_buf(),
+            VirtualPath::Physical(base.to_path_buf()),
             SearchQuery::parse_omnibar_text(omnibar_text),
-            LOCAL_LOCATION_SEPARATOR,
         )
     }
 
@@ -945,6 +954,14 @@ mod tests {
     /// 検索ロケーション自身を表すパス（list_directory 等に渡す形）
     fn search_url() -> PathBuf {
         PathBuf::from("search://file:///C:/ignored?q=x")
+    }
+
+    /// Google Drive のマイドライブを基点に見立てた `VirtualPath`。`to_fs_path()` は裸の id
+    /// （`root`）で、[`VirtualPath::is_cloud`] が真＝「場所」列の区切りは `/` になる。
+    fn gdrive_root() -> VirtualPath {
+        VirtualPath::GoogleDrive {
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
+        }
     }
 
     // ===== タグ絞り込み（`tag:`, #1319）=====
@@ -979,9 +996,8 @@ mod tests {
     ) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
-            base.to_path_buf(),
+            VirtualPath::Physical(base.to_path_buf()),
             SearchQuery::parse_omnibar_text(omnibar_text),
-            LOCAL_LOCATION_SEPARATOR,
         )
         .with_tag_store(store)
     }
@@ -1016,6 +1032,62 @@ mod tests {
         // 他の条件（名前）とも AND で重なる。
         let fs_mixed = make_tag_filtered_fs(base, "a tag:重要", Some(store));
         assert_eq!(found_names(&fs_mixed), vec!["a.txt"]);
+    }
+
+    /// **`tag:` の照合キーが、通常閲覧で付けたキーと一致する**（#1774）。
+    ///
+    /// 行が持つ `path` は基底 FS の境界パス（`/home/alice/a.txt`）で、それを `from_string`
+    /// するだけだと `file:///%2Fhome%2Falice%2Fa.txt` に化ける。付与表が持つのは閲覧中に
+    /// 付けたキー（`sftp://…`）なので、化けると**一致するものが 1 件も無くなる**。
+    ///
+    /// 一覧のバッジと同じ関数（`item_identity_key`）を通すことが要件なので、期待値も
+    /// バッジ側と同じ導出——閲覧中のカレントからの `item_identity_key`——で組む。
+    #[test]
+    fn a_tag_condition_on_a_connection_fs_base_uses_the_browsing_key() {
+        use crate::application::navigator::item_identity_key;
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+
+        let base = VirtualPath::from_string("sftp://host/home/alice");
+        let hit = FileItem::new(
+            "a.txt".to_string(),
+            PathBuf::from("/home/alice/a.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        let miss = FileItem::new(
+            "another.txt".to_string(),
+            PathBuf::from("/home/alice/another.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+
+        let store = TagManager::new();
+        let id = store.create("重要", TagColor::Red).id;
+        // 閲覧中に付けたのと同じキー。`sftp://` のロケーションとして入る。
+        let key = item_identity_key(&base, &hit).expect("閲覧中の項目");
+        assert!(key.starts_with("sftp://"), "{key}");
+        store.assign(&key, &id);
+
+        let mut listings = std::collections::HashMap::new();
+        listings.insert(PathBuf::from("/home/alice"), vec![hit, miss]);
+        let fs = SearchFileSystem::new(
+            Arc::new(WalkMock { listings }),
+            base,
+            SearchQuery::parse_omnibar_text("txt tag:重要"),
+        )
+        .with_tag_store(Some(Arc::new(store)));
+
+        let names: Vec<String> = collect_directory(&fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["a.txt"], "境界パスのまま引くと 0 件になる");
     }
 
     /// タグ機能が配線されていないと `tag:` は**確かめられない**。条件を黙って落として
@@ -1316,9 +1388,8 @@ mod tests {
         );
         let fs = SearchFileSystem::new(
             base.clone(),
-            PathBuf::from("/base"),
+            VirtualPath::Physical(PathBuf::from("/base")),
             SearchQuery::parse_omnibar_text("content:needle"),
-            LOCAL_LOCATION_SEPARATOR,
         );
 
         assert!(fs.content_matches(&item, "needle"));
@@ -1350,9 +1421,8 @@ mod tests {
         base.set_read_data(PathBuf::from("/base/a.txt"), b"hello".to_vec());
         let fs = SearchFileSystem::new(
             base.clone(),
-            PathBuf::from("/base"),
+            VirtualPath::Physical(PathBuf::from("/base")),
             SearchQuery::new(""),
-            LOCAL_LOCATION_SEPARATOR,
         );
 
         fs.open_read_bounded(Path::new("/base/a.txt"), 3)
@@ -1640,12 +1710,8 @@ mod tests {
     fn web_open_capability_delegates_to_base_fs() {
         // クラウド相当: シェル実行は不可、Web URL は出せる。
         let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
-        let search_fs = SearchFileSystem::new(
-            cloud.clone(),
-            PathBuf::from("root"),
-            SearchQuery::new("report"),
-            CLOUD_LOCATION_SEPARATOR,
-        );
+        let search_fs =
+            SearchFileSystem::new(cloud.clone(), gdrive_root(), SearchQuery::new("report"));
         assert!(
             search_fs.as_shell_actionable().is_none(),
             "クラウド基底ではシェル実行の能力は無い（この前提が崩れると本テストは無意味）"
@@ -1657,12 +1723,7 @@ mod tests {
 
         // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
         let plain = Arc::new(MockFileSystem::new(vec![]));
-        let plain_search = SearchFileSystem::new(
-            plain,
-            PathBuf::from("root"),
-            SearchQuery::new("report"),
-            CLOUD_LOCATION_SEPARATOR,
-        );
+        let plain_search = SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
         assert!(plain_search.as_web_openable().is_none());
     }
 
@@ -1677,9 +1738,8 @@ mod tests {
         let base: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let search: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
             base.clone(),
-            PathBuf::from(r"C:\work"),
+            VirtualPath::Physical(PathBuf::from(r"C:\work")),
             SearchQuery::new("report"),
-            LOCAL_LOCATION_SEPARATOR,
         ));
 
         assert!(
@@ -1704,9 +1764,8 @@ mod tests {
         let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let search: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
             recycle_like.clone(),
-            PathBuf::from("::{645FF040-5081-101B-9F08-00AA002F954E}"),
+            VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()),
             SearchQuery::new("report"),
-            LOCAL_LOCATION_SEPARATOR,
         ));
 
         assert!(
@@ -1724,15 +1783,13 @@ mod tests {
         let base: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let one: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
             base.clone(),
-            PathBuf::from(r"C:\work"),
+            VirtualPath::Physical(PathBuf::from(r"C:\work")),
             SearchQuery::new("report"),
-            LOCAL_LOCATION_SEPARATOR,
         ));
         let two: Arc<dyn FileSystem> = Arc::new(SearchFileSystem::new(
             base,
-            PathBuf::from(r"C:\work\sub"),
+            VirtualPath::Physical(PathBuf::from(r"C:\work\sub")),
             SearchQuery::new("draft"),
-            LOCAL_LOCATION_SEPARATOR,
         ));
 
         assert!(is_same_filesystem(one.as_ref(), two.as_ref()));
@@ -2156,7 +2213,9 @@ mod tests {
     /// 走査はセグメントのまま積むので、ここは 1 段のままでなければならない。
     #[test]
     fn a_folder_name_containing_the_separator_stays_one_segment() {
-        let root = PathBuf::from("gdrive://root");
+        // 走査の起点は基点の FS 境界表記＝フラット id では**裸の id**。子は列挙が返した
+        // `item.path` をそのまま辿るので `gdrive://{id}` の形になる。
+        let root = PathBuf::from("root");
         let sub = PathBuf::from("gdrive://sub");
         let mut listings = std::collections::HashMap::new();
         listings.insert(
@@ -2184,9 +2243,8 @@ mod tests {
 
         let fs = SearchFileSystem::new(
             Arc::new(WalkMock { listings }),
-            root,
+            gdrive_root(),
             SearchQuery::new("report"),
-            CLOUD_LOCATION_SEPARATOR,
         );
         let hits = collect_directory(&fs, &search_url()).unwrap();
         assert_eq!(hits.len(), 1, "配下のファイルが 1 件見つかるべき");

@@ -14,7 +14,7 @@ pub use filesystem_router::FileSystemRouter;
 pub use item_location::{
     canonical_url_of, child_location_of, identity_key_of, is_cross_fs_listing, is_key_at_or_under,
     is_synthetic_listing, item_canonical_url, item_identity_key, location_identity_key,
-    rebase_identity_key, renamed_identity_key, synthetic_listing_key, transferred_identity_key,
+    rebase_identity_key, renamed_identity_key, transferred_identity_key,
 };
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;

@@ -3502,6 +3502,43 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     );
 }
 
+/// 検索結果の行を**開く**とき、基底 FS の境界パスからロケーションを復元する（#1774）。
+///
+/// SFTP / FTP / WebDAV / S3 / アーカイブの行が持つのはスキームを含まない境界パスなので、
+/// `from_string` するだけだと `Physical` に化ける——**実在しないローカルパスを開こうとする**。
+/// 通常閲覧で同じ項目を開いたときと同じ値になることを、両者の比較で固定する。
+#[test]
+fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
+    let search_over = |base: VirtualPath| VirtualPath::Search {
+        base: Box::new(base),
+        query: SearchQuery::new("Hit"),
+    };
+
+    // 接続型 FS。境界は `/home/alice/Sub/Hit` というサーバー上の絶対パス。
+    let base = sample_sftp("/home/alice");
+    let browsing = base
+        .join("Sub")
+        .child_for_listing_item("/home/alice/Sub/Hit", "Hit");
+    let hit = search_over(base).child_for_listing_item("/home/alice/Sub/Hit", "Hit");
+    assert_eq!(hit, browsing);
+    assert!(matches!(hit, VirtualPath::Sftp { .. }), "{hit:?}");
+    assert!(
+        matches!(
+            VirtualPath::from_string("/home/alice/Sub/Hit"),
+            VirtualPath::Physical(_)
+        ),
+        "素の解釈はローカルパスに化ける（この差が復元の必要性そのもの）"
+    );
+
+    // アーカイブ。境界は書庫内の内部パス。
+    let archive = VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\docs.zip"))),
+        internal_path: PathBuf::new(),
+    };
+    let hit = search_over(archive.clone()).child_for_listing_item("Sub/Hit", "Hit");
+    assert_eq!(hit, archive.join("Sub").join("Hit"));
+}
+
 // ─── SFTP（#539） ─────────────────────────────────────────────────────────
 
 fn sample_sftp(path: &str) -> VirtualPath {

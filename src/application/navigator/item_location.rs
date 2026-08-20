@@ -8,9 +8,12 @@
 //! 素朴に `current.join(&item.name)` としてよいのは、カレントが実体を持つ普通のフォルダーの
 //! ときだけで、次の 3 種は別扱いが要る:
 //!
-//! - **合成一覧**（`pinned://` / `search://`）: 項目は別の場所の実体を指しており、
-//!   `item.path` 自体が完全なロケーション。`join` すると `"pinned://\名前"` のような
-//!   どこも指さない文字列になる。
+//! - **合成一覧**（`pinned://` / `search://` / `tag://{id}`）: 項目は別の場所の実体を指しており、
+//!   `item.path` は現在地の子ではない。`join` すると `"pinned://\名前"` のようなどこも
+//!   指さない文字列になる。**さらに `search://` は 2 段**——行が持つのは基底 FS の
+//!   **境界パス**であって正規 URL ではないため、基点の側から復元する（#1774）。
+//!   境界形と正規 URL が食い違うのは SFTP / FTP / WebDAV / S3 / アーカイブで、そこでは
+//!   `from_string` がローカルパスと読み、通常閲覧とは別のキーになる。
 //! - **フラット ID のクラウド**（Google Drive / Box）: 項目のアドレスは表示名ではなく
 //!   不透明 ID。`join(&item.name)` は表示名を ID の位置へ連結してしまい、API は 404 を返す
 //!   （#774 と同じ罠）。ID から child を組む＝ダブルクリックのナビゲーションと同じ規則。
@@ -53,7 +56,13 @@ pub fn canonical_url_of(current: &VirtualPath, name: &str, path: &Path) -> Optio
 ///
 /// カレントから組めば、フラット ID のクラウドの ID 規約も含めて 1 つの規則で決まる。
 pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Option<VirtualPath> {
-    // 合成一覧の項目は、それ自身が完全なロケーション。
+    // 検索結果の行が持つのは**基底 FS の境界パス**で、それ自身の正規 URL ではない（#1774）。
+    // 基点は 1 つに決まっているので、そこからロケーションを復元する。
+    if let VirtualPath::Search { base, .. } = current {
+        return Some(base.sibling_from_fs_path(path));
+    }
+    // 項目ごとに出所 FS が違う一覧（`pinned://` / `tag://{id}`）の項目は、それ自身が完全な
+    // ロケーション。復元する基点が無い代わりに、行の値がすでに正規 URL になっている。
     if is_synthetic_listing(current) {
         return Some(VirtualPath::from_string(&path.to_string_lossy()));
     }
@@ -151,18 +160,6 @@ pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option
         return Some(VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url());
     }
     canonical_url_of(current, name, path)
-}
-
-/// 合成一覧（`pinned://` / 検索結果 / `tag://{id}`）の 1 行の同一性キー。
-///
-/// 行が持つ `path` 自身が完全なロケーションなので、正規形へ均すだけ
-/// （[`child_location_of`] の合成一覧の枝を文字列にしたもの）。
-///
-/// **検索結果の絞り込み（`tag:`, #1319）もここを通す。** 一覧のバッジ・付与メニューと
-/// 同じ値になることが要件で、別の式で組むと「バッジが出ているのに `tag:` で絞ると消える」
-/// という食い違いが起きる。
-pub fn synthetic_listing_key(path: &Path) -> String {
-    VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url()
 }
 
 /// **ロケーションそのもの**の同一性キー（#1319）。導けないなら `None`。
@@ -305,6 +302,14 @@ mod tests {
 
     fn physical(p: &str) -> VirtualPath {
         VirtualPath::Physical(PathBuf::from(p))
+    }
+
+    /// `base` を基点にした検索結果ロケーション（ペインのカレントと同じ値）。
+    fn search_over(base: &VirtualPath) -> VirtualPath {
+        VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: crate::domain::virtual_path::SearchQuery::new("a"),
+        }
     }
 
     #[test]
@@ -587,6 +592,78 @@ mod tests {
         let key = transferred_identity_key(&row, &[], Path::new("/home/alice/sub/a.txt"))
             .expect("導ける");
         assert!(key.starts_with("sftp://"), "{key}");
+    }
+
+    /// **検索結果の行が、通常閲覧と同じ同一性キーになる**（#1774）。
+    ///
+    /// 行が持つ `path` は基底 FS の境界パス（`/home/alice/a.txt`）で、その項目自身の正規 URL
+    /// ではない。`from_string` するだけだと `file:///%2Fhome%2Falice%2Fa.txt` という
+    /// `Physical` になり、**同じファイルなのに閲覧中と検索中でタグの付け先が変わる**。
+    #[test]
+    fn a_search_row_on_a_connection_fs_matches_the_browsing_key() {
+        let dir = VirtualPath::from_string("sftp://host/home/alice");
+        let it = item("a.txt", "/home/alice/a.txt");
+
+        let browsing = item_identity_key(&dir, &it).expect("閲覧中の項目");
+        let search = item_identity_key(&search_over(&dir), &it).expect("検索結果の項目");
+        assert_eq!(search, browsing);
+        assert!(search.starts_with("sftp://"), "{search}");
+        // 素の解釈はローカルパスに化ける（この差が本 Issue の実体）。
+        assert!(matches!(
+            VirtualPath::from_string("/home/alice/a.txt"),
+            VirtualPath::Physical(_)
+        ));
+    }
+
+    /// アーカイブ基点も同じ。境界形は書庫内の内部パスで、スキームを持たない。
+    #[test]
+    fn a_search_row_inside_an_archive_matches_the_browsing_key() {
+        let dir = VirtualPath::Archive {
+            archive_path: Box::new(physical(r"C:\docs.zip")),
+            internal_path: PathBuf::from("sub"),
+        };
+        let it = item("a.txt", "sub/a.txt");
+
+        let browsing = item_identity_key(&dir, &it).expect("閲覧中の項目");
+        let search = item_identity_key(&search_over(&dir), &it).expect("検索結果の項目");
+        assert_eq!(search, browsing);
+        assert!(search.starts_with("archive://"), "{search}");
+    }
+
+    /// 境界形と正規 URL が一致する基点（ローカル・URL 系クラウド・フラット ID・ごみ箱）では
+    /// **値が変わらない**。復元を全域関数にしたので、ここが崩れると全基点が巻き添えになる。
+    #[test]
+    fn a_search_row_on_a_plain_base_keeps_the_item_path() {
+        let cases = [
+            (physical(r"C:\work"), "a.txt", r"C:\work\sub\a.txt"),
+            (
+                VirtualPath::from_string("https://www.dropbox.com/home/Work"),
+                "a.txt",
+                "https://www.dropbox.com/home/Work/Sub/a.txt",
+            ),
+            (
+                VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                },
+                "報告書.docx",
+                "gdrive://abc123",
+            ),
+            // ごみ箱を基点にした検索（#1586）。列挙が返す子はシェルの解析名ではなく絶対パス。
+            (
+                VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".into()),
+                "$RXYZ.txt",
+                r"C:\$Recycle.Bin\S-1-5-21\$RXYZ.txt",
+            ),
+        ];
+        for (base, name, path) in cases {
+            let it = item(name, path);
+            let key = item_identity_key(&search_over(&base), &it).expect("検索結果の項目");
+            assert_eq!(
+                key,
+                VirtualPath::from_string(path).to_canonical_url(),
+                "base={base:?}"
+            );
+        }
     }
 
     /// フラット ID のクラウドのフォルダー行は、表示名ではなく ID で子を組む（従来の規約）。
