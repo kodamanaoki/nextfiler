@@ -211,7 +211,7 @@ fn delete_probe_measure_has_items_cost() {
     let _com = ComScope::new();
     for i in 0..3 {
         let t0 = Instant::now();
-        let has = shell_action::recycle_bin_first_item_path().expect("列挙できる");
-        println!("try{i}: first={has:?} elapsed={:?}", t0.elapsed());
+        let has = shell_action::sample_recycle_bin().expect("列挙できる");
+        println!("try{i}: sample={has:?} elapsed={:?}", t0.elapsed());
     }
 }

@@ -243,7 +243,7 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
 /// 選んでも `S_OK` が返る（#1326 に記録した `HRESULT_FROM_WIN32(ERROR_CANCELLED)` は現在の
 /// シェルでは返らない。実機でも、戻り値で判断すると**キャンセルしただけで `Z` が塞がれた**）。
 /// そこで実績は実体で測る——呼ぶ前にごみ箱の**先頭 1 件**を標本として控え、呼んだ後にそれが
-/// 消えているかを見る（[`recycle_bin_first_item_path`]）。
+/// 消えているかを見る（[`sample_recycle_bin`]）。
 ///
 /// - 標本が消えた → 何かは失われた（記録する）
 /// - 標本が残っている → キャンセル（記録しない）
@@ -255,7 +255,7 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result
     let hwnd = window.map(|w| HWND(w as *mut _));
 
     // 呼ぶ前に標本を控える。失敗しても致命ではない（下で強気側へ倒す）。
-    let sample = recycle_bin_first_item_path();
+    let sample = sample_recycle_bin();
     if let Err(e) = &sample {
         log::warn!("ごみ箱の標本を取れませんでした: {e}");
     }
@@ -288,21 +288,37 @@ pub(crate) fn empty_recycle_bin(window: Option<isize>) -> (DeleteOutcome, Result
 
 /// 「ごみ箱を空にする」で**実体が失われたか**（#1765）。判断の規則はここ 1 か所に置く。
 ///
-/// `sample` は呼び出し**前**に控えたごみ箱の先頭 1 件
-/// （[`recycle_bin_first_item_path`]）、`api_ok` は `SHEmptyRecycleBin` が成功を返したか。
+/// `sample` は呼び出し**前**に控えたごみ箱の先頭 1 件（[`sample_recycle_bin`]）、
+/// `api_ok` は `SHEmptyRecycleBin` が成功を返したか。
 ///
 /// `api_ok` を主材料にしないのは、**キャンセルでも `S_OK` が返る**ため（Windows 11 で実測）。
 /// 使うのは標本を取れなかったときだけで、そこでは**強気に倒す**——名指しできないだけで実体が
 /// 失われていることがあり、「何も起きなかった」に畳むと直後の Undo が一つ前の無関係な操作を
 /// 取り消す（#1764 の「印」の側の規則）。
-fn empty_deleted_any(sample: &Result<Option<PathBuf>, AppError>, api_ok: bool) -> bool {
+fn empty_deleted_any(sample: &Result<RecycleBinSample, AppError>, api_ok: bool) -> bool {
     match sample {
         // 標本が消えていれば、何かは失われた。残っていればキャンセル。
-        Ok(Some(path)) => probe_delete_outcome(std::slice::from_ref(path)).deleted_any,
+        Ok(RecycleBinSample::Path(path)) => {
+            probe_delete_outcome(std::slice::from_ref(path)).deleted_any
+        }
         // 元から空なら失うものが無い。
-        Ok(None) => false,
+        Ok(RecycleBinSample::Empty) => false,
         Err(_) => api_ok,
     }
+}
+
+/// ごみ箱の先頭 1 件から取った標本（#1765）。
+///
+/// **「空だった」と「標本を取れなかった」を同じ枠に入れない**（レビュー P2）。畳むと、項目は
+/// あるのに実体パスを導けなかったときが「空」に化け、本当に空にしたのに記録が積まれない
+/// ——直後の `Z` が一つ前の無関係な操作を取り消す。取れなかったほうは `Err` で返し、
+/// [`empty_deleted_any`] の強気側（戻り値に頼る分岐）へ落とす。
+#[derive(Debug)]
+pub(crate) enum RecycleBinSample {
+    /// ごみ箱は空だった（失うものが無い）。
+    Empty,
+    /// 先頭 1 件の実体パス。これが消えたかで実績を測る。
+    Path(PathBuf),
 }
 
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`。`SHEmptyRecycleBin` の確認ダイアログでユーザーが
@@ -310,7 +326,7 @@ fn empty_deleted_any(sample: &Result<Option<PathBuf>, AppError>, api_ok: bool) -
 const HRESULT_FROM_WIN32_ERROR_CANCELLED: windows::core::HRESULT =
     windows::core::HRESULT(0x800704C7u32 as i32);
 
-/// ごみ箱の**先頭 1 件の実体パス**（`C:\$Recycle.Bin\…\$R…`）。空なら `None`（#1765）。
+/// ごみ箱の**先頭 1 件**を標本として取る（#1765）。空なら [`RecycleBinSample::Empty`]。
 ///
 /// 「ごみ箱を空にする」が実際に何かを消したかを測るための標本。列挙子を 1 件だけ進めるので、
 /// 全件を集める [`enumerate_recycle_bin`] とも `SHQueryRecycleBin`（実測 8170 件で 375〜530ms）
@@ -319,7 +335,10 @@ const HRESULT_FROM_WIN32_ERROR_CANCELLED: windows::core::HRESULT =
 /// **件数ではなく「この 1 件が消えたか」で測る**のは、`SHEmptyRecycleBin` がキャンセルでも
 /// `S_OK` を返すため（Windows 11 で実測。#1326 の「キャンセルは `ERROR_CANCELLED`」は
 /// 現在のシェルでは成立しない）。件数の前後比較は UI スレッドには重すぎる。
-pub(crate) fn recycle_bin_first_item_path() -> Result<Option<PathBuf>, AppError> {
+///
+/// **項目は取れたのに実体パスを導けなかったときは `Err`**。`Empty` に畳むと「空だった」と
+/// 区別できなくなり、実体を失ったのに記録が積まれない側へ倒れる（レビュー P2）。
+pub(crate) fn sample_recycle_bin() -> Result<RecycleBinSample, AppError> {
     let bin_wide: Vec<u16> = RECYCLE_BIN_PARSING_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -349,18 +368,33 @@ pub(crate) fn recycle_bin_first_item_path() -> Result<Option<PathBuf>, AppError>
             e
         )))
     })?;
+    // **空かどうかは `fetched` だけで決める**。`Next` の契約で、0 件なら fetched == 0。
     let Some(item) = child[0].take().filter(|_| fetched == 1) else {
-        return Ok(None); // 空のごみ箱。
+        return Ok(RecycleBinSample::Empty);
     };
     // ごみ箱項目は FILESYSPATH と DESKTOPABSOLUTEPARSING のいずれかが実体パスを返す
     // （突き合わせ [`match_recycle_bin_items`] と同じ規則）。
-    for kind in [SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING] {
-        let name = display_name(&item, kind);
+    sample_from_names(&[
+        display_name(&item, SIGDN_FILESYSPATH),
+        display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING),
+    ])
+}
+
+/// 取得済み項目の表示名から標本を組む（#1765）。
+///
+/// **この関数は [`RecycleBinSample::Empty`] を返さない。** 空かどうかは `Next` の `fetched` だけが
+/// 決める——項目は在るのに実体パスを導けなかったときを `Empty` に畳むと、本当に空にしたのに
+/// 記録が積まれない側へ倒れる（レビュー P2）。`display_name` は取得失敗も UTF-16 変換失敗も
+/// 空文字列へ畳むので、名前が全部空なのは「測れなかった」であって「空だった」ではない。
+fn sample_from_names(names: &[String]) -> Result<RecycleBinSample, AppError> {
+    for name in names {
         if !name.is_empty() {
-            return Ok(Some(PathBuf::from(name)));
+            return Ok(RecycleBinSample::Path(PathBuf::from(name)));
         }
     }
-    Ok(None)
+    Err(AppError::Io(std::io::Error::other(
+        "Failed to derive a filesystem path for the first Recycle Bin item",
+    )))
 }
 
 /// ごみ箱シェル名前空間を列挙して全項目を集める（#1326）。
@@ -688,23 +722,50 @@ mod probe_tests {
         std::fs::write(&left, b"x").expect("write");
 
         assert!(
-            empty_deleted_any(&Ok(Some(gone)), true),
+            empty_deleted_any(&Ok(RecycleBinSample::Path(gone)), true),
             "標本が消えていれば実体は失われた"
         );
         assert!(
-            !empty_deleted_any(&Ok(Some(left)), true),
+            !empty_deleted_any(&Ok(RecycleBinSample::Path(left)), true),
             "標本が残っているのはキャンセル——成功が返っていても積んではいけない"
         );
         assert!(
-            !empty_deleted_any(&Ok(None), true),
+            !empty_deleted_any(&Ok(RecycleBinSample::Empty), true),
             "元から空なら失うものが無い"
         );
-        // 標本を取れなかったときだけ戻り値に頼る（印は強気側へ）。
+        // 標本を取れなかったときだけ戻り値に頼る（印は強気側へ）。**項目は在るのに実体パスを
+        // 導けなかったときがここへ来る**——`Empty` に畳むと、空にしたのに記録が積まれない
+        // （レビュー P2）。
         let err = || Err(AppError::Io(std::io::Error::other("probe failed")));
         assert!(empty_deleted_any(&err(), true), "測れないなら強気に倒す");
         assert!(
             !empty_deleted_any(&err(), false),
             "API 自体が失敗したなら実体は失われていない"
+        );
+    }
+
+    /// 取得済み項目からパスを導けなかったら、**空ではなく「測れなかった」**（レビュー P2）。
+    ///
+    /// ここを `Empty` に倒す変更は、`empty_deleted_any` の `Empty` 分岐が `false` を返すため、
+    /// 実際に空にしても記録が積まれない——直後の `Z` が一つ前の無関係な操作を取り消す。
+    #[test]
+    fn a_sampled_item_without_a_path_is_unknown_not_empty() {
+        let path = sample_from_names(&["C:\\$Recycle.Bin\\S-1\\$RAAA.txt".to_string()])
+            .expect("名前があれば標本になる");
+        assert!(matches!(path, RecycleBinSample::Path(_)));
+
+        // 2 つ目だけ取れた場合も拾う（FILESYSPATH が空でも DESKTOPABSOLUTEPARSING が返る）。
+        let fallback = sample_from_names(&[
+            String::new(),
+            "C:\\$Recycle.Bin\\S-1\\$RBBB.txt".to_string(),
+        ])
+        .expect("片方でも名前があれば標本になる");
+        assert!(matches!(fallback, RecycleBinSample::Path(_)));
+
+        // 全部空＝測れなかった。**`Empty` を返してはいけない。**
+        assert!(
+            sample_from_names(&[String::new(), String::new()]).is_err(),
+            "パスを導けないのを「空のごみ箱」に畳んではいけない"
         );
     }
 
