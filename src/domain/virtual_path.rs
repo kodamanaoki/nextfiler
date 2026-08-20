@@ -1,5 +1,5 @@
 use crate::domain::archive_provider::is_archive_extension;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod display;
 mod ops;
@@ -937,7 +937,9 @@ impl VirtualPath {
     /// `VirtualPath` を構築する。一覧の活性化（ダブルクリック / Enter）・中クリックの
     /// 「新しいタブで開く」・`IDM_FILE_OPEN` が共有する、導出規則の単一ソース:
     ///
-    /// 0. 現在地が検索結果（`search://`）なら、生パスがそのままロケーション。
+    /// 0. 現在地が検索結果（`search://`）なら、生パスは基底 FS の境界パス。基点から
+    ///    [`sibling_from_fs_path`](Self::sibling_from_fs_path) で復元する（#1774）。
+    ///    タグ集約（`tag://{id}`）なら、生パスがそのままロケーション。
     /// 1. 生パスがシェルパス（`::{...}`）または絶対パスなら、そのまま `from_string`。
     ///    （物理ファイル/シェル項目は `FileItem.path` が完全な絶対パス／パースネーム。）
     /// 2. ID ベースのクラウド（Google Drive / Box）なら `id_based_child`（`gdrive://` /
@@ -946,21 +948,32 @@ impl VirtualPath {
     ///
     /// # 検索結果を先に見る理由（#1715）
     ///
-    /// 検索の行は「現在地の子」ではなく**任意の場所にある実体**で、`item.path` が完全な
-    /// ロケーションになっている（ピン留め・タグのキー導出
+    /// 検索の行は「現在地の子」ではなく**任意の場所にある実体**で、`item.path` はその実体を
+    /// 指す（ピン留め・タグのキー導出
     /// [`item_canonical_url`](crate::application::navigator::item_canonical_url) が合成一覧に
-    /// ついて置いているのと同じ規則）。ロケーションの形は基点の FS で変わる——ローカルなら
+    /// ついて置いているのと同じ規則）。パスの形は基点の FS で変わる——ローカルなら
     /// 絶対パスなので 1 で通るが、**クラウド基底の検索（#652）では URL やフラット ID** で、
     /// 1 の `Path::is_absolute()` は Windows のパス判定なので偽になる。2 も `self` が
     /// `Search` なので `None`。結果 3 の `Search::join` ＝ `base.join(表示名)` へ落ち、
     /// `/Work` を基点に `/Work/Sub/Hit` を見つけても `/Work/Hit` を開く（Google Drive / Box
     /// では表示名を file_id として積んだ無効なパスになる）。
     ///
+    /// **行の値は「完全なロケーション」ではなく基底 FS の境界パス**（#1774）。同じに見えるのは
+    /// 境界形と正規 URL が一致する FS だけで、SFTP / FTP / WebDAV / S3 / アーカイブでは別物に
+    /// なる。基点からの復元は [`sibling_from_fs_path`](Self::sibling_from_fs_path) に集約する。
+    ///
     /// サブツリー一括適用ジョブ（#485）の再帰走査が、後で同フォルダーへナビゲートした
     /// ときと同じ `to_canonical_url()` キーを得るために使う（キー整合の単一ソース）。
     pub fn child_for_listing_item(&self, raw_child_path: &str, display_name: &str) -> Self {
         // 生パスが行のロケーションそのもの（検索結果 #482 / タグ集約 #1318）。以降の分岐
         // （カレントを基点に子を組み立てる形）はどれも当てはまらないので、ここで抜ける。
+        //
+        // 検索だけは基点から復元する（#1774）。行が持つのは**基底 FS の境界パス**で、
+        // スキームを境界へ持ち込まない FS（SFTP / FTP / WebDAV / S3 / アーカイブ）では
+        // `from_string` が `Physical` と読み、実在しないローカルパスを開くことになる。
+        if let Self::Search { base, .. } = self {
+            return base.sibling_from_fs_path(Path::new(raw_child_path));
+        }
         if self.is_synthetic_view() {
             return Self::from_string(raw_child_path);
         }
@@ -1003,6 +1016,96 @@ impl VirtualPath {
             // 自ロケーションかどうかを**この文字列の形**で判別するので、id だけを
             // 渡すと「実体のパス」と区別が付かなくなる（#1318）。
             VirtualPath::TagQuery { .. } => PathBuf::from(self.to_canonical_url()),
+        }
+    }
+
+    /// **[`to_fs_path`](Self::to_fs_path) の逆**。この場所と同じ FS 上の別の場所を、その FS の
+    /// 境界パス表記——列挙が [`FileItem.path`](crate::domain::file_system::FileItem::path) に
+    /// 載せる形——から作る（#1774）。
+    ///
+    /// # なぜ `from_string` では足りないか
+    ///
+    /// 検索結果（`search://`）の行が持つ `path` は**基底 FS の境界パス**であって、その項目自身の
+    /// 正規 URL ではない。境界形と正規 URL が同じ FS（ローカル・URL 系クラウド）なら素の
+    /// [`from_string`](Self::from_string) で戻せるが、**スキームを境界へ持ち込まない FS** では
+    /// 戻せない——SFTP / FTP / WebDAV / S3 の境界は `/home/alice/a.txt`、アーカイブの境界は
+    /// 書庫内の内部パスで、どちらも `from_string` は [`Physical`](Self::Physical) と解釈する。
+    /// 結果、通常閲覧では `sftp://host:22/home/alice/a.txt` になる同じ項目が、検索結果では
+    /// `file:///%2Fhome%2Falice%2Fa.txt` という別のロケーションになる。
+    ///
+    /// 戻せるのは、**基点が 1 つに決まっている**から（検索の基底 FS は 1 つ）。基点の側から
+    /// スキームと接続先を与え直せば、境界パスは元のロケーションへ復元できる。項目ごとに出所 FS が
+    /// 違う一覧（`pinned://` / `tag://{id}`）は行の `path` が最初から完全なロケーションなので、
+    /// そもそもこの復元を通さない。
+    ///
+    /// # 全域関数にしてある
+    ///
+    /// 「この FS は差し替えが要る／要らない」を呼び出し側で分けると、対象 FS が増えたときに
+    /// **入口の数だけ取りこぼす**（`item_location` が導出を 1 関数に閉じているのと同じ理由）。
+    /// 差し替えの要らない FS は `from_string` へ落ちるだけで、値は今までと変わらない。
+    ///
+    /// フラット ID のクラウド（Google Drive / Box）が `from_string` 側で正しいのは、列挙が載せる
+    /// のが `gdrive://{id}` という**スキーム付き**の形だから——`to_fs_path()` が返す裸の id とは
+    /// 別物で、`from_string` はこれをそのまま ID として解釈する。ごみ箱（`Shell`）も同じで、
+    /// 列挙が返す子は `C:\$Recycle.Bin\…` という絶対パス（#1564）であってシェルの解析名ではない。
+    ///
+    /// 組み立ては [`join`](VirtualPathOps::join) と同じ規則——接続型 FS の `path` にはサーバー上の
+    /// 表記をそのまま置き、符号化はしない。
+    pub fn sibling_from_fs_path(&self, fs_path: &Path) -> Self {
+        let raw = fs_path.to_string_lossy();
+        match self {
+            Self::Archive { archive_path, .. } => Self::Archive {
+                archive_path: archive_path.clone(),
+                internal_path: fs_path.to_path_buf(),
+            },
+            Self::Sftp {
+                host, port, user, ..
+            } => Self::Sftp {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                path: raw.into_owned(),
+            },
+            Self::Ftp {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => Self::Ftp {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                path: raw.into_owned(),
+                secure: *secure,
+            },
+            Self::WebDav {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => Self::WebDav {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                path: raw.into_owned(),
+                secure: *secure,
+            },
+            Self::S3 {
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => Self::S3 {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                path: raw.into_owned(),
+                secure: *secure,
+            },
+            _ => Self::from_string(&raw),
         }
     }
 
