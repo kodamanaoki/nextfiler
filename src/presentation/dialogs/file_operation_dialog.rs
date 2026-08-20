@@ -338,24 +338,6 @@ impl DialogState {
             let vk = wparam.0 as u16;
 
             if vk == VK_RETURN.0 {
-                // Shift+Enter は「選択項目を移動する」行を立ててから確定する（#1412）。行を
-                // 持たないダイアログ（リネーム・圧縮・分割・展開先）では素の Enter と同じ——
-                // 修飾キーで確定の意味が変わるのは、その行がある新規フォルダー作成だけ。
-                //
-                // 実キー入力の最中なので `GetKeyState` で読める（`WM_KEYDOWN` はキュー経由でも
-                // メッセージごとの修飾状態が同期される）。**チェックを立てるだけ**で値の確定は
-                // 触らない——`on_command` が全行を `refresh_from` で読み直すので、経路が 1 本に
-                // 保たれる。
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                if shift && let Ok(state) = unsafe { (*state_ptr).try_borrow() } {
-                    let kinds: Vec<ExtraRowKind> =
-                        state.extra_rows.iter().map(|r| r.kind.clone()).collect();
-                    if let Some(index) = move_selection_row(&kinds) {
-                        let control = state.extra_rows[index].control;
-                        drop(state);
-                        DialogState::set_checked(control, true);
-                    }
-                }
                 unsafe {
                     let _ = SendMessageW(
                         parent_hwnd,
@@ -939,6 +921,29 @@ impl DialogHandler for DialogState {
         use crate::presentation::constants::id as const_id;
 
         if id == const_id::ID_OK {
+            // Shift を押しながらの確定は「選択項目を移動する」行を立ててから確定する（#1412）。
+            //
+            // **判定はここ（確定の合流点）に置く。** 入力欄のサブクラスで `WM_KEYDOWN` の
+            // `VK_RETURN` を見る形にすると実行時に一度も通らない——モーダルループの
+            // `IsDialogMessageW` が Enter を先に処理して、`WM_KEYDOWN` を入力欄へ配らずに
+            // `WM_COMMAND`(ID_OK) を投げるためである（#1410 と同型。単体テストは純粋関数だけを
+            // 見ていたので両端から気付けなかった）。ここなら Enter・Shift+Enter・OK ボタンの
+            // クリックがすべて通る。
+            //
+            // 行を持たないダイアログ（リネーム・圧縮・分割・展開先）では
+            // [`move_selection_row`] が `None` を返すので、Shift の有無で結末は変わらない。
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            if shift
+                && let Some(index) = move_selection_row(
+                    &self
+                        .extra_rows
+                        .iter()
+                        .map(|r| r.kind.clone())
+                        .collect::<Vec<_>>(),
+                )
+            {
+                Self::set_checked(self.extra_rows[index].control, true);
+            }
             // 履歴/登録フォルダー循環中は nav_path（display_path 形式）を返す
             let result = match &self.mode {
                 DialogMode::History { cursor, .. } => self
