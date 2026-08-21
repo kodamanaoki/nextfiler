@@ -209,7 +209,9 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
 
     // 残っているはずなので元の場所へ戻せること。後始末そのものはガードの `Drop` が持つ
     // ので、ここは「復元が効く」ことの検査（#1786）。
-    shell_action::restore_items(&trash, None).expect("元の場所へ戻せる");
+    shell_action::restore_items(&trash, None)
+        .1
+        .expect("元の場所へ戻せる");
     assert!(file.exists(), "復元されていない");
 }
 
@@ -258,7 +260,9 @@ fn delete_probe_lone_surrogate_name_reaches_the_confirmation() {
     assert!(!outcome.deleted_any, "キャンセルなのに実績が立っている");
 
     // 後始末。残っているはずなので元の場所へ戻す。
-    shell_action::restore_items(&trash, None).expect("元の場所へ戻せる");
+    shell_action::restore_items(&trash, None)
+        .1
+        .expect("元の場所へ戻せる");
     assert!(file.exists(), "復元されていない");
 }
 

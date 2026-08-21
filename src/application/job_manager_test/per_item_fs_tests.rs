@@ -1048,7 +1048,7 @@ fn a_partially_failed_delete_still_records_what_was_trashed() {
         vec![&a1],
         "消えた分だけが実績として載ること"
     );
-    assert!(undo.deleted_any, "消えたので実変更の印が立つ");
+    assert!(undo.changed_any, "消えたので実変更の印が立つ");
     assert!(!undo.clean, "失敗した削除は可逆にしない");
 }
 
@@ -1087,7 +1087,7 @@ fn a_failed_delete_reports_the_change_even_when_the_first_group_captured_nothing
         "前提: 捕捉非対応なので復元の材料は 1 件も無い"
     );
     assert!(
-        undo.deleted_any,
+        undo.changed_any,
         "捕捉できていなくても消えたのだから実変更の印は立つ"
     );
 }
@@ -1095,7 +1095,7 @@ fn a_failed_delete_reports_the_change_even_when_the_first_group_captured_nothing
 /// 恒久削除が**途中で失敗しても「失った」ことは伝わる**こと（#1757 / PR#1773 レビュー P1）。
 ///
 /// 恒久削除にごみ箱内パスは生まれないので、`items` の空・非空では「消えた」を表せない。
-/// [`TransferUndoInfo::deleted_any`] が立たないと、完了通知は `success == false` だけを見て
+/// [`TransferUndoInfo::changed_any`] が立たないと、完了通知は `success == false` だけを見て
 /// 履歴に何も積まず、**戻せない形で消えているのに**直後の `Z` が一つ前の操作を取り消す。
 #[test]
 fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
@@ -1119,8 +1119,8 @@ fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
     assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
     let undo = undo.expect("失った実績は失敗でも載る");
     assert!(
-        undo.deleted_any,
-        "1 グループでも消えたら deleted_any が立つ"
+        undo.changed_any,
+        "1 グループでも消えたら changed_any が立つ"
     );
     assert!(
         undo.items.is_empty() && !undo.clean,
@@ -1146,8 +1146,8 @@ fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
 
     assert!(res.is_err());
     assert!(
-        undo.is_none_or(|u| !u.deleted_any),
-        "1 件も消えていないなら deleted_any は立たない"
+        undo.is_none_or(|u| !u.changed_any),
+        "1 件も消えていないなら changed_any は立たない"
     );
 }
 
@@ -1190,13 +1190,13 @@ fn a_delete_that_fails_midway_through_one_fs_still_reports_what_it_removed() {
         vec![gone],
         "どれが消えたかも運ぶ（履歴の絞り込みとタグ追従がこれを読む）"
     );
-    assert!(undo.deleted_any, "実変更の印も立つ");
+    assert!(undo.changed_any, "実変更の印も立つ");
     assert!(undo.clean, "出所 FS は 1 つ（取りこぼしとは別の軸）");
 }
 
 /// 恒久削除も同じ——1 つの FS の中で途中まで消えたなら、それを伝えること（#1764）。
 ///
-/// 復元の材料は生まれないので、伝わるのは [`TransferUndoInfo::deleted_any`] だけ。それが
+/// 復元の材料は生まれないので、伝わるのは [`TransferUndoInfo::changed_any`] だけ。それが
 /// 立たないと、**戻せない形で消えているのに**履歴へ何も積まれない（#1758 / #541 の柱）。
 #[test]
 fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction() {
@@ -1220,7 +1220,7 @@ fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction()
     assert!(res.is_err());
     let undo = undo.expect("失った実績は失敗でも載る");
     assert!(
-        undo.deleted_any,
+        undo.changed_any,
         "1 件でも恒久削除できたなら「失った」と伝える"
     );
     assert!(undo.items.is_empty(), "恒久削除に復元の材料は無い");

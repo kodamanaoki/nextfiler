@@ -551,7 +551,7 @@ fn build_batch_rename_record(
 /// 絞ってはいけない**——材料の欠如は「消えなかった」ではない（#1757）。
 ///
 /// **「そもそも記録するか」はここでは決めない**（呼び出し側の [`UndoState::apply_completion`]
-/// が成否と `deleted_any` で決める）。実変更の有無はレコードの中身から導けないので、材料が
+/// が成否と `changed_any` で決める）。実変更の有無はレコードの中身から導けないので、材料が
 /// 空でも「消えたが材料が無い」のか「何も消えなかった」のかをここでは区別できない。
 /// WindowState を介さない純粋ロジック。
 ///
@@ -565,10 +565,10 @@ fn build_batch_rename_record(
 /// `delete_items` が `Ok(Vec::new())` を返すので、そのグループが消えたあと別グループで
 /// 失敗すると `items` は空のまま——件数で見ると「何も起きなかった」と読める。恒久削除も
 /// 同じくごみ箱内パスを持たない。判定はジョブ層が立てる
-/// [`TransferUndoInfo::deleted_any`] だけに乗せる（`items` は復元の材料であって、
+/// [`TransferUndoInfo::changed_any`] だけに乗せる（`items` は復元の材料であって、
 /// 実変更があったかの印ではない）。
 fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
-    undo_info.as_ref().is_some_and(|i| i.deleted_any)
+    undo_info.as_ref().is_some_and(|i| i.changed_any)
 }
 
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
@@ -1320,6 +1320,8 @@ impl UndoController {
     /// 3. **失敗でも、戻せない形で実体が失われていれば記録する**（#1757）。恒久削除は文脈を
     ///    持たない（#1758）ので、複数 FS にまたがる削除でグループ 1 が成功しグループ 2 が
     ///    失敗すると、`success` だけを見る形では実体が消えたのに履歴へ何も載らない。
+    /// 4. **成功しても、実変更が無ければ記録しない操作がある**（#1784）。判定は
+    ///    [`Self::has_mutation_evidence`] に集約する。
     pub fn handle_completion(
         state: &mut WindowState,
         job_id: JobId,
@@ -1327,29 +1329,58 @@ impl UndoController {
         success: bool,
         undo_info: Option<TransferUndoInfo>,
     ) {
-        let deleted_any = undo_info.as_ref().is_some_and(|i| i.deleted_any);
+        let changed_any = undo_info.as_ref().is_some_and(|i| i.changed_any);
         // タグ追従は履歴文脈を**消費する前**に決める（向きが文脈で決まるため）。
         let tag_changes = Self::follow_tags(state, job_id, success, undo_info.as_ref());
         let consumed = state
             .ui
             .undo
             .apply_completion(job_id, success, undo_info, tag_changes);
-        if !consumed && (success || deleted_any) && Self::is_recordable_mutation(op_type) {
+        if !consumed
+            && Self::is_recordable_mutation(op_type)
+            && Self::has_mutation_evidence(op_type, success, changed_any)
+        {
             state.ui.undo.record_opaque(op_type);
+        }
+    }
+
+    /// この完了通知に**実変更があった**と言えるか（#1784）。
+    ///
+    /// 大半の操作は `success` を実変更の代理にできる——ジョブが自分で実体を動かすので、成功は
+    /// 「動かした」を意味する。**シェルに委ねる復元だけは代理にできない**:
+    ///
+    /// - 「すべて元に戻す」は**空のごみ箱でも実行できる**（`needs_recycle_bin` は選択も件数も
+    ///   見ない）。1 件も無ければ `failed == 0` で成功する。
+    /// - `undelete` verb は衝突ダイアログをキャンセルされても `Ok` を返す（#1765 で
+    ///   `SHEmptyRecycleBin` / `delete` verb について実測したのと同じ形）。
+    ///
+    /// どちらも「何もしていない操作」で `Opaque` が積まれる。`Opaque` は取り消せないので
+    /// [`Self::perform_undo`] が消費せず、**その手前の Undo へ永久に届かなくなる**。
+    ///
+    /// 逆向き（実際に戻したのに積まない）は `changed_any` が拾う——復元ジョブは実体を見て
+    /// 印を立てるので、部分的にしか戻らず `Err` で終わった回も記録される。
+    fn has_mutation_evidence(op_type: usize, success: bool, changed_any: bool) -> bool {
+        use crate::application::job_manager::file_op as op;
+        match op_type {
+            op::RESTORE_ITEMS => changed_any,
+            _ => success || changed_any,
         }
     }
 
     /// 完了通知を持たない**同期実行**の前向き操作を `Opaque` として記録する（#1765）。
     ///
-    /// ごみ箱の項目の恒久削除（#1600）と「ごみ箱を空にする」（#1326）はシェルの API を UI
-    /// スレッドで直接呼ぶ——シェルの確認がモーダルで出ている間、利用者は他の操作をしない——
-    /// のでジョブを起こさず、[`Self::handle_completion`] を通らない。記録の規則
-    /// （[`Self::is_recordable_mutation`]）は完了通知の側にあるため、**この経路は自分で積む
-    /// しかない**。積まなければ、取り返しのつかない削除の直後の `Z` が一つ前の無関係な操作を
-    /// 取り消す（#541 の柱・#1758 と同じ失敗）。
+    /// ごみ箱の項目の恒久削除（#1600）・「ごみ箱を空にする」（#1326）・選択項目の復元（#563）は
+    /// シェルの API を UI スレッドで直接呼ぶ——シェルの確認がモーダルで出ている間、利用者は
+    /// 他の操作をしない——のでジョブを起こさず、[`Self::handle_completion`] を通らない。記録の
+    /// 規則（[`Self::is_recordable_mutation`]）は完了通知の側にあるため、**この経路は自分で積む
+    /// しかない**。積まなければ、直後の `Z` が一つ前の無関係な操作を取り消す
+    /// （#541 の柱・#1758 / #1784 と同じ失敗）。
     ///
-    /// 呼ぶのは**実体が失われたと確かめたときだけ**。シェルの確認をキャンセルしても `Ok` が
-    /// 返るので、戻り値ではなく実績（[`DeleteOutcome::deleted_any`]）で決める。
+    /// 呼ぶのは**実体が動いたと確かめたときだけ**。シェルの確認をキャンセルしても `Ok` が
+    /// 返るので、戻り値ではなく実績（[`DeleteOutcome::deleted_any`] /
+    /// [`RestoreOutcome::restored_any`]）で決める。
+    ///
+    /// [`RestoreOutcome::restored_any`]: crate::domain::file_system::RestoreOutcome::restored_any
     ///
     /// [`DeleteOutcome::deleted_any`]: crate::domain::file_system::DeleteOutcome::deleted_any
     pub fn record_forward_opaque(state: &mut WindowState, op_type: usize) {
@@ -1477,6 +1508,13 @@ impl UndoController {
                 // 取り返しのつかない操作こそ履歴を飛び越えさせない（#541 の柱）ため、逆操作を
                 // 持たない `Opaque` として積む。
                 | op::DELETE_ITEMS
+                // ごみ箱からの復元（#1784）。ここへ来るのは**「すべて元に戻す」だけ**——削除の
+                // Undo は同じ `RESTORE_ITEMS` だが pending 文脈を持ち `apply_completion` が
+                // 消費するので二重記録にならない。復元は取り返しがつくが、積まないと直後の
+                // `Z` が一つ前の無関係な操作を取り消す（#541 の厳密逆順が破れる）。元の場所を
+                // 取り出す機構が無く、対象もシェルの列挙結果なので逆操作は持たせられない。
+                // **積む条件だけは他と違う**（[`Self::has_mutation_evidence`]）。
+                | op::RESTORE_ITEMS
         )
     }
 
@@ -1974,7 +2012,7 @@ mod tests {
             clean,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -2071,7 +2109,7 @@ mod tests {
 
     /// 削除の完了通知を組む。`captured` は `(元パス, ごみ箱内の $R 名)`。
     ///
-    /// `deleted_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
+    /// `changed_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
     /// してある——ここを件数から導くと、テストの側で欠陥を再現できなくなる。
     fn delete_info(captured: &[(&str, &str)]) -> TransferUndoInfo {
         // 捕捉できたものは当然「消えたもの」でもある（材料と同一性は別の枠だが、
@@ -2087,7 +2125,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
         }
     }
 
@@ -2100,7 +2138,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
         }
     }
 
@@ -2301,7 +2339,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
             deleted_paths: Vec::new(),
         };
 
@@ -2327,7 +2365,7 @@ mod tests {
     /// クラウド FS の `delete_items` は成功しても `Ok(Vec::new())` を返す。その後のグループが
     /// 失敗すると `items` は空のままなので、**捕捉件数で「消えたか」を測ると
     /// 「何も起きなかった」と読める**——サーバー側ごみ箱へ移動済みなのに履歴へ載らず、
-    /// 直後の `Z` が一つ前の無関係な操作を取り消す。判定は `deleted_any` に乗せる。
+    /// 直後の `Z` が一つ前の無関係な操作を取り消す。判定は `changed_any` に乗せる。
     #[test]
     fn a_failed_delete_lands_in_the_history_even_when_nothing_was_captured() {
         let mut s = UndoState::default();
@@ -2347,7 +2385,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
             deleted_paths: Vec::new(),
         };
 
@@ -2433,7 +2471,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
 
@@ -2490,7 +2528,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
 
@@ -2532,7 +2570,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
 
@@ -2551,8 +2589,38 @@ mod tests {
         // 削除でここへ来るのは恒久削除だけ（通常削除は pending 文脈が消費する）。取り返しの
         // つかない操作を履歴から落とさないため記録対象に含める（#1758）。
         assert!(UndoController::is_recordable_mutation(op::DELETE_ITEMS));
+        // 復元でここへ来るのは「すべて元に戻す」だけ（削除の Undo は pending 文脈が消費する）。
+        // 積まないと直後の `Z` が一つ前の無関係な操作を取り消す（#1784）。
+        assert!(UndoController::is_recordable_mutation(op::RESTORE_ITEMS));
         // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。
         assert!(!UndoController::is_recordable_mutation(op::RENAME));
+    }
+
+    /// **復元だけは `success` を実変更の代理にしない**こと（#1784）。
+    ///
+    /// 規則を `is_recordable_mutation` と分けてあるのはここが op ごとに違うため。表と実装を
+    /// 同じ入力から突き合わせる（#1197 の型）。
+    #[test]
+    fn only_the_restore_requires_real_evidence() {
+        use crate::application::job_manager::file_op as op;
+        // (op, success, changed_any, 積むか)
+        let cases = [
+            (op::RESTORE_ITEMS, true, false, false),
+            (op::RESTORE_ITEMS, true, true, true),
+            (op::RESTORE_ITEMS, false, true, true),
+            (op::RESTORE_ITEMS, false, false, false),
+            (op::DELETE_ITEMS, true, false, true),
+            (op::DELETE_ITEMS, false, true, true),
+            (op::DELETE_ITEMS, false, false, false),
+            (op::COPY_ITEMS, true, false, true),
+        ];
+        for (op_type, success, changed_any, expected) in cases {
+            assert_eq!(
+                UndoController::has_mutation_evidence(op_type, success, changed_any),
+                expected,
+                "op={op_type} success={success} changed_any={changed_any}"
+            );
+        }
     }
 
     /// 恒久削除（#862）の完了は履歴に `Opaque` として載ること（#1758）。
@@ -2599,19 +2667,19 @@ mod tests {
     ///
     /// 恒久削除は文脈を持たない（#1758）ので、`success` だけを見る形では、複数 FS にまたがる
     /// 削除でグループ 1 が消えてグループ 2 が失敗したときに履歴へ何も載らない。ごみ箱内パスは
-    /// 生まれないので判定材料は [`TransferUndoInfo::deleted_any`] のほう。
+    /// 生まれないので判定材料は [`TransferUndoInfo::changed_any`] のほう。
     #[test]
     fn a_failed_permanent_delete_that_destroyed_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
         state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
         state.ui.undo.redo_stack.push(opaque().into());
 
-        let deleted_any = |deleted_any: bool| TransferUndoInfo {
+        let changed_any = |changed_any: bool| TransferUndoInfo {
             items: Vec::new(),
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any,
+            changed_any,
             // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
             deleted_paths: Vec::new(),
         };
@@ -2622,7 +2690,7 @@ mod tests {
             JobId::from_raw(1),
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
-            Some(deleted_any(false)),
+            Some(changed_any(false)),
         );
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -2636,7 +2704,7 @@ mod tests {
             JobId::from_raw(2),
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
-            Some(deleted_any(true)),
+            Some(changed_any(true)),
         );
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -2682,7 +2750,7 @@ mod tests {
                 clean: true,
                 overwrote: false,
                 move_source_retained: false,
-                deleted_any: false,
+                changed_any: false,
                 deleted_paths: Vec::new(),
             }),
         );
@@ -2744,6 +2812,175 @@ mod tests {
         }
     }
 
+    // ─── #1784 ごみ箱からの復元の履歴 ───────────────────────────────────────
+
+    /// 復元の完了通知に載せる `TransferUndoInfo`（材料は持たず、運ぶのは実変更の印だけ）。
+    fn restore_info(restored_any: bool) -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: Vec::new(),
+            clean: false,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any: restored_any,
+            deleted_paths: Vec::new(),
+        }
+    }
+
+    /// 「すべて元に戻す」の完了は履歴に `Opaque` として載ること（#1784）。
+    ///
+    /// 載せないと、直後の `Z` が**一つ前の無関係な操作**を取り消す（#541 の厳密逆順が破れる）。
+    #[test]
+    fn restore_all_completion_records_an_entry_that_blocks_undo() {
+        let (mut state, _cfg) = make_window_state();
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+        state.ui.undo.redo_stack.push(opaque().into());
+        assert!(
+            state.ui.undo.undo_stack[0].is_undoable(),
+            "前提: 一つ前の操作は取り消せる"
+        );
+
+        UndoController::handle_completion(
+            &mut state,
+            JobId::from_raw(1784),
+            crate::application::job_manager::file_op::RESTORE_ITEMS,
+            true,
+            Some(restore_info(true)),
+        );
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            2,
+            "復元も履歴に積まれる（一つ前の操作を先頭から押し下げる）"
+        );
+        assert!(
+            !state.ui.undo.undo_stack.last().unwrap().is_undoable(),
+            "積まれるが取り消せない（`Opaque`）——元の場所を持たないので逆操作を作れない"
+        );
+        assert!(
+            state.ui.undo.redo_stack.is_empty(),
+            "新規の前向き操作なので redo 系列は無効化される"
+        );
+    }
+
+    /// **1 件も戻らなかった復元は、成功していても積まない**（#1784）。
+    ///
+    /// 「すべて元に戻す」は空のごみ箱でも実行できる（`needs_recycle_bin` は選択も件数も見ない）。
+    /// `undelete` は衝突ダイアログをキャンセルされても `Ok` を返すので、`success` を実変更の
+    /// 代理にすると**何もしていない操作で `Z` が塞がれる**——`Opaque` は取り消せないので
+    /// `perform_undo` が消費せず、その手前の Undo へ永久に届かなくなる。
+    #[test]
+    fn a_successful_restore_that_restored_nothing_is_not_recorded() {
+        let (mut state, _cfg) = make_window_state();
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+
+        UndoController::handle_completion(
+            &mut state,
+            JobId::from_raw(1),
+            crate::application::job_manager::file_op::RESTORE_ITEMS,
+            true,
+            Some(restore_info(false)),
+        );
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "1 件も戻っていないなら積まない（手前の Undo を塞がない）"
+        );
+        assert!(
+            state.ui.undo.undo_stack.last().unwrap().is_undoable(),
+            "先頭は一つ前の取り消せる操作のまま"
+        );
+    }
+
+    /// **部分的に失敗した復元でも、戻った分があれば積む**（#1784）。
+    ///
+    /// 元の場所が失われている項目は Explorer でも復元できず `failed > 0` になるが、戻った項目は
+    /// 実際に動いている。`success` だけを見る形では実変更が履歴から落ちる（#1764 と同じ失敗）。
+    #[test]
+    fn a_failed_restore_that_moved_something_still_lands_in_the_history() {
+        let (mut state, _cfg) = make_window_state();
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+        state.ui.undo.redo_stack.push(opaque().into());
+
+        UndoController::handle_completion(
+            &mut state,
+            JobId::from_raw(1),
+            crate::application::job_manager::file_op::RESTORE_ITEMS,
+            false,
+            Some(restore_info(true)),
+        );
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            2,
+            "戻ったものがあれば失敗でも積む"
+        );
+        assert!(
+            state.ui.undo.redo_stack.is_empty(),
+            "redo 系列は無効化される"
+        );
+    }
+
+    /// 実績を運ぶ `TransferUndoInfo` が付かない復元完了は積まないこと（#1784）。
+    ///
+    /// 能力の無い FS（`as_shell_actionable()` が `None`）で弾かれた回がこれで、実体は 1 ミリも
+    /// 動いていない。`undo_info` の欠落を「測れなかった＝強気に積む」と読むと、ここで `Z` が塞がる。
+    #[test]
+    fn a_restore_completion_without_an_outcome_is_not_recorded() {
+        let (mut state, _cfg) = make_window_state();
+        state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
+
+        UndoController::handle_completion(
+            &mut state,
+            JobId::from_raw(1),
+            crate::application::job_manager::file_op::RESTORE_ITEMS,
+            true,
+            None,
+        );
+
+        assert_eq!(state.ui.undo.undo_stack.len(), 1, "実績が無いなら積まない");
+    }
+
+    /// **削除の Undo（`Z` による復元）は二重に積まれないこと**（#1784）。
+    ///
+    /// Undo 由来の復元は前向きの「すべて元に戻す」と**同じ `RESTORE_ITEMS`** を通るが、投入時に
+    /// `Undo` 文脈を持つので `apply_completion` が消費する。ここで `Opaque` も重ねると、履歴が
+    /// 1 操作ぶん膨らんだうえ Redo が塞がれる。
+    #[test]
+    fn an_undo_driven_restore_records_exactly_one_entry() {
+        let (mut state, _cfg) = make_window_state();
+        let job_id = JobId::from_raw(1784);
+        let deleted = delete_record(
+            local_fs(),
+            vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")],
+        );
+        state
+            .ui
+            .undo
+            .pending
+            .insert(job_id, JobHistoryContext::Undo(deleted.into()));
+
+        UndoController::handle_completion(
+            &mut state,
+            job_id,
+            crate::application::job_manager::file_op::RESTORE_ITEMS,
+            true,
+            // Undo 経路の `RestoreItemsJob` は実績を載せないが、載っていても結果は変わらない
+            // ことを同時に固定する（文脈の消費が先に効く）。
+            Some(restore_info(true)),
+        );
+
+        assert!(
+            state.ui.undo.undo_stack.is_empty(),
+            "取り消した操作は undo スタックから降りたまま（`Opaque` を重ねない）"
+        );
+        assert_eq!(
+            state.ui.undo.redo_stack.len(),
+            1,
+            "取り消したレコードは redo 側へ移る"
+        );
+    }
+
     // ─── #560 copy/move Undo ────────────────────────────────────────────────
 
     /// ごみ箱能力あり（ローカル相当）の共有 FS を 1 つ返す。src/dest を同一 Arc にすると
@@ -2761,7 +2998,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -3072,7 +3309,7 @@ mod tests {
             clean: false,
             overwrote: true,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -3186,7 +3423,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
         let pt = PendingTransfer {
@@ -3365,7 +3602,7 @@ mod tests {
         let fs = local_fs();
         let info = TransferUndoInfo {
             move_source_retained: true,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
             ..clean_info()
         };
@@ -3607,7 +3844,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
         let record =
@@ -4148,7 +4385,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -4294,7 +4531,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -4341,7 +4578,7 @@ mod tests {
                 clean: true,
                 overwrote: false,
                 move_source_retained: false,
-                deleted_any: false,
+                changed_any: false,
                 deleted_paths: Vec::new(),
             }),
         );

@@ -2790,11 +2790,26 @@ mod tests {
             &self,
             _paths: &[PathBuf],
             _window: Option<isize>,
-        ) -> Result<(), AppError> {
-            Ok(())
+        ) -> (
+            crate::domain::file_system::RestoreOutcome,
+            Result<(), AppError>,
+        ) {
+            (
+                crate::domain::file_system::RestoreOutcome::restored(),
+                Ok(()),
+            )
         }
-        fn restore_all_items(&self, _window: Option<isize>) -> Result<(), AppError> {
-            Ok(())
+        fn restore_all_items(
+            &self,
+            _window: Option<isize>,
+        ) -> (
+            crate::domain::file_system::RestoreOutcome,
+            Result<(), AppError>,
+        ) {
+            (
+                crate::domain::file_system::RestoreOutcome::restored(),
+                Ok(()),
+            )
         }
         fn empty_recycle_bin(
             &self,

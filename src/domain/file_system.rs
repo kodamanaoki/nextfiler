@@ -860,6 +860,41 @@ impl DeleteOutcome {
     }
 }
 
+/// ごみ箱からの復元の実績（#1784）。
+///
+/// # なぜ `Result` と別に返すか
+///
+/// 復元はシェルの `undelete` verb に委ねるので、**戻り値が「やったか」を表さない**。ごみ箱が
+/// 空でも、衝突ダイアログをキャンセルされても `Ok` が返る（#1765 で `SHEmptyRecycleBin` /
+/// `delete` verb について実測したのと同じ形）。`Result` だけを見て履歴へ積むと、何もして
+/// いない操作で `Z` が塞がれる——`Opaque` は取り消せないので `perform_undo` が消費せず、
+/// **その手前の Undo へ永久に届かなくなる**。
+///
+/// # なぜ枠が 1 つだけか
+///
+/// 復元は逆操作を持たない `Opaque` として積む（元の場所を取り出す機構を持たないし、
+/// 「すべて元に戻す」は対象がシェルの列挙結果で逆操作の対象集合を持てない）。記録に要るのは
+/// **1 件でも実際に戻ったか**だけなので、削除の [`DeleteOutcome`] のような「材料」「同一性」は
+/// 要らない。印は**強気に**立てる——確認そのものに失敗したものを「何も起きなかった」へ
+/// 畳むと、直後の `Z` が一つ前の無関係な操作を取り消す（#1764 と同じ規則）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// この復元で 1 件でも実体が元の場所へ戻ったか。
+    pub restored_any: bool,
+}
+
+impl RestoreOutcome {
+    /// 何も起きなかった（実績なし）。
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// 1 件以上戻った。
+    pub fn restored() -> Self {
+        Self { restored_any: true }
+    }
+}
+
 /// 恒久削除を保証できない FS へ恒久削除を要求されたときのエラー（#862）。
 ///
 /// [`WritableFileSystem::delete_items_permanently`] と
@@ -1069,14 +1104,23 @@ pub trait ShellActionFileSystem: Send + Sync {
     fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 
     /// ごみ箱内のアイテムを元のパスへ復元します（IContextMenu 経由）
-    fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError>;
+    ///
+    /// **実績を [`RestoreOutcome`] で別に返す**（#1784）。理由はそちらのドキュメントのとおりで、
+    /// `Result` は「やったか」を表さない。Undo 由来の復元は実績を要さない（pending 文脈が
+    /// 履歴を決める）ので捨ててよい。
+    fn restore_items(
+        &self,
+        paths: &[PathBuf],
+        window: Option<isize>,
+    ) -> (RestoreOutcome, Result<(), AppError>);
 
     /// ごみ箱の**全項目**を元のパスへ復元します（#1326）。
     ///
     /// [`restore_items`](Self::restore_items) と違い復元対象のパスを受け取らない。ごみ箱の
     /// 列挙そのものが対象の決定なので、一覧ビューに見えている項目（表示フィルターで減りうる）
-    /// ではなく**シェルの列挙結果**を使う。
-    fn restore_all_items(&self, window: Option<isize>) -> Result<(), AppError>;
+    /// ではなく**シェルの列挙結果**を使う。実績を別に返す理由は
+    /// [`restore_items`](Self::restore_items) と同じ。
+    fn restore_all_items(&self, window: Option<isize>) -> (RestoreOutcome, Result<(), AppError>);
 
     /// ごみ箱を空にします（#1326）。
     ///
