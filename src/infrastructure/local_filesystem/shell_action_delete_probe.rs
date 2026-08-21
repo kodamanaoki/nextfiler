@@ -17,9 +17,9 @@
 //! ```
 
 use super::shell_action;
-use crate::domain::file_system::WritableFileSystem;
 use crate::infrastructure::com_scope::ComScope;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::tests::recycle_bin::{self, Recycled};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -112,8 +112,12 @@ fn answer_confirm_dialog(
     None
 }
 
-/// プローブ用のファイルを 1 つ作ってごみ箱へ送り、`(temp, 元パス, ごみ箱内パス)` を返す。
-fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+/// プローブ用のファイルを 1 つ作ってごみ箱へ送り、`(temp, ガード, 元パス, ごみ箱内パス)` を返す。
+///
+/// ガードは `Drop` でごみ箱から回収する（#1786）。**恒久削除できた回は既に `$R` が無く何も
+/// しない**ので、「はい」を押す側でも同じ形で受け取れる。タプルの束縛は逆順に落ちるため、
+/// ガードを 2 番目に置けば `temp` より先に落ちる（＝復元先の一時ディレクトリがまだ在る）。
+fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, Recycled, PathBuf, Vec<PathBuf>) {
     recycled_probe_file_named(std::ffi::OsString::from(format!(
         "nextfiler_delete_probe_{tag}_{}.txt",
         std::process::id()
@@ -123,19 +127,16 @@ fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) 
 /// 名前を指定してごみ箱へ送る。妥当な UTF-16 でない名前（#1785）を渡すために分けてある。
 fn recycled_probe_file_named(
     name: std::ffi::OsString,
-) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
-    let dir = tempfile::TempDir::new().expect("temp dir");
+) -> (tempfile::TempDir, Recycled, PathBuf, Vec<PathBuf>) {
+    let dir = recycle_bin::temp_dir();
     let file = dir.path().join(name);
     std::fs::write(&file, b"probe").expect("write");
-    let trash: Vec<PathBuf> = LocalFileSystem::new()
-        .delete_items(std::slice::from_ref(&file), None, None, None, None)
-        .expect("ごみ箱へ送れる")
-        .into_iter()
-        .map(|t| t.trash)
-        .collect();
+    let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+    result.expect("ごみ箱へ送れる");
+    let trash = guard.trash_paths();
     assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない（#563）");
     assert!(trash[0].exists(), "$R がごみ箱に無い");
-    (dir, file, trash)
+    (dir, guard, file, trash)
 }
 
 /// 「はい」を押したら、`InvokeCommand` が返った時点で実体は消えている（同期）。
@@ -148,7 +149,7 @@ fn delete_probe_verb_is_synchronous() {
     let _com = ComScope::new();
     // SAFETY: 現在のスレッド ID を取るだけ。
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-    let (_dir, file, trash) = recycled_probe_file("yes");
+    let (_dir, _trash_guard, file, trash) = recycled_probe_file("yes");
     let name = file.file_name().unwrap().to_string_lossy().to_string();
 
     let clicker = std::thread::spawn(move || {
@@ -182,7 +183,7 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
     let _com = ComScope::new();
     // SAFETY: 現在のスレッド ID を取るだけ。
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-    let (_dir, file, trash) = recycled_probe_file("no");
+    let (_dir, _trash_guard, file, trash) = recycled_probe_file("no");
     let name = file.file_name().unwrap().to_string_lossy().to_string();
 
     let clicker = std::thread::spawn(move || {
@@ -206,7 +207,8 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
         "キャンセルなのに実績が立っている——この印で履歴に積むので、空振りで Z が塞がる"
     );
 
-    // 後始末。残っているはずなので元の場所へ戻す。
+    // 残っているはずなので元の場所へ戻せること。後始末そのものはガードの `Drop` が持つ
+    // ので、ここは「復元が効く」ことの検査（#1786）。
     shell_action::restore_items(&trash, None).expect("元の場所へ戻せる");
     assert!(file.exists(), "復元されていない");
 }
@@ -233,7 +235,8 @@ fn delete_probe_lone_surrogate_name_reaches_the_confirmation() {
     let mut wide: Vec<u16> = format!("{prefix}.").encode_utf16().collect();
     wide.push(0xD83D);
     wide.extend("txt".encode_utf16());
-    let (_dir, file, trash) = recycled_probe_file_named(std::ffi::OsString::from_wide(&wide));
+    let (_dir, _trash_guard, file, trash) =
+        recycled_probe_file_named(std::ffi::OsString::from_wide(&wide));
 
     let clicker = std::thread::spawn(move || {
         answer_confirm_dialog(tid, &prefix, false, Duration::from_secs(30))

@@ -5,6 +5,7 @@ use crate::domain::archive_format::ArchiveFormat;
 use crate::domain::file_system::{FileSystem, FileType, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use crate::infrastructure::com_scope::ComScope;
+use crate::tests::recycle_bin::{self, Recycled};
 use std::fs::File;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
@@ -658,14 +659,14 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
 #[test]
 fn test_delete_items() {
     let _com = ComScope::new();
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = recycle_bin::temp_dir();
     let temp_path = temp_dir.path();
     let file_path = temp_path.join("test_delete.txt");
     File::create(&file_path).expect("Failed to create file");
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(std::slice::from_ref(&file_path), None, None, None, None)
-        .expect("Failed to delete items");
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&file_path));
+    result.expect("Failed to delete items");
 
     // Wait a bit for async operation? IFileOperation PerformOperations is synchronous usually.
     assert!(!file_path.exists());
@@ -1236,7 +1237,7 @@ fn test_delete_items_only_nonexistent_path_returns_error() {
     let nonexistent = temp_path.join("does_not_exist.txt");
     let fs = LocalFileSystem::new();
 
-    let result = fs.delete_items(&[nonexistent], None, None, None, None);
+    let (_trash, result) = Recycled::send(&fs, &[nonexistent]);
     assert!(
         result.is_err(),
         "delete of only nonexistent path should return an error"
@@ -1248,7 +1249,7 @@ fn test_delete_items_continues_after_nonexistent_path() {
     // 存在しないパスと存在するパスが混在した場合、PerformOperations は成功し
     // 存在するファイルは削除される（個別の失敗は全体エラーを引き起こさない）
     let _com = ComScope::new();
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = recycle_bin::temp_dir();
     let temp_path = temp_dir.path();
 
     let existing = temp_path.join("to_delete.txt");
@@ -1256,7 +1257,7 @@ fn test_delete_items_continues_after_nonexistent_path() {
     let nonexistent = temp_path.join("nonexistent.txt");
 
     let fs = LocalFileSystem::new();
-    let result = fs.delete_items(&[nonexistent, existing.clone()], None, None, None, None);
+    let (_trash, result) = Recycled::send(&fs, &[nonexistent, existing.clone()]);
 
     assert!(
         result.is_ok(),
@@ -1281,7 +1282,7 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
     use std::os::windows::fs::OpenOptionsExt;
 
     let _com = ComScope::new();
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = recycle_bin::temp_dir();
     let temp_path = temp_dir.path();
 
     let gone = temp_path.join("gone.txt");
@@ -1296,8 +1297,9 @@ fn delete_items_partial_returns_what_it_trashed_when_one_item_is_locked() {
         .expect("Failed to lock file");
 
     let fs = LocalFileSystem::new();
-    let (outcome, result) =
-        fs.delete_items_partial(&[gone.clone(), locked.clone()], None, None, None, None);
+    // 部分失敗を作るので `send_partial`——`Err` でも実績（＝復元の材料）が返り、ごみ箱へ
+    // 入った側をガードが握れる（`send` は `Err` のとき材料を受け取れない）。
+    let (_trash, outcome, result) = Recycled::send_partial(&fs, &[gone.clone(), locked.clone()]);
 
     assert!(
         result.is_ok(),
@@ -1803,13 +1805,12 @@ fn test_copy_two_items_differing_only_in_lone_surrogate() {
 #[test]
 fn test_trash_lone_surrogate_item_is_undoable() {
     let _com = ComScope::new();
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = recycle_bin::temp_dir();
     let path = create_lone_surrogate_file(temp_dir.path(), "trash.txt");
 
     let fs = LocalFileSystem::new();
-    let trashed = fs
-        .delete_items(std::slice::from_ref(&path), None, None, None, None)
-        .unwrap_or_else(|e| panic!("delete_items に失敗: {:?}", e));
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&path));
+    let trashed = result.unwrap_or_else(|e| panic!("delete_items に失敗: {:?}", e));
 
     assert!(std::fs::metadata(&path).is_err(), "削除されていない");
     assert_eq!(

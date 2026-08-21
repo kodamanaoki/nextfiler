@@ -1108,9 +1108,9 @@ mod probe_tests {
 #[cfg(test)]
 mod live_shell_tests {
     use super::*;
-    use crate::domain::file_system::WritableFileSystem;
     use crate::infrastructure::com_scope::ComScope;
     use crate::infrastructure::local_filesystem::LocalFileSystem;
+    use crate::tests::recycle_bin::{self, Recycled};
     use windows::Win32::UI::Shell::GCS_VERBW;
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
 
@@ -1170,18 +1170,20 @@ mod live_shell_tests {
     /// 自分でごみ箱へ送った項目だけを見る。利用者のごみ箱の中身に依存させない（空のごみ箱で
     /// 黙って通る形にすると、この等式は何も守らなくなる）。**`delete` は実行しない**——この
     /// verb はシェルの確認ダイアログを出し（`CMIC_MASK_FLAG_NO_UI` でも抑止されない、実測）、
-    /// 自動実行ではそこで止まる。後始末は `undelete` で元の一時ディレクトリへ戻す。
+    /// 自動実行ではそこで止まる。
+    ///
+    /// 後始末は [`Recycled`] の `Drop` が行う。以前はここの**最後の 1 行**で `restore_items` を
+    /// 呼んでいたので、途中の `assert!` で落ちた回は実ごみ箱に残っていた（#1786）。
     #[test]
     fn a_recycled_item_exposes_delete_but_not_rename() {
         let _com = ComScope::new();
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = recycle_bin::temp_dir();
         let file = dir.path().join("nextfiler_verb_probe.txt");
         std::fs::write(&file, b"x").expect("write");
 
-        let trashed = LocalFileSystem::new()
-            .delete_items(std::slice::from_ref(&file), None, None, None, None)
-            .expect("ごみ箱へ送れる");
-        let trash_paths: Vec<PathBuf> = trashed.into_iter().map(|t| t.trash).collect();
+        let (trash, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trash.trash_paths();
         assert_eq!(
             trash_paths.len(),
             1,
@@ -1206,7 +1208,8 @@ mod live_shell_tests {
             "ごみ箱項目に rename verb がある——名前の変更を開く判断を見直すこと（{verbs:?}）"
         );
 
-        // 後始末。戻せなければごみ箱に残るので、失敗を握り潰さない。
+        // 復元そのものが効くことは、ここで明示的に確かめておく（`Drop` の側は失敗しても
+        // panic できないので、`undelete` が壊れたときに赤くなるのはこの 1 行）。
         restore_items(&trash_paths, None).expect("元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
     }

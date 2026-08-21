@@ -10,13 +10,13 @@ use nextfiler::domain::file_system::{FileSystem, WritableFileSystem, collect_dir
 use nextfiler::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use nextfiler::infrastructure::com_scope::ComScope;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
-use tempfile::tempdir;
+use nextfiler::tests::recycle_bin::{self, Recycled};
 
 /// 作成 → 列挙 → コピー → 削除を公開 API だけで一巡させる。
 #[test]
 fn public_api_drives_local_filesystem_round_trip() {
     let _com = ComScope::new();
-    let temp_dir = tempdir().expect("Failed to create temp dir");
+    let temp_dir = recycle_bin::temp_dir();
     let root = temp_dir.path();
     let fs = LocalFileSystem::new();
 
@@ -57,8 +57,8 @@ fn public_api_drives_local_filesystem_round_trip() {
     .expect("Failed to copy");
     assert!(fs.exists(&dest_dir.join("smoke.txt")));
 
-    // WritableFileSystem: 削除
-    fs.delete_items(std::slice::from_ref(&file_path), None, None, None, None)
-        .expect("Failed to delete file");
+    // WritableFileSystem: 削除。実ごみ箱へ入るので、回収はガードの `Drop` に持たせる（#1786）。
+    let (_trash, deleted) = Recycled::send(&fs, std::slice::from_ref(&file_path));
+    deleted.expect("Failed to delete file");
     assert!(!fs.exists(&file_path));
 }

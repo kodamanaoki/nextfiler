@@ -13,6 +13,7 @@ use crate::infrastructure::com_scope::ComScope;
 use crate::tests::links::{
     is_reparse_point, link_is_gone, make_junction, try_dir_symlink, try_file_symlink,
 };
+use crate::tests::recycle_bin::{Recycled, temp_dir};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
@@ -28,7 +29,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = TempDir::new().expect("temp dir");
+        // ごみ箱へ送る材料を作るので、名前に目印と PID の入る一時ディレクトリを使う（#1786）。
+        let temp = temp_dir();
         let root = temp.path().to_path_buf();
         let target_dir = root.join("target");
         std::fs::create_dir(&target_dir).expect("target dir");
@@ -103,8 +105,8 @@ fn trash_delete_of_a_junction_keeps_the_link_target() {
     make_junction(&link, &fx.target_dir);
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(std::slice::from_ref(&link), None, None, None, None)
-        .expect("ジャンクションのごみ箱削除");
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&link));
+    result.expect("ジャンクションのごみ箱削除");
 
     assert!(link_is_gone(&link), "ジャンクション自体が消えていない");
     fx.assert_target_dir_intact("ジャンクションのごみ箱削除");
@@ -141,13 +143,16 @@ fn deleting_a_folder_that_contains_a_junction_keeps_the_link_target() {
         make_junction(&outer.join("J"), &fx.target_dir);
 
         let fs = LocalFileSystem::new();
+        // ごみ箱送りの側だけガードが要る（完全削除はごみ箱を経由しないので残骸を作らない）。
+        let mut _trash = None;
         let what = if permanent {
             fs.delete_items_permanently(std::slice::from_ref(&outer), None, None, None, None)
                 .expect("配下にジャンクションを含むフォルダーの完全削除");
             "配下にジャンクションを含むフォルダーの完全削除"
         } else {
-            fs.delete_items(std::slice::from_ref(&outer), None, None, None, None)
-                .expect("配下にジャンクションを含むフォルダーのごみ箱削除");
+            let (guard, result) = Recycled::send(&fs, std::slice::from_ref(&outer));
+            result.expect("配下にジャンクションを含むフォルダーのごみ箱削除");
+            _trash = Some(guard);
             "配下にジャンクションを含むフォルダーのごみ箱削除"
         };
 
@@ -170,8 +175,8 @@ fn delete_of_a_directory_symlink_keeps_the_link_target() {
     assert!(try_dir_symlink(&permanent, &fx.target_dir));
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(std::slice::from_ref(&trashed), None, None, None, None)
-        .expect("ディレクトリシンボリックリンクのごみ箱削除");
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&trashed));
+    result.expect("ディレクトリシンボリックリンクのごみ箱削除");
     fs.delete_items_permanently(std::slice::from_ref(&permanent), None, None, None, None)
         .expect("ディレクトリシンボリックリンクの完全削除");
 
@@ -194,8 +199,8 @@ fn delete_of_a_file_symlink_keeps_the_link_target() {
     assert!(try_file_symlink(&permanent, &fx.target_file));
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(std::slice::from_ref(&trashed), None, None, None, None)
-        .expect("ファイルシンボリックリンクのごみ箱削除");
+    let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&trashed));
+    result.expect("ファイルシンボリックリンクのごみ箱削除");
     fs.delete_items_permanently(std::slice::from_ref(&permanent), None, None, None, None)
         .expect("ファイルシンボリックリンクの完全削除");
 
