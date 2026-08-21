@@ -2935,6 +2935,174 @@ fn test_service_root_parents_point_to_cloud_section() {
     );
 }
 
+// ─── Dropbox の綴り（表示は復号 / 入力は再エンコード、#1779）───────────────────
+
+/// アドレスバーは**セグメントを復号して**出す。符号化のまま出すと、日本語のフォルダーが
+/// `%E6%97%A5%E6%9C%AC%E8%AA%9E` として並ぶ。
+///
+/// 正規 URL（永続化・API 側が読む形）は**符号化のまま**であることを同時に固定する。
+/// 表示のために正規形まで復号すると、`to_canonical_url()` → `from_string()` の往復と
+/// FS 境界のパス（`path_display_to_url` が各セグメントをエンコードする契約）が崩れる。
+#[test]
+fn dropbox_address_bar_decodes_segments_while_the_canonical_url_stays_encoded() {
+    for (url, display) in [
+        (
+            "https://www.dropbox.com/home/My%20Work",
+            "https://www.dropbox.com/home/My Work",
+        ),
+        (
+            "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E/%E8%B3%87%E6%96%99.txt",
+            "https://www.dropbox.com/home/日本語/資料.txt",
+        ),
+        // ルートと符号化の要らない名前は素通し。
+        (
+            "https://www.dropbox.com/home",
+            "https://www.dropbox.com/home",
+        ),
+        (
+            "https://www.dropbox.com/home/Work/Projects",
+            "https://www.dropbox.com/home/Work/Projects",
+        ),
+    ] {
+        let vp = VirtualPath::Dropbox {
+            url: url.to_string(),
+        };
+        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(vp.to_canonical_url(), url, "正規 URL は符号化のまま: {url}");
+    }
+}
+
+/// **同じ場所の綴りは 1 通り。** `address_bar_path()` の末尾と `file_name()` が一致する。
+///
+/// #1779 の欠陥そのもので、パンくず（`file_name()` 由来）が `My Work` を出しているのに
+/// アドレス欄（`address_bar_path()` 由来）だけが `My%20Work` を出していた。片側だけ直しても
+/// 綴りは 2 通りのままなので、**対で**縛る。`tag://` の「場所」列が空欄になっていたのも
+/// この食い違いが原因（`tag_aggregate_filesystem` の照合ガードが落としていた）。
+#[test]
+fn dropbox_address_bar_and_file_name_spell_the_name_the_same_way() {
+    for url in [
+        "https://www.dropbox.com/home/My%20Work",
+        "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E",
+        "https://www.dropbox.com/home/Work/Projects",
+    ] {
+        let vp = VirtualPath::Dropbox {
+            url: url.to_string(),
+        };
+        let display = vp.address_bar_path();
+        let name = vp.file_name().expect("名前が取れる");
+        assert!(
+            display.ends_with(&name),
+            "アドレスバー {display:?} の末尾が名前 {name:?} と綴りが違う"
+        );
+    }
+}
+
+/// **表示値を打ち直すと同じ場所へ戻る。**
+///
+/// アドレスバーの編集初期値は `address_bar_path()` そのもの（`status_ui_controller`）なので、
+/// 無変更の Enter は「表示値の打ち直し」と同じ経路を通る。表示を復号したのに入力側を
+/// 揃えないと、ここで `Dropbox { "…/My Work" }` という**別の値**が生まれ、タブ合流（#1712）・
+/// 履歴の重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
+///
+/// エンコード済みを打ち直す経路（「パスをコピー」が返す webUrl、保存済みの履歴）も
+/// 同じ値へ落ちることを併せて見る。
+#[test]
+fn dropbox_input_normalizes_both_spellings_to_the_canonical_url() {
+    let canonical = VirtualPath::Dropbox {
+        url: "https://www.dropbox.com/home/My%20Work".to_string(),
+    };
+
+    // 表示値の打ち直し（復号形）
+    assert_eq!(
+        VirtualPath::from_string(&canonical.address_bar_path()),
+        canonical
+    );
+    // 正規 URL の打ち直し（符号化形）
+    assert_eq!(
+        VirtualPath::from_string(&canonical.to_canonical_url()),
+        canonical
+    );
+    // 入力の既定値（アドレスバー履歴・Goto ダイアログ）も同じ場所へ戻る
+    assert_eq!(
+        VirtualPath::from_string(&canonical.to_input_default()),
+        canonical
+    );
+
+    // 日本語も同じ。復号形で打っても正規形（`%E6%…`）へ揃う。
+    let ja = VirtualPath::from_string("https://www.dropbox.com/home/日本語");
+    assert_eq!(
+        ja,
+        VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E".to_string(),
+        }
+    );
+}
+
+/// **構造の区切りに化ける 3 文字（`%` / `/` / `?`）は名前の中では `%XX` のまま残す**
+/// （PR #1792 レビュー P2）。
+///
+/// 素通しでデコードすると変換が全単射でなくなり、打ち直しが別の場所を指す。Dropbox は
+/// Windows と違ってこれらを名前に置ける（`/` はパス区切りなので実際には現れないが、
+/// 手打ち・貼り付けの URL には現れうる）。
+///
+/// **実クエリの有無の両方で見る**のが要点——クエリが付いていると、裸の `?` は境界が 2 個に
+/// なって割れ方まで変わる。
+#[test]
+fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
+    // (名前の正規形, 期待する表示セグメント, その名前が表す実際の文字列)
+    for (encoded_name, displayed_name) in [
+        // `?` … 裸にするとクエリ境界に化ける
+        ("What%3Fnext", "What%3Fnext"),
+        // `/` … 裸にすると存在しない階層が 1 段増える
+        ("a%2Fb", "a%2Fb"),
+        // `%` … 裸にすると後続の 2 桁が別のエスケープとして読み直される（`a%41b` → `aAb`）
+        ("a%2541b", "a%2541b"),
+    ] {
+        for query in ["", "?role=personal"] {
+            let url = format!("https://www.dropbox.com/home/{encoded_name}{query}");
+            let vp = VirtualPath::Dropbox { url: url.clone() };
+            assert_eq!(
+                vp.address_bar_path(),
+                format!("https://www.dropbox.com/home/{displayed_name}{query}"),
+                "表示: {url}"
+            );
+            assert_eq!(
+                VirtualPath::from_string(&vp.address_bar_path()),
+                vp,
+                "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            );
+        }
+    }
+
+    // 日常的に効く側（空白・非 ASCII）は素のまま出る——読みやすさの目的は損なわれない。
+    let ja = VirtualPath::Dropbox {
+        url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E%3Fx".to_string(),
+    };
+    assert_eq!(
+        ja.address_bar_path(),
+        "https://www.dropbox.com/home/日本語%3Fx"
+    );
+    assert_eq!(VirtualPath::from_string(&ja.address_bar_path()), ja);
+}
+
+/// クエリ（`?role=…` / `?preview=…`）は**名前ではない**ので、復号でも正規化でも落とさない。
+///
+/// 落とすと表示値の打ち直しが別の場所を指す。`search://` の base 退避（#1026）が見ている
+/// 「base 自身が `?` を持つ」形もここに依存している。
+#[test]
+fn dropbox_keeps_the_query_string_through_display_and_input() {
+    let url = "https://www.dropbox.com/home/My%20Work?role=personal";
+    let vp = VirtualPath::Dropbox {
+        url: url.to_string(),
+    };
+    assert_eq!(
+        vp.address_bar_path(),
+        "https://www.dropbox.com/home/My Work?role=personal"
+    );
+    assert_eq!(VirtualPath::from_string(url), vp);
+    assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
+}
+
 // ─── Box ────────────────────────────────────────────────────────────────────
 
 #[test]

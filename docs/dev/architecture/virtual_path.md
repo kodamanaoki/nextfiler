@@ -401,7 +401,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Search` | `search://file:///C:/Users/foo?q=report&type=pdf`（base 自身がクエリを持つときのみ `search://?base=https%3A%2F%2F...%3Fe%3Dabcd&q=report`） |
 
 - `file://` のローカルパスはセパレータを `/` に変換するのみで、パーセントエンコードは行わない（`from_string()` 側はプレフィックス除去とセパレータ復元で逆変換するため、エンコードなしでも往復が保証される）。
-- SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。
+- SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。3 者とも `from_string()` がパスセグメントを decode→encode の冪等変換にかけて格納するため（共有リンクは除く）、**エンコード済み・未エンコードのどちらを打っても同じ値**へ落ちる。表示側（`address_bar_path()`）がデコードした綴りを出す以上、この正規化と対でないと同じ場所が別物になる（#1779）。
 - `Sftp` / `Ftp` / `WebDav` は `path` の各セグメントをパーセントエンコードし、ポートは既定値でも省略せず常に出力する。ユーザーが空のとき（匿名接続の入口）は 3 者とも `user@` を省く（`sftp://example.com:22/`）。`from_string()` は `user@` の有無どちらも受理するため往復は保たれる。`Sftp` だけは以前 `@` を残しており（`sftp://@example.com:22/`）、正規 URL を文字列キーにする永続データは config の v1→v2 migration で書き換える（#1232。[config_migration.md](../development/config_migration.md)）。
 - `Search` は未指定のフィルターをキーごと省く。条件が `term` だけなら #482 当時の URL と一字一句同じになり、保存済みの `search://` がそのまま通る。base の正規 URL が `?` を含むときだけ `base=` への退避形式に切り替える（#1026。上記の NOTE）。
 - `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
@@ -417,7 +417,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Archive` | `C:\data.zip\folder\file.txt`（ネイティブ連結） |
 | `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`（parsing name そのまま） |
 | `SharePoint` / `OneDrive` | `https://...`（パスセグメントをデコードした実 URL） |
-| `Dropbox` | `https://www.dropbox.com/home/...` |
+| `Dropbox` | `https://www.dropbox.com/home/My Work`（パスセグメントをデコードした実 URL。クエリ `?role=…` / `?preview=…` は保持する。名前の中の `%` / `/` / `?` は構造の区切りに化けるため `%25` / `%2F` / `%3F` のまま残す。#1779） |
 | `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
 | `Box` | `Box/Folder1`（パンくず名） |
 | `Sftp` / `Ftp` / `WebDav` | `sftp://alice@example.com:22/home/alice`（`path` はデコード済みなのでそのまま。ユーザーが空なら `user@` を省く） |

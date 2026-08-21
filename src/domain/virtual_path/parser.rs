@@ -209,8 +209,16 @@ impl VirtualPath {
         }
         if is_dropbox_url(path_str) {
             debug!("[VirtualPath::from_string] → Dropbox branch");
+            // SharePoint / OneDrive と同じく decode→encode の冪等変換を通し、綴りを 1 通りへ
+            // 揃える（#1779）。クエリ（`?role=…`）は分離して保持されるので、`search://` の
+            // base 退避（#1026）が見ている形は変わらない。
+            //
+            // **アドレスバーの表示は復号済み**（`display.rs` の `decode_url_path_segments`）で、
+            // 無変更の Enter はその復号形を打ち直すのと同じ経路を通る。ここで正規化しないと
+            // `Dropbox { "…/My Work" }` という**別の値**になり、タブ合流（#1712）・履歴の
+            // 重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
             return Self::Dropbox {
-                url: path_str.to_string(),
+                url: url_normalizer::normalize_https_url_for_input(path_str),
             };
         }
         if Self::is_shell_parsing_name(path_str) {

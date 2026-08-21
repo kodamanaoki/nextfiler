@@ -116,9 +116,9 @@ segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 
 ### 2.7 Dropbox
 
-Dropbox の Web URL（`https://www.dropbox.com/home/...`）をそのまま格納する。ルートは
-`https://www.dropbox.com/home` で、その親は「クラウドドライブ」セクション（`cloud://`）になる。
-詳細は [Dropbox 仕様](dropbox.md)。
+Dropbox の Web URL（`https://www.dropbox.com/home/...`）をパーセントエンコードした形式で格納する
+（SharePoint / OneDrive と同じ扱い。#1779）。ルートは `https://www.dropbox.com/home` で、その親は
+「クラウドドライブ」セクション（`cloud://`）になる。詳細は [Dropbox 仕様](dropbox.md)。
 
 ### 2.8 Sftp / Ftp / WebDav（接続型サーバー）
 
@@ -177,7 +177,7 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
 5. SharePoint URL に該当 → `SharePoint`
 6. それ以外（ネイティブパス・UNC 等） → `Physical`
 
-正規 URL スキーム（`scheme://`）と従来形式（ネイティブパス `C:\...`、実 https URL、`::{GUID}`）の双方を受理する。後者は後方互換ではなくアドレスバー入力 UX のため。OneDrive / SharePoint の URL は、エンコード済み・未エンコードのどちらの入力も受け付ける（`normalize_https_url_for_input()` で冪等正規化）。
+正規 URL スキーム（`scheme://`）と従来形式（ネイティブパス `C:\...`、実 https URL、`::{GUID}`）の双方を受理する。後者は後方互換ではなくアドレスバー入力 UX のため。OneDrive / SharePoint / Dropbox の URL は、エンコード済み・未エンコードのどちらの入力も受け付ける（`normalize_https_url_for_input()` で冪等正規化。共有リンクは除く）。3 者とも `address_bar_path()` がデコード済みの綴りを出すため、**アドレスバーの表示値をそのまま打ち直しても同じ値へ戻る**（#1779。表示と入力は対で塞ぐ）。
 
 スキーム別の分解規則:
 

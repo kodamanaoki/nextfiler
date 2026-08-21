@@ -5,6 +5,10 @@ use std::path::{Component, Path, PathBuf, Prefix};
 /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
 /// クエリ文字列 (? 以降) はそのまま保持する。
 /// `#` はパス内のフォルダー名の一部として扱い、`%23` にエンコードする。
+///
+/// **[`decode_https_url_path_for_display`] と対で使う。** あちらが表示（復号）、こちらが入力
+/// （再エンコード）で、片方だけ変えると同じ場所の綴りが 2 通りに増え、別物として扱われる
+/// （#1779）。
 pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
     let rest = match url_str.strip_prefix("https://") {
         Some(r) => r,
@@ -39,6 +43,67 @@ pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
     format!("https://{}{}{}", host, encoded_path, query)
+}
+
+/// 格納済みの https:// URL を、アドレスバー・パンくずへ出す人間可読な綴りへ直す（#1779）。
+/// 各パスセグメントをデコードし、ホストとクエリ文字列 (? 以降) はそのまま保持する。
+///
+/// **[`normalize_https_url_for_input`] の逆向きで、対で使う。** 表示だけを復号して入力側を
+/// 揃えないと、アドレスバーの編集初期値（＝この戻り値）を無変更で Enter したときに別の値が
+/// 生まれ、同じ場所が別物として扱われる。
+///
+/// クエリを落とさないのも同じ理由——落とすと打ち直しが別の場所を指す。SharePoint / OneDrive の
+/// 表示は [`url::Url`] で組み直すためクエリが落ちるが、あちらは共有リンク（`?e=…`）を
+/// `from_string` の正規化ごと素通しする作りで、事情が違う。
+///
+/// # 構造の区切りに化ける 3 文字はエスケープしたまま残す
+///
+/// デコードを素通しにすると変換が**全単射でなくなる**。読み手
+/// （[`normalize_https_url_for_input`]）が特別扱いするのは `%`（エスケープの導入子）・
+/// `/`（セグメント区切り）・`?`（クエリ境界）の 3 つで、名前の中のこれらを裸にすると
+/// 打ち直しが**別の場所**を指す（PR #1792 レビュー P2）:
+///
+/// - `…/What%3Fnext` → 表示 `…/What?next` → 打ち直すと `next` がクエリになる。
+/// - `…/a%2Fb` → 表示 `…/a/b` → 打ち直すと**存在しない階層が 1 段増える**。
+/// - `…/a%2541b`（名前は `a%41b`）→ 表示 `…/a%41b` → 打ち直すと `aAb` になる。
+///
+/// そこでデコード後にこの 3 文字だけを `%XX` へ戻す。`%` を先に戻すのが要点で、後回しにすると
+/// ここで足した `%3F` / `%2F` の `%` まで二重にエスケープしてしまう。
+///
+/// 代償は「名前に `%` `/` `?` を含むフォルダーだけアドレスバーの綴りが読みにくくなる」こと。
+/// 空白・非 ASCII——つまり日常的に効く側——は素のまま出るので、可読性の目的は損なわれない。
+/// パンくずは [`VirtualPath::file_name`](super::ops::VirtualPathOps::file_name) 由来なので
+/// これらの名前でもデコード済みのまま出る（そちらは打ち直しの入口ではない）。
+pub(super) fn decode_https_url_path_for_display(url_str: &str) -> String {
+    let rest = match url_str.strip_prefix("https://") {
+        Some(r) => r,
+        None => return url_str.to_string(),
+    };
+    // host と path_and_rest を分離する（`normalize_https_url_for_input` と同じ切り方）。
+    let Some(pos) = rest.find('/') else {
+        // パスなし（ホストのみ）＝復号するものが無い。
+        return url_str.to_string();
+    };
+    let (host, path_and_rest) = (&rest[..pos], &rest[pos..]);
+    let (path_str, query) = match path_and_rest.find('?') {
+        Some(pos) => (&path_and_rest[..pos], &path_and_rest[pos..]),
+        None => (path_and_rest, ""),
+    };
+    let decoded_path = path_str
+        .split('/')
+        .map(|seg| {
+            let decoded = urlencoding::decode(seg)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| seg.to_string());
+            // `%` を最初に戻す（順序を変えると足した `%3F` / `%2F` を二重にエスケープする）。
+            decoded
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('/', "%2F")
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("https://{}{}{}", host, decoded_path, query)
 }
 
 /// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメーターを解決して正規のURLを返す。
