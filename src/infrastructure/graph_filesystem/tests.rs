@@ -942,6 +942,27 @@ fn search_sends_the_content_needle_when_both_are_given() {
     m.assert();
 }
 
+/// 表示名は出せないと表明する（#1791）。
+///
+/// Graph 双子の境界パスは `https://{site}/{library}/{item_path}` という URL で、セグメントは
+/// パーセントエンコードされている。トレイト既定の `Path::file_name()` はそれをそのまま返すため、
+/// 呼び出し元が個別に復号して回る形になっていた。実名を持つドメイン側
+/// （`VirtualPath::file_name()`）へ落とすため、ここは `None`。
+#[test]
+fn display_name_is_not_taken_from_the_encoded_boundary_path() {
+    let fs = test_fs("http://localhost");
+    assert_eq!(
+        fs.get_display_name(Path::new(
+            "https://contoso.sharepoint.com/sites/team/Shared%20Documents"
+        )),
+        None
+    );
+    assert_eq!(
+        fs.get_display_name(Path::new("https://onedrive.live.com/root")),
+        None
+    );
+}
+
 /// 能力宣言の境界。検索語が 1 語も無い条件と空フォルダー条件は引き受けない
 /// （前者は `q=''` の扱いがサービス仕様であいまい、後者は検索 API で表現できない）。
 #[test]
