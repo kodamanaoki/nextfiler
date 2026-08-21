@@ -35,6 +35,7 @@ use crate::domain::{FileItem, FileSystem};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::s3_filesystem::S3Connections;
 use crate::infrastructure::sftp_filesystem::SftpConnections;
+use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -151,6 +152,19 @@ pub struct Navigator {
     current_path: VirtualPath,
 }
 
+/// スキーム解決に失敗した場所を埋める（#1802）。
+///
+/// タブは必ず何らかの `FileSystem` を持つので、「解決できなかった」を表す器が要る。**ローカル
+/// FS で埋めない**——それは落ちないための最後の砦であって正しい答えではなく、そのタブだけが
+/// 名前も操作も別物になる（[`UnresolvedFileSystem`] のモジュール解説）。
+///
+/// 使うのは `Navigator::new` と [`Navigator::relocate_without_listing`]、そして再列挙のたびに
+/// 引き直す [`Navigator::prepare_refresh`] の 3 か所だけ。`prepare_*` 系は解決の失敗を `Err`
+/// のまま呼び出し元へ返せるので、埋め草を挟む必要が無い。
+fn unresolved_fs(cause: AppError) -> Arc<dyn FileSystem> {
+    Arc::new(UnresolvedFileSystem::new(cause))
+}
+
 impl Navigator {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -167,7 +181,7 @@ impl Navigator {
         start_path: VirtualPath,
     ) -> Self {
         let initial_path = start_path;
-        let mut router = FileSystemRouter::new(
+        let router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
             cloud_fs,
@@ -182,9 +196,14 @@ impl Navigator {
         // 生成時点は「まだどこにも居ない」。`initial_path` を現在地として渡すと、アーカイブの
         // FS 再利用条件（現在地が同じアーカイブなら作り直さない）がパスだけで成立し、
         // まだそのアーカイブの FS ではない `local_fs` がそのまま返ってしまう（#1199）。
+        //
+        // 解決できないときは**ローカル FS で埋めない**（#1802）。前回終了時に開いていた
+        // クラウド／接続型のタブは、ログイン・接続の前に復元されうる。ローカルで埋めると
+        // そのタブだけが別の場所を見に行き、名前も操作も別物になる
+        // （[`UnresolvedFileSystem`] のモジュール解説）。
         let initial_fs = router
             .resolve_initial(&initial_path)
-            .unwrap_or_else(|_| local_fs.clone());
+            .unwrap_or_else(unresolved_fs);
         Self {
             router,
             history: NavigationHistory::new(initial_path.clone()),
@@ -216,7 +235,7 @@ impl Navigator {
     /// 遷移先の FS は [`FileSystemRouter::resolve_initial`] で引き直す。現在地を渡す
     /// `resolve` ではないのは、**現在地がもう無効だから**——アーカイブの再利用条件のように
     /// 現在の FS を返しうる経路へ、退避させたい当の FS を渡すことになる（#1199 と同型）。
-    /// 解決できない場合はローカル FS へ倒す（`Navigator::new` と同じ最後の砦）。
+    /// 解決できない場合は理由を抱えた埋め草を挟む（`Navigator::new` と同じ最後の砦。#1802）。
     ///
     /// 履歴には通常の遷移と同じく push する。**元の場所を履歴から消さない**のは、アクティブ
     /// タブの退避（`navigate_to_path`）と挙動を揃えるため。戻れば再解決が走り、削除済みなら
@@ -225,7 +244,7 @@ impl Navigator {
         let fs = self
             .router
             .resolve_initial(&path)
-            .unwrap_or_else(|_| self.router.local_fs());
+            .unwrap_or_else(unresolved_fs);
         self.current_fs = fs;
         self.current_path = path.clone();
         self.history.push(path);
@@ -365,10 +384,34 @@ impl Navigator {
     }
 
     /// 現在の fs/path で再列挙する要求を組み立てる（履歴は変更しない）。
+    ///
+    /// # 未解決のまま持ち越している場所はここで引き直す（#1802）
+    ///
+    /// 掴んでいるのが埋め草（[`UnresolvedFileSystem`]）なら、現在地の FS を解決し直す。
+    /// **タブは切り替えのたびにここを通る**（`activate_tab` → `refresh_pane` →
+    /// `navigate_refresh`）ので、引き直さないと未解決のタブは永久に未解決のまま——
+    /// ログイン・接続を済ませても、そのタブから離れて戻ってくるまで復帰しない。
+    ///
+    /// 引き直しても解決できなければ**新しい理由で埋め草を作り直す**。使い回すと、
+    /// 「未ログイン」で埋めたタブが、その後ログアウトから接続削除へ状況が変わっても古い理由を
+    /// 言い続ける。
+    ///
+    /// 解決した FS をここで `current_fs` へ書かない（`&self`）のは、確定は列挙が通ってから
+    /// という規約（`begin_navigation` / `commit_navigation`）に合わせるため。列挙が失敗すれば
+    /// タブは埋め草を掴んだままで、次の再列挙でまた引き直す。
+    ///
+    /// [`UnresolvedFileSystem`]: crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem
     pub fn prepare_refresh(&self) -> NavigationRequest {
+        let fs = if self.current_fs.unresolved_cause().is_some() {
+            self.router
+                .resolve_initial(&self.current_path)
+                .unwrap_or_else(unresolved_fs)
+        } else {
+            self.current_fs.clone()
+        };
         NavigationRequest {
             path: self.current_path.clone(),
-            fs: self.current_fs.clone(),
+            fs,
             kind: NavKind::Replace,
             target_name: None,
             show_hidden: false,
@@ -600,6 +643,12 @@ impl Navigator {
 
     fn inject_onedrive_business_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.router.inject_onedrive_business_fs(fs);
+    }
+
+    /// Dropbox の FS をモックへ差し替える（テスト専用）。「ログインした」と同じ状態を作る
+    /// 唯一の手段で、未解決のまま復元されたタブが再列挙で復帰することを見るのに使う（#1802）。
+    fn inject_dropbox_fs(&mut self, fs: Arc<dyn FileSystem>) {
+        self.router.inject_dropbox_fs(fs);
     }
 
     pub fn set_current_path_for_test(&mut self, path: VirtualPath) {
@@ -1989,5 +2038,172 @@ mod tests {
         let path = VirtualPath::TagQuery { id: "t1".into() };
         let nav = navigator_showing(Arc::new(NamelessFs), path);
         assert_eq!(nav.get_display_name(), "tag://t1");
+    }
+
+    // ─── ログイン・接続の前に復元されたタブ — #1802 ──────────────────────────
+
+    /// 前回終了時に開いていた場所を開始パスにしてタブを作る（`left_tabs` の復元と同じ形）。
+    /// 認証も接続プロファイルも無い状態なので、クラウド／接続型はすべて解決に失敗する。
+    fn restored_tab(start: VirtualPath, local_fs: Arc<dyn FileSystem>) -> Navigator {
+        Navigator::new(
+            local_fs.clone(),
+            local_fs,
+            Arc::new(CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            S3Connections::for_test(),
+            Box::new(MockFactory),
+            vec![],
+            start,
+        )
+    }
+
+    fn dropbox_japanese() -> VirtualPath {
+        VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E".to_string(),
+        }
+    }
+
+    /// #1802 の本体。**未ログインのクラウド・未接続の接続型は、ローカル FS を掴んだまま
+    /// 復元されてはいけない。**
+    ///
+    /// 掴んでいたのが `local_fs` だと、そのタブだけが別の場所を見に行く——タブ名は境界パスの
+    /// 綴り（`%E6%97%A5%E6%9C%AC%E8%AA%9E`）になり、列挙は URL をローカルパスとして受けて
+    /// Win32 の禁止文字（`:`）で落ちる。**「ログインしていない」にも「入力が URL だった」にも
+    /// 触れないエラー**になるのが実害なので、3 つを対で見る: FS が別物でないこと・名前が
+    /// アドレス欄と同じ綴りであること・失敗の理由がそのスキームのものであること。
+    ///
+    /// クラウド（URL 系 / フラット ID 系）と接続型を並べるのは、**解決の失敗が 1 経路**
+    /// （`SchemeProvider::resolve` の `Err`）だから。1 つだけ直しても他が取り残される形の
+    /// 修正になっていないことを、種別をまたいで固定する。
+    #[test]
+    fn a_tab_restored_before_login_does_not_grab_the_local_filesystem() {
+        struct Case {
+            label: &'static str,
+            start: VirtualPath,
+            expected_name: &'static str,
+            is_expected_cause: fn(&AppError) -> bool,
+        }
+        let cases = vec![
+            Case {
+                label: "url 系クラウド（Dropbox）",
+                start: dropbox_japanese(),
+                expected_name: "日本語",
+                is_expected_cause: |e| matches!(e, AppError::DropboxError(_)),
+            },
+            Case {
+                label: "フラット id 系クラウド（Google Drive）",
+                start: VirtualPath::from_string("gdrive://root:Google%20Drive/abc123:写真"),
+                expected_name: "写真",
+                is_expected_cause: |e| matches!(e, AppError::GoogleDriveError(_)),
+            },
+            Case {
+                label: "接続型（SFTP）",
+                start: VirtualPath::Sftp {
+                    host: "nas.local".to_string(),
+                    port: 22,
+                    user: "alice".to_string(),
+                    path: "/home/alice/docs".to_string(),
+                },
+                expected_name: "docs",
+                is_expected_cause: |e| matches!(e, AppError::CredentialsNotConfigured(_)),
+            },
+        ];
+
+        for Case {
+            label,
+            start,
+            expected_name,
+            is_expected_cause,
+        } in cases
+        {
+            let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+            let nav = restored_tab(start, local_fs.clone());
+
+            assert!(
+                !Arc::ptr_eq(&nav.get_current_fs(), &local_fs),
+                "{label}: ローカル FS を掴んだまま復元されている"
+            );
+            assert!(
+                nav.get_current_fs().unresolved_cause().is_some(),
+                "{label}: 未解決であることが FS 自身から分からない"
+            );
+            assert_eq!(
+                nav.get_display_name(),
+                expected_name,
+                "{label}: タブ名がアドレス欄・パンくずと違う綴りになっている"
+            );
+
+            let err = nav.list_current().expect_err("未解決の場所は列挙できない");
+            assert!(
+                matches!(err, AppError::Unresolved(_)),
+                "{label}: 解決を経ていないことが型に出ていない: {err:?}"
+            );
+            assert!(
+                is_expected_cause(err.root_cause()),
+                "{label}: 利用者の次の一手へ繋がらない理由になっている: {:?}",
+                err.root_cause()
+            );
+        }
+    }
+
+    /// **タブを切り替えれば引き直す。** `activate_tab` → `refresh_pane` → `navigate_refresh` は
+    /// [`Navigator::prepare_refresh`] を通るので、ここで引き直さないと未解決のタブは永久に
+    /// 未解決のまま——ログインを済ませても、そのタブは復帰しない。
+    #[test]
+    fn refreshing_reresolves_a_tab_that_was_restored_before_login() {
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut nav = restored_tab(dropbox_japanese(), local_fs.clone());
+
+        // 未ログインのままなら、再列挙の要求もローカルではなく埋め草を運ぶ。
+        let before = nav.prepare_refresh();
+        assert!(
+            before.fs.unresolved_cause().is_some(),
+            "未解決のままの再列挙がローカル FS を運んでいる"
+        );
+
+        // ログイン相当（スロットへ FS が入る）。
+        let dropbox: Arc<dyn FileSystem> = Arc::new(NamelessFs);
+        nav.inject_dropbox_fs(dropbox.clone());
+
+        let after = nav.prepare_refresh();
+        assert!(
+            Arc::ptr_eq(&after.fs, &dropbox),
+            "ログイン後の再列挙が本物の FS を引き直していない"
+        );
+    }
+
+    /// 引き直すのは**未解決のときだけ**。解決済みの FS を毎回引き直すと、アーカイブは
+    /// 現在地を見る再利用条件（#1199）へ `resolve_initial`（現在地を渡さない）で入ることに
+    /// なり、再列挙のたびに FS が作り直される。
+    #[test]
+    fn refreshing_keeps_a_resolved_filesystem_as_is() {
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
+        let nav = make_navigator(local_fs, "C:\\test", vec![]);
+        let held = nav.get_current_fs();
+
+        assert!(
+            Arc::ptr_eq(&nav.prepare_refresh().fs, &held),
+            "解決済みの FS が再列挙のたびに作り直されている"
+        );
+    }
+
+    /// 背面タブの退避（#1593）も同じ最後の砦を通る。行き先が解決できないときにローカルへ
+    /// 倒すと、退避したはずのタブが `Navigator::new` と同じ状態になる。
+    #[test]
+    fn relocating_to_an_unresolvable_place_does_not_fall_back_to_the_local_filesystem() {
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut nav = make_navigator(local_fs.clone(), "C:\\", vec![]);
+
+        nav.relocate_without_listing(dropbox_japanese());
+
+        assert!(
+            !Arc::ptr_eq(&nav.get_current_fs(), &local_fs),
+            "退避先を解決できないときにローカル FS へ倒れている"
+        );
+        assert!(nav.get_current_fs().unresolved_cause().is_some());
+        assert_eq!(nav.get_display_name(), "日本語");
     }
 }

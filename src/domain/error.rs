@@ -115,6 +115,25 @@ pub enum AppError {
     /// 開く**のを避けるため、型で区別する。
     #[error("File system retired: {0}")]
     FileSystemRetired(String),
+    /// その場所の [`FileSystem`](crate::domain::FileSystem) をまだ解決できていない（#1802）。
+    /// `0` は解決が失敗した理由（未ログイン・未接続など）。
+    ///
+    /// [`AppError::FileSystemRetired`] と違い、**一度も繋がっていない**状態を表す。前回終了時に
+    /// 開いていたクラウド／接続型のタブを、ログインしないまま復元したときがこれ。
+    ///
+    /// # 利用者から見た振る舞いは内側と同じ
+    ///
+    /// [`message_key`](Self::message_key) / [`message_args`](Self::message_args) /
+    /// [`severity`](Self::severity) は**内側へ委譲する**。同じ場所をアドレス欄に直接打った
+    /// ときと文言が変わってしまうと、「タブから開いたときだけ違うことを言う」という
+    /// 本件（#1802）と同じ形の食い違いを作ることになる。バリアントで振り分ける判定
+    /// （`presence_from_app_error` など）も [`root_cause`](Self::root_cause) 越しに見ること。
+    ///
+    /// この包みが在るのは、埋め草の FS が**同じ失敗を何度も所有権つきで返す**必要があるため
+    /// （`AppError` は `Io(io::Error)` を持つので `Clone` できない）。ログには
+    /// `Unresolved(...)` として残り、「解決を経ずに掴んでいた」ことが後から分かる。
+    #[error("Location is unresolved: {0}")]
+    Unresolved(std::sync::Arc<AppError>),
     /// 認可されたアクセストークンのスコープ（権限）が不足している。
     /// サイレントリフレッシュでは解消せず、強制再同意（ログアウト→再ログイン）を要する。
     /// `0` は対象サービス名（例: "Google Drive"）。
@@ -511,10 +530,25 @@ where
 const NAME_LIST_LIMIT: usize = 5;
 
 impl AppError {
+    /// 包みを剥がした**本当の失敗理由**を返す（#1802）。包んでいなければ自分自身。
+    ///
+    /// [`AppError::Unresolved`] は「解決を経ずに掴んでいた」という素性を運ぶだけの包みなので、
+    /// **バリアントで振り分ける判定はすべてここを通す**。素通しにすると、同じ理由でも
+    /// タブ経由かアドレス欄経由かで分岐が変わる——`presence_from_app_error` がその実例で、
+    /// 包んだままだと「確かに無い」が「判定不能」に化ける。
+    pub fn root_cause(&self) -> &AppError {
+        match self {
+            AppError::Unresolved(inner) => inner.root_cause(),
+            other => other,
+        }
+    }
+
     /// i18n メッセージキーを返します。バリアント→キーの写像はここを唯一の源とし、
     /// 通知側（`ErrorPresenter`）で再列挙しないこと。
     pub fn message_key(&self) -> &'static str {
         match self {
+            // 包みは利用者に見せない。同じ場所をアドレス欄へ直接打ったときと同じ文言にする。
+            AppError::Unresolved(inner) => inner.message_key(),
             AppError::Io(_) => "error-io",
             AppError::PermissionDenied(_) => "error-permission-denied",
             AppError::PathNotFound(_) => "error-path-not-found",
@@ -582,6 +616,8 @@ impl AppError {
     /// ないものは [`ErrorDetail::Raw`]。
     pub fn message_args(&self) -> Vec<(&'static str, ErrorDetail)> {
         match self {
+            // キーを内側から取る以上、引数も内側から取らないと差し込みが噛み合わない。
+            AppError::Unresolved(inner) => inner.message_args(),
             AppError::Io(e) => vec![("message", e.to_string().into())],
             AppError::PermissionDenied(p) => vec![("message", p.clone().into())],
             AppError::PathNotFound(p) => vec![("message", p.clone().into())],
@@ -656,6 +692,9 @@ impl AppError {
     /// - `Blocking`: それ以外の続行不能エラー。モーダルダイアログで確認を促す。
     pub fn severity(&self) -> ErrorSeverity {
         match self {
+            // 出し方も内側に合わせる。包みで一律 `Blocking` にすると、キャンセル由来の理由が
+            // タブ経由のときだけモーダルになる。
+            AppError::Unresolved(inner) => inner.severity(),
             AppError::OperationCancelled | AppError::AuthenticationCancelled => {
                 ErrorSeverity::Notice
             }
@@ -919,5 +958,79 @@ mod tests {
         // 固定文言 "Unauthorized" を差し込んでいた頃は ja でも英語が本文へ出ていた。
         assert_eq!(AppError::Unauthorized.message_key(), "error-unauthorized");
         assert!(AppError::Unauthorized.message_args().is_empty());
+    }
+
+    // ─── 解決を経ずに掴んでいた場所の包み — #1802 ────────────────────────────
+
+    /// **利用者から見た振る舞いは内側と完全に同じ。**
+    ///
+    /// 同じ場所をアドレス欄へ直接打ったときと文言が変わると、「タブから開いたときだけ違うことを
+    /// 言う」という #1802 と同じ形の食い違いを新しく作ることになる。キー・引数・出し方の 3 つは
+    /// 別々に潰せるので、3 つとも見る。
+    #[test]
+    fn unresolved_speaks_with_the_voice_of_the_reason_it_wraps() {
+        // `AppError` は `Io(io::Error)` を持つので `Clone` できない。同じ値を 2 つ作るために
+        // ファクトリで持つ（この不便さが `Unresolved` が `Arc` を包む理由そのもの）。
+        let reasons: [fn() -> AppError; 4] = [
+            || AppError::DropboxError("Dropbox is not configured or not logged in".to_string()),
+            || {
+                AppError::CredentialsNotConfigured(
+                    "sftp://nas.local:22 is not connected".to_string(),
+                )
+            },
+            || AppError::PathNotFound("gdrive://id3".to_string()),
+            // キャンセル由来は `Notice`。包みで一律 `Blocking` にすると、ここだけ
+            // モーダルダイアログに化ける。
+            || AppError::OperationCancelled,
+        ];
+        for make in reasons {
+            let inner = make();
+            let wrapped = AppError::Unresolved(std::sync::Arc::new(make()));
+            assert_eq!(
+                wrapped.message_key(),
+                inner.message_key(),
+                "キーが内側と違う: {inner:?}"
+            );
+            assert_eq!(
+                wrapped.message_args(),
+                inner.message_args(),
+                "引数が内側と違う: {inner:?}"
+            );
+            assert_eq!(
+                wrapped.severity(),
+                inner.severity(),
+                "出し方が内側と違う: {inner:?}"
+            );
+        }
+    }
+
+    /// バリアントで振り分ける判定は [`AppError::root_cause`] を通す。包みは何重でも剥がれる
+    /// （`prepare_refresh` が引き直しに失敗すると、包みを作り直す形になるため）。
+    #[test]
+    fn root_cause_peels_every_wrapper() {
+        let bare = AppError::PathNotFound("gdrive://id3".to_string());
+        assert!(matches!(bare.root_cause(), AppError::PathNotFound(_)));
+
+        let once = AppError::Unresolved(std::sync::Arc::new(AppError::PathNotFound(
+            "gdrive://id3".to_string(),
+        )));
+        assert!(matches!(once.root_cause(), AppError::PathNotFound(_)));
+
+        let twice = AppError::Unresolved(std::sync::Arc::new(once));
+        assert!(matches!(twice.root_cause(), AppError::PathNotFound(_)));
+    }
+
+    /// ログには包みが見える。「解決を経ずに掴んでいた」ことは診断の手がかりなので、
+    /// 利用者向けの文言と違って畳まない。
+    #[test]
+    fn display_keeps_the_unresolved_provenance_for_logs() {
+        let err = AppError::Unresolved(std::sync::Arc::new(AppError::DropboxError(
+            "Dropbox is not configured or not logged in".to_string(),
+        )));
+        assert_eq!(
+            err.to_string(),
+            "Location is unresolved: Dropbox error: \
+             Dropbox is not configured or not logged in"
+        );
     }
 }

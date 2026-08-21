@@ -731,6 +731,22 @@ pub trait FileSystem: Send + Sync {
     /// （`cloud_logged_out_filesystem_cannot_reach_the_service` が固定している）。
     /// ローカル・アーカイブ・疑似 FS は無効化される概念そのものを持たない。
     fn retire(&self) {}
+
+    /// この FS が「まだ解決できていない場所」の埋め草なら、解決が失敗した理由（#1802）。
+    ///
+    /// 前回終了時に開いていたクラウド／接続型のタブは、ログイン・接続の前に復元されうる。
+    /// そのときスキーム解決は失敗するが、タブは何らかの `FileSystem` を持たなければ成立
+    /// しない。ローカル FS で埋めると**そのタブだけ別の場所を見に行く**（タブ名は境界パスの
+    /// 綴りになり、列挙は URL をローカルパスとして受けて「無効なファイル名です」になる）ので、
+    /// 代わりに理由を抱えた埋め草を挟む。
+    ///
+    /// 実装するのは `UnresolvedFileSystem` だけ。呼ぶ側は「引き直すべきか」の判定に使う
+    /// （[`Navigator::prepare_refresh`] がログイン後の復帰のために引き直す）。
+    ///
+    /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
+    fn unresolved_cause(&self) -> Option<Arc<AppError>> {
+        None
+    }
 }
 
 /// ネイティブ copy/move で実際に作られたトップレベル宛先 1 件の捕捉結果（#560）。

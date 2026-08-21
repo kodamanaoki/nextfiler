@@ -67,7 +67,7 @@ impl FileSystemRouter {
     /// 登録された [`SchemeProvider`] を **先頭一致**で評価する。アーカイブ FS の再利用判定の
     /// ために `current_fs` と `current_path` を [`ResolveContext`] として渡す。
     pub fn resolve(
-        &mut self,
+        &self,
         path: &VirtualPath,
         current_fs: &Arc<dyn FileSystem>,
         current_path: &VirtualPath,
@@ -82,7 +82,7 @@ impl FileSystemRouter {
     /// パスだけが一致して条件が成立し、まだそのアーカイブの FS ではない現在の FS
     /// （生成時点は `local_fs`）がそのまま返る。結果、アーカイブを開始パスにしたタブは
     /// ローカル FS でアーカイブ内を見に行き、必ず「アーカイブ内にパスが存在しません」になる。
-    pub fn resolve_initial(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
+    pub fn resolve_initial(&self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         self.resolve_in(path, None)
     }
 
@@ -101,7 +101,7 @@ impl FileSystemRouter {
 
     /// [`resolve`](Self::resolve) / [`resolve_initial`](Self::resolve_initial) の共通本体。
     fn resolve_in(
-        &mut self,
+        &self,
         path: &VirtualPath,
         current: Option<(&Arc<dyn FileSystem>, &VirtualPath)>,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
@@ -118,27 +118,27 @@ impl FileSystemRouter {
 
     // ─── テスト用インジェクション ────────────────────────────────────────────
     #[cfg(test)]
-    pub fn inject_onedrive_personal_fs(&mut self, fs: Arc<dyn FileSystem>) {
+    pub fn inject_onedrive_personal_fs(&self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_onedrive_personal(Some(fs));
     }
 
     #[cfg(test)]
-    pub fn inject_onedrive_business_fs(&mut self, fs: Arc<dyn FileSystem>) {
+    pub fn inject_onedrive_business_fs(&self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_onedrive_business(Some(fs));
     }
 
     #[cfg(test)]
-    pub fn inject_google_drive_fs(&mut self, fs: Arc<dyn FileSystem>) {
+    pub fn inject_google_drive_fs(&self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_google_drive(Some(fs));
     }
 
     #[cfg(test)]
-    pub fn inject_dropbox_fs(&mut self, fs: Arc<dyn FileSystem>) {
+    pub fn inject_dropbox_fs(&self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_dropbox(Some(fs));
     }
 
     #[cfg(test)]
-    pub fn inject_box_fs(&mut self, fs: Arc<dyn FileSystem>) {
+    pub fn inject_box_fs(&self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_box_storage(Some(fs));
     }
 }
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn physical_returns_local_fs() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from("C:\\Users"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
@@ -314,7 +314,7 @@ mod tests {
     /// 区別が付かない。
     #[test]
     fn unknown_scheme_is_rejected_before_reaching_the_local_filesystem() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         for (input, scheme) in [
             ("dropbox://home", "dropbox://"),
@@ -338,7 +338,7 @@ mod tests {
     /// いません: https://」は事実に反する。
     #[test]
     fn unrecognized_https_url_is_reported_as_an_unsupported_url() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from("https://example.com/docs"));
         let err = router
@@ -355,7 +355,7 @@ mod tests {
     /// アーカイブ内パスは、今までどおりローカル FS へ振り分けられる。
     #[test]
     fn local_path_forms_still_resolve_to_the_local_filesystem() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         for input in [
             r"C:\Users",
@@ -386,7 +386,7 @@ mod tests {
         use crate::application::navigator::scheme_descriptors;
         use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX;
 
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
 
         let mut targets: Vec<(String, VirtualPath)> = scheme_descriptors()
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn drives_root_returns_pseudo_fs_listing_local_drives() {
         use crate::domain::file_system::collect_directory;
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from("drives://"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn cloud_root_returns_pseudo_fs_empty_without_config() {
         use crate::domain::file_system::collect_directory;
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from("cloud://"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn onedrive_root_returns_pseudo_fs_not_local() {
         use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
@@ -470,7 +470,7 @@ mod tests {
         use crate::infrastructure::sharepoint_root_filesystem::{
             SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX,
         };
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         // トップノードとサイトノード（`sharepoint-site://{url}`）の両方を確認する。
         for p in [
@@ -493,7 +493,7 @@ mod tests {
         // ローカルにArcを保持してptr_eqで実体同一性を確認する
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![CONTROL_PANEL]));
-        let mut router = FileSystemRouter::new(
+        let router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs.clone(),
             Arc::new(super::CloudFileSystems::new()),
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn shell_missing_returns_path_not_found() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let shell_path = VirtualPath::Shell("::{NONEXISTENT}".to_string());
         let err = router
@@ -531,7 +531,7 @@ mod tests {
         // TrackingFactory で factory.create() が実際に1回呼ばれることを検証する
         let create_count = Arc::new(Mutex::new(0usize));
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
-        let mut router = FileSystemRouter::new(
+        let router = FileSystemRouter::new(
             local_fs.clone(),
             Arc::new(MockFileSystem::new(vec![])),
             Arc::new(super::CloudFileSystems::new()),
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn archive_same_path_reuses_current_fs() {
         let archive_path = Box::new(VirtualPath::Physical(PathBuf::from("archive.zip")));
-        let mut router = make_router(None);
+        let router = make_router(None);
         let archive_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let current_path = VirtualPath::Archive {
             archive_path: archive_path.clone(),
@@ -587,7 +587,7 @@ mod tests {
     fn archive_initial_resolution_creates_fs_instead_of_reusing_current() {
         let create_count = Arc::new(Mutex::new(0usize));
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
-        let mut router = FileSystemRouter::new(
+        let router = FileSystemRouter::new(
             local_fs.clone(),
             Arc::new(MockFileSystem::new(vec![])),
             Arc::new(super::CloudFileSystems::new()),
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn archive_no_provider_returns_error() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         // .rar は MockArchiveProvider が未対応
         let path = VirtualPath::Archive {
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn sharepoint_pre_injected_returns_fs() {
         let mock_sp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
-        let mut router = make_router(Some(mock_sp.clone()));
+        let router = make_router(Some(mock_sp.clone()));
         let local = router.local_fs();
         let path = VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team".to_string(),
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn sharepoint_not_configured_returns_error() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team".to_string(),
@@ -740,7 +740,7 @@ mod tests {
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
         let mut auth_services = AuthServices::new();
         auth_services.insert(ServiceType::SharePoint, make_auth_service(false)); // 未ログイン
-        let mut router = FileSystemRouter::new(
+        let router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
             Arc::new(super::CloudFileSystems::new()),
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn onedrive_personal_injected_returns_fs() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let mock_od: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         router.inject_onedrive_personal_fs(mock_od.clone());
@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn onedrive_business_injected_returns_fs() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let mock_od: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         router.inject_onedrive_business_fs(mock_od.clone());
@@ -792,7 +792,7 @@ mod tests {
 
     #[test]
     fn onedrive_personal_unauthenticated_returns_error() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::OneDrive {
             url: "https://onedrive.live.com/Documents".to_string(),
@@ -806,7 +806,7 @@ mod tests {
 
     #[test]
     fn onedrive_business_unauthenticated_returns_error() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::OneDrive {
             url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn google_drive_injected_returns_fs() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let mock_gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         router.inject_google_drive_fs(mock_gd.clone());
@@ -835,7 +835,7 @@ mod tests {
 
     #[test]
     fn google_drive_unauthenticated_returns_error() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::GoogleDrive {
             segments: vec![("root".to_string(), "Google Drive".to_string())],
@@ -873,8 +873,8 @@ mod tests {
                 vec![Arc::new(MockArchiveProvider)],
             )
         };
-        let mut router_a = make_shared_router();
-        let mut router_b = make_shared_router();
+        let router_a = make_shared_router();
+        let router_b = make_shared_router();
         let local = router_a.local_fs();
         let path = VirtualPath::GoogleDrive {
             segments: vec![("root".to_string(), "Google Drive".to_string())],
@@ -898,7 +898,7 @@ mod tests {
     /// 誘導すべき状態）、どのプロバイダーにも一致しなければ [`AppError::InvalidPath`] になる。
     #[test]
     fn webdav_dispatches_to_webdav_provider() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         for secure in [true, false] {
             let path = VirtualPath::WebDav {
@@ -954,7 +954,7 @@ mod tests {
             ],
         );
 
-        let mut router = make_router(Some(cloud));
+        let router = make_router(Some(cloud));
         let local = router.local_fs();
         let path = VirtualPath::Search {
             base: Box::new(VirtualPath::SharePoint {
@@ -978,7 +978,7 @@ mod tests {
     fn search_with_unauthenticated_cloud_base_reports_the_cloud_error() {
         use crate::domain::virtual_path::SearchQuery;
 
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let base = VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team".to_string(),
@@ -1016,7 +1016,7 @@ mod tests {
         use crate::domain::virtual_path::SearchQuery;
 
         // 認証済み相当（FS 投入済み）でも、能力が無ければ条件そのものが非対応。
-        let mut router = make_router(Some(Arc::new(MockFileSystem::new(vec![]))));
+        let router = make_router(Some(Arc::new(MockFileSystem::new(vec![]))));
         let local = router.local_fs();
         let path = VirtualPath::Search {
             base: Box::new(VirtualPath::SharePoint {
@@ -1040,7 +1040,7 @@ mod tests {
     fn search_with_unsupported_base_is_reported_unsupported() {
         use crate::domain::virtual_path::SearchQuery;
 
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::Search {
             base: Box::new(VirtualPath::Physical(PathBuf::from(r"work\sub"))),
@@ -1062,7 +1062,7 @@ mod tests {
     /// [`AppError::InvalidPath`] になる。
     #[test]
     fn s3_dispatches_to_s3_provider() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         for secure in [true, false] {
             let path = VirtualPath::S3 {
@@ -1086,7 +1086,7 @@ mod tests {
     /// S3 は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
     #[test]
     fn s3_is_not_captured_by_local_provider() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::S3 {
             host: "localhost".to_string(),
@@ -1105,7 +1105,7 @@ mod tests {
     /// WebDAV は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
     #[test]
     fn webdav_is_not_captured_by_local_provider() {
-        let mut router = make_router(None);
+        let router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::WebDav {
             host: "nas.local".to_string(),
