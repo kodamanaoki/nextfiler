@@ -212,7 +212,7 @@ impl VirtualPath {
             // SharePoint / OneDrive と同じく decode→encode の冪等変換を通し、綴りを 1 通りへ
             // 揃える（#1779）。加えてクエリ（`?role=…` / `?preview=…`）はここで落とす（#1788）。
             //
-            // **アドレスバーの表示は復号済み**（`display.rs` の `decode_url_path_segments`）で、
+            // **アドレスバーの表示は復号済み**（`url_normalizer::decode_https_url_path_for_display`）で、
             // 無変更の Enter はその復号形を打ち直すのと同じ経路を通る。ここで正規化しないと
             // `Dropbox { "…/My Work" }` という**別の値**になり、タブ合流（#1712）・履歴の
             // 重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
@@ -573,9 +573,9 @@ fn is_dropbox_url(s: &str) -> bool {
 /// # 落としても打ち直しは壊れない
 ///
 /// #1779 が「クエリを落とすと表示値の打ち直しが別の場所を指す」としたのは、**表示側だけ**
-/// 落とす非対称な形のこと。格納時に落とせば表示（[`decode_https_url_path_for_display`]
-/// (super::url_normalizer::decode_https_url_path_for_display)）が見る URL に最初からクエリが
-/// 無く、その綴りを打ち直しても同じ値へ戻る。
+/// 落とす非対称な形のこと。格納時に落とせば、表示を組む
+/// [`decode_https_url_path_for_display`](super::url_normalizer::decode_https_url_path_for_display)
+/// が見る URL に最初からクエリが無く、その綴りを打ち直しても同じ値へ戻る。
 ///
 /// # 保持する必要が無いことの根拠
 ///
