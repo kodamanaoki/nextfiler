@@ -643,8 +643,8 @@ fn invoke_delete(items: &[IShellItem], hwnd: HWND) -> Result<(), AppError> {
     result
 }
 
-/// IShellItem の表示名を指定 SIGDN 形式で取得する（失敗時は空文字列）。
-/// 表示名を `String` で取る。**ログ等の表示専用**（#1785）。
+/// IShellItem の表示名を指定 SIGDN 形式で `String` として取得する（失敗時は空文字列）。
+/// **ログ等の表示専用**（#1785）。
 ///
 /// `PWSTR::to_string()` は厳密な UTF-16 デコードなので、妥当な UTF-16 でない名前（#1563）では
 /// 失敗し、ここで空文字列へ畳まれる——「名前が取れなかった」と区別が付かない。同一性を測る
