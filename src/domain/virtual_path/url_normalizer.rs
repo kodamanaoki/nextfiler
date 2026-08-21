@@ -5,6 +5,10 @@ use std::path::{Component, Path, PathBuf, Prefix};
 /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
 /// クエリ文字列 (? 以降) はそのまま保持する。
 /// `#` はパス内のフォルダー名の一部として扱い、`%23` にエンコードする。
+///
+/// **[`decode_https_url_path_for_display`] と対で使う。** あちらが表示（復号）、こちらが入力
+/// （再エンコード）で、片方だけ変えると同じ場所の綴りが 2 通りに増え、別物として扱われる
+/// （#1779）。
 pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
     let rest = match url_str.strip_prefix("https://") {
         Some(r) => r,
@@ -39,6 +43,43 @@ pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
     format!("https://{}{}{}", host, encoded_path, query)
+}
+
+/// 格納済みの https:// URL を、アドレスバー・パンくずへ出す人間可読な綴りへ直す（#1779）。
+/// 各パスセグメントをデコードし、ホストとクエリ文字列 (? 以降) はそのまま保持する。
+///
+/// **[`normalize_https_url_for_input`] の逆向きで、対で使う。** 表示だけを復号して入力側を
+/// 揃えないと、アドレスバーの編集初期値（＝この戻り値）を無変更で Enter したときに別の値が
+/// 生まれ、同じ場所が別物として扱われる。
+///
+/// クエリを落とさないのも同じ理由——落とすと打ち直しが別の場所を指す。SharePoint / OneDrive の
+/// 表示は [`url::Url`] で組み直すためクエリが落ちるが、あちらは共有リンク（`?e=…`）を
+/// `from_string` の正規化ごと素通しする作りで、事情が違う。
+pub(super) fn decode_https_url_path_for_display(url_str: &str) -> String {
+    let rest = match url_str.strip_prefix("https://") {
+        Some(r) => r,
+        None => return url_str.to_string(),
+    };
+    // host と path_and_rest を分離する（`normalize_https_url_for_input` と同じ切り方）。
+    let Some(pos) = rest.find('/') else {
+        // パスなし（ホストのみ）＝復号するものが無い。
+        return url_str.to_string();
+    };
+    let (host, path_and_rest) = (&rest[..pos], &rest[pos..]);
+    let (path_str, query) = match path_and_rest.find('?') {
+        Some(pos) => (&path_and_rest[..pos], &path_and_rest[pos..]),
+        None => (path_and_rest, ""),
+    };
+    let decoded_path = path_str
+        .split('/')
+        .map(|seg| {
+            urlencoding::decode(seg)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| seg.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("https://{}{}{}", host, decoded_path, query)
 }
 
 /// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメーターを解決して正規のURLを返す。

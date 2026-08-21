@@ -19,42 +19,6 @@ fn encode_segment(seg: &str) -> String {
     urlencoding::encode(seg).into_owned()
 }
 
-/// `https://…` URL の**パスセグメントだけ**を復号して人間可読にする（#1779）。
-/// オリジン（`https://host`）とクエリ（`?role=…` / `?preview=…`）は一字も触らない。
-///
-/// SharePoint / OneDrive の枝は [`url::Url`] で組み直すためクエリが落ちるが、ここでは
-/// 割らずに付け直す。アドレスバーの編集初期値はこの戻り値そのもの（`status_ui_controller`）で、
-/// 無変更の Enter は**表示値の打ち直し**になる。クエリを落とすと同じ場所へ戻れない。
-///
-/// 復号の逆向き——打ち直された表示値を正規形（セグメントがエンコードされた URL）へ戻す
-/// 変換——は `url_normalizer::normalize_https_url_for_input` が担う。**表示と入力は対で塞ぐ。**
-/// 片方だけだと綴りが 2 通りに増え、同じ場所が別物として扱われる。
-fn decode_url_path_segments(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let body_start = scheme_end + 3;
-    // オリジン（`https://host`）とそれ以降を分ける。パスが無ければ触るものが無い。
-    let Some(path_start) = url[body_start..].find('/').map(|pos| body_start + pos) else {
-        return url.to_string();
-    };
-    let (origin, path_and_query) = url.split_at(path_start);
-    let (path, query) = match path_and_query.find('?') {
-        Some(pos) => path_and_query.split_at(pos),
-        None => (path_and_query, ""),
-    };
-    let decoded = path
-        .split('/')
-        .map(|seg| {
-            urlencoding::decode(seg)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| seg.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    format!("{}{}{}", origin, decoded, query)
-}
-
 /// `C:` のようなドライブレター（英字 + `:`）かどうか。
 fn is_drive_letter(seg: &str) -> bool {
     let b = seg.as_bytes();
@@ -425,7 +389,7 @@ impl VirtualPathDisplay for VirtualPath {
             // 符号化のまま出すと同じ場所の綴りが 2 通りになる——`file_name()` は復号済みの名前を
             // 返すので、パンくずが `My Work` でアドレスバーだけ `My%20Work` になっていた。
             // 日本語のフォルダーはほぼ全部が `%E6%…` として出る。
-            Self::Dropbox { url } => decode_url_path_segments(url),
+            Self::Dropbox { url } => super::url_normalizer::decode_https_url_path_for_display(url),
             // SFTP は path が既にデコード済みのため、そのまま人間可読の URL を表示する。
             // アドレスバーで Enter したとき from_string が同じ VirtualPath を復元する。
             Self::Sftp {
