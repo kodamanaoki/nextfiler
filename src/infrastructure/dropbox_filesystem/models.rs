@@ -137,7 +137,8 @@ pub fn file_preview_url(item_url: &str) -> String {
 /// 以前は `strip_prefix(DROPBOX_HOME_URL).unwrap_or("")` で、**「ルートである」と「前置が
 /// 違って剥がせなかった」を同じ空文字列へ畳んでいた**。空文字列は Dropbox API のルート指定
 /// そのものなので、`/home` 配下でない URL（共有リンク `…/scl/fi/…` など）を渡すと
-/// `files/list_folder` が**アカウントのルート**を列挙し、貼った場所と中身が食い違った。
+/// `files/list_folder` が**アカウントのルート**を列挙し、共有リンクを開いたつもりの利用者に
+/// 警告なしでアカウントのルートを見せていた（実機で対照ビルドと突き合わせて確認）。
 ///
 /// 入口（[`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)）が `/home`
 /// 配下だけを `VirtualPath::Dropbox` にするようになったので、ここへ非 `/home` が届く経路は
