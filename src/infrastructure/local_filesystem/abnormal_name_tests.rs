@@ -63,7 +63,7 @@ fn listing_and_get_item_reach_abnormal_names() {
 ///
 /// 予約名は `relies_on_win32_normalization` に掛からないので列挙パターンは既定の変換でも
 /// verbatim 化される。塞いでいたのは `validate_file_name` の予約名チェックだけで、検証を
-/// 分けた時点で通るようになった——`path_handling.md` §4.7 がそう書いているので、**文章では
+/// 分けた時点で通るようになった——`path_handling.md` §4.8 がそう書いているので、**文章では
 /// なく実際の一覧で固定する**。
 #[test]
 fn listing_enters_a_directory_named_after_a_reserved_device() {

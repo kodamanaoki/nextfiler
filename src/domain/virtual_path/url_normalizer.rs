@@ -1,5 +1,37 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 
+/// https:// URL を **(クエリを除いた本体, `?` を含むクエリ)** に割る（#1795）。
+///
+/// 「どこからがクエリか」を決める**唯一の規則**。入力の正規化
+/// （[`normalize_https_url_for_input`]）・表示の復号
+/// （[`decode_https_url_path_for_display`]）・名前と `join`
+/// （[`VirtualPathOps`](super::ops::VirtualPathOps)）が同じ答えを返すために共有する。
+///
+/// # 規則
+///
+/// - **最初の生の `?` が境界**。名前の中の `?` は格納形でも表示形でも `%3F` のまま残る規約
+///   （#1779 / #1793）があるので、裸の `?` は必ずクエリ境界。
+/// - **`#` では割らない**。SharePoint / OneDrive / Dropbox はフォルダー名に `#` を置けるため、
+///   `#` はパスの一部として扱い `%23` へエンコードする。フラグメントは扱わない。
+///
+/// # クエリはセグメントではない
+///
+/// OneDrive / SharePoint の格納 URL は**クエリを持ちうる**——共有リンク
+/// （`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）はトークンをクエリに持ち、Graph の
+/// `GET /shares/{id}` は URL 全体を base64 したものを取るので落とせない（#1793 / #1795）。
+/// そのぶん、パスとして読む側は**クエリを場所の接尾辞として扱い、最終セグメントの一部に
+/// しない**。素で `rsplit('/')` すると名前が `Ec12345?e=abcd` になり、素で連結すると
+/// `…?e=abcd/a.txt` というクエリの後ろに子が付いた URL ができる（#1795）。
+///
+/// Dropbox は格納時にクエリを落とす（#1788）ので本体しか来ないが、同じ規則を通す——
+/// 3 バリアントで割り方を分けると、片方を直したときにもう片方が取り残される（#1753）。
+pub(super) fn split_https_url_query(url: &str) -> (&str, &str) {
+    match url.find('?') {
+        Some(pos) => (&url[..pos], &url[pos..]),
+        None => (url, ""),
+    }
+}
+
 /// ユーザー入力の https:// URL を正規化する。
 /// エンコード済み・未エンコードのどちらの入力も受け入れ、
 /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
@@ -10,22 +42,22 @@ use std::path::{Component, Path, PathBuf, Prefix};
 /// （再エンコード）で、片方だけ変えると同じ場所の綴りが 2 通りに増え、別物として扱われる
 /// （#1779）。
 pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
-    let rest = match url_str.strip_prefix("https://") {
+    // **クエリを先に落としてから** host を切る（#1795）。逆順だと、クエリの中の `/` が
+    // host / path の区切りに使われ、クエリの一部がパスとして書き換わる——実測で
+    // `https://contoso.sharepoint.com?a=/x%20y` が `…?a=/x y` になっていた（パスを持たない
+    // URL でのみ起きる。パスがあれば host 側の `/` が先に当たるため差は出ない）。
+    // この順なら**クエリは一切書き換わらない**。
+    let (body, query) = split_https_url_query(url_str);
+    let rest = match body.strip_prefix("https://") {
         Some(r) => r,
         None => return url_str.to_string(),
     };
-    // host と path_and_rest を分離（最初の '/' で区切る）
-    let (host, path_and_rest) = if let Some(pos) = rest.find('/') {
+    // host と path を分離（最初の '/' で区切る）
+    let (host, path_str) = if let Some(pos) = rest.find('/') {
         (&rest[..pos], &rest[pos..])
     } else {
         // パスなし（ホストのみ）
         return url_str.to_string();
-    };
-    // path と query を分離（`#` はパスの一部として扱い分割しない）
-    let (path_str, query) = if let Some(pos) = path_and_rest.find('?') {
-        (&path_and_rest[..pos], &path_and_rest[pos..])
-    } else {
-        (path_and_rest, "")
     };
     // パスセグメントをデコードして再エンコード（decode→encode で冪等になる）
     let encoded_path = path_str
@@ -78,20 +110,17 @@ pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
 /// パンくずは [`VirtualPath::file_name`](super::ops::VirtualPathOps::file_name) 由来なので
 /// これらの名前でもデコード済みのまま出る（そちらは打ち直しの入口ではない）。
 pub(super) fn decode_https_url_path_for_display(url_str: &str) -> String {
-    let rest = match url_str.strip_prefix("https://") {
+    // 切り方は `normalize_https_url_for_input` と同じ——クエリを先に落としてから host を切る。
+    let (body, query) = split_https_url_query(url_str);
+    let rest = match body.strip_prefix("https://") {
         Some(r) => r,
         None => return url_str.to_string(),
     };
-    // host と path_and_rest を分離する（`normalize_https_url_for_input` と同じ切り方）。
     let Some(pos) = rest.find('/') else {
         // パスなし（ホストのみ）＝復号するものが無い。
         return url_str.to_string();
     };
-    let (host, path_and_rest) = (&rest[..pos], &rest[pos..]);
-    let (path_str, query) = match path_and_rest.find('?') {
-        Some(pos) => (&path_and_rest[..pos], &path_and_rest[pos..]),
-        None => (path_and_rest, ""),
-    };
+    let (host, path_str) = (&rest[..pos], &rest[pos..]);
     let decoded_path = path_str
         .split('/')
         .map(|seg| {

@@ -1,11 +1,42 @@
 use super::DROPBOX_HOME_URL;
 use super::VirtualPath;
-use super::url_normalizer::{normalize_path_buf, normalize_url_path};
+use super::url_normalizer::{normalize_path_buf, normalize_url_path, split_https_url_query};
 
 /// Google Drive のルートフォルダー ID（API のエイリアス）。
 const GOOGLE_DRIVE_ROOT_ID: &str = "root";
 /// Box のルートフォルダー ID。
 const BOX_ROOT_ID: &str = "0";
+
+/// https:// URL 形式のクラウド（SharePoint / OneDrive / Dropbox）の**表示名**を返す（#1795）。
+///
+/// [`split_https_url_query`] で落とした本体の最終セグメントを URL デコードする
+/// （例: `"Shared%20Documents"` → `"Shared Documents"`）。**クエリは名前ではない**ので
+/// 先に落とす——素で `rsplit('/')` すると共有リンクの名前が `"Ec12345?e=abcd"` になり、
+/// タブ・パンくずにトークンが出る（#1795）。
+fn https_url_display_name(url: &str) -> Option<String> {
+    let (body, _) = split_https_url_query(url);
+    body.trim_end_matches('/').rsplit('/').next().map(|s| {
+        urlencoding::decode(s)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| s.to_string())
+    })
+}
+
+/// https:// URL 形式のクラウド（SharePoint / OneDrive / Dropbox）へ子を 1 段足す（#1795）。
+///
+/// セグメントはパーセントエンコードされた形で格納されるため、子名（デコード済みのファイル名）を
+/// encode してから連結する。連結先は [`split_https_url_query`] で落とした**本体**で、クエリは
+/// 末尾へ付け直す——素で末尾へ足すと `…?e=abcd/a.txt` という、クエリの後ろに子が付いた
+/// URL ができる（#1795）。
+fn https_url_join(url: &str, child: &str) -> String {
+    let (body, query) = split_https_url_query(url);
+    format!(
+        "{}/{}{}",
+        body.trim_end_matches('/'),
+        urlencoding::encode(child),
+        query
+    )
+}
 
 /// パス操作の責務を定義するtrait
 pub trait VirtualPathOps {
@@ -400,28 +431,15 @@ impl VirtualPathOps for VirtualPath {
                 // Assuming child is a parsing name relative to the current shell item.
                 Self::Shell(format!("{}\\{}", s, child))
             }
+            // https:// URL 形式のクラウド 3 種は同じ規則で連結する（[`https_url_join`]）。
             Self::SharePoint { url } => Self::SharePoint {
-                // SharePoint / OneDrive URL はセグメントがパーセントエンコードされた形で格納されるため、
-                // 子名（デコード済みのファイル名）を encode してから連結する。
-                url: format!(
-                    "{}/{}",
-                    url.trim_end_matches('/'),
-                    urlencoding::encode(child)
-                ),
+                url: https_url_join(url, child),
             },
             Self::OneDrive { url } => Self::OneDrive {
-                url: format!(
-                    "{}/{}",
-                    url.trim_end_matches('/'),
-                    urlencoding::encode(child)
-                ),
+                url: https_url_join(url, child),
             },
             Self::Dropbox { url } => Self::Dropbox {
-                url: format!(
-                    "{}/{}",
-                    url.trim_end_matches('/'),
-                    urlencoding::encode(child)
-                ),
+                url: https_url_join(url, child),
             },
             Self::GoogleDrive { segments } => {
                 let mut new_segments = segments.clone();
@@ -561,24 +579,13 @@ impl VirtualPathOps for VirtualPath {
                     name.clone()
                 }
             }),
-            Self::SharePoint { url } | Self::OneDrive { url } => {
-                url.trim_end_matches('/').rsplit('/').next().map(|s| {
-                    // SharePoint / OneDrive URL のセグメントはパーセントエンコードされているため、
-                    // 表示用に URL デコードして返す（例: "Shared%20Documents" → "Shared Documents"）。
-                    urlencoding::decode(s)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| s.to_string())
-                })
-            }
+            // https:// URL 形式のクラウド 3 種は同じ規則で名前を取る（[`https_url_display_name`]）。
+            Self::SharePoint { url } | Self::OneDrive { url } => https_url_display_name(url),
             Self::Dropbox { url } => {
                 if url == DROPBOX_HOME_URL {
                     Some("Dropbox".to_string())
                 } else {
-                    url.trim_end_matches('/').rsplit('/').next().map(|s| {
-                        urlencoding::decode(s)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| s.to_string())
-                    })
+                    https_url_display_name(url)
                 }
             }
             Self::Sftp { host, path, .. }
