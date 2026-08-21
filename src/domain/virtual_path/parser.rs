@@ -210,15 +210,14 @@ impl VirtualPath {
         if is_dropbox_url(path_str) {
             debug!("[VirtualPath::from_string] → Dropbox branch");
             // SharePoint / OneDrive と同じく decode→encode の冪等変換を通し、綴りを 1 通りへ
-            // 揃える（#1779）。クエリ（`?role=…`）は分離して保持されるので、`search://` の
-            // base 退避（#1026）が見ている形は変わらない。
+            // 揃える（#1779）。加えてクエリ（`?role=…` / `?preview=…`）はここで落とす（#1788）。
             //
             // **アドレスバーの表示は復号済み**（`display.rs` の `decode_url_path_segments`）で、
             // 無変更の Enter はその復号形を打ち直すのと同じ経路を通る。ここで正規化しないと
             // `Dropbox { "…/My Work" }` という**別の値**になり、タブ合流（#1712）・履歴の
             // 重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
             return Self::Dropbox {
-                url: url_normalizer::normalize_https_url_for_input(path_str),
+                url: url_normalizer::normalize_https_url_for_input(strip_dropbox_query(path_str)),
             };
         }
         if Self::is_shell_parsing_name(path_str) {
@@ -556,6 +555,45 @@ fn url_body_to_physical(body: &str) -> std::path::PathBuf {
 
 fn is_dropbox_url(s: &str) -> bool {
     s.starts_with("https://www.dropbox.com/")
+}
+
+/// Dropbox URL からクエリ（`?role=…` / `?preview=…`）を落とす（#1788）。
+///
+/// クエリは Dropbox Web UI の表示切り替えであって**場所を表さない**。保持すると名前の一部
+/// として読まれ、`file_name()` が `Work?role=personal`、API パスが `/Work?role=personal`、
+/// `join()` がクエリの後ろへ子を付け、`…/home?role=…` がルートと判定されなくなる。
+/// ブラウザーで開く URL（`file_preview_url`）も `?` が 2 個ある形に壊れる。
+///
+/// **格納時に 1 点で落とす**のは、名前を読む側（`file_name` / `url_to_api_path` /
+/// `is_root_location` / `join` / `file_preview_url`）を個別に直すと入口の数だけ取りこぼしが
+/// 再発するため。`VirtualPath::Dropbox` は「クエリを持たない」を不変条件にする。構築点は
+/// この `from_string` と `scheme_registry` のルート（`DROPBOX_HOME` そのもの）だけで、
+/// 永続化された値も読み込み時にここを通るので自己修復する。
+///
+/// # 落としても打ち直しは壊れない
+///
+/// #1779 が「クエリを落とすと表示値の打ち直しが別の場所を指す」としたのは、**表示側だけ**
+/// 落とす非対称な形のこと。格納時に落とせば表示（[`decode_https_url_path_for_display`]
+/// (super::url_normalizer::decode_https_url_path_for_display)）が見る URL に最初からクエリが
+/// 無く、その綴りを打ち直しても同じ値へ戻る。
+///
+/// # 保持する必要が無いことの根拠
+///
+/// - Dropbox API に渡るのは `path` だけで、クエリの居場所が無い。personal / work スペースの
+///   切り替えは `Dropbox-API-Path-Root` ヘッダーの仕事だが、これは実装していない——つまり
+///   `?role=` は原理的に尊重できない。
+/// - 一覧の子項目 URL は `path_display_to_url` が組むのでクエリを持たない。クエリが生き延びる
+///   のは貼り付けた当の 1 件だけで、そこだけが壊れていた。
+///
+/// # 最初の生の `?` で切ってよい理由
+///
+/// 名前の中の `?` は格納形でも表示形でも `%3F` のまま残る（#1779 / PR #1792 レビュー P2）。
+/// **裸の `?` は必ずクエリ境界**であり、`normalize_https_url_for_input` も同じ切り方をする。
+fn strip_dropbox_query(s: &str) -> &str {
+    match s.find('?') {
+        Some(pos) => &s[..pos],
+        None => s,
+    }
 }
 
 fn is_onedrive_url(s: &str) -> bool {

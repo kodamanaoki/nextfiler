@@ -110,6 +110,25 @@ fn url_to_api_path_decodes_percent_encoding() {
     );
 }
 
+/// クエリ付きの URL を貼り付けても、FS 境界に届くパスは既にクエリ抜きになっている（#1788）。
+///
+/// クエリを落とすのは `VirtualPath::from_string` の 1 点で、ここはその不変条件が実際に効いて
+/// いることを FS 側から確かめる。落とす前は API へ `/Work?role=personal` を送り、ブラウザーへ
+/// 渡す URL も `?` が 2 個ある形（`…/home?preview=Work?role=personal`）に壊れていた。
+#[test]
+fn query_bearing_url_reaches_the_filesystem_without_its_query() {
+    use crate::domain::virtual_path::VirtualPath;
+
+    let stored = VirtualPath::from_string("https://www.dropbox.com/home/Work?role=personal")
+        .to_canonical_url();
+    assert_eq!(url_to_api_path(&stored), "/Work");
+
+    let fs = create_test_fs("https://api.dropboxapi.com/2");
+    let url = fs.browser_url(&PathBuf::from(stored)).unwrap();
+    assert_eq!(url, "https://www.dropbox.com/home?preview=Work");
+    assert_eq!(url.matches('?').count(), 1, "生の `?` は 1 個だけ: {url}");
+}
+
 #[test]
 fn path_display_to_url_encodes_segments() {
     assert_eq!(

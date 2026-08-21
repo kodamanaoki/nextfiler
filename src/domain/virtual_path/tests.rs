@@ -2239,15 +2239,18 @@ round_trip_table! {
             ),
             "search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report&type=pdf&modified_since=2026-01-01&content=VirtualPath",
         ),
+        // Dropbox はクエリを**格納時に落とす**ようになったので（#1788）、base 自身が `?` を持つ
+        // 実例にはならない。退避形式の縛りは上の共有リンクと下の入れ子 search:// が引き継ぐ。
+        // Dropbox の base はクエリ無しで位置指定形式のまま往復する。
         rt(
-            "search_dropbox_base_with_query",
+            "search_dropbox_base",
             search_of(
                 VirtualPath::Dropbox {
-                    url: "https://www.dropbox.com/home/Work?role=personal".to_string(),
+                    url: "https://www.dropbox.com/home/Work".to_string(),
                 },
                 super::SearchQuery::new("報告 書"),
             ),
-            "search://?base=https%3A%2F%2Fwww.dropbox.com%2Fhome%2FWork%3Frole%3Dpersonal&q=%E5%A0%B1%E5%91%8A%20%E6%9B%B8",
+            "search://https://www.dropbox.com/home/Work?q=%E5%A0%B1%E5%91%8A%20%E6%9B%B8",
         ),
         // 入れ子の search:// も base が必ず `?q=` を含むため退避形式になる。
         rt(
@@ -3045,8 +3048,9 @@ fn dropbox_input_normalizes_both_spellings_to_the_canonical_url() {
 /// Windows と違ってこれらを名前に置ける（`/` はパス区切りなので実際には現れないが、
 /// 手打ち・貼り付けの URL には現れうる）。
 ///
-/// **実クエリの有無の両方で見る**のが要点——クエリが付いていると、裸の `?` は境界が 2 個に
-/// なって割れ方まで変わる。
+/// **実クエリを足した形でも見る**のが要点——貼り付けた URL には裸の `?` が 2 個
+/// （名前由来のものとクエリ境界）現れうる。クエリだけが落ち（#1788）、名前のエスケープは
+/// 残らなければならない。
 #[test]
 fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
     // (名前の正規形, 期待する表示セグメント, その名前が表す実際の文字列)
@@ -3058,20 +3062,29 @@ fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
         // `%` … 裸にすると後続の 2 桁が別のエスケープとして読み直される（`a%41b` → `aAb`）
         ("a%2541b", "a%2541b"),
     ] {
-        for query in ["", "?role=personal"] {
-            let url = format!("https://www.dropbox.com/home/{encoded_name}{query}");
-            let vp = VirtualPath::Dropbox { url: url.clone() };
-            assert_eq!(
-                vp.address_bar_path(),
-                format!("https://www.dropbox.com/home/{displayed_name}{query}"),
-                "表示: {url}"
-            );
-            assert_eq!(
-                VirtualPath::from_string(&vp.address_bar_path()),
-                vp,
-                "表示値を打ち直すと同じ場所へ戻ること: {url}"
-            );
-        }
+        let url = format!("https://www.dropbox.com/home/{encoded_name}");
+        let vp = VirtualPath::Dropbox { url: url.clone() };
+        assert_eq!(
+            vp.address_bar_path(),
+            format!("https://www.dropbox.com/home/{displayed_name}"),
+            "表示: {url}"
+        );
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+        // 裸の `?` が 2 個になる形でも、割れるのはクエリ境界の側だけ。
+        assert_eq!(
+            VirtualPath::from_string(&format!("{url}?role=personal")),
+            vp,
+            "クエリだけが落ち、名前のエスケープは残ること: {url}"
+        );
+        assert_eq!(
+            VirtualPath::from_string(&format!("{}?role=personal", vp.address_bar_path())),
+            vp,
+            "表示形 + クエリでも同じ場所へ戻ること: {url}"
+        );
     }
 
     // 日常的に効く側（空白・非 ASCII）は素のまま出る——読みやすさの目的は損なわれない。
@@ -3085,22 +3098,76 @@ fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
     assert_eq!(VirtualPath::from_string(&ja.address_bar_path()), ja);
 }
 
-/// クエリ（`?role=…` / `?preview=…`）は**名前ではない**ので、復号でも正規化でも落とさない。
+/// クエリ（`?role=…` / `?preview=…`）は Dropbox Web UI の表示切り替えであって**場所ではない**
+/// ので、格納時に落とす（#1788）。
 ///
-/// 落とすと表示値の打ち直しが別の場所を指す。`search://` の base 退避（#1026）が見ている
-/// 「base 自身が `?` を持つ」形もここに依存している。
+/// 保持していた頃は名前の一部として読まれ、`file_name()` が `Work?role=personal` になっていた。
+/// #1779 が「落とすと打ち直しが別の場所を指す」としたのは**表示側だけ**落とす非対称な形の話で、
+/// 格納時に落とせば表示にも最初からクエリが無く、打ち直しは同じ値へ戻る。
 #[test]
-fn dropbox_keeps_the_query_string_through_display_and_input() {
-    let url = "https://www.dropbox.com/home/My%20Work?role=personal";
-    let vp = VirtualPath::Dropbox {
-        url: url.to_string(),
+fn dropbox_drops_the_query_string_when_stored() {
+    let bare = VirtualPath::Dropbox {
+        url: "https://www.dropbox.com/home/My%20Work".to_string(),
     };
+    for pasted in [
+        // ブラウザーの Dropbox Business URL。
+        "https://www.dropbox.com/home/My%20Work?role=personal",
+        // 自前で組むプレビュー deep link（#858）を貼り直した形。
+        "https://www.dropbox.com/home/My%20Work?preview=a.txt",
+        // 複数パラメーター。
+        "https://www.dropbox.com/home/My%20Work?role=personal&_tk=web",
+        // 復号済みの綴り（アドレスバーの表示値）＋クエリ。
+        "https://www.dropbox.com/home/My Work?role=personal",
+    ] {
+        assert_eq!(
+            VirtualPath::from_string(pasted),
+            bare,
+            "クエリを落として格納されること: {pasted}"
+        );
+    }
+
+    // 表示にもクエリは出ず、その綴りを打ち直すと同じ値へ戻る（#1779 の対を保つ）。
     assert_eq!(
-        vp.address_bar_path(),
-        "https://www.dropbox.com/home/My Work?role=personal"
+        bare.address_bar_path(),
+        "https://www.dropbox.com/home/My Work"
     );
-    assert_eq!(VirtualPath::from_string(url), vp);
-    assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
+    assert_eq!(VirtualPath::from_string(&bare.address_bar_path()), bare);
+
+    // ルート（`/home?role=…`）も同じ。
+    assert_eq!(
+        VirtualPath::from_string("https://www.dropbox.com/home?role=personal"),
+        VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string()
+        }
+    );
+}
+
+/// クエリを落とすまで、名前・API パス・ルート判定・`join` が揃ってクエリを名前として読んでいた
+/// （#1788 の実測 4 点）。落とす側を外すと 4 つ同時に赤くなる。
+#[test]
+fn dropbox_query_does_not_leak_into_name_root_or_children() {
+    let vp = VirtualPath::from_string("https://www.dropbox.com/home/Work?role=personal");
+
+    // 一覧・タブ・パンくずに出る名前。
+    assert_eq!(vp.file_name().as_deref(), Some("Work"));
+    // Dropbox API へ送るパス（FS 側の `url_to_api_path` が見る格納形）。
+    assert_eq!(vp.to_canonical_url(), "https://www.dropbox.com/home/Work");
+    // 子は名前の後ろに付く（クエリの後ろではない）。
+    assert_eq!(
+        vp.join("a.txt").to_canonical_url(),
+        "https://www.dropbox.com/home/Work/a.txt"
+    );
+    // 親はルートへ戻る。
+    assert_eq!(
+        vp.parent().map(|p| p.to_canonical_url()),
+        Some("https://www.dropbox.com/home".to_string())
+    );
+    assert!(!vp.is_root_location(), "`/home/Work` は 1 項目");
+
+    // ルートは転送元にできない（#1164）。クエリ付きで貼っても判定が外れないこと。
+    let root = VirtualPath::from_string("https://www.dropbox.com/home?role=personal");
+    assert!(root.is_root_location(), "`/home?role=…` もルート");
+    assert_eq!(root.file_name().as_deref(), Some("Dropbox"));
 }
 
 // ─── Box ────────────────────────────────────────────────────────────────────
@@ -3328,23 +3395,21 @@ fn test_from_string_search_ignores_unknown_empty_value() {
 // ─── base 自身がクエリを持つ場合（#1026） ──────────────────────────────
 
 // base が自分のクエリを持つケースの往復そのものは round_trip_cases() の
-// search_sharepoint_sharing_link_base / search_dropbox_base_with_query が見る。
+// search_sharepoint_sharing_link_base / search_nested_search_base が見る。
 // ここでは表が前提にしている 2 点だけを固定する。
+//
+// Dropbox は #1788 でクエリを格納時に落とすようになったため、この形の実例ではなくなった
+// （退避形式そのものは共有リンクと入れ子 search:// が引き続き縛る）。
 #[test]
 fn test_search_base_with_own_query_is_escaped_into_base_param() {
     // (1) 表の行が直に組み立てている base の値が、パーサーの出力と一致すること。
-    //     共有リンクも Dropbox URL も正規化されず入力文字列のまま保持される。
-    for url in [
-        "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd",
-        "https://www.dropbox.com/home/Work?role=personal",
-    ] {
-        let base = VirtualPath::from_string(url);
-        let stored = match &base {
-            VirtualPath::SharePoint { url } | VirtualPath::Dropbox { url } => url,
-            other => panic!("SharePoint / Dropbox として保持されること: {:?}", other),
-        };
-        assert_eq!(stored, url, "base は入力文字列のまま格納されること");
-    }
+    //     共有リンクは正規化されず入力文字列のまま保持される。
+    let url = "https://contoso.sharepoint.com/:f:/s/Team/XXXX?e=abcd";
+    let base = VirtualPath::from_string(url);
+    let VirtualPath::SharePoint { url: stored } = &base else {
+        panic!("SharePoint として保持されること: {:?}", base);
+    };
+    assert_eq!(stored, url, "base は入力文字列のまま格納されること");
 
     // (2) base を `base=` へ退避するので、生の `?` は検索条件の境界の 1 個だけになる
     //     （位置指定のままだと base のクエリが境界と衝突する）。
