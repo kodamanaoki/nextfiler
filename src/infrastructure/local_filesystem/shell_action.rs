@@ -100,6 +100,18 @@ fn probe_restore_outcome(trash_paths: &[PathBuf]) -> RestoreOutcome {
     RestoreOutcome::none()
 }
 
+/// ごみ箱名前空間項目の**実体パス**（`C:\$Recycle.Bin\…\$R…`）。取れなければ `None`。
+///
+/// **2 つの `SIGDN` を両方見る**——ごみ箱項目は `SIGDN_FILESYSPATH` と
+/// `SIGDN_DESKTOPABSOLUTEPARSING` のどちらかが実体パスを返す（突き合わせ
+/// [`match_recycle_bin_items`] が同じ 2 つを見ているのと同じ理由）。片方だけにすると、もう片方
+/// でしか答えない項目で「測れなかった」に落ちる。
+fn item_real_path(item: &IShellItem) -> Option<PathBuf> {
+    display_name_os(item, SIGDN_FILESYSPATH)
+        .or_else(|| display_name_os(item, SIGDN_DESKTOPABSOLUTEPARSING))
+        .map(PathBuf::from)
+}
+
 /// この 1 件が**ごみ箱から消えたか**。確認そのものに失敗したら `None`（#1765 / #1784）。
 ///
 /// 恒久削除（消えた＝失われた）と復元（消えた＝戻った）で意味は違うが、**見るものは同じ**なので
@@ -374,9 +386,8 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
         // 名前空間項目を解決し直しても実体パスは得られない。1 件でも戻ったと分かったら以降は
         // 取らない——`GetDisplayName` は項目数ぶん効く（実測 8170 件）。
         let probe = (!outcome.restored_any)
-            .then(|| display_name_os(&child, SIGDN_FILESYSPATH))
-            .flatten()
-            .map(PathBuf::from);
+            .then(|| item_real_path(&child))
+            .flatten();
         if let Err(e) = invoke_undelete(&child, hwnd) {
             log::warn!(
                 "restore_all_items: 復元に失敗しました（{}）: {}",
