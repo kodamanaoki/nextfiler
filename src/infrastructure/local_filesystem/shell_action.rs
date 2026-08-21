@@ -160,10 +160,12 @@ fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
 fn match_recycle_bin_items(
     trash_paths: &[PathBuf],
 ) -> Result<(MatchedRecycleBinItems, usize), AppError> {
-    // 残り対象（照合キー, 元のパス）。名前空間項目にマッチしたら除去する。
-    let mut remaining: Vec<(Vec<u16>, PathBuf)> = trash_paths
+    // 残り対象（照合キー, 元のパス）。名前空間項目にマッチしたら除去する。キーは列挙の外で
+    // 一度だけ組む——ここは項目数ぶん回る（実測 8170 件）UI スレッドの同期経路なので、
+    // 子ごとに畳み直すと選択件数 × 項目数の文字列変換になる。
+    let mut remaining: Vec<(MatchKey, PathBuf)> = trash_paths
         .iter()
-        .map(|p| (crate::infrastructure::path_identity::wide(p), p.clone()))
+        .map(|p| (MatchKey::of_path(p), p.clone()))
         .collect();
 
     let mut matched = MatchedRecycleBinItems::with_capacity(trash_paths.len());
@@ -214,16 +216,14 @@ fn match_recycle_bin_items(
 ///
 /// [`path_identity::same_wide`]: crate::infrastructure::path_identity::same_wide
 fn match_position(
-    remaining: &[(Vec<u16>, PathBuf)],
+    remaining: &[(MatchKey, PathBuf)],
     names: &[Option<std::ffi::OsString>],
 ) -> Option<usize> {
-    use crate::infrastructure::path_identity::{same_wide, wide};
-
-    let keys: Vec<Vec<u16>> = names
+    let keys: Vec<MatchKey> = names
         .iter()
         .flatten()
-        .map(|n| wide(Path::new(n)))
-        .filter(|k| !k.is_empty())
+        .map(|n| MatchKey::of_path(Path::new(n)))
+        .filter(|k| !k.is_unnamed())
         .collect();
     if keys.is_empty() {
         return None;
@@ -232,24 +232,44 @@ fn match_position(
     // 段 1: 生の UTF-16 のまま（潰さない）。
     let exact = remaining
         .iter()
-        .position(|(t, _)| !t.is_empty() && keys.iter().any(|k| same_wide(t, k)));
+        .position(|(t, _)| !t.is_unnamed() && keys.iter().any(|k| t.same_raw(k)));
     if exact.is_some() {
         return exact;
     }
 
-    // 段 2: 両側を lossy へ畳む（上流で潰れた行パスのため）。
-    let folded: Vec<String> = keys.iter().map(|k| lossy_key(k)).collect();
-    remaining.iter().position(|(t, _)| {
-        !t.is_empty() && {
-            let t = lossy_key(t);
-            folded.contains(&t)
-        }
-    })
+    // 段 2: lossy へ畳んで比べる（上流で潰れた行パスのため）。
+    remaining
+        .iter()
+        .position(|(t, _)| !t.is_unnamed() && keys.iter().any(|k| t.folded == k.folded))
 }
 
-/// [`match_position`] の段 2 用キー。**潰れた綴り同士を突き合わせるためだけ**に使う。
-fn lossy_key(wide: &[u16]) -> String {
-    String::from_utf16_lossy(wide).to_lowercase()
+/// 突き合わせ 1 件ぶんのキー（#1785）。**同じパスから 2 つの綴りを一度に組む。**
+///
+/// 2 段の照合で使う綴りが違う（生の UTF-16 / lossy へ畳んだもの）。片方だけを持って
+/// もう片方をその場で導くと、列挙の中——ごみ箱の項目数ぶん回るループ——で畳み直すことに
+/// なるので、作るのは 1 回にして両方を保持する。
+struct MatchKey {
+    /// コードユニット列そのまま。段 1 の照合に使う（未対サロゲートを潰さない）。
+    raw: Vec<u16>,
+    /// lossy へ畳んで小文字化した綴り。段 2 の照合に使う。
+    folded: String,
+}
+
+impl MatchKey {
+    fn of_path(path: &Path) -> Self {
+        let raw = crate::infrastructure::path_identity::wide(path);
+        let folded = String::from_utf16_lossy(&raw).to_lowercase();
+        Self { raw, folded }
+    }
+
+    /// 名指しできなかった（長さ 0）。空同士を一致させないための判定。
+    fn is_unnamed(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    fn same_raw(&self, other: &Self) -> bool {
+        crate::infrastructure::path_identity::same_wide(&self.raw, &other.raw)
+    }
 }
 
 /// 突き合わせで見つかったごみ箱名前空間項目と、**それに対応する実体パス**。
@@ -825,10 +845,10 @@ mod match_tests {
         PathBuf::from(OsString::from_wide(&wide))
     }
 
-    fn remaining_of(paths: &[PathBuf]) -> Vec<(Vec<u16>, PathBuf)> {
+    fn remaining_of(paths: &[PathBuf]) -> Vec<(MatchKey, PathBuf)> {
         paths
             .iter()
-            .map(|p| (crate::infrastructure::path_identity::wide(p), p.clone()))
+            .map(|p| (MatchKey::of_path(p), p.clone()))
             .collect()
     }
 
