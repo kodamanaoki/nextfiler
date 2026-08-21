@@ -118,7 +118,9 @@ segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 
 Dropbox の Web URL（`https://www.dropbox.com/home/...`）をパーセントエンコードした形式で格納する
 （SharePoint / OneDrive と同じ扱い。#1779）。ルートは `https://www.dropbox.com/home` で、その親は
-「クラウドドライブ」セクション（`cloud://`）になる。詳細は [Dropbox 仕様](dropbox.md)。
+「クラウドドライブ」セクション（`cloud://`）になる。**クエリ（`?role=…` / `?preview=…`）は
+格納時に落とす**ので、`Dropbox { url }` は常にクエリを持たない（#1788）。詳細は
+[Dropbox 仕様](dropbox.md)。
 
 ### 2.8 Sftp / Ftp / WebDav（接続型サーバー）
 
@@ -150,8 +152,9 @@ search://file:///C:/Users/foo?q=report&type=pdf&modified_since=2026-01-01&conten
   Omnibar のトークン文法（`report type:pdf after:2026-01-01 content:VirtualPath`）と相互変換できる。
 - 読み取り専用のビュー。`parent()` は `base` へ戻り、`join()` した子は `base` 配下の実体を指す。
 - base の正規 URL 自身が `?` を含むとき（`?e=xxxx` を保持する SharePoint / OneDrive の共有リンク、
-  クエリ付き Dropbox URL、入れ子の `search://`）だけ、base を丸ごとパーセントエンコードして
-  `base=` キーへ退避する（#1026）。生の `?` がクエリ境界と衝突して往復が壊れるのを防ぐため。
+  入れ子の `search://`）だけ、base を丸ごとパーセントエンコードして `base=` キーへ退避する
+  （#1026）。生の `?` がクエリ境界と衝突して往復が壊れるのを防ぐため。Dropbox はクエリを
+  格納時に落とすようになったので（#1788）この形の実例ではなくなった。
 
   ```text
   search://?base=https%3A%2F%2Fcontoso.sharepoint.com%2F%3Af%3A%2Fs%2FTeam%2FXXXX%3Fe%3Dabcd&q=report

@@ -127,6 +127,13 @@ Google Drive はパスではなくフォルダー ID でアイテムを特定す
 
 Dropbox のフォルダー/ファイル URL（`https://www.dropbox.com/home/...`）を格納する。
 
+クエリ（`?role=…` / `?preview=…`）は Dropbox Web UI の表示切り替えであって場所を表さないため、
+`from_string()` が**格納時に落とす**（#1788）。保持していた頃は名前の一部として読まれ、
+`file_name()` が `Work?role=personal`、API パスが `/Work?role=personal` になり、`join()` は
+クエリの後ろへ子を付け、`…/home?role=…` がルートと判定されなかった。落としてよい根拠は
+Dropbox API に `path` 以外の居場所が無いこと（personal / work スペースの切り替えは
+`Dropbox-API-Path-Root` ヘッダーの仕事で、本アプリは未実装）。
+
 ### `Box { segments }`
 
 Box のフォルダー階層を `(id, name)` のセグメント列で表す。Google Drive と同じ ID ベース方式で、
@@ -417,7 +424,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Archive` | `C:\data.zip\folder\file.txt`（ネイティブ連結） |
 | `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`（parsing name そのまま） |
 | `SharePoint` / `OneDrive` | `https://...`（パスセグメントをデコードした実 URL） |
-| `Dropbox` | `https://www.dropbox.com/home/My Work`（パスセグメントをデコードした実 URL。クエリ `?role=…` / `?preview=…` は保持する。名前の中の `%` / `/` / `?` は構造の区切りに化けるため `%25` / `%2F` / `%3F` のまま残す。#1779） |
+| `Dropbox` | `https://www.dropbox.com/home/My Work`（パスセグメントをデコードした実 URL。クエリ `?role=…` / `?preview=…` は**格納時に落としてある**ので表示にも出ない（#1788）。名前の中の `%` / `/` / `?` は構造の区切りに化けるため `%25` / `%2F` / `%3F` のまま残す。#1779） |
 | `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
 | `Box` | `Box/Folder1`（パンくず名） |
 | `Sftp` / `Ftp` / `WebDav` | `sftp://alice@example.com:22/home/alice`（`path` はデコード済みなのでそのまま。ユーザーが空なら `user@` を省く） |

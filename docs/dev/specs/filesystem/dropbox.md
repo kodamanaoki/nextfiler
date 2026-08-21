@@ -73,11 +73,30 @@ VirtualPath::Dropbox {
 `parser.rs` で `https://www.dropbox.com/` で始まる文字列を `VirtualPath::Dropbox` として扱う。
 
 格納するのは `normalize_https_url_for_input()` を通した値——パスセグメントを decode→encode する
-冪等変換で、クエリは分離して保持される（SharePoint / OneDrive と同じ扱い）。**綴りを 1 通りへ
-揃えるための必須処理**で、アドレスバーの表示（`§2.3` の `address_bar_path()`）はデコード済み
-なので、無変更の Enter は「表示値の打ち直し」と同じ経路を通る。ここで正規化しないと
-`Dropbox { "…/My Work" }` という別の値が生まれ、タブ合流（#1712）・履歴の重複排除・現在パスとの
-一致判定が揃って外れる（#1779）。**表示と入力は対で塞ぐ。**
+冪等変換（SharePoint / OneDrive と同じ扱い）。**綴りを 1 通りへ揃えるための必須処理**で、
+アドレスバーの表示（`§2.3` の `address_bar_path()`）はデコード済みなので、無変更の Enter は
+「表示値の打ち直し」と同じ経路を通る。ここで正規化しないと `Dropbox { "…/My Work" }` という
+別の値が生まれ、タブ合流（#1712）・履歴の重複排除・現在パスとの一致判定が揃って外れる
+（#1779）。**表示と入力は対で塞ぐ。**
+
+**クエリ（`?role=…` / `?preview=…`）は `strip_dropbox_query()` が格納前に落とす（#1788）。**
+クエリは Dropbox Web UI の表示切り替えであって場所を表さない。保持していた頃は名前の一部として
+読まれ、`file_name()` が `Work?role=personal`、`url_to_api_path()` が `/Work?role=personal` に
+なり、`join()` はクエリの後ろへ子を付け、`…/home?role=…` がルートと判定されず（#1164 の
+転送元ガードが外れる）、`file_preview_url()` は `?` が 2 個ある URL をブラウザーへ渡していた。
+
+落としてよい根拠:
+
+- Dropbox API に渡るのは `path` だけでクエリの居場所が無い。personal / work スペースの切り替えは
+  `Dropbox-API-Path-Root` ヘッダーの仕事だが、本アプリは未実装——`?role=` は原理的に尊重できない。
+- 一覧の子項目 URL は `path_display_to_url()` が組むのでクエリを持たない。クエリが生き延びるのは
+  貼り付けた当の 1 件だけだった。
+
+名前の中の `?` は格納形でも表示形でも `%3F` のまま残る（#1779）ので、**裸の `?` は必ず
+クエリ境界**であり、最初の 1 個で切ってよい。落とす先を格納時にすることで、#1779 が求める
+「表示値の打ち直しが同じ場所へ戻る」も保たれる（表示にも最初からクエリが無い）。この結果
+`search://` の base 退避（#1026）が起きる条件は Dropbox については消え、`base` 自身が `?` を
+持つ実例は SharePoint 共有リンク（`?e=…`）と入れ子 `search://` だけになる。
 
 ### 2.3 パス操作
 
@@ -112,7 +131,8 @@ Dropbox API は `/folder/file` 形式のパスを要求するため、Web URL �
 | `url_to_api_path(url)` | `https://www.dropbox.com/home/Work/Projects` → `/Work/Projects`（ルートは空文字列 `""`） |
 | `path_display_to_url(path)` | API の `path_display`（`/Work/file.txt`）→ Web URL（URL エンコード済み） |
 
-`VirtualPath::dropbox_api_path()` は `Dropbox` バリアントのときのみ API パスを返す。
+変換は `url_to_api_path()` の 1 本だけが持つ。同じ導出を 2 度書いた
+`VirtualPath::dropbox_api_path()` は参照が無いまま残っていたので削除した（#1788）。
 
 ---
 
@@ -126,7 +146,9 @@ https://www.dropbox.com/home/Work/Projects
 ```
 
 エンコード済み・未エンコードのいずれも受け付け、`§2.2` の正規化で同じ値へ揃える（アドレスバーが
-表示するのはデコード済みの綴りなので、そのまま打ち直しても同じ場所へ戻る）。
+表示するのはデコード済みの綴りなので、そのまま打ち直しても同じ場所へ戻る）。ブラウザーからコピーした
+クエリ付きの URL（Dropbox Business の `…/home/Work?role=personal` 等）も受け付け、クエリは落として
+`…/home/Work` として開く（#1788）。
 
 ### 3.2 認証済みセッション
 

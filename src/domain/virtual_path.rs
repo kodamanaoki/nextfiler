@@ -1123,21 +1123,6 @@ impl VirtualPath {
         }
     }
 
-    /// Dropbox API で使用するパス文字列を返す。
-    /// "https://www.dropbox.com/home/Work" → "/Work"
-    /// "https://www.dropbox.com/home" → ""
-    pub fn dropbox_api_path(&self) -> Option<String> {
-        if let VirtualPath::Dropbox { url } = self {
-            let path_part = url.strip_prefix("https://www.dropbox.com/home")?;
-            let decoded = urlencoding::decode(path_part)
-                .map(|s| s.into_owned())
-                .unwrap_or_else(|_| path_part.to_string());
-            Some(decoded)
-        } else {
-            None
-        }
-    }
-
     pub fn to_path_buf(&self) -> PathBuf {
         match self {
             VirtualPath::Physical(p) => p.clone(),
