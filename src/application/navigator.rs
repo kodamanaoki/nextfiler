@@ -1950,6 +1950,28 @@ mod tests {
         assert_eq!(bx.get_display_name(), "Box");
     }
 
+    /// 書庫を開いたときのタブ名は書庫のファイル名（`data.zip`）。書庫 FS が受け取るのは
+    /// **内部パス**で、ルートではそれが空なので名前を出せない（`Path::new("").file_name()` は
+    /// `None`）。以前はそこからアドレス欄表記へ直行していたため、タブにフルパス
+    /// `C:\test\data.zip` が出ていた。パンくずの末尾（`VirtualPath::file_name()`）と揃う。
+    #[test]
+    fn archive_root_tab_name_is_the_archive_file_name() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\data.zip"]));
+        let mut nav = make_navigator(
+            fs,
+            "C:\\test",
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
+        );
+
+        nav.set_path(VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
+            internal_path: PathBuf::from(""),
+        })
+        .unwrap();
+
+        assert_eq!(nav.get_display_name(), "data.zip");
+    }
+
     /// 接続型のサーバールート（`/`）は `Path::file_name()` が `None` なので、以前は URL 全体が
     /// タブ名になっていた。ドメインへ落ちる形になった副産物でホスト名が出る（#1791）。
     #[test]
