@@ -3103,6 +3103,180 @@ fn dropbox_keeps_the_query_string_through_display_and_input() {
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
 }
 
+/// **SharePoint / OneDrive も構造の区切りに化ける 3 文字（`%` / `/` / `?`）を `%XX` のまま
+/// 残す**（#1793。Dropbox の #1779 と同じ規則）。
+///
+/// 以前はこの 2 バリアントだけ `url::Url` で組み直しており、復号が素通しだった。読み手
+/// （`normalize_https_url_for_input`）はこの 3 文字を構造の区切りとして読むので、裸にすると
+/// **表示値の打ち直しが別の場所を指す**。アドレスバーの編集初期値は `address_bar_path()`
+/// そのもの（`status_ui_controller`）なので、利用者が何も編集しなくても無変更の Enter で踏む。
+///
+/// `%2F` は `path_segments()` がセグメントを割らないので安全に見えるが、**割らないだけで復号は
+/// 裸にする**——修正前は `a%2Fb` が `a/b` と表示され、打ち直すと存在しない階層が 1 段増えていた。
+#[test]
+fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_name() {
+    // (格納値, 期待する表示)。表示は「3 文字だけ `%XX`、他は復号」。
+    for (url, display) in [
+        // ── OneDrive（個人用サイト）
+        // `?` … 裸にすると `next` がクエリに化ける
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
+        ),
+        // `%` … 裸にすると後続 2 桁が別のエスケープとして読み直される（`a%41b` → `aAb`）
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a%2541b",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a%2541b",
+        ),
+        // `/` … 裸にすると存在しない階層が 1 段増える
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a%2Fb",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a%2Fb",
+        ),
+        // ── SharePoint（サイト + ライブラリ）。ライブラリ名の空白は復号され、名前側の
+        //    3 文字だけが `%XX` で残る。
+        (
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/What%3Fnext",
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents/What%3Fnext",
+        ),
+        (
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2541b",
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents/a%2541b",
+        ),
+        // SharePoint の `%2F` はライブラリ名の位置で見る。**アイテム側は `from_string` の
+        // 時点で `a/b` へ平坦化される**（`parse_sharepoint_url_parts` が item_path を `/`
+        // 連結の 1 本の文字列で返し、`build_sharepoint_url` が割り戻せない）。それは表示では
+        // なく入力側の別の欠陥なので、ここでは扱わない（#1794）。
+        (
+            "https://contoso.sharepoint.com/sites/Team/a%2Fb",
+            "https://contoso.sharepoint.com/sites/Team/a%2Fb",
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+
+    // 日常的に効く側（空白・非 ASCII・`#`）は素のまま出る——読みやすさの目的は損なわれない。
+    for (url, display) in [
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/%E6%97%A5%E6%9C%AC%E8%AA%9E",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/日本語",
+        ),
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a%23b",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a#b",
+        ),
+        (
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Work",
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents/My Work",
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
+/// **クエリは名前ではないので表示でも落とさない**（#1793）。
+///
+/// 修正前は SharePoint / OneDrive だけ `url::Url` で組み直しており、クエリごと消えていた。
+/// **共有リンクはトークンをクエリに持つ**（`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）ので、
+/// 表示値を打ち直すとトークンを失ったリンクになる。共有リンクは `from_string` の正規化を
+/// 飛ばして生のまま格納される（`:f:` を壊さないため）ので、**表示だけが往復を壊していた**。
+/// 共有リンクの表示が復号もしない（恒等写像である）ことは
+/// [`sharepoint_sharing_links_are_displayed_verbatim`] が対で縛る。
+///
+/// すべて `from_string` から作る＝**到達しうる格納値だけを見る**。ライブラリ配下の
+/// SharePoint URL は `from_string` の時点でクエリが落ちるため、そもそもこの形にならない。
+///
+/// クエリを**名前**として扱ってしまう側（`file_name()` がタブ名へ `?e=…` ごと出す・
+/// `join()` がクエリの後ろへ子を付ける）は別系統の欠陥で、#1795 で扱う。
+#[test]
+fn onedrive_and_sharepoint_keep_the_query_string_through_display_and_input() {
+    for (url, display) in [
+        // OneDrive（個人用サイト）は正規化後もクエリを保持する。
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/My Work?role=personal",
+        ),
+        // SharePoint 共有リンク（`?e=` がトークン）。生のまま格納され、表示も生のまま。
+        (
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+        ),
+        // 個人用 OneDrive の短縮共有リンク。
+        (
+            "https://1drv.ms/f/s!abcd?e=xyz",
+            "https://1drv.ms/f/s!abcd?e=xyz",
+        ),
+        // サイト直下（ライブラリ名が無い）はライブラリ再構築を通らないのでクエリが残る。
+        (
+            "https://contoso.sharepoint.com/sites/Team?x=1",
+            "https://contoso.sharepoint.com/sites/Team?x=1",
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
+/// **共有リンクは表示も恒等写像**（PR #1797 レビュー P2）。
+///
+/// `from_string` は共有リンク（`/:f:/s/…`・`/:f:/g/…`・`1drv.ms/…`）を
+/// `normalize_https_url_for_input` に通さず**貼られた綴りのまま格納する**——通すと `:f:` が
+/// `%3Af%3A` に壊れ、以後 `is_sharepoint_sharing_url` が判別できなくなるため。
+///
+/// **入力側が恒等写像なら、対になる表示側も恒等写像でなければ往復しない。** 構造の 3 文字
+/// （`%` / `/` / `?`）を戻すだけでは足りず、`A%23B` が `A#B` として表示され、無変更 Enter で
+/// 別の値になる（さらに URL として読み直すと `#` がフラグメント境界になり `?e=` トークンが
+/// クエリでなくなる）。**符号化済みの通常文字を含む共有リンクでしか露見しない**ので、
+/// トークンだけの共有リンクを見るテストでは検出できない。
+///
+/// 復号で失うものは無い——共有リンクの末尾は不透明なトークンで、人間可読な名前ではない。
+#[test]
+fn sharepoint_sharing_links_are_displayed_verbatim() {
+    for url in [
+        // `%23`（`#`）… 裸にするとフラグメント境界に化ける
+        "https://contoso.sharepoint.com/:f:/s/Team/A%23B?e=abcd",
+        // `%20`（空白）… 構造文字ではないが、裸にすると格納値と綴りが変わる
+        "https://contoso.sharepoint.com/:f:/s/Team/A%20B?e=abcd",
+        // 非 ASCII も同じ。読みやすさより往復を優先する枝。
+        "https://contoso.sharepoint.com/:f:/s/Team/%E6%97%A5%E6%9C%AC%E8%AA%9E?e=abcd",
+        // クエリ無しの共有リンク。
+        "https://contoso.sharepoint.com/:f:/s/Team/A%23B",
+        // `/:f:/g/` 形式（個人共有）も同じ枝。
+        "https://contoso-my.sharepoint.com/:f:/g/personal/u/A%23B?e=abcd",
+        // 短縮共有リンク。
+        "https://1drv.ms/f/A%20B?e=xyz",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(
+            vp.address_bar_path(),
+            url,
+            "共有リンクは生のまま表示する: {url}"
+        );
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
 // ─── Box ────────────────────────────────────────────────────────────────────
 
 #[test]

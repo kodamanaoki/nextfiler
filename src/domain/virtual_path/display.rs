@@ -357,33 +357,38 @@ impl VirtualPathDisplay for VirtualPath {
                     joined
                 }
             }
+            // SharePoint / OneDrive も Dropbox と**同じ関数**で復号する（#1793）。
+            //
+            // 以前はここだけ [`url::Url`] で組み直しており、2 つの欠陥を持っていた。
+            //
+            // 1. 復号が素通しで、名前の中の `%` / `/` / `?` を裸にしていた。読み手
+            //    （`normalize_https_url_for_input`）はこの 3 文字を構造の区切りとして読むので、
+            //    **表示値を打ち直すと別の場所を指す**（`What%3Fnext` → `next` がクエリ /
+            //    `a%2541b` → `aAb` / `a%2Fb` → 階層が 1 段増える）。`path_segments()` は `%2F`
+            //    でセグメントを割らないが、**割らないだけで復号は裸にする**ので `/` も対象。
+            // 2. `url::Url` で組み直すと**クエリが落ちる**。共有リンク（`/:f:/s/…?e=…`・
+            //    `1drv.ms/f/s!…?e=…`）はトークンをクエリに持つため、表示値の打ち直しで
+            //    トークンごと失われていた。
+            //
+            // ホストの小文字化・`..` の解決・空セグメントの畳み込みという `url::Url` 由来の
+            // 暗黙の書き換えもここで消える。格納値（`from_string` が決める綴り）と表示を
+            // 1 対 1 にするのが目的なので、表示側だけが勝手に整えてはいけない。
             Self::SharePoint { url } | Self::OneDrive { url } => {
-                if let Ok(parsed) = url::Url::parse(url) {
-                    let host = match parsed.host_str() {
-                        Some(h) => h.to_string(),
-                        None => return url.clone(),
-                    };
-                    let decoded_path = parsed
-                        .path_segments()
-                        .map(|segs| {
-                            segs.map(|s| {
-                                urlencoding::decode(s)
-                                    .map(|c| c.into_owned())
-                                    .unwrap_or_else(|_| s.to_string())
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("/")
-                        })
-                        .unwrap_or_default();
-                    if decoded_path.is_empty() {
-                        format!("https://{}", host)
-                    } else {
-                        format!("https://{}/{}", host, decoded_path)
-                    }
-                } else {
-                    url.clone()
+                // 共有リンク（`/:f:/s/…`・`1drv.ms/…`）だけは**何も変換せず生のまま出す**
+                // （PR #1797 レビュー P2）。`from_string` はこれらを
+                // `normalize_https_url_for_input` に通さず**貼られた綴りのまま格納する**
+                // （通すと `:f:` が `%3Af%3A` に壊れて共有リンクと判別できなくなる）。
+                // 入力側が恒等写像なのだから、対になる表示側も恒等写像でなければ往復しない
+                // ——3 文字を戻すだけでは足りず、`A%23B` が `A#B` として表示され、打ち直すと
+                // 別の値になる（さらに URL として読み直すと `#` がフラグメント境界になり
+                // `?e=` トークンがクエリでなくなる）。
+                //
+                // 復号で失うものも無い。共有リンクの末尾は不透明なトークン（`Ec12345`）で、
+                // 人間可読なフォルダー名ではないため、読みやすさの目的がそもそも無い。
+                if Self::is_sharepoint_sharing_url(url) {
+                    return url.clone();
                 }
+                super::url_normalizer::decode_https_url_path_for_display(url)
             }
             // Dropbox も SharePoint / OneDrive と同じく**セグメントを復号して**表示する（#1779）。
             // 符号化のまま出すと同じ場所の綴りが 2 通りになる——`file_name()` は復号済みの名前を
