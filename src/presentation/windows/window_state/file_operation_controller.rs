@@ -80,6 +80,19 @@ impl FileOperationController {
         // 重複ファイル検索（#879）の走査完了。同上。
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
 
+        // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
+        // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
+        // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
+        // 取り出しはどの結末でも行い、エントリを残さない。投入は進捗ダイアログを閉じた後
+        // （この関数の末尾）——ここで投入すると、閉じる処理が新しいジョブのダイアログを掴む。
+        let move_into_new_dir = state.ui.pending_move_into_new_dir.remove(&job_id).map(|p| {
+            let created = transfer_undo
+                .as_ref()
+                .and_then(|i| i.items.first())
+                .map(|(_, created)| created.clone());
+            (p, created)
+        });
+
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
         // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
@@ -164,6 +177,14 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::DuplicateFinderController::on_scan_complete(state, window, pending);
+        }
+
+        // 作成に成功したときだけ、控えておいた選択項目をその中へ移動する（#1412）。失敗・
+        // キャンセルでは宛先が無いので何もしない（材料は上で取り除いてある）。
+        if let Some((pending, created)) = move_into_new_dir
+            && result.is_ok()
+        {
+            Self::move_into_created_dir(state, window, pending, created);
         }
     }
 
@@ -716,6 +737,7 @@ mod tests {
             pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
+            pending_move_into_new_dir: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
@@ -1105,13 +1127,338 @@ mod tests {
     #[test]
     fn read_only_fs_blocks_new_folder_before_the_input_dialog() {
         let (mut state, dialog_service) = read_only_pane_with_selection();
-        dialog_service.push_input_result(Some("newdir".to_string()));
+        dialog_service.push_create_dir_result(Some(("newdir", false)));
 
         FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
             "入力ダイアログを開いてはいけない"
+        );
+    }
+
+    // ─── 新規フォルダー作成 + 選択項目の移動（#1412） ──────────────────────
+
+    /// ツリーに 1 ノードを置いて選択させる（フォーカスは呼び出し側が切り替える）。
+    fn select_tree_node(state: &mut WindowState, path: &str, name: &str) {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
+
+        let item = FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let tv = MockTreeView::new(vec![item]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::Physical(PathBuf::from(path)));
+    }
+
+    /// 新規フォルダー作成へ、1 件選択された一覧を用意する（ジョブマネージャー込み）。
+    fn pane_with_selection_for_create_dir() -> (WindowState, Arc<MockDialogService>) {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(single_selected_lv("test.txt", "C:\\test.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        (state, dialog_service)
+    }
+
+    /// 「選択項目をこのフォルダーへ移動する」を提示するのは、**一覧にフォーカスがあり選択が
+    /// あるとき**だけ（#1412）。専用コマンドから開いたときは最初からチェックが入る。
+    ///
+    /// ツリーを外す理由は実装コメントのとおり——ツリーの選択は「その場所そのもの」で、
+    /// カレント直下に作ったフォルダーへ自分自身や祖先を入れる形になりうる。提示側と
+    /// `needs_writable_and_list_target`（メニューの可否）が同じ規則であることも併せて押さえる。
+    #[test]
+    fn the_move_checkbox_is_offered_only_for_a_list_selection() {
+        let window = HWND(std::ptr::null_mut());
+
+        // 一覧に選択がある → 提示する（初期チェックは無し）。
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(None);
+        FileOperationController::handle_create_dir(&mut state, window);
+        assert_eq!(
+            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
+            [(true, false)]
+        );
+
+        // 専用コマンド（#1340 の提案）→ 最初からチェックが入る。
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(None);
+        FileOperationController::handle_create_dir_with_selection(&mut state, window);
+        assert_eq!(
+            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
+            [(true, true)]
+        );
+
+        // ツリーにフォーカス → 提示しない（専用コマンドから開いてもチェックは入らない）。
+        // **ツリー側にも実際にノードを選ばせる**——ここを空のままにすると「対象が無いから
+        // 提示しない」で通ってしまい、フォーカスを見ない実装でも緑になる。
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        select_tree_node(&mut state, "C:\\dir", "dir");
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        assert!(
+            crate::presentation::windows::window_state::TreeController::get_tree_selected_boundary_item(&state)
+                .is_some(),
+            "ツリーの対象が空では検査にならない（`selection_operation_entries` がここを読む）"
+        );
+        dialog_service.push_create_dir_result(None);
+        FileOperationController::handle_create_dir_with_selection(&mut state, window);
+        assert_eq!(
+            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
+            [(false, false)]
+        );
+
+        // 選択が空 → 提示しない。
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        dialog_service.push_create_dir_result(None);
+        FileOperationController::handle_create_dir(&mut state, window);
+        assert_eq!(
+            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
+            [(false, false)]
+        );
+    }
+
+    /// チェックボックスを出す規則は、メニューの可否（`needs_writable_and_list_target`）と
+    /// **食い違ってはいけない**（#1412）。
+    ///
+    /// 2 か所に同型の規則を持つので、片方を直したときにもう片方が取り残される（#1753 の型）。
+    /// ここでは「提示するなら必ずメニューも押せる」を固定する——逆向き（押せるのに提示しない）
+    /// は許す。メニュー側は選択が動くたびに通るホットパスなので `..`（親ディレクトリ）だけの
+    /// フォーカスを除外できず（#1274 の意図的な例外）、実行側のほうが精密になるためである。
+    #[test]
+    fn offering_the_checkbox_implies_the_menu_command_is_enabled() {
+        use crate::presentation::command_registry::enabled;
+        use crate::presentation::components::menu;
+
+        let cases: Vec<(&str, WindowState)> = vec![
+            ("一覧に選択がある", pane_with_selection_for_create_dir().0),
+            ("選択が無い", setup_test_state().0),
+            ("ツリーにフォーカス", {
+                let (mut s, _) = pane_with_selection_for_create_dir();
+                select_tree_node(&mut s, "C:\\dir", "dir");
+                s.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+                s
+            }),
+        ];
+        let mut offered_at_least_once = false;
+        for (why, mut state) in cases {
+            if why == "選択が無い" {
+                state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+            }
+            let offered = FileOperationController::can_offer_move_into_new_dir(&state);
+            let menu_enabled = enabled(
+                menu::IDM_DIR_NEW_WITH_SELECTION,
+                &super::StatusUiController::command_context(&state),
+            );
+            offered_at_least_once |= offered;
+            assert!(
+                !offered || menu_enabled,
+                "{why}: チェックボックスを出すのにメニューが押せない"
+            );
+        }
+        assert!(
+            offered_at_least_once,
+            "1 件も提示しない前提では含意の検査にならない"
+        );
+    }
+
+    /// チェックを入れて確定すると、作成ジョブに紐づけて続きの move が控えられる（#1412）。
+    ///
+    /// 控えるのは**投入時に解決した項目列**。完了時に選択を読み直す実装だと、その間に走る
+    /// 再列挙が選択を動かしうるうえ「コマンド起動時に選択されていた項目」でもなくなる。
+    #[test]
+    fn checking_the_move_registers_the_follow_up_transfer() {
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some(("newdir", true)));
+
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+
+        let pending = state
+            .ui
+            .pending_move_into_new_dir
+            .values()
+            .next()
+            .expect("続きの move が控えられていない");
+        assert_eq!(pending.name, "newdir");
+        assert_eq!(
+            pending
+                .sources
+                .iter()
+                .map(|s| s.path.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("C:\\test.txt")]
+        );
+
+        // チェックを入れなければ控えない。
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some(("newdir", false)));
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        assert!(state.ui.pending_move_into_new_dir.is_empty());
+    }
+
+    /// 完了通知が運ぶ**実際に作られた場所**を宛先にする（#1412）。
+    ///
+    /// 合成した `{親}/{名前}` を使うと、ローカルでは正規化前のパス、ID ベースのクラウドでは
+    /// 存在しない ID を宛先にしてしまう（`WritableFileSystem::create_dir` の規約）。ここでは
+    /// FS が入力と**違う**パスを返した体で、そちらが宛先になることを見る。
+    #[test]
+    fn the_follow_up_move_targets_the_path_the_filesystem_reported() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some(("newdir", true)));
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        let job_id = *state
+            .ui
+            .pending_move_into_new_dir
+            .keys()
+            .next()
+            .expect("続きの move が控えられていない");
+
+        FileOperationController::handle_file_op_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            CompletePayload {
+                job_id,
+                op_type: crate::application::job_manager::file_op::CREATE_DIR,
+                result: Ok(()),
+                transfer_undo: Some(crate::application::job_manager::TransferUndoInfo {
+                    items: vec![(PathBuf::from("C:\\"), PathBuf::from("C:\\actually-created"))],
+                    clean: true,
+                    overwrote: false,
+                    move_source_retained: false,
+                    deleted_any: false,
+                    deleted_paths: Vec::new(),
+                }),
+            },
+        );
+
+        assert!(
+            state.ui.pending_move_into_new_dir.is_empty(),
+            "控えは結末に関わらず取り除く"
+        );
+        let transfer = state
+            .ui
+            .undo
+            .pending
+            .values()
+            .find_map(|ctx| match ctx {
+                JobHistoryContext::ForwardTransfer(pt) => Some(pt),
+                _ => None,
+            })
+            .expect("move が投入されていない");
+        assert_eq!(transfer.dest_dir, PathBuf::from("C:\\actually-created"));
+        assert!(transfer.is_move);
+    }
+
+    /// 作成が失敗したら移動はしない（#1412）。宛先が無いので当然だが、控えは取り除く。
+    #[test]
+    fn a_failed_create_drops_the_follow_up_move() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some(("newdir", true)));
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        let job_id = *state.ui.pending_move_into_new_dir.keys().next().unwrap();
+
+        FileOperationController::handle_file_op_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            CompletePayload {
+                job_id,
+                op_type: crate::application::job_manager::file_op::CREATE_DIR,
+                result: Err(AppError::Unknown("already exists".to_string().into())),
+                transfer_undo: None,
+            },
+        );
+
+        assert!(state.ui.pending_move_into_new_dir.is_empty());
+        assert!(
+            !state
+                .ui
+                .undo
+                .pending
+                .values()
+                .any(|ctx| matches!(ctx, JobHistoryContext::ForwardTransfer(_))),
+            "作成が失敗したのに move が投入された"
+        );
+    }
+
+    /// 成功したのに生成物のパスが載っていなければ、移動は**しない**（#1412）。
+    ///
+    /// 合成パスで代用すると ID ベースのクラウドで存在しない場所へ投げることになる。
+    #[test]
+    fn a_created_dir_without_a_reported_path_does_not_move_anything() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+        let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+        dialog_service.push_create_dir_result(Some(("newdir", true)));
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+        let job_id = *state.ui.pending_move_into_new_dir.keys().next().unwrap();
+
+        FileOperationController::handle_file_op_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            CompletePayload {
+                job_id,
+                op_type: crate::application::job_manager::file_op::CREATE_DIR,
+                result: Ok(()),
+                transfer_undo: None,
+            },
+        );
+
+        assert!(
+            !state
+                .ui
+                .undo
+                .pending
+                .values()
+                .any(|ctx| matches!(ctx, JobHistoryContext::ForwardTransfer(_))),
+            "生成物のパスが無いのに move が投入された"
+        );
+    }
+
+    /// 移動が成立しない選択でも**フォルダーの作成は行う**（#1412）。
+    ///
+    /// 選択したフォルダーと同じ名前を打つと、宛先が選択項目自身になる（`IntoSelfOrChild`）。
+    /// 判定は D&D と同じ `evaluate_drop` を通す。ここで作成ごと取りやめると、利用者が打った
+    /// 名前を捨てることになる（部分失敗を自動で巻き戻さない既存方針）。
+    #[test]
+    fn a_move_that_cannot_run_still_creates_the_folder() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(single_selected_lv("sub", "C:\\sub"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        // 選択中の `C:\sub` と同じ名前 → 宛先が選択項目自身になる。
+        dialog_service.push_create_dir_result(Some(("sub", true)));
+
+        FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+
+        assert!(
+            state.ui.pending_move_into_new_dir.is_empty(),
+            "自己を宛先にする move を控えてはいけない"
+        );
+        assert_eq!(
+            state.ui.processing_tasks_count, 1,
+            "作成そのものは投入されるべき"
         );
     }
 

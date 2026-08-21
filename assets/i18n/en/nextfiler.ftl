@@ -23,6 +23,7 @@ toast-pinned-removed = Pin removed
 toast-pinned-removed-count = Removed { $count } pins
 toast-no-registered-folders = No registered folders
 toast-readonly-location = This location is read-only
+toast-move-into-new-folder-failed = Could not move the selected items
 toast-compress-unsupported = Compression is not supported in this location
 toast-compress-dest-is-source = Cannot use the name of an item being compressed
 toast-compress-password-unsupported = {$format} does not support passwords; clear the password or choose a format that does
@@ -80,6 +81,7 @@ menu-create-shortcut = Create Shortcut(&S)
 menu-shell-more = More(&W)
 menu-dir = Directory(&D)
 menu-dir-new = New(&N)
+menu-dir-new-with-selection = Move Selection to New Folder(&M)
 menu-new-submenu = New(&N)
 menu-new-folder-item = Folder(&F)
 menu-new-file-item = Empty File(&E)
@@ -208,6 +210,7 @@ cmd-go-recycle-bin = Open Recycle Bin
 cmd-edit-undo = Undo
 cmd-edit-redo = Redo
 cmd-dir-new = New Folder
+cmd-dir-new-with-selection = Move Selection to New Folder
 cmd-register-folder = Toggle Registered Folder
 cmd-show-registered-folders = Registered Folders
 cmd-file-new = New File
@@ -509,6 +512,8 @@ op-compress-title = Compress
 op-compress-format-label = Format
 op-compress-password-label = Password
 op-extract-title = Extract
+# Checkbox in the new folder dialog (#1412). Shown only when something is selected.
+op-create-dir-move-selection = Move the selected items into it
 
 # Password prompt for encrypted archives (#1397)
 archive-password-title = Enter Password

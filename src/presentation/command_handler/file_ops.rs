@@ -59,6 +59,12 @@ dispatch_commands! {
         FileOperationController::handle_create_dir(state, window);
     }
 
+    // 新規フォルダー作成 + 選択項目の移動（#1412）。ダイアログの Shift+Enter と同じ結末で、
+    // 違うのはチェックボックスが最初から入っていることだけ。
+    menu::IDM_DIR_NEW_WITH_SELECTION => {
+        FileOperationController::handle_create_dir_with_selection(state, window);
+    }
+
     menu::IDM_EDIT_COPY => {
         FileOperationController::handle_transfer_paths(state, window, false, Flat);
     }

@@ -23,6 +23,7 @@ toast-pinned-removed = ピン留めを解除しました
 toast-pinned-removed-count = { $count } 件のピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-readonly-location = この場所は読み取り専用です
+toast-move-into-new-folder-failed = 選択項目を移動できませんでした
 toast-compress-unsupported = この場所は圧縮に対応していません
 toast-compress-dest-is-source = 圧縮対象と同じ名前は指定できません
 toast-compress-password-unsupported = {$format} はパスワードに対応していません。パスワードを消すか、対応する形式を選んでください
@@ -80,6 +81,7 @@ menu-create-shortcut = ショートカットの作成(&S)
 menu-shell-more = その他(&W)
 menu-dir = ディレクトリ(&D)
 menu-dir-new = 新規作成(&N)
+menu-dir-new-with-selection = 選択項目を新しいフォルダーへ(&M)
 menu-new-submenu = 新規作成(&N)
 menu-new-folder-item = フォルダー(&F)
 menu-new-file-item = 空のファイル(&E)
@@ -207,6 +209,7 @@ cmd-go-recycle-bin = ごみ箱を開く
 cmd-edit-undo = 元に戻す
 cmd-edit-redo = やり直し
 cmd-dir-new = 新しいフォルダー
+cmd-dir-new-with-selection = 選択項目を新しいフォルダーへ移動
 cmd-register-folder = 登録フォルダーの切替
 cmd-show-registered-folders = 登録フォルダーの一覧
 cmd-file-new = 新しいファイル
@@ -507,6 +510,8 @@ op-compress-title = 圧縮
 op-compress-format-label = 形式
 op-compress-password-label = パスワード
 op-extract-title = 展開
+# 新規フォルダー作成ダイアログのチェックボックス（#1412）。選択があるときだけ現れる。
+op-create-dir-move-selection = 選択項目をこのフォルダーへ移動する
 
 # 暗号化書庫のパスワード入力（#1397）
 archive-password-title = パスワードの入力

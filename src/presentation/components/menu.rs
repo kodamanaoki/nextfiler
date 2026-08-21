@@ -87,6 +87,8 @@ define_menu_ids! {
     IDM_FILE_OPEN;
     IDM_FILE_EXIT;
     IDM_DIR_NEW;
+    /// 新規フォルダーを作り、選択項目をその中へまとめて移動する（#1412）。
+    IDM_DIR_NEW_WITH_SELECTION;
     IDM_TOGGLE_REGISTERED_FOLDER;
     IDM_SHOW_REGISTERED_FOLDER_DIALOG;
     IDM_TOGGLE_REGISTERED_FOLDER_ITEM;
@@ -663,6 +665,9 @@ const MENUBAR: &[MenuSection] = &[
         title_key: "menu-dir",
         items: &[
             MenuNode::Item(IDM_DIR_NEW),
+            // 選択項目をまとめて新しいフォルダーへ（#1412）。ダイアログの Shift+Enter と
+            // 同じ結末で、修飾キーに隠れない入口をここに出す（Dolphin #1340 の提案）。
+            MenuNode::Item(IDM_DIR_NEW_WITH_SELECTION),
             MenuNode::Separator,
             MenuNode::Item(IDM_TOGGLE_REGISTERED_FOLDER),
             MenuNode::Item(IDM_SHOW_REGISTERED_FOLDER_DIALOG),

@@ -154,6 +154,13 @@ pub struct CommandContext {
     pub has_target: bool,
     /// 一覧に項目がある。
     pub has_items: bool,
+    /// フォーカスが**一覧**にある（ツリーではない）。
+    ///
+    /// [`has_target`](Self::has_target) が「対象があるか」だけを答えるのに対し、こちらは
+    /// 「その対象が一覧の選択か」を分ける。ツリーの選択は 1 件でありその場所そのものなので、
+    /// 「散らばった選択をまとめて新しいフォルダーへ」（#1412）のように**一覧の選択でしか
+    /// 意味を持たない**コマンドはこれを見る。
+    pub list_focused: bool,
     /// アクティブペインのカレントが書き込み可能（アーカイブ等の読み取り専用 FS では false）。
     pub writable: bool,
     /// **操作対象**を書き換えられる（#1328）。削除・名前の変更のように、カレントではなく
@@ -329,6 +336,15 @@ fn needs_deletable_target(ctx: &CommandContext) -> bool {
     needs_writable_target(ctx)
         || needs_recycle_bin_target(ctx)
         || (ctx.has_target && ctx.cross_fs_listing)
+}
+/// カレントが書き込み可能で、**一覧の**操作対象があるときだけ有効
+/// （選択項目をまとめて新しいフォルダーへ, #1412）。
+///
+/// [`needs_writable`]（作成先はカレント）に「一覧の選択がある」を足したもの。実行側の
+/// `FileOperationController::can_offer_move_into_new_dir` と**同じ規則**にしてある——
+/// ずれると、押せるのにチェックボックスの出ないダイアログが開く（＝素の作成と同じ結末）。
+fn needs_writable_and_list_target(ctx: &CommandContext) -> bool {
+    ctx.writable && ctx.has_target && ctx.list_focused
 }
 /// 親フォルダーがあるときだけ有効（上へ）。
 fn needs_parent(ctx: &CommandContext) -> bool {
@@ -1290,6 +1306,22 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::FileOps,
         enabled: needs_writable,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_DIR_NEW_WITH_SELECTION,
+        name: "new-folder-with-selection",
+        name_key: "cmd-dir-new-with-selection",
+        menu_key: Some("menu-dir-new-with-selection"),
+        glyph: Some(glyph::NEW_FOLDER),
+        // 既定キーは配らない（#1412）。ダイアログの Shift+Enter が主入口で、修飾 + 英字は
+        // インクリメンタルサーチのために恒久予約されている（#1379 の棚卸し）。
+        accel_key: None,
+        aliases: &["mkdir-move", "new-dir-with-selection"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::FileOps,
+        enabled: needs_writable_and_list_target,
         checked: None,
     },
     Command {
@@ -2754,6 +2786,8 @@ mod tests {
         CommandContext {
             has_target: true,
             has_items: true,
+            // 一覧にフォーカスがある状態（#1412）。ツリー側の分岐は専用テストで崩す。
+            list_focused: true,
             writable: true,
             target_writable: true,
             // 横断集約一覧（#1644）は「揃った状態」ではない——普通のフォルダーを開いている
@@ -3141,6 +3175,52 @@ mod tests {
             ..full()
         };
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
+    }
+
+    /// 「選択項目を新しいフォルダーへ移動」（#1412）は、**一覧に選択があり書き込み可能な
+    /// 場所**でだけ有効。素の新規フォルダー作成（選択を見ない）と条件が分かれる。
+    ///
+    /// ツリーにフォーカスがあるときを外すのは、そのときダイアログにチェックボックスが出ない
+    /// ため——ここを開けると「押せるのに素の作成と同じ結末」になる。実行側の
+    /// `can_offer_move_into_new_dir` と同じ規則。
+    #[test]
+    fn moving_the_selection_into_a_new_folder_needs_a_list_selection() {
+        assert!(enabled(menu::IDM_DIR_NEW_WITH_SELECTION, &full()));
+
+        for (why, ctx) in [
+            (
+                "選択が無い",
+                CommandContext {
+                    has_target: false,
+                    ..full()
+                },
+            ),
+            (
+                "ツリーにフォーカスがある",
+                CommandContext {
+                    list_focused: false,
+                    ..full()
+                },
+            ),
+            (
+                "作成先が読み取り専用",
+                CommandContext {
+                    writable: false,
+                    ..full()
+                },
+            ),
+        ] {
+            assert!(
+                !enabled(menu::IDM_DIR_NEW_WITH_SELECTION, &ctx),
+                "{why} のとき無効であるべき"
+            );
+            // 素の新規フォルダー作成は選択とフォーカスに左右されない（読み取り専用だけが効く）。
+            assert_eq!(
+                enabled(menu::IDM_DIR_NEW, &ctx),
+                ctx.writable,
+                "{why}: 素の新規フォルダー作成の条件が巻き添えになっている"
+            );
+        }
     }
 
     #[test]

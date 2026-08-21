@@ -38,6 +38,57 @@ fn test_request_create_dir() {
     assert!(completions[0].1.is_ok());
 }
 
+/// 作成ジョブは**実際に作られた場所**を完了通知へ載せる（#1412）。
+///
+/// [`WritableFileSystem::create_dir`](crate::domain::file_system::WritableFileSystem::create_dir)
+/// の戻り値は入力と一致するとは限らない——ローカルは正規化後のパス（ドライブ相対 `X:new` →
+/// `X:\new`, #958）、id ベースのクラウドは新しく振られた id。その中へ子を入れる側
+/// （作成に続けて選択項目を移動する経路）はこの値を親に使うので、載っていないと合成した
+/// `{親}/{名前}` へ落ちるしかなくなる。**FS が入力と違う値を返す**ケースで押さえる。
+#[test]
+fn create_dir_reports_the_path_the_filesystem_actually_created() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    // ドライブ相対を渡すと `LocalFileSystem` は絶対パスへ正規化して返す（#958）。モックは
+    // 渡されたパスをそのまま返すので、ここでは「入力と同じ」ことだけが確かめられる——
+    // 大事なのは**通知に生成物が載ること**そのもの。
+    let target_path = PathBuf::from("C:\\test\\new_dir");
+    service.request_create_dir(target_path.clone(), fs.clone(), None);
+    notifier.wait_for_completion(file_op::CREATE_DIR);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    let info = undos
+        .first()
+        .and_then(|u| u.as_ref())
+        .expect("生成物が完了通知に載っていない");
+    assert_eq!(
+        info.items,
+        vec![(PathBuf::from("C:\\test"), target_path)],
+        "`(親, 生成物の実パス)` の 1 対で載る"
+    );
+    assert!(!info.deleted_any, "作成は削除を伴わない");
+}
+
+/// 失敗した作成では生成物を載せない（#1412）。載せると、続きの move が存在しない場所へ投げる。
+#[test]
+fn a_failed_create_dir_reports_no_created_item() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_should_fail(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = JobManager::new(notifier.clone());
+
+    service.request_create_dir(PathBuf::from("C:\\test\\new_dir"), fs.clone(), None);
+    notifier.wait_for_completion(file_op::CREATE_DIR);
+
+    let undos = notifier.transfer_undos.lock().unwrap();
+    assert!(
+        undos.first().map(|u| u.is_none()).unwrap_or(true),
+        "失敗したのに生成物が載っている"
+    );
+}
+
 #[test]
 fn test_request_create_dir_nested() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
