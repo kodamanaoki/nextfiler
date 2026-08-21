@@ -1708,6 +1708,23 @@ fn search_locations_ignore_case_differences_between_base_and_response() {
     );
 }
 
+/// 表示名は出せないと表明する（#1791）。
+///
+/// Dropbox の境界パスは各セグメントがパーセントエンコードされた URL なので、そこから取った
+/// 名前は表示に使えない（トレイト既定の `Path::file_name()` は
+/// `%E6%97%A5%E6%9C%AC%E8%AA%9E` をそのまま返し、タブがその綴りになっていた）。実名を持つ
+/// ドメイン側（`VirtualPath::file_name()`）へ呼び出し元を落とすため、ここは `None`。
+#[test]
+fn display_name_is_not_taken_from_the_encoded_boundary_path() {
+    let fs = create_test_fs("https://api.dropboxapi.com/2");
+    assert_eq!(
+        fs.get_display_name(&home_url("%E6%97%A5%E6%9C%AC%E8%AA%9E")),
+        None
+    );
+    assert_eq!(fs.get_display_name(&home_url("My%20Work")), None);
+    assert_eq!(fs.get_display_name(&home_url("")), None);
+}
+
 /// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
 #[test]
 fn search_capability_requires_a_needle() {

@@ -158,8 +158,21 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
   （`resolve_existing`）の領分なので `Exact`。
   **粗い側へ倒しすぎないこと**: 実態より粗く畳むと別物が衝突と読まれ、クラウド転送の上書きが
   無関係なファイルを消す。細かすぎる宣言は 409 で止まるだけで実体は失われない。
-- `parent(path)` / `get_display_name(path)` / `canonicalize_path(path)` /
-  `resolve_canonical_path(path)` / `resolve_virtual_path(path)` — 必要に応じて。
+- `get_display_name(path)` — この場所の表示名（タブのキャプション）。既定は
+  `Path::file_name()` で、**境界パスの最終セグメントがそのまま見せられる FS だけ**が既定のままで
+  よい。上書きが要るのは 2 種類:
+  - **パスを見ても分からない名前を持つ FS** — シェル（COM 由来の `ごみ箱`）・検索
+    （`検索: report type:image`）・タグ集約（定義表が持つタグ名）。名前を供給できるのはここだけ。
+  - **境界パスの綴りが表示名でない FS** — URL 系クラウド（セグメントがパーセントエンコード
+    済み）とフラット ID のクラウド（`to_fs_path()` が返すのは裸の id）。この場合は
+    **`None` を返す**。呼び出し元（`Navigator::get_display_name`）は
+    `FS → VirtualPath::file_name() → address_bar_path()` の順で名前を探すので、`None` で
+    ドメイン側の復号済みの綴り・セグメント表示名へ落ちる。ここで既定のまま放置すると
+    タブだけが `%E6%97%A5%E6%9C%AC%E8%AA%9E` になる（#1791。REST / Graph の両基盤で宣言済み
+    なので、その上に乗る新サービスは何もしなくてよい）。**呼び出し元にサービス名の分岐を
+    足して回らないこと** — 許可リストは次のサービスで必ず取りこぼす。
+- `parent(path)` / `canonicalize_path(path)` / `resolve_canonical_path(path)` /
+  `resolve_virtual_path(path)` — 必要に応じて。
 
 ### 3.3 ケイパビリティ・アクセサ（既定 `None` ＝ 非対応）
 

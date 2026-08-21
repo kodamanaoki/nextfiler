@@ -504,37 +504,32 @@ impl Navigator {
         }
     }
 
+    /// この場所の表示名（タブのキャプション）を返す。
+    ///
+    /// **FS → ドメイン → アドレス欄表記**の 1 本道で、バリアントごとの分岐は持たない（#1791）。
+    ///
+    /// - FS が答えられるならそれが正。シェル（`ごみ箱` などの COM 由来の名前）・検索
+    ///   （`検索: report type:image`）・タグ集約（定義表が持つタグ名）は、パスを見ても
+    ///   分からない名前を FS だけが供給できる。
+    /// - FS が `None` を返す＝**境界パスの綴りが表示名ではない**FS では、ドメインの
+    ///   [`VirtualPath::file_name()`] が正。URL 系クラウドの復号済みセグメント、フラット ID
+    ///   クラウド（Google Drive / Box）のセグメント表示名、接続型のサーバールート（ホスト名）
+    ///   まで、全バリアント分の答えを既に持っている。
+    ///
+    /// 以前はここが「Google Drive なら」「Box なら」の早期 return と、末尾の
+    /// 「SharePoint か OneDrive なら復号」という**許可リスト**でできていた。Dropbox は
+    /// どちらにも載っていないので、アドレス欄・パンくずが `日本語` を出す横でタブだけが
+    /// `%E6%97%A5%E6%9C%AC%E8%AA%9E` になっていた（#1791）。サービスを足すたびに同じ穴が
+    /// 開くので、判定を持たない形へ寄せてある。
     pub fn get_display_name(&self) -> String {
-        if let VirtualPath::GoogleDrive { .. } = &self.current_path {
-            return self
-                .current_path
-                .file_name()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Google Drive".to_string());
-        }
-        // Box も ID チェーン方式のため、to_fs_path() は id しか返さない。
-        // セグメントが保持する表示名を file_name() で取り出す（Google Drive と同方針）。
-        if let VirtualPath::Box { .. } = &self.current_path {
-            return self
-                .current_path
-                .file_name()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Box".to_string());
-        }
         let path = self.current_path.to_fs_path();
-        let name = self
-            .current_fs
+        // 空文字列は「答えた」に数えない。名前の無いタブは場所を見失うので、次の供給元へ送る。
+        let non_empty = |n: String| (!n.is_empty()).then_some(n);
+        self.current_fs
             .get_display_name(&path)
-            .unwrap_or_else(|| self.current_path.address_bar_path());
-        // SharePoint/OneDrive のパス名はパーセントエンコードされているためデコードする
-        match &self.current_path {
-            VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } => {
-                urlencoding::decode(&name)
-                    .map(|s| s.into_owned())
-                    .unwrap_or(name)
-            }
-            _ => name,
-        }
+            .and_then(non_empty)
+            .or_else(|| self.current_path.file_name().and_then(non_empty))
+            .unwrap_or_else(|| self.current_path.address_bar_path())
     }
 
     pub fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -1748,5 +1743,229 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].name, "photo.jpg");
         assert_eq!(items[1].name, "backup");
+    }
+
+    // ─── タブ名（`Navigator::get_display_name`）— #1791 ──────────────────────────
+
+    /// 表示名を答えない FS。URL / ID 系クラウドの基盤（`RestCloudFileSystem` /
+    /// `GraphFileSystem`）と同じ立場で、境界パスの綴りは表示名ではないので `None` を返す。
+    struct NamelessFs;
+    impl FileSystem for NamelessFs {
+        fn list_directory(
+            &self,
+            _: &std::path::Path,
+            _: &mut dyn ListingSink,
+            _: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn exists(&self, _: &std::path::Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &std::path::Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+        fn get_display_name(&self, _: &std::path::Path) -> Option<String> {
+            None
+        }
+    }
+
+    /// 自分で表示名を答える FS。シェル（COM 由来の `ごみ箱`）・検索・タグ集約と同じ立場で、
+    /// **パスを見ても分からない名前**を供給できる唯一の側。
+    struct NamedFs(&'static str);
+    impl FileSystem for NamedFs {
+        fn list_directory(
+            &self,
+            _: &std::path::Path,
+            _: &mut dyn ListingSink,
+            _: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn exists(&self, _: &std::path::Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &std::path::Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+        fn get_display_name(&self, _: &std::path::Path) -> Option<String> {
+            Some(self.0.to_string())
+        }
+    }
+
+    /// `fs` を現在の FS、`path` を現在地として据えた Navigator を作る。タブ名はこの 2 つだけで
+    /// 決まるので、列挙を通さずに合成そのものを見る。
+    fn navigator_showing(fs: Arc<dyn FileSystem>, path: VirtualPath) -> Navigator {
+        let mut nav = make_navigator(Arc::new(MockFileSystem::new(vec!["C:\\"])), "C:\\", vec![]);
+        nav.current_fs = fs;
+        nav.current_path = path;
+        nav
+    }
+
+    /// #1791 の本体。Dropbox の FS 境界パスはセグメントがパーセントエンコードされているため、
+    /// そこから名前を取るとタブだけが `%E6%97%A5%E6%9C%AC%E8%AA%9E` になる。アドレス欄・
+    /// パンくずと**同じ綴り**が出ることを確かめる。
+    #[test]
+    fn dropbox_tab_name_is_decoded_like_the_address_bar() {
+        for (url, expected) in [
+            (
+                "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E",
+                "日本語",
+            ),
+            ("https://www.dropbox.com/home/My%20Work", "My Work"),
+            ("https://www.dropbox.com/home", "Dropbox"),
+        ] {
+            let path = VirtualPath::Dropbox {
+                url: url.to_string(),
+            };
+            let nav = navigator_showing(Arc::new(NamelessFs), path);
+            assert_eq!(nav.get_display_name(), expected, "url = {url}");
+        }
+    }
+
+    /// モックではなく**実物の Dropbox FS**で同じ合成を見る（モックの方が優しいと通ってしまう）。
+    /// `get_display_name` は API を叩かないのでネットワークもトークンも要らない。
+    #[test]
+    fn dropbox_tab_name_is_decoded_with_the_real_filesystem() {
+        use crate::domain::auth::ServiceType;
+        use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
+        use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+
+        let fs: Arc<dyn FileSystem> = Arc::new(DropboxFileSystem::new(auth_service_with_token(
+            "dummy_token",
+            ServiceType::Dropbox,
+        )));
+        let nav = navigator_showing(
+            fs,
+            VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E".to_string(),
+            },
+        );
+        assert_eq!(nav.get_display_name(), "日本語");
+    }
+
+    /// バリアント別の許可リストを外した回帰。OneDrive / SharePoint はもともと復号されていた
+    /// （そこだけ `match` に載っていた）ので、実物の Graph FS で綴りが変わらないことを見る。
+    #[test]
+    fn onedrive_tab_name_stays_decoded_with_the_real_filesystem() {
+        use crate::domain::auth::ServiceType;
+        use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
+        use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+
+        let fs: Arc<dyn FileSystem> = Arc::new(OneDriveFileSystem::new(
+            auth_service_with_token("dummy_token", ServiceType::OneDrivePersonal),
+            OneDriveType::Personal,
+        ));
+        let nav = navigator_showing(
+            fs,
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/root/Shared%20Documents".to_string(),
+            },
+        );
+        assert_eq!(nav.get_display_name(), "Shared Documents");
+    }
+
+    /// FS が名前を答えられるなら、そちらが正。シェルの `ごみ箱` はパスを見ても導けない。
+    #[test]
+    fn the_filesystem_answer_wins_over_the_path() {
+        let nav = navigator_showing(
+            Arc::new(NamedFs("ごみ箱")),
+            VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()),
+        );
+        assert_eq!(nav.get_display_name(), "ごみ箱");
+    }
+
+    /// 空文字列は「答えた」に数えない（名前の無いタブは場所を見失う）。次の供給元へ送る。
+    #[test]
+    fn an_empty_filesystem_answer_falls_through_to_the_path() {
+        let nav = navigator_showing(
+            Arc::new(NamedFs("")),
+            VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E".to_string(),
+            },
+        );
+        assert_eq!(nav.get_display_name(), "日本語");
+    }
+
+    /// フラット ID のクラウドは `to_fs_path()` が裸の id しか返さないので、名前はセグメント側から。
+    /// 以前は Navigator の先頭に置いた 2 つの早期 return がこれを担っていた（#1791 で削除）。
+    #[test]
+    fn flat_id_cloud_tab_names_come_from_the_segments() {
+        for (url, expected) in [
+            ("gdrive://root:Google%20Drive/abc123:写真", "写真"),
+            ("gdrive://", "Google Drive"),
+            ("box://0:Box/98765:資料", "資料"),
+            ("box://", "Box"),
+        ] {
+            let nav = navigator_showing(Arc::new(NamelessFs), VirtualPath::from_string(url));
+            assert_eq!(nav.get_display_name(), expected, "url = {url}");
+        }
+    }
+
+    /// フラット ID クラウドも**実物の FS**で見る。以前は Navigator の早期 return が FS を
+    /// 迂回していたので、FS が黙る（`None` を返す）ことに寄りかかる形になった分をここで縛る
+    /// ——迂回をやめた今、FS が裸の id を返せばタブ名は `abc123` に化ける。
+    #[test]
+    fn google_drive_tab_name_comes_from_the_segments_with_the_real_filesystem() {
+        use crate::domain::auth::ServiceType;
+        use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
+        use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+
+        let fs: Arc<dyn FileSystem> = Arc::new(GoogleDriveFileSystem::new(
+            auth_service_with_token("dummy_token", ServiceType::GoogleDrive),
+        ));
+        let nav = navigator_showing(
+            fs,
+            VirtualPath::from_string("gdrive://root:Google%20Drive/abc123:写真"),
+        );
+        assert_eq!(nav.get_display_name(), "写真");
+    }
+
+    /// id チェーンを全部失った状態（`segments` が空）はルート扱い（`is_root()` と同じ）。
+    /// `file_name()` はここで `None` を返すので、名前を出すのは最後のアドレス欄表記
+    /// （`address_bar_path()` が空の連結をルートラベルへ畳む）。以前 Navigator の早期 return が
+    /// 持っていた `unwrap_or_else("Google Drive")` と同じ結果になることを縛る。
+    #[test]
+    fn flat_id_cloud_root_label_survives_empty_segments() {
+        let gd = navigator_showing(
+            Arc::new(NamelessFs),
+            VirtualPath::GoogleDrive {
+                segments: Vec::new(),
+            },
+        );
+        assert_eq!(gd.get_display_name(), "Google Drive");
+
+        let bx = navigator_showing(
+            Arc::new(NamelessFs),
+            VirtualPath::Box {
+                segments: Vec::new(),
+            },
+        );
+        assert_eq!(bx.get_display_name(), "Box");
+    }
+
+    /// 接続型のサーバールート（`/`）は `Path::file_name()` が `None` なので、以前は URL 全体が
+    /// タブ名になっていた。ドメインへ落ちる形になった副産物でホスト名が出る（#1791）。
+    #[test]
+    fn connection_filesystem_server_root_shows_the_host() {
+        let path = VirtualPath::from_string("sftp://alice@example.com:22/");
+        assert!(matches!(path, VirtualPath::Sftp { .. }), "path = {path:?}");
+        let nav = navigator_showing(Arc::new(NamelessFs), path);
+        assert_eq!(nav.get_display_name(), "example.com");
+    }
+
+    /// FS もパスも名前を出せないときだけアドレス欄表記へ落ちる。タグ集約の名前は定義表を
+    /// 見られる FS の役目で、パスが持つのは安定 id（`t1`）だけ。
+    #[test]
+    fn without_any_name_the_tab_falls_back_to_the_address_bar_spelling() {
+        let path = VirtualPath::TagQuery { id: "t1".into() };
+        let nav = navigator_showing(Arc::new(NamelessFs), path);
+        assert_eq!(nav.get_display_name(), "tag://t1");
     }
 }

@@ -764,6 +764,22 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Ok(vec![])
     }
 
+    /// **境界パスの綴りは表示名ではない**ので、名前は出せないと表明する（#1791）。
+    ///
+    /// この基盤が受け取るパスは 2 種類あって、どちらも見せられる形ではない——
+    /// フラット ID のクラウド（Google Drive / Box）は `to_fs_path()` が返す**裸の id**、
+    /// 階層 URL のクラウド（Dropbox）は各セグメントが**パーセントエンコード済み**の URL。
+    /// トレイトの既定実装（`Path::file_name()`）はどちらもそのまま返してしまい、タブに
+    /// `%E6%97%A5%E6%9C%AC%E8%AA%9E` や `0` が出る。
+    ///
+    /// 実名を持っているのはドメイン側で、`VirtualPath::file_name()` が id チェーンの
+    /// 表示名も復号済みセグメントも既に返せる。`None` を返して**呼び出し元をそちらへ
+    /// 落とす**のが、この基盤に乗る全サービス（＝これから増えるものも含む）を一度に
+    /// 塞ぐ形になる。
+    fn get_display_name(&self, _path: &Path) -> Option<String> {
+        None
+    }
+
     /// 名前の同一性規則は provider の宣言をそのまま公開する（#970 / #1153）。衝突検出と
     /// 一意名の解決も同じ宣言を見るので、判定がここと食い違うことはない。
     fn name_equivalence(&self) -> NameEquivalence {

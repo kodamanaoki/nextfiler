@@ -1107,6 +1107,17 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         Ok(vec![])
     }
 
+    /// **境界パスの綴りは表示名ではない**ので、名前は出せないと表明する（#1791）。
+    ///
+    /// Graph 双子のパスは `https://{site}/{library}/{item_path}` という URL で、各セグメントは
+    /// パーセントエンコードされている（`Shared%20Documents`）。トレイトの既定実装
+    /// （`Path::file_name()`）はそれをそのまま返すため、呼び出し元が個別に復号して回る形に
+    /// なっていた。実名を持っているのはドメイン側（`VirtualPath::file_name()` は復号済みを
+    /// 返す）なので、`None` を返してそちらへ落とす。REST 基盤側と同じ理由・同じ扱い。
+    fn get_display_name(&self, _path: &Path) -> Option<String> {
+        None
+    }
+
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         block_on_async(self.get_item_async(path))?
     }
