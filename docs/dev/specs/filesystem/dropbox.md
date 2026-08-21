@@ -72,12 +72,19 @@ VirtualPath::Dropbox {
 
 `parser.rs` で `https://www.dropbox.com/` で始まる文字列を `VirtualPath::Dropbox` として扱う。
 
+格納するのは `normalize_https_url_for_input()` を通した値——パスセグメントを decode→encode する
+冪等変換で、クエリは分離して保持される（SharePoint / OneDrive と同じ扱い）。**綴りを 1 通りへ
+揃えるための必須処理**で、アドレスバーの表示（`§2.3` の `address_bar_path()`）はデコード済み
+なので、無変更の Enter は「表示値の打ち直し」と同じ経路を通る。ここで正規化しないと
+`Dropbox { "…/My Work" }` という別の値が生まれ、タブ合流（#1712）・履歴の重複排除・現在パスとの
+一致判定が揃って外れる（#1779）。**表示と入力は対で塞ぐ。**
+
 ### 2.3 パス操作
 
 | 操作 | 動作 |
 | --- | --- |
 | `to_canonical_url()` | `url` フィールドをそのまま返す（既に正規形） |
-| `address_bar_path()` | `url` をそのまま表示 |
+| `address_bar_path()` | パスセグメントを**デコード**した URL（`…/My Work`）。オリジンとクエリ（`?role=…` / `?preview=…`）は触らない（#1779） |
 | `parent()` | ルート（`.../home`）なら `None`、それ以外は末尾セグメントを除去 |
 | `join(child)` | `child` をパーセントエンコードして URL 末尾に追加 |
 | `file_name()` | 末尾セグメント（デコード済み）。ルートは `"Dropbox"` |
@@ -106,7 +113,8 @@ https://www.dropbox.com/home
 https://www.dropbox.com/home/Work/Projects
 ```
 
-エンコード済み・未エンコードのいずれも受け付け、`urlencoding::decode` で統一する。
+エンコード済み・未エンコードのいずれも受け付け、`§2.2` の正規化で同じ値へ揃える（アドレスバーが
+表示するのはデコード済みの綴りなので、そのまま打ち直しても同じ場所へ戻る）。
 
 ### 3.2 認証済みセッション
 

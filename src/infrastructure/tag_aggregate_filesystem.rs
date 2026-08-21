@@ -1003,32 +1003,65 @@ mod tests {
 
     /// **アドレス欄と食い違う所在は出さない**（#1772 の照合ガード）。
     ///
-    /// ここが効いている実例が Dropbox で、`address_bar_path` は URL をパーセントエンコード
-    /// されたまま返すのに `file_name` は復号する。遡って組むと `…/My Work`、アドレス欄は
-    /// `…/My%20Work` になり、**同じ場所なのに綴りが 2 通り**になる。どちらを出すかを
-    /// ここで決めてしまうと画面ごとに違う綴りが並ぶので、空欄に倒す。
+    /// 実例は**表示名を持たない ID セグメント**。`gdrive://{id}` を `from_string` で復元すると
+    /// 親チェーンを失って名前が空になり、`join(child)` も `(child, "")` を積む。この形では
+    /// `address_bar_path` が名前を連結するので空の片が落ちて `Google Drive/` になるのに、
+    /// `file_name` は空名を ID で補って `1AbC` を返す——**同じ場所なのに綴りが 2 通り**。
+    /// どちらを出すかをここで決めてしまうと画面ごとに違う綴りが並ぶので、空欄に倒す。
     ///
-    /// エンコードの要らない名前では出るので、**対で**見るのが要点——ガードごと外れると
+    /// 名前が揃っている同じチェーンでは出るので、**対で**見るのが要点——ガードごと外れると
     /// 両方に載って片方がアドレス欄と食い違う。
     ///
-    /// 綴りが 1 通りに揃う SharePoint / OneDrive（`address_bar_path` も復号する）は素通り
-    /// するので、これは「Dropbox の綴りが 2 通りある」という別の欠陥の影である。
+    /// **バリアント名では判定していない**ことも、この 2 例が同じ `GoogleDrive` であることで
+    /// 示される。見ているのは「遡って組んだ表示がアドレス欄と一致するか」だけである。
     #[test]
     fn a_location_that_disagrees_with_the_address_bar_is_left_empty() {
-        let encoded = VirtualPath::Dropbox {
-            url: "https://www.dropbox.com/home/My%20Work/a.txt".to_string(),
-        };
-        assert!(item_location_of(&encoded).is_none());
-
-        let plain = VirtualPath::Dropbox {
-            url: "https://www.dropbox.com/home/Work/a.txt".to_string(),
+        let nameless = VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".to_string(), "Google Drive".to_string()),
+                ("1AbC".to_string(), String::new()),
+                ("xyz".to_string(), "a.txt".to_string()),
+            ],
         };
         assert_eq!(
-            item_location_of(&plain).map(|r| r.display().to_string()),
-            Some("https://www.dropbox.com/home/Work".to_string())
+            nameless.parent().map(|p| p.address_bar_path()),
+            Some("Google Drive/".to_string()),
+            "前提: 空の表示名はアドレス欄で空の片になる"
+        );
+        assert!(item_location_of(&nameless).is_none());
+
+        let named = VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".to_string(), "Google Drive".to_string()),
+                ("1AbC".to_string(), "年次 報告".to_string()),
+                ("xyz".to_string(), "a.txt".to_string()),
+            ],
+        };
+        assert_eq!(
+            item_location_of(&named).map(|r| r.display().to_string()),
+            Some("Google Drive/年次 報告".to_string())
+        );
+    }
+
+    /// URL 形式のクラウドは**空白・非 ASCII を含む名前でも所在が出る**（#1779）。
+    ///
+    /// かつてここで空欄に倒れていたのが Dropbox で、`address_bar_path` が URL をパーセント
+    /// エンコードされたまま返すのに `file_name` は復号していた。遡って組むと `…/My Work`、
+    /// アドレス欄は `…/My%20Work` で照合が必ず外れる。**直すべきは綴りのほうだった**ので、
+    /// #1779 で `address_bar_path` を復号へ揃え、ここは出る側へ移った。
+    ///
+    /// 綴りが 1 通りに揃っていた SharePoint / OneDrive と**同じ結果になる**ことを対で見る。
+    /// 片方だけ直すと、同じ名前のフォルダーがサービスによって出たり出なかったりする。
+    #[test]
+    fn url_shaped_clouds_report_the_location_with_decoded_names() {
+        let dropbox = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/My%20Work/a.txt".to_string(),
+        };
+        assert_eq!(
+            item_location_of(&dropbox).map(|r| r.display().to_string()),
+            Some("https://www.dropbox.com/home/My Work".to_string())
         );
 
-        // OneDrive は `address_bar_path` も復号するため、同じ名前でも綴りが 1 通りに揃う。
         let onedrive = VirtualPath::OneDrive {
             url: "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt"
                 .to_string(),
@@ -1036,6 +1069,21 @@ mod tests {
         assert_eq!(
             item_location_of(&onedrive).map(|r| r.display().to_string()),
             Some("https://contoso-my.sharepoint.com/personal/u/Documents/My Work".to_string())
+        );
+
+        // 日本語のフォルダー——`%E6%…` のまま出ていた最も日常的な形。
+        let ja = VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E/a.txt".to_string(),
+        };
+        let ja_location = item_location_of(&ja).expect("所在が載る");
+        assert_eq!(ja_location.display(), "https://www.dropbox.com/home/日本語");
+        assert_eq!(
+            ja_location
+                .segments()
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["日本語"]
         );
     }
 
