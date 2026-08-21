@@ -13,7 +13,7 @@ pub fn open_read(
     http: &CloudHttp<'_>,
     path: &Path,
 ) -> Result<Box<dyn Read + Send>, AppError> {
-    let api_path = url_to_api_path(&path.to_string_lossy());
+    let api_path = url_to_api_path(&path.to_string_lossy())?;
     let arg = serde_json::json!({ "path": api_path });
     let url = format!("{}/files/download", provider.content_base_url);
     let request = http

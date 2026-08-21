@@ -134,6 +134,11 @@ Dropbox のフォルダー/ファイル URL（`https://www.dropbox.com/home/...`
 Dropbox API に `path` 以外の居場所が無いこと（personal / work スペースの切り替えは
 `Dropbox-API-Path-Root` ヘッダーの仕事で、本アプリは未実装）。
 
+**このバリアントになるのは `/home` 配下だけ**（#1800）。ルートの別綴り（ホストのみ・末尾
+スラッシュ）は `…/home` へ潰し、共有リンク（`/scl/fi/…`・`/scl/fo/…`・`/s/…`）等はそもそも
+受けない——受けていた頃は FS がアカウントのルートを黙って列挙し、実機ではルートを開いたのと
+区別が付かなかった。
+
 ### `Box { segments }`
 
 Box のフォルダー階層を `(id, name)` のセグメント列で表す。Google Drive と同じ ID ベース方式で、
@@ -196,7 +201,10 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
   ├─ starts_with("search://")  → Search（最初の "?" でクエリ境界、base は再帰的に from_string。
   │                                       base が空なら "base=" の退避形式を使う）
   │
-  ├─ is_dropbox_url(s) (https://www.dropbox.com/) → Dropbox
+  ├─ dropbox_location_url(s) → Dropbox
+  │   （https://www.dropbox.com/home[/...] とルートの別綴り（ホストのみ・末尾スラッシュ）だけ。
+  │     共有リンク（/scl/fi/… /scl/fo/… /s/…）等の /home 配下でない URL は受けず、
+  │     末尾の Physical へ落ちて UnsupportedUrl になる。#1800）
   ├─ starts_with("::{") または starts_with("shell:") → Shell(s)
   │
   ├─ https://onedrive.live.com/...

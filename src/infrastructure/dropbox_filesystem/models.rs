@@ -1,9 +1,9 @@
+use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::virtual_path::DROPBOX_HOME_URL;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-const DROPBOX_HOME_URL: &str = "https://www.dropbox.com/home";
 
 #[derive(Deserialize, Debug)]
 pub struct DropboxEntry {
@@ -131,13 +131,29 @@ pub fn file_preview_url(item_url: &str) -> String {
 /// Dropbox Web URL から Dropbox API パスを取得する。
 /// "https://www.dropbox.com/home/Work/Projects" → "/Work/Projects"
 /// "https://www.dropbox.com/home" → ""
-pub fn url_to_api_path(url: &str) -> String {
+///
+/// # 剥がせなかったら握り潰さずにエラーにする（#1800）
+///
+/// 以前は `strip_prefix(DROPBOX_HOME_URL).unwrap_or("")` で、**「ルートである」と「前置が
+/// 違って剥がせなかった」を同じ空文字列へ畳んでいた**。空文字列は Dropbox API のルート指定
+/// そのものなので、`/home` 配下でない URL（共有リンク `…/scl/fi/…` など）を渡すと
+/// `files/list_folder` が**アカウントのルート**を列挙し、共有リンクを開いたつもりの利用者に
+/// 警告なしでアカウントのルートを見せていた（実機で対照ビルドと突き合わせて確認）。
+///
+/// 入口（[`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)）が `/home`
+/// 配下だけを `VirtualPath::Dropbox` にするようになったので、ここへ非 `/home` が届く経路は
+/// もう無い。それでも `Result` にするのは、**同じ握り潰しを二度と作らない**ため——
+/// 呼び出し側に判別する材料が無いことが欠陥の根だった。
+pub fn url_to_api_path(url: &str) -> Result<String, AppError> {
     // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する
-    let url = url.replace('\\', "/");
-    let path_part = url.strip_prefix(DROPBOX_HOME_URL).unwrap_or("");
-    urlencoding::decode(path_part)
+    let normalized = url.replace('\\', "/");
+    let path_part = normalized
+        .strip_prefix(DROPBOX_HOME_URL)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .ok_or_else(|| AppError::UnsupportedUrl(url.to_string()))?;
+    Ok(urlencoding::decode(path_part)
         .map(|s| s.into_owned())
-        .unwrap_or_else(|_| path_part.to_string())
+        .unwrap_or_else(|_| path_part.to_string()))
 }
 
 fn parse_dropbox_time(s: &str) -> Option<SystemTime> {

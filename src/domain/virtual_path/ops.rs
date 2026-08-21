@@ -1,8 +1,7 @@
+use super::DROPBOX_HOME_URL;
 use super::VirtualPath;
 use super::url_normalizer::{normalize_path_buf, normalize_url_path};
 
-/// Dropbox のルート（アカウント直下）を表す Web URL。
-const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
 /// Google Drive のルートフォルダー ID（API のエイリアス）。
 const GOOGLE_DRIVE_ROOT_ID: &str = "root";
 /// Box のルートフォルダー ID。
@@ -154,15 +153,15 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::Dropbox { url } => {
-                if url == DROPBOX_HOME {
+                if url == DROPBOX_HOME_URL {
                     // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
                     return Some(Self::Physical(std::path::PathBuf::from("cloud://")));
                 }
                 if let Some(pos) = url.rfind('/') {
                     let parent_url = &url[..pos];
-                    if parent_url.len() < DROPBOX_HOME.len() {
+                    if parent_url.len() < DROPBOX_HOME_URL.len() {
                         Some(Self::Dropbox {
-                            url: DROPBOX_HOME.to_string(),
+                            url: DROPBOX_HOME_URL.to_string(),
                         })
                     } else {
                         Some(Self::Dropbox {
@@ -360,7 +359,7 @@ impl VirtualPathOps for VirtualPath {
                 .last()
                 .is_none_or(|(id, _)| id == GOOGLE_DRIVE_ROOT_ID),
             Self::Box { segments } => segments.last().is_none_or(|(id, _)| id == BOX_ROOT_ID),
-            Self::Dropbox { url } => url == DROPBOX_HOME,
+            Self::Dropbox { url } => url == DROPBOX_HOME_URL,
             // ルートで `parent()` が `None` を返す系（SharePoint ライブラリルート /
             // OneDrive ドライブルート / サーバー絶対パスの `/`）。
             //
@@ -572,7 +571,7 @@ impl VirtualPathOps for VirtualPath {
                 })
             }
             Self::Dropbox { url } => {
-                if url == DROPBOX_HOME {
+                if url == DROPBOX_HOME_URL {
                     Some("Dropbox".to_string())
                 } else {
                     url.trim_end_matches('/').rsplit('/').next().map(|s| {
