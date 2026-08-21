@@ -131,12 +131,7 @@ impl Recycled {
         (guard, outcome, result)
     }
 
-    /// 握っている `(元パス, ごみ箱内パス)`。
-    pub fn trashed(&self) -> &[TrashedItem] {
-        &self.trashed
-    }
-
-    /// 握っているごみ箱内パスだけ。
+    /// 握っているごみ箱内パス。
     pub fn trash_paths(&self) -> Vec<PathBuf> {
         self.trashed.iter().map(|t| t.trash.clone()).collect()
     }
