@@ -16,6 +16,7 @@ use super::*;
 use crate::domain::file_system::{FileSystem, collect_directory};
 use crate::infrastructure::win32_path;
 use crate::tests::abnormal_names as fixture;
+use crate::tests::recycle_bin::Recycled;
 use tempfile::TempDir;
 
 /// 一覧・照会の入口が異常名を通すこと。
@@ -370,9 +371,10 @@ fn trashing_an_abnormal_name_fails_instead_of_deleting_permanently() {
     let con = fixture::create_file(tmp.path(), "CON");
 
     let fs = LocalFileSystem::new();
-    let err = fs
-        .delete_items(&[dot.clone(), con.clone()], None, None, None, None)
-        .expect_err("ごみ箱送りはできないこと");
+    // 弾かれる想定でごみ箱には入らないが、**入口を 1 つに保つ**ためガードを通す（#1786）。
+    // 実装が「弾かず送る」に変わったらここが残骸を作る側になるので、除外を作らない。
+    let (_trash, result) = Recycled::send(&fs, &[dot.clone(), con.clone()]);
+    let err = result.expect_err("ごみ箱送りはできないこと");
     assert!(
         matches!(err, AppError::UntrashableName(_)),
         "UntrashableName であること: {err:?}"
