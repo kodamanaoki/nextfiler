@@ -551,7 +551,7 @@ fn build_batch_rename_record(
 /// 絞ってはいけない**——材料の欠如は「消えなかった」ではない（#1757）。
 ///
 /// **「そもそも記録するか」はここでは決めない**（呼び出し側の [`UndoState::apply_completion`]
-/// が成否と `deleted_any` で決める）。実変更の有無はレコードの中身から導けないので、材料が
+/// が成否と `changed_any` で決める）。実変更の有無はレコードの中身から導けないので、材料が
 /// 空でも「消えたが材料が無い」のか「何も消えなかった」のかをここでは区別できない。
 /// WindowState を介さない純粋ロジック。
 ///
@@ -565,10 +565,10 @@ fn build_batch_rename_record(
 /// `delete_items` が `Ok(Vec::new())` を返すので、そのグループが消えたあと別グループで
 /// 失敗すると `items` は空のまま——件数で見ると「何も起きなかった」と読める。恒久削除も
 /// 同じくごみ箱内パスを持たない。判定はジョブ層が立てる
-/// [`TransferUndoInfo::deleted_any`] だけに乗せる（`items` は復元の材料であって、
+/// [`TransferUndoInfo::changed_any`] だけに乗せる（`items` は復元の材料であって、
 /// 実変更があったかの印ではない）。
 fn deleted_something(undo_info: &Option<TransferUndoInfo>) -> bool {
-    undo_info.as_ref().is_some_and(|i| i.deleted_any)
+    undo_info.as_ref().is_some_and(|i| i.changed_any)
 }
 
 fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
@@ -1327,14 +1327,14 @@ impl UndoController {
         success: bool,
         undo_info: Option<TransferUndoInfo>,
     ) {
-        let deleted_any = undo_info.as_ref().is_some_and(|i| i.deleted_any);
+        let changed_any = undo_info.as_ref().is_some_and(|i| i.changed_any);
         // タグ追従は履歴文脈を**消費する前**に決める（向きが文脈で決まるため）。
         let tag_changes = Self::follow_tags(state, job_id, success, undo_info.as_ref());
         let consumed = state
             .ui
             .undo
             .apply_completion(job_id, success, undo_info, tag_changes);
-        if !consumed && (success || deleted_any) && Self::is_recordable_mutation(op_type) {
+        if !consumed && (success || changed_any) && Self::is_recordable_mutation(op_type) {
             state.ui.undo.record_opaque(op_type);
         }
     }
@@ -1974,7 +1974,7 @@ mod tests {
             clean,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -2071,7 +2071,7 @@ mod tests {
 
     /// 削除の完了通知を組む。`captured` は `(元パス, ごみ箱内の $R 名)`。
     ///
-    /// `deleted_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
+    /// `changed_any` は**捕捉の有無と独立**に決まる（#1757）ので、材料が空でも真にできる形に
     /// してある——ここを件数から導くと、テストの側で欠陥を再現できなくなる。
     fn delete_info(captured: &[(&str, &str)]) -> TransferUndoInfo {
         // 捕捉できたものは当然「消えたもの」でもある（材料と同一性は別の枠だが、
@@ -2087,7 +2087,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
         }
     }
 
@@ -2100,7 +2100,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
         }
     }
 
@@ -2301,7 +2301,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
             deleted_paths: Vec::new(),
         };
 
@@ -2327,7 +2327,7 @@ mod tests {
     /// クラウド FS の `delete_items` は成功しても `Ok(Vec::new())` を返す。その後のグループが
     /// 失敗すると `items` は空のままなので、**捕捉件数で「消えたか」を測ると
     /// 「何も起きなかった」と読める**——サーバー側ごみ箱へ移動済みなのに履歴へ載らず、
-    /// 直後の `Z` が一つ前の無関係な操作を取り消す。判定は `deleted_any` に乗せる。
+    /// 直後の `Z` が一つ前の無関係な操作を取り消す。判定は `changed_any` に乗せる。
     #[test]
     fn a_failed_delete_lands_in_the_history_even_when_nothing_was_captured() {
         let mut s = UndoState::default();
@@ -2347,7 +2347,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: true,
+            changed_any: true,
             deleted_paths: Vec::new(),
         };
 
@@ -2433,7 +2433,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
 
@@ -2490,7 +2490,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
 
@@ -2532,7 +2532,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
 
@@ -2599,19 +2599,19 @@ mod tests {
     ///
     /// 恒久削除は文脈を持たない（#1758）ので、`success` だけを見る形では、複数 FS にまたがる
     /// 削除でグループ 1 が消えてグループ 2 が失敗したときに履歴へ何も載らない。ごみ箱内パスは
-    /// 生まれないので判定材料は [`TransferUndoInfo::deleted_any`] のほう。
+    /// 生まれないので判定材料は [`TransferUndoInfo::changed_any`] のほう。
     #[test]
     fn a_failed_permanent_delete_that_destroyed_something_still_lands_in_the_history() {
         let (mut state, _cfg) = make_window_state();
         state.ui.undo.undo_stack.push(rename_rec(local_fs()).into());
         state.ui.undo.redo_stack.push(opaque().into());
 
-        let deleted_any = |deleted_any: bool| TransferUndoInfo {
+        let changed_any = |changed_any: bool| TransferUndoInfo {
             items: Vec::new(),
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any,
+            changed_any,
             // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
             deleted_paths: Vec::new(),
         };
@@ -2622,7 +2622,7 @@ mod tests {
             JobId::from_raw(1),
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
-            Some(deleted_any(false)),
+            Some(changed_any(false)),
         );
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -2636,7 +2636,7 @@ mod tests {
             JobId::from_raw(2),
             crate::application::job_manager::file_op::DELETE_ITEMS,
             false,
-            Some(deleted_any(true)),
+            Some(changed_any(true)),
         );
         assert_eq!(
             state.ui.undo.undo_stack.len(),
@@ -2682,7 +2682,7 @@ mod tests {
                 clean: true,
                 overwrote: false,
                 move_source_retained: false,
-                deleted_any: false,
+                changed_any: false,
                 deleted_paths: Vec::new(),
             }),
         );
@@ -2761,7 +2761,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -3072,7 +3072,7 @@ mod tests {
             clean: false,
             overwrote: true,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -3186,7 +3186,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
         let pt = PendingTransfer {
@@ -3365,7 +3365,7 @@ mod tests {
         let fs = local_fs();
         let info = TransferUndoInfo {
             move_source_retained: true,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
             ..clean_info()
         };
@@ -3607,7 +3607,7 @@ mod tests {
             clean: false,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         };
         let record =
@@ -4148,7 +4148,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -4294,7 +4294,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -4341,7 +4341,7 @@ mod tests {
                 clean: true,
                 overwrote: false,
                 move_source_retained: false,
-                deleted_any: false,
+                changed_any: false,
                 deleted_paths: Vec::new(),
             }),
         );

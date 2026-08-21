@@ -330,12 +330,12 @@ impl FileOperationController {
     /// タグだけ黙って消える。
     ///
     /// 突き合わせの材料は [`TransferUndoInfo::deleted_paths`]（#1764）。#1757 の
-    /// [`TransferUndoInfo::deleted_any`] は「**何かは**消えた」までしか言わないので判定材料に
+    /// [`TransferUndoInfo::changed_any`] は「**何かは**消えた」までしか言わないので判定材料に
     /// ならず、以前はジョブ全体の成功を条件にしていた——それだと部分失敗で**消えた側のタグが
     /// 残り**、[掃除](super::super::TagController::handle_sweep_missing)へ回すしかなかった。
     ///
-    /// [`TransferUndoInfo::deleted_any`]:
-    ///     crate::application::job_manager::TransferUndoInfo::deleted_any
+    /// [`TransferUndoInfo::changed_any`]:
+    ///     crate::application::job_manager::TransferUndoInfo::changed_any
     /// [`TransferUndoInfo::deleted_paths`]:
     ///     crate::application::job_manager::TransferUndoInfo::deleted_paths
     ///
@@ -6867,7 +6867,7 @@ mod tests {
             overwrote: false,
             move_source_retained,
             // 転送は「戻せない形で失う」操作ではない（#1757）。
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }
@@ -7246,7 +7246,7 @@ mod tests {
             clean: true,
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         }
     }

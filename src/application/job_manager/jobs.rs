@@ -102,7 +102,7 @@ impl TransferUndoAccumulator {
             clean: self.clean,
             overwrote: self.overwrote,
             move_source_retained: self.move_source_retained,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         });
     }
@@ -329,7 +329,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         // 属性/タイムスタンプ変更は上書きも move の出所残存も伴わない。
         overwrote: false,
         move_source_retained: false,
-        deleted_any: false,
+        changed_any: false,
         deleted_paths: Vec::new(),
     });
 }
@@ -347,7 +347,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         // 生成は上書きも move の出所残存も伴わない。
         overwrote: false,
         move_source_retained: false,
-        deleted_any: false,
+        changed_any: false,
         deleted_paths: Vec::new(),
     });
 }
@@ -540,7 +540,7 @@ impl FileJob for BatchRenameJob {
             // rename は上書きせず（衝突はプランで除外済み）、move の出所残存とも無縁。
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         });
         match outcome.error {
@@ -630,16 +630,16 @@ impl FileJob for DeleteJob {
         // FS 境界の `delete_items` は「`Ok` なら全件」の契約で、**グループ内の部分失敗を
         // 表せない**。実績同梱の `delete_items_partial` を呼ぶのはそのため（#1764）。
         //
-        // `trashed` と `deleted_any` は役割が違う（#1757）:
+        // `trashed` と `changed_any` は役割が違う（#1757）:
         //
         // - `trashed` … **復元の材料**。ごみ箱内パスを捕捉できるローカル FS だけが返す。
         // - `deleted` … **消えたものの同一性**。材料を持たない削除でも埋まり、履歴の絞り込みと
         //   タグ追従がこれを読む。
-        // - `deleted_any` … **実変更の印**。同一性を名指しできない実変更でも立つ。「消えたか」を
+        // - `changed_any` … **実変更の印**。同一性を名指しできない実変更でも立つ。「消えたか」を
         //   捕捉件数で測ると、成功したクラウド削除が「何も起きなかった」に化ける。
         let mut trashed: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut deleted_paths: Vec<PathBuf> = Vec::new();
-        let mut deleted_any = false;
+        let mut changed_any = false;
         let groups = group_by_src_fs(&self.items);
         // 出所 FS が複数なら、逆操作（`restore_items`）を 1 つの FS へは投げられない。
         // 判定は投入側（`PendingDelete::from_sources`）にもあるが、二重に倒しておく
@@ -673,7 +673,7 @@ impl FileJob for DeleteJob {
                         Some(ctx.cancellation_token),
                     )
                 };
-                deleted_any |= outcome.deleted_any;
+                changed_any |= outcome.deleted_any;
                 deleted_paths.extend(outcome.deleted);
                 trashed.extend(outcome.trashed.into_iter().map(|t| (t.src, t.trash)));
                 group_result?;
@@ -686,7 +686,7 @@ impl FileJob for DeleteJob {
             // delete は上書き・move 出所残存いずれも無い（#544）。
             overwrote: false,
             move_source_retained: false,
-            deleted_any,
+            changed_any,
             deleted_paths,
         });
         result
@@ -1048,7 +1048,7 @@ impl FileJob for DuplicateJob {
             // 複製は一意名を解決してから作るので上書きは起きず、move の出所残存とも無縁。
             overwrote: false,
             move_source_retained: false,
-            deleted_any: false,
+            changed_any: false,
             deleted_paths: Vec::new(),
         });
         if cancelled {

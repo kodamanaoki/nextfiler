@@ -1342,7 +1342,7 @@ mod tests {
                     clean: true,
                     overwrote: false,
                     move_source_retained: false,
-                    deleted_any: false,
+                    changed_any: false,
                     deleted_paths: Vec::new(),
                 }),
             },

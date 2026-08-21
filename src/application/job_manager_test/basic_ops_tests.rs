@@ -68,7 +68,7 @@ fn create_dir_reports_the_path_the_filesystem_actually_created() {
         vec![(PathBuf::from("C:\\test"), target_path)],
         "`(親, 生成物の実パス)` の 1 対で載る"
     );
-    assert!(!info.deleted_any, "作成は削除を伴わない");
+    assert!(!info.changed_any, "作成は削除を伴わない");
 }
 
 /// 失敗した作成では生成物を載せない（#1412）。載せると、続きの move が存在しない場所へ投げる。

@@ -212,7 +212,7 @@ pub struct TransferUndoInfo {
     /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
     /// （dest を出所へ戻す）は現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
     pub move_source_retained: bool,
-    /// **この削除で実体が 1 件以上消えたか**（#1757）。削除ジョブだけが立てる。
+    /// **この操作で実体が 1 件以上動いたか**（#1757 / #1784）。削除ジョブと復元ジョブが立てる。
     ///
     /// [`items`](Self::items) と役割を分けてある——あちらは**復元の材料**（捕捉したごみ箱内
     /// パス）で、こちらは**実変更があったか**。同じ枠で兼ねると、材料を持たない削除が
@@ -224,13 +224,20 @@ pub struct TransferUndoInfo {
     ///
     /// 失敗したジョブでもこれが立っていれば、履歴に `Opaque` を積んで直後の `Z` が一つ前の
     /// 無関係な操作を取り消すのを防ぐ。取り返しのつかない操作こそ履歴を飛び越えさせない
-    /// （#541 の柱 / #1758）。転送（copy/move）は立てない——あちらの実変更判定は
-    /// `apply_completion` の `ForwardTransfer` 腕が `items` / `overwrote` /
-    /// `move_source_retained` から導く。
-    pub deleted_any: bool,
+    /// （#541 の柱 / #1758）。
+    ///
+    /// **削除固有の名前にしないのは、印を要する操作が 2 つあるから**（#1784）。ごみ箱からの
+    /// 復元（`RESTORE_ITEMS`）も同じ枠を使う——あちらは逆に、**成功が実変更の代理にならない**
+    /// ので印だけが判定材料になる（`undelete` verb はごみ箱が空でも、衝突ダイアログを
+    /// キャンセルされても `Ok` を返す）。判定規則は
+    /// `UndoController::has_mutation_evidence` に 1 か所だけ置く。
+    ///
+    /// 転送（copy/move）は立てない——あちらの実変更判定は `apply_completion` の
+    /// `ForwardTransfer` 腕が `items` / `overwrote` / `move_source_retained` から導く。
+    pub changed_any: bool,
     /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
     ///
-    /// [`deleted_any`](Self::deleted_any) が「何かは失われた」までしか言わないのに対し、
+    /// [`changed_any`](Self::changed_any) が「何かは失われた」までしか言わないのに対し、
     /// こちらは**どれが**を言う。消費者は 2 つ:
     ///
     /// - 履歴（`build_delete_record`）… 実績分だけのレコードにする。材料（ごみ箱内パス）を
@@ -239,7 +246,7 @@ pub struct TransferUndoInfo {
     ///   賭けて落とすと、**実体は在るのにタグだけ黙って消える**。
     ///
     /// **控えめであること**が枠の役目。名指しできないだけで消えたものは
-    /// [`deleted_any`](Self::deleted_any) が拾うので、迷ったらここへは載せない。
+    /// [`changed_any`](Self::changed_any) が拾うので、迷ったらここへは載せない。
     pub deleted_paths: Vec<PathBuf>,
 }
 
