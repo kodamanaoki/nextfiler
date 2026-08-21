@@ -47,10 +47,32 @@ const OWNER: &str = "src/tests/recycle_bin.rs";
 
 /// 実 FS を作る式の目印。
 ///
+/// `new()` と `default()` の両方を見る。`LocalFileSystem` は `Default` を実装していて
+/// （`local_filesystem.rs`、中身は `Self::new()`）、**片方だけ見ると同義の構築形で素通しする**。
+///
 /// **目印はソースに書かず実行時に組み立てる。** 書くとこの検査自身のファイルが違反として
 /// 挙がり、自分を守るための除外が要る（`tests/temp_file_ownership_test.rs` と同じ理由）。
-fn real_fs_marker() -> String {
-    format!("{}{}", "LocalFileSystem", "::new()")
+fn real_fs_markers() -> [String; 2] {
+    [
+        format!("{}{}", "LocalFileSystem", "::new()"),
+        format!("{}{}", "LocalFileSystem", "::default()"),
+    ]
+}
+
+/// `masked` の中で実 FS を作っている位置（構築形は問わない）。
+fn marker_positions(masked: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = real_fs_markers()
+        .iter()
+        .flat_map(|m| {
+            masked
+                .match_indices(m.as_str())
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// 実 FS を引数で受け取る形の目印（`fs: &LocalFileSystem` / `fs: LocalFileSystem`）。
@@ -82,15 +104,17 @@ fn banned_calls() -> [String; 2] {
 ///
 /// - `let NAME = …LocalFileSystem::new()…`（`mut`・型注釈・`Arc::new` 包みを含む）
 /// - `fn f(NAME: &LocalFileSystem)`（集約先がこの形。引数で受けても実 FS は実 FS）
+///
+/// **束縛は行で見ない。** `let fs =` と構築式が別の行に割れた形（整形で普通に起きる）を
+/// 取りこぼし、素のごみ箱送りを足しても緑のまま通る（レビュー P2）。
 fn real_fs_names(masked: &str) -> Vec<String> {
-    let marker = real_fs_marker();
     let mut names = Vec::new();
-    for line in masked.lines() {
-        if line.contains(marker.as_str())
-            && let Some(name) = binding_name(line)
-        {
+    for at in marker_positions(masked) {
+        if let Some(name) = binding_name_before(masked, at) {
             names.push(name);
         }
+    }
+    for line in masked.lines() {
         for form in real_fs_param_forms() {
             for (at, _) in line.match_indices(form.as_str()) {
                 if let Some(name) = ident_before(line, at) {
@@ -104,10 +128,23 @@ fn real_fs_names(masked: &str) -> Vec<String> {
     names
 }
 
-/// `let [mut] NAME[: T] = …` の `NAME`。
-fn binding_name(line: &str) -> Option<String> {
-    let at = line.find("let ")?;
-    let rest = line[at + 4..].trim_start();
+/// `at` の構築式を受けている `let` の束縛名。**行ではなく文で見る。**
+///
+/// 直前の `let` と構築式の間に `;` があれば、その `let` は**別の文**のもの——
+/// `let other = 1;\nsend(LocalFileSystem::new());` で `other` を実 FS と誤認しない。
+fn binding_name_before(masked: &str, at: usize) -> Option<String> {
+    let head = &masked[..at];
+    let let_at = head.rfind("let ")?;
+    if head[let_at..].contains(';') {
+        return None;
+    }
+    binding_name(&head[let_at..])
+}
+
+/// `let [mut] NAME[: T] = …` の `NAME`。改行をまたいでよい。
+fn binding_name(src: &str) -> Option<String> {
+    let at = src.find("let ")?;
+    let rest = src[at + 4..].trim_start();
     let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
     let name: String = rest
         .chars()
@@ -146,17 +183,18 @@ fn offending_lines(src: &str) -> Vec<usize> {
         }
     }
 
-    // 2. 束縛せずそのままつなぐ形（`LocalFileSystem::new()` の直後に `.delete_items(`）。
+    // 2. 束縛せずそのままつなぐ形（構築式の直後に `.delete_items(`）。
     //    空白と閉じ括弧を読み飛ばす——呼び出しは次の行へ折り返されることが多く、
     //    `Arc::new(LocalFileSystem::new()).delete_items(` の形もここで拾う。
-    let marker = real_fs_marker();
-    for (at, _) in masked.match_indices(marker.as_str()) {
-        let tail = masked[at + marker.len()..].trim_start_matches([' ', '\t', '\r', '\n', ')']);
-        if let Some(rest) = tail.strip_prefix('.')
-            && banned.iter().any(|call| rest.starts_with(call.as_str()))
-        {
-            // 行番号は式の先頭で出す（呼び出しが次の行にあることがある）。
-            lines.push(line_of(&masked, at));
+    for marker in real_fs_markers() {
+        for (at, _) in masked.match_indices(marker.as_str()) {
+            let tail = masked[at + marker.len()..].trim_start_matches([' ', '\t', '\r', '\n', ')']);
+            if let Some(rest) = tail.strip_prefix('.')
+                && banned.iter().any(|call| rest.starts_with(call.as_str()))
+            {
+                // 行番号は式の先頭で出す（呼び出しが次の行にあることがある）。
+                lines.push(line_of(&masked, at));
+            }
         }
     }
 
@@ -224,12 +262,27 @@ fn the_sanctioned_guard_is_alive() {
 /// **許す形を検出しないこと**の両方を、組み立てた入力で固定する。
 #[test]
 fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
-    let real_fs = real_fs_marker();
+    let [real_fs, real_fs_default] = real_fs_markers();
     let [by_ref, by_value] = real_fs_param_forms();
     let [trash, partial] = banned_calls();
     let permanent = format!("{}{}", "delete_items_permanently", "(");
 
-    let cases: [(&str, String, usize); 12] = [
+    let cases: [(&str, String, usize); 15] = [
+        (
+            "行をまたいだ束縛（整形で普通に起きる形。レビュー P2）",
+            format!("let fs =\n    {real_fs};\nfs.{trash}&[p], None);"),
+            1,
+        ),
+        (
+            "`default()` による構築（`new()` と同義）",
+            format!("let fs = {real_fs_default};\nfs.{trash}&[p], None);"),
+            1,
+        ),
+        (
+            "別の文の `let` を実 FS と取り違えない",
+            format!("let other = 1;\nsend({real_fs});\nother.{trash}&[p], None);"),
+            0,
+        ),
         (
             "実 FS のごみ箱送り",
             format!("let fs = {real_fs};\nfs.{trash}&[p], None);"),
