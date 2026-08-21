@@ -3170,6 +3170,101 @@ fn dropbox_query_does_not_leak_into_name_root_or_children() {
     assert_eq!(root.file_name().as_deref(), Some("Dropbox"));
 }
 
+/// ホスト部とルート URL は同じ 1 つのホストを指す（#1800）。
+///
+/// 入口はホストのみの URL をルートへ潰すためにこの 2 つを別々に見る。片方だけ書き換えると、
+/// 「ルートへ潰す判定」と「`/home` 配下かの判定」が別のホストを見ることになる。
+#[test]
+fn dropbox_home_url_is_the_host_plus_home() {
+    assert_eq!(
+        crate::domain::virtual_path::DROPBOX_HOME_URL,
+        format!("{}/home", crate::domain::virtual_path::DROPBOX_HOST_URL)
+    );
+}
+
+/// dropbox.com の URL でも **`/home` 配下でないものは Dropbox の場所ではない**（#1800）。
+///
+/// 受けていた頃は、共有リンクを貼るとエラーも警告も出さずに**アカウントのルートの中身**が
+/// 一覧に出た（FS 側の `url_to_api_path` が `/home` を剥がせないと空文字列＝ Dropbox API の
+/// ルート指定を返していたため）。アドレスバー・パンくず・タブは貼った URL のままなので、
+/// 「表示している場所」と「表示している中身」が食い違う——「ルートが開く」より悪く、
+/// 利用者からは共有リンクの中身が開けたようにしか見えない。
+///
+/// 受けないと `Physical` のまま末尾の fallback へ落ち、`UnsupportedSchemeProvider` が
+/// 「この URL は開けません」で止める（#1302）。**黙ってルートを出すよりは開けないと言う方が
+/// 正しい。**
+#[test]
+fn dropbox_urls_outside_home_are_not_dropbox_locations() {
+    for url in [
+        // 現行形式の共有リンク（ブラウザーの「リンクをコピー」で得られるのはこの形）。
+        "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k&dl=0",
+        // フォルダーの共有リンク。
+        "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
+        // 旧形式の共有リンク。
+        "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+        // dropbox.com 上の任意のページ。
+        "https://www.dropbox.com/login",
+        "https://www.dropbox.com/h",
+        // `/home` の**隣**。前置に境界が無いと `work/x` という先頭スラッシュ無しの API パスに
+        // なる（`/home` を剥がした残りがそのまま送られる）。
+        "https://www.dropbox.com/homework/x",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(
+            vp,
+            VirtualPath::Physical(std::path::PathBuf::from(url)),
+            "`/home` 配下でない dropbox.com の URL は Dropbox にしないこと: {url}"
+        );
+        // #1164 の転送元ガードは**安全な側**へ倒れる。受けていた頃は「実質ルートを指す
+        // `Dropbox` なのに `…/home` と一致しないので 1 項目」と判定され、アカウントのルートを
+        // 転送元にできてしまった。`Physical` の `scheme://` はまとめて疑似ルート扱いなので、
+        // 弾いた先では「項目ではない」＝転送元にできない、に落ち着く。
+        assert!(
+            vp.is_root_location(),
+            "実質ルートを指す値が 1 項目として転送元になれないこと: {url}"
+        );
+    }
+}
+
+/// ルートの綴りは**格納時に 1 つへ潰す**（#1800）。
+///
+/// `…/home/`（末尾スラッシュ）とホストのみの URL は「ルートを指しているのに `…/home` と
+/// 一致しない」値で、名前を読む側が軒並み外れていた——API パスが `/`（Dropbox はルートを
+/// 空文字列でしか受けない）、`file_name()` が `"home"`（タブ名が「home」になる）、
+/// `is_root_location()` が偽で #1164 の転送元ガードが素通り。読む側を個別に直すと入口の数だけ
+/// 取りこぼしが再発するので、#1788 のクエリ落としと同じく入口の 1 点で潰す。
+#[test]
+fn dropbox_root_spellings_collapse_to_the_home_url() {
+    let root = VirtualPath::Dropbox {
+        url: "https://www.dropbox.com/home".to_string(),
+    };
+    for spelling in [
+        "https://www.dropbox.com/home",
+        // 末尾スラッシュ。
+        "https://www.dropbox.com/home/",
+        // ホストのみ（`.url` ショートカットに保存された Dropbox のブックマークはこの形）。
+        "https://www.dropbox.com/",
+        "https://www.dropbox.com",
+        // クエリ付き（#1788）との合わせ技。
+        "https://www.dropbox.com/home/?role=personal",
+    ] {
+        let vp = VirtualPath::from_string(spelling);
+        assert_eq!(vp, root, "ルートの別綴りは `…/home` へ潰すこと: {spelling}");
+        assert!(vp.is_root_location(), "ルート判定が効くこと: {spelling}");
+        assert_eq!(
+            vp.file_name().as_deref(),
+            Some("Dropbox"),
+            "タブ名が「home」に化けないこと: {spelling}"
+        );
+    }
+
+    // 項目側の末尾スラッシュも同じ場所へ揃う（`…/Work/` と `…/Work` を別物にしない）。
+    assert_eq!(
+        VirtualPath::from_string("https://www.dropbox.com/home/Work/"),
+        VirtualPath::from_string("https://www.dropbox.com/home/Work")
+    );
+}
+
 /// **SharePoint / OneDrive も構造の区切りに化ける 3 文字（`%` / `/` / `?`）を `%XX` のまま
 /// 残す**（#1793。Dropbox の #1779 と同じ規則）。
 ///

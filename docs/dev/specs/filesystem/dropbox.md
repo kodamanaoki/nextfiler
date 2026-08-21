@@ -68,9 +68,30 @@ VirtualPath::Dropbox {
 エンコード:  https://www.dropbox.com/home/My%20Folder
 ```
 
-### 2.2 URL 判定（`is_dropbox_url`）
+### 2.2 URL 判定（`dropbox_location_url`）
 
-`parser.rs` で `https://www.dropbox.com/` で始まる文字列を `VirtualPath::Dropbox` として扱う。
+`parser.rs` が受けるのは **`/home` 配下（とルートの別綴り）だけ**（#1800）。
+
+| 入力 | 結果 |
+| --- | --- |
+| `…/home`・`…/home/`・ホストのみ（`https://www.dropbox.com[/]`） | `Dropbox`（ルート `…/home` へ潰す） |
+| `…/home/{パス}` | `Dropbox`（下記の正規化を通す） |
+| 共有リンク（`/scl/fi/…`・`/scl/fo/…`・`/s/…`）・その他の dropbox.com のページ | 受けない（`Physical` → `UnsupportedUrl`） |
+
+以前は `https://www.dropbox.com/` で始まる文字列を無条件に `VirtualPath::Dropbox` にしていた。
+FS 側の `url_to_api_path()` は `/home` を剥がせないと**空文字列＝ Dropbox API のルート指定**を
+返していたので、共有リンクを貼るとエラーも警告も出さずに**アカウントのルートの中身**が一覧に
+出た。アドレスバー・パンくず・タブは貼った URL のままなので「表示している場所」と「表示している
+中身」が食い違い、子も全部ルートを指し、ルート判定（#1164）も外れて転送元ガードを素通りした。
+受けない側は `UnsupportedSchemeProvider`（#1302）が「この URL は開けません」で止める——**黙って
+ルートを出すよりは開けないと言う方が正しい。** 共有リンクを解決して開くには
+`sharing/get_shared_link_metadata` 等の別経路（OneDrive の `list_sharing_url` に相当）が要る。
+
+**ルートの綴りは格納時に 1 つへ潰す。** `…/home/`（末尾スラッシュ）とホストのみの URL は
+「ルートを指しているのに `…/home` と一致しない」値で、API パスが `/`（Dropbox はルートを空文字列で
+しか受けない）、`file_name()` が `"home"`（タブ名が「home」になる）、`is_root_location()` が偽、と
+名前を読む側が軒並み外れる。読む側を個別に直すと入口の数だけ取りこぼしが再発するので、下記の
+クエリ落としと同じく入口の 1 点で潰す。
 
 格納するのは `normalize_https_url_for_input()` を通した値——パスセグメントを decode→encode する
 冪等変換（SharePoint / OneDrive と同じ扱い）。**綴りを 1 通りへ揃えるための必須処理**で、
@@ -128,11 +149,16 @@ Dropbox API は `/folder/file` 形式のパスを要求するため、Web URL �
 
 | 関数 | 変換 |
 | --- | --- |
-| `url_to_api_path(url)` | `https://www.dropbox.com/home/Work/Projects` → `/Work/Projects`（ルートは空文字列 `""`） |
+| `url_to_api_path(url)` | `https://www.dropbox.com/home/Work/Projects` → `Ok("/Work/Projects")`（ルートは空文字列 `""`）。`/home` を剥がせない URL は `Err(UnsupportedUrl)`（#1800） |
 | `path_display_to_url(path)` | API の `path_display`（`/Work/file.txt`）→ Web URL（URL エンコード済み） |
 
 変換は `url_to_api_path()` の 1 本だけが持つ。同じ導出を 2 度書いた
 `VirtualPath::dropbox_api_path()` は参照が無いまま残っていたので削除した（#1788）。
+
+戻り値が `Result` なのは、**「ルートである」と「前置が違って剥がせなかった」を同じ空文字列へ
+畳まない**ため（#1800）。入口（`§2.2`）が `/home` 配下だけを受けるようになったのでここへ非
+`/home` が届く経路は無いが、握り潰す形を残すと同じ欠陥が再発する——呼び出し側に判別する材料が
+無いことが根だった。
 
 ---
 
@@ -149,6 +175,10 @@ https://www.dropbox.com/home/Work/Projects
 表示するのはデコード済みの綴りなので、そのまま打ち直しても同じ場所へ戻る）。ブラウザーからコピーした
 クエリ付きの URL（Dropbox Business の `…/home/Work?role=personal` 等）も受け付け、クエリは落として
 `…/home/Work` として開く（#1788）。
+
+**共有リンクは開けない。** ブラウザーの「リンクをコピー」で得られる `…/scl/fi/…`・`…/scl/fo/…`・
+旧形式の `…/s/…` は `/home` 配下ではないので `§2.2` が受けず、「この URL は開けません」で止まる
+（#1800）。`.url` ショートカットに保存された共有リンクも同じ経路。
 
 ### 3.2 認証済みセッション
 

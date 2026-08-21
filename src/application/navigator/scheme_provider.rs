@@ -1077,6 +1077,45 @@ mod tests {
         }
     }
 
+    /// 貼り付けた Dropbox の共有リンクは、**ここまで届いて**「この URL は開けません」で止まる
+    /// （#1800）。
+    ///
+    /// 以前は入口（`VirtualPath::from_string`）が `https://www.dropbox.com/` を無条件に
+    /// `VirtualPath::Dropbox` にしていたため、ここへは届かず、FS がアカウントのルートを黙って
+    /// 列挙していた。**入口を絞っただけでは「弾いた先」が決まらない**ので、落ちる先が
+    /// `UnsupportedUrl`（スキームのせいにしない側）であることを解決の実物で確かめる。
+    #[test]
+    fn a_dropbox_sharing_link_falls_through_to_the_unsupported_url_error() {
+        let ctx = ResolveContext { current: None };
+        for input in [
+            "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k&dl=0",
+            "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
+            "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+        ] {
+            let path = VirtualPath::from_string(input);
+            assert!(
+                UnsupportedSchemeProvider.supports(&path),
+                "共有リンクは Dropbox として先取りされずここへ届くこと: {input}"
+            );
+            let err = UnsupportedSchemeProvider
+                .resolve(&path, &ctx)
+                .err()
+                .expect("未対応として弾かれること");
+            assert!(
+                matches!(&err, AppError::UnsupportedUrl(u) if u == input),
+                "input={input}, err={err:?}"
+            );
+        }
+
+        // `/home` 配下はここへ来ない（Dropbox として先取りされる）。
+        assert!(
+            !UnsupportedSchemeProvider.supports(&VirtualPath::from_string(
+                "https://www.dropbox.com/home/Work"
+            )),
+            "対応している場所まで未対応にしないこと"
+        );
+    }
+
     /// `supports()` を満たさない入力（URL の形ですらない）は、未対応スキームを名乗らない。
     /// 到達しない経路だが、名乗ると「`C:\Users` スキームには対応していません」のような
     /// 意味不明な文言になりうる。

@@ -81,7 +81,7 @@ impl CloudProvider for DropboxProvider {
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
         let (entries, next_cursor, has_more) = match cursor {
             None => {
-                let api_path = url_to_api_path(&parent.to_string_lossy());
+                let api_path = url_to_api_path(&parent.to_string_lossy())?;
                 let body = serde_json::json!({
                     "path": api_path,
                     "recursive": false,
@@ -153,6 +153,8 @@ impl CloudProvider for DropboxProvider {
         query: &'a SearchQuery,
         cursor: Option<String>,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        // 検索範囲の API パス。要求（`options.path`）と「場所」列（#1303）の両方が見る。
+        let base_api_path = url_to_api_path(&base.to_string_lossy())?;
         let (url, body) = match &cursor {
             Some(c) => (
                 format!("{}/files/search/continue_v2", http.base_url),
@@ -165,7 +167,7 @@ impl CloudProvider for DropboxProvider {
                     serde_json::json!({
                         "query": needle,
                         "options": {
-                            "path": url_to_api_path(&base.to_string_lossy()),
+                            "path": base_api_path,
                             "max_results": SEARCH_PAGE_SIZE,
                             "file_status": "active",
                             "filename_only": query.content.is_empty(),
@@ -190,7 +192,6 @@ impl CloudProvider for DropboxProvider {
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
 
         // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。
-        let base_api_path = url_to_api_path(&base.to_string_lossy());
         let mut locations: HashMap<String, Option<RelativeLocation>> = HashMap::new();
         let items: Vec<FileItem> = r
             .matches
@@ -235,7 +236,7 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> Result<FileItem, AppError> {
-        let api_path = url_to_api_path(&path.to_string_lossy());
+        let api_path = url_to_api_path(&path.to_string_lossy())?;
         let body = serde_json::json!({ "path": api_path });
         let resp = http
             .client
@@ -266,7 +267,7 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         parent_path: &'a Path,
     ) -> Result<PathBuf, AppError> {
-        let api_path = url_to_api_path(&parent_path.to_string_lossy());
+        let api_path = url_to_api_path(&parent_path.to_string_lossy())?;
         let body = serde_json::json!({
             "path": api_path,
             "autorename": false,
@@ -290,7 +291,7 @@ impl CloudProvider for DropboxProvider {
         parent_path: &'a Path,
         base_name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        let parent_api = url_to_api_path(&parent_path.to_string_lossy());
+        let parent_api = url_to_api_path(&parent_path.to_string_lossy())?;
         let api_path = if parent_api.is_empty() {
             format!("/{}", base_name)
         } else {
@@ -339,7 +340,7 @@ impl CloudProvider for DropboxProvider {
         target: &'a Path,
         new_name: &'a str,
     ) -> Result<(), AppError> {
-        let from_api = url_to_api_path(&target.to_string_lossy());
+        let from_api = url_to_api_path(&target.to_string_lossy())?;
         // 親ディレクトリパスを取得して新名前を結合
         let to_api = if let Some(pos) = from_api.rfind('/') {
             format!("{}/{}", &from_api[..pos], new_name)
@@ -371,7 +372,7 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> Result<(), AppError> {
-        let api_path = url_to_api_path(&path.to_string_lossy());
+        let api_path = url_to_api_path(&path.to_string_lossy())?;
         let body = serde_json::json!({ "path": api_path });
         let resp = http
             .client
@@ -392,8 +393,8 @@ impl CloudProvider for DropboxProvider {
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
     ) -> Result<(), AppError> {
-        let from_api = url_to_api_path(&src.to_string_lossy());
-        let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
+        let from_api = url_to_api_path(&src.to_string_lossy())?;
+        let dest_api = url_to_api_path(&dest_parent.to_string_lossy())?;
         let file_name = dest_file_name(&from_api, new_name, "copy");
         let to_api = if dest_api.is_empty() {
             format!("/{}", file_name)
@@ -425,8 +426,8 @@ impl CloudProvider for DropboxProvider {
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
     ) -> Result<(), AppError> {
-        let from_api = url_to_api_path(&src.to_string_lossy());
-        let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
+        let from_api = url_to_api_path(&src.to_string_lossy())?;
+        let dest_api = url_to_api_path(&dest_parent.to_string_lossy())?;
         let file_name = dest_file_name(&from_api, new_name, "file");
         let to_api = if dest_api.is_empty() {
             format!("/{}", file_name)

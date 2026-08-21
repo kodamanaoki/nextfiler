@@ -81,7 +81,7 @@ fn header_safe_json_escapes_non_bmp_as_surrogate_pair() {
 #[test]
 fn url_to_api_path_strips_home_prefix() {
     assert_eq!(
-        url_to_api_path("https://www.dropbox.com/home/Work/Projects"),
+        url_to_api_path("https://www.dropbox.com/home/Work/Projects").unwrap(),
         "/Work/Projects"
     );
 }
@@ -89,15 +89,65 @@ fn url_to_api_path_strips_home_prefix() {
 #[test]
 fn url_to_api_path_root_is_empty() {
     // ルート（home そのもの）は空文字＝Dropbox API のルート指定。
-    assert_eq!(url_to_api_path("https://www.dropbox.com/home"), "");
+    assert_eq!(url_to_api_path("https://www.dropbox.com/home").unwrap(), "");
+}
+
+/// `/home` を剥がせない URL は**空文字列（＝ルート指定）へ畳まず**エラーにする（#1800）。
+///
+/// 畳んでいた頃は、共有リンクを貼るとエラーも警告も出さずに `files/list_folder` が
+/// **アカウントのルート**を列挙した。アドレスバー・パンくず・タブは貼った URL のままなので、
+/// 「表示している場所」と「表示している中身」が食い違う。入口（`from_string`）が `/home`
+/// 配下だけを `VirtualPath::Dropbox` にするようになった今も、**同じ握り潰しを二度と作らない**
+/// ためにここで型として塞ぐ。
+#[test]
+fn url_to_api_path_rejects_urls_outside_home() {
+    for url in [
+        // 共有リンク（現行形式・フォルダー共有・旧形式）。
+        "https://www.dropbox.com/scl/fi/abc123/report.xlsx",
+        "https://www.dropbox.com/scl/fo/def456/AAA",
+        "https://www.dropbox.com/s/xyz789/notes.txt",
+        // dropbox.com 上の任意のページ。
+        "https://www.dropbox.com/login",
+        "https://www.dropbox.com/",
+        "https://www.dropbox.com",
+        // `/home` の**隣**。境界を見ないと `work/x` という先頭スラッシュ無しの API パスになる。
+        "https://www.dropbox.com/homework/x",
+        // そもそも Dropbox ですらない。
+        "https://example.com/home/Work",
+    ] {
+        assert!(
+            matches!(url_to_api_path(url), Err(AppError::UnsupportedUrl(u)) if u == url),
+            "`/home` 配下でない URL はルート指定へ畳まずエラーにすること: {url}"
+        );
+    }
 }
 
 #[test]
 fn url_to_api_path_normalizes_backslashes() {
     // Windows の PathBuf::join が挿入し得る "\\" を "/" に正規化する。
     assert_eq!(
-        url_to_api_path("https://www.dropbox.com/home\\Work\\a.txt"),
+        url_to_api_path("https://www.dropbox.com/home\\Work\\a.txt").unwrap(),
         "/Work/a.txt"
+    );
+}
+
+/// 末尾スラッシュ付きのルート（`…/home/`）は入口が `…/home` へ潰すので、ここへは届かない。
+///
+/// 届いたとしても API パスは `/` になり、Dropbox はルートを**空文字列でしか**受けないので
+/// `path/malformed_path` で失敗する。潰す場所は 1 つ（`from_string`）だという境界をここに
+/// 書き残す。
+#[test]
+fn url_to_api_path_does_not_canonicalize_the_trailing_slash_root() {
+    use crate::domain::virtual_path::VirtualPath;
+
+    assert_eq!(
+        VirtualPath::from_string("https://www.dropbox.com/home/").to_canonical_url(),
+        "https://www.dropbox.com/home",
+        "ルートの綴りは入口で 1 つへ潰す"
+    );
+    assert_eq!(
+        url_to_api_path("https://www.dropbox.com/home/").unwrap(),
+        "/"
     );
 }
 
@@ -105,7 +155,7 @@ fn url_to_api_path_normalizes_backslashes() {
 fn url_to_api_path_decodes_percent_encoding() {
     // path_display_to_url がエンコードしたセグメントを元に戻す。
     assert_eq!(
-        url_to_api_path("https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"),
+        url_to_api_path("https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt").unwrap(),
         "/日本語.txt"
     );
 }
@@ -121,7 +171,7 @@ fn query_bearing_url_reaches_the_filesystem_without_its_query() {
 
     let stored = VirtualPath::from_string("https://www.dropbox.com/home/Work?role=personal")
         .to_canonical_url();
-    assert_eq!(url_to_api_path(&stored), "/Work");
+    assert_eq!(url_to_api_path(&stored).unwrap(), "/Work");
 
     let fs = create_test_fs("https://api.dropboxapi.com/2");
     let url = fs.browser_url(&PathBuf::from(stored)).unwrap();
@@ -152,7 +202,7 @@ fn path_display_to_url_root_returns_home() {
 fn url_api_path_round_trips() {
     let original = "/Work/日本語/Q1 Report.txt";
     let url = path_display_to_url(original);
-    assert_eq!(url_to_api_path(&url), original);
+    assert_eq!(url_to_api_path(&url).unwrap(), original);
 }
 
 // ─── item_name（実名＝進捗ダイアログ表示名かつ衝突検出のキー, #765 / #1153）──

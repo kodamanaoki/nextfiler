@@ -21,7 +21,7 @@ pub fn open_write(
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     _cancellation_token: Option<Arc<AtomicBool>>,
 ) -> Result<Box<dyn Write + Send>, AppError> {
-    let api_path = url_to_api_path(&path.to_string_lossy());
+    let api_path = url_to_api_path(&path.to_string_lossy())?;
     let token = http.token.to_string();
     let client = http.client.clone();
     let content_base_url = provider.content_base_url.clone();

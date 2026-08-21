@@ -207,18 +207,12 @@ impl VirtualPath {
                 query,
             };
         }
-        if is_dropbox_url(path_str) {
-            debug!("[VirtualPath::from_string] → Dropbox branch");
-            // SharePoint / OneDrive と同じく decode→encode の冪等変換を通し、綴りを 1 通りへ
-            // 揃える（#1779）。加えてクエリ（`?role=…` / `?preview=…`）はここで落とす（#1788）。
-            //
-            // **アドレスバーの表示は復号済み**（`url_normalizer::decode_https_url_path_for_display`）で、
-            // 無変更の Enter はその復号形を打ち直すのと同じ経路を通る。ここで正規化しないと
-            // `Dropbox { "…/My Work" }` という**別の値**になり、タブ合流（#1712）・履歴の
-            // 重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
-            return Self::Dropbox {
-                url: url_normalizer::normalize_https_url_for_input(strip_dropbox_query(path_str)),
-            };
+        // `/home` 配下（とルートの別綴り）だけが Dropbox の場所（#1800）。共有リンクや
+        // その他の dropbox.com のページはここを通らず、末尾の fallback で `Physical` になり
+        // `UnsupportedSchemeProvider` が「この URL は開けません」で止める（#1302）。
+        if let Some(url) = dropbox_location_url(path_str) {
+            debug!("[VirtualPath::from_string] → Dropbox branch: {:?}", url);
+            return Self::Dropbox { url };
         }
         if Self::is_shell_parsing_name(path_str) {
             debug!("[VirtualPath::from_string] → Shell");
@@ -553,8 +547,65 @@ fn url_body_to_physical(body: &str) -> std::path::PathBuf {
     }
 }
 
-fn is_dropbox_url(s: &str) -> bool {
-    s.starts_with("https://www.dropbox.com/")
+/// dropbox.com の URL のうち **NextFiler がブラウズできる場所**を表すものだけを受け、
+/// その格納形（クエリを落とし、綴りを 1 通りへ揃えた URL）を返す（#1800）。
+///
+/// | 入力 | 戻り値 |
+/// | --- | --- |
+/// | `…/home`・`…/home/`・ホストのみ（`https://www.dropbox.com[/]`） | ルート（`…/home`） |
+/// | `…/home/{パス}` | 正規化した URL |
+/// | 共有リンク（`/scl/fi/…` `/scl/fo/…` `/s/…`）・その他のページ | `None` |
+///
+/// # `https://www.dropbox.com/` を無条件に受けてはいけない
+///
+/// 以前は前方一致だけで受けていた。FS 側の
+/// [`url_to_api_path`](crate::infrastructure::dropbox_filesystem::models::url_to_api_path) は
+/// `/home` を剥がせないと**空文字列＝ Dropbox API のルート指定**を返していたので、共有リンクを
+/// 貼るとエラーも警告も出ずに**アカウントのルートの中身**が一覧に出た。アドレスバー・
+/// パンくず・タブは貼った URL のままなので、「表示している場所」と「表示している中身」が
+/// 食い違う——「ルートが開く」より悪く、利用者からは共有リンクの中身が開けたようにしか
+/// 見えない。子も全部ルートを指し、ルート判定（#1164）も外れて転送元ガードを素通りした。
+///
+/// 共有リンクを**解決して**開くには `sharing/get_shared_link_metadata` 等の別経路が要る
+/// （OneDrive の `list_sharing_url` に相当するもの）。他人のアカウントの共有リンクには自分の
+/// パスが無いので、その場合はどのみちここで `None` になる。
+///
+/// # ルートの綴りをここで 1 つへ潰す
+///
+/// `…/home/`（末尾スラッシュ）とホストのみの URL は「ルートを指しているのに `…/home` と
+/// 一致しない」値で、名前を読む側が軒並み外れる——API パスが `/`（Dropbox はルートを空文字列
+/// でしか受けない）、`file_name()` が `"home"`（タブ名が「home」になる）、`is_root_location()`
+/// が偽。読む側を個別に直すと入口の数だけ取りこぼしが再発するので、#1788 のクエリ落としと
+/// 同じく**格納時に 1 点で**潰す。
+fn dropbox_location_url(s: &str) -> Option<String> {
+    // クエリ（`?role=…` / `?preview=…`）は場所を表さないので先に落とす（#1788）。
+    let rest = strip_dropbox_query(s).strip_prefix(super::DROPBOX_HOST_URL)?;
+    // ホストのみ（`https://www.dropbox.com` / 同 `/`）はルートの別綴り。
+    if rest.is_empty() || rest == "/" {
+        return Some(super::DROPBOX_HOME_URL.to_string());
+    }
+    let after_home = rest.strip_prefix("/home")?;
+    // `/homework/…` のような**「`/home` の隣」**を弾く。ここに境界が無いと、前置を剥がした
+    // 残り（`work/…`）が先頭スラッシュを欠いた API パスとして送られる。
+    if !after_home.is_empty() && !after_home.starts_with('/') {
+        return None;
+    }
+    let item = after_home.trim_end_matches('/');
+    if item.is_empty() {
+        return Some(super::DROPBOX_HOME_URL.to_string());
+    }
+    // SharePoint / OneDrive と同じく decode→encode の冪等変換を通し、綴りを 1 通りへ
+    // 揃える（#1779）。
+    //
+    // **アドレスバーの表示は復号済み**（`url_normalizer::decode_https_url_path_for_display`）で、
+    // 無変更の Enter はその復号形を打ち直すのと同じ経路を通る。ここで正規化しないと
+    // `Dropbox { "…/My Work" }` という**別の値**になり、タブ合流（#1712）・履歴の
+    // 重複排除・現在パスとの一致判定が揃って外れる。表示と入力は対で塞ぐ。
+    Some(url_normalizer::normalize_https_url_for_input(&format!(
+        "{}{}",
+        super::DROPBOX_HOME_URL,
+        item
+    )))
 }
 
 /// Dropbox URL からクエリ（`?role=…` / `?preview=…`）を落とす（#1788）。

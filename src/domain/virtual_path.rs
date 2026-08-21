@@ -38,6 +38,20 @@ const ARCHIVE_URL_PREFIX: &str = "archive://";
 /// 判定・生成・ドキュメントのすべてで 2 つの綴りの対応表を持つことになる。
 pub const TAG_URL_PREFIX: &str = "tag://";
 
+/// Dropbox Web のホスト部。[`DROPBOX_HOME_URL`] の前半で、両者の関係は
+/// `dropbox_home_url_is_the_host_plus_home` が縛る（片方だけを書き換えると、ホストのみの URL を
+/// ルートへ潰す判定が別のホストを見る）。
+pub(crate) const DROPBOX_HOST_URL: &str = "https://www.dropbox.com";
+
+/// Dropbox のルート（アカウント直下）を表す Web URL。
+///
+/// **Dropbox でブラウズできる場所は、この綴りとその配下だけ**（#1800）。入口の判定
+/// （[`parser`]）・ルート判定と親子の組み立て（[`ops`]）・API パスへの変換
+/// （[`url_to_api_path`](crate::infrastructure::dropbox_filesystem::models::url_to_api_path)）が
+/// **同じ 1 つの綴り**を見るための単一定義。ここが割れると、入口が受けた場所を FS が
+/// 剥がせず——あるいはその逆に——**表示している場所と中身が食い違う**。
+pub const DROPBOX_HOME_URL: &str = "https://www.dropbox.com/home";
+
 /// ごみ箱（Recycle Bin）シェル名前空間のパース名（`CLSID_RecycleBin`）。
 ///
 /// ツリーのごみ箱ノード（`main_window_initializer`）・シェル API へ渡す解析名

@@ -119,8 +119,10 @@ segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 Dropbox の Web URL（`https://www.dropbox.com/home/...`）をパーセントエンコードした形式で格納する
 （SharePoint / OneDrive と同じ扱い。#1779）。ルートは `https://www.dropbox.com/home` で、その親は
 「クラウドドライブ」セクション（`cloud://`）になる。**クエリ（`?role=…` / `?preview=…`）は
-格納時に落とす**ので、`Dropbox { url }` は常にクエリを持たない（#1788）。詳細は
-[Dropbox 仕様](dropbox.md)。
+格納時に落とす**ので、`Dropbox { url }` は常にクエリを持たない（#1788）。**`/home` 配下でない
+dropbox.com の URL（共有リンク等）はこのバリアントにならない**——ルートの別綴り（ホストのみ・
+末尾スラッシュ）だけがルートへ潰され、残りは `Physical` として `UnsupportedUrl` になる（#1800）。
+詳細は [Dropbox 仕様](dropbox.md)。
 
 ### 2.8 Sftp / Ftp / WebDav（接続型サーバー）
 
