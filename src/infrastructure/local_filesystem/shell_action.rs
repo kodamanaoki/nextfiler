@@ -1320,8 +1320,10 @@ mod live_shell_tests {
         );
         assert_eq!(matched.items.len(), 1);
 
-        // 後始末。捕捉した生のパスで戻す（こちらは段 1 で当たる）。
-        restore_items(&trash_paths, None).expect("元の場所へ戻せる");
+        // **行のパスをそのまま本番の入口へ渡す**。`handle_restore_items` が選択行から渡すのと
+        // 同じ材料で、ここまで通れば残るのは選択の受け渡しだけになる。
+        restore_items(std::slice::from_ref(&row.path), None)
+            .expect("ビューの行から元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
     }
 }
