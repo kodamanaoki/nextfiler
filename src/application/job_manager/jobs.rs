@@ -708,10 +708,12 @@ impl FileJob for RestoreItemsJob {
         file_op::RESTORE_ITEMS
     }
 
+    /// 実績は捨ててよい。この経路は削除の Undo 専用で、履歴は投入時の pending 文脈が決める
+    /// （`apply_completion` が消費するので `Opaque` へは落ちない。#1784）。
     fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
         self.fs
             .as_shell_actionable()
-            .map(|s| s.restore_items(&self.paths, self.hwnd))
+            .map(|s| s.restore_items(&self.paths, self.hwnd).1)
             .unwrap_or_else(|| Err(unsupported_write_err()))
     }
 }
@@ -731,11 +733,26 @@ impl FileJob for RestoreAllItemsJob {
         file_op::RESTORE_ITEMS
     }
 
-    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        self.fs
-            .as_shell_actionable()
-            .map(|s| s.restore_all_items(self.hwnd))
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+    /// **実績を完了通知へ載せる**（#1784）。この経路は [`RestoreItemsJob`] と違い pending 文脈を
+    /// 持たないので、履歴に積むかどうかは完了通知の側が決める。そこで `success` を実変更の
+    /// 代理にできない——このコマンドは**空のごみ箱でも実行できる**（`needs_recycle_bin`）し、
+    /// `undelete` は衝突ダイアログをキャンセルされても `Ok` を返す。判定は
+    /// `UndoController::has_mutation_evidence` が `changed_any` だけを見る形になっている。
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let Some(shell) = self.fs.as_shell_actionable() else {
+            return Err(unsupported_write_err());
+        };
+        let (outcome, result) = shell.restore_all_items(self.hwnd);
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            // 逆操作を持たない（`Opaque`）ので材料は要らない。運ぶのは実変更の印だけ。
+            items: Vec::new(),
+            clean: false,
+            overwrote: false,
+            move_source_retained: false,
+            changed_any: outcome.restored_any,
+            deleted_paths: Vec::new(),
+        });
+        result
     }
 }
 

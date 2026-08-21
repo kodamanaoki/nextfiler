@@ -3,8 +3,8 @@
 use crate::domain::{
     error::AppError,
     file_system::{
-        DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, SearchableFileSystem,
-        ShellActionFileSystem,
+        DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, RestoreOutcome,
+        SearchableFileSystem, ShellActionFileSystem,
     },
     virtual_path::{SearchQuery, is_recycle_bin_root_parsing_name},
 };
@@ -736,12 +736,16 @@ impl ShellActionFileSystem for ShellFileSystem {
         crate::infrastructure::local_filesystem::shell_action::show_properties(path, window)
     }
 
-    fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
+    fn restore_items(
+        &self,
+        paths: &[PathBuf],
+        window: Option<isize>,
+    ) -> (RestoreOutcome, Result<(), AppError>) {
         // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の undelete verb, #563）。
         crate::infrastructure::local_filesystem::shell_action::restore_items(paths, window)
     }
 
-    fn restore_all_items(&self, window: Option<isize>) -> Result<(), AppError> {
+    fn restore_all_items(&self, window: Option<isize>) -> (RestoreOutcome, Result<(), AppError>) {
         // 対象はごみ箱そのもので、この FS が今どこを開いているかには依らない（#1326）。
         crate::infrastructure::local_filesystem::shell_action::restore_all_items(window)
     }

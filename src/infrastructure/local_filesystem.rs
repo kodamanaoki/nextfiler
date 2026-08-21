@@ -2,7 +2,7 @@ use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, ListingSink, ProgressInfo,
-    ShellActionFileSystem, TransferDest, TrashedItem, WritableFileSystem,
+    RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use crate::infrastructure::code_page;
@@ -217,11 +217,15 @@ impl ShellActionFileSystem for LocalFileSystem {
         shell_action::show_properties(path, window)
     }
 
-    fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
+    fn restore_items(
+        &self,
+        paths: &[PathBuf],
+        window: Option<isize>,
+    ) -> (RestoreOutcome, Result<(), AppError>) {
         shell_action::restore_items(paths, window)
     }
 
-    fn restore_all_items(&self, window: Option<isize>) -> Result<(), AppError> {
+    fn restore_all_items(&self, window: Option<isize>) -> (RestoreOutcome, Result<(), AppError>) {
         shell_action::restore_all_items(window)
     }
 

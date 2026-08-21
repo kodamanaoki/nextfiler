@@ -2,8 +2,8 @@ use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, FileType,
-    ListingSink, ProgressInfo, ShellActionFileSystem, TimestampSupport, TransferDest, TrashedItem,
-    WebOpenableFileSystem, WritableFileSystem,
+    ListingSink, ProgressInfo, RestoreOutcome, ShellActionFileSystem, TimestampSupport,
+    TransferDest, TrashedItem, WebOpenableFileSystem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use std::collections::HashMap;
@@ -63,6 +63,10 @@ pub struct MockFileSystem {
     ///
     /// どの項目が見つからなかったかまではモデル化しない（実装は突き合わせで決める）。
     pub shell_delete_missing: usize,
+    /// When true, ごみ箱からの復元（`restore_items` / `restore_all_items`）が**実体を 1 件も
+    /// 戻さずに `Ok` で返る**（#1784）。実機では空のごみ箱で「すべて元に戻す」を実行した場合と、
+    /// 衝突ダイアログを「キャンセル」で閉じた場合がこれで、戻り値からは成功と区別できない。
+    pub shell_restore_nothing: bool,
     /// When true, `as_web_openable()` returns `Some(self)`（クラウド相当、#857）。
     /// `document_url()` / `browser_url()` は対応するマップに登録が無ければ
     /// `PathNotFound` を返す。
@@ -242,6 +246,7 @@ impl MockFileSystem {
             shell_actionable: false,
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
+            shell_restore_nothing: false,
             web_openable: false,
             document_urls: Arc::new(Mutex::new(HashMap::new())),
             browser_urls: Arc::new(Mutex::new(HashMap::new())),
@@ -314,6 +319,23 @@ impl MockFileSystem {
     pub fn shell_delete_missing(mut self, count: usize) -> Self {
         self.shell_delete_missing = count;
         self
+    }
+
+    /// ごみ箱からの復元が**1 件も戻さない**（`Ok` だが実績は空）モックにする（#1784）。
+    /// 空のごみ箱で「すべて元に戻す」を実行した状態に相当する。
+    pub fn shell_restore_nothing(mut self) -> Self {
+        self.shell_restore_nothing = true;
+        self
+    }
+
+    /// 復元の実績（#1784）。選択復元も全復元も同じノブで決める——どちらも「1 件でも戻ったか」
+    /// しか返さないので、経路ごとに別の規則を持たせる理由がない。
+    fn restore_outcome(&self) -> RestoreOutcome {
+        if self.shell_restore_nothing {
+            RestoreOutcome::none()
+        } else {
+            RestoreOutcome::restored()
+        }
     }
 
     /// `as_watchable()` が `Some` を返す（ローカル FS 相当）モックにする（#1375）。
@@ -698,17 +720,21 @@ impl ShellActionFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn restore_items(&self, paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
+    fn restore_items(
+        &self,
+        paths: &[PathBuf],
+        _window: Option<isize>,
+    ) -> (RestoreOutcome, Result<(), AppError>) {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::RestoreItems(paths.to_vec()));
-        Ok(())
+        (self.restore_outcome(), Ok(()))
     }
 
-    fn restore_all_items(&self, _window: Option<isize>) -> Result<(), AppError> {
+    fn restore_all_items(&self, _window: Option<isize>) -> (RestoreOutcome, Result<(), AppError>) {
         self.calls.lock().unwrap().push(CallLog::RestoreAllItems);
-        Ok(())
+        (self.restore_outcome(), Ok(()))
     }
 
     fn empty_recycle_bin(&self, _window: Option<isize>) -> (DeleteOutcome, Result<(), AppError>) {

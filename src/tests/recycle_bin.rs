@@ -157,7 +157,7 @@ impl Drop for Recycled {
         let trash: Vec<PathBuf> = remaining.iter().map(|t| t.trash.clone()).collect();
         // 復元に失敗しても続ける——`restore_items` は 1 件でも見つからなければ `Err` を返すが、
         // 見つかった分は既に戻っている。ここで打ち切ると戻った実体が残る。
-        let restored = LocalFileSystem::new().restore_items(&trash, None);
+        let (_, restored) = LocalFileSystem::new().restore_items(&trash, None);
         for item in &remaining {
             remove_restored(&item.src);
         }

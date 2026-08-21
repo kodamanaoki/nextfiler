@@ -4173,6 +4173,14 @@ impl FileOperationController {
         }
     }
 
+    /// ごみ箱の選択項目を元の場所へ戻す（#563 / #1326）。
+    ///
+    /// ジョブを起こさない＝完了通知を持たないので、履歴への記録もここで積む（#1784）。積まないと
+    /// 直後の `Z` が一つ前の無関係な操作を取り消す（#541 の柱・#1758 / #1765 と同じ失敗）。
+    /// 積むのは**実際に戻ったと確かめたとき**だけ——`undelete` は衝突ダイアログをキャンセル
+    /// されても `Ok` を返すので、戻り値ではなく実績（[`RestoreOutcome::restored_any`]）で決める。
+    ///
+    /// [`RestoreOutcome::restored_any`]: crate::domain::file_system::RestoreOutcome::restored_any
     pub fn handle_restore_items(state: &mut WindowState, window: HWND) {
         let paths = Self::get_selected_paths(state);
         if paths.is_empty() {
@@ -4185,17 +4193,22 @@ impl FileOperationController {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
 
-        if let Some(shell_fs) = active_fs.as_shell_actionable()
-            && let Err(e) = shell_fs.restore_items(&paths, Some(window.0 as isize))
-        {
-            let title = crate::fl!("error-title-with-op", opname = "restore");
-            crate::presentation::error_notification::ErrorPresenter::notify(
-                state.services.dialog_service.as_ref(),
-                state.ui.toast_manager.as_mut(),
-                Some(window),
-                &title,
-                &e,
-            );
+        if let Some(shell_fs) = active_fs.as_shell_actionable() {
+            let (outcome, result) = shell_fs.restore_items(&paths, Some(window.0 as isize));
+            // 一部だけ戻って `Err` で終わった回も積む——戻った分は実際に動いている（#1764）。
+            if outcome.restored_any {
+                UndoController::record_forward_opaque(state, file_op::RESTORE_ITEMS);
+            }
+            if let Err(e) = result {
+                let title = crate::fl!("error-title-with-op", opname = "restore");
+                crate::presentation::error_notification::ErrorPresenter::notify(
+                    state.services.dialog_service.as_ref(),
+                    state.ui.toast_manager.as_mut(),
+                    Some(window),
+                    &title,
+                    &e,
+                );
+            }
         }
 
         // ここは同期実行の後始末で、完了通知（job_id / op_type）を持たない経路。
@@ -4211,6 +4224,10 @@ impl FileOperationController {
     ///
     /// FS はカレントではなく [`shell_fs`](crate::presentation::windows::window_state::Services)
     /// を使う。対象がごみ箱そのもので、アクティブペインが何を開いているかに依らないため。
+    ///
+    /// 履歴は完了通知の側が積む（#1784）。ジョブが実績を `TransferUndoInfo::changed_any` へ載せ、
+    /// `UndoController::has_mutation_evidence` がそれだけを見る——このコマンドは**空のごみ箱でも
+    /// 実行できる**ので、成功を実変更の代理にすると 1 件も無いのに履歴へ積まれる。
     pub fn handle_restore_all_items(state: &mut WindowState, window: HWND) {
         let shell_fs = state.services.shell_fs.clone();
         Self::with_job_manager(state, |jm| {
@@ -5026,6 +5043,72 @@ mod tests {
                 assert!(
                     !state.ui.undo.undo_stack[0].is_undoable(),
                     "ごみ箱を空にする操作は取り消せない"
+                );
+            }
+        }
+    }
+
+    /// 選択項目の復元は、**実際に戻ったときだけ**履歴へ積むこと（#1784）。
+    ///
+    /// この経路はジョブを起こさない同期実行なので完了通知を通らず、記録もここで積むしかない。
+    /// 積まないと直後の `Z` が一つ前の無関係な操作を取り消す（#1758 / #1765 と同型）。逆に
+    /// 無条件で積むと、衝突ダイアログをキャンセルしただけで `Z` が塞がる——`undelete` は
+    /// キャンセルでも `Ok` を返すので、戻り値では区別できない。
+    #[test]
+    fn restoring_selected_items_records_only_when_something_came_back() {
+        use crate::tests::mocks::{CallLog, MockFileSystem};
+
+        for restored in [true, false] {
+            let shell = MockFileSystem::new(vec![]).shell_actionable();
+            let shell = if restored {
+                shell
+            } else {
+                shell.shell_restore_nothing()
+            };
+            let (mut state, _dialogs, fs) = recycle_bin_list_state_with_fs(
+                VirtualPath::Shell(
+                    crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
+                ),
+                std::sync::Arc::new(shell),
+            );
+            // 直前に Redo できる系列があった状態を作る。実際に戻ったときだけ無効化される。
+            state.ui.undo.redo_stack.push(
+                crate::presentation::windows::window_state::undo_controller::OperationRecord::Opaque {
+                    op_type: file_op::COPY_ITEMS,
+                }
+                .into(),
+            );
+
+            FileOperationController::handle_restore_items(&mut state, HWND(std::ptr::null_mut()));
+
+            assert!(
+                fs.get_calls()
+                    .contains(&CallLog::RestoreItems(vec![PathBuf::from(RECYCLED_ITEM)])),
+                "restored={restored}: シェルへ届いていない（キャンセルは戻り値に出ない）"
+            );
+            if restored {
+                assert_eq!(
+                    state.ui.undo.undo_stack.len(),
+                    1,
+                    "戻したのに履歴へ載っていない（直後の Z が一つ前の操作を取り消す）"
+                );
+                assert!(
+                    !state.ui.undo.undo_stack[0].is_undoable(),
+                    "復元は取り消せない記録（`Opaque`）"
+                );
+                assert!(
+                    state.ui.undo.redo_stack.is_empty(),
+                    "新しい前向き操作なので redo 系列は無効化される"
+                );
+            } else {
+                assert!(
+                    state.ui.undo.undo_stack.is_empty(),
+                    "1 件も戻っていないのに履歴が積まれている（次の Z が塞がる）"
+                );
+                assert_eq!(
+                    state.ui.undo.redo_stack.len(),
+                    1,
+                    "何も起きていないなら redo 系列も触らない"
                 );
             }
         }

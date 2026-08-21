@@ -1,5 +1,5 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::DeleteOutcome;
+use crate::domain::file_system::{DeleteOutcome, RestoreOutcome};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
@@ -39,26 +39,73 @@ pub(crate) fn execute(path: &Path, window: Option<isize>) -> Result<(), AppError
 /// そこでごみ箱フォルダーを列挙し、各名前空間項目の実体パスを捕捉済み `$R` パスと突き合わせて
 /// 対象を特定し、`QueryContextMenu` でメニュー（verb マップ）を初期化したうえで `undelete` を実行する。
 /// ローカル FS とシェル名前空間 FS の双方から共有する。
+///
+/// **実績（[`RestoreOutcome`]）を `Result` と別に返す**（#1784）。この経路はジョブを起こさない
+/// 同期実行で完了通知を持たないため、履歴へ積むかどうかはここで返す実績だけが決める。実績は
+/// **突き合わせた項目だけ**を見る——見つからなかった項目はこの呼び出しが動かしたものではない。
 pub(crate) fn restore_items(
     trash_paths: &[PathBuf],
     window: Option<isize>,
-) -> Result<(), AppError> {
+) -> (RestoreOutcome, Result<(), AppError>) {
     if trash_paths.is_empty() {
-        return Ok(());
+        return (RestoreOutcome::none(), Ok(()));
     }
     let hwnd = window
         .map(|w| HWND(w as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
 
-    let (matched, missing) = match_recycle_bin_items(trash_paths)?;
-    for child in &matched.items {
-        invoke_undelete(child, hwnd)?;
-    }
+    let (matched, missing) = match match_recycle_bin_items(trash_paths) {
+        Ok(v) => v,
+        Err(e) => return (RestoreOutcome::none(), Err(e)),
+    };
+    let result = (|| {
+        for child in &matched.items {
+            invoke_undelete(child, hwnd)?;
+        }
+        if missing > 0 {
+            return Err(AppError::RestoreFailed(missing));
+        }
+        Ok(())
+    })();
 
-    if missing > 0 {
-        return Err(AppError::RestoreFailed(missing));
+    // **実績は戻り値ではなく実体で測る**（#1765 の恒久削除と同じ理由）。`undelete` は衝突
+    // ダイアログをキャンセルされても `Ok` を返すので、戻り値からは「戻した」と「見送った」を
+    // 区別できない。途中で失敗して打ち切った場合も、そこまでに戻った分はここが拾う。
+    let outcome = probe_restore_outcome(&matched.paths);
+    (outcome, result)
+}
+
+/// 戻ったことを**実際に確かめて**復元の実績を組む（#1784）。
+///
+/// 元の場所へ戻った項目はごみ箱から消えるので、渡された `$R` パスの不在がそのまま実績になる。
+/// **1 件でも確かめられた時点で打ち切る**——記録に要るのは「1 件でも戻ったか」だけで、
+/// ここは項目数ぶん回りうる経路（選択復元は UI スレッドの同期実行）。
+fn probe_restore_outcome(trash_paths: &[PathBuf]) -> RestoreOutcome {
+    for path in trash_paths {
+        // `None`（確認そのものに失敗）も実績に数える。**印は強気に**——「戻ったかもしれない」を
+        // 「何も起きなかった」へ畳むと、直後の `Z` が一つ前の無関係な操作を取り消す（#1764）。
+        if vanished(path, "復元") != Some(false) {
+            return RestoreOutcome::restored();
+        }
     }
-    Ok(())
+    RestoreOutcome::none()
+}
+
+/// この 1 件が**ごみ箱から消えたか**。確認そのものに失敗したら `None`（#1765 / #1784）。
+///
+/// 恒久削除（消えた＝失われた）と復元（消えた＝戻った）で意味は違うが、**見るものは同じ**なので
+/// 規則は 1 か所に置く。`what` はログの文言だけに使う。
+fn vanished(path: &Path, what: &str) -> Option<bool> {
+    match path.try_exists() {
+        Ok(exists) => Some(!exists),
+        Err(e) => {
+            log::warn!(
+                "{what}の実績を確認できませんでした（{}）: {e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// ごみ箱内の選択項目を恒久削除する（IContextMenu の `delete` verb, #1600）。
@@ -120,16 +167,10 @@ fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
     let mut deleted = Vec::new();
     let mut unknown = false;
     for path in paths {
-        match path.try_exists() {
-            Ok(false) => deleted.push(path.clone()),
-            Ok(true) => {}
-            Err(e) => {
-                log::warn!(
-                    "削除の実績を確認できませんでした（{}）: {e}",
-                    path.display()
-                );
-                unknown = true;
-            }
+        match vanished(path, "削除") {
+            Some(true) => deleted.push(path.clone()),
+            Some(false) => {}
+            None => unknown = true,
         }
     }
     DeleteOutcome {
@@ -302,13 +343,31 @@ impl MatchedRecycleBinItems {
 /// 実行する。**1 件の失敗で打ち切らない**——元の場所が失われている項目（削除元のフォルダーごと
 /// 消えている等）は Explorer でも復元できず、そこで止めると後続の復元できる項目まで巻き添えに
 /// なる。失敗件数だけを集めて最後にまとめて返す。
-pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
+///
+/// **実績（[`RestoreOutcome`]）を `Result` と別に返す**（#1784）。この経路は
+/// [`restore_items`] と違いジョブを通るが、`Result` が実変更を表さないのは同じ——このコマンドは
+/// **空のごみ箱でも実行できる**（`needs_recycle_bin`）ので、成功で代用すると 1 件も無いのに
+/// 履歴へ積まれる。
+pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Result<(), AppError>) {
     let hwnd = window
         .map(|w| HWND(w as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
 
+    let children = match enumerate_recycle_bin() {
+        Ok(v) => v,
+        Err(e) => return (RestoreOutcome::none(), Err(e)),
+    };
+
+    let mut outcome = RestoreOutcome::none();
     let mut failed = 0usize;
-    for child in enumerate_recycle_bin()? {
+    for child in children {
+        // 実績を測る材料は **`undelete` の前**に取る。戻った項目はごみ箱から消えるので、後から
+        // 名前空間項目を解決し直しても実体パスは得られない。1 件でも戻ったと分かったら以降は
+        // 取らない——`GetDisplayName` は項目数ぶん効く（実測 8170 件）。
+        let probe = (!outcome.restored_any)
+            .then(|| display_name_os(&child, SIGDN_FILESYSPATH))
+            .flatten()
+            .map(PathBuf::from);
         if let Err(e) = invoke_undelete(&child, hwnd) {
             log::warn!(
                 "restore_all_items: 復元に失敗しました（{}）: {}",
@@ -316,13 +375,19 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> Result<(), AppError> {
                 e
             );
             failed += 1;
+            continue;
+        }
+        if !outcome.restored_any {
+            // 実体で測る（#1765）。実体パスを取れなかった項目だけは `Ok` を代用する——測れない
+            // ことを「何も起きなかった」へ畳まない（#1764 と同じ規則）。
+            outcome.restored_any = probe.is_none_or(|p| vanished(&p, "復元") != Some(false));
         }
     }
 
     if failed > 0 {
-        return Err(AppError::RestoreFailed(failed));
+        return (outcome, Err(AppError::RestoreFailed(failed)));
     }
-    Ok(())
+    (outcome, Ok(()))
 }
 
 /// ごみ箱を空にする（#1326）。
@@ -1004,6 +1069,36 @@ mod probe_tests {
         assert!(partial.deleted_any, "1 件でも消えていれば印は立つ");
     }
 
+    /// 復元の実績も**実体で測る**（#1784）。ごみ箱から消えていれば戻ったということ。
+    ///
+    /// `undelete` は衝突ダイアログをキャンセルされても `Ok` を返すので、戻り値では
+    /// 「戻した」と「見送った」を区別できない。ここを戻り値へ戻す変更は「全部残っている」
+    /// ケースで落ちる。
+    #[test]
+    fn restoring_is_measured_by_the_items_leaving_the_bin() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let gone = dir.path().join("$RGONE.txt");
+        let left = dir.path().join("$RLEFT.txt");
+        std::fs::write(&left, b"x").expect("write");
+
+        assert!(
+            probe_restore_outcome(std::slice::from_ref(&gone)).restored_any,
+            "ごみ箱から消えていれば戻った"
+        );
+        assert!(
+            !probe_restore_outcome(std::slice::from_ref(&left)).restored_any,
+            "全部残っているのはキャンセル——成功が返っていても積んではいけない"
+        );
+        assert!(
+            !probe_restore_outcome(&[]).restored_any,
+            "突き合わせが 0 件なら実績は無い（この呼び出しは何も動かしていない）"
+        );
+        assert!(
+            probe_restore_outcome(&[left, gone]).restored_any,
+            "1 件でも戻っていれば印は立つ"
+        );
+    }
+
     /// 「ごみ箱を空にする」の実績は、**実体が消えたか**で決まる（戻り値では決めない）。
     ///
     /// `SHEmptyRecycleBin` はキャンセルでも `S_OK` を返す（Windows 11 で実測。実機でも、
@@ -1210,8 +1305,15 @@ mod live_shell_tests {
 
         // 復元そのものが効くことは、ここで明示的に確かめておく（`Drop` の側は失敗しても
         // panic できないので、`undelete` が壊れたときに赤くなるのはこの 1 行）。
-        restore_items(&trash_paths, None).expect("元の場所へ戻せる");
+        let (outcome, result) = restore_items(&trash_paths, None);
+        result.expect("元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
+        // 実績が立つこと（#1784）。ここが立たないと履歴に何も積まれず、直後の `Z` が一つ前の
+        // 無関係な操作を取り消す。**実体が戻ったかとは別に測る**——`Ok` は実績を意味しない。
+        assert!(
+            outcome.restored_any,
+            "戻ったのに実績が立っていない（#1784）"
+        );
     }
 
     /// 妥当な UTF-16 でない名前のごみ箱項目でも突き合わせが成立すること（#1785）。
@@ -1263,8 +1365,13 @@ mod live_shell_tests {
 
         // 復元が効くことはここで確かめる。後始末そのものは [`Recycled`] の `Drop` が持つので、
         // 途中の `assert!` で落ちた回もごみ箱に残らない（#1786）。
-        restore_items(&trash_paths, None).expect("元の場所へ戻せる");
+        let (outcome, result) = restore_items(&trash_paths, None);
+        result.expect("元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
+        assert!(
+            outcome.restored_any,
+            "戻ったのに実績が立っていない（#1784）"
+        );
     }
 
     /// **ごみ箱ビューの行のパスから突き合わせが成立すること**（利用者が通る入口, #1785）。
@@ -1324,8 +1431,12 @@ mod live_shell_tests {
 
         // **行のパスをそのまま本番の入口へ渡す**。`handle_restore_items` が選択行から渡すのと
         // 同じ材料で、ここまで通れば残るのは選択の受け渡しだけになる。
-        restore_items(std::slice::from_ref(&row.path), None)
-            .expect("ビューの行から元の場所へ戻せる");
+        let (outcome, result) = restore_items(std::slice::from_ref(&row.path), None);
+        result.expect("ビューの行から元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
+        assert!(
+            outcome.restored_any,
+            "戻ったのに実績が立っていない（#1784）"
+        );
     }
 }

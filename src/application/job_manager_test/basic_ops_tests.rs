@@ -71,6 +71,52 @@ fn create_dir_reports_the_path_the_filesystem_actually_created() {
     assert!(!info.changed_any, "作成は削除を伴わない");
 }
 
+/// 「すべて元に戻す」は**実績を完了通知へ載せる**（#1784）。
+///
+/// この経路は pending 文脈を持たないので、履歴に積むかどうかは完了通知の側が決める。そこで
+/// `success` を実変更の代理にできない——このコマンドは空のごみ箱でも実行でき、`undelete` は
+/// 衝突ダイアログをキャンセルされても `Ok` を返す。**成功したまま実績だけが立たない**回を
+/// ここで固定する。
+#[test]
+fn restore_all_reports_whether_anything_actually_came_back() {
+    for restored in [true, false] {
+        let shell = MockFileSystem::new(vec![]).shell_actionable();
+        let fs = Arc::new(if restored {
+            shell
+        } else {
+            shell.shell_restore_nothing()
+        });
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let service = JobManager::new(notifier.clone());
+
+        service.request_restore_all_items(fs.clone(), None);
+        notifier.wait_for_completion(file_op::RESTORE_ITEMS);
+
+        assert!(
+            fs.get_calls().contains(&CallLog::RestoreAllItems),
+            "restored={restored}: シェルへ届いていない"
+        );
+        let completions = notifier.completions.lock().unwrap();
+        assert!(
+            completions[0].1.is_ok(),
+            "restored={restored}: どちらの回も成功で返る（だから実績が要る）"
+        );
+        let undos = notifier.transfer_undos.lock().unwrap();
+        let info = undos
+            .first()
+            .and_then(|u| u.as_ref())
+            .expect("restored={restored}: 実績が完了通知に載っていない");
+        assert_eq!(
+            info.changed_any, restored,
+            "restored={restored}: 実変更の印が実績と食い違っている"
+        );
+        assert!(
+            info.items.is_empty(),
+            "復元は逆操作を持たない（`Opaque`）ので材料は運ばない"
+        );
+    }
+}
+
 /// 失敗した作成では生成物を載せない（#1412）。載せると、続きの move が存在しない場所へ投げる。
 #[test]
 fn a_failed_create_dir_reports_no_created_item() {
