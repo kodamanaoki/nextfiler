@@ -169,6 +169,7 @@ Delete の `clean` は意味が違い、**出所 FS が 1 つか**だけを表�
 | 一括リネーム | `submit_batch_rename` → `register_forward_batch_rename` | `ForwardBatchRename(PendingBatchRename)` | `build_batch_rename_record` で**実際に改名できた分だけ**を確定（成否を問わない） |
 | 複製（#1427） | `handle_duplicate_name_resolved` → `with_job_manager_history` | `ForwardDuplicate(PendingDuplicate)` | `build_duplicate_record` で**実際に作れた分だけ**を確定（成否を問わない。1 件も無ければ積まない） |
 | フォルダー同期（#940） | `with_job_manager_history(None)` | 登録しない | 履歴に積まない（下記） |
+| ごみ箱の恒久削除 / ごみ箱を空にする（#1600 / #1326） | ジョブを起こさない（同期実行） | なし | 完了通知を通らないので、**呼び出し側が実績を見て**`Opaque` を積む（下記） |
 
 完全削除（`Shift+Delete` / `Shift+D`, #862）は `WritableFileSystem::delete_items_permanently`
 （ローカル FS は `FOF_ALLOWUNDO` を外す）で実行し、ごみ箱内パスが生まれない。`DeleteJob` が
@@ -185,6 +186,39 @@ Undo 可能にするという #541 の柱に反する。取り消せないこと
 削除ジョブは完全削除だけで、通常削除・Undo/Redo 由来の削除・仮想 move の元削除（#597）は
 いずれも pending 文脈を持ち、`apply_completion` が消費するためである。この前提（完全削除だけが
 文脈を持たない）は投入側の `submit_delete` を通すテストで固定してある。
+
+### ジョブを起こさない恒久削除（#1765）
+
+ごみ箱の項目の恒久削除（#1600）と「ごみ箱を空にする」（#1326）は、シェルの API を UI スレッドで
+**同期実行**する。シェルの確認ダイアログがモーダルで出ている間は利用者が他の操作をしないため
+ジョブへ載せていない（載せると確認ダイアログだけが別スレッドから浮く）。その結果、この 2 つは
+完了通知を持たず、記録の規則を持つ `handle_completion` を通らない——`is_recordable_mutation` に
+`DELETE_ITEMS` を足した #1758 の修正はここには効かない。
+
+そこで、呼び出し側（`FileOperationController`）が `UndoController::record_forward_opaque` で
+直接積む。**積むかどうかは戻り値ではなく実績（`DeleteOutcome::deleted_any`）で決める。**
+
+- **どちらも `Result` からはキャンセルを区別できない。** シェルの確認を「いいえ」で閉じても
+  `InvokeCommand` は `Ok` を返し、`SHEmptyRecycleBin` は `S_OK` を返す（いずれも実測）。
+  後者について #1326 は `HRESULT_FROM_WIN32(ERROR_CANCELLED)` が返ると記録しているが、
+  **Windows 11 の現在のシェルでは返らない**（戻り値で判断した版は、実機でキャンセルしただけで
+  `Z` が塞がれた）。返す環境のために分岐自体は残してある。
+- 無条件に積むと、**何も起きていない操作で `Z` が塞がれる**（「取り消せません」と言われるのに、
+  そもそも何もしていない）。積まなければ #1758 と同じ欠陥が残る。だから実績を測る。
+- 実績は**実体で**測る。恒久削除は突き合わせた項目の実体（`$R…`）が消えたかを選択件数ぶん確認
+  する（`InvokeCommand` は同期で、返った時点で消えた項目は既に無い。実測）。「ごみ箱を空にする」は
+  対象を名指しできないので、**実行前にごみ箱の先頭 1 件を標本として控え**、実行後にそれが消えて
+  いるかで決める（元から空なら積まない）。
+- 件数を数える形は取らない。`SHQueryRecycleBin` は実測 8170 件で 400ms 前後、名前空間の全件列挙は
+  さらに重く、ここは UI スレッドだからである（#1571）。**標本 1 件の列挙は件数に依らず定数コスト**
+  （実測 8367 件で初回 32.9ms・以降 0.2ms 未満）。
+- `DeleteOutcome` を `Result` と別枠で返すのは、一部の項目がごみ箱で見つからず `Err` になる
+  ときでも消えた分の実績を届けるため（#1764 と同じ理由）。
+
+`Opaque` を積む条件を「シェルが成功を返したか」に戻す変更は、キャンセルのテスト
+（`a_cancelled_recycle_bin_delete_leaves_the_history_alone` / `emptying_is_measured_by_the_sample_not_by_the_return_value`）
+で落ちる。逆に積むのをやめる変更は記録側のテストで落ちる。**門番は投入側**（実際のコマンド経路）
+にも置いてある。
 
 ### 出所 FS が複数にまたがる削除（#1757）
 
