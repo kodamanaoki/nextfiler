@@ -187,13 +187,23 @@ fn match_recycle_bin_items(
 
 /// 名前空間項目の表示名群が、どの残り対象を指すか（#1785）。シェルを起こさない純粋部分。
 ///
-/// # 同一性は [`path_identity`] へ委ねる
+/// # 生で照合し、駄目なら lossy へ畳んで照合する（2 段）
 ///
-/// Windows のパスは大文字小文字を区別しないので畳む必要があるが、**`to_string_lossy()` を
-/// 挟んではいけない**——未対サロゲートがすべて `U+FFFD` へ潰れ、そこだけが違う 2 つの項目が
-/// 同じキーになる。復元なら別の項目が戻るだけだが、**恒久削除では別の項目を消す**。
-/// `path_identity::same_wide`（`CompareStringOrdinal` の大文字小文字非区別）はコードユニット
-/// 列のまま比べるので、畳みつつ潰さない。
+/// 残り対象の綴りは**入口によって違う**。
+///
+/// - Undo（削除時に捕捉した `$R` パス）は**生の UTF-16 のまま**（#1563）。
+/// - ごみ箱ビュー・その検索結果の行は、`ShellFileSystem` が解析名を `String::from_utf16_lossy`
+///   で組むので**未対サロゲートが `U+FFFD` へ潰れている**。利用者が通る復元・恒久削除の入口は
+///   こちら（`handle_restore_items` / 削除はどちらも選択行のパスを渡す）。
+///
+/// 段 1 は [`path_identity::same_wide`]（`CompareStringOrdinal` の大文字小文字非区別）で
+/// **コードユニット列のまま**比べる。両側が生のときはここで決まるので、未対サロゲートだけが
+/// 違う 2 件を取り違えない。段 2 は両側を lossy へ畳んで比べ、上流で潰れた行パスを拾う。
+/// **段 1 に一致があればそちらが勝つ**ので、生で区別できるものが段 2 に食われることはない。
+///
+/// 段 2 では、未対サロゲートだけが違う 2 件は同じキーになる。これは突き合わせ側では解けない
+/// ——潰しているのは上流で、**ビューの行のパス自体が既に同一**（アプリはその 2 行を区別できて
+/// いない）。根本側は #1789 で別に直す。
 ///
 /// # 名前が取れなかった項目は**何にも一致しない**
 ///
@@ -202,7 +212,7 @@ fn match_recycle_bin_items(
 /// 結び付いて無関係な項目を恒久削除する**。今は空の捕捉が `build_trashed_items` で落ちるので
 /// 残り対象に空は入らないが、その事情はここの外にあるので、この関数自身で塞ぐ。
 ///
-/// [`path_identity`]: crate::infrastructure::path_identity
+/// [`path_identity::same_wide`]: crate::infrastructure::path_identity::same_wide
 fn match_position(
     remaining: &[(Vec<u16>, PathBuf)],
     names: &[Option<std::ffi::OsString>],
@@ -218,9 +228,28 @@ fn match_position(
     if keys.is_empty() {
         return None;
     }
-    remaining
+
+    // 段 1: 生の UTF-16 のまま（潰さない）。
+    let exact = remaining
         .iter()
-        .position(|(t, _)| !t.is_empty() && keys.iter().any(|k| same_wide(t, k)))
+        .position(|(t, _)| !t.is_empty() && keys.iter().any(|k| same_wide(t, k)));
+    if exact.is_some() {
+        return exact;
+    }
+
+    // 段 2: 両側を lossy へ畳む（上流で潰れた行パスのため）。
+    let folded: Vec<String> = keys.iter().map(|k| lossy_key(k)).collect();
+    remaining.iter().position(|(t, _)| {
+        !t.is_empty() && {
+            let t = lossy_key(t);
+            folded.contains(&t)
+        }
+    })
+}
+
+/// [`match_position`] の段 2 用キー。**潰れた綴り同士を突き合わせるためだけ**に使う。
+fn lossy_key(wide: &[u16]) -> String {
+    String::from_utf16_lossy(wide).to_lowercase()
 }
 
 /// 突き合わせで見つかったごみ箱名前空間項目と、**それに対応する実体パス**。
@@ -875,6 +904,39 @@ mod match_tests {
         );
     }
 
+    /// **上流で `U+FFFD` へ潰れた行パスでも見つかる**（利用者が通る入口, #1785）。
+    ///
+    /// ごみ箱ビューの行のパスは `ShellFileSystem` が `String::from_utf16_lossy` で組むので、
+    /// 未対サロゲートは潰れている（実測）。復元も恒久削除もこの行のパスを渡すため、生の
+    /// UTF-16 だけで突き合わせると**主経路が直らない**。根本側は #1789。
+    #[test]
+    fn a_folded_row_path_still_matches() {
+        let raw = lone_surrogate_trash_path(0xD83D);
+        let folded = PathBuf::from(raw.to_string_lossy().into_owned());
+        assert!(
+            folded.to_string_lossy().contains('\u{FFFD}'),
+            "前提: 行のパスは U+FFFD へ潰れている"
+        );
+
+        // 残り対象は潰れた側、シェルの列挙が返すのは生の側。
+        let remaining = remaining_of(std::slice::from_ref(&folded));
+        assert_eq!(match_position(&remaining, &[name_of(&raw), None]), Some(0));
+    }
+
+    /// **段 2（lossy）が段 1（生）の一致を追い越さない。**
+    ///
+    /// 潰れた行と生の行が同じごみ箱に並ぶことはありうる（Undo の捕捉パスとビューの行）。
+    /// 生で名指しできる相手がいるなら、必ずそちらを取る。
+    #[test]
+    fn an_exact_match_wins_over_a_folded_one() {
+        let raw = lone_surrogate_trash_path(0xD83D);
+        let folded = PathBuf::from(raw.to_string_lossy().into_owned());
+        // 潰れた側を先に置く——順に見る実装なら、生を優先しない限り 0 が返る。
+        let remaining = remaining_of(&[folded, raw.clone()]);
+
+        assert_eq!(match_position(&remaining, &[name_of(&raw), None]), Some(1));
+    }
+
     /// 一致しない名前では何も返さない（無関係な項目を掴まない）。
     #[test]
     fn a_different_path_does_not_match() {
@@ -1178,6 +1240,67 @@ mod live_shell_tests {
         assert_eq!(matched.items.len(), 1);
 
         // 後始末。戻せなければごみ箱に残るので、失敗を握り潰さない。
+        restore_items(&trash_paths, None).expect("元の場所へ戻せる");
+        assert!(file.exists(), "復元されていない");
+    }
+
+    /// **ごみ箱ビューの行のパスから突き合わせが成立すること**（利用者が通る入口, #1785）。
+    ///
+    /// 復元（`handle_restore_items`）も恒久削除も、渡すのは選択行のパスである。その行は
+    /// `ShellFileSystem` が組んでおり、解析名を `String::from_utf16_lossy` へ通すので
+    /// **未対サロゲートは `U+FFFD` へ潰れている**（本テストがその前提ごと固定する——潰れ
+    /// なくなれば `folded` の assert が落ちて気づける）。捕捉パス（生の UTF-16）だけを見る
+    /// 実装では、単体テストが緑でも実機のこの入口は直らない。根本側は #1789。
+    #[test]
+    fn a_lone_surrogate_row_from_the_recycle_bin_view_is_matched() {
+        use crate::domain::file_system::collect_directory;
+        use crate::infrastructure::shell_filesystem::ShellFileSystem;
+        use std::os::windows::ffi::OsStringExt;
+
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut wide: Vec<u16> = "nextfiler_surrogate_row_probe.".encode_utf16().collect();
+        wide.push(0xD83D);
+        wide.extend("txt".encode_utf16());
+        let file = dir.path().join(std::ffi::OsString::from_wide(&wide));
+        std::fs::write(&file, b"x").expect("write");
+
+        let trashed = LocalFileSystem::new()
+            .delete_items(std::slice::from_ref(&file), None, None, None, None)
+            .expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trashed.into_iter().map(|t| t.trash).collect();
+        assert_eq!(trash_paths.len(), 1, "ごみ箱内パスを捕捉できていない");
+
+        // ごみ箱ビューと同じ経路で列挙し、送ったばかりの項目の行を拾う。`$R` 名のタグ部分は
+        // 削除ごとに一意なので、利用者のごみ箱の中身に依存しない。
+        let tag: String = trash_paths[0]
+            .file_stem()
+            .expect("$R 名")
+            .to_string_lossy()
+            .into_owned();
+        let rows = collect_directory(&ShellFileSystem::new(), Path::new(RECYCLE_BIN_PARSING_NAME))
+            .expect("ごみ箱を列挙できる");
+        let row = rows
+            .iter()
+            .find(|r| r.path.to_string_lossy().contains(&tag))
+            .unwrap_or_else(|| panic!("送った項目の行が見つからない（tag={tag}）"));
+
+        let folded = row.path.to_string_lossy().contains('\u{FFFD}');
+        assert!(
+            folded,
+            "行のパスが潰れていない（{:?}）——#1789 が直ったなら本テストは段 2 を測れていない",
+            row.path
+        );
+
+        let (matched, missing) =
+            match_recycle_bin_items(std::slice::from_ref(&row.path)).expect("ごみ箱を列挙できる");
+        assert_eq!(
+            missing, 0,
+            "ビューの行から突き合わせできない——復元・恒久削除の主経路が直っていない（#1785）"
+        );
+        assert_eq!(matched.items.len(), 1);
+
+        // 後始末。捕捉した生のパスで戻す（こちらは段 1 で当たる）。
         restore_items(&trash_paths, None).expect("元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
     }
