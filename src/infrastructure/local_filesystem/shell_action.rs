@@ -1227,7 +1227,7 @@ mod live_shell_tests {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
         let _com = ComScope::new();
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = recycle_bin::temp_dir();
         // 拡張子に未対サロゲートを持つ名前（`$R` 名へ引き継がれる唯一の部分）。
         let mut wide: Vec<u16> = "nextfiler_surrogate_probe.".encode_utf16().collect();
         wide.push(0xD83D);
@@ -1235,10 +1235,9 @@ mod live_shell_tests {
         let file = dir.path().join(std::ffi::OsString::from_wide(&wide));
         std::fs::write(&file, b"x").expect("write");
 
-        let trashed = LocalFileSystem::new()
-            .delete_items(std::slice::from_ref(&file), None, None, None, None)
-            .expect("ごみ箱へ送れる");
-        let trash_paths: Vec<PathBuf> = trashed.into_iter().map(|t| t.trash).collect();
+        let (trash, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trash.trash_paths();
         assert_eq!(
             trash_paths.len(),
             1,
@@ -1262,7 +1261,8 @@ mod live_shell_tests {
         );
         assert_eq!(matched.items.len(), 1);
 
-        // 後始末。戻せなければごみ箱に残るので、失敗を握り潰さない。
+        // 復元が効くことはここで確かめる。後始末そのものは [`Recycled`] の `Drop` が持つので、
+        // 途中の `assert!` で落ちた回もごみ箱に残らない（#1786）。
         restore_items(&trash_paths, None).expect("元の場所へ戻せる");
         assert!(file.exists(), "復元されていない");
     }
@@ -1281,17 +1281,16 @@ mod live_shell_tests {
         use std::os::windows::ffi::OsStringExt;
 
         let _com = ComScope::new();
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = recycle_bin::temp_dir();
         let mut wide: Vec<u16> = "nextfiler_surrogate_row_probe.".encode_utf16().collect();
         wide.push(0xD83D);
         wide.extend("txt".encode_utf16());
         let file = dir.path().join(std::ffi::OsString::from_wide(&wide));
         std::fs::write(&file, b"x").expect("write");
 
-        let trashed = LocalFileSystem::new()
-            .delete_items(std::slice::from_ref(&file), None, None, None, None)
-            .expect("ごみ箱へ送れる");
-        let trash_paths: Vec<PathBuf> = trashed.into_iter().map(|t| t.trash).collect();
+        let (trash, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trash.trash_paths();
         assert_eq!(trash_paths.len(), 1, "ごみ箱内パスを捕捉できていない");
 
         // ごみ箱ビューと同じ経路で列挙し、送ったばかりの項目の行を拾う。`$R` 名のタグ部分は
