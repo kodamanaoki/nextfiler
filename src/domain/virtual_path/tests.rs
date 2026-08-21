@@ -3038,6 +3038,53 @@ fn dropbox_input_normalizes_both_spellings_to_the_canonical_url() {
     );
 }
 
+/// **構造の区切りに化ける 3 文字（`%` / `/` / `?`）は名前の中では `%XX` のまま残す**
+/// （PR #1792 レビュー P2）。
+///
+/// 素通しでデコードすると変換が全単射でなくなり、打ち直しが別の場所を指す。Dropbox は
+/// Windows と違ってこれらを名前に置ける（`/` はパス区切りなので実際には現れないが、
+/// 手打ち・貼り付けの URL には現れうる）。
+///
+/// **実クエリの有無の両方で見る**のが要点——クエリが付いていると、裸の `?` は境界が 2 個に
+/// なって割れ方まで変わる。
+#[test]
+fn dropbox_keeps_structural_delimiters_escaped_in_the_displayed_name() {
+    // (名前の正規形, 期待する表示セグメント, その名前が表す実際の文字列)
+    for (encoded_name, displayed_name) in [
+        // `?` … 裸にするとクエリ境界に化ける
+        ("What%3Fnext", "What%3Fnext"),
+        // `/` … 裸にすると存在しない階層が 1 段増える
+        ("a%2Fb", "a%2Fb"),
+        // `%` … 裸にすると後続の 2 桁が別のエスケープとして読み直される（`a%41b` → `aAb`）
+        ("a%2541b", "a%2541b"),
+    ] {
+        for query in ["", "?role=personal"] {
+            let url = format!("https://www.dropbox.com/home/{encoded_name}{query}");
+            let vp = VirtualPath::Dropbox { url: url.clone() };
+            assert_eq!(
+                vp.address_bar_path(),
+                format!("https://www.dropbox.com/home/{displayed_name}{query}"),
+                "表示: {url}"
+            );
+            assert_eq!(
+                VirtualPath::from_string(&vp.address_bar_path()),
+                vp,
+                "表示値を打ち直すと同じ場所へ戻ること: {url}"
+            );
+        }
+    }
+
+    // 日常的に効く側（空白・非 ASCII）は素のまま出る——読みやすさの目的は損なわれない。
+    let ja = VirtualPath::Dropbox {
+        url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E%3Fx".to_string(),
+    };
+    assert_eq!(
+        ja.address_bar_path(),
+        "https://www.dropbox.com/home/日本語%3Fx"
+    );
+    assert_eq!(VirtualPath::from_string(&ja.address_bar_path()), ja);
+}
+
 /// クエリ（`?role=…` / `?preview=…`）は**名前ではない**ので、復号でも正規化でも落とさない。
 ///
 /// 落とすと表示値の打ち直しが別の場所を指す。`search://` の base 退避（#1026）が見ている

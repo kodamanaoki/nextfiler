@@ -417,7 +417,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Archive` | `C:\data.zip\folder\file.txt`（ネイティブ連結） |
 | `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`（parsing name そのまま） |
 | `SharePoint` / `OneDrive` | `https://...`（パスセグメントをデコードした実 URL） |
-| `Dropbox` | `https://www.dropbox.com/home/My Work`（パスセグメントをデコードした実 URL。クエリ `?role=…` / `?preview=…` は保持する。#1779） |
+| `Dropbox` | `https://www.dropbox.com/home/My Work`（パスセグメントをデコードした実 URL。クエリ `?role=…` / `?preview=…` は保持する。名前の中の `%` / `/` / `?` は構造の区切りに化けるため `%25` / `%2F` / `%3F` のまま残す。#1779） |
 | `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
 | `Box` | `Box/Folder1`（パンくず名） |
 | `Sftp` / `Ftp` / `WebDav` | `sftp://alice@example.com:22/home/alice`（`path` はデコード済みなのでそのまま。ユーザーが空なら `user@` を省く） |
