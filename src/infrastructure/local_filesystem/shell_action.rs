@@ -149,13 +149,21 @@ fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
 /// 列挙は先に全件済ませる（#1326）。以前は「対象が揃った時点で `Next` をやめる」形だったが、
 /// `undelete` は列挙中のごみ箱の中身を書き換えるため、列挙子を進めながら復元していた。
 /// 重い `GetDisplayName` はこのループ内なので、早期打ち切りは実質そのまま効く。
+///
+/// # キーは**両側とも生の UTF-16**（#1785）
+///
+/// 以前はここだけ `display_name`（`PWSTR::to_string()` の厳密変換）でキーを作っていた。
+/// 妥当な UTF-16 でない名前（#1563）では変換が失敗し `unwrap_or_default()` で**空文字列**へ
+/// 畳まれるため、生の UTF-16 のまま捕捉されている `trash_paths` 側と一致しない——復元も恒久
+/// 削除も「ごみ箱に見つかりませんでした」で失敗する。実測でも、拡張子に未対サロゲートを持つ
+/// ファイル（`$R` 名は**拡張子だけ**を元の名前から引き継ぐ）で `missing == 1` になった。
 fn match_recycle_bin_items(
     trash_paths: &[PathBuf],
 ) -> Result<(MatchedRecycleBinItems, usize), AppError> {
-    // 残り対象（小文字化した実体パス, 元のパス）。名前空間項目にマッチしたら除去する。
-    let mut remaining: Vec<(String, PathBuf)> = trash_paths
+    // 残り対象（照合キー, 元のパス）。名前空間項目にマッチしたら除去する。
+    let mut remaining: Vec<(Vec<u16>, PathBuf)> = trash_paths
         .iter()
-        .map(|p| (p.to_string_lossy().to_lowercase(), p.clone()))
+        .map(|p| (crate::infrastructure::path_identity::wide(p), p.clone()))
         .collect();
 
     let mut matched = MatchedRecycleBinItems::with_capacity(trash_paths.len());
@@ -165,14 +173,54 @@ fn match_recycle_bin_items(
         }
         // 名前空間項目の実体パスを、捕捉済みの $R パスと突き合わせる。ごみ箱項目は
         // FILESYSPATH と DESKTOPABSOLUTEPARSING のいずれかが実体パスを返すため両方を見る。
-        let fkey = display_name(&child, SIGDN_FILESYSPATH).to_lowercase();
-        let pkey = display_name(&child, SIGDN_DESKTOPABSOLUTEPARSING).to_lowercase();
-        if let Some(pos) = remaining.iter().position(|(t, _)| *t == fkey || *t == pkey) {
+        let names = [
+            display_name_os(&child, SIGDN_FILESYSPATH),
+            display_name_os(&child, SIGDN_DESKTOPABSOLUTEPARSING),
+        ];
+        if let Some(pos) = match_position(&remaining, &names) {
             matched.items.push(child);
             matched.paths.push(remaining.swap_remove(pos).1);
         }
     }
     Ok((matched, remaining.len()))
+}
+
+/// 名前空間項目の表示名群が、どの残り対象を指すか（#1785）。シェルを起こさない純粋部分。
+///
+/// # 同一性は [`path_identity`] へ委ねる
+///
+/// Windows のパスは大文字小文字を区別しないので畳む必要があるが、**`to_string_lossy()` を
+/// 挟んではいけない**——未対サロゲートがすべて `U+FFFD` へ潰れ、そこだけが違う 2 つの項目が
+/// 同じキーになる。復元なら別の項目が戻るだけだが、**恒久削除では別の項目を消す**。
+/// `path_identity::same_wide`（`CompareStringOrdinal` の大文字小文字非区別）はコードユニット
+/// 列のまま比べるので、畳みつつ潰さない。
+///
+/// # 名前が取れなかった項目は**何にも一致しない**
+///
+/// `GetDisplayName` の失敗（`None`）と長さ 0 は、どちらも「この項目を名指しできなかった」で
+/// あって「空という名前」ではない。空同士を一致させると、**名指しできなかった項目同士が
+/// 結び付いて無関係な項目を恒久削除する**。今は空の捕捉が `build_trashed_items` で落ちるので
+/// 残り対象に空は入らないが、その事情はここの外にあるので、この関数自身で塞ぐ。
+///
+/// [`path_identity`]: crate::infrastructure::path_identity
+fn match_position(
+    remaining: &[(Vec<u16>, PathBuf)],
+    names: &[Option<std::ffi::OsString>],
+) -> Option<usize> {
+    use crate::infrastructure::path_identity::{same_wide, wide};
+
+    let keys: Vec<Vec<u16>> = names
+        .iter()
+        .flatten()
+        .map(|n| wide(Path::new(n)))
+        .filter(|k| !k.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    remaining
+        .iter()
+        .position(|(t, _)| !t.is_empty() && keys.iter().any(|k| same_wide(t, k)))
 }
 
 /// 突き合わせで見つかったごみ箱名前空間項目と、**それに対応する実体パス**。
@@ -596,6 +644,11 @@ fn invoke_delete(items: &[IShellItem], hwnd: HWND) -> Result<(), AppError> {
 }
 
 /// IShellItem の表示名を指定 SIGDN 形式で取得する（失敗時は空文字列）。
+/// 表示名を `String` で取る。**ログ等の表示専用**（#1785）。
+///
+/// `PWSTR::to_string()` は厳密な UTF-16 デコードなので、妥当な UTF-16 でない名前（#1563）では
+/// 失敗し、ここで空文字列へ畳まれる——「名前が取れなかった」と区別が付かない。同一性を測る
+/// 用途（突き合わせ・捕捉）には使わず、[`display_name_os`] を通すこと。
 fn display_name(item: &IShellItem, kind: SIGDN) -> String {
     // SAFETY: `item` は有効な IShellItem。GetDisplayName 成功時は CoTaskMemAlloc 確保の
     //         null 終端 UTF-16 を返すため、文字列化後に CoTaskMemFree で解放する。
@@ -615,7 +668,8 @@ fn display_name(item: &IShellItem, kind: SIGDN) -> String {
 ///
 /// [`display_name`] は `String` へ厳密変換するため、**不正なサロゲートを含む名前（#1563）で
 /// 変換が失敗し空文字列へ畳まれる**——「名前が取れなかった」と区別できなくなる。標本化では
-/// その区別が実績の向きを決めるので、こちらは変換で落とさない形にする。
+/// その区別が実績の向きを決め、突き合わせ（[`match_position`]）では**そこが同一性そのもの**
+/// になるので、こちらは変換で落とさない形にする。
 ///
 /// 取れなかった（`GetDisplayName` 自体が失敗した / null）ときだけ `None`。
 fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString> {
@@ -720,6 +774,116 @@ fn shell_execute(
         }
     }
     Ok(())
+}
+
+/// 突き合わせのキーの規則（#1785）。シェルを起こさずに固定できる部分。
+#[cfg(test)]
+mod match_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    /// 指定した未対サロゲートを**拡張子**に持つ `$R` パス。ごみ箱の `$R` 名は元の名前から
+    /// 拡張子だけを引き継ぐので、不正な UTF-16 がここへ入るのはこの形（実測）。
+    /// `lead` を変えると、`to_string_lossy()` を経由する実装では**同じ `U+FFFD` へ潰れて
+    /// 区別できなくなる**別々のパスになる。
+    fn lone_surrogate_trash_path(lead: u16) -> PathBuf {
+        let mut wide: Vec<u16> = r"C:\$Recycle.Bin\S-1-5-21-1\$R056RJY."
+            .encode_utf16()
+            .collect();
+        wide.push(lead);
+        wide.extend("txt".encode_utf16());
+        PathBuf::from(OsString::from_wide(&wide))
+    }
+
+    fn remaining_of(paths: &[PathBuf]) -> Vec<(Vec<u16>, PathBuf)> {
+        paths
+            .iter()
+            .map(|p| (crate::infrastructure::path_identity::wide(p), p.clone()))
+            .collect()
+    }
+
+    fn name_of(path: &Path) -> Option<OsString> {
+        Some(path.as_os_str().to_os_string())
+    }
+
+    /// 妥当な UTF-16 でない名前でも突き合わせが成立する（本 Issue の中核, #1785）。
+    ///
+    /// 修正前はここが `display_name`（`PWSTR::to_string()`）で空文字列へ畳まれ、実機で
+    /// `RestoreFailed` / `RecycleBinDeleteFailed` になっていた。
+    #[test]
+    fn a_lone_surrogate_name_still_matches() {
+        let path = lone_surrogate_trash_path(0xD83D);
+        let remaining = remaining_of(std::slice::from_ref(&path));
+
+        assert_eq!(match_position(&remaining, &[name_of(&path), None]), Some(0));
+        assert_eq!(match_position(&remaining, &[None, name_of(&path)]), Some(0));
+    }
+
+    /// **未対サロゲートだけが違う 2 件を取り違えない。**
+    ///
+    /// `to_string_lossy()` を挟む実装ではどちらも `U+FFFD` へ潰れて同じキーになる。復元なら
+    /// 別の項目が戻るだけだが、恒久削除では**別の項目を消す**。
+    #[test]
+    fn lone_surrogates_stay_distinct() {
+        let a = lone_surrogate_trash_path(0xD800);
+        let b = lone_surrogate_trash_path(0xD801);
+        assert_eq!(
+            a.to_string_lossy(),
+            b.to_string_lossy(),
+            "前提: lossy 変換では区別できない 2 つのパス"
+        );
+        let remaining = remaining_of(&[a.clone(), b.clone()]);
+
+        assert_eq!(match_position(&remaining, &[name_of(&a), None]), Some(0));
+        assert_eq!(match_position(&remaining, &[name_of(&b), None]), Some(1));
+    }
+
+    /// 大文字小文字の綴り揺れは畳む（Windows のパスは大文字小文字を区別しない）。
+    #[test]
+    fn case_is_folded() {
+        let stored = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$R056RJY.TXT");
+        let remaining = remaining_of(std::slice::from_ref(&stored));
+        let seen = PathBuf::from(r"c:\$recycle.bin\s-1-5-21-1\$r056rjy.txt");
+
+        assert_eq!(match_position(&remaining, &[name_of(&seen), None]), Some(0));
+    }
+
+    /// **名指しできなかった項目同士を結び付けない。**
+    ///
+    /// `None`（`GetDisplayName` の失敗）も長さ 0 も「名前が取れなかった」であって「空という
+    /// 名前」ではない。ここを一致させると、無関係な項目を復元・恒久削除する。
+    #[test]
+    fn unnamed_items_match_nothing() {
+        let real = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$R056RJY.txt");
+        let remaining = remaining_of(&[PathBuf::new(), real.clone()]);
+
+        assert_eq!(
+            match_position(&remaining, &[None, None]),
+            None,
+            "取れなかった"
+        );
+        assert_eq!(
+            match_position(&remaining, &[Some(OsString::new()), None]),
+            None,
+            "長さ 0 は名前ではない"
+        );
+        assert_eq!(
+            match_position(&remaining, &[name_of(&real), None]),
+            Some(1),
+            "空の残り対象を飛ばして本来の項目に当たる"
+        );
+    }
+
+    /// 一致しない名前では何も返さない（無関係な項目を掴まない）。
+    #[test]
+    fn a_different_path_does_not_match() {
+        let stored = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$R056RJY.txt");
+        let other = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1\$RZZZZZZZ.txt");
+        let remaining = remaining_of(std::slice::from_ref(&stored));
+
+        assert_eq!(match_position(&remaining, &[name_of(&other), None]), None);
+    }
 }
 
 /// 削除の実績を実体で測る規則のテスト（#1765）。シェルを起こさずに固定できる部分。
@@ -959,6 +1123,59 @@ mod live_shell_tests {
             !verbs.iter().any(|v| v == "rename"),
             "ごみ箱項目に rename verb がある——名前の変更を開く判断を見直すこと（{verbs:?}）"
         );
+
+        // 後始末。戻せなければごみ箱に残るので、失敗を握り潰さない。
+        restore_items(&trash_paths, None).expect("元の場所へ戻せる");
+        assert!(file.exists(), "復元されていない");
+    }
+
+    /// 妥当な UTF-16 でない名前のごみ箱項目でも突き合わせが成立すること（#1785）。
+    ///
+    /// **`$R` 名が元の名前から引き継ぐのは拡張子だけ**なので、不正な UTF-16 がごみ箱内パスへ
+    /// 入るのは拡張子に含まれるときに限られる（本テストがその前提ごと固定する——引き継ぎ方が
+    /// 変われば `has_lone_surrogate` の assert が落ちて気づける）。
+    ///
+    /// 修正前はここが `missing == 1` になり、実機では `RestoreFailed(1)` として利用者に見えた。
+    /// `undelete` は確認ダイアログを出さないので、この経路は自動で実行して確かめられる。
+    #[test]
+    fn an_item_with_a_lone_surrogate_name_is_matched() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let _com = ComScope::new();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        // 拡張子に未対サロゲートを持つ名前（`$R` 名へ引き継がれる唯一の部分）。
+        let mut wide: Vec<u16> = "nextfiler_surrogate_probe.".encode_utf16().collect();
+        wide.push(0xD83D);
+        wide.extend("txt".encode_utf16());
+        let file = dir.path().join(std::ffi::OsString::from_wide(&wide));
+        std::fs::write(&file, b"x").expect("write");
+
+        let trashed = LocalFileSystem::new()
+            .delete_items(std::slice::from_ref(&file), None, None, None, None)
+            .expect("ごみ箱へ送れる");
+        let trash_paths: Vec<PathBuf> = trashed.into_iter().map(|t| t.trash).collect();
+        assert_eq!(
+            trash_paths.len(),
+            1,
+            "ごみ箱内パスを捕捉できていない（#563 の捕捉が壊れると本テストは対象を見失う）"
+        );
+        let has_lone_surrogate = trash_paths[0]
+            .as_os_str()
+            .encode_wide()
+            .any(|c| (0xD800..0xE000).contains(&c));
+        assert!(
+            has_lone_surrogate,
+            "ごみ箱内パスに未対サロゲートが残っていない（{:?}）——\
+             `$R` 名が拡張子を引き継がなくなったなら、本テストは #1785 を測れていない",
+            trash_paths[0]
+        );
+
+        let (matched, missing) = match_recycle_bin_items(&trash_paths).expect("ごみ箱を列挙できる");
+        assert_eq!(
+            missing, 0,
+            "妥当な UTF-16 でない名前の項目が突き合わせで見つからない（#1785）"
+        );
+        assert_eq!(matched.items.len(), 1);
 
         // 後始末。戻せなければごみ箱に残るので、失敗を握り潰さない。
         restore_items(&trash_paths, None).expect("元の場所へ戻せる");

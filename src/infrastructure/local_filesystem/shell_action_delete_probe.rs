@@ -114,11 +114,18 @@ fn answer_confirm_dialog(
 
 /// プローブ用のファイルを 1 つ作ってごみ箱へ送り、`(temp, 元パス, ごみ箱内パス)` を返す。
 fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
-    let dir = tempfile::TempDir::new().expect("temp dir");
-    let file = dir.path().join(format!(
+    recycled_probe_file_named(std::ffi::OsString::from(format!(
         "nextfiler_delete_probe_{tag}_{}.txt",
         std::process::id()
-    ));
+    )))
+}
+
+/// 名前を指定してごみ箱へ送る。妥当な UTF-16 でない名前（#1785）を渡すために分けてある。
+fn recycled_probe_file_named(
+    name: std::ffi::OsString,
+) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let file = dir.path().join(name);
     std::fs::write(&file, b"probe").expect("write");
     let trash: Vec<PathBuf> = LocalFileSystem::new()
         .delete_items(std::slice::from_ref(&file), None, None, None, None)
@@ -198,6 +205,54 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
         !outcome.deleted_any,
         "キャンセルなのに実績が立っている——この印で履歴に積むので、空振りで Z が塞がる"
     );
+
+    // 後始末。残っているはずなので元の場所へ戻す。
+    shell_action::restore_items(&trash, None).expect("元の場所へ戻せる");
+    assert!(file.exists(), "復元されていない");
+}
+
+/// 妥当な UTF-16 でない名前の項目でも、恒久削除が**確認ダイアログまで到達する**（#1785）。
+///
+/// 修正前はここが突き合わせで見つからず、確認すら出ないまま `RecycleBinDeleteFailed(1)` に
+/// なっていた。**押すのは「いいえ」**——確かめたいのは「対象を掴めたか」であって、実際に
+/// 消してしまうと確かめる相手が無くなる。後始末は `undelete` で元の場所へ戻す。
+///
+/// 裏取りの名前照合は ASCII の接頭辞で行う。ダイアログの文言は元の名前（`$I…` 由来）を載せる
+/// ので未対サロゲートを含み、`window_text` の `from_utf16_lossy` を通ると `U+FFFD` へ化ける。
+#[test]
+#[ignore = "実ごみ箱を使い、シェルの確認ダイアログを自動で押す（CI 非対象）"]
+fn delete_probe_lone_surrogate_name_reaches_the_confirmation() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let _com = ComScope::new();
+    // SAFETY: 現在のスレッド ID を取るだけ。
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+
+    // 拡張子に未対サロゲートを持つ名前（`$R` 名が元の名前から引き継ぐのはここだけ）。
+    let prefix = format!("nextfiler_delete_probe_surrogate_{}", std::process::id());
+    let mut wide: Vec<u16> = format!("{prefix}.").encode_utf16().collect();
+    wide.push(0xD83D);
+    wide.extend("txt".encode_utf16());
+    let (_dir, file, trash) = recycled_probe_file_named(std::ffi::OsString::from_wide(&wide));
+
+    let clicker = std::thread::spawn(move || {
+        answer_confirm_dialog(tid, &prefix, false, Duration::from_secs(30))
+    });
+
+    let (outcome, result) = shell_action::delete_recycle_bin_items(&trash, None);
+    let clicked = clicker.join().expect("clicker");
+
+    println!("clicked: {clicked:?}");
+    println!("result: {result:?} / outcome: {outcome:?}");
+    assert!(
+        clicked.is_some(),
+        "確認ダイアログが出ていない——突き合わせで対象を掴めていない可能性（#1785）"
+    );
+    assert!(
+        result.is_ok(),
+        "妥当な UTF-16 でない名前の項目が見つからなかった（#1785）: {result:?}"
+    );
+    assert!(!outcome.deleted_any, "キャンセルなのに実績が立っている");
 
     // 後始末。残っているはずなので元の場所へ戻す。
     shell_action::restore_items(&trash, None).expect("元の場所へ戻せる");
