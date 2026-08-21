@@ -775,8 +775,9 @@ impl DirectoryListingController {
         };
 
         // 「まだ尋ねていない」と「尋ねた答えが違った」で文言を変える。同じ文言のまま出し直すと、
-        // 入力が届いていないのか間違っていたのかを区別できない。
-        let retry = matches!(error, AppError::ArchivePasswordIncorrect(_));
+        // 入力が届いていないのか間違っていたのかを区別できない。判定は呼び出し元と同じく
+        // [`AppError::root_cause`] 越しに行う（#1802。片方だけ剥がすと文言が入れ替わる）。
+        let retry = matches!(error.root_cause(), AppError::ArchivePasswordIncorrect(_));
         if retry {
             state.services.archive_password.set(&archive, None);
         }
@@ -873,17 +874,24 @@ impl DirectoryListingController {
             // 開こうとした結果が届く唯一の合流点**なので、プロンプトを出して開き直す。
             // provider 側で尋ねないのはこの経路があるからで、あちらで尋ねるとプレビューや
             // 内容検索の走査からもモーダルが飛び出す。
-            Err(
-                ref e @ (AppError::ArchivePasswordRequired(_)
-                | AppError::ArchivePasswordIncorrect(_)),
-            ) if Self::ask_and_retry_with_password(
-                state,
-                window,
-                pane_idx,
-                tab_idx,
-                &requested_path,
-                e,
-            ) =>
+            //
+            // 判定は [`AppError::root_cause`] 越しに行う（#1802）。前回終了時に開いていた
+            // 書庫内のタブは、FS を解決できないまま復元されうる——ネストした内側書庫は外側の
+            // 鍵が要るので `resolve` の時点で `ArchivePasswordRequired` になり、それが埋め草
+            // （`UnresolvedFileSystem`）に包まれて届く。包んだまま照合すると**鍵を尋ねずに
+            // エラーで終わる**。
+            Err(ref e)
+                if matches!(
+                    e.root_cause(),
+                    AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_)
+                ) && Self::ask_and_retry_with_password(
+                    state,
+                    window,
+                    pane_idx,
+                    tab_idx,
+                    &requested_path,
+                    e,
+                ) =>
             {
                 return;
             }
@@ -1995,6 +2003,45 @@ mod tests {
             !errors.contains(&reported),
             "尋ね直せたのに元の失敗をそのまま報告している: {errors:?}"
         );
+    }
+
+    /// **解決できないまま復元されたタブから届いた失敗でも尋ねる**（#1802）。
+    ///
+    /// 前回終了時に書庫の中を開いていたタブは、FS を解決できないまま復元されうる——ネストした
+    /// 内側書庫は外側の鍵が要るので `resolve` の時点で `ArchivePasswordRequired` になり、それが
+    /// 埋め草（`UnresolvedFileSystem`）に包まれて届く。**包みはバリアントで振り分ける判定を
+    /// 素通りさせる**ので、剥がさずに照合すると鍵を尋ねずにエラーで終わる。
+    ///
+    /// 「再入力」の出し分けも同じ包み越しで決まることを、鍵違いの側で一緒に固定する（片方だけ
+    /// 剥がすと文言が入れ替わる）。
+    #[test]
+    fn a_wrapped_password_failure_still_prompts() {
+        for (inner, expect_retry, stored_before) in [
+            (
+                AppError::ArchivePasswordRequired("secret.7z".to_string()),
+                false,
+                None,
+            ),
+            (
+                AppError::ArchivePasswordIncorrect("secret.7z".to_string()),
+                true,
+                Some("wrong"),
+            ),
+        ] {
+            let wrapped = AppError::Unresolved(Arc::new(inner));
+            let (asked, stored, _) = complete_with(wrapped, stored_before);
+
+            assert_eq!(
+                asked,
+                vec![("secret.7z".to_string(), expect_retry)],
+                "包まれた失敗で尋ねられていない（または初回/再入力の出し分けが逆）"
+            );
+            assert_eq!(
+                stored,
+                Some("hunter2".to_string()),
+                "入力された鍵が預かられていない"
+            );
+        }
     }
 
     /// **失敗したタブがアクティブでなければ尋ねない**（PR#1649 レビュー P2）。
