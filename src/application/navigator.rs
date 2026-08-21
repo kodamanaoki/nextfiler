@@ -2045,6 +2045,14 @@ mod tests {
     /// 前回終了時に開いていた場所を開始パスにしてタブを作る（`left_tabs` の復元と同じ形）。
     /// 認証も接続プロファイルも無い状態なので、クラウド／接続型はすべて解決に失敗する。
     fn restored_tab(start: VirtualPath, local_fs: Arc<dyn FileSystem>) -> Navigator {
+        restored_tab_with(start, local_fs, vec![])
+    }
+
+    fn restored_tab_with(
+        start: VirtualPath,
+        local_fs: Arc<dyn FileSystem>,
+        providers: Vec<Arc<dyn ArchiveProvider>>,
+    ) -> Navigator {
         Navigator::new(
             local_fs.clone(),
             local_fs,
@@ -2055,7 +2063,7 @@ mod tests {
             WebDavConnections::for_test(),
             S3Connections::for_test(),
             Box::new(MockFactory),
-            vec![],
+            providers,
             start,
         )
     }
@@ -2175,14 +2183,31 @@ mod tests {
         );
     }
 
-    /// 引き直すのは**未解決のときだけ**。解決済みの FS を毎回引き直すと、アーカイブは
-    /// 現在地を見る再利用条件（#1199）へ `resolve_initial`（現在地を渡さない）で入ることに
-    /// なり、再列挙のたびに FS が作り直される。
+    /// 引き直すのは**未解決のときだけ**。
+    ///
+    /// **アーカイブで見る。** ローカルは `LocalSchemeProvider` が同じ `Arc` を返すので、
+    /// 毎回引き直しても同一性が保たれてしまい、この規則を測れない（門番として素通しする）。
+    /// アーカイブは「現在地が同じアーカイブなら作り直さない」再利用条件を持つ一方、
+    /// `resolve_initial` は現在地を渡さない（#1199）ので**必ず開き直しになる**——解決済みの
+    /// FS まで引き直す実装だと、再列挙のたびに書庫を開き直すことになる。
     #[test]
     fn refreshing_keeps_a_resolved_filesystem_as_is() {
-        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
-        let nav = make_navigator(local_fs, "C:\\test", vec![]);
+        let local_fs: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
+        let start = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
+            internal_path: PathBuf::new(),
+        };
+        let nav = restored_tab_with(
+            start,
+            local_fs,
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
+        );
         let held = nav.get_current_fs();
+        assert!(
+            held.unresolved_cause().is_none(),
+            "前提: アーカイブは解決できている"
+        );
 
         assert!(
             Arc::ptr_eq(&nav.prepare_refresh().fs, &held),
