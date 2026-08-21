@@ -374,6 +374,20 @@ impl VirtualPathDisplay for VirtualPath {
             // 暗黙の書き換えもここで消える。格納値（`from_string` が決める綴り）と表示を
             // 1 対 1 にするのが目的なので、表示側だけが勝手に整えてはいけない。
             Self::SharePoint { url } | Self::OneDrive { url } => {
+                // 共有リンク（`/:f:/s/…`・`1drv.ms/…`）だけは**何も変換せず生のまま出す**
+                // （PR #1797 レビュー P2）。`from_string` はこれらを
+                // `normalize_https_url_for_input` に通さず**貼られた綴りのまま格納する**
+                // （通すと `:f:` が `%3Af%3A` に壊れて共有リンクと判別できなくなる）。
+                // 入力側が恒等写像なのだから、対になる表示側も恒等写像でなければ往復しない
+                // ——3 文字を戻すだけでは足りず、`A%23B` が `A#B` として表示され、打ち直すと
+                // 別の値になる（さらに URL として読み直すと `#` がフラグメント境界になり
+                // `?e=` トークンがクエリでなくなる）。
+                //
+                // 復号で失うものも無い。共有リンクの末尾は不透明なトークン（`Ec12345`）で、
+                // 人間可読なフォルダー名ではないため、読みやすさの目的がそもそも無い。
+                if Self::is_sharepoint_sharing_url(url) {
+                    return url.clone();
+                }
                 super::url_normalizer::decode_https_url_path_for_display(url)
             }
             // Dropbox も SharePoint / OneDrive と同じく**セグメントを復号して**表示する（#1779）。

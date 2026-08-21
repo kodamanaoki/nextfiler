@@ -3192,6 +3192,8 @@ fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_n
 /// **共有リンクはトークンをクエリに持つ**（`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）ので、
 /// 表示値を打ち直すとトークンを失ったリンクになる。共有リンクは `from_string` の正規化を
 /// 飛ばして生のまま格納される（`:f:` を壊さないため）ので、**表示だけが往復を壊していた**。
+/// 共有リンクの表示が復号もしない（恒等写像である）ことは
+/// [`sharepoint_sharing_links_are_displayed_verbatim`] が対で縛る。
 ///
 /// すべて `from_string` から作る＝**到達しうる格納値だけを見る**。ライブラリ配下の
 /// SharePoint URL は `from_string` の時点でクエリが落ちるため、そもそもこの形にならない。
@@ -3224,6 +3226,49 @@ fn onedrive_and_sharepoint_keep_the_query_string_through_display_and_input() {
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(vp.address_bar_path(), display, "アドレスバー表示: {url}");
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
+/// **共有リンクは表示も恒等写像**（PR #1797 レビュー P2）。
+///
+/// `from_string` は共有リンク（`/:f:/s/…`・`/:f:/g/…`・`1drv.ms/…`）を
+/// `normalize_https_url_for_input` に通さず**貼られた綴りのまま格納する**——通すと `:f:` が
+/// `%3Af%3A` に壊れ、以後 `is_sharepoint_sharing_url` が判別できなくなるため。
+///
+/// **入力側が恒等写像なら、対になる表示側も恒等写像でなければ往復しない。** 構造の 3 文字
+/// （`%` / `/` / `?`）を戻すだけでは足りず、`A%23B` が `A#B` として表示され、無変更 Enter で
+/// 別の値になる（さらに URL として読み直すと `#` がフラグメント境界になり `?e=` トークンが
+/// クエリでなくなる）。**符号化済みの通常文字を含む共有リンクでしか露見しない**ので、
+/// トークンだけの共有リンクを見るテストでは検出できない。
+///
+/// 復号で失うものは無い——共有リンクの末尾は不透明なトークンで、人間可読な名前ではない。
+#[test]
+fn sharepoint_sharing_links_are_displayed_verbatim() {
+    for url in [
+        // `%23`（`#`）… 裸にするとフラグメント境界に化ける
+        "https://contoso.sharepoint.com/:f:/s/Team/A%23B?e=abcd",
+        // `%20`（空白）… 構造文字ではないが、裸にすると格納値と綴りが変わる
+        "https://contoso.sharepoint.com/:f:/s/Team/A%20B?e=abcd",
+        // 非 ASCII も同じ。読みやすさより往復を優先する枝。
+        "https://contoso.sharepoint.com/:f:/s/Team/%E6%97%A5%E6%9C%AC%E8%AA%9E?e=abcd",
+        // クエリ無しの共有リンク。
+        "https://contoso.sharepoint.com/:f:/s/Team/A%23B",
+        // `/:f:/g/` 形式（個人共有）も同じ枝。
+        "https://contoso-my.sharepoint.com/:f:/g/personal/u/A%23B?e=abcd",
+        // 短縮共有リンク。
+        "https://1drv.ms/f/A%20B?e=xyz",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(
+            vp.address_bar_path(),
+            url,
+            "共有リンクは生のまま表示する: {url}"
+        );
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
