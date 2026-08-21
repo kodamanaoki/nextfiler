@@ -139,7 +139,7 @@ pub fn file_preview_url(item_url: &str) -> String {
 /// そのものなので、`/home` 配下でない URL（共有リンク `…/scl/fi/…` など）を渡すと
 /// `files/list_folder` が**アカウントのルート**を列挙し、貼った場所と中身が食い違った。
 ///
-/// 入口（[`VirtualPath::from_string`](crate::domain::VirtualPath::from_string)）が `/home`
+/// 入口（[`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)）が `/home`
 /// 配下だけを `VirtualPath::Dropbox` にするようになったので、ここへ非 `/home` が届く経路は
 /// もう無い。それでも `Result` にするのは、**同じ握り潰しを二度と作らない**ため——
 /// 呼び出し側に判別する材料が無いことが欠陥の根だった。

@@ -281,6 +281,28 @@ mod tests {
         ));
     }
 
+    /// **Dropbox の共有リンクは遷移対象にしない**（#1800）。
+    ///
+    /// `.url` に保存された共有リンクはアドレスバーへ貼るのと同じ経路に入るので、受けていた頃は
+    /// 「リンク先のフォルダーへ遷移した」ように見えて中身はアカウントのルートだった。ここで
+    /// `None` を返すと `ShortcutResolveJob` は `Unresolved` のまま `.url` をシェルへ委譲する
+    /// ——つまり**ブラウザーで共有リンクが開く**。SharePoint / OneDrive の共有リンクが遷移
+    /// 対象なのは、そちらに解決経路（`list_sharing_url`）があるから。
+    #[test]
+    fn rejects_dropbox_sharing_links() {
+        for url in [
+            "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k&dl=0",
+            "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
+            "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+        ] {
+            assert_eq!(
+                cloud_location_for_url(url),
+                None,
+                "共有リンクは遷移させずブラウザーへ落とすこと: {url}"
+            );
+        }
+    }
+
     /// 一般 Web URL は遷移対象にしない（従来どおりブラウザーで開く）。
     #[test]
     fn rejects_generic_web_urls() {

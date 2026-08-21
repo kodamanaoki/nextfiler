@@ -46,7 +46,7 @@ pub(crate) const DROPBOX_HOST_URL: &str = "https://www.dropbox.com";
 /// Dropbox のルート（アカウント直下）を表す Web URL。
 ///
 /// **Dropbox でブラウズできる場所は、この綴りとその配下だけ**（#1800）。入口の判定
-/// （[`parser`]）・ルート判定と親子の組み立て（[`ops`]）・API パスへの変換
+/// （`parser`）・ルート判定と親子の組み立て（`ops`）・API パスへの変換
 /// （[`url_to_api_path`](crate::infrastructure::dropbox_filesystem::models::url_to_api_path)）が
 /// **同じ 1 つの綴り**を見るための単一定義。ここが割れると、入口が受けた場所を FS が
 /// 剥がせず——あるいはその逆に——**表示している場所と中身が食い違う**。
