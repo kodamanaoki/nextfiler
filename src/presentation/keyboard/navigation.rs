@@ -760,11 +760,28 @@ impl KeyboardHandler {
                     } else {
                         let path_buf = PathBuf::from(&target_path);
                         if path_buf.is_relative() {
-                            state.ui.pane_manager.panes[active_idx]
+                            let name = path_buf.to_string_lossy().into_owned();
+                            let joined = state.ui.pane_manager.panes[active_idx]
                                 .active_tab()
                                 .navigator
                                 .get_current_path()
-                                .join(&path_buf.to_string_lossy())
+                                .join(&name);
+                            // 配下を持たない場所（不透明な共有リンク、#1808）へは名前で子を
+                            // 作れない。素通しすると「別の共有 URL」ができ、FS がそれを
+                            // `/shares/{id}` として解決しにいく——利用者には綴りを直しても
+                            // 直らない失敗として届く。ここで名指しして止める。
+                            let Some(joined) = joined else {
+                                NavigationController::show_navigation_error(
+                                    state,
+                                    window,
+                                    &crate::domain::error::AppError::SharingLinkHasNoChildren(name),
+                                );
+                                // エラーで止めた後はペインへフォーカスを戻す（上の UNC の
+                                // 「共有名なし」と同じ形）。
+                                LayoutController::restore_active_pane_focus(state);
+                                return Some(LRESULT(0));
+                            };
+                            joined
                         } else {
                             candidate
                         }

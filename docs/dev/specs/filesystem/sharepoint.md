@@ -149,8 +149,8 @@ VirtualPath::parse_sharepoint_url_parts(&url)
 | 操作 | 動作 |
 | --- | --- |
 | `to_canonical_url()` | url フィールドをそのまま返す（`https://` が正規 URL） |
-| `parent()` | ライブラリルートなら `None`、それ以外は URL の末尾セグメントを除去 |
-| `join(child)` | URL 末尾に `/{child}` を追加 |
+| `parent()` | ライブラリルートなら `None`、それ以外は URL の末尾セグメントを除去。**共有リンクは `None`**（不透明な locator に上位階層は無い、#1796） |
+| `join(child)` | URL 末尾に `/{child}` を追加。**共有リンクは `None`**（不透明な locator に配下は無い、#1808） |
 | `file_name()` | URL の最後のパスセグメントを返す |
 | `normalize()` | URL 内の item_path 部分の `.` / `..` を解決 |
 

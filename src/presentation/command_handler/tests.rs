@@ -1063,7 +1063,8 @@ fn one_difference(setup: &TestSetup) -> SyncScan {
             source: Some(
                 setup.state.ui.pane_manager.panes[0]
                     .get_current_path()
-                    .join("a.txt"),
+                    .join("a.txt")
+                    .expect("配下を持つ場所"),
             ),
             target: None,
             target_parent,
@@ -2503,7 +2504,7 @@ fn opening_a_cloud_search_hit_navigates_to_the_row_location() {
     );
     assert_ne!(
         requested,
-        base.join("Hit"),
+        base.join("Hit").expect("配下を持つ場所"),
         "基点への連結（`Search::join`）に落ちている"
     );
 }
@@ -2664,8 +2665,9 @@ fn open_synthetic_row(case: &SyntheticListingCase, entry: OpenEntry) -> VirtualP
 fn every_entry_opens_the_row_location_in_a_synthetic_listing() {
     for case in SYNTHETIC_LISTINGS {
         let expected = VirtualPath::from_string(case.row_path);
-        let joined =
-            VirtualPath::Physical(std::path::PathBuf::from(case.current)).join(case.row_name);
+        let joined = VirtualPath::Physical(std::path::PathBuf::from(case.current))
+            .join(case.row_name)
+            .expect("配下を持つ場所");
 
         let mut opened = Vec::new();
         for entry in [

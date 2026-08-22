@@ -766,7 +766,12 @@ mod tests {
             with_listing
                 .get(Path::new("/remote/a.txt"))
                 .map(String::as_str),
-            Some(sftp.join("a.txt").to_canonical_url().as_str())
+            Some(
+                sftp.join("a.txt")
+                    .expect("配下を持つ場所")
+                    .to_canonical_url()
+                    .as_str()
+            )
         );
         let without_listing = source_keys(None, [(Path::new("/remote/a.txt"), "a.txt")]);
         assert!(

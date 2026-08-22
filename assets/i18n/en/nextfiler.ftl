@@ -565,6 +565,7 @@ error-invalid-path = Invalid path: {$message}
 error-invalid-path-title = Invalid path
 error-unsupported-scheme = This scheme is not supported: {$scheme}
 error-unsupported-url = This URL cannot be opened: {$url}
+error-sharing-link-no-children = Items under a sharing link cannot be addressed by name. Open the sharing link first, then pick the item from the listing: {$name}
 error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}
 error-authentication-cancelled = Authentication cancelled.

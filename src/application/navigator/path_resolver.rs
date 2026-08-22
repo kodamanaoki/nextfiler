@@ -161,7 +161,8 @@ mod tests {
             ),
         ] {
             let base = VirtualPath::from_string(base_url);
-            let navigated = PathResolver::normalize(&base, base.join("a.txt"));
+            let navigated =
+                PathResolver::normalize(&base, base.join("a.txt").expect("配下を持つ場所"));
             assert_eq!(
                 navigated.to_canonical_url(),
                 navigated_url,

@@ -631,7 +631,7 @@ impl NavigationController {
         }
     }
 
-    fn show_navigation_error(state: &mut WindowState, window: HWND, error: &AppError) {
+    pub(crate) fn show_navigation_error(state: &mut WindowState, window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
         crate::presentation::error_notification::ErrorPresenter::notify(
             state.services.dialog_service.as_ref(),

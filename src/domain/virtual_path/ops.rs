@@ -48,8 +48,8 @@ pub trait VirtualPathOps {
     /// この場所自体が「ルート」か（＝項目として転送・改名の対象にできないか）を判定する。
     fn is_root_location(&self) -> bool;
 
-    /// 子パスを結合する
-    fn join(&self, child: &str) -> VirtualPath;
+    /// 子パスを結合する。**配下を持たない場所では `None`**（不透明な共有リンク、#1808）。
+    fn join(&self, child: &str) -> Option<VirtualPath>;
 
     /// ファイル名（ディレクトリ名）を取得する
     fn file_name(&self) -> Option<String>;
@@ -430,8 +430,31 @@ impl VirtualPathOps for VirtualPath {
         }
     }
 
-    fn join(&self, child: &str) -> VirtualPath {
-        match self {
+    fn join(&self, child: &str) -> Option<VirtualPath> {
+        // 共有リンクに**配下は無い**（#1808）。`/:f:/s/Team/Ec12345?e=…` は不透明な locator
+        // であって、子を連結できるパス URL ではない。下の 3 枝（SharePoint / OneDrive /
+        // Dropbox）はこれをパス URL として扱うので、素通しすると
+        // `…/Ec12345/a.txt?e=abcd`——**綴りは整っているのに解決できない値**——を作る。
+        // しかもその値は `is_sharepoint_sharing_url` の判定に一致し続けるため、FS は
+        // 解決済みの item ではなく「別の共有 URL」として `/shares/{id}` へ投げる。
+        //
+        // **トークンを落とす形にしてはいけない。** 判定が偽になり、解決できない URL が
+        // 「解決できる通常の項目パス」として API へ行く——いまより悪くなる。直しは綴りを
+        // 変えることではなく、**綴りを作らないこと**。
+        //
+        // 先に canonical な item へ解決してから連結する、という形も採れない。一覧が成功した
+        // タブのパスは `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、ここへ
+        // 共有リンクが来るのは**一覧が成功していないとき**だけ——`resolve_canonical_path` の
+        // キャッシュを埋めるのは `list_sharing_url` だけなので、そのとき解決材料は無い。
+        //
+        // `parent()` が同じ理由で `None` を返すのと対（#1796）。一覧の行から子を導く経路は
+        // `None` を「行のパスが正」で吸収する（`child_for_listing_item` /
+        // `child_location_of`）——共有リンク経由の一覧の行は Graph の `webUrl` を持っており、
+        // それ自体が完全なロケーションになっている。
+        if self.is_opaque_sharing_location() {
+            return None;
+        }
+        Some(match self {
             Self::Physical(p) => Self::Physical(p.join(child)),
             Self::Archive {
                 archive_path,
@@ -533,14 +556,15 @@ impl VirtualPathOps for VirtualPath {
                     secure: *secure,
                 }
             }
-            // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）
-            Self::Search { base, .. } => base.join(child),
+            // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）。基点が
+            // 配下を持たない場所（共有リンク）なら、そちらの `None` がそのまま伝わる。
+            Self::Search { base, .. } => return base.join(child),
             // タグ集約に「配下」は無い。並ぶ項目は**あらゆる場所の実体**で、行の
             // `item.path` 自体が完全なロケーションなので、名前を連ねるのではなく
             // そのまま復元する（`is_synthetic_listing` が正規 URL の導出をここへ
             // 落とさないようにしてあるが、`join` 単体で呼ばれても壊れない形にしておく）。
             Self::TagQuery { .. } => VirtualPath::from_string(child),
-        }
+        })
     }
 
     fn file_name(&self) -> Option<String> {

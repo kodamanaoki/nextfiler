@@ -162,6 +162,21 @@ pub enum AppError {
     #[error("Unsupported URL: {0}")]
     UnsupportedUrl(String),
 
+    /// 不透明な共有リンク（`/:f:/s/…` / `/:f:/g/…` / `1drv.ms/…`）の配下を、**名前で**
+    /// 指そうとした（#1808）。`0` は入力された子の綴り。
+    ///
+    /// 共有リンクは「その 1 個の項目への locator」であって、子を連結できるパス URL では
+    /// ない。連結した値は綴りが何であれ共有リンクと判定され続けるため、FS は解決済みの
+    /// item ではなく**「別の共有 URL」**として `/shares/{id}` へ投げる（`parent()` が
+    /// `None` を返すのと対、#1796）。
+    ///
+    /// [`AppError::UnsupportedUrl`] や [`AppError::PathNotFound`] と分けるのは、**利用者の
+    /// 次の一手が違う**から。URL や名前の綴りが悪いのではないので、打ち直しても直らない。
+    /// 案内すべきは「共有リンクをまず開いて、一覧から項目を選ぶ」——一覧の行は Graph の
+    /// `webUrl` を持っており、そこからなら配下へ入れる。
+    #[error("Sharing links have no addressable children: {0}")]
+    SharingLinkHasNoChildren(String),
+
     #[error("Invalid file name: {0}")]
     InvalidFileName(String),
 
@@ -562,6 +577,7 @@ impl AppError {
             AppError::InvalidPath(_) => "error-invalid-path",
             AppError::UnsupportedScheme(_) => "error-unsupported-scheme",
             AppError::UnsupportedUrl(_) => "error-unsupported-url",
+            AppError::SharingLinkHasNoChildren(_) => "error-sharing-link-no-children",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
@@ -638,6 +654,7 @@ impl AppError {
             AppError::InvalidPath(p) => vec![("message", p.clone())],
             AppError::UnsupportedScheme(scheme) => vec![("scheme", scheme.clone().into())],
             AppError::UnsupportedUrl(url) => vec![("url", url.clone().into())],
+            AppError::SharingLinkHasNoChildren(name) => vec![("name", name.clone().into())],
             AppError::InvalidFileName(n) => vec![("name", n.clone().into())],
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],

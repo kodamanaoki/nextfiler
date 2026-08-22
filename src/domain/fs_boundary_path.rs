@@ -66,8 +66,13 @@ fn is_https_url(s: &str) -> bool {
 /// ただし**ここへクエリが届く入口は限られる**。ペインの現在パスはナビゲーションのたびに
 /// `PathResolver::normalize()` を通り、非トークンのクエリはそこで落ちる（#1795 の意図した
 /// 非対称）。届くのは共有リンク（トークンは保持される）とタブ復元（`left_tabs` は
-/// `from_string` だけで normalize を通さない）の 2 経路で、前者は綴りが正しくなってもまだ
-/// 解決可能なロケーションにならない（#1808）。ここで直すのは「境界の綴りとして正しい形」。
+/// `from_string` だけで normalize を通さない）の 2 経路。ここで定めるのは「境界の綴りとして
+/// 正しい形」だけで、**その綴りが解決可能なロケーションかは別の話**——共有リンクの配下は
+/// 綴りが正しくても解決できない。ロケーションとしての子はドメイン側の [`VirtualPath::join`]
+/// が `None` を返して作らせない（#1808）。ここへ共有リンクが来るのは、それを通らない経路
+/// （カレント自身を境界パスとして渡す `create_dir` など）で、その先は FS が失敗を返す。
+///
+/// [`VirtualPath::join`]: crate::domain::virtual_path::VirtualPath::join
 ///
 /// [`resolve_unique_name`]: crate::application::unique_name::resolve_unique_name
 pub fn join_child(dir: &Path, name: &str) -> PathBuf {

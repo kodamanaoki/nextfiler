@@ -146,8 +146,8 @@ SharePoint (`VirtualPath::SharePoint`) との違い: SharePoint はパーセン�
 | --- | --- |
 | `to_canonical_url()` | `url` フィールドをそのまま返す（`https://` が正規 URL） |
 | `address_bar_path()` | URL のパスセグメントをデコードして人が読みやすい形式にする |
-| `parent()` | URL の末尾セグメントを除去。`url_prefix` と一致したらドライブルートの親として `None` を返す |
-| `join(child)` | `child` をパーセントエンコードして URL 末尾に `/{encoded_child}` を追加 |
+| `parent()` | URL の末尾セグメントを除去。`url_prefix` と一致したらドライブルートの親として `None` を返す。**共有リンクは `None`**（不透明な locator に上位階層は無い、#1796） |
+| `join(child)` | `child` をパーセントエンコードして URL 末尾に `/{encoded_child}` を追加。**共有リンクは `None`**（不透明な locator に配下は無い、#1808） |
 | `file_name()` | URL の最後のパスセグメント（デコード済み）を返す |
 
 ---

@@ -327,6 +327,7 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
 | `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダーへ |
 | `Shell(...)` | `None` — ナビゲーション最上位 |
+| `SharePoint` / `OneDrive`（共有リンク） | `None` — 不透明な locator に上位階層は無い（#1796） |
 | `SharePoint { ライブラリルート }` | `None` |
 | `OneDrive { Consumer の 1 セグメント以下 }` | `None` |
 | `OneDrive { Business の 3 セグメント以下 }` | `None` |
@@ -346,16 +347,20 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 属するので、その手前で判定して `wsl://` へ繋ぐ（判定は `virtual_path/wsl.rs` の
 `is_wsl_distro_root`。`\\wsl.localhost\` と旧来の `\\wsl$\` の双方を大小無視で受理する）。
 
-### `join(child: &str) -> VirtualPath`
+### `join(child: &str) -> Option<VirtualPath>`
 
 `child` はデコード済みファイル名（例: `"Shared Documents"`）を受け取る。
+
+**配下を持たない場所では `None`**（#1808）。当てはまるのは不透明な共有リンク
+（`is_opaque_sharing_location()`）で、`parent()` が `None` を返すのと対（#1796）。
 
 | パス | 処理 |
 |------|------|
 | `Physical` | `path.join(child)` |
 | `Archive` | `internal_path.join(child)` |
 | `Shell` | `format!("{}\\{}", s, child)` |
-| `SharePoint` / `OneDrive` / `Dropbox` | `child` をエンコードして `"{url}/{encoded}"` |
+| `SharePoint` / `OneDrive`（共有リンク） | `None` — 不透明な locator に配下は無い（#1808） |
+| `SharePoint` / `OneDrive` / `Dropbox` | `child` をエンコードして本体へ足し、クエリを末尾へ付け直す（#1795） |
 | `GoogleDrive` / `Box` | `(child, "")` をセグメント末尾に push。この経路の `child` は**表示名ではなく file_id**（表示名付きで辿るには `google_drive_child()` / `box_child()` / `id_based_child()` を使う） |
 | `Sftp` / `Ftp` / `WebDav` | `path` の末尾 `/` を落として `"{base}/{child}"`。`path` はデコード済みで保持するためエンコードしない |
 | `Search` | `base.join(child)` — 検索結果内の子は `base` 配下の実体を指す（検索は読み取り専用ビュー） |
