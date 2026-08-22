@@ -210,16 +210,19 @@ fn test_open_read_strips_box_scheme() {
     m.assert();
 }
 
-/// 単一セグメントの Box パスに対し、親フォルダー情報を補完して 2 セグメントのチェーンにする。
+/// 単一セグメントの Box パスに対し、`path_collection` から**ルートまでの祖先チェーン**を
+/// 補完する（#1778）。深さに依らず往復は 1 回。
 #[test]
 fn test_resolve_virtual_path_fills_parent_chain() {
     let mut server = Server::new();
-    let _m = server
+    let m = server
         .mock("GET", Matcher::Regex(r"^/folders/11".to_string()))
         .with_status(200)
         .with_body(
-            r#"{"type":"folder","id":"11","name":"docs","parent":{"id":"0","name":"All Files"}}"#,
+            r#"{"type":"folder","id":"11","name":"docs","path_collection":{"entries":[
+                {"id":"0","name":"All Files"},{"id":"7","name":"work"}]}}"#,
         )
+        .expect(1)
         .create();
 
     let fs = create_test_fs(&server.url());
@@ -229,10 +232,90 @@ fn test_resolve_virtual_path_fills_parent_chain() {
 
     match resolved {
         VirtualPath::Box { segments } => {
-            assert_eq!(segments.len(), 2);
-            // 親はルート(0) なので表示名は "Box" に正規化される
-            assert_eq!(segments[0], ("0".to_string(), "Box".to_string()));
-            assert_eq!(segments[1], ("11".to_string(), "docs".to_string()));
+            assert_eq!(
+                segments,
+                vec![
+                    // ルート(0) の綴りは Box の `All Files` ではなくアプリ側の `Box` へ揃える。
+                    ("0".to_string(), "Box".to_string()),
+                    ("7".to_string(), "work".to_string()),
+                    ("11".to_string(), "docs".to_string()),
+                ]
+            );
+        }
+        other => panic!("expected Box variant, got {other:?}"),
+    }
+    // 段の数だけ引き直さない——`path_collection` が 1 応答で全段返す。
+    m.assert();
+}
+
+/// **ファイル**でも祖先チェーンが埋まる（#1778）。
+///
+/// 以前は `/folders/{id}` を決め打ちで叩いていたため、ファイルでは 404 になって素通ししていた。
+/// タグの付与キー（`box://{id}`）が指すのは主にファイルなので、そこが埋まらないと「場所」列は
+/// 空欄のままだった。`/folders` → 404 → `/files` のフォールバックへ寄せたことを、
+/// **404 を返すフォルダー用モックと対で**確かめる。
+#[test]
+fn test_resolve_virtual_path_fills_chain_for_a_file() {
+    let mut server = Server::new();
+    let folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/22".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .expect(1)
+        .create();
+    let file = server
+        .mock("GET", Matcher::Regex(r"^/files/22".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"type":"file","id":"22","name":"報告書.docx","path_collection":{"entries":[
+                {"id":"0","name":"All Files"},{"id":"7","name":"work"}]}}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::Box {
+        segments: vec![("22".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::Box { segments } => {
+            assert_eq!(
+                segments,
+                vec![
+                    ("0".to_string(), "Box".to_string()),
+                    ("7".to_string(), "work".to_string()),
+                    ("22".to_string(), "報告書.docx".to_string()),
+                ]
+            );
+        }
+        other => panic!("expected Box variant, got {other:?}"),
+    }
+    folder.assert();
+    file.assert();
+}
+
+/// `path_collection` が返らない応答では**入力のまま**返す（#1778）。
+///
+/// 部分的な絶対所在は「途中から始まるパス」になり、しかも自己整合するので受け取り側の照合
+/// （`item_location_of`）では気付けない。揃わないなら空欄へ倒すのが正しい。
+#[test]
+fn test_resolve_virtual_path_keeps_input_without_path_collection() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/folders/11".to_string()))
+        .with_status(200)
+        .with_body(r#"{"type":"folder","id":"11","name":"docs"}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::Box {
+        segments: vec![("11".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::Box { segments } => {
+            assert_eq!(segments, vec![("11".to_string(), String::new())]);
         }
         other => panic!("expected Box variant, got {other:?}"),
     }

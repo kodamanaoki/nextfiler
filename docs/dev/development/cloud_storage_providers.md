@@ -195,8 +195,21 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 | provider | パス表現 | 固有点 |
 |----------|---------|--------|
 | `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。 |
-| `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（親補完）を override。ページングは offset+total_count。 |
-| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`size` は JSON 文字列。 |
+| `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（`path_collection` で祖先チェーン、深さに依らず 1 往復）を override。ページングは offset+total_count。 |
+| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`size` は JSON 文字列。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
+
+#### 祖先チェーンの補完（`resolve_virtual_path`, #1778）
+
+単一セグメントのパス（アドレスバー直接入力・タグの付与キー `gdrive://{id}`）へ**ルートまでの祖先**を
+API で補い、`go_up()` とタグ集約の「場所」列（`docs/dev/specs/ui/tags.md`）を成立させる。フラット id 系の
+2 provider が override する。契約は 3 つ:
+
+- **ルートまで揃うか、入力のまま返すか。** 部分的なチェーンは返さない——途中から始まる絶対所在は
+  自己整合してしまい、受け取り側の照合では気付けない。失敗・上限（GD は 64 段）はどちらも素通しへ倒す。
+- **ルートの表示名はアプリ側の綴りへ正規化する**（`Box` / `Google Drive`）。Box が `path_collection` で
+  返すのは `All Files` で、そのまま載せるとツリー・アドレス欄と綴りが割れる。
+- **要求フィールドは一覧と分ける。** 祖先の材料（Box の `path_collection`）を一覧の fields に足すと、
+  1 ページ 1000 件の応答が丸ごと膨らむ。
 
 ### 同一アカウント内 copy/move の衝突解決
 

@@ -171,8 +171,12 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
     タブだけが `%E6%97%A5%E6%9C%AC%E8%AA%9E` になる（#1791。REST / Graph の両基盤で宣言済み
     なので、その上に乗る新サービスは何もしなくてよい）。**呼び出し元にサービス名の分岐を
     足して回らないこと** — 許可リストは次のサービスで必ず取りこぼす。
-- `parent(path)` / `canonicalize_path(path)` / `resolve_canonical_path(path)` /
-  `resolve_virtual_path(path)` — 必要に応じて。
+- `parent(path)` / `canonicalize_path(path)` / `resolve_canonical_path(path)` — 必要に応じて。
+- `resolve_virtual_path(path)` — **祖先を持たないロケーション表現を持つ FS だけ**（既定は素通し）。
+  フラット ID のクラウド（`gdrive://{id}` / `box://{id}`）がこれで、単一セグメントのパスへ
+  **ルートまでの**チェーンを API で補う。`go_up()` と、タグ集約の「場所」列（#1778）が
+  この 1 つの口を共有する。**部分的なチェーンは返さない**——途中から始まる絶対所在は自己整合して
+  しまい、受け取り側の照合では気付けない。揃わないなら入力のまま返して空欄へ倒す。
 - `unresolved_cause()` — **新しい FS は実装しない**（既定 `None`）。実装するのは
   `UnresolvedFileSystem` だけで、「まだ解決できていない場所」の埋め草であることを名乗る
   （#1802）。タブは必ず何らかの `FileSystem` を持つため、ログイン・接続の前に復元された

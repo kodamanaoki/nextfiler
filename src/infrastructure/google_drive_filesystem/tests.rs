@@ -296,8 +296,8 @@ fn test_open_read_strips_gdrive_scheme() {
     m.assert();
 }
 
-/// 単一セグメントの Google Drive パスに対し、親フォルダー情報を補完して 2 セグメントの
-/// チェーンにする（複数親モデルの先頭親を採用）。
+/// 単一セグメントの Google Drive パスに対し、**ルートまで**祖先を辿ってチェーンにする
+/// （#1778。複数親モデルの先頭親を採用）。
 #[test]
 fn test_resolve_virtual_path_fills_parent_chain() {
     let mut server = Server::new();
@@ -323,6 +323,252 @@ fn test_resolve_virtual_path_fills_parent_chain() {
                 ("root".to_string(), "Google Drive".to_string())
             );
             assert_eq!(segments[1], ("11".to_string(), "docs".to_string()));
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+}
+
+/// 祖先が何段あってもルートまで辿る（#1778）。段ごとに `files.get` が 1 回ずつ要る。
+///
+/// **`parents` が返すのは直親の id だけ**なので、名前は 1 段ごとに引き直すしかない
+/// （`path_collection` が全段返る Box とはここが違う）。1 段で止めていた頃は、深いところに
+/// 置いたファイルの「場所」が親フォルダー 1 つぶんしか出せなかった。
+#[test]
+fn test_resolve_virtual_path_walks_every_hop_to_the_root() {
+    let mut server = Server::new();
+    let leaf = server
+        .mock("GET", Matcher::Regex(r"^/files/leaf".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"leaf","name":"報告書.docx","mimeType":"text/plain","parents":["q1"]}"#)
+        .expect(1)
+        .create();
+    let q1 = server
+        .mock("GET", Matcher::Regex(r"^/files/q1".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"q1","name":"Q1","mimeType":"application/vnd.google-apps.folder","parents":["work"]}"#,
+        )
+        .expect(1)
+        .create();
+    let work = server
+        .mock("GET", Matcher::Regex(r"^/files/work".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"work","name":"work","mimeType":"application/vnd.google-apps.folder","parents":["root"]}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("leaf".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(
+                segments,
+                vec![
+                    ("root".to_string(), "Google Drive".to_string()),
+                    ("work".to_string(), "work".to_string()),
+                    ("q1".to_string(), "Q1".to_string()),
+                    ("leaf".to_string(), "報告書.docx".to_string()),
+                ]
+            );
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+    leaf.assert();
+    q1.assert();
+    work.assert();
+}
+
+/// 祖先は**1 回しか引かない**——同じフォルダーに入った 2 件を続けて補完しても、共有する
+/// 祖先の `files.get` は 1 回で済む（#1778）。
+///
+/// タグの横断集約は 1 件ごとに補完を要求するので、ここが効かないと往復は件数×深さになる。
+/// **起点の項目自身は覚えない**ことも対で見る（覚えるとファイルの改名を引きずるだけ）。
+#[test]
+fn test_resolve_virtual_path_shares_ancestors_between_items() {
+    let mut server = Server::new();
+    let first = server
+        .mock("GET", Matcher::Regex(r"^/files/a1".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"a1","name":"a.txt","mimeType":"text/plain","parents":["work"]}"#)
+        .expect(1)
+        .create();
+    let second = server
+        .mock("GET", Matcher::Regex(r"^/files/b2".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"b2","name":"b.txt","mimeType":"text/plain","parents":["work"]}"#)
+        .expect(1)
+        .create();
+    let shared = server
+        .mock("GET", Matcher::Regex(r"^/files/work".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"work","name":"work","mimeType":"application/vnd.google-apps.folder","parents":["root"]}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    for id in ["a1", "b2"] {
+        let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+            segments: vec![(id.to_string(), String::new())],
+        });
+        match resolved {
+            VirtualPath::GoogleDrive { segments } => {
+                assert_eq!(segments.len(), 3, "{id} のチェーンはルートまで揃う");
+                assert_eq!(segments[1], ("work".to_string(), "work".to_string()));
+            }
+            other => panic!("expected GoogleDrive variant, got {other:?}"),
+        }
+    }
+    first.assert();
+    second.assert();
+    // 2 件が共有する祖先は覚え書きから返る。
+    shared.assert();
+}
+
+/// 途中の `files.get` が失敗したら**入力のまま**返す（#1778）。
+///
+/// そこまでのチェーンを返すと「途中から始まる絶対所在」になる。しかもそれは自己整合するので、
+/// 受け取り側の照合（`item_location_of` がアドレス欄と突き合わせる）でも気付けない——
+/// 上の階層が消えた場所が、正しい所在として画面に出てしまう。
+#[test]
+fn test_resolve_virtual_path_keeps_input_when_a_hop_fails() {
+    let mut server = Server::new();
+    let _leaf = server
+        .mock("GET", Matcher::Regex(r"^/files/leaf".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"leaf","name":"a.txt","mimeType":"text/plain","parents":["gone"]}"#)
+        .create();
+    let _gone = server
+        .mock("GET", Matcher::Regex(r"^/files/gone".to_string()))
+        .with_status(500)
+        .with_body("boom")
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("leaf".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(segments, vec![("leaf".to_string(), String::new())]);
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+}
+
+/// 親が自分を指す応答でも止まる（#1778）。上限に当たったチェーンは閉じていないので使わない。
+#[test]
+fn test_resolve_virtual_path_stops_on_a_cyclic_parent() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/loop".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"loop","name":"loop","mimeType":"application/vnd.google-apps.folder","parents":["loop"]}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("loop".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(segments, vec![("loop".to_string(), String::new())]);
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+}
+
+/// `parents` が返す**ルートの実 id** は `("root", "Google Drive")` へ揃える（#1778）。
+///
+/// Drive が返すのは `root` エイリアスではなく実 id なので、そのまま載せると頭が
+/// `(0AJ…, "マイドライブ")` になる。ツリーから降りて着いた同じ場所の頭は
+/// `("root", "Google Drive")` なので、**同じ場所の綴りが 2 通り**になってアドレス欄・
+/// パンくず・「場所」列が経路で食い違う（#1779 と同型）。
+#[test]
+fn test_resolve_virtual_path_normalizes_the_real_root_id() {
+    let mut server = Server::new();
+    let _leaf = server
+        .mock("GET", Matcher::Regex(r"^/files/leaf".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"leaf","name":"a.txt","mimeType":"text/plain","parents":["0AJreal"]}"#)
+        .create();
+    let _root_folder = server
+        .mock("GET", Matcher::Regex(r"^/files/0AJreal".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .create();
+    // `fileId=root` はエイリアス。ここで実 id が分かる（アカウントごとに不変）。
+    let _root_alias = server
+        .mock("GET", Matcher::Regex(r"^/files/root".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("leaf".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(
+                segments,
+                vec![
+                    ("root".to_string(), "Google Drive".to_string()),
+                    ("leaf".to_string(), "a.txt".to_string()),
+                ]
+            );
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+}
+
+/// 親を 1 つも持たない項目（「共有アイテム」に置かれたもの）は、自分 1 段が**完全なチェーン**
+/// なのでそのまま返す（#1778）。所在が出ないのは正しい。
+///
+/// **ルートの実 id と照らして違うことを確かめてから**そのまま返す——「親が無い」だけで
+/// ルート扱いにすると、共有された項目がアカウントのルート直下に置かれているように見える。
+#[test]
+fn test_resolve_virtual_path_accepts_a_parentless_item() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/orphan".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"orphan","name":"共有された.txt","mimeType":"text/plain"}"#)
+        .create();
+    let _root_alias = server
+        .mock("GET", Matcher::Regex(r"^/files/root".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("orphan".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(
+                segments,
+                vec![("orphan".to_string(), "共有された.txt".to_string())]
+            );
         }
         other => panic!("expected GoogleDrive variant, got {other:?}"),
     }

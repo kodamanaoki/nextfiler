@@ -5,19 +5,33 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::SystemTime;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Google Drive REST API v3 のベース URL。
 pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 
 /// 一覧・メタデータ取得で要求するフィールド。作成日時（#1748）は `createdTime` で返る。
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime,createdTime";
-/// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
-const FIELDS_WITH_PARENTS: &str = "id,name,mimeType,size,modifiedTime,createdTime,parents";
+/// 祖先チェーン補完（`resolve_virtual_path`）で要求するフィールド。
+///
+/// 所在の組み立てに要るのは名前と親だけなので、サイズ・日時は落としてある。`mimeType` は
+/// [`DriveFile`] が必須で持つため（省くと復元に失敗する）残す。
+const ANCESTOR_FIELDS: &str = "id,name,mimeType,parents";
+/// 祖先を遡る往復の上限（#1778）。実際の深さはこれよりずっと浅いので、効くのは応答が
+/// 循環した親を返したときだけ——**上限に当たったチェーンは使わない**（下記の「揃わなければ
+/// 入力のまま」）ので、無限ループの保険として置く。
+const MAX_ANCESTOR_HOPS: usize = 64;
+/// 祖先の覚え書きの寿命（#1778）。
+///
+/// **一覧 1 回ぶんを共有するのが目的**なので長くしない。フォルダーの名前は外から変わりうる
+/// 値で、長く抱えるほど「場所」列だけが古い綴りを出し続ける（一覧そのものは毎回 API から
+/// 引くので、画面の中で食い違う）。
+const ANCESTOR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// ブラウザーで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
 /// 必須で持つため、`webViewLink` だけを要求すると復元に失敗する。
 const FIELDS_WITH_WEB_VIEW_LINK: &str = "id,name,mimeType,webViewLink";
@@ -114,11 +128,132 @@ async fn fetch_drive_file(
 /// （`addParents`/`removeParents` PATCH）、`size` は JSON 文字列（native Google Docs は
 /// 欠落）という Box とは別の固有点を持つ。これらを provider 内に隠蔽し、共通ボディ
 /// （件数ループ・全ページ収集・trait ブリッジ）は [`RestCloudFileSystem`] が担う。
-pub struct GoogleDriveProvider;
+pub struct GoogleDriveProvider {
+    /// 祖先の id →（表示名, 直親の id）の覚え書き（#1778）。
+    ///
+    /// `resolve_virtual_path` はルートまで 1 段ずつ `files.get` を撃つので、**同じフォルダーに
+    /// 入った項目どうしで祖先を共有できないと往復が件数×深さで効く**。タグの横断集約は
+    /// 1 件ごとに補完を要求するため、ここが無いと一覧 1 回の体感が桁で変わる。
+    ///
+    /// 覚えるのは**祖先フォルダーだけ**で、補完の起点になった項目自身は入れない（1 回しか
+    /// 使わないうえ、ファイルの改名を引きずる意味が無い）。
+    ancestors: RwLock<HashMap<String, CachedAncestor>>,
+    /// このアカウントのルートフォルダーの**実 id**（#1778）。アカウントごとに不変なので
+    /// 寿命を付けない。取得できていなければ `None`。
+    real_root: RwLock<Option<String>>,
+}
+
+/// 祖先 1 件の覚え書き。`fetched` は [`ANCESTOR_CACHE_TTL`] の判定に使う。
+#[derive(Clone)]
+struct CachedAncestor {
+    name: String,
+    /// 直親の id。ルート（親を持たない）なら `None`。
+    parent: Option<String>,
+    fetched: Instant,
+}
+
+impl GoogleDriveProvider {
+    /// 祖先チェーン補完の 1 段ぶん——`files.get` で名前と直親を引く（#1778）。
+    ///
+    /// `cacheable` が真なら [`ancestors`](Self::ancestors) を先に見て、無ければ引いた結果を
+    /// 覚える。偽で呼ぶのは**補完の起点になった項目自身**で、1 回しか使わないうえ、
+    /// 覚えるとファイルの改名を引きずるだけになる。
+    ///
+    /// 複数親モデル（Drive は 1 つの項目を複数フォルダーに置ける）では**先頭の親**を採る。
+    /// 所在は 1 つしか出せないので、どれかに決めるしかない。
+    fn fetch_ancestor(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        id: &str,
+        cacheable: bool,
+    ) -> Option<CachedAncestor> {
+        if cacheable && let Some(hit) = self.cached_ancestor(id) {
+            return Some(hit);
+        }
+        let file = block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            fetch_drive_file(&http, id, ANCESTOR_FIELDS).await
+        })
+        .ok()
+        .and_then(|r| r.ok())?;
+
+        let entry = CachedAncestor {
+            name: file.name,
+            parent: file.parents.into_iter().next(),
+            fetched: Instant::now(),
+        };
+        if cacheable && let Ok(mut cache) = self.ancestors.write() {
+            cache.insert(id.to_string(), entry.clone());
+        }
+        Some(entry)
+    }
+
+    /// 期限内の覚え書きだけを返す。期限切れの項目は次の取得が上書きするので、ここでは
+    /// 消さない（読み取りロックのままにする）。
+    fn cached_ancestor(&self, id: &str) -> Option<CachedAncestor> {
+        let cache = self.ancestors.read().ok()?;
+        let hit = cache.get(id)?;
+        (hit.fetched.elapsed() < ANCESTOR_CACHE_TTL).then(|| hit.clone())
+    }
+
+    /// 遡り着いた**親を持たない段**が、このアカウントのルートなら綴りをアプリ側へ揃える
+    /// （#1778）。`chain` は遡り順（末尾が最上段）で受け取り、その場で書き換える。
+    ///
+    /// # なぜ要るか
+    ///
+    /// Drive の `parents` が返すのは `root` エイリアスではなく**ルートの実 id** なので、
+    /// そのまま載せると頭が `(0AJ…, "マイドライブ")` になる。ところがツリーから降りて着いた
+    /// 同じ場所の頭は `("root", "Google Drive")`——**同じ場所の綴りが 2 通り**になり、
+    /// アドレス欄・パンくず・「場所」列が経路によって食い違う（#1779 と同型）。
+    ///
+    /// ルートの実 id は `files.get?fileId=root` の 1 往復で分かり、アカウントごとに不変なので
+    /// 一度引けば以後は要らない。**引けなければ何もしない**——そのときの綴りは Drive 自身が
+    /// 名乗る名前で、少なくとも嘘ではない。
+    fn normalize_root_segment(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        chain: &mut [(String, String)],
+    ) {
+        let Some((top_id, top_name)) = chain.last_mut() else {
+            return;
+        };
+        let Some(real_root) = self.real_root_id(fs) else {
+            return;
+        };
+        if *top_id == real_root {
+            *top_id = ROOT_ID.to_string();
+            *top_name = "Google Drive".to_string();
+        }
+    }
+
+    /// このアカウントのルートフォルダーの実 id。取れなければ `None`。
+    fn real_root_id(&self, fs: &RestCloudFileSystem<Self>) -> Option<String> {
+        if let Ok(cached) = self.real_root.read()
+            && let Some(id) = cached.as_ref()
+        {
+            return Some(id.clone());
+        }
+        let file = block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            fetch_drive_file(&http, ROOT_ID, "id,name,mimeType").await
+        })
+        .ok()
+        .and_then(|r| r.ok())?;
+        if let Ok(mut slot) = self.real_root.write() {
+            *slot = Some(file.id.clone());
+        }
+        Some(file.id)
+    }
+}
 
 impl CloudProvider for GoogleDriveProvider {
     fn create() -> Self {
-        GoogleDriveProvider
+        GoogleDriveProvider {
+            ancestors: RwLock::new(HashMap::new()),
+            real_root: RwLock::new(None),
+        }
     }
 
     fn base_url(&self) -> String {
@@ -538,64 +673,75 @@ impl CloudProvider for GoogleDriveProvider {
         })?
     }
 
+    /// 単一セグメントの Google Drive パス（アドレスバー直接入力・タグの付与キー）に
+    /// **ルートまでの祖先チェーン**を補完する（#1778）。
+    ///
+    /// # 段の数だけ往復する
+    ///
+    /// `files.get` の `parents` は直親の **id だけ**を返すので、名前を得るには 1 段ごとに
+    /// もう一度引くしかない（`path_collection` が 1 応答で全段返る Box とはここが違う）。
+    /// 祖先は [`GoogleDriveProvider::ancestors`] で共有するので、同じフォルダーに入った
+    /// 項目どうしでは実効 1 往復に落ちる。
+    ///
+    /// # 揃わなければ入力のまま返す
+    ///
+    /// 途中の `files.get` が失敗しても、そこまでのチェーンは返さない。**部分的な絶対所在は
+    /// 自己整合してしまう**——「場所」列の照合（`tag_aggregate_filesystem::item_location_of`）は
+    /// 遡って組んだ表示とアドレス欄を突き合わせるだけなので、頭が欠けたチェーンでも一致して
+    /// しまい、上の階層が消えた所在がそのまま画面に出る。
+    ///
+    /// 親を 1 つも持たない段に着いたら、そこで**完全なチェーン**とみなす。それがアカウントの
+    /// ルートなら綴りを `("root", "Google Drive")` へ揃え（[`normalize_root_segment`]）、
+    /// 「共有アイテム」の孤児ならそのまま返す（後者は自分 1 段なので所在は出ない——実体のある
+    /// 置き場所が無いのだから正しい）。
+    ///
+    /// [`normalize_root_segment`]: GoogleDriveProvider::normalize_root_segment
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
         path: VirtualPath,
     ) -> VirtualPath {
-        // 単一セグメントの Google Drive パス（アドレスバー直接入力等）に親フォルダー情報を
-        // API で補完し、go_up() が機能するようにする。Box と同方針。
         let VirtualPath::GoogleDrive { ref segments } = path else {
             return path;
         };
         if segments.len() != 1 {
             return path;
         }
-        let (folder_id, _) = &segments[0];
-        if folder_id == ROOT_ID {
+        let (item_id, _) = &segments[0];
+        if item_id == ROOT_ID {
             return path;
         }
-        let folder_id = folder_id.clone();
+        let item_id = item_id.clone();
 
-        let file = match block_on_async(async {
-            let token = fs.get_token()?;
-            let http = fs.http(&token);
-            fetch_drive_file(&http, &folder_id, FIELDS_WITH_PARENTS).await
-        })
-        .ok()
-        .and_then(|r| r.ok())
-        {
-            Some(f) => f,
+        let item = match self.fetch_ancestor(fs, &item_id, false) {
+            Some(item) => item,
             None => return path,
         };
+        let mut chain = vec![(item_id, item.name)];
+        let mut next = item.parent;
 
-        let current_name = file.name.clone();
-        let parent_id = match file.parents.into_iter().next() {
-            Some(id) => id,
-            None => {
-                return VirtualPath::GoogleDrive {
-                    segments: vec![(folder_id, current_name)],
-                };
+        for _ in 0..MAX_ANCESTOR_HOPS {
+            let Some(parent_id) = next else {
+                // 親を持たない段に着いた＝ルートか「共有アイテム」の孤児。前者なら綴りを揃える。
+                self.normalize_root_segment(fs, &mut chain);
+                chain.reverse();
+                return VirtualPath::GoogleDrive { segments: chain };
+            };
+            // `root` は Drive がエイリアスとして受け付ける綴り。ここへ来たら実体を引かずに
+            // アプリ側の表示名（ツリー・アドレス欄と同じ `Google Drive`）で閉じる。
+            if parent_id == ROOT_ID {
+                chain.push((ROOT_ID.to_string(), "Google Drive".to_string()));
+                chain.reverse();
+                return VirtualPath::GoogleDrive { segments: chain };
             }
-        };
-
-        let parent_name = if parent_id == ROOT_ID {
-            "Google Drive".to_string()
-        } else {
-            block_on_async(async {
-                let token = fs.get_token()?;
-                let http = fs.http(&token);
-                fetch_drive_file(&http, &parent_id, FIELDS_WITH_PARENTS).await
-            })
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|f| f.name)
-            .unwrap_or_default()
-        };
-
-        VirtualPath::GoogleDrive {
-            segments: vec![(parent_id, parent_name), (folder_id, current_name)],
+            let Some(ancestor) = self.fetch_ancestor(fs, &parent_id, true) else {
+                return path;
+            };
+            chain.push((parent_id, ancestor.name));
+            next = ancestor.parent;
         }
+        // 上限に当たった＝チェーンが閉じていない。部分は返さない。
+        path
     }
 
     /// `files.get` の `webViewLink`（Google が発行するブラウザー用の正式な URL）を返す（#858）。
