@@ -204,6 +204,14 @@ fn read_dacl(path: &Path) -> Result<Dacl, ()> {
             &mut psd,
         );
         if status != ERROR_SUCCESS {
+            // 利用者へ出す文言は「どれが調整できなかったか」までしか言えない（原因が 1 つに
+            // 決まらないため。`ItemsNotTransferred` と同じ規約）。**原因を追える形はログにしか
+            // 残らない**ので、Win32 のコードをここで落とさない。
+            log::warn!(
+                "GetNamedSecurityInfoW failed: path={} code={}",
+                path.display(),
+                status.0
+            );
             return Err(());
         }
 
@@ -212,15 +220,19 @@ fn read_dacl(path: &Path) -> Result<Dacl, ()> {
         let protected = GetSecurityDescriptorControl(psd, &mut control, &mut revision).is_ok()
             && control & SE_DACL_PROTECTED.0 != 0;
 
-        // DACL が NULL＝「誰でも全アクセス」を意味する特別な状態で、明示 ACE の列としては空。
-        // 空の DACL（ACE 0 個＝誰も入れない）とは意味が正反対なので、**書き戻す側でも作れる
-        // 形に落とさない**——ここは「明示 ACE は無かった」とだけ言う。
+        // **DACL が NULL の項目には触らない**（遮断されていても）。
+        //
+        // NULL の DACL は「誰でも全アクセス」という特別な状態で、**ACE 0 個の DACL
+        // （＝誰も入れない）とは意味が正反対**。ここが持てるのは ACE の列だけなので、
+        // 忠実に写すことも書き戻すこともできない——`protected` が立っているからと
+        // 「0 個の DACL を遮断付きで書く」へ倒すと、全開だった項目を**誰も開けなくする**。
+        // 触らなければ OS の既定の扱い（現行挙動）のまま残るだけで済む。
         let Some(dacl) = dacl.as_ref() else {
             let _ = LocalFree(Some(HLOCAL(psd.0)));
             return Ok(Dacl {
                 acl: empty_acl(),
                 protected,
-                empty: !protected,
+                empty: true,
             });
         };
 
@@ -313,6 +325,12 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     if status == ERROR_SUCCESS {
         Ok(())
     } else {
+        // 読み取り側と同じ理由でコードをログへ残す。
+        log::warn!(
+            "SetNamedSecurityInfoW failed: path={} code={}",
+            path.display(),
+            status.0
+        );
         Err(())
     }
 }
@@ -323,7 +341,9 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// だけで、利用者には「運べたのにエラーが出た」としか見えない。
 fn volume_persists_acls(path: &Path) -> bool {
     let wide = win32_path::file_api_wide(path);
-    let mut root = vec![0u16; 260];
+    // ボリュームのパスは `MAX_PATH + 1` を超えない（`GetVolumePathNameW` の documented な上限）。
+    // 入力が `\\?\` 付きで長くても、返るのは `\\?\C:\` のような短い形。
+    let mut root = vec![0u16; 261];
     // SAFETY: `wide` は NUL 終端。`root` は書き込み先の可変バッファ。
     if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.is_err() {
         return false;

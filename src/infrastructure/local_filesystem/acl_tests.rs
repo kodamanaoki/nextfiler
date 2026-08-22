@@ -239,6 +239,34 @@ fn make_private(dir: &Path) {
     ]);
 }
 
+/// DACL を **NULL**（＝誰でも全アクセス）にし、継承も遮断する。
+///
+/// `icacls` では作れない状態なので Win32 で直接組む——`SetNamedSecurityInfoW` に
+/// `DACL_SECURITY_INFORMATION` を渡しつつ DACL を `None` にすると NULL DACL になる
+/// （被テスト側は「読む」側なので、材料の作り方が同じ API でも判定を肩代わりしない）。
+fn set_null_dacl(dir: &Path) {
+    use windows::Win32::Security::Authorization::SetNamedSecurityInfoW;
+    use windows::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
+
+    let wide = to_wide(dir.as_os_str());
+    // SAFETY: `wide` は NUL 終端。DACL を `None` にするのが NULL DACL の設定そのもの。
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(
+        status, ERROR_SUCCESS,
+        "NULL DACL を設定できない: {status:?}"
+    );
+}
+
 /// 転送元 `src` と転送先 `dest` を、それぞれ別の継承 ACE 付きで用意する。
 struct Fixture {
     _temp: TempDir,
@@ -805,6 +833,55 @@ fn an_overwritten_destination_is_left_untouched() {
         before.dump(),
         "上書きした宛先の DACL が書き換わっている"
     );
+}
+
+/// **DACL が NULL の項目には触らない**（「コピー元の権限を保持する」を選んでいても）。
+///
+/// NULL の DACL は「誰でも全アクセス」という特別な状態で、ACE 0 個の DACL（誰も入れない）とは
+/// 意味が正反対。持ち回れるのは ACE の列だけなので、遮断が立っているからと「0 個の DACL を
+/// 遮断付きで書く」へ倒すと、**全開だった項目のコピーを誰も開けなくする**。触らなければ
+/// Windows の既定の扱いのまま残るだけで済む。
+///
+/// **ここだけは実転送を通さない。** NULL DACL のフォルダーを `IFileOperation` へ積むと、
+/// シェルが窓の出せないプロセスで確認を待って**戻ってこない**（実測で 60 秒超えて停止した）。
+/// 測りたいのは調整側の判断なので、転送の実績（[`TransferDest`]）を組んで調整だけを通す。
+#[test]
+fn an_item_with_a_null_dacl_is_left_untouched() {
+    let fx = Fixture::new();
+    let src = fx.src_dir("nulldacl");
+    set_null_dacl(&src);
+    let before = read_security(&src);
+    assert!(
+        before.protected && before.aces.is_empty(),
+        "NULL DACL の材料を作れていない: {}",
+        before.dump()
+    );
+
+    // 宛先は「コピーが作ったばかりの、宛先の継承だけを持つフォルダー」に相当するもの。
+    let dest = fx.dest.join("nulldacl");
+    std::fs::create_dir(&dest).expect("dest dir");
+    let dest_before = read_security(&dest);
+    assert!(
+        dest_before.has(DEST_INHERITED_SID),
+        "宛先が継承を受けていない（材料が組めていない）: {}",
+        dest_before.dump()
+    );
+
+    let dests = vec![TransferDest {
+        src: src.clone(),
+        dest: dest.clone(),
+        overwrote: false,
+    }];
+    let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
+
+    assert!(snapshots.is_empty(), "NULL DACL の項目を書き換えている");
+    let after = read_security(&dest);
+    assert_eq!(
+        after.dump(),
+        dest_before.dump(),
+        "宛先の DACL が書き換わっている"
+    );
+    assert!(!after.protected, "宛先が遮断されている: {}", after.dump());
 }
 
 /// `MAX_PATH`(260) を超える宛先でも調整できる（#1327 と同じ系統の話）。
