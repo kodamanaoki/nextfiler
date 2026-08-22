@@ -81,14 +81,14 @@ pub(crate) fn restore_items(
 /// **1 件でも確かめられた時点で打ち切る**——記録に要るのは「1 件でも戻ったか」だけで、
 /// ここは項目数ぶん回りうる経路（選択復元は UI スレッドの同期実行）。
 ///
-/// # 綴りが潰れた行パスでは「不在」に倒れる
+/// # 在否は渡された綴りで決まる
 ///
-/// ごみ箱ビューの行のパスは上流（`ShellFileSystem`）が lossy で組むので、妥当な UTF-16 でない
-/// 名前（#1563）では `U+FFFD` に潰れており実体としては存在しない（#1785 の段 2 で突き合わせは
-/// 成立するが、パスそのものは実在しない）。その項目はここでは常に「消えた」と答える——
-/// 印を強気に立てる側へ倒れるので、キャンセルされた回に積んでしまうことはあっても、戻したのに
-/// 積まないことはない。根本（上流で潰さない）は #1789。[`probe_delete_outcome`] も同じ材料を
-/// 使うので性質は共通。
+/// ここが見るのは `$R` パスの実在なので、**渡された綴りが実体と同じであること**に依存する。
+/// ごみ箱ビューの行のパスは上流（`ShellFileSystem`）が `OsString` で無損失に組むようになった
+/// （#1789）ので、妥当な UTF-16 でない名前（#1563）でもそのまま実体を指す。潰れた綴りが渡って
+/// くれば常に「不在」＝「消えた」と答えるが、**印は強気に立てる側へ倒す**方針なので、
+/// キャンセルされた回に積んでしまうことはあっても、戻したのに積まないことはない。
+/// [`probe_delete_outcome`] も同じ材料を使うので性質は共通。
 fn probe_restore_outcome(trash_paths: &[PathBuf]) -> RestoreOutcome {
     for path in trash_paths {
         // `None`（確認そのものに失敗）も実績に数える。**印は強気に**——「戻ったかもしれない」を
@@ -251,23 +251,29 @@ fn match_recycle_bin_items(
 
 /// 名前空間項目の表示名群が、どの残り対象を指すか（#1785）。シェルを起こさない純粋部分。
 ///
-/// # 生で照合し、駄目なら lossy へ畳んで照合する（2 段）
+/// # 照合は**生の UTF-16 一本**（#1789）
 ///
-/// 残り対象の綴りは**入口によって違う**。
+/// 突き合わせる両側とも、綴りは生の UTF-16 である。
 ///
 /// - Undo（削除時に捕捉した `$R` パス）は**生の UTF-16 のまま**（#1563）。
-/// - ごみ箱ビュー・その検索結果の行は、`ShellFileSystem` が解析名を `String::from_utf16_lossy`
-///   で組むので**未対サロゲートが `U+FFFD` へ潰れている**。利用者が通る復元・恒久削除の入口は
-///   こちら（`handle_restore_items` / 削除はどちらも選択行のパスを渡す）。
+/// - ごみ箱ビュー・その検索結果の行も**生の UTF-16**。`ShellFileSystem` が解析名を
+///   `OsString` で組むようになった（#1789）。利用者が通る復元・恒久削除の入口はこちら
+///   （`handle_restore_items` / 削除はどちらも選択行のパスを渡す）。
 ///
-/// 段 1 は [`path_identity::same_wide`]（`CompareStringOrdinal` の大文字小文字非区別）で
-/// **コードユニット列のまま**比べる。両側が生のときはここで決まるので、未対サロゲートだけが
-/// 違う 2 件を取り違えない。段 2 は両側を lossy へ畳んで比べ、上流で潰れた行パスを拾う。
-/// **段 1 に一致があればそちらが勝つ**ので、生で区別できるものが段 2 に食われることはない。
+/// 比較は [`path_identity::same_wide`]（`CompareStringOrdinal` の大文字小文字非区別）で
+/// **コードユニット列のまま**行う。未対サロゲートだけが違う 2 件を取り違えない。
 ///
-/// 段 2 では、未対サロゲートだけが違う 2 件は同じキーになる。これは突き合わせ側では解けない
-/// ——潰しているのは上流で、**ビューの行のパス自体が既に同一**（アプリはその 2 行を区別できて
-/// いない）。根本側は #1789 で別に直す。
+/// # なぜ lossy へ畳む 2 段目を置かないか
+///
+/// #1785 では、上流（`ShellFileSystem`）が行パスを潰していたぶんを拾うために「駄目なら両側を
+/// lossy へ畳んで再照合する」段を持っていた。#1789 で上流が潰さなくなったので不要になった
+/// ——が、**単に不要になっただけでなく、置いておくと有害**である。畳んだキーでは未対サロゲート
+/// だけが違う 2 件が同じキーになり、`position` は**最初の一致**を返す。つまり取り違えたまま
+/// 「見つかった」と答え、**無関係な項目を恒久削除する**。
+///
+/// 万一まだ潰れた綴りを渡してくる入口が残っていたとしても、畳む段はそれを**正しく**しない
+/// ——黙って別の項目に当てるだけである。ここで一致しなければ `missing` が立ち、利用者は
+/// 「ごみ箱に見つかりませんでした」を受け取る。**取り違えるより見つからないほうがよい。**
 ///
 /// # 名前が取れなかった項目は**何にも一致しない**
 ///
@@ -291,37 +297,24 @@ fn match_position(
         return None;
     }
 
-    // 段 1: 生の UTF-16 のまま（潰さない）。
-    let exact = remaining
-        .iter()
-        .position(|(t, _)| !t.is_unnamed() && keys.iter().any(|k| t.same_raw(k)));
-    if exact.is_some() {
-        return exact;
-    }
-
-    // 段 2: lossy へ畳んで比べる（上流で潰れた行パスのため）。
     remaining
         .iter()
-        .position(|(t, _)| !t.is_unnamed() && keys.iter().any(|k| t.folded == k.folded))
+        .position(|(t, _)| !t.is_unnamed() && keys.iter().any(|k| t.same_raw(k)))
 }
 
-/// 突き合わせ 1 件ぶんのキー（#1785）。**同じパスから 2 つの綴りを一度に組む。**
+/// 突き合わせ 1 件ぶんのキー（#1785）。**生の UTF-16 コードユニット列**（#1789）。
 ///
-/// 2 段の照合で使う綴りが違う（生の UTF-16 / lossy へ畳んだもの）。片方だけを持って
-/// もう片方をその場で導くと、列挙の中——ごみ箱の項目数ぶん回るループ——で畳み直すことに
-/// なるので、作るのは 1 回にして両方を保持する。
+/// 列挙の中——ごみ箱の項目数ぶん回るループ——で作り直さずに済むよう、残り対象ぶんは
+/// ループの外で一度だけ組む。
 struct MatchKey {
-    /// コードユニット列そのまま。段 1 の照合に使う（未対サロゲートを潰さない）。
     raw: Vec<u16>,
-    /// lossy へ畳んで小文字化した綴り。段 2 の照合に使う。
-    folded: String,
 }
 
 impl MatchKey {
     fn of_path(path: &Path) -> Self {
-        let raw = crate::infrastructure::path_identity::wide(path);
-        let folded = String::from_utf16_lossy(&raw).to_lowercase();
-        Self { raw, folded }
+        Self {
+            raw: crate::infrastructure::path_identity::wide(path),
+        }
     }
 
     /// 名指しできなかった（長さ 0）。空同士を一致させないための判定。
@@ -1009,34 +1002,44 @@ mod match_tests {
         );
     }
 
-    /// **上流で `U+FFFD` へ潰れた行パスでも見つかる**（利用者が通る入口, #1785）。
+    /// **潰れた綴りは何にも一致しない**（#1789 で段 2 を撤去した結果を固定する）。
     ///
-    /// ごみ箱ビューの行のパスは `ShellFileSystem` が `String::from_utf16_lossy` で組むので、
-    /// 未対サロゲートは潰れている（実測）。復元も恒久削除もこの行のパスを渡すため、生の
-    /// UTF-16 だけで突き合わせると**主経路が直らない**。根本側は #1789。
+    /// #1785 の時点では上流（`ShellFileSystem`）が行のパスを `String::from_utf16_lossy` で
+    /// 組んでいたので、潰れた綴りを拾う段を置いていた。#1789 で上流が潰さなくなったため、
+    /// この段は「不要になった」だけでなく**有害**である——畳んだキーでは未対サロゲートだけが
+    /// 違う 2 件が同じキーになり、`position` は最初の一致を返す。つまり**別の項目を恒久削除
+    /// する**。畳む段があっても潰れた入口が正しくなるわけではないので、**取り違えるより
+    /// 見つからないほうがよい**。
+    ///
+    /// このテストは、その方針を「潰れた綴りでは `None`」という等式で固定する。畳む段を
+    /// 戻すと落ちる。
     #[test]
-    fn a_folded_row_path_still_matches() {
+    fn a_folded_row_path_matches_nothing() {
         let raw = lone_surrogate_trash_path(0xD83D);
         let folded = PathBuf::from(raw.to_string_lossy().into_owned());
         assert!(
             folded.to_string_lossy().contains('\u{FFFD}'),
-            "前提: 行のパスは U+FFFD へ潰れている"
+            "前提: 潰れた綴りを作れている"
         );
 
         // 残り対象は潰れた側、シェルの列挙が返すのは生の側。
         let remaining = remaining_of(std::slice::from_ref(&folded));
-        assert_eq!(match_position(&remaining, &[name_of(&raw), None]), Some(0));
+        assert_eq!(
+            match_position(&remaining, &[name_of(&raw), None]),
+            None,
+            "潰れた綴りに当ててはいけない（取り違えて恒久削除する）"
+        );
     }
 
-    /// **段 2（lossy）が段 1（生）の一致を追い越さない。**
+    /// **潰れた綴りが混ざっていても、生で名指しできる相手を正しく取る。**
     ///
-    /// 潰れた行と生の行が同じごみ箱に並ぶことはありうる（Undo の捕捉パスとビューの行）。
-    /// 生で名指しできる相手がいるなら、必ずそちらを取る。
+    /// 潰れた行と生の行が同じ残り対象に並ぶことはありうる（入口が混ざる場合）。潰れた側を
+    /// 先に置いても、当たるのは生の側だけ。
     #[test]
-    fn an_exact_match_wins_over_a_folded_one() {
+    fn an_exact_match_is_taken_past_a_folded_one() {
         let raw = lone_surrogate_trash_path(0xD83D);
         let folded = PathBuf::from(raw.to_string_lossy().into_owned());
-        // 潰れた側を先に置く——順に見る実装なら、生を優先しない限り 0 が返る。
+        // 潰れた側を先に置く——畳む段が残っていれば 0 が返る。
         let remaining = remaining_of(&[folded, raw.clone()]);
 
         assert_eq!(match_position(&remaining, &[name_of(&raw), None]), Some(1));
@@ -1397,10 +1400,14 @@ mod live_shell_tests {
     /// **ごみ箱ビューの行のパスから突き合わせが成立すること**（利用者が通る入口, #1785）。
     ///
     /// 復元（`handle_restore_items`）も恒久削除も、渡すのは選択行のパスである。その行は
-    /// `ShellFileSystem` が組んでおり、解析名を `String::from_utf16_lossy` へ通すので
-    /// **未対サロゲートは `U+FFFD` へ潰れている**（本テストがその前提ごと固定する——潰れ
-    /// なくなれば `folded` の assert が落ちて気づける）。捕捉パス（生の UTF-16）だけを見る
-    /// 実装では、単体テストが緑でも実機のこの入口は直らない。根本側は #1789。
+    /// `ShellFileSystem` が組む。#1785 の時点では解析名が `String::from_utf16_lossy` を通って
+    /// いて**未対サロゲートが `U+FFFD` へ潰れて**おり、突き合わせ側に lossy へ畳む 2 段目を
+    /// 置いて回避していた。#1789 で上流が `OsString` で無損失に組むようになったので、
+    /// **行のパスが生のままである**ことと、**生一本の照合で一致する**ことをここで固定する。
+    ///
+    /// 行が再び潰れるようになれば `U+FFFD` の assert が落ちる。2 段目はもう無いので、
+    /// 潰れた行はそのまま `missing` になる——**取り違えるより見つからないほうがよい**
+    /// （[`match_position`] のコメント参照）。
     #[test]
     fn a_lone_surrogate_row_from_the_recycle_bin_view_is_matched() {
         use crate::domain::file_system::collect_directory;
@@ -1434,10 +1441,17 @@ mod live_shell_tests {
             .find(|r| r.path.to_string_lossy().contains(&tag))
             .unwrap_or_else(|| panic!("送った項目の行が見つからない（tag={tag}）"));
 
-        let folded = row.path.to_string_lossy().contains('\u{FFFD}');
+        // 潰れているかは**コードユニット列**で見る。`to_string_lossy()` は生のままの未対
+        // サロゲートも `U+FFFD` へ写すので、そちらで判定すると正しい行を「潰れている」と読む。
         assert!(
-            folded,
-            "行のパスが潰れていない（{:?}）——#1789 が直ったなら本テストは段 2 を測れていない",
+            !crate::infrastructure::path_identity::wide(&row.path).contains(&0xFFFD),
+            "行のパスに置換文字が入っている（上流が解析名を lossy で組んでいる, #1789）: {:?}",
+            row.path
+        );
+        assert!(
+            crate::infrastructure::path_identity::same_path(&row.path, &trash_paths[0]),
+            "行のパスが実体（{:?}）と綴りごと一致しない: {:?}",
+            trash_paths[0],
             row.path
         );
 
