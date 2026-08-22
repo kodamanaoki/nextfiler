@@ -2111,6 +2111,27 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 個別ビュー設定の破棄（#1492）。上の一括適用と違いパレットにも載せる——低頻度で
+    // メニューの位置を覚えていない操作ほど、名前で引ける入口が要る（一括適用のほうは
+    // サブツリー全体を書き換えるので、探し当てて即実行される場所には置かない）。
+    //
+    // 有効条件は `always`。「このフォルダーに個別設定があるか」は config 読み取りなので、
+    // 選択が動くたびに評価される `CommandContext`（#1266）へは入れられない。無かったことは
+    // 実行時にトーストで返す（`preview-encoding` / `archive-encoding` と同じ扱い）。
+    Command {
+        id: menu::IDM_VIEW_RESET_VIEWPROPS,
+        name: "reset-view-props",
+        name_key: "cmd-view-reset-props",
+        menu_key: Some("menu-view-reset-props"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["reset-view", "default-view"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: None,
+    },
     // ===== 設定 / ヘルプ =====
     Command {
         id: menu::IDM_SETTINGS_OPEN,

@@ -313,6 +313,110 @@ impl ViewSettingsController {
         next
     }
 
+    /// アクティブペインのカレントフォルダーの**個別ビュー設定を捨てて既定へ戻す**（#1492）。
+    /// 実際に捨てたら `true`、元から個別設定が無ければ（または保存に失敗したら）`false`。
+    ///
+    /// 戻る先はハードコード既定ではなく**グローバル既定（`view_defaults`）**である。個別設定の
+    /// エントリを消すだけなので、以降このフォルダーは未設定のフォルダーとまったく同じ解決経路
+    /// （#478 のフォールバック）を通る。
+    ///
+    /// 反映は**再列挙**で行う。項目ごとにビューへ書き戻す形にしないのは、隠しファイル表示だけは
+    /// 項目集合そのものを変えるため——`request_navigation` が保存後の値を `NavigationRequest`
+    /// へ載せ、`StreamingSink` が除外を決める。
+    ///
+    /// 7 項目すべてを戻すのは**完了経路**である。`apply_items_to_pane` が末尾で
+    /// `seed_roles_updater_for_pane` を呼び、そこで表示モード・アイコンサイズ・可視カラム・
+    /// 列幅を解決し直してビューへ当てる（ソートとグループ基準は同じ関数内の `build_list_model`）。
+    /// ストリーミングの初回バッチ（`handle_list_dir_partial`）が同じ 4 項目を先に当てるのは
+    /// **描き始めを早くするための最適化**で、`push_batch` を呼ばない FS やタブが隠れている間に
+    /// 破棄された場合でも完了経路だけで既定へ戻り切る（PR#1815 レビュー P2・門番は
+    /// `the_completion_after_a_reset_restores_defaults_without_any_partial_batch`）。
+    ///
+    /// 検索結果（`search://`）はフォルダー単位で保存されない（`persist_*` が早期 return する）
+    /// ので、消せるのはタブの transient オーバーライド（#835 P2 の隠しファイル表示）だけになる。
+    ///
+    /// 効いたかどうかはトーストで返す。何も保存されていないフォルダーで押しても画面は 1 ミリも
+    /// 変わらないので、黙って終わると「効かないコマンド」に見える（#1502 と同じ扱い）。
+    /// 有効/無効で示さないのは、判定に config 読み取りが要るため——`CommandContext` は選択が
+    /// 動くたびに評価されるホットパス（#1266）で、そこへファイル I/O を持ち込めない。
+    pub fn reset_folder_view(state: &mut WindowState) -> bool {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return false;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+
+        if path.search_base().is_some() {
+            // 落とすのは**いま見ている検索結果の**オーバーライドだけ。読む側（`current_show_hidden`
+            // / `request_navigation`）は URL 一致時しか使わないので、別の検索結果由来の残骸を
+            // 落としても表示は 1 ミリも変わらない——それを「戻した」と言うと嘘になり、無駄な
+            // 再列挙まで走る。
+            let url = path.to_canonical_url();
+            let cleared = state
+                .ui
+                .pane_manager
+                .panes
+                .get_mut(pane_index)
+                .map(|p| p.active_tab_mut())
+                .filter(|tab| {
+                    tab.show_hidden_override
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == url)
+                })
+                .and_then(|tab| tab.show_hidden_override.take())
+                .is_some();
+            if cleared {
+                NavigationController::navigate_refresh(state, pane_index, None);
+            }
+            Self::notify_reset(state, cleared);
+            return cleared;
+        }
+
+        let Some(repo) = state.services.config_repository.clone() else {
+            return false;
+        };
+        let mut config = repo.load();
+        if !config.clear_folder_view(&path.to_canonical_url()) {
+            Self::notify_reset(state, false);
+            return false;
+        }
+        // 保存できなければエントリは消えていない。ここで再列挙すると同じ設定が読み直されて
+        // 画面が変わらないため、成功したことにせず理由を返す。
+        if let Err(e) = repo.save(&config) {
+            log::error!("フォルダー個別ビュー設定の破棄を保存できなかった: {e}");
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-view-props-reset-failed"
+                )));
+            }
+            return false;
+        }
+
+        NavigationController::navigate_refresh(state, pane_index, None);
+        // ツリー側も同じ per-folder の隠しファイル表示を引く（#835 P1 と同じ後始末）。
+        if let Some(p) = path.as_physical_path() {
+            let p = p.clone();
+            TreeController::reload_loaded_folder_node(state, &p);
+        }
+        Self::notify_reset(state, true);
+        true
+    }
+
+    /// [`reset_folder_view`](Self::reset_folder_view) の結果をトーストで返す。`cleared` が偽＝
+    /// 「このフォルダーには個別設定が無かった」。
+    fn notify_reset(state: &mut WindowState, cleared: bool) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(if cleared {
+                crate::fl!("toast-view-props-reset")
+            } else {
+                crate::fl!("toast-view-props-none")
+            }));
+        }
+    }
+
     /// アクティブペインの詳細表示で、指定した列 `column` の表示/非表示をトグルする（#836）。現在の
     /// 可視カラム集合をビューから取り、`column` を反転（含めば外し・無ければ加える）してビューへ即
     /// 適用し、このフォルダーの `ViewProperties.visible_columns`（#478 経路）へ永続化する。次回この
@@ -920,5 +1024,294 @@ mod tests {
             None,
             "通常フォルダーのトグルは transient をクリアする"
         );
+    }
+
+    // ─── 既定へ戻す（#1492） ───────────────────────────────────────────────
+
+    /// 「移動（再列挙）を始めたか」を**同期的に**見る。列挙ジョブの投入は非同期なので、
+    /// `try_recv` で「来ていない」を見ると単なる競争になる（#1690）。
+    fn listing_in_flight(state: &WindowState) -> bool {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_some()
+    }
+
+    /// アクティブフォルダーへ 7 項目ぶんの個別設定を積んだ store を据える。
+    fn store_with_full_entry(
+        state: &mut WindowState,
+    ) -> std::sync::Arc<
+        crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore,
+    > {
+        use crate::domain::config::{AppConfig, GROUP_ROLE_NONE, ViewProperties};
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let url = active_url(state);
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([
+                (
+                    url,
+                    ViewProperties {
+                        view_mode: Some("grid".to_string()),
+                        icon_size: Some("extra-large".to_string()),
+                        sort_role: Some("size".to_string()),
+                        sort_descending: Some(true),
+                        show_hidden: Some(true),
+                        visible_columns: Some(vec!["name".to_string(), "size".to_string()]),
+                        column_widths: Some(BTreeMap::from([("name".to_string(), 480)])),
+                        // 番兵（「グループ化しない」の明示保存）。キーを残す実装では既定へ戻らない。
+                        group_role: Some(GROUP_ROLE_NONE.to_string()),
+                    },
+                ),
+                (
+                    "C:\\other".to_string(),
+                    ViewProperties {
+                        view_mode: Some("grid".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            view_defaults: Some(ViewProperties {
+                group_role: Some("type".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let store = Arc::new(RecordingConfigStore(std::sync::Mutex::new(config)));
+        state.services.config_repository = Some(store.clone());
+        store
+    }
+
+    /// 既定へ戻すと、そのフォルダーのエントリだけが消えて**再列挙が始まる**（#1492）。
+    ///
+    /// 再列挙が肝である。隠しファイル表示は項目集合そのものを変えるので、ビューへ値を書き戻す
+    /// 形では戻らない。ここで「保存が消えたこと」だけを見ると、画面が古い設定のまま残る実装が
+    /// 素通りする。
+    #[test]
+    fn resetting_a_folder_drops_its_entry_and_re_enumerates() {
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = create_test_state();
+        let store = store_with_full_entry(&mut state);
+        let url = active_url(&state);
+        let requested = attach_listing_job_manager(&mut state);
+
+        assert!(ViewSettingsController::reset_folder_view(&mut state));
+
+        let saved = store.load();
+        assert_eq!(
+            saved.folder_view(&url),
+            None,
+            "このフォルダーのエントリは消える"
+        );
+        // 番兵で潰していたグループ化がグローバル既定へ戻る（キーを残す実装なら "none" のまま）。
+        assert_eq!(
+            saved.resolved_group_role(&url),
+            Some("type".to_string()),
+            "消した後はグローバル既定へ落ちる"
+        );
+        assert_eq!(
+            saved.resolved_view_mode("C:\\other"),
+            Some("grid".to_string()),
+            "他のフォルダーの個別設定は巻き込まない"
+        );
+        assert!(
+            saved.view_defaults.is_some(),
+            "グローバル既定も巻き込まない"
+        );
+
+        assert!(listing_in_flight(&state), "再列挙が始まるべき");
+        let path = requested
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("現在フォルダーの列挙要求が投入されるべき");
+        assert_eq!(path.to_canonical_url(), url, "再列挙するのは現在フォルダー");
+    }
+
+    /// 個別設定が無いフォルダーでは、保存も再列挙もしない（#1492）。
+    ///
+    /// 「戻すものが無い」を再列挙で誤魔化すと、押すたびに列挙 I/O が走る。返り値だけ偽にして
+    /// 処理は続ける実装をここで止める。
+    #[test]
+    fn resetting_a_folder_without_saved_settings_does_nothing() {
+        use crate::domain::config::{AppConfig, ConfigStore, ViewProperties};
+        use crate::presentation::windows::window_state::pane_test_support::{
+            RecordingConfigStore, attach_listing_job_manager,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut state = create_test_state();
+        let config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\other".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let store = Arc::new(RecordingConfigStore(std::sync::Mutex::new(config)));
+        state.services.config_repository = Some(store.clone());
+        let _requested = attach_listing_job_manager(&mut state);
+
+        assert!(!ViewSettingsController::reset_folder_view(&mut state));
+
+        assert!(!listing_in_flight(&state), "再列挙は始めない");
+        assert_eq!(
+            store.load().resolved_view_mode("C:\\other"),
+            Some("grid".to_string()),
+            "他のフォルダーのエントリは残る"
+        );
+    }
+
+    /// 保存に失敗したら、成功したことにせず再列挙もしない（#1492）。
+    ///
+    /// エントリが消えていないのに再列挙すると、同じ設定が読み直されて画面は変わらない。
+    /// 「戻したのに戻らない」を黙って作らないよう、ここで打ち切る。
+    #[test]
+    fn a_failed_save_does_not_re_enumerate() {
+        use crate::domain::config::{AppConfig, ConfigStore, ViewProperties};
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct FailingSaveStore(AppConfig);
+        impl ConfigStore for FailingSaveStore {
+            fn load(&self) -> AppConfig {
+                self.0.clone()
+            }
+            fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+                Err("disk full".into())
+            }
+        }
+
+        let mut state = create_test_state();
+        let url = active_url(&state);
+        state.services.config_repository = Some(Arc::new(FailingSaveStore(AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                url,
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        })));
+        let _requested = attach_listing_job_manager(&mut state);
+
+        assert!(!ViewSettingsController::reset_folder_view(&mut state));
+        assert!(
+            !listing_in_flight(&state),
+            "保存できていないなら再列挙しない"
+        );
+    }
+
+    /// リセット後の再列挙が **partial 無しで完了しても**、表示モード・アイコンサイズ・可視列が
+    /// 既定へ戻る（PR#1815 レビュー P2）。
+    ///
+    /// ストリーミングの初回バッチ（`handle_list_dir_partial`）は任意の最適化で、`push_batch` を
+    /// 1 度も呼ばない FS がありうる。ここは完了経路（`apply_items_to_pane`）だけを通し、その
+    /// 末尾の `seed_roles_updater_for_pane` が保存値を解決し直してビューへ当てることを固定する。
+    /// この不変条件は #535/#836/#883 のものだが、**どのテストも押さえていなかった**——リセットは
+    /// 再列挙 1 経路に全部を委ねるので、ここが外れると「エントリは消えて成功トーストも出るのに
+    /// 画面は旧設定のまま」になる。
+    #[test]
+    fn the_completion_after_a_reset_restores_defaults_without_any_partial_batch() {
+        use crate::presentation::itemviews::columns;
+        use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let _store = store_with_full_entry(&mut state);
+        let _requested = attach_listing_job_manager(&mut state);
+
+        // 利用者が見ている状態＝保存値どおりのグリッド・特大・名前とサイズだけ。
+        {
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("list view");
+            lv.set_view_mode(ViewMode::Grid);
+            let _ = lv.set_icon_size(IconSize::ExtraLarge);
+            lv.set_visible_columns(Some(vec![columns::NAME, columns::SIZE]));
+        }
+
+        assert!(ViewSettingsController::reset_folder_view(&mut state));
+
+        // partial を 1 度も通さず完了だけを流す（`handle_list_dir_complete` の合流点）。
+        let items: Vec<crate::domain::FileItem> =
+            (0..5).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("完了経路が通ること");
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("list view");
+        assert_eq!(
+            lv.view_mode(),
+            Some(ViewMode::List),
+            "表示モードが既定へ戻る"
+        );
+        assert_eq!(
+            lv.icon_size(),
+            Some(IconSize::default()),
+            "アイコンサイズが既定へ戻る"
+        );
+        assert_eq!(
+            lv.visible_columns(),
+            columns::default_columns().collect::<Vec<_>>(),
+            "可視列が既定へ戻る"
+        );
+    }
+
+    /// 検索結果（`search://`）で戻せるのは、その検索結果に対して一時的にトグルした隠しファイル
+    /// 表示だけ（#1492）。フォルダー単位の保存を持たない（`persist_*` が早期 return する）ので、
+    /// 消す対象はタブの transient オーバーライド（#835 P2）に限られる。
+    #[test]
+    fn resetting_a_search_view_clears_the_transient_override() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = create_test_state();
+        let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
+        let url = search.to_canonical_url();
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let idx = pane.add_tab(search);
+        pane.active_tab_index = idx;
+        let requested = attach_listing_job_manager(&mut state);
+
+        // オーバーライドが無ければ戻すものが無い（黙って再列挙しない）。
+        assert!(!ViewSettingsController::reset_folder_view(&mut state));
+        assert!(!listing_in_flight(&state), "戻すものが無ければ再列挙しない");
+
+        // 別の検索結果由来の残骸も「戻すもの」ではない。読む側は URL 一致時しか使わないので、
+        // 落としても表示は変わらない——戻したことにすると嘘の成功になる。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some(("search://file:///C:/other?q=x".to_string(), true));
+        assert!(!ViewSettingsController::reset_folder_view(&mut state));
+        assert!(!listing_in_flight(&state), "URL の違う残骸では再列挙しない");
+
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some((url, true));
+
+        assert!(ViewSettingsController::reset_folder_view(&mut state));
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .show_hidden_override,
+            None,
+            "一時的なトグルは落ちる"
+        );
+        assert!(listing_in_flight(&state), "落とした値で再列挙する");
+        let _ = requested.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
     }
 }

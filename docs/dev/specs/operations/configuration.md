@@ -181,6 +181,7 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 | 解決 | `resolved_sort` / `resolved_view_mode` / `resolved_show_hidden` / `resolved_visible_columns` / `resolved_column_widths` / `resolved_icon_size` / `resolved_group_role` |
 | 更新（部分 upsert） | `set_folder_sort` / `set_folder_view_mode` / `set_folder_show_hidden` / `set_folder_visible_columns` / `set_folder_column_widths` / `set_folder_icon_size` / `set_folder_group_role` |
 | サブツリー一括適用 | `resolved_view_properties`（スナップショット）/ `apply_view_properties_to`（エントリ全置換） |
+| 既定へ戻す | `clear_folder_view`（エントリ削除。消えたら `true`） |
 
 - `sort_role` / `view_mode` / `icon_size` などは domain 層が application / presentation 層の enum に
   依存しないよう**文字列**で保持し、`SortRole::from_config_str` / `IconSize::from_config_str` などが
@@ -199,6 +200,11 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 - `set_folder_*` は指定項目だけを upsert して他フィールドを保持するのに対し、
   `apply_view_properties_to` はエントリ全体を置き換える（サブツリー一括適用で、開始フォルダーで
   未設定＝`None` の項目を子孫でも `None` に揃え、同じ上位フォールバックへ寄せるため）。
+- `clear_folder_view` は 1 フォルダーのエントリを**丸ごと消す**（[表示設定を既定に戻す](commands.md#表示設定を既定に戻す)）。
+  項目ごとに `None` を書き戻す形にしないのは、`group_role` の番兵 `"none"` が「キー無し」とは
+  別の状態であり、キーを残したままではグローバル既定へ戻せないため。空になった `folder_views` は
+  `None` へ畳む——`pinned_folders` と違い「未 seed」と「全消し」を区別しない（未登録フォルダーは
+  `view_defaults` へ落ちるだけで再 seed の対象が無い）ので、空テーブルを書き残す意味がない。
 
 #### pinned_folders
 
