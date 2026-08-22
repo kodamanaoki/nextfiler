@@ -2691,24 +2691,22 @@ fn test_parent_wsl_distribution_share_root() {
     );
 }
 
+/// Business 形式の共有リンク（`/:f:/g/`）に**親は無い**（#1796）。
+///
+/// このテストは以前、`parent()` が `%3Af%3A/g/personal/user_contoso_com` を返すことを
+/// 「完全一致で」固定していた。**それは欠陥を契約として書き写したもの**で、返る値は
+/// 開くことも共有リンクと判別することもできない URL だった（`:f:` はライブラリ名でも
+/// フォルダー名でもなく、`?e=…` トークンも落ちる）。
 #[test]
 fn test_parent_onedrive_business_sharing_link_nested() {
-    // Business 形式の共有リンク URL（/:f:/g/ プレフィックス）の深いパスから
-    // parent() を呼ぶと上位セグメントの URL が返る
     let od = VirtualPath::OneDrive {
         url: "https://contoso-my.sharepoint.com/:f:/g/personal/user_contoso_com/AbCdEfGh"
             .to_string(),
     };
-    // segments (decoded) = [":f:", "g", "personal", "user_contoso_com", "AbCdEfGh"] (5セグメント)
-    // parent() は末尾を除いた4セグメントを再エンコードして URL を構築する。
-    // ":f:" → "%3Af%3A" にエンコードされることを含め完全一致で検証する。
     assert_eq!(
         od.parent(),
-        Some(VirtualPath::OneDrive {
-            url: "https://contoso-my.sharepoint.com/%3Af%3A/g/personal/user_contoso_com"
-                .to_string(),
-        }),
-        "5セグメントの Business 共有リンクの parent() は末尾セグメントを除いた URL を返す"
+        None,
+        "Business 共有リンクは不透明な locator なので上位階層を持たない"
     );
 }
 
@@ -2778,6 +2776,71 @@ fn test_is_sharepoint_sharing_url_false_cases() {
             url
         );
     }
+}
+
+/// **短縮リンクはホストで判定する**（PR #1814 レビュー P2）。
+///
+/// `1drv.ms` は OneDrive / SharePoint の**項目名として実在しうる綴り**なので、部分文字列で
+/// 拾うと通常のフォルダーが共有リンク扱いになる。実測では `parent()` が `None`・
+/// `is_root_location()` が真になり、パンくずが途中で切れて「上へ」が消え、#1164 の転送元
+/// ルートガードにも掛かっていた。
+///
+/// 構造マーカー側（`/:f:/s/`）に同じ穴は無い——`:` は項目名に使えない文字なので、名前と
+/// 衝突しない。ここで縛るのはホスト判定の側だけ。
+#[test]
+fn only_the_1drv_ms_host_is_a_short_sharing_link() {
+    for url in [
+        "https://1drv.ms/f/s!abcd?e=xyz",
+        "https://1drv.ms/f/c/abc123def456",
+        // ホストの大小は URL の規約どおり無視する。
+        "https://1DRV.MS/f/s!abcd",
+    ] {
+        assert!(
+            VirtualPath::is_onedrive_short_link(url),
+            "短縮リンク: {url}"
+        );
+        assert!(
+            VirtualPath::is_sharepoint_sharing_url(url),
+            "共有リンク: {url}"
+        );
+    }
+
+    for url in [
+        // `1drv.ms` という名前のフォルダー。ここが本来の欠陥。
+        "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms/Sub",
+        "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms",
+        "https://contoso.sharepoint.com/sites/Team/Docs/1drv.ms/Sub",
+        // クエリの値に出てくる場合も同じ。
+        "https://contoso-my.sharepoint.com/personal/u/Documents/Sub?src=1drv.ms",
+        // 別ホストのサブドメイン・接尾辞は短縮リンクではない。
+        "https://evil.example.com/1drv.ms/x",
+        "https://not1drv.ms/f/abc",
+    ] {
+        assert!(
+            !VirtualPath::is_onedrive_short_link(url),
+            "短縮リンクではない: {url}"
+        );
+        assert!(
+            !VirtualPath::is_sharepoint_sharing_url(url),
+            "共有リンクではない: {url}"
+        );
+    }
+
+    // **動詞まで見て初めて欠陥が閉じたと言える。** 述語だけ直して合流点の挙動を見ないと、
+    // `parent()` / `is_root_location()` の取り違えを取りこぼす。
+    let named = VirtualPath::from_string(
+        "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms/Sub",
+    );
+    assert!(!named.is_opaque_sharing_location());
+    assert_eq!(
+        named.parent().map(|p| p.to_canonical_url()),
+        Some("https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms".to_string()),
+        "`1drv.ms` という名前のフォルダーの親は従来どおり 1 段上"
+    );
+    assert!(
+        !named.is_root_location(),
+        "通常の項目がルート扱い（＝転送元ガードの対象）になってはいけない"
+    );
 }
 
 #[test]
@@ -3666,6 +3729,125 @@ fn onedrive_and_sharepoint_roots_stay_roots_with_a_query() {
             "1 段下はルートではない: {url}"
         );
     }
+}
+
+/// 共有リンクで使う 4 形。SharePoint（`/:f:/s/`）・OneDrive Business（`/:f:/g/`）・
+/// 短縮リンク（`1drv.ms`）を、クエリ（`?e=…` トークン）の有無ごと並べたもの。
+const SHARING_LINKS: [&str; 5] = [
+    "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+    "https://contoso.sharepoint.com/:f:/s/Team/Ec12345",
+    "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+    "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999",
+    "https://1drv.ms/f/s!abcd?e=xyz",
+];
+
+/// **共有リンクに親は無い**（#1796）。
+///
+/// `/:f:/s/Team/Ec12345?e=abcd` は不透明な locator で、`:f:` はライブラリ名でも `s` /
+/// `Team` はフォルダーでもない。構造として割って書き戻していたため、`parent()` は
+/// `…/%3Af%3A/s/Team`——**開くことも [`VirtualPath::is_sharepoint_sharing_url`] で
+/// 判別することもできない値**——を返し、`?e=` トークンまで落としていた。
+///
+/// Issue が挙げた「サイトルートへ落とす」は採らない。`/:f:/s/Team/` の `Team` がサイト名に
+/// 見えるのは SharePoint の一形式にすぎず、`/:f:/g/` は別構造・`1drv.ms` に至っては構造が
+/// 無い。招待された相手が上位を見られる保証も無い（#1795 の「不透明な識別子に子を連結しても
+/// 場所にならない」と同型で、向きが逆なだけ）。
+///
+/// **対照が要る**——「常に `None`」にする変異は共有リンクだけ見ていても通ってしまう。
+#[test]
+fn sharing_links_have_no_parent() {
+    for url in SHARING_LINKS {
+        let vp = VirtualPath::from_string(url);
+        assert!(vp.is_opaque_sharing_location(), "前提: 共有リンク: {url}");
+        assert_eq!(vp.parent(), None, "共有リンクに上位階層は無い: {url}");
+    }
+
+    // 対照。共有リンクでない SharePoint / OneDrive の 1 段下は従来どおり親を返す
+    // （＝ガードが SharePoint / OneDrive 全体を潰していない）。
+    for (url, parent) in [
+        (
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Sub",
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+        ),
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/Sub",
+            "https://contoso-my.sharepoint.com/personal/u/Documents",
+        ),
+    ] {
+        assert_eq!(
+            VirtualPath::from_string(url)
+                .parent()
+                .map(|p| p.to_canonical_url()),
+            Some(parent.to_string()),
+            "共有リンクでない場所の親は従来どおり: {url}"
+        );
+    }
+}
+
+/// 親を持たない以上、共有リンクは**ルート扱い**になる（#1796 の帰結）。
+///
+/// SharePoint / OneDrive の [`VirtualPath::is_root_location`] は `parent().is_none()` で
+/// 定義されているので、上の変更がそのままここへ伝わる。意味としても正しい——共有リンクは
+/// 「リンク 1 本で開いた入れ物そのもの」で、上位から見た 1 項目ではない。
+///
+/// 影響先は 2 つとも安全側に倒れる:
+/// - #1164 の転送元ガード（`selection_contains_root`）は**選択項目**のパスを見る。共有リンク
+///   一覧の子は Graph の `webUrl` 由来の解決済みパスなので、そちらは変わらない。
+/// - フォルダー存在プローブ（`dir_watcher_controller`）はルートで打ち切る。解決前／失敗時の
+///   共有リンクに遡れる祖先は無いので、打ち切りが正しい。
+#[test]
+fn sharing_links_are_root_locations() {
+    for url in SHARING_LINKS {
+        assert!(
+            VirtualPath::from_string(url).is_root_location(),
+            "共有リンクはルート扱い: {url}"
+        );
+    }
+    // 対照。共有リンクでない 1 段下はルートではない。
+    for url in [
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Sub",
+        "https://contoso-my.sharepoint.com/personal/u/Documents/Sub",
+    ] {
+        assert!(
+            !VirtualPath::from_string(url).is_root_location(),
+            "共有リンクでない 1 段下はルートではない: {url}"
+        );
+    }
+}
+
+/// `normalize()` も共有リンクを**恒等写像**で返す（#1793 で入れた規約を #1796 の合流点へ
+/// 畳んだ後も保つこと）。
+///
+/// SharePoint と OneDrive を**両方**見るのが要点——ガードは元々バリアントごとに 2 か所へ
+/// 書き写されていたので、片方だけ畳む変異は片側しか見ないテストを素通りする。
+#[test]
+fn normalize_leaves_sharing_links_verbatim() {
+    for url in SHARING_LINKS {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(
+            vp.normalize(),
+            vp,
+            "normalize は共有リンクを触らない: {url}"
+        );
+        assert_eq!(
+            vp.normalize().to_canonical_url(),
+            url,
+            "綴りが 1 文字も変わらない（`:f:` も `?e=` も残る）: {url}"
+        );
+    }
+    // 対照。共有リンクでない側は従来どおり `.` / `..` を解決して正規化する。
+    assert_eq!(
+        VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Docs/a/../b")
+            .normalize()
+            .to_canonical_url(),
+        "https://contoso.sharepoint.com/sites/Team/Docs/b",
+    );
+    assert_eq!(
+        VirtualPath::from_string("https://contoso-my.sharepoint.com/personal/u/Documents/a/../b")
+            .normalize()
+            .to_canonical_url(),
+        "https://contoso-my.sharepoint.com/personal/u/Documents/b",
+    );
 }
 
 // ─── Box ────────────────────────────────────────────────────────────────────

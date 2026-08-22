@@ -981,4 +981,47 @@ fn search_capability_declines_sharing_link_bases() {
         ),
         "Business の共有リンクも引き受けないべき"
     );
+    assert!(
+        fs.supports_search(
+            Path::new("https://onedrive.live.com/Documents/1drv.ms/Sub"),
+            &q
+        ),
+        "`1drv.ms` という名前のフォルダーは短縮共有リンクではない（PR #1814 レビュー P2）"
+    );
+}
+
+/// **FS 境界の共有リンク判定はドメインと同じ綴りを指す**（PR #1814 レビュー P2）。
+///
+/// この述語は `list_directory` を `/shares/{id}` 経路へ振り分け、`resolve_canonical_path` と
+/// `supports_search` も決める。ドメインの [`VirtualPath::is_sharepoint_sharing_url`] と食い違うと、
+/// ドメインが「通常の項目」と読む URL を FS が共有リンクとして API へ投げる——`1drv.ms` は
+/// 項目名として実在しうる綴りなので、部分文字列判定のままだとその食い違いが起きる。
+///
+/// **両者が一致することを直に固定する**（片方だけ直したときに落ちるのがこのテスト）。
+#[test]
+fn the_fs_sharing_url_predicate_agrees_with_the_domain_one() {
+    use crate::domain::virtual_path::VirtualPath;
+
+    for (url, expected) in [
+        ("https://1drv.ms/f/c/abc123", true),
+        (
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/AbC?e=z",
+            true,
+        ),
+        // `1drv.ms` という名前のフォルダー / クエリの値は共有リンクではない。
+        ("https://onedrive.live.com/Documents/1drv.ms/Sub", false),
+        ("https://onedrive.live.com/Documents/Sub?src=1drv.ms", false),
+        ("https://onedrive.live.com/Documents/Work", false),
+    ] {
+        assert_eq!(
+            super::is_sharing_url_impl(url),
+            expected,
+            "FS 境界の判定: {url}"
+        );
+        assert_eq!(
+            VirtualPath::is_sharepoint_sharing_url(url),
+            expected,
+            "ドメインの判定（FS と一致すること）: {url}"
+        );
+    }
 }

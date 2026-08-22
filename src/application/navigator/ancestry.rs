@@ -272,6 +272,43 @@ mod tests {
         );
     }
 
+    /// 共有リンクのパンくずに**存在しないノードを並べない**（#1796）。
+    ///
+    /// `parent()` が構造を割って書き戻していた頃、共有リンクの祖先チェーンは
+    /// `%3Af%3A > %3Af%3A/s > %3Af%3A/s/Team > 自分` になっていた——どれも開けない場所で、
+    /// パンくずのクリックとツリーの自動展開がそこへ行こうとする。ここが**ペイン側から見た
+    /// 到達点**（[`ancestor_chain`] はパンくずとツリー同期が共有する唯一の並び）。
+    ///
+    /// `Some(自分自身)` を返す実装にすると上の `while let Some(parent)` が止まらないので、
+    /// この形（`None` で打ち切る）でなければならない。
+    #[test]
+    fn sharing_link_chain_has_no_fabricated_ancestors() {
+        for (url, service_root) in [
+            (
+                "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+                SHAREPOINT_ROOT_PATH,
+            ),
+            (
+                "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+                ONEDRIVE_ROOT_PATH,
+            ),
+            ("https://1drv.ms/f/s!abcd?e=xyz", ONEDRIVE_ROOT_PATH),
+        ] {
+            let path = VirtualPath::from_string(url);
+            let chain = urls(&path);
+            assert_eq!(
+                chain,
+                vec![
+                    CLOUD_ROOT_PATH.to_string(),
+                    service_root.to_string(),
+                    url.to_string(),
+                ],
+                "共有リンクの祖先は「クラウド > サービスルート > 自分」だけ: {url}"
+            );
+            assert_no_duplicates(&path);
+        }
+    }
+
     #[test]
     fn chain_is_never_empty() {
         // どのバリアントでも最低限「自分自身」は返る

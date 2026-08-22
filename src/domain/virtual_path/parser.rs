@@ -272,14 +272,52 @@ impl VirtualPath {
         }
     }
 
+    /// 個人用 OneDrive の短縮共有リンク（`https://1drv.ms/…`）か。**ホストで判定する**
+    /// （PR #1814 レビュー P2）。
+    ///
+    /// `contains("1drv.ms")` では、`1drv.ms` という名前のフォルダー
+    /// （`…/Documents/1drv.ms/Sub`）やクエリの値（`?src=1drv.ms`）まで共有リンク扱いになる。
+    /// **`1drv.ms` は OneDrive / SharePoint の項目名として実在しうる綴り**なので、これは
+    /// 構造マーカー側（`/:f:/s/`）には無い穴——あちらの `:` は項目名に使えない文字なので、
+    /// 名前と衝突しない。
+    ///
+    /// この 1 本を**ドメインと FS 境界の両方**が引く（`onedrive_filesystem` の
+    /// `is_sharing_url`）。片方だけ直すと、ドメインが「通常の項目」と読む綴りを FS が
+    /// `/shares/` へ投げる食い違いになる。
+    pub fn is_onedrive_short_link(s: &str) -> bool {
+        url::Url::parse(s)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("1drv.ms")))
+            .unwrap_or(false)
+    }
+
     /// SharePoint / OneDrive 共有リンクかどうかを判定する。
     /// - SharePoint: /:X:/s/ または /:X:/g/ のパスセグメントを含む
-    /// - 個人用 OneDrive 短縮リンク: 1drv.ms ドメイン
+    /// - 個人用 OneDrive 短縮リンク: 1drv.ms ホスト（[`Self::is_onedrive_short_link`]）
     pub fn is_sharepoint_sharing_url(s: &str) -> bool {
-        if s.contains("1drv.ms") {
+        if Self::is_onedrive_short_link(s) {
             return true;
         }
         s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
+    }
+
+    /// この場所が**不透明な共有リンク**か（[`Self::is_sharepoint_sharing_url`] のバリアント
+    /// 持ち上げ）。
+    ///
+    /// 共有リンクは「その 1 個の項目へのリンク」であって、階層のあるパスではない。綴りを
+    /// 構造として割ると `:f:` がライブラリ名／パスセグメントと誤解釈され、書き戻しで
+    /// `%3Af%3A` に壊れて**以後この判定自体が効かなくなる**（`?e=…` トークンも落ちる）。
+    /// そのため構造を読む動詞は、その合流点でこの述語を 1 回だけ引いて素通しする。
+    ///
+    /// 判定の中身（どの綴りが共有リンクか）は上の 1 関数が唯一のソースで、ここはそれを
+    /// 「SharePoint / OneDrive バリアントの URL」へ当てるだけ。**動詞ごとに
+    /// `SharePoint` / `OneDrive` の 2 腕へ書き写さない**ための入れ物（#1753 / #1796）。
+    pub fn is_opaque_sharing_location(&self) -> bool {
+        matches!(
+            self,
+            Self::SharePoint { url } | Self::OneDrive { url }
+                if Self::is_sharepoint_sharing_url(url)
+        )
     }
 
     /// https:// URL を (site_url_without_scheme, library_name, item_path) に分割する
