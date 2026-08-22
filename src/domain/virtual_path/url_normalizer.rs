@@ -5,7 +5,14 @@ use std::path::{Component, Path, PathBuf, Prefix};
 /// 「どこからがクエリか」を決める**唯一の規則**。入力の正規化
 /// （[`normalize_https_url_for_input`]）・表示の復号
 /// （[`decode_https_url_path_for_display`]）・名前と `join`
-/// （[`VirtualPathOps`](super::ops::VirtualPathOps)）が同じ答えを返すために共有する。
+/// （[`VirtualPathOps`](super::ops::VirtualPathOps)）・**FS 境界パスの連結と分解**
+/// （[`join_child`] / [`split_child`]）が同じ答えを返すために共有する。
+///
+/// 境界パスまで同じ規則を通すのが #1804。ドメインの `join` だけ直しても、FS 境界の連結は
+/// `VirtualPath` を通らない別の関数なので取り残される（#1753 と同型）。
+///
+/// [`join_child`]: crate::domain::fs_boundary_path::join_child
+/// [`split_child`]: crate::domain::fs_boundary_path::split_child
 ///
 /// # 規則
 ///
@@ -25,7 +32,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 ///
 /// Dropbox は格納時にクエリを落とす（#1788）ので本体しか来ないが、同じ規則を通す——
 /// 3 バリアントで割り方を分けると、片方を直したときにもう片方が取り残される（#1753）。
-pub(super) fn split_https_url_query(url: &str) -> (&str, &str) {
+pub(crate) fn split_https_url_query(url: &str) -> (&str, &str) {
     match url.find('?') {
         Some(pos) => (&url[..pos], &url[pos..]),
         None => (url, ""),

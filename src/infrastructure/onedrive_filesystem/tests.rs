@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
-use crate::domain::file_system::WebOpenableFileSystem;
+use crate::domain::file_system::{WebOpenableFileSystem, WritableFileSystem};
+use crate::domain::fs_boundary_path::join_child;
 use crate::infrastructure::graph_api_utils;
 use crate::tests::mocks::cloud_auth_mock::{
     auth_service_refreshing, auth_service_with_provider, auth_service_with_token,
@@ -523,6 +524,121 @@ async fn test_create_file_sends_content_length_zero() {
         "作成した項目のパスを返すこと"
     );
     _mock.assert_async().await;
+}
+
+// ─── クエリ付きロケーションの直下（#1804）─────────────────────────────────
+
+/// OneDrive 個人用サイトのクエリ付き URL。`?role=personal` は場所の接尾辞で、名前でも
+/// セグメントでもない（#1795）。共有リンク（`?e=…`）でも同じ形になる。
+const QUERY_BEARING_DIR: &str =
+    "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal";
+
+/// 直下の項目の存在確認が、**その項目**を見に行くこと（#1804）。
+///
+/// `join_child` がクエリの後ろへ子を足していたころは、`url::Url` から見て
+/// `role=personal/New File` がまるごとクエリの値だったので item_path から子が消え、Graph へは
+/// **宛先フォルダー自身**の URL が飛んでいた。フォルダーは実在しディレクトリなので:
+///
+/// - copy / move の上書き可否（#1102）が、実際の宛先ファイルではなく親フォルダーの状態で決まる。
+/// - 新規作成の一意名解決（`resolve_unique_name`）は `New File`, `New File (2)`, … の**どの
+///   候補でも「既にある」**と答える。あのループには上限が無いので、1 周ごとに Graph へ 1 往復
+///   しながら永遠に回る。
+///
+/// フォルダー自身のモックを `expect(0)` で置いてあるのが要点——「子の URL を叩いたか」だけでなく
+/// **「フォルダーを見に行っていないか」**を測る。
+///
+/// 2 つの消費者を両方通す。`get_item_async` は copy / move が上書き可否のために呼ぶ入口
+/// （`join_child(dest, &item_name)` の結果をそのまま渡す）、`exists_async` は
+/// `unique_name::name_exists` が最後に落ちる先。同じ `resolve_context` を通るが、**どちらが
+/// 壊れていたかを言えるように別々に測る**。
+#[tokio::test]
+async fn existence_check_under_a_query_bearing_dir_looks_at_the_child() {
+    let mut server = Server::new_async().await;
+
+    let mock_child = server
+        .mock("GET", "/me/drive/root:/My%20Work/New%20File")
+        .with_status(404)
+        .expect(2)
+        .create_async()
+        .await;
+    // 子が消えると叩かれる URL（フォルダー自身）。**実在するディレクトリとして完全な応答**を
+    // 返すことが要点——欠けた JSON にすると、壊れていても「デシリアライズ失敗」で `Err` になり、
+    // 「子を見ている」と区別が付かないまま緑になる。
+    let mock_dir = server
+        .mock("GET", "/me/drive/root:/My%20Work")
+        .with_status(200)
+        .with_body(
+            r#"{
+                "id": "dir1",
+                "name": "My Work",
+                "size": 0,
+                "lastModifiedDateTime": "2026-08-01T00:00:00Z",
+                "folder": {"childCount": 0}
+            }"#,
+        )
+        .expect(0)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let target = join_child(Path::new(QUERY_BEARING_DIR), "New File");
+
+    // copy / move の上書き可否（#1102）はこの戻り値で決まる。フォルダー自身を見ていると
+    // 「実在するディレクトリ」が返り、宛先ファイルの有無と無関係に判定される。
+    assert!(
+        fs.get_item_async(&target).await.is_err(),
+        "存在しない子の項目情報が取れている（宛先フォルダー自身を見ている）: {target:?}"
+    );
+    // 一意名解決（`unique_name::name_exists`）が最後に落ちる先。
+    assert!(
+        !fs.exists_async(&target).await.unwrap(),
+        "存在しない子を「ある」と答えている（宛先フォルダー自身を見ている）: {target:?}"
+    );
+    mock_child.assert_async().await;
+    mock_dir.assert_async().await;
+}
+
+/// クエリ付きロケーションの直下にフォルダーを作ると、**そのフォルダーの下**へ作られること（#1804）。
+///
+/// `WritableFileSystem::create_dir` が受け取るのは `join_child` が組んだ「作るフォルダー自身の
+/// パス」で、名前と親へ割り戻すのは `split_child`。素の `Path::file_name()` / `Path::parent()` で
+/// 割ると、名前が `NewFolder?role=personal` になり親からはクエリが落ちる——連結側だけ直すと
+/// **今度はここが壊れる**（#1772 / #1757 と同型）ので、対で測る。
+///
+/// 測るのは綴りではなく**実体がどこにできるか**＝POST の URL とボディの `name`。
+///
+/// `create_dir` は同期メソッドで内部が `block_on_async` なので、current-thread ランタイム上で
+/// 直接呼ぶとドライバを塞ぐ。本番同様に `spawn_blocking` から実行する。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_dir_under_a_query_bearing_dir_targets_that_dir() {
+    let mut server = Server::new_async().await;
+
+    let mock_create = server
+        .mock("POST", "/me/drive/root:/My%20Work:/children")
+        .match_body(mockito::Matcher::Json(serde_json::json!({
+            "name": "NewFolder",
+            "folder": {},
+            "@microsoft.graph.conflictBehavior": "fail"
+        })))
+        .with_status(201)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let created = tokio::task::spawn_blocking(move || {
+        let fs = create_test_fs(&url, OneDriveType::Business);
+        let target = join_child(Path::new(QUERY_BEARING_DIR), "NewFolder");
+        WritableFileSystem::create_dir(&fs, &target, None).map(|p| (target, p))
+    })
+    .await
+    .expect("blocking task should not panic")
+    .expect("create_dir should succeed");
+
+    assert_eq!(
+        created.1, created.0,
+        "作成した項目のパス（Undo の `created`）は渡されたパスそのもの"
+    );
+    mock_create.assert_async().await;
 }
 
 // ─── 外部オープン用 URL（#857 / #858）─────────────────────────────────────
