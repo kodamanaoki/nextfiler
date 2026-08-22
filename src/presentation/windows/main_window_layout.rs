@@ -1,6 +1,6 @@
 use super::pane_layout::{PaneLayoutStrategy, dual::DualPaneLayout, single::SinglePaneLayout};
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
-use crate::presentation::components::specs::BreadcrumbBarOperation;
+use crate::presentation::components::specs::{BreadcrumbBarOperation, ToolbarOperation};
 use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -185,29 +185,41 @@ impl MainWindowLayout {
         //
         // ツリー（`layout_content`）と同じく、可視の切替はここで `ShowWindow` する。非表示の
         // ときは配置もしない——帯の外へ動かす必要は無く、隠したまま位置だけ動かすと次に出した
-        // ときに一瞬前の場所へ出る。
-        //
-        // **帯だけ隠しても DriveBar は消えない。** DriveBar（#832）はコマンドバーの子ではなく
-        // **親（メインウィンドウ）の子＝帯の兄弟**で、帯の上に重ねて置いてある
-        // （`Toolbar::new` が `DriveBar::new(parent, ..)` で作る。帯へ Mica を通すために
-        // GDI の子を帯の内側へ置けない、という #822 の制約から来ている）。帯だけを隠すと、
-        // 縮んだ帯の上にドライブのコンボだけが取り残されてアドレスバー行へ重なる（実機で確認）。
-        // 委譲を `ToolbarOperation` の既定メソッドへ入れないのは、`apply_accessible_name` と
-        // 同じ理由——委譲自体が実装側へ写ると、呼び出し側で落とせなくなる。
+        // ときに一瞬前の場所へ出る。隠す対象は [`Self::band_windows`]（DriveBar を取りこぼす
+        // のを防ぐため名前のある関数にしてある）。
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
             let cmd = if show_toolbar { SW_SHOW } else { SW_HIDE };
-            let bar = tb.get_handle();
-            let drive = tb.get_drive_bar().map(|db| db.get_handle());
+            let targets = Self::band_windows(tb.as_ref());
             // 出すときは先に配置してから見せる（前の位置で 1 コマ出さない）。
             if show_toolbar {
                 tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
             }
-            for h in [Some(bar), drive].into_iter().flatten() {
+            for h in targets.into_iter().flatten() {
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(h, cmd) };
             }
         }
 
         total_header_height
+    }
+
+    /// ツールバーの表示切替（#1505）で `ShowWindow` する窓。
+    ///
+    /// **帯だけ隠しても DriveBar は消えない。** DriveBar（#832）はコマンドバーの子ではなく
+    /// **親（メインウィンドウ）の子＝帯の兄弟**で、帯の上に重ねて置いてある
+    /// （`Toolbar::new` が `DriveBar::new(parent, ..)` で作る。帯へ Mica を通すために GDI の
+    /// 子を帯の内側へ置けない、という #822 の制約から来ている）。帯だけを隠すと、縮んだ帯の
+    /// 上にドライブのコンボだけが取り残されてアドレスバー行へ重なる（#1505 の実機検証で実際に
+    /// 出た）。
+    ///
+    /// 委譲を `ToolbarOperation` の既定メソッドへ入れないのは `apply_accessible_name` と同じ
+    /// 理由——委譲自体が実装側（本番とモックの両方）へ写ると、呼び出し側で落とせなくなる。
+    /// 代わりにここを名前のある関数にして、**両方が対象に入っていること**を
+    /// `the_band_hides_the_drive_bar_too` が押さえる。
+    fn band_windows(tb: &dyn ToolbarOperation) -> [Option<HWND>; 2] {
+        [
+            Some(tb.get_handle()),
+            tb.get_drive_bar().map(|db| db.get_handle()),
+        ]
     }
 
     unsafe fn layout_status_bar(
@@ -531,6 +543,74 @@ impl MainWindowLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ツールバーを隠す対象に DriveBar が入っていること（#1505）。
+    ///
+    /// DriveBar は帯の子ではなく**兄弟**なので、`tb.get_handle()` だけを隠すと縮んだ帯の上に
+    /// ドライブのコンボが取り残される。実機で一度やった事故なので、ここで固定する。
+    #[test]
+    fn the_band_hides_the_drive_bar_too() {
+        use crate::tests::mocks::MockToolbar;
+
+        let bar = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
+        let drive = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(2));
+        let mut toolbar = MockToolbar::new();
+        toolbar.handle = bar;
+        toolbar.drive_bar.handle = drive;
+
+        let targets: Vec<HWND> = MainWindowLayout::band_windows(&toolbar)
+            .into_iter()
+            .flatten()
+            .collect();
+
+        assert_eq!(
+            targets,
+            vec![bar, drive],
+            "帯と DriveBar の両方が表示切替の対象であること（DriveBar は帯の兄弟）"
+        );
+    }
+
+    /// DriveBar を持たない実装（生成に失敗した場合）でも帯だけは対象に残る（#1505）。
+    #[test]
+    fn the_band_still_hides_itself_without_a_drive_bar() {
+        use crate::presentation::components::specs::DriveBarOperation;
+
+        struct BarOnly(HWND);
+        impl ToolbarOperation for BarOnly {
+            fn get_handle(&self) -> HWND {
+                self.0
+            }
+            fn set_focus(&self) {}
+            fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
+                None
+            }
+            fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn apply_theme(
+                &mut self,
+                _: crate::presentation::theme::CommandBarColors,
+                _: crate::presentation::theme::DriveBarColors,
+                _: crate::presentation::components::popup_menu::MenuPopupStyle,
+                _: u32,
+                _: windows::Win32::Graphics::Gdi::HFONT,
+            ) {
+            }
+            fn set_command_context(
+                &mut self,
+                _: crate::presentation::command_registry::CommandContext,
+            ) {
+            }
+            fn overflow_items(&self) -> Vec<(usize, bool)> {
+                Vec::new()
+            }
+        }
+
+        let bar = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
+        let targets: Vec<HWND> = MainWindowLayout::band_windows(&BarOnly(bar))
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(targets, vec![bar]);
+    }
 
     /// `Theme::scale`（`theme.rs`）と同じ換算。DPI を振って境界を組み立てるために置く。
     fn scaled(value: i32, dpi: i32) -> i32 {

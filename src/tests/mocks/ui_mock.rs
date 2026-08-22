@@ -1064,6 +1064,12 @@ impl AddressBarOperation for MockAddressBar {
 /// [`DriveBar`]: crate::presentation::components::drive_bar::DriveBar
 #[derive(Clone, Default)]
 pub struct MockDriveBar {
+    /// ドライブ帯のウィンドウハンドル。既定は null。**本番では帯（コマンドバー）の子ではなく
+    /// 兄弟**（#822 の制約。[`MainWindowLayout::band_windows`] 参照）なので、帯と別の値を
+    /// 入れて「両方が表示切替の対象に入っているか」を観測できるようにしてある。
+    ///
+    /// [`MainWindowLayout::band_windows`]: crate::presentation::windows::main_window_layout::MainWindowLayout::band_windows
+    pub handle: HWND,
     /// `add_drive` に渡された文字列を受け取った順に保持する。`clear_drives` で空になる。
     drives: Arc<Mutex<Vec<String>>>,
     /// 選択中の項目インデックス。未選択は `None`。
@@ -1098,7 +1104,7 @@ impl MockDriveBar {
 
 impl DriveBarOperation for MockDriveBar {
     fn get_handle(&self) -> HWND {
-        HWND(null_mut())
+        self.handle
     }
     fn apply_accessible_name(&self) {
         *self.accessible_name_calls.lock().unwrap() += 1;
