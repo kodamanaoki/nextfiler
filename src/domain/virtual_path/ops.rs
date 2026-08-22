@@ -166,6 +166,24 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            // 共有リンクに**上位階層は無い**（#1796）。`/:f:/s/Team/Ec12345?e=…` は不透明な
+            // locator であって、`:f:` はライブラリ名でも `s` / `Team` はフォルダーでもない。
+            // 下の 2 枝はこれを構造として割るので、素通しすると `%3Af%3A` へ壊れた上に
+            // トークンを落とした URL——**開くことも共有リンクと判別することもできない値**——を
+            // 「親」として返してしまう。招待された相手が上位を見られる保証も無いので、
+            // サイトルートを推測して落とすのでもなく `None` を返す。
+            //
+            // 一覧が成功した後のパスは `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、
+            // 「上へ」が使えなくなるわけではない。ここで守るのは差し替え前／失敗時の綴り。
+            // 一覧の `..` 行も解決済み URL から作られる（`sharepoint_filesystem/sharing.rs`）。
+            //
+            // **`Some(self.clone())` にしてはいけない**——`ancestor_chain` が `parent()` を
+            // 辿るループなので、自分自身を返すと無限ループになる。
+            Self::SharePoint { .. } | Self::OneDrive { .. }
+                if self.is_opaque_sharing_location() =>
+            {
+                None
+            }
             Self::SharePoint { url } => {
                 let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
                 if item_path.is_empty() {
@@ -628,13 +646,16 @@ impl VirtualPathOps for VirtualPath {
             },
             Self::Shell(s) => Self::Shell(s.clone()),
             Self::GoogleDrive { .. } | Self::Dropbox { .. } | Self::Box { .. } => self.clone(),
+            // 共有リンク（`/:f:/s/…`・`/:f:/g/…`・`1drv.ms/…`）は構造を解釈せず素通しする。
+            // 下の 2 枝はパスセグメントを割って書き戻すので、通すと `:f:` がライブラリ名／
+            // 通常のセグメントと誤解釈されて `%3Af%3A` に壊れ、`?e=…` トークンも消える。
+            // 判定は `parent()` と同じ合流点の述語 1 本（#1796）。
+            Self::SharePoint { .. } | Self::OneDrive { .. }
+                if self.is_opaque_sharing_location() =>
+            {
+                self.clone()
+            }
             Self::SharePoint { url } => {
-                // 共有リンク（/:f:/s/ 等）は normalize をスキップする
-                // parse_sharepoint_url_parts が `:f:` をライブラリ名として誤解釈し、
-                // build_sharepoint_url がクエリ文字列を消去するのを防ぐ
-                if Self::is_sharepoint_sharing_url(url) {
-                    return self.clone();
-                }
                 if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url)
                 {
                     Self::SharePoint {
@@ -649,11 +670,6 @@ impl VirtualPathOps for VirtualPath {
                 }
             }
             Self::OneDrive { url } => {
-                // 共有リンク（/:f:/g/ 等）は normalize をスキップする
-                // normalize が `:f:` → `%3Af%3A` に壊し、かつ ?e=xxx を消去するのを防ぐ
-                if Self::is_sharepoint_sharing_url(url) {
-                    return self.clone();
-                }
                 if let Ok(parsed) = url::Url::parse(url) {
                     let host = match parsed.host_str() {
                         Some(h) => h.to_string(),

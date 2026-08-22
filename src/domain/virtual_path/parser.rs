@@ -282,6 +282,25 @@ impl VirtualPath {
         s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
     }
 
+    /// この場所が**不透明な共有リンク**か（[`Self::is_sharepoint_sharing_url`] のバリアント
+    /// 持ち上げ）。
+    ///
+    /// 共有リンクは「その 1 個の項目へのリンク」であって、階層のあるパスではない。綴りを
+    /// 構造として割ると `:f:` がライブラリ名／パスセグメントと誤解釈され、書き戻しで
+    /// `%3Af%3A` に壊れて**以後この判定自体が効かなくなる**（`?e=…` トークンも落ちる）。
+    /// そのため構造を読む動詞は、その合流点でこの述語を 1 回だけ引いて素通しする。
+    ///
+    /// 判定の中身（どの綴りが共有リンクか）は上の 1 関数が唯一のソースで、ここはそれを
+    /// 「SharePoint / OneDrive バリアントの URL」へ当てるだけ。**動詞ごとに
+    /// `SharePoint` / `OneDrive` の 2 腕へ書き写さない**ための入れ物（#1753 / #1796）。
+    pub fn is_opaque_sharing_location(&self) -> bool {
+        matches!(
+            self,
+            Self::SharePoint { url } | Self::OneDrive { url }
+                if Self::is_sharepoint_sharing_url(url)
+        )
+    }
+
     /// https:// URL を (site_url_without_scheme, library_name, item_path) に分割する
     /// - site_url: "contoso.sharepoint.com/sites/Team"
     /// - library_name: "Shared Documents" (URLデコード済み)
