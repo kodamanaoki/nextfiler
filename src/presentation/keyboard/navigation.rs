@@ -776,6 +776,9 @@ impl KeyboardHandler {
                                     window,
                                     &crate::domain::error::AppError::SharingLinkHasNoChildren(name),
                                 );
+                                // エラーで止めた後はペインへフォーカスを戻す（上の UNC の
+                                // 「共有名なし」と同じ形）。
+                                LayoutController::restore_active_pane_focus(state);
                                 return Some(LRESULT(0));
                             };
                             joined
