@@ -651,6 +651,8 @@ impl AppConfig {
             .as_deref()
             .and_then(CompressionLevel::from_config_key)
             .unwrap_or_default()
+    }
+
     /// 展開ダイアログの「単一フォルダーの階層を作らない」の初期状態（#1364）。未設定は偽。
     pub fn last_extract_skip_single_root(&self) -> bool {
         self.last_extract_skip_single_root.unwrap_or(false)

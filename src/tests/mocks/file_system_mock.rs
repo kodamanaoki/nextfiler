@@ -153,11 +153,6 @@ pub enum CallLog {
         Option<String>,
         CompressionLevel,
     ),
-    ExtractItems(PathBuf, PathBuf),
-    /// 圧縮要求（元パス群, 宛先, 形式, パスワード）。**形式と鍵まで記録する**のは、UI で選んだ
-    /// 指定がジョブを通って FS まで届いたことをテストで突き合わせるため（#866 / #1650）。
-    /// 記録しない引数は取り違えても素通りする。
-    CompressItems(Vec<PathBuf>, PathBuf, ArchiveFormat, Option<String>),
     /// 展開要求（書庫, 展開先, UI で選ばれた指定）。**指定まで記録する**のは
     /// [`CallLog::CompressItems`] と同じ理由——記録しない引数は取り違えても素通りするので、
     /// 「ダイアログのチェックが FS まで届いたか」（#1364）をテストから区別できなくなる。
