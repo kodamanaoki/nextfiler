@@ -10,6 +10,19 @@ pub struct LayoutState {
     pub tree_splitter_pos: f32,
     pub is_dragging_tree_splitter: bool,
     pub show_tree_view: bool,
+    /// ツールバー（コマンドバー #677）の表示状態（#1505）。既定 ON。`IDM_VIEW_TOOLBAR` で
+    /// トグルし、`window.show_toolbar` へ永続化する。
+    ///
+    /// **アドレスバー行は畳まない。** 隠すのはヘッダー帯の下段（コマンドバー行）だけで、
+    /// 帯の高さは `layout::header_band_height(dpi, show_toolbar)` が一手に決める。
+    pub show_toolbar: bool,
+    /// ステータスバーの表示状態（#1505）。既定 ON。`IDM_VIEW_STATUS_BAR` でトグルし、
+    /// `window.show_status_bar` へ永続化する。
+    ///
+    /// クラウド接続アイコン（#680）はステータスバーのオーナードローパートなので一緒に隠れる。
+    /// インクリメンタルサーチの打鍵中クエリ（`status-search`）もここにしか出ないため、
+    /// 隠すあいだは見えない（仕様。`docs/dev/specs/ui/status_bar.md`）。
+    pub show_status_bar: bool,
     pub last_focused_pane: FocusedPane,
     /// ヘッダー帯へ Mica を延長できているか（#822）。`apply_window_frame_attributes` が
     /// システムバックドロップの受理可否から決め、親 WM_PAINT の帯スキップと子 renderer の
@@ -106,6 +119,10 @@ impl Default for LayoutState {
             tree_splitter_pos: 0.25,
             is_dragging_tree_splitter: false,
             show_tree_view: false,
+            // バーは既定で出す（#1505）。`WindowConfig::default` も true で、config から
+            // 復元するときの落とし先はそちらに一本化してある。
+            show_toolbar: true,
+            show_status_bar: true,
             last_focused_pane: FocusedPane::ListView,
             header_mica_active: false,
             preview_visible: false,

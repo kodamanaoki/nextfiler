@@ -277,6 +277,9 @@ impl WindowState {
                 layout::TREE_SPLITTER_MAX,
             ),
             show_tree_view: config.window.show_tree_view,
+            // ツールバー / ステータスバーの表示状態（#1505）。
+            show_toolbar: config.window.show_toolbar,
+            show_status_bar: config.window.show_status_bar,
             // プレビューペイン（#796）の表示状態/幅を config から復元する。幅が未設定なら既定を使う。
             preview_visible: config.window.preview_visible,
             preview_width_px: config

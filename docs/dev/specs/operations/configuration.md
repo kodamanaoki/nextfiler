@@ -74,6 +74,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `is_maximized` | `bool` | `false` | 最大化状態 |
 | `is_dual_pane` | `bool` | `false` | 2 画面分割の有無 |
 | `show_tree_view` | `bool` | `true` | ツリービュー（サイドバー）の表示 |
+| `show_toolbar` | `bool` | `true` | ツールバー（コマンドバー）の表示（#1505）。隠すのはヘッダー帯の下段だけで、アドレスバー行は残る |
+| `show_status_bar` | `bool` | `true` | ステータスバーの表示（#1505）。クラウド接続アイコンとインクリメンタルサーチのクエリ表示も一緒に隠れる |
 | `splitter_pos` | `Option<f32>` | `None` | 左右ペインのスプリッター位置（比率）。`None` は 0.5。読み出し時に 0.1〜0.9 へクランプ |
 | `tree_splitter_pos` | `Option<f32>` | `None` | ツリービューの幅（作業幅に対する比率）。`None` は 0.25。読み出し時に 0.1〜0.5 へクランプ（非有限値は既定へ） |
 | `left_pane_path` / `right_pane_path` | `Option<String>` | `None` | 各ペインの表示パス |
@@ -885,6 +887,8 @@ height = 800
 is_maximized = false
 is_dual_pane = true
 show_tree_view = true
+show_toolbar = true
+show_status_bar = true
 splitter_pos = 0.5
 tree_splitter_pos = 0.25
 preview_visible = true
@@ -1155,7 +1159,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | --- | --- | --- | --- |
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
-| 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
+| 表示 (2) | `panel_display.rs` | チェックボックス 5 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
 | ファイル操作 (3) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
 | ビューアー (4) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (5) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |

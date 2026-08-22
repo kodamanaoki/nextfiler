@@ -267,6 +267,23 @@ dispatch_commands! {
         TreeController::collapse_all_nodes(state, window);
     }
 
+    // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して
+    // `apply_bar_visibility` へ渡すだけにする——帯の高さが変わったことに追随するもの
+    // （Mica の延長量・トーストの下端余白・レイアウト）はすべてそこが持つ。
+    menu::IDM_VIEW_TOOLBAR => {
+        state.ui.layout_state.show_toolbar = !state.ui.layout_state.show_toolbar;
+        if !state.ui.layout_state.show_toolbar {
+            // 隠す前にフォーカスが帯に乗っていたら、見えない窓へ残さずコンテンツへ戻す。
+            // `TabCycle` からも抜けるので、そのままだと Tab で脱出できなくなる。
+            Self::rescue_focus_from_hidden_bar(state);
+        }
+        LayoutController::apply_bar_visibility(state, window);
+    }
+    menu::IDM_VIEW_STATUS_BAR => {
+        state.ui.layout_state.show_status_bar = !state.ui.layout_state.show_status_bar;
+        LayoutController::apply_bar_visibility(state, window);
+    }
+
     menu::IDM_NAV_UP => {
         // 親フォルダーへ移動。かつては KeyEvent{VK_BACK} を合成してキーボードの
         // handle_navigation へ戻していたが、コントローラーを直接呼ぶ（合成撤廃・#878）。
@@ -289,6 +306,27 @@ dispatch_commands! {
 }
 
 impl ViewHandler {
+    /// ツールバーを隠すときに、帯へ乗っていたフォーカスをコンテンツへ戻す（#1505）。
+    ///
+    /// コマンドバーは自前描画の 1 枚窓で `WS_TABSTOP` を持つ。`ShowWindow(SW_HIDE)` しても
+    /// フォーカスは自動では移らず、見えない窓がキー入力を受け取り続ける（`TabCycle` からは
+    /// 抜けているので `Tab` でも出られない）。パレットや `[keybindings]` から隠したときは
+    /// フォーカスが帯に無いのが普通なので、**乗っているときだけ**戻す。
+    fn rescue_focus_from_hidden_bar(state: &WindowState) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+        let focus = unsafe { GetFocus() };
+        let on_bar = state
+            .ui
+            .ui_components
+            .toolbar
+            .as_ref()
+            .is_some_and(|tb| tb.get_handle() == focus);
+        if on_bar {
+            LayoutController::restore_active_pane_focus(state);
+        }
+    }
+
     /// 単一 ⇄ 2 ペイン表示を切り替え（[`menu::IDM_VIEW_SINGLE_PANE`] / [`IDM_VIEW_DUAL_PANE`]）。
     /// レイアウト再計算のため `WM_SIZE` を自己送出し、再描画する。単一化時は（ツリーに
     /// フォーカスが無ければ）左ペインのリストへフォーカスを戻す。

@@ -145,8 +145,10 @@ impl MainWindowLayout {
         let ab_y = top_margin;
         let tb_y = ab_y + ab_height + bridge_gap;
 
-        // 帯の総高さは `header_band_height` と一致する（項別スケールの積み上げ）。
-        let total_header_height = layout::header_band_height(theme.dpi);
+        // 帯の総高さ。`WindowState` のアクセサを通す（ツールバー非表示ぶんの縮みを、帯の塗り・
+        // Mica の延長量と同じ 1 つの式から引くため。#1505）。
+        let show_toolbar = state.ui.layout_state.show_toolbar;
+        let total_header_height = state.header_band_height();
 
         // 1. Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
@@ -179,9 +181,18 @@ impl MainWindowLayout {
             bc.resize(side_margin, ab_y, width - side_margin * 2, ab_height);
         }
 
-        // 2. Toolbar
+        // 2. Toolbar（#1505 で表示/非表示）
+        //
+        // ツリー（`layout_content`）と同じく、可視の切替はここで `ShowWindow` する。非表示の
+        // ときは配置もしない——帯の外へ動かす必要は無く、隠したまま位置だけ動かすと次に出した
+        // ときに一瞬前の場所へ出る。
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
-            tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
+            let handle = tb.get_handle();
+            if show_toolbar {
+                tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
+            }
+            let cmd = if show_toolbar { SW_SHOW } else { SW_HIDE };
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(handle, cmd) };
         }
 
         total_header_height
@@ -194,34 +205,45 @@ impl MainWindowLayout {
         height: i32,
     ) -> i32 {
         let theme = &state.ui.theme_state.theme;
-        let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
+        // 非表示（#1505）なら 0。コンテンツはその分だけ下へ伸びる。
+        let sb_height = state.status_bar_band_height();
+        let visible = state.ui.layout_state.show_status_bar;
         if let Some(sb) = &state.ui.ui_components.status_bar {
-            // 右端にクラウドアイコン表示領域を確保。
-            // 必要幅はアイコン数に応じて cloud_status_icons 側で算出する（px）。
-            // 最終パートの SB_GETRECT.right はサイズグリップ幅を除いた値を返すため、
-            // その分も上乗せして確保しないと最左アイコンが見切れる。
-            let grip = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi) };
-            let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
-            let mut pt0 = width - icon_area;
-            if pt0 < 100 {
-                pt0 = 100;
-            }
-            sb.set_parts(&[pt0, -1]);
-            sb.set_part_owner_draw(1);
-
-            *hdwp = unsafe {
-                DeferWindowPos(
-                    *hdwp,
-                    sb.get_handle(),
-                    None,
-                    0,
-                    height - sb_height,
-                    width,
-                    sb_height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .unwrap_or(*hdwp)
+            let cmd = if visible { SW_SHOW } else { SW_HIDE };
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::ShowWindow(sb.get_handle(), cmd)
             };
+
+            // 非表示のあいだは区画の組み直しも配置もしない（隠したまま位置だけ動かすと、
+            // 次に出したときに一瞬前の場所へ出る）。
+            if visible {
+                // 右端にクラウドアイコン表示領域を確保。
+                // 必要幅はアイコン数に応じて cloud_status_icons 側で算出する（px）。
+                // 最終パートの SB_GETRECT.right はサイズグリップ幅を除いた値を返すため、
+                // その分も上乗せして確保しないと最左アイコンが見切れる。
+                let grip = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi) };
+                let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
+                let mut pt0 = width - icon_area;
+                if pt0 < 100 {
+                    pt0 = 100;
+                }
+                sb.set_parts(&[pt0, -1]);
+                sb.set_part_owner_draw(1);
+
+                *hdwp = unsafe {
+                    DeferWindowPos(
+                        *hdwp,
+                        sb.get_handle(),
+                        None,
+                        0,
+                        height - sb_height,
+                        width,
+                        sb_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap_or(*hdwp)
+                };
+            }
         }
         sb_height
     }

@@ -232,6 +232,11 @@ pub struct CommandContext {
     // ファイル I/O が走る。実行可否の判定はこれらのフィールドを見ないので影響しない。
     /// ツリーペインを表示している（`IDM_VIEW_TREE`）。ウィンドウ全体の状態。
     pub tree_visible: bool,
+    /// ツールバー（コマンドバー）を表示している（`IDM_VIEW_TOOLBAR`、#1505）。
+    /// ウィンドウ全体の状態。
+    pub toolbar_visible: bool,
+    /// ステータスバーを表示している（`IDM_VIEW_STATUS_BAR`、#1505）。ウィンドウ全体の状態。
+    pub status_bar_visible: bool,
     /// アクティブコンテンツペインの表示モードがグリッド（`IDM_VIEW_GRID`、#535）。
     /// ペイン / タブ単位で変わる。
     pub grid_view: bool,
@@ -426,6 +431,14 @@ fn needs_history_forward(ctx: &CommandContext) -> bool {
 // [`Command::checked`] 用。有効条件の述語と同じく `CommandContext` だけを見る純粋関数にして、
 // メニュー・ツールバーのどこから引いても同じ答えになるようにする。
 
+/// ツールバー表示中（`IDM_VIEW_TOOLBAR`、#1505）。
+fn is_toolbar_visible(ctx: &CommandContext) -> bool {
+    ctx.toolbar_visible
+}
+/// ステータスバー表示中（`IDM_VIEW_STATUS_BAR`、#1505）。
+fn is_status_bar_visible(ctx: &CommandContext) -> bool {
+    ctx.status_bar_visible
+}
 /// ツリー表示中（`IDM_VIEW_TREE`）。
 fn is_tree_visible(ctx: &CommandContext) -> bool {
     ctx.tree_visible
@@ -1924,6 +1937,39 @@ pub const COMMANDS: &[Command] = &[
         checked: None,
     },
     Command {
+        id: menu::IDM_VIEW_TOOLBAR,
+        name: "toggle-toolbar",
+        name_key: "cmd-view-toolbar",
+        menu_key: Some("menu-view-toolbar"),
+        glyph: None,
+        // 既定キーは配らない（#1379 の棚卸し方針。空きがあっても配らない）。`[keybindings]` で
+        // `toggle-toolbar` と書けば束縛できる。
+        accel_key: None,
+        aliases: &["toolbar", "command-bar"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        // ウィンドウ全体の状態なので、選択・表示中の FS に依らず常に切り替えられる。
+        enabled: always,
+        checked: Some(is_toolbar_visible),
+    },
+    Command {
+        id: menu::IDM_VIEW_STATUS_BAR,
+        name: "toggle-status-bar",
+        name_key: "cmd-view-status-bar",
+        menu_key: Some("menu-view-status-bar"),
+        glyph: None,
+        accel_key: None,
+        // `statusbar` は足さない——`by_name` が区切り文字を無視して引くので `status-bar` と
+        // 同じ語になり、`aliases_are_globally_unique` が衝突として落とす。
+        aliases: &["status-bar"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: always,
+        checked: Some(is_status_bar_visible),
+    },
+    Command {
         id: menu::IDM_VIEW_GRID,
         name: "toggle-grid",
         name_key: "cmd-view-grid",
@@ -2862,6 +2908,8 @@ mod tests {
             can_go_back: true,
             can_go_forward: true,
             tree_visible: true,
+            toolbar_visible: true,
+            status_bar_visible: true,
             grid_view: true,
             // アイコンサイズ段（#883）は bool ではなく排他の値なので「全て ON」に相当する状態が
             // 無い。既定（中）を置き、段のチェック述語は専用テストで個別に確かめる。
@@ -3478,6 +3526,8 @@ mod tests {
 
     const CHECK_TOGGLES: &[(usize, ToggleSetter)] = &[
         (menu::IDM_VIEW_TREE, |c| c.tree_visible = true),
+        (menu::IDM_VIEW_TOOLBAR, |c| c.toolbar_visible = true),
+        (menu::IDM_VIEW_STATUS_BAR, |c| c.status_bar_visible = true),
         (menu::IDM_VIEW_GRID, |c| c.grid_view = true),
         (menu::IDM_VIEW_SHOW_HIDDEN, |c| c.show_hidden = true),
         (menu::IDM_VIEW_PREVIEW, |c| c.preview_visible = true),

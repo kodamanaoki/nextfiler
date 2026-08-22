@@ -119,6 +119,10 @@ menu-view-tree = Folder Tree(&T)
 # Items of the tree blank (background) context menu (#1752). Not listed in the menu bar.
 menu-tree-reveal-current = Expand to Current Folder(&E)
 menu-tree-collapse-all = Collapse All(&C)
+# アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
+# 「toolbar」「status Bar」から残っている文字を採る（#1505）。
+menu-view-toolbar = Toolbar(&O)
+menu-view-status-bar = Status Bar(&B)
 menu-view-grid = Grid View(&G)
 menu-view-icon-size-medium = Medium Icons(&M)
 menu-view-icon-size-large = Large Icons(&L)
@@ -236,6 +240,8 @@ cmd-view-auto-update = Pause auto update
 cmd-view-tree = Toggle Tree View
 cmd-tree-reveal-current = Expand Tree to Current Folder
 cmd-tree-collapse-all = Collapse All Tree Nodes
+cmd-view-toolbar = Toggle Toolbar
+cmd-view-status-bar = Toggle Status Bar
 cmd-view-grid = Toggle Grid/Details View
 cmd-view-icon-size-medium = Medium Icons (96px)
 cmd-view-icon-size-large = Large Icons (144px)
@@ -1077,6 +1083,8 @@ settings-language-japanese = Japanese
 settings-language-english = English
 settings-display-dual-pane = Dual Pane
 settings-display-tree-view = Tree View
+settings-display-toolbar = Show the toolbar
+settings-display-status-bar = Show the status bar
 settings-display-dim-inactive-pane = Dim the inactive pane
 settings-display-new-tab-label = New tabs open at
 settings-display-new-tab-current = Current folder

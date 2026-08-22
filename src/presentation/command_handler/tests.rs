@@ -254,6 +254,97 @@ fn test_handle_view_settings_tree_toggle() {
     );
 }
 
+/// ツールバー / ステータスバーの表示トグル（#1505）。
+///
+/// 既定は両方 ON（`WindowConfig::default`）。1 回で消え、もう 1 回で戻ることと、**片方を
+/// 触っても他方が動かない**ことを見る（コピペで作った 2 本目が同じフィールドを反転している、
+/// を落とす）。
+#[test]
+fn the_bars_toggle_independently() {
+    /// 状態を 1 つ読み出す述語。表を 1 行 1 ケースに保つための短縮名。
+    type Read = fn(&WindowState) -> bool;
+
+    // (コマンド id, 動くはずのフィールド, 動いてはいけないフィールド)
+    let cases: &[(usize, Read, Read)] = &[
+        (
+            menu::IDM_VIEW_TOOLBAR,
+            |s| s.ui.layout_state.show_toolbar,
+            |s| s.ui.layout_state.show_status_bar,
+        ),
+        (
+            menu::IDM_VIEW_STATUS_BAR,
+            |s| s.ui.layout_state.show_status_bar,
+            |s| s.ui.layout_state.show_toolbar,
+        ),
+    ];
+
+    for &(id, target, other) in cases {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+        assert!(target(&setup.state), "id {id}: 既定は表示");
+
+        assert!(ViewHandler::handle(window, &mut setup.state, id as u32).is_some());
+        assert!(!target(&setup.state), "id {id}: 1 回で消える");
+        assert!(other(&setup.state), "id {id}: もう一方は動かない");
+
+        assert!(ViewHandler::handle(window, &mut setup.state, id as u32).is_some());
+        assert!(target(&setup.state), "id {id}: もう 1 回で戻る");
+        assert!(other(&setup.state), "id {id}: もう一方は動かない");
+    }
+}
+
+/// ヘッダー帯の高さがツールバーの表示状態へ追随する（#1505）。
+///
+/// `WindowState::header_band_height` は帯を読む 4 か所（レイアウト・親 `WM_PAINT` の帯スキップ・
+/// Mica の延長量・`apply_header_backdrop`）が共有する唯一の入口。ここが `show_toolbar` を
+/// 渡し忘れて `true` 決め打ちになっても、`constants` 側の単体テストは緑のまま通る。
+#[test]
+fn the_header_band_shrinks_when_the_toolbar_is_hidden() {
+    use crate::presentation::constants::layout;
+
+    let mut setup = TestSetup::new();
+    let dpi = setup.state.ui.theme_state.theme.dpi;
+
+    assert_eq!(
+        setup.state.header_band_height(),
+        layout::header_band_height(dpi, true),
+        "既定（表示）はコマンドバー行を含む高さ"
+    );
+
+    setup.state.ui.layout_state.show_toolbar = false;
+    assert_eq!(
+        setup.state.header_band_height(),
+        layout::header_band_height(dpi, false),
+        "非表示にしたらコマンドバー行のぶん縮む"
+    );
+    assert!(
+        setup.state.header_band_height() < layout::header_band_height(dpi, true),
+        "実際に小さくなっていること（両者が同値だと上の 2 つは無意味に緑になる）"
+    );
+}
+
+/// ステータスバー帯とトーストの下端余白が同じ表示状態を見る（#1505）。
+#[test]
+fn the_status_bar_band_follows_its_visibility() {
+    use crate::presentation::constants::layout;
+
+    let mut setup = TestSetup::new();
+    let dpi = setup.state.ui.theme_state.theme.dpi;
+
+    assert_eq!(
+        setup.state.status_bar_band_height(),
+        layout::status_bar_band_height(dpi, true)
+    );
+    assert_eq!(
+        setup.state.status_bar_band_height_dip(),
+        layout::STATUS_BAR_HEIGHT
+    );
+
+    setup.state.ui.layout_state.show_status_bar = false;
+    assert_eq!(setup.state.status_bar_band_height(), 0);
+    assert_eq!(setup.state.status_bar_band_height_dip(), 0);
+}
+
 /// 起動時にツリー幅を config から復元する（#1420）。
 ///
 /// `WindowState::new` を通す形にしているのは、以前ここが `tree_splitter_pos: 0.25` の

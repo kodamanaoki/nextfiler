@@ -573,6 +573,8 @@ impl StatusUiController {
             // トグルの現在状態（#1266）はここでは取らない（上のコメント参照）。アイコンサイズ段
             // （#883）とグループ表示の基準（#880）も同じ扱いで、既定のまま置く。
             tree_visible: false,
+            toolbar_visible: false,
+            status_bar_visible: false,
             grid_view: false,
             icon_size: Default::default(),
             group_role: None,
@@ -598,6 +600,10 @@ impl StatusUiController {
             .and_then(|p| p.active_tab().list_view.as_ref());
         CommandContext {
             tree_visible: state.ui.layout_state.show_tree_view,
+            // ツールバー / ステータスバー（#1505）。ツリーと同じウィンドウ全体の状態で、
+            // 読み取りに FS も config も触らない。
+            toolbar_visible: state.ui.layout_state.show_toolbar,
+            status_bar_visible: state.ui.layout_state.show_status_bar,
             // 表示モードはアクティブペインのアクティブタブのビューが持つ（#535）。ビュー未初期化
             // （タブ生成直後）は詳細扱い＝チェック無しにする。
             grid_view: list_view.and_then(|lv| lv.view_mode()) == Some(ViewMode::Grid),
@@ -728,6 +734,34 @@ mod tests {
             menu.has_parent, hot.has_parent,
             "実行可否の判定材料は両者で同じ（menu 側は command_context を土台にする）"
         );
+    }
+
+    /// ツールバー / ステータスバーの表示状態がメニュー用の文脈へ載ること（#1505）。
+    ///
+    /// **両方の向きを見る。** 既定が ON なので「ON のときに true」だけを見ると、埋め忘れて
+    /// `true` を書き置いた実装が緑のまま通る（`view_toggles_check_only_their_own_state` は
+    /// 手で組んだ ctx を見るので、この配線は覆わない）。ホットパス側はどちらの向きでも
+    /// `false` のままであることも併せて固定する。
+    #[test]
+    fn the_menu_context_carries_the_bar_visibility_both_ways() {
+        for on in [true, false] {
+            let mut state = create_test_state();
+            state.ui.layout_state.show_toolbar = on;
+            state.ui.layout_state.show_status_bar = on;
+
+            let hot = StatusUiController::command_context(&state);
+            assert!(
+                !hot.toolbar_visible && !hot.status_bar_visible,
+                "on={on}: 選択のたびに走る文脈はトグル状態を埋めない"
+            );
+
+            let menu = StatusUiController::menu_command_context(&state);
+            assert_eq!(menu.toolbar_visible, on, "on={on}: ツールバーの表示状態");
+            assert_eq!(
+                menu.status_bar_visible, on,
+                "on={on}: ステータスバーの表示状態"
+            );
+        }
     }
 
     /// ごみ箱を開いているかが文脈へ載ること（#1326）。復元系コマンドの有効条件はこの 1 つに

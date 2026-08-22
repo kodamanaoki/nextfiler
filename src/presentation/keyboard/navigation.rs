@@ -1096,7 +1096,7 @@ impl TabCycle {
     fn of(state: &WindowState) -> Self {
         Self::new(
             state.ui.ui_components.address_bar.is_some(),
-            state.ui.ui_components.toolbar.is_some(),
+            state.ui.ui_components.toolbar.is_some() && state.ui.layout_state.show_toolbar,
             state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some(),
             state.ui.pane_manager.panes.len(),
         )
@@ -1377,7 +1377,8 @@ mod tests {
     /// 「ツリー非表示時・ペイン数 1/2 の分岐が既存どおり動く」を実際に支えているのはこの変換。
     ///
     /// アドレスバー行は表示/非表示の切り替えを持たない（パンくずと COMBOBOX のどちらかが
-    /// 常に出ている）ので、条件は**コントロールの有無だけ**。
+    /// 常に出ている）ので、条件は**コントロールの有無だけ**。コマンドバーとツリーは
+    /// 「生成されているか」と「表示設定が ON か」の 2 条件を持つ（#1505 / #827）。
     #[test]
     fn the_cycle_is_built_from_what_is_actually_on_screen() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -1389,17 +1390,37 @@ mod tests {
 
         // (画面に何が居るか, 期待する巡回)
         let cases: &[(OnScreen, &[TabStop])] = &[
-            (screen(true, true, true, true, 2), &[P(0), P(1), Ab, Cb, Tv]),
+            (
+                screen(true, true, true, true, true, 2),
+                &[P(0), P(1), Ab, Cb, Tv],
+            ),
             // 表示オフのツリーは載せない（ビューは生きている）。
-            (screen(true, true, true, false, 2), &[P(0), P(1), Ab, Cb]),
+            (
+                screen(true, true, true, true, false, 2),
+                &[P(0), P(1), Ab, Cb],
+            ),
             // ビューそのものが無ければ、表示オンでも載せない。
-            (screen(true, true, false, true, 2), &[P(0), P(1), Ab, Cb]),
-            (screen(true, true, true, true, 1), &[P(0), Ab, Cb, Tv]),
+            (
+                screen(true, true, true, false, true, 2),
+                &[P(0), P(1), Ab, Cb],
+            ),
+            // 表示オフのコマンドバーも載せない（帯は生きている、#1505）。隠した窓へ `Tab` で
+            // 入れると、見えないところでキー入力を吸われて脱出できなくなる。
+            (
+                screen(true, true, false, true, true, 2),
+                &[P(0), P(1), Ab, Tv],
+            ),
+            // ツリーと同時に隠しても、残りの並びは崩れない。
+            (screen(true, true, false, true, false, 2), &[P(0), P(1), Ab]),
+            (screen(true, true, true, true, true, 1), &[P(0), Ab, Cb, Tv]),
             // アドレスバー未生成（テストの既定）は #1532 以前の巡回のまま。
-            (screen(false, true, true, true, 2), &[P(0), P(1), Cb, Tv]),
+            (
+                screen(false, true, true, true, true, 2),
+                &[P(0), P(1), Cb, Tv],
+            ),
             // 帯が両方とも未生成なら #827 以前の巡回のまま。
-            (screen(false, false, true, true, 2), &[P(0), P(1), Tv]),
-            (screen(false, false, false, false, 1), &[P(0)]),
+            (screen(false, false, true, true, true, 2), &[P(0), P(1), Tv]),
+            (screen(false, false, true, false, false, 1), &[P(0)]),
         ];
 
         for &(on_screen, expected) in cases {
@@ -1417,6 +1438,7 @@ mod tests {
                 state.ui.tree_view_state.view = Some(Box::new(MockTreeView::new(Vec::new())));
             }
             state.ui.layout_state.show_tree_view = on_screen.show_tree;
+            state.ui.layout_state.show_toolbar = on_screen.show_toolbar;
 
             assert_eq!(
                 ring_from(&TabCycle::of(&state), P(0)),
@@ -1434,8 +1456,10 @@ mod tests {
     struct OnScreen {
         /// アドレスバー（Omnibar の COMBOBOX）が生成されているか。
         address_bar: bool,
-        /// コマンドバーが生成されているか。
+        /// コマンドバーが生成されているか（表示オン/オフとは別）。
         toolbar: bool,
+        /// コマンドバーの表示設定（#1505）。帯が生きていてもオフなら巡回に載らない。
+        show_toolbar: bool,
         /// ツリービューが生成されているか（表示オン/オフとは別）。
         tree_view: bool,
         /// ツリーの表示設定。ビューが生きていてもオフなら巡回に載らない。
@@ -1443,9 +1467,11 @@ mod tests {
         panes: usize,
     }
 
+    #[allow(clippy::fn_params_excessive_bools)]
     const fn screen(
         address_bar: bool,
         toolbar: bool,
+        show_toolbar: bool,
         tree_view: bool,
         show_tree: bool,
         panes: usize,
@@ -1453,6 +1479,7 @@ mod tests {
         OnScreen {
             address_bar,
             toolbar,
+            show_toolbar,
             tree_view,
             show_tree,
             panes,

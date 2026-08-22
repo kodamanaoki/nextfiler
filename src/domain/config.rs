@@ -1521,6 +1521,16 @@ pub struct WindowConfig {
     pub is_maximized: bool,
     pub is_dual_pane: bool,
     pub show_tree_view: bool,
+    /// ツールバー（コマンドバー）の表示状態（#1505）。既定 ON。
+    ///
+    /// 旧 config（フィールド無し）は**コンテナ属性の** `#[serde(default)]` が
+    /// [`WindowConfig::default`] から埋めるので `true`＝従来どおり表示になる。
+    /// フィールド単位の `#[serde(default)]` だと `bool::default()` ＝ `false` になり、
+    /// 更新しただけでツールバーが消える（#1289 と同じ罠）。
+    pub show_toolbar: bool,
+    /// ステータスバーの表示状態（#1505）。既定 ON。既定の埋まり方は
+    /// [`WindowConfig::show_toolbar`] と同じ。
+    pub show_status_bar: bool,
     pub splitter_pos: Option<f32>,
     /// ツリービューの幅（作業幅に対する比率、#1420）。`None` は既定（`LayoutState` の
     /// `tree_splitter_pos` 既定）を使う。ユーザーが splitter で変えた値をここへ保存する。
@@ -1592,6 +1602,8 @@ impl Default for WindowConfig {
             is_maximized: false,
             is_dual_pane: false,
             show_tree_view: true,
+            show_toolbar: true,
+            show_status_bar: true,
             splitter_pos: None,
             tree_splitter_pos: None,
             left_pane_path: None,
@@ -1643,6 +1655,10 @@ mod tests {
         assert!(!config.is_maximized);
         assert!(!config.is_dual_pane);
         assert!(config.show_tree_view);
+        // #1505: バーは既定で表示。ここが false だと、更新しただけの利用者から
+        // ツールバーとステータスバーが黙って消える。
+        assert!(config.show_toolbar);
+        assert!(config.show_status_bar);
         assert_eq!(config.splitter_pos, None);
         assert_eq!(config.left_pane_path, None);
         assert_eq!(config.right_pane_path, None);

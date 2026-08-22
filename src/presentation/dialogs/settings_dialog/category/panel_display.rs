@@ -23,6 +23,8 @@ pub const ID_CHECK_NATURAL_SORT: i32 = 406;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 407;
 pub const ID_CHECK_NEW_TAB_FIND_EXISTING: i32 = 408;
 pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
+pub const ID_CHECK_TOOLBAR: i32 = 410;
+pub const ID_CHECK_STATUS_BAR: i32 = 411;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
@@ -33,9 +35,11 @@ const BST_UNCHECKED: usize = 0;
 
 /// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
 /// システム既定の見た目のまま残る）。
-const DISPLAY_IDS: [i32; 10] = [
+const DISPLAY_IDS: [i32; 12] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
+    ID_CHECK_TOOLBAR,
+    ID_CHECK_STATUS_BAR,
     ID_CHECK_DIM_INACTIVE_PANE,
     ID_LABEL_NEW_TAB,
     ID_RADIO_NEW_TAB_CURRENT,
@@ -49,11 +53,13 @@ const DISPLAY_IDS: [i32; 10] = [
 /// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示・非アクティブペインの減光（#1429）の
 /// チェックボックスと、新規タブの初期表示（#1261）のラジオボタン、既存タブへの合流（#1712）・
 /// 自然順ソート（#1357）・即時フィルター中の「上へ」（#1442）・余白のダブルクリックで「上へ」
-/// （#1506）のチェックボックスを保持する。
+/// （#1506）・ツールバー / ステータスバーの表示（#1505）のチェックボックスを保持する。
 pub struct DisplayPanel {
     container: HWND,
     dual_pane: HWND,
     tree_view: HWND,
+    toolbar: HWND,
+    status_bar: HWND,
     dim_inactive_pane: HWND,
     new_tab_label: HWND,
     new_tab_current: HWND,
@@ -87,6 +93,24 @@ pub fn create(
         .style(check_style)
         .rect(16, 48, 220, 24)
         .id(ID_CHECK_TREE_VIEW)
+        .build()?;
+
+    // ツールバー / ステータスバーの表示（#1505）。表示メニューのトグルと同じ値を書く。
+    // 「窓の部品を出す/しまう」なのでツリービューの直下へ置く。
+    let toolbar = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-toolbar"))
+        .style(check_style)
+        .rect(16, 340, 300, 24)
+        .id(ID_CHECK_TOOLBAR)
+        .build()?;
+
+    let status_bar = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-display-status-bar"))
+        .style(check_style)
+        .rect(16, 372, 300, 24)
+        .id(ID_CHECK_STATUS_BAR)
         .build()?;
 
     // 非アクティブペインの減光（#1429）。ペインの見え方の設定なので、デュアルペインの並びへ
@@ -227,6 +251,16 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
+        // #1505: 既定は両方 ON。フィールドの無い旧 config も `WindowConfig::default` から
+        // 埋まるのでチェック付きで開く。
+        for (hwnd, on) in [
+            (toolbar, config.window.show_toolbar),
+            (status_bar, config.window.show_status_bar),
+        ] {
+            let check = if on { BST_CHECKED } else { BST_UNCHECKED };
+            SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(check)), Some(LPARAM(0)));
+        }
+
         // #1429: 既定はオフ。`[panes]` セクションが無い旧 config も未チェックで開く。
         let dim_check = if config
             .panes
@@ -280,6 +314,8 @@ pub fn create(
         container: parent,
         dual_pane,
         tree_view,
+        toolbar,
+        status_bar,
         dim_inactive_pane,
         new_tab_label,
         new_tab_current,
@@ -307,6 +343,8 @@ impl SettingsPanel for DisplayPanel {
     fn write_to_config(&self, config: &mut Config) {
         config.window.is_dual_pane = Self::is_checked(self.dual_pane);
         config.window.show_tree_view = Self::is_checked(self.tree_view);
+        config.window.show_toolbar = Self::is_checked(self.toolbar);
+        config.window.show_status_bar = Self::is_checked(self.status_bar);
         write_dim_inactive(config, Self::is_checked(self.dim_inactive_pane));
         // 既定側も明示的に書き出す。書かないと、ホームから戻したときに旧値が残る (#1261)。
         config.window.new_tab_location = Some(

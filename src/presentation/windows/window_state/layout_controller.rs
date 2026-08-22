@@ -2,10 +2,10 @@ use super::WindowState;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
 use crate::presentation::windows::window_state::{FocusedPane, TreeController};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_SETFONT};
 
 pub struct LayoutController;
 
@@ -118,9 +118,7 @@ impl LayoutController {
         // Mica を透かすため、ヘッダー帯の高さぶんフレームを延長する。延長できたか（＝Mica
         // 有効か）を保持し、帯スキップ・グラス描画の切替に使う。
         if !window.0.is_null() {
-            let header_height = crate::presentation::constants::layout::header_band_height(
-                state.ui.theme_state.theme.dpi,
-            );
+            let header_height = state.header_band_height();
             // Omnibar 編集系モード中（#833）は帯を延長せず不透明化する（COMBOBOX の退色防止）。
             // 戻り値は OS の Mica 受理可否そのものを保持し、実効値は `header_mica_effective()` で導く。
             let editing = state.ui.ui_components.omnibar_mode.uses_edit_control();
@@ -315,9 +313,7 @@ impl LayoutController {
             return;
         }
         let effective = state.header_mica_effective();
-        let header_height = crate::presentation::constants::layout::header_band_height(
-            state.ui.theme_state.theme.dpi,
-        );
+        let header_height = state.header_band_height();
         let top = if effective { header_height } else { 0 };
         state
             .ui
@@ -335,6 +331,48 @@ impl LayoutController {
 
         // 親クライアント領域（子に覆われない帯の隙間・下地）を塗り直す。子は上で個別に無効化済み。
         unsafe {
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+    }
+
+    /// ツールバー / ステータスバーの表示状態（#1505）を画面へ反映する。
+    ///
+    /// **表示状態を変えたら必ずここを通す**。`show_toolbar` / `show_status_bar` を書き換えるだけ
+    /// では 3 つの追随が漏れる:
+    ///
+    /// 1. **Mica のフレーム延長量** —— ヘッダー帯が縮んだのに延長したままだと、消えた
+    ///    コマンドバー行のぶんだけコンテンツの上にグラスの帯が残る。
+    /// 2. **トーストの下端余白** —— ステータスバーを隠した後もバー 1 本ぶん浮いたままになる。
+    /// 3. **レイアウトと再描画** —— 帯の高さが変わったので、一覧・ツリー・プレビューの矩形を
+    ///    引き直す。
+    ///
+    /// 入口はコマンド 2 つと設定ダイアログの適用。分岐ごとに手続きを写すと、次に入口が増えた
+    /// ときに同じ取り残しができる。
+    pub fn apply_bar_visibility(state: &mut WindowState, window: HWND) {
+        if window.0.is_null() {
+            return;
+        }
+
+        // トーストの下端余白。バーの生死ではなく設定値から引く（`status_bar_band_height_dip`）。
+        let toast_bottom = state.status_bar_band_height_dip();
+        if let Some(tm) = state.ui.toast_manager.as_mut() {
+            tm.set_bottom_offset(toast_bottom);
+        }
+
+        // Mica の延長量を新しい帯の高さで張り直す。子（パンくず / コマンドバー）の glass 切替と
+        // 親の帯塗りの無効化もここが持つ。
+        Self::apply_header_backdrop(state, window);
+
+        // レイアウトの引き直し。
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+            crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                window,
+                state,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
             let _ = InvalidateRect(Some(window), None, true);
         }
     }
@@ -423,6 +461,9 @@ impl LayoutController {
             }
 
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
+            // ツールバー / ステータスバーの表示状態（#1505）。
+            config.window.show_toolbar = state.ui.layout_state.show_toolbar;
+            config.window.show_status_bar = state.ui.layout_state.show_status_bar;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
             // ツリー幅（#1420）。ペイン分割比・プレビュー幅と同じ経路で永続化する。
             config.window.tree_splitter_pos = Some(state.ui.layout_state.tree_splitter_pos);

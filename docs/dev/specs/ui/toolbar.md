@@ -11,6 +11,25 @@
 - **ウィンドウクラス:** 自前登録 `NextFilerCommandBar`（`WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP`）
 - **実装ファイル:** `src/presentation/components/toolbar.rs` ＋ `toolbar/{commands,state,renderer,event_handler}.rs`
 
+### 1.1 表示・非表示（#1505）
+
+帯は「表示」メニューの「ツールバー」・コマンドパレット（`toggle-toolbar`）・設定ダイアログの
+「表示」カテゴリから隠せます。状態は `LayoutState::show_toolbar` が持ち、`window.show_toolbar`
+（既定 `true`）へ永続化します。既定キーは配っていません（`[keybindings]` で割り当て可能）。
+
+隠すと次の 4 つが同時に起きます。切り替えの入口は必ず
+`LayoutController::apply_bar_visibility` を通し、この 4 つを 1 か所で面倒みます。
+
+| | 内容 |
+| --- | --- |
+| 窓 | `MainWindowLayout::layout_header` が `ShowWindow(SW_HIDE)`。非表示のあいだは `resize` も呼ばない |
+| 帯の高さ | `header_band_height(dpi, false)` ＝ コマンドバー行**と行間**が落ちる（[レイアウト仕様 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行)） |
+| Mica | フレーム延長量を新しい帯高さで張り直す（`apply_header_backdrop`） |
+| `Tab` 巡回 | `TabCycle` の立ち寄り先から外れる（#827）。隠す時点で帯にフォーカスがあればアクティブペインへ戻す |
+
+帯に組み込まれている `DriveBar`（#832）も親ごと隠れます。アドレスバー行は畳みません——
+Omnibar はパンくずと COMBOBOX のどちらかが常に出ている前提の作りで、隠す口を持ちません。
+
 ---
 
 ## 2. 構造体
