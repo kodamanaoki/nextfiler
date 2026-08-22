@@ -135,9 +135,9 @@ unsafe impl Send for MockProgressDialog {}
 unsafe impl Sync for MockProgressDialog {}
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
-/// 圧縮ダイアログ（#866 / #1650 / #1454）の戻り値
-/// ＝ (入力されたアーカイブ名, コンボで選ばれた形式, パスワード欄の文字列, 圧縮レベル)。
-type CompressDialogResult = (String, ArchiveFormat, String, CompressionLevel);
+/// 圧縮ダイアログ（#866 / #1650 / #1454 / #1478）の戻り値 ＝ (入力されたアーカイブ名,
+/// コンボで選ばれた形式, パスワード欄の文字列, 圧縮レベル, 個別圧縮のチェック状態)。
+type CompressDialogResult = (String, ArchiveFormat, String, CompressionLevel, bool);
 /// 圧縮ダイアログへ渡された引数 ＝ (初期名, 初期選択形式, 初期選択レベル)。
 type CompressDialogCall = (String, ArchiveFormat, CompressionLevel);
 /// 分割ダイアログ（#868）の戻り値 ＝ (入力された基底名, サイズ欄の文字列)。
@@ -296,9 +296,26 @@ impl MockDialogService {
         );
     }
 
-    /// 圧縮ダイアログの戻り値を圧縮レベルまで指定して積む（#1454）。
-    pub fn push_compress_result_with_level(&self, result: Option<CompressDialogResult>) {
-        self.compress_results.lock().unwrap().push_back(result);
+    /// 圧縮ダイアログの戻り値を圧縮レベルまで指定して積む（#1454）。個別圧縮は入っていない
+    /// 扱い——それを主題にするテストは
+    /// [`push_compress_result_separate`](Self::push_compress_result_separate) を使う。
+    pub fn push_compress_result_with_level(
+        &self,
+        result: Option<(String, ArchiveFormat, String, CompressionLevel)>,
+    ) {
+        self.compress_results.lock().unwrap().push_back(
+            result.map(|(name, format, password, level)| (name, format, password, level, false)),
+        );
+    }
+
+    /// 「選択項目ごとに個別のアーカイブを作成」にチェックを入れて確定した戻り値を積む（#1478）。
+    pub fn push_compress_result_separate(&self, result: Option<(String, ArchiveFormat, String)>) {
+        self.compress_results
+            .lock()
+            .unwrap()
+            .push_back(result.map(|(name, format, password)| {
+                (name, format, password, CompressionLevel::default(), true)
+            }));
     }
 
     /// 展開先ダイアログの戻り値を積む（#1364）。`None` はキャンセル相当。
@@ -475,11 +492,12 @@ impl DialogService for MockDialogService {
             .unwrap()
             .pop_front()
             .flatten()
-            .map(|(name, format, password, level)| CompressChoice {
+            .map(|(name, format, password, level, separate)| CompressChoice {
                 name,
                 format,
                 level,
                 password,
+                separate,
             }))
     }
 

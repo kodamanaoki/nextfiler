@@ -2836,6 +2836,187 @@ mod tests {
         assert_eq!(fs.get_calls().len(), 1, "別名なら通常どおり投入される");
     }
 
+    /// 個別圧縮（#1478）：チェックが入っていると**選択項目の数だけジョブが出る**。
+    ///
+    /// 宛先は名前欄ではなく**各項目名**から作られ、形式と鍵は全ジョブで共通。名前欄へは
+    /// どの宛先とも重ならない綴り（`bundle.zip`）を入れてある——同じにすると
+    /// 「名前欄を使い続ける」変異を見逃す。
+    #[test]
+    fn separate_compress_submits_one_job_per_selected_item() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("report.txt", "C:\\report.txt"),
+            ("sub", "C:\\sub"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result_separate(Some((
+            "bundle.zip".to_string(),
+            ArchiveFormat::Zip,
+            "hunter2".to_string(),
+        )));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion_count(2);
+
+        let mut seen: Vec<(Vec<PathBuf>, PathBuf)> = fs
+            .get_calls()
+            .iter()
+            .map(|call| match call {
+                crate::tests::mocks::CallLog::CompressItems(srcs, dest, format, password, _) => {
+                    assert_eq!(*format, ArchiveFormat::Zip, "形式は全ジョブで共通");
+                    assert_eq!(
+                        password.as_deref(),
+                        Some("hunter2"),
+                        "鍵も全ジョブへ届くべき"
+                    );
+                    (srcs.clone(), dest.clone())
+                }
+                other => panic!("圧縮以外が届いた: {other:?}"),
+            })
+            .collect();
+        seen.sort();
+
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    vec![PathBuf::from("C:\\report.txt")],
+                    PathBuf::from("C:\\report.zip")
+                ),
+                (vec![PathBuf::from("C:\\sub")], PathBuf::from("C:\\sub.zip")),
+            ],
+            "1 項目 = 1 書庫で、宛先は各項目名から作られるべき"
+        );
+        assert_eq!(
+            notifier
+                .completions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(op, _)| *op == file_op::COMPRESS_ITEMS)
+                .count(),
+            2,
+            "圧縮のジョブがちょうど 2 本であるべき"
+        );
+    }
+
+    /// 対照: チェックが無ければ従来どおり**全選択を 1 つへまとめる**（#1478）。
+    ///
+    /// 上のテストだけだと「常に個別へ分ける」変異が緑で通る。
+    #[test]
+    fn compress_without_the_separate_check_still_bundles_everything() {
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("report.txt", "C:\\report.txt"),
+            ("sub", "C:\\sub"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(Some((
+            "bundle.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+        )));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion_count(1);
+        match fs.get_calls().as_slice() {
+            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, ..)] => {
+                assert_eq!(
+                    srcs,
+                    &vec![PathBuf::from("C:\\report.txt"), PathBuf::from("C:\\sub")]
+                );
+                assert_eq!(dest, &PathBuf::from("C:\\bundle.zip"));
+            }
+            other => panic!("まとめて 1 本のはず: {other:?}"),
+        }
+    }
+
+    /// 個別圧縮でも**宛先が圧縮対象自身にならない**（#1478）。
+    ///
+    /// `backup.zip` を選んで個別に ZIP へ固めると、素直に組めば宛先がその `backup.zip` 自身に
+    /// なる。書き出しは走査より先に宛先を truncate するので、通すと**選んだ書庫の中身が消える**。
+    /// 同じ基底を持つ `backup.txt` を並べてあるのは**出力名どうしの衝突**も同時に見るため——
+    /// 避ける相手を選択項目だけにすると両方が `backup~1.zip` になり、後のジョブが先の書庫を潰す。
+    #[test]
+    fn separate_compress_keeps_every_destination_clear_of_the_inputs() {
+        use crate::domain::archive_format::ArchiveFormat;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("backup.zip", "C:\\backup.zip"),
+            ("backup.txt", "C:\\backup.txt"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result_separate(Some((
+            "backup.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+        )));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion_count(2);
+
+        let mut dests: Vec<PathBuf> = fs
+            .get_calls()
+            .iter()
+            .map(|call| match call {
+                crate::tests::mocks::CallLog::CompressItems(_, dest, ..) => dest.clone(),
+                other => panic!("圧縮以外が届いた: {other:?}"),
+            })
+            .collect();
+        dests.sort();
+
+        assert_eq!(
+            dests,
+            vec![
+                PathBuf::from("C:\\backup~1.zip"),
+                PathBuf::from("C:\\backup~2.zip")
+            ],
+            "宛先は選択項目とも互いとも衝突してはいけない"
+        );
+    }
+
     /// 選んだ圧縮レベルが FS まで届き、**次回の初期選択として記憶される**（#1454）。
     #[test]
     fn compress_carries_the_level_through_and_remembers_it() {
