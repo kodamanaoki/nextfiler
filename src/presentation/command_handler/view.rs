@@ -253,9 +253,11 @@ dispatch_commands! {
     menu::IDM_TREE_REVEAL_CURRENT => {
         // ツリーを現在地へ揃え直す（#1752）。`PanelHost::reload` ではなくコントローラーを
         // 直接呼ぶ——前者はプレビュー等の全パネルを叩き直すので、ツリーだけを揃えたい
-        // この操作には広すぎる。
+        // この操作には広すぎる。**追随用の `sync_tree_with_current_path` ではない**
+        // ——あちらはセクション見出しを開かないので、「すべて折りたたむ」の直後に呼んでも
+        // 画面上は何も起きない（実機で確認済み）。
         use crate::presentation::windows::window_state::TreeController;
-        TreeController::sync_tree_with_current_path(state, window);
+        TreeController::reveal_current_path(state, window);
     }
 
     menu::IDM_TREE_COLLAPSE_ALL => {

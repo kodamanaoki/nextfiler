@@ -963,9 +963,12 @@ impl MainWindowActions {
                                 .unwrap_or_default();
                             b.add_item(cmd, &label)
                         });
+                        // データは `None`。余白には帯を並べないので、**設定を読む必要も無い**
+                        // （`UserCommandController::config` は `config.toml` の読み込みと
+                        // TOML 解析を伴う。並べない一覧のために右クリックのたびに走らせない）。
                         return Some(
                             PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
-                                .with_data((UserCommandController::config(state), None)),
+                                .with_data(None),
                         );
                     };
 
@@ -1036,19 +1039,19 @@ impl MainWindowActions {
 
                     Some(
                         PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
-                            .with_data((user_command_config, Some(vpath))),
+                            .with_data(Some((user_command_config, vpath))),
                     )
                 },
-                |state, cmd, (user_command_config, vpath)| {
+                |state, cmd, data| {
                     // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧側と
                     // 同じ理由。`WM_COMMAND` は id しか運べず、受信側は設定を読み直すしかない）。
                     // マクロの対象は**このノード**で、アクティブペインの一覧ではない（#1735）。
                     // ここで実行してよいのは `CreateProcessW` が `wnd_proc` へ再入しないため。
-                    // 余白のメニュー（#1752）には帯を並べていないので `vpath` は `None` で、
+                    // 余白のメニュー（#1752）には帯を並べていないのでデータは `None` で、
                     // ここは素通りして `WM_COMMAND` へ流れる。
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
                     if is_user_command
-                        && let Some(vpath) = vpath
+                        && let Some((user_command_config, vpath)) = data
                         && let Some(entry) =
                             UserCommandController::entry_for_command_id(&user_command_config, cmd)
                     {
