@@ -393,6 +393,10 @@ pub struct AppConfig {
     /// （余白のダブルクリックでは移動しない＝従来どおり）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<NavigationConfig>,
+    /// コピー / 移動でのアクセス権（ACL）の扱い（#1583）。セクションごと無い旧 config は既定
+    /// （Windows の既定のまま＝**現行挙動**）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_operations: Option<FileOperationsConfig>,
     /// ディレクトリ監視（自動更新）のチューニング（#1375）。セクションごと無い旧 config は
     /// 既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -493,6 +497,29 @@ impl AppConfig {
             .as_ref()
             .and_then(|c| c.blank_double_click_go_up)
             .unwrap_or(false)
+    }
+
+    /// コピー / 複製後に宛先のアクセス権へ加える調整（#1583）。**未設定は既定＝現行挙動**。
+    ///
+    /// 綴りの解釈は [`crate::domain::acl::copy_acl_action`] が 1 か所で持つ。ここも
+    /// [`move_acl_action`](Self::move_acl_action) も、その 1 本を呼ぶだけの窓口にしてある——
+    /// 消費側（ジョブ投入）で綴りを読み直すと、片方だけが未知の値の倒し方を変えられる。
+    pub fn copy_acl_action(&self) -> crate::domain::acl::AclAction {
+        crate::domain::acl::copy_acl_action(
+            self.file_operations
+                .as_ref()
+                .and_then(|c| c.copy_acl.as_deref()),
+        )
+    }
+
+    /// 移動後に宛先のアクセス権へ加える調整（#1583）。規約は
+    /// [`copy_acl_action`](Self::copy_acl_action) と同じ。
+    pub fn move_acl_action(&self) -> crate::domain::acl::AclAction {
+        crate::domain::acl::move_acl_action(
+            self.file_operations
+                .as_ref()
+                .and_then(|c| c.move_acl.as_deref()),
+        )
     }
 
     /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
@@ -1328,6 +1355,24 @@ pub struct NavigationConfig {
     /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
     #[serde(default)]
     pub blank_double_click_go_up: Option<bool>,
+}
+
+/// コピー / 移動でのアクセス権（ACL）の扱い（#1583）。`[file_operations]` セクション。
+///
+/// 値の解釈（既定値・未知の綴りの倒し方）は [`crate::domain::acl`] が単独で持つ。ここは生の
+/// 文字列を運ぶだけで、`None` はどちらも「既定＝Windows の既定のまま（現行挙動）」を意味する。
+///
+/// **既定を現行挙動にしてあるのは、どちらの選択にも事故の方向があるから**。継承し直せば元の
+/// 明示 ACE は落ち、持ち込めば緩すぎる ACE が制限の厳しい場所へ付いてくる。利用者が選んだ
+/// ときだけ書き換える。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileOperationsConfig {
+    /// コピー / 複製先のアクセス権。`"inherit"`（既定・現行挙動）/ `"preserve"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_acl: Option<String>,
+    /// 移動先のアクセス権。`"keep"`（既定・現行挙動）/ `"reinherit"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_acl: Option<String>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -3496,5 +3541,58 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(loaded.window.left_active_tab_index, Some(1));
         assert_eq!(loaded.window.right_tabs.as_ref().unwrap().len(), 1);
         assert_eq!(loaded.window.right_active_tab_index, Some(0));
+    }
+
+    /// アクセス権の設定は**それぞれ自分のキーだけ**を読む（#1583）。
+    ///
+    /// 2 つのアクセサは形が同じで、書き写しでキーを取り違えても型は通る——コピーの設定で移動が
+    /// 動くと、「コピー元の権限を保持する」を選んだだけで移動が継承し直しを始める。片方だけを
+    /// 立てた config で交差を落とす。
+    #[test]
+    fn the_two_acl_settings_read_their_own_key() {
+        use crate::domain::acl::{AclAction, CopyAclChoice, MoveAclChoice};
+
+        let copy_only = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
+                move_acl: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(copy_only.copy_acl_action(), AclAction::PreserveFromSource);
+        assert_eq!(copy_only.move_acl_action(), AclAction::SystemDefault);
+
+        let move_only = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(move_only.move_acl_action(), AclAction::ReinheritAtDest);
+        assert_eq!(move_only.copy_acl_action(), AclAction::SystemDefault);
+
+        // セクションごと無い旧 config は両方とも現行挙動。
+        let none = AppConfig::default();
+        assert_eq!(none.copy_acl_action(), AclAction::SystemDefault);
+        assert_eq!(none.move_acl_action(), AclAction::SystemDefault);
+    }
+
+    /// `[file_operations]` は TOML を往復する（#1583）。
+    #[test]
+    fn file_operations_round_trips_through_toml() {
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: Some("preserve".to_string()),
+                move_acl: Some("reinherit".to_string()),
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let file_operations = loaded
+            .file_operations
+            .expect("[file_operations] が消えている");
+        assert_eq!(file_operations.copy_acl.as_deref(), Some("preserve"));
+        assert_eq!(file_operations.move_acl.as_deref(), Some("reinherit"));
     }
 }

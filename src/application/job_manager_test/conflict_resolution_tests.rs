@@ -488,6 +488,7 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
         PathBuf::from("C:\\dest"),
         dest_fs,
         None,
+        Default::default(),
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
@@ -521,6 +522,7 @@ fn test_request_copy_readonly_dest() {
         PathBuf::from("C:\\dest"),
         dest_fs,
         None,
+        Default::default(),
     );
 
     notifier.wait_for_completion(file_op::COPY_ITEMS);
@@ -554,6 +556,7 @@ fn test_request_move_readonly_dest() {
         PathBuf::from("C:\\dest"),
         dest_fs,
         None,
+        Default::default(),
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);

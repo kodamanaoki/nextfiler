@@ -277,6 +277,7 @@ fn test_request_copy_items() {
         dst.clone(),
         fs.clone(),
         None,
+        Default::default(),
     );
 
     notifier.wait_for_completion(file_op::COPY_ITEMS);
@@ -314,6 +315,7 @@ fn test_request_move_items() {
         dst.clone(),
         fs.clone(),
         None,
+        Default::default(),
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
@@ -621,6 +623,7 @@ fn test_request_duplicate_item() {
         dest_dir.clone(),
         fs.clone(),
         None,
+        Default::default(),
     );
 
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
@@ -666,6 +669,7 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
         PathBuf::from(CLOUD_DIR),
         fs.clone(),
         None,
+        Default::default(),
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
@@ -725,6 +729,7 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
         PathBuf::from("C:\\test"),
         fs.clone(),
         None,
+        Default::default(),
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
@@ -766,6 +771,7 @@ fn duplicate_job_surfaces_the_original_error_when_nothing_was_created() {
         PathBuf::from("C:\\test"),
         fs.clone(),
         None,
+        Default::default(),
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
@@ -790,7 +796,13 @@ fn duplicate_request_with_no_items_is_not_submitted() {
 
     assert!(
         service
-            .request_duplicate_items(vec![], PathBuf::from("C:\\test"), fs.clone(), None)
+            .request_duplicate_items(
+                vec![],
+                PathBuf::from("C:\\test"),
+                fs.clone(),
+                None,
+                Default::default(),
+            )
             .is_none()
     );
     assert!(fs.get_calls().is_empty());
@@ -925,12 +937,24 @@ fn test_request_empty_lists_no_call() {
     assert!(service.request_delete_items(vec![], None).is_none());
     assert!(
         service
-            .request_copy_items(vec![], PathBuf::from("C:\\dst"), fs.clone(), None)
+            .request_copy_items(
+                vec![],
+                PathBuf::from("C:\\dst"),
+                fs.clone(),
+                None,
+                Default::default(),
+            )
             .is_none()
     );
     assert!(
         service
-            .request_move_items(vec![], PathBuf::from("C:\\dst"), fs.clone(), None)
+            .request_move_items(
+                vec![],
+                PathBuf::from("C:\\dst"),
+                fs.clone(),
+                None,
+                Default::default(),
+            )
             .is_none()
     );
     assert!(
@@ -1088,6 +1112,7 @@ fn test_error_notification_op_types_for_critical_ops() {
         PathBuf::from("C:\\dst"),
         fs.clone(),
         None,
+        Default::default(),
     );
 
     // Move error
@@ -1096,6 +1121,7 @@ fn test_error_notification_op_types_for_critical_ops() {
         PathBuf::from("C:\\dst"),
         fs.clone(),
         None,
+        Default::default(),
     );
 
     // 3 ジョブとも既定の Exclusive レーン（直列キュー）なので、投入順に完了する。

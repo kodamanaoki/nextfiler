@@ -641,6 +641,11 @@ error-items-not-deleted = These items were not deleted: {$names}
 # the title already carries it, and all three entry points return this one error.
 error-items-not-transferred = These items were not transferred: {$names}
     Removing a trailing dot or space, or avoiding reserved device names (CON and friends), makes them workable. They may also be gone already.
+# The transfer finished but the access-control adjustment did not (#1583). The opposite of the
+# message above (the items are there, only the permissions differ), so it is a separate message —
+# reusing that one would send the user to transfer what is already transferred.
+error-acl-not-adjusted = Could not adjust access control on these items: {$names}
+    The items themselves were transferred. Their permissions are what Windows would have given them, so check the properties in Explorer if that matters here.
 # When the destination is the cause (#1720). What needs renaming is the folder, not the items,
 # so this is a separate message — the other one would send the user after the wrong name.
 error-unaddressable-destination = Cannot transfer into this folder: {$name}
@@ -1116,6 +1121,14 @@ settings-watch-debounce-label = Batch changes for (milliseconds; blank for defau
 settings-watch-max-items-label = Stop auto update in folders with at least this many items (blank or 0 for no limit)
 settings-watch-excludes-label = Folders to leave unwatched (one per line; * and ? are allowed; a folder and everything under it)
 
+dialog-settings-category-file-operations = File operations
+settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows. Changing a setting rewrites the permissions of the transferred items once the transfer is done. This applies between local folders on the same drive only — cloud and network locations ignore it.
+settings-file-operations-copy-acl-label = Permissions on copies and duplicates
+settings-file-operations-copy-acl-inherit = Inherit from the destination folder (same as Windows)
+settings-file-operations-copy-acl-preserve = Keep the source's permissions
+settings-file-operations-move-acl-label = Permissions after a move
+settings-file-operations-move-acl-keep = Keep the permissions they came with (same as Windows)
+settings-file-operations-move-acl-reinherit = Inherit from the destination folder again
 dialog-settings-category-icons = Icons
 settings-icons-description = Choose how icons are looked up. Simple icons come from the name's extension and the file attributes alone, so nothing is read from the file itself and network paths never make you wait. In exchange, overlays such as the shortcut arrow are not drawn, and executables show a shared icon instead of the one built into them.
 settings-icons-mode-label = Look up icons

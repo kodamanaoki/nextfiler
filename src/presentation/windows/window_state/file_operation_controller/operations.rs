@@ -249,14 +249,30 @@ impl FileOperationController {
         // タグ追従（#1319）も同じ項目列から。出所のキーは投入時にしか導けない（完了通知が
         // 返すのは FS 境界パスで、そこから正規 URL は復元できない）。
         let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, src_listing);
+        // アクセス権の調整（#1583）は投入の直前に設定から解く。**借用を閉じてから**渡す——
+        // `with_job_manager_history` のクロージャの中で config を読み直すと、同じ操作の途中で
+        // 設定を読む場所が 2 つになる。
+        let (copy_acl, move_acl) = super::transfer_acl_actions(state);
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
             |jm| {
                 if is_move {
-                    jm.request_move_items(sources, target_dir, dest_fs, Some(window.into()))
+                    jm.request_move_items(
+                        sources,
+                        target_dir,
+                        dest_fs,
+                        Some(window.into()),
+                        move_acl,
+                    )
                 } else {
-                    jm.request_copy_items(sources, target_dir, dest_fs, Some(window.into()))
+                    jm.request_copy_items(
+                        sources,
+                        target_dir,
+                        dest_fs,
+                        Some(window.into()),
+                        copy_acl,
+                    )
                 }
             },
         );
@@ -3728,11 +3744,19 @@ impl FileOperationController {
         // `in_flight_duplicate_name` を捨てて解決ジョブをキャンセルするので、冒頭の `job_id`
         // 照合を通った時点で「投入時と同じ場所」が確定している。
         let follow = Self::duplicate_tag_follow(state, payload.pane_index, &items);
+        // 複製はコピーなので、アクセス権の調整もコピー側の設定に従う（#1583）。
+        let (copy_acl, _) = super::transfer_acl_actions(state);
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardDuplicate(pending)),
             |jm| {
-                jm.request_duplicate_items(items, payload.dest_dir, payload.fs, Some(window.into()))
+                jm.request_duplicate_items(
+                    items,
+                    payload.dest_dir,
+                    payload.fs,
+                    Some(window.into()),
+                    copy_acl,
+                )
             },
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
@@ -7259,6 +7283,7 @@ mod tests {
             // 転送は「戻せない形で失う」操作ではない（#1757）。
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -7638,6 +7663,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 

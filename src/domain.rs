@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod auth;
 pub mod cloud_web_url;
 pub mod config;

@@ -155,6 +155,15 @@ pub enum OperationRecord {
         src_parent: PathBuf,
         /// 階層再現（#1645）の配置。規約は [`PendingTransfer::rel_dirs`] と同じ。
         rel_dirs: HashMap<PathBuf, Vec<String>>,
+        /// 転送時にアクセス権を調整した項目の、**調整前**のアクセス権（#1583）。設定が既定
+        /// （現行挙動）なら空。
+        ///
+        /// 移動は同じオブジェクトの付け替えなので、**戻し転送だけでは権限が戻らない**——
+        /// 取り消したはずの操作が「私的フォルダーの遮断が外れたまま」を残す。Undo はこれを
+        /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore) として戻し転送の
+        /// ジョブへ渡し、着地した項目へ書き戻す。[`Copy`](Self::Copy) が同じものを持たないのは、
+        /// あちらの Undo が宛先ごとごみ箱へ送るから（調整も一緒に消える）。
+        acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
     },
     /// 複製（#1087 / #1427）。**1 回の複製操作 = 1 レコード**で、複数選択なら実際に作れた
     /// 全件を持つ。Undo = 生成物群をごみ箱送り。Redo = `items` を同じ名前で作り直す。
@@ -959,6 +968,8 @@ fn build_transfer_record(
     }
 
     let items = info.items;
+    // 調整前のアクセス権（#1583）。移動でしか埋まらず、設定が既定なら空。
+    let acl_snapshots = info.acl_snapshots;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので非可逆。
     let Some(src_fs) = pt.src_fs else {
         return opaque;
@@ -985,6 +996,7 @@ fn build_transfer_record(
             // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
             src_parent,
             rel_dirs: pt.rel_dirs,
+            acl_snapshots,
         }
     } else {
         // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
@@ -1020,6 +1032,9 @@ fn build_partial_transfer_record(
         return None;
     }
     let items = info.items;
+    // 途中失敗した転送でも、**そこまでに書き換えたぶんの**アクセス権は持ち帰る（#1583）。
+    // 落とすと、部分 Undo が「移動は戻したのに権限は調整されたまま」を残す。
+    let acl_snapshots = info.acl_snapshots;
     // 出所が複数 FS にまたがる転送（合成一覧, #1644）は逆操作の出所 FS が定まらないので記録しない。
     let src_fs = pt.src_fs?;
     let same_fs = is_same_filesystem(src_fs.as_ref(), pt.dest_fs.as_ref());
@@ -1043,6 +1058,7 @@ fn build_partial_transfer_record(
             items,
             src_parent,
             rel_dirs: pt.rel_dirs,
+            acl_snapshots,
         })
     } else {
         // copy の Undo は生成 dest をごみ箱送りするため同一 FS かつごみ箱能力が必須。
@@ -1624,17 +1640,23 @@ impl UndoController {
                 dest_fs,
                 items,
                 src_parent,
+                acl_snapshots,
                 ..
             } => {
                 let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
                 let names = file_names(&dests);
                 // 戻し転送の出所は「生成物のある宛先 FS」で 1 つ（レコードが可逆＝単一 FS の
                 // 転送であることは `build_transfer_record` が保証している, #1644）。
+                //
+                // アクセス権は**設定ではなく記録に従う**（#1583）。ここで設定を読み直すと、
+                // 前向きの転送のあとに設定を変えた利用者の Undo が、戻したついでに権限を
+                // 別の状態へ書き換えることになる。
                 jm.request_move_items(
                     TransferSource::all_from(dests, names, dest_fs),
                     src_parent.clone(),
                     src_fs.clone(),
                     hwnd,
+                    crate::domain::acl::AclAction::Restore(acl_snapshots.clone()),
                 )
             }
             // 複製の Undo: 生成物群をごみ箱送り（#1427）。単一複製の頃は `Create` の Undo が
@@ -1681,6 +1703,9 @@ impl UndoController {
     /// レコードの前向き操作を再適用し、`Redo` 文脈で pending 登録する。
     fn submit_forward(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
+        // Redo は**前向きの転送**なので、アクセス権の調整も設定に従う（#1583）。記録に従う
+        // のは Undo の戻し転送だけ。
+        let (copy_acl, move_acl) = super::file_operation_controller::transfer_acl_actions(state);
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -1716,6 +1741,7 @@ impl UndoController {
                 dest_dir.clone(),
                 fs.clone(),
                 hwnd,
+                copy_acl,
             ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {
@@ -1736,6 +1762,7 @@ impl UndoController {
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
+                copy_acl,
             ),
             // Move の Redo: src 群を dest_dir へ同じ配置で再移動。
             OperationRecord::Move {
@@ -1750,6 +1777,7 @@ impl UndoController {
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
+                move_acl,
             ),
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),
@@ -2014,6 +2042,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -2121,6 +2150,7 @@ mod tests {
                 .map(|(src, name)| (PathBuf::from(src), trash(name)))
                 .collect(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
+            acl_snapshots: Vec::new(),
             // 出所 FS は 1 つ（複数 FS を可逆にしないための二重ガード。#1757）。
             clean: true,
             overwrote: false,
@@ -2135,6 +2165,7 @@ mod tests {
         TransferUndoInfo {
             items: Vec::new(),
             deleted_paths: deleted.iter().map(PathBuf::from).collect(),
+            acl_snapshots: Vec::new(),
             clean: true,
             overwrote: false,
             move_source_retained: false,
@@ -2341,6 +2372,7 @@ mod tests {
             move_source_retained: false,
             changed_any: true,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2387,6 +2419,7 @@ mod tests {
             move_source_retained: false,
             changed_any: true,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2473,6 +2506,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -2530,6 +2564,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -2572,6 +2607,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -2682,6 +2718,7 @@ mod tests {
             changed_any,
             // 恒久削除で「何かは消えたが、どれとは言えない」形（同一性を名指しできない）。
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
 
         // 1 件も消えていない失敗は積まない（実変更が無い）。
@@ -2752,6 +2789,7 @@ mod tests {
                 move_source_retained: false,
                 changed_any: false,
                 deleted_paths: Vec::new(),
+                acl_snapshots: Vec::new(),
             }),
         );
 
@@ -2823,6 +2861,7 @@ mod tests {
             move_source_retained: false,
             changed_any: restored_any,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -3000,6 +3039,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -3248,6 +3288,54 @@ mod tests {
         }
     }
 
+    /// 調整前のアクセス権は**移動のレコードにだけ**載る（#1583）。
+    ///
+    /// 移動は同じオブジェクトの付け替えなので、戻し転送だけでは権限が戻らない——記録が落ちると
+    /// 「取り消したのに私的フォルダーの遮断が外れたまま」が残る。コピーは宛先ごとごみ箱へ送るので
+    /// 持たない（持たせると、消えた宛先へ書き戻そうとする記録が履歴に残る）。
+    ///
+    /// **部分失敗（`build_partial_transfer_record`）でも運ぶ**——そこまでに書き換えたぶんは
+    /// 実際に変わっているので、手動 Undo でも戻せる必要がある。
+    #[test]
+    fn only_a_move_record_carries_the_permission_snapshots() {
+        let fs = local_fs();
+        let snapshot = crate::domain::acl::AclSnapshot {
+            path: PathBuf::from("C:\\src\\a.txt"),
+            acl: vec![1, 2, 3],
+            protected: true,
+        };
+        let info = || TransferUndoInfo {
+            acl_snapshots: vec![snapshot.clone()],
+            ..clean_info()
+        };
+
+        match build_transfer_record(pending_copy(&fs, true), Some(info())) {
+            OperationRecord::Move { acl_snapshots, .. } => {
+                assert_eq!(
+                    acl_snapshots,
+                    vec![snapshot.clone()],
+                    "移動が記録を落とした"
+                );
+            }
+            _ => panic!("Move レコードにならない"),
+        }
+        match build_partial_transfer_record(pending_copy(&fs, true), Some(info())) {
+            Some(OperationRecord::Move { acl_snapshots, .. }) => {
+                assert_eq!(
+                    acl_snapshots,
+                    vec![snapshot.clone()],
+                    "部分失敗の手動 Undo が記録を落とした"
+                );
+            }
+            _ => panic!("部分 Move レコードにならない"),
+        }
+        // コピーはそもそも持てる枠が無い（型で担保）。ここでは Copy になることだけ確かめる。
+        assert!(matches!(
+            build_transfer_record(pending_copy(&fs, false), Some(info())),
+            OperationRecord::Copy { .. }
+        ));
+    }
+
     /// 合成一覧の戻し先は `None`（#1644）。`pinned://` を戻し転送の宛先にしてはならない。
     ///
     /// ツリー側は疑似ルート（`"://"` を含む）を除外していたが、一覧側にその除外が無かった。
@@ -3311,6 +3399,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -3425,6 +3514,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -3604,6 +3694,7 @@ mod tests {
             move_source_retained: true,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
             ..clean_info()
         };
         assert!(build_partial_transfer_record(pending_copy(&fs, true), Some(info)).is_none());
@@ -3846,6 +3937,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("実績があれば記録する");
@@ -4002,6 +4094,7 @@ mod tests {
             )],
             src_parent: PathBuf::from("C:\\src"),
             rel_dirs: HashMap::new(),
+            acl_snapshots: Vec::new(),
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
@@ -4387,6 +4480,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -4533,6 +4627,7 @@ mod tests {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         }
     }
 
@@ -4580,6 +4675,7 @@ mod tests {
                 move_source_retained: false,
                 changed_any: false,
                 deleted_paths: Vec::new(),
+                acl_snapshots: Vec::new(),
             }),
         );
         match &rec {

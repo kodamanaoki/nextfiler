@@ -637,6 +637,11 @@ error-items-not-deleted = 次の項目は削除されませんでした: {$names
 # 名乗らない（同じ型を 3 つの入口が返す）。名前が原因のときは次の一手が確定するので示す。
 error-items-not-transferred = 次の項目は転送できませんでした: {$names}
     名前の末尾のピリオド / スペースを外すか、予約デバイス名（CON など）を避けると扱えるようになります。既に無くなっている場合もあります。
+# 転送は終わったのにアクセス権の調整だけが失敗した（#1583）。上の「転送できなかった」とは
+# 起きたことが正反対（宛先に在るが権限が違う）なので分ける——同じ案内を出すと、運べている
+# ものを運び直させることになる。
+error-acl-not-adjusted = 次の項目のアクセス権を調整できませんでした: {$names}
+    項目そのものは転送済みです。アクセス権は転送前のまま（Windows の既定の扱い）になっているので、必要ならエクスプローラーのプロパティから確認してください。
 # 宛先側が原因のとき（#1720）。直す対象が転送元ではなくフォルダー名なので、上とは分ける
 # ——同じ案内を出すと、何ともない転送元の名前を見て同じ操作を繰り返すことになる。
 error-unaddressable-destination = 次のフォルダーへは転送できません: {$name}
@@ -1108,6 +1113,14 @@ settings-watch-debounce-label = 変更をまとめる時間（ミリ秒。空欄
 settings-watch-max-items-label = この項目数以上のフォルダーでは自動更新しない（空欄と 0 で制限なし）
 settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ。* と ? が使えます。書いたフォルダーとその配下すべてが対象外になります）
 
+dialog-settings-category-file-operations = ファイル操作
+settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いです。設定を変えると、転送し終えたあとで運んだ項目のアクセス許可を書き換えます。効くのは同じドライブのローカルフォルダーどうしだけで、クラウドやネットワーク上の場所では無視されます。
+settings-file-operations-copy-acl-label = コピー先・複製先のアクセス権
+settings-file-operations-copy-acl-inherit = 運び先フォルダーから継承する（Windows と同じ）
+settings-file-operations-copy-acl-preserve = コピー元のアクセス権を保持する
+settings-file-operations-move-acl-label = 移動先のアクセス権
+settings-file-operations-move-acl-keep = 移動元のアクセス権を保持する（Windows と同じ）
+settings-file-operations-move-acl-reinherit = 移動先フォルダーから継承し直す
 dialog-settings-category-icons = アイコン
 settings-icons-description = アイコンの取得方法を選びます。「簡易」は名前の拡張子と属性だけからアイコンを引くのでファイルの中身を読みに行かず、ネットワーク越しでも待たされません。そのかわり、ショートカットの矢印などの重ね表示は付かず、実行ファイルは埋め込みのアイコンではなく共通のアイコンになります。
 settings-icons-mode-label = 取得方法

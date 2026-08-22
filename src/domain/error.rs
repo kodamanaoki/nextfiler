@@ -235,6 +235,20 @@ pub enum AppError {
     #[error("Some items were not transferred: {0}")]
     ItemsNotTransferred(String),
 
+    /// **転送そのものは終わったのに、アクセス権の調整だけが失敗した**（#1583）。`0` は対象の
+    /// 名前（[`summarize_names`] で組む）。
+    ///
+    /// [`AppError::ItemsNotTransferred`] と分けるのは、**起きたことが正反対**だから。あちらは
+    /// 「宛先に無い」で、こちらは「宛先にあるが権限が意図と違う」。同じ型に畳むと、運べている
+    /// ものを運べなかったと言うことになり、利用者は転送をやり直す——やり直しても権限は直らない。
+    ///
+    /// 次の一手も違う。名前を変えても解決せず、直すのは Windows のプロパティか、設定を戻して
+    /// から運び直すか。**モーダル**（既定の `Blocking`）にしてあるのは、症状が
+    /// 「見た目は成功しているのに権限だけ食い違う」で、気付かれないまま私的なフォルダーが
+    /// 読める状態や、共有側の権限が付かない状態が残るため（#1476 の実測が示した両方向の事故）。
+    #[error("Access control was not adjusted: {0}")]
+    AclNotAdjusted(String),
+
     /// 転送の**宛先**がシェルで指せない名前を含んでいる（#1720）。`0` は原因になっている
     /// フォルダー名（パス中で最初に該当したセグメント）。
     ///
@@ -582,6 +596,7 @@ impl AppError {
             AppError::UntrashableName(_) => "error-untrashable-name",
             AppError::ItemsNotDeleted(_) => "error-items-not-deleted",
             AppError::ItemsNotTransferred(_) => "error-items-not-transferred",
+            AppError::AclNotAdjusted(_) => "error-acl-not-adjusted",
             AppError::UnaddressableDestination(_) => "error-unaddressable-destination",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive",
@@ -659,6 +674,7 @@ impl AppError {
             AppError::UntrashableName(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotDeleted(names) => vec![("names", names.clone().into())],
             AppError::ItemsNotTransferred(names) => vec![("names", names.clone().into())],
+            AppError::AclNotAdjusted(names) => vec![("names", names.clone().into())],
             AppError::UnaddressableDestination(name) => vec![("name", name.clone().into())],
             AppError::OperationCancelled => vec![],
             AppError::ArchiveError(m) => vec![("message", m.clone())],

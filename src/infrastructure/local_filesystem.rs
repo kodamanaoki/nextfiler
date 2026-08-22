@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+pub mod acl;
 pub mod archive;
 pub mod crud;
 pub mod progress_sink;
@@ -416,6 +417,18 @@ impl WritableFileSystem for LocalFileSystem {
             cancellation_token,
             conflict.is_preapproved(),
         )
+    }
+
+    /// 転送後の DACL 調整（#1583）。実体は [`acl`] にある。
+    ///
+    /// ローカル FS だけがこれを override する——アクセス権を持つのがここだけだから。既定
+    /// 実装（何もしない）に乗ったままなら、クラウド / 接続型で設定が有効でも黙って無視される。
+    fn adjust_transfer_acl(
+        &self,
+        dests: &[TransferDest],
+        action: &crate::domain::acl::AclAction,
+    ) -> (Vec<crate::domain::acl::AclSnapshot>, Result<(), AppError>) {
+        acl::adjust_transfer_acl(dests, action)
     }
 
     fn duplicate_item(
