@@ -280,6 +280,34 @@ impl TreeItemModel {
         changed
     }
 
+    /// 構造変更のあと、`node` に置いていた選択を落ち着かせる**表示順 index**（PR #1825 の
+    /// レビュー P2）。
+    ///
+    /// - 変更後も可視なら、そのノードの新しい表示 index（＝同じノードのまま）
+    /// - 不可視になった（祖先が畳まれた・自身が取り除かれた）なら、**最寄りの可視祖先**
+    /// - どれも可視でなければ `None`（呼び出し側は選択を捨てる）
+    ///
+    /// **「不可視なら据え置き」にしてはいけない。** 選択は表示 index で持つので、据え置くと
+    /// **その index へ繰り上がってきた別のノード**が選択された状態になる。範囲外の index は
+    /// `SelectionManager::set_count` が落とすが、範囲内なら残るので**畳んだ結果ちょうど収まる
+    /// ときだけ静かに別ノードへ移る**——`Shift+F10` や矢印の対象もそちらへ変わる。
+    ///
+    /// 最寄りの可視祖先へ落とすのは、畳んだ張本人の行がそこに居るため（ネイティブ TreeView と
+    /// 同じ着地）。ルートは常に可視なので、実際にはほぼ必ず `Some` になる。
+    pub fn selection_landing(&self, node: usize) -> Option<usize> {
+        if let Some(index) = self.visible_index_of(node) {
+            return Some(index);
+        }
+        let mut current = self.node_parent(node);
+        while let Some(ancestor) = current {
+            if let Some(index) = self.visible_index_of(ancestor) {
+                return Some(index);
+            }
+            current = self.node_parent(ancestor);
+        }
+        None
+    }
+
     /// ノード `node` の解決済み実アイコンを設定する（非同期ロール解決の反映）。
     pub fn set_node_icon(&mut self, node: usize, icon: IconRef) {
         if node < self.nodes.len() {
@@ -608,6 +636,55 @@ mod tests {
         model.set_node_expanded(a, true);
         assert_eq!(names(&model), vec!["a", "a1", "b"]);
         assert!(model.pending_load(0).is_none());
+    }
+
+    /// PR #1825 レビュー P2: 畳んで不可視になった選択は**最寄りの可視祖先**へ落とす。
+    ///
+    /// 「不可視なら据え置き」だと、選択は表示 index で持つので**その index へ繰り上がってきた
+    /// 別のノード**が選択された状態になる。ここでは `a1x`（畳む前は index 2）を選んだ状態で
+    /// 全部畳むと可視は `a`(0) / `b`(1) の 2 行——index 2 は範囲外なので `set_count` が落として
+    /// くれるが、**セクションが 8 つ並ぶ実機では範囲内に収まって静かに別ノードへ移る**。
+    /// 落とす先を index ではなくノードから決めれば、件数に依らず正しい行に着く。
+    #[test]
+    fn selection_lands_on_the_nearest_visible_ancestor_after_collapsing() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let a = model.root_nodes()[0];
+        model.set_node_expanded(a, true);
+        let a1 = model.set_node_children(a, vec![dir("a1")])[0];
+        model.set_node_expanded(a1, true);
+        let a1x = model.set_node_children(a1, vec![dir("a1x")])[0];
+        assert_eq!(names(&model), vec!["a", "a1", "a1x", "b"]);
+        assert_eq!(
+            model.selection_landing(a1x),
+            Some(2),
+            "可視なら自分の index"
+        );
+
+        // `a1` だけ畳む → `a1x` は不可視。着地は最寄りの可視祖先＝`a1`（index 1）。
+        model.set_node_expanded(a1, false);
+        assert_eq!(
+            model.selection_landing(a1x),
+            Some(1),
+            "畳んだ張本人の行（a1）へ落ちること。据え置くと index 2 の `b` が選ばれる"
+        );
+
+        // 全部畳む → `a1` も不可視。さらに上の `a`（index 0）まで遡る。
+        model.collapse_all();
+        assert_eq!(names(&model), vec!["a", "b"]);
+        assert_eq!(
+            model.selection_landing(a1x),
+            Some(0),
+            "祖先を 1 段だけ見るのでは足りない（a1 も不可視）"
+        );
+    }
+
+    /// ルートは常に可視なので、ルート自身の着地は自分（＝据え置きと同じ）。
+    #[test]
+    fn selection_landing_of_a_root_is_itself() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        model.collapse_all();
+        let b = model.root_nodes()[1];
+        assert_eq!(model.selection_landing(b), Some(1));
     }
 
     /// 何も展開していなければ `collapse_all` は `false`（呼び出し側が再レイアウトを省ける）。

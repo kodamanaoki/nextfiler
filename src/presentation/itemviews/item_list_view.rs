@@ -2813,20 +2813,31 @@ fn current_selected_node(state: &ViewState) -> Option<usize> {
         .and_then(|t| t.node_at_visible(idx))
 }
 
-/// 構造変更（子追加・展開・折り畳み）後に、変更前の選択ノードを新しい表示 index へ追従させる。
-/// ツリーは index で選択を保持するため、子の挿入で index がズレると別ノードを選択してしまうのを
-/// 防ぐ（ネイティブ TreeView の HTREEITEM 安定選択の代替）。変更後に不可視なら据え置く。
+/// 構造変更（子追加・展開・折り畳み・取り外し）後に、変更前の選択ノードを新しい表示 index へ
+/// 追従させる。ツリーは index で選択を保持するため、子の挿入で index がズレると別ノードを
+/// 選択してしまうのを防ぐ（ネイティブ TreeView の HTREEITEM 安定選択の代替）。
+///
+/// **不可視になった場合は据え置かない**（PR #1825 レビュー P2）。据え置くと、その index へ
+/// 繰り上がってきた**別のノード**が選択された状態になる——範囲外なら `set_count` が落とすので、
+/// 畳んだ結果ちょうど収まるときだけ静かに別ノードへ移り、`Shift+F10` や矢印の対象もそちらへ
+/// 変わる。着地の決め方は [`TreeItemModel::selection_landing`] が持つ（最寄りの可視祖先）。
+///
+/// 折りたたみの経路はここへ全部集まる——▼ の glyph クリック（`on_tree_toggle` の
+/// `select == false`）・`collapse_node`・`collapse_all_nodes`（#1752）・`reset_node_children`。
+/// ここで直さないと、同じ規則を経路の数だけ書くことになる。
 fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
     let Some(node) = node else {
         return;
     };
-    if let Some(idx) = state
+    let landing = state
         .model
         .as_deref()
         .and_then(|m| m.as_tree())
-        .and_then(|t| t.visible_index_of(node))
-    {
-        state.selection.select_single(idx);
+        .and_then(|t| t.selection_landing(node));
+    match landing {
+        Some(idx) => state.selection.select_single(idx),
+        // 可視の祖先が 1 つも無い（ルートごと消えた等）。古い index を残すくらいなら捨てる。
+        None => state.selection.clear_selection(),
     }
 }
 

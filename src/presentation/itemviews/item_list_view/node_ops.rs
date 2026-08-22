@@ -168,8 +168,8 @@ impl ItemListView {
     /// 後始末は [`Self::collapse_node`] と同じ——違うのはモデルを 1 回だけ走る点だけなので、
     /// 畳むノードが 0 件なら再レイアウトも再描画も起こさない。
     ///
-    /// 選択は畳んだ後も同じノードのままにする（`restore_selection_to_node`）。畳んだ結果
-    /// 不可視になったノードの扱いは 1 件ずつ畳んだときと同じで、ここに固有の規則は無い。
+    /// 選択の着地は `restore_selection_to_node` に任せる——畳んだ結果不可視になったノードの
+    /// 扱いは 1 件ずつ畳んだときと同じで、ここに固有の規則は無い（最寄りの可視祖先へ落ちる）。
     pub fn collapse_all_nodes(&self) {
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
