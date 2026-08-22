@@ -1,4 +1,6 @@
-use crate::domain::archive_format::{ArchiveFormat, CompressOptions, CompressionLevel};
+use crate::domain::archive_format::{
+    ArchiveFormat, CompressOptions, CompressionLevel, ExtractOptions,
+};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::transfer_utils::{
@@ -454,8 +456,129 @@ struct ExtractContext<'a> {
     /// エラー文言に載せる書庫の表示名（[`archive_name`]）。書き出し量が申告と食い違ったときに
     /// [`AppError::ArchiveIntegrityFailed`] へ載せる（#1691）。
     archive_name: String,
+    /// 全エントリから剥がす単一ルートのフォルダー名（#1364）。`None` なら剥がさない。
+    ///
+    /// 決めるのは [`SingleRootProbe`]、剥がすのは [`extract_entry`] の 1 か所だけ。
+    strip_root: Option<String>,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// 書庫の中身が「単一のフォルダー 1 つだけ」かを、エントリ名を 1 件ずつ食わせて判定する（#1364）。
+///
+/// # なぜ名前を溜めないか
+///
+/// 判定に要るのは「先頭セグメントが全件同じか」「その下にエントリが在るか」の 2 つだけなので、
+/// 見たそばから畳める。全件の名前を持つと、tar の**数える走査**（[`extract_tar`]）が書庫の
+/// エントリ数ぶんの `String` を抱えることになる——作成側の [`for_each_entry`] が一覧を作らず
+/// 逐次渡すのと同じ理由である。
+///
+/// # 剥がす条件（3 つとも要る）
+///
+/// - **先頭セグメントが全件同じ**。2 つ以上あれば「単一のフォルダー」ではない。
+/// - **そのセグメントの下にエントリが 1 件以上ある**。ルートのディレクトリエントリしか無い書庫
+///   （空フォルダーを固めたもの）で剥がすと、展開しても何も残らない。トップレベルにファイルが
+///   1 つだけの書庫（`foo.txt`）も、それ自身が先頭セグメントなのでここで落ちる。
+/// - **どのエントリ名も展開先の下へそのまま落とせる形**（[`is_strippable_name`]）。`..` や
+///   絶対パス・ドライブ文字・UNC を含む名前が 1 件でもあれば剥がさない。[`safe_out_path`] が
+///   弾くはずの名前を**剥がした後に検査へ通してしまう**ためで、ガードの手前で名前を短くする
+///   以上ここは自分で塞ぐ。
+struct SingleRootProbe {
+    /// 最初に見た先頭セグメント。まだ 1 件も見ていなければ `None`。
+    root: Option<String>,
+    /// 先頭セグメントが全件同じか。
+    single: bool,
+    /// 先頭セグメントの下にエントリが在るか（セグメント 2 つ以上のエントリを見たか）。
+    has_child: bool,
+}
+
+impl SingleRootProbe {
+    fn new() -> Self {
+        Self {
+            root: None,
+            single: true,
+            has_child: false,
+        }
+    }
+
+    /// エントリ名を 1 件食わせる。セグメントを持たない名前（空・`.` だけ）は無視する。
+    fn observe(&mut self, name: &str) {
+        // **展開先の下へ落とせない形を 1 件でも見たら剥がさない**（PR#1812 レビュー P2）。
+        // ここを名前全体で見るのが要点——[`name_segments`] は区切りで割って空を捨てるだけ
+        // なので、`/root/a.txt` は先頭の `RootDir` が消えて `root/a.txt` と**同じ列に見える**。
+        // 剥がすと `a.txt` になり、[`safe_out_path`] が拒否するはずのエントリが展開先に
+        // 作られる（UNC `\\server\share\a.txt` も `Prefix` が消えて `share/a.txt` になる）。
+        if !is_strippable_name(name) {
+            self.single = false;
+        }
+        let mut segments = name_segments(name);
+        let Some(first) = segments.next() else {
+            return;
+        };
+        match &self.root {
+            None => self.root = Some(first.to_string()),
+            Some(root) if root != first => self.single = false,
+            Some(_) => {}
+        }
+        if segments.next().is_some() {
+            self.has_child = true;
+        }
+    }
+
+    /// 剥がしてよいフォルダー名。剥がさないなら `None`。
+    fn finish(self) -> Option<String> {
+        let root = self.root?;
+        // 先頭セグメントが平名であることは [`is_strippable_name`] が全件について保証済み
+        // （`Component::Normal` の綴りしかセグメントにならない）ので、ここでは見ない。
+        (self.single && self.has_child).then_some(root)
+    }
+}
+
+/// 書庫内のエントリ名をセグメントへ割る。区切りは `/` と `\` の両方で、空と `.` は落とす。
+///
+/// [`safe_out_path`] が `Path::components()` で行う分解と**同じ結果**になるように書いてある
+/// （Windows の `Path` は両方の区切りで割り、`.` を読み飛ばす）。剥がす側と検査する側で割り方が
+/// ずれると、剥がした結果が検査を素通りする。
+fn name_segments(name: &str) -> impl Iterator<Item = &str> {
+    name.split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+}
+
+/// この名前が、展開先の下へ**そのまま**落とせる形か（#1364 / PR#1812 レビュー P2）。
+///
+/// 真になるのは `Component::Normal` と `CurDir` だけでできている名前。`..`（`ParentDir`）・
+/// 絶対パス（`RootDir`）・ドライブ文字や UNC（`Prefix`）を含めば偽で、[`SingleRootProbe`] は
+/// それを 1 件でも見た時点で剥がすのをやめる。
+///
+/// **セグメントではなく名前全体で見る。** [`name_segments`] は区切りで割って空を捨てるだけ
+/// なので、先頭の `RootDir` や `Prefix` はセグメント列に現れない——`/root/a.txt` は
+/// `root/a.txt` と、`\\server\share\a.txt` は `server/share/a.txt` と見分けが付かなくなる。
+/// セグメントだけを検査する形にすると、この 2 つを平名の単一ルートとして剥がしてしまい、
+/// [`safe_out_path`] が拒否するはずのエントリが展開先に作られる。
+///
+/// 判定は [`safe_out_path`] と同じ `Path::components()` へ委ねる。自前で綴りを列挙すると、
+/// あちらが弾く綴りをこちらが通してしまう組み合わせが残る。
+fn is_strippable_name(name: &str) -> bool {
+    use std::path::Component;
+
+    Path::new(name)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// 先頭セグメントが `root` なら、それを剥がした名前を返す（#1364）。
+///
+/// `Some("")` は「そのエントリがルート自身」＝実体を作らない。`None` は先頭が `root` でない
+/// （[`SingleRootProbe`] が真を返した書庫では起きないが、セグメントを持たない名前のために形を残す）。
+///
+/// 組み直す区切りは `/`。[`safe_out_path`] は両方の区切りで割り直すので、どちらで繋いでも
+/// 結果は変わらない。
+fn strip_leading_segment(name: &str, root: &str) -> Option<String> {
+    let mut segments = name_segments(name);
+    if segments.next()? != root {
+        return None;
+    }
+    Some(segments.collect::<Vec<_>>().join("/"))
 }
 
 /// 書庫内の名前を展開先の実パスへ落とす。展開先の外を指す名前は `None`。
@@ -559,6 +682,16 @@ enum EntryBody<'a> {
 /// **飛ばしたエントリでも件数は進める**。分母は書庫内の総エントリ数なので、進めないと
 /// `processed_items` が分母に届かず、完了と判定する側（`FileOperationWindowsNotifier`）が
 /// 最後まで完了を検出できない。
+///
+/// # 単一ルートを剥がすのはここ（#1364）
+///
+/// [`ExtractContext::strip_root`] があれば、書き出す名前から先頭の 1 セグメントを落とす。
+/// **形式ごとの関数では剥がさない。** 剥がした名前で zip-slip ガード・実パス検査・進捗通知の
+/// すべてを通す必要があり、書き出しの合流点はここ 1 つだからである（形式ごとに書くと、足した
+/// 形式で剥がし忘れる／検査前と検査後で名前が食い違う）。
+///
+/// 剥がした結果が空になるエントリ（＝ルートのディレクトリエントリ自身）は実体を作らずに
+/// 飛ばす。件数は他の飛ばしと同じく進める。
 fn extract_entry(
     ctx: &ExtractContext<'_>,
     processed: &mut usize,
@@ -567,6 +700,18 @@ fn extract_entry(
     body: EntryBody<'_>,
 ) -> Result<(), AppError> {
     check_cancellation(ctx.cancellation_token)?;
+
+    // 単一ルートを剥がす（#1364）。**検査より前**に済ませること——検査は書き出す名前に対して
+    // 行わなければ意味が無い。剥がして空になったらルート自身なので実体を作らない。
+    let stripped = ctx
+        .strip_root
+        .as_deref()
+        .and_then(|root| strip_leading_segment(name, root));
+    let (name, body) = match stripped.as_deref() {
+        Some("") => (name, EntryBody::Skip),
+        Some(rest) => (rest, body),
+        None => (name, body),
+    };
 
     // 字句の検査（`..` / 絶対パス）と実パスの検査（junction / symlink）は**両方**要る。
     // どちらか片方だけでは展開先の外へ書ける。実パスの検査は必ず作成・書き込みの手前で行う
@@ -625,6 +770,8 @@ struct ExtractRequest<'a> {
     zip_code_page: u32,
     /// 暗号化書庫の鍵の調達先（#1397）。`None` の経路は暗号化書庫を開けない。
     password_source: PasswordSource<'a>,
+    /// UI で選ばれた展開の指定（#1364）。
+    options: ExtractOptions,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
@@ -711,12 +858,22 @@ where
 }
 
 impl<'a> ExtractRequest<'a> {
-    fn context(&self, total_items: usize) -> ExtractContext<'a> {
+    /// 展開の文脈を組み立てる。`probe` は形式側が全エントリ名を食わせた判定器（#1364）。
+    ///
+    /// **剥がすかどうかを決めるのはここ 1 か所**。形式側は「見た名前を全部食わせる」だけを
+    /// 守ればよく、設定（[`ExtractOptions::skip_single_root`]）との突き合わせを 3 形式に
+    /// 書き写さずに済む。
+    fn context(&self, total_items: usize, probe: SingleRootProbe) -> ExtractContext<'a> {
         ExtractContext {
             dest: self.dest,
             dest_real: self.dest_real.clone(),
             total_items,
             archive_name: archive_name(self.src),
+            strip_root: self
+                .options
+                .skip_single_root
+                .then(|| probe.finish())
+                .flatten(),
             progress_callback: self.progress_callback,
             cancellation_token: self.cancellation_token,
         }
@@ -973,6 +1130,8 @@ fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
 /// 立っていなければ CP437 として復号した名前を返すので、Shift-JIS 等で名前が書かれた書庫では
 /// 一覧（`archive://` で開いたとき）と展開結果でファイル名が食い違う。
 ///
+/// 単一ルートを剥がす判定（#1364）に食わせる名前も**同じ復号を通したもの**にする。
+///
 /// 復号は名前を取り出す**この 1 箇所**で済ませる。[`extract_entry`] が受け取った名前を
 /// zip-slip ガード・実パス検査・進捗通知のすべてに使うので、ここで渡す名前を復号後のものに
 /// すれば「復号前の名前で検査して復号後の名前で書く」というずれ自体が生まれない。
@@ -986,7 +1145,11 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
     // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
-    let ctx = req.context(archive.len());
+    let total_items = archive.len();
+    // 単一ルートの判定（#1364）は、下の事前走査で見た名前をそのまま食わせて済ませる。
+    // 名前は**書き出しと同じ復号**を通す——クレート既定（CP437）のまま判定すると、CP932 で
+    // 名前が書かれた書庫で判定に使う綴りと剥がす綴りが食い違い、1 件も剥がれない。
+    let mut probe = SingleRootProbe::new();
 
     // **鍵の要否も可否も書き出す前に決める**（#1397 / PR#1649 レビュー P1）。
     //
@@ -1004,11 +1167,17 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     // 通過すると先行する平文エントリを書いてから本文の CRC 不一致で落ちる＝塞いだはずの部分出力が
     // そのまま戻る。**末尾まで読み捨てて**（AES は認証コード、ZipCrypto は CRC が照合される）
     // 初めて可否が決まる。代償は暗号化エントリを伸長し直す 1 周ぶんで、払うのは鍵が要る書庫だけ。
-    for i in 0..ctx.total_items {
-        let encrypted = archive
-            .by_index_raw(i)
-            .map(|entry| entry.encrypted())
-            .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+    for i in 0..total_items {
+        let (name, encrypted) = {
+            let entry = archive
+                .by_index_raw(i)
+                .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+            (
+                zip_utils::decode_entry_name(entry.name_raw(), entry.name(), req.zip_code_page),
+                entry.encrypted(),
+            )
+        };
+        probe.observe(&name);
         if !encrypted {
             continue;
         }
@@ -1025,6 +1194,8 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             return Err(verification_failure(req.src, stop, false));
         }
     }
+
+    let ctx = req.context(total_items, probe);
 
     let mut processed = 0;
     for i in 0..ctx.total_items {
@@ -1077,15 +1248,17 @@ fn extract_7z(
         }
     }
 
-    // ヘッダーだけで全エントリが分かるので、分母は展開前に確定する。
-    let directories: Vec<String> = reader
-        .archive()
-        .files
-        .iter()
-        .filter(|e| e.is_directory())
-        .map(|e| e.name().replace('\\', "/"))
-        .collect();
-    let ctx = req.context(reader.archive().files.len());
+    // ヘッダーだけで全エントリが分かるので、分母も単一ルートの判定（#1364）も展開前に確定する。
+    let mut probe = SingleRootProbe::new();
+    let mut directories: Vec<String> = Vec::new();
+    for entry in &reader.archive().files {
+        let name = sevenz_entry_name(entry);
+        probe.observe(&name);
+        if entry.is_directory() {
+            directories.push(name);
+        }
+    }
+    let ctx = req.context(reader.archive().files.len(), probe);
 
     let mut processed = 0;
     for name in &directories {
@@ -1101,7 +1274,7 @@ fn extract_7z(
             if entry.is_directory() {
                 return Ok(true);
             }
-            let name = entry.name().replace('\\', "/");
+            let name = sevenz_entry_name(entry);
             let size = entry.size();
             match extract_entry(&ctx, &mut processed, &name, size, EntryBody::File(body)) {
                 Ok(()) => Ok(true),
@@ -1123,6 +1296,24 @@ fn extract_7z(
     // 振り分けないと、打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
     walked.map_err(|e| crate::infrastructure::sevenz_provider::password_error(e, req.src))?;
     Ok(())
+}
+
+/// 7z のエントリ名を、展開が使う綴りへ揃える。
+///
+/// 名前を導く式を**判定側（[`SingleRootProbe`]）と書き出し側で共有する**ための 1 か所。
+/// 別々に書くと、区切りの読み替えを片方だけ直したときに「判定は剥がすと言ったのに 1 件も
+/// 剥がれない」という食い違いになる（#1645 と同じ型）。
+fn sevenz_entry_name(entry: &sevenz_rust2::ArchiveEntry) -> String {
+    entry.name().replace('\\', "/")
+}
+
+/// tar のエントリ名を、展開が使う綴りへ揃える。
+///
+/// 名前は tar のバイト列そのままで、UTF-8 とは限らない。閲覧側と同じく lossy で読む。
+/// 共有する理由は [`sevenz_entry_name`] と同じ——tar は**数える走査と書き出す走査の 2 周**が
+/// あるので、綴りを 2 か所に書くと片方だけずれる余地がそのまま残る。
+fn tar_entry_name<R: Read>(entry: &tar::Entry<'_, R>) -> String {
+    String::from_utf8_lossy(&entry.path_bytes()).replace('\\', "/")
 }
 
 /// tar 本体を読み出すストリームを開く。圧縮を掛けた形式はデコーダーで包む。
@@ -1154,15 +1345,18 @@ fn open_tar_stream(src: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>, A
 /// 圧縮を掛けた形式では数える走査もストリームを最後まで復号するが、書き出しは無い。
 fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), AppError> {
     let mut total_items = 0;
+    // 単一ルートの判定（#1364）も**この走査で**済ませる。名前を溜めないので、数える走査が
+    // 抱えるものは今までと変わらない（[`SingleRootProbe`] の doc を参照）。
+    let mut probe = SingleRootProbe::new();
     for entry in tar::Archive::new(open_tar_stream(req.src, format)?)
         .entries()
         .map_err(AppError::Io)?
     {
         check_cancellation(req.cancellation_token)?;
-        entry.map_err(AppError::Io)?;
+        probe.observe(&tar_entry_name(&entry.map_err(AppError::Io)?));
         total_items += 1;
     }
-    let ctx = req.context(total_items);
+    let ctx = req.context(total_items, probe);
 
     let mut processed = 0;
     for entry in tar::Archive::new(open_tar_stream(req.src, format)?)
@@ -1170,8 +1364,7 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
         .map_err(AppError::Io)?
     {
         let mut entry = entry.map_err(AppError::Io)?;
-        // 名前は tar のバイト列そのままで、UTF-8 とは限らない。閲覧側と同じく lossy で読む。
-        let name = String::from_utf8_lossy(&entry.path_bytes()).replace('\\', "/");
+        let name = tar_entry_name(&entry);
         let size = entry.size();
         let entry_type = entry.header().entry_type();
         // シンボリックリンク・ハードリンク・デバイスなどは本体を持たない。Windows では
@@ -1203,6 +1396,10 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
 /// `zip_filename_encoding`）。閲覧側の `ZipArchiveProvider` と**同じ値**を渡すことで、
 /// 一覧に出る名前と展開されるファイル名が一致する（#1283）。ZIP 以外の形式は使わない
 /// ——tar はバイト列を lossy に読み、7z はヘッダーが UTF-16 で名前を持つ。
+///
+/// `options` は UI で選ばれた展開の指定（#1364）。
+/// [`ExtractOptions::skip_single_root`] が真でも、**剥がせる書庫かどうかは書庫が決める**
+/// （[`SingleRootProbe`] の条件を満たさない書庫は従来どおり展開する）。
 #[allow(clippy::too_many_arguments)]
 pub fn extract_items(
     src: &Path,
@@ -1210,6 +1407,7 @@ pub fn extract_items(
     _owner: Option<isize>,
     zip_code_page: u32,
     password_source: PasswordSource<'_>,
+    options: ExtractOptions,
     progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
@@ -1232,6 +1430,7 @@ pub fn extract_items(
         dest_real,
         zip_code_page,
         password_source,
+        options,
         progress_callback,
         cancellation_token,
     };
@@ -1266,6 +1465,32 @@ mod tests {
     };
     use std::fs;
     use std::io::Read;
+
+    /// 既定の指定（単一ルートを剥がさない）で展開する（#1364）。
+    ///
+    /// 従来の挙動を固定しているテストはこの入口を通す。剥がす側を測るテストは
+    /// [`super::extract_items`] を直に呼び、[`ExtractOptions`] を明示する——既定を
+    /// 隠したヘッダーで両方を書くと、どちらの規約を測っているのかが読めなくなる。
+    fn extract_with_defaults(
+        src: &Path,
+        dest: &Path,
+        owner: Option<isize>,
+        zip_code_page: u32,
+        password_source: PasswordSource<'_>,
+        progress_callback: ProgressCallback<'_>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        extract_items(
+            src,
+            dest,
+            owner,
+            zip_code_page,
+            password_source,
+            ExtractOptions::default(),
+            progress_callback,
+            cancellation_token,
+        )
+    }
 
     /// CP932（Shift-JIS）の Windows コードページ番号。
     const CP932: u32 = 932;
@@ -1415,7 +1640,7 @@ mod tests {
 
         // Test extract
         fs::create_dir_all(&dest_dir).unwrap();
-        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
+        extract_with_defaults(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
             .expect("Failed to extract");
 
         // Verify extracted content
@@ -1469,7 +1694,7 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
-            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
+            extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
@@ -1502,7 +1727,7 @@ mod tests {
             let dest_dir = temp_dir.path().join("dest");
             fs::create_dir_all(&dest_dir).unwrap();
 
-            extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
+            extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
                 .unwrap_or_else(|e| panic!("{format:?}: 他実装の書庫を展開できない: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
@@ -1538,7 +1763,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
             let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-            extract_items(
+            extract_with_defaults(
                 &archive_path,
                 &dest_dir,
                 None,
@@ -1599,7 +1824,7 @@ mod tests {
                 )
                 .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 圧縮に失敗: {e}"));
 
-                extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
+                extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
                     .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 展開に失敗: {e}"));
 
                 assert_source_tree_extracted(&dest_dir, *format);
@@ -1641,13 +1866,490 @@ mod tests {
             let path = temp_dir.path().join(name);
             fs::write(&path, b"not really an archive").unwrap();
 
-            let err = extract_items(&path, &dest_dir, None, CP_UTF8, None, None, None)
+            let err = extract_with_defaults(&path, &dest_dir, None, CP_UTF8, None, None, None)
                 .expect_err("{name}: 未対応形式は Err になるべき");
             assert!(
                 matches!(&err, AppError::UnsupportedArchiveFormat(n) if n == name),
                 "{name}: UnsupportedArchiveFormat 以外で戻った: {err:?}"
             );
         }
+    }
+
+    // ---- 単一ルートの階層を作らない（#1364）----
+
+    /// [`SingleRootProbe`] の規則を、名前の集合だけで固定する。
+    ///
+    /// 剥がすかどうかは**エントリ名の形だけ**で決まるので、書庫を作らずに測れる。書庫越しに
+    /// しか測らないと「どの条件で落ちたのか」が形式ごとの都合に埋もれる。
+    #[test]
+    fn the_probe_skips_a_root_only_when_one_plain_folder_holds_everything() {
+        let probe = |names: &[&str]| {
+            let mut probe = SingleRootProbe::new();
+            for name in names {
+                probe.observe(name);
+            }
+            probe.finish()
+        };
+
+        // 単一のフォルダーが全部を抱えている。ルートのディレクトリエントリは在っても無くてもよい。
+        assert_eq!(
+            probe(&["src/", "src/a.txt", "src/sub/b.txt"]),
+            Some("src".into())
+        );
+        assert_eq!(probe(&["src/a.txt"]), Some("src".into()));
+        // 区切りが `\` でも同じ（tar / 7z は読み替えて渡すが、規則はここでも同じにしておく）。
+        assert_eq!(
+            probe(&["src\\a.txt", "src\\sub\\b.txt"]),
+            Some("src".into())
+        );
+        // `./` は無視する（`safe_out_path` が `CurDir` を読み飛ばすのと揃える）。
+        assert_eq!(probe(&["./src/a.txt", "src/b.txt"]), Some("src".into()));
+
+        // 先頭が 2 種類 ＝ 単一のフォルダーではない。
+        assert_eq!(probe(&["src/a.txt", "docs/b.txt"]), None);
+        // トップレベルにファイルが混ざる ＝ 同上（その名前自身が別の先頭セグメントになる）。
+        assert_eq!(probe(&["src/a.txt", "readme.md"]), None);
+        // トップレベルのファイル 1 つだけ。剥がすと展開結果が消える。
+        assert_eq!(probe(&["readme.md"]), None);
+        // 空フォルダーを固めただけ。剥がすと何も残らない。
+        assert_eq!(probe(&["empty/"]), None);
+        // 名前を持たないエントリしか無い。
+        assert_eq!(probe(&["", "./"]), None);
+
+        // **展開先の下へ落とせない形は剥がさない。** 剥がすと `safe_out_path` が弾くはずの
+        // 名前が短くなって検査を通ってしまう。
+        assert_eq!(probe(&["../a.txt", "../b.txt"]), None);
+        assert_eq!(probe(&["C:/a.txt", "C:/b.txt"]), None);
+        // **絶対パスと UNC**（PR#1812 レビュー P2）。区切りで割ると先頭の `RootDir` / `Prefix`
+        // が消えて `root/a.txt` / `server/share/a.txt` と同じ列に見えるので、セグメントだけを
+        // 見る形では平名の単一ルートとして通ってしまう。
+        assert_eq!(probe(&["/root/a.txt", "/root/b.txt"]), None);
+        assert_eq!(probe(&["\\root\\a.txt", "\\root\\b.txt"]), None);
+        assert_eq!(
+            probe(&["\\\\server\\share\\a.txt", "\\\\server\\share\\b.txt"]),
+            None
+        );
+        // 1 件でも混ざれば剥がさない（残りが揃っていても）。
+        assert_eq!(probe(&["root/a.txt", "/root/b.txt"]), None);
+    }
+
+    /// 剥がす指定で展開すると、単一ルートのフォルダーは作られず中身が展開先直下へ並ぶ。
+    ///
+    /// `make_source_tree` を丸ごと固めた書庫は `src/` だけを抱えるので、この指定の対象になる。
+    /// **自作書庫と libarchive 製の両方**で回すのは、剥がす判定が「自分が書いた名前の付け方」
+    /// にしか合っていない実装でも自作分だけなら緑になるためである（#1275 と同じ理由）。
+    #[test]
+    fn skipping_the_single_root_flattens_the_archive_for_every_format() {
+        let third_party = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("third_party");
+
+        for format in ArchiveFormat::ALL {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src_dir = make_source_tree(temp_dir.path());
+            let own = temp_dir.path().join(format!("test.{}", format.extension()));
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &own,
+                &CompressOptions::plain(*format),
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+
+            for (origin, archive_path) in [
+                ("自作", own),
+                (
+                    "libarchive",
+                    third_party.join(format!("test.{}", format.extension())),
+                ),
+            ] {
+                let dest = temp_dir.path().join(format!("dest-{origin}"));
+                fs::create_dir_all(&dest).unwrap();
+                extract_items(
+                    &archive_path,
+                    &dest,
+                    None,
+                    CP_UTF8,
+                    None,
+                    ExtractOptions {
+                        skip_single_root: true,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{format:?}/{origin}: 展開に失敗: {e}"));
+
+                assert_eq!(
+                    extracted_relative_paths(&dest),
+                    vec![
+                        "file1.txt".to_string(),
+                        "sub".to_string(),
+                        "sub/file2.txt".to_string(),
+                    ],
+                    "{format:?}/{origin}: 単一ルートが剥がれていない"
+                );
+                assert_eq!(
+                    fs::read_to_string(dest.join("sub").join("file2.txt")).unwrap(),
+                    "Content 2",
+                    "{format:?}/{origin}: 剥がした先の中身が違う"
+                );
+            }
+        }
+    }
+
+    /// **指定しなければ剥がさない。** 既定は従来どおりで、対象になりうる書庫でも階層は残る。
+    #[test]
+    fn the_single_root_stays_when_the_option_is_off() {
+        for format in ArchiveFormat::ALL {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let src_dir = make_source_tree(temp_dir.path());
+            let archive_path = temp_dir.path().join(format!("test.{}", format.extension()));
+            let dest = temp_dir.path().join("dest");
+            fs::create_dir_all(&dest).unwrap();
+
+            compress_items(
+                std::slice::from_ref(&src_dir),
+                &archive_path,
+                &CompressOptions::plain(*format),
+                None,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            extract_with_defaults(&archive_path, &dest, None, CP_UTF8, None, None, None)
+                .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+
+            assert_source_tree_extracted(&dest, *format);
+        }
+    }
+
+    /// 先頭が 2 種類ある書庫は、剥がす指定でもそのまま展開する。
+    #[test]
+    fn an_archive_with_more_than_one_top_level_entry_is_left_alone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("two-roots.zip");
+        make_zip_with_entry_names(&archive_path, &["src/a.txt", "docs/b.txt"]);
+
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            None,
+            None,
+        )
+        .expect("展開に失敗");
+
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec![
+                "docs".to_string(),
+                "docs/b.txt".to_string(),
+                "src".to_string(),
+                "src/a.txt".to_string(),
+            ]
+        );
+    }
+
+    /// **外へ出ようとするエントリが 1 件でもあれば、その書庫は剥がさない**（PR#1812 レビュー P2）。
+    ///
+    /// `root/../../escaped.txt` は先頭セグメントこそ `root` だが `..` を含むので
+    /// [`is_strippable_name`] が偽を返し、書庫全体が省略の対象から外れる。結果は
+    /// **剥がさずに展開したのと同じ**——`ok.txt` は `root/` の下へ出て、外へ出ようとした
+    /// エントリは [`safe_out_path`] が飛ばす。
+    ///
+    /// 剥がす側を「先頭セグメントが平名か」だけで判定していた頃は、ここで剥がして
+    /// `../../escaped.txt` を検査へ渡していた（それでも弾けてはいたが、名前を短くする判断を
+    /// 危険なエントリを含む書庫にも下していた）。
+    #[test]
+    fn an_archive_with_an_escaping_entry_is_not_flattened() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("evil.zip");
+        make_zip_with_entry_names(&archive_path, &["root/ok.txt", "root/../../escaped.txt"]);
+
+        let dest = temp_dir.path().join("nested").join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            None,
+            None,
+        )
+        .expect("展開に失敗");
+
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec!["root".to_string(), "root/ok.txt".to_string()],
+            "危険なエントリを含む書庫は省略の対象にしない"
+        );
+        assert!(
+            !temp_dir.path().join("escaped.txt").exists(),
+            "展開先の外へ書かれた"
+        );
+    }
+
+    /// **剥がした後の名前で実パス検査が働く**（#1364）。
+    ///
+    /// 展開先に前から在るジャンクション `dest\link`（実体は外）に対し、書庫が
+    /// `root/link/victim.txt` を持つ形。剥がすと `link/victim.txt` になるので
+    /// [`resolves_within_dest`] がジャンクションを辿って外だと判定して飛ばす。
+    ///
+    /// **剥がしを検査の後ろに置くと、この経路がそのまま外へ書く**——検査は
+    /// `dest\root\link\victim.txt` を見るが `dest\root` は存在しないので、既存の最深の祖先は
+    /// `dest` 自身になって「内側」と通り、書き込みだけが剥がした `dest\link\…` へ行く。
+    /// 順序を入れ替えても他のテストは緑のままなので、ここが唯一の門番になる。
+    #[test]
+    fn the_real_path_check_sees_the_name_after_the_root_is_skipped() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest_dir = temp_dir.path().join("dest");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let link = dest_dir.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside_dir)
+            .status()
+            .expect("mklink を起動できない");
+        assert!(status.success(), "junction を作れなかった: {status}");
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            std::fs::canonicalize(&outside_dir).unwrap(),
+            "junction が展開先の外を指していない"
+        );
+
+        let archive_path = temp_dir.path().join("evil.zip");
+        make_zip_with_entry_names(&archive_path, &["root/link/victim.txt", "root/safe.txt"]);
+
+        extract_items(
+            &archive_path,
+            &dest_dir,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            None,
+            None,
+        )
+        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+
+        assert!(
+            !outside_dir.join("victim.txt").exists(),
+            "剥がした名前が検査を通らず、junction を辿って外へ書き出された"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
+            "root/safe.txt",
+            "安全なエントリは剥がした形で展開される"
+        );
+    }
+
+    /// **平名でない先頭を剥がして、飛ばすはずのエントリを復活させない。**
+    ///
+    /// 全エントリが `../` で始まる書庫は、剥がす条件のうち「先頭が全件同じ」「その下にエントリが
+    /// ある」の 2 つを満たしてしまう。ここで `..` を剥がすと `a.txt` になり、[`safe_out_path`] が
+    /// 弾くはずのエントリが**展開先の中へ書かれる**——外へ出るわけではないが、剥がさなければ
+    /// 存在しなかったファイルが現れる。判定側で平名を要求しているのはこのためである。
+    #[test]
+    fn a_root_that_is_not_a_plain_name_is_never_skipped() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dotdot.zip");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+            for name in ["../a.txt", "../b.txt"] {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(b"pwned").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let dest = temp_dir.path().join("nested").join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            None,
+            None,
+        )
+        .expect("展開に失敗");
+
+        assert!(
+            extracted_relative_paths(&dest).is_empty(),
+            "`..` を剥がして飛ばすはずのエントリを書き出している: {:?}",
+            extracted_relative_paths(&dest)
+        );
+        assert!(
+            !temp_dir.path().join("nested").join("a.txt").exists(),
+            "展開先の外へ書かれた"
+        );
+    }
+
+    /// **絶対パス・UNC のエントリは、剥がす指定でも展開先に現れない**（PR#1812 レビュー P2）。
+    ///
+    /// `/root/ok.txt` を区切りで割ると `root`, `ok.txt` で、先頭の `RootDir` が消える。判定を
+    /// セグメントだけで行うと「平名の単一ルート」に見えるので剥がしてしまい、`ok.txt` として
+    /// 展開先に作られる——**剥がさなければ [`safe_out_path`] が `RootDir` で拒否していた**
+    /// エントリが、剥がしたせいで書けるようになる。判定を名前全体で行っていることの検査。
+    #[test]
+    fn absolute_and_unc_entries_are_not_turned_into_writable_names_by_skipping() {
+        for (label, names) in [
+            ("絶対パス", &["/root/ok.txt", "/root/sub/deep.txt"][..]),
+            (
+                "UNC",
+                &["//server/share/ok.txt", "//server/share/sub/deep.txt"][..],
+            ),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let archive_path = temp_dir.path().join("absolute.zip");
+            make_zip_with_entry_names(&archive_path, names);
+
+            let dest = temp_dir.path().join("nested").join("dest");
+            fs::create_dir_all(&dest).unwrap();
+            extract_items(
+                &archive_path,
+                &dest,
+                None,
+                CP_UTF8,
+                None,
+                ExtractOptions {
+                    skip_single_root: true,
+                },
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label}: 展開に失敗: {e}"));
+
+            assert!(
+                extracted_relative_paths(&dest).is_empty(),
+                "{label}: 剥がしたせいで書けるようになっている: {:?}",
+                extracted_relative_paths(&dest)
+            );
+        }
+    }
+
+    /// 剥がしたときも進捗は分母へ届く（ルート自身のエントリは書かないが件数は進める）。
+    ///
+    /// 進めないと `processed_items >= total_items` が成立せず、完了を待つ側が終われない
+    /// （[`extract_entry`] の doc を参照）。
+    #[test]
+    fn progress_reaches_the_total_even_though_the_root_entry_is_not_written() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("single-root.zip");
+        {
+            // ルートの**ディレクトリエントリ**を明示的に持つ書庫を作る。剥がすと空に
+            // なる唯一のエントリで、件数を進めるかどうかがここでしか測れない。
+            let file = File::create(&archive_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+            writer.add_directory("root", options).unwrap();
+            writer.start_file("root/a.txt", options).unwrap();
+            writer.write_all(b"a").unwrap();
+            writer.start_file("root/sub/b.txt", options).unwrap();
+            writer.write_all(b"b").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let last = std::sync::Mutex::new(None::<(usize, usize)>);
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            Some(&|info: ProgressInfo| {
+                *last.lock().unwrap() = Some((info.processed_items, info.total_items));
+            }),
+            None,
+        )
+        .expect("展開に失敗");
+
+        assert_eq!(
+            last.lock().unwrap().take(),
+            Some((3, 3)),
+            "飛ばしたルートのぶん件数が進んでいない"
+        );
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec![
+                "a.txt".to_string(),
+                "sub".to_string(),
+                "sub/b.txt".to_string()
+            ]
+        );
+    }
+
+    /// 判定に使う名前は**書き出しと同じ復号**を通ったものである（#1283 と同じ規約）。
+    ///
+    /// CP932 で名前が書かれた書庫でクレート既定（CP437）の綴りを判定に使うと、剥がす綴りと
+    /// 突き合わせる綴りが 食い違いになって 1 件も剥がれない。日本語のフォルダー名でだけ
+    /// 効かない、という形は利用者からは原因が見えない。
+    #[test]
+    fn the_root_is_matched_with_the_decoded_entry_name() {
+        // CP932 の「フォルダ/」「フォルダ/日本語.txt」。
+        const SJIS_FOLDER: &[u8] = b"\x83\x74\x83\x48\x83\x8b\x83\x5f/";
+        const SJIS_FOLDER_CHILD: &[u8] =
+            b"\x83\x74\x83\x48\x83\x8b\x83\x5f/\x93\xfa\x96\x7b\x8c\xea.txt";
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("sjis.zip");
+        make_zip_with_raw_entry_names(
+            &archive_path,
+            &[(SJIS_FOLDER, b""), (SJIS_FOLDER_CHILD, b"child")],
+        );
+
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP932,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            None,
+            None,
+        )
+        .expect("展開に失敗");
+
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec!["日本語.txt".to_string()],
+            "CP932 の名前で単一ルートを剥がせていない"
+        );
     }
 
     /// 展開先の外を指すエントリ（zip-slip）は書かずに飛ばす。
@@ -1681,7 +2383,7 @@ mod tests {
         );
 
         let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-        extract_items(
+        extract_with_defaults(
             &archive_path,
             &dest_dir,
             None,
@@ -1776,7 +2478,7 @@ mod tests {
         make_zip_with_entry_names(&archive_path, &["link/victim.txt", "safe.txt"]);
 
         let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-        extract_items(
+        extract_with_defaults(
             &archive_path,
             &dest_dir,
             None,
@@ -1845,7 +2547,7 @@ mod tests {
         let archive_path = temp_dir.path().join("evil.zip");
         make_zip_with_entry_names(&archive_path, &["victim.txt", "safe.txt"]);
 
-        extract_items(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
+        extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
             .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
 
         assert!(
@@ -1890,7 +2592,7 @@ mod tests {
         )
         .expect("compress failed");
 
-        extract_items(&archive_path, &dest_link, None, CP_UTF8, None, None, None)
+        extract_with_defaults(&archive_path, &dest_link, None, CP_UTF8, None, None, None)
             .expect("junction 越しの展開先でも展開できるべき");
 
         assert_eq!(
@@ -1925,7 +2627,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
             let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-            extract_items(
+            extract_with_defaults(
                 &archive_path,
                 &dest_dir,
                 None,
@@ -1990,7 +2692,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
 
             let token = std::sync::atomic::AtomicBool::new(true);
-            let err = extract_items(
+            let err = extract_with_defaults(
                 &archive_path,
                 &dest_dir,
                 None,
@@ -2050,7 +2752,8 @@ mod tests {
 
         let dest_932 = temp_dir.path().join("dest932");
         fs::create_dir_all(&dest_932).unwrap();
-        extract_items(&archive_path, &dest_932, None, CP932, None, None, None).expect("展開に失敗");
+        extract_with_defaults(&archive_path, &dest_932, None, CP932, None, None, None)
+            .expect("展開に失敗");
         assert_eq!(
             fs::read_to_string(dest_932.join("日本語.txt")).unwrap_or_else(|e| panic!(
                 "CP932 の名前で書かれていない（{e}）: {:?}",
@@ -2063,7 +2766,8 @@ mod tests {
         // 埋め込まれている実装（例: 常に CP932）でも緑になる。
         let dest_437 = temp_dir.path().join("dest437");
         fs::create_dir_all(&dest_437).unwrap();
-        extract_items(&archive_path, &dest_437, None, CP437, None, None, None).expect("展開に失敗");
+        extract_with_defaults(&archive_path, &dest_437, None, CP437, None, None, None)
+            .expect("展開に失敗");
         assert_eq!(
             extracted_relative_paths(&dest_437),
             vec![CP437_NIHONGO_TXT.to_string()],
@@ -2106,7 +2810,8 @@ mod tests {
 
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        extract_items(&archive_path, &dest, None, CP932, None, None, None).expect("展開に失敗");
+        extract_with_defaults(&archive_path, &dest, None, CP932, None, None, None)
+            .expect("展開に失敗");
         let extracted = extracted_entries(&dest);
 
         assert_eq!(
@@ -2163,7 +2868,7 @@ mod tests {
         for code_page in [CP932, CP437, CP_UTF8] {
             let dest = temp_dir.path().join(format!("dest{code_page}"));
             fs::create_dir_all(&dest).unwrap();
-            extract_items(&archive_path, &dest, None, code_page, None, None, None)
+            extract_with_defaults(&archive_path, &dest, None, code_page, None, None, None)
                 .unwrap_or_else(|e| panic!("cp{code_page}: 展開に失敗: {e}"));
             assert_eq!(
                 extracted_relative_paths(&dest),
@@ -2193,7 +2898,8 @@ mod tests {
 
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        extract_items(&archive_path, &dest, None, CP932, None, None, None).expect("展開に失敗");
+        extract_with_defaults(&archive_path, &dest, None, CP932, None, None, None)
+            .expect("展開に失敗");
 
         assert_eq!(
             extracted_relative_paths(&dest),
@@ -2215,7 +2921,8 @@ mod tests {
         // 効いていることの裏返し）。
         let dest_437 = temp_dir.path().join("dest437");
         fs::create_dir_all(&dest_437).unwrap();
-        extract_items(&archive_path, &dest_437, None, CP437, None, None, None).expect("展開に失敗");
+        extract_with_defaults(&archive_path, &dest_437, None, CP437, None, None, None)
+            .expect("展開に失敗");
         assert!(
             dest_437.join(CP437_HYOU_DIR).is_dir(),
             "CP437 では `ò\\` 終わりでディレクトリになるはず: {:?}",
@@ -2625,7 +3332,7 @@ mod tests {
 
         fs::create_dir_all(&dest_dir).unwrap();
         let events: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
-        extract_items(
+        extract_with_defaults(
             &zip_path,
             &dest_dir,
             None,
@@ -2673,7 +3380,7 @@ mod tests {
 
         // Test extract
         fs::create_dir_all(&dest_dir).unwrap();
-        extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
+        extract_with_defaults(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
             .expect("Failed to extract single file");
 
         let extracted_file = dest_dir.join("test.txt");
@@ -2829,7 +3536,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         let source = RecordingPasswordSource::new(answers);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -2928,7 +3635,7 @@ mod tests {
         let (archive_path, dest) = place_early_eof_7z(temp.path());
 
         let source = RecordingPasswordSource::new(&[Some("wrong"), Some("hunter2")]);
-        extract_items(
+        extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -2968,7 +3675,7 @@ mod tests {
         let (archive_path, dest) = place_early_eof_7z(temp.path());
 
         let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3013,10 +3720,11 @@ mod tests {
             dest_real: fs::canonicalize(&dest).unwrap(),
             zip_code_page: CP_UTF8,
             password_source: None,
+            options: ExtractOptions::default(),
             progress_callback: None,
             cancellation_token: None,
         };
-        let ctx = req.context(1);
+        let ctx = req.context(1, SingleRootProbe::new());
 
         let mut processed = 0;
         let mut body = &b"short"[..];
@@ -3088,7 +3796,7 @@ mod tests {
             let dest = temp.path().join("dest");
             fs::create_dir_all(&dest).unwrap();
 
-            let err = extract_items(&archive_path, &dest, None, CP_UTF8, None, None, None)
+            let err = extract_with_defaults(&archive_path, &dest, None, CP_UTF8, None, None, None)
                 .expect_err("鍵なしで展開できてしまった");
             assert!(
                 matches!(err, AppError::ArchivePasswordRequired(_)),
@@ -3195,7 +3903,7 @@ mod tests {
 
         // 誤った鍵しか出さない調達先＝利用者が 1 回間違えて中断した状況。
         let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3232,7 +3940,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         let source = RecordingPasswordSource::new(&[Some("hunter2")]);
-        extract_items(
+        extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3292,7 +4000,7 @@ mod tests {
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3375,7 +4083,7 @@ mod tests {
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         let source = RecordingPasswordSource::new(&[Some("hunter2"), None]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3451,7 +4159,7 @@ mod tests {
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         let source = RecordingPasswordSource::new(&[Some("hunter2"), None]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3518,7 +4226,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         // 正しい鍵を何度でも出す調達先＝利用者が正しい鍵を入れ続ける状況。
         let source = RecordingPasswordSource::new(&[Some("hunter2"); 8]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3592,7 +4300,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         // 同じ鍵を何度でも出す調達先＝「入れ続ける限り終わらない」かどうかを見る。
         let source = RecordingPasswordSource::new(&[Some("wrong"); 8]);
-        let result = extract_items(
+        let result = extract_with_defaults(
             &archive_path,
             &dest,
             None,
@@ -3790,7 +4498,7 @@ mod tests {
             .unwrap();
 
             let source = RecordingPasswordSource::new(&[Some("never used")]);
-            extract_items(
+            extract_with_defaults(
                 &archive_path,
                 &dest,
                 None,
@@ -3839,7 +4547,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{format:?}: 鍵付きの圧縮に失敗: {e}"));
 
-        let result = extract_items(&archive_path, &dest, None, CP_UTF8, source, None, None);
+        let result = extract_with_defaults(&archive_path, &dest, None, CP_UTF8, source, None, None);
         (dest, result)
     }
 

@@ -331,6 +331,13 @@ pub struct AppConfig {
     /// ので、形式ごとに別の値を覚えると次に開いたときの選択が予想できなくなる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_compress_level: Option<String>,
+    /// 展開コマンドで前回チェックが入っていたか——「書庫の中身が単一のフォルダーだけなら
+    /// その階層を作らない」（#1364）。`None` は既定（＝作る＝従来の挙動）。
+    ///
+    /// 覚えるのは**利用者がダイアログで選んだ値**で、`last_compress_format` と同じ扱い。
+    /// 剥がせる書庫かどうかの判定は書庫を開いた側が持つので、ここに入るのは意思だけである。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_extract_skip_single_root: Option<bool>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -644,6 +651,11 @@ impl AppConfig {
             .as_deref()
             .and_then(CompressionLevel::from_config_key)
             .unwrap_or_default()
+    }
+
+    /// 展開ダイアログの「単一フォルダーの階層を作らない」の初期状態（#1364）。未設定は偽。
+    pub fn last_extract_skip_single_root(&self) -> bool {
+        self.last_extract_skip_single_root.unwrap_or(false)
     }
 
     /// 前回の更新チェック時刻（RFC 3339）。未チェックなら `None`。
@@ -1668,6 +1680,32 @@ new_tab_find_existing = "{value}"
                 loaded.last_compress_format(),
                 *format,
                 "{format:?} が TOML を往復しない"
+            );
+        }
+    }
+
+    /// 展開の「単一フォルダーの階層を作らない」（#1364）が TOML を往復し、**未設定は偽**。
+    ///
+    /// 既定を偽にしてあるのは従来の挙動がそちらだから。ここが真へ倒れると、設定を触っていない
+    /// 利用者の展開結果が黙って 1 階層浅くなる。
+    #[test]
+    fn test_last_extract_skip_single_root_roundtrip() {
+        assert!(
+            !AppConfig::default().last_extract_skip_single_root(),
+            "未設定は「作る」（従来どおり）"
+        );
+
+        for value in [true, false] {
+            let config = AppConfig {
+                last_extract_skip_single_root: Some(value),
+                ..Default::default()
+            };
+            let toml_str = toml::to_string(&config).expect("serialize");
+            let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+            assert_eq!(
+                loaded.last_extract_skip_single_root(),
+                value,
+                "{value} が TOML を往復しない"
             );
         }
     }

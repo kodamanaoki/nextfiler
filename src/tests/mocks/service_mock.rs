@@ -146,6 +146,8 @@ type SplitDialogResult = (String, String);
 type SplitDialogCall = (String, String, Vec<String>);
 /// 新規フォルダー作成ダイアログ（#1412）の戻り値 ＝ (入力されたフォルダー名, 移動するか)。
 type CreateDirDialogResult = (String, bool);
+/// 展開先ダイアログ（#1364）の戻り値 ＝ (入力された展開先, 単一ルートを剥がすか)。
+type ExtractDialogResult = (String, bool);
 
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -221,6 +223,12 @@ pub struct MockDialogService {
     /// **提示の有無まで記録する**のは、選択が無いときにチェックボックスを出さないことを
     /// テストで確かめるため。
     pub create_dir_calls: Arc<Mutex<Vec<(bool, bool)>>>,
+    /// 展開先ダイアログ（#1364）の戻り値 `(展開先, 単一ルートを剥がすか)`。
+    /// `None` を積むとキャンセル相当。
+    pub extract_results: Arc<Mutex<VecDeque<Option<ExtractDialogResult>>>>,
+    /// 展開先ダイアログに渡された `(初期値, 初期チェック状態)` の記録。**初期チェックまで
+    /// 記録する**のは、前回の選択が設定から復元されることをテストで確かめるため。
+    pub extract_calls: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 impl MockDialogService {
@@ -258,6 +266,8 @@ impl MockDialogService {
             split_calls: Arc::new(Mutex::new(Vec::new())),
             create_dir_results: Arc::new(Mutex::new(VecDeque::new())),
             create_dir_calls: Arc::new(Mutex::new(Vec::new())),
+            extract_results: Arc::new(Mutex::new(VecDeque::new())),
+            extract_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -289,6 +299,14 @@ impl MockDialogService {
     /// 圧縮ダイアログの戻り値を圧縮レベルまで指定して積む（#1454）。
     pub fn push_compress_result_with_level(&self, result: Option<CompressDialogResult>) {
         self.compress_results.lock().unwrap().push_back(result);
+    }
+
+    /// 展開先ダイアログの戻り値を積む（#1364）。`None` はキャンセル相当。
+    pub fn push_extract_result(&self, result: Option<(&str, bool)>) {
+        self.extract_results
+            .lock()
+            .unwrap()
+            .push_back(result.map(|(dest, skip)| (dest.to_string(), skip)));
     }
 
     /// パスワード入力ダイアログの戻り値を積む（#1397）。`None` はキャンセル相当。
@@ -463,6 +481,26 @@ impl DialogService for MockDialogService {
                 level,
                 password,
             }))
+    }
+
+    fn show_extract_dialog(
+        &self,
+        _parent: HWND,
+        _title: &str,
+        initial_value: &str,
+        initially_checked: bool,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        _registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        self.extract_calls
+            .lock()
+            .unwrap()
+            .push((initial_value.to_string(), initially_checked));
+        Ok(self.extract_results.lock().unwrap().pop_front().flatten())
     }
 
     fn show_archive_password_dialog(

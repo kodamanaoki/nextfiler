@@ -153,7 +153,14 @@ pub enum CallLog {
         Option<String>,
         CompressionLevel,
     ),
-    ExtractItems(PathBuf, PathBuf),
+    /// 展開要求（書庫, 展開先, UI で選ばれた指定）。**指定まで記録する**のは
+    /// [`CallLog::CompressItems`] と同じ理由——記録しない引数は取り違えても素通りするので、
+    /// 「ダイアログのチェックが FS まで届いたか」（#1364）をテストから区別できなくなる。
+    ExtractItems(
+        PathBuf,
+        PathBuf,
+        crate::domain::archive_format::ExtractOptions,
+    ),
     OpenRead(PathBuf),
     /// `FileSystem::open_read_bounded`（上限付き読み取り、#1091）。上限を検証できるよう
     /// `OpenRead` とは別に記録する（呼び出し側が上限を FS へ渡しているかは、読んだバイト数
@@ -1269,13 +1276,15 @@ impl CompressibleFileSystem for MockFileSystem {
         dest: &Path,
         _: Option<isize>,
         _password_source: crate::domain::file_system::PasswordSource<'_>,
+        options: crate::domain::archive_format::ExtractOptions,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(CallLog::ExtractItems(src.to_path_buf(), dest.to_path_buf()));
+        self.calls.lock().unwrap().push(CallLog::ExtractItems(
+            src.to_path_buf(),
+            dest.to_path_buf(),
+            options,
+        ));
 
         {
             let errors = self.errors.lock().unwrap();

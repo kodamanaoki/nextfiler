@@ -142,11 +142,24 @@ impl FileOperationController {
     /// `None` を受けた `submit_transfer` はその move を非可逆として記録する——外部ドロップで
     /// 複数の親が混ざるとき（`common_parent` が `None`）とまったく同じ扱い。
     pub(super) fn selection_src_parent(state: &WindowState) -> Option<PathBuf> {
+        Self::selection_src_parent_for(state, state.ui.layout_state.last_focused_pane)
+    }
+
+    /// [`selection_src_parent`](Self::selection_src_parent) を、**出所の所在を明示して**引く。
+    ///
+    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は周囲のフォーカスで
+    /// 出所が変わってはいけない。ツリーへフォーカスが移ったままコマンドパレットから実行すると
+    /// （`Scope::List` はキー束縛の解決にしか効かないので届く）、運ぶ項目は一覧のものなのに
+    /// Undo の戻し先だけツリー由来になる。
+    pub(super) fn selection_src_parent_for(
+        state: &WindowState,
+        focused: FocusedPane,
+    ) -> Option<PathBuf> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
-        if state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+        if focused == FocusedPane::ListView
             && crate::application::navigator::is_synthetic_listing(&current_path)
         {
             return None;
@@ -154,7 +167,7 @@ impl FileOperationController {
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         Some(
             crate::presentation::windows::window_state::undo_controller::source_parent_dir(
-                state.ui.layout_state.last_focused_pane,
+                focused,
                 &current_path,
                 tree_selected.as_ref(),
             ),
@@ -168,13 +181,19 @@ impl FileOperationController {
     /// 戻し先を一意に定められないからで、キーの導出には支障が無い——合成一覧の項目は
     /// `item.path` 自身が完全なロケーションなので、`identity_key_of` がそのまま解釈できる。
     pub(super) fn selection_listing(state: &WindowState) -> VirtualPath {
+        Self::selection_listing_for(state, state.ui.layout_state.last_focused_pane)
+    }
+
+    /// [`selection_listing`](Self::selection_listing) を、**出所の所在を明示して**引く。
+    /// 理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ（#1364）。
+    pub(super) fn selection_listing_for(state: &WindowState, focused: FocusedPane) -> VirtualPath {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         crate::presentation::windows::window_state::undo_controller::source_parent_location(
-            state.ui.layout_state.last_focused_pane,
+            focused,
             &current_path,
             tree_selected.as_ref(),
         )
@@ -456,13 +475,21 @@ impl FileOperationController {
                 .into_iter()
                 .map(|(path, name)| (path, name, None))
                 .collect(),
-            FocusedPane::ListView => state.ui.pane_manager.panes
-                [state.ui.pane_manager.active_pane_index()]
+            FocusedPane::ListView => Self::pane_selection_entries(state),
+        }
+    }
+
+    /// アクティブペインの一覧の選択を項目列にする（フォーカスの所在を見ない）。
+    ///
+    /// [`Self::selection_operation_entries`] の一覧側の枝を切り出したもの。ツリーを見ない
+    /// 経路（書庫の中からの取り出し, #1364）が同じ導出を書き写さずに済むようにしてある——
+    /// 2 か所に書くと、一覧が載せる材料が増えたときに片方だけ取り残される。
+    fn pane_selection_entries(state: &WindowState) -> Vec<SelectionEntry> {
+        state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .get_selected_file_items()
             .into_iter()
             .map(|item| (item.path, item.name, item.relative_dir))
-            .collect(),
-        }
+            .collect()
     }
 
     /// ツリーノードの `VirtualPath` から、そのノードを持つ FS を解決する（#1545）。
@@ -3879,7 +3906,29 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// 展開（#1275 / #1364）。**動詞の合流点はこの 1 つ**で、対象がどこに在るかで 2 つに分かれる。
+    ///
+    /// - 書庫ファイルを選んでいる（通常のフォルダー） … 書庫まるごとを [`ExtractJob`] で展開する。
+    /// - **書庫の中を開いている**（`archive://`） … 選んだ項目だけを取り出す（#1364）。展開先を
+    ///   尋ねてから既存のコピー処理へ委譲するので、**複数選択でもフォルダーでも通る**。
+    ///
+    /// 入口を増やさず分岐にしてあるのは、`U`・コマンドパレット・コンテキストメニューの 3 つが
+    /// どれも同じ動詞を指しているため（#1672 と同じ形）。別コマンドにすると、片方だけ直したときに
+    /// もう片方が取り残される。
+    ///
+    /// [`ExtractJob`]: crate::application::job_manager::jobs::ExtractJob
     pub fn handle_extract_paths(state: &mut WindowState, window: HWND) {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let current = state.ui.pane_manager.panes[active_idx]
+            .get_current_path()
+            .clone();
+        // **書庫の中から取り出す経路を先に見る**（#1364）。アーカイブ FS は圧縮能力を持たない
+        // ので、下の `as_compressible()` まで進むと「対応していません」で終わってしまう。
+        if current.is_in_archive() {
+            Self::extract_from_open_archive(state, window, &current);
+            return;
+        }
+
         let paths = Self::get_selected_paths(state);
         if paths.len() != 1 {
             LayoutController::restore_focus(state);
@@ -3887,10 +3936,7 @@ impl FileOperationController {
         }
         let path = paths[0].clone();
 
-        let active_idx = state.ui.pane_manager.active_pane_index();
-        let current_path = state.ui.pane_manager.panes[active_idx]
-            .get_current_path()
-            .to_input_default();
+        let current_path = current.to_input_default();
         let ctx = OperationContext::from_state(state);
         // 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと同じ `Arc` をジョブへ
         // 渡すので、ここで入れた鍵はそのまま一覧・プレビューにも効く。
@@ -3910,24 +3956,43 @@ impl FileOperationController {
         }
 
         let title = crate::fl!("toolbar-unpack");
+        // チェックの初期値は前回の選択（#1364）。設定の読み書きは UI スレッドから行う規約。
+        let initially_checked = state
+            .services
+            .config_repository
+            .as_ref()
+            .is_some_and(|repo| repo.load().last_extract_skip_single_root());
 
-        if let Some(dest_path_str) = ctx
+        if let Some((dest_path_str, skip_single_root)) = ctx
             .dialog_service
-            .show_input_dialog(
+            .show_extract_dialog(
                 window,
                 title.as_str(),
                 &current_path,
+                initially_checked,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
                 ctx.registered_folder_manager,
             )
             .unwrap_or_else(|e| {
-                log::error!("show_input_dialog failed: {}", e);
-                None::<String>
+                log::error!("show_extract_dialog failed: {}", e);
+                None
             })
-            .filter(|p| !p.is_empty())
+            .filter(|(p, _)| !p.is_empty())
         {
+            // 次回の初期値として記憶する（圧縮の `last_compress_format` と同じ作法）。
+            // 変わったときだけ書くのは、押すたびに設定ファイルを書き換えないため。
+            if skip_single_root != initially_checked
+                && let Some(repo) = state.services.config_repository.as_ref()
+            {
+                let mut config = repo.load();
+                config.last_extract_skip_single_root = Some(skip_single_root);
+                if let Err(e) = repo.save(&config) {
+                    log::warn!("展開オプションの保存に失敗: {e}");
+                }
+            }
+            let options = crate::domain::archive_format::ExtractOptions { skip_single_root };
             let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
             let dest_fs_result = state.ui.pane_manager.panes[active_idx]
                 .active_tab_mut()
@@ -3945,6 +4010,7 @@ impl FileOperationController {
                             dest_path,
                             dest_fs,
                             archive_password,
+                            options,
                         )
                     });
                 }
@@ -3953,6 +4019,116 @@ impl FileOperationController {
                 }
             }
         }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 開いている書庫の中から、選んだ項目だけを取り出す（#1364）。
+    ///
+    /// 展開先を尋ねてから**既存のコピー処理へ委譲する**。書庫まるごとの展開（[`ExtractJob`]）を
+    /// 部分展開へ広げないのは、形式ごとのクレートが「書庫を 1 回開いて先頭から逐次」でしか
+    /// 流せず（#1275）、選んだものだけを書き出す入口を持たないため。コピーなら閲覧側の
+    /// provider がそのまま使え、進捗・Undo・上書き確認・タグ追随も既存の経路に乗る。
+    ///
+    /// # 反対ペインではなく必ず尋ねる
+    ///
+    /// コピー（`IDM_EDIT_COPY`）は 2 ペインなら反対側のカレントへ黙って運ぶが、こちらは
+    /// **展開先を必ず尋ねる**。「展開」は取り出し先を決める操作として始まるので、押した先が
+    /// 反対ペインの中身次第で変わると、どこへ出るのかが操作の前に分からない。
+    ///
+    /// # 単一ルートは剥がさない
+    ///
+    /// 書庫まるごとの展開が持つ「中身が単一のフォルダーならその階層を作らない」（#1364）は
+    /// ここには無い。利用者が項目を名指ししている以上、選んだフォルダーを黙って剥がすのは
+    /// 意図に反する——外したい階層があるなら、その中へ入って選び直せばよい。
+    ///
+    /// [`ExtractJob`]: crate::application::job_manager::jobs::ExtractJob
+    fn extract_from_open_archive(state: &mut WindowState, window: HWND, current: &VirtualPath) {
+        // 対象は**一覧の選択だけ**（書庫まるごとの展開と同じ規約）。ツリーは書庫の外の
+        // フォルダーを指しうるので、ここから引くと「展開」が別の場所のコピーに化ける。
+        let items = Self::pane_selection_entries(state);
+        if items.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let src_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+        let sources = Self::same_fs_sources(&items, &src_fs);
+
+        // 既定の展開先は**書庫ファイルが置かれているフォルダー**。カレント（書庫の中）は
+        // 読み取り専用なので初期値にできない。入れ子の書庫でも実体のある一番外側まで戻る。
+        let initial_dest = current
+            .outermost_physical_path()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let ctx = OperationContext::from_state(state);
+        let title = crate::fl!("toolbar-unpack");
+        let Some(dest_path_str) = ctx
+            .dialog_service
+            .show_input_dialog(
+                window,
+                title.as_str(),
+                &initial_dest,
+                ctx.history,
+                ctx.font,
+                ctx.history_manager,
+                ctx.registered_folder_manager,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("show_input_dialog failed: {}", e);
+                None::<String>
+            })
+            .filter(|p| !p.is_empty())
+        else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+
+        let dest = VirtualPath::from_string(&dest_path_str);
+        // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先にできない。判定は
+        // `handle_transfer_paths` と同じ 1 か所から引く。
+        if dest.is_synthetic_view() {
+            ctx.dialog_service.show_error_message(
+                Some(window),
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-transfer-into-view"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let dest_fs = match state.ui.pane_manager.panes[active_idx]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&dest)
+        {
+            Ok(fs) => fs,
+            Err(e) => {
+                log::error!("Failed to resolve destination filesystem: {}", e);
+                LayoutController::restore_focus(state);
+                return;
+            }
+        };
+
+        state.ui.current_op_label = Some(crate::fl!("op-extract-title"));
+        // Undo の出所は書庫の中で、そこへは戻せない。**コピーなので戻す必要も無い**
+        // （取り消しは宛先に出来たものを消す側で成立する）。
+        //
+        // **出所は一覧に固定して引く。** 対象を一覧からしか採らないので、ツリーへフォーカスが
+        // 移ったままパレットから実行されたときに出所だけツリー由来になってはいけない。
+        let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
+        let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
+        Self::submit_transfer(
+            state,
+            false,
+            sources,
+            dest,
+            dest_fs,
+            window,
+            undo_src_dir,
+            Some(src_listing),
+        );
         LayoutController::restore_focus(state);
     }
 
