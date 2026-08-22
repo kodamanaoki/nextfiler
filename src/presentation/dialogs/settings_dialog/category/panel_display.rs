@@ -96,12 +96,14 @@ pub fn create(
         .build()?;
 
     // ツールバー / ステータスバーの表示（#1505）。表示メニューのトグルと同じ値を書く。
-    // 「窓の部品を出す/しまう」なのでツリービューの直下へ置く。
+    // 「窓の部品を出す/しまう」なのでツリービューの直下へ置き、以降のコントロールを 64 下げた。
+    // **生成順がそのまま Tab 順**（メインループに `IsDialogMessage` が無く、順序は z オーダー）
+    // なので、生成順だけ差し込んで y を末尾に置くと Tab が画面を上下に飛ぶ。
     let toolbar = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-toolbar"))
         .style(check_style)
-        .rect(16, 340, 300, 24)
+        .rect(16, 80, 300, 24)
         .id(ID_CHECK_TOOLBAR)
         .build()?;
 
@@ -109,7 +111,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-status-bar"))
         .style(check_style)
-        .rect(16, 372, 300, 24)
+        .rect(16, 112, 300, 24)
         .id(ID_CHECK_STATUS_BAR)
         .build()?;
 
@@ -120,7 +122,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-dim-inactive-pane"))
         .style(check_style)
-        .rect(16, 80, 300, 24)
+        .rect(16, 144, 300, 24)
         .id(ID_CHECK_DIM_INACTIVE_PANE)
         .build()?;
 
@@ -128,7 +130,7 @@ pub fn create(
     let new_tab_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-display-new-tab-label"))
         .style(WS_CHILD | WS_VISIBLE)
-        .rect(16, 120, 300, 20)
+        .rect(16, 184, 300, 20)
         .id(ID_LABEL_NEW_TAB)
         .build()?;
 
@@ -136,7 +138,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-current"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 144, 300, 24)
+        .rect(16, 208, 300, 24)
         .id(ID_RADIO_NEW_TAB_CURRENT)
         .build()?;
 
@@ -145,7 +147,7 @@ pub fn create(
         .text(&crate::fl!("settings-display-new-tab-home"))
         .group_member(GroupMember::Radio)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 172, 300, 24)
+        .rect(16, 236, 300, 24)
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
@@ -156,7 +158,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-find-existing"))
         .style(check_style)
-        .rect(16, 204, 420, 24)
+        .rect(16, 268, 420, 24)
         .id(ID_CHECK_NEW_TAB_FIND_EXISTING)
         .build()?;
 
@@ -165,7 +167,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-natural-sort"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
-        .rect(16, 244, 360, 24)
+        .rect(16, 308, 360, 24)
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;
 
@@ -175,7 +177,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-filter-clear-on-go-up"))
         .style(check_style)
-        .rect(16, 276, 420, 24)
+        .rect(16, 340, 420, 24)
         .id(ID_CHECK_FILTER_CLEAR_ON_GO_UP)
         .build()?;
 
@@ -184,7 +186,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-blank-dblclick-go-up"))
         .style(check_style)
-        .rect(16, 308, 420, 24)
+        .rect(16, 372, 420, 24)
         .id(ID_CHECK_BLANK_DBLCLICK_GO_UP)
         .build()?;
 
