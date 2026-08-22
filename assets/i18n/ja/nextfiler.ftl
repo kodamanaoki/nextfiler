@@ -519,6 +519,7 @@ op-compress-level-normal = 標準
 op-compress-level-good = 高圧縮
 op-compress-level-best = 最高圧縮
 op-compress-password-label = パスワード
+op-compress-separate = 選択項目ごとに個別のアーカイブを作成する（名前は各項目名から）
 op-extract-title = 展開
 # 新規フォルダー作成ダイアログのチェックボックス（#1412）。選択があるときだけ現れる。
 op-create-dir-move-selection = 選択項目をこのフォルダーへ移動する

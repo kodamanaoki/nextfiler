@@ -426,6 +426,40 @@ pub fn default_archive_name(
         .unwrap_or(plain)
 }
 
+/// 個別圧縮モードで、選択項目それぞれに与えるアーカイブ名を決める（#1478）。
+///
+/// 1 項目 = 1 書庫にするとき、名前は各項目名から拡張子を除いた部分で作る
+/// （`report.txt` → `report.zip`、フォルダー `sub` → `sub.zip`）。基底の組み立て方は、
+/// 既定名（[`default_archive_name`]）が先頭項目に対して行うのと同じ規則である。
+///
+/// **避ける相手は選択項目だけでは足りない。** ここで作る名前どうしも衝突しうる——`a.zip` と
+/// `a.txt` を選んで ZIP で個別に固めると、素朴に組めば両方が `a~1.zip` になり、後の書き出しが
+/// 先に作った書庫を truncate して消す（宛先＝入力と同じ事故が、選択項目ではなく**このモードが
+/// 自分で作った出力**との間で起きる形）。決めた名前をそのまま次の呼び出しの「塞がっている
+/// 名前」へ畳み込み、全体で一意にする。
+///
+/// 戻り値は入力と同じ順序・同じ長さ。実在するかどうかは見ない——同名のファイルが既にある
+/// 場合の扱いは単一モードと同じくジョブ側の責任である。
+pub fn separate_archive_names(
+    item_names: &[String],
+    format: ArchiveFormat,
+    case: NameEquivalence,
+) -> Vec<String> {
+    // 選択項目に加えて、**ここまでに決めた出力名**も塞がっている扱いにする。
+    let mut taken: Vec<String> = item_names.to_vec();
+    let mut names = Vec::with_capacity(item_names.len());
+    for item in item_names {
+        let stem = std::path::Path::new(item)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| item.clone());
+        let name = default_archive_name(&stem, format, &taken, case);
+        taken.push(name.clone());
+        names.push(name);
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +711,88 @@ mod tests {
             ),
             "backup~4.zip"
         );
+    }
+
+    /// 個別圧縮の名前は各項目の拡張子を除いた部分から作る（#1478）。
+    #[test]
+    fn separate_archive_names_are_built_from_each_item() {
+        let items = vec![
+            "report.txt".to_string(),
+            "sub".to_string(),
+            "notes.tar.gz".to_string(),
+        ];
+        assert_eq!(
+            separate_archive_names(&items, ArchiveFormat::Zip, NameEquivalence::IgnoreCase),
+            vec![
+                "report.zip".to_string(),
+                "sub.zip".to_string(),
+                // 既定名と同じ `file_stem` の規則なので、二重拡張子は最後の 1 つだけ落ちる。
+                "notes.tar.zip".to_string(),
+            ]
+        );
+    }
+
+    /// 出力名が**選択項目のどれとも**衝突しない（#1478）。
+    ///
+    /// `backup.zip` を選んで個別に ZIP へ固めると、素直に組めば宛先が入力自身になる。
+    /// 単一モードの既定名と同じ理由でここでも避ける必要がある——通すと書き出しが走査より
+    /// 先に宛先を truncate し、選んだ書庫の中身が消える。
+    ///
+    /// 基底が同じ 2 項目（`backup.txt` と `backup.<ext>`）を並べてあるのは、**複合拡張子の
+    /// 形式では自己衝突が原理的に起きない**ため。`file_stem` は最後の 1 つしか落とさないので
+    /// `backup.tar.gz` の基底は `backup.tar` で、出力は `backup.tar.tar.gz` になる。
+    /// 衝突を全形式で作るには、基底 `backup` を持つ別の項目が要る。
+    #[test]
+    fn separate_archive_names_never_collide_with_the_selection() {
+        for format in ArchiveFormat::ALL {
+            let ext = format.extension();
+            let items = vec!["backup.txt".to_string(), format!("backup.{ext}")];
+            let names = separate_archive_names(&items, *format, NameEquivalence::IgnoreCase);
+
+            assert_eq!(
+                names[0],
+                format!("backup~1.{ext}"),
+                "{format:?}: 出力が選択項目 backup.{ext} と同名になってはいけない"
+            );
+            for name in &names {
+                assert!(
+                    !items.iter().any(|s| s.eq_ignore_ascii_case(name)),
+                    "{format:?}: 出力 {name} が選択項目と衝突している"
+                );
+            }
+            assert_ne!(names[0], names[1], "{format:?}: 出力どうしも重ねない");
+        }
+    }
+
+    /// 出力名どうしも衝突しない（#1478）。
+    ///
+    /// `a.zip` と `a.txt` はどちらも基底が `a` なので、避ける相手を選択項目だけにすると
+    /// **両方が `a~1.zip`** になる。2 本目のジョブが 1 本目の作った書庫を truncate して
+    /// 上書きするため、利用者から見ると「2 つ選んだのに 1 つしかできない」になる。
+    #[test]
+    fn separate_archive_names_are_unique_among_themselves() {
+        let items = vec!["a.zip".to_string(), "a.txt".to_string()];
+        let names = separate_archive_names(&items, ArchiveFormat::Zip, NameEquivalence::IgnoreCase);
+        assert_eq!(
+            names,
+            vec!["a~1.zip".to_string(), "a~2.zip".to_string()],
+            "同じ基底の項目が並ぶと出力名が重なってはいけない"
+        );
+    }
+
+    /// 出力名どうしの衝突判定も FS の名前規則に従う（#1478）。
+    ///
+    /// Windows ローカル（`IgnoreCase`）では `A.ZIP` と `a.zip` が同じ 1 つのファイルを指すので、
+    /// 大小だけ違う基底を別物と見ると片方が消える。
+    #[test]
+    fn separate_archive_names_follow_the_filesystem_name_rule() {
+        let items = vec!["A.TXT".to_string(), "a.md".to_string()];
+        let names = separate_archive_names(&items, ArchiveFormat::Zip, NameEquivalence::IgnoreCase);
+        assert_eq!(names, vec!["A.zip".to_string(), "a~1.zip".to_string()]);
+
+        // 区別する FS（`sftp://` など）では両方が素の名前のまま共存できる。
+        let names = separate_archive_names(&items, ArchiveFormat::Zip, NameEquivalence::Exact);
+        assert_eq!(names, vec!["A.zip".to_string(), "a.zip".to_string()]);
     }
 
     /// 選択件数 + 1 個ぶん試せば必ず空きがある（鳩の巣原理）ことを、全形式で

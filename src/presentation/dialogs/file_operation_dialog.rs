@@ -115,6 +115,13 @@ pub struct CompressChoice {
     pub level: CompressionLevel,
     /// パスワード欄の文字列。空なら暗号化しない。
     pub password: String,
+    /// 「選択項目ごとに個別のアーカイブを作成」が入っていたか（#1478）。
+    ///
+    /// 真のとき[`name`](Self::name) の**名前部分は使われない**（出力名は各項目名から作られる）が、
+    /// 打たれた拡張子は単一モードと同じく形式の指定として効き続ける
+    /// （[`ArchiveFormat::resolve_for_name`] の規約）。値の使い分けは呼び出し側の責任で、
+    /// ここが返すのは画面に出ていたチェック状態だけである。
+    pub separate: bool,
 }
 
 /// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
@@ -200,6 +207,12 @@ enum ExtraRowKind {
     /// 意味づけは持たない**——あちらの修飾は [`move_selection_row`] が名指しで引くので、
     /// チェックボックスを持つ行が増えても展開ダイアログの Enter は素のままである。
     SkipSingleRoot(bool),
+    /// 選択項目を 1 つにまとめず、項目ごとに別の書庫を作るか（#1478）。
+    ///
+    /// [`SkipSingleRoot`](Self::SkipSingleRoot) と同じくチェックボックスで、Shift+Enter の
+    /// 意味づけは持たない。**初期値は常に偽**——記憶すると、次に「まとめて 1 つ」を作りたい
+    /// 利用者が、名前欄に打った名前が使われないまま N 個の書庫を受け取ることになる。
+    SeparateArchives(bool),
 }
 
 impl ExtraRowKind {
@@ -213,6 +226,7 @@ impl ExtraRowKind {
             Self::Password(_) => "op-compress-password-label",
             Self::MoveSelection(_) => "op-create-dir-move-selection",
             Self::SkipSingleRoot(_) => "op-extract-skip-single-root",
+            Self::SeparateArchives(_) => "op-compress-separate",
         }
     }
 
@@ -222,7 +236,9 @@ impl ExtraRowKind {
             Self::Format(_) | Self::Level { .. } => ExtraShape::Combo { editable: false },
             Self::Size { .. } => ExtraShape::Combo { editable: true },
             Self::Password(_) => ExtraShape::PasswordEdit,
-            Self::MoveSelection(_) | Self::SkipSingleRoot(_) => ExtraShape::Checkbox,
+            Self::MoveSelection(_) | Self::SkipSingleRoot(_) | Self::SeparateArchives(_) => {
+                ExtraShape::Checkbox
+            }
         }
     }
 
@@ -240,7 +256,10 @@ impl ExtraRowKind {
                 .map(|level| crate::infrastructure::i18n::tr(level.label_key()))
                 .collect(),
             Self::Size { choices, .. } => choices.clone(),
-            Self::Password(_) | Self::MoveSelection(_) | Self::SkipSingleRoot(_) => Vec::new(),
+            Self::Password(_)
+            | Self::MoveSelection(_)
+            | Self::SkipSingleRoot(_)
+            | Self::SeparateArchives(_) => Vec::new(),
         }
     }
 
@@ -252,7 +271,8 @@ impl ExtraRowKind {
             Self::Size { .. }
             | Self::Password(_)
             | Self::MoveSelection(_)
-            | Self::SkipSingleRoot(_) => None,
+            | Self::SkipSingleRoot(_)
+            | Self::SeparateArchives(_) => None,
         }
     }
 
@@ -262,7 +282,8 @@ impl ExtraRowKind {
             Self::Format(_)
             | Self::Level { .. }
             | Self::MoveSelection(_)
-            | Self::SkipSingleRoot(_) => None,
+            | Self::SkipSingleRoot(_)
+            | Self::SeparateArchives(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) => Some(text),
         }
@@ -271,7 +292,9 @@ impl ExtraRowKind {
     /// 最初のチェック状態。チェックボックス以外の種別では `None`。
     fn initial_check(&self) -> Option<bool> {
         match self {
-            Self::MoveSelection(checked) | Self::SkipSingleRoot(checked) => Some(*checked),
+            Self::MoveSelection(checked)
+            | Self::SkipSingleRoot(checked)
+            | Self::SeparateArchives(checked) => Some(*checked),
             Self::Format(_) | Self::Level { .. } | Self::Size { .. } | Self::Password(_) => None,
         }
     }
@@ -296,9 +319,9 @@ impl ExtraRowKind {
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
             Self::Password(text) => *text = DialogState::get_edit_text(control),
-            Self::MoveSelection(checked) | Self::SkipSingleRoot(checked) => {
-                *checked = DialogState::is_checked(control)
-            }
+            Self::MoveSelection(checked)
+            | Self::SkipSingleRoot(checked)
+            | Self::SeparateArchives(checked) => *checked = DialogState::is_checked(control),
         }
     }
 }
@@ -325,7 +348,8 @@ fn move_selection_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> 
         .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
 }
 
-/// 圧縮ダイアログが載せる任意行（#866 の形式 / #1454 の圧縮レベル / #1650 のパスワード）。
+/// 圧縮ダイアログが載せる任意行（#866 の形式 / #1454 の圧縮レベル / #1650 のパスワード /
+/// #1478 の個別圧縮）。
 ///
 /// 並びがそのまま画面の上から下になる。組み立てと読み取り（[`compress_choice`]）を隣に
 /// 置いてあるのは、行を 1 つ足すときに**両方**を直させるため。
@@ -342,6 +366,8 @@ fn compress_rows(
             choices: Vec::new(),
         },
         ExtraRowKind::Password(String::new()),
+        // 形式・レベルと違い、**前回の状態は覚えない**（`ExtraRowKind::SeparateArchives` 参照）。
+        ExtraRowKind::SeparateArchives(false),
     ]
 }
 
@@ -365,11 +391,13 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
     let mut format = None;
     let mut level = None;
     let mut password = String::new();
+    let mut separate = false;
     for kind in extra {
         match kind {
             ExtraRowKind::Format(f) => format = Some(f),
             ExtraRowKind::Level { selected, .. } => level = Some(selected),
             ExtraRowKind::Password(p) => password = p,
+            ExtraRowKind::SeparateArchives(checked) => separate = checked,
             ExtraRowKind::Size { .. }
             | ExtraRowKind::MoveSelection(_)
             | ExtraRowKind::SkipSingleRoot(_) => {}
@@ -381,6 +409,7 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
         format: format.unwrap_or_default(),
         level: level.unwrap_or_default(),
         password,
+        separate,
     }
 }
 
@@ -1564,15 +1593,30 @@ mod tests {
         assert!(move_selection.items().is_empty());
         assert_eq!(move_selection.text_key(), "op-create-dir-move-selection");
         assert_eq!(move_selection.initial_check(), Some(true));
+
+        // 個別圧縮（#1478）もチェックボックス。**初期値を真で見ている**のは、既定（偽）と
+        // 同じ値で固定すると「初期値を読まない」変異が素通りするため。
+        let separate = ExtraRowKind::SeparateArchives(true);
+        assert!(matches!(separate.shape(), ExtraShape::Checkbox));
+        assert_eq!(separate.initial_text(), None);
+        assert_eq!(separate.initial_index(), None);
+        assert!(separate.items().is_empty());
+        assert_eq!(separate.text_key(), "op-compress-separate");
+        assert_eq!(separate.initial_check(), Some(true));
+        assert_eq!(
+            ExtraRowKind::SeparateArchives(false).initial_check(),
+            Some(false)
+        );
     }
 
-    /// 圧縮ダイアログの行は「形式 → 圧縮レベル → パスワード」の 3 本（#866 / #1454 / #1650）。
+    /// 圧縮ダイアログの行は「形式 → 圧縮レベル → パスワード → 個別圧縮」の 4 本
+    /// （#866 / #1454 / #1650 / #1478）。
     ///
     /// 並びは画面の上から下そのものなので、入れ替わると欄とラベルの対応が変わる。
     #[test]
     fn the_compress_dialog_stacks_format_level_and_password() {
         let rows = compress_rows(ArchiveFormat::SevenZ, CompressionLevel::Best);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(matches!(
             rows[0],
             ExtraRowKind::Format(ArchiveFormat::SevenZ)
@@ -1585,6 +1629,8 @@ mod tests {
             }
         ));
         assert!(matches!(&rows[2], ExtraRowKind::Password(p) if p.is_empty()));
+        // 形式・レベルと違い、個別圧縮は**常に外れた状態で開く**（設定へ覚えない）。
+        assert!(matches!(rows[3], ExtraRowKind::SeparateArchives(false)));
 
         // レベル行の候補は開いてから形式に合わせて入る（ここで作ると規則が 2 か所になる）。
         assert!(
@@ -1643,18 +1689,45 @@ mod tests {
                     choices: CompressionLevel::ALL.to_vec(),
                 },
                 ExtraRowKind::Password("hunter2".to_string()),
+                ExtraRowKind::SeparateArchives(true),
             ],
         );
         assert_eq!(choice.name, "backup.7z");
         assert_eq!(choice.format, ArchiveFormat::SevenZ);
         assert_eq!(choice.level, CompressionLevel::Store);
         assert_eq!(choice.password, "hunter2");
+        assert!(choice.separate, "個別圧縮のチェックが答えへ届かない");
 
         // 行が欠けた組み立て（起こらないはずの形）は既定へ倒す。空の鍵＝暗号化しない。
         let fallback = compress_choice("plain.zip".to_string(), Vec::new());
         assert_eq!(fallback.format, ArchiveFormat::default());
         assert_eq!(fallback.level, CompressionLevel::default());
         assert!(fallback.password.is_empty());
+        assert!(!fallback.separate, "行が無ければまとめて 1 つ");
+    }
+
+    /// 個別圧縮のチェックは Shift+Enter の意味づけを持たない（#1478）。
+    ///
+    /// 修飾を引くのは [`move_selection_row`] の 1 本だけで、そこが**行の種別を名指しで**見ている。
+    /// 行の有無や位置で判っていると、チェックボックスを持つ行が増えた瞬間に
+    /// 圧縮ダイアログの Shift+Enter が別物へ化ける。
+    #[test]
+    fn the_separate_archives_row_does_not_claim_shift_enter() {
+        assert_eq!(
+            move_selection_row(&compress_rows(
+                ArchiveFormat::Zip,
+                CompressionLevel::default()
+            )),
+            None
+        );
+        assert_eq!(
+            move_selection_row(&[ExtraRowKind::SeparateArchives(true)]),
+            None
+        );
+        assert_eq!(
+            move_selection_row(&[ExtraRowKind::MoveSelection(false)]),
+            Some(0)
+        );
     }
 
     /// チェックボックスの行だけがラベル列を使わず、行の幅をまるごと使う（#1412）。

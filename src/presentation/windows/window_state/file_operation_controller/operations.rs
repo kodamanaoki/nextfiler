@@ -3818,17 +3818,41 @@ impl FileOperationController {
                 log::error!("show_compress_dialog failed: {}", e);
                 None
             })
-            .filter(|choice| !choice.name.is_empty())
+            // 個別圧縮のときだけ空の名前を許す。名前欄の**名前部分は使われない**ので
+            // 「使わないもの」と解して消す経路が残るが、そこを弾くと黙って何も起きない。
+            // （拡張子のほうは空でも形式コンボへ倒れるだけなので困らない。）
+            .filter(|choice| choice.separate || !choice.name.is_empty())
         {
             let CompressChoice {
                 name: archive_name,
                 format: chosen_format,
                 level,
                 password,
+                separate,
             } = choice;
             // 手入力の拡張子はコンボの選択より優先する（`resolve_for_name` の規約）。
+            // **個別圧縮でも同じ**——名前欄の名前部分は使わなくなるが、そこへ打った拡張子は
+            // 形式の指定として効き続ける（規約をモードで分けると 2 つになる）。
             let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
-            let archive_path = current_path.join(&archive_name);
+
+            // **投入するジョブの一覧を先に組む**。単一モードは 1 本、個別圧縮（#1478）は
+            // 項目の数だけ。この先の宛先検査も鍵の検査も投入もこの 1 本の列に対して行うので、
+            // モードごとに別の規則ができない。
+            let plans: Vec<(Vec<PathBuf>, PathBuf)> = if separate {
+                let names = crate::domain::archive_format::separate_archive_names(
+                    &selected_names,
+                    format,
+                    name_case,
+                );
+                paths
+                    .iter()
+                    .cloned()
+                    .zip(names)
+                    .map(|(src, name)| (vec![src], current_path.join(name)))
+                    .collect()
+            } else {
+                vec![(paths.clone(), current_path.join(&archive_name))]
+            };
 
             // **宛先が入力そのものなら投入しない。** 書き出し側は走査より先に
             // `File::create(dest)`（7z は `ArchiveWriter::create`）で宛先を truncate するため、
@@ -3836,10 +3860,15 @@ impl FileOperationController {
             // `default_archive_name` が避けるが、手入力でその名前を打つ経路が残るのでここで塞ぐ。
             // 比較は FS の名前規則（`NameEquivalence`）に従う——Windows ローカルで
             // `BACKUP.ZIP` と `backup.zip` を別物と見ると、大小違いで素通りする。
-            if paths
-                .iter()
-                .any(|src| name_case.key(src) == name_case.key(&archive_path))
-            {
+            //
+            // 個別圧縮の宛先は `separate_archive_names` が選択項目と重ならないよう選んでいるので
+            // ここで弾かれないが、**検査は両モードで同じ 1 本を通す**——名前の決め方を
+            // 後で変えたときに、ここを通らない経路ができていないことを保証するためである。
+            if plans.iter().any(|(_, dest)| {
+                paths
+                    .iter()
+                    .any(|src| name_case.key(src) == name_case.key(dest))
+            }) {
                 use crate::presentation::components::toast_notification::ToastOptions;
                 if let Some(toast) = &mut state.ui.toast_manager {
                     toast.show(ToastOptions::warning(crate::fl!(
@@ -3893,15 +3922,16 @@ impl FileOperationController {
                 }
             }
 
-            Self::with_job_manager(state, |fs| {
-                fs.request_compress_items(
-                    paths,
+            for (srcs, dest) in plans {
+                let (src_fs, dest_fs, options) = (
                     ctx.active_fs.clone(),
-                    archive_path,
-                    ctx.active_fs,
-                    options,
-                )
-            });
+                    ctx.active_fs.clone(),
+                    options.clone(),
+                );
+                Self::with_job_manager(state, move |fs| {
+                    fs.request_compress_items(srcs, src_fs, dest, dest_fs, options)
+                });
+            }
         }
         LayoutController::restore_focus(state);
     }
