@@ -32,13 +32,12 @@ pub struct BoxEntry {
     /// `modified_at`（＝Box 側の時刻）を使っているのと揃えて、こちらも Box 側の時刻を採る。
     #[serde(default)]
     pub created_at: Option<String>,
-    /// 親フォルダー（resolve_virtual_path で親チェーンを補完するために使う）。
-    #[serde(default)]
-    pub parent: Option<BoxParent>,
-    /// ルートからこの項目の親までの祖先チェーン（#1301 の「場所」列）。
+    /// ルートからこの項目の親までの祖先チェーン。`fields=path_collection` を要求したときだけ入る。
     ///
-    /// 検索結果は任意の深さから返るため、`parent` 1 段だけでは所在を組み立てられない。
-    /// `fields=path_collection` を要求したときだけ入る。
+    /// 検索結果の所在（#1301 の「場所」列）と、単一セグメントのパスへの祖先補完
+    /// （`resolve_virtual_path`, #1778）が使う。**直接の親 1 段（`parent`）は持たない**——
+    /// 補完はルートまで揃って初めて所在に使えるので、1 段だけ返るフィールドは
+    /// 「途中から始まる絶対パス」を作る材料にしかならなかった。
     #[serde(default)]
     pub path_collection: Option<BoxPathCollection>,
 }

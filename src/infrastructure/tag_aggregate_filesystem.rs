@@ -200,11 +200,14 @@ fn decompose(location: &VirtualPath) -> (String, Vec<Arc<str>>) {
 ///
 /// # 親がセクション見出しなら所在は無い
 ///
-/// フラット ID のクラウド（Google Drive / Box）がここへ落ちる。付与キーが**その項目自身の
-/// 不透明 ID**（#1317）で祖先が入っていないため、親を引くと実体のある場所ではなく
-/// 「クラウドドライブ」見出し（`cloud://`）へ飛ぶ。所在を出すには 1 件ごとに追加の API 往復が
-/// 要る（#1772 の残差）。**バリアント名では判定しない**——`gdrive://` でも祖先チェーンが
-/// 揃っていれば所在は出せるので、見ているのは「親が見出しか」だけにする。
+/// 祖先を持たないパスがここへ落ちる。フラット ID のクラウド（Google Drive / Box）の付与キーは
+/// **その項目自身の不透明 ID**（#1317）なので、親を引くと実体のある場所ではなく
+/// 「クラウドドライブ」見出し（`cloud://`）へ飛ぶ。**バリアント名では判定しない**——
+/// `gdrive://` でも祖先チェーンが揃っていれば所在は出せるので、見ているのは
+/// 「親が見出しか」だけにする。
+///
+/// チェーンを API で調達してからここを通し直すのは呼び出し側（[`TagAggregateFileSystem::location_of`]）
+/// の役目で、**この関数は与えられたパスだけを見る**（#1778）。
 fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
     let parent = vpath.parent()?;
     if is_section_root(&parent) {
@@ -294,7 +297,13 @@ impl TagAggregateFileSystem {
         let fs = self.resolver.resolve_location(&vpath).ok()?;
         let resolved = fs.get_item(&vpath.fs_boundary_path()).ok()?;
 
-        // 行が持つパスは**その項目自身の完全なロケーション**にする（`pinned://` と同じ規約）。
+        // 行が持つパスは**付与キーそのもの**にする（`pinned://` と同じ規約）。
+        //
+        // **所在のために補完したチェーン（#1778）をここへ載せてはいけない。** 合成一覧の
+        // 同一性キーは行のパスから導かれる（`child_location_of` が `from_string` する）ので、
+        // `gdrive://{id}` が `gdrive://root:Google%20Drive/…/{id}:報告書` に変わると付与表の
+        // キーと一致しなくなり、集約ビュー上のバッジとタグ解除が黙って外れる。所在は
+        // 表示専用の `relative_dir` に閉じる。
         // ローカルは実体の絶対パスにして、ダブルクリック・転送・ロール解決が通常のローカル
         // 項目と同じ経路で動くようにする。それ以外は round-trip 可能な正規 URL のまま
         // （`to_path_buf()` は GD / Box で ID に潰れて情報を失う）。
@@ -314,8 +323,28 @@ impl TagAggregateFileSystem {
                 resolved.attributes,
             )
             .with_created(resolved.created)
-            .with_relative_dir(item_location_of(&vpath)),
+            .with_relative_dir(self.location_of(&fs, &vpath)),
         )
+    }
+
+    /// 1 件ぶんの「場所」（#1303 / #1318 / #1778）。出せないものは `None`。
+    ///
+    /// # 付与キーが祖先を持たない FS では FS に補ってもらう（#1778）
+    ///
+    /// フラット ID のクラウド（Google Drive / Box）の付与キーは**その項目自身の不透明 ID**
+    /// （#1317）なので、キーだけを遡っても「クラウドドライブ」見出しへ出てしまう。祖先は
+    /// API を引かなければ分からない——それを引く口が
+    /// [`FileSystem::resolve_virtual_path`] で、ここはその戻り値へ**同じ
+    /// [`item_location_of`] を通す**。所在の導出を 2 通り持たせないのが要点で、片方だけ
+    /// 直す形にすると FS ごとに綴りが割れる（#1645 / #1757）。
+    ///
+    /// 補完は**キーだけでは出せなかったときにだけ**要求する。1 件につき往復が増える
+    /// （Box は深さに依らず 1 回、Google Drive は段の数だけ＝祖先キャッシュで共有）ので、
+    /// 祖先が揃っているパスにまで撃たない。補えない FS では素通しの既定実装が同じ値を
+    /// 返すため、もう一度 `None` になって空欄のままになる。
+    fn location_of(&self, fs: &Arc<dyn FileSystem>, vpath: &VirtualPath) -> Option<RelativeLocation> {
+        item_location_of(vpath)
+            .or_else(|| item_location_of(&fs.resolve_virtual_path(vpath.clone())))
     }
 }
 
@@ -760,24 +789,33 @@ mod tests {
         );
     }
 
-    /// フラット ID のクラウドは所在を持たない。キーが項目自身の ID で、親が入っていない
-    /// （出すには 1 件ごとに API 往復が要る）。
+    /// 祖先を持たないパスは、**それだけを見るかぎり**所在を出せない。フラット ID の
+    /// クラウドの付与キー（項目自身の ID）がこれで、親は実体のある場所ではなく
+    /// 「クラウドドライブ」見出し（`cloud://`）になる。
     ///
-    /// **落ちる理由はバリアント名ではなく「親がセクション見出し」**（#1772）。祖先を持たない
-    /// `gdrive://{id}` の親は実体のある場所ではなく「クラウドドライブ」見出し（`cloud://`）に
-    /// なる。ここをバリアントで弾くと、祖先チェーンが揃った GD パスまで巻き添えになる。
+    /// **落ちる理由はバリアント名ではなく「親がセクション見出し」**（#1772）。同じ
+    /// `GoogleDrive` でも祖先チェーンが揃っていれば所在が出ることを対で見る——ここを
+    /// バリアントで弾いていたら、FS が補ったチェーン（#1778）ごと巻き添えになる。
     #[test]
-    fn flat_id_cloud_items_have_no_location() {
-        let cloud = StubFs::new(&[("abc123", FileType::File, 1)]);
-        let (store, tag) = store_with(&["gdrive://abc123"]);
-        let fs = TagAggregateFileSystem::new(
-            store,
-            tag.clone(),
-            Arc::new(StubResolver::default().with("gdrive://", cloud)),
+    fn a_key_without_ancestors_has_no_location_of_its_own() {
+        let bare = VirtualPath::from_string("gdrive://abc123");
+        assert!(
+            bare.parent().is_some_and(|p| is_section_root(&p)),
+            "前提: 祖先を持たないキーの親はセクション見出し（`cloud://`）"
         );
+        assert!(item_location_of(&bare).is_none());
 
-        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        assert!(items[0].relative_dir.is_none());
+        let filled = VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".to_string(), "Google Drive".to_string()),
+                ("w1".to_string(), "work".to_string()),
+                ("abc123".to_string(), "報告書.docx".to_string()),
+            ],
+        };
+        assert_eq!(
+            item_location_of(&filled).map(|r| r.display().to_string()),
+            Some("Google Drive/work".to_string())
+        );
     }
     /// ドライブ直下のファイルも所在を持つ。末尾の区切り（`C:\`）は連結側が持たないため、
     /// 割り戻しの照合はそこを落としてから行う——落とさないと、この 1 ケースだけが空欄になる。
@@ -1112,5 +1150,208 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a.zip", "dir"]
         );
+    }
+
+    // ─── フラット ID のクラウド（#1778）──────────────────────────────────────
+
+    /// フラット ID のクラウドを模した FS。付与キー（`gdrive://{id}`）は祖先を持たないので、
+    /// 所在は [`FileSystem::resolve_virtual_path`] が補ったチェーンからしか出せない。
+    struct FlatIdCloudFs {
+        /// ID → 表示名。ここに無い ID は `get_item` が失敗する（＝実体が無い）。
+        names: HashMap<String, String>,
+        /// ID → ルートからのチェーン。**無い ID は補完しない**（未対応 FS の側）。
+        chains: HashMap<String, Vec<(String, String)>>,
+        /// 補完を要求された ID。撃たれていないことを確かめるために記録する。
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FlatIdCloudFs {
+        fn new(items: &[(&str, &str, &[(&str, &str)])]) -> Arc<Self> {
+            let mut names = HashMap::new();
+            let mut chains = HashMap::new();
+            for (id, name, chain) in items {
+                names.insert((*id).to_string(), (*name).to_string());
+                if !chain.is_empty() {
+                    chains.insert(
+                        (*id).to_string(),
+                        chain
+                            .iter()
+                            .map(|(i, n)| ((*i).to_string(), (*n).to_string()))
+                            .collect(),
+                    );
+                }
+            }
+            Arc::new(Self {
+                names,
+                chains,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl FileSystem for FlatIdCloudFs {
+        fn list_directory(
+            &self,
+            _path: &Path,
+            _sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.names.contains_key(path.to_string_lossy().as_ref())
+        }
+
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            // 境界パスは**裸の ID**（`VirtualPath::fs_boundary_path`）。
+            let id = path.to_string_lossy().to_string();
+            let Some(name) = self.names.get(&id) else {
+                return Err(AppError::PathNotFound(id));
+            };
+            Ok(FileItem::new(
+                name.clone(),
+                PathBuf::from(format!("gdrive://{id}")),
+                FileType::File,
+                1,
+                None,
+                0,
+            ))
+        }
+
+        fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
+            let VirtualPath::GoogleDrive { ref segments } = path else {
+                return path;
+            };
+            let [(id, _)] = &segments[..] else {
+                return path;
+            };
+            self.asked.lock().unwrap().push(id.clone());
+            match self.chains.get(id) {
+                Some(chain) => {
+                    let mut segments = chain.clone();
+                    segments.push((id.clone(), self.names[id].clone()));
+                    VirtualPath::GoogleDrive { segments }
+                }
+                None => path,
+            }
+        }
+    }
+
+    /// 付与キーが祖先を持たない FS では、**FS に補ってもらった**チェーンから所在を出す
+    /// （#1778）。導出そのものは他の FS と同じ [`item_location_of`] を通す。
+    #[test]
+    fn flat_id_clouds_report_the_location_the_fs_filled_in() {
+        let cloud = FlatIdCloudFs::new(&[(
+            "xyz",
+            "報告書.docx",
+            &[("root", "Google Drive"), ("w1", "work")],
+        )]);
+        let (store, tag) = store_with(&["gdrive://xyz"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("gdrive://", cloud.clone())),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        assert_eq!(rel.display(), "Google Drive/work");
+        assert_eq!(
+            rel.segments()
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["work"]
+        );
+        assert_eq!(cloud.asked(), vec!["xyz"], "補完は 1 件につき 1 回だけ");
+    }
+
+    /// 所在を埋めても**行のパスは付与キーのまま**で、同一性キーが変わらない（#1778）。
+    ///
+    /// 補完したチェーンを `FileItem.path` へ載せると、合成一覧の同一性キーは行のパスから
+    /// 導かれる（`child_location_of` が `from_string` する）ので
+    /// `gdrive://root:Google%20Drive/w1:work/xyz:報告書.docx` になり、付与表のキー
+    /// `gdrive://xyz` と一致しなくなる——集約ビューの上でだけバッジが消え、そこからの
+    /// タグ解除がどこも指さないキーへ流れる。**所在が出ることと対で**見る。
+    #[test]
+    fn filling_the_chain_does_not_move_the_identity_key() {
+        use crate::application::navigator::item_identity_key;
+
+        let cloud = FlatIdCloudFs::new(&[(
+            "xyz",
+            "報告書.docx",
+            &[("root", "Google Drive"), ("w1", "work")],
+        )]);
+        let (store, tag) = store_with(&["gdrive://xyz"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("gdrive://", cloud)),
+        );
+
+        let listing = VirtualPath::from_string(&format!("tag://{tag}"));
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert!(items[0].relative_dir.is_some(), "前提: 所在は埋まっている");
+        assert_eq!(
+            item_identity_key(&listing, &items[0]).as_deref(),
+            Some("gdrive://xyz"),
+            "一覧の行から引いた同一性キーが付与表のキーと一致する"
+        );
+    }
+
+    /// 補完できない FS では**空欄のまま**（#1778）。部分的な所在は出さない。
+    #[test]
+    fn a_cloud_that_cannot_fill_the_chain_leaves_the_location_empty() {
+        let cloud = FlatIdCloudFs::new(&[("xyz", "報告書.docx", &[])]);
+        let (store, tag) = store_with(&["gdrive://xyz"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("gdrive://", cloud.clone())),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert!(items[0].relative_dir.is_none());
+        assert_eq!(cloud.asked(), vec!["xyz"]);
+    }
+
+    /// 付与キーだけで所在が出る FS には**補完を要求しない**（#1778）。
+    ///
+    /// 補完は 1 件につき API 往復が増えるので、祖先が揃っているパスにまで撃たない。ローカルの
+    /// 項目で確かめる——ここが崩れると、タグ集約はローカルだけの一覧でもクラウドの口を叩く。
+    #[test]
+    fn locations_that_the_key_already_carries_do_not_ask_the_fs() {
+        let cloud = FlatIdCloudFs::new(&[(
+            "xyz",
+            "報告書.docx",
+            &[("root", "Google Drive"), ("w1", "work")],
+        )]);
+        let local = StubFs::new(&[(r"C:\work\a.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[&local_url(r"C:\work\a.txt")]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(
+                StubResolver::default()
+                    .with("file://", local)
+                    .with("gdrive://", cloud.clone()),
+            ),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(
+            items[0].relative_dir.as_ref().map(|r| r.display().to_string()),
+            Some(r"C:\work".to_string())
+        );
+        assert!(cloud.asked().is_empty());
     }
 }

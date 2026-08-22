@@ -1,5 +1,6 @@
 use super::models::{
-    BoxEntry, BoxFolderItems, BoxSearchResults, BoxUploadResult, BoxUploadSession, ROOT_ID,
+    BoxEntry, BoxFolderItems, BoxParent, BoxSearchResults, BoxUploadResult, BoxUploadSession,
+    ROOT_ID,
 };
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{FileItem, NameEquivalence, RelativeLocation};
@@ -21,8 +22,12 @@ const UPLOAD_BASE_URL: &str = "https://upload.box.com/api/2.0";
 
 /// 一覧・メタデータ取得で要求するフィールド。
 const ITEM_FIELDS: &str = "id,name,type,size,modified_at,created_at";
-/// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
-const FIELDS_WITH_PARENT: &str = "id,name,type,size,modified_at,created_at,parent";
+/// [`CloudProvider::resolve_virtual_path`] の祖先チェーン補完で要求するフィールド（#1778）。
+///
+/// **一覧（[`ITEM_FIELDS`]）とは分ける。** `path_collection` は 1 件ごとに祖先の配列を抱えるので、
+/// 1 ページ 1000 件返る `list_page` に足すと応答が丸ごと膨らむ。補完は 1 件ずつの要求なので、
+/// そちらにだけ載せる。サイズ・日時は所在の組み立てに要らないので落としてある。
+const ANCESTOR_FIELDS: &str = "id,name,type,path_collection";
 /// 1 ページあたりの取得件数（Box の上限）。
 const PAGE_LIMIT: u64 = 1000;
 /// 検索（#1301）で要求するフィールド。
@@ -182,28 +187,6 @@ pub(crate) async fn create_upload_session(
         .await
         .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
     let resp = check_box_response(resp, "create_upload_session").await?;
-    resp.json()
-        .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
-}
-
-/// `path` が示す folder のメタデータを親フォルダー情報込みで取得する。
-/// `resolve_virtual_path` での親チェーン補完に使用する。
-async fn get_box_folder(http: &CloudHttp<'_>, id: &str) -> Result<BoxEntry, AppError> {
-    let url = format!(
-        "{}/folders/{}?fields={}",
-        http.base_url,
-        id,
-        urlencoding::encode(FIELDS_WITH_PARENT),
-    );
-    let resp = http
-        .client
-        .get(&url)
-        .bearer_auth(http.token)
-        .send()
-        .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-    let resp = check_box_response(resp, "get_box_folder").await?;
     resp.json()
         .await
         .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
@@ -692,55 +675,76 @@ impl CloudProvider for BoxProvider {
         })?
     }
 
+    /// 単一セグメントの Box パス（アドレスバー直接入力・タグの付与キー）に**ルートまでの
+    /// 祖先チェーン**を補完する（#1778）。
+    ///
+    /// # `/folders` 決め打ちをやめた（#1778）
+    ///
+    /// 以前は `/folders/{id}` を直に叩いていたので、**ファイルでは 404 になって素通ししていた**。
+    /// タグの主対象はファイル（`box://{id}` が付与キー）なので、それでは所在が埋まらない。
+    /// 種別に依らず引ける [`fetch_entry`]（`/folders` → 404 → `/files`）へ寄せる。
+    ///
+    /// # 深さに依らず 1 往復
+    ///
+    /// `path_collection` がルートから直接の親までを 1 応答で返す。段ごとに親を引き直す
+    /// Google Drive 側と違い、往復はここだけで閉じる（検索の所在組み立て
+    /// [`search_relative_dir`] が使っているのと同じ材料）。
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
         path: VirtualPath,
     ) -> VirtualPath {
-        // 単一セグメントの Box パス（アドレスバー直接入力等）に親フォルダー情報を API で
-        // 補完し、go_up() が機能するようにする。Google Drive と同方針。
         let VirtualPath::Box { ref segments } = path else {
             return path;
         };
         if segments.len() != 1 {
             return path;
         }
-        let (folder_id, _) = &segments[0];
-        if folder_id == ROOT_ID {
+        let (item_id, _) = &segments[0];
+        if item_id == ROOT_ID {
             return path;
         }
-        let folder_id = folder_id.clone();
+        let item_id = item_id.clone();
 
-        let file = match block_on_async(async {
+        let entry = match block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
-            get_box_folder(&http, &folder_id).await
+            fetch_entry(&http, &item_id, ANCESTOR_FIELDS).await
         })
         .ok()
         .and_then(|r| r.ok())
         {
-            Some(f) => f,
+            Some(e) => e,
             None => return path,
         };
 
-        let current_name = file.name.clone();
-        let parent = match file.parent {
-            Some(p) => p,
-            None => {
-                return VirtualPath::Box {
-                    segments: vec![(folder_id, current_name)],
-                };
-            }
+        // `path_collection` を要求したのに返らないのは想定外の応答。**部分的なチェーンは
+        // 組まない**——ルートまで揃わない所在は「途中から始まる絶対パス」になり、
+        // 自己整合してしまうので受け取り側の照合でも気付けない（#1778）。
+        let Some(collection) = entry.path_collection else {
+            return path;
         };
 
-        let parent_name = if parent.id == ROOT_ID {
-            "Box".to_string()
-        } else {
-            parent.name
-        };
+        let mut chain: Vec<(String, String)> = collection
+            .entries
+            .iter()
+            .map(|p| (p.id.clone(), root_display_name(p)))
+            .collect();
+        chain.push((item_id, entry.name));
+        VirtualPath::Box { segments: chain }
+    }
+}
 
-        VirtualPath::Box {
-            segments: vec![(parent.id, parent_name), (folder_id, current_name)],
-        }
+/// 祖先 1 件の表示名。ルートだけはアプリ側の綴り（`Box`）へ正規化する。
+///
+/// Box が `path_collection` で返すルート名は `All Files` で、ツリーやアドレス欄が出している
+/// `Box` と食い違う。**同じ場所の綴りを 2 通りにしない**のがここの役目——所在の照合
+/// （`tag_aggregate_filesystem::item_location_of`）はアドレス欄の綴りと突き合わせるので、
+/// 揃っていなければ所在ごと空欄に倒れる。
+fn root_display_name(parent: &BoxParent) -> String {
+    if parent.id == ROOT_ID {
+        "Box".to_string()
+    } else {
+        parent.name.clone()
     }
 }
