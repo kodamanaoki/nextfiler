@@ -1741,7 +1741,7 @@ impl UndoController {
                 dest_dir.clone(),
                 fs.clone(),
                 hwnd,
-                copy_acl.clone(),
+                copy_acl,
             ),
             // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
             OperationRecord::Delete {

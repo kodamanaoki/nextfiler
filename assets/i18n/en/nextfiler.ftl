@@ -1122,7 +1122,7 @@ settings-watch-max-items-label = Stop auto update in folders with at least this 
 settings-watch-excludes-label = Folders to leave unwatched (one per line; * and ? are allowed; a folder and everything under it)
 
 dialog-settings-category-file-operations = File operations
-settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows: a copy gets only what it inherits from the folder it lands in, and a move within the same drive carries its own permission entries and its "disable inheritance" setting along with it. Changing a setting rewrites the permissions of the transferred items once the transfer is done (local folders on the same drive only — cloud and network locations ignore it).
+settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows. Changing a setting rewrites the permissions of the transferred items once the transfer is done. This applies between local folders on the same drive only — cloud and network locations ignore it.
 settings-file-operations-copy-acl-label = Permissions on copies and duplicates
 settings-file-operations-copy-acl-inherit = Inherit from the destination folder (same as Windows)
 settings-file-operations-copy-acl-preserve = Keep the source's permissions

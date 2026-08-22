@@ -1114,7 +1114,7 @@ settings-watch-max-items-label = この項目数以上のフォルダーでは�
 settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ。* と ? が使えます。書いたフォルダーとその配下すべてが対象外になります）
 
 dialog-settings-category-file-operations = ファイル操作
-settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いで、コピー先は運び先フォルダーからの継承だけを持ち、同じドライブ内の移動は個別に付けたアクセス許可と「継承を無効にする」設定をそのまま運びます。設定を変えると、転送のあとで運んだ項目のアクセス許可を書き換えます（同じドライブのローカルフォルダーどうしのみ。クラウドやネットワーク上の場所では無視されます）。
+settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いです。設定を変えると、転送し終えたあとで運んだ項目のアクセス許可を書き換えます。効くのは同じドライブのローカルフォルダーどうしだけで、クラウドやネットワーク上の場所では無視されます。
 settings-file-operations-copy-acl-label = コピー先・複製先のアクセス権
 settings-file-operations-copy-acl-inherit = 運び先フォルダーから継承する（Windows と同じ）
 settings-file-operations-copy-acl-preserve = コピー元のアクセス権を保持する
