@@ -479,9 +479,10 @@ struct ExtractContext<'a> {
 /// - **そのセグメントの下にエントリが 1 件以上ある**。ルートのディレクトリエントリしか無い書庫
 ///   （空フォルダーを固めたもの）で剥がすと、展開しても何も残らない。トップレベルにファイルが
 ///   1 つだけの書庫（`foo.txt`）も、それ自身が先頭セグメントなのでここで落ちる。
-/// - **先頭セグメントが平名**。`..` やドライブ文字（`C:`）を剥がして通すと、[`safe_out_path`]
-///   が弾くはずの名前が**剥がした後に検査を通ってしまい**、展開先の外へ書ける。ガードの手前で
-///   名前を短くする以上、ここは自分で塞ぐ。
+/// - **どのエントリ名も展開先の下へそのまま落とせる形**（[`is_strippable_name`]）。`..` や
+///   絶対パス・ドライブ文字・UNC を含む名前が 1 件でもあれば剥がさない。[`safe_out_path`] が
+///   弾くはずの名前を**剥がした後に検査へ通してしまう**ためで、ガードの手前で名前を短くする
+///   以上ここは自分で塞ぐ。
 struct SingleRootProbe {
     /// 最初に見た先頭セグメント。まだ 1 件も見ていなければ `None`。
     root: Option<String>,
@@ -502,6 +503,14 @@ impl SingleRootProbe {
 
     /// エントリ名を 1 件食わせる。セグメントを持たない名前（空・`.` だけ）は無視する。
     fn observe(&mut self, name: &str) {
+        // **展開先の下へ落とせない形を 1 件でも見たら剥がさない**（PR#1812 レビュー P2）。
+        // ここを名前全体で見るのが要点——[`name_segments`] は区切りで割って空を捨てるだけ
+        // なので、`/root/a.txt` は先頭の `RootDir` が消えて `root/a.txt` と**同じ列に見える**。
+        // 剥がすと `a.txt` になり、[`safe_out_path`] が拒否するはずのエントリが展開先に
+        // 作られる（UNC `\\server\share\a.txt` も `Prefix` が消えて `share/a.txt` になる）。
+        if !is_strippable_name(name) {
+            self.single = false;
+        }
         let mut segments = name_segments(name);
         let Some(first) = segments.next() else {
             return;
@@ -519,7 +528,9 @@ impl SingleRootProbe {
     /// 剥がしてよいフォルダー名。剥がさないなら `None`。
     fn finish(self) -> Option<String> {
         let root = self.root?;
-        (self.single && self.has_child && is_plain_segment(&root)).then_some(root)
+        // 先頭セグメントが平名であることは [`is_strippable_name`] が全件について保証済み
+        // （`Component::Normal` の綴りしかセグメントにならない）ので、ここでは見ない。
+        (self.single && self.has_child).then_some(root)
     }
 }
 
@@ -533,16 +544,26 @@ fn name_segments(name: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty() && *s != ".")
 }
 
-/// このセグメントが展開先の下に作れる平名か（`..` やドライブ文字を弾く）。
+/// この名前が、展開先の下へ**そのまま**落とせる形か（#1364 / PR#1812 レビュー P2）。
+///
+/// 真になるのは `Component::Normal` と `CurDir` だけでできている名前。`..`（`ParentDir`）・
+/// 絶対パス（`RootDir`）・ドライブ文字や UNC（`Prefix`）を含めば偽で、[`SingleRootProbe`] は
+/// それを 1 件でも見た時点で剥がすのをやめる。
+///
+/// **セグメントではなく名前全体で見る。** [`name_segments`] は区切りで割って空を捨てるだけ
+/// なので、先頭の `RootDir` や `Prefix` はセグメント列に現れない——`/root/a.txt` は
+/// `root/a.txt` と、`\\server\share\a.txt` は `server/share/a.txt` と見分けが付かなくなる。
+/// セグメントだけを検査する形にすると、この 2 つを平名の単一ルートとして剥がしてしまい、
+/// [`safe_out_path`] が拒否するはずのエントリが展開先に作られる。
 ///
 /// 判定は [`safe_out_path`] と同じ `Path::components()` へ委ねる。自前で綴りを列挙すると、
 /// あちらが弾く綴りをこちらが通してしまう組み合わせが残る。
-fn is_plain_segment(segment: &str) -> bool {
+fn is_strippable_name(name: &str) -> bool {
     use std::path::Component;
 
-    let mut components = Path::new(segment).components();
-    matches!(components.next(), Some(Component::Normal(part)) if part == segment)
-        && components.next().is_none()
+    Path::new(name)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 /// 先頭セグメントが `root` なら、それを剥がした名前を返す（#1364）。
@@ -1895,10 +1916,21 @@ mod tests {
         // 名前を持たないエントリしか無い。
         assert_eq!(probe(&["", "./"]), None);
 
-        // **平名でない先頭は剥がさない。** 剥がすと `safe_out_path` が弾くはずの名前が
-        // 短くなって検査を通ってしまう。
+        // **展開先の下へ落とせない形は剥がさない。** 剥がすと `safe_out_path` が弾くはずの
+        // 名前が短くなって検査を通ってしまう。
         assert_eq!(probe(&["../a.txt", "../b.txt"]), None);
         assert_eq!(probe(&["C:/a.txt", "C:/b.txt"]), None);
+        // **絶対パスと UNC**（PR#1812 レビュー P2）。区切りで割ると先頭の `RootDir` / `Prefix`
+        // が消えて `root/a.txt` / `server/share/a.txt` と同じ列に見えるので、セグメントだけを
+        // 見る形では平名の単一ルートとして通ってしまう。
+        assert_eq!(probe(&["/root/a.txt", "/root/b.txt"]), None);
+        assert_eq!(probe(&["\\root\\a.txt", "\\root\\b.txt"]), None);
+        assert_eq!(
+            probe(&["\\\\server\\share\\a.txt", "\\\\server\\share\\b.txt"]),
+            None
+        );
+        // 1 件でも混ざれば剥がさない（残りが揃っていても）。
+        assert_eq!(probe(&["root/a.txt", "/root/b.txt"]), None);
     }
 
     /// 剥がす指定で展開すると、単一ルートのフォルダーは作られず中身が展開先直下へ並ぶ。
@@ -2028,13 +2060,18 @@ mod tests {
         );
     }
 
-    /// **剥がしても展開先の外へは出さない。** 検査は剥がした後の名前に対して働く。
+    /// **外へ出ようとするエントリが 1 件でもあれば、その書庫は剥がさない**（PR#1812 レビュー P2）。
     ///
-    /// `root/../../escaped.txt` は先頭セグメントが `root` なので剥がす判定を素通りするが、
-    /// 剥がした結果 `../../escaped.txt` を [`safe_out_path`] が弾く。**剥がしを検査の後に
-    /// 置くと、この経路がそのまま外へ書く。**
+    /// `root/../../escaped.txt` は先頭セグメントこそ `root` だが `..` を含むので
+    /// [`is_strippable_name`] が偽を返し、書庫全体が省略の対象から外れる。結果は
+    /// **剥がさずに展開したのと同じ**——`ok.txt` は `root/` の下へ出て、外へ出ようとした
+    /// エントリは [`safe_out_path`] が飛ばす。
+    ///
+    /// 剥がす側を「先頭セグメントが平名か」だけで判定していた頃は、ここで剥がして
+    /// `../../escaped.txt` を検査へ渡していた（それでも弾けてはいたが、名前を短くする判断を
+    /// 危険なエントリを含む書庫にも下していた）。
     #[test]
-    fn skipping_the_single_root_does_not_open_a_way_out_of_the_destination() {
+    fn an_archive_with_an_escaping_entry_is_not_flattened() {
         let temp_dir = tempfile::tempdir().unwrap();
         let archive_path = temp_dir.path().join("evil.zip");
         make_zip_with_entry_names(&archive_path, &["root/ok.txt", "root/../../escaped.txt"]);
@@ -2055,10 +2092,74 @@ mod tests {
         )
         .expect("展開に失敗");
 
-        assert_eq!(extracted_relative_paths(&dest), vec!["ok.txt".to_string()]);
+        assert_eq!(
+            extracted_relative_paths(&dest),
+            vec!["root".to_string(), "root/ok.txt".to_string()],
+            "危険なエントリを含む書庫は省略の対象にしない"
+        );
         assert!(
             !temp_dir.path().join("escaped.txt").exists(),
             "展開先の外へ書かれた"
+        );
+    }
+
+    /// **剥がした後の名前で実パス検査が働く**（#1364）。
+    ///
+    /// 展開先に前から在るジャンクション `dest\link`（実体は外）に対し、書庫が
+    /// `root/link/victim.txt` を持つ形。剥がすと `link/victim.txt` になるので
+    /// [`resolves_within_dest`] がジャンクションを辿って外だと判定して飛ばす。
+    ///
+    /// **剥がしを検査の後ろに置くと、この経路がそのまま外へ書く**——検査は
+    /// `dest\root\link\victim.txt` を見るが `dest\root` は存在しないので、既存の最深の祖先は
+    /// `dest` 自身になって「内側」と通り、書き込みだけが剥がした `dest\link\…` へ行く。
+    /// 順序を入れ替えても他のテストは緑のままなので、ここが唯一の門番になる。
+    #[test]
+    fn the_real_path_check_sees_the_name_after_the_root_is_skipped() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dest_dir = temp_dir.path().join("dest");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let link = dest_dir.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside_dir)
+            .status()
+            .expect("mklink を起動できない");
+        assert!(status.success(), "junction を作れなかった: {status}");
+        assert_eq!(
+            std::fs::canonicalize(&link).unwrap(),
+            std::fs::canonicalize(&outside_dir).unwrap(),
+            "junction が展開先の外を指していない"
+        );
+
+        let archive_path = temp_dir.path().join("evil.zip");
+        make_zip_with_entry_names(&archive_path, &["root/link/victim.txt", "root/safe.txt"]);
+
+        extract_items(
+            &archive_path,
+            &dest_dir,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions {
+                skip_single_root: true,
+            },
+            None,
+            None,
+        )
+        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+
+        assert!(
+            !outside_dir.join("victim.txt").exists(),
+            "剥がした名前が検査を通らず、junction を辿って外へ書き出された"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
+            "root/safe.txt",
+            "安全なエントリは剥がした形で展開される"
         );
     }
 
@@ -2108,6 +2209,49 @@ mod tests {
             !temp_dir.path().join("nested").join("a.txt").exists(),
             "展開先の外へ書かれた"
         );
+    }
+
+    /// **絶対パス・UNC のエントリは、剥がす指定でも展開先に現れない**（PR#1812 レビュー P2）。
+    ///
+    /// `/root/ok.txt` を区切りで割ると `root`, `ok.txt` で、先頭の `RootDir` が消える。判定を
+    /// セグメントだけで行うと「平名の単一ルート」に見えるので剥がしてしまい、`ok.txt` として
+    /// 展開先に作られる——**剥がさなければ [`safe_out_path`] が `RootDir` で拒否していた**
+    /// エントリが、剥がしたせいで書けるようになる。判定を名前全体で行っていることの検査。
+    #[test]
+    fn absolute_and_unc_entries_are_not_turned_into_writable_names_by_skipping() {
+        for (label, names) in [
+            ("絶対パス", &["/root/ok.txt", "/root/sub/deep.txt"][..]),
+            (
+                "UNC",
+                &["//server/share/ok.txt", "//server/share/sub/deep.txt"][..],
+            ),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let archive_path = temp_dir.path().join("absolute.zip");
+            make_zip_with_entry_names(&archive_path, names);
+
+            let dest = temp_dir.path().join("nested").join("dest");
+            fs::create_dir_all(&dest).unwrap();
+            extract_items(
+                &archive_path,
+                &dest,
+                None,
+                CP_UTF8,
+                None,
+                ExtractOptions {
+                    skip_single_root: true,
+                },
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label}: 展開に失敗: {e}"));
+
+            assert!(
+                extracted_relative_paths(&dest).is_empty(),
+                "{label}: 剥がしたせいで書けるようになっている: {:?}",
+                extracted_relative_paths(&dest)
+            );
+        }
     }
 
     /// 剥がしたときも進捗は分母へ届く（ルート自身のエントリは書かないが件数は進める）。
