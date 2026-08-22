@@ -17,10 +17,32 @@
 //! では壊れる。組み立て側で規約を守るのが [`join_child`]、渡された側で規約違反を鳴らすのが
 //! [`infrastructure::fs_boundary`] で、対になっている。
 //!
+//! # 割り戻しも同じ規則で（#1804）
+//!
+//! 組み立てた綴りを「親 + 名前」へ割り戻す側（Graph の `create_dir`）は [`split_child`] を使う。
+//! `Path::file_name()` / `Path::parent()` で割ると、https:// URL が持ちうる**クエリ**
+//! （`?role=personal`・共有リンクの `?e=…`）が名前へ混ざり、親からは落ちる。連結と分解を
+//! 同じ規則の対にしておかないと、片方だけ直したときにもう片方が壊れる。
+//!
 //! [`VirtualPath::fs_boundary_path()`]: crate::domain::virtual_path::VirtualPath::fs_boundary_path
 //! [`infrastructure::fs_boundary`]: crate::infrastructure::fs_boundary
 
+use crate::domain::virtual_path::split_https_url_query;
 use std::path::{Path, PathBuf};
+
+/// FS 境界パスが https:// URL のクラウド（SharePoint / OneDrive / Dropbox）か（#1804）。
+///
+/// **クエリを持ちうるのはこの形だけ**。`fs_boundary_path()` が返す残りは、SFTP / FTP /
+/// WebDAV / S3 のサーバー絶対パス（`/dav/docs`）・Google Drive / Box の ID チェーン
+/// （`gdrive://root/0B1a`）・ローカル物理パスで、いずれも `https://` では始まらない。
+///
+/// 判別を**綴りの形**で行うのが要点で、「`?` があるか」では決められない——サーバー絶対パスの
+/// セグメントは**復号済みの実名**なので、そこでの `?` は名前の一文字（`Report?.txt`）であって
+/// クエリ境界ではない。`VirtualPath` の 3 バリアントで割り方を分けるのと同じ discrimination
+/// を、境界パスでは 1 本の文字列に対して行う（#1795）。
+fn is_https_url(s: &str) -> bool {
+    s.starts_with("https://")
+}
 
 /// FS 境界のディレクトリ `dir` の直下に名前 `name` を持つパスを組み立てる。
 ///
@@ -28,12 +50,72 @@ use std::path::{Path, PathBuf};
 /// プレフィックスを持つ）だけ [`Path::join`] を使い、それ以外は `/` で連結する。
 /// `/dav/docs` のようなサーバー絶対パスは Windows では**プレフィックスが無いので
 /// `is_absolute()` が偽**になり、意図どおり `/` 側へ落ちる。
+///
+/// # クエリの後ろへ足さない（#1804）
+///
+/// OneDrive / SharePoint の境界パスは**クエリを持ちうる**（`?role=personal`・共有リンクの
+/// `?e=…`）。素で末尾へ足すと `…/My%20Work?role=personal/NewFolder` になり、読む側
+/// （`url::Url::path_segments()`）から見ると `role=personal/NewFolder` がまるごとクエリの値
+/// なので**子が消える**——存在確認が宛先フォルダー自身を見る（copy / move の上書き可否 #1102）、
+/// 一意名解決が常に「既にある」と答える（[`resolve_unique_name`] は上限の無いループ）。
+/// クエリは場所の接尾辞なので、子は**本体の末尾**へ足してクエリを付け直す。
+///
+/// 分解する側は [`split_child`]。**対で使うこと**——連結だけ直すと、壊れた綴りから
+/// `Path::file_name()` / `Path::parent()` で偶然正しく読めていた側が壊れる（#1772 / #1757 と同型）。
+///
+/// ただし**ここへクエリが届く入口は限られる**。ペインの現在パスはナビゲーションのたびに
+/// `PathResolver::normalize()` を通り、非トークンのクエリはそこで落ちる（#1795 の意図した
+/// 非対称）。届くのは共有リンク（トークンは保持される）とタブ復元（`left_tabs` は
+/// `from_string` だけで normalize を通さない）の 2 経路で、前者は綴りが正しくなってもまだ
+/// 解決可能なロケーションにならない（#1808）。ここで直すのは「境界の綴りとして正しい形」。
+///
+/// [`resolve_unique_name`]: crate::application::unique_name::resolve_unique_name
 pub fn join_child(dir: &Path, name: &str) -> PathBuf {
     if dir.is_absolute() {
         return dir.join(name);
     }
     let s = dir.to_string_lossy();
+    if is_https_url(&s) {
+        let (body, query) = split_https_url_query(&s);
+        return PathBuf::from(format!("{}/{}{}", body.trim_end_matches('/'), name, query));
+    }
     PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), name))
+}
+
+/// [`join_child`] の逆。FS 境界パスを **(親ディレクトリ, 最終セグメントの名前)** へ割る（#1804）。
+///
+/// https:// URL はクエリを本体から外してから最終セグメントを取り、**クエリは親へ戻す**。
+/// 親に戻すのは、クエリが「その場所を指すための接尾辞」だから——共有リンクはトークンをクエリに
+/// 持ち、落とすと親が解決できなくなる（#1793 / #1795）。それ以外（ローカル物理パス・サーバー
+/// 絶対パス・ID チェーン）は [`Path::parent`] / [`Path::file_name`] のまま。
+///
+/// 名前も親も取れない綴り（ルート自身など）では、それぞれ空を返す——`file_name()` を
+/// `unwrap_or_default()` していた従来の呼び出し側と同じ扱い。
+pub fn split_child(path: &Path) -> (PathBuf, String) {
+    let s = path.to_string_lossy();
+    if is_https_url(&s) {
+        let (body, query) = split_https_url_query(&s);
+        // ホストより後ろで割る。`https://host` のようにパスを持たない URL は「最終セグメント」を
+        // 持たない＝ホスト名を名前として切り出してはいけないので、両方空を返す。
+        let rest = body
+            .trim_end_matches('/')
+            .strip_prefix("https://")
+            .unwrap_or_default();
+        return match rest.rsplit_once('/') {
+            Some((parent, name)) if !parent.is_empty() && !name.is_empty() => (
+                PathBuf::from(format!("https://{parent}{query}")),
+                name.to_string(),
+            ),
+            _ => (PathBuf::new(), String::new()),
+        };
+    }
+    (
+        path.parent().unwrap_or_else(|| Path::new("")).to_path_buf(),
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
 /// `name` が [`join_child`] に渡してよい「1 セグメントの実名」か。
@@ -157,5 +239,118 @@ mod tests {
             join_child(Path::new("https://example.com/docs/"), "a.txt"),
             PathBuf::from("https://example.com/docs/a.txt")
         );
+    }
+
+    /// https:// URL の**クエリの後ろへ子を足さない**（#1804）。
+    ///
+    /// 素で末尾へ足すと、読む側（`url::Url::path_segments()`）から見て子がまるごとクエリの値に
+    /// なり消える。ここが戻ると copy / move の存在確認は宛先フォルダー自身を見て、新規作成の
+    /// 一意名解決は「常に既にある」と答える（上限の無いループ）。
+    #[test]
+    fn https_url_child_goes_before_the_query() {
+        // OneDrive 個人用サイト（`?role=personal`）。
+        assert_eq!(
+            join_child(
+                Path::new(
+                    "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal"
+                ),
+                "NewFolder"
+            ),
+            PathBuf::from(
+                "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/NewFolder?role=personal"
+            )
+        );
+        // SharePoint の共有リンク（トークンがクエリにある）。
+        assert_eq!(
+            join_child(
+                Path::new("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd"),
+                "a.txt"
+            ),
+            PathBuf::from("https://contoso.sharepoint.com/:f:/s/Team/Ec12345/a.txt?e=abcd")
+        );
+    }
+
+    /// **https:// 以外の境界パスでは `?` は名前の一文字**（#1804 の直しの罠）。
+    ///
+    /// SFTP / FTP / WebDAV / S3 の境界パスはセグメントが**復号済み**なので、`?` をクエリ境界と
+    /// 読んで割ると実名が壊れる。ディレクトリ側・子側のどちらに `?` があっても素通しすること。
+    #[test]
+    fn question_mark_is_a_name_character_outside_https_urls() {
+        // ディレクトリ名に `?` を含むサーバー絶対パス（SFTP / FTP / WebDAV）。
+        assert_eq!(
+            join_child(Path::new("/home/alice/Q?A"), "note.txt"),
+            PathBuf::from("/home/alice/Q?A/note.txt")
+        );
+        // S3 の `/バケット/キー`。
+        assert_eq!(
+            join_child(Path::new("/bucket/a?b"), "c.txt"),
+            PathBuf::from("/bucket/a?b/c.txt")
+        );
+        // 子の名前に `?` を含む場合も、そのまま 1 セグメントとして足す。
+        assert_eq!(
+            join_child(Path::new("/dav/docs"), "Report?.txt"),
+            PathBuf::from("/dav/docs/Report?.txt")
+        );
+        // ID チェーン（`gdrive://` は https:// ではない）。
+        assert_eq!(
+            join_child(Path::new("gdrive://root/0B1a?x"), "child"),
+            PathBuf::from("gdrive://root/0B1a?x/child")
+        );
+    }
+
+    /// [`split_child`] は [`join_child`] の逆——**全系統で往復する**（#1804）。
+    ///
+    /// 連結と分解が同じ規則を通っていることをここで固定する。片方だけ直すと、壊れた綴りから
+    /// 偶然正しく読めていた側が壊れる（#1772 / #1757 と同型）ので、対で守る。
+    #[test]
+    fn split_child_is_the_inverse_of_join_child() {
+        for (dir, name) in [
+            // https:// URL（クエリ無し / OneDrive のクエリ / 共有リンクのトークン）。
+            (
+                "https://example.sharepoint.com/Shared%20Documents/F1",
+                "New File",
+            ),
+            (
+                "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
+                "NewFolder",
+            ),
+            (
+                "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+                "a.txt",
+            ),
+            // サーバー絶対パス・ID チェーン・ローカル物理パス・UNC。
+            ("/home/alice/Q?A", "note.txt"),
+            ("/bucket/key", "c.txt"),
+            ("gdrive://root/0B1a", "child"),
+            ("C:\\dir", "New File"),
+            ("\\\\server\\share\\dir", "New File"),
+        ] {
+            let joined = join_child(Path::new(dir), name);
+            assert_eq!(
+                split_child(&joined),
+                (PathBuf::from(dir), name.to_string()),
+                "往復しない: {dir:?} + {name:?} → {joined:?}"
+            );
+        }
+    }
+
+    /// パスを持たない https:// URL からは名前を切り出さない（#1804）。
+    ///
+    /// `https://onedrive.live.com` の最終セグメントはホスト名であって項目名ではない。`Path` で
+    /// 割ると名前が `onedrive.live.com`・親が `https:` という無意味な組になるので、無いことを
+    /// 空で返す（呼び出し側は従来から `unwrap_or_default()` 相当で受けている）。
+    #[test]
+    fn split_child_of_a_host_only_url_yields_nothing() {
+        for url in [
+            "https://onedrive.live.com",
+            "https://onedrive.live.com/",
+            "https://contoso-my.sharepoint.com?role=personal",
+        ] {
+            assert_eq!(
+                split_child(Path::new(url)),
+                (PathBuf::new(), String::new()),
+                "ホストを名前として切り出している: {url:?}"
+            );
+        }
     }
 }

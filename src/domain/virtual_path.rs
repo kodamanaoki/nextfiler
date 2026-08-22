@@ -17,6 +17,8 @@ pub use search_query::{SearchMatcher, SearchQuery, TypeFilter};
 pub use url_normalizer::{
     is_pseudo_root_path, normalize_path_buf, trim_url_body_trailing_slashes, url_scheme,
 };
+// FS 境界パスの連結・分解（`domain::fs_boundary_path`）にもクエリの割り方を配る（#1804）。
+pub(crate) use url_normalizer::split_https_url_query;
 pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
 
 /// `archive://` スキームの接頭辞。`!/` を階層境界として解釈する

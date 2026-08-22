@@ -1267,14 +1267,19 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
 // ─── WritableFileSystem 実装 ─────────────────────────────────────────────
 
 impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
+    /// `parent_path` は**作るフォルダー自身のパス**（[`join_child`] で組んだもの）。名前と親へ
+    /// 割り戻すのは [`split_child`]——`Path::file_name()` / `Path::parent()` で割ってはいけない
+    /// （#1804）。
+    ///
+    /// OneDrive / SharePoint の境界パスはクエリを持ちうるので、`…/My%20Work/New?role=personal`
+    /// を素の `Path` で割ると名前が `New?role=personal` になり、親からはクエリが落ちる。
+    /// クエリを落とすと共有リンクの親は解決できない（トークンがクエリにある #1793）。
+    ///
+    /// [`join_child`]: crate::domain::fs_boundary_path::join_child
+    /// [`split_child`]: crate::domain::fs_boundary_path::split_child
     fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
-        let name = parent_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.create_dir_async(parent_dir, &name))?
+        let (parent_dir, name) = crate::domain::fs_boundary_path::split_child(parent_path);
+        block_on_async(self.create_dir_async(&parent_dir, &name))?
             .map(|()| parent_path.to_path_buf())
     }
 
