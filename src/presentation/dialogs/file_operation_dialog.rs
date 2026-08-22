@@ -330,6 +330,21 @@ fn compress_rows(
     ]
 }
 
+/// 圧縮レベル行が、いま選ばれている形式に対して**どうあるべきか**（#1454）。
+///
+/// 返すのは `(候補, 選ばせる段階)`。候補が空なら欄は無効（圧縮を持たない形式）で、
+/// そのとき選ばせる段階も `None` になる。
+///
+/// Win32 の呼び出しから切り離してあるのは、規則そのもの——「候補は形式が決める」
+/// 「選択はできるだけ保つ」「圧縮が無ければ欄ごと無効」——をテストで縛るため。
+/// [`sync_level_row`](DialogState::sync_level_row) はこの答えをコントロールへ写すだけにする。
+fn level_row_state(
+    format: ArchiveFormat,
+    selected: CompressionLevel,
+) -> (&'static [CompressionLevel], Option<CompressionLevel>) {
+    (format.compression_levels(), format.nearest_level(selected))
+}
+
 /// 確定した任意行から圧縮ダイアログの答えを組み立てる（[`compress_rows`] の対）。
 fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
     let mut format = None;
@@ -815,12 +830,11 @@ impl DialogState {
         let Some(format) = self.current_format() else {
             return;
         };
-        let levels = format.compression_levels();
         for row in self.extra_rows.iter_mut() {
             let ExtraRowKind::Level { selected, choices } = &mut row.kind else {
                 continue;
             };
-            let kept = format.nearest_level(*selected);
+            let (levels, kept) = level_row_state(format, *selected);
             if let Some(level) = kept {
                 *selected = level;
             }
@@ -1528,6 +1542,43 @@ mod tests {
             matches!(&rows[1], ExtraRowKind::Level { choices, .. } if choices.is_empty()),
             "候補の決定は sync_level_row の 1 か所だけであるべき"
         );
+    }
+
+    /// 形式を切り替えたときにレベル行がどうなるか（#1454）。`sync_level_row` はこの答えを
+    /// コントロールへ写すだけなので、規則の側をここで固定する。
+    #[test]
+    fn the_level_row_follows_the_format() {
+        // 圧縮を持たない形式では候補が空＝欄を無効にし、選ばせる段階も無い。
+        let (levels, kept) = level_row_state(ArchiveFormat::Tar, CompressionLevel::Best);
+        assert!(levels.is_empty(), "TAR に候補があってはいけない");
+        assert_eq!(kept, None);
+
+        // 選べる段階はそのまま保つ（毎回既定へ戻されると選び直しになる）。
+        let (levels, kept) = level_row_state(ArchiveFormat::TarXz, CompressionLevel::Best);
+        assert_eq!(levels, CompressionLevel::WITHOUT_STORE);
+        assert_eq!(kept, Some(CompressionLevel::Best));
+
+        // 選べない段階（tar 系の無圧縮）は最も近い段階へ寄る。
+        let (levels, kept) = level_row_state(ArchiveFormat::TarGz, CompressionLevel::Store);
+        assert_eq!(levels, CompressionLevel::WITHOUT_STORE);
+        assert_eq!(kept, Some(CompressionLevel::Fastest));
+
+        // 寄せた先は必ず候補の中にある（どの形式・どの段階から来ても）。
+        for format in ArchiveFormat::ALL {
+            for selected in CompressionLevel::ALL {
+                let (levels, kept) = level_row_state(*format, *selected);
+                match kept {
+                    Some(level) => assert!(
+                        levels.contains(&level),
+                        "{format:?}/{selected:?}: 候補に無い {level:?} を選ばせようとしている"
+                    ),
+                    None => assert!(
+                        levels.is_empty(),
+                        "{format:?}/{selected:?}: 候補があるのに何も選ばせない"
+                    ),
+                }
+            }
+        }
     }
 
     /// 確定した行から答えを組み立てる向き（#1454）。**どの行がどのフィールドになるか**を
