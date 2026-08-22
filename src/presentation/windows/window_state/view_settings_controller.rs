@@ -322,9 +322,15 @@ impl ViewSettingsController {
     ///
     /// 反映は**再列挙**で行う。項目ごとにビューへ書き戻す形にしないのは、隠しファイル表示だけは
     /// 項目集合そのものを変えるため——`request_navigation` が保存後の値を `NavigationRequest`
-    /// へ載せ、`StreamingSink` が除外を決める。再列挙の初回バッチが表示モード・可視カラム・
-    /// 列幅・ソート・グループ基準を、完了時の `seed_roles_updater_for_pane` がアイコンサイズを
-    /// 適用するので、7 項目すべてが同じ 1 経路で既定へ戻る。
+    /// へ載せ、`StreamingSink` が除外を決める。
+    ///
+    /// 7 項目すべてを戻すのは**完了経路**である。`apply_items_to_pane` が末尾で
+    /// `seed_roles_updater_for_pane` を呼び、そこで表示モード・アイコンサイズ・可視カラム・
+    /// 列幅を解決し直してビューへ当てる（ソートとグループ基準は同じ関数内の `build_list_model`）。
+    /// ストリーミングの初回バッチ（`handle_list_dir_partial`）が同じ 4 項目を先に当てるのは
+    /// **描き始めを早くするための最適化**で、`push_batch` を呼ばない FS やタブが隠れている間に
+    /// 破棄された場合でも完了経路だけで既定へ戻り切る（PR#1815 レビュー P2・門番は
+    /// `the_completion_after_a_reset_restores_defaults_without_any_partial_batch`）。
     ///
     /// 検索結果（`search://`）はフォルダー単位で保存されない（`persist_*` が早期 return する）
     /// ので、消せるのはタブの transient オーバーライド（#835 P2 の隠しファイル表示）だけになる。
@@ -1201,6 +1207,68 @@ mod tests {
         assert!(
             !listing_in_flight(&state),
             "保存できていないなら再列挙しない"
+        );
+    }
+
+    /// リセット後の再列挙が **partial 無しで完了しても**、表示モード・アイコンサイズ・可視列が
+    /// 既定へ戻る（PR#1815 レビュー P2）。
+    ///
+    /// ストリーミングの初回バッチ（`handle_list_dir_partial`）は任意の最適化で、`push_batch` を
+    /// 1 度も呼ばない FS がありうる。ここは完了経路（`apply_items_to_pane`）だけを通し、その
+    /// 末尾の `seed_roles_updater_for_pane` が保存値を解決し直してビューへ当てることを固定する。
+    /// この不変条件は #535/#836/#883 のものだが、**どのテストも押さえていなかった**——リセットは
+    /// 再列挙 1 経路に全部を委ねるので、ここが外れると「エントリは消えて成功トーストも出るのに
+    /// 画面は旧設定のまま」になる。
+    #[test]
+    fn the_completion_after_a_reset_restores_defaults_without_any_partial_batch() {
+        use crate::presentation::itemviews::columns;
+        use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+
+        let mut state = create_test_state();
+        seed(&mut state, 5, 5);
+        let _store = store_with_full_entry(&mut state);
+        let _requested = attach_listing_job_manager(&mut state);
+
+        // 利用者が見ている状態＝保存値どおりのグリッド・特大・名前とサイズだけ。
+        {
+            let lv = state.ui.pane_manager.panes[0]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .expect("list view");
+            lv.set_view_mode(ViewMode::Grid);
+            let _ = lv.set_icon_size(IconSize::ExtraLarge);
+            lv.set_visible_columns(Some(vec![columns::NAME, columns::SIZE]));
+        }
+
+        assert!(ViewSettingsController::reset_folder_view(&mut state));
+
+        // partial を 1 度も通さず完了だけを流す（`handle_list_dir_complete` の合流点）。
+        let items: Vec<crate::domain::FileItem> =
+            (0..5).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("完了経路が通ること");
+
+        let lv = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .expect("list view");
+        assert_eq!(
+            lv.view_mode(),
+            Some(ViewMode::List),
+            "表示モードが既定へ戻る"
+        );
+        assert_eq!(
+            lv.icon_size(),
+            Some(IconSize::default()),
+            "アイコンサイズが既定へ戻る"
+        );
+        assert_eq!(
+            lv.visible_columns(),
+            columns::default_columns().collect::<Vec<_>>(),
+            "可視列が既定へ戻る"
         );
     }
 
