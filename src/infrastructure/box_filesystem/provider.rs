@@ -41,6 +41,11 @@ const SEARCH_PAGE_LIMIT: u64 = 200;
 /// 検索の offset 上限。これを超える要求は Box が 400 で拒否する。
 const SEARCH_MAX_OFFSET: u64 = 10_000;
 
+/// アカウントのルート（id [`ROOT_ID`]）のアプリ側の綴り。ツリー・アドレス欄・タグ集約が
+/// 出しているのと同じ値で、Box が返すロケール依存の名前はここへ揃える
+/// （[`account_root_display_name`]）。
+const ROOT_DISPLAY_NAME: &str = "Box";
+
 // ─── HTTP ユーティリティ ──────────────────────────────────────────────────────
 
 /// Box API レスポンスのステータスを確認し、エラーの場合はエラーを返す。
@@ -224,7 +229,11 @@ pub(crate) async fn create_upload_session(
 /// 1. **頭はフォルダー名ではない。** Box が `path_collection` の先頭に返すルート名は
 ///    アカウントのロケール依存で（実測では `すべてのファイル`、英語アカウントでは
 ///    `All Files`）、ツリー・アドレス欄・タグ集約が出す `Box` と食い違う。
-///    [`root_display_name`] を通して綴りを 1 つに揃える。
+///    [`account_root_display_name`] を通して綴りを 1 つに揃える。**頭がアカウントのルート
+///    とは限らない**（ごみ箱 = id `1`。#1821）が、そのときは Box が返した名前をそのまま置く
+///    ——`None` は「所在＝起点そのもの」で塞がっており、揃える相手のアプリ側の綴りも無い。
+///    名前が空の頭は id で代替する。空文字の頭は絶対所在を相対所在へ落としてしまい、
+///    同じ「起点そのもの」の嘘へ回り込むため。
 /// 2. **相対のまま渡すと階層再現コピーが宛先に作ってしまう。** 相対所在は表示専用ではなく、
 ///    階層再現コピー / 移動（#1645）が宛先の下に切るサブフォルダーの列そのもの
 ///    （`TransferSource::with_rel_dir`）。ルートから始まる絶対チェーンを相対として渡すと、
@@ -242,11 +251,20 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
     };
     match entries.iter().position(|p| p.id == base_id) {
         Some(i) => RelativeLocation::new(names_from(i + 1), CLOUD_LOCATION_SEPARATOR),
-        None => RelativeLocation::absolute(
-            &root_display_name(entries.first()?),
-            names_from(1),
-            CLOUD_LOCATION_SEPARATOR,
-        ),
+        None => {
+            let head = entries.first()?;
+            let head_name = match account_root_display_name(head) {
+                Some(app_name) => app_name,
+                // 空文字を渡すと [`RelativeLocation::absolute`] は**相対所在へ落ちる**
+                // （`new` と同じ扱い）。頭より下が無ければそのまま `None`＝「所在は起点
+                // そのもの」に化けるので、綴りが違うどころではない嘘になる（#1819）。
+                // `name` は `#[serde(default)]` なので応答が欠けば空になりうる。名乗れない
+                // ときは id を出して、**絶対所在であること**だけは保つ。
+                None if head.name.is_empty() => head.id.as_str(),
+                None => head.name.as_str(),
+            };
+            RelativeLocation::absolute(head_name, names_from(1), CLOUD_LOCATION_SEPARATOR)
+        }
     }
 }
 
@@ -719,6 +737,14 @@ impl CloudProvider for BoxProvider {
     /// [`search_relative_dir`] が使っているのと同じ材料）。ただし [`fetch_entry`] は種別を
     /// 判別できないぶん `/folders` → 404 → `/files` と最大 2 リクエスト撃つので、**ファイルでは
     /// HTTP は 2 回**になる（深さには依らない）。
+    ///
+    /// # 頭がアカウントのルートでなければ組まない（#1821）
+    ///
+    /// `path_collection` が**在ること**は「ルートまで揃っていること」を意味しない。Box の
+    /// 構造上の擬似ルートは `0` だけでなく**ごみ箱が id `1`** で、そちらを頭に持つチェーンが
+    /// 同じ形で返る（`GET /{folders|files}/{id}/trash`）。頭を見ずに組むと、下の
+    /// `path_collection` 欠落と同じ「途中から始まる絶対所在」を自分で作ることになる
+    /// ——しかも自己整合するので受け取り側の照合では気付けない。
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
@@ -755,17 +781,31 @@ impl CloudProvider for BoxProvider {
             return path;
         };
 
-        let mut chain: Vec<(String, String)> = collection
+        // 頭がアカウントのルートであることまで確かめる（#1821）。ごみ箱（id `1`）を頭に
+        // 持つチェーンはここで落ち、所在は空欄へ倒れる——「ごみ箱にあるので所在を言えない」
+        // は嘘ではないが、`Box` から始まる所在をでっち上げるのは嘘になる。
+        let Some(root_name) = collection
             .entries
-            .iter()
-            .map(|p| (p.id.clone(), root_display_name(p)))
-            .collect();
+            .first()
+            .and_then(account_root_display_name)
+        else {
+            return path;
+        };
+
+        let mut chain: Vec<(String, String)> = Vec::with_capacity(collection.entries.len() + 1);
+        chain.push((ROOT_ID.to_string(), root_name.to_string()));
+        chain.extend(
+            collection.entries[1..]
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone())),
+        );
         chain.push((item_id, entry.name));
         VirtualPath::Box { segments: chain }
     }
 }
 
-/// 祖先 1 件の表示名。ルートだけはアプリ側の綴り（`Box`）へ正規化する。
+/// 祖先チェーンの**頭がアカウントのルートであることを確かめて**、アプリ側の綴りを返す。
+/// ルート以外が頭なら `None`。
 ///
 /// Box が `path_collection` で返すルート名はツリーやアドレス欄が出している `Box` と食い違う。
 /// しかも**アカウントのロケール依存**で、実測では `すべてのファイル`、英語アカウントでは
@@ -773,13 +813,22 @@ impl CloudProvider for BoxProvider {
 /// 照合（`tag_aggregate_filesystem::item_location_of`）はアドレス欄の綴りと突き合わせるので、
 /// 揃っていなければ所在ごと空欄に倒れる。
 ///
-/// 通すのは祖先チェーンの補完（[`BoxProvider::resolve_virtual_path`]）と検索結果の所在
-/// （[`search_relative_dir`]）の 2 か所。**片方だけ通すと綴りが割れる**ので、ルートを頭に
-/// 持つ所在を組む経路はここへ寄せること。
-fn root_display_name(parent: &BoxParent) -> String {
-    if parent.id == ROOT_ID {
-        "Box".to_string()
-    } else {
-        parent.name.clone()
-    }
+/// # 頭がルートとは限らない（#1821）
+///
+/// **Box の構造上の擬似ルートは `0` だけではない。** ごみ箱は id `1` で、`path_collection` の
+/// 頭にはロケール依存の名前（実測 `ごみ箱`、英語アカウントでは `Trash`）で現れる。
+/// `is_plain_child_name` を満たす普通の名前なので、下流の検査でも気付けない。
+///
+/// だから「頭＝ルート」を暗黙の前提にはできない。**戻り値を `Option` にして、頭がルートで
+/// なかったときの答えを呼び出し側に書かせる**——答えは呼び出し口ごとに違う。
+///
+/// - [`BoxProvider::resolve_virtual_path`] が組むのは [`VirtualPath`]＝同一性と遷移先を持つ値。
+///   ルートまで揃わないチェーンは**組まずに入力のまま返す**
+///   （`docs/dev/development/cloud_storage_providers.md` の契約）。
+/// - [`search_relative_dir`] が組むのは表示専用の [`RelativeLocation`]。`None`（＝所在は起点
+///   そのもの）へは倒せず（#1819）、揃える相手のアプリ側の綴りも**無い**（ごみ箱の UI がまだ
+///   無いので、ここで綴りを決めると存在しない機能の文言を先に決めることになる）。そこで
+///   Box が返した名前をそのまま「割り戻せない頭」として置く。
+fn account_root_display_name(head: &BoxParent) -> Option<&'static str> {
+    (head.id == ROOT_ID).then_some(ROOT_DISPLAY_NAME)
 }
