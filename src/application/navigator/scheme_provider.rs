@@ -59,6 +59,9 @@ use std::sync::Arc;
 /// **まだどこにも居ない時点（`Navigator` の生成）は `current` が `None`。** ここを
 /// 「解決対象＝現在地」で埋めると、パスだけを見る再利用条件が真になり、そのアーカイブの
 /// FS ではない現在の FS（生成時点では `local_fs`）がそのまま返る（#1199）。
+/// **未解決の埋め草（`UnresolvedFileSystem`）もここへは来ない**（#1802）。まだ解決できて
+/// いない FS を「現在地の FS」として渡すと、下の再利用条件がそれを実 FS の代わりに返す。
+/// 落とすのは [`FileSystemRouter::resolve_in`](super::FileSystemRouter) の 1 か所。
 pub(super) struct ResolveContext<'a> {
     /// 現在地（FS と パス）の組。生成時点のように現在地が無い場合は `None`。
     pub current: Option<(&'a Arc<dyn FileSystem>, &'a VirtualPath)>,

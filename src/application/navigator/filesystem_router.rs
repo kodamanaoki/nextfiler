@@ -105,6 +105,17 @@ impl FileSystemRouter {
         path: &VirtualPath,
         current: Option<(&Arc<dyn FileSystem>, &VirtualPath)>,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
+        // **未解決の埋め草は「現在地の FS」として渡さない**（#1802）。再利用条件を持つ
+        // provider（アーカイブ）は、現在地が同じアーカイブなら `ctx.current` の FS をそのまま
+        // 返す。埋め草がそこに座っていると**実 FS の代わりに埋め草が返り**、以後どう操作しても
+        // 開けない——鍵の要る書庫を復元したタブで正しいパスワードを入れても、再試行の
+        // `resolve` が埋め草を返して `exists()` が偽になり `PathNotFound` で終わる
+        // （PR#1807 レビュー P2）。
+        //
+        // 判定はここ 1 か所に置く。`prepare_set_path` / `prepare_go_back` /
+        // `prepare_go_forward` / `set_path` / `resolve_fs` が全てここへ集まるので、入口ごとに
+        // 手当てすると増えたときに漏れる（#1672 と同型）。
+        let current = current.filter(|(fs, _)| fs.unresolved_cause().is_none());
         let ctx = ResolveContext { current };
         for provider in &self.providers {
             if provider.supports(path) {
@@ -576,6 +587,65 @@ mod tests {
             .resolve(&target_path, &archive_fs, &current_path)
             .unwrap();
         assert!(Arc::ptr_eq(&result, &archive_fs));
+    }
+
+    /// **未解決の埋め草は再利用されない**（#1802 / PR#1807 レビュー P2）。
+    ///
+    /// 鍵の要る書庫を開いていたタブは、`resolve` が `ArchivePasswordRequired` を返すため
+    /// [`UnresolvedFileSystem`] を掴んだまま復元される。そのまま現在地の FS として渡すと、
+    /// 同じ書庫を指す再利用条件が成立して**埋め草が実 FS の代わりに返る**。埋め草の
+    /// `exists()` は常に偽なので、その後は `PathNotFound` になり——**正しいパスワードを
+    /// 入れても開き直せない**。鍵を尋ねた後の再試行はこの `resolve` を通るので、ここで
+    /// 塞がないと #1397 のプロンプトが無意味になる。
+    ///
+    /// [`UnresolvedFileSystem`]: crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem
+    #[test]
+    fn archive_same_path_does_not_reuse_an_unresolved_placeholder() {
+        use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
+
+        let create_count = Arc::new(Mutex::new(0usize));
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let router = FileSystemRouter::new(
+            local_fs.clone(),
+            Arc::new(MockFileSystem::new(vec![])),
+            Arc::new(super::CloudFileSystems::new()),
+            Arc::new(AuthServices::new()),
+            SftpConnections::for_test(),
+            FtpConnections::for_test(),
+            WebDavConnections::for_test(),
+            S3Connections::for_test(),
+            Box::new(TrackingFactory {
+                create_count: create_count.clone(),
+            }),
+            vec![Arc::new(MockArchiveProvider)],
+        );
+        let archive_path = Box::new(VirtualPath::Physical(PathBuf::from("archive.zip")));
+        let inside = VirtualPath::Archive {
+            archive_path: archive_path.clone(),
+            internal_path: PathBuf::new(),
+        };
+        // 「鍵が要って開けなかった」まま現在地に座っている埋め草。
+        let placeholder: Arc<dyn FileSystem> = Arc::new(UnresolvedFileSystem::new(
+            AppError::ArchivePasswordRequired("archive.zip".to_string()),
+        ));
+
+        let result = router
+            .resolve(&inside, &placeholder, &inside)
+            .expect("鍵が預けられた後は開けるべき");
+
+        assert_eq!(
+            *create_count.lock().unwrap(),
+            1,
+            "埋め草を再利用してしまい、書庫を開き直していない"
+        );
+        assert!(
+            !Arc::ptr_eq(&result, &placeholder),
+            "埋め草がそのまま返っている（以後どう操作しても開けない）"
+        );
+        assert!(
+            result.unresolved_cause().is_none(),
+            "返ってきたのが実 FS ではなく未解決のまま"
+        );
     }
 
     /// **現在地が無い解決（生成時点）は、パスが同じでも FS を作る**（#1199）。

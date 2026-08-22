@@ -2215,6 +2215,50 @@ mod tests {
         );
     }
 
+    /// **鍵を尋ねた後の再試行は、埋め草ではなく実際の書庫 FS で列挙できる**
+    /// （PR#1807 レビュー P2）。
+    ///
+    /// 鍵の要る書庫を開いていたタブは、`resolve` が `ArchivePasswordRequired` を返すので
+    /// 埋め草を掴んだまま復元される。#1397 のプロンプトはそこから出せるが、入力後の再試行
+    /// （`navigate_to_path` → `prepare_set_path` → `router.resolve`）は**現在地の FS を
+    /// 渡す**ため、同じ書庫を指す再利用条件が成立して埋め草が返っていた。埋め草の
+    /// `exists()` は常に偽なので `PathNotFound` になり、**正しいパスワードを入れても開き直せ
+    /// ない**。プロンプトが出るところまでではなく、その先の要求が実 FS を掴んで列挙できる
+    /// ところまでを固定する。
+    #[test]
+    fn retrying_from_an_unresolved_archive_tab_reaches_the_real_filesystem() {
+        use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
+
+        let local_fs: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
+        let inside = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
+            internal_path: PathBuf::new(),
+        };
+        let mut nav = restored_tab_with(
+            inside.clone(),
+            local_fs,
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
+        );
+        // 「鍵が要って解決できなかった」状態を現在地に据える。
+        nav.set_current_fs_for_test(Arc::new(UnresolvedFileSystem::new(
+            AppError::ArchivePasswordRequired("data.zip".to_string()),
+        )));
+
+        let req = nav
+            .prepare_set_path(inside)
+            .expect("鍵を預けた後の再試行は解決できるべき");
+
+        assert!(
+            req.fs.unresolved_cause().is_none(),
+            "再試行が埋め草を掴んだまま（正しい鍵を入れても開けない）"
+        );
+        assert!(
+            Navigator::list_for_request(&req, None, None).is_ok(),
+            "実 FS を掴んでいるのに列挙できていない"
+        );
+    }
+
     /// 背面タブの退避（#1593）も同じ最後の砦を通る。行き先が解決できないときにローカルへ
     /// 倒すと、退避したはずのタブが `Navigator::new` と同じ状態になる。
     #[test]
