@@ -245,6 +245,7 @@ cmd-view-show-hidden = Toggle Hidden Files
 cmd-view-preview = Toggle Preview Pane
 cmd-preview-encoding = Pick Preview Text Encoding
 cmd-archive-encoding = Pick Archive File Name Encoding
+cmd-view-reset-props = Reset View Settings for This Folder
 # ビュー内プレースホルダー（#897）
 placeholder-loading = Loading…
 placeholder-empty-folder = This folder is empty
@@ -819,6 +820,12 @@ apply-viewprops-progress = Processing {$count} folders...
 menu-view-apply-viewprops = Apply view settings to all subfolders(&S)
 confirm-apply-viewprops-title = Apply view settings to subtree
 confirm-apply-viewprops-message = Apply the current view settings (view mode, sorting, columns, hidden files) to every subfolder below this folder? Each subfolder's individual settings will be overwritten.
+
+# Discard this folder's own view settings and fall back to the defaults (#1492, the inverse of the bulk apply)
+menu-view-reset-props = Reset view settings for this folder(&D)
+toast-view-props-reset = View settings for this folder were reset to the defaults
+toast-view-props-none = This folder has no view settings of its own
+toast-view-props-reset-failed = Could not reset the view settings (the configuration could not be saved)
 
 # Errors and generic labels
 error-title-with-op = {$opname} - Error

@@ -915,6 +915,32 @@ impl AppConfig {
             .get_or_insert_with(BTreeMap::new)
             .insert(canonical_url, props.clone());
     }
+
+    /// `canonical_url` のフォルダー個別ビュー設定を**エントリごと捨てる**（#1492）。実際に消えたら
+    /// `true`、元から無ければ `false`（呼び出し側が「戻すものが無かった」を利用者へ返せるように）。
+    ///
+    /// 項目ごとに `None` を書き戻す（`set_folder_*` の逆）のではなくエントリを消すのは、
+    /// `ViewProperties` の各項目が 3 状態（キー無し＝上位へフォールバック / 値 / `group_role` の
+    /// 番兵 [`GROUP_ROLE_NONE`]）を持つため。「グループ化しない」を明示保存した状態から既定へ
+    /// 戻すには、番兵を消す＝キーごと落とす以外にない。
+    ///
+    /// 空になった `folder_views` は `None` へ畳む。`pinned_folders` と違い「未 seed」と「全消し」を
+    /// 区別しない（未登録フォルダーは [`view_defaults`](Self::view_defaults) へ落ちるだけで、
+    /// 再 seed の対象が無い）ので、空テーブルを書き残す意味がない。
+    ///
+    /// 消すのは指定したフォルダーの 1 エントリだけで、他のフォルダーとグローバル既定
+    /// （`view_defaults`）には触らない——戻す先が既定そのものなので、既定を巻き込んだら
+    /// 「戻す」にならない。
+    pub fn clear_folder_view(&mut self, canonical_url: &str) -> bool {
+        let Some(views) = self.folder_views.as_mut() else {
+            return false;
+        };
+        let removed = views.remove(canonical_url).is_some();
+        if views.is_empty() {
+            self.folder_views = None;
+        }
+        removed
+    }
 }
 
 /// ナビゲーション履歴とアドレスバーの入力履歴（`[history]` セクション）。
@@ -3302,6 +3328,116 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(
             config.resolved_sort("C:\\new\\deep"),
             Some(("size".to_string(), false))
+        );
+    }
+
+    /// 既定へ戻す（#1492）: 当該フォルダーのエントリだけが消え、他のフォルダーとグローバル既定は
+    /// 残る。戻り値は「実際に消えたか」。
+    ///
+    /// 消えた後の解決はグローバル既定へ落ちる——ハードコード既定まで落ちるのではない。ここを
+    /// `view_defaults` ごと消す実装にすると、1 フォルダーの取り消しが全フォルダーに効いてしまう。
+    #[test]
+    fn test_clear_folder_view_removes_only_that_folder() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([
+                (
+                    "C:\\pics".to_string(),
+                    ViewProperties {
+                        view_mode: Some("grid".to_string()),
+                        icon_size: Some("extra-large".to_string()),
+                        // 「グループ化しない」を明示保存した状態（番兵）。項目ごとに None を
+                        // 書き戻す実装では消せない値で、エントリ削除でしか既定へ戻らない。
+                        group_role: Some(GROUP_ROLE_NONE.to_string()),
+                        show_hidden: Some(true),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "C:\\docs".to_string(),
+                    ViewProperties {
+                        view_mode: Some("details".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            view_defaults: Some(ViewProperties {
+                view_mode: Some("grid".to_string()),
+                group_role: Some("type".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(config.clear_folder_view("C:\\pics"), "消えたら true");
+
+        assert_eq!(config.folder_view("C:\\pics"), None, "エントリごと消える");
+        // 番兵で潰していたグループ化がグローバル既定へ戻る（キーを残す実装なら "none" のまま）。
+        assert_eq!(
+            config.resolved_group_role("C:\\pics"),
+            Some("type".to_string()),
+            "消した後はグローバル既定へ落ちる"
+        );
+        assert_eq!(
+            config.resolved_show_hidden("C:\\pics"),
+            None,
+            "既定に無い項目は未指定へ戻る"
+        );
+        // 巻き込み防止。
+        assert_eq!(
+            config.resolved_view_mode("C:\\docs"),
+            Some("details".to_string()),
+            "他のフォルダーの個別設定は残る"
+        );
+        assert!(config.view_defaults.is_some(), "グローバル既定は残る");
+    }
+
+    #[test]
+    fn test_clear_folder_view_reports_absent_entry() {
+        // 未登録フォルダー: 何も起きず false。呼び出し側はこれで「戻すものが無かった」を返す。
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\docs".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert!(!config.clear_folder_view("C:\\pics"));
+        assert!(
+            config.folder_view("C:\\docs").is_some(),
+            "巻き添えで消さない"
+        );
+
+        // `folder_views` がそもそも無い設定でも落ちない。
+        let mut empty = AppConfig::default();
+        assert!(!empty.clear_folder_view("C:\\pics"));
+    }
+
+    /// 最後の 1 件を消したら `folder_views` は `None` へ畳む（#1492）。
+    ///
+    /// `skip_serializing_if = "Option::is_none"` が効くのは `None` のときだけなので、空の
+    /// `BTreeMap` を残すと `config.toml` に空テーブルが書き出される。
+    #[test]
+    fn test_clear_folder_view_collapses_empty_map() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([(
+                "C:\\pics".to_string(),
+                ViewProperties {
+                    view_mode: Some("grid".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        assert!(config.clear_folder_view("C:\\pics"));
+        assert!(config.folder_views.is_none(), "空マップは None へ畳む");
+
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(
+            !toml_str.contains("folder_views"),
+            "空テーブルが書き出されている: {toml_str}"
         );
     }
 

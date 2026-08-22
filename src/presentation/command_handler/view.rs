@@ -159,6 +159,12 @@ dispatch_commands! {
         FileOperationController::apply_view_props_to_subtree(state, window);
     }
 
+    menu::IDM_VIEW_RESET_VIEWPROPS => {
+        // 現在フォルダーの個別ビュー設定を捨てて既定へ戻す（#1492）。反映は再列挙で行う
+        // （隠しファイル表示は項目集合が変わるため、ビューへの書き戻しでは戻せない）。
+        ViewSettingsController::reset_folder_view(state);
+    }
+
     menu::IDM_VIEW_PREVIEW => {
         // プレビューペインの表示をトグルする（#795）。ホスト生成・レイアウト・初回生成投入は
         // コントローラーに集約する。

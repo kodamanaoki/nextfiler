@@ -154,6 +154,10 @@ define_menu_ids! {
     /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
     /// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
     IDM_VIEW_APPLY_VIEWPROPS;
+    /// 現在フォルダーの個別ビュー設定（#478 の `folder_views` エントリ）を捨てて既定へ戻す
+    /// （#1492）。戻る先はグローバル既定（`view_defaults`）で、エントリを消すだけなので
+    /// 未設定のフォルダーと同じ解決経路になる。[`IDM_VIEW_APPLY_VIEWPROPS`] の逆向きの操作。
+    IDM_VIEW_RESET_VIEWPROPS;
     /// プレビューペインの表示切替（#795、`F3`）。右ドッキングのプレビュー領域を ON/OFF する。
     /// かつては Quick Look ポップアップ（#40）という第 2 の表示先があったが、生成経路が共通で
     /// 差が器だけだったため #1531 でこちらへ一本化した。
@@ -769,6 +773,8 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_ARCHIVE_ENCODING),
             MenuNode::Separator,
             MenuNode::Item(IDM_VIEW_APPLY_VIEWPROPS),
+            // 個別設定を捨てて既定へ戻す（#1492）。一括適用の逆向きなので同じ帯へ並べる。
+            MenuNode::Item(IDM_VIEW_RESET_VIEWPROPS),
         ],
     },
     MenuSection {

@@ -244,6 +244,7 @@ cmd-view-show-hidden = 隠しファイルの表示切替
 cmd-view-preview = プレビューの表示切替
 cmd-preview-encoding = プレビューの文字コードを指定
 cmd-archive-encoding = 書庫のファイル名の文字コードを指定
+cmd-view-reset-props = このフォルダーの表示設定を既定に戻す
 # ビュー内プレースホルダー（#897）
 placeholder-loading = 読み込み中…
 placeholder-empty-folder = このフォルダーは空です
@@ -810,6 +811,12 @@ apply-viewprops-progress = {$count} 個のフォルダーを処理中...
 menu-view-apply-viewprops = このフォルダー以下すべてに表示設定を適用(&S)
 confirm-apply-viewprops-title = 表示設定の一括適用
 confirm-apply-viewprops-message = このフォルダー以下のすべてのサブフォルダーに、現在の表示設定（表示モード・ソート・列・隠しファイル）を適用します。各サブフォルダーの個別設定は上書きされます。よろしいですか？
+
+# フォルダー個別の表示設定を捨てて既定へ戻す（#1492・一括適用の逆向き）
+menu-view-reset-props = このフォルダーの表示設定を既定に戻す(&D)
+toast-view-props-reset = このフォルダーの表示設定を既定に戻しました
+toast-view-props-none = このフォルダーには個別の表示設定がありません
+toast-view-props-reset-failed = 表示設定を既定に戻せませんでした（設定を保存できません）
 
 # Errors and generic labels
 error-title-with-op = {$opname} - エラー
