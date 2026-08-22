@@ -3759,7 +3759,11 @@ fn sharing_links_are_root_locations() {
 fn normalize_leaves_sharing_links_verbatim() {
     for url in SHARING_LINKS {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.normalize(), vp, "normalize は共有リンクを触らない: {url}");
+        assert_eq!(
+            vp.normalize(),
+            vp,
+            "normalize は共有リンクを触らない: {url}"
+        );
         assert_eq!(
             vp.normalize().to_canonical_url(),
             url,
