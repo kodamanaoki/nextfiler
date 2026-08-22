@@ -633,9 +633,11 @@ impl FileOperationController {
     /// [`move_into_created_dir`](Self::move_into_created_dir) と同じ理由で、ローカルでは
     /// 正規化前のパス、id ベースのクラウド（Google Drive / Box）では存在しない id になるため。
     ///
-    /// **控えた場所から動いていたら何もしない。** 作成はジョブなので、クラウドでは完了までに
-    /// 数百 ms〜数秒かかる。その間に利用者がタブを切り替えていたら、`K` を押した覚えのない
-    /// タブを別のフォルダーへ飛ばすことになる。
+    /// **そのペインのアクティブタブが作成先にまだ居るときだけ開く。** 作成はジョブなので、
+    /// クラウドでは完了までに数百 ms〜数秒かかる。その間にフォルダーを移ったりタブを切り替えたり
+    /// していたら、`K` を押した覚えのないタブを別のフォルダーへ飛ばすことになる。見るのは
+    /// **場所であってタブの同一性ではない**ので、同じ場所を開く別のタブへ切り替えていた場合は
+    /// そちらが開く。
     pub(super) fn enter_created_dir(
         state: &mut WindowState,
         window: HWND,
@@ -652,7 +654,7 @@ impl FileOperationController {
             return;
         };
         if pane.get_current_path().to_canonical_url() != pending.parent.to_canonical_url() {
-            // 作成を投入した後にタブやフォルダーが動いた。黙って留まる——「進入しなかった」
+            // 作成を投入した後にフォルダーかタブが動いた。黙って留まる——「進入しなかった」
             // ことは画面がそのままであることで伝わるので、トーストは出さない。
             return;
         }
