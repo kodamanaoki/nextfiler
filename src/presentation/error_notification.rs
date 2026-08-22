@@ -205,8 +205,9 @@ mod tests {
                 crate::application::registered_folder_manager::RegisteredFolderManager,
             >,
             _offer_move: bool,
-            _initially_checked: bool,
-        ) -> anyhow::Result<Option<(String, bool)>> {
+            _move_initially_checked: bool,
+            _enter_initially_checked: bool,
+        ) -> anyhow::Result<Option<(String, bool, bool)>> {
             Ok(None)
         }
 

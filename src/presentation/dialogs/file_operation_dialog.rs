@@ -207,6 +207,13 @@ enum ExtraRowKind {
     /// 意味づけは持たない**——あちらの修飾は [`move_selection_row`] が名指しで引くので、
     /// チェックボックスを持つ行が増えても展開ダイアログの Enter は素のままである。
     SkipSingleRoot(bool),
+    /// 作ったフォルダーをそのまま開くか（#1483）。
+    ///
+    /// [`SkipSingleRoot`](Self::SkipSingleRoot) と同じくチェックボックスで、Shift+Enter の
+    /// 意味づけは持たない。**この行だけは選択の有無に依らず常に出す**——中で作業を始めたいか
+    /// どうかは、いま何が選ばれているかと関係が無いため。初期値は前回の選択
+    /// （設定 `last_create_dir_enter_created`）。
+    EnterCreatedDir(bool),
     /// 選択項目を 1 つにまとめず、項目ごとに別の書庫を作るか（#1478）。
     ///
     /// [`SkipSingleRoot`](Self::SkipSingleRoot) と同じくチェックボックスで、Shift+Enter の
@@ -226,6 +233,7 @@ impl ExtraRowKind {
             Self::Password(_) => "op-compress-password-label",
             Self::MoveSelection(_) => "op-create-dir-move-selection",
             Self::SkipSingleRoot(_) => "op-extract-skip-single-root",
+            Self::EnterCreatedDir(_) => "op-create-dir-enter-created",
             Self::SeparateArchives(_) => "op-compress-separate",
         }
     }
@@ -236,9 +244,10 @@ impl ExtraRowKind {
             Self::Format(_) | Self::Level { .. } => ExtraShape::Combo { editable: false },
             Self::Size { .. } => ExtraShape::Combo { editable: true },
             Self::Password(_) => ExtraShape::PasswordEdit,
-            Self::MoveSelection(_) | Self::SkipSingleRoot(_) | Self::SeparateArchives(_) => {
-                ExtraShape::Checkbox
-            }
+            Self::MoveSelection(_)
+            | Self::SkipSingleRoot(_)
+            | Self::EnterCreatedDir(_)
+            | Self::SeparateArchives(_) => ExtraShape::Checkbox,
         }
     }
 
@@ -259,6 +268,7 @@ impl ExtraRowKind {
             Self::Password(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
+            | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_) => Vec::new(),
         }
     }
@@ -272,6 +282,7 @@ impl ExtraRowKind {
             | Self::Password(_)
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
+            | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_) => None,
         }
     }
@@ -283,6 +294,7 @@ impl ExtraRowKind {
             | Self::Level { .. }
             | Self::MoveSelection(_)
             | Self::SkipSingleRoot(_)
+            | Self::EnterCreatedDir(_)
             | Self::SeparateArchives(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) => Some(text),
@@ -294,6 +306,7 @@ impl ExtraRowKind {
         match self {
             Self::MoveSelection(checked)
             | Self::SkipSingleRoot(checked)
+            | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked) => Some(*checked),
             Self::Format(_) | Self::Level { .. } | Self::Size { .. } | Self::Password(_) => None,
         }
@@ -321,6 +334,7 @@ impl ExtraRowKind {
             Self::Password(text) => *text = DialogState::get_edit_text(control),
             Self::MoveSelection(checked)
             | Self::SkipSingleRoot(checked)
+            | Self::EnterCreatedDir(checked)
             | Self::SeparateArchives(checked) => *checked = DialogState::is_checked(control),
         }
     }
@@ -346,6 +360,24 @@ fn move_selection_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> 
     kinds
         .into_iter()
         .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
+}
+
+/// 新規フォルダー作成ダイアログが載せる任意行（#1412 の移動 / #1483 の進入）。
+///
+/// 並びがそのまま画面の上から下になる。**移動の行は選択があるときだけ、進入の行は常に**——
+/// 出す条件が行ごとに違うので、組み立てを [`FileOperationDialog::show_create_dir`] の中へ
+/// 書かずにここへ出しておく（[`compress_rows`] と同じ理由で、読み取り側と対で直せるように）。
+fn create_dir_rows(
+    offer_move: bool,
+    move_initially_checked: bool,
+    enter_initially_checked: bool,
+) -> Vec<ExtraRowKind> {
+    let mut rows = Vec::new();
+    if offer_move {
+        rows.push(ExtraRowKind::MoveSelection(move_initially_checked));
+    }
+    rows.push(ExtraRowKind::EnterCreatedDir(enter_initially_checked));
+    rows
 }
 
 /// 圧縮ダイアログが載せる任意行（#866 の形式 / #1454 の圧縮レベル / #1650 のパスワード /
@@ -400,7 +432,8 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             ExtraRowKind::SeparateArchives(checked) => separate = checked,
             ExtraRowKind::Size { .. }
             | ExtraRowKind::MoveSelection(_)
-            | ExtraRowKind::SkipSingleRoot(_) => {}
+            | ExtraRowKind::SkipSingleRoot(_)
+            | ExtraRowKind::EnterCreatedDir(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -418,6 +451,13 @@ fn move_selection_value(kinds: &[ExtraRowKind]) -> bool {
     kinds
         .iter()
         .any(|kind| matches!(kind, ExtraRowKind::MoveSelection(true)))
+}
+
+/// 任意行の確定値から「作成後にこのフォルダーを開く」の答えを取り出す（#1483）。
+fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| matches!(kind, ExtraRowKind::EnterCreatedDir(true)))
 }
 
 enum DialogMode {
@@ -1262,30 +1302,37 @@ impl FileOperationDialog {
             .map(|(name, _)| name))
     }
 
-    /// 新規フォルダー作成として表示する（#1412）。
+    /// 新規フォルダー作成として表示する（#1412 / #1483）。
     ///
     /// `offer_move` が真のときだけ「選択項目をこのフォルダーへ移動する」チェックボックスを
-    /// 1 行足す。`initially_checked` はその初期値で、専用コマンド（`IDM_DIR_NEW_WITH_SELECTION`）
-    /// から開いたときに真になる。
+    /// 1 行足す。`move_initially_checked` はその初期値で、専用コマンド
+    /// （`IDM_DIR_NEW_WITH_SELECTION`）から開いたときに真になる。
     ///
-    /// 戻り値の 2 つめは確定時のチェック状態。行が無い（`offer_move` が偽）なら常に偽——
-    /// Shift+Enter もその場合は素の Enter と同じ結末になる。
+    /// 「作成後にこのフォルダーを開く」（#1483）は**常に出す**。中で作業を始めたいかどうかは
+    /// 選択の有無と関係が無く、`enter_initially_checked` は前回の選択（設定
+    /// `last_create_dir_enter_created`）である。
+    ///
+    /// 戻り値は `(名前, 移動するか, 開くか)`。移動の行が無い（`offer_move` が偽）なら 2 つめは
+    /// 常に偽——Shift+Enter もその場合は素の Enter と同じ結末になる。
     pub fn show_create_dir(
         &self,
         title: &str,
         history: Vec<String>,
         h_font: HFONT,
         offer_move: bool,
-        initially_checked: bool,
-    ) -> anyhow::Result<Option<(String, bool)>> {
-        let rows = if offer_move {
-            vec![ExtraRowKind::MoveSelection(initially_checked)]
-        } else {
-            Vec::new()
-        };
+        move_initially_checked: bool,
+        enter_initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool, bool)>> {
+        let rows = create_dir_rows(offer_move, move_initially_checked, enter_initially_checked);
         Ok(self
             .show_inner(title, "", history, h_font, rows)?
-            .map(|(name, extra)| (name, move_selection_value(&extra))))
+            .map(|(name, extra)| {
+                (
+                    name,
+                    move_selection_value(&extra),
+                    enter_created_dir_value(&extra),
+                )
+            }))
     }
 
     /// 分割サイズのコンボ付きで表示する（分割専用、#868）。
@@ -1594,6 +1641,19 @@ mod tests {
         assert_eq!(move_selection.text_key(), "op-create-dir-move-selection");
         assert_eq!(move_selection.initial_check(), Some(true));
 
+        // 進入の可否（#1483）もチェックボックス。
+        let enter = ExtraRowKind::EnterCreatedDir(true);
+        assert!(matches!(enter.shape(), ExtraShape::Checkbox));
+        assert_eq!(enter.initial_text(), None);
+        assert_eq!(enter.initial_index(), None);
+        assert!(enter.items().is_empty());
+        assert_eq!(enter.text_key(), "op-create-dir-enter-created");
+        assert_eq!(enter.initial_check(), Some(true));
+        assert_eq!(
+            ExtraRowKind::EnterCreatedDir(false).initial_check(),
+            Some(false)
+        );
+
         // 個別圧縮（#1478）もチェックボックス。**初期値を真で見ている**のは、既定（偽）と
         // 同じ値で固定すると「初期値を読まない」変異が素通りするため。
         let separate = ExtraRowKind::SeparateArchives(true);
@@ -1607,6 +1667,61 @@ mod tests {
             ExtraRowKind::SeparateArchives(false).initial_check(),
             Some(false)
         );
+    }
+
+    /// 新規フォルダー作成の行は、移動（選択があるときだけ）→ 進入（常に）の順（#1412 / #1483）。
+    ///
+    /// 「常に」の側をここで縛るのが要点——`offer_move` に巻き込んで出す実装にすると、選択が
+    /// 無いまま `K` を押した利用者にはチェックボックスが一度も現れず、記憶した設定を切り替える
+    /// 手立てが無くなる。
+    #[test]
+    fn the_create_dir_dialog_always_offers_entering_the_new_folder() {
+        let with_selection = create_dir_rows(true, true, false);
+        assert_eq!(with_selection.len(), 2);
+        assert!(matches!(
+            with_selection[0],
+            ExtraRowKind::MoveSelection(true)
+        ));
+        assert!(matches!(
+            with_selection[1],
+            ExtraRowKind::EnterCreatedDir(false)
+        ));
+
+        let without_selection = create_dir_rows(false, true, true);
+        assert_eq!(
+            without_selection.len(),
+            1,
+            "選択が無いときに出るのは進入の行だけ"
+        );
+        assert!(matches!(
+            without_selection[0],
+            ExtraRowKind::EnterCreatedDir(true)
+        ));
+    }
+
+    /// `Shift+Enter` の意味づけは移動の行にしか無い（#1412）。進入の行（#1483）を足しても
+    /// 移らないことを、行が増えるたびに縛り直す。
+    ///
+    /// 位置で見ているので、**進入の行が先頭に来ても**引かれるのは移動の行でなければならない。
+    #[test]
+    fn shift_enter_still_names_only_the_move_row() {
+        let rows = create_dir_rows(true, false, false);
+        assert_eq!(move_selection_row(&rows), Some(0));
+
+        let enter_only = create_dir_rows(false, false, false);
+        assert_eq!(
+            move_selection_row(&enter_only),
+            None,
+            "進入の行だけのダイアログで Shift+Enter が意味を持ってはいけない"
+        );
+
+        // 進入の行が確定値に混ざっても、移動の答えは移動の行だけから作られる。
+        assert!(!move_selection_value(&[ExtraRowKind::EnterCreatedDir(
+            true
+        )]));
+        assert!(!enter_created_dir_value(&[ExtraRowKind::MoveSelection(
+            true
+        )]));
     }
 
     /// 圧縮ダイアログの行は「形式 → 圧縮レベル → パスワード → 個別圧縮」の 4 本

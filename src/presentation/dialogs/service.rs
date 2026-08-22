@@ -44,14 +44,18 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
-    /// 新規フォルダー作成ダイアログを表示する（#1412）。
+    /// 新規フォルダー作成ダイアログを表示する（#1412 / #1483）。
     ///
     /// `show_input_dialog` と別の入口にしてあるのは、「選択項目をこのフォルダーへ移動する」
     /// チェックボックスと Shift+Enter を**新規フォルダー作成にだけ**載せるため。共通の入力
     /// ダイアログへ足すと、リネームや展開先の Enter が修飾キーで別物へ化ける余地ができる。
     ///
-    /// `offer_move` が偽ならチェックボックスは出ず、戻り値の 2 つめは常に偽。
-    /// `initially_checked` は専用コマンドから開いたときに真。
+    /// `offer_move` が偽なら移動のチェックボックスは出ず、戻り値の 2 つめは常に偽。
+    /// `move_initially_checked` は専用コマンドから開いたときに真。
+    ///
+    /// 「作成後にこのフォルダーを開く」（#1483）の行は**常に出る**。
+    /// `enter_initially_checked` は前回の選択（設定 `last_create_dir_enter_created`）で、
+    /// 戻り値の 3 つめが確定時のチェック状態。
     #[allow(clippy::too_many_arguments)]
     fn show_create_dir_dialog(
         &self,
@@ -64,8 +68,9 @@ pub trait DialogService: Send + Sync {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
         offer_move: bool,
-        initially_checked: bool,
-    ) -> anyhow::Result<Option<(String, bool)>>;
+        move_initially_checked: bool,
+        enter_initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool, bool)>>;
 
     /// 圧縮ダイアログを表示する（#866 / #1650 / #1454）。アーカイブ名の入力欄に加えて、
     /// 形式選択コンボ・圧縮レベルコンボ・パスワード欄を持つ。
@@ -332,14 +337,22 @@ impl DialogService for WindowsDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
         offer_move: bool,
-        initially_checked: bool,
-    ) -> anyhow::Result<Option<(String, bool)>> {
+        move_initially_checked: bool,
+        enter_initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool, bool)>> {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
             history_manager,
             registered_folder_manager,
         );
-        dialog.show_create_dir(title, history, h_font, offer_move, initially_checked)
+        dialog.show_create_dir(
+            title,
+            history,
+            h_font,
+            offer_move,
+            move_initially_checked,
+            enter_initially_checked,
+        )
     }
 
     fn show_compress_dialog(

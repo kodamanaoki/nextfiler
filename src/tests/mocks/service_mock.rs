@@ -144,8 +144,9 @@ type CompressDialogCall = (String, ArchiveFormat, CompressionLevel);
 type SplitDialogResult = (String, String);
 /// 分割ダイアログへ渡された引数 ＝ (初期名, 初期サイズ, プリセット候補)。
 type SplitDialogCall = (String, String, Vec<String>);
-/// 新規フォルダー作成ダイアログ（#1412）の戻り値 ＝ (入力されたフォルダー名, 移動するか)。
-type CreateDirDialogResult = (String, bool);
+/// 新規フォルダー作成ダイアログ（#1412 / #1483）の戻り値
+/// ＝ (入力されたフォルダー名, 移動するか, 作成後に開くか)。
+type CreateDirDialogResult = (String, bool, bool);
 /// 展開先ダイアログ（#1364）の戻り値 ＝ (入力された展開先, 単一ルートを剥がすか)。
 type ExtractDialogResult = (String, bool);
 
@@ -216,13 +217,14 @@ pub struct MockDialogService {
     /// 分割ダイアログに渡された `(初期名, 初期サイズ, プリセット候補)` の記録。**候補まで
     /// 記録する**のは、プリセットが訳文込みで組み立てられて届くことをテストで確かめるため。
     pub split_calls: Arc<Mutex<Vec<SplitDialogCall>>>,
-    /// 新規フォルダー作成ダイアログ（#1412）の戻り値 `(名前, 選択項目を移動するか)`。
-    /// `None` を積むとキャンセル相当。
+    /// 新規フォルダー作成ダイアログ（#1412 / #1483）の戻り値
+    /// `(名前, 選択項目を移動するか, 作成後に開くか)`。`None` を積むとキャンセル相当。
     pub create_dir_results: Arc<Mutex<VecDeque<Option<CreateDirDialogResult>>>>,
-    /// 新規フォルダー作成ダイアログに渡された `(移動を提示したか, 初期チェック状態)` の記録。
-    /// **提示の有無まで記録する**のは、選択が無いときにチェックボックスを出さないことを
-    /// テストで確かめるため。
-    pub create_dir_calls: Arc<Mutex<Vec<(bool, bool)>>>,
+    /// 新規フォルダー作成ダイアログに渡された
+    /// `(移動を提示したか, 移動の初期チェック状態, 進入の初期チェック状態)` の記録。
+    /// **提示の有無まで記録する**のは、選択が無いときに移動のチェックボックスを出さないことを
+    /// テストで確かめるため。進入の初期値は前回の選択が設定から復元されることの検証用。
+    pub create_dir_calls: Arc<Mutex<Vec<(bool, bool, bool)>>>,
     /// 展開先ダイアログ（#1364）の戻り値 `(展開先, 単一ルートを剥がすか)`。
     /// `None` を積むとキャンセル相当。
     pub extract_results: Arc<Mutex<VecDeque<Option<ExtractDialogResult>>>>,
@@ -275,12 +277,28 @@ impl MockDialogService {
         self.input_results.lock().unwrap().push_back(result);
     }
 
-    /// 新規フォルダー作成ダイアログの戻り値を積む（#1412）。`None` はキャンセル相当。
+    /// 新規フォルダー作成ダイアログの戻り値を**「作成後に開かない」で**積む（#1412）。
+    /// `None` はキャンセル相当。
+    ///
+    /// 進入まで指定したいテストは
+    /// [`push_create_dir_result_entering`](Self::push_create_dir_result_entering) を使う。
+    /// #1483 以前から在るテストが「進入という概念が無かったころ」と同じ書き方で通るように
+    /// してある（`push_compress_result` と同じ作法）——そちらは進入を主題にしていない。
     pub fn push_create_dir_result(&self, result: Option<(&str, bool)>) {
+        self.push_create_dir_result_entering(
+            result.map(|(name, move_selection)| (name, move_selection, false)),
+        );
+    }
+
+    /// 新規フォルダー作成ダイアログの戻り値を
+    /// `(名前, 選択項目を移動するか, 作成後に開くか)` で積む（#1483）。
+    pub fn push_create_dir_result_entering(&self, result: Option<(&str, bool, bool)>) {
         self.create_dir_results
             .lock()
             .unwrap()
-            .push_back(result.map(|(name, move_selection)| (name.to_string(), move_selection)));
+            .push_back(result.map(|(name, move_selection, enter_created)| {
+                (name.to_string(), move_selection, enter_created)
+            }));
     }
 
     /// 圧縮ダイアログの戻り値を**標準レベルで**積む。`None` はキャンセル相当。
@@ -445,18 +463,20 @@ impl DialogService for MockDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
         offer_move: bool,
-        initially_checked: bool,
-    ) -> anyhow::Result<Option<(String, bool)>> {
+        move_initially_checked: bool,
+        enter_initially_checked: bool,
+    ) -> anyhow::Result<Option<(String, bool, bool)>> {
         // タイトルと初期値は入力ダイアログと同じ列へ積む。「ダイアログを開いたか」を見る
         // 既存のテスト（読み取り専用ガード）が `input_calls` を基準にしているため。
         self.input_calls
             .lock()
             .unwrap()
             .push((title.to_string(), String::new()));
-        self.create_dir_calls
-            .lock()
-            .unwrap()
-            .push((offer_move, initially_checked));
+        self.create_dir_calls.lock().unwrap().push((
+            offer_move,
+            move_initially_checked,
+            enter_initially_checked,
+        ));
         let result = self
             .create_dir_results
             .lock()
@@ -464,7 +484,10 @@ impl DialogService for MockDialogService {
             .pop_front()
             .flatten();
         // 移動を提示していないのにチェックが真で返る組み合わせは実物では起こらない。
-        Ok(result.map(|(name, move_selection)| (name, move_selection && offer_move)))
+        // 進入の行は常に出るので、こちらは積まれた値をそのまま返す。
+        Ok(result.map(|(name, move_selection, enter_created)| {
+            (name, move_selection && offer_move, enter_created)
+        }))
     }
 
     fn show_compress_dialog(
@@ -710,5 +733,51 @@ impl DialogService for MockDialogService {
             .unwrap()
             .pop_front()
             .unwrap_or((None, false))
+    }
+}
+
+/// 投入された列挙要求のパスをチャネルへ流す `ListDirectoryNotifier`（#977）。
+///
+/// `ListDirCompletion` は成功・失敗・キャンセルのいずれでも必ず 1 回届くので、
+/// `MockFileSystem` に実体の無いドライブでも「どこへナビゲートしようとしたか」を観測できる。
+/// 「遷移したか」を直に見られる唯一の観測点なので、ナビゲーションの結線を確かめるテストは
+/// 場所を問わずここを使う（#1483 で 2 つ目の利用者ができたため共有モックへ移した）。
+pub struct CapturingListNotifier {
+    tx: Mutex<std::sync::mpsc::Sender<crate::domain::virtual_path::VirtualPath>>,
+}
+
+impl CapturingListNotifier {
+    pub fn new(tx: std::sync::mpsc::Sender<crate::domain::virtual_path::VirtualPath>) -> Self {
+        Self { tx: Mutex::new(tx) }
+    }
+}
+
+impl crate::application::job_manager::ListDirectoryNotifier for CapturingListNotifier {
+    fn notify_list_complete(&self, completion: crate::application::job_manager::ListDirCompletion) {
+        let _ = self.tx.lock().unwrap().send(completion.path);
+    }
+}
+
+/// [`CapturingListNotifier`] にペイン番号を添えたもの（#1393）。2 ペインが同時に動くコマンドで
+/// 「どのペインがどのパスへ行ったか」を観測する。
+pub struct PaneCapturingListNotifier {
+    tx: Mutex<std::sync::mpsc::Sender<(usize, crate::domain::virtual_path::VirtualPath)>>,
+}
+
+impl PaneCapturingListNotifier {
+    pub fn new(
+        tx: std::sync::mpsc::Sender<(usize, crate::domain::virtual_path::VirtualPath)>,
+    ) -> Self {
+        Self { tx: Mutex::new(tx) }
+    }
+}
+
+impl crate::application::job_manager::ListDirectoryNotifier for PaneCapturingListNotifier {
+    fn notify_list_complete(&self, completion: crate::application::job_manager::ListDirCompletion) {
+        let _ = self
+            .tx
+            .lock()
+            .unwrap()
+            .send((completion.pane_index, completion.path));
     }
 }

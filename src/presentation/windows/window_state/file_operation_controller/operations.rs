@@ -17,7 +17,7 @@ use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, Selecte
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::{
-    FrozenDragSource, PendingMoveIntoNewDir, PendingPasteMove, WindowState,
+    FrozenDragSource, PendingEnterCreatedDir, PendingMoveIntoNewDir, PendingPasteMove, WindowState,
 };
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
@@ -553,8 +553,15 @@ impl FileOperationController {
         // ルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）ので、
         // 素の作成のたびに起こしてよいものではない。実際の解決はダイアログの後。
         let offer_move = Self::can_offer_move_into_new_dir(state);
+        // 「作成後にこのフォルダーを開く」の初期値は前回の選択（#1483）。設定の読み書きは
+        // UI スレッドから行う規約（展開の `last_extract_skip_single_root` と同じ作法）。
+        let entered_last_time = state
+            .services
+            .config_repository
+            .as_ref()
+            .is_some_and(|repo| repo.load().last_create_dir_enter_created());
 
-        let Some((new_name, move_selection)) = ctx
+        let Some((new_name, move_selection, enter_created)) = ctx
             .dialog_service
             .show_create_dir_dialog(
                 window,
@@ -565,6 +572,7 @@ impl FileOperationController {
                 ctx.registered_folder_manager,
                 offer_move,
                 prefer_move && offer_move,
+                entered_last_time,
             )
             .unwrap_or_else(|e| {
                 log::error!("show_create_dir_dialog failed: {}", e);
@@ -574,6 +582,18 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
+
+        // 次回の初期値として記憶する（#1483）。変わったときだけ書くのは、`K` を押すたびに
+        // 設定ファイルを書き換えないため（展開と同じ）。
+        if enter_created != entered_last_time
+            && let Some(repo) = state.services.config_repository.as_ref()
+        {
+            let mut config = repo.load();
+            config.last_create_dir_enter_created = Some(enter_created);
+            if let Err(e) = repo.save(&config) {
+                log::warn!("新規フォルダー作成オプションの保存に失敗: {e}");
+            }
+        }
 
         // 移動の材料はここで揃える。**作成は必ず行う**——材料が揃わなくてもフォルダーを
         // 作らずに戻ると、利用者が打った名前ごと捨てることになる（部分失敗を自動で巻き戻さない
@@ -591,7 +611,57 @@ impl FileOperationController {
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
+        // 進入は移動と違って**材料を揃える必要が無い**（門番も要らない——作ったばかりの
+        // フォルダーは必ず開ける）。控えるのは「どのペインの、どこに作ったか」だけで、
+        // 実際の遷移先は完了通知が運ぶ実パスから組み立てる（#1483）。
+        if let (Some(job_id), true) = (job_id, enter_created) {
+            state.ui.pending_enter_created_dir.insert(
+                job_id,
+                PendingEnterCreatedDir {
+                    pane_index: active_idx,
+                    parent: current,
+                    name: new_name,
+                },
+            );
+        }
         LayoutController::restore_focus(state);
+    }
+
+    /// 作成したフォルダーをそのまま開く（#1483）。
+    ///
+    /// 開くのは**完了通知が運ぶ実際に作られた場所**。合成した `{親}/{名前}` を使わないのは
+    /// [`move_into_created_dir`](Self::move_into_created_dir) と同じ理由で、ローカルでは
+    /// 正規化前のパス、id ベースのクラウド（Google Drive / Box）では存在しない id になるため。
+    ///
+    /// **そのペインのアクティブタブが作成先にまだ居るときだけ開く。** 作成はジョブなので、
+    /// クラウドでは完了までに数百 ms〜数秒かかる。その間にフォルダーを移ったりタブを切り替えたり
+    /// していたら、`K` を押した覚えのないタブを別のフォルダーへ飛ばすことになる。見るのは
+    /// **場所であってタブの同一性ではない**ので、同じ場所を開く別のタブへ切り替えていた場合は
+    /// そちらが開く。
+    pub(super) fn enter_created_dir(
+        state: &mut WindowState,
+        window: HWND,
+        pending: PendingEnterCreatedDir,
+        created: Option<PathBuf>,
+    ) {
+        let Some(created) = created else {
+            // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
+            // クラウドで存在しない場所を開きにいくので、進入はしない。
+            log::error!("作成は成功したが生成物のパスが完了通知に無い（進入を中止）");
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get(pending.pane_index) else {
+            return;
+        };
+        if pane.get_current_path().to_canonical_url() != pending.parent.to_canonical_url() {
+            // 作成を投入した後にフォルダーかタブが動いた。黙って留まる——「進入しなかった」
+            // ことは画面がそのままであることで伝わるので、トーストは出さない。
+            return;
+        }
+        let target = pending
+            .parent
+            .child_for_listing_item(&created.to_string_lossy(), &pending.name);
+        NavigationController::navigate_to_path(state, window, pending.pane_index, target, None);
     }
 
     /// 「選択項目をこのフォルダーへ移動する」を提示してよいか（#1412）。

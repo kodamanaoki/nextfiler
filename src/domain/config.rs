@@ -338,6 +338,14 @@ pub struct AppConfig {
     /// 剥がせる書庫かどうかの判定は書庫を開いた側が持つので、ここに入るのは意思だけである。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_extract_skip_single_root: Option<bool>,
+    /// 新規フォルダー作成で前回チェックが入っていたか——「作成後にこのフォルダーを開く」
+    /// （#1483）。`None` は既定（＝開かない＝従来の挙動）。
+    ///
+    /// 覚えるのは**利用者がダイアログで選んだ値**で、`last_extract_skip_single_root` と同じ扱い。
+    /// 1 回きりのチェックでは「作ってすぐその中で作業を始める」流れが 1 手も短くならないので、
+    /// この行は記憶する側に置く。設定ダイアログには出さない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_create_dir_enter_created: Option<bool>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -656,6 +664,12 @@ impl AppConfig {
     /// 展開ダイアログの「単一フォルダーの階層を作らない」の初期状態（#1364）。未設定は偽。
     pub fn last_extract_skip_single_root(&self) -> bool {
         self.last_extract_skip_single_root.unwrap_or(false)
+    }
+
+    /// 新規フォルダー作成ダイアログの「作成後にこのフォルダーを開く」の初期状態（#1483）。
+    /// 未設定は偽（＝作った場所に留まる。従来どおり）。
+    pub fn last_create_dir_enter_created(&self) -> bool {
+        self.last_create_dir_enter_created.unwrap_or(false)
     }
 
     /// 前回の更新チェック時刻（RFC 3339）。未チェックなら `None`。
@@ -1730,6 +1744,32 @@ new_tab_find_existing = "{value}"
             let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
             assert_eq!(
                 loaded.last_extract_skip_single_root(),
+                value,
+                "{value} が TOML を往復しない"
+            );
+        }
+    }
+
+    /// 作成後にフォルダーを開くか（#1483）が TOML を往復し、**未設定は偽**。
+    ///
+    /// 既定を偽にしてあるのは従来の挙動がそちらだから。ここが真へ倒れると、設定を触っていない
+    /// 利用者の `K` が、名前を打っただけのつもりで別のフォルダーへ移動してしまう。
+    #[test]
+    fn test_last_create_dir_enter_created_roundtrip() {
+        assert!(
+            !AppConfig::default().last_create_dir_enter_created(),
+            "未設定は「開かない」（従来どおり）"
+        );
+
+        for value in [true, false] {
+            let config = AppConfig {
+                last_create_dir_enter_created: Some(value),
+                ..Default::default()
+            };
+            let toml_str = toml::to_string(&config).expect("serialize");
+            let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+            assert_eq!(
+                loaded.last_create_dir_enter_created(),
                 value,
                 "{value} が TOML を往復しない"
             );
