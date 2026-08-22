@@ -2434,10 +2434,23 @@ mod tests {
     ///
     /// 初期値は前回の選択から作られ、確定した値が保存され、同じ値がジョブを通って
     /// `extract_items` の指定として届く——どれか 1 つでも欠けると、チェックは見えているのに
-    /// 何も変わらない（あるいは毎回外れている）という形になる。**初期値と確定値をわざと
-    /// ずらす**のは、揃えるとどちらを運んでいても緑になるためである。
+    /// 何も変わらない（あるいは毎回外れている）という形になる。
+    ///
+    /// **初期値と確定値をわざとずらし、しかも両方向を回す。** 揃えるとどちらを運んでいても
+    /// 緑になり、片方向だけだと「常に偽」「常に真」と書いた実装がその向きで通ってしまう
+    /// （最初にこのテストを 1 方向で書いたとき、実際に「初期値を config から引かない」変異が
+    /// 生き残った）。
     #[test]
     fn extract_remembers_the_single_root_choice_and_sends_it_to_the_filesystem() {
+        for remembered in [false, true] {
+            // 前回の選択と、今回ダイアログで確定する値は必ず逆にする。
+            let chosen = !remembered;
+            extract_carries_the_single_root_choice(remembered, chosen);
+        }
+    }
+
+    /// [`extract_remembers_the_single_root_choice_and_sends_it_to_the_filesystem`] の 1 方向ぶん。
+    fn extract_carries_the_single_root_choice(remembered: bool, chosen: bool) {
         use crate::application::job_manager::file_op;
         use crate::domain::archive_format::ExtractOptions;
         use crate::domain::config::ConfigStore;
@@ -2447,11 +2460,11 @@ mod tests {
         let (mut state, dialog_service, fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
 
-        // 前回はチェックを外していた、という状態から始める。
+        // 前回の選択（`remembered`）から始める。
         let config_store = Arc::new(RecordingConfigStore::new());
         {
             let mut config = config_store.load();
-            config.last_extract_skip_single_root = Some(false);
+            config.last_extract_skip_single_root = Some(remembered);
             config_store.save(&config).unwrap();
         }
         state.services.config_repository = Some(config_store.clone());
@@ -2466,8 +2479,8 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("data.zip", "C:\\data.zip"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // 今回はチェックを入れて確定した。
-        dialog_service.push_extract_result(Some(("C:\\out", true)));
+        // 今回はその逆で確定した。
+        dialog_service.push_extract_result(Some(("C:\\out", chosen)));
 
         FileOperationController::handle_extract_paths(&mut state, window);
 
@@ -2479,12 +2492,13 @@ mod tests {
                 .iter()
                 .map(|(_, checked)| *checked)
                 .collect::<Vec<_>>(),
-            vec![false],
-            "チェックの初期値は前回の選択から作られるべき"
+            vec![remembered],
+            "チェックの初期値は前回の選択（{remembered}）から作られるべき"
         );
-        assert!(
+        assert_eq!(
             config_store.load().last_extract_skip_single_root(),
-            "確定した選択が次回のために保存されるべき"
+            chosen,
+            "確定した選択（{chosen}）が次回のために保存されるべき"
         );
 
         notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
@@ -2495,9 +2509,9 @@ mod tests {
                 assert_eq!(
                     *options,
                     ExtractOptions {
-                        skip_single_root: true
+                        skip_single_root: chosen
                     },
-                    "ダイアログで入れたチェックが FS まで届くべき"
+                    "ダイアログで決めたチェック（{chosen}）が FS まで届くべき"
                 );
             }
             other => panic!("展開が 1 回だけ届くはず: {other:?}"),
