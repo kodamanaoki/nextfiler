@@ -232,6 +232,8 @@ pub(crate) async fn create_upload_session(
 ///    [`account_root_display_name`] を通して綴りを 1 つに揃える。**頭がアカウントのルート
 ///    とは限らない**（ごみ箱 = id `1`。#1821）が、そのときは Box が返した名前をそのまま置く
 ///    ——`None` は「所在＝起点そのもの」で塞がっており、揃える相手のアプリ側の綴りも無い。
+///    名前が空の頭は id で代替する。空文字の頭は絶対所在を相対所在へ落としてしまい、
+///    同じ「起点そのもの」の嘘へ回り込むため。
 /// 2. **相対のまま渡すと階層再現コピーが宛先に作ってしまう。** 相対所在は表示専用ではなく、
 ///    階層再現コピー / 移動（#1645）が宛先の下に切るサブフォルダーの列そのもの
 ///    （`TransferSource::with_rel_dir`）。ルートから始まる絶対チェーンを相対として渡すと、
@@ -251,11 +253,17 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
         Some(i) => RelativeLocation::new(names_from(i + 1), CLOUD_LOCATION_SEPARATOR),
         None => {
             let head = entries.first()?;
-            RelativeLocation::absolute(
-                account_root_display_name(head).unwrap_or(&head.name),
-                names_from(1),
-                CLOUD_LOCATION_SEPARATOR,
-            )
+            let head_name = match account_root_display_name(head) {
+                Some(app_name) => app_name,
+                // 空文字を渡すと [`RelativeLocation::absolute`] は**相対所在へ落ちる**
+                // （`new` と同じ扱い）。頭より下が無ければそのまま `None`＝「所在は起点
+                // そのもの」に化けるので、綴りが違うどころではない嘘になる（#1819）。
+                // `name` は `#[serde(default)]` なので応答が欠けば空になりうる。名乗れない
+                // ときは id を出して、**絶対所在であること**だけは保つ。
+                None if head.name.is_empty() => head.id.as_str(),
+                None => head.name.as_str(),
+            };
+            RelativeLocation::absolute(head_name, names_from(1), CLOUD_LOCATION_SEPARATOR)
         }
     }
 }

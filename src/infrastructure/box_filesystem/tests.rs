@@ -1420,6 +1420,51 @@ fn search_location_keeps_box_own_name_for_pseudo_roots_other_than_the_account_ro
     );
 }
 
+/// 名前を持たない頭でも**絶対所在のまま**保つ（#1821）。
+///
+/// `BoxParent::name` は `#[serde(default)]` なので、応答が欠ければ空文字になる。空文字を
+/// [`RelativeLocation::absolute`] へ渡すと `root` が `None` になり——つまり**相対所在へ落ち**、
+/// 頭より下が無ければ所在ごと `None`（＝「所在は検索起点そのもの」）に化ける。起点の配下に
+/// ない項目にそれを返すのは、綴りが違うより悪い（#1819）。
+#[test]
+fn search_location_falls_back_to_the_id_when_the_head_has_no_name() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "3", "name": "orphan.txt",
+                  "path_collection": {"total_count": 1, "entries": [{"id": "1"}]}}
+               ], "total_count": 1, "offset": 0}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    let item = sink.items.first().expect("1 件返る");
+    let rel = item
+        .relative_dir
+        .as_ref()
+        .expect("所在は `None`（＝起点そのもの）へ倒さない");
+    assert_eq!(
+        rel.root(),
+        Some("1"),
+        "名乗れない頭は id で代替してでも絶対所在のまま保つ"
+    );
+}
+
 /// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
 #[test]
 fn search_capability_requires_a_needle() {
