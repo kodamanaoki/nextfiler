@@ -526,6 +526,8 @@ op-compress-separate = Create a separate archive for each selected item (named a
 op-extract-title = Extract
 # Checkbox in the new folder dialog (#1412). Shown only when something is selected.
 op-create-dir-move-selection = Move the selected items into it
+# Checkbox in the new folder dialog (#1483). Always shown, selection or not.
+op-create-dir-enter-created = Open the new folder after creating it
 # Checkbox in the extract destination dialog (#1364). Shown for whole-archive extraction only.
 op-extract-skip-single-root = Skip the top folder if the archive contains only one
 

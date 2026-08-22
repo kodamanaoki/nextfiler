@@ -5,7 +5,7 @@ use super::view::ViewHandler;
 use crate::application::folder_compare::{CompareCriteria, ItemDiff};
 use crate::application::folder_sync::{SyncEntry, SyncMode, SyncPlan, SyncScan};
 use crate::application::item_model::FileItemModel;
-use crate::application::job_manager::{JobManager, ListDirCompletion, ListDirectoryNotifier};
+use crate::application::job_manager::{JobManager, ListDirectoryNotifier};
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
@@ -13,41 +13,14 @@ use crate::presentation::components::menu;
 use crate::presentation::components::specs::{DriveBarOperation, ListViewOperation};
 
 use crate::presentation::windows::window_state::{FolderSyncController, PendingSync, WindowState};
-use crate::tests::mocks::{CallLog, MockDialogService, MockFactory, MockFileSystem, MockToolbar};
+use crate::tests::mocks::{
+    CallLog, CapturingListNotifier, MockDialogService, MockFactory, MockFileSystem, MockToolbar,
+    PaneCapturingListNotifier,
+};
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LRESULT};
-
-/// 投入された列挙要求のパスをチャネルへ流す `ListDirectoryNotifier`（#977）。
-///
-/// `ListDirCompletion` は成功・失敗・キャンセルのいずれでも必ず 1 回届くので、
-/// `MockFileSystem` に実体の無いドライブでも「どこへナビゲートしようとしたか」を観測できる。
-struct CapturingListNotifier {
-    tx: Mutex<mpsc::Sender<VirtualPath>>,
-}
-
-impl ListDirectoryNotifier for CapturingListNotifier {
-    fn notify_list_complete(&self, completion: ListDirCompletion) {
-        let _ = self.tx.lock().unwrap().send(completion.path);
-    }
-}
-
-/// [`CapturingListNotifier`] にペイン番号を添えたもの（#1393）。2 ペインが同時に動くコマンドで
-/// 「どのペインがどのパスへ行ったか」を観測する。
-struct PaneCapturingListNotifier {
-    tx: Mutex<mpsc::Sender<(usize, VirtualPath)>>,
-}
-
-impl ListDirectoryNotifier for PaneCapturingListNotifier {
-    fn notify_list_complete(&self, completion: ListDirCompletion) {
-        let _ = self
-            .tx
-            .lock()
-            .unwrap()
-            .send((completion.pane_index, completion.path));
-    }
-}
 
 struct TestSetup {
     state: WindowState,
@@ -220,10 +193,7 @@ impl TestSetup {
         notifier: Arc<crate::tests::mocks::CapturingFileOperationNotifier>,
     ) -> mpsc::Receiver<VirtualPath> {
         let (tx, rx) = mpsc::channel();
-        self.attach_job_manager_listing(
-            notifier,
-            Arc::new(CapturingListNotifier { tx: Mutex::new(tx) }),
-        );
+        self.attach_job_manager_listing(notifier, Arc::new(CapturingListNotifier::new(tx)));
         rx
     }
 
@@ -236,7 +206,7 @@ impl TestSetup {
         let (tx, rx) = mpsc::channel();
         self.attach_job_manager_listing(
             Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new()),
-            Arc::new(PaneCapturingListNotifier { tx: Mutex::new(tx) }),
+            Arc::new(PaneCapturingListNotifier::new(tx)),
         );
         rx
     }

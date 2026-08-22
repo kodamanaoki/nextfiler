@@ -93,6 +93,18 @@ impl FileOperationController {
             (p, created)
         });
 
+        // 新規フォルダー作成に続く進入（#1483）。生成物のパスが要る理由も、`transfer_undo` を
+        // 消費される前に読む理由も、遷移を末尾まで遅らせる理由も 1 つ上と同じ。移動と違って
+        // **どちらか片方だけでも両方でも成立する**——両方なら移動を投入してからそのフォルダーへ
+        // 入る（中で移動の完了を見る形になる）。
+        let enter_created_dir = state.ui.pending_enter_created_dir.remove(&job_id).map(|p| {
+            let created = transfer_undo
+                .as_ref()
+                .and_then(|i| i.items.first())
+                .map(|(_, created)| created.clone());
+            (p, created)
+        });
+
         // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
         // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
         // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
@@ -185,6 +197,15 @@ impl FileOperationController {
             && result.is_ok()
         {
             Self::move_into_created_dir(state, window, pending, created);
+        }
+
+        // 作成に成功したときだけ、そのフォルダーを開く（#1483）。移動の**後**に行う——
+        // 両方選ばれていたとき、`submit_transfer` が読む選択・進捗ラベルはまだ作成元の
+        // フォルダーのものであるべきで、先に遷移するとその足元が動く。
+        if let Some((pending, created)) = enter_created_dir
+            && result.is_ok()
+        {
+            Self::enter_created_dir(state, window, pending, created);
         }
     }
 
@@ -444,7 +465,7 @@ mod tests {
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use crate::tests::mocks::service_mock::MockDialogService;
     use crate::tests::mocks::ui_mock::MockViewFactory;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn progress_info(
@@ -738,6 +759,7 @@ mod tests {
             pending_paste_move: Default::default(),
             pending_paste_temp: Default::default(),
             pending_move_into_new_dir: Default::default(),
+            pending_enter_created_dir: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
@@ -1176,6 +1198,24 @@ mod tests {
         (state, dialog_service)
     }
 
+    /// 新規フォルダー作成ダイアログの呼び出し記録から、**移動の行に関する分だけ**を取り出す
+    /// `(移動を提示したか, 移動の初期チェック状態)`。
+    ///
+    /// 進入の行（#1483）は選択と無関係に常に出るので、移動の提示規則を見るテストがその値まで
+    /// 引き受けると主題がぼやける。進入の初期値は
+    /// [`create_dir_remembers_whether_to_enter_the_new_folder`] が別に見る。
+    fn move_checkbox_calls(
+        dialog_service: &crate::tests::mocks::service_mock::MockDialogService,
+    ) -> Vec<(bool, bool)> {
+        dialog_service
+            .create_dir_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(offer_move, move_checked, _enter_checked)| (*offer_move, *move_checked))
+            .collect()
+    }
+
     /// 「選択項目をこのフォルダーへ移動する」を提示するのは、**一覧にフォーカスがあり選択が
     /// あるとき**だけ（#1412）。専用コマンドから開いたときは最初からチェックが入る。
     ///
@@ -1190,19 +1230,13 @@ mod tests {
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
         FileOperationController::handle_create_dir(&mut state, window);
-        assert_eq!(
-            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
-            [(true, false)]
-        );
+        assert_eq!(move_checkbox_calls(&dialog_service), [(true, false)]);
 
         // 専用コマンド（#1340 の提案）→ 最初からチェックが入る。
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
         FileOperationController::handle_create_dir_with_selection(&mut state, window);
-        assert_eq!(
-            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
-            [(true, true)]
-        );
+        assert_eq!(move_checkbox_calls(&dialog_service), [(true, true)]);
 
         // ツリーにフォーカス → 提示しない（専用コマンドから開いてもチェックは入らない）。
         // **ツリー側にも実際にノードを選ばせる**——ここを空のままにすると「対象が無いから
@@ -1217,20 +1251,14 @@ mod tests {
         );
         dialog_service.push_create_dir_result(None);
         FileOperationController::handle_create_dir_with_selection(&mut state, window);
-        assert_eq!(
-            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
-            [(false, false)]
-        );
+        assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
 
         // 選択が空 → 提示しない。
         let (mut state, dialog_service, _fs) = setup_test_state();
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         dialog_service.push_create_dir_result(None);
         FileOperationController::handle_create_dir(&mut state, window);
-        assert_eq!(
-            dialog_service.create_dir_calls.lock().unwrap().as_slice(),
-            [(false, false)]
-        );
+        assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
     }
 
     /// チェックボックスを出す規則は、メニューの可否（`needs_writable_and_list_target`）と
@@ -1460,6 +1488,310 @@ mod tests {
             state.ui.processing_tasks_count, 1,
             "作成そのものは投入されるべき"
         );
+    }
+
+    /// 「作成後にこのフォルダーを開く」（#1483）まわりのテスト。
+    ///
+    /// 進入は移動（#1412）と同じ完了通知に相乗りするので、**両方が独立して働くこと**まで
+    /// ここで押さえる。
+    mod entering_the_created_folder {
+        use super::*;
+        use crate::application::job_manager::{JobId, JobManager};
+        use crate::domain::config::ConfigStore;
+        use crate::domain::virtual_path::VirtualPath;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use crate::tests::mocks::CapturingListNotifier;
+        use std::sync::mpsc;
+
+        /// 完了通知が運ぶ「実際に作られた場所」。**入力した名前から合成できない綴り**にして
+        /// あるのが要点——`{親}/{名前}` を組み立てる実装だとここで落ちる。
+        const REPORTED: &str = "C:\\actually-created";
+        const TYPED_NAME: &str = "newdir";
+
+        /// 列挙要求のパスを観測できる `JobManager` を据える。
+        ///
+        /// 「遷移したか」はここでしか見られない——`prepare_set_path` は現在パスを書き換えず、
+        /// 列挙の完了を待って初めて確定するため、状態を覗いても遷移は現れない。
+        fn attach_capturing_job_manager(state: &mut WindowState) -> mpsc::Receiver<VirtualPath> {
+            let (tx, rx) = mpsc::channel();
+            state.services.job_manager = Some(JobManager::new_with_ui_delegate(
+                state.services.file_operation_notifier.clone(),
+                Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+                Arc::new(CapturingListNotifier::new(tx)),
+                Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+                Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+                Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+                Arc::new(crate::application::job_manager::NoopPreviewReadyNotifier),
+                Arc::new(crate::application::job_manager::NoopShortcutResolvedNotifier),
+                Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
+                Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
+            ));
+            rx
+        }
+
+        /// 投入された作成ジョブの `JobId`。控えの有無に依らず引けるよう履歴側から取る
+        /// （進入も移動も選ばなかった対照ケースでも同じ形で書けるようにするため）。
+        fn submitted_job(state: &WindowState) -> JobId {
+            *state
+                .ui
+                .undo
+                .pending
+                .keys()
+                .next()
+                .expect("作成ジョブが投入されていない")
+        }
+
+        /// 届いた列挙要求をすべて集める。
+        ///
+        /// **送り手を落としてから読み切る**のが要点。`JobManager` を捨てると、走っている列挙が
+        /// 終わり次第チャネルが閉じるので、「もう来ない」を固定の待ちに頼らず確定できる
+        /// （#1689——秒数で切る締切は、書き手の意図と関係なく負荷試験になってしまう）。
+        fn drain(state: &mut WindowState, rx: &mpsc::Receiver<VirtualPath>) -> Vec<VirtualPath> {
+            state.services.job_manager = None;
+            rx.iter().collect()
+        }
+
+        fn complete_create(
+            state: &mut WindowState,
+            job_id: JobId,
+            reported: Option<&str>,
+            succeeded: bool,
+        ) {
+            FileOperationController::handle_file_op_complete(
+                state,
+                HWND(std::ptr::null_mut()),
+                CompletePayload {
+                    job_id,
+                    op_type: crate::application::job_manager::file_op::CREATE_DIR,
+                    result: if succeeded {
+                        Ok(())
+                    } else {
+                        Err(AppError::Unknown("already exists".to_string().into()))
+                    },
+                    transfer_undo: reported.map(|created| {
+                        crate::application::job_manager::TransferUndoInfo {
+                            items: vec![(PathBuf::from("C:\\"), PathBuf::from(created))],
+                            clean: true,
+                            overwrote: false,
+                            move_source_retained: false,
+                            changed_any: false,
+                            deleted_paths: Vec::new(),
+                        }
+                    }),
+                },
+            );
+        }
+
+        /// ダイアログで確定 → 作成完了、までを走らせ、投入された列挙要求のパスを集める。
+        fn run_create(
+            move_selection: bool,
+            enter_created: bool,
+            reported: Option<&str>,
+            succeeded: bool,
+        ) -> (WindowState, Vec<VirtualPath>) {
+            let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+            let listings = attach_capturing_job_manager(&mut state);
+            dialog_service.push_create_dir_result_entering(Some((
+                TYPED_NAME,
+                move_selection,
+                enter_created,
+            )));
+
+            FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+            let job_id = submitted_job(&state);
+            complete_create(&mut state, job_id, reported, succeeded);
+
+            let seen = drain(&mut state, &listings);
+            (state, seen)
+        }
+
+        /// 作成完了は全ペインの再列挙も起こすので、**「その中に在るか」**で見る（件数では見ない）。
+        fn entered(listings: &[VirtualPath]) -> bool {
+            listings
+                .iter()
+                .any(|p| p.to_path_buf() == Path::new(REPORTED))
+        }
+
+        /// 合成した `{親}/{名前}` へ行っていないこと。
+        fn used_synthesized_path(listings: &[VirtualPath]) -> bool {
+            listings
+                .iter()
+                .any(|p| p.to_path_buf() == PathBuf::from("C:\\").join(TYPED_NAME))
+        }
+
+        /// チェックを入れて確定すると、**完了通知が運ぶ実パス**へ遷移する（#1483）。
+        ///
+        /// 合成した `{親}/{名前}` を使うと、ローカルでは正規化前のパス、ID ベースのクラウドでは
+        /// 存在しない ID を開きにいく（`WritableFileSystem::create_dir` の規約）。ここでは FS が
+        /// 入力と**違う**パスを返した体で、そちらが遷移先になることを見る。
+        #[test]
+        fn entering_navigates_to_the_path_the_filesystem_reported() {
+            let (state, listings) = run_create(false, true, Some(REPORTED), true);
+            assert!(
+                entered(&listings),
+                "報告された実パスへ遷移していない: {listings:?}"
+            );
+            assert!(
+                !used_synthesized_path(&listings),
+                "合成した {{親}}/{{名前}} へ遷移してはいけない"
+            );
+            assert!(
+                state.ui.pending_enter_created_dir.is_empty(),
+                "控えは結末に関わらず取り除く"
+            );
+        }
+
+        /// チェックを入れなければ遷移しない（対照）。
+        #[test]
+        fn leaving_the_box_unchecked_stays_put() {
+            let (state, listings) = run_create(false, false, Some(REPORTED), true);
+            assert!(
+                state.ui.pending_enter_created_dir.is_empty(),
+                "チェックしていないのに控えが積まれた"
+            );
+            assert!(
+                !entered(&listings),
+                "チェックしていないのに遷移した: {listings:?}"
+            );
+        }
+
+        /// 作成が失敗したら遷移しない。控えは取り除く。
+        #[test]
+        fn a_failed_create_does_not_enter() {
+            let (state, listings) = run_create(false, true, None, false);
+            assert!(state.ui.pending_enter_created_dir.is_empty());
+            assert!(!entered(&listings), "作成が失敗したのに遷移した");
+        }
+
+        /// 成功したのに生成物のパスが載っていなければ遷移しない（#1412 の move と同じ判断）。
+        /// 合成パスで代用すると ID ベースのクラウドで存在しない場所を開きにいく。
+        #[test]
+        fn a_created_dir_without_a_reported_path_does_not_enter() {
+            let (_state, listings) = run_create(false, true, None, true);
+            assert!(!entered(&listings));
+            assert!(
+                !used_synthesized_path(&listings),
+                "実パスが無いときに合成パスで代用してはいけない"
+            );
+        }
+
+        /// 作成を投入したあとにタブが別の場所へ移っていたら、そのペインを引きずらない（#1483）。
+        ///
+        /// 作成はジョブなので、クラウドでは完了までに数百 ms〜数秒かかる。その間にタブを
+        /// 切り替えた利用者にとって、`K` を押した覚えのないタブが数秒後に飛ぶのは事故である。
+        #[test]
+        fn a_pane_that_moved_away_is_not_dragged_into_the_new_folder() {
+            let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+            let listings = attach_capturing_job_manager(&mut state);
+            dialog_service.push_create_dir_result_entering(Some((TYPED_NAME, false, true)));
+            FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+            let job_id = submitted_job(&state);
+            assert!(
+                !state.ui.pending_enter_created_dir.is_empty(),
+                "控えが無ければ「動いたから行かない」の検査にならない"
+            );
+
+            // 完了が届く前に別のフォルダーへ移った。
+            state.ui.pane_manager.panes[0]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(
+                    "C:\\elsewhere",
+                )));
+
+            complete_create(&mut state, job_id, Some(REPORTED), true);
+
+            assert!(state.ui.pending_enter_created_dir.is_empty());
+            let listings = drain(&mut state, &listings);
+            assert!(
+                !entered(&listings),
+                "作成した場所から離れているのに引き戻された: {listings:?}"
+            );
+        }
+
+        /// 移動（#1412）と進入（#1483）は独立に働き、両方選べば両方起きる。
+        #[test]
+        fn moving_and_entering_can_both_happen() {
+            use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+            let (state, listings) = run_create(true, true, Some(REPORTED), true);
+
+            let transfer = state
+                .ui
+                .undo
+                .pending
+                .values()
+                .find_map(|ctx| match ctx {
+                    JobHistoryContext::ForwardTransfer(pt) => Some(pt),
+                    _ => None,
+                })
+                .expect("move が投入されていない");
+            assert_eq!(transfer.dest_dir, PathBuf::from(REPORTED));
+            assert!(entered(&listings), "移動と一緒に進入も起きるべき");
+        }
+
+        /// チェックの初期値は前回の選択から作られ、確定した値が次回のために保存される（#1483）。
+        ///
+        /// **両方向を回す**のが要点。片方向だけだと「初期値を設定から引かない」「常に偽/真」と
+        /// 書いた実装がその向きで通ってしまう（#1364 の同型テストで実際に変異が生き残った）。
+        #[test]
+        fn create_dir_remembers_whether_to_enter_the_new_folder() {
+            for remembered in [false, true] {
+                // 前回の選択と、今回ダイアログで確定する値は必ず逆にする。
+                let chosen = !remembered;
+
+                let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+                let config_store = Arc::new(RecordingConfigStore::new());
+                {
+                    let mut config = config_store.load();
+                    config.last_create_dir_enter_created = Some(remembered);
+                    config_store.save(&config).unwrap();
+                }
+                state.services.config_repository = Some(config_store.clone());
+
+                dialog_service.push_create_dir_result_entering(Some((TYPED_NAME, false, chosen)));
+                FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+
+                assert_eq!(
+                    dialog_service
+                        .create_dir_calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(_, _, enter_checked)| *enter_checked)
+                        .collect::<Vec<_>>(),
+                    vec![remembered],
+                    "チェックの初期値は前回の選択（{remembered}）から作られるべき"
+                );
+                assert_eq!(
+                    config_store.load().last_create_dir_enter_created(),
+                    chosen,
+                    "確定した選択（{chosen}）が次回のために保存されるべき"
+                );
+            }
+        }
+
+        /// キャンセルでは何も覚えない（#1483）。打ちかけのチェックで設定を書き換えない。
+        #[test]
+        fn cancelling_the_dialog_remembers_nothing() {
+            let (mut state, dialog_service) = pane_with_selection_for_create_dir();
+            let config_store = Arc::new(RecordingConfigStore::new());
+            {
+                let mut config = config_store.load();
+                config.last_create_dir_enter_created = Some(true);
+                config_store.save(&config).unwrap();
+            }
+            state.services.config_repository = Some(config_store.clone());
+            dialog_service.push_create_dir_result(None);
+
+            FileOperationController::handle_create_dir(&mut state, HWND(std::ptr::null_mut()));
+
+            assert!(
+                config_store.load().last_create_dir_enter_created(),
+                "キャンセルしたのに設定が書き換わった"
+            );
+            assert!(state.ui.pending_enter_created_dir.is_empty());
+        }
     }
 
     #[test]

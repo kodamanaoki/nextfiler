@@ -71,6 +71,26 @@ pub struct PendingMoveIntoNewDir {
     pub src_listing: crate::domain::virtual_path::VirtualPath,
 }
 
+/// 新規フォルダー作成に続けて行う進入（#1483）1 件分の材料。
+///
+/// 宛先を持たないのは [`PendingMoveIntoNewDir`] と同じ理由——作られた場所は投入時には
+/// 分からないので、完了通知が運ぶ実パスと `parent` / `name` から
+/// [`VirtualPath::child_for_listing_item`] で組み立てる。
+///
+/// **どのペインを動かすかと、その時どこに居たか**を控える。作成はジョブなので、完了までに
+/// 利用者はフォルダーを移ることもタブを切り替えることもできる。そのペインのアクティブタブが
+/// 控えた場所にまだ居るときだけ進入する（`K` を押した覚えのないタブが、数秒後に別の
+/// フォルダーへ飛ぶのを防ぐ）。見るのは**場所であってタブの同一性ではない**ので、同じ場所を
+/// 開く別のタブへ切り替えていた場合はそちらが開く。
+pub struct PendingEnterCreatedDir {
+    /// 進入させるペイン（作成を投入したペイン）。
+    pub pane_index: usize,
+    /// 作成先のフォルダー（＝新しいフォルダーの親）のロケーション。
+    pub parent: crate::domain::virtual_path::VirtualPath,
+    /// 入力されたフォルダー名。進入先ロケーションの表示名として使う。
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedPane {
     ListView,
@@ -276,6 +296,10 @@ pub struct UIState {
     /// 作成ジョブごとの続きの move。完了通知で**作成が成功したときだけ**引いて投入する。
     /// エントリはどの結末でも取り除く。
     pub pending_move_into_new_dir: HashMap<JobId, PendingMoveIntoNewDir>,
+    /// 新規フォルダー作成（#1483）で「作成後にこのフォルダーを開く」を選んだときの、作成
+    /// ジョブごとの続きの進入。完了通知で**作成が成功したときだけ**引いて遷移する。
+    /// エントリはどの結末でも取り除く。
+    pub pending_enter_created_dir: HashMap<JobId, PendingEnterCreatedDir>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

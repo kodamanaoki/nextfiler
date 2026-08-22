@@ -2768,6 +2768,7 @@ mod tests {
                 pending_paste_move: Default::default(),
                 pending_paste_temp: Default::default(),
                 pending_move_into_new_dir: Default::default(),
+                pending_enter_created_dir: Default::default(),
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
