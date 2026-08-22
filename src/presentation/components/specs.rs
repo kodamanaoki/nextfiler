@@ -510,6 +510,12 @@ pub trait TreeViewOperation {
     fn expand_node(&self, node: usize);
     /// ノード `node` をプログラム的に折り畳む。
     fn collapse_node(&self, node: usize);
+    /// すべてのノードを折り畳む（#1752）。
+    ///
+    /// 既定実装は置かない。no-op の既定を置くと、実装し忘れたビューでは**コンパイルも通り
+    /// テストも緑のまま何も畳まれない**（実際、既定を置いた最初の版ではモックが素通りして
+    /// コントローラーのテストが空振りした）。
+    fn collapse_all_nodes(&self);
     /// ノード `node` を単独選択・フォーカスし可視へスクロールする（選択変化通知は送らない）。
     fn select_node(&self, node: usize);
     /// 現在ユーザー選択されているノードハンドル。ネイティブ TreeView の `get_selected_item` 相当。

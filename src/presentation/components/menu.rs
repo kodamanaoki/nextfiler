@@ -115,6 +115,14 @@ define_menu_ids! {
     /// 外部変更を追わず、表示中フォルダーの存在確認も止まる。セッション限りで保存しない。
     IDM_VIEW_AUTO_UPDATE;
     IDM_VIEW_TREE;
+    /// ツリーの展開・選択をアクティブペインの現在地へ揃え直す（#1752）。ツリーは
+    /// [`TreeViewPanel`](crate::presentation::panels::TreeViewPanel) で URL に自動追随するが、
+    /// 利用者が手で畳んだ・スクロールしたあとに現在地へ戻す導線がこれまで無かった
+    /// （[`IDM_VIEW_REFRESH`] はアクティブペインの一覧だけを更新する）。
+    IDM_TREE_REVEAL_CURRENT;
+    /// ツリーのノードをすべて折りたたむ（#1752）。[`IDM_TREE_REVEAL_CURRENT`] と対になる。
+    /// セクション見出しの折りたたみは保存時に `collapsed_tree_sections` へ載る（#659）。
+    IDM_TREE_COLLAPSE_ALL;
     /// コンテンツペインを詳細/グリッド（大アイコン）表示でトグルする（#535）。
     IDM_VIEW_GRID;
     /// グリッド表示のアイコンサイズを中（枠 96px）にする（#883）。詳細表示中ならグリッドへ

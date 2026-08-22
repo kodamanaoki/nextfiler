@@ -249,6 +249,8 @@ args = "$D $O"
 | `toggle-auto-update` | `auto-update` `pause-watch` | 自動更新の一時停止 | ○ |
 | `search` | `find` `grep` | 検索 | ○ |
 | `toggle-tree` | `tree` `tree-view` `tree-pane` | ツリー表示の切替 | ○ |
+| `tree-reveal-current` | `reveal-current` `tree-sync` | ツリーを現在のフォルダーまで展開 | ○ |
+| `tree-collapse-all` | `collapse-all` `collapse` | ツリーをすべて折りたたむ | ○ |
 | `toggle-grid` | `grid` `thumbnails` `gallery` | グリッド/詳細表示の切替 | ○ |
 | `icon-size-medium` | `medium-icons` | 中アイコン (96px) | ○ |
 | `icon-size-large` | `large-icons` | 大アイコン (144px) | ○ |

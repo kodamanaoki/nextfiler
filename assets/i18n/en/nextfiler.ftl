@@ -116,6 +116,9 @@ menu-view-refresh = Refresh(&R)
 # Checked only while paused. Not saved, so auto update is back on at the next start (#1375).
 menu-view-auto-update = Pause Auto Update(&A)
 menu-view-tree = Folder Tree(&T)
+# Items of the tree blank (background) context menu (#1752). Not listed in the menu bar.
+menu-tree-reveal-current = Expand to Current Folder(&E)
+menu-tree-collapse-all = Collapse All(&C)
 menu-view-grid = Grid View(&G)
 menu-view-icon-size-medium = Medium Icons(&M)
 menu-view-icon-size-large = Large Icons(&L)
@@ -231,6 +234,8 @@ cmd-transfer-registered-move = Move to Registered Folder
 cmd-view-refresh = Refresh
 cmd-view-auto-update = Pause auto update
 cmd-view-tree = Toggle Tree View
+cmd-tree-reveal-current = Expand Tree to Current Folder
+cmd-tree-collapse-all = Collapse All Tree Nodes
 cmd-view-grid = Toggle Grid/Details View
 cmd-view-icon-size-medium = Medium Icons (96px)
 cmd-view-icon-size-large = Large Icons (144px)

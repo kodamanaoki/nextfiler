@@ -258,6 +258,28 @@ impl TreeItemModel {
         self.rebuild_visible();
     }
 
+    /// **すべての**ノードを折り畳む（#1752）。1 つでも畳んだら `true`。
+    ///
+    /// ノードごとに [`set_node_expanded`](Self::set_node_expanded) を呼ぶ形にしないのは、
+    /// あちらが 1 回ごとに可視リストを作り直すため。ここは全ノードを走ってから
+    /// [`rebuild_visible`](Self::rebuild_visible) を **1 回**だけ回す。
+    ///
+    /// 畳むのは展開状態だけで、`loaded` と子は落とさない——落とすと再展開のたびに
+    /// 列挙が走り、`reset_node_children`（クラウドルートの refresh）と意味が混ざる。
+    pub fn collapse_all(&mut self) -> bool {
+        let mut changed = false;
+        for node in &mut self.nodes {
+            if node.expanded {
+                node.expanded = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_visible();
+        }
+        changed
+    }
+
     /// ノード `node` の解決済み実アイコンを設定する（非同期ロール解決の反映）。
     pub fn set_node_icon(&mut self, node: usize, icon: IconRef) {
         if node < self.nodes.len() {
@@ -556,6 +578,44 @@ mod tests {
         assert!(model.pending_load(0).is_none());
         // 子の level は親+1。
         assert_eq!(model.data(1).unwrap().level, 1);
+    }
+
+    /// #1752: `collapse_all` は**深いところまで**畳む。
+    ///
+    /// ルートだけを畳む実装だと、見た目は同じでも子孫の `expanded` が残るので、次にルートを
+    /// 開いた瞬間にサブツリーが丸ごと戻ってくる（「すべて折りたたむ」と言えない）。ツリー監視
+    /// （#537）が「可視かつ展開中」で対象を決めるのも同じ理由で、残った歯は見えないまま効く。
+    #[test]
+    fn collapse_all_collapses_descendants_too() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let a = model.root_nodes()[0];
+        model.set_node_expanded(a, true);
+        let a_children = model.set_node_children(a, vec![dir("a1")]);
+        let a1 = a_children[0];
+        model.set_node_expanded(a1, true);
+        model.set_node_children(a1, vec![dir("a1x")]);
+        assert_eq!(names(&model), vec!["a", "a1", "a1x", "b"]);
+
+        assert!(model.collapse_all(), "1 つでも畳んだら true");
+        assert_eq!(names(&model), vec!["a", "b"]);
+        assert!(!model.is_node_expanded(a));
+        assert!(
+            !model.is_node_expanded(a1),
+            "孫まで畳まないと、親を開き直した瞬間にサブツリーが戻る"
+        );
+
+        // 畳むのは展開状態だけ。子は落とさないので、開き直しても再列挙は要らない。
+        model.set_node_expanded(a, true);
+        assert_eq!(names(&model), vec!["a", "a1", "b"]);
+        assert!(model.pending_load(0).is_none());
+    }
+
+    /// 何も展開していなければ `collapse_all` は `false`（呼び出し側が再レイアウトを省ける）。
+    #[test]
+    fn collapse_all_reports_no_change_when_already_collapsed() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        assert!(!model.collapse_all());
+        assert_eq!(names(&model), vec!["a", "b"]);
     }
 
     /// #1675: 見出しの載せ直しは**名前だけ**を差し替え、ルートの並びも展開状態も動かさない。

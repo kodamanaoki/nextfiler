@@ -287,6 +287,24 @@ impl TreeController {
             .collect()
     }
 
+    /// ツリーのノードをすべて折りたたむ（#1752。余白メニューの「すべて折りたたむ」と
+    /// `tree-collapse-all` コマンド）。
+    ///
+    /// 折りたたみの後始末（監視の停止と可視ビューポートのロール解決）を**自分で呼ぶ**。
+    /// プログラム的な展開/折りたたみは `ILVN_TREE_EXPANSION_CHANGED` を送らないため、
+    /// 利用者が ▶ を押したときの経路（[`Self::on_tree_expansion_changed`]）はここには来ない。
+    /// 呼ばないと、畳んだサブツリー配下のディレクトリ監視が張られたまま残る（#537）。
+    ///
+    /// セクション見出しの折りたたみ状態を config へ書くのはここではない——保存時に
+    /// [`Self::collect_collapsed_sections`] がツリーの実状態から引き直す（#659）。
+    pub fn collapse_all_nodes(state: &mut WindowState, hwnd: HWND) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        tv.collapse_all_nodes();
+        Self::on_tree_expansion_changed(state, hwnd);
+    }
+
     /// ツリーの見出し（セクション／クラウドサービス）を現在のロケールで載せ直す（#1675）。
     ///
     /// 見出しの文字列は起動時に `fl!` で作った `FileItem` がそのまま持ち回るため、
@@ -3525,6 +3543,42 @@ mod tests {
 
         let desired = TreeController::desired_tree_watch_paths(&state);
         assert!(desired.is_empty());
+    }
+
+    /// 「すべて折りたたむ」（#1752）は畳んだサブツリーの監視まで止めること。
+    ///
+    /// プログラム的な折りたたみは `ILVN_TREE_EXPANSION_CHANGED` を送らないので、利用者が ▶ を
+    /// 押したときの後始末（`on_tree_expansion_changed`）はここには来ない。呼び忘れると、
+    /// 見えていないノードのディレクトリ監視が張られたまま残る（#537）。
+    ///
+    /// 既定のモック FS は監視能力を持たず、張ろうとしても `tree_watch.watchers` が空のままで
+    /// 「張らなかった」と見分けられないため、監視能力を持つモックへ差し替えてから観測する。
+    #[test]
+    fn collapse_all_stops_the_watchers_of_the_folded_subtree() {
+        let hwnd = HWND(std::ptr::null_mut());
+        let (mut state, _fs, parent, kids) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).watchable());
+        let child = kids[0];
+        expand_and_load(&mut state, child, vec![dir_item("C:\\p\\a\\x")]);
+
+        TreeController::reconcile_tree_watchers(&mut state, hwnd);
+        assert_eq!(
+            state.ui.tree_watch.watchers.len(),
+            2,
+            "前提: 展開中の親と子がどちらも監視対象"
+        );
+
+        TreeController::collapse_all_nodes(&mut state, hwnd);
+
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            assert!(!tv.is_node_expanded(parent));
+            assert!(!tv.is_node_expanded(child), "孫の段まで畳むこと");
+        }
+        assert!(
+            state.ui.tree_watch.watchers.is_empty(),
+            "畳んだのに監視が残っている＝折りたたみ後の後始末を呼んでいない"
+        );
     }
 
     #[test]

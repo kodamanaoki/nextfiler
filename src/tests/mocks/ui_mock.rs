@@ -887,6 +887,9 @@ impl TreeViewOperation for MockTreeView {
     fn collapse_node(&self, node: usize) {
         self.model.borrow_mut().set_node_expanded(node, false)
     }
+    fn collapse_all_nodes(&self) {
+        self.model.borrow_mut().collapse_all();
+    }
     fn select_node(&self, node: usize) {
         *self.selected.borrow_mut() = Some(node);
         // 実ビューの `select_node` は対象行が見えるまでスクロールする（`offset_to_reveal`）。
