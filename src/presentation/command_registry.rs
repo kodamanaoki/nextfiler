@@ -1884,6 +1884,45 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: Some(is_tree_visible),
     },
+    // ツリーの余白（背景）右クリックメニューの中身（#1752）。どちらも場所に依らない操作で、
+    // ノードを対象に取らない。
+    //
+    // **パレットにも載せる。** 出どころが余白メニューだけだと、ツリーが行で埋まって余白が
+    // 無いときに一生開けない項目になる（#1530 で「カタログ非掲載のコマンドはキーも割り
+    // 当てられない」を直したのと同じ理由）。既定のキー割当は持たせない（#1379 の決定
+    // ——空きがあっても頻度の高いコマンドだけに配る）。
+    Command {
+        id: menu::IDM_TREE_REVEAL_CURRENT,
+        name: "tree-reveal-current",
+        name_key: "cmd-tree-reveal-current",
+        menu_key: Some("menu-tree-reveal-current"),
+        glyph: None,
+        accel_key: None,
+        // `reveal` は使えない——`open-in-explorer`（エクスプローラーで開く＝reveal in Explorer）が
+        // 既に押さえており、語空間は全体で一意（#1355）。
+        aliases: &["reveal-current", "tree-sync"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        // ツリーが出ていないと効果が見えない（`sync_tree_with_current_path` はビューが
+        // 無ければ何もしない）ので、表示中だけ有効にする。
+        enabled: is_tree_visible,
+        checked: None,
+    },
+    Command {
+        id: menu::IDM_TREE_COLLAPSE_ALL,
+        name: "tree-collapse-all",
+        name_key: "cmd-tree-collapse-all",
+        menu_key: Some("menu-tree-collapse-all"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["collapse-all", "collapse"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: is_tree_visible,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_GRID,
         name: "toggle-grid",

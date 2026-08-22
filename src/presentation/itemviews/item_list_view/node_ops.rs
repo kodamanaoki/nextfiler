@@ -163,6 +163,33 @@ impl ItemListView {
         self.set_node_expanded(node, false);
     }
 
+    /// すべてのノードを折り畳む（#1752。ツリーの余白メニューの「すべて折りたたむ」）。
+    ///
+    /// 後始末は [`Self::collapse_node`] と同じ——違うのはモデルを 1 回だけ走る点だけなので、
+    /// 畳むノードが 0 件なら再レイアウトも再描画も起こさない。
+    ///
+    /// 選択の着地は `restore_selection_to_node` に任せる——畳んだ結果不可視になったノードの
+    /// 扱いは 1 件ずつ畳んだときと同じで、ここに固有の規則は無い（最寄りの可視祖先へ落ちる）。
+    pub fn collapse_all_nodes(&self) {
+        inline_edit::cancel(self.handle);
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let prev_selected = current_selected_node(state);
+        let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+            return;
+        };
+        if !tree.collapse_all() {
+            return;
+        }
+        let count = tree.count();
+        sync_model_layout(state);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
     fn set_node_expanded(&self, node: usize, expanded: bool) {
         // 展開/折り畳みで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
         inline_edit::cancel(self.handle);

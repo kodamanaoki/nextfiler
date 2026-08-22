@@ -116,6 +116,9 @@ menu-view-refresh = 最新の情報に更新(&R)
 # 止めている間だけチェックが付く。保存しないので、次の起動では自動更新が効いた状態に戻る（#1375）。
 menu-view-auto-update = 自動更新を一時停止(&A)
 menu-view-tree = フォルダーツリー(&T)
+# ツリーの余白（背景）右クリックメニューの項目（#1752）。メニューバーには載せない。
+menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
+menu-tree-collapse-all = すべて折りたたむ(&C)
 menu-view-grid = グリッド表示(&G)
 menu-view-icon-size-medium = 中アイコン(&M)
 menu-view-icon-size-large = 大アイコン(&L)
@@ -230,6 +233,8 @@ cmd-transfer-registered-move = 登録フォルダーへ移動
 cmd-view-refresh = 更新
 cmd-view-auto-update = 自動更新の一時停止
 cmd-view-tree = ツリー表示の切替
+cmd-tree-reveal-current = ツリーを現在のフォルダーまで展開
+cmd-tree-collapse-all = ツリーをすべて折りたたむ
 cmd-view-grid = グリッド/詳細表示の切替
 cmd-view-icon-size-medium = 中アイコン (96px)
 cmd-view-icon-size-large = 大アイコン (144px)

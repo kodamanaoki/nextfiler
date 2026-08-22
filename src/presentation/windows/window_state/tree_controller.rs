@@ -42,6 +42,22 @@ pub enum ChildLoad {
     Reload,
 }
 
+/// 祖先チェーンを辿るときにセクション見出し（`drives://` / `cloud://` 等）を展開するか
+/// （#659 / #1752）。
+///
+/// **同じ関数の 2 つの呼ばれ方を 1 か所で表す。** ナビゲーションの追随と、利用者が明示的に
+/// 「現在のフォルダーまで展開」と押したときとで、セクションの扱いだけが逆になる。分けて 2 本
+/// 書くと、祖先の解決（非同期ロードのリトライ・SharePoint の同期展開・再取得の 1 回制限）まで
+/// 二重化され、片方だけ直る余地が残る。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SectionExpansion {
+    /// 触らない。**ナビゲーションの追随はこちら**——毎回展開すると #659 の折りたたみ永続化が
+    /// 上書きされ、既定カレントの `C:\` で「ドライブ」が必ず再展開される。
+    Keep,
+    /// 展開する。**利用者が明示的に求めたときだけ**（#1752）。
+    Expand,
+}
+
 pub struct TreeController;
 
 impl TreeController {
@@ -103,7 +119,33 @@ impl TreeController {
         Self::find_tree_item_by_virtual_path(state, &vpath)
     }
 
+    /// ツリーの展開・選択をアクティブペインの現在地へ追従させる（ナビゲーションの追随）。
+    ///
+    /// **セクション見出しは触らない。** 理由は [`SectionExpansion::Keep`] を参照。利用者が
+    /// 明示的に「現在のフォルダーまで展開」と言ったときは [`Self::reveal_current_path`]。
     pub fn sync_tree_with_current_path(state: &mut WindowState, hwnd: HWND) {
+        Self::sync_tree_to_current(state, hwnd, SectionExpansion::Keep);
+    }
+
+    /// 現在のフォルダーが見えるところまでツリーを開く（#1752。余白メニューの
+    /// 「現在のフォルダーまで展開」と `tree-reveal-current` コマンド）。
+    ///
+    /// [`Self::sync_tree_with_current_path`] との違いは**セクション見出しを展開すること**だけ。
+    /// 追随の側がセクションを触らないのは「ナビゲーションで折りたたみの設定を上書きしない」
+    /// ためだが（#659）、この操作は利用者がまさにそれを求めて押したものなので開いてよい。
+    ///
+    /// **ここを分けないと「すべて折りたたむ」と対にならない。** 実機で確認した:
+    /// `tree-collapse-all` の直後に追随の側を呼ぶと、祖先の `C:\` / `C:\Windows` には展開の
+    /// 印が付くのに `drives://` が畳まれたままなので**画面上は何も起きない**（縦スクロールの
+    /// `nMax` が 240 のまま動かなかった）。
+    ///
+    /// 非同期ロードのリトライ（`pending_selection_path` 経由）は追随の側を呼ぶが、それで
+    /// 畳み直されることは無い——セクションを開くのは一方向で、`Keep` は開いたものを閉じない。
+    pub fn reveal_current_path(state: &mut WindowState, hwnd: HWND) {
+        Self::sync_tree_to_current(state, hwnd, SectionExpansion::Expand);
+    }
+
+    fn sync_tree_to_current(state: &mut WindowState, hwnd: HWND, sections: SectionExpansion) {
         let current_vpath = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .active_tab()
             .navigator
@@ -215,17 +257,18 @@ impl TreeController {
                 // - 起動時カレント C:\ が「▼ 展開済み表示なのに子が無い」不整合にならない（#9）。
                 // 対象ノードの子は、ユーザーが ▶ クリック/→ キーで明示展開したときに populate される。
                 //
-                // **セクション見出しも展開しない**（#659）。祖先チェーンは `C:\` の上に `drives://`、
-                // クラウド配下では `cloud://` を含むため、ここで展開すると折りたたみ永続化が
-                // 毎回上書きされてしまう（既定カレントの `C:\` で「ドライブ」が必ず再展開される）。
-                // セクションの展開状態は「起動時の復元（build_tree_roots）＋ユーザーの明示操作」
-                // だけで決まるものとし、ナビゲーションでは変えない。折りたたみ中のセクション配下が
-                // カレントのときはツリー上のハイライトが隠れるだけで、一覧表示には影響しない。
+                // **セクション見出しは `sections` が決める**（#659 / #1752）。ナビゲーションの
+                // 追随（[`SectionExpansion::Keep`]）では展開しない——祖先チェーンは `C:\` の上に
+                // `drives://`、クラウド配下では `cloud://` を含むため、ここで展開すると
+                // 折りたたみ永続化が毎回上書きされてしまう（既定カレントの `C:\` で「ドライブ」が
+                // 必ず再展開される）。折りたたみ中のセクション配下がカレントのときはツリー上の
+                // ハイライトが隠れるだけで、一覧表示には影響しない。
                 let is_section = crate::application::navigator::is_section_root(
                     &path.to_path_buf().to_string_lossy(),
                 );
+                let skip_section = is_section && sections == SectionExpansion::Keep;
                 if path != &current_vpath
-                    && !is_section
+                    && !skip_section
                     && let Some(tv) = &state.ui.tree_view_state.view
                 {
                     tv.expand_node(h_item);
@@ -285,6 +328,24 @@ impl TreeController {
                 .then_some(root_path)
             })
             .collect()
+    }
+
+    /// ツリーのノードをすべて折りたたむ（#1752。余白メニューの「すべて折りたたむ」と
+    /// `tree-collapse-all` コマンド）。
+    ///
+    /// 折りたたみの後始末（監視の停止と可視ビューポートのロール解決）を**自分で呼ぶ**。
+    /// プログラム的な展開/折りたたみは `ILVN_TREE_EXPANSION_CHANGED` を送らないため、
+    /// 利用者が ▶ を押したときの経路（[`Self::on_tree_expansion_changed`]）はここには来ない。
+    /// 呼ばないと、畳んだサブツリー配下のディレクトリ監視が張られたまま残る（#537）。
+    ///
+    /// セクション見出しの折りたたみ状態を config へ書くのはここではない——保存時に
+    /// [`Self::collect_collapsed_sections`] がツリーの実状態から引き直す（#659）。
+    pub fn collapse_all_nodes(state: &mut WindowState, hwnd: HWND) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        tv.collapse_all_nodes();
+        Self::on_tree_expansion_changed(state, hwnd);
     }
 
     /// ツリーの見出し（セクション／クラウドサービス）を現在のロケールで載せ直す（#1675）。
@@ -3527,6 +3588,42 @@ mod tests {
         assert!(desired.is_empty());
     }
 
+    /// 「すべて折りたたむ」（#1752）は畳んだサブツリーの監視まで止めること。
+    ///
+    /// プログラム的な折りたたみは `ILVN_TREE_EXPANSION_CHANGED` を送らないので、利用者が ▶ を
+    /// 押したときの後始末（`on_tree_expansion_changed`）はここには来ない。呼び忘れると、
+    /// 見えていないノードのディレクトリ監視が張られたまま残る（#537）。
+    ///
+    /// 既定のモック FS は監視能力を持たず、張ろうとしても `tree_watch.watchers` が空のままで
+    /// 「張らなかった」と見分けられないため、監視能力を持つモックへ差し替えてから観測する。
+    #[test]
+    fn collapse_all_stops_the_watchers_of_the_folded_subtree() {
+        let hwnd = HWND(std::ptr::null_mut());
+        let (mut state, _fs, parent, kids) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).watchable());
+        let child = kids[0];
+        expand_and_load(&mut state, child, vec![dir_item("C:\\p\\a\\x")]);
+
+        TreeController::reconcile_tree_watchers(&mut state, hwnd);
+        assert_eq!(
+            state.ui.tree_watch.watchers.len(),
+            2,
+            "前提: 展開中の親と子がどちらも監視対象"
+        );
+
+        TreeController::collapse_all_nodes(&mut state, hwnd);
+
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            assert!(!tv.is_node_expanded(parent));
+            assert!(!tv.is_node_expanded(child), "孫の段まで畳むこと");
+        }
+        assert!(
+            state.ui.tree_watch.watchers.is_empty(),
+            "畳んだのに監視が残っている＝折りたたみ後の後始末を呼んでいない"
+        );
+    }
+
     #[test]
     fn desired_excludes_pseudo_and_cloud_roots() {
         let (mut state, _fs) = create_test_state();
@@ -3633,6 +3730,59 @@ mod tests {
             collapsed,
             vec![DRIVES_ROOT_PATH.to_string()],
             "折りたたみ中のセクションのみ。展開済みの pinned:// と非セクションの C:\\p は入らない"
+        );
+    }
+
+    /// `drives://` セクションの直下に `C:\`（＝テスト状態のカレント）をぶら下げ、
+    /// **セクションは折りたたんだまま**の状態を作る。#1752 の 2 つの入口の差はここに出る。
+    fn collapsed_section_with_current_drive() -> (WindowState, NodeHandle) {
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(&mut state, vec![section_root(DRIVES_ROOT_PATH)]);
+        let section = roots[0];
+        // 子は取り付ける（＝ロード済み）が、セクション自体は展開しない。
+        let kids = {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.set_children(section, vec![dir_item("C:\\")])
+        };
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(kids[0], VirtualPath::from_string("C:\\"));
+        (state, section)
+    }
+
+    /// ナビゲーションの追随はセクション見出しを開かない（#659）。折りたたみ永続化を
+    /// 上書きしないための既存の規約で、ここが変わると起動のたびに「ドライブ」が開く。
+    #[test]
+    fn sync_leaves_a_collapsed_section_alone() {
+        let (mut state, section) = collapsed_section_with_current_drive();
+
+        TreeController::sync_tree_with_current_path(&mut state, HWND(std::ptr::null_mut()));
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            !tv.is_node_expanded(section),
+            "ナビゲーションでセクションを開くと #659 の折りたたみ設定が毎回上書きされる"
+        );
+    }
+
+    /// 「現在のフォルダーまで展開」（#1752）はセクション見出しも開く。
+    ///
+    /// **ここを追随の側と同じにすると、「すべて折りたたむ」と対にならない**——祖先の `C:\` に
+    /// 展開の印は付くのにセクションが畳まれたままなので、画面上は何も起きない（実機で確認）。
+    #[test]
+    fn reveal_opens_a_collapsed_section() {
+        let (mut state, section) = collapsed_section_with_current_drive();
+
+        TreeController::reveal_current_path(&mut state, HWND(std::ptr::null_mut()));
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            tv.is_node_expanded(section),
+            "セクションを開かないとカレントの `C:\\` は不可視のまま"
         );
     }
 

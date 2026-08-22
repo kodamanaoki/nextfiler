@@ -266,6 +266,24 @@ fn context_menu_on_header(
     }
 }
 
+/// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
+///
+/// **場所に依らない項目だけ**を置く。余白には対象ノードが無いので、ノードを取る項目
+/// （新しいタブで開く / ピン留めを解除 / 接続先の管理）は 1 つも成り立たない——押していない
+/// 場所を対象にしてしまうのが #1742 で塞いだ穴で、同じ穴を逆向きに開けないための線引きである。
+/// 不変条件は `tree_blank_menu_items_do_not_depend_on_a_node` が見張る。
+///
+/// **どれもコマンドレジストリに登録済みにする。** 出どころがこのメニューだけだと、ツリーが行で
+/// 埋まって余白が無いときに一生開けない項目になる（#1530 と同型）。登録してあればコマンド
+/// パレットからも `[keybindings]` からも届く。
+///
+/// `[[user_commands]]` の帯はここには並べない。`context_menus` に「ツリーの背景」を足すと、
+/// マクロの対象になるノードが無いためアクティブペイン（＝押した場所とは別の場所）を指すしか
+/// なく、`$F` / `$D` が押していないフォルダーを指したまま外部プロセスが起動する。一覧の
+/// `background` スコープはカレントフォルダーという自然な対象があるので同じ扱いにはできない。
+const TREE_BLANK_MENU_COMMANDS: &[usize] =
+    &[menu::IDM_TREE_REVEAL_CURRENT, menu::IDM_TREE_COLLAPSE_ALL];
+
 impl MainWindowActions {
     /// 右クリックされた場所を決め、そこに応じたメニューを開く。
     ///
@@ -904,10 +922,9 @@ impl MainWindowActions {
     /// 末尾には `context_menus = ["tree"]` を書いたユーザーコマンドが並ぶ（#1735）。
     ///
     /// **対象は押したノードで、決めるのは [`context_menu_target`]**（#1742。一覧と共有する
-    /// 1 か所, #1753）。ノードの無い余白ではメニューを出さない——ここに出せる項目はすべて
-    /// ノード依存で、場所に依らない項目が 1 つも無いため（Explorer は余白で「すべての
-    /// フォルダーの表示」等の表示オプションだけを出すが、それは持ち込む項目が別に要る話なので
-    /// 切り分ける）。
+    /// 1 か所, #1753）。ノードの無い余白では**別のメニュー**を出す
+    /// （[`TREE_BLANK_MENU_COMMANDS`]、#1752）——上の 3 項目はどれもノード依存で余白では
+    /// 成り立たないため、場所に依らない項目だけを並べた中身に差し替える。
     ///
     /// # Safety
     ///
@@ -924,13 +941,38 @@ impl MainWindowActions {
                     if tv.get_handle() != hwnd_target {
                         return None;
                     }
-                    let node =
-                        context_menu_target(origin, &|x, y| tv.node_at_point(x, y), &|| {
-                            tv.selected_node()
-                        })?;
-                    let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
+                    let node = context_menu_target(origin, &|x, y| tv.node_at_point(x, y), &|| {
+                        tv.selected_node()
+                    });
 
                     let screen_pt = origin.popup_point();
+
+                    // ノードが無い＝余白（#1752）。ノード依存の項目は 1 つも出せないので、
+                    // 場所に依らない項目だけの別メニューへ分ける（Explorer のナビゲーション
+                    // ウィンドウと同じ分け方）。
+                    let Some(node) = node else {
+                        let builder = MenuBuilder::new_popup()
+                            .ok()?
+                            .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
+                        let builder = TREE_BLANK_MENU_COMMANDS.iter().fold(builder, |b, &cmd| {
+                            // ラベルはコマンドレジストリの `menu_key` から引く。ここに文言を
+                            // 直書きすると、パレットに出る名前と余白メニューの名前が割れる。
+                            let label = crate::presentation::command_registry::by_id(cmd)
+                                .and_then(|c| c.menu_key)
+                                .map(crate::infrastructure::i18n::tr)
+                                .unwrap_or_default();
+                            b.add_item(cmd, &label)
+                        });
+                        // データは `None`。余白には帯を並べないので、**設定を読む必要も無い**
+                        // （`UserCommandController::config` は `config.toml` の読み込みと
+                        // TOML 解析を伴う。並べない一覧のために右クリックのたびに走らせない）。
+                        return Some(
+                            PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
+                                .with_data(None),
+                        );
+                    };
+
+                    let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
 
                     // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
                     // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
@@ -997,16 +1039,19 @@ impl MainWindowActions {
 
                     Some(
                         PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
-                            .with_data((user_command_config, vpath)),
+                            .with_data(Some((user_command_config, vpath))),
                     )
                 },
-                |state, cmd, (user_command_config, vpath)| {
+                |state, cmd, data| {
                     // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧側と
                     // 同じ理由。`WM_COMMAND` は id しか運べず、受信側は設定を読み直すしかない）。
                     // マクロの対象は**このノード**で、アクティブペインの一覧ではない（#1735）。
                     // ここで実行してよいのは `CreateProcessW` が `wnd_proc` へ再入しないため。
+                    // 余白のメニュー（#1752）には帯を並べていないのでデータは `None` で、
+                    // ここは素通りして `WM_COMMAND` へ流れる。
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
                     if is_user_command
+                        && let Some((user_command_config, vpath)) = data
                         && let Some(entry) =
                             UserCommandController::entry_for_command_id(&user_command_config, cmd)
                     {
@@ -1218,8 +1263,11 @@ mod tests {
     /// 現在の対象があっても `None`。ここをフォールバックさせると、ツリーでは #1735 で載せた
     /// ユーザーコマンドが押していないフォルダーを対象に外部プロセスを起動する経路が戻り、
     /// 一覧では余白を右クリックしても「新規作成」へ辿り着けなくなる（#884）。
+    ///
+    /// `None` は「メニューを出さない」ではなく「**ノードを取る項目は出せない**」——呼び出し側は
+    /// これを受けて余白向けのメニューへ分岐する（一覧は #884、ツリーは #1752）。
     #[test]
-    fn mouse_context_menu_over_blank_opens_nothing() {
+    fn mouse_context_menu_over_blank_has_no_target() {
         let current_calls = Cell::new(0usize);
         let node = context_menu_target(ContextMenuOrigin::Mouse(120, 4000), &|_, _| None, &|| {
             current_calls.set(current_calls.get() + 1);
@@ -1250,11 +1298,59 @@ mod tests {
 
     /// キーボード由来で現在の対象が無ければ `None`。
     ///
-    /// ツリーはメニューごと出さず、一覧はフォルダー向け（新規作成・貼り付け）メニューを出す。
+    /// どちらも余白向けのメニューを出す（ツリーは #1752、一覧はフォルダー向けの
+    /// 新規作成・貼り付け #884）。
     #[test]
-    fn keyboard_context_menu_without_selection_opens_nothing() {
+    fn keyboard_context_menu_without_selection_has_no_target() {
         let node = context_menu_target(ContextMenuOrigin::Keyboard, &|_, _| Some(7), &|| None);
         assert_eq!(node, None);
+    }
+
+    /// 余白メニューに並べるのは**場所に依らない項目だけ**（#1752）。
+    ///
+    /// 「ノードに依らない」を機械的に測れる形へ落とす: ノード向けメニューの項目集合と交わらず、
+    /// **ツリーが見えているだけの文脈**（選択も項目も履歴も無い）で有効なこと。選択や項目の
+    /// 有無で有効/無効が変わる項目は、この文脈で `enabled` が false になるので弾かれる。
+    #[test]
+    fn tree_blank_menu_items_do_not_depend_on_a_node() {
+        use crate::presentation::command_registry::{CommandContext, enabled};
+
+        // ノード向けメニュー（`show_tree_context_menu` の本体）が出す項目。余白は「ノードが
+        // 無い場所」なので、ここと 1 つでも重なったら押していない対象で動くことになる。
+        const NODE_ITEMS: &[usize] = &[
+            menu::IDM_TAB_OPEN_IN_NEW_TAB,
+            menu::IDM_UNPIN,
+            menu::IDM_CLOUD_MANAGE,
+        ];
+
+        // ツリーが見えているだけの文脈。選択・項目・履歴・クリップボードはすべて空。
+        let ctx = CommandContext {
+            tree_visible: true,
+            ..CommandContext::default()
+        };
+
+        for &cmd in TREE_BLANK_MENU_COMMANDS {
+            assert!(
+                !NODE_ITEMS.contains(&cmd),
+                "id={cmd} はノード向けメニューの項目。余白には置けない（#1742 / #1752）"
+            );
+            let c = crate::presentation::command_registry::by_id(cmd).unwrap_or_else(|| {
+                panic!(
+                    "id={cmd} がコマンドレジストリに無い。ツリーが行で埋まって余白が\
+                     無いときに一生開けない項目になる（#1530）"
+                )
+            });
+            assert!(
+                c.in_palette,
+                "'{}' がパレット非掲載。余白が無いときの到達性が消える",
+                c.name
+            );
+            assert!(
+                enabled(cmd, &ctx),
+                "'{}' がツリー表示だけの文脈で無効。選択や項目に依る項目は余白に置けない",
+                c.name
+            );
+        }
     }
 
     /// 列ヘッダー帯の判定は**マウス由来だけ**（#1753）。

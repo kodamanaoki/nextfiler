@@ -250,6 +250,23 @@ dispatch_commands! {
         }
     }
 
+    menu::IDM_TREE_REVEAL_CURRENT => {
+        // ツリーを現在地へ揃え直す（#1752）。`PanelHost::reload` ではなくコントローラーを
+        // 直接呼ぶ——前者はプレビュー等の全パネルを叩き直すので、ツリーだけを揃えたい
+        // この操作には広すぎる。**追随用の `sync_tree_with_current_path` ではない**
+        // ——あちらはセクション見出しを開かないので、「すべて折りたたむ」の直後に呼んでも
+        // 画面上は何も起きない（実機で確認済み）。
+        use crate::presentation::windows::window_state::TreeController;
+        TreeController::reveal_current_path(state, window);
+    }
+
+    menu::IDM_TREE_COLLAPSE_ALL => {
+        // ツリーを全部畳む（#1752）。セクション見出しの折りたたみは保存時に
+        // `collect_collapsed_sections` が拾うので、ここで config を触る必要は無い。
+        use crate::presentation::windows::window_state::TreeController;
+        TreeController::collapse_all_nodes(state, window);
+    }
+
     menu::IDM_NAV_UP => {
         // 親フォルダーへ移動。かつては KeyEvent{VK_BACK} を合成してキーボードの
         // handle_navigation へ戻していたが、コントローラーを直接呼ぶ（合成撤廃・#878）。

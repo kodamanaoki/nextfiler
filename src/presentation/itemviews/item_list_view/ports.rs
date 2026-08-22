@@ -330,6 +330,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn collapse_node(&self, node: usize) {
         self.collapse_node(node);
     }
+    fn collapse_all_nodes(&self) {
+        self.collapse_all_nodes();
+    }
     fn select_node(&self, node: usize) {
         self.select_node(node);
     }

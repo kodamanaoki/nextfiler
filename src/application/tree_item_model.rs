@@ -42,6 +42,18 @@ struct Node {
     fixed_order: bool,
 }
 
+/// [`TreeItemModel::selection_landing`] の答え。
+///
+/// 選択そのものは**表示 index** で持ち、「直前に選ばれていたノード」の記録は**ノードハンドル**で
+/// 持つ。片方だけ更新すると、着地した行が次のユーザー選択変更として扱われる（PR #1825）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SelectionLanding {
+    /// 着地したノードハンドル。
+    pub node: usize,
+    /// そのノードの表示順 index。
+    pub index: usize,
+}
+
 /// ツリーを可視ノードのフラットリストとして供給する `ItemModel`。
 pub struct TreeItemModel {
     /// 全ノード。アリーナ index がノードハンドルと一致する。削除しない（折り畳みは可視から外すだけ）。
@@ -256,6 +268,59 @@ impl TreeItemModel {
         }
         n.expanded = expanded;
         self.rebuild_visible();
+    }
+
+    /// **すべての**ノードを折り畳む（#1752）。1 つでも畳んだら `true`。
+    ///
+    /// ノードごとに [`set_node_expanded`](Self::set_node_expanded) を呼ぶ形にしないのは、
+    /// あちらが 1 回ごとに可視リストを作り直すため。ここは全ノードを走ってから
+    /// [`rebuild_visible`](Self::rebuild_visible) を **1 回**だけ回す。
+    ///
+    /// 畳むのは展開状態だけで、`loaded` と子は落とさない——落とすと再展開のたびに
+    /// 列挙が走り、`reset_node_children`（クラウドルートの refresh）と意味が混ざる。
+    pub fn collapse_all(&mut self) -> bool {
+        let mut changed = false;
+        for node in &mut self.nodes {
+            if node.expanded {
+                node.expanded = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_visible();
+        }
+        changed
+    }
+
+    /// 構造変更のあと、`node` に置いていた選択を落ち着かせる先（PR #1825 のレビュー P2）。
+    ///
+    /// - 変更後も可視なら、そのノード自身
+    /// - 不可視になった（祖先が畳まれた・自身が取り除かれた）なら、**最寄りの可視祖先**
+    /// - どれも可視でなければ `None`（呼び出し側は選択を捨てる）
+    ///
+    /// **「不可視なら据え置き」にしてはいけない。** 選択は表示 index で持つので、据え置くと
+    /// **その index へ繰り上がってきた別のノード**が選択された状態になる。範囲外の index は
+    /// `SelectionManager::set_count` が落とすが、範囲内なら残るので**畳んだ結果ちょうど収まる
+    /// ときだけ静かに別ノードへ移る**——`Shift+F10` や矢印の対象もそちらへ変わる。
+    ///
+    /// 最寄りの可視祖先へ落とすのは、畳んだ張本人の行がそこに居るため（ネイティブ TreeView と
+    /// 同じ着地）。ルートは常に可視なので、実際にはほぼ必ず `Some` になる。
+    ///
+    /// **index だけでなくノードも返す。** 呼び出し側は選択（表示 index）と「直前に選ばれて
+    /// いたノード」の記録（ノードハンドル）の**両方**を更新する必要がある——後者を置き去りに
+    /// すると、着地した祖先が次のユーザー選択変更と読まれて余計なナビゲーションが起きる。
+    pub fn selection_landing(&self, node: usize) -> Option<SelectionLanding> {
+        let mut candidate = Some(node);
+        while let Some(current) = candidate {
+            if let Some(index) = self.visible_index_of(current) {
+                return Some(SelectionLanding {
+                    node: current,
+                    index,
+                });
+            }
+            candidate = self.node_parent(current);
+        }
+        None
     }
 
     /// ノード `node` の解決済み実アイコンを設定する（非同期ロール解決の反映）。
@@ -556,6 +621,103 @@ mod tests {
         assert!(model.pending_load(0).is_none());
         // 子の level は親+1。
         assert_eq!(model.data(1).unwrap().level, 1);
+    }
+
+    /// #1752: `collapse_all` は**深いところまで**畳む。
+    ///
+    /// ルートだけを畳む実装だと、見た目は同じでも子孫の `expanded` が残るので、次にルートを
+    /// 開いた瞬間にサブツリーが丸ごと戻ってくる（「すべて折りたたむ」と言えない）。ツリー監視
+    /// （#537）が「可視かつ展開中」で対象を決めるのも同じ理由で、残った歯は見えないまま効く。
+    #[test]
+    fn collapse_all_collapses_descendants_too() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let a = model.root_nodes()[0];
+        model.set_node_expanded(a, true);
+        let a_children = model.set_node_children(a, vec![dir("a1")]);
+        let a1 = a_children[0];
+        model.set_node_expanded(a1, true);
+        model.set_node_children(a1, vec![dir("a1x")]);
+        assert_eq!(names(&model), vec!["a", "a1", "a1x", "b"]);
+
+        assert!(model.collapse_all(), "1 つでも畳んだら true");
+        assert_eq!(names(&model), vec!["a", "b"]);
+        assert!(!model.is_node_expanded(a));
+        assert!(
+            !model.is_node_expanded(a1),
+            "孫まで畳まないと、親を開き直した瞬間にサブツリーが戻る"
+        );
+
+        // 畳むのは展開状態だけ。子は落とさないので、開き直しても再列挙は要らない。
+        model.set_node_expanded(a, true);
+        assert_eq!(names(&model), vec!["a", "a1", "b"]);
+        assert!(model.pending_load(0).is_none());
+    }
+
+    /// PR #1825 レビュー P2: 畳んで不可視になった選択は**最寄りの可視祖先**へ落とす。
+    ///
+    /// 「不可視なら据え置き」だと、選択は表示 index で持つので**その index へ繰り上がってきた
+    /// 別のノード**が選択された状態になる。ここでは `a1x`（畳む前は index 2）を選んだ状態で
+    /// 全部畳むと可視は `a`(0) / `b`(1) の 2 行——index 2 は範囲外なので `set_count` が落として
+    /// くれるが、**セクションが 8 つ並ぶ実機では範囲内に収まって静かに別ノードへ移る**。
+    /// 落とす先を index ではなくノードから決めれば、件数に依らず正しい行に着く。
+    ///
+    /// **ノードも一緒に返すこと**を併せて押さえる（PR #1825 再レビュー）。呼び出し側は選択
+    /// （表示 index）と「直前に選ばれていたノード」の記録の両方を進める必要があり、index だけ
+    /// では後者を正しく更新できない。
+    #[test]
+    fn selection_lands_on_the_nearest_visible_ancestor_after_collapsing() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let a = model.root_nodes()[0];
+        model.set_node_expanded(a, true);
+        let a1 = model.set_node_children(a, vec![dir("a1")])[0];
+        model.set_node_expanded(a1, true);
+        let a1x = model.set_node_children(a1, vec![dir("a1x")])[0];
+        assert_eq!(names(&model), vec!["a", "a1", "a1x", "b"]);
+        assert_eq!(
+            model.selection_landing(a1x),
+            Some(SelectionLanding {
+                node: a1x,
+                index: 2
+            }),
+            "可視なら自分自身"
+        );
+
+        // `a1` だけ畳む → `a1x` は不可視。着地は最寄りの可視祖先＝`a1`（index 1）。
+        model.set_node_expanded(a1, false);
+        assert_eq!(
+            model.selection_landing(a1x),
+            Some(SelectionLanding { node: a1, index: 1 }),
+            "畳んだ張本人の行（a1）へ落ちること。据え置くと index 2 の `b` が選ばれる"
+        );
+
+        // 全部畳む → `a1` も不可視。さらに上の `a`（index 0）まで遡る。
+        model.collapse_all();
+        assert_eq!(names(&model), vec!["a", "b"]);
+        assert_eq!(
+            model.selection_landing(a1x),
+            Some(SelectionLanding { node: a, index: 0 }),
+            "祖先を 1 段だけ見るのでは足りない（a1 も不可視）"
+        );
+    }
+
+    /// ルートは常に可視なので、ルート自身の着地は自分（＝据え置きと同じ）。
+    #[test]
+    fn selection_landing_of_a_root_is_itself() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        model.collapse_all();
+        let b = model.root_nodes()[1];
+        assert_eq!(
+            model.selection_landing(b),
+            Some(SelectionLanding { node: b, index: 1 })
+        );
+    }
+
+    /// 何も展開していなければ `collapse_all` は `false`（呼び出し側が再レイアウトを省ける）。
+    #[test]
+    fn collapse_all_reports_no_change_when_already_collapsed() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        assert!(!model.collapse_all());
+        assert_eq!(names(&model), vec!["a", "b"]);
     }
 
     /// #1675: 見出しの載せ直しは**名前だけ**を差し替え、ルートの並びも展開状態も動かさない。
