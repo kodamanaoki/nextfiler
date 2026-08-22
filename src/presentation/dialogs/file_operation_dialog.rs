@@ -6,18 +6,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST, CallWindowProcW, DefWindowProcW, ES_PASSWORD,
-    GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST, CallWindowProcW, DefWindowProcW,
+    ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
+    WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -97,6 +98,25 @@ pub struct FileOperationDialog {
     registered_folder_manager: Arc<RegisteredFolderManager>,
 }
 
+/// 圧縮ダイアログで確定した内容（#866 の形式 + #1650 のパスワード + #1454 の圧縮レベル）。
+///
+/// 組で返していたのを名前付きにしたのは、`(String, ArchiveFormat, String)` の 3 つめが
+/// パスワードであることが呼び出し側から読めなくなったため。**どれも「画面に出ていた値」**で、
+/// 名前欄の拡張子との調停や鍵と形式の突き合わせは呼び出し側が行う
+/// （[`FileOperationDialog::show_compress`] の約束）。
+///
+/// [`Debug`] は実装しない（鍵がログへ落ちる経路を作らないため。#1397 と同じ規約）。
+pub struct CompressChoice {
+    /// 入力されたアーカイブ名。
+    pub name: String,
+    /// 形式コンボで選ばれていた形式。
+    pub format: ArchiveFormat,
+    /// 圧縮レベルコンボで選ばれていた段階。圧縮を持たない形式（TAR）では使われない。
+    pub level: CompressionLevel,
+    /// パスワード欄の文字列。空なら暗号化しない。
+    pub password: String,
+}
+
 /// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
 ///
 /// 行を足すたびにレイアウト計算へ分岐が増えないよう、位置と幅は共通のままにして、
@@ -147,6 +167,21 @@ enum ExtraRowKind {
     /// [`parse_split_size`](crate::domain::split_size::parse_split_size) が読める綴りに
     /// してあるため、選んでも打っても同じ経路で解釈できる。
     Size { text: String, choices: Vec<String> },
+    /// 圧縮レベルの選択（#1454）。候補から選ぶだけなので `CBS_DROPDOWNLIST`。
+    ///
+    /// **候補は形式で変わる**（[`ArchiveFormat::compression_levels`]）ので、形式行と違って
+    /// 一覧を行に持つ。`Size` が候補を持つのと同じ形だが、あちらは開いてから変わらない
+    /// のに対し、こちらは形式コンボの変更に合わせて
+    /// [`sync_level_row`](DialogState::sync_level_row) が入れ替える。
+    ///
+    /// 候補から外れたときの `selected` は**表示に合わせて寄せる**（無圧縮の ZIP から
+    /// TAR + gzip へ移ると最速になる）。控えだけ元のレベルを覚えておけば ZIP へ戻したときに
+    /// 復元できるが、そうすると**画面に出ていない値を返す**ことになる——このダイアログは
+    /// 「見えているものをそのまま返す」（[`FileOperationDialog::show_compress`]）で揃えてある。
+    Level {
+        selected: CompressionLevel,
+        choices: Vec<CompressionLevel>,
+    },
     /// 書庫に掛けるパスワード（#1650）。空なら暗号化しない。
     ///
     /// 値はこの行と戻り値にしか現れない。履歴（`HistoryManager`）へは渡さない——
@@ -167,6 +202,7 @@ impl ExtraRowKind {
     fn text_key(&self) -> &'static str {
         match self {
             Self::Format(_) => "op-compress-format-label",
+            Self::Level { .. } => "op-compress-level-label",
             Self::Size { .. } => "op-split-size-label",
             Self::Password(_) => "op-compress-password-label",
             Self::MoveSelection(_) => "op-create-dir-move-selection",
@@ -176,7 +212,7 @@ impl ExtraRowKind {
     /// 本体コントロールの見た目。
     fn shape(&self) -> ExtraShape {
         match self {
-            Self::Format(_) => ExtraShape::Combo { editable: false },
+            Self::Format(_) | Self::Level { .. } => ExtraShape::Combo { editable: false },
             Self::Size { .. } => ExtraShape::Combo { editable: true },
             Self::Password(_) => ExtraShape::PasswordEdit,
             Self::MoveSelection(_) => ExtraShape::Checkbox,
@@ -191,6 +227,11 @@ impl ExtraRowKind {
                 .iter()
                 .map(|f| f.label().to_string())
                 .collect(),
+            // 段階名は固有名詞ではないので訳す（形式名との違い）。並びは弱い順のまま。
+            Self::Level { choices, .. } => choices
+                .iter()
+                .map(|level| crate::infrastructure::i18n::tr(level.label_key()))
+                .collect(),
             Self::Size { choices, .. } => choices.clone(),
             Self::Password(_) | Self::MoveSelection(_) => Vec::new(),
         }
@@ -200,6 +241,7 @@ impl ExtraRowKind {
     fn initial_index(&self) -> Option<usize> {
         match self {
             Self::Format(selected) => ArchiveFormat::ALL.iter().position(|f| f == selected),
+            Self::Level { selected, choices } => choices.iter().position(|l| l == selected),
             Self::Size { .. } | Self::Password(_) | Self::MoveSelection(_) => None,
         }
     }
@@ -207,7 +249,7 @@ impl ExtraRowKind {
     /// 最初に入れる文字列。候補の選択で初期化する種別では `None`。
     fn initial_text(&self) -> Option<&str> {
         match self {
-            Self::Format(_) | Self::MoveSelection(_) => None,
+            Self::Format(_) | Self::Level { .. } | Self::MoveSelection(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) => Some(text),
         }
@@ -217,7 +259,7 @@ impl ExtraRowKind {
     fn initial_check(&self) -> Option<bool> {
         match self {
             Self::MoveSelection(checked) => Some(*checked),
-            Self::Format(_) | Self::Size { .. } | Self::Password(_) => None,
+            Self::Format(_) | Self::Level { .. } | Self::Size { .. } | Self::Password(_) => None,
         }
     }
 
@@ -227,6 +269,15 @@ impl ExtraRowKind {
             Self::Format(selected) => {
                 if let Some(current) = DialogState::selected_format(control) {
                     *selected = current;
+                }
+            }
+            // 候補が空（TAR）のときは `CB_ERR` が返るので、控えをそのまま残す。返した値は
+            // 書き出し側で使われない（圧縮を持たない形式なので）。
+            Self::Level { selected, choices } => {
+                if let Some(current) =
+                    DialogState::selected_index(control).and_then(|i| choices.get(i))
+                {
+                    *selected = *current;
                 }
             }
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
@@ -257,6 +308,63 @@ fn move_selection_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> 
     kinds
         .into_iter()
         .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
+}
+
+/// 圧縮ダイアログが載せる任意行（#866 の形式 / #1454 の圧縮レベル / #1650 のパスワード）。
+///
+/// 並びがそのまま画面の上から下になる。組み立てと読み取り（[`compress_choice`]）を隣に
+/// 置いてあるのは、行を 1 つ足すときに**両方**を直させるため。
+fn compress_rows(
+    initial_format: ArchiveFormat,
+    initial_level: CompressionLevel,
+) -> Vec<ExtraRowKind> {
+    vec![
+        ExtraRowKind::Format(initial_format),
+        ExtraRowKind::Level {
+            selected: initial_level,
+            // 実際の候補は `sync_level_row` が形式に合わせて入れる。ここで初期形式ぶんを
+            // 組み立てると、同じ規則が 2 か所になる。
+            choices: Vec::new(),
+        },
+        ExtraRowKind::Password(String::new()),
+    ]
+}
+
+/// 圧縮レベル行が、いま選ばれている形式に対して**どうあるべきか**（#1454）。
+///
+/// 返すのは `(候補, 選ばせる段階)`。候補が空なら欄は無効（圧縮を持たない形式）で、
+/// そのとき選ばせる段階も `None` になる。
+///
+/// Win32 の呼び出しから切り離してあるのは、規則そのもの——「候補は形式が決める」
+/// 「選択はできるだけ保つ」「圧縮が無ければ欄ごと無効」——をテストで縛るため。
+/// [`sync_level_row`](DialogState::sync_level_row) はこの答えをコントロールへ写すだけにする。
+fn level_row_state(
+    format: ArchiveFormat,
+    selected: CompressionLevel,
+) -> (&'static [CompressionLevel], Option<CompressionLevel>) {
+    (format.compression_levels(), format.nearest_level(selected))
+}
+
+/// 確定した任意行から圧縮ダイアログの答えを組み立てる（[`compress_rows`] の対）。
+fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
+    let mut format = None;
+    let mut level = None;
+    let mut password = String::new();
+    for kind in extra {
+        match kind {
+            ExtraRowKind::Format(f) => format = Some(f),
+            ExtraRowKind::Level { selected, .. } => level = Some(selected),
+            ExtraRowKind::Password(p) => password = p,
+            ExtraRowKind::Size { .. } | ExtraRowKind::MoveSelection(_) => {}
+        }
+    }
+    // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
+    CompressChoice {
+        name,
+        format: format.unwrap_or_default(),
+        level: level.unwrap_or_default(),
+        password,
+    }
 }
 
 /// 任意行の確定値から「選択項目を移動する」の答えを取り出す（#1412）。行が無ければ偽。
@@ -693,12 +801,79 @@ impl DialogState {
         }
     }
 
+    /// コンボの現在選択の位置。選択が無い（`CB_ERR` = -1）ときは `None`。
+    fn selected_index(combo: HWND) -> Option<usize> {
+        let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))) };
+        usize::try_from(index.0).ok()
+    }
+
     /// コンボの現在選択から形式を引く。選択が無い（`CB_ERR`）ときは `None`。
     fn selected_format(combo: HWND) -> Option<ArchiveFormat> {
-        let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))) };
-        usize::try_from(index.0)
-            .ok()
-            .and_then(|i| ArchiveFormat::ALL.get(i).copied())
+        Self::selected_index(combo).and_then(|i| ArchiveFormat::ALL.get(i).copied())
+    }
+
+    /// 圧縮レベル行の候補を、いま選ばれている形式に合わせて入れ替える（#1454）。
+    ///
+    /// 形式によって選べる段階が違う（[`ArchiveFormat::compression_levels`]）ので、
+    /// パスワード行のように有効・無効を切り替えるだけでは足りない——`.tar.gz` に
+    /// 「無圧縮」が並んだままだと、選べてしまう。中身ごと差し替える。
+    ///
+    /// **選択はできるだけ保つ**（[`ArchiveFormat::nearest_level`]）。ZIP で「最高圧縮」に
+    /// してから `.tar.xz` へ移ったとき、毎回「標準」へ戻されるのでは選び直しになる。
+    /// 候補から外れたレベル（`.tar.gz` の「無圧縮」）は寄せた先が控えにも入る——
+    /// このダイアログは見えているものをそのまま返す約束なので、控えだけ元の値を覚える形は
+    /// 採らない。
+    ///
+    /// 圧縮を持たない TAR では候補が空になり、欄は無効化される。控えのレベルはそのまま残る
+    /// ので、形式を戻せば元の選択が戻る。
+    fn sync_level_row(&mut self) {
+        let Some(format) = self.current_format() else {
+            return;
+        };
+        for row in self.extra_rows.iter_mut() {
+            let ExtraRowKind::Level { selected, choices } = &mut row.kind else {
+                continue;
+            };
+            let (levels, kept) = level_row_state(format, *selected);
+            if let Some(level) = kept {
+                *selected = level;
+            }
+            unsafe {
+                let _ = EnableWindow(row.control, !levels.is_empty());
+            }
+            if choices.as_slice() == levels {
+                continue;
+            }
+            *choices = levels.to_vec();
+
+            unsafe {
+                let _ = SendMessageW(row.control, CB_RESETCONTENT, None, None);
+            }
+            for level in levels {
+                let text: Vec<u16> = crate::infrastructure::i18n::tr(level.label_key())
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    let _ = SendMessageW(
+                        row.control,
+                        CB_ADDSTRING,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(text.as_ptr() as isize)),
+                    );
+                }
+            }
+            if let Some(index) = kept.and_then(|level| levels.iter().position(|l| *l == level)) {
+                unsafe {
+                    let _ = SendMessageW(
+                        row.control,
+                        CB_SETCURSEL,
+                        Some(WPARAM(index)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+        }
     }
 
     unsafe fn create_controls(
@@ -784,8 +959,9 @@ impl DialogHandler for DialogState {
             row.label = label;
             row.control = control;
         }
-        // 形式に依存する行（パスワード）の有効・無効を初期選択に合わせておく。
+        // 形式に依存する行（パスワード・圧縮レベル）を初期選択に合わせておく。
         self.sync_password_row_enabled();
+        self.sync_level_row();
 
         self.window = window;
         self.edit_handle = edit_h;
@@ -998,8 +1174,10 @@ impl DialogHandler for DialogState {
             return Some(LRESULT(0));
         };
 
-        // パスワード行の可否は形式で決まる（#1650）。形式を変えた直後に反映する。
+        // パスワード行の可否（#1650）と圧縮レベルの候補（#1454）は形式で決まる。
+        // 形式を変えた直後に反映する。
         self.sync_password_row_enabled();
+        self.sync_level_row();
 
         // 名前欄の拡張子を選んだ形式へ追従させる。ユーザーが名前部分を編集していても
         // 拡張子だけを差し替えるので、入力内容は失われない。
@@ -1097,10 +1275,13 @@ impl FileOperationDialog {
             }))
     }
 
-    /// 形式選択コンボとパスワード欄付きで表示する（圧縮専用、#866 / #1650）。
+    /// 形式コンボ・圧縮レベルコンボ・パスワード欄付きで表示する（圧縮専用、#866 / #1650 /
+    /// #1454）。
     ///
-    /// 戻り値は「入力されたアーカイブ名」「コンボで選ばれていた形式」「パスワード欄の文字列」
-    /// の組。名前と形式が食い違う（手で `.7z` と打ちながらコンボは ZIP のまま、など）場合の
+    /// `initial_level` はそのまま選べるとは限らない（形式ごとに候補が違う）。選べない
+    /// レベルは開いた時点で最も近いものへ寄る（[`ArchiveFormat::nearest_level`]）。
+    ///
+    /// 名前と形式が食い違う（手で `.7z` と打ちながらコンボは ZIP のまま、など）場合の
     /// 調停は [`ArchiveFormat::resolve_for_name`] が担当する——ここでは**見えているものを
     /// そのまま**返す。パスワードと形式の突き合わせも同じ理由で呼び出し側
     /// （[`CompressOptions::new`](crate::domain::archive_format::CompressOptions::new)）が行う。
@@ -1109,33 +1290,19 @@ impl FileOperationDialog {
         title: &str,
         initial_name: &str,
         initial_format: ArchiveFormat,
+        initial_level: CompressionLevel,
         history: Vec<String>,
         h_font: HFONT,
-    ) -> anyhow::Result<Option<(String, ArchiveFormat, String)>> {
+    ) -> anyhow::Result<Option<CompressChoice>> {
         Ok(self
             .show_inner(
                 title,
                 initial_name,
                 history,
                 h_font,
-                vec![
-                    ExtraRowKind::Format(initial_format),
-                    ExtraRowKind::Password(String::new()),
-                ],
+                compress_rows(initial_format, initial_level),
             )?
-            .map(|(name, extra)| {
-                let mut format = None;
-                let mut password = String::new();
-                for kind in extra {
-                    match kind {
-                        ExtraRowKind::Format(f) => format = Some(f),
-                        ExtraRowKind::Password(p) => password = p,
-                        ExtraRowKind::Size { .. } | ExtraRowKind::MoveSelection(_) => {}
-                    }
-                }
-                // 形式行が消える経路は無いが、既定（ZIP）へ倒して型で穴を塞いでおく。
-                (name, format.unwrap_or_default(), password)
-            }))
+            .map(|(name, extra)| compress_choice(name, extra)))
     }
 
     fn show_inner(
@@ -1245,7 +1412,7 @@ mod tests {
     /// 各行は入力欄の下端より下に置かれ、重ならず、ボタン帯の区切り線に食い込まない。
     #[test]
     fn the_extra_rows_sit_between_the_edit_and_the_button_area() {
-        const ROWS: usize = 2; // 圧縮ダイアログ（形式 + パスワード）
+        const ROWS: usize = 3; // 圧縮ダイアログ（形式 + 圧縮レベル + パスワード）
         assert!(extra_row_y_96(0) >= EDIT_Y + EDIT_H);
         for index in 0..ROWS {
             assert!(
@@ -1303,6 +1470,35 @@ mod tests {
         assert_eq!(size.text_key(), "op-split-size-label");
         assert_eq!(size.initial_check(), None);
 
+        // 圧縮レベル行（#1454）は形式行と同じ選ぶだけのコンボだが、候補は行が持つ。
+        let level = ExtraRowKind::Level {
+            selected: CompressionLevel::Best,
+            choices: ArchiveFormat::TarGz.compression_levels().to_vec(),
+        };
+        assert!(matches!(
+            level.shape(),
+            ExtraShape::Combo { editable: false }
+        ));
+        assert_eq!(level.initial_text(), None);
+        assert_eq!(
+            level.initial_index(),
+            ArchiveFormat::TarGz
+                .compression_levels()
+                .iter()
+                .position(|l| *l == CompressionLevel::Best)
+        );
+        assert_eq!(
+            level.items(),
+            ArchiveFormat::TarGz
+                .compression_levels()
+                .iter()
+                .map(|l| crate::infrastructure::i18n::tr(l.label_key()))
+                .collect::<Vec<_>>(),
+            "候補は形式が出す段階を弱い順にそのまま並べる"
+        );
+        assert_eq!(level.text_key(), "op-compress-level-label");
+        assert_eq!(level.initial_check(), None);
+
         let password = ExtraRowKind::Password("hunter2".to_string());
         assert!(matches!(password.shape(), ExtraShape::PasswordEdit));
         assert_eq!(password.initial_text(), Some("hunter2"));
@@ -1319,6 +1515,97 @@ mod tests {
         assert!(move_selection.items().is_empty());
         assert_eq!(move_selection.text_key(), "op-create-dir-move-selection");
         assert_eq!(move_selection.initial_check(), Some(true));
+    }
+
+    /// 圧縮ダイアログの行は「形式 → 圧縮レベル → パスワード」の 3 本（#866 / #1454 / #1650）。
+    ///
+    /// 並びは画面の上から下そのものなので、入れ替わると欄とラベルの対応が変わる。
+    #[test]
+    fn the_compress_dialog_stacks_format_level_and_password() {
+        let rows = compress_rows(ArchiveFormat::SevenZ, CompressionLevel::Best);
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(
+            rows[0],
+            ExtraRowKind::Format(ArchiveFormat::SevenZ)
+        ));
+        assert!(matches!(
+            rows[1],
+            ExtraRowKind::Level {
+                selected: CompressionLevel::Best,
+                ..
+            }
+        ));
+        assert!(matches!(&rows[2], ExtraRowKind::Password(p) if p.is_empty()));
+
+        // レベル行の候補は開いてから形式に合わせて入る（ここで作ると規則が 2 か所になる）。
+        assert!(
+            matches!(&rows[1], ExtraRowKind::Level { choices, .. } if choices.is_empty()),
+            "候補の決定は sync_level_row の 1 か所だけであるべき"
+        );
+    }
+
+    /// 形式を切り替えたときにレベル行がどうなるか（#1454）。`sync_level_row` はこの答えを
+    /// コントロールへ写すだけなので、規則の側をここで固定する。
+    #[test]
+    fn the_level_row_follows_the_format() {
+        // 圧縮を持たない形式では候補が空＝欄を無効にし、選ばせる段階も無い。
+        let (levels, kept) = level_row_state(ArchiveFormat::Tar, CompressionLevel::Best);
+        assert!(levels.is_empty(), "TAR に候補があってはいけない");
+        assert_eq!(kept, None);
+
+        // 選べる段階はそのまま保つ（毎回既定へ戻されると選び直しになる）。
+        let (levels, kept) = level_row_state(ArchiveFormat::TarXz, CompressionLevel::Best);
+        assert_eq!(levels, CompressionLevel::WITHOUT_STORE);
+        assert_eq!(kept, Some(CompressionLevel::Best));
+
+        // 選べない段階（tar 系の無圧縮）は最も近い段階へ寄る。
+        let (levels, kept) = level_row_state(ArchiveFormat::TarGz, CompressionLevel::Store);
+        assert_eq!(levels, CompressionLevel::WITHOUT_STORE);
+        assert_eq!(kept, Some(CompressionLevel::Fastest));
+
+        // 寄せた先は必ず候補の中にある（どの形式・どの段階から来ても）。
+        for format in ArchiveFormat::ALL {
+            for selected in CompressionLevel::ALL {
+                let (levels, kept) = level_row_state(*format, *selected);
+                match kept {
+                    Some(level) => assert!(
+                        levels.contains(&level),
+                        "{format:?}/{selected:?}: 候補に無い {level:?} を選ばせようとしている"
+                    ),
+                    None => assert!(
+                        levels.is_empty(),
+                        "{format:?}/{selected:?}: 候補があるのに何も選ばせない"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// 確定した行から答えを組み立てる向き（#1454）。**どの行がどのフィールドになるか**を
+    /// 固定する——3 つのうち 2 つが文字列と列挙で、取り違えても型検査は通る。
+    #[test]
+    fn the_compress_answer_takes_each_field_from_its_own_row() {
+        let choice = compress_choice(
+            "backup.7z".to_string(),
+            vec![
+                ExtraRowKind::Format(ArchiveFormat::SevenZ),
+                ExtraRowKind::Level {
+                    selected: CompressionLevel::Store,
+                    choices: CompressionLevel::ALL.to_vec(),
+                },
+                ExtraRowKind::Password("hunter2".to_string()),
+            ],
+        );
+        assert_eq!(choice.name, "backup.7z");
+        assert_eq!(choice.format, ArchiveFormat::SevenZ);
+        assert_eq!(choice.level, CompressionLevel::Store);
+        assert_eq!(choice.password, "hunter2");
+
+        // 行が欠けた組み立て（起こらないはずの形）は既定へ倒す。空の鍵＝暗号化しない。
+        let fallback = compress_choice("plain.zip".to_string(), Vec::new());
+        assert_eq!(fallback.format, ArchiveFormat::default());
+        assert_eq!(fallback.level, CompressionLevel::default());
+        assert!(fallback.password.is_empty());
     }
 
     /// チェックボックスの行だけがラベル列を使わず、行の幅をまるごと使う（#1412）。

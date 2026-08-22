@@ -2354,7 +2354,7 @@ mod tests {
     #[test]
     fn compress_resolves_the_format_and_remembers_it() {
         use crate::application::job_manager::file_op;
-        use crate::domain::archive_format::ArchiveFormat;
+        use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
         use crate::domain::config::ConfigStore;
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
         use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
@@ -2394,7 +2394,11 @@ mod tests {
         // 既定名・初期選択は前回値から作られる。
         assert_eq!(
             *dialog_service.compress_calls.lock().unwrap(),
-            vec![("report.7z".to_string(), ArchiveFormat::SevenZ)],
+            vec![(
+                "report.7z".to_string(),
+                ArchiveFormat::SevenZ,
+                CompressionLevel::default()
+            )],
             "既定名の拡張子と初期選択は前回選んだ形式に従うべき"
         );
 
@@ -2409,11 +2413,16 @@ mod tests {
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         let calls = fs.get_calls();
         match calls.as_slice() {
-            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, format, password)] => {
+            [crate::tests::mocks::CallLog::CompressItems(srcs, dest, format, password, level)] => {
                 assert_eq!(srcs, &[PathBuf::from("C:\\report.txt")]);
                 assert_eq!(dest, &PathBuf::from("C:\\report.tar.gz"));
                 assert_eq!(*format, ArchiveFormat::TarGz);
                 assert_eq!(password.as_deref(), None, "空欄は鍵なしとして届くべき");
+                assert_eq!(
+                    *level,
+                    CompressionLevel::default(),
+                    "レベルを触らなければ既定のまま届くべき"
+                );
             }
             other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
         }
@@ -2543,7 +2552,9 @@ mod tests {
 
             notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
             match fs.get_calls().as_slice() {
-                [crate::tests::mocks::CallLog::CompressItems(_, dest, format, password)] => {
+                [
+                    crate::tests::mocks::CallLog::CompressItems(_, dest, format, password, _level),
+                ] => {
                     assert_eq!(dest, &PathBuf::from(format!("C:\\{typed}")));
                     assert_eq!(*format, expected, "{typed}: 手入力の拡張子が勝つべき");
                     assert_eq!(
@@ -2587,6 +2598,150 @@ mod tests {
 
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         assert_eq!(fs.get_calls().len(), 1, "別名なら通常どおり投入される");
+    }
+
+    /// 選んだ圧縮レベルが FS まで届き、**次回の初期選択として記憶される**（#1454）。
+    #[test]
+    fn compress_carries_the_level_through_and_remembers_it() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(config_store.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result_with_level(Some((
+            "report.zip".to_string(),
+            ArchiveFormat::Zip,
+            String::new(),
+            CompressionLevel::Best,
+        )));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        match fs.get_calls().as_slice() {
+            [crate::tests::mocks::CallLog::CompressItems(_, _, _, _, level)] => {
+                assert_eq!(
+                    *level,
+                    CompressionLevel::Best,
+                    "選んだレベルが FS まで届いていない"
+                );
+            }
+            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+        }
+        assert_eq!(
+            config_store.load().last_compress_level(),
+            CompressionLevel::Best,
+            "次に開いたときの初期選択として記憶されるべき"
+        );
+    }
+
+    /// **圧縮を持たない形式で確定したときはレベルを記憶しない**（#1454）。
+    ///
+    /// TAR ではレベル欄が無効なので、そこで確定した値は利用者が選んだものではない。覚えると、
+    /// 次に ZIP を開いたときの初期選択が TAR を作る前の値から勝手に動く。
+    #[test]
+    fn compress_does_not_remember_a_level_the_format_never_offered() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.load();
+            config.last_compress_level = Some(CompressionLevel::Good.config_key().to_string());
+            config_store.save(&config).expect("保存できる");
+        }
+        state.services.config_repository = Some(config_store.clone());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // TAR は段階を出さない。無効な欄の値がそのまま返ってくる状況。
+        dialog_service.push_compress_result_with_level(Some((
+            "report.tar".to_string(),
+            ArchiveFormat::Tar,
+            String::new(),
+            CompressionLevel::Store,
+        )));
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
+        assert_eq!(
+            config_store.load().last_compress_level(),
+            CompressionLevel::Good,
+            "レベルを出さない形式での確定は記憶を動かしてはいけない"
+        );
+        assert_eq!(
+            config_store.load().last_compress_format(),
+            ArchiveFormat::Tar,
+            "形式のほうは記憶される"
+        );
+    }
+
+    /// 前回のレベルがダイアログの初期選択として渡る（#1454）。形式と同じ 1 回の読み込みから取る。
+    #[test]
+    fn compress_offers_the_remembered_level_as_the_initial_selection() {
+        use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.load();
+            config.last_compress_format = Some(ArchiveFormat::SevenZ.config_key().to_string());
+            config.last_compress_level = Some(CompressionLevel::Fastest.config_key().to_string());
+            config_store.save(&config).expect("保存できる");
+        }
+        state.services.config_repository = Some(config_store);
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_compress_result(None);
+
+        FileOperationController::handle_compress_paths(&mut state, window);
+
+        assert_eq!(
+            *dialog_service.compress_calls.lock().unwrap(),
+            vec![(
+                "report.7z".to_string(),
+                ArchiveFormat::SevenZ,
+                CompressionLevel::Fastest
+            )],
+            "初期選択は前回の形式とレベルの両方に従うべき"
+        );
     }
 
     /// 既定のアーカイブ名が選択項目と衝突しない（PR#1273 レビュー P1）。

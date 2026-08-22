@@ -126,6 +126,52 @@ impl ArchiveFormat {
         Self::from_file_name(name).unwrap_or(chosen)
     }
 
+    /// この形式で選べる圧縮レベル（#1454）。**強い順ではなく弱い順**（`ALL` の宣言順）で、
+    /// UI のドロップダウンはこの並びをそのまま出す。空を返す形式ではレベルを選べない。
+    ///
+    /// ワイルドカードを使わない網羅 `match` にしてあるので、形式を 1 つ足すとここで必ず
+    /// 「どのレベルを出すか」の判断を迫られる。
+    ///
+    /// 3 通りに分かれる理由は形式ごとの事情そのものである。
+    ///
+    /// - **ZIP / 7z は 6 段階**。無圧縮を「格納」（ZIP は `Stored`、7z は `COPY`）として
+    ///   本当に表現できる。
+    /// - **tar + 圧縮の 4 形式は無圧縮を除いた 5 段階**。ここでの「無圧縮」は
+    ///   *tar をそのまま置く*ことに他ならず、それは **TAR 形式を選ぶこと**で得られる。
+    ///   同じことを 2 通りに書けるようにすると、`.tar.gz` という名前の中身が tar と
+    ///   区別できない書庫を作れてしまう。
+    /// - **TAR は空**。器だけで圧縮を持たないので、レベルという概念が無い（UI では欄ごと
+    ///   無効化する）。
+    pub const fn compression_levels(self) -> &'static [CompressionLevel] {
+        match self {
+            ArchiveFormat::Zip | ArchiveFormat::SevenZ => CompressionLevel::ALL,
+            ArchiveFormat::TarGz
+            | ArchiveFormat::TarBz2
+            | ArchiveFormat::TarXz
+            | ArchiveFormat::TarZst => CompressionLevel::WITHOUT_STORE,
+            ArchiveFormat::Tar => &[],
+        }
+    }
+
+    /// この形式で `level` をそのまま選べるか（[`compression_levels`](Self::compression_levels)
+    /// に含まれるか）。
+    pub fn offers_level(self, level: CompressionLevel) -> bool {
+        self.compression_levels().contains(&level)
+    }
+
+    /// この形式で選べるレベルのうち `level` に最も近いもの。選べるレベルが無い形式では `None`。
+    ///
+    /// 形式を変えたときに、それまで選んでいたレベルを**できるだけ保つ**ために使う
+    /// （`.zip` で「無圧縮」を選んでから `.tar.gz` へ切り替えたら「最速」になる）。
+    /// 距離は宣言順（弱い順）の添字差で測る。
+    pub fn nearest_level(self, level: CompressionLevel) -> Option<CompressionLevel> {
+        let target = level.order();
+        self.compression_levels()
+            .iter()
+            .copied()
+            .min_by_key(|candidate| candidate.order().abs_diff(target))
+    }
+
     /// この形式でパスワード付きの書庫を**作成**できるか（#1650）。
     ///
     /// ワイルドカードを使わない網羅 `match` にしてあるので、形式を 1 つ足すと
@@ -166,12 +212,95 @@ impl ArchiveFormat {
     }
 }
 
-/// 書庫を 1 つ作るときの指定をまとめたもの（#866 の形式 + #1650 のパスワード）。
+/// 圧縮レベルの一覧・設定キー・ラベルのキーを **1 か所** から生成する（#1454）。
 ///
-/// 形式だけを引数で運んでいたのを束ねたのは、圧縮ダイアログへ載る指定が今後も増えるため
-/// （#1454 の圧縮レベル）。増えるたびに
+/// 理由は `archive_formats!` と同じ——`ALL` を別に書くと、レベルを足したときに片方だけ
+/// 更新しても型検査を通ってしまう。並びは**弱い順**（先頭が無圧縮、末尾が最高圧縮）で、
+/// [`CompressionLevel::order`] と「近いレベル」の計算がこの順序に依存する。
+macro_rules! compression_levels {
+    ($( $variant:ident => $key:literal, $label_key:literal );* $(;)?) => {
+        /// 圧縮の強さ（#1454）。**どの形式でも同じ 6 段階**で、実際の数値への読み替えは
+        /// 書き出し側（`infrastructure::local_filesystem::archive`）が形式ごとに行う。
+        ///
+        /// クレートごとの生の数値（gzip の 0-9・zstd の 1-22 …）をそのまま運ばないのは、
+        /// 範囲も既定値も形式ごとにばらばらで、UI から運ぶ 1 つの値としては意味が定まらない
+        /// ため。段階だけを運び、読み替えを 1 か所に集める。
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum CompressionLevel {
+            $( #[doc = $label_key] $variant, )*
+        }
+
+        impl CompressionLevel {
+            /// 全レベル（**弱い順**）。UI のドロップダウンもこの順で並べる。
+            pub const ALL: &'static [CompressionLevel] = &[ $( CompressionLevel::$variant, )* ];
+
+            /// 設定ファイルへ保存する文字列。
+            pub const fn config_key(self) -> &'static str {
+                match self { $( CompressionLevel::$variant => $key, )* }
+            }
+
+            /// 表示名の i18n キー。形式名（[`ArchiveFormat::label`]）と違い固有名詞ではないので
+            /// 翻訳する。解決は表示側（`i18n::tr`）が行い、ここではキーだけを返す。
+            pub const fn label_key(self) -> &'static str {
+                match self { $( CompressionLevel::$variant => $label_key, )* }
+            }
+        }
+    };
+}
+
+compression_levels! {
+    Store   => "store",   "op-compress-level-store";
+    Fastest => "fastest", "op-compress-level-fastest";
+    Fast    => "fast",    "op-compress-level-fast";
+    Normal  => "normal",  "op-compress-level-normal";
+    Good    => "good",    "op-compress-level-good";
+    Best    => "best",    "op-compress-level-best";
+}
+
+impl Default for CompressionLevel {
+    /// 既定は「標準」。#1454 以前は各クレートの既定に任せていたので、その位置に最も近い。
+    fn default() -> Self {
+        CompressionLevel::Normal
+    }
+}
+
+impl CompressionLevel {
+    /// 無圧縮を除いた全レベル。tar + 圧縮の形式が出す選択肢
+    /// （[`ArchiveFormat::compression_levels`] を参照）。
+    ///
+    /// `ALL` から導かず並べ直しているのは const で絞り込めないため。取り残されないよう
+    /// 「`ALL` から `Store` を除いたものと一致する」ことをテストで縛ってある。
+    pub const WITHOUT_STORE: &'static [CompressionLevel] = &[
+        CompressionLevel::Fastest,
+        CompressionLevel::Fast,
+        CompressionLevel::Normal,
+        CompressionLevel::Good,
+        CompressionLevel::Best,
+    ];
+
+    /// 設定文字列から復元する。未知の値は `None`（呼び出し側が既定へフォールバックする）。
+    /// 文字列で持つ理由は [`ArchiveFormat::from_config_key`] と同じ。
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|l| l.config_key() == key)
+    }
+
+    /// 弱い順の位置。0 が無圧縮で、大きいほど強い。段階どうしの距離を測るのに使う。
+    pub fn order(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|l| *l == self)
+            .expect("CompressionLevel::ALL は全バリアントを含む（マクロが生成している）")
+    }
+}
+
+/// 書庫を 1 つ作るときの指定をまとめたもの（#866 の形式 + #1650 のパスワード
+/// + #1454 の圧縮レベル）。
+///
+/// 形式だけを引数で運んでいたのを束ねたのは、圧縮ダイアログへ載る指定が増えるため。増える
+/// たびに
 /// [`compress_items`](crate::domain::file_system::CompressibleFileSystem::compress_items) の
-/// 引数を足すと、UI からジョブまでの 5 層すべての呼び出しを書き換えることになる。
+/// 引数を足すと、UI からジョブまでの 5 層すべての呼び出しを書き換えることになる
+/// （#1454 の圧縮レベルは実際にここへ足すだけで済んだ）。
 ///
 /// **不正な組み合わせを作れないようにしてある。** パスワードは
 /// [`ArchiveFormat::supports_password`] が真の形式にしか付けられず、[`new`](Self::new) が
@@ -186,31 +315,52 @@ pub struct CompressOptions {
     /// ——ダイアログのパスワード欄は既定で空なので、空を「長さ 0 の鍵」と解釈すると
     /// 何も入力しなかった利用者の書庫が暗号化されてしまう。
     password: Option<String>,
+    /// 圧縮の強さ（#1454）。**形式が選択肢として出さないレベルもここへ入りうる**——
+    /// 名前欄へ直接打った拡張子は形式コンボより優先される（[`ArchiveFormat::resolve_for_name`]）
+    /// ので、`.zip` で「無圧縮」を選んでから名前を `backup.tar.bz2` に打ち替える経路が残る。
+    /// 鍵（[`ArchiveFormat::supports_password`]）と違って**この食い違いに実害が無い**
+    /// ——利用者の期待より強く圧縮されるだけで、意図しない平文の書庫のような事故にならない
+    /// ——ので、拒否せず書き出し側が形式ごとに読み替える（そこは全レベルを網羅した `match`）。
+    level: CompressionLevel,
 }
 
 impl CompressOptions {
-    /// 形式と鍵から作る。鍵に対応しない形式へ鍵を渡すと
+    /// 形式・鍵・圧縮レベルから作る。鍵に対応しない形式へ鍵を渡すと
     /// [`AppError::ArchivePasswordUnsupportedFormat`] で失敗する。
-    pub fn new(format: ArchiveFormat, password: Option<String>) -> Result<Self, AppError> {
+    pub fn new(
+        format: ArchiveFormat,
+        password: Option<String>,
+        level: CompressionLevel,
+    ) -> Result<Self, AppError> {
         let password = password.filter(|p| !p.is_empty());
         if password.is_some() && !format.supports_password() {
             return Err(AppError::ArchivePasswordUnsupportedFormat(
                 format.label().to_string(),
             ));
         }
-        Ok(Self { format, password })
+        Ok(Self {
+            format,
+            password,
+            level,
+        })
     }
 
-    /// 鍵なしで作る。形式だけを指定していた #866 当時と同じ指定。
+    /// 鍵なし・標準レベルで作る。形式だけを指定していた #866 当時と同じ指定。
     pub const fn plain(format: ArchiveFormat) -> Self {
         Self {
             format,
             password: None,
+            level: CompressionLevel::Normal,
         }
     }
 
     pub const fn format(&self) -> ArchiveFormat {
         self.format
+    }
+
+    /// 圧縮の強さ。形式ごとの数値への読み替えは書き出し側が行う。
+    pub const fn level(&self) -> CompressionLevel {
+        self.level
     }
 
     /// 書庫へ掛ける鍵。`None` なら暗号化しない。
@@ -558,6 +708,157 @@ mod tests {
         );
     }
 
+    /// `WITHOUT_STORE` は「`ALL` から無圧縮を除いたもの」でなければならない（#1454）。
+    ///
+    /// const では絞り込めないので手で並べてある。レベルを 1 つ足したときに片方だけ更新すると、
+    /// tar 系のドロップダウンからその段階が黙って消える（あるいは無圧縮が復活する）。
+    #[test]
+    fn levels_without_store_are_all_levels_minus_store() {
+        let derived: Vec<CompressionLevel> = CompressionLevel::ALL
+            .iter()
+            .copied()
+            .filter(|level| *level != CompressionLevel::Store)
+            .collect();
+        assert_eq!(CompressionLevel::WITHOUT_STORE, derived);
+    }
+
+    /// 段階名も設定キーも重複しない。設定キーが重なると
+    /// [`CompressionLevel::from_config_key`] が宣言順に依存して復元する。
+    #[test]
+    fn all_levels_have_unique_config_keys_and_label_keys() {
+        for (i, a) in CompressionLevel::ALL.iter().enumerate() {
+            for b in &CompressionLevel::ALL[i + 1..] {
+                assert_ne!(
+                    a.config_key(),
+                    b.config_key(),
+                    "{a:?} と {b:?} の設定キーが重複"
+                );
+                assert_ne!(
+                    a.label_key(),
+                    b.label_key(),
+                    "{a:?} と {b:?} のラベルキーが重複"
+                );
+            }
+        }
+    }
+
+    /// 設定キーは往復する（#1454）。未知の値は `None`（呼び出し側が既定へ倒す）。
+    #[test]
+    fn level_config_keys_round_trip() {
+        for level in CompressionLevel::ALL {
+            assert_eq!(
+                CompressionLevel::from_config_key(level.config_key()),
+                Some(*level)
+            );
+        }
+        assert_eq!(CompressionLevel::from_config_key("ultra"), None);
+        assert_eq!(CompressionLevel::from_config_key(""), None);
+    }
+
+    /// `order` は宣言順（弱い順）で、無圧縮が先頭・最高圧縮が末尾。
+    /// 「近いレベル」の計算がこの並びに依存する。
+    #[test]
+    fn level_order_follows_the_declaration_from_weakest_to_strongest() {
+        let orders: Vec<usize> = CompressionLevel::ALL.iter().map(|l| l.order()).collect();
+        assert_eq!(orders, (0..CompressionLevel::ALL.len()).collect::<Vec<_>>());
+        assert_eq!(CompressionLevel::Store.order(), 0);
+        assert!(CompressionLevel::Best.order() > CompressionLevel::Good.order());
+    }
+
+    /// 形式ごとの選択肢は 3 通りに分かれる（#1454）。`compression_levels` はワイルドカード
+    /// 無しの網羅 `match` なので形式を足すとコンパイルが通らなくなるが、この検査は
+    /// **どちらへ倒したか**を明示的に固定する側（`only_zip_and_7z_support_passwords` と同じ対）。
+    #[test]
+    fn compression_levels_are_offered_per_format() {
+        for format in ArchiveFormat::ALL {
+            let expected: &[CompressionLevel] = match format {
+                ArchiveFormat::Zip | ArchiveFormat::SevenZ => CompressionLevel::ALL,
+                ArchiveFormat::Tar => &[],
+                _ => CompressionLevel::WITHOUT_STORE,
+            };
+            assert_eq!(format.compression_levels(), expected, "{format:?} の選択肢");
+        }
+
+        // 無圧縮を出すのは「格納」を本当に表せる形式だけ。
+        let with_store: Vec<ArchiveFormat> = ArchiveFormat::ALL
+            .iter()
+            .copied()
+            .filter(|f| f.offers_level(CompressionLevel::Store))
+            .collect();
+        assert_eq!(with_store, vec![ArchiveFormat::Zip, ArchiveFormat::SevenZ]);
+    }
+
+    /// **既定のレベルはどの圧縮形式でもそのまま選べる。** ここが崩れると、圧縮ダイアログを
+    /// 開いた瞬間に選択が別の段階へ寄る（利用者は何も触っていないのに）。
+    #[test]
+    fn the_default_level_is_offered_by_every_format_that_compresses() {
+        for format in ArchiveFormat::ALL
+            .iter()
+            .filter(|f| !f.compression_levels().is_empty())
+        {
+            assert!(
+                format.offers_level(CompressionLevel::default()),
+                "{format:?} が既定のレベルを出さない"
+            );
+        }
+    }
+
+    /// 形式を変えたときの寄せ先（#1454）。選べるなら動かさず、選べないなら最も近い段階へ。
+    #[test]
+    fn nearest_level_keeps_the_choice_when_it_is_offered() {
+        for format in ArchiveFormat::ALL {
+            for level in CompressionLevel::ALL {
+                let nearest = format.nearest_level(*level);
+                if format.compression_levels().is_empty() {
+                    assert_eq!(nearest, None, "{format:?} はレベルを持たない");
+                    continue;
+                }
+                let nearest = nearest.unwrap_or_else(|| panic!("{format:?} は寄せ先を持つべき"));
+                assert!(
+                    format.offers_level(nearest),
+                    "{format:?}: 寄せた先 {nearest:?} が選択肢に無い"
+                );
+                if format.offers_level(*level) {
+                    assert_eq!(nearest, *level, "{format:?}: 選べるレベルは動かさない");
+                }
+            }
+        }
+
+        // tar 系で無圧縮を指定したときだけ寄る。寄り先は最も近い「最速」。
+        assert_eq!(
+            ArchiveFormat::TarGz.nearest_level(CompressionLevel::Store),
+            Some(CompressionLevel::Fastest)
+        );
+        assert_eq!(
+            ArchiveFormat::TarBz2.nearest_level(CompressionLevel::Best),
+            Some(CompressionLevel::Best)
+        );
+    }
+
+    /// 圧縮レベルは `CompressOptions` にそのまま入る。鍵と違い、形式が出さないレベルでも
+    /// 拒否しない（実害が無く、書き出し側が形式ごとに読み替える）。
+    #[test]
+    fn compress_options_carries_the_level_even_when_the_format_does_not_offer_it() {
+        for format in ArchiveFormat::ALL {
+            for level in CompressionLevel::ALL {
+                let options = CompressOptions::new(*format, None, *level)
+                    .unwrap_or_else(|_| panic!("{format:?}/{level:?}: 鍵なしなら作れるべき"));
+                assert_eq!(options.level(), *level);
+            }
+        }
+    }
+
+    /// `plain` は「鍵なし・既定のレベル」。`const fn` なので `Default` を呼べず値を直接
+    /// 書いてあり、既定を変えたときに取り残されうる。
+    #[test]
+    fn plain_options_use_the_default_level() {
+        assert_eq!(CompressionLevel::default(), CompressionLevel::Normal);
+        assert_eq!(
+            CompressOptions::plain(ArchiveFormat::Zip).level(),
+            CompressionLevel::default()
+        );
+    }
+
     /// パスワードを掛けられるのは ZIP と 7z だけ（#1650）。tar 系は形式そのものに暗号化が無い。
     ///
     /// `supports_password` はワイルドカード無しの網羅 `match` なので、形式を足すと
@@ -580,8 +881,12 @@ mod tests {
     #[test]
     fn compress_options_keeps_the_password_for_supported_formats() {
         for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
-            let options = CompressOptions::new(*format, Some("hunter2".to_string()))
-                .expect("鍵に対応する形式では作れるべき");
+            let options = CompressOptions::new(
+                *format,
+                Some("hunter2".to_string()),
+                CompressionLevel::default(),
+            )
+            .expect("鍵に対応する形式では作れるべき");
             assert_eq!(options.format(), *format);
             assert_eq!(options.password(), Some("hunter2"));
         }
@@ -592,9 +897,13 @@ mod tests {
     #[test]
     fn compress_options_rejects_a_password_on_formats_without_encryption() {
         for format in ArchiveFormat::ALL.iter().filter(|f| !f.supports_password()) {
-            let err = CompressOptions::new(*format, Some("hunter2".to_string()))
-                .err()
-                .unwrap_or_else(|| panic!("{format:?}: 鍵付きで作れてはいけない"));
+            let err = CompressOptions::new(
+                *format,
+                Some("hunter2".to_string()),
+                CompressionLevel::default(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{format:?}: 鍵付きで作れてはいけない"));
             assert!(
                 matches!(err, AppError::ArchivePasswordUnsupportedFormat(ref label) if label == format.label()),
                 "{format:?}: 形式ラベルを添えた専用のエラーであるべき（実際は {err:?}）"
@@ -608,11 +917,12 @@ mod tests {
     #[test]
     fn compress_options_treats_an_empty_password_as_no_password() {
         for format in ArchiveFormat::ALL {
-            let options = CompressOptions::new(*format, Some(String::new()))
-                .unwrap_or_else(|_| panic!("{format:?}: 空欄で拒否してはいけない"));
+            let options =
+                CompressOptions::new(*format, Some(String::new()), CompressionLevel::default())
+                    .unwrap_or_else(|_| panic!("{format:?}: 空欄で拒否してはいけない"));
             assert_eq!(options.password(), None);
 
-            let omitted = CompressOptions::new(*format, None).unwrap();
+            let omitted = CompressOptions::new(*format, None, CompressionLevel::default()).unwrap();
             assert_eq!(omitted.password(), None);
             assert_eq!(CompressOptions::plain(*format).password(), None);
         }

@@ -216,14 +216,16 @@ mod tests {
             _title: &str,
             _initial_name: &str,
             _initial_format: crate::domain::archive_format::ArchiveFormat,
+            _initial_level: crate::domain::archive_format::CompressionLevel,
             _history: Vec<String>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
             _registered_folder_manager: std::sync::Arc<
                 crate::application::registered_folder_manager::RegisteredFolderManager,
             >,
-        ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat, String)>>
-        {
+        ) -> anyhow::Result<
+            Option<crate::presentation::dialogs::file_operation_dialog::CompressChoice>,
+        > {
             Ok(None)
         }
 

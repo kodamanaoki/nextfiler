@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
+use crate::domain::archive_format::{ArchiveFormat, CompressOptions, CompressionLevel};
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::sync::Arc;
 use std::time::Duration;
@@ -811,7 +811,12 @@ fn test_request_compress_items() {
         fs.clone(),
         dst.clone(),
         fs.clone(),
-        CompressOptions::new(ArchiveFormat::SevenZ, Some("hunter2".to_string())).unwrap(),
+        CompressOptions::new(
+            ArchiveFormat::SevenZ,
+            Some("hunter2".to_string()),
+            CompressionLevel::default(),
+        )
+        .unwrap(),
     );
 
     notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
@@ -819,7 +824,7 @@ fn test_request_compress_items() {
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::CompressItems(s, d, format, password) => {
+        CallLog::CompressItems(s, d, format, password, _level) => {
             assert_eq!(s, &srcs);
             assert_eq!(d, &dst);
             assert_eq!(*format, ArchiveFormat::SevenZ);

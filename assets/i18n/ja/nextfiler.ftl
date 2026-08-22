@@ -508,6 +508,15 @@ toolbar-unpack = 展開
 op-run-title = 実行
 op-compress-title = 圧縮
 op-compress-format-label = 形式
+op-compress-level-label = 圧縮レベル
+# 圧縮レベルの段階名（#1454）。弱い順。「格納」は ZIP / 7z だけに出る（tar 系で圧縮しないのは
+# TAR 形式そのものなので、選択肢としては出さない）。
+op-compress-level-store = 無圧縮（格納）
+op-compress-level-fastest = 最速
+op-compress-level-fast = 高速
+op-compress-level-normal = 標準
+op-compress-level-good = 高圧縮
+op-compress-level-best = 最高圧縮
 op-compress-password-label = パスワード
 op-extract-title = 展開
 # 新規フォルダー作成ダイアログのチェックボックス（#1412）。選択があるときだけ現れる。

@@ -1,8 +1,9 @@
 use crate::application::job_manager::{FileOperationNotifier, JobId};
 use crate::domain::ProgressInfo;
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
 use crate::domain::error::AppError;
 use crate::presentation::dialogs::duplicate_dialog::DeleteTarget;
+use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -134,9 +135,11 @@ unsafe impl Send for MockProgressDialog {}
 unsafe impl Sync for MockProgressDialog {}
 
 type RegisteredFolderDialogResult = (Option<String>, bool);
-/// 圧縮ダイアログ（#866 / #1650）の戻り値
-/// ＝ (入力されたアーカイブ名, コンボで選ばれた形式, パスワード欄の文字列)。
-type CompressDialogResult = (String, ArchiveFormat, String);
+/// 圧縮ダイアログ（#866 / #1650 / #1454）の戻り値
+/// ＝ (入力されたアーカイブ名, コンボで選ばれた形式, パスワード欄の文字列, 圧縮レベル)。
+type CompressDialogResult = (String, ArchiveFormat, String, CompressionLevel);
+/// 圧縮ダイアログへ渡された引数 ＝ (初期名, 初期選択形式, 初期選択レベル)。
+type CompressDialogCall = (String, ArchiveFormat, CompressionLevel);
 /// 分割ダイアログ（#868）の戻り値 ＝ (入力された基底名, サイズ欄の文字列)。
 type SplitDialogResult = (String, String);
 /// 分割ダイアログへ渡された引数 ＝ (初期名, 初期サイズ, プリセット候補)。
@@ -198,9 +201,9 @@ pub struct MockDialogService {
     pub input_calls: Arc<Mutex<Vec<(String, String)>>>,
     /// 圧縮ダイアログ（#866）の戻り値。`None` を積むとキャンセル相当。
     pub compress_results: Arc<Mutex<VecDeque<Option<CompressDialogResult>>>>,
-    /// 圧縮ダイアログに渡された `(初期名, 初期選択形式)` の記録。**初期選択まで記録する**のは、
-    /// 前回選択の復元が効いていることをテストで確かめるため。
-    pub compress_calls: Arc<Mutex<Vec<(String, ArchiveFormat)>>>,
+    /// 圧縮ダイアログに渡された `(初期名, 初期選択形式, 初期選択レベル)` の記録。
+    /// **初期選択まで記録する**のは、前回選択の復元が効いていることをテストで確かめるため。
+    pub compress_calls: Arc<Mutex<Vec<CompressDialogCall>>>,
     /// パスワード入力ダイアログ（#1397）の戻り値。`None` を積むとキャンセル相当。
     pub archive_password_results: Arc<Mutex<VecDeque<Option<String>>>>,
     /// パスワード入力ダイアログに渡された `(書庫名, 再入力か)` の記録。**`retry` まで記録する**
@@ -270,7 +273,21 @@ impl MockDialogService {
             .push_back(result.map(|(name, move_selection)| (name.to_string(), move_selection)));
     }
 
-    pub fn push_compress_result(&self, result: Option<CompressDialogResult>) {
+    /// 圧縮ダイアログの戻り値を**標準レベルで**積む。`None` はキャンセル相当。
+    ///
+    /// レベルまで指定したいテストは [`push_compress_result_with_level`](Self::push_compress_result_with_level)
+    /// を使う。#1454 以前から在るテストが「レベルという概念が無かったころ」と同じ書き方で
+    /// 通るようにしてある——そちらは圧縮レベルを主題にしていない。
+    pub fn push_compress_result(&self, result: Option<(String, ArchiveFormat, String)>) {
+        self.push_compress_result_with_level(
+            result.map(|(name, format, password)| {
+                (name, format, password, CompressionLevel::default())
+            }),
+        );
+    }
+
+    /// 圧縮ダイアログの戻り値を圧縮レベルまで指定して積む（#1454）。
+    pub fn push_compress_result_with_level(&self, result: Option<CompressDialogResult>) {
         self.compress_results.lock().unwrap().push_back(result);
     }
 
@@ -421,18 +438,31 @@ impl DialogService for MockDialogService {
         _title: &str,
         initial_name: &str,
         initial_format: ArchiveFormat,
+        initial_level: CompressionLevel,
         _history: Vec<String>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
         _registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, ArchiveFormat, String)>> {
-        self.compress_calls
+    ) -> anyhow::Result<Option<CompressChoice>> {
+        self.compress_calls.lock().unwrap().push((
+            initial_name.to_string(),
+            initial_format,
+            initial_level,
+        ));
+        Ok(self
+            .compress_results
             .lock()
             .unwrap()
-            .push((initial_name.to_string(), initial_format));
-        Ok(self.compress_results.lock().unwrap().pop_front().flatten())
+            .pop_front()
+            .flatten()
+            .map(|(name, format, password, level)| CompressChoice {
+                name,
+                format,
+                level,
+                password,
+            }))
     }
 
     fn show_archive_password_dialog(
