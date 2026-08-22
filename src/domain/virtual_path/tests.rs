@@ -3048,7 +3048,11 @@ fn test_normalize_keeps_encoded_slash_in_one_segment() {
         "https://onedrive.live.com/Documents/a%2Fb",
     ] {
         let vp = VirtualPath::from_string(url);
-        assert_eq!(vp.normalize(), vp, "normalize() が場所を変えないこと: {url}");
+        assert_eq!(
+            vp.normalize(),
+            vp,
+            "normalize() が場所を変えないこと: {url}"
+        );
     }
 }
 

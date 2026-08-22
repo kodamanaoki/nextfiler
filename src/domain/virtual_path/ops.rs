@@ -187,8 +187,7 @@ impl VirtualPathOps for VirtualPath {
                 None
             }
             Self::SharePoint { url } => {
-                let (site_url, library, mut item_segments) =
-                    Self::parse_sharepoint_url_parts(url)?;
+                let (site_url, library, mut item_segments) = Self::parse_sharepoint_url_parts(url)?;
                 // ライブラリルートからは上に行けない。
                 item_segments.pop()?;
                 // 最後の 1 段を落とすだけ。**セグメント列のまま落とす**ので、名前に `/` を
