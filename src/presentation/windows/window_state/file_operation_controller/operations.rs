@@ -142,11 +142,24 @@ impl FileOperationController {
     /// `None` を受けた `submit_transfer` はその move を非可逆として記録する——外部ドロップで
     /// 複数の親が混ざるとき（`common_parent` が `None`）とまったく同じ扱い。
     pub(super) fn selection_src_parent(state: &WindowState) -> Option<PathBuf> {
+        Self::selection_src_parent_for(state, state.ui.layout_state.last_focused_pane)
+    }
+
+    /// [`selection_src_parent`](Self::selection_src_parent) を、**出所の所在を明示して**引く。
+    ///
+    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は周囲のフォーカスで
+    /// 出所が変わってはいけない。ツリーへフォーカスが移ったままコマンドパレットから実行すると
+    /// （`Scope::List` はキー束縛の解決にしか効かないので届く）、運ぶ項目は一覧のものなのに
+    /// Undo の戻し先だけツリー由来になる。
+    pub(super) fn selection_src_parent_for(
+        state: &WindowState,
+        focused: FocusedPane,
+    ) -> Option<PathBuf> {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
-        if state.ui.layout_state.last_focused_pane == FocusedPane::ListView
+        if focused == FocusedPane::ListView
             && crate::application::navigator::is_synthetic_listing(&current_path)
         {
             return None;
@@ -154,7 +167,7 @@ impl FileOperationController {
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         Some(
             crate::presentation::windows::window_state::undo_controller::source_parent_dir(
-                state.ui.layout_state.last_focused_pane,
+                focused,
                 &current_path,
                 tree_selected.as_ref(),
             ),
@@ -168,13 +181,19 @@ impl FileOperationController {
     /// 戻し先を一意に定められないからで、キーの導出には支障が無い——合成一覧の項目は
     /// `item.path` 自身が完全なロケーションなので、`identity_key_of` がそのまま解釈できる。
     pub(super) fn selection_listing(state: &WindowState) -> VirtualPath {
+        Self::selection_listing_for(state, state.ui.layout_state.last_focused_pane)
+    }
+
+    /// [`selection_listing`](Self::selection_listing) を、**出所の所在を明示して**引く。
+    /// 理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ（#1364）。
+    pub(super) fn selection_listing_for(state: &WindowState, focused: FocusedPane) -> VirtualPath {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
         let tree_selected = TreeController::get_tree_selected_vpath(state);
         crate::presentation::windows::window_state::undo_controller::source_parent_location(
-            state.ui.layout_state.last_focused_pane,
+            focused,
             &current_path,
             tree_selected.as_ref(),
         )
@@ -4095,8 +4114,11 @@ impl FileOperationController {
         state.ui.current_op_label = Some(crate::fl!("op-extract-title"));
         // Undo の出所は書庫の中で、そこへは戻せない。**コピーなので戻す必要も無い**
         // （取り消しは宛先に出来たものを消す側で成立する）。
-        let undo_src_dir = Self::selection_src_parent(state);
-        let src_listing = Self::selection_listing(state);
+        //
+        // **出所は一覧に固定して引く。** 対象を一覧からしか採らないので、ツリーへフォーカスが
+        // 移ったままパレットから実行されたときに出所だけツリー由来になってはいけない。
+        let undo_src_dir = Self::selection_src_parent_for(state, FocusedPane::ListView);
+        let src_listing = Self::selection_listing_for(state, FocusedPane::ListView);
         Self::submit_transfer(
             state,
             false,

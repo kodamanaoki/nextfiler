@@ -2588,6 +2588,82 @@ mod tests {
         }
     }
 
+    /// **書庫からの取り出しは、周囲のフォーカスで出所が変わってはいけない**（#1364）。
+    ///
+    /// 対象は一覧からしか採らないのに、Undo の戻し先とタグの同一性キー（#1319）だけを
+    /// 「いまフォーカスがある側」から引くと、ツリーへフォーカスが移ったまま実行したときに
+    /// **運ぶ項目と出所が別の場所を指す**。`Scope::List` はキー束縛の解決にしか効かないので、
+    /// コマンドパレット経由でこの状態に届く。
+    ///
+    /// 対照として周囲のフォーカスで引いた値も見る——揃ってしまう足場だと、固定を外しても
+    /// 緑のままになる。
+    #[test]
+    fn extracting_from_an_archive_takes_its_source_from_the_list_even_when_the_tree_has_focus() {
+        use crate::application::job_manager::file_op;
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+
+        let archive = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work\\data.zip"))),
+            internal_path: PathBuf::from("docs"),
+        };
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(archive.clone());
+        // ツリーは書庫の外（`C:\dir\sub`）を選んだ状態にし、フォーカスもそちらへ移す。
+        with_selected_tree_node(&mut state);
+
+        assert_eq!(
+            FileOperationController::selection_listing(&state),
+            VirtualPath::Physical(PathBuf::from("C:\\dir")),
+            "足場の前提: 周囲のフォーカスで引くとツリーの親になる"
+        );
+        assert_eq!(
+            FileOperationController::selection_listing_for(&state, FocusedPane::ListView),
+            archive,
+            "一覧に固定して引けば、書庫の中の一覧そのものになるべき"
+        );
+        assert_ne!(
+            FileOperationController::selection_src_parent_for(&state, FocusedPane::ListView),
+            FileOperationController::selection_src_parent(&state),
+            "Undo の戻し先も一覧側で決まるべき（周囲のフォーカスと一致してはいけない足場）"
+        );
+
+        // ここまでは継ぎ目の検査。**実際に投入したときにその継ぎ目を通るか**まで見る
+        // ——通らなければ、周囲のフォーカスへ戻す変更を入れても上の 3 つは緑のままになる。
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view =
+            Some(multi_selected_lv(&[("a.txt", "docs\\a.txt")]));
+        dialog_service.push_input_result(Some("C:\\out".to_string()));
+
+        FileOperationController::handle_extract_paths(&mut state, HWND(std::ptr::null_mut()));
+
+        notifier.wait_for_completion(file_op::COPY_ITEMS);
+        match fs.get_calls().as_slice() {
+            [crate::tests::mocks::CallLog::CopyItems(srcs, dest)] => {
+                assert_eq!(srcs, &[PathBuf::from("docs\\a.txt")], "運ぶのは一覧の選択");
+                assert_eq!(dest, &PathBuf::from("C:\\out"));
+            }
+            other => panic!("コピーが 1 回だけ届くはず: {other:?}"),
+        }
+        let pending: Vec<_> = state.ui.undo.pending.values().collect();
+        match pending.as_slice() {
+            [JobHistoryContext::ForwardTransfer(p)] => assert_ne!(
+                p.src_dir,
+                Some(PathBuf::from("C:\\dir")),
+                "Undo の戻し先がツリー由来（`C:\\dir`）になっている"
+            ),
+            other => panic!("前向き転送の文脈が 1 件だけ積まれるはず: {}", other.len()),
+        }
+    }
+
     /// 宛先が入力そのものになる場合はジョブを投入しない（PR#1273 レビュー P1）。
     ///
     /// 書き出し側は走査より先に宛先を `File::create` で truncate するため、通せば入力書庫が
