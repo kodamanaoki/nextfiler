@@ -1,3 +1,5 @@
+#[path = "job_manager_test/acl_option_tests.rs"]
+mod acl_option_tests;
 #[path = "job_manager_test/basic_ops_tests.rs"]
 mod basic_ops_tests;
 #[path = "job_manager_test/conflict_resolution_tests.rs"]

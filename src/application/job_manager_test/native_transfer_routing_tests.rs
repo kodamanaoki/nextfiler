@@ -150,6 +150,7 @@ fn run_copy(
         transfer_undo: std::cell::RefCell::new(None),
     };
     let job = CopyJob {
+        acl: Default::default(),
         items: TransferSource::all_from(vec![src], Vec::new(), &src_fs),
         dest: dest_dir,
         dest_fs,

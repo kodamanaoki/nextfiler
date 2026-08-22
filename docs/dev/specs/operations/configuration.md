@@ -53,6 +53,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
+| `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動でのアクセス権（ACL）の扱い。詳細は [1.18](#118-ファイル操作でのアクセス権file_operations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
 | `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
 
@@ -810,6 +811,42 @@ blank_double_click_go_up = true
 振り分け）・`src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
 判定と「上へ」の呼び出し）。
 
+### 1.18 ファイル操作でのアクセス権（file_operations）
+
+コピー / 移動でアクセス権（NTFS の DACL）をどう扱うか（#1583）。セクションごと無い設定ファイルは
+どちらも既定（Windows の既定のまま＝**現行挙動**）として扱います。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `copy_acl` | `Option<String>` | コピー / 複製先のアクセス権。`"inherit"`（既定）＝宛先フォルダーからの継承だけ / `"preserve"`＝コピー元の明示 ACE と継承の遮断を持ち込む |
+| `move_acl` | `Option<String>` | 移動先のアクセス権。`"keep"`（既定）＝運ばれてきた明示 ACE と遮断をそのまま / `"reinherit"`＝遮断を解除し明示 ACE を落として移動先の継承へ揃える |
+
+```toml
+[file_operations]
+copy_acl = "preserve"
+move_acl = "reinherit"
+```
+
+- **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の
+  遮断が外れて私的フォルダーが公開され、移動は明示 ACE と遮断が運ばれて共有側の権限が付いて
+  こない——**どちらの選択にも事故の方向がある**（継承し直せば元の明示 ACE は落ち、持ち込めば
+  緩すぎる ACE が制限の厳しい場所へ付いてくる）。利用者が選んだときだけ書き換えます。
+- **未知の綴りは既定へ倒します。** 設定ファイルは手で書けるので、打ち間違いが「知らないうちに
+  権限を書き換える」側へ倒れてはいけません（`theme.backdrop` #1421 と同じ規約）。大文字小文字も
+  区別するので、`"Preserve"` は既定になります。
+- 効く範囲は[コピー](commands.md#コピー) / [移動](commands.md#移動)に書いたとおりで、**転送した
+  トップレベル項目・上書きしなかった項目・アクセス権を保存するローカルボリューム**に限ります。
+  クラウド / 接続型と ACL を保存しない SMB 共有では、設定が入っていても無視します。
+- `move_acl = "reinherit"` で調整した移動は、**[取り消し](commands.md#取り消し)で権限も戻ります**。
+  戻す値は転送時に記録したもので、設定を後から変えてもその移動は記録どおりに戻ります。
+- 設定は**転送を投入するたびに読みます**（`ConfigStore::load`）。設定ダイアログで変えた直後の
+  1 回目から効きます（`navigation` と同じ規約）。設定ダイアログの「ファイル操作」に 2 つの
+  コンボボックスがあります。
+
+実装: `src/domain/acl.rs`（綴りの解釈と指示の型）・`src/infrastructure/local_filesystem/acl.rs`
+（DACL の読み書き）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
+`src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs`。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -1031,7 +1068,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 17 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 18 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -1039,20 +1076,21 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 一般 (idx=0)
   ├── 言語 (idx=1)
   ├── 表示 (idx=2)
-  ├── ビューアー (idx=3)
-  ├── ユーザーコマンド (idx=4)
-  ├── 自動更新 (idx=5)
-  ├── アイコン (idx=6)
-  └── migemo (idx=7)
-外観 (idx=8)
-  ├── テーマ (idx=9)
-  └── フォント (idx=10)
-登録フォルダー (idx=11)
-クラウド (idx=12)
-  ├── 全般 (idx=13)
-  ├── Google Drive (idx=14)
-  └── Box (idx=15)
-書き出しと読み込み (idx=16)
+  ├── ファイル操作 (idx=3)
+  ├── ビューアー (idx=4)
+  ├── ユーザーコマンド (idx=5)
+  ├── 自動更新 (idx=6)
+  ├── アイコン (idx=7)
+  └── migemo (idx=8)
+外観 (idx=9)
+  ├── テーマ (idx=10)
+  └── フォント (idx=11)
+登録フォルダー (idx=12)
+クラウド (idx=13)
+  ├── 全般 (idx=14)
+  ├── Google Drive (idx=15)
+  └── Box (idx=16)
+書き出しと読み込み (idx=17)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -1116,20 +1154,21 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 3 種（2 画面分割 / ツリービュー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
-| ビューアー (3) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
-| ユーザーコマンド (4) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| 自動更新 (5) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
-| アイコン (6) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (7) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (8) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (9) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (10) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (11) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (12) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (13) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (14) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
-| Box (15) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (16) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| ファイル操作 (3) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
+| ビューアー (4) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
+| ユーザーコマンド (5) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| 自動更新 (6) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| アイコン (7) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (8) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (9) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (10) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (11) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (12) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (13) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (14) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (15) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (16) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (17) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

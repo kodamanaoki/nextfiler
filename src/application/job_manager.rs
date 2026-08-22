@@ -235,6 +235,15 @@ pub struct TransferUndoInfo {
     /// 転送（copy/move）は立てない——あちらの実変更判定は `apply_completion` の
     /// `ForwardTransfer` 腕が `items` / `overwrote` / `move_source_retained` から導く。
     pub changed_any: bool,
+    /// アクセス権を調整した項目の**調整前**のアクセス権（#1583）。移動ジョブだけが埋める。
+    ///
+    /// 移動は同じオブジェクトの付け替えなので、調整した権限は逆操作（戻し転送）では戻って
+    /// こない——取り消したはずの操作が「私的フォルダーの遮断が外れたまま」を残す。ここに
+    /// 控えた値を `OperationRecord::Move` が持ち帰り、Undo の戻し転送へ
+    /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore) として渡して書き戻す。
+    ///
+    /// コピーは埋めない——Undo が宛先ごとごみ箱へ送るので、調整もそれと一緒に消える。
+    pub acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
     /// **消えたと確かに言えるトップレベル項目**（#1764）。削除ジョブだけが埋める。
     ///
     /// [`changed_any`](Self::changed_any) が「何かは失われた」までしか言わないのに対し、
@@ -961,12 +970,18 @@ impl JobManager {
     /// 全項目が同一 FS の呼び出し元は [`TransferSource::all_from`] で組み立てる。合成一覧
     /// （`pinned://`）のように FS が混ざる選択はそのまま渡してよく、
     /// [`CopyJob`] が FS ごとに束ね直して実行する。
+    ///
+    /// `acl` は転送後にコピー先のアクセス権へ加える調整（#1583）。設定から解いた値を投入元が
+    /// 渡す——ジョブ層は `AppConfig` を持たないし、綴りの解釈は
+    /// [`AppConfig::copy_acl_action`](crate::domain::config::AppConfig::copy_acl_action) が
+    /// 1 か所で持つ。
     pub fn request_copy_items(
         &self,
         items: Vec<TransferSource>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
+        acl: crate::domain::acl::AclAction,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
@@ -976,16 +991,21 @@ impl JobManager {
             dest: dst,
             dest_fs,
             hwnd: hwnd.map(|h| h.0),
+            acl,
         })))
     }
 
     /// 移動を投入する。`items` の規約は [`request_copy_items`](Self::request_copy_items) と同じ。
+    ///
+    /// `acl` は前向きの移動なら設定から解いた値、Undo の戻し転送なら
+    /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore)。
     pub fn request_move_items(
         &self,
         items: Vec<TransferSource>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
+        acl: crate::domain::acl::AclAction,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
@@ -995,17 +1015,22 @@ impl JobManager {
             dest: dst,
             dest_fs,
             hwnd: hwnd.map(|h| h.0),
+            acl,
         })))
     }
 
     /// 複製を投入する（#1427 で複数件へ拡張）。対象が空なら投入しない——ジョブが 1 件も
     /// 触らずに完了すると、進捗ダイアログと再列挙だけが起きて履歴に空のレコードが積まれる。
+    ///
+    /// `acl` は**コピーと同じ設定**から解いた値（#1583）。複製先も新しく作られたオブジェクトで、
+    /// 継承の遮断が外れるのはコピーと同じ。
     pub fn request_duplicate_items(
         &self,
         items: Vec<DuplicateItem>,
         dest_dir: PathBuf,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
+        acl: crate::domain::acl::AclAction,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
@@ -1015,6 +1040,7 @@ impl JobManager {
             dest_dir,
             fs,
             hwnd: hwnd.map(|h| h.0),
+            acl,
         })))
     }
 

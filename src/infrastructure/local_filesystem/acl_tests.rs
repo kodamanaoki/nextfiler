@@ -35,6 +35,7 @@
 //! 定義する固定値なので、どの Windows でも解決できる。
 
 use super::*;
+use crate::domain::acl::{AclAction, AclSnapshot};
 use crate::infrastructure::com_scope::ComScope;
 use crate::infrastructure::process_launch::to_wide;
 use std::path::{Path, PathBuf};
@@ -554,5 +555,347 @@ fn copy_creates_a_new_object_while_same_volume_move_keeps_the_same_one() {
         read_security(&moved).owner,
         owner_before,
         "移動先の所有者が変わっている"
+    );
+}
+
+// ------------------------------------------- 転送後の調整オプション（#1583）
+
+/// 調整を通した経路（`WritableFileSystem::adjust_transfer_acl` の実体）。
+///
+/// **ジョブ層と同じ順序**——転送してから、返ってきた [`TransferDest`] に対して調整する。
+/// 調整だけを単体で呼ぶ形にすると、`overwrote` や実宛先の捕捉がテストの作り物になり、
+/// 「実際に転送した結果へ適用する」という肝心の前提が測れない。
+fn adjust(dests: &[TransferDest], action: &AclAction) -> Vec<AclSnapshot> {
+    let (snapshots, result) = acl::adjust_transfer_acl(dests, action);
+    result.expect("アクセス権の調整");
+    snapshots
+}
+
+/// **コピー元の権限を保持する**を選ぶと、明示 ACE と継承の遮断がコピー先へ持ち込まれる。
+///
+/// 既定（[`copy_of_a_protected_folder_loses_the_inheritance_block`]）と正反対の結果になることが
+/// この設定の目的。私的フォルダーを共有フォルダーへコピーしても中身が読めるようにならない。
+///
+/// **配下は触っていない**のに子まで揃うことをここで実測する——`SetNamedSecurityInfoW` が
+/// 継承可能な ACE を子オブジェクトへ伝播するという前提に乗っているので、その前提自体を
+/// 固定する（文書がそう書いていても、支えているのが偶然なら形を変えた瞬間に消える）。
+#[test]
+fn copy_with_preserve_carries_the_explicit_aces_and_the_inheritance_block() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("私的フォルダーのコピー");
+    adjust(&dests, &AclAction::PreserveFromSource);
+
+    let after = read_security(&fx.dest.join("private"));
+    assert!(
+        after.protected,
+        "コピー先で継承の遮断が復元されていない: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(EXPLICIT_SID) && !after.ace(EXPLICIT_SID).unwrap().inherited,
+        "コピー元の明示 ACE が持ち込まれていない: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(DEST_INHERITED_SID),
+        "遮断したのに宛先フォルダーの継承 ACE が残っている: {}",
+        after.dump()
+    );
+
+    // 配下は 1 度も触っていない。ここが揃うのは OS が継承 ACE を伝播するから。
+    let child = read_security(&fx.dest.join("private").join("child.txt"));
+    assert!(
+        !child.has(DEST_INHERITED_SID),
+        "子に宛先フォルダーの継承 ACE が残っている（伝播していない）: {}",
+        child.dump()
+    );
+    assert!(
+        child.has(EXPLICIT_SID) && child.ace(EXPLICIT_SID).unwrap().inherited,
+        "子が親の明示 ACE を継承していない: {}",
+        child.dump()
+    );
+}
+
+/// 持ち込むのは**明示 ACE だけ**で、コピー元が親から継承していた ACE は持ち込まない。
+///
+/// 継承 ACE まで写すと、親から降ってきたはずのものがコピー先の**明示 ACE に化ける**——以後は
+/// 転送元フォルダーの権限変更が届かないうえ、宛先フォルダーの権限を変えても消えない ACE が残る。
+/// 遮断していない項目で測るのが要点で、遮断した項目は元々すべての ACE が明示なので差が出ない。
+#[test]
+fn copy_with_preserve_does_not_turn_inherited_aces_into_explicit_ones() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_file("a.txt");
+    grant_explicit(&src, EXPLICIT_SID);
+    let before = read_security(&src);
+    assert!(
+        before.has(SRC_INHERITED_SID) && before.ace(SRC_INHERITED_SID).unwrap().inherited,
+        "コピー元が継承 ACE を持っていない（材料が組めていない）: {}",
+        before.dump()
+    );
+
+    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("コピー");
+    adjust(&dests, &AclAction::PreserveFromSource);
+
+    let after = read_security(&fx.dest.join("a.txt"));
+    assert!(
+        after.has(EXPLICIT_SID) && !after.ace(EXPLICIT_SID).unwrap().inherited,
+        "コピー元の明示 ACE が持ち込まれていない: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(SRC_INHERITED_SID),
+        "コピー元が継承していた ACE まで持ち込まれている: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(DEST_INHERITED_SID) && after.ace(DEST_INHERITED_SID).unwrap().inherited,
+        "遮断していないのに宛先フォルダーの継承 ACE が消えている: {}",
+        after.dump()
+    );
+    assert!(
+        !after.protected,
+        "コピー元が遮断していないのに宛先で遮断されている: {}",
+        after.dump()
+    );
+}
+
+/// **移動先の権限を継承し直す**を選ぶと、遮断が解除され明示 ACE が落ちて移動先の継承だけになる。
+///
+/// 既定（[`same_volume_move_keeps_a_protected_folders_inheritance_block`]）と正反対。私的
+/// フォルダーを共有フォルダーへ移したときに、共有側の権限が行き渡る。
+#[test]
+fn move_with_reinherit_drops_the_explicit_aces_and_the_inheritance_block() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("私的フォルダーの移動");
+    adjust(&dests, &AclAction::ReinheritAtDest);
+
+    let after = read_security(&fx.dest.join("private"));
+    assert!(
+        !after.protected,
+        "移動先で継承の遮断が解除されていない: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(EXPLICIT_SID),
+        "移動先に明示 ACE が残っている: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(DEST_INHERITED_SID) && after.ace(DEST_INHERITED_SID).unwrap().inherited,
+        "移動先フォルダーの継承 ACE が付いていない: {}",
+        after.dump()
+    );
+
+    let child = read_security(&fx.dest.join("private").join("child.txt"));
+    assert!(
+        child.has(DEST_INHERITED_SID),
+        "子へ移動先の継承 ACE が伝播していない: {}",
+        child.dump()
+    );
+}
+
+/// 既定（何もしない）は 1 バイトも書き換えない。**この設定を触っていない利用者の転送が
+/// 変わらないこと**そのものを固定する。
+#[test]
+fn the_default_action_writes_nothing() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("コピー");
+    let before = read_security(&fx.dest.join("private"));
+    let snapshots = adjust(&dests, &AclAction::SystemDefault);
+
+    assert!(snapshots.is_empty(), "既定なのに記録が残っている");
+    let after = read_security(&fx.dest.join("private"));
+    assert_eq!(
+        after.dump(),
+        before.dump(),
+        "既定なのに DACL が書き換わっている"
+    );
+    assert_eq!(after.protected, before.protected);
+}
+
+/// 明示 ACE も遮断も持たない項目は**書きに行かない**（記録も残さない）。
+///
+/// 書きに行っても結果は同じだが、Undo が「戻したついでに書き戻す」項目の集合が
+/// 転送した全件へ膨らむ——実際には何も変えていない項目まで含まれる。
+#[test]
+fn an_item_with_nothing_to_adjust_is_left_untouched() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_file("plain.txt");
+
+    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("移動");
+    let snapshots = adjust(&dests, &AclAction::ReinheritAtDest);
+
+    assert!(
+        snapshots.is_empty(),
+        "調整するものが無いのに記録が残っている: {snapshots:?}"
+    );
+}
+
+/// **上書きした宛先は対象外**。既に在ったオブジェクトの権限を、利用者の指示なく書き換えない。
+///
+/// `overwrote` はシェルが上書きを行ったときに [`transfer`] が立てる印で、そのとき宛先は
+/// 「この転送が作ったもの」ではない。捕捉の形を作り物にせず、**実際に上書きを起こしてから**
+/// 測る。
+#[test]
+fn an_overwritten_destination_is_left_untouched() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    // 宛先に同名の既存ファイルを置いてから、明示 ACE 付きの転送元を上書きコピーする。
+    let existing = fx.dest.join("a.txt");
+    std::fs::write(&existing, b"existing").expect("existing");
+    let before = read_security(&existing);
+
+    let src = fx.src_file("a.txt");
+    grant_explicit(&src, EXPLICIT_SID);
+    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("上書きコピー");
+    assert!(
+        dests.iter().any(|d| d.overwrote),
+        "上書きが起きていない（材料が組めていない）: {dests:?}"
+    );
+
+    let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
+
+    assert!(snapshots.is_empty(), "上書きした宛先を記録している");
+    let after = read_security(&existing);
+    assert!(
+        !after.has(EXPLICIT_SID),
+        "上書きした宛先へコピー元の明示 ACE が持ち込まれている: {}",
+        after.dump()
+    );
+    assert_eq!(
+        after.dump(),
+        before.dump(),
+        "上書きした宛先の DACL が書き換わっている"
+    );
+}
+
+/// 移動の Undo は、**調整前のアクセス権を戻し先へ書き戻す**。
+///
+/// 移動は同じオブジェクトの付け替えなので、戻し転送だけでは権限が戻らない——取り消したはずの
+/// 操作が「私的フォルダーの遮断が外れたまま」を残す。前向きのときの記録に従って書き戻す。
+#[test]
+fn undoing_a_reinherited_move_puts_the_permissions_back() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+    let before = read_security(&src);
+
+    // 前向きの移動 + 継承し直し。
+    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("移動");
+    let snapshots = adjust(&dests, &AclAction::ReinheritAtDest);
+    assert_eq!(snapshots.len(), 1, "調整の記録が 1 件でない: {snapshots:?}");
+    assert_eq!(
+        snapshots[0].path, src,
+        "記録の書き戻し先が出所になっていない"
+    );
+
+    // Undo の戻し転送 + 書き戻し。
+    let moved = fx.dest.join("private");
+    let back = transfer::move_items(
+        std::slice::from_ref(&moved),
+        &fx.src,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("戻し転送");
+    adjust(&back, &AclAction::Restore(snapshots));
+
+    let after = read_security(&src);
+    assert!(
+        after.protected,
+        "戻したのに継承の遮断が復元されていない: {}",
+        after.dump()
+    );
+    assert!(
+        after.has(EXPLICIT_SID) && !after.ace(EXPLICIT_SID).unwrap().inherited,
+        "戻したのに明示 ACE が復元されていない: {}",
+        after.dump()
+    );
+    assert!(
+        !after.has(SRC_INHERITED_SID),
+        "遮断を戻したのに出所フォルダーの継承 ACE が付いている: {}",
+        after.dump()
+    );
+    assert_eq!(
+        after.protected, before.protected,
+        "遮断の状態が転送前と違う"
+    );
+}
+
+/// 書き戻しは、**この戻し転送が実際に動かした項目**にしか触らない。
+///
+/// 記録の側にだけ載っているパス（例: 戻し転送が取りこぼした項目）へ書きに行くと、その場所に
+/// 今ある別の実体の権限を書き換えることになる。
+#[test]
+fn restore_only_touches_what_this_transfer_moved() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    // 戻し先に、この転送とは無関係なファイルを置いておく。
+    let bystander = fx.src.join("bystander.txt");
+    std::fs::write(&bystander, b"payload").expect("bystander");
+    let before = read_security(&bystander);
+
+    let src = fx.src_file("moved.txt");
+    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("移動");
+    assert_eq!(dests.len(), 1);
+    let moved = fx.dest.join("moved.txt");
+    let back = transfer::move_items(
+        std::slice::from_ref(&moved),
+        &fx.src,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("戻し転送");
+
+    // 記録は「傍観者」を名指ししているが、戻し転送はそれを動かしていない。
+    let forged = vec![AclSnapshot {
+        path: bystander.clone(),
+        acl: Vec::new(),
+        protected: true,
+    }];
+    let snapshots = adjust(&back, &AclAction::Restore(forged));
+
+    assert!(snapshots.is_empty(), "書き戻しを記録している");
+    let after = read_security(&bystander);
+    assert!(
+        !after.protected,
+        "この転送が動かしていない項目の遮断を書き換えている: {}",
+        after.dump()
+    );
+    assert_eq!(
+        after.dump(),
+        before.dump(),
+        "この転送が動かしていない項目の DACL を書き換えている"
     );
 }

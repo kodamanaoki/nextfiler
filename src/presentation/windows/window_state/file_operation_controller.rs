@@ -13,6 +13,23 @@ use crate::presentation::windows::file_operation_notifier::{CompletePayload, Pro
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::HWND;
 
+/// 設定から解いた「転送後のアクセス権の調整」（#1583）。コピー用と移動用の 2 つ。
+///
+/// **投入の直前に 1 回だけ引く**。前向きの転送（[`operations`]）と Redo（[`UndoController`]）が
+/// 同じこの 1 本を通るので、片方だけが古い設定や違う倒し方を使うことがない。Undo の戻し転送は
+/// ここを通らない——あちらは設定ではなく、前向きのときに控えたスナップショットに従う。
+pub(super) fn transfer_acl_actions(
+    state: &WindowState,
+) -> (crate::domain::acl::AclAction, crate::domain::acl::AclAction) {
+    let config = state
+        .services
+        .config_repository
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default();
+    (config.copy_acl_action(), config.move_acl_action())
+}
+
 pub struct FileOperationController;
 
 impl FileOperationController {
@@ -1372,6 +1389,7 @@ mod tests {
                     move_source_retained: false,
                     changed_any: false,
                     deleted_paths: Vec::new(),
+                    acl_snapshots: Vec::new(),
                 }),
             },
         );
@@ -1576,6 +1594,7 @@ mod tests {
                             move_source_retained: false,
                             changed_any: false,
                             deleted_paths: Vec::new(),
+                            acl_snapshots: Vec::new(),
                         }
                     }),
                 },

@@ -1,0 +1,331 @@
+//! 転送後のアクセス権（DACL）の調整（#1583）。
+//!
+//! [`WritableFileSystem::adjust_transfer_acl`] のローカル FS 実装。転送そのものは
+//! `IFileOperation` に丸投げしたまま（[`transfer`](super::transfer)）で、ここは**終わった後に
+//! 宛先の DACL だけを書き換える**。既定では呼ばれない——設定
+//! （`[file_operations] copy_acl` / `move_acl`）で利用者が選んだときだけ通る。
+//!
+//! ## 触る範囲
+//!
+//! 転送したトップレベル項目だけで、配下へは降りない。`SetNamedSecurityInfoW` は DACL を
+//! 設定すると**継承可能な ACE を子オブジェクトへ伝播する**ので、継承だけで権限が決まっている
+//! 配下は自動で追随する（伝播が実際に起きることは `acl_tests.rs` で実測して固定してある——
+//! 文書がそう書いていても、支えているのが偶然なら形を変えた瞬間に消える）。閉じたい事故は
+//! どちらもトップレベルの「遮断」と「明示 ACE」で決まる:
+//!
+//! - コピー: 継承の遮断が外れ、私的フォルダーが宛先の継承で読めるようになる
+//! - 移動: 明示 ACE と遮断がそのまま運ばれ、移動先の権限が付いてこない
+//!
+//! ## 明示 ACE だけを持ち回る理由
+//!
+//! 読むのも書くのも**継承していない ACE だけ**にしてある。継承 ACE を混ぜて書き戻すと、親から
+//! 降ってきたはずの ACE がその項目の明示 ACE に化け、以後は親の権限変更が届かなくなる。
+//! `INHERITED_ACE`（0x10）が立っている ACE は落とす。
+
+use crate::domain::acl::{AclAction, AclSnapshot};
+use crate::domain::error::AppError;
+use crate::domain::file_system::TransferDest;
+use crate::infrastructure::local_filesystem::transfer::match_key;
+use crate::infrastructure::process_launch::to_wide;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
+use windows::Win32::Security::{
+    ACE_HEADER, ACL, ACL_REVISION, AddAce, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorControl, InitializeAcl, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+// windows-rs は `FILE_PERSISTENT_ACLS`（`GetVolumeInformationW` のフラグ）を
+// `Win32_System_SystemServices` に置いている（`Win32_Storage_FileSystem` ではない）。
+use windows::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+use windows::core::PCWSTR;
+
+/// `ACE_HEADER::AceFlags` の `INHERITED_ACE`。windows-rs の定数は `AceFlags`（`u8`）と型が
+/// 合わないため、`acl_tests.rs` と同じくローカル定数で持つ。
+const INHERITED_ACE_FLAG: u8 = 0x10;
+
+/// `AddAce` の「末尾へ足す」を表す位置。`MAXDWORD`。
+const ACE_APPEND: u32 = u32::MAX;
+
+/// 1 項目ぶんの DACL のスナップショット（このモジュール内の作業用）。
+struct Dacl {
+    /// 継承していない ACE だけを詰め直した DACL（DWORD 列）。
+    acl: Vec<u32>,
+    /// 継承を遮断していたか。
+    protected: bool,
+    /// 明示 ACE が 1 つも無く、遮断もされていないか。**「調整しても何も変わらない」の判定**に
+    /// 使う（触らずに済むなら触らない）。
+    empty: bool,
+}
+
+/// 転送後の DACL 調整（[`WritableFileSystem::adjust_transfer_acl`] の実体）。
+///
+/// [`WritableFileSystem::adjust_transfer_acl`]:
+///     crate::domain::file_system::WritableFileSystem::adjust_transfer_acl
+pub(crate) fn adjust_transfer_acl(
+    dests: &[TransferDest],
+    action: &AclAction,
+) -> (Vec<AclSnapshot>, Result<(), AppError>) {
+    if action.is_noop() {
+        return (Vec::new(), Ok(()));
+    }
+
+    let mut snapshots = Vec::new();
+    let mut failed: Vec<PathBuf> = Vec::new();
+
+    for dest in dests {
+        // 上書きした項目は対象外。既存オブジェクトに元からあった権限を、利用者の指示なく
+        // 書き換えることになる（宛先を「この転送が作ったもの」と言えるのは上書きでない場合だけ）。
+        if dest.overwrote {
+            continue;
+        }
+        // アクセス権を保存しないボリューム（ACL 非対応の SMB 共有等）は黙って対象外にする。
+        // ここで書きに行くと必ず失敗し、「アクセス権を扱えない場所へ運んだ」だけの転送が
+        // エラーとして見える。
+        if !volume_persists_acls(&dest.dest) {
+            continue;
+        }
+        match apply_one(dest, action) {
+            Ok(Some(snapshot)) => snapshots.push(snapshot),
+            Ok(None) => {}
+            Err(()) => failed.push(dest.dest.clone()),
+        }
+    }
+
+    let result = if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::AclNotAdjusted(super::display_names(&failed)))
+    };
+    (snapshots, result)
+}
+
+/// 1 項目を調整する。書き換えたら調整前のスナップショットを返し、**調整しても何も変わらない
+/// ときは書きに行かず `None`** を返す。
+fn apply_one(dest: &TransferDest, action: &AclAction) -> Result<Option<AclSnapshot>, ()> {
+    match action {
+        AclAction::SystemDefault => Ok(None),
+        AclAction::PreserveFromSource => {
+            // 権限の出所はコピー元。コピー元が明示 ACE も遮断も持たないなら、コピーが作った
+            // 「宛先の継承だけ」がそのまま望みの状態なので触らない。
+            let desired = read_dacl(&dest.src)?;
+            if desired.empty {
+                return Ok(None);
+            }
+            let before = read_dacl(&dest.dest)?;
+            write_dacl(&dest.dest, &desired)?;
+            Ok(Some(snapshot(dest, before)))
+        }
+        AclAction::ReinheritAtDest => {
+            // 落とす対象は宛先（＝移動で運ばれてきた同じオブジェクト）が持っているもの。
+            let before = read_dacl(&dest.dest)?;
+            if before.empty {
+                return Ok(None);
+            }
+            write_dacl(
+                &dest.dest,
+                &Dacl {
+                    acl: empty_acl(),
+                    protected: false,
+                    empty: true,
+                },
+            )?;
+            Ok(Some(snapshot(dest, before)))
+        }
+        AclAction::Restore(snapshots) => {
+            // 書き戻す先は「戻し転送で着地したパス」。前向きのときに記録した出所パスと
+            // 突き合わせ、**この戻し転送が実際に動かした項目にだけ**書き戻す。他人のパスを
+            // 拾わないためのガードで、突き合わない項目は黙って飛ばす。
+            let key = match_key(&dest.dest);
+            let Some(found) = snapshots.iter().find(|s| match_key(&s.path) == key) else {
+                return Ok(None);
+            };
+            write_dacl(
+                &dest.dest,
+                &Dacl {
+                    acl: found.acl.clone(),
+                    protected: found.protected,
+                    empty: false,
+                },
+            )?;
+            // 書き戻しは記録しない。Redo は前向きの経路（設定に従う調整）が作り直す。
+            Ok(None)
+        }
+    }
+}
+
+/// 調整前の状態を、**書き戻す先のパス**（＝出所）と対にして持つ。
+///
+/// 宛先ではなく出所を持つのは、これを使うのが移動の Undo だから——戻し転送が終わったとき、
+/// 項目が居るのは出所のほうである。
+fn snapshot(dest: &TransferDest, before: Dacl) -> AclSnapshot {
+    AclSnapshot {
+        path: dest.src.clone(),
+        acl: before.acl,
+        protected: before.protected,
+    }
+}
+
+/// `path` の DACL から、継承していない ACE だけを集める。
+fn read_dacl(path: &Path) -> Result<Dacl, ()> {
+    let wide = to_wide(path.as_os_str());
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+
+    // SAFETY: `wide` は NUL 終端で呼び出し中は生存している。`psd` は成功時にだけ確保され、
+    //         この関数を抜ける前に必ず `LocalFree` する。`dacl` は `psd` の内部を指すので
+    //         個別には解放しない。
+    unsafe {
+        let status = GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut psd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(());
+        }
+
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        let protected = GetSecurityDescriptorControl(psd, &mut control, &mut revision).is_ok()
+            && control & SE_DACL_PROTECTED.0 != 0;
+
+        // DACL が NULL＝「誰でも全アクセス」を意味する特別な状態で、明示 ACE の列としては空。
+        // 空の DACL（ACE 0 個＝誰も入れない）とは意味が正反対なので、**書き戻す側でも作れる
+        // 形に落とさない**——ここは「明示 ACE は無かった」とだけ言う。
+        let Some(dacl) = dacl.as_ref() else {
+            let _ = LocalFree(Some(HLOCAL(psd.0)));
+            return Ok(Dacl {
+                acl: empty_acl(),
+                protected,
+                empty: !protected,
+            });
+        };
+
+        let mut explicit: Vec<&ACE_HEADER> = Vec::new();
+        for index in 0..dacl.AceCount as u32 {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl, index, &mut ace).is_err() {
+                continue;
+            }
+            let header = &*(ace as *const ACE_HEADER);
+            if header.AceFlags & INHERITED_ACE_FLAG != 0 {
+                continue;
+            }
+            explicit.push(header);
+        }
+
+        let acl = build_acl(&explicit);
+        let _ = LocalFree(Some(HLOCAL(psd.0)));
+        let acl = acl?;
+        let empty = !protected && explicit.is_empty();
+        Ok(Dacl {
+            acl,
+            protected,
+            empty,
+        })
+    }
+}
+
+/// ACE の並びを 1 つの DACL（DWORD 列）へ詰め直す。
+///
+/// # Safety
+///
+/// `aces` の各要素は、呼び出し中に生きている有効な ACE を指していること。
+unsafe fn build_acl(aces: &[&ACE_HEADER]) -> Result<Vec<u32>, ()> {
+    let body: usize = aces.iter().map(|a| a.AceSize as usize).sum();
+    let size = std::mem::size_of::<ACL>() + body;
+    // `ACL` も個々の ACE も 4 の倍数の大きさを持つので端数は出ないが、将来の値に備えて切り上げる。
+    let mut buf = vec![0u32; size.div_ceil(4)];
+    let acl = buf.as_mut_ptr() as *mut ACL;
+
+    // SAFETY: `buf` は `size` バイト以上を連続で持ち、DWORD 境界に置かれている（`Vec<u32>`）。
+    unsafe {
+        if InitializeAcl(acl, size as u32, ACL_REVISION).is_err() {
+            return Err(());
+        }
+        for ace in aces {
+            let ptr = *ace as *const ACE_HEADER as *const std::ffi::c_void;
+            if AddAce(acl, ACL_REVISION, ACE_APPEND, ptr, ace.AceSize as u32).is_err() {
+                return Err(());
+            }
+        }
+    }
+    Ok(buf)
+}
+
+/// ACE を 1 つも持たない DACL。
+fn empty_acl() -> Vec<u32> {
+    // SAFETY: 空の並びなので参照は 1 つも読まれない。
+    unsafe { build_acl(&[]) }.unwrap_or_default()
+}
+
+/// `path` の DACL を `desired` の内容へ設定する。
+///
+/// 遮断の有無は `PROTECTED` / `UNPROTECTED_DACL_SECURITY_INFORMATION` で**必ずどちらかを明示**
+/// する。省略すると現在の遮断状態が据え置かれ、「継承し直す」が遮断されたフォルダーで何も
+/// しないまま成功する。
+fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
+    if desired.acl.is_empty() {
+        return Err(());
+    }
+    let wide = to_wide(path.as_os_str());
+    let protection = if desired.protected {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: `wide` は NUL 終端。`desired.acl` は [`build_acl`] が組んだ有効な ACL で、
+    //         呼び出し中は生存している。所有者・グループ・SACL は触らないので `None`。
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protection,
+            None,
+            None,
+            Some(desired.acl.as_ptr() as *const ACL),
+            None,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// `path` の載っているボリュームがアクセス権を保存するか（`FILE_PERSISTENT_ACLS`）。
+///
+/// 読めなければ `false`＝調整しない側へ倒す。ACL を保存しない場所で書きに行っても失敗する
+/// だけで、利用者には「運べたのにエラーが出た」としか見えない。
+fn volume_persists_acls(path: &Path) -> bool {
+    let wide = to_wide(path.as_os_str());
+    let mut root = vec![0u16; 260];
+    // SAFETY: `wide` は NUL 終端。`root` は書き込み先の可変バッファ。
+    if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.is_err() {
+        return false;
+    }
+    let mut flags = 0u32;
+    // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。他の出力は要らないので `None`。
+    let ok = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut flags),
+            None,
+        )
+    }
+    .is_ok();
+    ok && (flags & FILE_PERSISTENT_ACLS) != 0
+}

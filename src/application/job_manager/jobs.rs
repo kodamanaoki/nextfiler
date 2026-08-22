@@ -31,6 +31,8 @@ struct TransferUndoAccumulator {
     /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
     /// （dest を出所へ戻す）が現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
     move_source_retained: bool,
+    /// アクセス権を調整した項目の**調整前**のアクセス権（#1583）。移動だけが埋める。
+    acl_snapshots: Vec<crate::domain::acl::AclSnapshot>,
 }
 
 impl TransferUndoAccumulator {
@@ -40,7 +42,16 @@ impl TransferUndoAccumulator {
             clean: true,
             overwrote: false,
             move_source_retained: false,
+            acl_snapshots: Vec::new(),
         }
+    }
+
+    /// アクセス権の調整結果を取り込む（#1583）。
+    ///
+    /// **失敗した調整でも、そこまでに書き換えたぶんは受け取る**——書き換えてしまった項目を
+    /// 履歴へ載せないと、Undo が「移動は戻したのに権限は調整されたまま」を作る。
+    fn add_acl_snapshots(&mut self, snapshots: Vec<crate::domain::acl::AclSnapshot>) {
+        self.acl_snapshots.extend(snapshots);
     }
 
     /// move の出所削除失敗を記録する（#544 Phase 2）。完了済み項目の出所が残るため、失敗時の
@@ -104,8 +115,35 @@ impl TransferUndoAccumulator {
             move_source_retained: self.move_source_retained,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: self.acl_snapshots,
         });
     }
+}
+
+/// 転送後のアクセス権の調整を宛先 FS へ委ねる（#1583）。コピーと移動で同じ 1 本を通す。
+///
+/// **FS の種類を判定しない**——アクセス権を持たない FS（クラウド / 接続型）は
+/// [`WritableFileSystem::adjust_transfer_acl`] の既定実装（何もしない）に乗っており、
+/// ここで `is_local` のような検査を足すと、判定が FS 側とジョブ側の 2 か所に割れる。
+/// 書き込みできない FS はそもそもこの経路に来ないが、来ても何も起きない側へ倒す。
+///
+/// [`WritableFileSystem::adjust_transfer_acl`]:
+///     crate::domain::file_system::WritableFileSystem::adjust_transfer_acl
+fn adjust_transfer_acl(
+    dest_fs: &dyn FileSystem,
+    dests: &[TransferDest],
+    action: &crate::domain::acl::AclAction,
+) -> (
+    Vec<crate::domain::acl::AclSnapshot>,
+    Result<(), crate::domain::error::AppError>,
+) {
+    if action.is_noop() {
+        return (Vec::new(), Ok(()));
+    }
+    dest_fs
+        .as_writable()
+        .map(|w| w.adjust_transfer_acl(dests, action))
+        .unwrap_or_else(|| (Vec::new(), Ok(())))
 }
 
 /// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名)` 群。
@@ -331,6 +369,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
+        acl_snapshots: Vec::new(),
     });
 }
 
@@ -349,6 +388,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         move_source_retained: false,
         changed_any: false,
         deleted_paths: Vec::new(),
+        acl_snapshots: Vec::new(),
     });
 }
 
@@ -542,6 +582,7 @@ impl FileJob for BatchRenameJob {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -688,6 +729,7 @@ impl FileJob for DeleteJob {
             move_source_retained: false,
             changed_any,
             deleted_paths,
+            acl_snapshots: Vec::new(),
         });
         result
     }
@@ -751,6 +793,7 @@ impl FileJob for RestoreAllItemsJob {
             move_source_retained: false,
             changed_any: outcome.restored_any,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         });
         result
     }
@@ -762,6 +805,9 @@ pub struct CopyJob {
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
+    /// 転送後にコピー先のアクセス権へ加える調整（#1583）。設定から解いた値で、既定は
+    /// [`AclAction::SystemDefault`](crate::domain::acl::AclAction::SystemDefault)＝何もしない。
+    pub acl: crate::domain::acl::AclAction,
 }
 
 impl FileJob for CopyJob {
@@ -822,8 +868,14 @@ impl FileJob for CopyJob {
                             )
                         })
                         .unwrap_or_else(|| (Vec::new(), Err(unsupported_write_err())));
+                    // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
+                    // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
+                    let (_snapshots, acl_res) =
+                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
                     undo.add_native(&paths, dests);
-                    res?;
+                    // 転送のエラーを優先して伝播する。「宛先に無い」のほうが先に直すべき話で、
+                    // 権限の食い違いは運べた項目についてしか言えない。
+                    res.and(acl_res)?;
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                     // 名前は cross_fs 側が FileItem から取得するため不要。
@@ -854,6 +906,11 @@ pub struct MoveJob {
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
+    /// 転送後に移動先のアクセス権へ加える調整（#1583）。前向きの移動は設定から解いた値、
+    /// **Undo の戻し転送は [`AclAction::Restore`]** が入る（同じ 1 本の経路で書き戻す）。
+    ///
+    /// [`AclAction::Restore`]: crate::domain::acl::AclAction::Restore
+    pub acl: crate::domain::acl::AclAction,
 }
 
 impl FileJob for MoveJob {
@@ -909,8 +966,13 @@ impl FileJob for MoveJob {
                             )
                         })
                         .unwrap_or_else(|| (Vec::new(), Err(unsupported_write_err())));
+                    // アクセス権の調整（#1583）。移動は**同じオブジェクトの付け替え**なので、
+                    // 調整前の状態を控えて履歴へ運ぶ——戻し転送では権限が戻らないため。
+                    let (snapshots, acl_res) =
+                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
+                    undo.add_acl_snapshots(snapshots);
                     undo.add_native(&paths, dests);
-                    res?;
+                    res.and(acl_res)?;
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                     // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
@@ -997,6 +1059,9 @@ pub struct DuplicateJob {
     pub dest_dir: PathBuf,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
+    /// 複製先のアクセス権へ加える調整（#1583）。**コピーと同じ設定**（`copy_acl`）から来る
+    /// ——複製先も「新しく作られたオブジェクト」で、継承の遮断が外れるのは同じだから。
+    pub acl: crate::domain::acl::AclAction,
 }
 
 impl FileJob for DuplicateJob {
@@ -1059,6 +1124,18 @@ impl FileJob for DuplicateJob {
             }
         }
         let clean = !cancelled && skipped.is_empty();
+        // アクセス権の調整（#1583）は**作れたものだけ**に対して行う。複製は一意名を解決して
+        // から作るので上書きは起こらず、`overwrote` は常に false。調整前の記録は持ち帰らない
+        // ——Undo は生成物をごみ箱へ送るので、調整も一緒に消える（コピーと同じ）。
+        let dests: Vec<TransferDest> = created
+            .iter()
+            .map(|(src, dest)| TransferDest {
+                src: src.clone(),
+                dest: dest.clone(),
+                overwrote: false,
+            })
+            .collect();
+        let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &self.acl);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             items: created.clone(),
             clean,
@@ -1067,6 +1144,7 @@ impl FileJob for DuplicateJob {
             move_source_retained: false,
             changed_any: false,
             deleted_paths: Vec::new(),
+            acl_snapshots: Vec::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -1074,8 +1152,10 @@ impl FileJob for DuplicateJob {
         // `first_error` が `Some` であることと `skipped` が非空であることは同値（同じ腕で積む）。
         // ここを `skipped.is_empty()` で分岐すると、到達しない「エラーが無いのに失敗」の枝を
         // 埋めることになる。
+        // 複製そのもののエラーを優先する。「作れなかった」のほうが先に直すべき話で、権限の
+        // 食い違いは作れた項目についてしか言えない（転送の 2 つと同じ順序）。
         match first_error {
-            None => Ok(()),
+            None => acl_res,
             Some(e) if created.is_empty() => Err(e),
             Some(_) => Err(AppError::ItemsNotTransferred(
                 crate::domain::error::summarize_names(skipped),

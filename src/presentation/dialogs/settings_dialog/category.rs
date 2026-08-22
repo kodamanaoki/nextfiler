@@ -36,6 +36,7 @@ pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
 pub mod panel_display;
+pub mod panel_file_operations;
 pub mod panel_font;
 pub mod panel_google_drive;
 pub mod panel_icons;
@@ -109,6 +110,16 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_display::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // ファイル操作（#1583）。コピー / 移動でのアクセス権（ACL）の扱い。「表示」の隣に置くのは、
+    // 一覧の見え方とは別の「運ぶときの既定」をまとめる場所がここになるため。
+    CategorySpec {
+        id: "file-operations",
+        i18n_key: "dialog-settings-category-file-operations",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_file_operations::create(hwnd, font, dpi, deps.config)
         }),
     },
     // ビューアー（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
