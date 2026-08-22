@@ -807,6 +807,46 @@ fn an_overwritten_destination_is_left_untouched() {
     );
 }
 
+/// `MAX_PATH`(260) を超える宛先でも調整できる（#1327 と同じ系統の話）。
+///
+/// アクセス権を読み書きする API は**ファイル API** なので `\\?\` 付きで渡す必要がある。素の
+/// 変換だと深い階層でだけ「転送は成功したのにアクセス権の調整に失敗しました」が出る——
+/// 症状が出る場所が限られるうえ、転送自体は通っているので気付きにくい。
+///
+/// 材料は短いパス側で組む（`icacls` は長パスを扱えない）。ここで測るのは**長い宛先を
+/// 指せるか**で、`AclNotAdjusted` にならないこと・記録が 1 件返ることで見る。
+///
+/// **この検査だけでは変換の有無を切り分けられない**（`long_path_tests.rs` 冒頭と同じ事情）。
+/// `longPathAware` マニフェストは OS 側のレジストリとの論理積で効くので、レジストリが 1 の
+/// 機械では `\\?\` 変換を外してもここは緑のまま通る——実測でそうなった。変換そのものの門番は
+/// [`crate::infrastructure::win32_path`] のユニットテストで、こちらは実経路がつながっている
+/// ことを見る。
+#[test]
+fn a_destination_longer_than_max_path_can_still_be_adjusted() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    let deep = crate::tests::long_paths::deep_dir(&fx.dest);
+    let dests = transfer::copy_items(std::slice::from_ref(&src), &deep, None, None, None, true)
+        .expect("長い宛先へのコピー");
+    assert_eq!(dests.len(), 1, "宛先を捕捉できていない: {dests:?}");
+    assert!(
+        dests[0].dest.as_os_str().len() > 260,
+        "宛先が長くない（材料が組めていない）: {:?}",
+        dests[0].dest
+    );
+
+    let (snapshots, result) = acl::adjust_transfer_acl(&dests, &AclAction::PreserveFromSource);
+    assert!(
+        result.is_ok(),
+        "長い宛先のアクセス権を調整できていない: {result:?}"
+    );
+    assert_eq!(snapshots.len(), 1, "長い宛先の記録が残っていない");
+}
+
 /// 移動の Undo は、**調整前のアクセス権を戻し先へ書き戻す**。
 ///
 /// 移動は同じオブジェクトの付け替えなので、戻し転送だけでは権限が戻らない——取り消したはずの

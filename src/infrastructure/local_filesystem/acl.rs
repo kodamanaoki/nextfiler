@@ -27,12 +27,20 @@
 //! したがってこの絞り込みが実際に効いているのは**「調整するものがあるか」の判定**のほうである
 //! （[`Dacl::empty`]）。外すと、継承 ACE しか持たない項目まで「明示 ACE がある」と数えて
 //! 書きに行き、移動では書き戻しの対象が転送した全件へ膨らむ。
+//!
+//! ## パスの渡し方
+//!
+//! `GetNamedSecurityInfoW` / `SetNamedSecurityInfoW` / `GetVolumePathNameW` は**ファイル API**
+//! なので、[`win32_path::file_api_wide`] で `\\?\` 付きへ変換して渡す（#1327）。素の
+//! `to_wide` だと `MAX_PATH` を超える宛先で必ず失敗し、**転送は成功したのにアクセス権だけ
+//! 調整できなかった**というエラーが深い階層でだけ出る。シェル API（`IFileOperation`）とは
+//! 系統が逆で、あちらへは `\\?\` を渡してはいけない。
 
 use crate::domain::acl::{AclAction, AclSnapshot};
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
 use crate::infrastructure::local_filesystem::transfer::match_key;
-use crate::infrastructure::process_launch::to_wide;
+use crate::infrastructure::win32_path;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -177,7 +185,7 @@ fn snapshot(dest: &TransferDest, before: Dacl) -> AclSnapshot {
 
 /// `path` の DACL から、継承していない ACE だけを集める。
 fn read_dacl(path: &Path) -> Result<Dacl, ()> {
-    let wide = to_wide(path.as_os_str());
+    let wide = win32_path::file_api_wide(path);
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut psd = PSECURITY_DESCRIPTOR::default();
 
@@ -283,7 +291,7 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     if desired.acl.is_empty() {
         return Err(());
     }
-    let wide = to_wide(path.as_os_str());
+    let wide = win32_path::file_api_wide(path);
     let protection = if desired.protected {
         PROTECTED_DACL_SECURITY_INFORMATION
     } else {
@@ -314,7 +322,7 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
 /// 読めなければ `false`＝調整しない側へ倒す。ACL を保存しない場所で書きに行っても失敗する
 /// だけで、利用者には「運べたのにエラーが出た」としか見えない。
 fn volume_persists_acls(path: &Path) -> bool {
-    let wide = to_wide(path.as_os_str());
+    let wide = win32_path::file_api_wide(path);
     let mut root = vec![0u16; 260];
     // SAFETY: `wide` は NUL 終端。`root` は書き込み先の可変バッファ。
     if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.is_err() {
