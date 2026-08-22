@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+/// 調整 1 回ぶんの記録＝`(渡された実績, 渡された指示)`。
+type AdjustCall = (Vec<TransferDest>, AclAction);
+
 /// 転送は `MockFileSystem` に任せ、**アクセス権の調整だけ**を記録して答える FS。
 ///
 /// 調整の中身は持たない（DACL を書く真似もしない）——ここで測りたいのは配線だけで、モックに
@@ -27,7 +30,7 @@ use std::sync::{Arc, Mutex};
 struct RecordingAclFs {
     base: MockFileSystem,
     /// 渡された `(実績, 指示)` の記録。**呼ばれなかったこと**も測れるよう、件数ごと持つ。
-    calls: Arc<Mutex<Vec<(Vec<TransferDest>, AclAction)>>>,
+    calls: Arc<Mutex<Vec<AdjustCall>>>,
     /// 調整の戻り値として返すスナップショット。
     snapshots: Vec<AclSnapshot>,
 }
@@ -190,7 +193,7 @@ fn run(
     is_move: bool,
     action: AclAction,
     snapshots: Vec<AclSnapshot>,
-) -> (Vec<(Vec<TransferDest>, AclAction)>, Vec<AclSnapshot>) {
+) -> (Vec<AdjustCall>, Vec<AclSnapshot>) {
     let fs = Arc::new(RecordingAclFs::new(snapshots));
     let calls = fs.calls.clone();
     let fs: Arc<dyn FileSystem> = fs;

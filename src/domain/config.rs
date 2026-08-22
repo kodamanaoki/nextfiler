@@ -3542,4 +3542,57 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(loaded.window.right_tabs.as_ref().unwrap().len(), 1);
         assert_eq!(loaded.window.right_active_tab_index, Some(0));
     }
+
+    /// アクセス権の設定は**それぞれ自分のキーだけ**を読む（#1583）。
+    ///
+    /// 2 つのアクセサは形が同じで、書き写しでキーを取り違えても型は通る——コピーの設定で移動が
+    /// 動くと、「コピー元の権限を保持する」を選んだだけで移動が継承し直しを始める。片方だけを
+    /// 立てた config で交差を落とす。
+    #[test]
+    fn the_two_acl_settings_read_their_own_key() {
+        use crate::domain::acl::{AclAction, CopyAclChoice, MoveAclChoice};
+
+        let copy_only = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
+                move_acl: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(copy_only.copy_acl_action(), AclAction::PreserveFromSource);
+        assert_eq!(copy_only.move_acl_action(), AclAction::SystemDefault);
+
+        let move_only = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(move_only.move_acl_action(), AclAction::ReinheritAtDest);
+        assert_eq!(move_only.copy_acl_action(), AclAction::SystemDefault);
+
+        // セクションごと無い旧 config は両方とも現行挙動。
+        let none = AppConfig::default();
+        assert_eq!(none.copy_acl_action(), AclAction::SystemDefault);
+        assert_eq!(none.move_acl_action(), AclAction::SystemDefault);
+    }
+
+    /// `[file_operations]` は TOML を往復する（#1583）。
+    #[test]
+    fn file_operations_round_trips_through_toml() {
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: Some("preserve".to_string()),
+                move_acl: Some("reinherit".to_string()),
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let file_operations = loaded
+            .file_operations
+            .expect("[file_operations] が消えている");
+        assert_eq!(file_operations.copy_acl.as_deref(), Some("preserve"));
+        assert_eq!(file_operations.move_acl.as_deref(), Some("reinherit"));
+    }
 }

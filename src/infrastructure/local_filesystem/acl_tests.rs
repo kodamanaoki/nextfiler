@@ -622,11 +622,14 @@ fn copy_with_preserve_carries_the_explicit_aces_and_the_inheritance_block() {
     );
 }
 
-/// 持ち込むのは**明示 ACE だけ**で、コピー元が親から継承していた ACE は持ち込まない。
+/// 遮断していない項目を「保持」すると、**明示 ACE は付き、宛先の継承もそのまま残る**。
 ///
-/// 継承 ACE まで写すと、親から降ってきたはずのものがコピー先の**明示 ACE に化ける**——以後は
-/// 転送元フォルダーの権限変更が届かないうえ、宛先フォルダーの権限を変えても消えない ACE が残る。
-/// 遮断していない項目で測るのが要点で、遮断した項目は元々すべての ACE が明示なので差が出ない。
+/// 遮断した項目（上のテスト）とは結果が違うところが要点で、あちらは宛先の継承が消える。
+/// 転送元が親から継承していた ACE がコピー先へ現れないことも併せて固定する——ただし
+/// **これを支えているのは OS のほう**である（変異検証では、継承 ACE を落とす絞り込みを外しても
+/// ここは緑のままだった。`SetNamedSecurityInfoW` が継承フラグの立った ACE を捨てる）。
+/// 絞り込みが効いているのは「調整するものがあるか」の判定で、そちらは
+/// [`an_item_with_nothing_to_adjust_is_left_untouched`] が押さえている。
 #[test]
 fn copy_with_preserve_does_not_turn_inherited_aces_into_explicit_ones() {
     let _com = ComScope::new();
@@ -733,23 +736,35 @@ fn the_default_action_writes_nothing() {
     assert_eq!(after.protected, before.protected);
 }
 
-/// 明示 ACE も遮断も持たない項目は**書きに行かない**（記録も残さない）。
+/// 明示 ACE も遮断も持たない項目は**書きに行かない**（記録も残さない）。**前向きの 2 つとも**。
 ///
-/// 書きに行っても結果は同じだが、Undo が「戻したついでに書き戻す」項目の集合が
-/// 転送した全件へ膨らむ——実際には何も変えていない項目まで含まれる。
+/// 書きに行っても DACL の結果は同じだが、Undo が「戻したついでに書き戻す」項目の集合が転送した
+/// 全件へ膨らむ——実際には何も変えていない項目まで含まれる。判定は移動側とコピー側で別々の腕に
+/// あるので、片方だけ測ると**もう片方の腕を外しても緑のまま**になる。
 #[test]
 fn an_item_with_nothing_to_adjust_is_left_untouched() {
     let _com = ComScope::new();
+
+    // 移動: 運ばれてきた明示 ACE も遮断も無い。
     let fx = Fixture::new();
     let src = fx.src_file("plain.txt");
-
     let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
         .expect("移動");
     let snapshots = adjust(&dests, &AclAction::ReinheritAtDest);
-
     assert!(
         snapshots.is_empty(),
-        "調整するものが無いのに記録が残っている: {snapshots:?}"
+        "移動: 調整するものが無いのに記録が残っている: {snapshots:?}"
+    );
+
+    // コピー: コピー元に明示 ACE も遮断も無い（宛先の継承だけで既に望みの状態）。
+    let fx = Fixture::new();
+    let src = fx.src_file("plain.txt");
+    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
+        .expect("コピー");
+    let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
+    assert!(
+        snapshots.is_empty(),
+        "コピー: 持ち込むものが無いのに記録が残っている: {snapshots:?}"
     );
 }
 
