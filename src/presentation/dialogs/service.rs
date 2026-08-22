@@ -67,11 +67,11 @@ pub trait DialogService: Send + Sync {
         initially_checked: bool,
     ) -> anyhow::Result<Option<(String, bool)>>;
 
-    /// 圧縮ダイアログを表示する（#866 / #1650）。アーカイブ名の入力欄に加えて、形式選択コンボと
-    /// パスワード欄を持つ。
+    /// 圧縮ダイアログを表示する（#866 / #1650 / #1454）。アーカイブ名の入力欄に加えて、
+    /// 形式選択コンボ・圧縮レベルコンボ・パスワード欄を持つ。
     ///
-    /// 戻り値は「入力された名前」「コンボで選ばれていた形式」「パスワード欄の文字列」の組。
-    /// 手入力の拡張子とコンボが食い違う場合の調停は呼び出し側
+    /// 戻り値（[`CompressChoice`](crate::presentation::dialogs::file_operation_dialog::CompressChoice)）
+    /// はどれも**画面に出ていた値**。手入力の拡張子とコンボが食い違う場合の調停は呼び出し側
     /// （[`ArchiveFormat::resolve_for_name`]）が行う。**パスワードは履歴へ渡らない。**
     #[allow(clippy::too_many_arguments)]
     fn show_compress_dialog(
@@ -80,13 +80,14 @@ pub trait DialogService: Send + Sync {
         title: &str,
         initial_name: &str,
         initial_format: crate::domain::archive_format::ArchiveFormat,
+        initial_level: crate::domain::archive_format::CompressionLevel,
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
         registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat, String)>>;
+    ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CompressChoice>>;
 
     /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
     ///
@@ -326,20 +327,28 @@ impl DialogService for WindowsDialogService {
         title: &str,
         initial_name: &str,
         initial_format: crate::domain::archive_format::ArchiveFormat,
+        initial_level: crate::domain::archive_format::CompressionLevel,
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
         registered_folder_manager: std::sync::Arc<
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
-    ) -> anyhow::Result<Option<(String, crate::domain::archive_format::ArchiveFormat, String)>>
+    ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CompressChoice>>
     {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
             history_manager,
             registered_folder_manager,
         );
-        dialog.show_compress(title, initial_name, initial_format, history, h_font)
+        dialog.show_compress(
+            title,
+            initial_name,
+            initial_format,
+            initial_level,
+            history,
+            h_font,
+        )
     }
 
     fn show_archive_password_dialog(

@@ -510,6 +510,15 @@ toolbar-unpack = Extract
 op-run-title = Run
 op-compress-title = Compress
 op-compress-format-label = Format
+op-compress-level-label = Level
+# Compression level names (#1454), weakest first. "Store" appears only for ZIP and 7z
+# (leaving a tar untouched is what the TAR format itself does, so it is not offered there).
+op-compress-level-store = Store (no compression)
+op-compress-level-fastest = Fastest
+op-compress-level-fast = Fast
+op-compress-level-normal = Normal
+op-compress-level-good = Good
+op-compress-level-best = Best
 op-compress-password-label = Password
 op-extract-title = Extract
 # Checkbox in the new folder dialog (#1412). Shown only when something is selected.

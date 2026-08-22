@@ -1,4 +1,4 @@
-use crate::domain::archive_format::ArchiveFormat;
+use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -323,6 +323,14 @@ pub struct AppConfig {
     /// と同じ理由）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_compress_format: Option<String>,
+    /// 圧縮コマンドで前回選んだ圧縮レベル（#1454）。[`CompressionLevel::config_key`] の文字列
+    /// （`"store"` / `"normal"` / `"best"` …）で保存する。`None` および未知の値は既定（標準）扱い。
+    ///
+    /// 文字列で持つ理由は `last_compress_format` と同じ。**形式と対にして覚えるのではなく
+    /// 1 つだけ**持つ——「速く済ませたい」「小さくしたい」は形式ではなくその時の目的で決まる
+    /// ので、形式ごとに別の値を覚えると次に開いたときの選択が予想できなくなる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compress_level: Option<String>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -623,6 +631,18 @@ impl AppConfig {
         self.last_compress_format
             .as_deref()
             .and_then(ArchiveFormat::from_config_key)
+            .unwrap_or_default()
+    }
+
+    /// 圧縮ダイアログの初期選択に使う圧縮レベル（#1454）。未設定・未知の値は既定（標準）へ倒す。
+    ///
+    /// 返すのは**そのまま選べるとは限らない**レベルである。形式によって選択肢が違う
+    /// （[`ArchiveFormat::compression_levels`]）ので、実際に選ばせるレベルへ寄せるのは
+    /// ダイアログ側（[`ArchiveFormat::nearest_level`]）の仕事。
+    pub fn last_compress_level(&self) -> CompressionLevel {
+        self.last_compress_level
+            .as_deref()
+            .and_then(CompressionLevel::from_config_key)
             .unwrap_or_default()
     }
 
@@ -1682,6 +1702,63 @@ show_tree_view = true
             assert_eq!(
                 loaded.last_compress_format(),
                 ArchiveFormat::Zip,
+                "{value:?} は既定へ倒すべき"
+            );
+            assert_eq!(
+                loaded.window.width, 1024,
+                "{value:?}: 全体フォールバック禁止"
+            );
+        }
+    }
+
+    /// 圧縮レベル（#1454）も設定として TOML を往復する。
+    #[test]
+    fn test_last_compress_level_roundtrip() {
+        for level in CompressionLevel::ALL {
+            let config = AppConfig {
+                last_compress_level: Some(level.config_key().to_string()),
+                ..Default::default()
+            };
+            let toml_str = toml::to_string(&config).expect("serialize");
+            let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+            assert_eq!(
+                loaded.last_compress_level(),
+                *level,
+                "{level:?} が TOML を往復しない"
+            );
+        }
+    }
+
+    /// 未設定・未知の値はどちらも既定（標準）へ倒し、**他のキーを巻き添えにしない**。
+    /// `last_compress_format` と同じ理由で `Option<String>` にしてある。
+    #[test]
+    fn test_last_compress_level_unknown_value_falls_back_to_normal() {
+        assert_eq!(
+            AppConfig::default().last_compress_level(),
+            CompressionLevel::Normal,
+            "未設定は標準"
+        );
+
+        for value in ["ultra", "Best", "", "9"] {
+            let toml_str = format!(
+                r#"
+last_compress_level = "{value}"
+
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert_eq!(
+                loaded.last_compress_level(),
+                CompressionLevel::Normal,
                 "{value:?} は既定へ倒すべき"
             );
             assert_eq!(

@@ -1,4 +1,4 @@
-use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
+use crate::domain::archive_format::{ArchiveFormat, CompressOptions, CompressionLevel};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, PasswordSource};
 use crate::infrastructure::transfer_utils::{
@@ -142,16 +142,106 @@ where
     Ok(())
 }
 
+// 圧縮レベル（#1454）をクレートごとの数値へ読み替える。
+//
+// **どの関数も 6 段階すべてに腕を持つ**。形式が選択肢として出さないレベルも届きうる
+// （名前欄へ打った拡張子が形式コンボより優先される）ので、`compress_items` の入口で
+// [`ArchiveFormat::nearest_level`] を通して寄せてはいるが、ここで `_ => ` や
+// `unreachable!()` を書くと、寄せ方を変えた将来の 1 行が黙って壊れるか panic する。
+// とりわけ **bzip2 は 1..=9 の外で panic する**（`bzip2::Compression::new(0)`）ので、
+// 「起こらないはず」に頼らず値そのものを定義しておく。
+//
+// 数値は 7-Zip / DOpus が同じ段階に割り当てているあたりに合わせてある。段階の名前
+// （最速・標準・最高圧縮）が形式をまたいで同じ意味に読めることを優先し、クレートの
+// 既定値そのものには合わせていない。
+
+/// ZIP の圧縮方法と Deflate のレベル。無圧縮は方法そのものを `Stored` にする
+/// （Deflate のレベル 0 は「圧縮しない Deflate ストリーム」で、格納より少しだけ大きい）。
+fn zip_method_and_level(level: CompressionLevel) -> (zip::CompressionMethod, Option<i64>) {
+    match level {
+        CompressionLevel::Store => (zip::CompressionMethod::Stored, None),
+        CompressionLevel::Fastest => (zip::CompressionMethod::Deflated, Some(1)),
+        CompressionLevel::Fast => (zip::CompressionMethod::Deflated, Some(3)),
+        CompressionLevel::Normal => (zip::CompressionMethod::Deflated, Some(6)),
+        CompressionLevel::Good => (zip::CompressionMethod::Deflated, Some(8)),
+        CompressionLevel::Best => (zip::CompressionMethod::Deflated, Some(9)),
+    }
+}
+
+/// 7z の内容メソッド。無圧縮は `COPY`、それ以外は LZMA2 のプリセット。
+fn sevenz_content_method(level: CompressionLevel) -> sevenz_rust2::EncoderConfiguration {
+    use sevenz_rust2::EncoderMethod;
+    use sevenz_rust2::encoder_options::Lzma2Options;
+
+    let preset = match level {
+        CompressionLevel::Store => return EncoderMethod::COPY.into(),
+        CompressionLevel::Fastest => 1,
+        CompressionLevel::Fast => 3,
+        CompressionLevel::Normal => 6,
+        CompressionLevel::Good => 8,
+        CompressionLevel::Best => 9,
+    };
+    Lzma2Options::from_level(preset).into()
+}
+
+/// gzip（Deflate）の 0-9。無圧縮は tar 系では選べないので最速と同じにする。
+fn gzip_level(level: CompressionLevel) -> u32 {
+    match level {
+        CompressionLevel::Store | CompressionLevel::Fastest => 1,
+        CompressionLevel::Fast => 3,
+        CompressionLevel::Normal => 6,
+        CompressionLevel::Good => 8,
+        CompressionLevel::Best => 9,
+    }
+}
+
+/// bzip2 の 1-9（**0 と 10 以上は panic する**）。値はブロックサイズ（100 KiB 単位）でもある。
+fn bzip2_level(level: CompressionLevel) -> u32 {
+    match level {
+        CompressionLevel::Store | CompressionLevel::Fastest => 1,
+        CompressionLevel::Fast => 3,
+        CompressionLevel::Normal => 6,
+        CompressionLevel::Good => 8,
+        CompressionLevel::Best => 9,
+    }
+}
+
+/// xz のプリセット 0-9。0 も圧縮する（辞書が小さいだけ）ので、無圧縮は最速と同じにする。
+fn xz_level(level: CompressionLevel) -> u32 {
+    match level {
+        CompressionLevel::Store | CompressionLevel::Fastest => 0,
+        CompressionLevel::Fast => 2,
+        CompressionLevel::Normal => 6,
+        CompressionLevel::Good => 8,
+        CompressionLevel::Best => 9,
+    }
+}
+
+/// zstd の 1-22。最高圧縮を 22 ではなく 19 にしてあるのは、20 以上が「ultra」＝展開側にも
+/// 大きなメモリを要求する領域で、書庫を配る用途の既定として強すぎるため。
+fn zstd_level(level: CompressionLevel) -> i32 {
+    match level {
+        CompressionLevel::Store | CompressionLevel::Fastest => 1,
+        CompressionLevel::Fast => 3,
+        CompressionLevel::Normal => 6,
+        CompressionLevel::Good => 12,
+        CompressionLevel::Best => 19,
+    }
+}
+
 fn write_zip(
     srcs: &[PathBuf],
     dest: &Path,
     password: Option<&str>,
+    level: CompressionLevel,
     ctx: &WriteContext<'_>,
 ) -> Result<(), AppError> {
     let file = File::create(dest).map_err(AppError::Io)?;
     let mut zip = zip::ZipWriter::new(file);
+    let (method, compression_level) = zip_method_and_level(level);
     let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_method(method)
+        .compression_level(compression_level)
         .unix_permissions(0o755);
     // ディレクトリエントリには鍵を掛けない（#1650）。中身が 0 バイトなので秘密は無く、
     // 一方で「長さ 0 の AES ストリーム」の解釈は実装ごとに揺れる。7-Zip / エクスプローラーで
@@ -189,26 +279,28 @@ fn write_7z(
     srcs: &[PathBuf],
     dest: &Path,
     password: Option<&str>,
+    level: CompressionLevel,
     ctx: &WriteContext<'_>,
 ) -> Result<(), AppError> {
     let mut writer = sevenz_rust2::ArchiveWriter::create(dest)
         .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
+    // `set_content_methods` は既定（LZMA2 のプリセット 6）を**置き換える**。#1454 以前は
+    // 暗号化するときだけ呼んでいたが、レベルを選べるようになったので常に組み立てる。
+    // **鍵は必ず先頭**——後ろに置くと圧縮前の平文が書かれる並びになる。
+    let mut methods = Vec::new();
     if let Some(pw) = password {
+        use sevenz_rust2::Password;
         use sevenz_rust2::encoder_options::AesEncoderOptions;
-        use sevenz_rust2::{EncoderMethod, Password};
 
         // **ヘッダーは暗号化しない**（7-Zip GUI の「ファイル名を暗号化」が既定で off なのに
         // 合わせる）。on にすると鍵なしでは一覧すら出せない書庫になり、既定として強すぎる。
         // 中身だけを暗号化した 7z は鍵なしでも一覧が出て、中身の取り出しだけが失敗する。
         writer.set_encrypt_header(false);
-        // `set_content_methods` は既定（LZMA2 のみ）を**置き換える**ので、暗号化しないときは
-        // 呼ばない。LZMA2 を並べ直しているのは、鍵ありでも圧縮が掛かる状態を保つため。
-        writer.set_content_methods(vec![
-            AesEncoderOptions::new(Password::new(pw)).into(),
-            EncoderMethod::LZMA2.into(),
-        ]);
+        methods.push(AesEncoderOptions::new(Password::new(pw)).into());
     }
+    methods.push(sevenz_content_method(level));
+    writer.set_content_methods(methods);
 
     let mut processed = 0;
     for_each_entry(srcs, ctx.cancellation_token, |entry| {
@@ -282,6 +374,15 @@ pub fn compress_items(
         "{format:?} は暗号化を持たないのに鍵が渡された（CompressOptions の不変条件が破れている）"
     );
 
+    // **形式が出さないレベルはここで 1 度だけ寄せる**（#1454）。名前欄へ打った拡張子は
+    // 形式コンボより優先されるので、ZIP で「無圧縮」を選んでから `backup.tar.gz` と打つと
+    // tar 系へ無圧縮が届く。寄せ先の決め方（`nearest_level`）はダイアログがコンボの選択を
+    // 保つときと同じものを使う——ここで別の規則を書くと、画面に出ていたレベルと実際に
+    // 掛かるレベルが食い違う。
+    let level = format
+        .nearest_level(options.level())
+        .unwrap_or(options.level());
+
     // 分母を先に数えてから書き出す（ZIP 専用だったころと同じ 2 周）。
     let ctx = WriteContext {
         total_files: count_files(srcs, cancellation_token)?,
@@ -289,10 +390,10 @@ pub fn compress_items(
         cancellation_token,
     };
 
-    // 圧縮レベルは各クレートの既定に任せる（設定項目にはしていない）。
     match format {
-        ArchiveFormat::Zip => write_zip(srcs, dest, password, &ctx),
-        ArchiveFormat::SevenZ => write_7z(srcs, dest, password, &ctx),
+        ArchiveFormat::Zip => write_zip(srcs, dest, password, level, &ctx),
+        ArchiveFormat::SevenZ => write_7z(srcs, dest, password, level, &ctx),
+        // TAR は器だけで圧縮を持たない（`compression_levels()` が空）。レベルは使わない。
         ArchiveFormat::Tar => {
             let file = File::create(dest).map_err(AppError::Io)?;
             write_tar_into(file, srcs, &ctx)?;
@@ -300,7 +401,8 @@ pub fn compress_items(
         }
         ArchiveFormat::TarGz => {
             let file = File::create(dest).map_err(AppError::Io)?;
-            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let encoder =
+                flate2::write::GzEncoder::new(file, flate2::Compression::new(gzip_level(level)));
             write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
@@ -308,7 +410,8 @@ pub fn compress_items(
         }
         ArchiveFormat::TarBz2 => {
             let file = File::create(dest).map_err(AppError::Io)?;
-            let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
+            let encoder =
+                bzip2::write::BzEncoder::new(file, bzip2::Compression::new(bzip2_level(level)));
             write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
@@ -316,7 +419,7 @@ pub fn compress_items(
         }
         ArchiveFormat::TarXz => {
             let file = File::create(dest).map_err(AppError::Io)?;
-            let encoder = xz2::write::XzEncoder::new(file, 6);
+            let encoder = xz2::write::XzEncoder::new(file, xz_level(level));
             write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
@@ -324,7 +427,8 @@ pub fn compress_items(
         }
         ArchiveFormat::TarZst => {
             let file = File::create(dest).map_err(AppError::Io)?;
-            let encoder = zstd::stream::write::Encoder::new(file, 0).map_err(AppError::Io)?;
+            let encoder =
+                zstd::stream::write::Encoder::new(file, zstd_level(level)).map_err(AppError::Io)?;
             write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
@@ -2151,6 +2255,267 @@ mod tests {
         );
     }
 
+    /// **各コーデックへ渡す数値がクレートの受け付ける範囲に収まっている**（#1454）。
+    ///
+    /// 読み替えの表は形式が出さない段階にも腕を持たせてある。そこは `compress_items` が
+    /// [`ArchiveFormat::nearest_level`] で寄せるので普段は通らず、**壊しても書き出しの
+    /// 検査は緑のまま**になる（変異で確認済み）。範囲そのものを直に固定して、寄せ方を
+    /// 変えた将来の 1 行が黙って panic を呼び戻さないようにする。
+    ///
+    /// とりわけ **bzip2 は 1..=9 の外で panic する**（`bzip2::Compression::new(0)`）。
+    /// 他のクレートは 0 を受けるが、それぞれ意味が違う（xz は最速のプリセット、
+    /// zstd は「既定にする」）。
+    #[test]
+    fn codec_levels_stay_inside_each_crates_valid_range() {
+        for level in CompressionLevel::ALL {
+            let (method, deflate) = zip_method_and_level(*level);
+            match deflate {
+                // Deflate は 0-9（zopfli を有効にしていないので上限は 9）。
+                Some(value) => {
+                    assert!((0..=9).contains(&value), "zip/{level:?}: {value}");
+                    assert_eq!(method, zip::CompressionMethod::Deflated);
+                }
+                None => assert_eq!(
+                    method,
+                    zip::CompressionMethod::Stored,
+                    "zip/{level:?}: レベルを渡さないのは格納のときだけ"
+                ),
+            }
+            assert!((0..=9).contains(&gzip_level(*level)), "gzip/{level:?}");
+            assert!(
+                (1..=9).contains(&bzip2_level(*level)),
+                "bzip2/{level:?}: 範囲外は panic する"
+            );
+            assert!((0..=9).contains(&xz_level(*level)), "xz/{level:?}");
+            assert!((1..=22).contains(&zstd_level(*level)), "zstd/{level:?}");
+        }
+    }
+
+    /// 段階が強くなるほど、渡す数値も**弱くならない**（#1454）。
+    ///
+    /// 表の打ち間違い（「高圧縮」だけ 3 になっている等）は、出来上がりの大きさで見る検査では
+    /// 端の 2 段階しか比べていないので素通りする。
+    #[test]
+    fn codec_levels_never_decrease_as_the_step_gets_stronger() {
+        /// コーデック 1 つぶんの「段階 → 数値」。表を 1 本のループで回すために揃える。
+        type ToNumber = fn(CompressionLevel) -> i64;
+
+        let numeric: [(&str, ToNumber); 5] = [
+            ("zip", |l| zip_method_and_level(l).1.unwrap_or(0)),
+            ("gzip", |l| gzip_level(l) as i64),
+            ("bzip2", |l| bzip2_level(l) as i64),
+            ("xz", |l| xz_level(l) as i64),
+            ("zstd", |l| zstd_level(l) as i64),
+        ];
+        for (name, to_number) in numeric {
+            for pair in CompressionLevel::ALL.windows(2) {
+                let (weaker, stronger) = (pair[0], pair[1]);
+                assert!(
+                    to_number(weaker) <= to_number(stronger),
+                    "{name}: {weaker:?} ({}) が {stronger:?} ({}) より強い数値",
+                    to_number(weaker),
+                    to_number(stronger)
+                );
+            }
+        }
+    }
+
+    /// 圧縮できるが単純な繰り返しではないデータを作る（#1454）。
+    ///
+    /// レベルの効きを見るには**弱い設定と強い設定で結果が変わる**入力が要る。同じバイトの
+    /// 連続だとどの段階でもほぼ同じ大きさまで縮み、レベルを無視する実装でも差が出ない。
+    /// 語彙から擬似乱数で単語を選び、さらに**離れた位置に同じ段落を再登場させる**ことで、
+    /// 探索の深さ（Deflate/LZMA のレベル）と窓・ブロックの大きさ（xz の辞書・bzip2 の
+    /// ブロック）の両方が結果に出るようにしてある。乱数は固定種の LCG なので毎回同じ。
+    fn compressible_payload(len: usize) -> Vec<u8> {
+        let vocabulary: Vec<String> = (0..64).map(|i| format!("token{i:03}word")).collect();
+        let mut state: u32 = 0x1234_5678;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize
+        };
+
+        // 段落を作りだめしておき、本文はそこから選んで並べる（＝離れた位置に同じ並びが出る）。
+        let paragraphs: Vec<String> = (0..8)
+            .map(|_| {
+                (0..256)
+                    .map(|_| vocabulary[next() % vocabulary.len()].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+
+        let mut out = Vec::with_capacity(len + 4096);
+        while out.len() < len {
+            out.extend_from_slice(paragraphs[next() % paragraphs.len()].as_bytes());
+            out.push(b'\n');
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// 1 ファイルだけの書庫を作り、その大きさを返す。
+    fn compressed_size(dir: &Path, format: ArchiveFormat, level: CompressionLevel) -> u64 {
+        let archive_path = dir.join(format!(
+            "level-{}.{}",
+            level.config_key(),
+            format.extension()
+        ));
+        compress_items(
+            &[dir.join("payload").join("payload.txt")],
+            &archive_path,
+            &CompressOptions::new(format, None, level).expect("鍵なしなら作れる"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 圧縮に失敗: {e}"));
+        fs::metadata(&archive_path)
+            .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 書庫が無い: {e}"))
+            .len()
+    }
+
+    /// **選んだレベルが実際にコーデックへ届いている**ことを、出来上がりの大きさで測る（#1454）。
+    ///
+    /// ラウンドトリップだけでは足りない——レベルを捨てて各クレートの既定で書く実装でも、
+    /// 中身は同じように読み戻せて緑になる（#1650 の「鍵なしでは開けない」と同じ対の話）。
+    /// 形式ごとに**その形式が出す最も弱い段階と最も強い段階**で書き、前者が確かに大きいことを
+    /// 確かめる。TAR は圧縮を持たないので対象外（段階が空）。
+    ///
+    /// 比べる弱いほうから**無圧縮を除く**のは、そこを含めると「格納にするかどうか」だけで
+    /// 差が付き、段階の数値がコーデックへ渡っていなくても緑になるため（ZIP / 7z で実際に
+    /// そうなる）。無圧縮そのものは [`the_store_level_does_not_compress`] が別に見る。
+    #[test]
+    fn a_stronger_level_produces_a_smaller_archive_for_every_compressing_format() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let payload_dir = temp_dir.path().join("payload");
+        fs::create_dir_all(&payload_dir).unwrap();
+        let payload = compressible_payload(512 * 1024);
+        fs::write(payload_dir.join("payload.txt"), &payload).unwrap();
+
+        for format in ArchiveFormat::ALL {
+            let levels = format.compression_levels();
+            let (Some(weakest), Some(strongest)) = (
+                levels.iter().find(|l| **l != CompressionLevel::Store),
+                levels.last(),
+            ) else {
+                continue;
+            };
+            let weak_size = compressed_size(temp_dir.path(), *format, *weakest);
+            let strong_size = compressed_size(temp_dir.path(), *format, *strongest);
+            assert!(
+                weak_size > strong_size,
+                "{format:?}: {weakest:?} ({weak_size} バイト) は {strongest:?} \
+                 ({strong_size} バイト) より大きいはず——同じなら選んだレベルが \
+                 コーデックへ届いていない"
+            );
+        }
+    }
+
+    /// 無圧縮を出す形式（ZIP / 7z）では、それが**本当に格納**であること（#1454）。
+    ///
+    /// 「最も弱い段階」が実は弱い圧縮なだけ、という取り違えを防ぐ。中身より小さくならない
+    /// ことで測る（書庫のヘッダーぶんだけ大きくなる）。
+    #[test]
+    fn the_store_level_does_not_compress() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let payload_dir = temp_dir.path().join("payload");
+        fs::create_dir_all(&payload_dir).unwrap();
+        let payload = compressible_payload(128 * 1024);
+        fs::write(payload_dir.join("payload.txt"), &payload).unwrap();
+
+        for format in ArchiveFormat::ALL
+            .iter()
+            .filter(|f| f.offers_level(CompressionLevel::Store))
+        {
+            let size = compressed_size(temp_dir.path(), *format, CompressionLevel::Store);
+            assert!(
+                size >= payload.len() as u64,
+                "{format:?}: 無圧縮のはずが {size} バイト（元は {} バイト）まで縮んでいる",
+                payload.len()
+            );
+        }
+    }
+
+    /// 全形式 × その形式が出す全レベルで、書いたものが読み戻せる（#1454）。
+    ///
+    /// レベルの読み替えは形式ごとに別の `match` なので、1 つの形式で確かめても他は分からない
+    /// （**bzip2 は範囲外の値で panic する**）。段階を足したときにもここで全部通る。
+    #[test]
+    fn compress_round_trips_for_every_format_and_level() {
+        for format in ArchiveFormat::ALL {
+            for level in format.compression_levels() {
+                let temp_dir = tempfile::tempdir().unwrap();
+                let src_dir = make_source_tree(temp_dir.path());
+                let archive_path = temp_dir.path().join(format!(
+                    "test-{}.{}",
+                    level.config_key(),
+                    format.extension()
+                ));
+
+                compress_items(
+                    std::slice::from_ref(&src_dir),
+                    &archive_path,
+                    &CompressOptions::new(*format, None, *level).expect("鍵なしなら作れる"),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 圧縮に失敗: {e}"));
+
+                let provider = reader_for(*format);
+                for (path, expected) in [
+                    ("src/file1.txt", &b"Content 1"[..]),
+                    ("src/sub/file2.txt", &b"Content 2"[..]),
+                ] {
+                    assert_eq!(
+                        provider
+                            .read_entry(&archive_path, Path::new(path))
+                            .unwrap_or_else(|e| panic!("{format:?}/{level:?}: {path}: {e}")),
+                        expected,
+                        "{format:?}/{level:?}: {path} の内容が違う"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 形式が出さないレベルが届いても、**panic せず最も近い段階で書ける**（#1454）。
+    ///
+    /// 名前欄へ打った拡張子は形式コンボより優先されるので、ZIP で無圧縮を選んでから
+    /// `backup.tar.bz2` と打つ経路が残る。bzip2 のレベル 0 は panic するので、ここは
+    /// 「起こらないはず」で済ませられない。
+    #[test]
+    fn a_level_the_format_does_not_offer_still_writes_a_readable_archive() {
+        for format in ArchiveFormat::ALL {
+            for level in CompressionLevel::ALL
+                .iter()
+                .filter(|level| !format.offers_level(**level))
+            {
+                let temp_dir = tempfile::tempdir().unwrap();
+                let src_dir = make_source_tree(temp_dir.path());
+                let archive_path = temp_dir.path().join(format!("x.{}", format.extension()));
+
+                compress_items(
+                    std::slice::from_ref(&src_dir),
+                    &archive_path,
+                    &CompressOptions::new(*format, None, *level).expect("鍵なしなら作れる"),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 圧縮に失敗: {e}"));
+
+                assert_eq!(
+                    reader_for(*format)
+                        .read_entry(&archive_path, Path::new("src/file1.txt"))
+                        .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 読み戻せない: {e}")),
+                    b"Content 1",
+                );
+            }
+        }
+    }
+
     /// 進捗通知の契約（開始 → 完了の 2 回）は形式を問わず同じ。ZIP だけで確かめると、
     /// 新しい形式の書き出しが通知を飛ばしていても気付けない。
     #[test]
@@ -3458,7 +3823,12 @@ mod tests {
         compress_items(
             std::slice::from_ref(&src_dir),
             &archive_path,
-            &CompressOptions::new(format, Some(password.to_string())).unwrap(),
+            &CompressOptions::new(
+                format,
+                Some(password.to_string()),
+                CompressionLevel::default(),
+            )
+            .unwrap(),
             None,
             None,
             None,
@@ -3570,7 +3940,12 @@ mod tests {
         compress_items(
             std::slice::from_ref(&src_dir),
             &archive_path,
-            &CompressOptions::new(ArchiveFormat::SevenZ, Some("hunter2".to_string())).unwrap(),
+            &CompressOptions::new(
+                ArchiveFormat::SevenZ,
+                Some("hunter2".to_string()),
+                CompressionLevel::default(),
+            )
+            .unwrap(),
             None,
             None,
             None,
@@ -3599,7 +3974,12 @@ mod tests {
         compress_items(
             std::slice::from_ref(&src_dir),
             &archive_path,
-            &CompressOptions::new(ArchiveFormat::Zip, Some("hunter2".to_string())).unwrap(),
+            &CompressOptions::new(
+                ArchiveFormat::Zip,
+                Some("hunter2".to_string()),
+                CompressionLevel::default(),
+            )
+            .unwrap(),
             None,
             None,
             None,

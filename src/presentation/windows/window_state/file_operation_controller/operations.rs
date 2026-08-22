@@ -12,6 +12,7 @@ use crate::domain::file_system::{
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
+use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
 use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
@@ -3742,11 +3743,16 @@ impl FileOperationController {
 
         // 形式の初期選択は前回選んだもの（#866）。設定は毎回読み直す——`WindowState` に写しを
         // 持つと、設定を変えた直後の 1 回が古い値のままになる（`new_tab_location` と同じ規約）。
-        let initial_format = state
+        // レベル（#1454）も同じ 1 回の読み込みから取る。形式と別々に読むと、その間に
+        // 設定が書き換わったときだけ食い違う組み合わせを見ることになる。
+        let (initial_format, initial_level) = state
             .services
             .config_repository
             .as_ref()
-            .map(|repo| repo.load().last_compress_format())
+            .map(|repo| {
+                let config = repo.load();
+                (config.last_compress_format(), config.last_compress_level())
+            })
             .unwrap_or_default();
 
         // 既定名は先頭選択ファイルの実名 (`FileItem.name`) を基底にする。パス由来の
@@ -3768,13 +3774,14 @@ impl FileOperationController {
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
 
-        if let Some((archive_name, chosen_format, password)) = ctx
+        if let Some(choice) = ctx
             .dialog_service
             .show_compress_dialog(
                 window,
                 title.as_str(),
                 &default_name,
                 initial_format,
+                initial_level,
                 ctx.history,
                 ctx.font,
                 ctx.history_manager,
@@ -3784,8 +3791,14 @@ impl FileOperationController {
                 log::error!("show_compress_dialog failed: {}", e);
                 None
             })
-            .filter(|(name, _, _)| !name.is_empty())
+            .filter(|choice| !choice.name.is_empty())
         {
+            let CompressChoice {
+                name: archive_name,
+                format: chosen_format,
+                level,
+                password,
+            } = choice;
             // 手入力の拡張子はコンボの選択より優先する（`resolve_for_name` の規約）。
             let format = ArchiveFormat::resolve_for_name(&archive_name, chosen_format);
             let archive_path = current_path.join(&archive_name);
@@ -3814,7 +3827,7 @@ impl FileOperationController {
             // 追随して無効化されるが、名前欄へ直接打った拡張子は形式の選択より優先されるので、
             // 鍵を入れたまま `backup.tar` と打つ経路が残る。ここで黙って平文の書庫を書くのは、
             // 利用者が暗号化したつもりでいる以上、実害のある失敗になる。
-            let options = match CompressOptions::new(format, Some(password)) {
+            let options = match CompressOptions::new(format, Some(password), level) {
                 Ok(options) => options,
                 Err(_) => {
                     use crate::presentation::components::toast_notification::ToastOptions;
@@ -3830,14 +3843,26 @@ impl FileOperationController {
             };
 
             // 次回の初期選択として記憶する。config の読み書きは UI スレッドから行う規約。
-            // **記憶するのは形式だけ**——鍵を設定ファイルへ書かないのは #1397 からの規約。
-            if format != initial_format
+            // **記憶するのは形式と圧縮レベルだけ**——鍵を設定ファイルへ書かないのは #1397
+            // からの規約。
+            //
+            // レベルを覚えるのは**その形式が実際に選ばせたとき**に限る（#1454）。TAR は
+            // 圧縮を持たず欄が無効なので、そこで確定したレベルは利用者が選んだものではない。
+            // 覚えると、次に ZIP を開いたときの初期選択が「TAR を作る前に選んでいた値」から
+            // 勝手に動く。
+            let level_to_remember = format.offers_level(level).then_some(level);
+            let format_changed = format != initial_format;
+            let level_changed = level_to_remember.is_some_and(|l| l != initial_level);
+            if (format_changed || level_changed)
                 && let Some(repo) = state.services.config_repository.as_ref()
             {
                 let mut config = repo.load();
                 config.last_compress_format = Some(format.config_key().to_string());
+                if let Some(level) = level_to_remember {
+                    config.last_compress_level = Some(level.config_key().to_string());
+                }
                 if let Err(e) = repo.save(&config) {
-                    log::warn!("圧縮形式の保存に失敗: {e}");
+                    log::warn!("圧縮形式・圧縮レベルの保存に失敗: {e}");
                 }
             }
 
