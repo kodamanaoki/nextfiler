@@ -321,6 +321,42 @@ fn test_resolve_virtual_path_keeps_input_without_path_collection() {
     }
 }
 
+/// `path_collection` が**在っても**、頭がアカウントのルートでなければ入力のまま返す（#1821）。
+///
+/// Box の構造上の擬似ルートは `0` だけではない——**ごみ箱は id `1`** で、その頭の名前は
+/// アカウントのロケール依存（実測 `ごみ箱` / 英語アカウントでは `Trash`）。`path_collection`
+/// が在ることを「ルートまで揃っている」と読むと、`ごみ箱\…` から始まる所在がそのまま
+/// `VirtualPath` になる。しかも `ごみ箱` は `is_plain_child_name` を満たす普通の名前なので、
+/// 下流の検査でも受け取り側の照合（`item_location_of`。同じ材料から表示を導く）でも気付けない。
+#[test]
+fn test_resolve_virtual_path_keeps_input_when_chain_starts_in_the_trash() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/folders/33".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"type":"folder","id":"33","name":"docs","path_collection":{"total_count":1,
+                "entries":[{"id":"1","name":"ごみ箱"}]}}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::Box {
+        segments: vec![("33".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::Box { segments } => {
+            assert_eq!(
+                segments,
+                vec![("33".to_string(), String::new())],
+                "ごみ箱を頭に持つチェーンからは所在を組まない"
+            );
+        }
+        other => panic!("expected Box variant, got {other:?}"),
+    }
+}
+
 // ─── 書き込み（provider レベル）─────────────────────────────────────────────────
 
 /// `create_dir` は `POST /folders` で作成し、新しい実 id を返す。
@@ -1321,6 +1357,66 @@ fn fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it() {
         source.rel_dir.is_empty(),
         "絶対所在は宛先の下に再現しない（{:?} が切られようとしている）",
         source.rel_dir
+    );
+}
+
+/// **擬似ルートの名前を `Box` へ書き換えない**（#1821）。
+///
+/// 検索の絶対所在の頭は表示専用（[`RelativeLocation::root`]・`placement_segments` が落とす）
+/// なので、ここでは Box が返した名前をそのまま置く。ごみ箱（id `1`）はアカウントのルート
+/// （id `0`）ではないので `Box` へ揃える相手が無く、揃えるとごみ箱の項目が「Box 直下にある」
+/// と読める嘘になる。`None`（＝所在は起点そのもの）へ倒せないのは #1819 と同じ理由。
+///
+/// この腕はごみ箱を列挙する経路がまだ無いため実行時には到達しない（`search_page` は
+/// `trash_content` を送らない）。将来ごみ箱の閲覧を足したときに綴りが割れないよう、
+/// 契約としてここで縛る。
+#[test]
+fn search_location_keeps_box_own_name_for_pseudo_roots_other_than_the_account_root() {
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "3", "name": "trashed.txt",
+                  "path_collection": {"total_count": 1, "entries": [
+                    {"id": "1", "name": "ごみ箱"}]}}
+               ], "total_count": 1, "offset": 0}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    let item = sink.items.first().expect("1 件返る");
+    let rel = item
+        .relative_dir
+        .as_ref()
+        .expect("所在が載る（空欄へは倒さない）");
+    assert_eq!(
+        rel.display(),
+        "ごみ箱",
+        "アカウントのルート以外の擬似ルートは Box の綴りのまま出す"
+    );
+    assert_eq!(
+        rel.root(),
+        Some("ごみ箱"),
+        "割り戻せない頭はセグメントの外（＝階層再現コピーが宛先に作らない）"
+    );
+    assert!(
+        rel.segments().is_empty(),
+        "頭より下が無いので列は空（{:?}）",
+        rel.segments()
     );
 }
 
