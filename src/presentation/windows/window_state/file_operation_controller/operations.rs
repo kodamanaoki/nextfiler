@@ -708,7 +708,13 @@ impl FileOperationController {
         };
         let dest_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
-        let planned = parent.join(name);
+        // 配下を持たない場所（不透明な共有リンク、#1808）には、そもそもフォルダーを作れない
+        // ＝宛先の合成パスも組めない。ここで落とさないと `join` の結果が「別の共有 URL」に
+        // なり、門番が**まったく別の場所**を見て可否を決めることになる。
+        let Some(planned) = parent.join(name) else {
+            Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
+            return None;
+        };
         if evaluate_drop(
             true,
             &sources,

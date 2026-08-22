@@ -72,7 +72,12 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
     Some(match current {
         VirtualPath::GoogleDrive { .. } => flat_id_child(current, name, path, "gdrive://"),
         VirtualPath::Box { .. } => flat_id_child(current, name, path, "box://"),
-        _ => current.join(name),
+        // 配下を持たない場所（不透明な共有リンク、#1808）は名前で子を組めない。共有リンク
+        // 経由の一覧の行は Graph の `webUrl` を持つ＝**行の値がそれ自体で完全なロケーション**
+        // なのでそちらを使う（`VirtualPath::child_for_listing_item` と同じ吸収の仕方）。
+        _ => current
+            .join(name)
+            .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy())),
     })
 }
 
@@ -221,11 +226,14 @@ pub fn transferred_identity_key(
     if name.is_empty() {
         return None;
     }
+    // 配下を持たない場所（不透明な共有リンク、#1808）へも組めない。`join` が `None` を
+    // 返すので、そのまま「導けない」として伝える——ここで無理に組むと、どこも指さないキーへ
+    // タグが流れる（上のフラット ID と同じ壊れ方）。
     let mut target = dest_dir.clone();
     for seg in rel_dir {
-        target = target.join(seg);
+        target = target.join(seg)?;
     }
-    Some(target.join(&name).to_canonical_url())
+    Some(target.join(&name)?.to_canonical_url())
 }
 
 /// リネーム後の同一性キー（#1319）。導けないなら `None`。
@@ -241,7 +249,7 @@ pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     ) {
         return None;
     }
-    Some(old.parent()?.join(new_name).to_canonical_url())
+    Some(old.parent()?.join(new_name)?.to_canonical_url())
 }
 
 /// `key` が `ancestor` 自身か、その配下か（#1319）。
@@ -532,7 +540,12 @@ mod tests {
         assert!(matches!(dest, VirtualPath::Sftp { .. }), "{dest:?}");
         let key = transferred_identity_key(&dest, &[], std::path::Path::new("/home/alice/a.txt"))
             .expect("導けるはず");
-        assert_eq!(key, dest.join("a.txt").to_canonical_url());
+        assert_eq!(
+            key,
+            dest.join("a.txt")
+                .expect("配下を持つ場所")
+                .to_canonical_url()
+        );
         assert!(key.starts_with("sftp://"), "{key}");
     }
 
@@ -570,6 +583,51 @@ mod tests {
                 "dest={dest:?}"
             );
         }
+    }
+
+    /// **共有リンクを表示中の一覧の行は、行のパスがそのままロケーション**（#1808）。
+    ///
+    /// 共有リンクには配下が無いので `join` は `None` を返す。ここで無理に組むと、ピン留めと
+    /// タグのキーが**どこも指さない「別の共有 URL」**になる（フラット ID のクラウドで
+    /// `join(&item.name)` が壊れるのと同じ形）。共有リンク経由の一覧の行は Graph の `webUrl`
+    /// ＝解決済みの正規 URL なので、そちらを使えば通常閲覧時と同じキーになる。
+    #[test]
+    fn a_row_under_a_sharing_link_keeps_its_own_location() {
+        let share =
+            VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd");
+        assert!(share.is_opaque_sharing_location(), "{share:?}");
+        let row = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx";
+        let location = child_location_of(&share, "Q1.xlsx", Path::new(row)).expect("導ける");
+        assert_eq!(location, VirtualPath::from_string(row));
+        // 共有リンクへ名前を連ねた値になっていないこと。等値比較だけだと期待値の書き換えで
+        // 通ってしまうので、判定が外れていることも見る。
+        assert!(!location.is_opaque_sharing_location(), "{location:?}");
+        // 同じ場所を通常閲覧（解決済み URL のタブ）で見たときと同じキーになる。
+        let resolved = VirtualPath::from_string(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports",
+        );
+        assert_eq!(
+            canonical_url_of(&share, "Q1.xlsx", Path::new(row)),
+            canonical_url_of(&resolved, "Q1.xlsx", Path::new(row)),
+        );
+    }
+
+    /// 宛先が共有リンクなら追従しない（#1808）。配下を持たない場所へは転送先のキーを組めず、
+    /// 組むと「別の共有 URL」というどこも指さないキーへタグが流れる（フラット ID のクラウドを
+    /// `None` にしているのと同じ理由）。
+    #[test]
+    fn a_transferred_key_into_a_sharing_link_is_not_derivable() {
+        let share =
+            VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd");
+        assert_eq!(
+            transferred_identity_key(&share, &[], Path::new("a.txt")),
+            None,
+        );
+        // 途中のセグメント（`rel_dir`）で落ちる形も同じ。
+        assert_eq!(
+            transferred_identity_key(&share, &["sub".to_string()], Path::new("a.txt")),
+            None,
+        );
     }
 
     /// 接続型 FS のフォルダー行を**ロケーション**として取り出すとき、出所のスキームを保つ。

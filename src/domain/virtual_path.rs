@@ -961,6 +961,8 @@ impl VirtualPath {
     /// 2. ID ベースのクラウド（Google Drive / Box）なら `id_based_child`（`gdrive://` /
     ///    `box://` 断片から file_id を取り出し child を構築）。
     /// 3. それ以外（SharePoint / OneDrive / Dropbox など URL チェーン系）は表示名で `join`。
+    /// 4. `join` が `None`（＝配下を持たない場所＝不透明な共有リンク、#1808）なら、行が持つ
+    ///    `webUrl` をそのままロケーションとして使う。
     ///
     /// # 検索結果を先に見る理由（#1715）
     ///
@@ -1000,7 +1002,13 @@ impl VirtualPath {
         } else if let Some(child) = self.id_based_child(raw_child_path, display_name) {
             child
         } else {
+            // 4. 配下を持たない場所（不透明な共有リンク、#1808）は名前で子を組めない。共有
+            //    リンク経由の一覧（`list_sharing_url`）の行は Graph の `webUrl` を持っており、
+            //    **行の値がそれ自体で完全なロケーション**なのでそちらを使う。上の 1 で拾えない
+            //    のは `Path::is_absolute()` が Windows のパス判定で `https://…` に偽を返すから
+            //    （#1715 の検索結果・#1774 の境界パスと同じ取りこぼし方）。
             self.join(display_name)
+                .unwrap_or_else(|| Self::from_string(raw_child_path))
         }
     }
 
@@ -1229,8 +1237,10 @@ impl VirtualPath {
         ops::VirtualPathOps::is_root_location(self)
     }
 
-    /// 子パスを結合
-    pub fn join(&self, child: &str) -> Self {
+    /// 子パスを結合。**配下を持たない場所では `None`**（不透明な共有リンク、#1808）。
+    /// 理由と、`None` を受けた側が採るべき形は
+    /// [`VirtualPathOps::join`](ops::VirtualPathOps::join) の実装を参照。
+    pub fn join(&self, child: &str) -> Option<Self> {
         ops::VirtualPathOps::join(self, child)
     }
 

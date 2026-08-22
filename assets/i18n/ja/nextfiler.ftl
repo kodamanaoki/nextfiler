@@ -564,6 +564,7 @@ error-invalid-path = 無効なパスです: {$message}
 error-invalid-path-title = 無効なパスです
 error-unsupported-scheme = このスキームには対応していません: {$scheme}
 error-unsupported-url = この URL は開けません: {$url}
+error-sharing-link-no-children = 共有リンクの配下は名前で指定できません。共有リンクを開いてから、一覧で項目を選んでください: {$name}
 error-operation-cancelled = 操作がキャンセルされました。
 error-authentication = 認証エラー: {$message}
 error-authentication-cancelled = 認証がキャンセルされました

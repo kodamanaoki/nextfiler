@@ -7,12 +7,20 @@ use std::path::{Path, PathBuf};
 
 trait VirtualPathExt {
     fn expect_parent(&self, msg: &str) -> VirtualPath;
+    fn expect_join(&self, child: &str) -> VirtualPath;
 }
 
 impl VirtualPathExt for VirtualPath {
     fn expect_parent(&self, msg: &str) -> VirtualPath {
         self.parent()
             .unwrap_or_else(|| panic!("{}: path={:?}", msg, self))
+    }
+
+    /// 配下を持つ場所であることを前提に `join` する（#1808 で `Option` になった）。
+    /// 共有リンクを渡すと落ちるので、そちらは `join` を直に呼んで `None` を見ること。
+    fn expect_join(&self, child: &str) -> VirtualPath {
+        self.join(child)
+            .unwrap_or_else(|| panic!("配下を持つ場所のはず: path={:?}, child={:?}", self, child))
     }
 }
 
@@ -87,14 +95,14 @@ fn test_parent() {
 #[test]
 fn test_join() {
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo"));
-    let child = p.join("bar");
+    let child = p.expect_join("bar");
     assert_eq!(child, VirtualPath::Physical(PathBuf::from("C:\\foo\\bar")));
 
     let a = VirtualPath::Archive {
         archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("folder"),
     };
-    let child_a = a.join("file.txt");
+    let child_a = a.expect_join("file.txt");
     assert_eq!(
         child_a,
         VirtualPath::Archive {
@@ -236,7 +244,10 @@ fn test_archive_internal_normalization() {
     assert_eq!(normalized.to_canonical_url(), "archive:///C:/data.zip!/a/c");
 
     // joinの挙動確認
-    let joined = a.expect_parent("archive parent").join("d").normalize();
+    let joined = a
+        .expect_parent("archive parent")
+        .expect_join("d")
+        .normalize();
 
     // internal_path: "a\\b" の親は "a"、それに "d" を結合 -> "a\\d"
     // 実際には PathBuf の parent() は Lexical ではないため "a\\b\\.." の親は "a\\b" になる（注意が必要）
@@ -855,7 +866,7 @@ fn test_shell_path_parent() {
 #[test]
 fn test_shell_path_join() {
     let shell_path = VirtualPath::from_shell("::{20D04FE0}".to_string());
-    let joined = shell_path.join("ChildFolder");
+    let joined = shell_path.expect_join("ChildFolder");
     assert_eq!(
         joined,
         VirtualPath::Shell("::{20D04FE0}\\ChildFolder".to_string())
@@ -1189,7 +1200,7 @@ fn test_sharepoint_path_join() {
     let sp_root = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/test/Library".to_string(),
     };
-    let joined = sp_root.join("folder").join("file.txt");
+    let joined = sp_root.expect_join("folder").expect_join("file.txt");
     assert_eq!(
         joined,
         VirtualPath::SharePoint {
@@ -1317,7 +1328,7 @@ fn test_onedrive_join() {
     let od = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents".to_string(),
     };
-    let joined = od.join("subfolder").join("file.txt");
+    let joined = od.expect_join("subfolder").expect_join("file.txt");
     assert_eq!(
         joined,
         VirtualPath::OneDrive {
@@ -1721,7 +1732,7 @@ fn test_onedrive_join_encodes_child_name() {
     let parent = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents".to_string(),
     };
-    let joined = parent.join("Folder#1");
+    let joined = parent.expect_join("Folder#1");
     let VirtualPath::OneDrive { url } = joined else {
         panic!("join() must return OneDrive variant");
     };
@@ -1733,7 +1744,7 @@ fn test_onedrive_join_encodes_child_name() {
     let parent2 = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents".to_string(),
     };
-    let joined2 = parent2.join("My Report.xlsx");
+    let joined2 = parent2.expect_join("My Report.xlsx");
     let VirtualPath::OneDrive { url } = joined2 else {
         panic!("join() must return OneDrive variant");
     };
@@ -3452,7 +3463,7 @@ fn dropbox_query_does_not_leak_into_name_root_or_children() {
     assert_eq!(vp.to_canonical_url(), "https://www.dropbox.com/home/Work");
     // 子は名前の後ろに付く（クエリの後ろではない）。
     assert_eq!(
-        vp.join("a.txt").to_canonical_url(),
+        vp.expect_join("a.txt").to_canonical_url(),
         "https://www.dropbox.com/home/Work/a.txt"
     );
     // 親はルートへ戻る。
@@ -3793,7 +3804,11 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
-        assert_eq!(vp.join("a.txt").to_canonical_url(), joined, "join: {url}");
+        assert_eq!(
+            vp.expect_join("a.txt").to_canonical_url(),
+            joined,
+            "join: {url}"
+        );
         // 表示の契約（#1793）は据え置き——クエリは表示に残り、打ち直しで同じ場所へ戻る。
         assert_eq!(
             VirtualPath::from_string(&vp.address_bar_path()),
@@ -3802,10 +3817,9 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
         );
     }
 
-    // **共有リンク**は名前だけを見る。`join` の結果は解決可能なロケーションにならないので
-    // ここでは期待値に置かない（PR #1803 レビュー P2）——理由と現状は
-    // [`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`] が持つ。
-    // タブ・パンくずに出る名前は `?e=…` を含まないこと、が共有リンクで #1795 が担う分。
+    // **共有リンク**は名前だけを見る。配下を持たないので `join` は `None` を返す（#1808）
+    // ——その契約は [`a_sharing_link_has_no_children`] が持つ。タブ・パンくずに出る名前が
+    // `?e=…` を含まないこと、が共有リンクで #1795 が担う分。
     for (url, name) in [
         // SharePoint 共有リンク。`?e=` はトークン＝落とせない。
         (
@@ -3830,52 +3844,76 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
     }
 }
 
-/// **共有リンクの下へ `join` しても解決可能なロケーションにはならない**（PR #1803 レビュー P2）。
+/// **共有リンクに配下は無い**（#1808）。`join` は `None` を返す。
 ///
-/// これは #1795 が作った状態ではなく**前からある制約**で、#1795 は綴りを変えただけ。両方とも
-/// `is_sharing_url` の部分文字列判定（`/:` と `:/s/` / `:/g/`、`1drv.ms`）に一致し続けるため、
-/// `GraphFileSystem::list_directory_async` は**その文字列全体**を base64url 化して
-/// `/shares/{id}/driveItem/children` へ渡す:
+/// 直前の綴り（#1795 まで）は `…/:f:/s/Team/Ec12345/a.txt?e=abcd`——URL としては整っているのに
+/// **解決可能なロケーションではない**値だった。共有リンクは不透明な locator であって、子を
+/// 連結できるパス URL ではないため、連結した値は綴りが何であれ `is_sharepoint_sharing_url` に
+/// 一致し続け、FS は解決済みの item ではなく**「別の共有 URL」**として `/shares/{id}` へ投げる。
+/// Graph の契約でも `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を
+/// 基点に辿る。
 ///
-/// ```text
-/// #1795 以前: https://…/:f:/s/Team/Ec12345?e=abcd/a.txt   ← クエリの後ろに子（URL として不正）
-/// #1795 以後: https://…/:f:/s/Team/Ec12345/a.txt?e=abcd   ← URL として整うが、共有 URL としては別物
-/// ```
+/// **トークンを落とす綴りに変えるのは解ではない**——判定が偽になり、解決できない URL が
+/// 「解決できる通常の項目パス」として API へ行く。直しは綴りを変えることではなく、綴りを
+/// 作らないこと。`parent()` が同じ理由で `None` を返すのと対（#1796）。
 ///
-/// 共有リンクは**不透明な識別子**であって、子を連結できるパス URL ではない。Graph の契約でも
-/// `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を基点に辿る。
-/// 正しく直すには「先に canonical な item へ解決してから `join`」が要るが、解決は FS
-/// （`resolve_canonical_path` はキャッシュ参照）に依存するのに対し `join` は FS を持たない純粋な
-/// ドメイン関数なので、直しは別レイヤー・別 Issue（#1808）。
-///
-/// ここでは**現状の綴りと、それが共有 URL と判定され続けること**を記録する。`join` を
-/// 「トークンを落とす」形へ変えると、解決できない共有 URL が**解決できるパス URL のように
-/// 見える**（`is_sharing_url` が偽になり通常の項目パスとして API へ行く）ため、いまより悪くなる。
+/// 「先に canonical な item へ解決してから連結する」も採れない。一覧が成功したタブのパスは
+/// `SharingUrlResolver` が正規 URL へ差し替える（#772）ので、`join` に共有リンクが渡るのは
+/// **一覧が成功していないとき**だけ——`resolve_canonical_path` のキャッシュを埋めるのは
+/// `list_sharing_url` だけなので、そのとき解決材料は存在しない。
 #[test]
-fn joining_under_a_sharing_link_does_not_produce_a_resolvable_location() {
-    for (url, joined) in [
-        (
-            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
-            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345/a.txt?e=abcd",
-        ),
-        (
-            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
-            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999/a.txt?e=zz",
-        ),
-        (
-            "https://1drv.ms/f/s!abcd?e=xyz",
-            "https://1drv.ms/f/s!abcd/a.txt?e=xyz",
-        ),
+fn a_sharing_link_has_no_children() {
+    for url in [
+        // SharePoint 共有リンク（`/:f:/s/`）。`?e=` はトークン。
+        "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+        // OneDrive for Business の共有リンク（`/:f:/g/`）。
+        "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+        // 個人用 OneDrive の短縮共有リンク。ホストだけで構造を持たない。
+        "https://1drv.ms/f/s!abcd?e=xyz",
+        // トークンの無い共有リンク。**符号化済みの通常文字を含む形**を必ず入れる——末尾が
+        // 不透明なトークンだけの例は、割り方を間違えていても素通しする（#1793 の教訓）。
+        "https://contoso.sharepoint.com/:f:/s/Team/A%23B",
     ] {
-        let child = VirtualPath::from_string(url).join("a.txt");
-        assert_eq!(child.to_canonical_url(), joined, "現状の綴り: {url}");
-        // **これがこのテストの本体**。子を足しても共有リンクのままなので、FS は解決済みの
-        // item ではなく「別の共有 URL」として扱う＝この値は開けない。
-        assert!(
-            VirtualPath::is_sharepoint_sharing_url(&child.to_canonical_url()),
-            "子を足しても共有リンク判定は外れない（＝パス URL には化けない）: {url}"
-        );
+        let vp = VirtualPath::from_string(url);
+        assert!(vp.is_opaque_sharing_location(), "前提: {url}");
+        assert_eq!(vp.join("a.txt"), None, "共有リンクに配下は無い: {url}");
+        // 綴りを作らないこと自体が本体。何かを返していたら、それは中身が何であれ
+        // 「開ける場所」として履歴・タブ・タグのキーへ流れていく。
+        assert_eq!(vp.parent(), None, "対になる `parent()` も `None`: {url}");
+        // 検索結果の子は基点へ落ちる（`Search::join`）ので、基点が共有リンクなら**そこでも**
+        // `None`。共有リンク起点の検索はサーバー検索を引き受けられず（`supports_search` が
+        // 偽）走査へ倒れるため、この `Search { base: 共有リンク }` は実際に作られる。
+        let searched = VirtualPath::Search {
+            base: Box::new(vp.clone()),
+            query: SearchQuery::new("report"),
+        };
+        assert_eq!(searched.join("a.txt"), None, "検索の基点越しでも: {url}");
     }
+}
+
+/// **共有リンク一覧の行は `join` を通らない**（#1808）。
+///
+/// `join` が `None` を返すようになった以上、共有リンクを表示中のタブでダブルクリック /
+/// 中クリック / `IDM_FILE_OPEN` が行の場所を導けなくなっては困る。共有リンク経由の一覧
+/// （`list_sharing_url`）の行は Graph の `webUrl` を持っており、**行の値がそれ自体で完全な
+/// ロケーション**なので、[`VirtualPath::child_for_listing_item`] はそちらを使う。
+///
+/// 分岐 1（`Path::is_absolute()` ならそのまま）で拾えないのが要点——Windows のパス判定なので
+/// `https://…` に偽を返す（#1715 / #1774 と同じ取りこぼし方）。
+#[test]
+fn a_listing_under_a_sharing_link_uses_the_row_location() {
+    let share =
+        VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd");
+    // 行が持つのは Graph の `webUrl`＝解決済みの正規 URL。
+    let row = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx";
+    let child = share.child_for_listing_item(row, "Q1.xlsx");
+    assert_eq!(child, VirtualPath::from_string(row));
+    // 共有リンクへ名前を連ねた値になっていないこと。等値比較だけだと、期待値を書き換えれば
+    // 通ってしまう形なので、共有リンク判定が外れていることも見る。
+    assert!(
+        !child.is_opaque_sharing_location(),
+        "行の場所は解決済みで、共有リンクではない: {child:?}"
+    );
 }
 
 /// **裸の `?` だけがクエリ境界**（#1795）。
@@ -3925,9 +3963,13 @@ fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
-        if let Some(joined) = joined {
-            assert_eq!(vp.join("a.txt").to_canonical_url(), joined, "join: {url}");
-        }
+        // `None` は共有リンク——配下を持たないので `join` 自体が `None`（#1808）。以前は
+        // 期待値を置けず**この行を読み飛ばしていた**ので、割り方を間違えても素通りしていた。
+        assert_eq!(
+            vp.join("a.txt").map(|c| c.to_canonical_url()).as_deref(),
+            joined,
+            "join: {url}"
+        );
     }
 
     // クエリは**表示でも一切書き換えない**。割る順が「host が先・クエリが後」だと、パスを
@@ -4598,7 +4640,7 @@ fn test_child_for_listing_item_url_chain_joins_by_name() {
     let parent = sample_dropbox();
     let child =
         parent.child_for_listing_item("https://www.dropbox.com/home/Work/Projects", "Projects");
-    assert_eq!(child, parent.join("Projects"));
+    assert_eq!(child, parent.expect_join("Projects"));
 }
 
 #[test]
@@ -4635,7 +4677,7 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     );
     assert_ne!(
         hit,
-        sample_dropbox().join("Hit"),
+        sample_dropbox().expect_join("Hit"),
         "基点への連結（`Search::join`）に落ちている"
     );
 
@@ -4643,7 +4685,7 @@ fn child_for_listing_item_of_a_search_hit_is_the_row_location() {
     let gdrive = search_over(sample_google_drive());
     let hit = gdrive.child_for_listing_item("gdrive://xyz789", "子フォルダー");
     assert_eq!(hit, VirtualPath::from_string("gdrive://xyz789"));
-    assert_ne!(hit, sample_google_drive().join("子フォルダー"));
+    assert_ne!(hit, sample_google_drive().expect_join("子フォルダー"));
 
     // ローカル基底は従来（分岐 1）と同じ値になる。
     let local = search_over(VirtualPath::Physical(PathBuf::from(r"C:\Work")));
@@ -4668,7 +4710,7 @@ fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
     // 接続型 FS。境界は `/home/alice/Sub/Hit` というサーバー上の絶対パス。
     let base = sample_sftp("/home/alice");
     let browsing = base
-        .join("Sub")
+        .expect_join("Sub")
         .child_for_listing_item("/home/alice/Sub/Hit", "Hit");
     let hit = search_over(base).child_for_listing_item("/home/alice/Sub/Hit", "Hit");
     assert_eq!(hit, browsing);
@@ -4687,7 +4729,7 @@ fn child_for_listing_item_of_a_search_hit_restores_the_scheme_from_the_base() {
         internal_path: PathBuf::new(),
     };
     let hit = search_over(archive.clone()).child_for_listing_item("Sub/Hit", "Hit");
-    assert_eq!(hit, archive.join("Sub").join("Hit"));
+    assert_eq!(hit, archive.expect_join("Sub").expect_join("Hit"));
 }
 
 // ─── SFTP（#539） ─────────────────────────────────────────────────────────
@@ -4749,9 +4791,9 @@ fn test_sftp_parent() {
 #[test]
 fn test_sftp_join() {
     // ルートからの join は二重スラッシュを作らない。
-    assert_eq!(sample_sftp("/").join("home"), sample_sftp("/home"));
+    assert_eq!(sample_sftp("/").expect_join("home"), sample_sftp("/home"));
     assert_eq!(
-        sample_sftp("/home/alice").join("docs"),
+        sample_sftp("/home/alice").expect_join("docs"),
         sample_sftp("/home/alice/docs")
     );
 }
@@ -4862,7 +4904,7 @@ fn test_ftp_parent_join_file_name() {
     );
     assert_eq!(sample_ftp("/", false).parent(), None);
     assert_eq!(
-        sample_ftp("/pub", false).join("files"),
+        sample_ftp("/pub", false).expect_join("files"),
         sample_ftp("/pub/files", false)
     );
     assert_eq!(
@@ -4990,7 +5032,7 @@ fn test_s3_parent_join_file_name() {
     );
     assert_eq!(sample_s3("/", true).parent(), None);
     assert_eq!(
-        sample_s3("/my-bucket", true).join("reports"),
+        sample_s3("/my-bucket", true).expect_join("reports"),
         sample_s3("/my-bucket/reports", true)
     );
     assert_eq!(
@@ -5126,7 +5168,7 @@ fn test_webdav_parent_join_file_name() {
     );
     assert_eq!(sample_webdav("/", true).parent(), None);
     assert_eq!(
-        sample_webdav("/dav", true).join("files"),
+        sample_webdav("/dav", true).expect_join("files"),
         sample_webdav("/dav/files", true)
     );
     assert_eq!(

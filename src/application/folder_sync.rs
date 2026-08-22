@@ -611,7 +611,10 @@ mod tests {
     fn copy_destination_is_the_target_side_parent() {
         let scan = scan(vec![file("a.txt", 10, 100)], vec![]);
         let plan = SyncPlan::from_scan(&scan, SyncMode::Update);
-        assert_eq!(plan.copies[0].source, left().join("a.txt"));
+        assert_eq!(
+            plan.copies[0].source,
+            left().join("a.txt").expect("配下を持つ場所")
+        );
         assert_eq!(plan.copies[0].dest_dir, right());
     }
 

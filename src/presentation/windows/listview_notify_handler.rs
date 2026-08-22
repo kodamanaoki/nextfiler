@@ -1063,7 +1063,7 @@ mod tests {
         );
         assert_ne!(
             opened,
-            base.join("Hit"),
+            base.join("Hit").expect("配下を持つ場所"),
             "基点への連結（`Search::join`）に落ちている"
         );
     }
@@ -1153,7 +1153,7 @@ mod tests {
         );
         assert_ne!(
             requested,
-            base.join("Hit"),
+            base.join("Hit").expect("配下を持つ場所"),
             "基点への連結（`Search::join`）に落ちている"
         );
     }
