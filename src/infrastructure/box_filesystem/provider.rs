@@ -201,25 +201,53 @@ pub(crate) async fn create_upload_session(
 /// 手掛かり。**起点 id より後ろの名前だけ**を繋ぐ——起点自身とその上を含めると、利用者が
 /// 見ている場所より上の階層まで列に出る。
 ///
-/// 起点 id が見つからない場合（`ancestor_folder_ids` の外から返った等）は、チェーン全体を
-/// ルートから繋いだものを所在にする。相対にはできないが「どこにあるか」は正しく伝わる。
 /// **名前をそのままセグメントとして渡す**（#1645）。`path_collection` は名前が既に離散して
 /// いるので、連結してから割り直す必要がない——連結した文字列を割る形は、名前に区切りを含める
 /// FS で境界を失う（[`RelativeLocation`] を参照）。
+///
+/// # 起点がチェーンに無いときは「絶対所在」にする（#1819）
+///
+/// `ancestor_folder_ids` の外から返る結果は、実アカウントへのプローブでは**一度も観測でき
+/// なかった**——`ancestor_folder_ids=X` は X 自身すら返さず、返る結果はすべてルート
+/// （id `0`）から起点を通るチェーンを持ち、`path_collection.total_count` と `entries` の
+/// 長さも一致した（切り詰め無し）。Box の API リファレンスは `path_collection` を
+/// "starting at the root" とだけ書き、切り詰めやコラボレーターでの見え方は**何も保証して
+/// いない**ので、腕そのものは残す。
+///
+/// **残すが `None` にはしない。** `None` は「場所＝検索起点そのもの」を表す既存の契約
+/// （`item_model::compute_roles`）なので、起点の配下でない項目にそれを返すと「起点直下に
+/// ある」と黙って言うことになる。綴りが違うより悪い。
+///
+/// 返すのは [`RelativeLocation::absolute`] の**絶対所在**で、相対所在
+/// （[`RelativeLocation::new`]）にはしない。理由は 2 つあり、どちらも表示だけの話ではない。
+///
+/// 1. **頭はフォルダー名ではない。** Box が `path_collection` の先頭に返すルート名は
+///    アカウントのロケール依存で（実測では `すべてのファイル`、英語アカウントでは
+///    `All Files`）、ツリー・アドレス欄・タグ集約が出す `Box` と食い違う。
+///    [`root_display_name`] を通して綴りを 1 つに揃える。
+/// 2. **相対のまま渡すと階層再現コピーが宛先に作ってしまう。** 相対所在は表示専用ではなく、
+///    階層再現コピー / 移動（#1645）が宛先の下に切るサブフォルダーの列そのもの
+///    （`TransferSource::with_rel_dir`）。ルートから始まる絶対チェーンを相対として渡すと、
+///    宛先に `すべてのファイル\…` というフォルダーが実際に作られる。絶対所在は
+///    `placement_segments` が明示的に落とすので、この誤配置が構造として起きない（#1772）。
 fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocation> {
     let entries = &entry.path_collection.as_ref()?.entries;
-    let start = entries
-        .iter()
-        .position(|p| p.id == base_id)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let names: Vec<Arc<str>> = entries[start.min(entries.len())..]
-        .iter()
-        .map(|p| p.name.as_str())
-        .filter(|n| !n.is_empty())
-        .map(Arc::from)
-        .collect();
-    RelativeLocation::new(names, CLOUD_LOCATION_SEPARATOR)
+    let names_from = |from: usize| -> Vec<Arc<str>> {
+        entries[from.min(entries.len())..]
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|n| !n.is_empty())
+            .map(Arc::from)
+            .collect()
+    };
+    match entries.iter().position(|p| p.id == base_id) {
+        Some(i) => RelativeLocation::new(names_from(i + 1), CLOUD_LOCATION_SEPARATOR),
+        None => RelativeLocation::absolute(
+            &root_display_name(entries.first()?),
+            names_from(1),
+            CLOUD_LOCATION_SEPARATOR,
+        ),
+    }
 }
 
 /// Box 固有点を実装する provider。
@@ -739,10 +767,15 @@ impl CloudProvider for BoxProvider {
 
 /// 祖先 1 件の表示名。ルートだけはアプリ側の綴り（`Box`）へ正規化する。
 ///
-/// Box が `path_collection` で返すルート名は `All Files` で、ツリーやアドレス欄が出している
-/// `Box` と食い違う。**同じ場所の綴りを 2 通りにしない**のがここの役目——所在の照合
-/// （`tag_aggregate_filesystem::item_location_of`）はアドレス欄の綴りと突き合わせるので、
+/// Box が `path_collection` で返すルート名はツリーやアドレス欄が出している `Box` と食い違う。
+/// しかも**アカウントのロケール依存**で、実測では `すべてのファイル`、英語アカウントでは
+/// `All Files` になる（#1819）。**同じ場所の綴りを 2 通りにしない**のがここの役目——所在の
+/// 照合（`tag_aggregate_filesystem::item_location_of`）はアドレス欄の綴りと突き合わせるので、
 /// 揃っていなければ所在ごと空欄に倒れる。
+///
+/// 通すのは祖先チェーンの補完（[`BoxProvider::resolve_virtual_path`]）と検索結果の所在
+/// （[`search_relative_dir`]）の 2 か所。**片方だけ通すと綴りが割れる**ので、ルートを頭に
+/// 持つ所在を組む経路はここへ寄せること。
 fn root_display_name(parent: &BoxParent) -> String {
     if parent.id == ROOT_ID {
         "Box".to_string()

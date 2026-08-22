@@ -1179,6 +1179,11 @@ async fn search_stops_the_cursor_before_the_offset_limit() {
 /// Box の検索結果は id しか返さないので `fields=path_collection` を要求し、**起点 id より
 /// 後ろの名前だけ**を繋ぐ。起点自身とその上まで含めると、利用者が見ている場所より上の階層が
 /// 列に出る。起点直下（`None`）・1 段下・起点が見つからない場合、の 3 通りを並べる。
+///
+/// 3 つ目は**絶対所在**（#1819）。ルートの綴りは Box が返すロケール依存の名前
+/// （`すべてのファイル` / `All Files`）ではなくアプリ側の `Box` へ揃え、頭は
+/// [`RelativeLocation::root`] としてセグメントの外へ置く。表示だけの話ではないことは
+/// [`fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it`] が縛る。
 #[test]
 fn search_results_carry_their_location_relative_to_the_base() {
     let mut server = Server::new();
@@ -1192,14 +1197,14 @@ fn search_results_carry_their_location_relative_to_the_base() {
             r#"{"entries": [
                  {"type": "file", "id": "1", "name": "direct.txt",
                   "path_collection": {"entries": [
-                    {"id": "0", "name": "All Files"}, {"id": "99", "name": "Work"}]}},
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "99", "name": "Work"}]}},
                  {"type": "file", "id": "2", "name": "nested.txt",
                   "path_collection": {"entries": [
-                    {"id": "0", "name": "All Files"}, {"id": "99", "name": "Work"},
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "99", "name": "Work"},
                     {"id": "100", "name": "2024"}, {"id": "101", "name": "Q1"}]}},
                  {"type": "file", "id": "3", "name": "elsewhere.txt",
                   "path_collection": {"entries": [
-                    {"id": "0", "name": "All Files"}, {"id": "500", "name": "Other"}]}}
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "500", "name": "Other"}]}}
                ], "total_count": 3, "offset": 0}"#,
         )
         .expect(1)
@@ -1232,12 +1237,90 @@ fn search_results_carry_their_location_relative_to_the_base() {
             // 起点自身が末尾＝起点直下。起点を含めてしまうと "Work" と出る。
             ("direct.txt".to_string(), None),
             ("nested.txt".to_string(), Some("2024/Q1".to_string())),
-            // 起点 id がチェーンに無い。相対にできないので全体を出す。
-            (
-                "elsewhere.txt".to_string(),
-                Some("All Files/Other".to_string())
-            ),
+            // 起点 id がチェーンに無い。相対にできないので絶対所在にし、ルートの綴りは
+            // Box が返す `すべてのファイル` ではなくアプリ側の `Box` へ揃える（#1819）。
+            ("elsewhere.txt".to_string(), Some("Box/Other".to_string())),
         ]
+    );
+
+    // 相対と絶対の区別まで見る。表示が合っていても `root` が `None` のままだと、
+    // 階層再現コピーが宛先に `Box\Other\` を作ってしまう（#1645 / #1772）。
+    let by_name = |name: &str| {
+        sink.items
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name} が結果に無い"))
+    };
+    let relative = by_name("nested.txt").relative_dir.as_ref().expect("所在");
+    assert_eq!(relative.root(), None, "起点が見つかった側は相対所在のまま");
+    let absolute = by_name("elsewhere.txt")
+        .relative_dir
+        .as_ref()
+        .expect("所在");
+    assert_eq!(
+        absolute.root(),
+        Some("Box"),
+        "割り戻せない頭はセグメントの外"
+    );
+    let segments: Vec<&str> = absolute.segments().iter().map(|s| s.as_ref()).collect();
+    assert_eq!(
+        segments,
+        vec!["Other"],
+        "ルートはセグメントに残さない（残すと宛先に作られる）"
+    );
+}
+
+/// **フォールバックの所在は表示専用**で、階層再現コピー（#1645）の配置には使わない（#1819）。
+///
+/// 起点がチェーンに無いときに組む所在は「ルートから始まる絶対パス」なので、これを宛先の下へ
+/// 再現すると `dest\Box\Other\` という無意味なフォルダーが実際に作られる。腕の誤りが表示だけ
+/// でないことを、`TransferSource` を通した実際の配置で縛る——`RelativeLocation::new` へ戻すと
+/// ここが落ちる。
+#[test]
+fn fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it() {
+    use crate::domain::file_system::TransferSource;
+    use std::sync::Arc;
+
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"fields=[^&]*path_collection".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"entries": [
+                 {"type": "file", "id": "3", "name": "elsewhere.txt",
+                  "path_collection": {"entries": [
+                    {"id": "0", "name": "すべてのファイル"}, {"id": "500", "name": "Other"}]}}
+               ], "total_count": 1, "offset": 0}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    fs.search(
+        Path::new("box://99"),
+        &SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )
+    .unwrap();
+
+    let item = sink.items.first().expect("1 件返る");
+    let rel = item.relative_dir.as_ref().expect("所在が載る");
+    assert_eq!(rel.display(), "Box/Other");
+
+    let fs: Arc<dyn crate::domain::file_system::FileSystem> =
+        Arc::new(create_test_fs(&server.url()));
+    let source = TransferSource::all_from(vec![item.path.clone()], vec![item.name.clone()], &fs)
+        .pop()
+        .expect("1 件")
+        .with_rel_dir(Some(rel));
+    assert!(
+        source.rel_dir.is_empty(),
+        "絶対所在は宛先の下に再現しない（{:?} が切られようとしている）",
+        source.rel_dir
     );
 }
 
