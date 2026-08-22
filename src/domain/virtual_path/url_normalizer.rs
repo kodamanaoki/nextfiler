@@ -196,19 +196,38 @@ pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
     }
 }
 
-/// SharePoint URL の item_path 部分を正規化するヘルパー関数 ("." と ".." を解決)
-pub(super) fn normalize_url_path(path: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
+/// **デコード済みセグメント列**の `.` / `..` を解決する（#1794）。
+///
+/// `.` と空セグメントを落とし、`..` は 1 つ手前を取り除く（列の先頭を超える `..` は捨てる）。
+///
+/// # 判定はセグメント 1 個の全体で行う
+///
+/// 名前に `/` を含むセグメント（SharePoint / OneDrive の URL に `%2F` として現れうる）を
+/// **ここで割ってはいけない**。割ると `a/b` という 1 つの名前が `a` + `b` の 2 段に化け、
+/// 呼び出し元が書き戻すときに割り戻せない。列を受け取るのはそのため——`/` 連結の文字列を
+/// 受け取る形にしたままだと、引数を作る側で既に潰れている。
+///
+/// `/` 区切りの文字列を持つ側（SFTP / FTP / WebDAV のサーバー絶対パスなど、`/` が本当に
+/// 区切りである場所）は [`normalize_url_path`] を使う。規則そのものはここが単一ソース。
+pub(super) fn normalize_url_segments<S: AsRef<str>>(segments: &[S]) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for seg in segments {
+        match seg.as_ref() {
             "." | "" => {}
             ".." => {
-                segments.pop();
+                result.pop();
             }
-            s => segments.push(s),
+            s => result.push(s.to_string()),
         }
     }
-    segments.join("/")
+    result
+}
+
+/// `/` 区切りのパス文字列の `.` / `..` を解決する（`/` が本当に区切りである場所むけ）。
+///
+/// 規則は [`normalize_url_segments`] が単一ソースで、ここは割って解決して連結し直すだけ。
+pub(super) fn normalize_url_path(path: &str) -> String {
+    normalize_url_segments(&path.split('/').collect::<Vec<_>>()).join("/")
 }
 
 /// スキーム付き URL（`archive://` / `box://` / `sftp://` 等）のボディから、冗長な末尾 `/` を

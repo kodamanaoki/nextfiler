@@ -1948,7 +1948,7 @@ impl TreeController {
                 items.push((display_name, site_vpath));
             } else {
                 // デフォルトサイト: ライブラリルートURLで重複排除して SP 直下に配置
-                let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+                let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, &[]);
                 let library_root_vpath = VirtualPath::from_string(&library_root_url);
                 if items.iter().any(|(_, p)| p == &library_root_vpath) {
                     continue;
@@ -2008,7 +2008,7 @@ impl TreeController {
             else {
                 continue;
             };
-            let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, "");
+            let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, &[]);
             let library_root_vpath = VirtualPath::from_string(&library_root_url);
             if items.iter().any(|(_, p)| p == &library_root_vpath) {
                 continue;
@@ -2076,7 +2076,7 @@ impl TreeController {
         };
 
         // ライブラリルートURLに正規化（サブフォルダー登録時もライブラリ単位で重複排除）
-        let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+        let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, &[]);
         let library_root_vpath = VirtualPath::from_string(&library_root_url);
 
         let folder_icon = crate::application::item_model::IconRef::plain(

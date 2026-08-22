@@ -2418,18 +2418,36 @@ fn test_is_smb() {
 // --- パーセントエンコード ---
 
 #[test]
-fn test_from_string_encoded_slash_in_segment_becomes_separator() {
-    // セグメント内の %2F は url::Url のデコード後に "/" として item_path に展開され、
-    // build_sharepoint_url 内で split('/') によりパス区切りとして扱われる。
-    // SharePoint はファイル名に "/" を許可しないため、この動作は実用上問題ない。
+fn test_from_string_encoded_slash_in_item_segment_stays_one_segment() {
+    // セグメント内の `%2F` は**名前の一部**であって区切りではない。以前は
+    // `parse_sharepoint_url_parts` が item_path を `/` 連結の 1 本の文字列で返し、
+    // `build_sharepoint_url` が `split('/')` で割り直していたため、格納した時点で
+    // `File/Name.txt` という 1 つの名前が `File` + `Name.txt` の 2 段へ潰れていた（#1794）。
+    //
+    // このテストは以前**潰れた綴りのほうを契約として固定していた**（「`%2F` は本物の
+    // 区切りになる」を assert していた）。SharePoint がファイル名に `/` を許さないことは
+    // 「格納値が入力 URL と別の場所を指してよい」理由にならない——実在しない中間フォルダーが
+    // 親になり、`file_name()` が名前の後半だけを返す。
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File%2FName.txt";
     let result = VirtualPath::from_string(url);
-    let VirtualPath::SharePoint { url: stored } = result else {
+    let VirtualPath::SharePoint { url: stored } = result.clone() else {
         panic!("Must be SharePoint, got: {:?}", result);
     };
     assert_eq!(
-        stored, "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File/Name.txt",
-        "%2F in segment is decoded and becomes a real path separator"
+        stored, "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File%2FName.txt",
+        "`%2F` は 1 セグメントの中に留まること（階層を増やさない）"
+    );
+    assert_eq!(
+        result.file_name(),
+        Some("File/Name.txt".to_string()),
+        "名前は `/` を含む 1 つの名前として復号されること"
+    );
+    assert_eq!(
+        result.parent(),
+        Some(VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
+        }),
+        "親はライブラリルート——実在しない中間フォルダーを挟まないこと"
     );
 }
 
@@ -2868,35 +2886,39 @@ fn test_from_string_sharing_link_various_prefixes_stored_as_is() {
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_default_site_library() {
     // デフォルトサイト（/sites/ なし）のライブラリ名がデコードされること
-    let (site_url, library, item_path) =
+    let (site_url, library, item_segments) =
         VirtualPath::parse_sharepoint_url_parts("https://tenant.sharepoint.com/Shared%20Documents")
             .expect("Should parse");
     assert_eq!(site_url, "tenant.sharepoint.com");
     assert_eq!(library, "Shared Documents", "library must be decoded");
-    assert_eq!(item_path, "");
+    assert!(item_segments.is_empty());
 }
 
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_normal_site_library() {
     // 通常サイトのライブラリ名がデコードされること
-    let (site_url, library, item_path) = VirtualPath::parse_sharepoint_url_parts(
+    let (site_url, library, item_segments) = VirtualPath::parse_sharepoint_url_parts(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
     )
     .expect("Should parse");
     assert_eq!(site_url, "contoso.sharepoint.com/sites/Team");
     assert_eq!(library, "Shared Documents", "library must be decoded");
-    assert_eq!(item_path, "");
+    assert!(item_segments.is_empty());
 }
 
 #[test]
 fn test_parse_sharepoint_url_parts_decodes_item_path() {
     // アイテムパスのセグメントもデコードされること
-    let (_, library, item_path) = VirtualPath::parse_sharepoint_url_parts(
+    let (_, library, item_segments) = VirtualPath::parse_sharepoint_url_parts(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Report.xlsx",
     )
     .expect("Should parse");
     assert_eq!(library, "Shared Documents");
-    assert_eq!(item_path, "My Report.xlsx", "item_path must be decoded");
+    assert_eq!(
+        item_segments,
+        vec!["My Report.xlsx".to_string()],
+        "item segments must be decoded"
+    );
 }
 
 #[test]
@@ -2909,6 +2931,210 @@ fn test_parse_sharepoint_url_parts_decodes_site_name() {
     assert_eq!(
         site_url, "contoso.sharepoint.com/sites/Team Site",
         "site_url must be decoded"
+    );
+}
+
+// ─── #1794: アイテム名に含まれる `/`（`%2F`）は階層に化けない ──────────────────
+//
+// 所在は「セグメント列が正」。`/` 連結の 1 本の文字列にした時点で、`a/b` という 1 つの名前と
+// `a` + `b` の 2 段が同じ文字列に潰れ、書き戻すときに割り戻せない（#1645 と同型）。
+//
+// SharePoint / OneDrive は名前に `/` を許さないので、この綴りが現れる入口は URL の手打ち・
+// 貼り付けと外部からコピーした webUrl に限られる。それでも**格納値が入力 URL と別の場所を
+// 指す**のは欠陥で、実在しない中間フォルダーが親になり `file_name()` が名前の後半だけを返す。
+
+/// SharePoint の 3 つのサイト形式すべてで、アイテム位置の `%2F` が 1 セグメントに留まること。
+///
+/// ライブラリ名の位置は `urlencoding::encode(library)` が単一の値に効くので以前から保たれて
+/// いた——**壊れていたのはアイテム位置だけ**という対照を、同じ 1 本のテストで押さえる。
+#[test]
+fn test_sharepoint_encoded_slash_stays_in_one_item_segment_for_all_site_forms() {
+    for (url, expected_parent) in [
+        // 通常サイト（/sites/）
+        (
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+        ),
+        // チームサイト（/teams/）
+        (
+            "https://contoso.sharepoint.com/teams/Group/Docs/a%2Fb",
+            "https://contoso.sharepoint.com/teams/Group/Docs",
+        ),
+        // 既定サイト（構造セグメントなし）
+        (
+            "https://contoso.sharepoint.com/Shared%20Documents/a%2Fb",
+            "https://contoso.sharepoint.com/Shared%20Documents",
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(
+            vp,
+            VirtualPath::SharePoint {
+                url: url.to_string()
+            },
+            "格納値が入力 URL と同じ場所を指すこと: {url}"
+        );
+        assert_eq!(
+            vp.file_name(),
+            Some("a/b".to_string()),
+            "名前は `a/b` 全体であること: {url}"
+        );
+        assert_eq!(
+            vp.parent(),
+            Some(VirtualPath::SharePoint {
+                url: expected_parent.to_string()
+            }),
+            "親に実在しない中間フォルダーを挟まないこと: {url}"
+        );
+    }
+}
+
+/// ライブラリ位置の `%2F` は以前から保たれていた（対照）。アイテム側を直しても、
+/// こちらが巻き添えで変わらないことを固定する。
+#[test]
+fn test_sharepoint_encoded_slash_in_library_position_is_unchanged() {
+    let vp = VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/a%2Fb");
+    assert_eq!(
+        vp,
+        VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/a%2Fb".to_string()
+        }
+    );
+    assert_eq!(vp.file_name(), Some("a/b".to_string()));
+    assert_eq!(vp.parent(), None, "ライブラリルートからは上に行けない");
+}
+
+/// `parent()` は 1 段ずつしか上がらない。`%2F` を含む名前が深い位置にあっても、
+/// 親は「その 1 段上のフォルダー」であって名前の途中ではないこと。
+#[test]
+fn test_sharepoint_parent_pops_exactly_one_segment() {
+    let vp = VirtualPath::from_string(
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2Fb",
+    );
+    let parent = vp.parent().expect("親があること");
+    assert_eq!(
+        parent,
+        VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir".to_string()
+        }
+    );
+    assert_eq!(
+        parent.parent(),
+        Some(VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string()
+        }),
+        "さらに上はライブラリルート"
+    );
+    assert_eq!(
+        parent.parent().and_then(|p| p.parent()),
+        None,
+        "ライブラリルートより上は無い"
+    );
+}
+
+/// `normalize()`（`.` / `..` の解決）が名前を割らないこと。
+///
+/// **OneDrive にも同じ欠陥があった**——`path_segs.join("/")` してから割り直していたので、
+/// `from_string` / `parent()` は無傷なのに `normalize()` だけが `a%2Fb` を 2 段へ潰していた。
+/// Issue が挙げたのは SharePoint だけだが、規則を 2 か所に持つと片方だけ直る（#1753）。
+#[test]
+fn test_normalize_keeps_encoded_slash_in_one_segment() {
+    for url in [
+        // SharePoint（通常サイト / 既定サイト）
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
+        "https://contoso.sharepoint.com/Shared%20Documents/a%2Fb",
+        // OneDrive for Business / Consumer
+        "https://contoso-my.sharepoint.com/personal/u_contoso_com/Documents/a%2Fb",
+        "https://onedrive.live.com/Documents/a%2Fb",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.normalize(), vp, "normalize() が場所を変えないこと: {url}");
+    }
+}
+
+/// `..` は**セグメント 1 個の全体**で判定する。名前の中の `/` を区切りとして割ると、
+/// `a%2F..` のような名前が「`a` の親へ上がる指示」に化ける。
+#[test]
+fn test_normalize_resolves_dotdot_without_splitting_names() {
+    // 素直な `..`（1 セグメントとして現れたもの）は解決される。
+    let vp = VirtualPath::from_string(
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/../Other",
+    );
+    assert_eq!(
+        vp.normalize(),
+        VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Other".to_string()
+        }
+    );
+
+    // 名前の中の `/..` は解決の対象ではない——1 つの名前として残ること。
+    let vp = VirtualPath::from_string(
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2F..",
+    );
+    assert_eq!(
+        vp.normalize(),
+        VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2F.."
+                .to_string()
+        },
+        "`a/..` は 1 つの名前であって上へ上がる指示ではない"
+    );
+}
+
+/// FS 境界の連結／分解の 1 対（[`VirtualPath::join_sharepoint_item_path`] /
+/// [`VirtualPath::split_sharepoint_item_path`]）。
+///
+/// **境界は連結表記が正**（Graph の API パスが `/` 区切りで、サーバーは名前に `/` を含む
+/// 項目を返せない）。そのぶんここは全単射でない——`/` を含む名前は境界で割れる。それを
+/// 「うっかり」でなく契約として固定し、ドメイン側（セグメント列が正）と混ぜないようにする。
+#[test]
+fn test_sharepoint_item_path_boundary_join_split_pair() {
+    // `/` を含まない名前は往復する。
+    let segments = vec!["Dir".to_string(), "My Report.xlsx".to_string()];
+    let joined = VirtualPath::join_sharepoint_item_path(&segments);
+    assert_eq!(joined, "Dir/My Report.xlsx");
+    assert_eq!(VirtualPath::split_sharepoint_item_path(&joined), segments);
+
+    // 空の列は空文字列（＝ライブラリルート）へ、その逆も。
+    assert_eq!(VirtualPath::join_sharepoint_item_path(&[]), "");
+    assert!(VirtualPath::split_sharepoint_item_path("").is_empty());
+
+    // 空セグメントは落とす（先頭に `/` が付いた連結を受けても同じ列になる）。
+    assert_eq!(
+        VirtualPath::split_sharepoint_item_path("/Dir//Sub/"),
+        vec!["Dir".to_string(), "Sub".to_string()]
+    );
+
+    // `/` を含む名前は境界で割れる——**ここだけがそう**であることを明示的に固定する。
+    assert_eq!(
+        VirtualPath::split_sharepoint_item_path(&VirtualPath::join_sharepoint_item_path(&[
+            "a/b".to_string()
+        ])),
+        vec!["a".to_string(), "b".to_string()],
+        "境界の連結表記は `/` を含む名前を表せない（サーバーがその名前を返せないため許容）"
+    );
+}
+
+/// `build_sharepoint_url` はセグメント列を受け取り、名前の中の `/` を `%2F` として
+/// 1 セグメントに収めること。
+#[test]
+fn test_build_sharepoint_url_encodes_slash_inside_a_segment() {
+    assert_eq!(
+        VirtualPath::build_sharepoint_url(
+            "contoso.sharepoint.com/sites/Team",
+            "Shared Documents",
+            &["a/b".to_string()]
+        ),
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb"
+    );
+    assert_eq!(
+        VirtualPath::build_sharepoint_url(
+            "contoso.sharepoint.com/sites/Team",
+            "Shared Documents",
+            &["a".to_string(), "b".to_string()]
+        ),
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a/b",
+        "2 段は 2 段のまま——上の 1 セグメントと別の URL になること"
     );
 }
 
@@ -3368,13 +3594,16 @@ fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_n
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2541b",
             "https://contoso.sharepoint.com/sites/Team/Shared Documents/a%2541b",
         ),
-        // SharePoint の `%2F` はライブラリ名の位置で見る。**アイテム側は `from_string` の
-        // 時点で `a/b` へ平坦化される**（`parse_sharepoint_url_parts` が item_path を `/`
-        // 連結の 1 本の文字列で返し、`build_sharepoint_url` が割り戻せない）。それは表示では
-        // なく入力側の別の欠陥なので、ここでは扱わない（#1794）。
+        // SharePoint の `%2F` はライブラリ名の位置とアイテムの位置の両方で見る。以前は
+        // アイテム側だけ `from_string` の時点で `a/b` へ平坦化されていて、ここは
+        // ライブラリ名の位置しか置けなかった（#1794 で解消）。
         (
             "https://contoso.sharepoint.com/sites/Team/a%2Fb",
             "https://contoso.sharepoint.com/sites/Team/a%2Fb",
+        ),
+        (
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents/a%2Fb",
         ),
     ] {
         let vp = VirtualPath::from_string(url);

@@ -108,10 +108,12 @@ impl GraphProvider for SharePointProvider {
     }
 
     fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf {
+        // Graph から来る item_path は `/` 連結表記なので、URL を組む前にセグメント列へ戻す
+        // （#1794）。サーバーは名前に `/` を含む項目を返せないため、ここでの分解は忠実。
         PathBuf::from(VirtualPath::build_sharepoint_url(
             &ctx.site_url,
             &ctx.drive_id_or_name,
-            item_path,
+            &VirtualPath::split_sharepoint_item_path(item_path),
         ))
     }
 

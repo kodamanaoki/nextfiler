@@ -157,9 +157,13 @@ pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
 
     // https:// 形式の SharePoint URL
     if path_str.starts_with("https://")
-        && let Some((site_url, library, item_path)) =
+        && let Some((site_url, library, item_segments)) =
             VirtualPath::parse_sharepoint_url_parts(&path_str)
     {
+        // FS 境界は Graph の API パスに合わせた `/` 連結表記（#1794）。この 1 対
+        // （`join_sharepoint_item_path` / `split_sharepoint_item_path`）が、ドメインの
+        // セグメント列と境界の連結表記の唯一の変換点。
+        let item_path = VirtualPath::join_sharepoint_item_path(&item_segments);
         log::debug!(
             "[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}",
             site_url,

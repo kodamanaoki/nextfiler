@@ -90,7 +90,7 @@ impl SharePointRootFileSystem {
                 items.push((display_name, site_vpath));
             } else {
                 // デフォルトサイト: ライブラリルート URL で重複排除して SP 直下に配置
-                let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+                let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, &[]);
                 let library_root_vpath = VirtualPath::from_string(&library_root_url);
                 if items.iter().any(|(_, p)| p == &library_root_vpath) {
                     continue;
@@ -117,7 +117,7 @@ impl SharePointRootFileSystem {
             if su != site_url {
                 continue;
             }
-            let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, "");
+            let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, &[]);
             let library_root_vpath = VirtualPath::from_string(&library_root_url);
             if items.iter().any(|(_, p)| p == &library_root_vpath) {
                 continue;

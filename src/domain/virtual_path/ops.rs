@@ -1,6 +1,8 @@
 use super::DROPBOX_HOME_URL;
 use super::VirtualPath;
-use super::url_normalizer::{normalize_path_buf, normalize_url_path, split_https_url_query};
+use super::url_normalizer::{
+    normalize_path_buf, normalize_url_path, normalize_url_segments, split_https_url_query,
+};
 
 /// Google Drive のルートフォルダー ID（API のエイリアス）。
 const GOOGLE_DRIVE_ROOT_ID: &str = "root";
@@ -185,21 +187,16 @@ impl VirtualPathOps for VirtualPath {
                 None
             }
             Self::SharePoint { url } => {
-                let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
-                if item_path.is_empty() {
-                    // ライブラリルートからは上に行けない
-                    None
-                } else if let Some(pos) = item_path.rfind('/') {
-                    let parent_item = &item_path[..pos];
-                    Some(Self::SharePoint {
-                        url: Self::build_sharepoint_url(&site_url, &library, parent_item),
-                    })
-                } else {
-                    // item_path がシングルセグメント → ライブラリルートへ
-                    Some(Self::SharePoint {
-                        url: Self::build_sharepoint_url(&site_url, &library, ""),
-                    })
-                }
+                let (site_url, library, mut item_segments) =
+                    Self::parse_sharepoint_url_parts(url)?;
+                // ライブラリルートからは上に行けない。
+                item_segments.pop()?;
+                // 最後の 1 段を落とすだけ。**セグメント列のまま落とす**ので、名前に `/` を
+                // 含む項目（`a%2Fb`）でも実在しない中間フォルダーを親にしない（#1794）。
+                // 列が空になればライブラリルートへ落ちる。
+                Some(Self::SharePoint {
+                    url: Self::build_sharepoint_url(&site_url, &library, &item_segments),
+                })
             }
             Self::Dropbox { url } => {
                 if url == DROPBOX_HOME_URL {
@@ -656,13 +653,14 @@ impl VirtualPathOps for VirtualPath {
                 self.clone()
             }
             Self::SharePoint { url } => {
-                if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url)
+                if let Some((site_url, library, item_segments)) =
+                    Self::parse_sharepoint_url_parts(url)
                 {
                     Self::SharePoint {
                         url: Self::build_sharepoint_url(
                             &site_url,
                             &library,
-                            &normalize_url_path(&item_path),
+                            &normalize_url_segments(&item_segments),
                         ),
                     }
                 } else {
@@ -691,10 +689,11 @@ impl VirtualPathOps for VirtualPath {
                             .collect()
                         })
                         .unwrap_or_default();
-                    let normalized_decoded = normalize_url_path(&path_segs.join("/"));
-                    let normalized_encoded = normalized_decoded
-                        .split('/')
-                        .filter(|s| !s.is_empty())
+                    // `.` / `..` の解決は**セグメント列のまま**行う。連結してから割り直すと、
+                    // 名前に `/` を含むセグメント（`a%2Fb`）が 2 段に化けて割り戻せない
+                    // ——SharePoint 側と同じ欠陥がこちらにもあった（#1794）。
+                    let normalized_encoded = normalize_url_segments(&path_segs)
+                        .iter()
                         .map(|s| urlencoding::encode(s).into_owned())
                         .collect::<Vec<_>>()
                         .join("/");
