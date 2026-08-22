@@ -113,6 +113,13 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send;
 
     /// コンテキストからデコード済み item_path を取り出す。
+    ///
+    /// **これは FS 境界の `/` 連結表記**（Graph の API パスが `/` 区切りだから）で、
+    /// ドメイン側の「セグメント列が正」とは別の形。名前に `/` を含む項目はここで表せないが、
+    /// サーバーがその名前を返せないため実害が無い——という前提の上に立っている（#1794）。
+    /// SharePoint はこの変換を
+    /// [`VirtualPath::join_sharepoint_item_path`](crate::domain::virtual_path::VirtualPath::join_sharepoint_item_path)
+    /// / `split_sharepoint_item_path` の 1 対に集約している。
     fn item_path(ctx: &Self::Ctx) -> &str;
 
     /// Graph API URL のルート（`{base}/me/drive` / `{base}/drives/{drive_id}`）。

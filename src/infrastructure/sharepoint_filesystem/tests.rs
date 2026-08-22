@@ -1895,6 +1895,7 @@ fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {
     let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["ok.txt"]);
 }
+
 /// FS 境界のアイテムパスは **`/` 連結表記**（#1794）。
 ///
 /// ドメイン側は「セグメント列が正」だが、Graph の API パス
