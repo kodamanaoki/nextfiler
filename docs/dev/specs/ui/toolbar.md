@@ -22,13 +22,21 @@
 
 | | 内容 |
 | --- | --- |
-| 窓 | `MainWindowLayout::layout_header` が `ShowWindow(SW_HIDE)`。非表示のあいだは `resize` も呼ばない |
+| 窓 | `MainWindowLayout::layout_header` が帯と `DriveBar` の**両方**へ `ShowWindow(SW_HIDE)`。非表示のあいだは `resize` も呼ばない |
 | 帯の高さ | `header_band_height(dpi, false)` ＝ コマンドバー行**と行間**が落ちる（[レイアウト仕様 2.3](layout.md#23-ヘッダー帯omnibar-行--コマンドバー行)） |
 | Mica | フレーム延長量を新しい帯高さで張り直す（`apply_header_backdrop`） |
 | `Tab` 巡回 | `TabCycle` の立ち寄り先から外れる（#827）。隠す時点で帯にフォーカスがあればアクティブペインへ戻す |
 
-帯に組み込まれている `DriveBar`（#832）も親ごと隠れます。アドレスバー行は畳みません——
-Omnibar はパンくずと COMBOBOX のどちらかが常に出ている前提の作りで、隠す口を持ちません。
+**`DriveBar`（#832）は帯の子ではなく兄弟です。** 帯へ Mica を通すために GDI の子を帯の内側へ
+置けない（#822）ので、`Toolbar::new` は `DriveBar::new(parent, ..)` ＝ **メインウィンドウの子**として
+作り、帯の上に重ねています。したがって帯だけを隠しても DriveBar は残ります——縮んだ帯の上に
+ドライブのコンボだけが取り残され、アドレスバー行へ重なります（#1505 の実機検証で実際に出た）。
+`layout_header` が 2 つのハンドルを並べて隠すのはこのためです。委譲を `ToolbarOperation` の
+既定メソッドへ入れないのは `apply_accessible_name` と同じ理由で、委譲そのものが実装側
+（本番とモックの両方）へ写ると呼び出し側で落とせなくなるからです。
+
+アドレスバー行は畳みません——Omnibar はパンくずと COMBOBOX のどちらかが常に出ている前提の
+作りで、隠す口を持ちません。
 
 ---
 

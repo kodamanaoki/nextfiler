@@ -186,13 +186,25 @@ impl MainWindowLayout {
         // ツリー（`layout_content`）と同じく、可視の切替はここで `ShowWindow` する。非表示の
         // ときは配置もしない——帯の外へ動かす必要は無く、隠したまま位置だけ動かすと次に出した
         // ときに一瞬前の場所へ出る。
+        //
+        // **帯だけ隠しても DriveBar は消えない。** DriveBar（#832）はコマンドバーの子ではなく
+        // **親（メインウィンドウ）の子＝帯の兄弟**で、帯の上に重ねて置いてある
+        // （`Toolbar::new` が `DriveBar::new(parent, ..)` で作る。帯へ Mica を通すために
+        // GDI の子を帯の内側へ置けない、という #822 の制約から来ている）。帯だけを隠すと、
+        // 縮んだ帯の上にドライブのコンボだけが取り残されてアドレスバー行へ重なる（実機で確認）。
+        // 委譲を `ToolbarOperation` の既定メソッドへ入れないのは、`apply_accessible_name` と
+        // 同じ理由——委譲自体が実装側へ写ると、呼び出し側で落とせなくなる。
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
-            let handle = tb.get_handle();
+            let cmd = if show_toolbar { SW_SHOW } else { SW_HIDE };
+            let bar = tb.get_handle();
+            let drive = tb.get_drive_bar().map(|db| db.get_handle());
+            // 出すときは先に配置してから見せる（前の位置で 1 コマ出さない）。
             if show_toolbar {
                 tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
             }
-            let cmd = if show_toolbar { SW_SHOW } else { SW_HIDE };
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(handle, cmd) };
+            for h in [Some(bar), drive].into_iter().flatten() {
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(h, cmd) };
+            }
         }
 
         total_header_height
