@@ -3460,7 +3460,7 @@ fn sharepoint_sharing_links_are_displayed_verbatim() {
 /// 表示側の契約（#1793）は変えない。クエリはアドレスバーに残り、打ち直しは往復する。
 #[test]
 fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
-    // (格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)
+    // **パス URL**（子を連結できる形）。(格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)
     for (url, name, joined) in [
         // OneDrive 個人用サイト。`?role=` は場所ではないが落とせない（#1793）ので、
         // 名前と `join` の側が見ない。
@@ -3468,24 +3468,6 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
             "My Work",
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt?role=personal",
-        ),
-        // SharePoint 共有リンク。`?e=` はトークン＝落とせない。
-        (
-            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
-            "Ec12345",
-            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345/a.txt?e=abcd",
-        ),
-        // OneDrive for Business の共有リンク（`/:f:/g/`）。
-        (
-            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
-            "Ec999",
-            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999/a.txt?e=zz",
-        ),
-        // 個人用 OneDrive の短縮共有リンク。
-        (
-            "https://1drv.ms/f/s!abcd?e=xyz",
-            "s!abcd",
-            "https://1drv.ms/f/s!abcd/a.txt?e=xyz",
         ),
         // サイト直下（ライブラリ名が無い）＝ライブラリ再構築を通らずクエリが残る形。
         (
@@ -3518,6 +3500,81 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
             "表示値を打ち直すと同じ場所へ戻ること: {url}"
         );
     }
+
+    // **共有リンク**は名前だけを見る。`join` の結果は解決可能なロケーションにならないので
+    // ここでは期待値に置かない（PR #1803 レビュー P2）——理由と現状は
+    // [`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`] が持つ。
+    // タブ・パンくずに出る名前は `?e=…` を含まないこと、が共有リンクで #1795 が担う分。
+    for (url, name) in [
+        // SharePoint 共有リンク。`?e=` はトークン＝落とせない。
+        (
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+            "Ec12345",
+        ),
+        // OneDrive for Business の共有リンク（`/:f:/g/`）。
+        (
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+            "Ec999",
+        ),
+        // 個人用 OneDrive の短縮共有リンク。
+        ("https://1drv.ms/f/s!abcd?e=xyz", "s!abcd"),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
+/// **共有リンクの下へ `join` しても解決可能なロケーションにはならない**（PR #1803 レビュー P2）。
+///
+/// これは #1795 が作った状態ではなく**前からある制約**で、#1795 は綴りを変えただけ。両方とも
+/// `is_sharing_url` の部分文字列判定（`/:` と `:/s/` / `:/g/`、`1drv.ms`）に一致し続けるため、
+/// `GraphFileSystem::list_directory_async` は**その文字列全体**を base64url 化して
+/// `/shares/{id}/driveItem/children` へ渡す:
+///
+/// ```text
+/// #1795 以前: https://…/:f:/s/Team/Ec12345?e=abcd/a.txt   ← クエリの後ろに子（URL として不正）
+/// #1795 以後: https://…/:f:/s/Team/Ec12345/a.txt?e=abcd   ← URL として整うが、共有 URL としては別物
+/// ```
+///
+/// 共有リンクは**不透明な識別子**であって、子を連結できるパス URL ではない。Graph の契約でも
+/// `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を基点に辿る。
+/// 正しく直すには「先に canonical な item へ解決してから `join`」が要るが、解決は FS
+/// （`resolve_canonical_path` はキャッシュ参照）に依存するのに対し `join` は FS を持たない純粋な
+/// ドメイン関数なので、直しは別レイヤー・別 Issue（#1808）。
+///
+/// ここでは**現状の綴りと、それが共有 URL と判定され続けること**を記録する。`join` を
+/// 「トークンを落とす」形へ変えると、解決できない共有 URL が**解決できるパス URL のように
+/// 見える**（`is_sharing_url` が偽になり通常の項目パスとして API へ行く）ため、いまより悪くなる。
+#[test]
+fn joining_under_a_sharing_link_does_not_produce_a_resolvable_location() {
+    for (url, joined) in [
+        (
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345/a.txt?e=abcd",
+        ),
+        (
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999/a.txt?e=zz",
+        ),
+        (
+            "https://1drv.ms/f/s!abcd?e=xyz",
+            "https://1drv.ms/f/s!abcd/a.txt?e=xyz",
+        ),
+    ] {
+        let child = VirtualPath::from_string(url).join("a.txt");
+        assert_eq!(child.to_canonical_url(), joined, "現状の綴り: {url}");
+        // **これがこのテストの本体**。子を足しても共有リンクのままなので、FS は解決済みの
+        // item ではなく「別の共有 URL」として扱う＝この値は開けない。
+        assert!(
+            VirtualPath::is_sharepoint_sharing_url(&child.to_canonical_url()),
+            "子を足しても共有リンク判定は外れない（＝パス URL には化けない）: {url}"
+        );
+    }
 }
 
 /// **裸の `?` だけがクエリ境界**（#1795）。
@@ -3530,25 +3587,29 @@ fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
 /// ここでは実クエリの有無で**裸の `?` が 0 個と 1 個**になり、割れ方まで変わる形を対で見る。
 #[test]
 fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
-    // (格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)
+    // (格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)。`join` が `None` なのは
+    // 共有リンク——結果が解決可能なロケーションにならないので期待値に置かない
+    // （[`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`]）。
     for (url, name, joined) in [
         // 裸の `?` は 0 個。`%3F` は名前の一部として最後まで残る。
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
             "What?next",
-            "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt",
+            Some("https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt"),
         ),
         // 裸の `?` が 1 個。割れるのはそちらだけ。
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext?role=personal",
             "What?next",
-            "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt?role=personal",
+            Some(
+                "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt?role=personal",
+            ),
         ),
-        // 共有リンクでも同じ（生格納なので符号化がそのまま残る）。
+        // 共有リンクは生格納なので符号化がそのまま残り、`%3F` は名前の一部として読まれる。
         (
             "https://contoso.sharepoint.com/:f:/s/Team/A%3FB?e=abcd",
             "A?B",
-            "https://contoso.sharepoint.com/:f:/s/Team/A%3FB/a.txt?e=abcd",
+            None,
         ),
         // 境界は**最初の**裸の `?`。`?` はクエリの値の中では生のまま置ける（RFC 3986）ので、
         // 裸の `?` が 2 個ある URL が作れる。末尾から探すと本体側にクエリの前半が残り、
@@ -3556,12 +3617,16 @@ fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
         (
             "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal&note=a?b",
             "My Work",
-            "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt?role=personal&note=a?b",
+            Some(
+                "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt?role=personal&note=a?b",
+            ),
         ),
     ] {
         let vp = VirtualPath::from_string(url);
         assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
-        assert_eq!(vp.join("a.txt").to_canonical_url(), joined, "join: {url}");
+        if let Some(joined) = joined {
+            assert_eq!(vp.join("a.txt").to_canonical_url(), joined, "join: {url}");
+        }
     }
 
     // クエリは**表示でも一切書き換えない**。割る順が「host が先・クエリが後」だと、パスを

@@ -122,9 +122,11 @@ mod tests {
     ///
     /// # クエリの行方が 2 通りに分かれるのは意図した非対称
     ///
-    /// - **共有リンクのトークンは残る。** `normalize()` に共有リンクのガードがあり、
+    /// - **共有リンク自身のトークンは残る。** `normalize()` に共有リンクのガードがあり、
     ///   `?e=…` を持つ URL は素通しされる。Graph の `GET /shares/{id}` が URL 全体を base64
-    ///   したものを取る以上、ここで落とすとリンクを解決できなくなる。
+    ///   したものを取る以上、ここで落とすとリンクを解決できなくなる（下の
+    ///   `normalize_treats_a_non_token_query_…` が縛る）。**その下へ `join` した値の話ではない**
+    ///   ——そちらは綴りが何であれ解決可能なロケーションにならない（#1808）。
     /// - **非トークンのクエリ（`?role=` / `?x=`）は落ちる。** `normalize()` は「同じ場所か」の
     ///   判定キー（#1712）で、`…/My Work?role=personal` と `…/My Work` は**同じ場所**。残すと
     ///   同じフォルダーが 2 枚のタブに分かれ、履歴の重複排除も外れる。#1788（Dropbox）が
@@ -133,6 +135,14 @@ mod tests {
     /// つまり #1795 の不変条件——クエリは**最終セグメントの一部ではない**——は `file_name()` /
     /// `join()` の話であって、`normalize()` がロケーション同一性のために非トークンのクエリを
     /// 捨てることとは両立する。
+    ///
+    /// # 共有リンクはここで見ない
+    ///
+    /// 共有リンクの下へ `join` した値は**そもそも解決可能なロケーションではない**（不透明な
+    /// 識別子であってパス URL ではない）ので、ナビゲーション後の綴りを「正しい」として固定
+    /// しない（PR #1803 レビュー P2、#1808）。現状の綴りとその含意は
+    /// `joining_under_a_sharing_link_does_not_produce_a_resolvable_location`
+    /// （`virtual_path/tests.rs`）が持つ。
     #[test]
     fn navigation_keeps_the_child_of_a_query_bearing_cloud_url() {
         for (base_url, navigated_url) in [
@@ -148,19 +158,6 @@ mod tests {
             (
                 "https://contoso.sharepoint.com/sites/Team?x=1",
                 "https://contoso.sharepoint.com/sites/Team/a.txt",
-            ),
-            // 共有リンク: 子もトークンも残る。
-            (
-                "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
-                "https://contoso.sharepoint.com/:f:/s/Team/Ec12345/a.txt?e=abcd",
-            ),
-            (
-                "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
-                "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999/a.txt?e=zz",
-            ),
-            (
-                "https://1drv.ms/f/s!abcd?e=xyz",
-                "https://1drv.ms/f/s!abcd/a.txt?e=xyz",
             ),
         ] {
             let base = VirtualPath::from_string(base_url);
