@@ -210,6 +210,14 @@ impl ToastManager {
         }
     }
 
+    /// ウィンドウ下端から除外する高さ（96 DPI 論理px）を差し替える。
+    ///
+    /// ステータスバーの表示/非表示（#1505）で余白が変わる。表示中のトーストは動かさない
+    /// （数秒で消えるものを移動させるほうが目に付く）——次に出すものから新しい位置になる。
+    pub fn set_bottom_offset(&mut self, bottom_offset: i32) {
+        self.bottom_offset = bottom_offset;
+    }
+
     /// DPI 変更時に呼び出す（`WM_DPICHANGED` ハンドラーから）
     pub fn update_dpi(&mut self, dpi: u32) {
         self.dpi = dpi;

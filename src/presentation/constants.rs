@@ -27,17 +27,45 @@ pub mod layout {
     /// 帯の下端余白。
     pub const HEADER_BOTTOM_GAP: i32 = 2;
 
-    /// ヘッダー帯の総高さ（px, DPI 適用済み）。
+    /// ヘッダー帯の総高さ（px, DPI 適用済み）。`show_toolbar` が false のときはコマンドバー行
+    /// （#1505）を積まない。
     ///
     /// `layout_header` の Y 座標積み上げと同じ**項別スケール**で合算する。総和をまとめて
     /// スケールすると項ごとの丸めと 1px ずれ、帯と本体の境目に継ぎ目が出るため避ける。
-    pub fn header_band_height(dpi: u32) -> i32 {
+    ///
+    /// **この式を読む所は 4 か所ある**（レイアウトの帯高さ・親 `WM_PAINT` の帯スキップ・Mica の
+    /// フレーム延長量・`apply_header_backdrop` の張り直し）。ツールバーを隠すと帯が縮むので、
+    /// 1 か所でも古い高さのままだと帯の塗り・グラス・コンテンツ上端が食い違う。呼び出し側は
+    /// 直にここを呼ばず `WindowState::header_band_height` を通すこと——引数を足したのは、
+    /// 追加した当人が全部の呼び出し元を数え直さずに済ませられないようにするため（#1645 の
+    /// 「同じ材料から 2 度導くと片方を忘れる」と同型）。
+    pub fn header_band_height(dpi: u32, show_toolbar: bool) -> i32 {
         let s = |v: i32| (v * dpi as i32) / 96;
+        // ツールバーを隠すときは行の高さだけでなく**行間も**落とす。行間を残すと、
+        // アドレスバーの下に用途の無い隙間が 1 行ぶん残る。
+        let toolbar_row = if show_toolbar {
+            s(HEADER_ROW_GAP) + s(TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM)
+        } else {
+            0
+        };
         s(TOP_MARGIN)
             + s(ADDRESS_BAR_HEIGHT - ADDRESS_BAR_INNER_TRIM)
-            + s(HEADER_ROW_GAP)
-            + s(TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM)
+            + toolbar_row
             + s(HEADER_BOTTOM_GAP)
+    }
+
+    /// ステータスバー帯が占める高さ（96 DPI 論理px）。非表示（#1505）なら 0。
+    ///
+    /// **「隠したら 0」の判断はここ 1 か所**。読み手はレイアウト（コンテンツ下端・物理px）と
+    /// トーストの下端余白（論理px）で単位が違うので、判断と単位変換を分けてある。別々に
+    /// `if visible` を書くと、隠した後にトーストだけがバー 1 本ぶん浮いたままになる。
+    pub fn status_bar_band_height_dip(visible: bool) -> i32 {
+        if visible { STATUS_BAR_HEIGHT } else { 0 }
+    }
+
+    /// ステータスバー帯が占める高さ（px, DPI 適用済み）。
+    pub fn status_bar_band_height(dpi: u32, visible: bool) -> i32 {
+        (status_bar_band_height_dip(visible) * dpi as i32) / 96
     }
     pub const TAB_CONTROL_HEIGHT: i32 = 32;
     pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
@@ -151,15 +179,67 @@ pub mod layout {
         #[test]
         fn header_band_height_at_96dpi_sums_components() {
             // 2 + (32-6) + 2 + (40-4) + 2 = 68
-            assert_eq!(header_band_height(96), 68);
+            assert_eq!(header_band_height(96, true), 68);
         }
 
         #[test]
         fn header_band_height_scales_with_dpi() {
             // 200% は各項が正確に 2 倍になるため総和も 2 倍。
-            assert_eq!(header_band_height(192), 136);
+            assert_eq!(header_band_height(192, true), 136);
             // 150% は項別スケールの積み上げ: 3 + 39 + 3 + 54 + 3 = 102。
-            assert_eq!(header_band_height(144), 102);
+            assert_eq!(header_band_height(144, true), 102);
+        }
+
+        /// ツールバーを隠すと、帯からコマンドバー行**と行間**の 2 項がまとめて落ちる（#1505）。
+        ///
+        /// 差は DPI ごとに計算し直す（総和から割り戻すと項別スケールの丸めで 150% がずれる）。
+        #[test]
+        fn hiding_the_toolbar_drops_the_command_bar_row_and_its_gap() {
+            let s = |v: i32, dpi: i32| (v * dpi) / 96;
+            for dpi in [96u32, 120, 144, 192] {
+                let d = dpi as i32;
+                let row = s(HEADER_ROW_GAP, d) + s(TOOLBAR_HEIGHT - TOOLBAR_INNER_TRIM, d);
+                assert_eq!(
+                    header_band_height(dpi, false),
+                    header_band_height(dpi, true) - row,
+                    "{dpi} DPI: ツールバー行と行間のぶんだけ縮むこと"
+                );
+            }
+            // 96 DPI の実値: 2 + (32-6) + 2 = 30。アドレスバー行と上下余白だけが残る。
+            assert_eq!(header_band_height(96, false), 30);
+        }
+
+        /// ステータスバー帯は表示のときだけ場所を取る（#1505）。
+        #[test]
+        fn status_bar_band_height_is_zero_when_hidden() {
+            assert_eq!(status_bar_band_height(96, true), 32);
+            assert_eq!(status_bar_band_height(144, true), 48);
+            for dpi in [96u32, 120, 144, 192] {
+                assert_eq!(
+                    status_bar_band_height(dpi, false),
+                    0,
+                    "{dpi} DPI: 非表示なら 0"
+                );
+            }
+        }
+
+        /// 論理px 版と物理px 版が同じ「隠したら 0」を返す（#1505）。
+        ///
+        /// 単位が違うだけの 2 つを別々に書くと、片方だけ `if visible` を落としても
+        /// 気付けない（トーストの下端余白がバー 1 本ぶん浮く形で出る）。
+        #[test]
+        fn status_bar_band_height_units_agree() {
+            assert_eq!(status_bar_band_height_dip(true), STATUS_BAR_HEIGHT);
+            assert_eq!(status_bar_band_height_dip(false), 0);
+            for visible in [true, false] {
+                for dpi in [96u32, 120, 144, 192] {
+                    assert_eq!(
+                        status_bar_band_height(dpi, visible),
+                        (status_bar_band_height_dip(visible) * dpi as i32) / 96,
+                        "{dpi} DPI / visible={visible}"
+                    );
+                }
+            }
         }
     }
 }

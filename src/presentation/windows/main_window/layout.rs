@@ -59,9 +59,9 @@ pub unsafe fn handle(
                 let state = unsafe { &*state_ptr };
                 // Omnibar 編集中（#833）は実効 Mica が false になり、帯を塗って不透明化する。
                 if state.header_mica_effective() {
-                    let header = crate::presentation::constants::layout::header_band_height(
-                        state.ui.theme_state.theme.dpi,
-                    );
+                    // ツールバー非表示（#1505）ぶんの縮みも同じアクセサから引く。ここだけ
+                    // 古い高さだと、消えたコマンドバー行がグラスのまま塗り残る。
+                    let header = state.header_band_height();
                     if fill.top < header {
                         fill.top = header;
                     }

@@ -246,10 +246,13 @@ impl MainWindow {
                     crate::presentation::components::toast_notification::ToastColors::from_tokens(
                         state.ui.theme_state.theme.colors(),
                     );
+                // 下端余白はステータスバーの表示状態から引く（#1505）。config で非表示のまま
+                // 起動したときに、バー 1 本ぶん浮いた位置から始まらないようにする。
+                let toast_bottom = state.status_bar_band_height_dip();
                 state.ui.toast_manager = Some(
                     crate::presentation::components::toast_notification::ToastManager::new(
                         handle,
-                        crate::presentation::constants::layout::STATUS_BAR_HEIGHT,
+                        toast_bottom,
                         toast_colors,
                     ),
                 );

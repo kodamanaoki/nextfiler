@@ -474,6 +474,10 @@ font_size = 14
         assert!(config.window.is_dual_pane);
         assert!(!config.window.show_tree_view);
         assert_eq!(config.window.splitter_pos, Some(0.6));
+        // #1505: 後から足したフィールドは既定（表示）で埋まる。`bool::default()` ＝ false へ
+        // 落ちると、更新しただけの利用者からバーが黙って消える。
+        assert!(config.window.show_toolbar);
+        assert!(config.window.show_status_bar);
         assert_eq!(config.language, Some("ja".to_string()));
         let theme = config.theme.expect("theme should be present");
         assert_eq!(theme.mode, "dark");

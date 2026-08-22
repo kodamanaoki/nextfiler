@@ -119,6 +119,10 @@ menu-view-tree = フォルダーツリー(&T)
 # ツリーの余白（背景）右クリックメニューの項目（#1752）。メニューバーには載せない。
 menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
 menu-tree-collapse-all = すべて折りたたむ(&C)
+# アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
+# 「toolbar」「status Bar」から残っている文字を採る（#1505）。
+menu-view-toolbar = ツールバー(&O)
+menu-view-status-bar = ステータスバー(&B)
 menu-view-grid = グリッド表示(&G)
 menu-view-icon-size-medium = 中アイコン(&M)
 menu-view-icon-size-large = 大アイコン(&L)
@@ -235,6 +239,8 @@ cmd-view-auto-update = 自動更新の一時停止
 cmd-view-tree = ツリー表示の切替
 cmd-tree-reveal-current = ツリーを現在のフォルダーまで展開
 cmd-tree-collapse-all = ツリーをすべて折りたたむ
+cmd-view-toolbar = ツールバーの表示切替
+cmd-view-status-bar = ステータスバーの表示切替
 cmd-view-grid = グリッド/詳細表示の切替
 cmd-view-icon-size-medium = 中アイコン (96px)
 cmd-view-icon-size-large = 大アイコン (144px)
@@ -1069,6 +1075,8 @@ settings-language-japanese = 日本語
 settings-language-english = English
 settings-display-dual-pane = デュアルペイン表示
 settings-display-tree-view = ツリービュー表示
+settings-display-toolbar = ツールバーを表示する
+settings-display-status-bar = ステータスバーを表示する
 settings-display-dim-inactive-pane = 非アクティブペインを減光する
 settings-display-new-tab-label = 新規タブで開く場所
 settings-display-new-tab-current = 現在のフォルダー

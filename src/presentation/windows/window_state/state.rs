@@ -497,4 +497,36 @@ impl WindowState {
         self.ui.layout_state.header_mica_active
             && !self.ui.ui_components.omnibar_mode.uses_edit_control()
     }
+
+    /// ヘッダー帯の総高さ（px）。ツールバーの表示状態（#1505）と現在の DPI から引く。
+    ///
+    /// **帯の高さを読む所はここを通す**（レイアウト・親 `WM_PAINT` の帯スキップ・Mica の
+    /// フレーム延長・`apply_header_backdrop`）。`layout::header_band_height` を直に呼ぶと
+    /// `show_toolbar` を渡し忘れた側だけが古い高さのままになり、帯の塗りとグラスとコンテンツ
+    /// 上端が食い違う。
+    pub fn header_band_height(&self) -> i32 {
+        crate::presentation::constants::layout::header_band_height(
+            self.ui.theme_state.theme.dpi,
+            self.ui.layout_state.show_toolbar,
+        )
+    }
+
+    /// ステータスバー帯が占める高さ（px）。非表示（#1505）なら 0。
+    ///
+    /// [`Self::header_band_height`] と対。レイアウトのコンテンツ下端とトーストの下端余白が
+    /// 同じ値を見る。
+    pub fn status_bar_band_height(&self) -> i32 {
+        crate::presentation::constants::layout::status_bar_band_height(
+            self.ui.theme_state.theme.dpi,
+            self.ui.layout_state.show_status_bar,
+        )
+    }
+
+    /// ステータスバー帯が占める高さ（96 DPI 論理px）。トーストの下端余白はこちらを使う
+    /// （`ToastManager` が自前で DPI スケールするため）。
+    pub fn status_bar_band_height_dip(&self) -> i32 {
+        crate::presentation::constants::layout::status_bar_band_height_dip(
+            self.ui.layout_state.show_status_bar,
+        )
+    }
 }

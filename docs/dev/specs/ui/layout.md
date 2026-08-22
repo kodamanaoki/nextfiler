@@ -12,9 +12,13 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
 | ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
 | プレビューペイン | 非表示 | `F3` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
+| ツールバー（コマンドバー） | **表示** | 表示メニュー「ツールバー」 / パレット `toggle-toolbar` | `window.show_toolbar`（既定 `true`）・設定ダイアログ「表示」 |
+| ステータスバー | **表示** | 表示メニュー「ステータスバー」 / パレット `toggle-status-bar` | `window.show_status_bar`（既定 `true`）・設定ダイアログ「表示」 |
 
-- ペイン分割・ツリー表示は設定ダイアログの「表示」カテゴリからも切り替えられます
-  （`settings_dialog/category/panel_display.rs`）。
+- ペイン分割・ツリー表示・ツールバー / ステータスバーの表示は設定ダイアログの「表示」
+  カテゴリからも切り替えられます（`settings_dialog/category/panel_display.rs`）。
+- ツールバー / ステータスバーには既定キーを配っていません（#1505）。`[keybindings]` へ
+  `toggle-toolbar` / `toggle-status-bar` と書けば任意のキーへ割り当てられます。
 - `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` は `command_registry` に登録されていないため、
   メニューバー・コマンドバー・コマンドパレットのいずれにも現れません。実行経路は
   **`1` / `2` キーと設定ダイアログのチェックボックスだけ**です。
@@ -117,8 +121,9 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 `StatusUiController::menu_command_context` が組み立てた 1 つの `CommandContext` から、実行可否を
 `command_registry::apply_menu_enable`（#876）が、トグル項目のチェックマークを `apply_menu_check`
 （#1266）が反映します。チェックを持つのは `Command::checked` を
-持つコマンド＝表示メニューの `IDM_VIEW_TREE` / `IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` /
-`IDM_VIEW_PREVIEW` の 4 つです。状態はウィンドウ全体（ツリー / プレビュー）・アクティブペイン
+持つコマンド＝表示メニューの `IDM_VIEW_TREE` / `IDM_VIEW_TOOLBAR` / `IDM_VIEW_STATUS_BAR` /
+`IDM_VIEW_GRID` / `IDM_VIEW_SHOW_HIDDEN` / `IDM_VIEW_PREVIEW` / `IDM_VIEW_AUTO_UPDATE` の
+7 つです。状態はウィンドウ全体（ツリー / バー 2 種 / プレビュー / 自動更新）・アクティブペイン
 （表示モード）・カレントフォルダー（隠しファイル）と持ち主が異なるため、コマンド実行時ではなく
 開く直前に引き直します（実行時に更新すると、ペイン・タブ・フォルダーの切替で取り残される）。
 ポップアップに無い id への `EnableMenuItem` / `CheckMenuItem` は no-op なので、開いたサブメニューの
@@ -127,9 +132,17 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 ### 2.3 ヘッダー帯（Omnibar 行 + コマンドバー行）
 
 2 行をまとめて 1 枚の「帯」として扱い、Windows 11 の Mica を透かします（#822）。総高さは
-`layout::header_band_height(dpi)`（＝上余白 2 ＋ Omnibar 行 26 ＋ 行間 2 ＋ コマンドバー行 36 ＋
-下余白 2）で、`DwmExtendFrameIntoClientArea` によるフレーム延長量と同じ式を共有します。
-Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗らずグラスを残します。
+`layout::header_band_height(dpi, show_toolbar)`（＝上余白 2 ＋ Omnibar 行 26 ＋ 行間 2 ＋
+コマンドバー行 36 ＋ 下余白 2 = 96dpi で 68）で、`DwmExtendFrameIntoClientArea` によるフレーム
+延長量と同じ式を共有します。Mica が有効な間、親ウィンドウの `WM_PAINT` は帯の領域を塗らず
+グラスを残します。
+
+コマンドバーを隠すと（#1505）、**行の高さと行間の 2 項がまとめて落ちて** 30（96dpi）になります。
+この式を読むのは 4 か所（レイアウトの帯高さ・親 `WM_PAINT` の帯スキップ・Mica の延長量・
+`apply_header_backdrop` の張り直し）で、**すべて `WindowState::header_band_height()` を通します**。
+1 か所でも `show_toolbar` を渡し忘れると、消えたコマンドバー行のぶんだけグラスの帯が残るか、
+逆に帯が不透明で塗り潰されます。表示状態を変える側は `LayoutController::apply_bar_visibility`
+（Mica の延長量・トーストの下端余白・レイアウトの引き直しをまとめた合流点）を必ず通します。
 
 | 行 | 中身 |
 | --- | --- |

@@ -1,6 +1,6 @@
 use super::pane_layout::{PaneLayoutStrategy, dual::DualPaneLayout, single::SinglePaneLayout};
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
-use crate::presentation::components::specs::BreadcrumbBarOperation;
+use crate::presentation::components::specs::{BreadcrumbBarOperation, ToolbarOperation};
 use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -145,8 +145,10 @@ impl MainWindowLayout {
         let ab_y = top_margin;
         let tb_y = ab_y + ab_height + bridge_gap;
 
-        // 帯の総高さは `header_band_height` と一致する（項別スケールの積み上げ）。
-        let total_header_height = layout::header_band_height(theme.dpi);
+        // 帯の総高さ。`WindowState` のアクセサを通す（ツールバー非表示ぶんの縮みを、帯の塗り・
+        // Mica の延長量と同じ 1 つの式から引くため。#1505）。
+        let show_toolbar = state.ui.layout_state.show_toolbar;
+        let total_header_height = state.header_band_height();
 
         // 1. Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
@@ -179,12 +181,45 @@ impl MainWindowLayout {
             bc.resize(side_margin, ab_y, width - side_margin * 2, ab_height);
         }
 
-        // 2. Toolbar
+        // 2. Toolbar（#1505 で表示/非表示）
+        //
+        // ツリー（`layout_content`）と同じく、可視の切替はここで `ShowWindow` する。非表示の
+        // ときは配置もしない——帯の外へ動かす必要は無く、隠したまま位置だけ動かすと次に出した
+        // ときに一瞬前の場所へ出る。隠す対象は [`Self::band_windows`]（DriveBar を取りこぼす
+        // のを防ぐため名前のある関数にしてある）。
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
-            tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
+            let cmd = if show_toolbar { SW_SHOW } else { SW_HIDE };
+            let targets = Self::band_windows(tb.as_ref());
+            // 出すときは先に配置してから見せる（前の位置で 1 コマ出さない）。
+            if show_toolbar {
+                tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
+            }
+            for h in targets.into_iter().flatten() {
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::ShowWindow(h, cmd) };
+            }
         }
 
         total_header_height
+    }
+
+    /// ツールバーの表示切替（#1505）で `ShowWindow` する窓。
+    ///
+    /// **帯だけ隠しても DriveBar は消えない。** DriveBar（#832）はコマンドバーの子ではなく
+    /// **親（メインウィンドウ）の子＝帯の兄弟**で、帯の上に重ねて置いてある
+    /// （`Toolbar::new` が `DriveBar::new(parent, ..)` で作る。帯へ Mica を通すために GDI の
+    /// 子を帯の内側へ置けない、という #822 の制約から来ている）。帯だけを隠すと、縮んだ帯の
+    /// 上にドライブのコンボだけが取り残されてアドレスバー行へ重なる（#1505 の実機検証で実際に
+    /// 出た）。
+    ///
+    /// 委譲を `ToolbarOperation` の既定メソッドへ入れないのは `apply_accessible_name` と同じ
+    /// 理由——委譲自体が実装側（本番とモックの両方）へ写ると、呼び出し側で落とせなくなる。
+    /// 代わりにここを名前のある関数にして、**両方が対象に入っていること**を
+    /// `the_band_hides_the_drive_bar_too` が押さえる。
+    pub(crate) fn band_windows(tb: &dyn ToolbarOperation) -> [Option<HWND>; 2] {
+        [
+            Some(tb.get_handle()),
+            tb.get_drive_bar().map(|db| db.get_handle()),
+        ]
     }
 
     unsafe fn layout_status_bar(
@@ -194,34 +229,45 @@ impl MainWindowLayout {
         height: i32,
     ) -> i32 {
         let theme = &state.ui.theme_state.theme;
-        let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
+        // 非表示（#1505）なら 0。コンテンツはその分だけ下へ伸びる。
+        let sb_height = state.status_bar_band_height();
+        let visible = state.ui.layout_state.show_status_bar;
         if let Some(sb) = &state.ui.ui_components.status_bar {
-            // 右端にクラウドアイコン表示領域を確保。
-            // 必要幅はアイコン数に応じて cloud_status_icons 側で算出する（px）。
-            // 最終パートの SB_GETRECT.right はサイズグリップ幅を除いた値を返すため、
-            // その分も上乗せして確保しないと最左アイコンが見切れる。
-            let grip = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi) };
-            let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
-            let mut pt0 = width - icon_area;
-            if pt0 < 100 {
-                pt0 = 100;
-            }
-            sb.set_parts(&[pt0, -1]);
-            sb.set_part_owner_draw(1);
-
-            *hdwp = unsafe {
-                DeferWindowPos(
-                    *hdwp,
-                    sb.get_handle(),
-                    None,
-                    0,
-                    height - sb_height,
-                    width,
-                    sb_height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .unwrap_or(*hdwp)
+            let cmd = if visible { SW_SHOW } else { SW_HIDE };
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::ShowWindow(sb.get_handle(), cmd)
             };
+
+            // 非表示のあいだは区画の組み直しも配置もしない（隠したまま位置だけ動かすと、
+            // 次に出したときに一瞬前の場所へ出る）。
+            if visible {
+                // 右端にクラウドアイコン表示領域を確保。
+                // 必要幅はアイコン数に応じて cloud_status_icons 側で算出する（px）。
+                // 最終パートの SB_GETRECT.right はサイズグリップ幅を除いた値を返すため、
+                // その分も上乗せして確保しないと最左アイコンが見切れる。
+                let grip = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi) };
+                let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
+                let mut pt0 = width - icon_area;
+                if pt0 < 100 {
+                    pt0 = 100;
+                }
+                sb.set_parts(&[pt0, -1]);
+                sb.set_part_owner_draw(1);
+
+                *hdwp = unsafe {
+                    DeferWindowPos(
+                        *hdwp,
+                        sb.get_handle(),
+                        None,
+                        0,
+                        height - sb_height,
+                        width,
+                        sb_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap_or(*hdwp)
+                };
+            }
         }
         sb_height
     }
@@ -497,6 +543,74 @@ impl MainWindowLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ツールバーを隠す対象に DriveBar が入っていること（#1505）。
+    ///
+    /// DriveBar は帯の子ではなく**兄弟**なので、`tb.get_handle()` だけを隠すと縮んだ帯の上に
+    /// ドライブのコンボが取り残される。実機で一度やった事故なので、ここで固定する。
+    #[test]
+    fn the_band_hides_the_drive_bar_too() {
+        use crate::tests::mocks::MockToolbar;
+
+        let bar = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
+        let drive = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(2));
+        let mut toolbar = MockToolbar::new();
+        toolbar.handle = bar;
+        toolbar.drive_bar.handle = drive;
+
+        let targets: Vec<HWND> = MainWindowLayout::band_windows(&toolbar)
+            .into_iter()
+            .flatten()
+            .collect();
+
+        assert_eq!(
+            targets,
+            vec![bar, drive],
+            "帯と DriveBar の両方が表示切替の対象であること（DriveBar は帯の兄弟）"
+        );
+    }
+
+    /// DriveBar を持たない実装（生成に失敗した場合）でも帯だけは対象に残る（#1505）。
+    #[test]
+    fn the_band_still_hides_itself_without_a_drive_bar() {
+        use crate::presentation::components::specs::DriveBarOperation;
+
+        struct BarOnly(HWND);
+        impl ToolbarOperation for BarOnly {
+            fn get_handle(&self) -> HWND {
+                self.0
+            }
+            fn set_focus(&self) {}
+            fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
+                None
+            }
+            fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
+            fn apply_theme(
+                &mut self,
+                _: crate::presentation::theme::CommandBarColors,
+                _: crate::presentation::theme::DriveBarColors,
+                _: crate::presentation::components::popup_menu::MenuPopupStyle,
+                _: u32,
+                _: windows::Win32::Graphics::Gdi::HFONT,
+            ) {
+            }
+            fn set_command_context(
+                &mut self,
+                _: crate::presentation::command_registry::CommandContext,
+            ) {
+            }
+            fn overflow_items(&self) -> Vec<(usize, bool)> {
+                Vec::new()
+            }
+        }
+
+        let bar = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
+        let targets: Vec<HWND> = MainWindowLayout::band_windows(&BarOnly(bar))
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(targets, vec![bar]);
+    }
 
     /// `Theme::scale`（`theme.rs`）と同じ換算。DPI を振って境界を組み立てるために置く。
     fn scaled(value: i32, dpi: i32) -> i32 {

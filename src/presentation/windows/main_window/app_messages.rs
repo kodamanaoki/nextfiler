@@ -1240,6 +1240,13 @@ pub unsafe fn handle(
             }
         }
 
+        // ツールバー / ステータスバーの表示切替（#1505）。値を写してから
+        // `apply_bar_visibility` を通す——Mica の延長量とトーストの下端余白まで追随させるため、
+        // 下のレイアウト再計算だけでは足りない。
+        state.ui.layout_state.show_toolbar = config.window.show_toolbar;
+        state.ui.layout_state.show_status_bar = config.window.show_status_bar;
+        LayoutController::apply_bar_visibility(state, hwnd);
+
         // レイアウト再計算
         unsafe {
             let mut rect = windows::Win32::Foundation::RECT::default();

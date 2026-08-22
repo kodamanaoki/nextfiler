@@ -9,6 +9,23 @@
 - **高さ:** `theme.scale(layout::STATUS_BAR_HEIGHT)`（96dpi 基準 32px）。配置は `MainWindowLayout::layout_status_bar` が行う
 - **実装ファイル:** `src/presentation/components/status_bar.rs`
 
+### 1.1 表示・非表示（#1505）
+
+「表示」メニューの「ステータスバー」・コマンドパレット（`toggle-status-bar`）・設定ダイアログの
+「表示」カテゴリから隠せます。状態は `LayoutState::show_status_bar` が持ち、
+`window.show_status_bar`（既定 `true`）へ永続化します。既定キーは配っていません。
+
+- `MainWindowLayout::layout_status_bar` が `ShowWindow(SW_HIDE)` し、**占有高さ 0 を返します**
+  （`layout::status_bar_band_height`）。コンテンツはその分だけ下へ伸びます。
+- 右端のクラウド接続状態アイコンは本コントロールのオーナードロー区画なので、一緒に隠れます。
+- トースト通知の下端余白（`ToastManager::set_bottom_offset`）も 0 になります。占有高さと同じ
+  判断（`status_bar_band_height_dip`）から引くので、隠したのにトーストだけ浮く、が起きません。
+- **インクリメンタルサーチの打鍵中クエリ（`status-search`）はここにしか出ません。** 隠している
+  あいだは入力中の文字列が見えません（仕様。利用者が明示的に隠したときだけ起きる）。
+- 切り替えの入口は `LayoutController::apply_bar_visibility` を通します。
+
+---
+
 `CCS_NORESIZE` は #817 で追加しました。これが無いとステータスバーは自身の `WM_SIZE` でフォント高さ由来の固有高さへ自己再配置し、レイアウトが指定した高さを無視します。その差分がリスト／ツリー下端との隙間になります。`SBARS_SIZEGRIP` は指定していません。
 
 ---
@@ -167,7 +184,8 @@ MainWindow::wnd_proc  WM_DRAWITEM
 | `components/cloud_status_icons.rs` | Part 1 のアイコン描画とツールチップ |
 | `windows/main_window.rs` | `WM_DRAWITEM` を `CloudStatusIcons::draw` へ振り分ける |
 | `window_state/layout_controller.rs` | ダークモード適用とフォント適用 |
-| `keyboard/search.rs` | インクリメンタルサーチ中のクエリ表示 |
+| `keyboard/search.rs` | インクリメンタルサーチ中のクエリ表示（**唯一の出口**。非表示中は見えない、#1505） |
+| `window_state/layout_controller.rs` | 表示・非表示の反映（`apply_bar_visibility`、#1505） |
 
 ---
 
