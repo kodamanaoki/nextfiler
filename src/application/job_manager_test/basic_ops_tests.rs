@@ -859,6 +859,7 @@ fn test_request_extract_items() {
         dst.clone(),
         fs.clone(),
         std::sync::Arc::new(crate::application::archive_password::ArchivePassword::new()),
+        crate::domain::archive_format::ExtractOptions::default(),
     );
 
     notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
@@ -866,7 +867,7 @@ fn test_request_extract_items() {
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::ExtractItems(s, d) => {
+        CallLog::ExtractItems(s, d, _) => {
             assert_eq!(s, &src);
             assert_eq!(d, &dst);
         }

@@ -89,6 +89,27 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<crate::presentation::dialogs::file_operation_dialog::CompressChoice>>;
 
+    /// 展開先ダイアログを表示する（#1364）。展開先の入力欄に「書庫の中身が単一のフォルダー
+    /// だけなら、その階層を作らない」チェックボックスを 1 行足したもの。
+    ///
+    /// `show_input_dialog` と別の入口にしてあるのは `show_create_dir_dialog` と同じ理由で、
+    /// チェックボックスを**この用途にだけ**載せるため。`initially_checked` は前回の選択
+    /// （設定 `last_extract_skip_single_root`）。戻り値の 2 つめは確定時のチェック状態。
+    #[allow(clippy::too_many_arguments)]
+    fn show_extract_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        initially_checked: bool,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, bool)>>;
+
     /// 暗号化書庫のパスワードを尋ねる（#1397）。`None` は中断（キャンセル・閉じる）。
     ///
     /// `archive_name` は書庫のファイル名（パスではない）。`retry` が真なら「違っていた」ことを
@@ -349,6 +370,27 @@ impl DialogService for WindowsDialogService {
             history,
             h_font,
         )
+    }
+
+    fn show_extract_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        initially_checked: bool,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+            registered_folder_manager,
+        );
+        dialog.show_extract(title, initial_value, initially_checked, history, h_font)
     }
 
     fn show_archive_password_dialog(

@@ -2428,6 +2428,152 @@ mod tests {
         }
     }
 
+    // ─── 展開（#1275 / #1364）─────────────────────────────────────────────
+
+    /// 展開ダイアログのチェックが **config から出て FS まで届く**（#1364）。
+    ///
+    /// 初期値は前回の選択から作られ、確定した値が保存され、同じ値がジョブを通って
+    /// `extract_items` の指定として届く——どれか 1 つでも欠けると、チェックは見えているのに
+    /// 何も変わらない（あるいは毎回外れている）という形になる。**初期値と確定値をわざと
+    /// ずらす**のは、揃えるとどちらを運んでいても緑になるためである。
+    #[test]
+    fn extract_remembers_the_single_root_choice_and_sends_it_to_the_filesystem() {
+        use crate::application::job_manager::file_op;
+        use crate::domain::archive_format::ExtractOptions;
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // 前回はチェックを外していた、という状態から始める。
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.load();
+            config.last_extract_skip_single_root = Some(false);
+            config_store.save(&config).unwrap();
+        }
+        state.services.config_repository = Some(config_store.clone());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("data.zip", "C:\\data.zip"));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // 今回はチェックを入れて確定した。
+        dialog_service.push_extract_result(Some(("C:\\out", true)));
+
+        FileOperationController::handle_extract_paths(&mut state, window);
+
+        assert_eq!(
+            dialog_service
+                .extract_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, checked)| *checked)
+                .collect::<Vec<_>>(),
+            vec![false],
+            "チェックの初期値は前回の選択から作られるべき"
+        );
+        assert!(
+            config_store.load().last_extract_skip_single_root(),
+            "確定した選択が次回のために保存されるべき"
+        );
+
+        notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
+        match fs.get_calls().as_slice() {
+            [crate::tests::mocks::CallLog::ExtractItems(src, dest, options)] => {
+                assert_eq!(src, &PathBuf::from("C:\\data.zip"));
+                assert_eq!(dest, &PathBuf::from("C:\\out"));
+                assert_eq!(
+                    *options,
+                    ExtractOptions {
+                        skip_single_root: true
+                    },
+                    "ダイアログで入れたチェックが FS まで届くべき"
+                );
+            }
+            other => panic!("展開が 1 回だけ届くはず: {other:?}"),
+        }
+    }
+
+    /// **書庫の中を開いていれば、複数選択でも展開できる**（#1364）。
+    ///
+    /// この経路が無かったころは `paths.len() != 1` で黙って戻り、1 件だけ選んでも
+    /// アーカイブ FS が圧縮能力を持たないため「対応していません」で終わっていた。観測点を
+    /// 「コピーが FS へ届いたか」に置くのは、そこが**実際に取り出しが起きた**最初の地点だから。
+    ///
+    /// 展開先が**尋ねられる**ことも同時に見る（初期値は書庫が置かれているフォルダー）。
+    /// カレント（書庫の中）を初期値にすると、そのまま Enter を押した利用者が読み取り専用の
+    /// 場所へ書きに行くことになる。
+    #[test]
+    fn extract_inside_an_archive_takes_the_selected_entries_to_a_chosen_destination() {
+        use crate::application::job_manager::file_op;
+        use crate::tests::mocks::service_mock::CapturingFileOperationNotifier;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        state.services.file_operation_notifier = notifier.clone();
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            notifier.clone(),
+        ));
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\work\\data.zip"))),
+                internal_path: PathBuf::from("docs"),
+            });
+        pane.active_tab_mut().list_view = Some(multi_selected_lv(&[
+            ("a.txt", "docs\\a.txt"),
+            ("b.txt", "docs\\b.txt"),
+        ]));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        dialog_service.push_input_result(Some("C:\\out".to_string()));
+
+        FileOperationController::handle_extract_paths(&mut state, window);
+
+        assert_eq!(
+            dialog_service
+                .input_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, initial)| initial.clone())
+                .collect::<Vec<_>>(),
+            vec!["C:\\work".to_string()],
+            "展開先の初期値は書庫が置かれているフォルダーであるべき"
+        );
+        assert!(
+            dialog_service.extract_calls.lock().unwrap().is_empty(),
+            "部分展開に単一ルートのチェックは出さない（利用者が項目を名指ししている）"
+        );
+
+        notifier.wait_for_completion(file_op::COPY_ITEMS);
+        match fs.get_calls().as_slice() {
+            [crate::tests::mocks::CallLog::CopyItems(srcs, dest)] => {
+                assert_eq!(
+                    srcs,
+                    &[PathBuf::from("docs\\a.txt"), PathBuf::from("docs\\b.txt")],
+                    "選んだ 2 件がまとめて取り出されるべき"
+                );
+                assert_eq!(dest, &PathBuf::from("C:\\out"));
+            }
+            other => panic!("コピーが 1 回だけ届くはず: {other:?}"),
+        }
+    }
+
     /// 宛先が入力そのものになる場合はジョブを投入しない（PR#1273 レビュー P1）。
     ///
     /// 書き出し側は走査より先に宛先を `File::create` で truncate するため、通せば入力書庫が

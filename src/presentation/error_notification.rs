@@ -229,6 +229,22 @@ mod tests {
             Ok(None)
         }
 
+        fn show_extract_dialog(
+            &self,
+            _parent: HWND,
+            _title: &str,
+            _initial_value: &str,
+            _initially_checked: bool,
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
+        ) -> anyhow::Result<Option<(String, bool)>> {
+            Ok(None)
+        }
+
         fn show_archive_password_dialog(
             &self,
             _parent: HWND,

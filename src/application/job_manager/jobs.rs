@@ -1226,6 +1226,9 @@ pub struct ExtractJob {
     /// 暗号化書庫の鍵の預かり所（#1397）。閲覧側 provider へ配ったのと**同じ `Arc`** で、
     /// ここで 1 度入れた鍵はそのまま一覧・プレビューにも効く。
     pub password_store: Arc<crate::application::archive_password::ArchivePassword>,
+    /// 展開ダイアログで選ばれた指定（#1364）。作成側の [`CompressJob::options`] と同じく、
+    /// **このジョブ 1 回ぶんの指定**として持つ（記憶するのは設定側の仕事）。
+    pub options: crate::domain::archive_format::ExtractOptions,
 }
 
 impl FileJob for ExtractJob {
@@ -1248,6 +1251,7 @@ impl FileJob for ExtractJob {
                     &self.dest,
                     None,
                     Some(&password_source),
+                    self.options,
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),
                 )

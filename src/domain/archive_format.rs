@@ -369,6 +369,22 @@ impl CompressOptions {
     }
 }
 
+/// 書庫を 1 つ展開するときの指定をまとめたもの（#1364）。
+///
+/// [`CompressOptions`] と対になる器で、束ねる理由も同じ——展開ダイアログへ載る指定が増える
+/// たびに [`extract_items`](crate::domain::file_system::CompressibleFileSystem::extract_items)
+/// の引数を足すと、UI からジョブまでの層すべての呼び出しを書き換えることになる。
+///
+/// 作成側と違って**不正な組み合わせが無い**ので、素の [`Default`] と公開フィールドで足りる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtractOptions {
+    /// 書庫の中身が単一のフォルダーだけなら、その 1 階層を剥がして展開先直下へ広げる（#1364）。
+    ///
+    /// 偽なら書庫が持つ名前をそのまま使う（従来の挙動）。**どの書庫で剥がせるかの判定は展開側**
+    /// が持つ——ここは利用者の意思だけを運ぶ。
+    pub skip_single_root: bool,
+}
+
 /// 圧縮の既定アーカイブ名を決める（#866 / PR#1273 レビュー P1）。
 ///
 /// 基本は `<base_stem>.<形式の拡張子>` だが、それが**選択項目のいずれかと同名になる**ときは

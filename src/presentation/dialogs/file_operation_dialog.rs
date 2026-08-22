@@ -194,6 +194,12 @@ enum ExtraRowKind {
     /// 行の有無が「Shift+Enter に意味があるか」も兼ねている——リネームや圧縮の Enter が
     /// 修飾キーで別物へ化けないのは、そちらにこの行が無いからである。
     MoveSelection(bool),
+    /// 書庫の中身が単一のフォルダーだけなら、その階層を作らずに展開するか（#1364）。
+    ///
+    /// [`MoveSelection`](Self::MoveSelection) と同じチェックボックスだが、**Shift+Enter の
+    /// 意味づけは持たない**——あちらの修飾は [`move_selection_row`] が名指しで引くので、
+    /// チェックボックスを持つ行が増えても展開ダイアログの Enter は素のままである。
+    SkipSingleRoot(bool),
 }
 
 impl ExtraRowKind {
@@ -206,6 +212,7 @@ impl ExtraRowKind {
             Self::Size { .. } => "op-split-size-label",
             Self::Password(_) => "op-compress-password-label",
             Self::MoveSelection(_) => "op-create-dir-move-selection",
+            Self::SkipSingleRoot(_) => "op-extract-skip-single-root",
         }
     }
 
@@ -215,7 +222,7 @@ impl ExtraRowKind {
             Self::Format(_) | Self::Level { .. } => ExtraShape::Combo { editable: false },
             Self::Size { .. } => ExtraShape::Combo { editable: true },
             Self::Password(_) => ExtraShape::PasswordEdit,
-            Self::MoveSelection(_) => ExtraShape::Checkbox,
+            Self::MoveSelection(_) | Self::SkipSingleRoot(_) => ExtraShape::Checkbox,
         }
     }
 
@@ -233,7 +240,7 @@ impl ExtraRowKind {
                 .map(|level| crate::infrastructure::i18n::tr(level.label_key()))
                 .collect(),
             Self::Size { choices, .. } => choices.clone(),
-            Self::Password(_) | Self::MoveSelection(_) => Vec::new(),
+            Self::Password(_) | Self::MoveSelection(_) | Self::SkipSingleRoot(_) => Vec::new(),
         }
     }
 
@@ -242,14 +249,20 @@ impl ExtraRowKind {
         match self {
             Self::Format(selected) => ArchiveFormat::ALL.iter().position(|f| f == selected),
             Self::Level { selected, choices } => choices.iter().position(|l| l == selected),
-            Self::Size { .. } | Self::Password(_) | Self::MoveSelection(_) => None,
+            Self::Size { .. }
+            | Self::Password(_)
+            | Self::MoveSelection(_)
+            | Self::SkipSingleRoot(_) => None,
         }
     }
 
     /// 最初に入れる文字列。候補の選択で初期化する種別では `None`。
     fn initial_text(&self) -> Option<&str> {
         match self {
-            Self::Format(_) | Self::Level { .. } | Self::MoveSelection(_) => None,
+            Self::Format(_)
+            | Self::Level { .. }
+            | Self::MoveSelection(_)
+            | Self::SkipSingleRoot(_) => None,
             Self::Size { text, .. } => Some(text),
             Self::Password(text) => Some(text),
         }
@@ -258,7 +271,7 @@ impl ExtraRowKind {
     /// 最初のチェック状態。チェックボックス以外の種別では `None`。
     fn initial_check(&self) -> Option<bool> {
         match self {
-            Self::MoveSelection(checked) => Some(*checked),
+            Self::MoveSelection(checked) | Self::SkipSingleRoot(checked) => Some(*checked),
             Self::Format(_) | Self::Level { .. } | Self::Size { .. } | Self::Password(_) => None,
         }
     }
@@ -283,7 +296,9 @@ impl ExtraRowKind {
             // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
             Self::Password(text) => *text = DialogState::get_edit_text(control),
-            Self::MoveSelection(checked) => *checked = DialogState::is_checked(control),
+            Self::MoveSelection(checked) | Self::SkipSingleRoot(checked) => {
+                *checked = DialogState::is_checked(control)
+            }
         }
     }
 }
@@ -355,7 +370,9 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             ExtraRowKind::Format(f) => format = Some(f),
             ExtraRowKind::Level { selected, .. } => level = Some(selected),
             ExtraRowKind::Password(p) => password = p,
-            ExtraRowKind::Size { .. } | ExtraRowKind::MoveSelection(_) => {}
+            ExtraRowKind::Size { .. }
+            | ExtraRowKind::MoveSelection(_)
+            | ExtraRowKind::SkipSingleRoot(_) => {}
         }
     }
     // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
@@ -1303,6 +1320,38 @@ impl FileOperationDialog {
                 compress_rows(initial_format, initial_level),
             )?
             .map(|(name, extra)| compress_choice(name, extra)))
+    }
+
+    /// 展開先の入力欄に「単一フォルダーの階層を作らない」チェックを添えて表示する（#1364）。
+    ///
+    /// 戻り値は「入力された展開先」と確定時のチェック状態の組。**書庫の中身を見て決めるのは
+    /// ここではない**——剥がせる書庫かどうかは展開側（`SingleRootProbe`）が判定するので、
+    /// ここが返すのは利用者の意思だけである。
+    ///
+    /// 部分展開（アーカイブ内の選択を取り出す経路）はこの入口を使わない。あちらは利用者が
+    /// 項目を名指ししているので、選んだフォルダーを黙って剥がすのは意図に反する。
+    pub fn show_extract(
+        &self,
+        title: &str,
+        initial_path: &str,
+        initially_checked: bool,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        Ok(self
+            .show_inner(
+                title,
+                initial_path,
+                history,
+                h_font,
+                vec![ExtraRowKind::SkipSingleRoot(initially_checked)],
+            )?
+            .map(|(path, extra)| {
+                let checked = extra
+                    .iter()
+                    .any(|kind| matches!(kind, ExtraRowKind::SkipSingleRoot(true)));
+                (path, checked)
+            }))
     }
 
     fn show_inner(

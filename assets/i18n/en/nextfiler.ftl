@@ -139,6 +139,7 @@ menu-find-duplicates = Find Duplicate Files(&D)...
 menu-open-terminal = Open Terminal Here(&T)
 menu-open-terminal-admin = Open Terminal Here as Administrator(&A)
 menu-open-in-explorer = Open in File Explorer(&X)
+menu-file-extract = Extract(&U)...
 menu-file-split = Split File(&S)...
 menu-file-join = Join Files(&J)...
 menu-user-commands = User Commands(&U)...
@@ -523,6 +524,8 @@ op-compress-password-label = Password
 op-extract-title = Extract
 # Checkbox in the new folder dialog (#1412). Shown only when something is selected.
 op-create-dir-move-selection = Move the selected items into it
+# Checkbox in the extract destination dialog (#1364). Shown for whole-archive extraction only.
+op-extract-skip-single-root = Skip the top folder if the archive contains only one
 
 # Password prompt for encrypted archives (#1397)
 archive-password-title = Enter Password

@@ -1044,12 +1044,14 @@ impl JobManager {
         dst: PathBuf,
         _dest_fs: Arc<dyn FileSystem>,
         password_store: Arc<crate::application::archive_password::ArchivePassword>,
+        options: crate::domain::archive_format::ExtractOptions,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(ExtractJob {
             src,
             src_fs,
             dest: dst,
             password_store,
+            options,
         })))
     }
 

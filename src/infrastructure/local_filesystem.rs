@@ -499,6 +499,7 @@ impl CompressibleFileSystem for LocalFileSystem {
         dest: &Path,
         owner: Option<isize>,
         password_source: crate::domain::file_system::PasswordSource<'_>,
+        options: crate::domain::archive_format::ExtractOptions,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
@@ -510,6 +511,7 @@ impl CompressibleFileSystem for LocalFileSystem {
             // 同じ `src` で引くため、一覧に出ていた名前がそのまま書き出される。
             self.zip_encoding.code_page_for(src),
             password_source,
+            options,
             progress_callback,
             cancellation_token,
         )

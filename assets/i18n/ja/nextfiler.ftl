@@ -139,6 +139,7 @@ menu-find-duplicates = 重複ファイルを検索(&D)...
 menu-open-terminal = ターミナルをここで開く(&T)
 menu-open-terminal-admin = 管理者としてターミナルを開く(&A)
 menu-open-in-explorer = エクスプローラーで開く(&X)
+menu-file-extract = 展開(&U)...
 menu-file-split = ファイルの分割(&S)...
 menu-file-join = ファイルの結合(&J)...
 menu-user-commands = ユーザーコマンド(&U)...
@@ -521,6 +522,8 @@ op-compress-password-label = パスワード
 op-extract-title = 展開
 # 新規フォルダー作成ダイアログのチェックボックス（#1412）。選択があるときだけ現れる。
 op-create-dir-move-selection = 選択項目をこのフォルダーへ移動する
+# 展開先ダイアログのチェックボックス（#1364）。書庫単位の展開でだけ現れる。
+op-extract-skip-single-root = 中身が単一のフォルダーなら、その階層を作らない
 
 # 暗号化書庫のパスワード入力（#1397）
 archive-password-title = パスワードの入力

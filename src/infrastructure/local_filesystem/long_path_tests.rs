@@ -260,6 +260,7 @@ fn directory_watch_arms_on_a_directory_longer_than_max_path() {
 /// 長さに関係なく全エントリが「外側」と判定されて展開が丸ごと拒否される）。
 #[test]
 fn compress_and_extract_work_under_a_directory_longer_than_max_path() {
+    use crate::domain::archive_format::ExtractOptions;
     use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
     use archive::{compress_items, extract_items};
     use windows::Win32::Globalization::CP_UTF8;
@@ -286,8 +287,17 @@ fn compress_and_extract_work_under_a_directory_longer_than_max_path() {
 
     let dest_dir = deep.join("dest");
     std::fs::create_dir(&dest_dir).expect("create dest");
-    extract_items(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
-        .expect("長いパスへ展開できること");
+    extract_items(
+        &zip_path,
+        &dest_dir,
+        None,
+        CP_UTF8,
+        None,
+        ExtractOptions::default(),
+        None,
+        None,
+    )
+    .expect("長いパスへ展開できること");
 
     assert_eq!(
         std::fs::read_to_string(dest_dir.join("src").join("file1.txt")).expect("read extracted"),

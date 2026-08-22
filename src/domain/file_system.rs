@@ -1,4 +1,4 @@
-use super::archive_format::CompressOptions;
+use super::archive_format::{CompressOptions, ExtractOptions};
 use super::error::AppError;
 use super::virtual_path::{SearchQuery, VirtualPath};
 use std::path::{Path, PathBuf};
@@ -1683,6 +1683,10 @@ pub trait CompressibleFileSystem: Send + Sync {
     ///
     /// `password_source` は暗号化書庫（#1397）の鍵の調達先。`None` を渡した経路では、
     /// 暗号化された書庫は [`AppError::ArchivePasswordRequired`] で終わる。
+    ///
+    /// `options` は UI で選ばれた展開の指定（#1364）。
+    /// [`ExtractOptions::skip_single_root`] が真でも**剥がせる書庫かどうかは実装が決める**
+    /// ——「中身が単一のフォルダーだけ」を判定できるのは書庫を開いた側だけである。
     #[allow(clippy::too_many_arguments)]
     fn extract_items(
         &self,
@@ -1690,6 +1694,7 @@ pub trait CompressibleFileSystem: Send + Sync {
         dest: &Path,
         owner: Option<isize>,
         password_source: PasswordSource<'_>,
+        options: ExtractOptions,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;

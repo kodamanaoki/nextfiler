@@ -501,6 +501,13 @@ impl MainWindowActions {
             let is_in_recycle_bin = state.ui.pane_manager.panes[idx]
                 .get_current_path()
                 .is_recycle_bin();
+            // 書庫の中を開いているか（#1364）。真なら選択項目を取り出す「展開...」を載せる。
+            // メニューバーに展開が無く `U` も一覧限定なので、書庫の中では**ここが主な入口**
+            // になる。書庫の外では出さない——そちらの展開は「書庫ファイルを選ぶ」操作で、
+            // 選択が書庫でなければ何も起きないためである。
+            let is_in_archive = state.ui.pane_manager.panes[idx]
+                .get_current_path()
+                .is_in_archive();
 
             // ポップアップメニューを作成
             use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
@@ -598,6 +605,18 @@ impl MainWindowActions {
                                 menu::IDM_FILE_CREATE_SHORTCUT,
                                 &crate::fl!("menu-create-shortcut"),
                                 glyph::LINK,
+                            )
+                        } else {
+                            builder
+                        };
+                        // 選択項目を書庫から取り出す（#1364）。コマンド自体は書庫の外でも
+                        // 有効だが、**掲載は書庫の中だけ**にする（判定は 1 つ上の
+                        // `is_in_archive`）。
+                        let builder = if is_in_archive {
+                            builder.add_icon_item(
+                                menu::IDM_FILE_EXTRACT,
+                                &crate::fl!("menu-file-extract"),
+                                glyph::EXTRACT,
                             )
                         } else {
                             builder
