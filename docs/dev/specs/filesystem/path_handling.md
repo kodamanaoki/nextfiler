@@ -100,6 +100,36 @@ segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 
 `segments.len() <= 3`（Documents フォルダーまで）がルートとなり、それ以上は `parent()` が `None` を返す。
 
+#### SharePoint / OneDrive はクエリを持ちうる（#1795）
+
+Dropbox（§2.7）と違い、`SharePoint { url }` / `OneDrive { url }` は**クエリを持ったまま格納される**
+——共有リンクは**トークンをクエリに持ち**（`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）、Graph の
+`GET /shares/{id}` が URL 全体を base64 したものを取るため、落とすとリンクを解決できなくなる。
+クエリが残るのは次の 3 経路（他はライブラリ再構築 §7 や `resolve_onedrive_id_query()` §4.7 の
+過程で落ちる）:
+
+| 経路 | 例 |
+| ---- | -- |
+| 共有リンク | `https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd` |
+| OneDrive 個人用サイト | `https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal` |
+| サイト直下（ライブラリ名なし） | `https://contoso.sharepoint.com/sites/Team?x=1` |
+
+代わりに、**クエリは場所の接尾辞であって最終セグメントの一部ではない**という不変条件を置く。
+パスとして読む操作は `split_https_url_query()`（§4.4）で本体とクエリに割り、`file_name()` は
+本体の最終セグメント、`join()` は本体へ足してクエリを付け直す。素で `rsplit('/')` / 連結すると
+タブ・パンくずに `Ec12345?e=abcd` が出て、`join()` が `…?e=abcd/a.txt` という**クエリの後ろに
+子が付いた** URL を作る（#1795）。
+
+> [!IMPORTANT]
+> **この不変条件は `normalize()` がクエリを落とすことと両立する。** `normalize()` は「同じ場所か」の
+> 判定キー（#1712）なので、**非トークンのクエリ（`?role=` / `?x=`）はそこで落ちる**——
+> `…/My Work?role=personal` と `…/My Work` は同じ場所であり、残すと同じフォルダーが 2 枚のタブに
+> 分かれる。**共有リンクのトークンは落ちない**（`normalize()` の共有リンクガードが素通しする）。
+>
+> `join()` の結果はナビゲーションで必ず `PathResolver::normalize()` を通るため、そこまで通した
+> 形を `path_resolver.rs` のテストが対で縛っている。#1795 以前はこの境界で**子ごと消えていた**
+> ——`…/My Work?role=personal` + `a.txt` が `…/My Work` になり、元居たフォルダー自身へ戻っていた。
+
 ### 2.6 GoogleDrive / Box（ID ベースのクラウド）
 
 フォルダーをパスではなく不透明な ID で特定するサービス。ルートからの `(id, 表示名)` を順に保持する。
@@ -274,7 +304,24 @@ Windows のドライブ相対パスは本来「そのドライブのカレント
 
 ドライブ相対パスはアドレスバー以外の入口（コマンドライン引数、シングルインスタンス IPC の `ShowItems` が返す `path.parent()`、外部アプリからの起動）からも入り得る。それらは §4.1 の `normalize_path_buf()` が最終防衛線として受け止める。
 
-### 4.4 https:// URL の入力正規化 — `normalize_https_url_for_input()`
+### 4.4 https:// URL のクエリ境界 — `split_https_url_query()`
+
+「どこからがクエリか」を決める**唯一の規則**（#1795）。入力の正規化（§4.5 の
+`normalize_https_url_for_input()`）・表示の復号（`decode_https_url_path_for_display()`）・
+`file_name()` / `join()` がこれを共有する。
+
+- **最初の生の `?` が境界**。名前の中の `?` は格納形でも表示形でも `%3F` のまま残る規約
+  （#1779 / #1793）があるので、裸の `?` は必ずクエリ境界。末尾から探してはいけない
+  （`?` はクエリの値の中に生のまま置ける）。
+- **`#` では割らない**。3 サービスともフォルダー名に `#` を置けるため、`#` はパスの一部として
+  扱い `%23` へエンコードする。フラグメントは扱わない。
+- **クエリより先に割る**。host / path の分離より前にクエリを落とすので、クエリの中身は
+  一切書き換わらない。
+
+割り方を 3 バリアントで分けると、片方を直したときにもう片方が取り残される（#1753）。Dropbox は
+格納時にクエリを落とす（#1788）ので本体しか来ないが、同じ規則を通す。
+
+### 4.5 https:// URL の入力正規化 — `normalize_https_url_for_input()`
 
 エンコード済み・未エンコードのどちらの入力も受け入れ、各パスセグメントを `decode → encode` の冪等変換で統一する。
 
@@ -289,7 +336,7 @@ Windows のドライブ相対パスは本来「そのドライブのカレント
 - クエリ文字列 (`?` 以降) はそのまま保持する。
 - `#` はパス内フォルダー名として扱い `%23` にエンコードする（URLフラグメントとして分割しない）。
 
-### 4.5 URL パスの `.` / `..` 正規化 — `normalize_url_path()`
+### 4.6 URL パスの `.` / `..` 正規化 — `normalize_url_path()`
 
 SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解決する。
 
@@ -301,7 +348,7 @@ SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解�
 接続型サーバー（`Sftp` / `Ftp` / `WebDav`）の `path` も同じ関数で正規化する。こちらは戻り値が
 相対形になるため、`normalize()` 側で先頭 `/` を復元して絶対パスに戻す。
 
-### 4.6 ポータル URL のクエリ解決 — `resolve_onedrive_id_query()`
+### 4.7 ポータル URL のクエリ解決 — `resolve_onedrive_id_query()`
 
 OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正規のパス形式 URL に変換する。
 
@@ -312,7 +359,7 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 
 `onedrive.live.com` の `viewid` パラメーターは Graph API アイテム ID のため、`https://onedrive.live.com/items/{viewid}` 形式に変換する。
 
-### 4.7 Win32 へ渡す形 — `\\?\` 変換 (Issue #1198 / #1327)
+### 4.8 Win32 へ渡す形 — `\\?\` 変換 (Issue #1198 / #1327)
 
 ローカルパスを Win32 へ渡すとき、**API の系統によって扱いが正反対**になる。変換は `infrastructure::win32_path` に集約し、そこ以外では行わない。
 
@@ -322,7 +369,7 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメーターを正�
 | シェル API | `SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW` | マニフェスト宣言とレジストリ次第 | **長さに関係なく `E_INVALIDARG`** |
 | `std::fs` | `File::open` / `read_dir` / `metadata` | std が内部で変換するので通る | （呼び出し側では何もしない） |
 
-- ファイル API へは `win32_path::file_api_wide()`（アプリが手にしている実在項目なら `existing_item_wide()`、その列挙パターンは `existing_dir_enum_pattern()`。入口の選び分けは後述の §4.7）を通す。
+- ファイル API へは `win32_path::file_api_wide()`（アプリが手にしている実在項目なら `existing_item_wide()`、その列挙パターンは `existing_dir_enum_pattern()`。入口の選び分けは後述の §4.8）を通す。
 - シェル API へは**通常形式のまま**渡す。「揃えよう」と変換を足すと短いパスの操作まで壊れる。この境界は `local_filesystem::long_path_tests::shell_api_rejects_verbatim_paths_at_any_length` が実測ごと固定している。
 - `nextfiler.exe.manifest` の `<longPathAware>true</longPathAware>` はシェル API 側のためにある。効くのは OS 側の `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled` が 1 のときだけで、**既定は 0**。何が壊れるかは次項。
 
@@ -431,7 +478,25 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 
 - `from_string()` での URL 正規化（`normalize_https_url_for_input`）をスキップ。
 - `normalize()` での `.`/`..` 解決をスキップ。
-- クエリ文字列（`?e=xxx`）を保持する。
+- クエリ文字列（`?e=xxx`）を保持する。トークンがそこに入っており、Graph の `GET /shares/{id}` が
+  URL 全体を base64 したものを取るため落とせない。
+- 表示（`address_bar_path()`）も**恒等写像**にする。入力側が恒等写像である以上、表示側も
+  そうでないと無変更 Enter の往復が壊れる（#1793）。
+- **名前はクエリを見ない**（§2.5、#1795）。`file_name()` はクエリを除いた本体の最終セグメントで、
+  タブ・パンくずに `?e=…` が出ない。共有リンクの解決（`SharingUrlResolver`）はキャッシュ参照のみで
+  キャッシュを埋めるのは一覧の後なので、**共有リンクを開いた初回は必ずこの形を通る**
+  （未ログインなら常時）。
+
+> [!WARNING]
+> **共有リンクの下へ `join` しても解決可能なロケーションにはならない。** 共有リンクは
+> 不透明な識別子であって、子を連結できるパス URL ではない。`join` の結果は綴りが何であれ
+> `is_sharing_url` の部分文字列判定に一致し続けるため、`list_directory` は**その文字列全体**を
+> base64url 化して `/shares/{id}` へ渡す——つまり「別の共有 URL」として解決を試みる。Graph の
+> 契約でも `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を基点に辿る。
+>
+> これは #1795 以前からの制約で、#1795 は綴りを変えただけ（`…?e=abcd/a.txt` → `…/a.txt?e=abcd`）。
+> 正しく直すには「先に canonical な item へ解決してから `join`」が要るが、解決は FS 側の
+> キャッシュに依存し `join` は FS を持たない純粋なドメイン関数なので、直しは別レイヤー（#1808）。
 
 > [!NOTE]
 > 共有リンク経由のアクセス（Drive not found エラー）は未解決。詳細は [SharePoint 仕様](sharepoint.md) の § 2.2「共有リンクへのアクセス」および § 3.6「共有リンクの正規パス解決」を参照。
@@ -445,8 +510,8 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 | `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://` / `box://` / `sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `search://`。`from_string()` との往復が保証される（base がクエリを持つ `search://` は `base=` への退避形式を使う — §2.9 / §3.1 と #1026） |
 | `address_bar_path()` | アドレスバー表示用。ローカル/アーカイブ/シェルはネイティブ表記、リモートはデコード済み実 URL |
 | `parent()` | 親パスを返す。ルートの場合は `None` またはシェルパス |
-| `join(child)` | 子パスを連結。URL 系は `child` をエンコードしてから連結 |
-| `file_name()` | 最後のパスセグメントを返す。URL 系はデコードして返す |
+| `join(child)` | 子パスを連結。URL 系は `child` をエンコードしてから連結。**クエリを持つ URL（SharePoint / OneDrive）は本体へ足してクエリを末尾へ付け直す**（§2.5、#1795） |
+| `file_name()` | 最後のパスセグメントを返す。URL 系はデコードして返す。**クエリは名前に含めない**（同上） |
 | `normalize()` | `.` / `..` を解決して正規化した新インスタンスを返す |
 | `is_in_archive()` / `is_shell()` / `is_sharepoint()` / `is_onedrive()` / `is_google_drive()` / `is_dropbox()` / `is_box()` / `is_sftp()` / `is_ftp()` / `is_webdav()` / `is_search()` | バリアント単位の種別判定（`is_smb()` は `Physical` の UNC プレフィックス判定） |
 | `is_cloud()` / `is_id_based()` / `service_type()` | 複数バリアントをまとめた構造的判別子 (#777)。「クラウドか」= SharePoint / OneDrive / GoogleDrive / Dropbox / Box、「ID ベースか」= GoogleDrive / Box の単一定義。いずれも全バリアント網羅 `match` で書かれており、新バリアント追加時に漏れがコンパイルエラーになる |

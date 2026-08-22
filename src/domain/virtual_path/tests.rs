@@ -3361,7 +3361,8 @@ fn onedrive_and_sharepoint_keep_structural_delimiters_escaped_in_the_displayed_n
 /// SharePoint URL は `from_string` の時点でクエリが落ちるため、そもそもこの形にならない。
 ///
 /// クエリを**名前**として扱ってしまう側（`file_name()` がタブ名へ `?e=…` ごと出す・
-/// `join()` がクエリの後ろへ子を付ける）は別系統の欠陥で、#1795 で扱う。
+/// `join()` がクエリの後ろへ子を付ける）は別系統の欠陥で、#1795 で塞いだ
+/// （[`onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name`]）。
 #[test]
 fn onedrive_and_sharepoint_keep_the_query_string_through_display_and_input() {
     for (url, display) in [
@@ -3435,6 +3436,234 @@ fn sharepoint_sharing_links_are_displayed_verbatim() {
             VirtualPath::from_string(&vp.address_bar_path()),
             vp,
             "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
+/// **クエリは場所の接尾辞であって最終セグメントの一部ではない**（#1795）。
+///
+/// クエリは落とせない——OneDrive / SharePoint の共有リンクは**トークンをクエリに持ち**
+/// （`/:f:/s/…?e=…`・`1drv.ms/f/s!…?e=…`）、Graph の `GET /shares/{id}` は URL 全体を base64 した
+/// ものを取る。#1788（Dropbox）が採った「格納時に 1 点で落とす」形はここでは使えない。
+///
+/// そこで**読む側を 1 つの規則に寄せる**。パスとして読む操作は
+/// [`split_https_url_query`](super::url_normalizer::split_https_url_query) で本体とクエリに割り、
+/// 名前は本体の最終セグメント、`join` は本体へ足してクエリを付け直す。修正前は素の
+/// `rsplit('/')` と素の連結で、タブ・パンくずに `Ec12345?e=abcd` が出て、`join` は
+/// `…?e=abcd/a.txt` という**クエリの後ろに子が付いた** URL を作っていた。
+///
+/// 共有リンクは [`SharingUrlResolver`](crate::application::navigator::SharingUrlResolver) が
+/// 正規 URL へ解決するが、その解決は**キャッシュ参照のみ**でキャッシュを埋めるのは一覧の後
+/// （`resolve_canonical_path`）。つまり**共有リンクを開いた初回は必ずこの形を通る**——
+/// 未ログインなら常時。#1788 より到達性が高い。
+///
+/// 表示側の契約（#1793）は変えない。クエリはアドレスバーに残り、打ち直しは往復する。
+#[test]
+fn onedrive_and_sharepoint_do_not_read_the_query_as_part_of_the_name() {
+    // **パス URL**（子を連結できる形）。(格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)
+    for (url, name, joined) in [
+        // OneDrive 個人用サイト。`?role=` は場所ではないが落とせない（#1793）ので、
+        // 名前と `join` の側が見ない。
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
+            "My Work",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt?role=personal",
+        ),
+        // サイト直下（ライブラリ名が無い）＝ライブラリ再構築を通らずクエリが残る形。
+        (
+            "https://contoso.sharepoint.com/sites/Team?x=1",
+            "Team",
+            "https://contoso.sharepoint.com/sites/Team/a.txt?x=1",
+        ),
+        // OneDrive for Business のドライブルート。
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents?x=1",
+            "Documents",
+            "https://contoso-my.sharepoint.com/personal/u/Documents/a.txt?x=1",
+        ),
+        // Dropbox は格納時にクエリを落とす（#1788）ので本体しか来ないが、**同じ規則を通る**
+        // ことを対で縛る。3 バリアントで割り方を分けると、片方を直したときにもう片方が
+        // 取り残される（#1753）。
+        (
+            "https://www.dropbox.com/home/My%20Work?role=personal",
+            "My Work",
+            "https://www.dropbox.com/home/My%20Work/a.txt",
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
+        assert_eq!(vp.join("a.txt").to_canonical_url(), joined, "join: {url}");
+        // 表示の契約（#1793）は据え置き——クエリは表示に残り、打ち直しで同じ場所へ戻る。
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+
+    // **共有リンク**は名前だけを見る。`join` の結果は解決可能なロケーションにならないので
+    // ここでは期待値に置かない（PR #1803 レビュー P2）——理由と現状は
+    // [`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`] が持つ。
+    // タブ・パンくずに出る名前は `?e=…` を含まないこと、が共有リンクで #1795 が担う分。
+    for (url, name) in [
+        // SharePoint 共有リンク。`?e=` はトークン＝落とせない。
+        (
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+            "Ec12345",
+        ),
+        // OneDrive for Business の共有リンク（`/:f:/g/`）。
+        (
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+            "Ec999",
+        ),
+        // 個人用 OneDrive の短縮共有リンク。
+        ("https://1drv.ms/f/s!abcd?e=xyz", "s!abcd"),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
+        assert_eq!(
+            VirtualPath::from_string(&vp.address_bar_path()),
+            vp,
+            "表示値を打ち直すと同じ場所へ戻ること: {url}"
+        );
+    }
+}
+
+/// **共有リンクの下へ `join` しても解決可能なロケーションにはならない**（PR #1803 レビュー P2）。
+///
+/// これは #1795 が作った状態ではなく**前からある制約**で、#1795 は綴りを変えただけ。両方とも
+/// `is_sharing_url` の部分文字列判定（`/:` と `:/s/` / `:/g/`、`1drv.ms`）に一致し続けるため、
+/// `GraphFileSystem::list_directory_async` は**その文字列全体**を base64url 化して
+/// `/shares/{id}/driveItem/children` へ渡す:
+///
+/// ```text
+/// #1795 以前: https://…/:f:/s/Team/Ec12345?e=abcd/a.txt   ← クエリの後ろに子（URL として不正）
+/// #1795 以後: https://…/:f:/s/Team/Ec12345/a.txt?e=abcd   ← URL として整うが、共有 URL としては別物
+/// ```
+///
+/// 共有リンクは**不透明な識別子**であって、子を連結できるパス URL ではない。Graph の契約でも
+/// `/shares/{id}` に渡すのは元の共有 URL そのもので、配下は解決後の item を基点に辿る。
+/// 正しく直すには「先に canonical な item へ解決してから `join`」が要るが、解決は FS
+/// （`resolve_canonical_path` はキャッシュ参照）に依存するのに対し `join` は FS を持たない純粋な
+/// ドメイン関数なので、直しは別レイヤー・別 Issue（#1808）。
+///
+/// ここでは**現状の綴りと、それが共有 URL と判定され続けること**を記録する。`join` を
+/// 「トークンを落とす」形へ変えると、解決できない共有 URL が**解決できるパス URL のように
+/// 見える**（`is_sharing_url` が偽になり通常の項目パスとして API へ行く）ため、いまより悪くなる。
+#[test]
+fn joining_under_a_sharing_link_does_not_produce_a_resolvable_location() {
+    for (url, joined) in [
+        (
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+            "https://contoso.sharepoint.com/:f:/s/Team/Ec12345/a.txt?e=abcd",
+        ),
+        (
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
+            "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999/a.txt?e=zz",
+        ),
+        (
+            "https://1drv.ms/f/s!abcd?e=xyz",
+            "https://1drv.ms/f/s!abcd/a.txt?e=xyz",
+        ),
+    ] {
+        let child = VirtualPath::from_string(url).join("a.txt");
+        assert_eq!(child.to_canonical_url(), joined, "現状の綴り: {url}");
+        // **これがこのテストの本体**。子を足しても共有リンクのままなので、FS は解決済みの
+        // item ではなく「別の共有 URL」として扱う＝この値は開けない。
+        assert!(
+            VirtualPath::is_sharepoint_sharing_url(&child.to_canonical_url()),
+            "子を足しても共有リンク判定は外れない（＝パス URL には化けない）: {url}"
+        );
+    }
+}
+
+/// **裸の `?` だけがクエリ境界**（#1795）。
+///
+/// 名前の中の `?` は格納形でも表示形でも `%3F` のまま残る規約（#1779 / #1793）があるので、
+/// 符号化された `?` は最後まで名前として読まれる。
+///
+/// **符号化済みの通常文字を含む例を必ず入れる**のが要点——末尾が不透明なトークンの共有リンク
+/// （`Ec12345?e=abcd`）だけを見るテストは、割り方を間違えていても素通しする（#1793 の教訓）。
+/// ここでは実クエリの有無で**裸の `?` が 0 個と 1 個**になり、割れ方まで変わる形を対で見る。
+#[test]
+fn onedrive_and_sharepoint_split_the_query_at_the_bare_question_mark_only() {
+    // (格納へ渡す URL, 期待する名前, `join("a.txt")` の期待値)。`join` が `None` なのは
+    // 共有リンク——結果が解決可能なロケーションにならないので期待値に置かない
+    // （[`joining_under_a_sharing_link_does_not_produce_a_resolvable_location`]）。
+    for (url, name, joined) in [
+        // 裸の `?` は 0 個。`%3F` は名前の一部として最後まで残る。
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext",
+            "What?next",
+            Some("https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt"),
+        ),
+        // 裸の `?` が 1 個。割れるのはそちらだけ。
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext?role=personal",
+            "What?next",
+            Some(
+                "https://contoso-my.sharepoint.com/personal/u/Documents/What%3Fnext/a.txt?role=personal",
+            ),
+        ),
+        // 共有リンクは生格納なので符号化がそのまま残り、`%3F` は名前の一部として読まれる。
+        (
+            "https://contoso.sharepoint.com/:f:/s/Team/A%3FB?e=abcd",
+            "A?B",
+            None,
+        ),
+        // 境界は**最初の**裸の `?`。`?` はクエリの値の中では生のまま置ける（RFC 3986）ので、
+        // 裸の `?` が 2 個ある URL が作れる。末尾から探すと本体側にクエリの前半が残り、
+        // 名前が `My Work?role=personal&note=a` になる。
+        (
+            "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal&note=a?b",
+            "My Work",
+            Some(
+                "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt?role=personal&note=a?b",
+            ),
+        ),
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(vp.file_name().as_deref(), Some(name), "名前: {url}");
+        if let Some(joined) = joined {
+            assert_eq!(vp.join("a.txt").to_canonical_url(), joined, "join: {url}");
+        }
+    }
+
+    // クエリは**表示でも一切書き換えない**。割る順が「host が先・クエリが後」だと、パスを
+    // 持たない URL でクエリの中の `/` が host / path の区切りに使われ、そこから先が
+    // パスセグメントとして復号される——実測で `?a=/x%20y` が `?a=/x y` になっていた。
+    let vp = VirtualPath::from_string("https://contoso.sharepoint.com?a=/x%20y");
+    assert_eq!(
+        vp.address_bar_path(),
+        "https://contoso.sharepoint.com?a=/x%20y",
+        "クエリの中身は復号しない"
+    );
+}
+
+/// クエリ付きのルートを**ルートと判定し続ける**（#1795 で壊さないこと）。
+///
+/// #1788（Dropbox）と違い、OneDrive / SharePoint のルート判定は元から壊れていない——
+/// `is_root_location` は `parent()` に乗り、そちらは `parse_sharepoint_url_parts` /
+/// [`url::Url`] を通るので `path_segments()` がクエリを含まないため。#1164 の転送元ガードが
+/// この判定に乗っているので、名前と `join` を直した副作用で外れないことを縛る。
+#[test]
+fn onedrive_and_sharepoint_roots_stay_roots_with_a_query() {
+    for url in [
+        "https://contoso.sharepoint.com/sites/Team?x=1",
+        "https://contoso-my.sharepoint.com/personal/u/Documents?x=1",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert!(vp.is_root_location(), "ルート判定: {url}");
+        assert!(vp.parent().is_none(), "ルートに親は無い: {url}");
+    }
+    // 判定が常に真になっていないことの対。1 段下はルートではない。
+    for url in [
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Sub?x=1",
+        "https://contoso-my.sharepoint.com/personal/u/Documents/Sub?x=1",
+    ] {
+        assert!(
+            !VirtualPath::from_string(url).is_root_location(),
+            "1 段下はルートではない: {url}"
         );
     }
 }

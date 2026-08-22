@@ -136,7 +136,7 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), AppError> {
 /// # リネーム・削除・転送まで非シェル経路へ落とす話ではない
 ///
 /// それらは実測で 260 超でも通り、落とすと Undo（#563）・上書き確認（#576）・シェル通知を失う。
-/// 詳細は `docs/dev/specs/filesystem/path_handling.md` §4.7。
+/// 詳細は `docs/dev/specs/filesystem/path_handling.md` §4.8。
 pub fn create_dir(path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
     let path_str = path.to_string_lossy();
     validation::validate_dir_path(&path_str)?;
