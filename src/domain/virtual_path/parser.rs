@@ -320,11 +320,26 @@ impl VirtualPath {
         )
     }
 
-    /// https:// URL を (site_url_without_scheme, library_name, item_path) に分割する
+    /// https:// URL を (site_url_without_scheme, library_name, item_segments) に分割する
     /// - site_url: "contoso.sharepoint.com/sites/Team"
     /// - library_name: "Shared Documents" (URLデコード済み)
-    /// - item_path: "Reports/Q1.xlsx" (URLデコード済み、"/" 区切り)
-    pub fn parse_sharepoint_url_parts(url: &str) -> Option<(String, String, String)> {
+    /// - item_segments: `["Reports", "Q1.xlsx"]`（URLデコード済み、**1 セグメント 1 要素**）
+    ///
+    /// # 所在は「セグメント列が正」（#1794）
+    ///
+    /// アイテム側を `/` 連結の 1 本の文字列で返してはいけない。各セグメントは既にデコード
+    /// 済みなので、`a/b` という**1 つの名前**と `a` + `b` の**2 段**が同じ文字列に潰れ、
+    /// 書き戻す [`Self::build_sharepoint_url`] は割り戻せない。実測では
+    /// `…/Shared%20Documents/a%2Fb` が `…/Shared%20Documents/a/b` として格納され、
+    /// `file_name()` が `"b"`、`parent()` が実在しない中間フォルダーになっていた。
+    ///
+    /// library が単一の値として渡るぶん `a%2Fb` のまま保たれていたのが対照で、欠陥が
+    /// 「連結」そのものにあることを示している。#1645（Google Drive のフォルダー名に含まれる
+    /// `/` が階層に化ける）と同型。
+    ///
+    /// 連結表記が要るのは **FS 境界だけ**で、そこは
+    /// [`Self::join_sharepoint_item_path`] / [`Self::split_sharepoint_item_path`] を通す。
+    pub fn parse_sharepoint_url_parts(url: &str) -> Option<(String, String, Vec<String>)> {
         let parsed = url::Url::parse(url).ok()?;
         let host = parsed.host_str()?.to_string();
         let path_segs: Vec<String> = parsed
@@ -342,42 +357,75 @@ impl VirtualPath {
         {
             let site_url = format!("{}/{}/{}", host, path_segs[0], path_segs[1]);
             let library = path_segs.get(2).cloned().unwrap_or_default();
-            let item_path = if path_segs.len() > 3 {
-                path_segs[3..].join("/")
-            } else {
-                String::new()
-            };
-            Some((site_url, library, item_path))
+            let item_segments = path_segs.get(3..).unwrap_or_default().to_vec();
+            Some((site_url, library, item_segments))
         } else if !path_segs.is_empty() {
             let library = path_segs[0].clone();
-            let item_path = if path_segs.len() > 1 {
-                path_segs[1..].join("/")
-            } else {
-                String::new()
-            };
-            Some((host, library, item_path))
+            let item_segments = path_segs[1..].to_vec();
+            Some((host, library, item_segments))
         } else {
             None
         }
     }
 
-    /// (site_url_without_scheme, library, item_path) から https:// URL を組み立てる。
-    /// library と item_path のセグメントはパーセントエンコードされた形で格納する。
+    /// (site_url_without_scheme, library, item_segments) から https:// URL を組み立てる。
+    /// library と各アイテムセグメントはパーセントエンコードされた形で格納する。
     /// - site_url: "host/sites/name" 形式（ホストと構造パスのみ、エンコード不要）
     /// - library: デコード済みライブラリ名（エンコードして格納）
-    /// - item_path: デコード済みアイテムパス（"/" 区切り、各セグメントをエンコードして格納）
-    pub fn build_sharepoint_url(site_url: &str, library: &str, item_path: &str) -> String {
+    /// - item_segments: デコード済みのセグメント列（[`Self::parse_sharepoint_url_parts`] の逆）
+    ///
+    /// セグメント列を受け取るので、名前に含まれる `/` は `%2F` として 1 セグメントの中に
+    /// 収まり、階層に化けない（#1794）。
+    pub fn build_sharepoint_url(site_url: &str, library: &str, item_segments: &[String]) -> String {
         let encoded_library = urlencoding::encode(library).into_owned();
-        if item_path.is_empty() {
+        if item_segments.is_empty() {
             format!("https://{}/{}", site_url, encoded_library)
         } else {
-            let encoded_path = item_path
-                .split('/')
+            let encoded_path = item_segments
+                .iter()
                 .map(|s| urlencoding::encode(s).into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
             format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
         }
+    }
+
+    /// アイテムのセグメント列を、**FS 境界で使う `/` 連結の 1 本の文字列**へ均す（#1794）。
+    ///
+    /// # なぜ境界だけ連結表記なのか
+    ///
+    /// Graph の API パス（`/drives/{id}/root:/{item_path}:`）がそもそも `/` 区切りで、
+    /// セグメント列を受け取る口が無い。
+    ///
+    /// **この連結が情報を落とさないのは、`/` を含む名前が境界の入口で拒否されているから。**
+    /// サーバーが `/` を含む名前を返せないことは根拠にならない——衝突するのは*入力側の綴り*
+    /// であって、`…/a%2Fb` は実在する `a/b` 階層の別名になりうる（PR #1816 レビュー P1）。
+    /// 関門は
+    /// [`reject_name_containing_a_separator`](crate::infrastructure::graph_filesystem::reject_name_containing_a_separator)
+    /// 1 本で、`Ctx` を得る唯一の入口に置いてある。
+    ///
+    /// **ドメイン側（表示・`parent()`・`normalize()`）はセグメント列が正**で、そちらへ
+    /// 連結表記を持ち込んではいけない。
+    ///
+    /// [`Self::split_sharepoint_item_path`] と対。境界の各所で素の `.join("/")` /
+    /// `.split('/')` を書かず、この 1 対を通すことで「どこで連結表記になるか」を数えられる
+    /// 状態に保つ。
+    pub fn join_sharepoint_item_path(item_segments: &[String]) -> String {
+        item_segments.join("/")
+    }
+
+    /// FS 境界の `/` 連結アイテムパスをセグメント列へ戻す
+    /// （[`Self::join_sharepoint_item_path`] の逆、#1794）。
+    ///
+    /// 空セグメントは落とす——`parse_sharepoint_url_parts` が URL のパスから空を落とすのと
+    /// 揃え、`format!("{}/{}", "", name)` のような連結が先頭に空を作っても同じ列になるように
+    /// する。
+    pub fn split_sharepoint_item_path(item_path: &str) -> Vec<String> {
+        item_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect()
     }
 }
 
@@ -710,14 +758,16 @@ fn is_sharepoint_url(s: &str) -> bool {
 
 /// https:// SharePoint URL を VirtualPath::SharePoint に変換する
 fn parse_sharepoint_from_https(url_str: &str) -> VirtualPath {
-    if let Some((site_url, library, item_path)) = VirtualPath::parse_sharepoint_url_parts(url_str) {
+    if let Some((site_url, library, item_segments)) =
+        VirtualPath::parse_sharepoint_url_parts(url_str)
+    {
         if library.is_empty() {
             return VirtualPath::SharePoint {
                 url: url_str.to_string(),
             };
         }
         VirtualPath::SharePoint {
-            url: VirtualPath::build_sharepoint_url(&site_url, &library, &item_path),
+            url: VirtualPath::build_sharepoint_url(&site_url, &library, &item_segments),
         }
     } else {
         VirtualPath::SharePoint {

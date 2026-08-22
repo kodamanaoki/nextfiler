@@ -1895,3 +1895,36 @@ fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {
     let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["ok.txt"]);
 }
+
+/// FS 境界のアイテムパスは **`/` 連結表記**（#1794）。
+///
+/// ドメイン側は「セグメント列が正」だが、Graph の API パス
+/// （`/drives/{id}/root:/{item_path}:`）は `/` 区切りでセグメント列を受け取る口が無い。
+/// そのため境界の 1 対（`join_sharepoint_item_path` / `split_sharepoint_item_path`）で
+/// ここだけ均す——**均すのがここだけであること**を、実際の消費側 2 つで固定する。
+///
+/// `parse_drive_path` が Graph へ渡す値を作り、`build_result_path` が Graph の応答から
+/// 子のパスを組む。両者が同じ URL へ戻らないと、一覧した項目が親と別の場所を指す。
+#[test]
+fn the_fs_boundary_joins_item_segments_with_slashes_and_round_trips() {
+    let stored = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/Q1.xlsx";
+
+    let (site_url, library, item_path) = sharing::parse_drive_path(Path::new(stored));
+    assert_eq!(site_url, "contoso.sharepoint.com/sites/Team");
+    assert_eq!(library, "Shared Documents");
+    assert_eq!(
+        item_path, "Dir/Q1.xlsx",
+        "Graph へ渡す item_path は `/` 連結でデコード済みであること"
+    );
+
+    // `build_result_path` と同じ組み立て（Ctx を作らずに同じ 2 関数を通す）。
+    assert_eq!(
+        VirtualPath::build_sharepoint_url(
+            &site_url,
+            &library,
+            &VirtualPath::split_sharepoint_item_path(&item_path),
+        ),
+        stored,
+        "境界で均した値を書き戻すと元の URL へ戻ること"
+    );
+}

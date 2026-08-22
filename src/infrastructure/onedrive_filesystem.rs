@@ -588,7 +588,7 @@ impl GraphProvider for OneDriveProvider {
 
     // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。
     // impl 側は `async fn` で書けば Send は自動検証され、記述も簡潔になる。
-    async fn resolve_context(
+    async fn resolve_context_impl(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
