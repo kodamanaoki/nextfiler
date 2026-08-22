@@ -206,8 +206,8 @@ fn decompose(location: &VirtualPath) -> (String, Vec<Arc<str>>) {
 /// `gdrive://` でも祖先チェーンが揃っていれば所在は出せるので、見ているのは
 /// 「親が見出しか」だけにする。
 ///
-/// チェーンを API で調達してからここを通し直すのは呼び出し側（[`TagAggregateFileSystem::location_of`]）
-/// の役目で、**この関数は与えられたパスだけを見る**（#1778）。
+/// チェーンを API で調達してからここを通し直すのは [`item_location_or_ask_fs`] の役目で、
+/// **この関数は与えられたパスだけを見る**（#1778）。
 fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
     let parent = vpath.parent()?;
     if is_section_root(&parent) {
@@ -218,6 +218,25 @@ fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
     let location = RelativeLocation::absolute(&root, segments, separator)?;
     let display = parent.address_bar_path();
     (location.display() == display.trim_end_matches(separator)).then_some(location)
+}
+
+/// 1 件ぶんの「場所」。キーだけで出せなければ**出所 FS に祖先を補ってもらう**（#1778）。
+///
+/// フラット ID のクラウド（Google Drive / Box）の付与キーは**その項目自身の不透明 ID**
+/// （#1317）なので、キーだけを遡っても「クラウドドライブ」見出しへ出てしまう。祖先は API を
+/// 引かなければ分からない——その口が [`FileSystem::resolve_virtual_path`] で、ここはその
+/// 戻り値へ**同じ [`item_location_of`] を通す**。所在の導出を 2 通り持たせないのが要点で、
+/// FS ごとに別の組み立てを書くと片方だけ直された形で綴りが割れる（#1645 / #1757）。
+///
+/// 補完は**キーだけでは出せなかったときにだけ**要求する。1 件につき往復が増える（Box は深さに
+/// 依らず 1 回、Google Drive は段の数だけ＝祖先キャッシュで共有）ので、祖先が揃っているパスに
+/// まで撃たない。補えない FS では素通しの既定実装が同じ値を返すため、もう一度 `None` になって
+/// 空欄のままになる。
+fn item_location_or_ask_fs(
+    fs: &Arc<dyn FileSystem>,
+    vpath: &VirtualPath,
+) -> Option<RelativeLocation> {
+    item_location_of(vpath).or_else(|| item_location_of(&fs.resolve_virtual_path(vpath.clone())))
 }
 
 /// 1 つのタグに付いたアイテムを、あらゆる場所から集めて見せる読み取り専用の疑似 FS。
@@ -297,16 +316,16 @@ impl TagAggregateFileSystem {
         let fs = self.resolver.resolve_location(&vpath).ok()?;
         let resolved = fs.get_item(&vpath.fs_boundary_path()).ok()?;
 
-        // 行が持つパスは**付与キーそのもの**にする（`pinned://` と同じ規約）。
+        // 行が持つパスは**付与キーそのもの**にする（`pinned://` と同じ規約）。ローカルは実体の
+        // 絶対パスにして、ダブルクリック・転送・ロール解決が通常のローカル項目と同じ経路で動く
+        // ようにする。それ以外は round-trip 可能な正規 URL のまま（`to_path_buf()` は
+        // GD / Box で ID に潰れて情報を失う）。
         //
         // **所在のために補完したチェーン（#1778）をここへ載せてはいけない。** 合成一覧の
         // 同一性キーは行のパスから導かれる（`child_location_of` が `from_string` する）ので、
         // `gdrive://{id}` が `gdrive://root:Google%20Drive/…/{id}:報告書` に変わると付与表の
         // キーと一致しなくなり、集約ビュー上のバッジとタグ解除が黙って外れる。所在は
         // 表示専用の `relative_dir` に閉じる。
-        // ローカルは実体の絶対パスにして、ダブルクリック・転送・ロール解決が通常のローカル
-        // 項目と同じ経路で動くようにする。それ以外は round-trip 可能な正規 URL のまま
-        // （`to_path_buf()` は GD / Box で ID に潰れて情報を失う）。
         let item_path = match &vpath {
             VirtualPath::Physical(p) => p.clone(),
             _ => PathBuf::from(vpath.to_canonical_url()),
@@ -323,32 +342,8 @@ impl TagAggregateFileSystem {
                 resolved.attributes,
             )
             .with_created(resolved.created)
-            .with_relative_dir(self.location_of(&fs, &vpath)),
+            .with_relative_dir(item_location_or_ask_fs(&fs, &vpath)),
         )
-    }
-
-    /// 1 件ぶんの「場所」（#1303 / #1318 / #1778）。出せないものは `None`。
-    ///
-    /// # 付与キーが祖先を持たない FS では FS に補ってもらう（#1778）
-    ///
-    /// フラット ID のクラウド（Google Drive / Box）の付与キーは**その項目自身の不透明 ID**
-    /// （#1317）なので、キーだけを遡っても「クラウドドライブ」見出しへ出てしまう。祖先は
-    /// API を引かなければ分からない——それを引く口が
-    /// [`FileSystem::resolve_virtual_path`] で、ここはその戻り値へ**同じ
-    /// [`item_location_of`] を通す**。所在の導出を 2 通り持たせないのが要点で、片方だけ
-    /// 直す形にすると FS ごとに綴りが割れる（#1645 / #1757）。
-    ///
-    /// 補完は**キーだけでは出せなかったときにだけ**要求する。1 件につき往復が増える
-    /// （Box は深さに依らず 1 回、Google Drive は段の数だけ＝祖先キャッシュで共有）ので、
-    /// 祖先が揃っているパスにまで撃たない。補えない FS では素通しの既定実装が同じ値を
-    /// 返すため、もう一度 `None` になって空欄のままになる。
-    fn location_of(
-        &self,
-        fs: &Arc<dyn FileSystem>,
-        vpath: &VirtualPath,
-    ) -> Option<RelativeLocation> {
-        item_location_of(vpath)
-            .or_else(|| item_location_of(&fs.resolve_virtual_path(vpath.clone())))
     }
 }
 

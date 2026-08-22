@@ -488,8 +488,60 @@ fn test_resolve_virtual_path_stops_on_a_cyclic_parent() {
     }
 }
 
-/// 親を 1 つも持たない項目（「共有アイテム」に置かれたもの・Drive のルート）は、自分 1 段が
-/// **完全なチェーン**なのでそのまま返す（#1778）。所在が出ないのは正しい。
+/// `parents` が返す**ルートの実 id** は `("root", "Google Drive")` へ揃える（#1778）。
+///
+/// Drive が返すのは `root` エイリアスではなく実 id なので、そのまま載せると頭が
+/// `(0AJ…, "マイドライブ")` になる。ツリーから降りて着いた同じ場所の頭は
+/// `("root", "Google Drive")` なので、**同じ場所の綴りが 2 通り**になってアドレス欄・
+/// パンくず・「場所」列が経路で食い違う（#1779 と同型）。
+#[test]
+fn test_resolve_virtual_path_normalizes_the_real_root_id() {
+    let mut server = Server::new();
+    let _leaf = server
+        .mock("GET", Matcher::Regex(r"^/files/leaf".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"leaf","name":"a.txt","mimeType":"text/plain","parents":["0AJreal"]}"#)
+        .create();
+    let _root_folder = server
+        .mock("GET", Matcher::Regex(r"^/files/0AJreal".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .create();
+    // `fileId=root` はエイリアス。ここで実 id が分かる（アカウントごとに不変）。
+    let _root_alias = server
+        .mock("GET", Matcher::Regex(r"^/files/root".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("leaf".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(
+                segments,
+                vec![
+                    ("root".to_string(), "Google Drive".to_string()),
+                    ("leaf".to_string(), "a.txt".to_string()),
+                ]
+            );
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+}
+
+/// 親を 1 つも持たない項目（「共有アイテム」に置かれたもの）は、自分 1 段が**完全なチェーン**
+/// なのでそのまま返す（#1778）。所在が出ないのは正しい。
+///
+/// **ルートの実 id と照らして違うことを確かめてから**そのまま返す——「親が無い」だけで
+/// ルート扱いにすると、共有された項目がアカウントのルート直下に置かれているように見える。
 #[test]
 fn test_resolve_virtual_path_accepts_a_parentless_item() {
     let mut server = Server::new();
@@ -497,6 +549,13 @@ fn test_resolve_virtual_path_accepts_a_parentless_item() {
         .mock("GET", Matcher::Regex(r"^/files/orphan".to_string()))
         .with_status(200)
         .with_body(r#"{"id":"orphan","name":"共有された.txt","mimeType":"text/plain"}"#)
+        .create();
+    let _root_alias = server
+        .mock("GET", Matcher::Regex(r"^/files/root".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
         .create();
 
     let fs = create_test_fs(&server.url());

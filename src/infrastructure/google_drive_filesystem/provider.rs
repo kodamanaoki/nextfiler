@@ -138,6 +138,9 @@ pub struct GoogleDriveProvider {
     /// 覚えるのは**祖先フォルダーだけ**で、補完の起点になった項目自身は入れない（1 回しか
     /// 使わないうえ、ファイルの改名を引きずる意味が無い）。
     ancestors: RwLock<HashMap<String, CachedAncestor>>,
+    /// このアカウントのルートフォルダーの**実 id**（#1778）。アカウントごとに不変なので
+    /// 寿命を付けない。取得できていなければ `None`。
+    real_root: RwLock<Option<String>>,
 }
 
 /// 祖先 1 件の覚え書き。`fetched` は [`ANCESTOR_CACHE_TTL`] の判定に使う。
@@ -193,12 +196,63 @@ impl GoogleDriveProvider {
         let hit = cache.get(id)?;
         (hit.fetched.elapsed() < ANCESTOR_CACHE_TTL).then(|| hit.clone())
     }
+
+    /// 遡り着いた**親を持たない段**が、このアカウントのルートなら綴りをアプリ側へ揃える
+    /// （#1778）。`chain` は遡り順（末尾が最上段）で受け取り、その場で書き換える。
+    ///
+    /// # なぜ要るか
+    ///
+    /// Drive の `parents` が返すのは `root` エイリアスではなく**ルートの実 id** なので、
+    /// そのまま載せると頭が `(0AJ…, "マイドライブ")` になる。ところがツリーから降りて着いた
+    /// 同じ場所の頭は `("root", "Google Drive")`——**同じ場所の綴りが 2 通り**になり、
+    /// アドレス欄・パンくず・「場所」列が経路によって食い違う（#1779 と同型）。
+    ///
+    /// ルートの実 id は `files.get?fileId=root` の 1 往復で分かり、アカウントごとに不変なので
+    /// 一度引けば以後は要らない。**引けなければ何もしない**——そのときの綴りは Drive 自身が
+    /// 名乗る名前で、少なくとも嘘ではない。
+    fn normalize_root_segment(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        chain: &mut [(String, String)],
+    ) {
+        let Some((top_id, top_name)) = chain.last_mut() else {
+            return;
+        };
+        let Some(real_root) = self.real_root_id(fs) else {
+            return;
+        };
+        if *top_id == real_root {
+            *top_id = ROOT_ID.to_string();
+            *top_name = "Google Drive".to_string();
+        }
+    }
+
+    /// このアカウントのルートフォルダーの実 id。取れなければ `None`。
+    fn real_root_id(&self, fs: &RestCloudFileSystem<Self>) -> Option<String> {
+        if let Ok(cached) = self.real_root.read()
+            && let Some(id) = cached.as_ref()
+        {
+            return Some(id.clone());
+        }
+        let file = block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            fetch_drive_file(&http, ROOT_ID, "id,name,mimeType").await
+        })
+        .ok()
+        .and_then(|r| r.ok())?;
+        if let Ok(mut slot) = self.real_root.write() {
+            *slot = Some(file.id.clone());
+        }
+        Some(file.id)
+    }
 }
 
 impl CloudProvider for GoogleDriveProvider {
     fn create() -> Self {
         GoogleDriveProvider {
             ancestors: RwLock::new(HashMap::new()),
+            real_root: RwLock::new(None),
         }
     }
 
@@ -636,9 +690,12 @@ impl CloudProvider for GoogleDriveProvider {
     /// 遡って組んだ表示とアドレス欄を突き合わせるだけなので、頭が欠けたチェーンでも一致して
     /// しまい、上の階層が消えた所在がそのまま画面に出る。
     ///
-    /// 親を 1 つも持たない項目（Drive のルート・「共有アイテム」に置かれたもの）は、それが
-    /// **完全なチェーン**なので自分 1 段で返す。所在が出ないのは正しい（実体のある置き場所が
-    /// 無い）。
+    /// 親を 1 つも持たない段に着いたら、そこで**完全なチェーン**とみなす。それがアカウントの
+    /// ルートなら綴りを `("root", "Google Drive")` へ揃え（[`normalize_root_segment`]）、
+    /// 「共有アイテム」の孤児ならそのまま返す（後者は自分 1 段なので所在は出ない——実体のある
+    /// 置き場所が無いのだから正しい）。
+    ///
+    /// [`normalize_root_segment`]: GoogleDriveProvider::normalize_root_segment
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
@@ -665,6 +722,8 @@ impl CloudProvider for GoogleDriveProvider {
 
         for _ in 0..MAX_ANCESTOR_HOPS {
             let Some(parent_id) = next else {
+                // 親を持たない段に着いた＝ルートか「共有アイテム」の孤児。前者なら綴りを揃える。
+                self.normalize_root_segment(fs, &mut chain);
                 chain.reverse();
                 return VirtualPath::GoogleDrive { segments: chain };
             };

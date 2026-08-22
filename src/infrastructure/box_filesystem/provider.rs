@@ -684,11 +684,13 @@ impl CloudProvider for BoxProvider {
     /// タグの主対象はファイル（`box://{id}` が付与キー）なので、それでは所在が埋まらない。
     /// 種別に依らず引ける [`fetch_entry`]（`/folders` → 404 → `/files`）へ寄せる。
     ///
-    /// # 深さに依らず 1 往復
+    /// # 深さに依らず 1 回の取得
     ///
     /// `path_collection` がルートから直接の親までを 1 応答で返す。段ごとに親を引き直す
-    /// Google Drive 側と違い、往復はここだけで閉じる（検索の所在組み立て
-    /// [`search_relative_dir`] が使っているのと同じ材料）。
+    /// Google Drive 側と違い、取得はここだけで閉じる（検索の所在組み立て
+    /// [`search_relative_dir`] が使っているのと同じ材料）。ただし [`fetch_entry`] は種別を
+    /// 判別できないぶん `/folders` → 404 → `/files` と最大 2 リクエスト撃つので、**ファイルでは
+    /// HTTP は 2 回**になる（深さには依らない）。
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
