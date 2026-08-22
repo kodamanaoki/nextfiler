@@ -385,7 +385,8 @@ impl VirtualPathDisplay for VirtualPath {
                 //
                 // 復号で失うものも無い。共有リンクの末尾は不透明なトークン（`Ec12345`）で、
                 // 人間可読なフォルダー名ではないため、読みやすさの目的がそもそも無い。
-                if Self::is_sharepoint_sharing_url(url) {
+                // 判定は `parent()` / `normalize()` と同じ合流点の述語 1 本（#1796）。
+                if self.is_opaque_sharing_location() {
                     return url.clone();
                 }
                 super::url_normalizer::decode_https_url_path_for_display(url)
