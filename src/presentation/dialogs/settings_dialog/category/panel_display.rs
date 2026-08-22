@@ -26,6 +26,41 @@ pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 409;
 pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 
+// 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
+// 見る。** 座標を両方へ書いていたため、#1505 で 2 行足したときに `reposition` 側が旧座標のまま
+// 取り残された（DPI 変更でパネルが崩れる）——レビュー指摘。`panel_theme.rs` と同じ流儀。
+const ROW_DUAL_PANE: (i32, i32, i32, i32) = (16, 16, 220, 24);
+const ROW_TREE_VIEW: (i32, i32, i32, i32) = (16, 48, 220, 24);
+const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 80, 300, 24);
+const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
+const ROW_DIM_INACTIVE_PANE: (i32, i32, i32, i32) = (16, 144, 300, 24);
+const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 184, 300, 20);
+const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 208, 300, 24);
+const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 236, 300, 24);
+const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 268, 420, 24);
+const ROW_NATURAL_SORT: (i32, i32, i32, i32) = (16, 308, 360, 24);
+const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 340, 420, 24);
+const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 372, 420, 24);
+
+/// 生成順に並べた行の矩形。`reposition` が [`DisplayPanel::controls_in_row_order`] と
+/// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
+///
+/// 件数は `DISPLAY_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
+const ROWS: [(i32, i32, i32, i32); 12] = [
+    ROW_DUAL_PANE,
+    ROW_TREE_VIEW,
+    ROW_TOOLBAR,
+    ROW_STATUS_BAR,
+    ROW_DIM_INACTIVE_PANE,
+    ROW_NEW_TAB_LABEL,
+    ROW_NEW_TAB_CURRENT,
+    ROW_NEW_TAB_HOME,
+    ROW_NEW_TAB_FIND_EXISTING,
+    ROW_NATURAL_SORT,
+    ROW_FILTER_CLEAR_ON_GO_UP,
+    ROW_BLANK_DBLCLICK_GO_UP,
+];
+
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -83,7 +118,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-dual-pane"))
         .style(check_style)
-        .rect(16, 16, 220, 24)
+        .rect(
+            ROW_DUAL_PANE.0,
+            ROW_DUAL_PANE.1,
+            ROW_DUAL_PANE.2,
+            ROW_DUAL_PANE.3,
+        )
         .id(ID_CHECK_DUAL_PANE)
         .build()?;
 
@@ -91,7 +131,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-tree-view"))
         .style(check_style)
-        .rect(16, 48, 220, 24)
+        .rect(
+            ROW_TREE_VIEW.0,
+            ROW_TREE_VIEW.1,
+            ROW_TREE_VIEW.2,
+            ROW_TREE_VIEW.3,
+        )
         .id(ID_CHECK_TREE_VIEW)
         .build()?;
 
@@ -103,7 +148,7 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-toolbar"))
         .style(check_style)
-        .rect(16, 80, 300, 24)
+        .rect(ROW_TOOLBAR.0, ROW_TOOLBAR.1, ROW_TOOLBAR.2, ROW_TOOLBAR.3)
         .id(ID_CHECK_TOOLBAR)
         .build()?;
 
@@ -111,7 +156,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-status-bar"))
         .style(check_style)
-        .rect(16, 112, 300, 24)
+        .rect(
+            ROW_STATUS_BAR.0,
+            ROW_STATUS_BAR.1,
+            ROW_STATUS_BAR.2,
+            ROW_STATUS_BAR.3,
+        )
         .id(ID_CHECK_STATUS_BAR)
         .build()?;
 
@@ -122,7 +172,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-dim-inactive-pane"))
         .style(check_style)
-        .rect(16, 144, 300, 24)
+        .rect(
+            ROW_DIM_INACTIVE_PANE.0,
+            ROW_DIM_INACTIVE_PANE.1,
+            ROW_DIM_INACTIVE_PANE.2,
+            ROW_DIM_INACTIVE_PANE.3,
+        )
         .id(ID_CHECK_DIM_INACTIVE_PANE)
         .build()?;
 
@@ -130,7 +185,12 @@ pub fn create(
     let new_tab_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-display-new-tab-label"))
         .style(WS_CHILD | WS_VISIBLE)
-        .rect(16, 184, 300, 20)
+        .rect(
+            ROW_NEW_TAB_LABEL.0,
+            ROW_NEW_TAB_LABEL.1,
+            ROW_NEW_TAB_LABEL.2,
+            ROW_NEW_TAB_LABEL.3,
+        )
         .id(ID_LABEL_NEW_TAB)
         .build()?;
 
@@ -138,7 +198,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-current"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 208, 300, 24)
+        .rect(
+            ROW_NEW_TAB_CURRENT.0,
+            ROW_NEW_TAB_CURRENT.1,
+            ROW_NEW_TAB_CURRENT.2,
+            ROW_NEW_TAB_CURRENT.3,
+        )
         .id(ID_RADIO_NEW_TAB_CURRENT)
         .build()?;
 
@@ -147,7 +212,12 @@ pub fn create(
         .text(&crate::fl!("settings-display-new-tab-home"))
         .group_member(GroupMember::Radio)
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
-        .rect(16, 236, 300, 24)
+        .rect(
+            ROW_NEW_TAB_HOME.0,
+            ROW_NEW_TAB_HOME.1,
+            ROW_NEW_TAB_HOME.2,
+            ROW_NEW_TAB_HOME.3,
+        )
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
@@ -158,7 +228,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-new-tab-find-existing"))
         .style(check_style)
-        .rect(16, 268, 420, 24)
+        .rect(
+            ROW_NEW_TAB_FIND_EXISTING.0,
+            ROW_NEW_TAB_FIND_EXISTING.1,
+            ROW_NEW_TAB_FIND_EXISTING.2,
+            ROW_NEW_TAB_FIND_EXISTING.3,
+        )
         .id(ID_CHECK_NEW_TAB_FIND_EXISTING)
         .build()?;
 
@@ -167,7 +242,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-natural-sort"))
         .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
-        .rect(16, 308, 360, 24)
+        .rect(
+            ROW_NATURAL_SORT.0,
+            ROW_NATURAL_SORT.1,
+            ROW_NATURAL_SORT.2,
+            ROW_NATURAL_SORT.3,
+        )
         .id(ID_CHECK_NATURAL_SORT)
         .build()?;
 
@@ -177,7 +257,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-filter-clear-on-go-up"))
         .style(check_style)
-        .rect(16, 340, 420, 24)
+        .rect(
+            ROW_FILTER_CLEAR_ON_GO_UP.0,
+            ROW_FILTER_CLEAR_ON_GO_UP.1,
+            ROW_FILTER_CLEAR_ON_GO_UP.2,
+            ROW_FILTER_CLEAR_ON_GO_UP.3,
+        )
         .id(ID_CHECK_FILTER_CLEAR_ON_GO_UP)
         .build()?;
 
@@ -186,7 +271,12 @@ pub fn create(
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-blank-dblclick-go-up"))
         .style(check_style)
-        .rect(16, 372, 420, 24)
+        .rect(
+            ROW_BLANK_DBLCLICK_GO_UP.0,
+            ROW_BLANK_DBLCLICK_GO_UP.1,
+            ROW_BLANK_DBLCLICK_GO_UP.2,
+            ROW_BLANK_DBLCLICK_GO_UP.3,
+        )
         .id(ID_CHECK_BLANK_DBLCLICK_GO_UP)
         .build()?;
 
@@ -330,6 +420,27 @@ pub fn create(
 }
 
 impl DisplayPanel {
+    /// `ROWS` と 1:1 で対応する、生成順のコントロール。
+    ///
+    /// 長さを `ROWS` と同じ 12 に固定してあるので、行を足して片方だけ直すとコンパイルが
+    /// 通らない（`zip` で組むと末尾が黙って落ちる）。
+    fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
+        [
+            self.dual_pane,
+            self.tree_view,
+            self.toolbar,
+            self.status_bar,
+            self.dim_inactive_pane,
+            self.new_tab_label,
+            self.new_tab_current,
+            self.new_tab_home,
+            self.new_tab_find_existing,
+            self.natural_sort,
+            self.filter_clear_on_go_up,
+            self.blank_dblclick_go_up,
+        ]
+    }
+
     fn is_checked(hwnd: HWND) -> bool {
         let r =
             unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
@@ -378,25 +489,16 @@ impl SettingsPanel for DisplayPanel {
     fn reposition(&self, dpi: u32) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
         unsafe {
-            for (hwnd, y, w, h) in [
-                (self.dual_pane, 16, 220, 24),
-                (self.tree_view, 48, 220, 24),
-                (self.dim_inactive_pane, 80, 300, 24),
-                (self.new_tab_label, 120, 300, 20),
-                (self.new_tab_current, 144, 300, 24),
-                (self.new_tab_home, 172, 300, 24),
-                (self.new_tab_find_existing, 204, 420, 24),
-                (self.natural_sort, 244, 360, 24),
-                (self.filter_clear_on_go_up, 276, 420, 24),
-                (self.blank_dblclick_go_up, 308, 420, 24),
-            ] {
+            // 座標は `create` と同じ表（`ROWS`）から引く。ここへ数値を書き写すと、行を足した
+            // 人が片方だけ直して DPI 変更でパネルが崩れる（#1505 のレビュー指摘）。
+            for (hwnd, r) in self.controls_in_row_order().into_iter().zip(ROWS) {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    s(16, dpi),
-                    s(y, dpi),
-                    s(w, dpi),
-                    s(h, dpi),
+                    s(r.0, dpi),
+                    s(r.1, dpi),
+                    s(r.2, dpi),
+                    s(r.3, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -456,6 +558,39 @@ mod tests {
     use super::*;
     use crate::domain::config::{FilterConfig, NavigationConfig, PaneConfig};
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
+
+    /// 行が重ならず、生成順どおりに上から下へ積まれ、パネルの中に収まること（#1505）。
+    ///
+    /// 生成順はそのまま Tab 順（メインループに `IsDialogMessage` が無く、順序は z オーダー）
+    /// なので、**y が単調増加でないと Tab が画面を上下に飛ぶ**。行を差し込んだのに以降を
+    /// 下げ忘れる／下げ幅を間違える、をここで落とす。件数を `DISPLAY_IDS` と突き合わせるので、
+    /// コントロールを足して `ROWS` へ載せ忘れても落ちる。
+    #[test]
+    fn the_rows_stack_without_overlapping_inside_the_panel() {
+        use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
+
+        assert_eq!(
+            ROWS.len(),
+            DISPLAY_IDS.len(),
+            "行の表とフォント適用の対象が食い違っている（コントロールを足して片方へ載せ忘れた）"
+        );
+
+        let mut previous_bottom = 0;
+        for (index, &(x, y, width, height)) in ROWS.iter().enumerate() {
+            assert_eq!(x, 16, "行 {index}: 左端は揃える");
+            assert!(width > 0 && height > 0, "行 {index}: 大きさが 0");
+            assert!(
+                y >= previous_bottom,
+                "行 {index}: y={y} が直前の行の下端 {previous_bottom} と重なる（生成順＝Tab 順なので、\
+                 差し込んだら以降を下げること）"
+            );
+            previous_bottom = y + height;
+        }
+        assert!(
+            previous_bottom <= BUTTON_AREA_TOP,
+            "最下端 {previous_bottom} がパネルの高さ {BUTTON_AREA_TOP} を超えている"
+        );
+    }
 
     /// #1681: パネル内のコントロールが Tab 巡回に入り、ラジオは矢印キーで群内に閉じる。
     ///

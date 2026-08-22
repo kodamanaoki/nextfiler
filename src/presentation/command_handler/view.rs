@@ -312,16 +312,26 @@ impl ViewHandler {
     /// フォーカスは自動では移らず、見えない窓がキー入力を受け取り続ける（`TabCycle` からは
     /// 抜けているので `Tab` でも出られない）。パレットや `[keybindings]` から隠したときは
     /// フォーカスが帯に無いのが普通なので、**乗っているときだけ**戻す。
+    ///
+    /// **見る窓は隠す窓と同じ集合**（[`MainWindowLayout::band_windows`]）。DriveBar は帯の
+    /// 兄弟で、クリックすると自分へ `SetFocus` する（`drive_bar/event_handler.rs`）ので、
+    /// 帯本体だけを照合すると「DriveBar を触ってから隠した」ときに救出が漏れる（レビュー指摘）。
+    /// 2 つの集合を別々に書かないことで、片方だけ増える事故を消してある。
     fn rescue_focus_from_hidden_bar(state: &WindowState) {
+        use crate::presentation::windows::main_window_layout::MainWindowLayout;
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
         let focus = unsafe { GetFocus() };
-        let on_bar = state
-            .ui
-            .ui_components
-            .toolbar
-            .as_ref()
-            .is_some_and(|tb| tb.get_handle() == focus);
+        if focus.is_invalid() {
+            // このスレッドにフォーカスが無い（別アプリが前面）。戻す先も無い。
+            return;
+        }
+        let on_bar = state.ui.ui_components.toolbar.as_ref().is_some_and(|tb| {
+            MainWindowLayout::band_windows(tb.as_ref())
+                .into_iter()
+                .flatten()
+                .any(|h| h == focus)
+        });
         if on_bar {
             LayoutController::restore_active_pane_focus(state);
         }

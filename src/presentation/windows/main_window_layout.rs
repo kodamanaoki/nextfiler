@@ -215,7 +215,7 @@ impl MainWindowLayout {
     /// 理由——委譲自体が実装側（本番とモックの両方）へ写ると、呼び出し側で落とせなくなる。
     /// 代わりにここを名前のある関数にして、**両方が対象に入っていること**を
     /// `the_band_hides_the_drive_bar_too` が押さえる。
-    fn band_windows(tb: &dyn ToolbarOperation) -> [Option<HWND>; 2] {
+    pub(crate) fn band_windows(tb: &dyn ToolbarOperation) -> [Option<HWND>; 2] {
         [
             Some(tb.get_handle()),
             tb.get_drive_bar().map(|db| db.get_handle()),
