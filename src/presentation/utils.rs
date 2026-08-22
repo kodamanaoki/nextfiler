@@ -436,7 +436,9 @@ fn presence_from_error(code: u32) -> PathPresence {
 /// フォルダーから飛ばされては困る。通信断（`Io` / 各サービスのエラー文字列）も同じ。
 pub fn presence_from_app_error(err: &crate::domain::error::AppError) -> PathPresence {
     use crate::domain::error::AppError;
-    match err {
+    // 「解決を経ずに掴んでいた」という包み（#1802）は素性であって理由ではない。剥がしてから
+    // 振り分けないと、同じ失敗がタブ経由のときだけ「判定不能」に化ける。
+    match err.root_cause() {
         AppError::PathNotFound(_) => PathPresence::Missing,
         _ => PathPresence::Unknown,
     }
@@ -658,6 +660,29 @@ mod tests {
             assert_eq!(presence_from_app_error(e), PathPresence::Unknown, "{e:?}");
             assert!(!presence_from_app_error(e).is_missing(), "{e:?}");
         }
+    }
+
+    /// 「解決を経ずに掴んでいた」包み（#1802）は素性であって理由ではない。剥がしてから
+    /// 振り分けないと、**同じ失敗がタブ経由のときだけ別の分岐へ行く**——`PathNotFound` が
+    /// 「判定不能」に化けて祖先へのフォールバックが効かなくなる側と、未ログインが「消えた」に
+    /// 化けて表示中フォルダーから飛ばされる側の、両方が起こりうる。
+    #[test]
+    fn presence_from_app_error_looks_through_the_unresolved_wrapper() {
+        use crate::domain::error::AppError;
+        use std::sync::Arc;
+
+        assert_eq!(
+            presence_from_app_error(&AppError::Unresolved(Arc::new(AppError::PathNotFound(
+                "gdrive://id3".into()
+            )))),
+            PathPresence::Missing
+        );
+        assert_eq!(
+            presence_from_app_error(&AppError::Unresolved(Arc::new(AppError::DropboxError(
+                "Dropbox is not configured or not logged in".into()
+            )))),
+            PathPresence::Unknown
+        );
     }
 
     /// 途中に `.` を挟んだ実在パスを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。

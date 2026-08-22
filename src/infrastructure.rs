@@ -85,6 +85,7 @@ pub mod temp_spill;
 pub mod terminal_launch;
 pub mod thumbnail;
 pub(crate) mod transfer_utils;
+pub mod unresolved_filesystem;
 pub(crate) mod upload_config;
 pub mod user_command_launch;
 pub mod viewer_launch;

@@ -52,6 +52,7 @@ NextFiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `SmbConnectionError` | `message: ErrorDetail, win32_code: Option<u32>` | SMB 接続失敗（Win32 エラーコード付き） |
 | `SmbAuthError` | `server: String` | SMB 認証失敗 |
 | `SmbTimeout` | `server: String` | SMB 接続タイムアウト |
+| `Unresolved(Arc<AppError>)` | 解決が失敗した理由 | その場所の `FileSystem` をまだ解決できていない（#1802）。前回終了時に開いていたクラウド／接続型のタブを、ログイン・接続の前に復元したときに出る。**唯一の生成元は `UnresolvedFileSystem`** |
 
 各バリアントは `error.rs` の 3 メソッドを**唯一の写像源**として振る舞いが決まる。通知側
 （`ErrorPresenter`）はこれらを再列挙しない。
@@ -59,6 +60,17 @@ NextFiler のエラー処理は、`AppError` を中心とした型安全な設�
 - `message_key()` — Fluent i18n キーへの写像
 - `message_args()` — メッセージへ差し込む名前付き引数（`{$message}` / `{$name}` / `{$service}` / `{$server}` / `{$scheme}`）。値は `ErrorDetail` で、**解決は表示時**
 - `severity()` — 深刻度（`Notice` / `Recoverable` / `Blocking`）。通知経路（トースト / ダイアログ）の選択基準
+
+### 包みは剥がしてから振り分ける（#1802）
+
+`Unresolved` は「解決を経ずに掴んでいた」という**素性**を運ぶだけの包みで、利用者から見た
+振る舞いは内側と同じ——上の 3 メソッドはすべて内側へ委譲する。同じ場所をアドレス欄へ直接
+打ったときと文言が変わると、「タブから開いたときだけ違うことを言う」という #1802 そのものを
+新しく作ることになる。
+
+**バリアントで振り分ける判定は `AppError::root_cause()` を通すこと。** 素通しにすると、同じ
+失敗がタブ経由のときだけ別の分岐へ行く（`presence_from_app_error` が実例で、包んだままだと
+「確かに無い」が「判定不能」に化けて祖先へのフォールバックが効かなくなる）。
 
 ---
 

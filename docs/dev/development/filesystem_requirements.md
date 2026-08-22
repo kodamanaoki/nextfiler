@@ -173,6 +173,13 @@ FS は 0 を入れる。**FS 固有のフラグを生で載せてはならない
     足して回らないこと** — 許可リストは次のサービスで必ず取りこぼす。
 - `parent(path)` / `canonicalize_path(path)` / `resolve_canonical_path(path)` /
   `resolve_virtual_path(path)` — 必要に応じて。
+- `unresolved_cause()` — **新しい FS は実装しない**（既定 `None`）。実装するのは
+  `UnresolvedFileSystem` だけで、「まだ解決できていない場所」の埋め草であることを名乗る
+  （#1802）。タブは必ず何らかの `FileSystem` を持つため、ログイン・接続の前に復元された
+  クラウド／接続型のタブを**ローカル FS で埋めていた**のが元の欠陥——そのタブだけ名前が
+  境界パスの綴りになり、列挙・転送は URL をローカルパスとして受けて「無効なファイル名です」に
+  なる。`Navigator::prepare_refresh` はこれを唯一の根拠に FS を引き直すので、ログイン後は
+  タブ切替・再列挙で復帰する。
 
 ### 3.3 ケイパビリティ・アクセサ（既定 `None` ＝ 非対応）
 
