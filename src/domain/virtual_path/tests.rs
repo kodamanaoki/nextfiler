@@ -2778,6 +2778,71 @@ fn test_is_sharepoint_sharing_url_false_cases() {
     }
 }
 
+/// **短縮リンクはホストで判定する**（PR #1814 レビュー P2）。
+///
+/// `1drv.ms` は OneDrive / SharePoint の**項目名として実在しうる綴り**なので、部分文字列で
+/// 拾うと通常のフォルダーが共有リンク扱いになる。実測では `parent()` が `None`・
+/// `is_root_location()` が真になり、パンくずが途中で切れて「上へ」が消え、#1164 の転送元
+/// ルートガードにも掛かっていた。
+///
+/// 構造マーカー側（`/:f:/s/`）に同じ穴は無い——`:` は項目名に使えない文字なので、名前と
+/// 衝突しない。ここで縛るのはホスト判定の側だけ。
+#[test]
+fn only_the_1drv_ms_host_is_a_short_sharing_link() {
+    for url in [
+        "https://1drv.ms/f/s!abcd?e=xyz",
+        "https://1drv.ms/f/c/abc123def456",
+        // ホストの大小は URL の規約どおり無視する。
+        "https://1DRV.MS/f/s!abcd",
+    ] {
+        assert!(
+            VirtualPath::is_onedrive_short_link(url),
+            "短縮リンク: {url}"
+        );
+        assert!(
+            VirtualPath::is_sharepoint_sharing_url(url),
+            "共有リンク: {url}"
+        );
+    }
+
+    for url in [
+        // `1drv.ms` という名前のフォルダー。ここが本来の欠陥。
+        "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms/Sub",
+        "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms",
+        "https://contoso.sharepoint.com/sites/Team/Docs/1drv.ms/Sub",
+        // クエリの値に出てくる場合も同じ。
+        "https://contoso-my.sharepoint.com/personal/u/Documents/Sub?src=1drv.ms",
+        // 別ホストのサブドメイン・接尾辞は短縮リンクではない。
+        "https://evil.example.com/1drv.ms/x",
+        "https://not1drv.ms/f/abc",
+    ] {
+        assert!(
+            !VirtualPath::is_onedrive_short_link(url),
+            "短縮リンクではない: {url}"
+        );
+        assert!(
+            !VirtualPath::is_sharepoint_sharing_url(url),
+            "共有リンクではない: {url}"
+        );
+    }
+
+    // **動詞まで見て初めて欠陥が閉じたと言える。** 述語だけ直して合流点の挙動を見ないと、
+    // `parent()` / `is_root_location()` の取り違えを取りこぼす。
+    let named = VirtualPath::from_string(
+        "https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms/Sub",
+    );
+    assert!(!named.is_opaque_sharing_location());
+    assert_eq!(
+        named.parent().map(|p| p.to_canonical_url()),
+        Some("https://contoso-my.sharepoint.com/personal/u/Documents/1drv.ms".to_string()),
+        "`1drv.ms` という名前のフォルダーの親は従来どおり 1 段上"
+    );
+    assert!(
+        !named.is_root_location(),
+        "通常の項目がルート扱い（＝転送元ガードの対象）になってはいけない"
+    );
+}
+
 #[test]
 fn test_from_string_sharing_link_various_prefixes_stored_as_is() {
     // 各種プレフィックスの共有リンクは正規化をスキップしてそのまま格納される

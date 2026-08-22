@@ -7,6 +7,7 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
@@ -135,9 +136,15 @@ fn parse_onedrive_path_impl(path: &Path) -> (String, String) {
 }
 
 /// 共有リンクかどうかを判定する。
+///
+/// この判定は `list_directory` の振り分け（`/shares/{id}` 経路）・`resolve_canonical_path`・
+/// `supports_search` を決めるので、**ドメインの [`VirtualPath::is_sharepoint_sharing_url`] と
+/// 同じ綴りを共有リンクと呼ばなければならない**。短縮リンクの判定を分けて持つと、ドメインが
+/// 「通常の項目」と読む URL を FS が `/shares/` へ投げる食い違いになる（PR #1814 レビュー P2）。
 fn is_sharing_url_impl(url_str: &str) -> bool {
-    // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
-    if url_str.contains("1drv.ms") {
+    // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）。**ホストで判定する**
+    // ——`1drv.ms` は項目名として実在しうる綴りなので部分文字列では割れない。
+    if VirtualPath::is_onedrive_short_link(url_str) {
         return true;
     }
     // OneDrive for Business 共有リンク: /:X:/g/ のセグメントを含む (例: /:f:/g/, /:fl:/g/)
