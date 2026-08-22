@@ -376,16 +376,29 @@ impl ShellFileSystem {
     }
 }
 
-/// Shell API が CoTaskMemAlloc で確保した PWSTR を Rust String に変換し、CoTaskMemFree で解放する。
+/// Shell API が CoTaskMemAlloc で確保した PWSTR を UTF-16 コードユニット列として読み取り、
+/// CoTaskMemFree で解放する。**変換はここでは行わない。**
+///
+/// # なぜ `String` を返さないか（#1789）
+///
+/// Windows のファイル名は UTF-16 コードユニット列であって、**妥当な UTF-16 である必要が無い**
+/// （#1563）。以前はここが `String::from_utf16_lossy` まで済ませていたため、`SIGDN_*` の
+/// **どの表示名も一律に**未対サロゲートを `U+FFFD` へ潰していた。表示名は潰れても構わないが、
+/// 解析名（`SIGDN_DESKTOPABSOLUTEPARSING`）は
+/// [`FileItem::path`](crate::domain::file_system::FileItem::path) になる——**一覧の同一性の
+/// 基準**なので、潰すと実在しないパスを指し、未対サロゲートだけが違う 2 項目が同じ行になる。
+///
+/// だから**用途ごとの変換は呼び出し側**に置き、ここは「読み取って解放する」だけを担う。
+/// 表示名は [`pwstr_to_string`]、解析名は [`pwstr_to_os_string`] を通す。
 ///
 /// # Safety
 /// - `pwstr` は Shell API（GetDisplayName など）が返した CoTaskMemAlloc 確保済みの
 ///   null 終端 UTF-16 文字列ポインタでなければならない。
-/// - `pwstr` が null の場合は空文字列を返し、解放は行わない。
+/// - `pwstr` が null の場合は空の列を返し、解放は行わない。
 /// - 呼び出し後 `pwstr` は解放済みとなるため、同一ポインタを再利用してはならない。
-unsafe fn pwstr_to_string(pwstr: windows::core::PWSTR) -> String {
+unsafe fn pwstr_to_wide(pwstr: windows::core::PWSTR) -> Vec<u16> {
     if pwstr.is_null() {
-        return String::new();
+        return Vec::new();
     }
     let mut len = 0;
     // SAFETY: pwstr が非 null であることを確認済み。Shell API が CoTaskMemAlloc で確保した
@@ -396,11 +409,34 @@ unsafe fn pwstr_to_string(pwstr: windows::core::PWSTR) -> String {
         }
     }
     // SAFETY: pwstr.0 は有効な len 要素の UTF-16 配列を指している。
-    let slice = unsafe { std::slice::from_raw_parts(pwstr.0, len) };
-    let s = String::from_utf16_lossy(slice);
+    let units = unsafe { std::slice::from_raw_parts(pwstr.0, len) }.to_vec();
     // SAFETY: pwstr は CoTaskMemAlloc で確保されたポインタなので CoTaskMemFree で解放する。
     unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _)) };
-    s
+    units
+}
+
+/// **表示専用**の読み取り（lossy）。名前の列・ダイアログ・ログに出す文字列に使う。
+///
+/// 同一性の判定や API へ渡すパスにこれを使ってはならない（#1789）——そちらは
+/// [`pwstr_to_os_string`]。
+///
+/// # Safety
+/// [`pwstr_to_wide`] と同じ。
+unsafe fn pwstr_to_string(pwstr: windows::core::PWSTR) -> String {
+    // SAFETY: 呼び出し元が pwstr の契約を保証している。
+    String::from_utf16_lossy(&unsafe { pwstr_to_wide(pwstr) })
+}
+
+/// **無損失**の読み取り。[`FileItem::path`](crate::domain::file_system::FileItem::path) に
+/// 載せる解析名はこちら（#1789）。
+///
+/// # Safety
+/// [`pwstr_to_wide`] と同じ。
+unsafe fn pwstr_to_os_string(pwstr: windows::core::PWSTR) -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+
+    // SAFETY: 呼び出し元が pwstr の契約を保証している。
+    std::ffi::OsString::from_wide(&unsafe { pwstr_to_wide(pwstr) })
 }
 
 impl FileSystem for ShellFileSystem {
@@ -410,8 +446,12 @@ impl FileSystem for ShellFileSystem {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
+        // 解析名は `list_directory` が無損失で返すようになった（#1789）ので、受け取る側も
+        // `OsStr` から直接ワイド化する。`String` を経由すると、ここへ戻ってきた行のパスの
+        // 未対サロゲートが `U+FFFD` に化けて実在しない場所を解決しにいく。
+        let wide_path = crate::infrastructure::process_launch::to_wide(path.as_os_str());
+        // ログとエラー表示だけに使う lossy 形（同一性には使わない）。
         let path_str = path.to_string_lossy();
-        let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
         // SAFETY: `wide_path` は null 終端 UTF-16 文字列。Shell API
         //         （SHCreateItemFromParsingName, BindToHandler, Next, GetDisplayName）は
@@ -469,8 +509,13 @@ impl FileSystem for ShellFileSystem {
                             .unwrap_or(windows::core::PWSTR::null()),
                     );
 
+                    // 解析名は `FileItem::path` になる＝**一覧の同一性の基準**なので、
+                    // `OsString` で無損失に受ける（#1789）。表示名の `name` と違い、ここを
+                    // lossy にすると未対サロゲート（#1563）を持つ項目が実在しないパスを指し、
+                    // サロゲートだけが違う 2 項目が同じ行に潰れる。
+                    //
                     // SAFETY: 上記 name と同じ条件（解析名用の SIGDN_DESKTOPABSOLUTEPARSING）。
-                    let parsing_name = pwstr_to_string(
+                    let parsing_name = pwstr_to_os_string(
                         child
                             .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
                             .unwrap_or(windows::core::PWSTR::null()),
@@ -510,8 +555,8 @@ impl FileSystem for ShellFileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        let path_str = path.to_string_lossy();
-        let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // `String` を経由しない（#1789 / #1563）。
+        let wide_path = crate::infrastructure::process_launch::to_wide(path.as_os_str());
         // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
         //         SHCreateItemFromParsingName は COM 初期化済みスレッドで呼ぶ必要があり、
         //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
@@ -535,8 +580,8 @@ impl FileSystem for ShellFileSystem {
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        let path_str = path.to_string_lossy();
-        let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // `String` を経由しない（#1789 / #1563）。
+        let wide_path = crate::infrastructure::process_launch::to_wide(path.as_os_str());
 
         // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
         //         SHCreateItemFromParsingName は COM 初期化済みスレッドで呼ぶ必要があり、
@@ -573,8 +618,9 @@ impl FileSystem for ShellFileSystem {
     }
 
     fn get_display_name(&self, path: &Path) -> Option<String> {
-        let path_str = path.to_string_lossy();
-        let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // `String` を経由しない（#1789 / #1563）。返す表示名は lossy でよいが、**引く鍵**は
+        // 無損失でなければ別の項目を引く。
+        let wide_path = crate::infrastructure::process_launch::to_wide(path.as_os_str());
         // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
         //         SHCreateItemFromParsingName は COM 初期化済みスレッドで呼ぶ必要があり、
         //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
@@ -621,8 +667,10 @@ impl ShellFileSystem {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::core::PCWSTR;
 
-        let path_str = path.to_string_lossy();
-        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // `String` を経由しない（#1789 / #1563）。`show_properties` が
+        // `local_filesystem::shell_action` 側で既にそうしているのと同じ理由で、解析名も
+        // 実体パスも未対サロゲートを保ったまま渡す。
+        let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
         let hwnd = window.map(|w| HWND(w as *mut _));
 
         // SAFETY: `path_wide` は null 終端 UTF-16 文字列。verb が Some の場合も
@@ -686,6 +734,9 @@ impl SearchableFileSystem for ShellFileSystem {
     /// 引き受けると**黙って 0 件**になっていた。いまは `PKEY_DateModified` から値が入る
     /// （[`read_item_properties`]）ので、拒否していた根拠そのものが無くなった。
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        // ここは `String` 経由のままでよい（#1789）。突き合わせる相手が ASCII の解析名
+        // （`::{645FF040-…}`）1 つだけなので、未対サロゲートを含むパスは潰れても潰れなくても
+        // 一致しない＝答えが変わらない。同一性の判定ではなく**形の判定**である。
         if !is_recycle_bin_root_parsing_name(&base.to_string_lossy()) {
             return false;
         }
@@ -1185,6 +1236,132 @@ mod live_shell_tests {
             elapsed < std::time::Duration::from_secs(5),
             "{} 件の列挙に {elapsed:?} かかった",
             items.len()
+        );
+    }
+
+    /// **行は自分の項目だけを名指す**（#1789）。解析名を lossy で組むと成り立たない契約。
+    ///
+    /// # なぜ 3 件を 1 回の列挙で見るのか
+    ///
+    /// 判定したいのは「潰れていない」ではなく**同一性**なので、#1563 の教訓どおり
+    /// **2 件以上を同時に**扱わないと測れない——1 件だけなら「両側とも同じ lossy 変換を通る
+    /// から一致する」で通ってしまう。未対サロゲートだけが違う 2 件を送り、**各行がちょうど
+    /// 1 件、しかも自分自身と一致する**ことを見る。通常名の 1 件は対照で、無損失化が普通の
+    /// 行の綴りを変えていないことを押さえる。
+    ///
+    /// 列挙は 1 回で済ませる。ごみ箱の列挙は**利用者のごみ箱の中身に比例**して高くつく
+    /// （#1571 で 8170 件、`crate::tests::recycle_bin` の値段の節）ので、3 件ぶんテストを
+    /// 分けると同じ列挙を 3 回踏む。
+    ///
+    /// # 未対サロゲートを**拡張子**に置く理由
+    ///
+    /// ごみ箱の `$R` 名は元の名前から**拡張子だけ**を引き継ぐ。名前本体に置くと `$R` パスに
+    /// 残らず、この経路を測れない（#1785 と同じ材料の作り方）。
+    #[test]
+    fn a_recycle_bin_row_names_exactly_its_own_item() {
+        use crate::infrastructure::local_filesystem::LocalFileSystem;
+        use crate::infrastructure::path_identity::same_path;
+        use crate::tests::recycle_bin::{self, Recycled};
+        use std::os::windows::ffi::OsStringExt;
+
+        /// 拡張子の先頭に置く未対サロゲート。**この 2 つの違いだけ**で 2 件を作る。
+        const LONE: [u16; 2] = [0xD83D, 0xD83C];
+
+        let _com = ComScope::new();
+        let dir = recycle_bin::temp_dir();
+
+        let mut sources = Vec::new();
+        for (i, unit) in LONE.iter().enumerate() {
+            let mut wide: Vec<u16> = format!("nextfiler_row_identity_{i}.")
+                .encode_utf16()
+                .collect();
+            wide.push(*unit);
+            wide.extend("txt".encode_utf16());
+            let file = dir.path().join(std::ffi::OsString::from_wide(&wide));
+            std::fs::write(&file, b"x").expect("write");
+            sources.push(file);
+        }
+        // 対照。通常名の行が無損失化で変わらないことを同じ列挙で見る。
+        let plain = dir.path().join("nextfiler_row_identity_plain.txt");
+        std::fs::write(&plain, b"x").expect("write");
+        sources.push(plain);
+
+        let (trash, result) = Recycled::send(&LocalFileSystem::new(), &sources);
+        result.expect("ごみ箱へ送れる");
+        let trash_paths = trash.trash_paths();
+        assert_eq!(trash_paths.len(), sources.len(), "ごみ箱内パスの捕捉漏れ");
+
+        // 前提: `$R` 名が拡張子を引き継いでいる。ここが崩れると以降は #1789 を測れていない。
+        for (src, trashed) in sources.iter().zip(&trash_paths) {
+            assert_eq!(
+                src.extension(),
+                trashed.extension(),
+                "$R 名が拡張子を引き継いでいない（{trashed:?}）——本テストは #1789 を測れていない"
+            );
+        }
+
+        let rows = collect_directory(&ShellFileSystem::new(), Path::new(RECYCLE_BIN))
+            .expect("ごみ箱を列挙できる");
+
+        for (src, trashed) in sources.iter().zip(&trash_paths) {
+            let hits: Vec<&FileItem> = rows
+                .iter()
+                .filter(|r| same_path(&r.path, trashed))
+                .collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "{} の行が {} 件（行のパスが実体と綴りごと一致しない／複数行へ潰れている）: 実体={:?}",
+                src.display(),
+                hits.len(),
+                trashed
+            );
+            // 潰れているかは**コードユニット列**で見る。`to_string_lossy()` は生のままの
+            // 未対サロゲートを `U+FFFD` へ写すので、そちらで判定すると**正しい行を「潰れて
+            // いる」と読む**（実際にこの取り違えを踏んだ）。挿入された置換文字だけが
+            // `0xFFFD` というコードユニットとして現れる。
+            assert!(
+                !crate::infrastructure::path_identity::wide(&hits[0].path).contains(&0xFFFD),
+                "行のパスに置換文字が入っている（上流が lossy で組んでいる）: {:?}",
+                hits[0].path
+            );
+        }
+
+        // **この FS 自身が、自分の返した行のパスを受け取れること**（#1789）。
+        //
+        // 無損失にしただけでは「行は正しいが開けない」に化ける。`exists` / `get_item` /
+        // `get_display_name` / `shell_execute` は行のパスをそのまま受け取る側（ツリーの追随・
+        // プロパティ・開く）なので、ここも `OsStr` から直接ワイド化していなければならない。
+        let fs = ShellFileSystem::new();
+        let raw_row = &trash_paths[0];
+        assert!(
+            fs.exists(raw_row),
+            "自分が返した行のパスを解決できない: {raw_row:?}"
+        );
+        let item = fs
+            .get_item(raw_row)
+            .unwrap_or_else(|e| panic!("行のパスから項目を取れない（{raw_row:?}）: {e:?}"));
+        assert!(
+            same_path(&item.path, raw_row),
+            "get_item が別の綴りを返した: {:?}",
+            item.path
+        );
+        assert!(
+            fs.get_display_name(raw_row).is_some(),
+            "行のパスから表示名を引けない: {raw_row:?}"
+        );
+
+        // 対照。**潰した綴りは解決できない**——だからこそ上の 2 つは `String` を経由しては
+        // ならない。この 1 行が無いと、ワイド化を lossy へ戻す変異が検知されない（実測）。
+        let folded = PathBuf::from(raw_row.to_string_lossy().into_owned());
+        assert_ne!(
+            crate::infrastructure::path_identity::wide(&folded),
+            crate::infrastructure::path_identity::wide(raw_row),
+            "前提: 潰した綴りを作れている"
+        );
+        assert!(
+            !fs.exists(&folded),
+            "潰した綴りが解決できてしまう——この対照では #1789 を測れていない: {folded:?}"
         );
     }
 }
