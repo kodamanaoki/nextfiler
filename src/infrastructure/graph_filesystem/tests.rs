@@ -48,7 +48,7 @@ impl GraphProvider for TestProvider {
         false
     }
 
-    async fn resolve_context(
+    async fn resolve_context_impl(
         &self,
         _fs: &GraphFileSystem<Self>,
         path: &Path,
@@ -979,4 +979,78 @@ fn search_capability_declines_queries_it_cannot_express() {
         base,
         &SearchQuery::parse_omnibar_text("report empty:folders")
     ));
+}
+// ─── #1794 / PR #1816 レビュー P1: `/` を含む名前は境界で拒否する ────────────────
+
+/// `Ctx` を得る入口が、名前の中に `/` を持つセグメントを拒否すること。
+///
+/// ドメイン側でセグメント境界を保っても、Graph の API パスは `/` 区切りなので、境界より
+/// 内側では `["a/b"]` と `["a", "b"]` が同じ `a/b` に均される。`a/b` という階層が**実在
+/// する**と `…/a%2Fb` はその別階層を指し、一覧だけでなく rename / delete / copy / move が
+/// 利用者の意図と違う実体を触る。「サーバーは名前に `/` を置けない」は衝突を排除しない
+/// ——衝突するのは入力側の綴りのほうだから。
+#[test]
+fn a_name_containing_a_separator_is_rejected_at_the_boundary() {
+    // 拒否される: アイテム位置・ライブラリ位置のどちらでも。
+    for path in [
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb",
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/a%2Fb",
+        "https://contoso.sharepoint.com/sites/Team/a%2Fb",
+        "https://contoso-my.sharepoint.com/personal/u/Documents/a%2Fb",
+        "https://onedrive.live.com/Documents/a%2Fb",
+    ] {
+        let err = reject_name_containing_a_separator::<TestProvider>(Path::new(path))
+            .expect_err(&format!("`/` を含む名前は拒否されること: {path}"));
+        assert!(
+            err.to_string().contains("a/b"),
+            "どの名前が問題かをメッセージに出すこと: {err}"
+        );
+    }
+
+    // 通る: 普通の名前・エスケープが要る他の文字・空白・非 ASCII。
+    for path in [
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/Q1.xlsx",
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/What%3Fnext",
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%23b",
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Work",
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/%E6%97%A5%E6%9C%AC%E8%AA%9E",
+        // 境界パスは子を素のまま連結することがある（#1079 の形）。`/` を含まなければ通る。
+        "https://contoso.sharepoint.com/Shared%20Documents/Folder1/New File",
+        // 共有リンク（`:f:` は `/` を含まないので素通し。解決は別経路 #772）。
+        "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
+        // SharePoint の旧パイプ区切り形式は URL ではないので素通し。
+        "testsite|testdrive|folder/file.txt",
+    ] {
+        assert!(
+            reject_name_containing_a_separator::<TestProvider>(Path::new(path)).is_ok(),
+            "通常のパスは通ること: {path}"
+        );
+    }
+}
+
+/// 関門が `resolve_context` に載っていること——**フックを直に呼ばない限り迂回できない**。
+///
+/// 関門を各動詞へ書き写すと 1 か所直した時点で残りが取り残される（#1753）ので、`Ctx` を
+/// 得る唯一の入口に置いてある。この対比（`resolve_context` は落ち、`resolve_context_impl`
+/// は素通し）が、関門が「入口」に載っていることの証明になる。
+#[test]
+fn the_gate_sits_on_the_only_entry_that_yields_a_ctx() {
+    let server = Server::new();
+    let fs = test_fs(&server.url());
+    let path = Path::new("https://contoso.sharepoint.com/sites/Team/Shared%20Documents/a%2Fb");
+
+    let gated =
+        crate::infrastructure::async_utils::block_on_async(fs.provider.resolve_context(&fs, path));
+    assert!(
+        matches!(gated, Ok(Err(_))),
+        "resolve_context は関門を通すので失敗すること: {gated:?}"
+    );
+
+    let ungated = crate::infrastructure::async_utils::block_on_async(
+        fs.provider.resolve_context_impl(&fs, path),
+    );
+    assert!(
+        matches!(ungated, Ok(Ok(_))),
+        "フックそのものは関門を持たない（＝関門は resolve_context 側にある）: {ungated:?}"
+    );
 }

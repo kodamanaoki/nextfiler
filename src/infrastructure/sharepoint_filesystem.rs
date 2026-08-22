@@ -83,7 +83,7 @@ impl GraphProvider for SharePointProvider {
 
     // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。
     // impl 側は `async fn` で書けば Send は自動検証され、記述も簡潔になる。
-    async fn resolve_context(
+    async fn resolve_context_impl(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
@@ -109,7 +109,8 @@ impl GraphProvider for SharePointProvider {
 
     fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf {
         // Graph から来る item_path は `/` 連結表記なので、URL を組む前にセグメント列へ戻す
-        // （#1794）。サーバーは名前に `/` を含む項目を返せないため、ここでの分解は忠実。
+        // （#1794）。こちらは Graph の応答から組む向きで、名前はサーバー由来＝`/` を含まない
+        // ため分解は忠実（逆向きの入口は `reject_name_containing_a_separator` が守る）。
         PathBuf::from(VirtualPath::build_sharepoint_url(
             &ctx.site_url,
             &ctx.drive_id_or_name,

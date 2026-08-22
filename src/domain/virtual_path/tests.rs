@@ -3088,9 +3088,14 @@ fn test_normalize_resolves_dotdot_without_splitting_names() {
 /// FS 境界の連結／分解の 1 対（[`VirtualPath::join_sharepoint_item_path`] /
 /// [`VirtualPath::split_sharepoint_item_path`]）。
 ///
-/// **境界は連結表記が正**（Graph の API パスが `/` 区切りで、サーバーは名前に `/` を含む
-/// 項目を返せない）。そのぶんここは全単射でない——`/` を含む名前は境界で割れる。それを
-/// 「うっかり」でなく契約として固定し、ドメイン側（セグメント列が正）と混ぜないようにする。
+/// **境界は連結表記が正**（Graph の API パスが `/` 区切り）。そのぶんここは全単射でない
+/// ——`/` を含む名前は境界で割れる。それを「うっかり」でなく契約として固定し、ドメイン側
+/// （セグメント列が正）と混ぜないようにする。
+///
+/// なお `/` を含む名前が実際に境界へ届くことは無い。
+/// `graph_filesystem::reject_name_containing_a_separator` が `Ctx` を得る入口で弾いており、
+/// それが無いと `…/a%2Fb` が実在する `a/b` 階層の**別名**になる（PR #1816 レビュー P1）。
+/// ここで固定しているのは「関門が無ければどう壊れるか」＝関門が要る理由のほう。
 #[test]
 fn test_sharepoint_item_path_boundary_join_split_pair() {
     // `/` を含まない名前は往復する。

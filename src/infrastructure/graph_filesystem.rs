@@ -98,7 +98,7 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
         item_path_as_url::<Self>(path)
     }
 
-    /// パスからコンテキストを解決する。
+    /// パスからコンテキストを解決する**プロバイダー側のフック**。
     ///
     /// OneDrive は同期 parse 相当（`items/{id}` 正規化のみ非同期）、
     /// SharePoint(P2-b) は site/drive を非同期解決する。`block_on_async` が
@@ -106,20 +106,45 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     ///
     /// プロバイダー設定（OneDrive の種別・SharePoint の drive キャッシュ等）を
     /// 参照できるよう `&self` を取る。
-    fn resolve_context(
+    ///
+    /// **呼ぶのは [`Self::resolve_context`] だけ。** 直に呼ぶと
+    /// [`reject_name_containing_a_separator`] の関門を飛ばすことになる。
+    fn resolve_context_impl(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
     ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send;
 
+    /// パスからコンテキストを解決する（**全ての動詞が通る唯一の入口**）。
+    ///
+    /// [`reject_name_containing_a_separator`] の関門を通してから
+    /// [`Self::resolve_context_impl`] へ委ねる。関門をここに置くのは、`Ctx` を得る経路が
+    /// list / get / rename / delete / copy / move / upload / download と 17 か所あり、
+    /// 各所に書き写すと 1 か所直した時点で残りが取り残されるから（#1753 / #1794）。
+    ///
+    /// **オーバーライドしないこと。**
+    fn resolve_context(
+        &self,
+        fs: &GraphFileSystem<Self>,
+        path: &Path,
+    ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send {
+        async move {
+            reject_name_containing_a_separator::<Self>(path)?;
+            self.resolve_context_impl(fs, path).await
+        }
+    }
+
     /// コンテキストからデコード済み item_path を取り出す。
     ///
     /// **これは FS 境界の `/` 連結表記**（Graph の API パスが `/` 区切りだから）で、
-    /// ドメイン側の「セグメント列が正」とは別の形。名前に `/` を含む項目はここで表せないが、
-    /// サーバーがその名前を返せないため実害が無い——という前提の上に立っている（#1794）。
-    /// SharePoint はこの変換を
+    /// ドメイン側の「セグメント列が正」とは別の形（#1794）。SharePoint はこの変換を
     /// [`VirtualPath::join_sharepoint_item_path`](crate::domain::virtual_path::VirtualPath::join_sharepoint_item_path)
     /// / `split_sharepoint_item_path` の 1 対に集約している。
+    ///
+    /// 連結が情報を落とさないのは、**名前に `/` を含むセグメントを
+    /// [`reject_name_containing_a_separator`] が入口で弾いているから**であって、
+    /// 「サーバーがその名前を返せないから」ではない。後者だけを根拠にすると、利用者が手で
+    /// 打った `…/a%2Fb` が実在する `a/b` 階層の**別名**になってしまう。
     fn item_path(ctx: &Self::Ctx) -> &str;
 
     /// Graph API URL のルート（`{base}/me/drive` / `{base}/drives/{drive_id}`）。
@@ -157,6 +182,62 @@ pub struct GraphFileSystem<P: GraphProvider> {
 
 /// 検索の 1 ページあたり取得件数。
 const SEARCH_PAGE_SIZE: u32 = 200;
+
+/// 名前の中に `/` を持つセグメントを含む境界パスを、**別階層へ化ける前に拒否する**（#1794）。
+///
+/// # なぜ「404 になるから安全」では足りないのか
+///
+/// Graph の API パスは `/` 区切りなので、境界より内側の item_path は
+/// [`GraphProvider::item_path`] の 1 本の文字列に均される。そこでは `["a/b"]`（`/` を含む
+/// 1 つの名前）と `["a", "b"]`（2 段）が同じ `a/b` になり、**`a/b` という階層が実在すると
+/// `…/a%2Fb` はその別階層を指す**。一覧が別の場所を出すだけでなく、同じ `Ctx` を使う
+/// rename / delete / copy / move が**利用者の意図と違う実体を操作する**。
+///
+/// さらにドメイン側の `parent()` はライブラリルートを返すのに、一覧の `..` は `a` を返す
+/// ——ナビゲーションの契約まで割れる。「SharePoint / OneDrive は名前に `/` を置けない」は
+/// この衝突を排除しない（衝突するのは*入力側の綴り*であって、サーバー上の名前ではない）。
+///
+/// # 直すのでなく拒否する理由
+///
+/// 正しく扱うには Graph 境界までセグメント列を運ぶ必要があるが、`item_path` は OneDrive と
+/// 共有の trait フックで、`format!("{parent}/{name}")` や `rfind('/')` を含む多数の経路が
+/// 連結表記を前提にしている。一方で**この綴りが指す実体はサーバー上に存在し得ない**
+/// （名前に `/` は置けない）ので、拒否して失われるのは「実在しない場所への操作」だけ。
+/// 黙って別の実体を触るより、明示的に失敗するほうが正しい。
+///
+/// # 判定
+///
+/// `https://` の境界パスだけを見る（SharePoint の旧パイプ区切り形式 `site|drive|item` は
+/// URL ではないので素通し）。各パスセグメントをデコードし、`/` を含むものがあれば拒否する。
+/// デコード前の生の `/` は URL の構造上そもそもセグメント区切りなので、ここには現れない。
+pub(crate) fn reject_name_containing_a_separator<P: GraphProvider>(
+    path: &Path,
+) -> Result<(), AppError> {
+    let path_str = path.to_string_lossy();
+    if !path_str.starts_with("https://") {
+        return Ok(());
+    }
+    let Ok(parsed) = url::Url::parse(&path_str) else {
+        return Ok(());
+    };
+    let Some(segments) = parsed.path_segments() else {
+        return Ok(());
+    };
+    for segment in segments {
+        let decoded = urlencoding::decode(segment)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| segment.to_string());
+        if decoded.contains('/') {
+            return Err(P::make_error(format!(
+                "{} cannot address an item whose name contains '/': {:?}. \
+                 The name would be read as a folder boundary and point at a different item.",
+                P::SERVICE_NAME,
+                decoded
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// `{content_root}/root/search(q='…')` または
 /// `{content_root}/root:/{encoded_item_path}:/search(q='…')` を返す（#1301）。

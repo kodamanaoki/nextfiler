@@ -163,6 +163,10 @@ pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
         // FS 境界は Graph の API パスに合わせた `/` 連結表記（#1794）。この 1 対
         // （`join_sharepoint_item_path` / `split_sharepoint_item_path`）が、ドメインの
         // セグメント列と境界の連結表記の唯一の変換点。
+        //
+        // 連結して情報が落ちないのは、`/` を含む名前を `reject_name_containing_a_separator`
+        // が `resolve_context` の入口で弾いているから。ここへ来る時点で、どのセグメントも
+        // `/` を含まない＝連結は単射。
         let item_path = VirtualPath::join_sharepoint_item_path(&item_segments);
         log::debug!(
             "[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}",
