@@ -51,7 +51,9 @@ use windows::Win32::Security::{
     GetSecurityDescriptorControl, InitializeAcl, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
-use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+use windows::Win32::Storage::FileSystem::{
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+};
 // windows-rs は `FILE_PERSISTENT_ACLS`（`GetVolumeInformationW` のフラグ）を
 // `Win32_System_SystemServices` に置いている（`Win32_Storage_FileSystem` ではない）。
 use windows::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
@@ -96,10 +98,10 @@ pub(crate) fn adjust_transfer_acl(
         if dest.overwrote {
             continue;
         }
-        // アクセス権を保存しないボリューム（ACL 非対応の SMB 共有等）は黙って対象外にする。
-        // ここで書きに行くと必ず失敗し、「アクセス権を扱えない場所へ運んだ」だけの転送が
-        // エラーとして見える。
-        if !volume_persists_acls(&dest.dest) {
+        // 同一のローカルボリュームどうしでなければ黙って対象外にする（約束した範囲の外）。
+        // ここでエラーにしないのは、「アクセス権を扱わない場所へ運んだ」だけの転送が
+        // 失敗として見えてしまうため。
+        if !is_adjustable_pair(&dest.src, &dest.dest) {
             continue;
         }
         match apply_one(dest, action) {
@@ -335,21 +337,62 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     }
 }
 
-/// `path` の載っているボリュームがアクセス権を保存するか（`FILE_PERSISTENT_ACLS`）。
+/// 調整の対象になる `(出所, 宛先)` の組か（#1583, PR #1823 のレビュー P2）。
 ///
-/// 読めなければ `false`＝調整しない側へ倒す。ACL を保存しない場所で書きに行っても失敗する
-/// だけで、利用者には「運べたのにエラーが出た」としか見えない。
-fn volume_persists_acls(path: &Path) -> bool {
+/// **同一のローカルボリュームどうしに限る**。設定の説明も
+/// [`commands.md`](../../../../docs/dev/specs/operations/commands.md) も「同じドライブの
+/// ローカルフォルダーどうしだけ」と約束しているので、判定もそこへ揃える。宛先が
+/// `FILE_PERSISTENT_ACLS` を返すかだけを見ていると、**NTFS を backing に持つ SMB 共有**が
+/// 素通りする——利用者が「無視される」と思っている共有の DACL を書き換えることになるし、
+/// 別ボリューム間の挙動は #1476 の実測範囲の外（#1589 が未検証のまま残している）。
+///
+/// 判定は 3 つとも [`volume_of`] の 1 回の問い合わせから導く（同じ材料から 2 度導くと片方を
+/// 忘れる）。どちらかのボリュームを引けない場合は**調整しない側へ倒す**。
+pub(crate) fn is_adjustable_pair(src: &Path, dest: &Path) -> bool {
+    pair_is_adjustable(volume_of(src).as_ref(), volume_of(dest).as_ref())
+}
+
+/// [`is_adjustable_pair`] の判定そのもの。引き当てと分けてあるのは、**この機械では第 2 の
+/// ローカルボリュームを作れない**（#1589）ため——別ボリュームどうしを弾くことは、パスからは
+/// 材料を組めず、ここでしか測れない。
+pub(crate) fn pair_is_adjustable(from: Option<&Volume>, to: Option<&Volume>) -> bool {
+    match (from, to) {
+        (Some(from), Some(to)) => from.guid == to.guid && to.persists_acls,
+        _ => false,
+    }
+}
+
+/// パスが載っているボリュームの素性。
+pub(crate) struct Volume {
+    /// `\\?\Volume{GUID}\` 形式の名前。**ローカルボリュームでしか得られない**ので、これが
+    /// 取れること自体が「ネットワーク上ではない」の判定を兼ねる（UNC もマップしたドライブも
+    /// `GetVolumeNameForVolumeMountPointW` が失敗する）。同一性の比較にも使う——ドライブ文字と
+    /// マウントポイントは同じボリュームに複数付きうるので、根の綴りでは比べられない。
+    pub(crate) guid: Vec<u16>,
+    /// アクセス権を保存するか（`FILE_PERSISTENT_ACLS`）。exFAT / FAT のローカルボリュームは
+    /// 同一でも保存しないので、同一性とは別に見る。
+    pub(crate) persists_acls: bool,
+}
+
+/// `path` が載っているボリュームを引く。引けなければ `None`（＝調整しない側へ倒す）。
+pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
     let wide = win32_path::file_api_wide(path);
     // ボリュームのパスは `MAX_PATH + 1` を超えない（`GetVolumePathNameW` の documented な上限）。
     // 入力が `\\?\` 付きで長くても、返るのは `\\?\C:\` のような短い形。
     let mut root = vec![0u16; 261];
     // SAFETY: `wide` は NUL 終端。`root` は書き込み先の可変バッファ。
-    if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.is_err() {
-        return false;
+    unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.ok()?;
+
+    let mut guid = vec![0u16; 50];
+    // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。GUID 名は
+    //         `\\?\Volume{………}\` の 49 文字 + NUL に収まる（documented な形）。
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut guid) }.ok()?;
+    if let Some(end) = guid.iter().position(|&c| c == 0) {
+        guid.truncate(end);
     }
+
     let mut flags = 0u32;
-    // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。他の出力は要らないので `None`。
+    // SAFETY: `root` は上と同じ NUL 終端のパス。他の出力は要らないので `None`。
     let ok = unsafe {
         GetVolumeInformationW(
             PCWSTR(root.as_ptr()),
@@ -361,5 +404,9 @@ fn volume_persists_acls(path: &Path) -> bool {
         )
     }
     .is_ok();
-    ok && (flags & FILE_PERSISTENT_ACLS) != 0
+
+    Some(Volume {
+        guid,
+        persists_acls: ok && (flags & FILE_PERSISTENT_ACLS) != 0,
+    })
 }

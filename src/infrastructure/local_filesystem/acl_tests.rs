@@ -884,6 +884,97 @@ fn an_item_with_a_null_dacl_is_left_untouched() {
     assert!(!after.protected, "宛先が遮断されている: {}", after.dump());
 }
 
+/// 調整するのは**同一のローカルボリュームどうし**だけ（PR #1823 のレビュー P2）。
+///
+/// 宛先が「アクセス権を保存するか」だけを見ていると、**NTFS を backing に持つ SMB 共有**が
+/// 素通りする——設定の説明も[仕様](../../../docs/dev/specs/operations/commands.md)も
+/// 「同じドライブのローカルフォルダーどうしだけ」と約束しているので、そこを外れた組は
+/// 触らない。別ボリューム間は #1476 の実測範囲の外でもある（#1589）。
+///
+/// **判定そのもの**（[`acl::pair_is_adjustable`]）はここで測る。第 2 のローカルボリュームは
+/// この検証環境に無い（#1589）ので、別ボリュームどうしを弾くことはパスからは組めない——
+/// 引き当てと判定を分けてあるのはそのため。実パスを通す側は
+/// [`only_a_pair_on_one_local_volume_is_adjusted`] が見る。
+#[test]
+fn the_pair_rule_requires_one_volume_that_keeps_permissions() {
+    let ntfs_a = acl::Volume {
+        guid: "\\\\?\\Volume{aaaa}\\".encode_utf16().collect(),
+        persists_acls: true,
+    };
+    let ntfs_a_again = acl::Volume {
+        guid: ntfs_a.guid.clone(),
+        persists_acls: true,
+    };
+    let ntfs_b = acl::Volume {
+        guid: "\\\\?\\Volume{bbbb}\\".encode_utf16().collect(),
+        persists_acls: true,
+    };
+    let fat_a = acl::Volume {
+        guid: ntfs_a.guid.clone(),
+        persists_acls: false,
+    };
+
+    assert!(
+        acl::pair_is_adjustable(Some(&ntfs_a), Some(&ntfs_a_again)),
+        "同一のローカルボリュームが対象外になっている"
+    );
+    assert!(
+        !acl::pair_is_adjustable(Some(&ntfs_a), Some(&ntfs_b)),
+        "別ボリューム間を調整の対象にしている（#1476 の実測範囲の外。#1589）"
+    );
+    assert!(
+        !acl::pair_is_adjustable(Some(&ntfs_a), Some(&fat_a)),
+        "アクセス権を保存しないボリュームを調整の対象にしている"
+    );
+    // 引けなかった側（ネットワーク上のパス）があれば対象外。
+    assert!(!acl::pair_is_adjustable(None, Some(&ntfs_a)));
+    assert!(!acl::pair_is_adjustable(Some(&ntfs_a), None));
+    assert!(!acl::pair_is_adjustable(None, None));
+}
+
+/// 実パスを通した側。第 2 のローカルボリュームが無いので、**ネットワーク側**で測る。
+/// UNC はボリューム GUID を持たないため、実在しない共有でも判定は成立する
+/// （`GetVolumeNameForVolumeMountPointW` は綴りだけで失敗し、サーバーへは出て行かない）。
+#[test]
+fn only_a_pair_on_one_local_volume_is_adjusted() {
+    let fx = Fixture::new();
+    let src = fx.src_dir("private");
+    grant_explicit(&src, EXPLICIT_SID);
+    make_private(&src);
+
+    // 同一ボリューム（TempDir の下）は対象。
+    assert!(
+        acl::is_adjustable_pair(&src, &fx.dest),
+        "同一のローカルボリュームが対象外になっている"
+    );
+
+    // 出所・宛先のどちら側がネットワークでも対象外。
+    let unc = Path::new(r"\\nf-1583-no-such-host\share\dir");
+    assert!(
+        !acl::is_adjustable_pair(&src, unc),
+        "ネットワーク上の宛先を調整の対象にしている"
+    );
+    assert!(
+        !acl::is_adjustable_pair(unc, &fx.dest),
+        "ネットワーク上の出所を調整の対象にしている"
+    );
+
+    // 実際に調整を通しても、対象外の組では 1 バイトも書かない。
+    let before = read_security(&src);
+    let dests = vec![TransferDest {
+        src: src.clone(),
+        dest: unc.to_path_buf(),
+        overwrote: false,
+    }];
+    let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
+    assert!(snapshots.is_empty(), "対象外の組を記録している");
+    assert_eq!(
+        read_security(&src).dump(),
+        before.dump(),
+        "対象外なのに出所の DACL を触っている"
+    );
+}
+
 /// `MAX_PATH`(260) を超える宛先でも調整できる（#1327 と同じ系統の話）。
 ///
 /// アクセス権を読み書きする API は**ファイル API** なので `\\?\` 付きで渡す必要がある。素の
