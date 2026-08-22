@@ -342,7 +342,11 @@ impl TagAggregateFileSystem {
     /// （Box は深さに依らず 1 回、Google Drive は段の数だけ＝祖先キャッシュで共有）ので、
     /// 祖先が揃っているパスにまで撃たない。補えない FS では素通しの既定実装が同じ値を
     /// 返すため、もう一度 `None` になって空欄のままになる。
-    fn location_of(&self, fs: &Arc<dyn FileSystem>, vpath: &VirtualPath) -> Option<RelativeLocation> {
+    fn location_of(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        vpath: &VirtualPath,
+    ) -> Option<RelativeLocation> {
         item_location_of(vpath)
             .or_else(|| item_location_of(&fs.resolve_virtual_path(vpath.clone())))
     }
@@ -1165,8 +1169,12 @@ mod tests {
         asked: Mutex<Vec<String>>,
     }
 
+    /// [`FlatIdCloudFs`] の 1 件ぶんの材料——`(ID, 表示名, ルートからの祖先チェーン)`。
+    /// チェーンが空なら「補完できない FS」を表す。
+    type CloudItemFixture<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
     impl FlatIdCloudFs {
-        fn new(items: &[(&str, &str, &[(&str, &str)])]) -> Arc<Self> {
+        fn new(items: &[CloudItemFixture]) -> Arc<Self> {
             let mut names = HashMap::new();
             let mut chains = HashMap::new();
             for (id, name, chain) in items {
@@ -1349,7 +1357,10 @@ mod tests {
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
         assert_eq!(
-            items[0].relative_dir.as_ref().map(|r| r.display().to_string()),
+            items[0]
+                .relative_dir
+                .as_ref()
+                .map(|r| r.display().to_string()),
             Some(r"C:\work".to_string())
         );
         assert!(cloud.asked().is_empty());
