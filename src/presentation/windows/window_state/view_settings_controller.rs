@@ -343,12 +343,22 @@ impl ViewSettingsController {
         let path = pane.active_tab().navigator.get_current_path().clone();
 
         if path.search_base().is_some() {
+            // 落とすのは**いま見ている検索結果の**オーバーライドだけ。読む側（`current_show_hidden`
+            // / `request_navigation`）は URL 一致時しか使わないので、別の検索結果由来の残骸を
+            // 落としても表示は 1 ミリも変わらない——それを「戻した」と言うと嘘になり、無駄な
+            // 再列挙まで走る。
+            let url = path.to_canonical_url();
             let cleared = state
                 .ui
                 .pane_manager
                 .panes
                 .get_mut(pane_index)
                 .map(|p| p.active_tab_mut())
+                .filter(|tab| {
+                    tab.show_hidden_override
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == url)
+                })
                 .and_then(|tab| tab.show_hidden_override.take())
                 .is_some();
             if cleared {
@@ -1212,6 +1222,14 @@ mod tests {
         // オーバーライドが無ければ戻すものが無い（黙って再列挙しない）。
         assert!(!ViewSettingsController::reset_folder_view(&mut state));
         assert!(!listing_in_flight(&state), "戻すものが無ければ再列挙しない");
+
+        // 別の検索結果由来の残骸も「戻すもの」ではない。読む側は URL 一致時しか使わないので、
+        // 落としても表示は変わらない——戻したことにすると嘘の成功になる。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .show_hidden_override = Some(("search://file:///C:/other?q=x".to_string(), true));
+        assert!(!ViewSettingsController::reset_folder_view(&mut state));
+        assert!(!listing_in_flight(&state), "URL の違う残骸では再列挙しない");
 
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
