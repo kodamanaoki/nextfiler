@@ -138,6 +138,9 @@ impl TreeController {
     /// `tree-collapse-all` の直後に追随の側を呼ぶと、祖先の `C:\` / `C:\Windows` には展開の
     /// 印が付くのに `drives://` が畳まれたままなので**画面上は何も起きない**（縦スクロールの
     /// `nMax` が 240 のまま動かなかった）。
+    ///
+    /// 非同期ロードのリトライ（`pending_selection_path` 経由）は追随の側を呼ぶが、それで
+    /// 畳み直されることは無い——セクションを開くのは一方向で、`Keep` は開いたものを閉じない。
     pub fn reveal_current_path(state: &mut WindowState, hwnd: HWND) {
         Self::sync_tree_to_current(state, hwnd, SectionExpansion::Expand);
     }
