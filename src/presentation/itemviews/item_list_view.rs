@@ -2825,6 +2825,13 @@ fn current_selected_node(state: &ViewState) -> Option<usize> {
 /// 折りたたみの経路はここへ全部集まる——▼ の glyph クリック（`on_tree_toggle` の
 /// `select == false`）・`collapse_node`・`collapse_all_nodes`（#1752）・`reset_node_children`。
 /// ここで直さないと、同じ規則を経路の数だけ書くことになる。
+///
+/// **着地したノードを `TreeUiState::last_selected_node` にも同期する**（PR #1825 再レビュー）。
+/// ここはプログラム的な着地なので、[`ItemListView::select_node`] と同じく通知の基準を進めて
+/// おく必要がある。置き去りにすると、glyph クリックの直後に同じ `WM_LBUTTONDOWN` の末尾で
+/// 走る [`notify_tree_select_if_changed`] が、着地した祖先と古い記録の差を**ユーザーの選択
+/// 変更**と読んで `ILVN_TREE_SELECTION_CHANGED` を送り、「選択（ナビ）を変えない」はずの
+/// glyph クリックでアクティブペインがその祖先へ移動する（実機で確認）。
 fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
     let Some(node) = node else {
         return;
@@ -2835,9 +2842,15 @@ fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
         .and_then(|m| m.as_tree())
         .and_then(|t| t.selection_landing(node));
     match landing {
-        Some(idx) => state.selection.select_single(idx),
+        Some(landing) => {
+            state.selection.select_single(landing.index);
+            state.tree.last_selected_node = Some(landing.node);
+        }
         // 可視の祖先が 1 つも無い（ルートごと消えた等）。古い index を残すくらいなら捨てる。
-        None => state.selection.clear_selection(),
+        None => {
+            state.selection.clear_selection();
+            state.tree.last_selected_node = None;
+        }
     }
 }
 

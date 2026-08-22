@@ -42,6 +42,18 @@ struct Node {
     fixed_order: bool,
 }
 
+/// [`TreeItemModel::selection_landing`] の答え。
+///
+/// 選択そのものは**表示 index** で持ち、「直前に選ばれていたノード」の記録は**ノードハンドル**で
+/// 持つ。片方だけ更新すると、着地した行が次のユーザー選択変更として扱われる（PR #1825）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SelectionLanding {
+    /// 着地したノードハンドル。
+    pub node: usize,
+    /// そのノードの表示順 index。
+    pub index: usize,
+}
+
 /// ツリーを可視ノードのフラットリストとして供給する `ItemModel`。
 pub struct TreeItemModel {
     /// 全ノード。アリーナ index がノードハンドルと一致する。削除しない（折り畳みは可視から外すだけ）。
@@ -280,10 +292,9 @@ impl TreeItemModel {
         changed
     }
 
-    /// 構造変更のあと、`node` に置いていた選択を落ち着かせる**表示順 index**（PR #1825 の
-    /// レビュー P2）。
+    /// 構造変更のあと、`node` に置いていた選択を落ち着かせる先（PR #1825 のレビュー P2）。
     ///
-    /// - 変更後も可視なら、そのノードの新しい表示 index（＝同じノードのまま）
+    /// - 変更後も可視なら、そのノード自身
     /// - 不可視になった（祖先が畳まれた・自身が取り除かれた）なら、**最寄りの可視祖先**
     /// - どれも可視でなければ `None`（呼び出し側は選択を捨てる）
     ///
@@ -294,16 +305,20 @@ impl TreeItemModel {
     ///
     /// 最寄りの可視祖先へ落とすのは、畳んだ張本人の行がそこに居るため（ネイティブ TreeView と
     /// 同じ着地）。ルートは常に可視なので、実際にはほぼ必ず `Some` になる。
-    pub fn selection_landing(&self, node: usize) -> Option<usize> {
-        if let Some(index) = self.visible_index_of(node) {
-            return Some(index);
-        }
-        let mut current = self.node_parent(node);
-        while let Some(ancestor) = current {
-            if let Some(index) = self.visible_index_of(ancestor) {
-                return Some(index);
+    ///
+    /// **index だけでなくノードも返す。** 呼び出し側は選択（表示 index）と「直前に選ばれて
+    /// いたノード」の記録（ノードハンドル）の**両方**を更新する必要がある——後者を置き去りに
+    /// すると、着地した祖先が次のユーザー選択変更と読まれて余計なナビゲーションが起きる。
+    pub fn selection_landing(&self, node: usize) -> Option<SelectionLanding> {
+        let mut candidate = Some(node);
+        while let Some(current) = candidate {
+            if let Some(index) = self.visible_index_of(current) {
+                return Some(SelectionLanding {
+                    node: current,
+                    index,
+                });
             }
-            current = self.node_parent(ancestor);
+            candidate = self.node_parent(current);
         }
         None
     }
@@ -645,6 +660,10 @@ mod tests {
     /// 全部畳むと可視は `a`(0) / `b`(1) の 2 行——index 2 は範囲外なので `set_count` が落として
     /// くれるが、**セクションが 8 つ並ぶ実機では範囲内に収まって静かに別ノードへ移る**。
     /// 落とす先を index ではなくノードから決めれば、件数に依らず正しい行に着く。
+    ///
+    /// **ノードも一緒に返すこと**を併せて押さえる（PR #1825 再レビュー）。呼び出し側は選択
+    /// （表示 index）と「直前に選ばれていたノード」の記録の両方を進める必要があり、index だけ
+    /// では後者を正しく更新できない。
     #[test]
     fn selection_lands_on_the_nearest_visible_ancestor_after_collapsing() {
         let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
@@ -656,15 +675,18 @@ mod tests {
         assert_eq!(names(&model), vec!["a", "a1", "a1x", "b"]);
         assert_eq!(
             model.selection_landing(a1x),
-            Some(2),
-            "可視なら自分の index"
+            Some(SelectionLanding {
+                node: a1x,
+                index: 2
+            }),
+            "可視なら自分自身"
         );
 
         // `a1` だけ畳む → `a1x` は不可視。着地は最寄りの可視祖先＝`a1`（index 1）。
         model.set_node_expanded(a1, false);
         assert_eq!(
             model.selection_landing(a1x),
-            Some(1),
+            Some(SelectionLanding { node: a1, index: 1 }),
             "畳んだ張本人の行（a1）へ落ちること。据え置くと index 2 の `b` が選ばれる"
         );
 
@@ -673,7 +695,7 @@ mod tests {
         assert_eq!(names(&model), vec!["a", "b"]);
         assert_eq!(
             model.selection_landing(a1x),
-            Some(0),
+            Some(SelectionLanding { node: a, index: 0 }),
             "祖先を 1 段だけ見るのでは足りない（a1 も不可視）"
         );
     }
@@ -684,7 +706,10 @@ mod tests {
         let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
         model.collapse_all();
         let b = model.root_nodes()[1];
-        assert_eq!(model.selection_landing(b), Some(1));
+        assert_eq!(
+            model.selection_landing(b),
+            Some(SelectionLanding { node: b, index: 1 })
+        );
     }
 
     /// 何も展開していなければ `collapse_all` は `false`（呼び出し側が再レイアウトを省ける）。
