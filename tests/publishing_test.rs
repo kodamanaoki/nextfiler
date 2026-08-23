@@ -22,6 +22,17 @@
 //! 除外は 1 つも要らない。同じ手は `tests/product_name_test.rs` が誤形を組み立てるのに
 //! 使っている。
 //!
+//! # なぜ「リポジトリーに載るファイル」だけを見るか
+//!
+//! 走査の母集合は [`common::tracked_files`]（`git ls-files --cached --others
+//! --exclude-standard`）で、**ディスクを素直に舐めない**。`.gitignore` されているものは
+//! 公開されないうえ、`config.toml`（利用者ごとの実データ）や `.agent/` は**個人の値が
+//! 入っているのが正当**なので、混ぜると検査が「正しい状態」で赤になる。この PR 自身が
+//! 「`config.toml` は追跡されていない」を根拠のひとつにしている以上、検査の側もその線で
+//! 母集合を切る。
+//!
+//! 追跡済みだけに絞らないのは、`git add` 前の新しいファイルを落とさないため。
+//!
 //! 「含んでよい、より長い語」は 2 つある——GitHub のアカウント名（更新チェックの通信先
 //! `kodamanaoki/nextfiler` は実装上必要）と、著作権者の姓（`LICENSE` と `README.md` の
 //! 著作権表示）。**ユーザー名はこの 2 つの真部分文字列**なので、素朴に探すと著作権表示が
@@ -111,7 +122,7 @@ fn no_personal_identifiers_remain_in_the_tree() {
         }
     }
 
-    let files = common::all_files();
+    let files = common::tracked_files();
     let mut scanned = 0usize;
     let mut skipped = Vec::new();
     // 「含んでよい語」ごとの出現数。0 のまま終わったら、その用途が消えたのに表が残っている。
