@@ -397,7 +397,7 @@ impl CloudProvider for DropboxProvider {
         new_name: Option<&'a str>,
         // Dropbox は `timestamp_change_support()` が既定の `None` なので常に `None` が渡る
         // （#1835）。`client_modified` を送れるのはアップロード時だけで、`files/copy_v2` の
-        // 引数には無い——宣言（`update_modified_time` も `Ok(())` で何もしない）と揃えて無視する。
+        // 引数には無い——宣言（`update_modified_time` も実装しない・#1846）と揃えて無視する。
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&src.to_string_lossy())?;
@@ -478,15 +478,13 @@ impl CloudProvider for DropboxProvider {
         Ok(self.get_metadata(http, &target).await.ok())
     }
 
-    async fn update_modified_time<'a>(
-        &'a self,
-        _http: &'a CloudHttp<'a>,
-        _path: &'a Path,
-        _mtime: SystemTime,
-    ) -> Result<(), AppError> {
-        // Dropbox API v2 は修正時刻の直接設定をサポートしていない
-        Ok(())
-    }
+    // `update_modified_time` は実装せず、既定の `Err(AppError::Unsupported)` を使う。
+    // `timestamp_change_support()` も既定の `None` のままで、宣言と実装が対になっている（#1846）。
+    //
+    // Dropbox API v2 に更新日時を直接設定する手段は無い（`client_modified` を申告できるのは
+    // アップロード時だけで、`files/move_v2` にも `files/copy_v2` にも引数が無い）。以前は
+    // 「何もせず `Ok(())`」だったが、それは宣言を読まずに呼んだ経路へ「成功した」と伝える形で、
+    // #1828 が接続型 FS で捨てたのと同じもの。
 
     // ─── I/O ──────────────────────────────────────────────────────────────
 

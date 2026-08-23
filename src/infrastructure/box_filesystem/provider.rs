@@ -521,8 +521,10 @@ impl CloudProvider for BoxProvider {
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
         // Box は `timestamp_change_support()` が既定の `None` なので常に `None` が渡る（#1835）。
-        // `content_modified_at` を送れるのは**アップロード時だけ**で、`POST /files/{id}/copy` の
-        // body には無い——受け取っても反映する手段が無いため、宣言と揃えて無視する。
+        // 反映する手段が無いため、宣言と揃えて無視する——実測 2026-08-23: コピー先の
+        // `modified_at`（この FS が読む値）はコピー時刻になり、`POST /files/{id}/copy` の body に
+        // `content_modified_at` を載せても**無視される**（コピー元の値がそのまま継承される）。
+        // 詳細は `update_modified_time` を実装しない理由（#1846）を参照。
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
@@ -601,32 +603,25 @@ impl CloudProvider for BoxProvider {
         }
     }
 
-    async fn update_modified_time<'a>(
-        &'a self,
-        http: &'a CloudHttp<'a>,
-        path: &'a Path,
-        mtime: SystemTime,
-    ) -> Result<(), AppError> {
-        let id = extract_file_id(path);
-        let secs = mtime
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let dt = chrono::DateTime::from_timestamp(secs as i64, 0)
-            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
-        let body = serde_json::json!({ "content_modified_at": dt.to_rfc3339() });
-        // タイムスタンプはファイル本体の属性。フォルダーには適用しない（files のみ）。
-        let resp = http
-            .client
-            .put(format!("{}/files/{}", http.base_url, id))
-            .bearer_auth(http.token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-        check_box_response(resp, "update_modified_time").await?;
-        Ok(())
-    }
+    // `update_modified_time` は実装せず、既定の `Err(AppError::Unsupported)` を使う。
+    // `timestamp_change_support()` も既定の `None` のままで、宣言と実装が対になっている（#1846）。
+    //
+    // **Box に書き込む口はあるが、この FS が更新日時として読んでいる値は動かせない。** 実測
+    // 2026-08-23（実アカウント）:
+    //
+    // - `PUT /files/{id}` に `content_modified_at` を送ると 200 で、その値は確かに変わる。
+    //   しかし `modified_at` は**その PUT によって「今」へ進む**。
+    // - `modified_at` はサーバー側の最終更新時刻で、クライアントからは指定できない
+    //   （アップロード時に `content_modified_at` を申告しても `modified_at` は受信時刻）。
+    //
+    // この FS が `FileItem::last_modified` に採るのは `modified_at`（`models.rs`。作成日時が
+    // `created_at` なのと揃えてある・#1748）。つまり実装を残したまま宣言を上げると、利用者から
+    // 見て「変更したのに変わらない」どころか**指定と逆向きに現在時刻へ進む**——#1828 が
+    // `Ok(())` を捨てた理由の、さらに悪い版になる。
+    //
+    // 読み側を `content_modified_at` へ移せばこの機能は成立する（コピーでは自動継承されることも
+    // 実測済み）が、それは Box の更新日時としてどちらを見せるかという別の判断で、表示・ソート・
+    // 転送の比較すべてに及ぶ。#1847 へ切り出した。
 
     // ─── I/O ──────────────────────────────────────────────────────────────
 

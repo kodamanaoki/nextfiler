@@ -271,7 +271,7 @@ POST /files/list_folder
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/copy_v2`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /files/create_folder_v2` |
 | ファイル作成 | `create_file` | ✅ 実装済 | `POST /files/upload`（空コンテンツ） |
-| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | Dropbox API v2 は更新日時の直接設定に未対応のため `Ok(())` を返すのみ（実変更なし） |
+| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | Dropbox API v2 は更新日時の直接設定に未対応（`client_modified` を申告できるのはアップロード時だけ）。`AppError::Unsupported` を返す（#1846。以前は `Ok(())` で黙って成功していた） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | `Ok(())` を返すのみ（実変更なし） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。項目パスから合成） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Dropbox にデスクトップ Office 用の直リンクは無い |

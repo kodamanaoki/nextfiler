@@ -6,7 +6,9 @@
 //! その綴りを [`RestCloudProviderCase`] に落とし、契約の側をここへ一本化する。
 //!
 //! Dropbox も同じ [`RestCloudFileSystem`] だが、id ではなくパスでアイテムを指すため
-//! ここの契約（`scheme://{id}` の正規化・id を返す作成系）には乗らない。
+//! ここの契約（`scheme://{id}` の正規化・id を返す作成系）には乗らない。**ケース記述を要さない
+//! [`assert_timestamp_declaration_matches_implementation`] だけは 3 provider 共通**で、
+//! 宣言と実装の対応は provider の形に依らない規約だから（#1846）。
 //!
 //! 名前は同じでも**中身が同型でない**ものは、意図的に各 `tests.rs` へ残してある。
 //! `test_resolve_virtual_path_fills_parent_chain` は `VirtualPath` の variant が
@@ -147,6 +149,97 @@ pub async fn assert_api_contract<P: CloudProvider>(case: &RestCloudProviderCase)
     assert_list_page_maps_entries::<P>(case).await;
     assert_create_file_returns_id::<P>(case).await;
     assert_copy_one_file::<P>(case).await;
+    assert_timestamp_declaration_matches_implementation::<P>(
+        case.label,
+        &case.virtual_path(COPY_SRC_ID),
+    )
+    .await;
+}
+
+/// `timestamp_change_support()` の宣言と `update_modified_time` の実装が**対**であること
+/// （#1846）。
+///
+/// **ケース記述を要さないので Dropbox からも呼べる。** このハーネスの他の契約は
+/// `scheme://{id}` を前提にしていて Dropbox は乗らないが、宣言と実装の対応は provider の形に
+/// 依らない規約なので、3 provider すべてが同じ 1 本を通る。ここを provider ごとの `tests.rs` へ
+/// 書き写すと、#1828 と #1846 で 2 度踏んだ「片方だけ直して割れる」がテスト側で再発する。
+///
+/// 両側を見る:
+///
+/// - 宣言が `None`: `Err(AppError::Unsupported)` を返し、**1 往復も払わない**
+///   （catch-all を `expect(0)` で見張る）。`Ok(())` で黙って成功すると、宣言を読まずに
+///   呼んだ経路が「変更できた」と受け取る（#1828 が接続型で捨てた形）。
+/// - 宣言が `None` 以外: 渡した日時を**載せて送り**、成功すること。本文の綴りは provider ごとに
+///   違う（Drive は `modifiedTime` の RFC 3339）ので、[`MODIFIED_DATE`] が本文のどこかに
+///   現れることだけを見る。載せずに送る実装は、どの catch-all にも一致せず 501 で落ちる。
+pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvider>(
+    label: &str,
+    path: &Path,
+) {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::TimestampSupport;
+
+    // provider が使いうる動詞を網羅する。mockito はメソッドを完全一致で見るため、
+    // `Matcher::Any` で覆えるのはパスだけ。
+    const METHODS: [&str; 5] = ["GET", "PUT", "POST", "PATCH", "DELETE"];
+
+    let declares_none = P::create().timestamp_change_support() == TimestampSupport::None;
+    let mut server = Server::new_async().await;
+    let mut mocks = Vec::new();
+    for method in METHODS {
+        let mock = server.mock(method, Matcher::Any);
+        let mock = if declares_none {
+            mock.expect(0)
+        } else {
+            mock.match_body(Matcher::Regex(MODIFIED_DATE.to_string()))
+                .with_status(200)
+                .with_body("{}")
+        };
+        mocks.push(mock.create_async().await);
+    }
+
+    let url = server.url();
+    let client = client();
+    let provider = P::create();
+    let result = provider
+        .update_modified_time(
+            &CloudHttp {
+                client: &client,
+                base_url: &url,
+                token: "dummy_token",
+            },
+            path,
+            modified_time(),
+        )
+        .await;
+
+    if declares_none {
+        assert!(
+            matches!(result, Err(AppError::Unsupported)),
+            "{label}: 宣言が None なら update_modified_time は Unsupported を返すべき: {result:?}"
+        );
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    } else {
+        result.unwrap_or_else(|e| {
+            panic!("{label}: 宣言した provider は出所の日時を載せて送るべき: {e:?}")
+        });
+        assert!(
+            any_mock_matched(&mocks).await,
+            "{label}: update_modified_time が要求を 1 件も送っていない"
+        );
+    }
+}
+
+/// [`assert_timestamp_declaration_matches_implementation`] 用。どれか 1 つでも一致したか。
+async fn any_mock_matched(mocks: &[mockito::Mock]) -> bool {
+    for mock in mocks {
+        if mock.matched_async().await {
+            return true;
+        }
+    }
+    false
 }
 
 /// `extract_file_id` は仮想パスからスキームを剥がし、ナビゲーション経由で来る裸 id は
