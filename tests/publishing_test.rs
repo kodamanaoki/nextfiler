@@ -13,12 +13,13 @@
 //!    テストの入力値と doc コメントに合わせて 20 か所あった。**Issue が挙げていたのは
 //!    そのうち 11 か所だけ**で、残りは同じ値が別のファイルへ写っていたもの。目視で数え
 //!    直す限り同じ取りこぼしが起きるので、値のほうを検査に持たせる。
-//! 3. **ランタイム依存に、許容的な選択肢を持たないコピーレフトのクレートが無いこと**（#1837）
-//!    — GPL-3.0 の `noalloc` が `hadris-iso` → `hadris-common` の**2 段下**に入っており、
-//!    MIT で配るバイナリーと両立しなかった。直接の依存だけ見ても出てこない位置なので、
-//!    推移的な到達集合ぜんぶを数える。あわせて [`THIRD-PARTY-NOTICES.md`] が申告している
-//!    クレート数が実際と一致することも見る——あの表は依存を足すたびに古くなり、古くなった
-//!    ことが誰にも見えない。
+//! 3. **ランタイム依存が、許容的なライセンスだけで満たせること**（#1837） — GPL-3.0 の
+//!    `noalloc` が `hadris-iso` → `hadris-common` の**2 段下**に入っており、MIT で配る
+//!    バイナリーと両立しなかった。直接の依存だけ見ても出てこない位置なので、推移的な
+//!    到達集合ぜんぶを数える。判定は [`PERMISSIVE_LICENSES`] の**許可リスト**で行い、
+//!    表に無い識別子は失敗側へ倒す（下記「なぜ除外を持たないか」と同じ理屈）。
+//!    あわせて [`THIRD-PARTY-NOTICES.md`] が申告しているクレート数が実際と一致することも
+//!    見る——あの表は依存を足すたびに古くなり、古くなったことが誰にも見えない。
 //!
 //! [`THIRD-PARTY-NOTICES.md`]: ../THIRD-PARTY-NOTICES.md
 //!
@@ -269,19 +270,45 @@ fn the_license_section_stops_at_the_next_heading() {
 // ランタイム依存のライセンス（#1837）
 // ---------------------------------------------------------------------------
 
-/// バイナリーを配ったときに**配布物全体へ伝播する**コピーレフト。
+/// バイナリーを配っても**配布物全体へコピーレフトが伝播しない**と判断した SPDX 識別子。
 ///
-/// `MPL-2.0` / `EPL` / `CDDL` を入れていないのは、これらがファイル単位のコピーレフトで、
-/// 当該ファイル自体を改変しない限りリンクしただけの成果物へは伝播しないため。実際
-/// `option-ext` が MPL-2.0 で入っていて、[`THIRD-PARTY-NOTICES.md`] で告知したうえで
-/// 受け入れている。ここへ足すと**正しい状態が赤になる**ので、伝播するものだけを並べる。
+/// # なぜ許可リストなのか（拒否リストにしない）
 ///
-/// 綴りは SPDX の識別子そのものと、`<識別子>-` で始まるものに一致させる。`AGPL` /
-/// `LGPL` を別立てにしているのはそのため——`"AGPL-3.0".starts_with("GPL-")` は false で、
-/// `GPL` の 1 語では捕まらない。
+/// 「コピーレフトの綴りを並べて、それ以外を通す」形にすると、**表に無い識別子が黙って
+/// 通る**——`CECILL-2.1` のような強いコピーレフトを引いても緑のままになる。表から漏れる
+/// ことは必ず起きるので、漏れたときにどちらへ倒れるかで形を選ぶ。ここは冒頭の「なぜ除外を
+/// 持たないか」と同じ理屈で、**知らないものは失敗側**へ倒す（#1544 の教訓）。
+///
+/// 未知の識別子に出会ったら、それが何かを判断してこの表に足す（または足さずに依存を
+/// 見送る）。**判断を人がしたことが差分に残る**のが、この形のもう 1 つの狙い。
+///
+/// `MPL-2.0` を入れているのは意図的な受け入れ。ファイル単位のコピーレフトで、当該ファイル
+/// 自体を改変しない限りリンクしただけの成果物へは伝播しない（`option-ext` が該当し、
+/// [`THIRD-PARTY-NOTICES.md`] で告知している）。**同じ理屈が通りそうな `EPL` / `CDDL` は
+/// あえて入れていない**——実際に引いたときに人が判断すればよく、先回りして通すと
+/// 「判断が差分に残る」性質が消える。
 ///
 /// [`THIRD-PARTY-NOTICES.md`]: ../THIRD-PARTY-NOTICES.md
-const VIRAL_COPYLEFT: &[&str] = &["GPL", "LGPL", "AGPL", "SSPL", "OSL", "EUPL"];
+const PERMISSIVE_LICENSES: &[&str] = &[
+    // 現にランタイム依存に出てくるもの。
+    "0BSD",
+    "Apache-2.0",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "bzip2-1.0.6",
+    // ファイル単位のコピーレフト。上の doc コメントのとおり意図して受け入れている。
+    "MPL-2.0",
+];
 
 /// ランタイム依存 1 件。
 struct RuntimeCrate {
@@ -437,55 +464,85 @@ fn tokenize(expression: &str) -> Result<Vec<Token>, String> {
     Ok(folded)
 }
 
-/// 1 つの SPDX 識別子が、伝播するコピーレフトか。
-fn is_viral(id: &str) -> bool {
-    let id = id.to_ascii_uppercase();
-    // `GPL-2.0+` のような旧い「以降」表記。`+` は伝播の有無を変えない。
-    let id = id.strip_suffix('+').unwrap_or(&id);
-    VIRAL_COPYLEFT
+/// 1 つの SPDX 識別子が、許可リストに載っているか。
+///
+/// 大小は無視する（`Unlicense` と `UNLICENSE` を別物にしない）。`GPL-2.0+` のような旧い
+/// 「以降」表記の `+` は落として比べる——落とさないと表に載らず、`+` 付きだけが未知として
+/// 挙がる。どのみち許可リストに `GPL` 系は無いので、判定は変わらない。
+fn is_permissive(id: &str) -> bool {
+    let id = id.strip_suffix('+').unwrap_or(id);
+    PERMISSIVE_LICENSES
         .iter()
-        .any(|viral| id == *viral || id.starts_with(&format!("{viral}-")))
+        .any(|known| known.eq_ignore_ascii_case(id))
 }
 
-/// SPDX 式に「伝播するコピーレフトを含まない選択肢」が 1 つ以上あるか。
+/// SPDX 式を読んだ結果。
+struct LicenseVerdict {
+    /// 許可リストだけで満たせる選択肢が 1 つ以上あるか。
+    permissive: bool,
+    /// 式の中に出てきた、許可リストに無い識別子。`permissive` が true でも入りうる
+    /// （`MIT OR CECILL-2.1` は MIT を選べるので通るが、見慣れない綴りは記録する）。
+    unknown: Vec<String>,
+}
+
+/// SPDX 式に「許可リストだけで満たせる選択肢」が 1 つ以上あるか。
 ///
 /// `OR` は選べるので、片方が許容的なら義務は生じない（`self_cell` の
 /// `Apache-2.0 OR GPL-2.0-only` がこれ）。`AND` は両方に従う必要があるので逃げ道に
 /// ならない。解釈できない式は `Err` を返す——**読めなかったものを黙って通すと、検査は
 /// 危険側へ倒れる**。
-fn has_permissive_choice(expression: &str) -> Result<bool, String> {
+fn read_license(expression: &str) -> Result<LicenseVerdict, String> {
     let tokens = tokenize(expression)?;
     let mut position = 0;
-    let value = parse_or(&tokens, &mut position)?;
+    let mut unknown = Vec::new();
+    let permissive = parse_or(&tokens, &mut position, &mut unknown)?;
     if position != tokens.len() {
         return Err(format!("{position} 番目より後ろが余っている"));
     }
-    Ok(value)
+    Ok(LicenseVerdict {
+        permissive,
+        unknown,
+    })
 }
 
-fn parse_or(tokens: &[Token], position: &mut usize) -> Result<bool, String> {
-    let mut value = parse_and(tokens, position)?;
+fn parse_or(
+    tokens: &[Token],
+    position: &mut usize,
+    unknown: &mut Vec<String>,
+) -> Result<bool, String> {
+    let mut value = parse_and(tokens, position, unknown)?;
     while tokens.get(*position) == Some(&Token::Or) {
         *position += 1;
-        value |= parse_and(tokens, position)?;
+        // `|=` ではなく明示的に評価する——短絡すると右辺の未知の識別子を記録し損ねる。
+        let right = parse_and(tokens, position, unknown)?;
+        value = value || right;
     }
     Ok(value)
 }
 
-fn parse_and(tokens: &[Token], position: &mut usize) -> Result<bool, String> {
-    let mut value = parse_atom(tokens, position)?;
+fn parse_and(
+    tokens: &[Token],
+    position: &mut usize,
+    unknown: &mut Vec<String>,
+) -> Result<bool, String> {
+    let mut value = parse_atom(tokens, position, unknown)?;
     while tokens.get(*position) == Some(&Token::And) {
         *position += 1;
-        value &= parse_atom(tokens, position)?;
+        let right = parse_atom(tokens, position, unknown)?;
+        value = value && right;
     }
     Ok(value)
 }
 
-fn parse_atom(tokens: &[Token], position: &mut usize) -> Result<bool, String> {
+fn parse_atom(
+    tokens: &[Token],
+    position: &mut usize,
+    unknown: &mut Vec<String>,
+) -> Result<bool, String> {
     match tokens.get(*position) {
         Some(Token::Open) => {
             *position += 1;
-            let value = parse_or(tokens, position)?;
+            let value = parse_or(tokens, position, unknown)?;
             if tokens.get(*position) != Some(&Token::Close) {
                 return Err("閉じ括弧が無い".to_string());
             }
@@ -493,7 +550,10 @@ fn parse_atom(tokens: &[Token], position: &mut usize) -> Result<bool, String> {
             Ok(value)
         }
         Some(Token::Id(id)) => {
-            let value = !is_viral(id);
+            let value = is_permissive(id);
+            if !value {
+                unknown.push(id.clone());
+            }
             *position += 1;
             Ok(value)
         }
@@ -525,12 +585,14 @@ fn no_runtime_dependency_forces_a_copyleft_license() {
             .unwrap();
             continue;
         };
-        match has_permissive_choice(expression) {
-            Ok(true) => {}
-            Ok(false) => writeln!(
+        match read_license(expression) {
+            Ok(verdict) if verdict.permissive => {}
+            Ok(verdict) => writeln!(
                 violations,
-                "  {} {} :: {expression}",
-                item.name, item.version
+                "  {} {} :: {expression}\n      許可リストに無い識別子: {}",
+                item.name,
+                item.version,
+                verdict.unknown.join(" / ")
             )
             .unwrap(),
             Err(why) => writeln!(
@@ -544,10 +606,34 @@ fn no_runtime_dependency_forces_a_copyleft_license() {
 
     assert!(
         violations.is_empty(),
-        "許容的な選択肢を持たないコピーレフトのクレートがランタイム依存に入っている。\n\
+        "許容的な選択肢を持たないクレートがランタイム依存に入っている。\n\
          このままバイナリーを配ると配布物全体がそのライセンスになり、`{LICENSE_ID}` と\n\
-         食い違う（#1837）:\n{violations}"
+         食い違う可能性がある（#1837）:\n{violations}\n\
+         挙がった識別子が実際には許容的なら、判断のうえ `PERMISSIVE_LICENSES` へ足すこと\n\
+         （知らない綴りを黙って通さないために、この表は許可リストにしてある）。"
     );
+}
+
+/// 許可リスト自身が壊れていないこと。
+///
+/// 許可リスト方式の弱点は**表への書き足しが検査を素通しにする**ことなので、表の側を守る。
+#[test]
+fn the_permissive_allowlist_is_well_formed() {
+    let mut seen = HashSet::new();
+    for entry in PERMISSIVE_LICENSES {
+        assert!(
+            seen.insert(entry.to_ascii_lowercase()),
+            "`{entry}` が PERMISSIVE_LICENSES に重複している"
+        );
+        assert!(!entry.is_empty(), "空の識別子が入っている");
+        // コピーレフトの綴りが紛れ込んだら落とす。`MPL-2.0` は意図した受け入れなので、
+        // ここで見るのは配布物全体へ伝播する GPL 系だけ。
+        let upper = entry.to_ascii_uppercase();
+        assert!(
+            !upper.contains("GPL"),
+            "`{entry}` は GPL 系。許可リストへ入れてはいけない"
+        );
+    }
 }
 
 /// `THIRD-PARTY-NOTICES.md` が申告しているクレート数が、実際のランタイム依存と一致すること。
@@ -642,7 +728,9 @@ fn the_spdx_reader_handles_the_expressions_actually_in_the_tree() {
         "Unlicense/MIT",                                       // walkdir
     ] {
         assert!(
-            has_permissive_choice(expression).unwrap_or_else(|why| panic!("{expression}: {why}")),
+            read_license(expression)
+                .unwrap_or_else(|why| panic!("{expression}: {why}"))
+                .permissive,
             "`{expression}` は許容側を選べるはず"
         );
     }
@@ -657,17 +745,45 @@ fn the_spdx_reader_handles_the_expressions_actually_in_the_tree() {
         "GPL-2.0 WITH Classpath-exception-2.0", // 例外が付いてもコピーレフトのまま
         "MIT AND GPL-3.0",                      // AND は逃げ道にならない
         "(MIT OR Apache-2.0) AND GPL-3.0",
+        // 表に無い識別子は通さない。拒否リスト方式ならここが全部素通りしていた
+        // （PR#1841 のレビュー指摘）。
+        "CECILL-2.1",
+        "EPL-2.0",
+        "CDDL-1.0",
+        "SSPL-1.0",
+        "MIT AND CECILL-2.1",
     ] {
         assert!(
-            !has_permissive_choice(expression).unwrap_or_else(|why| panic!("{expression}: {why}")),
+            !read_license(expression)
+                .unwrap_or_else(|why| panic!("{expression}: {why}"))
+                .permissive,
             "`{expression}` に許容側は無いはず"
+        );
+    }
+
+    // 許可リストに無い識別子は、通った式でも記録される（違反メッセージに出すため）。
+    let verdict = read_license("MIT OR CECILL-2.1").expect("読めるはず");
+    assert!(verdict.permissive, "MIT を選べるので通る");
+    assert_eq!(
+        verdict.unknown,
+        vec!["CECILL-2.1".to_string()],
+        "OR の右辺を短絡して読み飛ばしていないこと"
+    );
+
+    // 大小と `+` の揺れを吸収すること。
+    for expression in ["mit", "APACHE-2.0", "MIT-0"] {
+        assert!(
+            read_license(expression)
+                .unwrap_or_else(|why| panic!("{expression}: {why}"))
+                .permissive,
+            "`{expression}` は許可リストに載っているはず"
         );
     }
 
     // 解釈できないものは Err。通してはいけない。
     for expression in ["", "MIT OR", "(MIT", "MIT)", "MIT Apache-2.0", "MIT WITH"] {
         assert!(
-            has_permissive_choice(expression).is_err(),
+            read_license(expression).is_err(),
             "`{expression}` は解釈できないはず"
         );
     }
