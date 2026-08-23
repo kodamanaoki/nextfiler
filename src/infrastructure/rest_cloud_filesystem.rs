@@ -1211,6 +1211,13 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         })?
     }
 
+    /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。
+    ///
+    /// 受け付けるかは provider 側の宣言で決まる（[`Self::timestamp_change_support`]）。宣言が
+    /// `None` の provider では [`CloudProvider::update_modified_time`] の既定が
+    /// [`AppError::Unsupported`] を返すため、呼び出し口の門番
+    /// （`apply_timestamp_change` / `transfer_timestamps::dest_accepts_timestamps`）を抜けて
+    /// 届いても**黙って成功したことにはならない**（#1846。接続型で #1828 が採ったのと同じ形）。
     fn update_timestamps(
         &self,
         path: &Path,
