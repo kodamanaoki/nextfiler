@@ -184,7 +184,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |------|---------|------|
 | 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
 | データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
-| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。両者の `modified` は出所の更新日時（#1835。下記） |
+| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` / `move_one` / `rename` の `modified` は名前を載せた要求で飛ぶ更新日時（#1835 / #1845。下記） |
 | 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
 | ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー |
@@ -227,7 +227,7 @@ override しない。したがって**同一アカウント内**の copy/move �
 
 | ユーザーの選択 | 実際の動き |
 |---------------|-----------|
-| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename` → ⑤②で観測した更新日時へ戻す（#1835）** の 5 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
+| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`（出所の更新日時を同じ要求に載せる。#1835 / #1845）** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
 | 上書き（フォルダー同士） | 投げる前に `AppError::OverwriteUnsupported`。既存フォルダーを中身ごと消すことになり、Explorer やクロス FS コピーの「マージして中のファイルごとに尋ねる」と結果が別物になるため（#1102 / #1124 と同じ判断） |
 | スキップ | その項目を飛ばす（1 リクエストも投げない） |
 | 両方残す | `application::unique_name::resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）で決めた名前を `copy_one` / `move_one` の `new_name` に載せる。空き名の判定は宛先フォルダーを 1 度だけ列挙して行う（大小は区別しない） |
@@ -261,18 +261,23 @@ id 系では合成もできないため。
   `modifiedTime` が現在時刻になり、同じ body に `modifiedTime` を足せば保たれた。だから
   `move_one` は `copy_one` と同じ契約で、**往復は増えない**。名前を変えない移動には `None` が渡り、
   出所を引く往復も走らない（`renamed_move_modified`）。
-- **上書きの後始末の改名でもう一度動く。** 上書きは「一時名で転送 → 既存を削除 → 目的の名前へ
-  改名」の 3 手なので、最後の改名が**コピーで揃えた日時も、移動で運んできた日時も**上書きして
-  しまう。`commit_replace` は改名のあとに `restore_modified_after_rename` で戻す。
-  - **戻す値は転送より前に採ること。** 「改名の直前に置かれている実体を観測すればよい」は
+- **`rename` も同じ契約**（#1845）。名前を載せた要求で日時が動くなら、それは転送の中の改名でも
+  利用者の F2 でも同じこと。共通層は改名の前に現在の値を引き、`rename` の `modified` へ渡す。
+  - **上書きの後始末の改名でもう一度動く。** 上書きは「一時名で転送 → 既存を削除 → 目的の名前へ
+    改名」の 3 手なので、最後の改名が**コピーで揃えた日時も、移動で運んできた日時も**上書きして
+    しまう。`commit_replace` は出所の値を `rename` へそのまま渡す（#1845 より前は改名のあとに
+    `update_modified_time` を撃つ 2 往復だった）。
+  - **渡す値は転送より前に採ること。** 「改名の直前に置かれている実体を観測すればよい」は
     **移動では成り立たない**——一時名での移動は `move_one` が `name` を同じリクエストに載せる
     ＝改名でもあるので、**運び終えた時点でもう日時は飛んでいる**。実アカウントでの検証で上書き
     移動だけが転送時刻になって分かった（モックは自分が書いた日時を返すので、この食い違いは
     原理的に出ない）。移動そのものが日時を保つこととは別の話。
-  - **能力の判定を繰り返さない。** `restore_modified_after_rename` へ渡る値は `source_modified`
-    が採ったものだけで、宣言が `None` の provider ではそこで `None` に潰れている。ここでもう
-    一度宣言を見る腕は**到達しないので変異検証も素通りする**。
-  - 往復が増えるのは**上書きのときだけ**（`PATCH` 1 本）。
+  - **利用者の改名（F2 / 一括リネーム）ではフォルダーも対象**（`rename_modified`）。転送側が
+    フォルダーを外すのは宛先の実 id を持てないからで、改名は既存の実体をそのまま指すのでその
+    制約が無い。実測 2026-08-23: フォルダーの `PATCH {name}` も日時を進め、`modifiedTime` を
+    足せば保たれた。**転送の「フォルダーは対象外」をそのまま流用すると、この経路だけ直らない。**
+  - 往復が増えるのは**現在値を引く GET 1 本**だけ（宣言が `None` 以外の provider のみ）。改名
+    そのものは 1 リクエストのまま——**名前を据えてから日時を戻す 2 往復にはしない。**
 
 **名前の同一性**（どこまで同じ名前とみなすか）は `CloudProvider::name_equivalence()` の 1 箇所で決め、
 衝突検出・「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を

@@ -233,7 +233,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media` |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
-| リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name": ... }` |
+| リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
 | コピー | `copy_items` | ✅ 実装済 | `POST /files/{id}/copy` |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /files/{id}?addParents=...&removeParents=...` |
