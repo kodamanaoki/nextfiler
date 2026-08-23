@@ -116,6 +116,10 @@ impl IsoNamespace {
     ///
     /// RRIP 代替名（NM entry）がある場合はそのまま返す。セミコロンを含む名前も有効なため
     /// strip_version を適用しない。生名の場合のみバージョン番号サフィックスを除去する。
+    ///
+    /// `joliet` のときに RRIP 名が混ざることはない——`hadris-iso` は SUSP を検出したときしか
+    /// `DirEntry::rrip` を組まず、[`Self::select`] が Joliet を選ぶのは RRIP が無いときだけ。
+    /// つまり Joliet レコードの system use 領域が SUSP と誤読されて偽の名前が出る余地は無い。
     fn display_name(&self, entry: &DirEntry) -> String {
         if let Some(ref rrip) = entry.rrip
             && let Some(ref nm) = rrip.alternate_name
@@ -887,11 +891,23 @@ mod tests {
                 base + ISO_SECTOR_SIZE as usize <= image.len(),
                 "終端記述子に当たる前にイメージが尽きた"
             );
+            assert_eq!(
+                &image[base + 1..base + 6],
+                b"CD001",
+                "セクター {sector} がボリューム記述子ではない"
+            );
             // 0xFF = 終端記述子、0x02 = SVD。version は SVD の 7 バイト目。
             match image[base] {
                 0xFF => break,
                 0x02 if image[base + 6] == 1 => {
                     let field = base + ESCAPE_SEQUENCES_OFFSET;
+                    // 埋めが既にスペースでなければ、この書き換えは対照を作れていない
+                    // ——上流が書き出しを変えたら 2 つの ISO が同じ物になり、
+                    // 「検出できる側」の検査が黙って消える。
+                    assert!(
+                        image[field + 3..field + 32].iter().all(|b| *b == b' '),
+                        "エスケープシーケンス欄がスペース埋めで書かれていない"
+                    );
                     // 先頭 3 バイト（`%/E` など）はそのまま、残りの埋めだけを潰す。
                     image[field + 3..field + 32].fill(0);
                     patched += 1;
