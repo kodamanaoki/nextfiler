@@ -339,6 +339,9 @@ impl CloudProvider for DropboxProvider {
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
+        // `copy_one` と同じく、宣言が `None` なので常に `None` が渡る（#1845）。`files/move_v2`
+        // の引数に `client_modified` は無く、渡ってきても反映する手段が無い。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&target.to_string_lossy())?;
         // 親ディレクトリパスを取得して新名前を結合

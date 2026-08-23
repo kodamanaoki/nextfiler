@@ -129,11 +129,27 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<PathBuf, AppError>> + Send + 'a;
 
     /// アイテムをリネームする。
+    ///
+    /// `modified` は**改名の前にその項目が持っていた更新日時**（#1845）。名前を載せた要求を
+    /// 更新として扱い、更新日時を現在時刻へ進める FS がある（実測 2026-08-23: Google Drive の
+    /// `PATCH /files/{id}` に `name` だけを載せると `modifiedTime` が現在時刻になる。同じ body に
+    /// `modifiedTime` を足せば保たれ、往復も増えない）。ローカル・SFTP・FTP・WebDAV の改名は
+    /// 更新日時を動かさないので、**同じ操作の結果が FS によって割れないようにここで揃える**。
+    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
+    /// この値を反映すること（`copy_one` / `move_one` と同じ契約）。
+    ///
+    /// `None` が渡るのは、宣言が `None` の provider（呼び出し側が出所の往復を省く）と、
+    /// 現在値が読めなかった場合。**現在時刻などで埋めないこと。**
+    ///
+    /// **フォルダーにも渡る**（`copy_one` / `move_one` と違う点）。改名は既存の実体を指すので
+    /// 宛先の実 id を持てない問題が無く、実測でもフォルダーの `PATCH {name}` は同じく日時を
+    /// 進め、`modifiedTime` を足せば保たれた。
     fn rename<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
+        modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// [`delete_one`](Self::delete_one) がサーバー側のごみ箱を経由せず完全に削除するか（#862）。
@@ -539,14 +555,33 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     /// 運ぶのに、日時の材料が揃わないことを理由に転送そのものを失敗させるのは筋が違う
     /// （`transfer_timestamps::apply_modified` の扱いに揃える）。
     async fn source_modified(&self, http: &CloudHttp<'_>, src: &Path) -> Option<SystemTime> {
-        if self.provider.timestamp_change_support() == TimestampSupport::None {
-            return None;
-        }
-        let item = self.provider.get_metadata(http, src).await.ok()?;
+        let item = self.declared_metadata(http, src).await?;
         if item.is_dir() {
             return None;
         }
         item.last_modified
+    }
+
+    /// 更新日時のために 1 往復払ってよいかを見て、よければメタデータを引く（#1835 / #1845）。
+    ///
+    /// **能力宣言を見る腕はここ 1 本だけ**にする。日時を反映できない provider へ渡す値を
+    /// 集める往復は丸ごと無駄で、宣言のたびに呼び出し側へ条件が散ると片方だけ直した日に
+    /// 食い違う。取得の失敗は `None`（ベストエフォート）。
+    async fn declared_metadata(&self, http: &CloudHttp<'_>, path: &Path) -> Option<FileItem> {
+        if self.provider.timestamp_change_support() == TimestampSupport::None {
+            return None;
+        }
+        self.provider.get_metadata(http, path).await.ok()
+    }
+
+    /// 改名の前に、その項目が今持っている更新日時を採る（#1845）。
+    ///
+    /// [`source_modified`](Self::source_modified) と違って**フォルダーも対象**。あちらが
+    /// フォルダーを外すのはサーバーサイド転送が宛先の実 id を持てないからで、改名は既存の
+    /// 実体をそのまま指すのでその制約が無い。実測 2026-08-23: フォルダーの `PATCH {name}` も
+    /// `modifiedTime` を現在時刻へ進め、同じ body に `modifiedTime` を載せれば保たれた。
+    async fn rename_modified(&self, http: &CloudHttp<'_>, target: &Path) -> Option<SystemTime> {
+        self.declared_metadata(http, target).await?.last_modified
     }
 
     /// 別名で移すときだけ [`source_modified`](Self::source_modified) を通す（#1835）。
@@ -721,6 +756,18 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     ///
     /// 一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さないため
     /// （フラット id 系では合成できない）。`temp` は宛先で一意なので取り違えは起きない。
+    ///
+    /// `modified` は**出所の更新日時**（#1835）。最後の改名は名前を載せた要求なので、渡さないと
+    /// 転送で揃えた日時をここで現在時刻へ進めてしまう——「同じコピーなのに、宛先に同名が
+    /// 有るかどうかで結果が変わる」ことになる。[`CloudProvider::rename`] が同じ要求に載せるので
+    /// 往復は増えない（#1845 より前は改名のあとに `update_modified_time` を撃つ 2 往復だった）。
+    ///
+    /// **`modified` は転送より前に採ったもの**でなければならない。「改名の直前に置かれている
+    /// 実体を観測すればよい」は**移動では成り立たない**——一時名での移動は `move_one` が
+    /// `name` を同じ PATCH に載せるので、**運び終えた時点でもう日時は飛んでいる**（実測: 実
+    /// アカウントで上書き移動が転送時刻になった。モックは自分が書いた日時を返すので、この
+    /// 食い違いは原理的に出ない）。移動そのものが日時を保つこと（親の付け替えだけの PATCH）と
+    /// 混同しないこと。
     async fn commit_replace(
         &self,
         http: &CloudHttp<'_>,
@@ -736,54 +783,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             .await?
             .ok_or_else(|| AppError::PathNotFound(temp.to_string()))?;
         self.provider.delete_one(http, existing).await?;
-        self.provider.rename(http, &placed.path, name).await?;
-        self.restore_modified_after_rename(http, &placed.path, modified)
-            .await;
+        self.provider
+            .rename(http, &placed.path, name, modified)
+            .await?;
         Ok(())
-    }
-
-    /// 名前を据え直したあと、その項目の更新日時を**出所の値へ戻す**（#1835）。
-    ///
-    /// **名前を変える PATCH で更新日時が進む FS がある**（実測 2026-08-23: Google Drive の
-    /// `PATCH /files/{id}` に `name` を載せると `modifiedTime` が現在時刻になる）。上書きは
-    /// 「一時名で転送 → 既存を削除 → 目的の名前へ改名」の 3 手なので、**改名が転送で揃えた
-    /// 日時を上書きしてしまう**。上書きのときだけ日時が転送時刻になるのは、利用者から見れば
-    /// 「同じコピーなのに、宛先に同名が有るかどうかで結果が変わる」ことになる。
-    ///
-    /// **`modified` は転送より前に採ったもの**でなければならない。「改名の直前に置かれている
-    /// 実体を観測すればよい」は**移動では成り立たない**——一時名での移動は `move_one` が
-    /// `name` を同じ PATCH に載せるので、**運び終えた時点でもう日時は飛んでいる**（実測: 実
-    /// アカウントで上書き移動が転送時刻になった。モックは自分が書いた日時を返すので、この
-    /// 食い違いは原理的に出ない）。移動そのものが日時を保つこと（親の付け替えだけの PATCH）と
-    /// 混同しないこと。
-    ///
-    /// **能力の判定はここでは繰り返さない。** 渡ってくる `modified` は
-    /// [`source_modified`](Self::source_modified) が採った値だけで、そこが
-    /// [`CloudProvider::timestamp_change_support`] を見て `None` に潰している——同じ規則を
-    /// 2 か所へ書くと、片方だけ直した日に食い違う。ここでもう一度見る腕を足しても、
-    /// **到達しないので変異検証も素通りする**。
-    ///
-    /// 失敗しても転送は成功として扱う（`source_modified` と同じ規則）。実体はもう目的の名前で
-    /// 置かれており、日時が揃わないことを理由に「失敗しました」を出さない。
-    async fn restore_modified_after_rename(
-        &self,
-        http: &CloudHttp<'_>,
-        placed: &Path,
-        modified: Option<SystemTime>,
-    ) {
-        let Some(modified) = modified else {
-            return;
-        };
-        if let Err(e) = self
-            .provider
-            .update_modified_time(http, placed, modified)
-            .await
-        {
-            log::warn!(
-                "rest_cloud: failed to restore the modified time of {} after renaming: {e:?}",
-                placed.display()
-            );
-        }
     }
 
     /// 「両方残す」で使う宛先名を解決する（#801）。
@@ -1038,11 +1041,23 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         })?
     }
 
+    /// 改名しても更新日時は動かさない（#1845）。
+    ///
+    /// ローカル・SFTP・FTP・WebDAV の改名は更新日時を変えないのに、名前を載せた要求を更新と
+    /// みなす FS がある（実測 2026-08-23: Google Drive）。**同じ F2 の結果が FS によって割れる**
+    /// のを、現在値を先に採って同じ要求へ載せることで揃える。
+    ///
+    /// 往復が 1 回増えるのは [`CloudProvider::timestamp_change_support`] が `None` 以外の
+    /// provider だけ（判定は [`rename_modified`](Self::rename_modified) の 1 本）。
+    /// 現在値が読めなくても改名そのものは通す——名前を変えられないほうが利用者の損が大きい。
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         block_on_async(async {
             let token = self.get_token()?;
             let http = self.http(&token);
-            self.provider.rename(&http, target, new_name).await
+            let modified = self.rename_modified(&http, target).await;
+            self.provider
+                .rename(&http, target, new_name, modified)
+                .await
         })?
     }
 

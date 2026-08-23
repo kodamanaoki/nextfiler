@@ -478,6 +478,10 @@ impl CloudProvider for BoxProvider {
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
+        // `copy_one` と同じく、宣言が `None` なので常に `None` が渡る（#1845）。呼び出し側は
+        // 現在値を引く往復も払わない。Box の `PUT /files/{id}` は `content_modified_at` を
+        // 受け付けないので、渡ってきても反映する手段が無い。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(target);
         let body = serde_json::json!({ "name": new_name });

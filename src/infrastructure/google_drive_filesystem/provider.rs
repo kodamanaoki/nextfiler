@@ -421,9 +421,17 @@ impl CloudProvider for GoogleDriveProvider {
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(target);
-        let body = serde_json::json!({ "name": new_name });
+        let mut body = serde_json::json!({ "name": new_name });
+        // **`name` を載せた PATCH は更新日時を進める**ので、改名の前の値を同じボディに載せて
+        // 打ち消す（#1845。実測 2026-08-23: `{"name":...}` だけの PATCH で `modifiedTime` が
+        // 現在時刻になり、`modifiedTime` を足すと保たれた。ファイルもフォルダーも同じ）。
+        // 改名のあとに `update_modified_time` を撃つ形でも同じ結果になるが、1 往復増える。
+        if let Some(rfc3339) = modified.and_then(to_drive_time) {
+            body["modifiedTime"] = serde_json::Value::String(rfc3339);
+        }
         let resp = http
             .client
             .patch(format!("{}/files/{}", http.base_url, file_id))
