@@ -480,7 +480,9 @@ impl CloudProvider for BoxProvider {
         new_name: &'a str,
         // `copy_one` と同じく、宣言が `None` なので常に `None` が渡る（#1845）。呼び出し側は
         // 現在値を引く往復も払わない。Box の `PUT /files/{id}` は `content_modified_at` を
-        // 受け付けないので、渡ってきても反映する手段が無い。
+        // **受け付けはする**が、この FS が読む `modified_at` はそれでは動かない（むしろその PUT で
+        // 現在時刻へ進む）ので、渡ってきても反映する手段が無い（#1846 で実測。
+        // `update_modified_time` を実装しない理由と同じ）。
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(target);
