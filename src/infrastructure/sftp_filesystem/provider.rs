@@ -279,10 +279,14 @@ impl ConnectionProvider for SftpProvider {
     /// **更新日時以外を動かせないときは送らない。** `SSH_FXP_SETSTAT` は立てたフラグの項目を
     /// まとめて適用するので、「更新日時だけ」を守れない状況では中止するしかない。断る条件は 2 つ:
     ///
-    /// - **シンボリックリンク**。v3 に `lsetstat` が無く `SETSTAT` はリンクを辿るため、実行すると
-    ///   選んだリンクではなく**リンク先の実体**（別ディレクトリにあるかもしれない）の日時が変わる。
+    /// - **シンボリックリンク、およびリンクでないと確定できない応答**。v3 に `lsetstat` が無く
+    ///   `SETSTAT` はリンクを辿るため、実行すると選んだリンクではなく**リンク先の実体**
+    ///   （別ディレクトリにあるかもしれない）の日時が変わる。
     ///   [`update_timestamps`](crate::domain::file_system::WritableFileSystem::update_timestamps)
-    ///   の契約はリンク自体を対象にすることなので、辿るくらいなら断る。
+    ///   の契約はリンク自体を対象にすることなので、辿るくらいなら断る。**種別が分からないときも
+    ///   断る**——`FileAttributes::is_symlink()` は種別ビットを `permissions` から読むので、
+    ///   サーバーが `permissions` を省くと**リンクでも `false` を返す**（属性は任意フィールド）。
+    ///   「リンクではない」を確かめずに送ると、その穴がそのままリンク先の書き換えになる。
     /// - **サーバーがアクセス日時を返さない項目**。`ACMODTIME` はアクセス日時と更新日時を
     ///   **対で送る**フラグで、russh-sftp は `atime` が `None` でもフラグを立てて 0
     ///   （1970-01-01）を書き出す。現在値を詰め直せない以上、送れば必ずアクセス日時を壊す。
@@ -301,6 +305,14 @@ impl ConnectionProvider for SftpProvider {
         let current = self
             .block_on(session.sftp.symlink_metadata(remote.clone()))
             .map_err(map_sftp_error)?;
+        // `permissions` が無いと種別を判定できない（`is_symlink()` はそのとき `false` を返す）。
+        // 「リンクではない」と言い切れない以上、送らない。
+        if current.permissions.is_none() {
+            log::info!(
+                "SFTP: the server reports no permissions for {remote}; cannot rule out a symlink"
+            );
+            return Err(AppError::Unsupported);
+        }
         if current.is_symlink() {
             log::info!("SFTP: refusing to set the modified time through a symlink: {remote}");
             return Err(AppError::Unsupported);

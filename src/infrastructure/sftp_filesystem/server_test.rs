@@ -57,6 +57,10 @@ enum Node {
     File(Vec<u8>),
     /// シンボリックリンク（`lstat` が `LNK` を返す。中身は辿らないので保持しない）。#1828
     Symlink,
+    /// `lstat` の応答をテストが直接決める項目（#1828）。属性は任意フィールドなので、
+    /// **欠けた応答**（`permissions` を返さない等）を模すのに使う——ノード種別から組み立てる
+    /// [`attrs_for`] では表せない。
+    Raw(FileAttributes),
 }
 
 type Tree = BTreeMap<String, Node>;
@@ -160,6 +164,7 @@ fn attrs_for(node: &Node) -> FileAttributes {
         Node::Dir => dir_attrs(),
         Node::File(b) => file_attrs(b.len() as u64),
         Node::Symlink => link_attrs(),
+        Node::Raw(attrs) => attrs.clone(),
     }
 }
 
@@ -383,7 +388,9 @@ impl russh_sftp::server::Handler for SftpHandler {
                     id,
                     handle: filename,
                 }),
-                Some(Node::Dir) | Some(Node::Symlink) => Err(StatusCode::Failure),
+                Some(Node::Dir) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
+                    Err(StatusCode::Failure)
+                }
                 None => Err(StatusCode::NoSuchFile),
             }
         }
@@ -449,7 +456,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         let mut tree = self.tree.lock().await;
         match tree.get(&path) {
             Some(Node::Dir) => {}
-            Some(Node::File(_)) | Some(Node::Symlink) => return Err(StatusCode::Failure),
+            Some(Node::File(_)) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
+                return Err(StatusCode::Failure);
+            }
             None => return Err(StatusCode::NoSuchFile),
         }
         // 空ディレクトリのみ削除できる（OpenSSH と同じ）。
@@ -463,7 +472,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         let mut tree = self.tree.lock().await;
         match tree.get(&filename) {
-            Some(Node::File(_)) | Some(Node::Symlink) => {
+            Some(Node::File(_)) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
                 tree.remove(&filename);
                 Ok(ok_status(id))
             }
@@ -917,6 +926,35 @@ fn test_update_modified_time_refuses_to_follow_a_symlink_over_real_sftp() {
     );
 }
 
+/// **種別を確定できない応答へも送らない**（PR#1836 レビュー P2 の再確認）。
+///
+/// `FileAttributes::is_symlink()` は種別ビットを `permissions` から読むので、サーバーが
+/// `permissions` を省くと**リンクでも `false`** を返す。「リンクを弾く」だけの実装はここを
+/// 素通りし、`SETSTAT` がリンク先の実体を書き換える——上のシンボリックリンクのテストが緑でも
+/// 元の欠陥はそのまま残る。日時は返しているので、失敗の理由が日時の欠落でないことも同時に示す。
+#[test]
+fn test_update_modified_time_refuses_when_the_type_cannot_be_determined() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/link-no-perms"),
+            None,
+            Some(unix(1_700_000_000)),
+            None,
+            None,
+        )
+        .expect_err("without a type we cannot promise the target is not a symlink");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+
+    assert!(
+        !setstat_received(&server_attrs, "/upload/link-no-perms"),
+        "a SETSTAT must not be sent when the target might be a symlink"
+    );
+}
+
 /// **アクセス日時を返さない項目へは送らない**（PR#1836 レビュー P2）。
 ///
 /// `ACMODTIME` はアクセス日時と更新日時を対で送るフラグで、russh-sftp は `atime` が `None` でも
@@ -975,6 +1013,15 @@ fn timestamped_tree() -> SharedTree {
     t.insert(
         "/upload/no-atime.txt".to_string(),
         Node::File(b"x".to_vec()),
+    );
+    // `permissions` を返さないリンク。日時は返すので「読めるのに種別が分からない」形になる。
+    t.insert(
+        "/upload/link-no-perms".to_string(),
+        Node::Raw(FileAttributes {
+            atime: Some(SEED_ATIME),
+            mtime: Some(SEED_MTIME),
+            ..FileAttributes::empty()
+        }),
     );
     Arc::new(Mutex::new(t))
 }
