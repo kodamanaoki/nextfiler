@@ -2749,11 +2749,13 @@ Google Drive / Box は項目 ID）。表示やクリップボードへ出す正�
   ウィンドウサイズは固定（中身が固定量のため広げられない）。
 - **トリガー**: メニューバーの「ヘルプ > バージョン情報」。コマンドパレットには載せない。
 - **詳細**: 表示するのは製品名・バージョン（`Cargo.toml` の `version`）・ビルド構成
-  （`Debug` / `Release`）とターゲットアーキテクチャ（`x86_64` / `aarch64`）・リポジトリ URL の 4 行。
+  （`Debug` / `Release`）とターゲットアーキテクチャ（`x86_64` / `aarch64`）・リポジトリ URL・
+  ライセンス（`Cargo.toml` の `license`）の 5 行。
   「リポジトリを開く」で既定のブラウザーへ渡す（失敗時はエラーダイアログで通知し、無反応にしない）。
   リポジトリ URL は[更新チェック](../../../../src/infrastructure/github_release_source.rs)が新版を探しに行く
-  リポジトリと同一であることをテストで固定している。**ライセンスは表示しない**——#1511 で
-  MIT に確定したので出せるようになったが、行を足す作業自体は #1838 に切り出してある。
+  リポジトリと同一であることをテストで固定している。ライセンスは `env!("CARGO_PKG_LICENSE")` で
+  焼き付けるので出どころは `Cargo.toml` ただ 1 つ。その綴りが `LICENSE` の見出しと `README.md` の
+  ライセンス節と一致することは `tests/publishing_test.rs` が固定している（#1511 / #1838）。
 - **実装**: [`dialogs/about_dialog.rs`](../../../../src/presentation/dialogs/about_dialog.rs)。
   表示する事実は `AboutFacts::current()` が持ち、ダイアログはそれを流し込む器に徹する（#906 と同じ形）。
   既存 19 種と同じ `DialogHelper` + `dialog_wnd_proc` 経路なので、ダーク（#903）／

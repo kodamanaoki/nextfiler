@@ -17,11 +17,12 @@
 //! （#906 のチートシートと同じ形）。ビルドに焼き付く値なので、ユニットテストで
 //! 「実際のビルドと一致すること」を固定できる。
 //!
-//! ## 載せないもの
+//! ## ライセンス行の出どころ
 //!
-//! **ライセンス表記はまだ出していない。** #1511 で MIT に確定したので出せるようになったが、
-//! 1 行増えるぶんダイアログの高さを測り直す必要があり、作業は #1838 に切り出してある。
-//! [`AboutFacts`] に `env!("CARGO_PKG_LICENSE")` の行を足せばよい。
+//! ライセンスは `env!("CARGO_PKG_LICENSE")` で `Cargo.toml` の `license` を焼き付ける（#1838）。
+//! 同じ事実は `LICENSE` の見出しと `README.md` のライセンス節にも書かれているが、その 3 つが
+//! 一致することは `tests/publishing_test.rs` が固定している（#1511）。表示用に別の綴りを
+//! 持ち出すと、ライセンスを変えたときにこの画面だけが黙って古い名前を出し続ける。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -59,6 +60,8 @@ pub struct AboutFacts {
     pub arch: &'static str,
     /// リポジトリ URL。
     pub repository_url: &'static str,
+    /// `Cargo.toml` の `license`（SPDX 識別子）。ライセンス名は訳さないのでそのまま出す。
+    pub license: &'static str,
 }
 
 impl AboutFacts {
@@ -75,6 +78,7 @@ impl AboutFacts {
             },
             arch: std::env::consts::ARCH,
             repository_url: REPOSITORY_URL,
+            license: env!("CARGO_PKG_LICENSE"),
         }
     }
 }
@@ -84,15 +88,17 @@ const ID_NAME: i32 = 101;
 const ID_VERSION: i32 = 102;
 const ID_BUILD: i32 = 103;
 const ID_REPOSITORY: i32 = 104;
-const ID_BTN_OPEN_REPO: i32 = 105;
+const ID_LICENSE: i32 = 105;
+const ID_BTN_OPEN_REPO: i32 = 106;
 /// `Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、閉じるボタンはこの id で受ける。
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
 /// 本文の STATIC。フォントの配布対象（見出しだけは別フォントなので含めない）。
-const BODY_CONTROL_IDS: [i32; 5] = [
+const BODY_CONTROL_IDS: [i32; 6] = [
     ID_VERSION,
     ID_BUILD,
     ID_REPOSITORY,
+    ID_LICENSE,
     ID_BTN_OPEN_REPO,
     ID_BTN_CLOSE,
 ];
@@ -105,7 +111,7 @@ const NAME_HEIGHT: i32 = 24;
 const LINE_HEIGHT: i32 = 20;
 /// 製品名と、その下のバージョン行との間。
 const NAME_GAP: i32 = 6;
-/// バージョン・ビルドの組と、リポジトリ行との間。
+/// バージョン・ビルドの組と、リポジトリ・ライセンスの組との間。
 const SECTION_GAP: i32 = 12;
 /// ボタン下端〜クライアント下端。
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
@@ -118,6 +124,7 @@ struct Rows {
     version: i32,
     build: i32,
     repository: i32,
+    license: i32,
     /// ボタン帯の上辺（区切り線の位置）。
     button_area_top: i32,
 }
@@ -128,12 +135,14 @@ fn rows(dpi: u32) -> Rows {
     let version = name + s(NAME_HEIGHT) + s(NAME_GAP);
     let build = version + s(LINE_HEIGHT);
     let repository = build + s(LINE_HEIGHT) + s(SECTION_GAP);
+    let license = repository + s(LINE_HEIGHT);
     Rows {
         name,
         version,
         build,
         repository,
-        button_area_top: repository + s(LINE_HEIGHT) + s(MARGIN),
+        license,
+        button_area_top: license + s(LINE_HEIGHT) + s(MARGIN),
     }
 }
 
@@ -196,6 +205,12 @@ impl DialogState {
                 r.repository,
                 s(LINE_HEIGHT),
                 ID_REPOSITORY,
+            ),
+            (
+                crate::fl!("about-license", license = self.facts.license),
+                r.license,
+                s(LINE_HEIGHT),
+                ID_LICENSE,
             ),
         ] {
             ControlBuilder::new(window, dpi)
@@ -263,6 +278,7 @@ impl DialogState {
             text_width,
             s(LINE_HEIGHT),
         );
+        place(ID_LICENSE, s(MARGIN), r.license, text_width, s(LINE_HEIGHT));
 
         let (open_x, close_x) = button_x(dpi);
         let button_y = r.button_area_top + s(BUTTON_AREA_TOP_MARGIN);
@@ -471,6 +487,18 @@ mod tests {
         assert!(!AboutFacts::current().version.is_empty());
     }
 
+    /// ライセンスの出どころは `Cargo.toml` の `license` ただ 1 つ（#1838）。表示用に
+    /// `"MIT"` を直書きすると、ライセンスを変えたときにこの画面だけが古い名前を出し続ける
+    /// （`Cargo.toml` / `LICENSE` / `README.md` の 3 点一致は `tests/publishing_test.rs`）。
+    #[test]
+    fn facts_report_the_compiled_in_package_license() {
+        assert_eq!(AboutFacts::current().license, env!("CARGO_PKG_LICENSE"));
+        assert!(
+            !AboutFacts::current().license.is_empty(),
+            "Cargo.toml に `license` が無いと空行を出すことになる（#1511）"
+        );
+    }
+
     /// ビルド構成は `debug_assertions` から導く。テスト自体が dev プロファイルで走るとは
     /// 限らない（`cargo test --release`）ので、同じ条件式で照合する。
     #[test]
@@ -506,7 +534,8 @@ mod tests {
             assert!(r.name < r.version, "dpi={dpi}");
             assert!(r.version < r.build, "dpi={dpi}");
             assert!(r.build < r.repository, "dpi={dpi}");
-            assert!(r.repository < r.button_area_top, "dpi={dpi}");
+            assert!(r.repository < r.license, "dpi={dpi}");
+            assert!(r.license < r.button_area_top, "dpi={dpi}");
             assert!(
                 r.button_area_top < client_height(dpi),
                 "ボタン帯はクライアント内に収まるべき dpi={dpi}"

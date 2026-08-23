@@ -428,11 +428,13 @@ shortcut-special-word-delete = 直前のパスセグメントを削除
 
 # バージョン情報ダイアログ（#1183）。製品名 "NextFiler" は固有名なのでカタログに置かない。
 # $profile（Debug / Release）は cargo のプロファイル名、$arch（x86_64 / aarch64）は
-# ターゲット名なので、いずれも訳さずそのまま差し込む。
+# ターゲット名なので、いずれも訳さずそのまま差し込む。$license は Cargo.toml の
+# `license`（SPDX 識別子）で、これも名前なので訳さない（#1838）。
 about-title = バージョン情報
 about-version = バージョン {$version}
 about-build = {$profile} ビルド（{$arch}）
 about-repository = リポジトリ: {$url}
+about-license = ライセンス: {$license}
 about-open-repository = リポジトリを開く
 
 status-m365-connected = Microsoft 365: {$user}
