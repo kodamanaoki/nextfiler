@@ -184,7 +184,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |------|---------|------|
 | 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
 | データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
-| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` の `modified` は出所の更新日時（#1835。下記） |
+| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。両者の `modified` は出所の更新日時（#1835。下記） |
 | 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
 | ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー |
@@ -255,12 +255,15 @@ id 系では合成もできないため。
   別の話で、そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。
 - **ベストエフォート。** 出所が読めない・日時を持たない場合は `None` を渡し、**現在時刻では埋めない**。
   日時の材料が揃わないことを理由に転送そのものを失敗させない。
-- 移動（`move_one`）に `modified` は要らない。3 provider とも既存オブジェクトの付け替えで、新しい
-  実体を作らないため（実測: Drive の `addParents` / `removeParents` は `modifiedTime` を保つ）。
-- **ただし上書きの後始末の改名は日時を動かす**（実測 2026-08-23: Drive の `PATCH {name}` は
-  `modifiedTime` を現在時刻へ進める）。上書きは「一時名で転送 → 既存を削除 → 目的の名前へ改名」の
-  3 手なので、最後の改名が**コピーで揃えた日時も、移動で運んできた日時も**上書きしてしまう。
-  `commit_replace` は改名のあとに `restore_modified_after_rename` で戻す。
+- **移動も `modified` を受け取る。** 親の付け替えだけなら日時は動かない（実測: Drive の
+  `addParents` / `removeParents` は `modifiedTime` を保つ）が、**`new_name` を伴う移動は改名でも
+  ある**——「両方残す」の別名と、上書きが使う一時名がこれ。実測 2026-08-23: `name` を足した途端
+  `modifiedTime` が現在時刻になり、同じ body に `modifiedTime` を足せば保たれた。だから
+  `move_one` は `copy_one` と同じ契約で、**往復は増えない**。名前を変えない移動には `None` が渡り、
+  出所を引く往復も走らない（`renamed_move_modified`）。
+- **上書きの後始末の改名でもう一度動く。** 上書きは「一時名で転送 → 既存を削除 → 目的の名前へ
+  改名」の 3 手なので、最後の改名が**コピーで揃えた日時も、移動で運んできた日時も**上書きして
+  しまう。`commit_replace` は改名のあとに `restore_modified_after_rename` で戻す。
   - **戻す値は転送より前に採ること。** 「改名の直前に置かれている実体を観測すればよい」は
     **移動では成り立たない**——一時名での移動は `move_one` が `name` を同じリクエストに載せる
     ＝改名でもあるので、**運び終えた時点でもう日時は飛んでいる**。実アカウントでの検証で上書き

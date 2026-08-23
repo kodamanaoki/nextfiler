@@ -552,6 +552,8 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        // `copy_one` と同じ理由で常に `None` が渡る（#1835）。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
         let dest_id = extract_file_id(dest_parent);

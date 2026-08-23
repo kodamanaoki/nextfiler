@@ -182,12 +182,23 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ///
     /// `new_name` が要るのは「両方残す」（#801）で別名へ移すときだけ。3 者とも移動は
     /// 1 リクエストで名前まで指定できるので、移動してから改名する 2 往復にはしないこと。
+    ///
+    /// `modified` は**出所の更新日時**（#1835）。移動そのものは既存オブジェクトの付け替えなので
+    /// 日時を動かさないが、**`new_name` を伴う移動は改名でもある**——実測 2026-08-23: Google
+    /// Drive は `name` を載せた PATCH で `modifiedTime` を現在時刻へ進める。同じリクエストに
+    /// `modifiedTime` を載せれば往復を増やさずに保てるので、`copy_one` と同じ契約にしてある
+    /// （[`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
+    /// この値を反映すること）。
+    ///
+    /// **`new_name` が `None` のときは `None` が渡る**。名前を変えない移動は日時を動かさず、
+    /// 出所を引く往復も要らない。
     fn move_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// `dir` 直下に名前 `name` の項目があればそれを返す（衝突検出、#1153）。
@@ -538,6 +549,23 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         item.last_modified
     }
 
+    /// 別名で移すときだけ [`source_modified`](Self::source_modified) を通す（#1835）。
+    ///
+    /// 名前を変えない移動は既存オブジェクトの付け替えだけで日時が動かないので、出所を引く
+    /// 往復は無駄になる。**日時が動く操作にだけ費用を払う**という線を、`move_all` の腕の中に
+    /// 埋めずにここで 1 か所にする。
+    async fn renamed_move_modified(
+        &self,
+        http: &CloudHttp<'_>,
+        src: &Path,
+        new_name: &Option<String>,
+    ) -> Option<SystemTime> {
+        if new_name.is_none() {
+            return None;
+        }
+        self.source_modified(http, src).await
+    }
+
     async fn move_all(
         &self,
         srcs: &[PathBuf],
@@ -561,18 +589,20 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             {
                 TransferPlan::Skip => continue,
                 TransferPlan::Send(new_name) => {
+                    // **名前を変える移動だけ出所を引く**（#1835）。「両方残す」で別名へ移すのは
+                    // 改名でもあり、そのままだと日時が転送時刻へ進む。名前を変えない移動は
+                    // 付け替えだけなので日時は動かず、往復を払う理由が無い。
+                    let modified = self.renamed_move_modified(&http, src, &new_name).await;
                     self.provider
-                        .move_one(&http, src, dest, new_name.as_deref())
+                        .move_one(&http, src, dest, new_name.as_deref(), modified)
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
-                    // **運ぶ前に採る**（#1835）。移動そのものは日時を保つが、一時名での移動は
-                    // `move_one` が `name` を同じリクエストに載せる＝改名でもあるので、
-                    // 運び終えた時点でもう日時は飛んでいる。往復が増えるのは上書きのときだけで、
-                    // 宛先が日時を受け付ける provider に限られる。
+                    // 上書きは一時名で運ぶ＝ここも改名。さらに後始末の改名がもう一度日時を
+                    // 進めるので、**運ぶ前に採った値**を `commit_replace` まで持っていく。
                     let modified = self.source_modified(&http, src).await;
                     self.provider
-                        .move_one(&http, src, dest, Some(&temp))
+                        .move_one(&http, src, dest, Some(&temp), modified)
                         .await?;
                     self.commit_replace(&http, dest, &temp, &existing, &name, modified)
                         .await?;

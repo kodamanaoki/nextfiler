@@ -521,6 +521,7 @@ async fn test_move_one_file() {
             Path::new("box://20"),
             Path::new("0"),
             None,
+            None,
         )
         .await
         .expect("move_one should succeed");

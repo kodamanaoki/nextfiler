@@ -726,6 +726,7 @@ async fn test_move_one_multi_parent() {
             Path::new("gdrive://20"),
             Path::new("NEW_PARENT"),
             None,
+            None,
         )
         .await
         .expect("move_one should re-parent");
@@ -1204,6 +1205,66 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     assert!(!conflict.overwrote());
 }
 
+/// **名前を変えない移動には往復を足さない**（#1835）。
+///
+/// 移動そのものは親の付け替えだけで更新日時を動かさない（実測 2026-08-23）。日時が動くのは
+/// `name` を載せたとき——「両方残す」と上書きの一時名——だけなので、素の移動で出所を引くのは
+/// 純粋な無駄になる。**見張るのは「引かないこと」**（`expect(0)`）で、引いてから捨てる実装は
+/// 送信内容だけを見ていても緑のまま通る。
+#[test]
+fn move_items_without_conflict_spends_no_extra_round_trip() {
+    let mut server = Server::new();
+    let _probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    // `get_metadata` は `fields=id,name,...` を要求する。`fields=parents`（移動が引く現在の親）
+    // とは別物なので、この正規表現で分けられる。
+    let metadata = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=id".to_string()))
+        .expect(0)
+        .create();
+    let _parents = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/10\?fields=parents".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"parents":["OLD_PARENT"]}"#)
+        .create();
+    let patch = server
+        .mock(
+            "PATCH",
+            Matcher::Regex(r"^/files/10\?.*addParents".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"id":"10"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["a.txt".to_string()];
+    fs.move_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("move should succeed");
+
+    metadata.assert();
+    patch.assert();
+}
+
 /// **上書き移動でも更新日時を守る**（#1835）。
 ///
 /// 移動そのものは親の付け替えなので日時を動かさない（実測 2026-08-23: `addParents` /
@@ -1299,6 +1360,10 @@ fn move_items_overwrite_restores_the_modified_time_after_the_rename() {
 }
 
 /// 移動の「両方残す」は親の付け替え PATCH のボディに `name` を載せて 1 往復で済ませる。
+///
+/// **`name` を載せた時点で改名でもある**ので、出所の更新日時を同じボディに載せる（#1835。
+/// 実測 2026-08-23: 親の付け替えだけなら日時は保たれるのに、`name` を足すと現在時刻になる。
+/// 同じボディへ `modifiedTime` を足せば保たれることも実測した＝往復は増えない）。
 #[test]
 fn move_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1326,7 +1391,11 @@ fn move_items_keep_both_sends_the_resolved_name() {
         // ボディ照合に `Matcher::Json` は使わない——`name` を載せ損ねると PATCH のボディが
         // 空になり、mockito 側の JSON パースが `unwrap()` で panic してテストプロセスごと
         // 落ちる（「不一致」で済まない）。
-        .match_body(Matcher::Regex(r#""name"\s*:\s*"a~1\.txt""#.to_string()))
+        // 日時は `+00:00` の `+` が正規表現のメタ文字なので、オフセットの手前までを見る。
+        .match_body(Matcher::AllOf(vec![
+            Matcher::Regex(r#""name"\s*:\s*"a~1\.txt""#.to_string()),
+            Matcher::Regex(r#""modifiedTime"\s*:\s*"2001-02-03T04:05:06"#.to_string()),
+        ]))
         .with_status(200)
         .with_body(r#"{"id":"10"}"#)
         .expect(1)

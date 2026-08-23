@@ -501,6 +501,7 @@ impl CloudProvider for GoogleDriveProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(src);
         let dest_id = extract_file_id(dest_parent);
@@ -540,7 +541,14 @@ impl CloudProvider for GoogleDriveProvider {
         // 「両方残す」（#801）の別名は同じ PATCH のボディに載せて 1 往復で済ませる。
         // 別名が無いときはボディを付けない（従来どおりのリクエストのまま）。
         if let Some(name) = new_name {
-            req = req.json(&serde_json::json!({ "name": name }));
+            let mut body = serde_json::json!({ "name": name });
+            // **名前を載せた PATCH は更新日時を進める**（実測 2026-08-23: 親の付け替えだけなら
+            // 保たれるのに、`name` を足すと現在時刻になる）。同じ body に `modifiedTime` を
+            // 載せれば往復を増やさずに保てることも実測した（#1835）。
+            if let Some(rfc3339) = modified.and_then(to_drive_time) {
+                body["modifiedTime"] = serde_json::Value::String(rfc3339);
+            }
+            req = req.json(&body);
         }
         let resp = req
             .send()

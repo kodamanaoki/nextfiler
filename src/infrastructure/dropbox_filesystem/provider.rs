@@ -429,6 +429,8 @@ impl CloudProvider for DropboxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        // `copy_one` と同じ理由で常に `None` が渡る（#1835）。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&src.to_string_lossy())?;
         let dest_api = url_to_api_path(&dest_parent.to_string_lossy())?;
