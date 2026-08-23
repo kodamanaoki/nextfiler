@@ -55,6 +55,8 @@ ALux03uvhX2YNxQxj4sMAAAAE25leHRmaWxlci1zZnRwLXRlc3QBAg==
 enum Node {
     Dir,
     File(Vec<u8>),
+    /// シンボリックリンク（`lstat` が `LNK` を返す。中身は辿らないので保持しない）。#1828
+    Symlink,
 }
 
 type Tree = BTreeMap<String, Node>;
@@ -146,10 +148,18 @@ fn file_attrs(len: u64) -> FileAttributes {
     }
 }
 
+fn link_attrs() -> FileAttributes {
+    FileAttributes {
+        permissions: Some(0o120777),
+        ..Default::default()
+    }
+}
+
 fn attrs_for(node: &Node) -> FileAttributes {
     match node {
         Node::Dir => dir_attrs(),
         Node::File(b) => file_attrs(b.len() as u64),
+        Node::Symlink => link_attrs(),
     }
 }
 
@@ -373,7 +383,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                     id,
                     handle: filename,
                 }),
-                Some(Node::Dir) => Err(StatusCode::Failure),
+                Some(Node::Dir) | Some(Node::Symlink) => Err(StatusCode::Failure),
                 None => Err(StatusCode::NoSuchFile),
             }
         }
@@ -439,7 +449,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         let mut tree = self.tree.lock().await;
         match tree.get(&path) {
             Some(Node::Dir) => {}
-            Some(Node::File(_)) => return Err(StatusCode::Failure),
+            Some(Node::File(_)) | Some(Node::Symlink) => return Err(StatusCode::Failure),
             None => return Err(StatusCode::NoSuchFile),
         }
         // 空ディレクトリのみ削除できる（OpenSSH と同じ）。
@@ -453,7 +463,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         let mut tree = self.tree.lock().await;
         match tree.get(&filename) {
-            Some(Node::File(_)) => {
+            Some(Node::File(_)) | Some(Node::Symlink) => {
                 tree.remove(&filename);
                 Ok(ok_status(id))
             }
@@ -878,6 +888,65 @@ fn test_update_modified_time_rejects_out_of_range_over_real_sftp() {
     );
 }
 
+/// **シンボリックリンクへは送らない**（PR#1836 レビュー P2）。
+///
+/// SFTP v3 に `lsetstat` は無く `SSH_FXP_SETSTAT` はリンクを辿るので、送れば選んだリンクではなく
+/// **リンク先の実体**の日時が変わる——別ディレクトリの無関係なファイルを書き換えうる。
+/// 辿るくらいなら断る。
+#[test]
+fn test_update_modified_time_refuses_to_follow_a_symlink_over_real_sftp() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/link"),
+            None,
+            Some(unix(1_700_000_000)),
+            None,
+            None,
+        )
+        .expect_err("a symlink target must not be touched");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+
+    // 種のまま＝SETSTAT が届いていない（届いていれば mtime が指定値になる）。
+    assert_eq!(
+        received_attrs(&server_attrs, "/upload/link").mtime,
+        Some(SEED_MTIME)
+    );
+}
+
+/// **アクセス日時を返さない項目へは送らない**（PR#1836 レビュー P2）。
+///
+/// `ACMODTIME` はアクセス日時と更新日時を対で送るフラグで、russh-sftp は `atime` が `None` でも
+/// 0（1970-01-01）を書き出す。現在値を詰め直せないなら、送れば必ずアクセス日時を壊す——
+/// UI は `ModifiedOnly` としてアクセス日時の欄を無効化しているのに、見えないところで別の属性が
+/// 変わることになる。SFTP の属性は任意フィールドなので、日時を返さない項目は実在しうる
+/// （フラグが 1 ビットなので、落ちるときはアクセス日時と更新日時が揃って落ちる）。
+#[test]
+fn test_update_modified_time_refuses_when_the_server_reports_no_access_time() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/no-atime.txt"),
+            None,
+            Some(unix(1_700_000_000)),
+            None,
+            None,
+        )
+        .expect_err("without a current access time the modified-only contract cannot be kept");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+
+    // 種のまま（両方 `None`）＝ SETSTAT が届いていない。届いていれば両方 `Some` になる。
+    let received = received_attrs(&server_attrs, "/upload/no-atime.txt");
+    assert_eq!(received.mtime, None, "no SETSTAT should have arrived");
+    assert_eq!(received.atime, None);
+}
+
 /// 能力宣言は provider から来る（#1828）。SFTP は `ModifiedOnly`。
 ///
 /// この宣言が `None` に戻ると、#939 のダイアログは日時欄を無効化し、#1486 のフォルダー日時保持は
@@ -902,6 +971,11 @@ fn timestamped_tree() -> SharedTree {
         "/upload/file.txt".to_string(),
         Node::File(b"timestamped\n".to_vec()),
     );
+    t.insert("/upload/link".to_string(), Node::Symlink);
+    t.insert(
+        "/upload/no-atime.txt".to_string(),
+        Node::File(b"x".to_vec()),
+    );
     Arc::new(Mutex::new(t))
 }
 
@@ -914,7 +988,13 @@ fn seed_times(attrs: &SharedAttrs) {
     };
     let mut guard = attrs.blocking_lock();
     guard.insert("/upload/file.txt".to_string(), seed.clone());
-    guard.insert("/upload/dir".to_string(), seed);
+    guard.insert("/upload/dir".to_string(), seed.clone());
+    guard.insert("/upload/link".to_string(), seed);
+    // 日時を返さないサーバー／項目を模す（SFTP の属性は任意フィールド）。**両方**落とすのは、
+    // v3 の `ACMODTIME` がアクセス日時と更新日時をまとめて表す 1 ビットだから——「更新日時は
+    // 返すがアクセス日時は返さない」は線の上に存在しない（片方だけ `Some` で組んでも、
+    // russh-sftp はフラグを立てて相方を 0 として書き出す。実際それでこのテストは一度素通りした）。
+    guard.insert("/upload/no-atime.txt".to_string(), FileAttributes::empty());
 }
 
 /// ホスト鍵 TOFU を済ませた接続済み FS を返す（更新日時テストの定型）。

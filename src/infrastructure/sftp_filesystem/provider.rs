@@ -276,12 +276,20 @@ impl ConnectionProvider for SftpProvider {
         self.block_on(delete_recursive(&session.sftp, remote))
     }
 
-    /// シンボリックリンクは**辿った先**の日時を変える。SFTP v3 に `lsetstat` が無く、
-    /// `SSH_FXP_SETSTAT` はリンクを辿る仕様のため（OpenSSH の拡張に頼らない）。
-    /// [`update_timestamps`](crate::domain::file_system::WritableFileSystem::update_timestamps)
-    /// は「リンク自体を対象にし、読み取り側と揃える」ことを求めるが、こちらは揃うほうを採る——
-    /// 読み取り（[`stat`](Self::stat)）も `metadata`（＝`SSH_FXP_STAT`）でリンクを辿るので、
-    /// 読み書きで別の対象を指すことはない。
+    /// **更新日時以外を動かせないときは送らない。** `SSH_FXP_SETSTAT` は立てたフラグの項目を
+    /// まとめて適用するので、「更新日時だけ」を守れない状況では中止するしかない。断る条件は 2 つ:
+    ///
+    /// - **シンボリックリンク**。v3 に `lsetstat` が無く `SETSTAT` はリンクを辿るため、実行すると
+    ///   選んだリンクではなく**リンク先の実体**（別ディレクトリにあるかもしれない）の日時が変わる。
+    ///   [`update_timestamps`](crate::domain::file_system::WritableFileSystem::update_timestamps)
+    ///   の契約はリンク自体を対象にすることなので、辿るくらいなら断る。
+    /// - **サーバーがアクセス日時を返さない項目**。`ACMODTIME` はアクセス日時と更新日時を
+    ///   **対で送る**フラグで、russh-sftp は `atime` が `None` でもフラグを立てて 0
+    ///   （1970-01-01）を書き出す。現在値を詰め直せない以上、送れば必ずアクセス日時を壊す。
+    ///   SFTP の属性は任意フィールドなので、返さないサーバー／項目は実在しうる。
+    ///
+    /// 判定と現在値の取得は `symlink_metadata`（＝`SSH_FXP_LSTAT`）1 回で足りる——リンクでなければ
+    /// `stat` と同じ値を返すため。
     fn update_modified_time(
         &self,
         session: &Self::Session,
@@ -290,17 +298,21 @@ impl ConnectionProvider for SftpProvider {
     ) -> Result<(), AppError> {
         let remote = to_remote_path(path);
         let secs = to_sftp_seconds(mtime)?;
-        // SETSTAT の `ACMODTIME` は**アクセス日時と更新日時を対で送る**フラグで、russh-sftp は
-        // `atime` が `None` でもフラグを立てて 0（1970-01-01）を書き込む。現在値を読んで
-        // 詰め直さないと、更新日時を直すたびにアクセス日時を潰すことになる。
-        let current_atime = self
-            .block_on(session.sftp.metadata(remote.clone()))
-            .map_err(map_sftp_error)?
-            .atime;
+        let current = self
+            .block_on(session.sftp.symlink_metadata(remote.clone()))
+            .map_err(map_sftp_error)?;
+        if current.is_symlink() {
+            log::info!("SFTP: refusing to set the modified time through a symlink: {remote}");
+            return Err(AppError::Unsupported);
+        }
+        let Some(atime) = current.atime else {
+            log::info!("SFTP: the server reports no access time for {remote}; not sending SETSTAT");
+            return Err(AppError::Unsupported);
+        };
         // `FileAttributes::empty()` から組む（`Default` は「ダミー属性」で size=0 /
         // permissions=0o777 が入っており、そのまま送るとファイルを切り詰めてモードも書き換える）。
         let mut attrs = FileAttributes::empty();
-        attrs.atime = Some(current_atime.unwrap_or(secs));
+        attrs.atime = Some(atime);
         attrs.mtime = Some(secs);
         self.block_on(session.sftp.set_metadata(remote, attrs))
             .map_err(map_sftp_error)
