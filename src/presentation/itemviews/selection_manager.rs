@@ -517,6 +517,18 @@ impl SelectionManager {
         !self.checked.is_empty()
     }
 
+    /// チェックが**ちょうど 1 件**のとき、その表示順インデックス（#1501）。0 件でも 2 件以上でも
+    /// `None`（「1 件に定まらない」を 1 つの答えで表す）。
+    ///
+    /// [`Self::checked_indices`] の `len()` で代用しないこと。あちらは `Vec` を確保するので、
+    /// 10 万件を全チェックした状態で「対象がちょうど 1 件か」を選択のたびに問い合わせる用途
+    /// （`CommandContext`）では確保だけが積み上がる。こちらは先頭 2 件を覗くだけで済む。
+    pub fn single_checked_index(&self) -> Option<usize> {
+        let mut it = self.checked.iter();
+        let first = *it.next()?;
+        it.next().is_none().then_some(first)
+    }
+
     /// `index` のチェック状態を設定する。
     pub fn set_checked(&mut self, index: usize, checked: bool) {
         if !self.in_range(index) {

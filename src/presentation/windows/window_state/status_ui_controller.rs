@@ -524,6 +524,9 @@ impl StatusUiController {
             has_items: list_view.is_some_and(|lv| lv.get_item_count() > 0),
             // 一覧の選択でしか意味を持たないコマンド（#1412）の材料。
             list_focused: state.ui.layout_state.last_focused_pane == FocusedPane::ListView,
+            // 宛先が 1 つに定まるときだけ意味を持つコマンド（選択フォルダーへ貼り付け, #1501）
+            // の材料。フォーカスの所在は見ない（`list_focused` と併せて判定するのは述語の側）。
+            single_folder_target: pane.single_selected_folder().is_some(),
             // 新規フォルダーはアクティブペインのカレントへ作るため、その FS の書き込み可否で決まる
             // （アーカイブ等の読み取り専用 FS では作れない）。
             writable,

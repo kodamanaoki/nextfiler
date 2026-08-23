@@ -502,6 +502,13 @@ impl ListViewOperation for MockListView {
     fn has_any_checked(&self) -> bool {
         !self.checked_indices.lock().unwrap().is_empty()
     }
+    fn single_checked_index(&self) -> Option<usize> {
+        let checked = self.checked_indices.lock().unwrap();
+        match checked.as_slice() {
+            [only] => usize::try_from(*only).ok(),
+            _ => None,
+        }
+    }
     /// チェック中の行の実体パス（#1407）。実ビューと同じく**表示中の行**から引く。
     fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         let items = self.model_items.lock().unwrap();

@@ -154,6 +154,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn has_any_checked(&self) -> bool {
         self.has_any_checked()
     }
+    fn single_checked_index(&self) -> Option<usize> {
+        self.single_checked_index()
+    }
     fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         self.checked_paths()
     }

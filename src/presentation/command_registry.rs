@@ -161,6 +161,21 @@ pub struct CommandContext {
     /// 「散らばった選択をまとめて新しいフォルダーへ」（#1412）のように**一覧の選択でしか
     /// 意味を持たない**コマンドはこれを見る。
     pub list_focused: bool,
+    /// **一覧の**操作対象がちょうど 1 件で、それがフォルダー（#1501）。
+    ///
+    /// 「選んだサブフォルダーの中へ貼り付ける」のように、宛先が 1 つに定まらないと意味を持たない
+    /// コマンドが見る。数え方は `Pane::get_selected_file_items` と同じ規則
+    /// （チェック集合が空ならフォーカス行 1 件へフォールバックし、`..` は対象にしない）。
+    ///
+    /// フォーカスの所在は見ない（ツリーにフォーカスがあっても一覧の選択で立つ）。**一覧の
+    /// 選択でしか意味を持たないコマンドは [`list_focused`](Self::list_focused) と併せて見ること**
+    /// ——ツリーにフォーカスがあるときの利用者の対象はツリーのノードなので、一覧の選択で
+    /// 実行すると対象を取り違える。
+    ///
+    /// 判定はチェック件数（`ItemListViewSpec::checked_count`、O(1)）と対象 1 行の種別だけを
+    /// 見る。選択が動くたびに通るホットパス（#1266）なので、対象列を組む
+    /// `get_selected_file_items`（全行走査）はここでは使えない。
+    pub single_folder_target: bool,
     /// アクティブペインのカレントが書き込み可能（アーカイブ等の読み取り専用 FS では false）。
     pub writable: bool,
     /// **操作対象**を書き換えられる（#1328）。削除・名前の変更のように、カレントではなく
@@ -368,6 +383,21 @@ fn needs_items(ctx: &CommandContext) -> bool {
 /// `writable == true` になりつつ実行時には必ず拒否されるため（有効なのに押すと警告、を防ぐ）。
 fn needs_paste(ctx: &CommandContext) -> bool {
     ctx.clipboard_has_files && ctx.writable && ctx.has_real_dest
+}
+/// クリップボードにファイルがあり、一覧で**ちょうど 1 件のフォルダー**を選んでいるときだけ
+/// 有効（選択フォルダーへ貼り付け, #1501）。
+///
+/// [`needs_paste`] と違い `writable` / `has_real_dest` は**見ない**。どちらもアクティブペインの
+/// **カレント**を表す材料で、このコマンドの宛先は選択フォルダー＝カレントとは別の場所だから
+/// である。実際にずれるのは検索結果（`search://`）で、カレントは実体を持たない（`has_real_dest`
+/// が偽）のに、行が指すフォルダーは基底 FS の実体なので**貼り付けられる**——ここでカレントの
+/// 材料を見ると、押せば実る操作がグレーになる（[`needs_writable_target`] と同じポリシー）。
+///
+/// 宛先の FS の書き込み可否は、パスと FS を一組で解いた実行側
+/// （`FileOperationController::handle_paste_into_folder` の `writable_or_warn` と
+/// `evaluate_drop`）が最後の砦として見る。
+fn needs_paste_into_folder(ctx: &CommandContext) -> bool {
+    ctx.clipboard_has_files && ctx.list_focused && ctx.single_folder_target
 }
 /// 操作対象があり、かつカレントがローカル物理フォルダーのときだけ有効
 /// （ショートカット作成, #882）。
@@ -928,6 +958,27 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::FileOps,
         enabled: needs_paste,
+        checked: None,
+    },
+    // 選択サブフォルダーへの直接貼り付け（#1501）。カレントへ貼る [`IDM_CLIPBOARD_PASTE`] との
+    // 違いは宛先だけで、そこから先は同じ実装を通る。
+    Command {
+        id: menu::IDM_PASTE_INTO_FOLDER,
+        name: "paste-into-folder",
+        name_key: "cmd-paste-into-folder",
+        menu_key: Some("menu-paste-into-folder"),
+        glyph: Some(glyph::PASTE),
+        // 既定のキー割当は持たない。素の貼り付け自体が既定キーを持たない（`Ctrl`+英字は
+        // インクリメンタルサーチ予約, #872 / #873）うえ、#1379 の原則 1（空いているからと
+        // いって配らない）に照らしても、宛先違いの変種へ単押しの空きを充てる場面ではない。
+        // `[keybindings]` の `paste-into-folder` で割り当てられる。
+        accel_key: None,
+        aliases: &["paste-into", "paste-to-folder"],
+        in_palette: true,
+        // 一覧の選択でしか意味を持たない（ツリーの選択はその場所そのもの）。
+        scope: Scope::List,
+        category: Category::FileOps,
+        enabled: needs_paste_into_folder,
         checked: None,
     },
     Command {
@@ -2894,6 +2945,8 @@ mod tests {
             has_items: true,
             // 一覧にフォーカスがある状態（#1412）。ツリー側の分岐は専用テストで崩す。
             list_focused: true,
+            // 一覧でフォルダーを 1 つだけ選んでいる状態（#1501）。
+            single_folder_target: true,
             writable: true,
             target_writable: true,
             // 横断集約一覧（#1644）は「揃った状態」ではない——普通のフォルダーを開いている
@@ -3343,6 +3396,82 @@ mod tests {
         assert!(enabled(menu::IDM_DIR_NEW, &ctx));
         // 揃っていれば有効。
         assert!(enabled(menu::IDM_CLIPBOARD_PASTE, &full()));
+    }
+
+    /// 選択フォルダーへの貼り付け（#1501）は、**一覧でちょうど 1 件のフォルダー**を選んでいる
+    /// ときだけ有効。
+    ///
+    /// ツリーにフォーカスがあるときを外すのは、そのときの利用者の対象がツリーのノードで、
+    /// 一覧の選択で実行すると別の場所へ貼るため（#1412 と同じ理由）。
+    #[test]
+    fn pasting_into_the_selected_folder_needs_exactly_one_folder_in_the_list() {
+        assert!(enabled(menu::IDM_PASTE_INTO_FOLDER, &full()));
+
+        for (why, ctx) in [
+            (
+                "クリップボードにファイルが無い",
+                CommandContext {
+                    clipboard_has_files: false,
+                    ..full()
+                },
+            ),
+            (
+                "ツリーにフォーカスがある",
+                CommandContext {
+                    list_focused: false,
+                    ..full()
+                },
+            ),
+            (
+                "対象が 1 件のフォルダーではない（複数選択・ファイル・`..`）",
+                CommandContext {
+                    single_folder_target: false,
+                    ..full()
+                },
+            ),
+        ] {
+            assert!(
+                !enabled(menu::IDM_PASTE_INTO_FOLDER, &ctx),
+                "{why} のとき無効であるべき"
+            );
+        }
+    }
+
+    /// カレントの材料（`writable` / `has_real_dest`）は選択フォルダーへの貼り付けを縛らない
+    /// （#1501）。
+    ///
+    /// 宛先は選択フォルダーであってカレントではない。実際にずれるのは検索結果で、カレントは
+    /// 実体を持たない（`has_real_dest == false`）のに、行が指すフォルダーは基底 FS の実体
+    /// なので**貼り付けられる**。ここが素の貼り付けと同じ条件に戻ると、検索結果から
+    /// フォルダーへ貼る経路が押せなくなる。
+    #[test]
+    fn pasting_into_the_selected_folder_does_not_look_at_the_current_location() {
+        for (why, ctx) in [
+            (
+                "カレントが実体を持たない（検索結果）",
+                CommandContext {
+                    has_real_dest: false,
+                    ..full()
+                },
+            ),
+            (
+                "カレントが読み取り専用（アーカイブ・疑似 FS）",
+                CommandContext {
+                    writable: false,
+                    ..full()
+                },
+            ),
+        ] {
+            assert!(
+                enabled(menu::IDM_PASTE_INTO_FOLDER, &ctx),
+                "{why}: 宛先は選択フォルダーなので、カレントの材料で外してはいけない"
+            );
+            // 対照: カレントへ貼る素の貼り付けは、どちらの条件でも無効のまま。
+            assert!(
+                !enabled(menu::IDM_CLIPBOARD_PASTE, &ctx),
+                "{why}: 素の貼り付けの条件が巻き添えになっている"
+            );
+        }
     }
 
     /// ショートカット作成（#882）はローカルの物理フォルダーを開いているときだけ有効。

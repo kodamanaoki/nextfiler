@@ -154,6 +154,34 @@ impl Pane {
         items
     }
 
+    /// 操作対象が**ちょうど 1 件のフォルダー**のとき、その [`FileItem`] を返す（#1501）。
+    ///
+    /// [`FileItem`]: crate::domain::FileItem
+    ///
+    /// 対象の決め方は [`Self::get_selected_file_items`] と同じ規則
+    /// （チェック集合が空ならフォーカス行へフォールバックし、`..` は対象にしない）だが、
+    /// **全行を走査しない**。「対象がちょうど 1 件のフォルダーか」は選択が動くたびに組み直す
+    /// `CommandContext`（#1266 のホットパス）が問い合わせるため、10 万件の一覧で
+    /// `get_selected_file_items` を通すと打鍵 1 回ごとに全行ぶんの `FileItem` 複製が走る。
+    ///
+    /// **判定と実行はこの 1 か所を共有する。** 淡色表示（`needs_paste_into_folder`）と実行
+    /// （`FileOperationController::handle_paste_into_folder`）で別々に数えると、片方だけ規則が
+    /// 変わったときに「押せるのに何も起きない」／「実行できるのに押せない」ができる（#1753 の型）。
+    ///
+    /// `..` を除くのは種別で見る——`ParentDir` は `Directory` ではないので、フォーカスが `..` に
+    /// あるだけの状態は自然に `None` になる（`get_selected_file_items` の `retain` と同じ結果）。
+    pub fn single_selected_folder(&self) -> Option<crate::domain::FileItem> {
+        let lv = self.active_tab().list_view.as_ref()?;
+        let index = if lv.has_any_checked() {
+            // チェックが 2 件以上なら宛先が 1 つに定まらない（`None`）。
+            lv.single_checked_index()?
+        } else {
+            usize::try_from(lv.get_focused_item_index()?).ok()?
+        };
+        let item = lv.item_at(index)?;
+        (item.file_type == crate::domain::FileType::Directory).then_some(item)
+    }
+
     pub fn get_focused_index(&self) -> Option<i32> {
         self.active_tab()
             .list_view
@@ -626,6 +654,119 @@ mod tests {
             vec![PathBuf::from("C:\\parent\\current\\item1")],
             "`..` だけが落ち、通常の選択は残るべき"
         );
+    }
+
+    /// `..` を先頭に、フォルダー 2 件とファイル 1 件を持つ一覧を据える（#1501）。
+    /// index は `0=..` / `1=dirA` / `2=dirB` / `3=file.txt`。
+    #[allow(clippy::type_complexity)]
+    fn attach_folders_and_file_listing(
+        pane: &mut Pane,
+    ) -> (
+        Arc<std::sync::Mutex<Option<i32>>>,
+        Arc<std::sync::Mutex<Vec<i32>>>,
+    ) {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::{FileItem, FileType};
+        use crate::presentation::components::specs::ListViewOperation;
+
+        let mock_lv = Box::new(MockListView::new());
+        let focused = mock_lv.selected_index.clone();
+        let checked = mock_lv.checked_indices.clone();
+        let items = vec![
+            FileItem::new(
+                "..".to_string(),
+                PathBuf::from("C:\\parent"),
+                FileType::ParentDir,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "dirA".to_string(),
+                PathBuf::from("C:\\parent\\current\\dirA"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "dirB".to_string(),
+                PathBuf::from("C:\\parent\\current\\dirB"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "file.txt".to_string(),
+                PathBuf::from("C:\\parent\\current\\file.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+        ];
+        // set_model は選択状態をリセットするため、チェック設定より先に呼ぶ。
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        (focused, checked)
+    }
+
+    /// 「対象がちょうど 1 件のフォルダーか」は `get_selected_file_items` と**同じ規則**で答える
+    /// （#1501）。
+    ///
+    /// 走査を避けた別実装なので、規則がずれると淡色表示と実行で対象が食い違う。ここでは
+    /// 両者を同じ入力で突き合わせ、ずれたら落ちるようにしてある。
+    #[test]
+    fn a_single_selected_folder_follows_the_same_rule_as_the_selection() {
+        let mut pane = create_dummy_pane();
+        let (focused, checked) = attach_folders_and_file_listing(&mut pane);
+
+        for (why, focus, checks, expected) in [
+            ("チェック 1 件がフォルダー", None, vec![1], Some("dirA")),
+            ("チェック 1 件がファイル", None, vec![3], None),
+            ("チェック 2 件", None, vec![1, 2], None),
+            (
+                "チェック 0 件・カーソルがフォルダー",
+                Some(2),
+                vec![],
+                Some("dirB"),
+            ),
+            ("チェック 0 件・カーソルがファイル", Some(3), vec![], None),
+            ("チェック 0 件・カーソルが `..`", Some(0), vec![], None),
+            ("チェック 0 件・カーソルも無い", None, vec![], None),
+            // チェックがあればカーソルは見ない（`get_selected_file_items` と同じ優先順）。
+            (
+                "チェック 1 件・カーソルは別行",
+                Some(3),
+                vec![2],
+                Some("dirB"),
+            ),
+        ] {
+            *focused.lock().unwrap() = focus;
+            *checked.lock().unwrap() = checks;
+
+            let got = pane.single_selected_folder();
+            assert_eq!(
+                got.as_ref().map(|i| i.name.as_str()),
+                expected,
+                "{why}: 想定と違うフォルダーを返している"
+            );
+
+            // 対象の集め方そのものは中央の 1 か所（`get_selected_file_items`）が正典。
+            // こちらが「1 件のフォルダー」と答えるなら、あちらも同じ 1 件を返すはず。
+            let items = pane.get_selected_file_items();
+            match got {
+                Some(folder) => {
+                    assert_eq!(items.len(), 1, "{why}: 中央の対象収集と件数が食い違う");
+                    assert_eq!(items[0].path, folder.path, "{why}: 対象そのものが食い違う");
+                }
+                None => assert!(
+                    items.len() != 1 || items[0].file_type != crate::domain::FileType::Directory,
+                    "{why}: 中央の対象収集は 1 件のフォルダーを返しているのに `None` にしている"
+                ),
+            }
+        }
     }
 
     #[test]
