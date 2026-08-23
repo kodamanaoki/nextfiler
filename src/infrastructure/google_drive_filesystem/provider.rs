@@ -72,6 +72,19 @@ pub(crate) fn extract_file_id(path: &Path) -> String {
     s.strip_prefix("gdrive://").unwrap_or(&s).to_string()
 }
 
+/// `SystemTime` を Drive の `modifiedTime`（RFC 3339）へ直す。表現できない値なら `None`。
+///
+/// 変換を 1 か所に集めるのは、**同じ日時が 2 つの経路から Drive へ渡る**ため（#1835）——
+/// 明示的なタイムスタンプ変更（`update_modified_time` の PATCH）と、コピー時に載せる
+/// `files.copy` の body。別々に書くと、片方だけ秒未満を落とすような差が黙って生まれる。
+fn to_drive_time(t: SystemTime) -> Option<String> {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    chrono::DateTime::from_timestamp(secs as i64, 0).map(|dt| dt.to_rfc3339())
+}
+
 /// Google Drive の `q` に埋め込む文字列リテラルをエスケープする。
 ///
 /// バックスラッシュを先に退避してからシングルクォートを処理する。順序を逆にすると、
@@ -451,12 +464,21 @@ impl CloudProvider for GoogleDriveProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(src);
         let parent_id = extract_file_id(dest_parent);
         let mut body = serde_json::json!({ "parents": [parent_id] });
         if let Some(name) = new_name {
             body["name"] = serde_json::Value::String(name.to_string());
+        }
+        // 出所の更新日時をコピーと同じリクエストで載せる（#1835）。`files.copy` の body は
+        // File リソースで `modifiedTime` は書き込み可能な項目であり、指定しなければ Drive が
+        // コピー時刻を入れる。<!-- PROBE: 実アカウントでの裏取り待ち -->
+        //
+        // フォルダーには渡らない（呼び出し側が `is_dir` で落とす）。
+        if let Some(rfc3339) = modified.and_then(to_drive_time) {
+            body["modifiedTime"] = serde_json::Value::String(rfc3339);
         }
         let resp = http
             .client
@@ -570,13 +592,9 @@ impl CloudProvider for GoogleDriveProvider {
         mtime: SystemTime,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(path);
-        let secs = mtime
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let dt = chrono::DateTime::from_timestamp(secs as i64, 0)
+        let rfc3339 = to_drive_time(mtime)
             .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
-        let body = serde_json::json!({ "modifiedTime": dt.to_rfc3339() });
+        let body = serde_json::json!({ "modifiedTime": rfc3339 });
         let resp = http
             .client
             .patch(format!("{}/files/{}", http.base_url, file_id))

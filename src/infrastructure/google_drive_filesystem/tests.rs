@@ -968,14 +968,22 @@ fn gd_conflict_probe(server: &mut Server) -> mockito::Mock {
         .create()
 }
 
-/// 比較材料（#801）のためのコピー元取得。
+/// 比較材料（#801）とコピーへ引き継ぐ更新日時（#1835）のためのコピー元取得。
+///
+/// `modifiedTime` は**転送時刻と紛れない過去**にしてある。現在時刻に近い値だと、実装が
+/// 出所を見ずに `now` を入れても本文の照合が通ってしまう。
 fn gd_source_metadata(server: &mut Server) -> mockito::Mock {
     server
         .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
         .with_status(200)
-        .with_body(r#"{"id":"10","name":"a.txt","mimeType":"text/plain","size":"9"}"#)
+        .with_body(
+            r#"{"id":"10","name":"a.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"}"#,
+        )
         .create()
 }
+
+/// [`gd_source_metadata`] が申告している更新日時を、Drive の body に載る綴りで書いたもの。
+const GD_SOURCE_MODIFIED: &str = "2001-02-03T04:05:06+00:00";
 
 /// 上書きを選んだら、Google Drive の copy に replace 相当が無いので**既存 id を削除してから**
 /// コピーする（削除しないと同名が 2 つ残る）。
@@ -998,6 +1006,8 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .mock("POST", "/files/10/copy")
         .match_body(Matcher::PartialJson(serde_json::json!({
             "name": "a.txt.nextfiler-replacing",
+            // 上書きも一時名で作った**新しいオブジェクト**なので、日時は載せないと転送時刻になる。
+            "modifiedTime": GD_SOURCE_MODIFIED,
         })))
         .with_status(200)
         .with_body(r#"{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}"#)
@@ -1072,6 +1082,7 @@ fn copy_items_keep_both_sends_the_resolved_name() {
         .mock("POST", "/files/10/copy")
         .match_body(Matcher::PartialJson(serde_json::json!({
             "name": "a~1.txt",
+            "modifiedTime": GD_SOURCE_MODIFIED,
         })))
         .with_status(200)
         .with_body(r#"{"id":"100","name":"a~1.txt","mimeType":"text/plain"}"#)
@@ -1153,7 +1164,14 @@ fn move_items_keep_both_sends_the_resolved_name() {
     patch.assert();
 }
 
-/// 衝突が無ければ従来どおり 1 リクエストで、削除も別名も挟まない。
+/// 衝突が無ければ削除も別名も挟まず、**出所の更新日時を載せた** copy 1 本で済む（#1153 / #1835）。
+///
+/// `files.copy` は新しいオブジェクトを作るので、`modifiedTime` を送らなければ Drive が
+/// コピー時刻を入れる。この経路はネイティブ転送で `cross_fs_copy_items` を通らないため、
+/// #1827 の書き戻しは走らない——ここで載せなければ日時は失われる。
+///
+/// 本文は `Matcher::Json`（完全一致）で見る。`PartialJson` だと余計なフィールドが増えても
+/// 気付けない。
 #[test]
 fn copy_items_without_conflict_sends_plain_copy() {
     let mut server = Server::new();
@@ -1164,6 +1182,62 @@ fn copy_items_without_conflict_sends_plain_copy() {
         )
         .with_status(200)
         .with_body(r#"{"files":[]}"#)
+        .expect(1)
+        .create();
+    // 衝突が無い＝比較材料は要らないので、この取得は**更新日時のためだけ**に走る。
+    let src = gd_source_metadata(&mut server).expect(1);
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["PARENT_ID"],
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    probe.assert();
+    src.assert();
+    copy.assert();
+    assert!(!conflict.overwrote());
+}
+
+/// 出所の更新日時が読めなくても**コピーは成功させる**（#1835）。
+///
+/// バイトはこれから運ぶのに、日時の材料が揃わないことを理由に「コピーに失敗しました」を
+/// 出すのは事実に反する（#1486 / #1827 の書き戻しがベストエフォートなのと同じ）。日時を
+/// 持たない出所（`modifiedTime` を返さない項目）も同じ扱いで、**現在時刻では埋めない**。
+#[test]
+fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
+    let mut server = Server::new();
+    let _probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    let src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(500)
+        .with_body(r#"{"error":{"message":"boom"}}"#)
         .expect(1)
         .create();
     let copy = server
@@ -1189,11 +1263,94 @@ fn copy_items_without_conflict_sends_plain_copy() {
         None,
         None,
     )
+    .expect("copy should succeed even without the source timestamp");
+
+    src.assert();
+    copy.assert();
+}
+
+/// フォルダーには更新日時を載せない（#1835）。
+///
+/// 運んだ**フォルダー**の更新日時は #1486 の `preserve_dir_timestamps` が扱う別の話で、
+/// そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。設定を
+/// 見ずにここで復元すると、設定 OFF でもフォルダーの日時が戻る経路が 1 つだけできる。
+#[test]
+fn copy_items_does_not_send_a_modified_time_for_a_folder() {
+    let mut server = Server::new();
+    let _probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"10","name":"docs","mimeType":"application/vnd.google-apps.folder","modifiedTime":"2001-02-03T04:05:06Z"}"#,
+        )
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["PARENT_ID"],
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"docs","mimeType":"application/vnd.google-apps.folder"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
     .expect("copy should succeed");
 
-    probe.assert();
     copy.assert();
-    assert!(!conflict.overwrote());
+}
+
+/// 複製（`duplicate_item`）もコピーと同じく新しいオブジェクトを作るので、出所の更新日時を
+/// 引き継ぐ（#1835）。
+///
+/// ローカルの複製はシェル転送が日時を保つため、揃えないと同じ「複製」が FS によって割れる。
+#[test]
+fn duplicate_item_carries_the_source_modified_time() {
+    let mut server = Server::new();
+    let src = gd_source_metadata(&mut server).expect(1);
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["PARENT_ID"],
+            "name": "a~1.txt",
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a~1.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.duplicate_item(
+        &PathBuf::from("gdrive://10"),
+        Path::new("PARENT_ID"),
+        "a~1.txt",
+        None,
+    )
+    .expect("duplicate should succeed");
+
+    src.assert();
+    copy.assert();
 }
 
 /// **同じフォルダーへの移動でコピー元を消さない**（#1153）。

@@ -184,7 +184,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |------|---------|------|
 | 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
 | データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
-| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some` |
+| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` の `modified` は出所の更新日時（#1835。下記） |
 | 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
 | ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー |
@@ -239,6 +239,23 @@ override しない。したがって**同一アカウント内**の copy/move �
 どの段階で失敗しても実体は残る（削除に失敗すれば新旧 2 つ、改名に失敗すれば新しい実体が一時名の
 まま）。一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さず、フラット
 id 系では合成もできないため。
+
+**サーバーサイドのコピーは新しいオブジェクトを作る**ので、指定しなければ宛先の更新日時はコピー時刻に
+なる（#1835）。同一アカウント内の copy はネイティブ転送でストリーミングを通らず、#1827 の書き戻し
+（`transfer_timestamps`）が走らない——ここで載せなければ日時は失われる。共通層（`copy_all` /
+`duplicate_item`）が出所の更新日時を `copy_one` の `modified` へ渡し、**`timestamp_change_support()` が
+`None` 以外の provider はそれを反映する**。`update_modified_time` で「変えられる」と宣言しながらコピー
+でだけ黙って転送時刻になるのは、宣言と振る舞いが割れている状態（#1828 と同じ形）。
+
+- 引くのは**宣言が `None` 以外のときだけ**。判定は `timestamp_change_support()` の 1 本で、
+  `transfer_timestamps::dest_accepts_timestamps` と同じ規則を共有する。往復が 1 回増えるのも宣言した
+  provider だけで済む（現状は Google Drive のみ。Box の `content_modified_at` と Dropbox の
+  `client_modified` はアップロード時にしか送れず、copy の body には無い）。
+- **フォルダーには渡さない。** 運んだフォルダーの更新日時は #1486 の `preserve_dir_timestamps` が扱う
+  別の話で、そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。
+- **ベストエフォート。** 出所が読めない・日時を持たない場合は `None` を渡し、**現在時刻では埋めない**。
+  日時の材料が揃わないことを理由に転送そのものを失敗させない。
+- 移動（`move_one`）は対象外。3 provider とも既存オブジェクトの付け替えで、新しい実体を作らない。
 
 **名前の同一性**（どこまで同じ名前とみなすか）は `CloudProvider::name_equivalence()` の 1 箇所で決め、
 衝突検出・「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を

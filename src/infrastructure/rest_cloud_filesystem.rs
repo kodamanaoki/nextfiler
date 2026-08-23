@@ -25,7 +25,8 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    ProgressInfo, SearchableFileSystem, TransferDest, TrashedItem, WritableFileSystem,
+    ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -156,12 +157,25 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// 単一アイテムを `dest_parent` 配下へコピーする（`new_name` があれば改名）。
+    ///
+    /// `modified` は**出所の更新日時**（#1835）。サーバーサイドのコピーは新しいオブジェクトを
+    /// 作るため、指定しなければ更新日時はコピー時刻になる。
+    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
+    /// **この値をコピー先の更新日時として反映すること**——[`update_modified_time`] で
+    /// 「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、能力の宣言と
+    /// 実際の振る舞いが割れている状態である（#1828 と同じ形）。
+    ///
+    /// `None` が渡るのは、宣言が `None` の provider（呼び出し側が出所の往復を省く）と、出所が
+    /// 更新日時を持たない / 取得に失敗した場合。**現在時刻などで埋めないこと。**
+    ///
+    /// [`update_modified_time`]: Self::update_modified_time
     fn copy_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// 単一アイテムを `dest_parent` 配下へ移動する（`new_name` があれば改名）。
@@ -474,13 +488,15 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             {
                 TransferPlan::Skip => continue,
                 TransferPlan::Send(new_name) => {
+                    let modified = self.source_modified(&http, src).await;
                     self.provider
-                        .copy_one(&http, src, dest, new_name.as_deref())
+                        .copy_one(&http, src, dest, new_name.as_deref(), modified)
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
+                    let modified = self.source_modified(&http, src).await;
                     self.provider
-                        .copy_one(&http, src, dest, Some(&temp))
+                        .copy_one(&http, src, dest, Some(&temp), modified)
                         .await?;
                     self.commit_replace(&http, dest, &temp, &existing, &name)
                         .await?;
@@ -489,6 +505,37 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
+    }
+
+    /// コピー先へ引き継ぐ**出所ファイルの更新日時**を採る（#1835）。
+    ///
+    /// サーバーサイドのコピーは新しいオブジェクトを作るので、指定しなければ更新日時は
+    /// コピー時刻になる。ストリーミング経路（`cross_fs_copy_items`）は #1827 で書き戻すように
+    /// なったが、同一アカウント内のコピーはそこを通らない。
+    ///
+    /// 引くのは**宛先が日時の変更を受け付けるときだけ**。判定は
+    /// [`CloudProvider::timestamp_change_support`] の 1 本だけを見る
+    /// （`transfer_timestamps::dest_accepts_timestamps` と同じ規則。ここで「Google Drive か」の
+    /// ような provider 種別の検査を足すと、同じ規則が 2 か所へ割れる）。ネイティブ転送は
+    /// 同一インスタンス内でしか起きないので、出所と宛先の宣言は同じものになる。往復が
+    /// 1 回増えるのも、宣言した provider だけで済む。
+    ///
+    /// **フォルダーは対象外**（`None` を返す）。運んだフォルダーの更新日時は #1486 の
+    /// `preserve_dir_timestamps` が扱う別の話で、そちらはサーバーサイド転送では宛先の実 id を
+    /// 持てないため意図的に外してある。
+    ///
+    /// **ベストエフォート**。取得に失敗しても `None` を返して転送は続ける——バイトはこれから
+    /// 運ぶのに、日時の材料が揃わないことを理由に転送そのものを失敗させるのは筋が違う
+    /// （`transfer_timestamps::apply_modified` の扱いに揃える）。
+    async fn source_modified(&self, http: &CloudHttp<'_>, src: &Path) -> Option<SystemTime> {
+        if self.provider.timestamp_change_support() == TimestampSupport::None {
+            return None;
+        }
+        let item = self.provider.get_metadata(http, src).await.ok()?;
+        if item.is_dir() {
+            return None;
+        }
+        item.last_modified
     }
 
     async fn move_all(
@@ -1036,8 +1083,11 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         block_on_async(async {
             let token = self.get_token()?;
             let http = self.http(&token);
+            // 複製もコピーと同じく新しいオブジェクトを作る（#1835）。ローカルの複製は
+            // シェル転送が更新日時を保つので、揃えないと同じ「複製」が FS によって割れる。
+            let modified = self.source_modified(&http, src).await;
             self.provider
-                .copy_one(&http, src, parent, Some(new_name))
+                .copy_one(&http, src, parent, Some(new_name), modified)
                 .await
         })?
     }

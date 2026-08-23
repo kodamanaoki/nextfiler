@@ -392,6 +392,10 @@ impl CloudProvider for DropboxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        // Dropbox は `timestamp_change_support()` が既定の `None` なので常に `None` が渡る
+        // （#1835）。`client_modified` を送れるのはアップロード時だけで、`files/copy_v2` の
+        // 引数には無い——宣言（`update_modified_time` も `Ok(())` で何もしない）と揃えて無視する。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let from_api = url_to_api_path(&src.to_string_lossy())?;
         let dest_api = url_to_api_path(&dest_parent.to_string_lossy())?;
