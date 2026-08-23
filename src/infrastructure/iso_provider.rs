@@ -378,6 +378,18 @@ fn read_entry_limited(
 /// ISO 9660 の論理セクタ長（バイト）。`hadris_iso` がファイルデータの位置計算に使う値と同じ。
 const ISO_SECTOR_SIZE: u64 = 2048;
 
+/// `hadris_iso` の I/O エラーを `std::io::Error` へ戻す。
+///
+/// `read_bytes_at` は `hadris-iso` 1.x では `std::io::Error` をそのまま返していたが、
+/// 2.x は移植可能な `ErrorKind` へ潰した独自のエラー型を返す（`Error::erase`。no_std でも
+/// 使えるようにするため元のエラーは保持しない）。ここで対応する `std::io::ErrorKind` へ
+/// 戻し、文言は `Display` から拾う——**この経路のエラー面を `AppError::Io` のまま保つ**
+/// ため。[`read_entry_limited`] 側の `read_file` が `AppError::ArchiveError` なのは、
+/// そちらが元から書庫の解析エラーも混ざる経路だからで、揃える対象ではない。
+fn iso_io_error(error: hadris_iso::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::from(error.kind()), error.to_string())
+}
+
 /// エントリの先頭 `limit` バイトまでを extent を辿って読む。
 ///
 /// 確保するのは `min(申告サイズ, limit)` ぶんだけなので、`data_len` が嘘でも過大な確保に
@@ -403,7 +415,7 @@ fn read_entry_prefix(
                 extent.sector.0 as u64 * ISO_SECTOR_SIZE,
                 &mut buffer[offset..offset + take],
             )
-            .map_err(AppError::Io)?;
+            .map_err(|e| AppError::Io(iso_io_error(e)))?;
         offset += take;
     }
     // 申告より実 extent が短ければ読めた分だけ返す。
