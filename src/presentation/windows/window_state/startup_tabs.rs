@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 
 use crate::domain::config::{AppConfig, StartupLocation};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
-use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
 
 /// 開く場所が決まらなかったときの行き先。復元パスが実在しないときの既定でもある
 /// （#1472 以前からの挙動で、固定フォルダーが実在しないときもここへ倒す）。
@@ -60,7 +59,10 @@ pub fn startup_tabs(
     exists: &dyn Fn(&Path) -> bool,
 ) -> StartupTabs {
     match config.startup_location() {
-        StartupLocation::Home => StartupTabs::single(VirtualPath::from_string(HOME_ROOT_PATH)),
+        // 綴りは [`HomeController::home_path`] から取る。ホームビューへの入れ替えは
+        // `HomeController::is_home` の一致で決まるので、ここで同じ形を組み直すと、
+        // 表現が変わった日に**ホームで起動したときだけ**一覧が出る形で食い違う。
+        StartupLocation::Home => StartupTabs::single(super::HomeController::home_path()),
         // 固定フォルダーは左右とも同じ場所を開く。デュアルペインで復元を切った利用者に対し、
         // 右だけ `C:\` になるより「指定した場所が 2 枚」の方が指定の意味に近い。
         StartupLocation::Folder(folder) => StartupTabs::single(guarded_start_path(folder, exists)),
@@ -148,6 +150,7 @@ mod tests {
     use crate::domain::config::{
         STARTUP_LOCATION_FOLDER, STARTUP_LOCATION_HOME, STARTUP_LOCATION_RESTORE, WindowConfig,
     };
+    use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
 
     /// 何を渡しても「実在する」と答えるプローブ。実在の足切りが論点でないケース用。
     fn all_exist(_: &Path) -> bool {
@@ -260,8 +263,37 @@ mod tests {
         );
     }
 
+    /// どのモードでも**タブは必ず 1 件以上**返る。`WindowState::new` は `tabs[0]` で
+    /// ペインを組むので、空を返した瞬間に起動が panic する。
+    #[test]
+    fn every_mode_yields_at_least_one_tab() {
+        let modes = [
+            None,
+            Some(STARTUP_LOCATION_RESTORE),
+            Some(STARTUP_LOCATION_FOLDER),
+            Some(STARTUP_LOCATION_HOME),
+        ];
+        for mode in modes {
+            for folder in [None, Some("")] {
+                // 復元の材料も実在するパスも無い、いちばん材料の少ない config。
+                let config = config_with(WindowConfig {
+                    startup_location: mode.map(str::to_string),
+                    startup_folder: folder.map(str::to_string),
+                    ..Default::default()
+                });
+                for side in [PaneSide::Left, PaneSide::Right] {
+                    let result = startup_tabs(&config, side, &none_exist);
+                    assert!(!result.tabs.is_empty(), "{mode:?} / {folder:?} / {side:?}");
+                    assert!(result.active_index < result.tabs.len());
+                }
+            }
+        }
+    }
+
     /// ホームモードは左右ともタブ 1 枚の `home://`。**復元の材料が残っていても無視する**
     /// ——ここが効かないと、モードを切り替えても前回のタブが開いたままになる。
+    ///
+    /// 綴りは `HomeController::is_home`（ホームビューへの入れ替えを決める述語）で確かめる。
     #[test]
     fn home_mode_opens_a_single_home_tab_in_both_panes() {
         let config = config_with(WindowConfig {
@@ -273,6 +305,11 @@ mod tests {
             let result = startup_tabs(&config, side, &all_exist);
             assert_eq!(result.tabs, vec![physical(HOME_ROOT_PATH)], "{side:?}");
             assert_eq!(result.active_index, 0, "{side:?}");
+            // 一覧をホームビューへ入れ替える述語が真になる形であること（#681）。
+            assert!(
+                super::super::HomeController::is_home(&result.tabs[0]),
+                "{side:?}"
+            );
         }
     }
 
