@@ -395,3 +395,68 @@ impl Drop for HomeView {
         self.state.release_fonts();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CLIPCHILDREN, WS_POPUP};
+
+    /// 親を `ShowWindow` していない検証用ウィンドウ。**起動時（`WM_CREATE` 内）と同じ状態**で、
+    /// ここが `set_focus` の可視判定の分かれ目になる。
+    fn hidden_parent() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                windows::core::PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    /// #1472: 親がまだ表示されていなくても、ホームビュー自身が表示中ならフォーカスを取る。
+    ///
+    /// 起動時の初期フォーカスは `WM_CREATE` の中で決まり、その時点でメインウィンドウは
+    /// まだ `ShowWindow` されていない。`IsWindowVisible`（祖先まで辿る）で判定していると
+    /// ここが必ず偽になり、ホームで起動したときにフォーカスが隠れた一覧に残る。
+    #[test]
+    fn takes_focus_while_visible_even_before_the_parent_is_shown() {
+        let parent = hidden_parent();
+        let view = HomeView::new(parent, 1, &Theme::new(&None)).expect("ホームビューを作れない");
+        view.set_visible(true);
+
+        view.set_focus();
+
+        assert_eq!(unsafe { GetFocus() }, view.handle());
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    /// #681: 引っ込んでいるあいだはフォーカスを取らない。`SetFocus` は隠れたウィンドウにも
+    /// 通るので、ここが抜けると**見えないビューが矢印キーを食う**。
+    #[test]
+    fn refuses_focus_while_hidden() {
+        let parent = hidden_parent();
+        let view = HomeView::new(parent, 1, &Theme::new(&None)).expect("ホームビューを作れない");
+        view.set_visible(false);
+
+        let before = unsafe { GetFocus() };
+        view.set_focus();
+
+        assert_eq!(unsafe { GetFocus() }, before);
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+}

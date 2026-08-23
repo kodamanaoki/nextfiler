@@ -292,12 +292,15 @@ mod tests {
     }
 
     /// 実在しない固定フォルダーは `C:\` へ倒す（復元パスと同じ足切り）。
+    ///
+    /// 前回のセッションを**残したまま**測る。材料が無い config で測ると、復元へ落ちたときも
+    /// 同じ `C:\` になり、「固定フォルダーの足切り」と「モードごと復元へ落ちた」を区別できない。
     #[test]
     fn folder_mode_replaces_a_missing_folder_with_the_default_drive() {
         let config = config_with(WindowConfig {
             startup_location: Some(STARTUP_LOCATION_FOLDER.to_string()),
             startup_folder: Some("E:\\gone".to_string()),
-            ..Default::default()
+            ..restored_session()
         });
         assert_eq!(
             startup_tabs(&config, PaneSide::Left, &none_exist).tabs,
