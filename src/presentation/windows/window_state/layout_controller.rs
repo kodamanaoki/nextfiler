@@ -421,20 +421,23 @@ impl LayoutController {
     }
 
     /// `pane_index` のコンテンツビュー（ホーム表示中はホームビュー、それ以外は一覧）へ
-    /// フォーカスを移す。
-    pub fn focus_content_view(state: &WindowState, pane_index: usize) {
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
+    /// フォーカスを移し、その窓の HWND を返す。
+    ///
+    /// 戻り値はフォーカス追跡（`last_focused_hwnd`）へ載せるためのもので、**行き先を決める
+    /// 規則をここ 1 か所に閉じる**ために返している。呼び出し側で「ホームなら…」をもう一度
+    /// 書くと、片方だけ直された時点で追跡先が実際のフォーカスとずれる。ビューを持たない
+    /// ペイン（生成前）では `None`。
+    pub fn focus_content_view(state: &WindowState, pane_index: usize) -> Option<HWND> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
         if super::HomeController::is_home(pane.get_current_path())
             && let Some(hv) = &pane.home_view
         {
             hv.set_focus();
-            return;
+            return Some(hv.handle());
         }
-        if let Some(lv) = &pane.active_tab().list_view {
-            lv.set_focus();
-        }
+        let lv = pane.active_tab().list_view.as_ref()?;
+        lv.set_focus();
+        Some(lv.get_handle())
     }
 
     pub fn save_config(state: &WindowState, window_handle: Option<HWND>) {

@@ -555,6 +555,29 @@ impl AppConfig {
         self.window.new_tab_find_existing.as_deref() == Some(NEW_TAB_FIND_EXISTING_PANE)
     }
 
+    /// 起動時に開く場所（#1472）。**未設定・未知の値は前回のセッションを復元**＝現行挙動。
+    ///
+    /// 綴りの解釈をここ 1 か所に閉じてあるので、消費側（`WindowState::new` の起動時ペイン
+    /// 構築）は [`StartupLocation`] の 3 分岐だけを見る。特に `"folder"` は**行き先が空でない
+    /// ときだけ** [`StartupLocation::Folder`] になる——空のまま通すと、消費側が「行き先の無い
+    /// 固定フォルダー」の倒し方をもう一度決めることになる。
+    ///
+    /// 行き先の実在は見ない。ネットワークドライブへ `Path::exists()` を掛けると起動が数十秒
+    /// 固まる（#1198）ので、足切りは消費側が `path_probably_exists` で行う。
+    pub fn startup_location(&self) -> StartupLocation<'_> {
+        match self.window.startup_location.as_deref() {
+            Some(STARTUP_LOCATION_HOME) => StartupLocation::Home,
+            Some(STARTUP_LOCATION_FOLDER) => self
+                .window
+                .startup_folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|folder| !folder.is_empty())
+                .map_or(StartupLocation::Restore, StartupLocation::Folder),
+            _ => StartupLocation::Restore,
+        }
+    }
+
     /// 拡張子グループごとの色分け表示を行うか（#865）。**未設定は有効**（更新チェックと
     /// 同じオプトアウト設定で、Issue の「既定のグループ/色セットを内蔵し」に対応する）。
     pub fn file_colors_enabled(&self) -> bool {
@@ -1580,6 +1603,24 @@ pub struct WindowConfig {
     /// （全ペイン）余地を値として残しておくため。
     #[serde(default)]
     pub new_tab_find_existing: Option<String>,
+    /// 起動時にどこを開くか（#1472）。`"restore"`（前回のセッションを復元・既定）/
+    /// `"folder"`（[`startup_folder`](Self::startup_folder) の固定フォルダー）/
+    /// `"home"`（ホーム画面 #681）。読み取りは [`AppConfig::startup_location`] を使う。
+    ///
+    /// `new_tab_location` と同じく enum ではなく文字列で持つ（未知の値で config 全体が
+    /// 既定へ落ちるのを避けるため）。未設定・未知の値はいずれも既定＝前回のセッションを
+    /// 復元する（＝**現行挙動**）。
+    #[serde(default)]
+    pub startup_location: Option<String>,
+    /// [`startup_location`](Self::startup_location) が `"folder"` のときに開く場所（#1472）。
+    /// [`crate::domain::virtual_path::VirtualPath::from_string`] が解釈できる 1 個のパス文字列。
+    ///
+    /// `"folder"` なのにここが未設定／空のときは**モードごと既定（復元）へ倒す**——行き先の
+    /// 無い「固定フォルダー」は起動のたびに `C:\` を開くだけで、利用者が選んだ意味を持たない。
+    /// この判断は [`AppConfig::startup_location`] 1 か所が持ち、下流はその組み合わせを
+    /// 受け取らない。
+    #[serde(default)]
+    pub startup_folder: Option<String>,
 }
 
 /// [`WindowConfig::new_tab_location`] の値: カレントパス（既定）。
@@ -1591,6 +1632,29 @@ pub const NEW_TAB_LOCATION_HOME: &str = "home";
 pub const NEW_TAB_FIND_EXISTING_NEVER: &str = "never";
 /// [`WindowConfig::new_tab_find_existing`] の値: **そのペインの**タブから探して合流する。
 pub const NEW_TAB_FIND_EXISTING_PANE: &str = "pane";
+
+/// [`WindowConfig::startup_location`] の値: 前回のセッションを復元する（既定・現行挙動）。
+pub const STARTUP_LOCATION_RESTORE: &str = "restore";
+/// [`WindowConfig::startup_location`] の値: 固定フォルダー（`startup_folder`）を開く。
+pub const STARTUP_LOCATION_FOLDER: &str = "folder";
+/// [`WindowConfig::startup_location`] の値: ホーム画面（`home://`, #681）を開く。
+pub const STARTUP_LOCATION_HOME: &str = "home";
+
+/// 起動時に開く場所（#1472）。綴りの解釈は [`AppConfig::startup_location`] だけが持ち、
+/// ここへ届くのは**成立している組み合わせだけ**になる。
+///
+/// [`Folder`](Self::Folder) が行き先を抱えているのは、「固定フォルダーを選んだが行き先が空」
+/// という状態を下流で表現できなくするため。消費側（起動時のペイン構築）が `startup_folder` を
+/// 読み直すと、そこで空文字の倒し方をもう一度決めることになり、判断が 2 か所へ散る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupLocation<'a> {
+    /// 前回終了時のペイン／タブを復元する（既定・現行挙動）。
+    Restore,
+    /// 固定フォルダーをタブ 1 枚で開く。中身は空でない生のパス文字列。
+    Folder(&'a str),
+    /// ホーム画面（`home://`）をタブ 1 枚で開く。
+    Home,
+}
 
 impl Default for WindowConfig {
     fn default() -> Self {
@@ -1617,6 +1681,8 @@ impl Default for WindowConfig {
             collapsed_tree_sections: None,
             new_tab_location: None,
             new_tab_find_existing: None,
+            startup_location: None,
+            startup_folder: None,
         }
     }
 }
@@ -1672,6 +1738,9 @@ mod tests {
         assert_eq!(config.new_tab_location, None);
         // 既定は未設定＝既存タブへ合流せず常に新規タブを作る (#1712)
         assert_eq!(config.new_tab_find_existing, None);
+        // 既定は未設定＝前回のセッションを復元する (#1472)
+        assert_eq!(config.startup_location, None);
+        assert_eq!(config.startup_folder, None);
     }
 
     /// 新規タブの初期表示（#1261）。既定はカレントパスで、`"home"` のときだけホームになる。
@@ -1760,6 +1829,97 @@ new_tab_find_existing = "{value}"
             assert!(
                 !loaded.new_tab_finds_existing(),
                 "{value:?} should fall back to always opening a new tab"
+            );
+            // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
+            assert_eq!(loaded.window.width, 1024);
+        }
+    }
+
+    /// 起動時に開く場所（#1472）。既定は「前回のセッションを復元」＝現行挙動で、
+    /// 選ばれた 3 値がそれぞれ TOML を往復して効き続けること。
+    #[test]
+    fn test_startup_location_defaults_to_restore() {
+        assert_eq!(
+            AppConfig::default().startup_location(),
+            StartupLocation::Restore
+        );
+
+        let cases: [(&str, Option<&str>, StartupLocation<'_>); 3] = [
+            (
+                STARTUP_LOCATION_RESTORE,
+                None,
+                StartupLocation::Restore,
+            ),
+            (
+                STARTUP_LOCATION_FOLDER,
+                Some("D:\\work"),
+                StartupLocation::Folder("D:\\work"),
+            ),
+            (STARTUP_LOCATION_HOME, None, StartupLocation::Home),
+        ];
+        for (location, folder, expected) in cases {
+            let config = AppConfig {
+                window: WindowConfig {
+                    startup_location: Some(location.to_string()),
+                    startup_folder: folder.map(str::to_string),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(config.startup_location(), expected, "{location:?}");
+            // TOML 往復で設定が保たれる（再起動後も効く）。
+            let restored = roundtrip(config);
+            assert_eq!(restored.startup_location(), expected, "{location:?}");
+        }
+    }
+
+    /// 「固定フォルダー」を選んだのに行き先が空なら、モードごと既定（復元）へ倒す（#1472）。
+    ///
+    /// ここで倒しておかないと、消費側が「行き先の無い固定フォルダー」を受け取り、空文字の
+    /// 扱いをもう一度決めることになる（判断が 2 か所へ散る）。
+    #[test]
+    fn test_startup_folder_without_a_destination_falls_back_to_restore() {
+        for folder in [None, Some(""), Some("   ")] {
+            let config = AppConfig {
+                window: WindowConfig {
+                    startup_location: Some(STARTUP_LOCATION_FOLDER.to_string()),
+                    startup_folder: folder.map(str::to_string),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                config.startup_location(),
+                StartupLocation::Restore,
+                "{folder:?} should fall back to restoring the previous session"
+            );
+        }
+    }
+
+    /// 未知の値は既定（復元）へ倒し、**config 全体をデフォルトへ落とさない**（#1261 と同型）。
+    #[test]
+    fn test_startup_location_unknown_value_falls_back_to_restore() {
+        for value in [STARTUP_LOCATION_RESTORE, "Home", "last-session", "true", ""] {
+            let toml_str = format!(
+                r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+startup_location = "{value}"
+startup_folder = "D:\\work"
+"#
+            );
+            let loaded: AppConfig =
+                toml::from_str(&toml_str).unwrap_or_else(|e| panic!("{value:?} should parse: {e}"));
+            assert_eq!(
+                loaded.startup_location(),
+                StartupLocation::Restore,
+                "{value:?} should fall back to restoring the previous session"
             );
             // 未知の値でも他のキーは生きている（全体フォールバックしていない）。
             assert_eq!(loaded.window.width, 1024);

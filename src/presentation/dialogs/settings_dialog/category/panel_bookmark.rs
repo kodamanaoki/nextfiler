@@ -213,7 +213,7 @@ fn selected_index(listbox: HWND) -> Option<usize> {
 
 /// 追加ボタン処理
 fn handle_add(parent: HWND, listbox: HWND, manager: &RegisteredFolderManager) {
-    if let Some(path) = show_folder_browser(parent) {
+    if let Some(path) = DialogHelper::browse_for_folder(parent) {
         manager.add(path.clone());
         populate(listbox, manager);
         let folders = manager.get();
@@ -266,37 +266,5 @@ fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
         unsafe {
             let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx + 1)), None);
         }
-    }
-}
-
-/// フォルダー選択ダイアログを表示してパスを返す
-fn show_folder_browser(parent: HWND) -> Option<String> {
-    use crate::infrastructure::com_scope::ComScope;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{
-        FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
-    };
-    unsafe {
-        let _com = ComScope::new();
-        (|| -> Option<String> {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let _ = dialog.SetOptions(FOS_PICKFOLDERS);
-            match dialog.Show(Some(parent)) {
-                Ok(()) => {
-                    let item = dialog.GetResult().ok()?;
-                    let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-                    let mut len = 0;
-                    while *pwstr.0.add(len) != 0 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(pwstr.0, len);
-                    let result = String::from_utf16_lossy(slice).to_string();
-                    CoTaskMemFree(Some(pwstr.0 as *const _));
-                    Some(result)
-                }
-                Err(_) => None,
-            }
-        })()
     }
 }

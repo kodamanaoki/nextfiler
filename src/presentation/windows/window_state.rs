@@ -35,6 +35,7 @@ pub mod popup_host;
 pub mod preview_controller;
 pub mod roles_controller;
 pub mod search_controller;
+pub mod startup_tabs;
 mod state;
 pub mod status_ui_controller;
 pub mod tab;

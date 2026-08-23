@@ -4,14 +4,13 @@ use super::search_state::SearchState;
 use super::state::{UIState, WindowServices, WindowState};
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
+use super::startup_tabs::{PaneSide, StartupTabs, resolve_startup_folder, startup_tabs};
 use super::ui_components::UIComponents;
 use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
-use crate::domain::config::AppConfig;
-
-use crate::domain::virtual_path::VirtualPath;
+use crate::domain::config::{AppConfig, StartupLocation};
 use crate::presentation::components::pane::Pane;
 use crate::presentation::constants::layout;
 use crate::presentation::theme::Theme;
@@ -150,22 +149,13 @@ impl WindowState {
             Arc::new(crate::infrastructure::webdav_filesystem::WebDavConnections::new());
         let s3_connections = Arc::new(crate::infrastructure::s3_filesystem::S3Connections::new());
 
-        // ... (existing pane initialization logic)
-        // 復元パスの足切りは `Path::exists()` を使わない (#1198)。前回終了時がネットワーク
-        // ドライブだと `CreateFileW` が数十秒返らず、ウィンドウが出るまで固まる（実測 20 秒超）。
-        let start_path = config
-            .window
-            .left_pane_path
-            .clone()
-            .map(std::path::PathBuf::from)
-            .filter(|p| crate::presentation::utils::path_probably_exists(p))
-            .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
-
-        let pane = if let Some(tabs) = &config.window.left_tabs
-            && !tabs.is_empty()
-        {
+        // 起動時に各ペインが開く場所は `startup_tabs` が config だけから決める（#1472）。
+        // 「前回のセッションを復元 / 固定フォルダー / ホーム」の分岐と、復元パスの足切りに
+        // `Path::exists()` を使わない理由（#1198。前回終了時がネットワークドライブだと
+        // `CreateFileW` が数十秒返らず、ウィンドウが出るまで固まる）はそちらに書いてある。
+        let make_pane = |start: &StartupTabs| {
             let mut p = Pane::new(
-                VirtualPath::from_string(&tabs[0]),
+                start.tabs[0].clone(),
                 fs.clone(),
                 shell_fs.clone(),
                 cloud_fs.clone(),
@@ -177,86 +167,43 @@ impl WindowState {
                 factory.clone_box(),
                 providers.clone(),
             );
-
-            for path_str in tabs.iter().skip(1) {
-                p.add_tab(VirtualPath::from_string(path_str));
+            for path in start.tabs.iter().skip(1) {
+                p.add_tab(path.clone());
             }
-
-            if let Some(index) = config.window.left_active_tab_index
-                && index < p.tabs.len()
-            {
-                p.active_tab_index = index;
-            }
+            // `startup_tabs` が範囲内へ丸め済み（タブ数はここで変わらない）。
+            p.active_tab_index = start.active_index;
             p
-        } else {
-            Pane::new(
-                VirtualPath::from_physical(start_path.clone()),
-                fs.clone(),
-                shell_fs.clone(),
-                cloud_fs.clone(),
-                auth_services.clone(),
-                sftp_connections.clone(),
-                ftp_connections.clone(),
-                webdav_connections.clone(),
-                s3_connections.clone(),
-                factory.clone_box(),
-                providers.clone(),
-            )
         };
 
-        let mut pane_manager = PaneManager::new(pane);
+        let build_pane = |side: PaneSide| {
+            let start = startup_tabs(
+                config,
+                side,
+                &crate::presentation::utils::path_probably_exists,
+            );
+            let pane = make_pane(&start);
+            // 固定フォルダーは利用者の自由入力なので、書庫を「その場所」として解釈し直す
+            // （#1212 のアドレスバーと同じ規則）。**実体として書庫か**を答えられるのは
+            // ルーターだけで、ルーターはペインを組んで初めて手に入る——だから生のパスで
+            // 一度組み、綴りが変わったときだけ組み直す。ここを飛ばすと `C:\a.zip` を指定した
+            // 起動が「ファイルをディレクトリとして列挙」で必ず失敗する。
+            if !matches!(config.startup_location(), StartupLocation::Folder(_)) {
+                return pane;
+            }
+            let raw = &start.tabs[0];
+            let resolved = resolve_startup_folder(raw.clone(), |p| {
+                pane.active_tab().navigator.is_archive_file(p)
+            });
+            if &resolved == raw {
+                return pane;
+            }
+            make_pane(&StartupTabs::single(resolved))
+        };
+
+        let mut pane_manager = PaneManager::new(build_pane(PaneSide::Left));
 
         if config.window.is_dual_pane {
-            // 左ペインと同じ理由で `Path::exists()` は使わない (#1198)。
-            let start_path2 = config
-                .window
-                .right_pane_path
-                .clone()
-                .map(std::path::PathBuf::from)
-                .filter(|p| crate::presentation::utils::path_probably_exists(p))
-                .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
-
-            let pane2 = if let Some(tabs) = &config.window.right_tabs
-                && !tabs.is_empty()
-            {
-                let mut p = Pane::new(
-                    VirtualPath::from_string(&tabs[0]),
-                    fs.clone(),
-                    shell_fs.clone(),
-                    cloud_fs.clone(),
-                    auth_services.clone(),
-                    sftp_connections.clone(),
-                    ftp_connections.clone(),
-                    webdav_connections.clone(),
-                    s3_connections.clone(),
-                    factory.clone_box(),
-                    providers.clone(),
-                );
-                for path_str in tabs.iter().skip(1) {
-                    p.add_tab(VirtualPath::from_string(path_str));
-                }
-                if let Some(index) = config.window.right_active_tab_index
-                    && index < p.tabs.len()
-                {
-                    p.active_tab_index = index;
-                }
-                p
-            } else {
-                Pane::new(
-                    VirtualPath::from_physical(start_path2),
-                    fs.clone(),
-                    shell_fs.clone(),
-                    cloud_fs.clone(),
-                    auth_services.clone(),
-                    sftp_connections.clone(),
-                    ftp_connections.clone(),
-                    webdav_connections.clone(),
-                    s3_connections.clone(),
-                    factory.clone_box(),
-                    providers.clone(),
-                )
-            };
-            pane_manager.panes.push(pane2);
+            pane_manager.panes.push(build_pane(PaneSide::Right));
         }
 
         // 分割比はいずれも**ドラッグと同じ範囲へ丸めてから**載せる（#1420）。既定値は

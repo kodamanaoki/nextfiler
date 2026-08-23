@@ -1134,6 +1134,13 @@ settings-watch-debounce-label = Batch changes for (milliseconds; blank for defau
 settings-watch-max-items-label = Stop auto update in folders with at least this many items (blank or 0 for no limit)
 settings-watch-excludes-label = Folders to leave unwatched (one per line; * and ? are allowed; a folder and everything under it)
 
+dialog-settings-category-startup = Startup
+settings-startup-label = Where to open on startup
+settings-startup-restore = Restore the previous session
+settings-startup-folder = Open a fixed folder
+settings-startup-home = Open Home
+settings-startup-browse = Browse...
+
 dialog-settings-category-file-operations = File operations
 settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows. Changing a setting rewrites the permissions of the transferred items once the transfer is done. This applies between local folders on the same drive only — cloud and network locations ignore it.
 settings-file-operations-copy-acl-label = Permissions on copies and duplicates

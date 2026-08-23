@@ -33,12 +33,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{NMHDR, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE,
+    GWLP_USERDATA, GetDlgCtrlID, GetParent, GetWindowLongPtrW, GetWindowLongW, HMENU, IDC_ARROW,
+    LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
+    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -330,9 +331,16 @@ impl HomeView {
     ///
     /// 非表示のうちは何もしない。`SetFocus` は隠れたウィンドウにも通るため、ホームを
     /// 表示していないのに呼ぶと**見えないビューが矢印キーを食う**。
+    ///
+    /// 見るのは**このビュー自身の** `WS_VISIBLE` で、`IsWindowVisible`（祖先まで辿る）では
+    /// ない。祖先を含めると、メインウィンドウが `ShowWindow` される前＝`WM_CREATE` 内の
+    /// 初期フォーカス設定でも「非表示」と答えてしまい、ホームで起動したときにフォーカスが
+    /// 隠れた一覧に残る（#1472）。ここで防ぎたいのは
+    /// [`set_visible(false)`](Self::set_visible) で自分が引っ込んでいる場合だけである。
     pub fn set_focus(&self) {
         unsafe {
-            if IsWindowVisible(self.handle).as_bool() {
+            let style = GetWindowLongW(self.handle, GWL_STYLE) as u32;
+            if style & WS_VISIBLE.0 != 0 {
                 let _ = SetFocus(Some(self.handle));
             }
         }
