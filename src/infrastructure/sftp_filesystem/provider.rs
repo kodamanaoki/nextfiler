@@ -276,6 +276,12 @@ impl ConnectionProvider for SftpProvider {
         self.block_on(delete_recursive(&session.sftp, remote))
     }
 
+    /// シンボリックリンクは**辿った先**の日時を変える。SFTP v3 に `lsetstat` が無く、
+    /// `SSH_FXP_SETSTAT` はリンクを辿る仕様のため（OpenSSH の拡張に頼らない）。
+    /// [`update_timestamps`](crate::domain::file_system::WritableFileSystem::update_timestamps)
+    /// は「リンク自体を対象にし、読み取り側と揃える」ことを求めるが、こちらは揃うほうを採る——
+    /// 読み取り（[`stat`](Self::stat)）も `metadata`（＝`SSH_FXP_STAT`）でリンクを辿るので、
+    /// 読み書きで別の対象を指すことはない。
     fn update_modified_time(
         &self,
         session: &Self::Session,
@@ -352,6 +358,12 @@ impl ConnectionProvider for SftpProvider {
 /// あって、正規 URL（`sftp://user@host:22/upload/sub`）ではない。本関数は区切りを揃えるだけ
 /// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
 /// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+fn to_remote_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    debug_assert_server_path("SFTP", &s);
+    if s.is_empty() { "/".to_string() } else { s }
+}
+
 /// [`SystemTime`](std::time::SystemTime) を SFTP v3 の秒（Unix 時刻・`u32`）へ変換する（#1828）。
 ///
 /// v3 の `atime` / `mtime` は **32 ビット符号なし**なので、1970-01-01 より前と 2106-02-07 以降は
@@ -371,12 +383,6 @@ fn out_of_range_error() -> AppError {
         std::io::ErrorKind::InvalidInput,
         "SFTP timestamps are 32-bit Unix seconds (1970-01-01 .. 2106-02-07)",
     ))
-}
-
-fn to_remote_path(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    debug_assert_server_path("SFTP", &s);
-    if s.is_empty() { "/".to_string() } else { s }
 }
 
 /// ディレクトリパスと子名を `/` で連結する（重複スラッシュを作らない）。

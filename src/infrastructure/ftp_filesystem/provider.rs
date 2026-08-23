@@ -394,6 +394,12 @@ fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> 
 /// あって、正規 URL（`ftp://user@host:21/pub/example`）ではない。本関数は区切りを揃えるだけ
 /// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
 /// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+fn to_remote_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    debug_assert_server_path("FTP", &s);
+    if s.is_empty() { "/".to_string() } else { s }
+}
+
 /// `MFMT` の日時引数（`YYYYMMDDHHMMSS`・**UTC**）を組む（#1828）。
 ///
 /// RFC 3659 の時刻表現は GMT 固定で、ローカル時刻を送るとサーバーがずれた値を書き込む。
@@ -436,12 +442,6 @@ fn map_mfmt_error(remote: &str, error: FtpError) -> AppError {
         return AppError::Unsupported;
     }
     map_ftp_error(error)
-}
-
-fn to_remote_path(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    debug_assert_server_path("FTP", &s);
-    if s.is_empty() { "/".to_string() } else { s }
 }
 
 /// ディレクトリパスと子名を `/` で連結する（重複スラッシュを作らない）。
