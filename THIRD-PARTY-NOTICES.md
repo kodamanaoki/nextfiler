@@ -16,15 +16,18 @@ MIT または Apache-2.0 を選択します。
 ## 依存の全体像
 
 2026-08-23 時点、ビルドに入るランタイム依存（`dev-dependencies` と
-`build-dependencies` を除いた通常依存）は 440 クレートです。次のコマンドで数え直せます。
+`build-dependencies` を除いた通常依存）は 437 クレートです。次のコマンドで数え直せます。
 
 ```bash
 cargo metadata --format-version 1
 ```
 
+**この数と、コピーレフトのクレートが入っていないことは、`tests/publishing_test.rs` が
+機械で押さえています**（#1837）。依存を足して数が変わると、そこが赤になります。
+
 | ライセンス | クレート数 | この文書での扱い |
 | --- | ---: | --- |
-| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 405 | 一覧は #1513 で同梱 |
+| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 403 | 一覧は #1513 で同梱 |
 | `Unicode-3.0` | 18 | [全文を掲載](#unicode-30icu4x) |
 | `BSD-3-Clause` 単独 | 5 | [下記](#bsd-3-clause--bsd-2-clause) |
 | `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（#1513 の一覧に含める） |
@@ -37,13 +40,12 @@ cargo metadata --format-version 1
 | `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
 | `Zlib` 単独 | 1 | `slotmap`。著作権表示のみ（#1513 の一覧に含める） |
 | `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
-| `GPL-3.0` | 1 | [未解消の問題](#未解消の問題-gpl-30-noalloc) |
-| **合計** | **440** | |
+| **合計** | **437** | |
 
-1 行目に畳んだ 405 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
-います——`self_cell`（`Apache-2.0 OR GPL-2.0-only`）と `r-efi` 2 本
+1 行目に畳んだ 403 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
+います——`self_cell`（`Apache-2.0 OR GPL-2.0-only`）と `r-efi`
 （`MIT OR Apache-2.0 OR LGPL-2.1-or-later`）で、いずれも許容的なほうを選ぶため義務は
-生じません。**選択肢が無い GPL は下から 1 行目の 1 件だけ**です。
+生じません。**選択肢が無いコピーレフトは 1 件もありません**。
 
 `unrar` / `unrar_sys` は上表では 1 行目に数えられていますが、**クレートの申告と同梱物の
 実体が食い違います**。次節で扱います。
@@ -340,22 +342,3 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 `tiny-skia-path`（BSD-3-Clause）と `arrayref`（BSD-2-Clause）が入ります。いずれも
 著作権表示と条項の複製を求める同型の告知で足りるため、著作権者ごとの表示は #1513 の
 機械生成一覧に含めます。
-
----
-
-## 未解消の問題: GPL-3.0 (noalloc)
-
-**バイナリーを配布する前に解消が必要です。** 現状、次の経路で GPL-3.0 のクレートが
-通常依存に入っています。
-
-```text
-noalloc 0.0.1 :: GPL-3.0  <- hadris-common 1.2.1 (MIT) <- hadris-iso 1.2.1 (MIT) <- nextfiler
-```
-
-`hadris-iso` は ISO 9660 の展開（`src/infrastructure/iso_provider.rs`）で使っています。
-GPL-3.0 のコードをリンクしたバイナリーを配布すると配布物全体が GPL-3.0 になり、この
-リポジトリーの MIT 表記と両立しません。さらに GPL は追加の制限を許さないため、上記
-UnRAR の利用分野制限とも両立せず、GPL-3.0 へ寄せる逃げ道もありません。
-
-追跡は #1837。ソースコードの公開自体は MIT で問題ありません（`noalloc` のソースを
-再配布しているわけではないため）。

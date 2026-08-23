@@ -60,24 +60,6 @@ GitHub 側で行っているため、author に載るのは**ローカル設定�
 
 ---
 
-## 初回バイナリー公開前の必須解消事項
-
-**GPL-3.0 のクレートが通常依存に入っている（#1837）。**
-
-```text
-noalloc 0.0.1 :: GPL-3.0  <- hadris-common 1.2.1 (MIT) <- hadris-iso 1.2.1 (MIT) <- nextfiler
-```
-
-`hadris-iso` は ISO 9660 の展開（`src/infrastructure/iso_provider.rs`）で使っている。
-GPL-3.0 のコードをリンクしたバイナリーを配布すると配布物全体が GPL-3.0 になり、
-[LICENSE](../../../LICENSE)（MIT）と食い違う。さらに GPL は追加の制限を許さないため、
-同梱している UnRAR の利用分野制限とも両立しない（[THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md)）。
-
-**ソースコードの公開自体は MIT で問題ない**（`noalloc` のソースを再配布しているわけでは
-ないため）。解消が要るのは #1513 のリリース成果物、つまり実行ファイルを配る段階から。
-
----
-
 ## 依存を足すときに見ること
 
 `cargo add` したら、その依存が引き込むライセンスを確かめる。
@@ -86,11 +68,18 @@ GPL-3.0 のコードをリンクしたバイナリーを配布すると配布物
 cargo metadata --format-version 1
 ```
 
-- **GPL / LGPL / AGPL が増えていないか。** 推移的に入るので、直接の依存だけ見ても足りない
-  （#1837 の `noalloc` は MIT のクレート 2 段下にいた）。
+- **GPL / LGPL / AGPL が増えていないか。** 推移的に入るので、直接の依存だけ見ても足りない。
+  #1511 の時点で GPL-3.0 の `noalloc` が **MIT のクレート 2 段下**にいて、MIT で配る
+  バイナリーと両立しなかった（#1837。上流が `hadris-common 2.1.0` で `heapless` へ
+  置き換えたので、`hadris-iso` を 2 系へ上げて解消した）。
+  **ここは `tests/publishing_test.rs` が機械で押さえている**——通常依存の到達集合ぜんぶを
+  `cargo metadata` から数え、許容的な選択肢を持たないコピーレフトがあれば赤になる。
+  `OR` で許容側を選べるもの（`self_cell` の `Apache-2.0 OR GPL-2.0-only` など）は通る。
 - **`license` フィールドと同梱物が食い違っていないか。** `unrar_sys` は `MIT OR Apache-2.0`
   を申告しているが、`vendor/` に入っている UnRAR のソースには独自の条項が付く。
+  **この食い違いは上の検査では捕まらない**（申告しか見ないため）。同梱物は目で見る。
 - 告知が要るものが増えたら [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) に足す。
+  クレート数の申告も同じテストが照合するので、数え直さないと赤になる。
 
 ---
 

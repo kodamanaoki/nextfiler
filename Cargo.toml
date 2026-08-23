@@ -133,7 +133,7 @@ xz2 = "0.1.7"
 zstd = "0.13.3"
 lz4_flex = "0.14"
 cab = "0.6.0"
-hadris-iso = "1"
+hadris-iso = "2"
 delharc = { version = "0.7.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
