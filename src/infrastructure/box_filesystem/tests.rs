@@ -424,7 +424,12 @@ async fn test_rename_file() {
     let client = client();
     let provider = BoxProvider::create();
     provider
-        .rename(&http!(client, url), Path::new("box://55"), "renamed.txt")
+        .rename(
+            &http!(client, url),
+            Path::new("box://55"),
+            "renamed.txt",
+            None,
+        )
         .await
         .expect("rename should succeed for file");
 }
@@ -450,7 +455,7 @@ async fn test_rename_folder_fallback() {
     let client = client();
     let provider = BoxProvider::create();
     provider
-        .rename(&http!(client, url), Path::new("box://66"), "renamed")
+        .rename(&http!(client, url), Path::new("box://66"), "renamed", None)
         .await
         .expect("rename should fall back to /folders");
 }
@@ -978,6 +983,43 @@ fn copy_items_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
     src_folder.assert();
     src_file.assert();
     copy.assert();
+}
+
+/// **設定できない日時のためにリネームの往復を払わない**（#1845）。
+///
+/// 共通層は改名の前に現在の更新日時を引くが、それは
+/// [`CloudProvider::timestamp_change_support`](crate::infrastructure::rest_cloud_filesystem::CloudProvider::timestamp_change_support)
+/// が `None` 以外のときだけ。Box は既定の `None`（`PUT /files/{id}` は `content_modified_at` を
+/// 受け付けない）なので、F2 のリネームは `PUT` 1 本のままでなければならない。
+///
+/// 見張るのは**取得しないこと**（`expect(0)`）。送信内容だけを見ると、引いてから捨てる実装が
+/// 緑のまま通る——利用者には見えないが、リネームのたびに往復は実際に増える。
+#[test]
+fn rename_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
+    let mut server = Server::new();
+    let src_folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/55".to_string()))
+        .expect(0)
+        .create();
+    let src_file = server
+        .mock("GET", Matcher::Regex(r"^/files/55\?".to_string()))
+        .expect(0)
+        .create();
+    let put = server
+        .mock("PUT", "/files/55")
+        .match_body(Matcher::Json(serde_json::json!({ "name": "renamed.txt" })))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"55","name":"renamed.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.rename(Path::new("box://55"), "renamed.txt", None)
+        .expect("rename should succeed");
+
+    src_folder.assert();
+    src_file.assert();
+    put.assert();
 }
 
 /// 移動の「両方残す」は親付け替えと同じ `PUT /files/{id}` に `name` を載せて 1 往復で済ませる。

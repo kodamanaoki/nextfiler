@@ -647,13 +647,19 @@ fn test_resolve_existing_not_found() {
 
 /// `rename` は `PATCH /files/{id}`（単一エンドポイント）で名前を更新する。
 /// `gdrive://{id}` を裸 id に正規化する（#462）。
+///
+/// 現在の更新日時が読めなかったときは **`name` だけを送る**（#1845）。載せる値が無いことを
+/// 理由に現在時刻で埋めると、「日時が揃っている」ように見えて実際は改名時刻を書いただけになる
+/// （`copy_one` の同じ規約）。
 #[tokio::test]
 async fn test_rename_strips_gdrive_scheme() {
     let mut server = Server::new_async().await;
     let m = server
         .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({ "name": "renamed.txt" })))
         .with_status(200)
         .with_body(r#"{"id":"ABC","name":"renamed.txt","mimeType":"text/plain"}"#)
+        .expect(1)
         .create_async()
         .await;
 
@@ -665,9 +671,45 @@ async fn test_rename_strips_gdrive_scheme() {
             &http!(client, url),
             Path::new("gdrive://ABC"),
             "renamed.txt",
+            None,
         )
         .await
         .expect("rename should normalize gdrive:// to bare id");
+    m.assert_async().await;
+}
+
+/// **改名は更新日時を進めるので、同じ PATCH に現在の日時を載せて打ち消す**（#1845）。
+///
+/// 実測 2026-08-23: `{"name":...}` だけの PATCH で `modifiedTime` が現在時刻になり、同じ body に
+/// `modifiedTime` を足すと保たれた。改名のあとに `update_modified_time` を撃つ形でも結果は
+/// 同じだが 1 往復増えるので、**PATCH は 1 本**であることまで見張る。
+#[tokio::test]
+async fn test_rename_carries_the_current_modified_time_in_the_same_patch() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": "renamed.txt",
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"renamed.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .rename(
+            &http!(client, url),
+            Path::new("gdrive://ABC"),
+            "renamed.txt",
+            Some(gd_modified_time()),
+        )
+        .await
+        .expect("rename should succeed");
     m.assert_async().await;
 }
 
@@ -986,6 +1028,11 @@ fn gd_source_metadata(server: &mut Server) -> mockito::Mock {
 /// [`gd_source_metadata`] が申告している更新日時を、Drive の body に載る綴りで書いたもの。
 const GD_SOURCE_MODIFIED: &str = "2001-02-03T04:05:06+00:00";
 
+/// [`GD_SOURCE_MODIFIED`] と同じ時刻の [`std::time::SystemTime`]（provider を直接呼ぶ試験用）。
+fn gd_modified_time() -> std::time::SystemTime {
+    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106)
+}
+
 /// 上書きを選んだら、Google Drive の copy に replace 相当が無いので**既存 id を削除してから**
 /// コピーする（削除しないと同名が 2 つ残る）。
 #[test]
@@ -1032,19 +1079,14 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .with_status(204)
         .expect(1)
         .create();
+    // **リネームが更新日時を進める**（実測 2026-08-23: Drive の `PATCH {name}` は
+    // `modifiedTime` を現在時刻にする）ので、出所の日時を同じ PATCH に載せて打ち消す
+    // （#1835 / #1845）。載せないと「宛先に同名が有るかどうか」だけで同じコピーの結果が割れる。
+    // **PATCH は 1 本**——名前を据えてから戻す 2 往復にはしない。
     let rename = server
         .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
-        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
-        .with_status(200)
-        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
-        .expect(1)
-        .create();
-    // **リネームが更新日時を進める**（実測 2026-08-23: Drive の `PATCH {name}` は
-    // `modifiedTime` を現在時刻にする）ので、名前を据えてから戻す（#1835）。戻さないと、
-    // 「宛先に同名が有るかどうか」だけで同じコピーの結果が割れる。
-    let restore = server
-        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
         .match_body(Matcher::Json(serde_json::json!({
+            "name": "a.txt",
             "modifiedTime": GD_SOURCE_MODIFIED,
         })))
         .with_status(200)
@@ -1074,16 +1116,14 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     placed.assert();
     delete.assert();
     rename.assert();
-    restore.assert();
     assert!(conflict.overwrote());
 }
 
-/// 出所の更新日時が読めないときは、**改名のあとに何も送らない**（#1835）。
+/// 出所の更新日時が読めないときは、**改名の PATCH に日時を載せない**（#1835 / #1845）。
 ///
-/// 上書きの後始末は改名で日時を飛ばすが、戻すべき値が無いなら**現在時刻で埋めない**——
+/// 上書きの後始末は改名で日時を飛ばすが、載せるべき値が無いなら**現在時刻で埋めない**——
 /// 埋めると「出所と同じ日時になっている」ように見えて、実際は転送時刻を書き込んだだけになる
-/// （ストリーミング経路の「出所が日時を返さない場合も何もしない」と同じ規約）。無駄な PATCH が
-/// 1 本増える点でも損しかない。
+/// （ストリーミング経路の「出所が日時を返さない場合も何もしない」と同じ規約）。
 #[test]
 fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
     let mut server = Server::new();
@@ -1128,7 +1168,9 @@ fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
         .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
         .expect(1)
         .create();
-    let restore = server
+    // 日時を載せた PATCH が 1 本も出ないこと。`rename` が先に作られているので、
+    // `{"name":"a.txt"}` だけの本文はそちらへ吸われる——ここに来るのは日時を足した本文だけ。
+    let timestamped = server
         .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
         .match_body(Matcher::Regex("modifiedTime".to_string()))
         .expect(0)
@@ -1152,7 +1194,7 @@ fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
 
     copy.assert();
     rename.assert();
-    restore.assert();
+    timestamped.assert();
 }
 
 /// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
@@ -1272,7 +1314,7 @@ fn move_items_without_conflict_spends_no_extra_round_trip() {
 /// Drive の `PATCH {name}` は `modifiedTime` を現在時刻へ進める。つまり「宛先に同名が有る」
 /// ときだけ、運んだファイルの日時が移動時刻に化ける。
 #[test]
-fn move_items_overwrite_restores_the_modified_time_after_the_rename() {
+fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
     let mut server = Server::new();
     let probe = gd_conflict_probe(&mut server).expect(1);
     let _src = gd_source_metadata(&mut server);
@@ -1318,16 +1360,11 @@ fn move_items_overwrite_restores_the_modified_time_after_the_rename() {
         .with_status(204)
         .expect(1)
         .create();
+    // 出所の日時は**改名と同じ PATCH** に載る（#1845）。名前を据えてから戻す 2 往復ではない。
     let rename = server
         .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
-        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
-        .with_status(200)
-        .with_body(r#"{"id":"10","name":"a.txt","mimeType":"text/plain"}"#)
-        .expect(1)
-        .create();
-    let restore = server
-        .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
         .match_body(Matcher::Json(serde_json::json!({
+            "name": "a.txt",
             "modifiedTime": GD_SOURCE_MODIFIED,
         })))
         .with_status(200)
@@ -1356,7 +1393,6 @@ fn move_items_overwrite_restores_the_modified_time_after_the_rename() {
     placed.assert();
     delete.assert();
     rename.assert();
-    restore.assert();
 }
 
 /// 移動の「両方残す」は親の付け替え PATCH のボディに `name` を載せて 1 往復で済ませる。
@@ -1614,6 +1650,140 @@ fn duplicate_item_carries_the_source_modified_time() {
 
     src.assert();
     copy.assert();
+}
+
+/// **F2 のリネームで更新日時を進めない**（#1845）。
+///
+/// ローカル・SFTP・FTP・WebDAV の改名は更新日時を変えないのに、Drive の `PATCH {name}` は
+/// `modifiedTime` を現在時刻へ進める（実測 2026-08-23）。**同じ F2 の結果が FS によって割れる**
+/// ので、改名の前の値を引いて同じ PATCH へ載せる。往復は GET 1 本ぶんだけ増える。
+#[test]
+fn rename_keeps_the_modified_time() {
+    let mut server = Server::new();
+    let metadata = gd_source_metadata(&mut server).expect(1);
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": "renamed.txt",
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"10","name":"renamed.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.rename(Path::new("gdrive://10"), "renamed.txt", None)
+        .expect("rename should succeed");
+
+    metadata.assert();
+    patch.assert();
+}
+
+/// **フォルダーのリネームでも更新日時を進めない**（#1845）。
+///
+/// 転送側（`copy_one` / `move_one`）がフォルダーを外すのは、サーバーサイド転送では宛先の実 id を
+/// 持てないから。改名は既存の実体をそのまま指すのでその制約が無く、実測でもフォルダーの
+/// `PATCH {name}` は同じく日時を進め、`modifiedTime` を足せば保たれた（2026-08-23）。
+/// **転送の「フォルダーは対象外」をそのまま流用すると、この経路だけ直らない。**
+#[test]
+fn rename_keeps_the_modified_time_of_a_folder() {
+    let mut server = Server::new();
+    let metadata = server
+        .mock("GET", Matcher::Regex(r"^/files/11\?fields=".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder","modifiedTime":"2001-02-03T04:05:06Z"}"#,
+        )
+        .expect(1)
+        .create();
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/11$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": "renamed",
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"11","name":"renamed","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.rename(Path::new("gdrive://11"), "renamed", None)
+        .expect("rename should succeed for a folder");
+
+    metadata.assert();
+    patch.assert();
+}
+
+/// **秒未満まで保つ**（#1845 レビュー P2）。
+///
+/// Drive の `modifiedTime` はミリ秒を持ち（実測 2026-08-23: `2026-08-23T13:11:02.210Z`）、
+/// 読み取り側は `timestamp_subsec_nanos()` を `SystemTime` へ入れている。書き戻す側で 0 に
+/// 潰すと、**改名は日時を変えないという契約そのもの**が秒未満を削る——1 回の F2 で
+/// `...06.210Z` が `...06Z` になり、日時を厳密に比較するバックアップ / 同期に差分が出る。
+///
+/// フィクスチャの小数部は**丸めでは復元できない値**にしてある。`.500Z` のような値だと
+/// 切り捨て / 四捨五入の取り違えが偶然一致しうる。
+#[test]
+fn rename_keeps_the_sub_second_part_of_the_modified_time() {
+    let mut server = Server::new();
+    let metadata = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"10","name":"a.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06.210Z"}"#,
+        )
+        .expect(1)
+        .create();
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": "renamed.txt",
+            "modifiedTime": "2001-02-03T04:05:06.210+00:00",
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"10","name":"renamed.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.rename(Path::new("gdrive://10"), "renamed.txt", None)
+        .expect("rename should succeed");
+
+    metadata.assert();
+    patch.assert();
+}
+
+/// 現在の更新日時が読めなくても**改名そのものは通す**（#1845）。
+///
+/// 日時を揃えられないことを理由に「名前を変えられません」を出すのは筋が違う。同時に、
+/// **現在時刻で埋めない**——埋めると日時が揃っているように見えて改名時刻を書いただけになる。
+#[test]
+fn rename_still_succeeds_when_the_modified_time_is_unreadable() {
+    let mut server = Server::new();
+    let metadata = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(500)
+        .with_body(r#"{"error":{"message":"boom"}}"#)
+        .expect(1)
+        .create();
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({ "name": "renamed.txt" })))
+        .with_status(200)
+        .with_body(r#"{"id":"10","name":"renamed.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    fs.rename(Path::new("gdrive://10"), "renamed.txt", None)
+        .expect("rename should succeed without the current timestamp");
+
+    metadata.assert();
+    patch.assert();
 }
 
 /// **同じフォルダーへの移動でコピー元を消さない**（#1153）。

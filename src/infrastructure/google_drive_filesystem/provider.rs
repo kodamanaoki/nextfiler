@@ -74,15 +74,20 @@ pub(crate) fn extract_file_id(path: &Path) -> String {
 
 /// `SystemTime` を Drive の `modifiedTime`（RFC 3339）へ直す。表現できない値なら `None`。
 ///
-/// 変換を 1 か所に集めるのは、**同じ日時が 2 つの経路から Drive へ渡る**ため（#1835）——
-/// 明示的なタイムスタンプ変更（`update_modified_time` の PATCH）と、コピー時に載せる
-/// `files.copy` の body。別々に書くと、片方だけ秒未満を落とすような差が黙って生まれる。
+/// 変換を 1 か所に集めるのは、**同じ日時が複数の経路から Drive へ渡る**ため（#1835 / #1845）
+/// ——明示的なタイムスタンプ変更（`update_modified_time` の PATCH）と、転送・改名の body に
+/// 載せる値。別々に書くと、片方だけ秒未満を落とすような差が黙って生まれる。
+///
+/// **秒未満まで渡すこと**（#1845 レビュー P2）。Drive の `modifiedTime` はミリ秒を持ち
+/// （実測 2026-08-23: `2026-08-23T13:11:02.210Z`）、読み取り側の `parse_drive_time` は
+/// `timestamp_subsec_nanos()` を `SystemTime` に保持している。ここで 0 に潰すと、値を
+/// 読んで書き戻すだけの操作——**改名は日時を変えないという契約そのもの**——が秒未満を
+/// 削り、日時を厳密に比較するバックアップ / 同期に差分として現れる。
+/// `to_rfc3339()` は秒未満が 0 なら小数部を出さないので、秒精度の値の綴りは変わらない。
 fn to_drive_time(t: SystemTime) -> Option<String> {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    chrono::DateTime::from_timestamp(secs as i64, 0).map(|dt| dt.to_rfc3339())
+    let since_epoch = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, since_epoch.subsec_nanos())
+        .map(|dt| dt.to_rfc3339())
 }
 
 /// Google Drive の `q` に埋め込む文字列リテラルをエスケープする。
@@ -421,9 +426,17 @@ impl CloudProvider for GoogleDriveProvider {
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let file_id = extract_file_id(target);
-        let body = serde_json::json!({ "name": new_name });
+        let mut body = serde_json::json!({ "name": new_name });
+        // **`name` を載せた PATCH は更新日時を進める**ので、改名の前の値を同じボディに載せて
+        // 打ち消す（#1845。実測 2026-08-23: `{"name":...}` だけの PATCH で `modifiedTime` が
+        // 現在時刻になり、`modifiedTime` を足すと保たれた。ファイルもフォルダーも同じ）。
+        // 改名のあとに `update_modified_time` を撃つ形でも同じ結果になるが、1 往復増える。
+        if let Some(rfc3339) = modified.and_then(to_drive_time) {
+            body["modifiedTime"] = serde_json::Value::String(rfc3339);
+        }
         let resp = http
             .client
             .patch(format!("{}/files/{}", http.base_url, file_id))
