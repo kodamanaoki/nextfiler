@@ -1610,6 +1610,12 @@ impl UndoController {
     /// レコードの逆操作を JobManager へ投入し、`Undo` 文脈で pending 登録する。
     fn submit_reverse(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
+        // 戻し転送でも**フォルダーの更新日時は設定に従う**（#1486）。アクセス権と違って控えた
+        // スナップショットが無く、前向きで揃えた値は宛先フォルダーが現に持っている——それを
+        // 運び戻すと元の状態に戻る。設定に従わないと、ボリューム跨ぎの移動の Undo が
+        // 「戻したのに日時だけ転送時刻」を作る。
+        let preserve_dir_timestamps =
+            super::file_operation_controller::transfer_policy(state).preserve_dir_timestamps;
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -1657,6 +1663,7 @@ impl UndoController {
                     src_fs.clone(),
                     hwnd,
                     crate::domain::acl::AclAction::Restore(acl_snapshots.clone()),
+                    preserve_dir_timestamps,
                 )
             }
             // 複製の Undo: 生成物群をごみ箱送り（#1427）。単一複製の頃は `Create` の Undo が
@@ -1704,8 +1711,9 @@ impl UndoController {
     fn submit_forward(state: &mut WindowState, window: HWND, entry: HistoryEntry) {
         let hwnd = Some(window.into());
         // Redo は**前向きの転送**なので、アクセス権の調整も設定に従う（#1583）。記録に従う
-        // のは Undo の戻し転送だけ。
-        let (copy_acl, move_acl) = super::file_operation_controller::transfer_acl_actions(state);
+        // のは Undo の戻し転送だけ。フォルダーの更新日時（#1486）も同じ設定から解く。
+        let policy = super::file_operation_controller::transfer_policy(state);
+        let (copy_acl, move_acl) = (policy.copy_acl, policy.move_acl);
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -1763,6 +1771,7 @@ impl UndoController {
                 dest_fs.clone(),
                 hwnd,
                 copy_acl,
+                policy.preserve_dir_timestamps,
             ),
             // Move の Redo: src 群を dest_dir へ同じ配置で再移動。
             OperationRecord::Move {
@@ -1778,6 +1787,7 @@ impl UndoController {
                 dest_fs.clone(),
                 hwnd,
                 move_acl,
+                policy.preserve_dir_timestamps,
             ),
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),

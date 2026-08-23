@@ -151,6 +151,7 @@ fn run_copy(
     };
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: TransferSource::all_from(vec![src], Vec::new(), &src_fs),
         dest: dest_dir,
         dest_fs,

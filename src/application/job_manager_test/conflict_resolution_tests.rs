@@ -27,6 +27,7 @@ fn run_cross_fs_copy(
         &|_| {},
         None,
         &mut conflict,
+        false,
     );
     result
 }
@@ -278,6 +279,7 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
         &|_| {},
         None,
         &mut conflict,
+        false,
     );
     assert!(result.is_ok());
 
@@ -372,6 +374,7 @@ fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
         &|_| {},
         None,
         &mut conflict,
+        false,
     );
     assert!(result.is_ok());
 
@@ -489,6 +492,7 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
         dest_fs,
         None,
         Default::default(),
+        false,
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
@@ -523,6 +527,7 @@ fn test_request_copy_readonly_dest() {
         dest_fs,
         None,
         Default::default(),
+        false,
     );
 
     notifier.wait_for_completion(file_op::COPY_ITEMS);
@@ -557,6 +562,7 @@ fn test_request_move_readonly_dest() {
         dest_fs,
         None,
         Default::default(),
+        false,
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);

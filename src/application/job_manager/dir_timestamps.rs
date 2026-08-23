@@ -1,0 +1,172 @@
+//! コピー / 移動で作られた宛先フォルダーへ、出所フォルダーの**更新日時**を書き戻す（#1486）。
+//!
+//! # 更新日時だけを書き戻す
+//!
+//! 作成日時・アクセス日時には触らない。**ファイルが現に保持しているのが更新日時だけ**
+//! だからで、フォルダーをファイルと同じ扱いに揃えるのがこの機能の意味になる（実測:
+//! ローカル → ローカルのコピーではファイルの作成日時も転送時刻になり、ボリューム跨ぎの
+//! 移動では OS が作成日時を保持する。フォルダーもそれに追随する）。
+//!
+//! # 書き戻すのは配下を全部書き終えた後
+//!
+//! フォルダーの更新日時は**子を書き込んだ時点で進む**ので、作った直後に設定しても意味が
+//! ない。実測でも `IFileOperationProgressSink` の `PostCopyItem` は親 → 子 → 孫の順に届く
+//! （親の Post は子を書く前に発火する）ので、シェル任せの経路でも「その場で設定する」は
+//! 成立しない。**必ず、そのツリーを書き終えてから** [`apply`] を呼ぶこと。
+//!
+//! # 収集の経路が 2 つあるのは、宛先の実アドレスを知っている場所が違うから
+//!
+//! - ストリーミング経路（クロス FS）は `copy_one_item` が `create_dir` の戻り値を持って
+//!   いる。**追加の列挙ゼロ**で集まり、`gdrive://{id}` のような ID ベース FS でも実 id が
+//!   得られる唯一の場所。
+//! - ネイティブ経路（シェル任せ＝実質ローカル）は途中経過を覗けないので、転送**前**に
+//!   出所ツリーを走査して相対セグメント列を採る（[`collect_source_dir_times`]）。移動では
+//!   出所が消えるため事前採取以外に手が無く、コピーも同じ形に揃えてある。
+
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, FileType, TimestampSupport, collect_directory};
+use crate::domain::fs_boundary_path::join_child;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// 出所フォルダー 1 つぶん: 起点からの相対セグメント列と、その更新日時。
+///
+/// 起点そのものは `rel` が空。セグメント列で持つのは、表示用に連結した文字列を割り戻せない
+/// FS があるため（Google Drive はフォルダー名に `/` を置ける。#1645 / #1772 と同じ規約）。
+pub(super) struct SourceDirTime {
+    pub(super) rel: Vec<String>,
+    pub(super) modified: SystemTime,
+}
+
+/// 宛先 FS が更新日時の書き換えを受け付けるか（#1486）。
+///
+/// 判定は [`FileSystem::timestamp_change_support`] の 1 本だけを見る。ここで
+/// 「ローカルかどうか」のような FS 種別の検査を足すと、能力の判定が FS 側とここの 2 か所に
+/// 割れる（#1583 の `adjust_transfer_acl` と同じ方針）。
+pub(super) fn dest_accepts_dir_times(dest_fs: &dyn FileSystem) -> bool {
+    dest_fs
+        .as_writable()
+        .is_some_and(|w| w.timestamp_change_support() != TimestampSupport::None)
+}
+
+/// ネイティブ経路が相対セグメント列で子を指せるか（#1486）。
+///
+/// ID ベース FS（`gdrive://{id}` 等）では合成したパスが無効な id になるため、転送前に採った
+/// 相対セグメント列から宛先の子フォルダーを指せない——実 id を返すのは `create_dir` だけで、
+/// シェル任せ / サーバーサイドの転送はその戻り値を持たない。判定には `copy_one_item` が
+/// 同じ目的で使っている述語をそのまま使う。
+pub(super) fn dest_addressable_by_path(dest_fs: &dyn FileSystem) -> bool {
+    dest_fs
+        .as_writable()
+        .is_some_and(|w| !w.requires_create_before_write())
+}
+
+/// 出所ツリーのフォルダーを走査し、起点からの相対セグメント列と更新日時を集める（#1486）。
+///
+/// **親が子より先**に並ぶ（[`apply`] が逆順に適用するための前提）。
+///
+/// reparse point（ジャンクション / シンボリックリンク）には降りない（#1516 と同じ規則）。
+/// 自分の祖先を指すジャンクションでこの走査が終わらなくなるため。シェルはリンク先の実体を
+/// 複製するので、その配下に作られた宛先フォルダーの更新日時は転送時刻のままになる——
+/// クラウド同様のベストエフォートとして受け入れる。
+///
+/// 列挙に失敗したフォルダーはそこで打ち切る（そのフォルダー自身の日時は既に採ってある）。
+/// 日時を持たない項目（`last_modified` が `None`）は黙って落とす。
+pub(super) fn collect_source_dir_times(
+    src_fs: &dyn FileSystem,
+    top_src: &Path,
+) -> Vec<SourceDirTime> {
+    let mut out = Vec::new();
+    let Ok(top) = src_fs.get_item(top_src) else {
+        return out;
+    };
+    if !top.is_dir() || top.is_reparse_point() {
+        return out;
+    }
+    if let Some(modified) = top.last_modified {
+        out.push(SourceDirTime {
+            rel: Vec::new(),
+            modified,
+        });
+    }
+    // 降りる前にその子を `out` へ積むので、**親は必ず子より前**に並ぶ（`apply` の逆順適用が
+    // 「深いほうが先」になる前提）。走査順そのものは LIFO で、この前提には関わらない。
+    let mut queue: Vec<(PathBuf, Vec<String>)> = vec![(top_src.to_path_buf(), Vec::new())];
+    while let Some((dir, rel)) = queue.pop() {
+        let Ok(children) = collect_directory(src_fs, &dir) else {
+            continue;
+        };
+        for child in children {
+            if child.file_type == FileType::ParentDir || !child.is_dir() {
+                continue;
+            }
+            if child.is_reparse_point() {
+                continue;
+            }
+            let mut child_rel = rel.clone();
+            child_rel.push(child.name.clone());
+            if let Some(modified) = child.last_modified {
+                out.push(SourceDirTime {
+                    rel: child_rel.clone(),
+                    modified,
+                });
+            }
+            queue.push((child.path, child_rel));
+        }
+    }
+    out
+}
+
+/// [`collect_source_dir_times`] の結果を、トップレベルの実宛先を起点に実パスへ解く（#1486）。
+///
+/// 連結は [`join_child`] を 1 セグメントずつ通す——FS 境界パスは https:// URL のクエリを
+/// 末尾に持つことがあり、素朴な [`Path::join`] だとクエリの後ろへ子が付く（#1804）。
+pub(super) fn resolve_dest_paths(
+    top_dest: &Path,
+    times: &[SourceDirTime],
+) -> Vec<(PathBuf, SystemTime)> {
+    times
+        .iter()
+        .map(|t| {
+            let mut path = top_dest.to_path_buf();
+            for seg in &t.rel {
+                path = join_child(&path, seg);
+            }
+            (path, t.modified)
+        })
+        .collect()
+}
+
+/// 宛先フォルダーへ更新日時を書き戻す（#1486）。
+///
+/// `pairs` は **親が子より先**に並んでいること（作成順そのまま）。ここは逆順に——つまり
+/// 深いほうから——適用する。子の日時を書き換えても親の更新日時は動かないが、順序を
+/// 親側に依存させないための保険で、`Vec` の並びだけで表せる（`gdrive://{id}` のような
+/// ID ベースのパスは階層の深さを綴りから読めないので、パスを見て並べ替える形は採れない）。
+///
+/// **ベストエフォート**。1 件の失敗で転送そのものを失敗させない——バイトはもう運び終わって
+/// おり、日時が揃わないことを理由に「コピーに失敗しました」を出すのは事実に反する。
+/// 失敗は warn ログに残す。
+pub(super) fn apply(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let Some(w) = dest_fs
+        .as_writable()
+        .filter(|w| w.timestamp_change_support() != TimestampSupport::None)
+    else {
+        return;
+    };
+    for (path, modified) in pairs.iter().rev() {
+        if let Err(e) = w.update_timestamps(path, None, Some(*modified), None, None) {
+            log_failure(path, &e);
+        }
+    }
+}
+
+fn log_failure(path: &Path, e: &AppError) {
+    log::warn!(
+        "preserve_dir_timestamps: failed to set modified time on {}: {e:?}",
+        path.display()
+    );
+}

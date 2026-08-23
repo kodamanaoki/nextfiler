@@ -172,6 +172,12 @@ impl WritableFileSystem for GdMockFs {
         self.inner
             .update_timestamps(path, created, modified, accessed, owner)
     }
+    /// 能力宣言も内部モックのものをそのまま出す（Google Drive は `ModifiedOnly`, #939）。
+    /// これを既定の `None` のままにすると、フォルダーの更新日時の復元（#1486）が
+    /// 「宛先が受け付けない」として静かに素通りし、検証にならない。
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        self.inner.timestamp_change_support()
+    }
 }
 
 fn no_op_progress(_: ProgressInfo) {}
@@ -183,6 +189,26 @@ fn run_gd_copy(
     dest_dir: PathBuf,
     dest_fs: Arc<dyn FileSystem>,
 ) -> Result<(), AppError> {
+    run_gd_copy_with(srcs, src_fs, dest_dir, dest_fs, false)
+}
+
+/// [`run_gd_copy`] のフォルダー更新日時保持あり版（#1486）。
+fn run_gd_copy_preserving_dir_times(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    run_gd_copy_with(srcs, src_fs, dest_dir, dest_fs, true)
+}
+
+fn run_gd_copy_with(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+    preserve_dir_timestamps: bool,
+) -> Result<(), AppError> {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, result) = cross_fs_copy_items(
@@ -193,6 +219,7 @@ fn run_gd_copy(
         &no_op_progress,
         None,
         &mut conflict,
+        preserve_dir_timestamps,
     );
     result
 }
@@ -406,4 +433,61 @@ fn test_local_to_id_based_overwrite_no_duplicate() {
         .get_write_data(&PathBuf::from("EXISTING_ID"))
         .expect("既存 id 宛に上書きされるべき");
     assert_eq!(written, content);
+}
+
+/// ID ベース宛先でも、作ったフォルダーの更新日時は戻せる（#1486）。
+///
+/// 書き戻し先は **`create_dir` が返した実 id**（`ID::parent` / `ID::child`）でなければならない。
+/// 転送前に採った相対セグメント列を宛先へ連結する形（ネイティブ経路の採り方）だと、ここでは
+/// `ROOT/parent` のような**無効な id** になり、実体には届かない——だからストリーミング経路は
+/// 収集をループの中で行う。
+#[test]
+fn test_id_based_dest_restores_dir_times_on_real_ids() {
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let src = MockFileSystem::new(vec![]).item_last_modified(stamp);
+
+    let parent = PathBuf::from("C:\\src\\parent");
+    let child = PathBuf::from("C:\\src\\parent\\child");
+
+    src.mark_as_dir(parent.clone());
+    src.mark_as_dir(child.clone());
+    src.set_directory_listing(
+        parent.clone(),
+        vec![FileItem::new(
+            "child".to_string(),
+            child.clone(),
+            FileType::Directory,
+            0,
+            Some(stamp),
+            0,
+        )],
+    );
+    src.set_directory_listing(child.clone(), vec![]);
+
+    let dest_inner = Arc::new(
+        MockFileSystem::new(vec![])
+            .timestamp_support(crate::domain::file_system::TimestampSupport::ModifiedOnly),
+    );
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
+
+    let result =
+        run_gd_copy_preserving_dir_times(vec![parent], src_fs, PathBuf::from("ROOT"), dest_fs);
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+
+    let touched: Vec<PathBuf> = dest_inner
+        .get_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            CallLog::UpdateTimestamps(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    // 深いほうが先。合成パス（`ROOT/parent` 等）は 1 つも出てはならない。
+    assert_eq!(
+        touched,
+        vec![PathBuf::from("ID::child"), PathBuf::from("ID::parent")],
+        "実 id へ、深いほうから書き戻すべき; got: {:?}",
+        touched
+    );
 }

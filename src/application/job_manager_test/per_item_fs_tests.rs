@@ -280,6 +280,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
             run_job_capture(
                 MoveJob {
                     acl: Default::default(),
+                    preserve_dir_timestamps: false,
                     items,
                     dest: dest_dir.clone(),
                     dest_fs: fs.clone(),
@@ -291,6 +292,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
             run_job_capture(
                 CopyJob {
                     acl: Default::default(),
+                    preserve_dir_timestamps: false,
                     items,
                     dest: dest_dir.clone(),
                     dest_fs: fs.clone(),
@@ -351,6 +353,7 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
     ]);
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs_a.clone(),
@@ -412,6 +415,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
     let items = srcs(vec![(p1, String::new(), fs_b), (p2, String::new(), fs_c)]);
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
@@ -462,6 +466,7 @@ fn move_deletes_only_copied_items_on_partial_failure() {
     ]);
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
@@ -521,6 +526,7 @@ fn move_does_not_delete_directory_when_child_is_skipped() {
     let items = srcs(vec![(dir.clone(), String::new(), src_fs.clone())]);
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
@@ -588,6 +594,7 @@ fn move_does_not_delete_directory_when_a_link_is_skipped() {
     let items = srcs(vec![(dir.clone(), String::new(), src_fs.clone())]);
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
@@ -633,6 +640,7 @@ fn cross_fs_records_per_item_outcomes() {
         &|_| {},
         None,
         &mut conflict,
+        false,
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
@@ -671,6 +679,7 @@ fn cross_fs_move_emits_clean_transfer_undo() {
 
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![(file.clone(), String::new(), src_fs.clone())]),
         dest: PathBuf::from("C:\\dest"),
         dest_fs: dest_fs.clone(),
@@ -728,6 +737,7 @@ fn undo_of_cross_fs_move_restores_and_removes_destination() {
     // 逆 move: items は移動先(cloud)、戻し先 dest は元の親(local)。
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())]),
         dest: PathBuf::from("C:\\src"),
         dest_fs: local_fs.clone(),
@@ -761,6 +771,7 @@ fn undo_of_cross_fs_move_failure_preserves_destination() {
 
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())]),
         dest: PathBuf::from("C:\\src"),
         dest_fs: local_fs.clone(),
@@ -795,6 +806,7 @@ fn undo_of_cross_fs_move_partial_restore_is_safe() {
 
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![
             (ok.clone(), "ok.txt".to_string(), cloud_fs.clone()),
             (bad.clone(), "bad.txt".to_string(), cloud_fs.clone()),
@@ -840,6 +852,7 @@ fn copy_partial_failure_carries_completed_items() {
 
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![
             (good.clone(), String::new(), src_fs.clone()),
             (bad.clone(), String::new(), src_fs.clone()),
@@ -877,6 +890,7 @@ fn move_partial_failure_carries_completed_items() {
 
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![
             (good.clone(), String::new(), src_fs.clone()),
             (bad.clone(), String::new(), src_fs.clone()),
@@ -917,6 +931,7 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
 
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(vec![
             (a.clone(), String::new(), src_fs.clone()),
             (b.clone(), String::new(), src_fs.clone()),

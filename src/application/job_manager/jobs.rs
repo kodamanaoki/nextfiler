@@ -146,6 +146,58 @@ fn adjust_transfer_acl(
         .unwrap_or_else(|| (Vec::new(), Ok(())))
 }
 
+/// ネイティブ転送の**前**に、出所ツリーのフォルダーの更新日時を採る（#1486）。
+///
+/// 戻り値は `paths` と同じ並び。採らない（機能オフ / 宛先が受け付けない / 相対セグメント列で
+/// 子を指せない）ときは空の `Vec` を返し、[`restore_native_dir_times`] 側が何もしない。
+///
+/// **転送の前に採るのは移動のため**。シェル任せの転送は途中経過を覗けず、移動し終えた時点で
+/// 出所は消えている。コピーも同じ形に揃えてある——出所が転送中に書き換わっても、利用者が
+/// 見ていた値がそのまま宛先に載る。
+fn capture_native_dir_times(
+    enabled: bool,
+    src_fs: &dyn FileSystem,
+    dest_fs: &dyn FileSystem,
+    paths: &[PathBuf],
+) -> Vec<Vec<super::dir_timestamps::SourceDirTime>> {
+    if !enabled
+        || !super::dir_timestamps::dest_accepts_dir_times(dest_fs)
+        || !super::dir_timestamps::dest_addressable_by_path(dest_fs)
+    {
+        return Vec::new();
+    }
+    paths
+        .iter()
+        .map(|p| super::dir_timestamps::collect_source_dir_times(src_fs, p))
+        .collect()
+}
+
+/// [`capture_native_dir_times`] で採った更新日時を、捕捉できた実宛先へ書き戻す（#1486）。
+///
+/// 対応付けは `TransferDest::src`（入力の `paths` の要素そのもの）で引く。**捕捉件数は
+/// `paths` より少なくなりうる**（転送できなかった項目・捕捉非対応の FS）ので、`dests` の側から
+/// 引いて、無い項目には何もしない。
+fn restore_native_dir_times(
+    dest_fs: &dyn FileSystem,
+    paths: &[PathBuf],
+    captured: &[Vec<super::dir_timestamps::SourceDirTime>],
+    dests: &[TransferDest],
+) {
+    if captured.is_empty() {
+        return;
+    }
+    for d in dests {
+        let Some(idx) = paths.iter().position(|p| p == &d.src) else {
+            continue;
+        };
+        let Some(times) = captured.get(idx) else {
+            continue;
+        };
+        let pairs = super::dir_timestamps::resolve_dest_paths(&d.dest, times);
+        super::dir_timestamps::apply(dest_fs, &pairs);
+    }
+}
+
 /// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名)` 群。
 pub(super) struct TransferGroup {
     /// このグループの出所 FS。
@@ -808,6 +860,9 @@ pub struct CopyJob {
     /// 転送後にコピー先のアクセス権へ加える調整（#1583）。設定から解いた値で、既定は
     /// [`AclAction::SystemDefault`](crate::domain::acl::AclAction::SystemDefault)＝何もしない。
     pub acl: crate::domain::acl::AclAction,
+    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。設定から解いた値で、既定は
+    /// `false`（現行挙動＝転送時刻になる）。
+    pub preserve_dir_timestamps: bool,
 }
 
 impl FileJob for CopyJob {
@@ -847,6 +902,13 @@ impl FileJob for CopyJob {
                 )?;
                 let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
+                    // フォルダーの更新日時は転送**前**に採る（#1486。理由は関数のドキュメント）。
+                    let dir_times = capture_native_dir_times(
+                        self.preserve_dir_timestamps,
+                        src_fs.as_ref(),
+                        self.dest_fs.as_ref(),
+                        &paths,
+                    );
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
                     // `add_native` が件数不一致・上書きを非可逆と判定する。
@@ -872,6 +934,9 @@ impl FileJob for CopyJob {
                     // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
                     let (_snapshots, acl_res) =
                         adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
+                    // 権限と同じく**運び終えた実績に対して**。フォルダーの更新日時は子を書いた
+                    // 時点で進むので、シェルが全部書き終えたここが最初に効く位置（#1486）。
+                    restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
                     undo.add_native(&paths, dests);
                     // 転送のエラーを優先して伝播する。「宛先に無い」のほうが先に直すべき話で、
                     // 権限の食い違いは運べた項目についてしか言えない。
@@ -887,6 +952,7 @@ impl FileJob for CopyJob {
                         ctx.progress,
                         Some(ctx.cancellation_token),
                         &mut conflict,
+                        self.preserve_dir_timestamps,
                     );
                     undo.add_streaming(&outcomes);
                     res?;
@@ -911,6 +977,8 @@ pub struct MoveJob {
     ///
     /// [`AclAction::Restore`]: crate::domain::acl::AclAction::Restore
     pub acl: crate::domain::acl::AclAction,
+    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。規約は [`CopyJob`] と同じ。
+    pub preserve_dir_timestamps: bool,
 }
 
 impl FileJob for MoveJob {
@@ -946,6 +1014,14 @@ impl FileJob for MoveJob {
                 )?;
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
+                    // **移動では転送前に採るしかない**（#1486）。運び終えた時点で出所は消えており、
+                    // シェル任せの転送は途中経過を覗けない。
+                    let dir_times = capture_native_dir_times(
+                        self.preserve_dir_timestamps,
+                        src_fs.as_ref(),
+                        self.dest_fs.as_ref(),
+                        &paths,
+                    );
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
                     // `add_native` が件数不一致・上書きを非可逆と判定する。
@@ -971,6 +1047,9 @@ impl FileJob for MoveJob {
                     let (snapshots, acl_res) =
                         adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
                     undo.add_acl_snapshots(snapshots);
+                    // 同一ボリュームの移動は OS が日時ごと付け替えるので、ここは同じ値を
+                    // 書き直すだけの no-op になる。効くのはボリューム跨ぎ（実測済み）。
+                    restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
                     undo.add_native(&paths, dests);
                     res.and(acl_res)?;
                 } else {
@@ -988,6 +1067,7 @@ impl FileJob for MoveJob {
                         ctx.progress,
                         Some(ctx.cancellation_token),
                         &mut conflict,
+                        self.preserve_dir_timestamps,
                     );
 
                     undo.add_streaming(&outcomes);
@@ -2362,6 +2442,9 @@ impl SyncApplyJob {
                     progress,
                     Some(ctx.cancellation_token),
                     conflict,
+                    // フォルダー同期はコピー / 移動コマンドとは別の操作で、設定
+                    // `file_operations.preserve_dir_timestamps`（#1486）の対象外。
+                    false,
                 );
                 res?;
                 done.fetch_add(count, Ordering::Relaxed);

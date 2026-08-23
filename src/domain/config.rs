@@ -522,6 +522,15 @@ impl AppConfig {
         )
     }
 
+    /// コピー / 移動でフォルダーの更新日時を出所のものへ揃えるか（#1486）。
+    /// **未設定は無効＝現行挙動**（作られたフォルダーの更新日時は転送時刻になる）。
+    pub fn preserve_dir_timestamps(&self) -> bool {
+        self.file_operations
+            .as_ref()
+            .and_then(|c| c.preserve_dir_timestamps)
+            .unwrap_or(false)
+    }
+
     /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
     /// （更新チェックと同じオプトアウト設定）。
     ///
@@ -1380,7 +1389,9 @@ pub struct NavigationConfig {
     pub blank_double_click_go_up: Option<bool>,
 }
 
-/// コピー / 移動でのアクセス権（ACL）の扱い（#1583）。`[file_operations]` セクション。
+/// コピー / 移動の振る舞い（#1583 / #1486）。`[file_operations]` セクション。
+///
+/// アクセス権（ACL）の扱いと、フォルダーの更新日時を保持するかどうか。
 ///
 /// 値の解釈（既定値・未知の綴りの倒し方）は [`crate::domain::acl`] が単独で持つ。ここは生の
 /// 文字列を運ぶだけで、`None` はどちらも「既定＝Windows の既定のまま（現行挙動）」を意味する。
@@ -1396,6 +1407,14 @@ pub struct FileOperationsConfig {
     /// 移動先のアクセス権。`"keep"`（既定・現行挙動）/ `"reinherit"`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_acl: Option<String>,
+    /// コピー / 移動で作られたフォルダーの**更新日時**を出所のものへ揃えるか（#1486）。
+    /// `None`/未設定は無効（既定・現行挙動）。
+    ///
+    /// **既定を現行挙動にしてある**のは ACL と同じ理由。既存の宛先フォルダーへマージする
+    /// コピーでは、宛先フォルダー自身の更新日時も出所の値で上書きされる——利用者が選んだ
+    /// ときだけ書き換える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_dir_timestamps: Option<bool>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -3728,6 +3747,7 @@ nonexistent-group = "#FFFFFF"
             file_operations: Some(FileOperationsConfig {
                 copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
                 move_acl: None,
+                preserve_dir_timestamps: None,
             }),
             ..Default::default()
         };
@@ -3738,6 +3758,7 @@ nonexistent-group = "#FFFFFF"
             file_operations: Some(FileOperationsConfig {
                 copy_acl: None,
                 move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
+                preserve_dir_timestamps: None,
             }),
             ..Default::default()
         };
@@ -3757,6 +3778,7 @@ nonexistent-group = "#FFFFFF"
             file_operations: Some(FileOperationsConfig {
                 copy_acl: Some("preserve".to_string()),
                 move_acl: Some("reinherit".to_string()),
+                preserve_dir_timestamps: None,
             }),
             ..Default::default()
         };

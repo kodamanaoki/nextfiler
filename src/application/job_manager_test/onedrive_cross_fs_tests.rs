@@ -143,6 +143,7 @@ fn run_od_copy(
         &no_op_progress,
         None,
         &mut conflict,
+        false,
     );
     result
 }

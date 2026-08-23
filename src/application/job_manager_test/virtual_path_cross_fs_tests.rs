@@ -83,6 +83,7 @@ fn run_copy(
         &|_| {},
         None,
         &mut conflict,
+        false,
     );
     result
 }
