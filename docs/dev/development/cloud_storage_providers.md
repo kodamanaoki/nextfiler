@@ -184,7 +184,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |------|---------|------|
 | 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
 | データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
-| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` / `move_one` / `rename` の `modified` は名前を載せた要求で飛ぶ更新日時（#1835 / #1845。下記） |
+| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` / `move_one` / `rename` の `modified` は名前を載せた要求で飛ぶ更新日時（#1835 / #1845。下記）。`update_modified_time` だけは既定が `Err(Unsupported)` で、**実装するかどうかを `timestamp_change_support()` の宣言と対にする**（#1846。#1828 が `ConnectionProvider` で採ったのと同じ規約。判定の基準は「API に書き込む口があるか」ではなく「この FS が更新日時として読んでいる値が動くか」） |
 | 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
 | ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー |
@@ -249,8 +249,8 @@ id 系では合成もできないため。
 
 - 引くのは**宣言が `None` 以外のときだけ**。判定は `timestamp_change_support()` の 1 本で、
   `transfer_timestamps::dest_accepts_timestamps` と同じ規則を共有する。往復が 1 回増えるのも宣言した
-  provider だけで済む（現状は Google Drive のみ。Box の `content_modified_at` と Dropbox の
-  `client_modified` はアップロード時にしか送れず、copy の body には無い）。
+  provider だけで済む（現状は Google Drive のみ。Box は copy 先の `modified_at`（この FS が読む値）を
+  動かせず、Dropbox の `client_modified` はアップロード時にしか送れない。#1846 で実測）。
 - **フォルダーには渡さない。** 運んだフォルダーの更新日時は #1486 の `preserve_dir_timestamps` が扱う
   別の話で、そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。
 - **ベストエフォート。** 出所が読めない・日時を持たない場合は `None` を渡し、**現在時刻では埋めない**。

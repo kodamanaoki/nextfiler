@@ -267,13 +267,28 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         a == b
     }
 
-    /// 修正時刻を更新する（未対応の provider は `Ok(())` を返す）。
+    /// 更新日時を書き換える。既定は [`AppError::Unsupported`]（#1846）。
+    ///
+    /// 実装するかどうかは
+    /// [`timestamp_change_support`](Self::timestamp_change_support) の宣言と**対**にすること
+    /// （[`ConnectionProvider`] が #1828 で採ったのと同じ規約）。既定が `Ok(())` ではなく
+    /// `Err` なのは、宣言を忘れた / 宣言だけ上げた provider が「変更しましたが値は変わって
+    /// いません」を返さないようにするため——共通層は宣言を見て呼ぶか決めるので、宣言と実装が
+    /// 割れたときに黙って成功されるのが最も分かりにくい。
+    ///
+    /// **既定のままにする provider は、この本文を持たないこと自体が「非対応」の表明**になる。
+    /// 送っても宛先に効かない要求を実装として残すと、宣言を上げた日に「成功と出るのに変わら
+    /// ない」が生まれる（Box が #1846 でその一歩手前にいた）。
+    ///
+    /// [`ConnectionProvider`]: crate::domain::connection_provider::ConnectionProvider
     fn update_modified_time<'a>(
         &'a self,
-        http: &'a CloudHttp<'a>,
-        path: &'a Path,
-        mtime: SystemTime,
-    ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
+        _http: &'a CloudHttp<'a>,
+        _path: &'a Path,
+        _mtime: SystemTime,
+    ) -> impl Future<Output = Result<(), AppError>> + Send + 'a {
+        std::future::ready(Err(AppError::Unsupported))
+    }
 
     // ─── I/O（provider の薄い reader/writer へ橋渡し）─────────────────────
 
@@ -326,6 +341,12 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// タイムスタンプ変更の対応範囲（#939）。既定は [`TimestampSupport::None`]（非対応）。
     /// Google Drive は `update_modified_time` の PATCH に対応するため `ModifiedOnly` を返す。
     /// 一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
+    ///
+    /// `None` 以外を返す provider は
+    /// [`update_modified_time`](Self::update_modified_time) を実装すること（#1846）。
+    /// **判定の基準は「API に書き込む口があるか」ではなく「この FS が更新日時として読んでいる
+    /// 値が動くか」**——書ける口があっても読む値と別のフィールドなら、利用者から見て何も
+    /// 変わらない（Box の `content_modified_at` がそれ。下記）。
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
         crate::domain::file_system::TimestampSupport::None
     }
@@ -1190,6 +1211,13 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         })?
     }
 
+    /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。
+    ///
+    /// 受け付けるかは provider 側の宣言で決まる（[`Self::timestamp_change_support`]）。宣言が
+    /// `None` の provider では [`CloudProvider::update_modified_time`] の既定が
+    /// [`AppError::Unsupported`] を返すため、呼び出し口の門番
+    /// （`apply_timestamp_change` / `transfer_timestamps::dest_accepts_timestamps`）を抜けて
+    /// 届いても**黙って成功したことにはならない**（#1846。接続型で #1828 が採ったのと同じ形）。
     fn update_timestamps(
         &self,
         path: &Path,

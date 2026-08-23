@@ -252,7 +252,7 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders/{id}/copy`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
 | ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
-| タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PUT /files/{id}` `{ "content_modified_at": ... }`（更新日時のみ） |
+| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | `AppError::Unsupported`。Box に書き込む口（`PUT /files/{id}` の `content_modified_at`）はあるが、**この FS が更新日時として読む `modified_at` は動かせない**（サーバー側の最終更新時刻で、その PUT 自体で現在時刻へ進む。#1846 で実測）。読み側を `content_modified_at` へ移す案は #1847 |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。`box://{id}` から合成） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |
@@ -396,7 +396,6 @@ chunked upload のバックグラウンドタスクは既存の Tokio ランタ�
 | コピー | POST | `/files\|folders/{id}/copy` | body: `{ parent: { id }, name? }` |
 | 削除（ファイル） | DELETE | `/files/{id}` | — |
 | 削除（フォルダー） | DELETE | `/folders/{id}` | `recursive=true` |
-| タイムスタンプ更新 | PUT | `/files/{id}` | body: `{ content_modified_at }` |
 
 OAuth 2.0 エンドポイント:
 

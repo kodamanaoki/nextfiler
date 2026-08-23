@@ -1803,3 +1803,16 @@ fn search_capability_requires_a_needle() {
     assert!(!fs.supports_search(&base, &SearchQuery::parse_omnibar_text("type:image")));
     assert!(!fs.supports_search(&base, &SearchQuery::parse_omnibar_text("x empty:folders")));
 }
+
+/// タイムスタンプ変更の宣言と実装が対であること（#1846）。
+///
+/// Dropbox は id ベースの契約ハーネスには乗らないが、この 1 本だけはケース記述を要さないので
+/// Box / Google Drive と同じものを通す。Dropbox API v2 に更新日時を設定する手段は無いので、
+/// 宣言は `None`・実装は既定の `Err(Unsupported)` の側で対になる。
+#[tokio::test]
+async fn timestamp_declaration_matches_implementation() {
+    crate::infrastructure::rest_cloud_test_support::assert_timestamp_declaration_matches_implementation::<
+        DropboxProvider,
+    >("Dropbox", &home_url("a.txt"))
+    .await;
+}
