@@ -165,6 +165,15 @@ define_menu_ids! {
     IDM_VIEW_COL_STATUS;
     /// ファイルタグの「タグ」列（#1317）。既定非表示で、ここから出し入れする。
     IDM_VIEW_COL_TAGS;
+    /// 右クリックした 1 列の幅を内容へ合わせる（オートフィット、#1499）。
+    ///
+    /// **どの列かはコマンド id では運ばない。** 対象列はメニューを開いた時点の座標から決まる
+    /// ので、`WM_COMMAND` へ流すと押されるまでの間に可視カラムが変わったときに別の列を掴む
+    /// （#1440）。ポップアップの payload に安定 ID を載せて閉じた直後に実行するため、この
+    /// 2 つの id は `dispatch_commands!` の分岐を持たない（`UNDISPATCHED_ON_PURPOSE`、#1197）。
+    IDM_VIEW_COL_AUTOFIT;
+    /// 表示中の全列の幅を内容へ合わせる（オートフィット、#1499）。
+    IDM_VIEW_COL_AUTOFIT_ALL;
     /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
     /// Dolphin ApplyViewPropsJob 相当）。「表示」メニューとファイル一覧の右クリックから呼ぶ。
     IDM_VIEW_APPLY_VIEWPROPS;

@@ -1344,11 +1344,24 @@ fn test_handle_navigation_unknown_id() {
 /// 「メニューに項目はあるのに押しても無反応」を許すのはここに挙げた id だけ。追加するなら
 /// **理由を書く**（暗黙のすり抜けを残さないため）。理由が「まだ実装していない」なら、それは
 /// allowlist ではなく配線側で直す話。
-const UNDISPATCHED_ON_PURPOSE: &[(usize, &str)] = &[(
-    menu::IDM_VIEW_COL_NAME,
-    "名前列は必須（列ゼロ防止）。列ヘッダーメニューにはチェック済・無効の項目として\
-     載せるだけで、選択できずコマンドを発火しない（main_window_actions.rs の add_check_item）",
-)];
+const UNDISPATCHED_ON_PURPOSE: &[(usize, &str)] = &[
+    (
+        menu::IDM_VIEW_COL_NAME,
+        "名前列は必須（列ゼロ防止）。列ヘッダーメニューにはチェック済・無効の項目として\
+         載せるだけで、選択できずコマンドを発火しない（main_window_actions.rs の add_check_item）",
+    ),
+    (
+        menu::IDM_VIEW_COL_AUTOFIT,
+        "列幅オートフィット（#1499）。対象列は右クリックした座標から決まるので、コマンド id \
+         では運べない（#1440）。ポップアップの payload に安定 ID を載せてメニューを閉じた直後に\
+         `show_column_menu` の act が実行する（WM_COMMAND へは流さない）",
+    ),
+    (
+        menu::IDM_VIEW_COL_AUTOFIT_ALL,
+        "全列オートフィット（#1499）。1 列版と同じ act で処理するため、対を分けずにここへ置く\
+         （片方だけ WM_COMMAND 経由にすると同じ操作が 2 経路に割れる）",
+    ),
+];
 
 /// 定義済みのコマンド id がすべてどれかのハンドラーへ到達すること（#1197）。
 ///

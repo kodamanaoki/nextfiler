@@ -244,6 +244,50 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// 列 `column` の幅を内容へ合わせる（オートフィット、#1499）。合わせられたら `true`。
+    ///
+    /// 幅の決め方と実測件数の上限は [`autofit`](super::autofit) を参照。確定した幅は列ドラッグと
+    /// 同じ `pending_widths` に載るので、呼び出し側は [`take_pending_column_widths`] で引き取って
+    /// `ViewProperties.column_widths` へ保存すること（保存しないと次のナビゲーションで消える）。
+    /// ヘッダーを持たない Tree/Grid モード・非表示の列は `false`。
+    ///
+    /// [`take_pending_column_widths`]: Self::take_pending_column_widths
+    pub fn autofit_column(&self, column: ColumnId) -> bool {
+        autofit::autofit(self.handle, autofit::Target::One(column))
+    }
+
+    /// 表示中の全列の幅を内容へ合わせる（オートフィット、#1499）。詳細は
+    /// [`autofit_column`](Self::autofit_column) と同じ。
+    pub fn autofit_all_columns(&self) -> bool {
+        autofit::autofit(self.handle, autofit::Target::All)
+    }
+
+    /// スクリーン座標 `(screen_x, screen_y)` の下にある列の安定 ID（#1499）。ヘッダー帯の外・
+    /// Tree/Grid モードは `None`。ヘッダー右クリックのメニューが「押した列」を掴むために使う。
+    ///
+    /// 返すのは並び順 index ではなく安定 ID。メニューを開いている間に可視カラムが変わっても
+    /// 別の列を指さない（#1440）。
+    pub fn column_at_point(&self, screen_x: i32, screen_y: i32) -> Option<ColumnId> {
+        let state = unsafe { state_mut(self.handle) }?;
+        if state.mode != ViewMode::List || state.metrics.header_height <= 0 {
+            return None;
+        }
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        unsafe {
+            if ScreenToClient(self.handle, &mut pt).0 == 0 {
+                return None;
+            }
+        }
+        if pt.y < 0 || pt.y >= state.metrics.header_height {
+            return None;
+        }
+        let index = state.layouter.hit_test_column(pt.x)?;
+        column_id_at(state, index)
+    }
+
     /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。親
     /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に呼び、config へ保存する。
     /// 値は保存対象列（場所列を除く全列。キーは [`ColumnId::as_str`]）の **96dpi 論理 px**。

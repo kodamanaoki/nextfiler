@@ -311,6 +311,25 @@ pub trait ListViewOperation {
     fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
         None
     }
+    /// 列の幅を内容へ合わせる（オートフィット、#1499）。`column` が `None` なら表示中の全列。
+    /// 合わせられたら `true`。確定した幅は列ドラッグと同じ pending に載るので、呼び出し側は
+    /// [`take_pending_column_widths`](Self::take_pending_column_widths) で引き取って保存する。
+    /// 未対応ビュー・ヘッダー無しモードは `false`（既定）。
+    fn autofit_columns(
+        &self,
+        _column: Option<crate::presentation::itemviews::columns::ColumnId>,
+    ) -> bool {
+        false
+    }
+    /// スクリーン座標の下にある列の安定 ID（#1499）。ヘッダー帯の外・未対応ビューは `None`
+    /// （既定）。ヘッダー右クリックのメニューが「押した列」を掴むために使う。
+    fn column_at_point(
+        &self,
+        _screen_x: i32,
+        _screen_y: i32,
+    ) -> Option<crate::presentation::itemviews::columns::ColumnId> {
+        None
+    }
     /// ソートロールと昇順/降順を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
     /// スクロールを保持する。フラットモデル以外では no-op。既定 no-op。
     fn set_sort(&self, _role: SortRole, _descending: bool) {}

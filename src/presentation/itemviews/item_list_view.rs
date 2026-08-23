@@ -79,6 +79,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 mod accessible;
+mod autofit;
 mod dnd;
 mod group_focus;
 mod inline_edit;
@@ -2595,6 +2596,18 @@ unsafe extern "system" fn dispatch(
             WM_LBUTTONDBLCLK => {
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 列境界のダブルクリックは、その列のオートフィット（#1499）。**ソート判定より
+                // 前**に置く——境界も列ヘッダー帯の内側なので、後ろに置くと下の
+                // `header_click_to_pending_sort` が先に食い、境界を叩いたつもりが並べ替えになる
+                // （#1499 以前の実挙動）。`WM_LBUTTONDOWN` 側でリサイズ開始をソートより先に
+                // 見ているのと同じ順序を、ダブルクリックでも保つということ。
+                if let Some(col) = state_mut(hwnd)
+                    .and_then(|s| resize_target_at(s, x, y).and_then(|i| column_id_at(s, i)))
+                    && autofit::autofit(hwnd, autofit::Target::One(col))
+                {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_COLUMN_RESIZED);
+                    return LRESULT(0);
+                }
                 // 列ヘッダー上のダブルクリック（同一列の素早い再クリック）は活性化（ファイルを開く）
                 // ではなくソートトグルとして扱う。これで高速/低速の再クリックが同じ挙動になる（#540 P2）。
                 if header_click_to_pending_sort(hwnd, x, y) {
@@ -3200,6 +3213,14 @@ fn resize_target_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
         x,
         y,
     )
+}
+
+/// 現在の列定義における `index` 番目の列の安定 ID（#1499）。範囲外は `None`。
+///
+/// ヒットテストが返す**並び順 index を持ち回らない**ための変換点。index はメニューを開いている
+/// 間や通知を跨いだ先で可視カラムが変われば別の列を指す（#1440）。
+fn column_id_at(state: &ViewState, index: usize) -> Option<ColumnId> {
+    state.metrics.columns.get(index).map(|spec| spec.column)
 }
 
 /// [`resize_target_at`] の純粋部分（テスト可能）。列右端グリップ内なら列インデックスを返す。

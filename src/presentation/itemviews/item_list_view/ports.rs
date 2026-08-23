@@ -203,6 +203,22 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
         self.take_pending_column_widths()
     }
+    fn autofit_columns(
+        &self,
+        column: Option<crate::presentation::itemviews::columns::ColumnId>,
+    ) -> bool {
+        match column {
+            Some(id) => self.autofit_column(id),
+            None => self.autofit_all_columns(),
+        }
+    }
+    fn column_at_point(
+        &self,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> Option<crate::presentation::itemviews::columns::ColumnId> {
+        self.column_at_point(screen_x, screen_y)
+    }
     fn set_sort(&self, role: SortRole, descending: bool) {
         self.set_sort(role, descending);
     }
