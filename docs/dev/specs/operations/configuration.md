@@ -874,6 +874,12 @@ preserve_dir_timestamps = true
   転送時刻のままになります。
 - **[複製](commands.md#複製)と[フォルダー同期](commands.md#フォルダーの同期)には効きません。**
   複製は `duplicate_item` という別経路で、同期は自前の確認フローを持つ別の操作です。
+- **この設定はフォルダーだけのものです。ファイルの更新日時に設定はありません**
+  （#1827。ローカルのネイティブ転送は元から OS が保持し、クロス FS のストリーミング経路も
+  運び終えたファイルごとに書き戻す）。この設定をオフにしたままクラウドや書庫からローカルへ
+  コピーしても、ファイルの日付は失われません。フォルダー同期でも同じです。ただしフォルダーと
+  同じく、**宛先が日時の変更を受け付ける場合だけ**で、同一クラウド内で完結するサーバーサイド
+  転送は[コピー](commands.md#コピー)のとおり規定していません。
 - 収集の経路は宛先 FS の性質で 2 つに分かれます。クロス FS のストリーミングコピーは
   `create_dir` の戻り値（ID ベース FS では実 id）をその場で控えるので追加の列挙が要りません。
   シェル任せ / サーバーサイドのネイティブ転送は途中経過を覗けないため、**転送前に**出所ツリーを
@@ -881,8 +887,8 @@ preserve_dir_timestamps = true
   セグメント列で子を指せない ID ベース宛先では、ネイティブ経路の書き戻しは行いません。
 
 実装: `src/domain/acl.rs`（綴りの解釈と指示の型）・`src/infrastructure/local_filesystem/acl.rs`
-（DACL の読み書き）・`src/application/job_manager/dir_timestamps.rs`（フォルダー日時の採取と
-書き戻し）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
+（DACL の読み書き）・`src/application/job_manager/transfer_timestamps.rs`（日時の採取と書き戻し。
+フォルダー / ファイル共通）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
 `src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs`。
 
 ---
