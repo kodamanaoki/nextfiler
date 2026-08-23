@@ -134,6 +134,9 @@ menu-view-group-modified = Group by Date Modified(&3)
 menu-view-group-created = Group by Date Created(&4)
 menu-view-group-size = Group by Size(&5)
 menu-view-show-hidden = Show Hidden Files(&H)
+# Column width autofit on the header context menu (#1499)
+menu-view-col-autofit = Size This Column to Fit(&F)
+menu-view-col-autofit-all = Size All Columns to Fit(&A)
 menu-view-preview = Preview Pane(&P)
 menu-preview-encoding = Reopen with Encoding(&C)…
 menu-archive-encoding = Archive File Name Encoding(&Z)…

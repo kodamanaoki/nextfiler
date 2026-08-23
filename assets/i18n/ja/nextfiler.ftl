@@ -134,6 +134,9 @@ menu-view-group-modified = 更新日時でグループ化(&3)
 menu-view-group-created = 作成日時でグループ化(&4)
 menu-view-group-size = サイズでグループ化(&5)
 menu-view-show-hidden = 隠しファイルを表示(&H)
+# 列ヘッダー右クリックの列幅オートフィット（#1499）
+menu-view-col-autofit = この列の幅を内容に合わせる(&F)
+menu-view-col-autofit-all = すべての列の幅を内容に合わせる(&A)
 menu-view-preview = プレビュー(&P)
 menu-preview-encoding = 文字コードを指定して再表示(&C)…
 menu-archive-encoding = 書庫の文字コードを指定(&Z)…

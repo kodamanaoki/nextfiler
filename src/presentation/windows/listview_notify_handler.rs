@@ -166,7 +166,11 @@ fn handle_rename_commit(state: &mut WindowState, window: HWND, pane_index: usize
 /// 列ヘッダードラッグでの列幅変更確定（`ILVN_COLUMN_RESIZED`、#834）。通知元ペインのビューから
 /// 確定した列幅マップ（列 config キー → 96dpi 論理 px）を引き取り、アクティブフォルダーの
 /// `ViewProperties.column_widths`（#478 経路）へ即保存する。
-fn handle_column_resized(state: &mut WindowState, pane_index: usize) {
+///
+/// オートフィット（#1499）のメニュー経路からも呼ぶため `pub(crate)`。あちらはビューの
+/// `WM_NOTIFY` を経由しない——`WindowState` を借りたままモーダルメニューの後始末をしている
+/// 最中に親へ同期通知を投げると再入する（#1725）ので、引き取りだけを直に呼ぶ。
+pub(crate) fn handle_column_resized(state: &mut WindowState, pane_index: usize) {
     let Some(widths) = ({
         let tab = state.ui.pane_manager.panes[pane_index].active_tab();
         tab.list_view

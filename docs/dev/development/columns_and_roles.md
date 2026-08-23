@@ -365,7 +365,8 @@ created / attributes の固定フィールドを持つ。追加のメタデー�
 
 - 可視カラム切替と永続化（#836）: `ViewProperties.visible_columns` は `ColumnId::as_str()` の
   文字列列で保存する。詳細は [config_migration.md](config_migration.md)。
-- 列幅ドラッグ／永続化（#834）: `ColumnState.widths` は `ColumnId` キー。
+- 列幅ドラッグ／永続化（#834）・オートフィット（#1499）: `ColumnState.widths` は `ColumnId` キー。
+  オートフィットの対象列も並び順 index ではなく `ColumnId` で運ぶ（#1440）。
 - ソートパイプライン（#540）: 列ヘッダークリック → `columns::sort_role(id)` → `SortRole`。
 - 可視範囲ベースのロール解決（#534 / #1104 / #1116 / #1121）: 非同期解決列の投入単位・
   ストリーミング中の再 seed 規則は `src/application/roles_updater.rs` と

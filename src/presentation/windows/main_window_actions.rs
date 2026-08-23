@@ -1124,9 +1124,67 @@ impl MainWindowActions {
                         builder =
                             builder.add_check_item(cmd, &label, required || has(id), !required);
                     }
-                    Some(PopupRequest::new(builder, hwnd_target, (point.x, point.y)))
+                    // 列幅のオートフィット（#1499）。押した列は**この時点の座標**から安定 ID で
+                    // 引き、payload としてメニューを跨いで運ぶ（コマンド id では運べない、
+                    // `IDM_VIEW_COL_AUTOFIT` の宣言を参照）。ヘッダー帯の外で開くことは
+                    // `prepare_context_menu` が弾いているが、引けなければ 1 列版は出さない。
+                    let clicked = state.ui.pane_manager.panes[pane_index]
+                        .active_tab()
+                        .list_view
+                        .as_ref()
+                        .and_then(|lv| lv.column_at_point(point.x, point.y));
+                    builder = builder.add_separator();
+                    if clicked.is_some() {
+                        builder = builder.add_item(
+                            menu::IDM_VIEW_COL_AUTOFIT,
+                            &crate::fl!("menu-view-col-autofit"),
+                        );
+                    }
+                    builder = builder.add_item(
+                        menu::IDM_VIEW_COL_AUTOFIT_ALL,
+                        &crate::fl!("menu-view-col-autofit-all"),
+                    );
+                    Some(
+                        PopupRequest::new(builder, hwnd_target, (point.x, point.y))
+                            .with_data(clicked),
+                    )
                 },
-                |_state, cmd, ()| move || popup_host::forward_as_command(window, cmd),
+                |state, cmd, clicked: Option<ColumnId>| {
+                    // オートフィットだけはここで実行する。`WM_COMMAND` へ流すと対象列を運べず
+                    // （#1440）、親へ同期通知を投げれば `WindowState` を借りたまま再入する
+                    // （#1725）。幅を確定したら列ドラッグと同じ引き取り口で config へ保存する。
+                    //
+                    // 1 列版で押した列が引けていないときは**何もしない**。`Some(clicked)` と
+                    // 書くと `clicked == None` がそのまま「全列」を意味してしまい、1 列の
+                    // つもりの操作が表示中の全列を書き換える（メニュー構築側で弾いてはいるが、
+                    // 2 つの意図が同じ値へ潰れる形は残さない）。
+                    let is_autofit = matches!(
+                        cmd,
+                        menu::IDM_VIEW_COL_AUTOFIT | menu::IDM_VIEW_COL_AUTOFIT_ALL
+                    );
+                    let autofit = match cmd {
+                        menu::IDM_VIEW_COL_AUTOFIT => clicked.map(Some),
+                        menu::IDM_VIEW_COL_AUTOFIT_ALL => Some(None),
+                        _ => None,
+                    };
+                    if let Some(target) = autofit {
+                        let fitted = state.ui.pane_manager.panes[pane_index]
+                            .active_tab()
+                            .list_view
+                            .as_ref()
+                            .is_some_and(|lv| lv.autofit_columns(target));
+                        if fitted {
+                            crate::presentation::windows::listview_notify_handler::handle_column_resized(
+                                state, pane_index,
+                            );
+                        }
+                    }
+                    move || {
+                        if !is_autofit {
+                            popup_host::forward_as_command(window, cmd);
+                        }
+                    }
+                },
             );
         }
     }
