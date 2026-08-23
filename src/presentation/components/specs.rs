@@ -233,6 +233,15 @@ pub trait ListViewOperation {
     fn select_all(&self, select: bool);
     fn remove_selection_and_focus(&self, index: i32);
     fn has_any_checked(&self) -> bool;
+    /// チェックが**ちょうど 1 件**のとき、その表示順インデックス（#1501）。0 件でも 2 件以上でも
+    /// `None`。既定は `None`。
+    ///
+    /// [`has_any_checked`](Self::has_any_checked) と組で「操作対象がちょうど 1 件か」を答える。
+    /// [`get_selected_item_indices`](Self::get_selected_item_indices) では代用**できない**
+    /// ——あちらが返すのはチェック集合ではなくハイライト選択で、`Vec` の確保も伴う。
+    fn single_checked_index(&self) -> Option<usize> {
+        None
+    }
     /// チェック中の行の実体パス（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを
     /// 持ち越すための採取口。復元は [`set_checks_by_path`](Self::set_checks_by_path)。
     ///

@@ -80,6 +80,11 @@ impl ItemListView {
         unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.has_any_checked())
     }
 
+    /// チェックがちょうど 1 件のとき、その表示順インデックス（#1501）。`Vec` を確保しない。
+    pub fn single_checked_index(&self) -> Option<usize> {
+        unsafe { state_mut(self.handle) }.and_then(|s| s.selection.single_checked_index())
+    }
+
     /// チェックされている表示順インデックス（昇順）。
     pub fn checked_indices(&self) -> Vec<usize> {
         unsafe { state_mut(self.handle) }.map_or_else(Vec::new, |s| s.selection.checked_indices())

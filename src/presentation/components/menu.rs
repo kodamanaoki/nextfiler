@@ -361,6 +361,11 @@ define_menu_ids! {
     /// `CFSTR_PREFERREDDROPEFFECT` に従ってコピー／移動を決め、外部ドロップ（#588）と同じ
     /// 転送経路へ流す。クリップボードに `CF_HDROP` があるときだけ有効。
     IDM_CLIPBOARD_PASTE;
+    /// Windows クリップボードのファイルを、一覧で選んでいる**サブフォルダーの中へ**貼り付ける
+    /// （#1501）。[`IDM_CLIPBOARD_PASTE`] との違いは宛先だけで、そこから先の 3 経路・可否判定・
+    /// 転送・move の完了申告はすべて同じ実装を通る。対象は一覧の選択がちょうど 1 件の
+    /// フォルダーのときだけで、ツリーにフォーカスがあるときは働かない。
+    IDM_PASTE_INTO_FOLDER;
 
     /// 選択項目のフルパスをテキストとしてクリップボードへコピーする（#863）。ファイルの実体を
     /// 載せる [`IDM_CLIPBOARD_COPY`] とは別で、載せるのは文字列（`CF_UNICODETEXT`）のみ。
@@ -746,6 +751,9 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_CLIPBOARD_COPY),
             MenuNode::Item(IDM_CLIPBOARD_CUT),
             MenuNode::Item(IDM_CLIPBOARD_PASTE),
+            // 選択サブフォルダーへの直接貼り付け（#1501）。宛先だけが違う貼り付けなので
+            // 真下に並べる。
+            MenuNode::Item(IDM_PASTE_INTO_FOLDER),
             MenuNode::Separator,
             MenuNode::Item(IDM_COPY_PATH),
             MenuNode::Item(IDM_COPY_NAME),

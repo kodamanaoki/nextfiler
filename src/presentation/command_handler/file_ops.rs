@@ -92,6 +92,11 @@ dispatch_commands! {
     menu::IDM_CLIPBOARD_PASTE => {
         FileOperationController::handle_clipboard_paste(state, window);
     }
+    // 選択サブフォルダーへの直接貼り付け（#1501）。上と同じ実装を通り、宛先だけが
+    // 一覧で選んだフォルダーになる。
+    menu::IDM_PASTE_INTO_FOLDER => {
+        FileOperationController::handle_paste_into_folder(state, window);
+    }
 
     // ショートカット（`.lnk`）作成（#882）。Ctrl+Shift ドロップ（#590）と同じ生成ジョブへ
     // 合流し、宛先だけがアクティブペインのカレントに固定される。

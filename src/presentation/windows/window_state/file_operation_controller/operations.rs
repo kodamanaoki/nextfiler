@@ -44,6 +44,34 @@ type SelectionEntry = (
     Option<crate::domain::file_system::RelativeLocation>,
 );
 
+/// クリップボード貼り付けの**宛先**（#873 / #1501）。
+///
+/// [`SelectionTarget`] と同じ理由でロケーションと FS を 1 つの値に束ねる——アクティブペインの
+/// カレントへ貼る場合は両方ともペインから来るが、一覧で選んだサブフォルダーへ貼る場合は
+/// パスが行由来・FS がルーター由来になる。別々の引数にすると、片方だけ差し替えた組
+/// （実パスを疑似 FS へ渡す等, #1545）を作れてしまう。
+struct PasteDest {
+    /// 貼り付け先のロケーション。FS 境界形は必ずここから導く（`fs_boundary_path`）。
+    dest: VirtualPath,
+    /// [`dest`](Self::dest) を持つ FS。
+    fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+}
+
+/// 選択サブフォルダーを貼り付け先にできない理由（#1501）。
+///
+/// 2 つに分けるのは**案内の文言が違う**ため。「選び直せば通る」のか「その場所では通らない」のか
+/// で利用者のとる行動が変わり、片方の文言でまとめると誤った理由の警告になる（#1274 の型）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteDestRefusal {
+    /// 一覧の対象が 1 件のフォルダーに定まらない（ツリー操作中・複数選択・ファイル・`..`）。
+    /// 選び直せば通る。
+    NoSingleFolder,
+    /// フォルダーは選ばれているが、その行から宛先を導けない。ごみ箱やセクション見出し
+    /// （`drives://` 等）のように子のロケーションを組めない場所か、FS の解決に失敗した場合
+    /// （サインアウト・接続断）。選び直しても通らない。
+    Unresolvable,
+}
+
 /// インラインリネーム（#899）の開始判断。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InlineRenameStart {
@@ -453,7 +481,7 @@ impl FileOperationController {
         let fs = match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
                 let vpath = TreeController::get_tree_selected_vpath(state)?;
-                Self::resolve_tree_node_fs(state, &vpath)?
+                Self::resolve_node_fs(state, &vpath)?
             }
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
@@ -508,12 +536,16 @@ impl FileOperationController {
             .collect()
     }
 
-    /// ツリーノードの `VirtualPath` から、そのノードを持つ FS を解決する（#1545）。
+    /// `VirtualPath` から、その場所を持つ FS を解決する（#1545）。
     ///
     /// [`Self::commit_inline_rename_tree`]（#1050）が持っていた解決をヘルパーへ出したもの。
     /// ルーターはパスのスキームで FS を選ぶので、アクティブペインがどこを開いていても結果は
     /// 変わらない（アーカイブだけは開いている実体の再利用判定に現在地を使う）。
-    fn resolve_tree_node_fs(
+    ///
+    /// 使うのはツリーのノードに限らない——**アクティブペインのカレント FS で代用できない
+    /// 場所**を対象にするときは常にこちら。一覧の行を宛先にする貼り付け（#1501）も、
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）の行が別 FS の実体を指すため同じ扱いになる。
+    fn resolve_node_fs(
         state: &mut WindowState,
         vpath: &VirtualPath,
     ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
@@ -1543,7 +1575,7 @@ impl FileOperationController {
         // FS は **ノードのパス**から解決する。ツリーはアクティブペインと別の場所を指しうるため
         //（ローカルを開いたままクラウドのノードを改名する等）、ペインの FS では別 FS へ投げる。
         let active_idx = state.ui.pane_manager.active_pane_index();
-        let Some(fs) = Self::resolve_tree_node_fs(state, &vpath) else {
+        let Some(fs) = Self::resolve_node_fs(state, &vpath) else {
             return;
         };
         // 読み取り専用のノード（アーカイブ内のフォルダー等）は改名できない（#1328）。
@@ -1887,7 +1919,7 @@ impl FileOperationController {
         let mut placement = placement;
         let sources = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             let vpath = TreeController::get_tree_selected_vpath(state)?;
-            let fs = Self::resolve_tree_node_fs(state, &vpath)?;
+            let fs = Self::resolve_node_fs(state, &vpath)?;
             Self::same_fs_sources(&items, &fs)
         } else {
             let active_index = state.ui.pane_manager.active_pane_index();
@@ -2925,6 +2957,79 @@ impl FileOperationController {
 
     /// Windows クリップボードのファイルをアクティブペインのカレントへ貼り付ける（#873）。
     ///
+    /// **宛先を決めるだけ**で、そこから先は [`paste_to`](Self::paste_to) が持つ（貼り付けの
+    /// 仕組み——3 経路の振り分け・可否判定・move の完了申告——の説明もそちら）。宛先違いの
+    /// [`handle_paste_into_folder`](Self::handle_paste_into_folder)（#1501）と同じ実装を通す。
+    pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        let dest = PasteDest {
+            dest: pane.get_current_path().clone(),
+            fs: pane.get_current_fs(),
+        };
+        Self::paste_to(state, window, dest);
+    }
+
+    /// Windows クリップボードのファイルを、一覧で選んでいる**サブフォルダーの中へ**貼り付ける
+    /// （`IDM_PASTE_INTO_FOLDER`, #1501）。
+    ///
+    /// [`handle_clipboard_paste`](Self::handle_clipboard_paste) との違いは宛先の決め方だけで、
+    /// そこから先（3 経路の振り分け・可否判定・転送・move の完了申告）は同じ実装を通る。
+    /// フォルダーを開いてから貼る手数を省くためのもので、シングルペイン運用で効く。
+    ///
+    /// 対象は**一覧の選択がちょうど 1 件のフォルダー**のときだけ。ツリーにフォーカスがある
+    /// ときは何もしない——利用者の対象はツリーのノードなのに、一覧の選択で実行すると別の場所へ
+    /// 貼ることになる（#1412 で「選択項目をまとめて新しいフォルダーへ」を一覧限定にしたのと
+    /// 同じ理由）。メニュー・パレットは `needs_paste_into_folder` で先に絞られるが、
+    /// `[keybindings]` のキーはそこを通らないのでここでも見る。
+    pub fn handle_paste_into_folder(state: &mut WindowState, window: HWND) {
+        match Self::selected_folder_paste_dest(state) {
+            Ok(dest) => Self::paste_to(state, window, dest),
+            // 理由ごとに案内を変える。「選び直せば通る」と「その場所では通らない」を同じ文言に
+            // すると、フォルダーを選んでいるのに「フォルダーを選べ」と言う誤った理由の警告になる。
+            Err(PasteDestRefusal::NoSingleFolder) => {
+                Self::warn_and_restore(state, crate::fl!("toast-paste-into-folder-unavailable"));
+            }
+            Err(PasteDestRefusal::Unresolvable) => {
+                Self::warn_and_restore(state, crate::fl!("toast-clipboard-paste-failed"));
+            }
+        }
+    }
+
+    /// 一覧で選んでいるサブフォルダーを貼り付け先として解決する（#1501）。
+    ///
+    /// **パスと FS は必ず一組で決める**（#1545）。宛先パスは
+    /// [`child_location_of`](crate::application::navigator::child_location_of)——D&D の
+    /// フォルダー行ドロップ（`resolve_drop_target`）と同じ 1 か所で、接続型 FS の境界パスを
+    /// `Physical` と読んでスキームを落とす罠も、フラット ID のクラウド（Google Drive / Box）で
+    /// 表示名を ID の位置へ積む罠も、そこが吸収している。
+    ///
+    /// FS は**アクティブペインのカレント FS ではなく**、解決した宛先パスから
+    /// [`Navigator::resolve_fs`](crate::application::navigator::Navigator::resolve_fs) で引く。
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）の行は別の場所の実体を指すので、ペインの疑似 FS
+    /// を組み合わせると「実パスを別 FS へ渡す」取り違えになる。検索結果（`search://`）でも、
+    /// 行が指すのは基底 FS の実体なので、こちらのほうが正しい FS に着く。
+    fn selected_folder_paste_dest(state: &mut WindowState) -> Result<PasteDest, PasteDestRefusal> {
+        if state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
+            return Err(PasteDestRefusal::NoSingleFolder);
+        }
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        let item = pane
+            .single_selected_folder()
+            .ok_or(PasteDestRefusal::NoSingleFolder)?;
+        let dest = crate::application::navigator::child_location_of(
+            pane.get_current_path(),
+            &item.name,
+            &item.path,
+        )
+        .ok_or(PasteDestRefusal::Unresolvable)?;
+        let fs = Self::resolve_node_fs(state, &dest).ok_or(PasteDestRefusal::Unresolvable)?;
+        Ok(PasteDest { dest, fs })
+    }
+
+    /// 宛先を決めたあとのクリップボード貼り付け（#873 / #1501）。
+    ///
     /// 入口が座標ではなくクリップボードというだけで、以降は外部ドロップ（#588,
     /// [`handle_external_drop`](Self::handle_external_drop)）と同じ
     /// `evaluate_drop` → `submit_transfer` の経路に乗る。copy / move は修飾キーではなく
@@ -2950,15 +3055,12 @@ impl FileOperationController {
     ///    [`paste_file_group`](Self::paste_file_group)）。
     ///
     /// [`VirtualClipboardSource`]: crate::presentation::itemviews::clipboard::VirtualClipboardSource
-    pub fn handle_clipboard_paste(state: &mut WindowState, window: HWND) {
+    fn paste_to(state: &mut WindowState, window: HWND, dest: PasteDest) {
         use crate::presentation::itemviews::clipboard;
 
-        // 貼り付け先はどの経路でもアクティブペインのカレント。読み取り専用（アーカイブ等）なら
-        // 3 経路とも書けないので、分岐より前に 1 か所で弾く（#1328）。メニューは `needs_paste` で
-        // グレーになるが、`[keybindings]` のキーはそこを通らない。
-        let active_fs =
-            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
-        if !Self::writable_or_warn(state, &active_fs) {
+        // 読み取り専用（アーカイブ等）なら 3 経路とも書けないので、分岐より前に 1 か所で弾く
+        // （#1328）。メニューは有効条件でグレーになるが、`[keybindings]` のキーはそこを通らない。
+        if !Self::writable_or_warn(state, &dest.fs) {
             return;
         }
 
@@ -2967,22 +3069,23 @@ impl FileOperationController {
         if state.ui.clipboard.own_virtual_source().is_some()
             && clipboard::clipboard_is_own_virtual()
         {
-            Self::paste_own_virtual(state, window);
+            Self::paste_own_virtual(state, window, dest);
             return;
         }
 
         if let Some(paste) = clipboard::get_clipboard_transfer() {
-            Self::paste_hdrop(state, window, paste);
+            Self::paste_hdrop(state, window, dest, paste);
             return;
         }
 
-        Self::paste_file_group(state, window);
+        Self::paste_file_group(state, window, dest);
     }
 
     /// `CF_HDROP`（ローカル物理パス）のクリップボード貼り付け（#873）。
     fn paste_hdrop(
         state: &mut WindowState,
         window: HWND,
+        dest: PasteDest,
         paste: crate::presentation::itemviews::clipboard::ClipboardPaste,
     ) {
         use crate::presentation::itemviews::clipboard;
@@ -3011,6 +3114,7 @@ impl FileOperationController {
         let job_id = Self::submit_clipboard_paste(
             state,
             window,
+            dest,
             is_move,
             src_fs,
             paths,
@@ -3042,7 +3146,7 @@ impl FileOperationController {
     /// move 経路も完了申告も無い。
     ///
     /// [`set_clipboard_virtual`]: crate::presentation::itemviews::clipboard::set_clipboard_virtual
-    fn paste_own_virtual(state: &mut WindowState, window: HWND) {
+    fn paste_own_virtual(state: &mut WindowState, window: HWND, dest: PasteDest) {
         let Some(source) = state.ui.clipboard.own_virtual_source().cloned() else {
             return;
         };
@@ -3053,6 +3157,7 @@ impl FileOperationController {
         Self::submit_clipboard_paste(
             state,
             window,
+            dest,
             false,
             source.fs,
             paths,
@@ -3073,7 +3178,7 @@ impl FileOperationController {
     ///
     /// 実体化はクリップボードのデータオブジェクトが載っていないときも呼ばれる（貼り付け可能な
     /// 形式が何も無い場合）。そのときは `None` が返るので黙って何もしない。
-    fn paste_file_group(state: &mut WindowState, window: HWND) {
+    fn paste_file_group(state: &mut WindowState, window: HWND, dest: PasteDest) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard::file_group;
 
@@ -3106,6 +3211,7 @@ impl FileOperationController {
         let job_id = Self::submit_clipboard_paste(
             state,
             window,
+            dest,
             false,
             src_fs,
             group.paths,
@@ -3132,7 +3238,7 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// 貼り付け先（アクティブペインのカレント）を解決し、可否を判定してから転送を投入する（#873）。
+    /// 解決済みの貼り付け先へ、可否を判定してから転送を投入する（#873 / #1501）。
     ///
     /// 3 経路（`CF_HDROP` / 自前の仮想データ / FileGroupDescriptor）で共通の後半部分。宛先は
     /// 書き込み可能な FS であればクラウドでもよい（外部ドロップと同条件。読み取り専用のアーカイブ／
@@ -3144,6 +3250,7 @@ impl FileOperationController {
     fn submit_clipboard_paste(
         state: &mut WindowState,
         window: HWND,
+        dest: PasteDest,
         is_move: bool,
         src_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         paths: Vec<PathBuf>,
@@ -3153,15 +3260,16 @@ impl FileOperationController {
     ) -> Option<crate::application::job_manager::JobId> {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        let active_idx = state.ui.pane_manager.active_pane_index();
-        let pane = &state.ui.pane_manager.panes[active_idx];
+        let PasteDest { dest, fs: dest_fs } = dest;
         // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は貼り付け先にできない
         // （`resolve_drop_target` の余白ドロップ拒否と同じ理由）。メニュー側でも同条件で
         // 無効化してあり（`CommandContext::has_real_dest`）、ここは最後の砦。
-        let is_synthetic_listing = pane.get_current_path().is_synthetic_view();
-        let dest = pane.get_current_path().clone();
+        //
+        // **見るのは宛先そのもの**で、アクティブペインのカレントではない（#1501）。選択
+        // フォルダーへの貼り付けでは、カレントが合成ビュー（`search://`）でも宛先の行は基底 FS
+        // の実体を指すため、カレントで判定すると押せば実る操作を拒否することになる。
+        let is_synthetic_listing = dest.is_synthetic_view();
         let target_dir = dest.fs_boundary_path();
-        let dest_fs = pane.get_current_fs();
 
         // 貼り付け元は 3 経路とも単一 FS（`CF_HDROP` はローカル、自前の仮想データは切り取り元の FS）。
         let sources = TransferSource::all_from(paths, names, &src_fs);
@@ -7826,6 +7934,212 @@ mod tests {
                 store.tags_for(&key).is_empty(),
                 permanent,
                 "permanent={permanent}"
+            );
+        }
+    }
+}
+
+/// 選択サブフォルダーへの貼り付けの**宛先解決**（#1501）。
+///
+/// 転送そのものは素の貼り付けと同じ実装を通るので、このコマンド固有の正しさは
+/// 「どのロケーションとどの FS を宛先に選ぶか」に尽きる。
+#[cfg(test)]
+mod paste_into_folder_tests {
+    use super::*;
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::presentation::windows::window_state::pane_test_support::{
+        create_test_state, gd_path, show_gdrive_folder,
+    };
+    use crate::tests::mocks::{MockFileSystem, MockListView};
+    use std::sync::Arc;
+
+    /// ペイン 0 の一覧に `items` を据え、`focused` 行にカーソルを、`checked` 行にマークを置く。
+    fn show_rows_with(
+        state: &mut WindowState,
+        items: Vec<FileItem>,
+        focused: Option<i32>,
+        checked: Vec<i32>,
+    ) {
+        let lv = MockListView::new();
+        *lv.item_count.lock().unwrap() = items.len() as i32;
+        *lv.model_items.lock().unwrap() = items;
+        *lv.selected_index.lock().unwrap() = focused;
+        *lv.checked_indices.lock().unwrap() = checked;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    }
+
+    /// マーク無しで `focused` 行にだけカーソルを置く（もっとも普通の状態）。
+    fn show_rows(state: &mut WindowState, items: Vec<FileItem>, focused: i32) {
+        show_rows_with(state, items, Some(focused), Vec::new());
+    }
+
+    fn dir_row(name: &str, path: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn show_local_folder(state: &mut WindowState, path: &str) {
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(path)));
+    }
+
+    /// 普通のフォルダーを開いているときは、カレントの下の選択行が宛先になる。
+    #[test]
+    fn the_destination_is_the_selected_row_under_the_current_folder() {
+        let mut state = create_test_state();
+        show_local_folder(&mut state, "C:\\work");
+        show_rows(&mut state, vec![dir_row("sub", "C:\\work\\sub")], 0);
+
+        let dest = FileOperationController::selected_folder_paste_dest(&mut state)
+            .expect("1 件のフォルダーを選んでいれば解決できる");
+
+        assert_eq!(
+            dest.dest,
+            VirtualPath::from_physical(PathBuf::from("C:\\work\\sub")),
+            "選択フォルダー自身が宛先になるべき（カレントではない）"
+        );
+        assert_eq!(
+            dest.dest.fs_boundary_path(),
+            PathBuf::from("C:\\work\\sub"),
+            "転送へ渡る境界形も選択フォルダーを指すべき"
+        );
+    }
+
+    /// フラット ID のクラウド（Google Drive）では、宛先は**行の ID** から組む（#774 / #1501）。
+    ///
+    /// `current.join(&item.name)` だと表示名を ID の位置へ積むため、API は 404 を返す。
+    /// 導出を `child_location_of` から外した瞬間にここが赤くなる。
+    #[test]
+    fn the_destination_of_a_flat_id_cloud_row_is_built_from_its_id() {
+        let mut state = create_test_state();
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        show_gdrive_folder(&mut state, &[("root-id", "マイドライブ")], fs);
+        // 行のパスは表示名ではなく不透明 ID（一覧が載せる形）。
+        show_rows(&mut state, vec![dir_row("報告書", "gdrive://child-id")], 0);
+
+        let dest = FileOperationController::selected_folder_paste_dest(&mut state)
+            .expect("クラウドのフォルダー行でも解決できる");
+
+        assert_eq!(
+            dest.dest,
+            gd_path(&[("root-id", "マイドライブ"), ("child-id", "報告書")]),
+            "行の ID で子を組むべき（表示名を連結してはいけない）"
+        );
+    }
+
+    /// 検索結果のヒット行がフォルダーなら、**基点から復元した実体**が宛先になる（#1774 / #1501）。
+    ///
+    /// 行が持つのは基底 FS の境界パスであって正規 URL ではない。カレント（`search://`）は
+    /// 実体を持たないが、宛先は実体なので貼り付けは成立する。
+    #[test]
+    fn a_search_hit_folder_resolves_to_the_real_location_under_the_base() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let base = VirtualPath::from_physical(PathBuf::from("C:\\work"));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Search {
+                base: Box::new(base),
+                query: SearchQuery::new("sub"),
+            });
+        show_rows(&mut state, vec![dir_row("sub", "C:\\work\\deep\\sub")], 0);
+
+        let dest = FileOperationController::selected_folder_paste_dest(&mut state)
+            .expect("検索結果のフォルダー行でも解決できる");
+
+        assert_eq!(
+            dest.dest,
+            VirtualPath::from_physical(PathBuf::from("C:\\work\\deep\\sub")),
+            "ヒット行が指す実体（基点の配下）が宛先になるべき"
+        );
+        assert!(
+            !dest.dest.is_synthetic_view(),
+            "宛先が合成ビューのままだと `submit_clipboard_paste` が最後の砦で弾く"
+        );
+    }
+
+    /// ツリーにフォーカスがあるときは解決しない（#1501）。
+    ///
+    /// そのときの利用者の対象はツリーのノードで、一覧の選択で実行すると別の場所へ貼る。
+    /// `Pane::get_selected_file_items` はフォーカスの所在を見ないため、ここで外さないと
+    /// 「ツリーを操作しているのに一覧のカーソル行へ貼る」になる。
+    #[test]
+    fn nothing_resolves_while_the_tree_has_focus() {
+        let mut state = create_test_state();
+        show_local_folder(&mut state, "C:\\work");
+        show_rows(&mut state, vec![dir_row("sub", "C:\\work\\sub")], 0);
+        // 対照: 一覧にフォーカスがあれば解決できる状態であること。
+        assert!(FileOperationController::selected_folder_paste_dest(&mut state).is_ok());
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+        assert_eq!(
+            FileOperationController::selected_folder_paste_dest(&mut state).err(),
+            Some(PasteDestRefusal::NoSingleFolder),
+            "ツリー操作中に一覧の選択を宛先にしてはならない"
+        );
+    }
+
+    /// セクション見出し（`drives://` 等）のように**子のロケーションを組めない**場所では、
+    /// 選ばれた行がフォルダーでも解決しない（#1501）。
+    ///
+    /// 理由が `NoSingleFolder` と分かれていること自体を見る——同じにすると、フォルダーを
+    /// 選んでいるのに「フォルダーを選べ」と言う誤った理由の警告になる（#1274 の型）。
+    #[test]
+    fn a_listing_without_derivable_children_refuses_for_a_different_reason() {
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string("drives://"));
+        show_rows(&mut state, vec![dir_row("C:", "C:\\")], 0);
+
+        assert_eq!(
+            FileOperationController::selected_folder_paste_dest(&mut state).err(),
+            Some(PasteDestRefusal::Unresolvable),
+            "選び直しても通らない場所は `NoSingleFolder` と区別されるべき"
+        );
+    }
+
+    /// 対象が 1 件のフォルダーに定まらなければ解決しない（#1501）。
+    #[test]
+    fn nothing_resolves_without_exactly_one_selected_folder() {
+        let rows = vec![
+            dir_row("sub", "C:\\work\\sub"),
+            dir_row("sub2", "C:\\work\\sub2"),
+            FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("C:\\work\\a.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+        ];
+        for (why, focused, checked) in [
+            ("カーソルがファイル行", Some(2), vec![]),
+            ("フォルダーを 2 件チェック", Some(0), vec![0, 1]),
+            ("カーソルも選択も無い", None, vec![]),
+        ] {
+            let mut state = create_test_state();
+            show_local_folder(&mut state, "C:\\work");
+            show_rows_with(&mut state, rows.clone(), focused, checked);
+
+            assert_eq!(
+                FileOperationController::selected_folder_paste_dest(&mut state).err(),
+                Some(PasteDestRefusal::NoSingleFolder),
+                "{why}: 選び直せば通る形の拒否になるべき"
             );
         }
     }

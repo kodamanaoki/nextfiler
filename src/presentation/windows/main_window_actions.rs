@@ -572,6 +572,10 @@ impl MainWindowActions {
                         builder
                     };
                     let builder = builder.add_separator();
+                    // このメニューの可否判定はすべてこの 1 つの文脈から引く（選択なし側と同じ
+                    // 理由）。取り直すとクリップボードの形式問い合わせが項目ごとに走るうえ、
+                    // その間に中身が変われば同じメニュー内で判定がずれる。
+                    let write_ctx = StatusUiController::command_context(state);
                     let builder = if is_in_recycle_bin {
                         builder
                             .add_icon_item(
@@ -604,6 +608,23 @@ impl MainWindowActions {
                                 &crate::fl!("menu-clipboard-cut"),
                                 glyph::CUT,
                             );
+                        // 選択フォルダーへの直接貼り付け（#1501）。クリップボードにファイルが
+                        // 載っていて、対象がちょうど 1 件のフォルダーのときだけ**項目ごと出す**
+                        // （淡色ではなく非掲載。ターミナル・ショートカット作成と同じ扱いで、
+                        // このメニューは `apply_menu_enable` を通らない）。判定はメニューバー・
+                        // パレットと同じレジストリから引き、条件をここへ書き写さない。
+                        let builder = if crate::presentation::command_registry::enabled(
+                            menu::IDM_PASTE_INTO_FOLDER,
+                            &write_ctx,
+                        ) {
+                            builder.add_icon_item(
+                                menu::IDM_PASTE_INTO_FOLDER,
+                                &crate::fl!("menu-paste-into-folder"),
+                                glyph::PASTE,
+                            )
+                        } else {
+                            builder
+                        };
                         // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
                         // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
                         // 黙って省く（他の項目は通常どおり使える）。
@@ -649,7 +670,6 @@ impl MainWindowActions {
                     // **ごみ箱では「完全に削除」を出す**（#1600）。ごみ箱の項目に対する削除は
                     // どちらのコマンドでも恒久削除になるので、「削除」と出すと戻せる操作に
                     // 見えてしまう。名前の変更はごみ箱項目に `rename` verb が無いため淡色のまま。
-                    let write_ctx = StatusUiController::command_context(state);
                     let (delete_id, delete_label) = if is_in_recycle_bin {
                         (
                             menu::IDM_EDIT_DELETE_PERMANENT,
