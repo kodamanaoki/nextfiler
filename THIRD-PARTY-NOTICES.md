@@ -24,24 +24,29 @@ cargo metadata --format-version 1
 
 | ライセンス | クレート数 | この文書での扱い |
 | --- | ---: | --- |
-| `MIT` / `Apache-2.0` およびその `OR` 組み合わせ | 386 | 一覧は #1513 で同梱 |
-| `Unlicense OR MIT` | 8 | MIT を選択 |
+| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 405 | 一覧は #1513 で同梱 |
 | `Unicode-3.0` | 18 | [全文を掲載](#unicode-30icu4x) |
-| `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 5 | MIT を選択 |
-| `BSD-3-Clause` / `BSD-2-Clause` 単独 | 6 | [下記](#bsd-3-clause--bsd-2-clause) |
-| `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 2 | MIT を選択 |
-| `CC0-1.0 OR MIT-0`（ほか CC0 系） | 2 | MIT-0 を選択 |
-| `Apache-2.0 AND ISC` | 1 | `ring`。両方の告知が要る（#1513 の一覧に含める） |
+| `BSD-3-Clause` 単独 | 5 | [下記](#bsd-3-clause--bsd-2-clause) |
+| `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（#1513 の一覧に含める） |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-の-whatwg-データ) |
-| `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
-| `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
+| `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`。[Unicode-3.0](#unicode-30icu4x) の告知も要る |
+| `Apache-2.0 AND ISC` | 1 | `ring`。両方の告知が要る（#1513 の一覧に含める） |
+| `BSD-2-Clause` 単独 | 1 | `arrayref`。[下記](#bsd-3-clause--bsd-2-clause) |
+| `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`。MIT-0 を選択（告知不要） |
 | `CDLA-Permissive-2.0` | 1 | [全文を掲載](#cdla-permissive-20-webpki-root-certs) |
-| `Apache-2.0 OR GPL-2.0-only` | 1 | Apache-2.0 を選択 |
-| `MIT OR Apache-2.0 OR BSD-1-Clause` | 1 | MIT を選択 |
+| `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
+| `Zlib` 単独 | 1 | `slotmap`。著作権表示のみ（#1513 の一覧に含める） |
+| `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
 | `GPL-3.0` | 1 | [未解消の問題](#未解消の問題-gpl-30-noalloc) |
+| **合計** | **440** | |
 
-`unrar` / `unrar_sys` は上表では `MIT OR Apache-2.0` に数えられていますが、**クレートの
-申告と同梱物の実体が食い違います**。次節で扱います。
+1 行目に畳んだ 405 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
+います——`self_cell`（`Apache-2.0 OR GPL-2.0-only`）と `r-efi` 2 本
+（`MIT OR Apache-2.0 OR LGPL-2.1-or-later`）で、いずれも許容的なほうを選ぶため義務は
+生じません。**選択肢が無い GPL は下から 1 行目の 1 件だけ**です。
+
+`unrar` / `unrar_sys` は上表では 1 行目に数えられていますが、**クレートの申告と同梱物の
+実体が食い違います**。次節で扱います。
 
 ---
 

@@ -27,10 +27,11 @@
 
 **過去のコミット履歴は書き換えない**（2026-08-11 決定）。
 
-- 全 1,139 コミットを走査して、API キー・トークン・実資格情報は検出されなかった。
+- 決定時点の全 1,139 コミットを走査して、API キー・トークン・実資格情報は検出されなかった。
   `AKIA…` は AWS が公式ドキュメントで使うサンプル値（`AKIAEXAMPLE` /
   `AKIAIOSFODNN7EXAMPLE`）で、実データの `config.toml` は一度も追跡されていない。
-- 残る論点は個人メールアドレス（749 コミットの author）とローカルパスだけだった。
+  2026-08-23 に [gitleaks](#機械スキャンgitleaks) で機械的に裏取りし、同じ結論になった。
+- 残る論点は個人メールアドレス（author）とローカルパスだけだった。
 - 書き換えれば全コミットの SHA が変わり、既存の PR / Issue に残るコミット参照がすべて
   切れる。**得られるものに対して壊すものが大きい。**
 
@@ -43,7 +44,7 @@
 | `kodamanaoki/nextfiler` | 更新チェック（#803）の通信先。`src/infrastructure/github_release_source.rs` / `src/application/update_check_service.rs` / [設定・構成](../specs/operations/configuration.md) / [リリース手順](release.md) で使う。**実装上必要** |
 | `AKIAEXAMPLE` / `AKIAIOSFODNN7EXAMPLE` | AWS が公式ドキュメントで使うサンプルのアクセスキー ID。実在しない |
 | 履歴に残る作業ゴミ | `check_err.txt`（空）・`test_config_cmd.toml`・`build.bat`・`.agent/`。いずれも秘匿情報を含まず、消すには履歴の書き換えが要る |
-| 個人メールアドレス（履歴の author） | 749 コミット。書き換えのコストが上と同じ |
+| 個人メールアドレス（履歴の author） | 749 コミット（2026-08-23 時点）。書き換えのコストが上と同じ |
 
 ---
 
