@@ -72,9 +72,14 @@ pub(super) fn dest_addressable_by_path(dest_fs: &dyn FileSystem) -> bool {
 ///
 /// 列挙に失敗したフォルダーはそこで打ち切る（そのフォルダー自身の日時は既に採ってある）。
 /// 日時を持たない項目（`last_modified` が `None`）は黙って落とす。
+///
+/// **キャンセルを見る**。これは転送が 1 バイトも動く前に走る前処理で、深い木では列挙だけで
+/// 数秒かかる。ここで止まれないと、押した「キャンセル」が進捗ダイアログの中で無反応になる。
+/// 途中で抜けたぶんが欠けても構わない——その転送自体も同じトークンで止まる。
 pub(super) fn collect_source_dir_times(
     src_fs: &dyn FileSystem,
     top_src: &Path,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<SourceDirTime> {
     let mut out = Vec::new();
     let Ok(top) = src_fs.get_item(top_src) else {
@@ -93,6 +98,9 @@ pub(super) fn collect_source_dir_times(
     // 「深いほうが先」になる前提）。走査順そのものは LIFO で、この前提には関わらない。
     let mut queue: Vec<(PathBuf, Vec<String>)> = vec![(top_src.to_path_buf(), Vec::new())];
     while let Some((dir, rel)) = queue.pop() {
+        if cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
+            return out;
+        }
         let Ok(children) = collect_directory(src_fs, &dir) else {
             continue;
         };
@@ -148,13 +156,12 @@ pub(super) fn resolve_dest_paths(
 /// おり、日時が揃わないことを理由に「コピーに失敗しました」を出すのは事実に反する。
 /// 失敗は warn ログに残す。
 pub(super) fn apply(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) {
-    if pairs.is_empty() {
+    // 能力の判定は [`dest_accepts_dir_times`] の 1 本だけを通す。ここで
+    // `timestamp_change_support()` をもう一度書くと、同じ規則が 2 か所に割れる。
+    if pairs.is_empty() || !dest_accepts_dir_times(dest_fs) {
         return;
     }
-    let Some(w) = dest_fs
-        .as_writable()
-        .filter(|w| w.timestamp_change_support() != TimestampSupport::None)
-    else {
+    let Some(w) = dest_fs.as_writable() else {
         return;
     };
     for (path, modified) in pairs.iter().rev() {

@@ -159,6 +159,7 @@ fn capture_native_dir_times(
     src_fs: &dyn FileSystem,
     dest_fs: &dyn FileSystem,
     paths: &[PathBuf],
+    cancellation_token: &AtomicBool,
 ) -> Vec<Vec<super::dir_timestamps::SourceDirTime>> {
     if !enabled
         || !super::dir_timestamps::dest_accepts_dir_times(dest_fs)
@@ -168,7 +169,9 @@ fn capture_native_dir_times(
     }
     paths
         .iter()
-        .map(|p| super::dir_timestamps::collect_source_dir_times(src_fs, p))
+        .map(|p| {
+            super::dir_timestamps::collect_source_dir_times(src_fs, p, Some(cancellation_token))
+        })
         .collect()
 }
 
@@ -176,7 +179,8 @@ fn capture_native_dir_times(
 ///
 /// 対応付けは `TransferDest::src`（入力の `paths` の要素そのもの）で引く。**捕捉件数は
 /// `paths` より少なくなりうる**（転送できなかった項目・捕捉非対応の FS）ので、`dests` の側から
-/// 引いて、無い項目には何もしない。
+/// 引いて、無い項目には何もしない。索引は先に 1 回だけ組む——`paths` を項目ごとに線形探索
+/// すると、選択が数千件ある転送で件数の 2 乗のパス比較になる。
 fn restore_native_dir_times(
     dest_fs: &dyn FileSystem,
     paths: &[PathBuf],
@@ -186,11 +190,10 @@ fn restore_native_dir_times(
     if captured.is_empty() {
         return;
     }
+    let index: std::collections::HashMap<&PathBuf, usize> =
+        paths.iter().enumerate().map(|(i, p)| (p, i)).collect();
     for d in dests {
-        let Some(idx) = paths.iter().position(|p| p == &d.src) else {
-            continue;
-        };
-        let Some(times) = captured.get(idx) else {
+        let Some(times) = index.get(&d.src).and_then(|i| captured.get(*i)) else {
             continue;
         };
         let pairs = super::dir_timestamps::resolve_dest_paths(&d.dest, times);
@@ -908,6 +911,7 @@ impl FileJob for CopyJob {
                         src_fs.as_ref(),
                         self.dest_fs.as_ref(),
                         &paths,
+                        ctx.cancellation_token,
                     );
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
@@ -1021,6 +1025,7 @@ impl FileJob for MoveJob {
                         src_fs.as_ref(),
                         self.dest_fs.as_ref(),
                         &paths,
+                        ctx.cancellation_token,
                     );
                     // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
                     // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。

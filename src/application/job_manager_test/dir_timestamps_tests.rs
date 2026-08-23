@@ -265,7 +265,7 @@ mod helpers {
         let fs = LocalFileSystem::new();
         let top = build_source_tree(&fs, temp.path());
 
-        let times = collect_source_dir_times(&fs, &top);
+        let times = collect_source_dir_times(&fs, &top, None);
         let rels: Vec<Vec<String>> = times.iter().map(|t| t.rel.clone()).collect();
         assert_eq!(
             rels,
@@ -276,6 +276,24 @@ mod helpers {
         assert_eq!(times[1].modified, fixed_time(200));
     }
 
+    /// 採取はキャンセルで止まる。転送が 1 バイトも動く前に走る前処理なので、ここで止まれないと
+    /// 深い木で「キャンセルを押しても進捗ダイアログが無反応」になる。
+    #[test]
+    fn collect_stops_on_cancellation() {
+        use std::sync::atomic::AtomicBool;
+
+        let _com = ComScope::new();
+        let temp = recycle_bin::temp_dir();
+        let fs = LocalFileSystem::new();
+        let top = build_source_tree(&fs, temp.path());
+
+        let cancelled = AtomicBool::new(true);
+        let times = collect_source_dir_times(&fs, &top, Some(&cancelled));
+        // 起点そのもの（列挙の前に採る）だけが残り、配下の `inner` へは降りない。
+        assert_eq!(times.len(), 1);
+        assert!(times[0].rel.is_empty());
+    }
+
     /// 起点がファイルなら何も採らない（コピーの対象がファイル 1 件のとき無駄が出ない）。
     #[test]
     fn collect_returns_nothing_for_a_file() {
@@ -284,7 +302,7 @@ mod helpers {
         let fs = LocalFileSystem::new();
         let file = fs.create_file(temp.path(), "lone.txt").expect("create");
 
-        assert!(collect_source_dir_times(&fs, &file).is_empty());
+        assert!(collect_source_dir_times(&fs, &file, None).is_empty());
     }
 
     /// 相対セグメント列は [`join_child`] を通して解く。https:// URL のクエリは
@@ -385,7 +403,7 @@ mod helpers {
         let src_root = fs.create_dir(&temp.path().join("src"), None).expect("src");
         let top = build_source_tree(&fs, &src_root);
 
-        let times = collect_source_dir_times(&fs, &top);
+        let times = collect_source_dir_times(&fs, &top, None);
         std::fs::remove_dir_all(&src_root).expect("出所を消す");
         assert!(!top.exists());
 
