@@ -430,11 +430,13 @@ shortcut-special-word-delete = Delete the previous path segment
 
 # About dialog (#1183). The product name "NextFiler" is a proper noun and is not in the catalog.
 # $profile (Debug / Release) is a cargo profile name and $arch (x86_64 / aarch64) is a target
-# name, so both are inserted verbatim rather than translated.
+# name, so both are inserted verbatim rather than translated. $license is the `license` field
+# of Cargo.toml (an SPDX id), which is also a name and is not translated (#1838).
 about-title = About
 about-version = Version {$version}
 about-build = {$profile} build ({$arch})
 about-repository = Repository: {$url}
+about-license = License: {$license}
 about-open-repository = Open Repository
 
 status-m365-connected = Microsoft 365: {$user}
