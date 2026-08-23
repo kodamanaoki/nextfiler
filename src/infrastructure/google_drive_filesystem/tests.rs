@@ -1018,8 +1018,11 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let placed = server
         .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
         .with_status(200)
+        // **置かれた実体が申告する日時は転送時刻**にしてある。ここを出所と同じ値にすると、
+        // 「置かれた実体を読んで戻す」実装でもテストが通ってしまう——実アカウントではその形が
+        // 上書き移動で破れた（`move_one` が一時名を載せる＝運んだ時点でもう飛んでいる）。
         .with_body(
-            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2001-02-03T04:05:06Z"}]}"#,
+            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2026-08-23T10:00:00Z"}]}"#,
         )
         .expect(1)
         .create();
@@ -1072,6 +1075,83 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     rename.assert();
     restore.assert();
     assert!(conflict.overwrote());
+}
+
+/// 出所の更新日時が読めないときは、**改名のあとに何も送らない**（#1835）。
+///
+/// 上書きの後始末は改名で日時を飛ばすが、戻すべき値が無いなら**現在時刻で埋めない**——
+/// 埋めると「出所と同じ日時になっている」ように見えて、実際は転送時刻を書き込んだだけになる
+/// （ストリーミング経路の「出所が日時を返さない場合も何もしない」と同じ規約）。無駄な PATCH が
+/// 1 本増える点でも損しかない。
+#[test]
+fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
+    let mut server = Server::new();
+    let _probe = gd_conflict_probe(&mut server);
+    // 比較材料の取得も更新日時の取得も、この 1 本の失敗に落ちる。
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(500)
+        .with_body(r#"{"error":{"message":"boom"}}"#)
+        .create();
+    let _listing = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["PARENT_ID"],
+            "name": "a.txt.nextfiler-replacing",
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+    let _placed = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2026-08-23T10:00:00Z"}]}"#,
+        )
+        .expect(1)
+        .create();
+    let _delete = server.mock("DELETE", "/files/9").with_status(204).create();
+    let rename = server
+        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+    let restore = server
+        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
+        .match_body(Matcher::Regex("modifiedTime".to_string()))
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed even without the source timestamp");
+
+    copy.assert();
+    rename.assert();
+    restore.assert();
 }
 
 /// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
@@ -1161,12 +1241,14 @@ fn move_items_overwrite_restores_the_modified_time_after_the_rename() {
         .with_body(r#"{"id":"10"}"#)
         .expect(1)
         .create();
-    // 転送後の一時名の実体。**移動なので id は出所と同じ**で、日時も運んできたそのもの。
+    // 転送後の一時名の実体。**移動なので id は出所と同じ**だが、日時は既に転送時刻へ飛んで
+    // いる——一時名での移動は `name` を同じ PATCH に載せる＝改名でもあるため（実測）。
+    // ここを読んで戻す実装では直らないことを、この値が固定する。
     let placed = server
         .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
         .with_status(200)
         .with_body(
-            r#"{"files":[{"id":"10","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2001-02-03T04:05:06Z"}]}"#,
+            r#"{"files":[{"id":"10","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2026-08-23T10:00:00Z"}]}"#,
         )
         .expect(1)
         .create();

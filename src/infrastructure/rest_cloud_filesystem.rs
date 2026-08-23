@@ -498,7 +498,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     self.provider
                         .copy_one(&http, src, dest, Some(&temp), modified)
                         .await?;
-                    self.commit_replace(&http, dest, &temp, &existing, &name)
+                    self.commit_replace(&http, dest, &temp, &existing, &name, modified)
                         .await?;
                 }
             }
@@ -566,10 +566,15 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
+                    // **運ぶ前に採る**（#1835）。移動そのものは日時を保つが、一時名での移動は
+                    // `move_one` が `name` を同じリクエストに載せる＝改名でもあるので、
+                    // 運び終えた時点でもう日時は飛んでいる。往復が増えるのは上書きのときだけで、
+                    // 宛先が日時を受け付ける provider に限られる。
+                    let modified = self.source_modified(&http, src).await;
                     self.provider
                         .move_one(&http, src, dest, Some(&temp))
                         .await?;
-                    self.commit_replace(&http, dest, &temp, &existing, &name)
+                    self.commit_replace(&http, dest, &temp, &existing, &name, modified)
                         .await?;
                 }
             }
@@ -693,6 +698,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         temp: &str,
         existing: &Path,
         name: &str,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let placed = self
             .provider
@@ -701,41 +707,51 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             .ok_or_else(|| AppError::PathNotFound(temp.to_string()))?;
         self.provider.delete_one(http, existing).await?;
         self.provider.rename(http, &placed.path, name).await?;
-        self.restore_modified_after_rename(http, &placed).await;
+        self.restore_modified_after_rename(http, &placed.path, modified)
+            .await;
         Ok(())
     }
 
-    /// 名前を据え直したあと、その項目の更新日時を**リネーム前の値へ戻す**（#1835）。
+    /// 名前を据え直したあと、その項目の更新日時を**出所の値へ戻す**（#1835）。
     ///
-    /// **リネームで更新日時が進む FS がある**（実測 2026-08-23: Google Drive の
-    /// `PATCH /files/{id}` に `name` だけを載せると `modifiedTime` が現在時刻になる）。上書きは
-    /// 「一時名で転送 → 既存を削除 → 目的の名前へ改名」の 3 手なので、**最後の改名が転送で
-    /// 揃えた日時を上書きしてしまう**——コピーでは `copy_one` に載せた出所の日時が、移動では
-    /// 運んできた実体自身の日時が飛ぶ。上書きだけ日時が転送時刻になるのは、利用者から見れば
+    /// **名前を変える PATCH で更新日時が進む FS がある**（実測 2026-08-23: Google Drive の
+    /// `PATCH /files/{id}` に `name` を載せると `modifiedTime` が現在時刻になる）。上書きは
+    /// 「一時名で転送 → 既存を削除 → 目的の名前へ改名」の 3 手なので、**改名が転送で揃えた
+    /// 日時を上書きしてしまう**。上書きのときだけ日時が転送時刻になるのは、利用者から見れば
     /// 「同じコピーなのに、宛先に同名が有るかどうかで結果が変わる」ことになる。
     ///
-    /// 戻す値は `find_existing` が既に返している [`FileItem::last_modified`]——**改名の直前に
-    /// 観測した、その実体自身の値**なので、コピーと移動のどちらでも正しく、往復も増えない
-    /// （出所をもう一度引く形にすると、移動では出所がもう無い）。
+    /// **`modified` は転送より前に採ったもの**でなければならない。「改名の直前に置かれている
+    /// 実体を観測すればよい」は**移動では成り立たない**——一時名での移動は `move_one` が
+    /// `name` を同じ PATCH に載せるので、**運び終えた時点でもう日時は飛んでいる**（実測: 実
+    /// アカウントで上書き移動が転送時刻になった。モックは自分が書いた日時を返すので、この
+    /// 食い違いは原理的に出ない）。移動そのものが日時を保つこと（親の付け替えだけの PATCH）と
+    /// 混同しないこと。
     ///
-    /// 適用の可否は [`CloudProvider::timestamp_change_support`] の 1 本だけで決め、失敗しても
-    /// 転送は成功として扱う（[`source_modified`](Self::source_modified) と同じ規則）。実体は
-    /// もう目的の名前で置かれており、日時が揃わないことを理由に「失敗しました」を出さない。
-    async fn restore_modified_after_rename(&self, http: &CloudHttp<'_>, placed: &FileItem) {
-        if self.provider.timestamp_change_support() == TimestampSupport::None {
-            return;
-        }
-        let Some(modified) = placed.last_modified else {
+    /// **能力の判定はここでは繰り返さない。** 渡ってくる `modified` は
+    /// [`source_modified`](Self::source_modified) が採った値だけで、そこが
+    /// [`CloudProvider::timestamp_change_support`] を見て `None` に潰している——同じ規則を
+    /// 2 か所へ書くと、片方だけ直した日に食い違う。ここでもう一度見る腕を足しても、
+    /// **到達しないので変異検証も素通りする**。
+    ///
+    /// 失敗しても転送は成功として扱う（`source_modified` と同じ規則）。実体はもう目的の名前で
+    /// 置かれており、日時が揃わないことを理由に「失敗しました」を出さない。
+    async fn restore_modified_after_rename(
+        &self,
+        http: &CloudHttp<'_>,
+        placed: &Path,
+        modified: Option<SystemTime>,
+    ) {
+        let Some(modified) = modified else {
             return;
         };
         if let Err(e) = self
             .provider
-            .update_modified_time(http, &placed.path, modified)
+            .update_modified_time(http, placed, modified)
             .await
         {
             log::warn!(
                 "rest_cloud: failed to restore the modified time of {} after renaming: {e:?}",
-                placed.path.display()
+                placed.display()
             );
         }
     }
