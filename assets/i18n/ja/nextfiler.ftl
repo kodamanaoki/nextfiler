@@ -1132,6 +1132,13 @@ settings-watch-debounce-label = 変更をまとめる時間（ミリ秒。空欄
 settings-watch-max-items-label = この項目数以上のフォルダーでは自動更新しない（空欄と 0 で制限なし）
 settings-watch-excludes-label = 監視しないフォルダー（1 行に 1 つ。* と ? が使えます。書いたフォルダーとその配下すべてが対象外になります）
 
+dialog-settings-category-startup = 起動
+settings-startup-label = 起動時に開く場所
+settings-startup-restore = 前回のセッションを復元する
+settings-startup-folder = 指定したフォルダーを開く
+settings-startup-home = ホームを開く
+settings-startup-browse = 参照...
+
 dialog-settings-category-file-operations = ファイル操作
 settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いです。設定を変えると、転送し終えたあとで運んだ項目のアクセス許可を書き換えます。効くのは同じドライブのローカルフォルダーどうしだけで、クラウドやネットワーク上の場所では無視されます。
 settings-file-operations-copy-acl-label = コピー先・複製先のアクセス権

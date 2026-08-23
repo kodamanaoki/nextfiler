@@ -714,12 +714,21 @@ impl MainWindowInitializer {
             crate::presentation::windows::main_window::app_message::AppMessage::SyncTree,
         );
 
-        // Set focus to ListView by default
-        if let Some(lv_ref) = &state.ui.pane_manager.panes[0].active_tab().list_view {
-            lv_ref.set_focus();
+        // 初期フォーカスは左ペインの**コンテンツビュー**へ。一覧を名指ししてはいけない——
+        // ホーム（`home://`, #681）で起動したとき（#1472 のホームモード、または前回ホームを
+        // 開いたまま終了したセッションの復元）に、隠れている一覧がフォーカスを持ち、ホームの
+        // 矢印／Enter／Space が効かなくなる。行き先の判断は `focus_content_view` が持つ。
+        //
+        // `FocusedPane` は「ツリーか、ペインのコンテンツか」の 2 択なので、ホームでも
+        // `ListView` のまま（`HVN_GOT_FOCUS` の扱いと同じ）。
+        if let Some(focused) =
+            crate::presentation::windows::window_state::LayoutController::focus_content_view(
+                state, 0,
+            )
+        {
             state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
-            state.ui.last_focused_hwnd = Some(lv_ref.get_handle());
+            state.ui.last_focused_hwnd = Some(focused);
         }
 
         Ok(())

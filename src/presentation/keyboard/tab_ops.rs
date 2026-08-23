@@ -254,9 +254,11 @@ pub unsafe fn activate_tab(
     // だけに任せると切り替えた瞬間に前のタブの見た目が残るため。
     crate::presentation::windows::window_state::HomeController::sync(state, window, pane_index);
     match focus {
-        TabFocus::ContentView => LayoutController::focus_content_view(state, pane_index),
+        TabFocus::ContentView => {
+            LayoutController::focus_content_view(state, pane_index);
+        }
         TabFocus::KeepUnlessHidden if hiding_the_focus => {
-            LayoutController::focus_content_view(state, pane_index)
+            LayoutController::focus_content_view(state, pane_index);
         }
         TabFocus::KeepUnlessHidden => {}
     }

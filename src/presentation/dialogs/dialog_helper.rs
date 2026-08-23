@@ -460,6 +460,44 @@ impl DialogHelper {
         };
         result == IDOK
     }
+
+    /// フォルダー選択ダイアログ（`IFileOpenDialog` + `FOS_PICKFOLDERS`）を出し、選ばれた
+    /// フォルダーのファイルシステムパスを返す。取り消し・失敗はいずれも `None`。
+    ///
+    /// 設定ダイアログの複数のパネル（登録フォルダー #1329 / 起動時に開く場所 #1472）が
+    /// 同じものを出すのでここへ寄せてある。`SIGDN_FILESYSPATH` を使うので、選ばれたのが
+    /// ライブラリや「PC」のような**実体のない項目**なら取得に失敗して `None` になる
+    /// ——入力欄へ疑似パスが入り込まない側へ倒れる。
+    pub fn browse_for_folder(parent: HWND) -> Option<String> {
+        use crate::infrastructure::com_scope::ComScope;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+        use windows::Win32::UI::Shell::{
+            FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        };
+        unsafe {
+            let _com = ComScope::new();
+            (|| -> Option<String> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+                let _ = dialog.SetOptions(FOS_PICKFOLDERS);
+                match dialog.Show(Some(parent)) {
+                    Ok(()) => {
+                        let item = dialog.GetResult().ok()?;
+                        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                        let mut len = 0;
+                        while *pwstr.0.add(len) != 0 {
+                            len += 1;
+                        }
+                        let slice = std::slice::from_raw_parts(pwstr.0, len);
+                        let result = String::from_utf16_lossy(slice).to_string();
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                        Some(result)
+                    }
+                    Err(_) => None,
+                }
+            })()
+        }
+    }
 }
 
 #[cfg(test)]

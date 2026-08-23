@@ -33,12 +33,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{NMHDR, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE,
+    GWLP_USERDATA, GetDlgCtrlID, GetParent, GetWindowLongPtrW, GetWindowLongW, HMENU, IDC_ARROW,
+    LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VSCROLL,
+    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -330,9 +331,16 @@ impl HomeView {
     ///
     /// 非表示のうちは何もしない。`SetFocus` は隠れたウィンドウにも通るため、ホームを
     /// 表示していないのに呼ぶと**見えないビューが矢印キーを食う**。
+    ///
+    /// 見るのは**このビュー自身の** `WS_VISIBLE` で、`IsWindowVisible`（祖先まで辿る）では
+    /// ない。祖先を含めると、メインウィンドウが `ShowWindow` される前＝`WM_CREATE` 内の
+    /// 初期フォーカス設定でも「非表示」と答えてしまい、ホームで起動したときにフォーカスが
+    /// 隠れた一覧に残る（#1472）。ここで防ぎたいのは
+    /// [`set_visible(false)`](Self::set_visible) で自分が引っ込んでいる場合だけである。
     pub fn set_focus(&self) {
         unsafe {
-            if IsWindowVisible(self.handle).as_bool() {
+            let style = GetWindowLongW(self.handle, GWL_STYLE) as u32;
+            if style & WS_VISIBLE.0 != 0 {
                 let _ = SetFocus(Some(self.handle));
             }
         }
@@ -385,5 +393,70 @@ impl Drop for HomeView {
         // 2 ペインの切り替えのたびに `HomeView` が作り直されるので、捨てないと `HFONT` が
         // 積み上がる。二重解放にはならない — `release_fonts` は捨てたスロットを無効化する。
         self.state.release_fonts();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CLIPCHILDREN, WS_POPUP};
+
+    /// 親を `ShowWindow` していない検証用ウィンドウ。**起動時（`WM_CREATE` 内）と同じ状態**で、
+    /// ここが `set_focus` の可視判定の分かれ目になる。
+    fn hidden_parent() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                windows::core::PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない")
+    }
+
+    /// #1472: 親がまだ表示されていなくても、ホームビュー自身が表示中ならフォーカスを取る。
+    ///
+    /// 起動時の初期フォーカスは `WM_CREATE` の中で決まり、その時点でメインウィンドウは
+    /// まだ `ShowWindow` されていない。`IsWindowVisible`（祖先まで辿る）で判定していると
+    /// ここが必ず偽になり、ホームで起動したときにフォーカスが隠れた一覧に残る。
+    #[test]
+    fn takes_focus_while_visible_even_before_the_parent_is_shown() {
+        let parent = hidden_parent();
+        let view = HomeView::new(parent, 1, &Theme::new(&None)).expect("ホームビューを作れない");
+        view.set_visible(true);
+
+        view.set_focus();
+
+        assert_eq!(unsafe { GetFocus() }, view.handle());
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    /// #681: 引っ込んでいるあいだはフォーカスを取らない。`SetFocus` は隠れたウィンドウにも
+    /// 通るので、ここが抜けると**見えないビューが矢印キーを食う**。
+    #[test]
+    fn refuses_focus_while_hidden() {
+        let parent = hidden_parent();
+        let view = HomeView::new(parent, 1, &Theme::new(&None)).expect("ホームビューを作れない");
+        view.set_visible(false);
+
+        let before = unsafe { GetFocus() };
+        view.set_focus();
+
+        assert_eq!(unsafe { GetFocus() }, before);
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
     }
 }

@@ -86,6 +86,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
 | `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
 | `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
+| `startup_location` | `Option<String>` | `None` | 起動時に開く場所（`"restore"` = 前回のセッションを復元 / `"folder"` = `startup_folder` / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"restore"` 扱い。詳細は [1.19](#119-起動時に開く場所startup_location--startup_folder) |
+| `startup_folder` | `Option<String>` | `None` | `startup_location = "folder"` のときに開く場所。詳細は [1.19](#119-起動時に開く場所startup_location--startup_folder) |
 
 #### ThemeConfig
 
@@ -853,6 +855,54 @@ move_acl = "reinherit"
 
 ---
 
+### 1.19 起動時に開く場所（startup_location / startup_folder）
+
+起動したときにどこを開くか（#1472）。どちらのキーも無い設定ファイルは既定
+（前回のセッションを復元する＝**現行挙動**）として扱います。`[window]` セクションに置くのは、
+この設定が効く／殺す対象（`left_tabs` / `left_pane_path` / `is_dual_pane`）と、同じ形の
+「場所の方針」である `new_tab_location` がそこにあるためです。
+
+| 値 | 開く場所 |
+| --- | --- |
+| `"restore"`（既定） | 前回終了時のペイン / タブをそのまま復元する（#1472 以前からの挙動） |
+| `"folder"` | `startup_folder` をタブ 1 枚で開く |
+| `"home"` | ホーム画面（`home://`）をタブ 1 枚で開く |
+
+```toml
+[window]
+startup_location = "folder"
+startup_folder = "D:\\work"
+```
+
+- **未知の綴りは既定（復元）へ倒します**（`new_tab_location` #1261 と同じ規約）。enum ではなく
+  文字列で持つのは、打ち間違いで**設定ファイル全体が既定へ落ちない**ようにするためです
+  （`ConfigRepository::load` はデシリアライズ失敗を全体のフォールバックとして扱う）。
+- **`"folder"` なのに `startup_folder` が未設定 / 空白だけのときも復元へ倒します。** 行き先の
+  無い「固定フォルダー」は起動のたびに `C:\` を開くだけで、利用者が選んだ意味を持ちません。
+  この判断は `AppConfig::startup_location()` 1 か所が持ち、消費側は成立している組み合わせしか
+  受け取りません。
+- 固定フォルダー・ホームは**左右のペインとも同じ場所**をタブ 1 枚で開きます。2 画面分割
+  （`is_dual_pane`）とツリー・バーの表示状態はレイアウトなので、モードに関わらず復元します。
+- 固定フォルダーが**実在しない**ときは `C:\` を開きます（復元パスが実在しないときと同じ）。
+  実在の確認に `Path::exists()` は使いません（到達できないネットワークパスで起動が数十秒
+  固まる。#1198）。`drives://` や `tag://{id}` のような疑似パスはファイルシステム上の実体を
+  持たないので、この足切りを通しません。
+- 固定フォルダーが**書庫**を指していれば、その中身のルートを開きます（アドレスバーと同じ
+  #1212 の規則）。`foo.zip` という名前のディレクトリは書庫にしません（判定は拡張子ではなく
+  実体）。
+- **セッションの保存はモードに関わらず行います。** 復元モードへ戻したときに、直前の
+  セッションから続けられるようにするためです。
+- 起動引数（`argv` / IPC）で場所を渡された起動では、この設定で開いたあとにその場所へ移動
+  します（`IpcCommand` はウィンドウ生成後に処理されるため）。
+- 設定ダイアログの「一般 > 起動」にラジオボタンとフォルダーの入力欄があります。入力欄と
+  「参照...」は**固定フォルダーを選んでいる間だけ**有効です。
+
+実装: `src/presentation/windows/window_state/startup_tabs.rs`（モードからタブ列を決める判断と
+書庫の解釈）・`src/presentation/windows/window_state/initialization.rs`（ペインの構築）・
+`src/presentation/dialogs/settings_dialog/category/panel_startup.rs`。
+
+---
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -1074,7 +1124,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 18 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 19 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -1082,21 +1132,22 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 一般 (idx=0)
   ├── 言語 (idx=1)
   ├── 表示 (idx=2)
-  ├── ファイル操作 (idx=3)
-  ├── ビューアー (idx=4)
-  ├── ユーザーコマンド (idx=5)
-  ├── 自動更新 (idx=6)
-  ├── アイコン (idx=7)
-  └── migemo (idx=8)
-外観 (idx=9)
-  ├── テーマ (idx=10)
-  └── フォント (idx=11)
-登録フォルダー (idx=12)
-クラウド (idx=13)
-  ├── 全般 (idx=14)
-  ├── Google Drive (idx=15)
-  └── Box (idx=16)
-書き出しと読み込み (idx=17)
+  ├── 起動 (idx=3)
+  ├── ファイル操作 (idx=4)
+  ├── ビューアー (idx=5)
+  ├── ユーザーコマンド (idx=6)
+  ├── 自動更新 (idx=7)
+  ├── アイコン (idx=8)
+  └── migemo (idx=9)
+外観 (idx=10)
+  ├── テーマ (idx=11)
+  └── フォント (idx=12)
+登録フォルダー (idx=13)
+クラウド (idx=14)
+  ├── 全般 (idx=15)
+  ├── Google Drive (idx=16)
+  └── Box (idx=17)
+書き出しと読み込み (idx=18)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -1160,21 +1211,22 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 一般 (0) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 5 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
-| ファイル操作 (3) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
-| ビューアー (4) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
-| ユーザーコマンド (5) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| 自動更新 (6) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
-| アイコン (7) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (8) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (9) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (10) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (11) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (12) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (13) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (14) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (15) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
-| Box (16) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (17) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 起動 (3) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
+| ファイル操作 (4) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
+| ビューアー (5) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
+| ユーザーコマンド (6) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| 自動更新 (7) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| アイコン (8) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (9) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (10) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (11) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (12) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (13) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (14) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (15) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (16) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Box (17) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (18) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

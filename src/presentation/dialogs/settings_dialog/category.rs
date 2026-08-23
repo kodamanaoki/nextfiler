@@ -43,6 +43,7 @@ pub mod panel_icons;
 pub mod panel_language;
 pub mod panel_migemo;
 pub mod panel_settings_transfer;
+pub mod panel_startup;
 pub mod panel_theme;
 pub mod panel_user_commands;
 pub mod panel_viewer;
@@ -110,6 +111,17 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_display::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 起動（#1472）。起動時にどこを開くか。「表示」の隣に置くのは、窓の見え方の次に来るのが
+    // 「開いた瞬間どこに居るか」だから。「表示」パネルへ足さないのは、あちらが一覧・ペインの
+    // 見せ方の設定で埋まっており、起動時の挙動は別の話題になるため。
+    CategorySpec {
+        id: "startup",
+        i18n_key: "dialog-settings-category-startup",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_startup::create(hwnd, font, dpi, deps.config)
         }),
     },
     // ファイル操作（#1583）。コピー / 移動でのアクセス権（ACL）の扱い。「表示」の隣に置くのは、
