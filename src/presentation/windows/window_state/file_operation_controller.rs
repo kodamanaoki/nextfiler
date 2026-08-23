@@ -13,21 +13,37 @@ use crate::presentation::windows::file_operation_notifier::{CompletePayload, Pro
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::HWND;
 
-/// 設定から解いた「転送後のアクセス権の調整」（#1583）。コピー用と移動用の 2 つ。
+/// 設定から解いた「転送の振る舞い」（#1583 / #1486）。
 ///
 /// **投入の直前に 1 回だけ引く**。前向きの転送（[`operations`]）と Redo（[`UndoController`]）が
-/// 同じこの 1 本を通るので、片方だけが古い設定や違う倒し方を使うことがない。Undo の戻し転送は
-/// ここを通らない——あちらは設定ではなく、前向きのときに控えたスナップショットに従う。
-pub(super) fn transfer_acl_actions(
-    state: &WindowState,
-) -> (crate::domain::acl::AclAction, crate::domain::acl::AclAction) {
+/// 同じこの 1 本を通るので、片方だけが古い設定や違う倒し方を使うことがない。Undo の戻し転送で
+/// アクセス権はここを通らない——あちらは設定ではなく、前向きのときに控えたスナップショットに
+/// 従う。フォルダーの更新日時にスナップショットは無く、戻し転送でも設定どおりに振る舞う。
+///
+/// 項目を足すときも**設定を読む場所はこの 1 か所**にする。読む場所を増やすと、同じ操作の
+/// 途中で 2 つの世代の設定が混ざる。
+pub(super) struct TransferPolicy {
+    /// コピー / 複製先のアクセス権の調整（#1583）。
+    pub(super) copy_acl: crate::domain::acl::AclAction,
+    /// 移動先のアクセス権の調整（#1583）。
+    pub(super) move_acl: crate::domain::acl::AclAction,
+    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。
+    pub(super) preserve_dir_timestamps: bool,
+}
+
+/// 設定から [`TransferPolicy`] を解く。規約は同型のドキュメントを参照。
+pub(super) fn transfer_policy(state: &WindowState) -> TransferPolicy {
     let config = state
         .services
         .config_repository
         .as_ref()
         .map(|repo| repo.load())
         .unwrap_or_default();
-    (config.copy_acl_action(), config.move_acl_action())
+    TransferPolicy {
+        copy_acl: config.copy_acl_action(),
+        move_acl: config.move_acl_action(),
+        preserve_dir_timestamps: config.preserve_dir_timestamps(),
+    }
 }
 
 pub struct FileOperationController;

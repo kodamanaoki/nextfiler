@@ -16,6 +16,7 @@ use std::thread;
 
 use crate::infrastructure::com_scope::ComScope;
 
+mod dir_timestamps;
 mod jobs;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
@@ -975,6 +976,9 @@ impl JobManager {
     /// 渡す——ジョブ層は `AppConfig` を持たないし、綴りの解釈は
     /// [`AppConfig::copy_acl_action`](crate::domain::config::AppConfig::copy_acl_action) が
     /// 1 か所で持つ。
+    ///
+    /// `preserve_dir_timestamps` は作られたフォルダーの更新日時を出所へ揃えるか（#1486）。
+    /// `acl` と同じく設定から解いた値を投入元が渡す。
     pub fn request_copy_items(
         &self,
         items: Vec<TransferSource>,
@@ -982,6 +986,7 @@ impl JobManager {
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
         acl: crate::domain::acl::AclAction,
+        preserve_dir_timestamps: bool,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
@@ -992,6 +997,7 @@ impl JobManager {
             dest_fs,
             hwnd: hwnd.map(|h| h.0),
             acl,
+            preserve_dir_timestamps,
         })))
     }
 
@@ -999,6 +1005,10 @@ impl JobManager {
     ///
     /// `acl` は前向きの移動なら設定から解いた値、Undo の戻し転送なら
     /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore)。
+    ///
+    /// `preserve_dir_timestamps` の規約は [`request_copy_items`](Self::request_copy_items) と
+    /// 同じ。同一ボリュームの移動は OS が日時ごと付け替える（実測済み）ので、そこでは同じ値を
+    /// 書き直すだけの no-op になる。
     pub fn request_move_items(
         &self,
         items: Vec<TransferSource>,
@@ -1006,6 +1016,7 @@ impl JobManager {
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
         acl: crate::domain::acl::AclAction,
+        preserve_dir_timestamps: bool,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
@@ -1016,6 +1027,7 @@ impl JobManager {
             dest_fs,
             hwnd: hwnd.map(|h| h.0),
             acl,
+            preserve_dir_timestamps,
         })))
     }
 
@@ -1556,6 +1568,9 @@ struct CrossFsCtx<'a> {
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
     /// トップレベル項目の総数（進捗表示用）。
     total_items: usize,
+    /// 作ったフォルダーの更新日時を出所へ揃えるか（#1486）。設定から解いた値をジョブが運ぶ。
+    /// 宛先 FS が日時の書き換えを受け付けない場合はここが `true` でも何も起きない。
+    preserve_dir_timestamps: bool,
 }
 
 impl CrossFsCtx<'_> {
@@ -1623,6 +1638,10 @@ fn copy_one_item(
         vec![(top_src.to_path_buf(), dest_dir.to_path_buf())];
     // キューの最初の 1 件がトップレベル項目自身。以降は配下。
     let mut is_root = true;
+    // 作ったフォルダーの `(実宛先, 出所の更新日時)`（#1486）。**親が必ず子より先**に並ぶ
+    // （子はその親を作った後にキューへ積まれるため）。適用はこのループを抜けてから——
+    // フォルダーの更新日時は子を書き込んだ時点で進むので、作った直後に設定しても消える。
+    let mut dir_times: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
 
     while let Some((src_path, current_dest_dir)) = copy_queue.pop() {
         if ctx.is_cancelled() {
@@ -1645,6 +1664,14 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(created_dir.clone());
+            }
+
+            // 出所の更新日時を控える（#1486）。`create_dir` の戻り値＝実パス / 実 id なので、
+            // ID ベース FS（`gdrive://{id}`）でも後から指し直せる唯一の値。
+            if ctx.preserve_dir_timestamps
+                && let Some(modified) = item.last_modified
+            {
+                dir_times.push((created_dir.clone(), modified));
             }
 
             // list inner (skip parent-dir ".." entries to avoid infinite recursion)
@@ -1810,6 +1837,11 @@ fn copy_one_item(
         is_root = false;
     }
 
+    // 配下を全部書き終えた**後**にフォルダーの更新日時を戻す（#1486）。トップレベル項目 1 件の
+    // ツリーはここで完結しているので、この位置なら以降の書き込みに日時を上書きされない
+    // （次のトップレベル項目は別のフォルダーへ書くため、既に運び終えたこの木には触らない）。
+    dir_timestamps::apply(ctx.dest_fs, &dir_times);
+
     // ループを完走したらコピー成功。root_dest は通常必ず設定されている
     // （空入力でない限り最初の 1 件で設定される）。安全側で合成パスへフォールバック。
     let dest = root_dest.unwrap_or_else(|| {
@@ -1831,6 +1863,10 @@ fn copy_one_item(
 /// トップレベル項目ごとに結果（`ItemOutcome`）を `Vec` へ記録して返す。途中でエラーが発生した
 /// 場合でも、そこまでに成功/スキップした項目の結果は残したまま `Err` を返す（fail-fast）。
 /// 呼び出し側（`MoveJob`）はこの結果を使って「コピー成功項目のみ」削除する。
+///
+/// `preserve_dir_timestamps` は作ったフォルダーの更新日時を出所へ揃えるか（#1486）。設定から
+/// 解いた値をジョブが運ぶ。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -1839,6 +1875,7 @@ pub(crate) fn cross_fs_copy_items(
     progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     conflict: &mut ConflictResolver,
+    preserve_dir_timestamps: bool,
 ) -> (Vec<ItemOutcome>, Result<(), AppError>) {
     let mut outcomes = Vec::with_capacity(srcs.len());
 
@@ -1859,6 +1896,7 @@ pub(crate) fn cross_fs_copy_items(
         progress_callback,
         cancellation_token,
         total_items: srcs.len(),
+        preserve_dir_timestamps,
     };
 
     let mut processed_items = 0;

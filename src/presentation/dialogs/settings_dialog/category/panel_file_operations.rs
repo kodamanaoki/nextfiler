@@ -1,4 +1,5 @@
-//! 「一般 > ファイル操作」パネル（#1583）。コピー / 移動でのアクセス権（ACL）の扱いを選ぶ。
+//! 「一般 > ファイル操作」パネル（#1583 / #1486）。コピー / 移動でのアクセス権（ACL）の扱いと、
+//! フォルダーの更新日時を保持するかどうかを選ぶ。
 //!
 //! 選択肢は並び順ではなく [`CopyAclChoice`] / [`MoveAclChoice`] が単一ソースで、表示名は
 //! 型そのものから `match` で引き、保存値は `as_config_str` が書く——並び順と綴りを別々に
@@ -6,8 +7,10 @@
 //! 「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る
 //! （アイコンパネル #1374 で実際に素通りした形）。
 //!
-//! どちらも**既定は現行挙動**。どちらの選択にも事故の方向があるので、利用者が選んだときだけ
-//! 権限を書き換える（[`crate::domain::acl`] のドキュメント参照）。
+//! **どれも既定は現行挙動**。アクセス権はどちらの選択にも事故の方向があるので、利用者が
+//! 選んだときだけ書き換える（[`crate::domain::acl`] のドキュメント参照）。フォルダーの
+//! 更新日時（#1486）も、既にあるフォルダーへ混ぜて運ぶと宛先フォルダー自身の日時まで出所の
+//! ものになるため、同じくオプトインにしてある。
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -28,11 +31,20 @@ pub const ID_FILEOPS_COPY_LABEL: i32 = 1601;
 pub const ID_FILEOPS_COPY_COMBO: i32 = 1602;
 pub const ID_FILEOPS_MOVE_LABEL: i32 = 1603;
 pub const ID_FILEOPS_MOVE_COMBO: i32 = 1604;
+pub const ID_FILEOPS_DIR_TIMES_CHECK: i32 = 1605;
+pub const ID_FILEOPS_DIR_TIMES_DESC: i32 = 1606;
 
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
+// `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
+// ここで定義する（値は winuser.h）。
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BM_SETCHECK: u32 = 0x00F1;
+const BM_GETCHECK: u32 = 0x00F0;
+const BST_CHECKED: usize = 1;
+const BST_UNCHECKED: usize = 0;
 
 /// コピー側コンボの並び（**単一ソース**）。
 const COPY_CHOICES: [CopyAclChoice; 2] = [CopyAclChoice::Inherit, CopyAclChoice::Preserve];
@@ -64,13 +76,23 @@ const COPY_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 20);
 const COPY_COMBO: (i32, i32, i32, i32) = (16, 142, 460, 200);
 const MOVE_LABEL: (i32, i32, i32, i32) = (16, 174, 460, 20);
 const MOVE_COMBO: (i32, i32, i32, i32) = (16, 196, 460, 200);
+// フォルダーの更新日時（#1486）。コンボの閉じた高さぶんを空けた下に置く。チェックボックスの
+// ラベルは 1 行（ja で全角 22 文字＝幅 460 に収まる）。
+//
+// 説明は **7 行ぶん**。幅 442 は全角およそ 27 文字で、ja の文面は実測 5 行・en はそれより
+// 長い。最初 3 行ぶんで作ったところ実機で 4 行目以降が切れた（上の説明ラベルと同じ見積もり
+// 誤り）ので、en のぶんと 1 行の余裕まで含めて取ってある。STATIC は余った高さを描かない。
+const DIR_TIMES: (i32, i32, i32, i32) = (16, 232, 460, 20);
+const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 254, 442, 140);
 
-const ALL_IDS: [i32; 5] = [
+const ALL_IDS: [i32; 7] = [
     ID_FILEOPS_DESC_LABEL,
     ID_FILEOPS_COPY_LABEL,
     ID_FILEOPS_COPY_COMBO,
     ID_FILEOPS_MOVE_LABEL,
     ID_FILEOPS_MOVE_COMBO,
+    ID_FILEOPS_DIR_TIMES_CHECK,
+    ID_FILEOPS_DIR_TIMES_DESC,
 ];
 
 /// ファイル操作カテゴリのパネル。
@@ -78,6 +100,7 @@ pub struct FileOperationsPanel {
     container: HWND,
     copy: HWND,
     r#move: HWND,
+    dir_times: HWND,
 }
 
 /// 保存済みの綴りをコンボの選択 index にする。未知の文字列は既定へ倒れる
@@ -131,6 +154,14 @@ fn make_combo(
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), Some(LPARAM(0)));
     }
     Ok(combo)
+}
+
+/// チェックボックスが入っているか。
+fn is_checked(ctrl: HWND) -> bool {
+    // SAFETY: `ctrl` はこのパネルが保持する有効なチェックボックス。
+    let state =
+        unsafe { SendMessageW(ctrl, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
+    state == BST_CHECKED
 }
 
 /// コンボの選択 index を選択肢へ戻す。範囲外（未選択の -1 を含む）は既定へ倒す。
@@ -189,12 +220,45 @@ pub fn create(
         move_index(file_operations.move_acl.as_deref()),
     )?;
 
+    let dir_times = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!(
+            "settings-file-operations-preserve-dir-timestamps"
+        ))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX))
+        .rect(DIR_TIMES.0, DIR_TIMES.1, DIR_TIMES.2, DIR_TIMES.3)
+        .id(ID_FILEOPS_DIR_TIMES_CHECK)
+        .build()?;
+    // SAFETY: `dir_times` は直前に作った有効なチェックボックス。
+    unsafe {
+        let check = if file_operations.preserve_dir_timestamps.unwrap_or(false) {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(dir_times, BM_SETCHECK, Some(WPARAM(check)), Some(LPARAM(0)));
+    }
+
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!(
+            "settings-file-operations-preserve-dir-timestamps-description"
+        ))
+        .rect(
+            DIR_TIMES_DESC.0,
+            DIR_TIMES_DESC.1,
+            DIR_TIMES_DESC.2,
+            DIR_TIMES_DESC.3,
+        )
+        .id(ID_FILEOPS_DIR_TIMES_DESC)
+        .build()?;
+
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
     Ok(Box::new(FileOperationsPanel {
         container: parent,
         copy,
         r#move,
+        dir_times,
     }))
 }
 
@@ -216,6 +280,7 @@ impl SettingsPanel for FileOperationsPanel {
                 .as_config_str()
                 .to_string(),
         );
+        file_operations.preserve_dir_timestamps = Some(is_checked(self.dir_times));
         config.file_operations = Some(file_operations);
     }
 
@@ -239,6 +304,7 @@ impl SettingsPanel for FileOperationsPanel {
                 (ID_FILEOPS_DESC_LABEL, DESC),
                 (ID_FILEOPS_COPY_LABEL, COPY_LABEL),
                 (ID_FILEOPS_MOVE_LABEL, MOVE_LABEL),
+                (ID_FILEOPS_DIR_TIMES_DESC, DIR_TIMES_DESC),
             ] {
                 if let Ok(ctrl) = GetDlgItem(Some(self.container), id) {
                     place(ctrl, rect);
@@ -247,6 +313,7 @@ impl SettingsPanel for FileOperationsPanel {
         }
         place(self.copy, COPY_COMBO);
         place(self.r#move, MOVE_COMBO);
+        place(self.dir_times, DIR_TIMES);
     }
 
     fn apply_font(&self, font: HFONT) {
@@ -299,6 +366,7 @@ mod tests {
         let saved = FileOperationsConfig {
             copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
             move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
+            preserve_dir_timestamps: None,
         };
         assert_eq!(copy_index(saved.copy_acl.as_deref()), 1);
         assert_eq!(move_index(saved.move_acl.as_deref()), 1);

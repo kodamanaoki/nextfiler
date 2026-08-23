@@ -265,6 +265,7 @@ fn copy_places_items_under_their_own_location() {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(
             &[
                 ("C:\\proj\\src\\a\\x.rs", "src\\a"),
@@ -300,6 +301,7 @@ fn copy_places_items_without_a_location_directly_under_the_destination() {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(
             &[
                 ("C:\\proj\\readme.md", ""),
@@ -343,6 +345,7 @@ fn move_places_items_under_their_own_location() {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = MoveJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(
             &[
                 ("C:\\proj\\src\\a\\x.rs", "src\\a"),
@@ -382,6 +385,7 @@ fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(
             &[
                 ("C:\\proj\\src\\a\\x.rs", "src\\a"),
@@ -434,6 +438,7 @@ fn a_transfer_across_two_filesystems_stays_irreversible() {
     items.extend(srcs(&[("C:\\other\\y.rs", "src\\a")], &other_dyn));
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items,
         dest: PathBuf::from("D:\\out"),
         dest_fs: one_dyn.clone(),
@@ -454,6 +459,7 @@ fn transfer_without_rel_dirs_is_unchanged() {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
         acl: Default::default(),
+        preserve_dir_timestamps: false,
         items: srcs(&[("C:\\proj\\a.txt", ""), ("C:\\proj\\b.txt", "")], &fs_dyn),
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),

@@ -53,7 +53,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
 | `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）。詳細は [1.13](#113-即時フィルターfilter) |
 | `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
-| `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動でのアクセス権（ACL）の扱い。詳細は [1.18](#118-ファイル操作でのアクセス権file_operations) |
+| `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
 | `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
 | `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
 
@@ -815,20 +815,22 @@ blank_double_click_go_up = true
 振り分け）・`src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
 判定と「上へ」の呼び出し）。
 
-### 1.18 ファイル操作でのアクセス権（file_operations）
+### 1.18 コピー / 移動の振る舞い（file_operations）
 
-コピー / 移動でアクセス権（NTFS の DACL）をどう扱うか（#1583）。セクションごと無い設定ファイルは
-どちらも既定（Windows の既定のまま＝**現行挙動**）として扱います。
+コピー / 移動でアクセス権（NTFS の DACL）をどう扱うか（#1583）と、フォルダーの更新日時を
+保持するか（#1486）。セクションごと無い設定ファイルは**どれも既定＝現行挙動**として扱います。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `copy_acl` | `Option<String>` | コピー / 複製先のアクセス権。`"inherit"`（既定）＝宛先フォルダーからの継承だけ / `"preserve"`＝コピー元の明示 ACE と継承の遮断を持ち込む |
 | `move_acl` | `Option<String>` | 移動先のアクセス権。`"keep"`（既定）＝運ばれてきた明示 ACE と遮断をそのまま / `"reinherit"`＝遮断を解除し明示 ACE を落として移動先の継承へ揃える |
+| `preserve_dir_timestamps` | `Option<bool>` | 運んだフォルダーの**更新日時**を出所と同じ日時へ戻すか。`None`/未設定と `false` は無効（既定・現行挙動＝中身を書き込んだ時刻になる） |
 
 ```toml
 [file_operations]
 copy_acl = "preserve"
 move_acl = "reinherit"
+preserve_dir_timestamps = true
 ```
 
 - **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の
@@ -849,8 +851,38 @@ move_acl = "reinherit"
   1 回目から効きます（`navigation` と同じ規約）。設定ダイアログの「ファイル操作」に 2 つの
   コンボボックスがあります。
 
+#### `preserve_dir_timestamps`（#1486）
+
+- **戻すのは更新日時だけ。** 作成日時・アクセス日時には触れません。ファイルが現に保持している
+  のが更新日時だけで（実測: ローカル → ローカルのコピーではファイルの作成日時も転送時刻になり、
+  ボリューム跨ぎの移動では OS が作成日時を保持する）、フォルダーをファイルと同じ扱いへ揃える
+  のがこの設定の意味だからです。
+- **書き戻すのは配下を全部書き終えた後。** フォルダーの更新日時は子を書き込んだ時点で進むので、
+  作った直後に設定しても消えます。シェル任せの転送でも同じで、`IFileOperationProgressSink` の
+  `PostCopyItem` は親 → 子 → 孫の順に届きます（親の Post は子を書く前に発火する）。
+- **既定はオフ。** 既にあるフォルダーへ混ぜて運ぶと、**宛先フォルダー自身の更新日時も出所の値で
+  上書き**されます。ACL と同じく、利用者が選んだときだけ書き換えます。
+- **同じボリュームの移動はもともと保たれます**（OS が日時ごと付け替える。実測済み）。この設定が
+  効くのはコピーと、ボリューム / FS を跨ぐ移動です。
+- **クラウド / 接続先はベストエフォート。** 宛先 FS の
+  `WritableFileSystem::timestamp_change_support()` が `None` 以外を返す場合だけ書き戻します
+  （Google Drive は `ModifiedOnly`）。書き戻しに失敗しても**転送そのものは失敗させません**
+  （バイトはもう運び終わっており、日時が揃わないことを「コピーに失敗しました」と呼ぶのは事実に
+  反する）。失敗は warn ログに残ります。
+- **reparse point（ジャンクション / シンボリックリンク）の配下は対象外。** 出所の走査が
+  #1516 と同じ規則でリンクへ降りないため、シェルがリンク先の実体を複製して作った宛先フォルダーは
+  転送時刻のままになります。
+- **[複製](commands.md#複製)と[フォルダー同期](commands.md#フォルダーの同期)には効きません。**
+  複製は `duplicate_item` という別経路で、同期は自前の確認フローを持つ別の操作です。
+- 収集の経路は宛先 FS の性質で 2 つに分かれます。クロス FS のストリーミングコピーは
+  `create_dir` の戻り値（ID ベース FS では実 id）をその場で控えるので追加の列挙が要りません。
+  シェル任せ / サーバーサイドのネイティブ転送は途中経過を覗けないため、**転送前に**出所ツリーを
+  走査して相対セグメント列を採ります（移動では運び終えた時点で出所が消えているため）。相対
+  セグメント列で子を指せない ID ベース宛先では、ネイティブ経路の書き戻しは行いません。
+
 実装: `src/domain/acl.rs`（綴りの解釈と指示の型）・`src/infrastructure/local_filesystem/acl.rs`
-（DACL の読み書き）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
+（DACL の読み書き）・`src/application/job_manager/dir_timestamps.rs`（フォルダー日時の採取と
+書き戻し）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
 `src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs`。
 
 ---
@@ -1212,7 +1244,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 5 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
 | 起動 (3) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
-| ファイル操作 (4) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
+| ファイル操作 (4) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す）+ 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス | `file_operations.copy_acl` / `file_operations.move_acl` / `file_operations.preserve_dir_timestamps` |
 | ビューアー (5) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
 | ユーザーコマンド (6) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 自動更新 (7) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |

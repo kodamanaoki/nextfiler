@@ -27,6 +27,7 @@ fn run_mock_copy(
         &|_| {},
         None,
         &mut conflict,
+        false,
     );
     result
 }
@@ -206,6 +207,7 @@ fn test_cross_fs_copy_cancellation_with_mock() {
         &|_| {},
         Some(&token),
         &mut conflict,
+        false,
     );
 
     assert!(
@@ -248,6 +250,7 @@ fn test_cross_fs_copy_per_file_progress() {
         &callback,
         None,
         &mut conflict,
+        false,
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 

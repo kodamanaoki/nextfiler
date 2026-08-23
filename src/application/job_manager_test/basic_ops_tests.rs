@@ -278,6 +278,7 @@ fn test_request_copy_items() {
         fs.clone(),
         None,
         Default::default(),
+        false,
     );
 
     notifier.wait_for_completion(file_op::COPY_ITEMS);
@@ -316,6 +317,7 @@ fn test_request_move_items() {
         fs.clone(),
         None,
         Default::default(),
+        false,
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
@@ -943,6 +945,7 @@ fn test_request_empty_lists_no_call() {
                 fs.clone(),
                 None,
                 Default::default(),
+                false,
             )
             .is_none()
     );
@@ -954,6 +957,7 @@ fn test_request_empty_lists_no_call() {
                 fs.clone(),
                 None,
                 Default::default(),
+                false,
             )
             .is_none()
     );
@@ -1113,6 +1117,7 @@ fn test_error_notification_op_types_for_critical_ops() {
         fs.clone(),
         None,
         Default::default(),
+        false,
     );
 
     // Move error
@@ -1122,6 +1127,7 @@ fn test_error_notification_op_types_for_critical_ops() {
         fs.clone(),
         None,
         Default::default(),
+        false,
     );
 
     // 3 ジョブとも既定の Exclusive レーン（直列キュー）なので、投入順に完了する。

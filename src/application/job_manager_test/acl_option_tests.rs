@@ -221,6 +221,7 @@ fn run(
             dest_fs: fs.clone(),
             hwnd: None,
             acl: action,
+            preserve_dir_timestamps: false,
         }
         .execute(&ctx)
     } else {
@@ -230,6 +231,7 @@ fn run(
             dest_fs: fs.clone(),
             hwnd: None,
             acl: action,
+            preserve_dir_timestamps: false,
         }
         .execute(&ctx)
     };

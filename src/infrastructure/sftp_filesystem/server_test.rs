@@ -855,6 +855,7 @@ fn test_cross_fs_copy_local_to_sftp() {
         &progress,
         None,
         &mut conflict,
+        false,
     );
     result.expect("cross-fs copy local -> sftp should succeed");
     assert_eq!(outcomes.len(), 1);
