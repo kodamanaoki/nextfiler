@@ -253,8 +253,64 @@ mod helpers {
         collect_source_dir_times, dest_accepts_dir_times, dest_addressable_by_path,
         resolve_dest_paths,
     };
-    use crate::domain::file_system::TimestampSupport;
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::{FileItem, ListingSink, TimestampSupport};
     use crate::tests::mocks::MockFileSystem;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// `list_directory` がキャンセルトークンを受け取ったかを記録し、**受け取ったときだけ**
+    /// 「列挙の途中で押された」を模して `OperationCancelled` を返す出所 FS。
+    ///
+    /// 渡し忘れ（`None`）のときは普通に子を返すので、**トークンが届いていない実装では
+    /// 走査が配下まで進んでしまう**——それがこのモックの検出点。実 FS（`LocalFileSystem`）は
+    /// バッチ境界で同じことをする（`FindClose` して `OperationCancelled`）。
+    struct CancelProbeFs {
+        inner: Arc<MockFileSystem>,
+        seen: Mutex<Vec<bool>>,
+    }
+
+    impl CancelProbeFs {
+        fn new(inner: Arc<MockFileSystem>) -> Self {
+            Self {
+                inner,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+        /// `list_directory` の呼び出しごとに「トークンが `Some` だったか」。
+        fn seen_tokens(&self) -> Vec<bool> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl FileSystem for CancelProbeFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.seen.lock().unwrap().push(cancel.is_some());
+            if let Some(token) = cancel {
+                // 「この列挙の最中に利用者が押した」。実 FS はバッチ境界でこう振る舞う。
+                token.store(true, Ordering::Relaxed);
+                return Err(AppError::OperationCancelled);
+            }
+            self.inner.list_directory(path, sink, None)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            self.inner.list_drives()
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            self.inner.get_item(path)
+        }
+        fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.inner.open_read(path)
+        }
+    }
 
     /// 採取は **親が必ず子より前**（適用側が逆順に回して深いほうを先に処理する前提）。
     /// ファイルは含めない。
@@ -291,6 +347,54 @@ mod helpers {
         let times = collect_source_dir_times(&fs, &top, Some(&cancelled));
         // 起点そのもの（列挙の前に採る）だけが残り、配下の `inner` へは降りない。
         assert_eq!(times.len(), 1);
+        assert!(times[0].rel.is_empty());
+    }
+
+    /// **キャンセルは `list_directory` まで届く**（レビュー P2）。
+    ///
+    /// フォルダーの境界で見るだけでは、項目数の多い**単一フォルダー**でその 1 回の列挙が
+    /// 終わるまで戻ってこない。上の `collect_stops_on_cancellation` は呼ぶ前から立っている
+    /// ケースなので、この経路を区別できない。
+    ///
+    /// [`CancelProbeFs`] は、トークンを渡されたときだけ「列挙中に押された」を模して
+    /// `OperationCancelled` を返し、渡されなければ普通に子を返す。したがって
+    /// **トークンを渡し忘れると子まで採ってしまい、このテストが落ちる**。
+    #[test]
+    fn collect_hands_the_cancellation_token_to_list_directory() {
+        use std::sync::atomic::AtomicBool;
+
+        let top = PathBuf::from("C:\\src\\top");
+        let child = PathBuf::from("C:\\src\\top\\child");
+        let inner = MockFileSystem::new(vec![]).item_last_modified(fixed_time(300));
+        inner.mark_as_dir(top.clone());
+        inner.mark_as_dir(child.clone());
+        inner.set_directory_listing(
+            top.clone(),
+            vec![crate::domain::file_system::FileItem::new(
+                "child".to_string(),
+                child.clone(),
+                crate::domain::file_system::FileType::Directory,
+                0,
+                Some(fixed_time(200)),
+                0,
+            )],
+        );
+        inner.set_directory_listing(child.clone(), vec![]);
+
+        let fs = CancelProbeFs::new(Arc::new(inner));
+        let token = AtomicBool::new(false);
+        let times = collect_source_dir_times(&fs, &top, Some(&token));
+
+        assert_eq!(
+            fs.seen_tokens(),
+            vec![true],
+            "list_directory へキャンセルトークンが渡っていない"
+        );
+        assert_eq!(
+            times.len(),
+            1,
+            "列挙の途中で打ち切ったのに配下まで採っている"
+        );
         assert!(times[0].rel.is_empty());
     }
 

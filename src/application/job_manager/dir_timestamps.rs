@@ -24,7 +24,7 @@
 //!   出所が消えるため事前採取以外に手が無く、コピーも同じ形に揃えてある。
 
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, FileType, TimestampSupport, collect_directory};
+use crate::domain::file_system::{FileSystem, FileType, TimestampSupport, VecSink};
 use crate::domain::fs_boundary_path::join_child;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -73,9 +73,14 @@ pub(super) fn dest_addressable_by_path(dest_fs: &dyn FileSystem) -> bool {
 /// 列挙に失敗したフォルダーはそこで打ち切る（そのフォルダー自身の日時は既に採ってある）。
 /// 日時を持たない項目（`last_modified` が `None`）は黙って落とす。
 ///
-/// **キャンセルを見る**。これは転送が 1 バイトも動く前に走る前処理で、深い木では列挙だけで
-/// 数秒かかる。ここで止まれないと、押した「キャンセル」が進捗ダイアログの中で無反応になる。
-/// 途中で抜けたぶんが欠けても構わない——その転送自体も同じトークンで止まる。
+/// **キャンセルは `list_directory` まで渡す**。これは転送が 1 バイトも動く前に走る前処理で、
+/// 深い木では列挙だけで数秒かかる。ここで止まれないと、押した「キャンセル」が進捗ダイアログの
+/// 中で無反応になる。フォルダーの境界で見るだけでは足りない——項目数の多い**単一フォルダー**
+/// では、その 1 回の列挙が終わるまで戻ってこないため、トークンをバッチ境界まで届ける
+/// （[`collect_directory`] は内部で `None` を渡すので使えない）。途中で抜けたぶんが欠けても
+/// 構わない——その転送自体も同じトークンで止まる。
+///
+/// [`collect_directory`]: crate::domain::file_system::collect_directory
 pub(super) fn collect_source_dir_times(
     src_fs: &dyn FileSystem,
     top_src: &Path,
@@ -101,10 +106,15 @@ pub(super) fn collect_source_dir_times(
         if cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
             return out;
         }
-        let Ok(children) = collect_directory(src_fs, &dir) else {
-            continue;
-        };
-        for child in children {
+        let mut sink = VecSink::default();
+        match src_fs.list_directory(&dir, &mut sink, cancellation_token) {
+            Ok(()) => {}
+            // 列挙の途中で押された。採れたぶんを持って抜ける。
+            Err(AppError::OperationCancelled) => return out,
+            // 読めない枝は飛ばす（そのフォルダー自身の日時は既に採ってある）。
+            Err(_) => continue,
+        }
+        for child in sink.items {
             if child.file_type == FileType::ParentDir || !child.is_dir() {
                 continue;
             }
