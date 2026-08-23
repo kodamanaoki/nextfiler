@@ -1,0 +1,19 @@
+# gitleaks の誤検出（#1511）。
+#
+# 指紋は `<commit>:<path>:<rule>:<line>` で、履歴を遡る走査（`--log-opts=--all`）でも
+# 同じ値になる。**除外は捨てる操作**なので、1 件ずつ理由を書く。回し方は
+# docs/dev/development/publishing.md を参照。
+
+# テスト用 SFTP サーバー（src/infrastructure/sftp_filesystem/server_test.rs）の使い捨て
+# ed25519 鍵。プロセス内で立てるサーバーの host 鍵・エージェント登録用のクライアント鍵・
+# 拒否経路の検証用の別鍵の 3 本で、いずれも何にもアクセスできない。実行時生成にしないのは
+# rand のバージョン差を避けるため。
+ab5636395ff5b86fbcfe430b83c598454ad1dde9:src/infrastructure/sftp_filesystem/server_test.rs:private-key:847
+ab5636395ff5b86fbcfe430b83c598454ad1dde9:src/infrastructure/sftp_filesystem/server_test.rs:private-key:858
+94b4d6894e1d65f365ede463bc3d229864d8d095:src/infrastructure/sftp_filesystem/server_test.rs:private-key:33
+
+# `name_key: "cmd-m365-logout"` — i18n のメッセージキー。generic-api-key の規則が
+# 「`key` を含む名前 + ハイフン区切りの値」に反応しただけ。command_catalog.rs のほうは
+# #1530 でカタログごと廃止済み。
+1cb9dd242c6c5bda4000ea7f8ea833d5cb5b9f47:src/presentation/command_registry.rs:generic-api-key:386
+cc8c36e336329ac4dc3cbae7cd06afe88960a446:src/presentation/components/command_catalog.rs:generic-api-key:131

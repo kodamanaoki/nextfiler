@@ -21,6 +21,7 @@ NextFiler の設計・実装・開発手順に関する資料の索引です。
 | [UI スレッド停止の計測](development/ui_thread_stall_measurement.md) | 応答しなくなる時間の実測手順 |
 | [ビューの行を外から叩く](development/view_row_coordinates.md) | 自前描画ビューの行座標の出し方・展開結果の観測点 |
 | [リリース手順](development/release.md)          | タグ付け・成果物の公開             |
+| [公開前チェックリスト](development/publishing.md) | 個人情報・ライセンス・依存の告知の確認 |
 | [TODO](development/todo.md)                     | 未実装機能一覧                     |
 
 ### 操作・設定

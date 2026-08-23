@@ -46,4 +46,7 @@ NextFiler は、キーボードによる効率的な操作とモダンなユー�
 
 ## ライセンス
 
-[Your License]
+[MIT License](LICENSE) です。Copyright (c) 2026 Naoki Kodama。
+
+実行ファイルには多数のサードパーティー製ライブラリーが含まれます。再配布に際して告知が
+必要なものは [サードパーティーのライセンス告知](THIRD-PARTY-NOTICES.md) にまとめてあります。

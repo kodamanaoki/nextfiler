@@ -1167,7 +1167,7 @@ pub struct TagConfig {
 /// migemo 対応インクリメンタルサーチ（#864）。`[migemo]` セクション。
 ///
 /// **辞書は同梱しない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
-/// アプリのライセンスが未確定のまま配布物へ含められないため、利用者が置いた辞書を
+/// アプリは MIT（#1511）なので配布物へ含められない。そのため利用者が置いた辞書を
 /// [`dict_path`](Self::dict_path) で指したときだけ有効になる。辞書の入手先は
 /// `docs/dev/development/migemo_dictionary.md` を参照。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

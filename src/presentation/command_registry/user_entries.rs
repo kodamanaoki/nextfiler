@@ -404,7 +404,7 @@ mod tests {
             })
         };
 
-        assert!(load("C:\\Users\\kodam").is_none());
+        assert!(load("C:\\Users\\user").is_none());
         assert!(load("gdrive://root:Google%20Drive").is_none());
         assert_eq!(loads.get(), 0, "パス入力で設定を読んでいる");
 

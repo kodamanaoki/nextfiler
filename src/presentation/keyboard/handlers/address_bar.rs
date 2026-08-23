@@ -461,7 +461,7 @@ mod tests {
     /// 素通しもせず、`delete_word_backwards()` の結果がアドレスバーに反映される。
     #[test]
     fn ctrl_backspace_deletes_the_last_segment() {
-        let f = Fixture::new(&["C:\\newer"], &[], "C:\\Users\\kodam\\");
+        let f = Fixture::new(&["C:\\newer"], &[], "C:\\Users\\user\\");
 
         assert_eq!(f.press(VK_BACK.0, true), Outcome::Swallow);
         assert_eq!(f.text(), "C:\\Users\\", "直前のセグメントごと消える");
