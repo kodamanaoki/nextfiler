@@ -3,6 +3,12 @@ name = "nextfiler"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
+description = "A fast, keyboard-driven file manager for Windows."
+repository = "https://github.com/kodamanaoki/nextfiler"
+# 本体のライセンス。`LICENSE` と `README.md` のライセンス節と一致することは
+# `tests/publishing_test.rs` で固定している（#1511）。同梱するサードパーティー
+# 製ライブラリーの告知は `THIRD-PARTY-NOTICES.md` にある。
+license = "MIT"
 
 [dependencies]
 windows = { version = "0.62.2", features = [

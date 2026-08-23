@@ -1494,7 +1494,7 @@ fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
 fn test_onedrive_portal_url_with_id_query() {
     // ブラウザーのポータルURL（?id= クエリパラメーター付き）を正規のパスに変換する
     // 例: SharePoint のフォルダーを開いたときのURLを L コマンドで貼り付けた場合
-    let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
+    let url = "https://contoso-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%5Fcontoso%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
     let result = VirtualPath::from_string(url);
     assert!(
         matches!(result, VirtualPath::OneDrive { .. }),
@@ -1507,7 +1507,7 @@ fn test_onedrive_portal_url_with_id_query() {
     // ?id= が展開されて正規のパスになっていること
     assert_eq!(
         url,
-        "https://nkodamatest-my.sharepoint.com/personal/nkodama_nkodamatest_onmicrosoft_com/Documents/Folder1"
+        "https://contoso-my.sharepoint.com/personal/user_contoso_onmicrosoft_com/Documents/Folder1"
     );
 }
 
@@ -1570,7 +1570,7 @@ fn test_address_bar_onedrive_url_decoded() {
 fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
     // フォルダー名に URL 構造文字（#, %, スペース等）を含む場合でも正しく処理されること
     // # はフラグメント区切り文字として誤解釈されてはならない
-    let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder%231&viewid=8a7402a5%2Da843%2D4398%2D8f44%2Dd3d81f8da978";
+    let url = "https://contoso-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%5Fcontoso%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder%231&viewid=8a7402a5%2Da843%2D4398%2D8f44%2Dd3d81f8da978";
     let result = VirtualPath::from_string(url);
     assert!(matches!(result, VirtualPath::OneDrive { .. }));
     let VirtualPath::OneDrive { ref url } = result else {
@@ -1578,7 +1578,7 @@ fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
     };
     assert_eq!(
         url,
-        "https://nkodamatest-my.sharepoint.com/personal/nkodama_nkodamatest_onmicrosoft_com/Documents/Folder%231"
+        "https://contoso-my.sharepoint.com/personal/user_contoso_onmicrosoft_com/Documents/Folder%231"
     );
     // normalize() 後も # が %23 のままであること（フラグメントとして消えないこと）
     let normalized = result.normalize();

@@ -21,6 +21,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -61,6 +62,50 @@ pub fn all_files() -> Vec<PathBuf> {
         "ファイルが 1 つも見つからない。走査の起点かスキップ規則が壊れている"
     );
     out
+}
+
+/// **リポジトリーに載る**ファイルだけを集める（`.gitignore` を効かせる）。
+///
+/// [`all_files`] との違いは、そこに無いファイルを見ないこと。公開の不変条件を測る検査
+/// （`tests/publishing_test.rs`, #1511）にとっては、これが正しい母集合になる——利用者
+/// ごとの `config.toml` や `.agent/` のようなローカル実データは**個人の値が入っているのが
+/// 正当**なので、ディスクを素直に舐めると検査が「正しい状態」で赤になる。
+///
+/// `--cached --others --exclude-standard` は「追跡済み ＋ 未追跡だが無視されていない」を
+/// 返す。追跡済みだけに絞ると、`git add` 前の新しいファイルが走査の外へ落ちる——公開前に
+/// 見たいのは**コミットされうるもの全部**なので、そこは落とさない。
+pub fn tracked_files() -> Vec<PathBuf> {
+    let root = repo_root();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .expect("git ls-files を実行できない");
+    assert!(
+        out.status.success(),
+        "git ls-files が失敗した: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // `-z` は NUL 区切りで、パスの引用（`core.quotepath`）も無効になる。
+    let listing = String::from_utf8(out.stdout).expect("git ls-files の出力が UTF-8 でない");
+    let mut files: Vec<PathBuf> = listing
+        .split('\0')
+        .filter(|line| !line.is_empty())
+        .map(|line| root.join(line))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "リポジトリーに載るファイルが 1 つも見つからない。git ls-files の呼び方が壊れている"
+    );
+    files
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>, keep: &dyn Fn(&Path) -> bool) {

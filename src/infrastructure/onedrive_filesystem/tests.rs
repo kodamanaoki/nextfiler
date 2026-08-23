@@ -125,9 +125,9 @@ fn test_build_onedrive_url_business() {
 #[test]
 fn test_parse_business_portal_url_my() {
     // ブラウザーのポータル URL (https://tenant-my.sharepoint.com/my) はルートとして扱う
-    let path = PathBuf::from("https://nkodamatest-my.sharepoint.com/my");
+    let path = PathBuf::from("https://contoso-my.sharepoint.com/my");
     let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
-    assert_eq!(prefix, "https://nkodamatest-my.sharepoint.com");
+    assert_eq!(prefix, "https://contoso-my.sharepoint.com");
     assert_eq!(item_path, "");
 }
 

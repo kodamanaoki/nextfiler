@@ -488,7 +488,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 /// 選択がある（`sel_start != sel_end`）ときは**選択部分だけ**を削除する。Windows の EDIT 既定と
 /// 同じで、選択を残したまま手前の語を削ると入力中のテキストが飛び飛びに欠ける。
 /// 選択が無いときはキャレット直前の区切り文字を読み飛ばしてから、その手前のセグメント先頭まで
-/// 遡る（`C:\Users\kodam\` → `C:\Users\`）。
+/// 遡る（`C:\Users\user\` → `C:\Users\`）。
 ///
 /// 本番の [`AddressBar`] と `MockAddressBar` の双方がこれを呼ぶ。規則を二重に書くと
 /// モック経由のテストが本番との乖離を検出できなくなる。
@@ -559,12 +559,12 @@ mod tests {
     #[test]
     fn deletes_the_segment_before_the_caret() {
         assert_eq!(
-            delete("C:\\Users\\kodam\\|").as_deref(),
+            delete("C:\\Users\\user\\|").as_deref(),
             Some("C:\\Users\\"),
             "末尾の区切り文字を読み飛ばして直前のセグメントごと消す"
         );
         assert_eq!(
-            delete("C:\\Users\\kodam|").as_deref(),
+            delete("C:\\Users\\user|").as_deref(),
             Some("C:\\Users\\"),
             "区切り文字で終わっていない場合はセグメント本体だけ消す"
         );
@@ -592,18 +592,18 @@ mod tests {
     #[test]
     fn keeps_the_text_after_the_caret() {
         assert_eq!(
-            delete("C:\\Users\\|kodam").as_deref(),
-            Some("C:\\kodam"),
-            "後続の `kodam` は残る"
+            delete("C:\\Users\\|user").as_deref(),
+            Some("C:\\user"),
+            "後続の `user` は残る"
         );
     }
 
     /// 選択があるときは選択部分だけを消す（手前の語には手を付けない）。
     #[test]
     fn deletes_only_the_selection_when_there_is_one() {
-        assert_eq!(delete("C:\\Users\\[kodam]").as_deref(), Some("C:\\Users\\"));
+        assert_eq!(delete("C:\\Users\\[user]").as_deref(), Some("C:\\Users\\"));
         assert_eq!(
-            delete("C:\\[Users\\kodam]").as_deref(),
+            delete("C:\\[Users\\user]").as_deref(),
             Some("C:\\"),
             "複数セグメントにまたがる選択もそのまま消える"
         );
@@ -635,11 +635,15 @@ mod tests {
         use crate::tests::mocks::MockAddressBar;
 
         let ab = MockAddressBar::new();
-        ab.set_path("C:\\Users\\kodam");
-        assert_eq!(ab.selection(), (14, 14), "書き込み直後は選択なし・末尾");
+        // 末尾の位置は文字数で決まるので、パスの綴りから引く（直書きすると例示パスを
+        // 変えたときにここだけ取り残される。#1511 のサニタイズで実際に落ちた）。
+        const PATH: &str = "C:\\Users\\user";
+        let end = PATH.encode_utf16().count();
+        ab.set_path(PATH);
+        assert_eq!(ab.selection(), (end, end), "書き込み直後は選択なし・末尾");
 
         ab.select_all();
-        assert_eq!(ab.selection(), (0, 14));
+        assert_eq!(ab.selection(), (0, end));
 
         // 全選択のまま Ctrl+Backspace を打つと、手前の語まで巻き込まず選択だけが消える。
         ab.delete_word_backwards();

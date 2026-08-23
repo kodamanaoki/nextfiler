@@ -20,7 +20,7 @@ const DRIVE_REMOTE: u32 = 4;
 /// # なぜキャッシュを持たないか
 ///
 /// `GetDriveTypeW` はマウント情報を引くだけで実 I/O を伴わない。この開発機の NAS（`L:` ＝
-/// `\\LS710D8F2\Share`）に対する実測は **0.02ms**（8 秒アイドルを挟んだ直後も同じ）で、
+/// `\\NAS\Share`）に対する実測は **0.02ms**（8 秒アイドルを挟んだ直後も同じ）で、
 /// `SHGetFileInfoW` がコールドで 2,984ms 掛かるのとは 5 桁違う。キャッシュを持てば
 /// `net use` での割り当て替えやドライブ着脱（#661）で古い判定が残るため、**測った結果として
 /// 持たない**ことを選んでいる。
@@ -123,7 +123,7 @@ mod tests {
         for p in [
             r"\\server\share",
             r"\\server\share\deep\a.txt",
-            r"\\LS710D8F2\Share\pic",
+            r"\\NAS\Share\pic",
             r"\\wsl.localhost\Ubuntu\home",
         ] {
             assert!(

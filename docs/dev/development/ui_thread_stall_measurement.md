@@ -75,7 +75,7 @@ pwsh -NoProfile -File tools/measure_ui_stall.ps1 -StartPath C:\Windows -Duration
 
 ## 実測例（#1198）
 
-マップネットワークドライブ `L:`（`\\LS710D8F2\Share`）を表示した状態で 60 秒。
+マップネットワークドライブ `L:`（`\\NAS\Share`）を表示した状態で 60 秒。
 順序による偏りを消すため 2 ラウンドで順番を入れ替えている。汚染はすべて 0 件。
 
 | ラウンド | バイナリ | ウィンドウ表示まで | 最悪 rtt | 4 秒超の停止 |
