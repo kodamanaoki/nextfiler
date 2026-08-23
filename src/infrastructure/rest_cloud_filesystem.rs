@@ -700,7 +700,44 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             .await?
             .ok_or_else(|| AppError::PathNotFound(temp.to_string()))?;
         self.provider.delete_one(http, existing).await?;
-        self.provider.rename(http, &placed.path, name).await
+        self.provider.rename(http, &placed.path, name).await?;
+        self.restore_modified_after_rename(http, &placed).await;
+        Ok(())
+    }
+
+    /// 名前を据え直したあと、その項目の更新日時を**リネーム前の値へ戻す**（#1835）。
+    ///
+    /// **リネームで更新日時が進む FS がある**（実測 2026-08-23: Google Drive の
+    /// `PATCH /files/{id}` に `name` だけを載せると `modifiedTime` が現在時刻になる）。上書きは
+    /// 「一時名で転送 → 既存を削除 → 目的の名前へ改名」の 3 手なので、**最後の改名が転送で
+    /// 揃えた日時を上書きしてしまう**——コピーでは `copy_one` に載せた出所の日時が、移動では
+    /// 運んできた実体自身の日時が飛ぶ。上書きだけ日時が転送時刻になるのは、利用者から見れば
+    /// 「同じコピーなのに、宛先に同名が有るかどうかで結果が変わる」ことになる。
+    ///
+    /// 戻す値は `find_existing` が既に返している [`FileItem::last_modified`]——**改名の直前に
+    /// 観測した、その実体自身の値**なので、コピーと移動のどちらでも正しく、往復も増えない
+    /// （出所をもう一度引く形にすると、移動では出所がもう無い）。
+    ///
+    /// 適用の可否は [`CloudProvider::timestamp_change_support`] の 1 本だけで決め、失敗しても
+    /// 転送は成功として扱う（[`source_modified`](Self::source_modified) と同じ規則）。実体は
+    /// もう目的の名前で置かれており、日時が揃わないことを理由に「失敗しました」を出さない。
+    async fn restore_modified_after_rename(&self, http: &CloudHttp<'_>, placed: &FileItem) {
+        if self.provider.timestamp_change_support() == TimestampSupport::None {
+            return;
+        }
+        let Some(modified) = placed.last_modified else {
+            return;
+        };
+        if let Err(e) = self
+            .provider
+            .update_modified_time(http, &placed.path, modified)
+            .await
+        {
+            log::warn!(
+                "rest_cloud: failed to restore the modified time of {} after renaming: {e:?}",
+                placed.path.display()
+            );
+        }
     }
 
     /// 「両方残す」で使う宛先名を解決する（#801）。

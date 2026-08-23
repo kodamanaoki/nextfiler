@@ -474,9 +474,12 @@ impl CloudProvider for GoogleDriveProvider {
         }
         // 出所の更新日時をコピーと同じリクエストで載せる（#1835）。`files.copy` の body は
         // File リソースで `modifiedTime` は書き込み可能な項目であり、指定しなければ Drive が
-        // コピー時刻を入れる。<!-- PROBE: 実アカウントでの裏取り待ち -->
+        // コピー時刻を入れる。**実アカウントで実測**（2026-08-23）: 載せた `2001-02-03T04:05:06Z`
+        // がそのままコピー先に付き、載せない対照はコピー時刻になった。コピー後に
+        // `update_modified_time` を撃つ形でも同じ結果になるが、1 往復増えるので採らない。
         //
-        // フォルダーには渡らない（呼び出し側が `is_dir` で落とす）。
+        // フォルダーには渡らない（呼び出し側が `is_dir` で落とす）。そもそも Drive は
+        // フォルダーの copy を 403 `cannotCopyFile` で拒む（同じく実測）。
         if let Some(rfc3339) = modified.and_then(to_drive_time) {
             body["modifiedTime"] = serde_json::Value::String(rfc3339);
         }

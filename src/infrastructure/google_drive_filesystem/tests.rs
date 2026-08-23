@@ -1019,7 +1019,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
         .with_status(200)
         .with_body(
-            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}]}"#,
+            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2001-02-03T04:05:06Z"}]}"#,
         )
         .expect(1)
         .create();
@@ -1031,6 +1031,18 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let rename = server
         .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
         .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+    // **リネームが更新日時を進める**（実測 2026-08-23: Drive の `PATCH {name}` は
+    // `modifiedTime` を現在時刻にする）ので、名前を据えてから戻す（#1835）。戻さないと、
+    // 「宛先に同名が有るかどうか」だけで同じコピーの結果が割れる。
+    let restore = server
+        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
         .with_status(200)
         .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
         .expect(1)
@@ -1058,6 +1070,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     placed.assert();
     delete.assert();
     rename.assert();
+    restore.assert();
     assert!(conflict.overwrote());
 }
 
@@ -1109,6 +1122,98 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     delete.assert();
     copy.assert();
     assert!(!conflict.overwrote());
+}
+
+/// **上書き移動でも更新日時を守る**（#1835）。
+///
+/// 移動そのものは親の付け替えなので日時を動かさない（実測 2026-08-23: `addParents` /
+/// `removeParents` の PATCH は `modifiedTime` を保つ）。動かすのは**上書きの後始末の改名**で、
+/// Drive の `PATCH {name}` は `modifiedTime` を現在時刻へ進める。つまり「宛先に同名が有る」
+/// ときだけ、運んだファイルの日時が移動時刻に化ける。
+#[test]
+fn move_items_overwrite_restores_the_modified_time_after_the_rename() {
+    let mut server = Server::new();
+    let probe = gd_conflict_probe(&mut server).expect(1);
+    let _src = gd_source_metadata(&mut server);
+    let _listing = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
+        .create();
+    let _parents = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/10\?fields=parents".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"parents":["OLD_PARENT"]}"#)
+        .create();
+    // 一時名で親を付け替える（＝移動の本体）。
+    let moved = server
+        .mock(
+            "PATCH",
+            Matcher::Regex(r"^/files/10\?.*addParents".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"id":"10"}"#)
+        .expect(1)
+        .create();
+    // 転送後の一時名の実体。**移動なので id は出所と同じ**で、日時も運んできたそのもの。
+    let placed = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"10","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2001-02-03T04:05:06Z"}]}"#,
+        )
+        .expect(1)
+        .create();
+    let delete = server
+        .mock("DELETE", "/files/9")
+        .with_status(204)
+        .expect(1)
+        .create();
+    let rename = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
+        .with_status(200)
+        .with_body(r#"{"id":"10","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+    let restore = server
+        .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"10","name":"a.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["a.txt".to_string()];
+    fs.move_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("overwrite move should succeed");
+
+    probe.assert();
+    moved.assert();
+    placed.assert();
+    delete.assert();
+    rename.assert();
+    restore.assert();
 }
 
 /// 移動の「両方残す」は親の付け替え PATCH のボディに `name` を載せて 1 往復で済ませる。
@@ -1274,6 +1379,11 @@ fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
 /// 運んだ**フォルダー**の更新日時は #1486 の `preserve_dir_timestamps` が扱う別の話で、
 /// そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。設定を
 /// 見ずにここで復元すると、設定 OFF でもフォルダーの日時が戻る経路が 1 つだけできる。
+///
+/// **応答は実測どおり 403 にしてある**（2026-08-23: Drive はフォルダーの `files.copy` を
+/// `cannotCopyFile` で拒む）。成功応答を積むと、実際には起こらない経路の上でボディを
+/// 照合することになる——ここで見たいのは「拒まれる要求に日時を足していないこと」だけで、
+/// 拒まれること自体はこの Issue の担当ではない。
 #[test]
 fn copy_items_does_not_send_a_modified_time_for_a_folder() {
     let mut server = Server::new();
@@ -1297,8 +1407,10 @@ fn copy_items_does_not_send_a_modified_time_for_a_folder() {
         .match_body(Matcher::Json(serde_json::json!({
             "parents": ["PARENT_ID"],
         })))
-        .with_status(200)
-        .with_body(r#"{"id":"100","name":"docs","mimeType":"application/vnd.google-apps.folder"}"#)
+        .with_status(403)
+        .with_body(
+            r#"{"error":{"code":403,"errors":[{"reason":"cannotCopyFile"}],"message":"This file cannot be copied by the user."}}"#,
+        )
         .expect(1)
         .create();
 
@@ -1306,7 +1418,7 @@ fn copy_items_does_not_send_a_modified_time_for_a_folder() {
     let noop = crate::domain::job_ui::NoopJobUiDelegate;
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
     let names = vec!["docs".to_string()];
-    fs.copy_items(
+    let result = fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
         Path::new("PARENT_ID"),
@@ -1314,8 +1426,8 @@ fn copy_items_does_not_send_a_modified_time_for_a_folder() {
         &mut conflict,
         None,
         None,
-    )
-    .expect("copy should succeed");
+    );
+    assert!(result.is_err(), "Drive はフォルダーの copy を拒む");
 
     copy.assert();
 }

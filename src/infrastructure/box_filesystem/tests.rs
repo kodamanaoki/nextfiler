@@ -692,10 +692,20 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .with_body(
             r#"{"total_count":2,"offset":0,"limit":1000,"entries":[
                 {"type":"file","id":"9","name":"a.txt","size":2},
-                {"type":"file","id":"100","name":"a.txt.nextfiler-replacing","size":9}
+                {"type":"file","id":"100","name":"a.txt.nextfiler-replacing","size":9,
+                 "modified_at":"2001-02-03T04:05:06+09:00"}
             ]}"#,
         )
         .expect(1)
+        .create();
+    // 改名のあとに日時を戻すのは、宣言が `None` 以外の provider だけ（#1835）。Box は既定の
+    // `None`——`content_modified_at` を送れるのはアップロード時だけで、`PUT /files/{id}` では
+    // 反映されない。**一時名の実体は日時を申告している**ので、宣言を見ずに戻す実装だと
+    // ここで無駄な `PUT` が 1 本増える（利用者には見えないが往復は実際に増える）。
+    let restore = server
+        .mock("PUT", "/files/100")
+        .match_body(Matcher::Regex("content_modified_at".to_string()))
+        .expect(0)
         .create();
     let copy = server
         .mock("POST", "/files/10/copy")
@@ -741,6 +751,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     listing_after.assert();
     delete.assert();
     rename.assert();
+    restore.assert();
     assert!(conflict.overwrote());
 }
 

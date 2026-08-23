@@ -227,7 +227,7 @@ override しない。したがって**同一アカウント内**の copy/move �
 
 | ユーザーの選択 | 実際の動き |
 |---------------|-----------|
-| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename`** の 4 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
+| 上書き | **①一時名（`foo.txt.nextfiler-replacing`）で転送 → ②置けたことを確認 → ③既存を `delete_one` → ④目的の名前へ `rename` → ⑤②で観測した更新日時へ戻す（#1835）** の 5 手。3 provider とも Graph の `@microsoft.graph.conflictBehavior=replace` に相当する指定を持たないための遠回りだが、**既存を消すのは転送が成功してから**でなければならない（下記）。削除は Dropbox / Box が trash 行き（復元可）、Google Drive は完全削除（#862） |
 | 上書き（フォルダー同士） | 投げる前に `AppError::OverwriteUnsupported`。既存フォルダーを中身ごと消すことになり、Explorer やクロス FS コピーの「マージして中のファイルごとに尋ねる」と結果が別物になるため（#1102 / #1124 と同じ判断） |
 | スキップ | その項目を飛ばす（1 リクエストも投げない） |
 | 両方残す | `application::unique_name::resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）で決めた名前を `copy_one` / `move_one` の `new_name` に載せる。空き名の判定は宛先フォルダーを 1 度だけ列挙して行う（大小は区別しない） |
@@ -255,7 +255,15 @@ id 系では合成もできないため。
   別の話で、そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。
 - **ベストエフォート。** 出所が読めない・日時を持たない場合は `None` を渡し、**現在時刻では埋めない**。
   日時の材料が揃わないことを理由に転送そのものを失敗させない。
-- 移動（`move_one`）は対象外。3 provider とも既存オブジェクトの付け替えで、新しい実体を作らない。
+- 移動（`move_one`）に `modified` は要らない。3 provider とも既存オブジェクトの付け替えで、新しい
+  実体を作らないため（実測: Drive の `addParents` / `removeParents` は `modifiedTime` を保つ）。
+- **ただし上書きの後始末の改名は日時を動かす**（実測 2026-08-23: Drive の `PATCH {name}` は
+  `modifiedTime` を現在時刻へ進める）。上書きは「一時名で転送 → 既存を削除 → 目的の名前へ改名」の
+  3 手なので、最後の改名が**コピーで揃えた日時も、移動で運んできた日時も**上書きしてしまう。
+  `commit_replace` は改名のあとに `restore_modified_after_rename` で戻す。戻す値は
+  `find_existing` が既に返している `FileItem::last_modified`——**改名の直前に観測した、その実体
+  自身の値**なので、コピーと移動のどちらでも正しく、往復も増えない（出所を引き直す形にすると、
+  移動では出所がもう無い）。
 
 **名前の同一性**（どこまで同じ名前とみなすか）は `CloudProvider::name_equivalence()` の 1 箇所で決め、
 衝突検出・「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を
