@@ -491,3 +491,57 @@ fn test_id_based_dest_restores_dir_times_on_real_ids() {
         touched
     );
 }
+
+/// ID ベース宛先では、**ファイル**の更新日時も `create_file` が返した実 id へ書く（#1827）。
+///
+/// 合成パス（`ROOT/a.txt`）は Google Drive では無効な id で、そこへ書いても実体には届かない
+/// ——`open_write` の宛先と同じ値を使わなければならない。ここが割れると、バイトは正しい
+/// 実体へ載るのに日時だけ届かない（しかもベストエフォートなのでエラーは出ない）という、
+/// 最も気付きにくい形になる。
+///
+/// 設定はオフ（フォルダーの保持を頼んでいない）。ファイル側は設定に依らないことも同時に見る。
+#[test]
+fn test_id_based_dest_stamps_files_on_the_real_id() {
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let src = MockFileSystem::new(vec![]).item_last_modified(stamp);
+
+    let file = PathBuf::from("C:\\src\\a.txt");
+    src.set_read_data(file.clone(), b"hello".to_vec());
+
+    let dest_inner = Arc::new(
+        MockFileSystem::new(vec![])
+            .timestamp_support(crate::domain::file_system::TimestampSupport::ModifiedOnly),
+    );
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
+
+    let result = run_gd_copy(vec![file], src_fs, PathBuf::from("ROOT"), dest_fs);
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+
+    let calls = dest_inner.get_calls();
+    let touched: Vec<PathBuf> = calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::UpdateTimestamps(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        touched,
+        vec![PathBuf::from("ID::a.txt")],
+        "実 id へ書き戻すべき; got: {:?}",
+        touched
+    );
+    // 書き込みと同じ宛先であること。別々の値になっていたら上の等値だけでは気付けない。
+    let written_to: Vec<PathBuf> = calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::OpenWrite(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        written_to, touched,
+        "書き込み先と日時の宛先が食い違っている"
+    );
+}

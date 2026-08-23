@@ -6,8 +6,6 @@ mod basic_ops_tests;
 mod conflict_resolution_tests;
 #[path = "job_manager_test/cross_fs_reparse_tests.rs"]
 mod cross_fs_reparse_tests;
-#[path = "job_manager_test/dir_timestamps_tests.rs"]
-mod dir_timestamps_tests;
 #[path = "job_manager_test/duplicate_finder_tests.rs"]
 mod duplicate_finder_tests;
 #[path = "job_manager_test/duplicate_name_resolve_tests.rs"]
@@ -38,6 +36,8 @@ mod refactor_unit_tests;
 mod sharepoint_copy_tests;
 #[path = "job_manager_test/shortcut_resolve_tests.rs"]
 mod shortcut_resolve_tests;
+#[path = "job_manager_test/transfer_timestamps_tests.rs"]
+mod transfer_timestamps_tests;
 #[path = "job_manager_test/tree_expansion_tests.rs"]
 mod tree_expansion_tests;
 #[path = "job_manager_test/virtual_path_cross_fs_tests.rs"]

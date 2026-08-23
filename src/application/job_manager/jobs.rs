@@ -160,17 +160,21 @@ fn capture_native_dir_times(
     dest_fs: &dyn FileSystem,
     paths: &[PathBuf],
     cancellation_token: &AtomicBool,
-) -> Vec<Vec<super::dir_timestamps::SourceDirTime>> {
+) -> Vec<Vec<super::transfer_timestamps::SourceDirTime>> {
     if !enabled
-        || !super::dir_timestamps::dest_accepts_dir_times(dest_fs)
-        || !super::dir_timestamps::dest_addressable_by_path(dest_fs)
+        || !super::transfer_timestamps::dest_accepts_timestamps(dest_fs)
+        || !super::transfer_timestamps::dest_addressable_by_path(dest_fs)
     {
         return Vec::new();
     }
     paths
         .iter()
         .map(|p| {
-            super::dir_timestamps::collect_source_dir_times(src_fs, p, Some(cancellation_token))
+            super::transfer_timestamps::collect_source_dir_times(
+                src_fs,
+                p,
+                Some(cancellation_token),
+            )
         })
         .collect()
 }
@@ -184,7 +188,7 @@ fn capture_native_dir_times(
 fn restore_native_dir_times(
     dest_fs: &dyn FileSystem,
     paths: &[PathBuf],
-    captured: &[Vec<super::dir_timestamps::SourceDirTime>],
+    captured: &[Vec<super::transfer_timestamps::SourceDirTime>],
     dests: &[TransferDest],
 ) {
     if captured.is_empty() {
@@ -196,8 +200,8 @@ fn restore_native_dir_times(
         let Some(times) = index.get(&d.src).and_then(|i| captured.get(*i)) else {
             continue;
         };
-        let pairs = super::dir_timestamps::resolve_dest_paths(&d.dest, times);
-        super::dir_timestamps::apply(dest_fs, &pairs);
+        let pairs = super::transfer_timestamps::resolve_dest_paths(&d.dest, times);
+        super::transfer_timestamps::apply_modified(dest_fs, &pairs);
     }
 }
 

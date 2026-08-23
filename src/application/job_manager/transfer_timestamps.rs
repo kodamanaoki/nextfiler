@@ -1,4 +1,9 @@
-//! コピー / 移動で作られた宛先フォルダーへ、出所フォルダーの**更新日時**を書き戻す（#1486）。
+//! コピー / 移動で運んだ宛先の項目へ、出所の**更新日時**を書き戻す。
+//!
+//! フォルダーは設定 `file_operations.preserve_dir_timestamps` を選んだときだけ（#1486）、
+//! **ファイルは常に**（#1827）。ファイルの側を設定で切り替えないのは、ネイティブ転送
+//! （`IFileOperation`）が設定なしで既に更新日時を保持しているためで、経路によって
+//! 「コピーすると日時が変わる / 変わらない」が割れるのを避ける。
 //!
 //! # 更新日時だけを書き戻す
 //!
@@ -7,14 +12,17 @@
 //! ローカル → ローカルのコピーではファイルの作成日時も転送時刻になり、ボリューム跨ぎの
 //! 移動では OS が作成日時を保持する。フォルダーもそれに追随する）。
 //!
-//! # 書き戻すのは配下を全部書き終えた後
+//! # 書き戻すのは「もう書き込まれない」ことが確定してから
 //!
 //! フォルダーの更新日時は**子を書き込んだ時点で進む**ので、作った直後に設定しても意味が
 //! ない。実測でも `IFileOperationProgressSink` の `PostCopyItem` は親 → 子 → 孫の順に届く
 //! （親の Post は子を書く前に発火する）ので、シェル任せの経路でも「その場で設定する」は
-//! 成立しない。**必ず、そのツリーを書き終えてから** [`apply`] を呼ぶこと。
+//! 成立しない。**必ず、そのツリーを書き終えてから** [`apply_modified`] を呼ぶこと。
 //!
-//! # 収集の経路が 2 つあるのは、宛先の実アドレスを知っている場所が違うから
+//! ファイルにも同じ制約がある。**宛先の実体が確定するのは `flush()` が返った時点とは
+//! 限らない**ため（詳細は [`apply_file_modified`]）。
+//!
+//! # フォルダーの収集の経路が 2 つあるのは、宛先の実アドレスを知っている場所が違うから
 //!
 //! - ストリーミング経路（クロス FS）は `copy_one_item` が `create_dir` の戻り値を持って
 //!   いる。**追加の列挙ゼロ**で集まり、`gdrive://{id}` のような ID ベース FS でも実 id が
@@ -22,6 +30,9 @@
 //! - ネイティブ経路（シェル任せ＝実質ローカル）は途中経過を覗けないので、転送**前**に
 //!   出所ツリーを走査して相対セグメント列を採る（[`collect_source_dir_times`]）。移動では
 //!   出所が消えるため事前採取以外に手が無く、コピーも同じ形に揃えてある。
+//!
+//! ファイルには収集が要らない。運ぶ直前の `get_item` が返す `last_modified` がそのまま
+//! 使えて、出所側の往復は 1 回も増えない。
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, TimestampSupport, VecSink};
@@ -43,7 +54,7 @@ pub(super) struct SourceDirTime {
 /// 判定は [`FileSystem::timestamp_change_support`] の 1 本だけを見る。ここで
 /// 「ローカルかどうか」のような FS 種別の検査を足すと、能力の判定が FS 側とここの 2 か所に
 /// 割れる（#1583 の `adjust_transfer_acl` と同じ方針）。
-pub(super) fn dest_accepts_dir_times(dest_fs: &dyn FileSystem) -> bool {
+pub(super) fn dest_accepts_timestamps(dest_fs: &dyn FileSystem) -> bool {
     dest_fs
         .as_writable()
         .is_some_and(|w| w.timestamp_change_support() != TimestampSupport::None)
@@ -63,7 +74,7 @@ pub(super) fn dest_addressable_by_path(dest_fs: &dyn FileSystem) -> bool {
 
 /// 出所ツリーのフォルダーを走査し、起点からの相対セグメント列と更新日時を集める（#1486）。
 ///
-/// **親が子より先**に並ぶ（[`apply`] が逆順に適用するための前提）。
+/// **親が子より先**に並ぶ（[`apply_modified`] が逆順に適用するための前提）。
 ///
 /// reparse point（ジャンクション / シンボリックリンク）には降りない（#1516 と同じ規則）。
 /// 自分の祖先を指すジャンクションでこの走査が終わらなくなるため。シェルはリンク先の実体を
@@ -155,7 +166,7 @@ pub(super) fn resolve_dest_paths(
         .collect()
 }
 
-/// 宛先フォルダーへ更新日時を書き戻す（#1486）。
+/// 運び終えた宛先の項目へ更新日時を書き戻す（#1486 / #1827）。
 ///
 /// `pairs` は **親が子より先**に並んでいること（作成順そのまま）。ここは逆順に——つまり
 /// 深いほうから——適用する。子の日時を書き換えても親の更新日時は動かないが、順序を
@@ -165,10 +176,10 @@ pub(super) fn resolve_dest_paths(
 /// **ベストエフォート**。1 件の失敗で転送そのものを失敗させない——バイトはもう運び終わって
 /// おり、日時が揃わないことを理由に「コピーに失敗しました」を出すのは事実に反する。
 /// 失敗は warn ログに残す。
-pub(super) fn apply(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) {
-    // 能力の判定は [`dest_accepts_dir_times`] の 1 本だけを通す。ここで
+pub(super) fn apply_modified(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) {
+    // 能力の判定は [`dest_accepts_timestamps`] の 1 本だけを通す。ここで
     // `timestamp_change_support()` をもう一度書くと、同じ規則が 2 か所に割れる。
-    if pairs.is_empty() || !dest_accepts_dir_times(dest_fs) {
+    if pairs.is_empty() || !dest_accepts_timestamps(dest_fs) {
         return;
     }
     let Some(w) = dest_fs.as_writable() else {
@@ -181,9 +192,27 @@ pub(super) fn apply(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) {
     }
 }
 
+/// 運び終えた**ファイル 1 件**へ、出所の更新日時を書き戻す（#1827）。
+///
+/// **呼ぶ前に書き込みハンドル（`open_write` の戻り値）を落としておくこと。**
+/// `flush()` が返った時点で宛先の実体が確定しているとは限らない——`DropboxWriter` は
+/// `Drop` でアップロードセッションを確定する（`finish(false)`。#1080）。落とす前に日時を
+/// 書けば、まだ在らない実体を相手にするか、その後の確定に上書きされる。フォルダーの
+/// 「配下を書き終えてから」（[`apply_modified`]）と同じ規則が、1 つのファイルの中にも効く。
+///
+/// ローカル FS では逆順でも結果は変わらない（実測: `File` を開いたまま別ハンドルで
+/// `SetFileTime` しても、クローズで転送時刻へ戻されはしなかった）。**そこに寄りかからない**
+/// ——順序の正しさを「宛先がどの時点で実体を確定するか」に依存させないための規則である。
+///
+/// 適用の可否・失敗の扱いは [`apply_modified`] と同じ（宛先が受け付けるときだけ・
+/// ベストエフォート）。
+pub(super) fn apply_file_modified(dest_fs: &dyn FileSystem, dest: &Path, modified: SystemTime) {
+    apply_modified(dest_fs, &[(dest.to_path_buf(), modified)]);
+}
+
 fn log_failure(path: &Path, e: &AppError) {
     log::warn!(
-        "preserve_dir_timestamps: failed to set modified time on {}: {e:?}",
+        "transfer_timestamps: failed to set modified time on {}: {e:?}",
         path.display()
     );
 }

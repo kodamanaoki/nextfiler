@@ -16,8 +16,8 @@ use std::thread;
 
 use crate::infrastructure::com_scope::ComScope;
 
-mod dir_timestamps;
 mod jobs;
+mod transfer_timestamps;
 pub use jobs::{
     ApplyViewPropsJob, BatchRenameJob, ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob,
     CreateFileJob, CreateFromTemplateJob, CreateShortcutsJob, DeleteJob, DuplicateJob,
@@ -1817,6 +1817,25 @@ fn copy_one_item(
                 });
             }
             writer.flush().map_err(AppError::Io)?;
+            // **書き込みハンドルを先に落とす**（#1827）。宛先の実体が確定するのが `flush()`
+            // だとは限らない——`DropboxWriter::drop` はここでアップロードセッションを確定する
+            // （`finish(false)`。#1080）。落とす前に日時を書くと、まだ在らない / これから
+            // 置き換わる実体を相手にすることになる。
+            drop(writer);
+            // 出所の更新日時を宛先へ戻す（#1827）。値は運ぶ前の `get_item` が返したもので、
+            // 出所側の往復は増えない。
+            //
+            // **フォルダー（`preserve_dir_timestamps`）と違い、ここに設定の分岐は無い。**
+            // ネイティブ転送が設定なしで既に更新日時を保持しているため、設定で分けると同じ
+            // コピー操作の結果が経路によって割れる。宛先が日時を受け付けるかの判定は
+            // `apply_file_modified` の中の 1 本だけを通す——ここで先に引くと同じ規則が
+            // 2 か所に載り、片方だけ直る形になる。
+            //
+            // **完了進捗を報告する前**に済ませる。宛先が Google Drive なら 1 往復の PATCH に
+            // なるので、後ろに置くと「完了」を出したまま通信が続く。
+            if let Some(modified) = item.last_modified {
+                transfer_timestamps::apply_file_modified(ctx.dest_fs, &write_target, modified);
+            }
             *processed_items += 1;
             // flush() 完了後（クラウド FS では HTTP アップロード完了後）に進捗を報告する。
             // processed_items == total_items のとき is_complete = true となり throttle をバイパスする。
@@ -1840,7 +1859,7 @@ fn copy_one_item(
     // 配下を全部書き終えた**後**にフォルダーの更新日時を戻す（#1486）。トップレベル項目 1 件の
     // ツリーはここで完結しているので、この位置なら以降の書き込みに日時を上書きされない
     // （次のトップレベル項目は別のフォルダーへ書くため、既に運び終えたこの木には触らない）。
-    dir_timestamps::apply(ctx.dest_fs, &dir_times);
+    transfer_timestamps::apply_modified(ctx.dest_fs, &dir_times);
 
     // ループを完走したらコピー成功。root_dest は通常必ず設定されている
     // （空入力でない限り最初の 1 件で設定される）。安全側で合成パスへフォールバック。
