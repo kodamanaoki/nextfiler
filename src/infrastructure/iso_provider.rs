@@ -1,7 +1,11 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use hadris_iso::directory::{DirDateTime, DirectoryRef};
+use hadris_iso::file::EntryType;
+use hadris_iso::io::LogicalSector;
+use hadris_iso::joliet::{JolietLevel, decode_joliet_name};
 use hadris_iso::read::{DirEntry, IsoImage};
+use hadris_iso::volume::VolumeDescriptor;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
@@ -58,17 +62,123 @@ fn naive_to_system_time_with_offset(
     Some(SystemTime::from(dt.with_timezone(&chrono::Utc)))
 }
 
-/// エントリの表示名を返す。
-/// RRIP 代替名（NM entry）がある場合はそのまま返す。セミコロンを含む名前も有効なため
-/// strip_version を適用しない。ISO 9660 生名の場合のみバージョン番号サフィックスを除去する。
-fn entry_display_name(entry: &DirEntry) -> String {
-    if let Some(ref rrip) = entry.rrip
-        && let Some(ref nm) = rrip.alternate_name
-    {
-        return nm.clone();
+/// 一覧・存在確認・読み取りが共通して使う名前空間（ディレクトリツリー）。
+///
+/// ISO は同じ内容を複数の名前空間で持てる（ISO 9660 の生名 / Rock Ridge / Joliet）。
+/// **どれを見るかを 1 か所で決めて全経路へ配る**——経路ごとに選ぶと、一覧に出た名前で
+/// `exists` が引けない・読めないという食い違いが出る。
+#[derive(Clone, Copy)]
+struct IsoNamespace {
+    /// この名前空間のルートディレクトリ。
+    root: DirectoryRef,
+    /// エントリ名が UCS-2BE（Joliet）で書かれている。
+    joliet: bool,
+}
+
+impl IsoNamespace {
+    /// 使う名前空間を決める。
+    ///
+    /// 優先順は Rock Ridge → Joliet → ISO 9660 の生名。`hadris-iso` の
+    /// `RootDirs::best_choice()` が持つ序列と同じだが、**条件をここに書き下す**——
+    /// あちらの順位は公開されていない係数表（`EntryType::usefulness`）で決まるので、
+    /// `Ord` に委ねると上流が係数を変えたときに黙って別の名前空間へ移る。
+    ///
+    /// Rock Ridge を Joliet より上に置くのは、NM が全エントリに入るのが普通で、
+    /// Joliet の 64 文字上限も受けないため（両方持つ ISO で実測）。
+    fn select(image: &IsoImage<File>) -> Self {
+        let best = image.root_dir();
+        let entry_type = best.entry_type();
+
+        // クレートが Joliet として検出できていれば、変わるのは名前の読み方だけ。
+        if matches!(entry_type, EntryType::Joliet { .. }) {
+            return Self {
+                root: best.dir_ref(),
+                joliet: true,
+            };
+        }
+        if entry_type.supports_rrip() {
+            return Self {
+                root: best.dir_ref(),
+                joliet: false,
+            };
+        }
+
+        match find_joliet_root(image) {
+            Some(root) => Self { root, joliet: true },
+            None => Self {
+                root: best.dir_ref(),
+                joliet: false,
+            },
+        }
     }
-    let raw = String::from_utf8_lossy(entry.record.name()).into_owned();
-    strip_version(&raw).to_string()
+
+    /// エントリの表示名を返す。
+    ///
+    /// RRIP 代替名（NM entry）がある場合はそのまま返す。セミコロンを含む名前も有効なため
+    /// strip_version を適用しない。生名の場合のみバージョン番号サフィックスを除去する。
+    ///
+    /// `joliet` のときに RRIP 名が混ざることはない——`hadris-iso` は SUSP を検出したときしか
+    /// `DirEntry::rrip` を組まず、[`Self::select`] が Joliet を選ぶのは RRIP が無いときだけ。
+    /// つまり Joliet レコードの system use 領域が SUSP と誤読されて偽の名前が出る余地は無い。
+    fn display_name(&self, entry: &DirEntry) -> String {
+        if let Some(ref rrip) = entry.rrip
+            && let Some(ref nm) = rrip.alternate_name
+        {
+            return nm.clone();
+        }
+        let raw = if self.joliet {
+            // Joliet 名は UCS-2BE。`decode_joliet_name` は `;1` を**復号前のバイト列の
+            // 上で**落とすので、ここへ来る時点で残っているのは他の版数だけ。
+            decode_joliet_name(entry.record.name())
+        } else {
+            String::from_utf8_lossy(entry.record.name()).into_owned()
+        };
+        strip_version(&raw).to_string()
+    }
+}
+
+/// Joliet の SVD をボリューム記述子から自前で探し、そのルートディレクトリを返す。
+///
+/// `hadris-iso` の検出は `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
+/// 返す——と生の 32 バイトを丸ごと比較する。ところが実際の ISO は同じ欄を **NUL 埋め**で
+/// 書く（Windows の IMAPI2FS 製で実測: `25 2f 45 00 00 …`）。よって一致せず、Joliet は
+/// 常に見落とされる（#1842）。同じクレートの `JolietLevel::from_escape_sequence()` は
+/// 先頭 3 バイトだけを見るので正しく、ここではそちらを使う。
+///
+/// 複数の SVD があれば水準の高いほうを採る。
+fn find_joliet_root(image: &IsoImage<File>) -> Option<DirectoryRef> {
+    let mut best: Option<(JolietLevel, DirectoryRef)> = None;
+
+    for descriptor in image.read_volume_descriptors() {
+        // 読めなくなったら打ち切る。`VolumeDescriptorIter` は失敗しても終端フラグを
+        // 立てないので、`continue` にするとセクターを進めながら回り続ける。
+        let Ok(descriptor) = descriptor else { break };
+        let VolumeDescriptor::Supplementary(svd) = descriptor else {
+            continue;
+        };
+        // version 2 は ISO 9660:1999 の拡張記述子（EVD）で Joliet ではない。
+        if svd.header.version != 1 {
+            continue;
+        }
+        let Some(level) = JolietLevel::from_escape_sequence(&svd.escape_sequences) else {
+            continue;
+        };
+        if best.is_some_and(|(current, _)| current >= level) {
+            continue;
+        }
+        best = Some((
+            level,
+            DirectoryRef {
+                extent: LogicalSector(
+                    svd.dir_record.header.extent.read() as usize
+                        + svd.dir_record.header.extended_attr_record as usize,
+                ),
+                size: svd.dir_record.header.data_len.read() as usize,
+            },
+        ));
+    }
+
+    best.map(|(_, root)| root)
 }
 
 /// エントリの最終更新日時を返す。RRIP の TF タイムスタンプがあればそれを優先する。
@@ -95,6 +205,7 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
 fn collect_entries_recursive(
     entries: &mut Vec<ArchiveEntry>,
     image: &IsoImage<File>,
+    namespace: IsoNamespace,
     dir_ref: DirectoryRef,
     parent_path: &str,
 ) {
@@ -104,7 +215,7 @@ fn collect_entries_recursive(
         if item.is_special() {
             continue;
         }
-        let name = entry_display_name(&item);
+        let name = namespace.display_name(&item);
         let path = if parent_path.is_empty() {
             name.clone()
         } else {
@@ -121,7 +232,7 @@ fn collect_entries_recursive(
                 last_modified: None,
             });
             if let Ok(sub_ref) = item.as_dir_ref(image) {
-                collect_entries_recursive(entries, image, sub_ref, &path);
+                collect_entries_recursive(entries, image, namespace, sub_ref, &path);
             }
         } else {
             let size = item.total_size();
@@ -153,15 +264,16 @@ fn path_components(internal_path: &str) -> Vec<&str> {
 /// 見つからない場合は `None` を返す。
 fn open_dir_at<'a>(
     image: &'a IsoImage<File>,
+    namespace: IsoNamespace,
     internal_path: &str,
 ) -> Option<hadris_iso::read::IsoDir<'a, File>> {
     let components = path_components(internal_path);
     if components.is_empty() {
-        return Some(image.root_dir().iter(image));
+        return Some(image.open_dir(namespace.root));
     }
 
     // ルートから各コンポーネントをたどる
-    let mut current_ref = image.root_dir().dir_ref();
+    let mut current_ref = namespace.root;
     for component in &components {
         let dir = image.open_dir(current_ref);
         let mut found = false;
@@ -171,7 +283,7 @@ fn open_dir_at<'a>(
                 continue;
             }
             if item.is_directory() {
-                let name = entry_display_name(&item);
+                let name = namespace.display_name(&item);
                 if name.eq_ignore_ascii_case(component) {
                     current_ref = item.as_dir_ref(image).ok()?;
                     found = true;
@@ -195,9 +307,9 @@ impl ArchiveProvider for IsoArchiveProvider {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let image =
             IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-        let root_ref = image.root_dir().dir_ref();
+        let namespace = IsoNamespace::select(&image);
         let mut entries = Vec::new();
-        collect_entries_recursive(&mut entries, &image, root_ref, "");
+        collect_entries_recursive(&mut entries, &image, namespace, namespace.root, "");
         Ok(entries)
     }
 
@@ -213,7 +325,8 @@ impl ArchiveProvider for IsoArchiveProvider {
         let image =
             IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
-        let dir = open_dir_at(&image, &path_str).ok_or_else(|| {
+        let namespace = IsoNamespace::select(&image);
+        let dir = open_dir_at(&image, namespace, &path_str).ok_or_else(|| {
             AppError::ArchiveError(format!("Directory not found: {path_str}").into())
         })?;
 
@@ -231,7 +344,7 @@ impl ArchiveProvider for IsoArchiveProvider {
             if item.is_special() {
                 continue;
             }
-            let name = entry_display_name(&item);
+            let name = namespace.display_name(&item);
             if !seen.insert(name.clone()) {
                 continue;
             }
@@ -292,7 +405,8 @@ impl ArchiveProvider for IsoArchiveProvider {
             (&path_str[..idx], components[components.len() - 1])
         };
 
-        let Some(dir) = open_dir_at(&image, parent_path) else {
+        let namespace = IsoNamespace::select(&image);
+        let Some(dir) = open_dir_at(&image, namespace, parent_path) else {
             return false;
         };
 
@@ -301,7 +415,7 @@ impl ArchiveProvider for IsoArchiveProvider {
             if item.is_special() {
                 continue;
             }
-            let name = entry_display_name(&item);
+            let name = namespace.display_name(&item);
             if name.eq_ignore_ascii_case(target_name) {
                 return true;
             }
@@ -351,7 +465,8 @@ fn read_entry_limited(
         )
     };
 
-    let dir = open_dir_at(&image, &parent_path)
+    let namespace = IsoNamespace::select(&image);
+    let dir = open_dir_at(&image, namespace, &parent_path)
         .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))?;
 
     for item in dir.entries() {
@@ -359,7 +474,7 @@ fn read_entry_limited(
         if item.is_special() || item.is_directory() {
             continue;
         }
-        let name = entry_display_name(&item);
+        let name = namespace.display_name(&item);
         if name.eq_ignore_ascii_case(&target_name) {
             return match limit {
                 None => image
@@ -653,6 +768,304 @@ mod tests {
         assert!(
             provider.read_entry(&iso_path, Path::new(SUBDIR)).is_err(),
             "ディレクトリはファイルとして読めない"
+        );
+    }
+
+    // --- Joliet 名前空間（#1842） ---
+    //
+    // フィクスチャはリポジトリに置かず、`hadris-iso` の書き出し（既定 feature の `write`）で
+    // その場から作る（`docs/dev/development/archive_providers.md` の方針）。壊れ方が 2 つ
+    // あり、**分けるのは埋め方 1 つだけ**なので生成のほうが対照を作りやすい:
+    //
+    // 1. エスケープシーケンス欄が **NUL 埋め**（実 ISO の形）だと `hadris-iso` は Joliet を
+    //    検出できず、ISO 9660 の生名＝ 8.3 に化ける。非 ASCII は復元不能に潰れる。
+    // 2. **スペース埋め**（`hadris-iso` 自身の書き出し）だと検出はできるが、名前を
+    //    `from_utf8_lossy` で読むと UCS-2BE が NUL 混じりの別物になる。
+    //
+    // どちらの ISO でも見える姿は同じでなければならないので、期待値は
+    // [`assert_joliet_view`] に 1 つだけ持つ。
+
+    use hadris_iso::file::JOLIET_MAX_NAME_CHARS;
+    use hadris_iso::read::PathSeparator;
+    use hadris_iso::write::options::{BaseIsoLevel, CreationFeatures, IsoFormatOptions};
+    use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
+    use std::sync::Arc;
+
+    const JOLIET_LONG: &str = "Long File Name With Spaces.txt";
+    const JOLIET_LONG_CONTENT: &[u8] = b"long ascii";
+    /// 8.3 に落ちると `______~1.TXT` のように**復元不能**になる名前。
+    const JOLIET_JA: &str = "日本語ファイル名.txt";
+    const JOLIET_JA_CONTENT: &[u8] = b"japanese";
+    /// 8.3 のままでも壊れない名前。Joliet の復号が短い名前を傷つけないことの対照。
+    const JOLIET_PLAIN: &str = "SHORT.TXT";
+    const JOLIET_PLAIN_CONTENT: &[u8] = b"short";
+    const JOLIET_DIR: &str = "Sub Folder With Long Name";
+    const JOLIET_INNER: &str = "Inner Long Name.txt";
+    const JOLIET_INNER_CONTENT: &[u8] = b"inner";
+
+    /// Joliet の識別子は 64 文字で切られるが、Rock Ridge の NM は切られない。
+    /// **64 文字を超える名前は 2 つの名前空間を区別できる唯一の観測点**で、
+    /// これが無いと「Joliet へ倒れた」変異が同じ名前を返して素通りする。
+    const RRIP_LONG: &str =
+        "Rock Ridge keeps this whole name while Joliet would truncate it at 64.txt";
+    const RRIP_LONG_CONTENT: &[u8] = b"rrip";
+
+    fn joliet_inner_path() -> String {
+        format!("{JOLIET_DIR}/{JOLIET_INNER}")
+    }
+
+    fn joliet_input_files() -> Vec<IsoFile> {
+        vec![
+            IsoFile::File {
+                name: Arc::new(JOLIET_LONG.to_string()),
+                contents: JOLIET_LONG_CONTENT.to_vec(),
+            },
+            IsoFile::File {
+                name: Arc::new(JOLIET_JA.to_string()),
+                contents: JOLIET_JA_CONTENT.to_vec(),
+            },
+            IsoFile::File {
+                name: Arc::new(JOLIET_PLAIN.to_string()),
+                contents: JOLIET_PLAIN_CONTENT.to_vec(),
+            },
+            IsoFile::Directory {
+                name: Arc::new(JOLIET_DIR.to_string()),
+                children: vec![IsoFile::File {
+                    name: Arc::new(JOLIET_INNER.to_string()),
+                    contents: JOLIET_INNER_CONTENT.to_vec(),
+                }],
+            },
+        ]
+    }
+
+    /// Joliet 付きの ISO を組み立てる。`rock_ridge` を立てると Rock Ridge も同時に載る。
+    fn build_iso(files: Vec<IsoFile>, rock_ridge: bool) -> Vec<u8> {
+        let options = IsoFormatOptions {
+            volume_name: "TESTVOL".to_string(),
+            system_id: None,
+            volume_set_id: None,
+            publisher_id: None,
+            preparer_id: None,
+            application_id: None,
+            sector_size: 2048,
+            path_separator: PathSeparator::ForwardSlash,
+            strict_charset: false,
+            features: CreationFeatures {
+                filenames: BaseIsoLevel::Level1 {
+                    supports_lowercase: false,
+                    supports_rrip: rock_ridge,
+                },
+                long_filenames: false,
+                joliet: Some(JolietLevel::Level3),
+                rock_ridge: rock_ridge.then(Default::default),
+                el_torito: None,
+                hybrid_boot: None,
+            },
+        };
+
+        let input = InputFiles {
+            path_separator: PathSeparator::ForwardSlash,
+            files,
+        };
+        IsoImageWriter::create(std::io::Cursor::new(Vec::new()), input, options)
+            .expect("Joliet 付きの ISO を生成できる")
+            .into_inner()
+    }
+
+    /// ISO 9660 の論理セクターのうち、ボリューム記述子列が始まる位置。
+    const FIRST_DESCRIPTOR_SECTOR: usize = 16;
+    /// ボリューム記述子の先頭からエスケープシーケンス欄までのバイト数
+    /// （ヘッダー 7 + flags 1 + system_id 32 + volume_id 32 + unused 8 + volume_space_size 8）。
+    const ESCAPE_SEQUENCES_OFFSET: usize = 88;
+
+    /// SVD のエスケープシーケンス欄の埋めをスペースから NUL へ書き換え、書き換えた数を返す。
+    ///
+    /// `hadris-iso` の書き出しはスペース埋めなので、**実 ISO と同じ形にするのはここだけ**。
+    /// Windows の IMAPI2FS 製の ISO を生バイトで測ると `25 2f 45 00 00 …` になっている。
+    fn nul_pad_escape_sequences(image: &mut [u8]) -> usize {
+        let mut patched = 0usize;
+        let mut sector = FIRST_DESCRIPTOR_SECTOR;
+        loop {
+            let base = sector * ISO_SECTOR_SIZE as usize;
+            assert!(
+                base + ISO_SECTOR_SIZE as usize <= image.len(),
+                "終端記述子に当たる前にイメージが尽きた"
+            );
+            assert_eq!(
+                &image[base + 1..base + 6],
+                b"CD001",
+                "セクター {sector} がボリューム記述子ではない"
+            );
+            // 0xFF = 終端記述子、0x02 = SVD。version は SVD の 7 バイト目。
+            match image[base] {
+                0xFF => break,
+                0x02 if image[base + 6] == 1 => {
+                    let field = base + ESCAPE_SEQUENCES_OFFSET;
+                    // 埋めが既にスペースでなければ、この書き換えは対照を作れていない
+                    // ——上流が書き出しを変えたら 2 つの ISO が同じ物になり、
+                    // 「検出できる側」の検査が黙って消える。
+                    assert!(
+                        image[field + 3..field + 32].iter().all(|b| *b == b' '),
+                        "エスケープシーケンス欄がスペース埋めで書かれていない"
+                    );
+                    // 先頭 3 バイト（`%/E` など）はそのまま、残りの埋めだけを潰す。
+                    image[field + 3..field + 32].fill(0);
+                    patched += 1;
+                }
+                _ => {}
+            }
+            sector += 1;
+        }
+        patched
+    }
+
+    fn write_iso(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("ISO を書き出せる");
+        path
+    }
+
+    /// Joliet の名前空間が使われているときに見えるべき姿。
+    ///
+    /// 一覧・下位ディレクトリ・存在確認・読み取りの 4 経路すべてを通す——**どれか 1 つが
+    /// 別の名前空間を見ていると、一覧に出た名前で開けないという形で壊れる**ため。
+    fn assert_joliet_view(iso_path: &Path) {
+        let provider = IsoArchiveProvider;
+        let inner_path = joliet_inner_path();
+        let long_size = JOLIET_LONG_CONTENT.len() as u64;
+        let ja_size = JOLIET_JA_CONTENT.len() as u64;
+        let plain_size = JOLIET_PLAIN_CONTENT.len() as u64;
+        let inner_size = JOLIET_INNER_CONTENT.len() as u64;
+
+        // ルート直下はディレクトリが先、その中で名前順。
+        assert_eq!(
+            summarize(&provider.list_directory(iso_path, Path::new("")).unwrap()),
+            vec![
+                (JOLIET_DIR, JOLIET_DIR, true, 0, 0),
+                (JOLIET_LONG, JOLIET_LONG, false, long_size, long_size),
+                (JOLIET_PLAIN, JOLIET_PLAIN, false, plain_size, plain_size),
+                (JOLIET_JA, JOLIET_JA, false, ja_size, ja_size),
+            ]
+        );
+
+        assert_eq!(
+            summarize(
+                &provider
+                    .list_directory(iso_path, Path::new(JOLIET_DIR))
+                    .unwrap()
+            ),
+            vec![(
+                JOLIET_INNER,
+                inner_path.as_str(),
+                false,
+                inner_size,
+                inner_size
+            )]
+        );
+
+        // フラット列挙はレコード順のままなので、並べ替えてから突き合わせる
+        // （順序は書き出し側の都合で、こちらの契約ではない）。
+        let mut flat = provider.list_entries(iso_path).unwrap();
+        flat.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            summarize(&flat),
+            vec![
+                (JOLIET_LONG, JOLIET_LONG, false, long_size, long_size),
+                (JOLIET_PLAIN, JOLIET_PLAIN, false, plain_size, plain_size),
+                (JOLIET_DIR, JOLIET_DIR, true, 0, 0),
+                (
+                    inner_path.as_str(),
+                    inner_path.as_str(),
+                    false,
+                    inner_size,
+                    inner_size
+                ),
+                (JOLIET_JA, JOLIET_JA, false, ja_size, ja_size),
+            ]
+        );
+
+        assert!(provider.exists(iso_path, Path::new(JOLIET_LONG)));
+        assert!(provider.exists(iso_path, Path::new(JOLIET_JA)));
+        assert!(provider.exists(iso_path, Path::new(&inner_path)));
+
+        assert_eq!(
+            provider.read_entry(iso_path, Path::new(JOLIET_JA)).unwrap(),
+            JOLIET_JA_CONTENT
+        );
+        assert_eq!(
+            provider
+                .read_entry(iso_path, Path::new(&inner_path))
+                .unwrap(),
+            JOLIET_INNER_CONTENT
+        );
+    }
+
+    /// 実 ISO の形——エスケープシーケンス欄が NUL 埋め——でも Joliet を使う（#1842）。
+    ///
+    /// `hadris-iso` の検出は 32 バイトを丸ごと比較するので、ここは常に見落とされる。
+    /// 自前で SVD を拾わないと、名前は 8.3 に化けて非 ASCII は復元不能になる。
+    #[test]
+    fn joliet_is_used_when_the_escape_field_is_nul_padded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = build_iso(joliet_input_files(), false);
+        assert_eq!(
+            nul_pad_escape_sequences(&mut bytes),
+            1,
+            "書き換える SVD がちょうど 1 つ無いと、この検査は元の（スペース埋めの）ISO を見ている"
+        );
+        let iso_path = write_iso(&dir, "nul_padded.iso", &bytes);
+
+        assert_joliet_view(&iso_path);
+    }
+
+    /// エスケープシーケンス欄がスペース埋めなら `hadris-iso` は Joliet を検出できるが、
+    /// 名前は UCS-2BE なので `from_utf8_lossy` では読めない（#1842 の 2 層目）。
+    ///
+    /// 埋め方が違うだけで見える姿は同じでなければならない。
+    #[test]
+    fn joliet_names_are_decoded_when_the_crate_detects_the_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = build_iso(joliet_input_files(), false);
+        let iso_path = write_iso(&dir, "space_padded.iso", &bytes);
+
+        assert_joliet_view(&iso_path);
+    }
+
+    /// Rock Ridge と Joliet の両方を持つ ISO では Rock Ridge を使う。
+    ///
+    /// NM は全エントリに入り 64 文字上限も受けないため、Joliet より情報が多い。
+    /// 名前が 64 文字を超えていれば、Joliet へ倒れた場合は切り詰められた名前が返る。
+    #[test]
+    fn rock_ridge_wins_over_joliet() {
+        assert!(
+            RRIP_LONG.chars().count() > JOLIET_MAX_NAME_CHARS,
+            "名前が Joliet の上限以下だと 2 つの名前空間が同じ答えを返し、この検査は空回りする"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = build_iso(
+            vec![IsoFile::File {
+                name: Arc::new(RRIP_LONG.to_string()),
+                contents: RRIP_LONG_CONTENT.to_vec(),
+            }],
+            true,
+        );
+        let iso_path = write_iso(&dir, "rock_ridge.iso", &bytes);
+
+        let size = RRIP_LONG_CONTENT.len() as u64;
+        assert_eq!(
+            summarize(
+                &IsoArchiveProvider
+                    .list_directory(&iso_path, Path::new(""))
+                    .unwrap()
+            ),
+            vec![(RRIP_LONG, RRIP_LONG, false, size, size)]
+        );
+        assert_eq!(
+            IsoArchiveProvider
+                .read_entry(&iso_path, Path::new(RRIP_LONG))
+                .unwrap(),
+            RRIP_LONG_CONTENT
         );
     }
 }

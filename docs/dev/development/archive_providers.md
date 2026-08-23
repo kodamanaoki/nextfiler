@@ -272,6 +272,32 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 - **対応拡張子**: `.iso`
 - **依存クレート**: `hadris-iso`
 - **特記事項**: ISO 9660 イメージをディレクトリツリーとして列挙する。
+  ISO は同じ内容を**複数の名前空間**で持てるため、どれを見るかを `IsoNamespace::select` が
+  1 か所で決めて一覧・存在確認・読み取りの全経路へ配る（経路ごとに選ぶと、一覧に出た名前で
+  開けないという食い違いが出る）。優先順は **Rock Ridge → Joliet → ISO 9660 の生名**。
+  Rock Ridge が上なのは、`NM` が全エントリに入るのが普通で Joliet の 64 文字上限も
+  受けないため。
+
+  `hadris-iso` の `RootDirs::best_choice()` も同じ順位だが、こちらは**条件を書き下す**。
+  あちらの順位は公開されていない係数表（`EntryType::usefulness`）で決まるので、`Ord` に
+  委ねると上流が係数を変えたときに黙って別の名前空間へ移る。
+
+  **Joliet の検出は上流の欠陥を自前で迂回している**（#1842）。`hadris-iso` は SVD の
+  エスケープシーケンス欄を `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
+  返す——と丸ごと比較するが、実際の ISO は同じ欄を **NUL 埋め**で書く（Windows の IMAPI2FS
+  製で `25 2f 45 00 00 …` を実測）。よって一致せず Joliet は常に見落とされ、名前が 8.3 に
+  化けて**非 ASCII は `______~1.TXT` のように復元不能**になっていた。`find_joliet_root` は
+  `read_volume_descriptors()` から SVD を自分で拾い、先頭 3 バイトだけを見る
+  `JolietLevel::from_escape_sequence()` で判定する。上流が直れば `best_choice()` の側が
+  先に当たるので、この迂回は自然に使われなくなる。
+
+  検出できた場合も名前は **UCS-2BE** なので、`String::from_utf8_lossy` では読めない
+  （`\0L\0o\0n\0g…` になる）。`decode_joliet_name` で復号する。壊れ方が 2 つあるのは
+  この 2 層のためで、テストは**エスケープ欄の埋め方だけを変えた 2 つの ISO** で同じ姿に
+  なることを見る。
+
+  なお UDF だけを持つ（Joliet も Rock Ridge も無い）ISO は `hadris-iso` が UDF を読めない
+  ため 8.3 のままになる。
 
 ### LzhArchiveProvider
 
@@ -497,6 +523,10 @@ tests/fixtures/test.iso
 
 既存の生成ヘルパーは `src/infrastructure/sevenz_provider.rs` の `make_test_7z` と
 `tests/archive_filesystem_test.rs` の `make_test_zip` / `make_inner_tar_gz` を参照のこと。
+`.iso` は上の一覧に実ファイルがあるが、Joliet の検証だけは
+`src/infrastructure/iso_provider.rs` の `build_iso` が `hadris-iso` の書き出しでその場から
+作る——**2 つの ISO の違いがエスケープシーケンス欄の埋め方 1 バイト列だけ**という対照は、
+実ファイルを 2 つ置くより生成して 1 か所を書き換えるほうが読める。
 
 #### 統合テスト（任意）
 
