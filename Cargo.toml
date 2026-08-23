@@ -133,7 +133,9 @@ xz2 = "0.1.7"
 zstd = "0.13.3"
 lz4_flex = "0.14"
 cab = "0.6.0"
-hadris-iso = "2"
+# ISO 9660 の展開。**2.1 未満へ下げてはいけない**——2.0.0 までは推移的に GPL-3.0 の
+# `noalloc` を引く（`hadris-common` が 2.1.0 で `heapless` へ置き換えた）。#1837
+hadris-iso = "2.1"
 delharc = { version = "0.7.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"

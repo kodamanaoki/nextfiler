@@ -384,8 +384,8 @@ const ISO_SECTOR_SIZE: u64 = 2048;
 /// 2.x は移植可能な `ErrorKind` へ潰した独自のエラー型を返す（`Error::erase`。no_std でも
 /// 使えるようにするため元のエラーは保持しない）。ここで対応する `std::io::ErrorKind` へ
 /// 戻し、文言は `Display` から拾う——**この経路のエラー面を `AppError::Io` のまま保つ**
-/// ため。同じ関数内の `read_file` 側が `AppError::ArchiveError` なのは、そちらが元から
-/// 書庫の解析エラーも混ざる経路だからで、揃える対象ではない。
+/// ため。[`read_entry_limited`] 側の `read_file` が `AppError::ArchiveError` なのは、
+/// そちらが元から書庫の解析エラーも混ざる経路だからで、揃える対象ではない。
 fn iso_io_error(error: hadris_iso::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::from(error.kind()), error.to_string())
 }
