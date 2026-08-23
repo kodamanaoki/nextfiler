@@ -1845,11 +1845,7 @@ new_tab_find_existing = "{value}"
         );
 
         let cases: [(&str, Option<&str>, StartupLocation<'_>); 3] = [
-            (
-                STARTUP_LOCATION_RESTORE,
-                None,
-                StartupLocation::Restore,
-            ),
+            (STARTUP_LOCATION_RESTORE, None, StartupLocation::Restore),
             (
                 STARTUP_LOCATION_FOLDER,
                 Some("D:\\work"),

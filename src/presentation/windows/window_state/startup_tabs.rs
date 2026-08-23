@@ -54,14 +54,16 @@ impl StartupTabs {
 /// ルーターしか答えられず、ルーターはペインを組んで初めて手に入るため、
 /// [`resolve_startup_folder`] として分けてある（argv の `classify_paths` と
 /// `virtual_path_from_arg` の分かれ方と同じ）。
-pub fn startup_tabs(config: &AppConfig, side: PaneSide, exists: &dyn Fn(&Path) -> bool) -> StartupTabs {
+pub fn startup_tabs(
+    config: &AppConfig,
+    side: PaneSide,
+    exists: &dyn Fn(&Path) -> bool,
+) -> StartupTabs {
     match config.startup_location() {
         StartupLocation::Home => StartupTabs::single(VirtualPath::from_string(HOME_ROOT_PATH)),
         // 固定フォルダーは左右とも同じ場所を開く。デュアルペインで復元を切った利用者に対し、
         // 右だけ `C:\` になるより「指定した場所が 2 枚」の方が指定の意味に近い。
-        StartupLocation::Folder(folder) => {
-            StartupTabs::single(guarded_start_path(folder, exists))
-        }
+        StartupLocation::Folder(folder) => StartupTabs::single(guarded_start_path(folder, exists)),
         StartupLocation::Restore => restore_tabs(config, side, exists),
     }
 }
@@ -188,7 +190,10 @@ mod tests {
         let config = config_with(restored_session());
 
         let left = startup_tabs(&config, PaneSide::Left, &all_exist);
-        assert_eq!(left.tabs, vec![physical("C:\\left-a"), physical("C:\\left-b")]);
+        assert_eq!(
+            left.tabs,
+            vec![physical("C:\\left-a"), physical("C:\\left-b")]
+        );
         assert_eq!(left.active_index, 1);
 
         let right = startup_tabs(&config, PaneSide::Right, &all_exist);
@@ -249,7 +254,10 @@ mod tests {
             left_active_tab_index: Some(7),
             ..Default::default()
         });
-        assert_eq!(startup_tabs(&config, PaneSide::Left, &all_exist).active_index, 0);
+        assert_eq!(
+            startup_tabs(&config, PaneSide::Left, &all_exist).active_index,
+            0
+        );
     }
 
     /// ホームモードは左右ともタブ 1 枚の `home://`。**復元の材料が残っていても無視する**
@@ -368,7 +376,11 @@ mod tests {
         ] {
             let path = VirtualPath::from_string(raw);
             // 述語が全肯定でも触られないことを見る（疑似ルートで足切りされている）。
-            assert_eq!(resolve_startup_folder(path.clone(), |_| true), path, "{raw}");
+            assert_eq!(
+                resolve_startup_folder(path.clone(), |_| true),
+                path,
+                "{raw}"
+            );
         }
     }
 }

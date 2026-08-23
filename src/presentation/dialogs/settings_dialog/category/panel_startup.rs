@@ -6,13 +6,13 @@
 //! 単独で持ち、ここは綴りを書き出すだけの窓口である。
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, ES_AUTOHSCROLL, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
     SetWindowTextW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::core::w;
 
 use crate::domain::config::{
@@ -264,8 +264,7 @@ impl SettingsPanel for StartupPanel {
         match id {
             ID_STARTUP_BTN_BROWSE => {
                 if let Some(path) = DialogHelper::browse_for_folder(window) {
-                    let text: Vec<u16> =
-                        path.encode_utf16().chain(std::iter::once(0)).collect();
+                    let text: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
                     unsafe {
                         let _ =
                             SetWindowTextW(self.folder_edit, windows::core::PCWSTR(text.as_ptr()));
@@ -410,7 +409,11 @@ mod tests {
             "Tab はラジオ群をまたいで入力欄へ進む（群の残りは飛ばす）"
         );
 
-        assert_eq!(host.next_group_item(restore), folder, "矢印で 2 つ目へ移らない");
+        assert_eq!(
+            host.next_group_item(restore),
+            folder,
+            "矢印で 2 つ目へ移らない"
+        );
         assert_eq!(
             host.next_group_item(folder),
             home,
@@ -444,9 +447,15 @@ mod tests {
         create(host.container(), HFONT::default(), 96, &Config::default())
             .expect("起動パネルを作れない");
 
-        assert!(StartupPanel::is_checked(host.control(ID_STARTUP_RADIO_RESTORE)));
-        assert!(!StartupPanel::is_checked(host.control(ID_STARTUP_RADIO_FOLDER)));
-        assert!(!StartupPanel::is_checked(host.control(ID_STARTUP_RADIO_HOME)));
+        assert!(StartupPanel::is_checked(
+            host.control(ID_STARTUP_RADIO_RESTORE)
+        ));
+        assert!(!StartupPanel::is_checked(
+            host.control(ID_STARTUP_RADIO_FOLDER)
+        ));
+        assert!(!StartupPanel::is_checked(
+            host.control(ID_STARTUP_RADIO_HOME)
+        ));
         assert!(
             !unsafe { IsWindowEnabled(host.control(ID_STARTUP_FOLDER_EDIT)) }.as_bool(),
             "復元モードで固定フォルダーの入力欄が有効になっている"
@@ -504,8 +513,12 @@ mod tests {
         )
         .expect("起動パネルを作れない");
 
-        assert!(StartupPanel::is_checked(host.control(ID_STARTUP_RADIO_RESTORE)));
-        assert!(!StartupPanel::is_checked(host.control(ID_STARTUP_RADIO_FOLDER)));
+        assert!(StartupPanel::is_checked(
+            host.control(ID_STARTUP_RADIO_RESTORE)
+        ));
+        assert!(!StartupPanel::is_checked(
+            host.control(ID_STARTUP_RADIO_FOLDER)
+        ));
     }
 
     /// ラジオを押すと入力欄の有効/無効が追随する（`on_command` の配線）。
@@ -522,7 +535,12 @@ mod tests {
         // `BS_AUTORADIOBUTTON` の自動選択はユーザー入力でしか起きないので、押下と同じ状態を
         // 直接作ってから通知だけを流す。
         unsafe {
-            SendMessageW(folder, BM_SETCHECK, Some(WPARAM(BST_CHECKED)), Some(LPARAM(0)));
+            SendMessageW(
+                folder,
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED)),
+                Some(LPARAM(0)),
+            );
             SendMessageW(
                 restore,
                 BM_SETCHECK,
@@ -543,7 +561,12 @@ mod tests {
                 Some(WPARAM(BST_UNCHECKED)),
                 Some(LPARAM(0)),
             );
-            SendMessageW(restore, BM_SETCHECK, Some(WPARAM(BST_CHECKED)), Some(LPARAM(0)));
+            SendMessageW(
+                restore,
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED)),
+                Some(LPARAM(0)),
+            );
         }
         assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_RESTORE));
         assert!(

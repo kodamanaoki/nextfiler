@@ -1,10 +1,10 @@
 use super::layout_state::{LayoutState, sanitize_splitter_pos};
 use super::pane_manager::PaneManager;
 use super::search_state::SearchState;
+use super::startup_tabs::{PaneSide, StartupTabs, resolve_startup_folder, startup_tabs};
 use super::state::{UIState, WindowServices, WindowState};
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
-use super::startup_tabs::{PaneSide, StartupTabs, resolve_startup_folder, startup_tabs};
 use super::ui_components::UIComponents;
 use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
