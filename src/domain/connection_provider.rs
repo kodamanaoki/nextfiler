@@ -253,14 +253,34 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Err(AppError::Unsupported)
     }
 
-    /// 修正時刻を更新する（未対応の provider は既定の `Ok(())` で無視する）。
+    /// 更新日時を書き換える。既定は [`AppError::Unsupported`]（#1828）。
+    ///
+    /// 実装するかどうかは
+    /// [`timestamp_change_support`](Self::timestamp_change_support) の宣言と**対**にすること。
+    /// 既定が `Ok(())` ではなく `Err` なのは、宣言だけして実装を忘れた provider が
+    /// 「変更しましたが値は変わっていません」を返さないようにするため——共通層は宣言を見て
+    /// 呼ぶか決めるので、宣言と実装が割れたときに黙って成功されるのが最も分かりにくい。
     fn update_modified_time(
         &self,
         _session: &Self::Session,
         _path: &Path,
         _mtime: std::time::SystemTime,
     ) -> Result<(), AppError> {
-        Ok(())
+        Err(AppError::Unsupported)
+    }
+
+    /// タイムスタンプ変更の対応範囲（#1828）。既定は [`TimestampSupport::None`]（非対応）。
+    ///
+    /// 接続型は**プロトコルごとに機構が違う**（SFTP は `SSH_FXP_SETSTAT`、FTP は任意拡張の
+    /// `MFMT`）ため、共通層
+    /// （[`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)）
+    /// で一律に宣言できない。宣言はここ＝provider 側に置き、共通層はそれを素通しする
+    /// （[`CloudProvider`] と同じ形）。
+    ///
+    /// `None` 以外を返す provider は
+    /// [`update_modified_time`](Self::update_modified_time) を実装すること。
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        crate::domain::file_system::TimestampSupport::None
     }
 
     // ─── I/O（リースで 1 本のセッションを占有する転送）─────────────────────────

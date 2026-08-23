@@ -19,7 +19,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, TimestampSupport};
 use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, TrustedCertsStore};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::ftp_filesystem::session::{
@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use suppaftp::list::{File as FtpFile, ListParser};
+use suppaftp::{FtpError, Status};
 
 /// FTP の既定ポート（制御接続。Explicit FTPS も同じ 21）。
 pub const FTP_DEFAULT_PORT: u16 = 21;
@@ -242,6 +243,40 @@ impl ConnectionProvider for FtpProvider {
         delete_recursive(session, &remote)
     }
 
+    fn update_modified_time(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+        mtime: std::time::SystemTime,
+    ) -> Result<(), AppError> {
+        let remote = to_remote_path(path);
+        let stamp = to_mfmt_timestamp(mtime)?;
+        // `MFMT`（RFC 3659 の草案由来・任意拡張）。suppaftp はコマンドを持たないので
+        // `custom_command` で直接送る。成功応答は 213（`213 Modify=<stamp>; <path>`）。
+        session
+            .with(|ftp| ftp.custom_command(format!("MFMT {stamp} {remote}"), &[Status::File]))
+            .map(|_| ())
+            .map_err(|e| map_mfmt_error(&remote, e))
+    }
+
+    fn timestamp_change_support(&self) -> TimestampSupport {
+        // FTP に持てるのは更新日時だけ（`MFMT`。作成/アクセス日時のコマンドは無い）ので
+        // `ModifiedOnly`（#1828）。
+        //
+        // **`MFMT` は任意拡張**で、受け付けるかはサーバー次第。実測（#1828）:
+        //
+        // - vsftpd（alpine, `delfer/alpine-ftp-server`）… `FEAT` に `MFMT` が無く `500 Unknown
+        //   command.`。ファイルにもディレクトリにも効かない。
+        // - pyftpdlib … ファイルは通り、値も読み戻せる。**ディレクトリは `550 ... is not
+        //   retrievable`** で拒む。
+        //
+        // それでも `None` を宣言しないのは、`None` にすると対応サーバーでも入口ごと閉じて
+        // しまうため——サーバーが受け付けるかは実際に送るまで分からない。失敗は
+        // [`map_mfmt_error`] が返す（#939 のダイアログは失敗として報告し、#1486 のフォルダー
+        // 日時保持はベストエフォートなので warn ログに落ちる）。
+        TimestampSupport::ModifiedOnly
+    }
+
     fn open_read(
         &self,
         lease: SessionLease<Self::Session>,
@@ -359,6 +394,50 @@ fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> 
 /// あって、正規 URL（`ftp://user@host:21/pub/example`）ではない。本関数は区切りを揃えるだけ
 /// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
 /// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+/// `MFMT` の日時引数（`YYYYMMDDHHMMSS`・**UTC**）を組む（#1828）。
+///
+/// RFC 3659 の時刻表現は GMT 固定で、ローカル時刻を送るとサーバーがずれた値を書き込む。
+/// 秒未満は表現できないので切り捨てる（`MFMT` の粒度が秒のため）。
+fn to_mfmt_timestamp(mtime: std::time::SystemTime) -> Result<String, AppError> {
+    let secs = match mtime.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        // 1970 年より前。`Err` の持つ差分は「エポックまでの長さ」なので符号を反転する。
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    };
+    let stamp = secs
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .ok_or_else(|| {
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "timestamp is out of range for FTP MFMT",
+            ))
+        })?;
+    Ok(stamp.format("%Y%m%d%H%M%S").to_string())
+}
+
+/// `MFMT` の失敗を写像する（#1828）。
+///
+/// **未対応（500 / 502 / 504）は [`AppError::Unsupported`]** にする。`MFMT` は任意拡張で、
+/// 「このサーバーは日時を変えられない」は経路の失敗ではなく能力の不在だから。応答本文は
+/// `Unsupported` に載らないので、切り分けのためにここでログへ残す。それ以外（550 の権限不足・
+/// ディレクトリ拒否など）は通常の写像に委ねる。
+fn map_mfmt_error(remote: &str, error: FtpError) -> AppError {
+    if let FtpError::UnexpectedResponse(resp) = &error
+        && matches!(
+            resp.status,
+            Status::BadCommand | Status::NotImplemented | Status::NotImplementedParameter
+        )
+    {
+        log::info!(
+            "FTP MFMT is not supported by this server (path={remote}, status={:?}): {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body).trim()
+        );
+        return AppError::Unsupported;
+    }
+    map_ftp_error(error)
+}
+
 fn to_remote_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("FTP", &s);
@@ -412,6 +491,90 @@ mod tests {
     #[should_panic(expected = "正規 URL が渡された")]
     fn test_to_remote_path_rejects_canonical_url() {
         let _ = to_remote_path(Path::new("ftp://demo@test.rebex.net:21/pub"));
+    }
+
+    /// FTP は更新日時だけ変えられる（`MFMT`）と宣言する（#1828）。
+    ///
+    /// `None` へ戻すと #939 のダイアログが日時欄ごと閉じ、#1486 のフォルダー日時保持は宛先が
+    /// FTP のとき黙って何もしなくなる。実装（`update_modified_time`）と対で固定する。
+    #[test]
+    fn test_timestamp_change_support_is_modified_only_for_ftp() {
+        let provider = FtpProvider::new(
+            Arc::new(TrustedCertsStore::with_path(std::path::PathBuf::from(
+                "unused.json",
+            ))),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            provider.timestamp_change_support(),
+            TimestampSupport::ModifiedOnly
+        );
+    }
+
+    /// `MFMT` の日時は **UTC**（RFC 3659 の時刻表現は GMT 固定）。ローカル時刻で送ると
+    /// サーバーがそのままずれた値を書き込む——サーバー側の応答は 213 で成功するので、
+    /// **ずれは実行時には見えない**。ここで固定する（#1828）。
+    #[test]
+    fn test_to_mfmt_timestamp_is_utc() {
+        // 2021-01-01T00:00:00Z。
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_609_459_200);
+        assert_eq!(to_mfmt_timestamp(t).unwrap(), "20210101000000");
+        // エポックそのもの。
+        assert_eq!(
+            to_mfmt_timestamp(std::time::UNIX_EPOCH).unwrap(),
+            "19700101000000"
+        );
+    }
+
+    /// 秒未満は切り捨てる（`MFMT` の粒度は秒）。繰り上げると 1 秒先の日時が入る。
+    #[test]
+    fn test_to_mfmt_timestamp_truncates_subseconds() {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_609_459_200_999);
+        assert_eq!(to_mfmt_timestamp(t).unwrap(), "20210101000000");
+    }
+
+    /// エポック以前も表せる（`MFMT` に下限は無い。受理するかはサーバー次第）。
+    #[test]
+    fn test_to_mfmt_timestamp_handles_pre_epoch() {
+        let t = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(to_mfmt_timestamp(t).unwrap(), "19691231235959");
+    }
+
+    /// 未対応サーバーの 500 / 502 / 504 は [`AppError::Unsupported`]（#1828）。
+    ///
+    /// `MFMT` は任意拡張なので、これは経路の失敗ではなく能力の不在。他の 5xx と同じ
+    /// [`AppError::Io`] に混ぜると、呼び出し側が「サーバーが対応していない」を見分けられない。
+    #[test]
+    fn test_map_mfmt_error_reports_unsupported_for_unimplemented_command() {
+        for status in [
+            Status::BadCommand,
+            Status::NotImplemented,
+            Status::NotImplementedParameter,
+        ] {
+            let err = map_mfmt_error("/pub/a.txt", unexpected(status, "Command not understood"));
+            assert!(
+                matches!(err, AppError::Unsupported),
+                "{status:?} should map to Unsupported, got {err:?}"
+            );
+        }
+    }
+
+    /// 550 は従来どおりの写像（権限不足 / 存在しない）。ディレクトリを拒むサーバーもここへ来る。
+    #[test]
+    fn test_map_mfmt_error_keeps_ordinary_mapping_for_other_failures() {
+        let err = map_mfmt_error(
+            "/pub/a.txt",
+            unexpected(Status::FileUnavailable, "Permission denied"),
+        );
+        assert!(matches!(err, AppError::PermissionDenied(_)), "{err:?}");
+    }
+
+    fn unexpected(status: Status, body: &str) -> FtpError {
+        FtpError::UnexpectedResponse(suppaftp::types::Response::new(
+            status,
+            body.as_bytes().to_vec(),
+        ))
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, TimestampSupport};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::sftp_filesystem::blocking;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
@@ -34,6 +34,7 @@ use crate::infrastructure::sftp_filesystem::session::{
 use crate::infrastructure::sftp_filesystem::transfer::{SftpReader, SftpWriter};
 use russh::client;
 use russh_sftp::client::SftpSession as RusshSftpSession;
+use russh_sftp::protocol::FileAttributes;
 use russh_sftp::protocol::FileType as SftpFileType;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -275,6 +276,37 @@ impl ConnectionProvider for SftpProvider {
         self.block_on(delete_recursive(&session.sftp, remote))
     }
 
+    fn update_modified_time(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+        mtime: std::time::SystemTime,
+    ) -> Result<(), AppError> {
+        let remote = to_remote_path(path);
+        let secs = to_sftp_seconds(mtime)?;
+        // SETSTAT の `ACMODTIME` は**アクセス日時と更新日時を対で送る**フラグで、russh-sftp は
+        // `atime` が `None` でもフラグを立てて 0（1970-01-01）を書き込む。現在値を読んで
+        // 詰め直さないと、更新日時を直すたびにアクセス日時を潰すことになる。
+        let current_atime = self
+            .block_on(session.sftp.metadata(remote.clone()))
+            .map_err(map_sftp_error)?
+            .atime;
+        // `FileAttributes::empty()` から組む（`Default` は「ダミー属性」で size=0 /
+        // permissions=0o777 が入っており、そのまま送るとファイルを切り詰めてモードも書き換える）。
+        let mut attrs = FileAttributes::empty();
+        attrs.atime = Some(current_atime.unwrap_or(secs));
+        attrs.mtime = Some(secs);
+        self.block_on(session.sftp.set_metadata(remote, attrs))
+            .map_err(map_sftp_error)
+    }
+
+    fn timestamp_change_support(&self) -> TimestampSupport {
+        // `SSH_FXP_SETSTAT` はプロトコル必須のオペレーションで、ファイルにもディレクトリにも効く。
+        // 一方 SFTP v3 の属性は更新日時とアクセス日時しか持たない（作成日時が無い）ので
+        // `ModifiedOnly`（#1828）。
+        TimestampSupport::ModifiedOnly
+    }
+
     fn open_write(
         &self,
         lease: SessionLease<Self::Session>,
@@ -320,6 +352,27 @@ impl ConnectionProvider for SftpProvider {
 /// あって、正規 URL（`sftp://user@host:22/upload/sub`）ではない。本関数は区切りを揃えるだけ
 /// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
 /// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+/// [`SystemTime`](std::time::SystemTime) を SFTP v3 の秒（Unix 時刻・`u32`）へ変換する（#1828）。
+///
+/// v3 の `atime` / `mtime` は **32 ビット符号なし**なので、1970-01-01 より前と 2106-02-07 以降は
+/// 表現できない。ダイアログの日時ピッカーはそこまで動かせるため、黙って丸めずエラーにする——
+/// 丸めると「設定できました」と出たうえで別の日時が入る。
+fn to_sftp_seconds(time: std::time::SystemTime) -> Result<u32, AppError> {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| out_of_range_error())?
+        .as_secs();
+    u32::try_from(secs).map_err(|_| out_of_range_error())
+}
+
+/// [`to_sftp_seconds`] の範囲外エラー。
+fn out_of_range_error() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "SFTP timestamps are 32-bit Unix seconds (1970-01-01 .. 2106-02-07)",
+    ))
+}
+
 fn to_remote_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("SFTP", &s);
