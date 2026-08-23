@@ -294,6 +294,13 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         })
     }
 
+    /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。
+    ///
+    /// 受け付けるかは provider 側の宣言で決まる
+    /// （[`Self::timestamp_change_support`]）。宣言が `None` の provider では
+    /// [`ConnectionProvider::update_modified_time`] の既定が
+    /// [`AppError::Unsupported`] を返すため、呼び出し口の門番を抜けて届いても
+    /// **黙って成功したことにはならない**（#1828）。
     fn update_timestamps(
         &self,
         path: &Path,
@@ -308,6 +315,14 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
                 .with_session_write(|s| self.pool.provider().update_modified_time(s, path, mtime)),
             None => Ok(()),
         }
+    }
+
+    /// タイムスタンプ変更の対応範囲は provider の宣言をそのまま返す（#1828）。
+    ///
+    /// 接続型はプロトコルごとに機構が別々なので、共通層で一律に決められない
+    /// （[`ConnectionProvider::timestamp_change_support`] に理由がある）。
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        self.pool.provider().timestamp_change_support()
     }
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
@@ -337,7 +352,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::file_system::{VecSink, collect_directory};
+    use crate::domain::file_system::{TimestampSupport, VecSink, collect_directory};
     use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
     use crate::infrastructure::connection_filesystem::mock::{MockConnectionProvider, MockRemote};
     use std::sync::atomic::AtomicBool;
@@ -383,6 +398,53 @@ mod tests {
     fn test_name_equivalence_follows_provider() {
         let fs = fs_with(MockRemote::with_dirs(&["/"]));
         assert_eq!(fs.name_equivalence(), NameEquivalence::Exact);
+    }
+
+    /// 能力宣言は provider から素通しする（#1828）。宣言していない provider は
+    /// [`TimestampSupport::None`]。
+    #[test]
+    fn test_timestamp_change_support_follows_provider() {
+        let fs = fs_with(MockRemote::with_dirs(&["/"]));
+        assert_eq!(fs.timestamp_change_support(), TimestampSupport::None);
+    }
+
+    /// 宣言していない provider へ更新日時が届いたら**エラーにする**（#1828）。
+    ///
+    /// 呼び出し口（#939 のダイアログ / #1486 のフォルダー日時保持）は宣言で門番されるので
+    /// 通常は届かない。ここが `Ok(())` だと、門番を足し忘れた新しい経路が
+    /// 「変更しました」と言いながら値を変えない——最も気付きにくい壊れ方になる。
+    #[test]
+    fn test_update_timestamps_fails_when_provider_does_not_declare_support() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        let fs = fs_with(remote);
+
+        let result = fs.update_timestamps(
+            Path::new("/a.txt"),
+            None,
+            Some(std::time::UNIX_EPOCH),
+            None,
+            None,
+        );
+        assert!(matches!(result, Err(AppError::Unsupported)), "{result:?}");
+    }
+
+    /// 更新日時を伴わない呼び出しは何もしない（作成日時・アクセス日時は接続型に無い）。
+    /// 非対応の provider でも**エラーにはしない**——書くものが無いだけで、失敗ではない。
+    #[test]
+    fn test_update_timestamps_without_modified_is_a_no_op() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        remote.put_file("/a.txt", b"hello");
+        let fs = fs_with(remote);
+
+        let result = fs.update_timestamps(
+            Path::new("/a.txt"),
+            Some(std::time::UNIX_EPOCH),
+            None,
+            Some(std::time::UNIX_EPOCH),
+            None,
+        );
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

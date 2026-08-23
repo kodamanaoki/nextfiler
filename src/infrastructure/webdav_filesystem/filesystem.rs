@@ -685,9 +685,12 @@ impl WritableFileSystem for WebDavFileSystem {
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
         // WebDAV の `getlastmodified` は保護プロパティ（RFC 4918 §15.7）で、PROPPATCH での
-        // 更新はサーバー依存かつ多くが拒否する。無視して成功扱いにする（FTP の
+        // 更新はサーバー依存かつ多くが拒否する。**変更できない**ので
+        // `timestamp_change_support()` は既定の `None` を返す（宣言と実装が一致している）。
+        // 呼び出し口はその宣言で門番されるためここへは届かないが、届いたときに黙って
+        // 成功を返さないよう `Unsupported` にする（#1828。接続型 provider の
         // `update_modified_time` 既定と同じ扱い）。
-        Ok(())
+        Err(AppError::Unsupported)
     }
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {

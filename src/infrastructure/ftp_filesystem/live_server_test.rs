@@ -6,6 +6,19 @@
 //!
 //! 外部ネットワーク・第三者サーバーに依存するため既定では実行しない。手動実行:
 //! `cargo test --lib ftp_filesystem::live_server_test -- --ignored --nocapture`
+//!
+//! # 書き込み可能サーバー向け（#1828）
+//!
+//! `MFMT`（更新日時の書き換え）は rebex では測れない（読み取り専用）。**書き込める FTP
+//! サーバー**を環境変数で指定したときだけ走るテストを別に置く（WebDAV(#870) / S3(#407) と
+//! 同じ方式）:
+//!
+//! ```text
+//! $env:NEXTFILER_FTP_HOST="127.0.0.1"; $env:NEXTFILER_FTP_PORT="21"
+//! $env:NEXTFILER_FTP_USER="tester";    $env:NEXTFILER_FTP_PASS="testpass"
+//! $env:NEXTFILER_FTP_DIR="/upload"     # 書き込めるディレクトリ（既定 "/"）
+//! cargo test --lib ftp_filesystem::live_server_test -- --ignored --nocapture --test-threads=1
+//! ```
 
 use crate::domain::credential::Credential;
 use crate::domain::file_system::collect_directory;
@@ -73,6 +86,133 @@ fn live_plain_ftp_register_list_and_download() {
     reader.read_to_end(&mut buf).expect("read readme");
     assert!(!buf.is_empty(), "readme.txt should not be empty");
     println!("plain FTP readme.txt: {} bytes", buf.len());
+}
+
+/// 書き込み可能な実 FTP サーバーで `MFMT`（#1828）を測る。
+///
+/// **モックでは原理的に測れないことを 2 つ見る**: ①サーバーが `MFMT` を受け付けるか
+/// （任意拡張なので実装していないサーバーが実在する）②**ディレクトリにも効くか**
+/// （#1486 のフォルダー日時保持が実際に使う対象。ファイルだけ許すサーバーがある）。
+///
+/// 書き戻した値の確認は `LIST` 由来の一覧を通す——つまりアプリが実際に見る経路で突き合わせる。
+/// ただし **`LIST` は 6 か月より古いエントリの時刻を落として年に置き換える**（`May 17  2023`）
+/// ので、突き合わせは**日単位**で行う。「6 か月以内の日時」を定数で置くと、その定数が古く
+/// なった日からテストが落ちる時限装置になるため、精度ではなく固定できるほうを採る。
+#[test]
+#[ignore = "requires a writable FTP server (set NEXTFILER_FTP_* env vars)"]
+fn live_update_modified_time_over_ftp() {
+    let Some(env) = LiveFtpEnv::from_env() else {
+        println!("NEXTFILER_FTP_HOST is not set; skipping");
+        return;
+    };
+    let (_d, h) = temp_holder();
+    let fs = h
+        .register(
+            &env.host,
+            env.port,
+            &env.user,
+            false,
+            Credential::UsernamePassword {
+                username: env.user.clone(),
+                domain: None,
+                password: env.pass.clone(),
+            },
+            false,
+        )
+        .expect("register live ftp");
+    let writable = fs.as_writable().expect("FTP must be writable");
+
+    assert_eq!(
+        writable.timestamp_change_support(),
+        crate::domain::file_system::TimestampSupport::ModifiedOnly,
+        "FTP declares MFMT support"
+    );
+
+    // 2023-05-17T09:41:00Z。分単位で比較するため秒は 0 にしておく。
+    let wanted = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_684_316_460);
+
+    // ── ファイル ────────────────────────────────────────────────────────
+    let file = join(&env.dir, "nextfiler-mfmt-test.txt");
+    writable
+        .create_file(Path::new(&env.dir), "nextfiler-mfmt-test.txt")
+        .expect("create test file");
+    let file_result = writable.update_timestamps(Path::new(&file), None, Some(wanted), None, None);
+    println!("MFMT on file  -> {file_result:?}");
+    if file_result.is_ok() {
+        let got = fs
+            .get_item(Path::new(&file))
+            .expect("stat file")
+            .last_modified;
+        println!("  read back: {got:?} (wanted {wanted:?})");
+        assert_eq!(
+            got.map(to_days),
+            Some(to_days(wanted)),
+            "the server should report the timestamp we wrote"
+        );
+    }
+
+    // ── ディレクトリ ────────────────────────────────────────────────────
+    let dir = join(&env.dir, "nextfiler-mfmt-test-dir");
+    writable
+        .create_dir(Path::new(&dir), None)
+        .expect("create test dir");
+    let dir_result = writable.update_timestamps(Path::new(&dir), None, Some(wanted), None, None);
+    println!("MFMT on dir   -> {dir_result:?}");
+    if dir_result.is_ok() {
+        let got = fs
+            .get_item(Path::new(&dir))
+            .expect("stat dir")
+            .last_modified;
+        println!("  read back: {got:?} (wanted {wanted:?})");
+    }
+
+    // 後始末（失敗しても本体の結果は出し切ってから）。
+    let _ = writable.delete_items(&[std::path::PathBuf::from(&file)], None, None, None, None);
+    let _ = writable.delete_items(&[std::path::PathBuf::from(&dir)], None, None, None, None);
+
+    // ファイルへ効かないサーバーは `Unsupported` を返すはず（黙って成功してはならない）。
+    if let Err(e) = file_result {
+        assert!(
+            matches!(e, crate::domain::error::AppError::Unsupported),
+            "an MFMT-less server must report Unsupported, got {e:?}"
+        );
+    }
+}
+
+/// 書き込み可能サーバーの接続情報（環境変数）。
+struct LiveFtpEnv {
+    host: String,
+    port: u16,
+    user: String,
+    pass: String,
+    dir: String,
+}
+
+impl LiveFtpEnv {
+    fn from_env() -> Option<Self> {
+        let host = std::env::var("NEXTFILER_FTP_HOST").ok()?;
+        Some(Self {
+            host,
+            port: std::env::var("NEXTFILER_FTP_PORT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(PORT),
+            user: std::env::var("NEXTFILER_FTP_USER").unwrap_or_else(|_| "anonymous".to_string()),
+            pass: std::env::var("NEXTFILER_FTP_PASS").unwrap_or_default(),
+            dir: std::env::var("NEXTFILER_FTP_DIR").unwrap_or_else(|_| "/".to_string()),
+        })
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+/// `LIST` は古いエントリの時刻を持たないため、比較は日に丸めて行う。
+fn to_days(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
 }
 
 #[test]

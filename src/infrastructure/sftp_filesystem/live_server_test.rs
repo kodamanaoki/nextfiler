@@ -65,6 +65,65 @@ fn credential() -> Credential {
     }
 }
 
+/// 本物の OpenSSH に対して更新日時の書き換え（#1828）を測る。
+///
+/// in-process サーバー（[`super::server_test`]）は russh 自身の実装が相手なので、
+/// **実サーバーが `SSH_FXP_SETSTAT` をどう解釈するか**は測れない。ここで見るのは 2 点:
+/// ①`ACMODTIME` だけを立てた SETSTAT を受け付けるか（サイズやモードを送らないことが
+/// 「変更しない」と解釈されるか）②**ディレクトリにも効くか**（#1486 のフォルダー日時保持が
+/// 実際に使う対象）。
+#[test]
+#[ignore = "requires local SFTP dev server at 127.0.0.1:2222 (see module docs)"]
+fn live_update_modified_time_against_real_openssh() {
+    let fs = connect();
+
+    // 対象は使い捨てで作る（シードのファイルを書き換えると他のライブテストが影響を受ける）。
+    let dir = PathBuf::from("/upload/nextfiler-1828");
+    let file = PathBuf::from("/upload/nextfiler-1828/stamp.txt");
+    let _ = fs.delete_items(std::slice::from_ref(&dir), None, None, None, None);
+    fs.create_dir(&dir, None).expect("create test dir");
+    fs.create_file(&dir, "stamp.txt").expect("create test file");
+
+    // 2023-05-17T09:41:23Z。実サーバーは秒まで保つ。
+    let wanted = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_684_316_483);
+
+    // ① ファイル。サイズを送っていないので中身は失われない。
+    fs.update_timestamps(&file, None, Some(wanted), None, None)
+        .expect("real OpenSSH should accept an ACMODTIME-only SETSTAT");
+    let after = fs.get_item(&file).expect("stat file");
+    assert_eq!(after.last_modified, Some(wanted));
+    assert_eq!(after.size, 0, "SETSTAT must not truncate the file");
+
+    // ② ディレクトリ。
+    fs.update_timestamps(&dir, None, Some(wanted), None, None)
+        .expect("real OpenSSH should accept SETSTAT on a directory");
+    assert_eq!(
+        fs.get_item(&dir).expect("stat dir").last_modified,
+        Some(wanted)
+    );
+
+    fs.delete_items(&[dir], None, None, None, None)
+        .expect("clean up");
+}
+
+/// ホスト鍵 TOFU を済ませた接続済み FS を返す。
+fn connect() -> ConnectionFileSystem<SftpProvider> {
+    let runtime = client_runtime();
+    // known_hosts はプロセス内のストアに載れば足りる（接続のたびに読み直さない）。
+    let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime, known_hosts.clone());
+    let captured = provider
+        .probe_host_key(HOST, PORT, Duration::from_secs(10))
+        .expect("host key probe should succeed");
+    known_hosts
+        .insert(HOST, PORT, &captured.fingerprint)
+        .unwrap();
+    ConnectionFileSystem::new(ConnectionPool::new(provider, profile(), Some(credential())))
+}
+
 #[test]
 #[ignore = "requires local SFTP dev server at 127.0.0.1:2222 (see module docs)"]
 fn live_read_against_real_openssh() {

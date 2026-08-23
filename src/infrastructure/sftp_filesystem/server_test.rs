@@ -10,7 +10,9 @@
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::{Credential, CredentialKind};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
+use crate::domain::file_system::{
+    FileSystem, TimestampSupport, WritableFileSystem, collect_directory,
+};
 use crate::infrastructure::connection_filesystem::{ConnectionFileSystem, ConnectionPool};
 use crate::infrastructure::sftp_filesystem::agent::DynAgentClient;
 use crate::infrastructure::sftp_filesystem::host_key::{HostKeyStatus, KnownHostsStore};
@@ -53,6 +55,12 @@ ALux03uvhX2YNxQxj4sMAAAAE25leHRmaWxlci1zZnRwLXRlc3QBAg==
 enum Node {
     Dir,
     File(Vec<u8>),
+    /// シンボリックリンク（`lstat` が `LNK` を返す。中身は辿らないので保持しない）。#1828
+    Symlink,
+    /// `lstat` の応答をテストが直接決める項目（#1828）。属性は任意フィールドなので、
+    /// **欠けた応答**（`permissions` を返さない等）を模すのに使う——ノード種別から組み立てる
+    /// [`attrs_for`] では表せない。
+    Raw(FileAttributes),
 }
 
 type Tree = BTreeMap<String, Node>;
@@ -60,6 +68,25 @@ type Tree = BTreeMap<String, Node>;
 /// 書き込みを検証できるよう `Arc<Mutex<Tree>>` で共有する（読み取りテストは書き換えないが、
 /// 同じ機構を共有するため型は揃える）。
 type SharedTree = Arc<Mutex<Tree>>;
+
+/// `SSH_FXP_SETSTAT` で**サーバーが受け取ったそのままの属性**をパスごとに持つ（#1828）。
+///
+/// 値を `FileAttributes` のまま保つのが肝で、「送られなかった項目は `None` のまま」を
+/// テストから見える形にする——`size` や `permissions` が入っていれば、更新日時を直すだけの
+/// はずの操作がファイルを切り詰め／モードを書き換えていることになる。
+/// [`SftpHandler::stat`] はここに入った `atime` / `mtime` を返すので、書いた値の読み戻しも
+/// 同じ 1 つの状態で確かめられる。
+type SharedAttrs = Arc<Mutex<HashMap<String, FileAttributes>>>;
+
+/// 更新日時テストの種となるアクセス日時（2001-09-09T01:46:40Z）。
+///
+/// `SETSTAT` の `ACMODTIME` はアクセス日時と更新日時を**対で**送るフラグなので、更新日時だけを
+/// 変えたいときも現在のアクセス日時を読んで詰め直す必要がある。0 以外の値を種にしておくと、
+/// 詰め直しを忘れた実装（russh-sftp は `None` を 0 として書き出す）が赤で落ちる。
+const SEED_ATIME: u32 = 1_000_000_000;
+
+/// 更新日時テストの種となる更新日時（2005-03-18T01:58:31Z）。
+const SEED_MTIME: u32 = 1_111_111_111;
 
 fn sample_tree() -> SharedTree {
     let mut t = Tree::new();
@@ -125,16 +152,27 @@ fn file_attrs(len: u64) -> FileAttributes {
     }
 }
 
+fn link_attrs() -> FileAttributes {
+    FileAttributes {
+        permissions: Some(0o120777),
+        ..Default::default()
+    }
+}
+
 fn attrs_for(node: &Node) -> FileAttributes {
     match node {
         Node::Dir => dir_attrs(),
         Node::File(b) => file_attrs(b.len() as u64),
+        Node::Symlink => link_attrs(),
+        Node::Raw(attrs) => attrs.clone(),
     }
 }
 
 #[derive(Clone)]
 struct TestServer {
     tree: SharedTree,
+    /// `setstat` が受け取った属性（#1828）。
+    attrs: SharedAttrs,
     /// 公開鍵認証で受理する唯一の鍵（`None` なら公開鍵認証を一切受理しない）。
     /// SSH エージェント認証（#949）のテストで使う。
     authorized_key: Option<PublicKey>,
@@ -147,6 +185,7 @@ impl russh::server::Server for TestServer {
     fn new_client(&mut self, _addr: Option<SocketAddr>) -> SshHandler {
         SshHandler {
             tree: self.tree.clone(),
+            attrs: self.attrs.clone(),
             authorized_key: self.authorized_key.clone(),
             publickey_attempts: self.publickey_attempts.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
@@ -156,6 +195,7 @@ impl russh::server::Server for TestServer {
 
 struct SshHandler {
     tree: SharedTree,
+    attrs: SharedAttrs,
     authorized_key: Option<PublicKey>,
     publickey_attempts: Arc<AtomicUsize>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
@@ -222,6 +262,7 @@ impl russh::server::Handler for SshHandler {
             session.channel_success(channel_id)?;
             let handler = SftpHandler {
                 tree: self.tree.clone(),
+                attrs: self.attrs.clone(),
                 dir_read: HashSet::new(),
             };
             russh_sftp::server::run(channel.into_stream(), handler).await;
@@ -235,6 +276,8 @@ impl russh::server::Handler for SshHandler {
 /// インメモリツリーを SFTP プロトコルで公開する読み書きハンドラー。
 struct SftpHandler {
     tree: SharedTree,
+    /// `setstat` で受け取った属性（`stat` の応答にも反映する）。
+    attrs: SharedAttrs,
     /// 既に一覧を返した opendir ハンドル（次回 readdir で Eof を返す）。
     dir_read: HashSet<String>,
 }
@@ -275,10 +318,13 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         let tree = self.tree.lock().await;
         let node = tree.get(&path).ok_or(StatusCode::NoSuchFile)?;
-        Ok(Attrs {
-            id,
-            attrs: attrs_for(node),
-        })
+        let mut attrs = attrs_for(node);
+        // 種 / `setstat` で入った日時があればそれを返す（書いた値の読み戻し）。
+        if let Some(stored) = self.attrs.lock().await.get(&path) {
+            attrs.atime = stored.atime;
+            attrs.mtime = stored.mtime;
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
@@ -342,7 +388,9 @@ impl russh_sftp::server::Handler for SftpHandler {
                     id,
                     handle: filename,
                 }),
-                Some(Node::Dir) => Err(StatusCode::Failure),
+                Some(Node::Dir) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
+                    Err(StatusCode::Failure)
+                }
                 None => Err(StatusCode::NoSuchFile),
             }
         }
@@ -408,7 +456,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         let mut tree = self.tree.lock().await;
         match tree.get(&path) {
             Some(Node::Dir) => {}
-            Some(Node::File(_)) => return Err(StatusCode::Failure),
+            Some(Node::File(_)) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
+                return Err(StatusCode::Failure);
+            }
             None => return Err(StatusCode::NoSuchFile),
         }
         // 空ディレクトリのみ削除できる（OpenSSH と同じ）。
@@ -422,7 +472,7 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         let mut tree = self.tree.lock().await;
         match tree.get(&filename) {
-            Some(Node::File(_)) => {
+            Some(Node::File(_)) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
                 tree.remove(&filename);
                 Ok(ok_status(id))
             }
@@ -445,6 +495,23 @@ impl russh_sftp::server::Handler for SftpHandler {
         Ok(ok_status(id))
     }
 
+    /// `SSH_FXP_SETSTAT`（#1828）。受け取った属性を**そのまま**控える。
+    ///
+    /// 実サーバーは立っているフラグの項目だけを適用するが、ここでは「何が送られてきたか」を
+    /// テストへ見せるのが目的なので、加工せずに保存する。
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        if !self.tree.lock().await.contains_key(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.attrs.lock().await.insert(path, attrs);
+        Ok(ok_status(id))
+    }
+
     async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
         Ok(ok_status(id))
     }
@@ -453,8 +520,14 @@ impl russh_sftp::server::Handler for SftpHandler {
 /// ループバック上にテストサーバーを立て、`(port, ランタイム保持ガード)` を返す。
 /// ランタイムはテスト終了まで生かす（drop で受理ループが止まる）。
 fn start_server(tree: SharedTree) -> (u16, Runtime) {
-    let (port, rt, _attempts) = start_server_with_authorized_key(tree, None);
+    let (port, rt, _attrs, _attempts) = start_server_with_authorized_key(tree, None);
     (port, rt)
+}
+
+/// [`start_server`] の属性つき版。第 3 要素で `setstat` が受け取った属性を覗ける（#1828）。
+fn start_server_with_attrs(tree: SharedTree) -> (u16, Runtime, SharedAttrs) {
+    let (port, rt, attrs, _attempts) = start_server_with_authorized_key(tree, None);
+    (port, rt, attrs)
 }
 
 /// [`start_server`] の公開鍵認証つき版。`authorized_key` を渡すと、その鍵だけを
@@ -462,7 +535,7 @@ fn start_server(tree: SharedTree) -> (u16, Runtime) {
 fn start_server_with_authorized_key(
     tree: SharedTree,
     authorized_key: Option<PublicKey>,
-) -> (u16, Runtime, Arc<AtomicUsize>) {
+) -> (u16, Runtime, SharedAttrs, Arc<AtomicUsize>) {
     let rt = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -478,15 +551,17 @@ fn start_server_with_authorized_key(
         ..Default::default()
     });
     let publickey_attempts = Arc::new(AtomicUsize::new(0));
+    let attrs: SharedAttrs = Arc::new(Mutex::new(HashMap::new()));
     let mut server = TestServer {
         tree,
+        attrs: attrs.clone(),
         authorized_key,
         publickey_attempts: publickey_attempts.clone(),
     };
     rt.spawn(async move {
         let _ = server.run_on_socket(config, &listener).await;
     });
-    (port, rt, publickey_attempts)
+    (port, rt, attrs, publickey_attempts)
 }
 
 /// クライアント側（プロバイダー）のランタイム。
@@ -693,6 +768,328 @@ fn test_end_to_end_write_over_real_sftp() {
     )
     .unwrap();
     assert!(!fs.exists(Path::new("/upload/renamed.bin")));
+}
+
+/// 更新日時の書き換え（#1828）を実プロトコルで通す。
+///
+/// 見るのは「更新日時が入ったか」だけではない——`SSH_FXP_SETSTAT` はフラグの立った項目を
+/// **まとめて**適用するので、更新日時を直すつもりの 1 回でファイルが切り詰められたり
+/// アクセス日時が 1970 年へ飛んだりしうる。サーバーが受け取った属性そのものを突き合わせる。
+#[test]
+fn test_update_modified_time_over_real_sftp() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    // 種の日時が読めていること（この後の「保たれた」の対照になる）。
+    let before = fs.get_item(Path::new("/upload/file.txt")).unwrap();
+    assert_eq!(before.last_modified, Some(unix(SEED_MTIME)));
+
+    let wanted = unix(1_700_000_000);
+    fs.update_timestamps(
+        Path::new("/upload/file.txt"),
+        None,
+        Some(wanted),
+        None,
+        None,
+    )
+    .expect("SFTP should accept a modified-time change");
+
+    // 1. サーバーが受け取った属性: 更新日時は指定値、アクセス日時は**種のまま**。
+    let received = received_attrs(&server_attrs, "/upload/file.txt");
+    assert_eq!(received.mtime, Some(1_700_000_000));
+    assert_eq!(
+        received.atime,
+        Some(SEED_ATIME),
+        "atime must be carried over; russh-sftp writes 0 (1970-01-01) when it is None"
+    );
+
+    // 2. 更新日時以外は送らない。`size` が入れば切り詰め、`permissions` が入ればモード変更になる。
+    assert_eq!(received.size, None, "SETSTAT with a size would truncate");
+    assert_eq!(received.permissions, None);
+    assert_eq!(received.uid, None);
+    assert_eq!(received.gid, None);
+
+    // 3. 読み戻しても同じ値。
+    let after = fs.get_item(Path::new("/upload/file.txt")).unwrap();
+    assert_eq!(after.last_modified, Some(wanted));
+}
+
+/// フォルダーにも効く（#1486 のフォルダー日時保持が実際に使う対象）。
+#[test]
+fn test_update_modified_time_applies_to_directories_over_real_sftp() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let wanted = unix(1_600_000_000);
+    fs.update_timestamps(Path::new("/upload/dir"), None, Some(wanted), None, None)
+        .expect("SFTP should accept a modified-time change on a directory");
+
+    assert_eq!(
+        received_attrs(&server_attrs, "/upload/dir").mtime,
+        Some(1_600_000_000)
+    );
+    let after = fs.get_item(Path::new("/upload/dir")).unwrap();
+    assert_eq!(after.last_modified, Some(wanted));
+}
+
+/// `modified` が無い呼び出しは何も送らない（作成日時・アクセス日時は SFTP v3 に無い）。
+#[test]
+fn test_update_timestamps_without_modified_sends_nothing_over_real_sftp() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let created = unix(1_700_000_000);
+    fs.update_timestamps(
+        Path::new("/upload/file.txt"),
+        Some(created),
+        None,
+        Some(created),
+        None,
+    )
+    .expect("a call without a modified time is a no-op, not an error");
+
+    assert!(
+        !setstat_received(&server_attrs, "/upload/file.txt"),
+        "no SETSTAT should be sent when there is no modified time to write"
+    );
+}
+
+/// SFTP v3 の日時は 32 ビット符号なし秒。表現できない日時は**送る前に**エラーにする（#1828）。
+///
+/// 丸めて送ると「設定できました」と出たうえで別の日時が入る。日時ピッカーは 2106 年より先も
+/// 1970 年より前も指せるので、到達しうる。
+#[test]
+fn test_update_modified_time_rejects_out_of_range_over_real_sftp() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    // 2106-02-07T06:28:16Z（u32 の上限 +1 秒）。
+    let too_far = unix_u64(u32::MAX as u64 + 1);
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/file.txt"),
+            None,
+            Some(too_far),
+            None,
+            None,
+        )
+        .expect_err("timestamps beyond 2106 cannot be represented in SFTP v3");
+    assert!(matches!(err, AppError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput));
+
+    // 1969-12-31T23:59:59Z（エポック以前）。
+    let before_epoch = std::time::UNIX_EPOCH - Duration::from_secs(1);
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/file.txt"),
+            None,
+            Some(before_epoch),
+            None,
+            None,
+        )
+        .expect_err("timestamps before 1970 cannot be represented in SFTP v3");
+    assert!(matches!(err, AppError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput));
+
+    assert!(
+        !setstat_received(&server_attrs, "/upload/file.txt"),
+        "a rejected timestamp must not reach the server"
+    );
+}
+
+/// **シンボリックリンクへは送らない**（PR#1836 レビュー P2）。
+///
+/// SFTP v3 に `lsetstat` は無く `SSH_FXP_SETSTAT` はリンクを辿るので、送れば選んだリンクではなく
+/// **リンク先の実体**の日時が変わる——別ディレクトリの無関係なファイルを書き換えうる。
+/// 辿るくらいなら断る。
+#[test]
+fn test_update_modified_time_refuses_to_follow_a_symlink_over_real_sftp() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/link"),
+            None,
+            Some(unix(1_700_000_000)),
+            None,
+            None,
+        )
+        .expect_err("a symlink target must not be touched");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+
+    // 種のまま＝SETSTAT が届いていない（届いていれば mtime が指定値になる）。
+    assert_eq!(
+        received_attrs(&server_attrs, "/upload/link").mtime,
+        Some(SEED_MTIME)
+    );
+}
+
+/// **種別を確定できない応答へも送らない**（PR#1836 レビュー P2 の再確認）。
+///
+/// `FileAttributes::is_symlink()` は種別ビットを `permissions` から読むので、サーバーが
+/// `permissions` を省くと**リンクでも `false`** を返す。「リンクを弾く」だけの実装はここを
+/// 素通りし、`SETSTAT` がリンク先の実体を書き換える——上のシンボリックリンクのテストが緑でも
+/// 元の欠陥はそのまま残る。日時は返しているので、失敗の理由が日時の欠落でないことも同時に示す。
+#[test]
+fn test_update_modified_time_refuses_when_the_type_cannot_be_determined() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/link-no-perms"),
+            None,
+            Some(unix(1_700_000_000)),
+            None,
+            None,
+        )
+        .expect_err("without a type we cannot promise the target is not a symlink");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+
+    assert!(
+        !setstat_received(&server_attrs, "/upload/link-no-perms"),
+        "a SETSTAT must not be sent when the target might be a symlink"
+    );
+}
+
+/// **アクセス日時を返さない項目へは送らない**（PR#1836 レビュー P2）。
+///
+/// `ACMODTIME` はアクセス日時と更新日時を対で送るフラグで、russh-sftp は `atime` が `None` でも
+/// 0（1970-01-01）を書き出す。現在値を詰め直せないなら、送れば必ずアクセス日時を壊す——
+/// UI は `ModifiedOnly` としてアクセス日時の欄を無効化しているのに、見えないところで別の属性が
+/// 変わることになる。SFTP の属性は任意フィールドなので、日時を返さない項目は実在しうる
+/// （フラグが 1 ビットなので、落ちるときはアクセス日時と更新日時が揃って落ちる）。
+#[test]
+fn test_update_modified_time_refuses_when_the_server_reports_no_access_time() {
+    let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
+    seed_times(&server_attrs);
+    let (fs, _known_hosts_dir) = connect_fs(port);
+
+    let err = fs
+        .update_timestamps(
+            Path::new("/upload/no-atime.txt"),
+            None,
+            Some(unix(1_700_000_000)),
+            None,
+            None,
+        )
+        .expect_err("without a current access time the modified-only contract cannot be kept");
+    assert!(matches!(err, AppError::Unsupported), "{err:?}");
+
+    // 種のまま（両方 `None`）＝ SETSTAT が届いていない。届いていれば両方 `Some` になる。
+    let received = received_attrs(&server_attrs, "/upload/no-atime.txt");
+    assert_eq!(received.mtime, None, "no SETSTAT should have arrived");
+    assert_eq!(received.atime, None);
+}
+
+/// 能力宣言は provider から来る（#1828）。SFTP は `ModifiedOnly`。
+///
+/// この宣言が `None` に戻ると、#939 のダイアログは日時欄を無効化し、#1486 のフォルダー日時保持は
+/// 宛先が SFTP のとき黙って何もしなくなる。実装（`update_modified_time`）と対で固定する。
+#[test]
+fn test_timestamp_change_support_is_modified_only_for_sftp() {
+    let (port, _server_rt) = start_server(timestamped_tree());
+    let (fs, _known_hosts_dir) = connect_fs(port);
+    assert_eq!(
+        fs.timestamp_change_support(),
+        TimestampSupport::ModifiedOnly
+    );
+}
+
+/// 更新日時テスト用のツリー。ファイルとフォルダーを 1 つずつ持つ。
+fn timestamped_tree() -> SharedTree {
+    let mut t = Tree::new();
+    t.insert("/".to_string(), Node::Dir);
+    t.insert("/upload".to_string(), Node::Dir);
+    t.insert("/upload/dir".to_string(), Node::Dir);
+    t.insert(
+        "/upload/file.txt".to_string(),
+        Node::File(b"timestamped\n".to_vec()),
+    );
+    t.insert("/upload/link".to_string(), Node::Symlink);
+    t.insert(
+        "/upload/no-atime.txt".to_string(),
+        Node::File(b"x".to_vec()),
+    );
+    // `permissions` を返さないリンク。日時は返すので「読めるのに種別が分からない」形になる。
+    t.insert(
+        "/upload/link-no-perms".to_string(),
+        Node::Raw(FileAttributes {
+            atime: Some(SEED_ATIME),
+            mtime: Some(SEED_MTIME),
+            ..FileAttributes::empty()
+        }),
+    );
+    Arc::new(Mutex::new(t))
+}
+
+/// [`timestamped_tree`] の各項目へ種の日時を入れる（`stat` がこれを返す）。
+fn seed_times(attrs: &SharedAttrs) {
+    let seed = FileAttributes {
+        atime: Some(SEED_ATIME),
+        mtime: Some(SEED_MTIME),
+        ..FileAttributes::empty()
+    };
+    let mut guard = attrs.blocking_lock();
+    guard.insert("/upload/file.txt".to_string(), seed.clone());
+    guard.insert("/upload/dir".to_string(), seed.clone());
+    guard.insert("/upload/link".to_string(), seed);
+    // 日時を返さないサーバー／項目を模す（SFTP の属性は任意フィールド）。**両方**落とすのは、
+    // v3 の `ACMODTIME` がアクセス日時と更新日時をまとめて表す 1 ビットだから——「更新日時は
+    // 返すがアクセス日時は返さない」は線の上に存在しない（片方だけ `Some` で組んでも、
+    // russh-sftp はフラグを立てて相方を 0 として書き出す。実際それでこのテストは一度素通りした）。
+    guard.insert("/upload/no-atime.txt".to_string(), FileAttributes::empty());
+}
+
+/// ホスト鍵 TOFU を済ませた接続済み FS を返す（更新日時テストの定型）。
+///
+/// 第 2 要素の一時ディレクトリは known_hosts の置き場。**テストの終わりまで保持すること**
+/// （drop するとファイルごと消える）。
+fn connect_fs(port: u16) -> (ConnectionFileSystem<SftpProvider>, tempfile::TempDir) {
+    let runtime = client_runtime();
+    let known_hosts_dir = tempfile::tempdir().unwrap();
+    let known_hosts = Arc::new(KnownHostsStore::with_path(
+        known_hosts_dir.path().join("known_hosts.json"),
+    ));
+    let provider = SftpProvider::new(runtime, known_hosts.clone());
+    let captured = provider
+        .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
+        .expect("host key probe should succeed");
+    known_hosts
+        .insert("127.0.0.1", port, &captured.fingerprint)
+        .unwrap();
+    let fs = ConnectionFileSystem::new(ConnectionPool::new(
+        provider,
+        profile(port),
+        Some(password_credential()),
+    ));
+    (fs, known_hosts_dir)
+}
+
+/// サーバーが `setstat` で受け取った属性を取り出す。
+fn received_attrs(attrs: &SharedAttrs, path: &str) -> FileAttributes {
+    attrs
+        .blocking_lock()
+        .get(path)
+        .cloned()
+        .unwrap_or_else(|| panic!("no SETSTAT was received for {path}"))
+}
+
+/// `setstat` がそのパスへ届いたか（種を入れていないツリーで使う）。
+fn setstat_received(attrs: &SharedAttrs, path: &str) -> bool {
+    attrs.blocking_lock().contains_key(path)
+}
+
+/// Unix 秒から [`SystemTime`](std::time::SystemTime) を作る。
+fn unix(secs: u32) -> std::time::SystemTime {
+    unix_u64(secs as u64)
+}
+
+fn unix_u64(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(secs)
 }
 
 /// tokio ランタイムコンテキスト内（＝ UI スレッド相当）から同期 API を呼んでもパニックしない
@@ -1014,7 +1411,7 @@ async fn connect_trusted(port: u16, known_hosts: Arc<KnownHostsStore>) -> Handle
 /// エージェントが持つ鍵をサーバーが許可していれば認証が通る。
 #[test]
 fn test_agent_auth_succeeds_with_authorized_identity() {
-    let (port, _server_rt, _attempts) =
+    let (port, _server_rt, _attrs, _attempts) =
         start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
     let dir = tempfile::tempdir().unwrap();
     let known_hosts = trusted_known_hosts(dir.path(), port);
@@ -1033,7 +1430,7 @@ fn test_agent_auth_succeeds_with_authorized_identity() {
 /// （成功が「常に成功する実装」ではないことを固定する）。
 #[test]
 fn test_agent_auth_fails_when_no_identity_is_authorized() {
-    let (port, _server_rt, _attempts) =
+    let (port, _server_rt, _attrs, _attempts) =
         start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
     let dir = tempfile::tempdir().unwrap();
     let known_hosts = trusted_known_hosts(dir.path(), port);
@@ -1075,7 +1472,7 @@ fn test_agent_auth_tries_each_identity_in_turn() {
     assert_eq!(identities.len(), 2);
     let second = identities[1].public_key().into_owned();
 
-    let (port, _server_rt, attempts) =
+    let (port, _server_rt, _attrs, attempts) =
         start_server_with_authorized_key(sample_tree(), Some(second));
     let dir = tempfile::tempdir().unwrap();
     let known_hosts = trusted_known_hosts(dir.path(), port);
@@ -1097,7 +1494,7 @@ fn test_agent_auth_tries_each_identity_in_turn() {
 /// 鍵を 1 本も持たないエージェントは、認証を試みる前に「鍵が無い」と分かるエラーになる。
 #[test]
 fn test_agent_auth_reports_empty_agent() {
-    let (port, _server_rt, _attempts) =
+    let (port, _server_rt, _attrs, _attempts) =
         start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
     let dir = tempfile::tempdir().unwrap();
     let known_hosts = trusted_known_hosts(dir.path(), port);
@@ -1128,7 +1525,7 @@ fn test_agent_auth_reports_empty_agent() {
 /// 「沈黙するエージェント」を作って、鍵一覧の取得が期限で打ち切られることを確かめる。
 #[test]
 fn test_agent_auth_times_out_when_agent_never_responds() {
-    let (port, _server_rt, _attempts) =
+    let (port, _server_rt, _attrs, _attempts) =
         start_server_with_authorized_key(sample_tree(), Some(public_key_of(TEST_AGENT_KEY_PEM)));
     let dir = tempfile::tempdir().unwrap();
     let known_hosts = trusted_known_hosts(dir.path(), port);

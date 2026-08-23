@@ -24,7 +24,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, TimestampSupport};
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use crate::infrastructure::sftp_filesystem::blocking;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
@@ -34,6 +34,7 @@ use crate::infrastructure::sftp_filesystem::session::{
 use crate::infrastructure::sftp_filesystem::transfer::{SftpReader, SftpWriter};
 use russh::client;
 use russh_sftp::client::SftpSession as RusshSftpSession;
+use russh_sftp::protocol::FileAttributes;
 use russh_sftp::protocol::FileType as SftpFileType;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -275,6 +276,67 @@ impl ConnectionProvider for SftpProvider {
         self.block_on(delete_recursive(&session.sftp, remote))
     }
 
+    /// **更新日時以外を動かせないときは送らない。** `SSH_FXP_SETSTAT` は立てたフラグの項目を
+    /// まとめて適用するので、「更新日時だけ」を守れない状況では中止するしかない。断る条件は 2 つ:
+    ///
+    /// - **シンボリックリンク、およびリンクでないと確定できない応答**。v3 に `lsetstat` が無く
+    ///   `SETSTAT` はリンクを辿るため、実行すると選んだリンクではなく**リンク先の実体**
+    ///   （別ディレクトリにあるかもしれない）の日時が変わる。
+    ///   [`update_timestamps`](crate::domain::file_system::WritableFileSystem::update_timestamps)
+    ///   の契約はリンク自体を対象にすることなので、辿るくらいなら断る。**種別が分からないときも
+    ///   断る**——`FileAttributes::is_symlink()` は種別ビットを `permissions` から読むので、
+    ///   サーバーが `permissions` を省くと**リンクでも `false` を返す**（属性は任意フィールド）。
+    ///   「リンクではない」を確かめずに送ると、その穴がそのままリンク先の書き換えになる。
+    /// - **サーバーがアクセス日時を返さない項目**。`ACMODTIME` はアクセス日時と更新日時を
+    ///   **対で送る**フラグで、russh-sftp は `atime` が `None` でもフラグを立てて 0
+    ///   （1970-01-01）を書き出す。現在値を詰め直せない以上、送れば必ずアクセス日時を壊す。
+    ///   SFTP の属性は任意フィールドなので、返さないサーバー／項目は実在しうる。
+    ///
+    /// 判定と現在値の取得は `symlink_metadata`（＝`SSH_FXP_LSTAT`）1 回で足りる——リンクでなければ
+    /// `stat` と同じ値を返すため。
+    fn update_modified_time(
+        &self,
+        session: &Self::Session,
+        path: &Path,
+        mtime: std::time::SystemTime,
+    ) -> Result<(), AppError> {
+        let remote = to_remote_path(path);
+        let secs = to_sftp_seconds(mtime)?;
+        let current = self
+            .block_on(session.sftp.symlink_metadata(remote.clone()))
+            .map_err(map_sftp_error)?;
+        // `permissions` が無いと種別を判定できない（`is_symlink()` はそのとき `false` を返す）。
+        // 「リンクではない」と言い切れない以上、送らない。
+        if current.permissions.is_none() {
+            log::info!(
+                "SFTP: the server reports no permissions for {remote}; cannot rule out a symlink"
+            );
+            return Err(AppError::Unsupported);
+        }
+        if current.is_symlink() {
+            log::info!("SFTP: refusing to set the modified time through a symlink: {remote}");
+            return Err(AppError::Unsupported);
+        }
+        let Some(atime) = current.atime else {
+            log::info!("SFTP: the server reports no access time for {remote}; not sending SETSTAT");
+            return Err(AppError::Unsupported);
+        };
+        // `FileAttributes::empty()` から組む（`Default` は「ダミー属性」で size=0 /
+        // permissions=0o777 が入っており、そのまま送るとファイルを切り詰めてモードも書き換える）。
+        let mut attrs = FileAttributes::empty();
+        attrs.atime = Some(atime);
+        attrs.mtime = Some(secs);
+        self.block_on(session.sftp.set_metadata(remote, attrs))
+            .map_err(map_sftp_error)
+    }
+
+    fn timestamp_change_support(&self) -> TimestampSupport {
+        // `SSH_FXP_SETSTAT` はプロトコル必須のオペレーションで、ファイルにもディレクトリにも効く。
+        // 一方 SFTP v3 の属性は更新日時とアクセス日時しか持たない（作成日時が無い）ので
+        // `ModifiedOnly`（#1828）。
+        TimestampSupport::ModifiedOnly
+    }
+
     fn open_write(
         &self,
         lease: SessionLease<Self::Session>,
@@ -324,6 +386,27 @@ fn to_remote_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("SFTP", &s);
     if s.is_empty() { "/".to_string() } else { s }
+}
+
+/// [`SystemTime`](std::time::SystemTime) を SFTP v3 の秒（Unix 時刻・`u32`）へ変換する（#1828）。
+///
+/// v3 の `atime` / `mtime` は **32 ビット符号なし**なので、1970-01-01 より前と 2106-02-07 以降は
+/// 表現できない。ダイアログの日時ピッカーはそこまで動かせるため、黙って丸めずエラーにする——
+/// 丸めると「設定できました」と出たうえで別の日時が入る。
+fn to_sftp_seconds(time: std::time::SystemTime) -> Result<u32, AppError> {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| out_of_range_error())?
+        .as_secs();
+    u32::try_from(secs).map_err(|_| out_of_range_error())
+}
+
+/// [`to_sftp_seconds`] の範囲外エラー。
+fn out_of_range_error() -> AppError {
+    AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "SFTP timestamps are 32-bit Unix seconds (1970-01-01 .. 2106-02-07)",
+    ))
 }
 
 /// ディレクトリパスと子名を `/` で連結する（重複スラッシュを作らない）。
