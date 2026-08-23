@@ -25,7 +25,8 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    ProgressInfo, SearchableFileSystem, TransferDest, TrashedItem, WritableFileSystem,
+    ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -156,24 +157,48 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// 単一アイテムを `dest_parent` 配下へコピーする（`new_name` があれば改名）。
+    ///
+    /// `modified` は**出所の更新日時**（#1835）。サーバーサイドのコピーは新しいオブジェクトを
+    /// 作るため、指定しなければ更新日時はコピー時刻になる。
+    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
+    /// **この値をコピー先の更新日時として反映すること**——[`update_modified_time`] で
+    /// 「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、能力の宣言と
+    /// 実際の振る舞いが割れている状態である（#1828 と同じ形）。
+    ///
+    /// `None` が渡るのは、宣言が `None` の provider（呼び出し側が出所の往復を省く）と、出所が
+    /// 更新日時を持たない / 取得に失敗した場合。**現在時刻などで埋めないこと。**
+    ///
+    /// [`update_modified_time`]: Self::update_modified_time
     fn copy_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// 単一アイテムを `dest_parent` 配下へ移動する（`new_name` があれば改名）。
     ///
     /// `new_name` が要るのは「両方残す」（#801）で別名へ移すときだけ。3 者とも移動は
     /// 1 リクエストで名前まで指定できるので、移動してから改名する 2 往復にはしないこと。
+    ///
+    /// `modified` は**出所の更新日時**（#1835）。移動そのものは既存オブジェクトの付け替えなので
+    /// 日時を動かさないが、**`new_name` を伴う移動は改名でもある**——実測 2026-08-23: Google
+    /// Drive は `name` を載せた PATCH で `modifiedTime` を現在時刻へ進める。同じリクエストに
+    /// `modifiedTime` を載せれば往復を増やさずに保てるので、`copy_one` と同じ契約にしてある
+    /// （[`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
+    /// この値を反映すること）。
+    ///
+    /// **`new_name` が `None` のときは `None` が渡る**。名前を変えない移動は日時を動かさず、
+    /// 出所を引く往復も要らない。
     fn move_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
     /// `dir` 直下に名前 `name` の項目があればそれを返す（衝突検出、#1153）。
@@ -474,21 +499,71 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             {
                 TransferPlan::Skip => continue,
                 TransferPlan::Send(new_name) => {
+                    let modified = self.source_modified(&http, src).await;
                     self.provider
-                        .copy_one(&http, src, dest, new_name.as_deref())
+                        .copy_one(&http, src, dest, new_name.as_deref(), modified)
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
+                    let modified = self.source_modified(&http, src).await;
                     self.provider
-                        .copy_one(&http, src, dest, Some(&temp))
+                        .copy_one(&http, src, dest, Some(&temp), modified)
                         .await?;
-                    self.commit_replace(&http, dest, &temp, &existing, &name)
+                    self.commit_replace(&http, dest, &temp, &existing, &name, modified)
                         .await?;
                 }
             }
             self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
+    }
+
+    /// コピー先へ引き継ぐ**出所ファイルの更新日時**を採る（#1835）。
+    ///
+    /// サーバーサイドのコピーは新しいオブジェクトを作るので、指定しなければ更新日時は
+    /// コピー時刻になる。ストリーミング経路（`cross_fs_copy_items`）は #1827 で書き戻すように
+    /// なったが、同一アカウント内のコピーはそこを通らない。
+    ///
+    /// 引くのは**宛先が日時の変更を受け付けるときだけ**。判定は
+    /// [`CloudProvider::timestamp_change_support`] の 1 本だけを見る
+    /// （`transfer_timestamps::dest_accepts_timestamps` と同じ規則。ここで「Google Drive か」の
+    /// ような provider 種別の検査を足すと、同じ規則が 2 か所へ割れる）。ネイティブ転送は
+    /// 同一インスタンス内でしか起きないので、出所と宛先の宣言は同じものになる。往復が
+    /// 1 回増えるのも、宣言した provider だけで済む。
+    ///
+    /// **フォルダーは対象外**（`None` を返す）。運んだフォルダーの更新日時は #1486 の
+    /// `preserve_dir_timestamps` が扱う別の話で、そちらはサーバーサイド転送では宛先の実 id を
+    /// 持てないため意図的に外してある。
+    ///
+    /// **ベストエフォート**。取得に失敗しても `None` を返して転送は続ける——バイトはこれから
+    /// 運ぶのに、日時の材料が揃わないことを理由に転送そのものを失敗させるのは筋が違う
+    /// （`transfer_timestamps::apply_modified` の扱いに揃える）。
+    async fn source_modified(&self, http: &CloudHttp<'_>, src: &Path) -> Option<SystemTime> {
+        if self.provider.timestamp_change_support() == TimestampSupport::None {
+            return None;
+        }
+        let item = self.provider.get_metadata(http, src).await.ok()?;
+        if item.is_dir() {
+            return None;
+        }
+        item.last_modified
+    }
+
+    /// 別名で移すときだけ [`source_modified`](Self::source_modified) を通す（#1835）。
+    ///
+    /// 名前を変えない移動は既存オブジェクトの付け替えだけで日時が動かないので、出所を引く
+    /// 往復は無駄になる。**日時が動く操作にだけ費用を払う**という線を、`move_all` の腕の中に
+    /// 埋めずにここで 1 か所にする。
+    async fn renamed_move_modified(
+        &self,
+        http: &CloudHttp<'_>,
+        src: &Path,
+        new_name: &Option<String>,
+    ) -> Option<SystemTime> {
+        if new_name.is_none() {
+            return None;
+        }
+        self.source_modified(http, src).await
     }
 
     async fn move_all(
@@ -514,15 +589,22 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             {
                 TransferPlan::Skip => continue,
                 TransferPlan::Send(new_name) => {
+                    // **名前を変える移動だけ出所を引く**（#1835）。「両方残す」で別名へ移すのは
+                    // 改名でもあり、そのままだと日時が転送時刻へ進む。名前を変えない移動は
+                    // 付け替えだけなので日時は動かず、往復を払う理由が無い。
+                    let modified = self.renamed_move_modified(&http, src, &new_name).await;
                     self.provider
-                        .move_one(&http, src, dest, new_name.as_deref())
+                        .move_one(&http, src, dest, new_name.as_deref(), modified)
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
+                    // 上書きは一時名で運ぶ＝ここも改名。さらに後始末の改名がもう一度日時を
+                    // 進めるので、**運ぶ前に採った値**を `commit_replace` まで持っていく。
+                    let modified = self.source_modified(&http, src).await;
                     self.provider
-                        .move_one(&http, src, dest, Some(&temp))
+                        .move_one(&http, src, dest, Some(&temp), modified)
                         .await?;
-                    self.commit_replace(&http, dest, &temp, &existing, &name)
+                    self.commit_replace(&http, dest, &temp, &existing, &name, modified)
                         .await?;
                 }
             }
@@ -646,6 +728,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         temp: &str,
         existing: &Path,
         name: &str,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let placed = self
             .provider
@@ -653,7 +736,54 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             .await?
             .ok_or_else(|| AppError::PathNotFound(temp.to_string()))?;
         self.provider.delete_one(http, existing).await?;
-        self.provider.rename(http, &placed.path, name).await
+        self.provider.rename(http, &placed.path, name).await?;
+        self.restore_modified_after_rename(http, &placed.path, modified)
+            .await;
+        Ok(())
+    }
+
+    /// 名前を据え直したあと、その項目の更新日時を**出所の値へ戻す**（#1835）。
+    ///
+    /// **名前を変える PATCH で更新日時が進む FS がある**（実測 2026-08-23: Google Drive の
+    /// `PATCH /files/{id}` に `name` を載せると `modifiedTime` が現在時刻になる）。上書きは
+    /// 「一時名で転送 → 既存を削除 → 目的の名前へ改名」の 3 手なので、**改名が転送で揃えた
+    /// 日時を上書きしてしまう**。上書きのときだけ日時が転送時刻になるのは、利用者から見れば
+    /// 「同じコピーなのに、宛先に同名が有るかどうかで結果が変わる」ことになる。
+    ///
+    /// **`modified` は転送より前に採ったもの**でなければならない。「改名の直前に置かれている
+    /// 実体を観測すればよい」は**移動では成り立たない**——一時名での移動は `move_one` が
+    /// `name` を同じ PATCH に載せるので、**運び終えた時点でもう日時は飛んでいる**（実測: 実
+    /// アカウントで上書き移動が転送時刻になった。モックは自分が書いた日時を返すので、この
+    /// 食い違いは原理的に出ない）。移動そのものが日時を保つこと（親の付け替えだけの PATCH）と
+    /// 混同しないこと。
+    ///
+    /// **能力の判定はここでは繰り返さない。** 渡ってくる `modified` は
+    /// [`source_modified`](Self::source_modified) が採った値だけで、そこが
+    /// [`CloudProvider::timestamp_change_support`] を見て `None` に潰している——同じ規則を
+    /// 2 か所へ書くと、片方だけ直した日に食い違う。ここでもう一度見る腕を足しても、
+    /// **到達しないので変異検証も素通りする**。
+    ///
+    /// 失敗しても転送は成功として扱う（`source_modified` と同じ規則）。実体はもう目的の名前で
+    /// 置かれており、日時が揃わないことを理由に「失敗しました」を出さない。
+    async fn restore_modified_after_rename(
+        &self,
+        http: &CloudHttp<'_>,
+        placed: &Path,
+        modified: Option<SystemTime>,
+    ) {
+        let Some(modified) = modified else {
+            return;
+        };
+        if let Err(e) = self
+            .provider
+            .update_modified_time(http, placed, modified)
+            .await
+        {
+            log::warn!(
+                "rest_cloud: failed to restore the modified time of {} after renaming: {e:?}",
+                placed.display()
+            );
+        }
     }
 
     /// 「両方残す」で使う宛先名を解決する（#801）。
@@ -1036,8 +1166,11 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         block_on_async(async {
             let token = self.get_token()?;
             let http = self.http(&token);
+            // 複製もコピーと同じく新しいオブジェクトを作る（#1835）。ローカルの複製は
+            // シェル転送が更新日時を保つので、揃えないと同じ「複製」が FS によって割れる。
+            let modified = self.source_modified(&http, src).await;
             self.provider
-                .copy_one(&http, src, parent, Some(new_name))
+                .copy_one(&http, src, parent, Some(new_name), modified)
                 .await
         })?
     }

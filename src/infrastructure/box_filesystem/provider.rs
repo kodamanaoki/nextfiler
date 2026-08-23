@@ -516,6 +516,10 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        // Box は `timestamp_change_support()` が既定の `None` なので常に `None` が渡る（#1835）。
+        // `content_modified_at` を送れるのは**アップロード時だけ**で、`POST /files/{id}/copy` の
+        // body には無い——受け取っても反映する手段が無いため、宣言と揃えて無視する。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
         let parent_id = extract_file_id(dest_parent);
@@ -548,6 +552,8 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
+        // `copy_one` と同じ理由で常に `None` が渡る（#1835）。
+        _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
         let dest_id = extract_file_id(dest_parent);

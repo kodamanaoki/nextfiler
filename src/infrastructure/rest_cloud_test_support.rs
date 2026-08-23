@@ -45,6 +45,15 @@ const CREATED_FILE_ID: &str = "77";
 /// `copy_one` のコピー元 id とコピー後の名前。
 const COPY_SRC_ID: &str = "10";
 const COPY_NEW_NAME: &str = "copy.txt";
+/// `copy_one` へ渡す出所の更新日時（#1835）。`2001-02-03T04:05:06Z` の epoch 秒で、
+/// **転送時刻と一目で見分けが付く過去**であることに意味がある（現在時刻に近い値だと、
+/// provider が黙って `now` を入れても本文の照合が通ってしまう）。
+fn modified_time() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(981_173_106)
+}
+/// [`modified_time`] の日付部分。綴り（RFC 3339 / epoch 秒）は provider ごとに違うので、
+/// 本文の照合はここだけを見る。
+const MODIFIED_DATE: &str = "2001-02-03";
 /// `extract_file_id` に渡す裸 id。
 const BARE_ID: &str = "ABC123";
 
@@ -327,10 +336,59 @@ async fn assert_copy_one_file<P: CloudProvider>(case: &RestCloudProviderCase) {
             &case.virtual_path(COPY_SRC_ID),
             Path::new(case.write_parent_id),
             Some(COPY_NEW_NAME),
+            None,
         )
         .await
         .unwrap_or_else(|e| panic!("{label}: copy_one should succeed for file: {e:?}"));
 
     // エンドポイントにコピー元 id が入るため、スキームを剥がし損ねるとここで落ちる。
+    m.assert_async().await;
+
+    assert_copy_one_carries_modified_time::<P>(case).await;
+}
+
+/// 更新日時の変更に対応すると**宣言した** provider は、`copy_one` が受け取った出所の更新日時を
+/// リクエストへ載せること（#1835）。
+///
+/// サーバーサイドのコピーは新しいオブジェクトを作るので、載せなければ日時はコピー時刻になる。
+/// 「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、宣言と実際の
+/// 振る舞いが割れている状態で、#1828 でタイムスタンプの宣言と実装を対にしたのと同じ形。
+///
+/// 綴りは provider ごとに違う（Drive は `modifiedTime` の RFC 3339、Box は
+/// `content_modified_at`）ので、**日付が本文のどこかに現れること**だけを見る。宣言が `None` の
+/// provider には何も要求しない——反映する手段が無いのに送るほうが誤りになる。
+async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestCloudProviderCase) {
+    let label = case.label;
+    if P::create().timestamp_change_support() == crate::domain::file_system::TimestampSupport::None
+    {
+        return;
+    }
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", case.copy_one.path)
+        .match_body(Matcher::Regex(MODIFIED_DATE.to_string()))
+        .with_status(case.copy_one.status)
+        .with_body(case.copy_one.body)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = P::create();
+    provider
+        .copy_one(
+            &CloudHttp {
+                client: &client,
+                base_url: &url,
+                token: "dummy_token",
+            },
+            &case.virtual_path(COPY_SRC_ID),
+            Path::new(case.write_parent_id),
+            Some(COPY_NEW_NAME),
+            Some(modified_time()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{label}: copy_one with a modified time should succeed: {e:?}"));
+
     m.assert_async().await;
 }

@@ -521,6 +521,7 @@ async fn test_move_one_file() {
             Path::new("box://20"),
             Path::new("0"),
             None,
+            None,
         )
         .await
         .expect("move_one should succeed");
@@ -692,10 +693,20 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .with_body(
             r#"{"total_count":2,"offset":0,"limit":1000,"entries":[
                 {"type":"file","id":"9","name":"a.txt","size":2},
-                {"type":"file","id":"100","name":"a.txt.nextfiler-replacing","size":9}
+                {"type":"file","id":"100","name":"a.txt.nextfiler-replacing","size":9,
+                 "modified_at":"2001-02-03T04:05:06+09:00"}
             ]}"#,
         )
         .expect(1)
+        .create();
+    // 改名のあとに日時を戻すのは、宣言が `None` 以外の provider だけ（#1835）。Box は既定の
+    // `None`——`content_modified_at` を送れるのはアップロード時だけで、`PUT /files/{id}` では
+    // 反映されない。**一時名の実体は日時を申告している**ので、宣言を見ずに戻す実装だと
+    // ここで無駄な `PUT` が 1 本増える（利用者には見えないが往復は実際に増える）。
+    let restore = server
+        .mock("PUT", "/files/100")
+        .match_body(Matcher::Regex("content_modified_at".to_string()))
+        .expect(0)
         .create();
     let copy = server
         .mock("POST", "/files/10/copy")
@@ -741,6 +752,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     listing_after.assert();
     delete.assert();
     rename.assert();
+    restore.assert();
     assert!(conflict.overwrote());
 }
 
@@ -911,6 +923,61 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     delete.assert();
     copy.assert();
     assert!(!conflict.overwrote());
+}
+
+/// **設定できない日時のために往復を払わない**（#1835）。
+///
+/// Box は `timestamp_change_support()` が既定の `None`——`content_modified_at` を送れるのは
+/// アップロード時だけで、`POST /files/{id}/copy` の body には無い。共通層が出所の更新日時を
+/// 引くのは宣言が `None` 以外のときだけなので、Box のコピーは 1 件も余分に引かない。
+///
+/// 見張るのは**取得しないこと**（`expect(0)`）。「送らないこと」だけを見ると、引いてから
+/// 捨てる実装が緑のまま通る——利用者には見えないが、件数ぶんの往復は実際に増える。
+#[test]
+fn copy_items_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
+    let mut server = Server::new();
+    // 衝突なし＝比較材料（#801）の取得も走らないので、コピー元を引く理由は日時しか無い。
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(r#"{"total_count":0,"offset":0,"limit":1000,"entries":[]}"#)
+        .create();
+    let src_folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/10".to_string()))
+        .expect(0)
+        .create();
+    let src_file = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?".to_string()))
+        .expect(0)
+        .create();
+    let copy = server
+        .mock("POST", "/files/10/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parent": { "id": "0" },
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"100","name":"a.txt"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["a.txt".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://10")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    src_folder.assert();
+    src_file.assert();
+    copy.assert();
 }
 
 /// 移動の「両方残す」は親付け替えと同じ `PUT /files/{id}` に `name` を載せて 1 往復で済ませる。

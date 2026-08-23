@@ -9,7 +9,7 @@ use crate::tests::recycle_bin::{self, Recycled};
 use std::fs::File;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 #[test]
@@ -806,6 +806,44 @@ fn test_duplicate_item() {
 
     assert!(file_path.exists()); // Original should exist
     assert!(temp_path.join(new_name).exists()); // Duplicate should exist
+}
+
+/// **ローカルの複製は更新日時を保つ**（#1835）。
+///
+/// クラウド側の複製（`RestCloudFileSystem::duplicate_item`）を出所の日時に揃えたのは、
+/// ローカルがこう振る舞うから——**その前提をここで固定する**。シェル転送任せなので普段は
+/// 誰も確かめておらず、揃える相手が動いたことに気付けない。
+///
+/// 見るのは更新日時だけ。作成日時は複製時刻になる（コピーと同じ扱い）。
+#[test]
+fn duplicate_item_keeps_the_modified_time() {
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    File::create(&file_path).expect("Failed to create file");
+
+    // 複製時刻と紛れない過去にする。「今」に近い値だと、保っていなくても差が出ない。
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(981_173_106);
+    let fs = LocalFileSystem::new();
+    fs.update_timestamps(&file_path, None, Some(old), None, None)
+        .expect("set the source modified time");
+
+    fs.duplicate_item(&file_path, temp_path, "duplicate.txt", None)
+        .expect("Failed to duplicate item");
+
+    let copied = fs
+        .get_item(&temp_path.join("duplicate.txt"))
+        .expect("get the duplicate");
+    let diff = copied
+        .last_modified
+        .expect("複製が更新日時を持つこと")
+        .duration_since(old)
+        .expect("複製の更新日時が出所より前にならないこと");
+    assert!(
+        diff < Duration::from_secs(2),
+        "複製は出所の更新日時を保つべき（差 {diff:?}）"
+    );
 }
 
 #[test]
