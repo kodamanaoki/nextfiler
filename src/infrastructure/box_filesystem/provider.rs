@@ -88,10 +88,11 @@ pub(crate) fn extract_file_id(path: &Path) -> String {
 /// 値が変わることはない。丸めが効くのは、利用者がタイムスタンプ変更ダイアログで秒未満を持つ値を
 /// 指定した場合と、ローカルから運んだ日時を書き戻す場合（#1827）。
 ///
-/// [`to_drive_time`]: crate::infrastructure::google_drive_filesystem
 /// 丸めるのは**書式の側 1 か所**（`SecondsFormat::Secs`）。`from_timestamp` にも 0 を渡して
-/// 二重に落とすと、どちらを壊しても出力が変わらず——変異が両方とも素通りする。秒未満は
+/// 二重に落とすと、どちらを壊しても出力が変わらない——変異が両方とも素通りする。秒未満は
 /// ここまで運んでおいて、綴りにするところで落とす。
+///
+/// [`to_drive_time`]: crate::infrastructure::google_drive_filesystem
 fn to_box_time(t: SystemTime) -> Option<String> {
     let since_epoch = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, since_epoch.subsec_nanos())

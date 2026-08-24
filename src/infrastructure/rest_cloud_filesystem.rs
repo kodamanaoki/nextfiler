@@ -358,8 +358,8 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     }
 
     /// タイムスタンプ変更の対応範囲（#939）。既定は [`TimestampSupport::None`]（非対応）。
-    /// Google Drive は `update_modified_time` の PATCH に対応するため `ModifiedOnly` を返す。
-    /// 一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
+    /// Google Drive（`modifiedTime` の PATCH）と Box（`content_modified_at` の PUT・#1847）が
+    /// `ModifiedOnly` を返す。一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
     ///
     /// `None` 以外を返す provider は
     /// [`update_modified_time`](Self::update_modified_time) を実装すること（#1846）。
@@ -1585,7 +1585,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
-        // provider 固有（GD=ModifiedOnly、その他=None, #939）。
+        // provider 固有（GD と Box が ModifiedOnly、Dropbox は None。#939 / #1846 / #1847）。
         self.provider.timestamp_change_support()
     }
 
