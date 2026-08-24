@@ -1223,6 +1223,172 @@ async fn update_modified_time_falls_back_to_the_folder_endpoint() {
     folder.assert_async().await;
 }
 
+/// `web_link`（Box のブックマーク）のタイムスタンプ変更は `Unsupported`（#1847 レビュー P2）。
+///
+/// `timestamp_change_support()` は FS 単位でしか宣言できないので、一覧に混ざる web_link を
+/// 選んでもダイアログは更新日時を有効にする。実測 2026-08-24: `PUT /files|folders/{id}` は
+/// **両方 404**（`f_{id}` / `d_{id}` が見つからない）なので、そのままだと実体は在るのに
+/// 「見つからない」という嘘のエラーになる。
+///
+/// **`/web_links/{id}` へ振り分けるのは誤り**——`content_modified_at` を載せても 200 で
+/// 黙って無視され、`modified_at` はその PUT で「今」へ進む（#1828 が捨てた
+/// 「成功と出るのに変わらない」の、指定と逆向きに進む版）。
+#[tokio::test]
+async fn update_modified_time_reports_unsupported_for_a_web_link() {
+    let mut server = Server::new_async().await;
+    for kind in ["files", "folders"] {
+        server
+            .mock("PUT", format!("/{kind}/77").as_str())
+            .with_status(404)
+            .with_body(r#"{"type":"error","status":404}"#)
+            .create_async()
+            .await;
+    }
+    // 種別の確認。**`update_item` が尽きた後にだけ引く**ので、ここが 1 回であること自体が
+    // 「成功経路に往復を足していない」ことの裏返しになる。
+    let probe = server
+        .mock("GET", "/web_links/77")
+        .with_status(200)
+        .with_body(r#"{"type":"web_link","id":"77","name":"wl"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    // 振り分け先として使ってはならない。当たれば「黙って無視される PUT」を送っている。
+    let wrong = server
+        .mock("PUT", "/web_links/77")
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://77"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(crate::domain::error::AppError::Unsupported)),
+        "web_link には Unsupported を返すべき: {result:?}"
+    );
+    probe.assert_async().await;
+    wrong.assert_async().await;
+}
+
+/// **本当に存在しない id は元のエラーのまま**（#1847 レビュー P2）。
+///
+/// 「files でも folders でも無い」を一律 `Unsupported` へ畳むと、消えた項目・打ち間違えた id が
+/// 「この操作に非対応」と報告される。`Unsupported` と言い切れるのは web_link だと**確かめられた**
+/// ときだけなので、種別の確認が 404 なら元のエラーを保つ。
+///
+/// 元のエラーの型は断言しない——`update_item` の folders 404 は `check_box_response` が
+/// `BoxError` に変えて返し、末尾の `Err(PathNotFound)` には到達しない。ここで見たい契約は
+/// 「**非対応と言い切らないこと**」なので、そこだけを見る。
+#[tokio::test]
+async fn update_modified_time_keeps_the_original_error_for_a_missing_id() {
+    let mut server = Server::new_async().await;
+    for kind in ["files", "folders"] {
+        server
+            .mock("PUT", format!("/{kind}/404404").as_str())
+            .with_status(404)
+            .with_body(r#"{"type":"error","status":404}"#)
+            .create_async()
+            .await;
+    }
+    let probe = server
+        .mock("GET", "/web_links/404404")
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://404404"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(ref e) if !matches!(e, crate::domain::error::AppError::Unsupported)),
+        "存在しない id を Unsupported へ畳んではならない: {result:?}"
+    );
+    probe.assert_async().await;
+}
+
+/// **種別を確かめられないときは非対応と言い切らない**（#1847 レビュー P2）。
+///
+/// `is_web_link` は通信そのものに失敗したら `false` を返す。そこを `true` にすると、
+/// 圏外・トークン切れ・Box の障害といった**一時的な失敗が「この項目は非対応」**として
+/// 報告される——利用者は再試行すれば直るものを、対応していないと受け取る。
+///
+/// この腕はモックサーバーでは踏めない（応答が返る限り必ずステータスが付く）ので、
+/// **誰も待ち受けていないポート**へ向けて接続そのものを失敗させる。
+#[tokio::test]
+async fn update_modified_time_keeps_the_original_error_when_the_probe_cannot_connect() {
+    // 127.0.0.1:1 は待ち受けが無く、ループバックなので即座に接続拒否になる。
+    let url = "http://127.0.0.1:1".to_string();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://77"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(ref e) if !matches!(e, crate::domain::error::AppError::Unsupported)),
+        "種別を確かめられないなら Unsupported へ畳んではならない: {result:?}"
+    );
+}
+
+/// **成功経路には種別の確認を足さない**（#1847 レビュー P2）。
+///
+/// 判定は `update_item` が `PathNotFound` で終わった**後**にだけ走る。ファイルへの通常の
+/// タイムスタンプ変更は `PUT /files/{id}` 1 本のままでなければならない。
+#[tokio::test]
+async fn update_modified_time_spends_no_probe_on_the_success_path() {
+    let mut server = Server::new_async().await;
+    let put = server
+        .mock("PUT", "/files/55")
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"55","name":"a.txt"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let probe = server
+        .mock("GET", "/web_links/55")
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://55"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await
+        .expect("update_modified_time should succeed");
+
+    put.assert_async().await;
+    probe.assert_async().await;
+}
+
 /// 移動の「両方残す」は親付け替えと同じ `PUT /files/{id}` に `name` を載せて 1 往復で済ませる。
 #[test]
 fn move_items_keep_both_sends_the_resolved_name() {

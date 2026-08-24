@@ -255,7 +255,7 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders/{id}/copy`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
 | ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
-| タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845） |
+| タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845）。**`web_link`（ブックマーク）だけは `AppError::Unsupported`**——`PUT /files\|folders/{id}` が両方 404 になるため、そのままだと実体は在るのに「見つからない」という嘘のエラーになる。`/web_links/{id}` へ振り分けるのは誤りで、`content_modified_at` を載せても 200 で黙って無視され `modified_at` が「今」へ進む（実測 2026-08-24）。判定は失敗した後の `GET /web_links/{id}` 1 本なので、成功経路の往復は増えない |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。`box://{id}` から合成） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |

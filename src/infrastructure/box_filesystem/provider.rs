@@ -167,6 +167,26 @@ async fn update_item(
     Err(AppError::PathNotFound(id.to_string()))
 }
 
+/// その id が `web_link`（Box のブックマーク）か（#1847 レビュー P2）。
+///
+/// `update_item` が失敗したときだけ呼ぶ。**存在しない id と「在るが files でも folders でもない
+/// id」を区別する**ためのもので、前者は元のエラーのまま、後者は `Unsupported` へ落とす。
+///
+/// 判定できないとき（通信失敗・その他のステータス）は `false`。元のエラーを保つほうが安全で、
+/// 「非対応」と言い切るには web_link だと確かめられている必要がある。
+async fn is_web_link(http: &CloudHttp<'_>, id: &str) -> bool {
+    let Ok(resp) = http
+        .client
+        .get(format!("{}/web_links/{}", http.base_url, id))
+        .bearer_auth(http.token)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    resp.status().is_success()
+}
+
 /// マルチパート simple upload を実行し、作成・更新されたファイルのレスポンスを返す。
 /// `attributes` を渡すと multipart の `attributes` パートとして先に送る（新規作成用）。
 async fn multipart_upload(
@@ -640,6 +660,20 @@ impl CloudProvider for BoxProvider {
     ///
     /// [`update_item`] を通すのでファイル・フォルダーの両方に効く（`PUT /files/{id}` → 404 →
     /// `PUT /folders/{id}`）。フォルダーにも効くことは実測済み（2026-08-24）。
+    ///
+    /// **`web_link`（Box のブックマーク）だけは対応できないので `Unsupported` へ落とす**
+    /// （レビュー P2）。`timestamp_change_support()` は FS 単位でしか宣言できないため、一覧に
+    /// 混ざる web_link を選んでもダイアログは更新日時を有効にする。そこで
+    /// [`update_item`] の files→folders は**両方 404**（実測: `f_{id}` / `d_{id}` が見つからない）
+    /// になり、実体は在るのに「見つからない」という**嘘のエラー**で終わっていた。
+    ///
+    /// 判定は失敗した後にだけ走るので、成功経路の往復は増えない。
+    ///
+    /// **`/web_links/{id}` へ振り分ける案は採らない。** 実測 2026-08-24: `content_modified_at` を
+    /// 載せた `PUT /web_links/{id}` は **200 を返すが応答にそのフィールドが無く、`modified_at` は
+    /// その PUT で「今」へ進む**——つまり黙って無視される。ここへ通すと「成功と出るのに変わらない」
+    /// になり、#1828 が `Ok(())` を捨てたのと同じ形（しかも指定と逆向きに進む）になる。
+    /// **書ける口があるかではなく、読んでいる値が動くかで決める**（#1846）。
     async fn update_modified_time<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -650,7 +684,23 @@ impl CloudProvider for BoxProvider {
         let rfc3339 = to_box_time(mtime)
             .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
         let body = serde_json::json!({ "content_modified_at": rfc3339 });
-        update_item(http, &id, &body, "update_modified_time").await
+        match update_item(http, &id, &body, "update_modified_time").await {
+            // 成功経路には 1 往復も足さない。種別を見に行くのは**失敗した後**だけ。
+            //
+            // **エラーの型では絞らない。** files の 404 は `update_item` が握って folders へ進むが、
+            // folders の 404 は `check_box_response` が `BoxError("... HTTP 404 ...")` に変えて返す
+            // ——末尾の `Err(PathNotFound)` はそもそも到達しない。文字列に "404" を探す形は
+            // Box のエラー本文の綴りに依存するので、**失敗したこと**だけを条件にして、
+            // 種別の確認そのものに判定させる。
+            Err(e) => {
+                if is_web_link(http, &id).await {
+                    Err(AppError::Unsupported)
+                } else {
+                    Err(e)
+                }
+            }
+            ok => ok,
+        }
     }
 
     // ─── I/O ──────────────────────────────────────────────────────────────
