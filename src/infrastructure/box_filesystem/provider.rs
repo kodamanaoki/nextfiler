@@ -21,7 +21,10 @@ pub const BASE_URL: &str = "https://api.box.com/2.0";
 const UPLOAD_BASE_URL: &str = "https://upload.box.com/api/2.0";
 
 /// 一覧・メタデータ取得で要求するフィールド。
-const ITEM_FIELDS: &str = "id,name,type,size,modified_at,created_at";
+///
+/// `modified_at` と `content_modified_at` の**両方**を要求する。読むのは後者だが、
+/// `web_link` はそれを持たず前者へフォールバックするため（#1847。`models.rs` 参照）。
+const ITEM_FIELDS: &str = "id,name,type,size,modified_at,content_modified_at,created_at";
 /// [`CloudProvider::resolve_virtual_path`] の祖先チェーン補完で要求するフィールド（#1778）。
 ///
 /// **一覧（[`ITEM_FIELDS`]）とは分ける。** `path_collection` は 1 件ごとに祖先の配列を抱えるので、
@@ -34,7 +37,8 @@ const PAGE_LIMIT: u64 = 1000;
 ///
 /// 一覧と違い **`path_collection` を足す**。検索は任意の深さから項目を返すので、
 /// 「場所」列（#1303）に出す所在を `parent` 1 段だけでは組み立てられない。
-const SEARCH_FIELDS: &str = "id,name,type,size,modified_at,created_at,path_collection";
+const SEARCH_FIELDS: &str =
+    "id,name,type,size,modified_at,content_modified_at,created_at,path_collection";
 
 /// 検索（#1301）の 1 ページあたり取得件数。`/search` の上限は 200 で、一覧の 1000 より小さい。
 const SEARCH_PAGE_LIMIT: u64 = 200;
@@ -71,6 +75,28 @@ pub(crate) async fn check_box_response(
 pub(crate) fn extract_file_id(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.strip_prefix("box://").unwrap_or(&s).to_string()
+}
+
+/// [`SystemTime`] を Box の `content_modified_at`（RFC 3339）へ直す。表現できない値なら `None`。
+///
+/// **秒未満を落とすこと**（#1847）。Box は秒未満を含む綴りを受け付けず、`2019-07-08T09:10:11.123Z`
+/// のような値に 400 `not a valid rfc 3339 formatted date` を返す（実測 2026-08-24）。Google Drive の
+/// [`to_drive_time`] が逆に秒未満まで渡すのは、あちらの `modifiedTime` がミリ秒を持ち読み側が
+/// それを保持するため（#1845）——**同じ「保つ」でも、丸めるべき側と丸めてはいけない側がある**。
+///
+/// 読み取り側（`parse_box_time`）が受ける Box の値は常に秒精度なので、読んで書き戻すだけの操作で
+/// 値が変わることはない。丸めが効くのは、利用者がタイムスタンプ変更ダイアログで秒未満を持つ値を
+/// 指定した場合と、ローカルから運んだ日時を書き戻す場合（#1827）。
+///
+/// 丸めるのは**書式の側 1 か所**（`SecondsFormat::Secs`）。`from_timestamp` にも 0 を渡して
+/// 二重に落とすと、どちらを壊しても出力が変わらない——変異が両方とも素通りする。秒未満は
+/// ここまで運んでおいて、綴りにするところで落とす。
+///
+/// [`to_drive_time`]: crate::infrastructure::google_drive_filesystem
+fn to_box_time(t: SystemTime) -> Option<String> {
+    let since_epoch = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, since_epoch.subsec_nanos())
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 /// `upload.box.com` のアップロード用ベース URL を導出する。
@@ -139,6 +165,26 @@ async fn update_item(
         return Ok(());
     }
     Err(AppError::PathNotFound(id.to_string()))
+}
+
+/// その id が `web_link`（Box のブックマーク）か（#1847 レビュー P2）。
+///
+/// `update_item` が失敗したときだけ呼ぶ。**存在しない id と「在るが files でも folders でもない
+/// id」を区別する**ためのもので、前者は元のエラーのまま、後者は `Unsupported` へ落とす。
+///
+/// 判定できないとき（通信失敗・その他のステータス）は `false`。元のエラーを保つほうが安全で、
+/// 「非対応」と言い切るには web_link だと確かめられている必要がある。
+async fn is_web_link(http: &CloudHttp<'_>, id: &str) -> bool {
+    let Ok(resp) = http
+        .client
+        .get(format!("{}/web_links/{}", http.base_url, id))
+        .bearer_auth(http.token)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    resp.status().is_success()
 }
 
 /// マルチパート simple upload を実行し、作成・更新されたファイルのレスポンスを返す。
@@ -478,11 +524,11 @@ impl CloudProvider for BoxProvider {
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
-        // `copy_one` と同じく、宣言が `None` なので常に `None` が渡る（#1845）。呼び出し側は
-        // 現在値を引く往復も払わない。Box の `PUT /files/{id}` は `content_modified_at` を
-        // **受け付けはする**が、この FS が読む `modified_at` はそれでは動かない（むしろその PUT で
-        // 現在時刻へ進む）ので、渡ってきても反映する手段が無い（#1846 で実測。
-        // `update_modified_time` を実装しない理由と同じ）。
+        // `server_side_ops_preserve_modified_time()` が `true` なので常に `None` が渡る（#1847）。
+        // 呼び出し側は現在値を引く往復も払わない——`PUT {name}` は読み側の
+        // `content_modified_at` を保つ（進むのは読まない `modified_at` だけ。実測 2026-08-24）。
+        // Google Drive はここが逆で、`name` を載せた PATCH が `modifiedTime` を現在時刻へ
+        // 進めるため値を載せ直す必要がある（#1845）。
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(target);
@@ -522,11 +568,10 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
-        // Box は `timestamp_change_support()` が既定の `None` なので常に `None` が渡る（#1835）。
-        // 反映する手段が無いため、宣言と揃えて無視する——実測 2026-08-23: コピー先の
-        // `modified_at`（この FS が読む値）はコピー時刻になり、`POST /files/{id}/copy` の body に
-        // `content_modified_at` を載せても**無視される**（コピー元の値がそのまま継承される）。
-        // 詳細は `update_modified_time` を実装しない理由（#1846）を参照。
+        // `server_side_ops_preserve_modified_time()` が `true` なので常に `None` が渡る（#1847）。
+        // **載せる必要が無い**——実測 2026-08-24: コピー先の `content_modified_at`（読み側が採る値）
+        // はコピー元から自動継承され、`POST /files/{id}/copy` の body に別の日時を載せても
+        // 201 で受理されたうえで**無視される**（継承が勝つ）。フォルダーのコピーでも同じ。
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
@@ -560,7 +605,8 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
-        // `copy_one` と同じ理由で常に `None` が渡る（#1835）。
+        // `copy_one` と同じ理由で常に `None` が渡る（#1847）。別名での移動が送る
+        // `PUT {parent, name}` でも `content_modified_at` は保たれる（実測 2026-08-24）。
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
@@ -605,25 +651,57 @@ impl CloudProvider for BoxProvider {
         }
     }
 
-    // `update_modified_time` は実装せず、既定の `Err(AppError::Unsupported)` を使う。
-    // `timestamp_change_support()` も既定の `None` のままで、宣言と実装が対になっている（#1846）。
-    //
-    // **Box に書き込む口はあるが、この FS が更新日時として読んでいる値は動かせない。** 実測
-    // 2026-08-23（実アカウント）:
-    //
-    // - `PUT /files/{id}` に `content_modified_at` を送ると 200 で、その値は確かに変わる。
-    //   しかし `modified_at` は**その PUT によって「今」へ進む**。
-    // - `modified_at` はサーバー側の最終更新時刻で、クライアントからは指定できない
-    //   （アップロード時に `content_modified_at` を申告しても `modified_at` は受信時刻）。
-    //
-    // この FS が `FileItem::last_modified` に採るのは `modified_at`（`models.rs`。作成日時が
-    // `created_at` なのと揃えてある・#1748）。つまり実装を残したまま宣言を上げると、利用者から
-    // 見て「変更したのに変わらない」どころか**指定と逆向きに現在時刻へ進む**——#1828 が
-    // `Ok(())` を捨てた理由の、さらに悪い版になる。
-    //
-    // 読み側を `content_modified_at` へ移せばこの機能は成立する（コピーでは自動継承されることも
-    // 実測済み）が、それは Box の更新日時としてどちらを見せるかという別の判断で、表示・ソート・
-    // 転送の比較すべてに及ぶ。#1847 へ切り出した。
+    /// 更新日時を書き換える（#1847）。
+    ///
+    /// 読み側が採っている `content_modified_at`（`models.rs`）をそのまま `PUT` する。#1846 の
+    /// 時点で「書き込む口はあるが読んでいる値は動かせない」として非対応だったのは、読み側が
+    /// `modified_at`（クライアントから指定できないサーバー側の最終更新時刻）だったため。
+    /// 読み側を移したことで、**書ける口と読む値が同じフィールドになった**。
+    ///
+    /// [`update_item`] を通すのでファイル・フォルダーの両方に効く（`PUT /files/{id}` → 404 →
+    /// `PUT /folders/{id}`）。フォルダーにも効くことは実測済み（2026-08-24）。
+    ///
+    /// **`web_link`（Box のブックマーク）だけは対応できないので `Unsupported` へ落とす**
+    /// （レビュー P2）。`timestamp_change_support()` は FS 単位でしか宣言できないため、一覧に
+    /// 混ざる web_link を選んでもダイアログは更新日時を有効にする。そこで
+    /// [`update_item`] の files→folders は**両方 404**（実測: `f_{id}` / `d_{id}` が見つからない）
+    /// になり、実体は在るのに「見つからない」という**嘘のエラー**で終わっていた。
+    ///
+    /// 判定は失敗した後にだけ走るので、成功経路の往復は増えない。
+    ///
+    /// **`/web_links/{id}` へ振り分ける案は採らない。** 実測 2026-08-24: `content_modified_at` を
+    /// 載せた `PUT /web_links/{id}` は **200 を返すが応答にそのフィールドが無く、`modified_at` は
+    /// その PUT で「今」へ進む**——つまり黙って無視される。ここへ通すと「成功と出るのに変わらない」
+    /// になり、#1828 が `Ok(())` を捨てたのと同じ形（しかも指定と逆向きに進む）になる。
+    /// **書ける口があるかではなく、読んでいる値が動くかで決める**（#1846）。
+    async fn update_modified_time<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+        mtime: SystemTime,
+    ) -> Result<(), AppError> {
+        let id = extract_file_id(path);
+        let rfc3339 = to_box_time(mtime)
+            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
+        let body = serde_json::json!({ "content_modified_at": rfc3339 });
+        match update_item(http, &id, &body, "update_modified_time").await {
+            // 成功経路には 1 往復も足さない。種別を見に行くのは**失敗した後**だけ。
+            //
+            // **エラーの型では絞らない。** files の 404 は `update_item` が握って folders へ進むが、
+            // folders の 404 は `check_box_response` が `BoxError("... HTTP 404 ...")` に変えて返す
+            // ——末尾の `Err(PathNotFound)` はそもそも到達しない。文字列に "404" を探す形は
+            // Box のエラー本文の綴りに依存するので、**失敗したこと**だけを条件にして、
+            // 種別の確認そのものに判定させる。
+            Err(e) => {
+                if is_web_link(http, &id).await {
+                    Err(AppError::Unsupported)
+                } else {
+                    Err(e)
+                }
+            }
+            ok => ok,
+        }
+    }
 
     // ─── I/O ──────────────────────────────────────────────────────────────
 
@@ -688,6 +766,20 @@ impl CloudProvider for BoxProvider {
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
         Err(AppError::Unsupported)
+    }
+
+    fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
+        // 読み側が `content_modified_at` を採るようになり、その値は `PUT` で動かせる（#1847）。
+        // 作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して
+        // 動いてしまい、独立に指定できるものではない（`models.rs` の `created_at` 参照）。
+        crate::domain::file_system::TimestampSupport::ModifiedOnly
+    }
+
+    fn server_side_ops_preserve_modified_time(&self) -> bool {
+        // `content_modified_at` は copy で元の値が自動継承され、`PUT {name}`（改名）でも
+        // `PUT {parent, name}`（別名での移動）でも保たれる（実測 2026-08-24）。出所を引く
+        // 往復は無用なので、`copy_one` / `move_one` / `rename` には `None` が渡る。
+        true
     }
 
     /// `box://{id}` から Box Web の URL を合成する（#858）。

@@ -441,25 +441,47 @@ async fn assert_copy_one_file<P: CloudProvider>(case: &RestCloudProviderCase) {
 }
 
 /// 更新日時の変更に対応すると**宣言した** provider は、`copy_one` が受け取った出所の更新日時を
-/// リクエストへ載せること（#1835）。
+/// リクエストへ載せること（#1835）。ただし**サーバー側が勝手に保つと宣言した provider は逆に、
+/// 載せてはならない**（#1847）。
 ///
-/// サーバーサイドのコピーは新しいオブジェクトを作るので、載せなければ日時はコピー時刻になる。
-/// 「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、宣言と実際の
+/// サーバーサイドのコピーは新しいオブジェクトを作るので、既定では載せなければ日時はコピー時刻に
+/// なる。「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、宣言と実際の
 /// 振る舞いが割れている状態で、#1828 でタイムスタンプの宣言と実装を対にしたのと同じ形。
 ///
 /// 綴りは provider ごとに違う（Drive は `modifiedTime` の RFC 3339、Box は
 /// `content_modified_at`）ので、**日付が本文のどこかに現れること**だけを見る。宣言が `None` の
 /// provider には何も要求しない——反映する手段が無いのに送るほうが誤りになる。
+///
+/// **3 通りの宣言すべてに腕がある。** `server_side_ops_preserve_modified_time()` が `true` の側で
+/// 「載せないこと」まで見るのは、そちらの宣言が
+/// [`RestCloudFileSystem::declared_metadata`](super::rest_cloud_filesystem::RestCloudFileSystem)
+/// の往復を省かせるため——載せる実装を残したまま宣言だけ立てると、省いた結果 `None` が送られて
+/// 日時が消える。呼び出し側の省略と provider 側の実装は**対でしか正しくならない**。
 async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestCloudProviderCase) {
     let label = case.label;
-    if P::create().timestamp_change_support() == crate::domain::file_system::TimestampSupport::None
-    {
+    let provider = P::create();
+    if provider.timestamp_change_support() == crate::domain::file_system::TimestampSupport::None {
         return;
     }
+    let preserves = provider.server_side_ops_preserve_modified_time();
+
     let mut server = Server::new_async().await;
-    let m = server
+    // 日付を含む本文だけを拾う囮を**先に**張る。mockito は作成順に照合するので、本文に日付が
+    // 現れた要求はこちらへ吸われる。「載せる」側は囮が当たること、「保つ」側は当たらないこと
+    // （`expect(0)`）で、同じ 1 つの観測点から逆向きの契約を測る。
+    let mut carrying = server
         .mock("POST", case.copy_one.path)
         .match_body(Matcher::Regex(MODIFIED_DATE.to_string()))
+        .with_status(case.copy_one.status)
+        .with_body(case.copy_one.body);
+    if preserves {
+        carrying = carrying.expect(0);
+    }
+    let carrying = carrying.create_async().await;
+    // 日付を含まない本文の受け皿。これが無いと「保つ」側の要求が 501 で落ちてしまい、
+    // 「載せなかった」と「そもそも投げなかった」が区別できない。
+    let plain = server
+        .mock("POST", case.copy_one.path)
         .with_status(case.copy_one.status)
         .with_body(case.copy_one.body)
         .create_async()
@@ -467,7 +489,6 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
 
     let url = server.url();
     let client = client();
-    let provider = P::create();
     provider
         .copy_one(
             &CloudHttp {
@@ -478,10 +499,17 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
             &case.virtual_path(COPY_SRC_ID),
             Path::new(case.write_parent_id),
             Some(COPY_NEW_NAME),
-            Some(modified_time()),
+            // 保つと宣言した provider には呼び出し側が `None` しか渡さない（`declared_metadata` が
+            // 往復を省く）。ここでもその契約どおりの値を渡す——`Some` を渡して「無視すること」を
+            // 見る形にすると、実装が値を捨てているだけなのか契約を守っているのかが区別できない。
+            // この向きだと囮は「現在時刻などで勝手に埋めていないか」の検査にもなる。
+            (!preserves).then(modified_time),
         )
         .await
         .unwrap_or_else(|e| panic!("{label}: copy_one with a modified time should succeed: {e:?}"));
 
-    m.assert_async().await;
+    carrying.assert_async().await;
+    if preserves {
+        plain.assert_async().await;
+    }
 }

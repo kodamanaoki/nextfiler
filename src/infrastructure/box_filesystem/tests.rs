@@ -58,18 +58,24 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "0",
         write_parent_id: "0",
         list: ListPageFixture {
-            // `created_at` を要求していることまで URL で縛る（#1748）。
-            url_pattern: r"^/folders/0/items\?fields=[^&]*created_at",
+            // `created_at`（#1748）と `content_modified_at`（#1847）を要求していることまで
+            // URL で縛る。`content_modified_at` は `modified_at` を部分文字列に含むので、
+            // 綴りの長いほうを名指しする。
+            url_pattern: r"^/folders/0/items\?fields=[^&]*content_modified_at[^&]*created_at",
+            // **`modified_at` と `content_modified_at` に別の時刻を入れること**（#1847）。
+            // 同値だと読み側が `modified_at` を採ったままでも値が一致して緑になり、
+            // フィールドの取り違えを検出できない（#1835 で同じ穴を踏んでいる）。
+            // `modified_at` 側は「実装が読んではいけない値」＝囮。
             body: r#"{
                 "total_count": 2,
                 "offset": 0,
                 "limit": 1000,
                 "entries": [
-                    {"type":"folder","id":"11","name":"docs","size":0,"modified_at":"2024-01-02T03:04:05-08:00"},
-                    {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2024-01-02T03:04:05-08:00","created_at":"2023-11-05T01:02:03-08:00"}
+                    {"type":"folder","id":"11","name":"docs","size":0,"modified_at":"2025-05-06T07:08:09-08:00","content_modified_at":"2024-01-02T03:04:05-08:00"},
+                    {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2025-05-06T07:08:09-08:00","content_modified_at":"2024-01-02T03:04:05-08:00","created_at":"2023-11-05T01:02:03-08:00"}
                 ]
             }"#,
-            // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z
+            // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z（`content_modified_at` 側）
             file_modified_epoch: 1_704_193_445,
             // 2023-11-05T01:02:03-08:00 = 2023-11-05T09:02:03Z（更新日時とは別の時刻）
             file_created_epoch: 1_699_174_923,
@@ -704,10 +710,11 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         )
         .expect(1)
         .create();
-    // 改名のあとに日時を戻すのは、宣言が `None` 以外の provider だけ（#1835）。Box は既定の
-    // `None`——`content_modified_at` を送れるのはアップロード時だけで、`PUT /files/{id}` では
-    // 反映されない。**一時名の実体は日時を申告している**ので、宣言を見ずに戻す実装だと
-    // ここで無駄な `PUT` が 1 本増える（利用者には見えないが往復は実際に増える）。
+    // 後始末の改名に日時を載せるのは、サーバー側が保たない provider だけ（#1835 / #1847）。
+    // Box は `server_side_ops_preserve_modified_time()` が `true`——`content_modified_at` は
+    // copy で継承され `PUT {name}` でも保たれるので、載せ直す理由が無い。**一時名の実体は
+    // 日時を申告している**ので、宣言を見ずに戻す実装だとここで無駄な `PUT` が 1 本増える
+    // （利用者には見えないが往復は実際に増える）。
     let restore = server
         .mock("PUT", "/files/100")
         .match_body(Matcher::Regex("content_modified_at".to_string()))
@@ -930,17 +937,21 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     assert!(!conflict.overwrote());
 }
 
-/// **設定できない日時のために往復を払わない**（#1835）。
+/// **サーバー側が保つ日時のために往復を払わない**（#1835 / #1847）。
 ///
-/// Box は `timestamp_change_support()` が既定の `None`——この FS が更新日時として読む
-/// `modified_at` はクライアントから動かせず、コピー先では必ずコピー時刻になる（#1846 で実測）。
-/// 共通層が出所の更新日時を引くのは宣言が `None` 以外のときだけなので、Box のコピーは
-/// 1 件も余分に引かない。
+/// Box は `timestamp_change_support()` が `ModifiedOnly` なので、宣言だけを見る関門では往復が
+/// 走ってしまう。走らせない根拠は `server_side_ops_preserve_modified_time()` のほう——
+/// `content_modified_at` はコピー先へ**自動継承される**（実測 2026-08-24: `POST /copy` の body に
+/// 別の日時を載せても無視され、コピー元の値が勝つ）ので、渡す値そのものが要らない。
+///
+/// **この 2 つの宣言は別の軸で、片方だけでは往復の有無が決まらない。** ここは後者を落とした
+/// ときに落ちる唯一の FS レベルの腕である（provider レベルの契約は「本文に載せないこと」しか
+/// 見られず、引いてから捨てる実装を素通しする）。
 ///
 /// 見張るのは**取得しないこと**（`expect(0)`）。「送らないこと」だけを見ると、引いてから
 /// 捨てる実装が緑のまま通る——利用者には見えないが、件数ぶんの往復は実際に増える。
 #[test]
-fn copy_items_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
+fn copy_items_spend_no_round_trip_on_a_timestamp_the_server_preserves() {
     let mut server = Server::new();
     // 衝突なし＝比較材料（#801）の取得も走らないので、コピー元を引く理由は日時しか無い。
     let _listing = server
@@ -986,17 +997,19 @@ fn copy_items_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
     copy.assert();
 }
 
-/// **設定できない日時のためにリネームの往復を払わない**（#1845）。
+/// **サーバー側が保つ日時のためにリネームの往復を払わない**（#1845 / #1847）。
 ///
-/// 共通層は改名の前に現在の更新日時を引くが、それは
-/// [`CloudProvider::timestamp_change_support`](crate::infrastructure::rest_cloud_filesystem::CloudProvider::timestamp_change_support)
-/// が `None` 以外のときだけ。Box は既定の `None`（`PUT /files/{id}` は `content_modified_at` を
-/// 受け付けない）なので、F2 のリネームは `PUT` 1 本のままでなければならない。
+/// 共通層は改名の前に現在の更新日時を引くが、それは日時を載せ直す必要があるときだけ。Box の
+/// `PUT {name}` は読み側が採る `content_modified_at` を保つ（進むのは読まない `modified_at`
+/// だけ。実測 2026-08-24）ので、F2 のリネームは `PUT` 1 本のままでなければならない。
+///
+/// Google Drive はここが逆で、`name` を載せた PATCH が `modifiedTime` を現在時刻へ進めるため
+/// 引いて載せ直す（#1845）。**同じ「日時を保つ」でも、往復が要る側と要らない側がある。**
 ///
 /// 見張るのは**取得しないこと**（`expect(0)`）。送信内容だけを見ると、引いてから捨てる実装が
 /// 緑のまま通る——利用者には見えないが、リネームのたびに往復は実際に増える。
 #[test]
-fn rename_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
+fn rename_spends_no_round_trip_on_a_timestamp_the_server_preserves() {
     let mut server = Server::new();
     let src_folder = server
         .mock("GET", Matcher::Regex(r"^/folders/55".to_string()))
@@ -1021,6 +1034,359 @@ fn rename_spends_no_round_trip_on_a_timestamp_it_cannot_set() {
     src_folder.assert();
     src_file.assert();
     put.assert();
+}
+
+// ─── 更新日時（#1847）───────────────────────────────────────────────────────
+
+/// 一覧の更新日時は `content_modified_at` から採る（#1847）。
+///
+/// **`modified_at` と別の時刻を返す応答でしか差が出ない。** 実アカウントでもこの 2 つは普段
+/// 同値で、ずれるのはアップロード後に内容が触られた項目だけ（実測 2026-08-24: `Book.xlsx` で
+/// 2 週間の差）。同値のフィクスチャで固めると、読み側がどちらを見ていても緑になる。
+#[tokio::test]
+async fn the_modified_time_comes_from_content_modified_at() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":1,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"1","name":"a.txt",
+                 "modified_at":"2026-08-08T16:11:41-07:00",
+                 "content_modified_at":"2026-07-25T17:43:29-07:00"}
+            ]}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let (items, _next) = provider
+        .list_page(&http!(client, url), Path::new("0"), None)
+        .await
+        .expect("list_page should succeed");
+
+    // 2026-07-25T17:43:29-07:00 = 2026-07-26T00:43:29Z
+    assert_eq!(
+        items[0].last_modified,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_785_026_609)),
+        "content_modified_at を採るべき（modified_at は読まない）"
+    );
+}
+
+/// `web_link` は `content_modified_at` を持たないので `modified_at` へ落ちる（#1847）。
+///
+/// **これは防御的な腕ではなく到達する腕。** 実測 2026-08-24: `POST /web_links` の応答にも
+/// `/folders/{id}/items` の一覧行にもこのフィールドは現れない。`to_file_item` は folder 以外を
+/// `File` として通すので、フォールバックを落とすと Box のブックマークだけ更新日時が空欄になる
+/// ——今出ている値が消える退行で、この 1 本だけがそれを捕まえる。
+#[tokio::test]
+async fn a_web_link_falls_back_to_modified_at() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":1,"offset":0,"limit":1000,"entries":[
+                {"type":"web_link","id":"7","name":"probe-link",
+                 "modified_at":"2026-08-24T02:30:01-07:00"}
+            ]}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let (items, _next) = provider
+        .list_page(&http!(client, url), Path::new("0"), None)
+        .await
+        .expect("list_page should succeed");
+
+    // 2026-08-24T02:30:01-07:00 = 2026-08-24T09:30:01Z
+    assert_eq!(
+        items[0].last_modified,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_787_563_801)),
+        "content_modified_at が無いので modified_at へ落ちるべき"
+    );
+}
+
+/// `update_modified_time` は `content_modified_at` を `PUT` し、`box://` を裸 id に正規化する。
+#[tokio::test]
+async fn update_modified_time_puts_content_modified_at() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("PUT", "/files/55")
+        .match_body(Matcher::Json(serde_json::json!({
+            "content_modified_at": "2001-02-03T04:05:06Z"
+        })))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"55","name":"a.txt"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://55"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await
+        .expect("update_modified_time should succeed");
+
+    m.assert_async().await;
+}
+
+/// **秒未満は落として送る**（#1847）。
+///
+/// Box は秒未満を含む綴りを RFC 3339 と認めず、400 `not a valid rfc 3339 formatted date` を
+/// 返す（実測 2026-08-24）。読み取り側が受ける値は常に秒精度なので、読んで書き戻す経路では
+/// 差が出ない——効くのは、利用者が指定した値やローカルから運んだ日時（#1827）が秒未満を
+/// 持っていたときで、そこだけが実機で 400 になる。
+///
+/// Google Drive はここが逆で、秒未満まで渡さないと契約が壊れる（#1845）。**同じ 1 つの
+/// `SystemTime` を、provider ごとに丸める側と丸めない側がある。**
+#[tokio::test]
+async fn update_modified_time_drops_the_sub_second_part() {
+    let mut server = Server::new_async().await;
+    // 小数部が出ていれば完全一致に外れ、mockito が 501 を返してテストが落ちる。
+    let m = server
+        .mock("PUT", "/files/55")
+        .match_body(Matcher::Json(serde_json::json!({
+            "content_modified_at": "2001-02-03T04:05:06Z"
+        })))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"55","name":"a.txt"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://55"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::new(981_173_106, 123_456_789),
+        )
+        .await
+        .expect("update_modified_time should succeed");
+
+    m.assert_async().await;
+}
+
+/// フォルダーの更新日時も変えられる。id だけでは種別が分からないので、`PUT /files/{id}` の
+/// 404 を見てから `PUT /folders/{id}` へ落ちる（rename / move と同じ `update_item` 経由）。
+///
+/// 一括タイムスタンプ変更の選択にはフォルダーが混ざりうるので、ここが落ちると
+/// `ModifiedOnly` の宣言がフォルダーに対してだけ嘘になる。
+#[tokio::test]
+async fn update_modified_time_falls_back_to_the_folder_endpoint() {
+    let mut server = Server::new_async().await;
+    let file = server
+        .mock("PUT", "/files/11")
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let folder = server
+        .mock("PUT", "/folders/11")
+        .match_body(Matcher::Json(serde_json::json!({
+            "content_modified_at": "2001-02-03T04:05:06Z"
+        })))
+        .with_status(200)
+        .with_body(r#"{"type":"folder","id":"11","name":"docs"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://11"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await
+        .expect("update_modified_time should fall back to the folder endpoint");
+
+    file.assert_async().await;
+    folder.assert_async().await;
+}
+
+/// `web_link`（Box のブックマーク）のタイムスタンプ変更は `Unsupported`（#1847 レビュー P2）。
+///
+/// `timestamp_change_support()` は FS 単位でしか宣言できないので、一覧に混ざる web_link を
+/// 選んでもダイアログは更新日時を有効にする。実測 2026-08-24: `PUT /files|folders/{id}` は
+/// **両方 404**（`f_{id}` / `d_{id}` が見つからない）なので、そのままだと実体は在るのに
+/// 「見つからない」という嘘のエラーになる。
+///
+/// **`/web_links/{id}` へ振り分けるのは誤り**——`content_modified_at` を載せても 200 で
+/// 黙って無視され、`modified_at` はその PUT で「今」へ進む（#1828 が捨てた
+/// 「成功と出るのに変わらない」の、指定と逆向きに進む版）。
+#[tokio::test]
+async fn update_modified_time_reports_unsupported_for_a_web_link() {
+    let mut server = Server::new_async().await;
+    for kind in ["files", "folders"] {
+        server
+            .mock("PUT", format!("/{kind}/77").as_str())
+            .with_status(404)
+            .with_body(r#"{"type":"error","status":404}"#)
+            .create_async()
+            .await;
+    }
+    // 種別の確認。**`update_item` が尽きた後にだけ引く**ので、ここが 1 回であること自体が
+    // 「成功経路に往復を足していない」ことの裏返しになる。
+    let probe = server
+        .mock("GET", "/web_links/77")
+        .with_status(200)
+        .with_body(r#"{"type":"web_link","id":"77","name":"wl"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    // 振り分け先として使ってはならない。当たれば「黙って無視される PUT」を送っている。
+    let wrong = server
+        .mock("PUT", "/web_links/77")
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://77"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(crate::domain::error::AppError::Unsupported)),
+        "web_link には Unsupported を返すべき: {result:?}"
+    );
+    probe.assert_async().await;
+    wrong.assert_async().await;
+}
+
+/// **本当に存在しない id は元のエラーのまま**（#1847 レビュー P2）。
+///
+/// 「files でも folders でも無い」を一律 `Unsupported` へ畳むと、消えた項目・打ち間違えた id が
+/// 「この操作に非対応」と報告される。`Unsupported` と言い切れるのは web_link だと**確かめられた**
+/// ときだけなので、種別の確認が 404 なら元のエラーを保つ。
+///
+/// 元のエラーの型は断言しない——`update_item` の folders 404 は `check_box_response` が
+/// `BoxError` に変えて返し、末尾の `Err(PathNotFound)` には到達しない。ここで見たい契約は
+/// 「**非対応と言い切らないこと**」なので、そこだけを見る。
+#[tokio::test]
+async fn update_modified_time_keeps_the_original_error_for_a_missing_id() {
+    let mut server = Server::new_async().await;
+    for kind in ["files", "folders"] {
+        server
+            .mock("PUT", format!("/{kind}/404404").as_str())
+            .with_status(404)
+            .with_body(r#"{"type":"error","status":404}"#)
+            .create_async()
+            .await;
+    }
+    let probe = server
+        .mock("GET", "/web_links/404404")
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://404404"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(ref e) if !matches!(e, crate::domain::error::AppError::Unsupported)),
+        "存在しない id を Unsupported へ畳んではならない: {result:?}"
+    );
+    probe.assert_async().await;
+}
+
+/// **種別を確かめられないときは非対応と言い切らない**（#1847 レビュー P2）。
+///
+/// `is_web_link` は通信そのものに失敗したら `false` を返す。そこを `true` にすると、
+/// 圏外・トークン切れ・Box の障害といった**一時的な失敗が「この項目は非対応」**として
+/// 報告される——利用者は再試行すれば直るものを、対応していないと受け取る。
+///
+/// この腕はモックサーバーでは踏めない（応答が返る限り必ずステータスが付く）ので、
+/// **誰も待ち受けていないポート**へ向けて接続そのものを失敗させる。
+#[tokio::test]
+async fn update_modified_time_keeps_the_original_error_when_the_probe_cannot_connect() {
+    // 127.0.0.1:1 は待ち受けが無く、ループバックなので即座に接続拒否になる。
+    let url = "http://127.0.0.1:1".to_string();
+    let client = client();
+    let provider = BoxProvider::create();
+    let result = provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://77"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(ref e) if !matches!(e, crate::domain::error::AppError::Unsupported)),
+        "種別を確かめられないなら Unsupported へ畳んではならない: {result:?}"
+    );
+}
+
+/// **成功経路には種別の確認を足さない**（#1847 レビュー P2）。
+///
+/// 判定は `update_item` が `PathNotFound` で終わった**後**にだけ走る。ファイルへの通常の
+/// タイムスタンプ変更は `PUT /files/{id}` 1 本のままでなければならない。
+#[tokio::test]
+async fn update_modified_time_spends_no_probe_on_the_success_path() {
+    let mut server = Server::new_async().await;
+    let put = server
+        .mock("PUT", "/files/55")
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"55","name":"a.txt"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let probe = server
+        .mock("GET", "/web_links/55")
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("box://55"),
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106),
+        )
+        .await
+        .expect("update_modified_time should succeed");
+
+    put.assert_async().await;
+    probe.assert_async().await;
 }
 
 /// 移動の「両方残す」は親付け替えと同じ `PUT /files/{id}` に `name` を載せて 1 往復で済ませる。
@@ -1243,9 +1609,11 @@ fn search_scopes_to_the_base_folder_by_name_only() {
         .mock(
             "GET",
             Matcher::Regex(
-                // `created_at`（#1748）を要求していることまで縛る。mockito は `fields=` を
-                // 解釈せず本文をそのまま返すので、URL 側で見ないと要求を落としても緑になる。
-                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&fields=[^&]*created_at"
+                // `content_modified_at`（#1847）と `created_at`（#1748）を要求していることまで
+                // 縛る。mockito は `fields=` を解釈せず本文をそのまま返すので、URL 側で見ないと
+                // 要求を落としても緑になる。**一覧（`ITEM_FIELDS`）とは別の定数**なので、
+                // ここを縛らないと検索側だけフィールドが抜けたまま気付けない。
+                r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&fields=[^&]*content_modified_at[^&]*created_at"
                     .to_string(),
             ),
         )
@@ -1253,7 +1621,8 @@ fn search_scopes_to_the_base_folder_by_name_only() {
         .with_body(
             r#"{"entries": [
                  {"type": "file", "id": "22", "name": "report.txt", "size": 42,
-                  "modified_at": "2026-01-02T03:04:05+00:00",
+                  "modified_at": "2026-03-04T05:06:07+00:00",
+                  "content_modified_at": "2026-01-02T03:04:05+00:00",
                   "created_at": "2025-11-05T09:02:03+00:00"}
                ], "total_count": 1, "offset": 0}"#,
         )
@@ -1283,6 +1652,13 @@ fn search_scopes_to_the_base_folder_by_name_only() {
     assert_ne!(
         sink.items[0].created, sink.items[0].last_modified,
         "作成日時と更新日時は別々に解決すべき"
+    );
+    // 検索結果の更新日時も `content_modified_at` から採る（#1847）。応答は `modified_at` に
+    // 別の時刻を持たせてあるので、読み側が取り違えるとここで落ちる。
+    assert_eq!(
+        sink.items[0].last_modified,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_767_323_045)),
+        "content_modified_at を採るべき（modified_at は読まない）"
     );
 }
 

@@ -358,8 +358,8 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     }
 
     /// タイムスタンプ変更の対応範囲（#939）。既定は [`TimestampSupport::None`]（非対応）。
-    /// Google Drive は `update_modified_time` の PATCH に対応するため `ModifiedOnly` を返す。
-    /// 一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
+    /// Google Drive（`modifiedTime` の PATCH）と Box（`content_modified_at` の PUT・#1847）が
+    /// `ModifiedOnly` を返す。一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
     ///
     /// `None` 以外を返す provider は
     /// [`update_modified_time`](Self::update_modified_time) を実装すること（#1846）。
@@ -368,6 +368,26 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// 変わらない（Box の `content_modified_at` がそれ。下記）。
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
         crate::domain::file_system::TimestampSupport::None
+    }
+
+    /// サーバーサイドのコピー・改名・移動で更新日時が**サーバー側で保たれる**か（既定 `false`。#1847）。
+    ///
+    /// `true` の provider には、出所の更新日時を引く往復（[`RestCloudFileSystem::declared_metadata`]）
+    /// を払わせない。渡しても反映する先が無いのではなく、**渡す必要が無い**——コピーは元の値を
+    /// 継承し、名前を載せた要求でも値が動かないので、[`copy_one`](Self::copy_one) /
+    /// [`move_one`](Self::move_one) / [`rename`](Self::rename) には `None` が渡る。
+    ///
+    /// [`timestamp_change_support`](Self::timestamp_change_support) とは**別の軸**であることに注意。
+    /// あちらは「明示的に日時を変えられるか」で、こちらは「転送・改名が日時を壊すか」。Box は
+    /// 前者が `ModifiedOnly` で後者が `true`（`content_modified_at` は copy で自動継承され、
+    /// `PUT {name}` / `PUT {parent,name}` でも保たれる。実測 2026-08-24）。Google Drive は前者が
+    /// `ModifiedOnly` で後者が `false`（`name` を載せた PATCH が `modifiedTime` を現在時刻へ
+    /// 進めるので、同じ body に値を載せ直す必要がある。#1835 / #1845）。
+    ///
+    /// **`true` を返すなら、日時を載せないことまで含めて対**にすること。載せる実装を残したまま
+    /// 宣言だけ立てると、往復を省いた結果 `None` が送られて日時が消える。
+    fn server_side_ops_preserve_modified_time(&self) -> bool {
+        false
     }
 
     /// 上書き対象の実 id 解決（既定 `Ok(None)`）。フラット id 系（Box / GD）が
@@ -739,7 +759,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     /// 扱いに揃える）。フォルダーだったなら provider の API がそのまま拒むので、壊れるのは
     /// **元から壊れていた組み合わせだけ**で済む。
     async fn copy_source(&self, http: &CloudHttp<'_>, src: &Path) -> Option<FileItem> {
-        if !self.provider.copies_folders() || self.accepts_timestamps() {
+        // 日時の側の条件は [`needs_source_modified`](Self::needs_source_modified)（#1847）。
+        // `accepts_timestamps()` だと、**サーバーが日時を保つ provider にまで往復を払わせる**
+        // ——Box は `copies_folders()` が既定の `true` なので、ここが唯一の判定になる。
+        if !self.provider.copies_folders() || self.needs_source_modified() {
             return self.provider.get_metadata(http, src).await.ok();
         }
         None
@@ -747,10 +770,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 
     /// 既に手元にある一覧の項目から、コピー先へ載せる更新日時を採る（#1844）。
     ///
-    /// 往復は増えない（列挙が返した値をそのまま使う）が、**宣言が `None` の provider へは
-    /// 渡さない**——判定は [`accepts_timestamps`](Self::accepts_timestamps) の 1 本を通す。
+    /// 往復は増えない（列挙が返した値をそのまま使う）が、**値を要さない provider へは
+    /// 渡さない**——判定は [`needs_source_modified`](Self::needs_source_modified) の 1 本を通す
+    /// （宣言が `None` の provider に加え、サーバーが日時を保つ provider も対象・#1847）。
     fn declared_modified(&self, item: &FileItem) -> Option<SystemTime> {
-        if !self.accepts_timestamps() {
+        if !self.needs_source_modified() {
             return None;
         }
         item.last_modified
@@ -788,28 +812,56 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 
     /// 更新日時のために 1 往復払ってよいかを見て、よければメタデータを引く（#1835 / #1845）。
     ///
-    /// 日時を反映できない provider へ渡す値を集める往復は丸ごと無駄なので、
-    /// [`accepts_timestamps`](Self::accepts_timestamps) で先に断つ。取得の失敗は `None`
+    /// 値を集める往復が無駄になる provider は
+    /// [`needs_source_modified`](Self::needs_source_modified) で先に断つ。取得の失敗は `None`
     /// （ベストエフォート）。
     async fn declared_metadata(&self, http: &CloudHttp<'_>, path: &Path) -> Option<FileItem> {
-        if !self.accepts_timestamps() {
+        if !self.needs_source_modified() {
             return None;
         }
         self.provider.get_metadata(http, path).await.ok()
     }
 
-    /// この provider が更新日時の書き換えを受け付けるか（#1835 / #1845 / #1844）。
+    /// この provider が更新日時の書き換えを**受け付けるか**（#1835 / #1845 / #1844）。
     ///
-    /// **能力宣言を見る腕はここ 1 本だけ**にする。宣言のたびに呼び出し側へ条件が散ると、
-    /// 片方だけ直した日に食い違う——値を集める往復の要否（[`declared_metadata`]）と、既に
-    /// 手元にある値を載せるかどうか（[`declared_modified`]）は理由が別でも規則は同じ。
-    /// `transfer_timestamps::dest_accepts_timestamps` と同じ規則で、ここに「Google Drive か」の
-    /// ような provider 種別の検査を足すと、同じ規則が 2 か所へ割れる。
+    /// **[`CloudProvider::timestamp_change_support`] を読む腕はここ 1 本だけ**にする。宣言のたびに
+    /// 呼び出し側へ条件が散ると、片方だけ直した日に食い違う。ここに「Google Drive か」のような
+    /// provider 種別の検査を足すと、`transfer_timestamps::dest_accepts_timestamps` と同じ規則が
+    /// 2 か所へ割れる。
+    ///
+    /// **これは「書けるか」であって「値を集めるか」ではない**（#1847）。両者が一致しない
+    /// provider が出たため、値を集める腕（[`declared_metadata`] / [`declared_modified`] /
+    /// [`copy_source`]）は直接ここを見ず、[`needs_source_modified`] を通す。
     ///
     /// [`declared_metadata`]: Self::declared_metadata
     /// [`declared_modified`]: Self::declared_modified
+    /// [`copy_source`]: Self::copy_source
+    /// [`needs_source_modified`]: Self::needs_source_modified
     fn accepts_timestamps(&self) -> bool {
         self.provider.timestamp_change_support() != TimestampSupport::None
+    }
+
+    /// 出所の更新日時を**集める価値があるか**（#1847）。
+    ///
+    /// [`accepts_timestamps`](Self::accepts_timestamps) とは**別の軸**であることに注意。あちらは
+    /// 「日時を書けるか」で、こちらは「転送・改名のために値を用意する必要があるか」。
+    /// [`CloudProvider::server_side_ops_preserve_modified_time`] が `true` の provider では
+    /// サーバーが元の値を保つので、**書けるが集める必要は無い**——`true` を返す Box が
+    /// まさにこれで、宣言は `ModifiedOnly` のまま往復は 1 回も払わない。
+    ///
+    /// **`accepts_timestamps` 側に畳んではいけない。** あちらはクロス FS の書き戻し
+    /// （`transfer_timestamps::dest_accepts_timestamps` と同じ規則）が見る宣言で、Box でも
+    /// `true` である必要がある——ローカルから運んだバイトの日時は `update_timestamps` で
+    /// 書き戻すしかなく、そこを閉じると #1827 が Box だけ効かなくなる。
+    ///
+    /// 「値を集めるか」を判断する腕は**すべてここを通す**（[`declared_metadata`] の往復も、
+    /// 既に手元にある値を載せる [`declared_modified`] も、コピーの [`copy_source`] も）。
+    ///
+    /// [`declared_metadata`]: Self::declared_metadata
+    /// [`declared_modified`]: Self::declared_modified
+    /// [`copy_source`]: Self::copy_source
+    fn needs_source_modified(&self) -> bool {
+        self.accepts_timestamps() && !self.provider.server_side_ops_preserve_modified_time()
     }
 
     /// 改名の前に、その項目が今持っている更新日時を採る（#1845）。
@@ -1538,7 +1590,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
-        // provider 固有（GD=ModifiedOnly、その他=None, #939）。
+        // provider 固有（GD と Box が ModifiedOnly、Dropbox は None。#939 / #1846 / #1847）。
         self.provider.timestamp_change_support()
     }
 

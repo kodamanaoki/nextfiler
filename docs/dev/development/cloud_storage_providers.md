@@ -247,10 +247,24 @@ id 系では合成もできないため。
 `None` 以外の provider はそれを反映する**。`update_modified_time` で「変えられる」と宣言しながらコピー
 でだけ黙って転送時刻になるのは、宣言と振る舞いが割れている状態（#1828 と同じ形）。
 
-- 引くのは**宣言が `None` 以外のときだけ**。判定は `timestamp_change_support()` の 1 本で、
-  `transfer_timestamps::dest_accepts_timestamps` と同じ規則を共有する。往復が 1 回増えるのも宣言した
-  provider だけで済む（現状は Google Drive のみ。Box は copy 先の `modified_at`（この FS が読む値）を
-  動かせず、Dropbox の `client_modified` はアップロード時にしか送れない。#1846 で実測）。
+- 引くのは**日時を載せ直す必要があるときだけ**。判定は `needs_source_modified()` の 1 本に集め、
+  値を集める腕（`declared_metadata` の往復・既に手元にある値を載せる `declared_modified`・
+  コピーの `copy_source`）はすべてそこを通す。中で 2 つの宣言を見る——
+  `timestamp_change_support()` と `server_side_ops_preserve_modified_time()`（#1847）。
+  **この 2 つは別の軸**で、前者は「明示的に日時を変えられるか」、後者は「転送・改名が日時を壊すか」。
+  - **`accepts_timestamps()` 側へ畳んではいけない。** あちらはクロス FS の書き戻し（#1827・
+    `transfer_timestamps::dest_accepts_timestamps` と同じ規則）が見る宣言で、Box でも `true` で
+    ある必要がある——ローカルから運んだバイトの日時は `update_timestamps` で書き戻すしかない。
+  - **往復を払う provider は現状 Google Drive だけ。** `name` を載せた PATCH が `modifiedTime` を
+    現在時刻へ進めるので、同じ body に載せ直す必要がある（#1835 / #1845）。
+  - **Box は宣言が `ModifiedOnly` でも往復を払わない**（#1847）。`content_modified_at` は copy で元の値が
+    自動継承され（body に別の日時を載せても無視される）、`PUT {name}` / `PUT {parent, name}` でも
+    保たれる（実測 2026-08-24）。**渡しても反映されないのではなく、渡す必要が無い。**
+  - **Dropbox は宣言が `None`。** `client_modified` を送れるのはアップロード時だけで、
+    `update_modified_time` そのものが無い（#1846）。
+  - `server_side_ops_preserve_modified_time()` に `true` を返すなら、**`copy_one` / `move_one` /
+    `rename` が日時を載せないことまで含めて対**にすること。載せる実装を残したまま宣言だけ立てると、
+    往復を省いた結果 `None` が送られて日時が消える。
 - **フォルダーには渡さない。** 運んだフォルダーの更新日時は #1486 の `preserve_dir_timestamps` が扱う
   別の話で、そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。
 - **ベストエフォート。** 出所が読めない・日時を持たない場合は `None` を渡し、**現在時刻では埋めない**。
