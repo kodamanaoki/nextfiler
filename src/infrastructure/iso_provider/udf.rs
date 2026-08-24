@@ -16,9 +16,10 @@
 //!    （`emoji-😀.txt` が `emoji-.txt` になるのを実測）。生バイトは `UdfDirEntry` に
 //!    残らないため、クレートの一覧に乗る限り外からは直せない。
 //!
-//! いずれも **ICB を自分で 1 回読めば同時に解ける**。クレート側の一覧は名前を返すためだけに
-//! 子の ICB を読み直す（`hadris_udf` の Known Limitations に「one extra seek per file」と
-//! ある）ので、自前で走査するほうが読みの回数はむしろ減る。
+//! いずれも **ICB を自分で 1 回読めば同時に解ける**。クレート側の一覧は種別とサイズを埋める
+//! ためだけに子の ICB を読み直すので（Known Limitations の「one extra seek per file」）、
+//! 自前で走査すればその重複も無くなる——ただし**ルート直下だけは例外**で、[`UdfView::open`]
+//! がルートの ICB を引くのに `root_dir()` を通るぶん二重に読む（理由と実測はそちら）。
 //!
 //! [`ArchiveProvider::read_entry_bounded`]: crate::domain::archive_provider::ArchiveProvider::read_entry_bounded
 
@@ -77,9 +78,16 @@ impl UdfView {
             .map_err(|e| AppError::ArchiveError(format!("udf: {e:?}").into()))?;
         let partition_start = volume.info().partition_start;
 
-        // ルートの ICB はクレートが公開していない。ECMA-167 4/14.4.3 で、ディレクトリの
-        // 先頭 FID は親を指す `PARENT` エントリであり、**ルートのそれはルート自身を指す**。
-        // ここだけクレートの一覧を借りて、その ICB を取る。
+        // ルートの ICB は File Set Descriptor にあるが、`UdfVolume` はそれを公開していない。
+        // ECMA-167 4/14.4.3 で、ディレクトリの先頭 FID は親を指す `PARENT` エントリであり、
+        // **ルートのそれはルート自身を指す**。ここだけクレートの一覧を借りて、その ICB を取る。
+        //
+        // この 1 回は**ルート直下の子 ICB を余分に読む**（クレートがサイズを埋めるため）。
+        // ルート 500 件で 1.0〜1.3 ms、通常のルート（数件）で 11〜15 µs（実測）。避けるには
+        // ボリューム記述子列の走査と partition map の解決を自前で持つことになり、そちらは
+        // 手持ちのイメージでは確かめきれない分岐（複数パーティション）を抱える。**呼び出し
+        // ごとにイメージを開き直す設計そのものが既に項目数に比例する**ので、ここは定数倍の
+        // 増加に留まると見て、確かめられるほうを採った。
         let root = volume
             .root_dir()
             .map_err(|e| AppError::ArchiveError(format!("udf root: {e:?}").into()))?

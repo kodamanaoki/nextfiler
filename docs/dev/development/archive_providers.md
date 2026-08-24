@@ -321,9 +321,13 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
      `emoji-.txt` になるのを実測）。生バイトは `UdfDirEntry` に残らないため、クレートの
      一覧に乗る限り外からは直せない。
 
-  クレート側の一覧は名前を返すためだけに子の ICB を読み直す（`hadris_udf` の Known
-  Limitations に「one extra seek per file」）ので、**自前で走査するほうが読みの回数は
-  むしろ減る**。
+  クレート側の一覧は種別とサイズを埋めるためだけに子の ICB を読み直すので（Known
+  Limitations の「one extra seek per file」）、自前で走査すればその重複も無くなる。
+  **ただしルート直下だけは例外**——ルートの ICB は File Set Descriptor にあるのに
+  `UdfVolume` が公開していないので、`IsoView::open` は ECMA-167 4/14.4.3 の「ルートの親 FID は
+  ルート自身を指す」規約に頼ってクレートの `root_dir()` を 1 度だけ通る。そのぶんルート直下は
+  二重に読む（ルート 500 件で 1.0〜1.3 ms・通常のルートで 11〜15 µs の実測）。避けるには
+  ボリューム記述子列の走査と partition map の解決を自前で持つことになる。
 
   **UDF のフィクスチャだけはリポジトリに実物を置く**（`tests/fixtures/udf_only.iso` /
   `udf_iso9660.iso`。IMAPI2FS 製で `FileSystemsToCreate` が `4` と `5`）。Joliet 側のように
