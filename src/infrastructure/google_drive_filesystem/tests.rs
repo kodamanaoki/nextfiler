@@ -1707,6 +1707,87 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
     copy_deep.assert();
 }
 
+/// **進捗は「宛先に作った項目」を数える**（#1844）。
+///
+/// トップレベル件数は 1 なのに 4 回報告する。`processed_items` を「何件目の項目か」に固定
+/// すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` のままになり、**進捗
+/// ダイアログが最後まで現れない**——表示の条件は `processed_items > 0 || total_bytes > 0` で、
+/// サーバーサイド転送にはバイトが無い（`file_operation_controller` の reveal）。
+///
+/// `total_items` を超えうるのは、ストリーミング経路（`job_manager::copy_one_item` が配下の
+/// ファイルごとに `processed_items` を進める）が既に採っている数え方と同じ。木の総数を先に
+/// 知るには配下を丸ごと 1 度余計に列挙するしかない。
+///
+/// 名前は**今作っている項目のもの**にする（器なら器の名前、配下ならその子の名前）。
+#[test]
+fn copy_items_reports_progress_for_each_reproduced_item() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let _root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let _sub = gd_create_dir(&mut server, "sub", "200", "201");
+    let _list_root = gd_children(
+        &mut server,
+        "10",
+        concat!(
+            r#"{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"},"#,
+            r#"{"id":"22","name":"sub","mimeType":"application/vnd.google-apps.folder"}"#,
+        ),
+    );
+    let _list_sub = gd_children(
+        &mut server,
+        "22",
+        r#"{"id":"31","name":"deep.txt","mimeType":"text/plain","size":"3","modifiedTime":"2003-04-05T06:07:08Z"}"#,
+    );
+    let _copy_memo = server
+        .mock("POST", "/files/21/copy")
+        .with_status(200)
+        .with_body(r#"{"id":"210","name":"memo.txt","mimeType":"text/plain"}"#)
+        .create();
+    let _copy_deep = server
+        .mock("POST", "/files/31/copy")
+        .with_status(200)
+        .with_body(r#"{"id":"310","name":"deep.txt","mimeType":"text/plain"}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    let seen: std::sync::Mutex<Vec<(usize, usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let record = |info: crate::domain::file_system::ProgressInfo| {
+        seen.lock().unwrap().push((
+            info.processed_items,
+            info.total_items,
+            info.current_item_name,
+        ));
+    };
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        Some(&record),
+        None,
+    )
+    .expect("フォルダーのコピーが成功すること");
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (1, 1, "docs".to_string()),
+            (2, 1, "memo.txt".to_string()),
+            (3, 1, "sub".to_string()),
+            (4, 1, "deep.txt".to_string()),
+        ],
+    );
+}
+
 /// **作った器には更新日時を載せない**（#1835 / #1486）。
 ///
 /// 運んだ**フォルダー**の更新日時は #1486 の `preserve_dir_timestamps` が扱う別の話。設定を
@@ -1944,13 +2025,19 @@ fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
     let names = vec!["docs".to_string()];
+    let seen: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let record = |info: crate::domain::file_system::ProgressInfo| {
+        seen.lock()
+            .unwrap()
+            .push((info.processed_items, info.current_item_name));
+    };
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
         Path::new("PARENT_ID"),
         None,
         &mut conflict,
-        None,
+        Some(&record),
         None,
     )
     .expect("上書きコピーが成功すること");
@@ -1959,6 +2046,13 @@ fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
     placed.assert();
     delete.assert();
     rename.assert();
+    // **進捗には一時名を出さない。** 転送に使う綴りをそのまま表示すると、利用者には
+    // 見覚えの無い `docs.nextfiler-replacing` が進捗ダイアログに出る。
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(1, "docs".to_string())],
+        "進捗には目的の名前が出ること"
+    );
 }
 
 /// 複製（`duplicate_item`）もコピーと同じく新しいオブジェクトを作るので、出所の更新日時を

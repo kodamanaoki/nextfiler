@@ -658,9 +658,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         dir_name: &str,
         display_name: &str,
     ) -> Result<(), AppError> {
-        if Self::is_cancelled(ctx.cancel) {
-            return Err(AppError::OperationCancelled);
-        }
+        // ここでキャンセルを見ないのは、**入口がどちらも直前に見ているから**——トップレベルは
+        // `copy_all` のループ頭、再帰は下の子ループ。冒頭にもう 1 つ置くと、どの変異でも落ちない
+        // 腕が増えるだけになる（実際に `if false &&` へ変異させて全テストが緑のままなのを確認した）。
         let created = self
             .provider
             .create_dir(
