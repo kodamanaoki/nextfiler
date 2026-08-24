@@ -45,6 +45,11 @@ if (-not $Version) {
     if (-not $line) { throw 'Cargo.toml から version を読めない' }
     $Version = 'v' + $line.Matches[0].Groups[1].Value
 }
+# タグ名がそのままファイル名になる。git のタグは `/` を含められるので、ここで弾かないと
+# 「zip ができない」ではなく「別の場所へ作られる」という分かりにくい壊れ方をする。
+if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "zip の名前に使えないバージョン: $Version（英数字と . _ - だけ）"
+}
 if (-not $ExePath) { $ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 if (-not $GeneratorPath) { $GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe' }
@@ -67,7 +72,9 @@ $manifest = @()
 foreach ($raw in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'contents.txt') -Encoding UTF8) {
     $line = $raw.Trim()
     if ($line -eq '' -or $line.StartsWith('#')) { continue }
-    $parts = $line -split '\s+->\s+', 2
+    # 区切りは ` -> `（前後に空白 1 つずつ）。**tests/release_package_test.rs と同じ規則に
+    # 揃えてある**——片方だけ空白の揺れを許すと、通る書き方と通らない書き方ができる。
+    $parts = $line -split ' -> ', 2
     if ($parts.Count -ne 2) { throw "contents.txt の行を読めない: $raw" }
     $manifest += [pscustomobject]@{ From = $parts[0].Trim(); To = $parts[1].Trim() }
 }
