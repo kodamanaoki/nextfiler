@@ -1145,6 +1145,70 @@ fn copy_items_without_conflict_sends_plain_copy() {
     assert!(!conflict.overwrote());
 }
 
+/// **フォルダーもサーバーサイドの copy に投げる**（#1844）。
+///
+/// `copies_folders()` の既定は `true` で、Box はそれを覆さない——`/folders/{id}/copy` が
+/// フォルダーを受けるため。共通層に階層再現をさせるのは Google Drive だけ（`files.copy` が
+/// 403 `cannotCopyFile` で拒む）で、**その置き換えがここまで及んでいないこと**を対で見張る。
+///
+/// 併せて**出所のメタデータを引きに行かないこと**（`expect(0)`）も見る。Box は
+/// `timestamp_change_support()` が `None` なので載せる日時が無く、フォルダーかどうかの判別も
+/// 要らない——宣言が両方とも既定なら往復は 1 本のままであるべきで、引いてから捨てる実装は
+/// 送信内容だけを見ていても緑のまま通る。
+///
+/// `POST /files/{id}/copy` が 404 を返すのは file/folder 判別のフォールバック（`copy_one` が
+/// files → folders の順に試す）で、ここは Box 固有の綴り。
+#[test]
+fn copy_items_sends_a_folder_to_the_server_side_copy() {
+    let mut server = Server::new();
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(r#"{"total_count":0,"offset":0,"limit":1000,"entries":[]}"#)
+        .create();
+    let metadata = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/(files|folders)/11(\?|$)".to_string()),
+        )
+        .expect(0)
+        .create();
+    let as_file = server
+        .mock("POST", "/files/11/copy")
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .expect(1)
+        .create();
+    let as_folder = server
+        .mock("POST", "/folders/11/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parent": { "id": "0" },
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"folder","id":"110","name":"docs"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("box://11")],
+        Some(&names),
+        Path::new("0"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("folder copy should succeed");
+
+    metadata.assert();
+    as_file.assert();
+    as_folder.assert();
+}
+
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────
 
 /// Box の Web URL は id だけで決まるため API 往復なしで合成する。実行経路から渡るのは

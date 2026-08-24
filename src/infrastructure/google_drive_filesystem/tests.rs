@@ -1561,43 +1561,123 @@ fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
     copy.assert();
 }
 
-/// フォルダーには更新日時を載せない（#1835）。
-///
-/// 運んだ**フォルダー**の更新日時は #1486 の `preserve_dir_timestamps` が扱う別の話で、
-/// そちらはサーバーサイド転送では宛先の実 id を持てないため意図的に外してある。設定を
-/// 見ずにここで復元すると、設定 OFF でもフォルダーの日時が戻る経路が 1 つだけできる。
-///
-/// **応答は実測どおり 403 にしてある**（2026-08-23: Drive はフォルダーの `files.copy` を
-/// `cannotCopyFile` で拒む）。成功応答を積むと、実際には起こらない経路の上でボディを
-/// 照合することになる——ここで見たいのは「拒まれる要求に日時を足していないこと」だけで、
-/// 拒まれること自体はこの Issue の担当ではない。
-#[test]
-fn copy_items_does_not_send_a_modified_time_for_a_folder() {
-    let mut server = Server::new();
-    let _probe = server
+// ─── フォルダーの階層再現コピー（#1844）─────────────────────────────────────
+//
+// Drive の `files.copy` はフォルダーを受け付けない（実測 2026-08-23・実アカウント:
+// `403 {"errors":[{"reason":"cannotCopyFile"}]}`）。`copies_folders()` を偽にして、共通層に
+// **器の作成＋配下 1 件ずつのコピー**へ置き換えさせる。バイトはサーバー側に留まる。
+
+/// フォルダーの JSON 本文を組み立てる（一覧・メタデータの応答用）。
+fn gd_folder(id: &str, name: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","modifiedTime":"2001-02-03T04:05:06Z"}}"#
+    )
+}
+
+/// `parent_id` 直下の列挙（`pageSize=1000`）。衝突検出の name フィルター（`pageSize=1`）とは
+/// URL の末尾で見分けが付くので、同じ `/files` でも取り違えない。
+fn gd_children(server: &mut Server, parent_id: &str, body: &str) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            Matcher::Regex(format!(r"^/files\?q=%27{parent_id}%27.*pageSize=1000")),
+        )
+        .with_status(200)
+        .with_body(format!(r#"{{"files":[{body}]}}"#))
+        .expect(1)
+        .create()
+}
+
+/// `POST /files` の器の作成。**本文は完全一致で見る**——`PartialJson` だと `modifiedTime` が
+/// 紛れ込んでも気付けない（下記 `copy_items_creates_the_folder_without_a_modified_time`）。
+fn gd_create_dir(
+    server: &mut Server,
+    name: &str,
+    parent_id: &str,
+    created_id: &str,
+) -> mockito::Mock {
+    server
+        .mock("POST", "/files")
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": name,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [parent_id],
+        })))
+        .with_status(200)
+        .with_body(gd_folder(created_id, name))
+        .expect(1)
+        .create()
+}
+
+/// 衝突なし（宛先に同名が無い）を返す name フィルター検索。
+fn gd_no_conflict(server: &mut Server) -> mockito::Mock {
+    server
         .mock(
             "GET",
             Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()),
         )
         .with_status(200)
         .with_body(r#"{"files":[]}"#)
-        .create();
-    let _src = server
+        .expect_at_least(1)
+        .create()
+}
+
+/// **フォルダーのコピーは `files.copy` を撃たず、器を作って配下を再現する**（#1844）。
+///
+/// 実測 2026-08-23（実アカウント）: `POST /files/{folderId}/copy` は 403 `cannotCopyFile`。
+/// ファイルは #1835 で日時まで含めて運べるようになったが、フォルダーはそもそも運べなかった。
+///
+/// **`POST /files/10/copy` に `.expect(0)` を置くのが要点**——「器を作った」ことだけを見ていると、
+/// 器を作ってから copy も撃つ実装（＝失敗する）が緑のまま通る。
+///
+/// 配下のファイルには**列挙が返した更新日時をそのまま載せる**（#1835）。ここは往復ゼロで
+/// 満たせる——`copy_one` へ渡す値は既に一覧の `FileItem` が持っている。
+#[test]
+fn copy_items_reproduces_a_folder_instead_of_copying_it() {
+    let mut server = Server::new();
+    let probe = gd_no_conflict(&mut server);
+    let src = server
         .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
         .with_status(200)
-        .with_body(
-            r#"{"id":"10","name":"docs","mimeType":"application/vnd.google-apps.folder","modifiedTime":"2001-02-03T04:05:06Z"}"#,
-        )
+        .with_body(gd_folder("10", "docs"))
+        .expect(1)
         .create();
-    let copy = server
-        .mock("POST", "/files/10/copy")
+    // フォルダーそのものを copy しようとしないこと。
+    let folder_copy = server.mock("POST", "/files/10/copy").expect(0).create();
+
+    let root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let sub = gd_create_dir(&mut server, "sub", "200", "201");
+    let list_root = gd_children(
+        &mut server,
+        "10",
+        concat!(
+            r#"{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"},"#,
+            r#"{"id":"22","name":"sub","mimeType":"application/vnd.google-apps.folder"}"#,
+        ),
+    );
+    let list_sub = gd_children(
+        &mut server,
+        "22",
+        r#"{"id":"31","name":"deep.txt","mimeType":"text/plain","size":"3","modifiedTime":"2003-04-05T06:07:08Z"}"#,
+    );
+    let copy_memo = server
+        .mock("POST", "/files/21/copy")
         .match_body(Matcher::Json(serde_json::json!({
-            "parents": ["PARENT_ID"],
+            "parents": ["200"],
+            "modifiedTime": GD_SOURCE_MODIFIED,
         })))
-        .with_status(403)
-        .with_body(
-            r#"{"error":{"code":403,"errors":[{"reason":"cannotCopyFile"}],"message":"This file cannot be copied by the user."}}"#,
-        )
+        .with_status(200)
+        .with_body(r#"{"id":"210","name":"memo.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+    let copy_deep = server
+        .mock("POST", "/files/31/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["201"],
+            "modifiedTime": "2003-04-05T06:07:08+00:00",
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"310","name":"deep.txt","mimeType":"text/plain"}"#)
         .expect(1)
         .create();
 
@@ -1605,7 +1685,7 @@ fn copy_items_does_not_send_a_modified_time_for_a_folder() {
     let noop = crate::domain::job_ui::NoopJobUiDelegate;
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
     let names = vec!["docs".to_string()];
-    let result = fs.copy_items(
+    fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
         Path::new("PARENT_ID"),
@@ -1613,10 +1693,378 @@ fn copy_items_does_not_send_a_modified_time_for_a_folder() {
         &mut conflict,
         None,
         None,
-    );
-    assert!(result.is_err(), "Drive はフォルダーの copy を拒む");
+    )
+    .expect("フォルダーのコピーが成功すること");
 
-    copy.assert();
+    probe.assert();
+    src.assert();
+    folder_copy.assert();
+    root.assert();
+    sub.assert();
+    list_root.assert();
+    list_sub.assert();
+    copy_memo.assert();
+    copy_deep.assert();
+}
+
+/// **進捗は「宛先に作った項目」を数える**（#1844）。
+///
+/// トップレベル件数は 1 なのに 4 回報告する。`processed_items` を「何件目の項目か」に固定
+/// すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` のままになり、**進捗
+/// ダイアログが最後まで現れない**——表示の条件は `processed_items > 0 || total_bytes > 0` で、
+/// サーバーサイド転送にはバイトが無い（`file_operation_controller` の reveal）。
+///
+/// `total_items` を超えうるのは、ストリーミング経路（`job_manager::copy_one_item` が配下の
+/// ファイルごとに `processed_items` を進める）が既に採っている数え方と同じ。木の総数を先に
+/// 知るには配下を丸ごと 1 度余計に列挙するしかない。
+///
+/// 名前は**今作っている項目のもの**にする（器なら器の名前、配下ならその子の名前）。
+#[test]
+fn copy_items_reports_progress_for_each_reproduced_item() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let _root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let _sub = gd_create_dir(&mut server, "sub", "200", "201");
+    let _list_root = gd_children(
+        &mut server,
+        "10",
+        concat!(
+            r#"{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"},"#,
+            r#"{"id":"22","name":"sub","mimeType":"application/vnd.google-apps.folder"}"#,
+        ),
+    );
+    let _list_sub = gd_children(
+        &mut server,
+        "22",
+        r#"{"id":"31","name":"deep.txt","mimeType":"text/plain","size":"3","modifiedTime":"2003-04-05T06:07:08Z"}"#,
+    );
+    let _copy_memo = server
+        .mock("POST", "/files/21/copy")
+        .with_status(200)
+        .with_body(r#"{"id":"210","name":"memo.txt","mimeType":"text/plain"}"#)
+        .create();
+    let _copy_deep = server
+        .mock("POST", "/files/31/copy")
+        .with_status(200)
+        .with_body(r#"{"id":"310","name":"deep.txt","mimeType":"text/plain"}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    let seen: std::sync::Mutex<Vec<(usize, usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let record = |info: crate::domain::file_system::ProgressInfo| {
+        seen.lock().unwrap().push((
+            info.processed_items,
+            info.total_items,
+            info.current_item_name,
+        ));
+    };
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        Some(&record),
+        None,
+    )
+    .expect("フォルダーのコピーが成功すること");
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (1, 1, "docs".to_string()),
+            (2, 1, "memo.txt".to_string()),
+            (3, 1, "sub".to_string()),
+            (4, 1, "deep.txt".to_string()),
+        ],
+    );
+}
+
+/// **作った器には更新日時を載せない**（#1835 / #1486）。
+///
+/// 運んだ**フォルダー**の更新日時は #1486 の `preserve_dir_timestamps` が扱う別の話。設定を
+/// 見ずにここで復元すると、設定 OFF でもフォルダーの日時が戻る経路が 1 つだけできる。
+/// 出所のメタデータは `modifiedTime` を持っている（`gd_folder` が載せている）ので、素通しで
+/// 器の作成本文へ流す実装はここで落ちる。
+///
+/// **本文は `Matcher::Json`（完全一致）で見る。** `PartialJson` だと余計なフィールドが増えても
+/// 気付けない——この Issue より前は「拒まれる `files.copy` の本文に日時が無いこと」を同じ理由で
+/// 見張っていた。
+#[test]
+fn copy_items_creates_the_folder_without_a_modified_time() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let create = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let _list = gd_children(&mut server, "10", "");
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("空フォルダーのコピーが成功すること");
+
+    create.assert();
+}
+
+/// **自分の配下へコピーしても止まる**（#1844）。
+///
+/// アプリの規約では copy を自分の配下へ落とすのは許されている（`evaluate_drop` の self/child
+/// 制約は move 限定）。素朴に再帰すると、`sub` を列挙した時点でさっき作った複製が現れて
+/// **際限なくフォルダーが増え続ける**——利用者の Drive に無限にゴミを作る形の事故になる。
+/// フラット id 系ではパスの包含関係を持てないので、S3 のように入口で弾く形は採れない。
+///
+/// この一覧は**器の作成で払い出した id をそのまま子として返す**（宛先が出所の配下にあるときに
+/// 実際に起こること）。終端条件が消えると、この一覧がもう一度引かれて `expect(1)` が破れる。
+#[test]
+fn copy_items_does_not_descend_into_a_folder_it_just_created() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let create = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    // 出所を列挙すると、いま作った器（id `200`）が子として現れる。
+    let list_src = gd_children(&mut server, "10", &gd_folder("200", "docs"));
+    // 作った器の中は覗きに行かない。
+    let list_created = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%27200%27.*pageSize=1000".to_string()),
+        )
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("自分の配下へのコピーも有限で終わること");
+
+    create.assert();
+    list_src.assert();
+    list_created.assert();
+}
+
+/// **階層の途中でキャンセルできる**（#1844）。
+///
+/// 深い木のコピーは API 往復が件数ぶん走るので、トップレベルの境界でしか見ないと押した
+/// 「キャンセル」が最後まで効かない。トークンは**器を作った直後の進捗通知**で立てる——
+/// 「途中で立った」を決定的に再現できる唯一の観測点で、走らせる前に立てると
+/// `copy_all` の外側の検査が先に拾ってしまい、再帰の中の検査を素通りする。
+///
+/// **配下の列挙そのものが走らないこと**まで見る（レビュー P2）。子 1 件ごとの検査だけだと、
+/// 全ページを収集し終えてから初めて止まる——Drive の `pageSize` は 1,000 なので、子の多い
+/// フォルダーでは継続ページを何本も取った後になり、押したキャンセルが長く無反応になる。
+/// `list_all_on` はループの頭で見るので、**1 ページ目を取りに行く前**に返る。
+#[test]
+fn copy_items_stops_reproducing_a_folder_when_cancelled() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let create = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let list = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%2710%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"}]}"#,
+        )
+        .expect(0)
+        .create();
+    let child_copy = server.mock("POST", "/files/21/copy").expect(0).create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let flip = |_: crate::domain::file_system::ProgressInfo| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    let names = vec!["docs".to_string()];
+    let result = fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        Some(&flip),
+        Some(&cancel),
+    );
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "キャンセルが伝わること: {result:?}"
+    );
+
+    create.assert();
+    list.assert();
+    child_copy.assert();
+}
+
+/// **複製（`duplicate_item`）も同じ経路を通る**（#1844）。
+///
+/// `copy_one` にフォルダーが渡る経路は「コピー」「上書きの一時名」「複製」の 3 つで、**動詞で
+/// 数えると 2 つに見える**。複製だけ `copy_one` を直に呼んでいると、コピーが直った日に複製だけ
+/// 403 で落ちたままになる。
+#[test]
+fn duplicate_item_reproduces_a_folder() {
+    let mut server = Server::new();
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let folder_copy = server.mock("POST", "/files/10/copy").expect(0).create();
+    let create = gd_create_dir(&mut server, "docs~1", "PARENT_ID", "200");
+    let list = gd_children(&mut server, "10", "");
+
+    let fs = create_test_fs(&server.url());
+    fs.duplicate_item(
+        &PathBuf::from("gdrive://10"),
+        Path::new("PARENT_ID"),
+        "docs~1",
+        None,
+    )
+    .expect("フォルダーの複製が成功すること");
+
+    folder_copy.assert();
+    create.assert();
+    list.assert();
+}
+
+/// **上書きの一時名もそのまま器の名前になる**（#1153 / #1844）。
+///
+/// 宛先に同名の**ファイル**が居るフォルダーのコピー（フォルダー同士の上書きは
+/// `OverwriteUnsupported` で手前で止まる）。一時名で器を作り、転送が済んでから既存を消して
+/// 目的の名前へ改名する——**消すのは転送が成功してから**という規約は階層再現でも同じ。
+///
+/// 最後の改名には**日時を載せない**。フォルダーの更新日時は #1486 の担当で、ここで載せると
+/// 「宛先に同名が有るかどうかでフォルダーの日時が変わる」経路ができる。
+#[test]
+fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
+    let mut server = Server::new();
+    // 宛先に同名のファイル（id `9`）が居る。
+    let _probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*name%20%3D%20%27docs%27.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"docs","mimeType":"text/plain","size":"2"}]}"#)
+        .expect_at_least(1)
+        .create();
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    // 一時名の空き判定（宛先フォルダーの列挙）。
+    let _taken = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%27PARENT_ID%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"9","name":"docs","mimeType":"text/plain","size":"2"}]}"#)
+        .create();
+    let create = gd_create_dir(&mut server, "docs.nextfiler-replacing", "PARENT_ID", "200");
+    let _list = gd_children(&mut server, "10", "");
+    // 後始末: 一時名で置けた実体を引き直す → 既存を消す → 目的の名前へ改名。
+    let placed = server
+        .mock(
+            "GET",
+            Matcher::Regex(
+                r"^/files\?q=.*name%20%3D%20%27docs.nextfiler-replacing%27.*pageSize=1$"
+                    .to_string(),
+            ),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"files":[{}]}}"#,
+            gd_folder("200", "docs.nextfiler-replacing")
+        ))
+        .expect(1)
+        .create();
+    let delete = server.mock("DELETE", "/files/9").expect(1).create();
+    let rename = server
+        .mock("PATCH", Matcher::Regex(r"^/files/200$".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({ "name": "docs" })))
+        .with_status(200)
+        .with_body(gd_folder("200", "docs"))
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["docs".to_string()];
+    let seen: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let record = |info: crate::domain::file_system::ProgressInfo| {
+        seen.lock()
+            .unwrap()
+            .push((info.processed_items, info.current_item_name));
+    };
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        Some(&record),
+        None,
+    )
+    .expect("上書きコピーが成功すること");
+
+    create.assert();
+    placed.assert();
+    delete.assert();
+    rename.assert();
+    // **進捗には一時名を出さない。** 転送に使う綴りをそのまま表示すると、利用者には
+    // 見覚えの無い `docs.nextfiler-replacing` が進捗ダイアログに出る。
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(1, "docs".to_string())],
+        "進捗には目的の名前が出ること"
+    );
 }
 
 /// 複製（`duplicate_item`）もコピーと同じく新しいオブジェクトを作るので、出所の更新日時を

@@ -491,8 +491,8 @@ impl CloudProvider for GoogleDriveProvider {
         // がそのままコピー先に付き、載せない対照はコピー時刻になった。コピー後に
         // `update_modified_time` を撃つ形でも同じ結果になるが、1 往復増えるので採らない。
         //
-        // フォルダーには渡らない（呼び出し側が `is_dir` で落とす）。そもそも Drive は
-        // フォルダーの copy を 403 `cannotCopyFile` で拒む（同じく実測）。
+        // フォルダーには渡らない（[`copies_folders`](Self::copies_folders) が偽なので、共通層が
+        // 器の作成＋配下のコピーへ置き換える。#1844）。
         if let Some(rfc3339) = modified.and_then(to_drive_time) {
             body["modifiedTime"] = serde_json::Value::String(rfc3339);
         }
@@ -506,6 +506,18 @@ impl CloudProvider for GoogleDriveProvider {
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
         check_drive_response(resp, "copy_item").await?;
         Ok(())
+    }
+
+    /// **`files.copy` はフォルダーを受け付けない**ので、共通層に階層再現を頼む（#1844）。
+    ///
+    /// 実測 2026-08-23（実アカウント）: `POST /files/{folderId}/copy` は
+    /// `403 {"errors":[{"reason":"cannotCopyFile"}]}` を返す。Box の `/folders/{id}/copy` と
+    /// Dropbox の `files/copy_v2` は受けるので、これは Google Drive 固有。
+    ///
+    /// **移動は別物**——[`move_one`](Self::move_one) の親の付け替え PATCH はフォルダーにも効く
+    /// （実測済み）ので、そちらは何も変えない。
+    fn copies_folders(&self) -> bool {
+        false
     }
 
     async fn move_one<'a>(

@@ -32,7 +32,7 @@ pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 `CloudProvider` トレイトに切り出されている provider 固有点は `list_page` / `get_metadata` /
 `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` /
 `update_modified_time` の単位操作と、衝突検出の `find_existing`、`open_read` / `open_write` の
-橋渡し、および `item_name` / `duplicate_parent` / `requires_create_before_write` /
+橋渡し、および `item_name` / `duplicate_parent` / `requires_create_before_write` / `copies_folders` /
 `resolve_existing` / `name_equivalence` / `is_same_item` などのポリシー hook である。
 
 REST API レスポンスのデシリアライズに使用する内部 serde 型（`google_drive_filesystem/models.rs`）:
@@ -235,9 +235,9 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
-| コピー | `copy_items` | ✅ 実装済 | `POST /files/{id}/copy` |
+| コピー | `copy_items` | ✅ 実装済 | ファイルは `POST /files/{id}/copy`、フォルダーは階層再現（5.5.1, #1844） |
 | 移動 | `move_items` | ✅ 実装済 | `PATCH /files/{id}?addParents=...&removeParents=...` |
-| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/{id}/copy`（ラッパー） |
+| 複製 | `duplicate_item` | ✅ 実装済 | コピーと同じ `copy_item` を通る（フォルダーは階層再現） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /files`（folder mimeType） |
 | ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ） |
 | タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PATCH /files/{id}` `{ "modifiedTime": ... }`（更新日時のみ。作成/アクセス日時は非対応） |
@@ -292,10 +292,45 @@ best-effort。実行経路は 1 往復を許せるため、ドキュメント種
 
 ```text
 POST /files/{id}/copy
-{ "parents": ["{dest_parent_id}"], "name": "{new_name}" }
+{ "parents": ["{dest_parent_id}"], "name": "{new_name}", "modifiedTime": "{RFC 3339}" }
 ```
 
-サーバーサイドで処理され、単一リクエストで完了する。
+**ファイル**はサーバーサイドで処理され、単一リクエストで完了する。`modifiedTime` は出所の更新日時
+（#1835。載せなければ Drive がコピー時刻を入れる）。
+
+#### 5.5.1 フォルダーは階層再現でコピーする（#1844）
+
+**`files.copy` はフォルダーを受け付けない。** 実測 2026-08-23（実アカウント）:
+
+```text
+POST /files/{folderId}/copy
+→ 403 {"error":{"code":403,"errors":[{"reason":"cannotCopyFile"}],
+       "message":"This file cannot be copied by the user."}}
+```
+
+そのため `CloudProvider::copies_folders()` を `false` にして、共通層
+（`RestCloudFileSystem::copy_tree`）に**器の作成＋配下 1 件ずつのコピー**をさせる。Box
+（`/folders/{id}/copy`）と Dropbox（`files/copy_v2`）は受けるので、これは Google Drive 固有。
+
+```text
+1. POST /files                                   # 器を作る（`{name, mimeType: folder, parents}`）
+2. GET  /files?q='{srcId}' in parents …          # 配下を列挙する
+3. 配下がファイル   → POST /files/{id}/copy       # 一覧が返した modifiedTime を載せる
+   配下がフォルダー → 1. へ戻る（再帰）
+```
+
+- バイトはサーバー側に留まるので、ストリーミング経路（`cross_fs_copy_items`）へ落とすより速い。
+- 器の作成に `modifiedTime` は**載せない**。フォルダーの更新日時は #1486 の
+  `preserve_dir_timestamps` の担当で、設定を見ずにここで復元すると設定 OFF でも戻る経路ができる。
+- 配下ファイルの日時は**列挙が返した値をそのまま使う**ので往復は増えない。
+- **`duplicate_item`（複製）も同じ経路**を通る。`copy_one` にフォルダーが渡るのは
+  「コピー」「上書きの一時名」「複製」の 3 つで、動詞で数えると 2 つに見える。
+- **自分の配下へコピーしても終わる。** この操作で作った器を控えて列挙から外す——外さないと、
+  配下を列挙した時点でさっき作った複製が現れて際限なくフォルダーが増え続ける。フラット id 系では
+  パスの包含関係を持てないので、入口で弾く形（S3）は採れない。
+- 途中で失敗しても巻き戻さない（作った器と運べたぶんは残す）。**この FS の削除は trash を
+  経由しない**ので、後始末のつもりの削除が取り返しのつかない消失になる。
+- **移動は無関係。** 親の付け替え PATCH（5.6）はフォルダーにも効く。
 
 ### 5.6 移動（`move_items`）
 
@@ -329,7 +364,12 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
 ### 5.7 進捗監視
 
 コピー/移動はサーバーサイド処理のため、進捗は**アイテム単位**（`processed_items / total_items`）のみ
-報告し、バイト単位の進捗は報告しない。`gdrive://{id}` パスからは実名を復元できないため、進捗 UI には
+報告し、バイト単位の進捗は報告しない。`processed_items` は**宛先に作った項目**の走行合計で、
+`total_items`（トップレベル件数）を超えうる——フォルダーの階層再現（5.5.1）はトップレベル 1 件の中で
+器と配下ぶんの複数項目を作るため。「何件目の項目か」に固定すると、フォルダー 1 個のコピーが最後まで
+`processed_items == 0` のままになり**進捗ダイアログが最後まで現れない**（表示の条件が
+`processed_items > 0 || total_bytes > 0`）。ストリーミング経路が配下のファイルごとに進めるのと同じ
+数え方である。`gdrive://{id}` パスからは実名を復元できないため、進捗 UI には
 呼び出し元が渡した表示名（`names`）を優先して用いる。
 
 ### 5.8 ローカル ↔ Google Drive 間の操作
@@ -381,6 +421,7 @@ UI の扱いが異なるものは専用バリアントへ落とす（下表）�
 | アップロード（小） | PATCH | `/upload/drive/v3/files/{id}` | `uploadType=media` |
 | アップロードセッション開始 | PATCH | `/upload/drive/v3/files/{id}` | `uploadType=resumable` |
 | チャンクアップロード | PUT | `{session_url}` | `Content-Range` |
-| コピー | POST | `/files/{id}/copy` | body: `{parents, name?}` |
+| コピー（ファイル） | POST | `/files/{id}/copy` | body: `{parents, name?, modifiedTime?}` |
+| コピー（フォルダー） | POST + GET | `/files` ＋ `/files?q=…` | `files.copy` が 403 `cannotCopyFile` なので階層再現（5.5.1） |
 | 移動 | PATCH | `/files/{id}` | `addParents`, `removeParents` |
 | 削除 | DELETE | `/files/{id}` | — |

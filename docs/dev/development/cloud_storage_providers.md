@@ -187,7 +187,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 | （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す。`copy_one` / `move_one` の `new_name` は「両方残す」（#801）で別名にするときだけ `Some`。`copy_one` / `move_one` / `rename` の `modified` は名前を載せた要求で飛ぶ更新日時（#1835 / #1845。下記）。`update_modified_time` だけは既定が `Err(Unsupported)` で、**実装するかどうかを `timestamp_change_support()` の宣言と対にする**（#1846。#1828 が `ConnectionProvider` で採ったのと同じ規約。判定の基準は「API に書き込む口があるか」ではなく「この FS が更新日時として読んでいる値が動くか」） |
 | 衝突検出 | `find_existing(http, dir, name)` | `dir` 直下の同名項目（#1153）。**非同期文脈から呼べることが要点**で、同期の `resolve_existing` は実装が `block_on_async` を使うため copy/move の中からは呼べない（ネストはハングする）。両方を持つ provider は `resolve_existing` をこのメソッドのラッパーにする |
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
-| ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー |
+| ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `copies_folders` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー。`copies_folders` は `copy_one` がフォルダーを受け付けるかで、偽なら共通層が階層再現へ置き換える（#1844。下記） |
 | 外部オープン | `browser_url(fs, path)` | 実行（Enter / ダブルクリック）でブラウザーへ渡す URL（#858）。既定は「開く先が無い」。3 provider とも実装するが、デスクトップ Office 用の直リンクは持たないため実行は必ずブラウザー経路へ落ちる |
 
 ### 3 provider の固有点
@@ -196,7 +196,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |----------|---------|--------|
 | `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。 |
 | `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（`path_collection` で祖先チェーン、深さに依らず 1 往復）を override。ページングは offset+total_count。 |
-| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`size` は JSON 文字列。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
+| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`copies_folders` = `false`（`files.copy` がフォルダーを 403 `cannotCopyFile` で拒む, #1844）。`size` は JSON 文字列。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
 
 #### 祖先チェーンの補完（`resolve_virtual_path`, #1778）
 
@@ -278,6 +278,42 @@ id 系では合成もできないため。
     足せば保たれた。**転送の「フォルダーは対象外」をそのまま流用すると、この経路だけ直らない。**
   - 往復が増えるのは**現在値を引く GET 1 本**だけ（宣言が `None` 以外の provider のみ）。改名
     そのものは 1 リクエストのまま——**名前を据えてから日時を戻す 2 往復にはしない。**
+
+#### フォルダーのコピー（#1844）
+
+`copy_one` にフォルダーが渡らない provider がある。Google Drive の `POST /files/{id}/copy` は
+**フォルダーを 403 `cannotCopyFile` で拒む**（実測 2026-08-23・実アカウント）。Box の
+`/folders/{id}/copy` と Dropbox の `files/copy_v2` は受けるので、これは Google Drive 固有。
+
+`CloudProvider::copies_folders()`（既定 `true`）を偽にすると、共通層がフォルダーのコピーを
+**器の作成（`create_dir`）＋配下 1 件ずつのコピー**へ置き換える（`RestCloudFileSystem::copy_tree`）。
+バイトはサーバー側に留まるので、ストリーミング経路（`cross_fs_copy_items`）へ落とすより速い。
+
+- **既定が `true` なので、この本文を持たないこと自体が「受け付ける」の表明**になる。
+- **移動は関係ない。** 3 者ともフォルダーの移動（Drive なら親の付け替え PATCH）は受け付ける。
+  「転送」で一括りにして両方を置き換えると、動く経路まで往復の多い形へ落ちる。
+- **`copy_one` にフォルダーが渡る経路は 3 つ**——コピー、上書きの一時名での転送、そして
+  `duplicate_item`（複製）。**動詞で数えると 2 つに見える**ので、置き換えは 3 つが共有する
+  `copy_item` の 1 か所に置く。
+- 配下ファイルの更新日時は**列挙が返した値をそのまま載せる**ので、#1835 の契約を往復ゼロで満たす。
+  **作った器自身には載せない**——それは #1486 の `preserve_dir_timestamps` の担当で、設定を見ずに
+  ここで復元すると設定 OFF でも日時が戻る経路が 1 つだけできる。
+- **自分の配下へのコピーが終わるようにする。** アプリの規約では copy を自分の配下へ落とすのは
+  許されている（`domain::drop_target::evaluate_drop` の self/child 制約は move 限定）。素朴に
+  再帰すると、配下を列挙した時点でさっき作った複製が現れて**際限なくフォルダーが増え続ける**。
+  フラット id 系ではパスの包含関係を持てず S3 のように入口で弾けないので、**この操作で作った器を
+  控えて列挙から外す**（結果は開始時点のスナップショットになる）。
+- 途中で失敗しても**巻き戻さない**。作った器と運べたぶんは残してエラーを返す——後始末のつもりの
+  削除が、ごみ箱を経由しない FS では取り返しのつかない消失になる。
+- **キャンセルはページ境界まで届ける。** フォルダー 1 つの列挙は 1 往復とは限らない（Drive の
+  `pageSize` は 1,000）ので、子 1 件ごとに見るだけでは**その 1 回の列挙が終わるまで戻ってこない**
+  ——押した「キャンセル」が進捗ダイアログの中で無反応になる。#1486 の `collect_source_dir_times`
+  が同じ理由でトークンをバッチ境界まで渡しているのと同じ規則。
+- 進捗は**宛先に作った項目**を数える（`total_items` はトップレベル件数のままで、超えうる）。
+  「何件目の項目か」に固定すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` の
+  ままになり**進捗ダイアログが最後まで現れない**——表示の条件は
+  `processed_items > 0 || total_bytes > 0` で、サーバーサイド転送にはバイトが無い。数え方は
+  ストリーミング経路（`job_manager::copy_one_item`）が既に採っているものと同じ。
 
 **名前の同一性**（どこまで同じ名前とみなすか）は `CloudProvider::name_equivalence()` の 1 箇所で決め、
 衝突検出・「両方残す」の空き名判定・一時名の空き判定が共有する。ずれると片方が衝突を見落とし、確認を

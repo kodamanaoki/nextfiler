@@ -184,6 +184,9 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// `None` が渡るのは、宣言が `None` の provider（呼び出し側が出所の往復を省く）と、出所が
     /// 更新日時を持たない / 取得に失敗した場合。**現在時刻などで埋めないこと。**
     ///
+    /// **フォルダーが渡るかは [`copies_folders`](Self::copies_folders) の宣言で決まる。**
+    /// 偽を宣言した provider には常にファイルだけが渡り、`modified` も常にファイルの日時になる。
+    ///
     /// [`update_modified_time`]: Self::update_modified_time
     fn copy_one<'a>(
         &'a self,
@@ -193,6 +196,22 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         new_name: Option<&'a str>,
         modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
+
+    /// [`copy_one`](Self::copy_one) がフォルダーを受け付けるか（既定 `true`）。
+    ///
+    /// 偽を返すと、共通層がフォルダーのコピーを**器の作成（[`create_dir`](Self::create_dir)）＋
+    /// 配下 1 件ずつのコピー**へ置き換える（#1844。バイトはサーバー側に留まる）。実測
+    /// 2026-08-23: Google Drive の `POST /files/{id}/copy` はフォルダーを 403 `cannotCopyFile` で
+    /// 拒む。Box の `/folders/{id}/copy` と Dropbox の `files/copy_v2` は受けるので既定のまま
+    /// ——**既定を `true` にしてあるので、この本文を持たないこと自体が「受け付ける」の表明**に
+    /// なる。
+    ///
+    /// **移動は関係ない。** 3 者ともフォルダーの移動（Google Drive なら親の付け替え PATCH）は
+    /// 受け付けるので、[`move_one`](Self::move_one) にはフォルダーがそのまま渡る。「転送」で
+    /// 一括りにして両方を置き換えると、動く経路まで往復の多い形へ落ちる。
+    fn copies_folders(&self) -> bool {
+        true
+    }
 
     /// 単一アイテムを `dest_parent` 配下へ移動する（`new_name` があれば改名）。
     ///
@@ -444,10 +463,34 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     async fn list_all(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let token = self.get_token()?;
         let http = self.http(&token);
+        self.list_all_on(&http, path, None).await
+    }
+
+    /// [`list_all`](Self::list_all) の本体。**既に組んである [`CloudHttp`] で列挙する**版。
+    ///
+    /// 階層再現コピー（[`copy_tree`](Self::copy_tree)）は 1 操作ぶんのトークンを使い回す
+    /// 非同期文脈の中から配下を列挙するので、`list_all` のようにここでトークンを取り直すと
+    /// 木の深さ×フォルダー数だけ余計な取得が走る。
+    ///
+    /// **キャンセルはページ境界まで届ける**（#1844 レビュー P2）。フォルダー 1 つの列挙は
+    /// 1 往復とは限らない——Drive の `pageSize` は 1,000 なので、子の多いフォルダーでは継続
+    /// ページが何本も走る。呼び出し側（`copy_tree`）が子 1 件ごとに見るだけでは、**その 1 回の
+    /// 列挙が終わるまで戻ってこない**ので、押した「キャンセル」が進捗ダイアログの中で無反応に
+    /// なる（#1486 の `collect_source_dir_times` が同じ理由でトークンをバッチ境界まで渡している）。
+    /// ループの頭で見るので、**1 ページ目を取りに行く前**にも効く。
+    async fn list_all_on(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<FileItem>, AppError> {
         let mut all: Vec<FileItem> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let (items, next) = self.provider.list_page(&http, path, cursor.take()).await?;
+            if Self::is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
+            let (items, next) = self.provider.list_page(http, path, cursor.take()).await?;
             all.extend(items);
             match next {
                 Some(c) => cursor = Some(c),
@@ -456,26 +499,6 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
         self.provider.finalize_listing(&mut all);
         Ok(all)
-    }
-
-    /// [`ProgressInfo`] を組み立てて進捗コールバックへ渡す（件数ベース、バイトは 0）。
-    fn emit_progress(
-        &self,
-        callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        name: &str,
-        index: usize,
-        total: usize,
-    ) {
-        if let Some(cb) = callback {
-            cb(ProgressInfo {
-                total_items: total,
-                processed_items: index + 1,
-                total_bytes: 0,
-                processed_bytes: 0,
-                current_item_name: name.to_string(),
-                byte_scope: ByteProgressScope::Item,
-            });
-        }
     }
 
     fn is_cancelled(token: Option<&AtomicBool>) -> bool {
@@ -505,7 +528,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 self.provider.delete_one(&http, path).await?;
                 deleted.push(path.clone());
                 let name = self.provider.item_name(path, names, i);
-                self.emit_progress(progress_callback, &name, i, total);
+                emit_progress(progress_callback, &name, i + 1, total);
             }
             Ok(())
         }
@@ -525,6 +548,18 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         let token = self.get_token()?;
         let http = self.http(&token);
         let total = srcs.len();
+        let mut ctx = CopyCtx {
+            http: &http,
+            // 宛先に作り終えた項目の走行合計（#1844）。階層再現ではトップレベル 1 件が複数の
+            // 項目を作るので、「何件目を処理中か」とは別物になる（`emit_progress` のドキュメント）。
+            progress: CopyProgress {
+                callback: progress_callback,
+                processed: 0,
+                total,
+            },
+            cancel: cancellation_token,
+            reproduced: Vec::new(),
+        };
         for (i, src) in srcs.iter().enumerate() {
             if Self::is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
@@ -536,35 +571,203 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             {
                 TransferPlan::Skip => continue,
                 TransferPlan::Send(new_name) => {
-                    let modified = self.source_modified(&http, src).await;
-                    self.provider
-                        .copy_one(&http, src, dest, new_name.as_deref(), modified)
+                    self.copy_item(&mut ctx, src, dest, new_name.as_deref(), &name)
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
-                    let modified = self.source_modified(&http, src).await;
-                    self.provider
-                        .copy_one(&http, src, dest, Some(&temp), modified)
+                    // 上書きは一時名で運び、後始末の改名で目的の名前へ据える。**運ぶ前に採った
+                    // 日時**を `commit_replace` まで持っていく必要があるので、`copy_item` が
+                    // 実際に載せた値をそのまま受け取る（#1835）。
+                    let modified = self
+                        .copy_item(&mut ctx, src, dest, Some(&temp), &name)
                         .await?;
                     self.commit_replace(&http, dest, &temp, &existing, &name, modified)
                         .await?;
                 }
             }
-            self.emit_progress(progress_callback, &name, i, total);
         }
         Ok(())
     }
 
-    /// コピー先へ引き継ぐ**出所ファイルの更新日時**を採る（#1835）。
+    /// 転送 1 件ぶんのコピー。フォルダーを受け付けない provider ではここで階層を再現する（#1844）。
     ///
-    /// サーバーサイドのコピーは新しいオブジェクトを作るので、指定しなければ更新日時は
-    /// コピー時刻になる。ストリーミング経路（`cross_fs_copy_items`）は #1827 で書き戻すように
-    /// なったが、同一アカウント内のコピーはそこを通らない。
+    /// 戻り値は**コピー先へ実際に載せた更新日時**。上書きの後始末（[`commit_replace`]）が同じ値を
+    /// 改名の要求へ載せ直すために要る——渡さないと「同じコピーなのに、宛先に同名が有るかどうかで
+    /// 結果が変わる」ことになる。フォルダーは常に `None`（下記）。
+    ///
+    /// `new_name` は**付け直す名前**（「両方残す」の別名・上書きの一時名）で、`None` なら
+    /// 名前を変えない要求になる。`display_name` は進捗ダイアログへ出す名前で、`new_name` とは
+    /// 別に受け取る——上書きは一時名（`a.txt.nextfiler-replacing`）で運ぶので、転送に使う綴りを
+    /// そのまま表示すると利用者には見覚えの無い名前が出る。
+    ///
+    /// [`commit_replace`]: Self::commit_replace
+    async fn copy_item(
+        &self,
+        ctx: &mut CopyCtx<'_>,
+        src: &Path,
+        dest_parent: &Path,
+        new_name: Option<&str>,
+        display_name: &str,
+    ) -> Result<Option<SystemTime>, AppError> {
+        let item = self.copy_source(ctx.http, src).await;
+        let is_dir = item.as_ref().is_some_and(FileItem::is_dir);
+        if is_dir && !self.provider.copies_folders() {
+            self.copy_tree(
+                ctx,
+                src,
+                dest_parent,
+                // 器の名前は**衝突検出が使った綴りと同じ**もの（`new_name` があればその別名、
+                // 無ければ `item_name` が返した名前）にする。ここだけメタデータ由来の実名へ
+                // 寄せると、`find_existing` が見た名前と実際に作る名前が割れる。
+                new_name.unwrap_or(display_name),
+                display_name,
+            )
+            .await?;
+            return Ok(None);
+        }
+        // フォルダーに日時を載せないのは #1835 の規約（運んだフォルダーの日時は #1486 の
+        // `preserve_dir_timestamps` の担当で、サーバーサイド転送では宛先の実 id を持てないため
+        // 意図的に外してある）。
+        //
+        // **この腕はどのテストにも掛からない**（変異させて確認済み）。ここへフォルダーが来るのは
+        // 「`copies_folders()` が真」かつ「日時を宣言している」provider だけで、今はその組み合わせ
+        // が無いため。それでも残すのは、上の階層再現へ回らないフォルダーについて**この規約を
+        // 守っている場所が他に無い**から——移動側の同じ規約は `source_modified` にあり、そちらは
+        // フォルダーの「両方残す」移動で実際に通る。
+        let modified = if is_dir {
+            None
+        } else {
+            item.and_then(|i| i.last_modified)
+        };
+        self.provider
+            .copy_one(ctx.http, src, dest_parent, new_name, modified)
+            .await?;
+        ctx.progress.advance(display_name);
+        Ok(modified)
+    }
+
+    /// フォルダーを**器の作成＋配下 1 件ずつのコピー**で再現する（#1844）。
+    ///
+    /// バイトはサーバー側に留まる（配下のファイルは [`CloudProvider::copy_one`] で複製する）ので、
+    /// ストリーミング経路へ落とすより速い。配下ファイルの更新日時は**列挙が返した値をそのまま
+    /// 使う**ので、#1835 の契約を往復ゼロで満たせる。
+    ///
+    /// **作った器自身には更新日時を載せない。** それは #1486 の `preserve_dir_timestamps` が扱う
+    /// 別の話で、設定を見ずにここで復元すると設定 OFF でもフォルダーの日時が戻る経路が 1 つだけ
+    /// できる。
+    ///
+    /// [`CopyCtx::reproduced`] は**この操作で作った器**を積んでいく。**自分の配下へのコピーを
+    /// 終わらせるための終端条件**で、これが無いと `A` を `A\sub` へコピーしたときに、`sub` を
+    /// 列挙した時点でさっき作った `A` の複製が現れて際限なく増え続ける（アプリの規約では copy を
+    /// 自分の配下へ落とすのは許されている——`domain::drop_target::evaluate_drop` の self/child
+    /// 制約は move 限定）。フラット id 系ではパスの包含関係を持てないので、S3 のように入口で
+    /// 弾く形は採れない。照合を [`CloudProvider::is_same_item`] に通すのは、`gdrive://{id}` と
+    /// 裸 id が混ざるため。結果は**開始時点のスナップショット**になる。
+    ///
+    /// 途中で失敗しても**巻き戻さない**。作った器と運べたぶんは残してエラーを返す——後始末の
+    /// つもりの削除が、ごみ箱を経由しない FS（Google Drive）では取り返しのつかない消失になる
+    /// （`commit_replace` が既存を転送成功まで消さないのと同じ理由）。
+    async fn copy_tree(
+        &self,
+        ctx: &mut CopyCtx<'_>,
+        src: &Path,
+        dest_parent: &Path,
+        dir_name: &str,
+        display_name: &str,
+    ) -> Result<(), AppError> {
+        // ここでキャンセルを見ないのは、**入口がどちらも直前に見ているから**——トップレベルは
+        // `copy_all` のループ頭、再帰は下の子ループ。冒頭にもう 1 つ置くと、どの変異でも落ちない
+        // 腕が増えるだけになる（実際に `if false &&` へ変異させて全テストが緑のままなのを確認した）。
+        // 器を作った**後**の窓は `list_all_on` がページ境界で見る（レビュー P2）。
+        let created = self
+            .provider
+            .create_dir(
+                ctx.http,
+                &crate::domain::fs_boundary_path::join_child(dest_parent, dir_name),
+            )
+            .await?;
+        ctx.reproduced.push(created.clone());
+        ctx.progress.advance(display_name);
+
+        for child in self.list_all_on(ctx.http, src, ctx.cancel).await? {
+            if Self::is_cancelled(ctx.cancel) {
+                return Err(AppError::OperationCancelled);
+            }
+            if ctx
+                .reproduced
+                .iter()
+                .any(|c| self.provider.is_same_item(c, &child.path))
+            {
+                continue;
+            }
+            if child.is_dir() {
+                Box::pin(self.copy_tree(ctx, &child.path, &created, &child.name, &child.name))
+                    .await?;
+                continue;
+            }
+            self.provider
+                .copy_one(
+                    ctx.http,
+                    &child.path,
+                    &created,
+                    None,
+                    self.declared_modified(&child),
+                )
+                .await?;
+            ctx.progress.advance(&child.name);
+        }
+        Ok(())
+    }
+
+    /// コピーで出所のメタデータを引く（#1835 / #1844）。
+    ///
+    /// 引く理由は 2 つあり、**条件はここ 1 本にまとめる**——片方を呼び出し側へ散らすと、
+    /// 宣言を変えた日に片方だけ直る形になる。
+    ///
+    /// 1. コピー先へ引き継ぐ**更新日時**（#1835）。宣言が `None` 以外の provider だけ。
+    /// 2. **フォルダーかどうか**（#1844）。[`CloudProvider::copies_folders`] が偽の provider では
+    ///    フォルダーかどうかで経路そのものが変わるので、日時を要さなくても引く。
+    ///
+    /// **今のところ 2 つの条件は同じ provider で揃っている**（唯一 `copies_folders()` が偽の
+    /// Google Drive は `ModifiedOnly` も宣言している）ので、片方だけを見ても振る舞いは変わらない。
+    /// それでも両方書くのは、**宣言どうしの暗黙の連結を作らない**ため——`copies_folders()` を
+    /// 偽にする provider が日時を宣言しない日に、routing の材料が黙って消える。
+    ///
+    /// どちらの理由でも**ベストエフォート**。引けなければ `None` を返して
+    /// [`CloudProvider::copy_one`] へ落とす——バイトはこれから運ぶのに、材料が揃わないことを
+    /// 理由に転送そのものを失敗させるのは筋が違う（`transfer_timestamps::apply_modified` の
+    /// 扱いに揃える）。フォルダーだったなら provider の API がそのまま拒むので、壊れるのは
+    /// **元から壊れていた組み合わせだけ**で済む。
+    async fn copy_source(&self, http: &CloudHttp<'_>, src: &Path) -> Option<FileItem> {
+        if !self.provider.copies_folders() || self.accepts_timestamps() {
+            return self.provider.get_metadata(http, src).await.ok();
+        }
+        None
+    }
+
+    /// 既に手元にある一覧の項目から、コピー先へ載せる更新日時を採る（#1844）。
+    ///
+    /// 往復は増えない（列挙が返した値をそのまま使う）が、**宣言が `None` の provider へは
+    /// 渡さない**——判定は [`accepts_timestamps`](Self::accepts_timestamps) の 1 本を通す。
+    fn declared_modified(&self, item: &FileItem) -> Option<SystemTime> {
+        if !self.accepts_timestamps() {
+            return None;
+        }
+        item.last_modified
+    }
+
+    /// 移動先へ引き継ぐ**出所ファイルの更新日時**を採る（#1835）。
+    ///
+    /// 移動そのものは既存オブジェクトの付け替えなので日時を動かさないが、**名前を載せた要求は
+    /// 改名でもある**——「両方残す」の別名と、上書きが使う一時名がこれ。ストリーミング経路
+    /// （`cross_fs_copy_items`）は #1827 で書き戻すようになったが、同一アカウント内の転送は
+    /// そこを通らない。
+    ///
+    /// **コピー側は [`copy_source`](Self::copy_source) を通る**（#1844）。あちらは日時に加えて
+    /// 「フォルダーかどうか」も要るため、宣言を見る条件がここと違う。
     ///
     /// 引くのは**宛先が日時の変更を受け付けるときだけ**。判定は
-    /// [`CloudProvider::timestamp_change_support`] の 1 本だけを見る
-    /// （`transfer_timestamps::dest_accepts_timestamps` と同じ規則。ここで「Google Drive か」の
-    /// ような provider 種別の検査を足すと、同じ規則が 2 か所へ割れる）。ネイティブ転送は
+    /// [`accepts_timestamps`](Self::accepts_timestamps) の 1 本だけを見る。ネイティブ転送は
     /// 同一インスタンス内でしか起きないので、出所と宛先の宣言は同じものになる。往復が
     /// 1 回増えるのも、宣言した provider だけで済む。
     ///
@@ -585,14 +788,28 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 
     /// 更新日時のために 1 往復払ってよいかを見て、よければメタデータを引く（#1835 / #1845）。
     ///
-    /// **能力宣言を見る腕はここ 1 本だけ**にする。日時を反映できない provider へ渡す値を
-    /// 集める往復は丸ごと無駄で、宣言のたびに呼び出し側へ条件が散ると片方だけ直した日に
-    /// 食い違う。取得の失敗は `None`（ベストエフォート）。
+    /// 日時を反映できない provider へ渡す値を集める往復は丸ごと無駄なので、
+    /// [`accepts_timestamps`](Self::accepts_timestamps) で先に断つ。取得の失敗は `None`
+    /// （ベストエフォート）。
     async fn declared_metadata(&self, http: &CloudHttp<'_>, path: &Path) -> Option<FileItem> {
-        if self.provider.timestamp_change_support() == TimestampSupport::None {
+        if !self.accepts_timestamps() {
             return None;
         }
         self.provider.get_metadata(http, path).await.ok()
+    }
+
+    /// この provider が更新日時の書き換えを受け付けるか（#1835 / #1845 / #1844）。
+    ///
+    /// **能力宣言を見る腕はここ 1 本だけ**にする。宣言のたびに呼び出し側へ条件が散ると、
+    /// 片方だけ直した日に食い違う——値を集める往復の要否（[`declared_metadata`]）と、既に
+    /// 手元にある値を載せるかどうか（[`declared_modified`]）は理由が別でも規則は同じ。
+    /// `transfer_timestamps::dest_accepts_timestamps` と同じ規則で、ここに「Google Drive か」の
+    /// ような provider 種別の検査を足すと、同じ規則が 2 か所へ割れる。
+    ///
+    /// [`declared_metadata`]: Self::declared_metadata
+    /// [`declared_modified`]: Self::declared_modified
+    fn accepts_timestamps(&self) -> bool {
+        self.provider.timestamp_change_support() != TimestampSupport::None
     }
 
     /// 改名の前に、その項目が今持っている更新日時を採る（#1845）。
@@ -664,7 +881,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                         .await?;
                 }
             }
-            self.emit_progress(progress_callback, &name, i, total);
+            emit_progress(progress_callback, &name, i + 1, total);
         }
         Ok(())
     }
@@ -876,6 +1093,69 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 
 /// 上書きで一時的に付ける名前の接尾辞（[`RestCloudFileSystem::replacement_name`]）。
 const REPLACING_SUFFIX: &str = ".nextfiler-replacing";
+
+/// [`ProgressInfo`] を組み立てて進捗コールバックへ渡す（件数ベース、バイトは 0）。
+///
+/// `processed` は**宛先で処理し終えた項目の走行合計**で、呼び出し側が数える（#1844）。
+/// 「何件目か」を渡して中で `+ 1` しないのは、階層再現コピー
+/// （[`RestCloudFileSystem::copy_tree`]）がトップレベル 1 件の中で複数の項目を作るため——
+/// ここで `index + 1` に固定すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` の
+/// ままになり、**進捗ダイアログが最後まで現れない**（表示の条件が
+/// `processed_items > 0 || total_bytes > 0` で、サーバーサイド転送にはバイトが無い）。
+fn emit_progress(
+    callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+    name: &str,
+    processed: usize,
+    total: usize,
+) {
+    if let Some(cb) = callback {
+        cb(ProgressInfo {
+            total_items: total,
+            processed_items: processed,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: name.to_string(),
+            byte_scope: ByteProgressScope::Item,
+        });
+    }
+}
+
+/// コピー中の進捗の座標（#1844）。
+///
+/// `total` はトップレベル件数のままで、`processed` は**宛先に作った項目**を数える。階層再現では
+/// トップレベル 1 件が器と配下ぶんの複数項目を作るので `processed` が `total` を超えうるが、
+/// これはストリーミング経路（`job_manager::copy_one_item` が配下のファイルごとに
+/// `processed_items` を進める）が既に採っている数え方と同じ。木の総数を先に知るには配下を
+/// 丸ごと 1 度余計に列挙するしかなく、同一アカウント内のコピーで最も高い費用がそれになる。
+struct CopyProgress<'a> {
+    callback: Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>,
+    processed: usize,
+    total: usize,
+}
+
+/// コピー 1 操作ぶんの文脈（#1844）。
+///
+/// 階層再現は木の深さぶん再帰するので、引き回す物を**1 つにまとめて再帰の呼び出しを短く保つ**。
+struct CopyCtx<'a> {
+    /// 1 操作につき 1 回だけ取ったトークンを使い回す HTTP コンテキスト。
+    http: &'a CloudHttp<'a>,
+    progress: CopyProgress<'a>,
+    cancel: Option<&'a AtomicBool>,
+    /// この操作で作った器（[`RestCloudFileSystem::copy_tree`] の終端条件）。
+    ///
+    /// **トップレベル項目をまたいで積み続ける。** ここに載るのはこの操作が新しく作った実体
+    /// だけで、転送が始まる前から在った項目は決して一致しない——つまり「開始時点のスナップ
+    /// ショットを運ぶ」という規則が、選択が複数件でもそのまま保たれる。
+    reproduced: Vec<PathBuf>,
+}
+
+impl CopyProgress<'_> {
+    /// 1 項目ぶん進めて報告する。
+    fn advance(&mut self, name: &str) {
+        self.processed += 1;
+        emit_progress(self.callback, name, self.processed, self.total);
+    }
+}
 
 /// 1 件の転送を宛先の同名を見てどう投げるか（[`RestCloudFileSystem::prepare_transfer`] の結論）。
 enum TransferPlan {
@@ -1204,10 +1484,27 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             let http = self.http(&token);
             // 複製もコピーと同じく新しいオブジェクトを作る（#1835）。ローカルの複製は
             // シェル転送が更新日時を保つので、揃えないと同じ「複製」が FS によって割れる。
-            let modified = self.source_modified(&http, src).await;
-            self.provider
-                .copy_one(&http, src, parent, Some(new_name), modified)
+            //
+            // **`copy_all` と同じ `copy_item` を通す**（#1844）。ここだけ `copy_one` を直に
+            // 呼んでいると、フォルダーを受け付けない provider でコピーは直ったのに複製だけ
+            // 落ちる——`copy_one` にフォルダーが渡る経路は「コピー」「上書きの一時名」
+            // 「複製」の 3 つで、動詞で数えると 2 つに見える。
+            //
+            // 進捗の器は捨てる（`duplicate_item` にコールバックが無い）。複製は 1 件の生成で、
+            // 件数の進捗は呼び出し元の `DuplicateJob` が項目ごとに出している。
+            let mut ctx = CopyCtx {
+                http: &http,
+                progress: CopyProgress {
+                    callback: None,
+                    processed: 0,
+                    total: 1,
+                },
+                cancel: None,
+                reproduced: Vec::new(),
+            };
+            self.copy_item(&mut ctx, src, parent, Some(new_name), new_name)
                 .await
+                .map(|_| ())
         })?
     }
 
