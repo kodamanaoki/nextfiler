@@ -21,15 +21,37 @@ pub struct BoxEntry {
     /// バイト数。フォルダーや一部の種別では省略され得るため既定 0。
     #[serde(default)]
     pub size: u64,
-    /// RFC 3339（タイムゾーンオフセット付き）。
+    /// **サーバー側の最終更新時刻**。RFC 3339（タイムゾーンオフセット付き）。
+    ///
+    /// 更新日時としては読まない（#1847）。クライアントから指定できず、`PUT /files/{id}` を
+    /// 撃つたびに——たとえ改名だけでも——現在時刻へ進む。読むのは
+    /// [`content_modified_at`](Self::content_modified_at) で、こちらはそれが欠けている
+    /// `web_link` のフォールバックとしてだけ使う。
     #[serde(default)]
     pub modified_at: Option<String>,
+    /// **更新日時（#1847）**。RFC 3339（タイムゾーンオフセット付き）。`fields=` に
+    /// `content_modified_at` を含めて要求したときだけ返る。
+    ///
+    /// Box Web UI が "Modified" として出しているのもこちらで（実測 2026-08-24: `modified_at` と
+    /// 2 週間ずれた実ファイルで確認）、クライアントから `PUT` で指定でき、コピーでは元の値が
+    /// 自動継承され、改名・移動でも保たれる。
+    ///
+    /// **`web_link`（Box のブックマーク）はこのフィールドを持たない**（実測 2026-08-24: 応答に
+    /// 現れない）。一覧に混ざり [`to_file_item`](BoxEntry::to_file_item) は folder 以外を
+    /// `File` として通すので、[`modified_at`](Self::modified_at) へのフォールバックは
+    /// 到達する腕である——落とすと web_link の更新日時が空欄になる。
+    #[serde(default)]
+    pub content_modified_at: Option<String>,
     /// 作成日時（#1748）。RFC 3339（タイムゾーンオフセット付き）。`fields=` に `created_at` を
     /// 含めて要求したときだけ返る。
     ///
-    /// **`content_created_at` ではない。** あちらはアップロード時にクライアントが申告した
-    /// 「元ファイルの作成日時」で、申告が無ければ `null` になる。読み側が更新日時に
-    /// `modified_at`（＝Box 側の時刻）を使っているのと揃えて、こちらも Box 側の時刻を採る。
+    /// **`content_created_at` ではない。** 更新日時を `content_modified_at` へ移した（#1847）
+    /// 今も、作成日時はこちらのまま。理由が変わったので書き残す——**フォルダーでは
+    /// `content_created_at` が `content_modified_at` に連動して動く**（実測 2026-08-24:
+    /// `PUT /folders/{id}` に `content_modified_at` だけを送ると `content_created_at` も同じ値に
+    /// なった）。作成日時の読み側もそちらへ移すと、「更新日時だけ変えられる」という
+    /// [`TimestampSupport::ModifiedOnly`](crate::domain::file_system::TimestampSupport::ModifiedOnly)
+    /// の宣言が、フォルダーに対して振る舞いと割れる。
     #[serde(default)]
     pub created_at: Option<String>,
     /// ルートからこの項目の親までの祖先チェーン。`fields=path_collection` を要求したときだけ入る。
@@ -132,7 +154,13 @@ impl BoxEntry {
         } else {
             FileType::File
         };
-        let last_modified = parse_box_time(self.modified_at.as_deref());
+        // 更新日時は `content_modified_at`（#1847）。`web_link` はそれを持たないので
+        // `modified_at` へ落ちる（フィールドの doc 参照）。
+        let last_modified = parse_box_time(
+            self.content_modified_at
+                .as_deref()
+                .or(self.modified_at.as_deref()),
+        );
         let created = parse_box_time(self.created_at.as_deref());
         FileItem {
             name: self.name.clone(),

@@ -33,7 +33,7 @@ REST API レスポンスのデシリアライズに使用する内部 serde 型�
 
 | 型 | 用途 |
 | --- | --- |
-| `BoxEntry` | ファイル/フォルダーのメタデータ（`type`, `id`, `name`, `size`, `modified_at`, `created_at`, `parent`） |
+| `BoxEntry` | ファイル/フォルダーのメタデータ（`type`, `id`, `name`, `size`, `modified_at`, `content_modified_at`, `created_at`, `parent`） |
 | `BoxFolderItems` | `{ "entries": [...], "total_count", "offset", "limit" }` の一覧レスポンス |
 | `BoxUploadResult` | simple upload の `{ "entries": [file] }` レスポンス |
 | `BoxUploadSession` | chunked upload セッション（`id`, `part_size`, `session_endpoints`） |
@@ -196,10 +196,12 @@ Box/フォルダー1            # 人間可読の表示パス（resolve_cloud_di
 ### 4.1 一覧の取得
 
 ```text
-GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at,created_at&limit=1000&offset={offset}
+GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at,content_modified_at,created_at&limit=1000&offset={offset}
 ```
 
-- `fields`: `id,name,type,size,modified_at,created_at`
+- `fields`: `id,name,type,size,modified_at,content_modified_at,created_at`
+  - 更新日時は `content_modified_at` から採るが、`modified_at` も要求する。`web_link` が
+    `content_modified_at` を持たず、そちらへフォールバックするため（#1847。4.2 参照）
 - `limit=1000`（Box の上限）
 
 ### 4.2 レスポンスのマッピング
@@ -209,8 +211,9 @@ GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at,created_at&l
 | `name` | `name` | ファイル/フォルダー名 |
 | `size` | `size` | バイト数（フォルダー等は省略され `0`） |
 | `type` | `file_type` | `"folder"` → `Directory`、その他 → `File` |
-| `modified_at` | `last_modified` | RFC 3339（オフセット付き）→ `SystemTime` 変換 |
-| `created_at` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。**`content_created_at` ではない**（あちらはアップロード時にクライアントが申告した元ファイルの作成日時で、申告が無ければ `null`）|
+| `content_modified_at` | `last_modified` | 更新日時（#1847）。RFC 3339（オフセット付き）→ `SystemTime` 変換。Box Web UI が "Modified" として出しているのもこの値（実測 2026-08-24）。クライアントから `PUT` で指定でき、コピーでは元の値が自動継承され、改名・移動でも保たれる |
+| `modified_at` | （`content_modified_at` の代替） | **サーバー側の最終更新時刻**で、更新日時としては読まない。クライアントから指定できず、`PUT /files/{id}` を撃つたび——たとえ改名だけでも——現在時刻へ進む。使うのは `content_modified_at` を持たない `web_link`（Box のブックマーク）のフォールバックとしてだけ（#1847。落とすと web_link の更新日時が空欄になる） |
+| `created_at` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。**`content_created_at` ではない**——更新日時を `content_modified_at` へ移した（#1847）今も、作成日時はこちら。**フォルダーでは `content_created_at` が `content_modified_at` に連動して動く**（実測 2026-08-24: `PUT /folders/{id}` に `content_modified_at` だけを送ると `content_created_at` も同じ値になった）ので、そちらへ移すと「更新日時だけ変えられる」という `ModifiedOnly` の宣言がフォルダーに対して振る舞いと割れる |
 | `id` | `path` (PathBuf) | `box://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
 
 > [!NOTE]
@@ -252,7 +255,7 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 | 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders/{id}/copy`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
 | ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
-| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | `AppError::Unsupported`。Box に書き込む口（`PUT /files/{id}` の `content_modified_at`）はあるが、**この FS が更新日時として読む `modified_at` は動かせない**（サーバー側の最終更新時刻で、その PUT 自体で現在時刻へ進む。#1846 で実測）。読み側を `content_modified_at` へ移す案は #1847 |
+| タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。`box://{id}` から合成） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |
