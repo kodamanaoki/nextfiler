@@ -463,7 +463,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     async fn list_all(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let token = self.get_token()?;
         let http = self.http(&token);
-        self.list_all_on(&http, path).await
+        self.list_all_on(&http, path, None).await
     }
 
     /// [`list_all`](Self::list_all) の本体。**既に組んである [`CloudHttp`] で列挙する**版。
@@ -471,14 +471,25 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     /// 階層再現コピー（[`copy_tree`](Self::copy_tree)）は 1 操作ぶんのトークンを使い回す
     /// 非同期文脈の中から配下を列挙するので、`list_all` のようにここでトークンを取り直すと
     /// 木の深さ×フォルダー数だけ余計な取得が走る。
+    ///
+    /// **キャンセルはページ境界まで届ける**（#1844 レビュー P2）。フォルダー 1 つの列挙は
+    /// 1 往復とは限らない——Drive の `pageSize` は 1,000 なので、子の多いフォルダーでは継続
+    /// ページが何本も走る。呼び出し側（`copy_tree`）が子 1 件ごとに見るだけでは、**その 1 回の
+    /// 列挙が終わるまで戻ってこない**ので、押した「キャンセル」が進捗ダイアログの中で無反応に
+    /// なる（#1486 の `collect_source_dir_times` が同じ理由でトークンをバッチ境界まで渡している）。
+    /// ループの頭で見るので、**1 ページ目を取りに行く前**にも効く。
     async fn list_all_on(
         &self,
         http: &CloudHttp<'_>,
         path: &Path,
+        cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
         let mut all: Vec<FileItem> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
+            if Self::is_cancelled(cancellation_token) {
+                return Err(AppError::OperationCancelled);
+            }
             let (items, next) = self.provider.list_page(http, path, cursor.take()).await?;
             all.extend(items);
             match next {
@@ -667,6 +678,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         // ここでキャンセルを見ないのは、**入口がどちらも直前に見ているから**——トップレベルは
         // `copy_all` のループ頭、再帰は下の子ループ。冒頭にもう 1 つ置くと、どの変異でも落ちない
         // 腕が増えるだけになる（実際に `if false &&` へ変異させて全テストが緑のままなのを確認した）。
+        // 器を作った**後**の窓は `list_all_on` がページ境界で見る（レビュー P2）。
         let created = self
             .provider
             .create_dir(
@@ -677,7 +689,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         ctx.reproduced.push(created.clone());
         ctx.progress.advance(display_name);
 
-        for child in self.list_all_on(ctx.http, src).await? {
+        for child in self.list_all_on(ctx.http, src, ctx.cancel).await? {
             if Self::is_cancelled(ctx.cancel) {
                 return Err(AppError::OperationCancelled);
             }

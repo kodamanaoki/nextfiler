@@ -1884,6 +1884,11 @@ fn copy_items_does_not_descend_into_a_folder_it_just_created() {
 /// 「キャンセル」が最後まで効かない。トークンは**器を作った直後の進捗通知**で立てる——
 /// 「途中で立った」を決定的に再現できる唯一の観測点で、走らせる前に立てると
 /// `copy_all` の外側の検査が先に拾ってしまい、再帰の中の検査を素通りする。
+///
+/// **配下の列挙そのものが走らないこと**まで見る（レビュー P2）。子 1 件ごとの検査だけだと、
+/// 全ページを収集し終えてから初めて止まる——Drive の `pageSize` は 1,000 なので、子の多い
+/// フォルダーでは継続ページを何本も取った後になり、押したキャンセルが長く無反応になる。
+/// `list_all_on` はループの頭で見るので、**1 ページ目を取りに行く前**に返る。
 #[test]
 fn copy_items_stops_reproducing_a_folder_when_cancelled() {
     let mut server = Server::new();
@@ -1894,11 +1899,17 @@ fn copy_items_stops_reproducing_a_folder_when_cancelled() {
         .with_body(gd_folder("10", "docs"))
         .create();
     let create = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
-    let _list = gd_children(
-        &mut server,
-        "10",
-        r#"{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"}"#,
-    );
+    let list = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%2710%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"}]}"#,
+        )
+        .expect(0)
+        .create();
     let child_copy = server.mock("POST", "/files/21/copy").expect(0).create();
 
     let fs = create_test_fs(&server.url());
@@ -1924,6 +1935,7 @@ fn copy_items_stops_reproducing_a_folder_when_cancelled() {
     );
 
     create.assert();
+    list.assert();
     child_copy.assert();
 }
 
