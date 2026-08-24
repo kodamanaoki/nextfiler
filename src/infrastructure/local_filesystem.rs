@@ -1,8 +1,9 @@
 use crate::domain::archive_format::CompressOptions;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, ListingSink, ProgressInfo,
-    RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem, WritableFileSystem,
+    CompressibleFileSystem, DeleteOutcome, FileItem, FileSystem, ListingSink, NativeCopyOutcome,
+    ProgressInfo, RestoreOutcome, ShellActionFileSystem, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use crate::infrastructure::code_page;
@@ -368,10 +369,7 @@ impl WritableFileSystem for LocalFileSystem {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (
-        crate::domain::file_system::NativeCopyOutcome,
-        Result<(), AppError>,
-    ) {
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
         let (dests, result) = copy_items_with_logging(
             srcs,
             dest,
@@ -380,10 +378,7 @@ impl WritableFileSystem for LocalFileSystem {
             cancellation_token,
             conflict.is_preapproved(),
         );
-        (
-            crate::domain::file_system::NativeCopyOutcome::from_dests(dests),
-            result,
-        )
+        (NativeCopyOutcome::from_dests(dests), result)
     }
 
     fn move_items(

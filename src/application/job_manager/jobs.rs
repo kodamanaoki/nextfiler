@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::{ItemOutcome, ItemOutcomeKind, TransferUndoInfo, cross_fs_copy_items};
-use crate::domain::file_system::TransferDest;
+use crate::domain::file_system::{NativeCopyOutcome, TransferDest};
 
 /// copy/move 実行中に「実際に作られたトップレベル宛先」を集約し、Undo 可能か（`clean`）を
 /// 判定する補助（#560）。ネイティブ捕捉・ストリーミング双方の結果を受け取り、最後に
@@ -964,12 +964,9 @@ impl FileJob for CopyJob {
                             )
                         })
                         .unwrap_or_else(|| {
-                            (
-                                crate::domain::file_system::NativeCopyOutcome::default(),
-                                Err(unsupported_write_err()),
-                            )
+                            (NativeCopyOutcome::default(), Err(unsupported_write_err()))
                         });
-                    let crate::domain::file_system::NativeCopyOutcome {
+                    let NativeCopyOutcome {
                         dests,
                         reproduced_dir_times,
                     } = outcome;

@@ -25,8 +25,8 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem,
-    WritableFileSystem,
+    NativeCopyOutcome, ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest,
+    TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -1567,11 +1567,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> (
-        crate::domain::file_system::NativeCopyOutcome,
-        Result<(), AppError>,
-    ) {
-        use crate::domain::file_system::NativeCopyOutcome;
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
         match block_on_async(self.copy_all(
             srcs,
             names,
