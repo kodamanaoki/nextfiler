@@ -14,7 +14,9 @@
 | 個人パス | 開発機の Windows ユーザー名・NAS のホスト名が無い | `tests/publishing_test.rs` |
 | アカウント名 | 実在の検証用テナント・個人アカウントが無い | `tests/publishing_test.rs` |
 | ライセンス | `Cargo.toml` / `LICENSE` / `README.md` が揃っている | `tests/publishing_test.rs` |
-| 同梱物 | 依存のライセンス告知が [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) にある | ✕（依存を足したら手で確かめる） |
+| 同梱物 | 独自条項を持つ依存の告知が [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) にある | ✕（依存を足したら手で確かめる） |
+| 同梱物 | クレートごとの著作権表示がリリース zip に入る | `tests/third_party_licenses_test.rs` |
+| 配布物 | zip に開発者向けドキュメントが混ざらない | `tests/release_package_test.rs` と梱包時の列挙 |
 | 設定ファイル | 実データの `config.toml` が追跡されていない（`.gitignore` 済み） | ✕ |
 
 **「Issue が挙げた箇所を直せば終わり」ではない。** #1511 の起票時点で個人を指す値は 20 か所
@@ -83,6 +85,11 @@ cargo metadata --format-version 1
   **この食い違いは上の検査では捕まらない**（申告しか見ないため）。同梱物は目で見る。
 - 告知が要るものが増えたら [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) に足す。
   クレート数の申告も同じテストが照合するので、数え直さないと赤になる。
+- **クレートごとの著作権表示は手で足さない。** リリースのたびに
+  `src/bin/gen_third_party_licenses.rs` が `THIRD-PARTY-LICENSES.md` を生成して zip へ
+  同梱する（#1513）。ライセンスファイルを同梱していないクレートは SPDX の正文で埋め、
+  埋めたことを一覧の冒頭に出す。`packaging/spdx/` に正文が無い識別子を引いたときは
+  **生成が失敗してリリースが止まる**ので、正文を足してから通すこと。
 
 ---
 

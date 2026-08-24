@@ -1,0 +1,21 @@
+# リリース zip の同梱物（#1513）。
+#
+# 「<リポジトリー相対のもと> -> <zip 内の位置>」を 1 行に 1 つ書く。この 1 枚を
+# `packaging/package_release.ps1`（実際に詰めるほう）と `tests/release_package_test.rs`
+# （もとが実在するかと、配布 README の綴りが合っているかを見るほう）の両方が読む。
+# **同梱物の一覧を 2 か所に持つと、片方だけ直したときにもう片方が黙って古くなる。**
+#
+# もとが `(build)` の行はビルド成果物、`(generated)` の行はリリース時に生成するもので、
+# リポジトリーには無い。それでも zip の中身なのでここに載せる——載せないと、下流の
+# 検査が「zip に何が入るはずか」を知らないまま通ってしまう。
+#
+# もとが `/` で終わる行はディレクトリの中身ぜんぶ。**開発者向けドキュメント
+# （`docs/dev/`）を混ぜないために、利用者向けだけを名指しする。**
+
+(build) -> nextfiler.exe
+(generated) -> THIRD-PARTY-LICENSES.md
+packaging/README.dist.md -> README.md
+config.toml.example -> config.toml.example
+LICENSE -> LICENSE
+THIRD-PARTY-NOTICES.md -> THIRD-PARTY-NOTICES.md
+docs/user/ -> docs/

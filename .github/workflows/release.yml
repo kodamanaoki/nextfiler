@@ -9,10 +9,10 @@ jobs:
   build-release:
     name: Build Release
     runs-on: windows-latest
-    
+
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Cache Cargo registry
         uses: actions/cache@v4
         with:
@@ -24,13 +24,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-release-
 
+      # `nextfiler.exe` と、ライセンス告知の生成器（`gen_third_party_licenses.exe`）が
+      # 同じクレートの bin なので、これ 1 回で両方できる。
       - name: Build
         run: cargo build --verbose --release
 
+      # zip を組み、中身を列挙して検査する（#1513）。同梱物の一覧は
+      # packaging/contents.txt で、開発者向けドキュメントやエージェント設定が
+      # 混ざっていればここで失敗する。
+      - name: Package
+        shell: pwsh
+        run: |
+          ./packaging/package_release.ps1 -Version '${{ github.ref_name }}'
+
+      # zip と exe の両方を添付する。既存の利用者は exe だけを差し替える運用をしており
+      # （docs/user/installation.md「新しい版へ入れ替える」）、zip だけにするとその導線が
+      # 消える。新規の利用者向けの入口は zip のほう。
       - name: Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: target/release/nextfiler.exe
+          files: |
+            target/release/package/nextfiler-${{ github.ref_name }}-x64.zip
+            target/release/nextfiler.exe
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

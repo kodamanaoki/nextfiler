@@ -50,10 +50,11 @@
 
 mod common;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::process::Command;
+
+use nextfiler::third_party_licenses::{PERMISSIVE_LICENSES, read_license, runtime_dependencies};
 
 /// `Cargo.toml` の `license`。ビルド時に焼き付くので、ここが唯一の出どころになる。
 const LICENSE_ID: &str = env!("CARGO_PKG_LICENSE");
@@ -270,302 +271,16 @@ fn the_license_section_stops_at_the_next_heading() {
 // ランタイム依存のライセンス（#1837）
 // ---------------------------------------------------------------------------
 
-/// バイナリーを配っても**配布物全体へコピーレフトが伝播しない**と判断した SPDX 識別子。
-///
-/// # なぜ許可リストなのか（拒否リストにしない）
-///
-/// 「コピーレフトの綴りを並べて、それ以外を通す」形にすると、**表に無い識別子が黙って
-/// 通る**——`CECILL-2.1` のような強いコピーレフトを引いても緑のままになる。表から漏れる
-/// ことは必ず起きるので、漏れたときにどちらへ倒れるかで形を選ぶ。ここは冒頭の「なぜ除外を
-/// 持たないか」と同じ理屈で、**知らないものは失敗側**へ倒す（#1544 の教訓）。
-///
-/// 未知の識別子に出会ったら、それが何かを判断してこの表に足す（または足さずに依存を
-/// 見送る）。**判断を人がしたことが差分に残る**のが、この形のもう 1 つの狙い。
-///
-/// `MPL-2.0` を入れているのは意図的な受け入れ。ファイル単位のコピーレフトで、当該ファイル
-/// 自体を改変しない限りリンクしただけの成果物へは伝播しない（`option-ext` が該当し、
-/// [`THIRD-PARTY-NOTICES.md`] で告知している）。**同じ理屈が通りそうな `EPL` / `CDDL` は
-/// あえて入れていない**——実際に引いたときに人が判断すればよく、先回りして通すと
-/// 「判断が差分に残る」性質が消える。
-///
-/// [`THIRD-PARTY-NOTICES.md`]: ../THIRD-PARTY-NOTICES.md
-const PERMISSIVE_LICENSES: &[&str] = &[
-    // 現にランタイム依存に出てくるもの。
-    "0BSD",
-    "Apache-2.0",
-    "BSD-1-Clause",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "BSL-1.0",
-    "CC0-1.0",
-    "CDLA-Permissive-2.0",
-    "ISC",
-    "MIT",
-    "MIT-0",
-    "Unicode-3.0",
-    "Unlicense",
-    "Zlib",
-    "bzip2-1.0.6",
-    // ファイル単位のコピーレフト。上の doc コメントのとおり意図して受け入れている。
-    "MPL-2.0",
-];
-
-/// ランタイム依存 1 件。
-struct RuntimeCrate {
-    name: String,
-    version: String,
-    /// `Cargo.toml` の `license`。無いものは**通さない**（下の検査を参照）。
-    license: Option<String>,
-}
-
-/// `cargo metadata` を起動し、ランタイム依存（`dev-dependencies` と
-/// `build-dependencies` を除いた到達集合）を返す。
-///
-/// # なぜ `Cargo.lock` を直接読まないか
-///
-/// `Cargo.lock` には**依存の種別が入っていない**。dev / build がまざったまま数えると、
-/// 配布物に入らないクレート（`criterion` など）のライセンスで赤になる。`cargo metadata`
-/// の `resolve.nodes[].deps[].dep_kinds` だけが種別を持つ。`kind` が `null` の項が
-/// 1 つでもあれば通常依存——ターゲット限定の通常依存もここに入る。
-///
-/// 入れ子の `cargo` 起動になるが、`cargo metadata` はビルドを伴わずロックも取り合わない
-/// （実測 265ms）。`--locked` を付けるのは、この検査が `Cargo.lock` を書き換えないため。
-fn runtime_dependencies() -> Vec<RuntimeCrate> {
-    let output = Command::new(env!("CARGO"))
-        .args(["metadata", "--format-version", "1", "--locked"])
-        .current_dir(common::repo_root())
-        .output()
-        .expect("cargo metadata を起動できない");
-    assert!(
-        output.status.success(),
-        "cargo metadata が失敗した（{}）:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("cargo metadata の出力を解釈できない");
-
-    let packages: HashMap<&str, &serde_json::Value> = metadata["packages"]
-        .as_array()
-        .expect("packages が配列でない")
-        .iter()
-        .map(|package| (package["id"].as_str().expect("id が無い"), package))
-        .collect();
-    let nodes: HashMap<&str, &serde_json::Value> = metadata["resolve"]["nodes"]
-        .as_array()
-        .expect("resolve.nodes が配列でない")
-        .iter()
-        .map(|node| (node["id"].as_str().expect("id が無い"), node))
-        .collect();
-    let root = metadata["resolve"]["root"]
-        .as_str()
-        .expect("resolve.root が無い（ワークスペースのルートを取れない）");
-
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(current) = stack.pop() {
-        if !seen.insert(current) {
-            continue;
-        }
-        let node = nodes[current];
-        for dep in node["deps"].as_array().expect("deps が配列でない") {
-            let normal = dep["dep_kinds"]
-                .as_array()
-                .expect("dep_kinds が配列でない")
-                .iter()
-                .any(|kind| kind["kind"].is_null());
-            if normal {
-                stack.push(dep["pkg"].as_str().expect("pkg が無い"));
-            }
-        }
-    }
-    seen.remove(root);
-
-    let mut crates: Vec<RuntimeCrate> = seen
-        .into_iter()
-        .map(|id| {
-            let package = packages[id];
-            RuntimeCrate {
-                name: package["name"].as_str().unwrap_or(id).to_string(),
-                version: package["version"].as_str().unwrap_or_default().to_string(),
-                license: package["license"].as_str().map(str::to_string),
-            }
-        })
-        .collect();
-    crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    crates
-}
-
-/// SPDX のライセンス式に現れる要素。
-#[derive(Debug, PartialEq)]
-enum Token {
-    Or,
-    And,
-    /// `<ライセンス> WITH <例外>`。例外側は伝播の有無を変えないので、後段で捨てる。
-    With,
-    Open,
-    Close,
-    Id(String),
-}
-
-/// SPDX 式を字句へ割る。`/` は旧記法の OR（`MIT/Apache-2.0` がツリーに 17 件ある）。
-fn tokenize(expression: &str) -> Result<Vec<Token>, String> {
-    let mut tokens = Vec::new();
-    let mut word = String::new();
-
-    fn flush(word: &mut String, tokens: &mut Vec<Token>) {
-        if word.is_empty() {
-            return;
-        }
-        let taken = std::mem::take(word);
-        match taken.to_ascii_uppercase().as_str() {
-            "OR" => tokens.push(Token::Or),
-            "AND" => tokens.push(Token::And),
-            "WITH" => tokens.push(Token::With),
-            _ => tokens.push(Token::Id(taken)),
-        }
-    }
-
-    for ch in expression.chars() {
-        match ch {
-            '(' => {
-                flush(&mut word, &mut tokens);
-                tokens.push(Token::Open);
-            }
-            ')' => {
-                flush(&mut word, &mut tokens);
-                tokens.push(Token::Close);
-            }
-            '/' => {
-                flush(&mut word, &mut tokens);
-                tokens.push(Token::Or);
-            }
-            c if c.is_whitespace() => flush(&mut word, &mut tokens),
-            c if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '+' => word.push(c),
-            other => return Err(format!("読めない文字 `{other}`")),
-        }
-    }
-    flush(&mut word, &mut tokens);
-
-    // `WITH <例外>` を畳む。`GPL-2.0 WITH Classpath-exception-2.0` は例外が付いても
-    // コピーレフトのままなので、例外側を落として左辺だけを残す（安全側）。
-    let mut folded = Vec::with_capacity(tokens.len());
-    let mut rest = tokens.into_iter();
-    while let Some(token) = rest.next() {
-        if token == Token::With {
-            match rest.next() {
-                Some(Token::Id(_)) => continue,
-                _ => return Err("`WITH` の後ろに例外の名前が無い".to_string()),
-            }
-        }
-        folded.push(token);
-    }
-    Ok(folded)
-}
-
-/// 1 つの SPDX 識別子が、許可リストに載っているか。
-///
-/// 大小は無視する（`Unlicense` と `UNLICENSE` を別物にしない）。`GPL-2.0+` のような旧い
-/// 「以降」表記の `+` は落として比べる——落とさないと表に載らず、`+` 付きだけが未知として
-/// 挙がる。どのみち許可リストに `GPL` 系は無いので、判定は変わらない。
-fn is_permissive(id: &str) -> bool {
-    let id = id.strip_suffix('+').unwrap_or(id);
-    PERMISSIVE_LICENSES
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(id))
-}
-
-/// SPDX 式を読んだ結果。
-struct LicenseVerdict {
-    /// 許可リストだけで満たせる選択肢が 1 つ以上あるか。
-    permissive: bool,
-    /// 式の中に出てきた、許可リストに無い識別子。`permissive` が true でも入りうる
-    /// （`MIT OR CECILL-2.1` は MIT を選べるので通るが、見慣れない綴りは記録する）。
-    unknown: Vec<String>,
-}
-
-/// SPDX 式に「許可リストだけで満たせる選択肢」が 1 つ以上あるか。
-///
-/// `OR` は選べるので、片方が許容的なら義務は生じない（`self_cell` の
-/// `Apache-2.0 OR GPL-2.0-only` がこれ）。`AND` は両方に従う必要があるので逃げ道に
-/// ならない。解釈できない式は `Err` を返す——**読めなかったものを黙って通すと、検査は
-/// 危険側へ倒れる**。
-fn read_license(expression: &str) -> Result<LicenseVerdict, String> {
-    let tokens = tokenize(expression)?;
-    let mut position = 0;
-    let mut unknown = Vec::new();
-    let permissive = parse_or(&tokens, &mut position, &mut unknown)?;
-    if position != tokens.len() {
-        return Err(format!("{position} 番目より後ろが余っている"));
-    }
-    Ok(LicenseVerdict {
-        permissive,
-        unknown,
-    })
-}
-
-fn parse_or(
-    tokens: &[Token],
-    position: &mut usize,
-    unknown: &mut Vec<String>,
-) -> Result<bool, String> {
-    let mut value = parse_and(tokens, position, unknown)?;
-    while tokens.get(*position) == Some(&Token::Or) {
-        *position += 1;
-        // `|=` ではなく明示的に評価する——短絡すると右辺の未知の識別子を記録し損ねる。
-        let right = parse_and(tokens, position, unknown)?;
-        value = value || right;
-    }
-    Ok(value)
-}
-
-fn parse_and(
-    tokens: &[Token],
-    position: &mut usize,
-    unknown: &mut Vec<String>,
-) -> Result<bool, String> {
-    let mut value = parse_atom(tokens, position, unknown)?;
-    while tokens.get(*position) == Some(&Token::And) {
-        *position += 1;
-        let right = parse_atom(tokens, position, unknown)?;
-        value = value && right;
-    }
-    Ok(value)
-}
-
-fn parse_atom(
-    tokens: &[Token],
-    position: &mut usize,
-    unknown: &mut Vec<String>,
-) -> Result<bool, String> {
-    match tokens.get(*position) {
-        Some(Token::Open) => {
-            *position += 1;
-            let value = parse_or(tokens, position, unknown)?;
-            if tokens.get(*position) != Some(&Token::Close) {
-                return Err("閉じ括弧が無い".to_string());
-            }
-            *position += 1;
-            Ok(value)
-        }
-        Some(Token::Id(id)) => {
-            let value = is_permissive(id);
-            if !value {
-                unknown.push(id.clone());
-            }
-            *position += 1;
-            Ok(value)
-        }
-        Some(other) => Err(format!("ライセンス名のあるべき位置に {other:?} がある")),
-        None => Err("式が途中で終わっている".to_string()),
-    }
-}
+// SPDX の読み取り・許可リスト・依存の列挙は `src/third_party_licenses.rs` にある。
+// リリース成果物のライセンス告知（#1513）が同じ判定を要るので、そちらへ寄せた——
+// **同じ判定を 2 か所に持つと、片方を緩めたときにもう片方が黙って通る**。この
+// ファイルは「コピーレフトが混じっていないこと」を、下の検査で読み取り器ごと押さえる。
 
 /// ランタイム依存に、許容的な選択肢を持たないコピーレフトのクレートが無いこと。
 #[test]
 fn no_runtime_dependency_forces_a_copyleft_license() {
-    let crates = runtime_dependencies();
+    let crates = runtime_dependencies(&common::repo_root())
+        .unwrap_or_else(|why| panic!("ランタイム依存を数えられない: {why}"));
     // 走査が空回りしていたら（`dep_kinds` の綴りが変わった等）ここで落とす。0 件でも
     // 「違反なし」に見えてしまうのが、この手の検査のいちばん危ない壊れ方。
     assert!(
@@ -586,7 +301,7 @@ fn no_runtime_dependency_forces_a_copyleft_license() {
             continue;
         };
         match read_license(expression) {
-            Ok(verdict) if verdict.permissive => {}
+            Ok(verdict) if verdict.permissive() => {}
             Ok(verdict) => writeln!(
                 violations,
                 "  {} {} :: {expression}\n      許可リストに無い識別子: {}",
@@ -639,7 +354,9 @@ fn the_permissive_allowlist_is_well_formed() {
 /// `THIRD-PARTY-NOTICES.md` が申告しているクレート数が、実際のランタイム依存と一致すること。
 #[test]
 fn the_notices_agree_with_the_actual_dependency_count() {
-    let actual = runtime_dependencies().len();
+    let actual = runtime_dependencies(&common::repo_root())
+        .unwrap_or_else(|why| panic!("ランタイム依存を数えられない: {why}"))
+        .len();
     let notices = fs::read_to_string(common::repo_root().join("THIRD-PARTY-NOTICES.md"))
         .expect("THIRD-PARTY-NOTICES.md を読めない");
 
@@ -730,7 +447,7 @@ fn the_spdx_reader_handles_the_expressions_actually_in_the_tree() {
         assert!(
             read_license(expression)
                 .unwrap_or_else(|why| panic!("{expression}: {why}"))
-                .permissive,
+                .permissive(),
             "`{expression}` は許容側を選べるはず"
         );
     }
@@ -756,14 +473,14 @@ fn the_spdx_reader_handles_the_expressions_actually_in_the_tree() {
         assert!(
             !read_license(expression)
                 .unwrap_or_else(|why| panic!("{expression}: {why}"))
-                .permissive,
+                .permissive(),
             "`{expression}` に許容側は無いはず"
         );
     }
 
     // 許可リストに無い識別子は、通った式でも記録される（違反メッセージに出すため）。
     let verdict = read_license("MIT OR CECILL-2.1").expect("読めるはず");
-    assert!(verdict.permissive, "MIT を選べるので通る");
+    assert!(verdict.permissive(), "MIT を選べるので通る");
     assert_eq!(
         verdict.unknown,
         vec!["CECILL-2.1".to_string()],
@@ -775,7 +492,7 @@ fn the_spdx_reader_handles_the_expressions_actually_in_the_tree() {
         assert!(
             read_license(expression)
                 .unwrap_or_else(|why| panic!("{expression}: {why}"))
-                .permissive,
+                .permissive(),
             "`{expression}` は許可リストに載っているはず"
         );
     }
