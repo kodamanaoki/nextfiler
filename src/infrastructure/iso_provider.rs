@@ -208,7 +208,14 @@ impl IsoView {
     }
 
     /// ディレクトリのエントリを、その中へ降りるための参照にする。
+    ///
+    /// ファイルには `None` を返す。UDF ではディレクトリもファイルも同じ ICB で指されるので、
+    /// ここで切らないと**ファイルを開ける「ディレクトリ」として答えてしまう**
+    /// （ISO 9660 側は `as_dir_ref` 自身が弾く）。呼び出し側の `is_dir` 判定を当てにしない。
     fn as_dir_ref(&self, entry: &ViewEntry) -> Option<DirRef> {
+        if !entry.is_dir {
+            return None;
+        }
         match (self, &entry.body) {
             (_, EntryBody::Udf(icb)) => Some(DirRef::Udf(*icb)),
             (IsoView::Iso9660 { image, .. }, EntryBody::Iso9660(item)) => {
@@ -358,6 +365,11 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
 /// `visited` には既に降りたディレクトリの同一性を入れる。**ディレクトリの指し先は
 /// どちらの名前空間でもイメージ内の位置でしかない**ので、自分の祖先を指すイメージを
 /// 作れば素朴な再帰は戻ってこない（UDF の ICB はとくに作りやすい）。
+///
+/// 止めるのは祖先に戻ったときだけでなく、**2 度目に見たディレクトリすべて**。UDF の
+/// ディレクトリは親を 1 つしか持てない（`..` の FID は 1 本のポインター）ので、同じ
+/// ディレクトリを 2 度見たらそのイメージは壊れている。祖先だけを見る形にすると、
+/// 同じディレクトリを何度も指す細工で経路数が指数的に増える。
 fn collect_entries_recursive(
     entries: &mut Vec<ArchiveEntry>,
     view: &IsoView,

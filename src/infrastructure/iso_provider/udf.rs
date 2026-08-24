@@ -126,12 +126,13 @@ impl UdfView {
         // 確保の上界はイメージ長で抑える（[`Self::read_bytes`] が行う）。
         let fid_data = self.read_bytes(&icb, icb.size)?;
 
-        visible_fids(&fid_data)
+        Ok(visible_fids(&fid_data)
             .into_iter()
-            .map(|(name, icb)| {
-                // 種別・サイズ・更新日時は FID ではなく子の ICB にある。
-                let child = self.read_icb(&icb)?;
-                Ok(UdfEntry {
+            .filter_map(|(name, icb)| {
+                // 種別・サイズ・更新日時は FID ではなく子の ICB にある。読めない 1 件で
+                // ディレクトリごと落とさない——ISO 9660 側も壊れたレコードは飛ばす。
+                let child = self.read_icb(&icb).ok()?;
+                Some(UdfEntry {
                     name,
                     is_dir: child.is_dir,
                     size: child.size,
@@ -139,7 +140,7 @@ impl UdfView {
                     icb,
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// エントリ内容を読む。`limit` が `Some` なら**先頭 `limit` バイトまでしか
@@ -241,7 +242,10 @@ impl UdfView {
         let wanted = icb.size.min(limit).min(self.image_len);
         let wanted = usize::try_from(wanted)
             .map_err(|_| AppError::ArchiveError("udf entry does not fit in memory".into()))?;
-        let mut out = Vec::with_capacity(wanted);
+        // **`wanted` ぶんを先に確保しない**。`wanted` はイメージ長で抑えてあるだけなので、
+        // 大きなイメージの中に「巨大だと申告するだけで実体は数 KiB」のエントリを置かれると、
+        // 読む前の確保だけが通ってしまう（#1091 と同じ形）。実際に読めた分だけ伸ばす。
+        let mut out = Vec::new();
 
         match icb.allocation_type {
             // 中身が ICB セクターの中に直接入っている（小さなファイル・空ディレクトリ）。
