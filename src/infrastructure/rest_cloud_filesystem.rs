@@ -822,16 +822,21 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.provider.get_metadata(http, path).await.ok()
     }
 
-    /// この provider が更新日時の書き換えを受け付けるか（#1835 / #1845 / #1844）。
+    /// この provider が更新日時の書き換えを**受け付けるか**（#1835 / #1845 / #1844）。
     ///
-    /// **能力宣言を見る腕はここ 1 本だけ**にする。宣言のたびに呼び出し側へ条件が散ると、
-    /// 片方だけ直した日に食い違う——値を集める往復の要否（[`declared_metadata`]）と、既に
-    /// 手元にある値を載せるかどうか（[`declared_modified`]）は理由が別でも規則は同じ。
-    /// `transfer_timestamps::dest_accepts_timestamps` と同じ規則で、ここに「Google Drive か」の
-    /// ような provider 種別の検査を足すと、同じ規則が 2 か所へ割れる。
+    /// **[`CloudProvider::timestamp_change_support`] を読む腕はここ 1 本だけ**にする。宣言のたびに
+    /// 呼び出し側へ条件が散ると、片方だけ直した日に食い違う。ここに「Google Drive か」のような
+    /// provider 種別の検査を足すと、`transfer_timestamps::dest_accepts_timestamps` と同じ規則が
+    /// 2 か所へ割れる。
+    ///
+    /// **これは「書けるか」であって「値を集めるか」ではない**（#1847）。両者が一致しない
+    /// provider が出たため、値を集める腕（[`declared_metadata`] / [`declared_modified`] /
+    /// [`copy_source`]）は直接ここを見ず、[`needs_source_modified`] を通す。
     ///
     /// [`declared_metadata`]: Self::declared_metadata
     /// [`declared_modified`]: Self::declared_modified
+    /// [`copy_source`]: Self::copy_source
+    /// [`needs_source_modified`]: Self::needs_source_modified
     fn accepts_timestamps(&self) -> bool {
         self.provider.timestamp_change_support() != TimestampSupport::None
     }
