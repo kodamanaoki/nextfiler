@@ -103,27 +103,65 @@ git push origin v0.2.0
     ↓
 windows-latest ランナーで cargo build --release 実行
     ↓
-target/release/nextfiler.exe を生成
+target/release/nextfiler.exe と gen_third_party_licenses.exe を生成
     ↓
-GitHub Releases にリリースドラフトを作成し nextfiler.exe をアセットとして添付
+packaging/package_release.ps1
+  ├ packaging/contents.txt のとおりに詰める
+  ├ gen_third_party_licenses で THIRD-PARTY-LICENSES.md を生成
+  └ zip の中身を列挙して検査（開発者向けが混ざっていれば失敗）
+    ↓
+GitHub Releases に nextfiler-<タグ>-x64.zip と nextfiler.exe を添付
 ```
 
 ビルドの進捗・結果は Actions タブで確認できます。
 
+### 配布物の中身（#1513）
+
+| 同梱物 | もと |
+| --- | --- |
+| `nextfiler.exe` | `target/release/nextfiler.exe` |
+| `README.md` | [packaging/README.dist.md](../../../packaging/README.dist.md) |
+| `config.toml.example` | リポジトリ直下 |
+| `docs/` | `docs/user/` の中身 |
+| `LICENSE` | リポジトリ直下 |
+| `THIRD-PARTY-NOTICES.md` | リポジトリ直下（独自条項を持つものと全文掲載が要るもの） |
+| `THIRD-PARTY-LICENSES.md` | リリース時に生成（クレートごとの著作権表示） |
+
+一覧の出どころは [packaging/contents.txt](../../../packaging/contents.txt) の 1 枚だけで、
+梱包スクリプトと `tests/release_package_test.rs` の両方がそれを読みます。**同梱物を
+変えるときはそのファイルを直す**——スクリプト側に名前を足しても検査が追随しません。
+
+`THIRD-PARTY-LICENSES.md` はコミットせずリリースのたびに生成します（約 400 KB あり、
+依存を上げるたびに全面が書き換わるため）。生成が壊れていないことは
+`tests/third_party_licenses_test.rs` が PR のたびに測ります——**材料（各クレートのソースに
+置かれたライセンスファイル）が揃っているか**を見るので、リリースを待たずに落ちます。
+
+ローカルでも同じ zip を作れます。タグは要りません。
+
+```powershell
+cargo build --release
+pwsh packaging/package_release.ps1
+```
+
 ---
 
-## 4. `nextfiler.exe` 成果物の確認方法
+## 4. 成果物の確認方法
 
 ### GitHub Releases から確認する
 
 1. リポジトリの **Releases** ページを開く
 2. 対象バージョンのリリースを選択
-3. **Assets** セクションに `nextfiler.exe` が表示されていることを確認
-4. ダウンロードして動作確認を行う
+3. **Assets** セクションに `nextfiler-<タグ>-x64.zip` と `nextfiler.exe` が表示されていることを確認
+4. zip をダウンロードして展開し、`nextfiler.exe` が起動することと、同梱の
+   `config.toml.example` を `config.toml` へコピーすると設定が読まれることを確認する
+
+`nextfiler.exe` 単体を併記しているのは、既に使っている利用者が実行ファイルだけを
+差し替える運用（[インストールと起動](../../user/installation.md#新しい版へ入れ替える)）を
+壊さないためです。
 
 ### Actions のアーティファクトから確認する
 
-リリースワークフロー実行中・実行後に Actions タブから該当ワークフローを開き、**Artifacts** セクションで中間成果物を確認することもできます。
+リリースワークフロー実行中・実行後に Actions タブから該当ワークフローを開き、**Artifacts** セクションで中間成果物を確認することもできます。梱包ステップのログには zip の中身が 1 行ずつ出ます。
 
 ---
 
@@ -173,7 +211,7 @@ git tag v0.2.1
 git push origin v0.2.1
 ```
 
-通常リリースと同様に GitHub Actions が自動起動し、`nextfiler.exe` が Releases に公開されます。
+通常リリースと同様に GitHub Actions が自動起動し、zip と `nextfiler.exe` が Releases に公開されます。
 
 ---
 
@@ -183,15 +221,18 @@ GitHub Actions の使用制限などで自動ビルドが失敗した場合は�
 
 > **前提:** `gh` CLI がインストール済みで `gh auth login` 認証が完了していること。
 
-### ステップ 1: ローカルでリリースビルドを実行
+### ステップ 1: ローカルでリリースビルドと梱包を実行
 
-Windows 環境（PowerShell）でビルドします。
+Windows 環境（PowerShell）でビルドし、ワークフローと同じスクリプトで zip を組みます。
 
 ```powershell
 cargo build --release
+pwsh packaging/package_release.ps1 -Version v0.2.0
 ```
 
-成功すると `target\release\nextfiler.exe` が生成されます。
+成功すると `target\release\nextfiler.exe` と
+`target\release\package\nextfiler-v0.2.0-x64.zip` ができます。`-Version` を省略すると
+`Cargo.toml` の version に `v` を付けたものを使います。
 
 ### ステップ 2: タグが存在しない場合は作成
 
@@ -204,19 +245,20 @@ git push origin v0.2.0
 
 タグがすでにプッシュ済みの場合（Actions が途中失敗した場合など）はこのステップを省略します。
 
-### ステップ 3: GitHub Release を作成して exe をアップロード
+### ステップ 3: GitHub Release を作成して成果物をアップロード
 
 ```bash
 gh release create v0.2.0 \
+  target/release/package/nextfiler-v0.2.0-x64.zip \
   target/release/nextfiler.exe \
   --title "v0.2.0" \
   --notes "リリースノートをここに記載"
 ```
 
-リリースがすでに作成済みで exe のアップロードだけ必要な場合は `upload-files` を使います。
+リリースがすでに作成済みでアップロードだけ必要な場合は `upload` を使います。
 
 ```bash
-gh release upload v0.2.0 target/release/nextfiler.exe
+gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/nextfiler.exe
 ```
 
 ### ステップ 4: 成果物の確認
@@ -225,7 +267,7 @@ gh release upload v0.2.0 target/release/nextfiler.exe
 gh release view v0.2.0
 ```
 
-`nextfiler.exe` が Assets に表示されていれば完了です。
+zip と `nextfiler.exe` が Assets に表示されていれば完了です。
 
 ---
 
@@ -239,6 +281,8 @@ gh release view v0.2.0
 [ ] バージョン更新 PR が main にマージされている
 [ ] タグが v<バージョン番号> 形式で作成・プッシュされている
 [ ] GitHub Actions の release.yml が正常完了している
-[ ] GitHub Releases に nextfiler.exe が添付されている
-[ ] ダウンロードした nextfiler.exe で動作確認が完了している
+[ ] 梱包ステップのログに出た zip の中身に、開発者向けドキュメントが混ざっていない
+[ ] GitHub Releases に nextfiler-<タグ>-x64.zip と nextfiler.exe が添付されている
+[ ] 展開した zip の nextfiler.exe で動作確認が完了している
+[ ] 同梱の config.toml.example を config.toml へコピーすると設定が読まれる
 ```

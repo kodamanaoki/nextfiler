@@ -9,6 +9,9 @@ repository = "https://github.com/kodamanaoki/nextfiler"
 # `tests/publishing_test.rs` で固定している（#1511）。同梱するサードパーティー
 # 製ライブラリーの告知は `THIRD-PARTY-NOTICES.md` にある。
 license = "MIT"
+# `src/bin/gen_third_party_licenses.rs`（リリース告知の生成、#1513）が 2 つ目の bin なので、
+# `cargo run` がどちらを走らせるか決められなくなる。既定は本体のほう。
+default-run = "nextfiler"
 
 [dependencies]
 windows = { version = "0.62.2", features = [

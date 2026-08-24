@@ -26,8 +26,13 @@ NextFiler は、キーボードによる効率的な操作とモダンなユー�
 
 ## 入手する
 
-[Releases ページ](https://github.com/kodamanaoki/nextfiler/releases) から `nextfiler.exe` を
-ダウンロードし、書き込みできるフォルダーへ置いて実行してください。インストール作業は不要です。
+[Releases ページ](https://github.com/kodamanaoki/nextfiler/releases) から
+`nextfiler-<バージョン>-x64.zip` をダウンロードし、書き込みできるフォルダーへ展開して
+`nextfiler.exe` を実行してください。インストール作業は不要です。zip にはユーザーガイド・
+設定ファイルの見本・ライセンス告知が入っています。
+
+実行ファイルを差し替えるだけでよい場合のために、`nextfiler.exe` 単体も同じページに
+置いてあります。
 
 動作環境は Windows 10 / 11 です。
 

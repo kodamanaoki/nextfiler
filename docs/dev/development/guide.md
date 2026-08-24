@@ -34,6 +34,7 @@ cargo build --release     # リリースビルド（target\release\nextfiler.exe
 | `src/infrastructure` | ファイルシステムアクセスや設定保存の具象実装 |
 | `src/presentation` | Win32 API を使用した UI 実装 |
 | `assets/i18n` | 翻訳リソース（Fluent） |
+| `packaging` | リリース zip の同梱物一覧と梱包スクリプト（#1513） |
 | `docs/user` | 利用者向けドキュメント |
 | `docs/dev` | 開発者向けドキュメント（本書を含む） |
 

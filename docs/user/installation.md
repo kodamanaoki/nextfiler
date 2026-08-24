@@ -13,11 +13,24 @@ NextFiler はインストーラーを持ちません。実行ファイルを 1 �
 ## 入手する
 
 [Releases ページ](https://github.com/kodamanaoki/nextfiler/releases) から、最新版の
-`nextfiler.exe` をダウンロードします。
+`nextfiler-<バージョン>-x64.zip` をダウンロードします。
+
+zip には次のものが入っています。
+
+| ファイル | 内容 |
+| --- | --- |
+| `nextfiler.exe` | 本体 |
+| `README.md` | 展開したあと最初に読むもの |
+| `config.toml.example` | 設定ファイルの見本 |
+| `docs\` | このガイド一式 |
+| `LICENSE` / `THIRD-PARTY-NOTICES.md` / `THIRD-PARTY-LICENSES.md` | ライセンスと、同梱している他社製ソフトウェアの告知 |
+
+すでに使っていて実行ファイルだけを差し替えたい場合のために、`nextfiler.exe` 単体も
+同じページに置いてあります。
 
 ## 置き場所を決める
 
-`nextfiler.exe` を好きなフォルダーへ置きます。ただし、**書き込みできるフォルダーを
+zip の中身を、好きなフォルダーへそのまま展開します。ただし、**書き込みできるフォルダーを
 選んでください。**
 
 NextFiler は設定を、実行ファイルと**同じフォルダー**の `config.toml` に保存します。
@@ -29,7 +42,9 @@ NextFiler は設定を、実行ファイルと**同じフォルダー**の `conf
 ```text
 C:\Users\<ユーザー名>\Tools\nextfiler\
     nextfiler.exe
+    config.toml.example  ← 設定を手で書くときの見本
     config.toml          ← 初回起動後にアプリが作ります
+    docs\                ← このガイド一式
 ```
 
 USB メモリーなど持ち運べるドライブに置いても動きます。設定も同じフォルダーに残るので、
@@ -54,9 +69,11 @@ PC 側に残ります**（下記）。持ち運んだ先では接続先の登録
 | `config.toml.invalid` | 設定ファイルが読めなかったとき、その原本を退避したもの |
 | `tags.toml` | ファイルに付けたタグ |
 
-設定を手で書くときの見本として
-[`config.toml.example`](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example)
-がリポジトリにあります。設定できる項目がコメント付きで並んでいます。
+設定を手で書くときの見本として、zip に `config.toml.example` を同梱しています。設定できる
+項目がコメント付きで並んでいるので、`config.toml` という名前でコピーし、変えたい項目だけを
+残してください（すべての項目を書く必要はありません）。同じものは
+[リポジトリ](https://github.com/kodamanaoki/nextfiler/blob/main/config.toml.example)
+にもあります。
 
 `config.toml.bak` と `config.toml.invalid` はアプリが読み込むことはありません。設定を
 失ったときに手で `config.toml` へ戻すためのものです。詳しくは
@@ -106,6 +123,11 @@ enabled = false
 
 NextFiler を終了してから、`nextfiler.exe` を新しいものへ上書きします。`config.toml` は
 そのままにしておけば、設定を引き継げます。
+
+Releases ページには zip と `nextfiler.exe` 単体の両方があります。実行ファイルだけを
+差し替えるなら単体のほうが手軽です。zip から入れ替えるときは、`config.toml` を
+上書きしないよう気をつけてください（zip に `config.toml` は入っていないので、中身を
+そのまま展開しても消えることはありません）。
 
 ## アンインストール
 

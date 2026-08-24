@@ -6,8 +6,9 @@ MIT / Apache-2.0 の告知では済まないもの**——独自条項を持つ�
 求めるもの、そして未解消の非互換——を扱います。
 
 MIT / Apache-2.0 / BSD / ISC / Zlib といった許容的ライセンスは、いずれも「著作権表示と
-許諾表示を複製物に含めること」を求めます。クレートごとの著作権表示を網羅した一覧は
-**機械生成してリリース成果物に同梱する**（#1513）方針で、この文書には載せません。
+許諾表示を複製物に含めること」を求めます。クレートごとの著作権表示を網羅した一覧は、
+リリース zip に同梱する `THIRD-PARTY-LICENSES.md` が**機械生成**します（#1513）。この
+文書には載せません。
 複数のライセンスから選べるもの（`MIT OR Apache-2.0` のような `OR` 表記）は、いずれも
 MIT または Apache-2.0 を選択します。
 
@@ -29,18 +30,18 @@ cargo metadata --format-version 1
 
 | ライセンス | クレート数 | この文書での扱い |
 | --- | ---: | --- |
-| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 403 | 一覧は #1513 で同梱 |
+| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 403 | 一覧は `THIRD-PARTY-LICENSES.md` へ |
 | `Unicode-3.0` | 18 | [全文を掲載](#unicode-30icu4x) |
 | `BSD-3-Clause` 単独 | 5 | [下記](#bsd-3-clause--bsd-2-clause) |
-| `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（#1513 の一覧に含める） |
+| `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-の-whatwg-データ) |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`。[Unicode-3.0](#unicode-30icu4x) の告知も要る |
-| `Apache-2.0 AND ISC` | 1 | `ring`。両方の告知が要る（#1513 の一覧に含める） |
+| `Apache-2.0 AND ISC` | 1 | `ring`。両方の告知が要る（`THIRD-PARTY-LICENSES.md` に載る） |
 | `BSD-2-Clause` 単独 | 1 | `arrayref`。[下記](#bsd-3-clause--bsd-2-clause) |
 | `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`。MIT-0 を選択（告知不要） |
 | `CDLA-Permissive-2.0` | 1 | [全文を掲載](#cdla-permissive-20-webpki-root-certs) |
 | `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
-| `Zlib` 単独 | 1 | `slotmap`。著作権表示のみ（#1513 の一覧に含める） |
+| `Zlib` 単独 | 1 | `slotmap`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
 | `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
 | **合計** | **437** | |
 
@@ -342,5 +343,5 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 上記のほか、`curve25519-dalek` / `ed25519-dalek` / `subtle` / `tiny-skia` /
 `tiny-skia-path`（BSD-3-Clause）と `arrayref`（BSD-2-Clause）が入ります。いずれも
-著作権表示と条項の複製を求める同型の告知で足りるため、著作権者ごとの表示は #1513 の
-機械生成一覧に含めます。
+著作権表示と条項の複製を求める同型の告知で足りるため、著作権者ごとの表示は
+`THIRD-PARTY-LICENSES.md` に載ります。
