@@ -2289,7 +2289,7 @@ async fn ordinary_items_never_reach_the_web_link_endpoints() {
     let probes = vec![
         server
             .mock("GET", "/web_links/12")
-        .match_query(Matcher::Any)
+            .match_query(Matcher::Any)
             .expect(0)
             .create_async()
             .await,
