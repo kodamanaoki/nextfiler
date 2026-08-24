@@ -2369,8 +2369,8 @@ async fn a_missing_id_reports_path_not_found_after_every_kind() {
         .expect_err("どの族にも無い id は失敗するべき");
 
     assert!(
-        matches!(err, crate::domain::error::AppError::PathNotFound(ref id) if id == "404404"),
-        "3 族すべて 404 なら PathNotFound: {err:?}"
+        matches!(err, crate::domain::error::AppError::PathNotFound(ref p) if p == "box://404404"),
+        "3 族すべて 404 なら `box://{{id}}` を載せた PathNotFound: {err:?}"
     );
     for m in mocks {
         m.assert_async().await;

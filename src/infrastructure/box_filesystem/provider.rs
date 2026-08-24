@@ -132,10 +132,14 @@ impl ItemKind {
     }
 
     /// `DELETE` に付けるクエリ。フォルダーだけ配下ごと消す指定が要る。
+    ///
+    /// **ワイルドカードで受けない。** 族を足したときに「配下を持つか」を既定で答えてしまうと、
+    /// 配下を持たない種別へ `recursive=true` を引きずるか、その逆になる。網羅させて、
+    /// 新しい族はここで決めさせる。
     fn delete_query(self) -> &'static str {
         match self {
             ItemKind::Folder => "?recursive=true",
-            _ => "",
+            ItemKind::File | ItemKind::WebLink => "",
         }
     }
 }
@@ -162,8 +166,16 @@ const KINDS_TIMESTAMP: [ItemKind; 2] = [ItemKind::File, ItemKind::Folder];
 /// [`check_box_response`] に通すと Box の生 JSON を載せた `BoxError` になり、「消えた項目」と
 /// 「Box 側の異常」が同じ顔をする。
 ///
+/// 載せるのは裸の id ではなく `box://{id}`。この値は「パスが見つかりません: {message}」として
+/// **利用者にそのまま出る**ので、[`FileItem::path`](crate::domain::file_system::FileItem::path) と
+/// 同じ綴りにする——裸の数字だけでは何を指しているのか読み取れない。
+///
 /// 継続の判定は**残りがあるかどうか**で行う。先頭の族名を決め打ちで書くと（3 族に増える前の形）、
 /// 族を足したときに最後の腕が黙って握り潰される。
+fn item_not_found(id: &str) -> AppError {
+    AppError::PathNotFound(format!("box://{id}"))
+}
+
 async fn try_item_kinds<F, Fut>(
     kinds: &[ItemKind],
     id: &str,
@@ -181,12 +193,12 @@ where
             if !rest.as_slice().is_empty() {
                 continue; // その族には無い → 次の族で試す
             }
-            return Err(AppError::PathNotFound(id.to_string()));
+            return Err(item_not_found(id));
         }
         return check_box_response(resp, context).await;
     }
     // 空の `kinds` を渡されたときの終端。「全族 404」の答えはループの中にある。
-    Err(AppError::PathNotFound(id.to_string()))
+    Err(item_not_found(id))
 }
 
 /// `/folders/{id}` → `/files/{id}` → `/web_links/{id}` の順に試して `BoxEntry` を返す。
