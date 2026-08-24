@@ -1,0 +1,573 @@
+//! ISO イメージの中の UDF 名前空間（#1856）。
+//!
+//! `hadris-udf` に任せるのは**ボリュームを開くところまで**——ボリューム認識シーケンス
+//! （VRS）から Anchor Volume Descriptor Pointer、ボリューム記述子列、File Set Descriptor
+//! までの解決と、記述子の型・タグ検証・FID の切り出し。ディレクトリの走査と ICB の
+//! 読み取りはここで持つ。
+//!
+//! **クレートの一覧（`UdfDir` / `read_file`）に乗らないのは 3 つの理由による。**
+//!
+//! 1. `UdfDirEntry` は更新日時を持たない。ISO 9660 側は日時を出しているので、そのまま
+//!    乗ると `ISO 9660 + UDF` の ISO で日付列が消える。
+//! 2. 先頭だけを読む口が無い（`read_file` は全量）。[`ArchiveProvider::read_entry_bounded`]
+//!    の契約——「上限を超える分は展開しない」（#1091）——を満たせない。
+//! 3. `hadris_udf::dir::decode_filename` は CS0 圧縮 ID 16（UTF-16BE）を 1 コードユニット
+//!    ずつ `char::from_u32` に掛けるので、**サロゲートペアが黙って落ちる**
+//!    （`emoji-😀.txt` が `emoji-.txt` になるのを実測）。生バイトは `UdfDirEntry` に
+//!    残らないため、クレートの一覧に乗る限り外からは直せない。
+//!
+//! いずれも **ICB を自分で 1 回読めば同時に解ける**。クレート側の一覧は名前を返すためだけに
+//! 子の ICB を読み直す（`hadris_udf` の Known Limitations に「one extra seek per file」と
+//! ある）ので、自前で走査するほうが読みの回数はむしろ減る。
+//!
+//! [`ArchiveProvider::read_entry_bounded`]: crate::domain::archive_provider::ArchiveProvider::read_entry_bounded
+
+// `hadris-udf` のオンディスク構造体は `bytemuck::Pod` で、読み出した生バイトを
+// そのまま数値として解釈する（クレート内部の `into_native` も `to_le()` = リトル
+// エンディアンでの恒等変換に頼っている）。ビッグエンディアン環境では黙って別の値を
+// 読むので、静かに壊れるより先にビルドを止める。NextFiler の対象は x86_64 と ARM64。
+#[cfg(target_endian = "big")]
+compile_error!("UDF のオンディスク構造体はリトルエンディアン前提で読んでいる");
+
+use crate::domain::error::AppError;
+use hadris_udf::descriptor::{
+    DescriptorTag, LongAllocationDescriptor, ShortAllocationDescriptor, TagIdentifier,
+};
+use hadris_udf::dir::{FileCharacteristics, FileIdentifierDescriptor};
+use hadris_udf::file::{AllocationType, ExtendedFileEntry, FileEntry};
+use hadris_udf::{SECTOR_SIZE, UdfTimestamp, UdfVolume};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::SystemTime;
+
+/// エントリ 1 件を指す ICB。UDF ではディレクトリもファイルもこれで指され、
+/// **同一性もこれが持つ**（走査で同じディレクトリへ戻ったかの判定に使う）。
+pub(super) type IcbRef = LongAllocationDescriptor;
+
+/// 走査で得たエントリ 1 件。
+pub(super) struct UdfEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub last_modified: Option<SystemTime>,
+    /// このエントリ自身の ICB。ディレクトリなら次の走査の入口、ファイルなら
+    /// 読み取りの入口になる。
+    pub icb: IcbRef,
+}
+
+/// 開いた UDF ボリューム。
+pub(super) struct UdfView {
+    /// `UdfVolume` から取り戻したイメージ本体。走査も読み取りもこの 1 本で行う。
+    file: RefCell<File>,
+    /// パーティションの開始セクター。論理ブロック番号はここからの相対。
+    partition_start: u32,
+    /// ルートディレクトリの ICB。
+    root: IcbRef,
+    /// イメージの全長。**改竄された長さで確保しない**ための上界（#1091 と同じ趣旨）。
+    image_len: u64,
+}
+
+impl UdfView {
+    /// UDF として開く。UDF を持たない ISO では `Err` になる——`parse_vrs` が LBA 16 から
+    /// 16 セクターだけを走査して `BEA01` / `NSR0x` / `TEA01` を探すので、空振りは安い。
+    pub(super) fn open(archive_path: &Path) -> Result<Self, AppError> {
+        let volume = UdfVolume::open(File::open(archive_path).map_err(AppError::Io)?)
+            .map_err(|e| AppError::ArchiveError(format!("udf: {e:?}").into()))?;
+        let partition_start = volume.info().partition_start;
+
+        // ルートの ICB はクレートが公開していない。ECMA-167 4/14.4.3 で、ディレクトリの
+        // 先頭 FID は親を指す `PARENT` エントリであり、**ルートのそれはルート自身を指す**。
+        // ここだけクレートの一覧を借りて、その ICB を取る。
+        let root = volume
+            .root_dir()
+            .map_err(|e| AppError::ArchiveError(format!("udf root: {e:?}").into()))?
+            .all_entries()
+            .find(|entry| entry.is_parent())
+            .map(|entry| entry.icb)
+            .ok_or_else(|| {
+                AppError::ArchiveError("udf root: the root directory has no parent FID".into())
+            })?;
+
+        let mut file = volume.into_inner();
+        let image_len = file.seek(SeekFrom::End(0)).map_err(AppError::Io)?;
+
+        Ok(Self {
+            file: RefCell::new(file),
+            partition_start,
+            root,
+            image_len,
+        })
+    }
+
+    /// ルートディレクトリ。
+    pub(super) fn root(&self) -> IcbRef {
+        self.root
+    }
+
+    /// ディレクトリ直下のエントリを、記録順のまま返す。
+    ///
+    /// `PARENT`（`..`）と `DELETED` の FID は落とす。名前は CS0 を[自前で復号](decode_cs0)する。
+    pub(super) fn read_dir(&self, dir: &IcbRef) -> Result<Vec<UdfEntry>, AppError> {
+        let icb = self.read_icb(dir)?;
+        if !icb.is_dir {
+            return Err(AppError::ArchiveError("udf: not a directory".into()));
+        }
+        // ディレクトリ本体は全量が要る。`information_length` は改竄されうるので、
+        // 確保の上界はイメージ長で抑える（[`Self::read_bytes`] が行う）。
+        let fid_data = self.read_bytes(&icb, icb.size)?;
+
+        visible_fids(&fid_data)
+            .into_iter()
+            .map(|(name, icb)| {
+                // 種別・サイズ・更新日時は FID ではなく子の ICB にある。
+                let child = self.read_icb(&icb)?;
+                Ok(UdfEntry {
+                    name,
+                    is_dir: child.is_dir,
+                    size: child.size,
+                    last_modified: child.last_modified,
+                    icb,
+                })
+            })
+            .collect()
+    }
+
+    /// エントリ内容を読む。`limit` が `Some` なら**先頭 `limit` バイトまでしか
+    /// 確保も読み取りもしない**。
+    pub(super) fn read_file(
+        &self,
+        entry_icb: &IcbRef,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, AppError> {
+        let icb = self.read_icb(entry_icb)?;
+        if icb.is_dir {
+            return Err(AppError::ArchiveError(
+                "udf: a directory cannot be read as a file".into(),
+            ));
+        }
+        self.read_bytes(&icb, limit.unwrap_or(icb.size))
+    }
+
+    /// ICB（File Entry / Extended File Entry）を 1 セクター読んで、必要な値を取り出す。
+    fn read_icb(&self, icb: &IcbRef) -> Result<Icb, AppError> {
+        let block = icb.logical_block_num;
+        let sector = self.partition_start as u64 + block as u64;
+        let mut buffer = vec![0u8; SECTOR_SIZE];
+        self.read_exact_at(sector * SECTOR_SIZE as u64, &mut buffer)?;
+
+        let tag = read_tag(&buffer);
+        let identifier = tag.identifier();
+        // `validate` の第 1 引数は「期待するタグ」。ICB として**受け入れる種類は 2 つ**
+        // あるので、ここでは識別子そのものを渡して残りの検査（チェックサム・版・予約
+        // バイト・記録位置）だけを効かせ、種類の判別は下の `match` で行う。
+        tag.validate(identifier, block)
+            .map_err(|e| AppError::ArchiveError(format!("udf icb: {e:?}").into()))?;
+        // CRC も見る。クレートの `validate_bytes` が同じ順で行っているが、そちらは
+        // `pub(crate)` なので届かない。
+        if tag.descriptor_crc_length > 0 && !tag.verify_crc(&buffer[DescriptorTag::SIZE..]) {
+            return Err(AppError::ArchiveError(
+                "udf icb: descriptor CRC mismatch".into(),
+            ));
+        }
+
+        let (size, is_dir, allocation_type, alloc_offset, alloc_length, modified) = match identifier
+        {
+            TagIdentifier::FileEntry => {
+                let fe = bytemuck::pod_read_unaligned::<FileEntry>(&buffer[..FileEntry::BASE_SIZE]);
+                (
+                    fe.size(),
+                    fe.is_directory(),
+                    fe.allocation_type(),
+                    FileEntry::BASE_SIZE + fe.extended_attributes_length as usize,
+                    fe.allocation_descriptors_length as usize,
+                    fe.modification_time,
+                )
+            }
+            TagIdentifier::ExtendedFileEntry => {
+                let fe = bytemuck::pod_read_unaligned::<ExtendedFileEntry>(
+                    &buffer[..ExtendedFileEntry::BASE_SIZE],
+                );
+                (
+                    fe.size(),
+                    fe.is_directory(),
+                    fe.allocation_type(),
+                    ExtendedFileEntry::BASE_SIZE + fe.extended_attributes_length as usize,
+                    fe.allocation_descriptors_length as usize,
+                    fe.modification_time,
+                )
+            }
+            other => {
+                return Err(AppError::ArchiveError(
+                    format!("udf icb: unexpected descriptor tag {other:?}").into(),
+                ));
+            }
+        };
+
+        // `extended_attributes_length` / `allocation_descriptors_length` はどちらも
+        // オンディスクの u32 なので、壊れたイメージはセクターの外を指せる。
+        let end = alloc_offset
+            .checked_add(alloc_length)
+            .filter(|end| *end <= buffer.len())
+            .ok_or_else(|| {
+                AppError::ArchiveError(
+                    "udf icb: allocation descriptors point outside the sector".into(),
+                )
+            })?;
+
+        Ok(Icb {
+            is_dir,
+            size,
+            last_modified: timestamp_to_system_time(&modified),
+            allocation_type,
+            allocation: buffer[alloc_offset..end].to_vec(),
+        })
+    }
+
+    /// ICB の割り当て記述子を辿って、先頭 `limit` バイトまでを読む。
+    ///
+    /// 確保するのは `min(申告サイズ, limit, イメージ長)` ぶんだけなので、`information_length`
+    /// が嘘でも過大な確保にならない（ISO 9660 側の `read_entry_prefix` と同じ考え方）。
+    fn read_bytes(&self, icb: &Icb, limit: u64) -> Result<Vec<u8>, AppError> {
+        let wanted = icb.size.min(limit).min(self.image_len);
+        let wanted = usize::try_from(wanted)
+            .map_err(|_| AppError::ArchiveError("udf entry does not fit in memory".into()))?;
+        let mut out = Vec::with_capacity(wanted);
+
+        match icb.allocation_type {
+            // 中身が ICB セクターの中に直接入っている（小さなファイル・空ディレクトリ）。
+            AllocationType::Embedded => {
+                let take = icb.allocation.len().min(wanted);
+                out.extend_from_slice(&icb.allocation[..take]);
+            }
+            AllocationType::Short => {
+                for chunk in icb.allocation.chunks(SHORT_AD_SIZE) {
+                    if out.len() >= wanted || chunk.len() < SHORT_AD_SIZE {
+                        break;
+                    }
+                    let ad = bytemuck::pod_read_unaligned::<ShortAllocationDescriptor>(chunk);
+                    if ad.length() == 0 {
+                        break;
+                    }
+                    self.read_extent(ad.extent_position, ad.length(), wanted, &mut out)?;
+                }
+            }
+            AllocationType::Long => {
+                for chunk in icb.allocation.chunks(LONG_AD_SIZE) {
+                    if out.len() >= wanted || chunk.len() < LONG_AD_SIZE {
+                        break;
+                    }
+                    let ad = bytemuck::pod_read_unaligned::<LongAllocationDescriptor>(chunk);
+                    if ad.length() == 0 {
+                        break;
+                    }
+                    self.read_extent(ad.logical_block_num, ad.length(), wanted, &mut out)?;
+                }
+            }
+            AllocationType::Extended => {
+                return Err(AppError::ArchiveError(
+                    "udf: extended allocation descriptors are not supported".into(),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// extent 1 つから、`wanted` に届くまでの分だけを `out` へ足す。
+    fn read_extent(
+        &self,
+        block: u32,
+        length: u32,
+        wanted: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AppError> {
+        let take = (length as usize).min(wanted - out.len());
+        let at = (self.partition_start as u64 + block as u64) * SECTOR_SIZE as u64;
+        let start = out.len();
+        out.resize(start + take, 0);
+        self.read_exact_at(at, &mut out[start..])?;
+        Ok(())
+    }
+
+    /// イメージの `at` から `buffer` を埋める。イメージの外へ出る要求は先に弾く
+    /// ——`read_exact` に任せると、壊れたイメージでも確保だけは済んでしまう。
+    fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> Result<(), AppError> {
+        if at.saturating_add(buffer.len() as u64) > self.image_len {
+            return Err(AppError::ArchiveError(
+                "udf: read past the end of the image".into(),
+            ));
+        }
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(at)).map_err(AppError::Io)?;
+        file.read_exact(buffer).map_err(AppError::Io)
+    }
+}
+
+/// ICB から取り出した、走査と読み取りに要る値。
+struct Icb {
+    is_dir: bool,
+    size: u64,
+    last_modified: Option<SystemTime>,
+    allocation_type: AllocationType,
+    /// 割り当て記述子の並び（ICB セクターから切り出した写し）。
+    allocation: Vec<u8>,
+}
+
+/// File Identifier Descriptor の並びから「一覧に載せる項目」を取り出す。
+///
+/// **I/O をしない**——落とすものをテストから直接見られるようにするため。落とすのは 3 種類:
+///
+/// - `PARENT`（`..`）。実イメージでは名前の長さが 0 だが、**名前が空かどうかで代用しない**
+///   ——それだと親を落としているのが「親だから」ではなく「たまたま空だから」になる。
+/// - `DELETED`。マスタリング済みのイメージには現れないが、パケットライトされた UDF には
+///   残る。名前は普通に入っているので、ここで落とさないと消したはずの項目が一覧に出る。
+/// - 名前を復号できなかったもの（未知の CS0 圧縮 ID）。表示にも照合にも使えない。
+fn visible_fids(fid_data: &[u8]) -> Vec<(String, IcbRef)> {
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset + FileIdentifierDescriptor::BASE_SIZE <= fid_data.len() {
+        let Ok((fid, variable)) = FileIdentifierDescriptor::from_bytes(&fid_data[offset..]) else {
+            // タグが壊れていたら、その先は並びとして信用できない。
+            break;
+        };
+        offset += fid.total_size();
+
+        let characteristics = FileCharacteristics::from_bits_truncate(fid.file_characteristics);
+        if characteristics.intersects(FileCharacteristics::PARENT | FileCharacteristics::DELETED) {
+            continue;
+        }
+
+        let name_start = fid.implementation_use_length as usize;
+        let name_end = name_start + fid.file_identifier_length as usize;
+        if name_end > variable.len() {
+            continue;
+        }
+        let name = decode_cs0(&variable[name_start..name_end]);
+        if name.is_empty() {
+            continue;
+        }
+        entries.push((name, fid.icb));
+    }
+    entries
+}
+
+/// Short Allocation Descriptor のオンディスク長（ECMA-167 4/14.14.1）。
+const SHORT_AD_SIZE: usize = 8;
+/// Long Allocation Descriptor のオンディスク長（ECMA-167 4/14.14.2）。
+const LONG_AD_SIZE: usize = 16;
+
+/// 記述子タグ（先頭 16 バイト）を読む。
+///
+/// クレートの `DescriptorTag::from_disk_bytes` は `pub(crate)` なので、同じ並びを
+/// ここで組み立てる。検査そのもの（[`DescriptorTag::validate`]）はクレートの実装を使う。
+fn read_tag(buffer: &[u8]) -> DescriptorTag {
+    DescriptorTag {
+        tag_identifier: u16::from_le_bytes([buffer[0], buffer[1]]),
+        descriptor_version: u16::from_le_bytes([buffer[2], buffer[3]]),
+        tag_checksum: buffer[4],
+        reserved: buffer[5],
+        tag_serial_number: u16::from_le_bytes([buffer[6], buffer[7]]),
+        descriptor_crc: u16::from_le_bytes([buffer[8], buffer[9]]),
+        descriptor_crc_length: u16::from_le_bytes([buffer[10], buffer[11]]),
+        tag_location: u32::from_le_bytes([buffer[12], buffer[13], buffer[14], buffer[15]]),
+    }
+}
+
+/// OSTA CS0（圧縮 Unicode）で書かれた名前を復号する。
+///
+/// 先頭 1 バイトが圧縮 ID で、`8` は 1 バイト = 1 コードポイント（U+0000–U+00FF）、
+/// `16` は **UTF-16BE**。16 のときに 1 コードユニットずつ `char` へ変換すると
+/// **サロゲートペアが落ちる**——`hadris_udf::dir::decode_filename` がそうなっていて、
+/// `emoji-😀.txt` が `emoji-.txt` になる。コードユニットを集めてから
+/// `String::from_utf16_lossy` に掛ければペアが組める。
+fn decode_cs0(data: &[u8]) -> String {
+    let Some((&compression_id, content)) = data.split_first() else {
+        return String::new();
+    };
+    match compression_id {
+        8 => content.iter().map(|byte| char::from(*byte)).collect(),
+        16 => {
+            let units: Vec<u16> = content
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        // 未知の圧縮 ID。名前として使える保証が無いので空にする（呼び出し側が落とす）。
+        _ => String::new(),
+    }
+}
+
+/// UDF のタイムスタンプ（ECMA-167 1/7.3）を `SystemTime` にする。
+///
+/// 記録されている年月日時分秒は `timezone_offset()`（UTC からの**分**）が指す時刻帯での
+/// 値。オフセットが記録されていない（type = agreement / reserved）ときは UTC として
+/// 読む——**日時を捨てるより、時刻帯だけずれる可能性を採る**。ISO 9660 側も
+/// オフセット付きの現地時刻として同じように扱っている。
+fn timestamp_to_system_time(timestamp: &UdfTimestamp) -> Option<SystemTime> {
+    use chrono::{FixedOffset, TimeZone};
+
+    if !timestamp.is_valid() {
+        return None;
+    }
+    let offset_minutes = timestamp.timezone_offset().unwrap_or(0);
+    let tz = FixedOffset::east_opt(offset_minutes as i32 * 60)?;
+    let datetime = tz
+        .with_ymd_and_hms(
+            timestamp.year as i32,
+            timestamp.month as u32,
+            timestamp.day as u32,
+            timestamp.hour as u32,
+            timestamp.minute as u32,
+            timestamp.second as u32,
+        )
+        .single()?;
+    Some(SystemTime::from(datetime.with_timezone(&chrono::Utc)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FID を 1 件組み立てる。`from_bytes` はタグ識別子しか見ない（チェックサムや CRC は
+    /// 見ない）ので、識別子と可変長部の辻褄だけ合わせればよい。
+    fn build_fid(name: Option<&[u8]>, characteristics: u8, block: u32) -> Vec<u8> {
+        let name = name.unwrap_or(&[]);
+        let mut bytes = vec![0u8; FileIdentifierDescriptor::BASE_SIZE];
+        // タグ識別子 257 = File Identifier Descriptor
+        bytes[0..2].copy_from_slice(&257u16.to_le_bytes());
+        bytes[16..18].copy_from_slice(&1u16.to_le_bytes()); // file version number
+        bytes[18] = characteristics;
+        bytes[19] = u8::try_from(name.len()).expect("テストの名前は 255 バイト以下");
+        // ICB: extent_length(4) / logical_block_num(4) / partition_ref_num(2) / impl_use(6)
+        bytes[20..24].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
+        bytes[24..28].copy_from_slice(&block.to_le_bytes());
+        // implementation use length は 0 のまま
+        bytes.extend_from_slice(name);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    /// CS0 圧縮 ID 8 の名前バイト列。
+    fn cs0_ascii(name: &str) -> Vec<u8> {
+        let mut bytes = vec![8u8];
+        bytes.extend_from_slice(name.as_bytes());
+        bytes
+    }
+
+    /// 一覧に載せるのは普通の項目だけ。
+    ///
+    /// **`PARENT` と `DELETED` にはどちらも名前を入れてある**——実イメージの親 FID は
+    /// 名前の長さが 0 なので、名前を空にすると「空だから落ちた」のか「親だから落ちた」のか
+    /// 区別できず、フラグの検査を外す変異が素通りする。
+    #[test]
+    fn fids_drop_parent_deleted_and_undecodable_names() {
+        let mut data = Vec::new();
+        data.extend(build_fid(Some(&cs0_ascii("..")), 0x08, 2)); // PARENT
+        data.extend(build_fid(Some(&cs0_ascii("gone.txt")), 0x04, 3)); // DELETED
+        data.extend(build_fid(Some(&[7u8, b'x']), 0x00, 4)); // 未知の圧縮 ID
+        data.extend(build_fid(Some(&cs0_ascii("keep.txt")), 0x00, 5));
+        data.extend(build_fid(Some(&cs0_ascii("dir")), 0x02, 6)); // DIRECTORY は残す
+
+        let visible = visible_fids(&data);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|(name, icb)| (name.as_str(), icb.logical_block_num))
+                .collect::<Vec<_>>(),
+            vec![("keep.txt", 5), ("dir", 6)]
+        );
+    }
+
+    /// 壊れた FID に当たったらその先は読まない（並びとして信用できない）。
+    #[test]
+    fn fids_stop_at_a_broken_descriptor() {
+        let mut data = build_fid(Some(&cs0_ascii("first.txt")), 0x00, 5);
+        let broken_at = data.len();
+        data.extend(build_fid(Some(&cs0_ascii("second.txt")), 0x00, 6));
+        // タグ識別子を FID 以外にする
+        data[broken_at..broken_at + 2].copy_from_slice(&261u16.to_le_bytes());
+
+        let visible = visible_fids(&data);
+        assert_eq!(visible.len(), 1, "壊れた FID の先まで読んでいる");
+        assert_eq!(visible[0].0, "first.txt");
+    }
+
+    /// 圧縮 ID 8 は 1 バイト = 1 コードポイント。
+    #[test]
+    fn cs0_decodes_eight_bit_names() {
+        assert_eq!(decode_cs0(&[8, b'h', b'i']), "hi");
+        // U+00E9（é）は 8 ビットの範囲に入る。
+        assert_eq!(decode_cs0(&[8, b'c', 0xE9]), "cé");
+    }
+
+    /// 圧縮 ID 16 は UTF-16BE。**サロゲートペアが組めること**がここの主眼で、
+    /// 1 コードユニットずつ `char::from_u32` に掛ける実装（クレート側）だと落ちる。
+    #[test]
+    fn cs0_decodes_surrogate_pairs() {
+        let mut data = vec![16u8];
+        for unit in "あ😀".encode_utf16() {
+            data.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_cs0(&data), "あ😀");
+    }
+
+    /// 空の名前と未知の圧縮 ID は空文字列。呼び出し側が落とす。
+    #[test]
+    fn cs0_rejects_unknown_compression() {
+        assert_eq!(decode_cs0(&[]), "");
+        assert_eq!(decode_cs0(&[7, b'x']), "");
+    }
+
+    /// 時刻帯の適用。UTC 記録（type = 0 / offset = 0）と現地時刻記録の両方を見る。
+    #[test]
+    fn timestamps_apply_the_recorded_offset() {
+        let base = UdfTimestamp {
+            type_and_tz: 0,
+            year: 2026,
+            month: 8,
+            day: 24,
+            hour: 11,
+            minute: 49,
+            second: 39,
+            centiseconds: 0,
+            hundreds_of_microseconds: 0,
+            microseconds: 0,
+        };
+        let utc = timestamp_to_system_time(&base).expect("UTC 記録を読める");
+
+        // type = 1（現地時刻）、offset = +540 分（JST）。同じ瞬間を指すには
+        // 記録上の時刻が 9 時間進んでいる必要がある。
+        let local = UdfTimestamp {
+            type_and_tz: (1 << 12) | 540,
+            hour: 20,
+            ..base
+        };
+        assert_eq!(
+            timestamp_to_system_time(&local).expect("現地時刻記録を読める"),
+            utc,
+            "オフセットを適用していないと 9 時間ずれる"
+        );
+    }
+
+    /// ありえない日付は落とす（`chrono` の変換が失敗する前に弾く）。
+    #[test]
+    fn invalid_timestamps_are_dropped() {
+        let broken = UdfTimestamp {
+            type_and_tz: 0,
+            year: 2026,
+            month: 13,
+            day: 40,
+            hour: 25,
+            minute: 0,
+            second: 0,
+            centiseconds: 0,
+            hundreds_of_microseconds: 0,
+            microseconds: 0,
+        };
+        assert!(timestamp_to_system_time(&broken).is_none());
+    }
+}

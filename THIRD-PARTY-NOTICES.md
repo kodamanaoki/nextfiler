@@ -16,8 +16,8 @@ MIT または Apache-2.0 を選択します。
 
 ## 依存の全体像
 
-2026-08-23 時点、ビルドに入るランタイム依存（`dev-dependencies` と
-`build-dependencies` を除いた通常依存）は 437 クレートです。次のコマンドで数え直せます。
+2026-08-24 時点、ビルドに入るランタイム依存（`dev-dependencies` と
+`build-dependencies` を除いた通常依存）は 438 クレートです。次のコマンドで数え直せます。
 
 ```bash
 cargo metadata --format-version 1
@@ -30,7 +30,7 @@ cargo metadata --format-version 1
 
 | ライセンス | クレート数 | この文書での扱い |
 | --- | ---: | --- |
-| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 403 | 一覧は `THIRD-PARTY-LICENSES.md` へ |
+| **MIT または Apache-2.0 を選べるもの**（単独および `OR` 組み合わせ） | 404 | 一覧は `THIRD-PARTY-LICENSES.md` へ |
 | `Unicode-3.0` | 18 | [全文を掲載](#unicode-30icu4x) |
 | `BSD-3-Clause` 単独 | 5 | [下記](#bsd-3-clause--bsd-2-clause) |
 | `ISC` 単独 | 2 | `rustls-webpki` / `untrusted`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
@@ -43,9 +43,9 @@ cargo metadata --format-version 1
 | `MPL-2.0` | 1 | [下記](#mpl-20-option-ext) |
 | `Zlib` 単独 | 1 | `slotmap`。著作権表示のみ（`THIRD-PARTY-LICENSES.md` に載る） |
 | `bzip2-1.0.6` | 1 | [全文を掲載](#bzip2-106-libbz2-rs-sys) |
-| **合計** | **437** | |
+| **合計** | **438** | |
 
-1 行目に畳んだ 403 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
+1 行目に畳んだ 404 クレートには、`OR` の選択肢に**コピーレフトを含むもの**が混ざって
 います——`self_cell`（`Apache-2.0 OR GPL-2.0-only`）と `r-efi`
 （`MIT OR Apache-2.0 OR LGPL-2.1-or-later`）で、いずれも許容的なほうを選ぶため義務は
 生じません。**選択肢が無いコピーレフトは 1 件もありません**。
