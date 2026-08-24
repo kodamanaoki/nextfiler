@@ -146,6 +146,16 @@ foreach ($item in $manifest) {
     }
 }
 
+# 2 つのもとが同じ場所へ着地していないこと。**後から詰めたほうが前を上書きする**のに、
+# 下の突き合わせは包含で見るので（同じ文字列が 2 つあっても「入っている」）気付けない。
+# contents.txt に宣言した同梱物が黙ってリリースから消える形なので、ここで落とす。
+# 展開後の一覧で見るのは、`docs/user/ -> docs/` のようなディレクトリの中身と、
+# 直接指定したファイルがぶつかる場合も同じ事故になるため。
+$collisions = @($expected | Group-Object | Where-Object { $_.Count -gt 1 })
+if ($collisions.Count -gt 0) {
+    throw "zip 内の同じ場所へ 2 つ以上のもとが着地する: $(($collisions | ForEach-Object { $_.Name }) -join ', ')"
+}
+
 # --- サードパーティーのライセンス告知を生成 -------------------------------------
 
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'

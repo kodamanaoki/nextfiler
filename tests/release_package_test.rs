@@ -84,21 +84,41 @@ fn manifest() -> Vec<Entry> {
     entries
 }
 
-/// zip の中身（zip 内ルートからの相対、`/` 区切り）。
-fn zip_layout() -> BTreeSet<String> {
-    let mut layout = BTreeSet::new();
+/// zip の中身（zip 内ルートからの相対、`/` 区切り）。**畳まずに**着地順で返す。
+///
+/// 集合にしてから見ると、2 つのもとが同じ場所へ着地しても 1 件に畳まれて気付けない。
+/// 重複そのものを見たい検査があるので、畳むのは呼ぶ側の仕事にしてある。
+fn zip_destinations() -> Vec<String> {
+    let mut destinations = Vec::new();
     for entry in manifest() {
         if entry.from.ends_with('/') {
             let source = common::repo_root().join(entry.from.trim_end_matches('/'));
             let prefix = entry.to.trim_end_matches('/');
             for file in files_under(&source) {
-                layout.insert(format!("{prefix}/{file}"));
+                destinations.push(format!("{prefix}/{file}"));
             }
         } else {
-            layout.insert(entry.to.clone());
+            destinations.push(entry.to.clone());
         }
     }
-    layout
+    destinations
+}
+
+/// zip の中身（zip 内ルートからの相対、`/` 区切り）。
+fn zip_layout() -> BTreeSet<String> {
+    zip_destinations().into_iter().collect()
+}
+
+/// 2 回以上現れる着地点。名前順・重複なしで返す。
+fn collisions(destinations: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut twice = BTreeSet::new();
+    for path in destinations {
+        if !seen.insert(path.clone()) {
+            twice.insert(path.clone());
+        }
+    }
+    twice.into_iter().collect()
 }
 
 /// ディレクトリ以下のファイルを、そのディレクトリからの相対（`/` 区切り）で集める。
@@ -152,6 +172,44 @@ fn every_source_in_the_manifest_exists() {
             );
         }
     }
+}
+
+/// 2 つのもとが zip の同じ場所へ着地しないこと。
+///
+/// 着地が衝突すると**後から詰めたほうが前を上書きする**。それでも梱包スクリプトの
+/// 突き合わせは包含で見るので（同じ文字列が 2 つあっても「入っている」）通り、
+/// [`zip_layout`] も集合なので畳んで通る——**contents.txt に宣言した同梱物が、
+/// リリースから黙って消える**（PR#1851 レビュー P2）。
+#[test]
+fn no_two_sources_land_on_the_same_path() {
+    let destinations = zip_destinations();
+    let found = collisions(&destinations);
+    assert!(
+        found.is_empty(),
+        "zip 内の同じ場所へ 2 つ以上のもとが着地する: {found:?}（contents.txt）"
+    );
+    assert!(
+        destinations.len() > 5,
+        "着地点が {} 件しか無い。走査が空回りしている",
+        destinations.len()
+    );
+}
+
+/// 衝突の検出そのものが働くこと。
+///
+/// 上の検査は「衝突が無い」ことしか言わないので、検出器が壊れても緑のままになる。
+#[test]
+fn collisions_are_actually_detected() {
+    let same = vec![
+        "LICENSE".to_string(),
+        "docs/README.md".to_string(),
+        "LICENSE".to_string(),
+    ];
+    assert_eq!(collisions(&same), vec!["LICENSE".to_string()]);
+    assert!(collisions(&["a".to_string(), "b".to_string()]).is_empty());
+    // 3 回現れても 1 件として挙げる（同じ名前を何度も出さない）。
+    let thrice = vec!["x".to_string(), "x".to_string(), "x".to_string()];
+    assert_eq!(collisions(&thrice), vec!["x".to_string()]);
 }
 
 /// 開発者向けのものを、**もとの側で**同梱物にできないこと。
