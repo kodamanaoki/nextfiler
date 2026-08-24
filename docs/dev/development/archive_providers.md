@@ -296,8 +296,12 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   この 2 層のためで、テストは**エスケープ欄の埋め方だけを変えた 2 つの ISO** で同じ姿に
   なることを見る。
 
-  なお UDF だけを持つ（Joliet も Rock Ridge も無い）ISO は `hadris-iso` が UDF を読めない
-  ため 8.3 のままになる。
+  なお `hadris-iso` に UDF の読み取りは無い（#1856）。**分かれ目は ISO 9660 の名前空間が
+  在るかどうか**で、症状は構成によって 2 通りになる。ISO 9660 + UDF（Joliet 無し）は開けるが、
+  長い名前は UDF の側にしか無いので 8.3 のまま出る。**UDF だけの ISO は開くことすらできない**
+  ——`VolumeDescriptorList::parse` は LBA 16 に `CD001` を要求するのに対し、UDF の
+  ボリューム認識シーケンスはそこに `BEA01` を置くため、`IsoImage::open` が `InvalidData` で
+  落ちて一覧そのものが出ない。実測と再現手順は #1856 に置いた。
 
 ### LzhArchiveProvider
 
