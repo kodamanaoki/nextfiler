@@ -1569,9 +1569,20 @@ fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
 
 /// フォルダーの JSON 本文を組み立てる（一覧・メタデータの応答用）。
 fn gd_folder(id: &str, name: &str) -> String {
+    gd_folder_at(id, name, "2001-02-03T04:05:06Z")
+}
+
+/// [`gd_folder`] の更新日時を指定する版。器ごとに別の値を持たせて、**どの器へどの日時が
+/// 渡ったか**まで測るのに使う（#1854）。
+fn gd_folder_at(id: &str, name: &str, modified: &str) -> String {
     format!(
-        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","modifiedTime":"2001-02-03T04:05:06Z"}}"#
+        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","modifiedTime":"{modified}"}}"#
     )
+}
+
+/// UNIX epoch からの秒で [`std::time::SystemTime`] を作る。
+fn gd_time(secs: u64) -> std::time::SystemTime {
+    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
 }
 
 /// `parent_id` 直下の列挙（`pageSize=1000`）。衝突検出の name フィルター（`pageSize=1`）とは
@@ -1705,6 +1716,132 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
     list_sub.assert();
     copy_memo.assert();
     copy_deep.assert();
+}
+
+/// **再現した器の `(実 id, 出所の更新日時)` をジョブ層へ返す**（#1854）。
+///
+/// 器の実 id を知っているのは `create_dir` を撃った FS 自身だけで、ジョブ層が転送前に採る
+/// 相対セグメント列（`transfer_timestamps::collect_source_dir_times`）からは指せない
+/// ——`gdrive://{親}/{名前}` は無効な id になる。だから前走査の関門
+/// （`dest_addressable_by_path`）は Google Drive では偽で、**そちらの経路は最初から走らない**。
+///
+/// **`PATCH /files/200` に `.expect(0)` を置くのが要点**——ここで FS が自分で書き戻すと、設定
+/// `preserve_dir_timestamps` が OFF でもフォルダーの日時が戻る経路が 1 つだけできる。返すのは
+/// 事実だけで、使うかどうかはジョブ層が決める。
+///
+/// 親（`200`）と子（`201`）に**別々の日時**を持たせるのは、1 つの値を全部の器へ配ってしまう
+/// 実装が緑のまま通らないようにするため。並びは**親が先**（`apply_modified` が逆順に適用する）。
+#[test]
+fn copy_items_partial_reports_the_reproduced_folders_with_their_source_times() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    // 器の日時は FS が自分で書き戻さない（ジョブ層が設定を見て決める）。
+    let no_patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/20[01]$".to_string()))
+        .expect(0)
+        .create();
+
+    let root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let sub = gd_create_dir(&mut server, "sub", "200", "201");
+    let _list_root = gd_children(
+        &mut server,
+        "10",
+        &gd_folder_at("22", "sub", "2005-06-07T08:09:10Z"),
+    );
+    let _list_sub = gd_children(&mut server, "22", "");
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    let (outcome, result) = fs.copy_items_partial(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+    result.expect("フォルダーのコピーが成功すること");
+
+    assert_eq!(
+        outcome.reproduced_dir_times,
+        vec![
+            // 親が先。`create_dir` が返した実 id（裸 id）で指す。
+            (PathBuf::from("200"), gd_time(981_173_106)),
+            (PathBuf::from("201"), gd_time(1_118_131_750)),
+        ]
+    );
+    // 実宛先は捕捉できないまま（Undo 対象外）。片方が空でももう片方は返る。
+    assert!(outcome.dests.is_empty());
+    root.assert();
+    sub.assert();
+    no_patch.assert();
+}
+
+/// **途中で落ちても、作り終えた器のぶんは返す**（#1854 / #1720 と同じ形）。
+///
+/// 器はもう宛先に在るので、そこまでのぶんは日時を揃えられる。`Result` へ畳むと、部分的に
+/// 運べた木のフォルダーだけが転送時刻のまま残る。
+#[test]
+fn copy_items_partial_keeps_the_folders_it_reproduced_before_failing() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .create();
+    let root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let sub = gd_create_dir(&mut server, "sub", "200", "201");
+    let _list_root = gd_children(
+        &mut server,
+        "10",
+        &gd_folder_at("22", "sub", "2005-06-07T08:09:10Z"),
+    );
+    let _list_sub = gd_children(
+        &mut server,
+        "22",
+        r#"{"id":"31","name":"deep.txt","mimeType":"text/plain","size":"3","modifiedTime":"2003-04-05T06:07:08Z"}"#,
+    );
+    // 一番深いファイルのコピーだけが落ちる。器 2 つはその前に作り終えている。
+    let _copy_deep = server
+        .mock("POST", "/files/31/copy")
+        .with_status(500)
+        .with_body("boom")
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["docs".to_string()];
+    let (outcome, result) = fs.copy_items_partial(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+
+    assert!(result.is_err(), "配下のコピーが落ちたら失敗を返すこと");
+    assert_eq!(
+        outcome.reproduced_dir_times,
+        vec![
+            (PathBuf::from("200"), gd_time(981_173_106)),
+            (PathBuf::from("201"), gd_time(1_118_131_750)),
+        ],
+        "落ちる前に作り終えた器は返すこと"
+    );
+    root.assert();
+    sub.assert();
 }
 
 /// **進捗は「宛先に作った項目」を数える**（#1844）。

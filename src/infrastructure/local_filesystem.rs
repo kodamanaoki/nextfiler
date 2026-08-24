@@ -355,6 +355,10 @@ impl WritableFileSystem for LocalFileSystem {
     /// 失敗しても転送済みの実績を返す（#1720）。ジョブ層はこちらを呼ぶ——`copy_items` は
     /// `Err` で実績を捨てるため、取りこぼしや途中キャンセルのときに**実際に転送された項目**が
     /// 履歴へ載らない。実体はこの 1 本で、`copy_items` のほうが薄い包み。
+    ///
+    /// 再現したフォルダーの日時（#1854）は載せない。シェル転送は途中経過を覗けず、器を作るのも
+    /// OS なので、ジョブ層が転送**前**に採った相対セグメント列から書き戻す（合成したパスがその
+    /// まま宛先を指せる FS なので成立する）。
     fn copy_items_partial(
         &self,
         srcs: &[PathBuf],
@@ -364,14 +368,21 @@ impl WritableFileSystem for LocalFileSystem {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
-        copy_items_with_logging(
+    ) -> (
+        crate::domain::file_system::NativeCopyOutcome,
+        Result<(), AppError>,
+    ) {
+        let (dests, result) = copy_items_with_logging(
             srcs,
             dest,
             owner,
             progress_callback,
             cancellation_token,
             conflict.is_preapproved(),
+        );
+        (
+            crate::domain::file_system::NativeCopyOutcome::from_dests(dests),
+            result,
         )
     }
 

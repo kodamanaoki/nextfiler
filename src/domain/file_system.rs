@@ -765,6 +765,50 @@ pub struct TransferDest {
     pub overwrote: bool,
 }
 
+/// ネイティブコピー 1 回ぶんの実績（#1720 / #1854）。
+///
+/// [`WritableFileSystem::copy_items_partial`] が返す。**方針は載せない**——ここに在るのは
+/// 「この転送で何が起きたか」だけで、それを使うかどうかはジョブ層が設定を見て決める。
+/// 設定（`file_operations.preserve_dir_timestamps`）を FS 境界の向こうへ渡すと、宛先 FS の
+/// 中に「設定 OFF でも日時が戻る」経路を作りかねない。
+///
+/// **移動には対応する型を作っていない。** [`reproduced_dir_times`](Self::reproduced_dir_times)
+/// が埋まるのは宛先 FS が階層を作り直したときだけで、移動は既存オブジェクトの親を付け替える
+/// ——Google Drive のサーバーサイド移動もフォルダー id をそのまま動かすので、器が新しく
+/// 作られることが無い。常に空の欄を `move_items_partial` へ足しても意味を持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeCopyOutcome {
+    /// トップレベル項目ごとの実宛先（#560 / #1720）。実宛先を捕捉できない FS では空。
+    pub dests: Vec<TransferDest>,
+    /// この転送が**再現した**フォルダーの `(実宛先, 出所の更新日時)`（#1854）。
+    ///
+    /// **親が必ず子より先**に並ぶ（[`transfer_timestamps::apply_modified`] が逆順に適用する
+    /// ための前提）。埋めるのは、サーバーサイド転送でフォルダーを受け付けず
+    /// **器の作成＋配下のコピー**で階層を再現する FS（Google Drive。#1844）だけ。器を作った
+    /// のは FS 自身なので、`create_dir` が返した実 id をそのまま持てる——転送前に採った相対
+    /// セグメント列から指す形（[`transfer_timestamps::collect_source_dir_times`]）は、フラット
+    /// id 系では合成したパスが無効な id になるため成立しない。
+    ///
+    /// 収集に往復は増えない。出所の更新日時は、器を作るために元から引いているメタデータと
+    /// 配下の列挙が返した値をそのまま使う。
+    ///
+    /// [`transfer_timestamps::apply_modified`]:
+    ///     crate::application::job_manager::transfer_timestamps::apply_modified
+    /// [`transfer_timestamps::collect_source_dir_times`]:
+    ///     crate::application::job_manager::transfer_timestamps::collect_source_dir_times
+    pub reproduced_dir_times: Vec<(PathBuf, SystemTime)>,
+}
+
+impl NativeCopyOutcome {
+    /// 階層を再現しない FS の実績（`dests` だけを持つ）。
+    pub fn from_dests(dests: Vec<TransferDest>) -> Self {
+        Self {
+            dests,
+            reproduced_dir_times: Vec::new(),
+        }
+    }
+}
+
 /// `Result<Vec<TransferDest>, _>` を「実績」と「結果」の対へ開く（#1720）。
 ///
 /// `Err` は実績を持てないので空の実績になる。部分成功を返せる FS が
@@ -1510,6 +1554,10 @@ pub trait WritableFileSystem: Send + Sync {
     ///
     /// 既定は [`copy_items`](Self::copy_items) への委譲（失敗＝実績なし）。**部分成功を返せる FS
     /// だけが override する**。ジョブ層はこちらを呼ぶこと。
+    ///
+    /// 戻り値が [`NativeCopyOutcome`] なのは、Undo 用の実宛先とは**別に**、この転送が再現した
+    /// フォルダーの更新日時をジョブ層へ渡すため（#1854）。`copy_items` のほうは変えていない
+    /// ——階層を再現する FS はここを override するので、両方に同じ欄を足す必要が無い。
     #[allow(clippy::too_many_arguments)]
     fn copy_items_partial(
         &self,
@@ -1520,8 +1568,8 @@ pub trait WritableFileSystem: Send + Sync {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
-        split_transfer_result(self.copy_items(
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        let (dests, result) = split_transfer_result(self.copy_items(
             srcs,
             names,
             dest,
@@ -1529,7 +1577,8 @@ pub trait WritableFileSystem: Send + Sync {
             conflict,
             progress_callback,
             cancellation_token,
-        ))
+        ));
+        (NativeCopyOutcome::from_dests(dests), result)
     }
 
     /// [`move_items`](Self::move_items) の「失敗しても実績を返す」版（#1720）。

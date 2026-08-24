@@ -198,9 +198,14 @@ impl WritableFileSystem for PartialFailureFs {
         _conflict: &mut ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+    ) -> (
+        crate::domain::file_system::NativeCopyOutcome,
+        Result<(), AppError>,
+    ) {
         (
-            vec![self.transferred.clone()],
+            crate::domain::file_system::NativeCopyOutcome::from_dests(vec![
+                self.transferred.clone(),
+            ]),
             Err(AppError::ItemsNotTransferred("dot.".into())),
         )
     }

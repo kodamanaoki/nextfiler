@@ -347,7 +347,12 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// クライアント側ソートする。
     fn finalize_listing(&self, _items: &mut Vec<FileItem>) {}
 
-    /// 書き込み前に実体（実 id）の作成が必要か（既定 `false`）。Box が `true`。
+    /// 書き込み前に実体（実 id）の作成が必要か（既定 `false`）。**フラット id 系（Box と
+    /// Google Drive）が `true`**——どちらも `{親}/{名前}` を綴っても無効な id にしかならない。
+    ///
+    /// この宣言は書き込みの手順だけでなく、**合成したパスが宛先を指せるか**の判定にも使われる
+    /// （`transfer_timestamps::dest_addressable_by_path`）。片方だけを挙げた綴りにすると、
+    /// もう片方が「パスで指せる」側に見える（#1854 の Issue はこの doc から出発していた）。
     fn requires_create_before_write(&self) -> bool {
         false
     }
@@ -556,6 +561,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         (deleted, result)
     }
 
+    /// 戻り値は**再現した器の日時**（#1854）と結果の対。
+    ///
+    /// **失敗しても採れたぶんを返す**（#1720 と同じ形）。途中で落ちても作り終えた器はもう宛先に
+    /// 在るので、そこまでのぶんは日時を揃えられる——`Result` へ畳むと、部分的に運べた木の
+    /// フォルダーだけが転送時刻のまま残る。
     async fn copy_all(
         &self,
         srcs: &[PathBuf],
@@ -564,8 +574,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver<'_>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        let token = self.get_token()?;
+    ) -> (Vec<(PathBuf, SystemTime)>, Result<(), AppError>) {
+        let token = match self.get_token() {
+            Ok(token) => token,
+            // トークンが取れなかった＝1 件も運んでいない。
+            Err(e) => return (Vec::new(), Err(e)),
+        };
         let http = self.http(&token);
         let total = srcs.len();
         let mut ctx = CopyCtx {
@@ -579,34 +593,39 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             },
             cancel: cancellation_token,
             reproduced: Vec::new(),
+            dir_times: Vec::new(),
         };
-        for (i, src) in srcs.iter().enumerate() {
-            if Self::is_cancelled(cancellation_token) {
-                return Err(AppError::OperationCancelled);
-            }
-            let name = self.provider.item_name(src, names, i);
-            match self
-                .prepare_transfer(&http, conflict, src, &name, dest)
-                .await?
-            {
-                TransferPlan::Skip => continue,
-                TransferPlan::Send(new_name) => {
-                    self.copy_item(&mut ctx, src, dest, new_name.as_deref(), &name)
-                        .await?;
+        let result = async {
+            for (i, src) in srcs.iter().enumerate() {
+                if Self::is_cancelled(cancellation_token) {
+                    return Err(AppError::OperationCancelled);
                 }
-                TransferPlan::Replace { temp, existing } => {
-                    // 上書きは一時名で運び、後始末の改名で目的の名前へ据える。**運ぶ前に採った
-                    // 日時**を `commit_replace` まで持っていく必要があるので、`copy_item` が
-                    // 実際に載せた値をそのまま受け取る（#1835）。
-                    let modified = self
-                        .copy_item(&mut ctx, src, dest, Some(&temp), &name)
-                        .await?;
-                    self.commit_replace(&http, dest, &temp, &existing, &name, modified)
-                        .await?;
+                let name = self.provider.item_name(src, names, i);
+                match self
+                    .prepare_transfer(&http, conflict, src, &name, dest)
+                    .await?
+                {
+                    TransferPlan::Skip => continue,
+                    TransferPlan::Send(new_name) => {
+                        self.copy_item(&mut ctx, src, dest, new_name.as_deref(), &name)
+                            .await?;
+                    }
+                    TransferPlan::Replace { temp, existing } => {
+                        // 上書きは一時名で運び、後始末の改名で目的の名前へ据える。**運ぶ前に採った
+                        // 日時**を `commit_replace` まで持っていく必要があるので、`copy_item` が
+                        // 実際に載せた値をそのまま受け取る（#1835）。
+                        let modified = self
+                            .copy_item(&mut ctx, src, dest, Some(&temp), &name)
+                            .await?;
+                        self.commit_replace(&http, dest, &temp, &existing, &name, modified)
+                            .await?;
+                    }
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        (ctx.dir_times, result)
     }
 
     /// 転送 1 件ぶんのコピー。フォルダーを受け付けない provider ではここで階層を再現する（#1844）。
@@ -641,6 +660,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 // 寄せると、`find_existing` が見た名前と実際に作る名前が割れる。
                 new_name.unwrap_or(display_name),
                 display_name,
+                // 器へ**載せる**値ではなく、ジョブ層が後で書き戻すために控える値（#1854）。
+                // すぐ下の `declared_modified` と違って
+                // [`needs_source_modified`](Self::needs_source_modified) を通さないのは、
+                // 問うていることが別だから——あちらは「コピー要求に日時を載せるか」で、
+                // こちらは「この器の出所はいつだったか」。
+                item.as_ref().and_then(|i| i.last_modified),
             )
             .await?;
             return Ok(None);
@@ -674,7 +699,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     ///
     /// **作った器自身には更新日時を載せない。** それは #1486 の `preserve_dir_timestamps` が扱う
     /// 別の話で、設定を見ずにここで復元すると設定 OFF でもフォルダーの日時が戻る経路が 1 つだけ
-    /// できる。
+    /// できる。載せる代わりに `(実 id, 出所の日時)` を [`CopyCtx::dir_times`] へ控え、**設定を
+    /// 見るジョブ層へ渡す**（#1854）。器の日時は配下を書いた時点で進むので、どのみち作った
+    /// 直後に載せても消える。
     ///
     /// [`CopyCtx::reproduced`] は**この操作で作った器**を積んでいく。**自分の配下へのコピーを
     /// 終わらせるための終端条件**で、これが無いと `A` を `A\sub` へコピーしたときに、`sub` を
@@ -694,6 +721,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         dest_parent: &Path,
         dir_name: &str,
         display_name: &str,
+        src_modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         // ここでキャンセルを見ないのは、**入口がどちらも直前に見ているから**——トップレベルは
         // `copy_all` のループ頭、再帰は下の子ループ。冒頭にもう 1 つ置くと、どの変異でも落ちない
@@ -707,6 +735,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             )
             .await?;
         ctx.reproduced.push(created.clone());
+        // 器を作った直後に積むので、**親は必ず子より先**に並ぶ（配下へ降りるのはこの後）。
+        if let Some(modified) = src_modified {
+            ctx.dir_times.push((created.clone(), modified));
+        }
         ctx.progress.advance(display_name);
 
         for child in self.list_all_on(ctx.http, src, ctx.cancel).await? {
@@ -721,8 +753,16 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 continue;
             }
             if child.is_dir() {
-                Box::pin(self.copy_tree(ctx, &child.path, &created, &child.name, &child.name))
-                    .await?;
+                Box::pin(self.copy_tree(
+                    ctx,
+                    &child.path,
+                    &created,
+                    &child.name,
+                    &child.name,
+                    // 列挙が返した値をそのまま使う＝出所を引き直す往復は増えない（#1854）。
+                    child.last_modified,
+                ))
+                .await?;
                 continue;
             }
             self.provider
@@ -1199,6 +1239,17 @@ struct CopyCtx<'a> {
     /// だけで、転送が始まる前から在った項目は決して一致しない——つまり「開始時点のスナップ
     /// ショットを運ぶ」という規則が、選択が複数件でもそのまま保たれる。
     reproduced: Vec<PathBuf>,
+    /// 作った器の `(実 id, 出所の更新日時)`（#1854）。**親が必ず子より先**に並ぶ
+    /// （器を作ってから配下へ降りるため）。
+    ///
+    /// 積むだけで**ここでは書き戻さない**。書き戻すのは設定
+    /// `file_operations.preserve_dir_timestamps` を見るジョブ層で、この値は
+    /// [`NativeCopyOutcome::reproduced_dir_times`] としてそこへ渡る。往復は増えない
+    /// ——器を作るために元から引いているメタデータと、配下の列挙が返した値をそのまま使う。
+    ///
+    /// [`NativeCopyOutcome::reproduced_dir_times`]:
+    ///     crate::domain::file_system::NativeCopyOutcome::reproduced_dir_times
+    dir_times: Vec<(PathBuf, SystemTime)>,
 }
 
 impl CopyProgress<'_> {
@@ -1488,7 +1539,9 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。再現した器の日時
+        // （#1854）もここでは捨てる——ジョブ層が呼ぶのは
+        // [`copy_items_partial`](Self::copy_items_partial) のほうで、そちらが実体。
         block_on_async(self.copy_all(
             srcs,
             names,
@@ -1497,7 +1550,46 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             progress_callback,
             cancellation_token,
         ))?
+        .1
         .map(|()| Vec::new())
+    }
+
+    /// 失敗しても再現した器の日時を返す（#1854）。ジョブ層はこちらを呼ぶ。
+    ///
+    /// `dests` は空のまま——実宛先を捕捉できないのは非 partial 版と同じで、これは Undo の材料
+    /// （#560）であって日時の書き戻しとは別の話。**片方が空でももう片方は返せる**。
+    fn copy_items_partial(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> (
+        crate::domain::file_system::NativeCopyOutcome,
+        Result<(), AppError>,
+    ) {
+        use crate::domain::file_system::NativeCopyOutcome;
+        match block_on_async(self.copy_all(
+            srcs,
+            names,
+            dest,
+            conflict,
+            progress_callback,
+            cancellation_token,
+        )) {
+            // ランタイムを起こせなかった＝1 件も運んでいない。
+            Err(e) => (NativeCopyOutcome::default(), Err(e)),
+            Ok((reproduced_dir_times, result)) => (
+                NativeCopyOutcome {
+                    dests: Vec::new(),
+                    reproduced_dir_times,
+                },
+                result,
+            ),
+        }
     }
 
     /// 同一アカウント内のサーバーサイド移動。衝突解決は copy と同じ（#1153）。
@@ -1553,6 +1645,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 },
                 cancel: None,
                 reproduced: Vec::new(),
+                // 複製は `preserve_dir_timestamps`（#1486）の対象外——採っても渡す先が無い。
+                dir_times: Vec::new(),
             };
             self.copy_item(&mut ctx, src, parent, Some(new_name), new_name)
                 .await
