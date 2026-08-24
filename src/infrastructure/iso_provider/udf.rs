@@ -32,12 +32,13 @@ compile_error!("UDF のオンディスク構造体はリトルエンディアン
 
 use crate::domain::error::AppError;
 use hadris_udf::descriptor::{
-    DescriptorTag, LongAllocationDescriptor, ShortAllocationDescriptor, TagIdentifier,
+    DescriptorTag, ExtentType, LongAllocationDescriptor, ShortAllocationDescriptor, TagIdentifier,
 };
 use hadris_udf::dir::{FileCharacteristics, FileIdentifierDescriptor};
 use hadris_udf::file::{AllocationType, ExtendedFileEntry, FileEntry};
 use hadris_udf::{SECTOR_SIZE, UdfTimestamp, UdfVolume};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -236,70 +237,26 @@ impl UdfView {
 
     /// ICB の割り当て記述子を辿って、先頭 `limit` バイトまでを読む。
     ///
-    /// 確保するのは `min(申告サイズ, limit, イメージ長)` ぶんだけなので、`information_length`
-    /// が嘘でも過大な確保にならない（ISO 9660 側の `read_entry_prefix` と同じ考え方）。
+    /// 確保の上限は `min(申告サイズ, limit, イメージ長)` で、`information_length` が嘘でも
+    /// 過大な確保にならない（ISO 9660 側の `read_entry_prefix` と同じ考え方）。中身の
+    /// 組み立ては [`gather_allocation`] が行う——I/O をこの 1 か所へ閉じ込めて、extent
+    /// 種別の扱いをテストから直接見られるようにするため。
     fn read_bytes(&self, icb: &Icb, limit: u64) -> Result<Vec<u8>, AppError> {
         let wanted = icb.size.min(limit).min(self.image_len);
         let wanted = usize::try_from(wanted)
             .map_err(|_| AppError::ArchiveError("udf entry does not fit in memory".into()))?;
-        // **`wanted` ぶんを先に確保しない**。`wanted` はイメージ長で抑えてあるだけなので、
-        // 大きなイメージの中に「巨大だと申告するだけで実体は数 KiB」のエントリを置かれると、
-        // 読む前の確保だけが通ってしまう（#1091 と同じ形）。実際に読めた分だけ伸ばす。
-        let mut out = Vec::new();
-
-        match icb.allocation_type {
-            // 中身が ICB セクターの中に直接入っている（小さなファイル・空ディレクトリ）。
-            AllocationType::Embedded => {
-                let take = icb.allocation.len().min(wanted);
-                out.extend_from_slice(&icb.allocation[..take]);
-            }
-            AllocationType::Short => {
-                for chunk in icb.allocation.chunks(SHORT_AD_SIZE) {
-                    if out.len() >= wanted || chunk.len() < SHORT_AD_SIZE {
-                        break;
-                    }
-                    let ad = bytemuck::pod_read_unaligned::<ShortAllocationDescriptor>(chunk);
-                    if ad.length() == 0 {
-                        break;
-                    }
-                    self.read_extent(ad.extent_position, ad.length(), wanted, &mut out)?;
-                }
-            }
-            AllocationType::Long => {
-                for chunk in icb.allocation.chunks(LONG_AD_SIZE) {
-                    if out.len() >= wanted || chunk.len() < LONG_AD_SIZE {
-                        break;
-                    }
-                    let ad = bytemuck::pod_read_unaligned::<LongAllocationDescriptor>(chunk);
-                    if ad.length() == 0 {
-                        break;
-                    }
-                    self.read_extent(ad.logical_block_num, ad.length(), wanted, &mut out)?;
-                }
-            }
-            AllocationType::Extended => {
-                return Err(AppError::ArchiveError(
-                    "udf: extended allocation descriptors are not supported".into(),
-                ));
-            }
-        }
-        Ok(out)
-    }
-
-    /// extent 1 つから、`wanted` に届くまでの分だけを `out` へ足す。
-    fn read_extent(
-        &self,
-        block: u32,
-        length: u32,
-        wanted: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<(), AppError> {
-        let take = (length as usize).min(wanted - out.len());
-        let at = (self.partition_start as u64 + block as u64) * SECTOR_SIZE as u64;
-        let start = out.len();
-        out.resize(start + take, 0);
-        self.read_exact_at(at, &mut out[start..])?;
-        Ok(())
+        let partition_start = self.partition_start;
+        gather_allocation(
+            &icb.allocation,
+            icb.allocation_type,
+            wanted,
+            &mut |block, buffer| {
+                self.read_exact_at(
+                    (partition_start as u64 + block as u64) * SECTOR_SIZE as u64,
+                    buffer,
+                )
+            },
+        )
     }
 
     /// イメージの `at` から `buffer` を埋める。イメージの外へ出る要求は先に弾く
@@ -363,6 +320,154 @@ fn visible_fids(fid_data: &[u8]) -> Vec<(String, IcbRef)> {
     }
     entries
 }
+
+/// パーティション内の論理ブロックからバイト列を読む口。
+///
+/// [`gather_allocation`] が I/O に触れる**唯一の穴**で、テストではイメージの写しを返す
+/// 閉包を渡す。Allocation Extent Descriptor を辿るには走査の途中で読みが要るので、
+/// 「記述子を全部解いてから読む」の順には分けられない。
+type BlockReader<'a> = dyn FnMut(u32, &mut [u8]) -> Result<(), AppError> + 'a;
+
+/// 割り当て記述子の並びを辿って、先頭 `wanted` バイトまでを組み立てる。
+///
+/// **extent の種別**（`extent_length` の上位 2 bit・ECMA-167 4/14.14.1.1）で扱いが変わる。
+/// `length()` はこの 2 bit を落とすだけなので、**長さだけを見て全部を「記録済みの中身」と
+/// して読むと黙って別のバイト列を返す**:
+///
+/// - `RecordedAllocated` — その位置から読む。
+/// - `AllocatedNotRecorded` / `NotAllocatedNotRecorded` — 記録されていないので中身はゼロ。
+///   イメージ上のそのセクターには**前の内容が残っている**ことがあり、読むと別のファイルの
+///   断片を返す。
+/// - `NextExtent` — そこにあるのはファイルの中身ではなく Allocation Extent Descriptor
+///   （タグ 258）と、その後ろに続く割り当て記述子。中身として読むと **AED 自体を返し、
+///   しかも残りの extent を丸ごと落とす**（記述子が ICB に収まらない断片化ファイルは
+///   この形になる）。
+fn gather_allocation(
+    descriptors: &[u8],
+    kind: AllocationType,
+    wanted: usize,
+    read_block: &mut BlockReader<'_>,
+) -> Result<Vec<u8>, AppError> {
+    // **`wanted` ぶんを先に確保しない**。`wanted` はイメージ長で抑えてあるだけなので、
+    // 大きなイメージの中に「巨大だと申告するだけで実体は数 KiB」のエントリを置かれると、
+    // 読む前の確保だけが通ってしまう（#1091 と同じ形）。組み立てた分だけ伸ばす。
+    let mut out = Vec::new();
+
+    let step = match kind {
+        // 中身が ICB セクターの中に直接入っている（小さなファイル・空ディレクトリ）。
+        AllocationType::Embedded => {
+            let take = descriptors.len().min(wanted);
+            out.extend_from_slice(&descriptors[..take]);
+            return Ok(out);
+        }
+        AllocationType::Short => SHORT_AD_SIZE,
+        AllocationType::Long => LONG_AD_SIZE,
+        AllocationType::Extended => {
+            return Err(AppError::ArchiveError(
+                "udf: extended allocation descriptors are not supported".into(),
+            ));
+        }
+    };
+
+    let mut current = descriptors.to_vec();
+    // AED が自分自身や既に見たブロックを指す並びは、追い続けると戻ってこない。
+    let mut seen_extents = HashSet::new();
+
+    loop {
+        let mut next: Option<(u32, u32)> = None;
+        for chunk in current.chunks(step) {
+            if out.len() >= wanted || chunk.len() < step {
+                break;
+            }
+            let (length, block, extent_type) = decode_allocation_descriptor(chunk, step);
+            if length == 0 {
+                break;
+            }
+            match extent_type {
+                ExtentType::RecordedAllocated => {
+                    let take = (length as usize).min(wanted - out.len());
+                    let at = out.len();
+                    out.resize(at + take, 0);
+                    read_block(block, &mut out[at..])?;
+                }
+                ExtentType::AllocatedNotRecorded | ExtentType::NotAllocatedNotRecorded => {
+                    let take = (length as usize).min(wanted - out.len());
+                    out.resize(out.len() + take, 0);
+                }
+                ExtentType::NextExtent => {
+                    next = Some((block, length));
+                    break;
+                }
+            }
+        }
+
+        let Some((block, length)) = next else { break };
+        if !seen_extents.insert(block) {
+            return Err(AppError::ArchiveError(
+                "udf: allocation extent descriptors form a cycle".into(),
+            ));
+        }
+        current = read_allocation_extent(block, length, read_block)?;
+    }
+    Ok(out)
+}
+
+/// 割り当て記述子 1 つから (長さ, 論理ブロック番号, extent 種別) を取り出す。
+fn decode_allocation_descriptor(chunk: &[u8], step: usize) -> (u32, u32, ExtentType) {
+    if step == SHORT_AD_SIZE {
+        let ad = bytemuck::pod_read_unaligned::<ShortAllocationDescriptor>(chunk);
+        (ad.length(), ad.extent_position, ad.extent_type())
+    } else {
+        let ad = bytemuck::pod_read_unaligned::<LongAllocationDescriptor>(chunk);
+        (ad.length(), ad.logical_block_num, ad.extent_type())
+    }
+}
+
+/// Allocation Extent Descriptor（ECMA-167 4/14.5）を読み、続きの割り当て記述子を返す。
+///
+/// 並びは AED のヘッダー（タグ 16 + 直前の AED の位置 4 + 記述子の長さ 4）の直後から始まる。
+/// 長さは AED 自身の申告を使い、**`NextExtent` の extent 長でも上から抑える**——どちらも
+/// オンディスクの値なので、片方だけを信じると確保が跳ねる。
+fn read_allocation_extent(
+    block: u32,
+    extent_length: u32,
+    read_block: &mut BlockReader<'_>,
+) -> Result<Vec<u8>, AppError> {
+    let mut header = [0u8; ALLOCATION_EXTENT_HEADER_SIZE];
+    read_block(block, &mut header)?;
+
+    let tag = read_tag(&header);
+    tag.validate(TagIdentifier::AllocationExtentDescriptor, block)
+        .map_err(|e| AppError::ArchiveError(format!("udf aed: {e:?}").into()))?;
+    if tag.descriptor_crc_length > 0 && !tag.verify_crc(&header[DescriptorTag::SIZE..]) {
+        return Err(AppError::ArchiveError(
+            "udf aed: descriptor CRC mismatch".into(),
+        ));
+    }
+
+    let declared = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
+    let room = (extent_length as usize).saturating_sub(ALLOCATION_EXTENT_HEADER_SIZE);
+    let length = declared.min(room);
+    if length > MAX_ALLOCATION_EXTENT_BYTES {
+        return Err(AppError::ArchiveError(
+            "udf aed: allocation descriptor area is implausibly large".into(),
+        ));
+    }
+
+    let mut area = vec![0u8; ALLOCATION_EXTENT_HEADER_SIZE + length];
+    read_block(block, &mut area)?;
+    area.drain(..ALLOCATION_EXTENT_HEADER_SIZE);
+    Ok(area)
+}
+
+/// Allocation Extent Descriptor のヘッダー長（タグ 16 + 直前の位置 4 + 記述子長 4）。
+const ALLOCATION_EXTENT_HEADER_SIZE: usize = 24;
+
+/// 1 つの AED が抱えられる割り当て記述子の上限（バイト）。
+///
+/// 規格上の上限ではなく**確保を跳ねさせないための蓋**。1 MiB は短形式で 13 万本以上に
+/// あたり、実在するイメージでは数セクターに収まる。
+const MAX_ALLOCATION_EXTENT_BYTES: usize = 1024 * 1024;
 
 /// Short Allocation Descriptor のオンディスク長（ECMA-167 4/14.14.1）。
 const SHORT_AD_SIZE: usize = 8;
@@ -506,6 +611,225 @@ mod tests {
         let visible = visible_fids(&data);
         assert_eq!(visible.len(), 1, "壊れた FID の先まで読んでいる");
         assert_eq!(visible[0].0, "first.txt");
+    }
+
+    // --- 割り当て記述子の種別（ECMA-167 4/14.14.1.1・PR#1865 のレビュー P1） ---
+    //
+    // [`gather_allocation`] は I/O を [`BlockReader`] の 1 穴に閉じてあるので、
+    // **イメージを作らずに種別ごとの扱いを直接見られる**。実イメージ（IMAPI2FS 製）は
+    // 記録済み extent 1 本で済むため、ここを実物のフィクスチャで測ろうとすると
+    // 未記録も AED も一度も通らない。
+
+    /// 検査用の偽イメージ。ブロック番号 → そのブロックの中身。
+    struct FakeBlocks {
+        blocks: std::collections::HashMap<u32, Vec<u8>>,
+        /// 読みに行ったブロック。**未記録 extent で読みに行っていないこと**を見るために使う。
+        read: std::cell::RefCell<Vec<u32>>,
+    }
+
+    impl FakeBlocks {
+        fn new() -> Self {
+            Self {
+                blocks: std::collections::HashMap::new(),
+                read: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn with(mut self, block: u32, bytes: Vec<u8>) -> Self {
+            self.blocks.insert(block, bytes);
+            self
+        }
+
+        /// そのブロックを「前の内容が残っている」状態にする（未記録 extent の対照）。
+        fn with_leftovers(self, block: u32) -> Self {
+            self.with(block, vec![0xAB; SECTOR_SIZE])
+        }
+
+        fn reader(&self) -> impl FnMut(u32, &mut [u8]) -> Result<(), AppError> + '_ {
+            move |block, buffer| {
+                self.read.borrow_mut().push(block);
+                let source = self
+                    .blocks
+                    .get(&block)
+                    .ok_or_else(|| AppError::ArchiveError("fake: no such block".into()))?;
+                if source.len() < buffer.len() {
+                    return Err(AppError::ArchiveError("fake: block too short".into()));
+                }
+                buffer.copy_from_slice(&source[..buffer.len()]);
+                Ok(())
+            }
+        }
+    }
+
+    /// 短形式の割り当て記述子 1 本。`kind` は extent 種別（上位 2 bit）。
+    fn short_ad(length: u32, block: u32, kind: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(SHORT_AD_SIZE);
+        bytes.extend_from_slice(&(length | (kind << 30)).to_le_bytes());
+        bytes.extend_from_slice(&block.to_le_bytes());
+        bytes
+    }
+
+    /// ECMA-167 の CRC-ITU（多項式 0x1021・初期値 0）。AED を本物の形で組むために要る。
+    fn crc16_itu(data: &[u8]) -> u16 {
+        let mut crc: u16 = 0;
+        for &byte in data {
+            let mut x = ((crc >> 8) ^ (byte as u16)) & 0xFF;
+            x ^= x >> 4;
+            crc = (crc << 8) ^ (x << 12) ^ (x << 5) ^ x;
+        }
+        crc
+    }
+
+    /// Allocation Extent Descriptor を 1 ブロック分組み立てる。タグの検査
+    /// （チェックサム・CRC・記録位置）を通る本物の形にする。
+    fn allocation_extent(block: u32, descriptors: &[u8]) -> Vec<u8> {
+        let mut payload = [0u8; ALLOCATION_EXTENT_HEADER_SIZE - DescriptorTag::SIZE];
+        // 直前の AED の位置は 0（先頭）、続く記述子の長さ。
+        payload[4..8].copy_from_slice(&(descriptors.len() as u32).to_le_bytes());
+
+        let mut tag = [0u8; DescriptorTag::SIZE];
+        tag[0..2].copy_from_slice(&258u16.to_le_bytes()); // AllocationExtentDescriptor
+        tag[2..4].copy_from_slice(&2u16.to_le_bytes()); // descriptor version
+        tag[8..10].copy_from_slice(&crc16_itu(&payload).to_le_bytes());
+        tag[10..12].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        tag[12..16].copy_from_slice(&block.to_le_bytes());
+        // チェックサムは 4 バイト目（自身）を除いた総和。
+        let checksum = tag
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 4)
+            .fold(0u8, |sum, (_, b)| sum.wrapping_add(*b));
+        tag[4] = checksum;
+
+        let mut out = Vec::with_capacity(SECTOR_SIZE);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(descriptors);
+        out.resize(SECTOR_SIZE, 0);
+        out
+    }
+
+    fn gather(descriptors: &[u8], wanted: usize, image: &FakeBlocks) -> Result<Vec<u8>, AppError> {
+        let mut reader = image.reader();
+        gather_allocation(descriptors, AllocationType::Short, wanted, &mut reader)
+    }
+
+    /// 記録済み extent は順に連結される。
+    #[test]
+    fn recorded_extents_are_concatenated() {
+        let image = FakeBlocks::new()
+            .with(10, b"abcd".repeat(SECTOR_SIZE / 4))
+            .with(11, b"WXYZ".repeat(SECTOR_SIZE / 4));
+        let mut ads = short_ad(4, 10, 0);
+        ads.extend(short_ad(3, 11, 0));
+
+        assert_eq!(gather(&ads, 64, &image).unwrap(), b"abcdWXY");
+    }
+
+    /// **未記録 extent はゼロ**。その位置に前の内容が残っていても読みに行かない
+    /// ——読むと別のファイルの断片をこのファイルの中身として返す。
+    #[test]
+    fn unrecorded_extents_are_zero_filled() {
+        for kind in [1u32, 2] {
+            let image = FakeBlocks::new()
+                .with(10, b"abcd".repeat(SECTOR_SIZE / 4))
+                .with_leftovers(11);
+            let mut ads = short_ad(4, 10, 0);
+            ads.extend(short_ad(3, 11, kind));
+
+            assert_eq!(
+                gather(&ads, 64, &image).unwrap(),
+                b"abcd\0\0\0",
+                "種別 {kind} を記録済みとして読んでいる"
+            );
+            assert_eq!(
+                *image.read.borrow(),
+                vec![10],
+                "種別 {kind} のブロックを読みに行っている"
+            );
+        }
+    }
+
+    /// `NextExtent` は中身ではなく **Allocation Extent Descriptor** を指す。
+    /// 中身として読むと AED 自身のバイト列を返し、続きの extent も落とす。
+    #[test]
+    fn next_extent_follows_the_allocation_extent_descriptor() {
+        let continued = short_ad(3, 11, 0);
+        let image = FakeBlocks::new()
+            .with(10, b"abcd".repeat(SECTOR_SIZE / 4))
+            .with(11, b"WXYZ".repeat(SECTOR_SIZE / 4))
+            .with(20, allocation_extent(20, &continued));
+
+        let mut ads = short_ad(4, 10, 0);
+        ads.extend(short_ad(
+            (ALLOCATION_EXTENT_HEADER_SIZE + continued.len()) as u32,
+            20,
+            3,
+        ));
+
+        assert_eq!(gather(&ads, 64, &image).unwrap(), b"abcdWXY");
+    }
+
+    /// AED が自分自身（や既に見たブロック）を指す並びは、辿り続けると戻ってこない。
+    #[test]
+    fn an_allocation_extent_cycle_is_rejected() {
+        let looping = short_ad(
+            (ALLOCATION_EXTENT_HEADER_SIZE + SHORT_AD_SIZE) as u32,
+            20,
+            3,
+        );
+        let image = FakeBlocks::new().with(20, allocation_extent(20, &looping));
+
+        let ads = short_ad(
+            (ALLOCATION_EXTENT_HEADER_SIZE + looping.len()) as u32,
+            20,
+            3,
+        );
+        assert!(
+            gather(&ads, 64, &image).is_err(),
+            "循環した AED を辿り続けている"
+        );
+    }
+
+    /// 上限を超える分は組み立てない（`read_entry_bounded` の契約・#1091）。
+    #[test]
+    fn gathering_stops_at_the_wanted_length() {
+        let image = FakeBlocks::new()
+            .with(10, b"abcd".repeat(SECTOR_SIZE / 4))
+            .with(11, b"WXYZ".repeat(SECTOR_SIZE / 4));
+        let mut ads = short_ad(4, 10, 0);
+        ads.extend(short_ad(4, 11, 0));
+
+        assert_eq!(gather(&ads, 2, &image).unwrap(), b"ab");
+        assert_eq!(
+            *image.read.borrow(),
+            vec![10],
+            "上限に達した後のブロックまで読んでいる"
+        );
+    }
+
+    /// 中身が ICB に直接入っている形（小さなファイル）。
+    #[test]
+    fn embedded_data_comes_from_the_descriptor_area() {
+        let image = FakeBlocks::new();
+        let mut reader = image.reader();
+        assert_eq!(
+            gather_allocation(b"inline", AllocationType::Embedded, 64, &mut reader).unwrap(),
+            b"inline"
+        );
+        assert_eq!(
+            gather_allocation(b"inline", AllocationType::Embedded, 3, &mut reader).unwrap(),
+            b"inl"
+        );
+        assert!(image.read.borrow().is_empty(), "埋め込みで読みに行っている");
+    }
+
+    /// 未対応の形は**エラーにする**——黙って別のバイト列を返さない。
+    #[test]
+    fn extended_allocation_descriptors_are_rejected() {
+        let image = FakeBlocks::new();
+        let mut reader = image.reader();
+        assert!(gather_allocation(&[0u8; 16], AllocationType::Extended, 64, &mut reader).is_err());
     }
 
     /// 圧縮 ID 8 は 1 バイト = 1 コードポイント。
