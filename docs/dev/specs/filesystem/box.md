@@ -25,7 +25,7 @@ pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;
 | 型 | 所在 | 用途 |
 | --- | --- | --- |
 | `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
-| `BoxProvider` | `box_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Box 固有ポリシー（フラット id・`/folders`↔`/files` の 404 フォールバック・複製先導出・進捗表示名・`requires_create_before_write() == true`）のみを持つ |
+| `BoxProvider` | `box_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Box 固有ポリシー（フラット id・`/folders`↔`/files`↔`/web_links` の 404 フォールバック・複製先導出・進捗表示名・`requires_create_before_write() == true`）のみを持つ |
 | `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
 | `BoxWriter` | `box_filesystem/writer.rs` | アップロードの `Write` 実装（Simple multipart / chunked upload セッションを内包）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
 
@@ -225,11 +225,28 @@ GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at,content_modi
 `offset` ベースのページネーション。`offset + len(entries) >= total_count` になるか `entries` が空になる
 まで `offset` を進めて全アイテムを収集してから返す。
 
-### 4.4 メタデータ取得とフォルダー/ファイルの判別
+### 4.4 メタデータ取得と種別の判別
 
-Box は ID だけでは file/folder を判別できず取得エンドポイントが分かれるため、まず `GET /folders/{id}` を
-試し、`404` の場合は `GET /files/{id}` を試す（`fetch_entry`）。この「folders → files の 404 フォールバック」
-パターンは rename / delete / copy でも種別判別に用いる。
+Box の ID は種別を持たず、エンドポイントは **`files` / `folders` / `web_links` の 3 族**に分かれる。
+アプリが持つのは `box://{id}` だけなので、当たるまで順に試すしかない（`try_item_kinds`）。
+取得（`fetch_entry`）は `GET /folders/{id}` → `404` なら `GET /files/{id}` → `404` なら
+`GET /web_links/{id}`。この 404 フォールバックは rename / move / delete / copy でも種別判別に用いる。
+
+- **`web_links` は必ず最後に試す**（#1858）。ブックマークは稀なので、3 族目を足してもファイルは
+  1 往復・フォルダーは 2 往復のままで、増えるのは web_link のときだけ（3 往復）。
+- **試す族は操作ごとに違う。** タイムスタンプ変更だけは `files` / `folders` の 2 族で、`web_links` を
+  含めてはならない（5.1 の「タイムスタンプ変更」参照）。
+- **最後の族まで `404` なら `AppError::PathNotFound`。** 最終腕を `check_box_response` に通すと
+  Box の生 JSON を載せた `BoxError` になり、「消えた項目」と「Box 側の異常」が同じ顔をする。
+  継続の判定は**残りの族があるかどうか**で行う——先頭の族名を決め打ちすると、族を足したときに
+  最後の腕が黙って握り潰される。
+
+> [!NOTE]
+> **`web_link`（Box のブックマーク）は普通のファイルとして一覧に並ぶ**（`type` が `folder` 以外は
+> `File`）。実測 2026-08-24（#1858）: `GET /web_links/{id}` は `fields=` に `size` と
+> `content_modified_at` を含めても**返さない**。`BoxEntry` の既定（`0` / `None` → `modified_at`
+> へフォールバック）で吸収する。`path_collection` は返るので所在の補完（`resolve_virtual_path`）も
+> そのまま効く。**本体バイトは持たない**ので `open_read`（`GET /files/{id}/content`）だけは届かない。
 
 ---
 
@@ -244,18 +261,18 @@ Box は ID だけでは file/folder を判別できず取得エンドポイン�
 | 操作 | メソッド | 状態 | Box REST API |
 | --- | --- | --- | --- |
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /folders/{id}/items` |
-| 存在確認 | `exists` | ✅ 実装済 | `GET /folders\|files/{id}` |
-| アイテム取得 | `get_item` | ✅ 実装済 | `GET /folders\|files/{id}` |
-| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従） |
+| 存在確認 | `exists` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}` |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}` |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従）。`web_link` は本体バイトを持たないので届かない |
 | アップロード | `open_write` | ✅ 実装済 | `POST /files/{id}/content`（simple） / upload session（chunked） |
-| リネーム | `rename` | ✅ 実装済 | `PUT /files\|folders/{id}` `{ "name": ... }` |
-| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` ／ `DELETE /folders/{id}?recursive=true` |
-| コピー | `copy_items` | ✅ 実装済 | `POST /files\|folders/{id}/copy` |
-| 移動 | `move_items` | ✅ 実装済 | `PUT /files\|folders/{id}` `{ "parent": { "id": ... } }` |
-| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders/{id}/copy`（ラッパー） |
+| リネーム | `rename` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "name": ... }` |
+| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files\|web_links/{id}` ／ `DELETE /folders/{id}?recursive=true`（`recursive` はフォルダーの腕にだけ付く） |
+| コピー | `copy_items` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy` |
+| 移動 | `move_items` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": ... } }` |
+| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy`（ラッパー） |
 | フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
 | ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
-| タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845）。**`web_link`（ブックマーク）だけは `AppError::Unsupported`**——`PUT /files\|folders/{id}` が両方 404 になるため、そのままだと実体は在るのに「見つからない」という嘘のエラーになる。`/web_links/{id}` へ振り分けるのは誤りで、`content_modified_at` を載せても 200 で黙って無視され `modified_at` が「今」へ進む（実測 2026-08-24）。判定は失敗した後の `GET /web_links/{id}` 1 本なので、成功経路の往復は増えない |
+| タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845）。**ここだけ試す族が 2 つで、`web_links` を含めてはならない**（#1858）。改名・移動・削除・コピーは `web_links` を 3 族目に足したが、`content_modified_at` を載せた `PUT /web_links/{id}` は **200 を返して黙って無視し、`modified_at` はその PUT で「今」へ進む**（実測 2026-08-24）——足すと「成功と出るのに変わらない」（#1828 と同じ形）になる。**同じ `update_item` を通る操作でも「web_link に届くか」は操作ごとに違う。** そこで `web_link` は `AppError::Unsupported` へ落とす（#1847。`PUT /files\|folders/{id}` が両方 404 になり、そのままだと実体は在るのに「見つからない」という嘘のエラーになるため）。判定は失敗した後の `GET /web_links/{id}` 1 本なので、成功経路の往復は増えない |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
 | ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。`box://{id}` から合成） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |
@@ -314,11 +331,19 @@ Box の Web URL は id だけで決まるため API 往復は要らない（`dom
 
 ### 5.5 リネーム / 移動 / コピー / 削除
 
-- **リネーム**: `PUT /files/{id}` `{ "name": ... }`。`404` なら `/folders/{id}` を試す。
-- **移動**: `PUT /files\|folders/{id}` `{ "parent": { "id": dest } }`（親 ID の付け替え。Box は単一親）。
-- **コピー**: `POST /files\|folders/{id}/copy` `{ "parent": { "id": dest }, "name"? }`。
-- **削除**: ファイルは `DELETE /files/{id}`、フォルダーは `DELETE /folders/{id}?recursive=true`。
-  files を試し `404` なら folders（recursive）へフォールバックする。
+いずれも `files` → `folders` → `web_links` の順に試す（4.4）。`404` は「その族には無い」だけなので
+次の族へ進み、最後まで `404` なら `PathNotFound`。
+
+- **リネーム**: `PUT /files\|folders\|web_links/{id}` `{ "name": ... }`。
+- **移動**: `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": dest } }`（親 ID の付け替え。Box は単一親）。
+- **コピー**: `POST /files\|folders\|web_links/{id}/copy` `{ "parent": { "id": dest }, "name"? }`。
+- **削除**: `DELETE /files\|web_links/{id}`、フォルダーだけ `DELETE /folders/{id}?recursive=true`。
+  **`recursive=true` はフォルダーの腕にだけ付ける**——配下を持たない種別へ引きずらない。
+
+`web_link`（ブックマーク）にもこの 4 つはすべて届く（実測 2026-08-24・#1858）。届かないのは
+ダウンロードとタイムスタンプ変更だけ。削除の行き先も files / folders と同じくごみ箱で
+（`DELETE /web_links/{id}` の `204` のあと `GET /web_links/{id}/trash` が `item_status:"trashed"` と
+30 日後の `purged_at` を返す）、`deletes_permanently()` は `false` のままでよい。
 
 「両方残す」で別名へ移すときは、移動の `PUT` のボディに `name` を併記して 1 往復で済ませる。
 
@@ -389,15 +414,16 @@ chunked upload のバックグラウンドタスクは既存の Tokio ランタ�
 | 一覧取得 | GET | `/folders/{id}/items` | `fields`, `limit`, `offset` |
 | メタデータ取得（フォルダー） | GET | `/folders/{id}` | `fields` |
 | メタデータ取得（ファイル） | GET | `/files/{id}` | `fields` |
+| メタデータ取得（ブックマーク） | GET | `/web_links/{id}` | `fields`（`size` / `content_modified_at` は返らない） |
 | ダウンロード | GET | `/files/{id}/content` | （302 追従） |
 | フォルダー作成 | POST | `/folders` | body: `{ name, parent: { id } }` |
 | アップロード（simple） | POST | `{upload}/files/content` ／ `{upload}/files/{id}/content` | multipart: `attributes` + `file` |
 | アップロードセッション作成 | POST | `{upload}/files/{id}/upload_sessions` | body: `{ file_size }` |
 | パートアップロード | PUT | `{session_endpoints.upload_part}` | `Digest`, `Content-Range` |
 | アップロード確定 | POST | `{session_endpoints.commit}` | `Digest`, body: `{ parts }` |
-| リネーム / 移動 | PUT | `/files\|folders/{id}` | body: `{ name }` / `{ parent: { id } }` |
-| コピー | POST | `/files\|folders/{id}/copy` | body: `{ parent: { id }, name? }` |
-| 削除（ファイル） | DELETE | `/files/{id}` | — |
+| リネーム / 移動 | PUT | `/files\|folders\|web_links/{id}` | body: `{ name }` / `{ parent: { id } }`。タイムスタンプ変更だけは `/web_links` を含めない（5.1） |
+| コピー | POST | `/files\|folders\|web_links/{id}/copy` | body: `{ parent: { id }, name? }` |
+| 削除（ファイル / ブックマーク） | DELETE | `/files\|web_links/{id}` | — |
 | 削除（フォルダー） | DELETE | `/folders/{id}` | `recursive=true` |
 
 OAuth 2.0 エンドポイント:

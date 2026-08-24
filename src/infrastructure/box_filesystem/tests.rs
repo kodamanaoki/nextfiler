@@ -1254,6 +1254,9 @@ async fn update_modified_time_reports_unsupported_for_a_web_link() {
         .create_async()
         .await;
     // 振り分け先として使ってはならない。当たれば「黙って無視される PUT」を送っている。
+    // **#1858 で改名・移動・削除・コピーは `web_links` を 3 族目に足したので、
+    // この expect(0) が「更新日時だけは 2 族のまま」（`KINDS_TIMESTAMP`）を縛る唯一の検査**。
+    // ここを外すと、タイムスタンプ変更が「成功と出るのに変わらない」へ退行しても緑のままになる。
     let wrong = server
         .mock("PUT", "/web_links/77")
         .expect(0)
@@ -1285,9 +1288,9 @@ async fn update_modified_time_reports_unsupported_for_a_web_link() {
 /// 「この操作に非対応」と報告される。`Unsupported` と言い切れるのは web_link だと**確かめられた**
 /// ときだけなので、種別の確認が 404 なら元のエラーを保つ。
 ///
-/// 元のエラーの型は断言しない——`update_item` の folders 404 は `check_box_response` が
-/// `BoxError` に変えて返し、末尾の `Err(PathNotFound)` には到達しない。ここで見たい契約は
-/// 「**非対応と言い切らないこと**」なので、そこだけを見る。
+/// 元のエラーの型は断言しない——最後の族まで 404 なら `PathNotFound` になるが、それは
+/// 族の並び（#1858 の `try_item_kinds`）が決めることで、この契約が頼ってよいものではない。
+/// ここで見たい契約は「**非対応と言い切らないこと**」なので、そこだけを見る。
 #[tokio::test]
 async fn update_modified_time_keeps_the_original_error_for_a_missing_id() {
     let mut server = Server::new_async().await;
@@ -2024,4 +2027,352 @@ fn search_capability_requires_a_needle() {
     assert!(fs.supports_search(base, &SearchQuery::parse_omnibar_text("content:needle")));
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("type:image")));
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("x empty:folders")));
+}
+
+// ─── #1858 `web_link`（ブックマーク）へ操作を届かせる ──────────────────────────
+//
+// Box の id は種別を持たず、エンドポイントは `files` / `folders` / `web_links` の 3 族に
+// 分かれる。アプリが受け取るのは `box://{id}` だけなので当たるまで順に試すしかない。
+// 以下は **web_link に届くこと**と、**その 3 族目を足してもファイル・フォルダーの往復が
+// 増えないこと**を対で縛る。片方だけだと、族の並びを入れ替える変異が素通りする。
+
+/// 「その族には無い」応答。本体は読まれない（404 は種別の振り分けにしか使わない）。
+const ITEM_NOT_FOUND: &str = r#"{"type":"error","status":404,"code":"not_found"}"#;
+
+/// 404 を返す腕のモック。1 回だけ当たることまで縛る。
+async fn missing_item_mock(server: &mut Server, method: &str, path: &str) -> mockito::Mock {
+    server
+        .mock(method, path)
+        // 取得は `?fields=`、フォルダーの削除は `?recursive=true` を伴う。既定の照合は
+        // クエリ無しにしか当たらないので、族の振り分けだけを見るここでは問わない。
+        .match_query(Matcher::Any)
+        .with_status(404)
+        .with_body(ITEM_NOT_FOUND)
+        .expect(1)
+        .create_async()
+        .await
+}
+
+/// 取得は `folders` → `files` → `web_links`（#1858）。
+///
+/// 実測 2026-08-24: `GET /web_links/{id}` は `fields=` に `size` と `content_modified_at` を
+/// 含めても**返さない**。`BoxEntry` の既定（0 / `None`）で吸収でき、更新日時は `modified_at`
+/// へ落ちる（#1847）——**応答の綴りをそのまま使うことがこの経路の前提**なので、ここでは
+/// 実測どおり両フィールドを欠いた本体を返させる。
+#[tokio::test]
+async fn get_metadata_reaches_the_web_link_endpoint() {
+    let mut server = Server::new_async().await;
+    let folder = missing_item_mock(&mut server, "GET", "/folders/77").await;
+    let file = missing_item_mock(&mut server, "GET", "/files/77").await;
+    let link = server
+        .mock("GET", "/web_links/77")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(
+            r#"{"type":"web_link","id":"77","etag":"0","name":"bookmark",
+                "modified_at":"2026-08-24T02:30:01-07:00",
+                "created_at":"2026-08-24T02:30:01-07:00"}"#,
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let item = provider
+        .get_metadata(&http!(client, url), Path::new("box://77"))
+        .await
+        .expect("web_link のメタデータは引けるべき");
+
+    assert_eq!(item.name, "bookmark");
+    assert_eq!(
+        item.file_type,
+        FileType::File,
+        "folder 以外は File として通す（一覧と同じ扱い）"
+    );
+    assert_eq!(item.size, 0, "web_link は size を返さないので既定 0");
+    // 2026-08-24T02:30:01-07:00 = 2026-08-24T09:30:01Z
+    assert_eq!(
+        item.last_modified,
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_787_563_801)),
+        "content_modified_at が無いので modified_at へ落ちるべき（#1847）"
+    );
+    folder.assert_async().await;
+    file.assert_async().await;
+    link.assert_async().await;
+}
+
+/// 改名は `files` → `folders` → `web_links`（#1858）。実測 2026-08-24: `PUT /web_links/{id}` に
+/// `name` を載せると 200。
+#[tokio::test]
+async fn rename_reaches_the_web_link_endpoint() {
+    let mut server = Server::new_async().await;
+    let file = missing_item_mock(&mut server, "PUT", "/files/77").await;
+    let folder = missing_item_mock(&mut server, "PUT", "/folders/77").await;
+    let link = server
+        .mock("PUT", "/web_links/77")
+        .match_body(Matcher::Json(serde_json::json!({ "name": "renamed" })))
+        .with_status(200)
+        .with_body(r#"{"type":"web_link","id":"77","name":"renamed"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .rename(&http!(client, url), Path::new("box://77"), "renamed", None)
+        .await
+        .expect("web_link は改名できるべき");
+
+    file.assert_async().await;
+    folder.assert_async().await;
+    link.assert_async().await;
+}
+
+/// 移動も同じチェーン。**別名での移動**（#801 の「両方残す」）が送る `{parent, name}` の
+/// 1 往復まで含めて web_link に届く（実測 2026-08-24: `parent` 単独でもこの形でも 200）。
+#[tokio::test]
+async fn move_reaches_the_web_link_endpoint() {
+    let mut server = Server::new_async().await;
+    let file = missing_item_mock(&mut server, "PUT", "/files/77").await;
+    let folder = missing_item_mock(&mut server, "PUT", "/folders/77").await;
+    let link = server
+        .mock("PUT", "/web_links/77")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parent": { "id": "42" },
+            "name": "moved",
+        })))
+        .with_status(200)
+        .with_body(r#"{"type":"web_link","id":"77","name":"moved"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .move_one(
+            &http!(client, url),
+            Path::new("box://77"),
+            Path::new("box://42"),
+            Some("moved"),
+            None,
+        )
+        .await
+        .expect("web_link は移動できるべき");
+
+    file.assert_async().await;
+    folder.assert_async().await;
+    link.assert_async().await;
+}
+
+/// 削除も同じチェーン。**`?recursive=true` はフォルダーの腕にだけ付く**——配下を持たない
+/// 種別へ引きずらない。実測 2026-08-24: `DELETE /web_links/{id}` は 204 で、その後
+/// `GET /web_links/{id}/trash` が `item_status:"trashed"` と 30 日後の `purged_at` を返す
+/// ＝ files / folders と同じくごみ箱経由なので `deletes_permanently()` は false のままでよい。
+#[tokio::test]
+async fn delete_reaches_the_web_link_endpoint() {
+    let mut server = Server::new_async().await;
+    let file = missing_item_mock(&mut server, "DELETE", "/files/77").await;
+    let folder = server
+        .mock("DELETE", "/folders/77")
+        .match_query(Matcher::UrlEncoded("recursive".into(), "true".into()))
+        .with_status(404)
+        .with_body(ITEM_NOT_FOUND)
+        .expect(1)
+        .create_async()
+        .await;
+    // クエリが無いことまで見る。`?recursive=true` を引きずるとここは当たらず、
+    // 「最後の族まで 404」で `PathNotFound` になって落ちる。
+    let link = server
+        .mock("DELETE", "/web_links/77")
+        .match_query(Matcher::Missing)
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .delete_one(&http!(client, url), Path::new("box://77"))
+        .await
+        .expect("web_link は削除できるべき");
+
+    file.assert_async().await;
+    folder.assert_async().await;
+    link.assert_async().await;
+}
+
+/// コピーも同じチェーン。実測 2026-08-24: `POST /web_links/{id}/copy` に `{parent, name}` で 201。
+///
+/// この 1 本で**コピー・上書きの一時名・複製**の 3 経路が塞がる（#1844 が数えた口はすべて
+/// `copy_one` へ合流する）。
+#[tokio::test]
+async fn copy_reaches_the_web_link_endpoint() {
+    let mut server = Server::new_async().await;
+    let file = missing_item_mock(&mut server, "POST", "/files/77/copy").await;
+    let folder = missing_item_mock(&mut server, "POST", "/folders/77/copy").await;
+    let link = server
+        .mock("POST", "/web_links/77/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parent": { "id": "42" },
+            "name": "copy",
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"web_link","id":"88","name":"copy"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .copy_one(
+            &http!(client, url),
+            Path::new("box://77"),
+            Path::new("box://42"),
+            Some("copy"),
+            None,
+        )
+        .await
+        .expect("web_link はコピーできるべき");
+
+    file.assert_async().await;
+    folder.assert_async().await;
+    link.assert_async().await;
+}
+
+/// **3 族目を足してもファイル・フォルダーの往復は増えない**（#1858）。
+///
+/// `web_links` は必ず最後に試す。族の並びを入れ替える変異はここでしか捕まらない——上の
+/// 「届く」テスト群は web_link を先に試しても緑のままになる。
+#[tokio::test]
+async fn ordinary_items_never_reach_the_web_link_endpoints() {
+    let mut server = Server::new_async().await;
+    // 取得はフォルダー先行、更新・削除・コピーはファイル先行。いずれも 1 往復で終わる。
+    let get = server
+        .mock("GET", "/folders/12")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(r#"{"type":"folder","id":"12","name":"d"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let put = server
+        .mock("PUT", "/files/10")
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"10","name":"renamed"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let del = server
+        .mock("DELETE", "/files/10")
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+    let cp = server
+        .mock("POST", "/files/10/copy")
+        .with_status(201)
+        .with_body(r#"{"type":"file","id":"99","name":"a.txt"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    // 1 度でも当たれば、稀な種別のために普通の項目が往復を払っている。
+    let probes = vec![
+        server
+            .mock("GET", "/web_links/12")
+            .match_query(Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await,
+        server
+            .mock("PUT", "/web_links/10")
+            .expect(0)
+            .create_async()
+            .await,
+        server
+            .mock("DELETE", "/web_links/10")
+            .expect(0)
+            .create_async()
+            .await,
+        server
+            .mock("POST", "/web_links/10/copy")
+            .expect(0)
+            .create_async()
+            .await,
+    ];
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let http = http!(client, url);
+    provider
+        .get_metadata(&http, Path::new("box://12"))
+        .await
+        .expect("フォルダーのメタデータ");
+    provider
+        .rename(&http, Path::new("box://10"), "renamed", None)
+        .await
+        .expect("ファイルの改名");
+    provider
+        .delete_one(&http, Path::new("box://10"))
+        .await
+        .expect("ファイルの削除");
+    provider
+        .copy_one(
+            &http,
+            Path::new("box://10"),
+            Path::new("box://42"),
+            None,
+            None,
+        )
+        .await
+        .expect("ファイルのコピー");
+
+    get.assert_async().await;
+    put.assert_async().await;
+    del.assert_async().await;
+    cp.assert_async().await;
+    for p in probes {
+        p.assert_async().await;
+    }
+}
+
+/// **最後の族まで 404 なら `PathNotFound`**（#1858）。
+///
+/// 以前は最終腕が `check_box_response` を通り、Box の生 JSON を載せた `BoxError` になっていた
+/// ——「消えた項目」と「Box 側の異常」が同じ顔をする。継続の判定を**残りがあるかどうか**で
+/// 行うようにしたので、末尾の `PathNotFound` が実体を持つ。族の先頭名を決め打ちする形
+/// （3 族に増える前の綴り）へ戻すと、`folders` の 404 が握り潰されずに `BoxError` へ化ける。
+#[tokio::test]
+async fn a_missing_id_reports_path_not_found_after_every_kind() {
+    let mut server = Server::new_async().await;
+    let mut mocks = Vec::new();
+    for kind in ["files", "folders", "web_links"] {
+        mocks.push(missing_item_mock(&mut server, "DELETE", &format!("/{kind}/404404")).await);
+    }
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let err = provider
+        .delete_one(&http!(client, url), Path::new("box://404404"))
+        .await
+        .expect_err("どの族にも無い id は失敗するべき");
+
+    assert!(
+        matches!(err, crate::domain::error::AppError::PathNotFound(ref p) if p == "box://404404"),
+        "3 族すべて 404 なら `box://{{id}}` を載せた PathNotFound: {err:?}"
+    );
+    for m in mocks {
+        m.assert_async().await;
+    }
 }

@@ -108,63 +108,155 @@ pub(crate) fn upload_base(base_url: &str) -> String {
     base_url.replace(BASE_URL, UPLOAD_BASE_URL)
 }
 
-/// `/folders/{id}` を試し、404 なら `/files/{id}` を試して `BoxEntry` を返す。
+/// Box のアイテム種別＝**エンドポイントの族**（#1858）。
 ///
-/// Box は id だけでは file/folder を判別できず取得エンドポイントが分かれるため、
-/// フォルダーを先に試して 404 の場合にファイルとして再取得する。
+/// Box の id は種別を持たず、取得も更新も削除もコピーも族ごとに URL が分かれる。しかも
+/// アプリが受け取るのは `box://{id}` だけで種別を運んでいないので、**当たるまで順に試す**しかない。
+/// 試す順と「最後まで 404 だったときの答え」を 1 か所に集めたのが [`try_item_kinds`]。
+#[derive(Clone, Copy)]
+enum ItemKind {
+    File,
+    Folder,
+    /// ブックマーク。Box Web から普通に作れて一覧に並ぶ（#1858）。
+    WebLink,
+}
+
+impl ItemKind {
+    /// URL のリソース部（`/{segment}/{id}`）。
+    fn segment(self) -> &'static str {
+        match self {
+            ItemKind::File => "files",
+            ItemKind::Folder => "folders",
+            ItemKind::WebLink => "web_links",
+        }
+    }
+
+    /// `DELETE` に付けるクエリ。フォルダーだけ配下ごと消す指定が要る。
+    ///
+    /// **ワイルドカードで受けない。** 族を足したときに「配下を持つか」を既定で答えてしまうと、
+    /// 配下を持たない種別へ `recursive=true` を引きずるか、その逆になる。網羅させて、
+    /// 新しい族はここで決めさせる。
+    fn delete_query(self) -> &'static str {
+        match self {
+            ItemKind::Folder => "?recursive=true",
+            ItemKind::File | ItemKind::WebLink => "",
+        }
+    }
+}
+
+/// 種別不明の id に対して試す順（`files` 先行）。更新・削除・コピーが使う。
+///
+/// **`WebLink` は必ず最後**（#1858）。ブックマークは稀なので、ここに 3 族目を足しても
+/// ファイル 1 往復・フォルダー 2 往復は据え置きで、増えるのは web_link のときだけ。
+const KINDS_FILE_FIRST: [ItemKind; 3] = [ItemKind::File, ItemKind::Folder, ItemKind::WebLink];
+/// 種別不明の id に対して試す順（`folders` 先行）。[`fetch_entry`] が使う。
+const KINDS_FOLDER_FIRST: [ItemKind; 3] = [ItemKind::Folder, ItemKind::File, ItemKind::WebLink];
+/// 更新日時の書き換え（[`CloudProvider::update_modified_time`]）だけが使う 2 族（#1858）。
+///
+/// **`WebLink` を入れてはならない。** `PUT /web_links/{id}` に `content_modified_at` を載せると
+/// **200 を返すが黙って無視される**（実測 2026-08-24・#1847）ので、ここに足すと「成功と出るのに
+/// 変わらない」という #1828 と同じ形になる。web_link は
+/// [`CloudProvider::update_modified_time`] が [`AppError::Unsupported`] へ落とす。
+const KINDS_TIMESTAMP: [ItemKind; 2] = [ItemKind::File, ItemKind::Folder];
+
+/// `kinds` の順に要求を撃ち、**404 なら次の族へ**進む（#1858）。
+///
+/// 404 で次へ進むのは「その族の URL では見つからない」だけで、他の族で見つかる余地があるため。
+/// **最後の族まで 404 なら [`AppError::PathNotFound`]** を返す——ここを
+/// [`check_box_response`] に通すと Box の生 JSON を載せた `BoxError` になり、「消えた項目」と
+/// 「Box 側の異常」が同じ顔をする。
+///
+/// 載せるのは裸の id ではなく `box://{id}`。この値は「パスが見つかりません: {message}」として
+/// **利用者にそのまま出る**ので、[`FileItem::path`](crate::domain::file_system::FileItem::path) と
+/// 同じ綴りにする——裸の数字だけでは何を指しているのか読み取れない。
+///
+/// 継続の判定は**残りがあるかどうか**で行う。先頭の族名を決め打ちで書くと（3 族に増える前の形）、
+/// 族を足したときに最後の腕が黙って握り潰される。
+fn item_not_found(id: &str) -> AppError {
+    AppError::PathNotFound(format!("box://{id}"))
+}
+
+async fn try_item_kinds<F, Fut>(
+    kinds: &[ItemKind],
+    id: &str,
+    context: &str,
+    send: F,
+) -> Result<reqwest::Response, AppError>
+where
+    F: Fn(ItemKind) -> Fut,
+    Fut: Future<Output = Result<reqwest::Response, AppError>>,
+{
+    let mut rest = kinds.iter();
+    while let Some(&kind) = rest.next() {
+        let resp = send(kind).await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if !rest.as_slice().is_empty() {
+                continue; // その族には無い → 次の族で試す
+            }
+            return Err(item_not_found(id));
+        }
+        return check_box_response(resp, context).await;
+    }
+    // 空の `kinds` を渡されたときの終端。「全族 404」の答えはループの中にある。
+    Err(item_not_found(id))
+}
+
+/// `/folders/{id}` → `/files/{id}` → `/web_links/{id}` の順に試して `BoxEntry` を返す。
+///
+/// Box は id だけでは種別を判別できず取得エンドポイントが分かれるため、当たるまで順に試す
+/// （[`try_item_kinds`]）。`web_link` は `fields=` に `size` / `content_modified_at` を含めても
+/// 返さないが、[`BoxEntry`] の既定（0 / `None` → `modified_at` へフォールバック）で吸収できる
+/// （実測 2026-08-24・#1858）。`path_collection` は返るので所在の補完もそのまま効く。
 async fn fetch_entry(http: &CloudHttp<'_>, id: &str, fields: &str) -> Result<BoxEntry, AppError> {
-    for kind in ["folders", "files"] {
+    let resp = try_item_kinds(&KINDS_FOLDER_FIRST, id, "get_entry", |kind| {
         let url = format!(
             "{}/{}/{}?fields={}",
             http.base_url,
-            kind,
+            kind.segment(),
             id,
             urlencoding::encode(fields),
         );
-        let resp = http
-            .client
-            .get(&url)
-            .bearer_auth(http.token)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "folders" {
-            // フォルダーとして存在しない → ファイルとして再試行する
-            continue;
+        async move {
+            http.client
+                .get(&url)
+                .bearer_auth(http.token)
+                .send()
+                .await
+                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
         }
-        let resp = check_box_response(resp, "get_entry").await?;
-        return resp
-            .json()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)));
-    }
-    Err(AppError::PathNotFound(id.to_string()))
+    })
+    .await?;
+    resp.json()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
 }
 
-/// file → folder の順に `PUT /{kind}/{id}` を試し、JSON ボディで属性を更新する。
-/// rename（`name`）・move（`parent.id`）で共用する。
+/// `kinds` の順に `PUT /{kind}/{id}` を試し、JSON ボディで属性を更新する。
+/// rename（`name`）・move（`parent.id`）・更新日時（`content_modified_at`）で共用する。
+///
+/// **試す族は呼び出し側が渡す**（#1858）。rename / move は 3 族すべてに効くが、更新日時だけは
+/// `web_links` を外さなければならない（[`KINDS_TIMESTAMP`] 参照）。
 async fn update_item(
     http: &CloudHttp<'_>,
+    kinds: &[ItemKind],
     id: &str,
     body: &serde_json::Value,
     context: &str,
 ) -> Result<(), AppError> {
-    for kind in ["files", "folders"] {
-        let resp = http
-            .client
-            .put(format!("{}/{}/{}", http.base_url, kind, id))
-            .bearer_auth(http.token)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "files" {
-            continue; // ファイルとして存在しない → フォルダーとして再試行する
+    try_item_kinds(kinds, id, context, |kind| {
+        let url = format!("{}/{}/{}", http.base_url, kind.segment(), id);
+        async move {
+            http.client
+                .put(url)
+                .bearer_auth(http.token)
+                .json(body)
+                .send()
+                .await
+                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
         }
-        check_box_response(resp, context).await?;
-        return Ok(());
-    }
-    Err(AppError::PathNotFound(id.to_string()))
+    })
+    .await
+    .map(|_| ())
 }
 
 /// その id が `web_link`（Box のブックマーク）か（#1847 レビュー P2）。
@@ -533,33 +625,39 @@ impl CloudProvider for BoxProvider {
     ) -> Result<(), AppError> {
         let id = extract_file_id(target);
         let body = serde_json::json!({ "name": new_name });
-        update_item(http, &id, &body, "rename").await
+        // 3 族すべてに効く。`PUT /web_links/{id}` に `name` を載せると 200（実測 2026-08-24・#1858）。
+        update_item(http, &KINDS_FILE_FIRST, &id, &body, "rename").await
     }
 
-    // `deletes_permanently` は既定の false のまま。Box の `DELETE /files|folders/{id}` は
+    // `deletes_permanently` は既定の false のまま。Box の `DELETE /files|folders|web_links/{id}` は
     // trash 行き（enterprise 設定次第）で、恒久削除には trash の purge が別途要るため（#862）。
+    // **web_link も同じ**（実測 2026-08-24・#1858: `DELETE /web_links/{id}` の 204 のあと
+    // `GET /web_links/{id}/trash` が `item_status:"trashed"` と 30 日後の `purged_at` を返す）。
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> Result<(), AppError> {
         let id = extract_file_id(path);
-        // file → folder(?recursive=true) の順に試す。
-        for (kind, suffix) in [("files", ""), ("folders", "?recursive=true")] {
-            let resp = http
-                .client
-                .delete(format!("{}/{}/{}{}", http.base_url, kind, id, suffix))
-                .bearer_auth(http.token)
-                .send()
-                .await
-                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-            if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "files" {
-                continue; // ファイルとして存在しない → フォルダーとして再試行する
+        try_item_kinds(&KINDS_FILE_FIRST, &id, "delete", |kind| {
+            let url = format!(
+                "{}/{}/{}{}",
+                http.base_url,
+                kind.segment(),
+                id,
+                kind.delete_query(),
+            );
+            async move {
+                http.client
+                    .delete(url)
+                    .bearer_auth(http.token)
+                    .send()
+                    .await
+                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
             }
-            check_box_response(resp, "delete").await?;
-            return Ok(());
-        }
-        Err(AppError::PathNotFound(id))
+        })
+        .await
+        .map(|_| ())
     }
 
     async fn copy_one<'a>(
@@ -580,23 +678,22 @@ impl CloudProvider for BoxProvider {
         if let Some(name) = new_name {
             body["name"] = serde_json::Value::String(name.to_string());
         }
-        // file → folder の順に `POST /{kind}/{id}/copy` を試す。
-        for kind in ["files", "folders"] {
-            let resp = http
-                .client
-                .post(format!("{}/{}/{}/copy", http.base_url, kind, id))
-                .bearer_auth(http.token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
-            if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "files" {
-                continue; // ファイルとして存在しない → フォルダーとして再試行する
+        // 族ごとに撃ち直すので、ボディは借用で渡す（`Fn` クロージャからは動かせない）。
+        let body = &body;
+        try_item_kinds(&KINDS_FILE_FIRST, &id, "copy_item", |kind| {
+            let url = format!("{}/{}/{}/copy", http.base_url, kind.segment(), id);
+            async move {
+                http.client
+                    .post(url)
+                    .bearer_auth(http.token)
+                    .json(body)
+                    .send()
+                    .await
+                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))
             }
-            check_box_response(resp, "copy_item").await?;
-            return Ok(());
-        }
-        Err(AppError::PathNotFound(id))
+        })
+        .await
+        .map(|_| ())
     }
 
     async fn move_one<'a>(
@@ -617,7 +714,9 @@ impl CloudProvider for BoxProvider {
         if let Some(name) = new_name {
             body["name"] = serde_json::Value::String(name.to_string());
         }
-        update_item(http, &id, &body, "move").await
+        // 3 族すべてに効く。`PUT /web_links/{id}` は `parent` 単独でも `parent`+`name` でも
+        // 200（実測 2026-08-24・#1858）。
+        update_item(http, &KINDS_FILE_FIRST, &id, &body, "move").await
     }
 
     /// フラット id 系なので合成パスは有効な id にならない。子を列挙して名前一致を引く
@@ -667,6 +766,10 @@ impl CloudProvider for BoxProvider {
     /// [`update_item`] の files→folders は**両方 404**（実測: `f_{id}` / `d_{id}` が見つからない）
     /// になり、実体は在るのに「見つからない」という**嘘のエラー**で終わっていた。
     ///
+    /// **ここだけ試す族が 2 つ**（[`KINDS_TIMESTAMP`]）。改名・移動・削除・コピーは #1858 で
+    /// `web_links` を 3 族目に足したが、更新日時は足せない——理由は次の段落のとおりで、
+    /// **同じ `update_item` を通る操作でも「web_link に届くか」は操作ごとに違う**。
+    ///
     /// 判定は失敗した後にだけ走るので、成功経路の往復は増えない。
     ///
     /// **`/web_links/{id}` へ振り分ける案は採らない。** 実測 2026-08-24: `content_modified_at` を
@@ -684,14 +787,13 @@ impl CloudProvider for BoxProvider {
         let rfc3339 = to_box_time(mtime)
             .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
         let body = serde_json::json!({ "content_modified_at": rfc3339 });
-        match update_item(http, &id, &body, "update_modified_time").await {
+        match update_item(http, &KINDS_TIMESTAMP, &id, &body, "update_modified_time").await {
             // 成功経路には 1 往復も足さない。種別を見に行くのは**失敗した後**だけ。
             //
-            // **エラーの型では絞らない。** files の 404 は `update_item` が握って folders へ進むが、
-            // folders の 404 は `check_box_response` が `BoxError("... HTTP 404 ...")` に変えて返す
-            // ——末尾の `Err(PathNotFound)` はそもそも到達しない。文字列に "404" を探す形は
-            // Box のエラー本文の綴りに依存するので、**失敗したこと**だけを条件にして、
-            // 種別の確認そのものに判定させる。
+            // **エラーの型では絞らない。** 最後の族まで 404 だと `PathNotFound` になるが、
+            // それは #1858 で `try_item_kinds` へ寄せた結果であって、ここが頼ってよい契約ではない
+            // ——族の並びが変われば型も変わる。文字列に "404" を探す形も Box のエラー本文の
+            // 綴りに依存する。**失敗したこと**だけを条件にして、種別の確認そのものに判定させる。
             Err(e) => {
                 if is_web_link(http, &id).await {
                     Err(AppError::Unsupported)
