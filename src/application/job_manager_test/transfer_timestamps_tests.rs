@@ -1050,3 +1050,244 @@ mod helpers {
         assert!(!dest_addressable_by_path(&id_based));
     }
 }
+
+// -------------------------------------------------------------------------
+// 宛先 FS が階層を再現した経路（#1854）
+// -------------------------------------------------------------------------
+
+/// サーバーサイド転送がフォルダーを受け付けない FS（Google Drive）は、共通層が**器を作って
+/// 配下をコピー**する（#1844）。器の実 id を知っているのは FS 自身だけなので、前走査からは
+/// 書き戻せない——`dest_addressable_by_path` が偽で、そもそも走査自体が走らない。
+///
+/// ここで測るのは**関門が設定であること**の 1 点。FS は往復ゼロで採れる値を無条件に返すので、
+/// 「戻すかどうか」を決めているのはジョブ層でなければならない。設定 OFF でも戻る実装になると、
+/// この機能だけが Google Drive で勝手に効く。
+mod reproduced_dirs {
+    use super::*;
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::{
+        FileItem, NativeCopyOutcome, ProgressInfo, TimestampSupport, TransferDest, TrashedItem,
+    };
+    use crate::tests::mocks::MockFileSystem;
+    use std::sync::Mutex;
+
+    /// コピーのたびに「再現した器」を申告する宛先 FS（Google Drive 相当）。
+    struct ReproducingFs {
+        inner: Arc<MockFileSystem>,
+        /// `copy_items_partial` が返す `(実 id, 出所の更新日時)`。親が子より先。
+        reproduced: Vec<(PathBuf, SystemTime)>,
+        /// `update_timestamps` が呼ばれた `(宛先, 更新日時)` を呼ばれた順に。
+        stamps: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
+    }
+
+    impl FileSystem for ReproducingFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn crate::domain::file_system::ListingSink,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.inner.list_directory(path, sink, cancel)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            self.inner.list_drives()
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            self.inner.get_item(path)
+        }
+        fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.inner.open_read(path)
+        }
+        fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+            Some(self)
+        }
+    }
+
+    impl WritableFileSystem for ReproducingFs {
+        fn copy_items_partial(
+            &self,
+            _srcs: &[PathBuf],
+            _names: Option<&[String]>,
+            _dest: &Path,
+            _owner: Option<isize>,
+            _conflict: &mut ConflictResolver,
+            _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> (NativeCopyOutcome, Result<(), AppError>) {
+            (
+                NativeCopyOutcome {
+                    // 実宛先は捕捉できない（Undo 対象外）。**片方が空でももう片方は返る**。
+                    dests: Vec::new(),
+                    reproduced_dir_times: self.reproduced.clone(),
+                },
+                Ok(()),
+            )
+        }
+
+        fn update_timestamps(
+            &self,
+            path: &Path,
+            _created: Option<SystemTime>,
+            modified: Option<SystemTime>,
+            _accessed: Option<SystemTime>,
+            _owner: Option<isize>,
+        ) -> Result<(), AppError> {
+            self.stamps
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), modified));
+            Ok(())
+        }
+
+        fn timestamp_change_support(&self) -> TimestampSupport {
+            TimestampSupport::ModifiedOnly
+        }
+
+        /// フラット id 系（Google Drive 相当）＝相対セグメント列で子を指せない。前走査の側
+        /// （`capture_native_dir_times`）はここで閉じるので、記録に混ざるのは再現の経路だけ。
+        fn requires_create_before_write(&self) -> bool {
+            true
+        }
+
+        // ─── 以降はこのテストで未使用。内部モックへ委譲する ───
+        fn open_write(
+            &self,
+            path: &Path,
+            size_hint: Option<u64>,
+            progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+            self.inner.open_write(path, size_hint, progress, cancel)
+        }
+        fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
+            self.inner.create_dir(path, owner)
+        }
+        fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
+            self.inner.create_file(dir, name)
+        }
+        fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
+            self.inner.set_attributes(path, attributes)
+        }
+        fn rename(
+            &self,
+            target: &Path,
+            new_name: &str,
+            owner: Option<isize>,
+        ) -> Result<(), AppError> {
+            self.inner.rename(target, new_name, owner)
+        }
+        fn delete_items(
+            &self,
+            paths: &[PathBuf],
+            names: Option<&[String]>,
+            owner: Option<isize>,
+            progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Vec<TrashedItem>, AppError> {
+            self.inner
+                .delete_items(paths, names, owner, progress, cancel)
+        }
+        fn copy_items(
+            &self,
+            _srcs: &[PathBuf],
+            _names: Option<&[String]>,
+            _dest: &Path,
+            _owner: Option<isize>,
+            _conflict: &mut ConflictResolver,
+            _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            _cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Vec<TransferDest>, AppError> {
+            panic!("ジョブ層は copy_items_partial を呼ぶこと（#1720 / #1854）");
+        }
+        fn move_items(
+            &self,
+            srcs: &[PathBuf],
+            names: Option<&[String]>,
+            dest: &Path,
+            owner: Option<isize>,
+            conflict: &mut ConflictResolver,
+            progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Vec<TransferDest>, AppError> {
+            self.inner
+                .move_items(srcs, names, dest, owner, conflict, progress, cancel)
+        }
+        fn duplicate_item(
+            &self,
+            src: &Path,
+            dest_dir: &Path,
+            new_name: &str,
+            owner: Option<isize>,
+        ) -> Result<(), AppError> {
+            self.inner.duplicate_item(src, dest_dir, new_name, owner)
+        }
+    }
+
+    /// 器 2 つ（親 `200` → 子 `201`）を再現した転送を 1 本流し、書き戻しの記録を返す。
+    fn run_copy(preserve: bool) -> Vec<(PathBuf, Option<SystemTime>)> {
+        let fs = Arc::new(ReproducingFs {
+            inner: Arc::new(MockFileSystem::new(vec![])),
+            reproduced: vec![
+                (PathBuf::from("200"), fixed_time(300)),
+                (PathBuf::from("201"), fixed_time(200)),
+            ],
+            stamps: Mutex::new(Vec::new()),
+        });
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let service = JobManager::new(notifier.clone());
+        // 出所と宛先に**同じ `Arc`** を渡してネイティブ経路へ落とす（`use_native_transfer`）。
+        let any_fs: Arc<dyn FileSystem> = fs.clone();
+        let items = TransferSource::all_from(
+            vec![PathBuf::from("gdrive://10")],
+            Vec::new(),
+            &any_fs.clone(),
+        );
+        service.request_copy_items(
+            items,
+            PathBuf::from("gdrive://PARENT"),
+            any_fs,
+            None,
+            Default::default(),
+            preserve,
+        );
+        notifier.wait_for_completion(file_op::COPY_ITEMS);
+
+        let stamps = fs.stamps.lock().unwrap();
+        stamps.clone()
+    }
+
+    /// 設定を選んだら、FS が申告した器へ**深いほうから**書き戻す。
+    ///
+    /// 順序を測るのは、逆順の適用（`apply_modified`）が親子どちらの経路でも効いていること
+    /// を固定するため——親を先に直しても、その後に子を直せば親の日時は動かないが、規約を
+    /// 「並びだけで表す」に寄せている以上、並びが崩れたら気付けるようにしておく。
+    #[test]
+    fn the_setting_writes_back_the_folders_the_destination_reproduced() {
+        let stamps = run_copy(true);
+        assert_eq!(
+            stamps,
+            vec![
+                (PathBuf::from("201"), Some(fixed_time(200))),
+                (PathBuf::from("200"), Some(fixed_time(300))),
+            ],
+            "再現した器へ深いほうから書き戻すべき; got: {stamps:?}"
+        );
+    }
+
+    /// **設定を選んでいないなら 1 件も書かない。**
+    ///
+    /// FS の側は設定を知らず、往復ゼロで採れる値を無条件に返す。ここが関門でなくなると、
+    /// フォルダーの更新日時が Google Drive でだけ設定と無関係に戻るようになる。
+    #[test]
+    fn the_destination_report_alone_does_not_write_anything_back() {
+        let stamps = run_copy(false);
+        assert!(
+            stamps.is_empty(),
+            "設定 OFF では書き戻さないべき; got: {stamps:?}"
+        );
+    }
+}

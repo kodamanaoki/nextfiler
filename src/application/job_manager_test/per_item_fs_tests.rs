@@ -10,8 +10,8 @@ use super::super::{
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ProgressInfo, TransferDest, TransferSource, TrashedItem,
-    WritableFileSystem,
+    FileItem, FileSystem, FileType, NativeCopyOutcome, ProgressInfo, TransferDest, TransferSource,
+    TrashedItem, WritableFileSystem,
 };
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
@@ -198,9 +198,9 @@ impl WritableFileSystem for PartialFailureFs {
         _conflict: &mut ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
         (
-            vec![self.transferred.clone()],
+            NativeCopyOutcome::from_dests(vec![self.transferred.clone()]),
             Err(AppError::ItemsNotTransferred("dot.".into())),
         )
     }

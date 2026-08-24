@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::{ItemOutcome, ItemOutcomeKind, TransferUndoInfo, cross_fs_copy_items};
-use crate::domain::file_system::TransferDest;
+use crate::domain::file_system::{NativeCopyOutcome, TransferDest};
 
 /// copy/move 実行中に「実際に作られたトップレベル宛先」を集約し、Undo 可能か（`clean`）を
 /// 判定する補助（#560）。ネイティブ捕捉・ストリーミング双方の結果を受け取り、最後に
@@ -203,6 +203,32 @@ fn restore_native_dir_times(
         let pairs = super::transfer_timestamps::resolve_dest_paths(&d.dest, times);
         super::transfer_timestamps::apply_modified(dest_fs, &pairs);
     }
+}
+
+/// 宛先 FS が**自分で再現した**フォルダーへ、出所の更新日時を書き戻す（#1854）。
+///
+/// [`restore_native_dir_times`] と対になる、同じ目的の 2 本目。分かれているのは**実宛先を
+/// 知っている場所が違う**からで、書き戻しの規約（深いほうから・ベストエフォート）は
+/// [`transfer_timestamps::apply_modified`] の 1 本を共有する。
+///
+/// - 前走査の側は、相対セグメント列で子を指せる宛先だけが対象（合成パスが有効なアドレスに
+///   なる FS）。設定は [`capture_native_dir_times`] が見ていて、オフなら空が返る。
+/// - こちらは、サーバーサイド転送でフォルダーを受け付けず**器の作成＋配下のコピー**で階層を
+///   再現する宛先（Google Drive。#1844）。器を作ったのは FS 自身なので実 id を持てる。
+///
+/// **`enabled` を明示で受ける**のは、採取が FS 側で無条件に行われるため——1 件も往復を増やさず
+/// 採れる値なので FS には設定を渡しておらず、`reproduced` が空かどうかは関門にならない。
+///
+/// [`transfer_timestamps::apply_modified`]: super::transfer_timestamps::apply_modified
+fn restore_reproduced_dir_times(
+    enabled: bool,
+    dest_fs: &dyn FileSystem,
+    reproduced: &[(PathBuf, std::time::SystemTime)],
+) {
+    if !enabled {
+        return;
+    }
+    super::transfer_timestamps::apply_modified(dest_fs, reproduced);
 }
 
 /// [`group_transfer_items`] のグループ: 出所 FS と宛先の相対階層が同じ `(パス, 表示名)` 群。
@@ -924,7 +950,7 @@ impl FileJob for CopyJob {
                     // **失敗しても実績を先に取り込む**（#1720）。`?` で先に抜けると、実際に転送
                     // された項目が履歴へ載らず、直後の Undo が一つ前の無関係な操作を取り消す。
                     // 下のストリーミング経路（`(outcomes, res)`）と同じ形。
-                    let (dests, res) = src_fs
+                    let (outcome, res) = src_fs
                         .as_writable()
                         .map(|w| {
                             w.copy_items_partial(
@@ -937,7 +963,13 @@ impl FileJob for CopyJob {
                                 Some(ctx.cancellation_token),
                             )
                         })
-                        .unwrap_or_else(|| (Vec::new(), Err(unsupported_write_err())));
+                        .unwrap_or_else(|| {
+                            (NativeCopyOutcome::default(), Err(unsupported_write_err()))
+                        });
+                    let NativeCopyOutcome {
+                        dests,
+                        reproduced_dir_times,
+                    } = outcome;
                     // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
                     // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
                     let (_snapshots, acl_res) =
@@ -945,6 +977,14 @@ impl FileJob for CopyJob {
                     // 権限と同じく**運び終えた実績に対して**。フォルダーの更新日時は子を書いた
                     // 時点で進むので、シェルが全部書き終えたここが最初に効く位置（#1486）。
                     restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
+                    // 宛先 FS が階層を再現した経路（#1854）。上書きの後始末（一時名からの改名）も
+                    // `copy_items_partial` の中で終わっているので、**改名が進めた日時をここが
+                    // 上書きし直す**向きになる（Google Drive の改名は更新日時を動かす。#1845）。
+                    restore_reproduced_dir_times(
+                        self.preserve_dir_timestamps,
+                        self.dest_fs.as_ref(),
+                        &reproduced_dir_times,
+                    );
                     undo.add_native(&paths, dests);
                     // 転送のエラーを優先して伝播する。「宛先に無い」のほうが先に直すべき話で、
                     // 権限の食い違いは運べた項目についてしか言えない。
