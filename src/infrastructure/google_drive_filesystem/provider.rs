@@ -592,6 +592,15 @@ impl CloudProvider for GoogleDriveProvider {
     ///
     /// Google Drive は**同一フォルダー内の同名を許す**ため、ここで検出しないと衝突は
     /// エラーにすらならず黙って同名が 2 つできる。
+    ///
+    /// # リテラルのエスケープは [`escape_drive_literal`] へ（#1855）
+    ///
+    /// ここだけシングルクォートを手書きで潰しており、**バックスラッシュが素通り**していた。
+    /// Drive は `q` の文字列リテラルで `\` をエスケープ文字として読むので、`x\y` は
+    /// `name = 'x\y'` になり `\y` が不正なエスケープとして **400 Invalid Value**（実測
+    /// 2026-08-25、実アカウント）。名前に `\` を持てるのはこの FS 自身の性質（#1855）なので、
+    /// 到達するのは特殊な話ではない——**その名前のフォルダーをコピーしようとした最初の 1 回**で
+    /// 出る。`list_page` は最初からこの関数を使っており、割れていたのは片側だけだった。
     async fn find_existing<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -601,8 +610,8 @@ impl CloudProvider for GoogleDriveProvider {
         let parent_id = extract_file_id(dir);
         let q = format!(
             "'{}' in parents and name = '{}' and trashed = false",
-            parent_id.replace('\'', "\\'"),
-            name.replace('\'', "\\'"),
+            escape_drive_literal(&parent_id),
+            escape_drive_literal(name),
         );
         let fields = format!("files({})", FIELDS);
         let url = format!(

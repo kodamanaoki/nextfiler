@@ -719,6 +719,40 @@ fn test_resolve_existing_matches_name() {
     assert_eq!(found, Some(PathBuf::from("REAL_FILE_ID")));
 }
 
+/// 衝突検出の `q` は**バックスラッシュも潰す**（#1855。実機で発見）。
+///
+/// Drive は `q` の文字列リテラルで `\` をエスケープ文字として読む。`x\y` をそのまま埋めると
+/// `name = 'x\y'` になり、`\y` が不正なエスケープとして **400 Invalid Value** が返る（実測
+/// 2026-08-25、実アカウント）。ここは `\` を名前に持てる FS なので、到達するのは特殊な話では
+/// ない——**その名前のフォルダーを最初にコピーしようとした 1 回**で出る。
+///
+/// 測るのは綴りではなく**送り出された `q`**（percent-encode 後）。`%5C%5C` が 1 つに戻れば
+/// 落ちる。両方入りの `a\'b` も見るのは、退避の順序が逆だと `\\'` になってリテラルが閉じるため
+/// （`escape_drive_literal` の単体テストと同じ関心を、実際の要求の側からも縛る）。
+#[test]
+fn resolve_existing_escapes_backslashes_in_the_name() {
+    // (名前, `q` に現れるべき percent-encode 済みリテラル)
+    for (name, encoded) in [
+        (r"x\y", "%27x%5C%5Cy%27"),
+        (r"a\'b", "%27a%5C%5C%5C%27b%27"),
+    ] {
+        let mut server = Server::new();
+        let m = server
+            .mock("GET", Matcher::Regex(format!(r"^/files\?q=.*{encoded}")))
+            .with_status(200)
+            .with_body(r#"{"files":[{"id":"HIT","name":"n","mimeType":"text/plain"}]}"#)
+            .expect(1)
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let found = fs
+            .resolve_existing(Path::new("PARENT_ID"), name)
+            .unwrap_or_else(|e| panic!("resolve_existing({name:?}) が失敗した: {e}"));
+        assert_eq!(found, Some(PathBuf::from("HIT")), "名前: {name:?}");
+        m.assert();
+    }
+}
+
 /// 同名が存在しない場合は `None` を返す。
 #[test]
 fn test_resolve_existing_not_found() {
