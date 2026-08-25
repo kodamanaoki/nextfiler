@@ -416,10 +416,8 @@ fn spawn_streaming_download_streams_whole_body() {
         .create();
 
     let request = new_client().get(format!("{}/file", server.url()));
-    let mut reader = spawn_streaming_download(request, |r| async move {
-        Ok::<_, AppError>(r)
-    })
-    .expect("検査を通れば開けるはず");
+    let mut reader = spawn_streaming_download(request, |r| async move { Ok::<_, AppError>(r) })
+        .expect("検査を通れば開けるはず");
 
     let mut got = Vec::new();
     reader.read_to_end(&mut got).expect("読み切れるはず");
