@@ -1280,6 +1280,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "351b73ecd5556a7f3709fd1d61dff9149e7b7f9aab4e2483400c9b29d35b2afc"
 
 [[package]]
+name = "hadris-udf"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c8490765b591607a93f978f3edda74e5e9b7c6faff0157a584581523bdd7d1f"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "hadris-common",
+ "hadris-io",
+ "hadris-macros",
+ "hadris-path",
+ "spin",
+ "thiserror 2.0.19",
+]
+
+[[package]]
 name = "harfrust"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2070,6 +2086,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
+ "bytemuck",
  "bzip2",
  "cab",
  "chrono",
@@ -2082,6 +2099,7 @@ dependencies = [
  "fluent-syntax",
  "futures-core",
  "hadris-iso",
+ "hadris-udf",
  "hex",
  "hmac",
  "i18n-embed",

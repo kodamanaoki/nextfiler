@@ -11,6 +11,8 @@ use std::fs::File;
 use std::path::Path;
 use std::time::SystemTime;
 
+mod udf;
+
 #[derive(Default)]
 pub struct IsoArchiveProvider;
 
@@ -62,11 +64,22 @@ fn naive_to_system_time_with_offset(
     Some(SystemTime::from(dt.with_timezone(&chrono::Utc)))
 }
 
-/// 一覧・存在確認・読み取りが共通して使う名前空間（ディレクトリツリー）。
+/// 一覧・存在確認・読み取りが共通して使う名前空間。
 ///
-/// ISO は同じ内容を複数の名前空間で持てる（ISO 9660 の生名 / Rock Ridge / Joliet）。
+/// ISO は同じ内容を複数の名前空間で持てる（UDF / ISO 9660 の生名 / Rock Ridge / Joliet）。
 /// **どれを見るかを 1 か所で決めて全経路へ配る**——経路ごとに選ぶと、一覧に出た名前で
-/// `exists` が引けない・読めないという食い違いが出る。
+/// `exists` が引けない・読めないという食い違いが出る。その 1 か所が [`IsoView::open`]。
+enum IsoView {
+    /// UDF 名前空間（#1856）。走査と読み取りは [`udf`] が持つ。
+    Udf(udf::UdfView),
+    /// ISO 9660 系。`namespace` が生名 / Rock Ridge / Joliet のどれを読むかを持つ。
+    Iso9660 {
+        image: IsoImage<File>,
+        namespace: IsoNamespace,
+    },
+}
+
+/// ISO 9660 系のどの名前空間を読むか。
 #[derive(Clone, Copy)]
 struct IsoNamespace {
     /// この名前空間のルートディレクトリ。
@@ -75,16 +88,162 @@ struct IsoNamespace {
     joliet: bool,
 }
 
-impl IsoNamespace {
-    /// 使う名前空間を決める。
+/// 名前空間に依らないディレクトリの指し先。
+#[derive(Clone, Copy)]
+enum DirRef {
+    Udf(udf::IcbRef),
+    Iso9660(DirectoryRef),
+}
+
+impl DirRef {
+    /// このディレクトリの同一性。走査が同じディレクトリへ戻ったことを見るために使う。
+    fn id(&self) -> u64 {
+        match self {
+            DirRef::Udf(icb) => icb.logical_block_num as u64,
+            DirRef::Iso9660(dir) => dir.extent.0 as u64,
+        }
+    }
+}
+
+/// 名前空間に依らないエントリ 1 件。
+struct ViewEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    last_modified: Option<SystemTime>,
+    body: EntryBody,
+}
+
+/// エントリの中身へ辿り着くための、名前空間ごとの手掛かり。
+///
+/// ISO 9660 側を箱に入れているのは、`DirEntry` が RRIP のメタデータと追加 extent の
+/// `Vec` を抱えていて、UDF 側（ICB 16 バイト）との差が大きいため。
+enum EntryBody {
+    Udf(udf::IcbRef),
+    Iso9660(Box<DirEntry>),
+}
+
+impl IsoView {
+    /// 使う名前空間を決める。**優先順を書き下すのはここだけ**。
     ///
-    /// 優先順は Rock Ridge → Joliet → ISO 9660 の生名。`hadris-iso` の
-    /// `RootDirs::best_choice()` が持つ序列と同じだが、**条件をここに書き下す**——
-    /// あちらの順位は公開されていない係数表（`EntryType::usefulness`）で決まるので、
-    /// `Ord` に委ねると上流が係数を変えたときに黙って別の名前空間へ移る。
+    /// 順は **UDF → Rock Ridge → Joliet → ISO 9660 の生名**。
+    ///
+    /// UDF が頭なのは Windows がそう振る舞うから——UDF を持つ ISO では、ISO 9660 側に
+    /// 何が書かれていても Windows は UDF の名前を出す（IMAPI2FS で `Fs=4/5/7` の 3 種を
+    /// 作り `Mount-DiskImage` の列挙と突き合わせて実測）。UDF 名は Joliet の 64 文字上限も
+    /// 受けない。**UDF だけを持つ ISO は、ここを通らないと開くことすらできない**
+    /// ——`IsoImage::open` は LBA 16 に `CD001` を要求するが、UDF はそこに `BEA01` を置く。
+    ///
+    /// 続く 3 つは `hadris-iso` の `RootDirs::best_choice()` が持つ序列と同じだが、
+    /// **条件をここに書き下す**——あちらの順位は公開されていない係数表
+    /// （`EntryType::usefulness`）で決まるので、`Ord` に委ねると上流が係数を変えたときに
+    /// 黙って別の名前空間へ移る。同じ理由で `hadris-optical` の `OpenPolicy::PreferUdf`
+    /// にも乗らない。
     ///
     /// Rock Ridge を Joliet より上に置くのは、NM が全エントリに入るのが普通で、
     /// Joliet の 64 文字上限も受けないため（両方持つ ISO で実測）。
+    fn open(archive_path: &Path) -> Result<Self, AppError> {
+        // UDF として開けなかったら黙って ISO 9660 へ落ちる。UDF を持たない ISO が
+        // 大半で、そこでの失敗は「無い」という答えそのものだから——`parse_vrs` は
+        // LBA 16 から 16 セクターしか走査しないので空振りは安い。ボリューム認識
+        // シーケンスはあるが構造が壊れている ISO も、ISO 9660 側が読めるなら読む。
+        if let Ok(view) = udf::UdfView::open(archive_path) {
+            return Ok(IsoView::Udf(view));
+        }
+
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let image =
+            IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+        let namespace = IsoNamespace::select(&image);
+        Ok(IsoView::Iso9660 { image, namespace })
+    }
+
+    /// ルートディレクトリ。
+    fn root(&self) -> DirRef {
+        match self {
+            IsoView::Udf(view) => DirRef::Udf(view.root()),
+            IsoView::Iso9660 { namespace, .. } => DirRef::Iso9660(namespace.root),
+        }
+    }
+
+    /// ディレクトリ直下のエントリを、イメージ上の記録順のまま返す。
+    ///
+    /// 読めなかった 1 件は飛ばす（ISO 9660 側は元からそうしている）。ディレクトリ自体を
+    /// 開けなければ `Err`。
+    fn read_dir(&self, dir: DirRef) -> Result<Vec<ViewEntry>, AppError> {
+        match (self, dir) {
+            (IsoView::Udf(view), DirRef::Udf(icb)) => Ok(view
+                .read_dir(&icb)?
+                .into_iter()
+                .map(|entry| ViewEntry {
+                    name: entry.name,
+                    is_dir: entry.is_dir,
+                    size: entry.size,
+                    last_modified: entry.last_modified,
+                    body: EntryBody::Udf(entry.icb),
+                })
+                .collect()),
+            (IsoView::Iso9660 { image, namespace }, DirRef::Iso9660(dir_ref)) => {
+                let mut entries = Vec::new();
+                for item in image.open_dir(dir_ref).entries() {
+                    let Ok(item) = item else { continue };
+                    if item.is_special() {
+                        continue;
+                    }
+                    entries.push(ViewEntry {
+                        name: namespace.display_name(&item),
+                        is_dir: item.is_directory(),
+                        size: item.total_size(),
+                        last_modified: entry_last_modified(&item),
+                        body: EntryBody::Iso9660(Box::new(item)),
+                    });
+                }
+                Ok(entries)
+            }
+            // `DirRef` は必ずそれを返した `IsoView` へ渡される（この型の外へ出さない）。
+            _ => Err(AppError::ArchiveError(
+                "iso: namespace and directory reference do not match".into(),
+            )),
+        }
+    }
+
+    /// ディレクトリのエントリを、その中へ降りるための参照にする。
+    ///
+    /// ファイルには `None` を返す。UDF ではディレクトリもファイルも同じ ICB で指されるので、
+    /// ここで切らないと**ファイルを開ける「ディレクトリ」として答えてしまう**
+    /// （ISO 9660 側は `as_dir_ref` 自身が弾く）。呼び出し側の `is_dir` 判定を当てにしない。
+    fn as_dir_ref(&self, entry: &ViewEntry) -> Option<DirRef> {
+        if !entry.is_dir {
+            return None;
+        }
+        match (self, &entry.body) {
+            (_, EntryBody::Udf(icb)) => Some(DirRef::Udf(*icb)),
+            (IsoView::Iso9660 { image, .. }, EntryBody::Iso9660(item)) => {
+                item.as_dir_ref(image).ok().map(DirRef::Iso9660)
+            }
+            _ => None,
+        }
+    }
+
+    /// エントリ内容を読む。`limit` が `Some` なら先頭 `limit` バイトまで。
+    fn read_entry(&self, entry: &ViewEntry, limit: Option<u64>) -> Result<Vec<u8>, AppError> {
+        match (self, &entry.body) {
+            (IsoView::Udf(view), EntryBody::Udf(icb)) => view.read_file(icb, limit),
+            (IsoView::Iso9660 { image, .. }, EntryBody::Iso9660(item)) => match limit {
+                None => image
+                    .read_file(item)
+                    .map_err(|e| AppError::ArchiveError(e.to_string().into())),
+                Some(limit) => read_entry_prefix(image, item, limit),
+            },
+            _ => Err(AppError::ArchiveError(
+                "iso: namespace and entry do not match".into(),
+            )),
+        }
+    }
+}
+
+impl IsoNamespace {
+    /// ISO 9660 系のうちどれを読むかを決める。順序の根拠は [`IsoView::open`] にある。
     fn select(image: &IsoImage<File>) -> Self {
         let best = image.root_dir();
         let entry_type = best.entry_type();
@@ -202,48 +361,54 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
 }
 
 /// ディレクトリを再帰的にたどり、全エントリをフラットに収集する。
+///
+/// `visited` には既に降りたディレクトリの同一性を入れる。**ディレクトリの指し先は
+/// どちらの名前空間でもイメージ内の位置でしかない**ので、自分の祖先を指すイメージを
+/// 作れば素朴な再帰は戻ってこない（UDF の ICB はとくに作りやすい）。
+///
+/// 止めるのは祖先に戻ったときだけでなく、**2 度目に見たディレクトリすべて**。UDF の
+/// ディレクトリは親を 1 つしか持てない（`..` の FID は 1 本のポインター）ので、同じ
+/// ディレクトリを 2 度見たらそのイメージは壊れている。祖先だけを見る形にすると、
+/// 同じディレクトリを何度も指す細工で経路数が指数的に増える。
 fn collect_entries_recursive(
     entries: &mut Vec<ArchiveEntry>,
-    image: &IsoImage<File>,
-    namespace: IsoNamespace,
-    dir_ref: DirectoryRef,
+    view: &IsoView,
+    dir: DirRef,
     parent_path: &str,
+    visited: &mut HashSet<u64>,
 ) {
-    let dir = image.open_dir(dir_ref);
-    for item in dir.entries() {
-        let Ok(item) = item else { continue };
-        if item.is_special() {
-            continue;
-        }
-        let name = namespace.display_name(&item);
+    let Ok(items) = view.read_dir(dir) else {
+        return;
+    };
+    for item in items {
         let path = if parent_path.is_empty() {
-            name.clone()
+            item.name.clone()
         } else {
-            format!("{}/{}", parent_path, name)
+            format!("{}/{}", parent_path, item.name)
         };
 
-        if item.is_directory() {
+        if item.is_dir {
             entries.push(ArchiveEntry {
                 name: path.clone(),
                 path: path.clone(),
                 is_dir: true,
                 size: 0,
                 compressed_size: 0,
-                last_modified: None,
+                last_modified: item.last_modified,
             });
-            if let Ok(sub_ref) = item.as_dir_ref(image) {
-                collect_entries_recursive(entries, image, namespace, sub_ref, &path);
+            if let Some(sub) = view.as_dir_ref(&item)
+                && visited.insert(sub.id())
+            {
+                collect_entries_recursive(entries, view, sub, &path, visited);
             }
         } else {
-            let size = item.total_size();
-            let last_modified = entry_last_modified(&item);
             entries.push(ArchiveEntry {
                 name: path.clone(),
                 path: path.clone(),
                 is_dir: false,
-                size,
-                compressed_size: size,
-                last_modified,
+                size: item.size,
+                compressed_size: item.size,
+                last_modified: item.last_modified,
             });
         }
     }
@@ -262,40 +427,35 @@ fn path_components(internal_path: &str) -> Vec<&str> {
 
 /// 指定パスのディレクトリを開く。空パスはルートを指す。
 /// 見つからない場合は `None` を返す。
-fn open_dir_at<'a>(
-    image: &'a IsoImage<File>,
-    namespace: IsoNamespace,
-    internal_path: &str,
-) -> Option<hadris_iso::read::IsoDir<'a, File>> {
-    let components = path_components(internal_path);
-    if components.is_empty() {
-        return Some(image.open_dir(namespace.root));
+fn open_dir_at(view: &IsoView, internal_path: &str) -> Option<DirRef> {
+    let mut current = view.root();
+    for component in path_components(internal_path) {
+        let items = view.read_dir(current).ok()?;
+        let found = items
+            .iter()
+            .find(|item| item.is_dir && item.name.eq_ignore_ascii_case(component))?;
+        current = view.as_dir_ref(found)?;
     }
+    Some(current)
+}
 
-    // ルートから各コンポーネントをたどる
-    let mut current_ref = namespace.root;
-    for component in &components {
-        let dir = image.open_dir(current_ref);
-        let mut found = false;
-        for item in dir.entries() {
-            let Ok(item) = item else { continue };
-            if item.is_special() {
-                continue;
-            }
-            if item.is_directory() {
-                let name = namespace.display_name(&item);
-                if name.eq_ignore_ascii_case(component) {
-                    current_ref = item.as_dir_ref(image).ok()?;
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !found {
-            return None;
-        }
+/// 内部パスを「親ディレクトリ」と「末尾の名前」に割る。ルート直下なら親は空。
+fn split_parent(path_str: &str) -> Option<(&str, &str)> {
+    let components = path_components(path_str);
+    let target = *components.last()?;
+    match path_str.rfind('/') {
+        Some(idx) if components.len() > 1 => Some((&path_str[..idx], target)),
+        _ => Some(("", target)),
     }
-    Some(image.open_dir(current_ref))
+}
+
+/// 内部パスの表記を揃える（区切りを `/` に、前後の `/` を落とす）。
+fn normalize_internal_path(internal_path: &Path) -> String {
+    internal_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string()
 }
 
 impl ArchiveProvider for IsoArchiveProvider {
@@ -304,12 +464,11 @@ impl ArchiveProvider for IsoArchiveProvider {
     }
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let image =
-            IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-        let namespace = IsoNamespace::select(&image);
+        let view = IsoView::open(archive_path)?;
+        let root = view.root();
         let mut entries = Vec::new();
-        collect_entries_recursive(&mut entries, &image, namespace, namespace.root, "");
+        let mut visited = HashSet::from([root.id()]);
+        collect_entries_recursive(&mut entries, &view, root, "", &mut visited);
         Ok(entries)
     }
 
@@ -318,15 +477,10 @@ impl ArchiveProvider for IsoArchiveProvider {
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let path_str = internal_path.to_string_lossy().replace('\\', "/");
-        let path_str = path_str.trim_matches('/').to_string();
+        let path_str = normalize_internal_path(internal_path);
 
-        let file = File::open(archive_path).map_err(AppError::Io)?;
-        let image =
-            IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-
-        let namespace = IsoNamespace::select(&image);
-        let dir = open_dir_at(&image, namespace, &path_str).ok_or_else(|| {
+        let view = IsoView::open(archive_path)?;
+        let dir = open_dir_at(&view, &path_str).ok_or_else(|| {
             AppError::ArchiveError(format!("Directory not found: {path_str}").into())
         })?;
 
@@ -339,36 +493,18 @@ impl ArchiveProvider for IsoArchiveProvider {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
 
-        for item in dir.entries() {
-            let Ok(item) = item else { continue };
-            if item.is_special() {
+        for item in view.read_dir(dir)? {
+            if !seen.insert(item.name.clone()) {
                 continue;
             }
-            let name = namespace.display_name(&item);
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if item.is_directory() {
-                entries.push(ArchiveEntry {
-                    name: name.clone(),
-                    path: format!("{}{}", parent_prefix, name),
-                    is_dir: true,
-                    size: 0,
-                    compressed_size: 0,
-                    last_modified: None,
-                });
-            } else {
-                let size = item.total_size();
-                let last_modified = entry_last_modified(&item);
-                entries.push(ArchiveEntry {
-                    name: name.clone(),
-                    path: format!("{}{}", parent_prefix, name),
-                    is_dir: false,
-                    size,
-                    compressed_size: size,
-                    last_modified,
-                });
-            }
+            entries.push(ArchiveEntry {
+                path: format!("{}{}", parent_prefix, item.name),
+                name: item.name,
+                is_dir: item.is_dir,
+                size: if item.is_dir { 0 } else { item.size },
+                compressed_size: if item.is_dir { 0 } else { item.size },
+                last_modified: item.last_modified,
+            });
         }
 
         entries.sort_by(|a, b| {
@@ -382,56 +518,38 @@ impl ArchiveProvider for IsoArchiveProvider {
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
-        let path_str = entry_path.to_string_lossy().replace('\\', "/");
-        let path_str = path_str.trim_matches('/').to_string();
-
+        let path_str = normalize_internal_path(entry_path);
         if path_str.is_empty() {
             return true;
         }
 
-        let Ok(file) = File::open(archive_path) else {
+        let Ok(view) = IsoView::open(archive_path) else {
             return false;
         };
-        let Ok(image) = IsoImage::open(file) else {
+        let Some((parent_path, target_name)) = split_parent(&path_str) else {
             return false;
         };
-
-        // 最後のコンポーネントをターゲットとして、親ディレクトリのエントリを走査する
-        let components = path_components(&path_str);
-        let (parent_path, target_name) = if components.len() == 1 {
-            ("", components[0])
-        } else {
-            let idx = path_str.rfind('/').unwrap();
-            (&path_str[..idx], components[components.len() - 1])
+        let Some(dir) = open_dir_at(&view, parent_path) else {
+            return false;
         };
-
-        let namespace = IsoNamespace::select(&image);
-        let Some(dir) = open_dir_at(&image, namespace, parent_path) else {
+        let Ok(items) = view.read_dir(dir) else {
             return false;
         };
 
-        for item in dir.entries() {
-            let Ok(item) = item else { continue };
-            if item.is_special() {
-                continue;
-            }
-            let name = namespace.display_name(&item);
-            if name.eq_ignore_ascii_case(target_name) {
-                return true;
-            }
-        }
-
-        false
+        items
+            .iter()
+            .any(|item| item.name.eq_ignore_ascii_case(target_name))
     }
 
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         read_entry_limited(archive_path, entry_path, None)
     }
 
-    /// ISO は非圧縮なので展開比による増幅は無いが、`read_file()` はディレクトリレコードの
-    /// 申告サイズぶんのバッファを**読む前に確保する**（`vec![0u8; total_size()]`）。嘘の
-    /// `data_len` で巨大な確保を起こせるため、`limit` を超える分は確保も読み取りもしない
-    /// （#1091）。extent を辿って必要なぶんだけ範囲読みする。
+    /// ISO は非圧縮なので展開比による増幅は無いが、申告サイズぶんのバッファを**読む前に
+    /// 確保する**経路がある（ISO 9660 側の `read_file()` は `vec![0u8; total_size()]`）。
+    /// 嘘の `data_len` / `information_length` で巨大な確保を起こせるため、`limit` を
+    /// 超える分は確保も読み取りもしない（#1091）。どちらの名前空間でも extent を辿って
+    /// 必要なぶんだけ範囲読みする。
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -448,46 +566,21 @@ fn read_entry_limited(
     entry_path: &Path,
     limit: Option<u64>,
 ) -> Result<Vec<u8>, AppError> {
-    let path_str = entry_path.to_string_lossy().replace('\\', "/");
-    let path_str = path_str.trim_matches('/').to_string();
+    let path_str = normalize_internal_path(entry_path);
+    let not_found =
+        || AppError::ArchiveError(format!("Entry not found: {path_str}").into()) as AppError;
 
-    let file = File::open(archive_path).map_err(AppError::Io)?;
-    let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
+    let view = IsoView::open(archive_path)?;
+    let (parent_path, target_name) = split_parent(&path_str).ok_or_else(not_found)?;
+    let dir = open_dir_at(&view, parent_path).ok_or_else(not_found)?;
 
-    let components = path_components(&path_str);
-    let (parent_path, target_name) = if components.len() == 1 {
-        ("".to_string(), components[0].to_string())
-    } else {
-        let idx = path_str.rfind('/').unwrap();
-        (
-            path_str[..idx].to_string(),
-            components[components.len() - 1].to_string(),
-        )
-    };
+    let items = view.read_dir(dir)?;
+    let entry = items
+        .iter()
+        .find(|item| !item.is_dir && item.name.eq_ignore_ascii_case(target_name))
+        .ok_or_else(not_found)?;
 
-    let namespace = IsoNamespace::select(&image);
-    let dir = open_dir_at(&image, namespace, &parent_path)
-        .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}").into()))?;
-
-    for item in dir.entries() {
-        let Ok(item) = item else { continue };
-        if item.is_special() || item.is_directory() {
-            continue;
-        }
-        let name = namespace.display_name(&item);
-        if name.eq_ignore_ascii_case(&target_name) {
-            return match limit {
-                None => image
-                    .read_file(&item)
-                    .map_err(|e| AppError::ArchiveError(e.to_string().into())),
-                Some(limit) => read_entry_prefix(&image, &item, limit),
-            };
-        }
-    }
-
-    Err(AppError::ArchiveError(
-        format!("Entry not found: {path_str}").into(),
-    ))
+    view.read_entry(entry, limit)
 }
 
 /// ISO 9660 の論理セクタ長（バイト）。`hadris_iso` がファイルデータの位置計算に使う値と同じ。
@@ -505,7 +598,7 @@ fn iso_io_error(error: hadris_iso::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::from(error.kind()), error.to_string())
 }
 
-/// エントリの先頭 `limit` バイトまでを extent を辿って読む。
+/// エントリの先頭 `limit` バイトまでを extent を辿って読む（ISO 9660 側）。
 ///
 /// 確保するのは `min(申告サイズ, limit)` ぶんだけなので、`data_len` が嘘でも過大な確保に
 /// ならない（多重 extent のファイルにも対応する）。
@@ -517,7 +610,6 @@ fn read_entry_prefix(
     let wanted = entry.total_size().min(limit);
     let wanted = usize::try_from(wanted)
         .map_err(|_| AppError::ArchiveError("iso entry prefix does not fit in memory".into()))?;
-
     let mut buffer = vec![0u8; wanted];
     let mut offset = 0usize;
     for extent in entry.extents() {
@@ -543,10 +635,16 @@ mod tests {
     use super::*;
     use crate::infrastructure::archive_entry_test_support::summarize;
 
-    fn fixture_path() -> std::path::PathBuf {
+    /// `tests/fixtures/` に置いた ISO のパス。
+    fn fixture(name: &str) -> std::path::PathBuf {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        path.push("tests/fixtures/test.iso");
+        path.push("tests/fixtures");
+        path.push(name);
         path
+    }
+
+    fn fixture_path() -> std::path::PathBuf {
+        fixture("test.iso")
     }
 
     // --- `tests/fixtures/test.iso` の中身（静的にコミット済みなので期待値は固定できる） ---
@@ -1066,6 +1164,344 @@ mod tests {
                 .read_entry(&iso_path, Path::new(RRIP_LONG))
                 .unwrap(),
             RRIP_LONG_CONTENT
+        );
+    }
+    // --- UDF 名前空間（#1856） ---
+    //
+    // フィクスチャは**リポジトリに置いた実物**——Windows の IMAPI2FS が作った
+    // `Fs=4`（UDF のみ）と `Fs=5`（ISO 9660 + UDF）。上の Joliet 側のようにその場で
+    // 書き出さないのは、**読む側と同じ系統のコードで書くと自己整合してしまう**ため
+    // （実際のイメージとの綴りの割れが原理的に出ない）。1 本 1.1 MB あるがほとんどが 0 なので、
+    // git のオブジェクトは 2 本あわせて 8 KB 弱に収まる（実測 5,217 + 2,083 バイト）。
+    //
+    // 生成手順（`FileSystemsToCreate` だけを変えて 2 本作る）:
+    //
+    //   $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+    //   $fsi.FileSystemsToCreate = 4          # udf_only.iso / 5 なら udf_iso9660.iso
+    //   $fsi.VolumeName = "TESTVOL"
+    //   $fsi.Root.AddTree($src, $false)
+    //   # $fsi.CreateResultImage().ImageStream を IStream::CopyTo でファイルへ落とす
+    //
+    // 元ツリーの更新日時は 2026-08-24T12:34:56Z に揃えてある（UDF は UTC で記録される）。
+
+    /// 8.3 に落ちると復元できない長さの名前。
+    const UDF_LONG: &str = "Long File Name With Spaces.txt";
+    const UDF_LONG_CONTENT: &[u8] = b"long ascii";
+    /// 8.3 では `______~1.TXT` に潰れる名前。
+    const UDF_JA: &str = "日本語ファイル名.txt";
+    const UDF_JA_CONTENT: &[u8] = b"japanese";
+    /// 8.3 のままでも壊れない名前。復号が短い名前を傷つけないことの対照。
+    const UDF_PLAIN: &str = "SHORT.TXT";
+    const UDF_PLAIN_CONTENT: &[u8] = b"short";
+    /// **BMP の外**にある文字を含む名前。CS0 の UTF-16 をコードユニット単位で
+    /// `char` へ変換する実装（`hadris_udf::dir::decode_filename`）だと
+    /// `emoji-.txt` に化ける。UDF を読むだけでは足りないことの観測点。
+    const UDF_EMOJI: &str = "emoji-😀.txt";
+    const UDF_EMOJI_CONTENT: &[u8] = b"emoji";
+    const UDF_DIR: &str = "Sub Folder With Long Name";
+    const UDF_INNER: &str = "Inner Long Name.txt";
+    const UDF_INNER_CONTENT: &[u8] = b"inner";
+
+    fn udf_inner_path() -> String {
+        format!("{UDF_DIR}/{UDF_INNER}")
+    }
+
+    /// フィクスチャの元ツリーに与えた更新日時。UDF は type = 0（UTC）で記録する。
+    fn udf_fixture_mtime() -> SystemTime {
+        use chrono::TimeZone;
+        SystemTime::from(
+            chrono::Utc
+                .with_ymd_and_hms(2026, 8, 24, 12, 34, 56)
+                .single()
+                .expect("固定した日時は一意"),
+        )
+    }
+
+    /// ISO 9660 の生名をそのまま拾う。**2 つの名前空間が別の答えを返すこと**を
+    /// 確かめるためだけに使う——同じ答えなら優先順を入れ替える変異が素通りする。
+    fn iso9660_raw_names(iso_path: &Path) -> Vec<String> {
+        let image = IsoImage::open(File::open(iso_path).expect("フィクスチャを開ける"))
+            .expect("ISO 9660 としても開ける");
+        let root = image.root_dir().dir_ref();
+        image
+            .open_dir(root)
+            .entries()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| !entry.is_special())
+            .map(|entry| String::from_utf8_lossy(entry.record.name()).into_owned())
+            .collect()
+    }
+
+    /// UDF の名前空間が使われているときに見えるべき姿。
+    ///
+    /// 一覧・下位ディレクトリ・存在確認・読み取りの 4 経路すべてを通す——**どれか 1 つが
+    /// 別の名前空間を見ていると、一覧に出た名前で開けないという形で壊れる**ため。
+    fn assert_udf_view(iso_path: &Path) {
+        let provider = IsoArchiveProvider;
+        let inner_path = udf_inner_path();
+        let long_size = UDF_LONG_CONTENT.len() as u64;
+        let ja_size = UDF_JA_CONTENT.len() as u64;
+        let plain_size = UDF_PLAIN_CONTENT.len() as u64;
+        let emoji_size = UDF_EMOJI_CONTENT.len() as u64;
+        let inner_size = UDF_INNER_CONTENT.len() as u64;
+
+        // ルート直下はディレクトリが先、その中で名前順。
+        assert_eq!(
+            summarize(&provider.list_directory(iso_path, Path::new("")).unwrap()),
+            vec![
+                (UDF_DIR, UDF_DIR, true, 0, 0),
+                (UDF_LONG, UDF_LONG, false, long_size, long_size),
+                (UDF_PLAIN, UDF_PLAIN, false, plain_size, plain_size),
+                (UDF_EMOJI, UDF_EMOJI, false, emoji_size, emoji_size),
+                (UDF_JA, UDF_JA, false, ja_size, ja_size),
+            ]
+        );
+
+        assert_eq!(
+            summarize(
+                &provider
+                    .list_directory(iso_path, Path::new(UDF_DIR))
+                    .unwrap()
+            ),
+            vec![(
+                UDF_INNER,
+                inner_path.as_str(),
+                false,
+                inner_size,
+                inner_size
+            )]
+        );
+
+        // フラット列挙はレコード順のままなので、並べ替えてから突き合わせる
+        // （順序は書き出し側の都合で、こちらの契約ではない）。
+        let mut flat = provider.list_entries(iso_path).unwrap();
+        flat.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            summarize(&flat),
+            vec![
+                (UDF_LONG, UDF_LONG, false, long_size, long_size),
+                (UDF_PLAIN, UDF_PLAIN, false, plain_size, plain_size),
+                (UDF_DIR, UDF_DIR, true, 0, 0),
+                (
+                    inner_path.as_str(),
+                    inner_path.as_str(),
+                    false,
+                    inner_size,
+                    inner_size
+                ),
+                (UDF_EMOJI, UDF_EMOJI, false, emoji_size, emoji_size),
+                (UDF_JA, UDF_JA, false, ja_size, ja_size),
+            ]
+        );
+
+        for path in [UDF_LONG, UDF_JA, UDF_EMOJI, UDF_DIR, inner_path.as_str()] {
+            assert!(
+                provider.exists(iso_path, Path::new(path)),
+                "{path} はフィクスチャに存在する"
+            );
+        }
+        assert!(!provider.exists(iso_path, Path::new(MISSING)));
+
+        for (path, content) in [
+            (UDF_JA, UDF_JA_CONTENT),
+            (UDF_EMOJI, UDF_EMOJI_CONTENT),
+            (inner_path.as_str(), UDF_INNER_CONTENT),
+        ] {
+            assert_eq!(
+                provider.read_entry(iso_path, Path::new(path)).unwrap(),
+                content,
+                "{path} の中身"
+            );
+        }
+
+        assert!(
+            provider.read_entry(iso_path, Path::new(UDF_DIR)).is_err(),
+            "ディレクトリはファイルとして読めない"
+        );
+    }
+
+    /// UDF だけを持つ ISO を開いて長い名前を出す（#1856 の症状 1）。
+    ///
+    /// この ISO は **ISO 9660 としては開けない**——`IsoImage::open` は LBA 16 に `CD001` を
+    /// 要求するが、UDF のボリューム認識シーケンスはそこに `BEA01` を置く。つまり UDF を
+    /// 読めなければ 8.3 に化けるのではなく、一覧そのものが出ない。
+    #[test]
+    fn udf_only_iso_is_listed_with_long_names() {
+        let iso_path = fixture("udf_only.iso");
+
+        assert!(
+            IsoImage::open(File::open(&iso_path).unwrap()).is_err(),
+            "ISO 9660 として開けてしまうなら、このフィクスチャは UDF 単独ではない"
+        );
+
+        assert_udf_view(&iso_path);
+    }
+
+    /// ISO 9660 と UDF の両方を持つ ISO では UDF を採る（#1856 の症状 2）。
+    ///
+    /// **先に 2 つの名前空間が別の答えを返すことを確かめる**——同じ答えを返す ISO では、
+    /// 優先順を入れ替える変異が素通りする（#1842 で踏んだ穴と同じ形）。
+    #[test]
+    fn udf_wins_over_iso9660() {
+        let iso_path = fixture("udf_iso9660.iso");
+
+        let raw = iso9660_raw_names(&iso_path);
+        assert!(
+            raw.iter().any(|name| name.contains('~')),
+            "ISO 9660 側が 8.3 に潰れていないと、2 つの名前空間を区別できない: {raw:?}"
+        );
+        assert!(
+            !raw.iter().any(|name| name.starts_with(UDF_LONG)),
+            "ISO 9660 側に長い名前があるなら、この検査は UDF を見たことの証明にならない: {raw:?}"
+        );
+
+        assert_udf_view(&iso_path);
+    }
+
+    /// 更新日時を ICB から読む。
+    ///
+    /// `hadris_udf` の `UdfDirEntry` は日時を持たないので、そこへ素直に乗ると
+    /// **ISO 9660 + UDF の ISO では今まで出ていた日付が消える**。ディレクトリも含めて
+    /// 全エントリに入ることを見る。
+    #[test]
+    fn udf_entries_carry_the_modification_time() {
+        let expected = udf_fixture_mtime();
+        for name in ["udf_only.iso", "udf_iso9660.iso"] {
+            let entries = IsoArchiveProvider.list_entries(&fixture(name)).unwrap();
+            assert!(!entries.is_empty());
+            for entry in &entries {
+                assert_eq!(
+                    entry.last_modified,
+                    Some(expected),
+                    "{name} の {} に更新日時が乗っていない",
+                    entry.path
+                );
+            }
+        }
+    }
+
+    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
+    ///
+    /// `hadris_udf` の `read_file` は全量を読むので、UDF 側でも割り当て記述子を辿って
+    /// 必要なぶんだけ読む。
+    #[test]
+    fn udf_bounded_read_returns_only_the_prefix() {
+        let iso_path = fixture("udf_only.iso");
+        let provider = IsoArchiveProvider;
+        let entry = Path::new(UDF_LONG);
+
+        let whole = provider.read_entry(&iso_path, entry).unwrap();
+        assert_eq!(whole, UDF_LONG_CONTENT);
+
+        let prefix = provider.read_entry_bounded(&iso_path, entry, 4).unwrap();
+        assert_eq!(prefix.len(), 4);
+        assert_eq!(prefix, whole[..4]);
+
+        // 上限がエントリ全体より大きければ切り詰めない。
+        assert_eq!(
+            provider
+                .read_entry_bounded(&iso_path, entry, 1 << 20)
+                .unwrap(),
+            whole
+        );
+    }
+
+    /// `UDF_DIR` を指す FID の ICB を `block` へ書き換え、書き換えた数を返す。
+    ///
+    /// FID の可変長部（名前）は `38 + implementation_use_length` の位置から始まる。
+    /// 名前のバイト列を探し、そこから逆に FID の先頭を当てる——タグ識別子・
+    /// implementation use 長・名前の長さの 3 つが揃う位置は 1 つしかない。
+    ///
+    /// 名前は **CS0 圧縮 ID 16（UTF-16BE）**で探す。IMAPI2FS は ASCII だけの名前も 16 で
+    /// 書く（このフィクスチャを生バイトで走査して確認。ID 8 の綴りは 1 件も無い）。
+    fn repoint_subdir_icb(image: &mut [u8], block: u32) -> usize {
+        const FID_BASE_SIZE: usize = 38;
+        /// FID 先頭から ICB の `logical_block_num` までのバイト数
+        /// （タグ 16 + 版数 2 + 特性 1 + 名前長 1 + ICB の `extent_length` 4）。
+        const ICB_BLOCK_OFFSET: usize = 24;
+
+        let mut needle = vec![16u8];
+        for unit in UDF_DIR.encode_utf16() {
+            needle.extend_from_slice(&unit.to_be_bytes());
+        }
+        let name_len = u8::try_from(needle.len()).unwrap();
+
+        let mut patched = 0usize;
+        for pos in 0..image.len().saturating_sub(needle.len()) {
+            if &image[pos..pos + needle.len()] != needle.as_slice() {
+                continue;
+            }
+            for impl_use in 0..=64usize {
+                let Some(start) = pos.checked_sub(FID_BASE_SIZE + impl_use) else {
+                    break;
+                };
+                let tag = u16::from_le_bytes([image[start], image[start + 1]]);
+                let declared_impl_use =
+                    u16::from_le_bytes([image[start + 36], image[start + 37]]) as usize;
+                if tag != 257 || declared_impl_use != impl_use || image[start + 19] != name_len {
+                    continue;
+                }
+                image[start + ICB_BLOCK_OFFSET..start + ICB_BLOCK_OFFSET + 4]
+                    .copy_from_slice(&block.to_le_bytes());
+                patched += 1;
+                break;
+            }
+        }
+        patched
+    }
+
+    /// ディレクトリが自分の祖先を指していても走査は止まる。
+    ///
+    /// **ディレクトリの指し先はイメージ内の位置でしかない**ので、UDF の ICB を書き換えれば
+    /// 循環は簡単に作れる。素朴な再帰は戻ってこない（スタックを使い切ってプロセスごと
+    /// 落ちる）ため、既に降りたディレクトリを覚えて 2 度目で止める。
+    #[test]
+    fn a_directory_cycle_does_not_recurse_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = std::fs::read(fixture("udf_only.iso")).unwrap();
+
+        // ルートの ICB は「そこへ戻ったら循環」という唯一の相手なので、決め打ちにせず
+        // 実際に開いて引く。
+        let root_block = udf::UdfView::open(&fixture("udf_only.iso"))
+            .expect("UDF として開ける")
+            .root()
+            .logical_block_num;
+        assert_eq!(
+            repoint_subdir_icb(&mut bytes, root_block),
+            1,
+            "書き換える FID がちょうど 1 つ無いと、この検査は循環していないイメージを見ている"
+        );
+
+        let iso_path = write_iso(&dir, "cycle.iso", &bytes);
+        let entries = IsoArchiveProvider
+            .list_entries(&iso_path)
+            .expect("循環していても列挙は返る");
+
+        // `UDF_DIR` はルート自身を指すようになったので、そこへは降りない。
+        // ルート直下の 5 件だけが出て、`UDF_DIR/…` は 1 件も出ない。
+        let mut paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![UDF_LONG, UDF_PLAIN, UDF_DIR, UDF_EMOJI, UDF_JA]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "循環を辿り直している"
+        );
+    }
+
+    /// UDF を持たない ISO は今までどおり ISO 9660 として読む。
+    ///
+    /// UDF の判定は「無い」という答えを返すのが常態なので、**空振りが安全側に倒れること**
+    /// をここで固定する（`parse_vrs` は LBA 16 から 16 セクターしか走査しない）。
+    #[test]
+    fn plain_iso9660_is_unaffected_by_the_udf_probe() {
+        let entries = IsoArchiveProvider.list_entries(&fixture_path()).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            vec![SUBDIR, INNER_PATH, ROOT_FILE]
         );
     }
 }

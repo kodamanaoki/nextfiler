@@ -139,6 +139,13 @@ cab = "0.6.0"
 # ISO 9660 の展開。**2.1 未満へ下げてはいけない**——2.0.0 までは推移的に GPL-3.0 の
 # `noalloc` を引く（`hadris-common` が 2.1.0 で `heapless` へ置き換えた）。#1837
 hadris-iso = "2.1"
+# ISO の UDF 名前空間（#1856）。`hadris-iso` と同じ `hxyulin/hadris` の同じ版で MIT。
+# 使うのは**ボリュームを開くところまで**で、ディレクトリ走査と ICB 読みは
+# `infrastructure/iso_provider/udf.rs` が持つ（理由はそちらの冒頭）。
+hadris-udf = "2.1"
+# `hadris-udf` のオンディスク構造体（`Pod`）を生バイトから読むために直接使う。
+# 依存グラフには既に入っていて、増えるのは直接依存の宣言だけ。
+bytemuck = "1"
 delharc = { version = "0.7.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"

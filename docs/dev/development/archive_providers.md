@@ -270,17 +270,27 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
 ### IsoArchiveProvider
 
 - **対応拡張子**: `.iso`
-- **依存クレート**: `hadris-iso`
-- **特記事項**: ISO 9660 イメージをディレクトリツリーとして列挙する。
-  ISO は同じ内容を**複数の名前空間**で持てるため、どれを見るかを `IsoNamespace::select` が
+- **依存クレート**: `hadris-iso` / `hadris-udf`
+- **特記事項**: 光ディスクイメージをディレクトリツリーとして列挙する。
+  ISO は同じ内容を**複数の名前空間**で持てるため、どれを見るかを `IsoView::open` が
   1 か所で決めて一覧・存在確認・読み取りの全経路へ配る（経路ごとに選ぶと、一覧に出た名前で
-  開けないという食い違いが出る）。優先順は **Rock Ridge → Joliet → ISO 9660 の生名**。
-  Rock Ridge が上なのは、`NM` が全エントリに入るのが普通で Joliet の 64 文字上限も
-  受けないため。
+  開けないという食い違いが出る）。優先順は
+  **UDF → Rock Ridge → Joliet → ISO 9660 の生名**。
 
-  `hadris-iso` の `RootDirs::best_choice()` も同じ順位だが、こちらは**条件を書き下す**。
-  あちらの順位は公開されていない係数表（`EntryType::usefulness`）で決まるので、`Ord` に
-  委ねると上流が係数を変えたときに黙って別の名前空間へ移る。
+  **UDF が頭なのは Windows がそう振る舞うから**（#1856）。UDF を持つ ISO では、ISO 9660 側に
+  何が書かれていても Windows は UDF の名前を出す（IMAPI2FS で `Fs=4/5/7` の 3 種を作り
+  `Mount-DiskImage` の列挙と突き合わせて実測）。UDF 名は Joliet の 64 文字上限も受けない。
+  **UDF だけを持つ ISO は、UDF を読まないと開くことすらできない**——`IsoImage::open` は
+  LBA 16 に `CD001` を要求するのに対し、UDF のボリューム認識シーケンスはそこに `BEA01` を
+  置くため `InvalidData` で落ちる。`IsoView::open` は UDF として開けなければ黙って ISO 9660 へ
+  落ちる（UDF を持たない ISO が大半で、そこでの失敗は「無い」という答えそのもの。
+  `parse_vrs` は LBA 16 から 16 セクターしか走査しないので空振りは安い）。
+
+  Rock Ridge が Joliet より上なのは、`NM` が全エントリに入るのが普通で Joliet の
+  64 文字上限も受けないため。この 3 つは `hadris-iso` の `RootDirs::best_choice()` と同じ
+  順位だが、こちらは**条件を書き下す**。あちらの順位は公開されていない係数表
+  （`EntryType::usefulness`）で決まるので、`Ord` に委ねると上流が係数を変えたときに黙って
+  別の名前空間へ移る。同じ理由で `hadris-optical` の `OpenPolicy::PreferUdf` にも乗らない。
 
   **Joliet の検出は上流の欠陥を自前で迂回している**（#1842）。`hadris-iso` は SVD の
   エスケープシーケンス欄を `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
@@ -296,12 +306,36 @@ enum を持つ（#866）。目的が違うため統合していない——閲�
   この 2 層のためで、テストは**エスケープ欄の埋め方だけを変えた 2 つの ISO** で同じ姿に
   なることを見る。
 
-  なお `hadris-iso` に UDF の読み取りは無い（#1856）。**分かれ目は ISO 9660 の名前空間が
-  在るかどうか**で、症状は構成によって 2 通りになる。ISO 9660 + UDF（Joliet 無し）は開けるが、
-  長い名前は UDF の側にしか無いので 8.3 のまま出る。**UDF だけの ISO は開くことすらできない**
-  ——`VolumeDescriptorList::parse` は LBA 16 に `CD001` を要求するのに対し、UDF の
-  ボリューム認識シーケンスはそこに `BEA01` を置くため、`IsoImage::open` が `InvalidData` で
-  落ちて一覧そのものが出ない。実測と再現手順は #1856 に置いた。
+  **UDF は `hadris-udf` に「ボリュームを開くところまで」だけを任せる**（#1856）。VRS →
+  Anchor Volume Descriptor Pointer → ボリューム記述子列 → File Set Descriptor の解決と、
+  記述子の型・タグ検証・FID の切り出しはあちらのもので、**ディレクトリの走査と ICB の
+  読み取りは `iso_provider/udf.rs` が持つ**。クレートの一覧（`UdfDir` / `read_file`）に
+  乗らない理由が 3 つあり、どれも ICB を自分で 1 回読めば同時に解ける。
+
+  1. `UdfDirEntry` は**更新日時を持たない**。ISO 9660 側は日時を出しているので、そのまま
+     乗ると `ISO 9660 + UDF` の ISO で日付列が消える。
+  2. **先頭だけを読む口が無い**（`read_file` は全量）。`read_entry_bounded` の契約
+     ——「上限を超える分は展開しない」（#1091）——を満たせない。
+  3. `dir::decode_filename` が CS0 圧縮 ID 16（UTF-16BE）を 1 コードユニットずつ
+     `char::from_u32` に掛けるので、**サロゲートペアが黙って落ちる**（`emoji-😀.txt` が
+     `emoji-.txt` になるのを実測）。生バイトは `UdfDirEntry` に残らないため、クレートの
+     一覧に乗る限り外からは直せない。
+
+  クレート側の一覧は種別とサイズを埋めるためだけに子の ICB を読み直すので（Known
+  Limitations の「one extra seek per file」）、自前で走査すればその重複も無くなる。
+  **ただしルート直下だけは例外**——ルートの ICB は File Set Descriptor にあるのに
+  `UdfVolume` が公開していないので、`IsoView::open` は ECMA-167 4/14.4.3 の「ルートの親 FID は
+  ルート自身を指す」規約に頼ってクレートの `root_dir()` を 1 度だけ通る。そのぶんルート直下は
+  二重に読む（ルート 500 件で 1.0〜1.3 ms・通常のルートで 11〜15 µs の実測）。避けるには
+  ボリューム記述子列の走査と partition map の解決を自前で持つことになる。
+
+  **UDF のフィクスチャだけはリポジトリに実物を置く**（`tests/fixtures/udf_only.iso` /
+  `udf_iso9660.iso`。IMAPI2FS 製で `FileSystemsToCreate` が `4` と `5`）。Joliet 側のように
+  その場で書き出さないのは、**読む側と同じ系統のコードで書くと自己整合してしまう**ため。
+  1 本 1.1 MB あるがほとんどが 0 なので、git のオブジェクトは 2 本あわせて 8 KB 弱に収まる
+  （実測 5,217 + 2,083 バイト）。優先順の検査は
+  **2 つの名前空間が別の答えを返すことを先に確かめる**——同じ答えなら、順序を入れ替える
+  変異が素通りする。
 
 ### LzhArchiveProvider
 
