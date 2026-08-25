@@ -500,6 +500,33 @@ async fn create_dir_sends_the_name_verbatim_and_keeps_the_parent_id() {
     m.assert_async().await;
 }
 
+/// 名前が空なら往復せずに弾く（作る先の無い要求を Box へ投げない、#1855）。
+///
+/// FS 層にも関門があるが（#1871）、**`copy_tree` は器を作るのにこの `create_dir` を直に
+/// 呼ぶ**のでそこには届かない。守っている窓が違うので、ガードもテストも別に要る。
+#[tokio::test]
+async fn create_dir_rejects_an_empty_name_without_a_round_trip() {
+    let mut server = Server::new_async().await;
+    let never = server
+        .mock("POST", "/folders")
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let err = provider
+        .create_dir(&http!(client, url), Path::new("box://PARENT_ID"), "")
+        .await
+        .expect_err("名前が無ければ失敗すること");
+    assert!(
+        matches!(err, AppError::InvalidPath(_)),
+        "InvalidPath で返ること: {err:?}"
+    );
+    never.assert_async().await;
+}
+
 /// `resolve_existing`（WritableFileSystem 経由）は親フォルダーを列挙し、名前一致した
 /// アイテムの実 id を返す。
 #[test]

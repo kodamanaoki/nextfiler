@@ -1368,7 +1368,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     /// [`join_child`]: crate::domain::fs_boundary_path::join_child
     /// [`split_child`]: crate::domain::fs_boundary_path::split_child
     /// [`resolve_context`]: crate::infrastructure::graph_filesystem::GraphProvider::resolve_context
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,

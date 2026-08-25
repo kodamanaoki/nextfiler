@@ -488,7 +488,7 @@ fn office_can_open(secure: bool, has_credentials: bool, platform_trusted: bool) 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl WritableFileSystem for WebDavFileSystem {
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,

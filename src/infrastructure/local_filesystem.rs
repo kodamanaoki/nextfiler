@@ -250,7 +250,7 @@ impl WritableFileSystem for LocalFileSystem {
         crud::set_attributes(path, attributes)
     }
 
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,

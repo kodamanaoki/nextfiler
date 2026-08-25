@@ -309,6 +309,49 @@ fn test_create_dir_under_a_key_appends_to_the_parent_key() {
     put.assert();
 }
 
+/// 名前が空なら**何も PUT しない**（#1871）。
+///
+/// 関門は [`WritableFileSystem::create_dir`] 側の 1 本だが、S3 で測るのは**素通しの被害が
+/// ここだけ黙るから**である。`join_key("", "")` は空キーになり、マーカーが `/` ＝ **`/` と
+/// いう名前のオブジェクトを実際に置く**。エラーの種類より先に「往復がゼロ」を固定する。
+#[test]
+fn test_create_dir_with_an_empty_name_puts_nothing_at_the_bucket_root() {
+    let mut server = mockito::Server::new();
+    let never = server.mock("PUT", mockito::Matcher::Any).expect(0).create();
+
+    let fs = fs_for(&server);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .create_dir(Path::new("/b"), "", None)
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidPath(_)),
+        "InvalidPath で返ること: {err:?}"
+    );
+    never.assert();
+}
+
+/// キーの下でも同じ（#1871）。素通しするとマーカーが `photos/` ＝ **親自身のキー**になり、
+/// 何も増えないのに成功として報告される。
+#[test]
+fn test_create_dir_with_an_empty_name_does_not_rewrite_the_parent_marker() {
+    let mut server = mockito::Server::new();
+    let never = server.mock("PUT", mockito::Matcher::Any).expect(0).create();
+
+    let fs = fs_for(&server);
+    let err = fs
+        .as_writable()
+        .unwrap()
+        .create_dir(Path::new("/b/photos"), "", None)
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidPath(_)),
+        "InvalidPath で返ること: {err:?}"
+    );
+    never.assert();
+}
+
 #[test]
 fn test_create_file_puts_an_empty_object() {
     let mut server = mockito::Server::new();

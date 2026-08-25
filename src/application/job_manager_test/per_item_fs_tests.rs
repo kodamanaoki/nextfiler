@@ -132,7 +132,7 @@ impl FileSystem for PartialFailureFs {
 }
 
 impl WritableFileSystem for PartialFailureFs {
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &std::path::Path,
         name: &str,

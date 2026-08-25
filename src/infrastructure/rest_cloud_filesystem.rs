@@ -1424,7 +1424,7 @@ impl<P: CloudProvider> SearchableFileSystem for RestCloudFileSystem<P> {
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,

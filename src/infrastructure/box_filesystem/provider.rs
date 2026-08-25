@@ -564,6 +564,12 @@ impl CloudProvider for BoxProvider {
     /// 実害は無いが、**弾くのはサーバーの仕事**——連結した綴りを割り戻す形だと、その名前が
     /// 400 で拒まれる代わりに黙って別の親（存在しない id）を指すことになる。名前は
     /// [`create_file`](Self::create_file) と同じくそのまま送る。
+    ///
+    /// **空名のガードは [`WritableFileSystem::create_dir`] の関門（#1871）と二重に見えるが、
+    /// 守っている窓が違う。** `RestCloudFileSystem::copy_tree` は器を作るのにこの
+    /// `create_dir` を**直に**呼ぶので、FS 層の関門はそこへ届かない。
+    ///
+    /// [`WritableFileSystem::create_dir`]: crate::domain::file_system::WritableFileSystem::create_dir
     async fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

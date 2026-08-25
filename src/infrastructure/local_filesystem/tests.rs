@@ -154,6 +154,38 @@ fn create_dir_reports_a_collision_instead_of_renaming() {
     assert_eq!(dups, vec!["dup".to_string()], "別名を作っていないこと");
 }
 
+/// 名前が空なら**打っていない名前を出さずに**弾く（#1871）。
+///
+/// 素通しすると `C:\a`.join("") が `C:\a\` になり、`file_name()` が親の名前 `a` へ化けて
+/// 「a は既に存在します」という**別項目の名前**のトーストが出る。名前が現れないことまで
+/// 見るのは、型（`InvalidPath`）だけでは化けた名前の再発に気付けないため。
+#[test]
+fn create_dir_with_an_empty_name_is_rejected_without_naming_the_parent() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let parent = temp_dir.path().join("a");
+    let fs = LocalFileSystem::new();
+    fs.create_dir(temp_dir.path(), "a", None).expect("親を作る");
+
+    let err = fs
+        .create_dir(&parent, "", None)
+        .expect_err("空の名前は失敗すること");
+    assert!(
+        matches!(err, AppError::InvalidPath(_)),
+        "InvalidPath で返ること: {err:?}"
+    );
+    assert!(
+        !matches!(&err, AppError::AlreadyExists(name) if name == "a"),
+        "親の名前で衝突を報告しないこと: {err:?}"
+    );
+
+    let children: Vec<String> = std::fs::read_dir(&parent)
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(children.is_empty(), "何も作られていないこと: {children:?}");
+}
+
 #[test]
 fn test_create_dir_recursive() {
     let _com = ComScope::new();
