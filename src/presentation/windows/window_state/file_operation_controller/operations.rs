@@ -5012,11 +5012,41 @@ mod tests {
                 expected,
                 "記録される created も同じパスであること（`\\` 入りだと Graph で %5C 化する）"
             );
-            // 親は**合成せずに記録する**（#1855）。Redo はここから `create_dir(親, 名前)` を
-            // 組み直すので、`created.parent()` で割り戻す形に戻ると名前の中の区切りで壊れる。
+            assert!(matches!(kind, CreateKind::Dir { .. }));
+        }
+    }
+
+    /// 記録する親は**作成先そのもの**で、生成物から割り戻したものではない（#1855）。
+    ///
+    /// 名前に区切りが無いうちは両者が一致するので、**区切りを含む名前でしか差が出ない**——
+    /// Google Drive は項目名に `/` と `\` を許すので、`gdrive://root/0B1a` の下に `a/b` を
+    /// 作ると生成物は `gdrive://root/0B1a/a/b`、その `parent()` は `gdrive://root/0B1a/a`
+    /// （実在しない id）になる。Redo はこの親から `create_dir(親, 名前)` を組み直すので、
+    /// 割り戻す形へ戻ると存在しない場所へ作りに行く。
+    #[test]
+    fn create_dir_submission_records_the_parent_it_was_given() {
+        use crate::tests::mocks::MockFileSystem;
+
+        for (dir, name) in [
+            ("gdrive://root/0B1a", "a/b"),
+            ("box://0", "2026/08 の記録"),
+            ("https://example.sharepoint.com/Shared%20Documents", "普通"),
+        ] {
+            let (_path, record) = FileOperationController::create_dir_submission(
+                std::sync::Arc::new(MockFileSystem::new(vec![])),
+                std::path::Path::new(dir),
+                name,
+            );
+            let OperationRecord::Create {
+                kind, name: rec, ..
+            } = record
+            else {
+                panic!("Create レコードで記録すること");
+            };
+            assert_eq!(rec, name, "名前も打たれたまま記録すること: {dir}");
             assert!(
                 matches!(kind, CreateKind::Dir { parent } if parent == std::path::Path::new(dir)),
-                "作成先の親をそのまま記録すること: {dir}"
+                "作成先の親をそのまま記録すること: {dir} / {name}"
             );
         }
     }
