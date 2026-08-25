@@ -16,7 +16,15 @@ use std::time::{Duration, Instant, SystemTime};
 pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 
 /// 一覧・メタデータ取得で要求するフィールド。作成日時（#1748）は `createdTime` で返る。
-const FIELDS: &str = "id,name,mimeType,size,modifiedTime,createdTime";
+///
+/// `shortcutDetails` を**一覧にも**含めるのが #1869 の要——フォルダーへのショートカットを
+/// フォルダーとして並べる判定材料がこれで、**往復は 1 つも増えない**（`files.list` の
+/// 応答に載る）。
+const FIELDS: &str =
+    "id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType)";
+/// ショートカットの参照先を引くときだけのフィールド（#1869）。[`DriveFile`] は `id` / `name` /
+/// `mimeType` を必須で持つため、`shortcutDetails` だけを要求すると復元に失敗する。
+const SHORTCUT_FIELDS: &str = "id,name,mimeType,shortcutDetails(targetId,targetMimeType)";
 /// 祖先チェーン補完（`resolve_virtual_path`）で要求するフィールド。
 ///
 /// 所在の組み立てに要るのは名前と親だけなので、サイズ・日時は落としてある。`mimeType` は
@@ -34,7 +42,11 @@ const MAX_ANCESTOR_HOPS: usize = 64;
 const ANCESTOR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// ブラウザーで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
 /// 必須で持つため、`webViewLink` だけを要求すると復元に失敗する。
-const FIELDS_WITH_WEB_VIEW_LINK: &str = "id,name,mimeType,webViewLink";
+/// `shortcutDetails` を相乗りさせるのは、**ショートカット自身の `webViewLink` が参照先を
+/// 開くとは限らない**ため（#1869）。既に 1 往復しているので、材料をここで揃えておけば
+/// 落ちたときのフォールバックが 1 往復で済む。
+const FIELDS_WITH_WEB_VIEW_LINK: &str =
+    "id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType)";
 /// 1 ページあたりの取得件数（Google Drive の上限）。
 const PAGE_SIZE: u64 = 1000;
 
@@ -134,6 +146,67 @@ async fn fetch_drive_file(
     resp.json()
         .await
         .map_err(|e: reqwest::Error| AppError::GoogleDriveError(format!("JSON parse error: {}", e)))
+}
+
+/// `file_id` がショートカットなら参照先の id を返す（#1869）。ショートカットでない・参照先が
+/// 辿れない（削除済み／権限が無い）なら `None`。
+///
+/// **ベストエフォート**。ここでの失敗（通信断・認証切れ・404）を呼び出し元へ伝えないのは、
+/// どちらの呼び出し元も**既に手元に「本来の答え」を持っている**ため——列挙は空のページ、
+/// 本体の読み取りは最初の失敗。ここで別のエラーへすり替えると、ショートカットでもない項目の
+/// 診断が「参照先を引けなかった」に化ける。
+///
+/// 自分自身を指す応答は落とす。Drive がそう返すことは無いはずだが、通すと呼び出し元が
+/// 同じ id で引き直して同じ結果を得る——**列挙なら空のまま 1 往復、読み取りなら同じ失敗**を
+/// 繰り返すだけになる。
+pub(crate) async fn shortcut_target(http: &CloudHttp<'_>, file_id: &str) -> Option<String> {
+    fetch_drive_file(http, file_id, SHORTCUT_FIELDS)
+        .await
+        .ok()
+        .and_then(|f| f.shortcut_target_id().map(str::to_owned))
+        .filter(|target| target != file_id)
+}
+
+/// フォルダー 1 ページぶんの列挙。`folder_id` は**裸の id**（スキームは剥がしてある）。
+///
+/// [`GoogleDriveProvider::list_page`] から**同じ操作の中で 2 回**呼ばれうる（親がショート
+/// カットだったときの引き直し）ので、親を差し替えて呼べるように独立させてある。
+async fn list_children_page(
+    http: &CloudHttp<'_>,
+    folder_id: &str,
+    cursor: Option<String>,
+) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+    let q = format!(
+        "'{}' in parents and trashed = false",
+        escape_drive_literal(folder_id)
+    );
+    let fields = format!("nextPageToken,files({})", FIELDS);
+    let mut url = format!(
+        "{}/files?q={}&fields={}&pageSize={}&orderBy=folder,name",
+        http.base_url,
+        urlencoding::encode(&q),
+        urlencoding::encode(&fields),
+        PAGE_SIZE,
+    );
+    // フラット id 系だが Google Drive のカーソルは nextPageToken を継続キーに使う。
+    if let Some(pt) = &cursor {
+        url.push_str(&format!("&pageToken={}", urlencoding::encode(pt)));
+    }
+
+    let resp = http
+        .client
+        .get(&url)
+        .bearer_auth(http.token)
+        .send()
+        .await
+        .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+    let resp = check_drive_response(resp, "list_children").await?;
+    let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+        AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+    })?;
+
+    let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
+    Ok((items, page.next_page_token))
 }
 
 // ─── CloudProvider 実装 ──────────────────────────────────────────────────────
@@ -280,6 +353,22 @@ impl CloudProvider for GoogleDriveProvider {
 
     // ─── 読み取り操作 ─────────────────────────────────────────────────────
 
+    /// **フォルダーへのショートカットの下へ降りられるようにする**（#1869）。
+    ///
+    /// ショートカットは子を持たないので、その id を親にした `q` は 200 + 空リストを返す
+    /// ——`'{id}' in parents` はエラーにならない（存在しない id でも同じ）。つまり
+    /// **空のページは「空のフォルダー」と「ショートカット」の両方を意味する**ので、空の
+    /// ときだけ 1 回引いて確かめ、ショートカットなら参照先で引き直す。
+    ///
+    /// 引き金を「空だったら」に置くのは、**通常経路の往復を 1 つも増やさないため**。親が
+    /// ショートカットかどうかは、その id を渡してくる側（タブの復元・ピン留め・argv・
+    /// 階層再現コピー）が知りようがない以上、ここで判るまでは撃たない。覚え書き
+    /// （キャッシュ）を置かないのは、フォルダーの中身が外から変わる値で
+    /// **「さっきは空でなかった」を根拠にできない**から。増えるのは空のフォルダーへ
+    /// 入ったときの 1 往復だけになる。
+    ///
+    /// 2 ページ目以降（`cursor` が在る）は確かめない。継続ページが返っている時点で
+    /// 1 ページ目が空でなかった＝ショートカットではないと確定している。
     async fn list_page<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -287,37 +376,15 @@ impl CloudProvider for GoogleDriveProvider {
         cursor: Option<String>,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
         let folder_id = extract_file_id(parent);
-        let q = format!(
-            "'{}' in parents and trashed = false",
-            escape_drive_literal(&folder_id)
-        );
-        let fields = format!("nextPageToken,files({})", FIELDS);
-        let mut url = format!(
-            "{}/files?q={}&fields={}&pageSize={}&orderBy=folder,name",
-            http.base_url,
-            urlencoding::encode(&q),
-            urlencoding::encode(&fields),
-            PAGE_SIZE,
-        );
-        // フラット id 系だが Google Drive のカーソルは nextPageToken を継続キーに使う。
-        if let Some(pt) = &cursor {
-            url.push_str(&format!("&pageToken={}", urlencoding::encode(pt)));
+        let first_page = cursor.is_none();
+        let (items, next) = list_children_page(http, &folder_id, cursor).await?;
+        if first_page
+            && items.is_empty()
+            && let Some(target) = shortcut_target(http, &folder_id).await
+        {
+            return list_children_page(http, &target, None).await;
         }
-
-        let resp = http
-            .client
-            .get(&url)
-            .bearer_auth(http.token)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
-        let resp = check_drive_response(resp, "list_children").await?;
-        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-        })?;
-
-        let items: Vec<FileItem> = page.files.iter().map(|f| f.to_file_item()).collect();
-        Ok((items, page.next_page_token))
+        Ok((items, next))
     }
 
     // ─── サーバーサイド検索（#1301）は引き受けない ──────────────────────
@@ -817,15 +884,33 @@ impl CloudProvider for GoogleDriveProvider {
     /// コピーの [`crate::domain::cloud_web_url::google_drive_web_url`] はそうしている）が、
     /// あちらは API 往復を許さない best-effort。実行経路は 1 往復を許せるので、
     /// ドキュメント種別ごとの正しいエディター URL を返す `webViewLink` を使う。
+    /// ショートカットで `webViewLink` が返らなければ**参照先のもの**へ落ちる（#1869）。
+    ///
+    /// 落ちる先を用意するのは、この FS で `webViewLink` が欠ける実例が
+    /// 「参照先を持つ項目」だからで（#1847 の `web_link` と同じ形——欠けるのは種別ごと）、
+    /// 欠けたまま `Err` を返すと**フォルダーへのショートカットを外部で開けない**。
+    /// ショートカット自身の URL が返るなら**そちらを使う**——Drive が参照先へ転送するので、
+    /// 追加の往復を払ってまで綴りを変える理由が無い。
     fn browser_url(&self, fs: &RestCloudFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         let file_id = extract_file_id(path);
-        let file = block_on_async(async {
+        block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
-            fetch_drive_file(&http, &file_id, FIELDS_WITH_WEB_VIEW_LINK).await
-        })??;
-
-        file.web_view_link
-            .ok_or_else(|| AppError::GoogleDriveError(format!("No webViewLink for: {file_id}")))
+            let file = fetch_drive_file(&http, &file_id, FIELDS_WITH_WEB_VIEW_LINK).await?;
+            let target = file.shortcut_target_id().map(str::to_owned);
+            if let Some(link) = file.web_view_link {
+                return Ok(link);
+            }
+            if let Some(target) = target {
+                let target_file =
+                    fetch_drive_file(&http, &target, FIELDS_WITH_WEB_VIEW_LINK).await?;
+                if let Some(link) = target_file.web_view_link {
+                    return Ok(link);
+                }
+            }
+            Err(AppError::GoogleDriveError(format!(
+                "No webViewLink for: {file_id}"
+            )))
+        })?
     }
 }
