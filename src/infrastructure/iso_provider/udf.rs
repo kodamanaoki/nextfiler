@@ -428,6 +428,12 @@ fn decode_allocation_descriptor(chunk: &[u8], step: usize) -> (u32, u32, ExtentT
 /// 並びは AED のヘッダー（タグ 16 + 直前の AED の位置 4 + 記述子の長さ 4）の直後から始まる。
 /// 長さは AED 自身の申告を使い、**`NextExtent` の extent 長でも上から抑える**——どちらも
 /// オンディスクの値なので、片方だけを信じると確保が跳ねる。
+///
+/// **CRC は AED 全体を読んでから見る。** `DescriptorCRCLength` は UDF 2.60 §2.3.11.1 で
+/// **8 または `8 + LengthOfAllocationDescriptors`** のどちらかで、後者が正規な AED でも
+/// 普通に使われる。ヘッダーの 8 バイトだけを `verify_crc` へ渡すと、そちらは長さ不足を
+/// 無条件に `false` で返すので、**有効な断片化ファイルを必ず拒否する**（PR#1865 の指摘）。
+/// 長さがこの 2 つのどちらでもない AED は、CRC が任意の前半だけを覆う形になるので弾く。
 fn read_allocation_extent(
     block: u32,
     extent_length: u32,
@@ -439,29 +445,49 @@ fn read_allocation_extent(
     let tag = read_tag(&header);
     tag.validate(TagIdentifier::AllocationExtentDescriptor, block)
         .map_err(|e| AppError::ArchiveError(format!("udf aed: {e:?}").into()))?;
-    if tag.descriptor_crc_length > 0 && !tag.verify_crc(&header[DescriptorTag::SIZE..]) {
-        return Err(AppError::ArchiveError(
-            "udf aed: descriptor CRC mismatch".into(),
-        ));
-    }
 
     let declared = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
     let room = (extent_length as usize).saturating_sub(ALLOCATION_EXTENT_HEADER_SIZE);
-    let length = declared.min(room);
-    if length > MAX_ALLOCATION_EXTENT_BYTES {
+    // 申告が自分の extent に収まらない AED は壊れている。黙って切り詰めると、CRC の
+    // 対象範囲も申告と食い違って「壊れているのに通る／正しいのに落ちる」が混ざる。
+    if declared > room {
+        return Err(AppError::ArchiveError(
+            "udf aed: allocation descriptors do not fit the extent".into(),
+        ));
+    }
+    if declared > MAX_ALLOCATION_EXTENT_BYTES {
         return Err(AppError::ArchiveError(
             "udf aed: allocation descriptor area is implausibly large".into(),
         ));
     }
 
-    let mut area = vec![0u8; ALLOCATION_EXTENT_HEADER_SIZE + length];
+    let mut area = vec![0u8; ALLOCATION_EXTENT_HEADER_SIZE + declared];
     read_block(block, &mut area)?;
+
+    let crc_length = tag.descriptor_crc_length as usize;
+    if crc_length != ALLOCATION_EXTENT_PAYLOAD_SIZE
+        && crc_length != ALLOCATION_EXTENT_PAYLOAD_SIZE + declared
+    {
+        return Err(AppError::ArchiveError(
+            "udf aed: unexpected descriptor CRC length".into(),
+        ));
+    }
+    if !tag.verify_crc(&area[DescriptorTag::SIZE..]) {
+        return Err(AppError::ArchiveError(
+            "udf aed: descriptor CRC mismatch".into(),
+        ));
+    }
+
     area.drain(..ALLOCATION_EXTENT_HEADER_SIZE);
     Ok(area)
 }
 
 /// Allocation Extent Descriptor のヘッダー長（タグ 16 + 直前の位置 4 + 記述子長 4）。
 const ALLOCATION_EXTENT_HEADER_SIZE: usize = 24;
+
+/// AED のうちタグを除いた部分の長さ（直前の位置 4 + 記述子長 4）。
+/// `DescriptorCRCLength` が取りうる 2 つの値の基になる。
+const ALLOCATION_EXTENT_PAYLOAD_SIZE: usize = ALLOCATION_EXTENT_HEADER_SIZE - DescriptorTag::SIZE;
 
 /// 1 つの AED が抱えられる割り当て記述子の上限（バイト）。
 ///
@@ -680,31 +706,52 @@ mod tests {
         crc
     }
 
+    /// 記述子タグのチェックサム。4 バイト目（チェックサム自身）を除いた総和。
+    fn tag_checksum(descriptor: &[u8]) -> u8 {
+        descriptor[..DescriptorTag::SIZE]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 4)
+            .fold(0u8, |sum, (_, byte)| sum.wrapping_add(*byte))
+    }
+
+    /// `DescriptorCRCLength` の取りうる 2 つの形（UDF 2.60 §2.3.11.1）。
+    ///
+    /// **両方を通すこと自体が検査**になる——ヘッダーだけを `verify_crc` へ渡す実装は
+    /// [`AedCrc::WholeDescriptor`] を必ず落とすが、[`AedCrc::HeaderOnly`] だけで測ると
+    /// その退行が見えない。
+    #[derive(Clone, Copy)]
+    enum AedCrc {
+        /// 8（タグを除いたヘッダーぶんだけ）。
+        HeaderOnly,
+        /// 8 + LengthOfAllocationDescriptors（割り当て記述子まで含める）。
+        WholeDescriptor,
+    }
+
     /// Allocation Extent Descriptor を 1 ブロック分組み立てる。タグの検査
     /// （チェックサム・CRC・記録位置）を通る本物の形にする。
-    fn allocation_extent(block: u32, descriptors: &[u8]) -> Vec<u8> {
-        let mut payload = [0u8; ALLOCATION_EXTENT_HEADER_SIZE - DescriptorTag::SIZE];
+    fn allocation_extent(block: u32, descriptors: &[u8], crc: AedCrc) -> Vec<u8> {
+        let mut payload = vec![0u8; ALLOCATION_EXTENT_PAYLOAD_SIZE];
         // 直前の AED の位置は 0（先頭）、続く記述子の長さ。
         payload[4..8].copy_from_slice(&(descriptors.len() as u32).to_le_bytes());
+        payload.extend_from_slice(descriptors);
+
+        let crc_length = match crc {
+            AedCrc::HeaderOnly => ALLOCATION_EXTENT_PAYLOAD_SIZE,
+            AedCrc::WholeDescriptor => ALLOCATION_EXTENT_PAYLOAD_SIZE + descriptors.len(),
+        };
 
         let mut tag = [0u8; DescriptorTag::SIZE];
         tag[0..2].copy_from_slice(&258u16.to_le_bytes()); // AllocationExtentDescriptor
         tag[2..4].copy_from_slice(&2u16.to_le_bytes()); // descriptor version
-        tag[8..10].copy_from_slice(&crc16_itu(&payload).to_le_bytes());
-        tag[10..12].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        tag[8..10].copy_from_slice(&crc16_itu(&payload[..crc_length]).to_le_bytes());
+        tag[10..12].copy_from_slice(&(crc_length as u16).to_le_bytes());
         tag[12..16].copy_from_slice(&block.to_le_bytes());
-        // チェックサムは 4 バイト目（自身）を除いた総和。
-        let checksum = tag
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != 4)
-            .fold(0u8, |sum, (_, b)| sum.wrapping_add(*b));
-        tag[4] = checksum;
+        tag[4] = tag_checksum(&tag);
 
         let mut out = Vec::with_capacity(SECTOR_SIZE);
         out.extend_from_slice(&tag);
         out.extend_from_slice(&payload);
-        out.extend_from_slice(descriptors);
         out.resize(SECTOR_SIZE, 0);
         out
     }
@@ -750,24 +797,77 @@ mod tests {
         }
     }
 
+    /// AED を指す `NextExtent` の割り当て記述子。
+    fn next_extent_ad(block: u32, descriptors: &[u8]) -> Vec<u8> {
+        short_ad(
+            (ALLOCATION_EXTENT_HEADER_SIZE + descriptors.len()) as u32,
+            block,
+            3,
+        )
+    }
+
     /// `NextExtent` は中身ではなく **Allocation Extent Descriptor** を指す。
     /// 中身として読むと AED 自身のバイト列を返し、続きの extent も落とす。
+    ///
+    /// **`DescriptorCRCLength` の 2 つの形の両方で通す**——ヘッダーの 8 バイトだけを
+    /// `verify_crc` へ渡す実装は、割り当て記述子まで CRC に含める正規な AED を
+    /// 「長さ不足」で必ず落とす（`verify_crc` は `data.len() < crc_length` を無条件に
+    /// `false` で返す）。片方だけで測ると、その退行が見えない。
     #[test]
     fn next_extent_follows_the_allocation_extent_descriptor() {
+        for crc in [AedCrc::HeaderOnly, AedCrc::WholeDescriptor] {
+            let continued = short_ad(3, 11, 0);
+            let image = FakeBlocks::new()
+                .with(10, b"abcd".repeat(SECTOR_SIZE / 4))
+                .with(11, b"WXYZ".repeat(SECTOR_SIZE / 4))
+                .with(20, allocation_extent(20, &continued, crc));
+
+            let mut ads = short_ad(4, 10, 0);
+            ads.extend(next_extent_ad(20, &continued));
+
+            assert_eq!(gather(&ads, 64, &image).unwrap(), b"abcdWXY");
+        }
+    }
+
+    /// `DescriptorCRCLength` は 8 か `8 + 記述子の長さ` のどちらか（UDF 2.60 §2.3.11.1）。
+    /// それ以外は CRC が任意の前半だけを覆う形になるので受け取らない。
+    #[test]
+    fn an_allocation_extent_with_an_odd_crc_length_is_rejected() {
         let continued = short_ad(3, 11, 0);
+        let mut aed = allocation_extent(20, &continued, AedCrc::WholeDescriptor);
+        // 8 でも 8 + 記述子長 でもない値へ差し替える（CRC 自体はその範囲で正しくする）。
+        let odd = ALLOCATION_EXTENT_PAYLOAD_SIZE + continued.len() - 1;
+        aed[10..12].copy_from_slice(&(odd as u16).to_le_bytes());
+        let crc = crc16_itu(&aed[DescriptorTag::SIZE..DescriptorTag::SIZE + odd]);
+        aed[8..10].copy_from_slice(&crc.to_le_bytes());
+        aed[4] = tag_checksum(&aed);
+
         let image = FakeBlocks::new()
-            .with(10, b"abcd".repeat(SECTOR_SIZE / 4))
             .with(11, b"WXYZ".repeat(SECTOR_SIZE / 4))
-            .with(20, allocation_extent(20, &continued));
+            .with(20, aed);
 
-        let mut ads = short_ad(4, 10, 0);
-        ads.extend(short_ad(
-            (ALLOCATION_EXTENT_HEADER_SIZE + continued.len()) as u32,
-            20,
-            3,
-        ));
+        assert!(
+            gather(&next_extent_ad(20, &continued), 64, &image).is_err(),
+            "CRC の対象範囲が規定外の AED を受け取っている"
+        );
+    }
 
-        assert_eq!(gather(&ads, 64, &image).unwrap(), b"abcdWXY");
+    /// CRC が合わない AED は受け取らない。
+    #[test]
+    fn an_allocation_extent_with_a_bad_crc_is_rejected() {
+        let continued = short_ad(3, 11, 0);
+        let mut aed = allocation_extent(20, &continued, AedCrc::WholeDescriptor);
+        // 割り当て記述子側を 1 バイト書き換える。CRC に含まれる範囲なので合わなくなる。
+        aed[ALLOCATION_EXTENT_HEADER_SIZE] ^= 0xFF;
+
+        let image = FakeBlocks::new()
+            .with(11, b"WXYZ".repeat(SECTOR_SIZE / 4))
+            .with(20, aed);
+
+        assert!(
+            gather(&next_extent_ad(20, &continued), 64, &image).is_err(),
+            "CRC の合わない AED を受け取っている"
+        );
     }
 
     /// AED が自分自身（や既に見たブロック）を指す並びは、辿り続けると戻ってこない。
@@ -778,15 +878,11 @@ mod tests {
             20,
             3,
         );
-        let image = FakeBlocks::new().with(20, allocation_extent(20, &looping));
+        let image =
+            FakeBlocks::new().with(20, allocation_extent(20, &looping, AedCrc::WholeDescriptor));
 
-        let ads = short_ad(
-            (ALLOCATION_EXTENT_HEADER_SIZE + looping.len()) as u32,
-            20,
-            3,
-        );
         assert!(
-            gather(&ads, 64, &image).is_err(),
+            gather(&next_extent_ad(20, &looping), 64, &image).is_err(),
             "循環した AED を辿り続けている"
         );
     }
