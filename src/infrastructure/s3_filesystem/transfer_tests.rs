@@ -469,14 +469,15 @@ fn test_open_read_streams_the_body() {
     let mut reader = open_read(
         client.get_object_request("b", "k.bin").unwrap(),
         "GET /b/k.bin".to_string(),
-    );
+    )
+    .expect("200 なら開けるはず");
     let mut body = String::new();
     reader.read_to_string(&mut body).unwrap();
     assert_eq!(body, "payload");
 }
 
 /// エラー応答は**本文を中身として読ませない**。読ませると S3 のエラー XML が
-/// そのままファイルの内容になってしまう。
+/// そのままファイルの内容になってしまう。失敗は**リーダーを返す前**に出る（#1864）。
 #[test]
 fn test_open_read_surfaces_error_instead_of_body() {
     let mut server = mockito::Server::new();
@@ -487,14 +488,16 @@ fn test_open_read_surfaces_error_instead_of_body() {
         .create();
 
     let client = mock_client(&server);
-    let mut reader = open_read(
+    let err = open_read(
         client.get_object_request("b", "k.bin").unwrap(),
         "GET /b/k.bin".to_string(),
-    );
-    let mut body = Vec::new();
-    let err = reader
-        .read_to_end(&mut body)
-        .expect_err("404 は失敗として出す");
-    assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    assert!(body.is_empty(), "エラー本文を中身にしない");
+    )
+    .err()
+    .expect("404 は失敗として出す");
+    // `io::Error` を組み立てている側なので `AppError::Io` に落ちる（種別と `ErrorKind` が
+    // ここまで保たれる）。
+    let AppError::Io(io_err) = &err else {
+        panic!("AppError::Io のはずが {err:?}");
+    };
+    assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
 }

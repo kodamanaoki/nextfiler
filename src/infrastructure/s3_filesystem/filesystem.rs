@@ -587,7 +587,7 @@ impl FileSystem for S3FileSystem {
             ));
         }
         let request = self.client.get_object_request(bucket, key)?;
-        Ok(open_read(request, format!("GET /{bucket}/{key}")))
+        open_read(request, format!("GET /{bucket}/{key}"))
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {

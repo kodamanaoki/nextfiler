@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::auth::ServiceType;
+use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileSystem, FileType, SearchableFileSystem, VecSink, WebOpenableFileSystem, WritableFileSystem,
 };
@@ -190,6 +191,10 @@ async fn test_get_metadata_file_fallback() {
 }
 
 /// `open_read` は `box://{id}` を裸 id に正規化して `/files/{id}/content` をダウンロードする。
+///
+/// **成功経路では種別を確かめに行かない**（#1864）。`/web_links/*` に `expect(0)` を張って
+/// 往復ゼロを契約として固定する——ここを緩めると、普通のファイルのコピー・D&D・ハッシュが
+/// 全部 1 往復重くなる。
 #[test]
 fn test_open_read_strips_box_scheme() {
     use std::io::Read;
@@ -199,6 +204,11 @@ fn test_open_read_strips_box_scheme() {
         .mock("GET", Matcher::Regex(r"^/files/ABC/content".to_string()))
         .with_status(200)
         .with_body("hello box")
+        .create();
+    let no_kind_probe = server
+        .mock("GET", Matcher::Regex(r"^/web_links/".to_string()))
+        .with_status(200)
+        .expect(0)
         .create();
 
     let url = server.url();
@@ -214,6 +224,78 @@ fn test_open_read_strips_box_scheme() {
 
     assert_eq!(buf, "hello box");
     m.assert();
+    no_kind_probe.assert();
+}
+
+/// `web_link`（Box のブックマーク）の `open_read` は `Unsupported` になる（#1864）。
+///
+/// ブックマークに本体バイトは無く `/files/{id}/content` は 404 になる。以前はその 404 が
+/// **最初の `read()` まで表面化しなかった**ため、`cross_fs_copy_items` は先に `open_write` を
+/// 済ませ、宛先に 0 バイトの器を残したうえで Box の生 JSON をモーダルに出していた。
+#[test]
+fn test_open_read_web_link_is_unsupported() {
+    let mut server = Server::new();
+    let content = server
+        .mock("GET", Matcher::Regex(r"^/files/77/content".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404,"code":"not_found"}"#)
+        .create();
+    let kind_probe = server
+        .mock("GET", Matcher::Regex(r"^/web_links/77".to_string()))
+        .with_status(200)
+        .with_body(r#"{"type":"web_link","id":"77","name":"nf-bookmark"}"#)
+        .expect(1)
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let err = provider
+        .open_read(&http!(client, url), Path::new("box://77"))
+        .err()
+        .expect("web_link は読めないので Err になるはず");
+
+    assert!(
+        matches!(err, AppError::Unsupported),
+        "web_link は Unsupported へ落ちるはずが {err:?}"
+    );
+    content.assert();
+    kind_probe.assert();
+}
+
+/// 存在しない id は **`Unsupported` にしない**（#1864）。
+///
+/// 種別の確認は「在るが files ではない id」を見分けるためのもので、`/web_links/{id}` も
+/// 404 なら元のエラーをそのまま返す。ここを畳むと、消えた項目や壊れたパスまで
+/// 「非対応」と言い切ってしまう。
+#[test]
+fn test_open_read_missing_id_keeps_original_error() {
+    let mut server = Server::new();
+    let _content = server
+        .mock("GET", Matcher::Regex(r"^/files/99/content".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404,"code":"not_found"}"#)
+        .create();
+    let kind_probe = server
+        .mock("GET", Matcher::Regex(r"^/web_links/99".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .expect(1)
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let err = provider
+        .open_read(&http!(client, url), Path::new("box://99"))
+        .err()
+        .expect("存在しない id も Err になるはず");
+
+    assert!(
+        matches!(err, AppError::BoxError(_)),
+        "元のエラーが残るはずが {err:?}"
+    );
+    kind_probe.assert();
 }
 
 /// 単一セグメントの Box パスに対し、`path_collection` から**ルートまでの祖先チェーン**を

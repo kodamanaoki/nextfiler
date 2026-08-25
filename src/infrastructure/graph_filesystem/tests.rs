@@ -591,11 +591,15 @@ fn open_read_percent_encodes_item_path_segments() {
     get.assert();
 }
 
-/// ダウンロードのエラーは最初の `read()` で表面化する。`open_read` 自体は
-/// バックグラウンドスレッドを起こすだけで成功するため、ここで落とさないと
-/// 「空ファイルをコピーできた」ように見えてしまう。
+/// ダウンロードのエラーは **`open_read` の戻り**で表面化する（#1864）。
+///
+/// 以前はバックグラウンドスレッドを起こすだけで `open_read` が成功し、失敗は最初の
+/// `read()` まで遅れていた。その間に `cross_fs_copy_items` は `open_write` を済ませて
+/// しまうので、**1 バイトも運べていないのに宛先に 0 バイトの器が残る**——この test の
+/// 元の doc が「空ファイルをコピーできたように見えてしまう」と書いていたのは、まさに
+/// その状態を指していた。
 #[test]
-fn open_read_surfaces_error_status_on_first_read() {
+fn open_read_surfaces_error_status_before_returning_reader() {
     let mut server = Server::new();
     let _get = server
         .mock("GET", CONTENT_PATH)
@@ -604,13 +608,10 @@ fn open_read_surfaces_error_status_on_first_read() {
         .create();
 
     let fs = test_fs(&server.url());
-    let mut reader = fs
+    let err = fs
         .open_read(&target())
-        .expect("open_read 自体は成功する（実 HTTP は背景スレッド）");
-    let mut body = Vec::new();
-    let err = reader
-        .read_to_end(&mut body)
-        .expect_err("エラー応答は read で失敗になるべき");
+        .err()
+        .expect("エラー応答は open_read の戻りで失敗になるべき");
 
     let msg = err.to_string();
     assert!(

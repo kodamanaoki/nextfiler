@@ -127,7 +127,7 @@ Presentation
 | 要素 | 役割 |
 |------|------|
 | `CloudStreamingReader` | バックグラウンドスレッドが供給するバイト列を同期的に読む `Read` 実装。`mpsc::Receiver` から受信し `read()` でブロックするため、呼び出し側（`cross_fs_copy_items` 等）が実ネットワーク遅延を体感でき正確な進捗を報告できる。 |
-| `spawn_streaming_download<C, Fut>` | ダウンロードを専用スレッド＋自前の単一スレッド Tokio ランタイムで走らせ `Box<dyn Read + Send>` を返す。レスポンス検証は `check` クロージャで各 FS が差し込む。**両クラスタの `open_read` 実体**。 |
+| `spawn_streaming_download<C, Fut, E>` | ダウンロードを専用スレッド＋自前の単一スレッド Tokio ランタイムで走らせ `Result<Box<dyn Read + Send>, AppError>` を返す。レスポンス検証は `check` クロージャで各 FS が差し込む。**両クラスタの `open_read` 実体**。**応答ヘッダーの検査までは待ってから返す**（#1864）——遅延のままだと読めない項目でも `open_read` が成功したように見え、`cross_fs_copy_items` が `open_write` を済ませたあとで落ちて**宛先に 0 バイトの器が残る**。`check` のエラー型は `E: Into<AppError>` で、`io::Error` を組み立てている側（S3 / WebDAV / Graph）は `AppError::Io` へ落ち、`AppError` を返す側（簡易REST三種）は種別が保たれる。 |
 | `check_rest_response<F, Fut>` | **簡易REST 三種専用**の HTTP レスポンス検証。成功はそのまま返し、401 は `AppError::Unauthorized`、それ以外は `on_error` クロージャで provider 固有メッセージへ整形。 |
 | `display_name_at` | 進捗ダイアログ表示名。`names[i]` があればそれ、無ければ `fallback`（通常 item_id）。Box / Google Drive のフラット id 系が使う（#467）。 |
 

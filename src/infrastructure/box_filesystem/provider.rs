@@ -261,16 +261,24 @@ async fn update_item(
 
 /// その id が `web_link`（Box のブックマーク）か（#1847 レビュー P2）。
 ///
-/// `update_item` が失敗したときだけ呼ぶ。**存在しない id と「在るが files でも folders でもない
+/// 本命の要求が失敗したときだけ呼ぶ。**存在しない id と「在るが files でも folders でもない
 /// id」を区別する**ためのもので、前者は元のエラーのまま、後者は `Unsupported` へ落とす。
 ///
 /// 判定できないとき（通信失敗・その他のステータス）は `false`。元のエラーを保つほうが安全で、
 /// 「非対応」と言い切るには web_link だと確かめられている必要がある。
-async fn is_web_link(http: &CloudHttp<'_>, id: &str) -> bool {
-    let Ok(resp) = http
-        .client
-        .get(format!("{}/web_links/{}", http.base_url, id))
-        .bearer_auth(http.token)
+///
+/// **[`CloudHttp`] ではなく素の 3 つを取る**（#1864）。`open_read` の判定はダウンロード
+/// スレッド（`'static` のクロージャ）で走るので、借用の束を持ち込めない。同じ判定を 2 つ
+/// 書き分けると、片方だけ綴りが変わっても出力が同じで気付けない。
+pub(crate) async fn is_web_link(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    id: &str,
+) -> bool {
+    let Ok(resp) = client
+        .get(format!("{}/web_links/{}", base_url, id))
+        .bearer_auth(token)
         .send()
         .await
     else {
@@ -795,7 +803,7 @@ impl CloudProvider for BoxProvider {
             // ——族の並びが変われば型も変わる。文字列に "404" を探す形も Box のエラー本文の
             // 綴りに依存する。**失敗したこと**だけを条件にして、種別の確認そのものに判定させる。
             Err(e) => {
-                if is_web_link(http, &id).await {
+                if is_web_link(http.client, http.base_url, http.token, &id).await {
                     Err(AppError::Unsupported)
                 } else {
                     Err(e)

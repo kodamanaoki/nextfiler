@@ -32,7 +32,7 @@ pub(crate) fn open_read<P: GraphProvider>(
 
     let request = fs.client.get(&url).bearer_auth(&token);
 
-    Ok(spawn_streaming_download(request, |r| async move {
+    spawn_streaming_download(request, |r| async move {
         if r.status().is_success() {
             Ok(r)
         } else {
@@ -46,5 +46,5 @@ pub(crate) fn open_read<P: GraphProvider>(
                 err
             )))
         }
-    }))
+    })
 }
