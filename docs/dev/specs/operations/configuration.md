@@ -866,7 +866,8 @@ preserve_dir_timestamps = true
   効くのはコピーと、ボリューム / FS を跨ぐ移動です。
 - **クラウド / 接続先はベストエフォート。** 宛先 FS の
   `WritableFileSystem::timestamp_change_support()` が `None` 以外を返す場合だけ書き戻します
-  （Google Drive は `ModifiedOnly`）。書き戻しに失敗しても**転送そのものは失敗させません**
+  （宣言は[§4.3 の表](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会)）。
+  書き戻しに失敗しても**転送そのものは失敗させません**
   （バイトはもう運び終わっており、日時が揃わないことを「コピーに失敗しました」と呼ぶのは事実に
   反する）。失敗は warn ログに残ります。
 - **reparse point（ジャンクション / シンボリックリンク）の配下は対象外。** 出所の走査が

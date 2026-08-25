@@ -1669,8 +1669,14 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// この FS がタイムスタンプ変更をどこまで受け付けるか（#939）。
     ///
-    /// 既定は [`TimestampSupport::None`]（非対応）。ローカル FS は `All`、Google Drive は
-    /// `ModifiedOnly` を返す。一括タイムスタンプ変更ダイアログのフィールド活性制御に使う。
+    /// 既定は [`TimestampSupport::None`]（非対応）。一括タイムスタンプ変更ダイアログの
+    /// フィールド活性制御に使う。
+    ///
+    /// **ここに FS 名を並べない**（#1862）。宣言を持つのは各実装で、文書側の一覧は
+    /// `docs/dev/specs/ui/dialogs/properties.md` の §4.3 の表だけにしてある——散らした
+    /// 写しは #1828（SFTP / FTP）・#1847（Box）で 2 回続けて取り残され、利用者向けの
+    /// 文書は実装と逆のことを書いていた。表と宣言の一致は
+    /// `tests/timestamp_support_doc_test.rs` が測る。
     fn timestamp_change_support(&self) -> TimestampSupport {
         TimestampSupport::None
     }
