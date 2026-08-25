@@ -221,9 +221,16 @@ reparse point（ジャンクション / シンボリックリンク）に対し�
 | --- | --- | --- |
 | ローカル | `All`（作成/更新/アクセス） | `CreateFileW` + `SetFileTime`（`local_filesystem/crud.rs`） |
 | Google Drive | `ModifiedOnly`（更新日時のみ） | `PATCH /files/{id}` `{ "modifiedTime": ... }` |
+| Box | `ModifiedOnly`（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`（#1847。`web_link` だけは `Unsupported`） |
 | SFTP | `ModifiedOnly`（更新日時のみ） | `SSH_FXP_SETSTAT`（#1828） |
 | FTP / FTPS | `ModifiedOnly`（更新日時のみ） | `MFMT`（#1828。**任意拡張**なので後述） |
-| OneDrive / SharePoint / Dropbox / Box / WebDAV / S3 | `None`（非対応） | ダイアログの日時フィールドを全無効化 |
+| OneDrive / SharePoint / Dropbox / WebDAV / S3 | `None`（非対応） | ダイアログの日時フィールドを全無効化 |
+
+**FS 名と宣言の対応を並べた一覧は、文書側ではこの表だけにする**（#1862）。ほかの節・ほかの
+文書は名前を並べ直さずここへリンクする。#1828（SFTP / FTP）と #1847（Box）で 2 回続けて、
+散在した写しのほうが取り残された——直した本人が触った節だけが更新され、離れた写しが
+実装と逆のことを言い続けた。この表と実装の一致は `tests/timestamp_support_doc_test.rs` が
+宣言側から測って突き合わせる。
 
 接続型（SFTP / FTP）の宣言は**プロトコルごと**に持つ（`ConnectionProvider::timestamp_change_support()`。
 共通の `ConnectionFileSystem` はそれを素通しする）。機構が別々で、共通層で一律に決められないため。

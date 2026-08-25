@@ -520,8 +520,8 @@ mod file_gates {
         );
     }
 
-    /// 門 1: 宛先が日時の書き換えを受け付けない（S3 / Box / OneDrive / SFTP など既定の
-    /// `TimestampSupport::None`）なら、1 回も呼ばない。
+    /// 門 1: 宛先が日時の書き換えを受け付けない（`TimestampSupport::None` を宣言する FS。
+    /// どれがそうかは `docs/dev/specs/ui/dialogs/properties.md` の §4.3）なら、1 回も呼ばない。
     #[test]
     fn a_dest_that_cannot_change_timestamps_is_never_asked() {
         let stamp =
