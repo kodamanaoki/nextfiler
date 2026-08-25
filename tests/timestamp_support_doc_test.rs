@@ -332,7 +332,10 @@ fn the_parser_handles_every_shape() {
     assert_eq!(
         found,
         BTreeMap::from([
-            ("Literal".to_string(), Declaration::Declared(Support::ModifiedOnly)),
+            (
+                "Literal".to_string(),
+                Declaration::Declared(Support::ModifiedOnly)
+            ),
             ("Qualified".to_string(), Declaration::Declared(Support::All)),
             ("Wrapper".to_string(), Declaration::Delegates),
             ("Broken".to_string(), Declaration::Inherited),
@@ -490,7 +493,10 @@ impl<'ast> Visit<'ast> for VariantVisitor {
         let Some(last) = segments.next() else {
             return;
         };
-        if !segments.next().is_some_and(|s| s.ident == "TimestampSupport") {
+        if !segments
+            .next()
+            .is_some_and(|s| s.ident == "TimestampSupport")
+        {
             return;
         }
         if let Some(support) = Support::parse(&last.ident.to_string()) {
