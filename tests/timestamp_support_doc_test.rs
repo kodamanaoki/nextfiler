@@ -331,7 +331,7 @@ fn the_parser_handles_every_shape() {
 
     assert_eq!(
         found,
-        BTreeMap::from([
+        vec![
             (
                 "Literal".to_string(),
                 Declaration::Declared(Support::ModifiedOnly)
@@ -339,9 +339,53 @@ fn the_parser_handles_every_shape() {
             ("Qualified".to_string(), Declaration::Declared(Support::All)),
             ("Wrapper".to_string(), Declaration::Delegates),
             ("Broken".to_string(), Declaration::Inherited),
-        ]),
+        ],
         "1 行・パス修飾・ジェネリック・複数行ヘッダーの 4 形と、宣言本体の 3 形すべてを拾うこと"
     );
+}
+
+/// 同じ型に対象トレイトの実装が複数あるとき（FS 本体は既定のまま、provider が値を持つ形）は
+/// **値を言っているほうを採る**。順序に依らないこと。
+#[test]
+fn a_declaration_wins_over_an_inherited_default() {
+    let inherited = (
+        "X".to_string(),
+        Declaration::Inherited,
+        PathBuf::from("a.rs"),
+    );
+    let declared = (
+        "X".to_string(),
+        Declaration::Declared(Support::All),
+        PathBuf::from("b.rs"),
+    );
+    let expected = BTreeMap::from([("X".to_string(), Declaration::Declared(Support::All))]);
+
+    assert_eq!(
+        merge_declarations(vec![inherited.clone(), declared.clone()]),
+        expected
+    );
+    assert_eq!(merge_declarations(vec![declared, inherited]), expected);
+}
+
+/// **食い違いは黙って畳まない。** 型名はジェネリック引数を落とした裸の識別子なので、別々の
+/// モジュールに同じ名前の型があれば同じ鍵に集まる。片方を先勝ちで捨てると、このテストが
+/// 見ている値がファイルの走査順で決まってしまう——「黙って通る」を作らないためのテストで
+/// 黙って落とすことになる。
+#[test]
+#[should_panic(expected = "2 か所で別々のことを言っている")]
+fn two_types_with_the_same_name_are_not_folded_silently() {
+    merge_declarations(vec![
+        (
+            "X".to_string(),
+            Declaration::Declared(Support::All),
+            PathBuf::from("a.rs"),
+        ),
+        (
+            "X".to_string(),
+            Declaration::Declared(Support::None),
+            PathBuf::from("b.rs"),
+        ),
+    ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -396,31 +440,63 @@ fn type_for_name(name: &str) -> &'static str {
         })
 }
 
+/// 型名 → 宣言。同じ型に対象トレイトの実装が複数あるとき（FS 本体と provider の両方など）は
+/// **値を言っているほうを採る**。
+///
+/// **食い違いは黙って畳まない。** 型名はジェネリック引数を落とした裸の識別子なので、別々の
+/// モジュールに同じ名前の型があれば同じ鍵に集まる。片方を先勝ちで捨てると、このテストが
+/// 見ている値がファイルの走査順で決まってしまう——「黙って通る」を作らないためのテストで
+/// 黙って落とすことになる。
 fn collect_impls() -> BTreeMap<String, Declaration> {
-    let mut out: BTreeMap<String, Declaration> = BTreeMap::new();
+    let mut entries = Vec::new();
     for file in rust_sources(&repo_root().join(SRC_DIR)) {
         let text = fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("{} を読めない: {e}", file.display()));
         for (ty, declaration) in parse_impls(&text, &file) {
-            // 同じ型に複数の対象トレイト実装がある場合は、値を宣言しているほうを採る。
-            match out.get(&ty) {
-                Some(Declaration::Inherited) | None => {
-                    out.insert(ty, declaration);
-                }
-                Some(_) => {}
-            }
+            entries.push((ty, declaration, file.clone()));
         }
     }
-    out
+    merge_declarations(entries)
 }
 
+/// 型ごとの宣言を 1 つへ畳む。
+fn merge_declarations(
+    entries: Vec<(String, Declaration, PathBuf)>,
+) -> BTreeMap<String, Declaration> {
+    let mut out: BTreeMap<String, (Declaration, PathBuf)> = BTreeMap::new();
+    for (ty, declaration, file) in entries {
+        match out.get(&ty) {
+            None => {
+                out.insert(ty, (declaration, file));
+            }
+            // 「言っていない」側は、値を持つ記録を上書きしない。
+            Some(_) if declaration == Declaration::Inherited => {}
+            Some((Declaration::Inherited, _)) => {
+                out.insert(ty, (declaration, file));
+            }
+            Some((previous, previous_file)) if *previous != declaration => panic!(
+                "{ty} の `{HOOK}` が 2 か所で別々のことを言っている: \
+                 {} は `{previous:?}`、{} は `{declaration:?}`。\
+                 同名の別の型なら、どちらを見るのかこのテストからは決められない",
+                previous_file.display(),
+                file.display()
+            ),
+            Some(_) => {}
+        }
+    }
+    out.into_iter().map(|(ty, (d, _))| (ty, d)).collect()
+}
+
+/// 1 ファイル分の `impl`。同じ型の複数の実装をそのまま並べて返し、畳むのは
+/// [`collect_impls`] の仕事にする（食い違いの検出をそこ 1 か所へ集めるため）。
+///
 /// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そこに入った FS が
 /// 検査対象から消えたまま緑になる。
-fn parse_impls(text: &str, file: &Path) -> BTreeMap<String, Declaration> {
+fn parse_impls(text: &str, file: &Path) -> Vec<(String, Declaration)> {
     let ast = syn::parse_file(text)
         .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
     let mut visitor = ImplVisitor {
-        found: BTreeMap::new(),
+        found: Vec::new(),
         file: file.to_path_buf(),
     };
     visitor.visit_file(&ast);
@@ -428,7 +504,7 @@ fn parse_impls(text: &str, file: &Path) -> BTreeMap<String, Declaration> {
 }
 
 struct ImplVisitor {
-    found: BTreeMap<String, Declaration>,
+    found: Vec<(String, Declaration)>,
     file: PathBuf,
 }
 
@@ -470,13 +546,7 @@ impl<'ast> Visit<'ast> for ImplVisitor {
                 }
             }
         };
-        // `Inherited` は「言っていない」なので、既に値を持つ記録を上書きしない。
-        match self.found.get(&ty) {
-            Some(Declaration::Inherited) | None => {
-                self.found.insert(ty, declaration);
-            }
-            Some(_) => {}
-        }
+        self.found.push((ty, declaration));
     }
 }
 
