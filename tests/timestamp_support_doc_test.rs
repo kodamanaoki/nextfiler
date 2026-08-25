@@ -10,8 +10,8 @@
 //! # 何と何を突き合わせるか
 //!
 //! - **実測側**は `impl WritableFileSystem / CloudProvider / ConnectionProvider` の
-//!   `timestamp_change_support` そのもの。override が無ければトレイトの既定
-//!   （`TimestampSupport::None`）。
+//!   `timestamp_change_support` そのもの。override が無ければ**そのトレイトの既定**で、
+//!   その既定も同じ AST から読む（`None` と決め打ちにしない。PR#1866 レビュー P2）。
 //! - **文書側**は 2 つだけ:
 //!   - `docs/dev/specs/ui/dialogs/properties.md` の §4.3 の表（開発者向けの唯一の一覧）
 //!   - `docs/user/configuration.md` の「日時の変更に対応している / していない場所（…）」
@@ -246,7 +246,7 @@ fn the_user_doc_lists_cover_every_filesystem_exactly_once() {
 
 #[test]
 fn every_declaring_impl_is_accounted_for() {
-    let found = collect_impls();
+    let found = scan_sources().declarations;
     assert!(
         !found.is_empty(),
         "`impl` が 1 つも見つからない。走査の起点かトレイト名（{TRAITS:?}）が実装とずれている"
@@ -294,6 +294,24 @@ fn every_declaring_impl_is_accounted_for() {
 #[test]
 fn the_parser_handles_every_shape() {
     const SAMPLE: &str = r#"
+        pub trait WritableFileSystem: Send + Sync {
+            fn timestamp_change_support(&self) -> TimestampSupport {
+                TimestampSupport::None
+            }
+        }
+
+        // 既定を持たない対象トレイトは既定表に載らない。
+        pub trait ConnectionProvider: Send + Sync {
+            fn timestamp_change_support(&self) -> TimestampSupport;
+        }
+
+        // 対象外のトレイトの既定は拾わない。
+        pub trait GraphProvider: Send + Sync {
+            fn timestamp_change_support(&self) -> TimestampSupport {
+                TimestampSupport::All
+            }
+        }
+
         impl WritableFileSystem for Literal {
             fn timestamp_change_support(&self) -> TimestampSupport {
                 // 本文のコメントに TimestampSupport::All と書いてもトークンではない。
@@ -327,10 +345,10 @@ fn the_parser_handles_every_shape() {
         }
     "#;
 
-    let found = parse_impls(SAMPLE, Path::new("<sample>"));
+    let found = parse_file(SAMPLE, Path::new("<sample>"));
 
     assert_eq!(
-        found,
+        found.impls,
         vec![
             (
                 "Literal".to_string(),
@@ -338,9 +356,18 @@ fn the_parser_handles_every_shape() {
             ),
             ("Qualified".to_string(), Declaration::Declared(Support::All)),
             ("Wrapper".to_string(), Declaration::Delegates),
-            ("Broken".to_string(), Declaration::Inherited),
+            (
+                "Broken".to_string(),
+                Declaration::Inherited("ConnectionProvider")
+            ),
         ],
         "1 行・パス修飾・ジェネリック・複数行ヘッダーの 4 形と、宣言本体の 3 形すべてを拾うこと"
+    );
+    assert_eq!(
+        found.defaults,
+        vec![("WritableFileSystem", Support::None)],
+        "対象トレイトの既定だけを、本体が書いている値のまま拾うこと\
+         （必須メソッドは載せない・対象外のトレイトは見ない）"
     );
 }
 
@@ -348,9 +375,10 @@ fn the_parser_handles_every_shape() {
 /// **値を言っているほうを採る**。順序に依らないこと。
 #[test]
 fn a_declaration_wins_over_an_inherited_default() {
+    let defaults = BTreeMap::from([("WritableFileSystem", Support::None)]);
     let inherited = (
         "X".to_string(),
-        Declaration::Inherited,
+        Declaration::Inherited("WritableFileSystem"),
         PathBuf::from("a.rs"),
     );
     let declared = (
@@ -361,10 +389,33 @@ fn a_declaration_wins_over_an_inherited_default() {
     let expected = BTreeMap::from([("X".to_string(), Declaration::Declared(Support::All))]);
 
     assert_eq!(
-        merge_declarations(vec![inherited.clone(), declared.clone()]),
+        merge_declarations(vec![inherited.clone(), declared.clone()], &defaults),
         expected
     );
-    assert_eq!(merge_declarations(vec![declared, inherited]), expected);
+    assert_eq!(
+        merge_declarations(vec![declared, inherited], &defaults),
+        expected
+    );
+}
+
+/// 既定は **`None` と決め打ちにせず、そのトレイトが実際に書いている値**を採る（レビュー P2）。
+///
+/// 決め打ちだと、トレイトの既定が `ModifiedOnly` などへ変わった日に、override を持たない FS が
+/// `None` と測られ続け、文書が古いまま全テストが通る。
+#[test]
+fn an_inherited_declaration_takes_the_traits_default() {
+    let defaults = BTreeMap::from([
+        ("CloudProvider", Support::ModifiedOnly),
+        ("WritableFileSystem", Support::None),
+    ]);
+    assert_eq!(
+        Declaration::Inherited("CloudProvider").resolve(&defaults),
+        Some(Support::ModifiedOnly)
+    );
+    assert_eq!(
+        Declaration::Inherited("WritableFileSystem").resolve(&defaults),
+        Some(Support::None)
+    );
 }
 
 /// **食い違いは黙って畳まない。** 型名はジェネリック引数を落とした裸の識別子なので、別々の
@@ -374,18 +425,21 @@ fn a_declaration_wins_over_an_inherited_default() {
 #[test]
 #[should_panic(expected = "2 か所で別々のことを言っている")]
 fn two_types_with_the_same_name_are_not_folded_silently() {
-    merge_declarations(vec![
-        (
-            "X".to_string(),
-            Declaration::Declared(Support::All),
-            PathBuf::from("a.rs"),
-        ),
-        (
-            "X".to_string(),
-            Declaration::Declared(Support::None),
-            PathBuf::from("b.rs"),
-        ),
-    ]);
+    merge_declarations(
+        vec![
+            (
+                "X".to_string(),
+                Declaration::Declared(Support::All),
+                PathBuf::from("a.rs"),
+            ),
+            (
+                "X".to_string(),
+                Declaration::Declared(Support::None),
+                PathBuf::from("b.rs"),
+            ),
+        ],
+        &BTreeMap::new(),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -399,29 +453,47 @@ enum Declaration {
     Declared(Support),
     /// フックは持つが、値は別の型（provider）から来る。
     Delegates,
-    /// override 無し＝トレイトの既定（`TimestampSupport::None`）。
-    Inherited,
+    /// override 無し。値は**そのトレイトの既定**で決まる（値は持たず、トレイト名だけ持つ）。
+    ///
+    /// **既定を `None` と決め打ちにしない**（PR#1866 レビュー P2）。決め打ちだと、
+    /// トレイトの既定が将来 `ModifiedOnly` などへ変わったときに、override を持たない FS が
+    /// `None` と測られ続け、文書が古いまま全テストが通る——このテストが塞ぐつもりの穴が
+    /// そのまま開く。既定も同じ AST から読む。
+    Inherited(&'static str),
+}
+
+impl Declaration {
+    /// 既定表を当てて実効値にする。素通し（`Delegates`）は値を持たないので `None`。
+    fn resolve(self, defaults: &BTreeMap<&'static str, Support>) -> Option<Support> {
+        match self {
+            Self::Declared(s) => Some(s),
+            Self::Inherited(tr) => Some(
+                *defaults
+                    .get(tr)
+                    .unwrap_or_else(|| panic!("トレイト `{tr}` の既定が読めていない")),
+            ),
+            Self::Delegates => None,
+        }
+    }
 }
 
 /// 作り物と素通し層を除いた、FS ごとの実効値。
 fn production_declarations() -> BTreeMap<&'static str, Support> {
-    let found = collect_impls();
+    let scan = scan_sources();
     let mut out = BTreeMap::new();
     for (_, ty) in NAMES {
         if out.contains_key(ty) {
             continue;
         }
-        let declaration = found.get(ty).unwrap_or_else(|| {
+        let declaration = *scan.declarations.get(ty).unwrap_or_else(|| {
             panic!("{ty} の `impl` が `{SRC_DIR}` に見つからない。型名が変わった可能性がある")
         });
-        let support = match declaration {
-            Declaration::Declared(s) => *s,
-            Declaration::Inherited => Support::None,
-            Declaration::Delegates => panic!(
+        let support = declaration.resolve(&scan.defaults).unwrap_or_else(|| {
+            panic!(
                 "{ty} は文書の一覧に載る FS なのに、値を別の型へ委ねている。\
                  `NAMES` の写し先を宣言を持つ型へ直すこと"
-            ),
-        };
+            )
+        });
         out.insert(ty, support);
     }
     out
@@ -440,63 +512,120 @@ fn type_for_name(name: &str) -> &'static str {
         })
 }
 
-/// 型名 → 宣言。同じ型に対象トレイトの実装が複数あるとき（FS 本体と provider の両方など）は
+/// `src/` を 1 回だけ舐めて得た実測値。
+struct Scan {
+    /// 型名 → 宣言。
+    declarations: BTreeMap<String, Declaration>,
+    /// トレイト名 → そのトレイトの既定値。
+    defaults: BTreeMap<&'static str, Support>,
+}
+
+/// 対象トレイトの `impl` と、トレイト自身の既定を集める。
+///
+/// 同じ型に対象トレイトの実装が複数あるとき（FS 本体と provider の両方など）は
 /// **値を言っているほうを採る**。
 ///
 /// **食い違いは黙って畳まない。** 型名はジェネリック引数を落とした裸の識別子なので、別々の
 /// モジュールに同じ名前の型があれば同じ鍵に集まる。片方を先勝ちで捨てると、このテストが
 /// 見ている値がファイルの走査順で決まってしまう——「黙って通る」を作らないためのテストで
 /// 黙って落とすことになる。
-fn collect_impls() -> BTreeMap<String, Declaration> {
+fn scan_sources() -> Scan {
     let mut entries = Vec::new();
+    let mut defaults: BTreeMap<&'static str, (Support, PathBuf)> = BTreeMap::new();
     for file in rust_sources(&repo_root().join(SRC_DIR)) {
         let text = fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("{} を読めない: {e}", file.display()));
-        for (ty, declaration) in parse_impls(&text, &file) {
+        let parsed = parse_file(&text, &file);
+        for (ty, declaration) in parsed.impls {
             entries.push((ty, declaration, file.clone()));
         }
+        for (tr, support) in parsed.defaults {
+            if let Some((previous, previous_file)) = defaults.get(tr) {
+                panic!(
+                    "トレイト `{tr}` の既定が 2 か所にある: {} は `{previous:?}`、{} は `{support:?}`",
+                    previous_file.display(),
+                    file.display()
+                );
+            }
+            defaults.insert(tr, (support, file.clone()));
+        }
     }
-    merge_declarations(entries)
+
+    // 3 つとも既定を持つこと。既定が消える（＝必須メソッドになる）と `Inherited` は
+    // 起きえないが、読めなかっただけの場合と区別が付かないのでここで落とす。
+    let missing: Vec<&str> = TRAITS
+        .iter()
+        .copied()
+        .filter(|t| !defaults.contains_key(t))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "トレイトの既定 `{HOOK}` が読めない: {missing:?}。\
+         必須メソッドへ変わったのなら、`Declaration::Inherited` の扱いも見直すこと"
+    );
+
+    let defaults: BTreeMap<&'static str, Support> =
+        defaults.into_iter().map(|(t, (s, _))| (t, s)).collect();
+    Scan {
+        declarations: merge_declarations(entries, &defaults),
+        defaults,
+    }
 }
 
 /// 型ごとの宣言を 1 つへ畳む。
 fn merge_declarations(
     entries: Vec<(String, Declaration, PathBuf)>,
+    defaults: &BTreeMap<&'static str, Support>,
 ) -> BTreeMap<String, Declaration> {
+    /// 自分で何か言っているか（`Inherited` は「言っていない」）。
+    fn is_explicit(d: &Declaration) -> bool {
+        !matches!(d, Declaration::Inherited(_))
+    }
+
     let mut out: BTreeMap<String, (Declaration, PathBuf)> = BTreeMap::new();
     for (ty, declaration, file) in entries {
-        match out.get(&ty) {
-            None => {
-                out.insert(ty, (declaration, file));
-            }
+        let Some((previous, previous_file)) = out.get(&ty) else {
+            out.insert(ty, (declaration, file));
+            continue;
+        };
+        match (is_explicit(previous), is_explicit(&declaration)) {
             // 「言っていない」側は、値を持つ記録を上書きしない。
-            Some(_) if declaration == Declaration::Inherited => {}
-            Some((Declaration::Inherited, _)) => {
+            (true, false) => {}
+            (false, true) => {
                 out.insert(ty, (declaration, file));
             }
-            Some((previous, previous_file)) if *previous != declaration => panic!(
+            // 同じ格どうし。**既定まで解いた値**で突き合わせる——`Inherited` は持っている
+            // トレイト名が違っても、既定が同じなら同じことを言っている。
+            _ if previous.resolve(defaults) == declaration.resolve(defaults) => {}
+            _ => panic!(
                 "{ty} の `{HOOK}` が 2 か所で別々のことを言っている: \
                  {} は `{previous:?}`、{} は `{declaration:?}`。\
                  同名の別の型なら、どちらを見るのかこのテストからは決められない",
                 previous_file.display(),
                 file.display()
             ),
-            Some(_) => {}
         }
     }
     out.into_iter().map(|(ty, (d, _))| (ty, d)).collect()
 }
 
-/// 1 ファイル分の `impl`。同じ型の複数の実装をそのまま並べて返し、畳むのは
-/// [`collect_impls`] の仕事にする（食い違いの検出をそこ 1 か所へ集めるため）。
-///
+/// 1 ファイル分の走査結果。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FileScan {
+    /// 対象トレイトの `impl`。同じ型の複数の実装をそのまま並べて返し、畳むのは
+    /// [`merge_declarations`] の仕事にする（食い違いの検出をそこ 1 か所へ集めるため）。
+    impls: Vec<(String, Declaration)>,
+    /// 対象トレイト自身が持つ既定値。
+    defaults: Vec<(&'static str, Support)>,
+}
+
 /// **構文エラーは黙って飛ばさない。** 読めないファイルを skip すると、そこに入った FS が
 /// 検査対象から消えたまま緑になる。
-fn parse_impls(text: &str, file: &Path) -> Vec<(String, Declaration)> {
+fn parse_file(text: &str, file: &Path) -> FileScan {
     let ast = syn::parse_file(text)
         .unwrap_or_else(|e| panic!("{} を Rust として解析できない: {e}", file.display()));
     let mut visitor = ImplVisitor {
-        found: Vec::new(),
+        found: FileScan::default(),
         file: file.to_path_buf(),
     };
     visitor.visit_file(&ast);
@@ -504,11 +633,50 @@ fn parse_impls(text: &str, file: &Path) -> Vec<(String, Declaration)> {
 }
 
 struct ImplVisitor {
-    found: Vec<(String, Declaration)>,
+    found: FileScan,
     file: PathBuf,
 }
 
+impl ImplVisitor {
+    /// `fn timestamp_change_support` の本体から、返しているバリアントを 1 つだけ採る。
+    ///
+    /// 分岐する宣言（バリアントが 2 つ以上）は文書の 1 行へ写せないので、**推測せず落とす**。
+    fn support_in(&self, block: &syn::Block, ty: &str) -> Option<Support> {
+        let mut variants = VariantVisitor { found: Vec::new() };
+        variants.visit_block(block);
+        match variants.found.as_slice() {
+            [] => None,
+            [one] => Some(*one),
+            many => panic!(
+                "{}: {ty} の `{HOOK}` が {} 個のバリアントを返している（{many:?}）。\
+                 分岐する宣言は文書の 1 行へ写せないので、推測せず落とす",
+                self.file.display(),
+                many.len()
+            ),
+        }
+    }
+}
+
 impl<'ast> Visit<'ast> for ImplVisitor {
+    /// トレイト自身の既定（`fn timestamp_change_support(&self) -> … { … }` の本体）。
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        syn::visit::visit_item_trait(self, node);
+
+        let Some(name) = TRAITS.iter().copied().find(|t| node.ident == t) else {
+            return;
+        };
+        let default = node.items.iter().find_map(|item| match item {
+            syn::TraitItem::Fn(f) if f.sig.ident == HOOK => f.default.as_ref(),
+            _ => None,
+        });
+        // 既定を持たない（必須メソッド）なら記録しない。`scan_sources` が 3 つ揃うかを見る。
+        if let Some(block) = default
+            && let Some(support) = self.support_in(block, name)
+        {
+            self.found.defaults.push((name, support));
+        }
+    }
+
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         // ネストした `mod` / 関数内の `impl` も辿るので、先に既定の巡回を回す。
         syn::visit::visit_item_impl(self, node);
@@ -516,13 +684,13 @@ impl<'ast> Visit<'ast> for ImplVisitor {
         let Some((None, path, _)) = &node.trait_ else {
             return;
         };
-        let targets = path
+        let Some(trait_name) = path
             .segments
             .last()
-            .is_some_and(|seg| TRAITS.iter().any(|t| seg.ident == t));
-        if !targets {
+            .and_then(|seg| TRAITS.iter().copied().find(|t| seg.ident == t))
+        else {
             return;
-        }
+        };
 
         let hook = node.items.iter().find_map(|item| match item {
             syn::ImplItem::Fn(f) if f.sig.ident == HOOK => Some(f),
@@ -530,23 +698,14 @@ impl<'ast> Visit<'ast> for ImplVisitor {
         });
         let ty = type_name(&node.self_ty);
         let declaration = match hook {
-            None => Declaration::Inherited,
-            Some(f) => {
-                let mut variants = VariantVisitor { found: Vec::new() };
-                variants.visit_block(&f.block);
-                match variants.found.as_slice() {
-                    [] => Declaration::Delegates,
-                    [one] => Declaration::Declared(*one),
-                    many => panic!(
-                        "{}: {ty} の `{HOOK}` が {} 個のバリアントを返している（{many:?}）。\
-                         分岐する宣言は文書の 1 行へ写せないので、推測せず落とす",
-                        self.file.display(),
-                        many.len()
-                    ),
-                }
-            }
+            // override 無し。値はそのトレイトの既定で決まるので、どのトレイトかを覚えておく。
+            None => Declaration::Inherited(trait_name),
+            Some(f) => match self.support_in(&f.block, &ty) {
+                None => Declaration::Delegates,
+                Some(one) => Declaration::Declared(one),
+            },
         };
-        self.found.push((ty, declaration));
+        self.found.impls.push((ty, declaration));
     }
 }
 
