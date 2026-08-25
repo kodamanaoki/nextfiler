@@ -488,10 +488,15 @@ fn office_can_open(secure: bool, has_credentials: bool, platform_trusted: bool) 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl WritableFileSystem for WebDavFileSystem {
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
-        let server_path = to_server_path(parent_path);
-        block_on_async(self.client.mkcol(&server_path))??;
-        Ok(PathBuf::from(server_path))
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        let full = join_server_path(&to_server_path(parent_path), name);
+        block_on_async(self.client.mkcol(&full))??;
+        Ok(PathBuf::from(full))
     }
 
     fn requires_create_before_write(&self) -> bool {

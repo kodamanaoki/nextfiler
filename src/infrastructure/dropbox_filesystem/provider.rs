@@ -37,6 +37,20 @@ pub(crate) async fn check_dropbox_response(
     .await
 }
 
+/// 親の境界 URL と子の名前から、作成先の API パス（`/Work/a.txt`）を組む（#1855）。
+///
+/// Dropbox は**階層パスベース**なので、`create_dir` / `create_file` はどちらも親を API パスへ
+/// 直してから名前を `/` で足す。ルート直下は親の API パスが空文字列になるため、`/` を 1 つだけ
+/// 置く（`//name` にすると Dropbox が 400 を返す）。
+fn child_api_path(parent_path: &Path, name: &str) -> Result<String, AppError> {
+    let parent_api = url_to_api_path(&parent_path.to_string_lossy())?;
+    Ok(if parent_api.is_empty() {
+        format!("/{}", name)
+    } else {
+        format!("{}/{}", parent_api, name)
+    })
+}
+
 /// コピー / 移動先の末尾に置く名前を決める（#1161）。
 ///
 /// `new_name`（別名）があればそのまま使う——複製名・「両方残す」の名前・上書きの一時名
@@ -266,8 +280,9 @@ impl CloudProvider for DropboxProvider {
         &'a self,
         http: &'a CloudHttp<'a>,
         parent_path: &'a Path,
+        name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        let api_path = url_to_api_path(&parent_path.to_string_lossy())?;
+        let api_path = child_api_path(parent_path, name)?;
         let body = serde_json::json!({
             "path": api_path,
             "autorename": false,
@@ -281,8 +296,8 @@ impl CloudProvider for DropboxProvider {
             .await
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
         check_dropbox_response(resp, "create_folder_v2").await?;
-        // 階層パスベースのため、作成したフォルダーのパスは入力パスそのもの。
-        Ok(parent_path.to_path_buf())
+        // 階層パスベースのため、作成したフォルダーのパスは親と名前を連結したもの。
+        Ok(join_child(parent_path, name))
     }
 
     async fn create_file<'a>(
@@ -291,12 +306,7 @@ impl CloudProvider for DropboxProvider {
         parent_path: &'a Path,
         base_name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        let parent_api = url_to_api_path(&parent_path.to_string_lossy())?;
-        let api_path = if parent_api.is_empty() {
-            format!("/{}", base_name)
-        } else {
-            format!("{}/{}", parent_api, base_name)
-        };
+        let api_path = child_api_path(parent_path, base_name)?;
 
         let arg = serde_json::json!({
             "path": api_path,

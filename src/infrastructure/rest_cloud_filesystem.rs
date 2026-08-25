@@ -113,11 +113,19 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         path: &'a Path,
     ) -> impl Future<Output = Result<FileItem, AppError>> + Send + 'a;
 
-    /// フォルダーを作成し、**実パス / 実 id** を返す（クロス FS コピーの親に使う）。
+    /// `parent_path` の直下に `name` のフォルダーを作成し、**実パス / 実 id** を返す
+    /// （クロス FS コピーの親に使う）。
+    ///
+    /// **名前は連結せずに渡る**（#1855）。フラット id 系（Google Drive / Box）は
+    /// `parent_path` を親 id として読み、`name` をそのまま body へ載せること——連結した綴りを
+    /// `Path::file_name()` / `Path::parent()` で割り戻すと、**Drive が許す `/` `\` を含む名前**
+    /// で親 id が壊れる。パスベース（Dropbox）は [`create_file`](Self::create_file) と同じく
+    /// 親の API パスへ `/` で連結してよい。
     fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         parent_path: &'a Path,
+        name: &'a str,
     ) -> impl Future<Output = Result<PathBuf, AppError>> + Send + 'a;
 
     /// 空ファイルを作成し、その実パス / 実 id を返す。
@@ -729,10 +737,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         // 器を作った**後**の窓は `list_all_on` がページ境界で見る（レビュー P2）。
         let created = self
             .provider
-            .create_dir(
-                ctx.http,
-                &crate::domain::fs_boundary_path::join_child(dest_parent, dir_name),
-            )
+            .create_dir(ctx.http, dest_parent, dir_name)
             .await?;
         ctx.reproduced.push(created.clone());
         // 器を作った直後に積むので、**親は必ず子より先**に並ぶ（配下へ降りるのはこの後）。
@@ -1419,11 +1424,16 @@ impl<P: CloudProvider> SearchableFileSystem for RestCloudFileSystem<P> {
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         block_on_async(async {
             let token = self.get_token()?;
             let http = self.http(&token);
-            self.provider.create_dir(&http, parent_path).await
+            self.provider.create_dir(&http, parent_path, name).await
         })?
     }
 

@@ -95,7 +95,7 @@ fn create_dir_makes_a_directory_under_a_path_longer_than_max_path() {
 
     let target = deep.join("newdir");
     let created = fs
-        .create_dir(&target, None)
+        .create_dir(&deep, "newdir", None)
         .expect("長いフォルダーの下に作れること");
 
     assert_eq!(created, target, "戻り値は作成先そのもの（#958）");

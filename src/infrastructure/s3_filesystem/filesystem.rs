@@ -610,20 +610,31 @@ impl FileSystem for S3FileSystem {
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl WritableFileSystem for S3FileSystem {
-    /// フォルダーを作る。`parent_path` は**作成するフォルダー自身のフルパス**
-    /// （呼び出し側が名前を連結済み。WebDAV の `MKCOL` と同じ契約）。
+    /// `parent_path` の直下に `name` のフォルダーを作る。
     ///
     /// S3 にフォルダーは無いので、`key/` という 0 バイトのマーカーを置く
     /// （AWS コンソールと同じ慣習）。
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+    ///
+    /// 弾くのは**親がルート**のときだけ（#1855）。バケットの作成はスコープ外（#407）だが、
+    /// バケット直下へのフォルダー作成は通す——判定を [`create_file`](Self::create_file) と同じ
+    /// `location.bucket()` で行うのはそのため。親自身を見るようになったので、フルパスを受けて
+    /// いたころの `S3Location::Object` 決め打ちのままだと、バケット直下（親が
+    /// [`S3Location::Bucket`]）を誤って弾く。
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         let location = parse_location(parent_path);
-        let S3Location::Object { bucket, key } = &location else {
+        let Some(bucket) = location.bucket() else {
             // ルート直下＝バケット作成。
             return Err(reject_bucket_level("create a folder here"));
         };
+        let key = join_key(location.key(), name);
         let marker = format!("{}/", key.trim_end_matches('/'));
         block_on_async(self.client.put_object(bucket, &marker, Vec::new()))??;
-        Ok(PathBuf::from(to_fs_path(bucket, key)))
+        Ok(PathBuf::from(to_fs_path(bucket, &key)))
     }
 
     fn supports_native_transfer(&self) -> bool {

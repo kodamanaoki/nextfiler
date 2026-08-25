@@ -560,24 +560,27 @@ impl CloudProvider for BoxProvider {
 
     // ─── 書き込み操作 ─────────────────────────────────────────────────────
 
+    /// **名前は割り戻さない**（#1855）。Box は名前に `/` `\` を許さないので Drive のような
+    /// 実害は無いが、**弾くのはサーバーの仕事**——連結した綴りを割り戻す形だと、その名前が
+    /// 400 で拒まれる代わりに黙って別の親（存在しない id）を指すことになる。名前は
+    /// [`create_file`](Self::create_file) と同じくそのまま送る。
     async fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         parent_path: &'a Path,
+        name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        let dir_name = parent_path
-            .file_name()
-            .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-no-folder-name")))?
-            .to_string_lossy()
-            .to_string();
-        let parent_id = parent_path
-            .parent()
-            .map(extract_file_id)
+        if name.is_empty() {
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-no-folder-name",
+            )));
+        }
+        let parent_id = Some(extract_file_id(parent_path))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ROOT_ID.to_string());
 
         let body = serde_json::json!({
-            "name": dir_name,
+            "name": name,
             "parent": { "id": parent_id },
         });
         let resp = http

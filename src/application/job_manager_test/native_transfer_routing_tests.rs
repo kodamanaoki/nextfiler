@@ -52,8 +52,13 @@ impl WritableFileSystem for NoNativeFs {
     fn supports_native_transfer(&self) -> bool {
         false
     }
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-        self.0.create_dir(parent_path, owner)
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.0.create_dir(parent_path, name, owner)
     }
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
         self.0.create_file(parent_path, base_name)

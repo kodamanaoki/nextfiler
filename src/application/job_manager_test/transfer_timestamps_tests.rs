@@ -38,8 +38,8 @@ fn modified_of(fs: &LocalFileSystem, path: &Path) -> SystemTime {
 ///
 /// 戻り値はトップレベル（`top`）のパス。
 fn build_source_tree(fs: &LocalFileSystem, base: &Path) -> PathBuf {
-    let top = fs.create_dir(&base.join("top"), None).expect("top");
-    let inner = fs.create_dir(&top.join("inner"), None).expect("inner");
+    let top = fs.create_dir(base, "top", None).expect("top");
+    let inner = fs.create_dir(&top, "inner", None).expect("inner");
     let file = fs.create_file(&inner, "a.txt").expect("a.txt");
     std::fs::write(&file, b"hello").expect("write");
     // ファイル → 内側 → 外側の順に入れる。子を書くと親の更新日時が進むため、外側を後にする。
@@ -111,8 +111,8 @@ fn native_copy_restores_folder_modified_times() {
     let _com = ComScope::new();
     let temp = recycle_bin::temp_dir();
     let fs = Arc::new(LocalFileSystem::new());
-    let src_root = fs.create_dir(&temp.path().join("src"), None).expect("src");
-    let dest = fs.create_dir(&temp.path().join("dst"), None).expect("dst");
+    let src_root = fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&fs, &src_root);
 
     run_transfer(false, &fs, &fs, &top, &dest, true);
@@ -133,8 +133,8 @@ fn native_copy_leaves_folder_modified_times_when_disabled() {
     let _com = ComScope::new();
     let temp = recycle_bin::temp_dir();
     let fs = Arc::new(LocalFileSystem::new());
-    let src_root = fs.create_dir(&temp.path().join("src"), None).expect("src");
-    let dest = fs.create_dir(&temp.path().join("dst"), None).expect("dst");
+    let src_root = fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&fs, &src_root);
 
     run_transfer(false, &fs, &fs, &top, &dest, false);
@@ -152,8 +152,8 @@ fn native_move_within_volume_keeps_folder_modified_times() {
     let _com = ComScope::new();
     let temp = recycle_bin::temp_dir();
     let fs = Arc::new(LocalFileSystem::new());
-    let src_root = fs.create_dir(&temp.path().join("src"), None).expect("src");
-    let dest = fs.create_dir(&temp.path().join("dst"), None).expect("dst");
+    let src_root = fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&fs, &src_root);
 
     run_transfer(true, &fs, &fs, &top, &dest, true);
@@ -180,12 +180,8 @@ fn streaming_copy_restores_folder_modified_times() {
     // 別インスタンス＝`is_same_filesystem`（ptr_eq）が偽になり、ストリーミング経路へ振れる。
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&src_fs, &src_root);
 
     run_transfer(false, &src_fs, &dest_fs, &top, &dest, true);
@@ -207,12 +203,8 @@ fn streaming_move_restores_folder_modified_times() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&src_fs, &src_root);
 
     run_transfer(true, &src_fs, &dest_fs, &top, &dest, true);
@@ -230,12 +222,8 @@ fn streaming_copy_leaves_folder_modified_times_when_disabled() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&src_fs, &src_root);
 
     run_transfer(false, &src_fs, &dest_fs, &top, &dest, false);
@@ -297,12 +285,8 @@ fn streaming_copy_restores_file_modified_time() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"hello");
 
     run_transfer(false, &src_fs, &dest_fs, &file, &dest, false);
@@ -317,12 +301,8 @@ fn streaming_copy_restores_file_modified_time_for_an_empty_file() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "empty.bin", b"");
 
     run_transfer(false, &src_fs, &dest_fs, &file, &dest, false);
@@ -340,12 +320,8 @@ fn streaming_move_restores_file_modified_time() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"hello");
 
     run_transfer(true, &src_fs, &dest_fs, &file, &dest, false);
@@ -364,12 +340,8 @@ fn streaming_copy_restores_file_time_even_when_the_folder_setting_is_off() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let top = build_source_tree(&src_fs, &src_root);
 
     run_transfer(false, &src_fs, &dest_fs, &top, &dest, false);
@@ -396,12 +368,8 @@ fn streaming_copy_restores_file_modified_time_on_overwrite() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"new");
     // 宛先に別の日時を持つ同名ファイルを置く。
     let existing = dest_fs.create_file(&dest, "a.txt").expect("existing");
@@ -432,12 +400,8 @@ fn streaming_copy_stamps_the_new_name_on_keep_both() {
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
-    let src_root = src_fs
-        .create_dir(&temp.path().join("src"), None)
-        .expect("src");
-    let dest = dest_fs
-        .create_dir(&temp.path().join("dst"), None)
-        .expect("dst");
+    let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
+    let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"new");
     let existing = dest_fs.create_file(&dest, "a.txt").expect("existing");
     std::fs::write(&existing, b"old").expect("write existing");
@@ -653,8 +617,13 @@ mod writer_lifetime {
         }
 
         // ─── 以降はこのテストで未使用。内部モックへ委譲する ───
-        fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-            self.inner.create_dir(path, owner)
+        fn create_dir(
+            &self,
+            path: &Path,
+            name: &str,
+            owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
+            self.inner.create_dir(path, name, owner)
         }
         fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
             self.inner.create_file(dir, name)
@@ -1020,7 +989,7 @@ mod helpers {
         let _com = ComScope::new();
         let temp = recycle_bin::temp_dir();
         let fs = LocalFileSystem::new();
-        let src_root = fs.create_dir(&temp.path().join("src"), None).expect("src");
+        let src_root = fs.create_dir(temp.path(), "src", None).expect("src");
         let top = build_source_tree(&fs, &src_root);
 
         let times = collect_source_dir_times(&fs, &top, None);
@@ -1028,10 +997,8 @@ mod helpers {
         assert!(!top.exists());
 
         // 宛先側に同じ形の木を（転送の代わりに）用意して書き戻す。
-        let d_top = fs
-            .create_dir(&temp.path().join("top"), None)
-            .expect("d_top");
-        fs.create_dir(&d_top.join("inner"), None).expect("d_inner");
+        let d_top = fs.create_dir(temp.path(), "top", None).expect("d_top");
+        fs.create_dir(&d_top, "inner", None).expect("d_inner");
         let pairs = resolve_dest_paths(&d_top, &times);
         crate::application::job_manager::transfer_timestamps::apply_modified(&fs, &pairs);
 
@@ -1162,8 +1129,13 @@ mod reproduced_dirs {
         ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
             self.inner.open_write(path, size_hint, progress, cancel)
         }
-        fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-            self.inner.create_dir(path, owner)
+        fn create_dir(
+            &self,
+            path: &Path,
+            name: &str,
+            owner: Option<isize>,
+        ) -> Result<PathBuf, AppError> {
+            self.inner.create_dir(path, name, owner)
         }
         fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
             self.inner.create_file(dir, name)

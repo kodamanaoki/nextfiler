@@ -65,7 +65,8 @@
 //! `spaces in name`（`%20`）・`日本語フォルダー`（非 ASCII）で 3 サーバーとも検証している。
 
 use crate::domain::credential::Credential;
-use crate::domain::file_system::{FileSystem, collect_directory};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
 use crate::infrastructure::webdav_filesystem::client::WebDavClient;
@@ -75,6 +76,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// フルパスを `(親, 名前)` へ割って [`WritableFileSystem::create_dir`] を呼ぶ（#1855）。
+///
+/// WebDAV はパスベースなので、テストが「作りたい場所」をフルパスで書けるほうが読みやすい。
+/// 割るのはここ 1 か所。
+fn mkdir(writable: &dyn WritableFileSystem, path: &Path) -> Result<PathBuf, AppError> {
+    let parent = path.parent().expect("親を持つパス");
+    let name = path.file_name().expect("名前を持つパス").to_string_lossy();
+    writable.create_dir(parent, &name, None)
+}
 
 /// 環境変数から読んだ接続設定。
 struct LiveConfig {
@@ -292,9 +303,7 @@ fn live_roundtrip_create_upload_copy_move_delete() {
         "WebDAV はサーバーサイド COPY/MOVE を持つ"
     );
     let copy_dir = PathBuf::from(format!("{work}/copied"));
-    writable
-        .create_dir(&copy_dir, None)
-        .expect("MKCOL copy dir");
+    mkdir(writable, &copy_dir).expect("MKCOL copy dir");
     let delegate = crate::domain::job_ui::NoopJobUiDelegate;
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&delegate, false);
     writable
@@ -353,7 +362,7 @@ fn live_collection_copy_move_keeps_children() {
 
     // work/tree/leaf.txt と、コピー・移動の受け皿を用意する。
     let tree = PathBuf::from(format!("{work}/tree"));
-    writable.create_dir(&tree, None).expect("MKCOL tree");
+    mkdir(writable, &tree).expect("MKCOL tree");
     let leaf = PathBuf::from(format!("{work}/tree/leaf.txt"));
     {
         let payload = b"leaf";
@@ -364,13 +373,9 @@ fn live_collection_copy_move_keeps_children() {
         writer.flush().expect("flush leaf");
     }
     let copy_dest = PathBuf::from(format!("{work}/copy-dest"));
-    writable
-        .create_dir(&copy_dest, None)
-        .expect("MKCOL copy-dest");
+    mkdir(writable, &copy_dest).expect("MKCOL copy-dest");
     let move_dest = PathBuf::from(format!("{work}/move-dest"));
-    writable
-        .create_dir(&move_dest, None)
-        .expect("MKCOL move-dest");
+    mkdir(writable, &move_dest).expect("MKCOL move-dest");
 
     let delegate = crate::domain::job_ui::NoopJobUiDelegate;
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&delegate, false);
@@ -458,9 +463,7 @@ struct WorkDirGuard {
 impl WorkDirGuard {
     /// 作業ディレクトリを作成し、片付けを予約したガードを返す。
     fn create(fs: &Arc<dyn FileSystem>, path: PathBuf) -> Self {
-        fs.as_writable()
-            .expect("webdav is writable")
-            .create_dir(&path, None)
+        mkdir(fs.as_writable().expect("webdav is writable"), &path)
             .unwrap_or_else(|e| panic!("MKCOL {}: {e}", path.display()));
         Self {
             fs: fs.clone(),
@@ -571,8 +574,8 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
     // src/a.txt = "SOURCE"、dst/a.txt = "ORIGINAL"（衝突を作る）。
     let src_dir = PathBuf::from(format!("{work}/src"));
     let dst_dir = PathBuf::from(format!("{work}/dst"));
-    writable.create_dir(&src_dir, None).expect("MKCOL src");
-    writable.create_dir(&dst_dir, None).expect("MKCOL dst");
+    mkdir(writable, &src_dir).expect("MKCOL src");
+    mkdir(writable, &dst_dir).expect("MKCOL dst");
 
     let put = |path: &Path, body: &[u8]| {
         let mut w = writable

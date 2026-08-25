@@ -462,10 +462,42 @@ async fn test_create_dir_returns_id() {
     let client = client();
     let provider = BoxProvider::create();
     let id = provider
-        .create_dir(&http!(client, url), Path::new("0/newdir"))
+        .create_dir(&http!(client, url), Path::new("0"), "newdir")
         .await
         .expect("create_dir should succeed");
     assert_eq!(id, PathBuf::from("99"));
+}
+
+/// **名前はそのまま送り、弾くのはサーバーに任せる**（#1855）。
+///
+/// Box は項目名に `/` `\` を許さないので Google Drive のような実害は無いが、以前の
+/// 「連結した綴りを `Path::file_name()` / `Path::parent()` で割り戻す」形だと、その名前は
+/// 400 で拒まれる代わりに**黙って別の親（`0/a` という実在しない id）を指していた**。
+/// 名前と親 id が要求のとおりであることをここで固定する。
+#[tokio::test]
+async fn create_dir_sends_the_name_verbatim_and_keeps_the_parent_id() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/folders")
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": "a/b",
+            "parent": { "id": "PARENT_ID" },
+        })))
+        .with_status(201)
+        .with_body(r#"{"type":"folder","id":"99","name":"a/b"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let id = provider
+        .create_dir(&http!(client, url), Path::new("box://PARENT_ID"), "a/b")
+        .await
+        .expect("要求はサーバーへ届くこと（拒むかはサーバーが決める）");
+    assert_eq!(id, PathBuf::from("99"));
+    m.assert_async().await;
 }
 
 /// `resolve_existing`（WritableFileSystem 経由）は親フォルダーを列挙し、名前一致した

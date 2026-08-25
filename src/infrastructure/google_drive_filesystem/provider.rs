@@ -358,24 +358,28 @@ impl CloudProvider for GoogleDriveProvider {
 
     // ─── 書き込み操作 ─────────────────────────────────────────────────────
 
+    /// **名前は割り戻さない**（#1855）。Drive は項目名に `/` と `\` を許すので、親と名前を
+    /// 連結した綴りから `Path::file_name()` / `Path::parent()` で読むと、`a/b` が名前 `b`・
+    /// 親 `{PARENT_ID}/a`（実在しない id）に割れて 404 になる。同じ provider の
+    /// [`create_file`](Self::create_file) が最初からそうしているように、親 id は
+    /// `parent_path` から、名前は `name` からそれぞれ取る。
     async fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         parent_path: &'a Path,
+        name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        let dir_name = parent_path
-            .file_name()
-            .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-no-folder-name")))?
-            .to_string_lossy()
-            .to_string();
-        let parent_id = parent_path
-            .parent()
-            .map(extract_file_id)
+        if name.is_empty() {
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-no-folder-name",
+            )));
+        }
+        let parent_id = Some(extract_file_id(parent_path))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ROOT_ID.to_string());
 
         let body = serde_json::json!({
-            "name": dir_name,
+            "name": name,
             "mimeType": FOLDER_MIME,
             "parents": [parent_id],
         });
@@ -588,6 +592,15 @@ impl CloudProvider for GoogleDriveProvider {
     ///
     /// Google Drive は**同一フォルダー内の同名を許す**ため、ここで検出しないと衝突は
     /// エラーにすらならず黙って同名が 2 つできる。
+    ///
+    /// # リテラルのエスケープは [`escape_drive_literal`] へ（#1855）
+    ///
+    /// ここだけシングルクォートを手書きで潰しており、**バックスラッシュが素通り**していた。
+    /// Drive は `q` の文字列リテラルで `\` をエスケープ文字として読むので、`x\y` は
+    /// `name = 'x\y'` になり `\y` が不正なエスケープとして **400 Invalid Value**（実測
+    /// 2026-08-25、実アカウント）。名前に `\` を持てるのはこの FS 自身の性質（#1855）なので、
+    /// 到達するのは特殊な話ではない——**その名前のフォルダーをコピーしようとした最初の 1 回**で
+    /// 出る。`list_page` は最初からこの関数を使っており、割れていたのは片側だけだった。
     async fn find_existing<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -597,8 +610,8 @@ impl CloudProvider for GoogleDriveProvider {
         let parent_id = extract_file_id(dir);
         let q = format!(
             "'{}' in parents and name = '{}' and trashed = false",
-            parent_id.replace('\'', "\\'"),
-            name.replace('\'', "\\'"),
+            escape_drive_literal(&parent_id),
+            escape_drive_literal(name),
         );
         let fields = format!("files({})", FIELDS);
         let url = format!(

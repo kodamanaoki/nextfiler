@@ -76,7 +76,7 @@ fn created_dirs(fs: &MockFileSystem) -> Vec<PathBuf> {
         .unwrap()
         .iter()
         .filter_map(|c| match c {
-            CallLog::CreateDir(p) => Some(p.clone()),
+            CallLog::CreateDir(p, n) => Some(crate::domain::fs_boundary_path::join_child(p, n)),
             _ => None,
         })
         .collect()

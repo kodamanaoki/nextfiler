@@ -439,7 +439,7 @@ fn exists_false_on_409() {
 // ─── 書き込み系メタ操作（create_dir/create_file/rename/delete/copy/move）─────
 
 #[test]
-fn create_dir_returns_input_path() {
+fn create_dir_joins_the_parent_and_the_name() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/create_folder_v2")
@@ -454,9 +454,9 @@ fn create_dir_returns_input_path() {
 
     let fs = create_test_fs(&server.url());
     let created = fs
-        .create_dir(&home_url("NewFolder"), None)
+        .create_dir(&home_url(""), "NewFolder", None)
         .expect("create_dir should succeed");
-    // 階層パスベースのため作成パスは入力パスそのもの。
+    // 階層パスベースなので、作成パスは親と名前を連結したもの（#1855）。
     assert_eq!(created, home_url("NewFolder"));
 }
 

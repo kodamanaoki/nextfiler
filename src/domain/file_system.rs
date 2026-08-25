@@ -1314,16 +1314,36 @@ pub trait SearchableFileSystem: Send + Sync {
 
 /// Operations that modify the file system
 pub trait WritableFileSystem: Send + Sync {
-    /// Create a new directory.
+    /// Create a directory named `name` directly under `parent_path`.
+    ///
+    /// **`name` は連結せずに渡すこと**（#1855）。以前はここが「作るフォルダー自身のフルパス」
+    /// 1 本で、実装側が `Path::file_name()` / `Path::parent()` で名前と親へ割り戻していた。
+    /// **フラット id 系の FS では、その割り戻しが名前の中の区切りで壊れる**——Google Drive は
+    /// 項目名に `/` と `\` を許すので、`join_child("PARENT_ID", "a/b")` が組んだ
+    /// `PARENT_ID/a/b` は名前 `b`・親 `PARENT_ID/a`（実在しない id）に割れ、`POST /files` が
+    /// 404 になる。同じトレイトの [`create_file`](Self::create_file) /
+    /// [`rename`](Self::rename) / [`resolve_existing`](Self::resolve_existing) は最初から
+    /// 名前を別引数で受けており、`create_dir` だけがこの形から外れていた。
+    ///
+    /// パスベースの FS（ローカル・SFTP / FTP / WebDAV・S3・Graph・Dropbox）では `/` `\` が
+    /// 本物の区切りなので、実装側が [`join_child`] で連結し直してよい。区切りを含む名前を
+    /// 弾くのはここの仕事ではない——**受け付けるかはサーバーが決める**。
     ///
     /// Returns the **real path / id** of the created directory — the location that was
-    /// actually created, which may or may not equal the input. Path-based file systems
-    /// may normalize it (`LocalFileSystem` turns a drive-relative `X:new` into `X:\new`,
-    /// #958); id-based clouds (Google Drive) return the newly assigned id. Callers must
-    /// use this value as the parent of any children copied into it, never a synthesized
-    /// `{parent}/{name}` (that would be an invalid id there, and an un-normalized path
-    /// would carry a broken separator).
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError>;
+    /// actually created, which may or may not equal `{parent_path}/{name}`. Path-based
+    /// file systems may normalize it (`LocalFileSystem` turns a drive-relative `X:new`
+    /// into `X:\new`, #958); id-based clouds (Google Drive) return the newly assigned id.
+    /// Callers must use this value as the parent of any children copied into it, never a
+    /// synthesized `{parent}/{name}` (that would be an invalid id there, and an
+    /// un-normalized path would carry a broken separator).
+    ///
+    /// [`join_child`]: crate::domain::fs_boundary_path::join_child
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError>;
 
     /// Whether a file entity must be created (to obtain a write handle / real id)
     /// before bytes can be written via [`open_write`](Self::open_write).

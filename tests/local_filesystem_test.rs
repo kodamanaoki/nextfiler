@@ -22,7 +22,7 @@ fn public_api_drives_local_filesystem_round_trip() {
 
     // WritableFileSystem: 作成
     let sub_dir = fs
-        .create_dir(&root.join("smoke"), None)
+        .create_dir(root, "smoke", None)
         .expect("Failed to create dir");
     let file_path = fs
         .create_file(&sub_dir, "smoke.txt")
@@ -41,7 +41,7 @@ fn public_api_drives_local_filesystem_round_trip() {
 
     // WritableFileSystem + domain::job_ui: 競合解決を伴う転送
     let dest_dir = fs
-        .create_dir(&root.join("dest"), None)
+        .create_dir(root, "dest", None)
         .expect("Failed to create dest dir");
     let noop = NoopJobUiDelegate;
     let mut conflict = ConflictResolver::new(&noop, false);

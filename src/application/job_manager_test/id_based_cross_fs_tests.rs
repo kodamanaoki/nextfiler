@@ -45,15 +45,6 @@ impl GdMockFs {
             .insert(name.to_string(), PathBuf::from(id));
         self
     }
-
-    /// `path` の末尾セグメントから疑似的な実 id を生成する。
-    fn fake_id(path: &Path) -> PathBuf {
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        PathBuf::from(format!("ID::{name}"))
-    }
 }
 
 impl FileSystem for GdMockFs {
@@ -83,9 +74,16 @@ impl FileSystem for GdMockFs {
 }
 
 impl WritableFileSystem for GdMockFs {
-    fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-        let _ = self.inner.create_dir(path, owner); // ログ記録のため委譲
-        Ok(Self::fake_id(path))
+    fn create_dir(
+        &self,
+        path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        let _ = self.inner.create_dir(path, name, owner); // ログ記録のため委譲
+        // 実 id は**渡された名前**から作る（#1855）。`path.file_name()` で割り戻す形だと、
+        // 名前に `/` を含むフラット id 系（Google Drive）の振る舞いをモックが再現できない。
+        Ok(PathBuf::from(format!("ID::{name}")))
     }
     fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
         let _ = self.inner.create_file(dir, name); // ログ記録のため委譲
@@ -234,11 +232,24 @@ fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `create_dir` が作りに行った場所（`(親, 名前)` を連結した綴り）。
 fn create_dir_paths(calls: &[CallLog]) -> Vec<PathBuf> {
     calls
         .iter()
         .filter_map(|c| match c {
-            CallLog::CreateDir(p) => Some(p.clone()),
+            CallLog::CreateDir(p, n) => Some(crate::domain::fs_boundary_path::join_child(p, n)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `create_dir` へ渡った `(親, 名前)` の対そのもの（#1855）。連結した綴りでは、名前に区切りが
+/// 含まれるときにどう割れたかが見えない。
+fn create_dir_calls(calls: &[CallLog]) -> Vec<(PathBuf, String)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CreateDir(p, n) => Some((p.clone(), n.clone())),
             _ => None,
         })
         .collect()
@@ -388,6 +399,81 @@ fn test_local_to_id_based_nested_dir_copy() {
         .get_write_data(&PathBuf::from("ID::file.txt"))
         .expect("実 id 宛にデータが書き込まれるべき");
     assert_eq!(written, content);
+}
+
+// -------------------------------------------------------------------------
+// Test 2b: 名前に区切りを含むフォルダー → ID ベース宛先（#1855）
+// `(親, 名前)` の対がそのまま届き、配下は器の実 id を親にすること。
+// -------------------------------------------------------------------------
+
+/// クロス FS コピーは **`create_dir` へ `(親, 名前)` を分けて渡す**（#1855）。
+///
+/// 連結してから割り戻す形だったころは、名前に `/` を含むフォルダーが「名前 `b`・親
+/// `FOLDER_ROOT/a`」へ割れて、フラット id 系の宛先では実在しない親 id を指していた。ここで
+/// `create_dir_calls`（連結前の対）を見るのが要点——`create_dir_paths` のように連結して比べると、
+/// **割れていても連結し直せば同じ綴りに戻る**ので変異が素通りする。
+///
+/// 配下の `create_file` が器の実 id（`ID::a/b`）を親に取るところまで見るのは、親 id が壊れれば
+/// 配下も道連れになるため。
+#[test]
+fn cross_fs_copy_passes_a_name_with_a_separator_unjoined() {
+    let src = MockFileSystem::new(vec![]);
+
+    let top = PathBuf::from("C:\\src");
+    // 出所のパスは区切りを持てない（Windows の `Path`）ので、**一覧が返す名前**のほうに
+    // 区切りを持たせる。Drive の Web UI で作られた `a/b` を列挙したときと同じ形。
+    let dir = PathBuf::from("C:\\src\\a_b");
+    let file = PathBuf::from("C:\\src\\a_b\\file.txt");
+    let content = b"separator".to_vec();
+
+    src.mark_as_dir(top.clone());
+    src.mark_as_dir(dir.clone());
+    src.set_item_name(dir.clone(), "a/b");
+    src.set_directory_listing(
+        top.clone(),
+        vec![FileItem::new(
+            "a/b".to_string(),
+            dir.clone(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )],
+    );
+    src.set_directory_listing(
+        dir.clone(),
+        vec![FileItem::new(
+            "file.txt".to_string(),
+            file.clone(),
+            FileType::File,
+            content.len() as u64,
+            None,
+            0,
+        )],
+    );
+    src.set_read_data(file.clone(), content.clone());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
+
+    let result = run_gd_copy(vec![top], src_fs, PathBuf::from("FOLDER_ROOT"), dest_fs);
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+
+    let calls = dest_inner.get_calls();
+    assert_eq!(
+        create_dir_calls(&calls),
+        vec![
+            (PathBuf::from("FOLDER_ROOT"), "src".to_string()),
+            (PathBuf::from("ID::src"), "a/b".to_string()),
+        ],
+        "`(親 id, 名前)` の対がそのまま届くべき（連結して割り戻さない）"
+    );
+    assert_eq!(
+        create_file_calls(&calls),
+        vec![(PathBuf::from("ID::a/b"), "file.txt".to_string())],
+        "配下は器の実 id を親に取るべき"
+    );
 }
 
 // -------------------------------------------------------------------------

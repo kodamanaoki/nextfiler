@@ -154,7 +154,7 @@ fn live_update_modified_time_over_ftp() {
     // ── ディレクトリ ────────────────────────────────────────────────────
     let dir = join(&env.dir, "nextfiler-mfmt-test-dir");
     writable
-        .create_dir(Path::new(&dir), None)
+        .create_dir(Path::new(&env.dir), "nextfiler-mfmt-test-dir", None)
         .expect("create test dir");
     let dir_result = writable.update_timestamps(Path::new(&dir), None, Some(wanted), None, None);
     println!("MFMT on dir   -> {dir_result:?}");

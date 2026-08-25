@@ -74,8 +74,13 @@ impl FileSystem for RecordingAclFs {
 }
 
 impl WritableFileSystem for RecordingAclFs {
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
-        self.base.create_dir(parent_path, owner)
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        self.base.create_dir(parent_path, name, owner)
     }
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
         self.base.create_file(parent_path, base_name)

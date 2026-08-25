@@ -261,6 +261,15 @@ UI スレッドを待たせないこと。
 `requires_create_before_write` / `supports_native_transfer` / `resolve_existing` は
 デフォルトありで、id ベースや非ネイティブ転送の FS が上書きする。
 
+- **作成・改名は `(親, 名前)` で受ける**（#1855）。`create_dir(parent, name, owner)` /
+  `create_file(parent, base_name)` / `rename(target, new_name, owner)` /
+  `resolve_existing(dir, name)` はいずれも名前を別引数で取り、**呼び出し側が連結しない**。
+  連結してから `Path::file_name()` / `Path::parent()` で割り戻す形は、**名前に区切りを
+  持てる FS で壊れる**——Google Drive は項目名に `/` と `\` を許すので、`a/b` が名前 `b`・
+  親「存在しない id」に割れる。パスベースの FS は実装側で `join_child`（ローカルは
+  `Path::join`）して構わない。区切りを含む名前を弾くかは**サーバーが決める**ことで、
+  境界の入口で一律に落とさない。
+
 - `copy_items` / `move_items` は**トップレベル項目ごと**に `TransferDest`（実宛先・上書き有無）を返す。
   実宛先を捕捉できない FS（クラウド/接続型）は空 `Vec` を返し、呼び出し側はそれを非可逆
   （Undo 対象外）として扱う。`delete_items` も同様に `TrashedItem`（ごみ箱内パス）を返す。

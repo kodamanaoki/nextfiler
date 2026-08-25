@@ -250,11 +250,21 @@ impl WritableFileSystem for LocalFileSystem {
         crud::set_attributes(path, attributes)
     }
 
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         // `crud::create_dir` が実際に作成したパス（正規化済み）をそのまま返す。ドライブ相対
         // （`X:new`）のまま返すと、クロス FS コピーで子項目の親パスとして伝播し、区切りを
         // 欠いたパスへ書きに行って壊れる（#958）。
-        crud::create_dir(parent_path, owner)
+        //
+        // 連結は `join_child` ではなく `Path::join`（#1855）。ここは常に OS のパスなので
+        // OS 区切りが正しく、しかも**ドライブ相対を保てるのはこちらだけ**——`join_child` は
+        // `X:` を `is_absolute()` 偽と見て `/` で足すため、`X:new`（X のカレント基準）が
+        // `X:/new`（X の絶対パス）という別の場所に化ける。
+        crud::create_dir(&parent_path.join(name), owner)
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {

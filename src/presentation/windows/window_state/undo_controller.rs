@@ -30,8 +30,12 @@ use windows::Win32::Foundation::HWND;
 /// Undo（取り消し）はいずれも `created` の削除（ごみ箱送り）で共通。
 #[derive(Clone)]
 pub enum CreateKind {
-    /// `create_dir(created)` で再生成。
-    Dir,
+    /// `create_dir(parent, name)` で再生成。
+    ///
+    /// **親を控えるのは [`File`](Self::File) と同じ理由**（#1855）。`created.parent()` で
+    /// 割り戻す形だと、名前に区切りを持てる FS（Google Drive は `/` と `\` を許す）で親が
+    /// 実在しない場所になる。
+    Dir { parent: PathBuf },
     /// `create_file(parent, name)` で再生成。
     File { parent: PathBuf },
     /// シェルの「新規作成」テンプレート（#884）から再生成。
@@ -802,18 +806,12 @@ fn target_paths(
         (OperationRecord::Rename { fs, new_path, .. }, Undo) => Some((fs, vec![new_path.clone()])),
         (OperationRecord::Rename { fs, old_path, .. }, Redo) => Some((fs, vec![old_path.clone()])),
         (OperationRecord::Create { fs, created, .. }, Undo) => Some((fs, vec![created.clone()])),
-        (
-            OperationRecord::Create {
-                fs, created, kind, ..
-            },
-            Redo,
-        ) => {
+        (OperationRecord::Create { fs, kind, .. }, Redo) => {
             // 再生成は「容れ物」が要る: Dir は親ディレクトリ、File/FromTemplate も親。
             let needed = match kind {
-                CreateKind::Dir => created.parent().map(|p| p.to_path_buf()),
-                CreateKind::File { parent } | CreateKind::FromTemplate { parent, .. } => {
-                    Some(parent.clone())
-                }
+                CreateKind::Dir { parent }
+                | CreateKind::File { parent }
+                | CreateKind::FromTemplate { parent, .. } => Some(parent.clone()),
             };
             Some((fs, needed.into_iter().collect()))
         }
@@ -1727,7 +1725,9 @@ impl UndoController {
                 name,
                 kind,
             } => match kind {
-                CreateKind::Dir => jm.request_create_dir(created.clone(), fs.clone(), hwnd),
+                CreateKind::Dir { parent } => {
+                    jm.request_create_dir(parent.clone(), name.clone(), fs.clone(), hwnd)
+                }
                 CreateKind::File { parent } => {
                     jm.request_create_file(parent.clone(), name.clone(), fs.clone())
                 }
@@ -3895,16 +3895,54 @@ mod tests {
             fs,
             created: PathBuf::from("C:\\dir"),
             name: "dir".to_string(),
-            kind: CreateKind::Dir,
+            kind: CreateKind::Dir {
+                parent: PathBuf::from("C:\\"),
+            },
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
         let absent = OperationRecord::Create {
             fs: local_with(vec![]),
             created: PathBuf::from("C:\\dir"),
             name: "dir".to_string(),
-            kind: CreateKind::Dir,
+            kind: CreateKind::Dir {
+                parent: PathBuf::from("C:\\"),
+            },
         };
         assert!(!targets_present(&absent, HistoryDirection::Undo));
+    }
+
+    /// Redo の容れ物は**記録した親**で、生成物から割り戻したものではない（#1855）。
+    ///
+    /// 名前に区切りを含むと両者は食い違う——`C:\dir` の下に `a/b` を作ると生成物は
+    /// `C:\dir\a/b` で、`created.parent()` は `C:\dir\a`（誰も作っていない場所）になる。
+    /// 割り戻す形へ戻ると、この Redo は「容れ物が無い」として止まる。
+    #[test]
+    fn redo_create_dir_needs_the_recorded_parent_not_the_split_one() {
+        let rec = OperationRecord::Create {
+            fs: local_with(vec!["C:\\dir"]),
+            created: PathBuf::from("C:\\dir\\a/b"),
+            name: "a/b".to_string(),
+            kind: CreateKind::Dir {
+                parent: PathBuf::from("C:\\dir"),
+            },
+        };
+        assert!(
+            targets_present(&rec, HistoryDirection::Redo),
+            "記録した親（C:\\dir）が在れば Redo できるべき"
+        );
+
+        let elsewhere = OperationRecord::Create {
+            fs: local_with(vec!["C:\\other"]),
+            created: PathBuf::from("C:\\dir\\a/b"),
+            name: "a/b".to_string(),
+            kind: CreateKind::Dir {
+                parent: PathBuf::from("C:\\dir"),
+            },
+        };
+        assert!(
+            !targets_present(&elsewhere, HistoryDirection::Redo),
+            "記録した親が無ければ Redo は止まるべき"
+        );
     }
 
     // ─── 複製（#1427）───────────────────────────────────────────────────────
