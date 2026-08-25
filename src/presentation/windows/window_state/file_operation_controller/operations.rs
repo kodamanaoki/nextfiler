@@ -652,14 +652,12 @@ impl FileOperationController {
             .then(|| Self::plan_move_into_new_dir(state, &current, &new_name))
             .flatten();
 
-        let (_new_path, record) =
-            Self::create_dir_submission(ctx.active_fs.clone(), &current_path, &new_name);
-        let job_id = {
-            let (parent, name) = (current_path.clone(), new_name.clone());
+        let record = Self::create_dir_record(ctx.active_fs.clone(), &current_path, &new_name);
+        let (parent, name) = (current_path.clone(), new_name.clone());
+        let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
                 fs.request_create_dir(parent, name, ctx.active_fs, Some(window.into()))
-            })
-        };
+            });
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
@@ -824,7 +822,7 @@ impl FileOperationController {
         );
     }
 
-    /// 新規フォルダー作成の「生成物のパス」と「Undo レコード」を組み立てる（#1086）。
+    /// 新規フォルダー作成の Undo レコードを組み立てる（#1086）。
     ///
     /// `dir` は FS 境界のディレクトリパス。ここで `dir.join(name)` を使うと、URL / サーバー
     /// 絶対パス / ID チェーンにも Windows の `\` が挿さる（[`join_child`] の規約 #1079）。
@@ -842,21 +840,19 @@ impl FileOperationController {
     ///
     /// **ジョブへ渡るのはこの合成パスではなく `(親, 名前)` の対**（#1855）。ここが組むのは
     /// あくまで履歴に載る生成物の綴りで、実際に作られた場所は完了通知が運ぶ実パス。
-    fn create_dir_submission(
+    fn create_dir_record(
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         dir: &std::path::Path,
         name: &str,
-    ) -> (PathBuf, OperationRecord) {
-        let created = join_child(dir, name);
-        let record = OperationRecord::Create {
+    ) -> OperationRecord {
+        OperationRecord::Create {
             fs,
-            created: created.clone(),
+            created: join_child(dir, name),
             name: name.to_string(),
             kind: CreateKind::Dir {
                 parent: dir.to_path_buf(),
             },
-        };
-        (created, record)
+        }
     }
 
     /// カレントフォルダーへ空ファイル（`New File`）を作る（`N` / `IDM_FILE_NEW`）。
@@ -4981,7 +4977,7 @@ mod tests {
     /// `Folder1/新しいフォルダー` が等しくなり、退行を検出できない（`dir.join` へ戻して
     /// テストが通ってしまうことを実測）。
     #[test]
-    fn create_dir_submission_never_puts_backslash_in_fs_boundary_paths() {
+    fn create_dir_record_never_puts_backslash_in_fs_boundary_paths() {
         use crate::tests::mocks::MockFileSystem;
 
         // SharePoint / OneDrive / Dropbox の URL、WebDAV / FTP / SFTP のサーバー絶対パス、
@@ -4992,25 +4988,19 @@ mod tests {
             "gdrive://root/0B1a",
             "box://0",
         ] {
-            let (path, record) = FileOperationController::create_dir_submission(
+            let record = FileOperationController::create_dir_record(
                 std::sync::Arc::new(MockFileSystem::new(vec![])),
                 std::path::Path::new(dir),
                 "新しいフォルダー",
             );
 
-            let expected = format!("{dir}/新しいフォルダー");
-            assert_eq!(
-                path.to_string_lossy(),
-                expected,
-                "FS へ渡すパスは `/` で連結する: {dir}"
-            );
             let OperationRecord::Create { created, kind, .. } = record else {
                 panic!("Create レコードで記録すること");
             };
             assert_eq!(
                 created.to_string_lossy(),
-                expected,
-                "記録される created も同じパスであること（`\\` 入りだと Graph で %5C 化する）"
+                format!("{dir}/新しいフォルダー"),
+                "記録される created は `/` で連結する（`\\` 入りだと Graph で %5C 化する）: {dir}"
             );
             assert!(matches!(kind, CreateKind::Dir { .. }));
         }
@@ -5024,7 +5014,7 @@ mod tests {
     /// （実在しない id）になる。Redo はこの親から `create_dir(親, 名前)` を組み直すので、
     /// 割り戻す形へ戻ると存在しない場所へ作りに行く。
     #[test]
-    fn create_dir_submission_records_the_parent_it_was_given() {
+    fn create_dir_record_records_the_parent_it_was_given() {
         use crate::tests::mocks::MockFileSystem;
 
         for (dir, name) in [
@@ -5032,7 +5022,7 @@ mod tests {
             ("box://0", "2026/08 の記録"),
             ("https://example.sharepoint.com/Shared%20Documents", "普通"),
         ] {
-            let (_path, record) = FileOperationController::create_dir_submission(
+            let record = FileOperationController::create_dir_record(
                 std::sync::Arc::new(MockFileSystem::new(vec![])),
                 std::path::Path::new(dir),
                 name,
@@ -5053,15 +5043,18 @@ mod tests {
 
     /// ローカル物理パスは従来どおり OS 区切り（#1086 の修正で変えてはいけない側）。
     #[test]
-    fn create_dir_submission_keeps_os_separator_for_local_paths() {
+    fn create_dir_record_keeps_os_separator_for_local_paths() {
         use crate::tests::mocks::MockFileSystem;
 
-        let (path, _) = FileOperationController::create_dir_submission(
+        let record = FileOperationController::create_dir_record(
             std::sync::Arc::new(MockFileSystem::new(vec![])),
             std::path::Path::new("C:\\dir"),
             "新しいフォルダー",
         );
-        assert_eq!(path.to_string_lossy(), "C:\\dir\\新しいフォルダー");
+        let OperationRecord::Create { created, .. } = record else {
+            panic!("Create レコードで記録すること");
+        };
+        assert_eq!(created.to_string_lossy(), "C:\\dir\\新しいフォルダー");
     }
 
     /// 新規ファイル作成の投入では UI スレッドから FS を一切叩かないこと（#1079）。
