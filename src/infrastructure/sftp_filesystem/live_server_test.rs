@@ -81,7 +81,8 @@ fn live_update_modified_time_against_real_openssh() {
     let dir = PathBuf::from("/upload/nextfiler-1828");
     let file = PathBuf::from("/upload/nextfiler-1828/stamp.txt");
     let _ = fs.delete_items(std::slice::from_ref(&dir), None, None, None, None);
-    fs.create_dir(&dir, None).expect("create test dir");
+    fs.create_dir(Path::new("/upload"), "nextfiler-1828", None)
+        .expect("create test dir");
     fs.create_file(&dir, "stamp.txt").expect("create test file");
 
     // 2023-05-17T09:41:23Z。実サーバーは秒まで保つ。
@@ -218,11 +219,13 @@ fn live_write_against_real_openssh() {
     let fs = ConnectionFileSystem::new(pool);
 
     // 一意なテストディレクトリ（衝突・残骸を避ける）。プロセス ID を混ぜる。
-    let dir = format!("/upload/nf539-write-{}", std::process::id());
+    let dir_name = format!("nf539-write-{}", std::process::id());
+    let dir = format!("/upload/{dir_name}");
     // 前回の残骸があれば消しておく（存在しなくてもよい）。
     let _ = fs.delete_items(&[PathBuf::from(&dir)], None, None, None, None);
 
-    fs.create_dir(Path::new(&dir), None).unwrap();
+    fs.create_dir(Path::new("/upload"), &dir_name, None)
+        .unwrap();
     assert!(fs.exists(Path::new(&dir)));
 
     // open_write でアップロードし、読み戻して一致を確認する。

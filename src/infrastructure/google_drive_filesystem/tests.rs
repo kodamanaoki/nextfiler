@@ -592,16 +592,107 @@ async fn test_create_dir_returns_real_id() {
     let url = server.url();
     let client = client();
     let provider = GoogleDriveProvider::create();
-    // 親 id 直下に "sub" を作成する想定（合成パス = PARENT_ID/sub）
+    // 親 id 直下に "sub" を作成する。親と名前は分かれたまま渡る（#1855）。
     let created = provider
-        .create_dir(
-            &http!(client, url),
-            Path::new("PARENT_ID").join("sub").as_path(),
-        )
+        .create_dir(&http!(client, url), Path::new("PARENT_ID"), "sub")
         .await
         .expect("create_dir should succeed");
 
     assert_eq!(created, PathBuf::from("NEW_DIR_ID"));
+}
+
+/// **区切りを含む名前でも親 id が壊れない**（#1855）。
+///
+/// Drive は項目名に `/` と `\` を許す。以前は `create_dir` が「親と名前を連結した 1 本のパス」
+/// を受けて `Path::file_name()` / `Path::parent()` で割り戻していたので、`a/b` は名前が `b`・
+/// 親が `PARENT_ID/a`（実在しない id）になり `POST /files` が 404 で落ちていた。Windows の
+/// `Path` は `\` も区切りとして扱うため、**円記号でも同じ割れ方**をする。
+///
+/// 測るのは綴りではなく**要求の中身**——`name` が打たれたとおりで、`parents` が親 id そのもの
+/// であること。ここが割り戻しへ戻ると `name` も `parents` も同時に変わるので、本文を完全一致で
+/// 見れば必ず落ちる。
+#[tokio::test]
+async fn create_dir_keeps_the_parent_id_for_names_containing_separators() {
+    for name in ["a/b", "a\\b", "2026/08 の記録"] {
+        let mut server = Server::new_async().await;
+        let created_body = format!(
+            r#"{{"id":"NEW_DIR_ID","name":{},"mimeType":"application/vnd.google-apps.folder"}}"#,
+            serde_json::Value::String(name.to_string())
+        );
+        let m = server
+            .mock("POST", "/files")
+            .match_body(Matcher::Json(serde_json::json!({
+                "name": name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": ["PARENT_ID"],
+            })))
+            .with_status(200)
+            .with_body(created_body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let url = server.url();
+        let client = client();
+        let provider = GoogleDriveProvider::create();
+        let created = provider
+            .create_dir(&http!(client, url), Path::new("gdrive://PARENT_ID"), name)
+            .await
+            .unwrap_or_else(|e| panic!("create_dir({name:?}) が失敗した: {e}"));
+
+        assert_eq!(created, PathBuf::from("NEW_DIR_ID"), "名前: {name:?}");
+        m.assert_async().await;
+    }
+}
+
+/// 親の綴りが空ならマイドライブのルート（`root`）へ作る（従来からの既定）。
+///
+/// 割り戻しをやめた後もこのフォールバックが残っていることを固定する——`parent()` が `None` を
+/// 返すかどうかで決めていた分岐を、`extract_file_id` の結果が空かどうかへ移してある。
+#[tokio::test]
+async fn create_dir_falls_back_to_the_drive_root_when_the_parent_is_empty() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("POST", "/files")
+        .match_body(Matcher::Json(serde_json::json!({
+            "name": "sub",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["root"],
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"NEW","name":"sub","mimeType":"application/vnd.google-apps.folder"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .create_dir(&http!(client, url), Path::new(""), "sub")
+        .await
+        .expect("create_dir should succeed");
+    m.assert_async().await;
+}
+
+/// 名前が空なら往復せずに弾く（作る先の無い要求を Drive へ投げない）。
+#[tokio::test]
+async fn create_dir_rejects_an_empty_name_without_a_round_trip() {
+    let mut server = Server::new_async().await;
+    let never = server.mock("POST", "/files").expect(0).create_async().await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .create_dir(&http!(client, url), Path::new("PARENT_ID"), "")
+        .await
+        .expect_err("名前が無ければ失敗すること");
+    assert!(
+        matches!(err, AppError::InvalidPath(_)),
+        "InvalidPath で返ること: {err:?}"
+    );
+    never.assert_async().await;
 }
 
 /// `resolve_existing`（WritableFileSystem 経由）は最小応答 `{"files":[{"id":...}]}`
@@ -1716,6 +1807,66 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
     list_sub.assert();
     copy_memo.assert();
     copy_deep.assert();
+}
+
+/// **名前に `/` を含むフォルダーもコピーできる**（#1855）。
+///
+/// #1844 の階層再現コピーは「器を作って配下を 1 件ずつ運ぶ」形なので、器の作成がそのまま
+/// `create_dir` を通る。連結してから割り戻していたころは、Drive の Web UI で作られた `a/b` を
+/// NextFiler でコピーすると `{"name":"b","parents":["PARENT_ID/a"]}` になり 404 で落ちていた。
+///
+/// ここが `copy_tree` にとって**唯一の実入口**——`copy_one` はフォルダーを 403 で拒むので
+/// （`copies_folders()` が偽）、器は必ず `create_dir` で作られる。配下のファイルが器の実 id
+/// （`200`）を親としてコピーされるところまで見るのは、親 id が壊れていれば配下も道連れになる
+/// から。
+#[test]
+fn copy_items_reproduces_a_folder_whose_name_contains_a_separator() {
+    let mut server = Server::new();
+    let probe = gd_no_conflict(&mut server);
+    let src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "a/b"))
+        .expect(1)
+        .create();
+    // 器は名前をそのまま載せ、親は宛先フォルダーの id そのもの。
+    let root = gd_create_dir(&mut server, "a/b", "PARENT_ID", "200");
+    let list_root = gd_children(
+        &mut server,
+        "10",
+        r#"{"id":"21","name":"memo.txt","mimeType":"text/plain","size":"9","modifiedTime":"2001-02-03T04:05:06Z"}"#,
+    );
+    let copy_memo = server
+        .mock("POST", "/files/21/copy")
+        .match_body(Matcher::Json(serde_json::json!({
+            "parents": ["200"],
+            "modifiedTime": GD_SOURCE_MODIFIED,
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"210","name":"memo.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let noop = crate::domain::job_ui::NoopJobUiDelegate;
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&noop, false);
+    let names = vec!["a/b".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("区切りを含む名前のフォルダーもコピーできること");
+
+    probe.assert();
+    src.assert();
+    root.assert();
+    list_root.assert();
+    copy_memo.assert();
 }
 
 /// **再現した器の `(実 id, 出所の更新日時)` をジョブ層へ返す**（#1854）。

@@ -1355,20 +1355,27 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
 // ─── WritableFileSystem 実装 ─────────────────────────────────────────────
 
 impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
-    /// `parent_path` は**作るフォルダー自身のパス**（[`join_child`] で組んだもの）。名前と親へ
-    /// 割り戻すのは [`split_child`]——`Path::file_name()` / `Path::parent()` で割ってはいけない
-    /// （#1804）。
+    /// 親と名前は**分かれたまま届く**ので、割り戻しは要らない（#1855）。以前はここが
+    /// [`join_child`] で組んだ 1 本を受けて [`split_child`] で割り戻していた——連結と分解を対で
+    /// 保守する規約（#1804）はそのために要ったが、対を作らなければ壊れようがない。
     ///
-    /// OneDrive / SharePoint の境界パスはクエリを持ちうるので、`…/My%20Work/New?role=personal`
-    /// を素の `Path` で割ると名前が `New?role=personal` になり、親からはクエリが落ちる。
-    /// クエリを落とすと共有リンクの親は解決できない（トークンがクエリにある #1793）。
+    /// クエリの扱いも割り戻しに依存しなくなった。OneDrive / SharePoint の境界パスはクエリを
+    /// 持ちうる（`?role=personal`・共有リンクの `?e=…`）ので、`…/My%20Work/New?role=personal`
+    /// を素の `Path` で割ると名前が `New?role=personal` になり親からはクエリが落ちていた
+    /// （落とすと共有リンクの親は解決できない、#1793）。いまは `parent_path` がそのまま
+    /// [`resolve_context`] へ渡り、戻り値だけを [`join_child`] で組む。
     ///
     /// [`join_child`]: crate::domain::fs_boundary_path::join_child
     /// [`split_child`]: crate::domain::fs_boundary_path::split_child
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
-        let (parent_dir, name) = crate::domain::fs_boundary_path::split_child(parent_path);
-        block_on_async(self.create_dir_async(&parent_dir, &name))?
-            .map(|()| parent_path.to_path_buf())
+    /// [`resolve_context`]: crate::infrastructure::graph_filesystem::GraphProvider::resolve_context
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        block_on_async(self.create_dir_async(parent_path, name))?
+            .map(|()| crate::domain::fs_boundary_path::join_child(parent_path, name))
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {

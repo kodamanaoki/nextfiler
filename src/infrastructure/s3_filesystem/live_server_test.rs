@@ -31,7 +31,8 @@
 //! | MinIO（`quay.io/minio/minio:latest`） | 平文 HTTP・path-style（`s3http://127.0.0.1:9000`） | 下記テストすべて成功（2026-08-08） |
 
 use crate::domain::credential::Credential;
-use crate::domain::file_system::{FileSystem, collect_directory};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictInfo, ConflictResolver, JobUiDelegate, OverwriteChoice};
 use crate::infrastructure::s3_filesystem::client::{S3Client, S3Endpoint};
 use crate::infrastructure::s3_filesystem::connections::S3Connections;
@@ -136,6 +137,17 @@ impl JobUiDelegate for FixedChoice {
     }
 }
 
+/// フルパスを `(親, 名前)` へ割って [`WritableFileSystem::create_dir`] を呼ぶ（#1855）。
+///
+/// S3 はパスベースなので、テストが「作りたい場所」をフルパスで書けるほうが読みやすい。割るのは
+/// ここ 1 か所で、`/should-not-be-created` のようなルート直下も親 `/` として渡る（拒否の検査が
+/// 成立する）。
+fn mkdir(writable: &dyn WritableFileSystem, path: &Path) -> Result<PathBuf, AppError> {
+    let parent = path.parent().expect("親を持つパス");
+    let name = path.file_name().expect("名前を持つパス").to_string_lossy();
+    writable.create_dir(parent, &name, None)
+}
+
 fn write_file(fs: &S3FileSystem, path: &Path, body: &[u8]) {
     let writable = fs.as_writable().expect("S3 is writable");
     let mut writer = writable
@@ -215,7 +227,7 @@ fn live_round_trip_upload_and_download() {
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
 
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
     // フォルダーとして解決できること（マーカー経由）。
     assert!(fs.get_item(&work).expect("get_item").is_dir());
 
@@ -240,7 +252,7 @@ fn live_zero_byte_file_is_created() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     let empty = work.join("empty.bin");
     write_file(&fs, &empty, b"");
@@ -263,7 +275,7 @@ fn live_multipart_upload_completes() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     // 8 MiB を超える＝2 パート以上。最終パートは 1 MiB。
     let size = 9 * 1024 * 1024;
@@ -293,7 +305,7 @@ fn live_special_characters_in_keys_round_trip() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     let tricky = [
         "a & b.txt",
@@ -331,12 +343,12 @@ fn live_copy_resolves_conflicts() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     let src_dir = work.join("src");
     let dst_dir = work.join("dst");
-    writable.create_dir(&src_dir, None).expect("create_dir src");
-    writable.create_dir(&dst_dir, None).expect("create_dir dst");
+    mkdir(writable, &src_dir).expect("create_dir src");
+    mkdir(writable, &dst_dir).expect("create_dir dst");
     write_file(&fs, &src_dir.join("a.txt"), b"source");
 
     // 衝突なし: そのままコピーされる。
@@ -404,19 +416,17 @@ fn live_moves_a_folder_with_its_contents() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     let tree = work.join("tree");
     let nested = tree.join("nested");
-    writable.create_dir(&tree, None).expect("create_dir tree");
-    writable
-        .create_dir(&nested, None)
-        .expect("create_dir nested");
+    mkdir(writable, &tree).expect("create_dir tree");
+    mkdir(writable, &nested).expect("create_dir nested");
     write_file(&fs, &tree.join("top.txt"), b"top");
     write_file(&fs, &nested.join("deep.txt"), b"deep");
 
     let dest = work.join("moved");
-    writable.create_dir(&dest, None).expect("create_dir dest");
+    mkdir(writable, &dest).expect("create_dir dest");
 
     let ui = FixedChoice(OverwriteChoice::Cancel);
     let mut conflict = ConflictResolver::new(&ui, false);
@@ -451,7 +461,7 @@ fn live_renames_a_file() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     let before = work.join("before.txt");
     write_file(&fs, &before, b"renamed");
@@ -471,10 +481,10 @@ fn live_deletes_a_folder_recursively() {
     let fs = config.filesystem();
     let work = config.work_dir();
     let writable = fs.as_writable().expect("S3 is writable");
-    writable.create_dir(&work, None).expect("create_dir");
+    mkdir(writable, &work).expect("create_dir");
 
     let tree = work.join("to-delete");
-    writable.create_dir(&tree, None).expect("create_dir");
+    mkdir(writable, &tree).expect("create_dir");
     write_file(&fs, &tree.join("a.txt"), b"a");
     write_file(&fs, &tree.join("sub").join("b.txt"), b"b");
 
@@ -498,9 +508,8 @@ fn live_bucket_level_operations_are_rejected() {
     let fs = config.filesystem();
     let writable = fs.as_writable().expect("S3 is writable");
 
-    let err = writable
-        .create_dir(Path::new("/should-not-be-created"), None)
-        .expect_err("ルート直下の作成は止まる");
+    let err =
+        mkdir(writable, Path::new("/should-not-be-created")).expect_err("ルート直下の作成は止まる");
     assert!(err.to_string().contains("bucket"), "got {err}");
 
     let err = writable

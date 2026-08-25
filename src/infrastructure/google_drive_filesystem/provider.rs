@@ -358,24 +358,28 @@ impl CloudProvider for GoogleDriveProvider {
 
     // ─── 書き込み操作 ─────────────────────────────────────────────────────
 
+    /// **名前は割り戻さない**（#1855）。Drive は項目名に `/` と `\` を許すので、親と名前を
+    /// 連結した綴りから `Path::file_name()` / `Path::parent()` で読むと、`a/b` が名前 `b`・
+    /// 親 `{PARENT_ID}/a`（実在しない id）に割れて 404 になる。同じ provider の
+    /// [`create_file`](Self::create_file) が最初からそうしているように、親 id は
+    /// `parent_path` から、名前は `name` からそれぞれ取る。
     async fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         parent_path: &'a Path,
+        name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        let dir_name = parent_path
-            .file_name()
-            .ok_or_else(|| AppError::InvalidPath(ErrorDetail::key("error-detail-no-folder-name")))?
-            .to_string_lossy()
-            .to_string();
-        let parent_id = parent_path
-            .parent()
-            .map(extract_file_id)
+        if name.is_empty() {
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-no-folder-name",
+            )));
+        }
+        let parent_id = Some(extract_file_id(parent_path))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ROOT_ID.to_string());
 
         let body = serde_json::json!({
-            "name": dir_name,
+            "name": name,
             "mimeType": FOLDER_MIME,
             "parents": [parent_id],
         });

@@ -96,7 +96,8 @@ fn test_create_dir_job_calls_fs() {
     let path = PathBuf::from("C:\\test\\new_dir");
 
     let job = CreateDirJob {
-        path: path.clone(),
+        parent_path: PathBuf::from("C:\\test"),
+        name: "new_dir".to_string(),
         fs: fs.clone(),
         hwnd: None,
     };
@@ -110,7 +111,7 @@ fn test_create_dir_job_calls_fs() {
     assert!(
         calls
             .iter()
-            .any(|c| matches!(c, CallLog::CreateDir(p) if p == &path))
+            .any(|c| matches!(c, CallLog::CreateDir(p, n) if p.join(n) == path))
     );
 }
 
@@ -185,7 +186,8 @@ fn test_job_unsupported_fs_returns_error() {
     let fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
 
     let job = CreateDirJob {
-        path: PathBuf::from("C:\\x"),
+        parent_path: PathBuf::from("C:\\"),
+        name: "x".to_string(),
         fs,
         hwnd: None,
     };
@@ -213,7 +215,7 @@ fn test_job_manager_tracks_status() {
     let manager = JobManager::new(notifier.clone());
 
     let id = manager
-        .request_create_dir(PathBuf::from("C:\\test\\d"), fs, None)
+        .request_create_dir(PathBuf::from("C:\\test"), "d".to_string(), fs, None)
         .expect("create_dir はジョブを投入するはず");
 
     // ワーカーが完了するまで待つ。registry からの削除は `notify_complete` より前に行われるため、

@@ -598,14 +598,16 @@ async fn existence_check_under_a_query_bearing_dir_looks_at_the_child() {
     mock_dir.assert_async().await;
 }
 
-/// クエリ付きロケーションの直下にフォルダーを作ると、**そのフォルダーの下**へ作られること（#1804）。
+/// クエリ付きロケーションの直下にフォルダーを作ると、**そのフォルダーの下**へ作られること
+/// （#1804 / #1855）。
 ///
-/// `WritableFileSystem::create_dir` が受け取るのは `join_child` が組んだ「作るフォルダー自身の
-/// パス」で、名前と親へ割り戻すのは `split_child`。素の `Path::file_name()` / `Path::parent()` で
-/// 割ると、名前が `NewFolder?role=personal` になり親からはクエリが落ちる——連結側だけ直すと
-/// **今度はここが壊れる**（#1772 / #1757 と同型）ので、対で測る。
+/// `create_dir` は親と名前を**分かれたまま**受ける（#1855）ので、`split_child` による割り戻しは
+/// もう通らない。それでもこのテストを残すのは、クエリを持つ親がそのまま `resolve_context` へ
+/// 渡ることを固定するため——ここが素の `Path` 経由に戻ると、`?role=personal` が項目パスへ
+/// 紛れ込んで Graph が別の場所を見る（#1793 の共有リンクではトークンごと落ちる）。
 ///
-/// 測るのは綴りではなく**実体がどこにできるか**＝POST の URL とボディの `name`。
+/// 測るのは綴りではなく**実体がどこにできるか**＝POST の URL とボディの `name`。戻り値のほうは
+/// `join_child` と同じ規則で組まれること（子はクエリの**手前**）を併せて見る。
 ///
 /// `create_dir` は同期メソッドで内部が `block_on_async` なので、current-thread ランタイム上で
 /// 直接呼ぶとドライバを塞ぐ。本番同様に `spawn_blocking` から実行する。
@@ -627,16 +629,16 @@ async fn create_dir_under_a_query_bearing_dir_targets_that_dir() {
     let url = server.url();
     let created = tokio::task::spawn_blocking(move || {
         let fs = create_test_fs(&url, OneDriveType::Business);
-        let target = join_child(Path::new(QUERY_BEARING_DIR), "NewFolder");
-        WritableFileSystem::create_dir(&fs, &target, None).map(|p| (target, p))
+        WritableFileSystem::create_dir(&fs, Path::new(QUERY_BEARING_DIR), "NewFolder", None)
     })
     .await
     .expect("blocking task should not panic")
     .expect("create_dir should succeed");
 
     assert_eq!(
-        created.1, created.0,
-        "作成した項目のパス（Undo の `created`）は渡されたパスそのもの"
+        created,
+        join_child(Path::new(QUERY_BEARING_DIR), "NewFolder"),
+        "作成した項目のパス（Undo の `created`）は `join_child` の規則で組まれる＝子はクエリの手前"
     );
     mock_create.assert_async().await;
 }

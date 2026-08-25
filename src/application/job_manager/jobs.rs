@@ -344,7 +344,7 @@ pub(super) fn ensure_dest_subdir(
         let target = crate::domain::fs_boundary_path::join_child(&current, segment);
         current = match w_dest_fs.resolve_existing(&current, segment)? {
             Some(existing) => existing,
-            None => match w_dest_fs.create_dir(&target, None) {
+            None => match w_dest_fs.create_dir(&current, segment, None) {
                 Ok(created) => created,
                 // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
                 Err(e) if w_dest_fs.requires_create_before_write() => return Err(e),
@@ -499,7 +499,11 @@ fn unsupported_extract_err() -> AppError {
 }
 
 pub struct CreateDirJob {
-    pub path: PathBuf,
+    /// 作成先の**親**（FS 境界パス）。名前と連結せずに持つ（#1855）——フラット id 系では
+    /// 連結した綴りから親 id を割り戻せない（Drive は名前に `/` `\` を許す）。
+    pub parent_path: PathBuf,
+    /// 作るフォルダーの名前。区切りを含んでいてもここでは弾かない——受け付けるかは FS が決める。
+    pub name: String,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -513,7 +517,7 @@ impl FileJob for CreateDirJob {
         let Some(w) = self.fs.as_writable() else {
             return Err(unsupported_write_err());
         };
-        let created = w.create_dir(&self.path, self.hwnd)?;
+        let created = w.create_dir(&self.parent_path, &self.name, self.hwnd)?;
         // **実際に作られた場所**を完了通知へ載せる（#1412）。
         // [`WritableFileSystem::create_dir`] の規約どおり、この中へ子を入れる側は合成した
         // `{親}/{名前}` ではなくこの値を親に使わなければならない——ローカルは正規化後のパス
@@ -523,8 +527,7 @@ impl FileJob for CreateDirJob {
         //
         // 履歴側（`OperationRecord::Create`）はこれを見ない（`JobHistoryContext::Forward` は
         // 実績と突き合わせない）ので、この追加で Undo の挙動は変わらない。
-        let parent = self.path.parent().unwrap_or(&self.path);
-        write_created_item(ctx, parent, created);
+        write_created_item(ctx, &self.parent_path, created);
         Ok(())
     }
 }

@@ -652,12 +652,14 @@ impl FileOperationController {
             .then(|| Self::plan_move_into_new_dir(state, &current, &new_name))
             .flatten();
 
-        let (new_path, record) =
+        let (_new_path, record) =
             Self::create_dir_submission(ctx.active_fs.clone(), &current_path, &new_name);
-        let job_id =
+        let job_id = {
+            let (parent, name) = (current_path.clone(), new_name.clone());
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |fs| {
-                fs.request_create_dir(new_path, ctx.active_fs, Some(window.into()))
-            });
+                fs.request_create_dir(parent, name, ctx.active_fs, Some(window.into()))
+            })
+        };
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
@@ -822,17 +824,14 @@ impl FileOperationController {
         );
     }
 
-    /// 新規フォルダー作成の「FS へ渡すパス」と「Undo レコード」を組み立てる（#1086）。
+    /// 新規フォルダー作成の「生成物のパス」と「Undo レコード」を組み立てる（#1086）。
     ///
     /// `dir` は FS 境界のディレクトリパス。ここで `dir.join(name)` を使うと、URL / サーバー
     /// 絶対パス / ID チェーンにも Windows の `\` が挿さる（[`join_child`] の規約 #1079）。
-    ///
-    /// 作成 API の呼び出し自体は多くの FS で偶然通る——Graph / Box / Google Drive は
-    /// `file_name()` と `parent()` で分解し（Windows の `Path` は `\` も区切りとして扱う）、
-    /// WebDAV / FTP / SFTP / Dropbox は変換関数が `\` を `/` へ均す。危ういのは **`\` 入りの
-    /// パスが `OperationRecord::Create.created` として記録され、後続操作の入力になる側**で、
-    /// `graph_api_utils::encode_item_path_for_api` は `/` でしか分割しないため `\` を含む
-    /// セグメントは `%5C` になり、Graph はその名前の項目を見つけられない。
+    /// 危ういのは **`\` 入りのパスが `OperationRecord::Create.created` として記録され、後続
+    /// 操作の入力になる側**で、`graph_api_utils::encode_item_path_for_api` は `/` でしか
+    /// 分割しないため `\` を含むセグメントは `%5C` になり、Graph はその名前の項目を
+    /// 見つけられない。
     ///
     /// ただし**その後続操作は現状クラウドでは起きない**（#1086 の実機検証）。`created` を使う
     /// のは Undo / Redo だけで、`OperationRecord::Create` の `is_undoable()` は
@@ -840,6 +839,9 @@ impl FileOperationController {
     /// 「直前の操作は取り消せません」で止まる。ここを直す理由は実害の除去ではなく、FS 境界の
     /// パス規約（#963 / #970 / #1079）を組み立て側で守り切ること——`\` を吸収しない FS が
     /// 増えたときや、クラウドの Undo を可能にしたときに黙って壊れないようにするため。
+    ///
+    /// **ジョブへ渡るのはこの合成パスではなく `(親, 名前)` の対**（#1855）。ここが組むのは
+    /// あくまで履歴に載る生成物の綴りで、実際に作られた場所は完了通知が運ぶ実パス。
     fn create_dir_submission(
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         dir: &std::path::Path,
@@ -850,7 +852,9 @@ impl FileOperationController {
             fs,
             created: created.clone(),
             name: name.to_string(),
-            kind: CreateKind::Dir,
+            kind: CreateKind::Dir {
+                parent: dir.to_path_buf(),
+            },
         };
         (created, record)
     }
@@ -5008,7 +5012,12 @@ mod tests {
                 expected,
                 "記録される created も同じパスであること（`\\` 入りだと Graph で %5C 化する）"
             );
-            assert!(matches!(kind, CreateKind::Dir));
+            // 親は**合成せずに記録する**（#1855）。Redo はここから `create_dir(親, 名前)` を
+            // 組み直すので、`created.parent()` で割り戻す形に戻ると名前の中の区切りで壊れる。
+            assert!(
+                matches!(kind, CreateKind::Dir { parent } if parent == std::path::Path::new(dir)),
+                "作成先の親をそのまま記録すること: {dir}"
+            );
         }
     }
 

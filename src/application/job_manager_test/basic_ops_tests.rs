@@ -1,6 +1,7 @@
 use super::super::*;
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions, CompressionLevel};
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,14 +18,27 @@ fn test_request_create_dir() {
     let service = JobManager::new(notifier.clone());
 
     let target_path = PathBuf::from("C:\\test\\new_dir");
-    service.request_create_dir(target_path.clone(), fs.clone(), None);
+    service.request_create_dir(
+        PathBuf::from("C:\\test"),
+        "new_dir".to_string(),
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::CreateDir(p) => assert_eq!(p, &target_path),
+        CallLog::CreateDir(p, n) => {
+            // 親と名前は**分かれたまま**届く（#1855）。連結して渡すと、フラット id 系では
+            // 名前の中の区切りで親 id が壊れる。
+            assert_eq!(
+                (p.as_path(), n.as_str()),
+                (Path::new("C:\\test"), "new_dir")
+            );
+            assert_eq!(&p.join(n), &target_path);
+        }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
 
@@ -55,7 +69,12 @@ fn create_dir_reports_the_path_the_filesystem_actually_created() {
     // 渡されたパスをそのまま返すので、ここでは「入力と同じ」ことだけが確かめられる——
     // 大事なのは**通知に生成物が載ること**そのもの。
     let target_path = PathBuf::from("C:\\test\\new_dir");
-    service.request_create_dir(target_path.clone(), fs.clone(), None);
+    service.request_create_dir(
+        PathBuf::from("C:\\test"),
+        "new_dir".to_string(),
+        fs.clone(),
+        None,
+    );
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let undos = notifier.transfer_undos.lock().unwrap();
@@ -125,7 +144,12 @@ fn a_failed_create_dir_reports_no_created_item() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    service.request_create_dir(PathBuf::from("C:\\test\\new_dir"), fs.clone(), None);
+    service.request_create_dir(
+        PathBuf::from("C:\\test"),
+        "new_dir".to_string(),
+        fs.clone(),
+        None,
+    );
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let undos = notifier.transfer_undos.lock().unwrap();
@@ -142,14 +166,19 @@ fn test_request_create_dir_nested() {
     let service = JobManager::new(notifier.clone());
 
     let target_path = PathBuf::from("C:\\test\\a\\b\\c");
-    service.request_create_dir(target_path.clone(), fs.clone(), None);
+    service.request_create_dir(
+        PathBuf::from("C:\\test\\a\\b"),
+        "c".to_string(),
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
     match &calls[0] {
-        CallLog::CreateDir(p) => assert_eq!(p, &target_path),
+        CallLog::CreateDir(p, n) => assert_eq!(&p.join(n), &target_path),
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
 
@@ -989,8 +1018,12 @@ fn test_job_manager_error_handling() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    let target_path = PathBuf::from("C:\\test\\fail");
-    service.request_create_dir(target_path.clone(), fs.clone(), None);
+    service.request_create_dir(
+        PathBuf::from("C:\\test"),
+        "fail".to_string(),
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
@@ -1016,7 +1049,12 @@ fn test_disk_full_error() {
     let target_path = PathBuf::from("C:\\test\\full_disk");
     fs.set_error(target_path.clone(), "Disk is full".to_string());
 
-    service.request_create_dir(target_path, fs.clone(), None);
+    service.request_create_dir(
+        PathBuf::from("C:\\test"),
+        "full_disk".to_string(),
+        fs.clone(),
+        None,
+    );
 
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
@@ -1057,10 +1095,11 @@ fn test_path_too_long_error() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    let long_path = PathBuf::from("C:\\test\\".to_string() + &"a".repeat(300));
+    let long_name = "a".repeat(300);
+    let long_path = PathBuf::from("C:\\test\\".to_string() + &long_name);
     fs.set_error(long_path.clone(), "Path too long".to_string());
 
-    service.request_create_dir(long_path, fs.clone(), None);
+    service.request_create_dir(PathBuf::from("C:\\test"), long_name, fs.clone(), None);
 
     notifier.wait_for_completion(file_op::CREATE_DIR);
 

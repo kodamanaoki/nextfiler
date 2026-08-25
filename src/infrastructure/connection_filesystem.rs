@@ -140,9 +140,21 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+    /// 連結はここで行い、[`ConnectionProvider::create_dir`] へは従来どおりフルパスを渡す
+    /// （#1855）。接続型はいずれもパスベースで `/` が本物の区切りなので、名前を provider まで
+    /// 運んでも各実装が連結し直すだけになる——SFTP の `mkdir` も FTP の `MKD` も引数はパス 1 本。
+    /// 名前と親を分けて渡す必要があるのは、**区切りを名前に持てるフラット id 系**だけ。
+    ///
+    /// [`ConnectionProvider::create_dir`]: crate::domain::connection_provider::ConnectionProvider::create_dir
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        _owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        let target = crate::domain::fs_boundary_path::join_child(parent_path, name);
         self.pool
-            .with_session_write(|s| self.pool.provider().create_dir(s, parent_path))
+            .with_session_write(|s| self.pool.provider().create_dir(s, &target))
     }
 
     fn requires_create_before_write(&self) -> bool {
@@ -505,7 +517,7 @@ mod tests {
         let remote = MockRemote::with_dirs(&["/"]);
         let fs = fs_with(remote.clone());
 
-        fs.create_dir(Path::new("/newdir"), None).unwrap();
+        fs.create_dir(Path::new("/"), "newdir", None).unwrap();
         assert!(fs.exists(Path::new("/newdir")));
 
         let created = fs.create_file(Path::new("/newdir"), "f.txt").unwrap();

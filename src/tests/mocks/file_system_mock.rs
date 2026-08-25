@@ -50,6 +50,13 @@ pub struct MockFileSystem {
     pub directory_listings: Arc<Mutex<HashMap<PathBuf, Vec<FileItem>>>>,
     /// Paths that `get_item()` should report as `FileType::Dir`.
     pub dir_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// `get_item()` が返す**表示名**の上書き（#1855）。
+    ///
+    /// 既定は `path.file_name()` だが、それでは**パスの綴りに書けない名前**を持つ FS を模せない
+    /// ——Google Drive は項目名に `/` と `\` を許す一方、Windows の `Path` はどちらも区切りとして
+    /// 割る。名前とパスが 1 対 1 でない FS（フラット id 系）が出所になる経路は、ここを仕込んで
+    /// 初めて再現できる。
+    pub item_names: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
     /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
     pub shell_actionable: bool,
@@ -133,7 +140,9 @@ pub enum CallLog {
     ListDirectory(PathBuf),
     Exists(PathBuf),
     SetAttributes(PathBuf, u32),
-    CreateDir(PathBuf),
+    /// `(親, 名前)`（#1855）。`CreateFile` と同じ対で記録する——連結した 1 本で持つと、
+    /// 名前に区切りを含むときにどちらの綴りだったかがログから消える。
+    CreateDir(PathBuf, String),
     CreateFile(PathBuf, String),
     Rename(PathBuf, String),
     DeleteItems(Vec<PathBuf>),
@@ -256,6 +265,7 @@ impl MockFileSystem {
             open_write_fail: Arc::new(Mutex::new(false)),
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
+            item_names: Arc::new(Mutex::new(HashMap::new())),
             shell_actionable: false,
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
@@ -438,6 +448,16 @@ impl MockFileSystem {
     pub fn mark_as_dir(&self, path: PathBuf) {
         self.dir_paths.lock().unwrap().push(path);
     }
+
+    /// `get_item()` が `path` に対して返す名前を `name` にする（#1855）。
+    ///
+    /// 詳細は [`item_names`](Self::item_names)。
+    pub fn set_item_name(&self, path: PathBuf, name: &str) {
+        self.item_names
+            .lock()
+            .unwrap()
+            .insert(path, name.to_string());
+    }
 }
 
 impl FileSystem for MockFileSystem {
@@ -524,9 +544,14 @@ impl FileSystem for MockFileSystem {
 
         // For pipe-format SharePoint paths ("site|drive|item/path"), Rust's Path
         // treats '/' as a separator so file_name() correctly returns the last segment.
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
+        // 明示的に仕込まれた名前があればそれを優先する（#1855。`item_names` 参照）。
+        let name = self
+            .item_names
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .or_else(|| path.file_name().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "mock".to_string());
 
         Ok(FileItem::new(
@@ -824,12 +849,15 @@ impl WritableFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn create_dir(&self, path: &Path, _: Option<isize>) -> Result<PathBuf, AppError> {
+    fn create_dir(&self, path: &Path, name: &str, _: Option<isize>) -> Result<PathBuf, AppError> {
         self.calls
             .lock()
             .unwrap()
-            .push(CallLog::CreateDir(path.to_path_buf()));
+            .push(CallLog::CreateDir(path.to_path_buf(), name.to_string()));
 
+        // 連結は `join_child`（`Path::join` ではない）。このモックはローカルの物理パスにも
+        // FS 境界の URL / ID チェーンにも使われるので、後者に Windows の `\` を挿してはいけない。
+        let path = &crate::domain::fs_boundary_path::join_child(path, name);
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone().into()));
         }

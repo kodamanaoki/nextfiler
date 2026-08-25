@@ -118,7 +118,7 @@ fn test_create_dir() {
 
     // パスを明示的に指定して作成
     let new_folder_path = temp_path.join("Custom Folder");
-    fs.create_dir(&new_folder_path, None)
+    fs.create_dir(temp_path, "Custom Folder", None)
         .expect("Failed to create directory");
 
     assert!(new_folder_path.exists());
@@ -134,11 +134,11 @@ fn test_create_dir() {
 fn create_dir_reports_a_collision_instead_of_renaming() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let fs = LocalFileSystem::new();
-    let target = temp_dir.path().join("dup");
-    fs.create_dir(&target, None).expect("1 回目は作れる");
+    fs.create_dir(temp_dir.path(), "dup", None)
+        .expect("1 回目は作れる");
 
     let err = fs
-        .create_dir(&target, None)
+        .create_dir(temp_dir.path(), "dup", None)
         .expect_err("2 回目は失敗すること");
     assert!(
         matches!(&err, AppError::AlreadyExists(name) if name == "dup"),
@@ -163,7 +163,7 @@ fn test_create_dir_recursive() {
 
     // 再帰的にパスを指定して作成
     let new_folder_path = temp_path.join("a").join("b").join("c");
-    fs.create_dir(&new_folder_path, None)
+    fs.create_dir(&temp_path.join("a").join("b"), "c", None)
         .expect("Failed to create directory recursively");
 
     assert!(new_folder_path.exists());
@@ -178,9 +178,9 @@ fn test_create_dir_forward_slashes() {
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
 
-    // スラッシュを含むパスを指定して作成（バリデーションで弾かれることを期待）
-    let new_folder_path = temp_path.join("x/y/z");
-    let result = fs.create_dir(&new_folder_path, None);
+    // スラッシュを含む名前を指定して作成（バリデーションで弾かれることを期待）。
+    // 名前をそのまま渡せるようになった後も、ローカルでは `/` が本物の区切りなので弾く（#1855）。
+    let result = fs.create_dir(temp_path, "x/y/z", None);
 
     assert!(result.is_err());
     if let Err(e) = result {
@@ -1595,7 +1595,7 @@ fn test_create_returns_normalized_path() {
 
     let new_dir = root.join("created");
     let created_dir = fs
-        .create_dir(&to_drive_relative(&new_dir), None)
+        .create_dir(&to_drive_relative(&root), "created", None)
         .expect("Failed to create dir");
     assert_eq!(created_dir, new_dir);
     assert!(new_dir.is_dir());

@@ -47,9 +47,8 @@ use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 fn test_create_dir_creates_directory() {
     let dir = tempdir().unwrap();
     let fs = LocalFileSystem::new();
-    let target = dir.path().join("new_dir");
-    fs.create_dir(&target, None).unwrap();
-    assert!(target.is_dir());
+    fs.create_dir(dir.path(), "new_dir", None).unwrap();
+    assert!(dir.path().join("new_dir").is_dir());
 }
 ```
 

@@ -802,14 +802,20 @@ impl JobManager {
         id
     }
 
+    /// フォルダーを作成するジョブを投入する。`parent_path` は**親**の FS 境界パスで、`name` は
+    /// 作るフォルダーの名前（#1855）。連結して渡さないのは、フラット id 系の FS が綴りから
+    /// 親 id を割り戻せないため——Google Drive は名前に `/` `\` を許すので、`a/b` を連結すると
+    /// 名前が `b`・親が実在しない id に割れる。
     pub fn request_create_dir(
         &self,
-        target_path: PathBuf,
+        parent_path: PathBuf,
+        name: String,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(CreateDirJob {
-            path: target_path,
+            parent_path,
+            name,
             fs,
             hwnd: hwnd.map(|h| h.0),
         })))
@@ -1654,7 +1660,10 @@ fn copy_one_item(
         if item.is_dir() {
             // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
             // ID ベース FS（GD）では合成パスが無効 id になるため、戻り値の伝播が必須。
-            let created_dir = match ctx.w_dest_fs.create_dir(&target_path, None) {
+            let created_dir = match ctx
+                .w_dest_fs
+                .create_dir(&current_dest_dir, &item.name, None)
+            {
                 Ok(p) => p,
                 // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
                 Err(e) if ctx.w_dest_fs.requires_create_before_write() => return Err(e),

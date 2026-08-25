@@ -704,7 +704,7 @@ fn test_end_to_end_write_over_real_sftp() {
     let fs = ConnectionFileSystem::new(pool);
 
     // create_dir: 新しいディレクトリを作る。
-    fs.create_dir(Path::new("/upload/newdir"), None).unwrap();
+    fs.create_dir(Path::new("/upload"), "newdir", None).unwrap();
     assert!(fs.exists(Path::new("/upload/newdir")));
 
     // create_file: 空ファイルを作る。

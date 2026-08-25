@@ -135,9 +135,10 @@ impl WritableFileSystem for PartialFailureFs {
     fn create_dir(
         &self,
         parent_path: &std::path::Path,
+        name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        self.inner.create_dir(parent_path, owner)
+        self.inner.create_dir(parent_path, name, owner)
     }
     fn create_file(
         &self,

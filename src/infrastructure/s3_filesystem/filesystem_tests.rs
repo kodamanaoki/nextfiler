@@ -260,6 +260,10 @@ fn test_get_item_missing_is_path_not_found() {
 // ─── 作成 ────────────────────────────────────────────────────────────
 
 /// フォルダー作成は `key/` の 0 バイトマーカーを置く。
+///
+/// **親がバケットそのもの（キーが空）でも通る**（#1855）。フルパスを受けていたころは
+/// `S3Location::Object` 決め打ちで弾いており、親を受けるようになった今その判定を写すと
+/// バケット直下の作成を誤って拒む。判定は `create_file` と同じ「バケットがあるか」。
 #[test]
 fn test_create_dir_puts_a_marker_object() {
     let mut server = mockito::Server::new();
@@ -274,10 +278,34 @@ fn test_create_dir_puts_a_marker_object() {
     let created = fs
         .as_writable()
         .unwrap()
-        .create_dir(Path::new("/b/photos"), None)
+        .create_dir(Path::new("/b"), "photos", None)
         .unwrap();
     // 返すのは末尾 `/` の無い通常のパス（子を join する親になる）。
     assert_eq!(created.to_string_lossy(), "/b/photos");
+    put.assert();
+}
+
+/// 既存のキーの下へ作るときは、親のキーへ名前を足す（#1855）。
+///
+/// 親のキーを落とす実装だとマーカーが `2026/` になってバケット直下へ現れるので、`PUT` の
+/// URL を見れば必ず落ちる。
+#[test]
+fn test_create_dir_under_a_key_appends_to_the_parent_key() {
+    let mut server = mockito::Server::new();
+    let put = server
+        .mock("PUT", "/b/photos/2026/")
+        .match_header("content-length", "0")
+        .with_status(200)
+        .expect(1)
+        .create();
+
+    let fs = fs_for(&server);
+    let created = fs
+        .as_writable()
+        .unwrap()
+        .create_dir(Path::new("/b/photos"), "2026", None)
+        .unwrap();
+    assert_eq!(created.to_string_lossy(), "/b/photos/2026");
     put.assert();
 }
 
@@ -311,7 +339,7 @@ fn test_create_dir_at_root_is_rejected_with_a_reason() {
     let err = fs
         .as_writable()
         .unwrap()
-        .create_dir(Path::new("/new-bucket"), None)
+        .create_dir(Path::new("/"), "new-bucket", None)
         .unwrap_err();
     assert!(err.to_string().contains("bucket"), "got {err}");
 }

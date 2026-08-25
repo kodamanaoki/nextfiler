@@ -56,9 +56,13 @@ Application   JobManager (job_manager.rs)
 
 - **`CreateKind`** は `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo の再生成に使う。
   Undo はいずれも `created` の削除で共通だが、Redo は分岐する。
-  - `Dir` → `create_dir(created)`
+  - `Dir { parent }` → `create_dir(parent, name)`
   - `File { parent }` → `create_file(parent, name)`
   - `FromTemplate { parent, template }` → テンプレートから再生成（`create_file` に流すと中身が失われる）
+
+  3 つとも**親を控える**（#1855）。`Dir` だけは `created.parent()` で割り戻していたが、
+  名前に区切りを持てる FS（Google Drive は `/` と `\` を許す）ではそれが別の場所になる
+  ——`C:\dir` に `a/b` を作った生成物 `C:\dir\a/b` の `parent()` は `C:\dir\a`。
 - **`Duplicate`**（#1087 / #1427）は複製を **1 回の操作 = 1 レコード**として記録する。`Create` と
   分けるのは生成物が複数になりうるからで、単一複製の頃は `Create` の `CreateKind::Duplicate` で
   足りていた。件数ぶんの `Create` を積む形にはしない——1 回の操作が `Z` を N 回要求するのは、

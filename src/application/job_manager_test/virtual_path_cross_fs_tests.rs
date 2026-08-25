@@ -44,8 +44,8 @@ fn create_dir_paths(calls: &[CallLog]) -> Vec<PathBuf> {
     calls
         .iter()
         .filter_map(|c| {
-            if let CallLog::CreateDir(p) = c {
-                Some(p.clone())
+            if let CallLog::CreateDir(p, n) = c {
+                Some(crate::domain::fs_boundary_path::join_child(p, n))
             } else {
                 None
             }
