@@ -1850,113 +1850,14 @@ mod tests {
 
     // ---- create_dir の関門（#1871）----
 
-    /// [`WritableFileSystem::create_dir_impl`] へ届いた `(親, 名前)` を控えるだけの実装。
-    ///
-    /// 他のメソッドは呼ばれない前提で `unimplemented!()` にしてある——このテストで測るのは
-    /// 関門が委譲するかどうかの 1 点だけで、実装が増えると測っているものがぼやける。
-    #[derive(Default)]
-    struct RecordingCreateDir {
-        calls: std::sync::Mutex<Vec<(PathBuf, String)>>,
-    }
-
-    impl WritableFileSystem for RecordingCreateDir {
-        fn create_dir_impl(
-            &self,
-            parent_path: &Path,
-            name: &str,
-            _owner: Option<isize>,
-        ) -> Result<PathBuf, AppError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((parent_path.to_path_buf(), name.to_string()));
-            Ok(parent_path.join(name))
-        }
-
-        fn create_file(&self, _parent_path: &Path, _base_name: &str) -> Result<PathBuf, AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn rename(
-            &self,
-            _target: &Path,
-            _new_name: &str,
-            _owner: Option<isize>,
-        ) -> Result<(), AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn delete_items(
-            &self,
-            _paths: &[PathBuf],
-            _names: Option<&[String]>,
-            _owner: Option<isize>,
-            _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-            _cancellation_token: Option<&AtomicBool>,
-        ) -> Result<Vec<TrashedItem>, AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn copy_items(
-            &self,
-            _srcs: &[PathBuf],
-            _names: Option<&[String]>,
-            _dest: &Path,
-            _owner: Option<isize>,
-            _conflict: &mut crate::domain::job_ui::ConflictResolver,
-            _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-            _cancellation_token: Option<&AtomicBool>,
-        ) -> Result<Vec<TransferDest>, AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn move_items(
-            &self,
-            _srcs: &[PathBuf],
-            _names: Option<&[String]>,
-            _dest: &Path,
-            _owner: Option<isize>,
-            _conflict: &mut crate::domain::job_ui::ConflictResolver,
-            _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-            _cancellation_token: Option<&AtomicBool>,
-        ) -> Result<Vec<TransferDest>, AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn duplicate_item(
-            &self,
-            _src: &Path,
-            _dest_dir: &Path,
-            _new_name: &str,
-            _owner: Option<isize>,
-        ) -> Result<(), AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn update_timestamps(
-            &self,
-            _path: &Path,
-            _created: Option<SystemTime>,
-            _modified: Option<SystemTime>,
-            _accessed: Option<SystemTime>,
-            _owner: Option<isize>,
-        ) -> Result<(), AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-
-        fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-            unimplemented!("このテストでは使わない")
-        }
-    }
-
     /// 空の名前は**フックへ届く前に**弾く（#1871）。
     ///
     /// 届いてしまうと FS ごとにばらばらの落ち方をする——S3 は `join_key` が空を吸収して
     /// `/` だけのオブジェクトを置き、ローカルは親の名前で `AlreadyExists` を出す。関門は
-    /// この提供メソッド 1 本なので、測るのも「委譲しないこと」の 1 点でよい。
+    /// この提供メソッド 1 本なので、測るのも「`create_dir_impl` へ委譲しないこと」の 1 点でよい。
     #[test]
     fn create_dir_rejects_an_empty_name_before_reaching_the_implementation() {
-        let fs = RecordingCreateDir::default();
+        let fs = crate::tests::mocks::MockFileSystem::new(vec![]);
         let err = fs
             .create_dir(Path::new("/parent"), "", None)
             .expect_err("空の名前は失敗すること");
@@ -1964,10 +1865,10 @@ mod tests {
             matches!(err, AppError::InvalidPath(_)),
             "InvalidPath で返ること: {err:?}"
         );
-        assert!(
-            fs.calls.lock().unwrap().is_empty(),
-            "実装まで届いていないこと: {:?}",
-            fs.calls.lock().unwrap()
+        assert_eq!(
+            *fs.calls.lock().unwrap(),
+            Vec::new(),
+            "実装まで届いていないこと"
         );
     }
 
@@ -1977,14 +1878,15 @@ mod tests {
     /// 落とすと Google Drive の正当な実名（`2024/Q1`）が作れなくなる（#1855）。
     #[test]
     fn create_dir_passes_a_non_empty_name_through_verbatim() {
-        let fs = RecordingCreateDir::default();
-        let created = fs
-            .create_dir(Path::new("/parent"), "2024/Q1", None)
+        let fs = crate::tests::mocks::MockFileSystem::new(vec![]);
+        fs.create_dir(Path::new("/parent"), "2024/Q1", None)
             .expect("空でなければ通ること");
-        assert_eq!(created, PathBuf::from("/parent").join("2024/Q1"));
         assert_eq!(
             *fs.calls.lock().unwrap(),
-            vec![(PathBuf::from("/parent"), "2024/Q1".to_string())]
+            vec![crate::tests::mocks::CallLog::CreateDir(
+                PathBuf::from("/parent"),
+                "2024/Q1".to_string()
+            )]
         );
     }
 
