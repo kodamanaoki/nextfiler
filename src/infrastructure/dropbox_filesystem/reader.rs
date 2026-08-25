@@ -4,7 +4,7 @@ use super::provider::check_dropbox_response;
 use crate::domain::error::AppError;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
 /// バックグラウンドスレッドでダウンロードしながらパイプで読み取るリーダーを返す。
@@ -23,9 +23,7 @@ pub fn open_read(
         .header("Dropbox-API-Arg", super::header_safe_json(&arg))
         .header("Content-Type", "");
 
-    Ok(spawn_streaming_download(request, |r| async move {
-        check_dropbox_response(r, "download")
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))
-    }))
+    spawn_streaming_download(request, |r| async move {
+        check_dropbox_response(r, "download").await
+    })
 }

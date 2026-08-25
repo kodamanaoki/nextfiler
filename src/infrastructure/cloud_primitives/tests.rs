@@ -416,7 +416,10 @@ fn spawn_streaming_download_streams_whole_body() {
         .create();
 
     let request = new_client().get(format!("{}/file", server.url()));
-    let mut reader = spawn_streaming_download(request, |r| async move { Ok(r) });
+    let mut reader = spawn_streaming_download(request, |r| async move {
+        Ok::<_, AppError>(r)
+    })
+    .expect("検査を通れば開けるはず");
 
     let mut got = Vec::new();
     reader.read_to_end(&mut got).expect("読み切れるはず");
@@ -426,10 +429,13 @@ fn spawn_streaming_download_streams_whole_body() {
     mock.assert();
 }
 
-/// `check` が返した `io::Error`（各クラウド固有のエラー整形）は、そのまま最初の `read` で
-/// 表面化する。ボディは配送されない。
+/// `check` が返したエラー（各クラウド固有のエラー整形）は、**リーダーを返す前**に
+/// 表面化する（#1864）。
+///
+/// **`read` まで待たないことが要点。** 遅延のままだと `cross_fs_copy_items` が
+/// `open_write` を済ませてしまい、1 バイトも運べていないのに宛先に 0 バイトの器が残る。
 #[test]
-fn spawn_streaming_download_surfaces_check_error() {
+fn spawn_streaming_download_surfaces_check_error_before_returning_reader() {
     let mut server = Server::new();
     let _m = server
         .mock("GET", "/missing")
@@ -438,27 +444,51 @@ fn spawn_streaming_download_surfaces_check_error() {
         .create();
 
     let request = new_client().get(format!("{}/missing", server.url()));
-    let mut reader = spawn_streaming_download(request, |r| async move {
-        Err(io::Error::other(format!(
+    let err = spawn_streaming_download(request, |r| async move {
+        Err::<reqwest::Response, _>(io::Error::other(format!(
             "Dropbox download failed: HTTP {}",
             r.status()
         )))
-    });
-
-    let mut got = Vec::new();
-    let err = reader
-        .read_to_end(&mut got)
-        .expect_err("check のエラーが伝わるはず");
+    })
+    .err()
+    .expect("check のエラーはリーダーを返す前に伝わるはず");
     assert!(
         err.to_string()
             .contains("Dropbox download failed: HTTP 404"),
         "固有メッセージが残るはずが {}",
         err
     );
-    assert!(got.is_empty(), "エラー時に本文は配送されない");
 }
 
-/// リクエスト送信そのものの失敗（接続不能）も `read` のエラーになる。`check` は呼ばれない。
+/// `check` が `AppError` を返す側（簡易REST三種）は、**種別が保たれる**（#1864）。
+///
+/// `io::Error::other(e.to_string())` を挟んでいた頃は、どんな `AppError` も
+/// `AppError::Io` に化けて表示が `error-io`（「入出力エラーが発生しました: …」）になり、
+/// Box の web_link のように「非対応」と言うべき失敗を言えなかった。
+#[test]
+fn spawn_streaming_download_keeps_app_error_variant() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", "/bookmark")
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .create();
+
+    let request = new_client().get(format!("{}/bookmark", server.url()));
+    let err = spawn_streaming_download(request, |_r| async move {
+        Err::<reqwest::Response, _>(AppError::Unsupported)
+    })
+    .err()
+    .expect("エラーになるはず");
+    assert!(
+        matches!(err, AppError::Unsupported),
+        "`AppError` の種別が保たれるはずが {:?}",
+        err
+    );
+}
+
+/// リクエスト送信そのものの失敗（接続不能）もリーダーを返す前のエラーになる。`check` は
+/// 呼ばれない。
 ///
 /// 宛先はポート 0 ＝ 接続先として常に不正な番号。空きポートを bind して即 drop する手も
 /// あるが、それだと drop から connect までの隙間で他プロセスに奪われうる（偶発的に接続が
@@ -469,17 +499,13 @@ fn spawn_streaming_download_surfaces_request_error() {
     let flag = Arc::clone(&called);
 
     let request = new_client().get("http://127.0.0.1:0/file");
-    let mut reader = spawn_streaming_download(request, move |r| {
+    let err = spawn_streaming_download(request, move |r| {
         flag.store(true, Ordering::SeqCst);
-        async move { Ok(r) }
-    });
-
-    let mut got = Vec::new();
-    let err = reader
-        .read_to_end(&mut got)
-        .expect_err("接続拒否はエラーになるはず");
+        async move { Ok::<_, AppError>(r) }
+    })
+    .err()
+    .expect("接続拒否はエラーになるはず");
     assert!(!err.to_string().is_empty());
-    assert!(got.is_empty());
     assert!(
         !called.load(Ordering::SeqCst),
         "送信に失敗したら check は呼ばれない"
@@ -499,8 +525,9 @@ fn spawn_streaming_download_stops_downloading_when_reader_dropped() {
 
     let mut reader = spawn_streaming_download(
         new_client().get(format!("http://127.0.0.1:{}/endless", port)),
-        |r| async move { Ok(r) },
-    );
+        |r| async move { Ok::<_, AppError>(r) },
+    )
+    .expect("検査を通れば開けるはず");
     let mut head = [0u8; 16];
     assert!(
         reader.read(&mut head).expect("先頭は読めるはず") > 0,

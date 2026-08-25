@@ -394,7 +394,7 @@ impl FileSystem for WebDavFileSystem {
         // （Basic で通ると分かっているサーバーでは往復ゼロ）。
         block_on_async(self.client.refresh_auth_for_transfer(&url))?;
         let request = self.client.authorized_request(Method::GET, &url)?;
-        Ok(open_read(request, format!("GET {server_path}")))
+        open_read(request, format!("GET {server_path}"))
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {

@@ -73,22 +73,47 @@ impl Read for CloudStreamingReader {
 /// ダウンロードを専用スレッド（＋所有する単一スレッドランタイム）で走らせ、
 /// `CloudStreamingReader` を返す。
 ///
+/// **応答ヘッダーの検査までは待ってから返す**（#1864）。本文の配送は従来どおり
+/// バックグラウンドで、待つのは `send()` と `check` の結果だけ。遅延のままだと、
+/// 読めない項目でも `open_read` が成功したように見え、失敗が最初の `read()` まで
+/// 表面化しない——`cross_fs_copy_items` はその間に `open_write` を済ませてしまうので、
+/// **1 バイトも運べていないのに宛先に 0 バイトの器が残る**。外部への D&D
+/// （`IDataObject::GetData`）も同じで、`E_FAIL` を返す機会を過ぎてから落ちる。
+///
+/// 待ちが増えるわけではない。呼び出し側はどれも開いた直後に読み始めるので、
+/// ヘッダー待ちが `read()` から `open_read` へ移るだけ。ずれるのは
+/// 「リクエスト送信と `open_write` の重なり」1 往復ぶんで、宛先がローカルなら
+/// `open_write` は `File::create` なので実質ゼロ、重なりが効くのは
+/// クラウド→クラウドのストリーミング転送だけ。
+///
 /// # 引数
 /// - `request`: URL・メソッド・認証・ヘッダを組み立て済みの
 ///   `reqwest::RequestBuilder`。スレッドへ move して `send()` される。
 /// - `check`: レスポンス検証。成功なら元のレスポンスをそのまま返し、失敗なら
-///   各クラウド固有のエラーメッセージを載せた `io::Error` を返す。
-pub fn spawn_streaming_download<C, Fut>(
+///   各クラウド固有のエラーを返す。
+///
+/// エラー型を `E: Into<AppError>` で受けるのは、**翻訳できる FS だけが翻訳できる**
+/// ようにするため。`io::Error` を組み立てている側（S3 / WebDAV / Graph）は
+/// `AppError::Io` へ自動で落ち、`AppError` を持っている側（簡易REST三種）は
+/// 種別が保たれる——`io::Error::other(e.to_string())` を挟むと、たとえば
+/// [`AppError::Unsupported`] が `AppError::Io("Unsupported operation")` に化け、
+/// 表示が `error-io` の「入出力エラーが発生しました: …」になってしまう。
+pub fn spawn_streaming_download<C, Fut, E>(
     request: reqwest::RequestBuilder,
     check: C,
-) -> Box<dyn Read + Send>
+) -> Result<Box<dyn Read + Send>, AppError>
 where
     C: FnOnce(reqwest::Response) -> Fut + Send + 'static,
-    Fut: Future<Output = io::Result<reqwest::Response>>,
+    Fut: Future<Output = Result<reqwest::Response, E>>,
+    E: Into<AppError>,
 {
     // バウンデッドチャンネル: 最大 4 チャンクを in-flight に留め、メモリ使用量を
     // 抑えつつダウンローダーをライターの一歩先に保つ。
     let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
+    // 応答ヘッダーの検査結果を返す 1 枠のハンドシェイク（#1864）。本文のチャンネルとは
+    // 別にする——同じチャンネルに載せると「エラーは最初の `read()` で表面化する」形に
+    // 戻ってしまう。
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), AppError>>(1);
 
     std::thread::spawn(move || {
         // 各スレッドが自前の単一スレッドランタイムを持つので、既存のランタイムが
@@ -99,10 +124,10 @@ where
         {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = tx.send(Err(io::Error::other(format!(
+                let _ = ready_tx.send(Err(AppError::Io(io::Error::other(format!(
                     "Failed to build Tokio runtime for cloud download: {}",
                     e
-                ))));
+                )))));
                 return;
             }
         };
@@ -112,15 +137,20 @@ where
                 Ok(r) => match check(r).await {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = tx.send(Err(e));
+                        let _ = ready_tx.send(Err(e.into()));
                         return;
                     }
                 },
                 Err(e) => {
-                    let _ = tx.send(Err(io::Error::other(e)));
+                    let _ = ready_tx.send(Err(AppError::Io(io::Error::other(e))));
                     return;
                 }
             };
+            // ここから先の失敗は本文の途中で起きるので、`read()` の側へ流す。
+            if ready_tx.send(Ok(())).is_err() {
+                return; // 呼び出し側が既に諦めている。
+            }
+            drop(ready_tx);
 
             // レスポンスボディをネットワークサイズのチャンクで流す。`chunk()` は
             // reqwest の `stream` フィーチャを必要としない。
@@ -142,7 +172,15 @@ where
         });
     });
 
-    Box::new(CloudStreamingReader::new(rx))
+    // ハンドシェイクが届かないのはダウンロードスレッドが送る前に落ちたときだけ
+    // （ランタイム構築の失敗は上で `Err` を送っている）。黙って成功にはしない。
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(Box::new(CloudStreamingReader::new(rx))),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(AppError::Io(io::Error::other(
+            "cloud download thread ended before the response was checked",
+        ))),
+    }
 }
 
 /// 簡易REST三種（Dropbox / Box / Google Drive）共通の HTTP レスポンス検証。

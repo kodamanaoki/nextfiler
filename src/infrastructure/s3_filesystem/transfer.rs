@@ -58,7 +58,11 @@ pub(crate) fn part_size_for(size_hint: Option<u64>) -> usize {
 /// `GetObject` のレスポンスボディを同期 [`Read`] として返す。
 ///
 /// 非 2xx はボディを読む前にエラーへ写像する（S3 のエラー XML を中身として掴まされない）。
-pub(crate) fn open_read(request: RequestBuilder, context: String) -> Box<dyn Read + Send> {
+/// 検査は [`spawn_streaming_download`] が返る前に済むので、失敗はここで表面化する（#1864）。
+pub(crate) fn open_read(
+    request: RequestBuilder,
+    context: String,
+) -> Result<Box<dyn Read + Send>, AppError> {
     spawn_streaming_download(request, move |response| async move {
         let status = response.status();
         if status.is_success() {

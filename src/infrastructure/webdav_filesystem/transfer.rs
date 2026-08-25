@@ -11,6 +11,7 @@
 //!   同期 `write` が有界チャンネルへ送り、アップロードスレッドがそれを
 //!   [`reqwest::Body::wrap_stream`] のストリームとして消費する。
 
+use crate::domain::error::AppError;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::webdav_filesystem::error::{location_header, status_to_io_error};
 use reqwest::RequestBuilder;
@@ -30,7 +31,10 @@ const UPLOAD_CHANNEL_CAPACITY: usize = 4;
 /// 非 2xx はボディを読む前にエラーへ写像する（HTML のエラーページを中身として
 /// 掴まされるのを防ぐ）。3xx も同様に失敗扱い（リダイレクトは自動追従しない。
 /// 対象はファイルのため末尾 `/` の補完も効かないので、`Location` を添えて表面化させる）。
-pub(crate) fn open_read(request: RequestBuilder, context: String) -> Box<dyn Read + Send> {
+pub(crate) fn open_read(
+    request: RequestBuilder,
+    context: String,
+) -> Result<Box<dyn Read + Send>, AppError> {
     spawn_streaming_download(request, move |response| async move {
         let status = response.status();
         if status.is_success() {
@@ -334,17 +338,14 @@ mod tests {
 
         let client = mock_client(&server);
         let url = client.url_for("/dav/a.txt", false);
-        let mut reader = open_read(
+        let err = open_read(
             client
                 .authorized_request(reqwest::Method::GET, &url)
                 .unwrap(),
             "GET /dav/a.txt".to_string(),
-        );
-
-        let mut buf = Vec::new();
-        let err = reader
-            .read_to_end(&mut buf)
-            .expect_err("3xx はボディを読ませず失敗させる");
+        )
+        .err()
+        .expect("3xx はボディを読ませず失敗させる");
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
