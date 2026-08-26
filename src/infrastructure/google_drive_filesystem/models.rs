@@ -127,6 +127,9 @@ impl DriveFile {
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,
+            // 細分種別（#1873）は持たない。Drive の Web URL（`open?id={id}`）は種別に依らず
+            // Google 側が振り分けるため、ショートカット（#1869）でも綴りは変わらない。
+            subkind: None,
         }
     }
 }

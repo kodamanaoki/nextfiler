@@ -23,6 +23,28 @@ impl FileType {
     }
 }
 
+/// [`FileType`] の 2 値（`File` / `Directory`）へ丸めると失われる、FS 固有の項目種別（#1873）。
+///
+/// **[`FileType`] に variant を足さない。** `FileType::` の参照は `src` だけで 766 か所あるが、
+/// 種別で分岐する `match` はそのうち数本で、**大半は等値比較と
+/// [`is_dir`](FileType::is_dir)**（実測 2026-08-26）。つまり variant を足しても
+/// コンパイラは漏れを教えず、`matches!(file_type, FileType::File | FileType::Archive)`
+/// のような既存の比較が**静かに false 側へ倒れる**——ブックマークは「ファイルとして扱うのが
+/// 正しい」項目なので、それは退行にしかならない。細分はこの独立した軸へ載せ、
+/// **知りたい 1 か所だけが見る**。
+///
+/// **[`FileType::Symlink`] も再利用しない。** あちらは「参照先を辿る前に止まるべき項目」という
+/// 意味で読まれており（重複検索の走査除外・D&D 収集の除外）、そこへブックマークを混ぜると
+/// #1858 で届くようにしたコピー・移動・削除が黙って対象外になる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemSubkind {
+    /// 外部 URL を指すブックマーク（Box の `web_link`、#1858）。
+    ///
+    /// 中身はファイルの実体ではなく URL で、Box Web の経路も `/web_link/{id}` と別
+    /// （#1859。取り違えると Box 内の 404 ページになる）。
+    Bookmark,
+}
+
 /// ファイルシステムが名前をどこまで同一視するか（#970 / #1162）。
 ///
 /// [`FileSystem::name_equivalence`] が宣言し、名前やパスの同一性を判定する側
@@ -329,6 +351,19 @@ pub struct FileItem {
     /// フォルダー単位で 1 本作って同じフォルダーの全項目で共有できるよう内部を `Arc` にして
     /// ある（大量ヒットでも確保がヒット件数でなくフォルダー数で済む）。
     pub relative_dir: Option<RelativeLocation>,
+    /// [`file_type`](Self::file_type) の 2 値へ丸めると失われる種別（#1873）。**持たない FS は
+    /// `None`**。
+    ///
+    /// 列挙の応答に最初から入っている属性なので `FileItem` のフィールドとして持つ（方式 A。
+    /// `docs/dev/development/columns_and_roles.md` の「FileItem メタデータの拡張方針」）。
+    /// 供給するのは今のところ Box だけで、`type == "web_link"` に
+    /// [`ItemSubkind::Bookmark`] を載せる。
+    ///
+    /// **これが無いと presentation 側で種別を復元する手が無い。** パスコピー（#863）は `V`
+    /// 押下から同期で走る UI スレッドの処理で、複数選択なら 1 件ごとに API 往復することに
+    /// なるため、列挙のときに一緒に運ぶしかない（#1859 が実行経路だけ直せて
+    /// パスコピーを直せなかったのがこの形）。
+    pub subkind: Option<ItemSubkind>,
 }
 
 impl FileItem {
@@ -349,6 +384,7 @@ impl FileItem {
             created: None,
             attributes,
             relative_dir: None,
+            subkind: None,
         }
     }
 
@@ -367,6 +403,16 @@ impl FileItem {
     /// `None` を渡すだけになるため。**呼ばない = `None`** が既定で正しい。
     pub fn with_created(mut self, created: Option<SystemTime>) -> Self {
         self.created = created;
+        self
+    }
+
+    /// 細分種別 [`subkind`](Self::subkind) を載せる（#1873）。表せる FS だけが呼ぶ。
+    ///
+    /// [`with_created`](Self::with_created) と同じく後付けのビルダーにしてあるのは、
+    /// **呼ばない = `None`** が全 FS の既定として正しいため。`FileItem` を作り直す層
+    /// （タグ集約ビュー）は、落とすとその一覧からのパスコピーだけが壊れるので明示的に運ぶ。
+    pub fn with_subkind(mut self, subkind: Option<ItemSubkind>) -> Self {
+        self.subkind = subkind;
         self
     }
 

@@ -8,11 +8,14 @@
 //! （`infrastructure` の各 FS、#858 / #1030）の共通の置き場として domain に置く。
 //! API 往復を伴わない純関数のみを扱う。
 //!
-//! **材料（引数）を揃えられるかは経路によって違う。** 実行経路は 1 往復を払えるので
-//! サーバーに種別を訊いてから呼べるが、パスコピーは UI スレッドの同期処理で往復を持てず、
-//! 手元にある材料（`is_dir`）だけで呼ぶ。ここに置く関数は前者の精度で書き、後者が
-//! 落とせる情報は [`BoxItemKind::from_is_dir`] のように**丸める側に名前を付けて**
-//! 限界が呼び出し口に見えるようにする（#1859）。
+//! **材料（引数）を揃えられるかは経路によって違う。** 実行経路は 1 往復を払えるのでサーバーに
+//! 種別を訊いてから呼べるが、パスコピーは UI スレッドの同期処理で往復を持てない（#1859）。
+//! そこで**列挙のときに一緒に運ぶ**——`FileItem` の
+//! [`subkind`](crate::domain::file_system::ItemSubkind) が `FileType` の 2 値からこぼれる種別を
+//! 持ち、[`BoxItemKind::from_item`] がそれを URL の経路へ写す（#1873）。ここに置く関数は
+//! **どの経路からも同じ精度で呼べる**ようになっており、`is_dir` だけで丸める入口は持たない。
+
+use super::file_system::ItemSubkind;
 
 /// Google Drive の項目 ID からブラウザーで開ける URL を作る。
 ///
@@ -33,7 +36,8 @@ pub fn google_drive_web_url(file_id: &str) -> String {
 /// [`BoxEntry::to_file_item`](crate::infrastructure::box_filesystem::models::BoxEntry::to_file_item)
 /// は folder 以外を `File` として通すので、2 値で受けるとブックマークが `/file/{id}` に化ける。
 /// 3 値で受けて**呼び出し側に種別を答えさせる**（`ItemKind::delete_query` と同じ方針で、
-/// 族を足したときにワイルドカードが既定を答えてしまう形を避ける）。
+/// 族を足したときにワイルドカードが既定を答えてしまう形を避ける）。呼び出し側が持つ材料
+/// （`is_dir` と [`ItemSubkind`]）からの写像は [`from_item`](Self::from_item) が唯一の場所。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BoxItemKind {
     File,
@@ -43,15 +47,20 @@ pub enum BoxItemKind {
 }
 
 impl BoxItemKind {
-    /// `is_dir` しか分からない呼び出し側のための変換（#1859）。
+    /// 一覧の項目が持つ 2 つの材料（`is_dir` と細分種別）から URL の経路を決める（#1873）。
     ///
-    /// **ここへ来た時点でブックマークは表せない。** `FileItem` は種別を
-    /// `FileType::{File,Directory}` の 2 値しか持たないため、パスコピー
-    /// （`presentation` の `path_text`）はこの経路しか使えず、ブックマークは
-    /// `File` に丸められる。種別を引くには API 往復が要り、そちらは
-    /// `browser_url` だけが払える（モジュール冒頭の但し書きを参照）。
-    pub fn from_is_dir(is_dir: bool) -> Self {
-        if is_dir { Self::Folder } else { Self::File }
+    /// **ブックマークは `is_dir` に優先する。** Box の `web_link` はフォルダーを参照していても
+    /// 項目そのものはフォルダーではなく、`/folder/{web_link の id}` は Box 内の 404 になる
+    /// （参照先へ着くのは `/web_link/{id}` のほう）。
+    ///
+    /// `subkind` は列挙が運んでくる値で、Box 以外の FS と、種別を知り得ない経路
+    /// （ツリーのノード＝常にフォルダー）では `None`。
+    pub fn from_item(is_dir: bool, subkind: Option<ItemSubkind>) -> Self {
+        match subkind {
+            Some(ItemSubkind::Bookmark) => Self::WebLink,
+            None if is_dir => Self::Folder,
+            None => Self::File,
+        }
     }
 
     /// URL のリソース部（`/{segment}/{id}`）。
@@ -172,12 +181,34 @@ mod tests {
         }
     }
 
-    // `is_dir` しか無い呼び出し側は 2 値へ丸まる。**ブックマークはここでは表せない**
-    // ——それが `path_text` に残る限界そのもの（#1859）。
+    // 一覧が運んでくる 2 つの材料から経路を決める（#1873）。`subkind` が無いときだけ
+    // `is_dir` の 2 値で決まる。
     #[test]
-    fn box_kind_from_is_dir_cannot_express_a_web_link() {
-        assert_eq!(BoxItemKind::from_is_dir(true), BoxItemKind::Folder);
-        assert_eq!(BoxItemKind::from_is_dir(false), BoxItemKind::File);
+    fn box_kind_from_item_maps_both_materials() {
+        assert_eq!(BoxItemKind::from_item(true, None), BoxItemKind::Folder);
+        assert_eq!(BoxItemKind::from_item(false, None), BoxItemKind::File);
+        assert_eq!(
+            BoxItemKind::from_item(false, Some(ItemSubkind::Bookmark)),
+            BoxItemKind::WebLink
+        );
+    }
+
+    // **ブックマークは `is_dir` に優先する。** 参照先がフォルダーでも項目自身はフォルダーでは
+    // なく、`/folder/{web_link の id}` は Box 内の 404（参照先へ着くのは `/web_link/{id}`）。
+    // `is_dir` を先に見る実装だと、この 1 本だけが落ちる。
+    #[test]
+    fn box_bookmark_wins_over_is_dir() {
+        assert_eq!(
+            BoxItemKind::from_item(true, Some(ItemSubkind::Bookmark)),
+            BoxItemKind::WebLink
+        );
+        assert_eq!(
+            box_web_url(
+                "48284096920",
+                BoxItemKind::from_item(true, Some(ItemSubkind::Bookmark))
+            ),
+            "https://app.box.com/web_link/48284096920"
+        );
     }
 
     // `davs://` / `webdav://` は NextFiler 内部の呼び名なので、外へ出す URL は素の http(s)。

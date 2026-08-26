@@ -1,5 +1,5 @@
 use crate::domain::cloud_web_url::BoxItemKind;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, ItemSubkind};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -151,24 +151,26 @@ impl BoxEntry {
         self.entry_type == FOLDER_TYPE
     }
 
-    /// Box Web の URL 経路を決める種別（#1859）。
+    /// `FileType` の 2 値へ丸めると失われる細分種別（#1873）。応答の `type` が
+    /// `web_link` かを読む唯一の場所。
     ///
-    /// **`to_file_item` の 2 値化（folder 以外は `File`）とは別に取る。** `FileItem` は
-    /// `web_link` を表せないので、そちらを通した後では「ブックマークだった」ことが
-    /// 失われる。判定は応答の `type` をそのまま読む唯一の場所。
-    ///
-    /// 未知の `type` は `File` へ落とす。**[`to_file_item`](Self::to_file_item) の既定と
-    /// 揃える**ため——あちらも folder 以外を `File` にするので、一覧に「ファイル」として
-    /// 並んでいる項目のパスがファイル URL になり、2 つの綴りが同じ既定で動く。
+    /// 未知の `type` は `None`。**[`to_file_item`](Self::to_file_item) の既定と揃える**ため
+    /// ——あちらも folder 以外を `File` にするので、一覧に「ファイル」として並んでいる項目の
+    /// URL がファイル URL になり、2 つの綴りが同じ既定で動く。
     /// （どの綴りが「まし」かでは決めない。実測 2026-08-26・#1859 では
     /// `/web_link/{file の id}` も `/file/{web_link の id}` も同じ 404 ページで、
     /// 外した綴り同士に差は無かった。）
+    pub fn subkind(&self) -> Option<ItemSubkind> {
+        (self.entry_type == WEB_LINK_TYPE).then_some(ItemSubkind::Bookmark)
+    }
+
+    /// Box Web の URL 経路を決める種別（#1859）。
+    ///
+    /// **[`to_file_item`](Self::to_file_item) が載せるのと同じ 2 つの材料から組む**（#1873）。
+    /// 実行経路（`browser_url`）はここを、パスコピーは `FileItem` 側を通るが、写像は
+    /// [`BoxItemKind::from_item`] 1 つなので**2 つの経路が別の綴りへ分かれることがない**。
     pub fn web_url_kind(&self) -> BoxItemKind {
-        match self.entry_type.as_str() {
-            FOLDER_TYPE => BoxItemKind::Folder,
-            WEB_LINK_TYPE => BoxItemKind::WebLink,
-            _ => BoxItemKind::File,
-        }
+        BoxItemKind::from_item(self.is_folder(), self.subkind())
     }
 
     pub fn to_file_item(&self) -> FileItem {
@@ -195,6 +197,56 @@ impl BoxEntry {
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,
+            // `file_type` が `File` へ丸める `web_link` を、種別として別に運ぶ（#1873）。
+            // これが presentation まで届かないと、パスコピーが `/file/{id}` を出す。
+            subkind: self.subkind(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(entry_type: &str) -> BoxEntry {
+        serde_json::from_str(&format!(
+            r#"{{"type":"{entry_type}","id":"7","name":"probe"}}"#
+        ))
+        .expect("BoxEntry should deserialize")
+    }
+
+    /// 実行経路（`web_url_kind`）とパスコピー（`FileItem::subkind`）が**同じ材料から組まれる**
+    /// こと（#1873）。片方だけを直した #1859 の形に戻ると、この対応表のどこかが割れる。
+    #[test]
+    fn url_kind_and_subkind_agree_for_every_type() {
+        for (entry_type, kind, subkind) in [
+            ("file", BoxItemKind::File, None),
+            ("folder", BoxItemKind::Folder, None),
+            (
+                WEB_LINK_TYPE,
+                BoxItemKind::WebLink,
+                Some(ItemSubkind::Bookmark),
+            ),
+        ] {
+            let e = entry(entry_type);
+            assert_eq!(e.web_url_kind(), kind, "{entry_type} の URL 経路");
+            assert_eq!(e.subkind(), subkind, "{entry_type} の細分種別");
+            assert_eq!(
+                e.to_file_item().subkind,
+                subkind,
+                "{entry_type} は FileItem へも同じ値を載せるべき"
+            );
+        }
+    }
+
+    /// 未知の `type` は `to_file_item` の既定（folder 以外は `File`）と揃えて「ファイル」扱い。
+    /// 細分種別も持たせない——`web_link` かどうか分からないものを `/web_link/` へ送ると、
+    /// 実測で確かめた 404（#1859）をこちらから作りに行くことになる。
+    #[test]
+    fn an_unknown_type_stays_a_plain_file() {
+        let e = entry("something-new");
+        assert_eq!(e.subkind(), None);
+        assert_eq!(e.web_url_kind(), BoxItemKind::File);
+        assert_eq!(e.to_file_item().file_type, FileType::File);
     }
 }

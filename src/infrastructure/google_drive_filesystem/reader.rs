@@ -64,10 +64,8 @@ pub fn open_read(http: &CloudHttp<'_>, path: &Path) -> Result<Box<dyn Read + Sen
         Ok(reader) => return Ok(reader),
         Err(e) => e,
     };
-    let probe = match block_on_async(probe_item(http, &file_id)) {
-        Ok(probe) => probe,
-        Err(_) => None,
-    };
+    // 探索そのものが失敗したら「引けなかった」＝ `None` と同じ扱い（元のエラーで案内する）。
+    let probe = block_on_async(probe_item(http, &file_id)).unwrap_or_default();
     let name = probe.as_ref().map(|file| file.name.clone());
     match probe
         .as_ref()
