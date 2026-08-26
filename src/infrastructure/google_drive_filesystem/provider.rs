@@ -451,6 +451,12 @@ impl CloudProvider for GoogleDriveProvider {
     /// 親 `{PARENT_ID}/a`（実在しない id）に割れて 404 になる。同じ provider の
     /// [`create_file`](Self::create_file) が最初からそうしているように、親 id は
     /// `parent_path` から、名前は `name` からそれぞれ取る。
+    ///
+    /// **空名のガードは [`WritableFileSystem::create_dir`] の関門（#1871）と二重に見えるが、
+    /// 守っている窓が違う。** `RestCloudFileSystem::copy_tree` は器を作るのにこの
+    /// `create_dir` を**直に**呼ぶので、FS 層の関門はそこへ届かない。
+    ///
+    /// [`WritableFileSystem::create_dir`]: crate::domain::file_system::WritableFileSystem::create_dir
     async fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

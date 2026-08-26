@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
     CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWN, CBS_DROPDOWNLIST, CallWindowProcW, DefWindowProcW,
-    ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW,
+    EN_CHANGE, ES_PASSWORD, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
     WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
@@ -481,6 +481,17 @@ struct DialogState {
     /// 任意行（#866 の形式選択 / #868 の分割サイズ / #1650 のパスワード）。宣言順に上から
     /// 並び、レイアウトはこの本数ぶん伸びる。空なら #866 以前と同じ見た目になる。
     extra_rows: Vec<ExtraRow>,
+    /// 名前欄が空のままでは確定させない（#1871）。真にするのは新規フォルダー作成
+    /// （[`FileOperationDialog::show_create_dir`]）だけ。
+    require_name: bool,
+}
+
+/// 確定（OK / Enter / Shift+Enter）を受け付けてよいか（#1871）。
+///
+/// `require_name` が偽なら常に受け付ける——空を弾くのは新規フォルダー作成だけで、
+/// リネームや展開先は従来どおり呼び出し側が扱う。
+fn accepts_confirmation(require_name: bool, name: &str) -> bool {
+    !require_name || !name.is_empty()
 }
 
 impl DialogState {
@@ -962,6 +973,25 @@ impl DialogState {
         }
     }
 
+    /// 名前欄の中身に合わせて OK ボタンの有効・無効を合わせる（#1871）。
+    ///
+    /// **これは見え方であって関門ではない。** 実際に確定を止めるのは `on_command` の
+    /// `ID_OK` 分岐（[`accepts_confirmation`]）で、こちらはボタンだけを見て「なぜ Enter が
+    /// 効かないのか」が分かるようにするためのもの。`require_name` が偽のダイアログでは何も
+    /// しない。
+    fn sync_ok_enabled(&self, window: HWND) {
+        if !self.require_name {
+            return;
+        }
+        let name = Self::get_edit_text(self.edit_handle);
+        unsafe {
+            if let Ok(ok_btn) = GetDlgItem(Some(window), crate::presentation::constants::id::ID_OK)
+            {
+                let _ = EnableWindow(ok_btn, accepts_confirmation(self.require_name, &name));
+            }
+        }
+    }
+
     unsafe fn create_controls(
         window: HWND,
         h_font: HFONT,
@@ -1081,6 +1111,8 @@ impl DialogHandler for DialogState {
             let _ = SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             let _ = SetFocus(Some(edit_handle));
         }
+        // 新規フォルダー作成は初期値が空なので、開いた時点で OK は無効から始まる（#1871）。
+        self.sync_ok_enabled(window);
 
         LRESULT(0)
     }
@@ -1215,6 +1247,17 @@ impl DialogHandler for DialogState {
                     .unwrap_or_else(|| Self::get_edit_text(self.edit_handle)),
                 DialogMode::Normal => Self::get_edit_text(self.edit_handle),
             };
+            // 名前が要るのに空なら**確定しない**（#1871）。判定をここへ置くのは Shift+Enter と
+            // 同じ理由で、Enter・Shift+Enter・OK クリックが通る唯一の合流点だからである。
+            // 素通しすると空文字が `WritableFileSystem::create_dir` まで届き、FS ごとに
+            // ばらばらの落ち方（ローカルは打っていない名前で `AlreadyExists`、WebDAV は 405）に
+            // なる。FS 側にも関門があるが、ここで閉じなければジョブもトーストも起きない。
+            if !accepts_confirmation(self.require_name, &result) {
+                unsafe {
+                    let _ = SetFocus(Some(self.edit_handle));
+                }
+                return LRESULT(0);
+            }
             // 各行から読み直す。`CBN_SELCHANGE` を取りこぼしても確定値がずれない。
             for row in self.extra_rows.iter_mut() {
                 let control = row.control;
@@ -1244,12 +1287,23 @@ impl DialogHandler for DialogState {
     /// 変わらない——サイズはパート名に現れないので、名前へ反映するものが無い。
     fn on_message(
         &mut self,
-        _window: HWND,
+        window: HWND,
         message: u32,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> Option<LRESULT> {
-        if message != WM_COMMAND || ((wparam.0 >> 16) & 0xFFFF) as u32 != CBN_SELCHANGE {
+        if message != WM_COMMAND {
+            return None;
+        }
+        let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
+        // 名前欄の編集を拾って OK の有効・無効を合わせる（#1871）。名前欄には制御 id を
+        // 振っていないので、`LPARAM` に載る HWND で見分ける。`None` を返して通常の
+        // `WM_COMMAND` 経路へも流す——ここで吸うと `ID_OK` 等が届かなくなる。
+        if notify == EN_CHANGE && lparam.0 == self.edit_handle.0 as isize {
+            self.sync_ok_enabled(window);
+            return None;
+        }
+        if notify != CBN_SELCHANGE {
             return None;
         }
         let index = extra_row_index((wparam.0 & 0xFFFF) as i32)?;
@@ -1298,7 +1352,7 @@ impl FileOperationDialog {
         h_font: HFONT,
     ) -> anyhow::Result<Option<String>> {
         Ok(self
-            .show_inner(title, initial_path, history, h_font, Vec::new())?
+            .show_inner(title, initial_path, history, h_font, Vec::new(), false)?
             .map(|(name, _)| name))
     }
 
@@ -1325,7 +1379,7 @@ impl FileOperationDialog {
     ) -> anyhow::Result<Option<(String, bool, bool)>> {
         let rows = create_dir_rows(offer_move, move_initially_checked, enter_initially_checked);
         Ok(self
-            .show_inner(title, "", history, h_font, rows)?
+            .show_inner(title, "", history, h_font, rows, true)?
             .map(|(name, extra)| {
                 (
                     name,
@@ -1355,7 +1409,7 @@ impl FileOperationDialog {
             choices: choices.to_vec(),
         };
         Ok(self
-            .show_inner(title, initial_name, history, h_font, vec![kind])?
+            .show_inner(title, initial_name, history, h_font, vec![kind], false)?
             .map(|(name, extra)| {
                 let size = extra
                     .into_iter()
@@ -1394,6 +1448,7 @@ impl FileOperationDialog {
                 history,
                 h_font,
                 compress_rows(initial_format, initial_level),
+                false,
             )?
             .map(|(name, extra)| compress_choice(name, extra)))
     }
@@ -1421,6 +1476,7 @@ impl FileOperationDialog {
                 history,
                 h_font,
                 vec![ExtraRowKind::SkipSingleRoot(initially_checked)],
+                false,
             )?
             .map(|(path, extra)| {
                 let checked = extra
@@ -1437,6 +1493,7 @@ impl FileOperationDialog {
         history: Vec<String>,
         h_font: HFONT,
         initial_extra: Vec<ExtraRowKind>,
+        require_name: bool,
     ) -> anyhow::Result<Option<(String, Vec<ExtraRowKind>)>> {
         let class_name = w!("NextFilerFileOperationDialog");
 
@@ -1469,6 +1526,7 @@ impl FileOperationDialog {
                     kind,
                 })
                 .collect(),
+            require_name,
         }));
 
         // Raw pointer to pass to CreateWindow
@@ -1508,6 +1566,27 @@ impl FileOperationDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 名前が要るダイアログ（新規フォルダー作成）は**空のままでは確定しない**（#1871）。
+    ///
+    /// 空白だけの名前は弾かない——S3 や POSIX の SFTP には実在しうる名前で、「どの FS にも
+    /// 存在し得ない」という関門の根拠が空にしか当てはまらないため。
+    #[test]
+    fn a_dialog_that_requires_a_name_does_not_confirm_an_empty_one() {
+        assert!(!accepts_confirmation(true, ""));
+        assert!(accepts_confirmation(true, "New Folder"));
+        assert!(accepts_confirmation(true, " "));
+    }
+
+    /// 名前を要らないダイアログ（リネーム・圧縮・分割・展開先）の挙動は変えない（#1871）。
+    ///
+    /// ここを一律で弾く形にすると、空の扱いを呼び出し側が決めている経路
+    /// （`submit_single_rename` は空・無変更を無視する）と二重になる。
+    #[test]
+    fn the_other_dialogs_confirm_whatever_is_typed() {
+        assert!(accepts_confirmation(false, ""));
+        assert!(accepts_confirmation(false, "a.zip"));
+    }
 
     /// レイアウトの導出定数は、任意行が無いときに #866 以前の値（51 / 63 / 105）へ戻る。
     /// ここがずれると、圧縮・分割以外の全ダイアログ（リネーム・新規作成・展開先）の見た目が変わる。

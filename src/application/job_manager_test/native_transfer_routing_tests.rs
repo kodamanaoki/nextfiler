@@ -52,7 +52,7 @@ impl WritableFileSystem for NoNativeFs {
     fn supports_native_transfer(&self) -> bool {
         false
     }
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,

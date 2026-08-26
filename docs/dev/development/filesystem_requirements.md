@@ -256,8 +256,9 @@ UI スレッドを待たせないこと。
 
 ### 3.4 `WritableFileSystem`（`as_writable` で `Some` を返すなら）
 
-`create_dir` / `create_file` / `rename` / `delete_items` / `copy_items` / `move_items` /
-`duplicate_item` / `update_timestamps` / `set_attributes` / `open_write` を実装する。
+`create_dir_impl` / `create_file` / `rename` / `delete_items` / `copy_items` / `move_items` /
+`duplicate_item` / `update_timestamps` / `set_attributes` / `open_write` を実装する
+（`create_dir` は関門つきの提供メソッドで、実装するのは `create_dir_impl` のほう。後述）。
 `requires_create_before_write` / `supports_native_transfer` / `resolve_existing` は
 デフォルトありで、id ベースや非ネイティブ転送の FS が上書きする。
 
@@ -269,6 +270,14 @@ UI スレッドを待たせないこと。
   親「存在しない id」に割れる。パスベースの FS は実装側で `join_child`（ローカルは
   `Path::join`）して構わない。区切りを含む名前を弾くかは**サーバーが決める**ことで、
   境界の入口で一律に落とさない。
+
+- **`create_dir` の `name` は空でない**（#1871）。実装するのは `create_dir_impl` のほうで、
+  同名の提供メソッド `create_dir` が空を `InvalidPath` で弾いてから委譲する（`resolve_context`
+  と同じ形, #1794）。**`create_dir_impl` を直に呼ばないこと。** 空を素通しすると落ち方が FS
+  ごとに割れるうえ、S3 だけは落ちない——`join_key` が空を吸収してマーカーのキーがバケット
+  直下では `/` だけ・キー配下では**親自身のキー**になり、前者は `/` という名前の実体を残し、
+  後者は何も増えないのに成功として報告される。区切りと違って**空はどの FS にも存在し得ない**
+  ので、受け付けるかをサーバーへ委ねる余地が無い。
 
 - `copy_items` / `move_items` は**トップレベル項目ごと**に `TransferDest`（実宛先・上書き有無）を返す。
   実宛先を捕捉できない FS（クラウド/接続型）は空 `Vec` を返し、呼び出し側はそれを非可逆

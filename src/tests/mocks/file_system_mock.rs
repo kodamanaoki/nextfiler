@@ -849,7 +849,12 @@ impl WritableFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn create_dir(&self, path: &Path, name: &str, _: Option<isize>) -> Result<PathBuf, AppError> {
+    fn create_dir_impl(
+        &self,
+        path: &Path,
+        name: &str,
+        _: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
         self.calls
             .lock()
             .unwrap()

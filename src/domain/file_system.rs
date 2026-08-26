@@ -1,5 +1,5 @@
 use super::archive_format::{CompressOptions, ExtractOptions};
-use super::error::AppError;
+use super::error::{AppError, ErrorDetail};
 use super::virtual_path::{SearchQuery, VirtualPath};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1337,13 +1337,49 @@ pub trait WritableFileSystem: Send + Sync {
     /// synthesized `{parent}/{name}` (that would be an invalid id there, and an
     /// un-normalized path would carry a broken separator).
     ///
+    /// **呼ぶのは [`create_dir`](Self::create_dir) だけ。** 直に呼ぶと空の名前を弾く関門を
+    /// 飛ばすことになる。
+    ///
     /// [`join_child`]: crate::domain::fs_boundary_path::join_child
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError>;
+
+    /// [`create_dir_impl`](Self::create_dir_impl) の唯一の入口。**空の名前をここで弾く**
+    /// （#1871）。
+    ///
+    /// 空はどの FS にも存在し得ない名前なので、受け付けるかをサーバーに委ねる余地が無い
+    /// （区切りを含む名前とはそこが違う——あちらは Drive では正当な実名なので、境界で一律に
+    /// 落としてはいけない）。にもかかわらず素通しすると、**落ち方が FS ごとに割れる**うえに
+    /// 一部は落ちすらしない:
+    ///
+    /// - **S3 は黙って別のものを作る。** `join_key` が空の名前を吸収するため、マーカーの
+    ///   キーがバケット直下では `/` だけ・キー配下では**親自身のキー**になる。前者は `/` と
+    ///   いう名前の実体を残し、後者は何も増えないのに成功として報告される
+    /// - ローカルは `C:\a`.join("") が `C:\a\` になり、`file_name()` が `a` へ化けて
+    ///   **利用者が打っていない名前**で `AlreadyExists("a")` を出す
+    /// - WebDAV は親を `MKCOL` して 405、SFTP / FTP は親を `mkdir` して EEXIST
+    ///
+    /// 関門を提供メソッドへ置くのは、実装が 7 本あり、各所へ書き写すと 1 か所直した時点で
+    /// 残りが取り残されるから（#1753 / #1794 の `resolve_context` と同型）。
+    ///
+    /// **オーバーライドしないこと。**
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        name: &str,
+        owner: Option<isize>,
+    ) -> Result<PathBuf, AppError> {
+        if name.is_empty() {
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-no-folder-name",
+            )));
+        }
+        self.create_dir_impl(parent_path, name, owner)
+    }
 
     /// Whether a file entity must be created (to obtain a write handle / real id)
     /// before bytes can be written via [`open_write`](Self::open_write).
@@ -1811,6 +1847,48 @@ pub trait CompressibleFileSystem: Send + Sync {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // ---- create_dir の関門（#1871）----
+
+    /// 空の名前は**フックへ届く前に**弾く（#1871）。
+    ///
+    /// 届いてしまうと FS ごとにばらばらの落ち方をする——S3 は `join_key` が空を吸収して
+    /// `/` だけのオブジェクトを置き、ローカルは親の名前で `AlreadyExists` を出す。関門は
+    /// この提供メソッド 1 本なので、測るのも「`create_dir_impl` へ委譲しないこと」の 1 点でよい。
+    #[test]
+    fn create_dir_rejects_an_empty_name_before_reaching_the_implementation() {
+        let fs = crate::tests::mocks::MockFileSystem::new(vec![]);
+        let err = fs
+            .create_dir(Path::new("/parent"), "", None)
+            .expect_err("空の名前は失敗すること");
+        assert!(
+            matches!(err, AppError::InvalidPath(_)),
+            "InvalidPath で返ること: {err:?}"
+        );
+        assert_eq!(
+            *fs.calls.lock().unwrap(),
+            Vec::new(),
+            "実装まで届いていないこと"
+        );
+    }
+
+    /// 空でなければ **`(親, 名前)` をそのまま**委譲する（#1871）。
+    ///
+    /// 区切りを含む名前も素通しする——受け付けるかはサーバーが決めることで、境界で一律に
+    /// 落とすと Google Drive の正当な実名（`2024/Q1`）が作れなくなる（#1855）。
+    #[test]
+    fn create_dir_passes_a_non_empty_name_through_verbatim() {
+        let fs = crate::tests::mocks::MockFileSystem::new(vec![]);
+        fs.create_dir(Path::new("/parent"), "2024/Q1", None)
+            .expect("空でなければ通ること");
+        assert_eq!(
+            *fs.calls.lock().unwrap(),
+            vec![crate::tests::mocks::CallLog::CreateDir(
+                PathBuf::from("/parent"),
+                "2024/Q1".to_string()
+            )]
+        );
+    }
 
     // ---- 所在（RelativeLocation, #1303 / #1645）----
 

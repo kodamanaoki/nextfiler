@@ -617,7 +617,7 @@ mod writer_lifetime {
         }
 
         // ─── 以降はこのテストで未使用。内部モックへ委譲する ───
-        fn create_dir(
+        fn create_dir_impl(
             &self,
             path: &Path,
             name: &str,
@@ -1129,7 +1129,7 @@ mod reproduced_dirs {
         ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
             self.inner.open_write(path, size_hint, progress, cancel)
         }
-        fn create_dir(
+        fn create_dir_impl(
             &self,
             path: &Path,
             name: &str,

@@ -74,7 +74,7 @@ impl FileSystem for RecordingAclFs {
 }
 
 impl WritableFileSystem for RecordingAclFs {
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,

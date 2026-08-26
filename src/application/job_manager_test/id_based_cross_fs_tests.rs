@@ -74,7 +74,7 @@ impl FileSystem for GdMockFs {
 }
 
 impl WritableFileSystem for GdMockFs {
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         path: &Path,
         name: &str,

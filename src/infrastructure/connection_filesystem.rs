@@ -146,7 +146,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
     /// 名前と親を分けて渡す必要があるのは、**区切りを名前に持てるフラット id 系**だけ。
     ///
     /// [`ConnectionProvider::create_dir`]: crate::domain::connection_provider::ConnectionProvider::create_dir
-    fn create_dir(
+    fn create_dir_impl(
         &self,
         parent_path: &Path,
         name: &str,
