@@ -342,6 +342,9 @@ impl TagAggregateFileSystem {
                 resolved.attributes,
             )
             .with_created(resolved.created)
+            // 細分種別（#1873）も実体から運ぶ。落とすと、この合成一覧から Box のブックマークを
+            // パスコピーしたときだけ `/file/{id}`（Box 内の 404）に戻る。
+            .with_subkind(resolved.subkind)
             .with_relative_dir(item_location_or_ask_fs(&fs, &vpath)),
         )
     }
@@ -438,7 +441,7 @@ impl FileSystem for TagAggregateFileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::file_system::collect_directory;
+    use crate::domain::file_system::{ItemSubkind, collect_directory};
     use crate::domain::tag::TagColor;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -448,6 +451,8 @@ mod tests {
     struct StubFs {
         /// パス → (種別, サイズ)。ここに無いパスは `get_item` が失敗する（＝実体が無い）。
         items: HashMap<String, (FileType, u64)>,
+        /// パス → 細分種別（#1873）。既定は空＝どの項目も持たない。
+        subkinds: HashMap<String, ItemSubkind>,
         listed: Mutex<Vec<String>>,
     }
 
@@ -458,6 +463,16 @@ mod tests {
                     .iter()
                     .map(|(p, t, s)| ((*p).to_string(), (*t, *s)))
                     .collect(),
+                subkinds: HashMap::new(),
+                listed: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// `path` の項目が細分種別を持つ FS（Box のブックマーク相当、#1873）。
+        fn with_subkind(path: &str, subkind: ItemSubkind) -> Arc<Self> {
+            Arc::new(Self {
+                items: HashMap::from([(path.to_string(), (FileType::File, 0))]),
+                subkinds: HashMap::from([(path.to_string(), subkind)]),
                 listed: Mutex::new(Vec::new()),
             })
         }
@@ -495,14 +510,10 @@ mod tests {
                 return Err(AppError::PathNotFound(key));
             };
             let name = key.rsplit(['\\', '/']).next().unwrap_or(&key).to_string();
-            Ok(FileItem::new(
-                name,
-                PathBuf::from(&key),
-                *file_type,
-                *size,
-                None,
-                0,
-            ))
+            Ok(
+                FileItem::new(name, PathBuf::from(&key), *file_type, *size, None, 0)
+                    .with_subkind(self.subkinds.get(&key).copied()),
+            )
         }
     }
 
@@ -614,6 +625,27 @@ mod tests {
         assert_eq!(report.path, PathBuf::from(r"C:\work\report.txt"));
         let cloud_item = items.iter().find(|i| i.name == "abc123").unwrap();
         assert_eq!(cloud_item.path, PathBuf::from("gdrive://abc123"));
+    }
+
+    /// 合成一覧は `FileItem` を**作り直す**ので、細分種別（#1873）も実体から運び直す。
+    ///
+    /// 落とすと、集約ビューから Box のブックマークをパスコピーしたときだけ `/file/{id}`
+    /// （Box 内の 404）に戻る——通常の一覧では直っているので、症状はこの一覧に閉じる。
+    #[test]
+    fn carries_the_subkind_from_the_real_item() {
+        let cloud = StubFs::with_subkind("48284096920", ItemSubkind::Bookmark);
+        let (store, tag) = store_with(&["box://48284096920"]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag.clone(),
+            Arc::new(StubResolver::default().with("box://", cloud)),
+        );
+
+        let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.subkind).collect::<Vec<_>>(),
+            vec![Some(ItemSubkind::Bookmark)]
+        );
     }
 
     /// 実体が消えたキーは列挙から落ちる。**残りは出る**のが要点で、1 件の欠落で一覧全体を

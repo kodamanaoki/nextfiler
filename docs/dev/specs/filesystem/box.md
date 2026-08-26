@@ -247,6 +247,9 @@ Box の ID は種別を持たず、エンドポイントは **`files` / `folders
 > `content_modified_at` を含めても**返さない**。`BoxEntry` の既定（`0` / `None` → `modified_at`
 > へフォールバック）で吸収する。`path_collection` は返るので所在の補完（`resolve_virtual_path`）も
 > そのまま効く。**本体バイトは持たない**ので `open_read`（`GET /files/{id}/content`）だけは届かない。
+> ただし `FileType` へ丸めた種別とは別に、`BoxEntry::subkind()` が `FileItem::subkind`
+> （`ItemSubkind::Bookmark`）を載せて presentation まで運ぶ（#1873）——Web URL の経路が
+> `/web_link/{id}` と別なので、パスコピーがそれを読む（5.1.1）。
 
 ---
 
@@ -274,7 +277,7 @@ Box の ID は種別を持たず、エンドポイントは **`files` / `folders
 | ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
 | タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845）。**ここだけ試す族が 2 つで、`web_links` を含めてはならない**（#1858）。改名・移動・削除・コピーは `web_links` を 3 族目に足したが、`content_modified_at` を載せた `PUT /web_links/{id}` は **200 を返して黙って無視し、`modified_at` はその PUT で「今」へ進む**（実測 2026-08-24）——足すと「成功と出るのに変わらない」（#1828 と同じ形）になる。**同じ `update_item` を通る操作でも「web_link に届くか」は操作ごとに違う。** そこで `web_link` は `AppError::Unsupported` へ落とす（#1847。`PUT /files\|folders/{id}` が両方 404 になり、そのままだと実体は在るのに「見つからない」という嘘のエラーになるため）。判定は失敗した後の `GET /web_links/{id}` 1 本なので、成功経路の往復は増えない |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
-| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | （API 呼び出しなし。`box://{id}` から合成） |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `box://{id}` から合成するが、**綴りを決める種別を訊く往復が 1 本要る**（#1859。`GET /files\|folders\|web_links/{id}`、ファイル先行なので通常のファイルは 1 往復）。URL の経路は種別ごとに厳密で、取り違えると Box 内の 404 になる（5.1.1） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |
 
 ### 5.1.1 ファイルの実行（外部オープン、#858）
@@ -284,9 +287,27 @@ Box 上のファイルは OS シェルで直接実行できないため、`as_we
 `document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザー経路**
 に落ちる。
 
-Box の Web URL は id だけで決まるため API 往復は要らない（`domain/cloud_web_url.rs`）。
-ファイルとフォルダーで経路が異なる（`/file/{id}` と `/folder/{id}`）が、実行経路から渡るのは
-非ディレクトリ項目だけなのでファイル URL を組む。
+Box の Web URL は id だけで決まる純関数（`domain/cloud_web_url.rs` の `box_web_url`）だが、
+**経路は種別ごとに 3 つに分かれ、取り違えると Box 内の 404 ページになる**（実測 2026-08-26・
+#1859: ブックマークの id を `/file/` に載せると「お探しのページが見つかりません。」）。
+
+| 種別 | URL | 備考 |
+| --- | --- | --- |
+| ファイル | `https://app.box.com/file/{id}` | |
+| フォルダー | `https://app.box.com/folder/{id}` | ルートは id `0` |
+| ブックマーク（`web_link`） | `https://app.box.com/web_link/{id}` | **Box 側が参照先へリダイレクトする**（実測 2026-08-26: `web_link/48284096920` → `folder/394572347602`）。参照先 URL を API から引き直す必要は無い |
+
+`box://{id}` は種別を運ばないので、**種別の入手経路は 2 つあり、払えるコストが違う**:
+
+- **実行経路**（`browser_url`）は `GET /files|folders|web_links/{id}` を 1 本撃って訊く（#1859）。
+  利用者が明示的に開いた 1 項目に対する 1 要求なので、UI スレッドが 1 往復ぶん止まることを
+  受け入れられる（Google Drive の同名メソッドが `webViewLink` を引くのと同じ判断）。
+- **パスコピー**（#863）は `V` 押下から同期で走り、複数選択なら 1 件ごとに往復することになる
+  ため往復を持てない。そこで**列挙のときに種別を一緒に運ぶ**——`BoxEntry::subkind()` が
+  `FileItem::subkind`（`ItemSubkind::Bookmark`）を載せ、presentation 側はそれを読む（#1873）。
+
+どちらも写像は `BoxItemKind::from_item` 1 つで、`BoxEntry::web_url_kind()` はそれを
+`(is_folder, subkind)` から呼ぶだけなので、**2 つの経路が別々の綴りへ分かれることはない**。
 
 ### 5.2 create-before-write
 

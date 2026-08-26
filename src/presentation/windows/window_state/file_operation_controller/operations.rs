@@ -2931,9 +2931,13 @@ impl FileOperationController {
     /// クリップボードへのパステキスト化（#863）に必要な選択エントリを集める。
     ///
     /// [`get_selected_items`](Self::get_selected_items) と同じ対象規則（フォーカスがツリーなら
-    /// 選択ノード、リストならチェック集合／フォーカス行）だが、`is_dir` を併せて返す。Box の
-    /// Web URL がファイルとフォルダーで別経路（`/file/{id}` と `/folder/{id}`）なため必要になる。
-    /// ツリーのノードは常にフォルダー。
+    /// 選択ノード、リストならチェック集合／フォーカス行）だが、URL の綴りを決める種別を
+    /// 併せて返す。Box の Web URL が `/file/{id}` / `/folder/{id}` / `/web_link/{id}` と
+    /// 経路ごとに厳密なため必要になる（#1873）。
+    ///
+    /// 一覧側の射影は [`SelectedEntry::from_file_item`] に持たせてある——ここで組み立て直すと
+    /// `FileItem` が運んできた種別を落としても誰も気付かない。ツリーのノードは常にフォルダーで、
+    /// 細分種別を持ち得ない。
     fn selected_path_entries(state: &WindowState) -> Vec<SelectedEntry> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => Self::get_selected_items(state)
@@ -2942,17 +2946,14 @@ impl FileOperationController {
                     path: VirtualPath::from_string(&path.to_string_lossy()),
                     name,
                     is_dir: true,
+                    subkind: None,
                 })
                 .collect(),
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
             .get_selected_file_items()
             .into_iter()
-            .map(|item| SelectedEntry {
-                path: VirtualPath::from_string(&item.path.to_string_lossy()),
-                name: item.name,
-                is_dir: item.file_type.is_dir(),
-            })
+            .map(SelectedEntry::from_file_item)
             .collect(),
         }
     }
@@ -8178,5 +8179,91 @@ mod paste_into_folder_tests {
                 "{why}: 選び直せば通る形の拒否になるべき"
             );
         }
+    }
+}
+
+/// パステキストのコピー（#863）が**選択行から材料を落としていない**ことの検証（#1873）。
+///
+/// 純粋ロジック側（`path_text`）は同名モジュールのテストが持つ。ここが見るのはその手前——
+/// 一覧の `FileItem` から `SelectedEntry` を作る射影で、`FileItem` が運んできた種別を落としても
+/// **コンパイルは通り、既存のテストも全部緑のまま**になる層。実際 #1859 ではここが `is_dir` の
+/// 2 値しか渡しておらず、症状は「貼り付けた URL が Box 内の 404」だった。
+#[cfg(test)]
+mod copy_path_text_tests {
+    use super::*;
+    use crate::domain::file_system::{FileItem, FileType, ItemSubkind};
+    use crate::presentation::itemviews::clipboard::path_text::build_text;
+    use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+    use crate::tests::mocks::MockListView;
+
+    /// ペイン 0 の一覧に `items` を据え、全行にマークを置く。
+    fn show_marked_rows(state: &mut WindowState, items: Vec<FileItem>) {
+        let lv = MockListView::new();
+        *lv.item_count.lock().unwrap() = items.len() as i32;
+        *lv.checked_indices.lock().unwrap() = (0..items.len() as i32).collect();
+        *lv.model_items.lock().unwrap() = items;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    }
+
+    fn box_row(name: &str, id: &str, file_type: FileType) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("box://{id}")),
+            file_type,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// Box のブックマーク（`web_link`）は `/web_link/{id}`。実測 2026-08-26（#1859 / #1873）:
+    /// `/file/{web_link の id}` は Box 内の 404 で、`/web_link/{id}` は Box 側が参照先へ
+    /// リダイレクトする。
+    ///
+    /// 同じ一覧に通常のファイルとフォルダーを混ぜてあるのは、**3 つの経路が 1 回の選択の中で
+    /// 別々に決まる**ことを見るため（種別を一律に扱う実装では必ずどれかが外れる）。
+    #[test]
+    fn box_bookmark_row_copies_the_web_link_url() {
+        let mut state = create_test_state();
+        show_marked_rows(
+            &mut state,
+            vec![
+                box_row("memo.txt", "123", FileType::File),
+                box_row("Docs", "456", FileType::Directory),
+                box_row("Folder1 へのリンク", "48284096920", FileType::File)
+                    .with_subkind(Some(ItemSubkind::Bookmark)),
+            ],
+        );
+
+        let entries = FileOperationController::selected_path_entries(&state);
+        assert_eq!(entries.len(), 3, "マークした 3 行が対象になるべき");
+        assert_eq!(
+            build_text(&entries, PathTextKind::Full).unwrap().text,
+            "https://app.box.com/file/123\r\n\
+             https://app.box.com/folder/456\r\n\
+             https://app.box.com/web_link/48284096920"
+        );
+    }
+
+    /// ツリーの選択は種別を持ち得ない（ノードは常にフォルダー）。
+    #[test]
+    fn tree_selection_has_no_subkind() {
+        let mut state = create_test_state();
+        show_marked_rows(
+            &mut state,
+            vec![
+                box_row("Folder1 へのリンク", "48284096920", FileType::File)
+                    .with_subkind(Some(ItemSubkind::Bookmark)),
+            ],
+        );
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+        assert!(
+            FileOperationController::selected_path_entries(&state)
+                .iter()
+                .all(|e| e.subkind.is_none() && e.is_dir),
+            "ツリー側のエントリは常にフォルダーで細分種別を持たないべき"
+        );
     }
 }

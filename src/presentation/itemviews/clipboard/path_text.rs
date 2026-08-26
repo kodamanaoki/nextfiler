@@ -15,7 +15,7 @@
 //! | アーカイブ | `archive:///C:/a.zip!/dir/f.txt` | NextFiler のアドレスバー |
 //! | OneDrive / SharePoint / Dropbox | 保持している `https://…`（元々 webUrl） | ブラウザー・アドレスバー |
 //! | Google Drive | `https://drive.google.com/open?id=…` | ブラウザー |
-//! | Box | `https://app.box.com/{file,folder}/…` | ブラウザー |
+//! | Box | `https://app.box.com/{file,folder,web_link}/…` | ブラウザー |
 //! | WebDAV | `https://host/path`（`davs://` を素の HTTP(S) URL へ） | ブラウザー |
 //! | SFTP / FTP / FTPS | `sftp://user@host:22/path` 等のスキーム URL | NextFiler のアドレスバー |
 //!
@@ -25,23 +25,24 @@
 //! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
 //! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
 //!
-//! ## 残る限界: Box のブックマーク（#1859）
+//! ## 種別は往復せず、列挙が運んでくる（#1873）
 //!
-//! Box の一覧には `web_link`（ブックマーク）が並び、その Web URL は `/web_link/{id}` だが、
-//! **ここからは種別が分からない**。材料は [`SelectedEntry`] の `is_dir` だけで、その出所の
-//! [`FileItem`](crate::domain::file_system::FileItem) は種別を
-//! `FileType::{File,Directory}` の 2 値しか持たない（`BoxEntry.entry_type` は
-//! `to_file_item` で落ちる）。結果、ブックマークは `/file/{id}` になり Box 内の 404 を指す。
+//! Box の一覧には `web_link`（ブックマーク）が並び、その Web URL は `/web_link/{id}` で、
+//! `/file/{id}` と取り違えると Box 内の 404 を指す。**ここで API 往復して訊く道は無い**
+//! ——`V` 押下から同期で走る UI スレッドの処理なので、複数選択なら 1 件ごとに往復すること
+//! になる（実行経路 `browser_url` が 1 往復を払えるのは、利用者が明示的に開いた 1 項目に
+//! 対する 1 要求だから）。
 //!
-//! **往復して訊く道は採れない。** ここは `V` 押下から同期で走る UI スレッドの処理で、
-//! 複数選択なら 1 件ごとに往復することになる。同じ URL を作る実行経路
-//! （`browser_url`）は 1 往復を払えるので、**そちらは正しく開ける**——限界はこの
-//! 貼り付け用テキストだけに閉じている。解くには種別を presentation まで運ぶ必要があり、
-//! それは別 Issue。
+//! そこで種別は列挙のときに一緒に運ぶ。`FileItem::subkind`
+//! （[`ItemSubkind`]）を [`SelectedEntry`] がそのまま持ち、[`BoxItemKind::from_item`] が
+//! URL の経路へ写す。**この射影は [`SelectedEntry::from_file_item`] 1 か所**で、呼び出し側
+//! （`file_operation_controller`）が組み立て直さないようにしてある——落とすと壊れるのが
+//! 「貼り付けたテキストが 404 を指す」という、テストを持たない側の症状だったため（#1859）。
 
 use crate::domain::cloud_web_url::{
     BoxItemKind, box_web_url, google_drive_web_url, webdav_web_url,
 };
+use crate::domain::file_system::{FileItem, ItemSubkind};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 
 /// クリップボードへ載せるパステキストの種類（#863）。
@@ -59,15 +60,38 @@ pub enum PathTextKind {
 /// フォルダーか。
 ///
 /// `name` をパスから導かないのは、Google Drive / Box のパス末尾が ID（表示名が空のことがある）
-/// で、パス由来だと `0B1x…` のような ID が名前として出てしまうため。`is_dir` は Box の Web URL が
-/// ファイルとフォルダーで別形式（`/file/{id}` と `/folder/{id}`）なことにだけ効く。
-///
-/// **Box の 3 つ目の種別（ブックマーク）はここでは表せない**（#1859）。出所の `FileItem` が
-/// 運んでいないため——モジュール冒頭の「残る限界」を参照。
+/// で、パス由来だと `0B1x…` のような ID が名前として出てしまうため。`is_dir` と `subkind` は
+/// Box の Web URL が種別ごとに別形式（`/file/{id}` / `/folder/{id}` / `/web_link/{id}`）な
+/// ことにだけ効く。
 pub struct SelectedEntry {
     pub path: VirtualPath,
     pub name: String,
     pub is_dir: bool,
+    /// [`FileItem::subkind`] をそのまま。種別を知り得ない選択元（ツリーのノード＝常に
+    /// フォルダー）は `None`。
+    pub subkind: Option<ItemSubkind>,
+}
+
+impl SelectedEntry {
+    /// 一覧の選択（[`FileItem`]）を貼り付け用の 1 エントリへ射影する（#1873）。
+    ///
+    /// **`FileItem` から落として良い情報をここで決める。** 呼び出し側で組み立てると、
+    /// 種別を運び忘れても壊れるのは「貼り付けたテキストのリンク先」だけで、コンパイラも
+    /// 既存のテストも黙る（#1859 で実際にそうなった）。
+    ///
+    /// パスは `FileItem::path`（クラウドでは `box://{id}` のような正規 URL）から
+    /// [`VirtualPath`] を復元する。`is_dir` は [`FileType::is_dir`] ではなく
+    /// [`FileItem::is_dir`] 相当（`..` は呼び出し前に除かれている）。
+    ///
+    /// [`FileType::is_dir`]: crate::domain::file_system::FileType::is_dir
+    pub fn from_file_item(item: FileItem) -> Self {
+        Self {
+            path: VirtualPath::from_string(&item.path.to_string_lossy()),
+            name: item.name,
+            is_dir: item.file_type.is_dir(),
+            subkind: item.subkind,
+        }
+    }
 }
 
 /// クリップボードへ載せる文字列と、実際にコピーした件数。
@@ -98,7 +122,7 @@ pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<Copie
         match kind {
             PathTextKind::Full => {
                 if !is_navigation_pseudo_path(&entry.path) {
-                    lines.push(path_text(&entry.path, entry.is_dir));
+                    lines.push(path_text(&entry.path, entry.is_dir, entry.subkind));
                 }
             }
             PathTextKind::Name => lines.push(entry.name.clone()),
@@ -106,8 +130,8 @@ pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<Copie
                 if let Some(parent) = entry.path.parent()
                     && !is_navigation_pseudo_path(&parent)
                 {
-                    // 親は必ずフォルダー。
-                    let text = path_text(&parent, true);
+                    // 親は必ずフォルダー（細分種別も持たない）。
+                    let text = path_text(&parent, true, None);
                     if !lines.contains(&text) {
                         lines.push(text);
                     }
@@ -136,10 +160,11 @@ fn is_navigation_pseudo_path(vpath: &VirtualPath) -> bool {
     matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
 }
 
-/// 1 つの [`VirtualPath`] を貼り付け用の文字列にする。`is_dir` はフォルダーか（Box のみ使用）。
+/// 1 つの [`VirtualPath`] を貼り付け用の文字列にする。`is_dir`（フォルダーか）と `subkind`
+/// （細分種別）は Box のみ使用。
 ///
 /// 方針はモジュール冒頭の表を参照。
-pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
+pub fn path_text(vpath: &VirtualPath, is_dir: bool, subkind: Option<ItemSubkind>) -> String {
     match vpath {
         // ローカル / UNC はネイティブ物理パス。Explorer やコマンドラインへそのまま貼れる形が
         // 圧倒的に多い用途なので、`file:///C:/…` にはしない。ナビゲーション用の疑似パス
@@ -154,11 +179,12 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
         | VirtualPath::SharePoint { url }
         | VirtualPath::Dropbox { url } => url.clone(),
         VirtualPath::GoogleDrive { segments } => google_drive_web_url(last_segment_id(segments)),
-        // ブックマーク（`web_link`）は表せない——`is_dir` の 2 値へ丸まって `/file/{id}` に
-        // なり、Box 内の 404 を指す（#1859。モジュール冒頭の表の但し書きを参照）。
-        VirtualPath::Box { segments } => {
-            box_web_url(last_segment_id(segments), BoxItemKind::from_is_dir(is_dir))
-        }
+        // 種別ごとに経路が違う（`/file` / `/folder` / `/web_link`）。ブックマークは列挙が
+        // 運んできた `subkind` でしか判別できない（#1873）。
+        VirtualPath::Box { segments } => box_web_url(
+            last_segment_id(segments),
+            BoxItemKind::from_item(is_dir, subkind),
+        ),
         // WebDAV は中身が素の HTTP(S) なので、ブラウザーで開ける URL へ戻す。
         VirtualPath::WebDav {
             host,
@@ -189,6 +215,7 @@ mod tests {
             path: VirtualPath::from_string(path),
             name: name.to_string(),
             is_dir,
+            subkind: None,
         }
     }
 
@@ -201,11 +228,18 @@ mod tests {
         build_text(entries, kind).unwrap().text
     }
 
+    /// 細分種別を持たない項目の [`path_text`]。Box 以外の FS は `subkind` を見ないので、
+    /// バリアントごとの表現を確かめるテストはこちらを使う（Box の 3 種別は
+    /// [`path_text`] を直に呼んで確かめる）。
+    fn item_text(vpath: &VirtualPath, is_dir: bool) -> String {
+        path_text(vpath, is_dir, None)
+    }
+
     #[test]
     fn local_paths_stay_native() {
         // Explorer / コマンドラインへ貼る用途が主なので `file://` 化しない。
         assert_eq!(
-            path_text(
+            item_text(
                 &VirtualPath::Physical(PathBuf::from("C:\\dir\\a.txt")),
                 false
             ),
@@ -213,7 +247,7 @@ mod tests {
         );
         // UNC も物理表記のまま。
         assert_eq!(
-            path_text(
+            item_text(
                 &VirtualPath::Physical(PathBuf::from("\\\\srv\\share\\f.txt")),
                 false
             ),
@@ -221,7 +255,7 @@ mod tests {
         );
         // ドライブルートは末尾の `\` を保つ（address_bar_path と違い加工しない）。
         assert_eq!(
-            path_text(&VirtualPath::Physical(PathBuf::from("C:\\")), true),
+            item_text(&VirtualPath::Physical(PathBuf::from("C:\\")), true),
             "C:\\"
         );
     }
@@ -231,7 +265,7 @@ mod tests {
         // `C:\a.zip\dir\f.txt` は実在しないパスになるため、アドレスバーへ貼り戻せる URL を出す。
         let vp = VirtualPath::from_string("archive:///C:/a.zip!/dir/f.txt");
         assert!(matches!(vp, VirtualPath::Archive { .. }), "前提: {:?}", vp);
-        assert_eq!(path_text(&vp, false), "archive:///C:/a.zip!/dir/f.txt");
+        assert_eq!(item_text(&vp, false), "archive:///C:/a.zip!/dir/f.txt");
     }
 
     #[test]
@@ -245,7 +279,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            path_text(&vp, false),
+            item_text(&vp, false),
             "https://drive.google.com/open?id=0B2y"
         );
         // ルートは ID を持たないのでマイドライブの固定 URL。
@@ -253,7 +287,7 @@ mod tests {
             segments: vec![("root".into(), "Google Drive".into())],
         };
         assert_eq!(
-            path_text(&root, true),
+            item_text(&root, true),
             "https://drive.google.com/drive/my-drive"
         );
     }
@@ -267,13 +301,73 @@ mod tests {
                 ("123".into(), "memo.txt".into()),
             ],
         };
-        assert_eq!(path_text(&vp, false), "https://app.box.com/file/123");
-        assert_eq!(path_text(&vp, true), "https://app.box.com/folder/123");
+        assert_eq!(item_text(&vp, false), "https://app.box.com/file/123");
+        assert_eq!(item_text(&vp, true), "https://app.box.com/folder/123");
         // ルート（ID = 0）は is_dir に依らずフォルダー。
         let root = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
-        assert_eq!(path_text(&root, false), "https://app.box.com/folder/0");
+        assert_eq!(item_text(&root, false), "https://app.box.com/folder/0");
+    }
+
+    /// ブックマーク（`web_link`）は 3 つ目の経路（#1873）。実測 2026-08-26（#1859）:
+    /// `/file/{web_link の id}` は Box 内の 404 で、`/web_link/{id}` は Box 側が参照先へ
+    /// リダイレクトする。
+    #[test]
+    fn box_bookmark_uses_web_link_route() {
+        let vp = VirtualPath::Box {
+            segments: vec![
+                ("0".into(), "Box".into()),
+                ("48284096920".into(), "Folder1 へのリンク".into()),
+            ],
+        };
+        assert_eq!(
+            path_text(&vp, false, Some(ItemSubkind::Bookmark)),
+            "https://app.box.com/web_link/48284096920"
+        );
+        // 種別が届かなければ従来どおりファイル URL。**この違いが #1873 の症状そのもの**。
+        assert_eq!(
+            path_text(&vp, false, None),
+            "https://app.box.com/file/48284096920"
+        );
+    }
+
+    /// 選択行の射影で細分種別が落ちないこと（#1873）。ここが `None` に潰れると、URL の
+    /// 綴りだけが静かに 404 へ戻る。
+    #[test]
+    fn selected_entry_carries_subkind_from_the_listing() {
+        use crate::domain::file_system::{FileItem, FileType};
+
+        let item = FileItem::new(
+            "Folder1 へのリンク".to_string(),
+            PathBuf::from("box://48284096920"),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+        .with_subkind(Some(ItemSubkind::Bookmark));
+        let selected = SelectedEntry::from_file_item(item);
+        assert_eq!(selected.subkind, Some(ItemSubkind::Bookmark));
+        assert!(!selected.is_dir);
+        assert_eq!(
+            text(&[selected], PathTextKind::Full),
+            "https://app.box.com/web_link/48284096920"
+        );
+
+        // 通常のファイルは種別を持たないまま（退行の見張り）。
+        let plain = FileItem::new(
+            "memo.txt".to_string(),
+            PathBuf::from("box://123"),
+            FileType::File,
+            0,
+            None,
+            0,
+        );
+        assert_eq!(
+            text(&[SelectedEntry::from_file_item(plain)], PathTextKind::Full),
+            "https://app.box.com/file/123"
+        );
     }
 
     #[test]
@@ -283,13 +377,13 @@ mod tests {
             url: "https://contoso-my.sharepoint.com/personal/u/Documents/r.xlsx".into(),
         };
         assert_eq!(
-            path_text(&od, false),
+            item_text(&od, false),
             "https://contoso-my.sharepoint.com/personal/u/Documents/r.xlsx"
         );
         let db = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home/work".into(),
         };
-        assert_eq!(path_text(&db, true), "https://www.dropbox.com/home/work");
+        assert_eq!(item_text(&db, true), "https://www.dropbox.com/home/work");
     }
 
     #[test]
@@ -302,7 +396,7 @@ mod tests {
             path: "/dav/f.txt".into(),
             secure: true,
         };
-        assert_eq!(path_text(&vp, false), "https://example.com:8443/dav/f.txt");
+        assert_eq!(item_text(&vp, false), "https://example.com:8443/dav/f.txt");
         // 既定ポートは省く。
         let default_https = VirtualPath::WebDav {
             host: "example.com".into(),
@@ -312,7 +406,7 @@ mod tests {
             secure: true,
         };
         assert_eq!(
-            path_text(&default_https, false),
+            item_text(&default_https, false),
             "https://example.com/dav/f.txt"
         );
         // 平文は http。
@@ -323,7 +417,7 @@ mod tests {
             path: "/dav/f.txt".into(),
             secure: false,
         };
-        assert_eq!(path_text(&plain, false), "http://example.com/dav/f.txt");
+        assert_eq!(item_text(&plain, false), "http://example.com/dav/f.txt");
         // path はデコード済みなので、URL として壊れないようセグメント単位で再エンコードする。
         let spaced = VirtualPath::WebDav {
             host: "example.com".into(),
@@ -333,7 +427,7 @@ mod tests {
             secure: true,
         };
         assert_eq!(
-            path_text(&spaced, false),
+            item_text(&spaced, false),
             "https://example.com/dav/my%20file.txt"
         );
     }
@@ -348,7 +442,7 @@ mod tests {
             path: "/srv/f.txt".into(),
         };
         assert_eq!(
-            path_text(&vp, false),
+            item_text(&vp, false),
             "sftp://alice@example.com:22/srv/f.txt"
         );
     }
@@ -404,6 +498,7 @@ mod tests {
             },
             name: "memo.txt".into(),
             is_dir: false,
+            subkind: None,
         }];
         assert_eq!(text(&entries, PathTextKind::Name), "memo.txt");
     }
@@ -433,6 +528,7 @@ mod tests {
             },
             name: "memo.txt".into(),
             is_dir: false,
+            subkind: None,
         }];
         assert_eq!(
             text(&entries, PathTextKind::Parent),
@@ -448,6 +544,7 @@ mod tests {
             path: VirtualPath::Physical(PathBuf::from("C:\\")),
             name: "C:\\".into(),
             is_dir: true,
+            subkind: None,
         }];
         assert!(
             VirtualPath::Physical(PathBuf::from("C:\\"))
@@ -467,6 +564,7 @@ mod tests {
             },
             name: "Google Drive".into(),
             is_dir: true,
+            subkind: None,
         }];
         assert!(build_text(&gdrive_root, PathTextKind::Parent).is_none());
 
@@ -476,6 +574,7 @@ mod tests {
             },
             name: "Box".into(),
             is_dir: true,
+            subkind: None,
         }];
         assert!(build_text(&box_root, PathTextKind::Parent).is_none());
 
@@ -485,6 +584,7 @@ mod tests {
             },
             name: "Dropbox".into(),
             is_dir: true,
+            subkind: None,
         }];
         assert!(build_text(&dropbox_root, PathTextKind::Parent).is_none());
     }
@@ -498,6 +598,7 @@ mod tests {
                 path: VirtualPath::Physical(PathBuf::from(pseudo)),
                 name: "セクション".into(),
                 is_dir: true,
+                subkind: None,
             }];
             assert!(
                 build_text(&entries, PathTextKind::Full).is_none(),
@@ -515,6 +616,7 @@ mod tests {
                 path: VirtualPath::Physical(PathBuf::from("C:\\")),
                 name: "C:\\".into(),
                 is_dir: true,
+                subkind: None,
             },
             local("C:\\dir\\a.txt", "a.txt"),
         ];

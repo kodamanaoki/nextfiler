@@ -1253,6 +1253,52 @@ async fn a_web_link_falls_back_to_modified_at() {
     );
 }
 
+/// 一覧が `web_link` に細分種別（[`ItemSubkind::Bookmark`]）を載せて返すこと（#1873）。
+///
+/// **`file_type` は 3 種別とも従来どおり**（folder 以外は `File`）で、追加した軸だけが増える。
+/// この値が presentation まで届かないと、パスコピーが `/file/{web_link の id}`（Box 内の 404）
+/// を出す——#1859 が実行経路だけ直せた理由がここ。
+#[tokio::test]
+async fn list_page_carries_the_web_link_subkind() {
+    use crate::domain::file_system::{FileType, ItemSubkind};
+
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":3,"offset":0,"limit":1000,"entries":[
+                {"type":"file","id":"123","name":"memo.txt"},
+                {"type":"folder","id":"456","name":"Docs"},
+                {"type":"web_link","id":"48284096920","name":"Folder1 へのリンク"}
+            ]}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let (items, _next) = provider
+        .list_page(&http!(client, url), Path::new("0"), None)
+        .await
+        .expect("list_page should succeed");
+
+    let seen: Vec<_> = items
+        .iter()
+        .map(|i| (i.file_type, i.subkind))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        seen,
+        vec![
+            (FileType::File, None),
+            (FileType::Directory, None),
+            (FileType::File, Some(ItemSubkind::Bookmark)),
+        ],
+        "web_link だけが細分種別を持ち、file_type は従来どおりであるべき"
+    );
+}
+
 /// `update_modified_time` は `content_modified_at` を `PUT` し、`box://` を裸 id に正規化する。
 #[tokio::test]
 async fn update_modified_time_puts_content_modified_at() {

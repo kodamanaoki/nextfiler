@@ -90,6 +90,9 @@ impl DropboxEntry {
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,
+            // 細分種別（#1873）は持たない。Dropbox のパスコピーは `VirtualPath` が保持している
+            // webUrl をそのまま出すので、種別で綴りが変わらない。
+            subkind: None,
         }
     }
 }
