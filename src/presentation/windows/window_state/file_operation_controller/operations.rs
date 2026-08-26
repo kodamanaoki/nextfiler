@@ -8246,24 +8246,44 @@ mod copy_path_text_tests {
         );
     }
 
-    /// ツリーの選択は種別を持ち得ない（ノードは常にフォルダー）。
-    #[test]
-    fn tree_selection_has_no_subkind() {
-        let mut state = create_test_state();
-        show_marked_rows(
-            &mut state,
-            vec![
-                box_row("Folder1 へのリンク", "48284096920", FileType::File)
-                    .with_subkind(Some(ItemSubkind::Bookmark)),
-            ],
-        );
-        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    /// ペイン 0 のツリーに Box のノードを 1 つ据えて選択する。
+    fn select_box_tree_node(state: &mut WindowState, id: &str, name: &str) {
+        use crate::presentation::components::specs::TreeViewOperation;
+        use crate::tests::mocks::MockTreeView;
 
-        assert!(
-            FileOperationController::selected_path_entries(&state)
-                .iter()
-                .all(|e| e.subkind.is_none() && e.is_dir),
-            "ツリー側のエントリは常にフォルダーで細分種別を持たないべき"
+        let vpath = VirtualPath::from_string(&format!("box://{id}"));
+        let item = FileItem::new(
+            name.to_string(),
+            vpath.to_path_buf(),
+            FileType::Directory,
+            0,
+            None,
+            0,
         );
+        let tv = MockTreeView::new(vec![item]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state.ui.tree_view_state.item_map.insert(0, vpath);
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+    }
+
+    /// ツリーのノードは常にフォルダーで、細分種別を持ち得ない。
+    ///
+    /// **実際にノードを選ばせる**——選択を空のままにすると「対象が 0 件だから何も言えない」
+    /// で通ってしまい、ツリー側に誤った種別を書く実装でも緑になる（#1274 と同じ罠）。
+    ///
+    /// 出来上がりのテキストは見ない。ツリーが渡すパスは `VirtualPath::to_path_buf()` の
+    /// **ロッシー形**で、フラット id のクラウド（Google Drive / Box）では裸の id に潰れる
+    /// ため、この経路のパスコピーは URL にならない——#1873 とは別口の既存の穴なので、
+    /// 壊れた綴りをここで契約として固定はしない（#1794 の前例）。
+    #[test]
+    fn a_tree_node_carries_no_subkind() {
+        let mut state = create_test_state();
+        select_box_tree_node(&mut state, "394572347602", "Folder1");
+
+        let entries = FileOperationController::selected_path_entries(&state);
+        assert_eq!(entries.len(), 1, "ツリーの選択ノードが対象になるべき");
+        assert_eq!(entries[0].subkind, None);
+        assert!(entries[0].is_dir);
     }
 }
