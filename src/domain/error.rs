@@ -379,6 +379,11 @@ pub enum AppError {
     /// クロス FS コピー・外部への D&D／貼り付け・ハッシュ検証・ファイル分割・重複走査が
     /// そのまま `open_read` を通る。
     ///
+    /// **止まるのは「Drive の外へ持ち出す」操作だけ。** 同じアカウント内のコピー・移動・改名は
+    /// サーバーサイドの API（`files.copy` / `addParents` の PATCH）で成立し、本体バイトを
+    /// 読まないのでここへ来ない。文言もそう書くこと——「コピーできません」と言い切ると、
+    /// Drive 内のフォルダー間で動かせないという**事実と違うこと**を伝える。
+    ///
     /// **[`AppError::GoogleDriveError`] と分けるのは、利用者の次の一手が違うから。** Drive は
     /// この拒否を 403 で返す（実測 2026-08-26: `reason: fileNotDownloadable`）が、
     /// [`AppError::AuthorizationScopeInsufficient`] も 403 で、生 JSON のまま出すと
