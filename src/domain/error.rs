@@ -392,8 +392,20 @@ pub enum AppError {
     /// 出し方は**モーダル**（`Blocking`）。理由は
     /// [`severity`](Self::severity) の test（`google_drive_not_downloadable_is_blocking_…`）に
     /// 実測ごと書いてある。
-    #[error("Google Drive item has no binary content to download")]
-    GoogleDriveNotDownloadable,
+    ///
+    /// `0` は**利用者へ示す項目の名前**（PR#1876 レビュー P2）。名前が要るのは、この文言が
+    /// 「その項目をブラウザーで開いて書き出せ」と指示するものだから——フォルダー配下や複数
+    /// 選択でネイティブ形式に当たると、**どれを書き出せばいいのか分からない**まま止まる。
+    ///
+    /// **`None` は「名前を解決できなかった」。** Drive の FS 境界パスは `gdrive://{id}` の
+    /// 不透明 id なので、名前は別に引くしかない（[`check_drive_response`] は id を知らない
+    /// ので `None` で組み、名前を引ける `open_read` が入れ替える）。**id を埋めて代用しない**
+    /// ——`1a2B3c…` を見せるのは利用者にとって雑音でしかない（#1427 と同じ理由）ので、
+    /// 引けなかったときは名前に触れない文言へ倒す。
+    ///
+    /// [`check_drive_response`]: crate::infrastructure::google_drive_filesystem::provider::check_drive_response
+    #[error("Google Drive item has no binary content to download: {0:?}")]
+    GoogleDriveNotDownloadable(Option<String>),
     #[error("Dropbox error: {0}")]
     DropboxError(String),
     #[error("Box error: {0}")]
@@ -640,7 +652,10 @@ impl AppError {
             AppError::SharePointError(_) => "error-sharepoint",
             AppError::OneDriveError(_) => "error-onedrive",
             AppError::GoogleDriveError(_) => "error-google-drive",
-            AppError::GoogleDriveNotDownloadable => "error-google-drive-not-downloadable",
+            AppError::GoogleDriveNotDownloadable(name) => match name {
+                Some(_) => "error-google-drive-not-downloadable-named",
+                None => "error-google-drive-not-downloadable",
+            },
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
@@ -722,7 +737,10 @@ impl AppError {
             AppError::SharePointError(m) => vec![("message", m.clone().into())],
             AppError::OneDriveError(m) => vec![("message", m.clone().into())],
             AppError::GoogleDriveError(m) => vec![("message", m.clone().into())],
-            AppError::GoogleDriveNotDownloadable => vec![],
+            AppError::GoogleDriveNotDownloadable(name) => match name {
+                Some(n) => vec![("name", n.clone().into())],
+                None => vec![],
+            },
             AppError::DropboxError(m) => vec![("message", m.clone().into())],
             AppError::BoxError(m) => vec![("message", m.clone().into())],
             AppError::Unsupported => vec![],
@@ -891,9 +909,32 @@ mod tests {
     #[test]
     fn google_drive_not_downloadable_is_blocking_because_the_hint_must_be_readable() {
         assert_eq!(
-            AppError::GoogleDriveNotDownloadable.severity(),
+            AppError::GoogleDriveNotDownloadable(Some("doc".into())).severity(),
             ErrorSeverity::Blocking
         );
+        assert_eq!(
+            AppError::GoogleDriveNotDownloadable(None).severity(),
+            ErrorSeverity::Blocking
+        );
+    }
+
+    /// 名前が在るかどうかで**文言そのものを切り替える**（PR#1876 レビュー P2）。
+    ///
+    /// 名前を差し込む口を 1 つ用意して空文字を流す形にはしない——「「」はダウンロード
+    /// できません」という壊れた文が出る。引けなかったときは名前に触れない文言へ倒すので、
+    /// キーごと分ける。
+    #[test]
+    fn google_drive_not_downloadable_names_the_item_when_it_is_known() {
+        let named = AppError::GoogleDriveNotDownloadable(Some("EU5".into()));
+        assert_eq!(
+            named.message_key(),
+            "error-google-drive-not-downloadable-named"
+        );
+        assert_eq!(named.message_args(), vec![("name", "EU5".into())]);
+
+        let unnamed = AppError::GoogleDriveNotDownloadable(None);
+        assert_eq!(unnamed.message_key(), "error-google-drive-not-downloadable");
+        assert!(unnamed.message_args().is_empty());
     }
 
     /// 転送できなかった項目の通知も**モーダル**（#1720）。

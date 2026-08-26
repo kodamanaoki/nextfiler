@@ -84,8 +84,10 @@ pub(crate) async fn check_drive_response(
         //
         // **上のスコープ不足と同じ 403 なのが本題。** 生 JSON のまま出すと、直前の分岐が
         // 示唆する「再ログインすれば直る」に読めてしまい、何度ログインし直しても直らない。
+        // 名前は `None` で組む。ここは `context` しか持たず**どの id の話か知らない**ので、
+        // 名前を引ける [`super::reader::open_read`] が入れ替える（PR#1876 レビュー P2）。
         if status.as_u16() == 403 && body.contains("fileNotDownloadable") {
-            return AppError::GoogleDriveNotDownloadable;
+            return AppError::GoogleDriveNotDownloadable(None);
         }
         AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body))
     })
@@ -179,11 +181,26 @@ async fn fetch_drive_file(
 /// 同じ id で引き直して同じ結果を得る——**列挙なら空のまま 1 往復、読み取りなら同じ失敗**を
 /// 繰り返すだけになる。
 pub(crate) async fn shortcut_target(http: &CloudHttp<'_>, file_id: &str) -> Option<String> {
-    fetch_drive_file(http, file_id, SHORTCUT_FIELDS)
-        .await
-        .ok()
-        .and_then(|f| f.shortcut_target_id().map(str::to_owned))
-        .filter(|target| target != file_id)
+    let file = probe_item(http, file_id).await?;
+    shortcut_target_of(&file, file_id).map(str::to_owned)
+}
+
+/// 失敗した後に 1 本だけ引く探索（#1869）。応答をそのまま返す。
+///
+/// **[`shortcut_target`] と分けてあるのは、`open_read` が同じ 1 本から「参照先」と「名前」の
+/// 両方を要るため**（PR#1876 レビュー P2）。`SHORTCUT_FIELDS` は元から `name` を含んでいる
+/// ので、名前のために往復を足す必要は無い——足すと、ショートカットでもない項目が落ちるたびに
+/// 2 本飛ぶ。
+pub(crate) async fn probe_item(http: &CloudHttp<'_>, file_id: &str) -> Option<DriveFile> {
+    fetch_drive_file(http, file_id, SHORTCUT_FIELDS).await.ok()
+}
+
+/// 探索の応答から参照先 id を決める（#1869）。**自分自身を指す応答はここで落とす。**
+///
+/// 規則を関数 1 つに閉じてあるのは、`list_page` と `open_read` が別々に書くと**同じ答えを
+/// 返す 2 つ目の綴り**になり、片方を壊しても出力が変わらないため（#1842）。
+pub(crate) fn shortcut_target_of<'a>(file: &'a DriveFile, requested_id: &str) -> Option<&'a str> {
+    file.shortcut_target_id().filter(|t| *t != requested_id)
 }
 
 /// 継続カーソルに、そのページを取った親 id を綴じ込む（#1869。[`CURSOR_SEP`]）。

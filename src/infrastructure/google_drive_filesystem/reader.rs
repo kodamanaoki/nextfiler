@@ -1,4 +1,4 @@
-use super::provider::{check_drive_response, extract_file_id, shortcut_target};
+use super::provider::{check_drive_response, extract_file_id, probe_item, shortcut_target_of};
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
@@ -32,15 +32,52 @@ use std::path::Path;
 /// ショートカットでなければ**最初の失敗をそのまま返す**。診断を「参照先を引けなかった」に
 /// すり替えない。ネイティブ形式もこの腕を通る——`?alt=media` の 403 は同じでも、
 /// `shortcutDetails` を持たないので参照先は `None` になり、#1868 の診断がそのまま残る。
+///
+/// # 名前はその 1 本に相乗りさせる（PR#1876 レビュー P2）
+///
+/// `GoogleDriveNotDownloadable` の文言は「その項目をブラウザーで開いて書き出せ」と指示する
+/// ものなので、名前が無いとフォルダー配下や複数選択で**どれを書き出せばいいのか分からない**
+/// まま止まる。Drive の FS 境界パスは `gdrive://{id}` の不透明 id で名前を含まず、呼び出し側
+/// （`cross_fs_copy_items`）が持つ `FileItem.name` は `open_read(&src_path)?` で捨てられるため、
+/// **名前を引けるのはこの層だけ**。
+///
+/// ただし専用の往復は足さない——上の探索が要求する `SHORTCUT_FIELDS` は元から `name` を
+/// 含んでいるので、**同じ 1 本の応答から「参照先」と「名前」の両方**を取る。結果、`open_read`
+/// が使う往復は #1869 の時点から 1 本も増えていない。
+///
+/// 名前を引けなければ `None` のまま**名前に触れない文言**へ倒す。id で代用しないのは
+/// `1a2B3c…` が利用者にとって雑音でしかないから（#1427）。
+///
+/// 参照先で引き直した失敗にも**探索した項目（＝利用者が一覧で選んだショートカット）の名前**を
+/// 添える。参照先の名前ではないのは、選んだ行に出ている綴りのほうが利用者にとって同定しやすい
+/// ため。
 pub fn open_read(http: &CloudHttp<'_>, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
     let file_id = extract_file_id(path);
     let first_error = match download(http, &file_id) {
         Ok(reader) => return Ok(reader),
         Err(e) => e,
     };
-    match block_on_async(shortcut_target(http, &file_id)) {
-        Ok(Some(target)) => download(http, &target),
-        _ => Err(first_error),
+    let probe = match block_on_async(probe_item(http, &file_id)) {
+        Ok(probe) => probe,
+        Err(_) => None,
+    };
+    let name = probe.as_ref().map(|file| file.name.clone());
+    match probe
+        .as_ref()
+        .and_then(|file| shortcut_target_of(file, &file_id))
+    {
+        Some(target) => download(http, target).map_err(|e| with_name(e, name)),
+        None => Err(with_name(first_error, name)),
+    }
+}
+
+/// `GoogleDriveNotDownloadable` にだけ名前を入れる（PR#1876 レビュー P2）。
+///
+/// 他のエラーには触らない。名前は「あると助かる」ものであって、失敗の理由そのものではない。
+fn with_name(err: AppError, name: Option<String>) -> AppError {
+    match err {
+        AppError::GoogleDriveNotDownloadable(_) => AppError::GoogleDriveNotDownloadable(name),
+        other => other,
     }
 }
 
