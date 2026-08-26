@@ -602,6 +602,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             cancel: cancellation_token,
             reproduced: Vec::new(),
             dir_times: Vec::new(),
+            visited: Vec::new(),
         };
         let result = async {
             for (i, src) in srcs.iter().enumerate() {
@@ -735,6 +736,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         // `copy_all` のループ頭、再帰は下の子ループ。冒頭にもう 1 つ置くと、どの変異でも落ちない
         // 腕が増えるだけになる（実際に `if false &&` へ変異させて全テストが緑のままなのを確認した）。
         // 器を作った**後**の窓は `list_all_on` がページ境界で見る（レビュー P2）。
+        ctx.visited.push(src.to_path_buf());
         let created = self
             .provider
             .create_dir(ctx.http, dest_parent, dir_name)
@@ -758,6 +760,17 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 continue;
             }
             if child.is_dir() {
+                // 自分の祖先へ降りようとしていたら飛ばす（#1869）。フォルダーへの
+                // ショートカットは参照先の子を返すので、A の中の「A へのショートカット」に
+                // 降りると**Drive に無限にフォルダーを作り続ける**。器は既に作ってあるので、
+                // 循環の入口はショートカット 1 つぶんの空フォルダーとして残る。
+                if ctx
+                    .visited
+                    .iter()
+                    .any(|seen| self.provider.is_same_item(seen, &child.path))
+                {
+                    continue;
+                }
                 Box::pin(self.copy_tree(
                     ctx,
                     &child.path,
@@ -781,6 +794,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 .await?;
             ctx.progress.advance(&child.name);
         }
+        ctx.visited.pop();
         Ok(())
     }
 
@@ -1255,6 +1269,22 @@ struct CopyCtx<'a> {
     /// [`NativeCopyOutcome::reproduced_dir_times`]:
     ///     crate::domain::file_system::NativeCopyOutcome::reproduced_dir_times
     dir_times: Vec<(PathBuf, SystemTime)>,
+    /// **今降りている経路の祖先**（[`RestCloudFileSystem::copy_tree`] の循環ガード、#1869）。
+    ///
+    /// [`reproduced`](Self::reproduced) では足りない。あちらに載るのは*この操作が作った*実体
+    /// だけで、**元から在る循環**——フォルダー A の中に A を指すショートカットが在る形——は
+    /// 1 件も一致しない。フラット id 系は包含関係を持てないので、S3 のように「宛先が出所の
+    /// 配下か」を入口で弾くこともできない（#1844）。そこで祖先を控えて、**自分の祖先へ
+    /// 降りようとしたら**飛ばす。
+    ///
+    /// **降り終えたら降ろす**（スタック）。「この操作で一度でも降りた場所」を積みっぱなしに
+    /// すると、循環でない枝まで飛ばす——A の下に Z（さらに下に Y）と Z へのショートカットが
+    /// 在るとき、ショートカット側を降りたときに Y が既に載っていて**中身が丸ごと欠ける**。
+    /// 飛ばした結果は「コピーされなかった」だけで**エラーにならない**ので、静かに欠ける。
+    ///
+    /// 途中で `?` を返す腕は降ろさない。そこから先はこの操作自体が終わる（`copy_all` の
+    /// ループも `?` で抜ける）ので、控えが残っていても誰も見ない。
+    visited: Vec<PathBuf>,
 }
 
 impl CopyProgress<'_> {
@@ -1653,6 +1683,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 reproduced: Vec::new(),
                 // 複製は `preserve_dir_timestamps`（#1486）の対象外——採っても渡す先が無い。
                 dir_times: Vec::new(),
+                visited: Vec::new(),
             };
             self.copy_item(&mut ctx, src, parent, Some(new_name), new_name)
                 .await

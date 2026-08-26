@@ -56,8 +56,11 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "root",
         write_parent_id: "PARENT_ID",
         list: ListPageFixture {
-            // `createdTime` を要求していることまで URL で縛る（#1748）。
-            url_pattern: r"^/files\?q=.*createdTime",
+            // `createdTime`（#1748）と `shortcutDetails`（#1869）を要求していることまで
+            // URL で縛る。**一覧で要求していないと、フォルダーへのショートカットを
+            // フォルダーとして並べる材料がそもそも届かない**——応答の側だけを見ていると、
+            // モックが勝手に載せてくれるので気付けない。
+            url_pattern: r"^/files\?q=.*createdTime.*shortcutDetails",
             body: r#"{"files":[
                 {"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder"},
                 {"id":"22","name":"memo.txt","mimeType":"text/plain","size":"42","modifiedTime":"2024-01-02T03:04:05Z","createdTime":"2023-11-05T09:02:03Z"}
@@ -101,6 +104,10 @@ async fn google_drive_satisfies_the_rest_cloud_provider_api_contract() {
 // ─── 読み取り（provider レベル）─────────────────────────────────────────────────
 
 /// まだ続きがある場合、`list_page` は `nextPageToken` を継続カーソルとして返す。
+///
+/// カーソルには**そのページを取った親 id** が綴じ込まれる（#1869）。ショートカットの下を
+/// 列挙しているとき、2 ページ目の `q` を参照先の id で組み直すために要る。共通層は
+/// この値を素通しするだけなので、綴りは `list_page` の中だけで閉じている。
 #[tokio::test]
 async fn test_list_page_returns_next_page_token() {
     let mut server = Server::new_async().await;
@@ -123,7 +130,7 @@ async fn test_list_page_returns_next_page_token() {
 
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "a");
-    assert_eq!(next, Some("TOKEN2".to_string()));
+    assert_eq!(next, Some("root\u{1}TOKEN2".to_string()));
 }
 
 /// 403 + reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT は生 JSON ではなく
@@ -2644,4 +2651,713 @@ fn drive_literals_escape_backslashes_before_quotes() {
     assert_eq!(escape_drive_literal(r"a\b"), r"a\\b");
     // 両方入っている場合が本番。`a\'b` になれば正しく、`a\\'b` ならリテラルが閉じる。
     assert_eq!(escape_drive_literal(r"a\'b"), r"a\\\'b");
+}
+
+// ─── ショートカット（#1869）────────────────────────────────────────────────────
+//
+// Drive のショートカット（`application/vnd.google-apps.shortcut`）は**本体バイトも子も
+// 持たない**項目で、`shortcutDetails` が参照先を指す。同一性はショートカット自身に残す
+// （改名・削除・移動はショートカットに効く）まま、**種別と通行だけ**参照先へ寄せる。
+//
+// ここの JSON はモックが返す綴りなので、**実 API がこの形で返すことの根拠にはならない**
+// （#1778）。実アカウントでの確認は Issue の実機検証で行う。
+
+/// ショートカットの JSON 本文。`target_mime` が `None` なら**参照先が辿れない**
+/// （削除済み／権限が無い）ときの形——Drive はフィールドごと落とす。
+fn gd_shortcut(id: &str, name: &str, target_id: &str, target_mime: Option<&str>) -> String {
+    let mime = match target_mime {
+        Some(m) => format!(r#","targetMimeType":"{m}""#),
+        None => String::new(),
+    };
+    format!(
+        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.shortcut",
+            "shortcutDetails":{{"targetId":"{target_id}"{mime}}}}}"#
+    )
+}
+
+/// ショートカットかどうかを確かめる 1 往復（`files.get`）。`body` を返す。
+///
+/// **`fields` に `shortcutDetails` を要求していることまで URL で縛る。** モックは自分が
+/// 書いた JSON を返すので、要求していなくても本文には参照先が載る——綴りを落とす変異が
+/// 応答の側だけを見るテストでは素通りする（#1778）。
+fn gd_shortcut_probe(server: &mut Server, id: &str, body: &str) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            Matcher::Regex(format!(r"^/files/{id}\?fields=.*shortcutDetails")),
+        )
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(body)
+        .expect(1)
+        .create()
+}
+
+/// **フォルダーへのショートカットはフォルダーとして並ぶ**（#1869）。
+///
+/// 種別は `mimeType`（＝`…apps.shortcut`）ではなく `shortcutDetails.targetMimeType` で決まる。
+/// これが直らないと、一覧でファイルに見えて開いても降りられない。
+#[tokio::test]
+async fn list_page_types_a_folder_shortcut_as_a_directory() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27root%27".to_string()))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"files":[{}]}}"#,
+            gd_shortcut(
+                "SC1",
+                "docs へのショートカット",
+                "T1",
+                Some("application/vnd.google-apps.folder")
+            )
+        ))
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].file_type, FileType::Directory);
+    // **同一性はショートカット自身**——改名・削除・移動が参照先へ効いてしまうと、
+    // ショートカットを消したつもりで本体が消える。
+    assert_eq!(items[0].path, PathBuf::from("gdrive://SC1"));
+}
+
+/// ファイルへのショートカットはファイルのまま。種別を参照先から採ることが
+/// 「何でもフォルダーにする」ではないことを、フォルダー側と対で縛る。
+#[tokio::test]
+async fn list_page_types_a_file_shortcut_as_a_file() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27root%27".to_string()))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"files":[{}]}}"#,
+            gd_shortcut(
+                "SC2",
+                "memo.txt へのショートカット",
+                "T2",
+                Some("text/plain")
+            )
+        ))
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items[0].file_type, FileType::File);
+    assert_eq!(items[0].path, PathBuf::from("gdrive://SC2"));
+}
+
+/// **参照先が辿れないショートカットはファイルとして並ぶ**（#1869）。
+///
+/// 削除済み・権限が無いと `targetMimeType` はフィールドごと落ちるので、種別は自分の mime
+/// （＝ショートカット）へ戻る。ここでフォルダーに倒すと、開いて空のフォルダーが出る——
+/// 「壊れたリンク」ではなく「空のフォルダー」に見えるぶん、症状としては悪化する。
+#[tokio::test]
+async fn list_page_types_a_broken_shortcut_as_a_file() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27root%27".to_string()))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"files":[{}]}}"#,
+            gd_shortcut("SC3", "消えた先", "GONE", None)
+        ))
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items[0].file_type, FileType::File);
+}
+
+/// **フォルダーへのショートカットの下へ降りると参照先の子が並ぶ**（#1869）。
+///
+/// ショートカットの id を親にした `q` は 200 + 空リストを返す（エラーにならない）ので、
+/// 空だったときだけ 1 回引いて確かめ、ショートカットなら参照先で引き直す。
+/// **参照先の列挙に `.expect(1)` を置くのが要点**——引き直しをしない実装は
+/// 「空のフォルダー」を返して素通りしてしまう。
+#[tokio::test]
+async fn list_page_follows_a_folder_shortcut_to_its_target() {
+    let mut server = Server::new_async().await;
+    let empty = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27SC1%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "SC1",
+        &gd_shortcut(
+            "SC1",
+            "docs へのショートカット",
+            "T1",
+            Some("application/vnd.google-apps.folder"),
+        ),
+    );
+    let target = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27T1%27".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"31","name":"deep.txt","mimeType":"text/plain","size":"3"}]}"#,
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, next) = provider
+        .list_page(&http!(client, url), Path::new("gdrive://SC1"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "deep.txt");
+    assert_eq!(next, None);
+    empty.assert_async().await;
+    probe.assert_async().await;
+    target.assert_async().await;
+}
+
+/// 本当に空のフォルダーは、確かめの 1 往復を払ったうえで**空のまま**返る。
+///
+/// 引き直しの列挙に `.expect(0)` を置く——ショートカットでない親まで引き直す実装は、
+/// 上の `list_page_follows_a_folder_shortcut_to_its_target` だけでは緑になる。
+#[tokio::test]
+async fn list_page_keeps_an_empty_folder_empty() {
+    let mut server = Server::new_async().await;
+    let empty = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27EMPTY%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "EMPTY",
+        r#"{"id":"EMPTY","name":"empty","mimeType":"application/vnd.google-apps.folder"}"#,
+    );
+    // 別の親で引き直す実装は、モックに無い URL を撃って 501 になり `Err` で落ちる。
+    // 同じ親で引き直す実装は、下の `empty.assert()`（`expect(1)`）が捕まえる。
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("gdrive://EMPTY"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert!(items.is_empty());
+    empty.assert_async().await;
+    probe.assert_async().await;
+}
+
+/// **中身のあるフォルダーでは往復が 1 つも増えない**（#1869）。
+///
+/// 確かめを無条件に撃つ実装——「先にショートカットか引く」形——は、通常の一覧すべてに
+/// 1 往復を足す。`.expect(0)` はその形を落とすためにある。
+#[tokio::test]
+async fn list_page_does_not_probe_when_the_folder_has_children() {
+    let mut server = Server::new_async().await;
+    let _listing = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27root%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#)
+        .create_async()
+        .await;
+    let probe = server
+        .mock("GET", Matcher::Regex(r"^/files/root\?fields=".to_string()))
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items.len(), 1);
+    probe.assert_async().await;
+}
+
+/// 継続ページ（`cursor` が在る）が空でも確かめない（#1869）。
+///
+/// 継続トークンが返っている時点で 1 ページ目は空でなかった＝ショートカットではないと
+/// 確定している。ここを見落とすと、**ページングの最後の 1 往復ごとに**確かめが増える。
+#[tokio::test]
+async fn list_page_does_not_probe_on_a_continuation_page() {
+    let mut server = Server::new_async().await;
+    let _listing = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*pageToken=P2".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create_async()
+        .await;
+    let probe = server
+        .mock("GET", Matcher::Regex(r"^/files/SC1\?fields=".to_string()))
+        .expect(0)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(
+            &http!(client, url),
+            Path::new("gdrive://SC1"),
+            Some("P2".to_string()),
+        )
+        .await
+        .expect("list_page should succeed");
+
+    assert!(items.is_empty());
+    probe.assert_async().await;
+}
+
+/// **ファイルへのショートカットは参照先の本体を読む**（#1869）。
+///
+/// ショートカットの id への `alt=media` は本体を持たないので失敗する。失敗したときだけ
+/// 参照先を引いて 1 度だけ引き直す。
+#[test]
+fn open_read_falls_back_to_the_shortcut_target() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let failed = server
+        .mock("GET", Matcher::Regex(r"^/files/SC2\?alt=media".to_string()))
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"message":"fileNotDownloadable"}}"#)
+        .expect(1)
+        .create();
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "SC2",
+        &gd_shortcut(
+            "SC2",
+            "memo.txt へのショートカット",
+            "T2",
+            Some("text/plain"),
+        ),
+    );
+    let target = server
+        .mock("GET", Matcher::Regex(r"^/files/T2\?alt=media".to_string()))
+        .with_status(200)
+        .with_body("hello target")
+        .expect(1)
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let mut reader = provider
+        .open_read(&http!(client, url), Path::new("gdrive://SC2"))
+        .expect("open_read should follow the shortcut");
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
+
+    assert_eq!(buf, "hello target");
+    failed.assert();
+    probe.assert();
+    target.assert();
+}
+
+/// ショートカットでなければ**最初の失敗をそのまま返す**（#1869）。
+///
+/// 参照先を引けなかったことを理由に別のエラーへすり替えると、ふつうのファイルが読めない
+/// ときの診断が消える。
+#[test]
+fn open_read_keeps_the_original_error_for_a_plain_file() {
+    let mut server = Server::new();
+    let _failed = server
+        .mock("GET", Matcher::Regex(r"^/files/X9\?alt=media".to_string()))
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"message":"insufficientPermissions"}}"#)
+        .create();
+    let _probe = gd_shortcut_probe(
+        &mut server,
+        "X9",
+        r#"{"id":"X9","name":"a.txt","mimeType":"text/plain"}"#,
+    );
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    // `Box<dyn Read + Send>` は `Debug` を持たないので `expect_err` は使えない。
+    let Err(err) = provider.open_read(&http!(client, url), Path::new("gdrive://X9")) else {
+        panic!("a plain unreadable file should stay an error");
+    };
+
+    match err {
+        AppError::GoogleDriveError(msg) => {
+            assert!(
+                msg.contains("insufficientPermissions"),
+                "最初の失敗が残っていない: {msg}"
+            );
+        }
+        other => panic!("expected GoogleDriveError, got {other:?}"),
+    }
+}
+
+/// **読めたファイルでは確かめを撃たない**（#1869）。往復ゼロを `.expect(0)` で固定する。
+#[test]
+fn open_read_does_not_probe_on_success() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let _ok = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC\?alt=media".to_string()))
+        .with_status(200)
+        .with_body("hello drive")
+        .create();
+    let probe = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC\?fields=".to_string()))
+        .expect(0)
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let mut reader = provider
+        .open_read(&http!(client, url), Path::new("gdrive://ABC"))
+        .expect("open_read should succeed");
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
+
+    assert_eq!(buf, "hello drive");
+    probe.assert();
+}
+
+/// **自分自身を指す応答では引き直さない**（#1869）。
+///
+/// Drive がこう返すことは無いはずだが、通すと同じ id で引き直して同じ空のページを得る
+/// ——1 往復ぶん無駄になる。列挙の `.expect(1)` がその往復を数えている。
+#[tokio::test]
+async fn list_page_ignores_a_self_referential_shortcut() {
+    let mut server = Server::new_async().await;
+    let empty = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27SELF%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let _probe = gd_shortcut_probe(
+        &mut server,
+        "SELF",
+        &gd_shortcut(
+            "SELF",
+            "自分",
+            "SELF",
+            Some("application/vnd.google-apps.folder"),
+        ),
+    );
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("gdrive://SELF"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert!(items.is_empty());
+    empty.assert_async().await;
+}
+
+/// **フォルダーの中の「そのフォルダーへのショートカット」でコピーが止まる**（#1869）。
+///
+/// 種別を参照先から採ると、ショートカットは `is_dir()` が真になり階層再現コピーが降りる
+/// ——参照先が祖先だと、**Drive に無限にフォルダーを作り続ける**。`ctx.reproduced`
+/// （#1844）はこの操作が作った器しか見ないので、**元から在る循環**には 1 件も一致しない。
+///
+/// 器の作成に `.expect(1)` を置くのが要点——止まらない実装はここが何度も呼ばれる。
+/// 循環の入口（ショートカット）ぶんの器は作られたまま残るので、そちらは 1 回。
+#[test]
+fn copy_items_stops_at_a_shortcut_that_points_back_to_an_ancestor() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .expect(1)
+        .create();
+
+    let root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    let loop_dir = gd_create_dir(&mut server, "docs へのショートカット", "200", "201");
+    // 出所の中身: 自分自身（id=10）を指すショートカット 1 つ。
+    // **2 回引かれる**——1 回目は出所の列挙、2 回目はショートカットの参照先としての列挙。
+    let list_root = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%2710%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"files":[{}]}}"#,
+            gd_shortcut(
+                "SC1",
+                "docs へのショートカット",
+                "10",
+                Some("application/vnd.google-apps.folder")
+            )
+        ))
+        .expect(2)
+        .create();
+    // ショートカットへ降りると空 → 確かめ → 参照先（＝10）の列挙。同じ中身が返る。
+    let _empty = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27SC1%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    let _shortcut_probe = server
+        .mock("GET", Matcher::Regex(r"^/files/SC1\?fields=".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(gd_shortcut(
+            "SC1",
+            "docs へのショートカット",
+            "10",
+            Some("application/vnd.google-apps.folder"),
+        ))
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["docs".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should finish instead of looping forever");
+
+    root.assert();
+    loop_dir.assert();
+    list_root.assert();
+}
+
+/// **ショートカットの下の 2 ページ目も参照先の id で引く**（#1869）。
+///
+/// `pageToken` は参照先の `q` に紐づくので、継続要求でショートカット自身の id から `q` を
+/// 組み直すとトークンと問い合わせが食い違う。参照先の子が `pageSize`（1,000）を超えたときだけ
+/// 出るので、1 ページで収まるテストだけでは決して現れない。
+///
+/// 2 ページ目の列挙に `.expect(1)`、確かめ（`files.get`）に `.expect(1)` を置く——継続で
+/// もう一度確かめる実装は往復が増え、ショートカット id で組む実装はこのモックに当たらず
+/// 501 で落ちる。
+#[tokio::test]
+async fn list_page_pages_through_a_shortcut_target() {
+    let mut server = Server::new_async().await;
+    let _empty = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27SC1%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create_async()
+        .await;
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "SC1",
+        &gd_shortcut(
+            "SC1",
+            "docs へのショートカット",
+            "T1",
+            Some("application/vnd.google-apps.folder"),
+        ),
+    );
+    let page1 = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%27T1%27.*orderBy=folder,name$".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"nextPageToken":"P2","files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#,
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let page2 = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%27T1%27.*pageToken=P2".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"2","name":"b","mimeType":"text/plain"}]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (first, cursor) = provider
+        .list_page(&http!(client, url), Path::new("gdrive://SC1"), None)
+        .await
+        .expect("first page should succeed");
+    assert_eq!(first[0].name, "a");
+    let cursor = cursor.expect("参照先に続きが在るのでカーソルが返るべき");
+
+    // 共通層は**同じ親パス**（ショートカット）とカーソルで呼び直す。
+    let (second, next) = provider
+        .list_page(&http!(client, url), Path::new("gdrive://SC1"), Some(cursor))
+        .await
+        .expect("second page should succeed");
+
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].name, "b");
+    assert_eq!(next, None);
+    probe.assert_async().await;
+    page1.assert_async().await;
+    page2.assert_async().await;
+}
+
+/// **循環ガードは兄弟の枝を飛ばさない**（#1869）。
+///
+/// 控えを「この操作で一度でも降りた場所」にすると、A の下に Z（さらに下に Y）と Z への
+/// ショートカットが在るとき、ショートカット側を降りた時点で Y が既に載っていて**中身が
+/// 丸ごと欠ける**——しかも飛ばした結果はエラーにならないので静かに消える。
+///
+/// Y の器の作成に `.expect(2)`（Z' の下と SC' の下）を置くのが要点。
+#[test]
+fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
+    let mut server = Server::new();
+    let _probe = gd_no_conflict(&mut server);
+    let _src = server
+        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+        .with_status(200)
+        .with_body(gd_folder("10", "docs"))
+        .expect(1)
+        .create();
+
+    let _root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
+    // A の下: Z（id=20）と Z を指すショートカット（id=SC1）。
+    let _list_root = gd_children(
+        &mut server,
+        "10",
+        &format!(
+            r#"{{"id":"20","name":"Z","mimeType":"application/vnd.google-apps.folder"}},{}"#,
+            gd_shortcut(
+                "SC1",
+                "Z へのショートカット",
+                "20",
+                Some("application/vnd.google-apps.folder")
+            )
+        ),
+    );
+    // Z の中身: Y（id=30）。Z 経由とショートカット経由で **2 回** 引かれる。
+    let _list_z = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%2720%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(
+            r#"{"files":[{"id":"30","name":"Y","mimeType":"application/vnd.google-apps.folder"}]}"#,
+        )
+        .expect(2)
+        .create();
+    let _list_y = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=%2730%27.*pageSize=1000".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    // Y は空なので確かめが走る（ショートカットではない）。
+    let _y_probe = server
+        .mock("GET", Matcher::Regex(r"^/files/30\?fields=".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"id":"30","name":"Y","mimeType":"application/vnd.google-apps.folder"}"#)
+        .create();
+    let _sc_empty = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=%27SC1%27".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    let _sc_probe = server
+        .mock("GET", Matcher::Regex(r"^/files/SC1\?fields=".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(gd_shortcut(
+            "SC1",
+            "Z へのショートカット",
+            "20",
+            Some("application/vnd.google-apps.folder"),
+        ))
+        .create();
+
+    let _z_dir = gd_create_dir(&mut server, "Z", "200", "201");
+    let _sc_dir = gd_create_dir(&mut server, "Z へのショートカット", "200", "202");
+    // **Y の器は 2 つできる**——Z' の下（201）と SC' の下（202）。
+    let y_dirs = server
+        .mock("POST", "/files")
+        .match_body(Matcher::PartialJson(serde_json::json!({ "name": "Y" })))
+        .with_status(200)
+        .with_body(gd_folder("300", "Y"))
+        .expect(2)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let ui =
+        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
+    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+    let names = vec!["docs".to_string()];
+    fs.copy_items(
+        &[PathBuf::from("gdrive://10")],
+        Some(&names),
+        Path::new("PARENT_ID"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("copy should succeed");
+
+    y_dirs.assert();
 }

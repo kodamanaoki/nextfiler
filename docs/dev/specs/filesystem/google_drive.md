@@ -194,7 +194,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 ```
 
 - クエリ: `'{parent_id}' in parents and trashed = false`
-- `fields`: `id,name,mimeType,size,modifiedTime,createdTime`
+- `fields`: `id,name,mimeType,size,modifiedTime,createdTime,shortcutDetails(targetId,targetMimeType)`
 - `pageSize=1000`（Drive API の上限）
 
 ### 4.2 レスポンスのマッピング
@@ -203,7 +203,8 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | --- | --- | --- |
 | `name` | `name` | ファイル/フォルダー名 |
 | `size` | `size` | バイト数（Google Docs などネイティブ形式は `0`） |
-| `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`、その他 → `File` |
+| `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`、その他 → `File`。**ショートカットでは `shortcutDetails.targetMimeType` を代わりに見る**（4.4, #1869） |
+| `shortcutDetails` | （`file_type` の材料） | ショートカット（`application/vnd.google-apps.shortcut`）の参照先（#1869）。`targetId` / `targetMimeType` を持つ。**その項目がショートカットのときだけ**返り、参照先が削除済み・権限が無いと中のフィールドが落ちる |
 | `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` 変換 |
 | `createdTime` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。`fields` に含めて要求したときだけ返る |
 | `id` | `path` (PathBuf) | `gdrive://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
@@ -215,6 +216,79 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 ### 4.3 ページネーション
 
 `nextPageToken` が返る間はループで追加リクエストを行い、全アイテムを収集してから返す。
+
+### 4.4 ショートカット（#1869）
+
+Drive のショートカット（`application/vnd.google-apps.shortcut`）は**本体バイトも子も持たない**
+項目で、`shortcutDetails` が参照先を指す。Windows の `.lnk` / `.url` を解決する
+`ShortcutResolveJob`（#1054 / #1055 / #1062）は `LinkKind` を**拡張子で**判定するため、
+拡張子を持たないこの種別は経路に乗らない。
+
+**同一性はショートカット自身に残し、種別と通行だけ参照先へ寄せる。**
+
+| 何を | どちらを見るか | なぜ |
+| --- | --- | --- |
+| `FileItem.path` | **ショートカット自身の id** | 改名・削除・移動の対象はショートカット。参照先の id を載せると、ショートカットを消したつもりで本体が消える |
+| `FileItem.file_type` | 参照先の `targetMimeType` | フォルダーへのショートカットをフォルダーとして並べる。往復ゼロ（`files.list` の応答に載る） |
+| 配下の列挙（`list_page`） | 参照先の id | ショートカットの下へ降りられるようにする |
+| 本体の読み取り（`open_read`） | 参照先の id | ショートカットに `alt=media` は成立しない |
+| `browser_url` | **何も変えない**（ショートカット自身） | `webViewLink` はショートカットにも返る（下記の実測）。落ちる先を用意しても到達しない |
+
+参照先が削除済み・権限が無いと `targetMimeType` はフィールドごと落ちるので、種別は自分の
+mime（＝ショートカット）へ戻り、**リンク切れはファイルとして並ぶ**。フォルダーに倒すと
+「空のフォルダー」に見えて、症状としては悪化する。
+
+**サイズは 0 のまま。** `shortcutDetails` は参照先の id と mime しか持たず、参照先のサイズを
+知るには 1 件ごとにもう 1 往復要る。一覧の件数ぶん往復を払う価値は無いと判断した。
+
+#### 実測（2026-08-26・実アカウント）
+
+| 測ったこと | 結果 |
+| --- | --- |
+| `files.list` の `shortcutDetails` | 返る（フォルダーへのショートカットが `<DIR>` として並んだ） |
+| `files.get` の `shortcutDetails` | 返る（`targetId` が取れて引き直しが成立した） |
+| ショートカット id への `?alt=media` | **失敗する**。引き直しを外した対照ビルドでは同じ項目のプレビューが「プレビューを生成できませんでした 0 B」になり、入れた版は参照先の画像を描画した |
+| ショートカットの `webViewLink` | **返る**。値は `https://drive.google.com/file/d/{ショートカットの id}/view?usp=drivesdk` ＝**参照先ではなく自分自身**を指す |
+| 参照先を削除したショートカット | `targetMimeType` が落ち、一覧では「ファイル」として並ぶ |
+
+#### 差し替えの引き金
+
+**やってみて成立しなかったら 1 回だけ参照先を引いてやり直す。** 親がショートカットかどうかは
+id からは分からず、その id を渡してくる側（タブの復元・ピン留め・argv・階層再現コピー）も
+持ち回っていないため、先に確かめる形にすると**通常経路すべてに 1 往復が乗る**。
+
+| 経路 | 引き金 | 増える往復 |
+| --- | --- | --- |
+| `list_page` | 1 ページ目が空（`'{id}' in parents` はショートカットでも 200 + 空リスト） | 空のフォルダーへ入ったときの 1 回 |
+| `open_read` | ダウンロードの失敗（#1864 で応答ヘッダーを見てから戻るようになった） | 読めなかったときの 1 回 |
+
+覚え書き（キャッシュ）は置かない。フォルダーの中身は外から変わる値で、「さっきは空でなかった」
+を根拠にできない。
+
+#### 継続カーソル
+
+`pageToken` は**その `q` に紐づく**ので、ショートカットの下を列挙している 2 ページ目で
+ショートカット自身の id から `q` を組み直すと、トークンと問い合わせが食い違う（参照先の子が
+`pageSize` = 1,000 を超えたときだけ出る）。そこで `list_page` が返す継続カーソルには
+**そのページを実際に取った親 id** を `\u{1}` 区切りで綴じ込む。
+
+カーソルは `list_page` が作って `list_page` が受け取るだけの不透明な値（共通層は素通しする
+だけ）なので、この綴りは provider の中で閉じている。ショートカットのときだけ綴じ込む形には
+せず**常に綴じ込む**——場合分けすると、区切りを含むトークンが来たときに「素のトークン」と
+「綴じ込んだ値」が見分けられなくなる。
+
+#### 循環
+
+種別を参照先から採ると `is_dir()` が真になるので、**フォルダー A の中に A を指すショートカットが
+在る**と階層再現コピー（5.5.1）が無限にフォルダーを作る。`CopyCtx::reproduced` はこの操作が
+作った器しか見ないので、**元から在る循環には 1 件も一致しない**。フラット id 系は包含関係を
+持てず、S3 のように入口で弾くこともできない（#1844）。降りた出所を `CopyCtx::visited` に控えて
+止める。循環の入口ぶんの器（空フォルダー 1 つ）は宛先に残る。
+
+控えは**スタック**（降り終えたら降ろす）。「この操作で一度でも降りた場所」を積みっぱなしに
+すると、循環でない枝まで飛ばす——A の下に Z（さらに下に Y）と Z へのショートカットが在るとき、
+ショートカット側を降りた時点で Y が既に載っていて**中身が丸ごと欠ける**。飛ばした結果は
+エラーにならないので静かに消える。
 
 ---
 
@@ -231,7 +305,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /files?q=...` |
 | 存在確認 | `exists` | ✅ 実装済 | `GET /files/{id}?fields=id` |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
-| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media` |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`（失敗したらショートカットとして参照先で 1 回だけ引き直す。4.4, #1869） |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
@@ -242,7 +316,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ） |
 | タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PATCH /files/{id}` `{ "modifiedTime": ... }`（更新日時のみ。作成/アクセス日時は非対応） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
-| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink` |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink`（ショートカットも同じ。4.4 の実測） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Google Drive にデスクトップ Office 用の直リンクは無い |
 
 ### 5.1.1 ファイルの実行（外部オープン、#858）

@@ -28,6 +28,24 @@ pub struct DriveFile {
     /// ブラウザーで開くための URL（#858）。`fields` に含めて要求したときだけ返る。
     #[serde(rename = "webViewLink", default)]
     pub web_view_link: Option<String>,
+    /// ショートカットの参照先（#1869）。`fields` に含めて要求し、**かつその項目が
+    /// ショートカットのときだけ**返る。
+    #[serde(rename = "shortcutDetails", default)]
+    pub shortcut_details: Option<ShortcutDetails>,
+}
+
+/// ショートカット（`application/vnd.google-apps.shortcut`）の参照先（#1869）。
+///
+/// 中の 2 つが `Option` なのは、**参照先が消えている・権限が無いとフィールドごと落ちる**
+/// ため（#1847 の `web_link` で `content_modified_at` が欠落したのと同じ形）。欠けたときに
+/// 何を答えるかは読む側が決める——[`DriveFile::effective_mime`] は自分の mime へ、
+/// [`DriveFile::shortcut_target_id`] は `None` へ落ちる。
+#[derive(Deserialize, Debug, Clone)]
+pub struct ShortcutDetails {
+    #[serde(rename = "targetId", default)]
+    pub target_id: Option<String>,
+    #[serde(rename = "targetMimeType", default)]
+    pub target_mime_type: Option<String>,
 }
 
 fn deserialize_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -60,8 +78,32 @@ fn parse_drive_time(text: Option<&str>) -> Option<SystemTime> {
 }
 
 impl DriveFile {
+    /// 種別を決める mime。**ショートカットなら参照先のもの**（#1869）。
+    ///
+    /// 判定材料は `shortcutDetails` が在るかどうかだけで、`mimeType` が
+    /// `application/vnd.google-apps.shortcut` かは見ない。Drive はこのフィールドを
+    /// ショートカットにしか付けないので**同じ答えを返す 2 つ目の綴り**になり、片方を壊しても
+    /// 出力が変わらない＝どちらの変異も素通りする（#1842）。規則は 1 本に絞る。
+    ///
+    /// 参照先が消えている・権限が無いと `targetMimeType` は落ちるので、そのときは自分の
+    /// mime（＝ショートカット）に戻る。リンク切れは**ファイルとして並ぶ**——開いても降りられ
+    /// ないのは変わらないが、フォルダーのふりをして「空のフォルダー」に見えるよりは正しい。
+    pub fn effective_mime(&self) -> &str {
+        self.shortcut_details
+            .as_ref()
+            .and_then(|d| d.target_mime_type.as_deref())
+            .unwrap_or(&self.mime_type)
+    }
+
+    /// ショートカットの参照先 id（#1869）。ショートカットでない・参照先が辿れないなら `None`。
+    pub fn shortcut_target_id(&self) -> Option<&str> {
+        self.shortcut_details
+            .as_ref()
+            .and_then(|d| d.target_id.as_deref())
+    }
+
     pub fn to_file_item(&self) -> FileItem {
-        let file_type = if self.mime_type == FOLDER_MIME {
+        let file_type = if self.effective_mime() == FOLDER_MIME {
             FileType::Directory
         } else {
             FileType::File
