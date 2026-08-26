@@ -49,6 +49,17 @@ const FIELDS_WITH_WEB_VIEW_LINK: &str =
     "id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType)";
 /// 1 ページあたりの取得件数（Google Drive の上限）。
 const PAGE_SIZE: u64 = 1000;
+/// 継続カーソルに**その列挙が実際に使った親 id** を綴じ込むための区切り（#1869）。
+///
+/// ショートカットの下を列挙しているとき、`pageToken` は**参照先の `q` に紐づく**。継続要求で
+/// ショートカット自身の id から `q` を組み直すと、トークンと問い合わせが食い違う——参照先の
+/// 子が [`PAGE_SIZE`] を超えたときだけ出る。
+///
+/// カーソルは [`GoogleDriveProvider::list_page`] が作って `list_page` が受け取るだけの
+/// **不透明な値**（共通層は素通しするだけ）なので、ここに載せても外へは出ない。ショートカット
+/// のときだけ綴じ込む形にはせず**常に綴じ込む**——場合分けすると、区切りを含むトークンが
+/// 来たときに「素のトークン」と「綴じ込んだ値」が見分けられなくなる。
+const CURSOR_SEP: char = '\u{1}';
 
 // ─── HTTP ユーティリティ ──────────────────────────────────────────────────────
 
@@ -165,6 +176,11 @@ pub(crate) async fn shortcut_target(http: &CloudHttp<'_>, file_id: &str) -> Opti
         .ok()
         .and_then(|f| f.shortcut_target_id().map(str::to_owned))
         .filter(|target| target != file_id)
+}
+
+/// 継続カーソルに、そのページを取った親 id を綴じ込む（#1869。[`CURSOR_SEP`]）。
+fn encode_cursor(folder_id: &str, next: Option<String>) -> Option<String> {
+    next.map(|token| format!("{folder_id}{CURSOR_SEP}{token}"))
 }
 
 /// フォルダー 1 ページぶんの列挙。`folder_id` は**裸の id**（スキームは剥がしてある）。
@@ -375,16 +391,25 @@ impl CloudProvider for GoogleDriveProvider {
         parent: &'a Path,
         cursor: Option<String>,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
-        let folder_id = extract_file_id(parent);
-        let first_page = cursor.is_none();
-        let (items, next) = list_children_page(http, &folder_id, cursor).await?;
+        let requested = extract_file_id(parent);
+        // 継続なら、1 ページ目が実際に使った親 id をカーソルから取り出す（[`CURSOR_SEP`]）。
+        let (folder_id, token) = match cursor {
+            Some(c) => match c.split_once(CURSOR_SEP) {
+                Some((id, token)) => (id.to_string(), Some(token.to_string())),
+                None => (requested.clone(), Some(c)),
+            },
+            None => (requested, None),
+        };
+        let first_page = token.is_none();
+        let (items, next) = list_children_page(http, &folder_id, token).await?;
         if first_page
             && items.is_empty()
             && let Some(target) = shortcut_target(http, &folder_id).await
         {
-            return list_children_page(http, &target, None).await;
+            let (items, next) = list_children_page(http, &target, None).await?;
+            return Ok((items, encode_cursor(&target, next)));
         }
-        Ok((items, next))
+        Ok((items, encode_cursor(&folder_id, next)))
     }
 
     // ─── サーバーサイド検索（#1301）は引き受けない ──────────────────────
