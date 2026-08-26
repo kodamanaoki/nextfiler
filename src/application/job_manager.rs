@@ -1616,6 +1616,21 @@ fn conflict_info(
     }
 }
 
+/// [`copy_one_item`] が衝突解決まで済ませて決めた「ファイル 1 件の書き込み先」（#1878）。
+///
+/// **決めることと作ることを分ける**ための型。フラット id の FS（Box / Google Drive）は
+/// `open_write` に実 id が要るので書き込み先の実体を先に作らねばならないが、それを
+/// `open_read` より前に置くと、出所を読めなかったときに 0 バイトの器だけが残る。
+/// 決定は上（衝突解決と同じ場所）に置いたまま、実体化だけを `open_read` の後ろへ送る。
+enum PlannedWriteTarget {
+    /// もう指せる宛先。パスベース FS の合成パス、または上書き対象として解決済みの実体
+    /// （＝新しく作るものが無いので、この後で失敗しても器は増えない）。
+    Resolved(PathBuf),
+    /// これから `create_file` して実 id を得る宛先。名前は衝突解決を通した後のもの
+    /// （「両方残す」なら採番済みの別名）。
+    ToCreate(String),
+}
+
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
 ///
 /// 戻り値はその項目の結果種別。配下に**運べなかったもの**——競合スキップされたファイル、または
@@ -1733,7 +1748,8 @@ fn copy_one_item(
             };
 
             // コピー先に同名ファイルが存在する場合はユーザーに確認し、書き込み先を決める。
-            let write_target = if let Some(existing_handle) = existing {
+            // **ここで決めるのは「どこへ書くか」だけで、実体はまだ作らない**（#1878）。
+            let planned_target = if let Some(existing_handle) = existing {
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
                 let info = if conflict.will_ask() {
@@ -1743,7 +1759,7 @@ fn copy_one_item(
                 };
                 match conflict.resolve(&info) {
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
-                    ConflictResolution::Overwrite => existing_handle,
+                    ConflictResolution::Overwrite => PlannedWriteTarget::Resolved(existing_handle),
                     // 既存はそのまま残し、`foo~1.txt` のような別名で新規に書く（#801）。
                     // 名前の生成規則と FS 能力に応じた既存判定は `application::unique_name`
                     // が単一ソースで持つ（フラット ID 系は合成パスの `exists` が常に false に
@@ -1760,9 +1776,9 @@ fn copy_one_item(
                             },
                         );
                         if ctx.w_dest_fs.requires_create_before_write() {
-                            ctx.w_dest_fs.create_file(&current_dest_dir, &unique)?
+                            PlannedWriteTarget::ToCreate(unique)
                         } else {
-                            join_child(&current_dest_dir, &unique)
+                            PlannedWriteTarget::Resolved(join_child(&current_dest_dir, &unique))
                         }
                     }
                     ConflictResolution::Skip => {
@@ -1781,9 +1797,9 @@ fn copy_one_item(
                 }
             } else if ctx.w_dest_fs.requires_create_before_write() {
                 // ID ベース FS は実体を作って実 id を得てから書き込む。
-                ctx.w_dest_fs.create_file(&current_dest_dir, &item.name)?
+                PlannedWriteTarget::ToCreate(item.name.clone())
             } else {
-                target_path.clone()
+                PlannedWriteTarget::Resolved(target_path.clone())
             };
 
             // copy file content (per-file progress)
@@ -1800,6 +1816,24 @@ fn copy_one_item(
             });
 
             let mut reader = ctx.src_fs.open_read(&src_path)?;
+            // **宛先の実体を作るのは `open_read` に成功してから**（#1878）。フラット id 系は
+            // 書き込み先を指すのに実 id が要るので `open_write` より前に作る必要があるが、
+            // それを `open_read` より前に置くと、出所が読めなかったときに**名前まで正しい
+            // 0 バイトの器**だけが宛先に残る（Google Drive のネイティブ形式 #1868 / Box の
+            // web_link #1864 / 通信断・クォータ超過）。利用者からは「コピーできたが中身が空」に
+            // 見えるので、失敗そのものより悪い。
+            //
+            // 失敗した後に消す形は採らない——転送は自動ロールバックせず、部分結果を残して
+            // 可逆な分だけ手動 Undo へ記録する（#544 / PR#575。Explorer 準拠）。
+            // **そもそも作らない**ほうが方針に合う。順序を入れ替えても衝突解決（別名採番も
+            // 含む）は上で済んでおり、`create_file` へ渡すのは解決後の名前と `current_dest_dir`
+            // ——どちらも `open_read` を挟んで変わらない。
+            let write_target = match planned_target {
+                PlannedWriteTarget::Resolved(path) => path,
+                PlannedWriteTarget::ToCreate(name) => {
+                    ctx.w_dest_fs.create_file(&current_dest_dir, &name)?
+                }
+            };
             let mut writer =
                 ctx.w_dest_fs
                     .open_write(&write_target, Some(item.size), None, None)?;

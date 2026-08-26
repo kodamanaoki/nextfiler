@@ -41,6 +41,13 @@ pub struct MockFileSystem {
     /// 「先頭だけは読めない」と伝える契約。**「読めない」ではない**ので、呼び出し側が
     /// 全体読みへフォールバックするかどうかはここを仕込まないと検証できない。
     pub bounded_too_large: Arc<Mutex<Vec<PathBuf>>>,
+    /// `open_read()` が [`AppError::Unsupported`] を返すパス（#1878）。
+    ///
+    /// 本体バイトを持たない項目——Box の `web_link`（#1864）や Google Drive のネイティブ形式
+    /// （#1868）——を模す。`read_data` を仕込まないだけでも `open_read` は失敗するが、それは
+    /// 「テストの仕込み漏れ」と区別が付かない。**意図した失敗であること**を綴りで示すために
+    /// 別の口にしてある。
+    pub open_read_unsupported: Arc<Mutex<Vec<PathBuf>>>,
     /// Byte data written via `open_write()` / `MockWriter::flush()`.
     pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// When true, `open_write()` returns a `PermissionDenied` error.
@@ -261,6 +268,7 @@ impl MockFileSystem {
             errors: Arc::new(Mutex::new(HashMap::new())),
             read_data: Arc::new(Mutex::new(HashMap::new())),
             bounded_too_large: Arc::new(Mutex::new(Vec::new())),
+            open_read_unsupported: Arc::new(Mutex::new(Vec::new())),
             write_data: Arc::new(Mutex::new(HashMap::new())),
             open_write_fail: Arc::new(Mutex::new(false)),
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
@@ -438,6 +446,12 @@ impl MockFileSystem {
         self.bounded_too_large.lock().unwrap().push(path);
     }
 
+    /// `open_read(path)` を [`AppError::Unsupported`] で失敗させる（#1878）。本体バイトを
+    /// 持たない項目（Box の `web_link` / Google Drive のネイティブ形式）を模す。
+    pub fn set_open_read_unsupported(&self, path: PathBuf) {
+        self.open_read_unsupported.lock().unwrap().push(path);
+    }
+
     /// Set a custom listing returned by `list_directory()` for `path`.
     /// Bypasses the `exists()` check, allowing pipe-format SharePoint paths.
     pub fn set_directory_listing(&self, path: PathBuf, items: Vec<FileItem>) {
@@ -573,6 +587,15 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::OpenRead(path.to_path_buf()));
+
+        if self
+            .open_read_unsupported
+            .lock()
+            .unwrap()
+            .contains(&path.to_path_buf())
+        {
+            return Err(AppError::Unsupported);
+        }
 
         let data = self
             .read_data
