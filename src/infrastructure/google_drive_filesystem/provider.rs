@@ -75,6 +75,20 @@ pub(crate) async fn check_drive_response(
         if status.as_u16() == 403 && body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
             return AppError::AuthorizationScopeInsufficient("Google Drive".to_string());
         }
+        // 本体バイトを持たない項目のダウンロード拒否も 403 で返る（#1868）。**種別を確かめに
+        // 行く往復は要らない**——サーバーが理由を名乗っている（実測 2026-08-26:
+        // `"reason": "fileNotDownloadable"` / `"Only files with binary content can be
+        // downloaded. Use Export with Docs Editors files."`）。Box の `web_link` は同型の
+        // 欠陥でも引っ掛かる signal が無く、失敗した後に `/web_links/{id}` を撃って
+        // 確かめる必要があった（#1864）が、こちらは事情が違う。
+        //
+        // **上のスコープ不足と同じ 403 なのが本題。** 生 JSON のまま出すと、直前の分岐が
+        // 示唆する「再ログインすれば直る」に読めてしまい、何度ログインし直しても直らない。
+        // 名前は `None` で組む。ここは `context` しか持たず**どの id の話か知らない**ので、
+        // 名前を引ける [`super::reader::open_read`] が入れ替える（PR#1876 レビュー P2）。
+        if status.as_u16() == 403 && body.contains("fileNotDownloadable") {
+            return AppError::GoogleDriveNotDownloadable(None);
+        }
         AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body))
     })
     .await
@@ -167,11 +181,26 @@ async fn fetch_drive_file(
 /// 同じ id で引き直して同じ結果を得る——**列挙なら空のまま 1 往復、読み取りなら同じ失敗**を
 /// 繰り返すだけになる。
 pub(crate) async fn shortcut_target(http: &CloudHttp<'_>, file_id: &str) -> Option<String> {
-    fetch_drive_file(http, file_id, SHORTCUT_FIELDS)
-        .await
-        .ok()
-        .and_then(|f| f.shortcut_target_id().map(str::to_owned))
-        .filter(|target| target != file_id)
+    let file = probe_item(http, file_id).await?;
+    shortcut_target_of(&file, file_id).map(str::to_owned)
+}
+
+/// 失敗した後に 1 本だけ引く探索（#1869）。応答をそのまま返す。
+///
+/// **[`shortcut_target`] と分けてあるのは、`open_read` が同じ 1 本から「参照先」と「名前」の
+/// 両方を要るため**（PR#1876 レビュー P2）。`SHORTCUT_FIELDS` は元から `name` を含んでいる
+/// ので、名前のために往復を足す必要は無い——足すと、ショートカットでもない項目が落ちるたびに
+/// 2 本飛ぶ。
+pub(crate) async fn probe_item(http: &CloudHttp<'_>, file_id: &str) -> Option<DriveFile> {
+    fetch_drive_file(http, file_id, SHORTCUT_FIELDS).await.ok()
+}
+
+/// 探索の応答から参照先 id を決める（#1869）。**自分自身を指す応答はここで落とす。**
+///
+/// 規則を関数 1 つに閉じてあるのは、`list_page` と `open_read` が別々に書くと**同じ答えを
+/// 返す 2 つ目の綴り**になり、片方を壊しても出力が変わらないため（#1842）。
+pub(crate) fn shortcut_target_of<'a>(file: &'a DriveFile, requested_id: &str) -> Option<&'a str> {
+    file.shortcut_target_id().filter(|t| *t != requested_id)
 }
 
 /// 継続カーソルに、そのページを取った親 id を綴じ込む（#1869。[`CURSOR_SEP`]）。
@@ -228,8 +257,9 @@ async fn list_children_page(
 /// Google Drive はフラット id 系（`gdrive://{id}`、ルート `"root"`）で、id だけで
 /// file/folder を判別できる（`mimeType == FOLDER_MIME`）ため取得は単一 `/files/{id}`
 /// エンドポイントで済む。ページングは nextPageToken カーソル、move は複数親モデル
-/// （`addParents`/`removeParents` PATCH）、`size` は JSON 文字列（native Google Docs は
-/// 欠落）という Box とは別の固有点を持つ。これらを provider 内に隠蔽し、共通ボディ
+/// （`addParents`/`removeParents` PATCH）、`size` は JSON 文字列（欠落するのはフォルダー。
+/// ネイティブ形式にも返るが本体バイトの量ではない・#1868。[`DriveFile::size`] 参照）
+/// という Box とは別の固有点を持つ。これらを provider 内に隠蔽し、共通ボディ
 /// （件数ループ・全ページ収集・trait ブリッジ）は [`RestCloudFileSystem`] が担う。
 pub struct GoogleDriveProvider {
     /// 祖先の id →（表示名, 直親の id）の覚え書き（#1778）。

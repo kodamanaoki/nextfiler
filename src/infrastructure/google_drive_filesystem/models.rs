@@ -15,7 +15,14 @@ pub struct DriveFile {
     pub name: String,
     #[serde(rename = "mimeType")]
     pub mime_type: String,
-    /// サイズは文字列で返される。Google ドキュメント等 native 形式は size フィールドが存在しない。
+    /// サイズは文字列で返される。**フォルダーには `size` が無い**ので 0 に落ちる。
+    ///
+    /// **Google ドキュメント等のネイティブ形式にも `size` は返る**（実測 2026-08-26:
+    /// document で 25403、spreadsheet で 15836〜33592）。ここに「native 形式は size を持たない」
+    /// と書いてあったのは誤りだった（#1868）。ただし**この値は本体バイトの量ではない**——
+    /// そもそも本体バイトが無く（`?alt=media` は 403）、`export` が返す実バイト数とは桁が違う
+    /// （同じ document を docx へ書き出すと 3,032,344 バイト＝約 119 倍）。一覧のこの値を
+    /// ダウンロード量の見積もりに使わないこと。
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: u64,
     #[serde(rename = "modifiedTime", default)]

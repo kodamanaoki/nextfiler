@@ -202,9 +202,9 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | Drive API フィールド | `FileItem` フィールド | 備考 |
 | --- | --- | --- |
 | `name` | `name` | ファイル/フォルダー名 |
-| `size` | `size` | バイト数（Google Docs などネイティブ形式は `0`） |
 | `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`、その他 → `File`。**ショートカットでは `shortcutDetails.targetMimeType` を代わりに見る**（4.4, #1869） |
 | `shortcutDetails` | （`file_type` の材料） | ショートカット（`application/vnd.google-apps.shortcut`）の参照先（#1869）。`targetId` / `targetMimeType` を持つ。**その項目がショートカットのときだけ**返り、参照先が削除済み・権限が無いと中のフィールドが落ちる |
+| `size` | `size` | バイト数。**ネイティブ形式にも返る**（実測 2026-08-26: document で 25403、spreadsheet で 15836〜33592）。ここに「ネイティブ形式は `0`」と書いてあったのは誤りだった（#1868）。ただし**本体バイトの量ではない**——`export` の実バイト数とは桁が違う（同じ document を docx へ書き出すと 3,032,344 バイト＝約 119 倍）。`0` になるのはフォルダー（`size` フィールドが無い） |
 | `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` 変換 |
 | `createdTime` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。`fields` に含めて要求したときだけ返る |
 | `id` | `path` (PathBuf) | `gdrive://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
@@ -305,7 +305,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 一覧取得 | `list_directory` | ✅ 実装済 | `GET /files?q=...` |
 | 存在確認 | `exists` | ✅ 実装済 | `GET /files/{id}?fields=id` |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
-| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`（失敗したらショートカットとして参照先で 1 回だけ引き直す。4.4, #1869） |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`。ネイティブ形式は本体バイトを持たないので届かない（5.3, #1868）。失敗したらショートカットとして参照先で 1 回だけ引き直す（4.4, #1869） |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
@@ -347,6 +347,34 @@ best-effort。実行経路は 1 往復を許せるため、ドキュメント種
 1. `GET /files/{id}?alt=media` をバックグラウンドスレッドの専用 Tokio ランタイムで実行
 2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `CloudStreamingReader` に送信
 3. 呼び出し元は `Read::read()` で消費し、実ネットワーク速度に律速される
+
+> [!IMPORTANT]
+> **Google ドキュメント等のネイティブ形式（`application/vnd.google-apps.*`）はここを通れない**（#1868）。
+> Drive 上にしか実体が無く、`?alt=media` は 403 を返す（実測 2026-08-26: `"reason":
+> "fileNotDownloadable"` / `"Only files with binary content can be downloaded. Use Export with
+> Docs Editors files."`）。**フォルダーに投げても同じ本文**が返る。
+>
+> 一覧では `to_file_item` が `FOLDER_MIME` 以外を一律 `FileType::File` にするので普通のファイルと
+> 同じように選べてしまい、クロス FS コピー・外部への D&D／貼り付けの遅延レンダリング・ハッシュ
+> 検証・ファイル分割・重複走査が全部ここを通る。**Drive を使っていればほぼ必ず存在する**ので、
+> Box の `web_link`（作らなければ存在しない・#1864）より到達性が高い。
+>
+> 翻訳は `check_drive_response` が行い、URL の組み立ては変えない。**種別を確かめる往復は要らない**
+> ——サーバーが理由を名乗っているため、Box が必要とした「失敗した後に `/web_links/{id}` を撃つ」に
+> 相当する種別判定の要求は 1 本も無い。
+>
+> ただし**落ちたときだけ `GET /files/{id}?fields=name` を 1 本撃って項目の名前を添える**
+> （PR#1876 レビュー P2）。文言が「その項目をブラウザーで開いて書き出せ」と指示するものなので、
+> 名前が無いとフォルダー配下や複数選択で**どれを書き出せばいいのか分からない**まま止まる。FS 境界の
+> パスは `gdrive://{id}` の不透明 id で名前を含まず、呼び出し側（`cross_fs_copy_items`）が持つ
+> `FileItem.name` は `open_read(&src_path)?` で捨てられるため、名前を引けるのはこの層だけ。
+> **撃つのはこの失敗のときだけ**で、成功経路・スコープ不足・通信断・クォータ超過では増えない
+> （tests の `expect(0)` で固定）。引けなければ `None` のまま名前に触れない文言へ倒す——**id で
+> 代用しない**（`1a2B3c…` は利用者にとって雑音・#1427）。
+>
+> **書き出し（`files/{id}/export`）へ振ることはしていない。** コピーの意味論が「同じものを運ぶ」から
+> 「変換して書き出す」へ変わり（宛先に拡張子が生える・上書き判定・重複検出・ハッシュ検証がどれも
+> 同一性を前提にしている）、`size` も当てにならない（上の 4.2）。別途 feat として扱う。
 
 ### 5.4 アップロード（`open_write`）
 
@@ -478,6 +506,7 @@ UI の扱いが異なるものは専用バリアントへ落とす（下表）�
 | --- | --- |
 | トークン無効（HTTP 401） | `AppError::Unauthorized` |
 | スコープ不足（HTTP 403 + `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） | `AppError::AuthorizationScopeInsufficient`（再ログイン誘導、`check_drive_response`） |
+| 本体バイトが無い（HTTP 403 + `fileNotDownloadable`） | `AppError::GoogleDriveNotDownloadable`（#1868、`check_drive_response`）。**同じ 403 なので上の行と読み分けさせない**——生 JSON のままだと再ログインで直るように読める |
 | その他の HTTP / ネットワーク / JSON パース失敗 | `AppError::GoogleDriveError` |
 | 属性変更 | `AppError::Unsupported` |
 | キャンセル | `AppError::OperationCancelled` |
