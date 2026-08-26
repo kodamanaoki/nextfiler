@@ -7,6 +7,12 @@
 //! クリップボードへのパスコピー（`presentation` の `path_text`、#863）と実行時の外部オープン
 //! （`infrastructure` の各 FS、#858 / #1030）の共通の置き場として domain に置く。
 //! API 往復を伴わない純関数のみを扱う。
+//!
+//! **materials（引数）を揃えられるかは経路によって違う。** 実行経路は 1 往復を払えるので
+//! サーバーに種別を訊いてから呼べるが、パスコピーは UI スレッドの同期処理で往復を持てず、
+//! 手元にある材料（`is_dir`）だけで呼ぶ。ここに置く関数は前者の精度で書き、後者が
+//! 落とせる情報は [`BoxItemKind::from_is_dir`] のように**丸める側に名前を付けて**
+//! 限界が呼び出し口に見えるようにする（#1859）。
 
 /// Google Drive の項目 ID からブラウザーで開ける URL を作る。
 ///
@@ -21,15 +27,55 @@ pub fn google_drive_web_url(file_id: &str) -> String {
     }
 }
 
-/// Box の項目 ID からブラウザーで開ける URL を作る。Box の Web URL はファイルとフォルダーで
-/// 経路が異なるため `is_dir` で分岐する。ルートフォルダーの ID は `0`。
-pub fn box_web_url(item_id: &str, is_dir: bool) -> String {
-    let id = if item_id.is_empty() { "0" } else { item_id };
-    if is_dir || id == "0" {
-        format!("https://app.box.com/folder/{}", id)
-    } else {
-        format!("https://app.box.com/file/{}", id)
+/// Box Web の URL 経路を決める項目の種別（#1859）。
+///
+/// **`is_dir: bool` では足りない。** Box の一覧には `web_link`（ブックマーク）も並び、
+/// [`BoxEntry::to_file_item`](crate::infrastructure::box_filesystem::models::BoxEntry::to_file_item)
+/// は folder 以外を `File` として通すので、2 値で受けるとブックマークが `/file/{id}` に化ける。
+/// 3 値で受けて**呼び出し側に種別を答えさせる**（`ItemKind::delete_query` と同じ方針で、
+/// 族を足したときにワイルドカードが既定を答えてしまう形を避ける）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoxItemKind {
+    File,
+    Folder,
+    /// ブックマーク。Box Web から普通に作れて一覧に並ぶ（#1858）。
+    WebLink,
+}
+
+impl BoxItemKind {
+    /// `is_dir` しか分からない呼び出し側のための変換（#1859）。
+    ///
+    /// **ここへ来た時点でブックマークは表せない。** `FileItem` は種別を
+    /// `FileType::{File,Directory}` の 2 値しか持たないため、パスコピー
+    /// （`presentation` の `path_text`）はこの経路しか使えず、ブックマークは
+    /// `File` に丸められる。種別を引くには API 往復が要り、そちらは
+    /// `browser_url` だけが払える（モジュール冒頭の但し書きを参照）。
+    pub fn from_is_dir(is_dir: bool) -> Self {
+        if is_dir { Self::Folder } else { Self::File }
     }
+
+    /// URL のリソース部（`/{segment}/{id}`）。
+    fn segment(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::WebLink => "web_link",
+        }
+    }
+}
+
+/// Box の項目 ID からブラウザーで開ける URL を作る。Box の Web URL は種別ごとに経路が
+/// 分かれており、**取り違えると Box 内の 404 ページになる**。ルートフォルダーの ID は `0`。
+///
+/// `web_link`（ブックマーク）の `/web_link/{id}` は Box 側が**参照先へリダイレクトする**
+/// （実測 2026-08-26・#1859: `app.box.com/web_link/48284096920` →
+/// `app.box.com/folder/394572347602`）。ブックマークを開くとリンク先へ着く、という
+/// `.url` と同じ意味になるので、参照先 URL を API から引き直す必要は無い。
+pub fn box_web_url(item_id: &str, kind: BoxItemKind) -> String {
+    let id = if item_id.is_empty() { "0" } else { item_id };
+    // ルートは種別に依らずフォルダー（ファイル `0` もブックマーク `0` も存在しない）。
+    let kind = if id == "0" { BoxItemKind::Folder } else { kind };
+    format!("https://app.box.com/{}/{}", kind.segment(), id)
 }
 
 /// WebDAV の接続情報とサーバー上の絶対パスから、ブラウザー／デスクトップ Office へ渡せる
@@ -96,25 +142,42 @@ mod tests {
         }
     }
 
-    // Box はファイルとフォルダーで URL 経路が違う。取り違えると 404 になる。
+    // Box は種別ごとに URL 経路が違う。取り違えると Box 内の 404 ページになる
+    // （実測 2026-08-26・#1859: web_link の id を `/file/` に載せると
+    // 「お探しのページが見つかりません。」）。
     #[test]
-    fn box_distinguishes_file_and_folder() {
+    fn box_distinguishes_all_three_kinds() {
         assert_eq!(
-            box_web_url("123456", false),
+            box_web_url("123456", BoxItemKind::File),
             "https://app.box.com/file/123456"
         );
         assert_eq!(
-            box_web_url("123456", true),
+            box_web_url("123456", BoxItemKind::Folder),
             "https://app.box.com/folder/123456"
+        );
+        assert_eq!(
+            box_web_url("123456", BoxItemKind::WebLink),
+            "https://app.box.com/web_link/123456"
         );
     }
 
-    // ルート ID `0` はファイル扱いで来てもフォルダー URL にする（ファイル `0` は存在しない）。
+    // ルート ID `0` はファイル扱いで来てもフォルダー URL にする（ファイル `0` も
+    // ブックマーク `0` も存在しない）。
     #[test]
     fn box_root_is_always_a_folder() {
         for id in ["0", ""] {
-            assert_eq!(box_web_url(id, false), "https://app.box.com/folder/0");
+            for kind in [BoxItemKind::File, BoxItemKind::WebLink] {
+                assert_eq!(box_web_url(id, kind), "https://app.box.com/folder/0");
+            }
         }
+    }
+
+    // `is_dir` しか無い呼び出し側は 2 値へ丸まる。**ブックマークはここでは表せない**
+    // ——それが `path_text` に残る限界そのもの（#1859）。
+    #[test]
+    fn box_kind_from_is_dir_cannot_express_a_web_link() {
+        assert_eq!(BoxItemKind::from_is_dir(true), BoxItemKind::Folder);
+        assert_eq!(BoxItemKind::from_is_dir(false), BoxItemKind::File);
     }
 
     // `davs://` / `webdav://` は NextFiler 内部の呼び名なので、外へ出す URL は素の http(s)。

@@ -1694,14 +1694,124 @@ fn copy_items_sends_a_folder_to_the_server_side_copy() {
 
 // ─── 外部オープン（#858）─────────────────────────────────────────────────────
 
-/// Box の Web URL は id だけで決まるため API 往復なしで合成する。実行経路から渡るのは
-/// 非ディレクトリ項目なのでファイル URL（`/file/{id}`）になる。
+/// 普通のファイルは **1 往復**で `/file/{id}` になる（#1859）。
+///
+/// 族の順がファイル先行であることを `/folders/*` と `/web_links/*` の `expect(0)` で
+/// 固定する。ここを緩めると、実行のたびに当たらない族へ 1〜2 往復を先に撃つことになる。
 #[test]
-fn browser_url_is_synthesized_from_the_item_id() {
-    let fs = create_test_fs("https://api.box.com/2.0");
+fn browser_url_resolves_a_file_in_one_round_trip() {
+    let mut server = Server::new();
+    let as_file = server
+        .mock("GET", Matcher::Regex(r"^/files/123456".to_string()))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"123456"}"#)
+        .expect(1)
+        .create();
+    let as_folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/".to_string()))
+        .with_status(200)
+        .expect(0)
+        .create();
+    let as_web_link = server
+        .mock("GET", Matcher::Regex(r"^/web_links/".to_string()))
+        .with_status(200)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
     assert_eq!(
         fs.browser_url(&PathBuf::from("box://123456")).unwrap(),
         "https://app.box.com/file/123456"
+    );
+    as_file.assert();
+    as_folder.assert();
+    as_web_link.assert();
+}
+
+/// **ブックマークは `/web_link/{id}`**（#1859）。
+///
+/// 実測 2026-08-26: `app.box.com/web_link/48284096920` は Box 側が参照先へリダイレクトし、
+/// `app.box.com/folder/394572347602` に着いた。`/file/{id}` のままだと Box 内の 404 ページ
+/// （「お探しのページが見つかりません。」）になる。
+#[test]
+fn browser_url_uses_the_web_link_route_for_a_bookmark() {
+    let mut server = Server::new();
+    let _as_file = server
+        .mock("GET", Matcher::Regex(r"^/files/77".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .create();
+    let _as_folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/77".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .create();
+    let as_web_link = server
+        .mock("GET", Matcher::Regex(r"^/web_links/77".to_string()))
+        .with_status(200)
+        .with_body(r#"{"type":"web_link","id":"77","name":"nf-bookmark"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    assert_eq!(
+        fs.browser_url(&PathBuf::from("box://77")).unwrap(),
+        "https://app.box.com/web_link/77"
+    );
+    as_web_link.assert();
+}
+
+/// フォルダーが渡っても `/folder/{id}` になる（#1859）。
+///
+/// 今日の呼び出し口（`open_directly`）はディレクトリを弾くので到達しないが、**その性質は
+/// 呼び出し側のもの**で、`.url` 解決（#1063）のような別経路が Box を扱い始めれば届く。
+/// 以前の `is_dir: false` 決め打ちはそこで黙って `/file/{id}` を作っていた。
+#[test]
+fn browser_url_maps_a_folder_to_the_folder_route() {
+    let mut server = Server::new();
+    let _as_file = server
+        .mock("GET", Matcher::Regex(r"^/files/900".to_string()))
+        .with_status(404)
+        .with_body(r#"{"type":"error","status":404}"#)
+        .create();
+    let as_folder = server
+        .mock("GET", Matcher::Regex(r"^/folders/900".to_string()))
+        .with_status(200)
+        .with_body(r#"{"type":"folder","id":"900"}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    assert_eq!(
+        fs.browser_url(&PathBuf::from("box://900")).unwrap(),
+        "https://app.box.com/folder/900"
+    );
+    as_folder.assert();
+}
+
+/// どの族にも無い id は URL を作らず `PathNotFound`（#1859）。
+///
+/// 以前は種別を訊かずに合成していたので、**消えた項目でも URL を返し**、ブラウザーが
+/// Box の 404 を出すまで分からなかった。`web_open_uri` はこの Err を
+/// `ExternalOpenUnavailable` へ正規化するので、利用者にはトーストで届く。
+#[test]
+fn browser_url_reports_not_found_for_an_unknown_id() {
+    let mut server = Server::new();
+    for kind in ["files", "folders", "web_links"] {
+        server
+            .mock("GET", Matcher::Regex(format!(r"^/{kind}/404404")))
+            .with_status(404)
+            .with_body(r#"{"type":"error","status":404}"#)
+            .create();
+    }
+
+    let fs = create_test_fs(&server.url());
+    let err = fs
+        .browser_url(&PathBuf::from("box://404404"))
+        .expect_err("全族 404 なら Err になるはず");
+    assert!(
+        matches!(err, AppError::PathNotFound(ref p) if p == "box://404404"),
+        "PathNotFound(box://404404) のはずが {err:?}"
     );
 }
 

@@ -31,6 +31,12 @@ const ITEM_FIELDS: &str = "id,name,type,size,modified_at,content_modified_at,cre
 /// 1 ページ 1000 件返る `list_page` に足すと応答が丸ごと膨らむ。補完は 1 件ずつの要求なので、
 /// そちらにだけ載せる。サイズ・日時は所在の組み立てに要らないので落としてある。
 const ANCESTOR_FIELDS: &str = "id,name,type,path_collection";
+/// 外部オープン（[`CloudProvider::browser_url`]）が要求するフィールド（#1859）。
+///
+/// **要るのは種別だけ。** URL は id と種別だけで決まり、名前・サイズ・日時は使わない。
+/// `path_collection` を積んだ [`ANCESTOR_FIELDS`] を使い回すと、1 回開くたびに祖先の配列を
+/// 引くことになる。
+const BROWSER_FIELDS: &str = "id,type";
 /// 1 ページあたりの取得件数（Box の上限）。
 const PAGE_LIMIT: u64 = 1000;
 /// 検索（#1301）で要求するフィールド。
@@ -201,14 +207,24 @@ where
     Err(item_not_found(id))
 }
 
-/// `/folders/{id}` → `/files/{id}` → `/web_links/{id}` の順に試して `BoxEntry` を返す。
+/// `kinds` の順に `GET /{kind}/{id}` を試して `BoxEntry` を返す。
 ///
 /// Box は id だけでは種別を判別できず取得エンドポイントが分かれるため、当たるまで順に試す
 /// （[`try_item_kinds`]）。`web_link` は `fields=` に `size` / `content_modified_at` を含めても
 /// 返さないが、[`BoxEntry`] の既定（0 / `None` → `modified_at` へフォールバック）で吸収できる
 /// （実測 2026-08-24・#1858）。`path_collection` は返るので所在の補完もそのまま効く。
-async fn fetch_entry(http: &CloudHttp<'_>, id: &str, fields: &str) -> Result<BoxEntry, AppError> {
-    let resp = try_item_kinds(&KINDS_FOLDER_FIRST, id, "get_entry", |kind| {
+///
+/// **試す族は呼び出し側が渡す**（#1859）。一覧・メタデータは折り返しの多いフォルダーを
+/// 先に当てたいが、外部オープン（[`CloudProvider::browser_url`]）はディレクトリを弾いた
+/// 後から呼ばれるのでファイル先行のほうが往復が減る。既定を持たせると、増えた呼び出し口が
+/// 自分に合わない順を黙って引く。
+async fn fetch_entry(
+    http: &CloudHttp<'_>,
+    kinds: &[ItemKind],
+    id: &str,
+    fields: &str,
+) -> Result<BoxEntry, AppError> {
+    let resp = try_item_kinds(kinds, id, "get_entry", |kind| {
         let url = format!(
             "{}/{}/{}?fields={}",
             http.base_url,
@@ -554,7 +570,7 @@ impl CloudProvider for BoxProvider {
         path: &'a Path,
     ) -> Result<FileItem, AppError> {
         let id = extract_file_id(path);
-        let entry = fetch_entry(http, &id, ITEM_FIELDS).await?;
+        let entry = fetch_entry(http, &KINDS_FOLDER_FIRST, &id, ITEM_FIELDS).await?;
         Ok(entry.to_file_item())
     }
 
@@ -895,15 +911,28 @@ impl CloudProvider for BoxProvider {
         true
     }
 
-    /// `box://{id}` から Box Web の URL を合成する（#858）。
+    /// `box://{id}` から Box Web の URL を合成する（#858 / #1859）。
     ///
-    /// Box の Web URL は id だけで決まるため API 往復は要らない。実行経路から呼ばれるのは
-    /// 非ディレクトリ項目だけなのでファイル URL（`/file/{id}`）を組む。
-    fn browser_url(
-        &self,
-        _fs: &RestCloudFileSystem<Self>,
-        path: &Path,
-    ) -> Result<String, AppError> {
+    /// **種別をサーバーに訊いてから組む。** Box の Web URL は id だけで決まるが、経路は
+    /// 種別ごとに厳密で、取り違えると Box 内の 404 ページになる（実測 2026-08-26・#1859:
+    /// ブックマークの id を `/file/` に載せると「お探しのページが見つかりません。」）。
+    /// `box://{id}` は種別を運ばないので、1 往復で確かめる以外に区別する手が無い——
+    /// Google Drive の同名メソッドが `webViewLink` を引くのと同じ判断で、**実行経路は
+    /// 1 往復を払える**（パスコピーは払えないので `is_dir` の 2 値のまま。
+    /// [`BoxItemKind::from_is_dir`](crate::domain::cloud_web_url::BoxItemKind::from_is_dir)）。
+    ///
+    /// 族の順は**ファイル先行**。ここへ来るのは `open_directly` がディレクトリを弾いた後
+    /// なので、ほぼ常に 1 往復で当たる。ブックマークだけ 3 往復になるが、
+    /// 「稀な族を最後に置く」のは #1858 が置いた順そのもの。
+    ///
+    /// **UI スレッドが 1 往復ぶん止まる**のは承知のうえ（`open_directly` から同期で呼ばれる）。
+    /// Google Drive の `browser_url` が既に同じ形で、利用者が明示的に Enter / ダブルクリック
+    /// した直後の 1 要求に限られる。合成へ戻すと種別を知る手が無くなる。
+    ///
+    /// **`false` 決め打ちをやめたことで前提が 1 つ減る。** 以前は「実行経路にディレクトリは
+    /// 来ない」という*呼び出し側の性質*に寄りかかっており、`.url` 解決（#1063）のような
+    /// 別経路が Box を扱い始めた途端にフォルダーが `/file/{id}` に化ける形だった。
+    fn browser_url(&self, fs: &RestCloudFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         let id = extract_file_id(path);
         if id.is_empty() {
             return Err(AppError::BoxError(format!(
@@ -911,7 +940,15 @@ impl CloudProvider for BoxProvider {
                 path.display()
             )));
         }
-        Ok(crate::domain::cloud_web_url::box_web_url(&id, false))
+        let entry = block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            fetch_entry(&http, &KINDS_FILE_FIRST, &id, BROWSER_FIELDS).await
+        })??;
+        Ok(crate::domain::cloud_web_url::box_web_url(
+            &id,
+            entry.web_url_kind(),
+        ))
     }
 
     fn resolve_existing(
@@ -977,7 +1014,7 @@ impl CloudProvider for BoxProvider {
         let entry = match block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
-            fetch_entry(&http, &item_id, ANCESTOR_FIELDS).await
+            fetch_entry(&http, &KINDS_FOLDER_FIRST, &item_id, ANCESTOR_FIELDS).await
         })
         .ok()
         .and_then(|r| r.ok())

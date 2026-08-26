@@ -24,8 +24,24 @@
 //! API 往復が要る）。逆にアーカイブと SFTP/FTP はブラウザーで開ける形式が存在しないため、
 //! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
 //! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
+//!
+//! ## 残る限界: Box のブックマーク（#1859）
+//!
+//! Box の一覧には `web_link`（ブックマーク）が並び、その Web URL は `/web_link/{id}` だが、
+//! **ここからは種別が分からない**。材料は [`SelectedEntry`] の `is_dir` だけで、その出所の
+//! [`FileItem`](crate::domain::file_system::FileItem) は種別を
+//! `FileType::{File,Directory}` の 2 値しか持たない（`BoxEntry.entry_type` は
+//! `to_file_item` で落ちる）。結果、ブックマークは `/file/{id}` になり Box 内の 404 を指す。
+//!
+//! **往復して訊く道は採れない。** ここは `V` 押下から同期で走る UI スレッドの処理で、
+//! 複数選択なら 1 件ごとに往復することになる。同じ URL を作る実行経路
+//! （`browser_url`）は 1 往復を払えるので、**そちらは正しく開ける**——限界はこの
+//! 貼り付け用テキストだけに閉じている。解くには種別を presentation まで運ぶ必要があり、
+//! それは別 Issue。
 
-use crate::domain::cloud_web_url::{box_web_url, google_drive_web_url, webdav_web_url};
+use crate::domain::cloud_web_url::{
+    BoxItemKind, box_web_url, google_drive_web_url, webdav_web_url,
+};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 
 /// クリップボードへ載せるパステキストの種類（#863）。
@@ -45,6 +61,9 @@ pub enum PathTextKind {
 /// `name` をパスから導かないのは、Google Drive / Box のパス末尾が ID（表示名が空のことがある）
 /// で、パス由来だと `0B1x…` のような ID が名前として出てしまうため。`is_dir` は Box の Web URL が
 /// ファイルとフォルダーで別形式（`/file/{id}` と `/folder/{id}`）なことにだけ効く。
+///
+/// **Box の 3 つ目の種別（ブックマーク）はここでは表せない**（#1859）。出所の `FileItem` が
+/// 運んでいないため——モジュール冒頭の「残る限界」を参照。
 pub struct SelectedEntry {
     pub path: VirtualPath,
     pub name: String,
@@ -135,7 +154,11 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool) -> String {
         | VirtualPath::SharePoint { url }
         | VirtualPath::Dropbox { url } => url.clone(),
         VirtualPath::GoogleDrive { segments } => google_drive_web_url(last_segment_id(segments)),
-        VirtualPath::Box { segments } => box_web_url(last_segment_id(segments), is_dir),
+        // ブックマーク（`web_link`）は表せない——`is_dir` の 2 値へ丸まって `/file/{id}` に
+        // なり、Box 内の 404 を指す（#1859。モジュール冒頭の表の但し書きを参照）。
+        VirtualPath::Box { segments } => {
+            box_web_url(last_segment_id(segments), BoxItemKind::from_is_dir(is_dir))
+        }
         // WebDAV は中身が素の HTTP(S) なので、ブラウザーで開ける URL へ戻す。
         VirtualPath::WebDav {
             host,

@@ -1,3 +1,4 @@
+use crate::domain::cloud_web_url::BoxItemKind;
 use crate::domain::file_system::{FileItem, FileType};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -8,6 +9,8 @@ pub const ROOT_ID: &str = "0";
 
 /// Box のフォルダー種別を表す `type` フィールド値。
 pub const FOLDER_TYPE: &str = "folder";
+/// Box のブックマーク種別を表す `type` フィールド値（#1858 / #1859）。
+pub const WEB_LINK_TYPE: &str = "web_link";
 
 /// `GET /folders/{id}/items` や `GET /files|folders/{id}` で返される Box アイテムリソース。
 #[derive(Deserialize, Debug, Clone)]
@@ -146,6 +149,23 @@ fn parse_box_time(text: Option<&str>) -> Option<SystemTime> {
 impl BoxEntry {
     pub fn is_folder(&self) -> bool {
         self.entry_type == FOLDER_TYPE
+    }
+
+    /// Box Web の URL 経路を決める種別（#1859）。
+    ///
+    /// **`to_file_item` の 2 値化（folder 以外は `File`）とは別に取る。** `FileItem` は
+    /// `web_link` を表せないので、そちらを通した後では「ブックマークだった」ことが
+    /// 失われる。判定は応答の `type` をそのまま読む唯一の場所。
+    ///
+    /// 未知の `type` は `File` へ落とす。Box が族を増やしたときに `/web_link/{id}` を
+    /// 名乗ると**参照先へリダイレクトされる**（実測 #1859）ため、当たらない綴りより
+    /// 素直に 404 になる `/file/{id}` のほうが誤解を生まない。
+    pub fn web_url_kind(&self) -> BoxItemKind {
+        match self.entry_type.as_str() {
+            FOLDER_TYPE => BoxItemKind::Folder,
+            WEB_LINK_TYPE => BoxItemKind::WebLink,
+            _ => BoxItemKind::File,
+        }
     }
 
     pub fn to_file_item(&self) -> FileItem {
