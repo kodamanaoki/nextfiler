@@ -80,8 +80,9 @@ impl SelectedEntry {
     /// 既存のテストも黙る（#1859 で実際にそうなった）。
     ///
     /// パスは `FileItem::path`（クラウドでは `box://{id}` のような正規 URL）から
-    /// [`VirtualPath`] を復元する。`is_dir` は [`FileType::is_dir`] ではなく
-    /// [`FileItem::is_dir`] 相当（`..` は呼び出し前に除かれている）。
+    /// [`VirtualPath`] を復元する。`is_dir` は [`FileType::is_dir`]——`..`
+    /// （`FileType::ParentDir`）も真になるが、呼び出し側の `get_selected_file_items` が
+    /// 先に除いているので届かない。
     ///
     /// [`FileType::is_dir`]: crate::domain::file_system::FileType::is_dir
     pub fn from_file_item(item: FileItem) -> Self {

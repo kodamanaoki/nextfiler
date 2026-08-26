@@ -8217,7 +8217,7 @@ mod copy_path_text_tests {
         )
     }
 
-    /// Box のブックマーク（`web_link`）は `/web_link/{id}`。実測 2026-08-26（#1859 / #1873）:
+    /// Box のブックマーク（`web_link`）は `/web_link/{id}`。実測 2026-08-26（#1859）:
     /// `/file/{web_link の id}` は Box 内の 404 で、`/web_link/{id}` は Box 側が参照先へ
     /// リダイレクトする。
     ///

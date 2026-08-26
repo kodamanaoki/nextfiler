@@ -922,10 +922,12 @@ impl CloudProvider for BoxProvider {
     /// **種別をサーバーに訊いてから組む。** Box の Web URL は id だけで決まるが、経路は
     /// 種別ごとに厳密で、取り違えると Box 内の 404 ページになる（実測 2026-08-26・#1859:
     /// ブックマークの id を `/file/` に載せると「お探しのページが見つかりません。」）。
-    /// `box://{id}` は種別を運ばないので、1 往復で確かめる以外に区別する手が無い——
-    /// Google Drive の同名メソッドが `webViewLink` を引くのと同じ判断で、**実行経路は
-    /// 1 往復を払える**（パスコピーは払えないので `is_dir` の 2 値のまま。
-    /// [`BoxItemKind::from_is_dir`](crate::domain::cloud_web_url::BoxItemKind::from_is_dir)）。
+    /// `box://{id}` は種別を運ばないので、**この経路には**1 往復で確かめる以外に区別する手が
+    /// 無い——Google Drive の同名メソッドが `webViewLink` を引くのと同じ判断で、**実行経路は
+    /// 1 往復を払える**。往復を持てないパスコピー（#863）は列挙が載せた
+    /// [`FileItem::subkind`](crate::domain::file_system::FileItem::subkind) を読む（#1873）。
+    /// 綴りへの写像はどちらも
+    /// [`BoxItemKind::from_item`](crate::domain::cloud_web_url::BoxItemKind::from_item) 1 つ。
     ///
     /// 族の順は**ファイル先行**。ここへ来るのは `open_directly` がディレクトリを弾いた後
     /// なので、ほぼ常に 1 往復で当たる。ブックマークだけ 3 往復になるが、
