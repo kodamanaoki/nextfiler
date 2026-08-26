@@ -32,6 +32,7 @@ NextFiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
 | `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
 | `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
+| `GoogleDriveNotDownloadable` | — | Google ドキュメント等、Drive 上にしか実体が無い項目のダウンロード（#1868。403 `fileNotDownloadable`）。スコープ不足と同じ 403 なので型で分ける |
 | `InvalidPath(ErrorDetail)` | 詳細文（キー or 生文字列） | パース不能・形式不正なパス |
 | `InvalidFileName(String)` | ファイル名 | OS が受け付けないファイル名 |
 | `OperationCancelled` | — | ユーザーが進捗ダイアログをキャンセル |
@@ -128,6 +129,7 @@ Err(AppError::AuthenticationError(e.to_string().into()))
 | [`tests/error_message_i18n_test.rs`](../../../tests/error_message_i18n_test.rs) | `AppError::<バリアント>` / `ErrorDetail::<…>` に続く括弧の中に、日本語を含む文字列リテラルがあること |
 | [`tests/error_locale_deferral_test.rs`](../../../tests/error_locale_deferral_test.rs) | 生成後に言語を切り替えたとき、外側と詳細文が揃って追随しないこと |
 | `error_detail_messages_are_translated_in_the_reference_locale`（`i18n.rs`） | en カタログの `error-detail-*` に日本語が残っていること |
+| [`tests/error_message_key_catalog_test.rs`](../../../tests/error_message_key_catalog_test.rs) | `message_key()` が返すキーが ja / en のどちらかのカタログに無いこと（#1868）。**綴りを間違えても型は通り、実行時にそのエラーが出たときだけ壊れる**——`all_locales_have_identical_message_keys` は ja と en の一致しか見ないので、両方に無いキーは素通りする |
 
 日本語リテラルの検査はバリアントで区別しない（一律）。`{$name}` / `{$path}` 系の payload は
 データなので本来は日本語でもよいが、その区別を機械で持つと表が drift したときに黙って通る側へ

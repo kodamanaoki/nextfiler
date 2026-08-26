@@ -642,6 +642,7 @@ error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}
 error-google-drive = Google Drive error occurred: {$message}
+error-google-drive-not-downloadable = This item has no binary content to download. Google Docs, Sheets, and Slides exist only inside Drive, so they cannot be copied, moved, or hashed. Open the item in your browser and export it instead.
 error-dropbox = Dropbox error occurred: {$message}
 error-box = Box error occurred: {$message}
 error-unknown = Unknown error: {$message}

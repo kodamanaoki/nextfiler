@@ -75,6 +75,18 @@ pub(crate) async fn check_drive_response(
         if status.as_u16() == 403 && body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
             return AppError::AuthorizationScopeInsufficient("Google Drive".to_string());
         }
+        // 本体バイトを持たない項目のダウンロード拒否も 403 で返る（#1868）。**種別を確かめに
+        // 行く往復は要らない**——サーバーが理由を名乗っている（実測 2026-08-26:
+        // `"reason": "fileNotDownloadable"` / `"Only files with binary content can be
+        // downloaded. Use Export with Docs Editors files."`）。Box の `web_link` は同型の
+        // 欠陥でも引っ掛かる signal が無く、失敗した後に `/web_links/{id}` を撃って
+        // 確かめる必要があった（#1864）が、こちらは事情が違う。
+        //
+        // **上のスコープ不足と同じ 403 なのが本題。** 生 JSON のまま出すと、直前の分岐が
+        // 示唆する「再ログインすれば直る」に読めてしまい、何度ログインし直しても直らない。
+        if status.as_u16() == 403 && body.contains("fileNotDownloadable") {
+            return AppError::GoogleDriveNotDownloadable;
+        }
         AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body))
     })
     .await
@@ -228,8 +240,9 @@ async fn list_children_page(
 /// Google Drive はフラット id 系（`gdrive://{id}`、ルート `"root"`）で、id だけで
 /// file/folder を判別できる（`mimeType == FOLDER_MIME`）ため取得は単一 `/files/{id}`
 /// エンドポイントで済む。ページングは nextPageToken カーソル、move は複数親モデル
-/// （`addParents`/`removeParents` PATCH）、`size` は JSON 文字列（native Google Docs は
-/// 欠落）という Box とは別の固有点を持つ。これらを provider 内に隠蔽し、共通ボディ
+/// （`addParents`/`removeParents` PATCH）、`size` は JSON 文字列（欠落するのはフォルダー。
+/// ネイティブ形式にも返るが本体バイトの量ではない・#1868。[`DriveFile::size`] 参照）
+/// という Box とは別の固有点を持つ。これらを provider 内に隠蔽し、共通ボディ
 /// （件数ループ・全ページ収集・trait ブリッジ）は [`RestCloudFileSystem`] が担う。
 pub struct GoogleDriveProvider {
     /// 祖先の id →（表示名, 直親の id）の覚え書き（#1778）。

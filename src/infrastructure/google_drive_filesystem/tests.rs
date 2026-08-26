@@ -303,6 +303,122 @@ fn test_open_read_strips_gdrive_scheme() {
     m.assert();
 }
 
+/// ネイティブ形式（Google ドキュメント等）の `open_read` は `GoogleDriveNotDownloadable`（#1868）。
+///
+/// 本文は実測（2026-08-26、`application/vnd.google-apps.document` に `?alt=media`）をそのまま
+/// 写したもの。**フォルダーに投げても同じ本文が返る**ので、この 1 本が両方を覆う。
+///
+/// **種別を確かめる往復は #1868 では足していない。** Box は引っ掛かる signal が無く
+/// `/web_links/{id}` を撃つ必要があった（#1864）が、Drive は応答本文が理由を名乗る。
+///
+/// ここで `?fields=` が 1 本飛ぶのは **#1869 のショートカット探索**で、#1868 とは別の理由
+/// （失敗したら参照先で引き直す）。ネイティブ形式は `shortcutDetails` を持たないので
+/// 参照先は `None` になり、**最初の 403 の診断がそのまま残る**——それをここで固定する。
+#[test]
+fn test_open_read_native_google_doc_is_not_downloadable() {
+    let mut server = Server::new();
+    let download = server
+        .mock("GET", Matcher::Regex(r"^/files/DOC\?alt=media".to_string()))
+        .with_status(403)
+        .with_body(
+            r#"{"error":{"code":403,"message":"Only files with binary content can be downloaded. Use Export with Docs Editors files.","errors":[{"message":"Only files with binary content can be downloaded. Use Export with Docs Editors files.","domain":"global","reason":"fileNotDownloadable","location":"alt","locationType":"parameter"}]}}"#,
+        )
+        .create();
+    // #1869 の探索。ショートカットではないので参照先は `None` になる。
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "DOC",
+        r#"{"id":"DOC","name":"native doc","mimeType":"application/vnd.google-apps.document"}"#,
+    );
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .open_read(&http!(client, url), Path::new("gdrive://DOC"))
+        .err()
+        .expect("ネイティブ形式は読めないので Err になるはず");
+
+    assert!(
+        matches!(err, AppError::GoogleDriveNotDownloadable),
+        "ネイティブ形式は GoogleDriveNotDownloadable へ落ちるはずが {err:?}"
+    );
+    download.assert();
+    probe.assert();
+}
+
+/// **スコープ不足の 403 は従来どおり再ログインを促す**（#1868）。
+///
+/// 本件の直しは同じ 403 にもう 1 本の規則を足すものなので、先に在った分岐を食わないことを
+/// 固定する。ここが逆転すると、本当に権限が足りていないときに「ブラウザーで書き出せ」と
+/// 案内することになり、#1868 と逆向きの誤誘導になる。
+#[test]
+fn test_open_read_scope_insufficient_still_asks_for_relogin() {
+    let mut server = Server::new();
+    // #1869 の探索は失敗の種類を問わず飛ぶ。ショートカットでなければ**最初の失敗**が
+    // そのまま返るので、スコープ不足の診断が「参照先を引けなかった」に化けない。
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "ABC",
+        r#"{"id":"ABC","name":"a.txt","mimeType":"text/plain"}"#,
+    );
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(403)
+        .with_body(
+            r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","errors":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#,
+        )
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .open_read(&http!(client, url), Path::new("gdrive://ABC"))
+        .err()
+        .expect("scope insufficient should error");
+
+    match err {
+        AppError::AuthorizationScopeInsufficient(service) => assert_eq!(service, "Google Drive"),
+        other => panic!("expected AuthorizationScopeInsufficient, got {other:?}"),
+    }
+    probe.assert();
+}
+
+/// **`fileNotDownloadable` を含んでいても 403 でなければ落とさない**（#1868）。
+///
+/// 判定は「その綴りが在るか」と「403 か」の 2 つで、`contains` だけを見る形に緩めると
+/// この test は同じ答えを返してしまう。Drive がこの理由を返すのは実測でも 403 のときだけ
+/// （`?alt=media` / `export`）なので、状態も規則の一部だと明示しておく。
+#[test]
+fn test_open_read_not_downloadable_wording_outside_403_stays_raw() {
+    let mut server = Server::new();
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "ABC",
+        r#"{"id":"ABC","name":"a.txt","mimeType":"text/plain"}"#,
+    );
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(500)
+        .with_body(r#"{"error":{"code":500,"message":"backend error","errors":[{"reason":"fileNotDownloadable"}]}}"#)
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .open_read(&http!(client, url), Path::new("gdrive://ABC"))
+        .err()
+        .expect("500 should error");
+
+    match err {
+        AppError::GoogleDriveError(msg) => assert!(msg.contains("500"), "status preserved: {msg}"),
+        other => panic!("expected GoogleDriveError, got {other:?}"),
+    }
+    probe.assert();
+}
+
 /// 単一セグメントの Google Drive パスに対し、**ルートまで**祖先を辿ってチェーンにする
 /// （#1778。複数親モデルの先頭親を採用）。
 #[test]

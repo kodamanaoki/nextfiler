@@ -371,6 +371,24 @@ pub enum AppError {
     OneDriveError(String),
     #[error("Google Drive error: {0}")]
     GoogleDriveError(String),
+    /// Google Drive の項目にダウンロードできる本体データが無い（#1868）。
+    ///
+    /// Google ドキュメント / スプレッドシート / スライド等（`application/vnd.google-apps.*`）は
+    /// Drive 上でのみ編集でき、バイト列としては存在しない。それでも一覧では通常のファイルと
+    /// 同じように並ぶ（`to_file_item` は folder 以外を一律 `FileType::File` にする）ため、
+    /// クロス FS コピー・外部への D&D／貼り付け・ハッシュ検証・ファイル分割・重複走査が
+    /// そのまま `open_read` を通る。
+    ///
+    /// **[`AppError::GoogleDriveError`] と分けるのは、利用者の次の一手が違うから。** Drive は
+    /// この拒否を 403 で返す（実測 2026-08-26: `reason: fileNotDownloadable`）が、
+    /// [`AppError::AuthorizationScopeInsufficient`] も 403 で、生 JSON のまま出すと
+    /// **再ログインすれば直るように読める**。何度ログインし直しても直らない。
+    ///
+    /// 出し方は**モーダル**（`Blocking`）。理由は
+    /// [`severity`](Self::severity) の test（`google_drive_not_downloadable_is_blocking_…`）に
+    /// 実測ごと書いてある。
+    #[error("Google Drive item has no binary content to download")]
+    GoogleDriveNotDownloadable,
     #[error("Dropbox error: {0}")]
     DropboxError(String),
     #[error("Box error: {0}")]
@@ -617,6 +635,7 @@ impl AppError {
             AppError::SharePointError(_) => "error-sharepoint",
             AppError::OneDriveError(_) => "error-onedrive",
             AppError::GoogleDriveError(_) => "error-google-drive",
+            AppError::GoogleDriveNotDownloadable => "error-google-drive-not-downloadable",
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
@@ -698,6 +717,7 @@ impl AppError {
             AppError::SharePointError(m) => vec![("message", m.clone().into())],
             AppError::OneDriveError(m) => vec![("message", m.clone().into())],
             AppError::GoogleDriveError(m) => vec![("message", m.clone().into())],
+            AppError::GoogleDriveNotDownloadable => vec![],
             AppError::DropboxError(m) => vec![("message", m.clone().into())],
             AppError::BoxError(m) => vec![("message", m.clone().into())],
             AppError::Unsupported => vec![],
@@ -847,6 +867,26 @@ mod tests {
     fn untrashable_name_is_blocking_because_the_hint_must_be_readable() {
         assert_eq!(
             AppError::UntrashableName("dot.".into()).severity(),
+            ErrorSeverity::Blocking
+        );
+    }
+
+    /// Drive のネイティブ形式の通知も**モーダル**（#1868）。
+    ///
+    /// 「ブラウザーで書き出せば持ち出せる＝次の一手があるからトースト」に見えるが、#1706 と
+    /// 同じ理由で入りきらない。**実機で測った**（2026-08-26。実 Google Drive の
+    /// `EU5 オスマン序盤戦略解説` をローカルへコピー）ところ、`NextFilerToast` は
+    /// 「この項目はダウンロードできる本体データ」で切れ、**何のファイルの話かも次の一手も
+    /// 読めなかった**。
+    ///
+    /// **モーダルにしても積み上がらない。** `cross_fs_copy_items` は最初のエラーで打ち切って
+    /// 返すので、ネイティブ形式が何件混ざったフォルダーでもエラーは 1 回きり。「一覧に混ざる
+    /// ぶんだけダイアログが出る」というのは（この test を書いた最初の版で書いた）思い込みで、
+    /// コードを読むまで確かめていなかった。
+    #[test]
+    fn google_drive_not_downloadable_is_blocking_because_the_hint_must_be_readable() {
+        assert_eq!(
+            AppError::GoogleDriveNotDownloadable.severity(),
             ErrorSeverity::Blocking
         );
     }

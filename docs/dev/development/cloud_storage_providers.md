@@ -196,7 +196,7 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 |----------|---------|--------|
 | `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。 |
 | `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（`path_collection` で祖先チェーン、深さに依らず 1 往復）を override。ページングは offset+total_count。 |
-| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`copies_folders` = `false`（`files.copy` がフォルダーを 403 `cannotCopyFile` で拒む, #1844）。`size` は JSON 文字列。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
+| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`copies_folders` = `false`（`files.copy` がフォルダーを 403 `cannotCopyFile` で拒む, #1844）。`size` は JSON 文字列。ネイティブ形式（`application/vnd.google-apps.*`）は本体バイトを持たず `?alt=media` が 403 `fileNotDownloadable` → `check_drive_response` が `AppError::GoogleDriveNotDownloadable` へ落とす（#1868。**種別を確かめる往復は要らない**——Box の `web_link` と違い、サーバーが理由を名乗る）。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
 
 #### 祖先チェーンの補完（`resolve_virtual_path`, #1778）
 
