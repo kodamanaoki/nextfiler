@@ -200,6 +200,29 @@ fn run_gd_copy_preserving_dir_times(
     run_gd_copy_with(srcs, src_fs, dest_dir, dest_fs, true)
 }
 
+/// [`run_gd_copy`] の衝突時の選択を差し替えられる版（#1878）。
+fn run_gd_copy_choosing(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+    choice: OverwriteChoice,
+) -> Result<(), AppError> {
+    let ui = FixedChoiceDelegate(choice);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+    );
+    result
+}
+
 fn run_gd_copy_with(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -629,5 +652,94 @@ fn test_id_based_dest_stamps_files_on_the_real_id() {
     assert_eq!(
         written_to, touched,
         "書き込み先と日時の宛先が食い違っている"
+    );
+}
+
+/// 出所を開けなかったら、宛先に**器を作らない**（#1878）。
+///
+/// フラット id 系（Box / Google Drive）は `open_write` に実 id が要るので書き込み先の実体を
+/// 先に作る。それを `open_read` より前に置くと、Google Drive のネイティブ形式（#1868）や
+/// Box の `web_link`（#1864）のように**本体バイトを持たない項目**をコピーしたとき、名前まで
+/// 正しい 0 バイトのファイルだけが宛先に残る——利用者からは「コピーできたが中身が空」に見え、
+/// 失敗したことすら伝わらない。#1864 は `open_read` の遅延をやめて `open_write` より前に失敗を
+/// 出したが、`create_file` はさらにその手前にあるので届いていなかった（宛先がローカルだと
+/// `open_write` が `File::create` で `open_read` の後にあるため、そこだけ見ると直って見える）。
+///
+/// 見るのは `create_file` が **1 回も呼ばれないこと**。「書き込みが無い」（`open_write` が 0 回）
+/// では足りない——器は `create_file` だけで出来上がる。
+#[test]
+fn test_id_based_dest_creates_nothing_when_source_cannot_be_read() {
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\local\\native.gdoc");
+    // 本体バイトを持たない項目。`read_data` は仕込まない。
+    src.set_open_read_unsupported(file_path.clone());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
+
+    let result = run_gd_copy(vec![file_path], src_fs, PathBuf::from("ROOT"), dest_fs);
+
+    assert!(
+        matches!(result, Err(AppError::Unsupported)),
+        "出所の失敗がそのまま伝播すべき; got: {:?}",
+        result
+    );
+
+    let calls = dest_inner.get_calls();
+    assert!(
+        create_file_calls(&calls).is_empty(),
+        "読めない項目に対して器を作ってはならない; got: {:?}",
+        create_file_calls(&calls)
+    );
+    assert!(
+        open_write_paths(&calls).is_empty(),
+        "書き込みも行われないはず; got: {:?}",
+        open_write_paths(&calls)
+    );
+}
+
+/// 「両方残す」で別名を採る経路でも器を作らない（#1878）。
+///
+/// `create_file` の呼び出しは 2 か所ある——衝突しなかった経路と、衝突を「両方残す」（#801）で
+/// 解いて別名を採番した経路。**対で入った分岐が対でテストされているとは限らない**ので、
+/// 採番したほうも独立に見る。上書き（`Overwrite`）は既存の実 id をそのまま使うため新しい器は
+/// 増えず、その契約は `test_local_to_id_based_overwrite_no_duplicate` が既に固定している。
+#[test]
+fn test_id_based_dest_creates_nothing_for_keep_both_when_source_cannot_be_read() {
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\local\\link.txt");
+    src.set_open_read_unsupported(file_path.clone());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    // 宛先に同名が居る＝衝突する。選択は「両方残す」なので、採番した別名で新規に作る腕を通る。
+    let dest_fs: Arc<dyn FileSystem> =
+        Arc::new(GdMockFs::new(dest_inner.clone()).with_existing("link.txt", "EXISTING_ID"));
+
+    let result = run_gd_copy_choosing(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("ROOT"),
+        dest_fs,
+        OverwriteChoice::KeepBoth,
+    );
+
+    assert!(
+        matches!(result, Err(AppError::Unsupported)),
+        "出所の失敗がそのまま伝播すべき; got: {:?}",
+        result
+    );
+
+    let calls = dest_inner.get_calls();
+    assert!(
+        create_file_calls(&calls).is_empty(),
+        "別名でも器を作ってはならない; got: {:?}",
+        create_file_calls(&calls)
+    );
+    assert!(
+        open_write_paths(&calls).is_empty(),
+        "書き込みも行われないはず; got: {:?}",
+        open_write_paths(&calls)
     );
 }
