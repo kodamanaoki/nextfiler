@@ -157,9 +157,12 @@ impl BoxEntry {
     /// `web_link` を表せないので、そちらを通した後では「ブックマークだった」ことが
     /// 失われる。判定は応答の `type` をそのまま読む唯一の場所。
     ///
-    /// 未知の `type` は `File` へ落とす。Box が族を増やしたときに `/web_link/{id}` を
-    /// 名乗ると**参照先へリダイレクトされる**（実測 #1859）ため、当たらない綴りより
-    /// 素直に 404 になる `/file/{id}` のほうが誤解を生まない。
+    /// 未知の `type` は `File` へ落とす。**[`to_file_item`](Self::to_file_item) の既定と
+    /// 揃える**ため——あちらも folder 以外を `File` にするので、一覧に「ファイル」として
+    /// 並んでいる項目のパスがファイル URL になり、2 つの綴りが同じ既定で動く。
+    /// （どの綴りが「まし」かでは決めない。実測 2026-08-26・#1859 では
+    /// `/web_link/{file の id}` も `/file/{web_link の id}` も同じ 404 ページで、
+    /// 外した綴り同士に差は無かった。）
     pub fn web_url_kind(&self) -> BoxItemKind {
         match self.entry_type.as_str() {
             FOLDER_TYPE => BoxItemKind::Folder,
