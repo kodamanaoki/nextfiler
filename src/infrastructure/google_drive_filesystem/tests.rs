@@ -1081,8 +1081,7 @@ fn browser_url_uses_web_view_link() {
         .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
         .match_query(Matcher::UrlEncoded(
             "fields".into(),
-            // ショートカットの参照先も同じ往復で取る（#1869）。
-            "id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType)".into(),
+            "id,name,mimeType,webViewLink".into(),
         ))
         .with_status(200)
         .with_header("content-type", "application/json")
@@ -3063,72 +3062,6 @@ fn open_read_does_not_probe_on_success() {
 
     assert_eq!(buf, "hello drive");
     probe.assert();
-}
-
-/// ショートカット自身の `webViewLink` が返らなければ**参照先のもの**へ落ちる（#1869）。
-#[test]
-fn browser_url_falls_back_to_the_shortcut_target() {
-    let mut server = Server::new();
-    let shortcut = server
-        .mock("GET", Matcher::Regex(r"^/files/SC1\?fields=".to_string()))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(gd_shortcut(
-            "SC1",
-            "docs へのショートカット",
-            "T1",
-            Some("application/vnd.google-apps.folder"),
-        ))
-        .expect(1)
-        .create();
-    let target = server
-        .mock("GET", Matcher::Regex(r"^/files/T1\?fields=".to_string()))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(
-            r#"{"id":"T1","name":"docs","mimeType":"application/vnd.google-apps.folder",
-                "webViewLink":"https://drive.google.com/drive/folders/T1"}"#,
-        )
-        .expect(1)
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let url = fs.browser_url(&PathBuf::from("gdrive://SC1")).unwrap();
-
-    assert_eq!(url, "https://drive.google.com/drive/folders/T1");
-    shortcut.assert();
-    target.assert();
-}
-
-/// **ショートカット自身の URL が返るならそちらを使う**（#1869）。
-///
-/// Drive が参照先へ転送するので、追加の往復を払ってまで綴りを変える理由が無い。
-/// 参照先の取得に `.expect(0)` を置いて、無条件に引き直す実装を落とす。
-#[test]
-fn browser_url_prefers_the_shortcut_own_link() {
-    let mut server = Server::new();
-    let _shortcut = server
-        .mock("GET", Matcher::Regex(r"^/files/SC1\?fields=".to_string()))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(
-            r#"{"id":"SC1","name":"docs へのショートカット",
-                "mimeType":"application/vnd.google-apps.shortcut",
-                "webViewLink":"https://drive.google.com/file/d/SC1/view",
-                "shortcutDetails":{"targetId":"T1",
-                "targetMimeType":"application/vnd.google-apps.folder"}}"#,
-        )
-        .create();
-    let target = server
-        .mock("GET", Matcher::Regex(r"^/files/T1\?fields=".to_string()))
-        .expect(0)
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let url = fs.browser_url(&PathBuf::from("gdrive://SC1")).unwrap();
-
-    assert_eq!(url, "https://drive.google.com/file/d/SC1/view");
-    target.assert();
 }
 
 /// **自分自身を指す応答では引き直さない**（#1869）。

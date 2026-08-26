@@ -42,11 +42,7 @@ const MAX_ANCESTOR_HOPS: usize = 64;
 const ANCESTOR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// ブラウザーで開く URL を取るためのフィールド（#858）。`DriveFile` は `name` / `mimeType` を
 /// 必須で持つため、`webViewLink` だけを要求すると復元に失敗する。
-/// `shortcutDetails` を相乗りさせるのは、**ショートカット自身の `webViewLink` が参照先を
-/// 開くとは限らない**ため（#1869）。既に 1 往復しているので、材料をここで揃えておけば
-/// 落ちたときのフォールバックが 1 往復で済む。
-const FIELDS_WITH_WEB_VIEW_LINK: &str =
-    "id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType)";
+const FIELDS_WITH_WEB_VIEW_LINK: &str = "id,name,mimeType,webViewLink";
 /// 1 ページあたりの取得件数（Google Drive の上限）。
 const PAGE_SIZE: u64 = 1000;
 /// 継続カーソルに**その列挙が実際に使った親 id** を綴じ込むための区切り（#1869）。
@@ -909,33 +905,21 @@ impl CloudProvider for GoogleDriveProvider {
     /// コピーの [`crate::domain::cloud_web_url::google_drive_web_url`] はそうしている）が、
     /// あちらは API 往復を許さない best-effort。実行経路は 1 往復を許せるので、
     /// ドキュメント種別ごとの正しいエディター URL を返す `webViewLink` を使う。
-    /// ショートカットで `webViewLink` が返らなければ**参照先のもの**へ落ちる（#1869）。
-    ///
-    /// 落ちる先を用意するのは、この FS で `webViewLink` が欠ける実例が
-    /// 「参照先を持つ項目」だからで（#1847 の `web_link` と同じ形——欠けるのは種別ごと）、
-    /// 欠けたまま `Err` を返すと**フォルダーへのショートカットを外部で開けない**。
-    /// ショートカット自身の URL が返るなら**そちらを使う**——Drive が参照先へ転送するので、
-    /// 追加の往復を払ってまで綴りを変える理由が無い。
+    /// **ショートカットも何も変えない**（#1869）。実測 2026-08-26（実アカウント）:
+    /// ショートカットの `files.get` は `webViewLink` を返し、その値は
+    /// `https://drive.google.com/file/d/{ショートカットの id}/view?usp=drivesdk`
+    /// ——つまり**参照先ではなくショートカット自身**を指す。返らない前提で参照先へ
+    /// 落ちる腕を書きかけたが、**その腕は到達しない**うえ「Drive が参照先へ転送する」と
+    /// いう根拠も測れていなかったので置かない。
     fn browser_url(&self, fs: &RestCloudFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         let file_id = extract_file_id(path);
-        block_on_async(async {
+        let file = block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
-            let file = fetch_drive_file(&http, &file_id, FIELDS_WITH_WEB_VIEW_LINK).await?;
-            let target = file.shortcut_target_id().map(str::to_owned);
-            if let Some(link) = file.web_view_link {
-                return Ok(link);
-            }
-            if let Some(target) = target {
-                let target_file =
-                    fetch_drive_file(&http, &target, FIELDS_WITH_WEB_VIEW_LINK).await?;
-                if let Some(link) = target_file.web_view_link {
-                    return Ok(link);
-                }
-            }
-            Err(AppError::GoogleDriveError(format!(
-                "No webViewLink for: {file_id}"
-            )))
-        })?
+            fetch_drive_file(&http, &file_id, FIELDS_WITH_WEB_VIEW_LINK).await
+        })??;
+
+        file.web_view_link
+            .ok_or_else(|| AppError::GoogleDriveError(format!("No webViewLink for: {file_id}")))
     }
 }

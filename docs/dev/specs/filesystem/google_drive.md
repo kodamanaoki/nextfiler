@@ -232,11 +232,24 @@ Drive のショートカット（`application/vnd.google-apps.shortcut`）は**�
 | `FileItem.file_type` | 参照先の `targetMimeType` | フォルダーへのショートカットをフォルダーとして並べる。往復ゼロ（`files.list` の応答に載る） |
 | 配下の列挙（`list_page`） | 参照先の id | ショートカットの下へ降りられるようにする |
 | 本体の読み取り（`open_read`） | 参照先の id | ショートカットに `alt=media` は成立しない |
-| `browser_url` | ショートカット自身。返らなければ参照先 | Drive が参照先へ転送するので、返る限り往復を増やさない |
+| `browser_url` | **何も変えない**（ショートカット自身） | `webViewLink` はショートカットにも返る（下記の実測）。落ちる先を用意しても到達しない |
 
 参照先が削除済み・権限が無いと `targetMimeType` はフィールドごと落ちるので、種別は自分の
 mime（＝ショートカット）へ戻り、**リンク切れはファイルとして並ぶ**。フォルダーに倒すと
 「空のフォルダー」に見えて、症状としては悪化する。
+
+**サイズは 0 のまま。** `shortcutDetails` は参照先の id と mime しか持たず、参照先のサイズを
+知るには 1 件ごとにもう 1 往復要る。一覧の件数ぶん往復を払う価値は無いと判断した。
+
+#### 実測（2026-08-26・実アカウント）
+
+| 測ったこと | 結果 |
+| --- | --- |
+| `files.list` の `shortcutDetails` | 返る（フォルダーへのショートカットが `<DIR>` として並んだ） |
+| `files.get` の `shortcutDetails` | 返る（`targetId` が取れて引き直しが成立した） |
+| ショートカット id への `?alt=media` | **失敗する**。引き直しを外した対照ビルドでは同じ項目のプレビューが「プレビューを生成できませんでした 0 B」になり、入れた版は参照先の画像を描画した |
+| ショートカットの `webViewLink` | **返る**。値は `https://drive.google.com/file/d/{ショートカットの id}/view?usp=drivesdk` ＝**参照先ではなく自分自身**を指す |
+| 参照先を削除したショートカット | `targetMimeType` が落ち、一覧では「ファイル」として並ぶ |
 
 #### 差し替えの引き金
 
@@ -303,7 +316,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ） |
 | タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PATCH /files/{id}` `{ "modifiedTime": ... }`（更新日時のみ。作成/アクセス日時は非対応） |
 | 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
-| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink,shortcutDetails(targetId,targetMimeType)`（`webViewLink` が返らないショートカットは参照先のものへ落ちる。4.4, #1869） |
+| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `GET /files/{id}?fields=id,name,mimeType,webViewLink`（ショートカットも同じ。4.4 の実測） |
 | Office 直リンク取得 | `document_url` | ❌ 非サポート | Google Drive にデスクトップ Office 用の直リンクは無い |
 
 ### 5.1.1 ファイルの実行（外部オープン、#858）
