@@ -1596,6 +1596,7 @@ impl CrossFsCtx<'_> {
 /// なので、そこから `file_name()` を導くとコピー元の表記に戻ってしまう——ローカル FS の
 /// `get_item` は `FindFirstFileW` の `cFileName`、つまりディスク上の実表記を返すので、
 /// `Report.txt` で引いても `report.txt` が出る。
+///
 /// `name` / `source` を [`FileItem`](crate::domain::file_system::FileItem) から導かずに受けるのは、
 /// **変換して書き出す項目では両方が出所と違う**ため（#1874）。名前は拡張子の付いた宛先の名前で、
 /// サイズは「まだ分からない」（一覧の値は本体バイトの量ではない）。
@@ -1755,20 +1756,24 @@ fn copy_one_item(
             // 見に行くのは**この経路と外部への D&D／貼り付けだけ**。ハッシュ検証・ファイル分割・
             // 重複走査は `open_read` を直に呼び、#1868 の診断で止まるのが正しい（変換結果を
             // 相手にしても、出所の同一性も Drive 上の重複も分からない）。
-            let export_plan = ctx
-                .src_fs
-                .as_exportable()
-                .and_then(|fs| fs.export_plan(&item.name, item.subkind));
-            converted |= export_plan.is_some();
-            let dest_name = export_plan
+            //
+            // **書き出す FS を計画と一緒に持ち回る。** 後で引き直す形にすると「計画は在るのに
+            // 書き出せない」という到達しない腕を書くことになり、そこへ置いたエラーは決して
+            // 出ないまま診断だけが増える。
+            let export = ctx.src_fs.as_exportable().and_then(|fs| {
+                fs.export_plan(&item.name, item.subkind)
+                    .map(|plan| (fs, plan))
+            });
+            converted |= export.is_some();
+            let dest_name = export
                 .as_ref()
-                .map_or(item.name.as_str(), |plan| plan.file_name.as_str());
+                .map_or(item.name.as_str(), |(_, plan)| plan.file_name.as_str());
             let target_path = join_child(&current_dest_dir, dest_name);
             // 競合ダイアログへ出す出所側の材料。**変換するならサイズは「不明」**——一覧の
             // `size` は本体バイトの量ではなく（Drive のネイティブ形式では桁が違う）、変換後の
             // 実バイト数は `open_export` の応答まで分からない。ここで往復を先払いして確かめる
             // 形は採らない（尋ねる前にダウンロードが始まることになる）。
-            let source_side = match export_plan {
+            let source_side = match export {
                 Some(_) => ConflictSide {
                     size: None,
                     ..ConflictSide::of(&item)
@@ -1851,7 +1856,7 @@ fn copy_one_item(
             // （実測: 25,403 に対し 3,032,344 ＝約 119 倍）。ここへ入れるとバーが最初の 1 チャンクで
             // 振り切れる。本当の総量は `open_export` の応答（`Content-Length`）が名乗るので、
             // それまでは 0 ＝「バイト進捗を持たない通知」（`ByteProgressScope::Item` の規約）。
-            let mut file_total_bytes = match export_plan {
+            let mut file_total_bytes = match export {
                 Some(_) => 0,
                 None => item.size,
             };
@@ -1870,14 +1875,8 @@ fn copy_one_item(
             // 受け取れる**のは、`open_read` が `open_write` より前にあるから（#1878）——順序が
             // 逆なら、アップロードを始めた後にしか本当の総量が分からず、進捗にもサイズヒントにも
             // 間に合わない。名乗らなかった（チャンク転送）なら 0 のまま＝総量不明で運ぶ。
-            let mut reader = match &export_plan {
-                Some(plan) => {
-                    let exportable = ctx.src_fs.as_exportable().ok_or_else(|| {
-                        AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "Source file system planned an export but cannot perform one",
-                        ))
-                    })?;
+            let mut reader = match &export {
+                Some((exportable, plan)) => {
                     let (reader, size) = exportable.open_export(&src_path, plan)?;
                     file_total_bytes = size.unwrap_or(0);
                     reader
@@ -1906,7 +1905,7 @@ fn copy_one_item(
             // 宛先がクラウドなら誤った総量で `Content-Range` を組むことになる（#1874）。
             // `Content-Length` を採れなかったときは `None`＝「不明」で、再開可能セッションが
             // 終端を `is_last` で確定する既定の経路へ落ちる。
-            let write_size_hint = match export_plan {
+            let write_size_hint = match export {
                 Some(_) => (file_total_bytes > 0).then_some(file_total_bytes),
                 None => Some(item.size),
             };
