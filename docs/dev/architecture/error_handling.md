@@ -32,7 +32,8 @@ NextFiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
 | `Unauthorized` | — | トークン無効・期限切れ（要再認証）。専用キー `error-unauthorized` を持つ（#1652 以前は `error-authentication` へ固定文言 `"Unauthorized"` を差し込んでいた） |
 | `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
-| `GoogleDriveNotDownloadable(Option<String>)` | 項目名（引けなければ `None`） | Google ドキュメント等、Drive 上にしか実体が無い項目のダウンロード（#1868。403 `fileNotDownloadable`）。スコープ不足と同じ 403 なので型で分ける。**名前の有無でキーを分ける**（PR#1876 レビュー P2）——空文字を差し込むと「「」は…」という壊れた文になる |
+| `GoogleDriveNotDownloadable(Option<String>)` | 項目名（引けなければ `None`） | Drive 上にしか実体が無く**書き出しにも対応していない**項目のダウンロード（#1868。403 `fileNotDownloadable`）。スコープ不足と同じ 403 なので型で分ける。**名前の有無でキーを分ける**（PR#1876 レビュー P2）——空文字を差し込むと「「」は…」という壊れた文になる。#1874 で Google ドキュメント／スプレッドシート／スライド等は `export` で持ち出せるようになったので、**文言はそれらを名指ししない**（残るのはフォーム・サイト等） |
+| `GoogleDriveExportTooLarge(Option<String>)` | 項目名（引けなければ `None`） | 書き出し（`files/{id}/export`）の 10 MB 上限超過（#1874。403 `exportSizeLimitExceeded`）。上の 2 つと**同じ 403 だが利用者の次の一手が違う**（再ログインでも諦めでもなく「ブラウザーから落とす」）ので、分けないと生 JSON になる |
 | `InvalidPath(ErrorDetail)` | 詳細文（キー or 生文字列） | パース不能・形式不正なパス |
 | `InvalidFileName(String)` | ファイル名 | OS が受け付けないファイル名 |
 | `OperationCancelled` | — | ユーザーが進捗ダイアログをキャンセル |

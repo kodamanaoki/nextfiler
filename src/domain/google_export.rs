@@ -76,7 +76,9 @@ impl GoogleNativeKind {
             Self::Document => {
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             }
-            Self::Spreadsheet => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            Self::Spreadsheet => {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            }
             Self::Presentation => {
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             }
@@ -208,7 +210,11 @@ mod tests {
             assert_eq!(kind.extension(), ext, "{kind:?} の拡張子");
             let plan = kind.plan("memo");
             assert_eq!(plan.mime_type, mime, "{kind:?} の計画の mime");
-            assert_eq!(plan.file_name, format!("memo.{ext}"), "{kind:?} の計画の名前");
+            assert_eq!(
+                plan.file_name,
+                format!("memo.{ext}"),
+                "{kind:?} の計画の名前"
+            );
         }
     }
 

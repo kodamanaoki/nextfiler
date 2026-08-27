@@ -31,11 +31,13 @@ const LISTING_SIZE: u64 = 25_403;
 /// `export` が返す本体。
 const EXPORTED: &[u8] = b"PK\x03\x04 exported docx bytes";
 
+/// ネイティブ形式 1 件の仕込み: `(種別, 書き出した本体, `Content-Length` を名乗るか)`。
+type NativeItem = (GoogleNativeKind, Vec<u8>, bool);
+
 /// Google Drive 相当の**出所** FS。ネイティブ形式は `open_read` で読めず、`export` でだけ運べる。
 struct DriveMockFs {
     inner: Arc<MockFileSystem>,
-    /// パス → (種別, 書き出した本体, `Content-Length` を名乗るか)。
-    natives: Mutex<HashMap<PathBuf, (GoogleNativeKind, Vec<u8>, bool)>>,
+    natives: Mutex<HashMap<PathBuf, NativeItem>>,
     /// `open_export` が受け取った `(パス, 要求した形式)`。
     exports: Mutex<Vec<(PathBuf, String)>>,
 }
@@ -56,7 +58,12 @@ impl DriveMockFs {
     }
 
     /// `Content-Length` を名乗らない（チャンク転送）版。
-    fn with_native_of_unknown_length(self, path: &str, kind: GoogleNativeKind, body: &[u8]) -> Self {
+    fn with_native_of_unknown_length(
+        self,
+        path: &str,
+        kind: GoogleNativeKind,
+        body: &[u8],
+    ) -> Self {
         self.add_native(path, kind, body, false);
         self
     }
@@ -71,7 +78,7 @@ impl DriveMockFs {
             .insert(path, (kind, body.to_vec(), known_length));
     }
 
-    fn native(&self, path: &Path) -> Option<(GoogleNativeKind, Vec<u8>, bool)> {
+    fn native(&self, path: &Path) -> Option<NativeItem> {
         self.natives.lock().unwrap().get(path).cloned()
     }
 
@@ -283,7 +290,11 @@ fn an_export_without_a_length_is_carried_with_an_unknown_size() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
     let run = run_copy(src, dest, OverwriteChoice::Overwrite);
 
-    assert!(run.result.is_ok(), "長さ不明でも運べること: {:?}", run.result);
+    assert!(
+        run.result.is_ok(),
+        "長さ不明でも運べること: {:?}",
+        run.result
+    );
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.docx")),
         Some(EXPORTED.to_vec())
@@ -319,6 +330,48 @@ fn the_conflict_is_detected_against_the_exported_name() {
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.docx")),
         None,
         "スキップしたのに書き込んではならない"
+    );
+}
+
+/// **フラット id の宛先でも、照会するのは書き出し後の名前**（#1874 / #774）。
+///
+/// 上のテストはパスベースの宛先で、衝突は合成パスの `exists` で拾われる。**フラット id 系
+/// （Box / Google Drive）はそこを通らない**——合成パスが有効な id にならないので、
+/// `resolve_existing(dir, 名前)` で名前照合する。守っている窓が別なので、対で見ないと
+/// 「宛先がクラウドのときだけ確認を出さずに上書きする」が残る（#1871 で学んだ形）。
+#[test]
+fn a_flat_id_destination_also_resolves_the_exported_name() {
+    let dest = Arc::new(
+        MockFileSystem::new(vec!["ROOT"]).with_flat_id_children("ROOT", vec!["メモ.docx"]),
+    );
+    let src = Arc::new(drive_with_a_document());
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcomes, result) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://DOC")],
+        src_fs,
+        PathBuf::from("ROOT"),
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+    );
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "既存の `メモ.docx` を名前照合で見つけてスキップすること; got: {:?}",
+        outcomes[0].kind
+    );
+    assert!(
+        dest.get_calls()
+            .iter()
+            .all(|c| !matches!(c, CallLog::CreateFile(..))),
+        "スキップしたのに器を作ってはならない; got: {:?}",
+        dest.get_calls()
     );
 }
 

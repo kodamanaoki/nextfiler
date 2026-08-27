@@ -3618,7 +3618,9 @@ fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
             .unwrap_or_else(|e| panic!("{kind:?} の export は成功するはず: {e:?}"));
 
         let mut buf = String::new();
-        reader.read_to_string(&mut buf).expect("read should succeed");
+        reader
+            .read_to_string(&mut buf)
+            .expect("read should succeed");
         assert_eq!(buf, body, "{kind:?} の本体");
         assert_eq!(
             size,
@@ -3659,7 +3661,9 @@ fn export_without_a_content_length_reports_an_unknown_size() {
         .expect("チャンク転送でも開けること");
 
     let mut buf = String::new();
-    reader.read_to_string(&mut buf).expect("read should succeed");
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
     assert_eq!(buf, "chunked bytes");
     assert_eq!(size, None, "名乗っていない長さを埋めないこと");
 }
@@ -3756,7 +3760,9 @@ fn export_retries_a_shortcut_with_its_target_id() {
         .expect("参照先で引き直して開けること");
 
     let mut buf = String::new();
-    reader.read_to_string(&mut buf).expect("read should succeed");
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
     assert_eq!(buf, "target bytes");
     assert_eq!(size, Some("target bytes".len() as u64));
     first.assert();

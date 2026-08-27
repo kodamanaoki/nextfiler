@@ -639,7 +639,11 @@ mod tests {
             vec!["d", "d\\sub", "d\\sub\\deep.bin", "d\\f.txt"],
             "ディレクトリ記述子は配下より先"
         );
-        assert_eq!(out.entries[2].size, Some(3), "サイズは列挙結果をそのまま使う");
+        assert_eq!(
+            out.entries[2].size,
+            Some(3),
+            "サイズは列挙結果をそのまま使う"
+        );
         assert!(out.entries[1].is_dir);
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
@@ -822,10 +826,13 @@ mod tests {
     use crate::domain::file_system::{ExportPlan, ExportableFileSystem};
     use crate::domain::google_export::GoogleNativeKind;
 
+    /// 列挙が返す子 1 件: `(名前, 種別, サイズ, 細分種別)`。
+    type Child = (&'static str, FileType, u64, Option<ItemSubkind>);
+
     /// Google Drive 相当の出所。ネイティブ形式には細分種別を載せ、変換の計画を返す。
     struct DriveFs {
-        /// `(パス, 子)`。子は `(名前, 種別, サイズ, 細分種別)`。
-        tree: Vec<(&'static str, Vec<(&'static str, FileType, u64, Option<ItemSubkind>)>)>,
+        /// `(パス, その直下の子)`。
+        tree: Vec<(&'static str, Vec<Child>)>,
     }
 
     impl FileSystem for DriveFs {

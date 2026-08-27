@@ -1778,7 +1778,10 @@ fn copy_one_item(
 
             // 既存検出（競合判定）: ID ベース FS は resolve_existing で実体（実 id）を探す。
             // 既定（None）の場合はパスベースとして合成パスの存在を汎用 exists で確認する。
-            let existing = match ctx.w_dest_fs.resolve_existing(&current_dest_dir, dest_name)? {
+            let existing = match ctx
+                .w_dest_fs
+                .resolve_existing(&current_dest_dir, dest_name)?
+            {
                 Some(handle) => Some(handle),
                 None if !ctx.w_dest_fs.requires_create_before_write() => ctx
                     .dest_fs
