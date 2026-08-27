@@ -89,6 +89,8 @@ pub struct MockFileSystem {
     /// を呼ぶ。CI で外部アプリを起動しないよう、分岐の検証は**未登録（＝失敗）**の
     /// まま行うこと。
     pub web_openable: bool,
+    /// `as_exportable()` を `Some` にするか（#1874）。
+    pub exportable: bool,
     /// `document_url()` が返す URL。パス→URL（#858）。
     pub document_urls: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// `browser_url()` が返す URL。パス→URL（#858）。
@@ -282,6 +284,7 @@ impl MockFileSystem {
             shell_delete_missing: 0,
             shell_restore_nothing: false,
             web_openable: false,
+            exportable: false,
             document_urls: Arc::new(Mutex::new(HashMap::new())),
             browser_urls: Arc::new(Mutex::new(HashMap::new())),
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
@@ -389,6 +392,15 @@ impl MockFileSystem {
     /// 実行経路が外部アプリを起動しないまま分岐だけを検証できる。
     pub fn web_openable(mut self) -> Self {
         self.web_openable = true;
+        self
+    }
+
+    /// `as_exportable()` が `Some` を返す（Google Drive 相当）モックにする（#1874）。
+    ///
+    /// 変換するかは項目ごとに `subkind` が決める——`Some` を返すこと自体は「必ず変換する」
+    /// ではない。名前の作り方は実装と同じ単一ソース（`GoogleNativeKind::plan`）を通す。
+    pub fn exportable(mut self) -> Self {
+        self.exportable = true;
         self
     }
 
@@ -674,6 +686,11 @@ impl FileSystem for MockFileSystem {
             .then_some(self as &dyn WebOpenableFileSystem)
     }
 
+    fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
+        self.exportable
+            .then_some(self as &dyn crate::domain::file_system::ExportableFileSystem)
+    }
+
     fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> {
         self.watchable.then_some(self as &dyn WatchableFileSystem)
     }
@@ -705,6 +722,38 @@ struct StubDirectoryWatch;
 impl DirectoryWatch for StubDirectoryWatch {
     fn wait_until_armed(&self, _timeout: std::time::Duration) -> bool {
         true
+    }
+}
+
+/// 変換して書き出す能力（#1874）。判定は Google Drive の実装と同じく `subkind` だけを見る。
+impl crate::domain::file_system::ExportableFileSystem for MockFileSystem {
+    fn export_plan(
+        &self,
+        name: &str,
+        subkind: Option<crate::domain::file_system::ItemSubkind>,
+    ) -> Option<crate::domain::file_system::ExportPlan> {
+        match subkind {
+            Some(crate::domain::file_system::ItemSubkind::GoogleNative(kind)) => {
+                Some(kind.plan(name))
+            }
+            _ => None,
+        }
+    }
+
+    fn open_export(
+        &self,
+        path: &Path,
+        _plan: &crate::domain::file_system::ExportPlan,
+    ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
+        let data = self
+            .read_data
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        let len = data.len() as u64;
+        Ok((Box::new(std::io::Cursor::new(data)), Some(len)))
     }
 }
 
