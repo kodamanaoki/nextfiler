@@ -104,7 +104,8 @@ pub enum PathFormat {
 /// スタブを渡す。取得できないとき（8.3 生成が無効なボリューム / 実在しないパス）は `None`。
 pub type ShortNameResolver = fn(&Path) -> Option<PathBuf>;
 
-/// 8.3 を要求しない書式のための解決関数。呼ばれたら実装の綴じ忘れなので `None` を返す。
+/// [`PathFormatter::native`] が持つ解決関数。[`PathFormat::Short83`] 以外からは呼ばれないので
+/// 到達しない（到達しても `None` で 8.3 を諦めるだけ）。
 fn no_short_name(_: &Path) -> Option<PathBuf> {
     None
 }
@@ -149,6 +150,7 @@ impl PathFormatter {
             return (base, false);
         };
         match self.format {
+            // `Quoted` は上で処理済み（網羅のためだけにここへ並ぶ）。
             PathFormat::Native | PathFormat::Quoted => (base, false),
             PathFormat::ForwardSlash => (base.replace('\\', "/"), false),
             PathFormat::DoubleBackslash => (base.replace('\\', "\\\\"), false),

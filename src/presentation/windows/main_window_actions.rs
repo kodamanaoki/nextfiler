@@ -41,20 +41,23 @@ fn copy_path_submenu(
     use crate::presentation::command_registry;
     use crate::presentation::components::menu::MenuNode;
     use crate::presentation::components::menu_builder::MenuBuilder;
-    use crate::presentation::glyph_icon::glyph;
 
     let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
     for node in menu::COPY_PATH_SUBMENU {
         builder = match node {
-            // 掲載コマンドは menu_key を必ず持つ（レジストリ側で保証）。メニューバーの
-            // 組み立て（`menu::create_menu`）と同じ引き方にしてある。
-            MenuNode::Item(id) => {
-                let label = command_registry::by_id(*id)
-                    .and_then(|c| c.menu_key)
-                    .map(tr)
-                    .unwrap_or_default();
-                builder.add_icon_item(*id, &label, glyph::COPY)
-            }
+            // ラベルもグリフもレジストリから引く（メニューバーの組み立て
+            // `menu::create_menu` と同じ引き方）。ここへ書き写すと、レジストリ側の
+            // グリフを替えてもこのサブメニューだけ古いままになる。
+            MenuNode::Item(id) => match command_registry::by_id(*id) {
+                Some(command) => {
+                    let label = command.menu_key.map(tr).unwrap_or_default();
+                    match command.glyph {
+                        Some(glyph) => builder.add_icon_item(*id, &label, glyph),
+                        None => builder.add_item(*id, &label),
+                    }
+                }
+                None => builder,
+            },
             MenuNode::Separator => builder.add_separator(),
         };
     }
