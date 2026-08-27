@@ -29,7 +29,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `history` | `Option<HistoryConfig>` | ナビゲーション履歴・アドレスバー入力履歴 |
 | `sharepoint` | `Option<SharePointConfig>` | SharePoint の OAuth クライアント情報 |
 | `onedrive` | `Option<OneDriveConfig>` | OneDrive の OAuth クライアント情報 |
-| `google_drive` | `Option<GoogleDriveConfig>` | Google Drive の OAuth クライアント情報 |
+| `google_drive` | `Option<GoogleDriveConfig>` | Google Drive の OAuth クライアント情報と、ネイティブ形式の書き出し形式（#1885） |
 | `dropbox` | `Option<DropboxConfig>` | Dropbox の OAuth クライアント情報 |
 | `box` | `Option<BoxConfig>` | Box の OAuth クライアント情報。`box` は Rust の予約語のためフィールド名は `box_storage` とし、`#[serde(rename = "box")]` で TOML セクション名を `[box]` にしている |
 | `registered_folders` | `Option<Vec<RegisteredFolder>>` | 登録フォルダー（ブックマーク）。詳細は [登録フォルダー仕様](registered_folders.md) |
@@ -121,7 +121,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | --- | --- | --- |
 | `SharePointConfig` | `client_id` / `tenant_id` / `enabled` | `tenant_id` 未設定・空は `common`（マルチテナント） |
 | `OneDriveConfig` | `client_id` / `tenant_id` / `enabled` | OneDrive for Business の tenant は `[sharepoint].tenant_id` で決まる |
-| `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` | Bring-your-own credentials。`client_secret` は移行用の読み取り専用 |
+| `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` / `export_document` / `export_spreadsheet` / `export_presentation` / `export_drawing` | Bring-your-own credentials。`client_secret` は移行用の読み取り専用。`export_*` は認証と無関係な書き出し形式（#1885, 下記） |
 | `DropboxConfig` | `client_id` / `enabled` | パブリッククライアント＋PKCE のため secret を持たない |
 | `BoxConfig` | `client_id` / `client_secret` / `enabled` | confidential client（PKCE 非対応）のため Bring-your-own credentials |
 
@@ -156,6 +156,29 @@ Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を 
 
 > これらは OAuth の**アプリ登録情報**であり、取得済みのアクセストークンは設定ファイルではなく
 > DPAPI で別途保護して保存する。認証の全体像は [認証 / OAuth 仕様](../auth/oauth.md) を参照。
+
+##### Google ネイティブ形式の書き出し形式（#1885）
+
+`[google_drive]` の `export_document` / `export_spreadsheet` / `export_presentation` /
+`export_drawing` は、Google ドキュメント等を**ほかの場所へコピーするとき**に変換する形式を決める
+（Drive 上には実体が無いので変換しないと持ち出せない。#1868 / #1874）。値は**拡張子と同じ綴り**で、
+config を人が読んで分かるようにしてある。
+
+| キー | 選べる値（**太字が既定**） |
+| --- | --- |
+| `export_document` | **`docx`** / `odt` / `rtf` / `pdf` / `txt` / `epub` / `md` |
+| `export_spreadsheet` | **`xlsx`** / `ods` / `pdf` / `csv` / `tsv` |
+| `export_presentation` | **`pptx`** / `odp` / `pdf` / `txt` |
+| `export_drawing` | **`png`** / `pdf` / `jpg` / `svg` |
+
+**未設定・未知の綴りはすべて既定へ倒れる**（綴りを間違えたときに黙って別の形式で書き出される
+より、設定が効いていないほうが気付ける。`[icons] mode` と同じ規約）。既定は Drive 自身の
+ダウンロード既定なので、書かなければ #1874 のときと同じ出力になる。`csv` / `tsv` は Drive の
+仕様で**先頭のシートだけ**が書き出される。
+
+Apps Script（`json`）と Vids（`mp4`）は Drive が 1 形式しか返さないため設定を持たない。
+選択がどう書き出す側へ届くかは
+[Google Drive 仕様 5.3.1](../filesystem/google_drive.md#531-書き出しopen_export1874) を参照。
 
 #### RegisteredFolder
 
@@ -1269,7 +1292,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 登録フォルダー (13) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
 | クラウド (14) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
 | 全般 (15) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (16) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `google_drive.client_id` / DPAPI の client_secret |
+| Google Drive (16) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
 | Box (17) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
 | 書き出しと読み込み (18) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 

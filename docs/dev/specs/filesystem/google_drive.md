@@ -307,7 +307,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 存在確認 | `exists` | ✅ 実装済 | `GET /files/{id}?fields=id` |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`。ネイティブ形式は本体バイトを持たないので届かない（5.3, #1868）。失敗したらショートカットとして参照先で 1 回だけ引き直す（4.4, #1869） |
-| 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す。**コピーと外部への D&D／貼り付けだけが通る** |
+| 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す（形式は設定で選べる, #1885）。**コピーと外部への D&D／貼り付けだけが通る** |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
@@ -387,19 +387,53 @@ Google ドキュメント等のネイティブ形式を**別の形式へ変換�
 GET /files/{id}/export?mimeType={書き出す形式}
 ```
 
-| 種別（`mimeType`） | 書き出す形式 | 拡張子 |
+| 種別（`mimeType`） | 選べる形式（**太字が既定**） | 設定キー（`[google_drive]`） |
 | --- | --- | --- |
-| `application/vnd.google-apps.document` | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | `.docx` |
-| `application/vnd.google-apps.spreadsheet` | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` | `.xlsx` |
-| `application/vnd.google-apps.presentation` | `application/vnd.openxmlformats-officedocument.presentationml.presentation` | `.pptx` |
-| `application/vnd.google-apps.drawing` | `image/png` | `.png` |
-| `application/vnd.google-apps.script` | `application/vnd.google-apps.script+json` | `.json` |
-| `application/vnd.google-apps.video` | `video/mp4` | `.mp4` |
+| `application/vnd.google-apps.document` | **docx** / odt / rtf / pdf / txt / epub / md | `export_document` |
+| `application/vnd.google-apps.spreadsheet` | **xlsx** / ods / pdf / csv / tsv | `export_spreadsheet` |
+| `application/vnd.google-apps.presentation` | **pptx** / odp / pdf / txt | `export_presentation` |
+| `application/vnd.google-apps.drawing` | **png** / pdf / jpg / svg | `export_drawing` |
+| `application/vnd.google-apps.script` | json（**選択なし**） | — |
+| `application/vnd.google-apps.video` | mp4（**選択なし**） | — |
 
-対応表は `domain::google_export` の `GoogleNativeKind` **1 か所だけ**が持つ。撃つ URL の `mimeType` と
-宛先に作る名前の拡張子は同じ 1 つの種別から出る——別々の綴りにすると、片方を壊しても出力の形が
-変わらず**どちらの変異も素通りする**（#1842）。形式は Drive 自身のダウンロード既定に合わせた固定値で、
-設定や操作時のダイアログでは選べない。
+形式ごとの `mimeType` と拡張子の対応は `domain::google_export` の `ExportFormatSpec` 定数が持つ。
+撃つ URL の `mimeType` と宛先に作る名前の拡張子は**同じ 1 つの値から出る**——別々の綴りにすると、
+片方を壊しても出力の形が変わらず**どちらの変異も素通りする**（#1842）。`pdf` は 4 種別すべてに
+現れるが、綴りは `PDF` 定数 1 か所しか無い。
+
+**種別ごとに別の型**（`DocumentFormat` / `SpreadsheetFormat` / `PresentationFormat` /
+`DrawingFormat`）にしてあるので、スプレッドシートへ `epub` を選ぶといった組み合わせは書けない。
+`GoogleNativeKind::spec` は種別から対応するフィールドを引くだけで、不正な組み合わせを実行時に
+弾く腕を持たない。Apps Script と Vids は Drive が 1 形式しか返さないので選択を持たない
+（選択肢が 1 つのコンボは出さない）。
+
+**既定は Drive 自身のダウンロード既定**＝#1874 の固定値なので、設定を書かない利用者の出力は
+変わらない。未設定・未知の綴りはすべて既定へ倒れる（綴り間違いで黙って別の形式になるより、
+設定が効いていないほうが気付ける）。`csv` / `tsv` は Drive の仕様で**先頭のシートだけ**になる。
+
+#### 選択はどうやって書き出す側へ届くか（#1885）
+
+`domain::google_export::ExportFormatCell`（`Arc<RwLock<GoogleExportFormats>>` の薄い包み）を
+**Google Drive の `FileSystem` インスタンスが持ち**、`export_plan` がそこから読む。設定そのもの
+ではなく解決済みの値を配る形（#1375 / #1502 と同じ）。
+
+書き出しを通る 2 経路——クロス FS コピー（`copy_one_item`）と外部への D&D／貼り付け
+（`virtual_data_object` の記述子収集）——は**どちらも FS の `export_plan` を呼ぶ**ので、セルが
+1 つであることがそのまま「2 経路が同じ選択を見る」を意味する。経路ごとに設定を運ぶ形
+（#1486 の `TransferPolicy`）は採らない——外部 D&D は `EntrySet` 経由でジョブ層を通らず、同じ手が
+使えない。
+
+セルは `main` が起動時に作り、`CloudFileSystems` と GD の FS が共有する。FS の構築点は 3 つ
+（起動時のセッション復元 / ログイン直後 / ルーターの遅延生成）で、いずれも
+`google_drive_filesystem(auth, cloud_fs.google_export_formats())` を通る。設定変更は
+`CloudFileSystems::set_google_export_formats` が**セルの中身を入れ替えるだけ**で、スロットは
+差し替えない——差し替えると `Arc::ptr_eq` による同一 FS 判定が開いているタブの分だけ壊れる。
+
+> [!NOTE]
+> セルは実行中に書き換わるため、**コピー中に設定を変えると同一ジョブの中で項目ごとに形式が
+> 変わりうる**。`TransferPolicy` の「同じ操作の途中で 2 つの世代が混ざらない」規約はここでは
+> 成立しない。宛先の名前と中身は常に対で正しく（`ExportFormatSpec` が対を保つ）失われるものは
+> 無いので、2 経路を貫く配線と引き換えに受け入れている。
 
 **書き出せないネイティブ形式**（フォーム・サイト・マップ・Jamboard）は種別を持たず、#1868 の
 `GoogleDriveNotDownloadable` へ落ちたまま。「全部のネイティブ形式が運べるようになった」ではない。

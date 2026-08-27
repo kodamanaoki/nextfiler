@@ -561,3 +561,72 @@ fn documented_panel_files_cover_category_directory() {
         "{DOC_REL} の 3.2 の表と {CATEGORY_DIR_REL} の panel_*.rs が食い違っている:\n{msg}"
     );
 }
+
+/// **設定パネルのコントロール id は、パネルをまたいで一意**（#1885）。
+///
+/// 全パネルのコントロールは設定ダイアログ 1 つの子孫として同時に存在する。id を宣言する側は
+/// 「パネルごとに帯を分ける」規約に従っているつもりでも、**帯の幅は 100 番ではなく実際には
+/// 10 番刻みで隣り合っている**ことがある（Google Drive が 800、Box が 810）。自分の帯の続きへ
+/// 素直に足すと、隣のパネルの id に重なる。
+///
+/// 重なっても各パネルは自分のコンテナへ `GetDlgItem` するので普段は表に出ない——気付いたのは
+/// #1885 の実機検証で `EnumChildWindows` を回したときで、**同じ id の `STATIC` と `COMBOBOX` が
+/// 1 つのダイアログに並んでいた**。id で子孫を引く道具（自動化・アクセシビリティ・将来の
+/// ダイアログ全体の走査）から見ると、どちらが当たるかは列挙順しだいになる。
+///
+/// 宣言そのものを数えるので、**次に足す帯にもそのまま効く**。
+#[test]
+fn panel_control_ids_are_unique_across_panels() {
+    let mut owners: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+    let dir = repo_root().join(CATEGORY_DIR_REL);
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "{CATEGORY_DIR_REL} に .rs が無い");
+
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        for (konst, value) in declared_control_ids(&fs::read_to_string(path).unwrap_or_default()) {
+            owners.entry(value).or_default().push(format!("{name}::{konst}"));
+        }
+    }
+
+    let mut msg = String::new();
+    for (value, decls) in owners.iter().filter(|(_, d)| d.len() > 1) {
+        msg.push_str(&format!("  id={value}: {}\n", decls.join(" / ")));
+    }
+    assert!(
+        msg.is_empty(),
+        "設定パネルのコントロール id が重複している（同じダイアログの子孫として同居する）:\n{msg}\
+         \n空いている帯へ移すこと。"
+    );
+}
+
+/// `pub const ID_...: i32 = 123;` の宣言を `(定数名, 値)` で拾う。
+///
+/// **型注釈まで含めて一致させる。** `i32` に絞ることで、レイアウト定数
+/// （`pub const XXX: (i32, i32, i32, i32) = ...`）やスタイルの `u32` を id と数えない。
+fn declared_control_ids(code: &str) -> Vec<(String, i32)> {
+    const DECL: &str = ": i32 = ";
+    let mut out = Vec::new();
+    for line in code.lines() {
+        let Some(rest) = line.trim().strip_prefix("pub const ID_") else {
+            continue;
+        };
+        let Some((name, tail)) = rest.split_once(DECL) else {
+            continue;
+        };
+        let Ok(value) = tail.trim().trim_end_matches(';').trim().parse::<i32>() else {
+            continue;
+        };
+        out.push((format!("ID_{name}"), value));
+    }
+    out
+}

@@ -500,6 +500,16 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.auth_service.get_access_token()
     }
 
+    /// provider 固有の材料を**構築直後に 1 度だけ**差し込む（#1885）。
+    ///
+    /// [`CloudProvider::create`] は引数を取らない——provider ごとに要る材料が違い、汎用側の
+    /// 署名に並べると使わない provider にまで引数が生える。`Arc<dyn FileSystem>` へ入れた後は
+    /// 可変で触れないので、渡せるのはここだけである。
+    pub fn with_provider_setup(mut self, setup: impl FnOnce(&mut P)) -> Self {
+        setup(&mut self.provider);
+        self
+    }
+
     /// テスト用: provider へ可変アクセスし、固有フィールド（Dropbox の content URL 等）を
     /// モックサーバーへ差し替える。
     #[cfg(test)]

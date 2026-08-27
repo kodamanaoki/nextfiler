@@ -16,7 +16,9 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     ExportPlan, ExportableFileSystem, FileItem, FileSystem, ItemSubkind, ProgressInfo,
 };
-use crate::domain::google_export::GoogleNativeKind;
+use crate::domain::google_export::{
+    DocumentFormat, GoogleExportFormats, GoogleNativeKind, SpreadsheetFormat,
+};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::file_system_mock::CallLog;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
@@ -40,6 +42,8 @@ struct DriveMockFs {
     natives: Mutex<HashMap<PathBuf, NativeItem>>,
     /// `open_export` が受け取った `(パス, 要求した形式)`。
     exports: Mutex<Vec<(PathBuf, String)>>,
+    /// 書き出し形式の選択（#1885）。実装では `ExportFormatCell` から読む値に当たる。
+    formats: GoogleExportFormats,
 }
 
 impl DriveMockFs {
@@ -48,7 +52,14 @@ impl DriveMockFs {
             inner,
             natives: Mutex::new(HashMap::new()),
             exports: Mutex::new(Vec::new()),
+            formats: GoogleExportFormats::default(),
         }
+    }
+
+    /// 書き出し形式の選択を差し替える（#1885）。
+    fn with_formats(mut self, formats: GoogleExportFormats) -> Self {
+        self.formats = formats;
+        self
     }
 
     /// `path` をネイティブ形式にする。`open_read` は拒み、`export` は `body` を返す。
@@ -127,7 +138,7 @@ impl ExportableFileSystem for DriveMockFs {
     /// 組むと、拡張子の規則を壊す変異がテストの側でも一緒に変わって素通りする。
     fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
         match subkind {
-            Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name)),
+            Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name, self.formats)),
             _ => None,
         }
     }
@@ -598,5 +609,174 @@ fn an_item_carried_as_is_stays_a_full_copy() {
         dest.get_write_data(Path::new("C:\\dest\\写真.jpg")),
         Some(b"jpeg bytes".to_vec()),
         "名前も中身もそのまま"
+    );
+}
+
+// ─── 形式の選択（#1885）──────────────────────────────────────────────────
+
+/// 出所を「メモ」という名の Google ドキュメントにし、**形式の選択を差し替えた** FS。
+fn drive_with_a_document_using(formats: GoogleExportFormats) -> DriveMockFs {
+    drive_with_a_document().with_formats(formats)
+}
+
+/// ドキュメントだけ PDF へ、他は既定のままにした選択。
+fn documents_as_pdf() -> GoogleExportFormats {
+    GoogleExportFormats {
+        document: DocumentFormat::Pdf,
+        ..GoogleExportFormats::default()
+    }
+}
+
+/// **設定した形式が、宛先の名前と撃つ `mimeType` の両方へ同時に効く**（#1885）。
+///
+/// 片方にしか効かない実装は、中身が PDF なのに `.docx` を名乗るファイル（あるいはその逆）を
+/// 宛先に残したうえで、コピーを成功として報告する——利用者から見て「開けないファイル」に
+/// しかならない。#1874 が固定値で守っていた対を、選択が入っても保つことを見る。
+#[test]
+fn the_configured_format_changes_both_the_destination_name_and_the_requested_mime() {
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
+    let run = run_copy(
+        drive_with_a_document_using(documents_as_pdf()),
+        dest,
+        OverwriteChoice::Overwrite,
+    );
+
+    assert!(run.result.is_ok(), "書き出せるはず: {:?}", run.result);
+    assert_eq!(
+        run.dest.get_write_data(Path::new("C:\\dest\\メモ.pdf")),
+        Some(EXPORTED.to_vec()),
+        "選んだ形式の拡張子で置かれること"
+    );
+    assert_eq!(
+        run.dest.get_write_data(Path::new("C:\\dest\\メモ.docx")),
+        None,
+        "既定の拡張子で置いてはならない"
+    );
+    assert_eq!(
+        run.src.exported(),
+        vec![(PathBuf::from("gdrive://DOC"), "application/pdf".to_string())],
+        "撃つ形式も選択に従うこと"
+    );
+}
+
+/// **種別ごとに別の選択が効く**（#1885）。
+///
+/// 4 つの種別が 1 つの設定を共有していると、スプレッドシートを CSV にしたときドキュメントまで
+/// 巻き添えになる（あるいは種別を取り違えて `.csv` の docx が出る）。選択は種別ごとに独立で、
+/// **その種別の enum からしか引かない**ことをここで押さえる。
+#[test]
+fn each_kind_reads_its_own_selection() {
+    let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
+    inner.set_item_name(PathBuf::from("gdrive://DOC"), "集計");
+    let src = DriveMockFs::new(inner)
+        .with_native("gdrive://DOC", GoogleNativeKind::Spreadsheet, EXPORTED)
+        // ドキュメントは PDF、スプレッドシートは CSV。引くべきは後者だけ。
+        .with_formats(GoogleExportFormats {
+            document: DocumentFormat::Pdf,
+            spreadsheet: SpreadsheetFormat::Csv,
+            ..GoogleExportFormats::default()
+        });
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
+    let run = run_copy(src, dest, OverwriteChoice::Overwrite);
+
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(
+        run.dest.get_write_data(Path::new("C:\\dest\\集計.csv")),
+        Some(EXPORTED.to_vec()),
+        "スプレッドシートは spreadsheet の選択に従うこと"
+    );
+    assert_eq!(
+        run.src.exported(),
+        vec![(PathBuf::from("gdrive://DOC"), "text/csv".to_string())],
+        "ドキュメントの選択（PDF）を持ち込まないこと"
+    );
+}
+
+/// **衝突は「選んだ形式で書き出した名前」で見る（パスベースの宛先）**（#1885 / #1874）。
+///
+/// 選択を反映しないまま既定の `メモ.docx` で照会すると、宛先に既に `メモ.pdf` が在っても
+/// 衝突として拾えず、**確認を出さないまま上書き**する。#1874 が既定の名前について守っていた
+/// 不変条件は、名前が設定で動くようになった今も同じ場所で成り立たなければならない。
+#[test]
+fn the_conflict_is_detected_against_the_configured_name_on_a_path_destination() {
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\メモ.pdf"]));
+    let run = run_copy(
+        drive_with_a_document_using(documents_as_pdf()),
+        dest,
+        OverwriteChoice::Skip,
+    );
+
+    assert!(run.result.is_ok());
+    assert!(
+        matches!(run.outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "既存の `メモ.pdf` と衝突してスキップされること; got: {:?}",
+        run.outcomes[0].kind
+    );
+    assert_eq!(
+        run.dest.get_write_data(Path::new("C:\\dest\\メモ.pdf")),
+        None,
+        "スキップしたのに書き込んではならない"
+    );
+}
+
+/// **フラット id の宛先でも、照会するのは「選んだ形式で書き出した名前」**（#1885 / #1874）。
+///
+/// 上のテストはパスベースの宛先で、衝突は合成パスの `exists` が拾う。フラット id 系
+/// （Box / Google Drive）はそこを通らず `resolve_existing(dir, 名前)` で名前照合する
+/// ——**守っている窓が別**なので、対で見ないと「宛先がクラウドのときだけ、設定した形式で
+/// 確認を出さずに上書きする」が残る。#1874 では実際に片方だけの検査が変異を素通りさせた。
+#[test]
+fn the_conflict_is_detected_against_the_configured_name_on_a_flat_id_destination() {
+    let dest =
+        Arc::new(MockFileSystem::new(vec!["ROOT"]).with_flat_id_children("ROOT", vec!["メモ.pdf"]));
+    let src = Arc::new(drive_with_a_document_using(documents_as_pdf()));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcomes, result) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://DOC")],
+        src_fs,
+        PathBuf::from("ROOT"),
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+    );
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
+        "既存の `メモ.pdf` を名前照合で見つけてスキップすること; got: {:?}",
+        outcomes[0].kind
+    );
+    assert!(
+        dest.get_calls()
+            .iter()
+            .all(|c| !matches!(c, CallLog::CreateFile(..))),
+        "スキップしたのに器を作ってはならない; got: {:?}",
+        dest.get_calls()
+    );
+}
+
+/// **「両方残す」の採番も、選んだ形式の拡張子の手前に入る**（#1885 / #801）。
+///
+/// 採番だけが既定の拡張子を見ていると `メモ~1.docx` が出て、中身は PDF なのに Word の名前を
+/// 持つファイルが残る。書き出し後の名前を 1 か所から出していれば起こり得ない。
+#[test]
+fn keep_both_numbers_the_configured_name_before_its_extension() {
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\メモ.pdf"]));
+    let run = run_copy(
+        drive_with_a_document_using(documents_as_pdf()),
+        dest,
+        OverwriteChoice::KeepBoth,
+    );
+
+    assert!(run.result.is_ok(), "採番して書けるはず: {:?}", run.result);
+    assert_eq!(
+        run.dest.get_write_data(Path::new("C:\\dest\\メモ~1.pdf")),
+        Some(EXPORTED.to_vec()),
+        "採番は選んだ形式の拡張子の手前に入ること"
     );
 }

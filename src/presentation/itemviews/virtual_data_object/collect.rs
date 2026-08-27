@@ -861,7 +861,7 @@ mod tests {
     // ─── 変換して書き出す項目（#1874）────────────────────────────────────────
 
     use crate::domain::file_system::{ExportPlan, ExportableFileSystem};
-    use crate::domain::google_export::GoogleNativeKind;
+    use crate::domain::google_export::{DocumentFormat, GoogleExportFormats, GoogleNativeKind};
 
     /// 列挙が返す子 1 件: `(名前, 種別, サイズ, 細分種別)`。
     type Child = (&'static str, FileType, u64, Option<ItemSubkind>);
@@ -870,6 +870,8 @@ mod tests {
     struct DriveFs {
         /// `(パス, その直下の子)`。
         tree: Vec<(&'static str, Vec<Child>)>,
+        /// 書き出し形式の選択（#1885）。実装では `ExportFormatCell` から読む値に当たる。
+        formats: GoogleExportFormats,
     }
 
     impl FileSystem for DriveFs {
@@ -917,7 +919,7 @@ mod tests {
     impl ExportableFileSystem for DriveFs {
         fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
             match subkind {
-                Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name)),
+                Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name, self.formats)),
                 _ => None,
             }
         }
@@ -948,7 +950,10 @@ mod tests {
     /// 一覧の値のまま名乗ると、実バイト数と約 119 倍ずれた総量をドロップ先へ渡すことになる。
     #[test]
     fn a_native_item_is_advertised_under_its_exported_name_with_an_unknown_size() {
-        let fs = DriveFs { tree: Vec::new() };
+        let fs = DriveFs {
+            tree: Vec::new(),
+            formats: GoogleExportFormats::default(),
+        };
         let top = vec![native("メモ", GoogleNativeKind::Document)];
         let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
 
@@ -984,6 +989,7 @@ mod tests {
                     ("写真.jpg", FileType::File, 12, None),
                 ],
             )],
+            formats: GoogleExportFormats::default(),
         };
         let top = vec![SourceItem {
             path: PathBuf::from("gdrive://d"),
@@ -1011,6 +1017,7 @@ mod tests {
     fn a_directory_is_never_converted() {
         let fs = DriveFs {
             tree: vec![("gdrive://d", Vec::new())],
+            formats: GoogleExportFormats::default(),
         };
         let top = vec![SourceItem {
             path: PathBuf::from("gdrive://d"),
@@ -1025,5 +1032,33 @@ mod tests {
 
         assert_eq!(names(&out), vec!["d"], "フォルダー名に拡張子を足さないこと");
         assert!(out.entries[0].export.is_none());
+    }
+
+    /// **設定した形式が外部 D&D の記述子にも効く**（#1885）。
+    ///
+    /// コピー（`copy_one_item`）と外部 D&D は書き出しを通る 2 つの経路で、判断点が別にある
+    /// （#1874 のレビュー P1 で削除の判断点が片方だけ塞がれていたのと同じ形）。片方にしか
+    /// 効かない配線だと、「コピーすると PDF なのに外へドラッグすると docx」になる。
+    ///
+    /// 名乗る名前と要求する形式の**両方**を見る。名前だけを見ると、拡張子は `.pdf` なのに
+    /// 本体を要求するときは docx を撃つ実装が素通りする。
+    #[test]
+    fn the_configured_format_reaches_the_drag_and_drop_descriptor() {
+        let fs = DriveFs {
+            tree: Vec::new(),
+            formats: GoogleExportFormats {
+                document: DocumentFormat::Pdf,
+                ..GoogleExportFormats::default()
+            },
+        };
+        let top = vec![native("メモ", GoogleNativeKind::Document)];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["メモ.pdf"]);
+        assert_eq!(
+            out.entries[0].export.as_ref().map(|p| p.mime_type),
+            Some("application/pdf"),
+            "記述子の名前と要求する形式は同じ選択から出ること"
+        );
     }
 }

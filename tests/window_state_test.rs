@@ -79,6 +79,7 @@ fn setup_window_state_with_notifier() -> (
         Arc::new(nextfiler::application::job_manager::NoopDuplicateNameResolvedNotifier),
         Arc::new(nextfiler::application::job_manager::NoopFolderSizeNotifier),
         std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
+        nextfiler::domain::google_export::ExportFormatCell::default(),
         None, // onedrive_business_fs
         None, // onedrive_personal_fs
         None, // google_drive_fs

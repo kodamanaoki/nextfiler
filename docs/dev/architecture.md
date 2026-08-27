@@ -329,7 +329,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `CompressibleFileSystem`  | `as_compressible()`     | ローカルのみ                            | 圧縮/展開コマンドの入口ガードが弾く       |
 | `ShellActionFileSystem`   | `as_shell_actionable()` | ローカル / シェルネームスペース          | `as_web_openable()` へフォールバック      |
 | `WebOpenableFileSystem`   | `as_web_openable()`     | `GraphFileSystem` / `RestCloudFileSystem` / WebDAV（#857 / #858） | 外部で開く手段が無い                      |
-| `ExportableFileSystem`    | `as_exportable()`       | `RestCloudFileSystem`（実際に変換するのは Google Drive のネイティブ形式だけ。#1874） | どの項目もそのまま `open_read` で運ぶ |
+| `ExportableFileSystem`    | `as_exportable()`       | `RestCloudFileSystem`（実際に変換するのは Google Drive のネイティブ形式だけ。#1874。書き出す形式は設定で選べる #1885） | どの項目もそのまま `open_read` で運ぶ |
 | `WatchableFileSystem`     | `as_watchable()`        | ローカルのみ                            | 監視なし（手動更新のみ）                  |
 
 `SearchFileSystem`（`search://`）は自前では持たず、`as_writable()` / `as_shell_actionable()` を

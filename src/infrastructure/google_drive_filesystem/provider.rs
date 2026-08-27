@@ -1,6 +1,7 @@
 use super::models::{DriveFile, FOLDER_MIME, FileListResponse, ROOT_ID};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{ExportPlan, FileItem, ItemSubkind};
+use crate::domain::google_export::ExportFormatCell;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
@@ -282,6 +283,15 @@ pub struct GoogleDriveProvider {
     /// このアカウントのルートフォルダーの**実 id**（#1778）。アカウントごとに不変なので
     /// 寿命を付けない。取得できていなければ `None`。
     real_root: RwLock<Option<String>>,
+    /// ネイティブ形式を書き出すときに選ばれている形式（#1885）。
+    ///
+    /// **設定そのものではなく解決済みの値を持つ**（#1375 / #1502 と同じ形）。ここに在ること
+    /// が、コピー（`copy_one_item`）と外部 D&D（記述子収集）の 2 経路が同じ選択を見ることを
+    /// 意味する——どちらも `export_plan` を呼ぶので、経路ごとに設定を運ぶ配線が要らない。
+    ///
+    /// 差し込みは [`set_export_formats`](Self::set_export_formats) で構築直後に 1 度だけ。
+    /// 未設定のままなら [`GoogleExportFormats::default`] ＝ #1874 の固定値で動く。
+    export_formats: ExportFormatCell,
 }
 
 /// 祖先 1 件の覚え書き。`fetched` は [`ANCESTOR_CACHE_TTL`] の判定に使う。
@@ -294,6 +304,14 @@ struct CachedAncestor {
 }
 
 impl GoogleDriveProvider {
+    /// 書き出し形式の共有セルを差し込む（#1885）。**構築直後に 1 度だけ**呼ぶ。
+    ///
+    /// 以後の設定変更はセルの側（`ExportFormatCell::set`）で行うので、ここを呼び直す必要は
+    /// ない——生きている FS インスタンスへ届けるにはセルを共有しているほうしか手が無い。
+    pub fn set_export_formats(&mut self, formats: ExportFormatCell) {
+        self.export_formats = formats;
+    }
+
     /// 祖先チェーン補完の 1 段ぶん——`files.get` で名前と直親を引く（#1778）。
     ///
     /// `cacheable` が真なら [`ancestors`](Self::ancestors) を先に見て、無ければ引いた結果を
@@ -394,6 +412,7 @@ impl CloudProvider for GoogleDriveProvider {
         GoogleDriveProvider {
             ancestors: RwLock::new(HashMap::new()),
             real_root: RwLock::new(None),
+            export_formats: ExportFormatCell::default(),
         }
     }
 
@@ -798,17 +817,22 @@ impl CloudProvider for GoogleDriveProvider {
         super::reader::open_read(http, path)
     }
 
-    /// 一覧が運んできた細分種別（#1873 の枠）から書き出しの計画を組む（#1874）。
+    /// 一覧が運んできた細分種別（#1873 の枠）から書き出しの計画を組む（#1874 / #1885）。
     ///
     /// **`mimeType` を引き直さない。** `gdrive://{id}` からは種別が分からないが、
     /// [`DriveFile::to_file_item`] が `effective_mime`（ショートカットなら参照先）を見て
     /// 既に載せている。ここで `files.get` を撃つと、**変換の対象でない通常のファイル 1 件
     /// ごとにも**往復が増える。
     ///
+    /// 形式は [`export_formats`](Self::export_formats) から読む（#1885）。設定を引くのでは
+    /// なく解決済みの値を読むだけなので、項目 1 件ごとに呼ばれても実費は錠 1 回で済む。
+    ///
     /// [`DriveFile::to_file_item`]: super::models::DriveFile::to_file_item
     fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
         match subkind {
-            Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name)),
+            Some(ItemSubkind::GoogleNative(kind)) => {
+                Some(kind.plan(name, self.export_formats.get()))
+            }
             _ => None,
         }
     }
