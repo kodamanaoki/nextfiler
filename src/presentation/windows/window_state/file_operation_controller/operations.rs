@@ -8331,12 +8331,7 @@ mod copy_path_text_tests {
                 Some("sftp://user@host:22/upload/sub"),
                 Some("sftp://user@host:22/upload"),
             ),
-            (
-                "C:\\dir\\sub",
-                "sub",
-                Some("C:\\dir\\sub"),
-                Some("C:\\dir"),
-            ),
+            ("C:\\dir\\sub", "sub", Some("C:\\dir\\sub"), Some("C:\\dir")),
             // セクション見出しはパスではないので、どちらの種別でも行を作らない。
             ("drives://", "ドライブ", None, None),
         ];
@@ -8345,7 +8340,11 @@ mod copy_path_text_tests {
             let mut state = create_test_state();
             select_tree_node(&mut state, path, name);
             let entries = FileOperationController::selected_path_entries(&state);
-            assert_eq!(entries.len(), 1, "{path}: ツリーの選択ノードが対象になるべき");
+            assert_eq!(
+                entries.len(),
+                1,
+                "{path}: ツリーの選択ノードが対象になるべき"
+            );
 
             assert_eq!(
                 build_text(&entries, PathTextKind::Full).map(|c| c.text),
