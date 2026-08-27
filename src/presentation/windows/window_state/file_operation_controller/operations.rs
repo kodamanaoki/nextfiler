@@ -444,10 +444,12 @@ impl FileOperationController {
     /// (`FileItem.name` / ツリーノードのテキスト) を保持するため、`gdrive://{id}` のように
     /// パスと表示名が一致しない FS でも確認ダイアログ等に実名を表示できる。
     ///
-    /// **ツリー側のパスは表示・ログ用のロッシー形**（接続型では正規 URL）。FS 操作の対象に
-    /// するなら [`Self::selection_operation_target`] を使うこと（#1545）。ここを境界形へ
-    /// 変えてはいけない——[`Self::selected_path_entries`]（#863）が `VirtualPath::from_string`
-    /// でこの形から復元している。
+    /// **ツリー側のパスは表示・ログ用のロッシー形**（接続型では正規 URL、フラット ID の
+    /// クラウドでは裸の ID）。FS 操作の対象にするなら [`Self::selection_operation_target`]
+    /// を使うこと（#1545）。**この形を `VirtualPath::from_string` で復元してはいけない**
+    /// ——往復するのは `Physical` と正規 URL を返す FS だけで、Google Drive / Box は戻らない
+    /// （#1880）。パスとして意味を要するなら
+    /// [`TreeController::get_tree_selected_vpath_with_name`] でノードの `VirtualPath` を直に取る。
     pub(super) fn get_selected_items(state: &WindowState) -> Vec<(PathBuf, String)> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
@@ -2937,17 +2939,25 @@ impl FileOperationController {
     ///
     /// 一覧側の射影は [`SelectedEntry::from_file_item`] に持たせてある——ここで組み立て直すと
     /// `FileItem` が運んできた種別を落としても誰も気付かない。ツリーのノードは常にフォルダーで、
-    /// 細分種別を持ち得ない。
+    /// 細分種別を持ち得ない（ツリーの子は `FileType::is_dir()` で絞られる）。
+    ///
+    /// **ツリー側はノードの `VirtualPath` をそのまま使う**（#1880）。以前は
+    /// [`get_selected_items`](Self::get_selected_items) のロッシー形（`to_path_buf()`）を
+    /// `VirtualPath::from_string` で復元していたが、この往復が成立するのは `Physical` と
+    /// 正規 URL を返す FS（SFTP / FTP / WebDAV / S3 / OneDrive / SharePoint / Dropbox /
+    /// 検索 / タグ）だけ。フラット ID の Google Drive / Box は末尾セグメントの ID だけに
+    /// 潰れるため `Physical("394572347602")` に化け、URL ではなく裸の ID が貼られていた
+    /// （実測 2026-08-27・実アプリのツリーで再現）。往復をやめれば形を落とす箇所自体が無くなる。
     fn selected_path_entries(state: &WindowState) -> Vec<SelectedEntry> {
         match state.ui.layout_state.last_focused_pane {
-            FocusedPane::TreeView => Self::get_selected_items(state)
-                .into_iter()
-                .map(|(path, name)| SelectedEntry {
-                    path: VirtualPath::from_string(&path.to_string_lossy()),
+            FocusedPane::TreeView => TreeController::get_tree_selected_vpath_with_name(state)
+                .map(|(vpath, name)| SelectedEntry {
+                    path: vpath.clone(),
                     name,
                     is_dir: true,
                     subkind: None,
                 })
+                .into_iter()
                 .collect(),
             FocusedPane::ListView => state.ui.pane_manager.panes
                 [state.ui.pane_manager.active_pane_index()]
@@ -6121,8 +6131,9 @@ mod tests {
     /// 接続型 FS へ URL を送ることになり症状が悪化する**ため、両者は必ず一緒に確かめる。
     ///
     /// 同時に、表示・ログ用の [`TreeController::get_tree_selected_path_with_name`] は従来の形の
-    /// ままであることも押さえる。クリップボードのパステキスト（#863）が
-    /// `VirtualPath::from_string` でこの形から復元しており、境界形へ変えると壊れる。
+    /// ままであることも押さえる（D&D の収集元 `selected_virtual_sources` 等が読んでいる）。
+    /// **この形から復元する経路はもう無い**——クリップボードのパステキスト（#863）は
+    /// ノードの `VirtualPath` を直に使う形へ移した（#1880）。
     #[test]
     fn tree_operation_target_uses_fs_boundary_path() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -8246,12 +8257,15 @@ mod copy_path_text_tests {
         );
     }
 
-    /// ペイン 0 のツリーに Box のノードを 1 つ据えて選択する。
-    fn select_box_tree_node(state: &mut WindowState, id: &str, name: &str) {
+    /// ペイン 0 のツリーに `path` のノードを 1 つ据えて選択する。
+    ///
+    /// ノードの表示テキストと `item_map` の `VirtualPath` を別々に渡すのは実物と同じ形
+    /// ——`gdrive://{id}` のようにパスと表示名が一致しない FS があるため。
+    fn select_tree_node(state: &mut WindowState, path: &str, name: &str) {
         use crate::presentation::components::specs::TreeViewOperation;
         use crate::tests::mocks::MockTreeView;
 
-        let vpath = VirtualPath::from_string(&format!("box://{id}"));
+        let vpath = VirtualPath::from_string(path);
         let item = FileItem::new(
             name.to_string(),
             vpath.to_path_buf(),
@@ -8271,19 +8285,82 @@ mod copy_path_text_tests {
     ///
     /// **実際にノードを選ばせる**——選択を空のままにすると「対象が 0 件だから何も言えない」
     /// で通ってしまい、ツリー側に誤った種別を書く実装でも緑になる（#1274 と同じ罠）。
-    ///
-    /// 出来上がりのテキストは見ない。ツリーが渡すパスは `VirtualPath::to_path_buf()` の
-    /// **ロッシー形**で、フラット id のクラウド（Google Drive / Box）では裸の id に潰れる
-    /// ため、この経路のパスコピーは URL にならない——#1873 とは別口の既存の穴なので、
-    /// 壊れた綴りをここで契約として固定はしない（#1794 の前例）。
     #[test]
     fn a_tree_node_carries_no_subkind() {
         let mut state = create_test_state();
-        select_box_tree_node(&mut state, "394572347602", "Folder1");
+        select_tree_node(&mut state, "box://394572347602", "Folder1");
 
         let entries = FileOperationController::selected_path_entries(&state);
         assert_eq!(entries.len(), 1, "ツリーの選択ノードが対象になるべき");
         assert_eq!(entries[0].subkind, None);
         assert!(entries[0].is_dir);
+    }
+
+    /// ツリーで選んだノードのパステキストは、**ノードの `VirtualPath` がそのまま決める**
+    /// （#1880）。
+    ///
+    /// 以前はロッシー形（`to_path_buf()`）を `VirtualPath::from_string` で復元していたため、
+    /// 往復しない FS——フラット ID の Google Drive / Box——だけが裸の ID に潰れていた。
+    /// **実測 2026-08-27（実アプリ・ツリーへ `SetFocus` して `IDM_COPY_PATH`）**:
+    /// Box の `Folder1` が `394572347602`、Google Drive のルートが `root`。同じ項目を一覧の
+    /// 行からコピーすると URL になるので、壊れていたのはツリー経路だけ。
+    ///
+    /// ローカルと疑似ルートを混ぜてあるのは、**往復をやめたことで壊れやすい側**を同じ表で
+    /// 押さえるため。疑似ルート（`drives://` 等）は `is_navigation_pseudo_path` が
+    /// `VirtualPath::Physical` に対して見るので、渡す形が変われば真っ先に外れる。
+    #[test]
+    fn tree_node_path_text_uses_the_node_virtual_path() {
+        // (ノードの VirtualPath, 表示名, Full の期待, Parent の期待)
+        let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+            (
+                "box://0:Box/394572347602:Folder1",
+                "Folder1",
+                Some("https://app.box.com/folder/394572347602"),
+                Some("https://app.box.com/folder/0"),
+            ),
+            (
+                "gdrive://root:Google%20Drive/abc123:Docs",
+                "Docs",
+                Some("https://drive.google.com/open?id=abc123"),
+                // ルートは ID を持たないマイドライブなので固定 URL（`google_drive_web_url`）。
+                Some("https://drive.google.com/drive/my-drive"),
+            ),
+            (
+                "sftp://user@host:22/upload/sub",
+                "sub",
+                Some("sftp://user@host:22/upload/sub"),
+                Some("sftp://user@host:22/upload"),
+            ),
+            ("C:\\dir\\sub", "sub", Some("C:\\dir\\sub"), Some("C:\\dir")),
+            // セクション見出しはパスではないので、どちらの種別でも行を作らない。
+            ("drives://", "ドライブ", None, None),
+        ];
+
+        for (path, name, full, parent) in cases {
+            let mut state = create_test_state();
+            select_tree_node(&mut state, path, name);
+            let entries = FileOperationController::selected_path_entries(&state);
+            assert_eq!(
+                entries.len(),
+                1,
+                "{path}: ツリーの選択ノードが対象になるべき"
+            );
+
+            assert_eq!(
+                build_text(&entries, PathTextKind::Full).map(|c| c.text),
+                full.map(str::to_string),
+                "{path}: フルパスのコピー"
+            );
+            assert_eq!(
+                build_text(&entries, PathTextKind::Parent).map(|c| c.text),
+                parent.map(str::to_string),
+                "{path}: 親フォルダーのパスのコピー"
+            );
+            assert_eq!(
+                build_text(&entries, PathTextKind::Name).map(|c| c.text),
+                Some((*name).to_string()),
+                "{path}: 名前のコピーはノードの表示テキスト"
+            );
+        }
     }
 }

@@ -2588,24 +2588,42 @@ impl TreeController {
             .map(|vp| vp.to_path_buf())
     }
 
-    /// 選択中ツリーノードの (path, 表示名) を返す。表示名はノードに表示中のテキスト
-    /// (`node_text`) を使うため、`gdrive://{id}` のようにパスと表示名が一致しない
-    /// FS でも実名を保持できる。
+    /// 選択中ツリーノードの (`VirtualPath`, 表示名) を返す。**(パス, 表示名) を返す 3 つの口
+    /// （[`Self::get_tree_selected_path_with_name`]＝ロッシー形 /
+    /// [`Self::get_tree_selected_boundary_item`]＝FS 境界形 / ここ＝`VirtualPath` そのもの）
+    /// の唯一の材料**で、他の 2 つはこの戻り値の写像として書いてある。
     ///
-    /// パスは `to_path_buf()`（接続型では正規 URL）＝**表示・ログ用のロッシー形**。
-    /// クリップボードのパステキスト（#863）のように `VirtualPath::from_string` で
-    /// 復元する経路がこの形に依存している。**FS へ渡すときは
-    /// [`Self::get_tree_selected_boundary_item`] を使うこと**（#1545）。
-    pub fn get_tree_selected_path_with_name(state: &WindowState) -> Option<(PathBuf, String)> {
+    /// 別々に `item_map` を引く形にすると、経路ごとに違う形を渡していても誰も気付かない
+    /// ——#1880 がまさにそれで、パステキスト（#863）だけがロッシー形を `from_string` で
+    /// 復元しており、フラット ID のクラウド（Google Drive / Box）で裸の ID に潰れていた。
+    ///
+    /// 表示名を要さない口（[`Self::get_tree_selected_path`] /
+    /// [`Self::get_tree_selected_vpath`]）は**ここを通さず** `item_map` を直に引く。
+    /// `node_text` の文字列化を払わずに済ませるためで、パス形の選択はどのみち呼び出し側に
+    /// 1 つしか無い（前者は `to_path_buf()`、後者は `VirtualPath` のまま）。
+    ///
+    /// 表示名はノードに表示中のテキスト (`node_text`) を使う。`gdrive://{id}` のように
+    /// パスと表示名が一致しない FS でも実名を保持するため。
+    pub fn get_tree_selected_vpath_with_name(
+        state: &WindowState,
+    ) -> Option<(&VirtualPath, String)> {
         let tv = state.ui.tree_view_state.view.as_ref()?;
         let node = tv.selected_node()?;
-        let path = state
-            .ui
-            .tree_view_state
-            .item_map
-            .get(&node)
-            .map(|vp| vp.to_path_buf())?;
-        Some((path, tv.node_text(node).unwrap_or_default()))
+        let vpath = state.ui.tree_view_state.item_map.get(&node)?;
+        Some((vpath, tv.node_text(node).unwrap_or_default()))
+    }
+
+    /// 選択中ツリーノードの (path, 表示名) を返す。
+    ///
+    /// パスは `to_path_buf()`（接続型では正規 URL）＝**表示・ログ用のロッシー形**で、
+    /// フラット ID のクラウドでは末尾セグメントの ID だけに潰れる。**この形から
+    /// `VirtualPath::from_string` で復元してはいけない**（往復するのは `Physical` と
+    /// 正規 URL を返す FS だけ・#1880）。パスとして意味を要する用途は
+    /// [`Self::get_tree_selected_vpath_with_name`]、FS へ渡すなら
+    /// [`Self::get_tree_selected_boundary_item`] を使うこと（#1545）。
+    pub fn get_tree_selected_path_with_name(state: &WindowState) -> Option<(PathBuf, String)> {
+        Self::get_tree_selected_vpath_with_name(state)
+            .map(|(vpath, name)| (vpath.to_path_buf(), name))
     }
 
     /// 選択中ツリーノードの (**FS 境界形**パス, 表示名) を返す（#1545）。**FS 操作へ渡すのは
@@ -2620,15 +2638,8 @@ impl TreeController {
     /// 表示名がノードのテキスト（`gdrive://{id}` のようにパスと一致しない FS でも実名を保つ）
     /// である点は [`Self::get_tree_selected_path_with_name`] と同じ。
     pub fn get_tree_selected_boundary_item(state: &WindowState) -> Option<(PathBuf, String)> {
-        let tv = state.ui.tree_view_state.view.as_ref()?;
-        let node = tv.selected_node()?;
-        let path = state
-            .ui
-            .tree_view_state
-            .item_map
-            .get(&node)
-            .map(|vp| vp.fs_boundary_path())?;
-        Some((path, tv.node_text(node).unwrap_or_default()))
+        Self::get_tree_selected_vpath_with_name(state)
+            .map(|(vpath, name)| (vpath.fs_boundary_path(), name))
     }
 
     /// ツリーで選択中のノードのフル `VirtualPath` を返す（#542）。move の Undo の戻し先を
