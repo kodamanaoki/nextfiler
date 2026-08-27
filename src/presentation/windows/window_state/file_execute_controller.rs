@@ -91,6 +91,10 @@ enum EditBlocked {
     /// 置き場所の FS が OS シェルへパスを渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
     /// 検索結果（`search://`）は基底へ委譲されるのでここには落ちない（#1278）。
     NotShellActionable,
+    /// 横断集約一覧の行から**出所 FS を解決できなかった**（サインアウト・未対応スキーム）。
+    /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者に返す理由が
+    /// 違うから——「ローカルファイルだけです」は解決できなかった行への案内にならない。
+    Unresolvable,
 }
 
 pub struct FileExecuteController;
@@ -101,38 +105,55 @@ impl FileExecuteController {
     /// 対象は**アクティブペインのカーソル行 1 件**（`Scope::List`）。エディターの明示指定と
     /// 複数選択は #1490 の提案で、ここでは扱わない。
     ///
-    /// 開けない 3 条件（フォルダー・ごみ箱・シェルへ渡せない FS）と起動の失敗は、どれも
-    /// トーストで返す。兄弟の `V`（[`handle_view_file`](Self::handle_view_file)）と同じ理由で、
-    /// 無反応にすると「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
+    /// 開けない 4 条件（フォルダー・ごみ箱・シェルへ渡せない FS・出所を解決できない行）と
+    /// 起動の失敗は、どれも通知で返す。兄弟の `V`
+    /// （[`handle_view_file`](Self::handle_view_file)）と同じ理由で、無反応にすると
+    /// 「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
     pub fn handle_edit_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        use crate::presentation::components::toast_notification::ToastOptions;
-
         match Self::edit_action(state, active_idx) {
             EditAction::Launch { fs, path } => {
                 // 能力は `edit_action` が確かめてあるが、`Arc<dyn FileSystem>` からは
-                // 取り出し直すしかない（借用を跨いで持ち出せない）。
-                if let Some(shell_fs) = fs.as_shell_actionable()
-                    && let Err(error) = shell_fs.edit(&path, Some(window.0 as isize))
-                {
+                // 取り出し直すしかない（借用を跨いで持ち出せない）。取り出せなかったときに
+                // **黙って戻らない**——それは本 Issue で潰した無反応そのものである。
+                let result = match fs.as_shell_actionable() {
+                    Some(shell_fs) => shell_fs.edit(&path, Some(window.0 as isize)),
+                    None => Err(AppError::ExternalOpenUnavailable),
+                };
+                if let Err(error) = result {
                     Self::notify_error(state, window, &error);
                 }
             }
-            EditAction::Warn(EditBlocked::InRecycleBin) => {
+            // 拒否は 1 つの網羅 `match` で扱う。腕を分けて `unreachable!` で穴を塞ぐと、
+            // 理由を 1 つ足したときに落ちるのが実行時になる。
+            EditAction::Warn(reason) => match reason {
+                EditBlocked::IsDirectory => {
+                    Self::show_warning(state, crate::fl!("toast-edit-file-only"));
+                }
+                EditBlocked::NotShellActionable => {
+                    Self::show_warning(state, crate::fl!("toast-edit-local-only"));
+                }
                 // 文言も経路も `open_file_item` と共有する。同じ項目に `X` と `E` を押して
                 // 別のことを言われる状態を作らない。
-                Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
-            }
-            EditAction::Warn(reason) => {
-                let message = match reason {
-                    EditBlocked::IsDirectory => crate::fl!("toast-edit-file-only"),
-                    EditBlocked::NotShellActionable => crate::fl!("toast-edit-local-only"),
-                    EditBlocked::InRecycleBin => unreachable!("上の腕で処理済み"),
-                };
-                if let Some(toast) = &mut state.ui.toast_manager {
-                    toast.show(ToastOptions::warning(message));
+                EditBlocked::InRecycleBin => {
+                    Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
                 }
-            }
+                // 解決できなかった行も `open_directly` と同じ文言にする。「ローカルファイル
+                // だけです」と言うと、サインアウトしたクラウドのピンに対して**原因の違う
+                // 案内**になる。
+                EditBlocked::Unresolvable => {
+                    Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
+                }
+            },
             EditAction::Nothing => {}
+        }
+    }
+
+    /// 警告トーストを出す（トーストマネージャーが無いヘッドレス経路では何もしない）。
+    fn show_warning(state: &mut WindowState, message: String) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
         }
     }
 
@@ -145,7 +166,7 @@ impl FileExecuteController {
     /// その移行から取り残されていた。合流点を共有すれば、横断集約一覧（`pinned://` /
     /// `tag://`）で行ごとに FS が違う件と、FS が受け取るパス形（#963）も同時に揃う。
     ///
-    /// 判定順は「フォルダー → ごみ箱 → FS の能力」。フォルダーを先に見るのは、ごみ箱の
+    /// 判定順は「フォルダー → ごみ箱 → 出所の解決 → FS の能力」。フォルダーを先に見るのは、ごみ箱の
     /// フォルダー行に対して「ごみ箱の項目は開けません。先に元に戻してください。」と言うより
     /// 「編集で開けるのはファイルだけです」のほうが、利用者が次に取れる行動に直結するため。
     fn edit_action(state: &mut WindowState, pane_index: usize) -> EditAction {
@@ -165,7 +186,7 @@ impl FileExecuteController {
             return EditAction::Warn(EditBlocked::InRecycleBin);
         }
         let Some((fs, path)) = Self::open_target(state, pane_index, &item.path) else {
-            return EditAction::Warn(EditBlocked::NotShellActionable);
+            return EditAction::Warn(EditBlocked::Unresolvable);
         };
         if fs.as_shell_actionable().is_none() {
             return EditAction::Warn(EditBlocked::NotShellActionable);
@@ -2335,6 +2356,30 @@ mod tests {
             "行の出所 FS（ローカル）で編集されるべき: {:?}",
             local.get_calls()
         );
+    }
+
+    /// 出所を解決できない行は、**「ローカルファイルだけです」とは別の理由**で返す（#1886）。
+    ///
+    /// サインアウトしたクラウドや未対応スキームのピンがこれにあたる。同じ warn へ畳むと、
+    /// 解決できなかっただけの行に対して原因の違う案内をすることになる。
+    #[test]
+    fn edit_action_separates_an_unresolvable_row_from_a_non_shell_filesystem() {
+        let local = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = pinned_state(local);
+        // FS を解決できないピン（`operations.rs` の `UNRESOLVABLE_PIN` と同じ形）。
+        focus_item(
+            &mut state,
+            crate::domain::FileItem::new(
+                "docs".to_string(),
+                PathBuf::from("gdrive://abc123:docs"),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            ),
+        );
+
+        assert_eq!(refusal(&mut state), Some(EditBlocked::Unresolvable));
     }
 
     /// 検索結果（`search://`）のヒット行でも編集は起動する（#1278）。
