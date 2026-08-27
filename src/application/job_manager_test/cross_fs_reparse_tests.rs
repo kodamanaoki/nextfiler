@@ -106,7 +106,7 @@ fn written_named(dest: &MockFileSystem, name: &str) -> usize {
     dest.get_calls()
         .into_iter()
         .filter(|c| match c {
-            CallLog::OpenWrite(p) => p.file_name().is_some_and(|n| n == name),
+            CallLog::OpenWrite(p, _) => p.file_name().is_some_and(|n| n == name),
             _ => false,
         })
         .count()

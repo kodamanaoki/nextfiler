@@ -66,7 +66,7 @@ fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
     calls
         .iter()
         .filter_map(|c| {
-            if let CallLog::OpenWrite(p) = c {
+            if let CallLog::OpenWrite(p, _) = c {
                 Some(p.clone())
             } else {
                 None

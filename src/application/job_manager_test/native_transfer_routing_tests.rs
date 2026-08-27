@@ -180,7 +180,7 @@ fn same_instance_without_native_transfer_uses_streaming() {
 
     let log = calls.lock().unwrap();
     assert!(
-        log.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        log.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
         "ストリーミング経路なら open_write が呼ばれるはず: {:?}",
         *log
     );
@@ -216,7 +216,7 @@ fn a_search_sourced_transfer_onto_its_own_base_uses_native() {
         *log
     );
     assert!(
-        !log.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        !log.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
         "ネイティブ経路では open_write は呼ばれないはず: {:?}",
         *log
     );
@@ -247,7 +247,7 @@ fn a_search_over_another_base_still_streams() {
             .lock()
             .unwrap()
             .iter()
-            .any(|c| matches!(c, CallLog::OpenWrite(_))),
+            .any(|c| matches!(c, CallLog::OpenWrite(..))),
         "基底が違えばストリーミング経路のはず: {:?}",
         *dest_calls.lock().unwrap()
     );
@@ -280,7 +280,7 @@ fn same_instance_with_native_transfer_uses_native() {
         *log
     );
     assert!(
-        !log.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        !log.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
         "ネイティブ経路では open_write は呼ばれないはず: {:?}",
         *log
     );

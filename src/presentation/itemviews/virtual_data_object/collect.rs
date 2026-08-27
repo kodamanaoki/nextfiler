@@ -816,4 +816,170 @@ mod tests {
         assert!(set.wait().is_none());
         assert!(!set.is_pending());
     }
+
+    // ─── 変換して書き出す項目（#1874）────────────────────────────────────────
+
+    use crate::domain::file_system::{ExportPlan, ExportableFileSystem};
+    use crate::domain::google_export::GoogleNativeKind;
+
+    /// Google Drive 相当の出所。ネイティブ形式には細分種別を載せ、変換の計画を返す。
+    struct DriveFs {
+        /// `(パス, 子)`。子は `(名前, 種別, サイズ, 細分種別)`。
+        tree: Vec<(&'static str, Vec<(&'static str, FileType, u64, Option<ItemSubkind>)>)>,
+    }
+
+    impl FileSystem for DriveFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            let key = path.to_string_lossy().to_string();
+            let Some((_, children)) = self.tree.iter().find(|(p, _)| *p == key) else {
+                return Err(AppError::PathNotFound(key));
+            };
+            let items = children
+                .iter()
+                .map(|(name, file_type, size, subkind)| {
+                    FileItem::new(
+                        (*name).to_string(),
+                        PathBuf::from(format!("{key}/{name}")),
+                        *file_type,
+                        *size,
+                        None,
+                        0,
+                    )
+                    .with_subkind(*subkind)
+                })
+                .collect();
+            sink.push_batch(items);
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            panic!("#1521: 種別の決まっている項目に stat を撃っている: {path:?}")
+        }
+        fn as_exportable(&self) -> Option<&dyn ExportableFileSystem> {
+            Some(self)
+        }
+    }
+
+    impl ExportableFileSystem for DriveFs {
+        fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
+            match subkind {
+                Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name)),
+                _ => None,
+            }
+        }
+        fn open_export(
+            &self,
+            _path: &Path,
+            _plan: &ExportPlan,
+        ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
+            unreachable!("記述子の収集では本体を開かない")
+        }
+    }
+
+    fn native(name: &'static str, kind: GoogleNativeKind) -> SourceItem {
+        SourceItem {
+            path: PathBuf::from(format!("gdrive://{name}")),
+            rel_dir: String::new(),
+            name: name.to_string(),
+            // 一覧の `size` は本体バイトの量ではない（#1874）。記述子へ持ち込んではいけない。
+            size: 25_403,
+            file_type: FileType::File,
+            subkind: Some(ItemSubkind::GoogleNative(kind)),
+        }
+    }
+
+    /// **記述子は書き出し後の名前を名乗り、サイズは「不明」になる**（#1874）。
+    ///
+    /// 名前が変わらないと、Explorer は拡張子の無いファイルを作って開けなくなる。サイズを
+    /// 一覧の値のまま名乗ると、実バイト数と約 119 倍ずれた総量をドロップ先へ渡すことになる。
+    #[test]
+    fn a_native_item_is_advertised_under_its_exported_name_with_an_unknown_size() {
+        let fs = DriveFs { tree: Vec::new() };
+        let top = vec![native("メモ", GoogleNativeKind::Document)];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["メモ.docx"]);
+        assert_eq!(
+            out.entries[0].size, None,
+            "一覧の size を記述子へ持ち込まないこと"
+        );
+        assert_eq!(
+            out.entries[0].export.as_ref().map(|p| p.mime_type),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            "本体を要求されたときに使う形式を、記述子と同じ判断から持ち回ること"
+        );
+    }
+
+    /// **配下でも所在はそのままに、名前だけが変わる**（#1874）。
+    ///
+    /// 相対表示名を 1 本の文字列で持って末尾を差し替える形だと、`d\メモ` の `メモ` を探す
+    /// ことになり、所在に同じ綴りが現れたときに壊れる。所在と名前を分けて持つ形が
+    /// 保たれていることを、ここで押さえる。
+    #[test]
+    fn a_native_child_keeps_its_location_and_changes_only_its_name() {
+        let fs = DriveFs {
+            tree: vec![(
+                "gdrive://d",
+                vec![
+                    (
+                        "メモ",
+                        FileType::File,
+                        25_403,
+                        Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
+                    ),
+                    ("写真.jpg", FileType::File, 12, None),
+                ],
+            )],
+        };
+        let top = vec![SourceItem {
+            path: PathBuf::from("gdrive://d"),
+            rel_dir: String::new(),
+            name: "d".to_string(),
+            size: 0,
+            file_type: FileType::Directory,
+            subkind: None,
+        }];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["d", "d\\メモ.docx", "d\\写真.jpg"]);
+        assert_eq!(
+            out.entries[2].size,
+            Some(12),
+            "そのまま運ぶ項目のサイズは名乗ったままであること"
+        );
+    }
+
+    /// **フォルダーは変換の対象にならない**（#1874）。
+    ///
+    /// 細分種別がフォルダーへ載ることは無いが、`export_plan` をディレクトリにも撃つ実装だと、
+    /// 将来 FS 側が種別を載せた瞬間にフォルダー名へ拡張子が生える。
+    #[test]
+    fn a_directory_is_never_converted() {
+        let fs = DriveFs {
+            tree: vec![("gdrive://d", Vec::new())],
+        };
+        let top = vec![SourceItem {
+            path: PathBuf::from("gdrive://d"),
+            rel_dir: String::new(),
+            name: "d".to_string(),
+            size: 0,
+            file_type: FileType::Directory,
+            // FS が誤って載せた場合を模す。
+            subkind: Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
+        }];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["d"], "フォルダー名に拡張子を足さないこと");
+        assert!(out.entries[0].export.is_none());
+    }
 }

@@ -249,7 +249,7 @@ fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
     calls
         .iter()
         .filter_map(|c| match c {
-            CallLog::OpenWrite(p) => Some(p.clone()),
+            CallLog::OpenWrite(p, _) => Some(p.clone()),
             _ => None,
         })
         .collect()
@@ -645,7 +645,7 @@ fn test_id_based_dest_stamps_files_on_the_real_id() {
     let written_to: Vec<PathBuf> = calls
         .iter()
         .filter_map(|c| match c {
-            CallLog::OpenWrite(p) => Some(p.clone()),
+            CallLog::OpenWrite(p, _) => Some(p.clone()),
             _ => None,
         })
         .collect();

@@ -625,7 +625,7 @@ mod tests {
         assert!(
             !fs.get_calls()
                 .iter()
-                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+                .any(|c| matches!(c, CallLog::OpenWrite(..))),
             "書き込みを一切始めていない"
         );
     }
@@ -797,7 +797,7 @@ mod tests {
         assert!(
             !fs.get_calls()
                 .iter()
-                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+                .any(|c| matches!(c, CallLog::OpenWrite(..))),
             "書き込みを一切始めていない"
         );
     }
@@ -905,7 +905,7 @@ mod tests {
             assert!(
                 !fs.get_calls()
                     .iter()
-                    .any(|c| matches!(c, CallLog::OpenWrite(_))),
+                    .any(|c| matches!(c, CallLog::OpenWrite(..))),
                 "{name}: 書き込みを始めていない"
             );
 
@@ -954,7 +954,7 @@ mod tests {
         assert!(
             !fs.get_calls()
                 .iter()
-                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+                .any(|c| matches!(c, CallLog::OpenWrite(..))),
             "書き込みを一切始めていない"
         );
     }
@@ -986,7 +986,7 @@ mod tests {
         assert!(
             !fs.get_calls()
                 .iter()
-                .any(|c| matches!(c, CallLog::OpenWrite(_))),
+                .any(|c| matches!(c, CallLog::OpenWrite(..))),
             "空の出力ファイルを作っていない"
         );
     }

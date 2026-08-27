@@ -1191,6 +1191,46 @@ mod tests {
         assert_eq!(dir_flags & FD_FILESIZE.0 as u32, 0);
     }
 
+    /// **サイズを知らないファイルは `FD_FILESIZE` を立てない**（#1874）。
+    ///
+    /// 変換して書き出す項目（Google ネイティブ形式）の実バイト数は `export` の応答まで
+    /// 分からない。`0` を名乗ると「空のファイル」という確かな答えになってしまい、ドロップ先は
+    /// その総量で進捗と空き容量を判断する。フラグを下ろすのが「書いていない」の言い方。
+    ///
+    /// **`0` バイトのファイルとは区別する。** 下の腕でフラグが立つことまで見ないと、
+    /// 「常に立てない」実装が緑になる。
+    #[test]
+    fn descriptor_omits_the_size_when_it_is_unknown() {
+        let unknown = make_descriptor(&VirtualEntry {
+            path: PathBuf::from("gdrive://DOC"),
+            rel_name: "メモ.docx".into(),
+            size: None,
+            is_dir: false,
+            export: None,
+        });
+        // packed 構造体のフィールドへ参照を取ると未アライン参照になるので、先に写す。
+        let unknown_flags = unknown.dwFlags;
+        let (low, high) = (unknown.nFileSizeLow, unknown.nFileSizeHigh);
+        assert_eq!(
+            unknown_flags & FD_FILESIZE.0 as u32,
+            0,
+            "分からない総量を名乗らないこと"
+        );
+        assert_eq!((low, high), (0, 0));
+        assert_ne!(
+            unknown_flags & FD_PROGRESSUI.0 as u32,
+            0,
+            "総量が不明でも進捗 UI は要求する"
+        );
+
+        let empty_flags = make_descriptor(&file_entry("empty.txt", 0)).dwFlags;
+        assert_ne!(
+            empty_flags & FD_FILESIZE.0 as u32,
+            0,
+            "0 バイトは「確かな答え」なので名乗ること"
+        );
+    }
+
     #[test]
     fn group_descriptor_of_no_entries_has_zero_count() {
         let buf = serialize_group_descriptor(&[]);

@@ -182,7 +182,10 @@ pub enum CallLog {
     /// `OpenRead` とは別に記録する（呼び出し側が上限を FS へ渡しているかは、読んだバイト数
     /// だけでは区別できない）。
     OpenReadBounded(PathBuf, u64),
-    OpenWrite(PathBuf),
+    /// `(宛先, サイズヒント)`。**ヒントまで記録する**のは、これが誤ると宛先のクラウドが
+    /// 誤った総量で `Content-Range` を組むため（#1874。変換して書き出す項目では一覧の
+    /// `size` が本体バイトの量ではない）。宛先のパスだけでは取り違えを区別できない。
+    OpenWrite(PathBuf, Option<u64>),
     /// `ShellActionFileSystem::execute`（実行経路の分岐検証用、#857）。
     Execute(PathBuf),
     /// `ShellActionFileSystem::show_properties`（入口ガードの検証用、#1113）。呼び出しは
@@ -1215,14 +1218,14 @@ impl WritableFileSystem for MockFileSystem {
     fn open_write(
         &self,
         path: &Path,
-        _size_hint: Option<u64>,
+        size_hint: Option<u64>,
         _progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         _cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         self.calls
             .lock()
             .unwrap()
-            .push(CallLog::OpenWrite(path.to_path_buf()));
+            .push(CallLog::OpenWrite(path.to_path_buf(), size_hint));
 
         if *self.open_write_fail.lock().unwrap() {
             return Err(AppError::Io(std::io::Error::new(
