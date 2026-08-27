@@ -1087,25 +1087,30 @@ mod tests {
         }
     }
 
-    /// 貼り付けた Dropbox の共有リンクは、**ここまで届いて**「この URL は開けません」で止まる
-    /// （#1800）。
+    /// 開ける場所でない dropbox.com の URL は、**ここまで届いて**「この URL は開けません」で
+    /// 止まる（#1800 / #1806）。
     ///
     /// 以前は入口（`VirtualPath::from_string`）が `https://www.dropbox.com/` を無条件に
     /// `VirtualPath::Dropbox` にしていたため、ここへは届かず、FS がアカウントのルートを黙って
     /// 列挙していた。**入口を絞っただけでは「弾いた先」が決まらない**ので、落ちる先が
     /// `UnsupportedUrl`（スキームのせいにしない側）であることを解決の実物で確かめる。
+    ///
+    /// 共有リンクは #1806 で解決経路が付いたので**ここへは来ない**（下の対照が押さえる）。
     #[test]
-    fn a_dropbox_sharing_link_falls_through_to_the_unsupported_url_error() {
+    fn a_dropbox_page_without_a_location_falls_through_to_the_unsupported_url_error() {
         let ctx = ResolveContext { current: None };
         for input in [
-            "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k&dl=0",
-            "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
-            "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+            "https://www.dropbox.com/login",
+            "https://www.dropbox.com/h",
+            // `/scl/` の下でも `fi` / `fo` 以外は共有リンクではない（Paper など）。
+            "https://www.dropbox.com/scl/pr/abc123/paper",
+            // `/home` の隣。
+            "https://www.dropbox.com/homework/x",
         ] {
             let path = VirtualPath::from_string(input);
             assert!(
                 UnsupportedSchemeProvider.supports(&path),
-                "共有リンクは Dropbox として先取りされずここへ届くこと: {input}"
+                "開ける場所でない URL は Dropbox として先取りされずここへ届くこと: {input}"
             );
             let err = UnsupportedSchemeProvider
                 .resolve(&path, &ctx)
@@ -1117,13 +1122,17 @@ mod tests {
             );
         }
 
-        // `/home` 配下はここへ来ない（Dropbox として先取りされる）。
-        assert!(
-            !UnsupportedSchemeProvider.supports(&VirtualPath::from_string(
-                "https://www.dropbox.com/home/Work"
-            )),
-            "対応している場所まで未対応にしないこと"
-        );
+        // 対照。`/home` 配下と共有リンクはここへ来ない（Dropbox として先取りされる）。
+        for input in [
+            "https://www.dropbox.com/home/Work",
+            "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
+            "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+        ] {
+            assert!(
+                !UnsupportedSchemeProvider.supports(&VirtualPath::from_string(input)),
+                "対応している場所まで未対応にしないこと: {input}"
+            );
+        }
     }
 
     /// `supports()` を満たさない入力（URL の形ですらない）は、未対応スキームを名乗らない。

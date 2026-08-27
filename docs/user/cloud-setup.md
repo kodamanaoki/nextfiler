@@ -140,6 +140,8 @@ enabled = true
 1. [Dropbox App Console](https://www.dropbox.com/developers/apps) でアプリを作ります。
 2. **App key** を控えます（App secret は使いません）。
 3. リダイレクト URI に `http://localhost:48484` を登録します（この番号は固定です）。
+4. 「Permissions」で `files.content.read` / `files.content.write` / `files.metadata.read` /
+   `sharing.read` を有効にします。
 
 ```toml
 [dropbox]
@@ -149,6 +151,19 @@ enabled = true
 
 > Dropbox は、`client_id` の**行ごと書かない**場合に既定の接続情報へ切り替わります。
 > `client_id = ""` と空にした場合は切り替わらないので、使わないときは行ごと消してください。
+
+#### 共有リンクを開く
+
+ブラウザーの Dropbox で「リンクをコピー」して得た URL（`https://www.dropbox.com/scl/fo/…` など）を
+アドレスバーに貼ると、そのフォルダーを開けます。ファイルのリンクを貼ったときは、そのファイルが
+入っているフォルダーが開きます。
+
+開けるのは**自分が作成した共有リンク**だけです。他の人が作ったリンクは自分の Dropbox の中に
+場所を持たないため、その旨を伝えて止まります（ブラウザーで開いてください）。
+
+> このバージョンより前にログインしていた場合、共有リンクを初めて開くときに「認証の期限が切れました。
+> もう一度ログインしてください」と表示されます。共有リンクを読むための権限が増えたためで、
+> ログインし直すと使えるようになります。
 
 ### Box
 

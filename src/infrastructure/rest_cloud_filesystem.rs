@@ -30,11 +30,12 @@ use crate::domain::file_system::{
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 /// provider の各 API メソッドへ 1 操作分だけ引き回す HTTP コンテキスト。
@@ -449,6 +450,26 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         path
     }
 
+    /// この URL が**不透明な共有リンク**か（既定: 共有リンクという概念を持たない）。
+    ///
+    /// **ドメイン側の判定と同じ 1 本を引くこと**（Dropbox は
+    /// [`VirtualPath::is_dropbox_sharing_url`]）。別に持つと、ドメインが「通常の項目」と読む
+    /// 綴りを FS が共有リンク解決へ投げる食い違いになる（PR #1814 レビュー P2）。
+    fn is_sharing_url(_url: &str) -> bool {
+        false
+    }
+
+    /// 共有リンクを、この FS が普段扱う**正規のパス**へ解決する（#1806）。
+    ///
+    /// 既定は「解決できない」。[`Self::is_sharing_url`] が真を返す provider だけが実装する。
+    fn resolve_sharing_url<'a>(
+        &'a self,
+        _http: &'a CloudHttp<'a>,
+        url: &'a str,
+    ) -> impl Future<Output = Result<PathBuf, AppError>> + Send + 'a {
+        async move { Err(AppError::UnsupportedUrl(url.to_string())) }
+    }
+
     /// 項目を既定ブラウザーで表示するための Web URL（#858）。
     ///
     /// 既定は「開く先が無い」。簡易REST三種はいずれもこれを実装し、Enter / ダブルクリック
@@ -474,6 +495,12 @@ pub struct RestCloudFileSystem<P: CloudProvider> {
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
     base_url: String,
+    /// 共有リンク URL → 解決済みの正規パスの対応（#1806）。
+    ///
+    /// 埋めるのは列挙（ワーカースレッド）だけで、読むのは
+    /// [`FileSystem::resolve_canonical_path`]——UI スレッドから呼ばれるそちらで往復を
+    /// 払わないための持ち物である（`GraphFileSystem::sharing_url_cache` と同じ役割）。
+    sharing_url_cache: RwLock<HashMap<String, String>>,
 }
 
 impl<P: CloudProvider> RestCloudFileSystem<P> {
@@ -485,6 +512,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             auth_service,
             client: crate::infrastructure::http_client::new_client(),
             base_url,
+            sharing_url_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -553,6 +581,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         path: &Path,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
+        // 共有リンクの列挙は**正規のパスへの列挙へ差し替える**（#1806）。解決してしまえば
+        // 以降は普通の項目とまったく同じ経路——子のパス・`join` / `parent`・ダウンロード・
+        // 検索が、共有リンク専用の第 2 のパス空間を持たずに成立する。
+        let resolved = self.resolve_sharing_path(http, path).await?;
+        let path = resolved.as_deref().unwrap_or(path);
         let mut all: Vec<FileItem> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -568,6 +601,28 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
         self.provider.finalize_listing(&mut all);
         Ok(all)
+    }
+
+    /// 共有リンクなら正規のパスへ解決し、対応をキャッシュへ記録する（#1806）。
+    ///
+    /// 共有リンクでなければ `None`（＝呼び出し側は受け取ったパスをそのまま使う）。
+    async fn resolve_sharing_path(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+    ) -> Result<Option<PathBuf>, AppError> {
+        let url = path.to_string_lossy();
+        if !P::is_sharing_url(url.as_ref()) {
+            return Ok(None);
+        }
+        let canonical = self
+            .provider
+            .resolve_sharing_url(http, url.as_ref())
+            .await?;
+        if let Ok(mut cache) = self.sharing_url_cache.write() {
+            cache.insert(url.into_owned(), canonical.to_string_lossy().into_owned());
+        }
+        Ok(Some(canonical))
     }
 
     fn is_cancelled(token: Option<&AtomicBool>) -> bool {
@@ -1355,6 +1410,24 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         let items = block_on_async(self.list_all(path))??;
         sink.push_batch(items);
         Ok(())
+    }
+
+    /// 共有リンク → 解決済みの正規パス（#1806）。**キャッシュを引くだけで往復しない。**
+    ///
+    /// 呼ぶのは `SharingUrlResolver`——ナビゲーションの確定点で、UI スレッドから走る。
+    /// ここで API を叩くと「上へ」や履歴移動のたびにネットワークが UI を止める（#881 /
+    /// #1192）。キャッシュを埋めるのは列挙（[`Self::resolve_sharing_path`]）だけで、一覧に
+    /// 失敗したときは埋まらない——そのときは共有リンクのままの値が残るが、`parent()` /
+    /// `join()` がそれを不透明な locator として扱うので壊れない（#1796 / #1808）。
+    fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
+        let url = path.to_string_lossy();
+        if !P::is_sharing_url(url.as_ref()) {
+            return None;
+        }
+        self.sharing_url_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(url.as_ref()).map(PathBuf::from))
     }
 
     fn exists(&self, path: &Path) -> bool {

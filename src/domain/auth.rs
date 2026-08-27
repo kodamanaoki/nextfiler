@@ -49,10 +49,18 @@ pub const GOOGLE_DRIVE_SCOPES: &[&str] = &[
 ];
 
 /// Dropbox 用スコープ
+///
+/// `sharing.read` は共有リンクの解決（#1806）に要る——`sharing/get_shared_link_metadata` は
+/// このスコープでしか呼べず、`files.metadata.read` では 401 になる。**既存のトークンには
+/// 付いていない**（Dropbox のリフレッシュトークンは発行時のスコープに縛られ、リフレッシュでは
+/// 増えない）ので、更新後に共有リンクを開くと 1 度だけ `error-unauthorized`
+/// （「もう一度ログインしてください」）が出て、再ログインで解消する。App Console 側でも
+/// この権限を有効にしておくこと。
 pub const DROPBOX_SCOPES: &[&str] = &[
     "files.content.read",
     "files.content.write",
     "files.metadata.read",
+    "sharing.read",
 ];
 
 /// Box 用スコープ
@@ -514,6 +522,27 @@ mod tests {
         assert_eq!(config.service_type, ServiceType::OneDrivePersonal);
         assert_eq!(config.client_id, "msa-client");
         assert_ne!(config.tenant_id, "should-be-ignored");
+    }
+
+    /// Dropbox のスコープは**共有リンクの解決まで含めて**要求する（#1806）。
+    ///
+    /// `sharing.read` を落とすと `sharing/get_shared_link_metadata` が 401 になり、共有リンクは
+    /// 「認証の期限が切れました」で止まったまま何度ログインし直しても直らない——スコープは
+    /// 認可リクエストで要求したものしか付かないので、症状からは原因に辿り着けない。
+    #[test]
+    fn dropbox_scopes_cover_reading_writing_and_shared_links() {
+        let config = AuthConfig::from_dropbox_config(&None);
+        for scope in [
+            "files.content.read",
+            "files.content.write",
+            "files.metadata.read",
+            "sharing.read",
+        ] {
+            assert!(
+                config.scopes.iter().any(|s| s == scope),
+                "Dropbox のスコープに {scope} が要る"
+            );
+        }
     }
 
     #[test]

@@ -189,12 +189,13 @@ provider 固有点の最小インターフェース。provider は「1 ページ
 | I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
 | ポリシー hook | `item_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `copies_folders` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する。`item_name` は進捗表示名かつ `find_existing` へ渡す衝突検出のキー。`copies_folders` は `copy_one` がフォルダーを受け付けるかで、偽なら共通層が階層再現へ置き換える（#1844。下記） |
 | 外部オープン | `browser_url(fs, path)` | 実行（Enter / ダブルクリック）でブラウザーへ渡す URL（#858）。既定は「開く先が無い」。3 provider とも実装するが、デスクトップ Office 用の直リンクは持たないため実行は必ずブラウザー経路へ落ちる |
+| 共有リンク | `is_sharing_url(url)` / `resolve_sharing_url(http, url)` | 既定は「共有リンクという概念を持たない」（#1806）。真を返す provider（Dropbox）では、列挙の入口（`list_all_on`）が**正規パスへの列挙へ差し替え**、対応を `sharing_url_cache` へ記録して `resolve_canonical_path` が往復なしで返せるようにする。**綴りの判定はドメイン側（`VirtualPath::is_dropbox_sharing_url`）と同じ 1 本を引くこと**——別に持つと、ドメインが「通常の項目」と読む URL を FS が共有リンク解決へ投げる食い違いになる |
 
 ### 3 provider の固有点
 
 | provider | パス表現 | 固有点 |
 |----------|---------|--------|
-| `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。 |
+| `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。共有リンク（`/scl/fo/…` 等）を `resolve_sharing_url` で自分の正規パスへ解決する（#1806。`sharing/get_shared_link_metadata` → `files/get_metadata` の 2 往復。`path_lower` が無い＝他人のリンクは `SharingLinkNotInAccount`。要 `sharing.read` スコープ）。`supports_search` は共有リンク基点を降りる。 |
 | `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（`path_collection` で祖先チェーン、深さに依らず 1 往復）を override。ページングは offset+total_count。 |
 | `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`copies_folders` = `false`（`files.copy` がフォルダーを 403 `cannotCopyFile` で拒む, #1844）。`size` は JSON 文字列。ネイティブ形式（`application/vnd.google-apps.*`）は本体バイトを持たず `?alt=media` が 403 `fileNotDownloadable` → `check_drive_response` が `AppError::GoogleDriveNotDownloadable` へ落とす（#1868。**種別を確かめる往復は要らない**——Box の `web_link` と違い、サーバーが理由を名乗る。ただし落ちたときだけ `fields=name` を 1 本撃って項目名を添える・PR#1876 レビュー P2）。書き出せる種別（document / spreadsheet / presentation / drawing / script / video）は `open_export`（`GET /files/{id}/export?mimeType=…`）で変換して持ち出せる（#1874。**通るのはコピーと外部への D&D／貼り付けだけ**で、ハッシュ検証・分割・重複走査は `open_read` の診断のまま）。書き出す形式は種別ごとに設定で選べ、選択は `ExportFormatCell` を FS が持つ形で 2 経路へ同時に届く（#1885）。`resolve_virtual_path` は `parents` が直親 id しか返さないため段の数だけ往復し、祖先を 60 秒覚える。 |
 

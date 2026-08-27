@@ -597,6 +597,7 @@ error-invalid-path = Invalid path: {$message}
 error-invalid-path-title = Invalid path
 error-unsupported-scheme = This scheme is not supported: {$scheme}
 error-unsupported-url = This URL cannot be opened: {$url}
+error-sharing-link-not-in-account = This shared link points to an item that is not in your Dropbox. Only links you created can be opened: {$url}
 error-sharing-link-no-children = Items under a sharing link cannot be addressed by name. Open the sharing link first, then pick the item from the listing: {$name}
 error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}

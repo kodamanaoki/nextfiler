@@ -210,6 +210,17 @@ impl VirtualPath {
         // `/home` 配下（とルートの別綴り）だけが Dropbox の場所（#1800）。共有リンクや
         // その他の dropbox.com のページはここを通らず、末尾の fallback で `Physical` になり
         // `UnsupportedSchemeProvider` が「この URL は開けません」で止める（#1302）。
+        // 共有リンクは**貼られた綴りのまま**格納する（#1806）。`rlkey` はリンクの一部で、
+        // 落とすとリンク自体が機能しなくなるので、`/home` 配下のクエリを落とす
+        // `dropbox_location_url` の経路（#1788）へ通してはいけない。SharePoint / OneDrive の
+        // 共有リンクを `normalize_https_url_for_input` に通さないのと同じ理由で、表示側
+        // （`display.rs`）も対で恒等写像にしてある。
+        if Self::is_dropbox_sharing_url(path_str) {
+            debug!("[VirtualPath::from_string] → Dropbox sharing link (verbatim)");
+            return Self::Dropbox {
+                url: path_str.to_string(),
+            };
+        }
         if let Some(url) = dropbox_location_url(path_str) {
             debug!("[VirtualPath::from_string] → Dropbox branch: {:?}", url);
             return Self::Dropbox { url };
@@ -301,23 +312,58 @@ impl VirtualPath {
         s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
     }
 
-    /// この場所が**不透明な共有リンク**か（[`Self::is_sharepoint_sharing_url`] のバリアント
-    /// 持ち上げ）。
+    /// Dropbox の共有リンクか（#1806）。
+    ///
+    /// 受けるのは `www.dropbox.com` の**先頭セグメント**が次のいずれかのもの——
+    /// `s`（旧形式のファイル）・`sh`（旧形式のフォルダー）・`scl/fi`（ファイル）・
+    /// `scl/fo`（フォルダー）。それ以外の dropbox.com のページ（Paper・設定画面など）は
+    /// 共有リンクではないので受けない。[`Self::from_string`] の fallback で `Physical` に
+    /// なり「この URL は開けません」で止まる（#1302）。
+    ///
+    /// **この 1 本をドメインと FS 境界の両方が引く。** 片方だけ綴りを足すと、ドメインが
+    /// 「通常の項目」と読む URL を FS が共有リンク解決へ投げる（あるいはその逆の）食い違いに
+    /// なる（OneDrive の [`Self::is_onedrive_short_link`] と同じ理由・PR #1814 レビュー P2）。
+    ///
+    /// # 名前と衝突しない
+    ///
+    /// 判定を**ホスト直下の位置**で行うので、`s` や `scl` という名前のフォルダーが実在しても
+    /// 衝突しない——利用者のフォルダーは必ず `…/home/` の下に来る（#1800）。
+    pub fn is_dropbox_sharing_url(s: &str) -> bool {
+        let Some(rest) = s.strip_prefix(super::DROPBOX_HOST_URL) else {
+            return false;
+        };
+        let Some(path) = rest.strip_prefix('/') else {
+            return false;
+        };
+        // クエリ（`?rlkey=…`）も区切りとして割る。`…/scl/fo?x` のような短い綴りでも
+        // 先頭セグメントを取り違えない。
+        let mut segments = path.split(['/', '?']);
+        match segments.next() {
+            Some("s") | Some("sh") => true,
+            Some("scl") => matches!(segments.next(), Some("fi") | Some("fo")),
+            _ => false,
+        }
+    }
+
+    /// この場所が**不透明な共有リンク**か（[`Self::is_sharepoint_sharing_url`] /
+    /// [`Self::is_dropbox_sharing_url`] のバリアント持ち上げ）。
     ///
     /// 共有リンクは「その 1 個の項目へのリンク」であって、階層のあるパスではない。綴りを
     /// 構造として割ると `:f:` がライブラリ名／パスセグメントと誤解釈され、書き戻しで
     /// `%3Af%3A` に壊れて**以後この判定自体が効かなくなる**（`?e=…` トークンも落ちる）。
     /// そのため構造を読む動詞は、その合流点でこの述語を 1 回だけ引いて素通しする。
     ///
-    /// 判定の中身（どの綴りが共有リンクか）は上の 1 関数が唯一のソースで、ここはそれを
-    /// 「SharePoint / OneDrive バリアントの URL」へ当てるだけ。**動詞ごとに
-    /// `SharePoint` / `OneDrive` の 2 腕へ書き写さない**ための入れ物（#1753 / #1796）。
+    /// 判定の中身（どの綴りが共有リンクか）はサービスごとの述語が唯一のソースで、ここはそれを
+    /// 「SharePoint / OneDrive / Dropbox バリアントの URL」へ当てるだけ。**動詞ごとに
+    /// 3 腕へ書き写さない**ための入れ物（#1753 / #1796 / #1806）。
     pub fn is_opaque_sharing_location(&self) -> bool {
-        matches!(
-            self,
-            Self::SharePoint { url } | Self::OneDrive { url }
-                if Self::is_sharepoint_sharing_url(url)
-        )
+        match self {
+            Self::SharePoint { url } | Self::OneDrive { url } => {
+                Self::is_sharepoint_sharing_url(url)
+            }
+            Self::Dropbox { url } => Self::is_dropbox_sharing_url(url),
+            _ => false,
+        }
     }
 
     /// https:// URL を (site_url_without_scheme, library_name, item_segments) に分割する

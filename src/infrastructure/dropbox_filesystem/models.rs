@@ -19,6 +19,35 @@ pub struct DropboxEntry {
     pub server_modified: Option<String>,
 }
 
+/// `sharing/get_shared_link_metadata` の応答（#1806）。
+///
+/// # `path_lower` の有無が 2 つの経路を分ける唯一の材料
+///
+/// Dropbox の仕様は「リンク先が**認証中の利用者の Dropbox にあり、かつリンクの作成者が
+/// その利用者**であるときだけ `path_lower` を返す」。つまりこの欄が欠けていることが
+/// 「他人の共有リンク＝自分のパス空間に居場所が無い」の判定そのものになる。
+///
+/// # `path_lower` をそのまま項目 URL にしてはいけない
+///
+/// 名のとおり**小文字化された**パスなので、`…/home/my work` という、通常ナビゲーションが
+/// 作る `…/home/My Work` とは**別の値**になる。タブ合流（#1712）・履歴の重複排除・現在パスとの
+/// 一致判定はいずれも値の等価で見ているので、揃って外れる。大小を保った綴りは `id` を
+/// `files/get_metadata` へ渡して `path_display` として取り直す。
+#[derive(Deserialize)]
+pub struct SharedLinkMetadata {
+    /// 項目の安定 ID（`id:abc123`）。`files/get_metadata` の `path` にそのまま渡せる。
+    pub id: Option<String>,
+    pub path_lower: Option<String>,
+}
+
+/// `path_display`（`/A/B/c.txt`）の親（`/A/B`）。ルート直下なら空文字列＝ルート（#1806）。
+pub fn parent_display_path(path_display: &str) -> &str {
+    match path_display.rfind('/') {
+        Some(pos) => &path_display[..pos],
+        None => "",
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ListFolderResponse {
     pub entries: Vec<DropboxEntry>,
@@ -143,10 +172,14 @@ pub fn file_preview_url(item_url: &str) -> String {
 /// `files/list_folder` が**アカウントのルート**を列挙し、共有リンクを開いたつもりの利用者に
 /// 警告なしでアカウントのルートを見せていた（実機で対照ビルドと突き合わせて確認）。
 ///
-/// 入口（[`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)）が `/home`
-/// 配下だけを `VirtualPath::Dropbox` にするようになったので、ここへ非 `/home` が届く経路は
-/// もう無い。それでも `Result` にするのは、**同じ握り潰しを二度と作らない**ため——
-/// 呼び出し側に判別する材料が無いことが欠陥の根だった。
+/// 入口（[`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)）が
+/// 受ける非 `/home` は共有リンクだけになり（#1806）、それは列挙の入口で
+/// [`CloudProvider::resolve_sharing_url`](crate::infrastructure::rest_cloud_filesystem::CloudProvider::resolve_sharing_url)
+/// が正規パスへ差し替えてからここへ来る。つまりここへ届く綴りは `/home` 配下だけ——
+/// **解決を通らない動詞**（`get_metadata` / `delete` / `copy` を共有リンクへ直に向けた場合）
+/// だけが例外で、そのときはこの `Result` が握り潰しでなくエラーとして表に出る。
+/// `Result` にしてあるのは、**同じ握り潰しを二度と作らない**ため——呼び出し側に判別する
+/// 材料が無いことが欠陥の根だった。
 pub fn url_to_api_path(url: &str) -> Result<String, AppError> {
     // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する
     let normalized = url.replace('\\', "/");

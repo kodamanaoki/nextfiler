@@ -36,6 +36,7 @@ pub type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>;
 | --- | --- |
 | `DropboxEntry` | エントリのメタデータ（`.tag`, `name`, `path_display`, `size`, `server_modified`） |
 | `ListFolderResponse` / `ListFolderContinueResponse` | `entries` / `cursor` / `has_more` を含む一覧レスポンス |
+| `SharedLinkMetadata` | 共有リンクのメタデータ（`id`, `path_lower`）。`path_lower` の有無が「自分のリンクか」の判定そのもの（`§2.5`, #1806） |
 
 `DropboxEntry::to_file_item()` が `FileItem` に変換する。フォルダー判定は `.tag == "folder"`。
 
@@ -76,7 +77,8 @@ VirtualPath::Dropbox {
 | --- | --- |
 | `…/home`・`…/home/`・ホストのみ（`https://www.dropbox.com[/]`） | `Dropbox`（ルート `…/home` へ潰す） |
 | `…/home/{パス}` | `Dropbox`（下記の正規化を通す） |
-| 共有リンク（`/scl/fi/…`・`/scl/fo/…`・`/s/…`）・その他の dropbox.com のページ | 受けない（`Physical` → `UnsupportedUrl`） |
+| 共有リンク（`/scl/fo/…`・`/scl/fi/…`・`/sh/…`・`/s/…`） | `Dropbox`（**綴りをそのまま**格納。`§2.5`, #1806） |
+| その他の dropbox.com のページ（`/login`・Paper の `/scl/pr/…` 等） | 受けない（`Physical` → `UnsupportedUrl`） |
 
 以前は `https://www.dropbox.com/` で始まる文字列を無条件に `VirtualPath::Dropbox` にしていた。
 FS 側の `url_to_api_path()` は `/home` を剥がせないと**空文字列＝ Dropbox API のルート指定**を
@@ -85,8 +87,8 @@ FS 側の `url_to_api_path()` は `/home` を剥がせないと**空文字列＝
 ルートそのもの）ため、利用者からは「共有リンクの中身が開けた」ようにしか見えない。子も全部
 ルートを指し、ルート判定（#1164）も外れて転送元ガードを素通りした。
 受けない側は `UnsupportedSchemeProvider`（#1302）が「この URL は開けません」で止める——**黙って
-ルートを出すよりは開けないと言う方が正しい。** 共有リンクを解決して開くには
-`sharing/get_shared_link_metadata` 等の別経路（OneDrive の `list_sharing_url` に相当）が要る。
+ルートを出すよりは開けないと言う方が正しい。** 共有リンクは #1806 で
+`sharing/get_shared_link_metadata` 経由の解決が付き、受ける側へ移った（`§2.5`）。
 
 **ルートの綴りは格納時に 1 つへ潰す。** `…/home/`（末尾スラッシュ）とホストのみの URL は
 「ルートを指しているのに `…/home` と一致しない」値で、API パスが `/`（Dropbox はルートを空文字列で
@@ -170,6 +172,63 @@ Dropbox API は `/folder/file` 形式のパスを要求するため、Web URL �
 
 ---
 
+### 2.5 共有リンク（#1806）
+
+ブラウザーの「リンクをコピー」で得られる形（`…/scl/fo/{id}/…`・`…/scl/fi/{id}/…`、旧形式の
+`…/sh/{key}/…`・`…/s/{key}/{名前}`）を **`VirtualPath::Dropbox` として貼られた綴りのまま**受ける。
+判定は `VirtualPath::is_dropbox_sharing_url()` の 1 本で、**ドメインと FS 境界の両方がこれを引く**。
+
+**クエリを落としてはいけない。** `/home` 配下のクエリ（`?role=…` / `?preview=…`）は場所を表さない
+ので格納時に落とす（#1788）が、共有リンクの `rlkey` は**リンクの一部**で、落とすと Dropbox 側で
+リンクが成立しない。同じホストの下で経路が正反対になる。アドレスバー表示（`address_bar_path()`）も
+対で恒等写像にしてあり、無変更の Enter が同じ値へ戻る。
+
+この値は `is_opaque_sharing_location()` が真を返す**不透明な locator** で、`parent()` / `join()` は
+`None`、`normalize()` は恒等、`is_root_location()` は真（SharePoint / OneDrive の共有リンクと同じ扱い、
+#1796 / #1808）。
+
+#### 解決（`DropboxProvider::resolve_sharing_url`）
+
+列挙の入口（`RestCloudFileSystem::list_all_on`）が共有リンクを検出すると、**正規パスへの列挙へ
+差し替える**。差し替えてしまえば以降は普通の項目とまったく同じ経路を通るので、子のパス・`join` /
+`parent`・ダウンロード・検索に**共有リンク専用の第 2 のパス空間は要らない**。
+
+| 往復 | エンドポイント | 得るもの |
+| --- | --- | --- |
+| 1 | `POST /sharing/get_shared_link_metadata`（`{"url": …}`） | `path_lower` の有無＝「自分のリンクか」・項目の安定 ID |
+| 2 | `POST /files/get_metadata`（`{"path": "id:…"}`） | 大小を保った `path_display` |
+
+2 往復目が要るのは、`path_lower` が**小文字化されている**から。そのまま項目 URL にすると
+`…/home/my work` になり、通常ナビゲーションが作る `…/home/My Work` と**別の値**になって、タブ合流
+（#1712）・履歴の重複排除・現在パスとの一致判定が揃って外れる。払うのは共有リンクを開いたその 1 回
+だけで、結果は `RestCloudFileSystem::sharing_url_cache` に載り、`SharingUrlResolver` の差し替えは
+往復なしで済む（`resolve_canonical_path` は UI スレッドから呼ばれるので、そこで API を叩くと
+「上へ」のたびにネットワークが UI を止める）。
+
+**ファイルの共有リンクは親フォルダーへ解決する。** ファイル自身のパスを返しても
+`files/list_folder` が `not_folder` で落ちるだけで利用者は何も見られない。親フォルダーを開けば
+目的のファイルはその一覧の中にあり、アドレスバーとパンくずも解決先を表示する。
+
+#### 開けない共有リンク
+
+`path_lower` は「リンク先が自分の Dropbox にあり、**かつ**リンクの作成者も自分」のときだけ返る
+（Dropbox の仕様）。他人が作った共有リンクは自分のパス空間に居場所を持たないので翻訳先が存在せず、
+`AppError::SharingLinkNotInAccount`（「この共有リンクの項目は自分の Dropbox にありません」）で止める。
+`UnsupportedUrl`（「この URL は開けません」）と分けるのは、**URL の綴りは正しい**から——打ち直しても
+直らないので案内すべきことが違う。他人の共有リンクを別パス空間として開く案（`files/list_folder` の
+`shared_link` パラメーター）は、子のパス・`join` / `parent`・`get_metadata`・ダウンロード・能力宣言が
+すべてそこを通ることになるため、この仕様には含めていない。
+
+#### `.url` ショートカット
+
+`.url` に保存された共有リンクは**フォルダーだけが遷移対象**（`internet_shortcut.rs` の
+`is_definitely_file`）。`scl/fo` / `sh` はフォルダー、`scl/fi` / `s` はファイルと綴りだけで確定できる。
+ファイルの共有リンクは従来どおりブラウザーへ落とす——`.url` をダブルクリックした利用者の意図は
+「そのファイルを開く」であって「そのファイルが入っているフォルダーを開く」ではない（アドレスバーへ
+貼る入口とは答えが違う）。
+
+---
+
 ## 3. アクセス方法
 
 ### 3.1 アドレスバー入力
@@ -184,9 +243,11 @@ https://www.dropbox.com/home/Work/Projects
 クエリ付きの URL（Dropbox Business の `…/home/Work?role=personal` 等）も受け付け、クエリは落として
 `…/home/Work` として開く（#1788）。
 
-**共有リンクは開けない。** ブラウザーの「リンクをコピー」で得られる `…/scl/fi/…`・`…/scl/fo/…`・
-旧形式の `…/s/…` は `/home` 配下ではないので `§2.2` が受けず、「この URL は開けません」で止まる
-（#1800）。`.url` ショートカットに保存された共有リンクも同じ経路。
+**共有リンクも開ける**（#1806）。ブラウザーの「リンクをコピー」で得られる `…/scl/fo/…`・
+`…/scl/fi/…`・旧形式の `…/sh/…`・`…/s/…` は、`§2.5` の解決を通って自分の Dropbox の正規パスへ
+差し替わる。開けるのは**自分が作成した共有リンク**だけで、他人のリンクはその旨のエラーで止まる。
+`/home` 配下でも共有リンクでもない dropbox.com のページ（`/login`・Paper の `/scl/pr/…` 等）は
+`§2.2` が受けず、「この URL は開けません」で止まる（#1800）。
 
 ### 3.2 認証済みセッション
 
@@ -216,7 +277,13 @@ OAuth 2.1 が必須とする PKCE で secret 不要の認証を行う。
 4. PKCE を使うため **App secret は使用しない**（コピー・配布しない）。表示される **App key** を
    `config.toml` の `[dropbox] client_id` に設定する（未設定時は既定の `client_id` を使用）。
 5. 「Permissions」で次のスコープを有効化する: `files.content.read` / `files.content.write` /
-   `files.metadata.read`。
+   `files.metadata.read` / `sharing.read`。
+
+> [!IMPORTANT]
+> `sharing.read` は共有リンクの解決（`§2.5`, #1806）に要る。**既存のトークンには付いていない**
+> ——Dropbox のリフレッシュトークンは発行時のスコープに縛られ、リフレッシュでは増えないため、
+> 更新前にログインした利用者が共有リンクを開くと 1 度だけ「認証の期限が切れました。もう一度
+> ログインしてください」が出る。再ログインが実際の解決手段なので案内は合っている。
 
 ---
 
@@ -405,6 +472,7 @@ Reader / Writer はそれぞれ専用スレッド・ランタイムでブロッ�
 | 一覧取得 | POST | `/files/list_folder` | API |
 | ページ続行 | POST | `/files/list_folder/continue` | API |
 | メタデータ取得 | POST | `/files/get_metadata` | API |
+| 共有リンクのメタデータ | POST | `/sharing/get_shared_link_metadata` | API |
 | フォルダー作成 | POST | `/files/create_folder_v2` | API |
 | リネーム / 移動 | POST | `/files/move_v2` | API |
 | コピー | POST | `/files/copy_v2` | API |

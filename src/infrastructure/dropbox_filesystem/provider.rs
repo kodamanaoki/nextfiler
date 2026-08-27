@@ -1,13 +1,14 @@
 use super::models::{
     DropboxEntry, ListFolderContinueResponse, ListFolderResponse, SearchV2Response,
-    file_preview_url, path_display_to_url, url_to_api_path,
+    SharedLinkMetadata, file_preview_url, parent_display_path, path_display_to_url,
+    url_to_api_path,
 };
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
 use crate::domain::file_system::RelativeLocation;
 use crate::domain::fs_boundary_path::join_child;
-use crate::domain::virtual_path::SearchQuery;
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::cloud_primitives::{
     check_rest_response, display_name_at, relative_location,
 };
@@ -85,6 +86,98 @@ impl CloudProvider for DropboxProvider {
         API_BASE_URL.to_string()
     }
 
+    // ─── 共有リンクの解決（#1806）───────────────────────────────────────
+
+    /// 綴りの判定は**ドメインと同じ 1 本**を引く（[`VirtualPath::is_dropbox_sharing_url`]）。
+    fn is_sharing_url(url: &str) -> bool {
+        VirtualPath::is_dropbox_sharing_url(url)
+    }
+
+    /// 共有リンクを、自分の Dropbox の**正規パス**へ解決する（#1806）。
+    ///
+    /// 解決さえできれば以降は普通の項目とまったく同じ経路を通る——子のパスも `join` /
+    /// `parent` もダウンロードも検索も、共有リンク専用の第 2 のパス空間を持たずに成立する。
+    ///
+    /// # 2 往復かかる
+    ///
+    /// 1. `sharing/get_shared_link_metadata` — リンクが**自分のもの**かを決める唯一の材料
+    ///    （`path_lower` の有無、[`SharedLinkMetadata`] 参照）と、項目の安定 ID を得る。
+    /// 2. `files/get_metadata` — 1 が返すのは**小文字化された**パスなので、そのまま項目 URL に
+    ///    すると通常ナビゲーションが作る値と別物になる。ID から `path_display` を取り直して
+    ///    大小を揃える。
+    ///
+    /// 払うのは共有リンクを開いた**その 1 回**だけで、結果は
+    /// [`RestCloudFileSystem`] のキャッシュに載り、以後のパス差し替えは往復なしで済む。
+    ///
+    /// # ファイルのリンクは親フォルダーへ解決する
+    ///
+    /// ファイル自身のパスを返しても `files/list_folder` が `not_folder` で落ちるだけで、
+    /// 利用者は何も見られない——それでは「開けません」で止まる修正前と変わらない。
+    /// 親フォルダーを開けば目的のファイルはその一覧の中にあり、アドレスバーとパンくずも
+    /// 解決先を表示するので、どこが開いたのかは隠れない。
+    ///
+    /// # スコープ
+    ///
+    /// `sharing/get_shared_link_metadata` は `sharing.read` を要求する（`DROPBOX_SCOPES`）。
+    /// 付いていないトークンでは 401 になり、共通層が [`AppError::Unauthorized`]
+    /// ＝「もう一度ログインしてください」へ落とす。再ログインが実際の解決手段なので案内は合う。
+    async fn resolve_sharing_url<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        url: &'a str,
+    ) -> Result<PathBuf, AppError> {
+        let resp = http
+            .client
+            .post(format!(
+                "{}/sharing/get_shared_link_metadata",
+                http.base_url
+            ))
+            .bearer_auth(http.token)
+            .json(&serde_json::json!({ "url": url }))
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        let resp = check_dropbox_response(resp, "get_shared_link_metadata").await?;
+        let meta: SharedLinkMetadata = resp
+            .json()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+
+        // `path_lower` が無い＝他人が作った共有リンク。自分のパス空間に居場所が無いので
+        // 翻訳先が存在しない（`id` があっても `files/get_metadata` は自分の項目しか引けない）。
+        if meta.path_lower.is_none() {
+            return Err(AppError::SharingLinkNotInAccount(url.to_string()));
+        }
+        let id = meta
+            .id
+            .ok_or_else(|| AppError::SharingLinkNotInAccount(url.to_string()))?;
+
+        let resp = http
+            .client
+            .post(format!("{}/files/get_metadata", http.base_url))
+            .bearer_auth(http.token)
+            .json(&serde_json::json!({ "path": id }))
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        let resp = check_dropbox_response(resp, "get_metadata").await?;
+        let entry: DropboxEntry = resp
+            .json()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+
+        let path_display = entry
+            .path_display
+            .as_deref()
+            .ok_or_else(|| AppError::SharingLinkNotInAccount(url.to_string()))?;
+        let target = if entry.tag == "folder" {
+            path_display
+        } else {
+            parent_display_path(path_display)
+        };
+        Ok(PathBuf::from(path_display_to_url(target)))
+    }
+
     // ─── 読み取り操作 ─────────────────────────────────────────────────────
 
     async fn list_page<'a>(
@@ -145,8 +238,12 @@ impl CloudProvider for DropboxProvider {
     ///
     /// 送れる自由文は `query` 1 つだけなので、条件は
     /// [`SearchQuery::server_search_needle`] が選んだ 1 語に畳む。
-    fn supports_search(&self, _base: &Path, query: &SearchQuery) -> bool {
-        query.server_search_needle().is_some()
+    /// **共有リンクの基点は引き受けない**（#1806）。`search_v2` の `options.path` は
+    /// `url_to_api_path` を通した API パスを要求するが、共有リンクはそれで剥がせない。走査へ
+    /// 譲れば、走査が呼ぶ列挙の側で解決が効いて正規パスの配下が普通に検索される
+    /// （Graph 双子の `search_capability_declines_sharing_link_bases` と同じ整理）。
+    fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
+        !Self::is_sharing_url(&base.to_string_lossy()) && query.server_search_needle().is_some()
     }
 
     /// 検索の 1 ページ。カーソルの有無で `search_v2` と `search/continue_v2` を使い分ける。
