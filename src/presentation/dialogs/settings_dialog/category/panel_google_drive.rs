@@ -35,15 +35,20 @@ pub const ID_GD_CLIENT_ID_LABEL: i32 = 801;
 pub const ID_GD_CLIENT_ID_EDIT: i32 = 802;
 pub const ID_GD_CLIENT_SECRET_LABEL: i32 = 803;
 pub const ID_GD_CLIENT_SECRET_EDIT: i32 = 804;
-pub const ID_GD_EXPORT_DESC_LABEL: i32 = 805;
-pub const ID_GD_EXPORT_DOCUMENT_LABEL: i32 = 806;
-pub const ID_GD_EXPORT_DOCUMENT_COMBO: i32 = 807;
-pub const ID_GD_EXPORT_SPREADSHEET_LABEL: i32 = 808;
-pub const ID_GD_EXPORT_SPREADSHEET_COMBO: i32 = 809;
-pub const ID_GD_EXPORT_PRESENTATION_LABEL: i32 = 810;
-pub const ID_GD_EXPORT_PRESENTATION_COMBO: i32 = 811;
-pub const ID_GD_EXPORT_DRAWING_LABEL: i32 = 812;
-pub const ID_GD_EXPORT_DRAWING_COMBO: i32 = 813;
+// 書き出し形式（#1885）は **820 番から**。認証情報の続き（805〜）へ足すと 810〜814 の
+// Box パネルへ食い込む——「パネルごとに帯を分ける」規約は 100 番区切りに見えて、実際には
+// Google Drive が 800、Box が 810 と**10 番刻みで隣り合っている**。実機で `EnumChildWindows`
+// を回して初めて気付いた（同じ id の STATIC と COMBOBOX が 1 つのダイアログに並んでいた）。
+// 重複そのものは `settings_category_doc_test` の `panel_control_ids_are_unique` が縛る。
+pub const ID_GD_EXPORT_DESC_LABEL: i32 = 820;
+pub const ID_GD_EXPORT_DOCUMENT_LABEL: i32 = 821;
+pub const ID_GD_EXPORT_DOCUMENT_COMBO: i32 = 822;
+pub const ID_GD_EXPORT_SPREADSHEET_LABEL: i32 = 823;
+pub const ID_GD_EXPORT_SPREADSHEET_COMBO: i32 = 824;
+pub const ID_GD_EXPORT_PRESENTATION_LABEL: i32 = 825;
+pub const ID_GD_EXPORT_PRESENTATION_COMBO: i32 = 826;
+pub const ID_GD_EXPORT_DRAWING_LABEL: i32 = 827;
+pub const ID_GD_EXPORT_DRAWING_COMBO: i32 = 828;
 
 const ALL_IDS: [i32; 14] = [
     ID_GD_DESC_LABEL,
