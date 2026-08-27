@@ -75,6 +75,7 @@ impl TestSetup {
             Arc::new(crate::application::job_manager::NoopDuplicateNameResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopFolderSizeNotifier),
             Arc::new(crate::application::auth_services::AuthServices::new()),
+            crate::domain::google_export::ExportFormatCell::default(),
             None, // onedrive_business_fs
             None, // onedrive_personal_fs
             None, // google_drive_fs

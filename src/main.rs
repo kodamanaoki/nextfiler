@@ -385,13 +385,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
+    // Google ネイティブ形式の書き出し形式（#1885）。**FS より前に作る**——復元済みの FS も
+    // ルーターの遅延生成も設定ダイアログも、この 1 つのセルを共有して初めて同じ選択を見る。
+    let google_export_formats =
+        nextfiler::domain::google_export::ExportFormatCell::new(config.google_export_formats());
+
     let mut google_drive_fs = None;
     if let Some(gd_auth) = auth_services.get(ServiceType::GoogleDrive)
         && let Ok(true) = gd_auth.try_restore_session()
     {
         log::info!("Google Drive authentication session restored");
         google_drive_fs = Some(Arc::new(
-            nextfiler::infrastructure::google_drive_filesystem::GoogleDriveFileSystem::new(gd_auth),
+            nextfiler::infrastructure::google_drive_filesystem::google_drive_filesystem(
+                gd_auth,
+                google_export_formats.clone(),
+            ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
@@ -427,6 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         archive_encoding,
         archive_password,
         auth_services,
+        google_export_formats,
         sharepoint_fs,
         onedrive_business_fs,
         onedrive_personal_fs,

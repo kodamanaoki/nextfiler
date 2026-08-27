@@ -981,11 +981,17 @@ pub unsafe fn handle(
         // FS 構築のみサービス固有（具象 FileSystem 型が異なるため table 化できない）。
         match service {
             ServiceType::GoogleDrive => {
-                use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
+                use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
+                // 書き出し形式（#1885）は保管庫が持つ共有セルから受け取る。ここで既定を渡すと、
+                // ログインし直した瞬間から設定が効かなくなる。
+                let export_formats = state.services.cloud_fs.google_export_formats();
                 state
                     .services
                     .cloud_fs
-                    .set_google_drive(Some(Arc::new(GoogleDriveFileSystem::new(auth.clone()))));
+                    .set_google_drive(Some(Arc::new(google_drive_filesystem(
+                        auth.clone(),
+                        export_formats,
+                    ))));
             }
             ServiceType::Dropbox => {
                 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
@@ -1171,6 +1177,15 @@ pub unsafe fn handle(
                 MainWindowInitializer::rebuild_tree_roots(state);
             }
         }
+
+        // Google ネイティブ形式の書き出し形式（#1885）の反映。**セルの中身を入れ替えるだけ**
+        // ——生きている FS インスタンスは同じセルを見ているので、スロットを作り直す必要は
+        // ない（作り直すと `Arc::ptr_eq` による同一 FS 判定が開いているタブの分だけ壊れる）。
+        // 差分判定を挟まないのは、書き込みが `RwLock` 1 回で、引き直すものが何も無いため。
+        state
+            .services
+            .cloud_fs
+            .set_google_export_formats(config.google_export_formats());
 
         // 自然順ソート（#1357）の反映。差分判定・全ペイン全タブとツリーへの適用・進行中の
         // 背景ソートの陳腐化は `apply_natural_sort` が担う。

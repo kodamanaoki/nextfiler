@@ -4,6 +4,7 @@ use crate::application::tag_manager::TagManager;
 use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
+use crate::domain::google_export::{ExportFormatCell, GoogleExportFormats};
 use std::sync::{Arc, RwLock};
 
 /// アプリ全体で共有するクラウド `FileSystem` インスタンスの保管庫。
@@ -40,6 +41,13 @@ pub struct CloudFileSystems {
     /// **表示側（`TagState`）と同じ実体を共有する。** 別に持つと、付け外しが集約ビューへ
     /// 反映されないまま行のバッジだけが変わる。
     tag_manager: RwLock<Option<Arc<TagManager>>>,
+    /// Google ネイティブ形式の書き出し形式（#1885）。
+    ///
+    /// **スロットと違って「投入」ではなく共有**する。Google Drive の FS はここから複製した
+    /// ハンドルを持ち、設定変更は [`set_google_export_formats`](Self::set_google_export_formats)
+    /// がセルの中身を入れ替えるだけで生きているインスタンスへ届く——スロットを差し替えると
+    /// `Arc::ptr_eq` による同一 FS 判定（この型の説明を参照）が開いているタブの分だけ壊れる。
+    export_formats: ExportFormatCell,
 }
 
 #[derive(Default)]
@@ -69,6 +77,18 @@ macro_rules! cloud_slot_accessors {
 impl CloudFileSystems {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 書き出し形式のセル（#1885）を**共有した状態で**作る。
+    ///
+    /// 起動時の Google Drive の FS は、この保管庫が作られるより前（`main`）に組み立てられる
+    /// ——セッション復元は認証サービスを触るので順序を入れ替えられない。そのため
+    /// セルは `main` が作り、FS とこの保管庫の両方が同じものを受け取る。
+    pub fn with_export_formats(export_formats: ExportFormatCell) -> Self {
+        Self {
+            export_formats,
+            ..Self::default()
+        }
     }
 
     cloud_slot_accessors!(sharepoint, sharepoint, set_sharepoint);
@@ -134,6 +154,20 @@ impl CloudFileSystems {
     pub fn set_tag_manager(&self, mgr: Arc<TagManager>) {
         *self.tag_manager.write().unwrap() = Some(mgr);
     }
+
+    /// Google ネイティブ形式の書き出し形式セル（#1885）。
+    ///
+    /// Google Drive の FS を作る 3 か所は**すべてここから受け取る**。別々に作ると、設定変更が
+    /// 届く FS と届かない FS が混ざり、「コピーでは PDF になるのに外へドラッグすると docx」の
+    /// ような経路依存の食い違いになる。
+    pub fn google_export_formats(&self) -> ExportFormatCell {
+        self.export_formats.clone()
+    }
+
+    /// 書き出し形式の選択を入れ替える（起動時と設定変更時）。
+    pub fn set_google_export_formats(&self, formats: GoogleExportFormats) {
+        self.export_formats.set(formats);
+    }
 }
 
 /// 検索の `tag:` 絞り込み（#1319）へ付与表を渡す口。
@@ -166,6 +200,57 @@ mod tests {
         ] {
             assert!(cloud.fs_for_service(service).is_none());
         }
+    }
+
+    /// **配ったハンドルは設定変更に追随する**（#1885）。
+    ///
+    /// 設計の全体がここに乗っている——Google Drive の FS は構築時に受け取ったハンドルを
+    /// 持ち続けるので、`google_export_formats()` が**値の複製**を返す実装だと、設定を変えても
+    /// 生きている FS には永久に届かない（しかも起動直後は正しく見えるので気付きにくい）。
+    /// 構築点が 3 つあるため、先に配ったハンドルと後から配るハンドルの両方で見る。
+    #[test]
+    fn export_format_handles_follow_later_changes() {
+        use crate::domain::google_export::DocumentFormat;
+
+        let cloud = CloudFileSystems::new();
+        let handed_out_early = cloud.google_export_formats();
+        assert_eq!(handed_out_early.get(), GoogleExportFormats::default());
+
+        let next = GoogleExportFormats {
+            document: DocumentFormat::Pdf,
+            ..GoogleExportFormats::default()
+        };
+        cloud.set_google_export_formats(next);
+
+        assert_eq!(
+            handed_out_early.get(),
+            next,
+            "先に配ったハンドル（起動時に作った FS）へ届くこと"
+        );
+        assert_eq!(
+            cloud.google_export_formats().get(),
+            next,
+            "後から配るハンドル（遅延生成・ログイン後の FS）へも届くこと"
+        );
+    }
+
+    /// `with_export_formats` は**渡したセルをそのまま共有する**（#1885）。
+    ///
+    /// `main` が作ったセルは、起動時に復元した Google Drive の FS が既に持っている。ここで
+    /// 別の実体を作ると、設定変更がその FS にだけ届かない形になる。
+    #[test]
+    fn with_export_formats_shares_the_cell_it_was_given() {
+        use crate::domain::google_export::{DrawingFormat, ExportFormatCell};
+
+        let cell = ExportFormatCell::default();
+        let cloud = CloudFileSystems::with_export_formats(cell.clone());
+
+        let next = GoogleExportFormats {
+            drawing: DrawingFormat::Svg,
+            ..GoogleExportFormats::default()
+        };
+        cloud.set_google_export_formats(next);
+        assert_eq!(cell.get(), next, "保管庫へ渡したセルと同じ実体であること");
     }
 
     #[test]

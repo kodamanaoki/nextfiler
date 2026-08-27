@@ -185,6 +185,15 @@ mode = "system"
 [google_drive]
 # client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
 # enabled = true  # 左ペインに Google Drive を表示する（既定は非表示）
+#
+# Google ドキュメント等（Drive 上にしか実体が無い形式）を、ほかの場所へコピーするときに
+# 変換する形式。値は拡張子と同じ綴りで、未設定・未知の綴りは既定へ倒れます。
+# 既定は Drive 自身のダウンロード既定なので、書かなければ従来どおりの出力になります。
+# 設定ダイアログ →「クラウド」＞「Google Drive」からも選べます。
+# export_document     = "docx"  # docx | odt | rtf | pdf | txt | epub | md
+# export_spreadsheet  = "xlsx"  # xlsx | ods | pdf | csv | tsv （csv / tsv は先頭のシートだけ）
+# export_presentation = "pptx"  # pptx | odp | pdf | txt
+# export_drawing      = "png"   # png | pdf | jpg | svg
 
 # Dropbox（パブリッククライアント + PKCE）
 # App Console で取得した App key を client_id に設定します。

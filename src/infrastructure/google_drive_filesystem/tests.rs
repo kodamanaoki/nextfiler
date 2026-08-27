@@ -5,7 +5,7 @@ use crate::domain::file_system::{
     FileSystem, FileType, ItemSubkind, SearchableFileSystem, WebOpenableFileSystem,
     WritableFileSystem,
 };
-use crate::domain::google_export::GoogleNativeKind;
+use crate::domain::google_export::{GoogleExportFormats, GoogleNativeKind};
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use crate::infrastructure::rest_cloud_test_support::{
@@ -3567,6 +3567,40 @@ fn regex_lite_escape(s: &str) -> String {
 
 /// **書き出しは種別ごとの形式で撃ち、実バイト数を名乗る**（#1874）。
 ///
+/// **FS が持つセルの現在値が計画に効く**（#1885）。
+///
+/// 設計の要はここ——構築時に受け取った [`ExportFormatCell`] を FS が持ち続け、`export_plan` が
+/// **呼ばれるたびに読む**からこそ、コピーと外部 D&D の 2 経路が設定変更へ同時に追随する。
+/// 構築時の値を写して固める実装だと、起動直後は正しく見えるのに設定変更が永久に届かない。
+///
+/// 名前と `mimeType` の**両方**を見る。片方だけだと、拡張子は `.pdf` なのに docx を撃つ
+/// （またはその逆の）実装が素通りする。往復は無い（`export_plan` は純粋な写像）。
+#[test]
+fn the_export_plan_reads_the_current_value_of_the_shared_cell() {
+    use crate::domain::file_system::ExportableFileSystem;
+    use crate::domain::google_export::{DocumentFormat, ExportFormatCell};
+    use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
+
+    let cell = ExportFormatCell::default();
+    let fs = google_drive_filesystem(
+        auth_service_with_token("dummy_token", ServiceType::GoogleDrive),
+        cell.clone(),
+    );
+    let subkind = Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document));
+
+    let plan = fs.export_plan("メモ", subkind).expect("計画が立つこと");
+    assert_eq!(plan.file_name, "メモ.docx", "既定は #1874 の固定値");
+
+    cell.set(GoogleExportFormats {
+        document: DocumentFormat::Pdf,
+        ..GoogleExportFormats::default()
+    });
+
+    let plan = fs.export_plan("メモ", subkind).expect("計画が立つこと");
+    assert_eq!(plan.file_name, "メモ.pdf", "生きている FS へ変更が届くこと");
+    assert_eq!(plan.mime_type, "application/pdf", "撃つ形式も変わること");
+}
+
 /// 6 種別を 1 本で覆うのは、`mimeType` の綴りと拡張子が同じ表（`domain::google_export`）から
 /// 出ていることを、**FS 境界を通した形**でも押さえるため。純関数側のテストは表そのものを
 /// 見ているが、URL の組み立てで綴りを落とす変異はそちらでは捕まらない。
@@ -3612,7 +3646,7 @@ fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
         let url = server.url();
         let client = client();
         let provider = GoogleDriveProvider::create();
-        let plan = kind.plan("メモ");
+        let plan = kind.plan("メモ", GoogleExportFormats::default());
         let (mut reader, size) = provider
             .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
             .unwrap_or_else(|e| panic!("{kind:?} の export は成功するはず: {e:?}"));
@@ -3655,7 +3689,7 @@ fn export_without_a_content_length_reports_an_unknown_size() {
     let url = server.url();
     let client = client();
     let provider = GoogleDriveProvider::create();
-    let plan = GoogleNativeKind::Document.plan("メモ");
+    let plan = GoogleNativeKind::Document.plan("メモ", GoogleExportFormats::default());
     let (mut reader, size) = provider
         .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
         .expect("チャンク転送でも開けること");
@@ -3698,7 +3732,7 @@ fn export_over_the_size_limit_is_its_own_error_with_the_item_name() {
     let url = server.url();
     let client = client();
     let provider = GoogleDriveProvider::create();
-    let plan = GoogleNativeKind::Document.plan("大きな資料");
+    let plan = GoogleNativeKind::Document.plan("大きな資料", GoogleExportFormats::default());
     let err = provider
         .open_export(&http!(client, url), Path::new("gdrive://BIG"), &plan)
         .err()
@@ -3754,7 +3788,7 @@ fn export_retries_a_shortcut_with_its_target_id() {
     let url = server.url();
     let client = client();
     let provider = GoogleDriveProvider::create();
-    let plan = GoogleNativeKind::Document.plan("近道");
+    let plan = GoogleNativeKind::Document.plan("近道", GoogleExportFormats::default());
     let (mut reader, size) = provider
         .open_export(&http!(client, url), Path::new("gdrive://SHORT"), &plan)
         .expect("参照先で引き直して開けること");

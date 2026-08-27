@@ -91,6 +91,8 @@ pub struct MockFileSystem {
     pub web_openable: bool,
     /// `as_exportable()` を `Some` にするか（#1874）。
     pub exportable: bool,
+    /// 書き出し形式の選択（#1885）。既定は Drive 自身のダウンロード既定（＝#1874 の固定値）。
+    pub export_formats: crate::domain::google_export::GoogleExportFormats,
     /// `document_url()` が返す URL。パス→URL（#858）。
     pub document_urls: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// `browser_url()` が返す URL。パス→URL（#858）。
@@ -285,6 +287,7 @@ impl MockFileSystem {
             shell_restore_nothing: false,
             web_openable: false,
             exportable: false,
+            export_formats: crate::domain::google_export::GoogleExportFormats::default(),
             document_urls: Arc::new(Mutex::new(HashMap::new())),
             browser_urls: Arc::new(Mutex::new(HashMap::new())),
             flat_id_children: Arc::new(Mutex::new(HashMap::new())),
@@ -401,6 +404,18 @@ impl MockFileSystem {
     /// ではない。名前の作り方は実装と同じ単一ソース（`GoogleNativeKind::plan`）を通す。
     pub fn exportable(mut self) -> Self {
         self.exportable = true;
+        self
+    }
+
+    /// 書き出し形式の選択を差し替える（#1885）。`exportable()` と併せて使う。
+    ///
+    /// 実装（`GoogleDriveProvider`）が `ExportFormatCell` から読むのと同じ値をここに置くので、
+    /// 「設定を変えたときに宛先の名前がどう変わるか」を FS 越しに測れる。
+    pub fn with_export_formats(
+        mut self,
+        formats: crate::domain::google_export::GoogleExportFormats,
+    ) -> Self {
+        self.export_formats = formats;
         self
     }
 
@@ -734,7 +749,7 @@ impl crate::domain::file_system::ExportableFileSystem for MockFileSystem {
     ) -> Option<crate::domain::file_system::ExportPlan> {
         match subkind {
             Some(crate::domain::file_system::ItemSubkind::GoogleNative(kind)) => {
-                Some(kind.plan(name))
+                Some(kind.plan(name, self.export_formats))
             }
             _ => None,
         }

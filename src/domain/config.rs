@@ -433,6 +433,30 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// Google ネイティブ形式を持ち出すときの書き出し形式（#1885）。
+    ///
+    /// **未設定・未知の綴りは既定**（Drive 自身のダウンロード既定＝#1874 の固定値）へ倒れる。
+    /// 倒し方は各形式の `from_config_key` が単独で持ち、ここには書かない——**読む場所は
+    /// この 1 か所**で、解決した値は `ExportFormatCell` 経由で FS へ配る。
+    pub fn google_export_formats(&self) -> crate::domain::google_export::GoogleExportFormats {
+        use crate::domain::google_export::{
+            DocumentFormat, DrawingFormat, GoogleExportFormats, PresentationFormat,
+            SpreadsheetFormat,
+        };
+        let gd = self.google_drive.as_ref();
+        let key = |pick: fn(&GoogleDriveConfig) -> Option<&String>| {
+            gd.and_then(pick).map(String::as_str).unwrap_or_default()
+        };
+        GoogleExportFormats {
+            document: DocumentFormat::from_config_key(key(|c| c.export_document.as_ref())),
+            spreadsheet: SpreadsheetFormat::from_config_key(key(|c| c.export_spreadsheet.as_ref())),
+            presentation: PresentationFormat::from_config_key(key(|c| {
+                c.export_presentation.as_ref()
+            })),
+            drawing: DrawingFormat::from_config_key(key(|c| c.export_drawing.as_ref())),
+        }
+    }
+
     /// Dropbox を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn dropbox_enabled(&self) -> bool {
         self.dropbox
@@ -1500,6 +1524,11 @@ pub struct OneDriveConfig {
 /// DPAPI で暗号化して別ファイルに保存し、**config.toml には書き出さない**
 /// (`skip_serializing`)。旧 config.toml に平文の `client_secret` が残っている場合は
 /// 読み取り時のみ受け取り、起動時に DPAPI ストアへ移行する。
+///
+/// `export_*` は認証とは無関係で、**ネイティブ形式を持ち出すときの形式**（#1885）。
+/// `[google_drive]` セクションは Google Drive に関する設定の置き場なので、認証情報と
+/// 同じ表に載せる（セクションを 2 つに割ると、設定ダイアログの 1 ページが 2 つの表を
+/// clone-modify-write することになる）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GoogleDriveConfig {
     pub client_id: Option<String>,
@@ -1510,6 +1539,18 @@ pub struct GoogleDriveConfig {
     /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Google ドキュメントを書き出す形式（#1885）。`None`/未知の綴りは既定（`docx`）。
+    #[serde(default)]
+    pub export_document: Option<String>,
+    /// Google スプレッドシートを書き出す形式（#1885）。`None`/未知の綴りは既定（`xlsx`）。
+    #[serde(default)]
+    pub export_spreadsheet: Option<String>,
+    /// Google スライドを書き出す形式（#1885）。`None`/未知の綴りは既定（`pptx`）。
+    #[serde(default)]
+    pub export_presentation: Option<String>,
+    /// Google 図形描画を書き出す形式（#1885）。`None`/未知の綴りは既定（`png`）。
+    #[serde(default)]
+    pub export_drawing: Option<String>,
 }
 
 /// Dropbox の OAuth クライアント情報。
@@ -2525,6 +2566,84 @@ label = "旧ラベル"
         assert!(!config.google_drive_enabled());
         assert!(!config.dropbox_enabled());
         assert!(!config.box_enabled());
+    }
+
+    /// **設定を書いていない利用者の書き出し形式は #1874 の固定値のまま**（#1885）。
+    ///
+    /// セクションごと無い旧 config も、`[google_drive]` は在るが `export_*` を書いていない
+    /// config も同じ既定へ倒れる。ここが動くと、更新しただけで出力の形が変わる。
+    #[test]
+    fn google_export_formats_default_when_unset() {
+        use crate::domain::google_export::GoogleExportFormats;
+
+        assert_eq!(
+            AppConfig::default().google_export_formats(),
+            GoogleExportFormats::default(),
+            "セクションごと無い config"
+        );
+        let with_section = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                client_id: Some("id".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_section.google_export_formats(),
+            GoogleExportFormats::default(),
+            "`export_*` を書いていない config"
+        );
+    }
+
+    /// **書いた綴りが種別ごとに反映され、未知の綴りだけが既定へ倒れる**（#1885）。
+    ///
+    /// 1 つでも綴りを間違えると全部が既定へ落ちる実装だと、直したつもりの利用者が
+    /// 「他の 3 つも効かなくなった」に当たる。倒すのは間違えた種別だけ。
+    #[test]
+    fn google_export_formats_read_each_kind_and_fall_back_per_kind() {
+        use crate::domain::google_export::{
+            DocumentFormat, DrawingFormat, PresentationFormat, SpreadsheetFormat,
+        };
+
+        let config = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                export_document: Some("pdf".to_string()),
+                export_spreadsheet: Some("csv".to_string()),
+                // 他の種別でしか選べない綴り＝この種別では未知。ここだけ既定へ倒れる。
+                export_presentation: Some("epub".to_string()),
+                export_drawing: Some("SVG".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let formats = config.google_export_formats();
+        assert_eq!(formats.document, DocumentFormat::Pdf);
+        assert_eq!(formats.spreadsheet, SpreadsheetFormat::Csv);
+        assert_eq!(
+            formats.presentation,
+            PresentationFormat::Pptx,
+            "未知の綴りはその種別だけが既定へ倒れること"
+        );
+        assert_eq!(formats.drawing, DrawingFormat::Svg, "大小は区別しない");
+    }
+
+    /// `export_*` が toml を往復する（#1885）。書き出せていなければ、設定ダイアログで選んでも
+    /// 次の起動で既定へ戻る。
+    #[test]
+    fn google_export_formats_survive_a_toml_roundtrip() {
+        use crate::domain::google_export::DocumentFormat;
+
+        let config = AppConfig {
+            google_drive: Some(GoogleDriveConfig {
+                export_document: Some("md".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            roundtrip(config).google_export_formats().document,
+            DocumentFormat::Md
+        );
     }
 
     #[test]

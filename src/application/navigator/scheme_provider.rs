@@ -35,7 +35,7 @@ use crate::domain::virtual_path::{VirtualPath, url_scheme};
 use crate::infrastructure::box_filesystem::BoxFileSystem;
 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
 use crate::infrastructure::ftp_filesystem::FtpConnections;
-use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
+use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::infrastructure::onedrive_root_filesystem::{ONEDRIVE_ROOT_PATH, OneDriveRootFileSystem};
 use crate::infrastructure::s3_filesystem::S3Connections;
@@ -877,7 +877,14 @@ pub(super) fn build_scheme_providers(
             auth_service: auth_services.get(ServiceType::GoogleDrive),
             get_slot: Box::new(|c| c.google_drive()),
             set_slot: Box::new(|c, fs| c.set_google_drive(fs)),
-            make_fs: Box::new(|auth| Arc::new(GoogleDriveFileSystem::new(auth))),
+            // 書き出し形式（#1885）は `cloud_fs` が持つ**同じセル**から受け取る。遅延生成の
+            // この経路だけ既定で固めると、ログイン直後に作られた FS とで挙動が割れる。
+            make_fs: {
+                let export_formats = cloud_fs.google_export_formats();
+                Box::new(move |auth| {
+                    Arc::new(google_drive_filesystem(auth, export_formats.clone()))
+                })
+            },
             not_configured: Box::new(|| {
                 AppError::GoogleDriveError(
                     "Google Drive is not configured or not logged in".to_string(),

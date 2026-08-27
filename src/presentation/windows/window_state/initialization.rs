@@ -82,6 +82,7 @@ impl WindowState {
         >,
         folder_size_notifier: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
         auth_services: Arc<AuthServices>,
+        google_export_formats: crate::domain::google_export::ExportFormatCell,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
         google_drive_fs: Option<Arc<dyn FileSystem>>,
@@ -91,7 +92,15 @@ impl WindowState {
         // 起動時に復元した各クラウド FS を 1 つの共有ホルダーへ投入する。
         // 以降、全ペイン/タブのルーターとツリービュー等がこの単一インスタンスを共有し、
         // 同一アカウントはどこからでも同じ Arc に解決される（Arc::ptr_eq が同一性判定軸になる）。
-        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
+        //
+        // 書き出し形式のセル（#1885）は `main` が作ったものをそのまま共有する。復元済みの
+        // Google Drive の FS は既にこのセルを持っており、ルーターの遅延生成もここから受け取る
+        // ——別の実体を作ると、設定変更が片方の FS にしか届かない。
+        let cloud_fs = Arc::new(
+            crate::application::navigator::CloudFileSystems::with_export_formats(
+                google_export_formats,
+            ),
+        );
         cloud_fs.set_sharepoint(sharepoint_fs);
         cloud_fs.set_onedrive_business(onedrive_business_fs);
         cloud_fs.set_onedrive_personal(onedrive_personal_fs);
