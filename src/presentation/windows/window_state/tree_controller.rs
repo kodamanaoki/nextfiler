@@ -2588,13 +2588,19 @@ impl TreeController {
             .map(|vp| vp.to_path_buf())
     }
 
-    /// 選択中ツリーノードの (`VirtualPath`, 表示名) を返す。**パス形を落とす 3 つの口
-    /// （[`Self::get_tree_selected_path_with_name`] / [`Self::get_tree_selected_boundary_item`] /
-    /// ここ）の唯一の材料**で、他の 2 つはこの戻り値の写像として書いてある。
+    /// 選択中ツリーノードの (`VirtualPath`, 表示名) を返す。**(パス, 表示名) を返す 3 つの口
+    /// （[`Self::get_tree_selected_path_with_name`]＝ロッシー形 /
+    /// [`Self::get_tree_selected_boundary_item`]＝FS 境界形 / ここ＝`VirtualPath` そのもの）
+    /// の唯一の材料**で、他の 2 つはこの戻り値の写像として書いてある。
     ///
     /// 別々に `item_map` を引く形にすると、経路ごとに違う形を渡していても誰も気付かない
     /// ——#1880 がまさにそれで、パステキスト（#863）だけがロッシー形を `from_string` で
     /// 復元しており、フラット ID のクラウド（Google Drive / Box）で裸の ID に潰れていた。
+    ///
+    /// 表示名を要さない口（[`Self::get_tree_selected_path`] /
+    /// [`Self::get_tree_selected_vpath`]）は**ここを通さず** `item_map` を直に引く。
+    /// `node_text` の文字列化を払わずに済ませるためで、パス形の選択はどのみち呼び出し側に
+    /// 1 つしか無い（前者は `to_path_buf()`、後者は `VirtualPath` のまま）。
     ///
     /// 表示名はノードに表示中のテキスト (`node_text`) を使う。`gdrive://{id}` のように
     /// パスと表示名が一致しない FS でも実名を保持するため。
