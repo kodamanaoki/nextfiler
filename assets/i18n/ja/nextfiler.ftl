@@ -58,6 +58,8 @@ toast-explorer-local-only = エクスプローラーはローカルフォルダ�
 toast-viewer-not-configured = ビューアーアプリが登録されていません
 toast-viewer-file-only = ビューアーで開けるのはファイルだけです
 toast-viewer-local-only = ビューアーで開けるのはローカルファイルだけです
+toast-edit-file-only = 編集で開けるのはファイルだけです
+toast-edit-local-only = 編集で開けるのはローカルファイルだけです
 toast-user-command-not-configured = 外部コマンドが登録されていません
 toast-user-command-local-only = 外部コマンドに渡せるのはローカル項目だけです
 toast-user-command-missing-value = { $macro_name } に渡せる対象がありません
@@ -693,6 +695,9 @@ error-external-open = 外部アプリで開けませんでした（{$scheme}）�
 error-elevation-failed = 管理者として起動できませんでした（{$message}）。
 error-elevation-untrusted = 管理者として起動できるターミナルが見つかりませんでした。見つかった実行ファイルは管理者以外でも差し替えられる場所にあるため、昇格には使いません。
 error-external-open-unavailable = このファイルを開くための URL を取得できませんでした。
+# 拡張子を載せない: 次の一手（関連付けを設定する）は拡張子によらず同じで、対象は常に
+# カーソル行の 1 件だから（#1886）。
+error-edit-action-unavailable = このファイルを編集できるアプリが関連付けられていません。
 error-shortcut-target-not-found = ショートカットの参照先が見つかりません: {$path}
 error-smb-connection = SMB接続エラー: {$message}
 error-smb-connection-title = SMB接続エラー

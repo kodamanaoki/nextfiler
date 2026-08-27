@@ -543,6 +543,21 @@ pub enum AppError {
     #[error("No external open target available")]
     ExternalOpenUnavailable,
 
+    /// `edit` 動詞（`E`）に応えるアプリが拡張子へ関連付けられていない（#1886）。
+    ///
+    /// [`AppError::Io`] と**分けるのは、これが入出力の失敗ではなく関連付けの不在**だから。
+    /// `ShellExecuteW` は `edit` を持たない拡張子に対して 31（`SE_ERR_NOASSOC`）を返す
+    /// （同一環境の実測。関連付けの無い拡張子でモーダルは出ない）。畳んだままにすると
+    /// トーストが「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」に
+    /// なり、利用者が次に取れる行動（関連付けを設定する）へ結び付かない。
+    ///
+    /// 引数を持たない。**拡張子を載せても次の一手は変わらない**うえ、対象は常にカーソル行の
+    /// 1 件で、利用者はどのファイルに対して押したかを見ている。
+    ///
+    /// 開かなかっただけで操作はブロックしないのでトースト（`Recoverable`）。
+    #[error("No application is associated with the edit action")]
+    EditActionUnavailable,
+
     /// ショートカット（`.lnk`）の参照先に到達できない（リンク切れ、#1054）。
     /// `0` は表示用の参照先パス。シェルへ委ねると修復ダイアログが出てしまうため、
     /// 自前で通知する。開けなかっただけで操作はブロックしないのでトースト。
@@ -686,6 +701,7 @@ impl AppError {
             AppError::ElevationFailed(_) => "error-elevation-failed",
             AppError::ElevationUntrusted => "error-elevation-untrusted",
             AppError::ExternalOpenUnavailable => "error-external-open-unavailable",
+            AppError::EditActionUnavailable => "error-edit-action-unavailable",
             AppError::ShortcutTargetNotFound(_) => "error-shortcut-target-not-found",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
@@ -775,6 +791,7 @@ impl AppError {
             AppError::ElevationFailed(message) => vec![("message", message.clone().into())],
             AppError::ElevationUntrusted => vec![],
             AppError::ExternalOpenUnavailable => vec![],
+            AppError::EditActionUnavailable => vec![],
             AppError::ShortcutTargetNotFound(path) => vec![("path", path.clone().into())],
             AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
             AppError::SmbAuthError { server } => vec![("server", server.clone().into())],
@@ -805,6 +822,7 @@ impl AppError {
             | AppError::ElevationFailed(_)
             | AppError::ElevationUntrusted
             | AppError::ExternalOpenUnavailable
+            | AppError::EditActionUnavailable
             | AppError::ShortcutTargetNotFound(_)
             | AppError::SplitTooManyParts(_)
             | AppError::SplitPartsMissing(_)

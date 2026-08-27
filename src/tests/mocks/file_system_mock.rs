@@ -192,6 +192,10 @@ pub enum CallLog {
     OpenWrite(PathBuf, Option<u64>),
     /// `ShellActionFileSystem::execute`（実行経路の分岐検証用、#857）。
     Execute(PathBuf),
+    /// `ShellActionFileSystem::edit`（`E` の分岐検証用、#1886）。[`CallLog::Execute`] と
+    /// **別に記録する**——`E` と `X` はどちらもシェルへ渡すが、対象の FS を決める経路が
+    /// 分かれていたのが本 Issue なので、同じ記録に畳むと取り違えが素通りする。
+    Edit(PathBuf),
     /// `ShellActionFileSystem::show_properties`（入口ガードの検証用、#1113）。呼び出しは
     /// 戻り値を捨てる（`let _ =`）ので、記録しないと「シェルのプロパティシートを開いたか」を
     /// テストから区別できない。
@@ -831,7 +835,17 @@ impl ShellActionFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn edit(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+    fn edit(&self, path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::Edit(path.to_path_buf()));
+        // 起動失敗（本番では `edit` 動詞に応えるアプリが無く `SE_ERR_NOASSOC`, #1886）を
+        // 再現できるようにする。呼び出し側が失敗を握り潰していないかは、記録だけでは
+        // 区別できない（`show_properties` と同じ理由, #1123）。
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(AppError::Unknown(err.clone().into()));
+        }
         Ok(())
     }
 

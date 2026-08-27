@@ -815,8 +815,28 @@ fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString>
     }
 }
 
+/// `edit` 動詞で開く（`E`, #1886）。
+///
+/// **`execute` と違い、関連付けの不在（`SE_ERR_NOASSOC`）だけを型のあるエラーへ寄せる。**
+/// `edit` 動詞を持つ拡張子は `open` を持つ拡張子よりずっと少なく、ここが最頻の失敗になる
+/// （同一環境の実測: 関連付けの無い拡張子で 31 が返り、モーダルは出ない）。生の
+/// [`AppError::Io`] のまま返すと、トーストが
+/// 「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」になり、
+/// 利用者が次に取れる行動へ結び付かない（#1864 の「種別を消さない」と同じ観点）。
+///
+/// それ以外のコードは畳まずに通す。`SE_ERR_ACCESSDENIED` や `SE_ERR_FNF` を「関連付けが
+/// ない」と言い換えると、原因の違う失敗が同じ文言になる。
 pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
-    shell_execute(path, Some(windows::core::w!("edit")), window, SW_SHOW)
+    /// `ShellExecuteW` が「この動詞に応えるアプリがない」ときに返す値。
+    const SE_ERR_NOASSOC: usize = 31;
+
+    shell_execute_code(path, Some(windows::core::w!("edit")), window, SW_SHOW).map_err(|code| {
+        if code == SE_ERR_NOASSOC {
+            AppError::EditActionUnavailable
+        } else {
+            shell_execute_error(code)
+        }
+    })
 }
 
 /// OS のプロパティシートを開く（#1514）。ローカル FS とシェル名前空間 FS の双方から共有する。
@@ -880,9 +900,24 @@ fn shell_execute(
     window: Option<isize>,
     show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
 ) -> Result<(), AppError> {
+    shell_execute_code(path, verb, window, show_cmd).map_err(shell_execute_error)
+}
+
+/// `ShellExecuteW` を呼び、失敗時は**畳まずに生のコードを返す**（#1886）。
+///
+/// 呼び出し側で動詞ごとに扱いを変えられるようにするための分離で、コードを見ない
+/// [`shell_execute`] は従来どおり [`AppError::Io`] へ畳む。
+fn shell_execute_code(
+    path: &Path,
+    verb: Option<PCWSTR>,
+    window: Option<isize>,
+    show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+) -> Result<(), usize> {
     let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
     let hwnd = window.map(|w| HWND(w as *mut _));
 
+    // SAFETY: `path_wide` は null 終端 UTF-16 で、呼び出しのあいだ生存する。`verb` は
+    //         静的な `w!` リテラルか null。戻り値は成功時に 32 より大きい擬似 HINSTANCE。
     unsafe {
         let result = ShellExecuteW(
             hwnd,
@@ -894,13 +929,47 @@ fn shell_execute(
         );
 
         if result.0 as usize <= 32 {
-            return Err(AppError::Io(std::io::Error::other(format!(
-                "ShellExecuteW failed with error code: {:?}",
-                result.0
-            ))));
+            return Err(result.0 as usize);
         }
     }
     Ok(())
+}
+
+/// 種別を見分けない失敗の既定の畳み方。
+fn shell_execute_error(code: usize) -> AppError {
+    AppError::Io(std::io::Error::other(format!(
+        "ShellExecuteW failed with error code: {code}"
+    )))
+}
+
+/// `edit` 動詞の失敗の畳み方（#1886）。**実際に `ShellExecuteW` を呼ぶ**。
+///
+/// 関連付けの不在は Win32 が返すコードでしか分からず、モックで模すと「31 を
+/// [`AppError::EditActionUnavailable`] へ写す」という当の対応そのものが検証されない。
+/// 拡張子は本製品専用の綴りにしてあるので、どの環境でも関連付けは存在しない（同一環境の
+/// 実測でコード 31 が返り、「どのアプリで開きますか」のモーダルは出ないことを確認済み）。
+#[cfg(test)]
+mod edit_verb_tests {
+    use super::*;
+    use crate::tests::temp_files::TempFile;
+
+    /// `edit` に応えるアプリが無ければ、型のあるエラーで返す（生の
+    /// [`AppError::Io`] へ畳まない）。
+    ///
+    /// 畳んだままだとトーストが
+    /// 「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」になり、
+    /// 利用者が次に取れる行動（関連付けを設定する）へ結び付かない。
+    #[test]
+    fn edit_reports_a_missing_association_as_its_own_error() {
+        let file = TempFile::with_contents("probe.nfxyz1886", b"x");
+
+        let result = edit(file.path(), None);
+
+        assert!(
+            matches!(result, Err(AppError::EditActionUnavailable)),
+            "関連付けの不在は専用のエラーであるべき: {result:?}"
+        );
+    }
 }
 
 /// 突き合わせのキーの規則（#1785）。シェルを起こさずに固定できる部分。
