@@ -25,36 +25,40 @@ fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
     }
 }
 
-/// コンテキストメニューの「パスのコピー」サブメニュー（#863）を組み立てる。
+/// コンテキストメニューの「パスのコピー」サブメニュー（#863 / #1413）を組み立てる。
 ///
-/// フルパス / 名前 / フォルダーパスの 3 項目。`icon_style` は親メニューと同じものを渡し
+/// 上段はフルパス / 名前 / フォルダーパスの 3 項目（何を出すか）、区切りを挟んだ下段は
+/// フルパスの書式違い 5 項目（どう綴るか、#1413）。書式違いは**メニューバーの「編集」には
+/// 載せておらず**、掲載はこことコマンドパレット / `[keybindings]` だけになる。
+///
+/// `icon_style` は親メニューと同じものを渡し
 /// （ハイコントラストなら `None` = アイコンなし, #1110）、アイコンの所有権は `add_submenu`
 /// 時に親へ移る。`HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
 fn copy_path_submenu(
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
+    use crate::infrastructure::i18n::tr;
+    use crate::presentation::command_registry;
+    use crate::presentation::components::menu::MenuNode;
     use crate::presentation::components::menu_builder::MenuBuilder;
     use crate::presentation::glyph_icon::glyph;
-    Some(
-        MenuBuilder::new_popup()
-            .ok()?
-            .with_icon_style(icon_style)
-            .add_icon_item(
-                menu::IDM_COPY_PATH,
-                &crate::fl!("menu-copy-path"),
-                glyph::COPY,
-            )
-            .add_icon_item(
-                menu::IDM_COPY_NAME,
-                &crate::fl!("menu-copy-name"),
-                glyph::COPY,
-            )
-            .add_icon_item(
-                menu::IDM_COPY_PARENT_PATH,
-                &crate::fl!("menu-copy-parent-path"),
-                glyph::COPY,
-            ),
-    )
+
+    let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
+    for node in menu::COPY_PATH_SUBMENU {
+        builder = match node {
+            // 掲載コマンドは menu_key を必ず持つ（レジストリ側で保証）。メニューバーの
+            // 組み立て（`menu::create_menu`）と同じ引き方にしてある。
+            MenuNode::Item(id) => {
+                let label = command_registry::by_id(*id)
+                    .and_then(|c| c.menu_key)
+                    .map(tr)
+                    .unwrap_or_default();
+                builder.add_icon_item(*id, &label, glyph::COPY)
+            }
+            MenuNode::Separator => builder.add_separator(),
+        };
+    }
+    Some(builder)
 }
 
 /// コンテキストメニューの「新規作成」サブメニュー（#884）を組み立てる。

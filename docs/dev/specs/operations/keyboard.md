@@ -166,6 +166,13 @@ FD / あふ系のマーク操作体系を芯として残す判断（#1379）に�
 サブメニュー・編集メニュー・コマンドパレットから実行します。クラウド／アーカイブなど仮想パスの
 表現は FS ごとに異なります（実装: [`clipboard/path_text.rs`](../../../../src/presentation/itemviews/clipboard/path_text.rs)）。
 
+**注記**: フルパスの[形式違い 5 種](commands.md#パス形式を指定したコピー)（引用符付き／
+フォワードスラッシュ／二重バックスラッシュ／`\\?\` の長いパス形式／8.3 短縮形式）も既定のキーを
+持ちません。入口は右クリックメニューの「パスのコピー」サブメニューとコマンドパレットで、
+**編集メニューには載せていません**。`[keybindings]` では `copy-path-quoted` /
+`copy-path-forward-slash` / `copy-path-double-backslash` / `copy-path-extended` /
+`copy-path-short` として割り当てられます。
+
 ## 表示モード
 
 | キー | 動作 |

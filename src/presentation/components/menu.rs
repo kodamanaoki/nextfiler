@@ -376,6 +376,27 @@ define_menu_ids! {
     /// 既定のキー割当は持たず、コンテキストメニュー / メニューバー / コマンドパレットから実行する。
     IDM_COPY_PARENT_PATH;
 
+    // ---- フルパスのコピーの書式違い（#1413）----
+    //
+    // 対象は [`IDM_COPY_PATH`] と同じ（選択項目のフルパス）で、綴りだけが違う。掲載は
+    // コンテキストメニューの「パスのコピー」サブメニュー / コマンドパレット / `[keybindings]` で、
+    // **メニューバーの「編集」には載せない**（3 件の帯が 8 件になり縦に伸びる）。
+    // 区切りの入れ替え・`\\?\`・8.3 はローカル / UNC パスにしか意味が無いため、クラウドや
+    // アーカイブの項目では基底表現のまま出る（`clipboard::path_text::PathFormat`）。
+
+    /// 選択項目のフルパスを二重引用符で囲んでコピーする（#1413）。
+    IDM_COPY_PATH_QUOTED;
+    /// 選択項目のフルパスを区切りをフォワードスラッシュに替えてコピーする（#1413）。
+    IDM_COPY_PATH_FORWARD_SLASH;
+    /// 選択項目のフルパスを区切りを二重バックスラッシュに替えてコピーする（#1413）。
+    /// ソースコード / JSON への埋め込み用。
+    IDM_COPY_PATH_DOUBLE_BACKSLASH;
+    /// 選択項目のフルパスを extended-length 形式（`\\?\…`）でコピーする（#1413）。
+    IDM_COPY_PATH_EXTENDED;
+    /// 選択項目のフルパスを 8.3 短縮形式でコピーする（#1413）。短縮名を引けなかった項目は
+    /// 元のパスのまま出し、件数をトーストで知らせる。
+    IDM_COPY_PATH_SHORT;
+
     /// `O`: 逆ペインをアクティブペインのパスへ合わせる（#869）。2 ペイン表示時のみ有効で、
     /// 遷移は通常のナビゲーション（履歴に積む）として行い、フォーカスとアクティブペインは動かさない。
     IDM_PANE_SYNC_TO_OTHER;
@@ -665,12 +686,34 @@ pub const ARCHIVE_ENCODING_CMD_CAPACITY: usize =
 
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
-enum MenuNode {
+pub enum MenuNode {
     /// コマンド項目。id からラベル・有効条件をレジストリで解決する。
     Item(usize),
     /// 区切り線。
     Separator,
 }
+
+/// コンテキストメニューの「パスのコピー」サブメニューに並ぶ項目（#863 / #1413）。掲載順そのもの。
+///
+/// 右クリックメニューの大半は選択やロケーションで中身が変わるため静的なレイアウトを持てないが、
+/// **このサブメニューだけは条件分岐が無く常に同じ 8 項目**なので、[`MENUBAR`] と同じ形で
+/// 定数として持てる。読み手は `main_window_actions::copy_path_submenu`
+/// （組み立て）と `submenu_access_keys_are_unique` （アクセスキーの重複検査）の 2 つで、
+/// **どちらも同じ 1 本の並びから導く**——書き写す形にすると、項目を足したときに片方だけ
+/// 更新されて「メニューには出るが打鍵が死んでいる」状態が黙って生まれる。
+pub const COPY_PATH_SUBMENU: &[MenuNode] = &[
+    MenuNode::Item(IDM_COPY_PATH),
+    MenuNode::Item(IDM_COPY_NAME),
+    MenuNode::Item(IDM_COPY_PARENT_PATH),
+    MenuNode::Separator,
+    // 綴りだけが違う 5 種（#1413）。メニューバーの「編集」には載せないので、掲載はここと
+    // コマンドパレット / `[keybindings]` だけになる。
+    MenuNode::Item(IDM_COPY_PATH_QUOTED),
+    MenuNode::Item(IDM_COPY_PATH_FORWARD_SLASH),
+    MenuNode::Item(IDM_COPY_PATH_DOUBLE_BACKSLASH),
+    MenuNode::Item(IDM_COPY_PATH_EXTENDED),
+    MenuNode::Item(IDM_COPY_PATH_SHORT),
+];
 
 /// メニューバー 1 個のサブメニュー（トップレベル項目）。
 struct MenuSection {
@@ -1201,9 +1244,11 @@ mod tests {
     /// メニューで `M` が 3 項目（SMB 共有の管理 / Microsoft 365 ログイン / 接続先の管理）、
     /// 編集メニューで `Y` が 2 項目（やり直し / フォルダーの同期）に割り当たっていた。
     ///
-    /// 見るのは [`MENUBAR`] だけ。右クリックメニューは選択やロケーションに応じて実行時に
-    /// 組み立てるので、並ぶ組み合わせが静的に決まらない。ネットワークのログアウト項目も
-    /// ここには載らないが、`login_and_logout_share_their_access_key`（`i18n`）が
+    /// 見るのは [`MENUBAR`] と [`COPY_PATH_SUBMENU`]。右クリックメニューの残りは選択や
+    /// ロケーションに応じて実行時に組み立てるので、並ぶ組み合わせが静的に決まらない
+    /// （「パスのコピー」だけは条件分岐が無く常に同じ並びなので測れる、#1413）。
+    /// ネットワークのログアウト項目もここには載らないが、
+    /// `login_and_logout_share_their_access_key`（`i18n`）が
     /// ログインと同じ文字であることを保証するので、差し替わった姿もこの検査で覆われる。
     #[test]
     fn menubar_access_keys_are_unique_within_each_menu() {
@@ -1270,10 +1315,31 @@ mod tests {
                     .collect();
                 measured += collect_duplicates(locale, section.title_key, &items, &mut violations);
             }
+            // コンテキストの「パスのコピー」サブメニュー（#1413）。フルパスの書式違い 5 種は
+            // ここが唯一のメニュー掲載先で、メニューバーを見るだけでは重複を測れない。
+            let submenu: Vec<(&str, &String)> = COPY_PATH_SUBMENU
+                .iter()
+                .filter_map(|node| match node {
+                    MenuNode::Item(id) => {
+                        let key = command_registry::by_id(*id)
+                            .and_then(|command| command.menu_key)
+                            .unwrap_or_else(|| panic!("id {id} に menu_key が無い"));
+                        Some((key, label_of(key)))
+                    }
+                    MenuNode::Separator => None,
+                })
+                .collect();
+            assert_eq!(submenu.len(), 8, "「パスのコピー」サブメニューの項目数");
+            measured += collect_duplicates(
+                locale,
+                "パスのコピー（コンテキスト）",
+                &submenu,
+                &mut violations,
+            );
         }
-        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 を測る。
+        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 を測る。
         assert!(
-            measured >= 150,
+            measured >= 166,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

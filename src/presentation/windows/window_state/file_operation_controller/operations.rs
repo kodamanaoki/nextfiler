@@ -13,7 +13,9 @@ use crate::domain::fs_boundary_path::join_child;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{DropDestination, DropEffectKind, PendingDrop};
 use crate::presentation::dialogs::file_operation_dialog::CompressChoice;
-use crate::presentation::itemviews::clipboard::path_text::{PathTextKind, SelectedEntry};
+use crate::presentation::itemviews::clipboard::path_text::{
+    PathFormat, PathFormatter, PathTextKind, SelectedEntry,
+};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::{
@@ -2905,14 +2907,22 @@ impl FileOperationController {
     /// など仮想パスの表現は [`path_text`] が FS ごとに決める（ブラウザーで開ける URL か、NextFiler の
     /// アドレスバーへ貼り戻せる正規 URL か）。
     ///
+    /// 綴りは `formatter` が決める（#1413）。書式違いの入口は
+    /// [`handle_copy_path_format`](Self::handle_copy_path_format)。
+    ///
     /// [`path_text`]: crate::presentation::itemviews::clipboard::path_text
-    pub fn handle_copy_path_text(state: &mut WindowState, window: HWND, kind: PathTextKind) {
+    pub fn handle_copy_path_text(
+        state: &mut WindowState,
+        window: HWND,
+        kind: PathTextKind,
+        formatter: &PathFormatter,
+    ) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
         let entries = Self::selected_path_entries(state);
         // 選択が無い、または対象がすべてルート（親が無い）で 1 行も作れない場合は何もしない。
-        let Some(copied) = clipboard::path_text::build_text(&entries, kind) else {
+        let Some(copied) = clipboard::path_text::build_text(&entries, kind, formatter) else {
             return;
         };
 
@@ -2923,11 +2933,33 @@ impl FileOperationController {
             return;
         }
         if let Some(toast) = &mut state.ui.toast_manager {
-            toast.show(ToastOptions::success(crate::fl!(
-                "toast-path-copied",
-                count = copied.count
-            )));
+            // 8.3 を頼まれて引けなかった項目があるときは別の文言で知らせる。成功のまま黙ると、
+            // 利用者は 8.3 のつもりの文字列を 8.3 でしか通らない場所へ貼る。
+            toast.show(if copied.short_name_missing > 0 {
+                ToastOptions::warning(crate::fl!(
+                    "toast-path-copied-short-fallback",
+                    count = copied.count,
+                    fallback = copied.short_name_missing
+                ))
+            } else {
+                ToastOptions::success(crate::fl!("toast-path-copied", count = copied.count))
+            });
         }
+    }
+
+    /// 選択項目のフルパスを、指定した書式でクリップボードへコピーする（#1413）。
+    ///
+    /// 対象の決め方・トースト・失敗時の扱いは
+    /// [`handle_copy_path_text`](Self::handle_copy_path_text) と完全に同じで、違うのは綴りだけ。
+    /// **8.3 の解決関数を production へ結び付けるのはここ 1 か所**——書式ごとに配ると、
+    /// 新しい書式を足したときに片方だけスタブのまま残っても誰も気付かない。
+    pub fn handle_copy_path_format(state: &mut WindowState, window: HWND, format: PathFormat) {
+        Self::handle_copy_path_text(
+            state,
+            window,
+            PathTextKind::Full,
+            &PathFormatter::new(format, crate::infrastructure::win32_path::short_path),
+        );
     }
 
     /// クリップボードへのパステキスト化（#863）に必要な選択エントリを集める。
@@ -8248,7 +8280,9 @@ mod copy_path_text_tests {
         let entries = FileOperationController::selected_path_entries(&state);
         assert_eq!(entries.len(), 3, "マークした 3 行が対象になるべき");
         assert_eq!(
-            build_text(&entries, PathTextKind::Full).unwrap().text,
+            build_text(&entries, PathTextKind::Full, &PathFormatter::native())
+                .unwrap()
+                .text,
             "https://app.box.com/file/123\r\n\
              https://app.box.com/folder/456\r\n\
              https://app.box.com/web_link/48284096920"
@@ -8345,17 +8379,18 @@ mod copy_path_text_tests {
             );
 
             assert_eq!(
-                build_text(&entries, PathTextKind::Full).map(|c| c.text),
+                build_text(&entries, PathTextKind::Full, &PathFormatter::native()).map(|c| c.text),
                 full.map(str::to_string),
                 "{path}: フルパスのコピー"
             );
             assert_eq!(
-                build_text(&entries, PathTextKind::Parent).map(|c| c.text),
+                build_text(&entries, PathTextKind::Parent, &PathFormatter::native())
+                    .map(|c| c.text),
                 parent.map(str::to_string),
                 "{path}: 親フォルダーのパスのコピー"
             );
             assert_eq!(
-                build_text(&entries, PathTextKind::Name).map(|c| c.text),
+                build_text(&entries, PathTextKind::Name, &PathFormatter::native()).map(|c| c.text),
                 Some((*name).to_string()),
                 "{path}: 名前のコピーはノードの表示テキスト"
             );
