@@ -204,9 +204,10 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | `name` | `name` | ファイル/フォルダー名 |
 | `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`、その他 → `File`。**ショートカットでは `shortcutDetails.targetMimeType` を代わりに見る**（4.4, #1869） |
 | `shortcutDetails` | （`file_type` の材料） | ショートカット（`application/vnd.google-apps.shortcut`）の参照先（#1869）。`targetId` / `targetMimeType` を持つ。**その項目がショートカットのときだけ**返り、参照先が削除済み・権限が無いと中のフィールドが落ちる |
-| `size` | `size` | バイト数。**ネイティブ形式にも返る**（実測 2026-08-26: document で 25403、spreadsheet で 15836〜33592）。ここに「ネイティブ形式は `0`」と書いてあったのは誤りだった（#1868）。ただし**本体バイトの量ではない**——`export` の実バイト数とは桁が違う（同じ document を docx へ書き出すと 3,032,344 バイト＝約 119 倍）。`0` になるのはフォルダー（`size` フィールドが無い） |
+| `size` | `size` | バイト数。**ネイティブ形式にも返る**（実測 2026-08-26: document で 25403、spreadsheet で 15836〜33592）。ここに「ネイティブ形式は `0`」と書いてあったのは誤りだった（#1868）。ただし**本体バイトの量ではない**——`export` の実バイト数とは桁が違う（同じ document を docx へ書き出すと 3,032,344 バイト＝約 119 倍）。`0` になるのはフォルダー（`size` フィールドが無い）。**書き出し（5.3.1, #1874）の進捗とサイズヒントはこの値を使わず、`export` の応答の `Content-Length` を採る** |
 | `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` 変換 |
 | `createdTime` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。`fields` に含めて要求したときだけ返る |
+| `mimeType` | `subkind` | 書き出せるネイティブ形式（`…apps.document` / `.spreadsheet` / `.presentation` / `.drawing` / `.script` / `.video`）に `ItemSubkind::GoogleNative(種別)` を載せる（#1874）。**ショートカットは参照先の種別**。書き出せないネイティブ形式（フォーム・サイト等）と通常のファイルは `None` |
 | `id` | `path` (PathBuf) | `gdrive://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
 
 > [!NOTE]
@@ -306,6 +307,7 @@ id からは分からず、その id を渡してくる側（タブの復元・�
 | 存在確認 | `exists` | ✅ 実装済 | `GET /files/{id}?fields=id` |
 | アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
 | ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media`。ネイティブ形式は本体バイトを持たないので届かない（5.3, #1868）。失敗したらショートカットとして参照先で 1 回だけ引き直す（4.4, #1869） |
+| 書き出し | `open_export` | ✅ 実装済 | `GET /files/{id}/export?mimeType=...`（5.3.1, #1874）。ネイティブ形式を docx / xlsx / pptx / png 等へ変換して持ち出す。**コピーと外部への D&D／貼り付けだけが通る** |
 | アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
 | リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name", "modifiedTime" }`（#1845。`name` だけの PATCH は更新日時を現在時刻へ進めるため、直前の値を同じ要求へ載せる） |
 | 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
@@ -372,9 +374,84 @@ best-effort。実行経路は 1 往復を許せるため、ドキュメント種
 > （tests の `expect(0)` で固定）。引けなければ `None` のまま名前に触れない文言へ倒す——**id で
 > 代用しない**（`1a2B3c…` は利用者にとって雑音・#1427）。
 >
-> **書き出し（`files/{id}/export`）へ振ることはしていない。** コピーの意味論が「同じものを運ぶ」から
-> 「変換して書き出す」へ変わり（宛先に拡張子が生える・上書き判定・重複検出・ハッシュ検証がどれも
-> 同一性を前提にしている）、`size` も当てにならない（上の 4.2）。別途 feat として扱う。
+> **この関数は書き出し（`files/{id}/export`）へ振らない**（#1874 の後も）。変換はコピーの意味論を
+> 「同じものを運ぶ」から「変換して書き出す」へ変えるので、それが意味を持つ経路だけが別の入口
+> （`open_export`）を通る。詳細は 5.3.1。ここへ来たネイティブ形式は、**書き出せる種別でも**
+> #1868 の診断で止まるのが正しい。
+
+### 5.3.1 書き出し（`open_export`、#1874）
+
+Google ドキュメント等のネイティブ形式を**別の形式へ変換して**持ち出す。
+
+```text
+GET /files/{id}/export?mimeType={書き出す形式}
+```
+
+| 種別（`mimeType`） | 書き出す形式 | 拡張子 |
+| --- | --- | --- |
+| `application/vnd.google-apps.document` | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | `.docx` |
+| `application/vnd.google-apps.spreadsheet` | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` | `.xlsx` |
+| `application/vnd.google-apps.presentation` | `application/vnd.openxmlformats-officedocument.presentationml.presentation` | `.pptx` |
+| `application/vnd.google-apps.drawing` | `image/png` | `.png` |
+| `application/vnd.google-apps.script` | `application/vnd.google-apps.script+json` | `.json` |
+| `application/vnd.google-apps.video` | `video/mp4` | `.mp4` |
+
+対応表は `domain::google_export` の `GoogleNativeKind` **1 か所だけ**が持つ。撃つ URL の `mimeType` と
+宛先に作る名前の拡張子は同じ 1 つの種別から出る——別々の綴りにすると、片方を壊しても出力の形が
+変わらず**どちらの変異も素通りする**（#1842）。形式は Drive 自身のダウンロード既定に合わせた固定値で、
+設定や操作時のダイアログでは選べない。
+
+**書き出せないネイティブ形式**（フォーム・サイト・マップ・Jamboard）は種別を持たず、#1868 の
+`GoogleDriveNotDownloadable` へ落ちたまま。「全部のネイティブ形式が運べるようになった」ではない。
+
+> [!IMPORTANT]
+> **変換するのはコピーと外部への D&D／貼り付けだけ。** `open_read` を通る 5 経路のうち、残る
+> 3 つ——ハッシュ検証・ファイル分割・重複走査——は変換されないほうが正しい（変換後のバイト列を
+> 検証しても出所の同一性は言えず、変換結果どうしを比べても Drive 上の重複は分からない）。
+> どの経路が変換するかは分岐ではなく**型**で決まる: 能力トレイト `ExportableFileSystem` を
+> `FileSystem::as_exportable()` で見に行った経路だけが `open_export` を呼ぶ。
+
+**宛先の名前は `名前 + 拡張子`**（`メモ` → `メモ.docx`）。既に同じ拡張子で終わる名前でも足す
+（Drive 自身のダウンロードと同じ規約。省くと中身の違う同名を見分けられない）。**衝突判定・
+「両方残す」の採番・`create_file` はすべてこの名前で行う**——元の名前で照会すると、宛先に既に
+`メモ.docx` が在っても衝突として拾えず、確認を出さないまま上書きする。フラット id 系の宛先は
+`resolve_existing` の名前照合、パスベースは合成パスの `exists` と**守っている窓が別**なので、
+両方に検査がある。
+
+**総量は応答の `Content-Length`。** 一覧の `size` は本体バイトの量ではない（上の 4.2）。分母を
+取り替えられるのは `open_read` が `open_write` より前にあるから（#1878）——順序が逆なら、
+アップロードを始めた後にしか本当の総量が分からず、進捗にもサイズヒントにも間に合わない。
+`Content-Length` は本文のバイト数と必ず一致する（`reqwest` の feature に `gzip` / `brotli` /
+`deflate` が無く透過解凍が起きない）。名乗らない応答では「不明」を渡し、**推測した値で埋めない**。
+
+**変換した項目は `ItemOutcomeKind::Converted` として返す**（`copy_one_item`）。書き出した `.docx` は
+Drive のネイティブ文書と同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。`Copied` を
+返すと `MoveJob` が出所を削除し、それらは復元できない（Drive の削除はごみ箱を経由しない）。
+
+**`CopiedPartial` には畳まない**（PR#1884 レビュー P2）。あちらは Move の出所削除を抑えると同時に
+**宛先を Undo の記録から落とす**ので、安全に取り消せる Copy まで取り消せなくなる。抑止したいのは
+前者だけ。運び残しと変換が混ざった木は `CopiedPartial`（制約の強いほうが勝つ）。
+
+**外部 D&D の MOVE は `ItemOutcome` を通らない**ので、`presentation` 側の
+`Collected::retained_tops` にも同じ項目を載せる（PR#1884 レビュー P1）。削除の判断点が 2 つある
+以上、対で塞がないと**外へドラッグしたときだけ**出所の Google ドキュメントが消える。
+
+**ショートカット**（#1869）は自分の id で `export` できない。種別は `effective_mime` 経由で計画に
+反映済み（＝形式と名前は正しい）なので、**失敗したときだけ**参照先の id で 1 回引き直す。同じ
+1 往復から名前も取り、`GoogleDriveNotDownloadable` / `GoogleDriveExportTooLarge` に添える。
+**成功経路の往復は 1 本**（test の `expect(0)` で固定）。
+
+**10 MB 超え**は 403 `exportSizeLimitExceeded` で返り、`AppError::GoogleDriveExportTooLarge` へ
+落とす。`fileNotDownloadable` と同じ 403 だが利用者の次の一手が違う（あちらは何度試しても
+変わらない、こちらはブラウザーから落とせる）ので、分けないと #1868 が閉じた「403 を再ログインで
+直ると読ませる」穴が開く。
+
+**外部への D&D／貼り付け**（`virtual_data_object`）も同じ計画を通る。記述子（`FILEDESCRIPTORW`）は
+書き出し後の名前を名乗り、**実バイト数が分からないので `FD_FILESIZE` を立てない**——`0` は
+「空のファイル」という確かな答えになってしまい、ドロップ先はその総量で進捗と空き容量を判断する。
+事前に確かめる形は採らない（選択 1 件ごとに `export` を撃つことになり、ドラッグを始めた時点で
+全部ダウンロードするのと変わらない）。本体を要求された段では応答が長さを名乗るので、
+`IStream::Stat` にはそれを載せる。
 
 ### 5.4 アップロード（`open_write`）
 

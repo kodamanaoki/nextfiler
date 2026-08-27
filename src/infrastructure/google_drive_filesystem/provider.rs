@@ -1,6 +1,6 @@
 use super::models::{DriveFile, FOLDER_MIME, FileListResponse, ROOT_ID};
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::domain::file_system::FileItem;
+use crate::domain::file_system::{ExportPlan, FileItem, ItemSubkind};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
@@ -88,6 +88,14 @@ pub(crate) async fn check_drive_response(
         // 名前を引ける [`super::reader::open_read`] が入れ替える（PR#1876 レビュー P2）。
         if status.as_u16() == 403 && body.contains("fileNotDownloadable") {
             return AppError::GoogleDriveNotDownloadable(None);
+        }
+        // 書き出し（`export`）の 10 MB 上限超過も 403 で、やはり理由を名乗る（#1874:
+        // `"reason": "exportSizeLimitExceeded"`）。**上の 2 つと同じ 403 なので、分けないと
+        // 生 JSON になる**——利用者の次の一手は「再ログイン」でも「持ち出せない種別だと
+        // 諦める」でもなく、「ブラウザーから落とす」で、いずれとも違う。名前が `None` で
+        // 組まれるのは上と同じ理由で、[`super::reader::open_export`] が入れ替える。
+        if status.as_u16() == 403 && body.contains("exportSizeLimitExceeded") {
+            return AppError::GoogleDriveExportTooLarge(None);
         }
         AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body))
     })
@@ -788,6 +796,30 @@ impl CloudProvider for GoogleDriveProvider {
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError> {
         super::reader::open_read(http, path)
+    }
+
+    /// 一覧が運んできた細分種別（#1873 の枠）から書き出しの計画を組む（#1874）。
+    ///
+    /// **`mimeType` を引き直さない。** `gdrive://{id}` からは種別が分からないが、
+    /// [`DriveFile::to_file_item`] が `effective_mime`（ショートカットなら参照先）を見て
+    /// 既に載せている。ここで `files.get` を撃つと、**変換の対象でない通常のファイル 1 件
+    /// ごとにも**往復が増える。
+    ///
+    /// [`DriveFile::to_file_item`]: super::models::DriveFile::to_file_item
+    fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
+        match subkind {
+            Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name)),
+            _ => None,
+        }
+    }
+
+    fn open_export(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+        plan: &ExportPlan,
+    ) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError> {
+        super::reader::open_export(http, path, plan)
     }
 
     fn open_write(

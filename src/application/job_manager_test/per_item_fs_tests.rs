@@ -373,7 +373,7 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
         *a
     );
     assert!(
-        a.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        a.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
         "ストリーミンググループは宛先 FS で open_write するべき: {:?}",
         *a
     );
@@ -436,7 +436,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
     let d = dest_calls.lock().unwrap();
     let writes = d
         .iter()
-        .filter(|c| matches!(c, CallLog::OpenWrite(_)))
+        .filter(|c| matches!(c, CallLog::OpenWrite(..)))
         .count();
     assert_eq!(
         writes, 2,

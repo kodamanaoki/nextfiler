@@ -1,4 +1,5 @@
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, ItemSubkind};
+use crate::domain::google_export::GoogleNativeKind;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -127,9 +128,18 @@ impl DriveFile {
             attributes: 0,
             // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
             relative_dir: None,
-            // 細分種別（#1873）は持たない。Drive の Web URL（`open?id={id}`）は種別に依らず
-            // Google 側が振り分けるため、ショートカット（#1869）でも綴りは変わらない。
-            subkind: None,
+            // 細分種別（#1873）は「書き出しを要するネイティブ形式か」だけを運ぶ（#1874）。
+            // Web URL（`open?id={id}`）は種別に依らず Google 側が振り分けるので、#1873 の
+            // 用途（Box のパスコピー）では None のままでよかったが、**コピーと D&D は
+            // 宛先の名前を決めるのに種別が要る**——`gdrive://{id}` は不透明 id で mime を
+            // 含まず、名前を決める側（`copy_one_item` / 記述子の収集）は一覧が運んできた
+            // 値しか持てない。
+            //
+            // 見るのは [`effective_mime`](Self::effective_mime)——**ショートカット（#1869）は
+            // 参照先の種別**。参照先が Google ドキュメントなら、書き出す形式も宛先の名前も
+            // 参照先のそれで決まる（引き直すのは id だけ）。
+            subkind: GoogleNativeKind::from_mime(self.effective_mime())
+                .map(ItemSubkind::GoogleNative),
         }
     }
 }

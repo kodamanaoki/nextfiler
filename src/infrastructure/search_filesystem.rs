@@ -648,6 +648,17 @@ impl FileSystem for SearchFileSystem {
         // 圧縮は宛先既定パスが検索ロケーション URL になり実体を持たないため非対応
         None
     }
+
+    /// 変換して書き出す能力も基底 FS へ委譲する（#1874）。
+    ///
+    /// **検索結果の項目パスは実体の完全なロケーション**（Drive なら `gdrive://{id}`）なので、
+    /// `open_export` はそのまま基底へ通る。委譲しないと、同じ Google ドキュメントが
+    /// **フォルダーから開けば書き出せて、検索結果から開けば #1868 のエラー**という食い違いに
+    /// なる——#1763 で「委譲を書き忘れると、その FS を出所にした途端に能力が消える」を
+    /// 見たのと同じ形。
+    fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
+        self.base_fs.as_exportable()
+    }
 }
 
 // ─── 検索バックエンドレジストリ（#886）────────────────────────────────────────
@@ -1725,6 +1736,28 @@ mod tests {
         let plain = Arc::new(MockFileSystem::new(vec![]));
         let plain_search = SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
         assert!(plain_search.as_web_openable().is_none());
+    }
+
+    /// 変換して書き出す能力（`as_exportable`）も基底 FS へ委譲する（#1874）。
+    ///
+    /// **委譲漏れはローカル基底では露見しない**（どの項目も変換しないので `None` が正解）。
+    /// クラウド基底で初めて効き、漏れていると**同じ Google ドキュメントが、フォルダーから
+    /// コピーすれば `.docx` で書き出せて、検索結果からコピーすると #1868 のエラーになる**
+    /// ——`as_web_openable` の漏れ（#652）と同じ形の食い違い。
+    #[test]
+    fn export_capability_delegates_to_base_fs() {
+        let cloud = Arc::new(MockFileSystem::new(vec![]).exportable());
+        let search_fs =
+            SearchFileSystem::new(cloud.clone(), gdrive_root(), SearchQuery::new("report"));
+        assert!(
+            search_fs.as_exportable().is_some(),
+            "クラウド基底の検索結果でも変換して書き出せるよう能力を委譲すべき"
+        );
+
+        // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
+        let plain = Arc::new(MockFileSystem::new(vec![]));
+        let plain_search = SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
+        assert!(plain_search.as_exportable().is_none());
     }
 
     /// 同一性判定も基底 FS で答える（#1763）。

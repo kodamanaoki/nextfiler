@@ -107,13 +107,40 @@ where
     Fut: Future<Output = Result<reqwest::Response, E>>,
     E: Into<AppError>,
 {
+    spawn_streaming_download_sized(request, check).map(|(reader, _)| reader)
+}
+
+/// [`spawn_streaming_download`] に**応答が名乗った本文の長さ**（`Content-Length`）を添えた版
+/// （#1874）。
+///
+/// 長さが要るのは、**一覧のメタデータが本体の量を表していない**ときだけ。Google Drive の
+/// ネイティブ形式は `files.list` が返す `size` と `export` の実バイト数が桁で違う（実測
+/// 2026-08-26: 25,403 に対し 3,032,344）ので、一覧の値を進捗の分母やアップロードのサイズ
+/// ヒントに使うと、進捗が即座に振り切れ、宛先がクラウドなら誤った総量で `Content-Range` を
+/// 組むことになる。
+///
+/// **この値は本文のバイト数と必ず一致する。** `reqwest` の依存 feature に `gzip` / `brotli` /
+/// `deflate` が無い（`Cargo.toml`）ため透過解凍が起きず、`Content-Length` が付いていれば
+/// それが受け取るバイト数そのものになる。裏返すと、サーバーがチャンク転送で返した場合は
+/// **ヘッダーごと無い**ので `None` になる——そのときは推測せず「総量不明」を伝えること。
+///
+/// 検査（`check`）を通った**後**の応答から読む。403 の本文を長さとして拾わないため。
+pub fn spawn_streaming_download_sized<C, Fut, E>(
+    request: reqwest::RequestBuilder,
+    check: C,
+) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError>
+where
+    C: FnOnce(reqwest::Response) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<reqwest::Response, E>>,
+    E: Into<AppError>,
+{
     // バウンデッドチャンネル: 最大 4 チャンクを in-flight に留め、メモリ使用量を
     // 抑えつつダウンローダーをライターの一歩先に保つ。
     let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
     // 応答ヘッダーの検査結果を返す 1 枠のハンドシェイク（#1864）。本文のチャンネルとは
     // 別にする——同じチャンネルに載せると「エラーは最初の `read()` で表面化する」形に
     // 戻ってしまう。
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), AppError>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<u64>, AppError>>(1);
 
     std::thread::spawn(move || {
         // 各スレッドが自前の単一スレッドランタイムを持つので、既存のランタイムが
@@ -147,7 +174,7 @@ where
                 }
             };
             // ここから先の失敗は本文の途中で起きるので、`read()` の側へ流す。
-            if ready_tx.send(Ok(())).is_err() {
+            if ready_tx.send(Ok(response.content_length())).is_err() {
                 return; // 呼び出し側が既に諦めている。
             }
             drop(ready_tx);
@@ -175,7 +202,7 @@ where
     // ハンドシェイクが届かないのはダウンロードスレッドが送る前に落ちたときだけ
     // （ランタイム構築の失敗は上で `Err` を送っている）。黙って成功にはしない。
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Box::new(CloudStreamingReader::new(rx))),
+        Ok(Ok(len)) => Ok((Box::new(CloudStreamingReader::new(rx)), len)),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(AppError::Io(io::Error::other(
             "cloud download thread ended before the response was checked",

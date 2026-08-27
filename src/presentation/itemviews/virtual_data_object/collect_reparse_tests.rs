@@ -47,9 +47,11 @@ fn collect_from_local(top: Vec<SourceItem>) -> Collected {
 fn top_dir(rel_name: &str, path: &Path) -> SourceItem {
     SourceItem {
         path: path.to_path_buf(),
-        rel_name: rel_name.to_string(),
+        rel_dir: String::new(),
+        name: rel_name.to_string(),
         size: 0,
         file_type: FileType::Directory,
+        subkind: None,
     }
 }
 
@@ -89,16 +91,16 @@ fn descendant_junction_is_not_descended() {
         "ジャンクション自身もその配下も記述子に載せない"
     );
     assert_eq!(
-        out.skipped_tops,
+        out.retained_tops,
         vec![0],
         "省略した事実は由来する上位項目に帰属する（外部 MOVE で出所を消させないため）"
     );
 }
 
-/// リンクを含まない選択では `skipped_tops` は空——つまり外部 MOVE の元削除は従来どおり行われる。
+/// リンクを含まない選択では `retained_tops` は空——つまり外部 MOVE の元削除は従来どおり行われる。
 /// ここが空にならないと、リンクと無関係なドラッグまで移動できなくなる。
 #[test]
-fn tree_without_links_reports_no_skipped_tops() {
+fn tree_without_links_reports_no_retained_tops() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
     std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -110,14 +112,14 @@ fn tree_without_links_reports_no_skipped_tops() {
         sorted_names(&out),
         vec!["root", "root\\sub", "root\\sub\\f.txt"]
     );
-    assert!(out.skipped_tops.is_empty());
+    assert!(out.retained_tops.is_empty());
 }
 
 /// **省略は「リンクを含んでいた上位項目」だけに帰属する。** 複数選択のうち 1 つがリンクを抱えて
 /// いても、他の上位項目は運びきっているので外部 MOVE で消してよい。深い階層で省略した場合も、
 /// 起点の上位項目まで遡って帰属することを同時に確かめる。
 #[test]
-fn skipped_tops_names_only_the_affected_top() {
+fn retained_tops_names_only_the_affected_top() {
     let (_tmp, root) = tree_with_ancestor_junction();
     let clean = root.parent().unwrap().join("clean");
     std::fs::create_dir_all(&clean).unwrap();
@@ -136,7 +138,7 @@ fn skipped_tops_names_only_the_affected_top() {
         ]
     );
     assert_eq!(
-        out.skipped_tops,
+        out.retained_tops,
         vec![1],
         "省略が起きたのは添字 1（root）の 2 段下。添字 0（clean）は巻き込まない"
     );

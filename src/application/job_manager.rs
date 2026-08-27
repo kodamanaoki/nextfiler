@@ -1559,6 +1559,21 @@ pub enum ItemOutcomeKind {
     /// ディレクトリは作成・複製したが、配下に競合スキップされた項目が残る部分コピー。
     /// 未コピー項目の消失を防ぐため、Move では出所を削除してはならない。
     CopiedPartial { dest: PathBuf },
+    /// **変換して書き出した**（#1874）。運び残しは無いが、宛先にあるのは出所と同一の物ではない
+    /// （Google ドキュメントを `.docx` にすると、コメント・変更履歴・共同編集の状態が落ちる）。
+    ///
+    /// **`CopiedPartial` と分けるのは、抑止したいものが 1 つだけだから**（PR#1884 レビュー P2）。
+    /// 畳んでしまうと 2 つの帰結が同時に効く:
+    ///
+    /// - Move が出所を削除しない ← **これは欲しい**（消すと復元できない）
+    /// - `dest` が Undo の記録（[`TransferUndoInfo::items`]）から落ちる ← **これは要らない**。
+    ///   Copy で作った `.docx` を消すだけの取り消しは安全で、落とすと Issue が挙げた
+    ///   「コピーの取り消し＝変換結果の削除」ができなくなる
+    ///
+    /// Move での「宛先はできたが出所も残る」中間状態は
+    /// [`TransferUndoInfo::move_source_retained`] が表す——出所削除に失敗したときと同じ状態な
+    /// ので、同じ印を立てて可逆 Move の記録だけを抑える。
+    Converted { dest: PathBuf },
     /// 競合により（トップレベル項目が）スキップされた。
     Skipped,
     /// 失敗した。
@@ -1596,15 +1611,20 @@ impl CrossFsCtx<'_> {
 /// なので、そこから `file_name()` を導くとコピー元の表記に戻ってしまう——ローカル FS の
 /// `get_item` は `FindFirstFileW` の `cFileName`、つまりディスク上の実表記を返すので、
 /// `Report.txt` で引いても `report.txt` が出る。
+///
+/// `name` / `source` を [`FileItem`](crate::domain::file_system::FileItem) から導かずに受けるのは、
+/// **変換して書き出す項目では両方が出所と違う**ため（#1874）。名前は拡張子の付いた宛先の名前で、
+/// サイズは「まだ分からない」（一覧の値は本体バイトの量ではない）。
 fn conflict_info(
     ctx: &CrossFsCtx,
-    source: &crate::domain::file_system::FileItem,
+    name: &str,
+    source: ConflictSide,
     existing: &std::path::Path,
 ) -> ConflictInfo {
     let existing_item = ctx.dest_fs.get_item(existing).ok();
     let info = ConflictInfo::new(
-        &source.name,
-        ConflictSide::of(source),
+        name,
+        source,
         existing_item
             .as_ref()
             .map(ConflictSide::of)
@@ -1633,10 +1653,11 @@ enum PlannedWriteTarget {
 
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
 ///
-/// 戻り値はその項目の結果種別。配下に**運べなかったもの**——競合スキップされたファイル、または
-/// 降りなかった reparse point（#1516）——が 1 つでも残る場合は `CopiedPartial`（Move で出所を
-/// 削除してはならない）として記録し、未コピー項目の消失を防ぐ。残らず複製できた場合のみ
-/// `Copied`。`processed_items` はファイル単位で加算する。
+/// 戻り値はその項目の結果種別。配下に**運べなかったもの**——競合スキップされたファイル、
+/// 降りなかった reparse point（#1516）、または**変換して書き出した項目**（#1874）——が 1 つでも
+/// 残る場合は `CopiedPartial`（Move で出所を削除してはならない）として記録し、未コピー項目の
+/// 消失を防ぐ。残らず**そのまま**複製できた場合のみ `Copied`。`processed_items` はファイル単位で
+/// 加算する。
 ///
 /// **ユーザーが明示的に選んだ起点（`top_src`）だけは、それ自体が reparse point でも 1 回降りる。**
 /// フォルダーサイズ（`application::folder_size`）と同じ規約で、「このジャンクションをコピーしたい」
@@ -1655,6 +1676,12 @@ fn copy_one_item(
     // 配下に運べなかった項目（競合スキップ / 降りなかった reparse point）があれば true。
     // トップレベルを完全コピー扱いにしない＝Move が出所を消さない。
     let mut skipped_descendant = false;
+    // 変換して書き出した項目が 1 つでもあれば true（#1874）。**これも「運びきっていない」**
+    // ——書き出した `.docx` は Drive のネイティブ文書と同一物ではなく、コメント・変更履歴・
+    // 共同編集の状態が落ちる。Move がここで出所を消すと、それらは復元できない。
+    // `skipped_descendant` と同じ扱いに寄せるのは、守りたい不変条件（Move は出所を消さない）が
+    // 同一で、既に MoveJob 側が `Copied` だけを削除の対象にしているため——新しい仕掛けが要らない。
+    let mut converted = false;
     let mut copy_queue: Vec<(PathBuf, PathBuf)> =
         vec![(top_src.to_path_buf(), dest_dir.to_path_buf())];
     // キューの最初の 1 件がトップレベル項目自身。以降は配下。
@@ -1733,11 +1760,47 @@ fn copy_one_item(
                 }
             }
         } else {
+            // **この項目は変換して書き出すのか**（#1874）。Google Drive のネイティブ形式は
+            // 本体バイトを持たず（#1868）、`export` で別の形式へ変換して初めて運べる。
+            //
+            // 決めるのは `open_read` を呼ぶ前——**宛先の名前が変わる**（`メモ` → `メモ.docx`）
+            // ので、衝突判定・別名採番・`create_file` が全部この名前を使う必要がある。元の名前で
+            // 判定すると、宛先に既に `メモ.docx` が在っても衝突として拾えず、確認を出さないまま
+            // 上書きしてしまう。
+            //
+            // 見に行くのは**この経路と外部への D&D／貼り付けだけ**。ハッシュ検証・ファイル分割・
+            // 重複走査は `open_read` を直に呼び、#1868 の診断で止まるのが正しい（変換結果を
+            // 相手にしても、出所の同一性も Drive 上の重複も分からない）。
+            //
+            // **書き出す FS を計画と一緒に持ち回る。** 後で引き直す形にすると「計画は在るのに
+            // 書き出せない」という到達しない腕を書くことになり、そこへ置いたエラーは決して
+            // 出ないまま診断だけが増える。
+            let export = ctx.src_fs.as_exportable().and_then(|fs| {
+                fs.export_plan(&item.name, item.subkind)
+                    .map(|plan| (fs, plan))
+            });
+            converted |= export.is_some();
+            let dest_name = export
+                .as_ref()
+                .map_or(item.name.as_str(), |(_, plan)| plan.file_name.as_str());
+            let target_path = join_child(&current_dest_dir, dest_name);
+            // 競合ダイアログへ出す出所側の材料。**変換するならサイズは「不明」**——一覧の
+            // `size` は本体バイトの量ではなく（Drive のネイティブ形式では桁が違う）、変換後の
+            // 実バイト数は `open_export` の応答まで分からない。ここで往復を先払いして確かめる
+            // 形は採らない（尋ねる前にダウンロードが始まることになる）。
+            let source_side = match export {
+                Some(_) => ConflictSide {
+                    size: None,
+                    ..ConflictSide::of(&item)
+                },
+                None => ConflictSide::of(&item),
+            };
+
             // 既存検出（競合判定）: ID ベース FS は resolve_existing で実体（実 id）を探す。
             // 既定（None）の場合はパスベースとして合成パスの存在を汎用 exists で確認する。
             let existing = match ctx
                 .w_dest_fs
-                .resolve_existing(&current_dest_dir, &item.name)?
+                .resolve_existing(&current_dest_dir, dest_name)?
             {
                 Some(handle) => Some(handle),
                 None if !ctx.w_dest_fs.requires_create_before_write() => ctx
@@ -1753,9 +1816,9 @@ fn copy_one_item(
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
                 let info = if conflict.will_ask() {
-                    conflict_info(ctx, &item, &existing_handle)
+                    conflict_info(ctx, dest_name, source_side, &existing_handle)
                 } else {
-                    ConflictInfo::named(&item.name)
+                    ConflictInfo::named(dest_name)
                 };
                 match conflict.resolve(&info) {
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
@@ -1766,7 +1829,7 @@ fn copy_one_item(
                     // なるため `resolve_existing` を使う #774）。
                     ConflictResolution::KeepBoth => {
                         let unique = crate::application::unique_name::resolve_duplicate_name(
-                            &item.name,
+                            dest_name,
                             |n| {
                                 crate::application::unique_name::name_exists(
                                     ctx.dest_fs,
@@ -1797,13 +1860,21 @@ fn copy_one_item(
                 }
             } else if ctx.w_dest_fs.requires_create_before_write() {
                 // ID ベース FS は実体を作って実 id を得てから書き込む。
-                PlannedWriteTarget::ToCreate(item.name.clone())
+                PlannedWriteTarget::ToCreate(dest_name.to_string())
             } else {
                 PlannedWriteTarget::Resolved(target_path.clone())
             };
 
             // copy file content (per-file progress)
-            let file_total_bytes = item.size;
+            // **変換する項目の分母は一覧の `size` では埋めない**（#1874）。Drive はネイティブ
+            // 形式にも `size` を返すが本体バイトの量ではなく、`export` の実バイト数とは桁が違う
+            // （実測: 25,403 に対し 3,032,344 ＝約 119 倍）。ここへ入れるとバーが最初の 1 チャンクで
+            // 振り切れる。本当の総量は `open_export` の応答（`Content-Length`）が名乗るので、
+            // それまでは 0 ＝「バイト進捗を持たない通知」（`ByteProgressScope::Item` の規約）。
+            let mut file_total_bytes = match export {
+                Some(_) => 0,
+                None => item.size,
+            };
             let mut file_processed_bytes: u64 = 0;
 
             (ctx.progress_callback)(crate::domain::file_system::ProgressInfo {
@@ -1815,7 +1886,18 @@ fn copy_one_item(
                 byte_scope: crate::domain::file_system::ByteProgressScope::Item,
             });
 
-            let mut reader = ctx.src_fs.open_read(&src_path)?;
+            // 変換する項目は `export` で開く（#1874）。**応答が名乗った実バイト数をここで
+            // 受け取れる**のは、`open_read` が `open_write` より前にあるから（#1878）——順序が
+            // 逆なら、アップロードを始めた後にしか本当の総量が分からず、進捗にもサイズヒントにも
+            // 間に合わない。名乗らなかった（チャンク転送）なら 0 のまま＝総量不明で運ぶ。
+            let mut reader = match &export {
+                Some((exportable, plan)) => {
+                    let (reader, size) = exportable.open_export(&src_path, plan)?;
+                    file_total_bytes = size.unwrap_or(0);
+                    reader
+                }
+                None => ctx.src_fs.open_read(&src_path)?,
+            };
             // **宛先の実体を作るのは `open_read` に成功してから**（#1878）。フラット id 系は
             // 書き込み先を指すのに実 id が要るので `open_write` より前に作る必要があるが、
             // それを `open_read` より前に置くと、出所が読めなかったときに**名前まで正しい
@@ -1834,9 +1916,17 @@ fn copy_one_item(
                     ctx.w_dest_fs.create_file(&current_dest_dir, &name)?
                 }
             };
+            // サイズヒントは**運ぶバイト列のもの**。変換する項目で一覧の `size` を渡すと、
+            // 宛先がクラウドなら誤った総量で `Content-Range` を組むことになる（#1874）。
+            // `Content-Length` を採れなかったときは `None`＝「不明」で、再開可能セッションが
+            // 終端を `is_last` で確定する既定の経路へ落ちる。
+            let write_size_hint = match export {
+                Some(_) => (file_total_bytes > 0).then_some(file_total_bytes),
+                None => Some(item.size),
+            };
             let mut writer =
                 ctx.w_dest_fs
-                    .open_write(&write_target, Some(item.size), None, None)?;
+                    .open_write(&write_target, write_size_hint, None, None)?;
 
             let mut chunk = [0u8; 8192];
             loop {
@@ -1913,8 +2003,13 @@ fn copy_one_item(
             .unwrap_or_default();
         join_child(dest_dir, &name)
     });
+    // **運び残しが優先。** 変換した項目と競合スキップが同じ木に混ざったら、それは
+    // `CopiedPartial`——「運びきっていない」のほうが強い制約で、Undo の記録からも落とすべき
+    // （宛先の木が出所の木と対応していない）。
     if skipped_descendant {
         Ok(ItemOutcomeKind::CopiedPartial { dest })
+    } else if converted {
+        Ok(ItemOutcomeKind::Converted { dest })
     } else {
         Ok(ItemOutcomeKind::Copied { dest })
     }

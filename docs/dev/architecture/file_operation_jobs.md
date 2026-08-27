@@ -219,7 +219,8 @@ pub struct JobContext<'a> {
     書き込み先を `create_file` で先に作るが、それを `open_read` より前に置くと、**出所を読めなかった
     ときに名前まで正しい 0 バイトの器だけが宛先に残る**——利用者からは「コピーできたが中身が空」に
     見え、失敗したことすら伝わらない。到達性は `open_read` が失敗しうる組み合わせすべて
-    （Google Drive のネイティブ形式 #1868 / Box の `web_link` #1864 / 通信断・クォータ超過）。
+    （Google Drive の**書き出しに対応しない**ネイティブ形式 #1868 / Box の `web_link` #1864 /
+    通信断・クォータ超過。#1874 で書き出せるようになった種別はここを通らず `open_export` を通る）。
     `copy_one_item` は書き込み先の**決定**（衝突解決・別名採番）と**実体化**を `PlannedWriteTarget`
     で分け、実体化だけを `open_read` の後ろへ置いている。**失敗後に消す形は採らない**——転送は
     自動ロールバックせず部分結果を残す方針（#544 / PR#575）なので、そもそも作らない側に寄せる。
@@ -233,10 +234,20 @@ pub struct JobContext<'a> {
   `cross_fs_copy_items` の各経路へ `&mut` で注入する。これにより「すべて上書き/スキップ」状態が
   ジョブ内の全グループ・全 FS を跨いで一貫する。
 - `cross_fs_copy_items` は **項目単位の結果**（`ItemOutcome`: `Copied { dest }` /
-  `CopiedPartial { dest }` / `Skipped` / `Failed`）を記録して返す。これは履歴登録・Undo の基盤。
+  `Converted { dest }` / `CopiedPartial { dest }` / `Skipped` / `Failed`）を記録して返す。これは履歴登録・Undo の基盤。
   `MoveJob` はこの記録を使って **完全コピー（`Copied`）した項目のみ** を出所 FS から削除するため、
   部分失敗時に未コピー項目を消さない。`CopiedPartial`（配下に競合スキップされた項目が残る
-  ディレクトリ）は削除対象から除外し、未コピー項目の消失を防ぐ。
+  ディレクトリ）と `Converted`（変換して書き出した項目 #1874）は削除対象から除外する。判定は
+  `sources_safe_to_delete` の 1 本。
+  - **`Converted` を `CopiedPartial` に畳まない**（PR#1884 レビュー P2）。畳むと 2 つの帰結が同時に
+    効き、Move の出所削除を抑えるのと**引き換えに宛先が Undo の記録から落ちる**。変換したコピーは
+    運び残しが無く、取り消し（作った `.docx` を消す）は何も失わないので、`items` には記録して
+    `clean` も落とさない。Move での「宛先はできたが出所も残る」中間状態は `move_source_retained`
+    が表す——出所削除に失敗したときと同じ状態なので、同じ印を立てて可逆 Move の記録だけを抑える。
+  - **同じ不変条件を守る場所がもう 1 つある。** 外部 D&D の MOVE 完了は `ItemOutcome` を通らず、
+    `presentation` の `deletable_move_sources` が `Collected::retained_tops` で判断する（#1535 の
+    リンク省略と #1874 の変換を**同じ 1 本のリスト**へ入れる）。片方だけ直すと、外へドラッグ
+    したときだけ出所の Google ドキュメントが消える（PR#1884 レビュー P1）。
   - 制約: 進捗の件数（`total_items`）はストリーミンググループ単位（全体集計は対象外）。ネイティブ
     `copy_items` は実 ID を返さないため、ネイティブグループの `Copied.dest` は合成パス止まり。
 

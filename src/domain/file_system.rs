@@ -1,5 +1,6 @@
 use super::archive_format::{CompressOptions, ExtractOptions};
 use super::error::{AppError, ErrorDetail};
+use super::google_export::GoogleNativeKind;
 use super::virtual_path::{SearchQuery, VirtualPath};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +44,36 @@ pub enum ItemSubkind {
     /// 中身はファイルの実体ではなく URL で、Box Web の経路も `/web_link/{id}` と別
     /// （#1859。取り違えると Box 内の 404 ページになる）。
     Bookmark,
+    /// Drive 上でしか実体を持たない Google ネイティブ形式（#1874）。
+    ///
+    /// 中身はバイト列として存在せず、`?alt=media` は 403 を返す（#1868）。外へ運ぶには
+    /// `export` で**別の形式へ変換する**しかなく、そのとき宛先には拡張子の付いた別の名前が
+    /// できる。**その名前を決めるのはコピーを組み立てる側**（`copy_one_item` / D&D の記述子）
+    /// なので、種別を一覧が運んでこないと決めようがない——`gdrive://{id}` は不透明 id で、
+    /// 名前も mime も含まない。
+    ///
+    /// [`GoogleNativeKind`] を内側に持つのは、種別ごとに書き出す形式が違うため
+    /// （ドキュメント→docx / スプレッドシート→xlsx / …）。**書き出せない**ネイティブ形式
+    /// （フォーム・サイト等）はこの subkind を持たず、#1868 の診断へ落ちたままになる。
+    GoogleNative(GoogleNativeKind),
+}
+
+/// 「この項目は変換して書き出す」と決まったときの、宛先の名前と要求する形式（#1874）。
+///
+/// [`ExportableFileSystem::export_plan`] だけが作る。**計画を作れる＝その FS が
+/// [`open_export`](ExportableFileSystem::open_export) を実装している**、という対で読むこと
+/// ——計画だけ返して開けない FS は、宛先の名前を変えてから失敗する形になる（#1846 で
+/// 「宣言と実装が割れると黙って成功する」を見たのと同じ穴の裏返し）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportPlan {
+    /// 宛先に作る名前。元の名前に拡張子を足したもの（`メモ` → `メモ.docx`）。
+    ///
+    /// **衝突判定・別名採番・`create_file` はすべてこの名前で行う。** 元の名前で判定すると、
+    /// 宛先に既に `メモ.docx` が在っても衝突として拾えず、上書きの確認を出さないまま
+    /// 上書きしてしまう。
+    pub file_name: String,
+    /// 要求する形式（`export?mimeType=` の値）。
+    pub mime_type: &'static str,
 }
 
 /// ファイルシステムが名前をどこまで同一視するか（#970 / #1162）。
@@ -733,6 +764,18 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// 本体バイトを持たない項目を変換して書き出せる FS を返す（#1874）。既定 `None`
+    /// （＝どの項目もそのまま [`open_read`](Self::open_read) で運べる FS）。
+    ///
+    /// **`Some` を返すことは「必ず変換する」ではない。** 変換するかは項目ごとに
+    /// [`ExportableFileSystem::export_plan`] が答える（Drive でも通常のファイルは `None`）。
+    /// 見に行くのは変換が意味を持つ経路——コピーと外部への D&D／貼り付け——だけで、
+    /// ハッシュ検証・ファイル分割・重複走査は `open_read` を直に呼び、
+    /// 書き出せない項目は #1868 の診断のまま止まる。
+    fn as_exportable(&self) -> Option<&dyn ExportableFileSystem> {
+        None
+    }
+
     /// サーバーサイド検索 API を持つ FS を返す（#1301）。既定 `None`（＝配下を自前で走査
     /// するしかない FS）。クラウド FS が `Some` を返し、検索バックエンドはこれがあるときだけ
     /// 1 リクエストの検索へ切り替える（無ければ従来どおり `list_directory` の再帰走査）。
@@ -1306,6 +1349,62 @@ pub trait WebOpenableFileSystem: Send + Sync {
     fn document_url(&self, _path: &Path) -> Result<String, AppError> {
         Err(AppError::ExternalOpenUnavailable)
     }
+}
+
+/// 本体バイトを持たない項目を、**別の形式へ変換して**書き出す能力（#1874）。
+///
+/// Google Drive のネイティブ形式（`application/vnd.google-apps.*`）だけが実際に引き受ける。
+/// Drive 上でしか実体を持たないため [`FileSystem::open_read`] は 403 になり（#1868）、
+/// 中身を外へ運ぶには `files/{id}/export?mimeType=…` を撃つしかない。
+///
+/// # `open_read` に混ぜない理由
+///
+/// 変換は**コピーの意味論を「同じものを運ぶ」から「変換して書き出す」へ変える**。宛先には
+/// 拡張子の付いた別の名前ができ、バイト列は出所と一致しない。これが意味を持つのは
+/// [`FileSystem::open_read`] を通る 5 経路のうち**コピーと外部への D&D／貼り付けだけ**で、
+/// 残る 3 つ——ハッシュ検証（変換後のバイト列を検証しても出所の同一性を言えない）・
+/// ファイル分割（分割したいのは持っていないバイト列ではない）・重複走査（変換結果どうしを
+/// 比べても Drive 上の重複は分からない）——は**変換されないほうが正しい**。
+///
+/// `open_read` を書き換えると 5 経路が一律に変換へ倒れる。能力を別に立てて
+/// [`FileSystem::as_exportable`] を見に行った経路だけが変換する形にすれば、どの経路が
+/// 変換するかが**分岐ではなく型で**決まる。
+///
+/// # 2 つのメソッドは対で読む
+///
+/// [`export_plan`](Self::export_plan) が `Some` を返す項目は、必ず
+/// [`open_export`](Self::open_export) で開けなければならない。計画だけ返して開けない実装は、
+/// **宛先の名前を変えてから失敗する**——利用者から見ると「拡張子の付いた名前で失敗した」に
+/// なり、何が起きたのか分からない。
+pub trait ExportableFileSystem: Send + Sync {
+    /// `name` の項目が変換して書き出すものなら、その計画。**そのまま運べる項目は `None`**。
+    ///
+    /// 判定材料は**列挙が既に運んできた 2 つだけ**——往復を足さない。呼ぶのは
+    /// `copy_one_item`（`get_item` の直後）と D&D の記述子収集（`list_directory` が返した値を
+    /// そのまま）で、どちらも項目のメタデータを手にしている。ここで 1 往復増やすと、
+    /// **変換の対象でないファイル 1 件ごとにも**その往復が乗る。
+    ///
+    /// [`FileItem`] ではなく 2 つの材料で受けるのは、D&D の収集が [`FileItem`] を保持して
+    /// いないため（相対表示名へ畳んだ軽い型で持ち回る）。**呼び出し側に材料を答えさせる**のは
+    /// [`BoxItemKind::from_item`](crate::domain::cloud_web_url::BoxItemKind::from_item) と
+    /// 同じ形（#1873）。
+    ///
+    /// 種別は [`FileItem::subkind`] が運んでくる。`gdrive://{id}` は不透明 id で mime を
+    /// 含まないため、パスから引き直すことはできない。
+    fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan>;
+
+    /// [`export_plan`](Self::export_plan) が返した計画に沿って本体を開く。
+    ///
+    /// 戻り値の `Option<u64>` は**応答が名乗った実バイト数**（`Content-Length`）。
+    /// 一覧の [`FileItem::size`] は使えない——Drive はネイティブ形式にも `size` を返すが、
+    /// それは本体バイトの量ではなく、`export` の実バイト数とは桁が違う（実測 2026-08-26:
+    /// document の一覧値 25,403 に対し docx は 3,032,344 ＝約 119 倍）。ここで採れなければ
+    /// `None` を返し、呼び出し側は「総量不明」として扱う——**推測した値で埋めない**。
+    fn open_export(
+        &self,
+        path: &Path,
+        plan: &ExportPlan,
+    ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError>;
 }
 
 /// サーバーサイドの検索 API で配下を検索する能力（#1301）。

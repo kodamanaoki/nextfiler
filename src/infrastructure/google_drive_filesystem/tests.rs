@@ -2,8 +2,10 @@ use super::*;
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileSystem, FileType, SearchableFileSystem, WebOpenableFileSystem, WritableFileSystem,
+    FileSystem, FileType, ItemSubkind, SearchableFileSystem, WebOpenableFileSystem,
+    WritableFileSystem,
 };
+use crate::domain::google_export::GoogleNativeKind;
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use crate::infrastructure::rest_cloud_test_support::{
@@ -3532,4 +3534,330 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
     .expect("copy should succeed");
 
     y_dirs.assert();
+}
+
+// ─── ネイティブ形式の書き出し（#1874）──────────────────────────────────────────
+
+/// `export` のモック。**`mimeType` を URL で縛る**——モックは自分が書いた本文を返すので、
+/// 要求した形式を見ないテストでは「docx を頼んだのに pptx が返る」変異が素通りする。
+fn gd_export(server: &mut Server, id: &str, mime: &str, body: &str) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            Matcher::Regex(format!(
+                r"^/files/{id}/export\?mimeType={}$",
+                regex_lite_escape(&urlencoding::encode(mime))
+            )),
+        )
+        .with_status(200)
+        .with_body(body)
+        .expect(1)
+        .create()
+}
+
+/// 正規表現で特別扱いされる文字（`mimeType` の綴りに現れるのは `.` `+` `-`）を落とす。
+fn regex_lite_escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let esc = matches!(c, '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '$' | '^');
+            esc.then_some('\\').into_iter().chain(std::iter::once(c))
+        })
+        .collect()
+}
+
+/// **書き出しは種別ごとの形式で撃ち、実バイト数を名乗る**（#1874）。
+///
+/// 6 種別を 1 本で覆うのは、`mimeType` の綴りと拡張子が同じ表（`domain::google_export`）から
+/// 出ていることを、**FS 境界を通した形**でも押さえるため。純関数側のテストは表そのものを
+/// 見ているが、URL の組み立てで綴りを落とす変異はそちらでは捕まらない。
+///
+/// **成功経路の往復は 1 本だけ。** ショートカット探索（#1869）も名前の取得（PR#1876）も
+/// 「失敗したときだけ」なので、成功したのに撃つ実装は `expect(0)` で落ちる。
+#[test]
+fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
+    use std::io::Read;
+
+    for (kind, mime) in [
+        (
+            GoogleNativeKind::Document,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        (
+            GoogleNativeKind::Spreadsheet,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        (
+            GoogleNativeKind::Presentation,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        (GoogleNativeKind::Drawing, "image/png"),
+        (
+            GoogleNativeKind::Script,
+            "application/vnd.google-apps.script+json",
+        ),
+        (GoogleNativeKind::Video, "video/mp4"),
+    ] {
+        let mut server = Server::new();
+        let body = "exported bytes";
+        let m = gd_export(&mut server, "DOC", mime, body);
+        // 成功したら探索は 1 本も飛ばない。
+        let probe = server
+            .mock(
+                "GET",
+                Matcher::Regex(r"^/files/DOC\?fields=.*shortcutDetails".to_string()),
+            )
+            .expect(0)
+            .create();
+
+        let url = server.url();
+        let client = client();
+        let provider = GoogleDriveProvider::create();
+        let plan = kind.plan("メモ");
+        let (mut reader, size) = provider
+            .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
+            .unwrap_or_else(|e| panic!("{kind:?} の export は成功するはず: {e:?}"));
+
+        let mut buf = String::new();
+        reader
+            .read_to_string(&mut buf)
+            .expect("read should succeed");
+        assert_eq!(buf, body, "{kind:?} の本体");
+        assert_eq!(
+            size,
+            Some(body.len() as u64),
+            "{kind:?}: 応答が名乗った実バイト数を返すこと（一覧の size ではない）"
+        );
+        m.assert();
+        probe.assert();
+    }
+}
+
+/// **`Content-Length` が無ければ `None`。** 推測した値で埋めない（#1874）。
+///
+/// チャンク転送で返る形式があっても、呼び出し側は「総量不明」として運べる
+/// （進捗はバイトを持たない通知になり、アップロードは終端を `is_last` で確定する）。
+/// ここを一覧の `size` で埋めると、Drive のネイティブ形式では約 119 倍ずれた分母になる。
+#[test]
+fn export_without_a_content_length_reports_an_unknown_size() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let _m = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/DOC/export\?mimeType=".to_string()),
+        )
+        .with_status(200)
+        .with_chunked_body(|w| w.write_all(b"chunked bytes"))
+        .expect(1)
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let plan = GoogleNativeKind::Document.plan("メモ");
+    let (mut reader, size) = provider
+        .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
+        .expect("チャンク転送でも開けること");
+
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
+    assert_eq!(buf, "chunked bytes");
+    assert_eq!(size, None, "名乗っていない長さを埋めないこと");
+}
+
+/// **10 MB 超えは専用のエラーへ落ちる**（#1874）。
+///
+/// `fileNotDownloadable`（#1868）と同じ 403 だが、利用者の次の一手が違う——あちらは
+/// 「持ち出せない種別」で何度試しても変わらないが、こちらはブラウザーから落とせる。
+/// 生 JSON のままにすると、#1868 が閉じた「403 を再ログインで直ると読ませる」穴が開く。
+///
+/// 名前は失敗したときの 1 往復から採る（成功経路では撃たない）。
+#[test]
+fn export_over_the_size_limit_is_its_own_error_with_the_item_name() {
+    let mut server = Server::new();
+    let export = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/BIG/export\?mimeType=".to_string()),
+        )
+        .with_status(403)
+        .with_body(
+            r#"{"error":{"code":403,"message":"This file is too large to be exported.","errors":[{"message":"This file is too large to be exported.","domain":"global","reason":"exportSizeLimitExceeded"}]}}"#,
+        )
+        .expect(1)
+        .create();
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "BIG",
+        r#"{"id":"BIG","name":"大きな資料","mimeType":"application/vnd.google-apps.document"}"#,
+    );
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let plan = GoogleNativeKind::Document.plan("大きな資料");
+    let err = provider
+        .open_export(&http!(client, url), Path::new("gdrive://BIG"), &plan)
+        .err()
+        .expect("上限超えは Err になるはず");
+
+    match err {
+        AppError::GoogleDriveExportTooLarge(name) => assert_eq!(
+            name.as_deref(),
+            Some("大きな資料"),
+            "どの項目をブラウザーで落とせばよいか分かるよう名前を運ぶこと"
+        ),
+        other => panic!("expected GoogleDriveExportTooLarge, got {other:?}"),
+    }
+    export.assert();
+    probe.assert();
+}
+
+/// **ショートカットは参照先の id で引き直す**（#1874 / #1869 と同じ形）。
+///
+/// 形式と宛先の名前は既に参照先の種別で決まっている（`effective_mime`）ので、引き直すのは
+/// id だけ。引き直さないと、Drive でショートカットを掴んだときだけ書き出しが失敗する。
+#[test]
+fn export_retries_a_shortcut_with_its_target_id() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let first = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/SHORT/export\?mimeType=".to_string()),
+        )
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
+        .expect(1)
+        .create();
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "SHORT",
+        &gd_shortcut(
+            "SHORT",
+            "近道",
+            "TARGET",
+            Some("application/vnd.google-apps.document"),
+        ),
+    );
+    let retry = gd_export(
+        &mut server,
+        "TARGET",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "target bytes",
+    );
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let plan = GoogleNativeKind::Document.plan("近道");
+    let (mut reader, size) = provider
+        .open_export(&http!(client, url), Path::new("gdrive://SHORT"), &plan)
+        .expect("参照先で引き直して開けること");
+
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
+    assert_eq!(buf, "target bytes");
+    assert_eq!(size, Some("target bytes".len() as u64));
+    first.assert();
+    probe.assert();
+    retry.assert();
+}
+
+/// **計画は一覧が運んできた細分種別から出る。往復は 1 本も増えない**（#1874）。
+///
+/// `gdrive://{id}` は不透明 id で mime を含まないので、ここで `files.get` を撃つ実装だと
+/// **変換の対象でない通常のファイル 1 件ごとにも**往復が乗る。サーバーを一切用意せずに
+/// 呼べることが、その往復が無いことの証明になっている。
+#[test]
+fn export_plan_comes_from_the_listing_without_a_round_trip() {
+    let provider = GoogleDriveProvider::create();
+
+    let plan = provider
+        .export_plan(
+            "メモ",
+            Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
+        )
+        .expect("ネイティブ形式には計画が在ること");
+    assert_eq!(plan.file_name, "メモ.docx");
+    assert_eq!(
+        plan.mime_type,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+
+    assert!(
+        provider.export_plan("photo.jpg", None).is_none(),
+        "通常のファイルはそのまま運ぶ（計画を持たない）"
+    );
+    assert!(
+        provider
+            .export_plan("bookmark", Some(ItemSubkind::Bookmark))
+            .is_none(),
+        "Drive に在り得ない細分種別で変換へ倒れないこと"
+    );
+}
+
+/// **一覧はネイティブ形式に細分種別を載せ、それ以外には載せない**（#1874）。
+///
+/// これが落ちると計画が立たず、`open_read` の #1868 の診断で止まったままになる（＝利用者から
+/// 見て「直っていない」）。逆に通常のファイルへ載ると、運べていたものが `export` へ振られる。
+///
+/// **ショートカットは参照先の種別**（`effective_mime`）。参照先が Google スプレッドシートなら
+/// 書き出す形式も宛先の名前もそれで決まる。
+#[tokio::test]
+async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
+    let mut server = Server::new_async().await;
+    let shortcut = gd_shortcut(
+        "SC",
+        "近道",
+        "TARGET",
+        Some("application/vnd.google-apps.spreadsheet"),
+    );
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"files":[
+                {{"id":"1","name":"メモ","mimeType":"application/vnd.google-apps.document"}},
+                {{"id":"2","name":"アンケート","mimeType":"application/vnd.google-apps.form"}},
+                {{"id":"3","name":"写真.jpg","mimeType":"image/jpeg"}},
+                {{"id":"4","name":"フォルダー","mimeType":"application/vnd.google-apps.folder"}},
+                {shortcut}
+            ]}}"#
+        ))
+        .create();
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, _) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list should succeed");
+
+    let subkinds: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.subkind)).collect();
+    assert_eq!(
+        subkinds,
+        vec![
+            (
+                "メモ",
+                Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document))
+            ),
+            // 書き出せないネイティブ形式は #1868 の診断のまま（あの実装は生きている）。
+            ("アンケート", None),
+            ("写真.jpg", None),
+            ("フォルダー", None),
+            (
+                "近道",
+                Some(ItemSubkind::GoogleNative(GoogleNativeKind::Spreadsheet))
+            ),
+        ]
+    );
 }

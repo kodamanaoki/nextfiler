@@ -35,6 +35,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::VirtualEntry;
 use crate::domain::error::AppError;
+use crate::domain::file_system::ItemSubkind;
 use crate::domain::{FileSystem, FileType, VecSink};
 
 /// 収集の状態。`Failed` は失敗とキャンセルの両方を含む（どちらも「エントリは出せない」）。
@@ -49,12 +50,24 @@ enum EntryState {
 pub struct Collected {
     /// 記述子に載せるエントリ列（pre-order DFS で平坦化済み）。
     pub entries: Vec<VirtualEntry>,
-    /// **配下のリンクを省略した上位項目**の添字（`top` の index。昇順・重複なし。#1535）。
+    /// **外部 MOVE の完了で出所を消してはいけない上位項目**の添字（`top` の index。昇順・
+    /// 重複なし）。
     ///
-    /// この上位項目は「運びきっていない」ので、外部 MOVE の完了で出所を消してはいけない。
-    /// リンク自体は宛先に作られないため、消すとリンク先の実体が無傷でもリンクが黙って失われる
-    /// （`copy_one_item` が `skipped_descendant` で同じことを防いでいる）。
-    pub skipped_tops: Vec<usize>,
+    /// 名前が理由でなく**結論**なのは、理由が 2 つあって増えうるから。1 つの答えを 2 本の
+    /// リストで持つと、判定する側（[`deletable_move_sources`]）が片方を見落とす
+    /// ——`copy_one_item` が `skipped_descendant` と `converted` を最後に 1 か所で畳んで
+    /// いるのと同じ形に揃える。
+    ///
+    /// - **配下のリンクを省略した**（#1535）。リンク自体は宛先に作られないため、消すと
+    ///   リンク先の実体が無傷でもリンクが黙って失われる
+    /// - **変換して書き出した項目を含む**（#1874）。宛先の `.docx` は Drive のネイティブ文書と
+    ///   同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。消すと復元できない
+    ///   （application 側は `ItemOutcomeKind::Converted` で同じ不変条件を守っているが、
+    ///   **外部 D&D はそこを通らない**——削除の判断点が別なので、対で塞ぐ必要がある。
+    ///   PR#1884 レビュー P1）
+    ///
+    /// [`deletable_move_sources`]: super::deletable_move_sources
+    pub retained_tops: Vec<usize>,
 }
 
 /// 仮想エントリ列の共有ハンドル。収集済み（[`ready`](Self::ready)）か、背景スレッドで収集中
@@ -73,13 +86,24 @@ pub struct EntrySet {
 
 impl EntrySet {
     /// 収集済みのエントリ列から作る。フォルダーを含まない選択（＝往復が要らない）と、テスト用。
+    ///
+    /// **`retained_tops` を空で作らない**（#1874 / PR#1884 レビュー P1）。この経路はフォルダーを
+    /// 含まない選択専用で、エントリの並びがそのまま上位項目の並びになる——だから変換の有無を
+    /// ここで読める。空にすると、**ファイルだけを選んで外へドラッグしたときにだけ**
+    /// 出所の Google ドキュメントが消える、という経路依存の穴が残る
+    /// （[`collect_entries`] 側だけ直しても閉じない）。リンクの省略はこの経路では起こり得ない。
     pub fn ready(entries: Vec<VirtualEntry>) -> Arc<Self> {
         let top_len = entries.len();
+        let retained_tops = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.export.is_some())
+            .map(|(i, _)| i)
+            .collect();
         Arc::new(Self {
-            // 収集を伴わない＝リンクを省略しようがないので `skipped_tops` は空。
             state: Mutex::new(EntryState::Ready(Arc::new(Collected {
                 entries,
-                skipped_tops: Vec::new(),
+                retained_tops,
             }))),
             ready: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -238,30 +262,76 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone, Debug)]
 pub struct SourceItem {
     pub path: std::path::PathBuf,
-    /// ドラッグ内での相対表示名。上位項目は表示名そのもの、配下は `"親\\子"`。
-    pub rel_name: String,
+    /// ドラッグ内でのこの項目の**所在**。上位項目は空、配下は `"親"` / `"親\\子"`。
+    ///
+    /// **名前と別に持つ**のは、変換して書き出す項目（#1874）で名前だけが変わるため。
+    /// 相対表示名を 1 本の文字列で持つと、末尾の名前を差し替えるのに「相対名は名前で
+    /// 終わっている」という**暗黙の前提**へ寄りかかることになる。
+    pub rel_dir: String,
+    /// ドラッグ内での表示名（所在を含まない）。
+    pub name: String,
     pub size: u64,
     pub file_type: FileType,
+    /// 変換して書き出す項目かの判定材料（#1874）。列挙が運んできた値をそのまま持つ。
+    pub subkind: Option<ItemSubkind>,
 }
 
 impl SourceItem {
-    /// 一覧モデル／列挙が返した [`FileItem`] と相対表示名から作る。
-    pub fn new(item: crate::domain::FileItem, rel_name: String) -> Self {
+    /// 一覧モデル／列挙が返した [`FileItem`] と、その項目の所在から作る。
+    pub fn new(item: crate::domain::FileItem, rel_dir: String) -> Self {
         Self {
             path: item.path,
-            rel_name,
+            rel_dir,
+            name: item.name,
             size: item.size,
             file_type: item.file_type,
+            subkind: item.subkind,
         }
     }
 
-    fn into_entry(self, is_dir: bool) -> VirtualEntry {
+    /// 記述子に載せる相対表示名（`"親\\子"`）。
+    fn rel_name_of(&self, name: &str) -> String {
+        if self.rel_dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{}", self.rel_dir, name)
+        }
+    }
+
+    /// 変換して書き出す項目なら**名前が変わり、サイズが分からなくなる**（#1874）。
+    ///
+    /// サイズを `None` にするのは、`export` の実バイト数が応答ヘッダーまで分からないため。
+    /// ここで一覧の値を載せると、記述子の `nFileSize` が桁違いの嘘になる（Drive の
+    /// ネイティブ形式では約 119 倍のずれ）。ドロップ先はその値で進捗や空き容量を見る。
+    /// 事前に確かめる形は採らない——選択 1 件ごとに `export` を撃つことになり、
+    /// ドラッグを始めた時点で全部ダウンロードするのと変わらない。
+    pub fn into_entry(self, fs: &dyn FileSystem, is_dir: bool) -> VirtualEntry {
+        let export = (!is_dir)
+            .then(|| fs.as_exportable())
+            .flatten()
+            .and_then(|e| e.export_plan(&self.name, self.subkind));
+        let rel_name = match &export {
+            Some(plan) => self.rel_name_of(&plan.file_name),
+            None => self.rel_name_of(&self.name),
+        };
         VirtualEntry {
             path: self.path,
-            rel_name: self.rel_name,
-            size: self.size,
+            rel_name,
+            size: match export {
+                Some(_) => None,
+                None => Some(self.size),
+            },
             is_dir,
+            export,
         }
+    }
+}
+
+/// 「この上位項目の出所は消せない」を記録する。理由は問わず**同じ 1 本**へ入れる
+/// （[`Collected::retained_tops`] の説明を参照）。重複は入れない。
+fn retain_top(retained: &mut Vec<usize>, top_index: usize) {
+    if !retained.contains(&top_index) {
+        retained.push(top_index);
     }
 }
 
@@ -307,14 +377,15 @@ fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppE
 /// **配下のリンク（reparse point / `Symlink`）には降りない**（#1535）。降りないのは配下だけで、
 /// `top` は 1 段降りる——利用者がリンクそのものを選んで掴んだケースを壊さないため。`top` から
 /// 1 段降りた先の子は再びこのガードを通るので、祖先を指すジャンクションを `top` に与えても
-/// 有限で終わる。省略したリンクを抱えた上位項目は [`Collected::skipped_tops`] に載せて返す。
+/// 有限で終わる。省略したリンクを抱えた上位項目と、変換して書き出す項目を含む上位項目は
+/// [`Collected::retained_tops`] に載せて返す（#1535 / #1874）。
 pub fn collect_entries(
     fs: &dyn FileSystem,
     top: &[SourceItem],
     cancel: &AtomicBool,
 ) -> Result<Collected, AppError> {
     let mut out = Vec::with_capacity(top.len());
-    let mut skipped_tops: Vec<usize> = Vec::new();
+    let mut retained_tops: Vec<usize> = Vec::new();
     // pop 順を top の順序に合わせるため逆順に積む。
     let mut stack: Vec<Pending> = top
         .iter()
@@ -334,13 +405,20 @@ pub fn collect_entries(
             return Err(AppError::OperationCancelled);
         }
         if !resolve_kind(fs, &mut item)? {
-            out.push(item.into_entry(false));
+            let entry = item.into_entry(fs, false);
+            if entry.export.is_some() {
+                retain_top(&mut retained_tops, top_index);
+            }
+            // 変換して書き出す項目を含む上位項目は、外部 MOVE で出所を消してはいけない
+            // （#1874）。上位項目そのものが変換対象のときも、その配下に混ざっているときも
+            // 同じ添字がここへ来る。
+            out.push(entry);
             continue;
         }
         // ディレクトリは先に記述子を出してから配下を積む（ドロップ先がディレクトリを先に作る）。
         let dir_path = item.path.clone();
-        let dir_rel = item.rel_name.clone();
-        out.push(item.into_entry(true));
+        let dir_rel = item.rel_name_of(&item.name);
+        out.push(item.into_entry(fs, true));
 
         let mut sink = VecSink::default();
         fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
@@ -380,24 +458,21 @@ pub fn collect_entries(
             // その上位項目が削除され、宛先に作られていないリンクが黙って失われる
             // （`post_move_delete_if_needed` が読む。`copy_one_item` の `skipped_descendant` と同じ）。
             if child.file_type == FileType::Symlink || child.is_reparse_point() {
-                if !skipped_tops.contains(&top_index) {
-                    skipped_tops.push(top_index);
-                }
+                retain_top(&mut retained_tops, top_index);
                 continue;
             }
-            let rel_name = format!("{dir_rel}\\{}", child.name);
             stack.push(Pending {
-                item: SourceItem::new(child, rel_name),
+                item: SourceItem::new(child, dir_rel.clone()),
                 top_index,
             });
         }
         // 積んだぶんだけ反転して、pop 順を列挙順に戻す。
         stack[base..].reverse();
     }
-    skipped_tops.sort_unstable();
+    retained_tops.sort_unstable();
     Ok(Collected {
         entries: out,
-        skipped_tops,
+        retained_tops,
     })
 }
 
@@ -529,27 +604,33 @@ mod tests {
     fn dir(name: &str, path: &str) -> SourceItem {
         SourceItem {
             path: PathBuf::from(path),
-            rel_name: name.to_string(),
+            rel_dir: String::new(),
+            name: name.to_string(),
             size: 0,
             file_type: FileType::Directory,
+            subkind: None,
         }
     }
 
     fn file(name: &str, path: &str, size: u64) -> SourceItem {
         SourceItem {
             path: PathBuf::from(path),
-            rel_name: name.to_string(),
+            rel_dir: String::new(),
+            name: name.to_string(),
             size,
             file_type: FileType::File,
+            subkind: None,
         }
     }
 
     fn link(name: &str, path: &str, size: u64) -> SourceItem {
         SourceItem {
             path: PathBuf::from(path),
-            rel_name: name.to_string(),
+            rel_dir: String::new(),
+            name: name.to_string(),
             size,
             file_type: FileType::Symlink,
+            subkind: None,
         }
     }
 
@@ -595,7 +676,11 @@ mod tests {
             vec!["d", "d\\sub", "d\\sub\\deep.bin", "d\\f.txt"],
             "ディレクトリ記述子は配下より先"
         );
-        assert_eq!(out.entries[2].size, 3, "サイズは列挙結果をそのまま使う");
+        assert_eq!(
+            out.entries[2].size,
+            Some(3),
+            "サイズは列挙結果をそのまま使う"
+        );
         assert!(out.entries[1].is_dir);
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
@@ -687,7 +772,7 @@ mod tests {
         )
         .unwrap();
         assert!(!out.entries[0].is_dir);
-        assert_eq!(out.entries[0].size, 4096);
+        assert_eq!(out.entries[0].size, Some(4096));
     }
 
     /// 列挙が失敗したら収集全体が失敗する（部分的な記述子を外部へ渡さない）。
@@ -723,8 +808,9 @@ mod tests {
         let set = EntrySet::ready(vec![VirtualEntry {
             path: PathBuf::from("x://a.txt"),
             rel_name: "a.txt".to_string(),
-            size: 1,
+            size: Some(1),
             is_dir: false,
+            export: None,
         }]);
         assert!(!set.is_pending());
         assert!(!set.is_empty());
@@ -770,5 +856,174 @@ mod tests {
         let set = EntrySet::spawn(fs, vec![dir("d", "x://missing")], None);
         assert!(set.wait().is_none());
         assert!(!set.is_pending());
+    }
+
+    // ─── 変換して書き出す項目（#1874）────────────────────────────────────────
+
+    use crate::domain::file_system::{ExportPlan, ExportableFileSystem};
+    use crate::domain::google_export::GoogleNativeKind;
+
+    /// 列挙が返す子 1 件: `(名前, 種別, サイズ, 細分種別)`。
+    type Child = (&'static str, FileType, u64, Option<ItemSubkind>);
+
+    /// Google Drive 相当の出所。ネイティブ形式には細分種別を載せ、変換の計画を返す。
+    struct DriveFs {
+        /// `(パス, その直下の子)`。
+        tree: Vec<(&'static str, Vec<Child>)>,
+    }
+
+    impl FileSystem for DriveFs {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn ListingSink,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            let key = path.to_string_lossy().to_string();
+            let Some((_, children)) = self.tree.iter().find(|(p, _)| *p == key) else {
+                return Err(AppError::PathNotFound(key));
+            };
+            let items = children
+                .iter()
+                .map(|(name, file_type, size, subkind)| {
+                    FileItem::new(
+                        (*name).to_string(),
+                        PathBuf::from(format!("{key}/{name}")),
+                        *file_type,
+                        *size,
+                        None,
+                        0,
+                    )
+                    .with_subkind(*subkind)
+                })
+                .collect();
+            sink.push_batch(items);
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            panic!("#1521: 種別の決まっている項目に stat を撃っている: {path:?}")
+        }
+        fn as_exportable(&self) -> Option<&dyn ExportableFileSystem> {
+            Some(self)
+        }
+    }
+
+    impl ExportableFileSystem for DriveFs {
+        fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
+            match subkind {
+                Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name)),
+                _ => None,
+            }
+        }
+        fn open_export(
+            &self,
+            _path: &Path,
+            _plan: &ExportPlan,
+        ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
+            unreachable!("記述子の収集では本体を開かない")
+        }
+    }
+
+    fn native(name: &'static str, kind: GoogleNativeKind) -> SourceItem {
+        SourceItem {
+            path: PathBuf::from(format!("gdrive://{name}")),
+            rel_dir: String::new(),
+            name: name.to_string(),
+            // 一覧の `size` は本体バイトの量ではない（#1874）。記述子へ持ち込んではいけない。
+            size: 25_403,
+            file_type: FileType::File,
+            subkind: Some(ItemSubkind::GoogleNative(kind)),
+        }
+    }
+
+    /// **記述子は書き出し後の名前を名乗り、サイズは「不明」になる**（#1874）。
+    ///
+    /// 名前が変わらないと、Explorer は拡張子の無いファイルを作って開けなくなる。サイズを
+    /// 一覧の値のまま名乗ると、実バイト数と約 119 倍ずれた総量をドロップ先へ渡すことになる。
+    #[test]
+    fn a_native_item_is_advertised_under_its_exported_name_with_an_unknown_size() {
+        let fs = DriveFs { tree: Vec::new() };
+        let top = vec![native("メモ", GoogleNativeKind::Document)];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["メモ.docx"]);
+        assert_eq!(
+            out.entries[0].size, None,
+            "一覧の size を記述子へ持ち込まないこと"
+        );
+        assert_eq!(
+            out.entries[0].export.as_ref().map(|p| p.mime_type),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            "本体を要求されたときに使う形式を、記述子と同じ判断から持ち回ること"
+        );
+    }
+
+    /// **配下でも所在はそのままに、名前だけが変わる**（#1874）。
+    ///
+    /// 相対表示名を 1 本の文字列で持って末尾を差し替える形だと、`d\メモ` の `メモ` を探す
+    /// ことになり、所在に同じ綴りが現れたときに壊れる。所在と名前を分けて持つ形が
+    /// 保たれていることを、ここで押さえる。
+    #[test]
+    fn a_native_child_keeps_its_location_and_changes_only_its_name() {
+        let fs = DriveFs {
+            tree: vec![(
+                "gdrive://d",
+                vec![
+                    (
+                        "メモ",
+                        FileType::File,
+                        25_403,
+                        Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
+                    ),
+                    ("写真.jpg", FileType::File, 12, None),
+                ],
+            )],
+        };
+        let top = vec![SourceItem {
+            path: PathBuf::from("gdrive://d"),
+            rel_dir: String::new(),
+            name: "d".to_string(),
+            size: 0,
+            file_type: FileType::Directory,
+            subkind: None,
+        }];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["d", "d\\メモ.docx", "d\\写真.jpg"]);
+        assert_eq!(
+            out.entries[2].size,
+            Some(12),
+            "そのまま運ぶ項目のサイズは名乗ったままであること"
+        );
+    }
+
+    /// **フォルダーは変換の対象にならない**（#1874）。
+    ///
+    /// 細分種別がフォルダーへ載ることは無いが、`export_plan` をディレクトリにも撃つ実装だと、
+    /// 将来 FS 側が種別を載せた瞬間にフォルダー名へ拡張子が生える。
+    #[test]
+    fn a_directory_is_never_converted() {
+        let fs = DriveFs {
+            tree: vec![("gdrive://d", Vec::new())],
+        };
+        let top = vec![SourceItem {
+            path: PathBuf::from("gdrive://d"),
+            rel_dir: String::new(),
+            name: "d".to_string(),
+            size: 0,
+            file_type: FileType::Directory,
+            // FS が誤って載せた場合を模す。
+            subkind: Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
+        }];
+        let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(names(&out), vec!["d"], "フォルダー名に拡張子を足さないこと");
+        assert!(out.entries[0].export.is_none());
     }
 }

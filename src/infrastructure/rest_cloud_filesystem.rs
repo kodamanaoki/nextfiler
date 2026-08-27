@@ -24,9 +24,9 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
-    NativeCopyOutcome, ProgressInfo, SearchableFileSystem, TimestampSupport, TransferDest,
-    TrashedItem, WritableFileSystem,
+    ByteProgressScope, DeleteOutcome, ExportPlan, ExportableFileSystem, FileItem, FileSystem,
+    FileType, ItemSubkind, ListingSink, NameEquivalence, NativeCopyOutcome, ProgressInfo,
+    SearchableFileSystem, TimestampSupport, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
@@ -325,6 +325,32 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         http: &CloudHttp<'_>,
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError>;
+
+    /// 変換して書き出す項目なら、その計画（#1874）。**そのまま運べる項目は `None`**。
+    ///
+    /// 既定は `None`（＝どの項目も変換しない）。実際に返すのは Google Drive だけで、
+    /// ネイティブ形式（`application/vnd.google-apps.*`）を `export` の形式と拡張子つきの
+    /// 名前へ写す。往復は足さない——材料は一覧／`get_item` が既に返した値だけ。
+    ///
+    /// **[`open_export`](Self::open_export) と対で実装すること。** 計画だけ返して開けない
+    /// provider は、宛先の名前を変えてから失敗する形になる（#1846 の「宣言と実装が割れる」の
+    /// 裏返し）。既定の `open_export` が `Err` を返すのはその取り違えを黙って通さないため。
+    fn export_plan(&self, _name: &str, _subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
+        None
+    }
+
+    /// [`export_plan`](Self::export_plan) が返した計画に沿って本体を開く（#1874）。
+    ///
+    /// 戻り値の `Option<u64>` は応答が名乗った実バイト数（`Content-Length`）。取れなければ
+    /// `None`——**一覧の `size` で埋めない**（Drive のネイティブ形式では桁が違う）。
+    fn open_export(
+        &self,
+        _http: &CloudHttp<'_>,
+        _path: &Path,
+        _plan: &ExportPlan,
+    ) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError> {
+        Err(AppError::Unsupported)
+    }
 
     /// アップロード用のライターを返す。
     fn open_write(
@@ -1376,6 +1402,17 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Some(self)
     }
 
+    /// 本体バイトを持たない項目の変換書き出しに対応する（#1874）。実際に変換するかは項目
+    /// ごとに provider の [`CloudProvider::export_plan`] が決め、Dropbox / Box は常に `None`
+    /// を返す（＝どの項目もそのまま運ぶ）。
+    ///
+    /// 能力の宣言を provider ごとに分けないのは、**同じ答えを返す 2 つ目の綴りを作らない**
+    /// ため（#1842）。「この FS は変換しうるか」は「この項目の計画は在るか」を全項目について
+    /// 集めた答えでしかなく、後者が単一ソースになる。
+    fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
+        Some(self)
+    }
+
     /// サーバーサイド検索に対応する（#1301）。実際に引き受けるかは provider の
     /// [`CloudProvider::supports_search`] 次第で、偽なら呼び出し元は再帰走査へ落ちる。
     fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
@@ -1401,6 +1438,27 @@ impl<P: CloudProvider> crate::domain::file_system::WebOpenableFileSystem
 {
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         self.provider.browser_url(self, path)
+    }
+}
+
+// ─── ExportableFileSystem トレイト実装（#1874）────────────────────────────
+
+impl<P: CloudProvider> ExportableFileSystem for RestCloudFileSystem<P> {
+    /// 往復を伴わない純粋な写像。トークンも取らない——`export_plan` は
+    /// `copy_one_item` がファイル 1 件ごとに呼ぶので、ここで認証を触ると**変換の対象で
+    /// ないファイルにも**その分の待ちが乗る。
+    fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
+        self.provider.export_plan(name, subkind)
+    }
+
+    fn open_export(
+        &self,
+        path: &Path,
+        plan: &ExportPlan,
+    ) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError> {
+        let token = self.get_token()?;
+        let http = self.http(&token);
+        self.provider.open_export(&http, path, plan)
     }
 }
 

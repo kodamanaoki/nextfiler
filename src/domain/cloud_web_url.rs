@@ -55,11 +55,14 @@ impl BoxItemKind {
     ///
     /// `subkind` は列挙が運んでくる値で、Box 以外の FS と、種別を知り得ない経路
     /// （ツリーのノード＝常にフォルダー）では `None`。
+    /// **Box 以外の細分種別は `is_dir` で決める。** Google のネイティブ形式（#1874）は
+    /// Drive にしか無く、ここへ届く経路が無い——ただし `_ =>` で丸めずに名指しで倒すのは、
+    /// 次に細分種別が増えたときコンパイラに「Box の URL 経路をどうするか」を問わせるため。
     pub fn from_item(is_dir: bool, subkind: Option<ItemSubkind>) -> Self {
         match subkind {
             Some(ItemSubkind::Bookmark) => Self::WebLink,
-            None if is_dir => Self::Folder,
-            None => Self::File,
+            Some(ItemSubkind::GoogleNative(_)) | None if is_dir => Self::Folder,
+            Some(ItemSubkind::GoogleNative(_)) | None => Self::File,
         }
     }
 

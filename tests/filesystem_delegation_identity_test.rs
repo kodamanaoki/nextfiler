@@ -2,7 +2,7 @@
 //!
 //! `is_same_filesystem` はインスタンス同一性（`std::ptr::eq`）で答える。別アカウントの
 //! サーバーサイド copy を防ぐための意図的な規約だが、`as_writable` / `as_shell_actionable` /
-//! `as_web_openable` を**別の FS インスタンスへ丸ごと転送する**ラッパー——検索結果の
+//! `as_web_openable` / `as_exportable` を**別の FS インスタンスへ丸ごと転送する**ラッパー——検索結果の
 //! `SearchFileSystem`——にとっては、読み書きも OS シェル操作も実際に行うのは基底 FS である。
 //! それでもラッパー自身の番地で答えていたため、基底がまったく同じローカル FS でも常に
 //! 「別の FS」になり、冗長（no-op）ガード・自己/子孫への move 拒否・D&D の既定 move・
@@ -37,7 +37,12 @@ const SRC_DIR: &str = "src";
 ///
 /// `as_compressible` は入れない。`SearchFileSystem` はこれを**わざと委譲していない**
 /// （圧縮の宛先既定が検索 URL になり実体を持たないため）ので、委譲の有無の判別材料にならない。
-const DELEGATED_CAPABILITIES: [&str; 3] = ["as_writable", "as_shell_actionable", "as_web_openable"];
+const DELEGATED_CAPABILITIES: [&str; 4] = [
+    "as_writable",
+    "as_shell_actionable",
+    "as_web_openable",
+    "as_exportable",
+];
 
 /// 委譲ラッパーが基底を名乗るためのフック（`FileSystem::delegation_base`）。
 const IDENTITY_HOOK: &str = "delegation_base";
