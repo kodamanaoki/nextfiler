@@ -68,9 +68,16 @@ const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
 /// 書き出し形式の説明ラベル（96 DPI 基準）。認証情報の入力欄の下から始める。
-const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, 460, 36);
+///
+/// **3 行ぶんの高さを取る。** `STATIC` は折り返すが（#967）はみ出した行は描かれないので、
+/// 足りないと説明の末尾——CSV / TSV が先頭のシートだけになる、という**選ぶ前に知りたい
+/// ただし書き**——が黙って消える。余った高さは空白になるだけで害が無い（クラウド全般の
+/// 説明が 2 行に 56px を取っているのと同じ考え方）。
+const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, 460, 66);
 /// 形式 1 行ぶんの y 座標（96 DPI 基準）。ドキュメント / スプレッドシート / スライド / 図形描画。
-const EXPORT_ROW_Y: [i32; 4] = [242, 274, 306, 338];
+///
+/// 最後の行の閉じたコンボの下端（368 + 24）は、OK / キャンセルの帯（446）の手前で収まる。
+const EXPORT_ROW_Y: [i32; 4] = [272, 304, 336, 368];
 /// ラベルの矩形（x, 幅, 高さ）。y は [`EXPORT_ROW_Y`]。
 const EXPORT_LABEL: (i32, i32, i32) = (16, 190, 20);
 /// コンボの矩形（x, 幅, 高さ）。**高さにはドロップダウンぶんを含める**（`CBS_DROPDOWNLIST`
@@ -95,9 +102,10 @@ pub struct GoogleDrivePanel {
 /// 保存済みの綴りから、コンボの初期選択 index を決める。
 ///
 /// **未知・未設定は既定の位置へ倒れる**（解決は `from_config_key` が単独で持つ）。
-/// `write_to_config` から呼べる形（HWND を要求しない）にしてあるのは、丸め方をテスト側へ
-/// 書き写すと**実装の倒し方を外しても書き写しのほうが緑を出し続ける**ため（#1374 の
-/// `clamp_timeout` で実際に素通りした）。
+///
+/// `create` の中へ直接書かず関数へ出してあるのは、あちらが HWND を要求してテストから
+/// 呼べないため。中に置いたままだと倒し方をテスト側へ書き写すことになり、**実装の倒し方を
+/// 外しても書き写しのほうが緑を出し続ける**（#1374 の `clamp_timeout` で実際に素通りした）。
 fn format_index<F: ExportFormatChoice>(saved: Option<&str>) -> usize {
     let resolved = F::from_config_key(saved.unwrap_or_default());
     F::all().iter().position(|f| *f == resolved).unwrap_or(0)
