@@ -424,10 +424,17 @@ GET /files/{id}/export?mimeType={書き出す形式}
 `Content-Length` は本文のバイト数と必ず一致する（`reqwest` の feature に `gzip` / `brotli` /
 `deflate` が無く透過解凍が起きない）。名乗らない応答では「不明」を渡し、**推測した値で埋めない**。
 
-**変換した項目は `CopiedPartial` として返す**（`copy_one_item`）。書き出した `.docx` は Drive の
-ネイティブ文書と同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。`Copied` を返すと
-`MoveJob` が出所を削除し、それらは復元できない。`CopiedPartial` は既に「Move で出所を消しては
-ならない」を意味する結果（競合スキップ #801 / 降りなかった reparse point #1516 と同じ扱い）。
+**変換した項目は `ItemOutcomeKind::Converted` として返す**（`copy_one_item`）。書き出した `.docx` は
+Drive のネイティブ文書と同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。`Copied` を
+返すと `MoveJob` が出所を削除し、それらは復元できない（Drive の削除はごみ箱を経由しない）。
+
+**`CopiedPartial` には畳まない**（PR#1884 レビュー P2）。あちらは Move の出所削除を抑えると同時に
+**宛先を Undo の記録から落とす**ので、安全に取り消せる Copy まで取り消せなくなる。抑止したいのは
+前者だけ。運び残しと変換が混ざった木は `CopiedPartial`（制約の強いほうが勝つ）。
+
+**外部 D&D の MOVE は `ItemOutcome` を通らない**ので、`presentation` 側の
+`Collected::retained_tops` にも同じ項目を載せる（PR#1884 レビュー P1）。削除の判断点が 2 つある
+以上、対で塞がないと**外へドラッグしたときだけ**出所の Google ドキュメントが消える。
 
 **ショートカット**（#1869）は自分の id で `export` できない。種別は `effective_mime` 経由で計画に
 反映済み（＝形式と名前は正しい）なので、**失敗したときだけ**参照先の id で 1 回引き直す。同じ

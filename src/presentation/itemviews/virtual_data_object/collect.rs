@@ -50,12 +50,24 @@ enum EntryState {
 pub struct Collected {
     /// 記述子に載せるエントリ列（pre-order DFS で平坦化済み）。
     pub entries: Vec<VirtualEntry>,
-    /// **配下のリンクを省略した上位項目**の添字（`top` の index。昇順・重複なし。#1535）。
+    /// **外部 MOVE の完了で出所を消してはいけない上位項目**の添字（`top` の index。昇順・
+    /// 重複なし）。
     ///
-    /// この上位項目は「運びきっていない」ので、外部 MOVE の完了で出所を消してはいけない。
-    /// リンク自体は宛先に作られないため、消すとリンク先の実体が無傷でもリンクが黙って失われる
-    /// （`copy_one_item` が `skipped_descendant` で同じことを防いでいる）。
-    pub skipped_tops: Vec<usize>,
+    /// 名前が理由でなく**結論**なのは、理由が 2 つあって増えうるから。1 つの答えを 2 本の
+    /// リストで持つと、判定する側（[`deletable_move_sources`]）が片方を見落とす
+    /// ——`copy_one_item` が `skipped_descendant` と `converted` を最後に 1 か所で畳んで
+    /// いるのと同じ形に揃える。
+    ///
+    /// - **配下のリンクを省略した**（#1535）。リンク自体は宛先に作られないため、消すと
+    ///   リンク先の実体が無傷でもリンクが黙って失われる
+    /// - **変換して書き出した項目を含む**（#1874）。宛先の `.docx` は Drive のネイティブ文書と
+    ///   同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。消すと復元できない
+    ///   （application 側は `ItemOutcomeKind::Converted` で同じ不変条件を守っているが、
+    ///   **外部 D&D はそこを通らない**——削除の判断点が別なので、対で塞ぐ必要がある。
+    ///   PR#1884 レビュー P1）
+    ///
+    /// [`deletable_move_sources`]: super::deletable_move_sources
+    pub retained_tops: Vec<usize>,
 }
 
 /// 仮想エントリ列の共有ハンドル。収集済み（[`ready`](Self::ready)）か、背景スレッドで収集中
@@ -74,13 +86,24 @@ pub struct EntrySet {
 
 impl EntrySet {
     /// 収集済みのエントリ列から作る。フォルダーを含まない選択（＝往復が要らない）と、テスト用。
+    ///
+    /// **`retained_tops` を空で作らない**（#1874 / PR#1884 レビュー P1）。この経路はフォルダーを
+    /// 含まない選択専用で、エントリの並びがそのまま上位項目の並びになる——だから変換の有無を
+    /// ここで読める。空にすると、**ファイルだけを選んで外へドラッグしたときにだけ**
+    /// 出所の Google ドキュメントが消える、という経路依存の穴が残る
+    /// （[`collect_entries`] 側だけ直しても閉じない）。リンクの省略はこの経路では起こり得ない。
     pub fn ready(entries: Vec<VirtualEntry>) -> Arc<Self> {
         let top_len = entries.len();
+        let retained_tops = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.export.is_some())
+            .map(|(i, _)| i)
+            .collect();
         Arc::new(Self {
-            // 収集を伴わない＝リンクを省略しようがないので `skipped_tops` は空。
             state: Mutex::new(EntryState::Ready(Arc::new(Collected {
                 entries,
-                skipped_tops: Vec::new(),
+                retained_tops,
             }))),
             ready: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -304,6 +327,14 @@ impl SourceItem {
     }
 }
 
+/// 「この上位項目の出所は消せない」を記録する。理由は問わず**同じ 1 本**へ入れる
+/// （[`Collected::retained_tops`] の説明を参照）。重複は入れない。
+fn retain_top(retained: &mut Vec<usize>, top_index: usize) {
+    if !retained.contains(&top_index) {
+        retained.push(top_index);
+    }
+}
+
 /// 走査スタックの 1 要素。`top_index` は**どの上位項目から降りてきたか**（`top` の添字）で、
 /// 省略したリンクを上位項目へ帰属させるために持ち回る（#1535）。
 struct Pending {
@@ -346,14 +377,15 @@ fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppE
 /// **配下のリンク（reparse point / `Symlink`）には降りない**（#1535）。降りないのは配下だけで、
 /// `top` は 1 段降りる——利用者がリンクそのものを選んで掴んだケースを壊さないため。`top` から
 /// 1 段降りた先の子は再びこのガードを通るので、祖先を指すジャンクションを `top` に与えても
-/// 有限で終わる。省略したリンクを抱えた上位項目は [`Collected::skipped_tops`] に載せて返す。
+/// 有限で終わる。省略したリンクを抱えた上位項目と、変換して書き出す項目を含む上位項目は
+/// [`Collected::retained_tops`] に載せて返す（#1535 / #1874）。
 pub fn collect_entries(
     fs: &dyn FileSystem,
     top: &[SourceItem],
     cancel: &AtomicBool,
 ) -> Result<Collected, AppError> {
     let mut out = Vec::with_capacity(top.len());
-    let mut skipped_tops: Vec<usize> = Vec::new();
+    let mut retained_tops: Vec<usize> = Vec::new();
     // pop 順を top の順序に合わせるため逆順に積む。
     let mut stack: Vec<Pending> = top
         .iter()
@@ -373,7 +405,14 @@ pub fn collect_entries(
             return Err(AppError::OperationCancelled);
         }
         if !resolve_kind(fs, &mut item)? {
-            out.push(item.into_entry(fs, false));
+            let entry = item.into_entry(fs, false);
+            if entry.export.is_some() {
+                retain_top(&mut retained_tops, top_index);
+            }
+            // 変換して書き出す項目を含む上位項目は、外部 MOVE で出所を消してはいけない
+            // （#1874）。上位項目そのものが変換対象のときも、その配下に混ざっているときも
+            // 同じ添字がここへ来る。
+            out.push(entry);
             continue;
         }
         // ディレクトリは先に記述子を出してから配下を積む（ドロップ先がディレクトリを先に作る）。
@@ -419,9 +458,7 @@ pub fn collect_entries(
             // その上位項目が削除され、宛先に作られていないリンクが黙って失われる
             // （`post_move_delete_if_needed` が読む。`copy_one_item` の `skipped_descendant` と同じ）。
             if child.file_type == FileType::Symlink || child.is_reparse_point() {
-                if !skipped_tops.contains(&top_index) {
-                    skipped_tops.push(top_index);
-                }
+                retain_top(&mut retained_tops, top_index);
                 continue;
             }
             stack.push(Pending {
@@ -432,10 +469,10 @@ pub fn collect_entries(
         // 積んだぶんだけ反転して、pop 順を列挙順に戻す。
         stack[base..].reverse();
     }
-    skipped_tops.sort_unstable();
+    retained_tops.sort_unstable();
     Ok(Collected {
         entries: out,
-        skipped_tops,
+        retained_tops,
     })
 }
 

@@ -393,21 +393,167 @@ fn keep_both_numbers_the_exported_name_before_its_extension() {
     );
 }
 
-/// **変換した項目は「運びきっていない」＝ Move が出所を消さない**（#1874）。
+/// **変換した項目は `Converted`＝ Move が出所を消さない**（#1874）。
 ///
 /// 書き出した `.docx` は Drive のネイティブ文書と同一物ではない（コメント・変更履歴・
-/// 共同編集の状態が落ちる）。`Copied` を返すと `MoveJob` が出所を削除し、それらは
-/// 復元できない。`CopiedPartial` は既に「Move で消してはならない」を意味する結果で、
-/// 競合スキップ（#801）と降りなかった reparse point（#1516）が同じ扱いになっている。
+/// 共同編集の状態が落ちる）。`Copied` を返すと `MoveJob` が出所を削除し、それらは復元できない。
+///
+/// **`CopiedPartial` に畳まない**（PR#1884 レビュー P2）。あちらは Move の出所削除を抑えると
+/// 同時に **Undo の記録からも宛先を落とす**ので、安全に取り消せる Copy まで取り消せなくなる。
+/// 抑止したいのは前者だけなので、結果の種別を分ける。
 #[test]
-fn a_converted_item_is_reported_as_partial_so_move_keeps_the_source() {
+fn a_converted_item_is_reported_as_converted_so_move_keeps_the_source() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
     let run = run_copy(drive_with_a_document(), dest, OverwriteChoice::Overwrite);
 
+    match &run.outcomes[0].kind {
+        ItemOutcomeKind::Converted { dest } => assert_eq!(
+            dest,
+            &PathBuf::from("C:\\dest\\メモ.docx"),
+            "宛先は書き出したファイル（Undo がこれを消せる）"
+        ),
+        other => panic!("変換した項目は Converted であること; got: {other:?}"),
+    }
+}
+
+/// **変換した項目の宛先は Undo の記録に残る**（PR#1884 レビュー P2）。
+///
+/// 上の `Converted` を `CopiedPartial` に畳んでいた頃、`TransferUndoAccumulator::add_streaming`
+/// は `CopiedPartial` の `dest` を捨てて `clean = false` にしていた。結果、**正常に作られた
+/// `.docx` が Copy の Undo から落ちて**、Issue が考慮対象に挙げた「コピーの取り消し＝変換結果の
+/// 削除」ができなくなっていた。抑止したいのは Move の出所削除だけで、Copy の取り消しではない。
+#[test]
+fn a_converted_copy_is_still_recorded_for_undo() {
+    use crate::application::job_manager::ItemOutcome;
+
+    let converted = ItemOutcome {
+        src: PathBuf::from("gdrive://DOC"),
+        kind: ItemOutcomeKind::Converted {
+            dest: PathBuf::from("C:\\dest\\メモ.docx"),
+        },
+    };
+    let (items, clean) = super::super::jobs::undo_accumulation_for_test(&[converted]);
+    assert_eq!(
+        items,
+        vec![(
+            PathBuf::from("gdrive://DOC"),
+            PathBuf::from("C:\\dest\\メモ.docx")
+        )],
+        "作った `.docx` を Undo が消せるよう宛先を記録すること"
+    );
     assert!(
-        matches!(run.outcomes[0].kind, ItemOutcomeKind::CopiedPartial { .. }),
-        "変換した項目は CopiedPartial であること; got: {:?}",
-        run.outcomes[0].kind
+        clean,
+        "変換したコピーは運び残しが無い＝可逆。ここで clean を落とすと Undo 対象外になる"
+    );
+}
+
+/// **Move は変換した項目の出所を削除しない**（#1874 / PR#1884 レビュー P1）。
+///
+/// 結果の種別を分けただけでは足りない——`MoveJob` が `Converted` を「消してよい」側へ
+/// 数えたらデータ損失になる。Drive の削除はごみ箱を経由しないので復元できない。
+///
+/// **そのまま運んだ項目は従来どおり消す**ことも同じテストで見る。片側だけだと
+/// 「全部消さない」実装（＝移動が移動でなくなる）が緑になる。
+#[test]
+fn move_deletes_only_the_sources_it_carried_as_is() {
+    use crate::application::job_manager::ItemOutcome;
+
+    let outcomes = vec![
+        ItemOutcome {
+            src: PathBuf::from("gdrive://DOC"),
+            kind: ItemOutcomeKind::Converted {
+                dest: PathBuf::from("C:\\dest\\メモ.docx"),
+            },
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://BIN"),
+            kind: ItemOutcomeKind::Copied {
+                dest: PathBuf::from("C:\\dest\\写真.jpg"),
+            },
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://DIR"),
+            kind: ItemOutcomeKind::CopiedPartial {
+                dest: PathBuf::from("C:\\dest\\フォルダー"),
+            },
+        },
+        ItemOutcome {
+            src: PathBuf::from("gdrive://SKIP"),
+            kind: ItemOutcomeKind::Skipped,
+        },
+    ];
+
+    assert_eq!(
+        super::super::jobs::sources_safe_to_delete_for_test(outcomes),
+        vec![PathBuf::from("gdrive://BIN")],
+        "変換した出所は消さない／そのまま運んだ出所は消す"
+    );
+}
+
+/// **運び残しと変換が混ざったら `CopiedPartial`**（PR#1884 レビュー P2）。
+///
+/// 変換だけを理由に `Converted` へ倒すと、競合スキップが残る木まで「全部運んだ」と記録される。
+/// 制約の強いほうが勝つ。
+#[test]
+fn a_skipped_descendant_outranks_a_conversion() {
+    let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DIR"]));
+    inner.mark_as_dir(PathBuf::from("gdrive://DIR"));
+    inner.set_item_name(PathBuf::from("gdrive://DIR"), "フォルダー");
+    inner.set_directory_listing(
+        PathBuf::from("gdrive://DIR"),
+        vec![
+            FileItem::new(
+                "メモ".to_string(),
+                PathBuf::from("gdrive://DOC"),
+                crate::domain::FileType::File,
+                LISTING_SIZE,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "写真.jpg".to_string(),
+                PathBuf::from("gdrive://BIN"),
+                crate::domain::FileType::File,
+                10,
+                None,
+                0,
+            ),
+        ],
+    );
+    inner.set_item_name(PathBuf::from("gdrive://DOC"), "メモ");
+    inner.set_item_name(PathBuf::from("gdrive://BIN"), "写真.jpg");
+    inner.set_read_data(PathBuf::from("gdrive://BIN"), b"jpeg".to_vec());
+    let src = Arc::new(DriveMockFs::new(inner).with_native(
+        "gdrive://DOC",
+        GoogleNativeKind::Document,
+        EXPORTED,
+    ));
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    // 宛先に `写真.jpg` が居る＝スキップを選ばせて運び残しを作る。
+    let dest = Arc::new(MockFileSystem::new(vec![
+        "C:\\dest",
+        "C:\\dest\\フォルダー",
+        "C:\\dest\\フォルダー\\写真.jpg",
+    ]));
+    let dest_fs: Arc<dyn FileSystem> = dest.clone();
+    let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (outcomes, result) = cross_fs_copy_items(
+        vec![PathBuf::from("gdrive://DIR")],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+        false,
+    );
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::CopiedPartial { .. }),
+        "運び残しがあるなら変換より優先して CopiedPartial であること; got: {:?}",
+        outcomes[0].kind
     );
 }
 

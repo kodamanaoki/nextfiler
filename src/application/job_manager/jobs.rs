@@ -90,7 +90,14 @@ impl TransferUndoAccumulator {
     fn add_streaming(&mut self, outcomes: &[ItemOutcome]) {
         for o in outcomes {
             match &o.kind {
-                ItemOutcomeKind::Copied { dest } => self.items.push((o.src.clone(), dest.clone())),
+                // 変換して書き出した項目（#1874）も**完全な転送として記録する**。宛先には
+                // 運ぶべきものが残らず作られており、Copy の取り消し（＝作った `.docx` を消す）は
+                // 何も失わない。Move で出所を消さないことは別の軸（`move_source_retained`）が
+                // 担う——ここで `clean` を落とすと、安全に取り消せるコピーまで Undo 対象外に
+                // なる（PR#1884 レビュー P2）。
+                ItemOutcomeKind::Copied { dest } | ItemOutcomeKind::Converted { dest } => {
+                    self.items.push((o.src.clone(), dest.clone()))
+                }
                 ItemOutcomeKind::CopiedPartial { .. }
                 | ItemOutcomeKind::Skipped
                 | ItemOutcomeKind::Failed => {
@@ -118,6 +125,53 @@ impl TransferUndoAccumulator {
             acl_snapshots: self.acl_snapshots,
         });
     }
+}
+
+/// Move が**出所を削除してよい**項目（#1516 / #1874）。
+///
+/// 完全コピー（`Copied`）だけが対象。他は 1 件ずつ理由が違うが、答えは同じ「消さない」:
+///
+/// - `CopiedPartial`: 配下にスキップが残る。消すと未コピー項目を失う
+/// - `Converted`: 書き出した `.docx` は Drive のネイティブ文書と**同一物ではない**。消すと
+///   コメント・変更履歴・共同編集の状態が復元できない（Drive の削除はごみ箱を経由しない）
+/// - `Skipped` / `Failed`: そもそも宛先に何も無い
+///
+/// **関数に切り出しているのは、この写像がジョブを 1 本組まないと観測できなかったから。**
+/// 種別を 1 つ足したときに「消してよい側」へ倒す間違いは、実アカウントのデータ損失に直結する
+/// のに、`MoveJob` の中に埋まっていると変異が素通りする（PR#1884 レビュー P1 の隣にあった穴）。
+/// 外部 D&D 側の同じ問い（`deletable_move_sources`）も独立した関数になっている。
+fn sources_safe_to_delete(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
+    outcomes
+        .into_iter()
+        .filter_map(|o| match o.kind {
+            ItemOutcomeKind::Copied { .. } => Some(o.src),
+            ItemOutcomeKind::Converted { .. }
+            | ItemOutcomeKind::CopiedPartial { .. }
+            | ItemOutcomeKind::Skipped
+            | ItemOutcomeKind::Failed => None,
+        })
+        .collect()
+}
+
+/// [`sources_safe_to_delete`] をテストから呼ぶ口（モジュール外からは見えないため）。
+#[cfg(test)]
+pub(super) fn sources_safe_to_delete_for_test(outcomes: Vec<ItemOutcome>) -> Vec<PathBuf> {
+    sources_safe_to_delete(outcomes)
+}
+
+/// `add_streaming` の結果（記録した `(出所, 宛先)` と `clean`）をテストから読む口。
+///
+/// [`TransferUndoAccumulator`] はジョブの内部状態で、外から観測できるのは `JobContext` へ
+/// 書き出した後だけ。**どの `ItemOutcomeKind` が Undo の記録に載るか**は結果へ直結する規則
+/// （PR#1884 レビュー P2 で、変換したコピーが黙って落ちていた）なので、ジョブ 1 本を組まずに
+/// この写像だけを固定できるようにしておく。
+#[cfg(test)]
+pub(super) fn undo_accumulation_for_test(
+    outcomes: &[ItemOutcome],
+) -> (Vec<(PathBuf, PathBuf)>, bool) {
+    let mut acc = TransferUndoAccumulator::new();
+    acc.add_streaming(outcomes);
+    (acc.items, acc.clean)
 }
 
 /// 転送後のアクセス権の調整を宛先 FS へ委ねる（#1583）。コピーと移動で同じ 1 本を通す。
@@ -1124,17 +1178,18 @@ impl FileJob for MoveJob {
 
                     undo.add_streaming(&outcomes);
 
-                    // 完全コピー（Copied）した項目のみ出所を削除する。CopiedPartial（配下に
-                    // スキップが残るディレクトリ）は削除すると未コピー項目を失うため除外する。
-                    let copied: Vec<PathBuf> = outcomes
-                        .into_iter()
-                        .filter_map(|o| match o.kind {
-                            ItemOutcomeKind::Copied { .. } => Some(o.src),
-                            ItemOutcomeKind::CopiedPartial { .. }
-                            | ItemOutcomeKind::Skipped
-                            | ItemOutcomeKind::Failed => None,
-                        })
-                        .collect();
+                    // 変換して書き出した項目が 1 つでもあれば、この Move は「宛先はできたが
+                    // 出所も残る」中間状態になる（#1874）。出所削除に失敗したときと同じ状態
+                    // なので同じ印を立て、可逆 Move の記録を抑える——さもないと Undo が
+                    // `.docx` を、まだ在る Google ドキュメントの上へ戻そうとする。
+                    if outcomes
+                        .iter()
+                        .any(|o| matches!(o.kind, ItemOutcomeKind::Converted { .. }))
+                    {
+                        undo.mark_move_source_retained();
+                    }
+
+                    let copied: Vec<PathBuf> = sources_safe_to_delete(outcomes);
 
                     let del_res = if copied.is_empty() {
                         Ok(())

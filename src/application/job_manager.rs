@@ -1559,6 +1559,21 @@ pub enum ItemOutcomeKind {
     /// ディレクトリは作成・複製したが、配下に競合スキップされた項目が残る部分コピー。
     /// 未コピー項目の消失を防ぐため、Move では出所を削除してはならない。
     CopiedPartial { dest: PathBuf },
+    /// **変換して書き出した**（#1874）。運び残しは無いが、宛先にあるのは出所と同一の物ではない
+    /// （Google ドキュメントを `.docx` にすると、コメント・変更履歴・共同編集の状態が落ちる）。
+    ///
+    /// **`CopiedPartial` と分けるのは、抑止したいものが 1 つだけだから**（PR#1884 レビュー P2）。
+    /// 畳んでしまうと 2 つの帰結が同時に効く:
+    ///
+    /// - Move が出所を削除しない ← **これは欲しい**（消すと復元できない）
+    /// - `dest` が Undo の記録（[`TransferUndoInfo::items`]）から落ちる ← **これは要らない**。
+    ///   Copy で作った `.docx` を消すだけの取り消しは安全で、落とすと Issue が挙げた
+    ///   「コピーの取り消し＝変換結果の削除」ができなくなる
+    ///
+    /// Move での「宛先はできたが出所も残る」中間状態は
+    /// [`TransferUndoInfo::move_source_retained`] が表す——出所削除に失敗したときと同じ状態な
+    /// ので、同じ印を立てて可逆 Move の記録だけを抑える。
+    Converted { dest: PathBuf },
     /// 競合により（トップレベル項目が）スキップされた。
     Skipped,
     /// 失敗した。
@@ -1988,8 +2003,13 @@ fn copy_one_item(
             .unwrap_or_default();
         join_child(dest_dir, &name)
     });
-    if skipped_descendant || converted {
+    // **運び残しが優先。** 変換した項目と競合スキップが同じ木に混ざったら、それは
+    // `CopiedPartial`——「運びきっていない」のほうが強い制約で、Undo の記録からも落とすべき
+    // （宛先の木が出所の木と対応していない）。
+    if skipped_descendant {
         Ok(ItemOutcomeKind::CopiedPartial { dest })
+    } else if converted {
+        Ok(ItemOutcomeKind::Converted { dest })
     } else {
         Ok(ItemOutcomeKind::Copied { dest })
     }

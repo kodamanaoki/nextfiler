@@ -369,7 +369,7 @@ struct VirtualFileDataObject {
 /// （#1274 で 3 度再発したのと同じ形）。
 ///
 /// `move_sources` は収集の入力 `top` と同じ並び（`drag_source_virtual_entries` が同一の `Vec` から
-/// 両方を作る）なので、[`Collected::skipped_tops`] の添字がそのまま対応する。
+/// 両方を作る）なので、[`Collected::retained_tops`] の添字がそのまま対応する。
 fn deletable_move_sources(
     entries: &EntrySet,
     move_sources: &[(PathBuf, String)],
@@ -380,7 +380,7 @@ fn deletable_move_sources(
     move_sources
         .iter()
         .enumerate()
-        .filter(|(i, _)| !collected.skipped_tops.contains(i))
+        .filter(|(i, _)| !collected.retained_tops.contains(i))
         .map(|(_, item)| item.clone())
         .collect()
 }
@@ -2000,6 +2000,104 @@ mod tests {
             deletable_move_sources(&set, &sources),
             vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
             "リンクを省略した top は消してよい対象に含めない"
+        );
+    }
+
+    /// **変換して書き出した top は外部 MOVE で消さない**（#1874 / PR#1884 レビュー P1）。
+    ///
+    /// application の `copy_one_item` は同じ不変条件を `ItemOutcomeKind::Converted` で守るが、
+    /// **外部 D&D はそこを通らない**——削除の判断点が別（`deletable_move_sources`）なので、
+    /// 対で塞がないと**外へドラッグしたときだけ**出所の Google ドキュメントが消える。
+    /// Drive の削除はごみ箱を経由しないので復元できない。
+    ///
+    /// ファイルだけの選択（`EntrySet::ready`）とフォルダー混じりの選択（`EntrySet::spawn`）で
+    /// **両方**見るのは、`ready` が `retained_tops` を空で作っていた形だと前者だけ穴が残るため。
+    #[test]
+    fn converted_tops_are_not_deleted_by_an_external_move() {
+        use crate::domain::file_system::ExportPlan;
+
+        let plan = ExportPlan {
+            file_name: "メモ.docx".to_string(),
+            mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        };
+        let sources = vec![
+            (PathBuf::from("gdrive://DOC"), "メモ".to_string()),
+            (PathBuf::from("gdrive://BIN"), "写真.jpg".to_string()),
+        ];
+
+        // ファイルのみの選択（往復ゼロの経路）。
+        let ready = EntrySet::ready(vec![
+            VirtualEntry {
+                path: PathBuf::from("gdrive://DOC"),
+                rel_name: "メモ.docx".into(),
+                size: None,
+                is_dir: false,
+                export: Some(plan),
+            },
+            VirtualEntry {
+                path: PathBuf::from("gdrive://BIN"),
+                rel_name: "写真.jpg".into(),
+                size: Some(10),
+                is_dir: false,
+                export: None,
+            },
+        ]);
+        assert_eq!(
+            deletable_move_sources(&ready, &sources),
+            vec![(PathBuf::from("gdrive://BIN"), "写真.jpg".to_string())],
+            "変換した top は消してよい対象に含めない（そのまま運んだ top は従来どおり含める）"
+        );
+
+        // 同期フォールバックの判定も同じ 1 本を通る。
+        assert_eq!(
+            sync_fallback_delete_targets(true, DROPEFFECT_MOVE.0, &ready, &sources),
+            vec![(PathBuf::from("gdrive://BIN"), "写真.jpg".to_string())],
+        );
+    }
+
+    /// **配下に変換対象を含むフォルダーも消さない**（#1874 / PR#1884 レビュー P1）。
+    ///
+    /// 上のテストは上位項目そのものが変換対象の形。フォルダーを外へドラッグすると、
+    /// 変換は**配下**で起きるので、収集の再帰が top へ帰属させないと同じ穴が残る。
+    #[test]
+    fn a_top_folder_holding_a_converted_child_is_not_deleted_either() {
+        use crate::domain::file_system::ItemSubkind;
+        use crate::domain::google_export::GoogleNativeKind;
+
+        let fs = MockFileSystem::new(vec!["gdrive://withdoc", "gdrive://clean"]).exportable();
+        fs.set_directory_listing(
+            PathBuf::from("gdrive://withdoc"),
+            vec![
+                crate::domain::FileItem::new(
+                    "メモ".to_string(),
+                    PathBuf::from("gdrive://DOC"),
+                    crate::domain::FileType::File,
+                    25_403,
+                    None,
+                    0,
+                )
+                .with_subkind(Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document))),
+            ],
+        );
+        fs.set_directory_listing(PathBuf::from("gdrive://clean"), Vec::new());
+        let set = EntrySet::spawn(
+            Arc::new(fs),
+            vec![
+                dir_source("gdrive://withdoc", "withdoc"),
+                dir_source("gdrive://clean", "clean"),
+            ],
+            None,
+        );
+        assert!(set.wait().is_some());
+        let sources = vec![
+            (PathBuf::from("gdrive://withdoc"), "withdoc".to_string()),
+            (PathBuf::from("gdrive://clean"), "clean".to_string()),
+        ];
+
+        assert_eq!(
+            deletable_move_sources(&set, &sources),
+            vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
+            "変換対象を配下に抱えた top は消してよい対象に含めない"
         );
     }
 
