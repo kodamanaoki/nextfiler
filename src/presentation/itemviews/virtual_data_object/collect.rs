@@ -35,6 +35,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::VirtualEntry;
 use crate::domain::error::AppError;
+use crate::domain::file_system::ItemSubkind;
 use crate::domain::{FileSystem, FileType, VecSink};
 
 /// 収集の状態。`Failed` は失敗とキャンセルの両方を含む（どちらも「エントリは出せない」）。
@@ -238,29 +239,67 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone, Debug)]
 pub struct SourceItem {
     pub path: std::path::PathBuf,
-    /// ドラッグ内での相対表示名。上位項目は表示名そのもの、配下は `"親\\子"`。
-    pub rel_name: String,
+    /// ドラッグ内でのこの項目の**所在**。上位項目は空、配下は `"親"` / `"親\\子"`。
+    ///
+    /// **名前と別に持つ**のは、変換して書き出す項目（#1874）で名前だけが変わるため。
+    /// 相対表示名を 1 本の文字列で持つと、末尾の名前を差し替えるのに「相対名は名前で
+    /// 終わっている」という**暗黙の前提**へ寄りかかることになる。
+    pub rel_dir: String,
+    /// ドラッグ内での表示名（所在を含まない）。
+    pub name: String,
     pub size: u64,
     pub file_type: FileType,
+    /// 変換して書き出す項目かの判定材料（#1874）。列挙が運んできた値をそのまま持つ。
+    pub subkind: Option<ItemSubkind>,
 }
 
 impl SourceItem {
-    /// 一覧モデル／列挙が返した [`FileItem`] と相対表示名から作る。
-    pub fn new(item: crate::domain::FileItem, rel_name: String) -> Self {
+    /// 一覧モデル／列挙が返した [`FileItem`] と、その項目の所在から作る。
+    pub fn new(item: crate::domain::FileItem, rel_dir: String) -> Self {
         Self {
             path: item.path,
-            rel_name,
+            rel_dir,
+            name: item.name,
             size: item.size,
             file_type: item.file_type,
+            subkind: item.subkind,
         }
     }
 
-    fn into_entry(self, is_dir: bool) -> VirtualEntry {
+    /// 記述子に載せる相対表示名（`"親\\子"`）。
+    fn rel_name_of(&self, name: &str) -> String {
+        if self.rel_dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{}", self.rel_dir, name)
+        }
+    }
+
+    /// 変換して書き出す項目なら**名前が変わり、サイズが分からなくなる**（#1874）。
+    ///
+    /// サイズを `None` にするのは、`export` の実バイト数が応答ヘッダーまで分からないため。
+    /// ここで一覧の値を載せると、記述子の `nFileSize` が桁違いの嘘になる（Drive の
+    /// ネイティブ形式では約 119 倍のずれ）。ドロップ先はその値で進捗や空き容量を見る。
+    /// 事前に確かめる形は採らない——選択 1 件ごとに `export` を撃つことになり、
+    /// ドラッグを始めた時点で全部ダウンロードするのと変わらない。
+    pub fn into_entry(self, fs: &dyn FileSystem, is_dir: bool) -> VirtualEntry {
+        let export = (!is_dir)
+            .then(|| fs.as_exportable())
+            .flatten()
+            .and_then(|e| e.export_plan(&self.name, self.subkind));
+        let rel_name = match &export {
+            Some(plan) => self.rel_name_of(&plan.file_name),
+            None => self.rel_name_of(&self.name),
+        };
         VirtualEntry {
             path: self.path,
-            rel_name: self.rel_name,
-            size: self.size,
+            rel_name,
+            size: match export {
+                Some(_) => None,
+                None => Some(self.size),
+            },
             is_dir,
+            export,
         }
     }
 }
@@ -334,13 +373,13 @@ pub fn collect_entries(
             return Err(AppError::OperationCancelled);
         }
         if !resolve_kind(fs, &mut item)? {
-            out.push(item.into_entry(false));
+            out.push(item.into_entry(fs, false));
             continue;
         }
         // ディレクトリは先に記述子を出してから配下を積む（ドロップ先がディレクトリを先に作る）。
         let dir_path = item.path.clone();
-        let dir_rel = item.rel_name.clone();
-        out.push(item.into_entry(true));
+        let dir_rel = item.rel_name_of(&item.name);
+        out.push(item.into_entry(fs, true));
 
         let mut sink = VecSink::default();
         fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
@@ -385,9 +424,8 @@ pub fn collect_entries(
                 }
                 continue;
             }
-            let rel_name = format!("{dir_rel}\\{}", child.name);
             stack.push(Pending {
-                item: SourceItem::new(child, rel_name),
+                item: SourceItem::new(child, dir_rel.clone()),
                 top_index,
             });
         }
@@ -529,27 +567,33 @@ mod tests {
     fn dir(name: &str, path: &str) -> SourceItem {
         SourceItem {
             path: PathBuf::from(path),
-            rel_name: name.to_string(),
+            rel_dir: String::new(),
+            name: name.to_string(),
             size: 0,
             file_type: FileType::Directory,
+            subkind: None,
         }
     }
 
     fn file(name: &str, path: &str, size: u64) -> SourceItem {
         SourceItem {
             path: PathBuf::from(path),
-            rel_name: name.to_string(),
+            rel_dir: String::new(),
+            name: name.to_string(),
             size,
             file_type: FileType::File,
+            subkind: None,
         }
     }
 
     fn link(name: &str, path: &str, size: u64) -> SourceItem {
         SourceItem {
             path: PathBuf::from(path),
-            rel_name: name.to_string(),
+            rel_dir: String::new(),
+            name: name.to_string(),
             size,
             file_type: FileType::Symlink,
+            subkind: None,
         }
     }
 
@@ -595,7 +639,7 @@ mod tests {
             vec!["d", "d\\sub", "d\\sub\\deep.bin", "d\\f.txt"],
             "ディレクトリ記述子は配下より先"
         );
-        assert_eq!(out.entries[2].size, 3, "サイズは列挙結果をそのまま使う");
+        assert_eq!(out.entries[2].size, Some(3), "サイズは列挙結果をそのまま使う");
         assert!(out.entries[1].is_dir);
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
@@ -687,7 +731,7 @@ mod tests {
         )
         .unwrap();
         assert!(!out.entries[0].is_dir);
-        assert_eq!(out.entries[0].size, 4096);
+        assert_eq!(out.entries[0].size, Some(4096));
     }
 
     /// 列挙が失敗したら収集全体が失敗する（部分的な記述子を外部へ渡さない）。
@@ -723,8 +767,9 @@ mod tests {
         let set = EntrySet::ready(vec![VirtualEntry {
             path: PathBuf::from("x://a.txt"),
             rel_name: "a.txt".to_string(),
-            size: 1,
+            size: Some(1),
             is_dir: false,
+            export: None,
         }]);
         assert!(!set.is_pending());
         assert!(!set.is_empty());

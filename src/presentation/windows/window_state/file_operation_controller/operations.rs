@@ -3385,7 +3385,6 @@ impl FileOperationController {
         Vec<(PathBuf, String)>,
     )> {
         use crate::domain::FileType;
-        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
         use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
 
         let active_index = state.ui.pane_manager.active_pane_index();
@@ -3400,7 +3399,7 @@ impl FileOperationController {
         // 外部 move 完了時の元削除対象（top-level）として呼び出し側へ返す。
         let items = top
             .iter()
-            .map(|e| (e.path.clone(), e.rel_name.clone()))
+            .map(|e| (e.path.clone(), e.name.clone()))
             .collect();
         // 種別が確定しているファイルだけの選択なら、収集は要らない（往復ゼロでその場で確定する）。
         // 1 件でもフォルダー／曖昧な種別が混ざれば背景スレッドへ出す。
@@ -3408,14 +3407,13 @@ impl FileOperationController {
             .iter()
             .all(|e| matches!(e.file_type, FileType::File | FileType::Archive));
         let entries = if files_only {
+            // 記述子の組み立ては**収集経路と同じ 1 本**を通す（`into_entry`）。ここで
+            // フィールドを直に埋めると、変換して書き出す項目（#1874）の名前とサイズの扱いが
+            // 片方の経路にだけ入る——ファイルだけの選択（この腕）とフォルダー混じりの選択とで
+            // 同じ Google ドキュメントが違う名前で落ちることになる。
             EntrySet::ready(
                 top.into_iter()
-                    .map(|e| VirtualEntry {
-                        path: e.path,
-                        rel_name: e.rel_name,
-                        size: e.size,
-                        is_dir: false,
-                    })
+                    .map(|e| e.into_entry(src_fs.as_ref(), false))
                     .collect(),
             )
         } else {
@@ -3440,9 +3438,12 @@ impl FileOperationController {
                 .map(|(path, name)| {
                     vec![SourceItem {
                         path,
-                        rel_name: name,
+                        rel_dir: String::new(),
+                        name,
                         size: 0,
                         file_type: crate::domain::FileType::Directory,
+                        // ツリーのノードは常にフォルダー＝変換の対象になり得ない（#1874）。
+                        subkind: None,
                     }]
                 })
                 .unwrap_or_default(),
@@ -3450,10 +3451,7 @@ impl FileOperationController {
                 [state.ui.pane_manager.active_pane_index()]
             .get_selected_file_items()
             .into_iter()
-            .map(|item| {
-                let rel_name = item.name.clone();
-                SourceItem::new(item, rel_name)
-            })
+            .map(|item| SourceItem::new(item, String::new()))
             .collect(),
         }
     }

@@ -38,6 +38,7 @@ pub mod collect;
 mod collect_reparse_tests;
 
 use crate::domain::FileSystem;
+use crate::domain::file_system::ExportPlan;
 use collect::EntrySet;
 use std::ffi::c_void;
 use std::io::Read;
@@ -112,11 +113,26 @@ pub struct VirtualEntry {
     /// FS 上のパス（`gdrive://<id>` やアーカイブ内相対パス）。`is_dir` のときは未使用。
     pub path: PathBuf,
     /// ドラッグ内での相対表示名。フォルダー配下は `"dir/sub/file"`（Phase 3）。
+    ///
+    /// **変換して書き出す項目では出所の名前と違う**（#1874。`メモ` → `メモ.docx`）。
     pub rel_name: String,
-    /// バイトサイズ（不明なら 0）。
-    pub size: u64,
+    /// バイトサイズ。`None` は**不明**（#1874）。
+    ///
+    /// **`0` と区別する。** `0` は「空のファイル」という確かな答えで、記述子はそう名乗って
+    /// よい。分からないものを `0` と名乗ると、ドロップ先は空ファイルを作る準備をする。
+    /// [`make_descriptor`] は `None` のとき `FD_FILESIZE` を立てず、「サイズは書いていない」と
+    /// 伝える。
+    pub size: Option<u64>,
     /// ディレクトリか。`true` のとき本体（`CFSTR_FILECONTENTS`）は供給しない。
     pub is_dir: bool,
+    /// 変換して書き出す項目なら、その計画（#1874）。本体（`CFSTR_FILECONTENTS`）を要求
+    /// されたときに [`FileSystem::open_read`] ではなく
+    /// [`ExportableFileSystem::open_export`](crate::domain::file_system::ExportableFileSystem::open_export)
+    /// を通す。
+    ///
+    /// **記述子を組んだときと同じ計画を使う**——名前だけ `.docx` にして中身を別の形式で
+    /// 返す形が作れないよう、判断を 1 回に閉じる。
+    pub export: Option<ExportPlan>,
 }
 
 // ===================== IStream（遅延レンダリングの本体供給） =====================
@@ -483,11 +499,19 @@ fn serialize_group_descriptor(entries: &[VirtualEntry]) -> Vec<u8> {
 }
 
 /// 1 エントリの `FILEDESCRIPTORW` を組み立てる。
+/// **サイズを知らないなら `FD_FILESIZE` を立てない**（#1874）。`FILEDESCRIPTORW` の各
+/// フィールドはフラグで有効／無効が決まる仕様なので、「書いていない」と言う手段がある。
+/// 変換して書き出す項目（Google ネイティブ形式）の実バイト数は `export` の応答まで分からず、
+/// 一覧の値は本体バイトの量ではない——立てたまま嘘の値を入れると、ドロップ先はその総量で
+/// 進捗と空き容量を判断する。
 fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
     let mut fd = FILEDESCRIPTORW::default();
     let mut flags = FD_UNICODE.0 as u32 | FD_ATTRIBUTES.0 as u32;
     if !entry.is_dir {
-        flags |= FD_FILESIZE.0 as u32 | FD_PROGRESSUI.0 as u32;
+        flags |= FD_PROGRESSUI.0 as u32;
+        if entry.size.is_some() {
+            flags |= FD_FILESIZE.0 as u32;
+        }
     }
     fd.dwFlags = flags;
     fd.dwFileAttributes = if entry.is_dir {
@@ -495,9 +519,9 @@ fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
     } else {
         FILE_ATTRIBUTE_NORMAL.0
     };
-    if !entry.is_dir {
-        fd.nFileSizeHigh = (entry.size >> 32) as u32;
-        fd.nFileSizeLow = (entry.size & 0xFFFF_FFFF) as u32;
+    if let Some(size) = entry.size.filter(|_| !entry.is_dir) {
+        fd.nFileSizeHigh = (size >> 32) as u32;
+        fd.nFileSizeLow = (size & 0xFFFF_FFFF) as u32;
     }
     // cFileName は 260 要素。末尾 NUL を残すため最大 259 要素まで。packed 構造体のフィールドへ
     // 直接参照を取ると未アライン参照になるため、ローカル配列を組んでから丸ごと代入する。
@@ -598,11 +622,26 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             if entry.is_dir {
                 return Err(DV_E_FORMATETC.into());
             }
-            let reader = self
-                .fs
-                .open_read(&entry.path)
-                .map_err(|_| windows::core::Error::from(E_FAIL))?;
-            let stream: IStream = ReadStream::new(reader, entry.size).into();
+            // 変換して書き出す項目は `export` を通す（#1874）。**記述子を組んだときの計画を
+            // そのまま使う**ので、名乗った名前と中身の形式が食い違わない。応答が名乗った
+            // 実バイト数はここで初めて分かるため、`IStream::Stat` にはそれを載せる
+            // （記述子の時点では分からなかった値が、本体を渡す段では確定している）。
+            let (reader, size) = match &entry.export {
+                Some(plan) => self
+                    .fs
+                    .as_exportable()
+                    .ok_or_else(|| windows::core::Error::from(E_FAIL))?
+                    .open_export(&entry.path, plan)
+                    .map(|(reader, size)| (reader, size.unwrap_or(0)))
+                    .map_err(|_| windows::core::Error::from(E_FAIL))?,
+                None => (
+                    self.fs
+                        .open_read(&entry.path)
+                        .map_err(|_| windows::core::Error::from(E_FAIL))?,
+                    entry.size.unwrap_or(0),
+                ),
+            };
+            let stream: IStream = ReadStream::new(reader, size).into();
             Ok(istream_medium(stream))
         } else if f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
             // 自インスタンス識別用に自プロセス ID を載せる（内部ドロップ／内部貼り付け判定用）。
@@ -881,8 +920,9 @@ mod tests {
         VirtualEntry {
             path: PathBuf::from(name),
             rel_name: name.to_string(),
-            size,
+            size: Some(size),
             is_dir: false,
+            export: None,
         }
     }
 
@@ -980,8 +1020,9 @@ mod tests {
         let entry = VirtualEntry {
             path: PathBuf::from("dir"),
             rel_name: "dir".to_string(),
-            size: 0,
+            size: Some(0),
             is_dir: true,
+            export: None,
         };
         let fd = make_descriptor(&entry);
         let attrs = fd.dwFileAttributes;
@@ -993,9 +1034,11 @@ mod tests {
     fn dir_source(path: &str, rel_name: &str) -> collect::SourceItem {
         collect::SourceItem {
             path: PathBuf::from(path),
-            rel_name: rel_name.to_string(),
+            rel_dir: String::new(),
+            name: rel_name.to_string(),
             size: 0,
             file_type: crate::domain::FileType::Directory,
+            subkind: None,
         }
     }
 
@@ -1100,8 +1143,9 @@ mod tests {
         let entry = VirtualEntry {
             path: PathBuf::from("gdrive://abc"),
             rel_name: "フォルダー/サブ/ファイル 🐈.txt".to_string(),
-            size: 1,
+            size: Some(1),
             is_dir: false,
+            export: None,
         };
         assert_eq!(
             descriptor_name(&make_descriptor(&entry)),
@@ -1117,8 +1161,9 @@ mod tests {
         let entry = VirtualEntry {
             path: PathBuf::from("x"),
             rel_name: long,
-            size: 0,
+            size: Some(0),
             is_dir: false,
+            export: None,
         };
         let fd = make_descriptor(&entry);
         assert_eq!(descriptor_name(&fd).chars().count(), 259);
@@ -1138,8 +1183,9 @@ mod tests {
         let dir = make_descriptor(&VirtualEntry {
             path: PathBuf::from("d"),
             rel_name: "d".into(),
-            size: 0,
+            size: Some(0),
             is_dir: true,
+            export: None,
         });
         let dir_flags = dir.dwFlags;
         assert_eq!(dir_flags & FD_FILESIZE.0 as u32, 0);
@@ -1449,8 +1495,9 @@ mod tests {
             vec![VirtualEntry {
                 path: PathBuf::from("gdrive://d"),
                 rel_name: "d".into(),
-                size: 0,
+                size: Some(0),
                 is_dir: true,
+                export: None,
             }],
         );
         assert_eq!(

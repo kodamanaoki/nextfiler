@@ -47,9 +47,11 @@ fn collect_from_local(top: Vec<SourceItem>) -> Collected {
 fn top_dir(rel_name: &str, path: &Path) -> SourceItem {
     SourceItem {
         path: path.to_path_buf(),
-        rel_name: rel_name.to_string(),
+        rel_dir: String::new(),
+        name: rel_name.to_string(),
         size: 0,
         file_type: FileType::Directory,
+        subkind: None,
     }
 }
 

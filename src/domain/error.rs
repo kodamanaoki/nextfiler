@@ -406,6 +406,19 @@ pub enum AppError {
     /// [`check_drive_response`]: crate::infrastructure::google_drive_filesystem::provider::check_drive_response
     #[error("Google Drive item has no binary content to download: {0:?}")]
     GoogleDriveNotDownloadable(Option<String>),
+    /// Google ネイティブ形式の書き出し（`files/{id}/export`）が上限を超えた（#1874）。
+    ///
+    /// Drive は `export` を 10 MB までに制限しており、超えると 403 `exportSizeLimitExceeded`
+    /// を返す。**[`AppError::GoogleDriveNotDownloadable`] と同じ 403 だが、利用者の次の一手が
+    /// 違う**——あちらは「Drive の外へは持ち出せない種別」で何度試しても変わらないが、こちらは
+    /// 「大きすぎて変換できない」であって、その項目自体はブラウザーからダウンロードできる。
+    /// 分けずに生 JSON へ落とすと、#1868 が閉じた「403 を再ログインで直ると読ませる」穴を
+    /// もう一度開けることになる。
+    ///
+    /// `0` は利用者へ示す項目の名前。`None` は解決できなかった場合で、規約は
+    /// [`AppError::GoogleDriveNotDownloadable`] と同じ（**id では代用しない**）。
+    #[error("Google Drive export exceeds the size limit: {0:?}")]
+    GoogleDriveExportTooLarge(Option<String>),
     #[error("Dropbox error: {0}")]
     DropboxError(String),
     #[error("Box error: {0}")]
@@ -656,6 +669,10 @@ impl AppError {
                 Some(_) => "error-google-drive-not-downloadable-named",
                 None => "error-google-drive-not-downloadable",
             },
+            AppError::GoogleDriveExportTooLarge(name) => match name {
+                Some(_) => "error-google-drive-export-too-large-named",
+                None => "error-google-drive-export-too-large",
+            },
             AppError::DropboxError(_) => "error-dropbox",
             AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
@@ -738,6 +755,10 @@ impl AppError {
             AppError::OneDriveError(m) => vec![("message", m.clone().into())],
             AppError::GoogleDriveError(m) => vec![("message", m.clone().into())],
             AppError::GoogleDriveNotDownloadable(name) => match name {
+                Some(n) => vec![("name", n.clone().into())],
+                None => vec![],
+            },
+            AppError::GoogleDriveExportTooLarge(name) => match name {
                 Some(n) => vec![("name", n.clone().into())],
                 None => vec![],
             },
