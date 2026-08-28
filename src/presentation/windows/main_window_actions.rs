@@ -559,22 +559,32 @@ impl MainWindowActions {
                         &crate::fl!("menu-file-open"),
                         glyph::OPEN,
                     );
-                    // 「新しいタブで開く」（#1418）は「開く」の直後に並べる。開ける行でだけ
-                    // 出し、判定はコマンド・中クリックと同じ 1 か所（`focused_new_tab_target`）
-                    // から引く。フォルダー以外・合成リスティングでは**項目ごと出さない**
-                    // ——このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を
-                    // 通らないため、淡色化ではなく非掲載で揃える（ターミナル・ショートカット
-                    // 作成と同じ扱い）。
-                    let can_open_in_new_tab =
+                    // 「新しいタブで開く」（#1418）と「もう一方のペインで開く」（#1496）は
+                    // 「開く」の直後に並べる。**同じ行を別の場所で開く 2 項目**なので、掲載も
+                    // 対象の解決も 1 つの判定から引く（`focused_new_tab_target`。コマンド・
+                    // 中クリックとも同じ 1 か所）。フォルダー以外・合成リスティングでは
+                    // **項目ごと出さない**——このメニューは `apply_menu_enable`
+                    // （`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく非掲載で揃える
+                    // （ターミナル・ショートカット作成と同じ扱い）。
+                    //
+                    // ペインが 1 枚でも出す。開き先はコマンド側が作る（#1496）ので、
+                    // 「押しても何も起きない」項目にはならない。
+                    let can_open_folder_elsewhere =
                             crate::presentation::windows::listview_notify_handler::
                                 focused_new_tab_target(state, idx)
                                 .is_some();
-                    let builder = if can_open_in_new_tab {
-                        builder.add_icon_item(
-                            menu::IDM_TAB_OPEN_IN_NEW_TAB,
-                            &crate::fl!("menu-open-in-new-tab"),
-                            glyph::FOLDER,
-                        )
+                    let builder = if can_open_folder_elsewhere {
+                        builder
+                            .add_icon_item(
+                                menu::IDM_TAB_OPEN_IN_NEW_TAB,
+                                &crate::fl!("menu-open-in-new-tab"),
+                                glyph::FOLDER,
+                            )
+                            .add_icon_item(
+                                menu::IDM_PANE_OPEN_IN_OTHER,
+                                &crate::fl!("menu-open-in-other-pane"),
+                                glyph::DUAL_PANE,
+                            )
                     } else {
                         builder
                     };
@@ -1034,12 +1044,19 @@ impl MainWindowActions {
                     //
                     // **一致しない場合はメニューを出さない**（余白）ので、ここに「押していない
                     // 場所が開く」経路は残らない。
+                    // 「もう一方のペインで開く」（#1496）も同じ扱いで並べる。対象の解決は
+                    // 「新しいタブで開く」と共有の 1 か所（`focused_folder_target`）なので、
+                    // 上の一致（押したノード == 選択ノード）がそのままこちらにも効く。
                     let builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
                         .add_item(
                             menu::IDM_TAB_OPEN_IN_NEW_TAB,
                             &crate::fl!("menu-open-in-new-tab"),
+                        )
+                        .add_item(
+                            menu::IDM_PANE_OPEN_IN_OTHER,
+                            &crate::fl!("menu-open-in-other-pane"),
                         );
                     let mut builder = match node_specific {
                         Some((cmd_id, label)) => builder.add_separator().add_item(cmd_id, &label),
@@ -1471,6 +1488,7 @@ mod tests {
         // 無い場所」なので、ここと 1 つでも重なったら押していない対象で動くことになる。
         const NODE_ITEMS: &[usize] = &[
             menu::IDM_TAB_OPEN_IN_NEW_TAB,
+            menu::IDM_PANE_OPEN_IN_OTHER,
             menu::IDM_UNPIN,
             menu::IDM_CLOUD_MANAGE,
         ];

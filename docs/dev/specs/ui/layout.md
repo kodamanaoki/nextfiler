@@ -8,7 +8,7 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 
 | 要素 | 既定 | 切り替え | 永続化 |
 | --- | --- | --- | --- |
-| ペイン | 1 ペイン | `1` / `2`（左右 2 分割） | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
+| ペイン | 1 ペイン | `1` / `2`（左右 2 分割） / 表示メニュー「1 ペイン表示」「2 ペイン表示」 / パレット `single-pane` `dual-pane` | `window.is_dual_pane`（既定 `false`）・設定ダイアログ「表示」 |
 | タブ | 各ペインに 1 枚 | `Ctrl+Insert` / `Ctrl+F4` / `Ctrl+PageUp` / `Ctrl+PageDown` | `window.left_tabs` / `window.right_tabs`（ローカルパスのみ） |
 | ツリービュー | **表示** | `3` / 表示メニュー「フォルダーツリー」 | `window.show_tree_view`（既定 `true`）・`window.tree_splitter_pos`・設定ダイアログ「表示」 |
 | プレビューペイン | 非表示 | `F3` / 表示メニュー「プレビュー」 | `window.preview_visible`（既定 `false`）・`window.preview_width` |
@@ -19,9 +19,15 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
   カテゴリからも切り替えられます（`settings_dialog/category/panel_display.rs`）。
 - ツールバー / ステータスバーには既定キーを配っていません（#1505）。`[keybindings]` へ
   `toggle-toolbar` / `toggle-status-bar` と書けば任意のキーへ割り当てられます。
-- `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` は `command_registry` に登録されていないため、
-  メニューバー・コマンドバー・コマンドパレットのいずれにも現れません。実行経路は
-  **`1` / `2` キーと設定ダイアログのチェックボックスだけ**です。
+- ペイン分割は**表示メニューとコマンドパレットからも**切り替えられます（#1496）。表示メニューでは
+  「1 ペイン表示 / 2 ペイン表示」が排他のラジオとして並び、今の状態にだけチェックが付きます。
+  それまでは `IDM_VIEW_SINGLE_PANE` / `IDM_VIEW_DUAL_PANE` が `menu_key` を持たず
+  `in_palette` も偽だったため、コマンド自体は `command_registry` に在るのにメニューバー・
+  コマンドバー・コマンドパレットのどこにも現れず、実行経路が `1` / `2` キーと設定ダイアログの
+  チェックボックスだけになっていました。
+- 選択中のフォルダーを**もう一方のペインで開く**操作（`open-in-other-pane`、#1496）は、
+  ペインが 1 枚なら 2 枚目を作ってから開きます。ペインは 2 枚が上限なので「新しいペインで開く」と
+  「反対ペインで開く」は同じ操作です（[コマンド仕様](../operations/commands.md#もう一方のペインで開く)）。
 - タブは**ペインごと**に持ちます。2 ペイン時は左右それぞれが独立したタブ列を持ちます。
 - 起動時は `WindowState` の `LayoutState` へ config の値を流し込みます
   （`window_state/initialization.rs`）。config ファイルが無い初回起動では `WindowConfig::default()`

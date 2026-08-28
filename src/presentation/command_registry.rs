@@ -270,6 +270,11 @@ pub struct CommandContext {
     /// 自動更新（ディレクトリ監視）を一時停止中（`IDM_VIEW_AUTO_UPDATE`、#1375）。
     /// ウィンドウ全体の状態で、セッション限り（config へ保存しない）。
     pub auto_update_paused: bool,
+    /// 2 ペイン表示中（`IDM_VIEW_DUAL_PANE`、#1496）。表示メニューの「1 ペイン表示 /
+    /// 2 ペイン表示」はこの 1 つの値からラジオ的に**どちらか一方だけ**チェックする
+    /// （2 つの bool にすると、同時にチェックが付く状態を型で許してしまう）。
+    /// ウィンドウ全体の状態で、読み取りに FS も config も触らない。
+    pub dual_pane: bool,
     /// アクティブコンテンツペインのグループ表示の基準（#880）。表示メニューの
     /// 「グループ化しない / 名前 / 種類 / 更新日時 / サイズ」はこの 1 つの値からラジオ的に
     /// **どれか 1 つだけ**チェックする（`icon_size` と同じ理由で、5 つの bool にはしない）。
@@ -502,6 +507,15 @@ fn is_icon_size_extra_large(ctx: &CommandContext) -> bool {
     ctx.icon_size == crate::presentation::itemviews::item_list_view::IconSize::ExtraLarge
 }
 
+/// 単一ペイン表示中（`IDM_VIEW_SINGLE_PANE`、#1496）。2 ペイン版と排他。
+fn is_single_pane(ctx: &CommandContext) -> bool {
+    !ctx.dual_pane
+}
+/// 2 ペイン表示中（`IDM_VIEW_DUAL_PANE`、#1496）。単一ペイン版と排他。
+fn is_dual_pane(ctx: &CommandContext) -> bool {
+    ctx.dual_pane
+}
+
 /// グループ表示の基準が `role`（`None` はグループ化しない）か（#880 / #1500）。6 項目は排他。
 fn is_group_role(
     ctx: &CommandContext,
@@ -701,6 +715,28 @@ pub const COMMANDS: &[Command] = &[
         scope: Scope::Any,
         category: Category::View,
         enabled: always,
+        checked: None,
+    },
+    // カーソル位置のフォルダーをもう一方のペインで開く（#1496）。同期 3 件と同じくペインの
+    // コマンドなのでここへ並べ、メニューバーには載せない（掲載先は一覧 / ツリーの右クリックで、
+    // そちらは押した行が対象になる形で組む）。既定キーは持たない——#1379 の原則どおり、
+    // 空いているからでは配らない。
+    //
+    // `enabled` を `needs_target` に留める理由は [`menu::IDM_TAB_OPEN_IN_NEW_TAB`] と同じ。
+    // `CommandContext` は対象がフォルダーかを持たず、厳密に絞ると選択のたびに種類を引く
+    // ことになる。フォルダーでなければ空振りするだけで害は無い。
+    Command {
+        id: menu::IDM_PANE_OPEN_IN_OTHER,
+        name: "open-in-other-pane",
+        name_key: "cmd-pane-open-in-other",
+        menu_key: None,
+        glyph: None,
+        accel_key: None,
+        aliases: &["other-pane", "open-other"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: needs_target,
         checked: None,
     },
     Command {
@@ -1813,33 +1849,38 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // ペイン分割（#1496）。かつては `menu_key` も持たず `in_palette: false` で、実行経路が
+    // `1` / `2` キーと設定ダイアログのチェックボックスだけだった（[UI 仕様](layout.md) §1 が
+    // その状態を明記していた）。表示メニューへ載せ、パレットからも打てるようにする。
+    // 2 項目は排他のラジオで、チェックは `dual_pane` 1 つから導く。
     Command {
         id: menu::IDM_VIEW_SINGLE_PANE,
         name: "single-pane",
         name_key: "cmd-view-single-pane",
-        menu_key: None,
+        menu_key: Some("menu-view-single-pane"),
         glyph: None,
         accel_key: None,
-        aliases: &[],
-        in_palette: false,
+        aliases: &["one-pane", "unsplit"],
+        in_palette: true,
         scope: Scope::Any,
         category: Category::View,
         enabled: always,
-        checked: None,
+        checked: Some(is_single_pane),
     },
     Command {
         id: menu::IDM_VIEW_DUAL_PANE,
         name: "dual-pane",
         name_key: "cmd-view-dual-pane",
-        menu_key: None,
+        menu_key: Some("menu-view-dual-pane"),
         glyph: None,
         accel_key: None,
-        aliases: &[],
-        in_palette: false,
+        // `split` は単独ではファイルの分割（`cmd-file-split`）が持っている。
+        aliases: &["two-pane", "split-pane"],
+        in_palette: true,
         scope: Scope::Any,
         category: Category::View,
         enabled: always,
-        checked: None,
+        checked: Some(is_dual_pane),
     },
     Command {
         id: menu::IDM_TAB_NEW,
@@ -3042,6 +3083,9 @@ mod tests {
             tree_visible: true,
             toolbar_visible: true,
             status_bar_visible: true,
+            // ペイン分割（#1496）も排他の 2 択で「全て ON」に相当する状態が無い。2 ペイン側を
+            // 置き、単一ペイン側のチェック述語は専用テストで崩す。
+            dual_pane: true,
             grid_view: true,
             // アイコンサイズ段（#883）は bool ではなく排他の値なので「全て ON」に相当する状態が
             // 無い。既定（中）を置き、段のチェック述語は専用テストで個別に確かめる。
@@ -3830,6 +3874,52 @@ mod tests {
         }
     }
 
+    /// ペイン分割（#1496）のチェック対象。アイコンサイズ段と同じくラジオで、どの文脈でも
+    /// 2 つのうち必ず 1 つだけがチェックされる。
+    ///
+    /// **[`CHECK_TOGGLES`] には置けない。** あちらは「全 OFF の既定ではどれもチェックしない」
+    /// を前提に組んであるが、単一ペイン側は `dual_pane == false`——つまり既定でチェックが
+    /// 付くのが正しい。1 つの bool から排他の 2 項目を導くので表を分ける。
+    const CHECK_PANE_RADIOS: &[(usize, bool)] = &[
+        (menu::IDM_VIEW_SINGLE_PANE, false),
+        (menu::IDM_VIEW_DUAL_PANE, true),
+    ];
+
+    /// ペイン分割（#1496）は、どちらの状態でも**ちょうど 1 つだけ**チェックされること。
+    ///
+    /// 2 つ点けば今どちらなのか読めず、どれも点かなければメニューが現在の分割状態を語らない。
+    /// 単一ペイン側の述語を `dual_pane` の否定で書き忘れる（両方 `ctx.dual_pane` を見る）と、
+    /// 単一ペインのときに**どちらにもチェックが付かない**——ここで落ちる。
+    #[test]
+    fn pane_radios_check_exactly_the_current_mode() {
+        for (_, dual) in CHECK_PANE_RADIOS {
+            let ctx = CommandContext {
+                dual_pane: *dual,
+                ..CommandContext::default()
+            };
+            let checked_ids: Vec<usize> = CHECK_PANE_RADIOS
+                .iter()
+                .filter(|(id, _)| {
+                    let c = by_id(*id).expect("ペイン分割項目はレジストリに登録済み");
+                    let checked = c
+                        .checked
+                        .unwrap_or_else(|| panic!("id {id} は checked 述語を持つこと"));
+                    checked(&ctx)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let expected: Vec<usize> = CHECK_PANE_RADIOS
+                .iter()
+                .filter(|(_, d)| d == dual)
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(
+                checked_ids, expected,
+                "dual_pane={dual} のときのチェック対象"
+            );
+        }
+    }
+
     /// グループ表示の基準（#880 / #1500）のチェック対象。アイコンサイズ段と同じくラジオで、
     /// どの文脈でも 6 つのうち必ず 1 つだけがチェックされる（「グループ化しない」も 1 つの状態）。
     const CHECK_GROUP_RADIOS: &[(usize, Option<crate::application::item_model::SortRole>)] = &[
@@ -3956,9 +4046,9 @@ mod tests {
         }
     }
 
-    /// `checked` を持つのは表示メニューの 4 トグル・アイコンサイズの 3 段・グループ表示の 5 基準
-    /// だけであること（#1266 / #883 / #880）。他のコマンドへ誤って付けると、押しても状態が
-    /// 変わらない項目にチェックが出続ける。
+    /// `checked` を持つのは表示メニューのトグル・アイコンサイズの段・グループ表示の基準・
+    /// ペイン分割の 2 択だけであること（#1266 / #883 / #880 / #1496）。他のコマンドへ誤って
+    /// 付けると、押しても状態が変わらない項目にチェックが出続ける。
     #[test]
     fn only_view_toggles_have_check_predicates() {
         let mut actual: Vec<usize> = COMMANDS
@@ -3972,9 +4062,10 @@ mod tests {
             .map(|(id, _)| *id)
             .chain(CHECK_RADIOS.iter().map(|(id, _)| *id))
             .chain(CHECK_GROUP_RADIOS.iter().map(|(id, _)| *id))
+            .chain(CHECK_PANE_RADIOS.iter().map(|(id, _)| *id))
             .collect();
         expected.sort_unstable();
-        assert_eq!(actual, expected, "checked を持つコマンドは 3 表の合計だけ");
+        assert_eq!(actual, expected, "checked を持つコマンドは 4 表の合計だけ");
     }
 
     /// 実物の `HMENU` へ当てて、`apply_menu_check` がチェックを付け外しできること（#1266）。

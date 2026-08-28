@@ -578,6 +578,7 @@ impl StatusUiController {
             tree_visible: false,
             toolbar_visible: false,
             status_bar_visible: false,
+            dual_pane: false,
             grid_view: false,
             icon_size: Default::default(),
             group_role: None,
@@ -623,6 +624,10 @@ impl StatusUiController {
             // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと
             // 同じくメニューを開くときだけ埋める）。
             auto_update_paused: state.ui.watch.is_paused(),
+            // ペイン分割（#1496）。ツリー / ツールバーと同じウィンドウ全体の状態で、実体
+            // （`PaneManager::panes` の枚数）から引く。`LayoutState` には持たせていないので、
+            // 保存値ではなく今のペインそのものを数える。
+            dual_pane: state.ui.pane_manager.panes.len() >= 2,
             ..Self::command_context(state)
         }
     }
@@ -789,6 +794,36 @@ mod tests {
         assert!(
             StatusUiController::menu_command_context(&state).in_recycle_bin,
             "メニュー用の文脈もごみ箱を運ぶ（`command_context` を土台にする）"
+        );
+    }
+
+    /// ペイン分割の状態が**メニュー用の文脈へ**載ること（#1496）。
+    ///
+    /// 「1 ペイン表示 / 2 ペイン表示」のチェックはこの 1 フィールドから引く。埋め忘れると
+    /// 述語は常に `dual_pane == false` を読み、**2 ペインにしてもメニューは 1 ペイン側に
+    /// チェックを付け続ける**——コマンドは動くのでビルドもディスパッチ検査も緑のまま、
+    /// メニューを開いたときだけ現れる（#1266 と同じ形の穴）。
+    ///
+    /// ホットパスの `command_context` 側は他のトグルと同じく偽のまま。あちらの値はチェック
+    /// 表示に使われないので、選択が動くたびにペインを数える理由が無い。
+    #[test]
+    fn menu_context_reports_the_pane_split() {
+        let mut state = create_test_state();
+        assert_eq!(state.ui.pane_manager.panes.len(), 1, "前提は単一ペイン");
+        assert!(
+            !StatusUiController::menu_command_context(&state).dual_pane,
+            "単一ペインでは 2 ペイン側にチェックが付かないこと"
+        );
+
+        push_second_pane(&mut state);
+
+        assert!(
+            StatusUiController::menu_command_context(&state).dual_pane,
+            "2 ペインになったらメニュー用の文脈も 2 ペインを報せること"
+        );
+        assert!(
+            !StatusUiController::command_context(&state).dual_pane,
+            "ホットパス側は他のトグルと同じく既定のまま（チェック表示に使わない）"
         );
     }
 
