@@ -4,11 +4,11 @@
 
 use super::binding;
 use super::constants;
+use crate::presentation::command_handler::CommandHandler;
 use crate::presentation::windows::window_state::StatusUiController;
 use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
 
 /// キーイベント処理に必要なコンテキスト情報をまとめた構造体
 pub struct KeyEventContext {
@@ -143,9 +143,15 @@ impl KeyboardHandler {
         //    3 層（横取り判定 / 順序依存パイプライン / 用途別 match）を置き換える単一の引き当て。
         //    フォーカスで scope を決め、Command ID を引いて WM_COMMAND 経路へ合流させる。
         //    未束縛（ツリーでの E/P/U 等）は下の LRESULT(0) で消費のみ＝現状の「握り潰し」と等価。
+        //
+        //    **ディスパッチャーを直に呼ぶ**（#1896）。`SendMessageW(window, WM_COMMAND, …)` で
+        //    自窓へ回すと、受け側の `WM_COMMAND` 腕が `GWLP_USERDATA` からもう 1 本の
+        //    `&mut WindowState` を作り、ここで握っている `state` と排他参照が重なる。
+        //    `WM_COMMAND` を扱うのは `main_window.rs` の最終 `match` だけなので、直呼びと
+        //    送信は等価（`input.rs` の `WM_APPCOMMAND` 腕も同じ形で直に呼んでいる）。
         if let Some(id) = ctx.command() {
             unsafe {
-                let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(id)), Some(LPARAM(0)));
+                CommandHandler::handle(window, state, WPARAM(id), LPARAM(0));
             }
             return LRESULT(0);
         }

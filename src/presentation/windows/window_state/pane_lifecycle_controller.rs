@@ -260,24 +260,11 @@ impl PaneLifecycleController {
 
                     state.ui.pane_manager.set_active_pane_index(0);
 
-                    // レイアウトを強制更新（view_mode.rs のパターンに合わせる）
-                    use windows::Win32::Foundation::{RECT, TRUE};
+                    // レイアウトを強制更新（`set_pane_mode` と同じ合流点を呼ぶ）。
+                    use windows::Win32::Foundation::TRUE;
                     use windows::Win32::Graphics::Gdi::InvalidateRect;
-                    use windows::Win32::UI::WindowsAndMessaging::{
-                        GetClientRect, SendMessageW, WM_SIZE,
-                    };
-                    let mut rect = RECT::default();
+                    LayoutController::relayout(state, window);
                     unsafe {
-                        let _ = GetClientRect(window, &mut rect);
-                        let _ = SendMessageW(
-                            window,
-                            WM_SIZE,
-                            Some(windows::Win32::Foundation::WPARAM(0)),
-                            Some(windows::Win32::Foundation::LPARAM(
-                                (((rect.bottom - rect.top) as isize) << 16)
-                                    | ((rect.right - rect.left) as isize),
-                            )),
-                        );
                         let _ = InvalidateRect(Some(window), None, TRUE.into());
                     }
 

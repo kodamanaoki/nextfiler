@@ -279,16 +279,47 @@ sequenceDiagram
 
 `MainWindow::wnd_proc()` は4つのハンドラーモジュールを順番に呼び出す。  
 各モジュールは `Option<LRESULT>` を返し、`Some` の場合は以降のモジュールをスキップする。
+どれも受け持たなかったメッセージは、`wnd_proc` 自身の `match` が受ける。
 
 ```
 wnd_proc()
   ├── lifecycle::handle()    WM_CREATE, WM_DESTROY, WM_CLOSE など
-  ├── input::handle()        WM_COMMAND, WM_NOTIFY など
+  ├── input::handle()        マウス操作, WM_CONTEXTMENU, WM_APPCOMMAND
   ├── layout::handle()       WM_SIZE, WM_PAINT など
-  └── app_messages::handle() WM_APP_DISPATCH（from_lparam で回収 → 単一 match で全 AppMessage を分岐）
+  ├── app_messages::handle() WM_APP_DISPATCH（from_lparam で回収 → 単一 match で全 AppMessage を分岐）
+  └── wnd_proc の match      WM_COMMAND（→ CommandHandler::handle）, WM_DRAWITEM など
 ```
 
 **参照:** [`src/presentation/windows/main_window/app_messages.rs`](../../../src/presentation/windows/main_window/app_messages.rs)
+
+### 自窓へ同期メッセージを送らない（#1896）
+
+上のどの腕も、`GWLP_USERDATA` の生ポインタから `&mut WindowState` を作る。したがって
+**`WindowState` を借用している側が自窓へ `SendMessageW` を送ると、送信中は同じオブジェクトへの
+排他参照が 2 本生きる**（Rust 上は未定義動作）。同期送信なので、`PostMessageW` のように
+「呼び出し元の借用が閉じてから届く」ことも無い。
+
+呼び出し元は既に `&mut WindowState` を持っているのだから、**受け側の本体を直に呼ぶ**。
+
+| やりたいこと | 送っていたもの | 代わりに呼ぶもの |
+| --- | --- | --- |
+| コマンドのディスパッチへ合流させる | `WM_COMMAND` | `CommandHandler::handle(window, state, WPARAM(id), LPARAM(0))` |
+| レイアウトを引き直す | `WM_SIZE` | `LayoutController::relayout(state, window)`（実寸は `GetClientRect`）／`LayoutController::apply_size(state, window, w, h)` |
+
+`WM_COMMAND` を扱うのは `wnd_proc` の `match`、`WM_SIZE` は `layout::handle` の 1 腕だけで、
+どちらも `DefWindowProc` へ落とさない。つまり直呼びと送信は実行内容も順序も等価で、
+`PostMessageW` 化のように「実行が遅延して直後の `InvalidateRect` やフォーカス復帰と順序が
+入れ替わる」問題も起きない。
+
+借用の外から回す経路（ポップアップが閉じた後の `popup_host::forward_as_command`、子ウィンドウが
+親へ通知する `toolbar::perform` など）は別で、そこには渡せる `&mut WindowState` がもう無いので
+`WM_COMMAND` を送るのが正しい。
+
+> **門番**: `tests/self_send_reentrancy_test.rs` が、`WM_COMMAND` / `WM_SIZE` を同期送信する関数から
+> **呼び出しを遡った推移閉包**に `WindowState` を借用で受け取る関数が無いことを走査で固定している。
+> 1 段だけの検査では、`HWND` しか取らないヘルパー越しに送る形（上の 2 つがまさにそれ）を
+> 判別できない。同じ族の別種（ポップアップのモーダルループ, #1725）は
+> `tests/popup_state_borrow_test.rs` が見張っており、走査器は `tests/common/fn_scan.rs` で共有する。
 
 ---
 

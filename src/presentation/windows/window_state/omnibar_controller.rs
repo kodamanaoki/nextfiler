@@ -724,9 +724,15 @@ impl OmnibarController {
     }
 
     /// 現在選択中（未選択なら先頭）のコマンドを実行する。コマンドモードを抜けてから
-    /// `WM_COMMAND(id)` をメインウィンドウへ送り、既存の CommandHandler へ合流させる。
+    /// id を [`CommandHandler`] へ渡し、既存のディスパッチへ合流させる。
     ///
-    /// ユーザー定義コマンド（#1344）だけは `WM_COMMAND` を経由せず、**エイリアスで**
+    /// **`WM_COMMAND` を自窓へ送らず、ディスパッチャーを直に呼ぶ**（#1896）。ここは
+    /// `&mut WindowState` を握っており、送ると受け側の `WM_COMMAND` 腕が `GWLP_USERDATA` から
+    /// もう 1 本の `&mut WindowState` を作って排他参照が重なる。入口の 1 つ（候補クリックの
+    /// `CBN_SELENDOK`）はそもそも `CommandHandler::handle` の中なので、送ると `WM_COMMAND` の
+    /// 中から `WM_COMMAND` を送る形にもなっていた。
+    ///
+    /// ユーザー定義コマンド（#1344）だけはコマンド id を経由せず、**エイリアスで**
     /// [`UserCommandController::run_by_alias`] を呼ぶ。候補はパレットを開いた時点の
     /// スナップショットで、ここへ来るまでに config が外部編集されうる——並び順 index を
     /// 送ると、同じ位置に別の登録が入れ替わっていたときに画面で選んだのとは違う外部
@@ -753,11 +759,11 @@ impl OmnibarController {
         Self::deactivate_command(state, window);
         match target {
             Some(PaletteTarget::Builtin(id)) => unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                crate::presentation::command_handler::CommandHandler::handle(
                     window,
-                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
-                    Some(WPARAM(id)),
-                    Some(LPARAM(0)),
+                    state,
+                    WPARAM(id),
+                    LPARAM(0),
                 );
             },
             Some(PaletteTarget::UserCommand(alias)) => {
