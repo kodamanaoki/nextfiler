@@ -10,7 +10,9 @@
 //! - [`tests/self_send_reentrancy_test.rs`] — 自窓への同期 `SendMessageW`（#1896）
 //!
 //! 複製すると片方だけ直したときにもう片方が黙って緩む（`tests/common/mod.rs` の冒頭と同じ
-//! 理由）。走査器そのものの固定テストは、使う側のファイルに置いてある。
+//! 理由）。走査器そのものの固定は `tests/self_send_reentrancy_test.rs` の
+//! `the_scanner_resolves_fully_qualified_calls` にある——ここが取りこぼすと、どちらの検査も
+//! 「赤くならない」形で緩む。
 //!
 //! [`tests/popup_state_borrow_test.rs`]: ../popup_state_borrow_test.rs
 //! [`tests/self_send_reentrancy_test.rs`]: ../self_send_reentrancy_test.rs

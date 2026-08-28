@@ -83,6 +83,48 @@ fn sends_reentrant_message(f: &Func) -> Option<&'static str> {
     })
 }
 
+/// 走査器が**完全修飾パスの呼び出し**を解決できること。
+///
+/// #1896 の変異検証で見つかった取りこぼしの固定。`dispatch` から
+/// `crate::presentation::windows::window_state::popup_host::forward_as_command(…)` を呼ぶ形へ
+/// 変異させても、走査器が `::` に続く識別子を丸ごと読み飛ばしていたため閉包が伸びず、
+/// **下の検査が緑のままだった**。ここが緩むと `nothing_holds_window_state_across_a_self_send` も
+/// `tests/popup_state_borrow_test.rs` の推移閉包も、赤くならない形で効かなくなる。
+#[test]
+fn the_scanner_resolves_fully_qualified_calls() {
+    let f = Func {
+        file: "dummy.rs".to_string(),
+        impl_ty: None,
+        name: "caller".to_string(),
+        signature: " fn caller(window: HWND) {".to_string(),
+        body: "\
+crate::presentation::windows::window_state::popup_host::forward_as_command(window, id);
+Self::apply_size(state, window, w, h);
+LayoutController::relayout(state, window);
+bare_helper(window);
+"
+        .to_string(),
+    };
+    let calls = f.calls();
+    let has = |q: Option<&str>, n: &str| calls.iter().any(|(cq, cn)| cq.as_deref() == q && cn == n);
+
+    assert!(
+        has(Some("popup_host"), "forward_as_command"),
+        "完全修飾パスの呼び出しを拾えていない。修飾子は最後の 1 段（`popup_host`）で解決する: \
+         {calls:?}"
+    );
+    assert!(has(Some("Self"), "apply_size"), "`Self::` を拾えていない");
+    assert!(
+        has(Some("LayoutController"), "relayout"),
+        "`Type::` を拾えていない"
+    );
+    assert!(has(None, "bare_helper"), "修飾無しの呼び出しを拾えていない");
+    assert!(
+        !has(None, "forward_as_command"),
+        "修飾付きの呼び出しを修飾無しとしても数えている。同名の自由関数へ誤って当たる"
+    );
+}
+
 /// 再入メッセージを同期送信する経路の関数が、`WindowState` を借用で受け取っていないこと。
 ///
 /// 場所を名指ししないので、次に「レイアウトを引き直したい」「コマンドへ合流させたい」と
