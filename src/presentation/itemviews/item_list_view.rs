@@ -313,7 +313,7 @@ pub const ILVN_TREE_MODIFIER_CLICK: u32 = 0x1B13;
 pub enum ModifierClickAction {
     /// `Alt+クリック`: アクティブペインのバックグラウンド新規タブで開く（中クリックと同じ）。
     BackgroundTab,
-    /// `Ctrl+クリック`: もう一方のペインで開く。単一ペイン表示では警告トーストが出る（#869）。
+    /// `Ctrl+クリック`: もう一方のペインで開く。単一ペイン表示なら 2 ペインにしてから開く（#1496）。
     OtherPane,
 }
 

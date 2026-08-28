@@ -155,7 +155,8 @@ fn handle_modifier_click(state: &mut WindowState, window: windows::Win32::Founda
             let Some(path) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
                 return;
             };
-            // 単一ペイン表示のときに警告トーストを出すのは合流点の責務（#869 の前例）。
+            // 単一ペイン表示のときに 2 ペインを作るのは合流点の責務（#1496）。押した側から
+            // 見ると「開き先が無いなら作られる」だけで、ここに分岐は要らない。
             NavigationController::open_path_in_other_pane(state, window, path);
         }
     }
