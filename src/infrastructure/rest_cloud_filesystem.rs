@@ -581,6 +581,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         path: &Path,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
+        // 共有リンクの解決も往復なので、**その手前でもキャンセルを見る**。ループ頭の検査だけ
+        // では「1 ページ目を取りに行く前にも効く」という下の契約（#1844 レビュー P2）が、
+        // 解決の 2 往復ぶん破れる。
+        if Self::is_cancelled(cancellation_token) {
+            return Err(AppError::OperationCancelled);
+        }
         // 共有リンクの列挙は**正規のパスへの列挙へ差し替える**（#1806）。解決してしまえば
         // 以降は普通の項目とまったく同じ経路——子のパス・`join` / `parent`・ダウンロード・
         // 検索が、共有リンク専用の第 2 のパス空間を持たずに成立する。

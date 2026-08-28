@@ -148,9 +148,12 @@ impl CloudProvider for DropboxProvider {
         if meta.path_lower.is_none() {
             return Err(AppError::SharingLinkNotInAccount(url.to_string()));
         }
-        let id = meta
-            .id
-            .ok_or_else(|| AppError::SharingLinkNotInAccount(url.to_string()))?;
+        // ここから先の欠落は**別の話**——`path_lower` が返った時点でリンクは自分のものなので、
+        // 「自分の Dropbox にありません」と言うと案内が事実と食い違う（利用者は他人のリンクを
+        // 開こうとしたと読む）。応答が想定外である旨をそのまま出す。
+        let id = meta.id.ok_or_else(|| {
+            AppError::DropboxError(format!("get_shared_link_metadata returned no id for {url}"))
+        })?;
 
         let resp = http
             .client
@@ -166,10 +169,9 @@ impl CloudProvider for DropboxProvider {
             .await
             .map_err(|e| AppError::DropboxError(e.to_string()))?;
 
-        let path_display = entry
-            .path_display
-            .as_deref()
-            .ok_or_else(|| AppError::SharingLinkNotInAccount(url.to_string()))?;
+        let path_display = entry.path_display.as_deref().ok_or_else(|| {
+            AppError::DropboxError(format!("get_metadata returned no path_display for {id}"))
+        })?;
         let target = if entry.tag == "folder" {
             path_display
         } else {

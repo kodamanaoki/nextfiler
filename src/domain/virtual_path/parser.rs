@@ -329,19 +329,34 @@ impl VirtualPath {
     /// 判定を**ホスト直下の位置**で行うので、`s` や `scl` という名前のフォルダーが実在しても
     /// 衝突しない——利用者のフォルダーは必ず `…/home/` の下に来る（#1800）。
     pub fn is_dropbox_sharing_url(s: &str) -> bool {
-        let Some(rest) = s.strip_prefix(super::DROPBOX_HOST_URL) else {
-            return false;
-        };
-        let Some(path) = rest.strip_prefix('/') else {
-            return false;
-        };
+        Self::dropbox_sharing_link_is_folder(s).is_some()
+    }
+
+    /// Dropbox の共有リンクなら「フォルダーを指すか」を返す。共有リンクでなければ `None`
+    /// （#1806）。
+    ///
+    /// 綴りの解析はここ 1 本きりで、[`Self::is_dropbox_sharing_url`] はこれの
+    /// `is_some()` として定義されている。**「共有リンクか」と「ファイルかフォルダーか」を
+    /// 別々に解析させない**——`.url` ショートカットの種別判定（`internet_shortcut` の
+    /// `is_definitely_file`）が独自にセグメントを割っていると、新しい綴りを片方だけに足した
+    /// 時点で「共有リンクだが種別不明」になり、ファイルのリンクが遷移対象へ回る（#1873 で
+    /// 2 経路を分かれない形へ寄せたのと同じ理由）。
+    pub fn dropbox_sharing_link_is_folder(s: &str) -> Option<bool> {
+        let path = s.strip_prefix(super::DROPBOX_HOST_URL)?.strip_prefix('/')?;
         // クエリ（`?rlkey=…`）も区切りとして割る。`…/scl/fo?x` のような短い綴りでも
         // 先頭セグメントを取り違えない。
         let mut segments = path.split(['/', '?']);
         match segments.next() {
-            Some("s") | Some("sh") => true,
-            Some("scl") => matches!(segments.next(), Some("fi") | Some("fo")),
-            _ => false,
+            // 旧形式。`s` がファイル、`sh` がフォルダー。
+            Some("s") => Some(false),
+            Some("sh") => Some(true),
+            Some("scl") => match segments.next() {
+                Some("fi") => Some(false),
+                Some("fo") => Some(true),
+                // Paper（`/scl/pr/…`）等は開ける場所ではない。
+                _ => None,
+            },
+            _ => None,
         }
     }
 
