@@ -573,9 +573,18 @@ impl StatusUiController {
             // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
             can_go_back: pane.active_tab().navigator.can_go_back(),
             can_go_forward: pane.active_tab().navigator.can_go_forward(),
-            // トグルの現在状態（#1266）はここでは取らない（上のコメント参照）。アイコンサイズ段
-            // （#883）とグループ表示の基準（#880）も同じ扱いで、既定のまま置く。
-            tree_visible: false,
+            // ツリー表示中（#1468）。**トグルの現在状態だが、ここで埋める。** 他のトグルと
+            // 違って `enabled` の述語（`is_tree_visible`）としても使われており、既定の `false`
+            // を残すと `tree-reveal-current` / `tree-collapse-all` / `tree-collapse-others` が
+            // コマンドパレットの候補から丸ごと消える（パレットは `palette_candidates` で
+            // `(c.enabled)(ctx)` を見る）。**ツリーが行で埋まって余白メニューが開けないときは
+            // パレットが唯一の到達経路**なので、消えると届く道が 1 つも無くなる。
+            // ホットパスへ入れて安全なのは `LayoutState` の bool を 1 つ読むだけだからで、
+            // config も FS も触らない。
+            tree_visible: state.ui.layout_state.show_tree_view,
+            // ここから下は純粋にチェック表示だけのトグル（#1266）。`enabled` の述語が見ないので
+            // 既定のまま残す（上のコメントの理由）。アイコンサイズ段（#883）とグループ表示の
+            // 基準（#880）も同じ扱い。
             toolbar_visible: false,
             status_bar_visible: false,
             dual_pane: false,
@@ -603,7 +612,8 @@ impl StatusUiController {
             .get(state.ui.pane_manager.active_pane_index())
             .and_then(|p| p.active_tab().list_view.as_ref());
         CommandContext {
-            tree_visible: state.ui.layout_state.show_tree_view,
+            // ツリー表示中は土台の `command_context` が既に埋めている（#1468）。ここで
+            // 書き直すと、有効条件として使われる値の出どころが 2 か所へ割れる。
             // ツールバー / ステータスバー（#1505）。ツリーと同じウィンドウ全体の状態で、
             // 読み取りに FS も config も触らない。
             toolbar_visible: state.ui.layout_state.show_toolbar,
@@ -715,27 +725,31 @@ mod tests {
         contexts
     }
 
-    /// トグル項目の現在状態（#1266）を運ぶのはメニュー用の文脈だけで、選択のたびに走る
-    /// `command_context` は埋めないこと。
+    /// **チェック表示にしか使わない**トグル状態（#1266）を運ぶのはメニュー用の文脈だけで、
+    /// 選択のたびに走る `command_context` は埋めないこと。
     ///
     /// 隠しファイルの解決は config 読み取りを伴うため、ホットパスへ混ざると矢印キー 1 打ごとに
     /// UI スレッドでファイル I/O が走る。「メニューでは付く」ことと「ホットパスでは取らない」
     /// ことは同時に固定しないと、どちらか一方だけの実装へ戻ってしまう。
+    ///
+    /// **`tree_visible` は対象外**（#1468）。あれは `enabled` の述語としても使われるため、
+    /// ホットパス側でも埋める——固定していたせいでツリーのコマンドがコマンドパレットから
+    /// 消えていた。境界は「config / FS を読むか」であって「トグルかどうか」ではない。
+    /// ツリー側の固定は `command_context_reports_whether_the_tree_is_visible` が持つ。
     #[test]
-    fn only_the_menu_context_carries_toggle_states() {
+    fn only_the_menu_context_carries_check_only_toggle_states() {
         let mut state = create_test_state();
-        state.ui.layout_state.show_tree_view = true;
         state.ui.layout_state.preview_visible = true;
 
         let hot = StatusUiController::command_context(&state);
         assert!(
-            !hot.tree_visible && !hot.preview_visible,
-            "選択のたびに走る文脈はトグル状態を埋めない"
+            !hot.preview_visible,
+            "選択のたびに走る文脈はチェック専用のトグル状態を埋めない"
         );
 
         let menu = StatusUiController::menu_command_context(&state);
         assert!(
-            menu.tree_visible && menu.preview_visible,
+            menu.preview_visible,
             "メニュー用の文脈は現在のトグル状態を運ぶ"
         );
         assert_eq!(
@@ -768,6 +782,82 @@ mod tests {
             assert_eq!(
                 menu.status_bar_visible, on,
                 "on={on}: ステータスバーの表示状態"
+            );
+        }
+    }
+
+    /// ツリー表示中が文脈へ載ること（#1468）。**ホットパスの `command_context` にも要る。**
+    ///
+    /// ここが決め打ちの `false` だと、`enabled: is_tree_visible` のコマンドが
+    /// コマンドパレットの候補から丸ごと消える——パレットは `command_context` を引き、
+    /// `palette_candidates` が `(c.enabled)(ctx)` で候補を絞るため。#1752 の
+    /// `tree-reveal-current` / `tree-collapse-all` は起票以来ずっと出ていなかった。
+    ///
+    /// トグルの現在状態をここで取らないのは config / FS の読み取りを避けるためだが
+    /// （`menu_command_context` の役割分担）、これは `LayoutState` の bool を 1 つ読むだけで、
+    /// かつ**チェック表示ではなく有効条件**として使われている。
+    #[test]
+    fn command_context_reports_whether_the_tree_is_visible() {
+        let mut state = create_test_state();
+
+        state.ui.layout_state.show_tree_view = true;
+        assert!(
+            StatusUiController::command_context(&state).tree_visible,
+            "ツリー表示中なのに文脈が非表示と言っている"
+        );
+        assert!(
+            StatusUiController::menu_command_context(&state).tree_visible,
+            "メニュー用の文脈も同じ（`command_context` を土台にする）"
+        );
+
+        state.ui.layout_state.show_tree_view = false;
+        assert!(
+            !StatusUiController::command_context(&state).tree_visible,
+            "ツリー非表示なのに文脈が表示中と言っている"
+        );
+    }
+
+    /// ツリー表示中なら、ツリーのコマンドがコマンドパレットの候補に出ること（#1468）。
+    ///
+    /// これが利用者に見えていた症状そのもの——余白メニューは「ツリーが行で埋まると余白が
+    /// 無くなる」ため、パレットが唯一の到達経路になる場面がある（#1530 と同型の理由で
+    /// レジストリへ登録してある）。**登録しただけでは届かない**ことを見張る。
+    ///
+    /// 名前で 1 つずつ引かずレジストリを走査するのは、`enabled: is_tree_visible` を持つ
+    /// コマンドが増えたときに自動で対象へ入るようにするため。
+    #[test]
+    fn tree_commands_reach_the_command_palette_while_the_tree_is_shown() {
+        use crate::presentation::command_registry::{self, PaletteTarget};
+
+        let mut state = create_test_state();
+        state.ui.layout_state.show_tree_view = true;
+        let ctx = StatusUiController::command_context(&state);
+
+        // 「ツリー表示中だけ有効」なコマンドを、`tree_visible` **だけ**が違う 2 つの文脈で
+        // 選び分ける。実際の文脈（`ctx`）で絞ると、その `tree_visible` が壊れているときに
+        // 対象が 0 件になり、検査が空回りしたまま緑になる。
+        let mut on = ctx;
+        on.tree_visible = true;
+        let mut off = ctx;
+        off.tree_visible = false;
+        let tree_only: Vec<&command_registry::Command> = command_registry::COMMANDS
+            .iter()
+            .filter(|c| c.in_palette && (c.enabled)(&on) && !(c.enabled)(&off))
+            .collect();
+        assert!(
+            tree_only.len() >= 3,
+            "ツリー表示中だけ有効なパレット掲載コマンドを {} 件しか拾えていない",
+            tree_only.len()
+        );
+
+        for command in tree_only {
+            let hits = command_registry::palette_candidates(command.name, &ctx, &[]);
+            assert!(
+                hits.iter()
+                    .any(|e| e.target == PaletteTarget::Builtin(command.id)),
+                "'{}' がコマンドパレットの候補に出ない（候補 {} 件）",
+                command.name,
+                hits.len()
             );
         }
     }
