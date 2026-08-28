@@ -20,7 +20,7 @@ use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ─── テスト用スキャフォールド ─────────────────────────────────────────────────
 
@@ -96,8 +96,11 @@ fn url_to_api_path_root_is_empty() {
 ///
 /// 畳んでいた頃は、共有リンクを貼るとエラーも警告も出さずに `files/list_folder` が
 /// **アカウントのルート**を列挙し、実機ではルートを開いたのと区別が付かなかった。
-/// 入口（`from_string`）が `/home` 配下だけを `VirtualPath::Dropbox` にするようになった今も、
-/// **同じ握り潰しを二度と作らない**ためにここで型として塞ぐ。
+///
+/// #1806 で入口は共有リンクも `VirtualPath::Dropbox` として受けるようになったが、それは
+/// 列挙の入口（`resolve_sharing_url`）が**正規パスへ差し替えてから**ここへ渡す形なので、
+/// この関数の契約は変わらない——共有リンクをそのまま渡されたらエラーである。**同じ握り潰しを
+/// 二度と作らない**ためにここで型として塞ぐ。
 #[test]
 fn url_to_api_path_rejects_urls_outside_home() {
     for url in [
@@ -280,6 +283,228 @@ fn list_folder_response_parses_pagination_fields() {
     assert_eq!(resp.entries.len(), 1);
     assert_eq!(resp.cursor, "CUR");
     assert!(resp.has_more);
+}
+
+// ─── 共有リンクの解決（#1806, mockito）─────────────────────────────────────
+
+/// フォルダーの共有リンク（現行形式）。`rlkey` はリンクの一部なので綴りに含める。
+const FOLDER_SHARING_URL: &str = "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k1&dl=0";
+/// ファイルの共有リンク（旧形式）。
+const FILE_SHARING_URL: &str = "https://www.dropbox.com/s/xyz789/report.xlsx?dl=0";
+
+/// フォルダーの共有リンクは**正規パスの列挙へ差し替わる**（#1806）。
+///
+/// 差し替えてしまえば以降は普通の項目とまったく同じ経路——子のパスも `join` / `parent` も
+/// ダウンロードも、共有リンク専用の第 2 のパス空間を持たずに成立する。
+///
+/// **大小は `path_display` 側が正。** 1 往復目が返す `path_lower` をそのまま項目 URL にすると
+/// `…/home/work/aaa` になり、通常ナビゲーションが作る `…/home/Work/AAA` と**別の値**になる。
+/// タブ合流（#1712）・履歴の重複排除・現在パスとの一致判定はいずれも値の等価で見ているので、
+/// 揃って外れる。2 往復目（`files/get_metadata`）はそのために払っている。
+#[test]
+fn sharing_link_listing_resolves_to_the_canonical_path() {
+    let mut server = Server::new();
+    let _meta = server
+        .mock("POST", "/sharing/get_shared_link_metadata")
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({ "url": FOLDER_SHARING_URL }),
+        ))
+        .with_status(200)
+        // `path_lower` は小文字化されている（Dropbox の仕様）。
+        .with_body(r#"{".tag":"folder","id":"id:abc","name":"AAA","path_lower":"/work/aaa"}"#)
+        .expect(1)
+        .create();
+    let _get = server
+        .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({ "path": "id:abc" }),
+        ))
+        .with_status(200)
+        .with_body(r#"{".tag":"folder","name":"AAA","path_display":"/Work/AAA"}"#)
+        .expect(1)
+        .create();
+    let _list = server
+        .mock("POST", "/files/list_folder")
+        // 列挙は**解決後の API パス**へ行く。共有リンクのまま送ると `url_to_api_path` が
+        // 剥がせずエラーになる（#1800 でルート指定へ畳むのをやめた）。
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({ "path": "/Work/AAA" }),
+        ))
+        .with_status(200)
+        .with_body(
+            r#"{"entries":[
+                {".tag":"file","name":"a.txt","path_display":"/Work/AAA/a.txt","size":3}
+            ],"cursor":"","has_more":false}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    // 解決前はキャッシュが空なので差し替え材料も無い（`SharingUrlResolver` は no-op）。
+    assert_eq!(
+        fs.resolve_canonical_path(Path::new(FOLDER_SHARING_URL)),
+        None
+    );
+
+    let items = collect_directory(&fs, Path::new(FOLDER_SHARING_URL)).expect("list should succeed");
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].path,
+        PathBuf::from("https://www.dropbox.com/home/Work/AAA/a.txt"),
+        "子は正規のパス空間に乗ること"
+    );
+
+    // 列挙が埋めたキャッシュを `SharingUrlResolver` が読み、タブのパスが正規 URL へ変わる。
+    assert_eq!(
+        fs.resolve_canonical_path(Path::new(FOLDER_SHARING_URL)),
+        Some(PathBuf::from("https://www.dropbox.com/home/Work/AAA")),
+        "`path_lower` の小文字ではなく `path_display` の綴りであること"
+    );
+}
+
+/// ファイルの共有リンクは**親フォルダー**へ解決する（#1806）。
+///
+/// ファイル自身のパスを返しても `files/list_folder` が `not_folder` で落ちるだけで、利用者は
+/// 何も見られない——それでは「この URL は開けません」で止まる #1800 の状態と変わらない。
+/// 親フォルダーを開けば目的のファイルはその一覧の中にあり、アドレスバーとパンくずも解決先を
+/// 表示するので、どこが開いたのかは隠れない。
+#[test]
+fn sharing_link_to_a_file_resolves_to_its_parent_folder() {
+    let mut server = Server::new();
+    let _meta = server
+        .mock("POST", "/sharing/get_shared_link_metadata")
+        .with_status(200)
+        .with_body(
+            r#"{".tag":"file","id":"id:f1","name":"report.xlsx","path_lower":"/work/report.xlsx"}"#,
+        )
+        .create();
+    let _get = server
+        .mock("POST", "/files/get_metadata")
+        .with_status(200)
+        .with_body(r#"{".tag":"file","name":"report.xlsx","path_display":"/Work/report.xlsx"}"#)
+        .create();
+    let _list = server
+        .mock("POST", "/files/list_folder")
+        .match_body(Matcher::PartialJson(serde_json::json!({ "path": "/Work" })))
+        .with_status(200)
+        .with_body(
+            r#"{"entries":[
+                {".tag":"file","name":"report.xlsx","path_display":"/Work/report.xlsx","size":9}
+            ],"cursor":"","has_more":false}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let items = collect_directory(&fs, Path::new(FILE_SHARING_URL)).expect("list should succeed");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "report.xlsx");
+    assert_eq!(
+        fs.resolve_canonical_path(Path::new(FILE_SHARING_URL)),
+        Some(PathBuf::from("https://www.dropbox.com/home/Work"))
+    );
+}
+
+/// ルート直下のファイルの共有リンクはルートへ落ちる（#1806）。
+///
+/// 親を素で `rsplit('/')` すると空文字列になり、`path_display_to_url("")` が `…/home` を返す
+/// ——Dropbox API のルート指定は空文字列なので、そこまで揃って初めて列挙が成立する。
+#[test]
+fn sharing_link_to_a_file_at_the_root_resolves_to_the_root() {
+    let mut server = Server::new();
+    let _meta = server
+        .mock("POST", "/sharing/get_shared_link_metadata")
+        .with_status(200)
+        .with_body(r#"{".tag":"file","id":"id:f2","name":"a.txt","path_lower":"/a.txt"}"#)
+        .create();
+    let _get = server
+        .mock("POST", "/files/get_metadata")
+        .with_status(200)
+        .with_body(r#"{".tag":"file","name":"a.txt","path_display":"/a.txt"}"#)
+        .create();
+    let _list = server
+        .mock("POST", "/files/list_folder")
+        .match_body(Matcher::PartialJson(serde_json::json!({ "path": "" })))
+        .with_status(200)
+        .with_body(r#"{"entries":[],"cursor":"","has_more":false}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    collect_directory(&fs, Path::new(FILE_SHARING_URL)).expect("list should succeed");
+    assert_eq!(
+        fs.resolve_canonical_path(Path::new(FILE_SHARING_URL)),
+        Some(PathBuf::from("https://www.dropbox.com/home"))
+    );
+}
+
+/// 他人が作った共有リンクは**そうと分かるエラー**で止める（#1806）。
+///
+/// `path_lower` は「リンク先が自分の Dropbox にあり、かつリンクの作成者も自分」のときだけ
+/// 返る。欠けていれば自分のパス空間に居場所が無いので、翻訳先がそもそも存在しない。
+/// [`AppError::UnsupportedUrl`]（「この URL は開けません」）と分けるのは、**URL の綴りは
+/// 正しい**から——打ち直しても直らないので、案内すべきことが違う。
+///
+/// **2 往復目は起きない。** `id` があっても `files/get_metadata` は自分の項目しか引けず、
+/// 投げれば 409 が返るだけで往復が 1 つ無駄になる。
+#[test]
+fn sharing_link_outside_the_account_is_reported_as_such() {
+    let mut server = Server::new();
+    let _meta = server
+        .mock("POST", "/sharing/get_shared_link_metadata")
+        .with_status(200)
+        // 他人のリンクでも `id` と `name` は返る。分岐の材料は `path_lower` の有無だけ。
+        .with_body(r#"{".tag":"folder","id":"id:zzz","name":"Shared"}"#)
+        .expect(1)
+        .create();
+    let no_get = server
+        .mock("POST", "/files/get_metadata")
+        .with_status(200)
+        .with_body(r#"{".tag":"folder","name":"Shared","path_display":"/Shared"}"#)
+        .expect(0)
+        .create();
+    let no_list = server
+        .mock("POST", "/files/list_folder")
+        .with_status(200)
+        .with_body(r#"{"entries":[],"cursor":"","has_more":false}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let err = collect_directory(&fs, Path::new(FOLDER_SHARING_URL)).expect_err("should fail");
+    assert!(
+        matches!(&err, AppError::SharingLinkNotInAccount(u) if u == FOLDER_SHARING_URL),
+        "共有リンクの URL つきで「自分のアカウントに無い」と言うこと: {err:?}"
+    );
+    no_get.assert();
+    no_list.assert();
+    // 失敗した以上キャッシュは埋まらない。共有リンクのままの値が残るが、`parent()` /
+    // `join()` がそれを不透明な locator として扱うので壊れない（#1796 / #1808）。
+    assert_eq!(
+        fs.resolve_canonical_path(Path::new(FOLDER_SHARING_URL)),
+        None
+    );
+}
+
+/// **共有リンクの基点ではサーバー検索を引き受けない**（#1806）。
+///
+/// `search_v2` の `options.path` は `url_to_api_path` を通した API パスを要求するが、共有リンクは
+/// それで剥がせない。走査へ譲れば、走査が呼ぶ列挙の側で解決が効いて正規パスの配下が普通に
+/// 検索される（Graph 双子の `search_capability_declines_sharing_link_bases` と同じ整理）。
+///
+/// **対照が要る**——「常に偽」にする変異は共有リンクだけ見ていても通ってしまう。
+#[test]
+fn search_capability_declines_sharing_link_bases() {
+    // 往復は起きない（能力宣言は純粋な判定）。ベース URL は使われない。
+    let fs = create_test_fs("http://127.0.0.1:1");
+    let query = SearchQuery::new("report");
+    for url in [FOLDER_SHARING_URL, FILE_SHARING_URL] {
+        assert!(
+            !fs.supports_search(Path::new(url), &query),
+            "共有リンクの基点は引き受けない: {url}"
+        );
+    }
+    assert!(
+        fs.supports_search(&home_url("Work"), &query),
+        "通常の場所は従来どおり引き受ける"
+    );
 }
 
 // ─── 一覧（list_folder / continue, mockito）─────────────────────────────────

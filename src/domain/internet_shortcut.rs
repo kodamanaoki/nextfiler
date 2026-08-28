@@ -63,9 +63,10 @@ pub fn parse_internet_shortcut(content: &str) -> Option<String> {
 /// OneDrive と解釈してしまう。`.url` の中身は他人が作ったファイルから来るため、ここで
 /// ホストを固めておかないと一般 Web URL がペイン遷移（→ 列挙エラー）へ流れる。
 ///
-/// 共有リンク（`/:f:/s/…` / `1drv.ms/f/…`）は**そのまま**返す。正規 URL への解決は
-/// ナビゲーション側（`list_sharing_url` → `SharingUrlResolver`）が担うので、ここで先回りして
-/// 解決する必要はない（アドレスバーに共有リンクを貼ったときと同じ経路に乗る）。
+/// 共有リンク（`/:f:/s/…` / `1drv.ms/f/…` / Dropbox の `…/scl/fo/…`）は**そのまま**返す。
+/// 正規 URL への解決はナビゲーション側（`list_sharing_url` / `resolve_sharing_url` →
+/// `SharingUrlResolver`）が担うので、ここで先回りして解決する必要はない（アドレスバーに
+/// 共有リンクを貼ったときと同じ経路に乗る）。
 ///
 /// **戻り値は「候補」で、フォルダーだと確定したわけではない。** 構文でファイルと判る共有
 /// リンク（`/:x:/` 等）だけはここで落とすが、正規 URL がフォルダーかファイルかは URL からは
@@ -124,8 +125,12 @@ fn is_cloud_host(url: &str) -> bool {
 /// 確定できるのは共有リンクだけ。SharePoint / OneDrive の共有リンクは `/:f:/` `/:x:/` `/:w:/`
 /// のようにパス先頭で対象種別を明示しており、`f` がフォルダー、それ以外はドキュメント。
 /// 1drv.ms 短縮リンクもホスト直下の 1 文字セグメントが同じ役割を持つ。共有リンクは
-/// `get_item()` で実体を引けない（Graph の共有リンク API は別経路）ので、**この構文が唯一の
+/// `get_item()` で実体を引けない（共有リンクの API は別経路）ので、**この構文が唯一の
 /// 手掛かり**。
+///
+/// **Dropbox はドメインの [`VirtualPath::dropbox_sharing_link_is_folder`] に委ねる**（#1806）。
+/// 綴りを割る規則を 2 か所に持つと、新しい共有リンク形式を片方だけに足した時点で
+/// 「共有リンクだが種別不明」になり、ファイルのリンクが遷移対象へ回る。
 ///
 /// 正規 URL については何も判定しない（`false` を返す）。末尾セグメントの拡張子で推測する手も
 /// あるが、`README` のような拡張子なしファイルをフォルダーと誤判定し、遷移して列挙エラーに
@@ -134,6 +139,10 @@ fn is_cloud_host(url: &str) -> bool {
 /// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
 /// リンク先の FS へ `get_item()` を投げて実体で確定させる。
 fn is_definitely_file(url: &str) -> bool {
+    // Dropbox は綴りの解析をドメイン側の 1 本へ委ねる（#1806）。
+    if let Some(is_folder) = VirtualPath::dropbox_sharing_link_is_folder(url) {
+        return !is_folder;
+    }
     let path = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -159,6 +168,8 @@ fn is_definitely_file(url: &str) -> bool {
 ///   → 先頭セグメントが `:f:` 形式
 /// - 個人用 OneDrive 短縮リンク: `https://1drv.ms/f/c/{cid}/{id}`
 ///   → 先頭セグメントが 1 文字
+///
+/// Dropbox はここを通らない（[`is_definitely_file`] が先にドメインの述語で決める・#1806）。
 fn sharing_kind_marker<'a>(host: &str, segments: &[&'a str]) -> Option<&'a str> {
     let first = segments.first()?;
     if host.eq_ignore_ascii_case("1drv.ms") {
@@ -281,26 +292,43 @@ mod tests {
         ));
     }
 
-    /// **Dropbox の共有リンクは遷移対象にしない**（#1800）。
+    /// **Dropbox の共有リンクはフォルダーだけが遷移対象**（#1806）。
     ///
-    /// `.url` に保存された共有リンクはアドレスバーへ貼るのと同じ経路に入るので、受けていた頃は
-    /// 「リンク先のフォルダーへ遷移した」ように見えて実体はアカウントのルートだった。ここで
-    /// `None` を返すと `ShortcutResolveJob` は `Unresolved` のまま `.url` をシェルへ委譲する
-    /// ——つまり**ブラウザーで共有リンクが開く**。SharePoint / OneDrive の共有リンクが遷移
-    /// 対象なのは、そちらに解決経路（`list_sharing_url`）があるから。
+    /// #1800 の時点では解決経路が無かったため 3 形すべてを `None`（＝ブラウザー委譲）にして
+    /// いた。#1806 で `resolve_sharing_url` が付いたので、SharePoint / OneDrive の共有リンクと
+    /// 同じ扱い——遷移対象として返し、正規 URL への解決はナビゲーション側が担う——へ揃える。
+    ///
+    /// **ファイルの共有リンク（`scl/fi` / 旧 `s`）は従来どおりブラウザーへ落とす。** 綴りだけで
+    /// ファイルと確定できる（[`is_definitely_file`]）ので、`.url` をダブルクリックした利用者の
+    /// 意図は「そのファイルを開く」であって「そのファイルが入っているフォルダーを開く」では
+    /// ない。アドレスバーへ貼ったときに親フォルダーへ解決するのとは**入口が違うので答えも違う**。
     #[test]
-    fn rejects_dropbox_sharing_links() {
+    fn maps_dropbox_folder_sharing_links_but_not_file_ones() {
+        for url in [
+            "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
+            // 旧形式のフォルダー共有リンク。
+            "https://www.dropbox.com/sh/hij012/AAB?dl=0",
+        ] {
+            assert!(
+                matches!(cloud_location_for_url(url), Some(VirtualPath::Dropbox { url: u }) if u == url),
+                "フォルダーの共有リンクは遷移対象（綴りはそのまま）: {url}"
+            );
+        }
         for url in [
             "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k&dl=0",
-            "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
             "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
         ] {
             assert_eq!(
                 cloud_location_for_url(url),
                 None,
-                "共有リンクは遷移させずブラウザーへ落とすこと: {url}"
+                "ファイルの共有リンクはブラウザーへ落とすこと: {url}"
             );
         }
+        // 共有リンクですらない dropbox.com のページは従来どおり対象外。
+        assert_eq!(
+            cloud_location_for_url("https://www.dropbox.com/login"),
+            None
+        );
     }
 
     /// 一般 Web URL は遷移対象にしない（従来どおりブラウザーで開く）。

@@ -3491,29 +3491,112 @@ fn dropbox_home_url_is_the_host_plus_home() {
     );
 }
 
-/// dropbox.com の URL でも **`/home` 配下でないものは Dropbox の場所ではない**（#1800）。
+/// Dropbox の共有リンクは**貼られた綴りのまま**受ける（#1806）。
 ///
-/// 受けていた頃は、共有リンクを貼るとエラーも警告も出さずに**アカウントのルートの中身**が
-/// 一覧に出た（FS 側の `url_to_api_path` が `/home` を剥がせないと空文字列＝ Dropbox API の
-/// ルート指定を返していたため）。実機の対照ビルドでは**ルートを開いたのと区別が付かない**
-/// ——一覧・パンくず・タブのいずれも「Dropbox のルート」そのもので、警告は出ない。つまり
-/// 利用者からは共有リンクの中身が開けたようにしか見えない。
+/// `rlkey` は「リンクの一部」——落とすと Dropbox 側でリンクが成立しない。`/home` 配下の
+/// クエリ（`?role=…` / `?preview=…`）は場所を表さないので格納時に落とす（#1788）のと
+/// **正反対の扱い**で、同じ `dropbox.com` のホストの下で経路を分けている。SharePoint /
+/// OneDrive の共有リンクを `normalize_https_url_for_input` に通さないのと同じ理由。
 ///
-/// 受けないと `Physical` のまま末尾の fallback へ落ち、`UnsupportedSchemeProvider` が
-/// 「この URL は開けません」で止める（#1302）。**黙ってルートを出すよりは開けないと言う方が
-/// 正しい。**
+/// 表示（アドレスバー）も対で恒等写像でなければ往復しない。復号すると `A%23B` が `A#B` に
+/// なり、打ち直すと `#` がフラグメント境界になって `rlkey` ごとクエリでなくなる。
+#[test]
+fn dropbox_sharing_links_are_stored_verbatim() {
+    for url in [
+        // ブラウザーの「リンクをコピー」で得られる現行形式（フォルダー / ファイル）。
+        "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k1&dl=0",
+        "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k2&dl=0",
+        // 旧形式（ファイル / フォルダー）。
+        "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+        "https://www.dropbox.com/sh/hij012/AAB?dl=0",
+        // クエリ無し・**符号化済みの通常文字を含む形**。末尾が不透明なトークンだけの例は、
+        // 割り方や復号を間違えていても素通しする（#1793 の教訓）。
+        "https://www.dropbox.com/scl/fo/def456/A%23B",
+    ] {
+        let vp = VirtualPath::from_string(url);
+        assert_eq!(
+            vp,
+            VirtualPath::Dropbox {
+                url: url.to_string()
+            },
+            "共有リンクは 1 文字も変えずに格納すること: {url}"
+        );
+        assert!(vp.is_opaque_sharing_location(), "不透明な locator: {url}");
+        // 表示 → 打ち直しで同じ値へ戻る（往復）。
+        assert_eq!(vp.address_bar_path(), url, "表示も恒等写像: {url}");
+        assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
+        assert_eq!(vp.to_canonical_url(), url, "正規 URL も恒等: {url}");
+    }
+}
+
+/// どの綴りを Dropbox の共有リンクと呼ぶか（#1806）。
+///
+/// **ドメインと FS 境界がこの 1 本を共有する。** 別に持つと、ドメインが「通常の項目」と
+/// 読む URL を FS が共有リンク解決へ投げる食い違いになる（PR #1814 レビュー P2 と同型）。
+#[test]
+fn dropbox_sharing_link_spellings() {
+    for url in [
+        "https://www.dropbox.com/scl/fi/abc/x.txt",
+        "https://www.dropbox.com/scl/fo/abc/AAA",
+        "https://www.dropbox.com/scl/fo/abc/AAA?rlkey=k&dl=0",
+        "https://www.dropbox.com/s/abc/x.txt",
+        "https://www.dropbox.com/sh/abc/AAB",
+    ] {
+        assert!(
+            VirtualPath::is_dropbox_sharing_url(url),
+            "共有リンクとして受けること: {url}"
+        );
+    }
+    for url in [
+        // 通常の場所。**`s` / `scl` という名前のフォルダーが実在しても衝突しない**——
+        // 利用者のフォルダーは必ず `/home` の下に来る。
+        "https://www.dropbox.com/home/Work",
+        "https://www.dropbox.com/home/s/x.txt",
+        "https://www.dropbox.com/home/scl/fo/AAA",
+        "https://www.dropbox.com/home",
+        // `/scl/` の下でも `fi` / `fo` 以外は開ける場所ではない（Paper など）。
+        "https://www.dropbox.com/scl/pr/abc/paper",
+        "https://www.dropbox.com/scl",
+        // 先頭セグメントが**似ているだけ**の綴り。
+        "https://www.dropbox.com/scloud/abc",
+        "https://www.dropbox.com/shared/abc",
+        "https://www.dropbox.com/login",
+        // ホストのみ / 別ホスト。
+        "https://www.dropbox.com",
+        "https://www.dropbox.com/",
+        "https://dropbox.com/s/abc/x.txt",
+        "https://example.com/s/abc/x.txt",
+    ] {
+        assert!(
+            !VirtualPath::is_dropbox_sharing_url(url),
+            "共有リンクではない: {url}"
+        );
+    }
+}
+
+/// dropbox.com の URL でも **`/home` 配下でも共有リンクでもないものは Dropbox の場所ではない**
+/// （#1800 / #1806）。
+///
+/// 前方一致だけで受けていた頃は、共有リンクを貼るとエラーも警告も出さずに**アカウントの
+/// ルートの中身**が一覧に出た（FS 側の `url_to_api_path` が `/home` を剥がせないと空文字列
+/// ＝ Dropbox API のルート指定を返していたため）。実機の対照ビルドでは**ルートを開いたのと
+/// 区別が付かない**——一覧・パンくず・タブのいずれも「Dropbox のルート」そのもので、警告は
+/// 出ない。つまり利用者からは共有リンクの中身が開けたようにしか見えなかった。
+///
+/// #1806 で共有リンクは**解決して開く**ようになったので、そちらは
+/// [`dropbox_sharing_links_are_stored_verbatim`] の担当。ここに残るのは「解決先を持たない
+/// dropbox.com のページ」で、受けないと `Physical` のまま末尾の fallback へ落ち、
+/// `UnsupportedSchemeProvider` が「この URL は開けません」で止める（#1302）。
 #[test]
 fn dropbox_urls_outside_home_are_not_dropbox_locations() {
     for url in [
-        // 現行形式の共有リンク（ブラウザーの「リンクをコピー」で得られるのはこの形）。
-        "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k&dl=0",
-        // フォルダーの共有リンク。
-        "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
-        // 旧形式の共有リンク。
-        "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
         // dropbox.com 上の任意のページ。
         "https://www.dropbox.com/login",
         "https://www.dropbox.com/h",
+        // 共有リンクに**似た**綴り。`/scl/` の下は `fi` / `fo` だけが共有リンクで、Paper
+        // （`/scl/pr/`）などは開ける場所ではない（#1806）。ここを緩めると、解決できない
+        // 綴りが `Dropbox` として受け付けられてしまう。
+        "https://www.dropbox.com/scl/pr/abc123/paper",
         // `/home` の**隣**。前置に境界が無いと `work/x` という先頭スラッシュ無しの API パスに
         // なる（`/home` を剥がした残りがそのまま送られる）。
         "https://www.dropbox.com/homework/x",
@@ -3873,6 +3956,11 @@ fn a_sharing_link_has_no_children() {
         // トークンの無い共有リンク。**符号化済みの通常文字を含む形**を必ず入れる——末尾が
         // 不透明なトークンだけの例は、割り方を間違えていても素通しする（#1793 の教訓）。
         "https://contoso.sharepoint.com/:f:/s/Team/A%23B",
+        // Dropbox の共有リンク（#1806）。`https_url_join` はクエリの手前へ子を差し込むので、
+        // 素通しすると `…/AAA/a.txt?rlkey=k` という**綴りは整っているのに解決できない**値が
+        // でき、しかも `is_dropbox_sharing_url` に一致し続けて共有リンクとして再解決される。
+        "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k&dl=0",
+        "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
     ] {
         let vp = VirtualPath::from_string(url);
         assert!(vp.is_opaque_sharing_location(), "前提: {url}");
@@ -4011,14 +4099,25 @@ fn onedrive_and_sharepoint_roots_stay_roots_with_a_query() {
     }
 }
 
-/// 共有リンクで使う 4 形。SharePoint（`/:f:/s/`）・OneDrive Business（`/:f:/g/`）・
-/// 短縮リンク（`1drv.ms`）を、クエリ（`?e=…` トークン）の有無ごと並べたもの。
-const SHARING_LINKS: [&str; 5] = [
+/// 共有リンクで使う全形。SharePoint（`/:f:/s/`）・OneDrive Business（`/:f:/g/`）・
+/// 短縮リンク（`1drv.ms`）・Dropbox（`/scl/fo/` `/scl/fi/` と旧形式の `/s/` `/sh/`）を、
+/// クエリ（`?e=…` / `?rlkey=…` トークン）の有無ごと並べたもの。
+///
+/// **共有リンクの性質を問うテストはこの 1 本のリストを引く**（#1806）。サービスを足したときに
+/// 「親は無い」「ルート扱い」「`normalize` は恒等」のどれかだけ確かめ忘れる、を構造で防ぐ。
+const SHARING_LINKS: [&str; 10] = [
     "https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd",
     "https://contoso.sharepoint.com/:f:/s/Team/Ec12345",
     "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999?e=zz",
     "https://contoso-my.sharepoint.com/:f:/g/personal/u/Ec999",
     "https://1drv.ms/f/s!abcd?e=xyz",
+    // Dropbox。`rlkey` は**リンクの一部**で、落とすとリンクが機能しない（#1806）。
+    "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k1&dl=0",
+    "https://www.dropbox.com/scl/fi/abc123/report.xlsx?rlkey=k2&dl=0",
+    "https://www.dropbox.com/scl/fo/def456/AAA",
+    // 旧形式（ファイル / フォルダー）。
+    "https://www.dropbox.com/s/xyz789/notes.txt?dl=0",
+    "https://www.dropbox.com/sh/hij012/AAB?dl=0",
 ];
 
 /// **共有リンクに親は無い**（#1796）。

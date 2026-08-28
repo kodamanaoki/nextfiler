@@ -395,6 +395,13 @@ impl VirtualPathDisplay for VirtualPath {
             // 符号化のまま出すと同じ場所の綴りが 2 通りになる——`file_name()` は復号済みの名前を
             // 返すので、パンくずが `My Work` でアドレスバーだけ `My%20Work` になっていた。
             // 日本語のフォルダーはほぼ全部が `%E6%…` として出る。
+            //
+            // 共有リンク（`…/scl/fo/…?rlkey=…`）だけは SharePoint / OneDrive と同じく
+            // **何も変換せず生のまま出す**（#1806）。`from_string` が貼られた綴りのまま
+            // 格納する以上、対になる表示側も恒等写像でなければ往復しない——復号は
+            // `A%23B` を `A#B` にし、打ち直すと `#` がフラグメント境界になって `rlkey`
+            // ごとクエリでなくなる。判定は `parent()` と同じ合流点の述語 1 本。
+            Self::Dropbox { url } if self.is_opaque_sharing_location() => url.clone(),
             Self::Dropbox { url } => super::url_normalizer::decode_https_url_path_for_display(url),
             // SFTP は path が既にデコード済みのため、そのまま人間可読の URL を表示する。
             // アドレスバーで Enter したとき from_string が同じ VirtualPath を復元する。

@@ -168,8 +168,9 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
-            // 共有リンクに**上位階層は無い**（#1796）。`/:f:/s/Team/Ec12345?e=…` は不透明な
-            // locator であって、`:f:` はライブラリ名でも `s` / `Team` はフォルダーでもない。
+            // 共有リンクに**上位階層は無い**（#1796 / #1806）。`/:f:/s/Team/Ec12345?e=…` も
+            // `…/scl/fo/abc123/x?rlkey=…` も不透明な locator であって、`:f:` はライブラリ名でも
+            // `s` / `Team` / `scl` / `fo` はフォルダーでもない。
             // 下の 2 枝はこれを構造として割るので、素通しすると `%3Af%3A` へ壊れた上に
             // トークンを落とした URL——**開くことも共有リンクと判別することもできない値**——を
             // 「親」として返してしまう。招待された相手が上位を見られる保証も無いので、
@@ -181,7 +182,7 @@ impl VirtualPathOps for VirtualPath {
             //
             // **`Some(self.clone())` にしてはいけない**——`ancestor_chain` が `parent()` を
             // 辿るループなので、自分自身を返すと無限ループになる。
-            Self::SharePoint { .. } | Self::OneDrive { .. }
+            Self::SharePoint { .. } | Self::OneDrive { .. } | Self::Dropbox { .. }
                 if self.is_opaque_sharing_location() =>
             {
                 None
@@ -404,7 +405,10 @@ impl VirtualPathOps for VirtualPath {
                 .last()
                 .is_none_or(|(id, _)| id == GOOGLE_DRIVE_ROOT_ID),
             Self::Box { segments } => segments.last().is_none_or(|(id, _)| id == BOX_ROOT_ID),
-            Self::Dropbox { url } => url == DROPBOX_HOME_URL,
+            // 共有リンクは「リンク 1 本で開いた入れ物そのもの」で、親の中の 1 項目ではない
+            // （#1806。`parent()` が `None` を返すのと対）。SharePoint / OneDrive の共有リンクが
+            // `parent().is_none()` 経由でルートになるのと同じ位置へ揃える。
+            Self::Dropbox { url } => url == DROPBOX_HOME_URL || Self::is_dropbox_sharing_url(url),
             // ルートで `parent()` が `None` を返す系（SharePoint ライブラリルート /
             // OneDrive ドライブルート / サーバー絶対パスの `/`）。
             //

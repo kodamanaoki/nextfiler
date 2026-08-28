@@ -134,10 +134,16 @@ Dropbox のフォルダー/ファイル URL（`https://www.dropbox.com/home/...`
 Dropbox API に `path` 以外の居場所が無いこと（personal / work スペースの切り替えは
 `Dropbox-API-Path-Root` ヘッダーの仕事で、本アプリは未実装）。
 
-**このバリアントになるのは `/home` 配下だけ**（#1800）。ルートの別綴り（ホストのみ・末尾
-スラッシュ）は `…/home` へ潰し、共有リンク（`/scl/fi/…`・`/scl/fo/…`・`/s/…`）等はそもそも
-受けない——受けていた頃は FS がアカウントのルートを黙って列挙し、実機ではルートを開いたのと
-区別が付かなかった。
+**このバリアントになるのは `/home` 配下と共有リンクだけ**（#1800 / #1806）。ルートの別綴り
+（ホストのみ・末尾スラッシュ）は `…/home` へ潰し、それ以外の dropbox.com のページ
+（`/login`・Paper の `/scl/pr/…` 等）はそもそも受けない——前方一致で受けていた頃は FS が
+アカウントのルートを黙って列挙し、実機ではルートを開いたのと区別が付かなかった。
+
+共有リンク（`/scl/fo/…`・`/scl/fi/…`・旧形式の `/sh/…`・`/s/…`）は**貼られた綴りのまま**格納する
+（#1806）。`rlkey` はリンクの一部で、上のクエリ落としを通すとリンク自体が成立しなくなるため、
+`/home` 配下とは正反対の扱いになる。この値は `is_opaque_sharing_location()` が真を返す
+**不透明な locator** で、正規パスへの解決は FS 側（`resolve_sharing_url` →
+`SharingUrlResolver`）が担う。
 
 ### `Box { segments }`
 
@@ -201,10 +207,12 @@ HTTP/OAuth ではなく接続プロファイル + 資格情報で認証するサ
   ├─ starts_with("search://")  → Search（最初の "?" でクエリ境界、base は再帰的に from_string。
   │                                       base が空なら "base=" の退避形式を使う）
   │
+  ├─ is_dropbox_sharing_url(s) → Dropbox（共有リンクは綴りのまま・#1806）
+  │   （https://www.dropbox.com/{scl/fi|scl/fo|s|sh}/... 。rlkey はリンクの一部なので落とさない）
   ├─ dropbox_location_url(s) → Dropbox
   │   （https://www.dropbox.com/home[/...] とルートの別綴り（ホストのみ・末尾スラッシュ）だけ。
-  │     共有リンク（/scl/fi/… /scl/fo/… /s/…）等の /home 配下でない URL は受けず、
-  │     末尾の Physical へ落ちて UnsupportedUrl になる。#1800）
+  │     /home 配下でも共有リンクでもない dropbox.com の URL（/login・Paper の /scl/pr/… 等）は
+  │     受けず、末尾の Physical へ落ちて UnsupportedUrl になる。#1800）
   ├─ starts_with("::{") または starts_with("shell:") → Shell(s)
   │
   ├─ https://onedrive.live.com/...
@@ -259,10 +267,21 @@ https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/file.xlsx
 
 ### 共有リンクの判定
 
-以下のパターンを共有リンクとして扱う（`is_sharepoint_sharing_url()`）:
+以下のパターンを共有リンクとして扱う:
+
+`is_sharepoint_sharing_url()`（SharePoint / OneDrive）
 
 - URL パスに `/:X:/s/` または `/:X:/g/` を含む（`X` はファイルタイプ識別子: `f`, `u`, `b`, `w`, `x`, `p`）
-- URL に `1drv.ms` を含む
+- ホストが `1drv.ms`（**部分文字列ではなくホストで判定する**——`1drv.ms` は項目名として実在しうる）
+
+`is_dropbox_sharing_url()`（Dropbox, #1806）
+
+- `https://www.dropbox.com` の**先頭セグメント**が `s`（旧形式ファイル）・`sh`（旧形式フォルダー）・
+  `scl/fi`（ファイル）・`scl/fo`（フォルダー）のいずれか
+
+この 2 つを `is_opaque_sharing_location()` が「バリアント持ち上げ」でまとめ、構造を読む動詞
+（`parent()` / `join()` / `normalize()` / アドレスバー表示）は**その合流点 1 本だけ**を引く。
+動詞ごとにサービス別の腕を書き写さないための入れ物（#1753 / #1796 / #1806）。
 
 共有リンクは正規化処理をスキップして元の形式を保持する（理由は後述）。
 
@@ -327,7 +346,7 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
 | `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダーへ |
 | `Shell(...)` | `None` — ナビゲーション最上位 |
-| `SharePoint` / `OneDrive`（共有リンク） | `None` — 不透明な locator に上位階層は無い（#1796） |
+| `SharePoint` / `OneDrive` / `Dropbox`（共有リンク） | `None` — 不透明な locator に上位階層は無い（#1796 / #1806） |
 | `SharePoint { ライブラリルート }` | `None` |
 | `OneDrive { Consumer の 1 セグメント以下 }` | `None` |
 | `OneDrive { Business の 3 セグメント以下 }` | `None` |
@@ -359,7 +378,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Physical` | `path.join(child)` |
 | `Archive` | `internal_path.join(child)` |
 | `Shell` | `format!("{}\\{}", s, child)` |
-| `SharePoint` / `OneDrive`（共有リンク） | `None` — 不透明な locator に配下は無い（#1808） |
+| `SharePoint` / `OneDrive` / `Dropbox`（共有リンク） | `None` — 不透明な locator に配下は無い（#1808 / #1806） |
 | `SharePoint` / `OneDrive` / `Dropbox` | `child` をエンコードして本体へ足し、クエリを末尾へ付け直す（#1795） |
 | `GoogleDrive` / `Box` | `(child, "")` をセグメント末尾に push。この経路の `child` は**表示名ではなく file_id**（表示名付きで辿るには `google_drive_child()` / `box_child()` / `id_based_child()` を使う） |
 | `Sftp` / `Ftp` / `WebDav` | `path` の末尾 `/` を落として `"{base}/{child}"`。`path` はデコード済みで保持するためエンコードしない |
@@ -389,7 +408,7 @@ UNC 共有ルート（`\\server\share`）は `Path::parent()` が `None` を返�
 | `Archive` | `archive_path` と `internal_path` の両方を正規化 |
 | `Shell` | クローンのみ（変更なし） |
 | `SharePoint` / `OneDrive` | 共有リンク → スキップ / 通常 URL → `normalize_https_url_for_input()` |
-| `GoogleDrive` / `Dropbox` / `Box` | クローンのみ（変更なし） |
+| `GoogleDrive` / `Dropbox` / `Box` | クローンのみ（変更なし。Dropbox の共有リンクもここで恒等） |
 | `Sftp` / `Ftp` / `WebDav` | `path` の `.` / `..` を `normalize_url_path()` で解決し、先頭 `/` を復元する |
 | `Search` | `base` を再帰的に正規化する（`query` はそのまま） |
 

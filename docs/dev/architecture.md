@@ -392,7 +392,7 @@ FS はサポートする能力だけを実装し、`FileSystem` 側のアクセ�
 | `cloud_file_systems.rs`  | 生成済みクラウド FS のスロット保管庫（`CloudFileSystems`）。疑似ルート FS の生成に要る依存（登録フォルダー・ピン留め・設定ストア）も起動時に投入され、ルーターがここから参照する |
 | `ancestry.rs`            | ある `VirtualPath` から「最上位の祖先 → … → 自分自身」の並びを組み立てる（#676）。ツリーの自動展開とパンくずが同じ並びを使う |
 | `navigation_history.rs`  | ナビゲーションの前後移動スタック。永続化と入力履歴は `history_manager.rs` の担当で、ここでは扱わない |
-| `sharing_url_resolver.rs`| SharePoint / OneDrive の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し） |
+| `sharing_url_resolver.rs`| SharePoint / OneDrive / Dropbox の共有リンク URL を、FS 経由で正規 URL へ解決する（共有リンクでなければ素通し。判定はドメインの `is_opaque_sharing_location()` 1 本） |
 
 `build_scheme_providers()` が構築するベクタは **先頭一致**で評価される。実装は以下の 12 種
 （登録されるインスタンスは 17 個）で、**登録順がそのまま優先順**になる。「任意の `Physical` を
