@@ -61,16 +61,137 @@ enum ViewerBlocked {
     NotLocal,
 }
 
+/// `E`（`edit` 動詞で開く、#1886）を押したときに実際に何が起きるか。
+///
+/// [`ViewerAction`] と同じ理由でプロセス起動を伴わない判定部分を切り出してある（拒否条件は
+/// どれも「無反応にしない」ことが受け入れ条件なので、取りこぼしは実機でしか気付けない）。
+///
+/// `Launch` が FS を運ぶのは、**どの FS へ渡すかがこの判定そのもの**だから（#857 で
+/// `open_directly` が直したのと同じ点）。パスも一緒に運ぶのは、項目のロケーションと FS が
+/// 受け取る形が別物だから（#963 / #1318）。
+enum EditAction {
+    /// この FS へこのパスで edit 動詞を投げる。
+    Launch {
+        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        path: std::path::PathBuf,
+    },
+    /// 開けない理由をトーストで知らせる。
+    Warn(EditBlocked),
+    /// 対象そのものが無い（フォーカス行なし）。コマンドは無効化済みなので黙って戻る。
+    Nothing,
+}
+
+/// `edit` 動詞で開けない理由（#1886）。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum EditBlocked {
+    /// 対象がフォルダー（`..` を含む）。
+    IsDirectory,
+    /// ごみ箱の中の項目（#1672）。素通しすると削除済みファイルがエディターで開く。
+    InRecycleBin,
+    /// 置き場所の FS が OS シェルへパスを渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
+    /// 検索結果（`search://`）は基底へ委譲されるのでここには落ちない（#1278）。
+    NotShellActionable,
+    /// 横断集約一覧の行から**出所 FS を解決できなかった**（サインアウト・未対応スキーム）。
+    /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者に返す理由が
+    /// 違うから——「ローカルファイルだけです」は解決できなかった行への案内にならない。
+    Unresolvable,
+}
+
 pub struct FileExecuteController;
 
 impl FileExecuteController {
-    pub fn handle_edit_file(state: &WindowState, active_idx: usize, window: HWND) {
-        if let Some(item) = NavigationController::get_focused_item(state, active_idx)
-            && !item.file_type.is_dir()
-            && let Some(shell_fs) = state.services.file_system.as_shell_actionable()
-        {
-            let _ = shell_fs.edit(&item.path, Some(window.0 as isize));
+    /// フォーカス中のファイルを Windows の **`edit` 動詞**で開く（`E`、#1886）。
+    ///
+    /// 対象は**アクティブペインのカーソル行 1 件**（`Scope::List`）。エディターの明示指定と
+    /// 複数選択は #1490 の提案で、ここでは扱わない。
+    ///
+    /// 開けない 4 条件（フォルダー・ごみ箱・シェルへ渡せない FS・出所を解決できない行）と
+    /// 起動の失敗は、どれも通知で返す。兄弟の `V`
+    /// （[`handle_view_file`](Self::handle_view_file)）と同じ理由で、無反応にすると
+    /// 「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
+    pub fn handle_edit_file(state: &mut WindowState, active_idx: usize, window: HWND) {
+        match Self::edit_action(state, active_idx) {
+            EditAction::Launch { fs, path } => {
+                // 能力は `edit_action` が確かめてあるが、`Arc<dyn FileSystem>` からは
+                // 取り出し直すしかない（借用を跨いで持ち出せない）。取り出せなかったときに
+                // **黙って戻らない**——それは本 Issue で潰した無反応そのものである。
+                let result = match fs.as_shell_actionable() {
+                    Some(shell_fs) => shell_fs.edit(&path, Some(window.0 as isize)),
+                    None => Err(AppError::ExternalOpenUnavailable),
+                };
+                if let Err(error) = result {
+                    Self::notify_error(state, window, &error);
+                }
+            }
+            // 拒否は 1 つの網羅 `match` で扱う。腕を分けて `unreachable!` で穴を塞ぐと、
+            // 理由を 1 つ足したときに落ちるのが実行時になる。
+            EditAction::Warn(reason) => match reason {
+                EditBlocked::IsDirectory => {
+                    Self::show_warning(state, crate::fl!("toast-edit-file-only"));
+                }
+                EditBlocked::NotShellActionable => {
+                    Self::show_warning(state, crate::fl!("toast-edit-local-only"));
+                }
+                // 文言も経路も `open_file_item` と共有する。同じ項目に `X` と `E` を押して
+                // 別のことを言われる状態を作らない。
+                EditBlocked::InRecycleBin => {
+                    Self::notify_error(state, window, &AppError::RecycleBinItemNotOpenable);
+                }
+                // 解決できなかった行も `open_directly` と同じ文言にする。「ローカルファイル
+                // だけです」と言うと、サインアウトしたクラウドのピンに対して**原因の違う
+                // 案内**になる。
+                EditBlocked::Unresolvable => {
+                    Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
+                }
+            },
+            EditAction::Nothing => {}
         }
+    }
+
+    /// 警告トーストを出す（トーストマネージャーが無いヘッドレス経路では何もしない）。
+    fn show_warning(state: &mut WindowState, message: String) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
+    }
+
+    /// `E` の判定本体。プロセスは起動せず、何をすべきかだけを返す。
+    ///
+    /// **FS とパスは [`open_target`](Self::open_target) から引く**（#857 / #1318）。従来は
+    /// ペインに関わらず `services.file_system`（＝アプリ全体で 1 つの `LocalFileSystem`）へ
+    /// edit 動詞を投げており、クラウド／接続型／アーカイブ内の項目のパスは OS のパスとして
+    /// 解決できず起動しなかった。`open_directly` は #857 でここを直しているのに、`E` だけが
+    /// その移行から取り残されていた。合流点を共有すれば、横断集約一覧（`pinned://` /
+    /// `tag://`）で行ごとに FS が違う件と、FS が受け取るパス形（#963）も同時に揃う。
+    ///
+    /// 判定順は「フォルダー → ごみ箱 → 出所の解決 → FS の能力」。フォルダーを先に見るのは、ごみ箱の
+    /// フォルダー行に対して「ごみ箱の項目は開けません。先に元に戻してください。」と言うより
+    /// 「編集で開けるのはファイルだけです」のほうが、利用者が次に取れる行動に直結するため。
+    fn edit_action(state: &mut WindowState, pane_index: usize) -> EditAction {
+        let Some(item) = NavigationController::get_focused_item(state, pane_index) else {
+            return EditAction::Nothing;
+        };
+        // `..` も `is_dir()` に含まれる（`Directory | ParentDir`）。書庫（`Archive`）は含まれず
+        // 従来どおり edit 動詞へ回る——中へ入るのは活性化側の役目で、`E` は「編集」である。
+        if item.file_type.is_dir() {
+            return EditAction::Warn(EditBlocked::IsDirectory);
+        }
+        // ごみ箱の項目は開かない（#1672）。ここを塞がないと**削除済みファイルがエディターで
+        // 開く**——行のパス `C:\$Recycle.Bin\{SID}\$R….txt` は実在するローカルパスなので、
+        // `edit` 動詞は素直に成功してしまう。`open_file_item` と同じ述語を使い、`X` では
+        // 止まるのに `E` では開ける、という食い違いを作らない。
+        if crate::domain::virtual_path::is_recycle_bin_internal_path(&item.path) {
+            return EditAction::Warn(EditBlocked::InRecycleBin);
+        }
+        let Some((fs, path)) = Self::open_target(state, pane_index, &item.path) else {
+            return EditAction::Warn(EditBlocked::Unresolvable);
+        };
+        if fs.as_shell_actionable().is_none() {
+            return EditAction::Warn(EditBlocked::NotShellActionable);
+        }
+        EditAction::Launch { fs, path }
     }
 
     /// フォーカス中のファイルを、設定に登録した**閲覧専用アプリ**で開く（#855、`V`）。
@@ -264,8 +385,10 @@ impl FileExecuteController {
     /// （`as_shell_actionable()` / `as_web_openable()`）は**引数にパスを取らない**ため
     /// 疑似 FS の側では項目ごとに答えようがなく、判断はここでする。
     ///
-    /// **開く動詞の合流点はここ 1 つ**にしてある（実行・ダブルクリック・右クリックの「開く」・
-    /// リンク解決の投入が全部通る）。入口ごとに書くと、増えた入口の数だけ取りこぼしが再発する。
+    /// **外部へ渡す動詞の合流点はここ 1 つ**にしてある（実行・ダブルクリック・右クリックの
+    /// 「開く」・リンク解決の投入に加え、`E` の edit 動詞（#1886）も通る）。入口ごとに書くと、
+    /// 増えた入口の数だけ取りこぼしが再発する——`E` は #857 のときここを通らなかったために、
+    /// ローカル FS 固定のまま取り残されていた。
     ///
     /// パスも一緒に返すのが要点。項目のロケーション（`gdrive://{id}` 等）と、その FS が受け取る
     /// 形（末尾 id）は別物で、FS だけ差し替えてパスをそのまま渡すと 404 になる（#963）。
@@ -2046,6 +2169,301 @@ mod tests {
         assert_eq!(
             FileExecuteController::viewer_action(&state, 0),
             ViewerAction::Nothing
+        );
+    }
+
+    // ===== `E`（edit 動詞）— #1886 =====
+
+    /// 判定を**拒否の理由だけ**へ畳む。[`EditAction::Launch`] は FS を運ぶので
+    /// `PartialEq` / `Debug` を持てず、enum 全体を `assert_eq!` に載せられない。
+    /// 起動する側は「どの FS へ届いたか」を `CallLog` で見るほうが強い主張になる。
+    fn refusal(state: &mut WindowState) -> Option<EditBlocked> {
+        match FileExecuteController::edit_action(state, 0) {
+            EditAction::Warn(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// `..` の行。`is_dir()` は `Directory | ParentDir` の両方を含む。
+    fn parent_dir_item() -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            "..".to_string(),
+            PathBuf::from("C:\\"),
+            crate::domain::FileType::ParentDir,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// ごみ箱の一覧が持つ行（内部表現、#1672）。実体は残っているので**ローカルパスとしては
+    /// 実在する**——だからこそ素通しすると `edit` 動詞が成功してしまう。
+    fn recycle_bin_item() -> crate::domain::FileItem {
+        crate::domain::FileItem::new(
+            "report.txt".to_string(),
+            PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA.txt"),
+            crate::domain::FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// カレントを横断集約一覧（`pinned://`）にしたペインを作る（#1318 / #1644）。
+    ///
+    /// ペインの現在 FS には**シェル能力を持たない**モックを据える。行の FS を項目ごとに
+    /// 解決しているかどうかは、ここが分かれていないと区別できない——ペインの FS をそのまま
+    /// 使う実装なら「シェルへ渡せない」で止まり、`open_target` を通る実装だけが
+    /// ローカルの実体へ届く。
+    fn pinned_state(local: Arc<MockFileSystem>) -> WindowState {
+        use crate::application::navigator::{NavCommit, NavKind};
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let mut state = create_test_state_with_fs(local);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .begin_navigation(NavCommit {
+                path: VirtualPath::from_physical(PathBuf::from(PINNED_ROOT_PATH)),
+                fs: Arc::new(MockFileSystem::new(vec![])),
+                kind: NavKind::Push,
+                target_name: None,
+            });
+        state
+    }
+
+    /// フォーカス中のローカルファイルなら、ペインの FS へ edit 動詞を投げる（#1886）。
+    #[test]
+    fn edit_action_launches_for_a_focused_local_file() {
+        let mut state = local_state();
+        focus_item(&mut state, file_item("a.txt"));
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Launch { path, .. } => assert_eq!(path, PathBuf::from(r"C:\a.txt")),
+            EditAction::Warn(reason) => panic!("起動すべき: {reason:?}"),
+            EditAction::Nothing => panic!("起動すべき: 対象なしと判定された"),
+        }
+    }
+
+    /// 開けない 3 条件は、どれも**理由の違う通知**になる（#1886 の受け入れ条件）。
+    ///
+    /// 無反応にすると「キーが効いていない」のか「そういう仕様」なのか区別が付かない。
+    /// 兄弟の `V` が同じ条件をトーストで返しているのに、`E` だけが黙って戻っていた。
+    #[test]
+    fn edit_action_warns_with_a_distinct_reason_for_each_refusal() {
+        // フォルダー。
+        let mut state = local_state();
+        focus_item(&mut state, dir_item("sub"));
+        assert_eq!(refusal(&mut state), Some(EditBlocked::IsDirectory));
+
+        // `..`（`is_dir()` に含まれる。フォルダーと同じ扱いにする）。
+        let mut state = local_state();
+        focus_item(&mut state, parent_dir_item());
+        assert_eq!(
+            refusal(&mut state),
+            Some(EditBlocked::IsDirectory),
+            "`..` もフォルダーとして扱うべき"
+        );
+
+        // ごみ箱の項目（#1672）。ペインの FS は**シェル能力あり**にしてある——能力が無いから
+        // 開かないのではなく、開ける FS でも開かないことがここの主張。
+        let mut state = local_state();
+        focus_item(&mut state, recycle_bin_item());
+        assert_eq!(refusal(&mut state), Some(EditBlocked::InRecycleBin));
+
+        // シェルへ渡せない FS（クラウド／接続型／アーカイブ／疑似 FS）。
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            refusal(&mut state),
+            Some(EditBlocked::NotShellActionable),
+            "アプリのローカル FS がシェル能力を持っていても、ペインの FS で決めるべき"
+        );
+    }
+
+    /// フォーカス行が無ければ何もしない（トーストも出さない）。
+    ///
+    /// コマンドは `needs_target` で無効化済みなので、ここへ来るのは一覧が空のときだけ。
+    #[test]
+    fn edit_action_is_silent_without_a_focused_item() {
+        let mut state = local_state();
+
+        assert!(matches!(
+            FileExecuteController::edit_action(&mut state, 0),
+            EditAction::Nothing
+        ));
+    }
+
+    /// **`E` の分岐もアクティブペインの FS で決まる**（#1886）。
+    ///
+    /// `X` は #857 でここを直したが、`E` は `services.file_system`（＝アプリ全体で 1 つの
+    /// `LocalFileSystem`）へ投げたまま取り残されていた。`open_file_item` 側の対になるテスト
+    /// （`open_file_item_dispatches_to_active_pane_fs`）と同じ形にしてある。
+    #[test]
+    fn handle_edit_file_dispatches_to_active_pane_fs() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let global_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        state.services.file_system = global_fs.clone();
+        focus_item(&mut state, file_item("a.txt"));
+
+        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Edit(PathBuf::from(r"C:\a.txt"))),
+            "ペインの FS で編集されるべき: {:?}",
+            pane_fs.get_calls()
+        );
+        assert!(
+            !global_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Edit(_))),
+            "グローバル FS は使われないべき: {:?}",
+            global_fs.get_calls()
+        );
+    }
+
+    /// 横断集約一覧（`pinned://` / `tag://{id}`）では**行ごとに** FS を解決する（#1318）。
+    ///
+    /// ペインの現在 FS は読み取り専用の疑似 FS で、そこにはシェル能力が無い。ペインの FS を
+    /// そのまま見る実装だと「シェルへ渡せない」で止まり、ローカルのピンが編集できなくなる。
+    #[test]
+    fn edit_action_resolves_the_item_fs_in_a_cross_fs_listing() {
+        let local = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = pinned_state(local.clone());
+
+        // 前提: ペインの現在 FS にはシェル能力が無い（あると食い違いが生じない）。
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .get_current_fs()
+                .as_shell_actionable()
+                .is_none(),
+            "前提: pinned:// のペイン FS はシェルへ渡せない"
+        );
+
+        focus_item(&mut state, file_item("a.txt"));
+        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+
+        assert!(
+            local
+                .get_calls()
+                .contains(&CallLog::Edit(PathBuf::from(r"C:\a.txt"))),
+            "行の出所 FS（ローカル）で編集されるべき: {:?}",
+            local.get_calls()
+        );
+    }
+
+    /// 出所を解決できない行は、**「ローカルファイルだけです」とは別の理由**で返す（#1886）。
+    ///
+    /// サインアウトしたクラウドや未対応スキームのピンがこれにあたる。同じ warn へ畳むと、
+    /// 解決できなかっただけの行に対して原因の違う案内をすることになる。
+    #[test]
+    fn edit_action_separates_an_unresolvable_row_from_a_non_shell_filesystem() {
+        let local = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = pinned_state(local);
+        // FS を解決できないピン（`operations.rs` の `UNRESOLVABLE_PIN` と同じ形）。
+        focus_item(
+            &mut state,
+            crate::domain::FileItem::new(
+                "docs".to_string(),
+                PathBuf::from("gdrive://abc123:docs"),
+                crate::domain::FileType::File,
+                0,
+                None,
+                0,
+            ),
+        );
+
+        assert_eq!(refusal(&mut state), Some(EditBlocked::Unresolvable));
+    }
+
+    /// 検索結果（`search://`）のヒット行でも編集は起動する（#1278）。
+    ///
+    /// カレントは実体を持たない検索ロケーションだが、`SearchFileSystem` はシェル能力を
+    /// 基底へ委譲するので、基底がローカルなら渡せる。
+    #[test]
+    fn edit_action_launches_for_a_search_result_backed_by_the_local_filesystem() {
+        let local = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = search_state(local.clone(), local);
+        focus_item(&mut state, found_item(r"C:\docs\deep\a.txt"));
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Launch { path, .. } => {
+                assert_eq!(path, PathBuf::from(r"C:\docs\deep\a.txt"))
+            }
+            EditAction::Warn(reason) => panic!("検索結果でも起動すべき: {reason:?}"),
+            EditAction::Nothing => panic!("検索結果でも起動すべき: 対象なしと判定された"),
+        }
+    }
+
+    /// 基底がクラウドの検索は従来どおり弾く（#1278 と同じ観点）。
+    #[test]
+    fn edit_action_still_refuses_a_search_over_a_non_local_filesystem() {
+        let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let app = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = search_state(cloud, app);
+        focus_item(&mut state, found_item(r"C:\docs\a.txt"));
+
+        assert_eq!(refusal(&mut state), Some(EditBlocked::NotShellActionable));
+    }
+
+    /// ごみ箱の項目は編集しない（#1672 / #1886）。
+    ///
+    /// 行のパス `C:\$Recycle.Bin\{SID}\$R….txt` は**実在するローカルパス**なので、
+    /// ガードが無いと `edit` 動詞は素直に成功し、削除済みファイルがエディターで開く。
+    /// `X` では止まるのに `E` では開ける、という食い違いを作らない。
+    #[test]
+    fn handle_edit_file_refuses_items_in_the_recycle_bin() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        focus_item(&mut state, recycle_bin_item());
+
+        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Edit(_))),
+            "削除済みファイルを編集で開いてはいけない: {:?}",
+            pane_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "無反応にせず理由を知らせるべき"
+        );
+    }
+
+    /// 起動の失敗も利用者へ返す（#1886）。
+    ///
+    /// 従来は `let _ =` で戻り値を捨てていたので、`edit` 動詞に応えるアプリが無い拡張子
+    /// （本番では `SE_ERR_NOASSOC`）でも無反応だった。
+    #[test]
+    fn handle_edit_file_reports_a_failed_launch() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        pane_fs.set_error(PathBuf::from(r"C:\a.txt"), "no association".to_string());
+        focus_item(&mut state, file_item("a.txt"));
+
+        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Edit(PathBuf::from(r"C:\a.txt"))),
+            "起動は試みるべき: {:?}",
+            pane_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "失敗を握り潰してはいけない"
         );
     }
 }

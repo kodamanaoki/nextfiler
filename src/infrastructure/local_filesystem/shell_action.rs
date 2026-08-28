@@ -815,8 +815,37 @@ fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString>
     }
 }
 
+/// `edit` 動詞で開く（`E`, #1886）。
+///
+/// **`execute` と違い、関連付けの不在（`SE_ERR_NOASSOC`）だけを型のあるエラーへ寄せる。**
+/// `edit` 動詞を持つ拡張子は `open` を持つ拡張子よりずっと少なく、ここが最頻の失敗になる
+/// （同一環境の実測: 関連付けの無い拡張子で 31 が返り、モーダルは出ない）。生の
+/// [`AppError::Io`] のまま返すと、トーストが
+/// 「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」になり、
+/// 利用者が次に取れる行動へ結び付かない（#1864 の「種別を消さない」と同じ観点）。
+///
+/// それ以外のコードは畳まずに通す。`SE_ERR_ACCESSDENIED` や `SE_ERR_FNF` を「関連付けが
+/// ない」と言い換えると、原因の違う失敗が同じ文言になる。
 pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
-    shell_execute(path, Some(windows::core::w!("edit")), window, SW_SHOW)
+    shell_execute_code(path, Some(windows::core::w!("edit")), window, SW_SHOW).map_err(edit_error)
+}
+
+/// [`edit`] の失敗コードを畳む。**シェルを起こさない純関数**にしてあるのは、対応そのもの
+/// （31 → [`AppError::EditActionUnavailable`]）をコード値だけで検証できるようにするため。
+///
+/// 実際に `ShellExecuteW` を呼ぶ形で検証すると、**マシンのレジストリ状態に依存する**
+/// ——Windows は任意の拡張子を登録できるので、「製品専用の綴りなら未登録」は保証にならない。
+/// 登録されている環境では起動が成功して `Ok(())` が返り、テストが落ちるうえ外部アプリの窓が
+/// 残る。
+fn edit_error(code: usize) -> AppError {
+    /// `ShellExecuteW` が「この動詞に応えるアプリがない」ときに返す値。
+    const SE_ERR_NOASSOC: usize = 31;
+
+    if code == SE_ERR_NOASSOC {
+        AppError::EditActionUnavailable
+    } else {
+        shell_execute_error(code)
+    }
 }
 
 /// OS のプロパティシートを開く（#1514）。ローカル FS とシェル名前空間 FS の双方から共有する。
@@ -880,9 +909,24 @@ fn shell_execute(
     window: Option<isize>,
     show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
 ) -> Result<(), AppError> {
+    shell_execute_code(path, verb, window, show_cmd).map_err(shell_execute_error)
+}
+
+/// `ShellExecuteW` を呼び、失敗時は**畳まずに生のコードを返す**（#1886）。
+///
+/// 呼び出し側で動詞ごとに扱いを変えられるようにするための分離で、コードを見ない
+/// [`shell_execute`] は従来どおり [`AppError::Io`] へ畳む。
+fn shell_execute_code(
+    path: &Path,
+    verb: Option<PCWSTR>,
+    window: Option<isize>,
+    show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+) -> Result<(), usize> {
     let path_wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
     let hwnd = window.map(|w| HWND(w as *mut _));
 
+    // SAFETY: `path_wide` は null 終端 UTF-16 で、呼び出しのあいだ生存する。`verb` は
+    //         静的な `w!` リテラルか null。戻り値は成功時に 32 より大きい擬似 HINSTANCE。
     unsafe {
         let result = ShellExecuteW(
             hwnd,
@@ -894,13 +938,76 @@ fn shell_execute(
         );
 
         if result.0 as usize <= 32 {
-            return Err(AppError::Io(std::io::Error::other(format!(
-                "ShellExecuteW failed with error code: {:?}",
-                result.0
-            ))));
+            return Err(result.0 as usize);
         }
     }
     Ok(())
+}
+
+/// 種別を見分けない失敗の既定の畳み方。
+fn shell_execute_error(code: usize) -> AppError {
+    AppError::Io(std::io::Error::other(format!(
+        "ShellExecuteW failed with error code: {code}"
+    )))
+}
+
+/// `edit` 動詞の失敗の畳み方（#1886）。**シェルは起こさない**。
+///
+/// 検証はコード値を [`edit_error`] へ直接与えて行う。実際に `ShellExecuteW` を呼ぶ形は
+/// マシンのレジストリ状態に依存する——詳細は [`edit_error`] の doc を参照。
+#[cfg(test)]
+mod edit_verb_tests {
+    use super::*;
+
+    /// `edit` に応えるアプリが無いコードは、型のあるエラーへ写す（生の
+    /// [`AppError::Io`] へ畳まない）。
+    ///
+    /// 畳んだままだとトーストが
+    /// 「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」になり、
+    /// 利用者が次に取れる行動（関連付けを設定する）へ結び付かない。
+    #[test]
+    fn edit_error_maps_a_missing_association_to_its_own_error() {
+        assert!(
+            matches!(edit_error(31), AppError::EditActionUnavailable),
+            "SE_ERR_NOASSOC は専用のエラーであるべき"
+        );
+    }
+
+    /// **他のコードは畳まない。** `SE_ERR_ACCESSDENIED`（5）や `SE_ERR_FNF`（2）まで
+    /// 「関連付けがない」と言い換えると、原因の違う失敗が同じ文言になる。
+    #[test]
+    fn edit_error_leaves_other_failures_alone() {
+        for code in [2usize, 5, 8, 32] {
+            assert!(
+                matches!(edit_error(code), AppError::Io(_)),
+                "コード {code} を関連付けの不在へ寄せてはいけない"
+            );
+        }
+    }
+
+    /// 「関連付けの無い拡張子で Win32 が返すコードは 31」という**環境の事実**を固定する。
+    ///
+    /// 既定では走らせない（`--ignored` でのみ実行）。Windows は任意の拡張子を登録できるので
+    /// 「本製品専用の綴りなら未登録」は保証にならず、登録済みの環境ではこのテストが
+    /// **外部アプリを起動して**落ちる。上の 2 本が対応そのものを押さえているので、CI は
+    /// この事実に依存しない。
+    ///
+    /// 実行:
+    /// `cargo test --lib edit_verb_tests::the_shell_returns_no_association -- --ignored`
+    #[test]
+    #[ignore = "実レジストリに依存し、拡張子が登録されていると外部アプリを起動する"]
+    fn the_shell_returns_no_association_for_an_unregistered_extension() {
+        use crate::tests::temp_files::TempFile;
+
+        let file = TempFile::with_contents("probe.nfxyz1886", b"x");
+
+        let result = edit(file.path(), None);
+
+        assert!(
+            matches!(result, Err(AppError::EditActionUnavailable)),
+            "未登録の拡張子は SE_ERR_NOASSOC を返すはず: {result:?}"
+        );
+    }
 }
 
 /// 突き合わせのキーの規則（#1785）。シェルを起こさずに固定できる部分。

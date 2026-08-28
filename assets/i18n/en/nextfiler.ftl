@@ -58,6 +58,8 @@ toast-explorer-local-only = File Explorer can only be opened for local folders
 toast-viewer-not-configured = No viewer application is registered
 toast-viewer-file-only = Only files can be opened in the viewer
 toast-viewer-local-only = Only local files can be opened in the viewer
+toast-edit-file-only = Only files can be opened for editing
+toast-edit-local-only = Only local files can be opened for editing
 toast-user-command-not-configured = No external command is registered
 toast-user-command-local-only = Only local items can be passed to external commands
 toast-user-command-missing-value = No target available for { $macro_name }
@@ -697,6 +699,9 @@ error-external-open = Could not open with an external app ({$scheme}). Check tha
 error-elevation-failed = Could not launch as administrator ({$message}).
 error-elevation-untrusted = No terminal could be launched as administrator. The executables that were found sit in locations that non-administrators can replace, so they are not used for elevation.
 error-external-open-unavailable = Could not determine a URL to open this file with.
+# No extension is included: the next step (set up the association) is the same whatever the
+# extension is, and the target is always the single item under the cursor (#1886).
+error-edit-action-unavailable = No application is associated with editing this file.
 error-shortcut-target-not-found = The shortcut target could not be found: {$path}
 error-smb-connection = SMB connection error: {$message}
 error-smb-connection-title = SMB Connection Error

@@ -594,7 +594,10 @@ fn panel_control_ids_are_unique_across_panels() {
             .unwrap_or_default()
             .to_string();
         for (konst, value) in declared_control_ids(&fs::read_to_string(path).unwrap_or_default()) {
-            owners.entry(value).or_default().push(format!("{name}::{konst}"));
+            owners
+                .entry(value)
+                .or_default()
+                .push(format!("{name}::{konst}"));
         }
     }
 
