@@ -4504,22 +4504,32 @@ mod tests {
         //
         // ドラッグ元も場合ごとに変える。武装しない側は外部アプリから来たファイルで、ピンの
         // 子フォルダーへ従来どおり転送できることを見る（ガードが効きすぎていないことの確認）。
-        let cases: &[(bool, &str, bool, &str)] = &[
+        // 可視行は `0:見出し 1:c 2:c の子 3:a 4:b 5:C:\pin 6:C:\pin\a（実階層）`。
+        let cases: &[(bool, &str, i32, bool, &str)] = &[
             (
                 true,
                 "C:\\pin\\b",
+                5,
                 false,
                 "ピンを掴んだドラッグは別のピンの子行へ落とせない（禁止）",
             ),
             (
                 false,
                 "C:\\outside\\file.txt",
+                5,
                 true,
                 "外部からのドラッグは従来どおり子フォルダーへ転送できる",
             ),
+            (
+                true,
+                "C:\\pin\\b",
+                13,
+                true,
+                "ピン留めセクションの外なら、ピンを掴んだドラッグも従来どおり転送になる",
+            ),
         ];
 
-        for (armed, source, handled_expected, why) in cases {
+        for (armed, source, y, handled_expected, why) in cases {
             let (mut state, mgr, section, pins, _real) = pinned_reorder_tree();
             let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
             // 先頭のピン `c` を展開して子を持たせる。可視行は
@@ -4540,11 +4550,10 @@ mod tests {
                 assert!(FileOperationController::arm_pinned_drag(&mut state, view));
             }
 
-            // `c` の子の行（表示 index 2）の中央あたり。
-            let target = DropDestination::View { view, x: 0, y: 5 };
+            let target = DropDestination::View { view, x: 0, y: *y };
             assert!(
-                FileOperationController::pinned_insertion_row(&state, view, 0, 5).is_none(),
-                "子行に挿入線は出ない: {why}"
+                FileOperationController::pinned_insertion_row(&state, view, 0, *y).is_none(),
+                "ピン行以外に挿入線は出ない: {why}"
             );
             let handled = FileOperationController::handle_external_drop(
                 &mut state,
