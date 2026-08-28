@@ -2310,10 +2310,15 @@ impl TreeController {
     /// 「ピン留め」セクション（`pinned://`, #657）の中で、`pin_path`（正規 URL）一致のピン
     /// ノードを `slot` 番目の手前へ移す（#1899）。移動できたら `true`。
     ///
-    /// `slot` は `PinnedFolderManager` の並びで数えた挿入位置で、**呼び出し側が
-    /// `PinnedFolderManager::reorder` を通す前**の並びを指す。ツリーの子はその並びと 1 対 1
-    /// （`build_tree_roots` が `set_children_ordered` で作る固定順）なので、同じ数値をそのまま
-    /// 使える。
+    /// `slot` は**移動前**の並びで数えた挿入位置。ツリーの子はピン一覧と 1 対 1 で同じ順に
+    /// 並んでいる（`build_tree_roots` が `set_children_ordered` で作る固定順）ので、ドロップ
+    /// 位置から求めた同じ数値をそのまま使える。
+    ///
+    /// **呼び出しの順序に依存している。** 唯一の呼び出し元
+    /// [`reorder_pin`](crate::presentation::windows::window_state::FileOperationController)
+    /// は `PinnedFolderManager::reorder` の直後・他のツリー更新より前にここを呼ぶ。その時点で
+    /// ツリーはまだ移動前の並びなので `slot` が通じる。間に別のツリー更新を挟むと、同じ数値が
+    /// 別の位置を指す。
     ///
     /// `add_pin_to_tree` / `remove_pin_from_tree` と同じくツリー全体を作り直さない。ここは
     /// 「タグ」セクション（[`refresh_tag_section`](Self::refresh_tag_section)）の作り直しとは

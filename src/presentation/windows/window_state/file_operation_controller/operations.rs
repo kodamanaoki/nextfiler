@@ -47,12 +47,6 @@ type SelectionEntry = (
     Option<crate::domain::file_system::RelativeLocation>,
 );
 
-/// クリップボード貼り付けの**宛先**（#873 / #1501）。
-///
-/// [`SelectionTarget`] と同じ理由でロケーションと FS を 1 つの値に束ねる——アクティブペインの
-/// カレントへ貼る場合は両方ともペインから来るが、一覧で選んだサブフォルダーへ貼る場合は
-/// パスが行由来・FS がルーター由来になる。別々の引数にすると、片方だけ差し替えた組
-/// （実パスを疑似 FS へ渡す等, #1545）を作れてしまう。
 /// ピン留めセクション内の並べ替えドロップ（#1899）。
 ///
 /// `slot` は `PinnedFolderManager::get()` の**現在の並び**で数えた挿入位置（`slot` 番目の
@@ -106,6 +100,12 @@ fn pinned_reorder_from(
     })
 }
 
+/// クリップボード貼り付けの**宛先**（#873 / #1501）。
+///
+/// [`SelectionTarget`] と同じ理由でロケーションと FS を 1 つの値に束ねる——アクティブペインの
+/// カレントへ貼る場合は両方ともペインから来るが、一覧で選んだサブフォルダーへ貼る場合は
+/// パスが行由来・FS がルーター由来になる。別々の引数にすると、片方だけ差し替えた組
+/// （実パスを疑似 FS へ渡す等, #1545）を作れてしまう。
 struct PasteDest {
     /// 貼り付け先のロケーション。FS 境界形は必ずここから導く（`fs_boundary_path`）。
     dest: VirtualPath,
@@ -2784,6 +2784,9 @@ impl FileOperationController {
         let (dest, dest_fs) = match Self::resolve_drop_target(state, target) {
             Some(ResolvedDrop::PinnedReorder(reorder)) => {
                 Self::apply_pinned_reorder(state, reorder);
+                // 転送を投入する各分岐と同じくフォーカスを戻す。ここだけ省くと、OLE の
+                // モーダルから抜けた後のフォーカスが並べ替えのときだけ戻らない。
+                LayoutController::restore_focus(state);
                 return true;
             }
             Some(ResolvedDrop::Transfer(dest, fs)) => (dest, fs),
