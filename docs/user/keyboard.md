@@ -146,6 +146,11 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | --- | --- |
 | フルパスをコピー | `copy-path` |
 | 名前をコピー | `copy-name` |
+| フルパスを引用符付きでコピー | `copy-path-quoted` |
+| フルパスをスラッシュ区切りでコピー | `copy-path-forward-slash` |
+| フルパスを二重バックスラッシュでコピー | `copy-path-double-backslash` |
+| フルパスを長いパス形式（`\\?\`）でコピー | `copy-path-extended` |
+| フルパスを 8.3 短縮形式でコピー | `copy-path-short` |
 | 一括リネーム | `batch-rename` |
 | 隠しファイルの表示切り替え | `toggle-hidden` |
 | ファイルの分割 / 結合 | `split` / `join` |

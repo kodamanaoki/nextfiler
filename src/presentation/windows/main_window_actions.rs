@@ -25,36 +25,43 @@ fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
     }
 }
 
-/// コンテキストメニューの「パスのコピー」サブメニュー（#863）を組み立てる。
+/// コンテキストメニューの「パスのコピー」サブメニュー（#863 / #1413）を組み立てる。
 ///
-/// フルパス / 名前 / フォルダーパスの 3 項目。`icon_style` は親メニューと同じものを渡し
+/// 上段はフルパス / 名前 / フォルダーパスの 3 項目（何を出すか）、区切りを挟んだ下段は
+/// フルパスの書式違い 5 項目（どう綴るか、#1413）。書式違いは**メニューバーの「編集」には
+/// 載せておらず**、掲載はこことコマンドパレット / `[keybindings]` だけになる。
+///
+/// `icon_style` は親メニューと同じものを渡し
 /// （ハイコントラストなら `None` = アイコンなし, #1110）、アイコンの所有権は `add_submenu`
 /// 時に親へ移る。`HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
 fn copy_path_submenu(
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
+    use crate::infrastructure::i18n::tr;
+    use crate::presentation::command_registry;
+    use crate::presentation::components::menu::MenuNode;
     use crate::presentation::components::menu_builder::MenuBuilder;
-    use crate::presentation::glyph_icon::glyph;
-    Some(
-        MenuBuilder::new_popup()
-            .ok()?
-            .with_icon_style(icon_style)
-            .add_icon_item(
-                menu::IDM_COPY_PATH,
-                &crate::fl!("menu-copy-path"),
-                glyph::COPY,
-            )
-            .add_icon_item(
-                menu::IDM_COPY_NAME,
-                &crate::fl!("menu-copy-name"),
-                glyph::COPY,
-            )
-            .add_icon_item(
-                menu::IDM_COPY_PARENT_PATH,
-                &crate::fl!("menu-copy-parent-path"),
-                glyph::COPY,
-            ),
-    )
+
+    let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
+    for node in menu::COPY_PATH_SUBMENU {
+        builder = match node {
+            // ラベルもグリフもレジストリから引く（メニューバーの組み立て
+            // `menu::create_menu` と同じ引き方）。ここへ書き写すと、レジストリ側の
+            // グリフを替えてもこのサブメニューだけ古いままになる。
+            MenuNode::Item(id) => match command_registry::by_id(*id) {
+                Some(command) => {
+                    let label = command.menu_key.map(tr).unwrap_or_default();
+                    match command.glyph {
+                        Some(glyph) => builder.add_icon_item(*id, &label, glyph),
+                        None => builder.add_item(*id, &label),
+                    }
+                }
+                None => builder,
+            },
+            MenuNode::Separator => builder.add_separator(),
+        };
+    }
+    Some(builder)
 }
 
 /// コンテキストメニューの「新規作成」サブメニュー（#884）を組み立てる。
@@ -1313,6 +1320,73 @@ impl MainWindowActions {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// 「パスのコピー」サブメニューが [`menu::COPY_PATH_SUBMENU`] のとおりに組まれること（#1413）。
+    ///
+    /// # なぜ実 `HMENU` を読むのか
+    ///
+    /// フルパスの書式違い 5 種は**メニューバーに載せていない**ので、`MENUBAR` を見る既存の検査は
+    /// 1 つも通らない。コマンド定義・レジストリ登録・ディスパッチが揃っていても、この関数へ
+    /// 並べ忘れれば「パレットからは実行できるがメニューには出ない」状態が緑のまま残る
+    /// （#1183 の `IDM_HELP_ABOUT` と同じ壊れ方）。
+    ///
+    /// 実機のコンテキストメニューは自前描画で、外から `WM_CONTEXTMENU` を投げても開かない
+    /// （実測 2026-08-28: ポップアップの窓が 1 つも現れない）。**開いた姿を撮る道が無い**ので、
+    /// 組み立ての出力そのものを読む。
+    #[test]
+    fn the_copy_path_submenu_is_built_from_the_declared_layout() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuItemID, GetMenuState, MENU_ITEM_FLAGS, MF_BYPOSITION,
+            MF_SEPARATOR,
+        };
+
+        // アイコンなし（ハイコントラスト相当）で組む。HBITMAP を作らないぶんテストが軽く、
+        // 見たいのは id の並びなので十分。
+        let builder = copy_path_submenu(None).expect("HMENU を確保できること");
+        let h_menu = builder.h_menu;
+
+        // SAFETY: builder が生存中なので h_menu は有効。
+        let count = unsafe { GetMenuItemCount(Some(h_menu)) };
+        assert_eq!(
+            count as usize,
+            menu::COPY_PATH_SUBMENU.len(),
+            "宣言した並びと項目数が一致すること"
+        );
+
+        for (index, node) in menu::COPY_PATH_SUBMENU.iter().enumerate() {
+            let pos = index as u32;
+            // SAFETY: 上で数えた範囲内の位置を読む。
+            let state = unsafe { GetMenuState(h_menu, pos, MF_BYPOSITION) };
+            let is_separator = MENU_ITEM_FLAGS(state) & MF_SEPARATOR != MENU_ITEM_FLAGS(0);
+            match node {
+                menu::MenuNode::Separator => {
+                    assert!(is_separator, "位置 {index}: 区切り線であること");
+                }
+                menu::MenuNode::Item(id) => {
+                    assert!(!is_separator, "位置 {index}: 項目であること");
+                    // SAFETY: 同上。
+                    let actual = unsafe { GetMenuItemID(h_menu, index as i32) };
+                    assert_eq!(actual as usize, *id, "位置 {index}: コマンド id");
+                }
+            }
+        }
+
+        // 書式違い 5 種がここに載っていること（並びを縮めても気付けるよう名指しで押さえる）。
+        for id in [
+            menu::IDM_COPY_PATH_QUOTED,
+            menu::IDM_COPY_PATH_FORWARD_SLASH,
+            menu::IDM_COPY_PATH_DOUBLE_BACKSLASH,
+            menu::IDM_COPY_PATH_EXTENDED,
+            menu::IDM_COPY_PATH_SHORT,
+        ] {
+            assert!(
+                menu::COPY_PATH_SUBMENU
+                    .iter()
+                    .any(|n| matches!(n, menu::MenuNode::Item(i) if *i == id)),
+                "id {id} が「パスのコピー」サブメニューに載っていない（唯一のメニュー掲載先）"
+            );
+        }
+    }
 
     /// マウス由来の対象は**押した点の行 / ノード**。現在の対象（選択・フォーカス）は引かない。
     #[test]

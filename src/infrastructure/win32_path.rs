@@ -13,6 +13,9 @@
 //! | [`existing_item_wide`] / [`existing_dir_enum_pattern`] / [`existing_item_path`] | アプリが手にしている**その項目** | 一覧・照会・監視・容量（#1719）・属性 / 日時 / 署名検証（#1727）。異常名なら自動で `exact_wide` へ倒す |
 //! | [`exact_wide`] / [`exact_path`] | 名前そのもの（必ず verbatim 化） | 異常名の項目に対する操作（#1706） |
 //!
+//! 変換ではなく**照会**を行う入口が 1 つだけある——[`short_path`]（8.3 短縮名、#1413）。
+//! 実体に触るので、上の 3 入口と違い呼び出しにコストがある。
+//!
 //! # API 系統で扱いが正反対（#1327 の実測）
 //!
 //! 300 文字の実在ディレクトリに対し、`longPathAware` マニフェストの有無を変えた 2 本の
@@ -393,6 +396,45 @@ pub fn existing_dir_enum_pattern(dir: &Path) -> Vec<u16> {
     units.push(u16::from(b'*'));
     units.push(0);
     units
+}
+
+/// 8.3 短縮名（`C:\PROGRA~1\a.txt`）を引く（#1413）。取得できなければ `None`。
+///
+/// **このモジュールで唯一「実体に触る」入口**。`GetShortPathNameW` は
+/// [パスが実在しないと失敗する](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getshortpathnamew)
+/// （実測 2026-08-28: `C:\no\such\path` で `ERROR_PATH_NOT_FOUND`）ので、可否を先に問い合わせる
+/// 経路はファイル I/O を伴う。到達不能な共有では数十秒ブロックしうる（#881）ため、
+/// **メニューの有効条件には使わず**、利用者が明示的に実行したときにだけ呼ぶ。
+///
+/// 8.3 生成が無効なボリュームでは**失敗せず、短縮の要らない部分をそのまま返す**（実測:
+/// `C:\Windows\System32\drivers\etc\hosts` は入力と同一）。つまり戻り値が入力と等しいことは
+/// エラーではない。
+///
+/// 変換は [`existing_item_wide`]（アプリが手にしている「その項目」）を通すので長パス・異常名でも
+/// 届くが、その結果 `\\?\` 付きで返る（実測: `\\?\C:\Program Files` → `\\?\C:\PROGRA~1`）。
+/// **アプリの持つ形へ戻すため [`strip_verbatim_prefix`] を必ず通す**——ここを省くと、利用者が
+/// 8.3 を頼んだのに `\\?\` の付いた別形式が貼られる。
+pub fn short_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    use windows::core::PCWSTR;
+
+    let wide = existing_item_wide(path);
+    let src = PCWSTR(wide.as_ptr());
+    // 1 回目は必要な長さ（NUL 込み）を訊く。0 は失敗。
+    let needed = unsafe { GetShortPathNameW(src, None) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(src, Some(&mut buf)) };
+    // 2 回目の戻り値は NUL を含まない長さ。0 と「バッファに収まらなかった」は失敗として扱う。
+    if written == 0 || written as usize >= buf.len() {
+        return None;
+    }
+    let stripped = strip_verbatim_prefix(&buf[..written as usize]);
+    Some(PathBuf::from(OsString::from_wide(&stripped)))
 }
 
 /// Win32 が返したパスから `\\?\` を剥がしてアプリが持つ形へ戻す。
@@ -787,5 +829,43 @@ mod tests {
             let back = String::from_utf16_lossy(&strip_verbatim_prefix(&wide));
             assert_eq!(back, p, "{p} は往復で元へ戻る");
         }
+    }
+
+    /// [`short_path`] は実在するものにだけ答え、`\\?\` を漏らさない（#1413）。
+    ///
+    /// **短縮名そのものは検証しない。** 8.3 の生成はボリューム単位で無効にでき、無効なら
+    /// `GetShortPathNameW` は失敗せず短縮の要らない部分をそのまま返す（実測 2026-08-28:
+    /// `C:\Windows\System32\drivers\etc\hosts` は入力と同一、`C:\Program Files` は
+    /// `C:\PROGRA~1`）。綴りを期待に固定すると、テスト機のボリューム設定を測っているだけの
+    /// テストになる。ここで縛るのは**この関数が守ると宣言した 2 つ**——実在しないものには
+    /// `None`、返す形に `\\?\` を付けない——に限る。
+    #[test]
+    fn short_path_answers_only_for_existing_items_and_never_leaks_verbatim() {
+        let dir = tempfile::TempDir::new().expect("一時ディレクトリ");
+        // 8.3 へ潰れる長さの名前（生成が有効なら `LONGDI~1` 相当になる）。
+        let long = dir.path().join("long directory name");
+        std::fs::create_dir(&long).expect("作成");
+
+        let got = short_path(&long).expect("実在するので取得できる");
+        let text = got.to_string_lossy();
+        assert!(
+            !text.starts_with(r"\\?\"),
+            "アプリの持つ形へ戻すこと（`\\\\?\\` を漏らさない）: {text}"
+        );
+        assert!(
+            text.to_ascii_uppercase().ends_with(
+                &long
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+            ) || text.contains('~'),
+            "長形のままか短縮形のどちらかであること: {text}"
+        );
+
+        assert!(
+            short_path(&long.join("no-such-child")).is_none(),
+            "実在しないパスは None"
+        );
     }
 }

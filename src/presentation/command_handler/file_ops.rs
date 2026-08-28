@@ -153,16 +153,58 @@ dispatch_commands! {
 
     // パス / 名前のテキストコピー（#863）。上の 2 件が実体を載せるのに対し文字列だけを載せる。
     menu::IDM_COPY_PATH => {
-        use crate::presentation::itemviews::clipboard::path_text::PathTextKind;
-        FileOperationController::handle_copy_path_text(state, window, PathTextKind::Full);
+        use crate::presentation::itemviews::clipboard::path_text::{PathFormatter, PathTextKind};
+        FileOperationController::handle_copy_path_text(
+            state,
+            window,
+            PathTextKind::Full,
+            &PathFormatter::native(),
+        );
     }
     menu::IDM_COPY_NAME => {
-        use crate::presentation::itemviews::clipboard::path_text::PathTextKind;
-        FileOperationController::handle_copy_path_text(state, window, PathTextKind::Name);
+        use crate::presentation::itemviews::clipboard::path_text::{PathFormatter, PathTextKind};
+        FileOperationController::handle_copy_path_text(
+            state,
+            window,
+            PathTextKind::Name,
+            &PathFormatter::native(),
+        );
     }
     menu::IDM_COPY_PARENT_PATH => {
-        use crate::presentation::itemviews::clipboard::path_text::PathTextKind;
-        FileOperationController::handle_copy_path_text(state, window, PathTextKind::Parent);
+        use crate::presentation::itemviews::clipboard::path_text::{PathFormatter, PathTextKind};
+        FileOperationController::handle_copy_path_text(
+            state,
+            window,
+            PathTextKind::Parent,
+            &PathFormatter::native(),
+        );
+    }
+
+    // フルパスのコピーの書式違い（#1413）。対象は `IDM_COPY_PATH` と同じで綴りだけが違うので、
+    // 8.3 の解決関数を含めて `handle_copy_path_format` の 1 か所で組み立てる。
+    menu::IDM_COPY_PATH_QUOTED => {
+        use crate::presentation::itemviews::clipboard::path_text::PathFormat;
+        FileOperationController::handle_copy_path_format(state, window, PathFormat::Quoted);
+    }
+    menu::IDM_COPY_PATH_FORWARD_SLASH => {
+        use crate::presentation::itemviews::clipboard::path_text::PathFormat;
+        FileOperationController::handle_copy_path_format(state, window, PathFormat::ForwardSlash);
+    }
+    menu::IDM_COPY_PATH_DOUBLE_BACKSLASH => {
+        use crate::presentation::itemviews::clipboard::path_text::PathFormat;
+        FileOperationController::handle_copy_path_format(
+            state,
+            window,
+            PathFormat::DoubleBackslash,
+        );
+    }
+    menu::IDM_COPY_PATH_EXTENDED => {
+        use crate::presentation::itemviews::clipboard::path_text::PathFormat;
+        FileOperationController::handle_copy_path_format(state, window, PathFormat::Extended);
+    }
+    menu::IDM_COPY_PATH_SHORT => {
+        use crate::presentation::itemviews::clipboard::path_text::PathFormat;
+        FileOperationController::handle_copy_path_format(state, window, PathFormat::Short83);
     }
 
     menu::IDM_EDIT_DELETE => {

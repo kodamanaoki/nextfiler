@@ -1,9 +1,12 @@
 //! 選択項目を「クリップボードへ載せるテキスト」へ変換する純粋ロジック（#863）。
 //!
 //! [`PathTextKind`] の 3 種（フルパス / 名前のみ / 親フォルダーのパス）ごとに、選択エントリ群を
-//! CRLF 区切りの 1 本の文字列へまとめる。Win32 に一切依存しないため、全 FS バリアントを
+//! CRLF 区切りの 1 本の文字列へまとめる。**Win32 API を呼ばない**ため、全 FS バリアントを
 //! ユニットテストで検証できる（実際のクリップボード投入は
-//! [`set_clipboard_text`](super::set_clipboard_text)）。
+//! [`set_clipboard_text`](super::set_clipboard_text)）。唯一 API を要する 8.3 短縮名だけは
+//! 解決関数を [`PathFormatter`] が外から受け取る（#1413）。`\\?\` 化に使う
+//! [`exact_path`](crate::infrastructure::win32_path::exact_path) は純粋な文字列変換なので
+//! そのまま呼ぶ。
 //!
 //! ## 文字列化の方針
 //!
@@ -44,6 +47,7 @@ use crate::domain::cloud_web_url::{
 };
 use crate::domain::file_system::{FileItem, ItemSubkind};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
+use std::path::{Path, PathBuf};
 
 /// クリップボードへ載せるパステキストの種類（#863）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +58,114 @@ pub enum PathTextKind {
     Name,
     /// 項目が属するフォルダーのパス。
     Parent,
+}
+
+/// パス文字列の書式（#1413）。
+///
+/// [`PathTextKind`] が「**何を**出すか」なのに対し、こちらは「**どう綴るか**」。組み合わせるのは
+/// [`PathTextKind::Full`] だけで、名前 / 親フォルダーのパスは常に [`Native`](Self::Native)。
+///
+/// # 物理パス以外は基底表現のまま
+///
+/// 区切りの入れ替え・`\\?\`・8.3 は **Windows のローカル / UNC パスにしか意味が無い**。
+/// クラウドの Web URL やアーカイブの正規 URL は形式を変えると壊れるだけなので、
+/// [`VirtualPath::Physical`] 以外では変換せず基底表現（モジュール冒頭の表）をそのまま出す。
+/// 唯一 [`Quoted`](Self::Quoted) だけは全 FS へ効く——空白を含む URL を貼るときにも要るため。
+///
+/// **行を落とさない**のは意図的で、混在選択（ローカル + クラウド）で「頼んだ形式にできない
+/// 項目だけ黙って消える」ほうが害が大きい。件数トーストは常に選択と一致する。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PathFormat {
+    /// そのまま（`C:\dir\a.txt`）。既存の「フルパスのコピー」（#863）の綴り。
+    #[default]
+    Native,
+    /// 二重引用符で囲む（`"C:\dir\a.txt"`）。空白を含むパスをコマンドラインへ貼る用。
+    ///
+    /// 名前に `"` を含む項目（ローカルでは作れないがクラウドでは作れる）でも**エスケープは
+    /// しない**。Windows のコマンドライン引数に `"` を含めるエスケープ規則はシェルごとに
+    /// 違い、ここで 1 つに決めると別のシェルでは壊れるため。
+    Quoted,
+    /// 区切りをフォワードスラッシュへ（`C:/dir/a.txt`）。Git Bash・WSL・多くのツールが受ける。
+    ForwardSlash,
+    /// 区切りを二重バックスラッシュへ（`C:\\dir\\a.txt`）。ソースコード / JSON への埋め込み用。
+    DoubleBackslash,
+    /// extended-length 形式（`\\?\C:\dir\a.txt` / `\\?\UNC\server\share\a.txt`）。
+    /// 変換は [`exact_path`](crate::infrastructure::win32_path::exact_path) が持つ
+    /// （二重付与しない・相対は触らない）。
+    Extended,
+    /// 8.3 短縮形式（`C:\PROGRA~1\a.txt`）。**唯一 Win32 API を要する**形式で、解決は
+    /// [`PathFormatter::short_name`] へ注入する。取得できなければその項目は
+    /// [`Native`](Self::Native) のまま出し、[`CopiedText::short_name_missing`] で数える。
+    Short83,
+}
+
+/// 8.3 短縮名の解決関数。実体は
+/// [`win32_path::short_path`](crate::infrastructure::win32_path::short_path) で、テストは
+/// スタブを渡す。取得できないとき（8.3 生成が無効なボリューム / 実在しないパス）は `None`。
+pub type ShortNameResolver = fn(&Path) -> Option<PathBuf>;
+
+/// [`PathFormatter::native`] が持つ解決関数。[`PathFormat::Short83`] 以外からは呼ばれないので
+/// 到達しない（到達しても `None` で 8.3 を諦めるだけ）。
+fn no_short_name(_: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// 書式と、その適用に要る外部依存（8.3 の解決）を 1 つにまとめたもの（#1413）。
+///
+/// 解決関数を [`build_text`] の引数に平置きせず束ねるのは、**8.3 以外の書式では使わない**
+/// 引数が常に見えていると、呼び出し側が「何か渡さないといけない」と考えて別の関数を
+/// 生やす誘因になるため。[`native`](Self::native) を既定として置き、8.3 を使う経路だけが
+/// 解決関数を意識する。
+#[derive(Clone, Copy)]
+pub struct PathFormatter {
+    format: PathFormat,
+    short_name: ShortNameResolver,
+}
+
+impl PathFormatter {
+    /// 変換しない書式（既存経路の既定）。
+    pub const fn native() -> Self {
+        Self {
+            format: PathFormat::Native,
+            short_name: no_short_name,
+        }
+    }
+
+    /// 書式と 8.3 の解決関数を指定する。
+    pub const fn new(format: PathFormat, short_name: ShortNameResolver) -> Self {
+        Self { format, short_name }
+    }
+
+    /// 基底表現 `base`（[`path_text`] の出力）を書式へ写す。
+    ///
+    /// 戻り値の `bool` は「8.3 を求められたのに取得できなかった」——呼び出し側が数えて
+    /// 利用者へ知らせる。物理パス以外で 8.3 を選んだ場合は**偽**（そもそも 8.3 が
+    /// 存在し得ない表現なので、取得の失敗として数えると常時警告になる）。
+    fn apply(&self, vpath: &VirtualPath, base: String) -> (String, bool) {
+        // 引用符だけは表現の種類に依らず効く（空白を含む URL にも要る）。
+        if self.format == PathFormat::Quoted {
+            return (format!("\"{base}\""), false);
+        }
+        let VirtualPath::Physical(path) = vpath else {
+            return (base, false);
+        };
+        match self.format {
+            // `Quoted` は上で処理済み（網羅のためだけにここへ並ぶ）。
+            PathFormat::Native | PathFormat::Quoted => (base, false),
+            PathFormat::ForwardSlash => (base.replace('\\', "/"), false),
+            PathFormat::DoubleBackslash => (base.replace('\\', "\\\\"), false),
+            PathFormat::Extended => (
+                crate::infrastructure::win32_path::exact_path(path)
+                    .to_string_lossy()
+                    .into_owned(),
+                false,
+            ),
+            PathFormat::Short83 => match (self.short_name)(path) {
+                Some(short) => (short.to_string_lossy().into_owned(), false),
+                None => (base, true),
+            },
+        }
+    }
 }
 
 /// 1 選択エントリ。`path` は項目の位置、`name` は一覧に出ている**実名**、`is_dir` は
@@ -103,12 +215,19 @@ pub struct CopiedText {
     /// 含む項目（クラウド FS では作れてしまう）や空文字の名前で件数が狂うため、行を組み立てた
     /// 時点の数をそのまま持つ。
     pub count: usize,
+    /// [`PathFormat::Short83`] を求められたのに短縮名を取得できず、元のパスのまま出した
+    /// 項目の数（#1413）。他の書式では常に 0。
+    ///
+    /// 呼び出し側はこれが 0 でないときだけ別の文言で知らせる。**黙って別の形式を貼るのが
+    /// 一番まずい**——利用者は 8.3 のつもりで受け取った文字列を、8.3 でしか通らない場所へ
+    /// 貼ろうとする。
+    pub short_name_missing: usize,
 }
 
 /// 選択エントリ群をクリップボード用の 1 本のテキストにする。
 ///
-/// 区切りは **CRLF**（Windows のテキスト貼り付け先に合わせる）、引用符は付けず、末尾改行も
-/// 付けない。[`PathTextKind::Parent`] は順序を保ったまま重複を除く（同一フォルダー内の複数選択で
+/// 区切りは **CRLF**（Windows のテキスト貼り付け先に合わせる）、末尾改行は付けない（引用符の
+/// 有無は [`PathFormat`] 次第）。[`PathTextKind::Parent`] は順序を保ったまま重複を除く（同一フォルダー内の複数選択で
 /// 同じパスが並ぶのを避ける。`search://` の結果のように複数フォルダーへまたがる選択では
 /// 複数行になる）。親を持たない項目（ルート）は行を作らない。
 ///
@@ -116,14 +235,25 @@ pub struct CopiedText {
 /// [`is_navigation_pseudo_path`] に当たる項目を飛ばす。名前は表示ラベルとして意味を持つので
 /// [`PathTextKind::Name`] は飛ばさない。
 ///
+/// 綴りは `formatter` が決める（#1413）。[`PathTextKind::Name`] は**書式の対象外**——名前は
+/// パスではないので、区切りの入れ替えも `\\?\` も 8.3 も意味を持たない。
+///
 /// 生成できる行が 1 つも無いときは `None`（呼び出し側はクリップボードを触らない）。
-pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<CopiedText> {
+pub fn build_text(
+    entries: &[SelectedEntry],
+    kind: PathTextKind,
+    formatter: &PathFormatter,
+) -> Option<CopiedText> {
     let mut lines: Vec<String> = Vec::with_capacity(entries.len());
+    let mut short_name_missing = 0usize;
     for entry in entries {
         match kind {
             PathTextKind::Full => {
                 if !is_navigation_pseudo_path(&entry.path) {
-                    lines.push(path_text(&entry.path, entry.is_dir, entry.subkind));
+                    let base = path_text(&entry.path, entry.is_dir, entry.subkind);
+                    let (text, missing) = formatter.apply(&entry.path, base);
+                    short_name_missing += usize::from(missing);
+                    lines.push(text);
                 }
             }
             PathTextKind::Name => lines.push(entry.name.clone()),
@@ -146,6 +276,7 @@ pub fn build_text(entries: &[SelectedEntry], kind: PathTextKind) -> Option<Copie
     Some(CopiedText {
         count: lines.len(),
         text: lines.join("\r\n"),
+        short_name_missing,
     })
 }
 
@@ -226,7 +357,9 @@ mod tests {
 
     /// 生成テキストだけを見るテスト用ヘルパー（件数は個別に検証する）。
     fn text(entries: &[SelectedEntry], kind: PathTextKind) -> String {
-        build_text(entries, kind).unwrap().text
+        build_text(entries, kind, &PathFormatter::native())
+            .unwrap()
+            .text
     }
 
     /// 細分種別を持たない項目の [`path_text`]。Box 以外の FS は `subkind` を見ないので、
@@ -469,11 +602,18 @@ mod tests {
             local("C:\\dir\\a.txt", "a\nb.txt"),
             local("C:\\dir\\c.txt", "c.txt"),
         ];
-        assert_eq!(build_text(&entries, PathTextKind::Name).unwrap().count, 2);
+        assert_eq!(
+            build_text(&entries, PathTextKind::Name, &PathFormatter::native())
+                .unwrap()
+                .count,
+            2
+        );
         // 空の名前でも 1 件として数える（数え直すと 0 件になる）。
         let empty_name = vec![local("C:\\dir\\a.txt", "")];
         assert_eq!(
-            build_text(&empty_name, PathTextKind::Name).unwrap().count,
+            build_text(&empty_name, PathTextKind::Name, &PathFormatter::native())
+                .unwrap()
+                .count,
             1
         );
         // 親の重複除去後は「行数」＝実際にコピーしたフォルダー数。
@@ -482,7 +622,9 @@ mod tests {
             local("C:\\dir\\b.txt", "b.txt"),
         ];
         assert_eq!(
-            build_text(&same_dir, PathTextKind::Parent).unwrap().count,
+            build_text(&same_dir, PathTextKind::Parent, &PathFormatter::native())
+                .unwrap()
+                .count,
             1
         );
     }
@@ -553,7 +695,7 @@ mod tests {
                 .is_some(),
             "前提: ドライブルートはツリー階層上の親を持つ"
         );
-        assert!(build_text(&drive_root, PathTextKind::Parent).is_none());
+        assert!(build_text(&drive_root, PathTextKind::Parent, &PathFormatter::native()).is_none());
     }
 
     #[test]
@@ -567,7 +709,7 @@ mod tests {
             is_dir: true,
             subkind: None,
         }];
-        assert!(build_text(&gdrive_root, PathTextKind::Parent).is_none());
+        assert!(build_text(&gdrive_root, PathTextKind::Parent, &PathFormatter::native()).is_none());
 
         let box_root = vec![SelectedEntry {
             path: VirtualPath::Box {
@@ -577,7 +719,7 @@ mod tests {
             is_dir: true,
             subkind: None,
         }];
-        assert!(build_text(&box_root, PathTextKind::Parent).is_none());
+        assert!(build_text(&box_root, PathTextKind::Parent, &PathFormatter::native()).is_none());
 
         let dropbox_root = vec![SelectedEntry {
             path: VirtualPath::Dropbox {
@@ -587,7 +729,14 @@ mod tests {
             is_dir: true,
             subkind: None,
         }];
-        assert!(build_text(&dropbox_root, PathTextKind::Parent).is_none());
+        assert!(
+            build_text(
+                &dropbox_root,
+                PathTextKind::Parent,
+                &PathFormatter::native()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -602,7 +751,7 @@ mod tests {
                 subkind: None,
             }];
             assert!(
-                build_text(&entries, PathTextKind::Full).is_none(),
+                build_text(&entries, PathTextKind::Full, &PathFormatter::native()).is_none(),
                 "{pseudo} がフルパスとしてコピーされている"
             );
             assert_eq!(text(&entries, PathTextKind::Name), "セクション");
@@ -621,14 +770,248 @@ mod tests {
             },
             local("C:\\dir\\a.txt", "a.txt"),
         ];
-        let copied = build_text(&entries, PathTextKind::Parent).unwrap();
+        let copied = build_text(&entries, PathTextKind::Parent, &PathFormatter::native()).unwrap();
         assert_eq!(copied.text, "C:\\dir");
         assert_eq!(copied.count, 1);
     }
 
     #[test]
     fn empty_selection_yields_none() {
-        assert!(build_text(&[], PathTextKind::Full).is_none());
-        assert!(build_text(&[], PathTextKind::Parent).is_none());
+        assert!(build_text(&[], PathTextKind::Full, &PathFormatter::native()).is_none());
+        assert!(build_text(&[], PathTextKind::Parent, &PathFormatter::native()).is_none());
+    }
+
+    // ===== 書式（#1413）=====
+
+    /// 8.3 が常に引ける世界。短縮名は「セグメントを `~1` へ潰す」だけの見せかけで、
+    /// ここで確かめたいのは**解決結果がそのまま出ること**（実際の綴りは Win32 の担当）。
+    fn short_ok(path: &Path) -> Option<PathBuf> {
+        Some(PathBuf::from(
+            path.to_string_lossy().replace("Program Files", "PROGRA~1"),
+        ))
+    }
+
+    /// 8.3 を引けない世界（生成が無効なボリューム / 実在しないパス）。
+    fn short_unavailable(_: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    thread_local! {
+        /// [`short_recording`] が訊かれたパス。`ShortNameResolver` は捕捉を持てない素の関数
+        /// ポインターなので、記録はここへ置く（テストは 1 本ずつ別スレッドで走る）。
+        static ASKED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// 「誰について訊かれたか」を記録する解決器。物理パス以外へ書式の適用経路が伸びていないかを
+    /// **直接**測るために使う。
+    fn short_recording(path: &Path) -> Option<PathBuf> {
+        ASKED.with(|a| a.borrow_mut().push(path.to_path_buf()));
+        None
+    }
+
+    fn formatted(entries: &[SelectedEntry], format: PathFormat) -> CopiedText {
+        build_text(
+            entries,
+            PathTextKind::Full,
+            &PathFormatter::new(format, short_ok),
+        )
+        .unwrap()
+    }
+
+    fn formatted_text(entries: &[SelectedEntry], format: PathFormat) -> String {
+        formatted(entries, format).text
+    }
+
+    #[test]
+    fn separators_are_rewritten_for_local_and_unc_paths() {
+        let entries = [
+            local("C:\\dir\\a.txt", "a.txt"),
+            local("\\\\server\\share\\b.txt", "b.txt"),
+        ];
+        assert_eq!(
+            formatted_text(&entries, PathFormat::ForwardSlash),
+            "C:/dir/a.txt\r\n//server/share/b.txt"
+        );
+        assert_eq!(
+            formatted_text(&entries, PathFormat::DoubleBackslash),
+            "C:\\\\dir\\\\a.txt\r\n\\\\\\\\server\\\\share\\\\b.txt"
+        );
+    }
+
+    #[test]
+    fn quoting_wraps_every_representation() {
+        // 引用符だけは物理パス以外にも効く（空白を含む URL を貼るときに要る）。
+        let entries = [
+            local("C:\\Program Files\\a.txt", "a.txt"),
+            entry("sftp://user@host:22/srv/b.txt", "b.txt", false),
+        ];
+        assert_eq!(
+            formatted_text(&entries, PathFormat::Quoted),
+            "\"C:\\Program Files\\a.txt\"\r\n\"sftp://user@host:22/srv/b.txt\""
+        );
+    }
+
+    #[test]
+    fn extended_form_prefixes_local_and_unc_paths() {
+        assert_eq!(
+            formatted_text(&[local("C:\\dir\\a.txt", "a.txt")], PathFormat::Extended),
+            "\\\\?\\C:\\dir\\a.txt"
+        );
+        assert_eq!(
+            formatted_text(
+                &[local("\\\\server\\share\\b.txt", "b.txt")],
+                PathFormat::Extended
+            ),
+            "\\\\?\\UNC\\server\\share\\b.txt"
+        );
+        // 既に verbatim なパスへ二重に付けない（変換は `exact_path` が持つ）。
+        assert_eq!(
+            formatted_text(
+                &[local("\\\\?\\C:\\dir\\a.txt", "a.txt")],
+                PathFormat::Extended
+            ),
+            "\\\\?\\C:\\dir\\a.txt"
+        );
+    }
+
+    #[test]
+    fn short_form_uses_the_injected_resolver() {
+        let copied = formatted(
+            &[local("C:\\Program Files\\a.txt", "a.txt")],
+            PathFormat::Short83,
+        );
+        assert_eq!(copied.text, "C:\\PROGRA~1\\a.txt");
+        assert_eq!(copied.short_name_missing, 0);
+    }
+
+    /// 短縮名を引けなかった項目は**元のパスのまま出し、数える**。
+    ///
+    /// 行ごと落とすと件数トーストが選択と食い違い、黙って元のパスを出すと利用者は 8.3 の
+    /// つもりの文字列を 8.3 でしか通らない場所へ貼る。どちらでもない第 3 の振る舞いとして
+    /// 「出すが数える」を選んである。
+    #[test]
+    fn short_form_falls_back_and_counts_what_it_could_not_resolve() {
+        let entries = [
+            local("C:\\dir\\a.txt", "a.txt"),
+            local("C:\\dir\\b.txt", "b.txt"),
+        ];
+        let copied = build_text(
+            &entries,
+            PathTextKind::Full,
+            &PathFormatter::new(PathFormat::Short83, short_unavailable),
+        )
+        .unwrap();
+        assert_eq!(copied.text, "C:\\dir\\a.txt\r\nC:\\dir\\b.txt");
+        assert_eq!(copied.count, 2);
+        assert_eq!(copied.short_name_missing, 2);
+    }
+
+    /// 書式の適用経路は**物理パスにしか伸びない**（#1413）。
+    ///
+    /// # なぜ出力の比較では測れないか
+    ///
+    /// 素直に「非物理の項目を各書式へ通しても文字列が変わらない」と書くと、**門番を外しても
+    /// 緑のまま**になる（実測: `let VirtualPath::Physical(path) = vpath else` を消して
+    /// 全項目を物理として扱っても、この形の検査は通った）。非物理の基底表現は URL なので
+    /// 置換する `\` を 1 つも含まず、絶対パスでもないため `exact_path` も素通りする——
+    /// **変換が噛む材料が無いだけ**で、門番が効いていることの証拠にならない。
+    ///
+    /// そこで唯一「呼ばれたかどうか」が観測できる 8.3 の解決器で測る。門番を外すと
+    /// クラウドやアーカイブの項目についても解決器が訊かれ、この検査が落ちる。
+    #[test]
+    fn the_format_pipeline_is_never_entered_for_non_physical_paths() {
+        ASKED.with(|a| a.borrow_mut().clear());
+        let entries = [
+            entry("gdrive://folder-id/file-id", "doc", false),
+            entry("archive:///C:/a.zip!/dir/f.txt", "f.txt", false),
+            entry("sftp://user@host:22/srv/b.txt", "b.txt", false),
+            local("C:\\dir\\a.txt", "a.txt"),
+        ];
+        let copied = build_text(
+            &entries,
+            PathTextKind::Full,
+            &PathFormatter::new(PathFormat::Short83, short_recording),
+        )
+        .unwrap();
+
+        let asked = ASKED.with(|a| a.borrow().clone());
+        assert_eq!(
+            asked,
+            vec![PathBuf::from("C:\\dir\\a.txt")],
+            "解決器へ渡ってよいのは物理パスだけ"
+        );
+        // 行は落とさない（混在選択で「その形式にできない項目だけ消える」ほうが害が大きい）。
+        assert_eq!(copied.count, 4);
+        // 8.3 が存在し得ない表現を「取れなかった」と数えると、クラウドを選んでいるだけで
+        // 毎回警告トーストが出る。数えるのは物理パスの失敗だけ。
+        assert_eq!(copied.short_name_missing, 1);
+    }
+
+    /// 非物理の表現は基底表現のまま出る（引用符を除く全書式）。
+    ///
+    /// 上の検査が「経路に入らない」ことを測るのに対し、こちらは**出てくる文字列**を固定する
+    /// 回帰の柵。単独では門番の有無を判別できない（理由は上のとおり）。
+    #[test]
+    fn non_physical_representations_are_left_alone() {
+        let cases = [
+            (
+                "archive:///C:/a.zip!/dir/f.txt",
+                "archive:///C:/a.zip!/dir/f.txt",
+            ),
+            (
+                "sftp://user@host:22/srv/b.txt",
+                "sftp://user@host:22/srv/b.txt",
+            ),
+        ];
+        for (input, expected) in cases {
+            for format in [
+                PathFormat::ForwardSlash,
+                PathFormat::DoubleBackslash,
+                PathFormat::Extended,
+                PathFormat::Short83,
+            ] {
+                let entries = [entry(input, "f.txt", false)];
+                assert_eq!(
+                    formatted_text(&entries, format),
+                    expected,
+                    "{input} を {format:?} で変換してはいけない"
+                );
+            }
+        }
+    }
+
+    /// 名前 / 親フォルダーのパスは書式の対象外。
+    ///
+    /// 名前はパスではないので綴りを替える意味が無く、親フォルダーのパスは書式違いの
+    /// コマンドを持たない（書式を渡せる形にはなっているので、無視することを固定する）。
+    #[test]
+    fn name_and_parent_ignore_the_format() {
+        let entries = [local("C:\\dir\\a.txt", "a.txt")];
+        let formatter = PathFormatter::new(PathFormat::ForwardSlash, short_ok);
+        assert_eq!(
+            build_text(&entries, PathTextKind::Name, &formatter)
+                .unwrap()
+                .text,
+            "a.txt"
+        );
+        assert_eq!(
+            build_text(&entries, PathTextKind::Parent, &formatter)
+                .unwrap()
+                .text,
+            "C:\\dir"
+        );
+    }
+
+    /// 既定の書式は既存の綴りを 1 文字も変えない（#863 の回帰防止）。
+    #[test]
+    fn the_native_format_matches_the_pre_existing_spelling() {
+        let entries = [
+            local("C:\\dir\\a.txt", "a.txt"),
+            entry("box://12345", "bookmark", false),
+        ];
+        assert_eq!(
+            formatted_text(&entries, PathFormat::Native),
+            text(&entries, PathTextKind::Full)
+        );
     }
 }
