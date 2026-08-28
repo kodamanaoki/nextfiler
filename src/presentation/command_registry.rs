@@ -2107,6 +2107,25 @@ pub const COMMANDS: &[Command] = &[
         enabled: is_tree_visible,
         checked: None,
     },
+    // 現在地へ至る枝だけ残して畳む（#1468）。`tree-collapse-all` の「全部畳む」と
+    // `tree-reveal-current` の「現在地まで開く」の合成で、肥大したツリーを片付けたあとに
+    // 手で開き直さずに済ませるためのもの。余白メニューにも並べる。
+    Command {
+        id: menu::IDM_TREE_COLLAPSE_OTHERS,
+        name: "tree-collapse-others",
+        name_key: "cmd-tree-collapse-others",
+        menu_key: Some("menu-tree-collapse-others"),
+        glyph: None,
+        accel_key: None,
+        // `collapse` / `collapse-all` は `tree-collapse-all` が押さえている（語空間は全体で
+        // 一意・#1355）。
+        aliases: &["collapse-others"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: is_tree_visible,
+        checked: None,
+    },
     Command {
         id: menu::IDM_VIEW_TOOLBAR,
         name: "toggle-toolbar",

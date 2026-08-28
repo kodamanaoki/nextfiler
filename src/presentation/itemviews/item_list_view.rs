@@ -59,7 +59,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
@@ -293,6 +293,43 @@ pub const ILVN_GROUP_CHANGED: u32 = 0x1B10;
 ///
 /// 行に当たらなかった中クリックでは送らない（余白は対象なし）。
 pub const ILVN_MIDDLE_CLICK: u32 = 0x1B11;
+
+/// ツリーのノードが**修飾キー付きで**左クリックされた（#1468）。何をするかは
+/// [`ItemListView::take_pending_modifier_click_node`] が返す [`ModifierClickAction`] が持つ
+/// （`Alt` = バックグラウンドの新規タブ / `Ctrl` = もう一方のペイン）。
+///
+/// **ツリーモード限定。** List/Grid の `Ctrl+クリック` は選択のトグル（複数選択）で、
+/// ツリーはそれを持たない（[`input::handle_click`] がツリー枝で `ctrl`/`shift` を捨てている）
+/// ため、ツリーでだけ修飾キーが空いている。
+///
+/// [`ILVN_MIDDLE_CLICK`] と分けてあるのは出どころが別のメッセージ（こちらは `WM_LBUTTONDOWN`
+/// のクリック確定、あちらは `WM_MBUTTONUP`）で、載る意図の数も違うため。開き先の合流点
+/// （`tab_ops::open_path_in_background_tab` / `NavigationController::open_path_in_other_pane`）
+/// は共有する。
+pub const ILVN_TREE_MODIFIER_CLICK: u32 = 0x1B13;
+
+/// [`ILVN_TREE_MODIFIER_CLICK`] が載せる「どこで開くか」（#1468）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierClickAction {
+    /// `Alt+クリック`: アクティブペインのバックグラウンド新規タブで開く（中クリックと同じ）。
+    BackgroundTab,
+    /// `Ctrl+クリック`: もう一方のペインで開く。単一ペイン表示では警告トーストが出る（#869）。
+    OtherPane,
+}
+
+/// 修飾キーの押下状態から「どこで開くか」を決める（#1468）。どちらでもなければ `None` で、
+/// 呼び出し側は通常のクリック処理（選択＝ナビゲート）へ落とす。
+///
+/// **両方押されていたら `None`。** どちらを優先しても片方の利用者には誤爆になるので、
+/// 曖昧な組み合わせは修飾キー無しと同じ扱いにして、意図が確定しているときだけ横取りする。
+/// `Shift` は見ない——ツリーは範囲選択を持たないので押されていても意味を変えない。
+pub(crate) fn modifier_click_action(ctrl: bool, alt: bool) -> Option<ModifierClickAction> {
+    match (ctrl, alt) {
+        (true, false) => Some(ModifierClickAction::OtherPane),
+        (false, true) => Some(ModifierClickAction::BackgroundTab),
+        _ => None,
+    }
+}
 
 /// コンテンツペインの余白（行のない領域）がダブルクリックされた（#1506）。親は設定
 /// `[navigation] blank_double_click_go_up` が on のときだけ親フォルダーへ移動する。
@@ -821,6 +858,14 @@ struct ViewState {
     /// [`ItemListView::take_pending_middle_click_node`] に分け、どちらもモードが合わないときは
     /// `None` を返すので、取り違えた側から読んでも別の空間の数値が漏れることはない。
     pending_middle_click: Option<usize>,
+    /// 修飾キー付きで左クリックされたツリーノードと、その意図（#1468）。`WM_LBUTTONDOWN` の
+    /// クリック確定時に立て、`ILVN_TREE_MODIFIER_CLICK` を受けた親が取り出す（取り出すとクリア）。
+    ///
+    /// 値は**必ずノードハンドル**（ツリーモードでしか立てない）。[`pending_middle_click`]
+    /// のようにモードで意味が変わることはない。
+    ///
+    /// [`pending_middle_click`]: Self::pending_middle_click
+    pending_modifier_click: Option<(usize, ModifierClickAction)>,
     /// 即時フィルター（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルターで隠れた選択も
     /// 失わないよう、フィルター中は「フィルターが無いものとした全選択」を安定 ID で保持し、解除時に
     /// 全件へ復元する。フィルター無効時は `None`。
@@ -1461,6 +1506,7 @@ impl ItemListView {
             rubber: rubber_band::RubberBand::default(),
             sort: SortRequest::default(),
             pending_middle_click: None,
+            pending_modifier_click: None,
             filter_sel_backup: None,
             hover: HoverState::default(),
             info_tip: InfoTip::default(),
@@ -1685,6 +1731,16 @@ impl ItemListView {
             return None;
         }
         state.pending_middle_click.take()
+    }
+
+    /// 修飾キー付きで左クリックされたツリーノードと、その意図を取り出す（取り出すとクリア、
+    /// #1468）。`ILVN_TREE_MODIFIER_CLICK` 受信時に呼ぶ。ツリー以外では常に `None`。
+    pub fn take_pending_modifier_click_node(&self) -> Option<(usize, ModifierClickAction)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        if state.mode != ViewMode::Tree {
+            return None;
+        }
+        state.pending_modifier_click.take()
     }
 
     /// ツリーのインラインリネームが確定した `(ノードハンドル, 新しい名前)` を取り出す
@@ -2456,6 +2512,39 @@ unsafe extern "system" fn dispatch(
                 }
                 let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
                 let shift = wparam.0 & MK_SHIFT_BIT != 0;
+                // ツリーの修飾キークリック（#1468）: `Alt` = 新規タブ、`Ctrl` = もう一方のペイン。
+                // 選択（＝ナビゲート）は動かさず、対象ノードだけ親へ渡す——中クリック（#1418）と
+                // 同じ規約で、ハイライトを動かさずに何度でも送れる。
+                //
+                // **ここは D&D の分岐より後**でなければならない。`Ctrl+ドラッグ` はシェル標準の
+                // 「コピー」修飾で、上の `DragDetect` が閾値超えを拾って外部/内部 D&D へ入る。
+                // 判定を前へ出すと、ツリーからの `Ctrl+ドラッグ` が「もう一方のペインで開く」に
+                // 化けてコピーが始められなくなる。ここへ落ちてくるのは**閾値未満で離された**
+                // ＝クリックだったときだけ。
+                //
+                // `Alt` は `wparam` に載らない（`MK_*` は Ctrl/Shift/ボタンのみ）ので
+                // `GetKeyState` で読む。判定そのものは [`modifier_click_action`] が持ち、
+                // ここは押下状態を渡すだけにしてある。
+                if state_mut(hwnd).is_some_and(|s| s.mode == ViewMode::Tree) {
+                    let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    if let Some(action) = modifier_click_action(ctrl, alt) {
+                        let hit = state_mut(hwnd).and_then(|s| {
+                            let index = s.layouter.hit_test(x, y)?;
+                            let node = s
+                                .model
+                                .as_deref()
+                                .and_then(|m| m.as_tree())
+                                .and_then(|t| t.node_at_visible(index))?;
+                            s.pending_modifier_click = Some((node, action));
+                            Some(())
+                        });
+                        if hit.is_some() {
+                            notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TREE_MODIFIER_CLICK);
+                            return LRESULT(0);
+                        }
+                        // 行に当たらない（余白）ときは通知を送らず、通常の余白クリックへ落とす。
+                    }
+                }
                 // ラバーバンド（#838）: 行の無い余白で押されたら、内部 D&D と同じく `DragDetect` で
                 // 閾値超えの移動を待つ。超えたら矩形選択、超えないまま離されたら下の
                 // `handle_click`（＝余白クリックで選択解除）へ落とす。
@@ -4133,5 +4222,37 @@ mod tests {
         assert_eq!(wheel_offset_delta(120, 20), -(20 * WHEEL_ROWS_PER_NOTCH));
         // 手前へ 1 ノッチ（-120）→ 下方向＝オフセット増。
         assert_eq!(wheel_offset_delta(-120, 20), 20 * WHEEL_ROWS_PER_NOTCH);
+    }
+
+    /// ツリーの修飾キークリック（#1468）が「どこで開くか」へ落ちる対応。
+    ///
+    /// `wnd_proc` の中では測れない（メッセージを組み立ててウィンドウへ流す必要がある）ため、
+    /// 押下状態 → 意図の写像だけを純関数として切り出してある。**両方向を測る**——`Ctrl` と
+    /// `Alt` が入れ替わっていないこと、修飾キー無しで横取りしないこと、曖昧な組み合わせで
+    /// どちらかに倒れないこと。
+    #[test]
+    fn modifier_click_maps_ctrl_to_the_other_pane_and_alt_to_a_new_tab() {
+        assert_eq!(
+            modifier_click_action(true, false),
+            Some(ModifierClickAction::OtherPane),
+            "Ctrl 単独はもう一方のペイン"
+        );
+        assert_eq!(
+            modifier_click_action(false, true),
+            Some(ModifierClickAction::BackgroundTab),
+            "Alt 単独はバックグラウンドの新規タブ"
+        );
+    }
+
+    /// 修飾キーが無い／曖昧なときは横取りしない。ここが `Some` になると、ただのクリックが
+    /// ナビゲートせず選択も動かない（＝ツリーが反応しなくなる）。
+    #[test]
+    fn modifier_click_does_not_hijack_a_plain_or_ambiguous_click() {
+        assert_eq!(modifier_click_action(false, false), None, "修飾キー無し");
+        assert_eq!(
+            modifier_click_action(true, true),
+            None,
+            "Ctrl と Alt の同時押しはどちらにも倒さない"
+        );
     }
 }

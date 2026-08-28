@@ -267,6 +267,13 @@ dispatch_commands! {
         TreeController::collapse_all_nodes(state, window);
     }
 
+    menu::IDM_TREE_COLLAPSE_OTHERS => {
+        // 現在地へ至る枝以外を畳む（#1468）。全部畳む → 現在地まで開き直す、の合成を
+        // コントローラー側が持つ（ここで 2 つのコマンドを順に呼ぶと、後始末が 2 度走る）。
+        use crate::presentation::windows::window_state::TreeController;
+        TreeController::collapse_to_current_path(state, window);
+    }
+
     // ツールバー / ステータスバーの表示切替（#1505）。状態を反転して
     // `apply_bar_visibility` へ渡すだけにする——帯の高さが変わったことに追随するもの
     // （Mica の延長量・トーストの下端余白・レイアウト）はすべてそこが持つ。

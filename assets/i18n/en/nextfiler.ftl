@@ -134,6 +134,7 @@ menu-view-tree = Folder Tree(&T)
 # Items of the tree blank (background) context menu (#1752). Not listed in the menu bar.
 menu-tree-reveal-current = Expand to Current Folder(&E)
 menu-tree-collapse-all = Collapse All(&C)
+menu-tree-collapse-others = Collapse All But Current Folder(&O)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = Toolbar(&O)
@@ -264,6 +265,7 @@ cmd-view-auto-update = Pause auto update
 cmd-view-tree = Toggle Tree View
 cmd-tree-reveal-current = Expand Tree to Current Folder
 cmd-tree-collapse-all = Collapse All Tree Nodes
+cmd-tree-collapse-others = Collapse Tree Except Current Folder
 cmd-view-toolbar = Toggle Toolbar
 cmd-view-status-bar = Toggle Status Bar
 cmd-view-grid = Toggle Grid/Details View

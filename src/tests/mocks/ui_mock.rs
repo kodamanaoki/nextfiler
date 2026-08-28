@@ -803,6 +803,17 @@ pub struct MockTreeView {
     /// 中クリックされたノードハンドル（#1418）。実ビューは `WM_MBUTTONUP` で立てる値で、
     /// `take_pending_middle_click_node` が取り出すとクリアされる。
     pub pending_middle_click: Arc<Mutex<Option<usize>>>,
+    /// 修飾キー付きで左クリックされたノードハンドルと意図（#1468）。実ビューは
+    /// `WM_LBUTTONDOWN` のクリック確定時に立てる値で、`take_pending_modifier_click_node` が
+    /// 取り出すとクリアされる。
+    pub pending_modifier_click: Arc<
+        Mutex<
+            Option<(
+                usize,
+                crate::presentation::itemviews::item_list_view::ModifierClickAction,
+            )>,
+        >,
+    >,
     /// `apply_accessible_name` が呼ばれた回数（#1667）。ロケール切替で「フォルダーツリー」の
     /// 名前を載せ直しているかを、`Box<dyn TreeViewOperation>` へ入れた後も観測するためのハンドル。
     pub accessible_name_calls: Arc<Mutex<usize>>,
@@ -821,6 +832,7 @@ impl MockTreeView {
             inline_rename_at: Arc::new(Mutex::new(None)),
             pending_rename: Arc::new(Mutex::new(None)),
             pending_middle_click: Arc::new(Mutex::new(None)),
+            pending_modifier_click: Arc::new(Mutex::new(None)),
             accessible_name_calls: Arc::new(Mutex::new(0)),
         }
     }
@@ -946,6 +958,14 @@ impl TreeViewOperation for MockTreeView {
     }
     fn take_pending_middle_click_node(&self) -> Option<usize> {
         self.pending_middle_click.lock().unwrap().take()
+    }
+    fn take_pending_modifier_click_node(
+        &self,
+    ) -> Option<(
+        usize,
+        crate::presentation::itemviews::item_list_view::ModifierClickAction,
+    )> {
+        self.pending_modifier_click.lock().unwrap().take()
     }
     fn visible_nodes(&self) -> Vec<usize> {
         let model = self.model.borrow();

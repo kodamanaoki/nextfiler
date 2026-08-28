@@ -11,14 +11,16 @@
 //! - `ILVN_DROP`: 内部 D&D（#587）のドロップ確定。転送を投入する。
 //! - `ILVN_RENAME_COMMIT`: その場編集（#1050）の確定。改名ジョブ経路へ流す。
 //! - `ILVN_MIDDLE_CLICK`: 中クリックされたノードをバックグラウンドの新規タブで開く（#1418）。
+//! - `ILVN_TREE_MODIFIER_CLICK`: `Alt+クリック` で新規タブ、`Ctrl+クリック` でもう一方の
+//!   ペインへ（#1468）。
 //! - `ILVN_BACKSPACE`（`LVN_KEYDOWN`(VK_BACK) 相当）: 選択ノードの親へ移動（#656）。
 
 use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_MIDDLE_CLICK,
-    ILVN_RENAME_COMMIT, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_SELECTION_CHANGED,
-    ILVN_VIEWPORT_CHANGED,
+    ILVN_RENAME_COMMIT, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_MODIFIER_CLICK,
+    ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
@@ -75,6 +77,9 @@ pub unsafe fn handle(
     } else if code == ILVN_MIDDLE_CLICK {
         handle_middle_click(state, window);
         Some(LRESULT(0))
+    } else if code == ILVN_TREE_MODIFIER_CLICK {
+        handle_modifier_click(state, window);
+        Some(LRESULT(0))
     } else if code == ILVN_BACKSPACE {
         // ツリーフォーカス時の BackSpace はハイライト中の選択ノードの親へ移動する（#656）。
         // current_path 基準ではなく選択ノード基準にすることで、未認証クラウドノード選択
@@ -118,6 +123,51 @@ fn handle_middle_click(state: &mut WindowState, window: windows::Win32::Foundati
     else {
         return;
     };
+    open_node_in_background_tab(state, window, node);
+}
+
+/// 修飾キー付き左クリック（`ILVN_TREE_MODIFIER_CLICK`、#1468）。押されたノードを
+/// `Alt` なら**アクティブペインの**バックグラウンド新規タブ、`Ctrl` なら**もう一方のペイン**で
+/// 開く。
+///
+/// 中クリック（[`handle_middle_click`]）と同じく、対象は選択ノードではなくビューが控えた
+/// **押されたノード**——修飾キー付きのクリックは選択を動かさないので、選択ノードから引くと
+/// 押していない場所が開く。
+///
+/// `Alt` の側は中クリックと同じ [`open_node_in_background_tab`] へ合流する。押し方が違うだけで
+/// 「そのフォルダーを背景タブへ」は同じ操作なので、設定 `new_tab_find_existing`（#1712）や
+/// 遅延ロードの規約が片方だけ違う、という分岐を作らない。
+fn handle_modifier_click(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
+    use crate::presentation::itemviews::item_list_view::ModifierClickAction;
+
+    let Some((node, action)) = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .and_then(|tv| tv.take_pending_modifier_click_node())
+    else {
+        return;
+    };
+    match action {
+        ModifierClickAction::BackgroundTab => open_node_in_background_tab(state, window, node),
+        ModifierClickAction::OtherPane => {
+            let Some(path) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
+                return;
+            };
+            // 単一ペイン表示のときに警告トーストを出すのは合流点の責務（#869 の前例）。
+            NavigationController::open_path_in_other_pane(state, window, path);
+        }
+    }
+}
+
+/// ノード `node` の指すフォルダーを、アクティブペインのバックグラウンド新規タブで開く。
+/// 中クリック（#1418）と `Alt+クリック`（#1468）の共通経路。
+fn open_node_in_background_tab(
+    state: &mut WindowState,
+    window: windows::Win32::Foundation::HWND,
+    node: usize,
+) {
     let Some(path) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
         return;
     };
@@ -549,5 +599,123 @@ mod tests {
         send_middle_click(&mut state);
 
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+    }
+
+    /// 修飾キークリック（#1468）。保留値は `(ノード, 意図)` の対で仕込む。
+    mod modifier_click {
+        use super::*;
+        use crate::presentation::itemviews::item_list_view::ModifierClickAction;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, push_second_pane,
+        };
+
+        /// ノード 0 = `C:\dir` のツリーを据え、修飾キークリックの保留値を仕込む。
+        fn setup_modifier(pending: Option<(usize, ModifierClickAction)>) -> WindowState {
+            // `item_map` の中身は `setup` と同じでよい。ツリーだけ、修飾キークリックの保留値を
+            // 積んだものへ据え直す（`Box<dyn TreeViewOperation>` へ入れた後は中を触れない）。
+            let mut state = setup(None);
+            let node = FileItem::new(
+                "dir".to_string(),
+                PathBuf::from(r"C:\dir"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            );
+            let tv = MockTreeView::new(vec![node]);
+            *tv.pending_modifier_click.lock().unwrap() = pending;
+            state.ui.tree_view_state.view = Some(Box::new(tv));
+            state
+        }
+
+        fn send_modifier_click(state: &mut WindowState) {
+            unsafe {
+                handle(
+                    state,
+                    HWND(std::ptr::null_mut()),
+                    LPARAM(0),
+                    std::ptr::null(),
+                    ILVN_TREE_MODIFIER_CLICK,
+                );
+            }
+        }
+
+        /// `Alt+クリック` は中クリックと同じくアクティブペインの**バックグラウンド**新規タブ。
+        /// 表示中のタブは切り替わらない。
+        #[test]
+        fn alt_click_opens_a_background_tab_in_the_active_pane() {
+            let mut state = setup_modifier(Some((0, ModifierClickAction::BackgroundTab)));
+
+            send_modifier_click(&mut state);
+
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                2,
+                "アクティブペインにタブが 1 枚増えるべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs[1]
+                    .navigator
+                    .get_current_path(),
+                &VirtualPath::Physical(PathBuf::from(r"C:\dir")),
+                "増えたタブは `item_map` のパスを指すべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.panes[0].active_tab_index, 0,
+                "表示中のタブは切り替わらない"
+            );
+        }
+
+        /// `Ctrl+クリック` は**もう一方のペイン**が動く。アクティブペインはタブも表示先も
+        /// 動かない（#869 / #1714 と同じ規約）。ここが逆になると、押した側の表示が飛ぶ。
+        #[test]
+        fn ctrl_click_navigates_the_other_pane() {
+            let mut state = setup_modifier(Some((0, ModifierClickAction::OtherPane)));
+            push_second_pane(&mut state);
+            let rx = attach_listing_job_manager(&mut state);
+
+            send_modifier_click(&mut state);
+
+            let requested = rx
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("逆ペインへの列挙要求が投入されるべき");
+            assert_eq!(
+                requested,
+                VirtualPath::Physical(PathBuf::from(r"C:\dir")),
+                "押したノードのパスへ遷移すべき"
+            );
+            assert!(
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
+                "逆ペインが動くべき"
+            );
+            assert!(
+                state.ui.pane_manager.panes[0]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_none(),
+                "アクティブペインは動かないべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.panes[0].tabs.len(),
+                1,
+                "タブは増えないべき（新規タブは Alt 側）"
+            );
+        }
+
+        /// 行に当たらなかった修飾キークリック（保留値が無い）では何も起きない。
+        #[test]
+        fn modifier_click_without_a_target_node_does_nothing() {
+            let mut state = setup_modifier(None);
+            push_second_pane(&mut state);
+            let rx = attach_listing_job_manager(&mut state);
+
+            send_modifier_click(&mut state);
+
+            assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+            assert!(rx.try_recv().is_err(), "逆ペインへの列挙要求も出ないべき");
+        }
     }
 }
