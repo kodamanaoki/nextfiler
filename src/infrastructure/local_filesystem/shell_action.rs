@@ -827,16 +827,25 @@ fn display_name_os(item: &IShellItem, kind: SIGDN) -> Option<std::ffi::OsString>
 /// それ以外のコードは畳まずに通す。`SE_ERR_ACCESSDENIED` や `SE_ERR_FNF` を「関連付けが
 /// ない」と言い換えると、原因の違う失敗が同じ文言になる。
 pub(crate) fn edit(path: &Path, window: Option<isize>) -> Result<(), AppError> {
+    shell_execute_code(path, Some(windows::core::w!("edit")), window, SW_SHOW).map_err(edit_error)
+}
+
+/// [`edit`] の失敗コードを畳む。**シェルを起こさない純関数**にしてあるのは、対応そのもの
+/// （31 → [`AppError::EditActionUnavailable`]）をコード値だけで検証できるようにするため。
+///
+/// 実際に `ShellExecuteW` を呼ぶ形で検証すると、**マシンのレジストリ状態に依存する**
+/// ——Windows は任意の拡張子を登録できるので、「製品専用の綴りなら未登録」は保証にならない。
+/// 登録されている環境では起動が成功して `Ok(())` が返り、テストが落ちるうえ外部アプリの窓が
+/// 残る。
+fn edit_error(code: usize) -> AppError {
     /// `ShellExecuteW` が「この動詞に応えるアプリがない」ときに返す値。
     const SE_ERR_NOASSOC: usize = 31;
 
-    shell_execute_code(path, Some(windows::core::w!("edit")), window, SW_SHOW).map_err(|code| {
-        if code == SE_ERR_NOASSOC {
-            AppError::EditActionUnavailable
-        } else {
-            shell_execute_error(code)
-        }
-    })
+    if code == SE_ERR_NOASSOC {
+        AppError::EditActionUnavailable
+    } else {
+        shell_execute_error(code)
+    }
 }
 
 /// OS のプロパティシートを開く（#1514）。ローカル FS とシェル名前空間 FS の双方から共有する。
@@ -942,32 +951,61 @@ fn shell_execute_error(code: usize) -> AppError {
     )))
 }
 
-/// `edit` 動詞の失敗の畳み方（#1886）。**実際に `ShellExecuteW` を呼ぶ**。
+/// `edit` 動詞の失敗の畳み方（#1886）。**シェルは起こさない**。
 ///
-/// 関連付けの不在は Win32 が返すコードでしか分からず、モックで模すと「31 を
-/// [`AppError::EditActionUnavailable`] へ写す」という当の対応そのものが検証されない。
-/// 拡張子は本製品専用の綴りにしてあるので、どの環境でも関連付けは存在しない（同一環境の
-/// 実測でコード 31 が返り、「どのアプリで開きますか」のモーダルは出ないことを確認済み）。
+/// 検証はコード値を [`edit_error`] へ直接与えて行う。実際に `ShellExecuteW` を呼ぶ形は
+/// マシンのレジストリ状態に依存する——詳細は [`edit_error`] の doc を参照。
 #[cfg(test)]
 mod edit_verb_tests {
     use super::*;
-    use crate::tests::temp_files::TempFile;
 
-    /// `edit` に応えるアプリが無ければ、型のあるエラーで返す（生の
+    /// `edit` に応えるアプリが無いコードは、型のあるエラーへ写す（生の
     /// [`AppError::Io`] へ畳まない）。
     ///
     /// 畳んだままだとトーストが
     /// 「入出力エラーが発生しました: ShellExecuteW failed with error code: 31」になり、
     /// 利用者が次に取れる行動（関連付けを設定する）へ結び付かない。
     #[test]
-    fn edit_reports_a_missing_association_as_its_own_error() {
+    fn edit_error_maps_a_missing_association_to_its_own_error() {
+        assert!(
+            matches!(edit_error(31), AppError::EditActionUnavailable),
+            "SE_ERR_NOASSOC は専用のエラーであるべき"
+        );
+    }
+
+    /// **他のコードは畳まない。** `SE_ERR_ACCESSDENIED`（5）や `SE_ERR_FNF`（2）まで
+    /// 「関連付けがない」と言い換えると、原因の違う失敗が同じ文言になる。
+    #[test]
+    fn edit_error_leaves_other_failures_alone() {
+        for code in [2usize, 5, 8, 32] {
+            assert!(
+                matches!(edit_error(code), AppError::Io(_)),
+                "コード {code} を関連付けの不在へ寄せてはいけない"
+            );
+        }
+    }
+
+    /// 「関連付けの無い拡張子で Win32 が返すコードは 31」という**環境の事実**を固定する。
+    ///
+    /// 既定では走らせない（`--ignored` でのみ実行）。Windows は任意の拡張子を登録できるので
+    /// 「本製品専用の綴りなら未登録」は保証にならず、登録済みの環境ではこのテストが
+    /// **外部アプリを起動して**落ちる。上の 2 本が対応そのものを押さえているので、CI は
+    /// この事実に依存しない。
+    ///
+    /// 実行:
+    /// `cargo test --lib edit_verb_tests::the_shell_returns_no_association -- --ignored`
+    #[test]
+    #[ignore = "実レジストリに依存し、拡張子が登録されていると外部アプリを起動する"]
+    fn the_shell_returns_no_association_for_an_unregistered_extension() {
+        use crate::tests::temp_files::TempFile;
+
         let file = TempFile::with_contents("probe.nfxyz1886", b"x");
 
         let result = edit(file.path(), None);
 
         assert!(
             matches!(result, Err(AppError::EditActionUnavailable)),
-            "関連付けの不在は専用のエラーであるべき: {result:?}"
+            "未登録の拡張子は SE_ERR_NOASSOC を返すはず: {result:?}"
         );
     }
 }
