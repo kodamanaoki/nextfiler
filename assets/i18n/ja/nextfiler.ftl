@@ -125,8 +125,10 @@ menu-view-refresh = 最新の情報に更新(&R)
 # 止めている間だけチェックが付く。保存しないので、次の起動では自動更新が効いた状態に戻る（#1375）。
 menu-view-auto-update = 自動更新を一時停止(&A)
 # ペイン分割（#1496）。2 つで 1 組の排他ラジオで、今の枚数の側にだけチェックが付く。
-menu-view-single-pane = 1 ペイン表示(&I)
-menu-view-dual-pane = 2 ペイン表示(&E)
+# 綴りは設定ダイアログ（`settings-display-dual-pane`）とパレット（`cmd-view-*-pane`）に揃える
+# ——同じコマンドが画面ごとに違う名前で出ると、探している項目だと分からない。
+menu-view-single-pane = シングルペイン表示(&I)
+menu-view-dual-pane = デュアルペイン表示(&E)
 menu-view-tree = フォルダーツリー(&T)
 # ツリーの余白（背景）右クリックメニューの項目（#1752）。メニューバーには載せない。
 menu-tree-reveal-current = 現在のフォルダーまで展開(&E)

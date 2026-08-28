@@ -125,6 +125,9 @@ menu-view-refresh = Refresh(&R)
 # Checked only while paused. Not saved, so auto update is back on at the next start (#1375).
 menu-view-auto-update = Pause Auto Update(&A)
 # Pane split (#1496). An exclusive pair of radio items; only the current one is checked.
+# The wording matches the settings dialog (`settings-display-dual-pane`) and the palette
+# (`cmd-view-*-pane`): the same command under different names is not recognisable as the one
+# the reader is looking for.
 menu-view-single-pane = Single Pane(&I)
 menu-view-dual-pane = Dual Pane(&E)
 menu-view-tree = Folder Tree(&T)
