@@ -373,6 +373,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn take_pending_middle_click_node(&self) -> Option<usize> {
         self.take_pending_middle_click_node()
     }
+    fn take_pending_modifier_click_node(&self) -> Option<(usize, ModifierClickAction)> {
+        self.take_pending_modifier_click_node()
+    }
     fn begin_inline_rename_node(&self, node: usize) -> bool {
         self.begin_inline_rename_node(node)
     }

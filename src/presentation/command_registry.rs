@@ -241,11 +241,19 @@ pub struct CommandContext {
     // ここから下は「実行可否」ではなく「いま ON か」を表す。メニューのチェックマークへ
     // 反映するために持つ（[`Command::checked`]）。既定（`Default`）は全て OFF。
     //
-    // 埋めるのは `StatusUiController::menu_command_context`（`WM_INITMENUPOPUP` 用）だけで、
+    // 埋めるのは原則 `StatusUiController::menu_command_context`（`WM_INITMENUPOPUP` 用）だけで、
     // 選択が動くたびに走る `command_context` は `false` のまま残す。隠しファイルの解決が
     // config 読み取りを伴うため、ホットパスへ入れると矢印キー 1 打ごとに UI スレッドで
-    // ファイル I/O が走る。実行可否の判定はこれらのフィールドを見ないので影響しない。
+    // ファイル I/O が走る。
+    //
+    // **例外は `tree_visible`（#1468）。** ここは `checked` だけでなく `enabled` の述語
+    // （[`is_tree_visible`]）としても使われており、ホットパス側で `false` に固定すると
+    // コマンドパレットの候補から該当コマンドが丸ごと消える（`palette_candidates` が
+    // `(c.enabled)(ctx)` で絞るため）。**`enabled` から参照するフィールドをここへ足すときは、
+    // `command_context` 側も埋めること。**
     /// ツリーペインを表示している（`IDM_VIEW_TREE`）。ウィンドウ全体の状態。
+    ///
+    /// チェック表示（`IDM_VIEW_TREE`）と有効条件（`tree-collapse-all` 等）の両方が見る。
     pub tree_visible: bool,
     /// ツールバー（コマンドバー）を表示している（`IDM_VIEW_TOOLBAR`、#1505）。
     /// ウィンドウ全体の状態。
@@ -2101,6 +2109,25 @@ pub const COMMANDS: &[Command] = &[
         glyph: None,
         accel_key: None,
         aliases: &["collapse-all", "collapse"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::View,
+        enabled: is_tree_visible,
+        checked: None,
+    },
+    // 現在地へ至る枝だけ残して畳む（#1468）。`tree-collapse-all` の「全部畳む」と
+    // `tree-reveal-current` の「現在地まで開く」の合成で、肥大したツリーを片付けたあとに
+    // 手で開き直さずに済ませるためのもの。余白メニューにも並べる。
+    Command {
+        id: menu::IDM_TREE_COLLAPSE_OTHERS,
+        name: "tree-collapse-others",
+        name_key: "cmd-tree-collapse-others",
+        menu_key: Some("menu-tree-collapse-others"),
+        glyph: None,
+        accel_key: None,
+        // `collapse` / `collapse-all` は `tree-collapse-all` が押さえている（語空間は全体で
+        // 一意・#1355）。
+        aliases: &["collapse-others"],
         in_palette: true,
         scope: Scope::Any,
         category: Category::View,

@@ -362,8 +362,9 @@ List / Grid の**行が無い余白**で左ボタンを押してドラッグす�
 | `ILVN_SPRING_NAVIGATE` | ドラッグ滞留によるフォルダー進入。`take_pending_spring` で引き取る（#902） | list |
 | `ILVN_GROUP_CHANGED` | グループ見出しの折りたたみ/展開でビュー内の表示順が変わった（#880） | list |
 | `ILVN_MIDDLE_CLICK` | 行の上で中ボタンが離された。`take_pending_middle_click(_node)` で引き取る（#1418） | list / tree |
+| `ILVN_TREE_MODIFIER_CLICK` | ツリーのノードが修飾キー付きで左クリックされた。`take_pending_modifier_click_node` で `(ノード, 行き先)` を引き取る（#1468） | tree |
 
-受け側は `listview_notify_handler.rs`（16 コード）と `treeview_notify_handler.rs`（9 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
+受け側は `listview_notify_handler.rs`（16 コード）と `treeview_notify_handler.rs`（10 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
 
 **送出は表示モードで分かれていません。** ビューは 3 モード共通の `wnd_proc` を持ち、送出側にモードガードがあるのは一部だけです。結果として、ツリーモードのビューが送るが `treeview_notify_handler.rs` に分岐が無く素通りするコードが 3 つあります。
 

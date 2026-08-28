@@ -288,8 +288,11 @@ fn context_menu_on_header(
 /// マクロの対象になるノードが無いためアクティブペイン（＝押した場所とは別の場所）を指すしか
 /// なく、`$F` / `$D` が押していないフォルダーを指したまま外部プロセスが起動する。一覧の
 /// `background` スコープはカレントフォルダーという自然な対象があるので同じ扱いにはできない。
-const TREE_BLANK_MENU_COMMANDS: &[usize] =
-    &[menu::IDM_TREE_REVEAL_CURRENT, menu::IDM_TREE_COLLAPSE_ALL];
+pub(crate) const TREE_BLANK_MENU_COMMANDS: &[usize] = &[
+    menu::IDM_TREE_REVEAL_CURRENT,
+    menu::IDM_TREE_COLLAPSE_ALL,
+    menu::IDM_TREE_COLLAPSE_OTHERS,
+];
 
 impl MainWindowActions {
     /// 右クリックされた場所を決め、そこに応じたメニューを開く。

@@ -133,6 +133,7 @@ menu-view-tree = フォルダーツリー(&T)
 # ツリーの余白（背景）右クリックメニューの項目（#1752）。メニューバーには載せない。
 menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
 menu-tree-collapse-all = すべて折りたたむ(&C)
+menu-tree-collapse-others = 現在のフォルダー以外を折りたたむ(&O)
 # アクセスキーは表示メニュー内で重複させない（#1666）。T / S / B は既に使われているので
 # 「toolbar」「status Bar」から残っている文字を採る（#1505）。
 menu-view-toolbar = ツールバー(&O)
@@ -262,6 +263,7 @@ cmd-view-auto-update = 自動更新の一時停止
 cmd-view-tree = ツリー表示の切替
 cmd-tree-reveal-current = ツリーを現在のフォルダーまで展開
 cmd-tree-collapse-all = ツリーをすべて折りたたむ
+cmd-tree-collapse-others = ツリーを現在のフォルダー以外折りたたむ
 cmd-view-toolbar = ツールバーの表示切替
 cmd-view-status-bar = ステータスバーの表示切替
 cmd-view-grid = グリッド/詳細表示の切替

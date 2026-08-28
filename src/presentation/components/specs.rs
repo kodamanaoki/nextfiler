@@ -566,6 +566,16 @@ pub trait TreeViewOperation {
     fn take_pending_middle_click_node(&self) -> Option<usize> {
         None
     }
+    /// 修飾キー付きで左クリックされたノードハンドルと、その意図を取り出す（取り出すとクリア
+    /// する、#1468）。`ILVN_TREE_MODIFIER_CLICK` 受信時に呼ぶ。未対応ビューは `None`（既定）。
+    fn take_pending_modifier_click_node(
+        &self,
+    ) -> Option<(
+        usize,
+        crate::presentation::itemviews::item_list_view::ModifierClickAction,
+    )> {
+        None
+    }
     /// インラインリネーム（#1050）をノード `node` の行で開始する。名前セルの矩形に `EDIT` を
     /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
     /// 折り畳まれていて可視でない場合などは `false` を返し、呼び出し側は従来のリネーム

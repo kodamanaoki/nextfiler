@@ -123,6 +123,9 @@ define_menu_ids! {
     /// ツリーのノードをすべて折りたたむ（#1752）。[`IDM_TREE_REVEAL_CURRENT`] と対になる。
     /// セクション見出しの折りたたみは保存時に `collapsed_tree_sections` へ載る（#659）。
     IDM_TREE_COLLAPSE_ALL;
+    /// 現在のフォルダーへ至る枝だけを残して畳む（#1468）。[`IDM_TREE_COLLAPSE_ALL`] が
+    /// 現在地まで見失うのに対し、こちらは畳んだうえで現在地を出したままにする。
+    IDM_TREE_COLLAPSE_OTHERS;
     /// ツールバー（コマンドバー #677）の表示・非表示をトグルする（#1505）。隠すのは
     /// ヘッダー帯の下段だけで、アドレスバー行は残る。`window.show_toolbar` へ永続化する。
     IDM_VIEW_TOOLBAR;
@@ -1255,9 +1258,11 @@ mod tests {
     /// メニューで `M` が 3 項目（SMB 共有の管理 / Microsoft 365 ログイン / 接続先の管理）、
     /// 編集メニューで `Y` が 2 項目（やり直し / フォルダーの同期）に割り当たっていた。
     ///
-    /// 見るのは [`MENUBAR`] と [`COPY_PATH_SUBMENU`]。右クリックメニューの残りは選択や
+    /// 見るのは [`MENUBAR`] と [`COPY_PATH_SUBMENU`]、それにツリーの余白メニュー
+    /// （`TREE_BLANK_MENU_COMMANDS`、#1752 / #1468）。右クリックメニューの残りは選択や
     /// ロケーションに応じて実行時に組み立てるので、並ぶ組み合わせが静的に決まらない
-    /// （「パスのコピー」だけは条件分岐が無く常に同じ並びなので測れる、#1413）。
+    /// （「パスのコピー」とツリーの余白は条件分岐が無く常に同じ並びなので測れる、#1413）。
+    /// ツリーの余白の 3 項目はメニューバーに 1 つも載らないため、ここで測らないと誰も測らない。
     /// ネットワークのログアウト項目もここには載らないが、
     /// `login_and_logout_share_their_access_key`（`i18n`）が
     /// ログインと同じ文字であることを保証するので、差し替わった姿もこの検査で覆われる。
@@ -1347,10 +1352,29 @@ mod tests {
                 &submenu,
                 &mut violations,
             );
+            // ツリーの余白メニュー（#1752 / #1468）。ここも条件分岐が無く並びが静的に決まる
+            // ——メニューバーには 1 つも載らないので、ここで測らないと誰も測らない。
+            let tree_blank: Vec<(&str, &String)> =
+                crate::presentation::windows::main_window_actions::TREE_BLANK_MENU_COMMANDS
+                    .iter()
+                    .map(|&id| {
+                        let key = command_registry::by_id(id)
+                            .and_then(|command| command.menu_key)
+                            .unwrap_or_else(|| panic!("id {id} に menu_key が無い"));
+                        (key, label_of(key))
+                    })
+                    .collect();
+            assert_eq!(tree_blank.len(), 3, "ツリー余白メニューの項目数");
+            measured += collect_duplicates(
+                locale,
+                "ツリーの余白（コンテキスト）",
+                &tree_blank,
+                &mut violations,
+            );
         }
-        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 を測る。
+        // 空回り防止。ロケールごとにメニューバー 8 + 項目 74 + サブメニュー 8 + ツリー余白 3 を測る。
         assert!(
-            measured >= 166,
+            measured >= 172,
             "アクセスキーを {measured} 件しか測れていない（レイアウトかカタログの読み出しが壊れている）"
         );
         assert!(

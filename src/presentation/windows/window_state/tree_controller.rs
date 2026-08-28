@@ -348,6 +348,26 @@ impl TreeController {
         Self::on_tree_expansion_changed(state, hwnd);
     }
 
+    /// 現在のフォルダーへ至る枝**以外**を折りたたむ（#1468。余白メニューの「現在のフォルダー
+    /// 以外を折りたたむ」と `tree-collapse-others` コマンド）。
+    ///
+    /// 実体は「全部畳んでから現在地まで開き直す」——祖先チェーンの列挙・セクション見出しの
+    /// 扱い・非同期ロードのリトライは [`Self::reveal_current_path`] が既に持っており、ここで
+    /// 「畳まない枝」を別に数え直すと同じ規則が 2 か所へ割れる。畳んでも子は捨てないので
+    /// （[`crate::application::tree_item_model::TreeItemModel::collapse_all`] は可視状態だけを
+    /// 落とす）、開き直しは読み込み済みの枝なら同期で終わる。
+    ///
+    /// 後始末（監視の再追従 #537 とロール解決の投入 #1104）は**ビューを直に畳んで**
+    /// `reveal_current_path` の末尾へ 1 回だけ任せる。[`Self::collapse_all_nodes`] は自分で
+    /// [`Self::on_tree_expansion_changed`] を呼ぶため、そちらを経由すると同じ後始末が 2 度走る。
+    pub fn collapse_to_current_path(state: &mut WindowState, hwnd: HWND) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        tv.collapse_all_nodes();
+        Self::reveal_current_path(state, hwnd);
+    }
+
     /// ツリーの見出し（セクション／クラウドサービス）を現在のロケールで載せ直す（#1675）。
     ///
     /// 見出しの文字列は起動時に `fl!` で作った `FileItem` がそのまま持ち回るため、
@@ -5178,6 +5198,119 @@ mod tests {
                 .in_flight_expansions
                 .contains_key(&f1_node),
             "▶ の再展開で列挙し直さない（遅延ロードのガードは残す）"
+        );
+    }
+
+    // ---- 現在パス以外を折りたたむ (#1468) ---------------------------------
+
+    /// `drives:// > C:\ > {C:\Work, C:\Other > C:\Other\Deep}` と、別セクション `pinned://` を
+    /// **すべて展開した**ツリーを用意し、アクティブペインを `C:\Work` に置く。
+    ///
+    /// 返り値はノードハンドル `(drives, pinned, c_drive, work, other, deep)`。
+    #[allow(clippy::type_complexity)]
+    fn expanded_tree_with_current_at_work() -> (
+        WindowState,
+        (
+            NodeHandle,
+            NodeHandle,
+            NodeHandle,
+            NodeHandle,
+            NodeHandle,
+            NodeHandle,
+        ),
+    ) {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                (VirtualPath::from_string("drives://"), dir_item("drives://")),
+                (
+                    VirtualPath::from_string(PINNED_ROOT_PATH),
+                    dir_item(PINNED_ROOT_PATH),
+                ),
+            ],
+        );
+        let (drives, pinned) = (roots[0], roots[1]);
+
+        let c_drive = expand_and_load(&mut state, drives, vec![dir_item("C:\\")])[0];
+        let kids = expand_and_load(
+            &mut state,
+            c_drive,
+            vec![dir_item("C:\\Work"), dir_item("C:\\Other")],
+        );
+        let (work, other) = (kids[0], kids[1]);
+        let deep = expand_and_load(&mut state, other, vec![dir_item("C:\\Other\\Deep")])[0];
+        // 対象ノード自身も展開しておく。`reveal_current_path` は対象を展開しないので、
+        // 「畳んだうえで開き直した」結果として畳まれたままになることを測れる。
+        expand_and_load(&mut state, work, vec![dir_item("C:\\Work\\Sub")]);
+        // ピン留めセクションも開けておく（現在パスの枝ではないので畳まれる側）。
+        expand_and_load(&mut state, pinned, vec![dir_item("C:\\Pinned")]);
+
+        // 現在地だけを据える（列挙は要らない——`sync_tree_to_current` が読むのは
+        // `get_current_path()` だけ）。`NavigationController::set_path` は遷移先の列挙まで
+        // 通すので、この FS には無い `C:\Work` では失敗する。
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from("C:\\Work")));
+
+        (state, (drives, pinned, c_drive, work, other, deep))
+    }
+
+    fn is_expanded(state: &WindowState, node: NodeHandle) -> bool {
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .expect("ツリーが据わっている")
+            .is_node_expanded(node)
+    }
+
+    /// 現在パスへ至る枝だけが開いたまま残り、他の枝とセクション見出しは畳まれる（#1468）。
+    ///
+    /// **セクション見出し（`drives://`）が開き直されることまで見る。** ここが畳まれたままだと
+    /// 祖先の `C:\` に展開の印が付いても画面上は何も起きない（#1752 で実機確認済みの形）。
+    #[test]
+    fn collapsing_others_keeps_only_the_branch_to_the_current_folder() {
+        let (mut state, (drives, pinned, c_drive, work, other, deep)) =
+            expanded_tree_with_current_at_work();
+        let hwnd = HWND(std::ptr::null_mut());
+
+        TreeController::collapse_to_current_path(&mut state, hwnd);
+
+        assert!(is_expanded(&state, drives), "現在地のセクションは開き直す");
+        assert!(is_expanded(&state, c_drive), "祖先 C:\\ は開いたまま");
+        assert!(!is_expanded(&state, other), "現在パス外の枝は畳む");
+        assert!(!is_expanded(&state, deep), "その下の孫も畳む");
+        assert!(!is_expanded(&state, pinned), "別セクションも畳む");
+        assert!(
+            !is_expanded(&state, work),
+            "対象ノード自身は展開しない（`reveal_current_path` と同じ規約）"
+        );
+    }
+
+    /// 現在地のノードが選択される。折りたたみの後始末（`restore_selection_to_node`）が
+    /// 最寄りの可視祖先へ落とした選択を、開き直しが現在地まで戻す。
+    #[test]
+    fn collapsing_others_leaves_the_current_folder_selected() {
+        let (mut state, (_drives, _pinned, _c_drive, work, _other, _deep)) =
+            expanded_tree_with_current_at_work();
+        let hwnd = HWND(std::ptr::null_mut());
+
+        TreeController::collapse_to_current_path(&mut state, hwnd);
+
+        assert_eq!(
+            state
+                .ui
+                .tree_view_state
+                .view
+                .as_ref()
+                .and_then(|tv| tv.selected_node()),
+            Some(work),
+            "現在のフォルダーが選択されているべき"
         );
     }
 }
