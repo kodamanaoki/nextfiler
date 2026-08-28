@@ -1321,6 +1321,73 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    /// 「パスのコピー」サブメニューが [`menu::COPY_PATH_SUBMENU`] のとおりに組まれること（#1413）。
+    ///
+    /// # なぜ実 `HMENU` を読むのか
+    ///
+    /// フルパスの書式違い 5 種は**メニューバーに載せていない**ので、`MENUBAR` を見る既存の検査は
+    /// 1 つも通らない。コマンド定義・レジストリ登録・ディスパッチが揃っていても、この関数へ
+    /// 並べ忘れれば「パレットからは実行できるがメニューには出ない」状態が緑のまま残る
+    /// （#1183 の `IDM_HELP_ABOUT` と同じ壊れ方）。
+    ///
+    /// 実機のコンテキストメニューは自前描画で、外から `WM_CONTEXTMENU` を投げても開かない
+    /// （実測 2026-08-28: ポップアップの窓が 1 つも現れない）。**開いた姿を撮る道が無い**ので、
+    /// 組み立ての出力そのものを読む。
+    #[test]
+    fn the_copy_path_submenu_is_built_from_the_declared_layout() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuItemID, GetMenuState, MENU_ITEM_FLAGS, MF_BYPOSITION,
+            MF_SEPARATOR,
+        };
+
+        // アイコンなし（ハイコントラスト相当）で組む。HBITMAP を作らないぶんテストが軽く、
+        // 見たいのは id の並びなので十分。
+        let builder = copy_path_submenu(None).expect("HMENU を確保できること");
+        let h_menu = builder.h_menu;
+
+        // SAFETY: builder が生存中なので h_menu は有効。
+        let count = unsafe { GetMenuItemCount(Some(h_menu)) };
+        assert_eq!(
+            count as usize,
+            menu::COPY_PATH_SUBMENU.len(),
+            "宣言した並びと項目数が一致すること"
+        );
+
+        for (index, node) in menu::COPY_PATH_SUBMENU.iter().enumerate() {
+            let pos = index as u32;
+            // SAFETY: 上で数えた範囲内の位置を読む。
+            let state = unsafe { GetMenuState(h_menu, pos, MF_BYPOSITION) };
+            let is_separator = MENU_ITEM_FLAGS(state) & MF_SEPARATOR != MENU_ITEM_FLAGS(0);
+            match node {
+                menu::MenuNode::Separator => {
+                    assert!(is_separator, "位置 {index}: 区切り線であること");
+                }
+                menu::MenuNode::Item(id) => {
+                    assert!(!is_separator, "位置 {index}: 項目であること");
+                    // SAFETY: 同上。
+                    let actual = unsafe { GetMenuItemID(h_menu, index as i32) };
+                    assert_eq!(actual as usize, *id, "位置 {index}: コマンド id");
+                }
+            }
+        }
+
+        // 書式違い 5 種がここに載っていること（並びを縮めても気付けるよう名指しで押さえる）。
+        for id in [
+            menu::IDM_COPY_PATH_QUOTED,
+            menu::IDM_COPY_PATH_FORWARD_SLASH,
+            menu::IDM_COPY_PATH_DOUBLE_BACKSLASH,
+            menu::IDM_COPY_PATH_EXTENDED,
+            menu::IDM_COPY_PATH_SHORT,
+        ] {
+            assert!(
+                menu::COPY_PATH_SUBMENU
+                    .iter()
+                    .any(|n| matches!(n, menu::MenuNode::Item(i) if *i == id)),
+                "id {id} が「パスのコピー」サブメニューに載っていない（唯一のメニュー掲載先）"
+            );
+        }
+    }
+
     /// マウス由来の対象は**押した点の行 / ノード**。現在の対象（選択・フォーカス）は引かない。
     #[test]
     fn mouse_context_menu_targets_the_node_under_the_cursor() {
