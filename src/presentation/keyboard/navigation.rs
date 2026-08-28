@@ -1818,6 +1818,27 @@ mod tests {
             );
         }
 
+        // 疑似ルート（`home://` / `cloud://` …）も `Physical` に載るスキーム付き URL なので、
+        // 同じ穴に落ちていた——**対応している場所なのに**現在地の下の項目名として `join` され、
+        // そこへは行けなかった。切り方を `url_scheme` へ寄せると、こちらはルーターの疑似ルート
+        // プロバイダーへ届いて実際に開く側へ回る。
+        for input in [
+            "home://",
+            "cloud://",
+            "drives://",
+            "pinned://",
+            "onedrive-root://",
+        ] {
+            assert!(
+                !KeyboardHandler::is_relative_name_input(input),
+                "疑似ルートを子の名前として `join` しないこと: {input}"
+            );
+            assert!(
+                crate::domain::virtual_path::is_pseudo_root_path(std::path::Path::new(input)),
+                "疑似ルートとして扱われる綴りであること: {input}"
+            );
+        }
+
         // 絶対パス。従来どおり `join` しない側。二重スラッシュのドライブレター（`C://Windows`）
         // は `url_scheme` が 1 文字スキームを除くので URL ではなく、絶対パスとしてここに並ぶ。
         for input in [r"C:\Users", r"\\srv\share", "C://Windows"] {
@@ -1831,7 +1852,7 @@ mod tests {
         // 「ドライブレターでも UNC でもない」しか言わないので、スキーム付き URL に **true** を
         // 返す。`url_scheme` のゲートを外すとこの真値がそのまま `join` へ流れる——つまり
         // ゲートを消せば上の URL 行が落ちる。
-        for input in ["https://www.dropbox.com/login", "foo://bar"] {
+        for input in ["https://www.dropbox.com/login", "foo://bar", "home://"] {
             assert!(
                 std::path::Path::new(input).is_relative(),
                 "`is_relative()` 単独では URL と相対名を区別できない（ゲートが要る根拠）: {input}"
