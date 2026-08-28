@@ -891,6 +891,18 @@ impl TreeViewOperation for MockTreeView {
         let node = self.model.borrow().node_at_visible(row)?;
         Some((row, node, y % 2 == 1))
     }
+    /// [`node_half_at`](Self::node_half_at) と**同じ尺**（1 行 = 2 単位）でカーソル下のノードを返す。
+    ///
+    /// 既定実装は `None` を返す＝「ツリーの上にノードが無い」なので、これを持たないと
+    /// `resolve_drop_target` のツリー分岐が必ず `None` へ落ち、**ツリーを宛先とするドロップが
+    /// 一切成立しないモック**になる。それだと「ドロップが起きなかった」の理由が門番なのか
+    /// ヒットテストなのか区別が付かず、可否のテストが理由を取り違えたまま緑になる。
+    fn node_at(&self, _x: i32, y: i32) -> Option<usize> {
+        if y < 0 {
+            return None;
+        }
+        self.model.borrow().node_at_visible((y / 2) as usize)
+    }
     fn update_child(&self, parent: usize, child: usize, item: FileItem) {
         self.model.borrow_mut().update_child(parent, child, item)
     }

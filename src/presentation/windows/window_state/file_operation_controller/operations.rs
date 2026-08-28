@@ -3677,6 +3677,19 @@ impl FileOperationController {
                 return Some(ResolvedDrop::PinnedReorder(reorder));
             }
             let node = tv.node_at(x, y)?;
+            // ピンを掴んだドラッグが、セクションの中のピン行**以外**（見出し・展開したピンの
+            // 子＝実フォルダー）にあるなら、どこへも落とさせない（#1899）。ここを素通しすると、
+            // 展開済みのピンを跨いで上下へ運ぶ途中で指を離しただけで、**掴んだピンの参照先が
+            // その子フォルダーへ移動する**——セクション内では並べ替えしか起きないという規約が、
+            // 展開しているときだけ破れる。カーソルは禁止になり、離しても何も起きない。
+            //
+            // 武装していないドラッグ（外部からのファイル）には掛からないので、ピンの子フォルダー
+            // への転送は従来どおりできる。
+            if state.ui.pinned_drag_source.as_ref().is_some_and(|s| {
+                s.view == target && TreeController::is_within_pinned_section(state, node)
+            }) {
+                return None;
+            }
             let vpath = state.ui.tree_view_state.item_map.get(&node)?.clone();
             let active_idx = state.ui.pane_manager.active_pane_index();
             let dest_fs = state.ui.pane_manager.panes[active_idx]
@@ -3776,8 +3789,10 @@ impl FileOperationController {
     /// 成立するのは 3 つが揃ったときだけ: (1) ドラッグ開始点でピンを掴んだと記録されている、
     /// (2) 落ちた先が**その**ツリー、(3) カーソル下がピン留めセクション直下のピン行。
     ///
-    /// **ピンを展開した中の子（実フォルダーのノード）は含まない。** そちらは実体そのものなので
-    /// 従来どおり転送の宛先になる。「レコード」なのはセクション直下の行だけ。
+    /// **ピンを展開した中の子（実フォルダーのノード）は含まない**——「レコード」なのはセクション
+    /// 直下の行だけ。ただし、そこは転送の宛先にもしない: ピンを掴んでいる間はセクションの部分木
+    /// 全体を [`Self::resolve_drop_target`] が拒否する（そうしないと、展開済みのピンを跨いで
+    /// 運ぶ途中で離しただけで実フォルダーが動く）。武装していないドラッグには掛からない。
     ///
     /// 描画（挿入線）と可否・投入が**この 1 か所**を通る。別々に導くと、線が出ている位置と
     /// 実際に入る位置が食い違う。
