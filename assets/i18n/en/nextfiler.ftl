@@ -74,12 +74,11 @@ toast-archive-encoding-applied = Archive file names now read as { $encoding }
 toast-pane-sync-needs-dual = Pane sync requires the dual-pane view
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
 toast-compare-needs-dual = Folder comparison requires the dual-pane view
-toast-open-in-other-pane-needs-dual = Opening in the other pane requires the dual-pane view
 toast-compare-marked = Marked {$count} differing item(s)
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
 menu-open-in-new-tab = Open in New Tab(&N)
-menu-open-in-other-pane = Open in Other Pane(&P)
+menu-open-in-other-pane = Open in Other Pane(&H)
 menu-file-properties = Change Attributes(&A)
 menu-create-shortcut = Create Shortcut(&S)
 menu-shell-more = More(&W)
@@ -125,6 +124,12 @@ menu-view = View(&V)
 menu-view-refresh = Refresh(&R)
 # Checked only while paused. Not saved, so auto update is back on at the next start (#1375).
 menu-view-auto-update = Pause Auto Update(&A)
+# Pane split (#1496). An exclusive pair of radio items; only the current one is checked.
+# The wording matches the settings dialog (`settings-display-dual-pane`) and the palette
+# (`cmd-view-*-pane`): the same command under different names is not recognisable as the one
+# the reader is looking for.
+menu-view-single-pane = Single Pane(&I)
+menu-view-dual-pane = Dual Pane(&E)
 menu-view-tree = Folder Tree(&T)
 # Items of the tree blank (background) context menu (#1752). Not listed in the menu bar.
 menu-tree-reveal-current = Expand to Current Folder(&E)
@@ -353,6 +358,10 @@ cmd-clear-tags = Remove all tags
 cmd-pane-sync-to-other = Sync Other Pane to This One
 cmd-pane-sync-from-other = Sync This Pane to the Other One
 cmd-pane-swap = Swap Pane Contents
+# Pane split and sending a folder to the other pane (#1496). Listed in the View menu and the palette.
+cmd-view-single-pane = Single pane view
+cmd-view-dual-pane = Dual pane view
+cmd-pane-open-in-other = Open in the Other Pane
 cmd-shortcuts-help = Keyboard shortcuts
 
 # Display names for keyboard-only commands (#906). They are not shown in the menu bar or the
@@ -363,8 +372,6 @@ cmd-select-all-toggle = Mark all / clear all
 cmd-nav-goto = Go to location
 cmd-nav-root = Go to the drive root
 cmd-omnibar-edit = Focus the address bar
-cmd-view-single-pane = Single pane view
-cmd-view-dual-pane = Dual pane view
 cmd-tab-new = New tab
 cmd-tab-close = Close tab
 cmd-tab-prev = Previous tab

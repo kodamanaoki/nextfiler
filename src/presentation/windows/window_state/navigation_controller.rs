@@ -152,29 +152,40 @@ impl NavigationController {
         );
     }
 
-    /// 指定したフォルダーを**もう一方のペイン**で開く（#1714）。
+    /// 指定したフォルダーを**もう一方のペイン**で開く（#1714 / #1496）。
     ///
     /// アクティブペインのパスを写す [`sync_pane_path`](Self::sync_pane_path) と違い、**対象を
-    /// 呼び出し側が渡す**。現在地に依らない場所（パンくずの祖先セグメント・一覧の選択行）を
-    /// 逆ペインへ送る操作がこれまで無かったため、その 1 か所として置く。#1496（一覧の右クリック
-    /// メニュー / コマンドからの「反対ペインで開く」）もここへ合流させる。
+    /// 呼び出し側が渡す**。現在地に依らない場所（パンくずの祖先セグメント・一覧やツリーの選択）を
+    /// 逆ペインへ送る操作がこれまで無かったため、その 1 か所として置く。パンくずセグメントの
+    /// 右クリック（#1714）・一覧 / ツリーの右クリックとコマンド `open-in-other-pane`（#1496）は
+    /// すべてここへ合流する。
     ///
-    /// 単一ペイン表示では開き先が無いので、警告トーストを出して何もしない（#869 の同期・
-    /// #1393 の交換と同じ前例）。逆ペインが既に同じ場所を開いていれば何もしない——結果は
-    /// 求められたとおりなのに、履歴だけが伸びるため。
+    /// **単一ペイン表示なら 2 ペインにしてから開く**（#1496）。#1714 の初版は同期（#869）・
+    /// 交換（#1393）に倣って警告トーストで止めていたが、あれらは**逆ペインの中身を材料に取る**
+    /// ので相手が要る。こちらは対象を呼び出し側が渡しており、足りないのは器だけなので作れる。
+    /// 右クリックから辿り着いた利用者に「先に `2` を押せ」と言って終わるのは行き止まりで、
+    /// Files の "Open in new pane" もペインを作る。つまり**「新しいペインで開く」と「反対ペインで
+    /// 開く」は同じ 1 つの操作**——ペインは 2 枚が上限なので、行き先は常に「もう一方」しかない。
+    ///
+    /// 逆ペインが既に同じ場所を開いていれば何もしない——結果は求められたとおりなのに、履歴だけが
+    /// 伸びるため。
     ///
     /// **フォーカスとアクティブペインは動かさない。** 同期・交換と同じ規約で、逆ペインの表示が
-    /// 変わるだけ。手元が飛ばないので、そのまま続けて別のフォルダーを送れる。
+    /// 変わるだけ。手元が飛ばないので、そのまま続けて別のフォルダーを送れる。2 ペイン化を伴う
+    /// 場合も同じで、[`LayoutController::set_pane_mode`] は `dual = true` ではフォーカスへ触らない。
+    ///
+    /// [`LayoutController::set_pane_mode`]:
+    ///     crate::presentation::windows::window_state::LayoutController::set_pane_mode
     pub fn open_path_in_other_pane(state: &mut WindowState, window: HWND, path: VirtualPath) {
-        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::windows::window_state::LayoutController;
 
         if state.ui.pane_manager.panes.len() < 2 {
-            if let Some(toast) = &mut state.ui.toast_manager {
-                toast.show(ToastOptions::warning(crate::fl!(
-                    "toast-open-in-other-pane-needs-dual"
-                )));
+            LayoutController::set_pane_mode(state, window, true);
+            // 器を作れなかった（ビューの生成失敗など）ときは、開き先が無いので黙って諦める。
+            // `set_dual_mode` は失敗をエラーでは返さず、ペインが増えないという形で表す。
+            if state.ui.pane_manager.panes.len() < 2 {
+                return;
             }
-            return;
         }
         let other_index = if state.ui.pane_manager.active_pane_index() == 0 {
             1
@@ -1468,31 +1479,65 @@ mod tests {
             );
         }
 
-        /// 単一ペイン表示では開き先が無いので何もしない（警告トーストだけ）。ここを通すと、
-        /// 「もう一方」のつもりで押した項目がアクティブペイン自身を飛ばす。
+        /// **単一ペイン表示ならペインを作ってから開く**（#1496）。#1714 の初版はここで警告
+        /// トーストを出して止めていたが、右クリックから辿り着いた利用者は「先に `2` を押す」
+        /// 以外に進めず行き止まりになる。足りないのは器だけで、対象は呼び出し側が渡している。
+        ///
+        /// **アクティブペインは動かない**——ここが崩れると、「もう一方」のつもりで押した項目が
+        /// 手元の表示を飛ばす。
         #[test]
-        fn a_single_pane_navigates_nothing() {
+        fn a_single_pane_gets_a_second_pane_and_opens_there() {
             let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\target"]));
             let mut state = create_test_state_with_fs(fs);
             assert_eq!(state.ui.pane_manager.panes.len(), 1, "前提は単一ペイン");
             let rx = attach_listing_job_manager(&mut state);
+            let target = VirtualPath::from_physical(PathBuf::from("C:\\target"));
 
             NavigationController::open_path_in_other_pane(
                 &mut state,
                 HWND(std::ptr::null_mut()),
-                VirtualPath::from_physical(PathBuf::from("C:\\target")),
+                target.clone(),
             );
 
-            assert!(
-                state.ui.pane_manager.panes[0]
-                    .active_tab()
-                    .in_flight_listing
-                    .is_none(),
-                "単一ペインでは何も遷移しないべき"
+            assert_eq!(
+                state.ui.pane_manager.panes.len(),
+                2,
+                "開き先が無ければ作るべき"
+            );
+            assert_eq!(
+                state.ui.pane_manager.active_pane_index(),
+                0,
+                "アクティブペインは切り替わらないべき"
             );
             assert!(
-                rx.try_recv().is_err(),
-                "列挙要求そのものが出ないべき（トーストだけ）"
+                state.ui.pane_manager.panes[1]
+                    .active_tab()
+                    .in_flight_listing
+                    .is_some(),
+                "作ったペインが列挙を始めるべき"
+            );
+            // **アクティブペインの場所は変わらない。** 見るのは `in_flight_listing` ではなく
+            // パス——2 ペイン化そのもの（`set_dual_mode`）が全ペインを再列挙する（`1` / `2` を
+            // 押したときと同じ）ので、ジョブの有無では「場所が飛んだ」と区別できない。
+            assert_eq!(
+                state.ui.pane_manager.panes[0].get_current_path(),
+                &VirtualPath::from_physical(PathBuf::from("C:\\")),
+                "アクティブペインの場所は動かないべき"
+            );
+
+            // 器を作る側（`set_dual_mode`）も初回列挙を投げるので、受信口には 2 本以上
+            // 流れる。順序は完了通知の非同期性に依るため、**渡したパスが含まれること**で見る。
+            let mut requested = Vec::new();
+            while let Ok(path) = rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT) {
+                let done = path == target;
+                requested.push(path);
+                if done {
+                    break;
+                }
+            }
+            assert!(
+                requested.contains(&target),
+                "作ったペインが渡したパスを開くべき（要求されたのは {requested:?}）"
             );
         }
 

@@ -62,6 +62,11 @@ dispatch_commands! {
         NavigationController::swap_pane_paths(state, window);
     }
 
+    // ===== カーソル位置のフォルダーをもう一方のペインで開く（#1496）=====
+    menu::IDM_PANE_OPEN_IN_OTHER => {
+        Self::open_focused_folder_in_other_pane(state, window);
+    }
+
     // ===== タブ操作（#878 キーボード束縛）=====
     menu::IDM_TAB_NEW => {
         unsafe { crate::presentation::keyboard::tab_ops::open_new_tab(state, window) };
@@ -89,23 +94,61 @@ impl NavigationHandler {
     /// （[`menu::IDM_TAB_OPEN_IN_NEW_TAB`]、#1418）。中クリック・右クリックメニューと同じ
     /// [`tab_ops::open_path_in_background_tab`] へ合流する。
     ///
-    /// 対象はフォーカスのある側で決める（`last_focused_pane`。削除・コピーなど「対象を取る」
-    /// コマンドと同じ選び方）。ツリーなら選択ノードの `VirtualPath` をそのまま、それ以外は
-    /// アクティブペインのフォーカス行を [`focused_new_tab_target`] で解決する（中クリックと
-    /// 同じ 1 か所）。フォルダーでなければ何も起きない。
+    /// 対象の解決は [`focused_folder_target`]（「もう一方のペインで開く」と共有）。フォルダーで
+    /// なければ何も起きない。
     ///
     /// タブが増える先は**どちらの経路でもアクティブペイン**。ツリーは 1 つしかなく、そこから
     /// 開くタブの行き先は「いま操作しているペイン」以外に決めようがない。
     ///
     /// [`tab_ops::open_path_in_background_tab`]:
     ///     crate::presentation::keyboard::tab_ops::open_path_in_background_tab
+    /// [`focused_folder_target`]: Self::focused_folder_target
+    fn open_focused_folder_in_new_tab(state: &mut WindowState, window: HWND) {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let Some(target) = Self::focused_folder_target(state, pane_index) else {
+            return;
+        };
+        unsafe {
+            crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
+                state, window, pane_index, target,
+            );
+        }
+    }
+
+    /// カーソル位置のフォルダーを**もう一方のペイン**で開く（[`menu::IDM_PANE_OPEN_IN_OTHER`]、
+    /// #1496）。一覧 / ツリーの右クリックメニューとコマンドパレットが使う。
+    ///
+    /// 対象の選び方は「新しいタブで開く」と同じ 1 か所（[`focused_folder_target`]）。単一ペイン
+    /// 表示のときに 2 ペインを作るところまで含め、遷移は #1714 の合流点
+    /// [`NavigationController::open_path_in_other_pane`] が引き受ける——パンくずセグメントの
+    /// 右クリックと同じ規約（フォーカスとアクティブペインは動かさない）で開く。
+    ///
+    /// [`focused_folder_target`]: Self::focused_folder_target
+    fn open_focused_folder_in_other_pane(state: &mut WindowState, window: HWND) {
+        let pane_index = state.ui.pane_manager.active_pane_index();
+        let Some(target) = Self::focused_folder_target(state, pane_index) else {
+            return;
+        };
+        NavigationController::open_path_in_other_pane(state, window, target);
+    }
+
+    /// 「カーソル位置のフォルダー」を解決する（#1418 / #1496）。フォルダーでなければ `None`。
+    ///
+    /// **フォーカスのある側で決める**（`last_focused_pane`。削除・コピーなど「対象を取る」
+    /// コマンドと同じ選び方）。ツリーなら選択ノードの `VirtualPath` をそのまま、それ以外は
+    /// アクティブペインのフォーカス行を [`focused_new_tab_target`] で解決する（一覧の中クリック
+    /// と同じ 1 か所）。
+    ///
+    /// 「新しいタブで開く」と「もう一方のペインで開く」で共有する——同じ右クリックメニューに
+    /// 並ぶ 2 項目が別々に対象を導出していると、除外条件を足したときに片方だけ直って
+    /// 「同じ行を指しているのに一方だけ開ける」状態になる。
+    ///
     /// [`focused_new_tab_target`]:
     ///     crate::presentation::windows::listview_notify_handler::focused_new_tab_target
-    fn open_focused_folder_in_new_tab(state: &mut WindowState, window: HWND) {
+    fn focused_folder_target(state: &WindowState, pane_index: usize) -> Option<VirtualPath> {
         use crate::presentation::windows::window_state::FocusedPane;
 
-        let pane_index = state.ui.pane_manager.active_pane_index();
-        let target = if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
+        if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             crate::presentation::windows::window_state::TreeController::get_tree_selected_vpath(
                 state,
             )
@@ -113,14 +156,6 @@ impl NavigationHandler {
             crate::presentation::windows::listview_notify_handler::focused_new_tab_target(
                 state, pane_index,
             )
-        };
-        let Some(target) = target else {
-            return;
-        };
-        unsafe {
-            crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
-                state, window, pane_index, target,
-            );
         }
     }
 

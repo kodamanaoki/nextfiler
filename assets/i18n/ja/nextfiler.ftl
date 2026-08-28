@@ -74,12 +74,11 @@ toast-archive-encoding-applied = 書庫の文字コードを { $encoding } に�
 toast-pane-sync-needs-dual = ペインの同期には 2 ペイン表示が必要です
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です
 toast-compare-needs-dual = フォルダー比較には 2 ペイン表示が必要です
-toast-open-in-other-pane-needs-dual = もう一方のペインで開くには 2 ペイン表示が必要です
 toast-compare-marked = 差分 {$count} 件をマークしました
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-open-in-new-tab = 新しいタブで開く(&N)
-menu-open-in-other-pane = もう一方のペインで開く(&P)
+menu-open-in-other-pane = もう一方のペインで開く(&H)
 menu-file-properties = 属性の変更(&A)
 menu-create-shortcut = ショートカットの作成(&S)
 menu-shell-more = その他(&W)
@@ -125,6 +124,11 @@ menu-view = 表示(&V)
 menu-view-refresh = 最新の情報に更新(&R)
 # 止めている間だけチェックが付く。保存しないので、次の起動では自動更新が効いた状態に戻る（#1375）。
 menu-view-auto-update = 自動更新を一時停止(&A)
+# ペイン分割（#1496）。2 つで 1 組の排他ラジオで、今の枚数の側にだけチェックが付く。
+# 綴りは設定ダイアログ（`settings-display-dual-pane`）とパレット（`cmd-view-*-pane`）に揃える
+# ——同じコマンドが画面ごとに違う名前で出ると、探している項目だと分からない。
+menu-view-single-pane = シングルペイン表示(&I)
+menu-view-dual-pane = デュアルペイン表示(&E)
 menu-view-tree = フォルダーツリー(&T)
 # ツリーの余白（背景）右クリックメニューの項目（#1752）。メニューバーには載せない。
 menu-tree-reveal-current = 現在のフォルダーまで展開(&E)
@@ -352,6 +356,10 @@ cmd-clear-tags = タグをすべて外す
 cmd-pane-sync-to-other = 逆ペインをこのペインに合わせる
 cmd-pane-sync-from-other = このペインを逆ペインに合わせる
 cmd-pane-swap = 左右ペインの表示内容を交換
+# ペイン分割とペインへの送り出し（#1496）。表示メニューとコマンドパレットに出す。
+cmd-view-single-pane = シングルペイン表示
+cmd-view-dual-pane = デュアルペイン表示
+cmd-pane-open-in-other = もう一方のペインで開く
 cmd-shortcuts-help = キーボードショートカット一覧
 
 # キーボードでのみ実行するコマンドの表示名（#906）。メニューバー・コマンドパレットには
@@ -362,8 +370,6 @@ cmd-select-all-toggle = すべてマーク／すべて解除
 cmd-nav-goto = 指定場所へ移動
 cmd-nav-root = ドライブのルートへ移動
 cmd-omnibar-edit = アドレスバーにフォーカス
-cmd-view-single-pane = シングルペイン表示
-cmd-view-dual-pane = デュアルペイン表示
 cmd-tab-new = 新しいタブ
 cmd-tab-close = タブを閉じる
 cmd-tab-prev = 前のタブ

@@ -335,6 +335,45 @@ impl LayoutController {
         }
     }
 
+    /// 単一 ⇄ 2 ペイン表示を切り替え（[`IDM_VIEW_SINGLE_PANE`] / [`IDM_VIEW_DUAL_PANE`]）。
+    /// レイアウト再計算のため `WM_SIZE` を自己送出し、再描画する。単一化時は（ツリーに
+    /// フォーカスが無ければ）左ペインのリストへフォーカスを戻す。
+    ///
+    /// **入口はコマンド 2 つと「もう一方のペインで開く」（#1496）。** かつては `ViewHandler` の
+    /// 私有関数だったが、2 ペイン化を必要とする側が増えたのでここへ出した——`set_dual_mode` を
+    /// 直に呼ぶと、上のレイアウト再計算と再描画が呼び出しごとに書き写される。
+    ///
+    /// [`IDM_VIEW_SINGLE_PANE`]: crate::presentation::components::menu::IDM_VIEW_SINGLE_PANE
+    /// [`IDM_VIEW_DUAL_PANE`]: crate::presentation::components::menu::IDM_VIEW_DUAL_PANE
+    pub fn set_pane_mode(state: &mut WindowState, window: HWND, dual: bool) {
+        use crate::presentation::windows::window_state::PaneLifecycleController;
+        use windows::Win32::Foundation::TRUE;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
+
+        PaneLifecycleController::set_dual_mode(state, dual, window);
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+            let _ = SendMessageW(
+                window,
+                WM_SIZE,
+                Some(WPARAM(0)),
+                Some(LPARAM(
+                    (((rect.bottom - rect.top) as isize) << 16)
+                        | ((rect.right - rect.left) as isize),
+                )),
+            );
+            let _ = InvalidateRect(Some(window), None, TRUE.into());
+        }
+        if !dual
+            && state.ui.layout_state.last_focused_pane != FocusedPane::TreeView
+            && let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view
+        {
+            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+        }
+    }
+
     /// ツールバー / ステータスバーの表示状態（#1505）を画面へ反映する。
     ///
     /// **表示状態を変えたら必ずここを通す**。`show_toolbar` / `show_status_bar` を書き換えるだけ
