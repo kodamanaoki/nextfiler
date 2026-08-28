@@ -2580,6 +2580,129 @@ label = "旧ラベル"
         assert!(!roundtrip(config).jump_list_recent_enabled());
     }
 
+    /// `[editor]` セクションごと無い旧 config は「明示指定なし・カーソル行 1 件」（#1490）。
+    ///
+    /// **これが本 Issue の既定の受け入れ条件**——設定を触っていない環境の挙動は
+    /// #1886 までと同じでなければならない。
+    #[test]
+    fn editor_settings_default_to_the_pre_1490_behavior() {
+        let config = AppConfig::default();
+        assert_eq!(config.editor_command(), None);
+        assert_eq!(config.editor_multiple(), EditorMultiple::Focused);
+        assert_eq!(
+            config.editor_confirm_threshold(),
+            DEFAULT_EDITOR_CONFIRM_THRESHOLD as usize
+        );
+    }
+
+    /// 明示指定は空白のみを未指定へ畳む（`viewer_command` と同じ規約、#1490）。
+    ///
+    /// 設定ダイアログは入力欄を空にした結果を `Some("")` として保存する（キーごと消すと
+    /// 旧値が残るため）ので、ここで畳まないと「指定を消したのに `E` がまだそのアプリで開く」
+    /// になる。間の空白は引数の区切りなので落とさない。
+    #[test]
+    fn editor_command_folds_blank_values_to_unset() {
+        // (説明, 保存されている値, 解決結果)
+        let cases: [(&str, Option<&str>, Option<&str>); 5] = [
+            ("キーごと無い", None, None),
+            ("空欄", Some(""), None),
+            ("空白のみ", Some("   "), None),
+            ("前後の空白は落とす", Some("  code.exe  "), Some("code.exe")),
+            (
+                "間の空白は引数の区切りなので残す",
+                Some(r#""C:\app\code.exe" -n"#),
+                Some(r#""C:\app\code.exe" -n"#),
+            ),
+        ];
+
+        for (desc, stored, expected) in cases {
+            let config = AppConfig {
+                editor: Some(EditorConfig {
+                    command: stored.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.editor_command(), expected, "{desc}");
+            assert_eq!(
+                roundtrip(config).editor_command(),
+                expected,
+                "{desc}（TOML 往復後）"
+            );
+        }
+    }
+
+    /// 複数選択の動作は既知の 3 値だけを受け、未知の値は既定へ倒す（#1490）。
+    ///
+    /// 未知の値で `AppConfig` 全体のデシリアライズを落とさないため、config 側は
+    /// `Option<String>` のままにしてある。倒し先が既定＝現状維持なのが要点で、
+    /// 綴りを間違えた config が**別の動作**になってはいけない。
+    #[test]
+    fn editor_multiple_accepts_the_three_known_values_and_falls_back() {
+        // (保存されている値, 解決結果)
+        let cases: [(Option<&str>, EditorMultiple); 7] = [
+            (None, EditorMultiple::Focused),
+            (Some("focused"), EditorMultiple::Focused),
+            (Some("together"), EditorMultiple::Together),
+            (Some("separate"), EditorMultiple::Separate),
+            (Some("  together  "), EditorMultiple::Together),
+            (Some(""), EditorMultiple::Focused),
+            (Some("parallel"), EditorMultiple::Focused),
+        ];
+
+        for (stored, expected) in cases {
+            let config = AppConfig {
+                editor: Some(EditorConfig {
+                    multiple: stored.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.editor_multiple(), expected, "{stored:?}");
+            assert_eq!(
+                roundtrip(config).editor_multiple(),
+                expected,
+                "{stored:?}（TOML 往復後）"
+            );
+        }
+    }
+
+    /// 確認閾値は**読み出し側でも**クランプする（#1490）。
+    ///
+    /// 設定パネルの書き出し側にも同じクランプがあるが、**あちらは別の関数**で、手で書いた
+    /// `config.toml` は通らない。ここを外すと `confirm_threshold = -1` が
+    /// `(-1i64) as usize` で桁あふれし、**関門が一度も発火しない**まま静かに壊れる。
+    #[test]
+    fn editor_confirm_threshold_is_clamped_on_read() {
+        // (説明, 保存されている値, 解決結果)
+        let cases: [(&str, Option<i64>, usize); 5] = [
+            (
+                "未設定は既定",
+                None,
+                DEFAULT_EDITOR_CONFIRM_THRESHOLD as usize,
+            ),
+            ("0 は確認しない", Some(0), 0),
+            ("そのまま通る", Some(25), 25),
+            ("負値は 0 へ（桁あふれさせない）", Some(-1), 0),
+            (
+                "桁違いは上限で頭打ち",
+                Some(MAX_EDITOR_CONFIRM_THRESHOLD + 1),
+                MAX_EDITOR_CONFIRM_THRESHOLD as usize,
+            ),
+        ];
+
+        for (desc, stored, expected) in cases {
+            let config = AppConfig {
+                editor: Some(EditorConfig {
+                    confirm_threshold: stored,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.editor_confirm_threshold(), expected, "{desc}");
+        }
+    }
+
     /// 自然順ソートはオプトアウト（#1357）。セクションごと無い旧 config でも有効として扱い、
     /// `false` を明示したときだけ素の辞書順へ戻す。
     #[test]

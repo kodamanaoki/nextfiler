@@ -131,15 +131,25 @@ impl EditPlan {
     }
 }
 
-/// `edit` 動詞で開けない理由（#1886）。
+/// `E`（編集）で開けない理由（#1886 / #1490）。
+///
+/// 複数選択では**1 件でも該当すれば全体を止める**（[`edit_action`](FileExecuteController::edit_action)）
+/// ので、ここに載るのは「その 1 件がなぜ開けないか」である。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum EditBlocked {
-    /// 対象がフォルダー（`..` を含む）。
+    /// 対象がフォルダー（`..` を含む）。複数選択ではフォルダーだけが落ちるので、これになるのは
+    /// **1 件も残らなかった**とき。
     IsDirectory,
     /// ごみ箱の中の項目（#1672）。素通しすると削除済みファイルがエディターで開く。
     InRecycleBin,
-    /// 置き場所の FS が OS シェルへパスを渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
+    /// 置き場所の FS が対象を外部へ渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
     /// 検索結果（`search://`）は基底へ委譲されるのでここには落ちない（#1278）。
+    ///
+    /// **見る条件は開き方で変わる**（#1490）。`edit` 動詞は FS 自身が実行するので
+    /// 「OS シェルへパスを渡せるか」（`as_shell_actionable`）で足りるが、明示指定のエディターは
+    /// 外部プロセスへ OS のパスを直接渡すので「ローカル実体 FS か」（`is_same_shell_backend`）
+    /// まで見る。利用者へ返す文言（「編集で開けるのはローカルファイルだけです」）はどちらでも
+    /// 同じなので、理由は 1 つのままにしてある。
     NotShellActionable,
     /// 横断集約一覧の行から**出所 FS を解決できなかった**（サインアウト・未対応スキーム）。
     /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者に返す理由が
@@ -305,10 +315,6 @@ impl FileExecuteController {
             .map(|repo| repo.load())
             .unwrap_or_default();
         let command = config.editor_command().map(str::to_string);
-        // `"together"` は明示指定があって初めて成立する。`edit` 動詞（`ShellExecuteW`）は
-        // 1 回に 1 ファイルしか受け取らないので、指定が無ければ `"separate"` と同じになる。
-        // 畳むのは config のアクセサではなくここ——設定パネルは利用者が選んだ値をそのまま
-        // 出し入れする必要がある（畳むと明示指定を消しただけで選択が黙って変わる）。
         let mode = config.editor_multiple();
         let confirm_from = match config.editor_confirm_threshold() {
             0 => None,
@@ -368,6 +374,11 @@ impl FileExecuteController {
                 };
                 EditLaunch::Editor { command, launches }
             }
+            // 明示指定が無ければ `edit` 動詞。**`mode` はここでは見ない**——`ShellExecuteW` は
+            // 1 回に 1 ファイルしか受け取らないので、`"together"` は自然に `"separate"` と
+            // 同じ 1 件ずつの並びになる。畳むのを config のアクセサ側でやらないのは、
+            // 設定パネルが利用者の選んだ値をそのまま出し入れする必要があるため（畳むと
+            // 明示指定を消して開き直しただけでコンボボックスの選択が黙って変わる）。
             None => {
                 if targets
                     .iter()
