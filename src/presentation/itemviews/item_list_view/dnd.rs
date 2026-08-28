@@ -94,10 +94,30 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
     }
 }
 
-/// スプリング遷移（#902）が残した凍結ドラッグソースを捨てる。ドラッグ開始点から呼ぶ。
-fn clear_frozen_drag_source(view: HWND) {
+/// ドラッグ開始点。スプリング遷移（#902）が残した凍結ドラッグソースを捨て、掴んだノードが
+/// ツリーのピンなら並べ替えの武装を立てる（#1899）。
+///
+/// **どちらもドラッグを 1 つ始めるたびにここで決め直す。** 前のドラッグの値が残っていると、
+/// 凍結は別のファイルを転送し、武装は外部からのドラッグを並べ替えに化けさせる。
+///
+/// `allow_pinned_reorder` が偽なら武装せず畳む。右ボタンドラッグ（#590）がそれで、あちらは
+/// ドロップ時にコピー / 移動 / ショートカットのメニューを出す——並べ替えにはその 3 択が無いので、
+/// 「押せるのに何も起きない項目」を見せないためにジェスチャーごと従来の転送に残す。
+fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
     with_window_state(view, |_parent, state| {
         FileOperationController::clear_drag_source(state);
+        if allow_pinned_reorder {
+            FileOperationController::arm_pinned_drag(state, view);
+        } else {
+            FileOperationController::disarm_pinned_drag(state);
+        }
+    });
+}
+
+/// ドラッグの終端。ピン留めの並べ替えの武装を畳む（#1899）。
+fn disarm_pinned_drag(view: HWND) {
+    with_window_state(view, |_parent, state| {
+        FileOperationController::disarm_pinned_drag(state);
     });
 }
 
@@ -108,9 +128,21 @@ fn clear_frozen_drag_source(view: HWND) {
 /// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
 /// フォールバック）。
 pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
-    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨てる。
-    clear_frozen_drag_source(hwnd);
+    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を捨て、ピン留めの
+    // 並べ替え（#1899）を武装する。
+    begin_drag_source(hwnd, !right);
+    let started = run_external_drag(hwnd, right);
+    if started {
+        // OLE ドラッグ（`SHDoDragDrop`）はモーダルなので、ここへ戻った時点でドロップまで
+        // 済んでいる＝ドラッグの終端。**`false` のときは畳まない**——手動内部 D&D へ
+        // フォールバックしてドラッグが続くため（そちらは `finish_drag`/`cancel_drag` が畳む）。
+        disarm_pinned_drag(hwnd);
+    }
+    started
+}
 
+/// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
+fn run_external_drag(hwnd: HWND, right: bool) -> bool {
     // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
     if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_source_local_paths(state)
@@ -200,9 +232,10 @@ fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
 /// （A 案: 既存の「チェック集合＝操作対象」語彙に沿いつつ未チェック行の単独ドラッグを成立させる）。
 /// マウスをキャプチャしドラッグ状態へ入る。
 pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
-    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨てる
-    // （`try_begin_external_drag` が false を返してここへ落ちた場合は二重に呼ばれるが冪等）。
-    clear_frozen_drag_source(hwnd);
+    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨て、ピン留めの
+    // 並べ替え（#1899）を武装する（`try_begin_external_drag` が false を返してここへ落ちた
+    // 場合は二重に呼ばれるが冪等）。
+    begin_drag_source(hwnd, true);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
@@ -347,6 +380,9 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     if notify {
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_DROP);
     }
+    // ドラッグの終端。`notify_parent` は `SendMessage` なので、ここへ来た時点でドロップの
+    // 処理（並べ替えを含む）は済んでいる（#1899）。
+    disarm_pinned_drag(hwnd);
 }
 
 /// ドラッグを中断する（キャプチャ喪失・Esc）。状態を畳み、ハイライト/カーソルを元へ戻す。
@@ -373,6 +409,9 @@ pub(super) fn cancel_drag(hwnd: HWND) {
         }
     }
     set_default_cursor();
+    // ドラッグの終端（Esc・キャプチャ喪失）。ドロップに至らなかった経路もここで武装を畳む
+    // ——畳み損ねると次の外部ドラッグが並べ替えに化ける（#1899）。
+    disarm_pinned_drag(hwnd);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
@@ -440,6 +479,21 @@ pub(super) fn list_folder_index_at(state: &ViewState, x: i32, y: i32) -> Option<
     }
 }
 
+/// ピン留めセクション内の並べ替え（#1899）なら、行の枠ではなく**挿入線**のハイライト。
+///
+/// 「掴んだのがピンか」はビューが知らない（`WindowState` の武装にしかない）ので、判断は
+/// 可否・投入とまったく同じ述語（`pinned_insertion_row`）へ問い合わせる。
+///
+/// **`ViewState` を借りる前に呼ぶこと。** この中でツリー自身の `state_mut` を通るため、
+/// 借用を持ったまま呼ぶと同じ `ViewState` への `&mut` が二重になる。
+fn pinned_insertion_at(view: HWND, x: i32, y: i32) -> Option<DropHighlight> {
+    with_window_state(view, |_parent, state| {
+        FileOperationController::pinned_insertion_row(state, view, x, y)
+    })
+    .flatten()
+    .map(|(row, below)| DropHighlight::Insertion { row, below })
+}
+
 /// Tree のクライアント座標 `(x, y)` のノードハンドル。
 pub(super) fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     if state.mode != ViewMode::Tree {
@@ -462,12 +516,14 @@ pub(super) fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
 /// ハイライトとスプリングローディングは `droppable` のときだけ行う。タイマー API は `ViewState`
 /// の借用を手放してから呼ぶ。
 pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
+    // ピン留めの並べ替え（#1899）は `WindowState` を読むので `ViewState` の借用より前に求める。
+    let insertion = pinned_insertion_at(hwnd, x, y);
     let (start_scroll, stop_scroll, expand_changed, has_candidate) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
         let hl = if droppable {
-            compute_drop_highlight(state, x, y)
+            insertion.unwrap_or_else(|| compute_drop_highlight(state, x, y))
         } else {
             DropHighlight::None
         };
@@ -489,7 +545,9 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
         let stop_scroll = dir == 0 && prev_dir != 0;
 
         // スプリング候補（ドロップ可能なときだけ）。候補が変わったらタイマーをリセット。
-        let candidate = spring_candidate_if_armed(state, x, y, droppable);
+        // 挿入線が出ている間はスプリング展開（#590）を止める（#1899）。並べ替えの最中に
+        // ホバー先のピンが展開されると、カーソルの下で行がずれて狙った位置に落とせなくなる。
+        let candidate = spring_candidate_if_armed(state, x, y, droppable && insertion.is_none());
         let changed = candidate != state.dnd.spring_target;
         state.dnd.spring_target = candidate;
         (start_scroll, stop_scroll, changed, candidate.is_some())
@@ -581,7 +639,7 @@ fn spring_target_for(
 /// 自動スクロールタイマー発火。方向に応じて 1 行スクロールし、カーソル直下へハイライトと自動展開
 /// 対象を追従させる。
 pub(super) fn on_autoscroll_tick(hwnd: HWND) {
-    let (expand_changed, has_candidate) = {
+    let (pt, droppable) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
@@ -594,15 +652,28 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
             SB_LINEDOWN.0 as u32
         };
         handle_vscroll(hwnd, state, cmd);
+        (state.dnd.drag_over_pt, state.dnd.drag_over_droppable)
+    };
+    // ピン留めの並べ替え（#1899）は `WindowState` を読むので `ViewState` の借用の外で求める。
+    // スクロールで内容が動いた**後**に求めること（行が 1 つずれる）。
+    let insertion = droppable
+        .then(|| pinned_insertion_at(hwnd, pt.x, pt.y))
+        .flatten();
+    let (expand_changed, has_candidate) = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
         // 内容が動いたので、固定のカーソル位置直下の行へハイライトと自動展開対象を更新する（ドロップ
         // 可能なときだけ。不可の余白でスクロール中にハイライト・展開が起きるのを防ぐ）。スクロール中は
         // カーソル直下の行が毎ティック変わるため、対象が変わったら自動展開タイマーを張り直して、
         // カーソルから外れた古い行を展開してしまうのを防ぐ。
-        let pt = state.dnd.drag_over_pt;
-        if state.dnd.drag_over_droppable {
-            state.dnd.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
+        if droppable {
+            state.dnd.drop_highlight =
+                insertion.unwrap_or_else(|| compute_drop_highlight(state, pt.x, pt.y));
         }
-        let candidate = spring_candidate_if_armed(state, pt.x, pt.y, state.dnd.drag_over_droppable);
+        // 挿入線が出ている間はスプリング展開を止める（`on_drag_over_target` と同じ理由, #1899）。
+        let candidate =
+            spring_candidate_if_armed(state, pt.x, pt.y, droppable && insertion.is_none());
         let changed = candidate != state.dnd.spring_target;
         state.dnd.spring_target = candidate;
         (changed, candidate.is_some())

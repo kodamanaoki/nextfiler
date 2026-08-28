@@ -89,6 +89,29 @@ impl FileOperationController {
         removed.len()
     }
 
+    /// ピン `path`（正規 URL）を、現在の並びで `slot` 番目の手前へ移す（#1899）。並びが
+    /// 変わったら `true`。
+    ///
+    /// 並べ替えの**唯一の実行点**。後始末（config 即保存・ジャンプリスト・ツリー差分・
+    /// `pinned://` 一覧とホームの追従）はピンの増減とまったく同じものを共有する——散らすと
+    /// 「ツリーだけ動いて config は古い」が入口ごとに再発する。
+    ///
+    /// トーストは出さない。増減と違い、**並びが動いたこと自体が目に見える**フィードバック
+    /// なので、ドラッグのたびに通知を積むと邪魔になるだけ。
+    pub(super) fn reorder_pin(state: &mut WindowState, path: &str, slot: usize) -> bool {
+        let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
+            return false;
+        };
+        if !mgr.reorder(path, slot) {
+            return false;
+        }
+        persist_pins(state);
+        publish_jump_list(state);
+        TreeController::move_pin_in_tree(state, path, slot);
+        refresh_pinned_listings(state);
+        true
+    }
+
     /// 指定パス（正規 URL）のピン留めをトグルし、config 保存・ツリー差分反映・toast まで行う。
     fn toggle_pin(state: &mut WindowState, path_str: String) {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {

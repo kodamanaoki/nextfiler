@@ -506,6 +506,15 @@ pub trait TreeViewOperation {
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize>;
     /// `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら `true`。
     fn remove_child(&self, parent: usize, child: usize) -> bool;
+    /// `parent` の子 `child` を、現在の並びで `slot` 番目の子の**手前**へ移す（ピン留めの
+    /// D&D 並べ替え #1899）。並びが変わったら `true`。
+    ///
+    /// ノードを作り直さないので、`child` とその子孫の展開状態・ロード状態・アイコンは残る
+    /// （セクションごと作り直すと展開済みのピンの下が全部畳まれる）。`slot` は**取り除く前**
+    /// の並びで数える。`set_children_ordered` で取り付けた固定順のノード向け。既定 `false`。
+    fn move_child(&self, _parent: usize, _child: usize, _slot: usize) -> bool {
+        false
+    }
     /// `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
     /// （ツリー差分更新の RENAMED 用 #549）。展開状態・子ノードは保持する。
     fn update_child(&self, parent: usize, child: usize, item: FileItem);
@@ -600,6 +609,15 @@ pub trait TreeViewOperation {
     /// 内部 D&D（#587）。クライアント座標 `(x, y)` のツリーノードハンドルを返す。ノードが無ければ
     /// `None`。既定 `None`。
     fn node_at(&self, _x: i32, _y: i32) -> Option<usize> {
+        None
+    }
+    /// クライアント座標 `(x, y)` の `(表示 index, ノードハンドル, 行の下半分か)`（#1899）。
+    ///
+    /// [`node_at`](Self::node_at) との違いは**行の中のどちら側か**を併せて返すこと。ピン留めの
+    /// D&D 並べ替えは行と行の間へ落とすので、「どの行か」だけでは挿入位置が決まらない。表示
+    /// index も返すのは、挿入線を描くのがその行だから（描く側が引き直すと可否・投入と別の行を
+    /// 指しうる）。既定 `None`。
+    fn node_half_at(&self, _x: i32, _y: i32) -> Option<(usize, usize, bool)> {
         None
     }
     /// **スクリーン**座標の下にあるツリーノードハンドル（#1742）。ノードの無い余白なら `None`。

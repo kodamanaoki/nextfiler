@@ -19,7 +19,8 @@ use crate::presentation::itemviews::clipboard::path_text::{
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::{
-    FrozenDragSource, PendingEnterCreatedDir, PendingMoveIntoNewDir, PendingPasteMove, WindowState,
+    FrozenDragSource, PendingEnterCreatedDir, PendingMoveIntoNewDir, PendingPasteMove,
+    PinnedDragSource, WindowState,
 };
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::undo_controller::{
@@ -52,6 +53,59 @@ type SelectionEntry = (
 /// カレントへ貼る場合は両方ともペインから来るが、一覧で選んだサブフォルダーへ貼る場合は
 /// パスが行由来・FS がルーター由来になる。別々の引数にすると、片方だけ差し替えた組
 /// （実パスを疑似 FS へ渡す等, #1545）を作れてしまう。
+/// ピン留めセクション内の並べ替えドロップ（#1899）。
+///
+/// `slot` は `PinnedFolderManager::get()` の**現在の並び**で数えた挿入位置（`slot` 番目の
+/// 手前へ入れる。件数と等しければ末尾）。取り除いてからの index へ直す調整は
+/// [`PinnedFolderManager::reorder`](crate::application::pinned_folder_manager::PinnedFolderManager::reorder)
+/// が持つ。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PinnedReorder {
+    /// 動かすピンの正規 URL。
+    pub source_url: String,
+    /// 挿入位置。
+    pub slot: usize,
+}
+
+/// ドロップの宛先が**何を意味するか**（#1730 の転送 / #1899 の並べ替え）。
+///
+/// [`FileOperationController::resolve_drop_target`] の戻り値。可否カーソルと投入の 4 か所が
+/// この 1 つの値を通るので、意味を足しても**網羅マッチをコンパイラが強制する**——
+/// 前置ガードを 4 つ並べる形にすると、次に入口が増えたときに片方だけ取り残される。
+enum ResolvedDrop {
+    /// 転送（コピー / 移動 / ショートカット作成）。宛先のロケーションとその FS。
+    Transfer(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>),
+    /// ピン留めセクション内の並べ替え（#1899）。FS 操作を伴わない config の編集。
+    PinnedReorder(PinnedReorder),
+}
+
+/// ホバーしたピンと行の上下半分から、並べ替えの挿入位置を決める（#1899）。
+///
+/// `order` は現在のピンの並び（正規 URL）。`below` はカーソルが行の下半分にあるか。
+/// **ピン行の中央に「そのフォルダーへ転送」のゾーンは作らない**——ピンは登録レコードなので
+/// （`Delete` がピン留めの解除である #1755 と同じ語彙）、セクション内では行の上下だけを
+/// 意味に使い、実体の移動は一覧ペインから行う。中央を転送にすると、並べ替えのつもりの
+/// ドロップが**実フォルダーの移動**へ化ける事故が構造的に残る。
+///
+/// 動かない位置（自分の手前・自分の直後）でも `Some` を返す。挿入線は出したうえで
+/// `PinnedFolderManager::reorder` が `false` を返して後始末ごと省く——Explorer の
+/// クイックアクセスと同じ見え方で、そこだけ禁止カーソルになるより素直。
+///
+/// ソース・ホバー先のどちらかが現在のピン一覧に無ければ `None`（並べ替えではない）。
+fn pinned_reorder_from(
+    order: &[String],
+    source_url: &str,
+    hovered_url: &str,
+    below: bool,
+) -> Option<PinnedReorder> {
+    order.iter().position(|p| p == source_url)?;
+    let hovered = order.iter().position(|p| p == hovered_url)?;
+    Some(PinnedReorder {
+        source_url: source_url.to_string(),
+        slot: if below { hovered + 1 } else { hovered },
+    })
+}
+
 struct PasteDest {
     /// 貼り付け先のロケーション。FS 境界形は必ずここから導く（`fs_boundary_path`）。
     dest: VirtualPath,
@@ -2211,6 +2265,21 @@ impl FileOperationController {
         // ただしスプリング遷移（#902）が起きていれば、遷移前に凍結したソースを使う——遷移で
         // このペインの一覧・選択が作り直されているため、いま読むと別のファイルを転送する。
         let frozen = state.ui.frozen_drag_source.take();
+
+        // **宛先の解決が先。** ピン留めセクション内の並べ替え（#1899）は FS 操作ではないので、
+        // 選択の転送ソース（ピンの参照先＝実フォルダー）を組む必要も門番へ通す必要も無い。
+        // ソースを先に要求すると、参照先の FS が解決できないピン（切断中のクラウド等）が
+        // 並べ替えられなくなる。
+        let (dest, dest_fs) = match Self::resolve_drop_target(state, drop.target) {
+            Some(ResolvedDrop::PinnedReorder(reorder)) => {
+                Self::apply_pinned_reorder(state, reorder);
+                LayoutController::restore_focus(state);
+                return;
+            }
+            Some(ResolvedDrop::Transfer(dest, fs)) => (dest, fs),
+            None => return,
+        };
+
         // 合成一覧では項目ごとに出所 FS が違いうる（#1644）。解決できない項目が混ざる選択は
         // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラーのポリシーに合わせる）。
         // 可否カーソル（`drop_effect_at`）も同じ導出を使う（#1252）。
@@ -2223,9 +2292,6 @@ impl FileOperationController {
             return;
         };
 
-        let Some((dest, dest_fs)) = Self::resolve_drop_target(state, drop.target) else {
-            return;
-        };
         let target_dir = dest.fs_boundary_path();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。copy/move とは別経路。
@@ -2552,6 +2618,13 @@ impl FileOperationController {
         ctrl: bool,
         shift: bool,
     ) -> Option<DropEffectKind> {
+        // **宛先の解決が先**（`handle_internal_drop` と同じ順）。ピン留めセクション内の
+        // 並べ替え（#1899）は転送ではないので、ソースの導出も門番も通さずカーソルは move。
+        let (dest, dest_fs) = match Self::resolve_drop_target(state, target)? {
+            ResolvedDrop::PinnedReorder(_) => return Some(DropEffectKind::Move),
+            ResolvedDrop::Transfer(dest, fs) => (dest, fs),
+        };
+
         // スプリング遷移（#902）後は凍結したソースで判定する（`handle_internal_drop` と同じ理由・
         // 同じ材料。ここで生の選択を読むと、カーソルの可否表示と実際に投入されるものが食い違う）。
         let frozen = state.ui.frozen_drag_source.clone();
@@ -2566,7 +2639,6 @@ impl FileOperationController {
         };
         let sources = sources.filter(|s| !s.is_empty())?;
 
-        let (dest, dest_fs) = Self::resolve_drop_target(state, target)?;
         let target_dir = dest.fs_boundary_path();
 
         // Ctrl+Shift ＝ ショートカット作成（#590）。リンク先・宛先がともにローカルで宛先が書き込み可の
@@ -2651,7 +2723,12 @@ impl FileOperationController {
         if paths.is_empty() {
             return None;
         }
-        let (dest, dest_fs) = Self::resolve_drop_target(state, target)?;
+        // ローカルピンのドラッグは `CF_HDROP` なのでこちらへ来る（#1899）。並べ替えかどうかは
+        // ドラッグ開始点の武装で決まっており、`paths` の中身では決まらない。
+        let (dest, dest_fs) = match Self::resolve_drop_target(state, target)? {
+            ResolvedDrop::PinnedReorder(_) => return Some(DropEffectKind::Move),
+            ResolvedDrop::Transfer(dest, fs) => (dest, fs),
+        };
         let target_dir = dest.fs_boundary_path();
         let src_fs = state.services.file_system.clone();
 
@@ -2701,8 +2778,16 @@ impl FileOperationController {
         if paths.is_empty() {
             return false;
         }
-        let Some((dest, dest_fs)) = Self::resolve_drop_target(state, target) else {
-            return false;
+        // ローカルピンのドラッグ（`CF_HDROP`）がピン留めセクション内で離されたら並べ替え
+        // （#1899）。`true` を返すのは「このドロップを引き受けた」の意味で、呼び出し側は
+        // ソースへ `DROPEFFECT_COPY` を返す＝元フォルダーは消えない。
+        let (dest, dest_fs) = match Self::resolve_drop_target(state, target) {
+            Some(ResolvedDrop::PinnedReorder(reorder)) => {
+                Self::apply_pinned_reorder(state, reorder);
+                return true;
+            }
+            Some(ResolvedDrop::Transfer(dest, fs)) => (dest, fs),
+            None => return false,
         };
         let target_dir = dest.fs_boundary_path();
         let src_fs = state.services.file_system.clone();
@@ -3560,22 +3645,34 @@ impl FileOperationController {
     ///
     /// **可否カーソルも投入もこの 1 か所を通る。** 別々に宛先を導くと、禁止カーソルのまま
     /// 転送が走る／許可を出した後に無反応、のどちらかになる。
+    ///
+    /// ピン留めセクション内でピンを掴んだドロップだけは転送ではなく**並べ替え**を意味する
+    /// （[`ResolvedDrop::PinnedReorder`], #1899）。ここで返し分けるのは、判定の材料
+    /// （掴んだのはピンか・落ちた先はどのピンの上下どちらか）が宛先の解決とまったく同じで、
+    /// 4 か所に同じ前置ガードを配ると入口が増えたときに取り残されるため。
     fn resolve_drop_target(
         state: &mut WindowState,
         target: DropDestination,
-    ) -> Option<(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+    ) -> Option<ResolvedDrop> {
         let (target, x, y) = match target {
             DropDestination::View { view, x, y } => (view, x, y),
             DropDestination::Tab {
                 pane_index,
                 tab_index,
-            } => return Self::resolve_tab_drop_target(state, pane_index, tab_index),
+            } => {
+                return Self::resolve_tab_drop_target(state, pane_index, tab_index)
+                    .map(|(dest, fs)| ResolvedDrop::Transfer(dest, fs));
+            }
         };
 
         // ツリーが対象か。
         if let Some(tv) = state.ui.tree_view_state.view.as_ref()
             && tv.get_handle() == target
         {
+            // ピンを掴んだドラッグがピン行の上にあるなら、これは転送ではなく並べ替え（#1899）。
+            if let Some(reorder) = Self::pinned_reorder_at(state, target, x, y) {
+                return Some(ResolvedDrop::PinnedReorder(reorder));
+            }
             let node = tv.node_at(x, y)?;
             let vpath = state.ui.tree_view_state.item_map.get(&node)?.clone();
             let active_idx = state.ui.pane_manager.active_pane_index();
@@ -3584,7 +3681,7 @@ impl FileOperationController {
                 .navigator
                 .resolve_fs(&vpath)
                 .ok()?;
-            return Some((vpath, dest_fs));
+            return Some(ResolvedDrop::Transfer(vpath, dest_fs));
         }
 
         // リストペインが対象か。
@@ -3629,9 +3726,106 @@ impl FileOperationController {
                     pane.get_current_path().clone()
                 }
             };
-            return Some((dest, dest_fs));
+            return Some(ResolvedDrop::Transfer(dest, dest_fs));
         }
         None
+    }
+
+    /// ドラッグ開始点で、掴んだノードがツリーのピンなら記録する（#1899）。ピンでなければ
+    /// `None` を書き込む——ドラッグを 1 つ始めるたびにここで決め直すので、前のドラッグの
+    /// 武装が残ることはない。記録できたら `true`。
+    ///
+    /// 掴んだノードは呼び出し側が既に単独選択している（`WM_LBUTTONDOWN` の `DragDetect` 分岐）
+    /// ので、ここではビューの選択ノードを読む。
+    pub fn arm_pinned_drag(state: &mut WindowState, view: HWND) -> bool {
+        state.ui.pinned_drag_source = Self::pinned_drag_source_of(state, view);
+        state.ui.pinned_drag_source.is_some()
+    }
+
+    /// ドラッグの終端で武装を畳む（#1899）。畳み損ねると「ピンを選んだまま Explorer から
+    /// ドラッグ」が並べ替えに化ける（`CF_HDROP` のドラッグは出所を名乗らない）。
+    pub fn disarm_pinned_drag(state: &mut WindowState) {
+        state.ui.pinned_drag_source = None;
+    }
+
+    /// `view` がツリーで、その選択ノードがピン留めセクション直下なら [`PinnedDragSource`]。
+    fn pinned_drag_source_of(state: &WindowState, view: HWND) -> Option<PinnedDragSource> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        if tv.get_handle() != view {
+            return None;
+        }
+        let node = tv.selected_node()?;
+        if !TreeController::is_pinned_section_node(state, node) {
+            return None;
+        }
+        let url = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&node)?
+            .to_canonical_url();
+        Some(PinnedDragSource { view, url })
+    }
+
+    /// 進行中のドラッグがピン留めセクション内の並べ替えなら、`(挿入線を描く行, 下辺か, 挿入位置)`
+    /// （#1899）。
+    ///
+    /// 成立するのは 3 つが揃ったときだけ: (1) ドラッグ開始点でピンを掴んだと記録されている、
+    /// (2) 落ちた先が**その**ツリー、(3) カーソル下がピン留めセクション直下のピン行。
+    ///
+    /// **ピンを展開した中の子（実フォルダーのノード）は含まない。** そちらは実体そのものなので
+    /// 従来どおり転送の宛先になる。「レコード」なのはセクション直下の行だけ。
+    ///
+    /// 描画（挿入線）と可否・投入が**この 1 か所**を通る。別々に導くと、線が出ている位置と
+    /// 実際に入る位置が食い違う。
+    fn pinned_drop_slot_at(
+        state: &WindowState,
+        view: HWND,
+        x: i32,
+        y: i32,
+    ) -> Option<(usize, bool, PinnedReorder)> {
+        let armed = state.ui.pinned_drag_source.as_ref()?;
+        if armed.view != view {
+            return None;
+        }
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        let (row, node, below) = tv.node_half_at(x, y)?;
+        if !TreeController::is_pinned_section_node(state, node) {
+            return None;
+        }
+        let hovered = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&node)?
+            .to_canonical_url();
+        let order = state.services.cloud_fs.pinned_folder_manager()?.get();
+        let reorder = pinned_reorder_from(&order, &armed.url, &hovered, below)?;
+        Some((row, below, reorder))
+    }
+
+    /// [`Self::pinned_drop_slot_at`] の挿入位置だけ（宛先の解決から引く）。
+    fn pinned_reorder_at(state: &WindowState, view: HWND, x: i32, y: i32) -> Option<PinnedReorder> {
+        Self::pinned_drop_slot_at(state, view, x, y).map(|(_, _, reorder)| reorder)
+    }
+
+    /// [`Self::pinned_drop_slot_at`] の描画位置だけ（挿入線を出すビューから引く, #1899）。
+    ///
+    /// ビューは「掴んだのがピンか」を知らない（`WindowState` にしかない）ので、行の枠か
+    /// 挿入線かの判断はここへ問い合わせる。
+    pub fn pinned_insertion_row(
+        state: &WindowState,
+        view: HWND,
+        x: i32,
+        y: i32,
+    ) -> Option<(usize, bool)> {
+        Self::pinned_drop_slot_at(state, view, x, y).map(|(row, below, _)| (row, below))
+    }
+
+    /// 並べ替えを適用する（#1899）。config 保存・ジャンプリスト・ツリー・`pinned://` 一覧と
+    /// ホームの追従はピンの増減（`pin.rs`）とまったく同じ後始末を共有する。
+    fn apply_pinned_reorder(state: &mut WindowState, reorder: PinnedReorder) {
+        Self::reorder_pin(state, &reorder.source_url, reorder.slot);
     }
 
     /// タブへの直接ドロップ（#1730）の宛先。**そのタブの** navigator から現在地と FS を引く。

@@ -2307,6 +2307,43 @@ impl TreeController {
         Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
+    /// 「ピン留め」セクション（`pinned://`, #657）の中で、`pin_path`（正規 URL）一致のピン
+    /// ノードを `slot` 番目の手前へ移す（#1899）。移動できたら `true`。
+    ///
+    /// `slot` は `PinnedFolderManager` の並びで数えた挿入位置で、**呼び出し側が
+    /// `PinnedFolderManager::reorder` を通す前**の並びを指す。ツリーの子はその並びと 1 対 1
+    /// （`build_tree_roots` が `set_children_ordered` で作る固定順）なので、同じ数値をそのまま
+    /// 使える。
+    ///
+    /// `add_pin_to_tree` / `remove_pin_from_tree` と同じくツリー全体を作り直さない。ここは
+    /// 「タグ」セクション（[`refresh_tag_section`](Self::refresh_tag_section)）の作り直しとは
+    /// 違う——**ピンは展開できて子を持つ**ので、作り直すと展開済みのピンの下が全部畳まれる。
+    pub fn move_pin_in_tree(state: &mut WindowState, pin_path: &str, slot: usize) -> bool {
+        let pinned_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        ));
+        let Some(h_pinned) = Self::find_tree_item_by_virtual_path(state, &pinned_root) else {
+            return false;
+        };
+        let target = VirtualPath::from_string(pin_path);
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return false;
+        };
+        let Some(child) = tv
+            .node_children(h_pinned)
+            .into_iter()
+            .find(|c| state.ui.tree_view_state.item_map.get(c) == Some(&target))
+        else {
+            return false;
+        };
+        if !tv.move_child(h_pinned, child, slot) {
+            return false;
+        }
+        // 並べ替えでビューポートに入ってくる行がある（#1104）。
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
+        true
+    }
+
     /// 「タグ」セクション（`tag://`, #1318）直下の子を作り直す。
     ///
     /// ピン留めが 1 件ずつの差分更新（[`add_pin_to_tree`](Self::add_pin_to_tree) /
@@ -2879,6 +2916,7 @@ mod tests {
                 in_flight_shortcut: None,
                 in_flight_duplicate_name: None,
                 frozen_drag_source: None,
+                pinned_drag_source: None,
             },
             services: WindowServices {
                 job_manager: None,
@@ -4108,6 +4146,265 @@ mod tests {
                 "確認ダイアログ: {why}"
             );
             assert_eq!(!mgr.to_vec().is_empty(), *pin_remains, "ピンの残り: {why}");
+        }
+    }
+
+    // ---- ピン留めの D&D 並べ替え (#1899) ------------------------------------
+
+    /// ピン留めセクションに 3 件のピンを**固定順**で取り付け、その 1 件と**同じフォルダー**が
+    /// 実階層にも現れているツリー（#1899）。
+    /// 返り値: `(state, mgr, セクション, ピン 3 件, 実階層に現れた同じフォルダー)`。
+    ///
+    /// 実階層にも同じフォルダーを置くのが肝。ピンノードの `item_map` が持つのは**参照先の実
+    /// vpath** なので、URL だけで判定すると実階層の行の上でも並べ替えが成立してしまう
+    /// （#1755 が構造判定 `is_pinned_section_node` を置いた理由）。
+    ///
+    /// 子の取り付けは本番（`build_tree_roots`）と同じ `set_children_ordered`。`set_children`
+    /// だと名前順に並べ直され、登録順（`c`, `a`, `b`）と表示順が食い違ってテストが成立しない。
+    ///
+    /// モックの `node_half_at` は**1 行 = 2 単位**で座標を読む（`y / 2` が表示 index、
+    /// `y % 2` が下半分か）。可視行は
+    /// `0:セクション / 1:c / 2:a / 3:b / 4:C:\pin / 5:C:\pin\a（実階層）`。
+    fn pinned_reorder_tree() -> (
+        WindowState,
+        Arc<crate::application::pinned_folder_manager::PinnedFolderManager>,
+        NodeHandle,
+        Vec<NodeHandle>,
+        NodeHandle,
+    ) {
+        use crate::application::pinned_folder_manager::PinnedFolderManager;
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![
+                section_root(PINNED_ROOT_PATH),
+                (
+                    VirtualPath::Physical(PathBuf::from("C:\\pin")),
+                    dir_item("C:\\pin"),
+                ),
+            ],
+        );
+
+        let pin_paths = ["C:\\pin\\c", "C:\\pin\\a", "C:\\pin\\b"];
+        let items: Vec<FileItem> = pin_paths.iter().map(|p| dir_item(p)).collect();
+        let pins = {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(roots[0]);
+            tv.set_children_ordered(roots[0], items)
+        };
+        for (&h, path) in pins.iter().zip(&pin_paths) {
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(h, VirtualPath::from_string(path));
+        }
+        state.ui.tree_view_state.bump_population_generation(roots[0]);
+
+        // ピン `a` と**同じフォルダー**を実階層にも置く（構造判定を測るための 1 行）。
+        let real = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\pin\\a")]);
+
+        let mgr = Arc::new(PinnedFolderManager::new());
+        mgr.load_state(&pin_paths.map(|p| p.to_string()));
+        state
+            .services
+            .cloud_fs
+            .set_pinned_folder_manager(mgr.clone());
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::TreeView;
+
+        (state, mgr, roots[0], pins, real[0])
+    }
+
+    /// ピン留めセクション直下の表示順（ノードのテキスト）。
+    fn pin_row_names(state: &WindowState, section: NodeHandle) -> Vec<String> {
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        tv.node_children(section)
+            .into_iter()
+            .filter_map(|c| tv.node_text(c))
+            .collect()
+    }
+
+    /// ピン一覧（正規 URL）の末尾セグメント。`mgr` の並びを読みやすくするだけ。
+    fn pin_order(mgr: &crate::application::pinned_folder_manager::PinnedFolderManager) -> Vec<String> {
+        mgr.to_vec()
+            .iter()
+            .map(|u| u.rsplit('/').next().unwrap_or(u).to_string())
+            .collect()
+    }
+
+    /// ツリーのピンを掴んで別のピンの上下へ落とすと、**並べ替え**になる（#1899）。
+    ///
+    /// ピンは登録レコードであって参照先のフォルダーではない（`Delete` がピン留めの解除である
+    /// #1755 と同じ語彙）ので、転送は投入されず config の並びだけが動く。config・ツリー・
+    /// 展開状態の 3 つを一度に見る——どれか 1 つでも取り残すと「ツリーだけ動いて次回起動で
+    /// 戻る」「並べ替えるたびに展開が畳まれる」のどちらかになる。
+    #[test]
+    fn dragging_a_pin_onto_another_pin_reorders_instead_of_transferring() {
+        use crate::presentation::components::specs::DropDestination;
+        use crate::presentation::windows::window_state::FileOperationController;
+        use windows::Win32::Foundation::HWND;
+
+        // (掴むピンの登録順 index, ドロップ y, 期待する並び, 説明)。
+        // 1 行 = 2 単位で、可視行は `0:見出し 1:c 2:a 3:b`。
+        let cases: &[(usize, i32, [&str; 3], &str)] = &[
+            (0, 5, ["a", "c", "b"], "行の下半分＝その行の後ろへ入る"),
+            (2, 2, ["b", "c", "a"], "行の上半分＝その行の手前へ入る"),
+            (0, 7, ["a", "b", "c"], "末尾の行の下半分＝いちばん後ろへ"),
+            (
+                0,
+                3,
+                ["c", "a", "b"],
+                "自分の行の下半分は動かない（挿入線は出しつつ何もしない）",
+            ),
+        ];
+
+        for (grabbed, y, expected, why) in cases {
+            let (mut state, mgr, section, pins, _real) = pinned_reorder_tree();
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            let grabbed_node = pins[*grabbed];
+            let grabbed_path = ["C:\\pin\\c", "C:\\pin\\a", "C:\\pin\\b"][*grabbed];
+            {
+                let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+                // 実ビューは `DragDetect` の時点で掴んだ行を単独選択している。
+                tv.select_node(grabbed_node);
+                // 展開しておく——並べ替えで畳まれないことを見る。
+                tv.expand_node(grabbed_node);
+            }
+            assert!(
+                FileOperationController::arm_pinned_drag(&mut state, view),
+                "ピンノードを掴んだドラッグは武装する: {why}"
+            );
+
+            let handled = FileOperationController::handle_external_drop(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                vec![PathBuf::from(grabbed_path)],
+                DropDestination::View { view, x: 0, y: *y },
+                false,
+                false,
+            );
+
+            assert!(handled, "並べ替えを引き受ける: {why}");
+            assert_eq!(pin_order(&mgr), *expected, "config の並び: {why}");
+            assert_eq!(
+                pin_row_names(&state, section),
+                *expected,
+                "ツリーの並び: {why}"
+            );
+            assert!(
+                state
+                    .ui
+                    .tree_view_state
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .is_node_expanded(grabbed_node),
+                "動かしたピンの展開状態は残る: {why}"
+            );
+            assert!(
+                state.ui.current_op_label.is_none(),
+                "転送は投入されない（実体は動かさない）: {why}"
+            );
+        }
+    }
+
+    /// 並べ替えになるのは**ピンを掴んだドラッグ**だけ（#1899）。
+    ///
+    /// ローカルピンのドラッグは `CF_HDROP` の OLE ドラッグなので、Explorer から同じフォルダーを
+    /// 持ってきたドラッグと**データだけでは区別が付かない**。判断はドラッグ開始点の武装が持つ。
+    /// 武装を畳み損ねると、ピンを選んだままの外部ドラッグが並べ替えに化ける。
+    #[test]
+    fn only_an_armed_pin_drag_reorders() {
+        use crate::presentation::components::specs::DropDestination;
+        use crate::presentation::windows::window_state::FileOperationController;
+        use windows::Win32::Foundation::HWND;
+
+        // (武装するか, 説明)
+        let cases: &[(bool, &str)] = &[
+            (false, "一度も武装していない（外部アプリからのドラッグ）"),
+            (true, "武装したがドラッグの終端で畳んだ"),
+        ];
+
+        for (arm_then_disarm, why) in cases {
+            let (mut state, mgr, section, pins, _real) = pinned_reorder_tree();
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            if *arm_then_disarm {
+                state
+                    .ui
+                    .tree_view_state
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .select_node(pins[0]);
+                FileOperationController::arm_pinned_drag(&mut state, view);
+                FileOperationController::disarm_pinned_drag(&mut state);
+            }
+
+            assert!(
+                FileOperationController::pinned_insertion_row(&state, view, 0, 5).is_none(),
+                "挿入線を出さない: {why}"
+            );
+            FileOperationController::handle_external_drop(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                vec![PathBuf::from("C:\\pin\\c")],
+                DropDestination::View { view, x: 0, y: 5 },
+                false,
+                false,
+            );
+            assert_eq!(pin_order(&mgr), ["c", "a", "b"], "config の並び: {why}");
+            assert_eq!(
+                pin_row_names(&state, section),
+                ["c", "a", "b"],
+                "ツリーの並び: {why}"
+            );
+        }
+    }
+
+    /// 並べ替えの対象は**ピン留めセクション直下の行**だけ（#1899）。
+    ///
+    /// セクション見出しそのもの・実階層のフォルダーの行は従来どおり転送の宛先。判定を
+    /// vpath でなく構造（`is_pinned_section_node`）で行うので、同じフォルダーが実階層にも
+    /// 現れていても取り違えない。挿入線（描画）と挿入位置（投入）は同じ述語を通るので、
+    /// 「線は出るのに何も起きない」も起きない。
+    #[test]
+    fn insertion_line_appears_only_over_pinned_section_rows() {
+        use crate::presentation::windows::window_state::FileOperationController;
+
+        let (mut state, _mgr, _section, pins, _real) = pinned_reorder_tree();
+        let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(pins[0]);
+        FileOperationController::arm_pinned_drag(&mut state, view);
+
+        // (y, 期待する挿入線, 説明)。可視行は `0:見出し 1:c 2:a 3:b 4:C:\pin 5:C:\pin\a`。
+        let cases: &[(i32, Option<(usize, bool)>, &str)] = &[
+            (4, Some((2, false)), "ピン行の上半分"),
+            (5, Some((2, true)), "ピン行の下半分"),
+            (1, None, "セクション見出しはピンではない"),
+            (8, None, "実階層のルートは対象外"),
+            (
+                10,
+                None,
+                "実階層に現れた同じフォルダーも対象外（URL が一致しても構造で弾く）",
+            ),
+            (99, None, "行の無い余白"),
+        ];
+
+        for (y, expected, why) in cases {
+            assert_eq!(
+                FileOperationController::pinned_insertion_row(&state, view, 0, *y),
+                *expected,
+                "{why}"
+            );
         }
     }
 

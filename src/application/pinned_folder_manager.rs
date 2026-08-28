@@ -61,6 +61,35 @@ impl PinnedFolderManager {
         self.paths.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// `path` のピンを、現在の並びで `slot` 番目の要素の**手前**へ移す（`slot == len` は末尾）。
+    /// 並びが実際に変わったら `true`。
+    ///
+    /// `RegisteredFolderManager` の `move_up` / `move_down` に倣わず挿入位置指定の 1 本にしたのは、
+    /// これを駆動するのが D&D（#1899）で、ドロップが生む情報が**行と行の間**＝挿入位置そのもの
+    /// だから。1 段ずつの入れ替えへ翻訳すると、離れた位置への移動が複数回の入れ替えに化けて
+    /// 途中経過が config へ書かれる。
+    ///
+    /// **`slot` は「取り除く前」の並びで数える。** 呼び出し側（ドロップ位置）が見ているのは
+    /// 移動前の並びなので、取り除いてから `insert(slot)` すると前方への移動だけ 1 つずれる。
+    /// その調整はここに閉じ込めてある。
+    ///
+    /// 動かない `slot`（自分の位置と、その次＝取り除いて入れ直しても同じ場所）は `false` を返す。
+    /// 未登録のパス・空の一覧も `false`。
+    pub fn reorder(&self, path: &str, slot: usize) -> bool {
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(from) = paths.iter().position(|p| p == path) else {
+            return false;
+        };
+        let slot = slot.min(paths.len());
+        if slot == from || slot == from + 1 {
+            return false;
+        }
+        let item = paths.remove(from);
+        let to = if slot > from { slot - 1 } else { slot };
+        paths.insert(to, item);
+        true
+    }
+
     /// 設定から状態を読み込む。既存の内容を置き換える。
     ///
     /// config は手編集で生ネイティブパス（`C:\Users\foo`）など正規化の固定点でない
@@ -136,6 +165,69 @@ mod tests {
         assert!(!m.contains("C:\\a"));
         // 存在しないパスの解除は false。
         assert!(!m.remove("C:\\nope"));
+    }
+
+    /// `slot` は「取り除く前」の並びで数えた挿入位置（#1899）。後方へ動かすときだけ index が
+    /// 1 つ詰まるので、素の `remove` → `insert(slot)` では前方への移動が 1 つずれる。
+    #[test]
+    fn test_reorder_moves_to_slot_in_both_directions() {
+        let seed = || {
+            let m = PinnedFolderManager::new();
+            for p in ["a", "b", "c", "d"] {
+                m.add(p.to_string());
+            }
+            m
+        };
+
+        // 後方へ: a を c の手前（slot=2）へ → b, a, c, d。取り除くと c は index 1 なので、
+        // `slot` をそのまま insert に渡すと b, c, a, d になってしまう。
+        let m = seed();
+        assert!(m.reorder("a", 2));
+        assert_eq!(m.get(), vec!["b", "a", "c", "d"]);
+
+        // 前方へ: d を b の手前（slot=1）へ → a, d, b, c。こちらは調整不要。
+        let m = seed();
+        assert!(m.reorder("d", 1));
+        assert_eq!(m.get(), vec!["a", "d", "b", "c"]);
+
+        // 末尾へ: a を slot=len（=4）へ → b, c, d, a。
+        let m = seed();
+        assert!(m.reorder("a", 4));
+        assert_eq!(m.get(), vec!["b", "c", "d", "a"]);
+
+        // 先頭へ: c を slot=0 へ → c, a, b, d。
+        let m = seed();
+        assert!(m.reorder("c", 0));
+        assert_eq!(m.get(), vec!["c", "a", "b", "d"]);
+    }
+
+    #[test]
+    fn test_reorder_noop_slots_report_no_change() {
+        let m = PinnedFolderManager::new();
+        for p in ["a", "b", "c"] {
+            m.add(p.to_string());
+        }
+        // 自分の位置と、その次（取り除いて入れ直しても同じ場所）はどちらも動かない。
+        // 呼び出し側はこの `false` で config 保存・ツリー更新を丸ごと省く。
+        assert!(!m.reorder("b", 1));
+        assert!(!m.reorder("b", 2));
+        assert_eq!(m.get(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_reorder_unknown_path_and_out_of_range_slot() {
+        let m = PinnedFolderManager::new();
+        for p in ["a", "b"] {
+            m.add(p.to_string());
+        }
+        // 未登録のパスは何もしない。
+        assert!(!m.reorder("zzz", 0));
+        // 範囲外の slot は末尾へ丸める（`len` と同じ）。
+        assert!(m.reorder("a", 99));
+        assert_eq!(m.get(), vec!["b", "a"]);
+        // 空の一覧でも落ちない。
+        let empty = PinnedFolderManager::new();
+        assert!(!empty.reorder("a", 0));
     }
 
     #[test]

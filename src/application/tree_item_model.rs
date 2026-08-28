@@ -384,6 +384,40 @@ impl TreeItemModel {
         true
     }
 
+    /// `parent` の子 `child` を、現在の並びで `slot` 番目の子の**手前**へ移す（`slot == 子の数`
+    /// は末尾）。並びが変わったら `true`（ピン留めの D&D 並べ替え #1899）。
+    ///
+    /// **ノードは作り直さない。** 動かすのは `children` の並びだけなので、`child` とその子孫の
+    /// 展開状態・ロード状態・アイコン・`item_map` の対応はすべてそのまま残る。セクションごと
+    /// 作り直す（`refresh_tag_section` の形）と、展開済みのピンの下がすべて畳まれる。
+    ///
+    /// `slot` は [`PinnedFolderManager::reorder`] と同じく**取り除く前**の並びで数える
+    /// （前方への移動だけ index が 1 つずれる調整はここに閉じ込める）。
+    ///
+    /// 呼び出し先は `fixed_order` のノード（セクション見出し直下）を想定している。名前で並ぶ
+    /// 兄弟に使うと、次の `append_child` / `update_child` のソートで並びが戻る。
+    ///
+    /// `parent`/`child` が範囲外、`child` が `parent` の子でない、動かない `slot` なら `false`。
+    ///
+    /// [`PinnedFolderManager::reorder`]: crate::application::pinned_folder_manager::PinnedFolderManager::reorder
+    pub fn move_child(&mut self, parent: usize, child: usize, slot: usize) -> bool {
+        let Some(p) = self.nodes.get_mut(parent) else {
+            return false;
+        };
+        let Some(from) = p.children.iter().position(|&c| c == child) else {
+            return false;
+        };
+        let slot = slot.min(p.children.len());
+        if slot == from || slot == from + 1 {
+            return false;
+        }
+        let node = p.children.remove(from);
+        let to = if slot > from { slot - 1 } else { slot };
+        p.children.insert(to, node);
+        self.rebuild_visible();
+        true
+    }
+
     /// `parent` の子 `child` の表示元データを `item` へ差し替え、`parent` の子をソートし直して
     /// 表示位置を再配置する（ツリー差分更新の RENAMED 用 #549）。`child` の展開状態・ロード状態・
     /// 子ノードはそのまま保持する。可視リストを作り直す。`parent`/`child` が範囲外、または
@@ -1041,6 +1075,37 @@ mod tests {
         // 子でないハンドルや範囲外は false。
         assert!(!model.remove_child(root, kids[1]));
         assert!(!model.remove_child(root, 999));
+    }
+
+    /// `move_child` は並びだけを動かし、動かしたノードの**展開状態と子孫**を保つ（#1899）。
+    /// セクションごと作り直す形にすると、展開済みのピンの下がすべて畳まれる。
+    #[test]
+    fn move_child_reorders_while_keeping_expanded_subtree() {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        let root = model.root_nodes()[0];
+        model.set_node_expanded(root, true);
+        let kids = model.set_node_children_ordered(root, vec![dir("a"), dir("b"), dir("c")]);
+        // c を展開して子を持たせる（並べ替えで失われないことを見る）。
+        model.set_node_expanded(kids[2], true);
+        model.set_node_children(kids[2], vec![dir("c1")]);
+        assert_eq!(names(&model), vec!["root", "a", "b", "c", "c1"]);
+
+        // 後方へ: a を c の手前（slot=2）へ。取り除くと c は index 1 なので、`slot` をそのまま
+        // insert に渡すと b, c, a になる。
+        assert!(model.move_child(root, kids[0], 2));
+        assert_eq!(names(&model), vec!["root", "b", "a", "c", "c1"]);
+
+        // 前方へ: c を先頭（slot=0）へ。展開状態と子 c1 はそのまま付いてくる。
+        assert!(model.move_child(root, kids[2], 0));
+        assert_eq!(names(&model), vec!["root", "c", "c1", "b", "a"]);
+        assert!(model.data(1).unwrap().expanded);
+
+        // 動かない slot（自分の位置とその次）・子でないハンドル・範囲外は false。
+        assert!(!model.move_child(root, kids[2], 0));
+        assert!(!model.move_child(root, kids[2], 1));
+        assert!(!model.move_child(root, 999, 0));
+        assert!(!model.move_child(999, kids[0], 0));
+        assert_eq!(names(&model), vec!["root", "c", "c1", "b", "a"]);
     }
 
     #[test]
