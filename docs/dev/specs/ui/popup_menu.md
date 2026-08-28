@@ -44,7 +44,10 @@ null になり、そこで止まれる）。`act` は「後でやること」を
 > **門番**: `tests/popup_state_borrow_test.rs` が、(1) `.show_popup(` が `popup_host.rs` の外に
 > 現れないこと、(2) ポップアップを開く関数から**呼び出しを遡った推移閉包**に `WindowState` を
 > 参照で受け取る関数が無いこと、の 2 つを走査で固定している。関数 1 つを直しても呼び出し元が
-> 握っていれば借用は閉じないため、1 段だけの検査では足りない。
+> 握っていれば借用は閉じないため、1 段だけの検査では足りない。同じ族の別種——**ポップアップを
+> 介さず自窓へ `WM_COMMAND` / `WM_SIZE` を同期送信する形**（#1896）——は
+> `tests/self_send_reentrancy_test.rs` が同じ走査器（`tests/common/fn_scan.rs`）で見張る。
+> 詳細は [非同期メッセージフロー](../../architecture/async_message_flow.md) を参照。
 
 ### なぜ `HMENU` を残しているのか
 

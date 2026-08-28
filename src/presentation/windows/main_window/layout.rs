@@ -24,19 +24,16 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     match msg {
         WM_SIZE => {
-            unsafe {
-                MainWindowLayout::layout(
+            // 本体は [`LayoutController::apply_size`]。レイアウトを能動的に引き直したい側
+            // （ペイン数・タブ枚数の変更）は自窓へ `WM_SIZE` を送らず同じ関数を直に呼ぶ
+            // （#1896。送ると呼び出し元の `&mut WindowState` とここで作る借用が重なる）。
+            if !state_ptr.is_null() {
+                LayoutController::apply_size(
+                    unsafe { &mut *state_ptr },
                     hwnd,
-                    &mut *state_ptr,
                     (lparam.0 & 0xFFFF) as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i32,
                 );
-            }
-            if !state_ptr.is_null() {
-                let state = unsafe { &mut *state_ptr };
-                if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
-                    icons.update_state(&state.services);
-                }
             }
             Some(LRESULT(0))
         }

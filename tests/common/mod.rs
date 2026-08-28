@@ -19,6 +19,9 @@
 // 使われない側で `dead_code` になる。
 #![allow(dead_code)]
 
+/// `src/presentation` の関数を拾い、呼び出しを遡って閉包を作る走査器（#1725 / #1896）。
+pub mod fn_scan;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

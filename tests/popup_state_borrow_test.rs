@@ -15,6 +15,10 @@
 //!    関数が 1 つも無いこと。1 段だけ見る検査では、今回の事故そのもの（`show_encoding_menu` は
 //!    `&mut` を取らないが `open_menu` が握っている）を素通しする。
 //!
+//! 走査そのものは [`common::fn_scan`] にある。同じ形の検査が
+//! `tests/self_send_reentrancy_test.rs`（自窓への同期 `SendMessageW`, #1896）にもあり、複製すると
+//! 片方だけ直したときにもう片方が黙って緩む。
+//!
 //! # 閉包の終端と、そこに開いていた穴
 //!
 //! 遡りは `*mut WindowState` を受け取る関数で止める。`wnd_proc` の分配関数（`input::handle` /
@@ -40,11 +44,10 @@
 //! `DefWindowProc` がクラスカーソルを引く機会が無い。
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
 
-/// 検査対象。ポップアップも `wnd_proc` の分配もすべてこの下にある。
-const SCAN_DIR: &str = "src/presentation";
+mod common;
+
+use common::fn_scan::{all_functions, caller_closure, code_part, production_part, sources};
 
 /// `MenuBuilder::show_popup` を呼んでよい唯一の場所（合流点の実装そのもの）。
 const POPUP_OWNER: &str = "windows/window_state/popup_host.rs";
@@ -57,272 +60,6 @@ const POPUP_FUNNEL: &str = "components/menu_builder.rs";
 
 /// 開く直前にカーソルを矢印へ戻す関数（#1741）。
 const CURSOR_RESET: &str = "reset_cursor_to_arrow(";
-
-/// 借用を跨がせない対象。`*mut WindowState`（生ポインタ）は借用ではないので含めない。
-const BORROWED_STATE: [&str; 2] = ["&mut WindowState", "&WindowState"];
-
-fn scan_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SCAN_DIR)
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("検査対象のディレクトリを読めない") {
-        let path = entry.expect("ディレクトリ項目を読めない").path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
-
-fn sources() -> Vec<(String, String)> {
-    let dir = scan_dir();
-    let mut files = Vec::new();
-    collect_rs_files(&dir, &mut files);
-    assert!(
-        files.len() > 100,
-        "ソースが {} 件しか見つからない。検査対象のパスがずれている",
-        files.len()
-    );
-    files
-        .into_iter()
-        .map(|p| {
-            let name = p
-                .strip_prefix(&dir)
-                .expect("対象ディレクトリ配下でない")
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = fs::read_to_string(&p).expect("ソースを読めない");
-            (name, text)
-        })
-        .collect()
-}
-
-/// テストモジュールを落とした製品コード部分。テストは足場として `WindowState` を組み立てるので、
-/// 借用の規約はそこには効かない。
-fn production_part(text: &str) -> Vec<&str> {
-    let all: Vec<&str> = text.lines().collect();
-    let is_test_mod = |line: &str| {
-        let t = line.trim_start();
-        t.starts_with("mod ") || t.starts_with("pub mod ")
-    };
-    let cut = all
-        .windows(2)
-        .position(|w| w[0].trim_start().starts_with("#[cfg(test)]") && is_test_mod(w[1]));
-    match cut {
-        Some(i) => all[..i].to_vec(),
-        None => all,
-    }
-}
-
-/// 行からコメントを落とす。文書としての言及は禁じない。
-fn code_part(line: &str) -> &str {
-    match line.find("//") {
-        Some(i) => &line[..i],
-        None => line,
-    }
-}
-
-/// 走査で見つけた関数 1 つ。
-struct Func {
-    /// `SCAN_DIR` からの相対パス（区切りは `/`）。
-    file: String,
-    /// 直近の `impl` の型名（自由関数なら `None`）。呼び出しの `Type::name(` を解決するのに使う。
-    impl_ty: Option<String>,
-    name: String,
-    /// `fn` から本体の `{` までを 1 行に畳んだもの。
-    signature: String,
-    /// 本体（コメントを落とした行の連結）。
-    body: String,
-}
-
-impl Func {
-    /// この関数が呼んでいそうな名前。`Type::name(` / `module::name(` / `name(` を拾い、
-    /// 修飾子は解決のためにそのまま残す。
-    fn calls(&self) -> Vec<(Option<String>, String)> {
-        let bytes: Vec<char> = self.body.chars().collect();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            if !is_ident_start(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            let ident: String = bytes[start..i].iter().collect();
-            // 直前が `::` なら修飾子側なので、識別子としては次を待つ。
-            if start >= 2 && bytes[start - 1] == ':' && bytes[start - 2] == ':' {
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == ':' && bytes[i + 1] == ':' {
-                // `ident::next(` の形。修飾子付きの呼び出しとして拾い直す。
-                let mut j = i + 2;
-                let s2 = j;
-                while j < bytes.len() && is_ident_char(bytes[j]) {
-                    j += 1;
-                }
-                if j > s2 && bytes.get(j) == Some(&'(') {
-                    let callee: String = bytes[s2..j].iter().collect();
-                    out.push((Some(ident), callee));
-                }
-                continue;
-            }
-            if bytes.get(i) == Some(&'(') {
-                out.push((None, ident));
-            }
-        }
-        out
-    }
-}
-
-fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_'
-}
-
-fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-/// 関数宣言の行なら、インデント幅と関数名を返す。
-///
-/// `fn` の手前に置けるのは可視性・`unsafe` などの修飾だけ。`impl FnOnce(...)` のような型注記は
-/// 小文字の `fn ` を含まないので誤検出しない。
-fn parse_fn_decl(line: &str) -> Option<(usize, String)> {
-    let code = code_part(line);
-    let indent = code.len() - code.trim_start().len();
-    let t = code.trim_start();
-    let at = t.find("fn ")?;
-    let prefix = &t[..at];
-    let allowed = prefix.split_whitespace().all(|w| {
-        matches!(
-            w,
-            "pub" | "unsafe" | "async" | "const" | "extern" | "default" | "\"system\"" | "\"C\""
-        ) || w.starts_with("pub(")
-    });
-    if !allowed {
-        return None;
-    }
-    let rest = &t[at + 3..];
-    let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
-    let name = rest[..end].to_string();
-    if name.is_empty() {
-        return None;
-    }
-    Some((indent, name))
-}
-
-/// `impl` の行なら、対象の型名を返す（`impl<T> Trait for Type` は `Type`）。
-fn parse_impl_ty(line: &str) -> Option<String> {
-    let t = code_part(line).trim_start();
-    let rest = t.strip_prefix("impl")?;
-    if !rest.starts_with([' ', '<']) {
-        return None;
-    }
-    let head = rest.split('{').next()?.trim();
-    let target = match head.rsplit_once(" for ") {
-        Some((_, ty)) => ty,
-        None => head,
-    };
-    let target = target.trim().trim_start_matches('<');
-    let name: String = target
-        .chars()
-        .skip_while(|c| !is_ident_start(*c))
-        .take_while(|c| is_ident_char(*c))
-        .collect();
-    (!name.is_empty()).then_some(name)
-}
-
-/// 1 ファイルから関数を拾う。本体の終端は**同じインデントの `}`**（rustfmt 済みの前提）。
-fn functions_in(file: &str, lines: &[&str]) -> Vec<Func> {
-    let mut out = Vec::new();
-    let mut impl_ty: Option<String> = None;
-    let mut i = 0;
-    while i < lines.len() {
-        if let Some(ty) = parse_impl_ty(lines[i]) {
-            impl_ty = Some(ty);
-        }
-        let Some((indent, name)) = parse_fn_decl(lines[i]) else {
-            i += 1;
-            continue;
-        };
-        // シグネチャは本体の `{` までを畳む。
-        let mut signature = String::new();
-        let mut j = i;
-        loop {
-            let code = code_part(lines[j]).trim();
-            signature.push(' ');
-            signature.push_str(code);
-            if code.ends_with('{') {
-                break;
-            }
-            if code.ends_with(';') || j + 1 >= lines.len() {
-                // 本体を持たない宣言（trait のシグネチャ等）。
-                break;
-            }
-            j += 1;
-        }
-        // 本体は同じインデントの `}` まで。
-        let closing = " ".repeat(indent) + "}";
-        let mut body = String::new();
-        let mut k = j + 1;
-        while k < lines.len() && lines[k].trim_end() != closing {
-            body.push_str(code_part(lines[k]));
-            body.push('\n');
-            k += 1;
-        }
-        out.push(Func {
-            file: file.to_string(),
-            impl_ty: impl_ty.clone(),
-            name,
-            signature,
-            body,
-        });
-        i = j + 1;
-    }
-    out
-}
-
-/// 呼び出し `(qualifier, name)` が関数 `f` を指しうるか。
-///
-/// 修飾子は `Self` / 型名 / モジュール名の 3 通り。型名は `impl` の対象、モジュール名は
-/// ファイル名（`popup_host::open` → `popup_host.rs`）で照合する。修飾無しは同一ファイル。
-///
-/// モジュール名は**同名のファイルが複数あれば全部に当たる**（`drive_bar/event_handler.rs` と
-/// `home_view/event_handler.rs`）。閉包が実際より広くなる方向の誤差で、検査としては安全側
-/// ——広く取ったぶん余分に「借用を持たないこと」を求めるだけで、取りこぼしにはならない。
-fn call_matches(caller: &Func, qualifier: Option<&str>, name: &str, f: &Func) -> bool {
-    if f.name != name {
-        return false;
-    }
-    match qualifier {
-        None => f.file == caller.file,
-        Some("Self") => f.file == caller.file,
-        Some(q) if q.starts_with(|c: char| c.is_ascii_uppercase()) => {
-            f.impl_ty.as_deref() == Some(q)
-        }
-        Some(q) => {
-            let stem = f
-                .file
-                .rsplit('/')
-                .next()
-                .and_then(|n| n.strip_suffix(".rs"))
-                .unwrap_or_default();
-            let parent = f.file.rsplit('/').nth(1).unwrap_or_default();
-            stem == q || (stem == "mod" && parent == q)
-        }
-    }
-}
-
-fn all_functions() -> Vec<Func> {
-    sources()
-        .iter()
-        .flat_map(|(name, text)| functions_in(name, &production_part(text)))
-        .collect()
-}
 
 /// 合流点を素通りして直に開けるようになると、この検査の残り半分（借用の推移閉包）が
 /// 起点を見失う。`show_popup` の可視性は `pub(crate)` なので、型では止められない。
@@ -434,46 +171,22 @@ fn nothing_holds_window_state_across_a_popup() {
     let funcs = all_functions();
 
     // 起点: 合流点を呼んでいる関数（合流点の実装そのものは除く）。
-    let mut opener: BTreeSet<usize> = funcs
+    let seeds: BTreeSet<usize> = funcs
         .iter()
         .enumerate()
         .filter(|(_, f)| f.file != POPUP_OWNER && POPUP_ENTRIES.iter().any(|e| f.body.contains(e)))
         .map(|(i, _)| i)
         .collect();
     assert!(
-        opener.len() >= 8,
+        seeds.len() >= 8,
         "ポップアップを開く関数が {} 件しか見つからない。走査が壊れている",
-        opener.len()
+        seeds.len()
     );
 
-    // 呼び出しを遡って閉じる。`*mut WindowState` を受け取る関数（`wnd_proc` の分配）は
-    // 借用を引数に持たないので、そこで止める。
-    loop {
-        let mut added = false;
-        for (i, caller) in funcs.iter().enumerate() {
-            if opener.contains(&i) || caller.signature.contains("*mut WindowState") {
-                continue;
-            }
-            let calls = caller.calls();
-            let hits = calls.iter().any(|(q, n)| {
-                opener
-                    .iter()
-                    .any(|&j| call_matches(caller, q.as_deref(), n, &funcs[j]))
-            });
-            if hits {
-                opener.insert(i);
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-
-    let offenders: Vec<String> = opener
+    let offenders: Vec<String> = caller_closure(&funcs, seeds)
         .iter()
         .map(|&i| &funcs[i])
-        .filter(|f| BORROWED_STATE.iter().any(|s| f.signature.contains(s)))
+        .filter(|f| f.borrows_state())
         .map(|f| format!("{}: {}", f.file, f.signature.trim()))
         .collect();
 

@@ -335,8 +335,46 @@ impl LayoutController {
         }
     }
 
+    /// `WM_SIZE` の受け側の本体。指定サイズでレイアウトを引き直し、クラウド状態アイコン
+    /// （#1105）をステータスバーの新しい幅へ追随させる。
+    ///
+    /// **`wnd_proc` の `WM_SIZE` 腕と、レイアウトを能動的に引き直したい呼び出し元が、同じ
+    /// ここを呼ぶ**（#1896）。呼び出し元は既に `&mut WindowState` を持っているので、自窓へ
+    /// `WM_SIZE` を同期送信すると受け側が `GWLP_USERDATA` からもう 1 本の `&mut WindowState`
+    /// を作り、排他参照が重なる。`WM_SIZE` を扱うのは `main_window/layout.rs` の 1 腕だけで
+    /// `DefWindowProc` へも落ちないため、直呼びと送信は等価。
+    pub fn apply_size(state: &mut WindowState, window: HWND, width: i32, height: i32) {
+        // SAFETY: `MainWindowLayout::layout` は Win32 の配置 API を呼ぶため unsafe。UI スレッド
+        // から呼ばれ、`window` はメインウィンドウ。
+        unsafe {
+            crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                window, state, width, height,
+            );
+        }
+        if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+            icons.update_state(&state.services);
+        }
+    }
+
+    /// クライアント領域の実寸で [`Self::apply_size`] を呼ぶ。
+    ///
+    /// サイズ変更を伴わない構成変更（ペイン数・タブ枚数）の後に、`WM_SIZE` を待たずレイアウト
+    /// を引き直したい呼び出し元のための入口（#1896）。
+    pub fn relayout(state: &mut WindowState, window: HWND) {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+        }
+        Self::apply_size(
+            state,
+            window,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
+    }
+
     /// 単一 ⇄ 2 ペイン表示を切り替え（[`IDM_VIEW_SINGLE_PANE`] / [`IDM_VIEW_DUAL_PANE`]）。
-    /// レイアウト再計算のため `WM_SIZE` を自己送出し、再描画する。単一化時は（ツリーに
+    /// レイアウトを [`Self::relayout`] で引き直し、再描画する。単一化時は（ツリーに
     /// フォーカスが無ければ）左ペインのリストへフォーカスを戻す。
     ///
     /// **入口はコマンド 2 つと「もう一方のペインで開く」（#1496）。** かつては `ViewHandler` の
@@ -349,21 +387,10 @@ impl LayoutController {
         use crate::presentation::windows::window_state::PaneLifecycleController;
         use windows::Win32::Foundation::TRUE;
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-        use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
 
         PaneLifecycleController::set_dual_mode(state, dual, window);
-        let mut rect = RECT::default();
+        Self::relayout(state, window);
         unsafe {
-            let _ = GetClientRect(window, &mut rect);
-            let _ = SendMessageW(
-                window,
-                WM_SIZE,
-                Some(WPARAM(0)),
-                Some(LPARAM(
-                    (((rect.bottom - rect.top) as isize) << 16)
-                        | ((rect.right - rect.left) as isize),
-                )),
-            );
             let _ = InvalidateRect(Some(window), None, TRUE.into());
         }
         if !dual
