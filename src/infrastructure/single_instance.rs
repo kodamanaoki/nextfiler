@@ -171,6 +171,35 @@ fn is_non_physical_arg(path: &Path) -> bool {
             .is_some_and(VirtualPath::is_shell_parsing_name)
 }
 
+/// 引数の前後の空白を落とす。**落とした結果が「ローカルの物理パスではない」形になるときだけ**
+/// （#1894）。
+///
+/// 引用の仕方によっては空白が引数の中へ残る（`app.exe " https://host/x"` を
+/// `CommandLineToArgvW` に食わせると `" https://host/x"` がそのまま 1 引数になる——2026-08-29 に
+/// 実測）。残ったままだと [`is_pseudo_root_path`] が `" https"` の先頭を英字でないと読んで偽を
+/// 返し、URL が [`needs_full_qualification`] を通って `GetFullPathNameW` へ落ちる。結果は
+/// `C:\<cwd>\ https:\host\x` という**実在しないローカルパス**で、利用者には「見つかりません」
+/// として届く（`shell:Desktop` が同じ穴に落ちていた PR#1083 レビュー P2 と同型）。
+///
+/// **一律には落とさない。** [`repair_shell_quoted_paths`] が明文で置いている契約——先頭の空白は
+/// ファイル名の一部であり、落とすと `" foo\"` が `foo\` になって別の場所が開く（PR#1642
+/// レビュー）——を壊すため。落とすかどうかを [`is_non_physical_arg`] で決めると、物理パスは
+/// 一切触らないまま URL とシェルパース名だけが救われ、判定の規則も 1 つのまま保てる。
+///
+/// アドレスバー / 移動先ダイアログ側（`trim_location_input`）が一律に落とすのとは意図的に違う。
+/// あちらは人が打つ・貼る文字列を受ける入口で、ここはシェルが渡す引数を受ける入口。
+fn trim_non_physical_arg(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let trimmed = s.trim();
+    if trimmed.len() != s.len() && is_non_physical_arg(Path::new(trimmed)) {
+        PathBuf::from(trimmed)
+    } else {
+        path
+    }
+}
+
 /// [`absolutize_arg`] が `GetFullPathNameW` へ渡すべきパスか。
 ///
 /// [`Path::is_absolute`] は Windows では「プレフィックス + ルートを持つ（＝完全修飾）」の意味なので、
@@ -311,7 +340,10 @@ pub fn command_from_args() -> IpcCommand {
 ///
 /// 1. [`repair_shell_quoted_paths`] — 引用符に食われたパス区切りと引数の境界を戻す。
 ///    **1 引数が複数へ割れうる**ので、後段の 1 対 1 変換より前に置く。
-/// 2. [`absolutize_arg`] — 完全修飾パスへ揃える（自プロセスで起動する場合も、第 1 インスタンスへ
+/// 2. [`trim_non_physical_arg`] — URL / シェルパース名に付いた前後の空白を落とす。割り直しの
+///    **後**（断片ごとに判定する）、絶対化の**前**（空白が残ったままだと URL が
+///    `GetFullPathNameW` へ落ちる）。
+/// 3. [`absolutize_arg`] — 完全修飾パスへ揃える（自プロセスで起動する場合も、第 1 インスタンスへ
 ///    転送する場合も、送り側のこの時点で解決しておく必要がある）。
 ///
 /// argv の入口をこの 1 本に閉じてあるのは、**片方だけ通す経路を作らせない**ため。
@@ -322,6 +354,7 @@ where
     args.into_iter()
         .map(PathBuf::from)
         .flat_map(repair_shell_quoted_paths)
+        .map(trim_non_physical_arg)
         .map(absolutize_arg)
         .collect()
 }
@@ -794,6 +827,56 @@ mod tests {
     fn absolute_and_unc_are_unchanged() {
         for p in [r"C:\Windows\notepad.exe", r"\\server\share\f.txt"] {
             assert_eq!(absolutize_arg(PathBuf::from(p)), PathBuf::from(p));
+        }
+    }
+
+    /// **前後に空白の付いた URL / シェルパース名が argv から開ける**こと（#1894）。
+    ///
+    /// 空白が残ったままだと [`is_pseudo_root_path`] が偽を返し、URL が
+    /// [`needs_full_qualification`] を通って `GetFullPathNameW` へ落ちて
+    /// `C:\<cwd>\ https:\host\x` という実在しないローカルパスに化ける。**空白が argv に載ること
+    /// 自体**を本物の `CommandLineToArgvW` で先に確かめてから測る（引数の整形で落ちる送り手が
+    /// あるため、送り手側の実測を argv 側の実測の代用にはしない）。
+    #[test]
+    fn a_url_padded_with_whitespace_survives_argv() {
+        // 到達性。引用符で囲めば先頭の空白は分割を生き残り、1 引数の一部として届く。
+        assert_eq!(
+            tokenize_command_line("app.exe \" https://www.dropbox.com/login\""),
+            vec![std::ffi::OsString::from(" https://www.dropbox.com/login")],
+            "先頭の空白が argv に載らないなら、この経路の穴は到達不能ということになる"
+        );
+
+        // 落とした結果が URL / 疑似ルート / シェルパース名になるものは落とす。絶対化は通らず、
+        // 綴りがそのまま `VirtualPath::from_string` へ届く。
+        for (command_line, expected) in [
+            (
+                "app.exe \" https://www.dropbox.com/login\"",
+                "https://www.dropbox.com/login",
+            ),
+            (
+                "app.exe \"https://example.com/docs \"",
+                "https://example.com/docs",
+            ),
+            ("app.exe \" home://\"", "home://"),
+            ("app.exe \"\tcloud://\t\"", "cloud://"),
+            ("app.exe \" gdrive://root\"", "gdrive://root"),
+            ("app.exe \" shell:Desktop\"", "shell:Desktop"),
+        ] {
+            assert_eq!(
+                paths_from_command_line(command_line),
+                vec![PathBuf::from(expected)],
+                "空白を落として綴りごと届けること: {command_line}"
+            );
+        }
+
+        // **物理パスには触らない。** 先頭の空白はファイル名の一部という
+        // [`repair_shell_quoted_paths`] の契約（PR#1642 レビュー）をここで壊さない。
+        for p in [" foo\\", " report.txt", r"C:\dir\ foo", " C:\\dir"] {
+            assert_eq!(
+                trim_non_physical_arg(PathBuf::from(p)),
+                PathBuf::from(p),
+                "物理パスの空白は落とさないこと: {p:?}"
+            );
         }
     }
 
