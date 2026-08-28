@@ -105,7 +105,9 @@ impl KeyboardHandler {
         }
 
         if let Some(raw_path) = path_to_navigate {
-            let path_str = Self::normalize_address_input(&raw_path);
+            // エイリアス判定に渡す値と、場所として解決する値を分ける（#1894）。前者は**未整形**で、
+            // 空白を落とすのは後者だけ。理由は [`Self::address_bar_inputs`]。
+            let (alias_candidate, path_str) = Self::address_bar_inputs(&raw_path);
 
             // ユーザー定義コマンドのエイリアスを打鍵即実行する（#1538。TC の Alias 相当）。
             // 判定は `user_entries::address_input_command` の 1 か所に置き、ここは「そう言われたら
@@ -121,7 +123,7 @@ impl KeyboardHandler {
             let alias = if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit {
                 use crate::presentation::command_registry::user_entries;
                 use crate::presentation::windows::window_state::UserCommandController;
-                user_entries::address_input_command(&path_str, || {
+                user_entries::address_input_command(&alias_candidate, || {
                     UserCommandController::config(state)
                 })
                 .map(|entry| entry.alias)
@@ -527,6 +529,36 @@ impl KeyboardHandler {
         }
     }
 
+    /// 入力を「場所」として解釈する前に、前後の空白（タブ・全角空白を含む）を落とす（#1894）。
+    ///
+    /// URL をコピー＆ペーストすると先頭へ空白が入ることがある（チャット・メール・引用符付きの
+    /// 本文）。空白が残ったままだと「URL の形か」の判定（[`url_scheme`]）が
+    /// `" https"` の先頭を英字でないと読んで **`None`** を返し、絶対 URL が現在地の子の名前として
+    /// `join` される（#1892 のゲートを素通りする）。落ちる先は「無効なファイル名です」——
+    /// **入力が URL だったことに一言も触れないエラー**で、#1892 と症状まで同じになる。弾く側だけ
+    /// でなく `home://` のような**対応している疑似ルート**も同じ穴に落ちる。
+    ///
+    /// **エイリアスの打鍵即実行（#1538）の判定より後に当てること。** あの門は渡された文字列を
+    /// 整えない規約で、その手前で空白を落とすと `np ` が語形に入り、**外部プロセス起動の分岐が
+    /// 空白の有無で広がる**。門が見るのは未整形の正規化結果、場所として解決するのは整形後、と
+    /// 段を分ける。
+    ///
+    /// 代わりに [`url_scheme`] を空白耐性にするのは採らない。あれは「URL の形か」の
+    /// **domain の唯一の規則**（#1302）で、緩めるとアドレスバーの正規化・疑似ルート判定・
+    /// 未対応スキーム判定の意味が同時に変わる。
+    ///
+    /// 引き換えに、**先頭または末尾に空白を持つ名前**（`" foo"`）は相対名としては入力できなく
+    /// なる。絶対パス（`C:\dir\ foo`）の空白は文字列の途中なので落ちず、そちらから到達できる。
+    fn trim_location_input(raw: &str) -> &str {
+        raw.trim()
+    }
+
+    /// 単独のドライブレター（`C` / `c:`）を `C:\` へ補完する。それ以外は入力をそのまま返す。
+    ///
+    /// **戻り値は `trim` しない。** 長さを測る前に `trim` するのは「`c:` の前後に空白があっても
+    /// 補完する」ためで、補完しなかった入力まで整えると、アドレスバーのエイリアス判定
+    /// （#1538）が見る集合が呼び出し側の正規化と食い違う。場所として解釈する段の空白落としは
+    /// [`Self::trim_location_input`] が呼び出し側で行う（#1894）。
     fn normalize_drive_letter_input(input: &str) -> String {
         let trimmed = input.trim();
         // "C" または "c" -> "C:\"
@@ -567,6 +599,35 @@ impl KeyboardHandler {
             return format!("{}{}", prefix, trim_url_body_trailing_slashes(prefix, body));
         }
         Self::normalize_drive_letter_input(raw.trim_end_matches('/'))
+    }
+
+    /// アドレスバーで確定した生入力を、**エイリアス判定に渡す値**と**場所として解決する値**へ
+    /// 分ける（`(語形の判定に渡す値, 場所として解決する値)`、#1894）。
+    ///
+    /// 前者は前後の空白を落とさない。落とすと `np ` が語形に入り、**外部プロセス起動の分岐
+    /// （#1538）が空白の有無で広がる**——あの門は渡された文字列を整えない規約で、呼び出し側の
+    /// 正規化と「対象外」の集合が一致していることに拠っている。後者は
+    /// [`Self::trim_location_input`] を通す。落とさないと `scheme_prefix_end` がスキームを
+    /// 見つけられず、`" home://"` がスキーム用の分岐を通らずに `" home:"` へ化ける。
+    ///
+    /// **順序ではなく戻り値で分ける**のがこの関数の役目。文の並びに委ねると、判定を正規化の
+    /// どちら側へ置いたかは `WindowState` を要する `handle_return_key` の中にしか現れず、
+    /// テストから測れない（#1538 は対照ビルドを実機で走らせて確かめている）。
+    fn address_bar_inputs(raw: &str) -> (String, String) {
+        (
+            Self::normalize_address_input(raw),
+            Self::normalize_address_input(Self::trim_location_input(raw)),
+        )
+    }
+
+    /// 移動先（Goto）ダイアログの入力を、解決へ渡す前に正規化する。
+    ///
+    /// 前後の空白を落とし（[`Self::trim_location_input`]、#1894）、単独のドライブレターを補完する。
+    /// アドレスバー（[`Self::normalize_address_input`]）と違って末尾スラッシュは削らない——
+    /// こちらは相対名の `join`（[`Self::is_relative_name_input`]）を持つ入口で、`/` 単独のような
+    /// 綴りの意味が変わるため、空白の扱いだけを揃える。
+    fn normalize_goto_input(raw: &str) -> String {
+        Self::normalize_drive_letter_input(Self::trim_location_input(raw))
     }
 
     /// 移動先（Goto）ダイアログの入力を、**現在地の子の名前**として `join` してよいか（#1892）。
@@ -629,7 +690,7 @@ impl KeyboardHandler {
                 None
             })
         {
-            let target_path = Self::normalize_drive_letter_input(&raw_path);
+            let target_path = Self::normalize_goto_input(&raw_path);
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if target_path.starts_with(r"\\") || target_path.starts_with("//") {
@@ -1858,5 +1919,151 @@ mod tests {
                 "`is_relative()` 単独では URL と相対名を区別できない（ゲートが要る根拠）: {input}"
             );
         }
+    }
+
+    /// 移動先（Goto）ダイアログで、**前後に空白の付いた URL** が #1892 のゲートを素通りしない
+    /// こと（#1894）。
+    ///
+    /// 順序は本番（`open_goto_dialog`）と同じ「正規化 → 判定」で測る。`normalize_goto_input` が
+    /// 空白を落とさないと `url_scheme(" https://…")` が `None` を返し、絶対 URL が現在地の子の
+    /// 名前として `join` される——落ちる先は「無効なファイル名です」で、入力が URL だったことに
+    /// 触れない。
+    #[test]
+    fn a_url_padded_with_whitespace_is_not_a_relative_child_name() {
+        let goto = |raw: &str| KeyboardHandler::normalize_goto_input(raw);
+
+        // 空白・タブ・全角空白のどれで囲まれても URL は URL（`str::trim` はいずれも落とす）。
+        for raw in [
+            " https://www.dropbox.com/login",
+            "https://www.dropbox.com/login ",
+            "  https://www.dropbox.com/login  ",
+            "\thttps://www.dropbox.com/login\t",
+            "　https://www.dropbox.com/login　",
+        ] {
+            let normalized = goto(raw);
+            assert_eq!(
+                normalized, "https://www.dropbox.com/login",
+                "エラー文言に空白が載らないよう綴りごと揃えること: {raw:?}"
+            );
+            assert!(
+                !KeyboardHandler::is_relative_name_input(&normalized),
+                "空白の付いた URL を子の名前として `join` しないこと: {raw:?}"
+            );
+        }
+
+        // 疑似ルートも同じ穴に落ちていた——**対応している場所なのに**開けなかった側。
+        for raw in [" home://", "home:// ", "　cloud://", "\tdrives://"] {
+            let normalized = goto(raw);
+            assert!(
+                crate::domain::virtual_path::is_pseudo_root_path(std::path::Path::new(&normalized)),
+                "疑似ルートとして扱われる綴りへ揃えること: {raw:?} -> {normalized:?}"
+            );
+            assert!(
+                !KeyboardHandler::is_relative_name_input(&normalized),
+                "疑似ルートを子の名前として `join` しないこと: {raw:?}"
+            );
+        }
+
+        // 絶対パスも同型の穴だった。先頭に空白があると `is_relative()` が真を返す。
+        for raw in [r"  C:\Users", r" \\srv\share"] {
+            assert!(
+                std::path::Path::new(raw).is_relative(),
+                "空白付きの絶対パスは `is_relative()` が真になる（穴の根拠）: {raw:?}"
+            );
+            assert!(
+                !KeyboardHandler::is_relative_name_input(&goto(raw)),
+                "空白付きの絶対パスを子の名前として `join` しないこと: {raw:?}"
+            );
+        }
+
+        // 空白を落としても相対名の `join` は残る（この分岐の本来の目的）。名前の**途中**の空白は
+        // 落ちない。
+        for raw in ["docs", "..", " my folder ", "sub/dir"] {
+            assert!(
+                KeyboardHandler::is_relative_name_input(&goto(raw)),
+                "相対名は現在地からの `join` を続けること: {raw:?}"
+            );
+        }
+        assert_eq!(goto(" my folder "), "my folder");
+
+        // ドライブレター補完は空白の有無に関わらず効く（従来どおり）。
+        assert_eq!(goto(" c "), "C:\\");
+        assert_eq!(goto(" c: "), "C:\\");
+    }
+
+    /// アドレスバーでも同じ入力が壊れないこと（#1894）。
+    ///
+    /// Goto の「`join` される」とは**壊れ方が違う**。先頭に空白があると `scheme_prefix_end` が
+    /// スキームを見つけられず、スキーム用の分岐（ボディからだけ末尾 `/` を削る）を通らずに
+    /// `raw.trim_end_matches('/')` へ落ちる——`" home://"` が `" home:"` になり、綴りそのものが
+    /// 失われる。
+    #[test]
+    fn address_bar_keeps_the_scheme_of_a_url_padded_with_whitespace() {
+        // 本番（`handle_return_key`）が場所の解決に使うのは `address_bar_inputs` の 2 番目。
+        let located = |raw: &str| KeyboardHandler::address_bar_inputs(raw).1;
+
+        assert_eq!(located(" home://"), "home://");
+        assert_eq!(located("  cloud://  "), "cloud://");
+        assert_eq!(located(" box://0:Box/"), "box://0:Box");
+        assert_eq!(
+            located(" https://www.dropbox.com/login "),
+            "https://www.dropbox.com/login"
+        );
+        // 空白を落とさないとスキームの分岐へ入れず、末尾 `//` まで削られる（穴の実測）。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input(" home://"),
+            " home:",
+            "整えない側の壊れ方（この行が変わったら上の期待値も見直す）"
+        );
+
+        // 空白は落とすが、`archive://` の階層境界 `!/` は従来どおり守られる。
+        assert_eq!(
+            located(" archive:///C:/work/src.zip!/ "),
+            "archive:///C:/work/src.zip!/"
+        );
+    }
+
+    /// 空白落としは**エイリアスの打鍵即実行（#1538）より後**に当たること。
+    ///
+    /// 判定が見るのは `address_bar_inputs` の 1 番目＝**未整形**の正規化結果。ここへ空白落としを
+    /// 足すと `np ` が語形に入り、**外部プロセス起動の分岐が空白の有無で広がる**。
+    #[test]
+    fn trimming_a_location_does_not_widen_the_alias_gate() {
+        use crate::domain::config::{AppConfig, UserCommandConfig};
+        use crate::presentation::command_registry::user_entries;
+
+        let config = || AppConfig {
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("メモ".to_string()),
+                alias: Some("np".to_string()),
+                program: Some("notepad.exe".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        // 門が見る値は本番（`handle_return_key`）と同じ `address_bar_inputs` の 1 番目。
+        let typed = |raw: &str| {
+            user_entries::address_input_command(&KeyboardHandler::address_bar_inputs(raw).0, config)
+                .map(|e| e.alias)
+        };
+
+        assert_eq!(typed("np"), Some("np".to_string()));
+        for raw in ["np ", " np", "  np  ", "\tnp", "　np"] {
+            assert_eq!(
+                typed(raw),
+                None,
+                "空白付きは語ではなくパスとして扱うこと（空白落としを門の手前へ動かすと落ちる）: {raw:?}"
+            );
+        }
+        // 場所として解決する側（2 番目）は空白を落とすので語形に入る＝**2 つを分けていること
+        // だけ**が門を守っている。片方に寄せるとこの assert のどちらかが落ちる。
+        assert_eq!(
+            user_entries::address_input_command(
+                &KeyboardHandler::address_bar_inputs("  np  ").1,
+                config,
+            )
+            .map(|e| e.alias),
+            Some("np".to_string())
+        );
     }
 }
