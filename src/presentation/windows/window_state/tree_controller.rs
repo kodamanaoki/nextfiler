@@ -4201,7 +4201,10 @@ mod tests {
                 .item_map
                 .insert(h, VirtualPath::from_string(path));
         }
-        state.ui.tree_view_state.bump_population_generation(roots[0]);
+        state
+            .ui
+            .tree_view_state
+            .bump_population_generation(roots[0]);
 
         // ピン `a` と**同じフォルダー**を実階層にも置く（構造判定を測るための 1 行）。
         let real = expand_and_load(&mut state, roots[1], vec![dir_item("C:\\pin\\a")]);
@@ -4228,7 +4231,9 @@ mod tests {
     }
 
     /// ピン一覧（正規 URL）の末尾セグメント。`mgr` の並びを読みやすくするだけ。
-    fn pin_order(mgr: &crate::application::pinned_folder_manager::PinnedFolderManager) -> Vec<String> {
+    fn pin_order(
+        mgr: &crate::application::pinned_folder_manager::PinnedFolderManager,
+    ) -> Vec<String> {
         mgr.to_vec()
             .iter()
             .map(|u| u.rsplit('/').next().unwrap_or(u).to_string())
@@ -4385,8 +4390,10 @@ mod tests {
             .select_node(pins[0]);
         FileOperationController::arm_pinned_drag(&mut state, view);
 
+        // 挿入線の期待値＝`(挿入線を描く表示 index, 行の下辺か)`。
+        type Insertion = Option<(usize, bool)>;
         // (y, 期待する挿入線, 説明)。可視行は `0:見出し 1:c 2:a 3:b 4:C:\pin 5:C:\pin\a`。
-        let cases: &[(i32, Option<(usize, bool)>, &str)] = &[
+        let cases: &[(i32, Insertion, &str)] = &[
             (4, Some((2, false)), "ピン行の上半分"),
             (5, Some((2, true)), "ピン行の下半分"),
             (1, None, "セクション見出しはピンではない"),
