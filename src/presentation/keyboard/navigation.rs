@@ -569,6 +569,24 @@ impl KeyboardHandler {
         Self::normalize_drive_letter_input(raw.trim_end_matches('/'))
     }
 
+    /// 移動先（Goto）ダイアログの入力を、**現在地の子の名前**として `join` してよいか（#1892）。
+    ///
+    /// `Path::is_relative()` だけで決めてはいけない。Windows のそれは「ドライブレターでも
+    /// UNC でもない」しか言っておらず、**`https://www.dropbox.com/login` のようなスキーム付き
+    /// URL も相対と答える**。それを子の名前として `join` すると、絶対 URL が現在地の下の
+    /// 項目名になり（`…/home/folder1/https%3A%2F%2F…`）、現在地の FS が「見つかりません」を
+    /// 返す——**入力が URL だったことに一言も触れないエラー**で、綴りを直しても直らない。
+    ///
+    /// 「URL の形か」の規則は domain の [`url_scheme`] が唯一持つ（#1302）ので、そこへ寄せて
+    /// 除く。除いた入力は `Physical` のままルーターへ渡り、`UnsupportedUrl` /
+    /// `UnsupportedScheme`（＝アドレスバー・argv と同じ答え）で止まる。
+    ///
+    /// 相対名の `join` そのものは残す——`..` や子フォルダー名の直接入力がこの分岐の本来の
+    /// 目的で、共有リンク配下でそれを拒む #1808 のガードもこの内側にある。
+    fn is_relative_name_input(input: &str) -> bool {
+        PathBuf::from(input).is_relative() && url_scheme(input).is_none()
+    }
+
     /// 入力が `scheme://` 形式なら、`://` の直後（ボディ開始）のバイト位置を返す。
     ///
     /// 「URL の形か」の判定そのものは domain の [`url_scheme`] が唯一の規則を持つ（#1302）。
@@ -757,34 +775,31 @@ impl KeyboardHandler {
                     );
                     if let Some(vp) = cloud_resolved {
                         vp
+                    } else if Self::is_relative_name_input(&target_path) {
+                        let name = target_path.clone();
+                        let joined = state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .navigator
+                            .get_current_path()
+                            .join(&name);
+                        // 配下を持たない場所（不透明な共有リンク、#1808）へは名前で子を
+                        // 作れない。素通しすると「別の共有 URL」ができ、FS がそれを
+                        // `/shares/{id}` として解決しにいく——利用者には綴りを直しても
+                        // 直らない失敗として届く。ここで名指しして止める。
+                        let Some(joined) = joined else {
+                            NavigationController::show_navigation_error(
+                                state,
+                                window,
+                                &crate::domain::error::AppError::SharingLinkHasNoChildren(name),
+                            );
+                            // エラーで止めた後はペインへフォーカスを戻す（上の UNC の
+                            // 「共有名なし」と同じ形）。
+                            LayoutController::restore_active_pane_focus(state);
+                            return Some(LRESULT(0));
+                        };
+                        joined
                     } else {
-                        let path_buf = PathBuf::from(&target_path);
-                        if path_buf.is_relative() {
-                            let name = path_buf.to_string_lossy().into_owned();
-                            let joined = state.ui.pane_manager.panes[active_idx]
-                                .active_tab()
-                                .navigator
-                                .get_current_path()
-                                .join(&name);
-                            // 配下を持たない場所（不透明な共有リンク、#1808）へは名前で子を
-                            // 作れない。素通しすると「別の共有 URL」ができ、FS がそれを
-                            // `/shares/{id}` として解決しにいく——利用者には綴りを直しても
-                            // 直らない失敗として届く。ここで名指しして止める。
-                            let Some(joined) = joined else {
-                                NavigationController::show_navigation_error(
-                                    state,
-                                    window,
-                                    &crate::domain::error::AppError::SharingLinkHasNoChildren(name),
-                                );
-                                // エラーで止めた後はペインへフォーカスを戻す（上の UNC の
-                                // 「共有名なし」と同じ形）。
-                                LayoutController::restore_active_pane_focus(state);
-                                return Some(LRESULT(0));
-                            };
-                            joined
-                        } else {
-                            candidate
-                        }
+                        candidate
                     }
                 } else {
                     candidate
@@ -1761,5 +1776,87 @@ mod tests {
         assert_eq!(typed(" n"), None);
         // 2 文字以上は補完の対象外なのでエイリアスとして通る。
         assert_eq!(typed("np"), Some("np".to_string()));
+    }
+
+    /// 移動先（Goto）ダイアログで**現在地の子の名前として `join` してよい入力**の線引き
+    /// （#1892）。
+    ///
+    /// スキーム付き URL を相対名と読むと、絶対 URL が現在地の下の項目名になり
+    /// （`…/home/folder1/https%3A%2F%2F…`）、現在地の FS が「見つかりません」を返す。
+    /// アドレスバー・argv は同じ入力を「この URL は開けません」で止めるので、**入口によって
+    /// 答えが違う**という形で表に出た。
+    #[test]
+    fn a_scheme_url_is_not_a_relative_child_name() {
+        // 相対名。`..` と子フォルダー名の直接入力がこの分岐の本来の目的で、ここは残す。
+        for input in ["docs", "..", r"sub\dir", "sub/dir", "my folder", "."] {
+            assert!(
+                KeyboardHandler::is_relative_name_input(input),
+                "相対名は現在地からの `join` を続けること: {input}"
+            );
+        }
+
+        // スキーム付き URL。`from_string` がどれも `Physical` へ落とす＝この分岐に届く綴りで、
+        // 落ちる先はルーターの未対応判定（`UnsupportedUrl` / `UnsupportedScheme`）になる。
+        for input in [
+            "https://www.dropbox.com/login",
+            // `/scl/` の下でも `fi` / `fo` 以外は共有リンクではない（Paper など）。
+            "https://www.dropbox.com/scl/pr/abc123/paper",
+            "https://example.com/docs",
+            "foo://bar",
+            "ms-excel://ofe/open",
+        ] {
+            assert!(
+                !KeyboardHandler::is_relative_name_input(input),
+                "スキーム付き URL を子の名前として `join` しないこと: {input}"
+            );
+            assert!(
+                matches!(
+                    crate::domain::virtual_path::VirtualPath::from_string(input),
+                    crate::domain::virtual_path::VirtualPath::Physical(_)
+                ),
+                "`Physical` のままルーターの未対応判定へ届く綴りであること: {input}"
+            );
+        }
+
+        // 疑似ルート（`home://` / `cloud://` …）も `Physical` に載るスキーム付き URL なので、
+        // 同じ穴に落ちていた——**対応している場所なのに**現在地の下の項目名として `join` され、
+        // そこへは行けなかった。切り方を `url_scheme` へ寄せると、こちらはルーターの疑似ルート
+        // プロバイダーへ届いて実際に開く側へ回る。
+        for input in [
+            "home://",
+            "cloud://",
+            "drives://",
+            "pinned://",
+            "onedrive-root://",
+        ] {
+            assert!(
+                !KeyboardHandler::is_relative_name_input(input),
+                "疑似ルートを子の名前として `join` しないこと: {input}"
+            );
+            assert!(
+                crate::domain::virtual_path::is_pseudo_root_path(std::path::Path::new(input)),
+                "疑似ルートとして扱われる綴りであること: {input}"
+            );
+        }
+
+        // 絶対パス。従来どおり `join` しない側。二重スラッシュのドライブレター（`C://Windows`）
+        // は `url_scheme` が 1 文字スキームを除くので URL ではなく、絶対パスとしてここに並ぶ。
+        for input in [r"C:\Users", r"\\srv\share", "C://Windows"] {
+            assert!(
+                !KeyboardHandler::is_relative_name_input(input),
+                "絶対パスは `join` しないこと: {input}"
+            );
+        }
+
+        // 上の URL 行が**何を防いでいるか**の実測。`Path::is_relative()` は Windows では
+        // 「ドライブレターでも UNC でもない」しか言わないので、スキーム付き URL に **true** を
+        // 返す。`url_scheme` のゲートを外すとこの真値がそのまま `join` へ流れる——つまり
+        // ゲートを消せば上の URL 行が落ちる。
+        for input in ["https://www.dropbox.com/login", "foo://bar", "home://"] {
+            assert!(
+                std::path::Path::new(input).is_relative(),
+                "`is_relative()` 単独では URL と相対名を区別できない（ゲートが要る根拠）: {input}"
+            );
+        }
     }
 }
