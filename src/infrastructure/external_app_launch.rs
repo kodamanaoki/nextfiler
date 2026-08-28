@@ -1,9 +1,19 @@
-//! 登録済みのビューアーアプリでファイルを開く（#855）。
+//! 設定に登録した外部アプリでファイルを開く（#855 ビューアー / #1490 エディター）。
 //!
 //! 対象は「関連付けの既定アプリ」（`X` = [`ShellActionFileSystem::execute`]）でも「edit 動詞」
-//! （`E`）でもなく、**利用者が設定に登録した閲覧専用アプリ**。設定は
-//! [`AppConfig::viewer_command`](crate::domain::config::AppConfig::viewer_command) の
-//! コマンドライン前置きで、ここではその末尾へ対象ファイルのパスを 1 引数として足して起動する。
+//! （明示指定の無い `E`）でもなく、**利用者が設定に登録したアプリ**。設定は
+//! [`AppConfig::viewer_command`](crate::domain::config::AppConfig::viewer_command) /
+//! [`AppConfig::editor_command`](crate::domain::config::AppConfig::editor_command) の
+//! コマンドライン前置きで、ここではその末尾へ対象ファイルのパスを引数として足して起動する。
+//!
+//! # 前置き規約の単一の実装
+//!
+//! ビューアー（#855）とエディター（#1490）は**同じ規約**（前置き 1 本・前置き側の引用は
+//! 利用者の責任・末尾のパスだけこちらが引用）なので、組み立ても起動もこの 1 か所に置く。
+//! 拡張子別の振り分け（#1358 / #1384）も同じ規約に乗る予定で、そのときここへ足す先が
+//! 1 つであることが前提になる。規約が 2 つに割れると「`V` では動く書き方が `E` では動かない」
+//! が起きる——引用の責任分界が違うもう一方の流儀（#867 ユーザーコマンド）とは
+//! [`user_command_launch`](crate::infrastructure::user_command_launch) で分かれている。
 //!
 //! 起動は [`process_launch`](crate::infrastructure::process_launch) の共通部
 //! （`CreateProcessW` 直接呼び出し・UTF-16 のままの組み立て）に委ねる。ターミナル（#877）と
@@ -31,38 +41,56 @@
 //! そのまま通すためで、こちらで引用符を足すと実行ファイル名の一部として扱われてしまう。
 //! 足すのは末尾の対象パスだけで、こちらは常に引用符で囲む（空白を含むパスが複数引数へ
 //! 割れないため）。
+//!
+//! パスは**複数渡せる**（#1490 の `[editor] multiple = "together"`）。並びはそのまま
+//! 空白区切りの引数列になり、1 本ずつ独立に引用される。0 件で呼ぶのは呼び出し側の誤りで、
+//! 前置きだけを引数なしで起動すると**エディターが空のウィンドウを開く**か、引数を要求する
+//! アプリでは使い方の表示だけが出る——どちらも「押したのに何も起きなかった」に見える。
 
 use crate::domain::error::AppError;
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached};
-use std::path::Path;
+use std::path::PathBuf;
 use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
 const SPACE: u16 = b' ' as u16;
 
-/// `command`（前置き）で `path` を開くためのコマンドライン（NUL 終端）。
+/// `command`（前置き）で `paths` を開くためのコマンドライン（NUL 終端）。
 ///
 /// パスは `String` を経由せず **UTF-16 のまま**組み立てる（理由は
 /// [`process_launch`](crate::infrastructure::process_launch)）。
-fn command_line_for(command: &str, path: &Path) -> Vec<u16> {
+fn command_line_for(command: &str, paths: &[PathBuf]) -> Vec<u16> {
     let mut command_line: Vec<u16> = command.encode_utf16().collect();
-    command_line.push(SPACE);
-    push_quoted(&mut command_line, path.as_os_str());
+    for path in paths {
+        command_line.push(SPACE);
+        push_quoted(&mut command_line, path.as_os_str());
+    }
     command_line.push(0);
     command_line
 }
 
-/// 登録済みビューアー `command` で `path` を開く。
+/// 登録済みの外部アプリ `command` で `paths` を開く（1 プロセス）。
 ///
 /// 起動できなければ [`AppError::ExternalOpenFailed`] を返す。呼び出し側は無反応にせず
 /// トーストで知らせること（登録したパスの打ち間違いはここでしか気付けない）。
-pub fn open_in_viewer(command: &str, path: &Path) -> Result<(), AppError> {
-    match launch(command, path) {
+///
+/// `paths` が空のときは**起動せずに成功を返す**。空の選択で外部アプリの空ウィンドウを
+/// 開かないためで、対象が無いこと自体は呼び出し側が先に判定して黙って戻る規約になっている
+/// （`FileExecuteController` の `Nothing`）。
+pub fn open_in_external_app(command: &str, paths: &[PathBuf]) -> Result<(), AppError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    match launch(command, paths) {
         Ok(()) => {
-            log::info!("open_in_viewer: {} で起動 ({})", command, path.display());
+            log::info!(
+                "open_in_external_app: {} で {} 件を起動",
+                command,
+                paths.len()
+            );
             Ok(())
         }
         Err(error) => {
-            log::warn!("open_in_viewer: {} を起動できず ({error})", command);
+            log::warn!("open_in_external_app: {} を起動できず ({error})", command);
             // 文言（`error-external-open`）は「対応するアプリがインストールされているか
             // 確認してください」なので、差し込むのは利用者が設定を見直せる登録内容そのもの。
             Err(AppError::ExternalOpenFailed(command.to_string()))
@@ -73,8 +101,8 @@ pub fn open_in_viewer(command: &str, path: &Path) -> Result<(), AppError> {
 /// 1 回分の起動。実行ファイルが無ければ `CreateProcessW` が失敗する。
 ///
 /// 作業ディレクトリは指定しない（＝ NextFiler と同じ）。対象は絶対パスで渡すため影響しない。
-fn launch(command: &str, path: &Path) -> windows::core::Result<()> {
-    let mut command_line = command_line_for(command, path);
+fn launch(command: &str, paths: &[PathBuf]) -> windows::core::Result<()> {
+    let mut command_line = command_line_for(command, paths);
     spawn_detached(&mut command_line, None, PROCESS_CREATION_FLAGS(0))
 }
 
@@ -87,6 +115,11 @@ mod tests {
     fn text(command_line: &[u16]) -> String {
         assert_eq!(command_line.last(), Some(&0), "NUL 終端であること");
         String::from_utf16(&command_line[..command_line.len() - 1]).expect("妥当な UTF-16")
+    }
+
+    /// 1 本のパスを渡すときの短縮（既存のケースはすべてこの形）。
+    fn one(path: &str) -> Vec<PathBuf> {
+        vec![PathBuf::from(path)]
     }
 
     /// 前置きの形を問わずそのまま先頭へ置き、対象パスだけを引用して足す（#855）。
@@ -125,9 +158,49 @@ mod tests {
         ];
 
         for (desc, command, path, expected) in cases {
-            let command_line = command_line_for(command, Path::new(path));
+            let command_line = command_line_for(command, &one(path));
             assert_eq!(text(&command_line), expected, "{desc}");
         }
+    }
+
+    /// 複数のパスは**1 本ずつ独立に**引用して、前置きの後ろへ並べる（#1490 の
+    /// `[editor] multiple = "together"`）。
+    ///
+    /// まとめて 1 つの引用符で囲むと、エディターには空白を含む 1 個の名前として渡り、
+    /// 「そんなファイルは無い」か**新規ファイルの作成**になる（後者は気付きにくい）。
+    #[test]
+    fn multiple_paths_are_quoted_one_by_one() {
+        let paths = [
+            PathBuf::from(r"C:\work\a.txt"),
+            PathBuf::from(r"C:\My Documents\b c.txt"),
+            PathBuf::from(r"C:\work\d.txt"),
+        ];
+        let command_line = command_line_for("code.exe -n", &paths);
+        assert_eq!(
+            text(&command_line),
+            r#"code.exe -n "C:\work\a.txt" "C:\My Documents\b c.txt" "C:\work\d.txt""#
+        );
+    }
+
+    /// 対象が空なら前置きだけのコマンドラインになる（起動側はここへ来る前に返す）。
+    ///
+    /// 組み立てが**末尾に空白を残さない**ことを見ている。残すと `CreateProcessW` の
+    /// `lpApplicationName` が `None` の解決で、末尾の空白ごと実行ファイル名を探す形になる。
+    #[test]
+    fn no_paths_leaves_the_prefix_alone() {
+        assert_eq!(text(&command_line_for("notepad.exe", &[])), "notepad.exe");
+    }
+
+    /// 対象 0 件では起動そのものを試みない（＝外部アプリの空ウィンドウを開かない）。
+    ///
+    /// 実行ファイル名に実在しないものを渡しているので、`launch` まで進めば必ず
+    /// [`AppError::ExternalOpenFailed`] になる。`Ok` が返るのは手前で切っている証拠。
+    #[test]
+    fn no_paths_does_not_launch() {
+        assert!(
+            open_in_external_app("nextfiler-no-such-program.exe", &[]).is_ok(),
+            "0 件は起動を試みずに成功で返る"
+        );
     }
 
     /// UNC 共有上のファイルもそのまま渡す。先頭の `\\` は閉じ引用符の直前ではないので
@@ -135,7 +208,7 @@ mod tests {
     /// [`process_launch`](crate::infrastructure::process_launch) 側にある。
     #[test]
     fn unc_paths_are_passed_through_unchanged() {
-        let command_line = command_line_for("notepad.exe", Path::new(r"\\server\share\a.txt"));
+        let command_line = command_line_for("notepad.exe", &one(r"\\server\share\a.txt"));
         assert_eq!(text(&command_line), r#"notepad.exe "\\server\share\a.txt""#);
     }
 
@@ -154,7 +227,7 @@ mod tests {
         ];
         let path = OsString::from_wide(&raw);
 
-        let command_line = command_line_for("notepad.exe", Path::new(&path));
+        let command_line = command_line_for("notepad.exe", &[PathBuf::from(&path)]);
 
         let mut expected: Vec<u16> = "notepad.exe \"".encode_utf16().collect();
         expected.extend_from_slice(&raw);

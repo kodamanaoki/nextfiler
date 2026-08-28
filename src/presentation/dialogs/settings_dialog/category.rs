@@ -32,10 +32,12 @@ use crate::domain::config::AppConfig;
 
 use super::panel::SettingsPanel;
 
+mod executable_prefix;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
 pub mod panel_display;
+pub mod panel_editor;
 pub mod panel_file_operations;
 pub mod panel_font;
 pub mod panel_google_drive;
@@ -134,7 +136,17 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_file_operations::create(hwnd, font, dpi, deps.config)
         }),
     },
-    // ビューアー（#855）・ユーザーコマンド（#867）はどちらも「一般」の子。
+    // エディター（#1490）・ビューアー（#855）・ユーザーコマンド（#867）はどれも「一般」の子。
+    // エディターをビューアーの前に置くのは、`E` と `V` が同じ規約の兄弟だから——並べておけば
+    // 「片方にしか無い設定」を探しに行かずに済む。
+    CategorySpec {
+        id: "editor",
+        i18n_key: "dialog-settings-category-editor",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_editor::create(hwnd, font, dpi, deps.config)
+        }),
+    },
     CategorySpec {
         id: "viewer",
         i18n_key: "dialog-settings-category-viewer",

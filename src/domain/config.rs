@@ -358,6 +358,10 @@ pub struct AppConfig {
     /// として扱う（`V` はトーストで知らせて何もしない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer: Option<ViewerConfig>,
+    /// `E`（編集）のエディター明示指定と複数選択時の扱い（#1490）。セクションごと無い旧
+    /// config は「明示指定なし・カーソル行 1 件」として扱う（＝#1886 までの挙動）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorConfig>,
     /// ユーザー定義外部コマンド（ランチャー）の登録（#867）。`[[user_commands]]` の配列で、
     /// **並び順がランチャーの並び順**（利用者が設定ダイアログで入れ替える）。
     ///
@@ -708,6 +712,43 @@ impl AppConfig {
             .and_then(|c| c.command.as_deref())
             .map(str::trim)
             .filter(|command| !command.is_empty())
+    }
+
+    /// 明示指定されたエディターのコマンドライン前置き（#1490）。未指定なら `None`
+    /// （＝`E` は Windows の `edit` 動詞へ回る）。
+    ///
+    /// 空白のみを未指定へ畳む理由は [`viewer_command`](Self::viewer_command) と同じ。
+    pub fn editor_command(&self) -> Option<&str> {
+        self.editor
+            .as_ref()
+            .and_then(|c| c.command.as_deref())
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+    }
+
+    /// 複数選択したまま `E` を押したときの動作（#1490）。未設定・未知の値は既定
+    /// （[`EditorMultiple::Focused`]）。
+    ///
+    /// **`Together` を `Separate` へ畳むのはここではない。** 畳めるかどうかは
+    /// [`editor_command`](Self::editor_command) の有無で決まるが、設定パネルは「利用者が
+    /// 選んだ値」をそのまま出し入れする必要がある——ここで畳むと、明示指定を消して開き直した
+    /// だけでコンボボックスの選択が黙って別の値へ変わる。畳むのは起動の判定側（`edit_action`）。
+    pub fn editor_multiple(&self) -> EditorMultiple {
+        EditorMultiple::from_config_value(self.editor.as_ref().and_then(|c| c.multiple.as_deref()))
+    }
+
+    /// `E` が起動する前に確認ダイアログを出す対象件数の下限（#1490 / #1371）。
+    /// `0` は「確認しない」。
+    ///
+    /// 上限を [`MAX_EDITOR_CONFIRM_THRESHOLD`] でクランプするのは、負値や桁違いの値を
+    /// 書かれてもこのキーだけで吸収するため（`AppConfig` 全体を既定へ落とさない）。
+    pub fn editor_confirm_threshold(&self) -> usize {
+        let raw = self
+            .editor
+            .as_ref()
+            .and_then(|c| c.confirm_threshold)
+            .unwrap_or(DEFAULT_EDITOR_CONFIRM_THRESHOLD);
+        raw.clamp(0, MAX_EDITOR_CONFIRM_THRESHOLD) as usize
     }
 
     /// ランチャーに出せるユーザー定義外部コマンド（#867）。登録順のまま返す。
@@ -1218,6 +1259,16 @@ impl MigemoConfig {
     }
 }
 
+/// [`EditorConfig::confirm_threshold`] の既定値（件）。
+///
+/// 参考にした他ファイラーの閾値は As/R が 16 件、One Commander 3.108.0 が 10 件（#1371 の
+/// 下見）。既定を低いほうへ寄せるのは、この関門が守るのが**取り消せない外部起動**だから——
+/// 出過ぎる確認は `0` で消せるが、出なかった 30 プロセスは後から閉じるしかない。
+pub const DEFAULT_EDITOR_CONFIRM_THRESHOLD: i64 = 10;
+/// [`EditorConfig::confirm_threshold`] の上限（件）。これ以上は「実質確認しない」と同義なので、
+/// 桁違いの値を書かれてもここで頭打ちにする。
+pub const MAX_EDITOR_CONFIRM_THRESHOLD: i64 = 100_000;
+
 /// [`PaneConfig::inactive_opacity`] の既定値（%）。
 pub const DEFAULT_INACTIVE_PANE_OPACITY: i64 = 80;
 /// [`PaneConfig::inactive_opacity`] の下限（%）。これより暗くはしない。
@@ -1258,11 +1309,92 @@ pub struct ViewerConfig {
     /// 実行ファイルのパスだけでなく引数も書ける（例:
     /// `"C:\\Program Files\\Notepad++\\notepad++.exe" -multiInst`）。起動時はこの文字列を
     /// **そのまま**コマンドラインの先頭に置き、末尾へ引用符で囲んだ対象ファイルのパスを足す
-    /// （[`viewer_launch`](crate::infrastructure::viewer_launch)）。したがって前置き側の
+    /// （[`external_app_launch`](crate::infrastructure::external_app_launch)）。したがって前置き側の
     /// 引用は利用者の責任で、パスに空白を含む実行ファイルは自分で `"` で囲む必要がある
     /// （設定ダイアログの「参照…」で選んだ場合は必要なら自動で囲む）。
     #[serde(default)]
     pub command: Option<String>,
+}
+
+/// `E`（編集）で開くエディターの明示指定と、複数選択時の扱い（#1490）。`[editor]` セクション。
+///
+/// # なぜ [`ViewerConfig`] と同じ「前置き 1 本」なのか
+///
+/// 引用の責任分界には 2 流儀ある——ビューアー（#855）は「前置きをそのまま置き、末尾のパスだけ
+/// こちらが引用する」、ユーザーコマンド（#867）は「実行ファイルと引数を分けて持ち、引用は
+/// すべてこちら持ち」。後者が要るのは**差し込み位置を利用者が決める**必要があるからで
+/// （`-diff $F $O`）、エディターは末尾へ並べれば足りる。したがって前者を採る。
+/// `V` と `E` で登録の書き方が違うほうが利用者には負担になる。
+///
+/// # 複数選択（[`multiple`](Self::multiple)）の既定が現状維持である理由
+///
+/// `E` は #1886 まで一貫して「カーソル行 1 件」で、チェックを付けたまま `E` を押す利用者は
+/// カーソル行が開くつもりでいる。既定を変えると**設定を触っていない環境の挙動が黙って変わる**。
+/// 複数選択は設定した利用者だけが到達する形にする。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorConfig {
+    /// エディターを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「明示指定
+    /// なし」で、`E` は従来どおり Windows の `edit` 動詞へ回る。
+    ///
+    /// 書き方は [`ViewerConfig::command`] と同一（引数付きで書ける／前置き側の引用は利用者の
+    /// 責任／末尾へ引用符付きの対象パスが足される）。
+    #[serde(default)]
+    pub command: Option<String>,
+    /// 複数選択したときの動作。`"focused"`（既定・カーソル行 1 件）/ `"together"`（チェック
+    /// したすべてを 1 回の起動で開く）/ `"separate"`（1 件ずつ別々に開く）。未知の文字列は
+    /// 既定へ倒す。
+    ///
+    /// **`"together"` は [`command`](Self::command) を明示指定したときだけ成立する。** `edit`
+    /// 動詞（`ShellExecuteW`）は 1 回に 1 ファイルしか受け取らないので、明示指定が無ければ
+    /// `"separate"` と同じ動作になる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiple: Option<String>,
+    /// 対象がこの件数**以上**なら、起動する前に確認ダイアログを出す（#1371）。`None`/未設定は
+    /// 既定 [`DEFAULT_EDITOR_CONFIRM_THRESHOLD`]、`0` は「確認しない」。
+    ///
+    /// 数えるのは**対象の件数**で、起こすプロセス数ではない。`"together"` の 1 プロセスでも、
+    /// 500 件を渡してしまえば事故であることに変わりはない。
+    ///
+    /// 型が `usize` ではなく `i64`（＝TOML の整数そのもの）なのは、`-5` を書かれても
+    /// このキーだけをクランプで吸収するため（[`PaneConfig::inactive_opacity`] と同じ理由）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_threshold: Option<i64>,
+}
+
+/// 複数選択したまま `E` を押したときの動作（#1490）。[`EditorConfig::multiple`] の解釈済みの形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorMultiple {
+    /// カーソル行 1 件だけを開く（既定・#1886 までの挙動）。
+    #[default]
+    Focused,
+    /// チェックしたすべてを**1 回の起動**で開く。明示指定のエディターが要る。
+    Together,
+    /// チェックしたすべてを**1 件ずつ別々に**開く。
+    Separate,
+}
+
+impl EditorMultiple {
+    /// `[editor] multiple` の文字列を解釈する。未知の値・未設定は既定（[`Focused`](Self::Focused)）。
+    ///
+    /// 解釈をここへ寄せるのは、設定パネル（コンボボックスの選択 ↔ 文字列）と実行側が
+    /// **同じ表**を見るため。別々に書くと片方だけ綴りが変わったときに「設定したのに効かない」
+    /// が静かに出る。
+    pub fn from_config_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("together") => Self::Together,
+            Some("separate") => Self::Separate,
+            _ => Self::Focused,
+        }
+    }
+
+    /// config へ書き出す文字列。[`from_config_value`](Self::from_config_value) の逆。
+    pub fn as_config_value(self) -> &'static str {
+        match self {
+            Self::Focused => "focused",
+            Self::Together => "together",
+            Self::Separate => "separate",
+        }
+    }
 }
 
 /// ユーザー定義外部コマンド 1 件の登録（#867）。`[[user_commands]]` の 1 要素。

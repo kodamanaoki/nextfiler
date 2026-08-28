@@ -280,7 +280,7 @@ impl UserCommandController {
     /// # `state` を取らないのが肝
     ///
     /// 引数が `&AppConfig` だけなので、**ここで設定を読み直す実装は書けない**。以前は
-    /// `state` から読み直しており、メニューを開いたまま外部エディタで `config.toml` を
+    /// `state` から読み直しており、メニューを開いたまま外部エディターで `config.toml` を
     /// 並べ替えて保存すると、利用者が見てクリックした名前とは別の登録が起動した——index が
     /// 有効な範囲に収まっている限り範囲検査でも防げず、起動するのは任意の外部プロセスである。
     /// エイリアス経路（[`entry_for_alias`](Self::entry_for_alias)）が
@@ -738,31 +738,31 @@ mod tests {
             vec![
                 entry("差分", "diff.exe", "$D $O"),
                 entry("", "broken.exe", ""),
-                entry("エディタ", "notepad.exe", "$F"),
+                entry("エディター", "notepad.exe", "$F"),
             ],
         );
 
         assert_eq!(
             UserCommandController::launcher_action(&cfg(&state)),
             LauncherAction::Show {
-                names: vec!["差分".to_string(), "エディタ".to_string()],
+                names: vec!["差分".to_string(), "エディター".to_string()],
                 dropped: 0,
             }
         );
 
-        // 実行側の index も同じ並びを指す（表示 1 番目 = エディタではなく差分）。
+        // 実行側の index も同じ並びを指す（表示 1 番目 = エディターではなく差分）。
         focus_item(&mut state, file_item("a.txt"));
         let Some(RunAction::Launch(launch)) = action_at(&state, 1) else {
             panic!("2 番目の登録は起動できるはず");
         };
-        assert_eq!(launch.entry.display_name(), Some("エディタ"));
+        assert_eq!(launch.entry.display_name(), Some("エディター"));
     }
 
     /// 帯に載らない index（設定を入れ替えた後の遅れた選択）では何も起動しない。
     #[test]
     fn a_stale_index_launches_nothing() {
         let mut state = local_state();
-        set_user_commands(&mut state, vec![entry("エディタ", "notepad.exe", "$F")]);
+        set_user_commands(&mut state, vec![entry("エディター", "notepad.exe", "$F")]);
         focus_item(&mut state, file_item("a.txt"));
 
         assert!(action_at(&state, 1).is_none());
@@ -876,7 +876,7 @@ mod tests {
         let listed = items(&shown, ContextMenuScope::Item);
         assert_eq!(listed[0].1, "差分");
 
-        // その後、外部エディタで並べ替えて保存された設定。同じ id が別の登録を指す。
+        // その後、外部エディターで並べ替えて保存された設定。同じ id が別の登録を指す。
         let reordered = with(vec![scoped("端末", &["item"]), scoped("差分", &["item"])]);
         assert_eq!(
             UserCommandController::entry_for_command_id(&reordered, listed[0].0)
@@ -1404,7 +1404,7 @@ mod tests {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
         let mut state = create_test_state_with_fs(pane_fs);
         state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
-        set_user_commands(&mut state, vec![entry("エディタ", "notepad.exe", "$F")]);
+        set_user_commands(&mut state, vec![entry("エディター", "notepad.exe", "$F")]);
 
         let Some(RunAction::Launch(launch)) = action_at_for(&state, 0, &tree_node("C:\\work"))
         else {

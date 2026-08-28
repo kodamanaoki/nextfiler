@@ -448,7 +448,7 @@ pub fn verdict_text(expected: &str, entries: &[FileHashEntry]) -> String {
 
 /// 「すべてコピー」の内容。`<ファイル名>\t<アルゴリズム>\t<ハッシュ値>` を 1 行ずつ。
 ///
-/// タブ区切りにするのは、表計算やテキストエディタへそのまま貼れるため。`sha256sum` 形式
+/// タブ区切りにするのは、表計算やテキストエディターへそのまま貼れるため。`sha256sum` 形式
 /// （`<hex>  <name>`）にはしない——3 アルゴリズムが混在するので、どの行がどの形式かを
 /// 受け手が判別できない。
 pub fn copy_all_text(entries: &[FileHashEntry]) -> String {
