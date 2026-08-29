@@ -1668,12 +1668,23 @@ impl CrossFsCtx<'_> {
     /// **表示名は呼び出し側が渡す。** `src` から `file_name()` で導くと、フラット id 系
     /// （Google Drive の `gdrive://{id}`）で一覧に id が並ぶ。名前を知っているのは
     /// 列挙が返した [`FileItem`](crate::domain::file_system::FileItem) のほう。
-    fn note_skipped(&self, src: &std::path::Path, name: &str) {
+    ///
+    /// `top_src` / `rel_dir` は**再試行の材料**。フラット id 系ではパスの包含から導けない
+    /// （`gdrive://PARENT` の子は `gdrive://CHILD`）ので、降りている側が控えて渡す。
+    fn note_skipped(
+        &self,
+        src: &std::path::Path,
+        name: &str,
+        top_src: &std::path::Path,
+        rel_dir: &[String],
+    ) {
         self.unfinished
             .borrow_mut()
             .push(crate::domain::file_system::UnfinishedItem {
                 src: src.to_path_buf(),
                 name: name.to_string(),
+                top_src: top_src.to_path_buf(),
+                rel_dir: rel_dir.to_vec(),
                 kind: crate::domain::file_system::UnfinishedKind::Skipped,
             });
     }
@@ -1760,8 +1771,12 @@ fn copy_one_item(
     // `skipped_descendant` と同じ扱いに寄せるのは、守りたい不変条件（Move は出所を消さない）が
     // 同一で、既に MoveJob 側が `Copied` だけを削除の対象にしているため——新しい仕掛けが要らない。
     let mut converted = false;
-    let mut copy_queue: Vec<(PathBuf, PathBuf)> =
-        vec![(top_src.to_path_buf(), dest_dir.to_path_buf())];
+    // 3 つめは**宛先の下に切るサブフォルダーのセグメント列**（#1904）。トップレベル項目
+    // 自身は空（宛先直下）で、子は「親のぶん ＋ 親の名前」。一覧に載せた項目を再試行する
+    // ときの着地点がこれで決まる——**フラット id 系ではパスから導けない**（`gdrive://PARENT`
+    // の子は `gdrive://CHILD` で包含関係が無い）ので、降りながら控えるしかない。
+    let mut copy_queue: Vec<(PathBuf, PathBuf, Vec<String>)> =
+        vec![(top_src.to_path_buf(), dest_dir.to_path_buf(), Vec::new())];
     // キューの最初の 1 件がトップレベル項目自身。以降は配下。
     let mut is_root = true;
     // 作ったフォルダーの `(実宛先, 出所の更新日時)`（#1486）。**親が必ず子より先**に並ぶ
@@ -1769,7 +1784,7 @@ fn copy_one_item(
     // フォルダーの更新日時は子を書き込んだ時点で進むので、作った直後に設定しても消える。
     let mut dir_times: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
 
-    while let Some((src_path, current_dest_dir)) = copy_queue.pop() {
+    while let Some((src_path, current_dest_dir, rel_dir)) = copy_queue.pop() {
         if ctx.is_cancelled() {
             return Err(AppError::OperationCancelled);
         }
@@ -1834,10 +1849,16 @@ fn copy_one_item(
                         skipped_descendant = true;
                         // 降りなかったリンクも一覧に載せる（#1904）。運ばれていないのは
                         // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。
-                        ctx.note_skipped(&child.path, &child.name);
+                        // 降りなかったリンクの置き場所は「この器のぶん ＋ この器の名前」。
+                        let mut link_rel = rel_dir.clone();
+                        link_rel.push(item.name.clone());
+                        ctx.note_skipped(&child.path, &child.name, top_src, &link_rel);
                         continue;
                     }
-                    copy_queue.push((child.path, created_dir.clone()));
+                    // 子の置き場所は「この器のぶん ＋ この器の名前」。
+                    let mut child_rel = rel_dir.clone();
+                    child_rel.push(item.name.clone());
+                    copy_queue.push((child.path, created_dir.clone(), child_rel));
                 }
             }
         } else {
@@ -1930,7 +1951,7 @@ fn copy_one_item(
                         // **どの項目を外したかを控える**（#1904）。トップレベルも配下も同じ
                         // 一覧に載るので、ここ 1 か所で記録する——`is_root` の分岐より前に
                         // 置かないと、トップレベルのスキップだけが一覧から落ちる。
-                        ctx.note_skipped(&src_path, &item.name);
+                        ctx.note_skipped(&src_path, &item.name, top_src, &rel_dir);
                         // トップレベルファイルのスキップは項目全体のスキップとして記録する。
                         if is_root {
                             return Ok(ItemOutcomeKind::Skipped);
@@ -2186,8 +2207,11 @@ pub(crate) fn cross_fs_copy_items(
                 ctx.unfinished
                     .borrow_mut()
                     .push(crate::domain::file_system::UnfinishedItem {
+                        // 失敗で止まるのはトップレベル項目の単位なので、自分自身が owner。
+                        top_src: top_src.clone(),
                         src: top_src.clone(),
                         name,
+                        rel_dir: Vec::new(),
                         kind: crate::domain::file_system::UnfinishedKind::Failed {
                             detail: crate::domain::file_system::FailureDetail::of(&e),
                         },

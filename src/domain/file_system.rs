@@ -872,19 +872,40 @@ pub struct UnfinishedItem {
     ///
     /// 実パスがそのまま名前になる FS（ローカル）では `file_name()` と一致する。
     pub name: String,
+    /// この項目が属していた**投入時トップレベル項目**の出所パス。
+    ///
+    /// **`src` から辿ってはいけない。** フラット id 系ではフォルダー `gdrive://PARENT` の子が
+    /// `gdrive://CHILD` になり、パスの包含関係が成立しない——`starts_with` で親を探すと
+    /// 1 件も見つからず、一覧から「再試行」を押しても**何も起きないボタン**になる。
+    /// 関係を知っているのは走査した側なので、そこから運ぶ。
+    ///
+    /// トップレベル項目自身なら `src` と同じ。
+    pub top_src: PathBuf,
+    /// 宛先の下に切るサブフォルダーのセグメント列（[`TransferSource::rel_dir`] と同じ意味）。
+    ///
+    /// **トップレベル項目の名前から始まる。** `box` を運んで `box/inner/b.txt` が残ったなら
+    /// `["box", "inner"]`——再試行の着地点が `宛先/box/inner/b.txt` になる。空 ＝ 宛先直下
+    /// （トップレベル項目そのもの）。
+    pub rel_dir: Vec<String>,
     pub kind: UnfinishedKind,
 }
 
 impl UnfinishedItem {
-    /// パスの末尾を名前として組む。**実パス系の FS でだけ使う**（フラット id 系は
-    /// [`name`](Self::name) の規約どおり列挙側の名前を渡すこと）。
+    /// **トップレベル項目**をパスから組む。名前はパスの末尾なので、実パス系の FS でだけ使う
+    /// （フラット id 系は [`name`](Self::name) の規約どおり列挙側の名前を渡すこと）。
     pub fn from_path(src: PathBuf, kind: UnfinishedKind) -> Self {
         let name = src
             .file_name()
             .unwrap_or(src.as_os_str())
             .to_string_lossy()
             .into_owned();
-        Self { src, name, kind }
+        Self {
+            top_src: src.clone(),
+            src,
+            name,
+            rel_dir: Vec::new(),
+            kind,
+        }
     }
 }
 

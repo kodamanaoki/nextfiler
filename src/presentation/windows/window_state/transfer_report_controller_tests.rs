@@ -85,6 +85,8 @@ fn the_name_comes_from_the_item_not_from_the_path() {
     let item = UnfinishedItem {
         src: PathBuf::from("gdrive://1A2b3C4d5E"),
         name: "見積書.xlsx".to_string(),
+        top_src: PathBuf::from("gdrive://1A2b3C4d5E"),
+        rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
     };
     let rows = rows_of(&[item]);
@@ -101,6 +103,8 @@ fn a_flat_id_source_has_no_meaningful_location() {
     let item = UnfinishedItem {
         src: PathBuf::from("gdrive://1A2b3C4d5E"),
         name: "見積書.xlsx".to_string(),
+        top_src: PathBuf::from("gdrive://1A2b3C4d5E"),
+        rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
     };
     let rows = rows_of(&[item]);
@@ -205,6 +209,22 @@ fn retry(submitted: &[TransferSource], selected: &[UnfinishedItem]) -> Vec<Trans
     retry_sources(submitted, &refs)
 }
 
+/// 配下の葉 1 行。**関係（owner と置き場所）は行が持って来る**ので、テストでも明示する。
+fn descendant(top_src: &str, rel: &[&str], src: &str) -> UnfinishedItem {
+    let src = PathBuf::from(src);
+    UnfinishedItem {
+        name: src
+            .file_name()
+            .unwrap_or(src.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        top_src: PathBuf::from(top_src),
+        rel_dir: rel.iter().map(|s| (*s).to_string()).collect(),
+        src,
+        kind: UnfinishedKind::Skipped,
+    }
+}
+
 /// トップレベル項目そのものを選んだら、元の転送と同じ形（相対階層は空）で戻る。
 #[test]
 fn a_top_level_item_retries_with_no_relative_dir() {
@@ -229,6 +249,8 @@ fn the_retry_name_comes_from_the_item_not_from_the_path() {
     let item = UnfinishedItem {
         src: PathBuf::from("gdrive://PARENT"),
         name: "見積書.xlsx".to_string(),
+        top_src: PathBuf::from("gdrive://PARENT"),
+        rel_dir: Vec::new(),
         kind: UnfinishedKind::Skipped,
     };
     let out = retry(&[submitted_top], &[item]);
@@ -236,40 +258,43 @@ fn the_retry_name_comes_from_the_item_not_from_the_path() {
     assert_eq!(out[0].name, "見積書.xlsx");
 }
 
-/// **配下の葉は階層ごと戻す。** `box` を運んで `box\inner\b.txt` が失敗したなら、再試行の
-/// 着地点は `dest\box\inner\b.txt` でなければならない。`rel_dir` を空にすると宛先直下へ
-/// 落ち、利用者が選んでいない場所にファイルができる。
+/// 配下の葉は、**行が持って来た `rel_dir`** で元の階層へ戻る。`box` を運んで
+/// `box\inner\b.txt` が残ったなら、着地点は `dest\box\inner\b.txt`。
 #[test]
 fn a_descendant_leaf_retries_into_its_own_subtree() {
     let submitted = vec![top(r"C:\src\box")];
-    let out = retry(&submitted, &[skipped(r"C:\src\box\inner\b.txt")]);
+    let item = descendant(r"C:\src\box", &["box", "inner"], r"C:\src\box\inner\b.txt");
+    let out = retry(&submitted, &[item]);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].name, "b.txt");
+    assert_eq!(out[0].rel_dir, vec!["box".to_string(), "inner".to_string()]);
+}
+
+/// **フラット id 系の配下も再試行できる**（PR#1915 レビューの P2 の回帰）。
+///
+/// `gdrive://PARENT` の子は `gdrive://CHILD` で、パスの包含関係が無い。owner をパスの
+/// 前方一致で探していたときは 1 件も見つからず、**「再試行」が何も起きないボタンだった**。
+#[test]
+fn a_flat_id_descendant_still_finds_its_owner() {
+    let mut submitted_top = top(r"C:\src\box");
+    submitted_top.path = PathBuf::from("gdrive://PARENT");
+    let item = UnfinishedItem {
+        src: PathBuf::from("gdrive://CHILD"),
+        name: "見積書.xlsx".to_string(),
+        // **`src` とは何の包含関係も無い**——ここが要点。
+        top_src: PathBuf::from("gdrive://PARENT"),
+        rel_dir: vec!["box".to_string()],
+        kind: UnfinishedKind::Skipped,
+    };
+    let out = retry(&[submitted_top], &[item]);
     assert_eq!(
-        out[0].rel_dir,
-        vec!["box".to_string(), "inner".to_string()],
-        "トップレベルの親から見た置き場所（自分の名前は含まない）"
+        out.len(),
+        1,
+        "パスの包含が無い FS で owner を見失っている（再試行が無反応になる）"
     );
-}
-
-/// トップレベル直下のファイルは、トップレベルの名前だけを階層に持つ。
-#[test]
-fn a_direct_child_gets_only_the_top_level_name() {
-    let submitted = vec![top(r"C:\src\box")];
-    let out = retry(&submitted, &[skipped(r"C:\src\box\a.txt")]);
+    assert_eq!(out[0].path, PathBuf::from("gdrive://CHILD"));
+    assert_eq!(out[0].name, "見積書.xlsx");
     assert_eq!(out[0].rel_dir, vec!["box".to_string()]);
-}
-
-/// **入れ子の選択ではいちばん深いトップレベル項目に付ける。** `box` と `box\inner` を同時に
-/// 運んだとき、葉の親は両方が祖先になる。浅い `box` に付けると `["box", "inner"]` になるが、
-/// `box\inner` もトップレベルとして `dest\inner` へ運ばれているので、正しい着地点は
-/// `dest\inner\b.txt`——浅いほうを選ぶと、宛先に無い `dest\box\inner\` を作ってしまう。
-#[test]
-fn the_deepest_matching_top_level_item_wins() {
-    let submitted = vec![top(r"C:\src\box"), top(r"C:\src\box\inner")];
-    let out = retry(&submitted, &[skipped(r"C:\src\box\inner\b.txt")]);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].rel_dir, vec!["inner".to_string()]);
 }
 
 /// 投入時の `rel_dir`（階層再現コピー #1645）は**引き継ぐ**。落とすと、再試行だけが
@@ -278,32 +303,21 @@ fn the_deepest_matching_top_level_item_wins() {
 fn the_submitted_relative_dir_is_carried_over() {
     let mut src = top(r"C:\src\box");
     src.rel_dir = vec!["group".to_string()];
-    let out = retry(&[src], &[skipped(r"C:\src\box\a.txt")]);
+    let item = descendant(r"C:\src\box", &["box"], r"C:\src\box\a.txt");
+    let out = retry(&[src], &[item]);
     assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
 }
 
-/// **どのトップレベル項目の配下でもない出所は落とす。** 宛先での置き場所が決まらないものを
-/// 宛先直下へ推測で置くと、利用者が選んでいない場所に物ができる。
+/// **投入時のどのトップレベルにも結び付かない行は落とす。** 宛先での置き場所が決まらない
+/// ものを宛先直下へ推測で置くと、利用者が選んでいない場所に物ができる。
 #[test]
-fn an_unrelated_source_is_dropped_rather_than_guessed() {
+fn a_row_without_a_submitted_owner_is_dropped() {
     let submitted = vec![top(r"C:\src\box")];
-    let out = retry(&submitted, &[skipped(r"D:\elsewhere\x.txt")]);
+    let item = descendant(r"D:\elsewhere", &[], r"D:\elsewhere\x.txt");
+    let out = retry(&submitted, &[item]);
     assert!(
         out.is_empty(),
         "推測して宛先直下へ置かないこと: {:?}",
-        out.iter().map(|s| &s.path).collect::<Vec<_>>()
-    );
-}
-
-/// **接頭辞が一致するだけの隣は配下ではない。** `C:\src\box2` は `C:\src\box` で始まるが
-/// 別のフォルダーで、文字列の前方一致で拾うと隣の項目を巻き込む。
-#[test]
-fn a_sibling_sharing_a_name_prefix_is_not_a_descendant() {
-    let submitted = vec![top(r"C:\src\box")];
-    let out = retry(&submitted, &[skipped(r"C:\src\box2\a.txt")]);
-    assert!(
-        out.is_empty(),
-        "隣のフォルダーを配下として拾わないこと: {:?}",
         out.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
 }

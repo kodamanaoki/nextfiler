@@ -120,27 +120,24 @@ fn location_of(src: &Path) -> String {
     text
 }
 
-/// 選ばれた出所を再投入用の [`TransferSource`] へ組み直す（#1904）。
+/// 選ばれた行を再投入用の [`TransferSource`] へ組み直す（#1904）。
 ///
-/// # 配下の葉をどう戻すか
+/// # パスの算術をしない
 ///
-/// 一覧に載るのはトップレベルとは限らない。`C:\src\box` を運んだときに
-/// `C:\src\box\inner\b.txt` が失敗したら、再試行はその葉を **`dest\box\inner\` へ**運ばな
-/// ければならない——宛先直下へ置くと、階層が潰れて別の場所に着地する。
+/// 一覧に載るのはトップレベルとは限らないので、配下の葉は元の階層へ戻す必要がある
+/// （`box` を運んで `box/inner/b.txt` が残ったなら、着地点は `宛先/box/inner/b.txt`）。
+/// その関係は**行が持って来る**（[`UnfinishedItem::top_src`] と
+/// [`UnfinishedItem::rel_dir`]）ので、ここではパスの包含から導かない。
 ///
-/// そこで、投入時の項目列から**その葉を含んでいたトップレベル項目**を探し、
-/// トップレベルの親からの相対階層を [`TransferSource::rel_dir`] に載せる。
-/// トップレベル自身が載っていた行は相対階層が空になり、元の転送と同じ形に戻る。
+/// **導けない FS があるから**である。フラット id 系（Google Drive / Box）ではフォルダー
+/// `gdrive://PARENT` の子が `gdrive://CHILD` で、`starts_with` では親を見つけられない
+/// ——包含で探すと owner が 1 件も見つからず、**「再試行」が何も起きないボタンになる**
+/// （PR#1915 レビューの P2）。
 ///
 /// # 見つからない出所は落とす
 ///
-/// どのトップレベル項目の配下でもない出所は、宛先での置き場所が決まらない。**推測して
-/// 宛先直下へ置かない**——利用者が選んでいない場所へ物を作ることになる。
-///
-/// # なぜパスではなく一覧の行を受けるのか
-///
-/// **名前がそこにしか無い**から。パスから `file_name()` で導くと、フラット id 系
-/// （`gdrive://{id}`）で宛先に id という名前のファイルができる。
+/// 投入時のどのトップレベル項目にも結び付かない行は、宛先での置き場所が決まらない。
+/// **推測して宛先直下へ置かない**——利用者が選んでいない場所へ物を作ることになる。
 pub fn retry_sources(
     submitted: &[TransferSource],
     selected: &[&UnfinishedItem],
@@ -148,47 +145,19 @@ pub fn retry_sources(
     selected
         .iter()
         .filter_map(|item| {
-            let src = &item.src;
-            // **いちばん深いトップレベル項目に付ける。** 入れ子の選択（`box` と `box\inner`
-            // を同時に運んだ）では両方が祖先になりうるが、浅いほうに付けると相対階層が
-            // 深くなり、元の転送とは違う場所へ着地する。
-            let owner = submitted
-                .iter()
-                .filter(|s| src == &s.path || src.starts_with(&s.path))
-                .max_by_key(|s| s.path.components().count())?;
+            // 突き合わせは**投入時トップレベルのパスの一致**だけ。実パス系でもフラット id 系
+            // でも同じ 1 本で成立する。
+            let owner = submitted.iter().find(|s| s.path == item.top_src)?;
             let mut rel_dir = owner.rel_dir.clone();
-            rel_dir.extend(relative_dir_segments(&owner.path, src));
+            rel_dir.extend(item.rel_dir.iter().cloned());
             Some(TransferSource {
-                path: src.clone(),
+                path: item.src.clone(),
                 name: item.name.clone(),
                 fs: owner.fs.clone(),
                 rel_dir,
             })
         })
         .collect()
-}
-
-/// `top` の**親から見た** `src` の置き場所（`src` 自身の名前は含まない）。
-///
-/// `top` 自身なら空。`top = C:\src\box`・`src = C:\src\box\inner\b.txt` なら
-/// `["box", "inner"]`——`box` が入るのは、宛先に作られるのが `dest\box\…` だから。
-fn relative_dir_segments(top: &Path, src: &Path) -> Vec<String> {
-    if top == src {
-        return Vec::new();
-    }
-    let Some(top_parent) = top.parent() else {
-        return Vec::new();
-    };
-    let Ok(rel) = src.strip_prefix(top_parent) else {
-        return Vec::new();
-    };
-    let mut segments: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    // 末尾はその項目自身の名前なので落とす（残すと自分の名前のフォルダーの中へ入る）。
-    segments.pop();
-    segments
 }
 
 pub struct TransferReportController;

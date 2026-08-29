@@ -516,6 +516,12 @@ fn transfer_items(
         .cloned()
         .partition(|p| !win32_path::has_shell_unaddressable_component(p));
 
+    // **投入時のトップレベル項目**（#1904）。`expand_colliding_folders` が降りたあとの
+    // `intended` は葉に置き換わっているので、一覧の項目をどのトップレベルへ結び付けるかは
+    // ここで控えた元の列から導く（[`attribute_to_top_level`]）。渡せなかった異常名も含める
+    // ——利用者が選んだのはその項目なので、再試行の単位もそれ。
+    let top_levels: Vec<PathBuf> = srcs.clone();
+
     // 転送できなかった src。名前の形で分かるものは最初から入っている。
     let mut unresolved: Vec<PathBuf> = unaddressable;
     // シェルへ 1 件でも積めたか。積めていなければ `PerformOperations()` は呼ばない。
@@ -803,11 +809,13 @@ fn transfer_items(
     // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
     let folded = fold_verdicts(&verdicts.borrow());
     let sink_unfinished = unfinished_from_verdicts(&folded);
-    // ローカルは実パス系なので、名前はパスの末尾でよい（`from_path` の規約）。
+    // ローカルは実パス系なので、名前も投入時トップレベルとの関係もパスから導ける
+    // （[`attribute_to_top_level`]）。フラット id 系はこの経路を通らない。
     let mut unfinished: Vec<UnfinishedItem> = unresolved
         .iter()
         .map(|src| {
-            UnfinishedItem::from_path(
+            attribute_to_top_level(
+                &top_levels,
                 src.clone(),
                 UnfinishedKind::Failed {
                     // **理由を空にしない**。ここへ来る項目は「シェルで指せない名前」か
@@ -822,10 +830,14 @@ fn transfer_items(
         .chain(
             policy_skipped
                 .into_iter()
-                .map(|src| UnfinishedItem::from_path(src, UnfinishedKind::Skipped)),
+                .map(|src| attribute_to_top_level(&top_levels, src, UnfinishedKind::Skipped)),
         )
         .collect();
-    unfinished.extend(sink_unfinished);
+    unfinished.extend(
+        sink_unfinished
+            .into_iter()
+            .map(|item| attribute_to_top_level(&top_levels, item.src, item.kind)),
+    );
 
     let failure = failure
         // **説明の付かない中断は従来どおりキャンセル扱い**（#578 の保護。[`abort_verdict`]）。
@@ -910,10 +922,77 @@ fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostI
     order
 }
 
+/// 届かなかった項目に、**投入時トップレベルとの関係**を付ける（#1904）。
+///
+/// ローカルは実パス系なので、包含から導ける——`C:\src\box` を運んで
+/// `C:\src\box\inner\b.txt` が残ったなら `(top_src = C:\src\box, rel_dir = ["box","inner"])`。
+/// 再試行はこの 2 つだけを見て着地点を決める（[`retry_sources`] はパスの算術をしない）。
+///
+/// **いちばん深いトップレベル項目に付ける。** 入れ子の選択（`box` と `box\inner` を同時に
+/// 運んだ）では両方が祖先になりうるが、浅いほうに付けると相対階層が深くなり、元の転送とは
+/// 違う場所へ着地する。
+///
+/// どれにも属さない項目は自分自身をトップレベルとして扱う（宛先直下）。実際には起こらない
+/// ——ここへ来る項目はすべて投入した列から降りてきたもの——が、推測で他人の配下へ入れるより
+/// 自分の名前で宛先直下へ置くほうが被害が小さい。
+///
+/// [`retry_sources`]:
+///     crate::presentation::windows::window_state::transfer_report_controller::retry_sources
+fn attribute_to_top_level(
+    top_levels: &[PathBuf],
+    src: PathBuf,
+    kind: UnfinishedKind,
+) -> UnfinishedItem {
+    let Some(top) = top_levels
+        .iter()
+        .filter(|top| src == **top || src.starts_with(top))
+        .max_by_key(|top| top.components().count())
+    else {
+        return UnfinishedItem::from_path(src, kind);
+    };
+    let rel_dir = relative_dir_segments(top, &src);
+    UnfinishedItem {
+        name: src
+            .file_name()
+            .unwrap_or(src.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        top_src: top.clone(),
+        rel_dir,
+        src,
+        kind,
+    }
+}
+
+/// `top` の**親から見た** `src` の置き場所（`src` 自身の名前は含まない）。
+///
+/// `top` 自身なら空。`top = C:\src\box`・`src = C:\src\box\inner\b.txt` なら
+/// `["box", "inner"]`——`box` が入るのは、宛先に作られるのが `dest\box\…` だから。
+fn relative_dir_segments(top: &Path, src: &Path) -> Vec<String> {
+    if top == src {
+        return Vec::new();
+    }
+    let Some(top_parent) = top.parent() else {
+        return Vec::new();
+    };
+    let Ok(rel) = src.strip_prefix(top_parent) else {
+        return Vec::new();
+    };
+    let mut segments: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    // 末尾はその項目自身の名前なので落とす（残すと自分の名前のフォルダーの中へ入る）。
+    segments.pop();
+    segments
+}
+
 /// 畳んだ顛末から、届かなかった項目の列を組む（#1904）。
 ///
-/// [`PostItemVerdict::Transferred`] は入らない——sink がそちらを `captured` へ回すので
-/// ここへは来ないが、写像として落としておく（種別が増えたときに黙って混ざらないように）。
+/// **[`PostItemVerdict::Transferred`] はここで落とす。** sink は運べた項目も顛末バッファへ
+/// 入れる——入れないと `COPYENGINE_S_PENDING`（確認 UI の表示中）が最後のイベントとして
+/// 残り、**運べた項目が理由「不明」で一覧に並ぶ**（PR#1915 の実機検証で発覚）。
+/// 除外は「最後のイベントで確定させた後」でなければ意味を持たない。
 fn unfinished_from_verdicts(folded: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<UnfinishedItem> {
     folded
         .iter()
@@ -1321,6 +1400,89 @@ mod tests {
         }
     }
 
+    // ─── 投入時トップレベルとの関係づけ（#1904）──────────────────────────
+
+    /// トップレベル項目そのものは自分が owner で、宛先直下（相対階層は空）。
+    #[test]
+    fn a_top_level_item_owns_itself() {
+        let tops = vec![PathBuf::from("C:\\src\\file.txt")];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\file.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\src\\file.txt"));
+        assert_eq!(item.name, "file.txt");
+        assert!(item.rel_dir.is_empty(), "{:?}", item.rel_dir);
+    }
+
+    /// 配下の葉は、**トップレベルの親から見た置き場所**を持つ（自分の名前は含まない）。
+    /// ここが空だと、再試行が宛先直下へ落ちて階層が潰れる。
+    #[test]
+    fn a_descendant_gets_its_place_under_the_top_level() {
+        let tops = vec![PathBuf::from("C:\\src\\box")];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\src\\box"));
+        assert_eq!(item.rel_dir, vec!["box".to_string(), "inner".to_string()]);
+    }
+
+    /// トップレベル直下のファイルは、トップレベルの名前だけを階層に持つ。
+    #[test]
+    fn a_direct_child_gets_only_the_top_level_name() {
+        let tops = vec![PathBuf::from("C:\\src\\box")];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\box\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.rel_dir, vec!["box".to_string()]);
+    }
+
+    /// **入れ子の選択ではいちばん深いトップレベル項目に付ける。** `box` と `box\inner` を
+    /// 同時に運んだとき葉の祖先は両方だが、`box\inner` もトップレベルとして `dest\inner` へ
+    /// 運ばれている。浅いほうを選ぶと、宛先に無い `dest\box\inner\` を作ってしまう。
+    #[test]
+    fn the_deepest_matching_top_level_item_wins() {
+        let tops = vec![
+            PathBuf::from("C:\\src\\box"),
+            PathBuf::from("C:\\src\\box\\inner"),
+        ];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\box\\inner\\b.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_eq!(item.top_src, PathBuf::from("C:\\src\\box\\inner"));
+        assert_eq!(item.rel_dir, vec!["inner".to_string()]);
+    }
+
+    /// **接頭辞が一致するだけの隣は配下ではない。** `C:\s\box2` は `C:\s\box` で始まるが
+    /// 別のフォルダーで、文字列の前方一致で拾うと隣の項目を巻き込む（`Path::starts_with` は
+    /// セグメント単位なので拾わない——その性質に乗っていることをここで固定する）。
+    #[test]
+    fn a_sibling_sharing_a_name_prefix_is_not_a_descendant() {
+        let tops = vec![PathBuf::from("C:\\src\\box")];
+        let item = attribute_to_top_level(
+            &tops,
+            PathBuf::from("C:\\src\\box2\\a.txt"),
+            UnfinishedKind::Skipped,
+        );
+        assert_ne!(
+            item.top_src,
+            PathBuf::from("C:\\src\\box"),
+            "隣のフォルダーを配下として拾っている"
+        );
+        assert_eq!(
+            item.top_src,
+            PathBuf::from("C:\\src\\box2\\a.txt"),
+            "属さない項目は自分自身を owner にする"
+        );
+    }
+
     // ─── Post イベントの畳み込みと中断の解釈（#1904）────────────────────────
 
     /// `(パス, 顛末, hr)` の組を作る近道。
@@ -1341,6 +1503,26 @@ mod tests {
         assert_eq!(folded.len(), 1, "同じ項目は 1 行に畳まれること");
         assert_eq!(folded[0].1, PostItemVerdict::Failed);
         assert_eq!(folded[0].2, 0x8027_0000, "hr も最後のものであること");
+    }
+
+    /// **上書き確認を経て運べた項目は一覧に載らない**（PR#1915 の実機検証で見つかった穴の回帰）。
+    ///
+    /// OS の確認 UI が出ている間は `COPYENGINE_S_PENDING` が届き、利用者が「コピーして
+    /// 置き換える」を選ぶと成功イベントが続く。成功を顛末バッファへ入れていなかったときは
+    /// `Pending` が最後のまま残り、**実際には上書きできた項目が理由「不明」で一覧に並んだ**。
+    #[test]
+    fn an_item_that_succeeded_after_the_confirmation_is_not_listed() {
+        let raw = vec![
+            ev("C:\\s\\dup.txt", PostItemVerdict::Pending, 0x0027_000B),
+            ev("C:\\s\\dup.txt", PostItemVerdict::Transferred, 0),
+        ];
+        let folded = fold_verdicts(&raw);
+        assert_eq!(folded[0].1, PostItemVerdict::Transferred, "最後が結末");
+        assert!(
+            unfinished_from_verdicts(&folded).is_empty(),
+            "運べた項目が一覧に残っている: {:?}",
+            unfinished_from_verdicts(&folded)
+        );
     }
 
     /// 畳んだ結果の並びは**初出の順**。並べ替えると、転送のどこで何が起きたのかを追えない。
