@@ -4531,6 +4531,14 @@ mod tests {
 
         for (armed, source, y, handled_expected, why) in cases {
             let (mut state, mgr, section, pins, _real) = pinned_reorder_tree();
+            // `handle_external_drop` の戻り値は **`submit_transfer` の成否**（#1484）。
+            // ドラッグ元へ返す `DROPEFFECT` になるので、操作前の確認で断られてジョブが 1 件も
+            // 投入されなければ `DROPEFFECT_NONE` を返さなければならない。ジョブマネージャーを
+            // 据えないと「引き受けたが投入器が無い」まで「拒否された」と読むことになり、
+            // ここが本番と違う条件で緑になる。
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
             let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
             // 先頭のピン `c` を展開して子を持たせる。可視行は
             // `0:見出し 1:c 2:c の子 3:a 4:b`。
@@ -4572,6 +4580,60 @@ mod tests {
                 "ピンの並び: {why}"
             );
             assert_eq!(pin_order(&mgr), ["c", "a", "b"], "config の並び: {why}");
+        }
+    }
+
+    /// 外部ドロップの確認（#1484）を断ったら、**ドロップを引き受けなかった**と返す。
+    ///
+    /// 戻り値は `IDropTarget::Drop` がドラッグ元へ返す `DROPEFFECT` になる（真＝`COPY`＝受理
+    /// 成功 / 偽＝`NONE`）。ジョブが 1 件も投入されていないのに受理成功を返すと、ドラッグ元の
+    /// アプリには「コピーが成立した」と伝わる（PR#1914 のレビュー指摘）。
+    ///
+    /// **承諾側も測る**——常に偽を返す退行なら、断った側だけ見ていても緑のまま通る。
+    #[test]
+    fn a_refused_external_drop_confirmation_is_not_accepted() {
+        use crate::presentation::components::specs::DropDestination;
+        use crate::presentation::windows::window_state::FileOperationController;
+        use windows::Win32::Foundation::HWND;
+
+        for (answer, expected, why) in [
+            (false, false, "断ったらドロップは成立していない"),
+            (true, true, "承諾したら従来どおり受理する"),
+        ] {
+            let (mut state, _mgr, _section, _pins, _real) = pinned_reorder_tree();
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+            // コピー / 移動の両方を確認対象にする——外部ドロップの向きは
+            // `default_is_move` が同一 FS かどうかで決めるので、片方だけだと
+            // 「そもそも確認が出ていない」を「承諾した」と読みかねない。
+            let config = crate::tests::temp_files::TempConfig::new();
+            std::fs::write(
+                config.path(),
+                "[confirmations]\nbefore_copy = true\nbefore_move = true\n",
+            )
+            .expect("設定ファイルを書けるべき");
+            state.services.config_repository = Some(config.shared());
+            let dialogs = Arc::new(MockDialogService::new());
+            dialogs.push_confirm_result(answer);
+            state.services.dialog_service = dialogs.clone();
+
+            let view = state.ui.tree_view_state.view.as_ref().unwrap().get_handle();
+            let handled = FileOperationController::handle_external_drop(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                vec![PathBuf::from("C:\\outside\\file.txt")],
+                DropDestination::View { view, x: 0, y: 5 },
+                false,
+                false,
+            );
+
+            assert_eq!(
+                dialogs.confirm_calls.lock().unwrap().len(),
+                1,
+                "確認ダイアログが出ていない（設定が届いていない）: {why}"
+            );
+            assert_eq!(handled, expected, "{why}");
         }
     }
 

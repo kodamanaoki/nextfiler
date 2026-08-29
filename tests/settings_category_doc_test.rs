@@ -49,8 +49,8 @@ struct Measured {
     name: String,
     /// `CATEGORIES` の並び順 ＝ パネル index ＝ ツリーノードの `lParam`。
     idx: usize,
-    /// 親を持つ（ツリー図では 1 段インデントされる）。
-    is_child: bool,
+    /// 祖先の数（0 = ルート）。ツリー図ではこの数だけ段が下がる。
+    depth: usize,
     /// 右ペインのパネルのファイル名。`None` は `make_panel: None`（`EmptyPanel`）。
     panel_file: Option<String>,
 }
@@ -71,11 +71,28 @@ fn measure() -> Vec<Measured> {
             Measured {
                 name,
                 idx,
-                is_child: c.parent.is_some(),
+                depth: category_depth(c.id),
                 panel_file: panels[idx].1.clone(),
             }
         })
         .collect()
+}
+
+/// `id` の祖先の数（0 = ルート）。親を辿るだけで、循環は `category.rs` の
+/// `parent_ids_exist_and_precede_children` が別に禁じている（前方参照を許さないので循環は作れない）。
+fn category_depth(id: &str) -> usize {
+    let mut depth = 0;
+    let mut current = id;
+    while let Some(parent) = CATEGORIES
+        .iter()
+        .find(|c| c.id == current)
+        .and_then(|c| c.parent)
+    {
+        depth += 1;
+        current = parent;
+        assert!(depth <= CATEGORIES.len(), "`{id}` の親子関係が循環している");
+    }
+    depth
 }
 
 /// `category.rs` の `CATEGORIES` 定義を読んで、カテゴリごとの (id, パネルファイル名) を得る。
@@ -186,7 +203,8 @@ fn panel_files_on_disk() -> BTreeSet<String> {
 struct TreeLine {
     name: String,
     idx: usize,
-    is_child: bool,
+    /// 段の深さ（0 = ルート）。図では `│` の数 + 1 が子行の深さになる。
+    depth: usize,
     /// 子行の罫線（`├` または `└`）。ルート行は `None`。
     connector: Option<char>,
 }
@@ -249,16 +267,19 @@ fn documented_tree(section_31: &str) -> Vec<TreeLine> {
         if raw.trim().is_empty() {
             continue;
         }
-        // 子行は `  ├── ` / `  └── ` で始まる。ルート行はインデント無し。
-        let (rest, connector) = match raw.trim_start().chars().next() {
-            Some(c @ ('├' | '└')) => {
-                let after = raw
-                    .trim_start()
-                    .trim_start_matches(['├', '└', '─'])
-                    .trim_start();
-                (after, Some(c))
-            }
-            _ => (raw.trim(), None),
+        // 子行は `  ├── ` / `  └── ` で始まり、**さらに 1 段下がるごとに `│` が 1 本増える**
+        // （`  │   ├── `）。ルート行はインデント無し。深さは罫線の数え上げだけで決まるので、
+        // 空白の入れ方が多少ぶれても読み取れる。
+        let trimmed = raw.trim_start();
+        let bars = trimmed.chars().filter(|c| *c == '│').count();
+        let head = trimmed.trim_start_matches(['│', ' ']);
+        let (rest, depth, connector) = match head.chars().next() {
+            Some(c @ ('├' | '└')) => (
+                head.trim_start_matches(['├', '└', '─']).trim_start(),
+                bars + 1,
+                Some(c),
+            ),
+            _ => (raw.trim(), 0, None),
         };
         let (name, idx) = split_suffix(rest, " (idx=", ")").unwrap_or_else(|| {
             panic!("{DOC_REL} の 3.1 のツリー行 `{raw}` が `名前 (idx=N)` の形になっていない")
@@ -266,7 +287,7 @@ fn documented_tree(section_31: &str) -> Vec<TreeLine> {
         lines.push(TreeLine {
             name,
             idx,
-            is_child: connector.is_some(),
+            depth,
             connector,
         });
     }
@@ -386,48 +407,40 @@ fn tree_diagram_matches_categories() {
     let tree = documented_tree(section(&doc, "### 3.1 全体構成"));
     let measured = measure();
 
-    // ツリー図は「行の並び」だけで親子を表すので、その表現が成り立つ 2 つの前提を先に確かめる。
-    // どちらかが崩れると、図と `CATEGORIES` の行が 1 対 1 で対応していても**図が示す親が
+    // ツリー図は「行の並びと段の深さ」だけで親子を表すので、その表現が成り立つ前提を先に
+    // 確かめる。崩れると、図と `CATEGORIES` の行が 1 対 1 で対応していても**図が示す親が
     // 実装の親と違う**——比較が通ったまま図だけ嘘になるので、比較の前に落とす。
-    let mut last_root: Option<&str> = None;
+    //
+    // 前提: 子は親の直後に連続して並ぶ（図では直前の「1 段浅い行」の下にぶら下がって見える）。
+    // 深さは何段でもよい（#1484 で 3 段目が要った）ので、段ごとに直近の行を控えて突き合わせる。
+    let mut last_at_depth: Vec<&str> = Vec::new();
     for (i, c) in CATEGORIES.iter().enumerate() {
-        let Some(parent) = c.parent else {
-            last_root = Some(c.id);
-            continue;
-        };
-        // 前提 1: 段は 2 つまで（3 段目を `  ├── ` 1 種類のインデントでは書き分けられない）。
-        let grandparent = CATEGORIES
-            .iter()
-            .find(|p| p.id == parent)
-            .and_then(|p| p.parent);
-        assert!(
-            grandparent.is_none(),
-            "`{}`（idx={i}）が 3 段目のカテゴリになっている。3.1 のツリー図は 2 段しか\
-             表せないので、文書の図とこのテストの読み取りを先に決め直す",
-            c.id
-        );
-        // 前提 2: 子は親の直後に連続して並ぶ（図では直前のルート行の下にぶら下がって見える）。
-        assert_eq!(
-            Some(parent),
-            last_root,
-            "`{}`（idx={i}）の親は `{parent}` だが、図の上では直前のルート `{}` の子に見える。\
-             子は親の直後に連続して並べる（`CATEGORIES` の並び順がそのままツリーの表示順）",
-            c.id,
-            last_root.unwrap_or("（無し）")
-        );
+        let depth = category_depth(c.id);
+        if let Some(parent) = c.parent {
+            assert_eq!(
+                Some(parent),
+                last_at_depth.get(depth - 1).copied(),
+                "`{}`（idx={i}）の親は `{parent}` だが、図の上では直前の `{}` の子に見える。\
+                 子は親の直後に連続して並べる（`CATEGORIES` の並び順がそのままツリーの表示順）",
+                c.id,
+                last_at_depth.get(depth - 1).copied().unwrap_or("（無し）")
+            );
+        }
+        last_at_depth.truncate(depth);
+        last_at_depth.push(c.id);
     }
 
-    let fmt = |name: &str, idx: usize, is_child: bool| {
-        format!("{}{name} (idx={idx})", if is_child { "  └ " } else { "" })
+    let fmt = |name: &str, idx: usize, depth: usize| {
+        format!("{}{name} (idx={idx})", "  └ ".repeat(depth))
     };
     compare_rows(
         &tree
             .iter()
-            .map(|l| fmt(&l.name, l.idx, l.is_child))
+            .map(|l| fmt(&l.name, l.idx, l.depth))
             .collect::<Vec<_>>(),
         &measured
             .iter()
-            .map(|m| fmt(&m.name, m.idx, m.is_child))
+            .map(|m| fmt(&m.name, m.idx, m.depth))
             .collect::<Vec<_>>(),
         "3.1 のツリー図",
     );
@@ -437,7 +450,12 @@ fn tree_diagram_matches_categories() {
         let Some(connector) = line.connector else {
             continue;
         };
-        let is_last_child = tree.get(i + 1).is_none_or(|next| !next.is_child);
+        // 同じ段の兄弟が後ろに続いていなければ最後の子。**孫を挟んでも「続いている」**ので、
+        // 自分より深い行は読み飛ばし、最初に現れた「同じ段以下」の行で決める。
+        let is_last_child = tree[i + 1..]
+            .iter()
+            .find(|next| next.depth <= line.depth)
+            .is_none_or(|next| next.depth < line.depth);
         let expected = if is_last_child { '└' } else { '├' };
         assert_eq!(
             connector, expected,

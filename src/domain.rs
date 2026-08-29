@@ -2,6 +2,7 @@ pub mod acl;
 pub mod auth;
 pub mod cloud_web_url;
 pub mod config;
+pub mod confirm_policy;
 pub mod connection_profile;
 pub mod connection_provider;
 pub mod connection_registry;

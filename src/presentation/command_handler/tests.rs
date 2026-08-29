@@ -2957,3 +2957,614 @@ fn permanent_delete_keeps_the_untrashable_items() {
         fs.get_calls()
     );
 }
+
+// ─── 操作確認ポリシー（#1484） ──────────────────────────────────────────────
+
+/// `[confirmations]` を**実ファイルへ**書く。
+///
+/// `WindowState::new` へ渡す `AppConfig` は起動時の復元に使われるだけで、
+/// `WindowState::confirmation_policy` が読むのは `ConfigRepository`（＝ファイル）のほう。
+/// ここを取り違えると、設定が届いていないのに緑になる。
+fn write_confirmations(setup: &TestSetup, body: &str) {
+    std::fs::write(
+        setup._config_file.path(),
+        format!("[confirmations]\n{body}"),
+    )
+    .expect("設定ファイルを書けるべき");
+}
+
+/// 削除の確認を切ると、**確認ダイアログを出さずに**消える（#1484）。
+///
+/// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録が無い**ことで見る。
+/// モックの既定の戻り値は `false` なので、結果だけでは「出して断られた」と区別できない。
+#[test]
+fn turning_off_the_delete_confirmation_deletes_without_asking() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    write_confirmations(&setup, "before_delete = false\n");
+    let dialogs = setup.attach_dialog_service();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    let fs = setup.fs.clone();
+
+    FileOperationController::handle_delete_paths_with_fs(
+        &mut setup.state,
+        delete_targets(&["a.txt"]),
+        fs.clone(),
+        HWND(std::ptr::null_mut()),
+        false,
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
+
+    assert!(
+        dialogs.delete_confirm_names.lock().unwrap().is_empty(),
+        "確認を切ったのにダイアログを出した"
+    );
+    assert!(
+        fs.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::DeleteItems(_))),
+        "確認を切ったら削除まで進むべき: {:?}",
+        fs.get_calls()
+    );
+}
+
+/// 通常削除と恒久削除の確認は**別々のトグル**（#1484）。
+///
+/// Files の「完全削除のみ確認する」に当たる組み合わせ（通常オフ / 恒久オン）が成立すること。
+/// 1 つのフィールドを両方が読んでいると、ここで恒久削除まで無確認になる。
+#[test]
+fn the_permanent_delete_confirmation_has_its_own_toggle() {
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    write_confirmations(
+        &setup,
+        "before_delete = false\nbefore_permanent_delete = true\n",
+    );
+    let dialogs = setup.attach_dialog_service();
+    let (notifier, _rx) = setup.attach_job_manager_capturing();
+    dialogs
+        .delete_confirm_results
+        .lock()
+        .unwrap()
+        .push_back(true);
+    let fs = setup.fs.clone();
+
+    FileOperationController::handle_delete_paths_with_fs(
+        &mut setup.state,
+        delete_targets(&["a.txt"]),
+        fs.clone(),
+        HWND(std::ptr::null_mut()),
+        true,
+    );
+    notifier.wait_for_completion(crate::application::job_manager::file_op::DELETE_ITEMS);
+
+    assert_eq!(
+        *dialogs.delete_confirm_names.lock().unwrap(),
+        vec!["a.txt".to_string()],
+        "恒久削除の確認まで消えている"
+    );
+    assert_eq!(
+        *dialogs.delete_confirm_permanent.lock().unwrap(),
+        Some(true)
+    );
+}
+
+/// 転送のテスト用に、2 ペイン・一覧・ジョブマネージャーを据える。
+///
+/// アクティブペイン（0）は `C:\test_dir` に `a.txt` が 1 件あり、カーソルはその行。
+/// 逆ペイン（1）は `C:\other_dir`＝転送の宛先。
+fn setup_for_transfer(setup: &mut TestSetup) -> Arc<MockDialogService> {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    setup.make_dual_panes("C:\\other_dir");
+    let dialogs = setup.attach_dialog_service();
+    setup.attach_list_views(
+        vec![FileItem::new(
+            "a.txt".to_string(),
+            std::path::PathBuf::from("C:\\test_dir\\a.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        )],
+        vec![],
+    );
+    setup.attach_job_manager();
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+    setup.state.ui.pane_manager.set_active_pane_index(0);
+    dialogs
+}
+
+/// 既定ではコピーの前に確認しない＝**現行挙動**（#1484）。
+#[test]
+fn a_copy_does_not_ask_by_default() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+
+    FileOperationController::handle_transfer_paths(
+        &mut setup.state,
+        HWND(std::ptr::null_mut()),
+        false,
+        TransferPlacement::Flat,
+    );
+
+    assert!(
+        dialogs.confirm_calls.lock().unwrap().is_empty(),
+        "既定で確認ダイアログを出した"
+    );
+    assert!(
+        setup.state.ui.processing_tasks_count > 0,
+        "既定ではそのまま転送を投入するべき"
+    );
+}
+
+/// コピーの確認を入れると出て、**断ればジョブを投入しない**（#1484）。
+///
+/// 本文には件数と宛先が入る——「コピーしますか」だけでは、どこへ運ぼうとしているのかが
+/// 分からないまま Yes を押すことになる。
+#[test]
+fn turning_on_the_copy_confirmation_asks_and_a_refusal_submits_nothing() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations(&setup, "before_copy = true\n");
+    // 戻り値を積まない＝モックの既定 `false`（断る）。
+
+    FileOperationController::handle_transfer_paths(
+        &mut setup.state,
+        HWND(std::ptr::null_mut()),
+        false,
+        TransferPlacement::Flat,
+    );
+
+    let calls = dialogs.confirm_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "確認ダイアログが出ていない");
+    // 期待値も `fl!` で作る（#1663）。キーを直書きすると、同じバイナリ内で `i18n::init` を
+    // 呼ぶテストが先に走ったときだけ落ちる＝テスト順に依存する。
+    // 対象 1 件のコピー用の文言が選ばれたことはこれで確定し、その文面に対象名と宛先が入るかは
+    // カタログを直に読む `the_transfer_confirmation_names_the_items_and_the_destination` が見る。
+    assert_eq!(
+        calls[0].0,
+        crate::fl!("confirm-transfer-copy-title"),
+        "コピーの確認の見出しになっていない"
+    );
+    assert_eq!(
+        calls[0].1,
+        crate::fl!(
+            "confirm-transfer-copy-one",
+            name = "a.txt",
+            dest = "C:\\other_dir"
+        ),
+        "対象 1 件のコピー用の文言になっていない"
+    );
+    assert_eq!(
+        setup.state.ui.processing_tasks_count, 0,
+        "断ったのに転送を投入した"
+    );
+    // **ラベルも降ろす。** `current_op_label` を消費するのは `with_job_manager_history` の
+    // `take()` だけなので、断って抜けると残留し、次に投入されたラベルを持たないジョブ
+    // （新規フォルダー・新規ファイル）の進捗が「コピー」と名乗る。
+    assert_eq!(
+        setup.state.ui.current_op_label, None,
+        "断ったのに操作ラベルが残っている"
+    );
+}
+
+/// 転送の確認は**対象と宛先を名乗る**（#1484）。
+///
+/// 「コピーしますか」だけでは、どこへ運ぼうとしているのかが分からないまま Yes を押すことに
+/// なる。i18n を初期化せずカタログを直に読む（#1384 / #1663）ので、ja / en の**両方**を測る
+/// ——片方だけ引数を落とすと、その言語でだけ宛先が消える。
+#[test]
+fn the_transfer_confirmation_names_the_items_and_the_destination() {
+    let catalogs = [
+        ("ja", include_str!("../../../assets/i18n/ja/nextfiler.ftl")),
+        ("en", include_str!("../../../assets/i18n/en/nextfiler.ftl")),
+    ];
+    // (キー, 本文に必ず現れる変数)
+    let expected: [(&str, &[&str]); 6] = [
+        ("confirm-transfer-copy-title", &[]),
+        ("confirm-transfer-move-title", &[]),
+        ("confirm-transfer-copy-one", &["$name", "$dest"]),
+        ("confirm-transfer-move-one", &["$name", "$dest"]),
+        ("confirm-transfer-copy", &["$count", "$dest"]),
+        ("confirm-transfer-move", &["$count", "$dest"]),
+    ];
+
+    for (lang, src) in catalogs {
+        for (key, vars) in expected {
+            let line = src
+                .lines()
+                .find(|l| l.strip_prefix(key).is_some_and(|r| r.starts_with(" = ")))
+                .unwrap_or_else(|| panic!("{lang} に {key} が無い"));
+            for var in vars {
+                assert!(
+                    line.contains(var),
+                    "{lang} の {key} に {var} が無い: {line}"
+                );
+            }
+        }
+    }
+}
+
+/// コピーの確認を入れても、**移動のトグルは別**（#1484）。
+///
+/// 1 つのフィールドを両方が読んでいると、「コピーだけ確認する」設定が移動まで止める。
+#[test]
+fn the_copy_toggle_does_not_gate_a_move() {
+    use crate::domain::file_system::TransferPlacement;
+    use crate::presentation::windows::window_state::FileOperationController;
+
+    let mut setup = TestSetup::new();
+    let dialogs = setup_for_transfer(&mut setup);
+    write_confirmations(&setup, "before_copy = true\nbefore_move = false\n");
+
+    FileOperationController::handle_transfer_paths(
+        &mut setup.state,
+        HWND(std::ptr::null_mut()),
+        true,
+        TransferPlacement::Flat,
+    );
+
+    assert!(
+        dialogs.confirm_calls.lock().unwrap().is_empty(),
+        "移動なのにコピーのトグルで止まった"
+    );
+    assert!(setup.state.ui.processing_tasks_count > 0);
+}
+
+// ─── マーク無しで操作コマンドが来たときの門番（#1484） ──────────────────────
+
+/// 表に載せた id が全部**実在し、実際にディスパッチされる**こと（#1484）。
+///
+/// 綴りだけの誤りはコンパイルで落ちるが、「配線されていない id を門番だけが知っている」は
+/// 落ちない——その id はメニューにもキーにも現れないので、門番は永久に空振りする。
+/// #1197 の `every_command_id_reaches_a_handler` と同じ入力（`HANDLED_ID_TABLES`）で測る。
+#[test]
+fn every_mark_consuming_command_is_defined_and_dispatched() {
+    let handled: std::collections::HashSet<usize> = super::HANDLED_ID_TABLES
+        .iter()
+        .flat_map(|ids| ids.iter().copied())
+        .collect();
+
+    for (id, _) in super::MARK_CONSUMING_COMMANDS {
+        let name = menu::ALL_MENU_IDS
+            .iter()
+            .find(|&&(_, defined)| defined == *id)
+            .map(|&(name, _)| name)
+            .unwrap_or_else(|| panic!("id={id} は定義済みの IDM_* ではない"));
+        assert!(
+            handled.contains(id),
+            "{name} はどのハンドラーからもディスパッチされない（門番だけが知っている id）"
+        );
+    }
+}
+
+/// 表に重複が無いこと（#1484）。重複しても動作は変わらないが、種別を整理したときの
+/// 消し忘れがそのまま残る。
+#[test]
+fn the_mark_consuming_table_has_no_duplicates() {
+    let unique: std::collections::BTreeSet<usize> = super::MARK_CONSUMING_COMMANDS
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(unique.len(), super::MARK_CONSUMING_COMMANDS.len());
+}
+
+/// 表に**載せていない**コマンドが門番に引っかからないこと（#1484）。
+///
+/// 「開く」「情報の表示」「パスの複写」は対象がマーク集合ではないので、`Nothing` を選んでも
+/// これまでどおり動かなければならない。**表に足しすぎたときに落ちる向き**の検査で、
+/// `every_mark_consuming_command_is_defined_and_dispatched`（載せた id が実在するか）とは
+/// 反対側を見る。
+#[test]
+fn read_only_and_cursor_commands_stay_out_of_the_table() {
+    for (name, id) in [
+        ("IDM_FILE_EXECUTE", menu::IDM_FILE_EXECUTE),
+        ("IDM_FILE_VIEW", menu::IDM_FILE_VIEW),
+        ("IDM_FILE_EDIT", menu::IDM_FILE_EDIT),
+        ("IDM_FILE_INFO", menu::IDM_FILE_INFO),
+        ("IDM_COPY_PATH", menu::IDM_COPY_PATH),
+        ("IDM_COPY_NAME", menu::IDM_COPY_NAME),
+        ("IDM_CLIPBOARD_PASTE", menu::IDM_CLIPBOARD_PASTE),
+        ("IDM_PASTE_INTO_FOLDER", menu::IDM_PASTE_INTO_FOLDER),
+        ("IDM_EDIT_RENAME_INLINE", menu::IDM_EDIT_RENAME_INLINE),
+        ("IDM_SELECT_TOGGLE", menu::IDM_SELECT_TOGGLE),
+        ("IDM_EDIT_UNDO", menu::IDM_EDIT_UNDO),
+    ] {
+        assert!(
+            !super::MARK_CONSUMING_COMMANDS
+                .iter()
+                .any(|(cmd, _)| *cmd == id),
+            "{name} は対象がマーク集合ではないので門番に載せない"
+        );
+    }
+}
+
+/// 門番のテスト用に、`[confirmations]` を書いた設定ファイルを持つ `TestSetup` を組む。
+///
+/// **config は実ファイルへ書く**。`WindowState::new` へ渡す `AppConfig` は起動時の復元に
+/// 使われるだけで、`WindowState::confirmation_policy` が読むのは `ConfigRepository`
+/// （＝ファイル）のほう。ここを取り違えると、設定が届いていないのに緑になる。
+fn setup_with_unmarked_action(action: &str) -> TestSetup {
+    let setup = TestSetup::new();
+    write_confirmations(&setup, &format!("unmarked_action = \"{action}\"\n"));
+    assert_eq!(
+        setup.state.confirmation_policy().unmarked,
+        crate::domain::confirm_policy::UnmarkedAction::from_config_str(Some(action)),
+        "設定がリポジトリ経由で届いていない"
+    );
+    setup
+}
+
+/// 一覧へ項目を据え、フォーカスを一覧の `focused` 行に置く。`checked` はチェック済みの行。
+fn seed_list_for_gate(setup: &mut TestSetup, items: Vec<FileItem>, focused: i32, checked: &[i32]) {
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let view = crate::tests::mocks::MockListView::new();
+    view.set_model(Box::new(FileItemModel::new(items)));
+    *view.selected_index.lock().unwrap() = Some(focused);
+    *view.checked_indices.lock().unwrap() = checked.to_vec();
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab_mut()
+        .list_view = Some(Box::new(view));
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+}
+
+/// 一覧のチェック済み行（表示順）。
+fn checked_rows(setup: &TestSetup) -> Vec<i32> {
+    setup.state.ui.pane_manager.panes[0]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .expect("一覧を据えてあるべき")
+        .get_selected_item_indices()
+}
+
+fn two_files() -> Vec<FileItem> {
+    ["a.txt", "b.txt"]
+        .into_iter()
+        .map(|name| {
+            FileItem::new(
+                name.to_string(),
+                std::path::PathBuf::from(format!("C:\\{name}")),
+                FileType::File,
+                0,
+                None,
+                0,
+            )
+        })
+        .collect()
+}
+
+/// 既定（`operate`）ではこれまでどおり通す（#1484）。**現行挙動そのもの**を固定する。
+#[test]
+fn the_default_unmarked_action_lets_every_command_through() {
+    let mut setup = TestSetup::new();
+    seed_list_for_gate(&mut setup, two_files(), 0, &[]);
+
+    for (id, _) in super::MARK_CONSUMING_COMMANDS {
+        assert!(
+            super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id),
+            "id={id} が既定の設定で止められた"
+        );
+    }
+    assert!(
+        checked_rows(&setup).is_empty(),
+        "既定でマークを付けてはならない"
+    );
+}
+
+/// `nothing`: マークが無ければ操作コマンドを通さず、**マークも付けない**（#1484）。
+#[test]
+fn nothing_blocks_the_command_without_marking() {
+    let mut setup = setup_with_unmarked_action("nothing");
+    seed_list_for_gate(&mut setup, two_files(), 0, &[]);
+
+    assert!(!super::CommandHandler::passes_unmarked_gate(
+        &mut setup.state,
+        menu::IDM_EDIT_DELETE
+    ));
+    assert!(
+        checked_rows(&setup).is_empty(),
+        "「何もしない」がマークを付けた"
+    );
+}
+
+/// `mark`: 1 回目でカーソル行にマークが付き操作は起きない。**2 回目は通る**（#1484）。
+///
+/// 「もう一度押せば実行される」は設定の説明そのものなので、1 回目だけを見て緑にしない。
+#[test]
+fn mark_checks_the_cursor_row_and_the_second_press_runs() {
+    let mut setup = setup_with_unmarked_action("mark");
+    seed_list_for_gate(&mut setup, two_files(), 1, &[]);
+
+    assert!(
+        !super::CommandHandler::passes_unmarked_gate(&mut setup.state, menu::IDM_EDIT_COPY),
+        "1 回目は操作を起こさない"
+    );
+    assert_eq!(
+        checked_rows(&setup),
+        vec![1],
+        "カーソル行がマークされていない"
+    );
+
+    assert!(
+        super::CommandHandler::passes_unmarked_gate(&mut setup.state, menu::IDM_EDIT_COPY),
+        "マークが付いた後の 2 回目は通る"
+    );
+    assert_eq!(checked_rows(&setup), vec![1], "2 回目でマークが動いた");
+}
+
+/// `mark` でも `..` にカーソルがあるときは何もしない（#1484 / #1274）。
+///
+/// `..` はファイル操作の対象にならないので、マークを付けても次の一手が同じ場所で止まる。
+/// **判定は種別で行う**——実ビュー任せにするとモックが弾かない分だけテストが優しくなる。
+#[test]
+fn mark_never_checks_the_parent_dir_row() {
+    let mut setup = setup_with_unmarked_action("mark");
+    let items = vec![FileItem::new(
+        "..".to_string(),
+        std::path::PathBuf::from("C:\\"),
+        FileType::ParentDir,
+        0,
+        None,
+        0,
+    )];
+    seed_list_for_gate(&mut setup, items, 0, &[]);
+
+    assert!(!super::CommandHandler::passes_unmarked_gate(
+        &mut setup.state,
+        menu::IDM_EDIT_DELETE
+    ));
+    assert!(checked_rows(&setup).is_empty(), "`..` をマークした");
+}
+
+/// チェックが 1 件でもあれば、設定に関係なく通す（#1484）。
+#[test]
+fn an_existing_mark_lets_the_command_through() {
+    for action in ["mark", "nothing"] {
+        let mut setup = setup_with_unmarked_action(action);
+        seed_list_for_gate(&mut setup, two_files(), 0, &[1]);
+
+        assert!(
+            super::CommandHandler::passes_unmarked_gate(&mut setup.state, menu::IDM_EDIT_DELETE),
+            "{action}: マーク済みなのに止められた"
+        );
+        assert_eq!(checked_rows(&setup), vec![1], "{action}: マークが増えた");
+    }
+}
+
+/// ツリーにフォーカスがあるとき、**素通りするのは対象がフォーカスに追随するコマンドだけ**
+/// （#1484 / PR#1914 のレビュー指摘）。
+///
+/// ツリーの対象はノードそのもので、マークという概念が無い——ここを見ないと、ツリーで押した
+/// 削除が「マークが無い」で黙って死ぬ。**一方で `ListOnly` を素通りさせてはいけない**：
+/// 複製・分割・属性変更は `panes[active_idx]` を直に引くので、ツリーを選んだままでも対象は
+/// 一覧のマーク集合になる。素通りすると未マークのカーソル行がそのまま操作される。
+///
+/// **表の全項目を分類どおりに測る**——1 件だけ見る形では、どれかが別の分類へ移ったときに
+/// 素通りする。
+#[test]
+fn a_tree_focus_bypasses_only_the_focus_following_commands() {
+    use crate::presentation::command_handler::MarkTarget;
+    use crate::presentation::windows::window_state::FocusedPane;
+
+    let mut setup = setup_with_unmarked_action("nothing");
+    seed_list_for_gate(&mut setup, two_files(), 0, &[]);
+    setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+
+    for (id, target) in super::MARK_CONSUMING_COMMANDS {
+        let passed = super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id);
+        match target {
+            // 書庫の外なので、書庫の中だけ一覧固定になるものはフォーカス追随と同じ扱い。
+            MarkTarget::FollowsFocus | MarkTarget::ListOnlyInArchive => assert!(
+                passed,
+                "id={id} はフォーカス追随なのにツリーフォーカスで止められた"
+            ),
+            MarkTarget::ListOnly => assert!(
+                !passed,
+                "id={id} は対象が一覧固定なのにツリーフォーカスで素通りした\
+                 （未マークのカーソル行がそのまま操作される）"
+            ),
+        }
+    }
+    assert!(
+        checked_rows(&setup).is_empty(),
+        "「何もしない」がマークを付けた"
+    );
+
+    // カレントを書庫の中へ移すと、`ListOnlyInArchive` は一覧固定側へ変わる（#1364）。
+    // `handle_extract_paths` はここで `extract_from_open_archive` へ分岐し、そちらは
+    // `pane_selection_entries`＝一覧固定なので、素通りさせると書庫の中のカーソル項目が
+    // マーク無しで取り出される（PR#1914 の 2 巡目の指摘）。
+    open_an_archive_in_the_active_pane(&mut setup);
+    for (id, target) in super::MARK_CONSUMING_COMMANDS {
+        let passed = super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id);
+        match target {
+            MarkTarget::FollowsFocus => {
+                assert!(passed, "id={id} はフォーカス追随なのに書庫の中で止められた")
+            }
+            MarkTarget::ListOnly | MarkTarget::ListOnlyInArchive => assert!(
+                !passed,
+                "id={id} は書庫の中では対象が一覧固定なのに素通りした"
+            ),
+        }
+    }
+    assert!(
+        checked_rows(&setup).is_empty(),
+        "「何もしない」がマークを付けた（書庫の中）"
+    );
+}
+
+/// アクティブペインのカレントを書庫の中（`archive://`）へ移す。
+///
+/// 実体は要らない——門番が見るのは `VirtualPath::is_in_archive()` だけで、`handle_extract_paths`
+/// が分岐に使うのと同じ値。`internal_path` を空にすると「書庫のルート」になる。
+fn open_an_archive_in_the_active_pane(setup: &mut TestSetup) {
+    let inside = VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
+            "C:\\test_dir\\a.zip",
+        ))),
+        internal_path: std::path::PathBuf::new(),
+    };
+    let active = setup.state.ui.pane_manager.active_pane_index();
+    setup.state.ui.pane_manager.panes[active]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(inside);
+    assert!(
+        setup.state.ui.pane_manager.panes[active]
+            .get_current_path()
+            .is_in_archive(),
+        "書庫の中へ移せていない"
+    );
+}
+
+/// 分類が両方とも実在すること（#1484）。
+///
+/// `a_tree_focus_bypasses_only_the_focus_following_commands` は表を走査するので、片方の分類が
+/// 空になっても緑のまま通る——**分類を 1 つに畳んだ退行**（レビュー指摘の修正を巻き戻した形）が
+/// 見えなくなる。
+#[test]
+fn both_mark_target_kinds_are_represented() {
+    use crate::presentation::command_handler::MarkTarget;
+
+    for kind in [
+        MarkTarget::FollowsFocus,
+        MarkTarget::ListOnly,
+        MarkTarget::ListOnlyInArchive,
+    ] {
+        assert!(
+            super::MARK_CONSUMING_COMMANDS
+                .iter()
+                .any(|(_, t)| *t == kind),
+            "{kind:?} のコマンドが 1 つも無い"
+        );
+    }
+}
+
+/// 表に無いコマンドは、マークが無くても止まらない（#1484）。
+#[test]
+fn a_command_outside_the_table_is_never_gated() {
+    let mut setup = setup_with_unmarked_action("nothing");
+    seed_list_for_gate(&mut setup, two_files(), 0, &[]);
+
+    for id in [
+        menu::IDM_FILE_EXECUTE,
+        menu::IDM_FILE_INFO,
+        menu::IDM_EDIT_UNDO,
+    ] {
+        assert!(
+            super::CommandHandler::passes_unmarked_gate(&mut setup.state, id),
+            "id={id} が門番に引っかかった"
+        );
+    }
+}
