@@ -1118,6 +1118,44 @@ mod tests {
         // 進捗ダイアログの抑止（#1021）と Undo（#560）は方針と無関係に常に付く。
         assert!(has(flags, FOF_SILENT));
         assert!(has(flags, FOF_ALLOWUNDO));
+        // **エラー UI は既定では抑止しない**（#1904）。利用者が張り付いている前提の経路で、
+        // 失敗したその場で「再試行 / スキップ」を選べるほうが速い。
+        assert!(!has(flags, FOF_NOERRORUI));
+    }
+
+    /// **無人モードのときだけエラー UI を抑止する**（#1904）。
+    ///
+    /// 付けないと、項目が 1 件失敗しただけでシェルのモーダルが出て**無人運転がそこで止まる**
+    /// （実測: 宛先を排他で開いたまま copy すると「使用中のフォルダー」が出た。
+    /// `transfer_outcome_probe::probe_error_ui_appears_without_noerrorui`）。
+    ///
+    /// 既定側（`ASK`）と事前承認（`PREAPPROVED`）に**付かない**ことも同じテストで見る——
+    /// 片方だけを見ていると、「常に付ける」へ倒す変異が緑で通る。事前承認（フォルダー同期
+    /// #940）は上書きの可否を承認しただけで、**エラーの扱いまで委ねられてはいない**。
+    #[test]
+    fn only_unattended_suppresses_the_shell_error_ui() {
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            assert!(
+                has(
+                    native_flags(ConflictHandling::unattended(policy)),
+                    FOF_NOERRORUI
+                ),
+                "{policy:?} でエラー UI が抑止されていない（1 件の失敗で無人運転が止まる）"
+            );
+        }
+        assert!(
+            !has(native_flags(ConflictHandling::ASK), FOF_NOERRORUI),
+            "既定でエラー UI を抑止すると、失敗がその場で見えなくなる"
+        );
+        assert!(
+            !has(native_flags(ConflictHandling::PREAPPROVED), FOF_NOERRORUI),
+            "承認されたのは上書きの可否だけで、エラーの扱いではない"
+        );
     }
 
     /// 事前承認（#940）は無人モードと**独立に**確認を抑止する。片方を消しても他方が抑止し
