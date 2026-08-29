@@ -137,13 +137,9 @@ fn draw_drop_highlight(
             let top = top.max(header_h);
             let bottom = (top + THICKNESS).min(height);
             // 挿入先の階層に合わせて線頭を下げる（ツリーの兄弟の並びを指していることを示す）。
-            let level = state
-                .model
-                .as_deref()
-                .and_then(|m| m.data(row))
-                .map(|r| r.level)
-                .unwrap_or(0);
-            let left = state.layouter.indent_x(level);
+            // 頭打ち後のインデント（#1907）を使う——素の `indent_x` だと深い階層で線だけが
+            // 名前セルより右へ出る。
+            let left = row_name_cell_geometry(state, row).map_or(0, |g| g.indent);
             if bottom > top && width > left {
                 unsafe {
                     let brush = CreateSolidBrush(color);
@@ -1826,6 +1822,9 @@ fn frame_backplate(
 /// 名前列の内訳矩形。行の描画とインラインリネーム（#899）が**同じ幾何**を使うための単一の
 /// 計算元。名前列は「チェックボックス（ツリーは展開トグル）→ アイコン → テキスト」の順に並ぶ。
 pub(super) struct NameCellGeometry {
+    /// ツリーのインデント（px）。頭打ち後の値（#1907）で、当たり判定とドロップ位置線が
+    /// 描画と同じ位置を指すために使う。
+    pub indent: i32,
     /// チェックボックス / 展開トグルの glyph 矩形。
     pub glyph: RECT,
     /// アイコンの左上。サイズは [`icon_extent`]。
@@ -1835,12 +1834,45 @@ pub(super) struct NameCellGeometry {
     pub text: RECT,
 }
 
+/// 名前セルへ必ず残すテキスト幅（96 DPI 基準・#1907）。
+///
+/// ツリーのインデントは階層に比例して伸びる一方、名前列の右端はクライアント幅で止まる
+/// （ツリーは横スクロールを持たない——[`sync_tree_column_width`] が `col_width = client_width`
+/// を入れる）。頭打ちが無いと残り幅が 0 以下になり、[`draw_name_text`] が `right <= left` で
+/// 描画そのものを打ち切るため**名前ラベルもインラインリネームの `EDIT` も 1px も出ない**。
+/// 144 DPI・ツリー幅 318px の実測では level 10 が「…」だけ、level 11 以降が完全な無表示だった。
+///
+/// 値は列ドラッグで作れる最小の列幅（[`COL_MIN_WIDTH`]）と同じにする——それより狭い名前列は
+/// **列幅の側からは作れない**ので、インデントの側からも作らない。
+///
+/// [`sync_tree_column_width`]: super::sync_tree_column_width
+const NAME_MIN_TEXT_WIDTH: i32 = COL_MIN_WIDTH;
+
 /// アイコンの一辺（ウィンドウ DPI 基準。100% で [`ICON_SIZE`]）。
 pub(super) fn icon_extent(dpi: u32) -> i32 {
     ICON_SIZE * dpi as i32 / 96
 }
 
+/// 名前セルの「インデント以外」の左オフセット（余白＋グリフ＋余白＋アイコン＋余白）。
+/// 96 DPI で 41、144 DPI で 55（#1907 の実測式 `text.left = 24*level + 55` の後半）。
+fn name_cell_fixed_width(dpi: u32) -> i32 {
+    let checkbox = (CHECKBOX_SIZE * dpi as i32 / 96).max(1);
+    CELL_PADDING + checkbox + CELL_PADDING + icon_extent(dpi) + CELL_PADDING
+}
+
+/// インデントの上限（px）。名前テキストへ `min_text` を残す位置で頭打ちにする（#1907）。
+///
+/// `fixed` は [`name_cell_fixed_width`]、`col_width` は名前列の幅。列がその 3 つを足した幅に
+/// 満たないときは 0＝インデントを付けない（負のインデントで左へはみ出させない）。
+fn max_name_indent(col_width: i32, fixed: i32, min_text: i32) -> i32 {
+    (col_width - CELL_PADDING - fixed - min_text).max(0)
+}
+
 /// 名前列（`col_x` が左端・幅 `col_width`）の内訳矩形を求める。`level` はツリーのインデント段数。
+///
+/// インデントは [`max_name_indent`] で頭打ちにする（#1907）。頭打ちに掛かった深さでは階層の
+/// 段差が読めなくなるが、掛からなければ**名前も展開トグルも画面の外**になる（実測）ので、
+/// 見えないより浅く見えるほうを採る。
 pub(super) fn name_cell_geometry(
     state: &ViewState,
     col_x: i32,
@@ -1850,7 +1882,12 @@ pub(super) fn name_cell_geometry(
     level: u16,
 ) -> NameCellGeometry {
     let icon = icon_extent(state.dpi);
-    let indent = state.layouter.indent_x(level);
+    let fixed = name_cell_fixed_width(state.dpi);
+    let min_text = NAME_MIN_TEXT_WIDTH * state.dpi as i32 / 96;
+    let indent = state
+        .layouter
+        .indent_x(level)
+        .min(max_name_indent(col_width, fixed, min_text));
     let glyph = checkbox_rect(state, col_x, row_y, row_h, indent);
     let icon_x = glyph.right + CELL_PADDING;
     let icon_y = row_y + (row_h - icon) / 2;
@@ -1860,12 +1897,41 @@ pub(super) fn name_cell_geometry(
         right: col_x + col_width - CELL_PADDING,
         bottom: row_y + row_h,
     };
+    // `fixed` は上の積み上げを畳んだ値。片方だけ動かすと頭打ちの位置が静かにずれる。
+    debug_assert_eq!(
+        text.left - col_x - indent,
+        fixed,
+        "name_cell_fixed_width が積み上げと食い違っている"
+    );
     NameCellGeometry {
+        indent,
         glyph,
         icon_x,
         icon_y,
         text,
     }
+}
+
+/// 行 `index` の名前セル幾何をビューから解決する。当たり判定（[`super::input`]）とドロップ
+/// 位置線が**描画と同じ矩形**を使うための入口。インデントの頭打ち（#1907）は列幅に依るので、
+/// `level` から直に [`Layouter::indent_x`] を引く経路を残すと描画とずれる。
+///
+/// 名前列は正準順で先頭に置かれる（`item_list_view` の metrics 構築が保証し、そのテストが
+/// 固定している）ので `col_x = 0`。
+///
+/// [`Layouter::indent_x`]: super::super::layouter::Layouter::indent_x
+pub(super) fn row_name_cell_geometry(state: &ViewState, index: usize) -> Option<NameCellGeometry> {
+    let row = state.layouter.row_rect(index)?;
+    let col = state.metrics.columns.first()?;
+    debug_assert_eq!(col.column, columns::NAME, "名前列は正準順で先頭");
+    let level = state
+        .model
+        .as_deref()
+        .and_then(|m| m.data(index))
+        .map_or(0, |r| r.level);
+    Some(name_cell_geometry(
+        state, 0, row.y, row.height, col.width, level,
+    ))
 }
 
 /// グリッドのラベルを描く `DT_*`（#1624）。**単一行**で中央寄せし、はみ出しは末尾省略へ倒す。
@@ -2160,8 +2226,9 @@ fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        BackplateColors, PaintArea, Rect, ScrollGuards, ScrollShift, dim_toward, dirty_rect,
-        fit_name_for_width, grid_label_format, grid_overlay_rect, overlay_badge_rect,
+        BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
+        ScrollGuards, ScrollShift, dim_toward, dirty_rect, fit_name_for_width, grid_label_format,
+        grid_overlay_rect, max_name_indent, name_cell_fixed_width, overlay_badge_rect,
         overlay_bleed, overlay_step, scroll_shift, touches,
     };
     use crate::presentation::theme::TextStyle;
@@ -2869,5 +2936,63 @@ mod tests {
             assert_eq!(fit_name_for_width(hdc, name, 112, true), None);
             assert!(fit_name_for_width(hdc, name, 112, false).is_some());
         });
+    }
+
+    /// 名前セルの固定分（インデント以外の左オフセット）。#1907 の実測 `text.left = 24*level + 55`
+    /// が拠って立つ値なので、積み上げを変えたらここで落ちる。
+    #[test]
+    fn the_name_cell_fixed_offset_matches_the_measured_constant() {
+        assert_eq!(name_cell_fixed_width(96), 4 + 13 + 4 + 16 + 4);
+        assert_eq!(name_cell_fixed_width(144), 55, "144 DPI: 4 + 19 + 4 + 24 + 4");
+    }
+
+    /// 深い階層でもインデントは名前テキストを食い尽くさない（#1907）。
+    ///
+    /// 144 DPI・ツリー幅 318px（実測時のペイン幅）で測る。頭打ちが無い側（`raw`）は
+    /// **level 11 で残り幅が負**になり、`draw_name_text` が `right <= left` で描画を打ち切る
+    /// ＝ラベルも `EDIT` も 1px も出ない（実機で level 11/12 が無表示・level 10 は「…」だけ）。
+    #[test]
+    fn a_deep_tree_indent_keeps_a_minimum_name_width() {
+        const DPI: i32 = 144;
+        const COL_WIDTH: i32 = 318;
+        let fixed = name_cell_fixed_width(DPI as u32);
+        let min_text = NAME_MIN_TEXT_WIDTH * DPI / 96;
+        let indent_per = INDENT_PER_LEVEL * DPI / 96;
+        let cap = max_name_indent(COL_WIDTH, fixed, min_text);
+        let text_width = |indent: i32| COL_WIDTH - CELL_PADDING - fixed - indent;
+
+        for level in 0..20i32 {
+            let raw = level * indent_per;
+            assert!(
+                text_width(raw.min(cap)) >= min_text,
+                "level {level}: 頭打ち後の残り幅が最小幅を割った"
+            );
+            // 収まる階層は素のインデントのまま（浅い側で段差が読めなくならない）。
+            if raw <= cap {
+                assert_eq!(raw.min(cap), raw, "level {level}: 収まる階層まで頭打ちにした");
+            }
+        }
+
+        // 頭打ちを外すと何が起きるかを同じ式で示す（変異の検査）。`.min(cap)` を消すと
+        // level 11 でこの assert と同じ状態になり、上のループが落ちる。
+        assert!(
+            text_width(11 * indent_per) <= 0,
+            "level 11 の素のインデントは残り幅を 0 以下にする（実測と一致）"
+        );
+        assert!(text_width(10 * indent_per) < min_text, "level 10 は「…」だけ");
+    }
+
+    /// 名前列が固定分＋最小テキスト幅に満たないときも、インデントは負にならない（#1907）。
+    ///
+    /// `col_width = 0` は列幅を測る側（`autofit`）が `text.left` を引くために渡す値。
+    #[test]
+    fn a_narrow_name_column_gets_no_indent_instead_of_a_negative_one() {
+        let fixed = name_cell_fixed_width(96);
+        assert_eq!(max_name_indent(0, fixed, NAME_MIN_TEXT_WIDTH), 0);
+        assert_eq!(max_name_indent(50, fixed, NAME_MIN_TEXT_WIDTH), 0);
+        assert_eq!(
+            max_name_indent(200, fixed, NAME_MIN_TEXT_WIDTH),
+            200 - CELL_PADDING - fixed - NAME_MIN_TEXT_WIDTH
+        );
     }
 }
