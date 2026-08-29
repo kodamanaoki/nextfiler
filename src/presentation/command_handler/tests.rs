@@ -3234,7 +3234,7 @@ fn every_mark_consuming_command_is_defined_and_dispatched() {
         .flat_map(|ids| ids.iter().copied())
         .collect();
 
-    for id in super::MARK_CONSUMING_COMMANDS {
+    for (id, _) in super::MARK_CONSUMING_COMMANDS {
         let name = menu::ALL_MENU_IDS
             .iter()
             .find(|&&(_, defined)| defined == *id)
@@ -3251,8 +3251,10 @@ fn every_mark_consuming_command_is_defined_and_dispatched() {
 /// 消し忘れがそのまま残る。
 #[test]
 fn the_mark_consuming_table_has_no_duplicates() {
-    let unique: std::collections::BTreeSet<&usize> =
-        super::MARK_CONSUMING_COMMANDS.iter().collect();
+    let unique: std::collections::BTreeSet<usize> = super::MARK_CONSUMING_COMMANDS
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
     assert_eq!(unique.len(), super::MARK_CONSUMING_COMMANDS.len());
 }
 
@@ -3278,7 +3280,9 @@ fn read_only_and_cursor_commands_stay_out_of_the_table() {
         ("IDM_EDIT_UNDO", menu::IDM_EDIT_UNDO),
     ] {
         assert!(
-            !super::MARK_CONSUMING_COMMANDS.contains(&id),
+            !super::MARK_CONSUMING_COMMANDS
+                .iter()
+                .any(|(cmd, _)| *cmd == id),
             "{name} は対象がマーク集合ではないので門番に載せない"
         );
     }
@@ -3346,7 +3350,7 @@ fn the_default_unmarked_action_lets_every_command_through() {
     let mut setup = TestSetup::new();
     seed_list_for_gate(&mut setup, two_files(), 0, &[]);
 
-    for id in super::MARK_CONSUMING_COMMANDS {
+    for (id, _) in super::MARK_CONSUMING_COMMANDS {
         assert!(
             super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id),
             "id={id} が既定の設定で止められた"
@@ -3438,22 +3442,62 @@ fn an_existing_mark_lets_the_command_through() {
     }
 }
 
-/// ツリーにフォーカスがあるときは素通り（#1484）。
+/// ツリーにフォーカスがあるとき、**素通りするのは対象がフォーカスに追随するコマンドだけ**
+/// （#1484 / PR#1914 のレビュー指摘）。
 ///
-/// ツリーの対象はノードそのもので、**マークという概念が無い**。ここを見ないと、
-/// ツリーで押した削除が「マークが無い」で黙って死ぬ。
+/// ツリーの対象はノードそのもので、マークという概念が無い——ここを見ないと、ツリーで押した
+/// 削除が「マークが無い」で黙って死ぬ。**一方で `ListOnly` を素通りさせてはいけない**：
+/// 複製・分割・属性変更は `panes[active_idx]` を直に引くので、ツリーを選んだままでも対象は
+/// 一覧のマーク集合になる。素通りすると未マークのカーソル行がそのまま操作される。
+///
+/// **表の全項目を分類どおりに測る**——1 件だけ見る形では、どれかが別の分類へ移ったときに
+/// 素通りする。
 #[test]
-fn a_tree_focus_bypasses_the_gate() {
+fn a_tree_focus_bypasses_only_the_focus_following_commands() {
+    use crate::presentation::command_handler::MarkTarget;
     use crate::presentation::windows::window_state::FocusedPane;
 
     let mut setup = setup_with_unmarked_action("nothing");
     seed_list_for_gate(&mut setup, two_files(), 0, &[]);
     setup.state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
 
-    assert!(super::CommandHandler::passes_unmarked_gate(
-        &mut setup.state,
-        menu::IDM_EDIT_DELETE
-    ));
+    for (id, target) in super::MARK_CONSUMING_COMMANDS {
+        let passed = super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id);
+        match target {
+            MarkTarget::FollowsFocus => assert!(
+                passed,
+                "id={id} はフォーカス追随なのにツリーフォーカスで止められた"
+            ),
+            MarkTarget::ListOnly => assert!(
+                !passed,
+                "id={id} は対象が一覧固定なのにツリーフォーカスで素通りした\
+                 （未マークのカーソル行がそのまま操作される）"
+            ),
+        }
+    }
+    assert!(
+        checked_rows(&setup).is_empty(),
+        "「何もしない」がマークを付けた"
+    );
+}
+
+/// 分類が両方とも実在すること（#1484）。
+///
+/// `a_tree_focus_bypasses_only_the_focus_following_commands` は表を走査するので、片方の分類が
+/// 空になっても緑のまま通る——**分類を 1 つに畳んだ退行**（レビュー指摘の修正を巻き戻した形）が
+/// 見えなくなる。
+#[test]
+fn both_mark_target_kinds_are_represented() {
+    use crate::presentation::command_handler::MarkTarget;
+
+    for kind in [MarkTarget::FollowsFocus, MarkTarget::ListOnly] {
+        assert!(
+            super::MARK_CONSUMING_COMMANDS
+                .iter()
+                .any(|(_, t)| *t == kind),
+            "{kind:?} のコマンドが 1 つも無い"
+        );
+    }
 }
 
 /// 表に無いコマンドは、マークが無くても止まらない（#1484）。

@@ -2977,7 +2977,11 @@ impl FileOperationController {
         } else {
             crate::fl!("progress-operation-copy")
         });
-        Self::submit_transfer(
+        // **投入できたかを返す。** 戻り値は `IDropTarget::Drop` がドラッグ元へ返す効果になる
+        // （真なら `DROPEFFECT_COPY` ＝受理成功、偽なら `DROPEFFECT_NONE`）。操作前の確認
+        // （#1484）で「いいえ」を選ぶとジョブが 1 件も投入されないので、ここを無条件に `true`
+        // にするとドラッグ元には「コピーが成立した」と伝わる。
+        let submitted = Self::submit_transfer(
             state,
             is_move,
             sources,
@@ -2988,9 +2992,10 @@ impl FileOperationController {
             // 外部ソースは全項目がローカル物理パス（`CF_HDROP`）。一覧を経由しないので、
             // 項目パス自身をロケーションとして読ませる。
             None,
-        );
+        )
+        .is_some();
         LayoutController::restore_focus(state);
-        true
+        submitted
     }
 
     /// NextFiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ

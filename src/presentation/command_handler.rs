@@ -44,37 +44,67 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 /// 見ればどちらも「マークせずに押した操作キー」で、区別する理由が無い。
 ///
 /// [`UnmarkedAction`]: crate::domain::confirm_policy::UnmarkedAction
-pub const MARK_CONSUMING_COMMANDS: &[usize] = &[
+pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     // 転送（ペイン間・階層再現・登録フォルダー・新しいフォルダーへ移す）
-    menu::IDM_EDIT_COPY,
-    menu::IDM_EDIT_MOVE,
-    menu::IDM_EDIT_CUT,
-    menu::IDM_EDIT_COPY_KEEP_FOLDERS,
-    menu::IDM_EDIT_MOVE_KEEP_FOLDERS,
-    menu::IDM_TRANSFER_REGISTERED_COPY,
-    menu::IDM_TRANSFER_REGISTERED_MOVE,
-    menu::IDM_DIR_NEW_WITH_SELECTION,
+    (menu::IDM_EDIT_COPY, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_MOVE, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_CUT, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_COPY_KEEP_FOLDERS, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_MOVE_KEEP_FOLDERS, MarkTarget::FollowsFocus),
+    (menu::IDM_TRANSFER_REGISTERED_COPY, MarkTarget::FollowsFocus),
+    (menu::IDM_TRANSFER_REGISTERED_MOVE, MarkTarget::FollowsFocus),
+    // 新しいフォルダーへ移す（#1412）は、そもそも一覧にフォーカスがあるときしか移動を提示
+    // しない（`can_offer_move_into_new_dir`）ので、ツリーにフォーカスがあればマークを消費しない。
+    (menu::IDM_DIR_NEW_WITH_SELECTION, MarkTarget::FollowsFocus),
     // 削除・復元
-    menu::IDM_EDIT_DELETE,
-    menu::IDM_EDIT_DELETE_PERMANENT,
+    (menu::IDM_EDIT_DELETE, MarkTarget::FollowsFocus),
+    (menu::IDM_EDIT_DELETE_PERMANENT, MarkTarget::FollowsFocus),
     // ごみ箱からの復元はマーク集合を元の場所へ**戻す**（`handle_restore_items` が
     // `get_selected_paths` を読む）。「すべて復元」と「ごみ箱を空にする」はマークを見ないので
     // 載せない——対象が選択ではなくごみ箱の中身全部で、「マークが無い」が意味を持たない。
-    menu::IDM_EDIT_RESTORE,
+    (menu::IDM_EDIT_RESTORE, MarkTarget::FollowsFocus),
     // クリップボードへ載せる
-    menu::IDM_CLIPBOARD_COPY,
-    menu::IDM_CLIPBOARD_CUT,
+    (menu::IDM_CLIPBOARD_COPY, MarkTarget::FollowsFocus),
+    (menu::IDM_CLIPBOARD_CUT, MarkTarget::FollowsFocus),
     // 作る / 変える
-    menu::IDM_FILE_CREATE_SHORTCUT,
-    menu::IDM_FILE_DUPLICATE,
-    menu::IDM_FILE_COMPRESS,
-    menu::IDM_FILE_EXTRACT,
-    menu::IDM_FILE_SPLIT,
-    menu::IDM_FILE_JOIN,
-    menu::IDM_FILE_PROPERTIES,
-    menu::IDM_FILE_TIMESTAMP,
-    menu::IDM_BATCH_RENAME,
+    (menu::IDM_FILE_CREATE_SHORTCUT, MarkTarget::FollowsFocus),
+    (menu::IDM_FILE_COMPRESS, MarkTarget::FollowsFocus),
+    (menu::IDM_FILE_EXTRACT, MarkTarget::FollowsFocus),
+    (menu::IDM_BATCH_RENAME, MarkTarget::FollowsFocus),
+    // ここから下は**フォーカスを見ない**。どれもアクティブペインの一覧から対象を採る。
+    (menu::IDM_FILE_DUPLICATE, MarkTarget::ListOnly),
+    (menu::IDM_FILE_SPLIT, MarkTarget::ListOnly),
+    (menu::IDM_FILE_JOIN, MarkTarget::ListOnly),
+    // 属性変更・日時変更の一覧版。ツリー版は `IDM_TREE_ATTRIBUTES` / `IDM_TREE_TIMESTAMP` と
+    // いう**別のコマンド**で、そちらはマークを見ないので表に載せない。
+    (menu::IDM_FILE_PROPERTIES, MarkTarget::ListOnly),
+    (menu::IDM_FILE_TIMESTAMP, MarkTarget::ListOnly),
 ];
+
+/// [`MARK_CONSUMING_COMMANDS`] の各コマンドが**対象をどこから採るか**（#1484）。
+///
+/// ツリーにフォーカスがあるときの扱いがこれで変わる。**「フォーカスがツリーなら素通り」を
+/// 一律に適用してはいけない**——フォーカスを見ないコマンドまで素通りすると、ツリーを選んだ
+/// まま実行した複製・分割・属性変更が一覧の未マークなカーソル行をそのまま操作する
+/// （PR#1914 のレビュー指摘）。
+///
+/// # 分類の仕方
+///
+/// ハンドラーが対象を採る式を見る。`FileOperationController::get_selected_*` /
+/// `selection_operation_*`（`last_focused_pane` で分岐する）なら [`FollowsFocus`]、
+/// `panes[active_idx]` を直に引いて `Pane::get_selected_*` を呼ぶなら [`ListOnly`]。
+///
+/// [`FollowsFocus`]: Self::FollowsFocus
+/// [`ListOnly`]: Self::ListOnly
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkTarget {
+    /// 対象がフォーカスに追随する。ツリーにフォーカスがあるときの対象はツリーのノードで、
+    /// **マークという概念が無い**ので門番は素通りする。
+    FollowsFocus,
+    /// フォーカスに関係なく、対象は常にアクティブペインの一覧の選択。ツリーにフォーカスが
+    /// あっても消費するのはマーク集合なので、**門番は常に効く**。
+    ListOnly,
+}
 
 /// コマンド id ごとの分岐と、その id 一覧 `HANDLED_IDS` を同じ入力から生成する（#1197）。
 ///
@@ -211,8 +241,11 @@ impl CommandHandler {
     /// # 見る順序
     ///
     /// 1. 表に載っていない id は素通り（`WM_COMMAND` の大半はここで返る）。
-    /// 2. フォーカスが一覧に無ければ素通り。ツリーの対象はノードそのもので、**マークという
-    ///    概念が無い**——ここを見ないと、ツリーで押した削除が「マークが無い」で黙って死ぬ。
+    /// 2. [`MarkTarget::FollowsFocus`] のコマンドは、フォーカスが一覧に無ければ素通り。
+    ///    ツリーの対象はノードそのもので、**マークという概念が無い**——ここを見ないと、
+    ///    ツリーで押した削除が「マークが無い」で黙って死ぬ。**[`MarkTarget::ListOnly`] は
+    ///    素通りさせない**。あちらの対象はフォーカスに関係なく一覧のマーク集合なので、
+    ///    素通りするとツリーを選んだまま押した複製が未マークのカーソル行を複製する。
     /// 3. 設定を解く。
     /// 4. チェックが 1 件でもあれば素通り（＝マーク有りの通常経路）。
     ///
@@ -232,10 +265,12 @@ impl CommandHandler {
     fn passes_unmarked_gate(state: &mut WindowState, id: usize) -> bool {
         use crate::domain::confirm_policy::UnmarkedAction;
 
-        if !MARK_CONSUMING_COMMANDS.contains(&id) {
+        let Some((_, target)) = MARK_CONSUMING_COMMANDS.iter().find(|(cmd, _)| *cmd == id) else {
             return true;
-        }
-        if state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
+        };
+        if *target == MarkTarget::FollowsFocus
+            && state.ui.layout_state.last_focused_pane != FocusedPane::ListView
+        {
             return true;
         }
         let action = state.confirmation_policy().unmarked;
