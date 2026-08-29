@@ -70,11 +70,14 @@ pwsh -NoProfile -File tools/probe_tree_rows.ps1 -AttachPid 1234 -TreeRow 0 -Expa
 | `CELL_PADDING` | 4 | **4**（後述） |
 
 行 `n` の矩形は
-[`Layouter::rect_of_row`](../../../src/presentation/itemviews/layouter.rs) より
+[`Layouter::row_rect`](../../../src/presentation/itemviews/layouter.rs) より
 
 ```
 y = header_height + n * row_height - scroll_offset
 ```
+
+この式そのものは、`row_rect` が表示順 → 行番号を解いてから呼ぶ内部の `rect_of_row` にあります。
+`rect_of_row` は private なので、ソースを引くときの入口は `row_rect` です。
 
 展開トグル glyph はチェックボックスと同じ矩形
 （[`renderer::checkbox_rect`](../../../src/presentation/itemviews/item_list_view/renderer.rs)）で、
@@ -98,8 +101,12 @@ top  = y + (row_height - glyph) / 2
 indent     = min(level * indent_per_level, max_indent)
 max_indent = col_width - CELL_PADDING - fixed - min_text
 fixed      = CELL_PADDING + glyph + CELL_PADDING + icon + CELL_PADDING   # 96dpi:41 / 144dpi:55
-min_text   = COL_MIN_WIDTH(40) * dpi / 96
+min_text   = NAME_MIN_TEXT_WIDTH(40) * dpi / 96
 ```
+
+`min_text` の定数は [`renderer.rs`](../../../src/presentation/itemviews/item_list_view/renderer.rs) の
+`NAME_MIN_TEXT_WIDTH` です（値は `COL_MIN_WIDTH` を借りた 40 ですが、`COL_MIN_WIDTH` の側は
+**列ドラッグの下限幅**で用途が別。頭打ちを追うなら前者を引きます）。
 
 144dpi・ツリー幅 318px なら `max_indent = 318 - 4 - 55 - 60 = 199`、つまり **level 9 から頭打ち**
 （level 8 の 192 までは素の値）。修正前は level 10 が「…」だけ・level 11 以降は名前が 1px も
@@ -204,7 +211,8 @@ scroll_offset = 同 .nPos
 終了します。インライン編集の取り消しは編集用の `Edit` へ直接送ってください。
 
 キー経路は `End` で末尾ノードへ一発で行けます。ツリーのトップレベルは
-`main_window_initializer::build_tree_roots` が組み立てており、**最後のルートがごみ箱**です
+[`MainWindowInitializer::build_tree_roots`](../../../src/presentation/windows/main_window_initializer.rs)
+（private）が組み立てており、**最後のルートがごみ箱**です
 （その手前がネットワーク）。
 
 ## 6. 期待値は OS 側から採り、動いていないことまで確かめる
