@@ -629,10 +629,12 @@ unsafe extern "system" fn edit_subclass_proc(
                 // NULL** で、これで確定してしまうと「ちょっと他のウィンドウを見て戻る」だけで
                 // 改名が走る。アプリ内の他コントロールへ移ったときだけ確定する（Explorer も
                 // 非アクティブ化では編集を閉じない）。
-                if wparam.0 != 0 {
-                    post_finish(hwnd, true, 0);
-                } else {
-                    park_focus(hwnd);
+                //
+                // ただし**畳んでいる最中の EDIT に届いた分は捨てる**（[`is_active_edit`]）。
+                match focus_loss(is_active_edit(hwnd), wparam.0 != 0) {
+                    FocusLoss::Commit => post_finish(hwnd, true, 0),
+                    FocusLoss::Park => park_focus(hwnd),
+                    FocusLoss::Ignore => {}
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -643,6 +645,44 @@ unsafe extern "system" fn edit_subclass_proc(
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+/// `WM_KILLFOCUS` を受けた EDIT が取るべき道（#899 / #1453）。
+#[derive(Debug, PartialEq, Eq)]
+enum FocusLoss {
+    /// 何もしない。既に畳み始めた EDIT に届いた分。
+    Ignore,
+    /// 確定して終わる。アプリ内の他コントロール（他ペイン・ツリー・アドレスバー）へ移った。
+    Commit,
+    /// フォーカスだけ手放して編集は続ける。アプリの非アクティブ化（`wparam` = NULL）。
+    Park,
+}
+
+/// `WM_KILLFOCUS` の振り分け（#899 / #1453）。
+///
+/// `active` は「その EDIT がまだビューの編集中の EDIT か」。**畳んでいる最中の EDIT を弾くのが
+/// 要**で、これが無いと `Tab` の続行が壊れる: [`finish`] は `SetFocus` でフォーカスをビューへ
+/// 戻すが、旧 EDIT はまだ破棄されておらずサブクラスも生きているので `WM_KILLFOCUS`
+/// （`wparam` = ビュー ≠ NULL）を受け、**確定要求をもう 1 通キューへ積む**。`finish` はその直後に
+/// 次の行の編集を開くため、滞留した 1 通が**開いたばかりの新しい EDIT を閉じてしまう**
+/// （実機で確認: 開いた約 7ms 後に消えた。`state.inline.hwnd` が新ハンドルへ入れ替わっているので
+/// `finishing` の再入ガードも効かない）。改名を伴う `Tab` が無事だったのは、開くのが 112ms 後の
+/// 遅延経路で、その頃には滞留分が処理し終わっていたため。
+fn focus_loss(active: bool, to_window: bool) -> FocusLoss {
+    match (active, to_window) {
+        (false, _) => FocusLoss::Ignore,
+        (true, true) => FocusLoss::Commit,
+        (true, false) => FocusLoss::Park,
+    }
+}
+
+/// この EDIT がまだビューの「編集中の EDIT」か。[`finish`] は畳み始めに
+/// `state.inline.hwnd` を落とすので、そこから外れていれば後始末の最中に届いた通知だと分かる。
+fn is_active_edit(edit: HWND) -> bool {
+    let Ok(parent) = (unsafe { GetParent(edit) }) else {
+        return false;
+    };
+    unsafe { state_mut(parent) }.is_some_and(|s| s.inline.hwnd == Some(edit))
 }
 
 /// アプリの非アクティブ化でフォーカスを手放したことを親ビューへ記録する。
@@ -732,8 +772,8 @@ fn cycle_selection(edit: HWND) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdvancePlan, ROW_HEIGHT, advance_index, advance_plan, basename_selection_end,
-        grid_edit_height, selection_cycle,
+        AdvancePlan, FocusLoss, ROW_HEIGHT, advance_index, advance_plan, basename_selection_end,
+        focus_loss, grid_edit_height, selection_cycle,
     };
 
     /// グリッドの `EDIT` 高がラベルの行高に追随する（#1624）。
@@ -932,5 +972,44 @@ mod tests {
             "移動先が無ければ（端・ツリー）続行しない"
         );
         assert_eq!(advance_plan(false, None), AdvancePlan::None);
+    }
+
+    /// 畳んでいる最中の EDIT に届いた `WM_KILLFOCUS` は捨てる（#1453）。
+    ///
+    /// これが無いと `Tab` の続行が壊れる: `finish` の `SetFocus`（ビューへ戻す）で旧 EDIT が
+    /// 確定要求をもう 1 通積み、その滞留分が**直後に開いた次の EDIT**を閉じる。実機では開いた
+    /// 約 7ms 後に消えていた。`active` を見ない変異（＝常に `to_window` だけで決める）は
+    /// 1 行目で落ちる。
+    #[test]
+    fn a_kill_focus_on_an_already_finishing_edit_is_ignored() {
+        // (まだ編集中の EDIT か, フォーカスの移動先があるか, 期待, 説明)
+        let cases: &[(bool, bool, FocusLoss, &str)] = &[
+            (
+                false,
+                true,
+                FocusLoss::Ignore,
+                "畳み始めた EDIT の分は捨てる（次の編集を閉じさせない）",
+            ),
+            (false, false, FocusLoss::Ignore, "非アクティブ化でも同じ"),
+            (
+                true,
+                true,
+                FocusLoss::Commit,
+                "アプリ内の他コントロールへ移ったら確定",
+            ),
+            (
+                true,
+                false,
+                FocusLoss::Park,
+                "別アプリへ切り替わっただけなら編集を続ける",
+            ),
+        ];
+        for (active, to_window, expected, why) in cases {
+            assert_eq!(
+                focus_loss(*active, *to_window),
+                *expected,
+                "active={active} to_window={to_window}: {why}"
+            );
+        }
     }
 }
