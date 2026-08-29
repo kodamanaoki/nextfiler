@@ -1842,8 +1842,10 @@ pub(super) struct NameCellGeometry {
 /// 描画そのものを打ち切るため**名前ラベルもインラインリネームの `EDIT` も 1px も出ない**。
 /// 144 DPI・ツリー幅 318px の実測では level 10 が「…」だけ、level 11 以降が完全な無表示だった。
 ///
-/// 値は列ドラッグで作れる最小の列幅（[`COL_MIN_WIDTH`]）と同じにする——それより狭い名前列は
-/// **列幅の側からは作れない**ので、インデントの側からも作らない。
+/// 値は列ドラッグで作れる最小の列幅（[`COL_MIN_WIDTH`]）を借りる。同じ桁の「これ以上狭いセルは
+/// 作らない」下限が既にあるのだから、定数をもう 1 つ増やさない——という以上の意味は持たせない。
+/// **`COL_MIN_WIDTH` の側は列全体の下限で、こちらはテキスト矩形の下限**（名前列を下限幅まで
+/// ドラッグすればテキスト幅は負になる。そちらの入口は #1907 の範囲外）。
 ///
 /// [`sync_tree_column_width`]: super::sync_tree_column_width
 const NAME_MIN_TEXT_WIDTH: i32 = COL_MIN_WIDTH;
@@ -1868,9 +1870,21 @@ fn max_name_indent(col_width: i32, fixed: i32, min_text: i32) -> i32 {
     (col_width - CELL_PADDING - fixed - min_text).max(0)
 }
 
+/// 名前セルが実際に使うインデント（px）。[`name_cell_geometry`] が通す唯一の経路で、
+/// **テストが叩くのもここ**——`ViewState` は hwnd を作る経路でしか組めないため、幾何そのものは
+/// 単体テストから呼べない。頭打ちを外す変異をここで受け止める。
+fn name_cell_indent(dpi: u32, col_width: i32, raw_indent: i32) -> i32 {
+    let min_text = NAME_MIN_TEXT_WIDTH * dpi as i32 / 96;
+    raw_indent.min(max_name_indent(
+        col_width,
+        name_cell_fixed_width(dpi),
+        min_text,
+    ))
+}
+
 /// 名前列（`col_x` が左端・幅 `col_width`）の内訳矩形を求める。`level` はツリーのインデント段数。
 ///
-/// インデントは [`max_name_indent`] で頭打ちにする（#1907）。頭打ちに掛かった深さでは階層の
+/// インデントは [`name_cell_indent`] で頭打ちにする（#1907）。頭打ちに掛かった深さでは階層の
 /// 段差が読めなくなるが、掛からなければ**名前も展開トグルも画面の外**になる（実測）ので、
 /// 見えないより浅く見えるほうを採る。
 pub(super) fn name_cell_geometry(
@@ -1883,11 +1897,7 @@ pub(super) fn name_cell_geometry(
 ) -> NameCellGeometry {
     let icon = icon_extent(state.dpi);
     let fixed = name_cell_fixed_width(state.dpi);
-    let min_text = NAME_MIN_TEXT_WIDTH * state.dpi as i32 / 96;
-    let indent = state
-        .layouter
-        .indent_x(level)
-        .min(max_name_indent(col_width, fixed, min_text));
+    let indent = name_cell_indent(state.dpi, col_width, state.layouter.indent_x(level));
     let glyph = checkbox_rect(state, col_x, row_y, row_h, indent);
     let icon_x = glyph.right + CELL_PADDING;
     let icon_y = row_y + (row_h - icon) / 2;
@@ -2228,7 +2238,7 @@ mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
         ScrollGuards, ScrollShift, dim_toward, dirty_rect, fit_name_for_width, grid_label_format,
-        grid_overlay_rect, max_name_indent, name_cell_fixed_width, overlay_badge_rect,
+        grid_overlay_rect, name_cell_fixed_width, name_cell_indent, overlay_badge_rect,
         overlay_bleed, overlay_step, scroll_shift, touches,
     };
     use crate::presentation::theme::TextStyle;
@@ -2952,9 +2962,13 @@ mod tests {
 
     /// 深い階層でもインデントは名前テキストを食い尽くさない（#1907）。
     ///
-    /// 144 DPI・ツリー幅 318px（実測時のペイン幅）で測る。頭打ちが無い側（`raw`）は
-    /// **level 11 で残り幅が負**になり、`draw_name_text` が `right <= left` で描画を打ち切る
-    /// ＝ラベルも `EDIT` も 1px も出ない（実機で level 11/12 が無表示・level 10 は「…」だけ）。
+    /// 144 DPI・ツリー幅 318px（実測時のペイン幅）で測る。叩くのは幾何が実際に通す
+    /// [`name_cell_indent`]——`name_cell_geometry` は `ViewState` を要るので単体では呼べないが、
+    /// インデントを決める判断はこの 1 関数に閉じているので、ここが頭打ちを外す変異を受け止める。
+    ///
+    /// 頭打ちが無い側（`raw`）は **level 11 で残り幅が負**になり、`draw_name_text` が
+    /// `right <= left` で描画を打ち切る＝ラベルも `EDIT` も 1px も出ない
+    /// （実機で level 11/12 が無表示・level 10 は「…」だけ）。
     #[test]
     fn a_deep_tree_indent_keeps_a_minimum_name_width() {
         const DPI: i32 = 144;
@@ -2962,30 +2976,27 @@ mod tests {
         let fixed = name_cell_fixed_width(DPI as u32);
         let min_text = NAME_MIN_TEXT_WIDTH * DPI / 96;
         let indent_per = INDENT_PER_LEVEL * DPI / 96;
-        let cap = max_name_indent(COL_WIDTH, fixed, min_text);
+        // `name_cell_geometry` の text.left / text.right と同じ引き算。
         let text_width = |indent: i32| COL_WIDTH - CELL_PADDING - fixed - indent;
 
         for level in 0..20i32 {
             let raw = level * indent_per;
+            let indent = name_cell_indent(DPI as u32, COL_WIDTH, raw);
             assert!(
-                text_width(raw.min(cap)) >= min_text,
+                text_width(indent) >= min_text,
                 "level {level}: 頭打ち後の残り幅が最小幅を割った"
             );
             // 収まる階層は素のインデントのまま（浅い側で段差が読めなくならない）。
-            if raw <= cap {
-                assert_eq!(
-                    raw.min(cap),
-                    raw,
-                    "level {level}: 収まる階層まで頭打ちにした"
-                );
+            if text_width(raw) >= min_text {
+                assert_eq!(indent, raw, "level {level}: 収まる階層まで頭打ちにした");
             }
         }
 
-        // 頭打ちを外すと何が起きるかを同じ式で示す（変異の検査）。`.min(cap)` を消すと
-        // level 11 でこの assert と同じ状態になり、上のループが落ちる。
+        // 頭打ちが要る理由（実測と一致することを式で固定する）。上のループはこの 2 行が
+        // 示す状態を `name_cell_indent` が防いでいることを見ている。
         assert!(
             text_width(11 * indent_per) <= 0,
-            "level 11 の素のインデントは残り幅を 0 以下にする（実測と一致）"
+            "level 11 の素のインデントは残り幅を 0 以下にする"
         );
         assert!(
             text_width(10 * indent_per) < min_text,
@@ -2996,14 +3007,20 @@ mod tests {
     /// 名前列が固定分＋最小テキスト幅に満たないときも、インデントは負にならない（#1907）。
     ///
     /// `col_width = 0` は列幅を測る側（`autofit`）が `text.left` を引くために渡す値。
+    /// そこは `level = 0` なので頭打ちの有無で `text.left` は変わらない。
     #[test]
     fn a_narrow_name_column_gets_no_indent_instead_of_a_negative_one() {
-        let fixed = name_cell_fixed_width(96);
-        assert_eq!(max_name_indent(0, fixed, NAME_MIN_TEXT_WIDTH), 0);
-        assert_eq!(max_name_indent(50, fixed, NAME_MIN_TEXT_WIDTH), 0);
-        assert_eq!(
-            max_name_indent(200, fixed, NAME_MIN_TEXT_WIDTH),
-            200 - CELL_PADDING - fixed - NAME_MIN_TEXT_WIDTH
-        );
+        for col_width in [0, 50, 85] {
+            // 85 = CELL_PADDING + fixed(41) + min_text(40) - 0
+            assert_eq!(
+                name_cell_indent(96, col_width, 10 * INDENT_PER_LEVEL),
+                0,
+                "col_width={col_width}: 余地が無ければインデントを付けない"
+            );
+        }
+        // 余地があるぶんだけは効く（下限へ張り付いたままにならない）。
+        assert_eq!(name_cell_indent(96, 200, 10 * INDENT_PER_LEVEL), 115);
+        // 上限より浅い階層はそのまま。
+        assert_eq!(name_cell_indent(96, 200, 3 * INDENT_PER_LEVEL), 48);
     }
 }

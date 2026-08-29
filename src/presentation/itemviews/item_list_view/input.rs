@@ -61,6 +61,11 @@ pub(super) fn handle_click(
 }
 
 /// クリック座標が行 `index` のチェックボックス glyph 内かを返す。
+///
+/// **グリッドは名前列を持たない**（`build_grid_metrics` の `columns` は空）ので常に `false`。
+/// 行から幾何を引くようにした副産物（#1907）で、それ以前は `row_rect` がグリッドでも
+/// 行モデルの帯を返す——`None` にならず静かに別の場所を指す——ため、セル左上あたりの点が
+/// 「チェックボックス上」と判定され、そこからのドラッグ開始（[`super::dnd`]）が死んでいた。
 pub(super) fn click_in_checkbox(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
     let Some(geom) = renderer::row_name_cell_geometry(state, index) else {
         return false;
