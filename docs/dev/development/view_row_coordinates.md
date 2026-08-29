@@ -81,13 +81,32 @@ y = header_height + n * row_height - scroll_offset
 ツリーの名前列は `col_x = 0` なので
 
 ```
-left = CELL_PADDING + level * indent_per_level
+left = CELL_PADDING + indent
 top  = y + (row_height - glyph) / 2
 ```
 
 **`CELL_PADDING` はここでは DPI スケールされません。** 同じ定数がグリッドの
 `grid_label_rect` では `scale(CELL_PADDING)` として使われているので、「全部スケールされている」
 と仮定すると 144dpi で 2px ずれます。144dpi・level 0 のトグルは `x = 4..23` です。
+
+**インデントは `level * indent_per_level` そのものではなく、頭打ちになります（#1907）。**
+名前セルの右端は名前列の幅で止まる（ツリーは横スクロールを持たず `sync_tree_column_width` が
+`col_width = client_width` を入れる）ので、頭打ちが無いと深い階層で名前テキストの残り幅が 0 以下に
+なり、`draw_name_text` が `right <= left` で描画そのものを打ち切ります。
+
+```
+indent     = min(level * indent_per_level, max_indent)
+max_indent = col_width - CELL_PADDING - fixed - min_text
+fixed      = CELL_PADDING + glyph + CELL_PADDING + icon + CELL_PADDING   # 96dpi:41 / 144dpi:55
+min_text   = COL_MIN_WIDTH(40) * dpi / 96
+```
+
+144dpi・ツリー幅 318px なら `max_indent = 318 - 4 - 55 - 60 = 199`、つまり **level 9 から頭打ち**
+（level 8 の 192 までは素の値）。修正前は level 10 が「…」だけ・level 11 以降は名前が 1px も
+描かれず、level 13 では**展開トグル自体が画面の外**でした（同条件で実測）。
+
+`tools/probe_tree_rows.ps1` はこの式を写しており、頭打ちに掛かると `note:` を出します。
+**深い階層の行を叩くときに `level * indent_per_level` を手で計算すると glyph の右を押します。**
 
 当たり判定（[`input::click_in_expander`](../../../src/presentation/itemviews/item_list_view/input.rs)）は
 描画と同じ矩形を共有するので、この式で出した点をクリックすれば必ず当たります。

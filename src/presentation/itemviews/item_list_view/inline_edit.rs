@@ -486,18 +486,7 @@ fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
             bottom: label.top + height,
         });
     }
-    let col_index = state
-        .metrics
-        .columns
-        .iter()
-        .position(|c| c.column == columns::NAME)?;
-    let col = state.layouter.column_rect(index, col_index)?;
-    let level = state
-        .model
-        .as_deref()
-        .and_then(|m| m.data(index))
-        .map_or(0, |r| r.level);
-    let text = renderer::name_cell_geometry(state, col.x, col.y, col.height, col.width, level).text;
+    let text = renderer::row_name_cell_geometry(state, index)?.text;
     Some(RECT {
         left: text.left - pad,
         top: text.top,

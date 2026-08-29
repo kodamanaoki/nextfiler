@@ -61,34 +61,32 @@ pub(super) fn handle_click(
 }
 
 /// クリック座標が行 `index` のチェックボックス glyph 内かを返す。
+///
+/// **グリッドは名前列を持たない**（`build_grid_metrics` の `columns` は空）ので常に `false`。
+/// 行から幾何を引くようにした副産物（#1907）で、それ以前は `row_rect` がグリッドでも
+/// 行モデルの帯を返す——`None` にならず静かに別の場所を指す——ため、セル左上あたりの点が
+/// 「チェックボックス上」と判定され、そこからのドラッグ開始（[`super::dnd`]）が死んでいた。
 pub(super) fn click_in_checkbox(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
-    let Some(row_rect) = state.layouter.row_rect(index) else {
+    let Some(geom) = renderer::row_name_cell_geometry(state, index) else {
         return false;
     };
-    let level = state
-        .model
-        .as_deref()
-        .and_then(|m| m.data(index))
-        .map_or(0, |r| r.level);
-    let indent = state.layouter.indent_x(level);
-    let cb = renderer::checkbox_rect(state, 0, row_rect.y, row_rect.height, indent);
+    let cb = geom.glyph;
     x >= cb.left && x < cb.right && y >= cb.top && y < cb.bottom
 }
 
 /// ツリーモードで、クリック座標が行 `index` の展開トグル glyph 内かを返す。
 /// 展開不可（ファイル）ノードでは常に `false`。
 pub(super) fn click_in_expander(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
-    let Some(row_rect) = state.layouter.row_rect(index) else {
-        return false;
-    };
     let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
         return false;
     };
     if !roles.expandable {
         return false;
     }
-    let indent = state.layouter.indent_x(roles.level);
-    let g = renderer::checkbox_rect(state, 0, row_rect.y, row_rect.height, indent);
+    let Some(geom) = renderer::row_name_cell_geometry(state, index) else {
+        return false;
+    };
+    let g = geom.glyph;
     x >= g.left && x < g.right && y >= g.top && y < g.bottom
 }
 

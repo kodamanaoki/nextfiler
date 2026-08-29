@@ -197,6 +197,8 @@ $ROW_HEIGHT       = 20   # scale される
 $INDENT_PER_LEVEL = 16   # scale される
 $CHECKBOX_SIZE    = 13   # scale される（展開トグル glyph はチェックボックスと同じ矩形）
 $CELL_PADDING     = 4    # ★ checkbox_rect / name_cell_geometry では scale されない
+$ICON_SIZE        = 16   # scale される（名前セルのアイコン）
+$COL_MIN_WIDTH    = 40   # scale される（名前テキストへ残す最小幅 = 頭打ちの根拠, #1907）
 $TREE_HEADER_H    = 0    # build_tree_metrics は header_height = 0
 
 $WM_KEYDOWN = 0x0100; $WM_KEYUP = 0x0101
@@ -413,7 +415,8 @@ try {
 
     $tcr = New-Object NfProbe+RECT; [void][NfProbe]::GetClientRect($treeHwnd, [ref]$tcr)
     $treeClientH = $tcr.B - $tcr.T
-    Write-Output "tree_client_size=$($tcr.R - $tcr.L)x$treeClientH visible_rows=$([int][math]::Floor($treeClientH / $rowH))"
+    $treeClientW = $tcr.R - $tcr.L
+    Write-Output "tree_client_size=${treeClientW}x$treeClientH visible_rows=$([int][math]::Floor($treeClientH / $rowH))"
 
     $before = Get-TreeRowCount $treeHwnd $rowH
     if (-not $before) { throw "GetScrollInfo が失敗した（ツリーの行数を読めない）" }
@@ -430,11 +433,26 @@ try {
     Write-Output "scroll_pos=$($before.NPos) (行 $rowIndex を可視範囲へ入れた後)"
 
     # 展開トグル glyph の矩形。x は階層に依存する（`click_in_expander` は行の `roles.level` を
-    # `indent_x()` へ渡す）ので、対象行の階層を `-TreeLevel` で必ず合わせること。ずれると
+    # `name_cell_geometry` へ渡す）ので、対象行の階層を `-TreeLevel` で必ず合わせること。ずれると
     # glyph の外＝行本体を押すことになり、展開ではなく選択＋ナビゲーションになる。
-    #   left = col_x(0) + CELL_PADDING + level * indent_per_level  ※ CELL_PADDING は DPI 非スケール
+    #   left = col_x(0) + CELL_PADDING + indent            ※ CELL_PADDING は DPI 非スケール
     #   top  = row_y + (row_h - glyph) / 2
-    $indent = $TreeLevel * $indentPer
+    #
+    # **インデントは頭打ちになる（#1907）。** 名前テキストへ最小幅を残す位置で止まるので、
+    # 深い階層では `level * indent_per_level` をそのまま使うと glyph より右を押す。
+    #   indent    = min(level * indent_per_level, max_indent)
+    #   max_indent = col_width - CELL_PADDING - fixed - min_text
+    #   fixed      = CELL_PADDING + glyph + CELL_PADDING + icon + CELL_PADDING
+    #   min_text   = COL_MIN_WIDTH(40) * dpi / 96
+    # ツリーの col_width はクライアント幅（`sync_tree_column_width`）。
+    $icon = & $scale $ICON_SIZE
+    $fixed = $CELL_PADDING + $glyph + $CELL_PADDING + $icon + $CELL_PADDING
+    $minText = & $scale $COL_MIN_WIDTH
+    $maxIndent = [math]::Max($treeClientW - $CELL_PADDING - $fixed - $minText, 0)
+    $indent = [math]::Min($TreeLevel * $indentPer, $maxIndent)
+    if ($indent -lt $TreeLevel * $indentPer) {
+        Write-Output "note: level $TreeLevel のインデントは頭打ち（$($TreeLevel * $indentPer) -> $indent, #1907）"
+    }
     $rowY = $TREE_HEADER_H + $rowIndex * $rowH - $before.NPos
     $glyphL = 0 + $CELL_PADDING + $indent
     $glyphT = $rowY + [int](($rowH - $glyph) / 2)
