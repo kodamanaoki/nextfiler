@@ -134,6 +134,31 @@ fn hint_text() -> String {
         .join("\r\n")
 }
 
+/// 入力欄の 2 つの値から 1 件の振り分けを組む。組めなければ**足りない欄の id** を返す。
+///
+/// 両方の欄が必須。片方でも欠けたまま保存すると、その行は `AppConfig::viewer_rules()` が
+/// 実行時に落とすので**振り分けが効かない**——「保存できたのに効かない」を作らないよう、
+/// ここで止めて理由を出す。
+///
+/// **空白のみは「空」として扱い、保存する値も trim する。** 値はここへ来る前に
+/// [`read_edit`] が trim しているが、その保証を別モジュールに預けたままにすると、あちらが
+/// trim をやめた瞬間にここが黙って空白だけの行を保存し始める（=上の「効かない行」が復活する）。
+/// 判定と保存する値をこの 1 か所で揃えておけば、`read_edit` の実装に関わらず成立する。
+/// 間の空白は引数の区切りなので残す。
+///
+/// コントロールを作らずに検証できるよう、`HWND` を受け取らない純粋な関数にしてある。
+fn rule_from_inputs(patterns: &str, command: &str) -> Result<ViewerRuleConfig, i32> {
+    for (value, ctrl_id) in [(patterns, ID_PATTERNS_EDIT), (command, ID_COMMAND_EDIT)] {
+        if value.trim().is_empty() {
+            return Err(ctrl_id);
+        }
+    }
+    Ok(ViewerRuleConfig {
+        patterns: Some(patterns.trim().to_string()),
+        command: Some(command.trim().to_string()),
+    })
+}
+
 struct DialogState {
     result: Option<ViewerRuleConfig>,
     initial: ViewerRuleConfig,
@@ -217,23 +242,18 @@ impl DialogState {
 
     /// 入力を検証して 1 件の振り分けへまとめる。両方の欄が必須。
     ///
-    /// 片方が空のまま通すと、その行は `AppConfig::viewer_rules()` が落とすので**振り分けに
-    /// 効かない**——「保存したのに効かない」を作らないよう、ここで理由を示して止める。
+    /// 判定の本体は [`rule_from_inputs`]（コントロールを作らずに検証できる形）。
     fn validate_and_collect(&self, window: HWND) -> Option<ViewerRuleConfig> {
         let patterns = Self::get_text(window, ID_PATTERNS_EDIT);
         let command = Self::get_text(window, ID_COMMAND_EDIT);
 
-        for (value, ctrl_id) in [(&patterns, ID_PATTERNS_EDIT), (&command, ID_COMMAND_EDIT)] {
-            if value.is_empty() {
+        match rule_from_inputs(&patterns, &command) {
+            Ok(rule) => Some(rule),
+            Err(ctrl_id) => {
                 self.reject(window, ctrl_id);
-                return None;
+                None
             }
         }
-
-        Some(ViewerRuleConfig {
-            patterns: Some(patterns),
-            command: Some(command),
-        })
     }
 
     /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
@@ -496,6 +516,51 @@ mod tests {
                 "{locale} のヒントが {rows} 行必要なのに {reserved_rows} 行しか取っていない"
             );
         }
+    }
+
+    /// **空白だけの入力は「空」として拒む**（PR #1905 レビュー P2）。
+    ///
+    /// 通してしまうと、その行は `AppConfig::viewer_rules()` が実行時に落とすので
+    /// 「保存できたのに振り分けが効かない」になる——このダイアログが防いでいるものそのもの。
+    /// 拒む欄の id まで見るのは、フォーカスを戻す先が違えば利用者はどちらを直せばよいか
+    /// 分からないため。
+    #[test]
+    fn blank_and_whitespace_only_inputs_are_rejected() {
+        // (パターン, 前置き, フォーカスを戻す欄, 説明)
+        let cases = [
+            ("", "v.exe", ID_PATTERNS_EDIT, "パターンが空"),
+            ("   ", "v.exe", ID_PATTERNS_EDIT, "パターンが空白のみ"),
+            (
+                "\t \u{3000}",
+                "v.exe",
+                ID_PATTERNS_EDIT,
+                "全角空白やタブでも空",
+            ),
+            ("*.log", "", ID_COMMAND_EDIT, "前置きが空"),
+            ("*.log", "  ", ID_COMMAND_EDIT, "前置きが空白のみ"),
+            // 両方欠けているときは先に見るパターン欄へ戻す。
+            ("  ", "  ", ID_PATTERNS_EDIT, "両方が空白のみ"),
+        ];
+
+        for (patterns, command, expected_ctrl, desc) in cases {
+            assert_eq!(
+                rule_from_inputs(patterns, command),
+                Err(expected_ctrl),
+                "{desc}: 拒否されるべき"
+            );
+        }
+    }
+
+    /// 揃っていれば通り、**前後の空白は落として**保存する（間の空白は引数の区切りなので残す）。
+    #[test]
+    fn a_complete_rule_is_accepted_with_its_edges_trimmed() {
+        assert_eq!(
+            rule_from_inputs("  *.log;*.txt  ", r#"  "C:\a b\v.exe" -readonly  "#),
+            Ok(ViewerRuleConfig {
+                patterns: Some("*.log;*.txt".to_string()),
+                command: Some(r#""C:\a b\v.exe" -readonly"#.to_string()),
+            })
+        );
     }
 
     /// ダイアログのコントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。
