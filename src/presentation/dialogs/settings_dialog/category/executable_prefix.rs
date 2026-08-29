@@ -8,8 +8,8 @@
 //!
 //! ここに置くのは規約に属するものだけで、レイアウトやコントロール id は各パネルが持つ。
 //!
-//! 可視性が `pub(crate)` なのは、#1384 の振り分け 1 件を編集するモーダル
-//! （[`viewer_rule_edit_dialog`](crate::presentation::dialogs::viewer_rule_edit_dialog)）が
+//! 可視性が `pub(crate)` なのは、振り分け 1 件を編集するモーダル（#1384 / #1358）
+//! （[`launch_rule_edit_dialog`](crate::presentation::dialogs::launch_rule_edit_dialog)）が
 //! `category` の外にあるため。3 つ目の写しを作ると、上で書いた「片方だけ規則が変わる」が
 //! ダイアログと設定パネルの間で起きる。
 

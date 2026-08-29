@@ -972,9 +972,18 @@ impl FileExecuteController {
                 // 参照先は常にローカル物理パス（`.lnk` が保持できるのは `C:\…` / UNC のみ）
                 // なので、リンク項目が置かれているペインの FS ではなくローカル FS で実行する。
                 //
-                // **振り分け（#1358）はここにも通す。** 開くのは参照先のファイルそのものなので、
-                // 同じファイルを一覧から直接開いたときと違うアプリで開いては説明が付かない
-                // （照合するのも `.lnk` の名前ではなく参照先の名前）。
+                // **振り分け（#1358）はここにも通す。** この枝が開くのは参照先のファイル**そのもの**
+                // だから——照合する名前も渡すパスも参照先のもので、同じファイルを一覧から直接
+                // 開いたときと違うアプリで開いては説明が付かない。
+                //
+                // **ローカル物理パス上の `.lnk` はここへ来ない。** そちらは
+                // [`ShortcutTarget::File`] → [`LinkOpen::OpenDirectly`] で `.lnk` 自体をシェルへ
+                // 渡す（`FileTargetMode::ExecuteLink`）ので、振り分けが照合するのは `.lnk` の名前に
+                // なる。これは #1358 の取りこぼしではなく #1062 の設計そのもの——参照先を取り出して
+                // 自前で起動すると、`.lnk` が持つ**引数・作業ディレクトリ・表示状態が失われる**
+                // （`foo.exe --flag` を指すショートカットが、単なる `foo.exe` の起動に化ける）。
+                // この枝はリモート FS 上の `.lnk` 専用で、そこでは `.lnk` 自体をシェルへ渡せない
+                // ため引数はもとから失われている。
                 let local_fs = state.services.file_system.clone();
                 let name = target
                     .file_name()
@@ -2124,6 +2133,77 @@ mod tests {
                 .any(|c| matches!(c, CallLog::Execute(_))),
             "リンク項目の置き場所の FS では実行できない: {:?}",
             pane_fs.get_calls()
+        );
+    }
+
+    /// 解決後のローカル参照先にも `[[open_rules]]` が効く（#1358）。
+    ///
+    /// 照合するのは `.lnk` の名前（`app.lnk`）ではなく**参照先の名前**（`app.md`）。この枝が
+    /// 開くのは参照先のファイルそのものなので、一覧から直接開いたときと違うアプリで開いては
+    /// 説明が付かない。
+    ///
+    /// 上の `shortcut_resolved_executes_local_file_target_via_local_filesystem` は
+    /// `config_repository` を据えていない＝振り分け 0 件なので、**この配線を消しても緑のまま**に
+    /// なる。`open_directly` 側と同じ理由で、配線そのものを縛るテストを別に置く。
+    #[test]
+    fn an_open_rule_also_applies_to_a_resolved_local_link_target() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+        // 実在しない実行ファイルを指す（起動は失敗して通知へ落ちるが、**シェルへ渡さない**
+        // ことがここの主張なのでそれでよい）。
+        state.services.config_repository =
+            Some(Arc::new(FixedConfigStore(open_rules_config(&[(
+                "*.md",
+                "nextfiler-test-no-such-app.exe",
+            )]))));
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
+        let target = PathBuf::from(r"C:\docs\app.md");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            !local_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "参照先の名前が振り分けに一致したらシェルの関連付けは呼ばない: {:?}",
+            local_fs.get_calls()
+        );
+    }
+
+    /// 参照先の名前が一致しなければ、従来どおりシェルの関連付けで実行する（#1358）。
+    ///
+    /// 一致しない側も見ないと、上のテストは「振り分けを引いたから止まった」のか
+    /// 「そもそも実行しなくなった」のかを区別できない。
+    #[test]
+    fn an_unmatched_link_target_still_goes_to_the_shell() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+        state.services.config_repository =
+            Some(Arc::new(FixedConfigStore(open_rules_config(&[(
+                "*.md", "md.exe",
+            )]))));
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
+        let target = PathBuf::from(r"C:\Program Files\app.exe");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            local_fs.get_calls().contains(&CallLog::Execute(target)),
+            "一致しない参照先は関連付けへ落ちるべき: {:?}",
+            local_fs.get_calls()
         );
     }
 
