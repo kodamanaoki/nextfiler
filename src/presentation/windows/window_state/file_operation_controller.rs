@@ -29,6 +29,43 @@ pub(super) struct TransferPolicy {
     pub(super) move_acl: crate::domain::acl::AclAction,
     /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。
     pub(super) preserve_dir_timestamps: bool,
+    /// 無人モードの既定動作（#1448）。`None` は衝突のたびに確認する現行挙動。
+    ///
+    /// **前向きの転送にだけ効かせる**。Undo の戻し転送はここを読まず常に `None` を渡す——
+    /// 戻し先に何かあるのは「取り消したい操作が上書きしていた」ときで、その既存を無人の
+    /// 方針で黙って処理すると、取り消しが 2 度目の破壊になる。
+    pub(super) unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+}
+
+impl TransferPolicy {
+    /// 設定 1 世代から解く。**綴りの解釈は `AppConfig` 側の窓口が持つ**ので、ここは
+    /// 「どのキーを見るか」だけを決める。
+    ///
+    /// [`transfer_policy`] から切り出してあるのは、`WindowState` を組まずに写像を測れる
+    /// ようにするため——設定が届いていないことは、届いた先を見るテストでは分からない。
+    pub(super) fn from_config(config: &crate::domain::config::AppConfig) -> Self {
+        Self {
+            copy_acl: config.copy_acl_action(),
+            move_acl: config.move_acl_action(),
+            preserve_dir_timestamps: config.preserve_dir_timestamps(),
+            unattended: config.unattended_policy(),
+        }
+    }
+
+    /// ジョブ投入用の [`TransferBehavior`] を組む。`acl` だけは転送の向き（コピー / 移動）と
+    /// Undo の戻し転送で変わるので、呼び出し側が渡す。
+    ///
+    /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
+    pub(super) fn behavior(
+        &self,
+        acl: crate::domain::acl::AclAction,
+    ) -> crate::application::job_manager::TransferBehavior {
+        crate::application::job_manager::TransferBehavior {
+            acl,
+            preserve_dir_timestamps: self.preserve_dir_timestamps,
+            unattended: self.unattended,
+        }
+    }
 }
 
 /// 設定から [`TransferPolicy`] を解く。規約は同型のドキュメントを参照。
@@ -39,11 +76,7 @@ pub(super) fn transfer_policy(state: &WindowState) -> TransferPolicy {
         .as_ref()
         .map(|repo| repo.load())
         .unwrap_or_default();
-    TransferPolicy {
-        copy_acl: config.copy_acl_action(),
-        move_acl: config.move_acl_action(),
-        preserve_dir_timestamps: config.preserve_dir_timestamps(),
-    }
+    TransferPolicy::from_config(&config)
 }
 
 pub struct FileOperationController;
@@ -3924,6 +3957,72 @@ mod tests {
         );
         assert_eq!(state.ui.processing_tasks_count, 0, "ジョブも投入しない");
         assert!(fs.get_calls().is_empty(), "FS も触らない");
+    }
+
+    // ─── 転送の振る舞い（#1583 / #1486 / #1448）─────────────────────────────
+    // 設定はここ 1 か所でしか読まないので、**キーを取り違えても型は通る**。届いた先
+    // （ジョブ・FS）を見るテストは、設定が届いていないことを教えてくれない。
+
+    /// 設定に書いた値が [`TransferPolicy`] の各項目へそのまま届く。
+    #[test]
+    fn the_transfer_policy_reads_every_key_it_declares() {
+        use crate::domain::acl::AclAction;
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+        use crate::domain::job_ui::UnattendedPolicy;
+
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: Some("preserve".to_string()),
+                move_acl: Some("reinherit".to_string()),
+                preserve_dir_timestamps: Some(true),
+                unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
+            }),
+            ..Default::default()
+        };
+        let policy = TransferPolicy::from_config(&config);
+
+        assert_eq!(policy.copy_acl, AclAction::PreserveFromSource);
+        assert_eq!(policy.move_acl, AclAction::ReinheritAtDest);
+        assert!(policy.preserve_dir_timestamps);
+        assert_eq!(policy.unattended, Some(UnattendedPolicy::Skip));
+    }
+
+    /// 設定の無い利用者は**全項目が現行挙動**。ここが片方でも倒れると、設定を触っていない
+    /// 人の転送が権限を書き換えたり、確認なしで上書きしたりする。
+    #[test]
+    fn an_empty_config_keeps_every_current_behaviour() {
+        let policy = TransferPolicy::from_config(&crate::domain::config::AppConfig::default());
+
+        assert!(policy.copy_acl.is_noop());
+        assert!(policy.move_acl.is_noop());
+        assert!(!policy.preserve_dir_timestamps);
+        assert_eq!(policy.unattended, None);
+    }
+
+    /// 解いた方針が [`TransferBehavior`] へそのまま渡る。`acl` だけは呼び出し側が決める
+    /// （コピー / 移動 / Undo の戻し転送で違う）。
+    ///
+    /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
+    #[test]
+    fn the_behaviour_carries_the_policy_and_the_given_acl() {
+        use crate::domain::acl::AclAction;
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+        use crate::domain::job_ui::UnattendedPolicy;
+
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: Some(true),
+                unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
+            }),
+            ..Default::default()
+        };
+        let behavior = TransferPolicy::from_config(&config).behavior(AclAction::PreserveFromSource);
+
+        assert_eq!(behavior.acl, AclAction::PreserveFromSource);
+        assert!(behavior.preserve_dir_timestamps);
+        assert_eq!(behavior.unattended, Some(UnattendedPolicy::KeepNewer));
     }
 
     #[test]

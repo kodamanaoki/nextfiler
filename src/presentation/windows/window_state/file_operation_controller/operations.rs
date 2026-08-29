@@ -348,8 +348,7 @@ impl FileOperationController {
                         target_dir,
                         dest_fs,
                         Some(window.into()),
-                        policy.move_acl,
-                        policy.preserve_dir_timestamps,
+                        policy.behavior(policy.move_acl.clone()),
                     )
                 } else {
                     jm.request_copy_items(
@@ -357,8 +356,7 @@ impl FileOperationController {
                         target_dir,
                         dest_fs,
                         Some(window.into()),
-                        policy.copy_acl,
-                        policy.preserve_dir_timestamps,
+                        policy.behavior(policy.copy_acl.clone()),
                     )
                 }
             },

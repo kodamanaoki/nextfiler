@@ -77,8 +77,10 @@ fn run_transfer(
             dest.to_path_buf(),
             dest_fs,
             None,
-            Default::default(),
-            preserve,
+            crate::application::job_manager::TransferBehavior {
+                preserve_dir_timestamps: preserve,
+                ..Default::default()
+            },
         );
         notifier.wait_for_completion(file_op::MOVE_ITEMS);
     } else {
@@ -87,8 +89,10 @@ fn run_transfer(
             dest.to_path_buf(),
             dest_fs,
             None,
-            Default::default(),
-            preserve,
+            crate::application::job_manager::TransferBehavior {
+                preserve_dir_timestamps: preserve,
+                ..Default::default()
+            },
         );
         notifier.wait_for_completion(file_op::COPY_ITEMS);
     }
@@ -1223,8 +1227,10 @@ mod reproduced_dirs {
             PathBuf::from("gdrive://PARENT"),
             any_fs,
             None,
-            Default::default(),
-            preserve,
+            crate::application::job_manager::TransferBehavior {
+                preserve_dir_timestamps: preserve,
+                ..Default::default()
+            },
         );
         notifier.wait_for_completion(file_op::COPY_ITEMS);
 

@@ -496,7 +496,7 @@ fn copy_reports_the_items_it_could_not_transfer() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect_err("取りこぼしは報告されること");
 
@@ -537,7 +537,7 @@ fn a_failed_transfer_still_reports_what_it_transferred() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     );
 
     assert!(
@@ -566,8 +566,22 @@ fn transferring_only_abnormal_names_reports_them_instead_of_a_fatal_error() {
     let space = fixture::create_file(&src_dir, "space ");
 
     for result in [
-        transfer::copy_items(&[dot.clone(), space.clone()], &dest, None, None, None, true),
-        transfer::move_items(&[dot.clone(), space.clone()], &dest, None, None, None, true),
+        transfer::copy_items(
+            &[dot.clone(), space.clone()],
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::PREAPPROVED,
+        ),
+        transfer::move_items(
+            &[dot.clone(), space.clone()],
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::PREAPPROVED,
+        ),
     ] {
         assert!(
             matches!(result, Err(AppError::ItemsNotTransferred(_))),
@@ -595,7 +609,15 @@ fn transfer_does_not_touch_the_normalized_neighbour() {
     std::fs::write(&neighbour, b"neighbour").expect("write");
 
     assert!(
-        transfer::copy_items(std::slice::from_ref(&dot), &dest, None, None, None, true).is_err(),
+        transfer::copy_items(
+            std::slice::from_ref(&dot),
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::PREAPPROVED
+        )
+        .is_err(),
         "コピーは取りこぼしとして返ること"
     );
     assert!(
@@ -605,7 +627,15 @@ fn transfer_does_not_touch_the_normalized_neighbour() {
     );
 
     assert!(
-        transfer::move_items(std::slice::from_ref(&dot), &dest, None, None, None, true).is_err(),
+        transfer::move_items(
+            std::slice::from_ref(&dot),
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::PREAPPROVED
+        )
+        .is_err(),
         "移動は取りこぼしとして返ること"
     );
     assert_eq!(
@@ -652,7 +682,7 @@ fn transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     );
     assert!(
         result.is_err(),
@@ -692,7 +722,14 @@ fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_land_in_the_n
     let neighbour_sub = tmp.path().join("dotdir").join("sub");
     std::fs::create_dir_all(&neighbour_sub).expect("neighbour");
 
-    let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
+    let result = transfer::copy_items(
+        std::slice::from_ref(&normal),
+        &dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    );
 
     // 名指しするのは**宛先のフォルダー名**。転送元の名前を挙げると、何ともないファイル名を
     // 見た利用者が同じ操作を繰り返す。
@@ -734,7 +771,14 @@ fn transfer_into_a_destination_under_an_abnormal_ancestor_does_not_create_the_ne
     // 隣（`dotdir`）は**作らない**。ここが P2 の判別点。
     let neighbour = tmp.path().join("dotdir");
 
-    let result = transfer::copy_items(std::slice::from_ref(&normal), &dest, None, None, None, true);
+    let result = transfer::copy_items(
+        std::slice::from_ref(&normal),
+        &dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    );
 
     assert!(
         matches!(result, Err(AppError::UnaddressableDestination(_))),

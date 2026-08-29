@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
+use crate::domain::job_ui::{ConflictResolver, UnattendedPolicy};
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, TransferCapture};
 use crate::infrastructure::local_filesystem::total_bytes;
@@ -15,8 +16,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_SILENT, FileOperation,
-    IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FileOperation, IFileOperation,
+    IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
@@ -88,20 +90,124 @@ enum TransferMode {
     Move,
 }
 
+/// 衝突をシェルへどう任せるかの指示（#940 / #1448）。
+///
+/// ローカル同士の転送は `IFileOperation` に丸ごと預けるので、[`ConflictResolver`] の
+/// `resolve()` を 1 度も呼ばない——**方針をフラグへ翻訳して渡すのが唯一の伝え方**になる。
+/// リゾルバそのものを引き回さずこの値へ落とすのは、フラグ写像を COM 抜きで単体テスト
+/// できる形（[`native_flags`]）に保つため。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConflictHandling {
+    /// 上書きの可否を実行前に利用者へ提示し、承認を得てある（フォルダー同期 #940）。
+    pub preapproved: bool,
+    /// 無人モードの既定動作（#1448）。`None` は OS の確認ダイアログに委ねる現行挙動。
+    pub unattended: Option<UnattendedPolicy>,
+}
+
+impl ConflictHandling {
+    /// 何も抑止しない（OS の確認ダイアログに委ねる）現行挙動。
+    pub const ASK: Self = Self {
+        preapproved: false,
+        unattended: None,
+    };
+
+    /// 上書きが実行前に承認済み（フォルダー同期 #940）。
+    pub const PREAPPROVED: Self = Self {
+        preapproved: true,
+        unattended: None,
+    };
+
+    /// 無人モードの方針だけを持つ（#1448）。
+    pub const fn unattended(policy: UnattendedPolicy) -> Self {
+        Self {
+            preapproved: false,
+            unattended: Some(policy),
+        }
+    }
+
+    /// リゾルバから解く。呼び出し側が 2 つの getter を別々に読むと、片方だけ渡し忘れても
+    /// 型が通ってしまう。
+    pub fn of(conflict: &ConflictResolver<'_>) -> Self {
+        Self {
+            preapproved: conflict.is_preapproved(),
+            unattended: conflict.unattended(),
+        }
+    }
+}
+
+/// [`ConflictHandling`] を `IFileOperation` のフラグへ写す。
+///
+/// `FOF_SILENT` は常に付ける（#1021。シェル標準の進捗ダイアログを抑止する。確認 UI とは
+/// 独立したフラグなので、これだけでは上書き確認は消えない）。`FOF_ALLOWUNDO` も常に付ける
+/// ——ローカル転送を Undo できるのはシェルのごみ箱経由の記録があるからで、無人かどうかとは
+/// 関係が無い。
+///
+/// # スキップに対応するフラグは無い
+///
+/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに
+/// [`skip_existing`] が**シェルへ渡す前に**衝突するトップレベル項目を外す。宛先に無い
+/// トップレベル項目の配下は衝突しえない（フォルダーごと新規に作られる）ので、トップレベル
+/// だけの判定で漏れない。
+fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
+    let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
+    // 同期（#940）と無人モード（#1448）は**別々に見る**。片方を消しても他方が確認を抑止し
+    // 続ける形にしておくと、どちらのゲートも単独では効いていることを測れない。
+    if handling.preapproved {
+        flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+    }
+    if let Some(policy) = handling.unattended {
+        // 「無人」なので、どの方針でも確認は出さない。スキップは衝突項目を渡していないため
+        // ここが効くのは、判定してから転送するまでの間に宛先が現れた場合だけ（そのときは
+        // 上書きになる。尋ねられない以上どちらかに倒すしかなく、方針の無い他の確認——
+        // フォルダー作成など——を出さないほうを採る）。
+        flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+        match policy {
+            UnattendedPolicy::Overwrite | UnattendedPolicy::Skip => {}
+            // シェルの自動改名（`foo (2).txt`）になる。他の FS の `foo~1.txt`（#801）とは
+            // 綴りが違うが、OS の確認ダイアログで「両方保持」を選んだときと同じ命名なので
+            // ローカルの現行挙動とは揃う。
+            UnattendedPolicy::KeepBoth => flags |= FOF_RENAMEONCOLLISION,
+            UnattendedPolicy::KeepNewer => flags |= FOFX_KEEPNEWERFILE,
+        }
+    }
+    flags
+}
+
+/// 「スキップ」方針で、シェルへ渡さない項目を落とす（#1448）。
+///
+/// `intended` は転送前スナップショットなので、`pre_existed` がそのまま「トップレベルで
+/// 衝突する」を意味する。`Some` を返したときだけ呼び出し側が差し替える——方針が
+/// スキップでないときに同じ写像を通すと、`pre_existed` の意味が「衝突」から「上書き判定の
+/// 前提」へ静かに二役になる。
+fn skip_existing(handling: ConflictHandling, intended: Vec<IntendedItem>) -> Vec<IntendedItem> {
+    if handling.unattended != Some(UnattendedPolicy::Skip) {
+        return intended;
+    }
+    intended
+        .into_iter()
+        .filter(|item| {
+            if item.pre_existed {
+                log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+            }
+            !item.pre_existed
+        })
+        .collect()
+}
+
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
 ///
 /// **転送済みの実績まで要るならこちらではなく [`copy_items_partial`] を呼ぶこと**——`Err` に
 /// なった転送でも一部は転送済みでありうる（#1720）。この関数は失敗すると実績を捨てる。
 ///
-/// `preapproved` は「上書きの可否をユーザーが実行前に承認済み」か（#940）。詳細は
-/// [`transfer_items`] のドキュメントを参照。
+/// `handling` は衝突をシェルへどう任せるか（#940 / #1448）。詳細は [`transfer_items`] の
+/// ドキュメントを参照。
 pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> Result<Vec<TransferDest>, AppError> {
     let (dests, result) = copy_items_partial(
         srcs,
@@ -109,7 +215,7 @@ pub fn copy_items(
         owner,
         progress_callback,
         cancellation_token,
-        preapproved,
+        handling,
     );
     result.map(|()| dests)
 }
@@ -123,7 +229,7 @@ pub fn move_items(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> Result<Vec<TransferDest>, AppError> {
     let (dests, result) = move_items_partial(
         srcs,
@@ -131,7 +237,7 @@ pub fn move_items(
         owner,
         progress_callback,
         cancellation_token,
-        preapproved,
+        handling,
     );
     result.map(|()| dests)
 }
@@ -147,7 +253,7 @@ pub fn copy_items_partial(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     transfer_items(
         srcs,
@@ -156,7 +262,7 @@ pub fn copy_items_partial(
         progress_callback,
         cancellation_token,
         TransferMode::Copy,
-        preapproved,
+        handling,
     )
 }
 
@@ -167,7 +273,7 @@ pub fn move_items_partial(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     transfer_items(
         srcs,
@@ -176,7 +282,7 @@ pub fn move_items_partial(
         progress_callback,
         cancellation_token,
         TransferMode::Move,
-        preapproved,
+        handling,
     )
 }
 
@@ -187,12 +293,15 @@ pub fn move_items_partial(
 /// フォルダーマージに委ねる（`FOF_NOCONFIRMATION` は付けない）。これにより Explorer と同一の
 /// 上書き挙動になる（#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
 ///
-/// `preapproved` が `true` のときだけ `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` を足して確認を
-/// 抑止する。フォルダー同期（#940）は「何を上書きするか」を一覧で見せて承認を得てから実行する
-/// ため、ここでもう一度尋ねると二重確認になるうえ、無応答のまま操作が止まる（プレビューを
-/// 承認した先で OS ダイアログが待ち続ける）。呼び出し側の意思表示は
+/// `handling.preapproved` が `true` のときだけ `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` を足して
+/// 確認を抑止する。フォルダー同期（#940）は「何を上書きするか」を一覧で見せて承認を得てから
+/// 実行するため、ここでもう一度尋ねると二重確認になるうえ、無応答のまま操作が止まる
+/// （プレビューを承認した先で OS ダイアログが待ち続ける）。呼び出し側の意思表示は
 /// [`ConflictResolver::is_preapproved`](crate::domain::job_ui::ConflictResolver::is_preapproved)
 /// で運ぶ。通常のコピー/移動は従来どおり確認が出る。
+///
+/// `handling.unattended` は無人モードの既定動作（#1448）。翻訳は [`native_flags`]（フラグへ
+/// 写せる 3 方針）と [`skip_existing`]（写せないスキップ）が持つ。
 ///
 /// 一方 `FOF_SILENT` は常に指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
 /// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
@@ -226,7 +335,7 @@ fn transfer_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -235,7 +344,7 @@ fn transfer_items(
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
     // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
-    let (shell_srcs, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = srcs
+    let (addressable, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = srcs
         .iter()
         .cloned()
         .partition(|p| !win32_path::has_shell_unaddressable_component(p));
@@ -247,7 +356,7 @@ fn transfer_items(
 
     // トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
     // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
-    let intended: Vec<IntendedItem> = shell_srcs
+    let intended: Vec<IntendedItem> = addressable
         .iter()
         .map(|src| {
             let intended_dest = match src.file_name() {
@@ -264,6 +373,14 @@ fn transfer_items(
             }
         })
         .collect();
+
+    // 無人モードの「スキップ」はここで落とす（#1448。フラグに写せない。[`skip_existing`] 参照）。
+    // 落とした項目は `unresolved` へ入れない——**利用者が選んだとおりに転送しなかった**ので、
+    // 「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。
+    let intended = skip_existing(handling, intended);
+    // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
+    // 突き合わせ（`build_outcomes`）が黙ってずれる。
+    let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -299,11 +416,7 @@ fn transfer_items(
             if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
-            let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
-            if preapproved {
-                flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
-            }
-            if let Err(e) = file_op.SetOperationFlags(flags) {
+            if let Err(e) = file_op.SetOperationFlags(native_flags(handling)) {
                 return (Vec::new(), Err(AppError::Io(e.into())));
             }
 
@@ -612,6 +725,114 @@ mod tests {
             src,
             intended_dest,
             pre_existed,
+        }
+    }
+
+    /// フラグに含まれるビットが立っているか（`FILEOPERATION_FLAGS` は Copy な newtype）。
+    fn has(flags: FILEOPERATION_FLAGS, bit: FILEOPERATION_FLAGS) -> bool {
+        flags.0 & bit.0 == bit.0
+    }
+
+    /// 既定（確認する）では確認 UI を**抑止しない**（#576。Explorer と同じ上書き挙動）。
+    ///
+    /// ここが抑止側へ倒れると、設定を触っていない利用者のコピーが黙って上書きし始める。
+    #[test]
+    fn asking_never_suppresses_the_shell_confirmation() {
+        let flags = native_flags(ConflictHandling::ASK);
+        assert!(!has(flags, FOF_NOCONFIRMATION));
+        assert!(!has(flags, FOF_RENAMEONCOLLISION));
+        assert!(!has(flags, FOFX_KEEPNEWERFILE));
+        // 進捗ダイアログの抑止（#1021）と Undo（#560）は方針と無関係に常に付く。
+        assert!(has(flags, FOF_SILENT));
+        assert!(has(flags, FOF_ALLOWUNDO));
+    }
+
+    /// 事前承認（#940）は無人モードと**独立に**確認を抑止する。片方を消しても他方が抑止し
+    /// 続ける形にすると、どちらのゲートも単独では効いていることを測れない。
+    #[test]
+    fn preapproval_suppresses_confirmation_on_its_own() {
+        let flags = native_flags(ConflictHandling::PREAPPROVED);
+        assert!(has(flags, FOF_NOCONFIRMATION));
+        assert!(has(flags, FOF_NOCONFIRMMKDIR));
+        assert!(!has(flags, FOF_RENAMEONCOLLISION), "同期は改名しない");
+        assert!(!has(flags, FOFX_KEEPNEWERFILE), "同期は日時で選ばない");
+    }
+
+    /// 方針ごとの写像（#1448）。**方針を取り違えると起きるのは「確認が出ない」ではなく
+    /// 「違う動作が黙って走る」**なので、方針ごとに立つビットと立たないビットの両方を見る。
+    #[test]
+    fn each_policy_maps_to_its_own_shell_flags() {
+        let flags = |p| native_flags(ConflictHandling::unattended(p));
+
+        // どの方針でも「無人」なので確認は出さない。
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            assert!(has(flags(policy), FOF_NOCONFIRMATION), "{policy:?}");
+            assert!(has(flags(policy), FOF_NOCONFIRMMKDIR), "{policy:?}");
+        }
+
+        // 上書きは「確認しない」だけ（＝シェルの既定動作が置換）。
+        let overwrite = flags(UnattendedPolicy::Overwrite);
+        assert!(!has(overwrite, FOF_RENAMEONCOLLISION));
+        assert!(!has(overwrite, FOFX_KEEPNEWERFILE));
+
+        // 両方残すはシェルの自動改名。日時では選ばない。
+        let keep_both = flags(UnattendedPolicy::KeepBoth);
+        assert!(has(keep_both, FOF_RENAMEONCOLLISION));
+        assert!(!has(keep_both, FOFX_KEEPNEWERFILE));
+
+        // 新しい方はシェルの日時比較。改名はしない（改名すると両方残ってしまう）。
+        let newer = flags(UnattendedPolicy::KeepNewer);
+        assert!(has(newer, FOFX_KEEPNEWERFILE));
+        assert!(!has(newer, FOF_RENAMEONCOLLISION));
+
+        // スキップに写せるフラグは無い。**改名や日時比較で代用してはいけない**
+        // （代用すると、スキップしたはずの項目が別名や上書きで宛先に現れる）。
+        let skip = flags(UnattendedPolicy::Skip);
+        assert!(!has(skip, FOF_RENAMEONCOLLISION));
+        assert!(!has(skip, FOFX_KEEPNEWERFILE));
+    }
+
+    /// スキップは**シェルへ渡す前に**衝突するトップレベル項目を外す（#1448）。
+    #[test]
+    fn skipping_drops_only_the_colliding_items() {
+        let items = vec![
+            intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
+            intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
+        ];
+        let kept = skip_existing(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
+    }
+
+    /// スキップ以外の方針・既定・事前承認では 1 件も落とさない。
+    ///
+    /// ここが `pre_existed` で無条件に絞ると、**上書きを選んだ利用者の転送が 1 件も起きない**
+    /// （しかも成功として返る）。`pre_existed` は元々「上書き判定の前提」で、意味を二役に
+    /// させないための門番でもある。
+    #[test]
+    fn every_other_policy_keeps_the_colliding_items() {
+        let handlings = [
+            ConflictHandling::ASK,
+            ConflictHandling::PREAPPROVED,
+            ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+            ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+            ConflictHandling::unattended(UnattendedPolicy::KeepNewer),
+        ];
+        for handling in handlings {
+            let items = vec![
+                intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
+                intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
+            ];
+            assert_eq!(
+                skip_existing(handling, items).len(),
+                2,
+                "{handling:?} が項目を落としている"
+            );
         }
     }
 

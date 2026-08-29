@@ -358,7 +358,7 @@ impl WritableFileSystem for LocalFileSystem {
             owner,
             progress_callback,
             cancellation_token,
-            conflict.is_preapproved(),
+            transfer::ConflictHandling::of(conflict),
         );
         result.map(|()| dests)
     }
@@ -386,7 +386,7 @@ impl WritableFileSystem for LocalFileSystem {
             owner,
             progress_callback,
             cancellation_token,
-            conflict.is_preapproved(),
+            transfer::ConflictHandling::of(conflict),
         );
         (NativeCopyOutcome::from_dests(dests), result)
     }
@@ -407,7 +407,7 @@ impl WritableFileSystem for LocalFileSystem {
             owner,
             progress_callback,
             cancellation_token,
-            conflict.is_preapproved(),
+            transfer::ConflictHandling::of(conflict),
         );
         result.map(|()| dests)
     }
@@ -431,7 +431,7 @@ impl WritableFileSystem for LocalFileSystem {
             owner,
             progress_callback,
             cancellation_token,
-            conflict.is_preapproved(),
+            transfer::ConflictHandling::of(conflict),
         )
     }
 
@@ -619,7 +619,7 @@ fn copy_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: transfer::ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
@@ -632,7 +632,7 @@ fn copy_items_with_logging(
         owner,
         progress_callback,
         cancellation_token,
-        preapproved,
+        handling,
     );
     match &result {
         Ok(()) => log::info!("LocalFileSystem::copy_items: Success"),
@@ -652,7 +652,7 @@ fn move_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: transfer::ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
@@ -665,7 +665,7 @@ fn move_items_with_logging(
         owner,
         progress_callback,
         cancellation_token,
-        preapproved,
+        handling,
     );
     match &result {
         Ok(()) => log::info!("LocalFileSystem::move_items: Success"),

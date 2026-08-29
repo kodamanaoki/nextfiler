@@ -227,6 +227,7 @@ fn run(
             hwnd: None,
             acl: action,
             preserve_dir_timestamps: false,
+            unattended: None,
         }
         .execute(&ctx)
     } else {
@@ -237,6 +238,7 @@ fn run(
             hwnd: None,
             acl: action,
             preserve_dir_timestamps: false,
+            unattended: None,
         }
         .execute(&ctx)
     };

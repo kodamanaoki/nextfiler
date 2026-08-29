@@ -679,6 +679,26 @@ pub struct JobManager {
     folder_size_notifier: Arc<dyn FolderSizeNotifier>,
 }
 
+/// コピー / 移動の投入時に渡す「転送の振る舞い」。どれも**設定から解いた値**で、
+/// 既定（[`Default`]）はすべて現行挙動。
+///
+/// 3 つを束ねてあるのは、出どころが同じ（`AppConfig` を 1 回読んで解く）で、増えるたびに
+/// 投入 API の引数が伸びるため。組み立てるのは
+/// `file_operation_controller::TransferPolicy`（設定を読む唯一の場所）。
+#[derive(Debug, Clone, Default)]
+pub struct TransferBehavior {
+    /// 転送後に宛先のアクセス権へ加える調整（#1583）。移動の Undo（戻し転送）だけは設定では
+    /// なく記録から来る（[`AclAction::Restore`](crate::domain::acl::AclAction::Restore)）。
+    pub acl: crate::domain::acl::AclAction,
+    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。同一ボリュームの移動は OS が
+    /// 日時ごと付け替える（実測済み）ので、そこでは同じ値を書き直すだけの no-op になる。
+    pub preserve_dir_timestamps: bool,
+    /// 無人モードの既定動作（#1448）。**Undo の戻し転送は `None`**——戻し先に何かあるのは
+    /// 「取り消したい操作が上書きしていた」ときで、その既存を無人の方針で黙って処理すると
+    /// 取り消しが 2 度目の破壊になる。
+    pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+}
+
 impl JobManager {
     /// UI 委譲先・list/tree/role 通知先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
     pub fn new(notifier: Arc<dyn FileOperationNotifier>) -> Self {
@@ -978,25 +998,25 @@ impl JobManager {
     /// （`pinned://`）のように FS が混ざる選択はそのまま渡してよく、
     /// [`CopyJob`] が FS ごとに束ね直して実行する。
     ///
-    /// `acl` は転送後にコピー先のアクセス権へ加える調整（#1583）。設定から解いた値を投入元が
-    /// 渡す——ジョブ層は `AppConfig` を持たないし、綴りの解釈は
-    /// [`AppConfig::copy_acl_action`](crate::domain::config::AppConfig::copy_acl_action) が
-    /// 1 か所で持つ。
-    ///
-    /// `preserve_dir_timestamps` は作られたフォルダーの更新日時を出所へ揃えるか（#1486）。
-    /// `acl` と同じく設定から解いた値を投入元が渡す。
+    /// `behavior` は転送の振る舞い（[`TransferBehavior`]）。設定から解いた値を投入元が渡す
+    /// ——ジョブ層は `AppConfig` を持たないし、綴りの解釈は `AppConfig` 側の窓口が 1 か所で
+    /// 持つ。
     pub fn request_copy_items(
         &self,
         items: Vec<TransferSource>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
-        acl: crate::domain::acl::AclAction,
-        preserve_dir_timestamps: bool,
+        behavior: TransferBehavior,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
         }
+        let TransferBehavior {
+            acl,
+            preserve_dir_timestamps,
+            unattended,
+        } = behavior;
         Some(self.submit(Box::new(CopyJob {
             items,
             dest: dst,
@@ -1004,29 +1024,30 @@ impl JobManager {
             hwnd: hwnd.map(|h| h.0),
             acl,
             preserve_dir_timestamps,
+            unattended,
         })))
     }
 
     /// 移動を投入する。`items` の規約は [`request_copy_items`](Self::request_copy_items) と同じ。
     ///
-    /// `acl` は前向きの移動なら設定から解いた値、Undo の戻し転送なら
+    /// `behavior.acl` は前向きの移動なら設定から解いた値、Undo の戻し転送なら
     /// [`AclAction::Restore`](crate::domain::acl::AclAction::Restore)。
-    ///
-    /// `preserve_dir_timestamps` の規約は [`request_copy_items`](Self::request_copy_items) と
-    /// 同じ。同一ボリュームの移動は OS が日時ごと付け替える（実測済み）ので、そこでは同じ値を
-    /// 書き直すだけの no-op になる。
     pub fn request_move_items(
         &self,
         items: Vec<TransferSource>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
-        acl: crate::domain::acl::AclAction,
-        preserve_dir_timestamps: bool,
+        behavior: TransferBehavior,
     ) -> Option<JobId> {
         if items.is_empty() {
             return None;
         }
+        let TransferBehavior {
+            acl,
+            preserve_dir_timestamps,
+            unattended,
+        } = behavior;
         Some(self.submit(Box::new(MoveJob {
             items,
             dest: dst,
@@ -1034,6 +1055,7 @@ impl JobManager {
             hwnd: hwnd.map(|h| h.0),
             acl,
             preserve_dir_timestamps,
+            unattended,
         })))
     }
 
@@ -1815,7 +1837,7 @@ fn copy_one_item(
             let planned_target = if let Some(existing_handle) = existing {
                 // 比較材料は**尋ねるときだけ**集める。「すべて〜」が確定した後も集めると、
                 // 宛先の `get_item`（クラウドでは 1 往復）を項目数ぶん無駄に払う。
-                let info = if conflict.will_ask() {
+                let info = if conflict.needs_conflict_info() {
                     conflict_info(ctx, dest_name, source_side, &existing_handle)
                 } else {
                     ConflictInfo::named(dest_name)

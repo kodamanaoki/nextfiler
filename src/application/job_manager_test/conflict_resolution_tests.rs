@@ -492,7 +492,6 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
         dest_fs,
         None,
         Default::default(),
-        false,
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
@@ -527,7 +526,6 @@ fn test_request_copy_readonly_dest() {
         dest_fs,
         None,
         Default::default(),
-        false,
     );
 
     notifier.wait_for_completion(file_op::COPY_ITEMS);
@@ -562,7 +560,6 @@ fn test_request_move_readonly_dest() {
         dest_fs,
         None,
         Default::default(),
-        false,
     );
 
     notifier.wait_for_completion(file_op::MOVE_ITEMS);
@@ -573,4 +570,197 @@ fn test_request_move_readonly_dest() {
         completions[0].1.is_err(),
         "move to read-only FS should fail"
     );
+}
+
+// -----------------------------------------------------------------------
+// 無人モード（#1448）: ジョブが設定の方針をリゾルバへ渡している
+// -----------------------------------------------------------------------
+
+/// 尋ねられた回数を数える委譲先。**尋ねたら結果が変わる選択**（`Cancel`）を返すので、
+/// 「呼んでいない」と「方針どおりに動いた」が同時に落ちる。
+struct CountingDelegate(std::sync::atomic::AtomicUsize);
+
+impl crate::domain::job_ui::JobUiDelegate for CountingDelegate {
+    fn ask_overwrite(
+        &self,
+        _conflict: &crate::domain::job_ui::ConflictInfo,
+        _multiple: bool,
+    ) -> OverwriteChoice {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OverwriteChoice::Cancel
+    }
+}
+
+/// 衝突する 1 件を FS 跨ぎで運ぶジョブを、指定の方針で実行する。
+///
+/// 返すのは `(結果, 尋ねられた回数, 宛先 FS の呼び出し履歴)`。
+fn run_unattended_transfer(
+    is_move: bool,
+    policy: Option<crate::domain::job_ui::UnattendedPolicy>,
+) -> (Result<(), AppError>, usize, Vec<CallLog>) {
+    run_unattended_transfer_timed(is_move, policy, None)
+}
+
+/// 同上に、両側の更新日時（`(出所, 宛先)`）を与えられるようにしたもの。`None` は
+/// 「どちらも日時を持たない FS」で、`MockFileSystem` の既定。
+fn run_unattended_transfer_timed(
+    is_move: bool,
+    policy: Option<crate::domain::job_ui::UnattendedPolicy>,
+    times: Option<(std::time::SystemTime, std::time::SystemTime)>,
+) -> (Result<(), AppError>, usize, Vec<CallLog>) {
+    use super::super::{CopyJob, FileJob, JobContext, MoveJob};
+    use crate::domain::file_system::ProgressInfo;
+
+    let mut src = MockFileSystem::new(vec![]);
+    let mut dest = MockFileSystem::new(vec!["C:\\dest\\file.txt"]);
+    if let Some((src_time, dest_time)) = times {
+        src = src.item_last_modified(src_time);
+        dest = dest.item_last_modified(dest_time);
+    }
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"hello".to_vec());
+
+    let dest_inner = Arc::new(dest);
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let items = TransferSource::all_from(vec![file_path], Vec::new(), &src_fs);
+    let dest = PathBuf::from("C:\\dest");
+    let job: Box<dyn FileJob> = if is_move {
+        Box::new(MoveJob {
+            items,
+            dest,
+            dest_fs,
+            hwnd: None,
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: policy,
+        })
+    } else {
+        Box::new(CopyJob {
+            items,
+            dest,
+            dest_fs,
+            hwnd: None,
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: policy,
+        })
+    };
+
+    let progress = |_: ProgressInfo| {};
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ui = CountingDelegate(std::sync::atomic::AtomicUsize::new(0));
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui as &dyn crate::domain::job_ui::JobUiDelegate,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    let result = job.execute(&ctx);
+    let asked = ui.0.load(std::sync::atomic::Ordering::Relaxed);
+    let calls = dest_inner.get_calls();
+    (result, asked, calls)
+}
+
+/// 方針が設定されていれば、コピーも移動も **delegate へ一度も尋ねない**（#1448）。
+///
+/// `CopyJob` と `MoveJob` の両方を見るのは、リゾルバを作る行が 2 か所あるから——片方だけ
+/// `ConflictResolver::new` のまま残しても、もう片方のテストは緑のまま通る。
+#[test]
+fn an_unattended_job_never_asks_the_delegate() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    for is_move in [false, true] {
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            let (result, asked, _) = run_unattended_transfer(is_move, Some(policy));
+            assert_eq!(asked, 0, "is_move={is_move} {policy:?}: 尋ねている");
+            assert!(result.is_ok(), "is_move={is_move} {policy:?}: {result:?}");
+        }
+    }
+}
+
+/// 方針ごとに宛先で起きることが違う（#1448）。「尋ねない」だけでは、どの方針でも同じ
+/// 一つの動作へ畳んでしまった実装を見逃す。
+#[test]
+fn each_policy_reaches_the_destination_differently() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    // 上書き: 衝突した名前をそのまま書く。
+    let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::Overwrite));
+    assert_eq!(
+        open_write_paths(&calls),
+        vec![PathBuf::from("C:\\dest\\file.txt")]
+    );
+
+    // スキップ: 何も書かない。
+    let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::Skip));
+    assert!(open_write_paths(&calls).is_empty(), "スキップなのに書いた");
+
+    // 両方残す: 一意名（#801 の `~1`）へ書く。
+    let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::KeepBoth));
+    assert_eq!(
+        open_write_paths(&calls),
+        vec![PathBuf::from("C:\\dest\\file~1.txt")]
+    );
+
+    // 新しい方を残す: モックの両側とも更新日時を持たないので、既存を壊さない側＝スキップ。
+    let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::KeepNewer));
+    assert!(
+        open_write_paths(&calls).is_empty(),
+        "日時が分からないのに上書きした"
+    );
+}
+
+/// 「新しい方を残す」が**両側の更新日時を実際に見て**分岐する（#1448）。
+///
+/// `ConflictResolver::needs_conflict_info()` が他の方針と同じ `false` へ倒れると、FS は
+/// `ConflictInfo::named` を渡してきて両側の日時が `None` になり、方針が黙って全件スキップに
+/// 化ける。**述語だけを見るテストではこの帰結を捕まえられない**ので、宛先に何が起きたかで測る。
+#[test]
+fn keep_newer_reads_the_timestamps_that_reach_the_resolver() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+
+    // 出所が新しい → 上書き（衝突した名前へそのまま書く）。
+    let (_, _, calls) = run_unattended_transfer_timed(
+        false,
+        Some(UnattendedPolicy::KeepNewer),
+        Some((now, now - day)),
+    );
+    assert_eq!(
+        open_write_paths(&calls),
+        vec![PathBuf::from("C:\\dest\\file.txt")],
+        "出所のほうが新しいのに書いていない"
+    );
+
+    // 宛先が新しい → スキップ（別名でも書かない）。
+    let (_, _, calls) = run_unattended_transfer_timed(
+        false,
+        Some(UnattendedPolicy::KeepNewer),
+        Some((now - day, now)),
+    );
+    assert!(
+        open_write_paths(&calls).is_empty(),
+        "宛先のほうが新しいのに書いている"
+    );
+}
+
+/// 方針が無い（既定）ジョブは従来どおり尋ねる。
+///
+/// ここが尋ねない側へ倒れると、設定を触っていない利用者の衝突が黙って処理される。
+#[test]
+fn a_job_without_a_policy_still_asks() {
+    let (result, asked, _) = run_unattended_transfer(false, None);
+    assert_eq!(asked, 1, "既定は 1 件目で尋ねるべき");
+    // `CountingDelegate` は `Cancel` を返すので、尋ねた事実が結果にも出る。
+    assert!(result.is_err(), "キャンセルが伝播していない: {result:?}");
 }
