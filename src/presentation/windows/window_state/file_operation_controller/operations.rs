@@ -322,27 +322,6 @@ impl FileOperationController {
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
     ) -> Option<crate::application::job_manager::JobId> {
-        // 操作前の確認（#1484）。**転送の合流点はここ 1 つ**——メニュー / キーのコピー・移動、
-        // 内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの転送、選択を新しい
-        // フォルダーへ移す（#1412）が全部ここへ来る。入口ごとに置くと、入口を足すたびに
-        // 取りこぼしが再発する（#1672 と同じ型）。
-        //
-        // **Undo の戻し転送はここを通らない**（`UndoController` が `request_*` を直に呼ぶ）ので、
-        // この設定で取り消しが止まることはない——#1448 が無人モードを戻し転送に効かせないのと
-        // 同じ理由で、取り消しは利用者が既に一度答えた操作の巻き戻しにあたる。
-        //
-        // 断られたら `None`。呼び出し側は「投入できなかった」と同じ扱いになる（クリップボード
-        // 貼り付け #873 の move 申告も JobId を得られないので何も申告しない）。
-        if !Self::confirm_transfer(state, window, is_move, &sources, &dest) {
-            // **ラベルも降ろす。** `current_op_label` を消費するのは
-            // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
-            // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
-            // **ラベルを立てたあとに初めて置かれた早期 return** なので、降ろさないと残留し、
-            // 次に投入されたラベルを持たないジョブ（新規フォルダー・新規ファイル）の進捗が
-            // 「コピー」と名乗る。
-            state.ui.current_op_label = None;
-            return None;
-        }
         // 設定から解いた方針でそのまま投入する。再試行（#1904）だけが方針を差し替えるので、
         // 実体は [`submit_transfer_with_policy`] に置いてある。
         let policy = super::transfer_policy(state);
@@ -365,11 +344,14 @@ impl FileOperationController {
     /// 方針で投入しても、同じ理由でまたスキップされるだけだから。設定を読む場所を増やさない
     /// ために、読むのは [`submit_transfer`] 側 1 か所のままにしてある。
     ///
-    /// **操作前の確認（#1484）はここには無い。** 一覧からの再試行はこの関数を直接呼ぶが、
-    /// 利用者はその直前に行へチェックを付けて「再試行」を押している——そこが既に確認に
-    /// なっており、重ねると「一覧 → 操作前確認 → 上書き確認」で 3 枚になる。#1484 が
-    /// 合流点を 1 つに絞った狙い（入口を足すたびの取りこぼしを防ぐ）は、**利用者の操作から
-    /// 始まる転送**が [`submit_transfer`] を通ることで満たされている。
+    /// **操作前の確認（#1484）はこの関数が持つ。** 薄い包みの側に置くと、一覧から再試行した
+    /// ときだけ確認を迂回する——`before_copy = true` を明示した利用者に、確認なしで転送が
+    /// 始まることになる（PR#1915 レビューの 2 つめの P2）。
+    ///
+    /// **一覧で行を選ぶことは「対象の選択」であって、設定の無効化ではない。** 「一覧 →
+    /// 操作前確認 → 上書き確認」と重なるのは確認を自分で有効にした利用者だけで、その人は
+    /// まさに「始める前に訊いてほしい」と言っている。#1484 が合流点を 1 つに絞った狙い
+    /// （入口を足すたびの取りこぼしを防ぐ。#1672 と同じ型）も、ここに置いて初めて満たされる。
     #[allow(clippy::too_many_arguments)]
     pub(in crate::presentation::windows::window_state) fn submit_transfer_with_policy(
         state: &mut WindowState,
@@ -382,6 +364,27 @@ impl FileOperationController {
         src_listing: Option<VirtualPath>,
         policy: super::TransferPolicy,
     ) -> Option<crate::application::job_manager::JobId> {
+        // 操作前の確認（#1484）。**転送の合流点はここ 1 つ**——メニュー / キーのコピー・移動、
+        // 内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの転送、選択を新しい
+        // フォルダーへ移す（#1412）、そして完了一覧からの再試行（#1904）が全部ここへ来る。
+        // 入口ごとに置くと、入口を足すたびに取りこぼしが再発する（#1672 と同じ型）。
+        //
+        // **Undo の戻し転送はここを通らない**（`UndoController` が `request_*` を直に呼ぶ）ので、
+        // この設定で取り消しが止まることはない——#1448 が無人モードを戻し転送に効かせないのと
+        // 同じ理由で、取り消しは利用者が既に一度答えた操作の巻き戻しにあたる。
+        //
+        // 断られたら `None`。呼び出し側は「投入できなかった」と同じ扱いになる（クリップボード
+        // 貼り付け #873 の move 申告も JobId を得られないので何も申告しない）。
+        if !Self::confirm_transfer(state, window, is_move, &sources, &dest) {
+            // **ラベルも降ろす。** `current_op_label` を消費するのは
+            // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
+            // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
+            // **ラベルを立てたあとに初めて置かれた早期 return** なので、降ろさないと残留し、
+            // 次に投入されたラベルを持たないジョブ（新規フォルダー・新規ファイル）の進捗が
+            // 「コピー」と名乗る。
+            state.ui.current_op_label = None;
+            return None;
+        }
         let target_dir = dest.fs_boundary_path();
         // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
         // 運ばない**ので、再投入に要る材料はここでしか採れない。

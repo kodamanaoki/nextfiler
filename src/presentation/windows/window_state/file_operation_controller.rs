@@ -4024,6 +4024,72 @@ mod tests {
         assert_eq!(policy.unattended, Some(UnattendedPolicy::Skip));
     }
 
+    /// **完了一覧からの再試行も操作前の確認（#1484）を通る**（PR#1915 レビューの 2 つめの P2）。
+    ///
+    /// 再試行は無人モードだけを外して [`FileOperationController::submit_transfer_with_policy`]
+    /// を直接呼ぶ。確認ゲートを薄い包み（`submit_transfer`）の側に置いていたときは、
+    /// **`before_copy = true` を明示した利用者にも確認なしで再転送が始まっていた**。
+    ///
+    /// **通常の転送を通すテストではこの回帰を捕まえられない**——あちらは包みから入るので、
+    /// ゲートがどちらに在っても通る。だから再試行が通る関数を直に叩く。
+    ///
+    /// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録**で見る。モックの既定の
+    /// 戻り値は `false` なので、投入されなかったことだけでは「出して断られた」と「そもそも
+    /// 投入しなかった」を区別できない。
+    #[test]
+    fn a_retry_from_the_report_still_asks_for_confirmation() {
+        use crate::domain::file_system::TransferSource;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.0.lock().unwrap();
+            config.confirmations = Some(crate::domain::config::ConfirmationsConfig {
+                before_copy: Some(true),
+                ..Default::default()
+            });
+        }
+        state.services.config_repository = Some(config_store.clone());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        let dest = crate::domain::virtual_path::VirtualPath::from_physical(
+            std::path::PathBuf::from("C:\\dest"),
+        );
+        let sources = vec![TransferSource {
+            path: std::path::PathBuf::from("C:\\src\\a.txt"),
+            name: "a.txt".to_string(),
+            fs: fs.clone(),
+            rel_dir: Vec::new(),
+        }];
+        // 再試行と同じ形——無人モードだけ外し、それ以外は設定どおり。
+        let mut policy = transfer_policy(&state);
+        policy.unattended = None;
+
+        let job = FileOperationController::submit_transfer_with_policy(
+            &mut state,
+            false,
+            sources,
+            dest,
+            fs.clone(),
+            window,
+            None,
+            None,
+            policy,
+        );
+
+        assert_eq!(
+            dialog_service.confirm_calls.lock().unwrap().len(),
+            1,
+            "再試行が操作前の確認を迂回している"
+        );
+        assert!(job.is_none(), "断られたのに転送が投入された");
+    }
+
     /// 設定の無い利用者は**全項目が現行挙動**。ここが片方でも倒れると、設定を触っていない
     /// 人の転送が権限を書き換えたり、確認なしで上書きしたりする。
     #[test]
