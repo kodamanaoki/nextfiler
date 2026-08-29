@@ -854,17 +854,54 @@ pub struct TransferDest {
     pub overwrote: bool,
 }
 
-/// ネイティブコピー 1 回ぶんの実績（#1720 / #1854）。
+/// 転送で**宛先に届かなかった** 1 項目（#1904）。
+///
+/// トップレベルとは限らない——シェルの `IFileOperationProgressSink` は配下の葉にも
+/// イベントを寄越すので（実測。`transfer_outcome_probe`）、フォルダーの中で 1 件だけ
+/// 失敗した場合はその葉が入る。利用者が見たいのは「どのファイルが運ばれなかったか」で、
+/// トップレベルへ畳むと 900 件のうち 1 件という情報が消える。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedItem {
+    /// 出所のパス（その項目の出所 FS 上）。
+    pub src: PathBuf,
+    pub kind: UnfinishedKind,
+}
+
+/// [`UnfinishedItem`] の理由の種別（#1904）。
+///
+/// **「意図して運ばなかった」と「運ぶつもりで運べなかった」を畳まない。** 前者は利用者が
+/// 選んだ方針どおりの結果で、再試行の既定も後者とは違う（前者は「今度は個別に決めたい」、
+/// 後者は「もう一度試したい」）。同じ一覧に並べても理由の列で見分けが付く形にしておく。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnfinishedKind {
+    /// 方針どおり**意図して**運ばなかった。無人モードのスキップ・「新しい方を残す」で既存が
+    /// 新しかった項目・利用者が確認ダイアログでスキップを選んだ項目。
+    Skipped,
+    /// 運ぶつもりで運べなかった。`detail` は原因を説明する短い綴り（シェルの
+    /// `COPYENGINE_E_*` の名前・OS のエラー文言など）。**利用者向けの文言ではない**ので、
+    /// 表示側が理由の列へそのまま出すのではなく、種別の文言に添える形で使う。
+    Failed { detail: String },
+    /// 運ばれたかどうかが**分からない**。捕捉そのものを取り逃がした場合に入る。
+    ///
+    /// 「無事だった」側へ畳まないのは、在ること≠届くことだから（#1659 と同じ規約）。
+    /// 空の一覧を出して「全部運べました」と読ませるより、取れないことが分かる形で残す。
+    Unknown,
+}
+
+/// ネイティブコピー 1 回ぶんの実績（#1720 / #1854 / #1904）。
 ///
 /// [`WritableFileSystem::copy_items_partial`] が返す。**方針は載せない**——ここに在るのは
 /// 「この転送で何が起きたか」だけで、それを使うかどうかはジョブ層が設定を見て決める。
 /// 設定（`file_operations.preserve_dir_timestamps`）を FS 境界の向こうへ渡すと、宛先 FS の
 /// 中に「設定 OFF でも日時が戻る」経路を作りかねない。
 ///
-/// **移動には対応する型を作っていない。** [`reproduced_dir_times`](Self::reproduced_dir_times)
-/// が埋まるのは宛先 FS が階層を作り直したときだけで、移動は既存オブジェクトの親を付け替える
+/// **移動も同じ型を返す**（#1904）。[`reproduced_dir_times`](Self::reproduced_dir_times) が
+/// 埋まるのは宛先 FS が階層を作り直したときだけで、移動は既存オブジェクトの親を付け替える
 /// ——Google Drive のサーバーサイド移動もフォルダー id をそのまま動かすので、器が新しく
-/// 作られることが無い。常に空の欄を `move_items_partial` へ足しても意味を持たない。
+/// 作られることが無い。かつては「常に空の欄を `move_items_partial` へ足しても意味を持たない」
+/// として型を分けていたが、[`unfinished`](Self::unfinished) は移動でも同じだけ意味を持つ
+/// ——**運ばれなかった項目は、コピーより移動でこそ知りたい**（出所が消えたのか残ったのかが
+/// そこで決まる）。空の欄 1 つと引き換えに、同じ問いへの答えを 2 つの型に割らない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeCopyOutcome {
     /// トップレベル項目ごとの実宛先（#560 / #1720）。実宛先を捕捉できない FS では空。
@@ -886,6 +923,12 @@ pub struct NativeCopyOutcome {
     /// [`transfer_timestamps::collect_source_dir_times`]:
     ///     crate::application::job_manager::transfer_timestamps::collect_source_dir_times
     pub reproduced_dir_times: Vec<(PathBuf, SystemTime)>,
+    /// **宛先に届かなかった項目**（#1904）。スキップ・失敗を区別して持つ。
+    ///
+    /// `dests` の裏返しではない——`dests` はトップレベル項目ごとの実宛先（Undo の材料）で、
+    /// こちらは配下の葉も含む「運ばれなかったもの」の列。捕捉に対応しない FS は空を返し、
+    /// 呼び出し側は「取れなかった」として扱う（空＝全部運べた、ではない）。
+    pub unfinished: Vec<UnfinishedItem>,
 }
 
 impl NativeCopyOutcome {
@@ -894,6 +937,7 @@ impl NativeCopyOutcome {
         Self {
             dests,
             reproduced_dir_times: Vec::new(),
+            unfinished: Vec::new(),
         }
     }
 }
@@ -1784,6 +1828,14 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// [`move_items`](Self::move_items) の「失敗しても実績を返す」版（#1720）。
     /// 意味は [`copy_items_partial`](Self::copy_items_partial) と同じ。
+    ///
+    /// **戻り値が [`NativeCopyOutcome`] になったのは #1904 から。** それまでは
+    /// `Vec<TransferDest>` で、理由は「[`reproduced_dir_times`] が移動では常に空だから」
+    /// だった。運ばれなかった項目（[`unfinished`]）は移動でも同じだけ意味を持つので、
+    /// 空の欄 1 つを避けるために型を分けておく理由が無くなった。
+    ///
+    /// [`reproduced_dir_times`]: NativeCopyOutcome::reproduced_dir_times
+    /// [`unfinished`]: NativeCopyOutcome::unfinished
     #[allow(clippy::too_many_arguments)]
     fn move_items_partial(
         &self,
@@ -1794,8 +1846,8 @@ pub trait WritableFileSystem: Send + Sync {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
-        split_transfer_result(self.move_items(
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
+        let (dests, result) = split_transfer_result(self.move_items(
             srcs,
             names,
             dest,
@@ -1803,7 +1855,8 @@ pub trait WritableFileSystem: Send + Sync {
             conflict,
             progress_callback,
             cancellation_token,
-        ))
+        ));
+        (NativeCopyOutcome::from_dests(dests), result)
     }
 
     /// 転送し終えた宛先のアクセス権を `action` に従って調整する（#1583）。

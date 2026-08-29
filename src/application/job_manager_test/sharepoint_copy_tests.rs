@@ -43,7 +43,7 @@ fn run_sp_copy(
 ) -> Result<(), AppError> {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
         src_fs,
         dest_dir,
@@ -196,7 +196,7 @@ fn test_cross_fs_copy_cancellation() {
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
         src_fs,
         dest_dir,
@@ -248,7 +248,7 @@ fn test_cross_fs_copy_progress_callbacks() {
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
         src_fs,
         dest_dir,

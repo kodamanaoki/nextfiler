@@ -79,6 +79,7 @@ fn run_job_with_token(
         cancellation_token: token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     assert!(job.execute(&ctx).is_ok());
     let mut captured = notifier.0.lock().unwrap();

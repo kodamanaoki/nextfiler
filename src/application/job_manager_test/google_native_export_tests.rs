@@ -191,7 +191,7 @@ fn run_copy_watching_progress(
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let ui = FixedChoiceDelegate(choice);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![PathBuf::from("gdrive://DOC")],
         src_fs,
         PathBuf::from("C:\\dest"),
@@ -360,7 +360,7 @@ fn a_flat_id_destination_also_resolves_the_exported_name() {
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![PathBuf::from("gdrive://DOC")],
         src_fs,
         PathBuf::from("ROOT"),
@@ -549,7 +549,7 @@ fn a_skipped_descendant_outranks_a_conversion() {
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![PathBuf::from("gdrive://DIR")],
         src_fs,
         PathBuf::from("C:\\dest"),
@@ -584,7 +584,7 @@ fn an_item_carried_as_is_stays_a_full_copy() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![PathBuf::from("gdrive://BIN")],
         src_fs,
         PathBuf::from("C:\\dest"),
@@ -734,7 +734,7 @@ fn the_conflict_is_detected_against_the_configured_name_on_a_flat_id_destination
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![PathBuf::from("gdrive://DOC")],
         src_fs,
         PathBuf::from("ROOT"),

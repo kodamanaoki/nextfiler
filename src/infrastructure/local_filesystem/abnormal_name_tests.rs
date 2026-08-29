@@ -531,13 +531,25 @@ fn a_failed_transfer_still_reports_what_it_transferred() {
     std::fs::write(&normal, b"x").expect("write");
     let dot = fixture::create_file(&src_dir, "dot.");
 
-    let (dests, result) = transfer::copy_items_partial(
+    let (outcome, result) = transfer::copy_items_partial(
         &[normal.clone(), dot.clone()],
         &dest,
         None,
         None,
         None,
         transfer::ConflictHandling::PREAPPROVED,
+    );
+    let dests = outcome.dests;
+    // **渡せなかった項目は一覧にも載る**（#1904）。`ItemsNotTransferred` は名前を畳んだ
+    // 1 本の文字列なので、そこからは項目を取り出せない。
+    assert_eq!(
+        outcome
+            .unfinished
+            .iter()
+            .map(|u| u.src.clone())
+            .collect::<Vec<_>>(),
+        vec![dot.clone()],
+        "シェルへ渡せなかった項目が一覧に載ること"
     );
 
     assert!(

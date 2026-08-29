@@ -63,6 +63,7 @@ fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferU
         cancellation_token: &cancel,
         ui: &ui as &dyn JobUiDelegate,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let res = job.execute(&ctx);
     let undo = ctx.transfer_undo.borrow_mut().take();

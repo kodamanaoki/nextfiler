@@ -30,6 +30,7 @@ fn run_job_with_cancel(
         cancellation_token: token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let result = job.execute(&ctx);
     (result, ctx.transfer_undo.into_inner())
@@ -408,6 +409,7 @@ fn sync_apply_job_reports_progress_as_a_running_total() {
         cancellation_token: &token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     assert!(job.execute(&ctx).is_ok());
     let seen = seen.lock().unwrap();

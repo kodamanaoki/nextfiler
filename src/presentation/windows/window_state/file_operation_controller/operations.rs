@@ -343,7 +343,55 @@ impl FileOperationController {
             state.ui.current_op_label = None;
             return None;
         }
+        // 設定から解いた方針でそのまま投入する。再試行（#1904）だけが方針を差し替えるので、
+        // 実体は [`submit_transfer_with_policy`] に置いてある。
+        let policy = super::transfer_policy(state);
+        Self::submit_transfer_with_policy(
+            state,
+            is_move,
+            sources,
+            dest,
+            dest_fs,
+            window,
+            undo_src_dir,
+            src_listing,
+            policy,
+        )
+    }
+
+    /// [`submit_transfer`] の本体。**方針を引数で受ける**のが違い（#1904）。
+    ///
+    /// 一覧からの再試行は無人モードを外して投入する——方針どおりスキップされた項目を同じ
+    /// 方針で投入しても、同じ理由でまたスキップされるだけだから。設定を読む場所を増やさない
+    /// ために、読むのは [`submit_transfer`] 側 1 か所のままにしてある。
+    ///
+    /// **操作前の確認（#1484）はここには無い。** 一覧からの再試行はこの関数を直接呼ぶが、
+    /// 利用者はその直前に行へチェックを付けて「再試行」を押している——そこが既に確認に
+    /// なっており、重ねると「一覧 → 操作前確認 → 上書き確認」で 3 枚になる。#1484 が
+    /// 合流点を 1 つに絞った狙い（入口を足すたびの取りこぼしを防ぐ）は、**利用者の操作から
+    /// 始まる転送**が [`submit_transfer`] を通ることで満たされている。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::presentation::windows::window_state) fn submit_transfer_with_policy(
+        state: &mut WindowState,
+        is_move: bool,
+        sources: Vec<TransferSource>,
+        dest: VirtualPath,
+        dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+        undo_src_dir: Option<PathBuf>,
+        src_listing: Option<VirtualPath>,
+        policy: super::TransferPolicy,
+    ) -> Option<crate::application::job_manager::JobId> {
         let target_dir = dest.fs_boundary_path();
+        // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
+        // 運ばない**ので、再投入に要る材料はここでしか採れない。
+        let report_pending =
+            crate::presentation::windows::window_state::transfer_report_controller::PendingTransferReport {
+                is_move,
+                sources: sources.clone(),
+                dest: dest.clone(),
+                dest_fs: dest_fs.clone(),
+            };
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer::from_sources(
@@ -359,7 +407,6 @@ impl FileOperationController {
         // 転送の振る舞い（アクセス権 #1583 / フォルダーの更新日時 #1486 / 無人モード #1448）は
         // 投入の直前に設定から解く。**借用を閉じてから**渡す——`with_job_manager_history` の
         // クロージャの中で config を読み直すと、同じ操作の途中で設定を読む場所が 2 つになる。
-        let policy = super::transfer_policy(state);
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
@@ -385,6 +432,9 @@ impl FileOperationController {
         );
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
+        }
+        if let Some(id) = job_id {
+            state.ui.pending_transfer_report.insert(id, report_pending);
         }
         job_id
     }

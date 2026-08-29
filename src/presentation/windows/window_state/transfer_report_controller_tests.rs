@@ -1,0 +1,218 @@
+//! 一覧の行組み立てと再試行の材料づくり（#1904）の単体テスト。
+//!
+//! どちらも Win32 のコントロールもジョブも組まずに測れる純粋関数として切ってある。
+
+use super::*;
+use crate::infrastructure::local_filesystem::LocalFileSystem;
+
+fn fs() -> Arc<dyn FileSystem> {
+    Arc::new(LocalFileSystem::new())
+}
+
+fn top(path: &str) -> TransferSource {
+    let path = PathBuf::from(path);
+    TransferSource {
+        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        path,
+        fs: fs(),
+        rel_dir: Vec::new(),
+    }
+}
+
+fn skipped(path: &str) -> UnfinishedItem {
+    UnfinishedItem {
+        src: PathBuf::from(path),
+        kind: UnfinishedKind::Skipped,
+    }
+}
+
+fn failed(path: &str, detail: &str) -> UnfinishedItem {
+    UnfinishedItem {
+        src: PathBuf::from(path),
+        kind: UnfinishedKind::Failed {
+            detail: detail.to_string(),
+        },
+    }
+}
+
+// ─── 行の組み立て ────────────────────────────────────────────────────────
+
+/// 名前と**出所の親フォルダー**が別々の列に出る。名前だけだと、同名の葉が複数並んだときに
+/// どれのことか決まらない（`a\readme.txt` と `b\readme.txt` は同じ行に見える）。
+#[test]
+fn rows_carry_the_parent_folder_so_same_named_leaves_stay_distinct() {
+    let rows = report_rows(
+        &[
+            skipped(r"C:\src\a\readme.txt"),
+            skipped(r"C:\src\b\readme.txt"),
+        ],
+        "スキップ",
+        "失敗",
+        "不明",
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "readme.txt");
+    assert_eq!(rows[1].name, "readme.txt");
+    assert_ne!(
+        rows[0].location, rows[1].location,
+        "同名の葉は出所で見分けが付くこと"
+    );
+    assert_eq!(rows[0].location, r"C:\src\a");
+}
+
+/// **スキップと失敗を同じ文言に畳まない。** 畳むと、利用者が選んだとおりの結果（スキップ）と
+/// 直すべき問題（失敗）が一覧の上で区別できなくなる。
+#[test]
+fn skipped_and_failed_do_not_share_a_label() {
+    let rows = report_rows(
+        &[
+            skipped(r"C:\src\kept.txt"),
+            failed(r"C:\src\locked.txt", "プロセスが使用中です"),
+        ],
+        "スキップ",
+        "失敗",
+        "不明",
+    );
+    assert_eq!(rows[0].reason, "スキップ");
+    assert_eq!(rows[1].reason, "失敗");
+    assert_ne!(rows[0].reason, rows[1].reason);
+}
+
+/// 失敗の詳細は行に残る。**スキップには詳細を付けない**——理由は方針そのもので、
+/// OS のエラー文言のような追加の説明は無い。
+#[test]
+fn only_failures_carry_a_detail() {
+    let rows = report_rows(
+        &[
+            skipped(r"C:\src\kept.txt"),
+            failed(r"C:\src\locked.txt", "プロセスが使用中です"),
+        ],
+        "スキップ",
+        "失敗",
+        "不明",
+    );
+    assert!(rows[0].detail.is_empty());
+    assert_eq!(rows[1].detail, "プロセスが使用中です");
+}
+
+/// 「不明」は独立した見出しを持つ。**スキップへ畳まない**——運ばれていないと言い切れる
+/// スキップと違い、こちらは運ばれたかどうかが分かっていない（在ること≠届くこと）。
+#[test]
+fn unknown_is_not_folded_into_skipped() {
+    let rows = report_rows(
+        &[UnfinishedItem {
+            src: PathBuf::from(r"C:\src\pending.txt"),
+            kind: UnfinishedKind::Unknown,
+        }],
+        "スキップ",
+        "失敗",
+        "不明",
+    );
+    assert_eq!(rows[0].reason, "不明");
+}
+
+/// 並びは受け取った順のまま。並べ替えると、転送のどこで何が起きたのかを追えなくなる。
+#[test]
+fn rows_keep_the_order_they_arrived_in() {
+    let rows = report_rows(
+        &[
+            skipped(r"C:\src\z.txt"),
+            failed(r"C:\src\a.txt", ""),
+            skipped(r"C:\src\m.txt"),
+        ],
+        "スキップ",
+        "失敗",
+        "不明",
+    );
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["z.txt", "a.txt", "m.txt"]);
+}
+
+// ─── 再試行の材料 ────────────────────────────────────────────────────────
+
+/// トップレベル項目そのものを選んだら、元の転送と同じ形（相対階層は空）で戻る。
+#[test]
+fn a_top_level_item_retries_with_no_relative_dir() {
+    let submitted = vec![top(r"C:\src\file.txt")];
+    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\file.txt")]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].path, PathBuf::from(r"C:\src\file.txt"));
+    assert_eq!(out[0].name, "file.txt");
+    assert!(
+        out[0].rel_dir.is_empty(),
+        "トップレベルは宛先直下（rel_dir 空）へ戻ること: {:?}",
+        out[0].rel_dir
+    );
+}
+
+/// **配下の葉は階層ごと戻す。** `box` を運んで `box\inner\b.txt` が失敗したなら、再試行の
+/// 着地点は `dest\box\inner\b.txt` でなければならない。`rel_dir` を空にすると宛先直下へ
+/// 落ち、利用者が選んでいない場所にファイルができる。
+#[test]
+fn a_descendant_leaf_retries_into_its_own_subtree() {
+    let submitted = vec![top(r"C:\src\box")];
+    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box\inner\b.txt")]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].name, "b.txt");
+    assert_eq!(
+        out[0].rel_dir,
+        vec!["box".to_string(), "inner".to_string()],
+        "トップレベルの親から見た置き場所（自分の名前は含まない）"
+    );
+}
+
+/// トップレベル直下のファイルは、トップレベルの名前だけを階層に持つ。
+#[test]
+fn a_direct_child_gets_only_the_top_level_name() {
+    let submitted = vec![top(r"C:\src\box")];
+    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box\a.txt")]);
+    assert_eq!(out[0].rel_dir, vec!["box".to_string()]);
+}
+
+/// **入れ子の選択ではいちばん深いトップレベル項目に付ける。** `box` と `box\inner` を同時に
+/// 運んだとき、葉の親は両方が祖先になる。浅い `box` に付けると `["box", "inner"]` になるが、
+/// `box\inner` もトップレベルとして `dest\inner` へ運ばれているので、正しい着地点は
+/// `dest\inner\b.txt`——浅いほうを選ぶと、宛先に無い `dest\box\inner\` を作ってしまう。
+#[test]
+fn the_deepest_matching_top_level_item_wins() {
+    let submitted = vec![top(r"C:\src\box"), top(r"C:\src\box\inner")];
+    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box\inner\b.txt")]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].rel_dir, vec!["inner".to_string()]);
+}
+
+/// 投入時の `rel_dir`（階層再現コピー #1645）は**引き継ぐ**。落とすと、再試行だけが
+/// 別の階層へ着地する。
+#[test]
+fn the_submitted_relative_dir_is_carried_over() {
+    let mut src = top(r"C:\src\box");
+    src.rel_dir = vec!["group".to_string()];
+    let out = retry_sources(&[src], &[PathBuf::from(r"C:\src\box\a.txt")]);
+    assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
+}
+
+/// **どのトップレベル項目の配下でもない出所は落とす。** 宛先での置き場所が決まらないものを
+/// 宛先直下へ推測で置くと、利用者が選んでいない場所に物ができる。
+#[test]
+fn an_unrelated_source_is_dropped_rather_than_guessed() {
+    let submitted = vec![top(r"C:\src\box")];
+    let out = retry_sources(&submitted, &[PathBuf::from(r"D:\elsewhere\x.txt")]);
+    assert!(
+        out.is_empty(),
+        "推測して宛先直下へ置かないこと: {:?}",
+        out.iter().map(|s| &s.path).collect::<Vec<_>>()
+    );
+}
+
+/// **接頭辞が一致するだけの隣は配下ではない。** `C:\src\box2` は `C:\src\box` で始まるが
+/// 別のフォルダーで、文字列の前方一致で拾うと隣の項目を巻き込む。
+#[test]
+fn a_sibling_sharing_a_name_prefix_is_not_a_descendant() {
+    let submitted = vec![top(r"C:\src\box")];
+    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box2\a.txt")]);
+    assert!(
+        out.is_empty(),
+        "隣のフォルダーを配下として拾わないこと: {:?}",
+        out.iter().map(|s| &s.path).collect::<Vec<_>>()
+    );
+}

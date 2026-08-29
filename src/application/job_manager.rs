@@ -201,6 +201,30 @@ pub mod file_op {
 /// ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形になったから——全件捕捉を
 /// 条件にすると、2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。突き合わせは
 /// `build_delete_record` が `items` に対して行う。
+/// copy/move 完了時に UI へ運ぶ「**運ばれなかった項目**」の一覧（#1904）。
+///
+/// 無人モードは確認で止まらない代わりに、**何が運ばれなかったかを後から確認する手段**と
+/// 対で初めて実用になる。ジョブが FS から受け取った顛末をそのまま束ねたもので、判断は
+/// 載せない——再試行するかどうかは利用者が一覧を見て決める。
+///
+/// # 空とは限らないが、空が「全部運べた」を意味しない
+///
+/// 項目ごとの顛末を返さない FS（サーバーサイド転送のクラウド）では常に空になる。UI は
+/// 「0 件なら出さない」で扱うが、それは**報せることが無い**のであって「全件運べた」の
+/// 保証ではない。保証を語るのは完了通知の `result` のほう。
+#[derive(Debug, Clone, Default)]
+pub struct TransferReport {
+    /// 届かなかった項目。トップレベルとは限らない（配下の葉も入る）。
+    pub unfinished: Vec<crate::domain::file_system::UnfinishedItem>,
+}
+
+impl TransferReport {
+    /// 報せることが 1 件でもあるか。UI はこれが偽なら一覧を出さない。
+    pub fn has_anything(&self) -> bool {
+        !self.unfinished.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TransferUndoInfo {
     pub items: Vec<(PathBuf, PathBuf)>,
@@ -269,6 +293,9 @@ pub trait FileOperationNotifier: Send + Sync {
         op_type: usize,
         result: Result<(), AppError>,
         transfer_undo: Option<TransferUndoInfo>,
+        // 運ばれなかった項目の一覧（#1904）。**報せることがあるときだけ `Some`**——
+        // 受け取り側は `Some` を「一覧を出す」の合図として使う。
+        transfer_report: Option<TransferReport>,
     );
 }
 
@@ -1516,7 +1543,7 @@ impl JobManager {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             Self::remove_status(registry, id);
-            notifier.notify_complete(id, op_type, Err(AppError::OperationCancelled), None);
+            notifier.notify_complete(id, op_type, Err(AppError::OperationCancelled), None, None);
             return;
         }
 
@@ -1533,17 +1560,25 @@ impl JobManager {
             cancellation_token: cancellation_guard.token(),
             ui: ui_delegate.as_ref(),
             transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
         };
         let result = job.execute(&ctx);
 
         // copy/move ジョブが捕捉した「実際に作られた宛先」を取り出し、完了通知へ載せる（#560）。
         let transfer_undo = ctx.transfer_undo.borrow_mut().take();
+        // 同じく「運ばれなかった項目」（#1904）。**報せることが無いなら載せない**——
+        // 受け取り側が「`Some` なら一覧を出す」で書けるよう、空の報告はここで落とす。
+        let transfer_report = ctx
+            .transfer_report
+            .borrow_mut()
+            .take()
+            .filter(TransferReport::has_anything);
 
         // 完了したジョブは registry から削除する（#450）。実行中追跡専用のため終了状態は保持しない。
         // notify_complete より前に削除することで、完了通知を観測した時点で job_status が確実に
         // `None` を返す（成否は通知の `result` で伝える）。
         Self::remove_status(registry, id);
-        notifier.notify_complete(id, op_type, result, transfer_undo);
+        notifier.notify_complete(id, op_type, result, transfer_undo, transfer_report);
         // cancellation_guard の Drop でトークンを自動クリア
     }
 
@@ -1614,12 +1649,28 @@ struct CrossFsCtx<'a> {
     /// 作ったフォルダーの更新日時を出所へ揃えるか（#1486）。設定から解いた値をジョブが運ぶ。
     /// 宛先 FS が日時の書き換えを受け付けない場合はここが `true` でも何も起きない。
     preserve_dir_timestamps: bool,
+    /// **配下も含めて**運ばれなかった項目（#1904）。
+    ///
+    /// トップレベルの顛末は [`ItemOutcome`] が返すが、`CopiedPartial` は「配下に運べなかった
+    /// ものがある」としか言わない——**どれが**残ったかは走査の中でしか分からない。完了時の
+    /// 一覧はそこを名指しするためのものなので、降りている最中に控える。
+    unfinished: std::cell::RefCell<Vec<crate::domain::file_system::UnfinishedItem>>,
 }
 
 impl CrossFsCtx<'_> {
     fn is_cancelled(&self) -> bool {
         self.cancellation_token
             .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// 運ばなかった項目を控える（#1904）。トップレベル・配下のどちらも同じ口を通す。
+    fn note_skipped(&self, src: &std::path::Path) {
+        self.unfinished
+            .borrow_mut()
+            .push(crate::domain::file_system::UnfinishedItem {
+                src: src.to_path_buf(),
+                kind: crate::domain::file_system::UnfinishedKind::Skipped,
+            });
     }
 }
 
@@ -1776,6 +1827,9 @@ fn copy_one_item(
                     // 出所を消すと、リンク先の実体は無傷でもリンクそのものが黙って消えるため。
                     if child.is_reparse_point() {
                         skipped_descendant = true;
+                        // 降りなかったリンクも一覧に載せる（#1904）。運ばれていないのは
+                        // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。
+                        ctx.note_skipped(&child.path);
                         continue;
                     }
                     copy_queue.push((child.path, created_dir.clone()));
@@ -1868,6 +1922,10 @@ fn copy_one_item(
                     }
                     ConflictResolution::Skip => {
                         *processed_items += 1;
+                        // **どの項目を外したかを控える**（#1904）。トップレベルも配下も同じ
+                        // 一覧に載るので、ここ 1 か所で記録する——`is_root` の分岐より前に
+                        // 置かないと、トップレベルのスキップだけが一覧から落ちる。
+                        ctx.note_skipped(&src_path);
                         // トップレベルファイルのスキップは項目全体のスキップとして記録する。
                         if is_root {
                             return Ok(ItemOutcomeKind::Skipped);
@@ -2055,12 +2113,17 @@ pub(crate) fn cross_fs_copy_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     conflict: &mut ConflictResolver,
     preserve_dir_timestamps: bool,
-) -> (Vec<ItemOutcome>, Result<(), AppError>) {
+) -> (
+    Vec<ItemOutcome>,
+    Vec<crate::domain::file_system::UnfinishedItem>,
+    Result<(), AppError>,
+) {
     let mut outcomes = Vec::with_capacity(srcs.len());
 
     let Some(w_dest_fs) = dest_fs.as_writable() else {
         return (
             outcomes,
+            Vec::new(),
             Err(AppError::Io(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "Destination file system does not support writing",
@@ -2076,6 +2139,7 @@ pub(crate) fn cross_fs_copy_items(
         cancellation_token,
         total_items: srcs.len(),
         preserve_dir_timestamps,
+        unfinished: std::cell::RefCell::new(Vec::new()),
     };
 
     let mut processed_items = 0;
@@ -2083,16 +2147,27 @@ pub(crate) fn cross_fs_copy_items(
         match copy_one_item(&ctx, &top_src, &dest_dir, &mut processed_items, conflict) {
             Ok(kind) => outcomes.push(ItemOutcome { src: top_src, kind }),
             Err(e) => {
+                // **失敗した項目も一覧へ**（#1904）。理由はこの `e` にしか無い——
+                // `ItemOutcomeKind::Failed` は種別しか持たないので、ここで拾わないと
+                // 「何が起きたか」が完了通知の 1 本のエラーへ畳まれて項目と結びつかない。
+                ctx.unfinished
+                    .borrow_mut()
+                    .push(crate::domain::file_system::UnfinishedItem {
+                        src: top_src.clone(),
+                        kind: crate::domain::file_system::UnfinishedKind::Failed {
+                            detail: e.to_string(),
+                        },
+                    });
                 outcomes.push(ItemOutcome {
                     src: top_src,
                     kind: ItemOutcomeKind::Failed,
                 });
-                return (outcomes, Err(e));
+                return (outcomes, ctx.unfinished.into_inner(), Err(e));
             }
         }
     }
 
-    (outcomes, Ok(()))
+    (outcomes, ctx.unfinished.into_inner(), Ok(()))
 }
 
 #[cfg(test)]

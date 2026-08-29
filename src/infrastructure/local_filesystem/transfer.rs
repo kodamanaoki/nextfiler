@@ -1,11 +1,12 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::TransferDest;
+use crate::domain::file_system::{NativeCopyOutcome, TransferDest, UnfinishedItem, UnfinishedKind};
 use crate::domain::job_ui::{ConflictResolver, UnattendedPolicy};
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, TransferCapture};
 use crate::infrastructure::local_filesystem::total_bytes;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use crate::infrastructure::process_launch::to_wide;
 use crate::infrastructure::win32_path;
 use std::cell::RefCell;
@@ -16,7 +17,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
     FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FileOperation, IFileOperation,
     IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
@@ -167,6 +168,16 @@ fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
     if let Some(policy) = handling.unattended {
         // フォルダー作成の確認はどの方針でも出さない（方針と無関係な問いなので）。
         flags |= FOF_NOCONFIRMMKDIR;
+        // **エラー UI も出さない**（#1904）。付けないと、項目が 1 件失敗しただけでシェルの
+        // モーダルが出て無人運転がそこで止まる（実測: 宛先を排他で開いたまま copy すると
+        // 「使用中のフォルダー」が出た。`transfer_outcome_probe`）。失敗を黙らせるのでは
+        // なく、**顛末を捕まえて完了時の一覧で見せる**ほうへ寄せる——エラー UI は 1 件ごとに
+        // 止めるので、大量転送では「確認で止まらない」という公開契約と両立しない。
+        //
+        // **無人モードのときだけ**付ける。既定（`unattended` が `None`）は現行どおり OS の
+        // エラー UI が出る——そこは利用者が張り付いている前提の経路で、その場で再試行を
+        // 選べるほうが速い。
+        flags |= FOF_NOERRORUI;
         // **上書き確認の抑止はスキップにだけ付けない。**
         //
         // 他の 3 方針は「衝突したらこうする」をシェルへ預けているので、抑止しないと預けた
@@ -239,20 +250,24 @@ fn is_plain_dir(path: &Path) -> bool {
 /// 3. **降りた出所のフォルダー**。move では子だけが `MoveItem` に積まれ、開いた出所の
 ///    フォルダー自身には何も発行されないので、全部運び終えても空の殻が残る（＝移動したのに
 ///    コピー相当に見える）。呼び出し側が転送後に [`remove_emptied_sources`] で始末する。
+/// 4. **方針どおり落とした項目**（#1904）。2 とは別に返す——`ItemsNotTransferred` には
+///    載せないが、完了時の一覧には載せる。ここを `log::info!` だけで済ませていたのが
+///    「スキップした 900 件がどこにも残らない」の出どころだった。
 fn expand_colliding_folders(
     handling: ConflictHandling,
     intended: Vec<IntendedItem>,
-) -> (Vec<IntendedItem>, Vec<PathBuf>, Vec<PathBuf>) {
+) -> (Vec<IntendedItem>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     // 降りきった先（フォルダーでない衝突）をシェルへ渡すか、落とすか。
     let drop_leaves = match handling.unattended {
         Some(UnattendedPolicy::Skip) => true,
         Some(UnattendedPolicy::KeepBoth) => false,
         // 上書き・新しい方はシェルがマージの中でファイル単位に適用する。既定と事前承認も同じ。
-        _ => return (intended, Vec::new(), Vec::new()),
+        _ => return (intended, Vec::new(), Vec::new(), Vec::new()),
     };
     let mut kept = Vec::new();
     let mut unresolved = Vec::new();
     let mut opened = Vec::new();
+    let mut skipped = Vec::new();
     // 明示スタックで降りる。再帰にすると呼び出し段数が階層の深さになる。
     let mut stack = intended;
     stack.reverse();
@@ -265,6 +280,9 @@ fn expand_colliding_folders(
             // 降りられない衝突。スキップは落とし、両方残すはシェルへ渡して改名させる。
             if drop_leaves {
                 log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+                // 落とした項目は**呼び出し側へ返す**（#1904）。ログにしか残さないと、
+                // 一覧が「スキップ 0 件」で出て「全部運べた」と読める。
+                skipped.push(item.src);
             } else {
                 kept.push(item);
             }
@@ -314,7 +332,7 @@ fn expand_colliding_folders(
             });
         }
     }
-    (kept, unresolved, opened)
+    (kept, unresolved, opened, skipped)
 }
 
 /// [`expand_colliding_folders`] が開いた出所フォルダーのうち、**空になったものだけ**を消す
@@ -355,7 +373,7 @@ pub fn copy_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: ConflictHandling,
 ) -> Result<Vec<TransferDest>, AppError> {
-    let (dests, result) = copy_items_partial(
+    let (outcome, result) = copy_items_partial(
         srcs,
         dest,
         owner,
@@ -363,7 +381,7 @@ pub fn copy_items(
         cancellation_token,
         handling,
     );
-    result.map(|()| dests)
+    result.map(|()| outcome.dests)
 }
 
 /// move しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
@@ -377,7 +395,7 @@ pub fn move_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: ConflictHandling,
 ) -> Result<Vec<TransferDest>, AppError> {
-    let (dests, result) = move_items_partial(
+    let (outcome, result) = move_items_partial(
         srcs,
         dest,
         owner,
@@ -385,7 +403,7 @@ pub fn move_items(
         cancellation_token,
         handling,
     );
-    result.map(|()| dests)
+    result.map(|()| outcome.dests)
 }
 
 /// copy の「**失敗しても転送済みの実績を返す**」版（#1720）。
@@ -400,7 +418,7 @@ pub fn copy_items_partial(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: ConflictHandling,
-) -> (Vec<TransferDest>, Result<(), AppError>) {
+) -> (NativeCopyOutcome, Result<(), AppError>) {
     transfer_items(
         srcs,
         dest,
@@ -420,7 +438,7 @@ pub fn move_items_partial(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: ConflictHandling,
-) -> (Vec<TransferDest>, Result<(), AppError>) {
+) -> (NativeCopyOutcome, Result<(), AppError>) {
     transfer_items(
         srcs,
         dest,
@@ -483,7 +501,7 @@ fn transfer_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
     handling: ConflictHandling,
-) -> (Vec<TransferDest>, Result<(), AppError>) {
+) -> (NativeCopyOutcome, Result<(), AppError>) {
     let srcs: Vec<PathBuf> = srcs
         .iter()
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
@@ -527,13 +545,17 @@ fn transfer_items(
     // **方針どおり落とした項目は `unresolved` へ入れない**——利用者が選んだとおりに転送しなかった
     // のであって、「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。運ぶ
     // つもりで渡せなかったぶんだけが第 2 の戻り値で返る。
-    let (intended, undeliverable, opened_sources) = expand_colliding_folders(handling, intended);
+    let (intended, undeliverable, opened_sources, policy_skipped) =
+        expand_colliding_folders(handling, intended);
     unresolved.extend(undeliverable);
     // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
     // 突き合わせ（`build_outcomes`）が黙ってずれる。
     let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
+    // 届かなかった項目の顛末（#1904）。到着順・重複あり——畳むのは `fold_verdicts`。
+    let verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
     // 実行**後**に決まる失敗（`PerformOperations` の失敗・キャンセル・中断）。ここで早期 return
     // すると転送済みの実績を捨ててしまうので、出口を 1 つにして捕捉結果と一緒に返す（#1720）。
@@ -546,6 +568,7 @@ fn transfer_items(
     if !shell_srcs.is_empty() {
         let transfer_capture = Some(TransferCapture {
             captured: captured.clone(),
+            verdicts: verdicts.clone(),
         });
         // 転送速度・残り時間の分母（#904 / #1234）。フォルダーが混ざるときは別スレッドが
         // 走査し、確定するまでは「計算中」になる。ガードを持っている間だけ走査を続け、
@@ -560,7 +583,7 @@ fn transfer_items(
         let file_op: IFileOperation =
             match unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) } {
                 Ok(op) => op,
-                Err(e) => return (Vec::new(), Err(AppError::Io(e.into()))),
+                Err(e) => return (NativeCopyOutcome::default(), Err(AppError::Io(e.into()))),
             };
 
         unsafe {
@@ -568,7 +591,7 @@ fn transfer_items(
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             if let Err(e) = file_op.SetOperationFlags(native_flags(handling)) {
-                return (Vec::new(), Err(AppError::Io(e.into())));
+                return (NativeCopyOutcome::default(), Err(AppError::Io(e.into())));
             }
 
             let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -592,7 +615,7 @@ fn transfer_items(
             if let Some(name) = dest.file_name()
                 && let Err(e) = validation::validate_new_file_name(&name.to_string_lossy())
             {
-                return (Vec::new(), Err(e));
+                return (NativeCopyOutcome::default(), Err(e));
             }
 
             // **宛先も同じ解決を通る**（#1720）。祖先が異常名だと通常名前空間が末尾を落とし、
@@ -612,7 +635,7 @@ fn transfer_items(
             if let Some(bad) = win32_path::first_shell_unaddressable_component(&dest) {
                 log::warn!("宛先をシェルで指せないため転送しない: {dest:?}");
                 return (
-                    Vec::new(),
+                    NativeCopyOutcome::default(),
                     Err(AppError::UnaddressableDestination(
                         bad.to_string_lossy().into_owned(),
                     )),
@@ -623,7 +646,7 @@ fn transfer_items(
                 && let Err(e) = std::fs::create_dir_all(&dest)
             {
                 log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
-                return (Vec::new(), Err(AppError::Io(e)));
+                return (NativeCopyOutcome::default(), Err(AppError::Io(e)));
             }
 
             // 宛先フォルダーの `IShellItem`。**項目ごとに違いうる**——無人モードの「スキップ」で
@@ -656,7 +679,7 @@ fn transfer_items(
                 let dst_item = match dst_item {
                     Ok(resolved) => resolved,
                     Err(e) if item.dest_dir == dest => {
-                        return (Vec::new(), Err(AppError::Io(e.into())));
+                        return (NativeCopyOutcome::default(), Err(AppError::Io(e.into())));
                     }
                     // マージ先（既存フォルダー）を解決できないのはその枝だけの問題なので、
                     // 他の項目は運ぶ。
@@ -721,11 +744,38 @@ fn transfer_items(
                     // しても成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、
                     // 成功扱いで履歴へ Opaque を積んで古い Undo を塞がないよう
                     // OperationCancelled を返す（#578）。
-                    Ok(()) => file_op
-                        .GetAnyOperationsAborted()
-                        .map(|b| b.as_bool())
-                        .unwrap_or(false)
-                        .then_some(AppError::OperationCancelled),
+                    //
+                    // **ただし「中断」は「キャンセル」とは限らない**（#1904）。
+                    // `GetAnyOperationsAborted()` は**利用者が何も止めていなくても**真になる。
+                    // 実測（`transfer_outcome_probe`。日本語 Windows 11）:
+                    //
+                    // | 起きたこと | `PerformOperations` | 中断 | 項目の hr |
+                    // | --- | --- | --- | --- |
+                    // | 宛先が排他ロック（エラー UI 抑止） | `Ok` | **真** | `COPYENGINE_E_SHARING_VIOLATION_DEST` |
+                    // | エラー UI で利用者が「スキップ」 | `Ok` | **真** | `COPYENGINE_S_USER_IGNORED` |
+                    // | エラー UI で利用者が「キャンセル」 | `Err` | 真 | `COPYENGINE_E_USER_CANCELLED` |
+                    //
+                    // ここを一律 `OperationCancelled` にしていたため、**利用者が自分で
+                    // 「スキップ」を選んだ転送まで「キャンセルされました」になっていた**
+                    // （他の項目は運ばれているのに）。排他ロック 1 件でも同じ。
+                    //
+                    // 見分けるのは項目ごとの hr。利用者のキャンセルは
+                    // `COPYENGINE_E_USER_CANCELLED` として項目に届くので、それが 1 件でも
+                    // あれば従来どおりキャンセル。無ければ中断の理由はスキップか項目の失敗で、
+                    // 前者は成功のまま一覧に載せ、後者は下の分岐が
+                    // `ItemsNotTransferred` で名指しする。
+                    //
+                    // **`fold_verdicts` を通すこと**——同じ項目に `COPYENGINE_S_PENDING`
+                    // （エラー UI 表示中）が先に届くので、最初のイベントで判定すると
+                    // 「スキップ」と「キャンセル」が区別できない。
+                    Ok(()) => {
+                        let aborted = file_op
+                            .GetAnyOperationsAborted()
+                            .map(|b| b.as_bool())
+                            .unwrap_or(false);
+                        (aborted && cancelled_by_user(&fold_verdicts(&verdicts.borrow())))
+                            .then_some(AppError::OperationCancelled)
+                    }
                 };
             } else if cookie != 0 {
                 let _ = file_op.Unadvise(cookie);
@@ -742,9 +792,45 @@ fn transfer_items(
     //
     // シェル自体の失敗（`PerformOperations`・キャンセル）を優先するのは、そちらのほうが
     // 起きたことを説明できるから（`crud::run_delete` が `shell_failure` を先に返すのと同じ）。
-    let failure = failure.or_else(|| {
-        (!unresolved.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&unresolved)))
-    });
+    //
+    // 届かなかった項目（#1904）を 3 つの出どころから 1 本に束ねる。**出どころで意味が違う**:
+    //
+    // - `unresolved`: 運ぶつもりで**シェルへ渡せなかった**（異常名・実体が消えた・queue 失敗）
+    // - `policy_skipped`: 無人モードのスキップで**意図して外した**
+    // - sink の顛末: シェルが**転送しようとして**スキップ / 失敗した
+    let sink_unfinished = unfinished_from_verdicts(&fold_verdicts(&verdicts.borrow()));
+    let mut unfinished: Vec<UnfinishedItem> = unresolved
+        .iter()
+        .map(|src| UnfinishedItem {
+            src: src.clone(),
+            kind: UnfinishedKind::Failed {
+                detail: String::new(),
+            },
+        })
+        .chain(policy_skipped.into_iter().map(|src| UnfinishedItem {
+            src,
+            kind: UnfinishedKind::Skipped,
+        }))
+        .collect();
+    unfinished.extend(sink_unfinished);
+
+    let failure = failure
+        .or_else(|| {
+            (!unresolved.is_empty())
+                .then(|| AppError::ItemsNotTransferred(display_names(&unresolved)))
+        })
+        // **シェルの中で失敗した項目も名指しで返す**（#1904）。`PerformOperations` は 1 件
+        // 失敗しても `Ok` を返しうるので（実測）、ここを足さないと「成功」で終わって
+        // 「宛先に無い」だけが残る。スキップは対象外——利用者が選んだとおりの結果なので、
+        // 取りこぼし（`ItemsNotTransferred`）として報せてはいけない。
+        .or_else(|| {
+            let failed: Vec<PathBuf> = unfinished
+                .iter()
+                .filter(|u| matches!(u.kind, UnfinishedKind::Failed { .. }))
+                .map(|u| u.src.clone())
+                .collect();
+            (!failed.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&failed)))
+        });
 
     // 捕捉した実宛先と事前存在スナップショットを突き合わせて TransferDest を組み立てる。
     // **失敗しても実績は返す**（#1720）——転送済みの項目を捨てると履歴に何も載らず、直後の
@@ -759,7 +845,7 @@ fn transfer_items(
     }
 
     let captured = captured.borrow();
-    match failure {
+    let (dests, result) = match failure {
         Some(e) => (
             build_outcomes(intended, &captured, Uncaptured::Drop),
             Err(e),
@@ -768,6 +854,99 @@ fn transfer_items(
             build_outcomes(intended, &captured, Uncaptured::AssumeTransferred),
             Ok(()),
         ),
+    };
+    (
+        NativeCopyOutcome {
+            dests,
+            // シェル転送は階層を再現しない（器を作るのは OS）。日時の書き戻しはジョブ層が
+            // 転送**前**に採った相対セグメント列から行う（#1854 の規約）。
+            reproduced_dir_times: Vec::new(),
+            unfinished,
+        },
+        result,
+    )
+}
+
+/// Post イベントの列を**項目ごとの最後の 1 件**へ畳む（#1904）。
+///
+/// **同じ項目に複数のイベントが来る。** `COPYENGINE_S_PENDING`（エラー UI が出ている最中）の
+/// 後に本当の結末が続く——実測では `COPYENGINE_S_PENDING` → `COPYENGINE_E_USER_CANCELLED`
+/// の順で 2 件届いた。最初のイベントで確定すると、保留のまま「スキップ」として一覧に載る。
+///
+/// 並びは**初出の順**を保つ。一覧の行順が転送の順と揃っていないと、どこで何が起きたのかを
+/// 追えない。
+///
+/// 照合キーは [`match_key`]（長形・小文字）。`build_outcomes` と同じ規約で、短縮名↔長形や
+/// ケース差を吸収する。
+fn fold_verdicts(raw: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<(PathBuf, PostItemVerdict, u32)> {
+    let mut order: Vec<(PathBuf, PostItemVerdict, u32)> = Vec::new();
+    let mut index: std::collections::HashMap<Vec<u16>, usize> = std::collections::HashMap::new();
+    for (src, verdict, hr) in raw {
+        let key = match_key(src);
+        match index.get(&key) {
+            // 後から来たイベントで**上書きする**（最後が本当の結末）。
+            Some(&at) => order[at] = (src.clone(), *verdict, *hr),
+            None => {
+                index.insert(key, order.len());
+                order.push((src.clone(), *verdict, *hr));
+            }
+        }
+    }
+    order
+}
+
+/// 畳んだ顛末から、届かなかった項目の列を組む（#1904）。
+///
+/// [`PostItemVerdict::Transferred`] は入らない——sink がそちらを `captured` へ回すので
+/// ここへは来ないが、写像として落としておく（種別が増えたときに黙って混ざらないように）。
+fn unfinished_from_verdicts(folded: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<UnfinishedItem> {
+    folded
+        .iter()
+        .filter_map(|(src, verdict, hr)| {
+            let kind = match verdict {
+                PostItemVerdict::Transferred => return None,
+                PostItemVerdict::Skipped => UnfinishedKind::Skipped,
+                PostItemVerdict::Failed => UnfinishedKind::Failed {
+                    detail: hresult_detail(*hr),
+                },
+                // 保留のまま結末が来なかった項目。**「運べた」へ倒さない**——
+                // 在ること≠届くこと（#1659 と同じ規約）。
+                PostItemVerdict::Pending => UnfinishedKind::Unknown,
+            };
+            Some(UnfinishedItem {
+                src: src.clone(),
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// 畳んだ顛末に**利用者のキャンセル**が含まれるか（#1904）。
+///
+/// シェルは中断の理由を `GetAnyOperationsAborted()` では区別しない（項目の失敗でも真になる）。
+/// 区別できるのは項目ごとの hr だけで、利用者のキャンセルは `COPYENGINE_E_USER_CANCELLED`
+/// （`0x80270000`）として届く。
+fn cancelled_by_user(folded: &[(PathBuf, PostItemVerdict, u32)]) -> bool {
+    folded.iter().any(|(_, verdict, hr)| {
+        *verdict == PostItemVerdict::Failed && win32_error_codes::is_cancelled(*hr)
+    })
+}
+
+/// 失敗の HRESULT を利用者に見せられる短い綴りへ落とす（#1904）。
+///
+/// OS が文言を持つコードはそれを使う。`COPYENGINE_E_*` のように文言を持たないものは
+/// **生の HRESULT を隠さず出す**——「原因不明」とだけ書くより、検索できる値が残るほうがよい
+/// （#1673 で生 HRESULT がそのままモーダルに出た件とは向きが違う。あちらは Win32 コードの
+/// 取り出しを誤って**説明できたはずの原因**を捨てていた）。
+fn hresult_detail(hr: u32) -> String {
+    let message = windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))
+        .message()
+        .trim()
+        .to_string();
+    if message.is_empty() {
+        format!("0x{hr:08X}")
+    } else {
+        message
     }
 }
 
@@ -1013,7 +1192,7 @@ mod tests {
             intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
             intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
         ];
-        let (kept, undeliverable, opened) =
+        let (kept, undeliverable, opened, skipped) =
             expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
@@ -1024,6 +1203,13 @@ mod tests {
         assert!(
             opened.is_empty(),
             "降りていないのに出所フォルダーを控えている"
+        );
+        // **落とした項目は返る**（#1904）。ここが空だと完了時の一覧が「スキップ 0 件」で
+        // 出て、900 件外したのに「全部運べた」と読める。
+        assert_eq!(
+            skipped,
+            vec![PathBuf::from("C:\\s\\hit.txt")],
+            "方針どおり落とした項目を名指しで返すこと"
         );
     }
 

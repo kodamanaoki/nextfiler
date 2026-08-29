@@ -33,7 +33,7 @@ fn run_gd_copy(
 ) -> Result<(), AppError> {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
         src_fs,
         dest_dir,
@@ -170,7 +170,7 @@ fn test_cross_fs_copy_large_file_resumable() {
     let dest_dir = PathBuf::from("PARENT_FOLDER_ID");
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
         src_fs,
         dest_dir,
@@ -236,7 +236,7 @@ fn test_cross_fs_copy_cancellation_before_upload() {
     let dest_dir = PathBuf::from("PARENT_FOLDER_ID");
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
         src_fs,
         dest_dir,
@@ -273,7 +273,7 @@ fn run_gd_copy_with_timeout(
     let handle = std::thread::spawn(move || {
         let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
         let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
-        let (_outcomes, result) = cross_fs_copy_items(
+        let (_outcomes, _unfinished, result) = cross_fs_copy_items(
             srcs,
             src_fs,
             dest_dir,

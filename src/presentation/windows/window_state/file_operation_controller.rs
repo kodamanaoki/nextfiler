@@ -92,6 +92,7 @@ impl FileOperationController {
             op_type,
             result,
             transfer_undo,
+            transfer_report,
         } = payload;
 
         // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
@@ -142,6 +143,11 @@ impl FileOperationController {
         // ファイル検証（#643）の計算完了。結果ダイアログも同期プレビューと同じ理由で、
         // 進捗ダイアログを閉じたあと（この関数の末尾）に出す。取り出しはどの結末でも行う。
         let hashed = state.ui.pending_file_verify.remove(&job_id);
+
+        // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
+        // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
+        // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
+        let transfer_pending = state.ui.pending_transfer_report.remove(&job_id);
 
         // 重複ファイル検索（#879）の走査完了。同上。
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
@@ -245,6 +251,17 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::FileVerifyController::on_hash_complete(state, window, pending);
+        }
+
+        // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
+        // なのは同期プレビュー・ファイル検証と同じ理由。
+        //
+        // **`result` は見ない。** 一覧を出す条件は「報せることがあるか」だけで、そこは
+        // `transfer_report` が `Some` かどうかがすでに表している（`run_job` が空の報告を
+        // 落としている）。`is_ok()` で絞ると、**取りこぼしがあったからこそ `Err` になった
+        // 転送**——`ItemsNotTransferred` を返す経路そのもの——で一覧が出なくなる。
+        if let (Some(pending), Some(report)) = (transfer_pending, transfer_report) {
+            super::TransferReportController::on_transfer_complete(state, window, pending, report);
         }
 
         // 重複ファイル検索（#879）の走査が終わっていれば結果を出す。`is_ok()` の意味は
@@ -820,6 +837,7 @@ mod tests {
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
+            pending_transfer_report: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),
@@ -1441,6 +1459,7 @@ mod tests {
                     deleted_paths: Vec::new(),
                     acl_snapshots: Vec::new(),
                 }),
+                transfer_report: None,
             },
         );
 
@@ -1480,6 +1499,7 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Err(AppError::Unknown("already exists".to_string().into())),
                 transfer_undo: None,
+                transfer_report: None,
             },
         );
 
@@ -1515,6 +1535,7 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
                 transfer_undo: None,
+                transfer_report: None,
             },
         );
 
@@ -1647,6 +1668,7 @@ mod tests {
                             acl_snapshots: Vec::new(),
                         }
                     }),
+                    transfer_report: None,
                 },
             );
         }
@@ -4122,6 +4144,7 @@ mod tests {
                     op_type: *op_type,
                     result: Ok(()),
                     transfer_undo: None,
+                    transfer_report: None,
                 },
             );
 

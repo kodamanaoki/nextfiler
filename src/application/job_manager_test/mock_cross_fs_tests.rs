@@ -19,7 +19,7 @@ fn run_mock_copy(
 ) -> Result<(), AppError> {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
         src_fs,
         dest_dir,
@@ -199,7 +199,7 @@ fn test_cross_fs_copy_cancellation_with_mock() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![file_path],
         src_fs,
         PathBuf::from("C:\\dest"),
@@ -242,7 +242,7 @@ fn test_cross_fs_copy_per_file_progress() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, true);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![file_a, file_b],
         src_fs,
         PathBuf::from("C:\\dest"),

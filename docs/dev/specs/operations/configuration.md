@@ -1015,6 +1015,14 @@ unattended = "newer"
   取りこぼしとして報せます**（運ぶつもりだったので）。
 - **クラウドの上書き順序は変わりません。** 「一時名で転送 → 既存を削除 → 改名」の順（#1153）は
   FS 側にあり、無人モードは `ConflictResolver` が返す答えを変えるだけです。
+- **無人モードのときだけ OS のエラー UI も抑止します**（`FOF_NOERRORUI`。#1904）。付けないと、
+  項目が 1 件失敗しただけでシェルのモーダルが出て**無人運転がそこで止まります**（実測: 宛先を
+  排他で開いたままコピーすると「使用中のフォルダー」が出ました）。失敗を黙らせるのではなく、
+  **顛末を捕まえて完了時の一覧で見せる**ほうへ寄せています。既定（`"off"`）では従来どおり OS の
+  エラー UI が出ます——利用者が張り付いている前提の経路で、その場で再試行を選べるほうが速いためです。
+- **運ばれなかった項目は完了時に一覧で見せます**（#1904）。無人モードは「確認で止まらない」代わりに、
+  **何が運ばれなかったかを後から確認する手段**と対で初めて実用になります。詳細は
+  [commands.md の「コピー」](commands.md#コピー)を参照してください。
 - 設定は `copy_acl` と同じく**転送を投入するたびに読みます**。設定ダイアログの
   「確認と自動化 › 無人モード」にコンボボックスがあります。
 
@@ -1025,6 +1033,12 @@ unattended = "newer"
 `src/domain/job_ui.rs`（`UnattendedPolicy` と `ConflictResolver`）・
 `src/infrastructure/local_filesystem/transfer.rs`（`IFileOperation` のフラグ写像とスキップの
 事前の絞り込み）・`src/presentation/dialogs/settings_dialog/category/panel_unattended.rs`。
+完了時の一覧（#1904）は `src/infrastructure/local_filesystem/win32_error_codes.rs`（Post イベント
+の顛末の判定）・`src/infrastructure/local_filesystem/progress_sink.rs`（顛末の捕捉）・
+`src/application/job_manager.rs`（`TransferReport`）・
+`src/presentation/windows/window_state/transfer_report_controller.rs`（行の組み立てと再試行）・
+`src/presentation/dialogs/transfer_report_dialog.rs`。シェルの非保証な挙動に乗っている部分は
+`src/infrastructure/local_filesystem/transfer_outcome_probe.rs`（`#[ignore]`）が実測で押さえます。
 
 ---
 

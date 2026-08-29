@@ -1244,7 +1244,7 @@ fn test_cross_fs_copy_local_to_sftp() {
     let delegate = NoopJobUiDelegate;
     let mut conflict = ConflictResolver::new(&delegate, false);
     let progress = |_p: ProgressInfo| {};
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_path.clone()],
         src_fs,
         PathBuf::from("/upload"),

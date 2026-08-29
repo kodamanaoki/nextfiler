@@ -1,6 +1,7 @@
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use crate::infrastructure::local_filesystem::total_bytes::{ScanStatus, TotalBytesScan};
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -25,12 +26,19 @@ struct SinkState {
     current_item_name: String,
 }
 
-/// ネイティブ copy/move で実宛先を捕捉する設定（#560）。
+/// ネイティブ copy/move で実宛先を捕捉する設定（#560 / #1904）。
 ///
 /// `captured` は成功した PostCopy/PostMove ごとに `(src, 実宛先)` を貯める共有バッファ。
 /// トップレベルの絞り込みと src 照合（短縮名↔長形のロングパス正規化を含む）は transfer 側が行う。
+///
+/// `verdicts` は**届かなかった項目**を貯める共有バッファ（#1904）。`(src, 顛末, hr)` を
+/// 到着順にそのまま積む——**畳むのは transfer 側**。同じ項目に複数のイベントが来る
+/// （`COPYENGINE_S_PENDING` の後に本当の結末が来る。実測）ので、ここで上書きすると
+/// 「最後のイベントで判定する」という規約を sink 側とバッファ側に割ってしまう。
 pub struct TransferCapture {
     pub captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
+    /// 届かなかった項目の顛末（#1904）。到着順・重複あり。
+    pub verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>>,
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -70,8 +78,12 @@ impl ProgressSink {
         }
     }
 
-    /// PostCopyItem/PostMoveItem 共通: 成功イベントの `(src, 実宛先)` を捕捉する。
+    /// PostCopyItem/PostMoveItem 共通: `(src, 実宛先)` と**届かなかった項目の顛末**を捕捉する。
     /// トップレベル絞り込みは transfer 側が src 照合で行う（ここでは全件貯める）。
+    ///
+    /// **判定は [`classify_post_item`] の 1 本に預ける**（#1904）。ここで `hr.is_err()` を
+    /// 書き直すと、成功コードのスキップ（`COPYENGINE_S_USER_IGNORED`）を「運べた」側へ
+    /// 落とす現行の穴が sink 側だけに戻る。
     fn capture_event(
         &self,
         src_item: windows::core::Result<&IShellItem>,
@@ -79,17 +91,27 @@ impl ProgressSink {
         hr: HRESULT,
     ) {
         let Some(cap) = &self.capture else { return };
-        if hr.is_err() {
-            return;
-        }
         let src_path = Self::get_item_path(src_item);
-        let dest_path = Self::get_item_path(new_item);
-        if src_path.is_empty() || dest_path.is_empty() {
+        // src が取れないイベントはどちらのバッファにも入れられない（照合キーが無い）。
+        if src_path.is_empty() {
             return;
         }
-        cap.captured
-            .borrow_mut()
-            .push((PathBuf::from(src_path), PathBuf::from(dest_path)));
+        let dest_path = Self::get_item_path(new_item);
+        let hr = hr.0 as u32;
+        match win32_error_codes::classify_post_item(hr, !dest_path.is_empty()) {
+            PostItemVerdict::Transferred => {
+                cap.captured
+                    .borrow_mut()
+                    .push((PathBuf::from(src_path), PathBuf::from(dest_path)));
+            }
+            // 届かなかった項目と保留は顛末バッファへ。**保留も落とさない**——落とすと
+            // 「最後のイベント」の並びが崩れ、保留の後に来た結末を先行イベントと取り違える。
+            verdict => {
+                cap.verdicts
+                    .borrow_mut()
+                    .push((PathBuf::from(src_path), verdict, hr));
+            }
+        }
     }
 
     /// PostDeleteItem 用: 成功削除の `(元パス, ごみ箱内パス)` を捕捉する（#563）。

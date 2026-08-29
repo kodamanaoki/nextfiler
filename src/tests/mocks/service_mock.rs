@@ -17,6 +17,10 @@ pub struct CapturingFileOperationNotifier {
     /// 完了通知に載った `TransferUndoInfo`（実績）。ジョブが「実際に適用/転送できた分」を
     /// 成否に関わらず正しく報告しているかを検証するために保持する（#939）。
     pub transfer_undos: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferUndoInfo>>>>,
+    /// 完了通知に載った `TransferReport`（運ばれなかった項目の一覧。#1904）。
+    /// **`transfer_undos` と別に持つ**——上書きした転送では Undo の記録が落ちるので、
+    /// あちらだけを見ていると「一覧も出ていない」と区別が付かない。
+    pub transfer_reports: Arc<Mutex<Vec<Option<crate::application::job_manager::TransferReport>>>>,
 }
 
 impl Default for CapturingFileOperationNotifier {
@@ -31,6 +35,7 @@ impl CapturingFileOperationNotifier {
             progress: Arc::new(Mutex::new(Vec::new())),
             completions: Arc::new(Mutex::new(Vec::new())),
             transfer_undos: Arc::new(Mutex::new(Vec::new())),
+            transfer_reports: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -98,6 +103,7 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         op_type: usize,
         result: Result<(), AppError>,
         transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
+        transfer_report: Option<crate::application::job_manager::TransferReport>,
     ) {
         let res: Result<(), String> = result.map_err(|e| e.to_string());
         // `completions` への push は**最後**に行う。`wait_for_completion` はこれを完了の
@@ -105,6 +111,7 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         // `transfer_undos` をまだ空の状態で読んでしまう（記録先が別の Mutex なので、
         // 目印より後に push すると順序が保証されない）。
         self.transfer_undos.lock().unwrap().push(transfer_undo);
+        self.transfer_reports.lock().unwrap().push(transfer_report);
         self.completions.lock().unwrap().push((op_type, res));
     }
 }

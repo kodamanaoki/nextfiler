@@ -1577,3 +1577,18 @@ s3-connect-dialog-error-empty-secret-key = Please enter a secret access key
 menu-s3-connect = Connect to S3 Storage(&3)...
 s3-connect-error-title = S3 Connection Error
 s3-connect-error-failed = Failed to connect: { $message }
+# List of items a transfer did not deliver (#1904). Copy and move get separate titles
+# because for a move "not delivered" also implies the item is still at the source.
+transfer-report-title-copy = Items Not Copied
+transfer-report-title-move = Items Not Moved
+transfer-report-col-name = Name
+# The location column shows the parent folder. The list can include descendants, not just
+# top-level items, so the name alone does not tell two same-named entries apart.
+transfer-report-col-location = Location
+transfer-report-col-reason = Reason
+transfer-report-reason-skipped = Skipped
+transfer-report-reason-failed = Failed
+# "We cannot tell whether it was delivered." Kept separate from Skipped, which is definite.
+transfer-report-reason-unknown = Unknown
+transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
+transfer-report-retry = &Retry

@@ -33,6 +33,7 @@ pub mod smb_connections_dialog;
 pub mod sync_preview_dialog;
 pub mod tag_manage_dialog;
 pub mod timestamp_dialog;
+pub mod transfer_report_dialog;
 pub mod user_command_edit_dialog;
 pub mod viewer_rule_edit_dialog;
 pub mod webdav_connect_dialog;
