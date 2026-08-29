@@ -129,6 +129,56 @@ impl ConflictInfo {
     }
 }
 
+/// 無人モードの既定動作（#1448）。衝突のたびに尋ねる代わりに、あらかじめ 1 つ選んでおく。
+///
+/// **「確認する」はここに無い**——`Option<UnattendedPolicy>` の `None` がそれで、無人モードを
+/// 使わない現行挙動を表す。列挙に混ぜると「確認する」を選んだリゾルバでも
+/// [`ConflictResolver::unattended`] が `Some` を返し、確認の抑止が要るかを読む側
+/// （ローカル FS のフラグ写像）が毎回 1 段の分岐を書き足すことになる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnattendedPolicy {
+    /// 常に上書きする。
+    Overwrite,
+    /// 常にスキップする（既存を残し、書かない）。
+    Skip,
+    /// 常に別名で書く（既存も残す）。
+    KeepBoth,
+    /// 出所のほうが新しければ上書きし、そうでなければスキップする。
+    ///
+    /// **判断材料（両側の更新日時）が揃わないときはスキップ**する。無人モードは尋ねられない
+    /// ので、分からないほうへ倒すなら既存を壊さない側にするしかない。
+    KeepNewer,
+}
+
+impl UnattendedPolicy {
+    /// 設定の綴りから解く。**未設定・`"off"`・未知の綴りはすべて `None`＝確認する**。
+    ///
+    /// 未知の綴りを既定へ倒すのは他の設定（ACL・アイコン）と同じ。ここでの「既定」は
+    /// 現行挙動＝確認する側で、誤記が無人の一括上書きに化けることはない。
+    pub fn from_config_str(value: Option<&str>) -> Option<Self> {
+        match value?.trim() {
+            "overwrite" => Some(Self::Overwrite),
+            "skip" => Some(Self::Skip),
+            "keep-both" => Some(Self::KeepBoth),
+            "newer" => Some(Self::KeepNewer),
+            _ => None,
+        }
+    }
+
+    /// 保存する綴り。[`from_config_str`](Self::from_config_str) と対にする。
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Overwrite => "overwrite",
+            Self::Skip => "skip",
+            Self::KeepBoth => "keep-both",
+            Self::KeepNewer => "newer",
+        }
+    }
+
+    /// 「確認する」（無人モードなし）を表す綴り。
+    pub const OFF: &'static str = "off";
+}
+
 /// ジョブ（ワーカースレッド）が UI へ委譲する操作の抽象。
 pub trait JobUiDelegate: Send + Sync {
     /// コピー/移動先に同名ファイルが存在するときの上書き選択を尋ねる。
@@ -175,6 +225,12 @@ pub struct ConflictResolver<'a> {
     overwrote: bool,
     /// 上書きの可否が**この操作を始める前に**ユーザーへ提示され、承認されているか（#940）。
     preapproved: bool,
+    /// 無人モードの既定動作（#1448）。`None` は現行どおり delegate へ尋ねる。
+    ///
+    /// **リゾルバに持たせてある**のが要点。競合を解決する経路（クラウド・FS 跨ぎ・WebDAV・
+    /// ローカルのネイティブ転送）はどれも既に `&mut ConflictResolver` を受け取っているので、
+    /// FS の署名を 1 つも変えずに方針が全経路へ届く。
+    unattended: Option<UnattendedPolicy>,
 }
 
 impl<'a> ConflictResolver<'a> {
@@ -188,6 +244,38 @@ impl<'a> ConflictResolver<'a> {
             keep_both_all: false,
             overwrote: false,
             preapproved: false,
+            unattended: None,
+        }
+    }
+
+    /// 無人モード（#1448）のリゾルバ。衝突は `policy` で即座に解決し、delegate へは尋ねない。
+    ///
+    /// `multiple` を受け取るのは、方針を「確認する」へ戻す経路が無いから——このリゾルバは
+    /// delegate を一度も呼ばないので `multiple` は使われないが、[`new`](Self::new) と同じ
+    /// 引数で作れるほうが呼び出し側の分岐が 1 段浅くなる。
+    pub fn with_unattended(
+        delegate: &'a dyn JobUiDelegate,
+        multiple: bool,
+        policy: UnattendedPolicy,
+    ) -> Self {
+        Self {
+            unattended: Some(policy),
+            ..Self::new(delegate, multiple)
+        }
+    }
+
+    /// 設定から解いた方針でリゾルバを作る。`None` なら [`new`](Self::new) と同じ。
+    ///
+    /// 「無人モードか否か」の分岐をここ 1 か所に閉じる——`CopyJob` と `MoveJob` で同じ
+    /// `match` を書くと、片方だけ既定の向きを変えられる。
+    pub fn for_policy(
+        delegate: &'a dyn JobUiDelegate,
+        multiple: bool,
+        policy: Option<UnattendedPolicy>,
+    ) -> Self {
+        match policy {
+            Some(policy) => Self::with_unattended(delegate, multiple, policy),
+            None => Self::new(delegate, multiple),
         }
     }
 
@@ -209,7 +297,20 @@ impl<'a> ConflictResolver<'a> {
             keep_both_all: false,
             overwrote: false,
             preapproved: true,
+            // 同期は**尋ねずに上書きする**点で無人モードと似ているが、根拠が違う——
+            // あちらは利用者が事前に一覧を承認した結果で、こちらは設定に書かれた既定。
+            // ここへ `Overwrite` を入れると、同期がローカルのフラグ写像で無人モードと
+            // 同じ枝を通り、`preapproved` を消しても緑のままになる。
+            unattended: None,
         }
+    }
+
+    /// 無人モードの既定動作（#1448）。`None` は「衝突のたびに尋ねる」＝現行挙動。
+    ///
+    /// 自前の確認 UI を持たない FS（ローカルのネイティブ転送）が、シェルへ渡すフラグを
+    /// 決めるために読む。
+    pub fn unattended(&self) -> Option<UnattendedPolicy> {
+        self.unattended
     }
 
     /// 上書きが事前承認済みか。ネイティブ転送を行う FS が、OS の上書き確認ダイアログを
@@ -223,15 +324,25 @@ impl<'a> ConflictResolver<'a> {
         self.overwrote
     }
 
-    /// 次の [`resolve`](Self::resolve) が delegate へ尋ねるか。
+    /// 次の [`resolve`](Self::resolve) が [`ConflictInfo`] の中身を要るか。
     ///
-    /// 「すべて〜」が確定した後は尋ねないので、呼び出し側は
-    /// [`ConflictInfo`] の**収集そのものを省ける**。収集は FS によっては往復
-    /// （`get_item` / 子の列挙 / PROPFIND）になるため、尋ねないと分かっている項目のぶんまで
+    /// 偽なら呼び出し側は**収集そのものを省ける**。収集は FS によっては往復
+    /// （`get_item` / 子の列挙 / PROPFIND）になるため、要らないと分かっている項目のぶんまで
     /// 払うと、多数選択の一括コピーでそのまま無駄な往復の山になる。省くときは
     /// [`ConflictInfo::named`] を渡せばよい（結果は名前を見ずに決まる）。
-    pub fn will_ask(&self) -> bool {
-        !(self.skip_all || self.keep_both_all || self.overwrite_all)
+    ///
+    /// **「尋ねるか」ではない**（#1448）。無人モードの「新しい方を残す」は delegate へ
+    /// 尋ねないが、両側の更新日時を比べるので材料は要る——`needs_conflict_info` という名前のまま
+    /// `true` を返させると、読む側は「尋ねるのに無人？」と読めてしまうし、逆に「尋ねない＝
+    /// 省いてよい」と畳むと比較材料が空になり、方針が黙って全件スキップへ倒れる。
+    pub fn needs_conflict_info(&self) -> bool {
+        match self.unattended {
+            // 更新日時を比べるので材料が要る。
+            Some(UnattendedPolicy::KeepNewer) => true,
+            // 名前を見ずに答えが決まる。
+            Some(_) => false,
+            None => !(self.skip_all || self.keep_both_all || self.overwrite_all),
+        }
     }
 
     /// 1 ファイル分の競合を解決する。
@@ -246,6 +357,17 @@ impl<'a> ConflictResolver<'a> {
     }
 
     fn resolve_inner(&mut self, conflict: &ConflictInfo) -> ConflictResolution {
+        // 無人モード（#1448）は「すべて〜」より先に見る。このリゾルバは delegate を一度も
+        // 呼ばないので `skip_all` 等が立つことは無いが、順序を後ろにすると「立ちうる」と
+        // 読める形になり、後から片方だけ触られる。
+        if let Some(policy) = self.unattended {
+            return match policy {
+                UnattendedPolicy::Overwrite => ConflictResolution::Overwrite,
+                UnattendedPolicy::Skip => ConflictResolution::Skip,
+                UnattendedPolicy::KeepBoth => ConflictResolution::KeepBoth,
+                UnattendedPolicy::KeepNewer => keep_newer(conflict),
+            };
+        }
         if self.skip_all {
             return ConflictResolution::Skip;
         }
@@ -273,6 +395,18 @@ impl<'a> ConflictResolver<'a> {
             }
             OverwriteChoice::Cancel => ConflictResolution::Cancel,
         }
+    }
+}
+
+/// 「新しい方を残す」（#1448）の 1 件ぶんの判定。
+///
+/// **出所が厳密に新しいときだけ上書き**する。同時刻は上書きしない——内容が同じとは限らないが、
+/// 無人モードで尋ねられない以上、書き換えない側に倒すほうが失うものが無い。片方でも更新日時が
+/// 取れない FS（アーカイブ内・一部のクラウド）でも同じ理由でスキップする。
+fn keep_newer(conflict: &ConflictInfo) -> ConflictResolution {
+    match (conflict.source.modified, conflict.dest.modified) {
+        (Some(src), Some(dest)) if src > dest => ConflictResolution::Overwrite,
+        _ => ConflictResolution::Skip,
     }
 }
 
@@ -410,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn will_ask_turns_off_once_an_all_choice_is_locked_in() {
+    fn needs_conflict_info_turns_off_once_an_all_choice_is_locked_in() {
         // 「すべて〜」が確定したら尋ねない＝比較材料を集める必要も無い。ここが常に true を
         // 返すと、100 件の一括コピーで 100 件ぶんの往復を無駄に払う。
         for all in [
@@ -420,17 +554,17 @@ mod tests {
         ] {
             let d = delegate(all);
             let mut r = ConflictResolver::new(&d, true);
-            assert!(r.will_ask(), "{all:?}: 1 件目は尋ねる");
+            assert!(r.needs_conflict_info(), "{all:?}: 1 件目は尋ねる");
             r.resolve(&info("a"));
-            assert!(!r.will_ask(), "{all:?}: 2 件目以降は尋ねない");
+            assert!(!r.needs_conflict_info(), "{all:?}: 2 件目以降は尋ねない");
         }
         // 単発の選択は状態を残さないので、次の項目でも尋ねる。
         let d = delegate(OverwriteChoice::Overwrite);
         let mut r = ConflictResolver::new(&d, true);
         r.resolve(&info("a"));
-        assert!(r.will_ask());
+        assert!(r.needs_conflict_info());
         // 事前承認済み（#940）は最初から尋ねない。
-        assert!(!ConflictResolver::preapproved(&d).will_ask());
+        assert!(!ConflictResolver::preapproved(&d).needs_conflict_info());
     }
 
     #[test]
@@ -505,6 +639,212 @@ mod tests {
         // 通常のコピー/移動は Explorer 準拠の確認を出す（#576）。既定で抑止してはならない。
         let d = delegate(OverwriteChoice::Overwrite);
         assert!(!ConflictResolver::new(&d, true).is_preapproved());
+    }
+
+    /// 更新日時つきの競合を組む（`KeepNewer` の判定用）。単位は秒。
+    fn timed(src: Option<u64>, dest: Option<u64>) -> ConflictInfo {
+        let at = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        ConflictInfo::new(
+            "a.txt",
+            ConflictSide {
+                size: None,
+                modified: src.map(at),
+                is_dir: false,
+            },
+            ConflictSide {
+                size: None,
+                modified: dest.map(at),
+                is_dir: false,
+            },
+        )
+    }
+
+    /// 無人モードは delegate へ**一度も**尋ねずに方針どおり答える（#1448）。
+    ///
+    /// delegate は `Cancel` を返すよう仕込んである——尋ねてしまえば結果が `Cancel` になるので、
+    /// 「呼んでいない」と「方針どおりに答えた」の両方が同時に落ちる。
+    #[test]
+    fn an_unattended_policy_answers_without_asking() {
+        for (policy, expected) in [
+            (UnattendedPolicy::Overwrite, ConflictResolution::Overwrite),
+            (UnattendedPolicy::Skip, ConflictResolution::Skip),
+            (UnattendedPolicy::KeepBoth, ConflictResolution::KeepBoth),
+        ] {
+            let d = delegate(OverwriteChoice::Cancel);
+            let mut r = ConflictResolver::with_unattended(&d, true, policy);
+            assert_eq!(r.resolve(&info("a")), expected, "{policy:?}");
+            assert_eq!(r.resolve(&info("b")), expected, "{policy:?}");
+            assert_eq!(d.calls.load(Ordering::Relaxed), 0, "{policy:?}: 尋ねている");
+        }
+    }
+
+    /// 「新しい方を残す」は出所が**厳密に新しいときだけ**上書きする（#1448）。
+    ///
+    /// 材料が欠けた側・同時刻をスキップへ倒すのは、無人モードでは尋ねられないから——
+    /// 分からないときに上書きへ倒すと、宛先のほうが新しいファイルを黙って壊す。
+    #[test]
+    fn keep_newer_overwrites_only_a_strictly_newer_source() {
+        let cases = [
+            (
+                Some(200),
+                Some(100),
+                ConflictResolution::Overwrite,
+                "出所が新しい",
+            ),
+            (
+                Some(100),
+                Some(200),
+                ConflictResolution::Skip,
+                "宛先が新しい",
+            ),
+            (Some(100), Some(100), ConflictResolution::Skip, "同時刻"),
+            (
+                None,
+                Some(100),
+                ConflictResolution::Skip,
+                "出所の日時が無い",
+            ),
+            (
+                Some(100),
+                None,
+                ConflictResolution::Skip,
+                "宛先の日時が無い",
+            ),
+            (None, None, ConflictResolution::Skip, "両側とも日時が無い"),
+        ];
+        for (src, dest, expected, label) in cases {
+            let d = delegate(OverwriteChoice::Cancel);
+            let mut r = ConflictResolver::with_unattended(&d, true, UnattendedPolicy::KeepNewer);
+            assert_eq!(r.resolve(&timed(src, dest)), expected, "{label}");
+            assert_eq!(d.calls.load(Ordering::Relaxed), 0, "{label}: 尋ねている");
+        }
+    }
+
+    /// 「新しい方を残す」だけは比較材料が要る（#1448）。
+    ///
+    /// ここが他の方針と同じ `false` へ倒れると、FS 側が [`ConflictInfo::named`] を渡してきて
+    /// 両側の更新日時が `None` になり、**方針が黙って全件スキップに化ける**。逆に全方針で
+    /// `true` にすると、名前を見ずに答えが決まる 3 方針でも FS の往復を払う。
+    #[test]
+    fn only_keep_newer_needs_the_conflict_info() {
+        let d = delegate(OverwriteChoice::Cancel);
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+        ] {
+            assert!(
+                !ConflictResolver::with_unattended(&d, true, policy).needs_conflict_info(),
+                "{policy:?}"
+            );
+        }
+        assert!(
+            ConflictResolver::with_unattended(&d, true, UnattendedPolicy::KeepNewer)
+                .needs_conflict_info()
+        );
+    }
+
+    /// `overwrote()`（#560）は無人モードでも実際に上書きしたときだけ立つ。
+    ///
+    /// 立てすぎると Undo 対象から外れ、立て損ねると既存を失う操作が可逆として記録される。
+    #[test]
+    fn unattended_marks_an_overwrite_only_when_it_overwrites() {
+        let d = delegate(OverwriteChoice::Cancel);
+
+        let mut overwrite =
+            ConflictResolver::with_unattended(&d, true, UnattendedPolicy::Overwrite);
+        overwrite.resolve(&info("a"));
+        assert!(overwrite.overwrote());
+
+        for policy in [UnattendedPolicy::Skip, UnattendedPolicy::KeepBoth] {
+            let mut r = ConflictResolver::with_unattended(&d, true, policy);
+            r.resolve(&info("a"));
+            assert!(!r.overwrote(), "{policy:?}");
+        }
+
+        let mut newer = ConflictResolver::with_unattended(&d, true, UnattendedPolicy::KeepNewer);
+        newer.resolve(&timed(Some(100), Some(200)));
+        assert!(
+            !newer.overwrote(),
+            "スキップした KeepNewer は上書きしていない"
+        );
+        newer.resolve(&timed(Some(200), Some(100)));
+        assert!(newer.overwrote());
+    }
+
+    /// 無人モードは事前承認（#940）とは別物。取り違えると、フォルダー同期の二重確認抑止が
+    /// 無人モードの設定で入れ替わる（同期は設定を読まない）。
+    #[test]
+    fn unattended_and_preapproved_are_separate_signals() {
+        let d = delegate(OverwriteChoice::Cancel);
+
+        let unattended = ConflictResolver::with_unattended(&d, true, UnattendedPolicy::Overwrite);
+        assert_eq!(unattended.unattended(), Some(UnattendedPolicy::Overwrite));
+        assert!(!unattended.is_preapproved(), "無人モードは事前承認ではない");
+
+        let preapproved = ConflictResolver::preapproved(&d);
+        assert!(preapproved.is_preapproved());
+        assert_eq!(
+            preapproved.unattended(),
+            None,
+            "事前承認は無人モードではない"
+        );
+
+        assert_eq!(ConflictResolver::new(&d, true).unattended(), None);
+    }
+
+    /// 設定から解く窓口。`None` を渡したときは [`new`](ConflictResolver::new) と同じ振る舞い
+    /// （＝尋ねる）でなければならない。
+    #[test]
+    fn for_policy_falls_back_to_asking() {
+        let d = delegate(OverwriteChoice::Overwrite);
+        let mut ask = ConflictResolver::for_policy(&d, true, None);
+        assert_eq!(ask.resolve(&info("a")), ConflictResolution::Overwrite);
+        assert_eq!(d.calls.load(Ordering::Relaxed), 1, "尋ねていない");
+        assert_eq!(ask.unattended(), None);
+
+        let policy = ConflictResolver::for_policy(&d, true, Some(UnattendedPolicy::Skip));
+        assert_eq!(policy.unattended(), Some(UnattendedPolicy::Skip));
+    }
+
+    /// 綴りと方針が 1 対 1 で往復する。保存側と読み側を別々に書くと、値を 1 つ足した瞬間に
+    /// 「保存はできるが読めない」設定が生まれる。
+    #[test]
+    fn the_policy_spelling_round_trips() {
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            assert_eq!(
+                UnattendedPolicy::from_config_str(Some(policy.as_config_str())),
+                Some(policy),
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// **未設定・`"off"`・未知の綴りはすべて「確認する」へ倒れる**（#1448）。
+    ///
+    /// 設定ファイルは手で書けるので、打ち間違いが「知らないうちに上書きする」側へ倒れては
+    /// いけない。大文字違いも未知の綴りとして扱う（`copy_acl` #1583 と同じ規約）。
+    #[test]
+    fn an_unreadable_spelling_falls_back_to_asking() {
+        for value in [
+            None,
+            Some(UnattendedPolicy::OFF),
+            Some("bogus"),
+            Some("Overwrite"),
+            Some("keep both"),
+            Some(""),
+        ] {
+            assert_eq!(
+                UnattendedPolicy::from_config_str(value),
+                None,
+                "{value:?} が方針として読まれている"
+            );
+        }
     }
 
     #[test]

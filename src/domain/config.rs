@@ -566,6 +566,19 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    /// 無人モードの既定動作（#1448）。**未設定・`"off"`・未知の綴りはすべて `None`＝確認する**。
+    ///
+    /// 綴りの解釈は
+    /// [`UnattendedPolicy::from_config_str`](crate::domain::job_ui::UnattendedPolicy::from_config_str)
+    /// が持ち、ここはその窓口。ACL と同じく、消費側（ジョブ投入）で読み直させない。
+    pub fn unattended_policy(&self) -> Option<crate::domain::job_ui::UnattendedPolicy> {
+        crate::domain::job_ui::UnattendedPolicy::from_config_str(
+            self.file_operations
+                .as_ref()
+                .and_then(|c| c.unattended.as_deref()),
+        )
+    }
+
     /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
     /// （更新チェックと同じオプトアウト設定）。
     ///
@@ -1739,6 +1752,15 @@ pub struct FileOperationsConfig {
     /// ときだけ書き換える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_dir_timestamps: Option<bool>,
+    /// 無人モードの既定動作（#1448）。`"off"`（既定・現行挙動＝衝突のたびに確認する）/
+    /// `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"`。
+    ///
+    /// **既定が現行挙動**なのは ACL・フォルダー日時と同じで、理由はより強い——ここで
+    /// 「上書き」へ倒れると、設定を触っていない利用者のコピーが黙って既存を壊す。綴りの
+    /// 解釈は [`UnattendedPolicy::from_config_str`](crate::domain::job_ui::UnattendedPolicy::from_config_str)
+    /// が 1 か所で持ち、未知の綴りも確認する側へ落ちる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended: Option<String>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -4462,6 +4484,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
                 move_acl: None,
                 preserve_dir_timestamps: None,
+                unattended: None,
             }),
             ..Default::default()
         };
@@ -4473,6 +4496,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: None,
                 move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
                 preserve_dir_timestamps: None,
+                unattended: None,
             }),
             ..Default::default()
         };
@@ -4493,6 +4517,7 @@ nonexistent-group = "#FFFFFF"
                 copy_acl: Some("preserve".to_string()),
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: None,
+                unattended: None,
             }),
             ..Default::default()
         };
@@ -4502,5 +4527,51 @@ nonexistent-group = "#FFFFFF"
             .expect("[file_operations] が消えている");
         assert_eq!(file_operations.copy_acl.as_deref(), Some("preserve"));
         assert_eq!(file_operations.move_acl.as_deref(), Some("reinherit"));
+    }
+
+    /// 無人モード（#1448）の綴りは TOML を往復し、`AppConfig` の窓口が方針まで解く。
+    #[test]
+    fn the_unattended_policy_round_trips_through_toml() {
+        use crate::domain::job_ui::UnattendedPolicy;
+
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: None,
+                unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
+            }),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        assert_eq!(
+            loaded.unattended_policy(),
+            Some(UnattendedPolicy::KeepNewer)
+        );
+    }
+
+    /// **セクションの無い設定・`"off"`・打ち間違いは「確認する」**（#1448）。
+    ///
+    /// 既定が無人側へ倒れると、設定を触っていない利用者のコピーが黙って既存を壊す。
+    #[test]
+    fn an_absent_or_unreadable_unattended_setting_asks() {
+        assert_eq!(AppConfig::default().unattended_policy(), None);
+
+        for value in [
+            Some(crate::domain::job_ui::UnattendedPolicy::OFF.to_string()),
+            Some("Overwrite".to_string()),
+            None,
+        ] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    copy_acl: None,
+                    move_acl: None,
+                    preserve_dir_timestamps: None,
+                    unattended: value.clone(),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.unattended_policy(), None, "{value:?}");
+        }
     }
 }

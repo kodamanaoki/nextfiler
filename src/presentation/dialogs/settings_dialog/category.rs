@@ -36,6 +36,7 @@ pub(crate) mod executable_prefix;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
+pub mod panel_confirm_automation;
 pub mod panel_display;
 pub mod panel_editor;
 pub mod panel_file_operations;
@@ -134,6 +135,17 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_file_operations::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 確認と自動化（#1448）。確認をどこで出す / 出さないか。「ファイル操作」の隣に置くのは、
+    // あちらが「運ぶときに何を保つか」で、こちらが「どこで手を止めるか」だから——同じ転送の
+    // 話でも探しに行く場所が違う。操作前確認のトグル（#1484）もここへ積む。
+    CategorySpec {
+        id: "confirm-automation",
+        i18n_key: "dialog-settings-category-confirm-automation",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_confirm_automation::create(hwnd, font, dpi, deps.config)
         }),
     },
     // エディター（#1490）・ビューアー（#855）・ユーザーコマンド（#867）はどれも「一般」の子。

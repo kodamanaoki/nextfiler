@@ -364,7 +364,14 @@ fn test_copy_items_with_a_vanished_source_reports_it() {
     std::fs::create_dir(&dest).expect("dest");
     let ghost = temp_dir.path().join("ghost.txt"); // 作らない
 
-    let result = transfer::copy_items(std::slice::from_ref(&ghost), &dest, None, None, None, true);
+    let result = transfer::copy_items(
+        std::slice::from_ref(&ghost),
+        &dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    );
     assert!(
         matches!(result, Err(AppError::ItemsNotTransferred(ref names)) if names.contains("ghost.txt")),
         "ItemsNotTransferred で名指しされること: {result:?}"
@@ -421,7 +428,7 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
         None,
         None,
         None,
-        false,
+        transfer::ConflictHandling::ASK,
     )
     .expect("tracked copy");
 
@@ -463,7 +470,7 @@ fn copy_items_preapproved_overwrites_without_a_confirmation_dialog() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("preapproved copy");
 
@@ -474,6 +481,556 @@ fn copy_items_preapproved_overwrites_without_a_confirmation_dialog() {
     );
     assert_eq!(dests.len(), 1);
     assert!(dests[0].overwrote, "上書きが起きたことを報告するべき");
+}
+
+/// 無人モードの 4 方針が、確認ダイアログを出さずに宛先へ与える結果（#1448）。
+///
+/// **ダイアログを出してしまうとこのテストはブロックする**ので、「確認を抑止できている」も
+/// 同時に測っている（`copy_items_preapproved_overwrites_without_a_confirmation_dialog` と
+/// 同じ構え）。宛先の中身まで見るのは、方針を取り違えたときに起きるのが「確認が出る」では
+/// なく「違う動作が黙って走る」ことだから——`FOF_NOCONFIRMATION` だけ立てて改名や日時比較の
+/// ビットを落としても、内容を見なければ全部「成功」で通ってしまう。
+#[test]
+fn unattended_policies_land_their_own_result_without_a_dialog() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+
+    // 出所を宛先より**新しく**しておく（`KeepNewer` が上書き側へ倒れる向き）。
+    //
+    // 更新日時は**明示的に**離す。書く順番に頼ると 2 つの書き込みが同じ日時になり
+    // （システムクロックの更新間隔は実測でおよそ 15.6ms）、`FOFX_KEEPNEWERFILE` が
+    // 「新しくない」と判定して既存を残す——方針の実装ではなく計測の作り方で落ちる。
+    let fixture = |name: &str| {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let source_dir = temp_dir.path().join("source");
+        let dest_dir = temp_dir.path().join("dest");
+        std::fs::create_dir(&source_dir).expect("source dir");
+        std::fs::create_dir(&dest_dir).expect("dest dir");
+        let src = source_dir.join(name);
+        let dest = dest_dir.join(name);
+        std::fs::write(&dest, b"OLD").expect("write dest");
+        std::fs::write(&src, b"NEW").expect("write src");
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let now = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&dest)
+            .expect("open dest")
+            .set_modified(now - day * 2)
+            .expect("set dest mtime");
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .expect("open src")
+            .set_modified(now - day)
+            .expect("set src mtime");
+        (temp_dir, src, dest_dir)
+    };
+
+    // 上書き: 宛先の中身が置き換わる。
+    let (_tmp, src, dest_dir) = fixture("dup.txt");
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    )
+    .expect("overwrite");
+    assert_eq!(
+        std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
+        b"NEW",
+        "上書きを選んだのに宛先が古いまま"
+    );
+
+    // スキップ: 宛先はそのまま、隣は増えない（改名で代用していないこと）。
+    let (_tmp, src, dest_dir) = fixture("dup.txt");
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("skip");
+    assert_eq!(
+        std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
+        b"OLD",
+        "スキップを選んだのに宛先が書き換わっている"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dest_dir).expect("read dir").count(),
+        1,
+        "スキップを選んだのに別名の複製ができている"
+    );
+
+    // 両方残す: 宛先はそのまま、別名の 2 件目ができる。
+    let (_tmp, src, dest_dir) = fixture("dup.txt");
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+    )
+    .expect("keep both");
+    assert_eq!(
+        std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
+        b"OLD",
+        "両方残すはずが既存を上書きしている"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dest_dir).expect("read dir").count(),
+        2,
+        "両方残すはずが 1 件しかない"
+    );
+
+    // 新しい方を残す: 出所のほうが新しいので置き換わる。**改名で 2 件にはならない**。
+    let (_tmp, src, dest_dir) = fixture("dup.txt");
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepNewer),
+    )
+    .expect("keep newer");
+    assert_eq!(
+        std::fs::read(dest_dir.join("dup.txt")).expect("read dest"),
+        b"NEW",
+        "出所のほうが新しいのに残っていない"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dest_dir).expect("read dir").count(),
+        1,
+        "新しい方を残すはずが別名の複製ができている"
+    );
+}
+
+/// 「新しい方を残す」で**出所のほうが古ければ既存が残る**（#1448）。
+///
+/// 上の順方向（出所が新しい）と対にして初めて `FOFX_KEEPNEWERFILE` が日時を見ていると言える
+/// ——順方向だけだと、`FOF_NOCONFIRMATION` で無条件に上書きしているものと区別が付かない。
+/// こちらが上書き側へ倒れると、古いバックアップを新しい実データの上に流し込む事故になる。
+#[test]
+fn keep_newer_leaves_a_newer_destination_alone() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let src = source_dir.join("dup.txt");
+    let dest = dest_dir.join("dup.txt");
+    std::fs::write(&src, b"OLD").expect("write src");
+    std::fs::write(&dest, b"NEW").expect("write dest");
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(&src)
+        .expect("open src")
+        .set_modified(now - day * 2)
+        .expect("set src mtime");
+    std::fs::File::options()
+        .write(true)
+        .open(&dest)
+        .expect("open dest")
+        .set_modified(now - day)
+        .expect("set dest mtime");
+
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepNewer),
+    )
+    .expect("keep newer");
+
+    assert_eq!(
+        std::fs::read(&dest).expect("read dest"),
+        b"NEW",
+        "宛先のほうが新しいのに上書きされている"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dest_dir).expect("read dir").count(),
+        1,
+        "残すはずの側を別名で増やしている"
+    );
+}
+
+/// 既存フォルダーへ運ぶときの 4 方針（#1448）。**粒度がクロス FS 経路と揃っている**こと。
+///
+/// クロス FS のストリーミング経路は `create_dir` でフォルダーをマージし、衝突したファイル
+/// ごとに方針を適用する。ローカルだけがトップレベルのフォルダーごと落とすと、宛先に同名
+/// フォルダーが在るというだけで配下が 1 件も運ばれないまま成功で返り、**同じ設定・同じ操作が
+/// 宛先の種類で別物になる**。
+#[test]
+fn unattended_policies_merge_into_an_existing_folder() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+
+    // `source/box/{dup.txt, fresh.txt}` と `dest/box/dup.txt` を作る。
+    let fixture = || {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let src_box = temp_dir.path().join("source").join("box");
+        let dest_dir = temp_dir.path().join("dest");
+        let dest_box = dest_dir.join("box");
+        std::fs::create_dir_all(&src_box).expect("source box");
+        std::fs::create_dir_all(&dest_box).expect("dest box");
+        std::fs::write(dest_box.join("dup.txt"), b"OLD").expect("write dest dup");
+        std::fs::write(src_box.join("dup.txt"), b"NEW").expect("write src dup");
+        std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+        (temp_dir, src_box, dest_dir, dest_box)
+    };
+
+    // スキップ: 衝突した `dup.txt` は宛先のまま、衝突していない `fresh.txt` は運ばれる。
+    let (_tmp, src_box, dest_dir, dest_box) = fixture();
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("skip");
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
+        b"OLD",
+        "衝突したファイルを上書きしている"
+    );
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "衝突していないファイルまで落としている（フォルダーごとスキップしていないか）"
+    );
+
+    // 上書き: マージして衝突ファイルを置き換える。
+    let (_tmp, src_box, dest_dir, dest_box) = fixture();
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    )
+    .expect("overwrite");
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
+        b"NEW"
+    );
+    assert!(dest_box.join("fresh.txt").exists());
+}
+
+/// 「両方残す」も既存フォルダーへマージし、**改名されるのはファイルだけ**（#1448）。
+///
+/// `FOF_RENAMEONCOLLISION` は素で渡すと**フォルダーを丸ごと別名で作り、既存には 1 件も
+/// 足さない**（実機実測で発覚。`box` が在ると `box - コピー` ができて `box\fresh.txt` は
+/// 作られない）。`expand_colliding_folders` が衝突したフォルダーを開いて葉をシェルへ渡す
+/// ことで、他の方針と同じマージ粒度へ揃えている。
+///
+/// **別名の綴りは照合しない。** OS とロケールが決めるもので、日本語 Windows の実測は
+/// `dup - コピー.txt`、同じ環境の OS 確認ダイアログが名乗る綴りは `dup (2).txt` と、
+/// 両者すら一致しなかった。見るのは「既存はそのまま」「マージされた」「1 件増えた」の 3 点。
+#[test]
+fn keep_both_merges_and_renames_only_the_colliding_file() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    std::fs::write(dest_box.join("dup.txt"), b"OLD").expect("write dest dup");
+    std::fs::write(src_box.join("dup.txt"), b"NEW").expect("write src dup");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+    )
+    .expect("keep both");
+
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
+        b"OLD",
+        "既存を上書きしている"
+    );
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "既存フォルダーへマージしていない（フォルダーごと別名にしていないか）"
+    );
+    let folders = std::fs::read_dir(&dest_dir)
+        .expect("read dest")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(folders, 1, "フォルダーを別名で増やしている");
+    // 衝突した `dup.txt` のぶんだけ増える（既存 1 + 改名 1 + 新規 1）。
+    let files = std::fs::read_dir(&dest_box)
+        .expect("read dest box")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .count();
+    assert_eq!(files, 3, "衝突したファイルが別名で残っていない");
+}
+
+/// 「新しい方を残す」は**マージする**（#1448。上と対にして粒度の違いを固定する）。
+///
+/// `FOFX_KEEPNEWERFILE` は改名ではなく日時比較なので、既存フォルダーへ配下を混ぜたうえで
+/// ファイルごとに新しい側を残す。ここが `FOF_RENAMEONCOLLISION` と同じ挙動なら、方針の
+/// 写像が 1 つに畳まれている。
+#[test]
+fn keep_newer_merges_into_a_colliding_folder() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    let dest_dup = dest_box.join("dup.txt");
+    let src_dup = src_box.join("dup.txt");
+    std::fs::write(&dest_dup, b"OLD").expect("write dest dup");
+    std::fs::write(&src_dup, b"NEW").expect("write src dup");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+    // 日時は明示的に離す（書く順に頼ると同じ日時になりうる。同ファイルの他のテスト参照）。
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(&dest_dup)
+        .expect("open dest dup")
+        .set_modified(now - day * 2)
+        .expect("set dest mtime");
+    std::fs::File::options()
+        .write(true)
+        .open(&src_dup)
+        .expect("open src dup")
+        .set_modified(now - day)
+        .expect("set src mtime");
+
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepNewer),
+    )
+    .expect("keep newer");
+
+    assert_eq!(
+        std::fs::read(&dest_dup).expect("read dup"),
+        b"NEW",
+        "出所のほうが新しいのに残っていない"
+    );
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "既存フォルダーへマージしていない"
+    );
+    let folders = std::fs::read_dir(&dest_dir)
+        .expect("read dest")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(folders, 1, "フォルダーを別名で増やしている");
+}
+
+/// 移動でも同じ方針が効く（#1448）。フラグ写像は copy と共有だが、`move_items` の経路が
+/// 方針を渡していなければここで落ちる。
+///
+/// **スキップした項目が出所に残る**ことも見る——移動は「運んで消す」なので、運ばなかった
+/// ものが消えていたらそれは消失である。
+#[test]
+fn unattended_skip_keeps_the_source_of_what_it_did_not_move() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let hit = source_dir.join("hit.txt");
+    let fresh = source_dir.join("fresh.txt");
+    std::fs::write(dest_dir.join("hit.txt"), b"OLD").expect("write dest");
+    std::fs::write(&hit, b"NEW").expect("write hit");
+    std::fs::write(&fresh, b"NEW").expect("write fresh");
+
+    transfer::move_items(
+        &[hit.clone(), fresh.clone()],
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("スキップした項目は取りこぼしとして報告しない");
+
+    assert!(hit.exists(), "運ばなかった項目を出所から消している");
+    assert_eq!(
+        std::fs::read(dest_dir.join("hit.txt")).expect("read dest"),
+        b"OLD"
+    );
+    assert!(!fresh.exists(), "運んだ項目が出所に残っている");
+    assert!(dest_dir.join("fresh.txt").exists());
+}
+
+/// 既存フォルダーへ**移動**したとき、空になった出所フォルダーが残らない（PR#1909 の P2）。
+///
+/// マージのために降りたフォルダーは子だけが `MoveItem` に積まれ、フォルダー自身は移動され
+/// ない。始末しないと全部運び終えても空の殻が出所に残り、利用者からは**移動したのにコピー
+/// されただけ**に見える。
+#[test]
+fn moving_into_an_existing_folder_leaves_no_empty_source() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    // 衝突が 1 件も無いので、降りた先の子は全部運ばれて出所は空になる。
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+    std::fs::write(dest_box.join("other.txt"), b"OLD").expect("write dest other");
+
+    transfer::move_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("move");
+
+    assert!(dest_box.join("fresh.txt").exists(), "子が運ばれていない");
+    assert!(
+        dest_box.join("other.txt").exists(),
+        "宛先に元からあったものを消している"
+    );
+    assert!(
+        !src_box.exists(),
+        "空になった出所フォルダーが残っている（移動がコピー相当に見える）"
+    );
+}
+
+/// **スキップした子が残っている出所フォルダーは消さない**（PR#1909 の P2）。
+///
+/// ここを `remove_dir_all` などで畳むと、利用者が「運ばない」と決めたファイルごと消える。
+/// `remove_dir` は空でなければ失敗するので、判定を足さずにこの不変条件が成立する——
+/// **その成立を測る**のがこのテスト。
+#[test]
+fn moving_keeps_a_source_folder_that_still_holds_a_skipped_child() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    std::fs::write(dest_box.join("dup.txt"), b"OLD").expect("write dest dup");
+    std::fs::write(src_box.join("dup.txt"), b"NEW").expect("write src dup");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+
+    transfer::move_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("move");
+
+    assert!(
+        src_box.join("dup.txt").exists(),
+        "スキップした子を消している"
+    );
+    assert_eq!(
+        std::fs::read(src_box.join("dup.txt")).expect("read skipped"),
+        b"NEW"
+    );
+    assert!(
+        !src_box.join("fresh.txt").exists(),
+        "運んだ子が出所に残っている"
+    );
+    assert!(dest_box.join("fresh.txt").exists());
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dest dup"),
+        b"OLD",
+        "衝突した宛先を上書きしている"
+    );
+}
+
+/// スキップは**衝突する項目だけ**を落とす（#1448）。
+///
+/// 衝突していない項目まで落ちると、無人モードの一括コピーが「成功したのに何も運ばれない」に
+/// なる。落とした項目を取りこぼし（`ItemsNotTransferred` #1720）として報せないことも同時に
+/// 見る——利用者が選んだとおりに転送しなかったのであって、失敗ではない。
+#[test]
+fn unattended_skip_drops_only_the_colliding_item() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let hit = source_dir.join("hit.txt");
+    let fresh = source_dir.join("fresh.txt");
+    std::fs::write(dest_dir.join("hit.txt"), b"OLD").expect("write dest");
+    std::fs::write(&hit, b"NEW").expect("write hit");
+    std::fs::write(&fresh, b"NEW").expect("write fresh");
+
+    let dests = transfer::copy_items(
+        &[hit, fresh],
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("スキップした項目は取りこぼしとして報告しない");
+
+    assert_eq!(
+        std::fs::read(dest_dir.join("hit.txt")).expect("read hit"),
+        b"OLD",
+        "衝突した項目は運ばない"
+    );
+    assert!(
+        dest_dir.join("fresh.txt").exists(),
+        "衝突していない項目は運ぶ"
+    );
+    assert_eq!(dests.len(), 1, "実績に載るのは実際に運んだ 1 件だけ");
 }
 
 /// ローカル転送（`IFileOperation`）が転送速度・残り時間の材料になる実バイト進捗を
@@ -518,7 +1075,15 @@ fn copy_items_reports_real_byte_progress_for_plain_files() {
     };
     let logged: &(dyn Fn(ProgressInfo) + Send + Sync) = &cb;
 
-    transfer::copy_items(&srcs, &dest_dir, None, Some(logged), None, true).expect("copy");
+    transfer::copy_items(
+        &srcs,
+        &dest_dir,
+        None,
+        Some(logged),
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("copy");
 
     let rows = seen.lock().unwrap().clone();
     let with_bytes: Vec<_> = rows.iter().filter(|r| r.0 > 0).collect();
@@ -587,7 +1152,7 @@ fn copy_items_reports_byte_progress_for_a_tree() {
         None,
         Some(logged),
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("copy");
 
@@ -634,7 +1199,7 @@ fn test_move_items_tracked_reports_dest() {
         None,
         None,
         None,
-        false,
+        transfer::ConflictHandling::ASK,
     )
     .expect("tracked move");
 
@@ -670,7 +1235,7 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
         None,
         None,
         None,
-        false,
+        transfer::ConflictHandling::ASK,
     )
     .expect("tracked copy");
 

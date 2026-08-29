@@ -369,8 +369,15 @@ fn copy_applies_destination_inheritance_and_drops_source_aces() {
         before.dump()
     );
 
-    transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("コピー");
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("コピー");
 
     let after = read_security(&fx.dest.join("a.txt"));
     assert!(
@@ -407,8 +414,15 @@ fn copy_of_a_protected_folder_loses_the_inheritance_block() {
         before.dump()
     );
 
-    transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("私的フォルダーのコピー");
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("私的フォルダーのコピー");
 
     let after = read_security(&fx.dest.join("private"));
     assert!(
@@ -470,8 +484,15 @@ fn same_volume_move_carries_explicit_aces_and_reinherits_from_the_destination() 
     let src = fx.src_file("a.txt");
     grant_explicit(&src, EXPLICIT_SID);
 
-    transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("移動");
+    transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("移動");
 
     let after = read_security(&fx.dest.join("a.txt"));
     assert!(
@@ -502,8 +523,15 @@ fn same_volume_move_keeps_a_protected_folders_inheritance_block() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("私的フォルダーの移動");
+    transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("私的フォルダーの移動");
 
     let after = read_security(&fx.dest.join("private"));
     assert!(
@@ -545,7 +573,7 @@ fn copy_creates_a_new_object_while_same_volume_move_keeps_the_same_one() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("コピー");
     let copied = fx.dest.join("c.txt");
@@ -558,7 +586,7 @@ fn copy_creates_a_new_object_while_same_volume_move_keeps_the_same_one() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("移動");
     let moved = fx.dest.join("m.txt");
@@ -615,8 +643,15 @@ fn copy_with_preserve_carries_the_explicit_aces_and_the_inheritance_block() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("私的フォルダーのコピー");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("私的フォルダーのコピー");
     adjust(&dests, &AclAction::PreserveFromSource);
 
     let after = read_security(&fx.dest.join("private"));
@@ -671,8 +706,15 @@ fn copy_with_preserve_does_not_turn_inherited_aces_into_explicit_ones() {
         before.dump()
     );
 
-    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("コピー");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("コピー");
     adjust(&dests, &AclAction::PreserveFromSource);
 
     let after = read_security(&fx.dest.join("a.txt"));
@@ -710,8 +752,15 @@ fn move_with_reinherit_drops_the_explicit_aces_and_the_inheritance_block() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("私的フォルダーの移動");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("私的フォルダーの移動");
     adjust(&dests, &AclAction::ReinheritAtDest);
 
     let after = read_security(&fx.dest.join("private"));
@@ -749,8 +798,15 @@ fn the_default_action_writes_nothing() {
     grant_explicit(&src, EXPLICIT_SID);
     make_private(&src);
 
-    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("コピー");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("コピー");
     let before = read_security(&fx.dest.join("private"));
     let snapshots = adjust(&dests, &AclAction::SystemDefault);
 
@@ -776,8 +832,15 @@ fn an_item_with_nothing_to_adjust_is_left_untouched() {
     // 移動: 運ばれてきた明示 ACE も遮断も無い。
     let fx = Fixture::new();
     let src = fx.src_file("plain.txt");
-    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("移動");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("移動");
     let snapshots = adjust(&dests, &AclAction::ReinheritAtDest);
     assert!(
         snapshots.is_empty(),
@@ -787,8 +850,15 @@ fn an_item_with_nothing_to_adjust_is_left_untouched() {
     // コピー: コピー元に明示 ACE も遮断も無い（宛先の継承だけで既に望みの状態）。
     let fx = Fixture::new();
     let src = fx.src_file("plain.txt");
-    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("コピー");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("コピー");
     let snapshots = adjust(&dests, &AclAction::PreserveFromSource);
     assert!(
         snapshots.is_empty(),
@@ -812,8 +882,15 @@ fn an_overwritten_destination_is_left_untouched() {
 
     let src = fx.src_file("a.txt");
     grant_explicit(&src, EXPLICIT_SID);
-    let dests = transfer::copy_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("上書きコピー");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("上書きコピー");
     assert!(
         dests.iter().any(|d| d.overwrote),
         "上書きが起きていない（材料が組めていない）: {dests:?}"
@@ -998,8 +1075,15 @@ fn a_destination_longer_than_max_path_can_still_be_adjusted() {
     make_private(&src);
 
     let deep = crate::tests::long_paths::deep_dir(&fx.dest);
-    let dests = transfer::copy_items(std::slice::from_ref(&src), &deep, None, None, None, true)
-        .expect("長い宛先へのコピー");
+    let dests = transfer::copy_items(
+        std::slice::from_ref(&src),
+        &deep,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("長い宛先へのコピー");
     assert_eq!(dests.len(), 1, "宛先を捕捉できていない: {dests:?}");
     assert!(
         dests[0].dest.as_os_str().len() > 260,
@@ -1029,8 +1113,15 @@ fn undoing_a_reinherited_move_puts_the_permissions_back() {
     let before = read_security(&src);
 
     // 前向きの移動 + 継承し直し。
-    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("移動");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("移動");
     let snapshots = adjust(&dests, &AclAction::ReinheritAtDest);
     assert_eq!(snapshots.len(), 1, "調整の記録が 1 件でない: {snapshots:?}");
     assert_eq!(
@@ -1046,7 +1137,7 @@ fn undoing_a_reinherited_move_puts_the_permissions_back() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("戻し転送");
     adjust(&back, &AclAction::Restore(snapshots));
@@ -1087,8 +1178,15 @@ fn restore_only_touches_what_this_transfer_moved() {
     let before = read_security(&bystander);
 
     let src = fx.src_file("moved.txt");
-    let dests = transfer::move_items(std::slice::from_ref(&src), &fx.dest, None, None, None, true)
-        .expect("移動");
+    let dests = transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::PREAPPROVED,
+    )
+    .expect("移動");
     assert_eq!(dests.len(), 1);
     let moved = fx.dest.join("moved.txt");
     let back = transfer::move_items(
@@ -1097,7 +1195,7 @@ fn restore_only_touches_what_this_transfer_moved() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("戻し転送");
 

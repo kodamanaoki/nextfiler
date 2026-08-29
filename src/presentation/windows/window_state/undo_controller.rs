@@ -1660,8 +1660,14 @@ impl UndoController {
                     src_parent.clone(),
                     src_fs.clone(),
                     hwnd,
-                    crate::domain::acl::AclAction::Restore(acl_snapshots.clone()),
-                    preserve_dir_timestamps,
+                    crate::application::job_manager::TransferBehavior {
+                        acl: crate::domain::acl::AclAction::Restore(acl_snapshots.clone()),
+                        preserve_dir_timestamps,
+                        // **戻し転送に無人モードは効かせない**（#1448）。戻し先に何かあるのは
+                        // 「取り消したい操作が上書きしていた」ときで、そこを設定の方針で
+                        // 黙って処理すると取り消しが 2 度目の破壊になる。ここは確認を出す。
+                        unattended: None,
+                    },
                 )
             }
             // 複製の Undo: 生成物群をごみ箱送り（#1427）。単一複製の頃は `Create` の Undo が
@@ -1711,7 +1717,7 @@ impl UndoController {
         // Redo は**前向きの転送**なので、アクセス権の調整も設定に従う（#1583）。記録に従う
         // のは Undo の戻し転送だけ。フォルダーの更新日時（#1486）も同じ設定から解く。
         let policy = super::file_operation_controller::transfer_policy(state);
-        let (copy_acl, move_acl) = (policy.copy_acl, policy.move_acl);
+        let (copy_acl, move_acl) = (policy.copy_acl.clone(), policy.move_acl.clone());
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -1770,8 +1776,8 @@ impl UndoController {
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
-                copy_acl,
-                policy.preserve_dir_timestamps,
+                // Redo は前向きの転送のやり直しなので、前向きと同じ振る舞いで流す（#1448）。
+                policy.behavior(copy_acl),
             ),
             // Move の Redo: src 群を dest_dir へ同じ配置で再移動。
             OperationRecord::Move {
@@ -1786,8 +1792,8 @@ impl UndoController {
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
-                move_acl,
-                policy.preserve_dir_timestamps,
+                // Copy の Redo と同じ理由で前向きの振る舞いを使う（#1448）。
+                policy.behavior(move_acl),
             ),
             // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
             OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),

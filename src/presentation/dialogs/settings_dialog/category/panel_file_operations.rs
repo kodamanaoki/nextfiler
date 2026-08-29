@@ -367,6 +367,7 @@ mod tests {
             copy_acl: Some(CopyAclChoice::Preserve.as_config_str().to_string()),
             move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
             preserve_dir_timestamps: None,
+            unattended: None,
         };
         assert_eq!(copy_index(saved.copy_acl.as_deref()), 1);
         assert_eq!(move_index(saved.move_acl.as_deref()), 1);

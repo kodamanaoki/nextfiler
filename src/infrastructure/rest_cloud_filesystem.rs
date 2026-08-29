@@ -1159,7 +1159,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     ///
     /// 宛先側は競合検出でもう取れているので、増えるのはコピー元の 1 往復だけ。それも走るのは
     /// **尋ねるときだけ**——「すべて〜」が確定した後は
-    /// [`ConflictResolver::will_ask`](crate::domain::job_ui::ConflictResolver::will_ask) が
+    /// [`ConflictResolver::needs_conflict_info`](crate::domain::job_ui::ConflictResolver::needs_conflict_info) が
     /// `false` になり、名前だけの `ConflictInfo` を返して往復を省く（省かないと多数選択で
     /// 件数ぶん無駄に払う）。取得に失敗しても名前だけで尋ねられるよう、空の側へ倒す。
     async fn conflict_info_for(
@@ -1171,7 +1171,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         existing: &FileItem,
     ) -> crate::domain::job_ui::ConflictInfo {
         use crate::domain::job_ui::{ConflictInfo, ConflictSide};
-        if !conflict.will_ask() {
+        if !conflict.needs_conflict_info() {
             return ConflictInfo::named(name);
         }
         ConflictInfo::new(

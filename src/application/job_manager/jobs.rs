@@ -953,6 +953,8 @@ pub struct CopyJob {
     /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。設定から解いた値で、既定は
     /// `false`（現行挙動＝転送時刻になる）。
     pub preserve_dir_timestamps: bool,
+    /// 無人モードの既定動作（#1448）。設定から解いた値で、`None` は現行挙動＝衝突のたびに確認。
+    pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
 }
 
 impl FileJob for CopyJob {
@@ -962,7 +964,9 @@ impl FileJob for CopyJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
-        let mut conflict = ConflictResolver::new(ctx.ui, self.items.len() > 1);
+        // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
+        let mut conflict =
+            ConflictResolver::for_policy(ctx.ui, self.items.len() > 1, self.unattended);
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
@@ -1084,6 +1088,9 @@ pub struct MoveJob {
     pub acl: crate::domain::acl::AclAction,
     /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。規約は [`CopyJob`] と同じ。
     pub preserve_dir_timestamps: bool,
+    /// 無人モードの既定動作（#1448）。規約は [`CopyJob`] と同じ。**Undo の戻し転送は常に
+    /// `None`**（取り消しが 2 度目の破壊にならないように）。
+    pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
 }
 
 impl FileJob for MoveJob {
@@ -1093,7 +1100,8 @@ impl FileJob for MoveJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様）。
-        let mut conflict = ConflictResolver::new(ctx.ui, self.items.len() > 1);
+        let mut conflict =
+            ConflictResolver::for_policy(ctx.ui, self.items.len() > 1, self.unattended);
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();

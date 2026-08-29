@@ -1052,11 +1052,11 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     ///
     /// 宛先側は競合検出でもう取れているので追加の往復は無い。コピー元のぶんだけ 1 往復増えるが、
     /// 走るのは**尋ねるときだけ**——「すべて〜」が確定した後は
-    /// [`ConflictResolver::will_ask`] が `false` になり、名前だけの
+    /// [`ConflictResolver::needs_conflict_info`] が `false` になり、名前だけの
     /// [`ConflictInfo`] を返して往復を省く（省かないと多数選択で件数ぶん無駄に払う）。
     /// 取得に失敗しても名前だけで尋ねられるよう、空の側へフォールバックする。
     ///
-    /// [`ConflictResolver::will_ask`]: crate::domain::job_ui::ConflictResolver::will_ask
+    /// [`ConflictResolver::needs_conflict_info`]: crate::domain::job_ui::ConflictResolver::needs_conflict_info
     /// [`ConflictInfo`]: crate::domain::job_ui::ConflictInfo
     async fn conflict_info_for(
         &self,
@@ -1066,7 +1066,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         existing: &FileItem,
     ) -> crate::domain::job_ui::ConflictInfo {
         use crate::domain::job_ui::{ConflictInfo, ConflictSide};
-        if !conflict.will_ask() {
+        if !conflict.needs_conflict_info() {
             return ConflictInfo::named(name);
         }
         ConflictInfo::new(

@@ -1247,7 +1247,7 @@ fn copy_items_encodes_the_name_when_probing_for_conflicts() {
     copy.assert();
 }
 
-/// 「すべて上書き」が確定した後（`will_ask()` が偽）は、比較材料のためのコピー元取得を省く。
+/// 「すべて上書き」が確定した後（`needs_conflict_info()` が偽）は、比較材料のためのコピー元取得を省く。
 /// 省かないと多数選択の一括コピーで件数ぶんの往復をそのまま無駄に払う。
 #[test]
 fn copy_items_skips_comparison_metadata_when_not_asking() {

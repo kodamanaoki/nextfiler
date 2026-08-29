@@ -123,7 +123,7 @@ impl WebDavFileSystem {
         // 宛先が既存。判断そのものは純粋関数へ委ねる（ネットワーク無しで単体テストできるよう
         // にするため）。比較材料の PROPFIND は**ここまで来たときだけ**走る（#960 が削ったのは
         // 全項目ぶんの往復で、競合時の 2 往復は直後にユーザーの応答を待つ場面）。
-        let info = if conflict.will_ask() {
+        let info = if conflict.needs_conflict_info() {
             self.conflict_info(src_path, &target, name)
         } else {
             // 「すべて〜」が確定した後は尋ねないので、比較材料の PROPFIND ごと省く。

@@ -321,7 +321,7 @@ fn copy_and_move_of_a_junction_keep_the_link_target() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("ジャンクションのコピー");
     let copied = dest.join("J_copy");
@@ -334,7 +334,7 @@ fn copy_and_move_of_a_junction_keep_the_link_target() {
         None,
         None,
         None,
-        true,
+        transfer::ConflictHandling::PREAPPROVED,
     )
     .expect("ジャンクションの移動");
     let moved = dest.join("J_move");

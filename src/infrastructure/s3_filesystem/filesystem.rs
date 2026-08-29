@@ -306,7 +306,7 @@ impl S3FileSystem {
                 &join_key(dest_parent_key, &dest_name),
             ));
             // 比較材料は尋ねると決まったときだけ集める（「すべて〜」確定後の往復を省く）。
-            let info = if conflict.will_ask() {
+            let info = if conflict.needs_conflict_info() {
                 self.conflict_info(&src_path, &dest_path, name)
             } else {
                 ConflictInfo::named(name)

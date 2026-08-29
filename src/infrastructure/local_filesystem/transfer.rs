@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
+use crate::domain::job_ui::{ConflictResolver, UnattendedPolicy};
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, TransferCapture};
 use crate::infrastructure::local_filesystem::total_bytes;
@@ -15,8 +16,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_SILENT, FileOperation,
-    IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
+    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_KEEPNEWERFILE, FileOperation, IFileOperation,
+    IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
@@ -76,6 +78,9 @@ struct IntendedItem {
     src_key: Vec<u16>,
     /// 捕捉漏れ時のフォールバック宛先（`dest_dir/src名`）。
     intended_dest: PathBuf,
+    /// この項目を積む宛先フォルダー。ふつうは転送先そのものだが、無人モードの「スキップ」で
+    /// 既存フォルダーへマージするとき（#1448）は、その配下のフォルダーを指す。
+    dest_dir: PathBuf,
     /// 想定宛先の照合キー（上書き判定用）。事前存在ありなら長形が得られる。
     dest_key: Vec<u16>,
     /// 想定宛先が実行前に既存だったか（上書き判定の前提）。
@@ -88,20 +93,267 @@ enum TransferMode {
     Move,
 }
 
+/// 衝突をシェルへどう任せるかの指示（#940 / #1448）。
+///
+/// ローカル同士の転送は `IFileOperation` に丸ごと預けるので、[`ConflictResolver`] の
+/// `resolve()` を 1 度も呼ばない——**方針をフラグへ翻訳して渡すのが唯一の伝え方**になる。
+/// リゾルバそのものを引き回さずこの値へ落とすのは、フラグ写像を COM 抜きで単体テスト
+/// できる形（[`native_flags`]）に保つため。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConflictHandling {
+    /// 上書きの可否を実行前に利用者へ提示し、承認を得てある（フォルダー同期 #940）。
+    pub preapproved: bool,
+    /// 無人モードの既定動作（#1448）。`None` は OS の確認ダイアログに委ねる現行挙動。
+    pub unattended: Option<UnattendedPolicy>,
+}
+
+impl ConflictHandling {
+    /// 何も抑止しない（OS の確認ダイアログに委ねる）現行挙動。
+    pub const ASK: Self = Self {
+        preapproved: false,
+        unattended: None,
+    };
+
+    /// 上書きが実行前に承認済み（フォルダー同期 #940）。
+    pub const PREAPPROVED: Self = Self {
+        preapproved: true,
+        unattended: None,
+    };
+
+    /// 無人モードの方針だけを持つ（#1448）。
+    pub const fn unattended(policy: UnattendedPolicy) -> Self {
+        Self {
+            preapproved: false,
+            unattended: Some(policy),
+        }
+    }
+
+    /// リゾルバから解く。呼び出し側が 2 つの getter を別々に読むと、片方だけ渡し忘れても
+    /// 型が通ってしまう。
+    pub fn of(conflict: &ConflictResolver<'_>) -> Self {
+        Self {
+            preapproved: conflict.is_preapproved(),
+            unattended: conflict.unattended(),
+        }
+    }
+}
+
+/// [`ConflictHandling`] を `IFileOperation` のフラグへ写す。
+///
+/// `FOF_SILENT` は常に付ける（#1021。シェル標準の進捗ダイアログを抑止する。確認 UI とは
+/// 独立したフラグなので、これだけでは上書き確認は消えない）。`FOF_ALLOWUNDO` も常に付ける
+/// ——ローカル転送を Undo できるのはシェルのごみ箱経由の記録があるからで、無人かどうかとは
+/// 関係が無い。
+///
+/// # スキップに対応するフラグは無い
+///
+/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに
+/// [`expand_colliding_folders`] が**シェルへ渡す前に**衝突した項目を外す。
+///
+/// # 「両方残す」はフォルダーをマージしない
+///
+/// `FOF_RENAMEONCOLLISION` は衝突したフォルダーを丸ごと別名で作り、既存のフォルダーには 1 件も
+/// 足さない（実 FS で確認済み）。ファイル単位の改名に落とすのも
+/// [`expand_colliding_folders`] の役目。付く別名の綴りは OS とロケールが決めるので、
+/// **こちらから綴りを約束しない**——日本語 Windows の実測は `dup - コピー.txt` で、同じ環境の
+/// OS 確認ダイアログが名乗る `dup (2).txt` とすら違った。
+fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
+    let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
+    // 同期（#940）と無人モード（#1448）は**別々に見る**。片方を消しても他方が確認を抑止し
+    // 続ける形にしておくと、どちらのゲートも単独では効いていることを測れない。
+    if handling.preapproved {
+        flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+    }
+    if let Some(policy) = handling.unattended {
+        // フォルダー作成の確認はどの方針でも出さない（方針と無関係な問いなので）。
+        flags |= FOF_NOCONFIRMMKDIR;
+        // **上書き確認の抑止はスキップにだけ付けない。**
+        //
+        // 他の 3 方針は「衝突したらこうする」をシェルへ預けているので、抑止しないと預けた
+        // 判断がダイアログに化ける。スキップは衝突項目を**渡していない**ので、抑止しなくても
+        // 通常は確認が出ない——出るとしたら [`expand_colliding_folders`] の存在確認から
+        // `PerformOperations` までの間に別プロセスが同名を作った本物のレースだけで、そこで
+        // 抑止していると `Skip` が**既存を無確認で上書きする**（公開契約と正反対）。
+        //
+        // レースで確認が出れば無人運転は止まるが、**止まるほうが壊すよりよい**。項目を
+        // 一括で積んでから実行する以上、競合窓は理屈のうえで必ず開く。
+        if policy != UnattendedPolicy::Skip {
+            flags |= FOF_NOCONFIRMATION;
+        }
+        match policy {
+            UnattendedPolicy::Overwrite | UnattendedPolicy::Skip => {}
+            // シェルの自動改名。付く綴りは OS とロケールが決める（実測: 日本語 Windows は
+            // `dup - コピー.txt`）ので、他の FS の `foo~1.txt`（#801）とも、同じ環境の OS 確認
+            // ダイアログが名乗る `dup (2).txt` とも一致しない。**どこにも綴りを書かない。**
+            // フォルダー衝突をマージしないぶんは `expand_colliding_folders` が開く。
+            UnattendedPolicy::KeepBoth => flags |= FOF_RENAMEONCOLLISION,
+            UnattendedPolicy::KeepNewer => flags |= FOFX_KEEPNEWERFILE,
+        }
+    }
+    flags
+}
+
+/// 出所として**中へ降りてよいフォルダー**か。reparse point（ジャンクション / シンボリック
+/// リンク）は偽——自分の祖先を指すジャンクションで走査が際限なく深くなる（#1516 と同じ規約）。
+fn is_plain_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+/// 衝突したフォルダーへ降りて、シェルへ渡す項目を組み直す（#1448）。
+///
+/// `intended` は転送前スナップショットなので、`pre_existed` がそのまま「衝突する」を意味する。
+///
+/// # なぜ降りるのか
+///
+/// 宛先に既にあるフォルダーへは**配下をマージする**のがコピー / 移動の意味で、方針が効くのは
+/// 衝突した**個々のファイル**である。クロス FS のストリーミング経路が `create_dir` でマージして
+/// ファイル単位に解決するのと同じ粒度に揃える——揃えないと、同じ設定・同じ操作が宛先の種類で
+/// 別物になる。
+///
+/// # 方針ごとに要るか
+///
+/// シェルの側でマージが成立する方針は触らない:
+///
+/// - **上書き**（`FOF_NOCONFIRMATION`）と**新しい方を残す**（`FOFX_KEEPNEWERFILE`）はマージの
+///   中でファイル単位に効く（実 FS で確認済み）。
+/// - **スキップ**は対応するフラグが無いので、衝突した葉をここで落とす。降りずにトップレベルの
+///   フォルダーごと落とすと、宛先に同名フォルダーが在るというだけで配下 900 件が 1 件も運ばれ
+///   ないまま**成功で返る**。
+/// - **両方残す**（`FOF_RENAMEONCOLLISION`）は**フォルダーをマージせず丸ごと別名で作る**
+///   （実 FS で確認済み。`box` が在ると `box - コピー` ができ、既存の `box` には 1 件も足さない）。
+///   そこで衝突したフォルダーだけをここで開き、シェルには葉を渡して**ファイルだけを改名させる**。
+///
+/// 降りるのは**両側にフォルダーがあるときだけ**なので、この関数が宛先のフォルダーを作ることは
+/// 無い（降りた先の親は必ず既存）。出所の reparse point には降りない（#1516 と同じ規約。
+/// 自分の祖先を指すジャンクションで際限なく深くなる）。
+///
+/// # 戻り値
+///
+/// 1. シェルへ積む項目。
+/// 2. **運ぶつもりだったのに渡せなかった**項目——列挙に失敗したフォルダーと、シェルで指せない
+///    名前の子（[`transfer_items`] の冒頭が top-level に対して行うのと同じ選別）。これは
+///    `ItemsNotTransferred`（#1720）の対象で、**方針どおりスキップした項目とは別に数える**。
+/// 3. **降りた出所のフォルダー**。move では子だけが `MoveItem` に積まれ、開いた出所の
+///    フォルダー自身には何も発行されないので、全部運び終えても空の殻が残る（＝移動したのに
+///    コピー相当に見える）。呼び出し側が転送後に [`remove_emptied_sources`] で始末する。
+fn expand_colliding_folders(
+    handling: ConflictHandling,
+    intended: Vec<IntendedItem>,
+) -> (Vec<IntendedItem>, Vec<PathBuf>, Vec<PathBuf>) {
+    // 降りきった先（フォルダーでない衝突）をシェルへ渡すか、落とすか。
+    let drop_leaves = match handling.unattended {
+        Some(UnattendedPolicy::Skip) => true,
+        Some(UnattendedPolicy::KeepBoth) => false,
+        // 上書き・新しい方はシェルがマージの中でファイル単位に適用する。既定と事前承認も同じ。
+        _ => return (intended, Vec::new(), Vec::new()),
+    };
+    let mut kept = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut opened = Vec::new();
+    // 明示スタックで降りる。再帰にすると呼び出し段数が階層の深さになる。
+    let mut stack = intended;
+    stack.reverse();
+    while let Some(item) = stack.pop() {
+        if !item.pre_existed {
+            kept.push(item);
+            continue;
+        }
+        if !(is_plain_dir(&item.src) && item.intended_dest.is_dir()) {
+            // 降りられない衝突。スキップは落とし、両方残すはシェルへ渡して改名させる。
+            if drop_leaves {
+                log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+            } else {
+                kept.push(item);
+            }
+            continue;
+        }
+        // ここから先は「降りる」ことが確定している。move の後始末のために控える。
+        opened.push(item.src.clone());
+        let mut children = Vec::new();
+        match std::fs::read_dir(&item.src) {
+            Ok(entries) => {
+                let mut unreadable = 0usize;
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => children.push(entry.path()),
+                        Err(_) => unreadable += 1,
+                    }
+                }
+                if unreadable > 0 {
+                    log::warn!("マージ中に {unreadable} 件の子を読めない: {:?}", item.src);
+                    unresolved.push(item.src.clone());
+                }
+            }
+            Err(e) => {
+                log::warn!("マージのため列挙できない: {:?} ({e})", item.src);
+                unresolved.push(item.src);
+                continue;
+            }
+        }
+        for child in children {
+            // シェルで指せない名前は top-level と同じく外す（渡すと隣の項目を掴む。#1720）。
+            if win32_path::has_shell_unaddressable_component(&child) {
+                unresolved.push(child);
+                continue;
+            }
+            let child_dest = match child.file_name() {
+                Some(name) => item.intended_dest.join(name),
+                // `read_dir` が返すパスは必ず名前を持つ。念のため落とす。
+                None => continue,
+            };
+            stack.push(IntendedItem {
+                src_key: match_key(&child),
+                dest_key: match_key(&child_dest),
+                dest_dir: item.intended_dest.clone(),
+                pre_existed: child_dest.exists(),
+                src: child,
+                intended_dest: child_dest,
+            });
+        }
+    }
+    (kept, unresolved, opened)
+}
+
+/// [`expand_colliding_folders`] が開いた出所フォルダーのうち、**空になったものだけ**を消す
+/// （move の後始末。PR#1909 の P2）。
+///
+/// 降りた先の子は個別に `MoveItem` へ積まれるので、開いたフォルダー自身は移動されない。
+/// 全部運び終えても空の殻が出所に残り、利用者からは「移動したのにコピーされただけ」に見える。
+///
+/// **深い順に消す**——親を先に試すと、まだ子フォルダーが残っていて失敗する。空でない
+/// フォルダー（スキップした子・運べなかった子が残っている）は `remove_dir` が失敗するので、
+/// 「空のときだけ」は追加の判定を書かずに成立する。**`remove_dir_all` は使わない**
+/// （残っている子ごと消してしまう）。
+fn remove_emptied_sources(opened: Vec<PathBuf>) {
+    let mut opened = opened;
+    // 深い順。`components()` の数で比べる（文字列長では `ab` と `aa` を取り違える）。
+    opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in opened {
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => log::info!("空になった出所フォルダーを削除: {dir:?}"),
+            // 空でなければ失敗する。それが正しい振る舞いなので警告にしない。
+            Err(e) => log::debug!("出所フォルダーは空でないため残す: {dir:?} ({e})"),
+        }
+    }
+}
+
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
 ///
 /// **転送済みの実績まで要るならこちらではなく [`copy_items_partial`] を呼ぶこと**——`Err` に
 /// なった転送でも一部は転送済みでありうる（#1720）。この関数は失敗すると実績を捨てる。
 ///
-/// `preapproved` は「上書きの可否をユーザーが実行前に承認済み」か（#940）。詳細は
-/// [`transfer_items`] のドキュメントを参照。
+/// `handling` は衝突をシェルへどう任せるか（#940 / #1448）。詳細は [`transfer_items`] の
+/// ドキュメントを参照。
 pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> Result<Vec<TransferDest>, AppError> {
     let (dests, result) = copy_items_partial(
         srcs,
@@ -109,7 +361,7 @@ pub fn copy_items(
         owner,
         progress_callback,
         cancellation_token,
-        preapproved,
+        handling,
     );
     result.map(|()| dests)
 }
@@ -123,7 +375,7 @@ pub fn move_items(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> Result<Vec<TransferDest>, AppError> {
     let (dests, result) = move_items_partial(
         srcs,
@@ -131,7 +383,7 @@ pub fn move_items(
         owner,
         progress_callback,
         cancellation_token,
-        preapproved,
+        handling,
     );
     result.map(|()| dests)
 }
@@ -147,7 +399,7 @@ pub fn copy_items_partial(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     transfer_items(
         srcs,
@@ -156,7 +408,7 @@ pub fn copy_items_partial(
         progress_callback,
         cancellation_token,
         TransferMode::Copy,
-        preapproved,
+        handling,
     )
 }
 
@@ -167,7 +419,7 @@ pub fn move_items_partial(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     transfer_items(
         srcs,
@@ -176,7 +428,7 @@ pub fn move_items_partial(
         progress_callback,
         cancellation_token,
         TransferMode::Move,
-        preapproved,
+        handling,
     )
 }
 
@@ -187,12 +439,16 @@ pub fn move_items_partial(
 /// フォルダーマージに委ねる（`FOF_NOCONFIRMATION` は付けない）。これにより Explorer と同一の
 /// 上書き挙動になる（#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
 ///
-/// `preapproved` が `true` のときだけ `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` を足して確認を
-/// 抑止する。フォルダー同期（#940）は「何を上書きするか」を一覧で見せて承認を得てから実行する
-/// ため、ここでもう一度尋ねると二重確認になるうえ、無応答のまま操作が止まる（プレビューを
-/// 承認した先で OS ダイアログが待ち続ける）。呼び出し側の意思表示は
+/// `handling.preapproved` が `true` のときだけ `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` を足して
+/// 確認を抑止する。フォルダー同期（#940）は「何を上書きするか」を一覧で見せて承認を得てから
+/// 実行するため、ここでもう一度尋ねると二重確認になるうえ、無応答のまま操作が止まる
+/// （プレビューを承認した先で OS ダイアログが待ち続ける）。呼び出し側の意思表示は
 /// [`ConflictResolver::is_preapproved`](crate::domain::job_ui::ConflictResolver::is_preapproved)
 /// で運ぶ。通常のコピー/移動は従来どおり確認が出る。
+///
+/// `handling.unattended` は無人モードの既定動作（#1448）。翻訳は [`native_flags`]（フラグへ
+/// 写せる 3 方針）と [`expand_colliding_folders`]（写せないスキップと、フォルダーをマージ
+/// しない「両方残す」）が持つ。
 ///
 /// 一方 `FOF_SILENT` は常に指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
 /// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
@@ -226,7 +482,7 @@ fn transfer_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
-    preapproved: bool,
+    handling: ConflictHandling,
 ) -> (Vec<TransferDest>, Result<(), AppError>) {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -235,7 +491,7 @@ fn transfer_items(
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
     // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
-    let (shell_srcs, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = srcs
+    let (addressable, unaddressable): (Vec<PathBuf>, Vec<PathBuf>) = srcs
         .iter()
         .cloned()
         .partition(|p| !win32_path::has_shell_unaddressable_component(p));
@@ -247,7 +503,7 @@ fn transfer_items(
 
     // トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
     // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
-    let intended: Vec<IntendedItem> = shell_srcs
+    let intended: Vec<IntendedItem> = addressable
         .iter()
         .map(|src| {
             let intended_dest = match src.file_name() {
@@ -260,10 +516,22 @@ fn transfer_items(
                 dest_key: match_key(&intended_dest),
                 src: src.clone(),
                 intended_dest,
+                dest_dir: dest.clone(),
                 pre_existed,
             }
         })
         .collect();
+
+    // 衝突したフォルダーはここで開く（#1448。シェルがマージしない方針だけ。
+    // [`expand_colliding_folders`] 参照）。
+    // **方針どおり落とした項目は `unresolved` へ入れない**——利用者が選んだとおりに転送しなかった
+    // のであって、「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。運ぶ
+    // つもりで渡せなかったぶんだけが第 2 の戻り値で返る。
+    let (intended, undeliverable, opened_sources) = expand_colliding_folders(handling, intended);
+    unresolved.extend(undeliverable);
+    // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
+    // 突き合わせ（`build_outcomes`）が黙ってずれる。
+    let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -299,11 +567,7 @@ fn transfer_items(
             if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
-            let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
-            if preapproved {
-                flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
-            }
-            if let Err(e) = file_op.SetOperationFlags(flags) {
+            if let Err(e) = file_op.SetOperationFlags(native_flags(handling)) {
                 return (Vec::new(), Err(AppError::Io(e.into())));
             }
 
@@ -362,17 +626,49 @@ fn transfer_items(
                 return (Vec::new(), Err(AppError::Io(e)));
             }
 
-            let dst_wide = to_wide(dest.as_os_str());
-            let dst_item: IShellItem =
-                match SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None) {
-                    Ok(item) => item,
-                    Err(e) => return (Vec::new(), Err(AppError::Io(e.into()))),
-                };
+            // 宛先フォルダーの `IShellItem`。**項目ごとに違いうる**——無人モードの「スキップ」で
+            // 既存フォルダーへマージするとき（#1448）、配下の項目はそのフォルダーへ直接積む。
+            // 解決した結果はパスで引けるようにしておく（同じ宛先を何度も解決しない）。
+            let mut dst_items: std::collections::HashMap<PathBuf, IShellItem> =
+                std::collections::HashMap::new();
 
             // **飛ばした src は数えて持ち帰る**（#1720）。1 件でも queue できていれば
             // `PerformOperations()` は成功するので、ここで落とした項目を捨てると
             // 「コピーしたのに宛先に無い」が無言になる。`CopyItem` / `MoveItem` の失敗も同じ。
-            for src in &shell_srcs {
+            for item in &intended {
+                let src = &item.src;
+                let dst_item = match dst_items.get(&item.dest_dir) {
+                    Some(resolved) => Ok(resolved.clone()),
+                    None => {
+                        let wide = to_wide(item.dest_dir.as_os_str());
+                        SHCreateItemFromParsingName::<
+                            PCWSTR,
+                            Option<&windows::Win32::System::Com::IBindCtx>,
+                            IShellItem,
+                        >(PCWSTR(wide.as_ptr()), None)
+                        .inspect(|resolved| {
+                            dst_items.insert(item.dest_dir.clone(), resolved.clone());
+                        })
+                    }
+                };
+                // 転送先そのものを解決できないなら 1 件も運べない——`create_dir_all` の直後で
+                // あり、これが失敗するのは COM 側の異常。従来どおり即座に返す。
+                let dst_item = match dst_item {
+                    Ok(resolved) => resolved,
+                    Err(e) if item.dest_dir == dest => {
+                        return (Vec::new(), Err(AppError::Io(e.into())));
+                    }
+                    // マージ先（既存フォルダー）を解決できないのはその枝だけの問題なので、
+                    // 他の項目は運ぶ。
+                    Err(e) => {
+                        log::warn!(
+                            "マージ先を解決できないため飛ばす: {:?} ({e})",
+                            item.dest_dir
+                        );
+                        unresolved.push(src.clone());
+                        continue;
+                    }
+                };
                 let src_wide = to_wide(src.as_os_str());
                 let failure = match SHCreateItemFromParsingName::<
                     PCWSTR,
@@ -455,6 +751,13 @@ fn transfer_items(
     // Undo が一つ前の無関係な操作を取り消す。ただし失敗時の捕捉漏れは
     // [`Uncaptured::Drop`]＝「転送していない」として扱う（成功時の安全側の推定は、
     // 全項目が queue できたと分かっているからこそ成り立つ）。
+    // 開いた出所フォルダーの後始末（PR#1909 の P2）。**move だけ**——copy では出所が残るのが
+    // 正しい。**失敗しても通す**（運べた子のぶんだけ空になっていることがあり、そこを残すと
+    // 「移動したのにコピーされただけ」の殻が積み上がる）。空でないフォルダーは残る。
+    if mode == TransferMode::Move && !opened_sources.is_empty() {
+        remove_emptied_sources(opened_sources);
+    }
+
     let captured = captured.borrow();
     match failure {
         Some(e) => (
@@ -609,9 +912,145 @@ mod tests {
         IntendedItem {
             src_key: match_key(&src),
             dest_key: match_key(&intended_dest),
+            dest_dir: intended_dest
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
             src,
             intended_dest,
             pre_existed,
+        }
+    }
+
+    /// フラグに含まれるビットが立っているか（`FILEOPERATION_FLAGS` は Copy な newtype）。
+    fn has(flags: FILEOPERATION_FLAGS, bit: FILEOPERATION_FLAGS) -> bool {
+        flags.0 & bit.0 == bit.0
+    }
+
+    /// 既定（確認する）では確認 UI を**抑止しない**（#576。Explorer と同じ上書き挙動）。
+    ///
+    /// ここが抑止側へ倒れると、設定を触っていない利用者のコピーが黙って上書きし始める。
+    #[test]
+    fn asking_never_suppresses_the_shell_confirmation() {
+        let flags = native_flags(ConflictHandling::ASK);
+        assert!(!has(flags, FOF_NOCONFIRMATION));
+        assert!(!has(flags, FOF_RENAMEONCOLLISION));
+        assert!(!has(flags, FOFX_KEEPNEWERFILE));
+        // 進捗ダイアログの抑止（#1021）と Undo（#560）は方針と無関係に常に付く。
+        assert!(has(flags, FOF_SILENT));
+        assert!(has(flags, FOF_ALLOWUNDO));
+    }
+
+    /// 事前承認（#940）は無人モードと**独立に**確認を抑止する。片方を消しても他方が抑止し
+    /// 続ける形にすると、どちらのゲートも単独では効いていることを測れない。
+    #[test]
+    fn preapproval_suppresses_confirmation_on_its_own() {
+        let flags = native_flags(ConflictHandling::PREAPPROVED);
+        assert!(has(flags, FOF_NOCONFIRMATION));
+        assert!(has(flags, FOF_NOCONFIRMMKDIR));
+        assert!(!has(flags, FOF_RENAMEONCOLLISION), "同期は改名しない");
+        assert!(!has(flags, FOFX_KEEPNEWERFILE), "同期は日時で選ばない");
+    }
+
+    /// 方針ごとの写像（#1448）。**方針を取り違えると起きるのは「確認が出ない」ではなく
+    /// 「違う動作が黙って走る」**なので、方針ごとに立つビットと立たないビットの両方を見る。
+    #[test]
+    fn each_policy_maps_to_its_own_shell_flags() {
+        let flags = |p| native_flags(ConflictHandling::unattended(p));
+
+        // 方針と無関係な問い（フォルダー作成）はどの方針でも出さない。
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::Skip,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            assert!(has(flags(policy), FOF_NOCONFIRMMKDIR), "{policy:?}");
+        }
+
+        // 上書き確認の抑止は、判断をシェルへ預けた 3 方針だけ。
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            assert!(has(flags(policy), FOF_NOCONFIRMATION), "{policy:?}");
+        }
+        // **スキップには付けない**（PR#1909 の P1）。衝突項目は渡していないので通常は確認が
+        // 出ず、出るとしたら判定から実行までに別プロセスが同名を作ったレースだけ。そこで
+        // 抑止していると「スキップ＝既存を残し、書かない」が黙って上書きへ化ける。
+        assert!(!has(flags(UnattendedPolicy::Skip), FOF_NOCONFIRMATION));
+
+        // 上書きは「確認しない」だけ（＝シェルの既定動作が置換）。
+        let overwrite = flags(UnattendedPolicy::Overwrite);
+        assert!(!has(overwrite, FOF_RENAMEONCOLLISION));
+        assert!(!has(overwrite, FOFX_KEEPNEWERFILE));
+
+        // 両方残すはシェルの自動改名。日時では選ばない。
+        let keep_both = flags(UnattendedPolicy::KeepBoth);
+        assert!(has(keep_both, FOF_RENAMEONCOLLISION));
+        assert!(!has(keep_both, FOFX_KEEPNEWERFILE));
+
+        // 新しい方はシェルの日時比較。改名はしない（改名すると両方残ってしまう）。
+        let newer = flags(UnattendedPolicy::KeepNewer);
+        assert!(has(newer, FOFX_KEEPNEWERFILE));
+        assert!(!has(newer, FOF_RENAMEONCOLLISION));
+
+        // スキップに写せるフラグは無い。**改名や日時比較で代用してはいけない**
+        // （代用すると、スキップしたはずの項目が別名や上書きで宛先に現れる）。
+        let skip = flags(UnattendedPolicy::Skip);
+        assert!(!has(skip, FOF_RENAMEONCOLLISION));
+        assert!(!has(skip, FOFX_KEEPNEWERFILE));
+    }
+
+    /// スキップは**シェルへ渡す前に**衝突するファイルを外す（#1448）。
+    ///
+    /// 実在しないパスなので `is_plain_dir` は偽——「フォルダーでない衝突は落とす」枝を通る。
+    /// フォルダーのマージは実 FS が要るので `tests.rs` 側で測る。
+    #[test]
+    fn skipping_drops_only_the_colliding_items() {
+        let items = vec![
+            intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
+            intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
+        ];
+        let (kept, undeliverable, opened) =
+            expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
+        assert!(
+            undeliverable.is_empty(),
+            "方針どおり落とした項目を取りこぼしとして数えている"
+        );
+        assert!(
+            opened.is_empty(),
+            "降りていないのに出所フォルダーを控えている"
+        );
+    }
+
+    /// スキップ以外の方針・既定・事前承認では 1 件も落とさない。
+    ///
+    /// ここが `pre_existed` で無条件に絞ると、**上書きを選んだ利用者の転送が 1 件も起きない**
+    /// （しかも成功として返る）。`pre_existed` は元々「上書き判定の前提」で、意味を二役に
+    /// させないための門番でもある。
+    #[test]
+    fn every_other_policy_keeps_the_colliding_items() {
+        let handlings = [
+            ConflictHandling::ASK,
+            ConflictHandling::PREAPPROVED,
+            ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+            ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+            ConflictHandling::unattended(UnattendedPolicy::KeepNewer),
+        ];
+        for handling in handlings {
+            let items = vec![
+                intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
+                intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
+            ];
+            assert_eq!(
+                expand_colliding_folders(handling, items).0.len(),
+                2,
+                "{handling:?} が項目を落としている"
+            );
         }
     }
 
