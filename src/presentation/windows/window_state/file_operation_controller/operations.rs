@@ -1842,10 +1842,37 @@ impl FileOperationController {
         }
         let ctx = OperationContext::from_state(state);
 
-        let Some(plan) =
-            ctx.dialog_service
-                .show_batch_rename_dialog(window, items, active_fs.clone(), ctx.font)
-        else {
+        // 名前付きプリセット（#1452）。設定は毎回読み直す——`WindowState` に写しを持つと、
+        // 設定を変えた直後の 1 回が古い値のままになる（圧縮形式 #866 と同じ規約）。
+        let presets = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load().batch_rename_presets.unwrap_or_default())
+            .unwrap_or_default();
+
+        let outcome = ctx.dialog_service.show_batch_rename_dialog(
+            window,
+            items,
+            active_fs.clone(),
+            presets,
+            ctx.font,
+        );
+
+        // プリセットの保存はリネームの実行と独立に効く——保存してからリネーム自体を
+        // やめるのは普通の流れで、そこで登録が消えては保存した意味が無い。だから
+        // `plan` を見るより先に書き戻す。
+        if let Some(presets) = outcome.presets
+            && let Some(repo) = state.services.config_repository.as_ref()
+        {
+            let mut config = repo.load();
+            config.batch_rename_presets = Some(presets);
+            if let Err(e) = repo.save(&config) {
+                log::warn!("一括リネームのプリセットの保存に失敗: {e}");
+            }
+        }
+
+        let Some(plan) = outcome.plan else {
             LayoutController::restore_focus(state);
             return;
         };

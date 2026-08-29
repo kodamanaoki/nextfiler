@@ -346,6 +346,13 @@ pub struct AppConfig {
     /// この行は記憶する側に置く。設定ダイアログには出さない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_create_dir_enter_created: Option<bool>,
+    /// 一括リネームの名前付きプリセット（#1452）。`[[batch_rename_presets]]` の配列で、
+    /// **並び順がダイアログのドロップダウンの並び順**（＝保存した順）。
+    ///
+    /// セクションごと無い旧 config は「登録 0 件」として扱う（ドロップダウンが空になるだけ）。
+    /// 設定ダイアログには出さず、一括リネームダイアログで保存・削除したときだけ更新される。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_rename_presets: Option<Vec<BatchRenamePresetConfig>>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1397,6 +1404,80 @@ impl EditorMultiple {
     }
 }
 
+/// 一括リネームの名前付きプリセット 1 件（#1452）。`[[batch_rename_presets]]` の 1 要素。
+///
+/// ダイアログの入力一式（操作の選択と、その操作のパラメーター全部）をそのまま持つ。
+/// **操作ごとに別の型へ分けず 1 つの平らな構造体に入れる**——利用者が操作を切り替えながら
+/// 詰めた値はどれも「そのプリセットの中身」で、呼び出したときに全部戻るのが期待どおりだから
+/// である（置換のプリセットを呼んでから連番へ切り替えたときに連番欄が空になるのは驚きになる）。
+///
+/// **選択肢は enum ではなく文字列で持つ。** serde に enum を判定させると、綴りが 1 つ違う値や
+/// 将来消えた選択肢が 1 個あるだけで `AppConfig` 全体のデシリアライズが落ち、既定へ落ちた
+/// 設定が次の保存で原本を上書きする（#1446。`last_compress_format` と同じ理由）。読み替えと
+/// 既定へのフォールバックは、この値を実際に使う一括リネームダイアログ側が持つ——どの綴りが
+/// 有効かはダイアログの選択肢そのものなので、domain 側は文字列を預かるだけにする。
+///
+/// なお **#1487（パターンマークのプリセット）・#1451（保存可能フィルター）とは器を共有しない。**
+/// 3 者に共通するのは「名前」だけで、中身（この構造体 / パターン文字列＋スイッチ / 検索条件式）
+/// は互いに無関係である。1 つの配列へ混ぜると片方のスキーマ変更が他方の読み込みを巻き込む
+/// （上記 #1446 の面が広がる）。名前付き一覧の作法（空名は登録しない・同名は上書き・
+/// 並び順は保存順）だけは 3 者で揃うので、2 つ目の要求が来た時点でその作法を抽出する。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BatchRenamePresetConfig {
+    /// ドロップダウンに出す名前。空欄の登録は一覧に出さない（選べない項目になるため）。
+    pub name: Option<String>,
+    /// 操作の選択（`"replace"` / `"sequence"` / `"pad"` / `"case"`）。未設定・未知は置換扱い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// ルールを名前のどの範囲に当てるか（`"stem"` / `"full-name"`）。未設定・未知は `"stem"`
+    /// （＝拡張子を対象に含めない）扱い。全操作共通のチェックボックスに対応する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_scope: Option<String>,
+    /// 置換の検索文字列。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    /// 置換の置換文字列。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
+    /// 検索文字列の解釈（`"fixed"` / `"wildcard"` / `"regex"`）。未設定・未知は `"fixed"` 扱い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_mode: Option<String>,
+    /// 置換で大文字小文字を区別しないか。未設定は偽（＝区別する）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_case: Option<bool>,
+    /// 連番の接頭辞。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_prefix: Option<String>,
+    /// 連番の接尾辞。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_suffix: Option<String>,
+    /// 連番の開始値。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_start: Option<u64>,
+    /// 連番の増分。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_step: Option<u64>,
+    /// 連番のゼロ埋め桁数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_width: Option<u64>,
+    /// 桁揃えの幅をバッチ内の最大桁に自動追従させるか。未設定は真（＝自動）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_auto: Option<bool>,
+    /// 桁揃えの固定桁数（`pad_auto` が偽のときだけ使う）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_width: Option<u64>,
+    /// 桁揃えの対象（`"all"` / `"first"` / `"last"` / `"nth"`）。未設定・未知は `"all"` 扱い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_target: Option<String>,
+    /// `pad_target = "nth"` のときの n（**1 始まり**）。他の対象では使わない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_nth: Option<u64>,
+    /// 大文字小文字変換の種類（`"upper"` / `"lower"` / `"title"`）。未設定・未知は `"upper"` 扱い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_mode: Option<String>,
+}
+
 /// ユーザー定義外部コマンド 1 件の登録（#867）。`[[user_commands]]` の 1 要素。
 ///
 /// ビューアー（[`ViewerConfig`]）が「前置きの文字列 1 本」なのに対し、こちらは実行ファイルと
@@ -2222,6 +2303,81 @@ show_tree_view = true
                 "{value:?}: 全体フォールバック禁止"
             );
         }
+    }
+
+    /// 一括リネームのプリセット（#1452）が TOML を往復する。
+    #[test]
+    fn test_batch_rename_presets_roundtrip() {
+        let config = AppConfig {
+            batch_rename_presets: Some(vec![
+                BatchRenamePresetConfig {
+                    name: Some("写真の連番".to_string()),
+                    operation: Some("sequence".to_string()),
+                    seq_prefix: Some("photo_".to_string()),
+                    seq_start: Some(1),
+                    seq_width: Some(3),
+                    ..BatchRenamePresetConfig::default()
+                },
+                BatchRenamePresetConfig {
+                    name: Some("空白をアンダースコアへ".to_string()),
+                    operation: Some("replace".to_string()),
+                    search: Some(" ".to_string()),
+                    replace: Some("_".to_string()),
+                    extension_scope: Some("full-name".to_string()),
+                    ignore_case: Some(true),
+                    ..BatchRenamePresetConfig::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(
+            loaded.batch_rename_presets, config.batch_rename_presets,
+            "プリセットが TOML を往復しない"
+        );
+    }
+
+    /// 未設定は「登録 0 件」。手で書いた最小限の登録も**他のキーを巻き添えにせず**読める。
+    ///
+    /// 選択肢を `Option<String>` で持っている理由そのものの検証（#1446）。未知の綴りが
+    /// 1 つあるだけで `AppConfig` 全体が既定へ落ちると、次の保存で原本が消える。
+    #[test]
+    fn test_batch_rename_presets_tolerate_partial_and_unknown_entries() {
+        assert_eq!(
+            AppConfig::default().batch_rename_presets,
+            None,
+            "未設定は None（登録 0 件）"
+        );
+
+        let toml_str = r#"
+[[batch_rename_presets]]
+name = "名前だけ"
+
+[[batch_rename_presets]]
+name = "未知の綴り"
+operation = "teleport"
+search_mode = "fuzzy"
+pad_target = "middle"
+
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+"#;
+        let loaded: AppConfig = toml::from_str(toml_str).expect("未知の綴りでも解析できるべき");
+        let presets = loaded.batch_rename_presets.expect("登録が読めるべき");
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name.as_deref(), Some("名前だけ"));
+        // 書かれていない項目は None のまま（読み替え側が既定へ倒す）。
+        assert_eq!(presets[0].operation, None);
+        // 未知の綴りも文字列として素通しする（捨てるのも既定へ倒すのも読み替え側の仕事）。
+        assert_eq!(presets[1].operation.as_deref(), Some("teleport"));
+        assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
     }
 
     /// 圧縮レベル（#1454）も設定として TOML を往復する。

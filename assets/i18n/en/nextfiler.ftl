@@ -820,6 +820,11 @@ progress-operation-batch-rename = Renaming files...
 
 # Batch rename dialog (#935, parent #43)
 batch-rename-title = Batch Rename
+batch-rename-preset-label = Preset:
+batch-rename-preset-save = Save
+batch-rename-preset-delete = Delete
+batch-rename-preset-overwrite-confirm = A preset named "{ $name }" already exists. Overwrite it?
+batch-rename-preset-delete-confirm = Delete the preset "{ $name }"?
 batch-rename-op-label = Operation:
 batch-rename-op-replace = Replace
 batch-rename-op-sequence = Numbering

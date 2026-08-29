@@ -36,12 +36,15 @@ use windows::Win32::UI::Controls::{
     WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SW_HIDE, SW_SHOW, SendMessageW,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
+    CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWN,
+    EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
+    SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -51,6 +54,7 @@ use crate::application::batch_rename::{
     build_replace_rule,
 };
 use crate::domain::FileSystem;
+use crate::domain::config::BatchRenamePresetConfig;
 use crate::domain::file_system::NameEquivalence;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
@@ -63,6 +67,12 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 /// `panel_theme` と同じく Win32 の値を直接置く。
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BST_CHECKED: usize = 1;
+
+// 名前付きプリセット（#1452。全操作で常に表示）
+const ID_PRESET_LABEL: i32 = 90;
+const ID_PRESET_COMBO: i32 = 91;
+const ID_PRESET_SAVE: i32 = 92;
+const ID_PRESET_DELETE: i32 = 93;
 
 // 操作の選択（全操作で常に表示）
 const ID_OP_LABEL: i32 = 100;
@@ -200,9 +210,43 @@ const TOGGLE_IDS: &[i32] = &[
     ID_PAD_TARGET_NTH,
 ];
 
+/// 名前付きプリセットの行（#1452）。操作に依らず**常に表示する**ので、他の群（`REPLACE_IDS`
+/// 等）と違って出し分けには使わない。`ALL_CONTROL_IDS` への載せ忘れを
+/// `all_control_ids_cover_every_group` が見るためだけに置く（`LIST_CHROME_W` と同じ扱い）。
+#[cfg(test)]
+const PRESET_IDS: &[i32] = &[
+    ID_PRESET_LABEL,
+    ID_PRESET_COMBO,
+    ID_PRESET_SAVE,
+    ID_PRESET_DELETE,
+];
+
+/// 操作ラジオ群。プリセット呼出でどれか 1 つを選び直すときに、他を消すために使う
+/// （オートラジオが排他になるのは**利用者のクリック**に対してだけで、`BM_SETCHECK` を
+/// 送っただけでは前の選択が残る）。
+const OP_RADIO_IDS: &[i32] = &[ID_OP_REPLACE, ID_OP_SEQUENCE, ID_OP_PAD, ID_OP_CASE];
+
+/// 検索モードのラジオ群（#936）。用途は [`OP_RADIO_IDS`] と同じ。
+const MODE_RADIO_IDS: &[i32] = &[ID_MODE_FIXED, ID_MODE_WILDCARD, ID_MODE_REGEX];
+
+/// 大文字小文字変換のラジオ群（#938）。用途は [`OP_RADIO_IDS`] と同じ。
+const CASE_MODE_RADIO_IDS: &[i32] = &[ID_CASE_MODE_UPPER, ID_CASE_MODE_LOWER, ID_CASE_MODE_TITLE];
+
+/// 桁揃えの対象ラジオ群（#937）。用途は [`OP_RADIO_IDS`] と同じ。
+const PAD_TARGET_RADIO_IDS: &[i32] = &[
+    ID_PAD_TARGET_ALL,
+    ID_PAD_TARGET_FIRST,
+    ID_PAD_TARGET_LAST,
+    ID_PAD_TARGET_NTH,
+];
+
 /// フォント適用の対象。全コントロールをここに載せる（漏れるとその 1 個だけ
 /// システムフォントで描かれる）。
 const ALL_CONTROL_IDS: &[i32] = &[
+    ID_PRESET_LABEL,
+    ID_PRESET_COMBO,
+    ID_PRESET_SAVE,
+    ID_PRESET_DELETE,
     ID_OP_LABEL,
     ID_OP_REPLACE,
     ID_OP_SEQUENCE,
@@ -268,7 +312,10 @@ const LABEL_W: i32 = 104;
 const FIELD_X: i32 = MARGIN_H + LABEL_W + 8;
 const FIELD_W: i32 = DIALOG_CLIENT_WIDTH - FIELD_X - MARGIN_H;
 const ROW_H: i32 = 24;
-const OP_Y: i32 = 14;
+/// 名前付きプリセットの行（#1452）。**操作より上**に置く——プリセットは「これから何をするか」を
+/// 一手で決める行で、操作とパラメーターはその結果として埋まるためである。
+const PRESET_Y: i32 = 14;
+const OP_Y: i32 = PRESET_Y + 32;
 /// 操作ごとのパラメーター 1 行目。操作を跨いで同じ位置に重ねる。
 const ROW1_Y: i32 = OP_Y + 32;
 /// 操作ごとのパラメーター 2 行目。
@@ -290,6 +337,15 @@ const LIST_Y: i32 = CHECK_Y + 30;
 /// `Regular express` で切れて記憶子ごと消えた。文言を短く保ちつつ、余りは全て列幅へ配る。
 /// 収まりと重なりは `added_rows_fit_within_dialog_width` が検証する。
 const OP_RADIOS: [(i32, i32); 4] = [(0, 118), (122, 118), (244, 118), (366, 118)];
+/// プリセット行（#1452）: 名前のコンボ / 保存ボタン / 削除ボタン。
+///
+/// コンボに幅の過半を配るのは、ここに入るのが利用者が付けた任意の名前だからである
+/// （ボタンの文言は `Save` / `Delete` と「保存」「削除」しか入らず、100px あれば余る）。
+const PRESET_SLOTS: [(i32, i32); 3] = [(0, 264), (276, 100), (384, 100)];
+/// プリセットのコンボへ渡す高さ。COMBOBOX だけは `CreateWindowExW` の高さが
+/// **ドロップダウンを開いたときの高さ**として解釈される（閉じているときの高さはフォントが
+/// 決めるので [`ROW_H`] は効かない）。行 1 つぶん 20px として 8 件ぶんに枠を足した値。
+const PRESET_COMBO_DROP_H: i32 = ROW_H + 20 * 8;
 /// 検索モードのラジオ 3 個（#936）。
 const MODE_RADIOS: [(i32, i32); 3] = [(0, 140), (144, 160), (308, 136)];
 /// 大文字小文字変換のラジオ 3 個（#938）。文言が「すべて大文字」「タイトルケース」と長めなので、
@@ -394,7 +450,7 @@ fn op_control_ids(op: Operation) -> &'static [i32] {
 ///
 /// HWND やフォントを持たないため単体でテストでき、コントロールの読み取り
 /// （[`read_inputs`](DialogState::read_inputs)）とルールの組み立てを分離できる。
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct RuleInputs {
     op: Operation,
     search: String,
@@ -486,6 +542,245 @@ impl RuleInputs {
     }
 }
 
+// ---- 名前付きプリセット（#1452）----
+//
+// 設定へ書く選択肢は enum ではなく文字列で、読み替えと既定へのフォールバックはここが持つ
+// （[`BatchRenamePresetConfig`] の説明を参照）。**綴りは domain 側のドキュメントと対**なので、
+// 変えるときは両方を直すこと。網羅は `preset_config_keys_round_trip` が見る。
+
+/// 操作 ⇄ 設定キー。
+fn op_config_key(op: Operation) -> &'static str {
+    match op {
+        Operation::Replace => "replace",
+        Operation::Sequence => "sequence",
+        Operation::Pad => "pad",
+        Operation::Case => "case",
+    }
+}
+
+/// 設定キー ⇄ 操作。未知の綴りは `None`（呼び出し側が既定へ落とす）。
+fn op_from_config_key(key: &str) -> Option<Operation> {
+    ALL_OPERATIONS
+        .into_iter()
+        .find(|&op| op_config_key(op) == key)
+}
+
+/// 検索モード ⇄ 設定キー（#936）。
+fn search_mode_config_key(mode: SearchMode) -> &'static str {
+    match mode {
+        SearchMode::Fixed => "fixed",
+        SearchMode::Wildcard => "wildcard",
+        SearchMode::Regex => "regex",
+    }
+}
+
+fn search_mode_from_config_key(key: &str) -> Option<SearchMode> {
+    ALL_SEARCH_MODES
+        .into_iter()
+        .find(|&m| search_mode_config_key(m) == key)
+}
+
+/// 大文字小文字変換の種類 ⇄ 設定キー（#938）。
+fn case_mode_config_key(mode: CaseMode) -> &'static str {
+    match mode {
+        CaseMode::Upper => "upper",
+        CaseMode::Lower => "lower",
+        CaseMode::Title => "title",
+    }
+}
+
+fn case_mode_from_config_key(key: &str) -> Option<CaseMode> {
+    ALL_CASE_MODES
+        .into_iter()
+        .find(|&m| case_mode_config_key(m) == key)
+}
+
+/// 桁揃えの対象 ⇄ 設定キー（#937）。
+///
+/// [`NumberTarget::Nth`] だけは値を伴うが、**キーには載せず別のフィールド（`pad_nth`）へ出す**。
+/// `"nth:3"` のような合成キーにすると、n を読み違えたときに対象ごと未知の綴りへ落ちてしまい、
+/// 「対象は n 番目のままで n だけ既定に戻る」という穏当な復元ができない。
+fn pad_target_config_key(target: NumberTarget) -> &'static str {
+    match target {
+        NumberTarget::All => "all",
+        NumberTarget::First => "first",
+        NumberTarget::Last => "last",
+        NumberTarget::Nth(_) => "nth",
+    }
+}
+
+/// 設定キーと n から桁揃えの対象を組み立てる。`nth` は `"nth"` のときだけ使う。
+fn pad_target_from_config_key(key: &str, nth: u64) -> Option<NumberTarget> {
+    match key {
+        "all" => Some(NumberTarget::All),
+        "first" => Some(NumberTarget::First),
+        "last" => Some(NumberTarget::Last),
+        "nth" => Some(NumberTarget::Nth(nth.clamp(1, MAX_NTH) as usize)),
+        _ => None,
+    }
+}
+
+/// 拡張子の扱い ⇄ 設定キー。
+fn scope_config_key(scope: ExtensionScope) -> &'static str {
+    match scope {
+        ExtensionScope::Stem => "stem",
+        ExtensionScope::FullName => "full-name",
+    }
+}
+
+fn scope_from_config_key(key: &str) -> Option<ExtensionScope> {
+    ALL_SCOPES.into_iter().find(|&s| scope_config_key(s) == key)
+}
+
+/// 設定キーの網羅テストと、未知の綴りの検索に使う全バリアント。
+const ALL_SEARCH_MODES: [SearchMode; 3] =
+    [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex];
+const ALL_CASE_MODES: [CaseMode; 3] = [CaseMode::Upper, CaseMode::Lower, CaseMode::Title];
+const ALL_SCOPES: [ExtensionScope; 2] = [ExtensionScope::Stem, ExtensionScope::FullName];
+/// [`NumberTarget::Nth`] の代表値は 1（キーだけを見るので n は何でもよい）。
+/// 逆引き（[`pad_target_from_config_key`]）は n を伴うので探索に使えず、網羅テスト専用。
+#[cfg(test)]
+const ALL_PAD_TARGETS: [NumberTarget; 4] = [
+    NumberTarget::All,
+    NumberTarget::First,
+    NumberTarget::Last,
+    NumberTarget::Nth(1),
+];
+
+/// プリセット名を正規化する。前後の空白を落とすだけで、**大文字小文字は区別する**
+/// （利用者が付けた表示名なので、`Photos` と `photos` を同じ名前とは決めない）。
+fn normalize_preset_name(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+/// 名前が完全一致する登録の位置。
+fn find_preset(presets: &[BatchRenamePresetConfig], name: &str) -> Option<usize> {
+    presets.iter().position(|p| p.name.as_deref() == Some(name))
+}
+
+/// 設定から読んだ一覧を、ドロップダウンに出せる形へ整える。
+///
+/// 名前の無い（または空白だけの）登録は落とす——選べない項目になるため。同名が複数ある
+/// 設定（手で書けば作れる）は先勝ちで 1 件に畳む——同じ名前が 2 行並ぶと、消したつもりの
+/// 登録が残る。**整えた結果を設定へ書き戻すのは、利用者が保存・削除したときだけ**で、
+/// ダイアログを開いただけでは原本に触らない。
+fn sanitize_presets(presets: Vec<BatchRenamePresetConfig>) -> Vec<BatchRenamePresetConfig> {
+    let mut out: Vec<BatchRenamePresetConfig> = Vec::new();
+    for mut p in presets {
+        let name = normalize_preset_name(p.name.as_deref().unwrap_or(""));
+        if name.is_empty() || find_preset(&out, &name).is_some() {
+            continue;
+        }
+        p.name = Some(name);
+        out.push(p);
+    }
+    out
+}
+
+/// 名前の欄の内容から「保存」「削除」を押せるかを決める。戻り値は `(保存, 削除)`。
+///
+/// 保存は名前が要る——空欄で登録すると、一覧に出せない（＝二度と呼び出せない）ものが増える。
+/// 削除は**その名前の登録が実在するときだけ**——打ちかけの名前で押せてしまうと、何が消えるのか
+/// 押す前に分からない。
+///
+/// HWND を持たないのは、この 2 つが docs に書いた仕様そのものだからである。コントロールの
+/// 有効/無効として直に書くと、述語が反転しても実機を触るまで誰も気づかない。
+fn preset_button_states(presets: &[BatchRenamePresetConfig], raw_name: &str) -> (bool, bool) {
+    let name = normalize_preset_name(raw_name);
+    (!name.is_empty(), find_preset(presets, &name).is_some())
+}
+
+/// プリセットを登録する。同名があれば**その位置のまま**中身だけ差し替える
+/// （並び順＝保存順なので、上書きで末尾へ飛ばさない）。
+fn upsert_preset(presets: &mut Vec<BatchRenamePresetConfig>, preset: BatchRenamePresetConfig) {
+    match preset.name.as_deref().and_then(|n| find_preset(presets, n)) {
+        Some(i) => presets[i] = preset,
+        None => presets.push(preset),
+    }
+}
+
+impl RuleInputs {
+    /// 現在の入力一式を、設定へ書ける形（[`BatchRenamePresetConfig`]）にする。
+    ///
+    /// **操作に関係するフィールドだけを書き出すのではなく全部書く。** 利用者が操作を切り替え
+    /// ながら詰めた値はどれもそのプリセットの中身で、呼び出したときに全部戻るのが期待どおり
+    /// だからである（詳細は [`BatchRenamePresetConfig`]）。
+    fn to_preset(&self, name: &str, scope: ExtensionScope) -> BatchRenamePresetConfig {
+        // **`self` を分解して受ける。** `self.foo` で引く形だと、[`RuleInputs`] に欄を足しても
+        // ここは黙って通り、その欄だけプリセットに乗らない（保存はできたように見えるのに
+        // 呼び出すと戻らない）。分解しておけばビルドが落ちて気づく。
+        let RuleInputs {
+            op,
+            search,
+            replace,
+            mode,
+            ignore_case,
+            seq_prefix,
+            seq_suffix,
+            seq_start,
+            seq_step,
+            seq_width,
+            pad_auto,
+            pad_width,
+            pad_target,
+            case_mode,
+        } = self;
+        BatchRenamePresetConfig {
+            name: Some(name.to_string()),
+            operation: Some(op_config_key(*op).to_string()),
+            extension_scope: Some(scope_config_key(scope).to_string()),
+            search: Some(search.clone()),
+            replace: Some(replace.clone()),
+            search_mode: Some(search_mode_config_key(*mode).to_string()),
+            ignore_case: Some(*ignore_case),
+            seq_prefix: Some(seq_prefix.clone()),
+            seq_suffix: Some(seq_suffix.clone()),
+            seq_start: Some(*seq_start),
+            seq_step: Some(*seq_step),
+            seq_width: Some(*seq_width as u64),
+            pad_auto: Some(*pad_auto),
+            pad_width: Some(*pad_width as u64),
+            pad_target: Some(pad_target_config_key(*pad_target).to_string()),
+            pad_nth: Some(pad_nth_value(*pad_target)),
+            case_mode: Some(case_mode_config_key(*case_mode).to_string()),
+        }
+    }
+
+    /// 設定から入力一式を復元する。欠けた項目・未知の綴りは**その項目だけ**既定へ落とす。
+    ///
+    /// 数値はコントロールの上限（[`MAX_SEQ_VALUE`] 等）で丸める。設定は手で書けるので、
+    /// 復元した値がコントロールから読み直せる範囲を外れていると、プレビューと保存した値が
+    /// 食い違う。
+    fn from_preset(preset: &BatchRenamePresetConfig) -> (Self, ExtensionScope) {
+        let d = RuleInputs::default();
+        let key = |v: &Option<String>| v.clone().unwrap_or_default();
+        let bounded = |v: Option<u64>, default: u64, max: u64| v.unwrap_or(default).min(max);
+        let inputs = RuleInputs {
+            op: op_from_config_key(&key(&preset.operation)).unwrap_or(d.op),
+            search: preset.search.clone().unwrap_or(d.search),
+            replace: preset.replace.clone().unwrap_or(d.replace),
+            mode: search_mode_from_config_key(&key(&preset.search_mode)).unwrap_or(d.mode),
+            ignore_case: preset.ignore_case.unwrap_or(d.ignore_case),
+            seq_prefix: preset.seq_prefix.clone().unwrap_or(d.seq_prefix),
+            seq_suffix: preset.seq_suffix.clone().unwrap_or(d.seq_suffix),
+            seq_start: bounded(preset.seq_start, d.seq_start, MAX_SEQ_VALUE),
+            seq_step: bounded(preset.seq_step, d.seq_step, MAX_SEQ_VALUE),
+            seq_width: bounded(preset.seq_width, d.seq_width as u64, MAX_DIGIT_WIDTH) as usize,
+            pad_auto: preset.pad_auto.unwrap_or(d.pad_auto),
+            pad_width: bounded(preset.pad_width, d.pad_width as u64, MAX_DIGIT_WIDTH) as usize,
+            pad_target: pad_target_from_config_key(
+                &key(&preset.pad_target),
+                preset.pad_nth.unwrap_or(DEFAULT_NTH),
+            )
+            .unwrap_or(d.pad_target),
+            case_mode: case_mode_from_config_key(&key(&preset.case_mode)).unwrap_or(d.case_mode),
+        };
+        let scope =
+            scope_from_config_key(&key(&preset.extension_scope)).unwrap_or(ExtensionScope::Stem);
+        (inputs, scope)
+    }
+}
+
 /// エディットコントロールの現在のテキストを取得する。
 fn edit_text(window: HWND, ctrl_id: i32) -> String {
     unsafe {
@@ -568,6 +863,94 @@ fn show_controls(window: HWND, ids: &[i32], visible: bool) {
                 let _ = ShowWindow(ctrl, cmd);
             }
         }
+    }
+}
+
+/// ラジオ群のうち 1 つだけを選択状態にする。
+///
+/// **`BM_SETCHECK` は排他にならない**——オートラジオが他を消すのは利用者のクリックに対して
+/// だけなので、群の全員へ明示的に送る。プリセット呼出のように「操作ごと切り替える」経路で
+/// これを怠ると、前の選択が消えずにラジオが 2 つ点いたまま残る。
+fn select_radio(window: HWND, ids: &[i32], selected: i32) {
+    for &ctrl_id in ids {
+        set_checked(window, ctrl_id, ctrl_id == selected);
+    }
+}
+
+/// プリセットのコンボの候補を作り直す。
+///
+/// **`CB_RESETCONTENT` はリストだけでなく編集欄も空にする。** 呼び出し側は必ず名前を
+/// 書き戻すこと（`CB_SETCURSEL` か [`set_control_text`]）——これを契約にしておかないと、
+/// 「打鍵の途中で候補だけ作り直す」呼び出しを足したときに、そこで初めて名前が消える。
+///
+/// 候補の並びは `presets` の並びそのもので、[`preset_combo_selection`] が返す index を
+/// `presets` へ直に引ける前提を作る。名前が空の登録が混ざるとこの 1:1 が崩れる（1 件飛ばした
+/// 時点で別のプリセットを呼び出す）が、そこへ入るのは [`sanitize_presets`] と
+/// [`upsert_preset`] を通ったものだけなので、飛ばす分岐は置かず `debug_assert!` で縛る。
+fn fill_preset_combo(window: HWND, presets: &[BatchRenamePresetConfig]) {
+    unsafe {
+        let Ok(combo) = GetDlgItem(Some(window), ID_PRESET_COMBO) else {
+            return;
+        };
+        SendMessageW(combo, CB_RESETCONTENT, None, None);
+        for preset in presets {
+            debug_assert!(
+                preset.name.as_deref().is_some_and(|n| !n.is_empty()),
+                "名前の無いプリセットが一覧に入っている（sanitize_presets を通していない）"
+            );
+            let name = preset.name.as_deref().unwrap_or_default();
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+    }
+}
+
+/// プリセットのコンボで選ばれている候補の位置。未選択（`CB_ERR`）は `None`。
+fn preset_combo_selection(window: HWND) -> Option<usize> {
+    unsafe {
+        let combo = GetDlgItem(Some(window), ID_PRESET_COMBO).ok()?;
+        let sel = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+        (sel >= 0).then_some(sel as usize)
+    }
+}
+
+/// プリセットのコンボの候補選択を、名前の一致で合わせ直す。一致が無ければ選択を外す。
+fn set_preset_combo_selection(window: HWND, index: Option<usize>) {
+    unsafe {
+        if let Ok(combo) = GetDlgItem(Some(window), ID_PRESET_COMBO) {
+            // `CB_SETCURSEL` に `usize::MAX`（= `-1` の符号なし表現）を渡すと選択が外れる。
+            let wparam = index.unwrap_or(usize::MAX);
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(wparam)), Some(LPARAM(0)));
+        }
+    }
+}
+
+/// 指定 ID のコントロール**か、その子孫**がキーボードフォーカスを持っているか。
+///
+/// **`GetFocus() == GetDlgItem(window, ctrl_id)` では COMBOBOX を判定できない。**
+/// `CBS_DROPDOWN` のコンボは `WM_SETFOCUS` を内側の EDIT（コンボが自分で作る子窓）へ渡すので、
+/// `GetFocus()` がコンボ自身の HWND を返すことは無い。等値で書いた最初の実装は実機で
+/// **1 度も真にならず**、名前の欄で押した Enter がそのまま一括リネームを実行していた
+/// （実測: `GetFocus()` は `cls=Edit` / コンボの子 id 1001 を返す）。親を辿って判定する。
+fn is_focus_within(window: HWND, ctrl_id: i32) -> bool {
+    unsafe {
+        let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) else {
+            return false;
+        };
+        let mut cur = GetFocus();
+        while !cur.0.is_null() {
+            if cur == ctrl {
+                return true;
+            }
+            // 最上位まで辿れば `GetParent` が失敗する（＝ここで終わる）。
+            cur = GetParent(cur).unwrap_or_default();
+        }
+        false
     }
 }
 
@@ -774,6 +1157,14 @@ struct DialogState {
     plan: RenamePlan,
     /// OK で確定したプラン。キャンセル時は `None` のまま。
     result: Option<RenamePlan>,
+    /// 名前付きプリセットの一覧（#1452）。ドロップダウンの並び順そのもので、
+    /// [`sanitize_presets`] を通した後の形。
+    presets: Vec<BatchRenamePresetConfig>,
+    /// [`presets`](Self::presets) を利用者が変えたか（保存・削除した）。
+    ///
+    /// **プランと独立に返す**——プリセットを保存してからリネームをキャンセルするのは普通の
+    /// 流れで、そこで登録が消えては保存した意味が無い。
+    presets_dirty: bool,
     h_font: HFONT,
     dpi: u32,
 }
@@ -860,6 +1251,52 @@ impl DialogState {
                 .build()?;
             Ok(())
         };
+
+        // ---- 名前付きプリセット（常時表示。#1452） ----
+        label(
+            &crate::fl!("batch-rename-preset-label"),
+            MARGIN_H,
+            PRESET_Y,
+            LABEL_W,
+            ID_PRESET_LABEL,
+        )?;
+        // `CBS_DROPDOWN`（編集可能）にするのは、**選ぶ欄と名前を付ける欄が同じ 1 つ**だから。
+        // 候補から選べば呼び出し、打てば新しい名前になる。別の入力ダイアログを重ねると、
+        // モーダルの上にモーダルが乗って「保存したのはどの状態か」が見えなくなる。
+        //
+        // COMBOBOX の高さは**ドロップダウンを開いたときの高さ**として解釈される
+        // （`file_operation_dialog` と同じ。閉じているときの高さはフォントが決める）。
+        ControlBuilder::new(window, dpi)
+            .class(w!("COMBOBOX"))
+            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWN as u32))
+            .rect(
+                FIELD_X + PRESET_SLOTS[0].0,
+                PRESET_Y,
+                PRESET_SLOTS[0].1,
+                PRESET_COMBO_DROP_H,
+            )
+            .id(ID_PRESET_COMBO)
+            .build()?;
+        let preset_button = |text: &str, slot: (i32, i32), ctrl_id: i32| -> anyhow::Result<()> {
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(text)
+                .style(WS_CHILD | WS_VISIBLE)
+                .rect(FIELD_X + slot.0, PRESET_Y, slot.1, ROW_H)
+                .id(ctrl_id)
+                .build()?;
+            Ok(())
+        };
+        preset_button(
+            &crate::fl!("batch-rename-preset-save"),
+            PRESET_SLOTS[1],
+            ID_PRESET_SAVE,
+        )?;
+        preset_button(
+            &crate::fl!("batch-rename-preset-delete"),
+            PRESET_SLOTS[2],
+            ID_PRESET_DELETE,
+        )?;
 
         // ---- 操作の選択（常時表示） ----
         label(
@@ -1203,6 +1640,162 @@ impl DialogState {
         };
     }
 
+    /// [`RuleInputs`] と [`scope`](Self::scope) を全コントロールへ書き戻す
+    /// （[`read_inputs`](Self::read_inputs) の逆）。プリセット呼出でのみ使う。
+    ///
+    /// **[`read_inputs`](Self::read_inputs) が読む全ての欄をここでも書く。** 片方だけに欄が
+    /// 増えると、その欄はプリセットに保存はされるのに呼び出しても戻らない
+    /// （[`RuleInputs`] を分解して受けることでビルドが落ちるようにしてある）。
+    ///
+    /// EDIT への `SetWindowTextW` は `EN_CHANGE` を**同期で**親へ投げるが、ここへ来る時点で
+    /// `dialog_wnd_proc` が状態を借りているため、その通知は `try_borrow_mut` に弾かれて何も
+    /// しない。だからプレビューは欄ごとに走らず、呼び出し元
+    /// （[`apply_preset`](Self::apply_preset)）が最後に 1 回取り直す。仮にこの前提が崩れても
+    /// 余計な再計算が挟まるだけで、最後の 1 回が正しい状態に落ち着く。
+    fn write_inputs(&self, window: HWND) {
+        // [`to_preset`](RuleInputs::to_preset) と同じ理由で分解して受ける
+        // （欄を足したらビルドが落ち、書き戻しの追加を忘れられないようにする）。
+        let RuleInputs {
+            op,
+            search,
+            replace,
+            mode,
+            ignore_case,
+            seq_prefix,
+            seq_suffix,
+            seq_start,
+            seq_step,
+            seq_width,
+            pad_auto,
+            pad_width,
+            pad_target,
+            case_mode,
+        } = &self.inputs;
+        select_radio(window, OP_RADIO_IDS, op_ctrl_id(*op));
+        set_control_text(window, ID_SEARCH_EDIT, search);
+        set_control_text(window, ID_REPLACE_EDIT, replace);
+        select_radio(window, MODE_RADIO_IDS, mode_ctrl_id(*mode));
+        set_checked(window, ID_CASE_CHECK, *ignore_case);
+        set_control_text(window, ID_SEQ_PREFIX_EDIT, seq_prefix);
+        set_control_text(window, ID_SEQ_SUFFIX_EDIT, seq_suffix);
+        set_control_text(window, ID_SEQ_START_EDIT, &seq_start.to_string());
+        set_control_text(window, ID_SEQ_STEP_EDIT, &seq_step.to_string());
+        set_control_text(window, ID_SEQ_WIDTH_EDIT, &seq_width.to_string());
+        set_checked(window, ID_PAD_AUTO_CHECK, *pad_auto);
+        set_control_text(window, ID_PAD_WIDTH_EDIT, &pad_width.to_string());
+        select_radio(
+            window,
+            PAD_TARGET_RADIO_IDS,
+            pad_target_ctrl_id(*pad_target),
+        );
+        set_control_text(
+            window,
+            ID_PAD_NTH_EDIT,
+            &pad_nth_value(*pad_target).to_string(),
+        );
+        select_radio(window, CASE_MODE_RADIO_IDS, case_mode_ctrl_id(*case_mode));
+        set_checked(window, ID_EXT_CHECK, self.scope == ExtensionScope::FullName);
+    }
+
+    /// コンボで選ばれたプリセットを全コントロールへ流し込み、プレビューを取り直す。
+    fn apply_preset(&mut self, window: HWND, index: usize) {
+        let Some(preset) = self.presets.get(index) else {
+            return;
+        };
+        // ボタンの有効/無効は**その登録の名前から直に**決める。コンボの編集欄を読み直すと、
+        // `CBN_SELCHANGE` が届く時点で編集欄が更新済みかを Win32 が保証しないぶん古い名前を
+        // 引きうる（呼び出したばかりの登録なのに「削除」が押せない）。名前の欄そのものは
+        // コンボが自分で更新するので、こちらからは書かない——ドロップダウンが開いている間に
+        // 届く通知（`CBN_SELENDOK`）でも同じ経路を通るため、開いている最中に編集欄へ書かない。
+        let name = preset.name.clone().unwrap_or_default();
+        let (inputs, scope) = RuleInputs::from_preset(preset);
+        self.inputs = inputs;
+        self.scope = scope;
+        self.write_inputs(window);
+        // 復元した値でプレビューを取り直す。`refresh_preview` はコントロールを読み直すので、
+        // `write_inputs` で書いた値がそのまま読み戻る（＝丸めの後の値で揃う）。
+        self.refresh_preview(window);
+        self.apply_preset_button_states(window, &name);
+    }
+
+    /// 「保存」。コンボの編集欄の名前で、いまの入力一式を登録する。
+    ///
+    /// 同名があるときは上書き確認を出す——プリセットは手で詰め直すのに手間が掛かるもので、
+    /// 名前が偶然ぶつかっただけで黙って消えると取り返しがつかない。
+    fn on_preset_save(&mut self, window: HWND) {
+        let name = normalize_preset_name(&edit_text(window, ID_PRESET_COMBO));
+        if name.is_empty() {
+            return;
+        }
+        if find_preset(&self.presets, &name).is_some()
+            && !DialogHelper::confirm_yes_no(
+                window,
+                &crate::fl!("batch-rename-title"),
+                &crate::fl!(
+                    "batch-rename-preset-overwrite-confirm",
+                    name = name.as_str()
+                ),
+            )
+        {
+            return;
+        }
+        // 保存するのは**コントロールの現在値**。`self.inputs` は直近の `refresh_preview` で
+        // 更新済みだが、それに頼ると「読み取りが走らない経路が増えたら古い値を保存する」形に
+        // なるので、ここで必ず読み直す。
+        self.read_inputs(window);
+        upsert_preset(&mut self.presets, self.inputs.to_preset(&name, self.scope));
+        self.presets_dirty = true;
+        fill_preset_combo(window, &self.presets);
+        set_preset_combo_selection(window, find_preset(&self.presets, &name));
+        self.refresh_preset_buttons(window);
+    }
+
+    /// 「削除」。コンボの編集欄の名前と完全一致する登録を消す。
+    fn on_preset_delete(&mut self, window: HWND) {
+        let name = normalize_preset_name(&edit_text(window, ID_PRESET_COMBO));
+        let Some(index) = find_preset(&self.presets, &name) else {
+            return;
+        };
+        if !DialogHelper::confirm_yes_no(
+            window,
+            &crate::fl!("batch-rename-title"),
+            &crate::fl!("batch-rename-preset-delete-confirm", name = name.as_str()),
+        ) {
+            return;
+        }
+        self.presets.remove(index);
+        self.presets_dirty = true;
+        fill_preset_combo(window, &self.presets);
+        // 消した名前は候補に無いので選択を外す。編集欄の文字はそのまま残す——同じ名前で
+        // 付け直したいときに打ち直さずに済む。
+        set_preset_combo_selection(window, None);
+        set_control_text(window, ID_PRESET_COMBO, &name);
+        self.refresh_preset_buttons(window);
+    }
+
+    /// 「保存」「削除」の有効/無効を、コンボの編集欄の名前から決める。
+    fn refresh_preset_buttons(&self, window: HWND) {
+        let name = edit_text(window, ID_PRESET_COMBO);
+        self.apply_preset_button_states(window, &name);
+    }
+
+    /// 与えた名前で「保存」「削除」の有効/無効を決める（判定は [`preset_button_states`]）。
+    ///
+    /// `EnableWindow(FALSE)` は対象がフォーカスを持っているとフォーカスを NULL にするので、
+    /// 「押した直後にそのボタンを無効化する」形は原理的にキーボードを殺しうる。**が、この 2 つの
+    /// ボタンについては実機で起きない**——無効化へ至る経路は「保存」「削除」（どちらも直前に
+    /// 確認の `MessageBox` を出す）と名前の打鍵の 3 つで、前者では MessageBox が閉じるときに
+    /// 所有者へフォーカスを返すため押した時点のボタンは既にフォーカスを持たず（実測: 削除直後の
+    /// `GetFocus()` はダイアログ窓自身）、後者ではフォーカスは名前の欄にある。
+    ///
+    /// 先に逃がす分岐を書いてみたが、上記のとおり**どの経路からも通らなかった**ので置いていない
+    /// ——通らないコードは、次に読む人へ「ここは守られている」という嘘の安心を与える。
+    fn apply_preset_button_states(&self, window: HWND, name: &str) {
+        let (can_save, can_delete) = preset_button_states(&self.presets, name);
+        enable_control(window, ID_PRESET_SAVE, can_save);
+        enable_control(window, ID_PRESET_DELETE, can_delete);
+    }
+
     /// 選択中の操作に応じてパラメーター行を出し分け、意味を持たない欄を無効化する。
     ///
     /// `ShowWindow` と文言差し替えは操作が変わったときだけ行う（入力 1 文字ごとに走る
@@ -1370,7 +1963,9 @@ impl DialogHandler for DialogState {
             log::error!("BatchRenameDialog: failed to create controls: {}", e);
             return LRESULT(-1);
         }
+        fill_preset_combo(window, &self.presets);
         self.refresh_preview(window);
+        self.refresh_preset_buttons(window);
         unsafe {
             if let Ok(edit) = GetDlgItem(Some(window), ID_SEARCH_EDIT) {
                 let _ = SetFocus(Some(edit));
@@ -1386,7 +1981,27 @@ impl DialogHandler for DialogState {
             v if TOGGLE_IDS.contains(&v) => {
                 self.refresh_preview(window);
             }
+            ID_PRESET_SAVE => {
+                self.on_preset_save(window);
+            }
+            ID_PRESET_DELETE => {
+                self.on_preset_delete(window);
+            }
             id::ID_OK => {
+                // 名前の欄で押した Enter は「保存」にする（#1452）。
+                //
+                // このダイアログは実ダイアログではないので `DM_GETDEFID` に答えられず、
+                // `IsDialogMessageW` は VK_RETURN を無条件で `WM_COMMAND(IDOK)` へ落とす
+                // （下の「既定ボタンが無効でも届きうる」と同じ経路）。畳まないと、
+                // **プリセット名を打って保存のつもりで押した Enter で一括リネームが走る。**
+                // Undo できるとはいえ、保存の打鍵で破壊的操作が起きるのは驚きである。
+                //
+                // 判定に [`is_focus_within`] を使うのは必須。コンボはフォーカスを内側の EDIT へ
+                // 渡すので、等値で書くとこの分岐は**実機で 1 度も通らない**（実測済み）。
+                if is_focus_within(window, ID_PRESET_COMBO) {
+                    self.on_preset_save(window);
+                    return LRESULT(0);
+                }
                 // Enter キーは既定ボタンが無効でも WM_COMMAND(IDOK) を届けうるため、
                 // 実行可否をここで必ず再確認する。
                 if self.can_execute() {
@@ -1418,6 +2033,38 @@ impl DialogHandler for DialogState {
                 self.refresh_preview(window);
                 return Some(LRESULT(0));
             }
+            // プリセットのコンボ（#1452）。**通知コードで分けてここで畳む**——`on_command` は
+            // 通知コードを落として id だけを渡すので、そちらへ流すと候補の選択と名前の打鍵が
+            // 同じ 1 つのイベントに見える。
+            if ctrl_id == ID_PRESET_COMBO {
+                match notify {
+                    // 候補を選んだ: そのプリセットを呼び出す。
+                    //
+                    // **`CBN_SELCHANGE` だけでは足りない。** これは選択が「変わった」ときにしか
+                    // 飛ばないので、呼び出した後に欄を手でいじってから同じ項目を選び直す
+                    // ——つまり「元に戻したい」という一番自然な操作——で何も起きない。
+                    // 利用者からは、名前は出ているのに戻らないようにしか見えない。
+                    // 選択の確定そのものを表す `CBN_SELENDOK` も同じ経路へ通す。両方届いても
+                    // [`apply_preset`](DialogState::apply_preset) は同じ値を書くだけなので
+                    // 二重に効いても結果は変わらない。**取り消し（Esc）で飛ぶ
+                    // `CBN_SELENDCANCEL` / `CBN_CLOSEUP` は拾わない**——そちらで拾うと、
+                    // 選ぶのをやめただけで編集中の値が消える。
+                    CBN_SELCHANGE | CBN_SELENDOK => {
+                        if let Some(index) = preset_combo_selection(window) {
+                            self.apply_preset(window, index);
+                        } else {
+                            self.refresh_preset_buttons(window);
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    // 名前を打った: 呼び出しはせず、ボタンの有効/無効だけ追随させる。
+                    CBN_EDITCHANGE => {
+                        self.refresh_preset_buttons(window);
+                        return Some(LRESULT(0));
+                    }
+                    _ => {}
+                }
+            }
             return None;
         }
         if message == WM_NOTIFY {
@@ -1435,6 +2082,20 @@ impl DialogHandler for DialogState {
     }
 }
 
+/// 一括リネームダイアログの結末。
+///
+/// **プランとプリセットは独立に返す。** プリセットを保存してからリネーム自体はキャンセルする
+/// のは普通の流れなので、`plan` が `None` でも `presets` は返る（#1452）。設定への書き出しは
+/// 呼び出し側が行う——ダイアログに `ConfigStore` を持たせない（I/O を UI の内側へ入れない）。
+#[derive(Default)]
+pub struct BatchRenameDialogOutcome {
+    /// 実行が選ばれたときのプラン。キャンセルなら `None`。
+    pub plan: Option<RenamePlan>,
+    /// プリセットの一覧。**利用者が保存・削除したときだけ** `Some`（＝保存すべき新しい一覧）。
+    /// 触っていなければ `None` で、呼び出し側は設定に手を付けない。
+    pub presets: Option<Vec<BatchRenamePresetConfig>>,
+}
+
 pub struct BatchRenameDialog;
 
 impl BatchRenameDialog {
@@ -1442,15 +2103,16 @@ impl BatchRenameDialog {
     ///
     /// `items` は `(パス, 表示名)` の列で、`FileOperationController::get_selected_items` の
     /// 戻り値をそのまま渡せる。一覧の表示順で並んでいるため、連番はこの順で採番される。
-    /// `fs` は既存ファイル衝突の判定に使う。
+    /// `fs` は既存ファイル衝突の判定に使う。`presets` は設定から読んだ名前付きプリセット（#1452）。
     pub fn show(
         parent: HWND,
         items: Vec<(PathBuf, String)>,
         fs: Arc<dyn FileSystem>,
+        presets: Vec<BatchRenamePresetConfig>,
         h_font: HFONT,
-    ) -> Option<RenamePlan> {
+    ) -> BatchRenameDialogOutcome {
         if items.is_empty() {
-            return None;
+            return BatchRenameDialogOutcome::default();
         }
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -1471,6 +2133,8 @@ impl BatchRenameDialog {
             pattern_error: None,
             plan: RenamePlan::default(),
             result: None,
+            presets: sanitize_presets(presets),
+            presets_dirty: false,
             h_font,
             dpi,
         }));
@@ -1498,7 +2162,10 @@ impl BatchRenameDialog {
                 let state = unsafe { Rc::from_raw(state_ptr) };
                 {
                     let mut st = state.borrow_mut();
-                    st.result.take()
+                    BatchRenameDialogOutcome {
+                        plan: st.result.take(),
+                        presets: st.presets_dirty.then(|| std::mem::take(&mut st.presets)),
+                    }
                 }
             }
             Err(e) => {
@@ -1506,7 +2173,7 @@ impl BatchRenameDialog {
                 unsafe {
                     let _ = Rc::from_raw(state_ptr);
                 }
-                None
+                BatchRenameDialogOutcome::default()
             }
         }
     }
@@ -1532,6 +2199,14 @@ mod tests {
             .iter()
             .map(|n| (PathBuf::from(format!("C:\\d\\{n}")), n.to_string()))
             .collect()
+    }
+
+    /// 名前だけを持つプリセット（一覧の並び・同名判定を見るテスト用）。
+    fn preset_named(name: &str) -> BatchRenamePresetConfig {
+        BatchRenamePresetConfig {
+            name: Some(name.to_string()),
+            ..BatchRenamePresetConfig::default()
+        }
     }
 
     /// 状態表示は全バリアントを網羅し、未対応で空文字になる列を作らない。
@@ -1655,7 +2330,8 @@ mod tests {
     /// 通過した状態で英語の `Regular expression(&E)` が切れていた（#936）。
     #[test]
     fn added_rows_fit_within_dialog_width() {
-        let rows: [&[(i32, i32)]; 8] = [
+        let rows: [&[(i32, i32)]; 9] = [
+            &PRESET_SLOTS,
             &OP_RADIOS,
             &MODE_RADIOS,
             &CASE_MODE_RADIOS,
@@ -1765,11 +2441,56 @@ mod tests {
             .chain(CASE_IDS)
             .chain(TOGGLE_IDS)
             .chain(EDIT_IDS)
+            .chain(PRESET_IDS)
+            .chain(OP_RADIO_IDS)
+            .chain(MODE_RADIO_IDS)
+            .chain(CASE_MODE_RADIO_IDS)
+            .chain(PAD_TARGET_RADIO_IDS)
         {
             assert!(
                 ALL_CONTROL_IDS.contains(id_val),
                 "{id_val} が ALL_CONTROL_IDS に無い"
             );
+        }
+    }
+
+    /// ラジオ群の一覧が、`*_ctrl_id` の写像とちょうど一致する（#1452）。
+    ///
+    /// [`select_radio`] は**群の全員へ `BM_SETCHECK` を送る**ことで排他を作るので、群から
+    /// 漏れた ID は「他の選択を消す」対象にならない。プリセットを呼び出したときに前の
+    /// 選択が残り、ラジオが 2 つ点いたまま「どちらが効いているのか分からない」状態になる。
+    /// 逆に群に余計な ID が混ざれば、関係の無いコントロールのチェックを消して回る。
+    #[test]
+    fn radio_groups_match_ctrl_id_mapping() {
+        let cases: [(&[i32], Vec<i32>); 4] = [
+            (
+                OP_RADIO_IDS,
+                ALL_OPERATIONS.into_iter().map(op_ctrl_id).collect(),
+            ),
+            (
+                MODE_RADIO_IDS,
+                ALL_SEARCH_MODES.into_iter().map(mode_ctrl_id).collect(),
+            ),
+            (
+                CASE_MODE_RADIO_IDS,
+                ALL_CASE_MODES.into_iter().map(case_mode_ctrl_id).collect(),
+            ),
+            (
+                PAD_TARGET_RADIO_IDS,
+                ALL_PAD_TARGETS
+                    .into_iter()
+                    .map(pad_target_ctrl_id)
+                    .collect(),
+            ),
+        ];
+        for (group, mapped) in cases {
+            let group_set: HashSet<i32> = group.iter().copied().collect();
+            let mapped_set: HashSet<i32> = mapped.iter().copied().collect();
+            assert_eq!(
+                group_set, mapped_set,
+                "ラジオ群 {group:?} と写像 {mapped:?} が食い違う"
+            );
+            assert_eq!(group_set.len(), group.len(), "群に重複がある: {group:?}");
         }
     }
 
@@ -1944,6 +2665,268 @@ mod tests {
             .build_rule(&items(&["a.txt"]), ExtensionScope::Stem)
             .expect("no pattern");
         assert_eq!(rule.apply("a", 0), "a");
+    }
+
+    // ---- 名前付きプリセット（#1452）----
+
+    /// 全ての選択肢が設定キーを往復する。
+    ///
+    /// バリアントを足したときにキーを書き忘れると、その選択肢だけがプリセットに保存できず
+    /// 既定へ落ちる（保存はできたように見えて、呼び出すと別の設定が戻る）。`match` を持つ
+    /// 書き出し側はビルドが落ちるが、**読み替え側は文字列比較なので落ちない**ため、
+    /// 全バリアントを並べて往復を見る。
+    #[test]
+    fn preset_config_keys_round_trip() {
+        for op in ALL_OPERATIONS {
+            assert_eq!(op_from_config_key(op_config_key(op)), Some(op), "{op:?}");
+        }
+        for mode in ALL_SEARCH_MODES {
+            assert_eq!(
+                search_mode_from_config_key(search_mode_config_key(mode)),
+                Some(mode),
+                "{mode:?}"
+            );
+        }
+        for mode in ALL_CASE_MODES {
+            assert_eq!(
+                case_mode_from_config_key(case_mode_config_key(mode)),
+                Some(mode),
+                "{mode:?}"
+            );
+        }
+        for scope in ALL_SCOPES {
+            assert_eq!(
+                scope_from_config_key(scope_config_key(scope)),
+                Some(scope),
+                "{scope:?}"
+            );
+        }
+        for target in ALL_PAD_TARGETS {
+            // n は別フィールドなので、キーの往復には代表値（1）を添える。
+            assert_eq!(
+                pad_target_from_config_key(pad_target_config_key(target), 1),
+                Some(target),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// 選択肢のキーが互いにぶつかっていない（同じ綴りが 2 つの選択肢を指さない）。
+    #[test]
+    fn preset_config_keys_are_distinct_within_each_group() {
+        let groups: [Vec<&'static str>; 5] = [
+            ALL_OPERATIONS.into_iter().map(op_config_key).collect(),
+            ALL_SEARCH_MODES
+                .into_iter()
+                .map(search_mode_config_key)
+                .collect(),
+            ALL_CASE_MODES
+                .into_iter()
+                .map(case_mode_config_key)
+                .collect(),
+            ALL_SCOPES.into_iter().map(scope_config_key).collect(),
+            ALL_PAD_TARGETS
+                .into_iter()
+                .map(pad_target_config_key)
+                .collect(),
+        ];
+        for keys in groups {
+            let unique: HashSet<&str> = keys.iter().copied().collect();
+            assert_eq!(unique.len(), keys.len(), "キーが重複している: {keys:?}");
+        }
+    }
+
+    /// 全操作ぶんの欄を埋めた入力一式が、保存 → 呼出でそのまま戻る。
+    ///
+    /// **操作ごとに関係する欄だけを比べない。** 利用者が操作を切り替えながら詰めた値はどれも
+    /// そのプリセットの中身で、呼び出したときに全部戻るのが期待どおりである。
+    #[test]
+    fn preset_round_trips_all_inputs() {
+        for op in ALL_OPERATIONS {
+            let inputs = RuleInputs {
+                op,
+                search: "a(b".to_string(),
+                replace: "${1}x".to_string(),
+                mode: SearchMode::Regex,
+                ignore_case: true,
+                seq_prefix: "photo_".to_string(),
+                seq_suffix: "_raw".to_string(),
+                seq_start: 7,
+                seq_step: 3,
+                seq_width: 5,
+                pad_auto: false,
+                pad_width: 4,
+                pad_target: NumberTarget::Nth(9),
+                case_mode: CaseMode::Title,
+            };
+            for scope in ALL_SCOPES {
+                let preset = inputs.to_preset("p", scope);
+                assert_eq!(preset.name.as_deref(), Some("p"));
+                let (restored, restored_scope) = RuleInputs::from_preset(&preset);
+                assert_eq!(restored, inputs, "{op:?} / {scope:?}");
+                assert_eq!(restored_scope, scope, "{op:?}");
+            }
+        }
+    }
+
+    /// 未知の綴りは**その項目だけ**既定へ落ちる。他の項目は保存した値のまま残る。
+    ///
+    /// 綴り 1 つで設定一式が丸ごと既定へ戻ると、手で書いた config を開いた利用者には
+    /// 「保存したはずのプリセットが空になった」としか見えない（#1446 と同じ性質の事故を
+    /// プリセット 1 件の中で起こさない）。
+    #[test]
+    fn preset_unknown_keys_fall_back_per_field() {
+        let inputs = RuleInputs {
+            op: Operation::Sequence,
+            seq_prefix: "keep_me".to_string(),
+            seq_start: 42,
+            ..RuleInputs::default()
+        };
+        let mut preset = inputs.to_preset("p", ExtensionScope::FullName);
+        preset.operation = Some("teleport".to_string());
+        preset.search_mode = Some("fuzzy".to_string());
+        preset.case_mode = Some("SHOUT".to_string());
+        preset.pad_target = Some("middle".to_string());
+        preset.extension_scope = Some("everything".to_string());
+
+        let (restored, scope) = RuleInputs::from_preset(&preset);
+        let d = RuleInputs::default();
+        // 未知だった項目だけが既定へ。
+        assert_eq!(restored.op, d.op);
+        assert_eq!(restored.mode, d.mode);
+        assert_eq!(restored.case_mode, d.case_mode);
+        assert_eq!(restored.pad_target, d.pad_target);
+        assert_eq!(scope, ExtensionScope::Stem);
+        // 綴りが正しかった項目はそのまま。
+        assert_eq!(restored.seq_prefix, "keep_me");
+        assert_eq!(restored.seq_start, 42);
+    }
+
+    /// 項目がまるごと欠けている登録（＝手で最小限だけ書いた config）は、全項目が既定になる。
+    #[test]
+    fn preset_missing_fields_fall_back_to_defaults() {
+        let preset = BatchRenamePresetConfig {
+            name: Some("bare".to_string()),
+            ..BatchRenamePresetConfig::default()
+        };
+        let (restored, scope) = RuleInputs::from_preset(&preset);
+        assert_eq!(restored, RuleInputs::default());
+        assert_eq!(scope, ExtensionScope::Stem);
+    }
+
+    /// 設定に書かれた数値は、コントロールが受け付ける上限で丸めてから復元する。
+    ///
+    /// 丸めないと、プレビューに出る値（コントロールから読み直した値）と保存した値が食い違い、
+    /// 「呼び出した直後に保存し直すと中身が変わる」状態になる。
+    #[test]
+    fn preset_numbers_are_clamped_to_control_limits() {
+        let preset = BatchRenamePresetConfig {
+            name: Some("huge".to_string()),
+            operation: Some(op_config_key(Operation::Sequence).to_string()),
+            seq_start: Some(u64::MAX),
+            seq_step: Some(u64::MAX),
+            seq_width: Some(u64::MAX),
+            pad_width: Some(u64::MAX),
+            pad_target: Some(pad_target_config_key(NumberTarget::Nth(1)).to_string()),
+            pad_nth: Some(u64::MAX),
+            ..BatchRenamePresetConfig::default()
+        };
+        let (restored, _) = RuleInputs::from_preset(&preset);
+        assert_eq!(restored.seq_start, MAX_SEQ_VALUE);
+        assert_eq!(restored.seq_step, MAX_SEQ_VALUE);
+        assert_eq!(restored.seq_width, MAX_DIGIT_WIDTH as usize);
+        assert_eq!(restored.pad_width, MAX_DIGIT_WIDTH as usize);
+        assert_eq!(restored.pad_target, NumberTarget::Nth(MAX_NTH as usize));
+    }
+
+    /// `pad_nth` に 0 が書かれていても「n 番目」は 1 始まりに寄せる（`Nth(0)` は対象なしの
+    /// ルールになるため、呼び出したプリセットが何も変えない状態になってしまう）。
+    #[test]
+    fn preset_pad_nth_zero_is_lifted_to_one() {
+        let preset = BatchRenamePresetConfig {
+            name: Some("z".to_string()),
+            pad_target: Some("nth".to_string()),
+            pad_nth: Some(0),
+            ..BatchRenamePresetConfig::default()
+        };
+        let (restored, _) = RuleInputs::from_preset(&preset);
+        assert_eq!(restored.pad_target, NumberTarget::Nth(1));
+    }
+
+    /// 「保存」「削除」を押せる条件（docs が仕様として書いた 2 点）。
+    ///
+    /// 述語をコントロールの有効/無効として直に書くと、反転しても実機を触るまで誰も
+    /// 気づかない——`preset_button_states` へ切り出してあるのはここで測るためである。
+    #[test]
+    fn preset_button_states_follow_the_typed_name() {
+        let presets = vec![preset_named("photos"), preset_named("docs")];
+        // 空欄・空白だけ: どちらも押せない（空名の登録は呼び出せないものになる）。
+        for empty in ["", "   ", "\t"] {
+            assert_eq!(
+                preset_button_states(&presets, empty),
+                (false, false),
+                "{empty:?}"
+            );
+        }
+        // 打ちかけの名前: 保存はできるが、消すものが無いので削除は押せない。
+        assert_eq!(preset_button_states(&presets, "pho"), (true, false));
+        // 実在する名前: どちらも押せる。前後の空白は無視する。
+        assert_eq!(preset_button_states(&presets, "photos"), (true, true));
+        assert_eq!(preset_button_states(&presets, "  photos "), (true, true));
+        // 大文字小文字は別の名前（保存はできるが、その名前の登録は無いので削除は不可）。
+        assert_eq!(preset_button_states(&presets, "Photos"), (true, false));
+        // 登録 0 件なら、名前を打っても削除は押せない。
+        assert_eq!(preset_button_states(&[], "photos"), (true, false));
+    }
+
+    /// 名前は前後の空白だけ落とす。大文字小文字は別の名前として扱う。
+    #[test]
+    fn preset_names_trim_but_keep_case() {
+        assert_eq!(normalize_preset_name("  photos \t"), "photos");
+        assert_eq!(normalize_preset_name("   "), "");
+        let presets = vec![preset_named("Photos")];
+        assert_eq!(find_preset(&presets, "Photos"), Some(0));
+        assert_eq!(find_preset(&presets, "photos"), None);
+    }
+
+    /// 設定から読んだ一覧は、名前の無いものを落とし、同名を先勝ちで 1 件に畳む。
+    #[test]
+    fn sanitize_presets_drops_nameless_and_duplicates() {
+        let nameless = BatchRenamePresetConfig::default();
+        let blank = BatchRenamePresetConfig {
+            name: Some("   ".to_string()),
+            ..BatchRenamePresetConfig::default()
+        };
+        let mut second_a = preset_named("a");
+        second_a.search = Some("後から来たほう".to_string());
+        let padded = BatchRenamePresetConfig {
+            name: Some("  b  ".to_string()),
+            ..BatchRenamePresetConfig::default()
+        };
+
+        let out = sanitize_presets(vec![preset_named("a"), nameless, blank, second_a, padded]);
+
+        let names: Vec<&str> = out.iter().filter_map(|p| p.name.as_deref()).collect();
+        assert_eq!(names, vec!["a", "b"], "名前は保存順・空白は落として畳む");
+        // 先勝ち＝最初の "a" が残る。
+        assert_eq!(out[0].search, None);
+    }
+
+    /// 同名の保存は**その位置のまま**中身だけ差し替える（並び順＝保存順を崩さない）。
+    #[test]
+    fn upsert_preset_replaces_in_place() {
+        let mut presets = vec![preset_named("a"), preset_named("b"), preset_named("c")];
+        let mut updated = preset_named("b");
+        updated.search = Some("new".to_string());
+        upsert_preset(&mut presets, updated);
+
+        let names: Vec<&str> = presets.iter().filter_map(|p| p.name.as_deref()).collect();
+        assert_eq!(names, vec!["a", "b", "c"], "上書きで末尾へ飛ばさない");
+        assert_eq!(presets[1].search.as_deref(), Some("new"));
+
+        upsert_preset(&mut presets, preset_named("d"));
+        assert_eq!(presets.len(), 4);
+        assert_eq!(presets[3].name.as_deref(), Some("d"));
     }
 
     /// 「拡張子も対象にする」は連番のときだけ文言が変わる（拡張子が消えるため）。

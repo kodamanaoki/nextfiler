@@ -2022,6 +2022,131 @@ mod tests {
         assert!(state.ui.undo.pending.is_empty());
     }
 
+    /// 名前付きプリセット（#1452）の受け渡し。
+    mod batch_rename_presets {
+        use super::*;
+        use crate::domain::config::{AppConfig, BatchRenamePresetConfig, ConfigStore};
+
+        /// 保存回数を数える設定ストア。
+        ///
+        /// 「保存しないこと」を**中身の一致**で測ると、同じ値を書き戻す実装が素通りする
+        /// （利用者が触っていないのに毎回 config を書く形になる。#1446 の 1 世代バックアップは
+        /// 起動につき 1 つなので、無用な保存は原本を守る余地を削る）。数えれば区別が付く。
+        struct CountingConfigStore {
+            config: std::sync::Mutex<AppConfig>,
+            saves: std::sync::atomic::AtomicUsize,
+        }
+
+        impl CountingConfigStore {
+            fn with_presets(presets: Option<Vec<BatchRenamePresetConfig>>) -> Self {
+                Self {
+                    config: std::sync::Mutex::new(AppConfig {
+                        batch_rename_presets: presets,
+                        ..Default::default()
+                    }),
+                    saves: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+            fn saves(&self) -> usize {
+                self.saves.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        impl ConfigStore for CountingConfigStore {
+            fn load(&self) -> AppConfig {
+                self.config.lock().unwrap().clone()
+            }
+            fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+                self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *self.config.lock().unwrap() = config.clone();
+                Ok(())
+            }
+        }
+
+        fn preset(name: &str) -> BatchRenamePresetConfig {
+            BatchRenamePresetConfig {
+                name: Some(name.to_string()),
+                ..BatchRenamePresetConfig::default()
+            }
+        }
+
+        /// 対象 1 件を選択した状態で一括リネームを開ける状態を作る。
+        fn state_with_selection(
+            store: Arc<CountingConfigStore>,
+        ) -> (WindowState, Arc<MockDialogService>) {
+            let (mut state, dialog_service, _fs) = setup_test_state();
+            let pane = &mut state.ui.pane_manager.panes[0];
+            pane.active_tab_mut().list_view = Some(multi_selected_lv(&[("a.txt", "C:\\a.txt")]));
+            state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+            state.services.config_repository = Some(store);
+            (state, dialog_service)
+        }
+
+        /// 設定に入っているプリセットがダイアログへ渡る。
+        #[test]
+        fn saved_presets_reach_the_dialog() {
+            let store = Arc::new(CountingConfigStore::with_presets(Some(vec![
+                preset("連番"),
+                preset("空白を詰める"),
+            ])));
+            let (mut state, dialog_service) = state_with_selection(store.clone());
+            dialog_service.push_batch_rename_result(None);
+
+            FileOperationController::handle_batch_rename(&mut state, HWND(std::ptr::null_mut()));
+
+            let names: Vec<String> = dialog_service
+                .batch_rename_presets_in
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.name.clone())
+                .collect();
+            assert_eq!(names, vec!["連番", "空白を詰める"]);
+        }
+
+        /// **リネームをキャンセルしてもプリセットは保存される。**
+        ///
+        /// 保存してからリネーム自体はやめるのは普通の流れで、そこで登録が消えては保存した
+        /// 意味が無い。`plan` を見てから書き戻す実装だとここが落ちる。
+        #[test]
+        fn presets_are_saved_even_when_the_rename_is_cancelled() {
+            let store = Arc::new(CountingConfigStore::with_presets(None));
+            let (mut state, dialog_service) = state_with_selection(store.clone());
+            dialog_service.push_batch_rename_result(None); // ＝キャンセル
+            dialog_service.set_batch_rename_presets_out(vec![preset("新しい登録")]);
+
+            FileOperationController::handle_batch_rename(&mut state, HWND(std::ptr::null_mut()));
+
+            let saved = store
+                .load()
+                .batch_rename_presets
+                .expect("プリセットが保存されていない");
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].name.as_deref(), Some("新しい登録"));
+            // リネーム自体はキャンセルなので、ジョブも Undo も起きない。
+            assert_eq!(state.ui.processing_tasks_count, 0);
+            assert!(state.ui.undo.pending.is_empty());
+        }
+
+        /// 利用者がプリセットを触らなかったら設定に**一度も**触らない。
+        #[test]
+        fn untouched_presets_do_not_write_the_config() {
+            let store = Arc::new(CountingConfigStore::with_presets(Some(vec![preset("元")])));
+            let (mut state, dialog_service) = state_with_selection(store.clone());
+            dialog_service.push_batch_rename_result(None);
+            // `set_batch_rename_presets_out` を呼ばない＝ダイアログは触っていないと答える。
+
+            FileOperationController::handle_batch_rename(&mut state, HWND(std::ptr::null_mut()));
+
+            assert_eq!(store.saves(), 0, "触っていないのに設定を保存した");
+            let kept = store.load().batch_rename_presets.expect("消えている");
+            assert_eq!(kept[0].name.as_deref(), Some("元"));
+        }
+    }
+
     /// 親ディレクトリ（`..`）は一括リネームの対象にしない（レビュー指摘の blocking）。
     ///
     /// `..` の `FileItem` は path が親ディレクトリ自身なので、対象に混ざると親フォルダーを
