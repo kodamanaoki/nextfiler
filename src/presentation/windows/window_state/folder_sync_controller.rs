@@ -31,6 +31,10 @@ pub struct PendingSync {
     pub target_root: VirtualPath,
     pub source_fs: Arc<dyn FileSystem>,
     pub target_fs: Arc<dyn FileSystem>,
+    /// 走査に渡した更新日時の許容差（#1485）。**実行にも同じ値を運ぶ**——走査中に設定を
+    /// 変えられても、プレビューに出した差分と、実行中に出うる上書き確認の「新しい」印が
+    /// 同じ規則で決まる（パスと FS をここで抱えているのと同じ理由）。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 pub struct FolderSyncController;
@@ -73,18 +77,20 @@ impl FolderSyncController {
             return;
         }
 
+        // 許容差は**比較マークと同じ窓口**から取る（#1485）。ここで別に読むと、同じ 2 つの
+        // フォルダーがマークと同期プレビューで違う差分に見える。読むのは 1 回で、走査にも
+        // 実行にも同じ値を配る。
+        let tolerance =
+            super::folder_compare_controller::FolderCompareController::timestamp_tolerance(state);
+
         let pending = PendingSync {
             collected: Arc::new(Mutex::new(SyncScan::default())),
             source_root: source.get_current_path().clone(),
             target_root: target.get_current_path().clone(),
             source_fs: source.get_current_fs(),
             target_fs: target.get_current_fs(),
+            timestamp_tolerance: tolerance,
         };
-
-        // 許容差は**比較マークと同じ窓口**から取る（#1485）。ここで別に読むと、同じ 2 つの
-        // フォルダーがマークと同期プレビューで違う差分に見える。
-        let tolerance =
-            super::folder_compare_controller::FolderCompareController::timestamp_tolerance(state);
 
         state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-scan"));
         let collected = pending.collected.clone();
@@ -158,6 +164,7 @@ impl FolderSyncController {
                 pending.source_fs,
                 pending.target_fs,
                 Some(window.into()),
+                pending.timestamp_tolerance,
             )
         });
     }

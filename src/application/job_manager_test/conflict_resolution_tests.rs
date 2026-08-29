@@ -770,3 +770,74 @@ fn a_job_without_a_policy_still_asks() {
     // `CountingDelegate` は `Cancel` を返すので、尋ねた事実が結果にも出る。
     assert!(result.is_err(), "キャンセルが伝播していない: {result:?}");
 }
+
+/// ジョブが持つ許容差が、リゾルバを通ってダイアログ（delegate）まで届く（#1485）。
+///
+/// `CopyJob` / `MoveJob` は値を受け取って `for_policy` へ渡すだけの中間層で、渡し先を
+/// `Default::default()` に書き換えても他のテストは 1 件も落ちない。**届いた値そのもの**を
+/// 見るのは、印の出方で測ると「刻み忘れ」と「許容差 2 秒の設定」が区別できないため。
+#[test]
+fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
+    use super::super::{CopyJob, FileJob, JobContext, MoveJob};
+    use crate::domain::file_system::ProgressInfo;
+    use crate::domain::timestamp_tolerance::TimestampTolerance;
+
+    let tolerance = TimestampTolerance::from_secs(3600);
+    for is_move in [false, true] {
+        let src = MockFileSystem::new(vec![]);
+        let file_path = PathBuf::from(r"C:\src\file.txt");
+        src.set_read_data(file_path.clone(), b"hello".to_vec());
+        let dest_inner = Arc::new(MockFileSystem::new(vec![r"C:\dest\file.txt"]));
+        let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner));
+
+        let items = TransferSource::all_from(vec![file_path], Vec::new(), &src_fs);
+        let dest = PathBuf::from(r"C:\dest");
+        let job: Box<dyn FileJob> = if is_move {
+            Box::new(MoveJob {
+                items,
+                dest,
+                dest_fs,
+                hwnd: None,
+                acl: Default::default(),
+                preserve_dir_timestamps: false,
+                unattended: None,
+                timestamp_tolerance: tolerance,
+            })
+        } else {
+            Box::new(CopyJob {
+                items,
+                dest,
+                dest_fs,
+                hwnd: None,
+                acl: Default::default(),
+                preserve_dir_timestamps: false,
+                unattended: None,
+                timestamp_tolerance: tolerance,
+            })
+        };
+
+        let ui = RecordingDelegate {
+            choice: OverwriteChoice::Skip,
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let progress = |_: ProgressInfo| {};
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctx = JobContext {
+            job_id: crate::application::job_manager::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &cancel,
+            ui: &ui as &dyn crate::domain::job_ui::JobUiDelegate,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        let _ = job.execute(&ctx);
+
+        let seen = ui.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "is_move={is_move}: 尋ねていない");
+        assert_eq!(
+            seen[0].timestamp_tolerance, tolerance,
+            "is_move={is_move}: 許容差が届いていない"
+        );
+    }
+}

@@ -1366,6 +1366,11 @@ impl JobManager {
 
     /// フォルダー同期の実行を投入する（#940）。プレビューで承認されたプランをそのまま流す。
     ///
+    /// `timestamp_tolerance`（#1485）は**走査に渡したものと同じ値**を渡す。承認済みの上書きは
+    /// 尋ねないので効かないが、走査から実行までの間に別プロセスが同名を作った「想定外の衝突」
+    /// では実際にダイアログが出る——そこだけ既定に落ちると、同じ 1 回の同期のなかで
+    /// プレビューとダイアログが別々の規則で「新しい」を決める。
+    ///
     /// 何も変えるものが無ければジョブを起こさず `None`。コピーと削除が混在するため Undo 情報は
     /// 載らない（[`SyncApplyJob`] 参照）。
     pub fn request_sync_apply(
@@ -1374,12 +1379,14 @@ impl JobManager {
         source_fs: Arc<dyn FileSystem>,
         target_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
+        timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
     ) -> Option<JobId> {
         if plan.is_empty() {
             return None;
         }
         Some(self.submit(Box::new(SyncApplyJob {
             plan,
+            timestamp_tolerance,
             source_fs,
             target_fs,
             hwnd: hwnd.map(|h| h.0),

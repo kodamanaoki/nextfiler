@@ -65,13 +65,22 @@ fn vpath(path: &str) -> VirtualPath {
 /// 左右を 1 つの FS 上（`C:\src` と `C:\dst`）に置いた走査ジョブ。同一インスタンスなので
 /// 実行側はネイティブ転送経路（`copy_items`）を通る。
 fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<SyncScan>>) -> SyncScanJob {
+    scan_job_tolerating(fs, collected, Default::default())
+}
+
+/// 許容差まで指定した走査ジョブ（#1485）。
+fn scan_job_tolerating(
+    fs: &Arc<MockFileSystem>,
+    collected: &Arc<Mutex<SyncScan>>,
+    timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+) -> SyncScanJob {
     SyncScanJob {
         source_root: vpath(r"C:\src"),
         target_root: vpath(r"C:\dst"),
         source_fs: fs.clone(),
         target_fs: fs.clone(),
         collected: collected.clone(),
-        timestamp_tolerance: Default::default(),
+        timestamp_tolerance,
     }
 }
 
@@ -136,6 +145,47 @@ fn sync_scan_job_walks_both_sides_recursively() {
     );
 }
 
+/// ジョブが持つ許容差が**差分そのもの**を決める（#1485）。
+///
+/// `SyncScanJob` は値を受け取って `classify_level` へ渡すだけの中間層で、渡し先を
+/// `Default::default()` に書き換えても他のテストは 1 件も落ちない——ここは「表示が変わる」
+/// ではなく**同期の対象件数が変わる**経路なので、実際に運ばれる項目で押さえる。
+#[test]
+fn the_scan_jobs_tolerance_decides_what_counts_as_a_difference() {
+    use crate::domain::timestamp_tolerance::TimestampTolerance;
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    // 1 秒だけ左が新しい同名・同サイズのファイル。
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("a.txt", r"C:\src", 10, 101)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![file("a.txt", r"C:\dst", 10, 100)],
+    );
+
+    let run = |tolerance| {
+        let collected = Arc::new(Mutex::new(SyncScan::default()));
+        let job = scan_job_tolerating(&fs, &collected, tolerance);
+        assert!(run_job(&job).0.is_ok());
+        collected.lock().unwrap().clone()
+    };
+
+    // 既定（2 秒）では差分にならない。
+    assert!(
+        run(TimestampTolerance::default()).entries.is_empty(),
+        "既定の許容差で 1 秒差が差分になった"
+    );
+    // 厳密にすると同じ 1 秒差が「新しい」＝コピー対象になる。
+    let strict = run(TimestampTolerance::STRICT);
+    assert_eq!(
+        relatives(&strict, SyncMode::Update),
+        (vec!["a.txt".to_string()], vec![])
+    );
+    assert!(strict.entries[0].diff.newer);
+}
+
 #[test]
 fn sync_scan_job_skips_branches_that_cannot_be_listed() {
     // 右の枝が読めないとき、その中身を「左にしか無い」とみなすと、逆にミラーが
@@ -183,6 +233,7 @@ fn apply_job(fs: &Arc<MockFileSystem>, mode: SyncMode) -> SyncApplyJob {
         source_fs: fs.clone(),
         target_fs: fs.clone(),
         hwnd: None,
+        timestamp_tolerance: Default::default(),
     }
 }
 
@@ -432,7 +483,13 @@ fn sync_apply_job_is_not_submitted_when_nothing_differs() {
     let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
     assert!(
         manager
-            .request_sync_apply(SyncPlan::default(), fs.clone(), fs, None)
+            .request_sync_apply(
+                SyncPlan::default(),
+                fs.clone(),
+                fs,
+                None,
+                Default::default()
+            )
             .is_none()
     );
 }
@@ -449,6 +506,7 @@ fn sync_scan_runs_on_the_concurrent_lane_and_apply_on_the_exclusive_one() {
             source_fs: fs.clone(),
             target_fs: fs.clone(),
             hwnd: None,
+            timestamp_tolerance: Default::default(),
         }
         .lane(),
         JobLane::Exclusive

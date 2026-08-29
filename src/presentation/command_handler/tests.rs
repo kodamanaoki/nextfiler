@@ -1139,6 +1139,7 @@ fn pending_sync(setup: &TestSetup, scan: SyncScan) -> PendingSync {
         target_root: panes[1].get_current_path().clone(),
         source_fs: panes[0].get_current_fs(),
         target_fs: panes[1].get_current_fs(),
+        timestamp_tolerance: Default::default(),
     }
 }
 

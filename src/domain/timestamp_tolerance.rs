@@ -30,9 +30,9 @@ use std::time::{Duration, SystemTime};
 
 /// 未設定のときの許容差（秒）。
 ///
-/// FAT/exFAT・DOS 時刻の粒度に合わせた 2 秒。#1485 以前から
-/// `folder_compare::MTIME_TOLERANCE` が同じ値をハードコードしていたので、比較マークと
-/// フォルダー同期にとっては**既定のままなら挙動が変わらない**。上書き確認ダイアログの
+/// FAT/exFAT・DOS 時刻の粒度に合わせた 2 秒。#1485 以前は
+/// [`folder_compare`](crate::application::folder_compare) が同じ値を定数で持っていたので、
+/// 比較マークとフォルダー同期にとっては**既定のままなら挙動が変わらない**。上書き確認ダイアログの
 /// 「新しい」印だけは厳密比較だったため、既定でも印の出方が変わる（それが #1485 の狙い）。
 pub const DEFAULT_TOLERANCE_SECS: u32 = 2;
 
@@ -76,12 +76,8 @@ impl TimestampTolerance {
         }
     }
 
-    /// 許容差そのもの。
-    pub fn as_duration(self) -> Duration {
-        self.0
-    }
-
-    /// 設定へ書き戻す秒数。
+    /// 解決後の秒数。設定パネルは保存済みの生値（`Option<u32>`）をそのまま出すので、これを
+    /// 読むのは**クランプと既定の解決結果を確かめる側**（テスト・診断）になる。
     pub fn as_secs(self) -> u32 {
         self.0.as_secs() as u32
     }

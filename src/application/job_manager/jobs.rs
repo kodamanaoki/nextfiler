@@ -2525,6 +2525,12 @@ pub struct SyncApplyJob {
     pub source_fs: Arc<dyn FileSystem>,
     pub target_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
+    /// 更新日時の許容差（#1485）。**承認済みの上書きには使わない**——事前承認のリゾルバは
+    /// delegate へ尋ねないので刻む先が無い。使うのは
+    /// [`copy_differences`](Self::copy_differences) の「想定外の衝突」側で、そこは実際に
+    /// 上書き確認ダイアログが出る。走査（`SyncScanJob`）と同じ値を運ばないと、同じ 1 回の
+    /// 同期のなかでプレビューとダイアログが別々の規則で「新しい」を決める。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl SyncApplyJob {
@@ -2581,7 +2587,11 @@ impl SyncApplyJob {
         // 「プレビューに反映されない変更は起きない」に反する）。そちらは通常どおり確認へ回す。
         let silent = NoopJobUiDelegate;
         let mut preapproved = ConflictResolver::preapproved(&silent);
-        let mut unexpected = ConflictResolver::new(ctx.ui, true);
+        // 想定外の衝突は**実際にダイアログを出す**ので、走査と同じ許容差を刻む（#1485）。
+        // ここを `new` のままにすると、`timestamp_tolerance_secs` を設定した利用者の同期で、
+        // プレビューの差分判定とダイアログの「新しい」印が別の規則で決まる。
+        let mut unexpected =
+            ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
         for (dest_dir, overwrite, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {
                 &mut preapproved
