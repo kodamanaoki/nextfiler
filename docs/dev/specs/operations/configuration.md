@@ -45,7 +45,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.20](#120-エディターeditor) |
-| `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録。詳細は [1.6](#16-ビューアーviewer) |
+| `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
@@ -355,32 +355,70 @@ recent_enabled = false
 ### 1.6 ビューアー（viewer）
 
 `V` キーで、フォーカス中のファイルを「閲覧専用アプリ」で開く（#855）。Windows の関連付けに従う
-`X`（実行）や edit 動詞の `E`（編集）とは独立した枠で、拡張子に関わらず常に同じアプリへ渡す。
+`X`（実行）や edit 動詞の `E`（編集）とは独立した枠。**拡張子パターン別の振り分けを持ち**（#1384）、
+一致する行が無ければ単一の登録（`command`）へ落ちる。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
-| `command` | `Option<String>` | ビューアーを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」 |
+| `command` | `Option<String>` | ビューアーを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」。`rules` のどれにも一致しなかったときのフォールバックでもある |
+| `rules` | `Option<Vec<ViewerRuleConfig>>` | 拡張子パターン別の振り分け（#1384）。`[[viewer.rules]]` の**並びが評価順**。未設定は「振り分けなし」＝#1384 以前の挙動 |
+
+`ViewerRuleConfig`（`[[viewer.rules]]` の 1 要素）:
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `patterns` | `Option<String>` | 対象のファイル名パターン。`;` 区切りで複数書ける |
+| `command` | `Option<String>` | この行に一致したときの前置き。書き方は `[viewer] command` と同一 |
 
 ```toml
 [viewer]
 command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
+
+[[viewer.rules]]
+patterns = "*.log;*.txt"
+command = '"C:\tools\largefileviewer.exe" -readonly'
+
+[[viewer.rules]]
+patterns = "*.bin;*.dat"
+command = '"C:\tools\hexedit.exe"'
 ```
 
+- **解決順**は「`rules` を先頭から見て最初に一致した行 → `command`」。判定は
+  `ViewerDispatch`（`src/application/viewer_rules.rs`）が単独で持ち、config 側は生の値を運ぶだけ。
+- **パターンの読み方は即時フィルター（`/`）と同一**（`NameMatcher`）。`;` 区切りの複数マスクを
+  OR で見て、`*` / `?` を含めばファイル名**全体**に対するマスク、含まなければ**部分一致**になる。
+  したがって `log` と書くと `catalog.txt` にも当たる——拡張子だけに効かせたいなら `*.log` と書く。
+  ここだけ別の読み方にすると、同じ `img[0-9]?.txt` が絞り込みと振り分けで違う意味を持ってしまう。
+- **`patterns` か `command` を欠く行は `AppConfig::viewer_rules()` が落とす**（config からは
+  消さない）。設定ダイアログは打ちかけの登録もそのまま保存できるので、判定を読み出し側の 1 か所へ
+  寄せてある（`user_commands` と同じ方針）。
 - 値は実行ファイルのパス**だけ**ではなく、コマンドラインの前置き。起動時にこの文字列をそのまま
   先頭へ置き、末尾へ**引用符で囲んだ対象ファイルのパス**を足す。したがって引数付きの登録が
   そのまま通る一方、前置き側の引用は利用者の責任になる（パスに空白を含む実行ファイルは自分で
   `"` で囲む）。設定ダイアログの「一般 > ビューアー」の「参照…」で選んだ場合は、必要なら
-  自動で囲まれる。
-- 設定ダイアログで入力欄を空にすると `command = ""` として保存される（キーごと消すと旧値が
-  残ってしまうため）。空文字列・空白のみは `AppConfig::viewer_command()` が未登録へ畳む。
+  自動で囲まれる。**この規約は `rules` の各行も同じ**（実装は `executable_prefix` の 1 か所）。
+- 設定ダイアログで入力欄を空にすると `command = ""`、振り分けを全部消すと `rules = []` として
+  保存される（キーごと消すと旧値が残ってしまうため）。空文字列・空白のみは
+  `AppConfig::viewer_command()` が未登録へ畳む。
 - 起動は `CreateProcessW` を直接呼ぶ。`ShellExecuteW` は何も起動できなくても成功値を返すことが
   あり、登録の打ち間違いを利用者へ返せない。
-- 起動しない場合（未登録・フォルダー・非ローカル）は無反応にせずトーストで理由を知らせる。
-  詳細は [コマンド仕様の「閲覧」](commands.md#閲覧)。
+- 起動しない場合（未登録・フォルダー・非ローカル・一致する行が無い・コマンドライン長超過）は
+  無反応にせずトーストで理由を知らせる。**理由ごとに別の文言**にする——直しに行く先が違うので、
+  畳むと事実と違う案内になる。詳細は [コマンド仕様の「閲覧」](commands.md#閲覧)。
 
-実装: `src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。エディターと共有）・
+#### なぜ振り分けの器が `[viewer]` なのか（#1384 / #1358）
+
+`X` / Enter 側にも同型の「拡張子別の開くアプリテーブル」（#1358）が計画されているが、**`V` の
+開き先を決める場所はここ 1 か所**にする。`[viewer]`（`V`）と `[editor]`（`E`）が既にコマンドごとに
+分かれている構造へ「`V` も参照する別テーブル」を足すと、どちらが勝つかを利用者もコードも毎回
+考えることになる。#1358 が扱うのは `X` / Enter 側と `user_commands` の絞り込みで、共有するのは
+器ではなく**ルールの型（`ViewerRuleConfig`）と照合器（`NameMatcher`）**。
+
+実装: `src/application/viewer_rules.rs`（振り分けの解決）・
+`src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。エディターと共有）・
 `src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
-`src/presentation/dialogs/settings_dialog/category/panel_viewer.rs`（設定 UI）。
+`src/presentation/dialogs/settings_dialog/category/panel_viewer.rs`（設定 UI）・
+`src/presentation/dialogs/viewer_rule_edit_dialog.rs`（振り分け 1 件の編集）。
 
 ### 1.7 ユーザー定義外部コマンド（user_commands）
 
@@ -1337,7 +1375,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 起動 (3) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
 | ファイル操作 (4) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す）+ 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス | `file_operations.copy_acl` / `file_operations.move_acl` / `file_operations.preserve_dir_timestamps` |
 | エディター (5) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| ビューアー (6) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
+| ビューアー (6) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `viewer_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
 | ユーザーコマンド (7) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
 | 自動更新 (8) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
 | アイコン (9) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |

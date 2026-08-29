@@ -7,6 +7,11 @@
 //! 利用者に説明の付かない差になる。拡張子別の振り分け（#1358 / #1384）も同じ規約に乗る。
 //!
 //! ここに置くのは規約に属するものだけで、レイアウトやコントロール id は各パネルが持つ。
+//!
+//! 可視性が `pub(crate)` なのは、#1384 の振り分け 1 件を編集するモーダル
+//! （[`viewer_rule_edit_dialog`](crate::presentation::dialogs::viewer_rule_edit_dialog)）が
+//! `category` の外にあるため。3 つ目の写しを作ると、上で書いた「片方だけ規則が変わる」が
+//! ダイアログと設定パネルの間で起きる。
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
@@ -17,7 +22,7 @@ use windows::core::w;
 /// 前置きは起動時に**そのまま**コマンドラインの先頭へ置かれる（引数付きの登録を通すため）
 /// ので、空白を含むパスは引用符で囲んでおかないと実行ファイル名が途中で切れる。既に引用済み
 /// のものを二重に囲まないよう、`"` で始まる値はそのまま返す。
-pub(super) fn quote_if_needed(path: &str) -> String {
+pub(crate) fn quote_if_needed(path: &str) -> String {
     if path.starts_with('"') || !path.contains(' ') {
         path.to_string()
     } else {
@@ -29,7 +34,7 @@ pub(super) fn quote_if_needed(path: &str) -> String {
 ///
 /// `title` は呼び出し側が解決済みの文言を渡す（ビューアーとエディターで別のキー）。
 /// フィルターの綴りは規約側の話なので共有する。
-pub(super) fn browse_executable(parent: HWND, title: &str) -> Option<String> {
+pub(crate) fn browse_executable(parent: HWND, title: &str) -> Option<String> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -86,7 +91,7 @@ pub(super) fn browse_executable(parent: HWND, title: &str) -> Option<String> {
 ///
 /// 間の空白は引数の区切りなので残す。空欄を `None` ではなく空文字列で返すのは、
 /// 呼び出し側が「消した」ことを config へ明示的に書き出せるようにするため。
-pub(super) fn read_edit(hwnd: HWND) -> String {
+pub(crate) fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
         if len <= 0 {

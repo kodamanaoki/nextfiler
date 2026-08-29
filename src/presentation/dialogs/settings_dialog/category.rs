@@ -32,7 +32,7 @@ use crate::domain::config::AppConfig;
 
 use super::panel::SettingsPanel;
 
-mod executable_prefix;
+pub(crate) mod executable_prefix;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
