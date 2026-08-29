@@ -297,6 +297,11 @@ pub trait JobUiDelegate: Send + Sync {
   **実際にユーザーへ尋ねるときだけ**である（`ConflictResolver::will_ask()` が偽、つまり
   「すべて〜」が確定した後は収集ごと省き、`ConflictInfo::named()` を渡す）。ここを省かないと、
   多数選択の一括コピーで件数ぶんの往復を無駄に払う。
+- **更新日時の許容誤差は `ConflictResolver` が刻む**（#1485）: `ConflictInfo::timestamp_tolerance`
+  は「新しい」の印を付ける幅で、設定から来る。競合を作るのは FS 実装（クラウド / WebDAV / S3 /
+  FS 跨ぎ）で、そこに設定は届いていない——**どの経路も必ず通る `resolve()` の 1 点**、delegate へ
+  尋ねる直前で足す。無人モードの「新しい方を残す」はこれを見ない（ローカル同士は
+  `FOFX_KEEPNEWERFILE` に預けており、許容差を渡す手段が無いため。`domain::job_ui::keep_newer`）。
 - **名前は片側だけでは足りない**（#1186）: `NameEquivalence` が `Exact` でない FS
   （ローカル / OneDrive / SharePoint / Dropbox は `IgnoreCase`、Box は `IgnoreCaseAndAccents`）は
   名前を**畳んで**衝突を検出するため、`ConflictInfo::name`（これから書く名前）と宛先の実体の名前は

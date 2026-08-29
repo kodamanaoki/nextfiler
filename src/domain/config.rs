@@ -583,6 +583,19 @@ impl AppConfig {
         )
     }
 
+    /// 更新日時の比較で「同時刻」とみなす許容差（#1485）。**未設定は既定 2 秒**。
+    ///
+    /// クランプと `Some(0)`（＝厳密比較）の扱いは
+    /// [`TimestampTolerance::from_config_secs`](crate::domain::timestamp_tolerance::TimestampTolerance::from_config_secs)
+    /// が単独で持ち、ここには書かない（`unattended_policy` と同じ規約——**読む場所はこの 1 か所**）。
+    pub fn timestamp_tolerance(&self) -> crate::domain::timestamp_tolerance::TimestampTolerance {
+        crate::domain::timestamp_tolerance::TimestampTolerance::from_config_secs(
+            self.file_operations
+                .as_ref()
+                .and_then(|c| c.timestamp_tolerance_secs),
+        )
+    }
+
     /// 操作確認ポリシー（#1484）。**セクションごと無い設定ファイルは全部既定＝現行挙動**。
     ///
     /// 解き方は [`ConfirmationPolicy::from_config`] が単独で持ち、ここには書かない
@@ -1821,6 +1834,17 @@ pub struct FileOperationsConfig {
     /// が 1 か所で持ち、未知の綴りも確認する側へ落ちる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<String>,
+    /// 更新日時の比較で「同時刻」とみなす許容差（秒。#1485）。`None`/未設定は既定
+    /// [`DEFAULT_TOLERANCE_SECS`](crate::domain::timestamp_tolerance::DEFAULT_TOLERANCE_SECS)、
+    /// `0` は厳密比較。読み出し時に上限へクランプする。
+    ///
+    /// **ここだけ既定が「現行挙動」ではない。** 比較マーク（#861）とフォルダー同期（#940）は
+    /// 以前から同じ 2 秒をハードコードしていたので既定のままなら変わらないが、上書き確認
+    /// ダイアログの「新しい」印は厳密比較だったため、既定でも印の出方が変わる——それが
+    /// #1485 の狙い（FAT / クラウド往復のファイルが恒久的に「新しい」と出続けるのを止める）。
+    /// 表示が変わるだけで、何が上書きされるかは変わらない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_tolerance_secs: Option<u32>,
 }
 
 /// ディレクトリ監視（自動更新）のチューニング（#1375）。`[watch]` セクション。
@@ -4545,6 +4569,7 @@ nonexistent-group = "#FFFFFF"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 unattended: None,
+                timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
@@ -4557,6 +4582,7 @@ nonexistent-group = "#FFFFFF"
                 move_acl: Some(MoveAclChoice::Reinherit.as_config_str().to_string()),
                 preserve_dir_timestamps: None,
                 unattended: None,
+                timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
@@ -4578,6 +4604,7 @@ nonexistent-group = "#FFFFFF"
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: None,
                 unattended: None,
+                timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
@@ -4600,6 +4627,7 @@ nonexistent-group = "#FFFFFF"
                 move_acl: None,
                 preserve_dir_timestamps: None,
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
+                timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
@@ -4607,6 +4635,57 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(
             loaded.unattended_policy(),
             Some(UnattendedPolicy::KeepNewer)
+        );
+    }
+
+    /// 更新日時の許容誤差（#1485）は TOML を往復し、`AppConfig` の窓口が値まで解く。
+    ///
+    /// **`0` を書いたら `0` が返る**ことまで見る——`skip_serializing_if = "Option::is_none"`
+    /// を付けているので、書き出し側で `Some(0)` を `None` へ畳む実装にしてしまうと、厳密比較を
+    /// 選んだ設定が次の起動で既定の 2 秒へ戻る（保存はできるが読めない）。
+    #[test]
+    fn the_timestamp_tolerance_round_trips_through_toml() {
+        use crate::domain::timestamp_tolerance::{DEFAULT_TOLERANCE_SECS, TimestampTolerance};
+
+        // セクションごと無い旧 config は既定の 2 秒。
+        assert_eq!(
+            AppConfig::default().timestamp_tolerance().as_secs(),
+            DEFAULT_TOLERANCE_SECS
+        );
+
+        for secs in [0u32, 2, 3600] {
+            let config = AppConfig {
+                file_operations: Some(FileOperationsConfig {
+                    copy_acl: None,
+                    move_acl: None,
+                    preserve_dir_timestamps: None,
+                    unattended: None,
+                    timestamp_tolerance_secs: Some(secs),
+                }),
+                ..Default::default()
+            };
+            let loaded = roundtrip(config);
+            assert_eq!(
+                loaded.timestamp_tolerance(),
+                TimestampTolerance::from_secs(secs),
+                "{secs}"
+            );
+        }
+
+        // 上限を超える値は読み出しでクランプされる（設定ファイルは手で書ける）。
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: None,
+                unattended: None,
+                timestamp_tolerance_secs: Some(u32::MAX),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            roundtrip(config).timestamp_tolerance().as_secs(),
+            crate::domain::timestamp_tolerance::MAX_TOLERANCE_SECS
         );
     }
 
@@ -4670,6 +4749,7 @@ nonexistent-group = "#FFFFFF"
                     move_acl: None,
                     preserve_dir_timestamps: None,
                     unattended: value.clone(),
+                    timestamp_tolerance_secs: None,
                 }),
                 ..Default::default()
             };

@@ -724,6 +724,10 @@ pub struct TransferBehavior {
     /// 「取り消したい操作が上書きしていた」ときで、その既存を無人の方針で黙って処理すると
     /// 取り消しが 2 度目の破壊になる。
     pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログが「新しい」印を
+    /// 付ける判定に使う。**Undo の戻し転送でも設定どおり**——ここは表示の規則で、何が
+    /// 上書きされるかを変えないため、向きで分ける理由が無い。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl JobManager {
@@ -1043,6 +1047,7 @@ impl JobManager {
             acl,
             preserve_dir_timestamps,
             unattended,
+            timestamp_tolerance,
         } = behavior;
         Some(self.submit(Box::new(CopyJob {
             items,
@@ -1052,6 +1057,7 @@ impl JobManager {
             acl,
             preserve_dir_timestamps,
             unattended,
+            timestamp_tolerance,
         })))
     }
 
@@ -1074,6 +1080,7 @@ impl JobManager {
             acl,
             preserve_dir_timestamps,
             unattended,
+            timestamp_tolerance,
         } = behavior;
         Some(self.submit(Box::new(MoveJob {
             items,
@@ -1083,6 +1090,7 @@ impl JobManager {
             acl,
             preserve_dir_timestamps,
             unattended,
+            timestamp_tolerance,
         })))
     }
 
@@ -1334,6 +1342,9 @@ impl JobManager {
     /// 完了時に `collected` を読み出してプレビューを出し、そこで選ばれたモードから
     /// [`SyncPlan`](crate::application::folder_sync::SyncPlan) を組んで
     /// [`request_sync_apply`](Self::request_sync_apply) へ渡す。
+    ///
+    /// `timestamp_tolerance`（#1485）は呼び出し側が設定から解いて渡す。ジョブ側で設定を読み
+    /// 直さないのは、走査の途中で設定が変わると同じ 1 回の比較に 2 つの世代が混ざるため。
     pub fn request_sync_scan(
         &self,
         source_root: crate::domain::virtual_path::VirtualPath,
@@ -1341,6 +1352,7 @@ impl JobManager {
         source_fs: Arc<dyn FileSystem>,
         target_fs: Arc<dyn FileSystem>,
         collected: Arc<std::sync::Mutex<crate::application::folder_sync::SyncScan>>,
+        timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
     ) -> JobId {
         self.submit(Box::new(SyncScanJob {
             source_root,
@@ -1348,10 +1360,16 @@ impl JobManager {
             source_fs,
             target_fs,
             collected,
+            timestamp_tolerance,
         }))
     }
 
     /// フォルダー同期の実行を投入する（#940）。プレビューで承認されたプランをそのまま流す。
+    ///
+    /// `timestamp_tolerance`（#1485）は**走査に渡したものと同じ値**を渡す。承認済みの上書きは
+    /// 尋ねないので効かないが、走査から実行までの間に別プロセスが同名を作った「想定外の衝突」
+    /// では実際にダイアログが出る——そこだけ既定に落ちると、同じ 1 回の同期のなかで
+    /// プレビューとダイアログが別々の規則で「新しい」を決める。
     ///
     /// 何も変えるものが無ければジョブを起こさず `None`。コピーと削除が混在するため Undo 情報は
     /// 載らない（[`SyncApplyJob`] 参照）。
@@ -1361,12 +1379,14 @@ impl JobManager {
         source_fs: Arc<dyn FileSystem>,
         target_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
+        timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
     ) -> Option<JobId> {
         if plan.is_empty() {
             return None;
         }
         Some(self.submit(Box::new(SyncApplyJob {
             plan,
+            timestamp_tolerance,
             source_fs,
             target_fs,
             hwnd: hwnd.map(|h| h.0),

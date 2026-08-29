@@ -886,8 +886,9 @@ blank_double_click_go_up = true
 ### 1.18 コピー / 移動の振る舞い（file_operations）
 
 コピー / 移動でアクセス権（NTFS の DACL）をどう扱うか（#1583）・フォルダーの更新日時を
-保持するか（#1486）・同名衝突で確認を出さずに流すか（無人モード #1448）。セクションごと無い
-設定ファイルは**どれも既定＝現行挙動**として扱います。
+保持するか（#1486）・同名衝突で確認を出さずに流すか（無人モード #1448）・更新日時の比較で
+どこまでを「同時刻」とみなすか（#1485）。セクションごと無い設定ファイルは**ほとんどが既定＝
+現行挙動**です（唯一の例外は `timestamp_tolerance_secs`。理由はその節に書いてあります）。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
@@ -895,6 +896,7 @@ blank_double_click_go_up = true
 | `move_acl` | `Option<String>` | 移動先のアクセス権。`"keep"`（既定）＝運ばれてきた明示 ACE と遮断をそのまま / `"reinherit"`＝遮断を解除し明示 ACE を落として移動先の継承へ揃える |
 | `preserve_dir_timestamps` | `Option<bool>` | 運んだフォルダーの**更新日時**を出所と同じ日時へ戻すか。`None`/未設定と `false` は無効（既定・現行挙動＝中身を書き込んだ時刻になる） |
 | `unattended` | `Option<String>` | 同名衝突の既定動作（無人モード）。`"off"`（既定・現行挙動＝毎回確認する）/ `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"`（新しい方を残す） |
+| `timestamp_tolerance_secs` | `Option<u32>` | 更新日時の比較で「同時刻」とみなす許容差（秒）。`None`/未設定は **2 秒**、`0` は厳密比較。読み出し時に 0〜86400（1 日）へクランプする |
 
 ```toml
 [file_operations]
@@ -902,6 +904,7 @@ copy_acl = "preserve"
 move_acl = "reinherit"
 preserve_dir_timestamps = true
 unattended = "newer"
+timestamp_tolerance_secs = 2
 ```
 
 - **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の
@@ -919,8 +922,8 @@ unattended = "newer"
 - `move_acl = "reinherit"` で調整した移動は、**[取り消し](commands.md#取り消し)で権限も戻ります**。
   戻す値は転送時に記録したもので、設定を後から変えてもその移動は記録どおりに戻ります。
 - 設定は**転送を投入するたびに読みます**（`ConfigStore::load`）。設定ダイアログで変えた直後の
-  1 回目から効きます（`navigation` と同じ規約）。設定ダイアログの「ファイル操作」に 2 つの
-  コンボボックスがあります。
+  1 回目から効きます（`navigation` と同じ規約）。設定ダイアログの「一般 › ファイル操作 ›
+  アクセス権」に 2 つのコンボボックスがあります。
 
 #### `preserve_dir_timestamps`（#1486）
 
@@ -1029,7 +1032,9 @@ unattended = "newer"
 実装: `src/domain/acl.rs`（綴りの解釈と指示の型）・`src/infrastructure/local_filesystem/acl.rs`
 （DACL の読み書き）・`src/application/job_manager/transfer_timestamps.rs`（日時の採取と書き戻し。
 フォルダー / ファイル共通）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
-`src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs`。無人モードは
+`src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs`（アクセス権）と
+`src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs`（フォルダーの更新日時）。
+無人モードは
 `src/domain/job_ui.rs`（`UnattendedPolicy` と `ConflictResolver`）・
 `src/infrastructure/local_filesystem/transfer.rs`（`IFileOperation` のフラグ写像とスキップの
 事前の絞り込み）・`src/presentation/dialogs/settings_dialog/category/panel_unattended.rs`。
@@ -1039,6 +1044,39 @@ unattended = "newer"
 `src/presentation/windows/window_state/transfer_report_controller.rs`（行の組み立てと再試行）・
 `src/presentation/dialogs/transfer_report_dialog.rs`。シェルの非保証な挙動に乗っている部分は
 `src/infrastructure/local_filesystem/transfer_outcome_probe.rs`（`#[ignore]`）が実測で押さえます。
+
+#### `timestamp_tolerance_secs`（更新日時の許容誤差・#1485）
+
+更新日時の差が**この秒数以内なら「同じ日時」**として扱います。`None`（未設定）は **2 秒**、
+`0` は厳密比較。読み出し時に 0〜86400（1 日）へクランプします。
+
+- **効くのは 3 か所**です。
+    - [フォルダー比較でマーク](commands.md#フォルダー比較でマーク)の「逆ペインより新しい」
+    - [フォルダーの同期](commands.md#フォルダーの同期)の差分判定（比較マークと同じ索引を通る）
+    - [上書き確認ダイアログ](commands.md#コピー)が更新日時の行へ付ける「新しい」の印
+- **無人モードの「新しい方を残す」には効きません。** ローカル同士の転送はこの方針を
+  `FOFX_KEEPNEWERFILE` に預けており、日時を比べるのは Windows 側で、許容差を渡す手段が
+  ありません。ここだけ緩めると**同じ設定・同じ操作が宛先の種類で別物になる**（1 秒新しい
+  ファイルがローカルでは上書きされ、クラウドではスキップされる）ため、割らずに厳密比較のまま
+  にしてあります。効く 3 か所は NextFiler が自分で比べているので、全ファイルシステムで同じ
+  規則にできます。
+- **既定が「現行挙動」ではない唯一の設定**です。比較マークとフォルダー同期は #1485 以前から
+  同じ 2 秒をハードコードしていた（＝既定のままなら変わらない）のに対し、上書き確認ダイアログの
+  「新しい」印だけは厳密比較でした。既定でも印の出方が変わりますが、**変わるのは表示だけ**で、
+  何が上書きされるかは変わりません。
+- **既定を 2 秒にしてあるのは FAT/exFAT と DOS 時刻の粒度**です。USB メモリと書庫の中は
+  更新日時を 2 秒きざみでしか持てず、クラウドとの往復でも秒未満が丸められるため、厳密比較では
+  中身が同じファイルが恒久的に「新しい」と判定され続けます。
+- **境界は「超えたとき」だけ差が付きます。** 許容差 2 秒でちょうど 2 秒の差は同時刻です
+  （丸めで生じうる最大の差がちょうど 2 秒になるため）。
+- 上限を 1 日で止めているのは、無制限にすると何もかも同時刻になり比較機能そのものが黙って
+  死ぬためです。夏時間の 1 時間差を吸収したい運用向けに 3600 は書けます。
+
+実装: `src/domain/timestamp_tolerance.rs`（解釈・クランプ・比較の単一ソース）・
+`src/application/folder_compare.rs`（`FolderIndex` が値を持つ）・`src/domain/job_ui.rs`
+（`ConflictResolver` が `ConflictInfo` へ刻む）・
+`src/presentation/dialogs/overwrite_confirm_dialog.rs`（「新しい」印）・
+`src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs`。
 
 ---
 
@@ -1526,7 +1564,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 23 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 25 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -1536,24 +1574,26 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── 表示 (idx=2)
   ├── 起動 (idx=3)
   ├── ファイル操作 (idx=4)
-  ├── 確認と自動化 (idx=5)
-  │   ├── 操作前の確認 (idx=6)
-  │   └── 無人モード (idx=7)
-  ├── エディター (idx=8)
-  ├── ビューアー (idx=9)
-  ├── ユーザーコマンド (idx=10)
-  ├── 自動更新 (idx=11)
-  ├── アイコン (idx=12)
-  └── migemo (idx=13)
-外観 (idx=14)
-  ├── テーマ (idx=15)
-  └── フォント (idx=16)
-登録フォルダー (idx=17)
-クラウド (idx=18)
-  ├── 全般 (idx=19)
-  ├── Google Drive (idx=20)
-  └── Box (idx=21)
-書き出しと読み込み (idx=22)
+  │   ├── アクセス権 (idx=5)
+  │   └── タイムスタンプ (idx=6)
+  ├── 確認と自動化 (idx=7)
+  │   ├── 操作前の確認 (idx=8)
+  │   └── 無人モード (idx=9)
+  ├── エディター (idx=10)
+  ├── ビューアー (idx=11)
+  ├── ユーザーコマンド (idx=12)
+  ├── 自動更新 (idx=13)
+  ├── アイコン (idx=14)
+  └── migemo (idx=15)
+外観 (idx=16)
+  ├── テーマ (idx=17)
+  └── フォント (idx=18)
+登録フォルダー (idx=19)
+クラウド (idx=20)
+  ├── 全般 (idx=21)
+  ├── Google Drive (idx=22)
+  └── Box (idx=23)
+書き出しと読み込み (idx=24)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -1618,29 +1658,32 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 言語 (1) | `panel_language.rs` | コンボボックス（日本語 / 英語） | `language` |
 | 表示 (2) | `panel_display.rs` | チェックボックス 5 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
 | 起動 (3) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
-| ファイル操作 (4) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す）+ 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス | `file_operations.copy_acl` / `file_operations.move_acl` / `file_operations.preserve_dir_timestamps` |
-| 確認と自動化 (5) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 操作前の確認 (6) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.unmarked_action` |
-| 無人モード (7) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
-| エディター (8) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| ビューアー (9) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `viewer_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| ユーザーコマンド (10) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| 自動更新 (11) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
-| アイコン (12) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (13) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (14) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (15) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (16) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (17) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (18) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (19) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (20) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (21) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (22) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| ファイル操作 (4) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| アクセス権 (5) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す） | `file_operations.copy_acl` / `file_operations.move_acl` |
+| タイムスタンプ (6) | `panel_timestamps.rs` | 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス + 説明ラベル + 更新日時の許容誤差エディット（`ES_NUMBER`）+ 説明ラベル | `file_operations.preserve_dir_timestamps` / `file_operations.timestamp_tolerance_secs` |
+| 確認と自動化 (7) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 操作前の確認 (8) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.unmarked_action` |
+| 無人モード (9) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
+| エディター (10) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
+| ビューアー (11) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `viewer_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
+| ユーザーコマンド (12) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| 自動更新 (13) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| アイコン (14) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (15) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (16) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (17) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (18) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (19) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (20) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (21) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (22) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (23) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (24) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >
-> 「一般」「外観」「クラウド」はツリーの親ノードとして機能するのみで、専用コントロールを持たない。
+> 「一般」「ファイル操作」「確認と自動化」「外観」「クラウド」はツリーの親ノードとして機能するのみで、
+> 専用コントロールを持たない。
 > `CATEGORIES` 上は `make_panel: None` で、パネル自体は他と同様に生成されるが
 > `EmptyPanel`（`panel.rs`）で中身は空。
 

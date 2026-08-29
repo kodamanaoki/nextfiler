@@ -15,6 +15,7 @@
 
 use crate::application::folder_compare::{FolderIndex, ItemDiff};
 use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
+use crate::domain::timestamp_tolerance::TimestampTolerance;
 use crate::domain::virtual_path::VirtualPath;
 
 /// 同期モード。どちらも「左（アクティブペイン）を正」として右を近づける片方向で、
@@ -120,9 +121,10 @@ pub fn classify_level(
     source_items: &[FileItem],
     target_items: &[FileItem],
     case: NameEquivalence,
+    tolerance: TimestampTolerance,
 ) -> LevelOutcome {
-    let source_index = index_of(source_items, case);
-    let target_index = index_of(target_items, case);
+    let source_index = index_of(source_items, case, tolerance);
+    let target_index = index_of(target_items, case, tolerance);
     let mut out = LevelOutcome::default();
 
     for item in source_items {
@@ -197,8 +199,12 @@ pub fn classify_level(
     out
 }
 
-fn index_of(items: &[FileItem], case: NameEquivalence) -> FolderIndex {
-    let mut index = FolderIndex::new(case);
+fn index_of(
+    items: &[FileItem],
+    case: NameEquivalence,
+    tolerance: TimestampTolerance,
+) -> FolderIndex {
+    let mut index = FolderIndex::new(case, tolerance);
     for item in items {
         index.add(item);
     }
@@ -371,6 +377,14 @@ mod tests {
     }
 
     fn classify(source: Vec<FileItem>, target: Vec<FileItem>) -> LevelOutcome {
+        classify_with(source, target, TimestampTolerance::default())
+    }
+
+    fn classify_with(
+        source: Vec<FileItem>,
+        target: Vec<FileItem>,
+        tolerance: TimestampTolerance,
+    ) -> LevelOutcome {
         classify_level(
             &left(),
             &right(),
@@ -378,6 +392,7 @@ mod tests {
             &under(r"C:\src", source),
             &under(r"D:\dst", target),
             NameEquivalence::IgnoreCase,
+            tolerance,
         )
     }
 
@@ -511,6 +526,7 @@ mod tests {
             &under(r"C:\src\a", vec![file("b.txt", 1, 100)]),
             &[],
             NameEquivalence::IgnoreCase,
+            TimestampTolerance::default(),
         );
         assert_eq!(out.entries[0].relative, "a/b.txt");
     }
@@ -546,6 +562,26 @@ mod tests {
         let out = classify(vec![parent.clone()], vec![parent]);
         assert!(out.entries.is_empty());
         assert!(out.descend.is_empty());
+    }
+
+    /// 許容差は `classify_level` を素通りして索引まで届く（#1485）。
+    ///
+    /// 同期は比較マークと**同じ索引**を通るので、片方だけに設定が届かない配線でも
+    /// `folder_compare` のテストは緑のまま——ここで受け取った値が判定を変えることを見る。
+    #[test]
+    fn the_tolerance_reaches_the_index_through_classify_level() {
+        let source = vec![file("a.txt", 10, 101)];
+        let target = vec![file("a.txt", 10, 100)];
+
+        // 既定（2 秒）では 1 秒差は差分にならない。
+        assert!(
+            classify(source.clone(), target.clone()).entries.is_empty(),
+            "既定の許容差で 1 秒差が差分になった"
+        );
+        // 厳密にすると同じ 1 秒差が「新しい」になる。
+        let strict = classify_with(source, target, TimestampTolerance::STRICT);
+        assert_eq!(strict.entries.len(), 1);
+        assert!(strict.entries[0].diff.newer);
     }
 
     #[test]

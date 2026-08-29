@@ -117,13 +117,22 @@ pub(crate) enum Side {
     Dest,
 }
 
-/// 更新日時が新しい側。どちらかが欠測、または同時刻なら `None`（印を付けない）。
+/// 更新日時が新しい側。どちらかが欠測、または「同時刻」なら `None`（印を付けない）。
+///
+/// **「同時刻」の幅は [`ConflictInfo::timestamp_tolerance`] が決める**（#1485）。FAT/exFAT の
+/// 2 秒粒度やクラウド往復の丸めで生じたずれに「新しい」と付けると、内容が同じファイルを
+/// 上書きするかどうかの判断で毎回誤った材料を見せることになる。判定そのものは
+/// [`TimestampTolerance::is_newer`](crate::domain::timestamp_tolerance::TimestampTolerance::is_newer)
+/// が単一ソースで、比較マーク（#861）・フォルダー同期（#940）と同じ規則になる。
 pub(crate) fn newer_side(info: &ConflictInfo) -> Option<Side> {
-    let (a, b) = (info.source.modified?, info.dest.modified?);
-    match a.cmp(&b) {
-        std::cmp::Ordering::Greater => Some(Side::Source),
-        std::cmp::Ordering::Less => Some(Side::Dest),
-        std::cmp::Ordering::Equal => None,
+    let (a, b) = (info.source.modified, info.dest.modified);
+    let tolerance = info.timestamp_tolerance;
+    if tolerance.is_newer(a, b) {
+        Some(Side::Source)
+    } else if tolerance.is_newer(b, a) {
+        Some(Side::Dest)
+    } else {
+        None
     }
 }
 
@@ -974,6 +983,36 @@ mod tests {
         assert_eq!(newer_side(&equal), None);
         let missing = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, None));
         assert_eq!(newer_side(&missing), None);
+    }
+
+    /// 印は許容誤差を**超えた**差にだけ付く（#1485）。
+    ///
+    /// 既定（2 秒）で 1 秒差が印なしになり、`0` を刻むと同じ 1 秒差に印が付く——**両向き**を
+    /// 見るのは、`newer_side` が `is_newer` を 2 回（順・逆）呼ぶ形で、片側だけ許容差に通しても
+    /// 順方向しか見ないテストは緑のまま通るため。
+    #[test]
+    fn the_newer_marker_follows_the_tolerance() {
+        use crate::domain::timestamp_tolerance::TimestampTolerance;
+
+        // 既定の 2 秒。1 秒差はどちらにも印が付かない。
+        let within = ConflictInfo::new("a.txt", side(None, Some(101)), side(None, Some(100)));
+        assert_eq!(newer_side(&within), None);
+        let within_dest = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, Some(101)));
+        assert_eq!(newer_side(&within_dest), None);
+
+        // 厳密比較を刻むと、同じ 1 秒差に印が付く。
+        let strict = within
+            .clone()
+            .with_timestamp_tolerance(TimestampTolerance::STRICT);
+        assert_eq!(newer_side(&strict), Some(Side::Source));
+        let strict_dest = within_dest
+            .clone()
+            .with_timestamp_tolerance(TimestampTolerance::STRICT);
+        assert_eq!(newer_side(&strict_dest), Some(Side::Dest));
+
+        // 許容差を超えれば既定でも付く。
+        let beyond = ConflictInfo::new("a.txt", side(None, Some(103)), side(None, Some(100)));
+        assert_eq!(newer_side(&beyond), Some(Side::Source));
     }
 
     #[test]

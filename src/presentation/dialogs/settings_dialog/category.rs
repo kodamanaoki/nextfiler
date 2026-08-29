@@ -48,6 +48,7 @@ pub mod panel_migemo;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
 pub mod panel_theme;
+pub mod panel_timestamps;
 pub mod panel_unattended;
 pub mod panel_user_commands;
 pub mod panel_viewer;
@@ -128,14 +129,36 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_startup::create(hwnd, font, dpi, deps.config)
         }),
     },
-    // ファイル操作（#1583）。コピー / 移動でのアクセス権（ACL）の扱い。「表示」の隣に置くのは、
-    // 一覧の見え方とは別の「運ぶときの既定」をまとめる場所がここになるため。
+    // ファイル操作（#1583 / #1486 / #1485）。「運ぶときに何を保つか」をまとめる場所。
+    // 「表示」の隣に置くのは、一覧の見え方とは別の「運ぶときの既定」だから。
+    //
+    // **枝にしてあるのは高さが足りないから**（#1448 の「確認と自動化」と同じ理由）。パネル
+    // 領域は 96dpi 換算で 446px で、アクセス権のコンボ 2 つ + 説明だけで 394px を使う。
+    // 更新日時の保持（#1486）と比較の許容差（#1485）——どちらも説明が長い——は 1 枚に載らない。
     CategorySpec {
         id: "file-operations",
         i18n_key: "dialog-settings-category-file-operations",
         parent: Some("general"),
+        make_panel: None,
+    },
+    // アクセス権（#1583）。コピー / 移動先の ACL をどう扱うか。
+    CategorySpec {
+        id: "file-operations-acl",
+        i18n_key: "dialog-settings-category-file-operations-acl",
+        parent: Some("file-operations"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_file_operations::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // タイムスタンプ（#1486 / #1485）。運んだフォルダーの更新日時を保つか・更新日時の比較で
+    // どこまでを「同時刻」とみなすか。**同じ `[file_operations]` を触る 2 枚目**で、書き戻しは
+    // どちらも clone-modify-write なので走査順に依存しない。
+    CategorySpec {
+        id: "file-operations-timestamps",
+        i18n_key: "dialog-settings-category-file-operations-timestamps",
+        parent: Some("file-operations"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_timestamps::create(hwnd, font, dpi, deps.config)
         }),
     },
     // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に

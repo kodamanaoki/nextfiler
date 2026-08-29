@@ -38,6 +38,7 @@ pub mod shortcut;
 pub mod split_size;
 pub mod sync_status;
 pub mod tag;
+pub mod timestamp_tolerance;
 pub mod update_check;
 pub mod user_command;
 pub mod virtual_path;

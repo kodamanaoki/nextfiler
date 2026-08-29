@@ -159,6 +159,7 @@ fn run_copy(
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: TransferSource::all_from(vec![src], Vec::new(), &src_fs),
         dest: dest_dir,
         dest_fs,

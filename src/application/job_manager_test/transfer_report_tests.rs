@@ -76,6 +76,7 @@ fn copy_job(
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(vec![
             (dup, "dup.txt".into(), src_fs.clone()),
             (fresh, "fresh.txt".into(), src_fs.clone()),
@@ -135,6 +136,7 @@ fn a_move_reports_its_skipped_items_too() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(vec![
             (dup.clone(), "dup.txt".into(), src_fs.clone()),
             (fresh, "fresh.txt".into(), src_fs.clone()),

@@ -8,18 +8,16 @@
 //!
 //! 判定の対象外（`..`）を弾くのは呼び出し側の責務。[`FolderIndex`] は `..` を索引に入れないため、
 //! `..` をそのまま [`FolderIndex::diff_of`] へ渡すと `missing` になる。
+//!
+//! 更新日時の新旧は [`TimestampTolerance`] を超えた差だけで付ける（#1485）。以前はこの
+//! モジュールが 2 秒をハードコードしていたが、**FAT / クラウド往復の粒度は環境で違う**ので
+//! 設定から来る値を索引が持つ形にした。既定は同じ 2 秒なので、設定を触らなければ判定は変わらない。
 
 use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
+use crate::domain::timestamp_tolerance::TimestampTolerance;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-
-/// 更新日時の比較で「同時刻」とみなす許容差。
-///
-/// FAT/exFAT の更新日時は 2 秒粒度で、クラウド FS も往復で秒未満が丸められることがある。
-/// 厳密比較にすると USB メモリへコピーした直後のファイルが恒久的に「新しい」と判定され、
-/// バックアップ確認という主用途で毎回誤マークが出るため許容差を設ける。
-pub const MTIME_TOLERANCE: Duration = Duration::from_secs(2);
+use std::time::SystemTime;
 
 /// マーク対象にする差分の種類（複数選べ、いずれかに該当すればマークする）。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -51,9 +49,9 @@ impl Default for CompareCriteria {
 pub struct ItemDiff {
     /// 逆ペインに同名の相手が居ない（種別違いを含む。[`FolderIndex::diff_of`] 参照）。
     pub missing: bool,
-    /// 相手より新しい（[`MTIME_TOLERANCE`] を超えて）。
+    /// 相手より新しい（[`TimestampTolerance`] を超えて）。
     pub newer: bool,
-    /// 相手より古い（[`MTIME_TOLERANCE`] を超えて）。
+    /// 相手より古い（[`TimestampTolerance`] を超えて）。
     ///
     /// ミラー同期（#940）が「左を正として右を完全複製する」ために使う。同サイズで右だけが
     /// 新しいファイルは `newer` も `size_differs` も立たず、これが無いと差分なしに見えてしまう。
@@ -107,15 +105,24 @@ pub struct Counterpart<'a> {
 /// 引く側が同じ `case` を通ることでキーが食い違わない。
 pub struct FolderIndex {
     case: NameEquivalence,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。
+    ///
+    /// 索引が持つのは、突き合わせる 2 つの一覧に対して**同じ値**が効くことを型で保証するため。
+    /// 判定のたびに呼び出し側から渡す形にすると、`newer` と `older` が別の許容差で決まる
+    /// （＝どちらも立たない / 両方立つ）状態を作れてしまう。
+    tolerance: TimestampTolerance,
     by_name: HashMap<String, Facts>,
 }
 
 impl FolderIndex {
-    /// 名前照合の同一性規則を決めて空の索引を作る。`case` は
-    /// [`NameEquivalence::stricter`] で両ペインの FS 能力から求める。
-    pub fn new(case: NameEquivalence) -> Self {
+    /// 名前照合の同一性規則と更新日時の許容差を決めて空の索引を作る。`case` は
+    /// [`NameEquivalence::stricter`] で両ペインの FS 能力から求め、`tolerance` は
+    /// [`AppConfig::timestamp_tolerance`](crate::domain::config::AppConfig::timestamp_tolerance)
+    /// から来る（#1485）。
+    pub fn new(case: NameEquivalence, tolerance: TimestampTolerance) -> Self {
         Self {
             case,
+            tolerance,
             by_name: HashMap::new(),
         }
     }
@@ -185,29 +192,18 @@ impl FolderIndex {
         }
         ItemDiff {
             missing: false,
-            newer: is_newer(item.last_modified, other.modified),
-            older: is_newer(other.modified, item.last_modified),
+            newer: self.tolerance.is_newer(item.last_modified, other.modified),
+            older: self.tolerance.is_newer(other.modified, item.last_modified),
             size_differs: item.size != other.size,
         }
     }
-}
-
-/// `a` が `b` より [`MTIME_TOLERANCE`] を超えて新しいか。
-///
-/// どちらかが不明なら `false`。判定できないものをマークすると、差分コピーの対象が
-/// 「本当に新しいもの」より広がってしまうため、不明側は差分なしへ倒す。
-fn is_newer(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return false;
-    };
-    a.duration_since(b).is_ok_and(|d| d > MTIME_TOLERANCE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::time::UNIX_EPOCH;
+    use std::time::{Duration, UNIX_EPOCH};
 
     /// 更新日時を UNIX epoch からの秒で与えるファイル。
     fn file(name: &str, size: u64, mtime_secs: u64) -> FileItem {
@@ -232,13 +228,30 @@ mod tests {
         )
     }
 
-    /// 既定は大小非区別（Windows ローカル相当）。
+    /// 既定は大小非区別（Windows ローカル相当）・許容差は既定の 2 秒。
     fn index(items: &[FileItem]) -> FolderIndex {
         index_with(NameEquivalence::IgnoreCase, items)
     }
 
     fn index_with(case: NameEquivalence, items: &[FileItem]) -> FolderIndex {
-        let mut index = FolderIndex::new(case);
+        index_full(case, TimestampTolerance::default(), items)
+    }
+
+    /// 許容差まで指定する索引（#1485）。
+    fn index_tolerating(secs: u32, items: &[FileItem]) -> FolderIndex {
+        index_full(
+            NameEquivalence::IgnoreCase,
+            TimestampTolerance::from_secs(secs),
+            items,
+        )
+    }
+
+    fn index_full(
+        case: NameEquivalence,
+        tolerance: TimestampTolerance,
+        items: &[FileItem],
+    ) -> FolderIndex {
+        let mut index = FolderIndex::new(case, tolerance);
         for item in items {
             index.add(item);
         }
@@ -374,6 +387,32 @@ mod tests {
         let other = index(&[file("a.txt", 10, 100)]);
         assert!(!other.diff_of(&file("a.txt", 10, 102)).newer);
         assert!(other.diff_of(&file("a.txt", 10, 103)).newer);
+    }
+
+    /// 許容差は索引が持つ値で決まる（#1485）。
+    ///
+    /// **`newer` と `older` の両方**を見る——片方だけを許容差に通す実装でも、順方向しか
+    /// 見ないテストは緑のままになり、ミラー同期（`older` を使う側）だけが古い判定で動く。
+    #[test]
+    fn the_tolerance_the_index_carries_decides_the_verdict() {
+        // 厳密（0 秒）: 1 秒差でも新旧が付く。
+        let strict = index_tolerating(0, &[file("a.txt", 10, 100)]);
+        assert!(strict.diff_of(&file("a.txt", 10, 101)).newer);
+        assert!(strict.diff_of(&file("a.txt", 10, 99)).older);
+
+        // 緩め（1 時間）: 夏時間ぶんの 1 時間差までは同時刻。
+        let loose = index_tolerating(3600, &[file("a.txt", 10, 10_000)]);
+        assert_eq!(
+            loose.diff_of(&file("a.txt", 10, 13_600)),
+            ItemDiff::default(),
+            "ちょうど 1 時間差は同時刻"
+        );
+        assert!(loose.diff_of(&file("a.txt", 10, 13_601)).newer);
+        assert!(loose.diff_of(&file("a.txt", 10, 6_399)).older);
+        assert!(
+            !loose.diff_of(&file("a.txt", 10, 6_400)).older,
+            "ちょうど 1 時間古いのも同時刻"
+        );
     }
 
     #[test]

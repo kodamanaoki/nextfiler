@@ -1215,6 +1215,8 @@ settings-startup-home = ホームを開く
 settings-startup-browse = 参照...
 
 dialog-settings-category-file-operations = ファイル操作
+dialog-settings-category-file-operations-acl = アクセス権
+dialog-settings-category-file-operations-timestamps = タイムスタンプ
 settings-file-operations-description = コピーと移動でアクセス権（NTFS のアクセス許可）をどう扱うかを選びます。既定はどちらも Windows と同じ扱いです。設定を変えると、転送し終えたあとで運んだ項目のアクセス許可を書き換えます。効くのは同じドライブのローカルフォルダーどうしだけで、クラウドやネットワーク上の場所では無視されます。
 settings-file-operations-copy-acl-label = コピー先・複製先のアクセス権
 settings-file-operations-copy-acl-inherit = 運び先フォルダーから継承する（Windows と同じ）
@@ -1224,6 +1226,8 @@ settings-file-operations-move-acl-keep = 移動元のアクセス権を保持す
 settings-file-operations-move-acl-reinherit = 移動先フォルダーから継承し直す
 settings-file-operations-preserve-dir-timestamps = コピー・移動でフォルダーの更新日時を保持する
 settings-file-operations-preserve-dir-timestamps-description = 運んだフォルダーの更新日時を、コピー元・移動元と同じ日時に戻します。オフのときは中身を書き込んだ時刻になります。既にあるフォルダーへ混ぜて運んだ場合は、そのフォルダー自身の更新日時も出所の日時になります。クラウドや接続先では、日時の変更に対応している場合だけ反映されます。
+settings-timestamps-tolerance-label = 更新日時の許容誤差（秒）
+settings-timestamps-tolerance-description = 更新日時の差がこの秒数以内なら「同じ日時」として扱います。空欄なら 2 秒、0 で厳密に比べます。USB メモリ（FAT / exFAT）や書庫の中は日時を 2 秒きざみでしか持てず、クラウドとの往復でも秒未満が丸められるため、中身が同じファイルでも毎回「新しい」と出てしまうのを防ぎます。効くのは「フォルダー比較でマーク」「フォルダーの同期」「上書き確認ダイアログの新しい方の印」で、無人モードの「新しい方を残す」には効きません。
 dialog-settings-category-confirm-automation = 確認と自動化
 dialog-settings-category-confirm-before = 操作前の確認
 dialog-settings-category-confirm-unattended = 無人モード

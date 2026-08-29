@@ -1612,8 +1612,11 @@ impl UndoController {
         // スナップショットが無く、前向きで揃えた値は宛先フォルダーが現に持っている——それを
         // 運び戻すと元の状態に戻る。設定に従わないと、ボリューム跨ぎの移動の Undo が
         // 「戻したのに日時だけ転送時刻」を作る。
-        let preserve_dir_timestamps =
-            super::file_operation_controller::transfer_policy(state).preserve_dir_timestamps;
+        // 更新日時の許容差（#1485）も同じ 1 世代の設定から取る。読むのを 1 回にしないと、
+        // 同じ戻し転送のなかで 2 つの世代の設定が混ざる。
+        let policy = super::file_operation_controller::transfer_policy(state);
+        let preserve_dir_timestamps = policy.preserve_dir_timestamps;
+        let config_timestamp_tolerance = policy.timestamp_tolerance;
         let job_id = Self::with_jm(state, |jm| match &entry.record {
             OperationRecord::Rename {
                 fs,
@@ -1667,6 +1670,10 @@ impl UndoController {
                         // 「取り消したい操作が上書きしていた」ときで、そこを設定の方針で
                         // 黙って処理すると取り消しが 2 度目の破壊になる。ここは確認を出す。
                         unattended: None,
+                        // 許容差（#1485）は**設定どおり**。無人モードと違って「何をするか」を
+                        // 決めないので、戻し転送で黙らせる理由が無い——出す確認ダイアログの
+                        // 「新しい」印が、前向きの転送と同じ規則で付くほうが読み違えない。
+                        timestamp_tolerance: config_timestamp_tolerance,
                     },
                 )
             }

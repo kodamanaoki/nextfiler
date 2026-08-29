@@ -963,6 +963,9 @@ pub struct CopyJob {
     pub preserve_dir_timestamps: bool,
     /// 無人モードの既定動作（#1448）。設定から解いた値で、`None` は現行挙動＝衝突のたびに確認。
     pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログの「新しい」印に効く。
+    /// 無人モードの「新しい方を残す」は**これを見ない**（`domain::job_ui::keep_newer` 参照）。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl FileJob for CopyJob {
@@ -973,8 +976,12 @@ impl FileJob for CopyJob {
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         // 無人モード（#1448）ならリゾルバが方針で即答し、delegate へは一度も尋ねない。
-        let mut conflict =
-            ConflictResolver::for_policy(ctx.ui, self.items.len() > 1, self.unattended);
+        let mut conflict = ConflictResolver::for_policy(
+            ctx.ui,
+            self.items.len() > 1,
+            self.unattended,
+            self.timestamp_tolerance,
+        );
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
@@ -1109,6 +1116,8 @@ pub struct MoveJob {
     /// 無人モードの既定動作（#1448）。規約は [`CopyJob`] と同じ。**Undo の戻し転送は常に
     /// `None`**（取り消しが 2 度目の破壊にならないように）。
     pub unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+    /// 更新日時の許容差（#1485）。規約は [`CopyJob`] と同じ。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl FileJob for MoveJob {
@@ -1118,8 +1127,12 @@ impl FileJob for MoveJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様）。
-        let mut conflict =
-            ConflictResolver::for_policy(ctx.ui, self.items.len() > 1, self.unattended);
+        let mut conflict = ConflictResolver::for_policy(
+            ctx.ui,
+            self.items.len() > 1,
+            self.unattended,
+            self.timestamp_tolerance,
+        );
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();
@@ -2391,6 +2404,9 @@ pub struct SyncScanJob {
     pub target_fs: Arc<dyn FileSystem>,
     /// 収集先。UI スレッドが完了時に読み出してプレビューへ渡す。
     pub collected: Arc<Mutex<SyncScan>>,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。比較マーク（#861）と同じ索引を通るので、
+    /// **同じ 2 つのフォルダーを見比べたときの判定が両者で一致する**。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl SyncScanJob {
@@ -2412,7 +2428,15 @@ impl SyncScanJob {
         ) else {
             return Ok(());
         };
-        let out = classify_level(source, target, prefix, &source_items, &target_items, case);
+        let out = classify_level(
+            source,
+            target,
+            prefix,
+            &source_items,
+            &target_items,
+            case,
+            self.timestamp_tolerance,
+        );
         let found = {
             let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
             guard.entries.extend(out.entries);
@@ -2501,6 +2525,12 @@ pub struct SyncApplyJob {
     pub source_fs: Arc<dyn FileSystem>,
     pub target_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
+    /// 更新日時の許容差（#1485）。**承認済みの上書きには使わない**——事前承認のリゾルバは
+    /// delegate へ尋ねないので刻む先が無い。使うのは
+    /// [`copy_differences`](Self::copy_differences) の「想定外の衝突」側で、そこは実際に
+    /// 上書き確認ダイアログが出る。走査（`SyncScanJob`）と同じ値を運ばないと、同じ 1 回の
+    /// 同期のなかでプレビューとダイアログが別々の規則で「新しい」を決める。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl SyncApplyJob {
@@ -2557,7 +2587,11 @@ impl SyncApplyJob {
         // 「プレビューに反映されない変更は起きない」に反する）。そちらは通常どおり確認へ回す。
         let silent = NoopJobUiDelegate;
         let mut preapproved = ConflictResolver::preapproved(&silent);
-        let mut unexpected = ConflictResolver::new(ctx.ui, true);
+        // 想定外の衝突は**実際にダイアログを出す**ので、走査と同じ許容差を刻む（#1485）。
+        // ここを `new` のままにすると、`timestamp_tolerance_secs` を設定した利用者の同期で、
+        // プレビューの差分判定とダイアログの「新しい」印が別の規則で決まる。
+        let mut unexpected =
+            ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
         for (dest_dir, overwrite, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {
                 &mut preapproved
