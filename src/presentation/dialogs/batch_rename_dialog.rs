@@ -37,6 +37,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWN,
@@ -929,22 +930,27 @@ fn set_preset_combo_selection(window: HWND, index: Option<usize>) {
     }
 }
 
-/// 指定 ID のコントロールがキーボードフォーカスを持っているか。
-fn is_focused(window: HWND, ctrl_id: i32) -> bool {
+/// 指定 ID のコントロール**か、その子孫**がキーボードフォーカスを持っているか。
+///
+/// **`GetFocus() == GetDlgItem(window, ctrl_id)` では COMBOBOX を判定できない。**
+/// `CBS_DROPDOWN` のコンボは `WM_SETFOCUS` を内側の EDIT（コンボが自分で作る子窓）へ渡すので、
+/// `GetFocus()` がコンボ自身の HWND を返すことは無い。等値で書いた最初の実装は実機で
+/// **1 度も真にならず**、名前の欄で押した Enter がそのまま一括リネームを実行していた
+/// （実測: `GetFocus()` は `cls=Edit` / コンボの子 id 1001 を返す）。親を辿って判定する。
+fn is_focus_within(window: HWND, ctrl_id: i32) -> bool {
     unsafe {
         let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) else {
             return false;
         };
-        GetFocus() == ctrl
-    }
-}
-
-/// 指定 ID へキーボードフォーカスを移す。
-fn focus_control(window: HWND, ctrl_id: i32) {
-    unsafe {
-        if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
-            let _ = SetFocus(Some(ctrl));
+        let mut cur = GetFocus();
+        while !cur.0.is_null() {
+            if cur == ctrl {
+                return true;
+            }
+            // 最上位まで辿れば `GetParent` が失敗する（＝ここで終わる）。
+            cur = GetParent(cur).unwrap_or_default();
         }
+        false
     }
 }
 
@@ -1773,23 +1779,21 @@ impl DialogState {
         self.apply_preset_button_states(window, &name);
     }
 
-    /// 与えた名前で「保存」「削除」の有効/無効を決める（判定は
-    /// [`preset_button_states`]）。
+    /// 与えた名前で「保存」「削除」の有効/無効を決める（判定は [`preset_button_states`]）。
     ///
-    /// **無効にする前にフォーカスを名前の欄へ逃がす。** `EnableWindow(FALSE)` は、対象が
-    /// フォーカスを持っているとフォーカスを NULL にする。マウスで「削除」を押した直後は
-    /// まさにそのボタンがフォーカスを持っているので、そのまま無効化すると
-    /// `IsDialogMessageW` の巡回対象が消え、以降 Tab も Esc も Enter も効かなくなる
-    /// （どこかをクリックするまでキーボードで操作できない）。逃がす先は名前の欄——削除しても
-    /// 文字を残す仕様なので、そのまま打ち直せる場所である。
+    /// `EnableWindow(FALSE)` は対象がフォーカスを持っているとフォーカスを NULL にするので、
+    /// 「押した直後にそのボタンを無効化する」形は原理的にキーボードを殺しうる。**が、この 2 つの
+    /// ボタンについては実機で起きない**——無効化へ至る経路は「保存」「削除」（どちらも直前に
+    /// 確認の `MessageBox` を出す）と名前の打鍵の 3 つで、前者では MessageBox が閉じるときに
+    /// 所有者へフォーカスを返すため押した時点のボタンは既にフォーカスを持たず（実測: 削除直後の
+    /// `GetFocus()` はダイアログ窓自身）、後者ではフォーカスは名前の欄にある。
+    ///
+    /// 先に逃がす分岐を書いてみたが、上記のとおり**どの経路からも通らなかった**ので置いていない
+    /// ——通らないコードは、次に読む人へ「ここは守られている」という嘘の安心を与える。
     fn apply_preset_button_states(&self, window: HWND, name: &str) {
         let (can_save, can_delete) = preset_button_states(&self.presets, name);
-        for (ctrl_id, enabled) in [(ID_PRESET_SAVE, can_save), (ID_PRESET_DELETE, can_delete)] {
-            if !enabled && is_focused(window, ctrl_id) {
-                focus_control(window, ID_PRESET_COMBO);
-            }
-            enable_control(window, ctrl_id, enabled);
-        }
+        enable_control(window, ID_PRESET_SAVE, can_save);
+        enable_control(window, ID_PRESET_DELETE, can_delete);
     }
 
     /// 選択中の操作に応じてパラメーター行を出し分け、意味を持たない欄を無効化する。
@@ -1991,7 +1995,10 @@ impl DialogHandler for DialogState {
                 // （下の「既定ボタンが無効でも届きうる」と同じ経路）。畳まないと、
                 // **プリセット名を打って保存のつもりで押した Enter で一括リネームが走る。**
                 // Undo できるとはいえ、保存の打鍵で破壊的操作が起きるのは驚きである。
-                if is_focused(window, ID_PRESET_COMBO) {
+                //
+                // 判定に [`is_focus_within`] を使うのは必須。コンボはフォーカスを内側の EDIT へ
+                // 渡すので、等値で書くとこの分岐は**実機で 1 度も通らない**（実測済み）。
+                if is_focus_within(window, ID_PRESET_COMBO) {
                     self.on_preset_save(window);
                     return LRESULT(0);
                 }
