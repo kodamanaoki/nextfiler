@@ -898,6 +898,97 @@ fn unattended_skip_keeps_the_source_of_what_it_did_not_move() {
     assert!(dest_dir.join("fresh.txt").exists());
 }
 
+/// 既存フォルダーへ**移動**したとき、空になった出所フォルダーが残らない（PR#1909 の P2）。
+///
+/// マージのために降りたフォルダーは子だけが `MoveItem` に積まれ、フォルダー自身は移動され
+/// ない。始末しないと全部運び終えても空の殻が出所に残り、利用者からは**移動したのにコピー
+/// されただけ**に見える。
+#[test]
+fn moving_into_an_existing_folder_leaves_no_empty_source() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    // 衝突が 1 件も無いので、降りた先の子は全部運ばれて出所は空になる。
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+    std::fs::write(dest_box.join("other.txt"), b"OLD").expect("write dest other");
+
+    transfer::move_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("move");
+
+    assert!(dest_box.join("fresh.txt").exists(), "子が運ばれていない");
+    assert!(
+        dest_box.join("other.txt").exists(),
+        "宛先に元からあったものを消している"
+    );
+    assert!(
+        !src_box.exists(),
+        "空になった出所フォルダーが残っている（移動がコピー相当に見える）"
+    );
+}
+
+/// **スキップした子が残っている出所フォルダーは消さない**（PR#1909 の P2）。
+///
+/// ここを `remove_dir_all` などで畳むと、利用者が「運ばない」と決めたファイルごと消える。
+/// `remove_dir` は空でなければ失敗するので、判定を足さずにこの不変条件が成立する——
+/// **その成立を測る**のがこのテスト。
+#[test]
+fn moving_keeps_a_source_folder_that_still_holds_a_skipped_child() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    std::fs::write(dest_box.join("dup.txt"), b"OLD").expect("write dest dup");
+    std::fs::write(src_box.join("dup.txt"), b"NEW").expect("write src dup");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+
+    transfer::move_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("move");
+
+    assert!(
+        src_box.join("dup.txt").exists(),
+        "スキップした子を消している"
+    );
+    assert_eq!(
+        std::fs::read(src_box.join("dup.txt")).expect("read skipped"),
+        b"NEW"
+    );
+    assert!(
+        !src_box.join("fresh.txt").exists(),
+        "運んだ子が出所に残っている"
+    );
+    assert!(dest_box.join("fresh.txt").exists());
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dest dup"),
+        b"OLD",
+        "衝突した宛先を上書きしている"
+    );
+}
+
 /// スキップは**衝突する項目だけ**を落とす（#1448）。
 ///
 /// 衝突していない項目まで落ちると、無人モードの一括コピーが「成功したのに何も運ばれない」に

@@ -165,11 +165,21 @@ fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
         flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
     }
     if let Some(policy) = handling.unattended {
-        // 「無人」なので、どの方針でも確認は出さない。スキップは衝突項目を渡していないため
-        // ここが効くのは、判定してから転送するまでの間に宛先が現れた場合だけ（そのときは
-        // 上書きになる。尋ねられない以上どちらかに倒すしかなく、方針の無い他の確認——
-        // フォルダー作成など——を出さないほうを採る）。
-        flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+        // フォルダー作成の確認はどの方針でも出さない（方針と無関係な問いなので）。
+        flags |= FOF_NOCONFIRMMKDIR;
+        // **上書き確認の抑止はスキップにだけ付けない。**
+        //
+        // 他の 3 方針は「衝突したらこうする」をシェルへ預けているので、抑止しないと預けた
+        // 判断がダイアログに化ける。スキップは衝突項目を**渡していない**ので、抑止しなくても
+        // 通常は確認が出ない——出るとしたら [`expand_colliding_folders`] の存在確認から
+        // `PerformOperations` までの間に別プロセスが同名を作った本物のレースだけで、そこで
+        // 抑止していると `Skip` が**既存を無確認で上書きする**（公開契約と正反対）。
+        //
+        // レースで確認が出れば無人運転は止まるが、**止まるほうが壊すよりよい**。項目を
+        // 一括で積んでから実行する以上、競合窓は理屈のうえで必ず開く。
+        if policy != UnattendedPolicy::Skip {
+            flags |= FOF_NOCONFIRMATION;
+        }
         match policy {
             UnattendedPolicy::Overwrite | UnattendedPolicy::Skip => {}
             // シェルの自動改名。付く綴りは OS とロケールが決める（実測: 日本語 Windows は
@@ -220,22 +230,29 @@ fn is_plain_dir(path: &Path) -> bool {
 /// 無い（降りた先の親は必ず既存）。出所の reparse point には降りない（#1516 と同じ規約。
 /// 自分の祖先を指すジャンクションで際限なく深くなる）。
 ///
-/// 第 2 の戻り値は**運ぶつもりだったのに渡せなかった**項目——列挙に失敗したフォルダーと、
-/// シェルで指せない名前の子（[`transfer_items`] の冒頭が top-level に対して行うのと同じ選別）。
-/// これは `ItemsNotTransferred`（#1720）の対象で、**方針どおりスキップした項目とは別に数える**。
+/// # 戻り値
+///
+/// 1. シェルへ積む項目。
+/// 2. **運ぶつもりだったのに渡せなかった**項目——列挙に失敗したフォルダーと、シェルで指せない
+///    名前の子（[`transfer_items`] の冒頭が top-level に対して行うのと同じ選別）。これは
+///    `ItemsNotTransferred`（#1720）の対象で、**方針どおりスキップした項目とは別に数える**。
+/// 3. **降りた出所のフォルダー**。move では子だけが `MoveItem` に積まれ、開いた出所の
+///    フォルダー自身には何も発行されないので、全部運び終えても空の殻が残る（＝移動したのに
+///    コピー相当に見える）。呼び出し側が転送後に [`remove_emptied_sources`] で始末する。
 fn expand_colliding_folders(
     handling: ConflictHandling,
     intended: Vec<IntendedItem>,
-) -> (Vec<IntendedItem>, Vec<PathBuf>) {
+) -> (Vec<IntendedItem>, Vec<PathBuf>, Vec<PathBuf>) {
     // 降りきった先（フォルダーでない衝突）をシェルへ渡すか、落とすか。
     let drop_leaves = match handling.unattended {
         Some(UnattendedPolicy::Skip) => true,
         Some(UnattendedPolicy::KeepBoth) => false,
         // 上書き・新しい方はシェルがマージの中でファイル単位に適用する。既定と事前承認も同じ。
-        _ => return (intended, Vec::new()),
+        _ => return (intended, Vec::new(), Vec::new()),
     };
     let mut kept = Vec::new();
     let mut unresolved = Vec::new();
+    let mut opened = Vec::new();
     // 明示スタックで降りる。再帰にすると呼び出し段数が階層の深さになる。
     let mut stack = intended;
     stack.reverse();
@@ -253,6 +270,8 @@ fn expand_colliding_folders(
             }
             continue;
         }
+        // ここから先は「降りる」ことが確定している。move の後始末のために控える。
+        opened.push(item.src.clone());
         let mut children = Vec::new();
         match std::fs::read_dir(&item.src) {
             Ok(entries) => {
@@ -295,7 +314,30 @@ fn expand_colliding_folders(
             });
         }
     }
-    (kept, unresolved)
+    (kept, unresolved, opened)
+}
+
+/// [`expand_colliding_folders`] が開いた出所フォルダーのうち、**空になったものだけ**を消す
+/// （move の後始末。PR#1909 の P2）。
+///
+/// 降りた先の子は個別に `MoveItem` へ積まれるので、開いたフォルダー自身は移動されない。
+/// 全部運び終えても空の殻が出所に残り、利用者からは「移動したのにコピーされただけ」に見える。
+///
+/// **深い順に消す**——親を先に試すと、まだ子フォルダーが残っていて失敗する。空でない
+/// フォルダー（スキップした子・運べなかった子が残っている）は `remove_dir` が失敗するので、
+/// 「空のときだけ」は追加の判定を書かずに成立する。**`remove_dir_all` は使わない**
+/// （残っている子ごと消してしまう）。
+fn remove_emptied_sources(opened: Vec<PathBuf>) {
+    let mut opened = opened;
+    // 深い順。`components()` の数で比べる（文字列長では `ab` と `aa` を取り違える）。
+    opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in opened {
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => log::info!("空になった出所フォルダーを削除: {dir:?}"),
+            // 空でなければ失敗する。それが正しい振る舞いなので警告にしない。
+            Err(e) => log::debug!("出所フォルダーは空でないため残す: {dir:?} ({e})"),
+        }
+    }
 }
 
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
@@ -485,7 +527,7 @@ fn transfer_items(
     // **方針どおり落とした項目は `unresolved` へ入れない**——利用者が選んだとおりに転送しなかった
     // のであって、「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。運ぶ
     // つもりで渡せなかったぶんだけが第 2 の戻り値で返る。
-    let (intended, undeliverable) = expand_colliding_folders(handling, intended);
+    let (intended, undeliverable, opened_sources) = expand_colliding_folders(handling, intended);
     unresolved.extend(undeliverable);
     // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
     // 突き合わせ（`build_outcomes`）が黙ってずれる。
@@ -709,6 +751,13 @@ fn transfer_items(
     // Undo が一つ前の無関係な操作を取り消す。ただし失敗時の捕捉漏れは
     // [`Uncaptured::Drop`]＝「転送していない」として扱う（成功時の安全側の推定は、
     // 全項目が queue できたと分かっているからこそ成り立つ）。
+    // 開いた出所フォルダーの後始末（PR#1909 の P2）。**move だけ**——copy では出所が残るのが
+    // 正しい。**失敗しても通す**（運べた子のぶんだけ空になっていることがあり、そこを残すと
+    // 「移動したのにコピーされただけ」の殻が積み上がる）。空でないフォルダーは残る。
+    if mode == TransferMode::Move && !opened_sources.is_empty() {
+        remove_emptied_sources(opened_sources);
+    }
+
     let captured = captured.borrow();
     match failure {
         Some(e) => (
@@ -909,16 +958,28 @@ mod tests {
     fn each_policy_maps_to_its_own_shell_flags() {
         let flags = |p| native_flags(ConflictHandling::unattended(p));
 
-        // どの方針でも「無人」なので確認は出さない。
+        // 方針と無関係な問い（フォルダー作成）はどの方針でも出さない。
         for policy in [
             UnattendedPolicy::Overwrite,
             UnattendedPolicy::Skip,
             UnattendedPolicy::KeepBoth,
             UnattendedPolicy::KeepNewer,
         ] {
-            assert!(has(flags(policy), FOF_NOCONFIRMATION), "{policy:?}");
             assert!(has(flags(policy), FOF_NOCONFIRMMKDIR), "{policy:?}");
         }
+
+        // 上書き確認の抑止は、判断をシェルへ預けた 3 方針だけ。
+        for policy in [
+            UnattendedPolicy::Overwrite,
+            UnattendedPolicy::KeepBoth,
+            UnattendedPolicy::KeepNewer,
+        ] {
+            assert!(has(flags(policy), FOF_NOCONFIRMATION), "{policy:?}");
+        }
+        // **スキップには付けない**（PR#1909 の P1）。衝突項目は渡していないので通常は確認が
+        // 出ず、出るとしたら判定から実行までに別プロセスが同名を作ったレースだけ。そこで
+        // 抑止していると「スキップ＝既存を残し、書かない」が黙って上書きへ化ける。
+        assert!(!has(flags(UnattendedPolicy::Skip), FOF_NOCONFIRMATION));
 
         // 上書きは「確認しない」だけ（＝シェルの既定動作が置換）。
         let overwrite = flags(UnattendedPolicy::Overwrite);
@@ -952,13 +1013,17 @@ mod tests {
             intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
             intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
         ];
-        let (kept, undeliverable) =
+        let (kept, undeliverable, opened) =
             expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
         assert!(
             undeliverable.is_empty(),
             "方針どおり落とした項目を取りこぼしとして数えている"
+        );
+        assert!(
+            opened.is_empty(),
+            "降りていないのに出所フォルダーを控えている"
         );
     }
 
