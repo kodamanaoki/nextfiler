@@ -709,6 +709,10 @@ impl AppConfig {
 
     /// 登録済みビューアーのコマンドライン前置き（#855）。未登録なら `None`。
     ///
+    /// #1384 以降は [`viewer_rules`](Self::viewer_rules) のどれにも一致しなかったときの
+    /// **フォールバック**でもある。どちらを使うかの判定は
+    /// [`ViewerDispatch`](crate::application::viewer_rules::ViewerDispatch) が持つ。
+    ///
     /// **空白のみの値は未登録として扱う**。設定ダイアログの入力欄を空にした結果は
     /// `Some("")` として保存されるため（書き出し側で `None` へ畳むと「消したのに残る」に
     /// なる）、判定はここへ寄せて 1 か所にする。前後の空白は落とすが、間の空白は
@@ -719,6 +723,21 @@ impl AppConfig {
             .and_then(|c| c.command.as_deref())
             .map(str::trim)
             .filter(|command| !command.is_empty())
+    }
+
+    /// 拡張子パターン別のビューアー振り分け（#1384）。**登録順のまま**返す（＝評価順）。
+    ///
+    /// **パターンか前置きを欠く行は落とす**。設定ダイアログは打ちかけの登録もそのまま保存できる
+    /// ので、「起動先を決められない行が振り分けに効く」のを防ぐ判定はここへ寄せて 1 か所にする
+    /// （`user_commands` と同じ方針）。
+    pub fn viewer_rules(&self) -> Vec<&ViewerRuleConfig> {
+        self.viewer
+            .as_ref()
+            .and_then(|c| c.rules.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter(|rule| rule.is_runnable())
+            .collect()
     }
 
     /// 明示指定されたエディターのコマンドライン前置き（#1490）。未指定なら `None`
@@ -1307,11 +1326,22 @@ pub struct PaneConfig {
     pub inactive_opacity: Option<i64>,
 }
 
-/// 閲覧専用アプリ（ビューアー）の登録（#855）。`[viewer]` セクション。
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+/// 閲覧専用アプリ（ビューアー）の登録（#855 / #1384）。`[viewer]` セクション。
+///
+/// # 振り分けの器を `[viewer]` に置く理由（#1384）
+///
+/// 拡張子別の振り分けは #1358 の「汎用の開くアプリテーブル」と重なるが、**`V` の開き先を
+/// 決める場所はここ 1 か所**にする。`[viewer]`（`V`）と [`EditorConfig`]（`E`）が既に
+/// コマンドごとに分かれている構造へ「`V` も参照する別テーブル」を足すと、どちらが勝つかを
+/// 利用者もコードも毎回考えることになる。#1358 が扱うのは `X`/Enter 側と
+/// [`UserCommandConfig`] の絞り込みで、共有するのは器ではなく**ルールの型と照合器**
+/// （[`ViewerRuleConfig`] と [`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewerConfig {
     /// ビューアーを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「未登録」で、
     /// `V` を押しても起動せずトーストで知らせる。
+    ///
+    /// [`rules`](Self::rules) のどれにも一致しなかったときのフォールバックでもある（#1384）。
     ///
     /// 実行ファイルのパスだけでなく引数も書ける（例:
     /// `"C:\\Program Files\\Notepad++\\notepad++.exe" -multiInst`）。起動時はこの文字列を
@@ -1321,6 +1351,63 @@ pub struct ViewerConfig {
     /// （設定ダイアログの「参照…」で選んだ場合は必要なら自動で囲む）。
     #[serde(default)]
     pub command: Option<String>,
+    /// 拡張子パターン別の振り分け（#1384）。`[[viewer.rules]]` の**並びが評価順**で、先頭から
+    /// 最初に一致した行の前置きで起動する。どれにも一致しなければ [`command`](Self::command) へ
+    /// フォールバックする。
+    ///
+    /// 解釈（パターンの読み方・不完全な行の扱い・評価順）は
+    /// [`ViewerDispatch`](crate::application::viewer_rules::ViewerDispatch) が単独で持つ。
+    /// ここは生の値を運ぶだけで、`None`/未設定は「振り分けなし＝#1384 以前の挙動」を意味する
+    /// （[`IconConfig`] と同じ方針）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<ViewerRuleConfig>>,
+}
+
+/// ビューアーの振り分け 1 件（#1384）。`[[viewer.rules]]` の 1 要素。
+///
+/// パターンと前置きの**どちらかを欠く行は実行対象から落とす**（[`is_runnable`](Self::is_runnable)）。
+/// 設定ダイアログは打ちかけの登録もそのまま保存できる（編集途中の行を消さない）ので、
+/// 「選べない登録が振り分けに効いてしまう」のを防ぐ判定は
+/// [`AppConfig::viewer_rules`] へ寄せて 1 か所にする（[`UserCommandConfig`] と同じ方針）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewerRuleConfig {
+    /// 対象のファイル名パターン（`*.log;*.txt`）。
+    ///
+    /// 読み方は**即時フィルター（`/`）と同一**——`*` / `?` を含めばファイル名全体に対する
+    /// マスクで `;` 区切りの複数マスクが OR、含まなければ**書いたとおりの部分一致**になる
+    /// （[`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
+    /// ここだけ別の読み方にすると、同じ `img[0-9]?.txt` が絞り込みと振り分けで違う意味になる。
+    ///
+    /// **`;` が区切りとして効くのはマスクのときだけ。** `"log;txt"` は「`log` または `txt`」
+    /// ではなく `log;txt` という並びの部分一致になり、事実上どのファイルにも当たらない。
+    #[serde(default)]
+    pub patterns: Option<String>,
+    /// この行に一致したときに起動するコマンドラインの**前置き**。書き方は
+    /// [`ViewerConfig::command`] と同一（引数付きで書ける／前置き側の引用は利用者の責任／
+    /// 末尾へ引用符付きの対象パスが足される）。
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+impl ViewerRuleConfig {
+    /// 前後の空白を落としたパターン。空欄・空白のみは `None`。
+    pub fn patterns(&self) -> Option<&str> {
+        Self::non_empty(self.patterns.as_deref())
+    }
+
+    /// 前後の空白を落とした前置き。空欄・空白のみは `None`。間の空白は引数の区切りなので残す。
+    pub fn command(&self) -> Option<&str> {
+        Self::non_empty(self.command.as_deref())
+    }
+
+    /// この行を振り分けに使えるか（パターンと前置きが揃っているか）。
+    pub fn is_runnable(&self) -> bool {
+        self.patterns().is_some() && self.command().is_some()
+    }
+
+    fn non_empty(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
 }
 
 /// `E`（編集）で開くエディターの明示指定と、複数選択時の扱い（#1490）。`[editor]` セクション。
@@ -2734,6 +2821,103 @@ label = "旧ラベル"
         assert!(!config.jump_list_recent_enabled());
         // TOML 往復で設定が保たれる。
         assert!(!roundtrip(config).jump_list_recent_enabled());
+    }
+
+    /// 振り分けを書いていない旧 config は「振り分けなし」（#1384 以前と同じ挙動）。
+    #[test]
+    fn viewer_rules_default_to_none_without_the_section() {
+        assert!(AppConfig::default().viewer_rules().is_empty());
+
+        let only_command = AppConfig {
+            viewer: Some(ViewerConfig {
+                command: Some("v.exe".to_string()),
+                rules: None,
+            }),
+            ..Default::default()
+        };
+        assert!(only_command.viewer_rules().is_empty());
+        assert_eq!(only_command.viewer_command(), Some("v.exe"));
+    }
+
+    /// 振り分けは TOML を往復しても並び（＝評価順）と値が変わらない（#1384）。
+    #[test]
+    fn viewer_rules_survive_a_toml_roundtrip_in_order() {
+        let config = AppConfig {
+            viewer: Some(ViewerConfig {
+                command: Some("fallback.exe".to_string()),
+                rules: Some(vec![
+                    ViewerRuleConfig {
+                        patterns: Some("*.log;*.txt".to_string()),
+                        command: Some(r#""C:\tools\tail.exe" -f"#.to_string()),
+                    },
+                    ViewerRuleConfig {
+                        patterns: Some("*.bin".to_string()),
+                        command: Some("hex.exe".to_string()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string(&config).expect("AppConfig を TOML へ書き出せること");
+        assert!(toml_str.contains("[[viewer.rules]]"), "{toml_str}");
+
+        let parsed = roundtrip(config.clone());
+        assert_eq!(parsed.viewer, config.viewer);
+        let rules = parsed.viewer_rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].patterns(), Some("*.log;*.txt"));
+        assert_eq!(rules[0].command(), Some(r#""C:\tools\tail.exe" -f"#));
+        assert_eq!(rules[1].patterns(), Some("*.bin"));
+    }
+
+    /// パターンか前置きを欠く行は `viewer_rules()` が落とす（config には残す）。
+    ///
+    /// 設定ダイアログは打ちかけの登録もそのまま保存できるので、落とす判定はここ 1 か所。
+    /// 逆に config から消してしまうと「保存したのに開き直したら無くなった」になる。
+    #[test]
+    fn viewer_rules_drop_incomplete_entries_without_deleting_them() {
+        let config = AppConfig {
+            viewer: Some(ViewerConfig {
+                command: None,
+                rules: Some(vec![
+                    ViewerRuleConfig {
+                        patterns: Some("  ".to_string()),
+                        command: Some("v.exe".to_string()),
+                    },
+                    ViewerRuleConfig {
+                        patterns: Some("*.log".to_string()),
+                        command: Some("  ".to_string()),
+                    },
+                    ViewerRuleConfig {
+                        patterns: None,
+                        command: None,
+                    },
+                    ViewerRuleConfig {
+                        patterns: Some("  *.bin  ".to_string()),
+                        command: Some("  hex.exe  ".to_string()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        };
+
+        let rules = config.viewer_rules();
+        assert_eq!(rules.len(), 1, "使えるのは 4 行目だけ");
+        assert_eq!(rules[0].patterns(), Some("*.bin"), "前後の空白は落とす");
+        assert_eq!(rules[0].command(), Some("hex.exe"));
+        assert_eq!(
+            config
+                .viewer
+                .as_ref()
+                .unwrap()
+                .rules
+                .as_ref()
+                .unwrap()
+                .len(),
+            4,
+            "落とすのは読み出しだけで、config からは消さない"
+        );
     }
 
     /// `[editor]` セクションごと無い旧 config は「明示指定なし・カーソル行 1 件」（#1490）。

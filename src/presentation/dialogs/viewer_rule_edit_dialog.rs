@@ -1,0 +1,573 @@
+//! ビューアーの振り分け 1 件の追加・編集ダイアログ（#1384）。
+//!
+//! 設定ダイアログの「ビューアー」パネル（[`panel_viewer`]）から開く。編集するのは 2 つの値
+//! ——対象のファイル名パターンと、起動するコマンドラインの前置き。
+//!
+//! 「参照…」で選んだパスの引用と入力欄の読み取りは
+//! [`executable_prefix`](crate::presentation::dialogs::settings_dialog::category::executable_prefix)
+//! を借りる。ここで自前の写しを持つと、**同じ書き方がフォールバックの欄では動くのに振り分けの
+//! 行では動かない**という利用者に説明の付かない差が生まれる（#855 / #1490 と同じ規約）。
+//!
+//! [`panel_viewer`]: crate::presentation::dialogs::settings_dialog::category::panel_viewer
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use windows::Win32::Foundation::{HWND, LRESULT, RECT};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+};
+use windows::core::w;
+
+use crate::domain::config::ViewerRuleConfig;
+use crate::presentation::constants::id;
+use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
+use crate::presentation::dialogs::dialog_helper::{
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+};
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, LABEL_LINE_H};
+use crate::presentation::dialogs::settings_dialog::category::executable_prefix::{
+    browse_executable, quote_if_needed, read_edit,
+};
+
+const ID_PATTERNS_LABEL: i32 = 101;
+const ID_PATTERNS_EDIT: i32 = 102;
+const ID_COMMAND_LABEL: i32 = 103;
+const ID_COMMAND_EDIT: i32 = 104;
+const ID_COMMAND_BROWSE: i32 = 105;
+const ID_HINT: i32 = 106;
+const ID_OK_BTN: i32 = id::ID_OK;
+const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
+
+/// 前置きは「実行ファイルのパス + 引数」なので、標準の 400 では狭い。
+const DIALOG_WIDTH: i32 = 480;
+const MARGIN: i32 = 20;
+const FIELD_X: i32 = MARGIN;
+const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
+const EDIT_H: i32 = 22;
+const LABEL_H: i32 = 18;
+const LABEL_EDIT_GAP: i32 = 4;
+const FIELD_GAP: i32 = 12;
+const BROWSE_W: i32 = 88;
+/// 前置きの欄だけは右隣に「参照…」ボタンを置くぶん狭い。
+const COMMAND_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
+
+const PATTERNS_LABEL_Y: i32 = 12;
+const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const COMMAND_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
+const COMMAND_EDIT_Y: i32 = COMMAND_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const HINT_Y: i32 = COMMAND_EDIT_Y + EDIT_H + FIELD_GAP;
+/// ヒントの論理行数。[`hint_text`] が `\r\n` で連結する本数と**同じ数**にする。
+const HINT_LINES: i32 = 3;
+/// 論理 1 行が折り返して占めうる最大の行数。
+///
+/// **明示的な改行の数を数えるだけでは足りない。** 1 本が [`FIELD_W`] に収まらなければ
+/// 折り返して 2 行を占め、予約が足りなければ下端が枠の外へ静かに切れる（#867 の凡例は
+/// 1 本が短かったので偶然成立していただけ）。実際に ja / en とも 2 行になる本があるので
+/// 2 を取り、収まっていることは `the_hint_fits_the_reserved_height_in_both_languages` が
+/// [`estimated_label_rows`] で縛る。
+const HINT_MAX_ROWS_PER_LINE: i32 = 2;
+const HINT_H: i32 = LABEL_LINE_H * HINT_LINES * HINT_MAX_ROWS_PER_LINE;
+const BUTTON_Y: i32 = HINT_Y + HINT_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
+const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
+const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
+
+/// (id, x, y, w, h) の 96 DPI 基準レイアウト。生成と DPI 変更時の再配置で共有する
+/// （別々に書くと、片方だけ直して「DPI を変えるとレイアウトが崩れる」になる）。
+const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
+    (
+        ID_PATTERNS_LABEL,
+        FIELD_X,
+        PATTERNS_LABEL_Y,
+        FIELD_W,
+        LABEL_H,
+    ),
+    (ID_PATTERNS_EDIT, FIELD_X, PATTERNS_EDIT_Y, FIELD_W, EDIT_H),
+    (ID_COMMAND_LABEL, FIELD_X, COMMAND_LABEL_Y, FIELD_W, LABEL_H),
+    (
+        ID_COMMAND_EDIT,
+        FIELD_X,
+        COMMAND_EDIT_Y,
+        COMMAND_EDIT_W,
+        EDIT_H,
+    ),
+    (
+        ID_COMMAND_BROWSE,
+        FIELD_X + COMMAND_EDIT_W + 8,
+        COMMAND_EDIT_Y,
+        BROWSE_W,
+        EDIT_H,
+    ),
+    (ID_HINT, FIELD_X, HINT_Y, FIELD_W, HINT_H),
+];
+
+fn all_control_ids() -> Vec<i32> {
+    FIELD_LAYOUT
+        .iter()
+        .map(|(id, ..)| *id)
+        .chain([ID_OK_BTN, ID_CANCEL_BTN])
+        .collect()
+}
+
+/// ヒントを構成する i18n キー（[`HINT_LINES`] 本）。
+///
+/// 読み方は即時フィルター（`/`）と同一なので、ここで独自の説明を書かず「同じ書き方」と
+/// 伝える。高さの見積もりを縛るテストが同じ表を引けるよう、並びをここに置く。
+const HINT_KEYS: [&str; HINT_LINES as usize] = [
+    "viewer-rule-edit-hint-example",
+    "viewer-rule-edit-hint-mask",
+    "viewer-rule-edit-hint-substring",
+];
+
+/// パターンの書き方の説明（[`HINT_LINES`] 本を改行で連結）。
+fn hint_text() -> String {
+    HINT_KEYS
+        .iter()
+        .map(|key| crate::infrastructure::i18n::tr(key))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+/// 入力欄の 2 つの値から 1 件の振り分けを組む。組めなければ**足りない欄の id** を返す。
+///
+/// 両方の欄が必須。片方でも欠けたまま保存すると、その行は `AppConfig::viewer_rules()` が
+/// 実行時に落とすので**振り分けが効かない**——「保存できたのに効かない」を作らないよう、
+/// ここで止めて理由を出す。
+///
+/// **空白のみは「空」として扱い、保存する値も trim する。** 値はここへ来る前に
+/// [`read_edit`] が trim しているが、その保証を別モジュールに預けたままにすると、あちらが
+/// trim をやめた瞬間にここが黙って空白だけの行を保存し始める（=上の「効かない行」が復活する）。
+/// 判定と保存する値をこの 1 か所で揃えておけば、`read_edit` の実装に関わらず成立する。
+/// 間の空白は引数の区切りなので残す。
+///
+/// コントロールを作らずに検証できるよう、`HWND` を受け取らない純粋な関数にしてある。
+fn rule_from_inputs(patterns: &str, command: &str) -> Result<ViewerRuleConfig, i32> {
+    for (value, ctrl_id) in [(patterns, ID_PATTERNS_EDIT), (command, ID_COMMAND_EDIT)] {
+        if value.trim().is_empty() {
+            return Err(ctrl_id);
+        }
+    }
+    Ok(ViewerRuleConfig {
+        patterns: Some(patterns.trim().to_string()),
+        command: Some(command.trim().to_string()),
+    })
+}
+
+struct DialogState {
+    result: Option<ViewerRuleConfig>,
+    initial: ViewerRuleConfig,
+    /// この窓のタイトル（追加 / 編集）。入力を拒むときのモーダルにも**同じもの**を使う。
+    ///
+    /// `show()` が出し分けた値をここへ持たせるのは、`reject()` が片方のキーを決め打ちすると
+    /// 追加中に「振り分けの編集」というタイトルのエラーが出るため（実機で確認済み）。
+    title: String,
+    h_font: HFONT,
+    owned_font: Option<HFONT>,
+    dpi: u32,
+}
+
+impl DialogState {
+    fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
+        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
+        // 長いパスと引数を扱うのでどちらの欄にも要る。
+        let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+
+        for (ctrl_id, x, y, w, h) in FIELD_LAYOUT.iter().copied() {
+            let text = match ctrl_id {
+                ID_PATTERNS_LABEL => crate::fl!("viewer-rule-edit-label-patterns"),
+                ID_COMMAND_LABEL => crate::fl!("viewer-rule-edit-label-command"),
+                ID_COMMAND_BROWSE => crate::fl!("settings-viewer-browse"),
+                ID_HINT => hint_text(),
+                _ => String::new(),
+            };
+            let mut builder = ControlBuilder::new(window, dpi)
+                .text(&text)
+                .rect(x, y, w, h)
+                .id(ctrl_id);
+            builder = match ctrl_id {
+                ID_PATTERNS_EDIT | ID_COMMAND_EDIT => builder
+                    .class(w!("EDIT"))
+                    .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+                    .style(edit_style),
+                ID_COMMAND_BROWSE => builder.class(w!("BUTTON")).style(WS_CHILD | WS_VISIBLE),
+                _ => builder,
+            };
+            builder.build()?;
+        }
+
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("common-ok"))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            .rect_raw(btn_xs[0], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
+            .id(ID_OK_BTN)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("common-cancel"))
+            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            .group_member(GroupMember::Button)
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
+            .id(ID_CANCEL_BTN)
+            .build()?;
+
+        DialogHelper::apply_font_to_controls(window, &all_control_ids(), h_font);
+        Ok(())
+    }
+
+    fn set_text(window: HWND, ctrl_id: i32, text: &str) {
+        let encoded: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(encoded.as_ptr()));
+            }
+        }
+    }
+
+    fn get_text(window: HWND, ctrl_id: i32) -> String {
+        unsafe {
+            GetDlgItem(Some(window), ctrl_id)
+                .map(read_edit)
+                .unwrap_or_default()
+        }
+    }
+
+    /// 入力を検証して 1 件の振り分けへまとめる。両方の欄が必須。
+    ///
+    /// 判定の本体は [`rule_from_inputs`]（コントロールを作らずに検証できる形）。
+    fn validate_and_collect(&self, window: HWND) -> Option<ViewerRuleConfig> {
+        let patterns = Self::get_text(window, ID_PATTERNS_EDIT);
+        let command = Self::get_text(window, ID_COMMAND_EDIT);
+
+        match rule_from_inputs(&patterns, &command) {
+            Ok(rule) => Some(rule),
+            Err(ctrl_id) => {
+                self.reject(window, ctrl_id);
+                None
+            }
+        }
+    }
+
+    /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
+    fn reject(&self, window: HWND, ctrl_id: i32) {
+        DialogHelper::show_error_message(
+            window,
+            &self.title,
+            &crate::fl!("viewer-rule-edit-error-required"),
+        );
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                let _ = SetFocus(Some(ctrl));
+            }
+        }
+    }
+}
+
+impl DialogHandler for DialogState {
+    fn is_modal(&self) -> bool {
+        true
+    }
+
+    fn on_create(&mut self, window: HWND) -> LRESULT {
+        if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
+            log::error!("ViewerRuleEditDialog: failed to create controls: {e}");
+            DialogHelper::restore_parent_and_close(window);
+            return LRESULT(0);
+        }
+        let initial = self.initial.clone();
+        Self::set_text(
+            window,
+            ID_PATTERNS_EDIT,
+            initial.patterns.as_deref().unwrap_or(""),
+        );
+        Self::set_text(
+            window,
+            ID_COMMAND_EDIT,
+            initial.command.as_deref().unwrap_or(""),
+        );
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ID_PATTERNS_EDIT) {
+                let _ = SetFocus(Some(ctrl));
+            }
+        }
+        LRESULT(0)
+    }
+
+    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+        match id {
+            ID_OK_BTN => {
+                if let Some(result) = self.validate_and_collect(window) {
+                    self.result = Some(result);
+                    DialogHelper::restore_parent_and_close(window);
+                }
+            }
+            ID_CANCEL_BTN => DialogHelper::restore_parent_and_close(window),
+            ID_COMMAND_BROWSE => {
+                if let Some(path) =
+                    browse_executable(window, &crate::fl!("viewer-rule-edit-browse-title"))
+                {
+                    // 前置きは起動時にそのまま先頭へ置かれるので、空白を含むパスは
+                    // ここで囲んでおく（フォールバックの欄と同じ扱い）。
+                    Self::set_text(window, ID_COMMAND_EDIT, &quote_if_needed(&path));
+                }
+            }
+            _ => {}
+        }
+        LRESULT(0)
+    }
+
+    fn button_area_top(&self) -> Option<i32> {
+        Some(s(BUTTON_AREA_TOP, self.dpi))
+    }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(window, &all_control_ids(), new_font);
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+
+            for (ctrl_id, x, y, w, h) in FIELD_LAYOUT.iter().copied() {
+                if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                    let _ = SetWindowPos(
+                        ctrl,
+                        None,
+                        s(x, new_dpi),
+                        s(y, new_dpi),
+                        s(w, new_dpi),
+                        s(h, new_dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+
+            let btn_xs =
+                DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, new_dpi), 2, new_dpi);
+            for (ctrl_id, x) in [(ID_OK_BTN, btn_xs[0]), (ID_CANCEL_BTN, btn_xs[1])] {
+                if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                    let _ = SetWindowPos(
+                        ctrl,
+                        None,
+                        x,
+                        s(BUTTON_Y, new_dpi),
+                        s(96, new_dpi),
+                        s(30, new_dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
+    }
+}
+
+pub struct ViewerRuleEditDialog;
+
+impl ViewerRuleEditDialog {
+    /// 振り分け 1 件を追加・編集するモーダルダイアログを表示する。
+    ///
+    /// `initial` が `Some` なら編集モード（値を初期表示）。OK なら入力内容、キャンセルなら
+    /// `None` を返す。
+    pub fn show(
+        parent: HWND,
+        h_font: HFONT,
+        initial: Option<&ViewerRuleConfig>,
+    ) -> Option<ViewerRuleConfig> {
+        let dpi = unsafe { GetDpiForWindow(parent) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+
+        let title = if initial.is_some() {
+            crate::fl!("viewer-rule-edit-title-edit")
+        } else {
+            crate::fl!("viewer-rule-edit-title-add")
+        };
+
+        let state = Rc::new(RefCell::new(DialogState {
+            result: None,
+            initial: initial.cloned().unwrap_or_default(),
+            title: title.clone(),
+            h_font,
+            owned_font: None,
+            dpi,
+        }));
+        let state_ptr = Rc::into_raw(state.clone());
+
+        let handle = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent,
+            class_name: w!("NextFilerViewerRuleEditDialog"),
+            title: &title,
+            width: s(DIALOG_WIDTH, dpi),
+            height: s(DIALOG_CLIENT_HEIGHT, dpi),
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<DialogState>,
+            state_ptr: state_ptr as *mut _,
+            dpi,
+        });
+
+        match handle {
+            Ok(hwnd) => {
+                DialogHelper::run_modal_loop(parent, hwnd);
+                let state = unsafe { Rc::from_raw(state_ptr) };
+                state.borrow_mut().result.take()
+            }
+            Err(e) => {
+                log::error!("ViewerRuleEditDialog: failed to create window: {e}");
+                unsafe {
+                    let _ = Rc::from_raw(state_ptr);
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_i18n() {
+        static INIT_I18N: std::sync::Once = std::sync::Once::new();
+        INIT_I18N.call_once(|| {
+            let _ = crate::infrastructure::i18n::init(None);
+        });
+    }
+
+    /// ヒントの論理行数は [`HINT_LINES`] と一致し、文言はすべて i18n から出る。
+    #[test]
+    fn the_hint_is_built_from_every_key_it_declares() {
+        init_i18n();
+
+        let hint = hint_text();
+        assert_eq!(
+            hint.lines().count(),
+            HINT_LINES as usize,
+            "ヒントの論理行数と宣言がずれている: {hint}"
+        );
+        for key in HINT_KEYS {
+            let text = crate::infrastructure::i18n::tr(key);
+            assert_ne!(
+                text, key,
+                "{key} が i18n に無い（キーがそのまま返っている）"
+            );
+            assert!(hint.contains(&text), "{key} の文言がヒントに無い: {hint}");
+        }
+    }
+
+    /// ヒントは**折り返しを含めて**予約した高さに収まる（ja / en の両方で）。
+    ///
+    /// 明示的な改行の数だけを数えても意味がない——1 本が [`FIELD_W`] を超えれば折り返して
+    /// 2 行を占め、予約が足りなければ下端が枠の外へ静かに切れる。実際に切れて困るのは
+    /// 「ワイルドカードを含まない書き方は部分一致」という**いちばん誤解を招く行**なので、
+    /// 文言を伸ばしたらここで落ちるようにしておく。
+    #[test]
+    fn the_hint_fits_the_reserved_height_in_both_languages() {
+        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+
+        let reserved_rows = HINT_H / LABEL_LINE_H;
+        for locale in ["ja", "en"] {
+            let mut rows = 0;
+            for key in HINT_KEYS {
+                let text = ftl_message(locale, key);
+                let needed = estimated_label_rows(&text, FIELD_W);
+                assert!(
+                    needed <= HINT_MAX_ROWS_PER_LINE,
+                    "{locale} の {key} が {needed} 行になる（1 本あたり {HINT_MAX_ROWS_PER_LINE} 行まで）: {text}"
+                );
+                rows += needed;
+            }
+            assert!(
+                rows <= reserved_rows,
+                "{locale} のヒントが {rows} 行必要なのに {reserved_rows} 行しか取っていない"
+            );
+        }
+    }
+
+    /// **空白だけの入力は「空」として拒む**（PR #1905 レビュー P2）。
+    ///
+    /// 通してしまうと、その行は `AppConfig::viewer_rules()` が実行時に落とすので
+    /// 「保存できたのに振り分けが効かない」になる——このダイアログが防いでいるものそのもの。
+    /// 拒む欄の id まで見るのは、フォーカスを戻す先が違えば利用者はどちらを直せばよいか
+    /// 分からないため。
+    #[test]
+    fn blank_and_whitespace_only_inputs_are_rejected() {
+        // (パターン, 前置き, フォーカスを戻す欄, 説明)
+        let cases = [
+            ("", "v.exe", ID_PATTERNS_EDIT, "パターンが空"),
+            ("   ", "v.exe", ID_PATTERNS_EDIT, "パターンが空白のみ"),
+            (
+                "\t \u{3000}",
+                "v.exe",
+                ID_PATTERNS_EDIT,
+                "全角空白やタブでも空",
+            ),
+            ("*.log", "", ID_COMMAND_EDIT, "前置きが空"),
+            ("*.log", "  ", ID_COMMAND_EDIT, "前置きが空白のみ"),
+            // 両方欠けているときは先に見るパターン欄へ戻す。
+            ("  ", "  ", ID_PATTERNS_EDIT, "両方が空白のみ"),
+        ];
+
+        for (patterns, command, expected_ctrl, desc) in cases {
+            assert_eq!(
+                rule_from_inputs(patterns, command),
+                Err(expected_ctrl),
+                "{desc}: 拒否されるべき"
+            );
+        }
+    }
+
+    /// 揃っていれば通り、**前後の空白は落として**保存する（間の空白は引数の区切りなので残す）。
+    #[test]
+    fn a_complete_rule_is_accepted_with_its_edges_trimmed() {
+        assert_eq!(
+            rule_from_inputs("  *.log;*.txt  ", r#"  "C:\a b\v.exe" -readonly  "#),
+            Ok(ViewerRuleConfig {
+                patterns: Some("*.log;*.txt".to_string()),
+                command: Some(r#""C:\a b\v.exe" -readonly"#.to_string()),
+            })
+        );
+    }
+
+    /// ダイアログのコントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。
+    #[test]
+    fn control_ids_are_unique() {
+        let ids = all_control_ids();
+        let unique: std::collections::BTreeSet<i32> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "id が重複している: {ids:?}");
+    }
+}

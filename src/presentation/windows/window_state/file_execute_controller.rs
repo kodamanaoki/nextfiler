@@ -45,20 +45,33 @@ enum ViewerAction {
     Nothing,
 }
 
-/// ビューアーを起動できない理由（#855）。
+/// ビューアーを起動できない理由（#855 / #1384）。
 ///
 /// 判定順は「利用者が次に取れる行動が最短になる順」にする。未登録を最初に見るのは、
 /// フォルダーにカーソルがある状態で押したときに「フォルダーは開けません」→ ファイルへ移動 →
 /// 「ビューアーが未登録です」と 2 段で気付かせるより、最初から設定へ誘導したほうが早いため。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ViewerBlocked {
-    /// 設定にビューアーアプリが登録されていない。
+    /// 設定にビューアーアプリが登録されていない（振り分けもフォールバックも 0 件）。
     NotConfigured,
     /// 対象がフォルダー（閲覧専用アプリに渡す意味が無い）。
     IsDirectory,
     /// 外部プロセスへ渡せる実体パスが無い（クラウド／アーカイブ／疑似 FS／ごみ箱）。
     /// 検索結果（`search://`）の項目は実ローカルファイルなのでここには落ちない（#1278）。
     NotLocal,
+    /// 振り分け（#1384）は登録されているが、この名前に一致する行が無く、フォールバックの
+    /// `[viewer] command` も未登録。
+    ///
+    /// **[`NotConfigured`](Self::NotConfigured) へ畳まない。** 振り分けを登録している利用者に
+    /// 「ビューアーが登録されていません」と出すのは事実と違い、直しに行く先（`command` を
+    /// 足すのか、パターンを直すのか）も変わる。
+    NoRuleMatched,
+    /// 組み立てたコマンドラインが `CreateProcessW` の長さ上限を超える（#1490 の規約）。
+    ///
+    /// 起動を試みてはいけない。試みると失敗が [`AppError::ExternalOpenFailed`] になり、
+    /// 前置きを差し込んだ「対応するアプリがインストールされているか確認してください」という
+    /// **原因の違う案内**が出る。
+    TooLong,
 }
 
 /// `E`（編集、#1886 / #1490）を押したときに実際に何が起きるか。
@@ -458,8 +471,10 @@ impl FileExecuteController {
     /// 起動は速い（`CreateProcessW` 1 回で、`.lnk` 解決のようなネットワーク I/O を伴う読み取りは
     /// 挟まらない）ので UI スレッドで呼ぶ。#877 のターミナル起動と同じ扱い。
     ///
-    /// 起動しない 3 条件（未登録・フォルダー・非ローカル）はいずれもトーストで返す。無反応に
-    /// すると「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
+    /// 起動しない条件（未登録・フォルダー・非ローカル・一致する振り分けなし・コマンドライン
+    /// 超過）はいずれもトーストで返す。無反応にすると「キーが効いていない」のか「そういう
+    /// 仕様」なのか利用者に区別が付かない。**理由ごとに別の文言にする**——直しに行く先が
+    /// 違うので、畳むと事実と違う案内になる（#1384）。
     ///
     /// 文言に「設定 > 一般 > ビューアー」のような**誘導先は入れない**。トーストの幅は固定
     /// （実測 480px @144dpi）で、超えた分は省略記号で切られる——実機で
@@ -482,6 +497,8 @@ impl FileExecuteController {
                     ViewerBlocked::NotConfigured => crate::fl!("toast-viewer-not-configured"),
                     ViewerBlocked::IsDirectory => crate::fl!("toast-viewer-file-only"),
                     ViewerBlocked::NotLocal => crate::fl!("toast-viewer-local-only"),
+                    ViewerBlocked::NoRuleMatched => crate::fl!("toast-viewer-no-rule-matched"),
+                    ViewerBlocked::TooLong => crate::fl!("toast-viewer-command-too-long"),
                 };
                 if let Some(toast) = &mut state.ui.toast_manager {
                     toast.show(ToastOptions::warning(message));
@@ -498,6 +515,11 @@ impl FileExecuteController {
     /// 束縛は `Scope::Any` だが、ツリーにフォーカスがあるときも対象はアクティブペインの
     /// カーソル行のまま（ツリーの選択ノードは常にフォルダーで、ビューアーへ渡す意味が無い）。
     ///
+    /// **どのアプリで開くかは対象の名前で決まる**（#1384）。解決は
+    /// [`ViewerDispatch`](crate::application::viewer_rules::ViewerDispatch) が持ち、ここは
+    /// 「未登録か」だけを先に見る——`[viewer]` に振り分けも `command` も無いなら、対象が何で
+    /// あれ次に取るべき行動は設定を開くことなので、フォルダー判定より前に返す。
+    ///
     /// ローカル判定は**対象項目**を見る
     /// [`FileOperationController::local_physical_source_ok`] を使う（#1278）。外部プロセスへ
     /// 渡せるのは OS のファイルシステムパスだけで、クラウド／アーカイブ／疑似 FS／ごみ箱の
@@ -509,12 +531,14 @@ impl FileExecuteController {
     /// 食い違う——カレントは実体を持たない検索ロケーションだが、項目は実ローカルファイルで
     /// 渡せる。兄弟の `E`（編集）が検索結果で動くのと同じ観点へ揃えてある。
     fn viewer_action(state: &WindowState, pane_index: usize) -> ViewerAction {
+        use crate::application::viewer_rules::ViewerDispatch;
         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
 
         let Some(item) = NavigationController::get_focused_item(state, pane_index) else {
             return ViewerAction::Nothing;
         };
         let is_dir = item.file_type.is_dir();
+        let name = item.name.clone();
         let path = item.path.clone();
 
         let config = state
@@ -523,16 +547,32 @@ impl FileExecuteController {
             .as_ref()
             .map(|repo| repo.load())
             .unwrap_or_default();
-        let Some(command) = config.viewer_command() else {
+        let dispatch = ViewerDispatch::from_config(&config);
+        if dispatch.is_empty() {
             return ViewerAction::Warn(ViewerBlocked::NotConfigured);
-        };
-        let command = command.to_string();
+        }
 
         if is_dir {
             return ViewerAction::Warn(ViewerBlocked::IsDirectory);
         }
         if !FileOperationController::local_physical_source_ok(state, pane_index) {
             return ViewerAction::Warn(ViewerBlocked::NotLocal);
+        }
+
+        // 振り分けの解決は**拒否条件をすべて通ってから**。フォルダーや非ローカルの項目に
+        // 「一致する行がありません」と返すと、直す先がパターンだと誤って読める。
+        let Some(command) = dispatch.resolve(&name) else {
+            return ViewerAction::Warn(ViewerBlocked::NoRuleMatched);
+        };
+        let command = command.to_string();
+
+        // 長さは**組み立てた結果**で、起動 1 回ぶんごとに測る（#1490）。`V` が渡すのは常に
+        // 1 件だが、前置きは自由記述なのでここだけで上限に届きうる。
+        if !crate::infrastructure::external_app_launch::fits_command_line(
+            &command,
+            std::slice::from_ref(&path),
+        ) {
+            return ViewerAction::Warn(ViewerBlocked::TooLong);
         }
 
         ViewerAction::Launch { command, path }
@@ -2184,10 +2224,29 @@ mod tests {
 
     /// `state` のビューアー登録を差し替える。`None` は「セクションごと無い」旧 config 相当。
     fn set_viewer_command(state: &mut WindowState, command: Option<&str>) {
-        let config = crate::domain::config::AppConfig {
-            viewer: command.map(|c| crate::domain::config::ViewerConfig {
-                command: Some(c.to_string()),
+        set_viewer_config(state, command, &[]);
+    }
+
+    /// `state` のビューアー登録を、フォールバックと振り分け（#1384）ごと差し替える。
+    ///
+    /// `command` が `None` かつ `rules` が空なら「`[viewer]` セクションごと無い」旧 config。
+    fn set_viewer_config(state: &mut WindowState, command: Option<&str>, rules: &[(&str, &str)]) {
+        use crate::domain::config::{ViewerConfig, ViewerRuleConfig};
+
+        let viewer = (command.is_some() || !rules.is_empty()).then(|| ViewerConfig {
+            command: command.map(str::to_string),
+            rules: (!rules.is_empty()).then(|| {
+                rules
+                    .iter()
+                    .map(|(patterns, command)| ViewerRuleConfig {
+                        patterns: Some((*patterns).to_string()),
+                        command: Some((*command).to_string()),
+                    })
+                    .collect()
             }),
+        });
+        let config = crate::domain::config::AppConfig {
+            viewer,
             ..Default::default()
         };
         state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
@@ -2286,6 +2345,133 @@ mod tests {
         assert_eq!(
             FileExecuteController::viewer_action(&state, 0),
             ViewerAction::Warn(ViewerBlocked::NotLocal)
+        );
+    }
+
+    // ===== 拡張子別の振り分け（#1384）=====
+
+    /// カーソル行の**名前**で行が決まり、先頭から最初に一致した行が勝つ（#1384）。
+    ///
+    /// 並びが評価順であること自体が設定 UI の「上へ／下へ」の意味なので、後ろの行が
+    /// 勝つようになったらここで落ちる。
+    #[test]
+    fn viewer_action_launches_the_first_rule_that_matches_the_focused_name() {
+        let rules = [("*.log", "tail.exe"), ("*.log;*.txt", "editor.exe")];
+
+        for (name, expected) in [("app.log", "tail.exe"), ("readme.txt", "editor.exe")] {
+            let mut state = local_state();
+            set_viewer_config(&mut state, Some("fallback.exe"), &rules);
+            focus_item(&mut state, file_item(name));
+
+            assert_eq!(
+                FileExecuteController::viewer_action(&state, 0),
+                ViewerAction::Launch {
+                    command: expected.to_string(),
+                    path: PathBuf::from(format!(r"C:\{name}")),
+                },
+                "{name} は {expected} で開くべき"
+            );
+        }
+    }
+
+    /// どの行にも一致しなければ `[viewer] command` へ落ちる（#855 の登録がそのまま生きる）。
+    #[test]
+    fn viewer_action_falls_back_to_the_single_command_when_no_rule_matches() {
+        let mut state = local_state();
+        set_viewer_config(&mut state, Some("fallback.exe"), &[("*.log", "tail.exe")]);
+        focus_item(&mut state, file_item("photo.png"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Launch {
+                command: "fallback.exe".to_string(),
+                path: PathBuf::from(r"C:\photo.png"),
+            }
+        );
+    }
+
+    /// 振り分けはあるが一致せず、フォールバックも無い場合は**未登録とは別の理由**で断る。
+    ///
+    /// `NotConfigured` へ畳むと、振り分けを登録している利用者に「ビューアーが登録されて
+    /// いません」という事実と違う案内が出る（直しに行く先も変わる）。
+    #[test]
+    fn viewer_action_distinguishes_no_matching_rule_from_no_registration_at_all() {
+        let mut state = local_state();
+        set_viewer_config(&mut state, None, &[("*.log", "tail.exe")]);
+        focus_item(&mut state, file_item("photo.png"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NoRuleMatched)
+        );
+
+        // 振り分けもフォールバックも無ければ、従来どおり「未登録」。
+        let mut state = local_state();
+        focus_item(&mut state, file_item("photo.png"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotConfigured)
+        );
+    }
+
+    /// フォルダーと非ローカルは、振り分けを登録していても**それぞれの理由**のまま。
+    ///
+    /// 解決を拒否条件より先に行うと、一致する行が無いだけで「一致するビューアーがありません」
+    /// になり、直す先がパターンだと誤って読める。
+    #[test]
+    fn viewer_action_reports_the_refusal_reason_before_resolving_a_rule() {
+        // フォルダー名はどの行にも一致しない。
+        let mut state = local_state();
+        set_viewer_config(&mut state, None, &[("*.log", "tail.exe")]);
+        focus_item(&mut state, dir_item("sub"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::IsDirectory)
+        );
+
+        // 非ローカルの項目は、名前が行に一致していても渡せる実体が無い。
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        set_viewer_config(&mut state, None, &[("*.log", "tail.exe")]);
+        focus_item(&mut state, file_item("app.log"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::NotLocal)
+        );
+    }
+
+    /// 組み立てたコマンドラインが上限を超えるなら、**起動を試みずに**専用の理由で断る（#1490）。
+    ///
+    /// 試みると `CreateProcessW` が失敗し、`ExternalOpenFailed` の「対応するアプリが
+    /// インストールされているか確認してください」という**原因の違う案内**が出る。
+    #[test]
+    fn viewer_action_refuses_a_command_line_that_would_exceed_the_limit() {
+        use crate::infrastructure::external_app_launch::MAX_COMMAND_LINE;
+
+        // 前置きだけで上限に届く登録（設定の入力欄は自由記述なので到達しうる）。
+        let too_long = "x".repeat(MAX_COMMAND_LINE);
+        let mut state = local_state();
+        set_viewer_config(&mut state, Some(&too_long), &[]);
+        focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Warn(ViewerBlocked::TooLong)
+        );
+
+        // 収まる長さなら起動する（判定が常に真になっていないことの裏取り）。
+        // `x`*n + 空白 + `"C:\a.txt"` + 終端 NUL が上限ちょうどになる長さ。
+        let quoted_path_len = r#""C:\a.txt""#.len();
+        let fits = "x".repeat(MAX_COMMAND_LINE - quoted_path_len - 2);
+        let mut state = local_state();
+        set_viewer_config(&mut state, Some(&fits), &[]);
+        focus_item(&mut state, file_item("a.txt"));
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Launch {
+                command: fits,
+                path: PathBuf::from(r"C:\a.txt"),
+            }
         );
     }
 
