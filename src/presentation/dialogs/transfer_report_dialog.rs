@@ -35,15 +35,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::domain::file_system::UnfinishedItem;
+use crate::domain::file_system::{FailureDetail, UnfinishedItem};
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::error_notification::ErrorPresenter;
 use crate::presentation::windows::window_state::transfer_report_controller::{
-    ReportRow, report_rows,
+    ReportLabels, ReportRow, report_rows,
 };
 
 /// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
@@ -51,6 +52,11 @@ const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
+/// 再試行。**`id::ID_OK` を使わない**のは意図的で、`IsDialogMessageW` が VK_RETURN を
+/// IDOK へ落としても誰も受けない＝**Enter で転送が始まらない**。一覧は行にチェックを
+/// 付けてから押すものなので、Enter の一撃でファイル操作が走るほうが事故に近い
+/// （`sync_preview_dialog` が主ボタンに `ID_OK` を割り当てているのとは、押した先の
+/// 取り返しの付きにくさが違う）。閉じるのは Esc（`ID_CANCEL`）で効く。
 const ID_RETRY: i32 = 102;
 
 // レイアウト（96 DPI 基準）。幅は `file_verify_dialog` に揃える——**広げて解決しない**
@@ -294,11 +300,19 @@ pub fn show(
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
+    // 理由の詳細は**表示のたびに**現在のロケールで解決する（#1652）。`AppError` の
+    // `Display` は英語固定の開発者向け文字列なので、そこを通すと ja でも英語が出る。
     let rows = report_rows(
         unfinished,
-        &crate::fl!("transfer-report-reason-skipped"),
-        &crate::fl!("transfer-report-reason-failed"),
-        &crate::fl!("transfer-report-reason-unknown"),
+        &ReportLabels {
+            skipped: &crate::fl!("transfer-report-reason-skipped"),
+            failed: &crate::fl!("transfer-report-reason-failed"),
+            unknown: &crate::fl!("transfer-report-reason-unknown"),
+        },
+        &|detail| match detail {
+            FailureDetail::Raw(text) => text.clone(),
+            FailureDetail::Localized { key, args } => ErrorPresenter::localize_parts(key, args),
+        },
     );
     let selected: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
     let state = Rc::new(RefCell::new(DialogState {

@@ -862,9 +862,30 @@ pub struct TransferDest {
 /// トップレベルへ畳むと 900 件のうち 1 件という情報が消える。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfinishedItem {
-    /// 出所のパス（その項目の出所 FS 上）。
+    /// 出所のパス（その項目の出所 FS 上）。再試行の材料。
     pub src: PathBuf,
+    /// 一覧に出す**表示名**。
+    ///
+    /// **`src` から導いてはいけない**。フラット id 系（Google Drive の `gdrive://{id}`、Box）
+    /// では `file_name()` が id を返すので、一覧の名前欄に `1A2b3C…` が並ぶ。名前を知って
+    /// いるのは列挙した側（`FileItem::name`）なので、そこから運ぶ。
+    ///
+    /// 実パスがそのまま名前になる FS（ローカル）では `file_name()` と一致する。
+    pub name: String,
     pub kind: UnfinishedKind,
+}
+
+impl UnfinishedItem {
+    /// パスの末尾を名前として組む。**実パス系の FS でだけ使う**（フラット id 系は
+    /// [`name`](Self::name) の規約どおり列挙側の名前を渡すこと）。
+    pub fn from_path(src: PathBuf, kind: UnfinishedKind) -> Self {
+        let name = src
+            .file_name()
+            .unwrap_or(src.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        Self { src, name, kind }
+    }
 }
 
 /// [`UnfinishedItem`] の理由の種別（#1904）。
@@ -877,15 +898,51 @@ pub enum UnfinishedKind {
     /// 方針どおり**意図して**運ばなかった。無人モードのスキップ・「新しい方を残す」で既存が
     /// 新しかった項目・利用者が確認ダイアログでスキップを選んだ項目。
     Skipped,
-    /// 運ぶつもりで運べなかった。`detail` は原因を説明する短い綴り（シェルの
-    /// `COPYENGINE_E_*` の名前・OS のエラー文言など）。**利用者向けの文言ではない**ので、
-    /// 表示側が理由の列へそのまま出すのではなく、種別の文言に添える形で使う。
-    Failed { detail: String },
+    /// 運ぶつもりで運べなかった。`detail` は原因（[`FailureDetail`] 参照）。
+    Failed { detail: FailureDetail },
     /// 運ばれたかどうかが**分からない**。捕捉そのものを取り逃がした場合に入る。
     ///
     /// 「無事だった」側へ畳まないのは、在ること≠届くことだから（#1659 と同じ規約）。
     /// 空の一覧を出して「全部運べました」と読ませるより、取れないことが分かる形で残す。
     Unknown,
+}
+
+/// 失敗の原因（#1904）。**訳せるものと訳せないものを分ける。**
+///
+/// 一覧の理由の列には両方が並ぶ——ローカル経路は OS が名乗った文言、FS 跨ぎは
+/// [`AppError`](crate::domain::error::AppError) が理由を持つ。後者を
+/// `to_string()` で潰すと、`Display` が返す**英語固定の開発者向け文字列**
+/// （`#[error("Permission denied: {0}")]`）がそのまま画面へ出る。表示は
+/// `ErrorPresenter::localize_parts` を通す規約（#1652）なので、解決に必要な
+/// `(キー, 引数)` のまま運ぶ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureDetail {
+    /// 訳せない文言（OS が返したメッセージ）。そのまま出す。
+    Raw(String),
+    /// アプリのエラー。表示のたびに現在のロケールで解決する。
+    ///
+    /// 文字列へ潰さず `(キー, 引数)` で持つのは、**結果を持ち回ると言語切り替えに
+    /// 追随しない**から（`ViewPlaceholder` と同じ理由）。
+    Localized {
+        key: &'static str,
+        args: Vec<(&'static str, crate::domain::error::ErrorDetail)>,
+    },
+}
+
+impl FailureDetail {
+    /// [`AppError`](crate::domain::error::AppError) から組む。写像の源は
+    /// `message_key()` / `message_args()` の 1 か所だけ（ここで再列挙しない）。
+    pub fn of(error: &crate::domain::error::AppError) -> Self {
+        Self::Localized {
+            key: error.message_key(),
+            args: error.message_args(),
+        }
+    }
+
+    /// 説明を持たない失敗（原因を名乗れなかったもの）。
+    pub fn none() -> Self {
+        Self::Raw(String::new())
+    }
 }
 
 /// ネイティブコピー 1 回ぶんの実績（#1720 / #1854 / #1904）。

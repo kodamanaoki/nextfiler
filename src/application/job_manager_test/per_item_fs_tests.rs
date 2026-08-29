@@ -644,6 +644,7 @@ fn cross_fs_records_per_item_outcomes() {
     let mut conflict = ConflictResolver::new(&ui, true);
     let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![dup.clone(), fresh.clone()],
+        None,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,

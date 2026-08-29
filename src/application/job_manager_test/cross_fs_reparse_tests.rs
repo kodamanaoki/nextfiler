@@ -77,6 +77,7 @@ fn copy_from_local(
         let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
         let out = cross_fs_copy_items(
             srcs,
+            None,
             src_fs,
             PathBuf::from(DEST_ROOT),
             dest_fs,

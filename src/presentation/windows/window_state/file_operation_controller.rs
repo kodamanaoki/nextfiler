@@ -209,8 +209,17 @@ impl FileOperationController {
         state.ui.pending_op_labels.remove(&job_id);
         StatusUiController::update_status_bar(state);
 
+        // 運ばれなかった項目の一覧（#1904）をこの後に出すなら、**同じことを言うモーダルを
+        // 先に重ねない**。`ItemsNotTransferred` は名前を畳んだ 1 行だが、一覧は同じ項目を
+        // 理由つきで並べ、そこから再試行までできる——厳密に上位の情報なので、2 枚出すと
+        // 「無人運転なのに確認を 2 回押す」ことになり `FOF_NOERRORUI` を足した意味が薄れる。
+        //
+        // 抑止するのは**一覧を実際に出すときだけ**。報告する先が無ければ従来どおりモーダルを
+        // 出す（黙って飲み込まない）。
+        let report_will_explain = transfer_pending.is_some() && transfer_report.is_some();
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
+            && !report_will_explain
         {
             Self::handle_error(state, window, op_type, error);
         }
@@ -256,11 +265,17 @@ impl FileOperationController {
         // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
         // なのは同期プレビュー・ファイル検証と同じ理由。
         //
-        // **`result` は見ない。** 一覧を出す条件は「報せることがあるか」だけで、そこは
+        // **`is_ok()` では絞らない。** 一覧を出す条件は「報せることがあるか」だけで、そこは
         // `transfer_report` が `Some` かどうかがすでに表している（`run_job` が空の報告を
         // 落としている）。`is_ok()` で絞ると、**取りこぼしがあったからこそ `Err` になった
         // 転送**——`ItemsNotTransferred` を返す経路そのもの——で一覧が出なくなる。
-        if let (Some(pending), Some(report)) = (transfer_pending, transfer_report) {
+        //
+        // **キャンセルだけは例外**。利用者が自分で止めた直後にモーダルを出すのは、止めた操作を
+        // もう一度確認させることになる。止めた時点までにスキップした項目は報せる相手が
+        // 求めていない情報で、ログには残る。
+        if let (Some(pending), Some(report)) = (transfer_pending, transfer_report)
+            && !matches!(result, Err(AppError::OperationCancelled))
+        {
             super::TransferReportController::on_transfer_complete(state, window, pending, report);
         }
 

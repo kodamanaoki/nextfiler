@@ -212,6 +212,7 @@ fn run_gd_copy_choosing(
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -234,6 +235,7 @@ fn run_gd_copy_with(
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         src_fs,
         dest_dir,
         dest_fs,

@@ -19,7 +19,9 @@
 //! 一覧が「押しても何も起きないボタン」になる。
 
 use crate::application::job_manager::TransferReport;
-use crate::domain::file_system::{FileSystem, TransferSource, UnfinishedItem, UnfinishedKind};
+use crate::domain::file_system::{
+    FailureDetail, FileSystem, TransferSource, UnfinishedItem, UnfinishedKind,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::WindowState;
 use std::path::{Path, PathBuf};
@@ -57,43 +59,65 @@ pub struct ReportRow {
     pub src: PathBuf,
 }
 
+/// 一覧の理由の見出し（#1904）。文言の解決は呼び出し側が済ませて渡す。
+pub struct ReportLabels<'a> {
+    pub skipped: &'a str,
+    pub failed: &'a str,
+    pub unknown: &'a str,
+}
+
 /// [`UnfinishedItem`] の列を一覧の行へ落とす（#1904）。
 ///
 /// 並びは受け取った順のまま——転送の順に見えていないと、どこで何が起きたのかを追えない。
-/// 文言の解決は呼び出し側が渡す（`i18n` を純粋関数の中で引くと、テストが
-/// `i18n::init` の順序に依存する。#1663）。
+///
+/// **文言の解決は引数で受ける**（`i18n` を純粋関数の中で引くと、テストが `i18n::init` の
+/// 順序に依存する。#1663）。`detail_of` を閉包で受けるのも同じ理由——失敗の理由は
+/// [`FailureDetail::Localized`] だとロケール解決が要るので、解決そのものは呼び出し側に置く。
 pub fn report_rows(
     unfinished: &[UnfinishedItem],
-    skipped_label: &str,
-    failed_label: &str,
-    unknown_label: &str,
+    labels: &ReportLabels<'_>,
+    detail_of: &dyn Fn(&FailureDetail) -> String,
 ) -> Vec<ReportRow> {
     unfinished
         .iter()
         .map(|item| {
             let (reason, detail) = match &item.kind {
-                UnfinishedKind::Skipped => (skipped_label.to_string(), String::new()),
-                UnfinishedKind::Failed { detail } => (failed_label.to_string(), detail.clone()),
-                UnfinishedKind::Unknown => (unknown_label.to_string(), String::new()),
+                UnfinishedKind::Skipped => (labels.skipped.to_string(), String::new()),
+                UnfinishedKind::Failed { detail } => (labels.failed.to_string(), detail_of(detail)),
+                UnfinishedKind::Unknown => (labels.unknown.to_string(), String::new()),
             };
             ReportRow {
-                name: item
-                    .src
-                    .file_name()
-                    .unwrap_or(item.src.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                location: item
-                    .src
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                // **名前はパスから導かない**（`UnfinishedItem::name` の規約）。フラット id 系
+                // では `file_name()` が id を返し、一覧に `1A2b3C…` が並ぶ。
+                name: item.name.clone(),
+                location: location_of(&item.src),
                 reason,
                 detail,
                 src: item.src.clone(),
             }
         })
         .collect()
+}
+
+/// 「出所」の列に出す文字列。
+///
+/// 実パス系（ローカル・UNC）は親フォルダーのパス。**フラット id 系（`gdrive://{id}`）は
+/// 空にする**——親も id なので、出しても `gdrive:/` という読めない断片になるだけで、
+/// 同名の項目を見分ける役に立たない。名前の列だけが頼りになる場面として素直に空ける。
+fn location_of(src: &Path) -> String {
+    let Some(parent) = src.parent() else {
+        return String::new();
+    };
+    let text = parent.to_string_lossy().into_owned();
+    // フラット id 系の親はスキームの残骸にしかならない。`Path` は `gdrive://{id}` の `//` を
+    // 区切りとして畳むので、親は `gdrive:/` ではなく **`gdrive:`** になる（実測）。
+    //
+    // **ドライブ直下（`C:\`）は残す**——末尾が `\` なのでここには当たらず、「どこに在ったか」
+    // をちゃんと語る。
+    if text.ends_with(':') || text.ends_with(":/") {
+        return String::new();
+    }
+    text
 }
 
 /// 選ばれた出所を再投入用の [`TransferSource`] へ組み直す（#1904）。
@@ -112,10 +136,19 @@ pub fn report_rows(
 ///
 /// どのトップレベル項目の配下でもない出所は、宛先での置き場所が決まらない。**推測して
 /// 宛先直下へ置かない**——利用者が選んでいない場所へ物を作ることになる。
-pub fn retry_sources(submitted: &[TransferSource], selected: &[PathBuf]) -> Vec<TransferSource> {
+///
+/// # なぜパスではなく一覧の行を受けるのか
+///
+/// **名前がそこにしか無い**から。パスから `file_name()` で導くと、フラット id 系
+/// （`gdrive://{id}`）で宛先に id という名前のファイルができる。
+pub fn retry_sources(
+    submitted: &[TransferSource],
+    selected: &[&UnfinishedItem],
+) -> Vec<TransferSource> {
     selected
         .iter()
-        .filter_map(|src| {
+        .filter_map(|item| {
+            let src = &item.src;
             // **いちばん深いトップレベル項目に付ける。** 入れ子の選択（`box` と `box\inner`
             // を同時に運んだ）では両方が祖先になりうるが、浅いほうに付けると相対階層が
             // 深くなり、元の転送とは違う場所へ着地する。
@@ -127,11 +160,7 @@ pub fn retry_sources(submitted: &[TransferSource], selected: &[PathBuf]) -> Vec<
             rel_dir.extend(relative_dir_segments(&owner.path, src));
             Some(TransferSource {
                 path: src.clone(),
-                name: src
-                    .file_name()
-                    .unwrap_or(src.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
+                name: item.name.clone(),
                 fs: owner.fs.clone(),
                 rel_dir,
             })
@@ -185,7 +214,14 @@ impl TransferReportController {
         if selected.is_empty() {
             return;
         }
-        let sources = retry_sources(&pending.sources, &selected);
+        // ダイアログが返すのは出所のパスだけ。名前は一覧の行が持っているので引き当てる
+        // （`retry_sources` の規約）。
+        let chosen: Vec<&UnfinishedItem> = report
+            .unfinished
+            .iter()
+            .filter(|item| selected.contains(&item.src))
+            .collect();
+        let sources = retry_sources(&pending.sources, &chosen);
         if sources.is_empty() {
             return;
         }

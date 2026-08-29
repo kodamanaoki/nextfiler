@@ -11,12 +11,18 @@
 //!
 //! # 測っていること
 //!
-//! 1. `PostCopyItem` の `hrcopy` が項目ごとに違う値を名乗る
-//! 2. スキップは**成功 HRESULT** で届き、`psinewlycreated` が来ない
-//! 3. 失敗は**エラー HRESULT** で届き、他の項目は運ばれる
-//! 4. 1 件失敗しても `PerformOperations()` は成功で返りうる（中断フラグだけが立つ）
+//! 1. スキップは**成功 HRESULT** で届き、`psinewlycreated` が来ない（＝重大度だけでは
+//!    運べたものと見分けられない）
+//! 2. 失敗は**エラー HRESULT** で届き、他の項目は運ばれる。1 件失敗しても
+//!    `PerformOperations()` は成功で返りうる（中断フラグだけが立つ）
+//! 3. **中断は「キャンセル」とは限らない**——利用者が「スキップ」を選んだときも立つ
+//! 4. 上書き確認でキャンセルすると `PerformOperations()` は `Err` を返す（＝#578 が
+//!    対象にしていた `Ok` ＋ 中断の腕には入らない）
 //! 5. Post イベントは**配下の葉まで**来る
-//! 6. `FOF_NOERRORUI` を付けないとシェルがモーダルを出して止まる
+//! 6. **既存フォルダーへのマージでも器は実宛先を伴う**（＝偽のスキップにならない）
+//! 7. `FOF_NOERRORUI` を付けないとシェルがモーダルを出して止まる
+//!
+//! `probe_error_ui_children` はアサートしない診断で、ボタンの id を洗い出すためのもの。
 //!
 //! 実行:
 //!
@@ -301,6 +307,133 @@ fn fixture(dst_name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::write(src.join("ok.txt"), b"ok").unwrap();
     std::fs::write(src.join(dst_name), b"src").unwrap();
     (tmp, src, dst)
+}
+
+/// **OS の上書き確認ダイアログでキャンセルしたとき、シェルは何を返すのか。**
+///
+/// ここが #578（`GetAnyOperationsAborted` で中断を拾う）が対象にしていた経路そのもの。
+/// #1904 は「中断＝キャンセル」の読み替えをやめたので、**この経路で利用者のキャンセルが
+/// 項目の顛末として届くのかどうか**を実測しないと、成功として返してしまう危険が残る
+/// （PR のセルフレビュー high 指摘）。
+///
+/// `FOF_NOCONFIRMATION` を付けないので上書き確認が出る（`FOF_SILENT` は進捗を消すだけで、
+/// 確認 UI は独立。#1021）。**ダイアログのクラスも決め打たない**——エラー UI は `#32770`
+/// だったが、上書き確認は別物でありうる。まず何が出るかを見てから閉じる。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証"]
+fn probe_cancelling_the_overwrite_confirmation() {
+    use std::sync::mpsc;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetClassNameW, GetDlgCtrlID, GetWindowTextW, GetWindowThreadProcessId,
+        PostMessageW, WM_CLOSE,
+    };
+
+    let (_tmp, src, dst) = fixture("dup.txt");
+    // ok.txt も衝突させる（2 件とも確認が出る状態にして、キャンセルの効き方を見る）。
+    std::fs::write(dst.join("dup.txt"), b"dst").unwrap();
+    std::fs::write(dst.join("ok.txt"), b"dst").unwrap();
+
+    let (tid_tx, tid_rx) = mpsc::channel::<u32>();
+    let srcs = vec![src.join("ok.txt"), src.join("dup.txt")];
+    let dst2 = dst.clone();
+    let worker = std::thread::spawn(move || {
+        let _com = ComScope::new();
+        // SAFETY: 現在のスレッド ID を取るだけ。
+        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let _ = tid_tx.send(tid);
+        // **`FOF_NOCONFIRMATION` を付けない**＝既定の経路（上書き確認が出る）。
+        run_copy(&srcs, &dst2, FOF_SILENT)
+    });
+
+    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let closed = std::cell::Cell::new(false);
+    crate::tests::wait::until(
+        || {
+            let mut prev: Option<HWND> = None;
+            loop {
+                // クラスを決め打たずに全トップレベルを走査し、このワーカーのものを拾う。
+                // SAFETY: 親 None ＝ トップレベルの列挙。`prev` は直前に得たウィンドウ。
+                match unsafe { FindWindowExW(None, prev, PCWSTR::null(), PCWSTR::null()) } {
+                    Ok(h) if !h.is_invalid() => {
+                        // SAFETY: `h` は有効なウィンドウ。
+                        if unsafe { GetWindowThreadProcessId(h, None) } == tid {
+                            // 文言が載るまで少し待つ（生成直後は空のことがある）。
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            let mut cls = [0u16; 128];
+                            let mut txt = [0u16; 512];
+                            // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+                            let (cls_len, txt_len) = unsafe {
+                                (GetClassNameW(h, &mut cls), GetWindowTextW(h, &mut txt))
+                            };
+                            println!(
+                                "\n=== 上書き確認ダイアログ ===\n  class={:?} title={:?}",
+                                String::from_utf16_lossy(&cls[..cls_len.max(0) as usize]),
+                                String::from_utf16_lossy(&txt[..txt_len.max(0) as usize]),
+                            );
+                            // 子も洗い出す（次に「どのボタンを押すか」を決めるための材料）。
+                            let mut child: Option<HWND> = None;
+                            let mut seen = 0;
+                            while seen < 48 {
+                                // SAFETY: `h` は有効。`child` は直前に得た子。
+                                let next = unsafe {
+                                    FindWindowExW(Some(h), child, PCWSTR::null(), PCWSTR::null())
+                                };
+                                match next {
+                                    Ok(c) if !c.is_invalid() => {
+                                        let mut ccls = [0u16; 128];
+                                        let mut ctxt = [0u16; 512];
+                                        // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+                                        let (a, b, id) = unsafe {
+                                            (
+                                                GetClassNameW(c, &mut ccls),
+                                                GetWindowTextW(c, &mut ctxt),
+                                                GetDlgCtrlID(c),
+                                            )
+                                        };
+                                        println!(
+                                            "  id={id} class={:?} text={:?}",
+                                            String::from_utf16_lossy(&ccls[..a.max(0) as usize]),
+                                            String::from_utf16_lossy(&ctxt[..b.max(0) as usize]),
+                                        );
+                                        child = Some(c);
+                                        seen += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            // **閉じる＝キャンセル**。押すボタンを綴りで決め打たない。
+                            // SAFETY: `h` は有効。モーダルループの外からなので Post。
+                            unsafe {
+                                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                            closed.set(true);
+                            break;
+                        }
+                        prev = Some(h);
+                    }
+                    _ => break,
+                }
+            }
+            closed.get() || worker.is_finished()
+        },
+        "上書き確認ダイアログ、または転送の完了",
+    );
+    let run = worker.join().expect("worker");
+    run.dump("cancelled overwrite confirmation");
+    println!("  ダイアログを閉じたか: {}", closed.get());
+    println!(
+        "  宛先 ok.txt の中身: {:?}  dup.txt の中身: {:?}",
+        std::fs::read_to_string(dst.join("ok.txt")).unwrap_or_default(),
+        std::fs::read_to_string(dst.join("dup.txt")).unwrap_or_default(),
+    );
+    println!(
+        "  キャンセルを項目の顛末から見分けられるか: {}",
+        run.events
+            .iter()
+            .any(|e| e.verdict() == PostItemVerdict::Failed
+                && crate::infrastructure::local_filesystem::win32_error_codes::is_cancelled(e.hr))
+    );
 }
 
 /// **失敗した項目はエラー HRESULT で名乗り、実宛先は来ない。他の項目は運ばれる。**
@@ -617,6 +750,55 @@ fn probe_choosing_skip_in_the_error_ui() {
         run.result
     );
     assert!(dst.join("ok.txt").exists(), "他の項目は運ばれていること");
+}
+
+/// **既存フォルダーへマージしたとき、その器は「運べた」と名乗るのか。**
+///
+/// 「成功 hr ＋ 実宛先なし ⇒ スキップ」という判定（`classify_post_item`）が広すぎないかの
+/// 検査（PR のセルフレビュー medium 指摘）。器を新規作成しないマージで `psinewlycreated` が
+/// 来ないなら、**配下は全部運ばれているのにフォルダーが 1 行「スキップ」として一覧に出る**
+/// ——しかも同じ項目が `dests` 側では「転送済み」になるので、両方に載る。
+#[test]
+#[ignore = "実 FS とシェルを動かすライブ検証"]
+fn probe_merging_into_an_existing_folder() {
+    let _com = ComScope::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(src.join("box")).unwrap();
+    // **宛先に同名フォルダーが既にある**＝マージになる。中身は衝突させない
+    // （衝突させると確認や上書きの話が混ざり、器の扱いだけを見られない）。
+    std::fs::create_dir_all(dst.join("box")).unwrap();
+    std::fs::write(src.join("box").join("a.txt"), b"a").unwrap();
+    std::fs::write(dst.join("box").join("existing.txt"), b"e").unwrap();
+
+    let run = run_copy(
+        &[src.join("box")],
+        &dst,
+        FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI,
+    );
+    run.dump("merge into an existing folder");
+
+    assert_eq!(
+        run.last("a.txt").verdict(),
+        PostItemVerdict::Transferred,
+        "配下は運ばれること"
+    );
+    assert!(
+        dst.join("box").join("a.txt").exists(),
+        "配下が実際に宛先へ在ること"
+    );
+    assert!(
+        dst.join("box").join("existing.txt").exists(),
+        "マージなので既存の子は残ること"
+    );
+    // **器の顛末がここの眼目。** `Skipped` なら、運べているフォルダーが一覧に出てしまう。
+    assert_eq!(
+        run.last("box").verdict(),
+        PostItemVerdict::Transferred,
+        "既存フォルダーへのマージで、器が「運ばれなかった」側へ落ちている\
+         （一覧に偽のスキップが 1 行出る）"
+    );
 }
 
 /// **`FOF_NOERRORUI` を付けないと、項目の失敗でシェルがモーダルを出して止まる。**

@@ -21,6 +21,7 @@ fn run_cross_fs_copy(
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -273,6 +274,7 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![file_path],
+        None,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -368,6 +370,7 @@ fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![file_path],
+        None,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,

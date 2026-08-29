@@ -1582,3 +1582,5 @@ transfer-report-reason-failed = 失敗
 transfer-report-reason-unknown = 不明
 transfer-report-summary = { $count } 件が運ばれませんでした。再試行する項目にチェックを付けてください。
 transfer-report-retry = 再試行(&R)
+# シェルへ渡す前に外した／渡せなかった項目の理由。
+transfer-report-detail-not-queued = 転送を開始できませんでした

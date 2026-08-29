@@ -1,5 +1,7 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::{NativeCopyOutcome, TransferDest, UnfinishedItem, UnfinishedKind};
+use crate::domain::file_system::{
+    FailureDetail, NativeCopyOutcome, TransferDest, UnfinishedItem, UnfinishedKind,
+};
 use crate::domain::job_ui::{ConflictResolver, UnattendedPolicy};
 use crate::infrastructure::local_filesystem::display_names;
 use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, TransferCapture};
@@ -561,6 +563,9 @@ fn transfer_items(
     // すると転送済みの実績を捨ててしまうので、出口を 1 つにして捕捉結果と一緒に返す（#1720）。
     // 実行前に決まる失敗（COM・宛先の検証・宛先の作成）は何も転送していないので早期 return でよい。
     let mut failure: Option<AppError> = None;
+    // `PerformOperations` は成功したのに中断の印だけが立っていたか（#578 / #1904）。
+    // 意味づけは項目の顛末と突き合わせてからでないと決まらないので、ここでは事実だけ持つ。
+    let mut aborted_without_error = false;
 
     // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
     // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF)＝「致命的なエラーです。」に
@@ -754,27 +759,22 @@ fn transfer_items(
                     // | 宛先が排他ロック（エラー UI 抑止） | `Ok` | **真** | `COPYENGINE_E_SHARING_VIOLATION_DEST` |
                     // | エラー UI で利用者が「スキップ」 | `Ok` | **真** | `COPYENGINE_S_USER_IGNORED` |
                     // | エラー UI で利用者が「キャンセル」 | `Err` | 真 | `COPYENGINE_E_USER_CANCELLED` |
+                    // | 上書き確認で利用者が「キャンセル」 | **`Err`** | 真 | `COPYENGINE_E_USER_CANCELLED` |
                     //
                     // ここを一律 `OperationCancelled` にしていたため、**利用者が自分で
                     // 「スキップ」を選んだ転送まで「キャンセルされました」になっていた**
                     // （他の項目は運ばれているのに）。排他ロック 1 件でも同じ。
                     //
-                    // 見分けるのは項目ごとの hr。利用者のキャンセルは
-                    // `COPYENGINE_E_USER_CANCELLED` として項目に届くので、それが 1 件でも
-                    // あれば従来どおりキャンセル。無ければ中断の理由はスキップか項目の失敗で、
-                    // 前者は成功のまま一覧に載せ、後者は下の分岐が
-                    // `ItemsNotTransferred` で名指しする。
-                    //
-                    // **`fold_verdicts` を通すこと**——同じ項目に `COPYENGINE_S_PENDING`
-                    // （エラー UI 表示中）が先に届くので、最初のイベントで判定すると
-                    // 「スキップ」と「キャンセル」が区別できない。
+                    // 中断の扱いは下の [`abort_verdict`] が決める。**判定を関数へ出してある**
+                    // のは、ここが #578 の保護（説明の付かない中断を成功にしない）と #1904 の
+                    // 修正（説明の付く中断まで殺さない）の境目で、両側を単体で測れる形にして
+                    // おきたいから。
                     Ok(()) => {
-                        let aborted = file_op
+                        aborted_without_error = file_op
                             .GetAnyOperationsAborted()
                             .map(|b| b.as_bool())
                             .unwrap_or(false);
-                        (aborted && cancelled_by_user(&fold_verdicts(&verdicts.borrow())))
-                            .then_some(AppError::OperationCancelled)
+                        None
                     }
                 };
             } else if cookie != 0 {
@@ -798,23 +798,38 @@ fn transfer_items(
     // - `unresolved`: 運ぶつもりで**シェルへ渡せなかった**（異常名・実体が消えた・queue 失敗）
     // - `policy_skipped`: 無人モードのスキップで**意図して外した**
     // - sink の顛末: シェルが**転送しようとして**スキップ / 失敗した
-    let sink_unfinished = unfinished_from_verdicts(&fold_verdicts(&verdicts.borrow()));
+    //
+    // **畳むのは 1 回だけ**。`match_key` は 1 件ごとに `GetLongPathNameW` を呼ぶので、
+    // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
+    let folded = fold_verdicts(&verdicts.borrow());
+    let sink_unfinished = unfinished_from_verdicts(&folded);
+    // ローカルは実パス系なので、名前はパスの末尾でよい（`from_path` の規約）。
     let mut unfinished: Vec<UnfinishedItem> = unresolved
         .iter()
-        .map(|src| UnfinishedItem {
-            src: src.clone(),
-            kind: UnfinishedKind::Failed {
-                detail: String::new(),
-            },
+        .map(|src| {
+            UnfinishedItem::from_path(
+                src.clone(),
+                UnfinishedKind::Failed {
+                    // **理由を空にしない**。ここへ来る項目は「シェルで指せない名前」か
+                    // 「解決 / queue に失敗した」かのどちらかで、どちらも説明できる。
+                    detail: FailureDetail::Localized {
+                        key: "transfer-report-detail-not-queued",
+                        args: Vec::new(),
+                    },
+                },
+            )
         })
-        .chain(policy_skipped.into_iter().map(|src| UnfinishedItem {
-            src,
-            kind: UnfinishedKind::Skipped,
-        }))
+        .chain(
+            policy_skipped
+                .into_iter()
+                .map(|src| UnfinishedItem::from_path(src, UnfinishedKind::Skipped)),
+        )
         .collect();
     unfinished.extend(sink_unfinished);
 
     let failure = failure
+        // **説明の付かない中断は従来どおりキャンセル扱い**（#578 の保護。[`abort_verdict`]）。
+        .or_else(|| abort_verdict(aborted_without_error, &folded))
         .or_else(|| {
             (!unresolved.is_empty())
                 .then(|| AppError::ItemsNotTransferred(display_names(&unresolved)))
@@ -907,29 +922,57 @@ fn unfinished_from_verdicts(folded: &[(PathBuf, PostItemVerdict, u32)]) -> Vec<U
                 PostItemVerdict::Transferred => return None,
                 PostItemVerdict::Skipped => UnfinishedKind::Skipped,
                 PostItemVerdict::Failed => UnfinishedKind::Failed {
-                    detail: hresult_detail(*hr),
+                    // OS が名乗った文言はそのまま出す（訳せない）。
+                    detail: FailureDetail::Raw(hresult_detail(*hr)),
                 },
                 // 保留のまま結末が来なかった項目。**「運べた」へ倒さない**——
                 // 在ること≠届くこと（#1659 と同じ規約）。
                 PostItemVerdict::Pending => UnfinishedKind::Unknown,
             };
-            Some(UnfinishedItem {
-                src: src.clone(),
-                kind,
-            })
+            Some(UnfinishedItem::from_path(src.clone(), kind))
         })
         .collect()
 }
 
-/// 畳んだ顛末に**利用者のキャンセル**が含まれるか（#1904）。
+/// `PerformOperations` が成功したのに中断の印だけが立っていたとき、それをどう報告するか
+/// （#578 / #1904）。
 ///
-/// シェルは中断の理由を `GetAnyOperationsAborted()` では区別しない（項目の失敗でも真になる）。
-/// 区別できるのは項目ごとの hr だけで、利用者のキャンセルは `COPYENGINE_E_USER_CANCELLED`
-/// （`0x80270000`）として届く。
-fn cancelled_by_user(folded: &[(PathBuf, PostItemVerdict, u32)]) -> bool {
-    folded.iter().any(|(_, verdict, hr)| {
+/// # 2 つの要求がぶつかる場所
+///
+/// - #578: **説明の付かない中断を成功にしてはいけない**。成功扱いで履歴へ積むと、直後の
+///   取り消しが一つ前の無関係な操作を取り消す。
+/// - #1904: **説明の付く中断まで失敗にしてはいけない**。項目が 1 件スキップ / 失敗しただけでも
+///   中断の印は立つので、一律キャンセル扱いにすると**利用者が自分で「スキップ」を選んだ転送
+///   まで「キャンセルされました」になる**（実測）。
+///
+/// そこで「中断を説明できる顛末が項目側に在るか」で分ける:
+///
+/// 1. 項目に `COPYENGINE_E_USER_CANCELLED` が届いている → **利用者のキャンセル**（最も強い証拠）
+/// 2. 顛末が 1 件も無い → **誰も中断を説明していない**。#578 の保護をそのまま残す
+/// 3. スキップ / 失敗が在る → それが中断の理由。ここでは `None` を返し、失敗のぶんは
+///    呼び出し側が `ItemsNotTransferred` で名指しし、スキップのぶんは成功のまま一覧へ載せる
+///
+/// # 2 を残すのはなぜか
+///
+/// 実測できた 2 つのキャンセル経路（エラー UI・上書き確認）は**どちらも
+/// `PerformOperations` が `Err` を返す**ので、本来この関数は通らない。それでも
+/// 「顛末が空なら中断＝キャンセル」を残すのは、#578 が「S_OK でも中断しうる」と書いている
+/// 以上、こちらが測れていない経路が在ると考えるべきだから——**測っていないものを
+/// 「起きない」とは言わない**。安全側は「成功と言い切らない」ほう。
+fn abort_verdict(
+    aborted_without_error: bool,
+    folded: &[(PathBuf, PostItemVerdict, u32)],
+) -> Option<AppError> {
+    if !aborted_without_error {
+        return None;
+    }
+    let cancelled = folded.iter().any(|(_, verdict, hr)| {
         *verdict == PostItemVerdict::Failed && win32_error_codes::is_cancelled(*hr)
-    })
+    });
+    let explained = folded.iter().any(|(_, verdict, _)| {
+        matches!(verdict, PostItemVerdict::Skipped | PostItemVerdict::Failed)
+    });
+    (cancelled || !explained).then_some(AppError::OperationCancelled)
 }
 
 /// 失敗の HRESULT を利用者に見せられる短い綴りへ落とす（#1904）。
@@ -1276,6 +1319,144 @@ mod tests {
                 "{handling:?} が項目を落としている"
             );
         }
+    }
+
+    // ─── Post イベントの畳み込みと中断の解釈（#1904）────────────────────────
+
+    /// `(パス, 顛末, hr)` の組を作る近道。
+    fn ev(path: &str, verdict: PostItemVerdict, hr: u32) -> (PathBuf, PostItemVerdict, u32) {
+        (PathBuf::from(path), verdict, hr)
+    }
+
+    /// **同じ項目には最後のイベントが効く。** シェルは `COPYENGINE_S_PENDING`（エラー UI
+    /// 表示中）を先に寄越してから本当の結末を送る（実測）。最初を残す変異を入れると、
+    /// 「スキップ」と「キャンセル」が保留のまま同じ顔になる。
+    #[test]
+    fn folding_keeps_the_last_event_for_an_item() {
+        let raw = vec![
+            ev("C:\\s\\a.txt", PostItemVerdict::Pending, 0x0027_000B),
+            ev("C:\\s\\a.txt", PostItemVerdict::Failed, 0x8027_0000),
+        ];
+        let folded = fold_verdicts(&raw);
+        assert_eq!(folded.len(), 1, "同じ項目は 1 行に畳まれること");
+        assert_eq!(folded[0].1, PostItemVerdict::Failed);
+        assert_eq!(folded[0].2, 0x8027_0000, "hr も最後のものであること");
+    }
+
+    /// 畳んだ結果の並びは**初出の順**。並べ替えると、転送のどこで何が起きたのかを追えない。
+    #[test]
+    fn folding_keeps_first_appearance_order() {
+        let raw = vec![
+            ev("C:\\s\\z.txt", PostItemVerdict::Skipped, 0x0027_0005),
+            ev("C:\\s\\a.txt", PostItemVerdict::Skipped, 0x0027_0005),
+            // z.txt の 2 度目。**順番は動かさず、中身だけ入れ替わる**。
+            ev("C:\\s\\z.txt", PostItemVerdict::Failed, 0x8027_0028),
+        ];
+        let folded = fold_verdicts(&raw);
+        let names: Vec<_> = folded.iter().map(|(p, _, _)| p.clone()).collect();
+        assert_eq!(
+            names,
+            vec![PathBuf::from("C:\\s\\z.txt"), PathBuf::from("C:\\s\\a.txt")]
+        );
+        assert_eq!(folded[0].1, PostItemVerdict::Failed);
+    }
+
+    /// 畳んだ顛末を一覧の行へ落とす写像。**保留のまま終わった項目は `Unknown`**——
+    /// 運ばれたかどうかが分かっていないので、「運べた」側へも「スキップ」側へも倒さない。
+    #[test]
+    fn unfinished_items_carry_their_reason() {
+        let folded = vec![
+            ev("C:\\s\\skip.txt", PostItemVerdict::Skipped, 0x0027_0005),
+            ev("C:\\s\\fail.txt", PostItemVerdict::Failed, 0x8027_0028),
+            ev("C:\\s\\hang.txt", PostItemVerdict::Pending, 0x0027_000B),
+            // 運べた項目はここには来ない（sink が `captured` へ回す）が、写像としても落とす。
+            ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0),
+        ];
+        let out = unfinished_from_verdicts(&folded);
+        let kinds: Vec<_> = out
+            .iter()
+            .map(|u| (u.src.clone(), std::mem::discriminant(&u.kind)))
+            .collect();
+        assert_eq!(kinds.len(), 3, "運べた項目は一覧に入らない: {out:?}");
+        assert_eq!(out[0].src, PathBuf::from("C:\\s\\skip.txt"));
+        assert!(matches!(out[0].kind, UnfinishedKind::Skipped));
+        assert!(matches!(out[1].kind, UnfinishedKind::Failed { .. }));
+        assert!(
+            matches!(out[2].kind, UnfinishedKind::Unknown),
+            "保留のまま終わった項目はスキップへ畳まないこと: {:?}",
+            out[2].kind
+        );
+    }
+
+    /// 中断の印が立っていないなら、顛末に何が在っても報告は変わらない。
+    #[test]
+    fn no_abort_means_no_cancellation() {
+        let folded = vec![ev("C:\\s\\a.txt", PostItemVerdict::Failed, 0x8027_0000)];
+        assert!(abort_verdict(false, &folded).is_none());
+    }
+
+    /// **説明の付かない中断は従来どおりキャンセル**（#578 の保護）。顛末が 1 件も無いのに
+    /// 中断の印だけが立っている状態がそれで、ここを成功へ倒すと、何も運ばなかった転送が
+    /// 「完了」として履歴に載る。
+    #[test]
+    fn an_unexplained_abort_stays_a_cancellation() {
+        assert!(matches!(
+            abort_verdict(true, &[]),
+            Some(AppError::OperationCancelled)
+        ));
+    }
+
+    /// **利用者のキャンセルが項目に届いていれば、他に何が在ってもキャンセル。**
+    /// スキップが混ざっているだけで成功へ倒れると、止めたはずの転送が完了扱いになる。
+    #[test]
+    fn a_user_cancellation_among_the_items_wins() {
+        let folded = vec![
+            ev("C:\\s\\skipped.txt", PostItemVerdict::Skipped, 0x0027_0005),
+            ev("C:\\s\\stopped.txt", PostItemVerdict::Failed, 0x8027_0000),
+        ];
+        assert!(matches!(
+            abort_verdict(true, &folded),
+            Some(AppError::OperationCancelled)
+        ));
+    }
+
+    /// **スキップが中断を説明しているなら、キャンセルにはしない**（#1904 が直した側）。
+    /// ここが `Some` に戻ると、利用者が自分で「スキップ」を選んだ転送が
+    /// 「キャンセルされました」になる——他の項目は運ばれているのに。
+    #[test]
+    fn an_abort_explained_by_a_skip_is_not_a_cancellation() {
+        let folded = vec![ev(
+            "C:\\s\\skipped.txt",
+            PostItemVerdict::Skipped,
+            0x0027_0005,
+        )];
+        assert!(
+            abort_verdict(true, &folded).is_none(),
+            "利用者が選んだスキップをキャンセルとして報告している"
+        );
+    }
+
+    /// 失敗が中断を説明している場合も同じ。**キャンセルではなく取りこぼし**として、
+    /// 呼び出し側が `ItemsNotTransferred` で項目を名指しする。
+    #[test]
+    fn an_abort_explained_by_a_failure_is_not_a_cancellation() {
+        let folded = vec![ev(
+            "C:\\s\\locked.txt",
+            PostItemVerdict::Failed,
+            0x8027_0028, // COPYENGINE_E_SHARING_VIOLATION_DEST（キャンセルではない）
+        )];
+        assert!(abort_verdict(true, &folded).is_none());
+    }
+
+    /// **運べた項目だけでは中断を説明したことにならない。** `Transferred` を「説明」に
+    /// 数える変異を入れると、説明の付かない中断が成功へ倒れて #578 の保護が消える。
+    #[test]
+    fn transferred_items_do_not_explain_an_abort() {
+        let folded = vec![ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0)];
+        assert!(matches!(
+            abort_verdict(true, &folded),
+            Some(AppError::OperationCancelled)
+        ));
     }
 
     #[test]

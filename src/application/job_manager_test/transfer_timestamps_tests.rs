@@ -267,6 +267,7 @@ fn stream_copy(
     let dest_dyn: Arc<dyn FileSystem> = dest_fs.clone();
     let (_outcomes, _unfinished, result) = super::super::cross_fs_copy_items(
         srcs,
+        None,
         src_dyn,
         dest.to_path_buf(),
         dest_dyn,
@@ -461,6 +462,7 @@ mod file_gates {
         let dest_fs: Arc<dyn FileSystem> = dest_inner.clone();
         let (_outcomes, _unfinished, result) = super::super::super::cross_fs_copy_items(
             vec![file],
+            None,
             src_fs,
             PathBuf::from("C:\\dst"),
             dest_fs,
@@ -713,6 +715,7 @@ mod writer_lifetime {
         let dest_fs: Arc<dyn FileSystem> = dest.clone();
         let (_outcomes, _unfinished, result) = super::super::super::cross_fs_copy_items(
             vec![file],
+            None,
             src_fs,
             PathBuf::from("C:\\dst"),
             dest_fs,

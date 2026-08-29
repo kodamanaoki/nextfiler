@@ -1068,6 +1068,7 @@ impl FileJob for CopyJob {
                     // 名前は cross_fs 側が FileItem から取得するため不要。
                     let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
+                        Some(&names),
                         src_fs,
                         dest,
                         self.dest_fs.clone(),
@@ -1201,9 +1202,13 @@ impl FileJob for MoveJob {
                     // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
                     let name_by_path: std::collections::HashMap<PathBuf, String> =
                         pairs.iter().cloned().collect();
+                    // 一覧（#1904）の名前欄。**`paths` と同じ並び**で渡す必要があるので、
+                    // `name_by_path`（順序を持たない）ではなく `pairs` から直に切る。
+                    let names: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
                     let paths: Vec<PathBuf> = pairs.into_iter().map(|(p, _)| p).collect();
                     let (outcomes, not_transferred, copy_res) = cross_fs_copy_items(
                         paths,
+                        Some(&names),
                         src_fs.clone(),
                         dest,
                         self.dest_fs.clone(),
@@ -2586,6 +2591,8 @@ impl SyncApplyJob {
                 // （#1904）はここでは組まない（`preserve_dir_timestamps` と同じ理由）。
                 let (_, _, res) = cross_fs_copy_items(
                     srcs,
+                    // 同期は一覧を組まないので表示名も要らない。
+                    None,
                     self.source_fs.clone(),
                     dest,
                     self.target_fs.clone(),

@@ -1246,6 +1246,7 @@ fn test_cross_fs_copy_local_to_sftp() {
     let progress = |_p: ProgressInfo| {};
     let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_path.clone()],
+        None,
         src_fs,
         PathBuf::from("/upload"),
         dest_fs.clone(),

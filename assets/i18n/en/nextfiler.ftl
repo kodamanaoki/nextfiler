@@ -1592,3 +1592,5 @@ transfer-report-reason-failed = Failed
 transfer-report-reason-unknown = Unknown
 transfer-report-summary = { $count } item(s) were not transferred. Check the ones you want to retry.
 transfer-report-retry = &Retry
+# Reason for items dropped before, or rejected when, handing them to the shell.
+transfer-report-detail-not-queued = Could not start the transfer

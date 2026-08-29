@@ -191,16 +191,6 @@ pub mod file_op {
 
 // UI スレッドへの通知メッセージは #685 で `AppMessage` enum + 単一 `WM_APP_DISPATCH` へ集約した。
 // 送信は `FileOperationWindowsNotifier` が `post_app_message` を通じて行う（本モジュールは値のみ提供）。
-/// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
-///
-/// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
-/// 上書きが 1 件も無かったか（＝逆操作で既存を失わず安全に Undo できる状態か）。
-/// `clean == false` のときは記録のみ（Undo 対象外）とする。
-///
-/// **削除での `clean` は「出所 FS が 1 つか」だけを表す**（#1757 / #1764）。取りこぼしを
-/// ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形になったから——全件捕捉を
-/// 条件にすると、2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。突き合わせは
-/// `build_delete_record` が `items` に対して行う。
 /// copy/move 完了時に UI へ運ぶ「**運ばれなかった項目**」の一覧（#1904）。
 ///
 /// 無人モードは確認で止まらない代わりに、**何が運ばれなかったかを後から確認する手段**と
@@ -225,6 +215,16 @@ impl TransferReport {
     }
 }
 
+/// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
+///
+/// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
+/// 上書きが 1 件も無かったか（＝逆操作で既存を失わず安全に Undo できる状態か）。
+/// `clean == false` のときは記録のみ（Undo 対象外）とする。
+///
+/// **削除での `clean` は「出所 FS が 1 つか」だけを表す**（#1757 / #1764）。取りこぼしを
+/// ここで畳まないのは、削除が**実際に消えた分だけ**を記録する形になったから——全件捕捉を
+/// 条件にすると、2 件中 1 件がロックで残ったときに消えた側まで復元できなくなる。突き合わせは
+/// `build_delete_record` が `items` に対して行う。
 #[derive(Debug, Clone)]
 pub struct TransferUndoInfo {
     pub items: Vec<(PathBuf, PathBuf)>,
@@ -1664,11 +1664,16 @@ impl CrossFsCtx<'_> {
     }
 
     /// 運ばなかった項目を控える（#1904）。トップレベル・配下のどちらも同じ口を通す。
-    fn note_skipped(&self, src: &std::path::Path) {
+    ///
+    /// **表示名は呼び出し側が渡す。** `src` から `file_name()` で導くと、フラット id 系
+    /// （Google Drive の `gdrive://{id}`）で一覧に id が並ぶ。名前を知っているのは
+    /// 列挙が返した [`FileItem`](crate::domain::file_system::FileItem) のほう。
+    fn note_skipped(&self, src: &std::path::Path, name: &str) {
         self.unfinished
             .borrow_mut()
             .push(crate::domain::file_system::UnfinishedItem {
                 src: src.to_path_buf(),
+                name: name.to_string(),
                 kind: crate::domain::file_system::UnfinishedKind::Skipped,
             });
     }
@@ -1829,7 +1834,7 @@ fn copy_one_item(
                         skipped_descendant = true;
                         // 降りなかったリンクも一覧に載せる（#1904）。運ばれていないのは
                         // 競合スキップと同じで、**利用者から見て宛先に無い**ことに変わりはない。
-                        ctx.note_skipped(&child.path);
+                        ctx.note_skipped(&child.path, &child.name);
                         continue;
                     }
                     copy_queue.push((child.path, created_dir.clone()));
@@ -1925,7 +1930,7 @@ fn copy_one_item(
                         // **どの項目を外したかを控える**（#1904）。トップレベルも配下も同じ
                         // 一覧に載るので、ここ 1 か所で記録する——`is_root` の分岐より前に
                         // 置かないと、トップレベルのスキップだけが一覧から落ちる。
-                        ctx.note_skipped(&src_path);
+                        ctx.note_skipped(&src_path, &item.name);
                         // トップレベルファイルのスキップは項目全体のスキップとして記録する。
                         if is_root {
                             return Ok(ItemOutcomeKind::Skipped);
@@ -2106,6 +2111,10 @@ fn copy_one_item(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
+    // トップレベル項目の表示名（`srcs` と同じ並び）。一覧（#1904）の名前欄に使う。
+    // **`srcs` から導けない**——フラット id 系では `file_name()` が id を返す。
+    // 名前を持たない呼び出し元（フォルダー同期）は `None`。
+    src_names: Option<&[String]>,
     src_fs: Arc<dyn FileSystem>,
     dest_dir: PathBuf,
     dest_fs: Arc<dyn FileSystem>,
@@ -2143,19 +2152,44 @@ pub(crate) fn cross_fs_copy_items(
     };
 
     let mut processed_items = 0;
-    for top_src in srcs {
+    for (index, top_src) in srcs.into_iter().enumerate() {
         match copy_one_item(&ctx, &top_src, &dest_dir, &mut processed_items, conflict) {
             Ok(kind) => outcomes.push(ItemOutcome { src: top_src, kind }),
             Err(e) => {
                 // **失敗した項目も一覧へ**（#1904）。理由はこの `e` にしか無い——
                 // `ItemOutcomeKind::Failed` は種別しか持たないので、ここで拾わないと
                 // 「何が起きたか」が完了通知の 1 本のエラーへ畳まれて項目と結びつかない。
+                //
+                // 理由は**文字列へ潰さず** `(キー, 引数)` で運ぶ。`AppError` の `Display` は
+                // 英語固定の開発者向け文字列で、そのまま出すと ja でも英語が並ぶ（#1652）。
+                //
+                // **キャンセルは載せない。** 利用者が衝突ダイアログで止めたときも
+                // `copy_one_item` は `Err` で返るが、それは「運べなかった項目」ではなく
+                // 「利用者が操作を止めた」——一覧に「失敗」として並べると、自分で止めたものを
+                // 失敗として見せることになる。
+                if matches!(e, AppError::OperationCancelled) {
+                    outcomes.push(ItemOutcome {
+                        src: top_src,
+                        kind: ItemOutcomeKind::Failed,
+                    });
+                    return (outcomes, ctx.unfinished.into_inner(), Err(e));
+                }
+                let name = src_names
+                    .and_then(|names| names.get(index).cloned())
+                    .unwrap_or_else(|| {
+                        top_src
+                            .file_name()
+                            .unwrap_or(top_src.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                 ctx.unfinished
                     .borrow_mut()
                     .push(crate::domain::file_system::UnfinishedItem {
                         src: top_src.clone(),
+                        name,
                         kind: crate::domain::file_system::UnfinishedKind::Failed {
-                            detail: e.to_string(),
+                            detail: crate::domain::file_system::FailureDetail::of(&e),
                         },
                     });
                 outcomes.push(ItemOutcome {

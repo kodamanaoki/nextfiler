@@ -19,20 +19,43 @@ fn top(path: &str) -> TransferSource {
     }
 }
 
-fn skipped(path: &str) -> UnfinishedItem {
-    UnfinishedItem {
-        src: PathBuf::from(path),
-        kind: UnfinishedKind::Skipped,
+fn labels() -> ReportLabels<'static> {
+    ReportLabels {
+        skipped: "スキップ",
+        failed: "失敗",
+        unknown: "不明",
     }
 }
 
-fn failed(path: &str, detail: &str) -> UnfinishedItem {
-    UnfinishedItem {
-        src: PathBuf::from(path),
-        kind: UnfinishedKind::Failed {
-            detail: detail.to_string(),
-        },
+/// 解決器を通ったことを表す印。**メッセージキーを期待値に使わない**——`fl!` はローダー
+/// 未初期化のときだけキーを返すので、キーを直書きした期待値は同じバイナリ内で
+/// `i18n::init` を呼ぶテストが先に走ると落ちる（`i18n_key_expectation_test` が禁じている）。
+const RESOLVED: &str = "<解決器を通った>";
+
+/// テスト用の詳細の解決。訳文そのものは見ない——見たいのは
+/// 「`Localized` が解決器へ渡るか、それとも文字列化されるか」だけ。
+fn detail_of(detail: &FailureDetail) -> String {
+    match detail {
+        FailureDetail::Raw(text) => text.clone(),
+        FailureDetail::Localized { .. } => RESOLVED.to_string(),
     }
+}
+
+fn rows_of(unfinished: &[UnfinishedItem]) -> Vec<ReportRow> {
+    report_rows(unfinished, &labels(), &detail_of)
+}
+
+fn skipped(path: &str) -> UnfinishedItem {
+    UnfinishedItem::from_path(PathBuf::from(path), UnfinishedKind::Skipped)
+}
+
+fn failed(path: &str, detail: &str) -> UnfinishedItem {
+    UnfinishedItem::from_path(
+        PathBuf::from(path),
+        UnfinishedKind::Failed {
+            detail: FailureDetail::Raw(detail.to_string()),
+        },
+    )
 }
 
 // ─── 行の組み立て ────────────────────────────────────────────────────────
@@ -41,15 +64,10 @@ fn failed(path: &str, detail: &str) -> UnfinishedItem {
 /// どれのことか決まらない（`a\readme.txt` と `b\readme.txt` は同じ行に見える）。
 #[test]
 fn rows_carry_the_parent_folder_so_same_named_leaves_stay_distinct() {
-    let rows = report_rows(
-        &[
-            skipped(r"C:\src\a\readme.txt"),
-            skipped(r"C:\src\b\readme.txt"),
-        ],
-        "スキップ",
-        "失敗",
-        "不明",
-    );
+    let rows = rows_of(&[
+        skipped(r"C:\src\a\readme.txt"),
+        skipped(r"C:\src\b\readme.txt"),
+    ]);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].name, "readme.txt");
     assert_eq!(rows[1].name, "readme.txt");
@@ -60,19 +78,55 @@ fn rows_carry_the_parent_folder_so_same_named_leaves_stay_distinct() {
     assert_eq!(rows[0].location, r"C:\src\a");
 }
 
+/// **表示名は `UnfinishedItem::name` から取る。** フラット id 系（`gdrive://{id}`）では
+/// `file_name()` が id を返すので、パスから導くと一覧の名前欄に id が並ぶ。
+#[test]
+fn the_name_comes_from_the_item_not_from_the_path() {
+    let item = UnfinishedItem {
+        src: PathBuf::from("gdrive://1A2b3C4d5E"),
+        name: "見積書.xlsx".to_string(),
+        kind: UnfinishedKind::Skipped,
+    };
+    let rows = rows_of(&[item]);
+    assert_eq!(
+        rows[0].name, "見積書.xlsx",
+        "id ではなく列挙が返した名前を出すこと"
+    );
+}
+
+/// **フラット id 系の「出所」は空にする。** 親も id なので、出しても `gdrive:/` という
+/// 読めない断片になるだけで、同名の項目を見分ける役に立たない。
+#[test]
+fn a_flat_id_source_has_no_meaningful_location() {
+    let item = UnfinishedItem {
+        src: PathBuf::from("gdrive://1A2b3C4d5E"),
+        name: "見積書.xlsx".to_string(),
+        kind: UnfinishedKind::Skipped,
+    };
+    let rows = rows_of(&[item]);
+    assert_eq!(
+        rows[0].location, "",
+        "スキームの残骸を出所として出さないこと: {:?}",
+        rows[0].location
+    );
+}
+
+/// **ドライブ直下は「出所」を残す。** `C:\` は「どこに在ったか」をちゃんと語るので、
+/// フラット id 系と同じ扱いで空にしてはいけない。
+#[test]
+fn a_drive_root_keeps_its_location() {
+    let rows = rows_of(&[skipped(r"C:\stray.txt")]);
+    assert_eq!(rows[0].location, r"C:\");
+}
+
 /// **スキップと失敗を同じ文言に畳まない。** 畳むと、利用者が選んだとおりの結果（スキップ）と
 /// 直すべき問題（失敗）が一覧の上で区別できなくなる。
 #[test]
 fn skipped_and_failed_do_not_share_a_label() {
-    let rows = report_rows(
-        &[
-            skipped(r"C:\src\kept.txt"),
-            failed(r"C:\src\locked.txt", "プロセスが使用中です"),
-        ],
-        "スキップ",
-        "失敗",
-        "不明",
-    );
+    let rows = rows_of(&[
+        skipped(r"C:\src\kept.txt"),
+        failed(r"C:\src\locked.txt", "プロセスが使用中です"),
+    ]);
     assert_eq!(rows[0].reason, "スキップ");
     assert_eq!(rows[1].reason, "失敗");
     assert_ne!(rows[0].reason, rows[1].reason);
@@ -82,59 +136,80 @@ fn skipped_and_failed_do_not_share_a_label() {
 /// OS のエラー文言のような追加の説明は無い。
 #[test]
 fn only_failures_carry_a_detail() {
-    let rows = report_rows(
-        &[
-            skipped(r"C:\src\kept.txt"),
-            failed(r"C:\src\locked.txt", "プロセスが使用中です"),
-        ],
-        "スキップ",
-        "失敗",
-        "不明",
-    );
+    let rows = rows_of(&[
+        skipped(r"C:\src\kept.txt"),
+        failed(r"C:\src\locked.txt", "プロセスが使用中です"),
+    ]);
     assert!(rows[0].detail.is_empty());
     assert_eq!(rows[1].detail, "プロセスが使用中です");
+}
+
+/// **訳せる理由は解決器を通る。** ここが `to_string()` で潰されていると、`AppError` の
+/// `Display`（英語固定の開発者向け文字列）が ja の画面へそのまま出る（#1652）。
+#[test]
+fn a_localizable_reason_goes_through_the_resolver() {
+    let error = crate::domain::error::AppError::OperationCancelled;
+    let item = UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\denied.txt"),
+        UnfinishedKind::Failed {
+            detail: FailureDetail::of(&error),
+        },
+    );
+    let rows = rows_of(&[item]);
+    assert_eq!(rows[0].detail, RESOLVED, "解決器へ渡さずに文字列化している");
+    assert_ne!(
+        rows[0].detail,
+        error.to_string(),
+        "`Display`（英語固定）をそのまま出している"
+    );
+}
+
+/// [`FailureDetail::of`] が運ぶキーは `AppError` の写像そのもの。**写像を再列挙しない**
+/// ことの確認で、期待値はキーの直書きではなく `message_key()` から採る。
+#[test]
+fn a_failure_detail_carries_the_errors_own_key() {
+    let error = crate::domain::error::AppError::OperationCancelled;
+    match FailureDetail::of(&error) {
+        FailureDetail::Localized { key, .. } => assert_eq!(key, error.message_key()),
+        other => panic!("`AppError` からは訳せる理由が組まれること: {other:?}"),
+    }
 }
 
 /// 「不明」は独立した見出しを持つ。**スキップへ畳まない**——運ばれていないと言い切れる
 /// スキップと違い、こちらは運ばれたかどうかが分かっていない（在ること≠届くこと）。
 #[test]
 fn unknown_is_not_folded_into_skipped() {
-    let rows = report_rows(
-        &[UnfinishedItem {
-            src: PathBuf::from(r"C:\src\pending.txt"),
-            kind: UnfinishedKind::Unknown,
-        }],
-        "スキップ",
-        "失敗",
-        "不明",
-    );
+    let rows = rows_of(&[UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\pending.txt"),
+        UnfinishedKind::Unknown,
+    )]);
     assert_eq!(rows[0].reason, "不明");
 }
 
 /// 並びは受け取った順のまま。並べ替えると、転送のどこで何が起きたのかを追えなくなる。
 #[test]
 fn rows_keep_the_order_they_arrived_in() {
-    let rows = report_rows(
-        &[
-            skipped(r"C:\src\z.txt"),
-            failed(r"C:\src\a.txt", ""),
-            skipped(r"C:\src\m.txt"),
-        ],
-        "スキップ",
-        "失敗",
-        "不明",
-    );
+    let rows = rows_of(&[
+        skipped(r"C:\src\z.txt"),
+        failed(r"C:\src\a.txt", ""),
+        skipped(r"C:\src\m.txt"),
+    ]);
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["z.txt", "a.txt", "m.txt"]);
 }
 
 // ─── 再試行の材料 ────────────────────────────────────────────────────────
 
+fn retry(submitted: &[TransferSource], selected: &[UnfinishedItem]) -> Vec<TransferSource> {
+    let refs: Vec<&UnfinishedItem> = selected.iter().collect();
+    retry_sources(submitted, &refs)
+}
+
 /// トップレベル項目そのものを選んだら、元の転送と同じ形（相対階層は空）で戻る。
 #[test]
 fn a_top_level_item_retries_with_no_relative_dir() {
     let submitted = vec![top(r"C:\src\file.txt")];
-    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\file.txt")]);
+    let out = retry(&submitted, &[skipped(r"C:\src\file.txt")]);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].path, PathBuf::from(r"C:\src\file.txt"));
     assert_eq!(out[0].name, "file.txt");
@@ -145,13 +220,29 @@ fn a_top_level_item_retries_with_no_relative_dir() {
     );
 }
 
+/// **再試行の名前も一覧の行から取る。** パスから導くと、フラット id 系で宛先に
+/// `1A2b3C…` という名前のファイルができる。
+#[test]
+fn the_retry_name_comes_from_the_item_not_from_the_path() {
+    let mut submitted_top = top(r"C:\src\file.txt");
+    submitted_top.path = PathBuf::from("gdrive://PARENT");
+    let item = UnfinishedItem {
+        src: PathBuf::from("gdrive://PARENT"),
+        name: "見積書.xlsx".to_string(),
+        kind: UnfinishedKind::Skipped,
+    };
+    let out = retry(&[submitted_top], &[item]);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].name, "見積書.xlsx");
+}
+
 /// **配下の葉は階層ごと戻す。** `box` を運んで `box\inner\b.txt` が失敗したなら、再試行の
 /// 着地点は `dest\box\inner\b.txt` でなければならない。`rel_dir` を空にすると宛先直下へ
 /// 落ち、利用者が選んでいない場所にファイルができる。
 #[test]
 fn a_descendant_leaf_retries_into_its_own_subtree() {
     let submitted = vec![top(r"C:\src\box")];
-    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box\inner\b.txt")]);
+    let out = retry(&submitted, &[skipped(r"C:\src\box\inner\b.txt")]);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].name, "b.txt");
     assert_eq!(
@@ -165,7 +256,7 @@ fn a_descendant_leaf_retries_into_its_own_subtree() {
 #[test]
 fn a_direct_child_gets_only_the_top_level_name() {
     let submitted = vec![top(r"C:\src\box")];
-    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box\a.txt")]);
+    let out = retry(&submitted, &[skipped(r"C:\src\box\a.txt")]);
     assert_eq!(out[0].rel_dir, vec!["box".to_string()]);
 }
 
@@ -176,7 +267,7 @@ fn a_direct_child_gets_only_the_top_level_name() {
 #[test]
 fn the_deepest_matching_top_level_item_wins() {
     let submitted = vec![top(r"C:\src\box"), top(r"C:\src\box\inner")];
-    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box\inner\b.txt")]);
+    let out = retry(&submitted, &[skipped(r"C:\src\box\inner\b.txt")]);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].rel_dir, vec!["inner".to_string()]);
 }
@@ -187,7 +278,7 @@ fn the_deepest_matching_top_level_item_wins() {
 fn the_submitted_relative_dir_is_carried_over() {
     let mut src = top(r"C:\src\box");
     src.rel_dir = vec!["group".to_string()];
-    let out = retry_sources(&[src], &[PathBuf::from(r"C:\src\box\a.txt")]);
+    let out = retry(&[src], &[skipped(r"C:\src\box\a.txt")]);
     assert_eq!(out[0].rel_dir, vec!["group".to_string(), "box".to_string()]);
 }
 
@@ -196,7 +287,7 @@ fn the_submitted_relative_dir_is_carried_over() {
 #[test]
 fn an_unrelated_source_is_dropped_rather_than_guessed() {
     let submitted = vec![top(r"C:\src\box")];
-    let out = retry_sources(&submitted, &[PathBuf::from(r"D:\elsewhere\x.txt")]);
+    let out = retry(&submitted, &[skipped(r"D:\elsewhere\x.txt")]);
     assert!(
         out.is_empty(),
         "推測して宛先直下へ置かないこと: {:?}",
@@ -209,7 +300,7 @@ fn an_unrelated_source_is_dropped_rather_than_guessed() {
 #[test]
 fn a_sibling_sharing_a_name_prefix_is_not_a_descendant() {
     let submitted = vec![top(r"C:\src\box")];
-    let out = retry_sources(&submitted, &[PathBuf::from(r"C:\src\box2\a.txt")]);
+    let out = retry(&submitted, &[skipped(r"C:\src\box2\a.txt")]);
     assert!(
         out.is_empty(),
         "隣のフォルダーを配下として拾わないこと: {:?}",

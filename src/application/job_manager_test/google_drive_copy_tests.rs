@@ -35,6 +35,7 @@ fn run_gd_copy(
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -172,6 +173,7 @@ fn test_cross_fs_copy_large_file_resumable() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -238,6 +240,7 @@ fn test_cross_fs_copy_cancellation_before_upload() {
     let mut conflict = ConflictResolver::new(&ui, false);
     let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![src_file],
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -275,6 +278,7 @@ fn run_gd_copy_with_timeout(
         let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
         let (_outcomes, _unfinished, result) = cross_fs_copy_items(
             srcs,
+            None,
             src_fs,
             dest_dir,
             dest_fs,
