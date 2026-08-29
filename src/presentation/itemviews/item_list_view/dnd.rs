@@ -114,6 +114,17 @@ fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) {
     });
 }
 
+/// いま掴んでいる行がツリーのピン（＝ドラッグの意味が並べ替えになる行）か（#1899）。
+///
+/// `WM_LBUTTONDOWN` の `DragDetect` 分岐が既に掴んだ行を単独選択しているので、武装
+/// （[`begin_drag_source`]）とまったく同じ導出＝ビューの選択ノードを読む。
+pub(super) fn grabbed_pinned_row(view: HWND) -> bool {
+    with_window_state(view, |_parent, state| {
+        FileOperationController::is_pinned_row_selected(state, view)
+    })
+    .unwrap_or(false)
+}
+
 /// ドラッグの終端。ピン留めの並べ替えの武装を畳む（#1899）。
 fn disarm_pinned_drag(view: HWND) {
     with_window_state(view, |_parent, state| {

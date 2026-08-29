@@ -2485,15 +2485,20 @@ unsafe extern "system" fn dispatch(
                         //   サービスルート・SharePoint サイトノード・OneDrive プレースホルダー）
                         // - ドライブルート（C:\ 等。Explorer 同様コピー/移動不可）
                         // 実フォルダー・ファイルは従来どおり掴める。
+                        //
+                        // **ピン留めセクションの行だけは例外**（#1899）。あちらで掴むのは登録
+                        // レコードであって参照先の実体ではないので、`C:\` やクラウドサービスの
+                        // ルートをピン留めしていると「ピンにできるのに並べ替えだけできない」
+                        // 行ができてしまう。除外は「掴めるようにする」ところまでで、転送元に
+                        // なれないことは変えない——下の分岐で OLE ドラッグ（`CF_HDROP`）を作らず
+                        // 手動内部 D&D へ直行させるので、セクションの外へ落としても既存の門番
+                        // （ルートは #1164 / 合成コンテナはソースが組めない）が止める。
+                        let pinned_row = dnd::grabbed_pinned_row(hwnd);
                         let is_undraggable = state_mut(hwnd).is_some_and(|s| {
                             s.model
                                 .as_deref()
                                 .and_then(|m| m.item_at(grabbed))
-                                .is_some_and(|it| {
-                                    crate::presentation::utils::is_synthetic_container_path(
-                                        &it.path.to_string_lossy(),
-                                    ) || (it.path.is_absolute() && it.path.parent().is_none())
-                                })
+                                .is_some_and(|it| blocks_drag_start(&it.path, pinned_row))
                         });
                         if is_undraggable {
                             // select_single で選択が変わっているため、行ハイライトを再描画してから
@@ -2508,7 +2513,18 @@ unsafe extern "system" fn dispatch(
                         // ローカルは CF_HDROP、非ローカル（クラウド/アーカイブ）は遅延レンダリングの
                         // 独自 IDataObject で OLE ドラッグ（外部/内部とも OS が振り分け, #597）。いずれも
                         // 作れない場合のみ手動内部 D&D へフォールバックする。
-                        if !dnd::try_begin_external_drag(hwnd, false) {
+                        //
+                        // **転送元になれないピン行は OLE を試さない**（#1899）。ここで
+                        // `CF_HDROP` を作ると、ドライブルートのピンが「`C:\` のドラッグ」として
+                        // 外へ出ていく——別ボリュームへ落とせばドライブ丸ごとのコピーになる。
+                        // 手動内部 D&D なら宛先の解決が並べ替えか既存の門番かに閉じる。
+                        let record_only = state_mut(hwnd).is_some_and(|s| {
+                            s.model
+                                .as_deref()
+                                .and_then(|m| m.item_at(grabbed))
+                                .is_some_and(|it| record_only_drag(&it.path, pinned_row))
+                        });
+                        if record_only || !dnd::try_begin_external_drag(hwnd, false) {
                             dnd::begin_drag(hwnd, grabbed);
                         }
                         return LRESULT(0);
@@ -3475,6 +3491,40 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     true
 }
 
+/// その項目を copy/move の**転送元にできない**か（#656）。
+///
+/// - 実体（バイトストリーム）を持たない合成コンテナ（クラウドセクションのサービスルート・
+///   SharePoint サイトノード・OneDrive プレースホルダー）
+/// - ドライブルート（`C:\` 等。Explorer 同様コピー/移動不可）
+///
+/// `WM_LBUTTONDOWN` のドラッグ開始判定と、ピン行を OLE ドラッグに載せない判定（#1899）が
+/// 共有する。**この 2 つは同じ条件でなければならない**——ずれると「掴めるのに `CF_HDROP` に
+/// 載り、別ボリュームへ落とすとドライブ丸ごとコピーになる」行が生まれる。
+fn undraggable_source(path: &std::path::Path) -> bool {
+    crate::presentation::utils::is_synthetic_container_path(&path.to_string_lossy())
+        || (path.is_absolute() && path.parent().is_none())
+}
+
+/// ドラッグ開始をここで打ち切るか（#656 / #1899）。
+///
+/// 転送元にできない項目は掴ませない。ただし**ピン留めセクションの行は例外**——あちらで掴むのは
+/// 登録レコードであって参照先の実体ではないので、`C:\` やクラウドサービスのルートをピン留めして
+/// いると「ピンにはできるのに並べ替えだけできない」行が残る。
+fn blocks_drag_start(path: &std::path::Path, pinned_row: bool) -> bool {
+    !pinned_row && undraggable_source(path)
+}
+
+/// そのドラッグを OLE（`CF_HDROP` / 仮想 `IDataObject`）に載せず、手動内部 D&D へ直行させるか
+/// （#1899）。
+///
+/// [`blocks_drag_start`] で例外にしたピン行がこれに当たる。載せてしまうと、ドライブルートの
+/// ピンが「`C:\` のドラッグ」として外へ出ていき、別ボリュームへ落とせばドライブ丸ごとの
+/// コピーになる。手動内部 D&D なら、宛先の解決が並べ替えか既存の門番（ルートは #1164 /
+/// 合成コンテナはソースが組めない）のどちらかに閉じる。
+fn record_only_drag(path: &std::path::Path, pinned_row: bool) -> bool {
+    pinned_row && undraggable_source(path)
+}
+
 fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) {
     let parent = match unsafe { GetParent(hwnd) } {
         Ok(p) => p,
@@ -3626,6 +3676,103 @@ fn removal_focus_neighbor(old_pos: usize, count: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ドラッグ開始の門番（#656）が拒む種類と、ピン行の例外（#1899）。
+    ///
+    /// ドライブルートとクラウドサービスのルートは**ピン留めできる**（`is_real_location` が
+    /// 弾くのはセクション見出しだけ）。この 2 つを転送元の禁止条件のまま扱うと、
+    /// `WM_LBUTTONDOWN` が `try_begin_external_drag` へ到達せず「ピンにはできるのに並べ替え
+    /// だけできない行」が残る——並べ替えの実装が全部正しくても、入口が無い（PR#1903 レビュー
+    /// P2）。
+    ///
+    /// 例外にするのは**掴めるようにするところまで**で、転送元になれないことは変えない。
+    /// 呼び出し側は同じ述語をもう一度引いて、真なら OLE ドラッグ（`CF_HDROP`）を作らず手動
+    /// 内部 D&D へ直行させる——載せてしまうと、ドライブルートのピンが「`C:\` のドラッグ」と
+    /// して外へ出て、別ボリュームへ落とすとドライブ丸ごとのコピーになる。
+    #[test]
+    fn drive_and_service_roots_are_undraggable_sources_but_still_grabbable_as_pins() {
+        use std::path::Path;
+
+        // ここに書くのは**ツリーのピンノードが実際に持つ `FileItem.path`**（`add_pin_to_tree` が
+        // 載せる `VirtualPath::to_path_buf()`）で、正規 URL ではない。その差が効く——GD / Box は
+        // `to_path_buf()` が**セグメントの ID だけ**を返す（`virtual_path.rs` の `GoogleDrive` /
+        // `Box` 分岐）ので、サービスルートをピン留めしても `root` / `0` という相対パスになり、
+        // 合成コンテナともドライブルートとも判定されず**元から掴めていた**。掴めなかったのは
+        // ドライブルートと、疑似パスを `Physical` で持つ SharePoint / OneDrive のルート・
+        // サイト・プレースホルダーだけ。
+        //
+        // (パス, 転送元にできないか, 通常行で掴めないか, ピン行で掴めないか, ピン行で OLE を
+        //  避けるか, 説明)。期待値は式から導かず 1 つずつ書く。
+        let cases: &[(&str, bool, bool, bool, bool, &str)] = &[
+            ("C:\\", true, true, false, true, "ドライブルート"),
+            (
+                "sharepoint-root://",
+                true,
+                true,
+                false,
+                true,
+                "SharePoint のサービスルート（合成コンテナ）",
+            ),
+            (
+                "onedrive-personal://",
+                true,
+                true,
+                false,
+                true,
+                "OneDrive のプレースホルダー（合成コンテナ）",
+            ),
+            (
+                "root",
+                false,
+                false,
+                false,
+                false,
+                "Google Drive のルート（ID へ潰れるので元から掴めていた）",
+            ),
+            (
+                "C:\\Users\\foo",
+                false,
+                false,
+                false,
+                false,
+                "実フォルダー（ピンでも従来どおり OLE ドラッグ）",
+            ),
+            (
+                "C:\\Users\\foo\\a.txt",
+                false,
+                false,
+                false,
+                false,
+                "実ファイル",
+            ),
+        ];
+
+        for (path, undraggable, blocked_plain, blocked_pin, record_only, why) in cases {
+            let p = Path::new(path);
+            assert_eq!(
+                undraggable_source(p),
+                *undraggable,
+                "転送元にできないか: {why}"
+            );
+            assert_eq!(
+                blocks_drag_start(p, false),
+                *blocked_plain,
+                "通常行のドラッグ開始を止めるか: {why}"
+            );
+            assert_eq!(
+                blocks_drag_start(p, true),
+                *blocked_pin,
+                "ピン行のドラッグ開始を止めるか: {why}"
+            );
+            assert_eq!(
+                record_only_drag(p, true),
+                *record_only,
+                "ピン行で OLE を避けるか: {why}"
+            );
+            // 通常行は今までどおり OLE を試す（ピン行の例外がここへ漏れていない）。
+            assert!(!record_only_drag(p, false), "通常行は OLE を試す: {why}");
+        }
+    }
 
     /// 詳細表示の `Layouter`（列 4 本・行高 20・ヘッダー 24）。
     fn detail_layouter() -> Layouter {

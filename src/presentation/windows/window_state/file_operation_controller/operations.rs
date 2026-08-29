@@ -3764,6 +3764,15 @@ impl FileOperationController {
         state.ui.pinned_drag_source = None;
     }
 
+    /// `view` がツリーで、その選択ノードがピン留めセクション直下のピンか（#1899）。
+    ///
+    /// 武装（[`Self::arm_pinned_drag`]）と**同じ導出**。ドラッグ開始点は、掴んだ行が
+    /// 転送元にできない種類（ドライブルート・合成コンテナ）でもピン行なら掴ませる必要が
+    /// あるので、武装より前にこれを引く。
+    pub fn is_pinned_row_selected(state: &WindowState, view: HWND) -> bool {
+        Self::pinned_drag_source_of(state, view).is_some()
+    }
+
     /// `view` がツリーで、その選択ノードがピン留めセクション直下なら [`PinnedDragSource`]。
     fn pinned_drag_source_of(state: &WindowState, view: HWND) -> Option<PinnedDragSource> {
         let tv = state.ui.tree_view_state.view.as_ref()?;
