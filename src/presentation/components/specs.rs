@@ -302,6 +302,13 @@ pub trait ListViewOperation {
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         None
     }
+    /// `Tab` / `Shift+Tab` で続けて編集したい**隣の行の名前**を取り出す（取り出すとクリアする、
+    /// #1453）。`ILVN_RENAME_COMMIT` 受信時に [`Self::take_pending_rename`] と対で呼ぶ。
+    /// 呼び出し側はこれをタブの保留値へ積み、改名が着地して一覧が落ち着いた時点で編集を開く。
+    /// 既定 `None`。
+    fn take_pending_advance(&self) -> Option<String> {
+        None
+    }
     /// スプリングローディング（#902）が決めた遷移先の表示インデックスを取り出す（取り出すと
     /// クリアする）。`ILVN_SPRING_NAVIGATE` 受信時に呼ぶ。既定 `None`。
     fn take_pending_spring(&self) -> Option<usize> {

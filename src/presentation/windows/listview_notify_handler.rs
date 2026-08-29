@@ -149,18 +149,34 @@ pub unsafe fn handle(
 /// インラインリネーム（#899）の確定（`ILVN_RENAME_COMMIT`）。通知元ペインのビューから
 /// `(表示 index, 新しい名前)` を引き取り、ダイアログ経路と同じ改名ジョブ投入（Undo 登録込み）
 /// へ流す。
+///
+/// `Tab` / `Shift+Tab` での確定（#1453）ではビューが隣の行の名前も添える。**その場では開かず**
+/// タブの保留値へ積む——投入した改名が着地すると再列挙・監視差分がモデルを作り直し、先に開いた
+/// 編集を畳んでしまう。開くのは一覧が落ち着いた時点の
+/// [`FileOperationController::try_begin_pending_inline_rename`] で、新規作成（#884）と同じ経路。
 fn handle_rename_commit(state: &mut WindowState, window: HWND, pane_index: usize) {
-    let Some((index, new_name)) = state.ui.pane_manager.panes[pane_index]
-        .active_tab()
-        .list_view
-        .as_ref()
-        .and_then(|lv| lv.take_pending_rename())
-    else {
+    let Some((index, new_name, advance)) = ({
+        let lv = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref();
+        // 隣の行は確定内容と**同じ borrow で**引き取る。ここで取り損ねると、次の確定まで
+        // 居座って無関係な改名の後に編集が開く。
+        lv.and_then(|lv| {
+            lv.take_pending_rename()
+                .map(|(index, name)| (index, name, lv.take_pending_advance()))
+        })
+    }) else {
         return;
     };
     crate::presentation::windows::window_state::FileOperationController::commit_inline_rename(
         state, window, pane_index, index, new_name,
     );
+    if let Some(next_name) = advance {
+        state.ui.pane_manager.panes[pane_index]
+            .active_tab_mut()
+            .pending_inline_rename = Some(next_name);
+    }
 }
 
 /// 列ヘッダードラッグでの列幅変更確定（`ILVN_COLUMN_RESIZED`、#834）。通知元ペインのビューから
@@ -1188,5 +1204,48 @@ mod tests {
         send(&mut state, ILVN_MIDDLE_CLICK);
 
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
+    }
+
+    /// `Tab` での確定（#1453）は、改名を投入したうえで**隣の行の名前をタブの保留へ積む**。
+    ///
+    /// その場で開かないのが要点。投入した改名が着地すると再列挙・監視差分がモデルを作り直し、
+    /// 先に開いた編集はその経路の `cancel` で畳まれる。開くのは一覧が落ち着いた時点の
+    /// [`FileOperationController::try_begin_pending_inline_rename`]（新規作成 #884 と同じ経路）。
+    ///
+    /// `Enter` / フォーカス喪失の確定はビューが隣の行を添えないので、保留は積まれない。
+    #[test]
+    fn tab_commit_hands_the_next_row_to_the_pending_slot() {
+        // (ビューが添える隣の行, 期待する保留値, 説明)
+        let cases: &[(Option<&str>, Option<&str>, &str)] = &[
+            (
+                Some("next.txt"),
+                Some("next.txt"),
+                "`Tab` の確定は隣の行を保留へ積む",
+            ),
+            (None, None, "`Enter` / フォーカス喪失の確定は何も積まない"),
+        ];
+        for (advance, expected, why) in cases {
+            let mut state = create_test_state();
+            let mock = MockListView::new();
+            *mock.item_count.lock().unwrap() = 2;
+            *mock.model_items.lock().unwrap() = vec![
+                item("old.txt", FileType::File),
+                item("next.txt", FileType::File),
+            ];
+            *mock.pending_rename.lock().unwrap() = Some((0, "renamed.txt".to_string()));
+            *mock.pending_advance.lock().unwrap() = advance.map(str::to_string);
+            state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+
+            send(&mut state, ILVN_RENAME_COMMIT);
+
+            let tab = state.ui.pane_manager.panes[0].active_tab();
+            assert_eq!(tab.pending_inline_rename.as_deref(), *expected, "{why}");
+            // どちらの経路でも改名そのものは投入される（`Tab` は確定を伴う）。保留だけが違う。
+            assert_eq!(
+                tab.select_after_op.as_deref(),
+                Some("renamed.txt"),
+                "改名の投入は経路によらず走る: {why}"
+            );
+        }
     }
 }

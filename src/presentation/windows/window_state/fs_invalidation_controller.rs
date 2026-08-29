@@ -167,7 +167,7 @@ impl FsInvalidationController {
         // 列挙がそれを拾って無関係な項目を選んだり、その場編集を始めたりする（#884 / #1049）。
         tab.select_after_op = None;
         tab.pending_selection = None;
-        tab.pending_create_rename = None;
+        tab.pending_inline_rename = None;
         // 見出しは列挙完了時に更新されるが、背面タブは列挙しないのでここで作り直す。
         pane.refresh_tab_label(tab_index);
         // タブのスピナー（#679）を今の in-flight に合わせる（上で落としたぶんが消える）。

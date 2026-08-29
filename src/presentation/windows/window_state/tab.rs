@@ -53,16 +53,23 @@ pub struct Tab {
     /// ヒントは**列挙を投入する前**の表示から採る。ストリーミングの初回バッチ（#533）が
     /// `set_model` で選択を先頭行へ潰すため、完了時に一覧から読み直すと必ず先頭になっている。
     pub pending_selection: Option<PendingSelection>,
-    /// 一覧に現れ次第その場編集（#899）を始めたい新規作成物の名前（#884）。
+    /// 一覧に現れ次第その場編集（#899）を始めたい行の名前。
     ///
-    /// 「新規作成」テンプレートからの作成は非同期ジョブなので、投入時点では対象の行がまだ無い。
-    /// 作成ジョブ完了後の再列挙が終わった時点で、この名前の行を選んで編集を開始する
+    /// 積む入口は 2 つで、どちらも**投入した非同期ジョブが着地するまで対象の行が定まらない**:
+    ///
+    /// - 新規作成（#884）: 「新規作成」テンプレートからの作成は非同期ジョブなので、投入時点では
+    ///   対象の行がまだ無い。
+    /// - `Tab` / `Shift+Tab` での連続編集（#1453）: 行はもう在るが、確定した改名が着地すると
+    ///   再列挙・監視差分がモデルを作り直し、その経路が軒並みインライン編集を畳む。先に開いても
+    ///   踏み潰されるので、隣の行の**名前**をここへ積んで落ち着くまで待つ。
+    ///
+    /// どちらもジョブ完了後の再列挙が終わった時点で、この名前の行を選んで編集を開始する
     /// （`DirectoryListingController::handle_list_dir_complete` の末尾）。
     /// [`select_after_op`](Self::select_after_op) では代用できない: あちらは実体パスが第一候補で、
     /// 作成では元のフォーカス行が消えないためカーソルが動かない。
     ///
     /// 現れないまま別フォルダーへ遷移したら破棄する（`request_navigation` の Push/Back/Forward）。
-    pub pending_create_rename: Option<String>,
+    pub pending_inline_rename: Option<String>,
 }
 
 /// 列挙ジョブに紐づけた選択復帰ヒント（#1049）。`in_flight_listing` / `streaming_listing` と
@@ -161,7 +168,7 @@ impl Tab {
             show_hidden_override: None,
             select_after_op: None,
             pending_selection: None,
-            pending_create_rename: None,
+            pending_inline_rename: None,
         }
     }
 

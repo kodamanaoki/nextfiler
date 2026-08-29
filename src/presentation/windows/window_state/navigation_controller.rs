@@ -742,7 +742,7 @@ impl NavigationController {
         };
         let tab = pane.active_tab_mut();
         if moves_elsewhere {
-            tab.pending_create_rename = None;
+            tab.pending_inline_rename = None;
         }
         if let Some(old) = tab.in_flight_listing.take() {
             jm.request_cancel(old);

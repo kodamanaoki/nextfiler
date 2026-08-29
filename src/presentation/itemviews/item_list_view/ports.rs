@@ -194,6 +194,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         self.take_pending_rename()
     }
+    fn take_pending_advance(&self) -> Option<String> {
+        self.take_pending_advance()
+    }
     fn take_pending_spring(&self) -> Option<usize> {
         self.take_pending_spring()
     }

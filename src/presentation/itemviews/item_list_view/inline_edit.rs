@@ -20,6 +20,7 @@ use super::*;
 
 use windows::Win32::Graphics::Gdi::{HBRUSH, InvalidateRect};
 use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F2, VK_TAB};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_CENTER, GetWindowTextLengthW, GetWindowTextW, PostMessageW, WM_CHAR,
@@ -54,6 +55,11 @@ pub(super) struct InlineEdit {
     node: Option<usize>,
     /// 編集開始時の名前。無変更なら改名を投げないための基準。
     original: String,
+    /// 編集対象がディレクトリか（#1453 の `F2` 巡回で拡張子を持たない扱いにするため）。
+    is_dir: bool,
+    /// `F2` 再押下での選択範囲の段（#1453）。0 = 幹 / 1 = 拡張子 / 2 = 全体。開始直後は
+    /// 幹が選ばれている（[`basename_selection_end`]）ので 0 から始め、押すたびに 1 つ進める。
+    cycle: u8,
     /// EDIT の背景ブラシ（`WM_CTLCOLOREDIT` で返す）。編集終了時に破棄する。
     brush: Option<HBRUSH>,
     /// 終了処理の再入防止。`DestroyWindow` が誘発する `WM_KILLFOCUS` で二重に走らせない。
@@ -68,6 +74,13 @@ pub(super) struct InlineEdit {
     /// 確定した `(表示 index, ノードハンドル, 新しい名前)`。親が `take_pending_rename`
     /// （リスト/グリッド）または `take_pending_rename_node`（ツリー）で引き取る。
     pending: Option<(usize, Option<usize>, String)>,
+    /// `Tab` / `Shift+Tab` で続けて編集したい**隣の行の名前**（#1453）。
+    ///
+    /// 改名を伴う `Tab` では、確定した改名が着地した時点で再列挙・監視差分がモデルを作り直し、
+    /// その経路がことごとく [`cancel`] を呼ぶ。そのため隣の行の編集は**ここで開くのではなく**、
+    /// 名前だけを親へ渡して「一覧が落ち着いた最後に開く」既存の保留機構（#884）へ載せる。
+    /// 改名を伴わない `Tab` はモデルが動かないので [`finish`] がその場で開く。
+    advance: Option<String>,
 }
 
 // ============================================================
@@ -118,6 +131,12 @@ pub(super) fn take_pending(state: &mut ViewState) -> Option<(usize, String)> {
             None
         }
     }
+}
+
+/// `Tab` / `Shift+Tab` で続けて編集したい隣の行の名前を取り出す（取り出すとクリアする、#1453）。
+/// 改名の確定と対で親が引き取り、一覧が落ち着いた時点で開く保留値として積む。
+pub(super) fn take_pending_advance(state: &mut ViewState) -> Option<String> {
+    state.inline.advance.take()
 }
 
 /// 確定した `(ノードハンドル, 新しい名前)` を取り出す（取り出すとクリアする、#1050）。
@@ -228,6 +247,8 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     state.inline.hwnd = Some(edit);
     state.inline.index = index;
     state.inline.node = node;
+    state.inline.is_dir = roles.is_dir;
+    state.inline.cycle = 0;
     state.inline.original = roles.name;
     state.inline.finishing = false;
     state.inline.brush = Some(unsafe { CreateSolidBrush(state.palette.bg) });
@@ -274,7 +295,11 @@ pub(super) fn reposition(hwnd: HWND) {
 /// 編集を終了する。`commit` なら入力内容を確定して親へ通知し、そうでなければ破棄する。
 ///
 /// 確定しても「空 / 前後空白を除いて元と同じ」なら通知しない（無変更＝取消と同じ）。
-pub(super) fn finish(hwnd: HWND, commit: bool) {
+///
+/// `advance` は `Tab` / `Shift+Tab` の続行要求（#1453）。`0` = 移らない / 正 = 次の行 /
+/// 負 = 前の行。改名を投げるなら隣の行の**名前**を [`InlineEdit::advance`] へ控えて親に委ね、
+/// 投げないならここでそのまま次の編集を開く。
+pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
@@ -293,6 +318,17 @@ pub(super) fn finish(hwnd: HWND, commit: bool) {
     let index = state.inline.index;
     let node = state.inline.node.take();
     let original = std::mem::take(&mut state.inline.original);
+    // 隣の行は**モデルが動く前**に決める。改名が着地すると再列挙で表示順が変わり、
+    // 「Tab を押した時点の隣」ではなくなる。
+    //
+    // ツリー（#1050）では移らない——可視順にはセクション見出し・ドライブ・クラウドルート・
+    // ピン留めといった**改名できない疑似ノード**が混じるが、どれがそれかの判断はビューには
+    // 書けない（ビューは FS もセクション構成も知らない）。`Tab` は `Enter` と同じ確定終了。
+    let next = if advance != 0 && state.mode != ViewMode::Tree {
+        next_editable(state, index, advance > 0)
+    } else {
+        None
+    };
     state.inline.hwnd = None;
     state.inline.focus_parked = false;
     let brush = state.inline.brush.take();
@@ -321,16 +357,66 @@ pub(super) fn finish(hwnd: HWND, commit: bool) {
         return;
     };
     state.inline.finishing = false;
+    state.inline.advance = None;
+    let notify = commit_name.is_some();
     if let Some(name) = commit_name {
         state.inline.pending = Some((index, node, name));
-        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_RENAME_COMMIT);
     }
+    let start_now = match advance_plan(notify, next) {
+        AdvancePlan::None => None,
+        AdvancePlan::Now(next_index) => Some(next_index),
+        AdvancePlan::Deferred(next_name) => {
+            state.inline.advance = Some(next_name);
+            None
+        }
+    };
+
+    // ここから先は [`ViewState`] の借用の外。`notify_parent` は親を同期で呼び、親はこのビューを
+    // 読み返す。`begin` も `state_mut` を取り直す。
+    if notify {
+        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_RENAME_COMMIT);
+    } else if let Some(next_index) = start_now {
+        begin(hwnd, next_index);
+    }
+}
+
+/// `Tab` の続行先をどう開くか（#1453）。
+#[derive(Debug, PartialEq, Eq)]
+enum AdvancePlan {
+    /// 移らない（端に達した / `Tab` ではなかった / ツリー）。
+    None,
+    /// **今ここで**この表示 index の編集を開く。
+    Now(usize),
+    /// この名前を親へ預け、一覧が落ち着いてから開いてもらう。
+    Deferred(String),
+}
+
+/// `Tab` の続行を「今ここで開く」か「親へ預けて待つ」かに振り分ける（#1453）。
+///
+/// 分かれ目は**改名を投げるか**。投げるなら完了後の再列挙と監視差分がモデルを作り直し、その
+/// 経路が軒並み [`cancel`] を呼ぶので、ここで開いた編集は数百 ms で消える。投げないなら
+/// （名前が無変更・空白のみ）一覧は動かないので、その場で開いてよい。
+fn advance_plan(renaming: bool, next: Option<(usize, String)>) -> AdvancePlan {
+    match (renaming, next) {
+        (_, None) => AdvancePlan::None,
+        (false, Some((index, _))) => AdvancePlan::Now(index),
+        (true, Some((_, name))) => AdvancePlan::Deferred(name),
+    }
+}
+
+/// `Tab` / `Shift+Tab` の移動先と、その行の名前（#1453）。移れないときは `None`。
+fn next_editable(state: &ViewState, index: usize, forward: bool) -> Option<(usize, String)> {
+    let model = state.model.as_deref()?;
+    // `..` は改名対象にしない（[`begin`] が弾く）。表示順の先頭にしか現れない。
+    let first_is_parent = model.data(0).is_some_and(|r| r.name == "..");
+    let next = advance_index(model.count(), index, forward, first_is_parent)?;
+    Some((next, model.data(next)?.name))
 }
 
 /// 編集中なら破棄する。一覧の差し替え・ソート・フィルターなど、表示 index が意味を失う操作の前に
 /// 呼ぶ。確定はしない（意図しない改名を起こさない側へ倒す）。
 pub(super) fn cancel(hwnd: HWND) {
-    finish(hwnd, false);
+    finish(hwnd, false, 0);
 }
 
 // ============================================================
@@ -382,19 +468,70 @@ fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
     })
 }
 
-/// 拡張子を除く basename の終端（UTF-16 単位）。`EM_SETSEL` の選択終端に使う。
+/// 名前の長さ（UTF-16 単位）。`EM_SETSEL` は UTF-16 の添字で数える。
+fn utf16_len(s: &str) -> i32 {
+    s.encode_utf16().count() as i32
+}
+
+/// 拡張子を区切るドットの位置（UTF-16 単位）。拡張子を持たない名前は `None`。
 ///
-/// ディレクトリは拡張子を持たない扱いで全選択。`.gitignore` のような先頭ドットのみの名前も
-/// 「拡張子だけ」ではなく本体とみなして全選択する（Explorer と同じ）。
-pub(super) fn basename_selection_end(name: &str, is_dir: bool) -> i32 {
-    let utf16_len = |s: &str| s.encode_utf16().count() as i32;
+/// ディレクトリは拡張子を持たない扱い。`.gitignore` のような先頭ドットのみの名前も
+/// 「拡張子だけ」ではなく本体とみなす（Explorer と同じ）。
+fn extension_dot(name: &str, is_dir: bool) -> Option<i32> {
     if is_dir {
-        return utf16_len(name);
+        return None;
     }
     match name.rfind('.') {
         // 先頭ドット（`.gitignore`）は拡張子ではない。
-        Some(0) | None => utf16_len(name),
-        Some(pos) => utf16_len(&name[..pos]),
+        Some(0) | None => None,
+        Some(pos) => Some(utf16_len(&name[..pos])),
+    }
+}
+
+/// 拡張子を除く basename の終端（UTF-16 単位）。`EM_SETSEL` の選択終端に使う。
+/// 拡張子を持たない名前では全選択になる。
+pub(super) fn basename_selection_end(name: &str, is_dir: bool) -> i32 {
+    extension_dot(name, is_dir).unwrap_or_else(|| utf16_len(name))
+}
+
+/// `F2` 再押下での選択範囲の巡回（#1453）。段は 0 = 幹 / 1 = 拡張子 / 2 = 全体。
+///
+/// **拡張子を持たない名前（ディレクトリ・ドット無し・先頭ドットのみ）は常に全体**を返す。
+/// 段を進めても選択が変わらないのが正しい——選び分ける対象が無い。
+///
+/// 拡張子の段は区切りのドットを**含まない**。ドットまで選ぶと打ち換えで拡張子の区切り自体が
+/// 消え、`readme.txt` を `readmemd` にしてしまう。
+pub(super) fn selection_cycle(name: &str, is_dir: bool, step: u8) -> (i32, i32) {
+    let all = (0, utf16_len(name));
+    let Some(dot) = extension_dot(name, is_dir) else {
+        return all;
+    };
+    match step % 3 {
+        0 => (0, dot),
+        1 => (dot + 1, utf16_len(name)),
+        _ => all,
+    }
+}
+
+/// `Tab` / `Shift+Tab` の移動先の表示 index（#1453）。移れないときは `None`。
+///
+/// **端で折り返さない**。折り返すと、一覧の末尾で `Tab` を押し続けたときに一巡して既に
+/// 打ち換えた行へ戻り、同じ行を二度編集させてしまう。端に達したら編集を終える。
+///
+/// `first_is_parent` が真なら表示 index 0 は `..` で、[`begin`] が編集を拒む行なので飛ばす
+/// ——飛ばさないと `Shift+Tab` が「編集が始まらないまま終わる」空振りになる。
+fn advance_index(
+    count: usize,
+    current: usize,
+    forward: bool,
+    first_is_parent: bool,
+) -> Option<usize> {
+    if forward {
+        let next = current.checked_add(1)?;
+        (next < count).then_some(next)
+    } else {
+        let next = current.checked_sub(1)?;
+        (!first_is_parent || next > 0).then_some(next)
     }
 }
 
@@ -433,11 +570,24 @@ unsafe extern "system" fn edit_subclass_proc(
         match msg {
             WM_KEYDOWN if wparam.0 as u16 == VK_RETURN.0 || wparam.0 as u16 == VK_ESCAPE.0 => {
                 let commit = wparam.0 as u16 == VK_RETURN.0;
-                post_finish(hwnd, commit);
+                post_finish(hwnd, commit, 0);
                 LRESULT(0)
             }
-            // CR / ESC の文字入力は握り潰す（警告音の抑止）。
-            WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B => LRESULT(0),
+            // `Tab` / `Shift+Tab`: 確定して次 / 前の行の編集へ続ける（#1453）。
+            WM_KEYDOWN if wparam.0 as u16 == VK_TAB.0 => {
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                post_finish(hwnd, true, if shift { -1 } else { 1 });
+                LRESULT(0)
+            }
+            // `F2` 再押下: 幹 → 拡張子 → 全体 と選択範囲を巡回する（#1453）。編集中の `F2` は
+            // [`KeyEventFilter`] が横取りを打ち切るのでここまで素通しで届く。
+            WM_KEYDOWN if wparam.0 as u16 == VK_F2.0 => {
+                cycle_selection(hwnd);
+                LRESULT(0)
+            }
+            // CR / ESC / Tab の文字入力は握り潰す（警告音の抑止）。単一行 EDIT はどれも
+            // 処理できず `MessageBeep` を鳴らす。
+            WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B || wparam.0 == 0x09 => LRESULT(0),
             // ホイールは**フォーカスのある窓**へ届くため、編集中はすべてこの EDIT が受け取る。
             // 単一行 EDIT は縦スクロールを持たず何も起きないので、一覧へ回して従来どおり
             // スクロールさせる（一覧側の処理が `reposition` で EDIT を行に追従させる）。
@@ -451,7 +601,7 @@ unsafe extern "system" fn edit_subclass_proc(
                 // 改名が走る。アプリ内の他コントロールへ移ったときだけ確定する（Explorer も
                 // 非アクティブ化では編集を閉じない）。
                 if wparam.0 != 0 {
-                    post_finish(hwnd, true);
+                    post_finish(hwnd, true, 0);
                 } else {
                     park_focus(hwnd);
                 }
@@ -509,7 +659,8 @@ pub(super) fn refocus_if_parked(hwnd: HWND) -> bool {
 }
 
 /// 親ビューへ終了要求をポストする。実際の破棄はビューの `ILVM_INLINE_FINISH` 処理で行う。
-fn post_finish(edit: HWND, commit: bool) {
+/// `advance` は `Tab` の続行要求（`0` = 移らない / 正 = 次の行 / 負 = 前の行、#1453）。
+fn post_finish(edit: HWND, commit: bool, advance: i32) {
     let Ok(parent) = (unsafe { GetParent(edit) }) else {
         return;
     };
@@ -518,14 +669,43 @@ fn post_finish(edit: HWND, commit: bool) {
             Some(parent),
             ILVM_INLINE_FINISH,
             WPARAM(commit as usize),
-            LPARAM(0),
+            LPARAM(advance as isize),
+        );
+    }
+}
+
+/// `F2` 再押下で選択範囲を 1 段進める（#1453）。
+///
+/// 範囲は**現在の EDIT のテキスト**から計算する。開始時の名前で計算すると、既に打ち換えた後の
+/// `F2` が別の場所を選ぶ。ディレクトリかどうかだけは打鍵で変わらないので開始時の値を使う。
+fn cycle_selection(edit: HWND) {
+    let Ok(parent) = (unsafe { GetParent(edit) }) else {
+        return;
+    };
+    let Some(state) = (unsafe { state_mut(parent) }) else {
+        return;
+    };
+    if state.inline.hwnd != Some(edit) {
+        return;
+    }
+    state.inline.cycle = (state.inline.cycle + 1) % 3;
+    let (start, end) = selection_cycle(&window_text(edit), state.inline.is_dir, state.inline.cycle);
+    unsafe {
+        SendMessageW(
+            edit,
+            EM_SETSEL,
+            Some(WPARAM(start as usize)),
+            Some(LPARAM(end as isize)),
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ROW_HEIGHT, basename_selection_end, grid_edit_height};
+    use super::{
+        AdvancePlan, ROW_HEIGHT, advance_index, advance_plan, basename_selection_end,
+        grid_edit_height, selection_cycle,
+    };
 
     /// グリッドの `EDIT` 高がラベルの行高に追随する（#1624）。
     ///
@@ -588,5 +768,140 @@ mod tests {
                 "{name:?} (dir={is_dir}): {why}"
             );
         }
+    }
+
+    /// `F2` 再押下の選択巡回（#1453）。幹 → 拡張子 → 全体 → 幹 と一周し、**拡張子を持たない
+    /// 名前はどの段でも全体**（選び分ける対象が無い）。
+    ///
+    /// 拡張子の段が区切りのドットを含まないことも測る。含めてしまうと打ち換えで区切り自体が
+    /// 消え、`readme.txt` が `readmemd` になる。
+    #[test]
+    fn f2_cycles_the_selection_between_stem_extension_and_whole_name() {
+        /// (名前, ディレクトリか, 段, 期待する選択, 説明)
+        type Case = (&'static str, bool, u8, (i32, i32), &'static str);
+        let cases: &[Case] = &[
+            ("readme.txt", false, 0, (0, 6), "0 段目は幹（開始時と同じ）"),
+            (
+                "readme.txt",
+                false,
+                1,
+                (7, 10),
+                "1 段目は拡張子。ドットは含めない",
+            ),
+            ("readme.txt", false, 2, (0, 10), "2 段目は全体"),
+            ("readme.txt", false, 3, (0, 6), "3 段目で幹へ戻る"),
+            (
+                "archive.tar.gz",
+                false,
+                1,
+                (12, 14),
+                "拡張子は最後のドットから後ろだけ",
+            ),
+            ("Makefile", false, 1, (0, 8), "拡張子が無ければ常に全体"),
+            ("Makefile", false, 2, (0, 8), "段を進めても全体のまま"),
+            (
+                ".gitignore",
+                false,
+                1,
+                (0, 10),
+                "先頭ドットは拡張子ではないので全体",
+            ),
+            ("src", true, 1, (0, 3), "ディレクトリは全体"),
+            (
+                "node_modules.bak",
+                true,
+                1,
+                (0, 16),
+                "ドットがあってもディレクトリは全体",
+            ),
+            (
+                "日本語の名前.txt",
+                false,
+                1,
+                (7, 10),
+                "UTF-16 単位で数える（EM_SETSEL の添字）",
+            ),
+        ];
+        for (name, is_dir, step, expected, why) in cases {
+            assert_eq!(
+                selection_cycle(name, *is_dir, *step),
+                *expected,
+                "{name:?} (dir={is_dir}) 段={step}: {why}"
+            );
+        }
+    }
+
+    /// `Tab` / `Shift+Tab` の移動先（#1453）。**端で折り返さず**、`..` は飛ばす。
+    ///
+    /// 折り返すと一覧の末尾で押し続けたとき一巡して既に打ち換えた行へ戻る。`..` は
+    /// [`super::begin`] が編集を拒む行なので、そこへ移すと「編集が始まらないまま終わる」空振りに
+    /// なる。
+    #[test]
+    fn tab_moves_to_the_neighbouring_row_without_wrapping() {
+        /// (行数, 現在行, 前進か, 先頭が `..` か, 期待, 説明)
+        type Case = (usize, usize, bool, bool, Option<usize>, &'static str);
+        let cases: &[Case] = &[
+            (3, 0, true, false, Some(1), "Tab は次の行へ"),
+            (
+                3,
+                2,
+                true,
+                false,
+                None,
+                "末尾から先へは進まない（折り返さない）",
+            ),
+            (3, 2, false, false, Some(1), "Shift+Tab は前の行へ"),
+            (3, 0, false, false, None, "先頭より前へは戻らない"),
+            (
+                3,
+                1,
+                false,
+                true,
+                None,
+                "先頭が `..` なら Shift+Tab は行き止まり（`..` は改名できない）",
+            ),
+            (
+                3,
+                2,
+                false,
+                true,
+                Some(1),
+                "`..` でない行へ戻るのは妨げない",
+            ),
+            (1, 0, true, false, None, "1 行しかなければ移らない"),
+            (0, 0, true, false, None, "空の一覧では移らない"),
+        ];
+        for (count, current, forward, first_is_parent, expected, why) in cases {
+            assert_eq!(
+                advance_index(*count, *current, *forward, *first_is_parent),
+                *expected,
+                "count={count} current={current} forward={forward} parent={first_is_parent}: {why}"
+            );
+        }
+    }
+
+    /// 続行先を「今開く」か「親へ預ける」かの振り分け（#1453）。
+    ///
+    /// **改名を投げるかどうか**だけで決まる。投げるなら完了後の再列挙がモデルを作り直して
+    /// インライン編集を畳むので、ここで開いた編集は残らない。2 つのアームを入れ替える変異は
+    /// 両方の行で落ちる。
+    #[test]
+    fn tab_defers_the_next_edit_only_when_a_rename_is_submitted() {
+        assert_eq!(
+            advance_plan(false, Some((4, "next.txt".to_string()))),
+            AdvancePlan::Now(4),
+            "改名を投げないなら一覧は動かないので、その場で次の行を開く"
+        );
+        assert_eq!(
+            advance_plan(true, Some((4, "next.txt".to_string()))),
+            AdvancePlan::Deferred("next.txt".to_string()),
+            "改名を投げるなら、表示 index ではなく名前を親へ預けて一覧が落ち着くのを待つ"
+        );
+        assert_eq!(
+            advance_plan(true, None),
+            AdvancePlan::None,
+            "移動先が無ければ（端・ツリー）続行しない"
+        );
+        assert_eq!(advance_plan(false, None), AdvancePlan::None);
     }
 }

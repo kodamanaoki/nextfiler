@@ -1002,7 +1002,7 @@ impl FileOperationController {
         // 生成直後に名前を打ち換えられる。
         state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
-            .pending_create_rename = Some(name);
+            .pending_inline_rename = Some(name);
     }
 
     /// テンプレート作成（#884）の Undo/Redo レコードを組み立てる。
@@ -1065,7 +1065,8 @@ impl FileOperationController {
         name
     }
 
-    /// 一覧が更新されたとき、新規作成物（#884）が現れていればその場編集を開始する。
+    /// 一覧が更新されたとき、保留していた行（新規作成物 #884 / `Tab` の移動先 #1453）が
+    /// 現れていればその場編集を開始する。
     ///
     /// 呼ぶのは列挙完了処理（`handle_list_dir_complete`）の**末尾**だけ。一覧が動く経路は他にも
     /// あるが、そのどれで始めても直後に踏み潰されて編集が消える——実機で確認した:
@@ -1081,7 +1082,7 @@ impl FileOperationController {
     /// 監視イベントの stat が背景で走っている間も見送る (#1206)。その結果が戻ると差分がモデルを
     /// 触るので、ここで始めても踏み潰される。stat 完了側（`handle_fs_events_statted`）が差分適用の
     /// **後**に呼び直す。
-    pub(in crate::presentation::windows::window_state) fn try_begin_pending_create_rename(
+    pub(in crate::presentation::windows::window_state) fn try_begin_pending_inline_rename(
         state: &mut WindowState,
         pane_index: usize,
     ) {
@@ -1093,7 +1094,7 @@ impl FileOperationController {
             return;
         };
         let tab = pane.active_tab();
-        let Some(name) = tab.pending_create_rename.clone() else {
+        let Some(name) = tab.pending_inline_rename.clone() else {
             return;
         };
         let Some(lv) = tab.list_view.as_ref() else {
@@ -1114,14 +1115,14 @@ impl FileOperationController {
         // 行は見つかったので、開始できてもできなくても保留は使い切る。残すと次の再列挙で
         // 何度も編集が始まってしまう。
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            pane.active_tab_mut().pending_create_rename = None;
+            pane.active_tab_mut().pending_inline_rename = None;
         }
         // 新規作成物が一覧の末尾寄りに並ぶと `ensure_visible` の飛距離が大きい。ビューはこの
         // プログラム的スクロールを親へ通知しないため、現れた行のロール解決をここで投入する
         // （#1116）。直前の列挙完了時の seed はスクロール前の可視範囲で投入済み。
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         if started != InlineRenameStart::Started {
-            log::debug!("新規作成物 {name} のその場編集を開始できなかった（選択のみ）");
+            log::debug!("{name} のその場編集を開始できなかった（選択のみ）");
         }
     }
 
@@ -5348,7 +5349,7 @@ mod tests {
 
     /// 新規作成物が一覧に現れたら、その行を選んでその場編集を始める（#884）。
     #[test]
-    fn pending_create_rename_starts_inline_edit_when_row_appears() {
+    fn pending_inline_rename_starts_inline_edit_when_row_appears() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use crate::tests::mocks::MockListView;
@@ -5377,9 +5378,9 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("新しいテキスト ドキュメント.txt".to_string());
+            .pending_inline_rename = Some("新しいテキスト ドキュメント.txt".to_string());
 
-        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert_eq!(
             *started.lock().unwrap(),
@@ -5389,7 +5390,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
-                .pending_create_rename,
+                .pending_inline_rename,
             None,
             "保留は使い切る（次の再列挙で再び編集が始まらないように）"
         );
@@ -5400,7 +5401,7 @@ mod tests {
     /// 大きく、バッファ（10 件）では届かない。列挙完了時の seed はスクロール前の可視範囲で
     /// 投入済みなので、ここで投入しないとユーザーが手でスクロールするまで仮アイコンが残る。
     #[test]
-    fn pending_create_rename_submits_role_resolve_for_revealed_row() {
+    fn pending_inline_rename_submits_role_resolve_for_revealed_row() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::pane_test_support::{
             create_test_state, icon_role_submitted, seed_list_with_viewport,
@@ -5436,9 +5437,9 @@ mod tests {
         );
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("zebra.txt".to_string());
+            .pending_inline_rename = Some("zebra.txt".to_string());
 
-        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert!(
             icon_role_submitted(&state, 100),
@@ -5451,7 +5452,7 @@ mod tests {
     /// 作成ジョブの完了と一覧更新の順序は保証されない。ここで消費すると、監視差分が行を挿す前に
     /// 走った再列挙で保留が消え、編集が始まらないまま終わる。
     #[test]
-    fn pending_create_rename_survives_until_the_row_shows_up() {
+    fn pending_inline_rename_survives_until_the_row_shows_up() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use crate::tests::mocks::MockListView;
@@ -5471,15 +5472,15 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("新しいテキスト ドキュメント.txt".to_string());
+            .pending_inline_rename = Some("新しいテキスト ドキュメント.txt".to_string());
 
-        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert_eq!(*started.lock().unwrap(), None, "編集は始まらない");
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
-                .pending_create_rename
+                .pending_inline_rename
                 .is_some(),
             "保留は残る"
         );
