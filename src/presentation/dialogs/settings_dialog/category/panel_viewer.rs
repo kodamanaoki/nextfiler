@@ -29,6 +29,7 @@ use windows::core::w;
 use crate::domain::config::{AppConfig as Config, ViewerRuleConfig};
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::viewer_rule_edit_dialog::ViewerRuleEditDialog;
 
 use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
@@ -51,10 +52,14 @@ pub const ID_VIEWER_BTN_RULE_DELETE: i32 = 1008;
 pub const ID_VIEWER_BTN_RULE_UP: i32 = 1009;
 pub const ID_VIEWER_BTN_RULE_DOWN: i32 = 1010;
 
-const DESC: (i32, i32, i32, i32) = (16, 12, 488, 40);
-const RULES_LABEL: (i32, i32, i32, i32) = (16, 56, 488, 18);
-const LISTBOX: (i32, i32, i32, i32) = (16, 78, 488, 170);
-const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 256
+// 折り返すラベルの高さは `LABEL_LINE_H`（96dpi で 20px）の整数倍で取る。取り足りないと
+// 溢れた行が枠の下へ静かに切れるので、行数は `label_heights_fit_both_languages` が縛る。
+/// 説明は 3 行ぶん（ja / en とも 3 行になる）。
+const DESC: (i32, i32, i32, i32) = (16, 12, 488, LABEL_LINE_H * 3);
+/// 振り分けの見出しは 2 行ぶん。en は 1 行に収まるが、**ja は 488px に収まらない**。
+const RULES_LABEL: (i32, i32, i32, i32) = (16, 76, 488, LABEL_LINE_H * 2);
+const LISTBOX: (i32, i32, i32, i32) = (16, 120, 488, 170);
+const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 298
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 96;
 const BTN_ARROW_W: i32 = 40;
@@ -63,8 +68,9 @@ const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 120
 const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
 const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
-const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, 488, 18); // y = 298
-const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 22, 356, 24); // y = 320
+/// フォールバックの見出しは 1 行（ja / en とも 488px に収まる）。
+const LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, 488, 18); // y = 340
+const EDIT: (i32, i32, i32, i32) = (16, LABEL.1 + 24, 356, 24); // y = 364
 // 入力欄の右隣。16 + 356 + 8 = 380（右端は入力欄と揃えて 476）。
 const BROWSE: (i32, i32, i32, i32) = (380, EDIT.1, 96, 24);
 
@@ -541,6 +547,47 @@ mod tests {
             BROWSE.0 + BROWSE.2 <= LISTBOX.0 + LISTBOX.2,
             "「参照…」がリストの右端をはみ出している"
         );
+    }
+
+    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる。
+    ///
+    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
+    /// 必要な行数は言語で違う（この panel では説明が en で長く、見出しは ja だけ 2 行になる）
+    /// ので、片方だけ測っても意味がない。文言を伸ばしたときにここで落ちる。
+    #[test]
+    fn label_heights_fit_both_languages() {
+        use crate::presentation::dialogs::layout_constants::{
+            estimated_label_rows, ftl_message, reserved_label_rows,
+        };
+
+        // (i18n キー, 幅, 高さ, 説明)
+        let labels = [
+            ("settings-viewer-description", DESC.2, DESC.3, "説明"),
+            (
+                "settings-viewer-rules-label",
+                RULES_LABEL.2,
+                RULES_LABEL.3,
+                "振り分けの見出し",
+            ),
+            (
+                "settings-viewer-command-label",
+                LABEL.2,
+                LABEL.3,
+                "フォールバックの見出し",
+            ),
+        ];
+
+        for locale in ["ja", "en"] {
+            for (key, width, height, what) in labels {
+                let text = ftl_message(locale, key);
+                let needed = estimated_label_rows(&text, width);
+                let reserved = reserved_label_rows(height);
+                assert!(
+                    needed <= reserved,
+                    "{locale} の{what}が {needed} 行必要なのに {reserved} 行しか取っていない: {text}"
+                );
+            }
+        }
     }
 
     /// コントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。

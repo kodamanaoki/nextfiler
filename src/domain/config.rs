@@ -1364,11 +1364,15 @@ pub struct ViewerConfig {
 /// [`AppConfig::viewer_rules`] へ寄せて 1 か所にする（[`UserCommandConfig`] と同じ方針）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewerRuleConfig {
-    /// 対象のファイル名パターン。`;` 区切りで複数書ける（`*.log;*.txt`）。
+    /// 対象のファイル名パターン（`*.log;*.txt`）。
     ///
     /// 読み方は**即時フィルター（`/`）と同一**——`*` / `?` を含めばファイル名全体に対する
-    /// マスク、含まなければ部分一致になる（[`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
+    /// マスクで `;` 区切りの複数マスクが OR、含まなければ**書いたとおりの部分一致**になる
+    /// （[`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
     /// ここだけ別の読み方にすると、同じ `img[0-9]?.txt` が絞り込みと振り分けで違う意味になる。
+    ///
+    /// **`;` が区切りとして効くのはマスクのときだけ。** `"log;txt"` は「`log` または `txt`」
+    /// ではなく `log;txt` という並びの部分一致になり、事実上どのファイルにも当たらない。
     #[serde(default)]
     pub patterns: Option<String>,
     /// この行に一致したときに起動するコマンドラインの**前置き**。書き方は

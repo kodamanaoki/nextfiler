@@ -14,7 +14,9 @@
 //!
 //! **代償は明示しておく:** `log` のようにワイルドカードを含まない登録は部分一致なので
 //! `catalog.txt` にも当たる。拡張子だけに効かせたいなら `*.log` と書く（docs にもこの形で
-//! 載せてある）。
+//! 載せてある）。同じ理由で **`;` が区切りとして効くのもマスクのときだけ**——`"log;txt"` は
+//! `log;txt` という並びの部分一致になり、事実上どのファイルにも当たらない。即時フィルターなら
+//! 0 件表示で気付けるが、振り分けは黙ってフォールバックへ落ちるので、文言と docs でそこを補う。
 //!
 //! # 評価順とフォールバック
 //!
@@ -166,6 +168,35 @@ mod tests {
             Some("tail.exe"),
             "部分一致なので名前の途中に含まれても当たる（#1384 の既知の代償）"
         );
+    }
+
+    /// **`;` が区切りとして効くのはマスクのときだけ**（`NameMatcher` の規約）。
+    ///
+    /// これは実装の副作用ではなく規約なので、ここで固定して文書と対にしておく。`"log;txt"`
+    /// は「`log` または `txt`」ではなく `log;txt` という並びの部分一致で、事実上どのファイル
+    /// にも当たらない。即時フィルターなら 0 件表示で即座に気付けるが、振り分けは**黙って
+    /// フォールバックへ落ちる**ので、書き方を誤ったことに画面から気付けない。
+    #[test]
+    fn a_semicolon_is_a_separator_only_inside_a_mask() {
+        let dispatch =
+            ViewerDispatch::from_config(&config(Some("fallback.exe"), &[("log;txt", "tail.exe")]));
+
+        assert_eq!(
+            dispatch.resolve("app.log"),
+            Some("fallback.exe"),
+            "`;` が区切りとして扱われていない（当たらずフォールバックへ落ちる）"
+        );
+        assert_eq!(dispatch.resolve("readme.txt"), Some("fallback.exe"));
+        // 書いたとおりの並びを含む名前になら当たる。
+        assert_eq!(dispatch.resolve("a log;txt b"), Some("tail.exe"));
+
+        // 同じ意図はマスクで書けば通る。
+        let masked = ViewerDispatch::from_config(&config(
+            Some("fallback.exe"),
+            &[("*.log;*.txt", "tail.exe")],
+        ));
+        assert_eq!(masked.resolve("app.log"), Some("tail.exe"));
+        assert_eq!(masked.resolve("readme.txt"), Some("tail.exe"));
     }
 
     /// 未マッチはフォールバックへ落ちる。フォールバックが無ければ `None`。

@@ -31,7 +31,7 @@ use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
+use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, LABEL_LINE_H};
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::{
     browse_executable, quote_if_needed, read_edit,
 };
@@ -63,12 +63,17 @@ const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const COMMAND_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
 const COMMAND_EDIT_Y: i32 = COMMAND_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const HINT_Y: i32 = COMMAND_EDIT_Y + EDIT_H + FIELD_GAP;
-/// ヒントの 1 行の高さ。ユーザーコマンドの凡例（#867）の実機検証で決まった値で、
-/// ラベル 1 行分（[`LABEL_H`]）に落とすと最後の行が枠の下へ静かに切れる。
-const HINT_LINE_H: i32 = 20;
-/// ヒントの行数。[`hint_text`] の組み立てと**同じ数**にする（少ないと下の行が切れる）。
+/// ヒントの論理行数。[`hint_text`] が `\r\n` で連結する本数と**同じ数**にする。
 const HINT_LINES: i32 = 3;
-const HINT_H: i32 = HINT_LINE_H * HINT_LINES;
+/// 論理 1 行が折り返して占めうる最大の行数。
+///
+/// **明示的な改行の数を数えるだけでは足りない。** 1 本が [`FIELD_W`] に収まらなければ
+/// 折り返して 2 行を占め、予約が足りなければ下端が枠の外へ静かに切れる（#867 の凡例は
+/// 1 本が短かったので偶然成立していただけ）。実際に ja / en とも 2 行になる本があるので
+/// 2 を取り、収まっていることは `the_hint_fits_the_reserved_height_in_both_languages` が
+/// [`estimated_label_rows`] で縛る。
+const HINT_MAX_ROWS_PER_LINE: i32 = 2;
+const HINT_H: i32 = LABEL_LINE_H * HINT_LINES * HINT_MAX_ROWS_PER_LINE;
 const BUTTON_Y: i32 = HINT_Y + HINT_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
@@ -110,18 +115,23 @@ fn all_control_ids() -> Vec<i32> {
         .collect()
 }
 
-/// パターンの書き方の説明（[`HINT_LINES`] 行）。
+/// ヒントを構成する i18n キー（[`HINT_LINES`] 本）。
 ///
 /// 読み方は即時フィルター（`/`）と同一なので、ここで独自の説明を書かず「同じ書き方」と
-/// 伝える。行数を数える [`HINT_LINES`] とずれると最後の行が枠の下へ落ちるため、
-/// 組み立てはこの 1 か所に置く。
+/// 伝える。高さの見積もりを縛るテストが同じ表を引けるよう、並びをここに置く。
+const HINT_KEYS: [&str; HINT_LINES as usize] = [
+    "viewer-rule-edit-hint-example",
+    "viewer-rule-edit-hint-mask",
+    "viewer-rule-edit-hint-substring",
+];
+
+/// パターンの書き方の説明（[`HINT_LINES`] 本を改行で連結）。
 fn hint_text() -> String {
-    [
-        crate::fl!("viewer-rule-edit-hint-example"),
-        crate::fl!("viewer-rule-edit-hint-mask"),
-        crate::fl!("viewer-rule-edit-hint-substring"),
-    ]
-    .join("\r\n")
+    HINT_KEYS
+        .iter()
+        .map(|key| crate::infrastructure::i18n::tr(key))
+        .collect::<Vec<_>>()
+        .join("\r\n")
 }
 
 struct DialogState {
@@ -432,31 +442,53 @@ mod tests {
         });
     }
 
-    /// ヒントの行数は [`HINT_LINES`] と一致する。
-    ///
-    /// ずれると最後の行がダイアログの枠の下へ**静かに切れる**（#867 の凡例で実際に起きた）。
-    /// 行を足すときに高さの定数を直し忘れても、ここで落ちる。
+    /// ヒントの論理行数は [`HINT_LINES`] と一致し、文言はすべて i18n から出る。
     #[test]
-    fn the_hint_has_exactly_the_number_of_lines_the_layout_reserves() {
+    fn the_hint_is_built_from_every_key_it_declares() {
         init_i18n();
 
         let hint = hint_text();
         assert_eq!(
             hint.lines().count(),
             HINT_LINES as usize,
-            "ヒントの行数と予約した高さがずれている: {hint}"
+            "ヒントの論理行数と宣言がずれている: {hint}"
         );
-        for key in [
-            "viewer-rule-edit-hint-example",
-            "viewer-rule-edit-hint-mask",
-            "viewer-rule-edit-hint-substring",
-        ] {
+        for key in HINT_KEYS {
             let text = crate::infrastructure::i18n::tr(key);
             assert_ne!(
                 text, key,
                 "{key} が i18n に無い（キーがそのまま返っている）"
             );
             assert!(hint.contains(&text), "{key} の文言がヒントに無い: {hint}");
+        }
+    }
+
+    /// ヒントは**折り返しを含めて**予約した高さに収まる（ja / en の両方で）。
+    ///
+    /// 明示的な改行の数だけを数えても意味がない——1 本が [`FIELD_W`] を超えれば折り返して
+    /// 2 行を占め、予約が足りなければ下端が枠の外へ静かに切れる。実際に切れて困るのは
+    /// 「ワイルドカードを含まない書き方は部分一致」という**いちばん誤解を招く行**なので、
+    /// 文言を伸ばしたらここで落ちるようにしておく。
+    #[test]
+    fn the_hint_fits_the_reserved_height_in_both_languages() {
+        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+
+        let reserved_rows = HINT_H / LABEL_LINE_H;
+        for locale in ["ja", "en"] {
+            let mut rows = 0;
+            for key in HINT_KEYS {
+                let text = ftl_message(locale, key);
+                let needed = estimated_label_rows(&text, FIELD_W);
+                assert!(
+                    needed <= HINT_MAX_ROWS_PER_LINE,
+                    "{locale} の {key} が {needed} 行になる（1 本あたり {HINT_MAX_ROWS_PER_LINE} 行まで）: {text}"
+                );
+                rows += needed;
+            }
+            assert!(
+                rows <= reserved_rows,
+                "{locale} のヒントが {rows} 行必要なのに {reserved_rows} 行しか取っていない"
+            );
         }
     }
 
