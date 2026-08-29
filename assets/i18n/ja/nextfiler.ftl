@@ -814,6 +814,11 @@ progress-operation-batch-rename = 一括リネーム中...
 
 # 一括リネームダイアログ（#935・親 #43）
 batch-rename-title = 一括リネーム
+batch-rename-preset-label = プリセット:
+batch-rename-preset-save = 保存
+batch-rename-preset-delete = 削除
+batch-rename-preset-overwrite-confirm = プリセット「{ $name }」は既にあります。上書きしますか?
+batch-rename-preset-delete-confirm = プリセット「{ $name }」を削除しますか?
 batch-rename-op-label = 操作:
 batch-rename-op-replace = 置換
 batch-rename-op-sequence = 連番

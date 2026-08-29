@@ -42,6 +42,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `last_compress_level` | `Option<String>` | 圧縮コマンドで前回選んだ圧縮レベル（`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`）。次回の初期選択に使う。未設定・未知の値は「標準」扱い。形式ごとに別々には覚えない。設定ダイアログには出さず、レベルを出す形式で圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
 | `last_create_dir_enter_created` | `Option<bool>` | 新規フォルダー作成コマンドで前回チェックが入っていたか（「作成後にこのフォルダーを開く」）。次回の初期値に使う。未設定は偽＝従来どおり作った場所に留まる。設定ダイアログには出さず、フォルダーを作成して値が変わったときだけ更新される。詳細は [作成したフォルダーへ進入](commands.md#作成したフォルダーへ進入) |
 | `last_extract_skip_single_root` | `Option<bool>` | 展開コマンドで前回チェックが入っていたか（「中身が単一のフォルダーなら、その階層を作らない」）。次回の初期値に使う。未設定は偽＝従来どおり階層を作る。設定ダイアログには出さず、展開を実行して値が変わったときだけ更新される。**剥がせる書庫かどうかの判定は展開側が持つ**ので、ここに入るのは利用者の意思だけである。詳細は [展開コマンド](commands.md#展開) |
+| `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | 一括リネームダイアログの名前付きプリセット（配列＝ドロップダウンの並び順＝保存順）。設定ダイアログには出さず、ダイアログで保存・削除したときだけ更新される。詳細は [1.21](#121-一括リネームのプリセットbatch_rename_presets) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.20](#120-エディターeditor) |
@@ -1024,6 +1025,65 @@ confirm_threshold = 10
 `src/presentation/dialogs/settings_dialog/category/executable_prefix.rs`（「参照…」と引用の共通部）。
 
 ---
+
+### 1.21 一括リネームのプリセット（batch_rename_presets）
+
+[一括リネーム](commands.md#一括リネーム)ダイアログの設定一式に名前を付けて保存し、次回以降は
+名前を選ぶだけで呼び出せるようにする（#1452）。
+
+```toml
+[[batch_rename_presets]]
+name = "写真の連番"
+operation = "sequence"
+seq_prefix = "photo_"
+seq_start = 1
+seq_width = 3
+
+[[batch_rename_presets]]
+name = "空白をアンダースコアへ"
+operation = "replace"
+search = " "
+replace = "_"
+extension_scope = "full-name"
+```
+
+| キー | 型 | 意味 |
+| --- | --- | --- |
+| `name` | `Option<String>` | ドロップダウンに出す名前。**空欄の登録は一覧に出さない**（選べない項目になるため） |
+| `operation` | `Option<String>` | 操作。`"replace"` / `"sequence"` / `"pad"` / `"case"` |
+| `extension_scope` | `Option<String>` | 拡張子の扱い。`"stem"`（拡張子を対象に含めない）/ `"full-name"` |
+| `search` / `replace` | `Option<String>` | 置換の検索文字列・置換文字列 |
+| `search_mode` | `Option<String>` | 検索文字列の解釈。`"fixed"` / `"wildcard"` / `"regex"` |
+| `ignore_case` | `Option<bool>` | 置換で大文字小文字を区別しない |
+| `seq_prefix` / `seq_suffix` | `Option<String>` | 連番の接頭辞・接尾辞 |
+| `seq_start` / `seq_step` / `seq_width` | `Option<u64>` | 連番の開始値・増分・ゼロ埋め桁数 |
+| `pad_auto` | `Option<bool>` | 桁揃えの幅をバッチ内の最大桁に自動追従させる |
+| `pad_width` | `Option<u64>` | 桁揃えの固定桁数（`pad_auto` が偽のときだけ使う） |
+| `pad_target` | `Option<String>` | 桁揃えの対象。`"all"` / `"first"` / `"last"` / `"nth"` |
+| `pad_nth` | `Option<u64>` | `pad_target = "nth"` のときの n（**1 始まり**） |
+| `case_mode` | `Option<String>` | 大文字小文字変換の種類。`"upper"` / `"lower"` / `"title"` |
+
+**規約**
+
+- **1 件のプリセットは操作に関係する欄だけでなく入力一式を持つ。** 利用者が操作を切り替え
+  ながら詰めた値はどれもそのプリセットの中身で、呼び出したときに全部戻るのが期待どおり
+  だからである。
+- **選択肢は enum ではなく文字列で持つ。** 綴りが 1 つ違うだけで `AppConfig` 全体の
+  デシリアライズが落ちると、既定へ落ちた設定が次の保存で原本を上書きする
+  （[2.2](#22-読み書きフロー) のエラーハンドリング方針、および `last_compress_format` と
+  同じ理由）。**欠けた項目・未知の綴りは、その項目だけ**既定へ倒す。
+- 並び順＝保存順で、それがドロップダウンの並び順になる。同名で保存すると**その位置のまま**
+  中身が差し替わる（末尾へ移動しない）。
+- 名前は前後の空白を落として比較し、**大文字小文字は区別する**（利用者が付けた表示名なので
+  `Photos` と `photos` は別物とする）。
+- 名前の無い登録と、同名が複数ある登録（手で書けば作れる）は読み込み時に畳む。ただし
+  **畳んだ結果を書き戻すのは利用者が保存・削除したときだけ**で、ダイアログを開いただけでは
+  原本に触らない。
+- **[パターンマークのプリセット](https://github.com/kodamanaoki/nextfiler/issues/1487)・
+  [保存可能フィルター](https://github.com/kodamanaoki/nextfiler/issues/1451)とは器を共有しない。**
+  3 者に共通するのは「名前」だけで、中身は互いに無関係である。1 つの配列へ混ぜると片方の
+  スキーマ変更が他方の読み込みを巻き込む。名前付き一覧の作法（上記の 3 点）だけは揃うので、
+  2 つ目の要求が来た時点でその作法を抽出する。
 
 ## 2. 永続化フォーマット
 

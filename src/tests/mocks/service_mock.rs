@@ -173,6 +173,12 @@ pub struct MockDialogService {
         Arc<Mutex<VecDeque<Option<crate::application::batch_rename::RenamePlan>>>>,
     /// 直近の一括リネームダイアログに渡された `(パス, 表示名)` 一覧（対象の検証用）。
     pub batch_rename_items: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
+    /// 直近の一括リネームダイアログに渡された名前付きプリセットの一覧（#1452。入力の検証用）。
+    pub batch_rename_presets_in: Arc<Mutex<Vec<crate::domain::config::BatchRenamePresetConfig>>>,
+    /// 一括リネームダイアログが返すプリセット一覧（#1452）。`Some` を入れると
+    /// 「利用者が保存・削除した」相当になり、呼び出し側が設定へ書き戻すはずである。
+    pub batch_rename_presets_out:
+        Arc<Mutex<Option<Vec<crate::domain::config::BatchRenamePresetConfig>>>>,
     /// フォルダー比較ダイアログ（#861）の戻り値。`None` を積むとキャンセル相当。
     pub compare_results:
         Arc<Mutex<VecDeque<Option<crate::application::folder_compare::CompareCriteria>>>>,
@@ -248,6 +254,8 @@ impl MockDialogService {
             registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_results: Arc::new(Mutex::new(VecDeque::new())),
             batch_rename_items: Arc::new(Mutex::new(Vec::new())),
+            batch_rename_presets_in: Arc::new(Mutex::new(Vec::new())),
+            batch_rename_presets_out: Arc::new(Mutex::new(None)),
             compare_results: Arc::new(Mutex::new(VecDeque::new())),
             compare_other_path: Arc::new(Mutex::new(None)),
             sync_preview_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -380,6 +388,15 @@ impl MockDialogService {
         result: Option<crate::application::batch_rename::RenamePlan>,
     ) {
         self.batch_rename_results.lock().unwrap().push_back(result);
+    }
+
+    /// 一括リネームダイアログが「プリセットを保存・削除した」ものとして返す一覧を仕込む（#1452）。
+    /// 仕込まないと `None`（＝利用者が触っていない）が返る。
+    pub fn set_batch_rename_presets_out(
+        &self,
+        presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
+    ) {
+        *self.batch_rename_presets_out.lock().unwrap() = Some(presets);
     }
 
     pub fn push_registered_folder_result(&self, result: RegisteredFolderDialogResult) {
@@ -618,14 +635,20 @@ impl DialogService for MockDialogService {
         _parent: HWND,
         items: Vec<(std::path::PathBuf, String)>,
         _fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<crate::application::batch_rename::RenamePlan> {
+    ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome {
         *self.batch_rename_items.lock().unwrap() = items;
-        self.batch_rename_results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .flatten()
+        *self.batch_rename_presets_in.lock().unwrap() = presets;
+        crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome {
+            plan: self
+                .batch_rename_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .flatten(),
+            presets: self.batch_rename_presets_out.lock().unwrap().take(),
+        }
     }
 
     fn show_folder_compare_dialog(

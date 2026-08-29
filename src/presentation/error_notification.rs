@@ -301,9 +301,10 @@ mod tests {
             _parent: HWND,
             _items: Vec<(std::path::PathBuf, String)>,
             _fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+            _presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
-        ) -> Option<crate::application::batch_rename::RenamePlan> {
-            None
+        ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome {
+            Default::default()
         }
 
         fn show_folder_compare_dialog(

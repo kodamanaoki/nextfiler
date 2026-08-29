@@ -176,16 +176,19 @@ pub trait DialogService: Send + Sync {
     ) -> anyhow::Result<Option<String>>;
 
     /// 一括リネームダイアログを表示する（#935）。実行が選ばれたら算出済みの
-    /// [`RenamePlan`](crate::application::batch_rename::RenamePlan) を返し、キャンセルなら `None`。
+    /// [`RenamePlan`](crate::application::batch_rename::RenamePlan) を、名前付きプリセット
+    /// （#1452）を保存・削除したならその新しい一覧を返す（両者は独立）。
     ///
     /// `items` は `(パス, 表示名)` の列、`fs` は既存ファイル衝突の判定に使う。
+    /// `presets` は設定から読んだプリセットの一覧。
     fn show_batch_rename_dialog(
         &self,
         parent: HWND,
         items: Vec<(std::path::PathBuf, String)>,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<crate::application::batch_rename::RenamePlan>;
+    ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome;
 
     /// フォルダー比較マークの条件選択ダイアログを表示する（#861）。
     ///
@@ -495,10 +498,11 @@ impl DialogService for WindowsDialogService {
         parent: HWND,
         items: Vec<(std::path::PathBuf, String)>,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        presets: Vec<crate::domain::config::BatchRenamePresetConfig>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
-    ) -> Option<crate::application::batch_rename::RenamePlan> {
+    ) -> crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialogOutcome {
         crate::presentation::dialogs::batch_rename_dialog::BatchRenameDialog::show(
-            parent, items, fs, h_font,
+            parent, items, fs, presets, h_font,
         )
     }
 
