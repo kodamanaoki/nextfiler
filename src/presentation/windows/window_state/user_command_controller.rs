@@ -43,9 +43,15 @@ use windows::Win32::Foundation::HWND;
 /// する（#855 の `ViewerAction` と同型）。
 #[derive(Debug, PartialEq, Eq)]
 enum LauncherAction {
-    /// この表示名の並びでポップアップを出す（並びは帯 id の index と一致する）。
+    /// この `(コマンド id, 表示名)` の並びでポップアップを出す。
+    ///
+    /// **id を一緒に運ぶ**のは、絞り込み（#1358）が入ると並びの位置が元の列の index と
+    /// 一致しなくなるため（[`launcher_action`](UserCommandController::launcher_action) の doc）。
     /// `dropped` は帯の上限で載せられなかった件数。
-    Show { names: Vec<String>, dropped: usize },
+    Show {
+        items: Vec<(usize, String)>,
+        dropped: usize,
+    },
     /// 開けない理由をトーストで知らせる。
     Warn(UserCommandBlocked),
 }
@@ -71,6 +77,12 @@ struct Launch {
 enum UserCommandBlocked {
     /// 設定に外部コマンドが 1 件も登録されていない。
     NotConfigured,
+    /// 登録はあるが、`patterns`（#1358）がどれもカーソル行の名前に一致しなかった。
+    ///
+    /// **[`NotConfigured`](Self::NotConfigured) へ畳まない。** 絞り込みを書いている利用者に
+    /// 「登録されていません」と出すのは事実と違い、直しに行く先（登録を足すのか、`patterns`
+    /// を直すのか）も変わる（`V` の `NoRuleMatched` と同じ理由）。
+    NoneForTarget,
     /// `[keybindings]` が名指ししたエイリアスの登録がもう無い（#1344）。
     ///
     /// 起動後に設定ダイアログでその登録を消した／エイリアスを書き換えた場合に起こる。
@@ -129,15 +141,16 @@ impl UserCommandController {
                 window,
                 |state| {
                     let config = Self::config(state);
-                    let (names, dropped) = match Self::launcher_action(&config) {
-                        LauncherAction::Show { names, dropped } => (names, dropped),
+                    let target = Self::active_pane_target_name(state);
+                    let (items, dropped) = match Self::launcher_action(&config, target.as_deref()) {
+                        LauncherAction::Show { items, dropped } => (items, dropped),
                         LauncherAction::Warn(reason) => {
                             Self::warn(state, reason);
                             return None;
                         }
                     };
                     let anchor = popup_host::active_list_anchor(state, window);
-                    let builder = Self::build_launcher_menu(state, &names, dropped)?;
+                    let builder = Self::build_launcher_menu(state, &items, dropped)?;
                     Some(PopupRequest::new(builder, window, anchor).with_data(config))
                 },
                 |state, cmd, config| {
@@ -150,28 +163,53 @@ impl UserCommandController {
         }
     }
 
-    /// ランチャーに並べる表示名。登録が 1 件も無ければ理由を返す。
+    /// ランチャーに並べる `(コマンド id, 表示名)`。並べるものが 1 件も無ければ理由を返す。
+    ///
+    /// **id まで組んで返すのが肝**（[`context_menu_items`](Self::context_menu_items) と同じ
+    /// 理由）。`target_name` による絞り込み（#1358）が入った以上、**並べた順の enumerate から
+    /// id を作ってはならない**——絞り込みで前の登録が消えると index がずれ、利用者が見て
+    /// クリックした名前とは別の外部プロセスが起動する。id は元の列
+    /// （`config.user_commands()`）での位置から作り切る。
     ///
     /// 帯に載る上限（[`menu::USER_CMD_CAPACITY`]）を超える分は落とすが、**落としたことは
-    /// ポップアップ側で明示する**（黙って消すと「全部出ている」と誤読される）。
+    /// ポップアップ側で明示する**（黙って消すと「全部出ている」と誤読される）。数えるのは
+    /// **絞り込みを通った登録**だけ——一致しなかった登録まで「載りきらなかった」に数えると、
+    /// 出るはずのないものが隠れていると読める。
     ///
     /// 設定を自分で読まず受け取るのは、**並べたのと同じスナップショットから id を解決する**
     /// ため（[`open_launcher`](Self::open_launcher) の doc を参照）。
-    fn launcher_action(config: &crate::domain::config::AppConfig) -> LauncherAction {
+    fn launcher_action(
+        config: &crate::domain::config::AppConfig,
+        target_name: Option<&str>,
+    ) -> LauncherAction {
         let runnable = config.user_commands();
-        let names: Vec<String> = runnable
-            .iter()
-            .take(menu::USER_CMD_CAPACITY)
-            .filter_map(|entry| entry.display_name().map(str::to_string))
-            .collect();
-
-        if names.is_empty() {
+        if runnable.is_empty() {
             return LauncherAction::Warn(UserCommandBlocked::NotConfigured);
         }
-        LauncherAction::Show {
-            dropped: runnable.len() - names.len(),
-            names,
+
+        let mut items = Vec::new();
+        let mut dropped = 0;
+        for (index, entry) in runnable.iter().enumerate() {
+            if !Self::matches_target(entry, target_name) {
+                continue;
+            }
+            let Some(name) = entry.display_name() else {
+                continue;
+            };
+            if index >= menu::USER_CMD_CAPACITY {
+                dropped += 1;
+                continue;
+            }
+            items.push((menu::USER_CMD_FIRST + index, name.to_string()));
         }
+
+        if items.is_empty() && dropped == 0 {
+            // 登録はあるのに 1 件も残らなかった＝どれも対象の名前に一致しなかった。
+            // 「未登録」へ畳まない——直しに行く先（登録を足すのか、`patterns` を直すのか）が
+            // 違うので、畳むと事実と違う案内になる（`V` の `NoRuleMatched` と同じ）。
+            return LauncherAction::Warn(UserCommandBlocked::NoneForTarget);
+        }
+        LauncherAction::Show { items, dropped }
     }
 
     /// 右クリックメニュー（#1440）へ載せる登録を `(コマンド id, 表示名)` で返す。
@@ -189,11 +227,15 @@ impl UserCommandController {
     /// 帯（[`menu::USER_CMD_CAPACITY`]）に載らない位置の登録は落とす（id を振れないため。
     /// エイリアスの [`AliasProblem::OutOfBand`] と同じ境界）。
     ///
+    /// `target_name` は押した対象の表示名（#1358）。`patterns` を書いた登録はこれに一致した
+    /// ときだけ載る。対象が決まらない場所（一覧の余白）では `None` を渡すこと。
+    ///
     /// [`AliasProblem::OutOfBand`]:
     ///     crate::presentation::command_registry::user_entries::AliasProblem::OutOfBand
     pub fn context_menu_items(
         config: &crate::domain::config::AppConfig,
         scope: crate::domain::user_command::ContextMenuScope,
+        target_name: Option<&str>,
     ) -> Vec<(usize, String)> {
         config
             .user_commands()
@@ -201,6 +243,7 @@ impl UserCommandController {
             .enumerate()
             .take(menu::USER_CMD_CAPACITY)
             .filter(|(_, entry)| entry.shows_in(scope))
+            .filter(|(_, entry)| Self::matches_target(entry, target_name))
             .filter_map(|(index, entry)| {
                 entry
                     .display_name()
@@ -209,13 +252,46 @@ impl UserCommandController {
             .collect()
     }
 
+    /// この登録を `target_name` の上で掲載するか（#1358）。
+    ///
+    /// `patterns` を書いていない登録は**常に載る**（#1358 以前の挙動）。書いてあれば
+    /// [`NameMatcher`] で照合し、対象が決まらない場所（`None`）では載せない——「この拡張子の
+    /// ときだけ出す」と書いた登録を、対象が無いところへ出す理由が無い。
+    ///
+    /// **読めないパターン（空白のみ）は絞り込みなしとして扱う。** ここで落とすと、打ち間違えた
+    /// 瞬間に登録がどこからも消えて直す手掛かりが無くなる（掲載の可否だけを決める欄なので、
+    /// `context_menus` の未知の綴りと同じ寛容さに揃える）。
+    ///
+    /// [`NameMatcher`]: crate::application::name_matcher::NameMatcher
+    fn matches_target(entry: &UserCommandConfig, target_name: Option<&str>) -> bool {
+        use crate::application::name_matcher::NameMatcher;
+
+        let Some(patterns) = entry.patterns() else {
+            return true;
+        };
+        let Some(matcher) = NameMatcher::parse(patterns) else {
+            return true;
+        };
+        target_name.is_some_and(|name| matcher.matches(&name.to_lowercase()))
+    }
+
+    /// 絞り込みの対象になるアクティブペインのカーソル行の表示名（#1358）。
+    ///
+    /// `..`（[`FileType::ParentDir`](crate::domain::FileType::ParentDir)）は対象にしない
+    /// ——マクロの対象から落とすのと同じ理由で、`..` に合わせて登録を出し分けても意味が無い。
+    fn active_pane_target_name(state: &WindowState) -> Option<String> {
+        let index = state.ui.pane_manager.active_pane_index();
+        let item = NavigationController::get_focused_item(state, index)?;
+        (item.file_type != crate::domain::FileType::ParentDir).then_some(item.name)
+    }
+
     /// ランチャーの項目を積む。表示位置は**アクティブペインの一覧の左上**にする（キーボード
     /// `Shift+X` やコマンドパレットからも開くので、マウスカーソル位置に出すと「別モニターの
     /// どこか」に開きうる。一覧の角なら常に画面内で、操作対象の近くになる）——そちらは
     /// [`popup_host::active_list_anchor`] が決める。
     fn build_launcher_menu(
         state: &WindowState,
-        names: &[String],
+        items: &[(usize, String)],
         dropped: usize,
     ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
@@ -226,8 +302,10 @@ impl UserCommandController {
             .ok()?
             .with_icon_style(MenuIconStyle::from_tokens(theme.colors(), theme.scale(16)))
             .with_style(MenuPopupStyle::from_theme(theme));
-        for (index, name) in names.iter().enumerate() {
-            builder = builder.add_item(menu::USER_CMD_FIRST + index, name);
+        // **id は受け取ったものをそのまま積む。** ここで並べた順の index から振り直すと、
+        // 絞り込みが効いた瞬間に別の登録を指す（#1440 と同型）。
+        for (id, name) in items {
+            builder = builder.add_item(*id, name);
         }
         if dropped > 0 {
             builder = builder
@@ -557,6 +635,9 @@ impl UserCommandController {
 
         let message = match reason {
             UserCommandBlocked::NotConfigured => crate::fl!("toast-user-command-not-configured"),
+            UserCommandBlocked::NoneForTarget => {
+                crate::fl!("toast-user-command-none-for-target")
+            }
             UserCommandBlocked::UnknownAlias => crate::fl!("toast-user-command-unknown-alias"),
             UserCommandBlocked::NotLocal => crate::fl!("toast-user-command-local-only"),
             UserCommandBlocked::Missing(command_macro) => crate::fl!(
@@ -624,6 +705,7 @@ mod tests {
             program: Some(program.to_string()),
             args: (!args.is_empty()).then(|| args.to_string()),
             working_dir: None,
+            patterns: None,
             context_menus: None,
         }
     }
@@ -694,7 +776,7 @@ mod tests {
     fn the_launcher_reports_when_nothing_is_registered() {
         let state = local_state();
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state)),
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "config に user_commands が無ければ未登録"
         );
@@ -702,7 +784,7 @@ mod tests {
         let mut state = local_state();
         set_user_commands(&mut state, vec![]);
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state)),
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "空の配列も未登録"
         );
@@ -720,7 +802,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state)),
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
             LauncherAction::Warn(UserCommandBlocked::NotConfigured),
             "実行できない登録だけならランチャーは開かない"
         );
@@ -743,9 +825,12 @@ mod tests {
         );
 
         assert_eq!(
-            UserCommandController::launcher_action(&cfg(&state)),
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
             LauncherAction::Show {
-                names: vec!["差分".to_string(), "エディター".to_string()],
+                items: vec![
+                    (menu::USER_CMD_FIRST, "差分".to_string()),
+                    (menu::USER_CMD_FIRST + 1, "エディター".to_string()),
+                ],
                 dropped: 0,
             }
         );
@@ -781,7 +866,7 @@ mod tests {
     }
 
     fn items(config: &AppConfig, scope: ContextMenuScope) -> Vec<(usize, String)> {
-        UserCommandController::context_menu_items(config, scope)
+        UserCommandController::context_menu_items(config, scope, Some("a.txt"))
     }
 
     fn with(entries: Vec<UserCommandConfig>) -> AppConfig {
@@ -1163,6 +1248,7 @@ mod tests {
                 program: Some("tool.exe".to_string()),
                 args: None,
                 working_dir: Some("$D".to_string()),
+                patterns: None,
                 context_menus: None,
             }],
         );
@@ -1231,6 +1317,7 @@ mod tests {
                 program: Some("build.exe".to_string()),
                 args: None,
                 working_dir: Some(r"C:\work".to_string()),
+                patterns: None,
                 context_menus: None,
             }],
         );
@@ -1414,6 +1501,159 @@ mod tests {
             launch.values.focused,
             Some(PathBuf::from("C:\\work")),
             "起動に使う値もノード由来"
+        );
+    }
+
+    // ===== 対象のファイル名による絞り込み（#1358、`patterns`）=====
+
+    /// `patterns` を指定した登録 1 件。
+    fn filtered(name: &str, patterns: &str) -> UserCommandConfig {
+        UserCommandConfig {
+            patterns: Some(patterns.to_string()),
+            ..entry(name, "tool.exe", "")
+        }
+    }
+
+    /// `patterns` を書いていない登録は**常に出る**（#1358 以前の設定が無変更で動く）。
+    #[test]
+    fn entries_without_patterns_are_always_listed() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![entry("いつでも", "tool.exe", "")]);
+
+        for target in [Some("a.txt"), Some("b.png"), None] {
+            assert_eq!(
+                UserCommandController::launcher_action(&cfg(&state), target),
+                LauncherAction::Show {
+                    items: vec![(menu::USER_CMD_FIRST, "いつでも".to_string())],
+                    dropped: 0,
+                },
+                "target = {target:?}"
+            );
+        }
+    }
+
+    /// `patterns` を書いた登録は一致した名前のときだけ出る。対象が無ければ出ない。
+    #[test]
+    fn entries_with_patterns_are_listed_only_for_matching_targets() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![filtered("画像", "*.png;*.jpg")]);
+
+        assert_eq!(
+            UserCommandController::launcher_action(&cfg(&state), Some("photo.png")),
+            LauncherAction::Show {
+                items: vec![(menu::USER_CMD_FIRST, "画像".to_string())],
+                dropped: 0,
+            }
+        );
+        assert_eq!(
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
+            LauncherAction::Warn(UserCommandBlocked::NoneForTarget),
+            "一致しなければ「未登録」ではなく「一致しない」で断る"
+        );
+        assert_eq!(
+            UserCommandController::launcher_action(&cfg(&state), None),
+            LauncherAction::Warn(UserCommandBlocked::NoneForTarget),
+            "カーソル行が無ければ絞り込みつきの登録は出ない"
+        );
+    }
+
+    /// 登録が 1 件も無い場合と、どれも一致しない場合は**別の理由**にする。
+    ///
+    /// 畳むと、絞り込みを書いている利用者に「登録されていません」という事実と違う案内が出て、
+    /// 直しに行く先（登録を足すのか、`patterns` を直すのか）も変わる。
+    #[test]
+    fn nothing_registered_and_nothing_matching_are_different_reasons() {
+        let mut empty = local_state();
+        set_user_commands(&mut empty, vec![]);
+        assert_eq!(
+            UserCommandController::launcher_action(&cfg(&empty), Some("a.txt")),
+            LauncherAction::Warn(UserCommandBlocked::NotConfigured)
+        );
+
+        let mut filtered_out = local_state();
+        set_user_commands(&mut filtered_out, vec![filtered("画像", "*.png")]);
+        assert_eq!(
+            UserCommandController::launcher_action(&cfg(&filtered_out), Some("a.txt")),
+            LauncherAction::Warn(UserCommandBlocked::NoneForTarget)
+        );
+    }
+
+    /// **絞り込みで前の登録が消えても、id は元の列での位置を指す**（#1440 と同型の事故）。
+    ///
+    /// ランチャーは以前「並べた順の enumerate」で id を振っており、絞り込みが無いあいだは
+    /// 元の列の index とたまたま一致していた。#1358 で絞り込みが入ると一致しなくなり、
+    /// 利用者が見てクリックした名前とは**別の外部プロセスが起動する**。id を起動側へ通して、
+    /// 指す先が掲載した登録と同じであることまで見る。
+    #[test]
+    fn filtering_does_not_shift_the_launcher_command_ids() {
+        let mut state = local_state();
+        set_user_commands(
+            &mut state,
+            vec![
+                filtered("画像だけ", "*.png"),
+                entry("いつでも", "notepad.exe", "$F"),
+            ],
+        );
+
+        let LauncherAction::Show { items, .. } =
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt"))
+        else {
+            panic!("絞り込みを通る登録があるので出るはず");
+        };
+        assert_eq!(
+            items,
+            vec![(menu::USER_CMD_FIRST + 1, "いつでも".to_string())],
+            "1 件目が消えても id は 2 番目のまま"
+        );
+
+        // その id が指す先も同じ登録であること（数値だけを見ると、掲載側と起動側を
+        // 同じ間違いで書いたときに緑のまま通る）。id → 登録の解決は選択後に実際に通る
+        // `entry_for_command_id` そのものを使う。
+        let selected = UserCommandController::entry_for_command_id(&cfg(&state), items[0].0)
+            .expect("id が指す登録を引けるはず");
+        assert_eq!(selected.display_name(), Some("いつでも"));
+    }
+
+    /// 右クリックメニューも同じ絞り込みを通る（`patterns` を書いた登録は一致時だけ出る）。
+    #[test]
+    fn the_context_menu_applies_the_same_filter() {
+        let config = with(vec![
+            UserCommandConfig {
+                patterns: Some("*.png".to_string()),
+                ..scoped("画像", &["item"])
+            },
+            scoped("いつでも", &["item"]),
+        ]);
+
+        let names = |target| {
+            UserCommandController::context_menu_items(&config, ContextMenuScope::Item, target)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(Some("photo.png")), vec!["画像", "いつでも"]);
+        assert_eq!(names(Some("a.txt")), vec!["いつでも"]);
+        assert_eq!(
+            names(None),
+            vec!["いつでも"],
+            "対象が決まらない余白では絞り込みつきの登録を出さない"
+        );
+    }
+
+    /// 読めないパターン（空白のみ）は**絞り込みなし**として扱う。
+    ///
+    /// ここで落とすと、打ち間違えた瞬間に登録がどこからも消えて直す手掛かりが無くなる。
+    #[test]
+    fn an_unusable_pattern_does_not_hide_the_entry() {
+        let mut state = local_state();
+        set_user_commands(&mut state, vec![filtered("空白のみ", "   ")]);
+
+        assert_eq!(
+            UserCommandController::launcher_action(&cfg(&state), Some("a.txt")),
+            LauncherAction::Show {
+                items: vec![(menu::USER_CMD_FIRST, "空白のみ".to_string())],
+                dropped: 0,
+            }
         );
     }
 }

@@ -48,6 +48,8 @@ const ID_ARGS_EDIT: i32 = 107;
 const ID_WORKDIR_LABEL: i32 = 108;
 const ID_WORKDIR_EDIT: i32 = 109;
 const ID_MACRO_LEGEND: i32 = 110;
+const ID_PATTERNS_LABEL: i32 = 114;
+const ID_PATTERNS_EDIT: i32 = 115;
 const ID_SCOPE_LABEL: i32 = 113;
 /// 右クリックメニューのスコープ（#1440）のチェックボックス id の先頭。
 ///
@@ -80,7 +82,9 @@ const ARGS_LABEL_Y: i32 = PROGRAM_EDIT_Y + EDIT_H + FIELD_GAP;
 const ARGS_EDIT_Y: i32 = ARGS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const WORKDIR_LABEL_Y: i32 = ARGS_EDIT_Y + EDIT_H + FIELD_GAP;
 const WORKDIR_EDIT_Y: i32 = WORKDIR_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const SCOPE_LABEL_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
+const PATTERNS_LABEL_Y: i32 = WORKDIR_EDIT_Y + EDIT_H + FIELD_GAP;
+const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const SCOPE_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
 const SCOPE_FIRST_Y: i32 = SCOPE_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 /// チェックボックス 1 行の高さ。
 const CHECK_H: i32 = 20;
@@ -160,6 +164,14 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_ARGS_EDIT, FIELD_X, ARGS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_WORKDIR_LABEL, FIELD_X, WORKDIR_LABEL_Y, FIELD_W, LABEL_H),
     (ID_WORKDIR_EDIT, FIELD_X, WORKDIR_EDIT_Y, FIELD_W, EDIT_H),
+    (
+        ID_PATTERNS_LABEL,
+        FIELD_X,
+        PATTERNS_LABEL_Y,
+        FIELD_W,
+        LABEL_H,
+    ),
+    (ID_PATTERNS_EDIT, FIELD_X, PATTERNS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_SCOPE_LABEL, FIELD_X, SCOPE_LABEL_Y, FIELD_W, LABEL_H),
     (ID_MACRO_LEGEND, FIELD_X, LEGEND_Y, FIELD_W, LEGEND_H),
 ];
@@ -216,6 +228,7 @@ impl DialogState {
                 ID_PROGRAM_BROWSE => crate::fl!("settings-viewer-browse"),
                 ID_ARGS_LABEL => crate::fl!("user-command-edit-label-args"),
                 ID_WORKDIR_LABEL => crate::fl!("user-command-edit-label-workdir"),
+                ID_PATTERNS_LABEL => crate::fl!("user-command-edit-label-patterns"),
                 ID_SCOPE_LABEL => crate::fl!("user-command-edit-label-context-menus"),
                 ID_MACRO_LEGEND => macro_legend(),
                 _ => scope_at(ctrl_id)
@@ -227,12 +240,11 @@ impl DialogState {
                 .rect(x, y, w, h)
                 .id(ctrl_id);
             builder = match ctrl_id {
-                ID_NAME_EDIT | ID_ALIAS_EDIT | ID_PROGRAM_EDIT | ID_ARGS_EDIT | ID_WORKDIR_EDIT => {
-                    builder
-                        .class(w!("EDIT"))
-                        .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-                        .style(edit_style)
-                }
+                ID_NAME_EDIT | ID_ALIAS_EDIT | ID_PROGRAM_EDIT | ID_ARGS_EDIT | ID_WORKDIR_EDIT
+                | ID_PATTERNS_EDIT => builder
+                    .class(w!("EDIT"))
+                    .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+                    .style(edit_style),
                 ID_PROGRAM_BROWSE => builder.class(w!("BUTTON")).style(WS_CHILD | WS_VISIBLE),
                 // スコープのチェックボックス（#1440）。互いに独立なので**ラジオ群にしない**
                 // ——`ControlBuilder` の既定（1 コントロール 1 群）のまま、Tab で 1 つずつ
@@ -343,6 +355,11 @@ impl DialogState {
         let alias = Self::get_text(window, ID_ALIAS_EDIT).trim().to_string();
         let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
         let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
+        // 掲載を絞るパターン（#1358）。空欄は `None` にして config へ書かない（未設定＝
+        // 常に掲載、と同じ意味なので無い状態を保つ）。**読めるかどうかはここで拒まない**
+        // ——照合できない綴りでも絞り込みなしとして扱う側に倒してあり（`matches_target`）、
+        // ここで止めると規約の解釈が入力側と実行側の 2 か所に割れる。
+        let patterns = Self::get_text(window, ID_PATTERNS_EDIT).trim().to_string();
 
         // 右クリックメニューのスコープ（#1440）。1 つも選ばれていなければ `None` にして
         // config へ書かない（未設定＝どこにも出さない、と同じ意味なので無い状態を保つ）。
@@ -359,6 +376,7 @@ impl DialogState {
             program: Some(program),
             args: (!args.is_empty()).then_some(args),
             working_dir: (!working_dir.is_empty()).then_some(working_dir),
+            patterns: (!patterns.is_empty()).then_some(patterns),
             context_menus: (!context_menus.is_empty()).then_some(context_menus),
         };
 
@@ -414,6 +432,11 @@ impl DialogHandler for DialogState {
             initial.program.as_deref().unwrap_or(""),
         );
         Self::set_text(window, ID_ARGS_EDIT, initial.args.as_deref().unwrap_or(""));
+        Self::set_text(
+            window,
+            ID_PATTERNS_EDIT,
+            initial.patterns.as_deref().unwrap_or(""),
+        );
         Self::set_text(
             window,
             ID_WORKDIR_EDIT,

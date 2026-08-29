@@ -497,13 +497,21 @@ impl MainWindowActions {
             let mut selected_is_dir = false;
             let mut selected_is_registered = false;
             let mut selected_is_pinned = false;
+            // 押した行の表示名（#1358）。`patterns` を書いたユーザーコマンドの掲載を絞るのに
+            // 使う。`..` は対象にしない——マクロの対象から落とすのと同じ理由で、`..` に
+            // 合わせて登録を出し分けても意味が無い。
+            let mut target_name: Option<String> = None;
             if let Some(index) = target {
                 has_selection = true;
                 if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
                     && let Some(item) = lv.item_at(index)
-                    && item.file_type == crate::domain::FileType::Directory
                 {
-                    selected_is_dir = true;
+                    if item.file_type == crate::domain::FileType::Directory {
+                        selected_is_dir = true;
+                    }
+                    if item.file_type != crate::domain::FileType::ParentDir {
+                        target_name = Some(item.name.clone());
+                    }
                 }
             }
             // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
@@ -889,9 +897,17 @@ impl MainWindowActions {
                 // 読み直すと、メニューを開いたまま外部エディターで登録を並べ替えて保存した
                 // ときに、見てクリックした名前とは別の登録が起動する（帯 id は並び順 index を
                 // 写しただけなので、index が有効な範囲に収まっている限り範囲検査でも防げない）。
+                //
+                // **`patterns`（#1358）だけは掲載時に見る。** 上の「掲載時には見ない」は
+                // 「その場所では実行できない」という**環境側の**事情の話で、こちらは利用者が
+                // 「この名前のときだけ出す」と明示的に書いた条件である。余白（対象なし）では
+                // `patterns` を書いた登録は出ない。
                 let user_command_config = UserCommandController::config(state);
-                let user_items =
-                    UserCommandController::context_menu_items(&user_command_config, scope);
+                let user_items = UserCommandController::context_menu_items(
+                    &user_command_config,
+                    scope,
+                    target_name.as_deref(),
+                );
                 if !user_items.is_empty() {
                     builder = builder.add_separator();
                     for (id, name) in &user_items {
@@ -1072,10 +1088,17 @@ impl MainWindowActions {
                     // 動的帯。設定は右クリック 1 回につき 1 度だけ読み、**押したノードごと**
                     // 選択の確定まで持ち回る（`PopupRequest` の `data`）。読み直すと、開いて
                     // いる隙に設定が並べ替わったときに別の外部プロセスが起動する。
+                    //
+                    // 絞り込み（#1358）の対象は**押したノードの名前**。ドライブルートのように
+                    // 名前を取れないノードでは `None`＝`patterns` を書いた登録は出ない
+                    // （`patterns` はファイル名で出し分けるための欄なので、名前の無い場所に
+                    // 一致させる意味が無い）。
                     let user_command_config = UserCommandController::config(state);
+                    let node_name = vpath.file_name();
                     let user_items = UserCommandController::context_menu_items(
                         &user_command_config,
                         crate::domain::user_command::ContextMenuScope::Tree,
+                        node_name.as_deref(),
                     );
                     if !user_items.is_empty() {
                         builder = builder.add_separator();
