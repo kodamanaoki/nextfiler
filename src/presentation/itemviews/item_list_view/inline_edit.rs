@@ -74,13 +74,14 @@ pub(super) struct InlineEdit {
     /// 確定した `(表示 index, ノードハンドル, 新しい名前)`。親が `take_pending_rename`
     /// （リスト/グリッド）または `take_pending_rename_node`（ツリー）で引き取る。
     pending: Option<(usize, Option<usize>, String)>,
-    /// `Tab` / `Shift+Tab` で続けて編集したい**隣の行の名前**（#1453）。
+    /// `Tab` / `Shift+Tab` で続けて編集したい**隣の行の表示 index**（#1453）。
     ///
     /// 改名を伴う `Tab` では、確定した改名が着地した時点で再列挙・監視差分がモデルを作り直し、
     /// その経路がことごとく [`cancel`] を呼ぶ。そのため隣の行の編集は**ここで開くのではなく**、
-    /// 名前だけを親へ渡して「一覧が落ち着いた最後に開く」既存の保留機構（#884）へ載せる。
+    /// 親へ渡して「一覧が落ち着いた最後に開く」既存の保留機構（#884）へ載せる。表示 index は
+    /// 再列挙で意味を失うので、**親が確定の時点で名前と実体パスへ解決してから**積む。
     /// 改名を伴わない `Tab` はモデルが動かないので [`finish`] がその場で開く。
-    advance: Option<String>,
+    advance: Option<usize>,
 }
 
 // ============================================================
@@ -133,9 +134,10 @@ pub(super) fn take_pending(state: &mut ViewState) -> Option<(usize, String)> {
     }
 }
 
-/// `Tab` / `Shift+Tab` で続けて編集したい隣の行の名前を取り出す（取り出すとクリアする、#1453）。
-/// 改名の確定と対で親が引き取り、一覧が落ち着いた時点で開く保留値として積む。
-pub(super) fn take_pending_advance(state: &mut ViewState) -> Option<String> {
+/// `Tab` / `Shift+Tab` で続けて編集したい隣の行の**表示 index** を取り出す（取り出すとクリア
+/// する、#1453）。改名の確定と対で親が引き取り、**その場で名前と実体パスへ解決してから**
+/// 保留値として積む（再列挙をまたぐと表示 index は別の行を指す）。
+pub(super) fn take_pending_advance(state: &mut ViewState) -> Option<usize> {
     state.inline.advance.take()
 }
 
@@ -365,30 +367,58 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
     let start_now = match advance_plan(notify, next) {
         AdvancePlan::None => None,
         AdvancePlan::Now(next_index) => Some(next_index),
-        AdvancePlan::Deferred(next_name) => {
-            state.inline.advance = Some(next_name);
+        AdvancePlan::Deferred(next_index) => {
+            state.inline.advance = Some(next_index);
             None
         }
     };
 
     // ここから先は [`ViewState`] の借用の外。`notify_parent` は親を同期で呼び、親はこのビューを
-    // 読み返す。`begin` も `state_mut` を取り直す。
+    // 読み返す。`reveal_and_begin` も `state_mut` を取り直す。
     if notify {
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_RENAME_COMMIT);
     } else if let Some(next_index) = start_now {
-        begin(hwnd, next_index);
+        reveal_and_begin(hwnd, next_index);
     }
 }
 
-/// `Tab` の続行先をどう開くか（#1453）。
+/// 続行先の行を選択し、見える位置まで送ってからその場編集を開く（#1453）。
+///
+/// **[`begin`] を直に呼んではいけない。** [`Layouter::row_rect`](crate::presentation::itemviews::layouter::Layouter::row_rect)
+/// はビューポートの外でもスクロール量を引いただけの座標を返すため、画面の外に——見えないのに
+/// フォーカスだけ持つ——EDIT ができてしまう。最下端の行から `Tab` を押すと必ずそうなる。
+///
+/// 遅延経路（`FileOperationController::try_begin_pending_inline_rename`）が「選択 →
+/// `ensure_visible` → 開始」の 3 手を踏むのと同じ手順をここでも踏む。カーソルを動かすのは
+/// 画面のためだけではない: 動かさないと `Tab` で送った後に `Esc` で抜けたとき、カーソルが
+/// 編集していた行ではなく最初の行に残り、以後の `Delete` などが別の行に当たる。
+fn reveal_and_begin(hwnd: HWND, index: usize) {
+    {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        state.selection.select_single(index);
+        let offset = state.layouter.offset_to_reveal(index);
+        if offset != state.layouter.scroll_offset() {
+            state.layouter.set_scroll_offset(offset);
+            // スクロールバーの反映と再描画。`begin` の `edit_rect` はこの後の位置で計算される。
+            sync_scroll_pos(hwnd, state);
+        }
+    }
+    begin(hwnd, index);
+}
+
+/// `Tab` の続行先をどう開くか（#1453）。どちらも表示 index だが、**その index が意味を持つ
+/// 期間**が違う: `Now` はこの場で使い切る一方、`Deferred` は親が確定の時点で名前と実体パスへ
+/// 解決してから預かる（再列挙をまたいだ index は別の行を指す）。
 #[derive(Debug, PartialEq, Eq)]
 enum AdvancePlan {
     /// 移らない（端に達した / `Tab` ではなかった / ツリー）。
     None,
     /// **今ここで**この表示 index の編集を開く。
     Now(usize),
-    /// この名前を親へ預け、一覧が落ち着いてから開いてもらう。
-    Deferred(String),
+    /// この表示 index を親へ預け、一覧が落ち着いてから開いてもらう。
+    Deferred(usize),
 }
 
 /// `Tab` の続行を「今ここで開く」か「親へ預けて待つ」かに振り分ける（#1453）。
@@ -396,21 +426,20 @@ enum AdvancePlan {
 /// 分かれ目は**改名を投げるか**。投げるなら完了後の再列挙と監視差分がモデルを作り直し、その
 /// 経路が軒並み [`cancel`] を呼ぶので、ここで開いた編集は数百 ms で消える。投げないなら
 /// （名前が無変更・空白のみ）一覧は動かないので、その場で開いてよい。
-fn advance_plan(renaming: bool, next: Option<(usize, String)>) -> AdvancePlan {
+fn advance_plan(renaming: bool, next: Option<usize>) -> AdvancePlan {
     match (renaming, next) {
         (_, None) => AdvancePlan::None,
-        (false, Some((index, _))) => AdvancePlan::Now(index),
-        (true, Some((_, name))) => AdvancePlan::Deferred(name),
+        (false, Some(index)) => AdvancePlan::Now(index),
+        (true, Some(index)) => AdvancePlan::Deferred(index),
     }
 }
 
-/// `Tab` / `Shift+Tab` の移動先と、その行の名前（#1453）。移れないときは `None`。
-fn next_editable(state: &ViewState, index: usize, forward: bool) -> Option<(usize, String)> {
+/// `Tab` / `Shift+Tab` の移動先の表示 index（#1453）。移れないときは `None`。
+fn next_editable(state: &ViewState, index: usize, forward: bool) -> Option<usize> {
     let model = state.model.as_deref()?;
     // `..` は改名対象にしない（[`begin`] が弾く）。表示順の先頭にしか現れない。
     let first_is_parent = model.data(0).is_some_and(|r| r.name == "..");
-    let next = advance_index(model.count(), index, forward, first_is_parent)?;
-    Some((next, model.data(next)?.name))
+    advance_index(model.count(), index, forward, first_is_parent)
 }
 
 /// 編集中なら破棄する。一覧の差し替え・ソート・フィルターなど、表示 index が意味を失う操作の前に
@@ -888,14 +917,14 @@ mod tests {
     #[test]
     fn tab_defers_the_next_edit_only_when_a_rename_is_submitted() {
         assert_eq!(
-            advance_plan(false, Some((4, "next.txt".to_string()))),
+            advance_plan(false, Some(4)),
             AdvancePlan::Now(4),
             "改名を投げないなら一覧は動かないので、その場で次の行を開く"
         );
         assert_eq!(
-            advance_plan(true, Some((4, "next.txt".to_string()))),
-            AdvancePlan::Deferred("next.txt".to_string()),
-            "改名を投げるなら、表示 index ではなく名前を親へ預けて一覧が落ち着くのを待つ"
+            advance_plan(true, Some(4)),
+            AdvancePlan::Deferred(4),
+            "改名を投げるなら親へ預けて一覧が落ち着くのを待つ（親が名前とパスへ解決する）"
         );
         assert_eq!(
             advance_plan(true, None),

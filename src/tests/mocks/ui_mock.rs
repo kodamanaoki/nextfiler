@@ -44,9 +44,9 @@ pub struct MockListView {
     /// `take_pending_rename` が返す確定内容 `(表示 index, 新しい名前)`（#899）。テストはここへ
     /// 仕込んでから `ILVN_RENAME_COMMIT` を送る。
     pub pending_rename: Arc<Mutex<Option<(usize, String)>>>,
-    /// `take_pending_advance` が返す隣の行の名前（#1453）。`Tab` での確定を模すときに
+    /// `take_pending_advance` が返す隣の行の表示 index（#1453）。`Tab` での確定を模すときに
     /// [`Self::pending_rename`] と対で仕込む。
-    pub pending_advance: Arc<Mutex<Option<String>>>,
+    pub pending_advance: Arc<Mutex<Option<usize>>>,
     /// 可視範囲の窓（表示 index の半開区間 `[start, end)`）。既定 `None`（#1116）。
     ///
     /// `None` は `viewport_range()` が `ViewportRange::default()`（空）を返す従来どおりの
@@ -324,7 +324,7 @@ impl ListViewOperation for MockListView {
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         self.pending_rename.lock().unwrap().take()
     }
-    fn take_pending_advance(&self) -> Option<String> {
+    fn take_pending_advance(&self) -> Option<usize> {
         self.pending_advance.lock().unwrap().take()
     }
     fn set_placeholder(&self, placeholder: ViewPlaceholder) {

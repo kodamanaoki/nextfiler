@@ -61,15 +61,50 @@ pub struct Tab {
     ///   対象の行がまだ無い。
     /// - `Tab` / `Shift+Tab` での連続編集（#1453）: 行はもう在るが、確定した改名が着地すると
     ///   再列挙・監視差分がモデルを作り直し、その経路が軒並みインライン編集を畳む。先に開いても
-    ///   踏み潰されるので、隣の行の**名前**をここへ積んで落ち着くまで待つ。
+    ///   踏み潰されるので、隣の行をここへ積んで落ち着くまで待つ。こちらは行が実在するので
+    ///   **実体パスまで**控える（[`PendingInlineEdit::matches`] 参照）。
     ///
-    /// どちらもジョブ完了後の再列挙が終わった時点で、この名前の行を選んで編集を開始する
+    /// どちらもジョブ完了後の再列挙が終わった時点で、該当する行を選んで編集を開始する
     /// （`DirectoryListingController::handle_list_dir_complete` の末尾）。
     /// [`select_after_op`](Self::select_after_op) では代用できない: あちらは実体パスが第一候補で、
     /// 作成では元のフォーカス行が消えないためカーソルが動かない。
     ///
     /// 現れないまま別フォルダーへ遷移したら破棄する（`request_navigation` の Push/Back/Forward）。
-    pub pending_inline_rename: Option<String>,
+    pub pending_inline_rename: Option<PendingInlineEdit>,
+}
+
+/// 一覧に現れ次第その場編集（#899）を始めたい行の指し方（[`Tab::pending_inline_rename`]）。
+#[derive(Debug, Clone)]
+pub struct PendingInlineEdit {
+    /// 対象の名前。新規作成（#884）は投入時点で行が無いため、これしか分からない。
+    pub name: String,
+    /// 対象の実体パス（#1453）。**横断集約の一覧（`search://` / タグ）には同名の行が並びうる**
+    /// ので、分かっているならこちらで同定する。名前だけで探すと、別フォルダーの同名ファイルを
+    /// 先に見つけてそこで編集が始まり、利用者は隣の行のつもりで別のファイルを改名する。
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl PendingInlineEdit {
+    /// 名前しか分からない対象（新規作成 #884）。
+    pub fn by_name(name: String) -> Self {
+        Self { name, path: None }
+    }
+
+    /// 実体パスまで分かっている対象（`Tab` の移動先 #1453）。
+    pub fn by_item(name: String, path: std::path::PathBuf) -> Self {
+        Self {
+            name,
+            path: Some(path),
+        }
+    }
+
+    /// `item` がこの保留の指す行か。パスが分かっていればパスで、分からなければ名前で照合する。
+    pub fn matches(&self, item: &crate::domain::file_system::FileItem) -> bool {
+        match &self.path {
+            Some(path) => item.path == *path,
+            None => item.name == self.name,
+        }
+    }
 }
 
 /// 列挙ジョブに紐づけた選択復帰ヒント（#1049）。`in_flight_listing` / `streaming_listing` と

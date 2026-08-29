@@ -1710,9 +1710,10 @@ impl ItemListView {
         inline_edit::take_pending(state)
     }
 
-    /// `Tab` / `Shift+Tab` で続けて編集したい隣の行の名前を取り出す（取り出すとクリア、#1453）。
-    /// `ILVN_RENAME_COMMIT` 受信時に確定内容と対で引き取る。
-    pub fn take_pending_advance(&self) -> Option<String> {
+    /// `Tab` / `Shift+Tab` で続けて編集したい隣の行の**表示 index** を取り出す（取り出すと
+    /// クリア、#1453）。`ILVN_RENAME_COMMIT` 受信時に確定内容と対で引き取り、呼び出し側が
+    /// その場で名前と実体パスへ解決する。
+    pub fn take_pending_advance(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         inline_edit::take_pending_advance(state)
     }

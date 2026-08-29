@@ -1664,7 +1664,11 @@ mod tests {
         );
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_inline_rename = Some("new.txt".to_string());
+            .pending_inline_rename = Some(
+            crate::presentation::windows::window_state::PendingInlineEdit::by_name(
+                "new.txt".to_string(),
+            ),
+        );
 
         // stat 進行中の印を立てたまま呼ぶ（引換券を持ち続ける＝ワーカーが走っている状態）。
         let ticket = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0));
@@ -1679,7 +1683,8 @@ mod tests {
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .pending_inline_rename
-                .as_deref(),
+                .as_ref()
+                .map(|p| p.name.as_str()),
             Some("new.txt"),
             "保留値は使い切らず、stat 完了後に始め直せるよう残す"
         );
