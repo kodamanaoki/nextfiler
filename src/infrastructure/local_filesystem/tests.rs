@@ -669,6 +669,112 @@ fn keep_newer_leaves_a_newer_destination_alone() {
     );
 }
 
+/// 既存フォルダーへ運ぶときの 4 方針（#1448）。**粒度がクロス FS 経路と揃っている**こと。
+///
+/// クロス FS のストリーミング経路は `create_dir` でフォルダーをマージし、衝突したファイル
+/// ごとに方針を適用する。ローカルだけがトップレベルのフォルダーごと落とすと、宛先に同名
+/// フォルダーが在るというだけで配下が 1 件も運ばれないまま成功で返り、**同じ設定・同じ操作が
+/// 宛先の種類で別物になる**。
+#[test]
+fn unattended_policies_merge_into_an_existing_folder() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+
+    // `source/box/{dup.txt, fresh.txt}` と `dest/box/dup.txt` を作る。
+    let fixture = || {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let src_box = temp_dir.path().join("source").join("box");
+        let dest_dir = temp_dir.path().join("dest");
+        let dest_box = dest_dir.join("box");
+        std::fs::create_dir_all(&src_box).expect("source box");
+        std::fs::create_dir_all(&dest_box).expect("dest box");
+        std::fs::write(dest_box.join("dup.txt"), b"OLD").expect("write dest dup");
+        std::fs::write(src_box.join("dup.txt"), b"NEW").expect("write src dup");
+        std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+        (temp_dir, src_box, dest_dir, dest_box)
+    };
+
+    // スキップ: 衝突した `dup.txt` は宛先のまま、衝突していない `fresh.txt` は運ばれる。
+    let (_tmp, src_box, dest_dir, dest_box) = fixture();
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("skip");
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
+        b"OLD",
+        "衝突したファイルを上書きしている"
+    );
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "衝突していないファイルまで落としている（フォルダーごとスキップしていないか）"
+    );
+
+    // 上書き: マージして衝突ファイルを置き換える。
+    let (_tmp, src_box, dest_dir, dest_box) = fixture();
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+    )
+    .expect("overwrite");
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
+        b"NEW"
+    );
+    assert!(dest_box.join("fresh.txt").exists());
+}
+
+/// 移動でも同じ方針が効く（#1448）。フラグ写像は copy と共有だが、`move_items` の経路が
+/// 方針を渡していなければここで落ちる。
+///
+/// **スキップした項目が出所に残る**ことも見る——移動は「運んで消す」なので、運ばなかった
+/// ものが消えていたらそれは消失である。
+#[test]
+fn unattended_skip_keeps_the_source_of_what_it_did_not_move() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let source_dir = temp_dir.path().join("source");
+    let dest_dir = temp_dir.path().join("dest");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let hit = source_dir.join("hit.txt");
+    let fresh = source_dir.join("fresh.txt");
+    std::fs::write(dest_dir.join("hit.txt"), b"OLD").expect("write dest");
+    std::fs::write(&hit, b"NEW").expect("write hit");
+    std::fs::write(&fresh, b"NEW").expect("write fresh");
+
+    transfer::move_items(
+        &[hit.clone(), fresh.clone()],
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::Skip),
+    )
+    .expect("スキップした項目は取りこぼしとして報告しない");
+
+    assert!(hit.exists(), "運ばなかった項目を出所から消している");
+    assert_eq!(
+        std::fs::read(dest_dir.join("hit.txt")).expect("read dest"),
+        b"OLD"
+    );
+    assert!(!fresh.exists(), "運んだ項目が出所に残っている");
+    assert!(dest_dir.join("fresh.txt").exists());
+}
+
 /// スキップは**衝突する項目だけ**を落とす（#1448）。
 ///
 /// 衝突していない項目まで落ちると、無人モードの一括コピーが「成功したのに何も運ばれない」に

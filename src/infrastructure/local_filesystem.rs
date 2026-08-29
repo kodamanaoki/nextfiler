@@ -346,8 +346,9 @@ impl WritableFileSystem for LocalFileSystem {
         dest: &Path,
         owner: Option<isize>,
         // 上書きの選択そのものは Win32 IFileOperation が自前の競合 UI で行うため delegate は
-        // 使わない。ただし「実行前に承認済みか」（#940）だけは読み、承認済みならその確認 UI を
-        // 抑止する（プレビューで承認した先で OS ダイアログが待ち続けるのを避ける）。
+        // 使わない。代わりに「実行前に承認済みか」（#940）と「無人モードの既定動作」（#1448）を
+        // 読み、`ConflictHandling` へ落としてシェルのフラグへ翻訳する（承認済み・無人のときに
+        // 確認 UI を出すと、応答する者のいないダイアログが待ち続ける）。
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,

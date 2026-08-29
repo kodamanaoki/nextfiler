@@ -78,6 +78,9 @@ struct IntendedItem {
     src_key: Vec<u16>,
     /// 捕捉漏れ時のフォールバック宛先（`dest_dir/src名`）。
     intended_dest: PathBuf,
+    /// この項目を積む宛先フォルダー。ふつうは転送先そのものだが、無人モードの「スキップ」で
+    /// 既存フォルダーへマージするとき（#1448）は、その配下のフォルダーを指す。
+    dest_dir: PathBuf,
     /// 想定宛先の照合キー（上書き判定用）。事前存在ありなら長形が得られる。
     dest_key: Vec<u16>,
     /// 想定宛先が実行前に既存だったか（上書き判定の前提）。
@@ -144,10 +147,9 @@ impl ConflictHandling {
 ///
 /// # スキップに対応するフラグは無い
 ///
-/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに
-/// [`skip_existing`] が**シェルへ渡す前に**衝突するトップレベル項目を外す。宛先に無い
-/// トップレベル項目の配下は衝突しえない（フォルダーごと新規に作られる）ので、トップレベル
-/// だけの判定で漏れない。
+/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに [`skip_existing`] が
+/// **シェルへ渡す前に**衝突した項目を外す。既存フォルダーへは配下をマージするので、外れるのは
+/// 衝突した個々のファイルであってフォルダーごとではない（詳細はそちらのドキュメント）。
 fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
     let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
     // 同期（#940）と無人モード（#1448）は**別々に見る**。片方を消しても他方が確認を抑止し
@@ -173,25 +175,98 @@ fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
     flags
 }
 
-/// 「スキップ」方針で、シェルへ渡さない項目を落とす（#1448）。
+/// 出所として**中へ降りてよいフォルダー**か。reparse point（ジャンクション / シンボリック
+/// リンク）は偽——自分の祖先を指すジャンクションで走査が際限なく深くなる（#1516 と同じ規約）。
+fn is_plain_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+/// 「スキップ」方針で、シェルへ渡す項目を組み直す（#1448）。
 ///
-/// `intended` は転送前スナップショットなので、`pre_existed` がそのまま「トップレベルで
-/// 衝突する」を意味する。`Some` を返したときだけ呼び出し側が差し替える——方針が
-/// スキップでないときに同じ写像を通すと、`pre_existed` の意味が「衝突」から「上書き判定の
-/// 前提」へ静かに二役になる。
-fn skip_existing(handling: ConflictHandling, intended: Vec<IntendedItem>) -> Vec<IntendedItem> {
+/// `intended` は転送前スナップショットなので、`pre_existed` がそのまま「衝突する」を意味する。
+/// 衝突しない項目はそのまま通し、衝突した項目は次のように扱う:
+///
+/// - **両側ともフォルダーなら中へ降りる。** 宛先に既にあるフォルダーへ配下をマージするのが
+///   コピー / 移動の意味で、「スキップ」が指すのは衝突した**個々のファイル**である——クロス FS
+///   のストリーミング経路が `create_dir` でマージしてファイル単位に `Skip` を適用するのと同じ
+///   粒度に揃える。ここでフォルダーごと落とすと、宛先に同名フォルダーが在るというだけで配下
+///   900 件が 1 件も運ばれないまま**成功で返る**（しかも同じ操作を宛先クラウドで行えば 899 件は
+///   運ばれる＝経路で意味が変わる）。
+/// - それ以外（ファイル同士・片方だけフォルダー・降りられない reparse point）は落とす。
+///
+/// 降りるのは**両側にフォルダーがあるときだけ**なので、この関数が宛先のフォルダーを作ることは
+/// 無い（降りた先の親は必ず既存）。
+///
+/// 第 2 の戻り値は**運ぶつもりだったのに渡せなかった**項目——列挙に失敗したフォルダーと、
+/// シェルで指せない名前の子（[`transfer_items`] の冒頭が top-level に対して行うのと同じ選別）。
+/// これは `ItemsNotTransferred`（#1720）の対象で、**方針どおりスキップした項目とは別に数える**。
+fn skip_existing(
+    handling: ConflictHandling,
+    intended: Vec<IntendedItem>,
+) -> (Vec<IntendedItem>, Vec<PathBuf>) {
     if handling.unattended != Some(UnattendedPolicy::Skip) {
-        return intended;
+        return (intended, Vec::new());
     }
-    intended
-        .into_iter()
-        .filter(|item| {
-            if item.pre_existed {
-                log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+    let mut kept = Vec::new();
+    let mut unresolved = Vec::new();
+    // 明示スタックで降りる。再帰にすると呼び出し段数が階層の深さになる。
+    let mut stack = intended;
+    stack.reverse();
+    while let Some(item) = stack.pop() {
+        if !item.pre_existed {
+            kept.push(item);
+            continue;
+        }
+        if !(is_plain_dir(&item.src) && item.intended_dest.is_dir()) {
+            log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+            continue;
+        }
+        let mut children = Vec::new();
+        match std::fs::read_dir(&item.src) {
+            Ok(entries) => {
+                let mut unreadable = 0usize;
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => children.push(entry.path()),
+                        Err(_) => unreadable += 1,
+                    }
+                }
+                if unreadable > 0 {
+                    log::warn!("マージ中に {unreadable} 件の子を読めない: {:?}", item.src);
+                    unresolved.push(item.src.clone());
+                }
             }
-            !item.pre_existed
-        })
-        .collect()
+            Err(e) => {
+                log::warn!("マージのため列挙できない: {:?} ({e})", item.src);
+                unresolved.push(item.src);
+                continue;
+            }
+        }
+        for child in children {
+            // シェルで指せない名前は top-level と同じく外す（渡すと隣の項目を掴む。#1720）。
+            if win32_path::has_shell_unaddressable_component(&child) {
+                unresolved.push(child);
+                continue;
+            }
+            let child_dest = match child.file_name() {
+                Some(name) => item.intended_dest.join(name),
+                // `read_dir` が返すパスは必ず名前を持つ。念のため落とす。
+                None => continue,
+            };
+            stack.push(IntendedItem {
+                src_key: match_key(&child),
+                dest_key: match_key(&child_dest),
+                dest_dir: item.intended_dest.clone(),
+                pre_existed: child_dest.exists(),
+                src: child,
+                intended_dest: child_dest,
+            });
+        }
+    }
+    (kept, unresolved)
 }
 
 /// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
@@ -369,15 +444,18 @@ fn transfer_items(
                 dest_key: match_key(&intended_dest),
                 src: src.clone(),
                 intended_dest,
+                dest_dir: dest.clone(),
                 pre_existed,
             }
         })
         .collect();
 
-    // 無人モードの「スキップ」はここで落とす（#1448。フラグに写せない。[`skip_existing`] 参照）。
-    // 落とした項目は `unresolved` へ入れない——**利用者が選んだとおりに転送しなかった**ので、
-    // 「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。
-    let intended = skip_existing(handling, intended);
+    // 無人モードの「スキップ」はここで組み直す（#1448。フラグに写せない。[`skip_existing`] 参照）。
+    // **方針どおり落とした項目は `unresolved` へ入れない**——利用者が選んだとおりに転送しなかった
+    // のであって、「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。運ぶ
+    // つもりで渡せなかったぶんだけが第 2 の戻り値で返る。
+    let (intended, undeliverable) = skip_existing(handling, intended);
+    unresolved.extend(undeliverable);
     // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
     // 突き合わせ（`build_outcomes`）が黙ってずれる。
     let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
@@ -475,17 +553,49 @@ fn transfer_items(
                 return (Vec::new(), Err(AppError::Io(e)));
             }
 
-            let dst_wide = to_wide(dest.as_os_str());
-            let dst_item: IShellItem =
-                match SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None) {
-                    Ok(item) => item,
-                    Err(e) => return (Vec::new(), Err(AppError::Io(e.into()))),
-                };
+            // 宛先フォルダーの `IShellItem`。**項目ごとに違いうる**——無人モードの「スキップ」で
+            // 既存フォルダーへマージするとき（#1448）、配下の項目はそのフォルダーへ直接積む。
+            // 解決した結果はパスで引けるようにしておく（同じ宛先を何度も解決しない）。
+            let mut dst_items: std::collections::HashMap<PathBuf, IShellItem> =
+                std::collections::HashMap::new();
 
             // **飛ばした src は数えて持ち帰る**（#1720）。1 件でも queue できていれば
             // `PerformOperations()` は成功するので、ここで落とした項目を捨てると
             // 「コピーしたのに宛先に無い」が無言になる。`CopyItem` / `MoveItem` の失敗も同じ。
-            for src in &shell_srcs {
+            for item in &intended {
+                let src = &item.src;
+                let dst_item = match dst_items.get(&item.dest_dir) {
+                    Some(resolved) => Ok(resolved.clone()),
+                    None => {
+                        let wide = to_wide(item.dest_dir.as_os_str());
+                        SHCreateItemFromParsingName::<
+                            PCWSTR,
+                            Option<&windows::Win32::System::Com::IBindCtx>,
+                            IShellItem,
+                        >(PCWSTR(wide.as_ptr()), None)
+                        .inspect(|resolved| {
+                            dst_items.insert(item.dest_dir.clone(), resolved.clone());
+                        })
+                    }
+                };
+                // 転送先そのものを解決できないなら 1 件も運べない——`create_dir_all` の直後で
+                // あり、これが失敗するのは COM 側の異常。従来どおり即座に返す。
+                let dst_item = match dst_item {
+                    Ok(resolved) => resolved,
+                    Err(e) if item.dest_dir == dest => {
+                        return (Vec::new(), Err(AppError::Io(e.into())));
+                    }
+                    // マージ先（既存フォルダー）を解決できないのはその枝だけの問題なので、
+                    // 他の項目は運ぶ。
+                    Err(e) => {
+                        log::warn!(
+                            "マージ先を解決できないため飛ばす: {:?} ({e})",
+                            item.dest_dir
+                        );
+                        unresolved.push(src.clone());
+                        continue;
+                    }
+                };
                 let src_wide = to_wide(src.as_os_str());
                 let failure = match SHCreateItemFromParsingName::<
                     PCWSTR,
@@ -722,6 +832,10 @@ mod tests {
         IntendedItem {
             src_key: match_key(&src),
             dest_key: match_key(&intended_dest),
+            dest_dir: intended_dest
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
             src,
             intended_dest,
             pre_existed,
@@ -797,16 +911,24 @@ mod tests {
         assert!(!has(skip, FOFX_KEEPNEWERFILE));
     }
 
-    /// スキップは**シェルへ渡す前に**衝突するトップレベル項目を外す（#1448）。
+    /// スキップは**シェルへ渡す前に**衝突するファイルを外す（#1448）。
+    ///
+    /// 実在しないパスなので `is_plain_dir` は偽——「フォルダーでない衝突は落とす」枝を通る。
+    /// フォルダーのマージは実 FS が要るので `tests.rs` 側で測る。
     #[test]
     fn skipping_drops_only_the_colliding_items() {
         let items = vec![
             intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
             intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
         ];
-        let kept = skip_existing(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
+        let (kept, undeliverable) =
+            skip_existing(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
+        assert!(
+            undeliverable.is_empty(),
+            "方針どおり落とした項目を取りこぼしとして数えている"
+        );
     }
 
     /// スキップ以外の方針・既定・事前承認では 1 件も落とさない。
@@ -829,7 +951,7 @@ mod tests {
                 intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
             ];
             assert_eq!(
-                skip_existing(handling, items).len(),
+                skip_existing(handling, items).0.len(),
                 2,
                 "{handling:?} が項目を落としている"
             );

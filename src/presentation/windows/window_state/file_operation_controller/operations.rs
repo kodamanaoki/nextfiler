@@ -334,9 +334,9 @@ impl FileOperationController {
         // タグ追従（#1319）も同じ項目列から。出所のキーは投入時にしか導けない（完了通知が
         // 返すのは FS 境界パスで、そこから正規 URL は復元できない）。
         let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, src_listing);
-        // 転送の振る舞い（アクセス権 #1583 / フォルダーの更新日時 #1486）は投入の直前に設定から
-        // 解く。**借用を閉じてから**渡す——`with_job_manager_history` のクロージャの中で config を
-        // 読み直すと、同じ操作の途中で設定を読む場所が 2 つになる。
+        // 転送の振る舞い（アクセス権 #1583 / フォルダーの更新日時 #1486 / 無人モード #1448）は
+        // 投入の直前に設定から解く。**借用を閉じてから**渡す——`with_job_manager_history` の
+        // クロージャの中で config を読み直すと、同じ操作の途中で設定を読む場所が 2 つになる。
         let policy = super::transfer_policy(state);
         let job_id = Self::with_job_manager_history(
             state,
