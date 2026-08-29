@@ -61,36 +61,102 @@ enum ViewerBlocked {
     NotLocal,
 }
 
-/// `E`（`edit` 動詞で開く、#1886）を押したときに実際に何が起きるか。
+/// `E`（編集、#1886 / #1490）を押したときに実際に何が起きるか。
 ///
 /// [`ViewerAction`] と同じ理由でプロセス起動を伴わない判定部分を切り出してある（拒否条件は
 /// どれも「無反応にしない」ことが受け入れ条件なので、取りこぼしは実機でしか気付けない）。
-///
-/// `Launch` が FS を運ぶのは、**どの FS へ渡すかがこの判定そのもの**だから（#857 で
-/// `open_directly` が直したのと同じ点）。パスも一緒に運ぶのは、項目のロケーションと FS が
-/// 受け取る形が別物だから（#963 / #1318）。
 enum EditAction {
-    /// この FS へこのパスで edit 動詞を投げる。
-    Launch {
-        fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        path: std::path::PathBuf,
-    },
+    /// この計画どおりに起動する。
+    Launch(EditPlan),
     /// 開けない理由をトーストで知らせる。
     Warn(EditBlocked),
-    /// 対象そのものが無い（フォーカス行なし）。コマンドは無効化済みなので黙って戻る。
+    /// 対象そのものが無い（フォーカス行なし／選択が空）。コマンドは無効化済みなので黙って戻る。
     Nothing,
 }
 
-/// `edit` 動詞で開けない理由（#1886）。
+/// `E` の起動計画（#1490）。
+///
+/// 件数の関門（[`confirm_from`](Self::confirm_from)）を**計画に載せて**運ぶのは、閾値が
+/// config の値だから。副作用側で読み直すと `ConfigStore::load()` が 1 打鍵で 2 回ディスクを
+/// 読むうえ、判定と関門が別々の世代の設定を見うる。
+struct EditPlan {
+    /// どう起動するか。
+    method: EditLaunch,
+    /// 対象がこの件数**以上**なら起動前に確認する。`None` は確認しない（閾値 `0`）。
+    confirm_from: Option<usize>,
+}
+
+/// `E` の起動方法（#1490）。
+///
+/// [`Verb`](Self::Verb) が FS を運ぶのは、**どの FS へ渡すかがこの判定そのもの**だから（#857 で
+/// `open_directly` が直したのと同じ点）。パスも一緒に運ぶのは、項目のロケーションと FS が
+/// 受け取る形が別物だから（#963 / #1318）。
+enum EditLaunch {
+    /// 設定で明示指定されたエディター（`[editor] command`）。**外側の並びが起動の回数**で、
+    /// 内側がその 1 回に渡すパス——`"together"` は 1 回に全件、`"separate"` は 1 件ずつ N 回。
+    ///
+    /// FS を運ばないのは、この経路が OS のパスを外部プロセスへ直接渡すから。渡せることは
+    /// 判定側が `is_same_shell_backend` で確かめてある。
+    Editor {
+        command: String,
+        launches: Vec<Vec<std::path::PathBuf>>,
+    },
+    /// Windows の `edit` 動詞（明示指定なし、#1886）。`ShellExecuteW` は 1 回に 1 ファイル
+    /// しか受け取らないので、対象が複数なら 1 件ずつ投げる。
+    Verb {
+        targets: Vec<(
+            std::sync::Arc<dyn crate::domain::FileSystem>,
+            std::path::PathBuf,
+        )>,
+    },
+}
+
+impl EditPlan {
+    /// 開こうとしているファイルの件数。関門の判定と文言に使う。
+    ///
+    /// 数えるのは**ファイルの数**で、起こすプロセスの数ではない。`"together"` の 1 プロセス
+    /// でも 500 件を渡してしまえば事故であることに変わりはなく、利用者が確認したいのは
+    /// 「何件開くのか」だから。
+    fn target_count(&self) -> usize {
+        match &self.method {
+            EditLaunch::Editor { launches, .. } => launches.iter().map(Vec::len).sum(),
+            EditLaunch::Verb { targets } => targets.len(),
+        }
+    }
+
+    /// 起動前に確認ダイアログを出すべきか。
+    fn needs_confirm(&self) -> bool {
+        self.confirm_from
+            .is_some_and(|threshold| self.target_count() >= threshold)
+    }
+}
+
+/// `E`（編集）で開けない理由（#1886 / #1490）。
+///
+/// 複数選択では**1 件でも該当すれば全体を止める**（[`edit_action`](FileExecuteController::edit_action)）
+/// ので、ここに載るのは「その 1 件がなぜ開けないか」である。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum EditBlocked {
-    /// 対象がフォルダー（`..` を含む）。
+    /// 対象がフォルダー（`..` を含む）。複数選択ではフォルダーだけが落ちるので、これになるのは
+    /// **1 件も残らなかった**とき。
     IsDirectory,
     /// ごみ箱の中の項目（#1672）。素通しすると削除済みファイルがエディターで開く。
     InRecycleBin,
-    /// 置き場所の FS が OS シェルへパスを渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
+    /// 置き場所の FS が対象を外部へ渡せない（クラウド／接続型／アーカイブ／疑似 FS）。
     /// 検索結果（`search://`）は基底へ委譲されるのでここには落ちない（#1278）。
+    ///
+    /// **見る条件は開き方で変わる**（#1490）。`edit` 動詞は FS 自身が実行するので
+    /// 「OS シェルへパスを渡せるか」（`as_shell_actionable`）で足りるが、明示指定のエディターは
+    /// 外部プロセスへ OS のパスを直接渡すので「ローカル実体 FS か」（`is_same_shell_backend`）
+    /// まで見る。利用者へ返す文言（「編集で開けるのはローカルファイルだけです」）はどちらでも
+    /// 同じなので、理由は 1 つのままにしてある。
     NotShellActionable,
+    /// 明示指定のエディターへ渡すコマンドラインが `CreateProcessW` の上限を超える（#1490 の
+    /// PR レビュー P2）。`"together"` で長いパスを大量に選んだときに届く。
+    ///
+    /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者が取れる行動が
+    /// 違うから——選択を減らせば開ける。`edit` 動詞の経路には無い（1 件ずつ渡すため）。
+    CommandLineTooLong,
     /// 横断集約一覧の行から**出所 FS を解決できなかった**（サインアウト・未対応スキーム）。
     /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者に返す理由が
     /// 違うから——「ローカルファイルだけです」は解決できなかった行への案内にならない。
@@ -100,26 +166,24 @@ enum EditBlocked {
 pub struct FileExecuteController;
 
 impl FileExecuteController {
-    /// フォーカス中のファイルを Windows の **`edit` 動詞**で開く（`E`、#1886）。
+    /// ファイルをエディターで開く（`E`、#1886 / #1490）。
     ///
-    /// 対象は**アクティブペインのカーソル行 1 件**（`Scope::List`）。エディターの明示指定と
-    /// 複数選択は #1490 の提案で、ここでは扱わない。
+    /// 開き方は設定 `[editor] command` で決まる。指定があればそのアプリを起動し、無ければ
+    /// 従来どおり Windows の **`edit` 動詞**へ回す。対象は既定では**アクティブペインの
+    /// カーソル行 1 件**（`Scope::List`）で、`[editor] multiple` を設定した利用者だけが
+    /// チェック済みの複数選択に到達する。
     ///
-    /// 開けない 4 条件（フォルダー・ごみ箱・シェルへ渡せない FS・出所を解決できない行）と
+    /// 開けない 4 条件（フォルダー・ごみ箱・外部へ渡せない FS・出所を解決できない行）と
     /// 起動の失敗は、どれも通知で返す。兄弟の `V`
     /// （[`handle_view_file`](Self::handle_view_file)）と同じ理由で、無反応にすると
     /// 「キーが効いていない」のか「そういう仕様」なのか利用者に区別が付かない。
     pub fn handle_edit_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         match Self::edit_action(state, active_idx) {
-            EditAction::Launch { fs, path } => {
-                // 能力は `edit_action` が確かめてあるが、`Arc<dyn FileSystem>` からは
-                // 取り出し直すしかない（借用を跨いで持ち出せない）。取り出せなかったときに
-                // **黙って戻らない**——それは本 Issue で潰した無反応そのものである。
-                let result = match fs.as_shell_actionable() {
-                    Some(shell_fs) => shell_fs.edit(&path, Some(window.0 as isize)),
-                    None => Err(AppError::ExternalOpenUnavailable),
-                };
-                if let Err(error) = result {
+            EditAction::Launch(plan) => {
+                if plan.needs_confirm() && !Self::confirm_bulk_edit(state, window, &plan) {
+                    return;
+                }
+                if let Err(error) = Self::run_edit_plan(plan, window) {
                     Self::notify_error(state, window, &error);
                 }
             }
@@ -131,6 +195,12 @@ impl FileExecuteController {
                 }
                 EditBlocked::NotShellActionable => {
                     Self::show_warning(state, crate::fl!("toast-edit-local-only"));
+                }
+                // 文言を短く保つ。トーストの幅は固定（実測 480px @144dpi）で、超えた分は
+                // 省略記号で切られる——「登録場所へ誘導する 1 文」を足して肝心の助言が
+                // 読めなくなったのが #855 の失敗。
+                EditBlocked::CommandLineTooLong => {
+                    Self::show_warning(state, crate::fl!("toast-edit-too-long"));
                 }
                 // 文言も経路も `open_file_item` と共有する。同じ項目に `X` と `E` を押して
                 // 別のことを言われる状態を作らない。
@@ -145,6 +215,66 @@ impl FileExecuteController {
                 }
             },
             EditAction::Nothing => {}
+        }
+    }
+
+    /// 件数の関門（#1490 / #1371）。続行してよければ `true`。
+    ///
+    /// #1371 が単独では「越えられない閾値」だとして見送られたのは、複数選択を外部プロセスへ
+    /// 渡す経路が 1 つも無かったから。`[editor] multiple` でその経路が生まれるので、関門も
+    /// 同時に入れる。
+    fn confirm_bulk_edit(state: &mut WindowState, window: HWND, plan: &EditPlan) -> bool {
+        let dialog_service = state.services.dialog_service.clone();
+        let title = crate::fl!("confirm-edit-many-title");
+        let message = crate::fl!("confirm-edit-many-message", count = plan.target_count());
+        dialog_service.show_confirm_dialog(Some(window), &title, &message)
+    }
+
+    /// 計画どおりに起動する。**最初の失敗**を返す（成功なら `Ok`）。
+    ///
+    /// 途中で失敗しても残りの起動は続ける。1 件が開けなかったからといって、残りを開かない
+    /// 理由にはならない——利用者が求めたのは「この並びを開くこと」で、諦める判断は
+    /// こちらのものではない。返すのを最初の 1 件に絞るのは、トーストが 1 本しか出ないため
+    /// （N 件ぶん積むと画面が埋まり、最初の理由が読めなくなる）。
+    ///
+    /// `state` を取らないのは、ここが**通知の手前まで**を受け持つ純粋な起動部だから。
+    /// 判定（`edit_action`）と通知（`handle_edit_file`）の間に副作用を挟まない。
+    fn run_edit_plan(plan: EditPlan, window: HWND) -> Result<(), AppError> {
+        let mut first_error = None;
+        let mut record = |result: Result<(), AppError>| {
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        };
+
+        match plan.method {
+            EditLaunch::Editor { command, launches } => {
+                for paths in &launches {
+                    record(
+                        crate::infrastructure::external_app_launch::open_in_external_app(
+                            &command, paths,
+                        ),
+                    );
+                }
+            }
+            EditLaunch::Verb { targets } => {
+                for (fs, path) in &targets {
+                    // 能力は `edit_action` が確かめてあるが、`Arc<dyn FileSystem>` からは
+                    // 取り出し直すしかない（借用を跨いで持ち出せない）。取り出せなかったときに
+                    // **黙って戻らない**——それは #1886 で潰した無反応そのものである。
+                    record(match fs.as_shell_actionable() {
+                        Some(shell_fs) => shell_fs.edit(path, Some(window.0 as isize)),
+                        None => Err(AppError::ExternalOpenUnavailable),
+                    });
+                }
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -169,29 +299,154 @@ impl FileExecuteController {
     /// 判定順は「フォルダー → ごみ箱 → 出所の解決 → FS の能力」。フォルダーを先に見るのは、ごみ箱の
     /// フォルダー行に対して「ごみ箱の項目は開けません。先に元に戻してください。」と言うより
     /// 「編集で開けるのはファイルだけです」のほうが、利用者が次に取れる行動に直結するため。
+    ///
+    /// # 明示指定があると述語が変わる（#1490）
+    ///
+    /// `edit` 動詞は**FS 自身が実行する**ので、必要なのは `as_shell_actionable()` だけでよい。
+    /// 明示指定のエディターは**外部プロセスへ OS のパスを直接渡す**ので、そこまででは足りず
+    /// 「ローカル実体 FS か」（`is_same_shell_backend`）まで見る。`V` の
+    /// `FileOperationController::local_physical_source_ok` と
+    /// 同じ観点だが、あちらは**ペイン単位**（`pane.get_current_fs()`）で、横断集約一覧
+    /// （`pinned://` / `tag://`）の行ごとの解決を持たない。`E` は #1886 で `open_target` を
+    /// 通っているので、そこで解決した FS に掛けられる——より強い形になる。`V` を揃えるかは
+    /// #1384（ビューアーの外部アプリ振り分け）の領分。
+    ///
+    /// # 1 件でも通らなければ起動しない
+    ///
+    /// 複数選択の途中に開けない行が混ざっていたら、**1 件も起動しない**。部分的に開くと
+    /// 「押したのに一部だけ開いた」になり、どれが開かなかったかを返す手段が無い（トーストは
+    /// 1 本で、N 件の理由を運べない）。全部止めれば理由は 1 つに定まり、利用者はチェックを
+    /// 外して押し直せる。
     fn edit_action(state: &mut WindowState, pane_index: usize) -> EditAction {
-        let Some(item) = NavigationController::get_focused_item(state, pane_index) else {
-            return EditAction::Nothing;
+        use crate::domain::config::EditorMultiple;
+
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        let command = config.editor_command().map(str::to_string);
+        let mode = config.editor_multiple();
+        let confirm_from = match config.editor_confirm_threshold() {
+            0 => None,
+            threshold => Some(threshold),
         };
+
+        let items = Self::edit_targets(state, pane_index, mode);
+        if items.is_empty() {
+            return EditAction::Nothing;
+        }
         // `..` も `is_dir()` に含まれる（`Directory | ParentDir`）。書庫（`Archive`）は含まれず
-        // 従来どおり edit 動詞へ回る——中へ入るのは活性化側の役目で、`E` は「編集」である。
-        if item.file_type.is_dir() {
+        // 従来どおり開く対象になる——中へ入るのは活性化側の役目で、`E` は「編集」である。
+        //
+        // 複数選択ではフォルダーを**落として**先へ進む。フォルダーとファイルをまとめて
+        // チェックする状況（ビュー全体を選んだ等）は普通にあり、そこで 1 件も開かないのは
+        // 意図から遠い。落とした結果 0 件なら、1 件のときと同じ「ファイルだけ」を返す。
+        let files: Vec<_> = items
+            .into_iter()
+            .filter(|item| !item.file_type.is_dir())
+            .collect();
+        if files.is_empty() {
             return EditAction::Warn(EditBlocked::IsDirectory);
         }
         // ごみ箱の項目は開かない（#1672）。ここを塞がないと**削除済みファイルがエディターで
         // 開く**——行のパス `C:\$Recycle.Bin\{SID}\$R….txt` は実在するローカルパスなので、
         // `edit` 動詞は素直に成功してしまう。`open_file_item` と同じ述語を使い、`X` では
         // 止まるのに `E` では開ける、という食い違いを作らない。
-        if crate::domain::virtual_path::is_recycle_bin_internal_path(&item.path) {
+        if files
+            .iter()
+            .any(|item| crate::domain::virtual_path::is_recycle_bin_internal_path(&item.path))
+        {
             return EditAction::Warn(EditBlocked::InRecycleBin);
         }
-        let Some((fs, path)) = Self::open_target(state, pane_index, &item.path) else {
-            return EditAction::Warn(EditBlocked::Unresolvable);
-        };
-        if fs.as_shell_actionable().is_none() {
-            return EditAction::Warn(EditBlocked::NotShellActionable);
+
+        let mut targets = Vec::with_capacity(files.len());
+        for item in &files {
+            let Some(resolved) = Self::open_target(state, pane_index, &item.path) else {
+                return EditAction::Warn(EditBlocked::Unresolvable);
+            };
+            targets.push(resolved);
         }
-        EditAction::Launch { fs, path }
+
+        let method = match command {
+            Some(command) => {
+                if targets.iter().any(|(fs, _)| {
+                    !crate::domain::file_system::is_same_shell_backend(
+                        fs.as_ref(),
+                        state.services.file_system.as_ref(),
+                    )
+                }) {
+                    return EditAction::Warn(EditBlocked::NotShellActionable);
+                }
+                let paths: Vec<_> = targets.into_iter().map(|(_, path)| path).collect();
+                let launches: Vec<Vec<_>> = match mode {
+                    EditorMultiple::Together => vec![paths],
+                    _ => paths.into_iter().map(|path| vec![path]).collect(),
+                };
+                // `CreateProcessW` の長さ制限を**起動する前に**見る（PR #1902 レビュー P2）。
+                // 超えたまま渡すとプロセス生成そのものが失敗し、1 件も開かないうえに
+                // `ExternalOpenFailed` が前置きを差し込むので「登録したエディターが悪い」と
+                // 読める——原因の違う案内になる（実機で確認: 200 件の長いパスで
+                // 「外部アプリで開けませんでした（pwsh.exe …」だけが出た）。
+                //
+                // 関門（確認ダイアログ）より手前に置く。件数を確認させてから断るのは、
+                // 利用者に無駄な判断をさせることになる。
+                if launches.iter().any(|paths| {
+                    !crate::infrastructure::external_app_launch::fits_command_line(&command, paths)
+                }) {
+                    return EditAction::Warn(EditBlocked::CommandLineTooLong);
+                }
+                EditLaunch::Editor { command, launches }
+            }
+            // 明示指定が無ければ `edit` 動詞。**`mode` はここでは見ない**——`ShellExecuteW` は
+            // 1 回に 1 ファイルしか受け取らないので、`"together"` は自然に `"separate"` と
+            // 同じ 1 件ずつの並びになる。畳むのを config のアクセサ側でやらないのは、
+            // 設定パネルが利用者の選んだ値をそのまま出し入れする必要があるため（畳むと
+            // 明示指定を消して開き直しただけでコンボボックスの選択が黙って変わる）。
+            None => {
+                if targets
+                    .iter()
+                    .any(|(fs, _)| fs.as_shell_actionable().is_none())
+                {
+                    return EditAction::Warn(EditBlocked::NotShellActionable);
+                }
+                EditLaunch::Verb { targets }
+            }
+        };
+
+        EditAction::Launch(EditPlan {
+            method,
+            confirm_from,
+        })
+    }
+
+    /// `E` が開く対象の並び（#1490）。
+    ///
+    /// `Focused` はカーソル行 1 件で、#1886 までの挙動そのもの。それ以外は中央の
+    /// [`Pane::get_selected_file_items`](crate::presentation::components::Pane::get_selected_file_items)
+    /// を通す——チェックが無ければカーソル行 1 件へ落ち、`..` は除かれる。**対象の集め方を
+    /// ここで書き直さない**のは、`..` の除外を入口ごとに置いた頃に取りこぼしが入口の数だけ
+    /// 再発したから（#1274）。
+    fn edit_targets(
+        state: &WindowState,
+        pane_index: usize,
+        mode: crate::domain::config::EditorMultiple,
+    ) -> Vec<crate::domain::FileItem> {
+        use crate::domain::config::EditorMultiple;
+
+        if mode == EditorMultiple::Focused {
+            return NavigationController::get_focused_item(state, pane_index)
+                .into_iter()
+                .collect();
+        }
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .map(|pane| pane.get_selected_file_items())
+            .unwrap_or_default()
     }
 
     /// フォーカス中のファイルを、設定に登録した**閲覧専用アプリ**で開く（#855、`V`）。
@@ -215,9 +470,10 @@ impl FileExecuteController {
 
         match Self::viewer_action(state, active_idx) {
             ViewerAction::Launch { command, path } => {
-                if let Err(error) =
-                    crate::infrastructure::viewer_launch::open_in_viewer(&command, &path)
-                {
+                if let Err(error) = crate::infrastructure::external_app_launch::open_in_external_app(
+                    &command,
+                    std::slice::from_ref(&path),
+                ) {
                     Self::notify_error(state, window, &error);
                 }
             }
@@ -1971,7 +2227,7 @@ mod tests {
     /// 登録済みのビューアーと、フォーカス中のローカルファイルが揃えば起動する（#855）。
     ///
     /// 前置きは加工せずそのまま渡す（引数付きの登録を通すため）。対象は**フォーカス行**で、
-    /// コマンドラインの組み立ては `viewer_launch` 側の責務なのでここでは触らない。
+    /// コマンドラインの組み立ては `external_app_launch` 側の責務なのでここでは触らない。
     #[test]
     fn viewer_action_launches_for_a_focused_local_file() {
         let mut state = local_state();
@@ -2184,6 +2440,23 @@ mod tests {
         }
     }
 
+    /// `edit_action` が組んだ計画から「起動 1 回ぶんのパス群」の並びを取り出す。
+    ///
+    /// `edit` 動詞・明示指定のどちらの経路でも同じ形に落とすので、**開き方が切り替わったか**
+    /// （1 回に何件渡すか）と**どのパスを開くか**を 1 つの assert で見られる。
+    fn launches(state: &mut WindowState) -> Vec<Vec<PathBuf>> {
+        match FileExecuteController::edit_action(state, 0) {
+            EditAction::Launch(plan) => match plan.method {
+                EditLaunch::Editor { launches, .. } => launches,
+                EditLaunch::Verb { targets } => {
+                    targets.into_iter().map(|(_, path)| vec![path]).collect()
+                }
+            },
+            EditAction::Warn(reason) => panic!("起動すべき: {reason:?}"),
+            EditAction::Nothing => panic!("起動すべき: 対象なしと判定された"),
+        }
+    }
+
     /// `..` の行。`is_dir()` は `Directory | ParentDir` の両方を含む。
     fn parent_dir_item() -> crate::domain::FileItem {
         crate::domain::FileItem::new(
@@ -2238,11 +2511,7 @@ mod tests {
         let mut state = local_state();
         focus_item(&mut state, file_item("a.txt"));
 
-        match FileExecuteController::edit_action(&mut state, 0) {
-            EditAction::Launch { path, .. } => assert_eq!(path, PathBuf::from(r"C:\a.txt")),
-            EditAction::Warn(reason) => panic!("起動すべき: {reason:?}"),
-            EditAction::Nothing => panic!("起動すべき: 対象なしと判定された"),
-        }
+        assert_eq!(launches(&mut state), vec![vec![PathBuf::from(r"C:\a.txt")]]);
     }
 
     /// 開けない 3 条件は、どれも**理由の違う通知**になる（#1886 の受け入れ条件）。
@@ -2392,13 +2661,11 @@ mod tests {
         let mut state = search_state(local.clone(), local);
         focus_item(&mut state, found_item(r"C:\docs\deep\a.txt"));
 
-        match FileExecuteController::edit_action(&mut state, 0) {
-            EditAction::Launch { path, .. } => {
-                assert_eq!(path, PathBuf::from(r"C:\docs\deep\a.txt"))
-            }
-            EditAction::Warn(reason) => panic!("検索結果でも起動すべき: {reason:?}"),
-            EditAction::Nothing => panic!("検索結果でも起動すべき: 対象なしと判定された"),
-        }
+        assert_eq!(
+            launches(&mut state),
+            vec![vec![PathBuf::from(r"C:\docs\deep\a.txt")]],
+            "検索結果でも起動すべき"
+        );
     }
 
     /// 基底がクラウドの検索は従来どおり弾く（#1278 と同じ観点）。
@@ -2464,6 +2731,393 @@ mod tests {
             dialog.error_calls.lock().unwrap().len(),
             1,
             "失敗を握り潰してはいけない"
+        );
+    }
+
+    // ===== エディターの明示指定と複数選択（#1490）=====
+
+    /// `state` の `[editor]` を差し替える。`None` は「セクションごと無い」旧 config 相当。
+    fn set_editor(
+        state: &mut WindowState,
+        command: Option<&str>,
+        multiple: Option<&str>,
+        confirm_threshold: Option<i64>,
+    ) {
+        let config = crate::domain::config::AppConfig {
+            editor: Some(crate::domain::config::EditorConfig {
+                command: command.map(str::to_string),
+                multiple: multiple.map(str::to_string),
+                confirm_threshold,
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+    }
+
+    /// アクティブタブへ `MockListView` を差し込み、全件にチェックを付けたうえで
+    /// カーソルを先頭へ置く。
+    ///
+    /// カーソルも一緒に置くのは、**チェックを見ているのかカーソルを見ているのか**を
+    /// 区別できるようにするため。チェックが 2 件以上あるのにカーソル行 1 件しか出て
+    /// こなければ、それは `Focused` の経路である。
+    fn check_items(state: &mut WindowState, items: Vec<crate::domain::FileItem>) {
+        let mock = crate::tests::mocks::MockListView::new();
+        // `get_selected_file_items` はチェックを **`get_item_count()` の範囲で**走査する。
+        // 件数を入れ忘れると走査が 0 回で回り、チェックがあってもフォーカス行 1 件へ
+        // フォールバックする——複数選択のテストが全部「1 件」で緑になる形なので、
+        // モデルと件数は必ず一緒に入れる。
+        *mock.item_count.lock().unwrap() = items.len() as i32;
+        *mock.checked_indices.lock().unwrap() = (0..items.len() as i32).collect();
+        *mock.model_items.lock().unwrap() = items;
+        *mock.selected_index.lock().unwrap() = Some(0);
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+    }
+
+    /// `[editor]` を触っていない環境では、チェックが何件あってもカーソル行 1 件のまま。
+    ///
+    /// これが本 Issue の**既定の受け入れ条件**。`E` は #1886 まで一貫して 1 件だったので、
+    /// 既定を変えると設定を触っていない利用者の手元で挙動が黙って変わる。
+    #[test]
+    fn edit_action_still_opens_only_the_cursor_row_by_default() {
+        let mut state = local_state();
+        check_items(
+            &mut state,
+            vec![file_item("a.txt"), file_item("b.txt"), file_item("c.txt")],
+        );
+
+        assert_eq!(launches(&mut state), vec![vec![PathBuf::from(r"C:\a.txt")]]);
+    }
+
+    /// `multiple = "together"` ＋ 明示指定のエディターなら、**1 回の起動**へ全件を渡す。
+    #[test]
+    fn edit_action_passes_every_checked_file_in_one_launch_when_together() {
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe -n"), Some("together"), None);
+        check_items(&mut state, vec![file_item("a.txt"), file_item("b.txt")]);
+
+        assert_eq!(
+            launches(&mut state),
+            vec![vec![PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")]]
+        );
+    }
+
+    /// `multiple = "separate"` は 1 件につき 1 回起動する。
+    #[test]
+    fn edit_action_launches_once_per_file_when_separate() {
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe"), Some("separate"), None);
+        check_items(&mut state, vec![file_item("a.txt"), file_item("b.txt")]);
+
+        assert_eq!(
+            launches(&mut state),
+            vec![
+                vec![PathBuf::from(r"C:\a.txt")],
+                vec![PathBuf::from(r"C:\b.txt")]
+            ]
+        );
+    }
+
+    /// 明示指定が無ければ `"together"` は `"separate"` と同じ動作になる。
+    ///
+    /// `edit` 動詞（`ShellExecuteW`）は 1 回に 1 ファイルしか受け取らないので、まとめて渡す
+    /// 相手が居ない。**設定はそのまま保つ**（畳むのは起動の判定だけ）ので、エディターを
+    /// 指定し直せば `"together"` がそのまま効く。
+    #[test]
+    fn together_falls_back_to_one_launch_per_file_without_an_explicit_editor() {
+        let mut state = local_state();
+        set_editor(&mut state, None, Some("together"), None);
+        check_items(&mut state, vec![file_item("a.txt"), file_item("b.txt")]);
+
+        assert_eq!(
+            launches(&mut state),
+            vec![
+                vec![PathBuf::from(r"C:\a.txt")],
+                vec![PathBuf::from(r"C:\b.txt")]
+            ]
+        );
+    }
+
+    /// 明示指定があるときは `edit` 動詞へ回さない（＝FS の `edit` を呼ばない）。
+    ///
+    /// `launches` は両経路を同じ形へ畳んでしまうので、**どちらを通ったか**はここで別に見る。
+    /// 畳んだ形だけを見ていると、明示指定を無視して従来どおり関連付けで開く実装でも緑になる。
+    #[test]
+    fn an_explicit_editor_bypasses_the_edit_verb() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        set_editor(&mut state, Some("code.exe"), None, None);
+        focus_item(&mut state, file_item("a.txt"));
+
+        match FileExecuteController::edit_action(&mut state, 0) {
+            EditAction::Launch(plan) => assert!(
+                matches!(plan.method, EditLaunch::Editor { .. }),
+                "明示指定があるなら edit 動詞ではなくエディターを起動すべき"
+            ),
+            other => panic!("起動すべき: {:?}", refusal_of(other)),
+        }
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Edit(_))),
+            "判定の段階では FS を呼ばない: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// `EditAction` を（テストの `panic!` 文言のために）拒否理由へ落とす。
+    fn refusal_of(action: EditAction) -> Option<EditBlocked> {
+        match action {
+            EditAction::Warn(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// 複数選択にフォルダーが混ざっていたら、フォルダーだけ落として残りを開く。
+    ///
+    /// ビュー全体を選んでから `E` を押す使い方は普通にあり、そこで 1 件も開かないのは
+    /// 意図から遠い。ごみ箱や非ローカルと違って、フォルダーが混ざっていること自体は
+    /// **利用者の誤りではない**。
+    #[test]
+    fn folders_are_dropped_from_a_multi_selection_instead_of_blocking_it() {
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe"), Some("together"), None);
+        check_items(
+            &mut state,
+            vec![file_item("a.txt"), dir_item("sub"), file_item("b.txt")],
+        );
+
+        assert_eq!(
+            launches(&mut state),
+            vec![vec![PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")]]
+        );
+    }
+
+    /// フォルダーしか選ばれていなければ、1 件のときと同じ「ファイルだけ」を返す。
+    #[test]
+    fn a_selection_of_only_folders_warns_that_edit_takes_files() {
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe"), Some("together"), None);
+        check_items(&mut state, vec![dir_item("sub"), dir_item("other")]);
+
+        assert_eq!(refusal(&mut state), Some(EditBlocked::IsDirectory));
+    }
+
+    /// 開けない行が 1 件でも混ざっていたら、**1 件も起動しない**。
+    ///
+    /// 部分的に開くと「押したのに一部だけ開いた」になり、どれが開かなかったかを返す手段が
+    /// 無い（トーストは 1 本で、N 件の理由を運べない）。全部止めれば理由は 1 つに定まる。
+    /// ここでごみ箱の行を混ぜるのは、**素通しすると削除済みファイルが実際に開く**からで、
+    /// 取りこぼしがそのまま実害になる唯一の条件だから（#1672）。
+    #[test]
+    fn one_blocked_row_stops_the_whole_multi_selection() {
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe"), Some("together"), None);
+        check_items(
+            &mut state,
+            vec![file_item("a.txt"), recycle_bin_item(), file_item("b.txt")],
+        );
+
+        assert_eq!(refusal(&mut state), Some(EditBlocked::InRecycleBin));
+    }
+
+    /// 明示指定のエディターは「ローカル実体 FS か」まで見る（#1490）。
+    ///
+    /// `edit` 動詞は**FS 自身が実行する**ので `as_shell_actionable()` で足りるが、こちらは
+    /// 外部プロセスへ OS のパスを直接渡すので、シェル名前空間の項目のように「シェルへは
+    /// 渡せるがファイルシステムパスとは限らない」ものを通してはいけない。
+    ///
+    /// 述語を `as_shell_actionable().is_none()`（＝`edit` 動詞側の判定）へ**戻す変異で
+    /// 実際に落ちる**ことを確認してある——ペインの FS は `shell_actionable` なので、
+    /// 弱い述語では通ってしまう。
+    #[test]
+    fn an_explicit_editor_requires_a_local_physical_filesystem() {
+        // ペインはシェル能力を持つが、アプリのローカル FS とは別物（＝シェル名前空間相当）。
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let app_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs);
+        state.services.file_system = app_fs;
+        set_editor(&mut state, Some("code.exe"), None, None);
+        focus_item(&mut state, file_item("a.txt"));
+
+        assert_eq!(refusal(&mut state), Some(EditBlocked::NotShellActionable));
+    }
+
+    /// 件数の関門は「対象がこの件数**以上**」で発火する（#1490 / #1371）。
+    ///
+    /// 境界の 1 件下では出ないことまで見る。`>=` を `>` に取り違えても、閾値ちょうどでしか
+    /// 差が出ない。
+    #[test]
+    fn the_confirmation_fires_at_the_threshold_not_above_it() {
+        // (説明, 閾値, 対象件数, 確認するか)
+        let cases: [(&str, Option<i64>, usize, bool); 5] = [
+            ("閾値ちょうどで出る", Some(3), 3, true),
+            ("閾値を超えても出る", Some(3), 4, true),
+            ("閾値の 1 件下では出ない", Some(3), 2, false),
+            ("0 は確認しない", Some(0), 50, false),
+            ("既定（10 件）に満たなければ出ない", None, 9, false),
+        ];
+
+        for (desc, threshold, count, expected) in cases {
+            let mut state = local_state();
+            set_editor(&mut state, Some("code.exe"), Some("separate"), threshold);
+            check_items(
+                &mut state,
+                (0..count)
+                    .map(|i| file_item(&format!("f{i}.txt")))
+                    .collect(),
+            );
+
+            let needs = match FileExecuteController::edit_action(&mut state, 0) {
+                EditAction::Launch(plan) => {
+                    assert_eq!(plan.target_count(), count, "{desc}: 対象件数");
+                    plan.needs_confirm()
+                }
+                other => panic!("{desc}: 起動すべき: {:?}", refusal_of(other)),
+            };
+            assert_eq!(needs, expected, "{desc}");
+        }
+    }
+
+    /// 確認で「いいえ」を選んだら**1 件も開かない**（#1490 / #1371）。
+    ///
+    /// 経路は `edit` 動詞側で見る——モックの FS が呼び出しを記録するので、実際にプロセスを
+    /// 起こさずに「起動したか」を観測できる。関門を通したあとで別の理由で止まっていないかは、
+    /// 「はい」の側の件数で裏を取る。
+    #[test]
+    fn declining_the_confirmation_launches_nothing() {
+        for (answer, expected) in [(false, 0), (true, 3)] {
+            let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+            let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+            set_editor(&mut state, None, Some("separate"), Some(3));
+            check_items(
+                &mut state,
+                vec![file_item("a.txt"), file_item("b.txt"), file_item("c.txt")],
+            );
+            dialog.confirm_results.lock().unwrap().push_back(answer);
+
+            FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+
+            let edits = pane_fs
+                .get_calls()
+                .iter()
+                .filter(|c| matches!(c, CallLog::Edit(_)))
+                .count();
+            assert_eq!(edits, expected, "確認の答えが {answer} のときの起動回数");
+        }
+    }
+
+    /// `CreateProcessW` の長さ制限を超える並びは、**起動を試みずに**専用の理由で断る
+    /// （PR #1902 レビュー P2）。
+    ///
+    /// 実機で確認した壊れ方は「1 件も開かないうえ、トーストが『外部アプリで開けませんでした
+    /// （pwsh.exe …』——つまり**登録したエディターが悪い**と読める案内」だった。長さが原因だと
+    /// 分かる術が利用者に無い。
+    ///
+    /// **対照は「同じ件数で短いパス」**にする。件数を減らして通ることを見ても、落ちた原因が
+    /// 件数なのか長さなのか区別が付かない——実機でもこの対照で初めて長さだと確定した。
+    #[test]
+    fn a_command_line_over_the_limit_is_refused_before_launching() {
+        use crate::infrastructure::external_app_launch::MAX_COMMAND_LINE;
+
+        let command = "code.exe";
+        // 1 本で上限の 1/4 ほどを占める長さにして、4 本で確実に超えるようにする。
+        let long = "x".repeat(MAX_COMMAND_LINE / 4);
+        let long_items: Vec<_> = (0..4)
+            .map(|i| {
+                crate::domain::FileItem::new(
+                    format!("{i}{long}.txt"),
+                    PathBuf::from(format!(r"C:\{i}{long}.txt")),
+                    crate::domain::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+
+        let mut state = local_state();
+        set_editor(&mut state, Some(command), Some("together"), None);
+        check_items(&mut state, long_items.clone());
+        assert_eq!(refusal(&mut state), Some(EditBlocked::CommandLineTooLong));
+
+        // 対照: 件数も操作も同じで、パスだけが短ければ通る。
+        let mut state = local_state();
+        set_editor(&mut state, Some(command), Some("together"), None);
+        check_items(
+            &mut state,
+            vec![
+                file_item("a.txt"),
+                file_item("b.txt"),
+                file_item("c.txt"),
+                file_item("d.txt"),
+            ],
+        );
+        assert_eq!(launches(&mut state).len(), 1, "短ければ 1 回で開ける");
+    }
+
+    /// 長さの検査は**起動 1 回ぶんごと**に効くので、`"separate"` なら同じ並びでも通る
+    /// （PR #1902 レビュー P2）。
+    ///
+    /// 合計で見る実装だと、1 件ずつ開けば収まる並びまで断ってしまう。利用者への助言
+    /// （「選択を減らす」「1 件ずつ開く」）が成立する根拠がこれ。
+    #[test]
+    fn the_limit_applies_per_launch_not_to_the_whole_selection() {
+        use crate::infrastructure::external_app_launch::MAX_COMMAND_LINE;
+
+        let long = "x".repeat(MAX_COMMAND_LINE / 4);
+        let items: Vec<_> = (0..4)
+            .map(|i| {
+                crate::domain::FileItem::new(
+                    format!("{i}{long}.txt"),
+                    PathBuf::from(format!(r"C:\{i}{long}.txt")),
+                    crate::domain::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe"), Some("separate"), None);
+        check_items(&mut state, items);
+
+        assert_eq!(
+            launches(&mut state).len(),
+            4,
+            "1 件ずつなら 1 回ぶんは収まるので開ける"
+        );
+    }
+
+    /// 1 件が失敗しても残りは開き、通知は 1 本だけ出す（#1490）。
+    ///
+    /// 諦める判断はこちらのものではない——利用者が求めたのは「この並びを開くこと」である。
+    /// 一方でトーストを N 本積むと画面が埋まり、最初の理由が読めなくなる。
+    #[test]
+    fn a_failure_partway_through_does_not_stop_the_rest() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let (mut state, dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        pane_fs.set_error(PathBuf::from(r"C:\a.txt"), "no association".to_string());
+        set_editor(&mut state, None, Some("separate"), Some(0));
+        check_items(
+            &mut state,
+            vec![file_item("a.txt"), file_item("b.txt"), file_item("c.txt")],
+        );
+
+        FileExecuteController::handle_edit_file(&mut state, 0, null_window());
+
+        assert!(
+            pane_fs
+                .get_calls()
+                .contains(&CallLog::Edit(PathBuf::from(r"C:\c.txt"))),
+            "先頭が失敗しても残りは開くべき: {:?}",
+            pane_fs.get_calls()
+        );
+        assert_eq!(
+            dialog.error_calls.lock().unwrap().len(),
+            1,
+            "通知は 1 本にまとめるべき"
         );
     }
 }

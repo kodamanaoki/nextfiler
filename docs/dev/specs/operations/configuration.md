@@ -44,6 +44,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `last_extract_skip_single_root` | `Option<bool>` | 展開コマンドで前回チェックが入っていたか（「中身が単一のフォルダーなら、その階層を作らない」）。次回の初期値に使う。未設定は偽＝従来どおり階層を作る。設定ダイアログには出さず、展開を実行して値が変わったときだけ更新される。**剥がせる書庫かどうかの判定は展開側が持つ**ので、ここに入るのは利用者の意思だけである。詳細は [展開コマンド](commands.md#展開) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
+| `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.20](#120-エディターeditor) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録。詳細は [1.6](#16-ビューアーviewer) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
@@ -377,7 +378,7 @@ command = '"C:\Program Files\Notepad++\notepad++.exe" -multiInst'
 - 起動しない場合（未登録・フォルダー・非ローカル）は無反応にせずトーストで理由を知らせる。
   詳細は [コマンド仕様の「閲覧」](commands.md#閲覧)。
 
-実装: `src/infrastructure/viewer_launch.rs`（コマンドラインの組み立てと起動）・
+実装: `src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。エディターと共有）・
 `src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
 `src/presentation/dialogs/settings_dialog/category/panel_viewer.rs`（設定 UI）。
 
@@ -969,6 +970,59 @@ startup_folder = "D:\\work"
 書庫の解釈）・`src/presentation/windows/window_state/initialization.rs`（ペインの構築）・
 `src/presentation/dialogs/settings_dialog/category/panel_startup.rs`。
 
+### 1.20 エディター（editor）
+
+`E` キーで開くエディターの明示指定と、チェックで複数選択しているときの扱い（#1490）。
+セクションごと無い旧 config は「明示指定なし・カーソル行 1 件」＝ #1886 までの挙動になる。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `command` | `Option<String>` | エディターを起動するコマンドラインの**前置き**。未設定・空白のみは「明示指定なし」で、`E` は Windows の `edit` 動詞へ回る |
+| `multiple` | `Option<String>` | 複数選択時の動作。`"focused"`（既定）/ `"together"` / `"separate"`。未知の文字列は既定へ倒す |
+| `confirm_threshold` | `Option<i64>` | 対象がこの件数**以上**なら起動前に確認する。未設定は既定 10 件、`0` は確認しない。読み出し時に 0〜100000 へクランプする |
+
+```toml
+[editor]
+command = '"C:\Program Files\Microsoft VS Code\Code.exe" -n'
+multiple = "together"
+confirm_threshold = 10
+```
+
+- `command` の書き方は[ビューアー](#16-ビューアーviewer)と**まったく同じ規約**である——値は
+  前置きで、起動時にそのまま先頭へ置き、末尾へ引用符で囲んだ対象パスを足す。したがって
+  引数付きの登録がそのまま通り、前置き側の引用は利用者の責任になる。組み立ても起動も
+  `src/infrastructure/external_app_launch.rs` の 1 か所を共有しており、「`V` では動く書き方が
+  `E` では動かない」が起きないようにしてある。拡張子別の振り分け（#1358 / #1384）も同じ
+  規約に乗る予定。
+- `multiple` の既定が `"focused"`（＝現状維持）なのは、`E` が #1886 まで一貫してカーソル行
+  1 件だったから。既定を変えると**設定を触っていない環境の挙動が黙って変わる**。
+- **`"together"` は `command` の指定があって初めて成立する。** `edit` 動詞（`ShellExecuteW`）は
+  1 回に 1 ファイルしか受け取らないので、指定が無ければ `"separate"` と同じ動作になる。
+  ただし**畳むのは起動の判定だけ**で、config の値はそのまま保つ——ここで畳むと、明示指定を
+  消して設定ダイアログを開き直しただけでコンボボックスの選択が別の値へ変わってしまう。
+- `confirm_threshold` が数えるのは**ファイルの件数**で、起こすプロセスの数ではない。
+  `"together"` の 1 プロセスでも 500 件を渡してしまえば事故であることに変わりはない。
+  既定 10 件は他ファイラーの実績（As/R 16 件、One Commander 3.108.0 は 10 件）の低いほうへ
+  寄せてある——出過ぎる確認は `0` で消せるが、出なかった 30 プロセスは後から閉じるしかない。
+- 型が `i64` なのは、負値や桁違いの値を書かれても**このキーだけを**クランプで吸収するため。
+  狭い型にすると範囲外の 1 行で `AppConfig` 全体のデシリアライズが失敗し、`ConfigRepository::load`
+  が設定をまるごと既定へ戻してしまう（`panes.inactive_opacity` と同じ理由）。
+- 設定ダイアログで入力欄を空にすると `command = ""` として保存される（キーごと消すと旧値が
+  残ってしまうため）。空文字列・空白のみは `AppConfig::editor_command()` が未指定へ畳む。
+- `"together"` で選びすぎると `CreateProcessW` のコマンドライン上限（終端 NUL を含めて
+  32,767 文字）に当たる。**起動を試みる前に**専用の文言で断る——超えたまま渡すとプロセス生成
+  そのものが失敗し、1 件も開かないうえに「外部アプリで開けませんでした（…）」という
+  **登録したエディターが悪いように読める**案内になる。判定は起動 1 回ぶんごとなので、
+  `"separate"` なら同じ選択でも開ける。`confirm_threshold` は件数を確認するだけで長さは見ない。
+- 起動しない場合（フォルダー・ごみ箱・外部へ渡せない FS・出所を解決できない行・コマンドラインが
+  長すぎる）と起動の失敗は、無反応にせずトーストで理由を知らせる。判定の詳細は
+  [コマンド仕様の「編集」](commands.md#編集)。
+
+実装: `src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。ビューアーと
+共有）・`src/presentation/windows/window_state/file_execute_controller.rs`（対象・拒否条件・
+件数の関門）・`src/presentation/dialogs/settings_dialog/category/panel_editor.rs`（設定 UI）・
+`src/presentation/dialogs/settings_dialog/category/executable_prefix.rs`（「参照…」と引用の共通部）。
+
 ---
 
 ## 2. 永続化フォーマット
@@ -1192,7 +1246,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 19 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 20 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -1202,20 +1256,21 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   ├── 表示 (idx=2)
   ├── 起動 (idx=3)
   ├── ファイル操作 (idx=4)
-  ├── ビューアー (idx=5)
-  ├── ユーザーコマンド (idx=6)
-  ├── 自動更新 (idx=7)
-  ├── アイコン (idx=8)
-  └── migemo (idx=9)
-外観 (idx=10)
-  ├── テーマ (idx=11)
-  └── フォント (idx=12)
-登録フォルダー (idx=13)
-クラウド (idx=14)
-  ├── 全般 (idx=15)
-  ├── Google Drive (idx=16)
-  └── Box (idx=17)
-書き出しと読み込み (idx=18)
+  ├── エディター (idx=5)
+  ├── ビューアー (idx=6)
+  ├── ユーザーコマンド (idx=7)
+  ├── 自動更新 (idx=8)
+  ├── アイコン (idx=9)
+  └── migemo (idx=10)
+外観 (idx=11)
+  ├── テーマ (idx=12)
+  └── フォント (idx=13)
+登録フォルダー (idx=14)
+クラウド (idx=15)
+  ├── 全般 (idx=16)
+  ├── Google Drive (idx=17)
+  └── Box (idx=18)
+書き出しと読み込み (idx=19)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -1281,20 +1336,21 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 表示 (2) | `panel_display.rs` | チェックボックス 5 種（2 画面分割 / ツリービュー / ツールバー / ステータスバー / 非アクティブペインの減光）＋ ラジオボタン 2 種（新規タブで開く場所: 現在のフォルダー / ホーム）＋ チェックボックス 4 種（同じフォルダーのタブがあれば切り替える / 連番を数値として比較 / 即時フィルター中の「上へ」でまず解除 / 余白のダブルクリックで親フォルダーへ） | `window.is_dual_pane` / `window.show_tree_view` / `window.show_toolbar` / `window.show_status_bar` / `panes.dim_inactive` / `window.new_tab_location` / `window.new_tab_find_existing` / `sort.natural` / `filter.clear_on_go_up` / `navigation.blank_double_click_go_up` |
 | 起動 (3) | `panel_startup.rs` | ラジオボタン 3 種（起動時に開く場所: 前回のセッションを復元する / 指定したフォルダーを開く / ホームを開く）＋ フォルダーエディット + 「参照...」ボタン（固定フォルダーを選んでいる間だけ有効） | `window.startup_location` / `window.startup_folder` |
 | ファイル操作 (4) | `panel_file_operations.rs` | 説明ラベル + コピー / 複製先のアクセス権のコンボボックス（運び先フォルダーから継承する / コピー元のアクセス権を保持する）+ 移動先のアクセス権のコンボボックス（移動元のアクセス権を保持する / 移動先フォルダーから継承し直す）+ 「コピー・移動でフォルダーの更新日時を保持する」チェックボックス | `file_operations.copy_acl` / `file_operations.move_acl` / `file_operations.preserve_dir_timestamps` |
-| ビューアー (5) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
-| ユーザーコマンド (6) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| 自動更新 (7) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
-| アイコン (8) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (9) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (10) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (11) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (12) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (13) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (14) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (15) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (16) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (17) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (18) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| エディター (5) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
+| ビューアー (6) | `panel_viewer.rs` | コマンドエディット + 「参照…」ボタン | `viewer.command` |
+| ユーザーコマンド (7) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| 自動更新 (8) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| アイコン (9) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (10) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (11) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (12) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (13) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (14) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (15) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (16) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (17) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (18) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (19) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >

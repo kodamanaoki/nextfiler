@@ -553,11 +553,11 @@ fn browse_executable(parent: HWND) -> Option<String> {
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 
     // `SetFileTypes` は文字列を借用するだけなので、`Show` を抜けるまで生存させる。
-    let exe_label: Vec<u16> = crate::fl!("settings-viewer-browse-filter-exe")
+    let exe_label: Vec<u16> = crate::fl!("settings-executable-browse-filter-exe")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let all_label: Vec<u16> = crate::fl!("settings-viewer-browse-filter-all")
+    let all_label: Vec<u16> = crate::fl!("settings-executable-browse-filter-all")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
