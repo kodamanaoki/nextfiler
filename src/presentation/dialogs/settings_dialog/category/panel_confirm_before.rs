@@ -27,6 +27,7 @@ use crate::domain::config::AppConfig as Config;
 use crate::domain::confirm_policy::{ConfirmableOp, ConfirmationPolicy, UnmarkedAction};
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
@@ -77,29 +78,32 @@ fn unmarked_label(action: UnmarkedAction) -> String {
     }
 }
 
-// 行送りは 96dpi 換算で 20px（他のパネルと同じ見積もり）。パネル領域の高さは 446px
-// （`layout::BUTTON_AREA_TOP`）で、下端 12px を余白に残すため**中身は 434px まで**。
+// 折り返すラベルの高さは [`LABEL_LINE_H`]（96dpi で 20px）の整数倍で取る。**取り足りないと
+// 溢れた行が枠の下へ静かに切れる**ので、行数は `label_heights_fit_both_languages` が ja / en
+// 両方で縛る（#1384 の測定器。#1448 は ja だけ見て en の最後の 1 語を落とした）。
 //
-// 説明は 3 行ぶん。幅 460 は全角およそ 30 文字。
-const DESC: (i32, i32, i32, i32) = (16, 12, 460, 60);
-/// チェックボックス 1 個の高さと行送り（96dpi）。ラベルは 1 行で収まる長さにしてある。
-const CHECK_HEIGHT: i32 = 20;
+// パネル領域の高さは 446px（`layout::BUTTON_AREA_TOP`）で、下端 12px を余白に残すため
+// **中身は 434px まで**。`every_control_fits_inside_the_panel` が縛る。
+//
+// [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
+/// 説明は 2 行ぶん（ja / en とも 1 行だが、**余裕 0 行では文言 1 語で切れる**）。
+const DESC: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
+/// チェックボックス 1 個の高さと行送り（96dpi）。ラベルは 1 行で収まる長さにしてある
+/// （折り返すと 4 つ並べた意味が消える）。
+const CHECK_HEIGHT: i32 = LABEL_LINE_H;
 const CHECK_PITCH: i32 = 22;
-const CHECK_FIRST_Y: i32 = 84;
+const CHECK_FIRST_Y: i32 = 64;
 const CHECK_X: i32 = 16;
 const CHECK_WIDTH: i32 = 460;
-// チェック群の補足。**4 行ぶん**——幅 442 は全角およそ 27 文字で、削除の既定がオンである
-// ことと、ごみ箱の中の恒久削除には効かないことを書くので ja でも 3 行になる。
-// en はそれより長い（#1448 は ja だけ見て en の 1 行を切った）。
-const CHECKS_DESC: (i32, i32, i32, i32) = (34, 176, 442, 80);
-// **2 行ぶん取る**（#1448 と同じ理由）。en の文言はこのパネルで最長になりうるので、
-// 1 行ちょうどに収まっても余裕 0px なら 2 行ぶん確保する。
-const UNMARKED_LABEL: (i32, i32, i32, i32) = (16, 264, 460, 40);
-// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
-const UNMARKED_COMBO: (i32, i32, i32, i32) = (16, 308, 460, 200);
-// 説明はコンボの**閉じた**高さぶんを空けた下。**5 行ぶん**。STATIC は余った高さを描かないが、
-// 足りない行は黙って切るので、実機（144DPI / Yu Gothic UI）で ja / en 両方を測って決める。
-const UNMARKED_DESC: (i32, i32, i32, i32) = (16, 336, 460, 96);
+/// チェック群の補足は 4 行ぶん（ja は 3 行・en は 4 行）。左端をチェックボックスの文字位置へ
+/// 寄せるぶん幅が狭い。
+const CHECKS_DESC: (i32, i32, i32, i32) = (34, 158, 442, LABEL_LINE_H * 4);
+/// 見出しは 2 行ぶん（ja / en とも 1 行だが、[`DESC`] と同じ理由で余裕を取る）。
+const UNMARKED_LABEL: (i32, i32, i32, i32) = (16, 246, 460, LABEL_LINE_H * 2);
+/// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+const UNMARKED_COMBO: (i32, i32, i32, i32) = (16, 290, 460, 200);
+/// 説明はコンボの**閉じた**高さぶんを空けた下。5 行ぶん（ja は 4 行・en は 5 行）。
+const UNMARKED_DESC: (i32, i32, i32, i32) = (16, 318, 460, LABEL_LINE_H * 5);
 
 /// チェックボックスの id（種別の並び順）。
 fn check_id(index: usize) -> i32 {
@@ -352,6 +356,13 @@ mod tests {
     use super::*;
     use crate::domain::config::ConfirmationsConfig;
 
+    /// チェックボックスの四角と文字の間隔（96dpi 相当）。**文字が入る実効幅はこのぶん狭い**
+    /// ので、行数の見積もりからは差し引く。矩形の幅をそのまま渡すと、1 行に収まると
+    /// 見積もったラベルが実機で 2 行になる。
+    const CHECKBOX_GLYPH_W: i32 = 20;
+    /// 閉じたコンボのドロップダウン矢印ぶん。理由は [`CHECKBOX_GLYPH_W`] と同じ。
+    const COMBO_ARROW_W: i32 = 24;
+
     /// 保存した綴りを読み戻すと、同じ選択肢の index に戻る。並び順と保存値を別々に書くと、
     /// 選択肢を 1 つ挟んだ瞬間に別の動作が保存される。
     #[test]
@@ -443,6 +454,96 @@ mod tests {
                 previous.1 + previous.3 <= current.1,
                 "{index} 行目が前の行に重なっている"
             );
+        }
+    }
+
+    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる（#1384 の測定器）。
+    ///
+    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
+    /// **#1448 は ja だけ見て en の最後の 1 行を落とした**。必要な行数は言語で違うので、
+    /// 片方だけ測っても意味がない。文言を伸ばしたときにここで落ちる。
+    ///
+    /// チェックボックスは 1 行前提なので、四角のぶん狭い実効幅で測る。
+    #[test]
+    fn label_heights_fit_both_languages() {
+        use crate::presentation::dialogs::layout_constants::{
+            estimated_label_rows, ftl_message, reserved_label_rows,
+        };
+
+        // (i18n キー, 幅, 高さ, 説明)
+        let mut labels = vec![
+            (
+                "settings-confirm-before-description",
+                DESC.2,
+                DESC.3,
+                "説明",
+            ),
+            (
+                "settings-confirm-before-checks-description",
+                CHECKS_DESC.2,
+                CHECKS_DESC.3,
+                "チェック群の補足",
+            ),
+            (
+                "settings-confirm-before-unmarked-label",
+                UNMARKED_LABEL.2,
+                UNMARKED_LABEL.3,
+                "マーク無しの見出し",
+            ),
+            (
+                "settings-confirm-before-unmarked-description",
+                UNMARKED_DESC.2,
+                UNMARKED_DESC.3,
+                "マーク無しの説明",
+            ),
+        ];
+        // チェックボックスのラベルは 1 行で収まる長さにしてある（並べる意味が消えるので
+        // 折り返させない）。四角と文字の間隔を差し引いた実効幅で測る。
+        for key in [
+            "settings-confirm-before-copy",
+            "settings-confirm-before-move",
+            "settings-confirm-before-delete",
+            "settings-confirm-before-delete-permanent",
+        ] {
+            labels.push((
+                key,
+                CHECK_WIDTH - CHECKBOX_GLYPH_W,
+                CHECK_HEIGHT,
+                "チェック",
+            ));
+        }
+
+        for locale in ["ja", "en"] {
+            for (key, width, height, what) in &labels {
+                let text = ftl_message(locale, key);
+                let needed = estimated_label_rows(&text, *width);
+                let reserved = reserved_label_rows(*height);
+                assert!(
+                    needed <= reserved,
+                    "{locale} の{what}（{key}）が {needed} 行必要なのに {reserved} 行しか\
+                     取っていない: {text}"
+                );
+            }
+        }
+    }
+
+    /// コンボの選択肢も 1 行に収まる。閉じたコンボは折り返さず、はみ出した分は「…」ではなく
+    /// **単に見えない**（横に切れる）。
+    #[test]
+    fn combo_choices_fit_on_one_line() {
+        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+
+        for locale in ["ja", "en"] {
+            for key in [
+                "settings-confirm-before-unmarked-operate",
+                "settings-confirm-before-unmarked-mark",
+                "settings-confirm-before-unmarked-nothing",
+            ] {
+                let text = ftl_message(locale, key);
+                // ドロップダウンの矢印ぶんを差し引いた実効幅。
+                let rows = estimated_label_rows(&text, UNMARKED_COMBO.2 - COMBO_ARROW_W);
+                assert_eq!(rows, 1, "{locale} の {key} が 1 行に収まらない: {text}");
+            }
         }
     }
 

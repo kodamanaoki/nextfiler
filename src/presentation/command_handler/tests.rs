@@ -3148,6 +3148,13 @@ fn turning_on_the_copy_confirmation_asks_and_a_refusal_submits_nothing() {
         setup.state.ui.processing_tasks_count, 0,
         "断ったのに転送を投入した"
     );
+    // **ラベルも降ろす。** `current_op_label` を消費するのは `with_job_manager_history` の
+    // `take()` だけなので、断って抜けると残留し、次に投入されたラベルを持たないジョブ
+    // （新規フォルダー・新規ファイル）の進捗が「コピー」と名乗る。
+    assert_eq!(
+        setup.state.ui.current_op_label, None,
+        "断ったのに操作ラベルが残っている"
+    );
 }
 
 /// 転送の確認は**対象と宛先を名乗る**（#1484）。

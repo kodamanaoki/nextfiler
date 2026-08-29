@@ -334,6 +334,13 @@ impl FileOperationController {
         // 断られたら `None`。呼び出し側は「投入できなかった」と同じ扱いになる（クリップボード
         // 貼り付け #873 の move 申告も JobId を得られないので何も申告しない）。
         if !Self::confirm_transfer(state, window, is_move, &sources, &dest) {
+            // **ラベルも降ろす。** `current_op_label` を消費するのは
+            // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
+            // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
+            // **ラベルを立てたあとに初めて置かれた早期 return** なので、降ろさないと残留し、
+            // 次に投入されたラベルを持たないジョブ（新規フォルダー・新規ファイル）の進捗が
+            // 「コピー」と名乗る。
+            state.ui.current_op_label = None;
             return None;
         }
         let target_dir = dest.fs_boundary_path();

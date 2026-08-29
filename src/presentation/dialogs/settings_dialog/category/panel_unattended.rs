@@ -302,6 +302,53 @@ mod tests {
         );
     }
 
+    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる（#1384 の測定器）。
+    ///
+    /// このパネルの高さは #1448 が**実機で 2 度切ってから**決めた値（ラベルの余裕 0px と、
+    /// en だけ 8 行必要なのに 7 行しか取っていなかった説明）。式で縛っておかないと、文言を
+    /// 1 文足した次の回に同じ形で戻る——`ja は 6 行で収まるので日本語だけ見ていると
+    /// 気付けない`。
+    #[test]
+    fn label_heights_fit_both_languages() {
+        use crate::presentation::dialogs::layout_constants::{
+            estimated_label_rows, ftl_message, reserved_label_rows,
+        };
+
+        let labels = [
+            (
+                "settings-confirm-automation-description",
+                DESC.2,
+                DESC.3,
+                "説明",
+            ),
+            (
+                "settings-confirm-automation-unattended-label",
+                UNATTENDED_LABEL.2,
+                UNATTENDED_LABEL.3,
+                "無人モードの見出し",
+            ),
+            (
+                "settings-confirm-automation-unattended-description",
+                UNATTENDED_DESC.2,
+                UNATTENDED_DESC.3,
+                "無人モードの説明",
+            ),
+        ];
+
+        for locale in ["ja", "en"] {
+            for (key, width, height, what) in labels {
+                let text = ftl_message(locale, key);
+                let needed = estimated_label_rows(&text, width);
+                let reserved = reserved_label_rows(height);
+                assert!(
+                    needed <= reserved,
+                    "{locale} の{what}（{key}）が {needed} 行必要なのに {reserved} 行しか\
+                     取っていない: {text}"
+                );
+            }
+        }
+    }
+
     /// 表示名は選択肢ごとに違う。同じ文言が 2 つ並ぶと、利用者はどちらを選んだか分からない
     /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
     #[test]

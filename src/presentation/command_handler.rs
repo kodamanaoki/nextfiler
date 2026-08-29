@@ -54,9 +54,13 @@ pub const MARK_CONSUMING_COMMANDS: &[usize] = &[
     menu::IDM_TRANSFER_REGISTERED_COPY,
     menu::IDM_TRANSFER_REGISTERED_MOVE,
     menu::IDM_DIR_NEW_WITH_SELECTION,
-    // 削除
+    // 削除・復元
     menu::IDM_EDIT_DELETE,
     menu::IDM_EDIT_DELETE_PERMANENT,
+    // ごみ箱からの復元はマーク集合を元の場所へ**戻す**（`handle_restore_items` が
+    // `get_selected_paths` を読む）。「すべて復元」と「ごみ箱を空にする」はマークを見ないので
+    // 載せない——対象が選択ではなくごみ箱の中身全部で、「マークが無い」が意味を持たない。
+    menu::IDM_EDIT_RESTORE,
     // クリップボードへ載せる
     menu::IDM_CLIPBOARD_COPY,
     menu::IDM_CLIPBOARD_CUT,
