@@ -408,6 +408,10 @@ pub struct AppConfig {
     /// （Windows の既定のまま＝**現行挙動**）として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_operations: Option<FileOperationsConfig>,
+    /// 操作確認ポリシー（#1484）。セクションごと無い旧 config は既定
+    /// （削除だけ確認し、マークが無ければカーソル行を対象にする＝**現行挙動**）として扱う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<ConfirmationsConfig>,
     /// ディレクトリ監視（自動更新）のチューニング（#1375）。セクションごと無い旧 config は
     /// 既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,6 +581,16 @@ impl AppConfig {
                 .as_ref()
                 .and_then(|c| c.unattended.as_deref()),
         )
+    }
+
+    /// 操作確認ポリシー（#1484）。**セクションごと無い設定ファイルは全部既定＝現行挙動**。
+    ///
+    /// 解き方は [`ConfirmationPolicy::from_config`] が単独で持ち、ここには書かない
+    /// （`unattended_policy` と同じ規約——**読む場所はこの 1 か所**）。
+    ///
+    /// [`ConfirmationPolicy::from_config`]: crate::domain::confirm_policy::ConfirmationPolicy::from_config
+    pub fn confirmation_policy(&self) -> crate::domain::confirm_policy::ConfirmationPolicy {
+        crate::domain::confirm_policy::ConfirmationPolicy::from_config(self)
     }
 
     /// タスクバーのジャンプリストに「最近」カテゴリを載せるか（#799）。**未設定は有効**
@@ -1724,6 +1738,52 @@ pub struct NavigationConfig {
     /// 場所が変わるのは現行の操作感を変える方向なので、オプトインにしてある。
     #[serde(default)]
     pub blank_double_click_go_up: Option<bool>,
+}
+
+/// 操作確認ポリシー（#1484）。`[confirmations]` セクション。
+///
+/// 「操作前に確認を出すか」を種別ごとに持ち、あわせて「マークが無いまま操作を起こしたときに
+/// 何をするか」を持つ。**どちらも「どこで手を止めるか」の設定**で、#1448 の無人モード
+/// （確認を減らす方向）と同じ設定パネルにまとめてある——増やす設定と減らす設定が別々の
+/// 場所にあると、利用者はどちらか一方しか見つけられない。
+///
+/// `[file_operations]`（#1583 / #1486 / #1448）と分けてあるのは、あちらが「運ぶときに何を
+/// 保つか」の設定だから。同じ転送の話でも読む場面が違う。
+///
+/// **`None`（未設定）はすべて現行挙動**。既定値そのものは
+/// [`ConfirmableOp::default_enabled`](crate::domain::confirm_policy::ConfirmableOp::default_enabled)
+/// と [`UnmarkedAction::from_config_str`](crate::domain::confirm_policy::UnmarkedAction::from_config_str)
+/// が単独で持ち、ここには書かない——設定パネルの初期値と config の既定が同じ 1 か所から
+/// 決まらないと、既定を変えたときに片方だけ残る。
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfirmationsConfig {
+    /// コピーを始める前に確認するか。`None`/未設定は**無効**（既定オフ＝現行挙動）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_copy: Option<bool>,
+    /// 移動を始める前に確認するか。`None`/未設定は**無効**（既定オフ＝現行挙動）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_move: Option<bool>,
+    /// ごみ箱へ送る削除の前に確認するか。`None`/未設定は**有効**（既定オン＝現行挙動）。
+    ///
+    /// **ここだけ既定が逆向き**なのは、削除の確認がもともと常に出ているから。オフにすると
+    /// 確認が消えるので、これは「確認を減らす」側のトグルになる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_delete: Option<bool>,
+    /// 恒久削除（#862）の前に確認するか。`None`/未設定は**有効**（既定オン＝現行挙動）。
+    ///
+    /// 通常削除と分けてあるのは、Files の「常時 / 完全削除のみ / 確認なし」の 3 通りを
+    /// 2 つのトグルの組み合わせで表せるようにするため。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_permanent_delete: Option<bool>,
+    /// マークが 1 件も無いまま操作を起こしたときの既定動作。
+    /// `"operate"`（既定・現行挙動＝カーソル行を対象にする）/ `"mark"` / `"nothing"`。
+    ///
+    /// 綴りの解釈は
+    /// [`UnmarkedAction::from_config_str`](crate::domain::confirm_policy::UnmarkedAction::from_config_str)
+    /// が 1 か所で持ち、未知の綴りも現行挙動へ落ちる——誤記が「操作キーが効かない」に
+    /// 化けない側へ倒す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmarked_action: Option<String>,
 }
 
 /// コピー / 移動の振る舞い（#1583 / #1486）。`[file_operations]` セクション。
@@ -4548,6 +4608,48 @@ nonexistent-group = "#FFFFFF"
             loaded.unattended_policy(),
             Some(UnattendedPolicy::KeepNewer)
         );
+    }
+
+    /// 操作確認ポリシー（#1484）は TOML を往復し、`AppConfig` の窓口が方針まで解く。
+    ///
+    /// **保存した綴りがそのまま読み戻ることを見る**——`[confirmations]` は真偽値と文字列が
+    /// 混ざるので、フィールド名の写し間違いは「保存はできるが読めない」（＝次の起動で既定へ
+    /// 戻る）という形でしか現れない。
+    #[test]
+    fn the_confirmation_policy_round_trips_through_toml() {
+        use crate::domain::confirm_policy::{ConfirmableOp, UnmarkedAction};
+
+        let config = AppConfig {
+            confirmations: Some(ConfirmationsConfig {
+                before_copy: Some(true),
+                before_move: Some(true),
+                before_delete: Some(false),
+                before_permanent_delete: Some(true),
+                unmarked_action: Some(UnmarkedAction::Mark.as_config_str().to_string()),
+            }),
+            ..Default::default()
+        };
+        let policy = roundtrip(config).confirmation_policy();
+        assert!(policy.before(ConfirmableOp::Copy));
+        assert!(policy.before(ConfirmableOp::Move));
+        assert!(!policy.before(ConfirmableOp::Delete));
+        assert!(policy.before(ConfirmableOp::PermanentDelete));
+        assert_eq!(policy.unmarked, UnmarkedAction::Mark);
+    }
+
+    /// **セクションの無い設定は現行挙動**（#1484）。削除だけ確認し、マークが無ければ
+    /// カーソル行を対象にする。旧 config を開いた利用者の操作が黙って変わらないこと。
+    #[test]
+    fn an_absent_confirmations_section_is_the_current_behaviour() {
+        use crate::domain::confirm_policy::{ConfirmableOp, ConfirmationPolicy, UnmarkedAction};
+
+        let loaded = roundtrip(AppConfig::default());
+        assert!(loaded.confirmations.is_none(), "空のセクションを書き出した");
+        let policy = loaded.confirmation_policy();
+        assert_eq!(policy, ConfirmationPolicy::default());
+        assert!(!policy.before(ConfirmableOp::Copy));
+        assert!(policy.before(ConfirmableOp::Delete));
+        assert_eq!(policy.unmarked, UnmarkedAction::Operate);
     }
 
     /// **セクションの無い設定・`"off"`・打ち間違いは「確認する」**（#1448）。

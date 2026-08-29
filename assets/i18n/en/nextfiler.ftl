@@ -214,6 +214,14 @@ error-root-not-transferable = Drives and cloud service roots cannot be copied or
 error-root-not-deletable = Drives and cloud service roots cannot be deleted
 error-source-fs-unavailable = Could not open the source location. Check the connection or sign-in state
 
+# Confirmation shown before a copy / move runs (#1484). Off by default; only appears when turned on.
+confirm-transfer-copy-title = Confirm copy
+confirm-transfer-move-title = Confirm move
+confirm-transfer-copy-one = Copy "{ $name }" to "{ $dest }"?
+confirm-transfer-move-one = Move "{ $name }" to "{ $dest }"?
+confirm-transfer-copy = Copy { $count } item(s) to "{ $dest }"?
+confirm-transfer-move = Move { $count } item(s) to "{ $dest }"?
+
 # Command palette (#42) command display names
 cmd-file-open = Open
 cmd-file-properties = Change Attributes
@@ -1226,7 +1234,20 @@ settings-file-operations-move-acl-reinherit = Inherit from the destination folde
 settings-file-operations-preserve-dir-timestamps = Keep folder modified dates when copying and moving
 settings-file-operations-preserve-dir-timestamps-description = Sets the modified date of each transferred folder back to the source folder's. When off, it becomes the time the contents were written. If you merge into a folder that already exists, that folder's own modified date takes the source's date too. Cloud and remote locations follow this only where they support changing dates.
 dialog-settings-category-confirm-automation = Confirmations
-settings-confirm-automation-description = Chooses how far NextFiler goes before stopping to ask. The default is the current behaviour: it asks every time it meets an item with the same name.
+dialog-settings-category-confirm-before = Before acting
+dialog-settings-category-confirm-unattended = Unattended
+settings-confirm-before-description = Chooses which kinds of operation stop and ask before they start.
+settings-confirm-before-copy = Ask before a copy starts
+settings-confirm-before-move = Ask before a move starts
+settings-confirm-before-delete = Ask before deleting to the Recycle Bin
+settings-confirm-before-delete-permanent = Ask before deleting permanently (no Recycle Bin)
+settings-confirm-before-checks-description = The two delete options are on by default; turning one off makes that delete run without asking. The copy and move confirmations also appear for drag and drop and for paste, not just for the keys and menus. Undo's restore transfer never asks. Deleting items that are already in the Recycle Bin, and emptying it, are confirmed by Windows itself, so this setting cannot turn those off.
+settings-confirm-before-unmarked-label = When an operation key is pressed with nothing marked
+settings-confirm-before-unmarked-operate = Act on the item under the cursor (default)
+settings-confirm-before-unmarked-mark = Mark the item under the cursor (do not act)
+settings-confirm-before-unmarked-nothing = Do nothing
+settings-confirm-before-unmarked-description = This applies to operations that act on the marked items, such as copy, move, delete, compress and extract. With "Mark the item under the cursor", the first press marks it and a second press runs the operation. Commands that look only at the single item under the cursor, such as open, edit and info, and anything done from the tree on the left, are unchanged whatever you pick here.
+settings-confirm-automation-description = Chooses whether to ask when an item with the same name is met. The default is the current behaviour: it asks every time.
 settings-confirm-automation-unattended-label = Unattended mode (what to do when an item has the same name)
 settings-confirm-automation-unattended-off = Ask (default)
 settings-confirm-automation-unattended-overwrite = Overwrite without asking

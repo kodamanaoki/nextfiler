@@ -1,10 +1,14 @@
-//! 「一般 > 確認と自動化」パネル（#1448）。確認をどれだけ出すかをまとめて置く場所。
+//! 「一般 > 確認と自動化 > 無人モード」パネル（#1448）。
 //!
-//! 今あるのは無人モード——コピー / 移動で同名の項目に当たったときの既定動作を先に決めて
-//! おき、確認ダイアログを出さずに流す。「ファイル操作」パネルと分けてあるのは、あちらが
-//! 「運ぶときに何を保つか」（アクセス権・フォルダーの更新日時）の設定で、こちらは
-//! 「どこで手を止めるか」だから。**操作前確認のトグル（#1484）はここへ積む**——確認を
-//! 減らす設定と増やす設定が別の場所にあると、利用者はどちらか一方しか見つけられない。
+//! コピー / 移動で同名の項目に当たったときの既定動作を先に決めておき、確認ダイアログを
+//! 出さずに流す。「ファイル操作」パネルと分けてあるのは、あちらが「運ぶときに何を保つか」
+//! （アクセス権・フォルダーの更新日時）の設定で、こちらは「どこで手を止めるか」だから。
+//!
+//! **「確認と自動化」は枝**で、その下に確認を**増やす**側
+//! （[`panel_confirm_before`](super::panel_confirm_before), #1484）と**減らす**側（ここ）が
+//! 並ぶ。1 枚に収めなかったのは高さが足りなかったからで（パネル領域は 96dpi 換算で 446px、
+//! 無人モードだけで 378px を使う）、**同じ枝の下に並べる**ことで #1448 の「増やす設定と
+//! 減らす設定が別の場所にあると、利用者はどちらか一方しか見つけられない」は保っている。
 //!
 //! 選択肢は並び順ではなく [`UnattendedPolicy`] が単一ソースで、表示名は型そのものから
 //! `match` で引き、保存値は `as_config_str` が書く（「ファイル操作」パネルと同じ規約。
@@ -90,8 +94,8 @@ const ALL_IDS: [i32; 4] = [
     ID_CONFIRM_UNATTENDED_DESC,
 ];
 
-/// 確認と自動化カテゴリのパネル。
-pub struct ConfirmAutomationPanel {
+/// 無人モードカテゴリのパネル。
+pub struct UnattendedPanel {
     container: HWND,
     unattended: HWND,
 }
@@ -103,7 +107,7 @@ fn unattended_index(value: Option<&str>) -> usize {
     CHOICES.iter().position(|c| *c == resolved).unwrap_or(0)
 }
 
-/// 確認と自動化パネルのコントロールを生成する。
+/// 無人モードパネルのコントロールを生成する。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -182,13 +186,13 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    Ok(Box::new(ConfirmAutomationPanel {
+    Ok(Box::new(UnattendedPanel {
         container: parent,
         unattended,
     }))
 }
 
-impl SettingsPanel for ConfirmAutomationPanel {
+impl SettingsPanel for UnattendedPanel {
     fn container(&self) -> HWND {
         self.container
     }

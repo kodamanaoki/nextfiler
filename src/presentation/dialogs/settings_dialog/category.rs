@@ -36,7 +36,7 @@ pub(crate) mod executable_prefix;
 pub mod panel_bookmark;
 pub mod panel_box;
 pub mod panel_cloud;
-pub mod panel_confirm_automation;
+pub mod panel_confirm_before;
 pub mod panel_display;
 pub mod panel_editor;
 pub mod panel_file_operations;
@@ -48,6 +48,7 @@ pub mod panel_migemo;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
 pub mod panel_theme;
+pub mod panel_unattended;
 pub mod panel_user_commands;
 pub mod panel_viewer;
 pub mod panel_watch;
@@ -137,15 +138,38 @@ pub const CATEGORIES: &[CategorySpec] = &[
             panel_file_operations::create(hwnd, font, dpi, deps.config)
         }),
     },
-    // 確認と自動化（#1448）。確認をどこで出す / 出さないか。「ファイル操作」の隣に置くのは、
-    // あちらが「運ぶときに何を保つか」で、こちらが「どこで手を止めるか」だから——同じ転送の
-    // 話でも探しに行く場所が違う。操作前確認のトグル（#1484）もここへ積む。
+    // 確認と自動化（#1448 / #1484）。確認をどこで出す / 出さないか。「ファイル操作」の隣に
+    // 置くのは、あちらが「運ぶときに何を保つか」で、こちらが「どこで手を止めるか」だから
+    // ——同じ転送の話でも探しに行く場所が違う。
+    //
+    // **枝にしてあるのは高さが足りないから**。パネル領域は 96dpi 換算で 446px で、無人モード
+    // だけで 378px を使う（en の説明が 8 行要る, #1448）。確認を増やす側（#1484）は
+    // チェックボックス 4 個とコンボ 1 個で 250px 前後になり、1 枚には収まらない。
+    // **同じ枝の下に並べる**ことで #1448 の「増やす設定と減らす設定が別の場所にあると、
+    // 利用者はどちらか一方しか見つけられない」は保っている。
     CategorySpec {
         id: "confirm-automation",
         i18n_key: "dialog-settings-category-confirm-automation",
         parent: Some("general"),
+        make_panel: None,
+    },
+    // 操作前の確認（#1484）。確認を**増やす**側。無人モードより前に置くのは、既定のまま
+    // （確認する）の利用者がまず見るのがこちらだから。
+    CategorySpec {
+        id: "confirm-before",
+        i18n_key: "dialog-settings-category-confirm-before",
+        parent: Some("confirm-automation"),
         make_panel: Some(|hwnd, font, dpi, deps| {
-            panel_confirm_automation::create(hwnd, font, dpi, deps.config)
+            panel_confirm_before::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // 無人モード（#1448）。確認を**減らす**側。
+    CategorySpec {
+        id: "confirm-unattended",
+        i18n_key: "dialog-settings-category-confirm-unattended",
+        parent: Some("confirm-automation"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_unattended::create(hwnd, font, dpi, deps.config)
         }),
     },
     // エディター（#1490）・ビューアー（#855）・ユーザーコマンド（#867）はどれも「一般」の子。

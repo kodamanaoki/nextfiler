@@ -212,6 +212,14 @@ error-root-not-transferable = ドライブやクラウドサービスのルー�
 error-root-not-deletable = ドライブやクラウドサービスのルートは削除できません
 error-source-fs-unavailable = 転送元の場所を開けませんでした。接続やサインインの状態を確認してください
 
+# コピー / 移動の実行前確認（#1484）。既定では出ず、設定で有効にしたときだけ出る。
+confirm-transfer-copy-title = コピーの確認
+confirm-transfer-move-title = 移動の確認
+confirm-transfer-copy-one = 「{ $name }」を「{ $dest }」へコピーします。よろしいですか？
+confirm-transfer-move-one = 「{ $name }」を「{ $dest }」へ移動します。よろしいですか？
+confirm-transfer-copy = { $count } 件を「{ $dest }」へコピーします。よろしいですか？
+confirm-transfer-move = { $count } 件を「{ $dest }」へ移動します。よろしいですか？
+
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
 cmd-file-properties = 属性の変更
@@ -1217,7 +1225,20 @@ settings-file-operations-move-acl-reinherit = 移動先フォルダーから継�
 settings-file-operations-preserve-dir-timestamps = コピー・移動でフォルダーの更新日時を保持する
 settings-file-operations-preserve-dir-timestamps-description = 運んだフォルダーの更新日時を、コピー元・移動元と同じ日時に戻します。オフのときは中身を書き込んだ時刻になります。既にあるフォルダーへ混ぜて運んだ場合は、そのフォルダー自身の更新日時も出所の日時になります。クラウドや接続先では、日時の変更に対応している場合だけ反映されます。
 dialog-settings-category-confirm-automation = 確認と自動化
-settings-confirm-automation-description = 操作の途中でどこまで確認を出すかを選びます。既定はこれまでどおり、同じ名前の項目に当たるたびに確認します。
+dialog-settings-category-confirm-before = 操作前の確認
+dialog-settings-category-confirm-unattended = 無人モード
+settings-confirm-before-description = 操作を始める前に確認を出すかを、操作の種類ごとに選びます。
+settings-confirm-before-copy = コピーを始める前に確認する
+settings-confirm-before-move = 移動を始める前に確認する
+settings-confirm-before-delete = 削除（ごみ箱へ送る）の前に確認する
+settings-confirm-before-delete-permanent = 恒久削除（ごみ箱を経由しない）の前に確認する
+settings-confirm-before-checks-description = 削除の 2 つは既定でオンです。オフにすると確認なしで消えます。コピーと移動の確認は、キー操作・メニューのほか、ドラッグ＆ドロップと貼り付けにも出ます。取り消し（元に戻す）の戻し転送には出ません。ごみ箱の中の項目を消すときと、ごみ箱を空にするときの確認は Windows が出すもので、この設定では消せません。
+settings-confirm-before-unmarked-label = マークが 1 つも無いまま操作キーを押したとき
+settings-confirm-before-unmarked-operate = カーソル位置の項目を対象にする（既定）
+settings-confirm-before-unmarked-mark = カーソル位置の項目をマークする（操作はしない）
+settings-confirm-before-unmarked-nothing = 何もしない
+settings-confirm-before-unmarked-description = コピー・移動・削除・圧縮・展開など、マークした項目を対象にする操作に効きます。「マークする」を選ぶと、1 回目でマークが付き、もう一度押すと実行されます。開く・編集・情報の表示のようにカーソル位置の 1 件だけを見る操作と、左のツリーで行う操作は、この設定にかかわらずこれまでどおりです。
+settings-confirm-automation-description = 同じ名前の項目に当たったときに確認するかを選びます。既定はこれまでどおり、当たるたびに確認します。
 settings-confirm-automation-unattended-label = 無人モード（同じ名前の項目に当たったときの既定動作）
 settings-confirm-automation-unattended-off = 確認する（既定）
 settings-confirm-automation-unattended-overwrite = 確認せずに上書きする

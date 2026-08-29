@@ -3,6 +3,7 @@ use super::context::OperationContext;
 use crate::application::batch_rename::{BatchRenameUndo, RenamedEntry};
 use crate::application::job_manager::{DuplicateNameResolveRequest, file_op};
 use crate::domain::archive_format::{ArchiveFormat, CompressOptions};
+use crate::domain::confirm_policy::ConfirmableOp;
 use crate::domain::drop_target::{
     DropEligibility, all_same_filesystem, evaluate_drop, is_redundant_transfer,
 };
@@ -321,6 +322,20 @@ impl FileOperationController {
         undo_src_dir: Option<PathBuf>,
         src_listing: Option<VirtualPath>,
     ) -> Option<crate::application::job_manager::JobId> {
+        // 操作前の確認（#1484）。**転送の合流点はここ 1 つ**——メニュー / キーのコピー・移動、
+        // 内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの転送、選択を新しい
+        // フォルダーへ移す（#1412）が全部ここへ来る。入口ごとに置くと、入口を足すたびに
+        // 取りこぼしが再発する（#1672 と同じ型）。
+        //
+        // **Undo の戻し転送はここを通らない**（`UndoController` が `request_*` を直に呼ぶ）ので、
+        // この設定で取り消しが止まることはない——#1448 が無人モードを戻し転送に効かせないのと
+        // 同じ理由で、取り消しは利用者が既に一度答えた操作の巻き戻しにあたる。
+        //
+        // 断られたら `None`。呼び出し側は「投入できなかった」と同じ扱いになる（クリップボード
+        // 貼り付け #873 の move 申告も JobId を得られないので何も申告しない）。
+        if !Self::confirm_transfer(state, window, is_move, &sources, &dest) {
+            return None;
+        }
         let target_dir = dest.fs_boundary_path();
         // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
         let pending =
@@ -365,6 +380,67 @@ impl FileOperationController {
             UndoController::register_tag_follow(state, id, plan);
         }
         job_id
+    }
+
+    /// 転送を始める前に確認する（#1484）。`false` なら転送しない。
+    ///
+    /// 設定が off（既定＝現行挙動）なら**ダイアログを組まずに真**を返す。件数と宛先を組み立てる
+    /// のは出すと決まってから——設定を使っていない利用者に、転送のたびに文字列の組み立てを
+    /// 負わせない。
+    ///
+    /// 1 件のときだけ名前を出すのは削除の確認（[`Self::delete_paths_inner`]）と同じ作法。
+    /// 「1 件を…へコピーします」では、何を運ぼうとしているのかが分からない。
+    ///
+    /// 宛先は `address_bar_path()`（人が読む形）。`fs_boundary_path()` は FS へ渡す形で、
+    /// ID ベースのクラウドでは裸の ID になり利用者には読めない。
+    fn confirm_transfer(
+        state: &WindowState,
+        window: HWND,
+        is_move: bool,
+        sources: &[TransferSource],
+        dest: &VirtualPath,
+    ) -> bool {
+        if !state.confirmation_policy().before_transfer(is_move) {
+            return true;
+        }
+        let dest_label = dest.address_bar_path();
+        let (title, message) = if is_move {
+            (
+                crate::fl!("confirm-transfer-move-title"),
+                match sources {
+                    [only] => crate::fl!(
+                        "confirm-transfer-move-one",
+                        name = only.name.as_str(),
+                        dest = dest_label.as_str()
+                    ),
+                    many => crate::fl!(
+                        "confirm-transfer-move",
+                        count = many.len().to_string(),
+                        dest = dest_label.as_str()
+                    ),
+                },
+            )
+        } else {
+            (
+                crate::fl!("confirm-transfer-copy-title"),
+                match sources {
+                    [only] => crate::fl!(
+                        "confirm-transfer-copy-one",
+                        name = only.name.as_str(),
+                        dest = dest_label.as_str()
+                    ),
+                    many => crate::fl!(
+                        "confirm-transfer-copy",
+                        count = many.len().to_string(),
+                        dest = dest_label.as_str()
+                    ),
+                },
+            )
+        };
+        state
+            .services
+            .dialog_service
+            .show_confirm_dialog(Some(window), &title, &message)
     }
 
     /// 転送のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
@@ -1421,8 +1497,26 @@ impl FileOperationController {
 
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
+        // 確認を出すかは設定で決まる（#1484）。**既定は通常削除・恒久削除とも出す＝現行挙動**で、
+        // ここは確認を**減らす**側のトグルになる（コピー / 移動は逆で、既定 off から増やす）。
+        //
+        // 判定は `permanent` を倒したあと——恒久削除を保証できない FS が混ざれば上で通常削除へ
+        // 倒れているので、実際に行う削除の種別で引く。倒す前に引くと、通常削除として実行される
+        // 操作に恒久削除側のトグルが効いてしまう。
+        //
+        // **ごみ箱の中の恒久削除（#1600）とごみ箱を空にする（#1326）はこの経路を通らない**。
+        // どちらもシェルの `delete` verb / `SHEmptyRecycleBin` が自前の確認を出し、
+        // `CMIC_MASK_FLAG_NO_UI` を立てても抑止できない（実測, #1765）ので、設定で消すことも
+        // できない。
+        let op = if permanent {
+            ConfirmableOp::PermanentDelete
+        } else {
+            ConfirmableOp::Delete
+        };
         // 恒久削除は取り消せないため、通常削除とは文言の異なる確認ダイアログを出す（#862）。
-        if !dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent) {
+        if state.confirmation_policy().before(op)
+            && !dialog_service.show_delete_confirm_dialog(window, &names, h_font, permanent)
+        {
             LayoutController::restore_focus(state);
             return;
         }

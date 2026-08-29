@@ -153,6 +153,11 @@ type ExtractDialogResult = (String, bool);
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
+    /// 汎用の確認ダイアログへ渡された `(タイトル, 本文)` の記録（#1484）。
+    /// 「出したかどうか」を戻り値の積み残しではなく呼び出し列で観測する
+    /// （[`rename_calls`](Self::rename_calls) と同じ理由——既定 `false` を返すモックでは
+    /// 「呼ばれて拒否された」と「呼ばれなかった」が結果から区別できない）。
+    pub confirm_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub rename_results: Arc<Mutex<VecDeque<Option<String>>>>,
     /// 単一リネームダイアログに渡された現在名の記録（#1274 の `..` 除外の検証用）。
     /// 「開いたかどうか」を戻り値の積み残しではなく呼び出し列で観測する。
@@ -244,6 +249,7 @@ impl MockDialogService {
         Self {
             error_calls: Arc::new(Mutex::new(Vec::new())),
             confirm_results: Arc::new(Mutex::new(VecDeque::new())),
+            confirm_calls: Arc::new(Mutex::new(Vec::new())),
             rename_results: Arc::new(Mutex::new(VecDeque::new())),
             rename_calls: Arc::new(Mutex::new(Vec::new())),
             delete_confirm_results: Arc::new(Mutex::new(VecDeque::new())),
@@ -444,6 +450,10 @@ impl DialogService for MockDialogService {
     }
 
     fn show_confirm_dialog(&self, _parent: Option<HWND>, _title: &str, _message: &str) -> bool {
+        self.confirm_calls
+            .lock()
+            .unwrap()
+            .push((_title.to_string(), _message.to_string()));
         self.confirm_results
             .lock()
             .unwrap()

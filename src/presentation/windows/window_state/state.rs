@@ -554,4 +554,23 @@ impl WindowState {
             self.ui.layout_state.show_status_bar,
         )
     }
+
+    /// 操作確認ポリシー（#1484）を設定から解く。
+    ///
+    /// **読む場所はここ 1 か所**。操作を起こす直前に解くので（`transfer_policy` と同じ規約）、
+    /// 設定ダイアログで変えた直後の 1 回目から効く。
+    ///
+    /// **打鍵のたびに走るホットパスからは呼ばない**——`StatusUiController::command_context` は
+    /// 選択が動くたびに組み直されるので、ここを混ぜると矢印キー 1 打ごとに TOML の解析が
+    /// UI スレッドへ乗る（#1266）。コマンドの淡色表示にこの設定を反映させないのはそのためで、
+    /// 「実行できるのに押せない」より害が小さい側を採る（#1274 のポリシー）。
+    ///
+    /// config リポジトリが無い（テスト・初期化前）ときは既定＝現行挙動。
+    pub fn confirmation_policy(&self) -> crate::domain::confirm_policy::ConfirmationPolicy {
+        self.services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load().confirmation_policy())
+            .unwrap_or_default()
+    }
 }
