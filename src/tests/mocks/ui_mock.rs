@@ -873,6 +873,36 @@ impl TreeViewOperation for MockTreeView {
     fn remove_child(&self, parent: usize, child: usize) -> bool {
         self.model.borrow_mut().remove_child(parent, child)
     }
+    fn move_child(&self, parent: usize, child: usize, slot: usize) -> bool {
+        self.model.borrow_mut().move_child(parent, child, slot)
+    }
+    /// クライアント座標を**行 2 単位**として読む（#1899）。`y / 2` が表示 index、`y % 2` が
+    /// 行の下半分か。実ビューは `row_rect` の高さから求めるが、モックは行の幾何を持たないので
+    /// 1 行 = 2 単位という固定の尺で置き換える。
+    ///
+    /// 座標をそのまま値として返すのではなくモデルを引くのは、**並べ替えで行が動いたことが
+    /// 次のヒットテストへ効く**のを再現するため（返り値を仕込む形にすると、並べ替え後も
+    /// 古い行を指し続けるモックになる）。
+    fn node_half_at(&self, _x: i32, y: i32) -> Option<(usize, usize, bool)> {
+        if y < 0 {
+            return None;
+        }
+        let row = (y / 2) as usize;
+        let node = self.model.borrow().node_at_visible(row)?;
+        Some((row, node, y % 2 == 1))
+    }
+    /// [`node_half_at`](Self::node_half_at) と**同じ尺**（1 行 = 2 単位）でカーソル下のノードを返す。
+    ///
+    /// 既定実装は `None` を返す＝「ツリーの上にノードが無い」なので、これを持たないと
+    /// `resolve_drop_target` のツリー分岐が必ず `None` へ落ち、**ツリーを宛先とするドロップが
+    /// 一切成立しないモック**になる。それだと「ドロップが起きなかった」の理由が門番なのか
+    /// ヒットテストなのか区別が付かず、可否のテストが理由を取り違えたまま緑になる。
+    fn node_at(&self, _x: i32, y: i32) -> Option<usize> {
+        if y < 0 {
+            return None;
+        }
+        self.model.borrow().node_at_visible((y / 2) as usize)
+    }
     fn update_child(&self, parent: usize, child: usize, item: FileItem) {
         self.model.borrow_mut().update_child(parent, child, item)
     }

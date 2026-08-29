@@ -124,6 +124,43 @@ fn draw_drop_highlight(
                 color,
             );
         }
+        DropHighlight::Insertion { row, below } => {
+            // 行と行の間へ落とす（ピン留めの並べ替え #1899）。**枠ではなく線**にするのは、枠が
+            // 「この行の中へ」の意味を既に持っているため。線は行の高さ方向の外に出せないので、
+            // 境界をまたいで 2px 分をその行の側へ寄せて描く（隣の行の再描画に依存しない）。
+            let Some(rect) = state.layouter.row_rect(row) else {
+                return;
+            };
+            const THICKNESS: i32 = 2;
+            let edge = if below { rect.y + rect.height } else { rect.y };
+            let top = if below { edge - THICKNESS } else { edge };
+            let top = top.max(header_h);
+            let bottom = (top + THICKNESS).min(height);
+            // 挿入先の階層に合わせて線頭を下げる（ツリーの兄弟の並びを指していることを示す）。
+            let level = state
+                .model
+                .as_deref()
+                .and_then(|m| m.data(row))
+                .map(|r| r.level)
+                .unwrap_or(0);
+            let left = state.layouter.indent_x(level);
+            if bottom > top && width > left {
+                unsafe {
+                    let brush = CreateSolidBrush(color);
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left,
+                            top,
+                            right: width,
+                            bottom,
+                        },
+                        brush,
+                    );
+                    let _ = DeleteObject(brush.into());
+                }
+            }
+        }
     }
 }
 

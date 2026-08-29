@@ -308,6 +308,56 @@ impl ItemListView {
         true
     }
 
+    /// ノード `parent` の子 `child` を、現在の並びで `slot` 番目の子の**手前**へ移す（ピン留めの
+    /// D&D 並べ替え #1899）。並びが変わったら `true`。並べ替えで表示 index がズレても選択を
+    /// 同じノードへ維持する（`remove_child` と同じ定型）。
+    pub fn move_child(&self, parent: usize, child: usize, slot: usize) -> bool {
+        // 並べ替えで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        inline_edit::cancel(self.handle);
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        let prev_selected = current_selected_node(state);
+        let (moved, count) = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return false;
+            };
+            let moved = tree.move_child(parent, child, slot);
+            (moved, tree.count())
+        };
+        if !moved {
+            return false;
+        }
+        sync_model_layout(state);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        true
+    }
+
+    /// ツリーのクライアント座標 `(x, y)` にある `(表示 index, ノード, 行の下半分か)`
+    /// （ピン留めの D&D 並べ替え #1899）。`true` が下半分。
+    ///
+    /// 表示 index も返すのは、**挿入線を描く行**がそれだから。ノードだけ返すと、描く側が
+    /// もう一度ヒットテストを引くことになり、可否・投入と描画が別の行を指しうる。
+    ///
+    /// 上下の境目も枠と同じく `row_rect` から採る（挿入線を描くのも `row_rect` の上下辺）。
+    pub fn node_half_at(&self, x: i32, y: i32) -> Option<(usize, usize, bool)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        if state.mode != ViewMode::Tree {
+            return None;
+        }
+        let index = state.layouter.hit_test(x, y)?;
+        let node = state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_tree())
+            .and_then(|t| t.node_at_visible(index))?;
+        let rect = state.layouter.row_rect(index)?;
+        Some((index, node, y >= rect.y + rect.height / 2))
+    }
+
     /// ノード `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
     /// （ツリー差分更新の RENAMED 用 #549）。並び替えで表示 index がズレても選択を同じノードへ維持する。
     pub fn update_child(&self, parent: usize, child: usize, item: FileItem) {

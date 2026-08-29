@@ -332,6 +332,7 @@ impl WindowState {
             in_flight_shortcut: None,
             in_flight_duplicate_name: None,
             frozen_drag_source: None,
+            pinned_drag_source: None,
         };
 
         let services = WindowServices {

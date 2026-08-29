@@ -424,6 +424,31 @@ pub struct UIState {
     /// [`FileOperationController::clear_drag_source`]:
     ///     crate::presentation::windows::window_state::FileOperationController::clear_drag_source
     pub frozen_drag_source: Option<FrozenDragSource>,
+
+    /// 進行中のドラッグがツリーの**ピンノードを掴んで始まった**ものか（#1899）。
+    ///
+    /// ピン留めセクション内の D&D は転送ではなく**並べ替え**にする（ピンは登録レコードで、
+    /// 参照先のフォルダーではない——`Delete` がピン留めの解除である #1755 と同じ語彙）。
+    /// その判断には宛先だけでは足りない: ローカルピンのドラッグは `CF_HDROP` の OLE ドラッグ
+    /// なので、**Explorer から同じフォルダーを持ってきたドラッグと区別が付かない**。
+    ///
+    /// 立てるのはドラッグ開始点（[`FileOperationController::arm_pinned_drag`]）1 か所で、
+    /// 掴んだノードがピンでなければ `None` を書き込む。**畳むのはドラッグの終端**——OLE は
+    /// `try_begin_external_drag` がモーダルから復帰した時点、手動内部 D&D は `finish_drag` /
+    /// `cancel_drag`。畳み損ねると「ピンを選んだまま Explorer からドラッグ」が並べ替えに化ける。
+    ///
+    /// [`FileOperationController::arm_pinned_drag`]:
+    ///     crate::presentation::windows::window_state::FileOperationController::arm_pinned_drag
+    pub pinned_drag_source: Option<PinnedDragSource>,
+}
+
+/// ツリーのピンノードを掴んだドラッグ（#1899）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PinnedDragSource {
+    /// 掴んだツリービューの HWND。**ドロップ先が同じツリーのときだけ**並べ替えにする。
+    pub view: windows::Win32::Foundation::HWND,
+    /// 掴んだピンの正規 URL（`PinnedFolderManager` が保持しているのと同じ形）。
+    pub url: String,
 }
 
 /// スプリング遷移（#902）の直前に凍結したドラッグソース一式。
