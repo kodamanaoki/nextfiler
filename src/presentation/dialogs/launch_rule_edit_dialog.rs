@@ -1,7 +1,12 @@
-//! ビューアーの振り分け 1 件の追加・編集ダイアログ（#1384）。
+//! 起動の振り分け 1 件の追加・編集ダイアログ（#1384 / #1358）。
 //!
-//! 設定ダイアログの「ビューアー」パネル（[`panel_viewer`]）から開く。編集するのは 2 つの値
-//! ——対象のファイル名パターンと、起動するコマンドラインの前置き。
+//! 設定ダイアログの「ビューアー」パネル（[`panel_viewer`]）と「開くアプリ」パネル
+//! （[`panel_open`]）から開く。編集するのは 2 つの値——対象のファイル名パターンと、起動する
+//! コマンドラインの前置き。
+//!
+//! **どちらから開いても文言は同じ**にしてある。ここは「この名前をこのアプリで開く」という
+//! 1 行だけを扱い、それがどのコマンド（`V` か `X` か）の表なのかはパネル側の見出しが言う。
+//! 文言をコマンドごとに分けると、同じ入力欄に別の規約があるかのように読める。
 //!
 //! 「参照…」で選んだパスの引用と入力欄の読み取りは
 //! [`executable_prefix`](crate::presentation::dialogs::settings_dialog::category::executable_prefix)
@@ -9,6 +14,7 @@
 //! 行では動かない**という利用者に説明の付かない差が生まれる（#855 / #1490 と同じ規約）。
 //!
 //! [`panel_viewer`]: crate::presentation::dialogs::settings_dialog::category::panel_viewer
+//! [`panel_open`]: crate::presentation::dialogs::settings_dialog::category::panel_open
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -24,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::domain::config::ViewerRuleConfig;
+use crate::domain::config::LaunchRuleConfig;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
@@ -120,9 +126,9 @@ fn all_control_ids() -> Vec<i32> {
 /// 読み方は即時フィルター（`/`）と同一なので、ここで独自の説明を書かず「同じ書き方」と
 /// 伝える。高さの見積もりを縛るテストが同じ表を引けるよう、並びをここに置く。
 const HINT_KEYS: [&str; HINT_LINES as usize] = [
-    "viewer-rule-edit-hint-example",
-    "viewer-rule-edit-hint-mask",
-    "viewer-rule-edit-hint-substring",
+    "launch-rule-edit-hint-example",
+    "launch-rule-edit-hint-mask",
+    "launch-rule-edit-hint-substring",
 ];
 
 /// パターンの書き方の説明（[`HINT_LINES`] 本を改行で連結）。
@@ -147,21 +153,21 @@ fn hint_text() -> String {
 /// 間の空白は引数の区切りなので残す。
 ///
 /// コントロールを作らずに検証できるよう、`HWND` を受け取らない純粋な関数にしてある。
-fn rule_from_inputs(patterns: &str, command: &str) -> Result<ViewerRuleConfig, i32> {
+fn rule_from_inputs(patterns: &str, command: &str) -> Result<LaunchRuleConfig, i32> {
     for (value, ctrl_id) in [(patterns, ID_PATTERNS_EDIT), (command, ID_COMMAND_EDIT)] {
         if value.trim().is_empty() {
             return Err(ctrl_id);
         }
     }
-    Ok(ViewerRuleConfig {
+    Ok(LaunchRuleConfig {
         patterns: Some(patterns.trim().to_string()),
         command: Some(command.trim().to_string()),
     })
 }
 
 struct DialogState {
-    result: Option<ViewerRuleConfig>,
-    initial: ViewerRuleConfig,
+    result: Option<LaunchRuleConfig>,
+    initial: LaunchRuleConfig,
     /// この窓のタイトル（追加 / 編集）。入力を拒むときのモーダルにも**同じもの**を使う。
     ///
     /// `show()` が出し分けた値をここへ持たせるのは、`reject()` が片方のキーを決め打ちすると
@@ -180,8 +186,8 @@ impl DialogState {
 
         for (ctrl_id, x, y, w, h) in FIELD_LAYOUT.iter().copied() {
             let text = match ctrl_id {
-                ID_PATTERNS_LABEL => crate::fl!("viewer-rule-edit-label-patterns"),
-                ID_COMMAND_LABEL => crate::fl!("viewer-rule-edit-label-command"),
+                ID_PATTERNS_LABEL => crate::fl!("launch-rule-edit-label-patterns"),
+                ID_COMMAND_LABEL => crate::fl!("launch-rule-edit-label-command"),
                 ID_COMMAND_BROWSE => crate::fl!("settings-viewer-browse"),
                 ID_HINT => hint_text(),
                 _ => String::new(),
@@ -243,7 +249,7 @@ impl DialogState {
     /// 入力を検証して 1 件の振り分けへまとめる。両方の欄が必須。
     ///
     /// 判定の本体は [`rule_from_inputs`]（コントロールを作らずに検証できる形）。
-    fn validate_and_collect(&self, window: HWND) -> Option<ViewerRuleConfig> {
+    fn validate_and_collect(&self, window: HWND) -> Option<LaunchRuleConfig> {
         let patterns = Self::get_text(window, ID_PATTERNS_EDIT);
         let command = Self::get_text(window, ID_COMMAND_EDIT);
 
@@ -261,7 +267,7 @@ impl DialogState {
         DialogHelper::show_error_message(
             window,
             &self.title,
-            &crate::fl!("viewer-rule-edit-error-required"),
+            &crate::fl!("launch-rule-edit-error-required"),
         );
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -278,7 +284,7 @@ impl DialogHandler for DialogState {
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
         if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
-            log::error!("ViewerRuleEditDialog: failed to create controls: {e}");
+            log::error!("LaunchRuleEditDialog: failed to create controls: {e}");
             DialogHelper::restore_parent_and_close(window);
             return LRESULT(0);
         }
@@ -312,7 +318,7 @@ impl DialogHandler for DialogState {
             ID_CANCEL_BTN => DialogHelper::restore_parent_and_close(window),
             ID_COMMAND_BROWSE => {
                 if let Some(path) =
-                    browse_executable(window, &crate::fl!("viewer-rule-edit-browse-title"))
+                    browse_executable(window, &crate::fl!("launch-rule-edit-browse-title"))
                 {
                     // 前置きは起動時にそのまま先頭へ置かれるので、空白を含むパスは
                     // ここで囲んでおく（フォールバックの欄と同じ扱い）。
@@ -396,9 +402,9 @@ impl DialogHandler for DialogState {
     }
 }
 
-pub struct ViewerRuleEditDialog;
+pub struct LaunchRuleEditDialog;
 
-impl ViewerRuleEditDialog {
+impl LaunchRuleEditDialog {
     /// 振り分け 1 件を追加・編集するモーダルダイアログを表示する。
     ///
     /// `initial` が `Some` なら編集モード（値を初期表示）。OK なら入力内容、キャンセルなら
@@ -406,15 +412,15 @@ impl ViewerRuleEditDialog {
     pub fn show(
         parent: HWND,
         h_font: HFONT,
-        initial: Option<&ViewerRuleConfig>,
-    ) -> Option<ViewerRuleConfig> {
+        initial: Option<&LaunchRuleConfig>,
+    ) -> Option<LaunchRuleConfig> {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
         let title = if initial.is_some() {
-            crate::fl!("viewer-rule-edit-title-edit")
+            crate::fl!("launch-rule-edit-title-edit")
         } else {
-            crate::fl!("viewer-rule-edit-title-add")
+            crate::fl!("launch-rule-edit-title-add")
         };
 
         let state = Rc::new(RefCell::new(DialogState {
@@ -429,7 +435,7 @@ impl ViewerRuleEditDialog {
 
         let handle = DialogHelper::register_and_create_window(WindowCreateParams {
             parent,
-            class_name: w!("NextFilerViewerRuleEditDialog"),
+            class_name: w!("NextFilerLaunchRuleEditDialog"),
             title: &title,
             width: s(DIALOG_WIDTH, dpi),
             height: s(DIALOG_CLIENT_HEIGHT, dpi),
@@ -447,7 +453,7 @@ impl ViewerRuleEditDialog {
                 state.borrow_mut().result.take()
             }
             Err(e) => {
-                log::error!("ViewerRuleEditDialog: failed to create window: {e}");
+                log::error!("LaunchRuleEditDialog: failed to create window: {e}");
                 unsafe {
                     let _ = Rc::from_raw(state_ptr);
                 }
@@ -556,7 +562,7 @@ mod tests {
     fn a_complete_rule_is_accepted_with_its_edges_trimmed() {
         assert_eq!(
             rule_from_inputs("  *.log;*.txt  ", r#"  "C:\a b\v.exe" -readonly  "#),
-            Ok(ViewerRuleConfig {
+            Ok(LaunchRuleConfig {
                 patterns: Some("*.log;*.txt".to_string()),
                 command: Some(r#""C:\a b\v.exe" -readonly"#.to_string()),
             })

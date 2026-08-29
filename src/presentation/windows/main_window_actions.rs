@@ -410,7 +410,7 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| Self::build_list_context_menu(state, window, hwnd_target, idx, origin),
-                |state, cmd, user_command_config| {
+                |state, cmd, user_entries| {
                     // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
                     // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
                     // 出しうる＝また `wnd_proc` へ再入する（#1725）。
@@ -429,10 +429,7 @@ impl MainWindowActions {
                     // のは `CreateProcessW` が `wnd_proc` へ再入しないため（シェル項目・
                     // `WM_COMMAND` との違い）。
                     let is_user_command = !is_shell && menu::user_cmd_index(cmd).is_some();
-                    if is_user_command
-                        && let Some(entry) =
-                            UserCommandController::entry_for_command_id(&user_command_config, cmd)
-                    {
+                    if is_user_command && let Some(entry) = user_entries.entry_for_command_id(cmd) {
                         UserCommandController::run_entry(state, entry, MacroTarget::ActivePane);
                     }
 
@@ -462,7 +459,7 @@ impl MainWindowActions {
         hwnd_target: HWND,
         idx: usize,
         origin: ContextMenuOrigin,
-    ) -> Option<PopupRequest<crate::domain::config::AppConfig>> {
+    ) -> Option<PopupRequest<crate::presentation::windows::window_state::MenuEntries>> {
         unsafe {
             // メニューを開くスクリーン座標。**対象の行を決めるヒットテストとは別物**（#1753）
             // ——キーボード由来は押した場所が無いので、位置だけカーソルへ落とす。
@@ -497,13 +494,21 @@ impl MainWindowActions {
             let mut selected_is_dir = false;
             let mut selected_is_registered = false;
             let mut selected_is_pinned = false;
+            // 押した行の表示名（#1358）。`patterns` を書いたユーザーコマンドの掲載を絞るのに
+            // 使う。`..` は対象にしない——マクロの対象から落とすのと同じ理由で、`..` に
+            // 合わせて登録を出し分けても意味が無い。
+            let mut target_name: Option<String> = None;
             if let Some(index) = target {
                 has_selection = true;
                 if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
                     && let Some(item) = lv.item_at(index)
-                    && item.file_type == crate::domain::FileType::Directory
                 {
-                    selected_is_dir = true;
+                    if item.file_type == crate::domain::FileType::Directory {
+                        selected_is_dir = true;
+                    }
+                    if item.file_type != crate::domain::FileType::ParentDir {
+                        target_name = Some(item.name.clone());
+                    }
                 }
             }
             // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
@@ -883,18 +888,27 @@ impl MainWindowActions {
                     crate::domain::user_command::ContextMenuScope::Background
                 };
                 // 設定はキャッシュを持たない（`config.toml` の読み込みと TOML 解析が走る）。
-                // 右クリック 1 回につき 1 度だけ読み、**このスナップショットを選択の確定まで
-                // 持ち回る**（PR #1733 レビュー P2）。運び先は `PopupRequest` の `data`
-                // ——`WindowState` を借りていない値だけが載る枠で、まさにここで要るもの。
-                // 読み直すと、メニューを開いたまま外部エディターで登録を並べ替えて保存した
-                // ときに、見てクリックした名前とは別の登録が起動する（帯 id は並び順 index を
-                // 写しただけなので、index が有効な範囲に収まっている限り範囲検査でも防げない）。
+                // 右クリック 1 回につき 1 度だけ読み、**並べた登録そのものを選択の確定まで
+                // 持ち回る**（PR #1733 レビュー P2 / PR #1923 レビュー P3）。運び先は
+                // `PopupRequest` の `data`——`WindowState` を借りていない値だけが載る枠で、
+                // まさにここで要るもの。読み直すと、メニューを開いたまま外部エディターで登録を
+                // 並べ替えて保存したときに、見てクリックした名前とは別の登録が起動する
+                // （帯 id は並びの位置を写しただけなので、範囲に収まっている限り範囲検査でも
+                // 防げない）。運ぶのが `MenuEntries` なので、その取り違えは型で起きない。
+                //
+                // **`patterns`（#1358）だけは掲載時に見る。** 上の「掲載時には見ない」は
+                // 「その場所では実行できない」という**環境側の**事情の話で、こちらは利用者が
+                // 「この名前のときだけ出す」と明示的に書いた条件である。余白（対象なし）では
+                // `patterns` を書いた登録は出ない。
                 let user_command_config = UserCommandController::config(state);
-                let user_items =
-                    UserCommandController::context_menu_items(&user_command_config, scope);
-                if !user_items.is_empty() {
+                let user_entries = UserCommandController::context_menu_entries(
+                    &user_command_config,
+                    scope,
+                    target_name.as_deref(),
+                );
+                if !user_entries.is_empty() {
                     builder = builder.add_separator();
-                    for (id, name) in &user_items {
+                    for (id, name) in &user_entries.items() {
                         builder = builder.add_item(*id, name);
                     }
                 }
@@ -948,11 +962,9 @@ impl MainWindowActions {
                     hwnd_target
                 };
 
-                // 起動対象を決めるための設定スナップショットを、選択の確定まで持ち越す（#1440）。
-                Some(
-                    PopupRequest::new(builder, owner, (point.x, point.y))
-                        .with_data(user_command_config),
-                )
+                // 起動対象を決めるための**並べた登録そのもの**を、選択の確定まで持ち越す
+                // （#1440 / PR #1923 レビュー P3）。
+                Some(PopupRequest::new(builder, owner, (point.x, point.y)).with_data(user_entries))
             }
         }
     }
@@ -1068,25 +1080,32 @@ impl MainWindowActions {
 
                     // ユーザー定義外部コマンドの掲載（#1735）。一覧側（#1440）と同じ規約
                     // ——末尾へ区切り線 + フラット、掲載時に起動できるかは見ない（非ローカル
-                    // ノードでは実行時のトーストが理由を言う）、id は `user_commands()` 基準の
-                    // 動的帯。設定は右クリック 1 回につき 1 度だけ読み、**押したノードごと**
-                    // 選択の確定まで持ち回る（`PopupRequest` の `data`）。読み直すと、開いて
-                    // いる隙に設定が並べ替わったときに別の外部プロセスが起動する。
+                    // ノードでは実行時のトーストが理由を言う）、id は**並べた順の位置**を写した
+                    // 動的帯。設定は右クリック 1 回につき 1 度だけ読み、**並べた登録と押した
+                    // ノード**を選択の確定まで持ち回る（`PopupRequest` の `data`）。読み直すと、
+                    // 開いている隙に設定が並べ替わったときに別の外部プロセスが起動する。
+                    //
+                    // 絞り込み（#1358）の対象は**押したノードの名前**。ドライブルートのように
+                    // 名前を取れないノードでは `None`＝`patterns` を書いた登録は出ない
+                    // （`patterns` はファイル名で出し分けるための欄なので、名前の無い場所に
+                    // 一致させる意味が無い）。
                     let user_command_config = UserCommandController::config(state);
-                    let user_items = UserCommandController::context_menu_items(
+                    let node_name = vpath.file_name();
+                    let user_entries = UserCommandController::context_menu_entries(
                         &user_command_config,
                         crate::domain::user_command::ContextMenuScope::Tree,
+                        node_name.as_deref(),
                     );
-                    if !user_items.is_empty() {
+                    if !user_entries.is_empty() {
                         builder = builder.add_separator();
-                        for (id, name) in &user_items {
+                        for (id, name) in &user_entries.items() {
                             builder = builder.add_item(*id, name);
                         }
                     }
 
                     Some(
                         PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
-                            .with_data(Some((user_command_config, vpath))),
+                            .with_data(Some((user_entries, vpath))),
                     )
                 },
                 |state, cmd, data| {
@@ -1098,9 +1117,8 @@ impl MainWindowActions {
                     // ここは素通りして `WM_COMMAND` へ流れる。
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
                     if is_user_command
-                        && let Some((user_command_config, vpath)) = data
-                        && let Some(entry) =
-                            UserCommandController::entry_for_command_id(&user_command_config, cmd)
+                        && let Some((user_entries, vpath)) = data
+                        && let Some(entry) = user_entries.entry_for_command_id(cmd)
                     {
                         UserCommandController::run_entry(
                             state,

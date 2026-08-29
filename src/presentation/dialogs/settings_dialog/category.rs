@@ -45,6 +45,7 @@ pub mod panel_google_drive;
 pub mod panel_icons;
 pub mod panel_language;
 pub mod panel_migemo;
+pub mod panel_open;
 pub mod panel_settings_transfer;
 pub mod panel_startup;
 pub mod panel_theme;
@@ -205,6 +206,14 @@ pub const CATEGORIES: &[CategorySpec] = &[
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_editor::create(hwnd, font, dpi, deps.config)
         }),
+    },
+    // 開くアプリ（#1358）。`X` / Enter の拡張子別振り分け。ビューアーの隣に置くのは、
+    // 「どのアプリで開くか」を決める 3 つ（`E` / `V` / `X`）を並べるため。
+    CategorySpec {
+        id: "open",
+        i18n_key: "dialog-settings-category-open",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| panel_open::create(hwnd, font, dpi, deps.config)),
     },
     CategorySpec {
         id: "viewer",

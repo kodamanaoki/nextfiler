@@ -47,7 +47,8 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
-| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ並ぶ。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
 | `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
@@ -363,9 +364,9 @@ recent_enabled = false
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `command` | `Option<String>` | ビューアーを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」。`rules` のどれにも一致しなかったときのフォールバックでもある |
-| `rules` | `Option<Vec<ViewerRuleConfig>>` | 拡張子パターン別の振り分け（#1384）。`[[viewer.rules]]` の**並びが評価順**。未設定は「振り分けなし」＝#1384 以前の挙動 |
+| `rules` | `Option<Vec<LaunchRuleConfig>>` | 拡張子パターン別の振り分け（#1384）。`[[viewer.rules]]` の**並びが評価順**。未設定は「振り分けなし」＝#1384 以前の挙動 |
 
-`ViewerRuleConfig`（`[[viewer.rules]]` の 1 要素）:
+`LaunchRuleConfig`（`[[viewer.rules]]` の 1 要素。`[[open_rules]]` と**同じ型**）:
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
@@ -414,17 +415,22 @@ command = '"C:\tools\hexedit.exe"'
 
 #### なぜ振り分けの器が `[viewer]` なのか（#1384 / #1358）
 
-`X` / Enter 側にも同型の「拡張子別の開くアプリテーブル」（#1358）が計画されているが、**`V` の
-開き先を決める場所はここ 1 か所**にする。`[viewer]`（`V`）と `[editor]`（`E`）が既にコマンドごとに
-分かれている構造へ「`V` も参照する別テーブル」を足すと、どちらが勝つかを利用者もコードも毎回
-考えることになる。#1358 が扱うのは `X` / Enter 側と `user_commands` の絞り込みで、共有するのは
-器ではなく**ルールの型（`ViewerRuleConfig`）と照合器（`NameMatcher`）**。
+`X` / Enter 側にも同型の「ファイル名パターン別の開くアプリテーブル」がある
+（[1.23](#123-開くアプリの振り分けopen_rules)）が、**`V` の開き先を決める場所はここ 1 か所**に
+する。`[viewer]`（`V`）と `[editor]`（`E`）が既にコマンドごとに分かれている構造へ「`V` も参照する
+別テーブル」を足すと、どちらが勝つかを利用者もコードも毎回考えることになる。#1358 が扱うのは
+`X` / Enter 側と `user_commands` の絞り込みで、共有するのは器ではなく**ルールの型
+（`LaunchRuleConfig`）と照合器（`NameMatcher`）、そして表の読み方（`LaunchRules`）**。
 
-実装: `src/application/viewer_rules.rs`（振り分けの解決）・
+型名に `Viewer` を残していないのはそのためで、serde が見るキー（`patterns` / `command`）は
+#1384 のまま変わらない。
+
+実装: `src/application/launch_rules.rs`（振り分けの表。`[[open_rules]]` と共有）・
+`src/application/viewer_rules.rs`（`V` 固有の 2 段構え——表 → `[viewer] command`）・
 `src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。エディターと共有）・
 `src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
 `src/presentation/dialogs/settings_dialog/category/panel_viewer.rs`（設定 UI）・
-`src/presentation/dialogs/viewer_rule_edit_dialog.rs`（振り分け 1 件の編集）。
+`src/presentation/dialogs/launch_rule_edit_dialog.rs`（振り分け 1 件の編集。`[[open_rules]]` と共有）。
 
 ### 1.7 ユーザー定義外部コマンド（user_commands）
 
@@ -438,6 +444,7 @@ command = '"C:\tools\hexedit.exe"'
 | `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。空欄の登録は一覧に出さない |
 | `args` | `Option<String>` | 引数テンプレート（マクロが使える）。未設定・空欄は「引数なし」 |
 | `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート。未設定・空欄は NextFiler と同じ |
+| `patterns` | `Option<String>` | この登録を出す対象のファイル名パターン（#1358）。未設定・空欄は常に出す。書き方は `[[viewer.rules]]` の `patterns` と同一 |
 | `context_menus` | `Option<Vec<String>>` | この登録を出す右クリックメニュー（#1440 / #1735）。`"item"`（一覧の項目の上）/ `"background"`（一覧の余白）/ `"tree"`（フォルダーツリー）。未設定・空配列はランチャー専用 |
 
 ```toml
@@ -448,9 +455,10 @@ program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 args = "$D $O"
 
 [[user_commands]]
-name = "エディターで開く"
-program = "notepad.exe"
-args = "$MF"
+name = "画像を開く"
+program = 'C:\tools\imageviewer.exe'
+args = "$F"
+patterns = "*.png;*.jpg"
 context_menus = ["item"]
 ```
 
@@ -477,6 +485,20 @@ context_menus = ["item"]
   `config.toml` 全体が既定へ倒れ、次の保存で原本を消す（[保存前バックアップ](#保存前バックアップconfigtomlbak)）。
   掲載の可否だけを決める欄なので、非ローカルやマクロの値欠けは**掲載時には見ない**（出したうえで、
   実行時に既存のトーストが理由を言う）。
+- `patterns` を書いた登録は、**対象のファイル名に一致したときだけ**ランチャーと右クリック
+  メニューに並ぶ（#1358）。書き方は振り分け（[1.6](#16-ビューアーviewer)）と同じ `NameMatcher` で、
+  `*` / `?` を含めば全体マスク・`;` 区切りで OR・含まなければ部分一致。対象は `Shift+X` と一覧の
+  右クリックがカーソル行 / 押した行、ツリーの右クリックが押したノード。**対象が決まらない場所
+  （一覧の余白）では出ない。**
+  - **掲載時に見るのはこの欄だけ**である。上の「掲載の可否だけを決める欄なので、非ローカルや
+    マクロの値欠けは掲載時には見ない」は**環境側の**事情の話で、`patterns` は利用者が「この名前の
+    ときだけ出す」と明示的に書いた条件なので扱いが違う。
+  - **エイリアスやキー割当で名指しした起動は絞り込まない。** 利用者がその登録を名指ししている
+    以上、対象の名前で黙って無反応にするほうが説明が付かない。
+  - 読めないパターン（空白のみ）は**絞り込みなし**として扱う。ここで落とすと、打ち間違えた瞬間に
+    登録がどこからも消えて直す手掛かりが無くなる（`context_menus` の未知の綴りと同じ寛容さ）。
+  - 登録が 0 件のときと、あるのにどれも一致しないときは**別の文言**でトーストを出す（直しに行く
+    先が違う）。
 - `"tree"` から起動したときだけ、**マクロの対象が一覧ではなく右クリックしたノード**になる
   （#1735）。詳細は [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)。
 
@@ -1343,6 +1365,71 @@ extension_scope = "full-name"
   スキーマ変更が他方の読み込みを巻き込む。名前付き一覧の作法（上記の 3 点）だけは揃うので、
   2 つ目の要求が来た時点でその作法を抽出する。
 
+### 1.23 開くアプリの振り分け（open_rules）
+
+`X`（実行）・Enter・ダブルクリック・右クリック「開く」でファイルを開くときのアプリを、ファイル名
+パターンごとに指定する（#1358）。**Windows の関連付けは書き換えない**——`[[open_rules]]` は
+関連付けの上から被せる表で、一致する行が無ければ #1358 以前とまったく同じ経路（置き場所の FS の
+能力どおり）へ落ちる。
+
+`LaunchRuleConfig`（`[[open_rules]]` の 1 要素。`[[viewer.rules]]` と**同じ型**）:
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `patterns` | `Option<String>` | 対象のファイル名パターン。マスク（`*` / `?` を含む書き方）なら `;` 区切りで複数書ける |
+| `command` | `Option<String>` | この行に一致したときの前置き。書き方は `[viewer] command` と同一 |
+
+```toml
+[[open_rules]]
+patterns = "*.md;*.markdown"
+command = '"C:\tools\marktext.exe"'
+
+[[open_rules]]
+patterns = "*.log;*.txt"
+command = '"C:\tools\largefileviewer.exe" -readonly'
+```
+
+- **解決順**は「先頭から見て最初に一致した行」。判定は `LaunchRules`
+  （`src/application/launch_rules.rs`）が単独で持ち、ビューアーの振り分け（[1.6](#16-ビューアーviewer)）と
+  **同じ表**である。パターンの読み方（`NameMatcher`・`;` 区切り・ワイルドカードなしは部分一致）も
+  そこに書いたとおりで、`log` と書くと `catalog.txt` にも当たる。
+- **フォールバックの欄が無い**のがビューアーとの違い。`V` は専用の枠なので一致しなければ
+  `[viewer] command` へ落ちるしかないが、こちらの落ちる先は Windows の関連付け＝設定の外側で、
+  入力させる欄そのものが要らない。
+- **外部プロセスへ OS のパスを渡せる項目にだけ効く。** クラウド・書庫の中・疑似 FS・ごみ箱・
+  シェル名前空間の項目では振り分けを**引かずに**従来経路（Office URI / ブラウザー /「開く先が
+  ありません」）へ落ちる。引いてしまうと、パターンには当たるのに渡すパスが無い、という起動
+  できない組み合わせができる。
+- `.lnk` / `.url` は**参照先を解決してから**この表を見るが、照合する名前は `.lnk` の置き場所で
+  変わる。参照先がフォルダーならペイン内で遷移し（#1054 / #1055）、ファイルの場合は 2 つに分かれる。
+  - **ローカル物理パス上の `.lnk`**（`FileTargetMode::ExecuteLink`）は `.lnk` 自体をシェルへ渡すので、
+    照合するのは **`.lnk` の名前**。参照先を取り出して自前で起動すると `.lnk` が持つ引数・作業
+    ディレクトリ・表示状態が失われる（`foo.exe --flag` を指すショートカットが単なる `foo.exe` の
+    起動に化ける）ので、#1062 の設計をそのまま尊重する。`*.md` の行を書いても `report.md` への
+    ショートカットは関連付けで開き、`*.lnk` の行を書けばショートカット自体を振り分けられる。
+  - **リモート FS 上の `.lnk`**（`FileTargetMode::ExecuteTarget`）は `.lnk` をシェルへ渡せず解決後の
+    ローカルパスを直接実行するため、照合するのは**参照先の名前**——この枝が開くのは参照先の
+    ファイルそのものなので、一覧から直接開いたときと同じアプリでなければ説明が付かない。
+- 組み立てたコマンドラインが `CreateProcessW` の 32,767 文字の上限を超えるときは、**関連付けへ
+  落とさずトーストで知らせる**。落とすと「振り分けを書いたのに既定のアプリで開いた」になり、
+  設定が効いていないのと区別が付かない（#1490 / #1384 と同じ規約）。
+- `patterns` か `command` を欠く行は `AppConfig::open_rules()` が落とす（config からは消さない）。
+  理由は [1.6](#16-ビューアーviewer) と同じ。
+- 設定ダイアログで振り分けを全部消すと `open_rules = []` として保存される（キーごと消すと旧値が
+  残ってしまうため）。
+- フォルダーには効かない。`X` でフォルダーにカーソルがあるときはその中へ移動する（[コマンド仕様の
+  「ファイルの実行」](commands.md#ファイルの実行)）ので、そもそもこの表を引く経路に入らない。
+- **書庫（`FileType::Archive`）に効くのは `X` だけ。** Enter / ダブルクリック / 右クリック「開く」は
+  書庫の**中へ入る**（`listview_notify_handler` / `navigation` の活性化経路）ので `open_file_item` を
+  通らない。`X` は「実行」であって中へ入るのは活性化側の役目、という #1718 以来の切り分けが
+  そのまま効いている。したがって `patterns = "*.zip"` の行は `X` でだけ働く。
+
+実装: `src/application/launch_rules.rs`（振り分けの表。ビューアーと共有）・
+`src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。ビューアー / エディターと共有）・
+`src/presentation/windows/window_state/file_execute_controller.rs`（`open_directly` の 1 か所で判定）・
+`src/presentation/dialogs/settings_dialog/category/panel_open.rs`（設定 UI）・
+`src/presentation/dialogs/launch_rule_edit_dialog.rs`（振り分け 1 件の編集。ビューアーと共有）。
+
 ## 2. 永続化フォーマット
 
 ### 2.1 形式と保存場所
@@ -1564,7 +1651,7 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
 
 ### 3.1 全体構成
 
-左ペインのツリーは 25 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
+左ペインのツリーは 26 カテゴリで構成される。カテゴリの定義は `category.rs` の `CATEGORIES`
 **1 箇所**にあり、ツリー構造・パネル生成・パネル index はすべてここから導出される（#791）。
 ツリーノードの選択（`TVN_SELCHANGEDW`）で対応するパネルへ切り替わる。
 
@@ -1580,20 +1667,21 @@ save のたびに回転させると、設定が既定へ落ちた起動でまさ
   │   ├── 操作前の確認 (idx=8)
   │   └── 無人モード (idx=9)
   ├── エディター (idx=10)
-  ├── ビューアー (idx=11)
-  ├── ユーザーコマンド (idx=12)
-  ├── 自動更新 (idx=13)
-  ├── アイコン (idx=14)
-  └── migemo (idx=15)
-外観 (idx=16)
-  ├── テーマ (idx=17)
-  └── フォント (idx=18)
-登録フォルダー (idx=19)
-クラウド (idx=20)
-  ├── 全般 (idx=21)
-  ├── Google Drive (idx=22)
-  └── Box (idx=23)
-書き出しと読み込み (idx=24)
+  ├── 開くアプリ (idx=11)
+  ├── ビューアー (idx=12)
+  ├── ユーザーコマンド (idx=13)
+  ├── 自動更新 (idx=14)
+  ├── アイコン (idx=15)
+  └── migemo (idx=16)
+外観 (idx=17)
+  ├── テーマ (idx=18)
+  └── フォント (idx=19)
+登録フォルダー (idx=20)
+クラウド (idx=21)
+  ├── 全般 (idx=22)
+  ├── Google Drive (idx=23)
+  └── Box (idx=24)
+書き出しと読み込み (idx=25)
 ```
 
 > インデックスはツリーノードの `lParam`（＝パネル ID）で、`CATEGORIES` の並び順に一致する。
@@ -1665,20 +1753,21 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 | 操作前の確認 (8) | `panel_confirm_before.rs` | 説明ラベル + 操作種別ごとのチェックボックス 4 種（コピー / 移動 / 削除 / 恒久削除）+ 説明ラベル + マークが無いときのコンボボックス（カーソル位置を対象 / マークする / 何もしない）+ 説明ラベル | `confirmations.before_*` / `confirmations.unmarked_action` |
 | 無人モード (9) | `panel_unattended.rs` | 説明ラベル + 無人モードのコンボボックス（確認する / 上書き / スキップ / 両方残す / 新しい方を残す）+ 説明ラベル | `file_operations.unattended` |
 | エディター (10) | `panel_editor.rs` | 説明ラベル + コマンドエディット + 「参照…」ボタン + 複数選択時の動作のコンボボックス（カーソル行 1 件 / 1 回で開く / 1 件ずつ開く） + 確認件数エディット（`ES_NUMBER`） | `editor.command` / `editor.multiple` / `editor.confirm_threshold` |
-| ビューアー (11) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `viewer_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
-| ユーザーコマンド (12) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
-| 自動更新 (13) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
-| アイコン (14) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
-| migemo (15) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
-| 外観 (16) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| テーマ (17) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
-| フォント (18) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
-| 登録フォルダー (19) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
-| クラウド (20) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
-| 全般 (21) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
-| Google Drive (22) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
-| Box (23) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
-| 書き出しと読み込み (24) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
+| 開くアプリ (11) | `panel_open.rs` | 説明ラベル + 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`） | `open_rules` |
+| ビューアー (12) | `panel_viewer.rs` | 振り分けのリストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン（1 件の編集は `launch_rule_edit_dialog.rs`）+ フォールバックのコマンドエディット + 「参照…」ボタン | `viewer.rules` / `viewer.command` |
+| ユーザーコマンド (13) | `panel_user_commands.rs` | リストボックス + 追加 / 編集 / 削除 / 上 / 下ボタン | `user_commands` |
+| 自動更新 (14) | `panel_watch.rs` | 説明ラベル + デバウンス時間エディット（`ES_NUMBER`）+ 項目数閾値エディット（`ES_NUMBER`）+ 除外パスの複数行エディット | `watch.debounce_ms` / `watch.max_items` / `watch.excludes` |
+| アイコン (15) | `panel_icons.rs` | 説明ラベル + 取得方法のコンボボックス（通常 / ネットワークのみ簡易 / 常に簡易）+ タイムアウトエディット（`ES_NUMBER`）+ 簡易にする拡張子の複数行エディット | `icons.mode` / `icons.timeout_ms` / `icons.simple_extensions` |
+| migemo (16) | `panel_migemo.rs` | 説明ラベル + チェックボックス（migemo を使う）＋ 辞書パスエディット + 「参照…」ボタン + 読み込み状態ラベル | `migemo.enabled` / `migemo.dict_path` |
+| 外観 (17) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| テーマ (18) | `panel_theme.rs` | ラジオボタン 3 種（System / Light / Dark）＋ チェックボックス 2 種（半透明の背景 / アニメーション）＋ 説明ラベル | `theme.mode` / `theme.backdrop` / `theme.animations` |
+| フォント (19) | `panel_font.rs` | フォント名エディット + サイズスピン | `theme.font_family` / `theme.font_size` |
+| 登録フォルダー (20) | `panel_bookmark.rs` | リストボックス + 追加 / 削除 / 上 / 下ボタン | `registered_folders` |
+| クラウド (21) | — （`EmptyPanel`） | （子カテゴリの親ノード。専用コントロールなし） | — |
+| 全般 (22) | `panel_cloud.rs` | チェックボックス 5 種（SharePoint / OneDrive / Google Drive / Dropbox / Box） | 各サービスの `enabled` |
+| Google Drive (23) | `panel_google_drive.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`）+ 書き出し形式コンボ 4 種（ドキュメント / スプレッドシート / スライド / 図形描画） | `google_drive.client_id` / DPAPI の client_secret / `google_drive.export_*` |
+| Box (24) | `panel_box.rs` | client_id エディット + client_secret エディット（`ES_PASSWORD`） | `box.client_id` / DPAPI の client_secret |
+| 書き出しと読み込み (25) | `panel_settings_transfer.rs` | 説明ラベル + 「書き出し...」「読み込み...」ボタン + 設定ファイルの場所（読み取り専用エディット） | 設定値ではなく操作（[3.4](#34-設定の書き出しと読み込み)） |
 
 > カテゴリ名はツリーに出る表示名（ja カタログの値）をそのまま書く。
 >
@@ -1692,7 +1781,7 @@ OK 押下・DPI 変更・コマンドをすべてこのトレイト越しにイ�
 パネルは `RegisteredFolderManager` を介して追加・削除・並べ替えを行い、ダイアログ内で即座にリストへ
 反映する。
 
-> ボタンを持つパネル（登録フォルダー・ビューアー・ユーザーコマンド・migemo・書き出しと読み込み）は、子ボタンの `WM_COMMAND` が
+> ボタンを持つパネル（登録フォルダー・開くアプリ・ビューアー・ユーザーコマンド・migemo・書き出しと読み込み）は、子ボタンの `WM_COMMAND` が
 > コンテナ止まりでダイアログ本体へ届かないため、コンテナをサブクラス化して転送する。対象は
 > `settings_dialog.rs` 側の index リストではなく各パネルの `forwards_commands()` の申告で決まる
 > （`on_command` を実装するパネルは必ずこれも `true` にする）。

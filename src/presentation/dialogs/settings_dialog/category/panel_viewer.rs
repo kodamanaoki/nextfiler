@@ -11,7 +11,7 @@
 //! ときのフォールバック（`[viewer] command`）で、#1384 以前からある単一の登録そのもの。
 //!
 //! 1 件の内容（パターンと前置き）は
-//! [`ViewerRuleEditDialog`] で編集し、このパネルは**並びと件数**だけを扱う
+//! [`LaunchRuleEditDialog`] で編集し、このパネルは**並びと件数**だけを扱う
 //! （[`panel_user_commands`](super::panel_user_commands) と同じ形）。値の保持源は編集中の
 //! [`RefCell`] で、OK 押下時にまとめて config へ書き出す（キャンセルで破棄されるべき編集を
 //! config へ触れさせない）。
@@ -26,11 +26,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::domain::config::{AppConfig as Config, ViewerRuleConfig};
+use crate::domain::config::{AppConfig as Config, LaunchRuleConfig};
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::launch_rule_edit_dialog::LaunchRuleEditDialog;
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
-use crate::presentation::dialogs::viewer_rule_edit_dialog::ViewerRuleEditDialog;
 
 use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
@@ -123,7 +123,7 @@ pub struct ViewerPanel {
     listbox: HWND,
     h_font: HFONT,
     /// 編集中の振り分け（OK 押下で config へ書き出す）。
-    rules: RefCell<Vec<ViewerRuleConfig>>,
+    rules: RefCell<Vec<LaunchRuleConfig>>,
 }
 
 /// ビューアーパネルのコントロールを生成する。
@@ -258,7 +258,7 @@ impl ViewerPanel {
     }
 
     fn handle_add(&self, window: HWND) {
-        let Some(rule) = ViewerRuleEditDialog::show(window, self.h_font, None) else {
+        let Some(rule) = LaunchRuleEditDialog::show(window, self.h_font, None) else {
             return;
         };
         self.rules.borrow_mut().push(rule);
@@ -274,7 +274,7 @@ impl ViewerPanel {
         let Some(current) = self.rules.borrow().get(index).cloned() else {
             return;
         };
-        let Some(edited) = ViewerRuleEditDialog::show(window, self.h_font, Some(&current)) else {
+        let Some(edited) = LaunchRuleEditDialog::show(window, self.h_font, Some(&current)) else {
             return;
         };
         self.rules.borrow_mut()[index] = edited;
@@ -324,7 +324,7 @@ impl ViewerPanel {
 /// 欠けている側は空白ではなくその旨を出す。一覧から消したり空欄のまま出したりすると、
 /// 「保存したのに無くなった」あるいは「なぜ効かないのか分からない行」になる
 /// （不完全な行は `viewer_rules()` が実行時に落とす）。
-fn list_label(rule: &ViewerRuleConfig) -> String {
+fn list_label(rule: &LaunchRuleConfig) -> String {
     let unset = crate::fl!("settings-viewer-rules-unset");
     let patterns = rule.patterns().unwrap_or(&unset);
     let command = rule.command().unwrap_or(&unset);
@@ -422,8 +422,8 @@ mod tests {
         });
     }
 
-    fn rule(patterns: Option<&str>, command: Option<&str>) -> ViewerRuleConfig {
-        ViewerRuleConfig {
+    fn rule(patterns: Option<&str>, command: Option<&str>) -> LaunchRuleConfig {
+        LaunchRuleConfig {
             patterns: patterns.map(str::to_string),
             command: command.map(str::to_string),
         }

@@ -369,6 +369,17 @@ pub struct AppConfig {
     /// config は「明示指定なし・カーソル行 1 件」として扱う（＝#1886 までの挙動）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorConfig>,
+    /// `X` / Enter で開くアプリの拡張子別振り分け（#1358）。`[[open_rules]]` の配列で、
+    /// **並びが評価順**（先頭から最初に一致した行で起動する）。
+    ///
+    /// キーごと無い旧 config は「振り分けなし」＝どの項目も Windows の関連付けで開く、という
+    /// #1358 以前の挙動になる。一致する行が無いときも同じ経路へ落ちるので、**この表は
+    /// 関連付けを置き換えるのではなく、上から被せるだけ**である。
+    ///
+    /// トップレベルの配列にしてあるのは、[`ViewerConfig`] と違ってフォールバックの
+    /// 「単一の開くアプリ」を持たないため。落ちる先は設定ではなく OS なので、括る器が要らない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_rules: Option<Vec<LaunchRuleConfig>>,
     /// ユーザー定義外部コマンド（ランチャー）の登録（#867）。`[[user_commands]]` の配列で、
     /// **並び順がランチャーの並び順**（利用者が設定ダイアログで入れ替える）。
     ///
@@ -770,10 +781,26 @@ impl AppConfig {
     /// **パターンか前置きを欠く行は落とす**。設定ダイアログは打ちかけの登録もそのまま保存できる
     /// ので、「起動先を決められない行が振り分けに効く」のを防ぐ判定はここへ寄せて 1 か所にする
     /// （`user_commands` と同じ方針）。
-    pub fn viewer_rules(&self) -> Vec<&ViewerRuleConfig> {
+    pub fn viewer_rules(&self) -> Vec<&LaunchRuleConfig> {
         self.viewer
             .as_ref()
             .and_then(|c| c.rules.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter(|rule| rule.is_runnable())
+            .collect()
+    }
+
+    /// `X` / Enter で開くアプリの拡張子別振り分け（#1358）。**登録順のまま**返す（＝評価順）。
+    ///
+    /// **パターンか前置きを欠く行は落とす**。理由は [`viewer_rules`](Self::viewer_rules) と
+    /// 同じで、判定を読み出し側の 1 か所へ寄せてある。
+    ///
+    /// ビューアー側と違い、どれにも一致しなかったときのフォールバックは設定に無い——落ちる先は
+    /// Windows の関連付け（`ShellActionFileSystem::execute`）そのものである。
+    pub fn open_rules(&self) -> Vec<&LaunchRuleConfig> {
+        self.open_rules
+            .as_deref()
             .unwrap_or_default()
             .iter()
             .filter(|rule| rule.is_runnable())
@@ -1373,9 +1400,10 @@ pub struct PaneConfig {
 /// 拡張子別の振り分けは #1358 の「汎用の開くアプリテーブル」と重なるが、**`V` の開き先を
 /// 決める場所はここ 1 か所**にする。`[viewer]`（`V`）と [`EditorConfig`]（`E`）が既に
 /// コマンドごとに分かれている構造へ「`V` も参照する別テーブル」を足すと、どちらが勝つかを
-/// 利用者もコードも毎回考えることになる。#1358 が扱うのは `X`/Enter 側と
-/// [`UserCommandConfig`] の絞り込みで、共有するのは器ではなく**ルールの型と照合器**
-/// （[`ViewerRuleConfig`] と [`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
+/// 利用者もコードも毎回考えることになる。#1358 が扱うのは `X`/Enter 側
+/// （[`AppConfig::open_rules`]）と [`UserCommandConfig`] の絞り込みで、共有するのは器ではなく
+/// **ルールの型と照合器**（[`LaunchRuleConfig`] と
+/// [`NameMatcher`](crate::application::name_matcher::NameMatcher)）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewerConfig {
     /// ビューアーを起動するコマンドラインの**前置き**。`None`/未設定・空白のみは「未登録」で、
@@ -1400,17 +1428,25 @@ pub struct ViewerConfig {
     /// ここは生の値を運ぶだけで、`None`/未設定は「振り分けなし＝#1384 以前の挙動」を意味する
     /// （[`IconConfig`] と同じ方針）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rules: Option<Vec<ViewerRuleConfig>>,
+    pub rules: Option<Vec<LaunchRuleConfig>>,
 }
 
-/// ビューアーの振り分け 1 件（#1384）。`[[viewer.rules]]` の 1 要素。
+/// 起動の振り分け 1 件（#1384 / #1358）。`[[viewer.rules]]` と `[[open_rules]]` の 1 要素。
+///
+/// **器は共有しないが、行の型は共有する。** `V` の開き先を決める場所（`[viewer]`）と `X` /
+/// Enter の開き先を決める場所（`[[open_rules]]`）は別々でなければならない（[`ViewerConfig`]
+/// の doc を参照）が、「どのパターンをどの前置きで開くか」という 1 行の形まで別にすると、
+/// 同じ書き方が片方でしか通らない、という利用者に説明の付かない差が生まれる。型名に
+/// `Viewer` を残さないのはそのためで、serde が見るキー（`patterns` / `command`）は
+/// #1384 のまま変わらない。
 ///
 /// パターンと前置きの**どちらかを欠く行は実行対象から落とす**（[`is_runnable`](Self::is_runnable)）。
 /// 設定ダイアログは打ちかけの登録もそのまま保存できる（編集途中の行を消さない）ので、
 /// 「選べない登録が振り分けに効いてしまう」のを防ぐ判定は
-/// [`AppConfig::viewer_rules`] へ寄せて 1 か所にする（[`UserCommandConfig`] と同じ方針）。
+/// [`AppConfig::viewer_rules`] / [`AppConfig::open_rules`] へ寄せて 1 か所にする
+/// （[`UserCommandConfig`] と同じ方針）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
-pub struct ViewerRuleConfig {
+pub struct LaunchRuleConfig {
     /// 対象のファイル名パターン（`*.log;*.txt`）。
     ///
     /// 読み方は**即時フィルター（`/`）と同一**——`*` / `?` を含めばファイル名全体に対する
@@ -1429,7 +1465,7 @@ pub struct ViewerRuleConfig {
     pub command: Option<String>,
 }
 
-impl ViewerRuleConfig {
+impl LaunchRuleConfig {
     /// 前後の空白を落としたパターン。空欄・空白のみは `None`。
     pub fn patterns(&self) -> Option<&str> {
         Self::non_empty(self.patterns.as_deref())
@@ -1642,6 +1678,19 @@ pub struct UserCommandConfig {
     /// 対象は絶対パスで渡るので、通常は指定しなくても動く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// この登録を出す対象のファイル名パターン（#1358）。未設定・空欄なら**常に出す**
+    /// （＝#1358 以前の挙動）。
+    ///
+    /// 読み方は [`LaunchRuleConfig::patterns`] と同一（`NameMatcher`）。Issue の原案は
+    /// `extensions = ["png", "jpg"]` という拡張子の配列だったが、**名前の絞り込みの書き方を
+    /// アプリ内で 1 つに保つ**ためにこちらへ揃えた——同じ `img[0-9]?.txt` が即時フィルターと
+    /// 振り分けとランチャーで違う意味を持つのを避ける。
+    ///
+    /// **絞り込みが効くのは候補を並べる場所だけ**（`Shift+X` のランチャーと `context_menus` の
+    /// 右クリックメニュー）。エイリアスやキー割当で名指しした起動は絞り込まない——利用者が
+    /// その登録を名指ししている以上、対象の名前で黙って無反応にするほうが説明が付かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patterns: Option<String>,
     /// この登録を出す右クリックメニュー（#1440）。`["item", "background"]` のように書く。
     ///
     /// 未設定・空配列なら従来どおり `Shift+X` のランチャー専用で、右クリックメニューには
@@ -1682,6 +1731,14 @@ impl UserCommandConfig {
     /// 作業ディレクトリのテンプレート。未設定・空欄なら `None`。
     pub fn working_dir(&self) -> Option<&str> {
         Self::non_empty(self.working_dir.as_deref())
+    }
+
+    /// 掲載する対象を絞るファイル名パターン（#1358）。未設定・空欄なら `None`＝常に掲載。
+    ///
+    /// **読めるかどうか（`NameMatcher` に通るか）はここでは見ない。** `is_runnable` に混ぜると、
+    /// パターンを打ち間違えただけで登録そのものがランチャーから消え、直す手掛かりが無くなる。
+    pub fn patterns(&self) -> Option<&str> {
+        Self::non_empty(self.patterns.as_deref())
     }
 
     /// ランチャーに出せる登録か（表示名と実行ファイルの両方がある）。
@@ -2929,6 +2986,106 @@ label = "旧ラベル"
         assert!(!roundtrip(config).jump_list_recent_enabled());
     }
 
+    /// `[[open_rules]]` を書いていない旧 config は「振り分けなし」＝どの項目も Windows の
+    /// 関連付けで開く（#1358 以前と同じ挙動）。
+    #[test]
+    fn open_rules_default_to_none_without_the_key() {
+        assert!(AppConfig::default().open_rules().is_empty());
+        assert!(AppConfig::default().open_rules.is_none());
+    }
+
+    /// `[[open_rules]]` は TOML を往復しても並び（＝評価順）と値が変わらない（#1358）。
+    #[test]
+    fn open_rules_survive_a_toml_roundtrip_in_order() {
+        let config = AppConfig {
+            open_rules: Some(vec![
+                LaunchRuleConfig {
+                    patterns: Some("*.md".to_string()),
+                    command: Some(r#""C:\tools\md.exe" --preview"#.to_string()),
+                },
+                LaunchRuleConfig {
+                    patterns: Some("*.log;*.txt".to_string()),
+                    command: Some("tail.exe".to_string()),
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string(&config).expect("AppConfig を TOML へ書き出せること");
+        assert!(toml_str.contains("[[open_rules]]"), "{toml_str}");
+
+        let parsed = roundtrip(config.clone());
+        assert_eq!(parsed.open_rules, config.open_rules);
+        let rules = parsed.open_rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].patterns(), Some("*.md"));
+        assert_eq!(rules[0].command(), Some(r#""C:\tools\md.exe" --preview"#));
+        assert_eq!(rules[1].patterns(), Some("*.log;*.txt"));
+    }
+
+    /// パターンか前置きを欠く行は `open_rules()` が落とす（config には残す）。
+    ///
+    /// 理由は `viewer_rules()` と同じ——設定ダイアログは打ちかけの登録もそのまま保存できる
+    /// ので、落とす判定は読み出し側の 1 か所へ寄せる。
+    #[test]
+    fn open_rules_drop_incomplete_entries_without_deleting_them() {
+        let config = AppConfig {
+            open_rules: Some(vec![
+                LaunchRuleConfig {
+                    patterns: Some("  ".to_string()),
+                    command: Some("blank-pattern.exe".to_string()),
+                },
+                LaunchRuleConfig {
+                    patterns: Some("*.md".to_string()),
+                    command: None,
+                },
+                LaunchRuleConfig {
+                    patterns: Some("*.log".to_string()),
+                    command: Some("tail.exe".to_string()),
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let rules = config.open_rules();
+        assert_eq!(rules.len(), 1, "使える行だけが残る");
+        assert_eq!(rules[0].patterns(), Some("*.log"));
+        assert_eq!(
+            config.open_rules.as_ref().map(Vec::len),
+            Some(3),
+            "config からは消さない（保存したのに開き直したら無くなった、を作らない）"
+        );
+    }
+
+    /// `patterns` を書いていない登録は絞り込みなし（#1358 以前の設定が無変更で動く）。
+    /// 空白のみも未指定へ畳む。
+    #[test]
+    fn user_command_patterns_fold_blank_values_to_unset() {
+        let cases = [
+            (None, None, "キーごと無い"),
+            (Some(""), None, "空文字列"),
+            (Some("   "), None, "空白のみ"),
+            (
+                Some("  *.png;*.jpg  "),
+                Some("*.png;*.jpg"),
+                "前後の空白は落とす",
+            ),
+        ];
+        for (raw, expected, desc) in cases {
+            let entry = UserCommandConfig {
+                name: Some("画像".to_string()),
+                program: Some("view.exe".to_string()),
+                patterns: raw.map(str::to_string),
+                ..Default::default()
+            };
+            assert_eq!(entry.patterns(), expected, "{desc}");
+            assert!(
+                entry.is_runnable(),
+                "{desc}: パターンの有無は実行可否に関わらない"
+            );
+        }
+    }
+
     /// 振り分けを書いていない旧 config は「振り分けなし」（#1384 以前と同じ挙動）。
     #[test]
     fn viewer_rules_default_to_none_without_the_section() {
@@ -2952,11 +3109,11 @@ label = "旧ラベル"
             viewer: Some(ViewerConfig {
                 command: Some("fallback.exe".to_string()),
                 rules: Some(vec![
-                    ViewerRuleConfig {
+                    LaunchRuleConfig {
                         patterns: Some("*.log;*.txt".to_string()),
                         command: Some(r#""C:\tools\tail.exe" -f"#.to_string()),
                     },
-                    ViewerRuleConfig {
+                    LaunchRuleConfig {
                         patterns: Some("*.bin".to_string()),
                         command: Some("hex.exe".to_string()),
                     },
@@ -2987,19 +3144,19 @@ label = "旧ラベル"
             viewer: Some(ViewerConfig {
                 command: None,
                 rules: Some(vec![
-                    ViewerRuleConfig {
+                    LaunchRuleConfig {
                         patterns: Some("  ".to_string()),
                         command: Some("v.exe".to_string()),
                     },
-                    ViewerRuleConfig {
+                    LaunchRuleConfig {
                         patterns: Some("*.log".to_string()),
                         command: Some("  ".to_string()),
                     },
-                    ViewerRuleConfig {
+                    LaunchRuleConfig {
                         patterns: None,
                         command: None,
                     },
-                    ViewerRuleConfig {
+                    LaunchRuleConfig {
                         patterns: Some("  *.bin  ".to_string()),
                         command: Some("  hex.exe  ".to_string()),
                     },

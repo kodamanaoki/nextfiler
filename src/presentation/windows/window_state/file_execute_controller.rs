@@ -74,6 +74,29 @@ enum ViewerBlocked {
     TooLong,
 }
 
+/// `X` / Enter で項目を開くとき、`[[open_rules]]`（#1358）が何を決めたか。
+///
+/// **この表は Windows の関連付けを置き換えるのではなく、上から被せるだけ**である。したがって
+/// 既定は [`Fallthrough`](Self::Fallthrough)——一致する行が無いときも、外部プロセスへ渡せない
+/// 項目のときも、#1358 以前とまったく同じ経路（置き場所の FS の能力どおり）へ落ちる。
+///
+/// [`ViewerAction`] と違い「未登録」に相当する枝を持たないのは、落ちる先が設定ではなく OS
+/// だから。振り分けを 1 件も書いていない利用者に知らせることは何も無い。
+#[derive(Debug, PartialEq, Eq)]
+enum OpenRuleAction {
+    /// 一致した行の前置きで起動する。
+    Launch(String),
+    /// 一致はしたが、組み立てたコマンドラインが `CreateProcessW` の長さ上限を超える。
+    ///
+    /// **関連付けへ落とさずトーストで知らせる。** 落とすと「振り分けを書いたのに既定のアプリで
+    /// 開いた」という、設定が効いていないのと区別の付かない結果になる（`V` の
+    /// [`ViewerBlocked::TooLong`] と同じ理由で、起動を試みてもいけない——失敗が
+    /// [`AppError::ExternalOpenFailed`] になり、原因の違う案内が出る）。
+    TooLong,
+    /// 振り分けは効かない。従来どおり置き場所の FS の能力で開く。
+    Fallthrough,
+}
+
 /// `E`（編集、#1886 / #1490）を押したときに実際に何が起きるか。
 ///
 /// [`ViewerAction`] と同じ理由でプロセス起動を伴わない判定部分を切り出してある（拒否条件は
@@ -637,6 +660,10 @@ impl FileExecuteController {
     /// リンク項目でなかったときと、解決できずに従来経路へフォールバックするときの両方から
     /// 呼ばれる。後者を「シェル実行」に固定してしまうと、シェル能力を持たないクラウド上の
     /// `.lnk` が解決できなかったときに**無反応**になる（#1062）。
+    ///
+    /// **`[[open_rules]]`（#1358）が効くのはここ**。上の 1〜3 の手前へ 1 段挟む形にしてあり、
+    /// 一致しなければ従来の経路がそのまま続く。入口（`X` / Enter / ダブルクリック / 右クリック
+    /// 「開く」）は既にここへ合流しているので、振り分けの適用点も 1 つで済む。
     fn open_directly(
         state: &mut WindowState,
         pane_index: usize,
@@ -648,6 +675,10 @@ impl FileExecuteController {
             Self::notify_error(state, window, &AppError::ExternalOpenUnavailable);
             return;
         };
+
+        if Self::launch_by_open_rule(state, window, fs.as_ref(), &target, name) {
+            return;
+        }
 
         if let Some(shell_fs) = fs.as_shell_actionable() {
             let _ = shell_fs.execute(&target, Some(window.0 as isize));
@@ -669,6 +700,89 @@ impl FileExecuteController {
         if let Err(error) = result {
             Self::notify_error(state, window, &error);
         }
+    }
+
+    /// `[[open_rules]]`（#1358）で開けたか。`true` なら起動したか理由を知らせたので、
+    /// 呼び出し側は従来経路へ進んではならない。
+    ///
+    /// 判定と副作用を分けてあり、判定は [`open_rule_action`](Self::open_rule_action) が持つ
+    /// （プロセスを起こさずに表として検証できる形）。ここは設定の読み出しと起動・通知だけ。
+    fn launch_by_open_rule(
+        state: &mut WindowState,
+        window: HWND,
+        fs: &dyn crate::domain::FileSystem,
+        target: &Path,
+        name: &str,
+    ) -> bool {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+        // 外部プロセスへ渡せるのは OS のファイルシステムパスだけ。クラウド／アーカイブ／
+        // 疑似 FS／ごみ箱／シェル名前空間の項目には対応する実体が無いので、振り分けを
+        // 引く前に落とす（`V` の `local_physical_source_ok` と同じ述語だが、見るのは
+        // **ペインの FS ではなく行の出所の FS**——横断集約一覧の行はペインの疑似 FS では
+        // 表せない, #1318）。
+        let passable = crate::domain::file_system::is_same_shell_backend(
+            fs,
+            state.services.file_system.as_ref(),
+        );
+        let path = target.to_path_buf();
+
+        match Self::open_rule_action(&config, passable, &path, name) {
+            OpenRuleAction::Launch(command) => {
+                if let Err(error) = crate::infrastructure::external_app_launch::open_in_external_app(
+                    &command,
+                    std::slice::from_ref(&path),
+                ) {
+                    Self::notify_error(state, window, &error);
+                }
+                true
+            }
+            OpenRuleAction::TooLong => {
+                if let Some(toast) = &mut state.ui.toast_manager {
+                    toast.show(ToastOptions::warning(crate::fl!(
+                        "toast-open-rule-command-too-long"
+                    )));
+                }
+                true
+            }
+            OpenRuleAction::Fallthrough => false,
+        }
+    }
+
+    /// `[[open_rules]]` の判定本体（#1358）。プロセスは起動せず、何をすべきかだけを返す。
+    ///
+    /// `passable` は「この項目を外部プロセスへ OS のパスとして渡せるか」。渡せない項目に
+    /// **振り分けを引かせない**のが要点で、引いてしまうと `V` の `NoRuleMatched` に相当する
+    /// 「一致しない」判断がクラウドの項目にも出て、直す先がパターンだと誤って読める。
+    ///
+    /// 長さは**組み立てた結果**で測る（#1490 の規約）。`X` が渡すのは常に 1 件だが、前置きは
+    /// 自由記述なのでここだけで上限に届きうる。
+    fn open_rule_action(
+        config: &crate::domain::config::AppConfig,
+        passable: bool,
+        path: &Path,
+        name: &str,
+    ) -> OpenRuleAction {
+        if !passable {
+            return OpenRuleAction::Fallthrough;
+        }
+        let rules = crate::application::launch_rules::LaunchRules::from_rules(config.open_rules());
+        let Some(command) = rules.resolve(name) else {
+            return OpenRuleAction::Fallthrough;
+        };
+        if !crate::infrastructure::external_app_launch::fits_command_line(
+            command,
+            std::slice::from_ref(&path.to_path_buf()),
+        ) {
+            return OpenRuleAction::TooLong;
+        }
+        OpenRuleAction::Launch(command.to_string())
     }
 
     /// 項目を開くときに使う **FS と、その FS へ渡すパス**を決める（#1318）。
@@ -857,7 +971,28 @@ impl FileExecuteController {
                 }
                 // 参照先は常にローカル物理パス（`.lnk` が保持できるのは `C:\…` / UNC のみ）
                 // なので、リンク項目が置かれているペインの FS ではなくローカル FS で実行する。
-                if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
+                //
+                // **振り分け（#1358）はここにも通す。** この枝が開くのは参照先のファイル**そのもの**
+                // だから——照合する名前も渡すパスも参照先のもので、同じファイルを一覧から直接
+                // 開いたときと違うアプリで開いては説明が付かない。
+                //
+                // **ローカル物理パス上の `.lnk` はここへ来ない。** そちらは
+                // [`ShortcutTarget::File`] → [`LinkOpen::OpenDirectly`] で `.lnk` 自体をシェルへ
+                // 渡す（`FileTargetMode::ExecuteLink`）ので、振り分けが照合するのは `.lnk` の名前に
+                // なる。これは #1358 の取りこぼしではなく #1062 の設計そのもの——参照先を取り出して
+                // 自前で起動すると、`.lnk` が持つ**引数・作業ディレクトリ・表示状態が失われる**
+                // （`foo.exe --flag` を指すショートカットが、単なる `foo.exe` の起動に化ける）。
+                // この枝はリモート FS 上の `.lnk` 専用で、そこでは `.lnk` 自体をシェルへ渡せない
+                // ため引数はもとから失われている。
+                let local_fs = state.services.file_system.clone();
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if Self::launch_by_open_rule(state, window, local_fs.as_ref(), &target, &name) {
+                    return;
+                }
+                if let Some(shell_fs) = local_fs.as_shell_actionable() {
                     let _ = shell_fs.execute(&target, Some(window.0 as isize));
                 }
             }
@@ -2001,6 +2136,77 @@ mod tests {
         );
     }
 
+    /// 解決後のローカル参照先にも `[[open_rules]]` が効く（#1358）。
+    ///
+    /// 照合するのは `.lnk` の名前（`app.lnk`）ではなく**参照先の名前**（`app.md`）。この枝が
+    /// 開くのは参照先のファイルそのものなので、一覧から直接開いたときと違うアプリで開いては
+    /// 説明が付かない。
+    ///
+    /// 上の `shortcut_resolved_executes_local_file_target_via_local_filesystem` は
+    /// `config_repository` を据えていない＝振り分け 0 件なので、**この配線を消しても緑のまま**に
+    /// なる。`open_directly` 側と同じ理由で、配線そのものを縛るテストを別に置く。
+    #[test]
+    fn an_open_rule_also_applies_to_a_resolved_local_link_target() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+        // 実在しない実行ファイルを指す（起動は失敗して通知へ落ちるが、**シェルへ渡さない**
+        // ことがここの主張なのでそれでよい）。
+        state.services.config_repository =
+            Some(Arc::new(FixedConfigStore(open_rules_config(&[(
+                "*.md",
+                "nextfiler-test-no-such-app.exe",
+            )]))));
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
+        let target = PathBuf::from(r"C:\docs\app.md");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            !local_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "参照先の名前が振り分けに一致したらシェルの関連付けは呼ばない: {:?}",
+            local_fs.get_calls()
+        );
+    }
+
+    /// 参照先の名前が一致しなければ、従来どおりシェルの関連付けで実行する（#1358）。
+    ///
+    /// 一致しない側も見ないと、上のテストは「振り分けを引いたから止まった」のか
+    /// 「そもそも実行しなくなった」のかを区別できない。
+    #[test]
+    fn an_unmatched_link_target_still_goes_to_the_shell() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
+        let local_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
+        let mut state = create_test_state_with_fs(pane_fs.clone());
+        state.services.file_system = local_fs.clone();
+        let _requested_paths = attach_job_manager(&mut state);
+        let _asked = stub_resolver(&mut state, ShortcutTarget::Unresolved);
+        state.services.config_repository =
+            Some(Arc::new(FixedConfigStore(open_rules_config(&[(
+                "*.md", "md.exe",
+            )]))));
+
+        let lnk = PathBuf::from("https://contoso.sharepoint.com/sites/T/Docs/app.lnk");
+        let target = PathBuf::from(r"C:\Program Files\app.exe");
+        FileExecuteController::open_file_item(&mut state, 0, &lnk, "app.lnk", null_window());
+        let payload = resolved_payload(&state, &lnk, ShortcutTarget::LocalFile(target.clone()));
+        FileExecuteController::handle_shortcut_resolved(&mut state, null_window(), payload);
+
+        assert!(
+            local_fs.get_calls().contains(&CallLog::Execute(target)),
+            "一致しない参照先は関連付けへ落ちるべき: {:?}",
+            local_fs.get_calls()
+        );
+    }
+
     /// 陳腐化判定は非シェル FS でも効く（#1062）。`JobId` の照合は FS 能力に依らない。
     #[test]
     fn shortcut_resolved_discards_stale_result_on_non_shell_filesystem() {
@@ -2231,14 +2437,14 @@ mod tests {
     ///
     /// `command` が `None` かつ `rules` が空なら「`[viewer]` セクションごと無い」旧 config。
     fn set_viewer_config(state: &mut WindowState, command: Option<&str>, rules: &[(&str, &str)]) {
-        use crate::domain::config::{ViewerConfig, ViewerRuleConfig};
+        use crate::domain::config::{LaunchRuleConfig, ViewerConfig};
 
         let viewer = (command.is_some() || !rules.is_empty()).then(|| ViewerConfig {
             command: command.map(str::to_string),
             rules: (!rules.is_empty()).then(|| {
                 rules
                     .iter()
-                    .map(|(patterns, command)| ViewerRuleConfig {
+                    .map(|(patterns, command)| LaunchRuleConfig {
                         patterns: Some((*patterns).to_string()),
                         command: Some((*command).to_string()),
                     })
@@ -3304,6 +3510,161 @@ mod tests {
             dialog.error_calls.lock().unwrap().len(),
             1,
             "通知は 1 本にまとめるべき"
+        );
+    }
+
+    // ===== `X` / Enter の開くアプリ振り分け（#1358、`[[open_rules]]`）=====
+
+    /// `[[open_rules]]` を差し替えた `AppConfig`。
+    fn open_rules_config(rules: &[(&str, &str)]) -> crate::domain::config::AppConfig {
+        crate::domain::config::AppConfig {
+            open_rules: (!rules.is_empty()).then(|| {
+                rules
+                    .iter()
+                    .map(
+                        |(patterns, command)| crate::domain::config::LaunchRuleConfig {
+                            patterns: Some((*patterns).to_string()),
+                            command: Some((*command).to_string()),
+                        },
+                    )
+                    .collect()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 振り分けが無い設定では何も変わらない（#1358 以前とまったく同じ経路へ落ちる）。
+    #[test]
+    fn without_open_rules_everything_falls_through() {
+        let config = open_rules_config(&[]);
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(&config, true, Path::new(r"C:\a.txt"), "a.txt"),
+            OpenRuleAction::Fallthrough
+        );
+    }
+
+    /// 一致した行の前置きで起動する。一致しない名前は関連付けへ落ちる。
+    #[test]
+    fn a_matching_open_rule_decides_the_command() {
+        let config = open_rules_config(&[("*.md", "md.exe"), ("*.log;*.txt", "tail.exe")]);
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                true,
+                Path::new(r"C:\readme.md"),
+                "readme.md"
+            ),
+            OpenRuleAction::Launch("md.exe".to_string())
+        );
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                true,
+                Path::new(r"C:\app.log"),
+                "app.log"
+            ),
+            OpenRuleAction::Launch("tail.exe".to_string())
+        );
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                true,
+                Path::new(r"C:\photo.png"),
+                "photo.png"
+            ),
+            OpenRuleAction::Fallthrough,
+            "一致しなければ Windows の関連付けへ落ちる"
+        );
+    }
+
+    /// 外部プロセスへ渡せない項目（クラウド / 書庫 / 疑似 FS / ごみ箱）は**振り分けを引かない**。
+    ///
+    /// 引いてしまうと、パターンには当たるのにパスを渡せない、という起動できない組み合わせが
+    /// できる。ここで落とすことで、そういう項目は #1358 以前と同じ経路
+    /// （Office URI / ブラウザー / 「開く先がありません」）のまま残る。
+    #[test]
+    fn an_item_that_cannot_be_passed_to_a_process_never_consults_the_open_rules() {
+        let config = open_rules_config(&[("*.md", "md.exe")]);
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                false,
+                Path::new("gdrive://abc123"),
+                "readme.md"
+            ),
+            OpenRuleAction::Fallthrough
+        );
+    }
+
+    /// 組み立てたコマンドラインが上限を超えるなら、**関連付けへ落とさず**理由を知らせる。
+    ///
+    /// 落とすと「振り分けを書いたのに既定のアプリで開いた」になり、設定が効いていないのと
+    /// 区別が付かない（#1490 / #1384 と同じ規約）。
+    #[test]
+    fn an_open_rule_over_the_command_line_limit_warns_instead_of_falling_through() {
+        let long = "x".repeat(crate::infrastructure::external_app_launch::MAX_COMMAND_LINE);
+        let config = open_rules_config(&[("*.md", &long)]);
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                true,
+                Path::new(r"C:\readme.md"),
+                "readme.md"
+            ),
+            OpenRuleAction::TooLong
+        );
+    }
+
+    /// 一致したら**シェルの関連付け実行は呼ばれない**。
+    ///
+    /// 判定だけを表で見ていると、配線を忘れても（あるいは判定を通さない枝が残っても）緑の
+    /// ままになる。ここが見ているのは `open_file_item` の経路にその判定が挟まっていること。
+    #[test]
+    fn a_matching_open_rule_replaces_the_shell_association() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let (mut state, _dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        // 実在しない実行ファイルを指す（起動は失敗して通知へ落ちるが、**シェルへ渡さない**
+        // ことがここの主張なのでそれでよい）。
+        state.services.config_repository =
+            Some(Arc::new(FixedConfigStore(open_rules_config(&[(
+                "*.md",
+                "nextfiler-test-no-such-app.exe",
+            )]))));
+
+        let path = PathBuf::from(r"C:\readme.md");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "readme.md", null_window());
+
+        assert!(
+            !pane_fs
+                .get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::Execute(_))),
+            "振り分けが効いたらシェルの関連付けは呼ばない: {:?}",
+            pane_fs.get_calls()
+        );
+    }
+
+    /// 一致しなければ従来どおりシェルの関連付けで開く。
+    #[test]
+    fn an_unmatched_name_still_goes_to_the_shell() {
+        let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]).shell_actionable());
+        let (mut state, _dialog) = create_test_state_observing_dialogs(pane_fs.clone());
+        state.services.config_repository =
+            Some(Arc::new(FixedConfigStore(open_rules_config(&[(
+                "*.md", "md.exe",
+            )]))));
+
+        let path = PathBuf::from(r"C:\photo.png");
+        FileExecuteController::open_file_item(&mut state, 0, &path, "photo.png", null_window());
+
+        assert!(
+            pane_fs.get_calls().contains(&CallLog::Execute(path)),
+            "一致しない名前は関連付けへ落ちるべき: {:?}",
+            pane_fs.get_calls()
         );
     }
 }
