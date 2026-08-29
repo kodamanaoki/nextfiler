@@ -70,7 +70,15 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-const BUTTON_W: i32 = 110;
+/// ボタンの幅。**位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ値でなければ
+/// ならない**ので、そちらの [`BUTTON_WIDTH`] をそのまま使う。
+///
+/// 独自の値（110）を置いていたら、144 DPI の実機で**右のボタンがクライアント領域を 3px はみ出し、
+/// 2 つのボタンが 3px 重なった**（実測。文字は切れないので目視では気付きにくい）。位置は
+/// ヘルパーの 96 を前提に計算され、描画だけが 110 で行われるため——**幅を 2 か所に持った時点で
+/// 破綻が確定する**。兄弟のダイアログ（`file_verify` / `sync_preview` / `connections`）は
+/// いずれも 96 で、外れていたのはここだけだった。
+const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
@@ -358,4 +366,45 @@ pub fn show(
         let _ = Rc::from_raw(state_ptr);
     }
     selected.borrow().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **ボタンの帯がクライアント領域からはみ出さず、隣と重ならないこと。**
+    ///
+    /// 位置は [`DialogHelper::calc_right_aligned_buttons`] が決め、描画の幅は [`BUTTON_W`] が
+    /// 決める——**幅を 2 か所に持つと、値がずれた瞬間に静かに壊れる**。実際 110 を独自に
+    /// 置いていたときは、144 DPI の実機で右のボタンがクライアント右端を 3px 超え、2 つが 3px
+    /// 重なっていた。文字は切れないので、**文言の長さを測るテストでは捕まらない**。
+    ///
+    /// DPI を複数見るのは、スケール後の丸めで初めて出る差を拾うため（この不具合は 144 DPI の
+    /// 実機で見つかった）。
+    #[test]
+    fn the_button_row_fits_inside_the_dialog() {
+        for dpi in [96u32, 120, 144, 150, 192] {
+            let client = s(DIALOG_CLIENT_WIDTH, dpi);
+            let width = s(BUTTON_W, dpi);
+            let xs = DialogHelper::calc_right_aligned_buttons(client, 2, dpi);
+            assert_eq!(xs.len(), 2);
+            assert!(
+                xs[0] >= 0,
+                "{dpi} DPI: 左のボタンがクライアント左端より外に出ている（x={}）",
+                xs[0]
+            );
+            assert!(
+                xs[0] + width <= xs[1],
+                "{dpi} DPI: ボタンが重なっている（左 {}..{}、右 {}）",
+                xs[0],
+                xs[0] + width,
+                xs[1]
+            );
+            assert!(
+                xs[1] + width <= client,
+                "{dpi} DPI: 右のボタンがクライアント右端 {client} を {} はみ出している",
+                xs[1] + width - client
+            );
+        }
+    }
 }
