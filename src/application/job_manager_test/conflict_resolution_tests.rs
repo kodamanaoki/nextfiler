@@ -638,6 +638,7 @@ fn run_unattended_transfer_timed(
             acl: Default::default(),
             preserve_dir_timestamps: false,
             unattended: policy,
+            timestamp_tolerance: Default::default(),
         })
     } else {
         Box::new(CopyJob {
@@ -648,6 +649,7 @@ fn run_unattended_transfer_timed(
             acl: Default::default(),
             preserve_dir_timestamps: false,
             unattended: policy,
+            timestamp_tolerance: Default::default(),
         })
     };
 

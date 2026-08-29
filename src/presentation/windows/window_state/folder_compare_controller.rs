@@ -15,6 +15,22 @@ use windows::Win32::Foundation::HWND;
 pub struct FolderCompareController;
 
 impl FolderCompareController {
+    /// 更新日時を「同時刻」とみなす許容差を設定から解く（#1485）。
+    ///
+    /// **比較の許容差を読む場所はここ 1 か所**。マーク（#861）とフォルダー同期（#940）は同じ
+    /// [`FolderIndex`] を通るので、片方だけ別の窓口から読むと、同じ 2 つのフォルダーを見比べた
+    /// 結果がマークと同期プレビューで食い違う。`config_repository` 未設定（テスト）は既定。
+    pub fn timestamp_tolerance(
+        state: &WindowState,
+    ) -> crate::domain::timestamp_tolerance::TimestampTolerance {
+        state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load().timestamp_tolerance())
+            .unwrap_or_default()
+    }
+
     /// `compare-mark`（`IDM_COMPARE_MARK`）の本体。
     ///
     /// 2 ペイン表示でなければ toast で知らせて何もしない（比較相手が無いため）。ダイアログを
@@ -48,7 +64,7 @@ impl FolderCompareController {
             .get_current_fs()
             .name_equivalence()
             .stricter(other_pane.get_current_fs().name_equivalence());
-        let mut index = FolderIndex::new(case);
+        let mut index = FolderIndex::new(case, Self::timestamp_tolerance(state));
         // 相手側は**フィルターを無視した全項目**で索引する。逆ペインで `*.jpg` を絞り込んだまま
         // 比較すると、隠れているだけの `a.txt` が索引に無く「逆ペインに無い」と誤マークされ、
         // そのまま差分コピーへ進んでしまうため（自ペイン側は逆に、見えている行だけをマークする
@@ -89,5 +105,64 @@ impl FolderCompareController {
             )));
         }
         StatusUiController::update_status_bar(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::{AppConfig, FileOperationsConfig};
+    use crate::domain::timestamp_tolerance::TimestampTolerance;
+    use crate::presentation::windows::window_state::pane_test_support::{
+        FixedConfigStore, create_test_state,
+    };
+    use std::sync::Arc;
+
+    fn state_with_tolerance(secs: Option<u32>) -> WindowState {
+        let mut state = create_test_state();
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: None,
+                unattended: None,
+                timestamp_tolerance_secs: secs,
+            }),
+            ..Default::default()
+        })));
+        state
+    }
+
+    /// 比較の許容差は設定から解かれてこの窓口に出る（#1485）。
+    ///
+    /// **既定でない値で測る**——既定（2 秒）で測ると、設定を読まずに `Default::default()` を
+    /// 返す実装でも緑のまま通る。マーク（#861）と同期（#940）はどちらもこの 1 か所を読むので、
+    /// ここが設定に届いていなければ両方が黙って既定で動く。
+    #[test]
+    fn the_tolerance_comes_from_the_config() {
+        assert_eq!(
+            FolderCompareController::timestamp_tolerance(&state_with_tolerance(Some(0))),
+            TimestampTolerance::STRICT
+        );
+        assert_eq!(
+            FolderCompareController::timestamp_tolerance(&state_with_tolerance(Some(3600))),
+            TimestampTolerance::from_secs(3600)
+        );
+        // 未設定は既定。
+        assert_eq!(
+            FolderCompareController::timestamp_tolerance(&state_with_tolerance(None)),
+            TimestampTolerance::default()
+        );
+    }
+
+    /// `config_repository` を持たない状態（テスト・ヘッドレス）でも既定で動く。
+    #[test]
+    fn a_state_without_a_config_repository_falls_back_to_the_default() {
+        let state = create_test_state();
+        assert!(state.services.config_repository.is_none());
+        assert_eq!(
+            FolderCompareController::timestamp_tolerance(&state),
+            TimestampTolerance::default()
+        );
     }
 }

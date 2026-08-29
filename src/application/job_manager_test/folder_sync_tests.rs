@@ -71,6 +71,7 @@ fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<SyncScan>>) -> SyncS
         source_fs: fs.clone(),
         target_fs: fs.clone(),
         collected: collected.clone(),
+        timestamp_tolerance: Default::default(),
     }
 }
 

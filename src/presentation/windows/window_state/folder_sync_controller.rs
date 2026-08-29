@@ -81,6 +81,11 @@ impl FolderSyncController {
             target_fs: target.get_current_fs(),
         };
 
+        // 許容差は**比較マークと同じ窓口**から取る（#1485）。ここで別に読むと、同じ 2 つの
+        // フォルダーがマークと同期プレビューで違う差分に見える。
+        let tolerance =
+            super::folder_compare_controller::FolderCompareController::timestamp_tolerance(state);
+
         state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-scan"));
         let collected = pending.collected.clone();
         let source_root = pending.source_root.clone();
@@ -91,8 +96,14 @@ impl FolderSyncController {
         // 外へ持ち出す。Undo 文脈は登録しない（同期はコピーと削除が混在し 1 手で戻せない）。
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
-            let id =
-                jm.request_sync_scan(source_root, target_root, source_fs, target_fs, collected);
+            let id = jm.request_sync_scan(
+                source_root,
+                target_root,
+                source_fs,
+                target_fs,
+                collected,
+                tolerance,
+            );
             submitted = Some(id);
             Some(id)
         });

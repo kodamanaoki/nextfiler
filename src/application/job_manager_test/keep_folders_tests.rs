@@ -268,6 +268,7 @@ fn copy_places_items_under_their_own_location() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(
             &[
                 ("C:\\proj\\src\\a\\x.rs", "src\\a"),
@@ -305,6 +306,7 @@ fn copy_places_items_without_a_location_directly_under_the_destination() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(
             &[
                 ("C:\\proj\\readme.md", ""),
@@ -350,6 +352,7 @@ fn move_places_items_under_their_own_location() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(
             &[
                 ("C:\\proj\\src\\a\\x.rs", "src\\a"),
@@ -391,6 +394,7 @@ fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(
             &[
                 ("C:\\proj\\src\\a\\x.rs", "src\\a"),
@@ -445,6 +449,7 @@ fn a_transfer_across_two_filesystems_stays_irreversible() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items,
         dest: PathBuf::from("D:\\out"),
         dest_fs: one_dyn.clone(),
@@ -467,6 +472,7 @@ fn transfer_without_rel_dirs_is_unchanged() {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
+        timestamp_tolerance: Default::default(),
         items: srcs(&[("C:\\proj\\a.txt", ""), ("C:\\proj\\b.txt", "")], &fs_dyn),
         dest: PathBuf::from("D:\\out"),
         dest_fs: fs_dyn.clone(),

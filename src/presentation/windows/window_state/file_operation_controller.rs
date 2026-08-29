@@ -35,6 +35,12 @@ pub(super) struct TransferPolicy {
     /// 戻し先に何かあるのは「取り消したい操作が上書きしていた」ときで、その既存を無人の
     /// 方針で黙って処理すると、取り消しが 2 度目の破壊になる。
     pub(super) unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログの「新しい」印に効く。
+    ///
+    /// **Undo の戻し転送でも設定どおり**（`unattended` と違う）。無人モードは「何をするか」を
+    /// 決めるので戻し転送では黙らせるが、こちらは「何を新しいと表示するか」で、書き換える
+    /// ものを増やさない。
+    pub(super) timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl TransferPolicy {
@@ -49,6 +55,7 @@ impl TransferPolicy {
             move_acl: config.move_acl_action(),
             preserve_dir_timestamps: config.preserve_dir_timestamps(),
             unattended: config.unattended_policy(),
+            timestamp_tolerance: config.timestamp_tolerance(),
         }
     }
 
@@ -64,6 +71,7 @@ impl TransferPolicy {
             acl,
             preserve_dir_timestamps: self.preserve_dir_timestamps,
             unattended: self.unattended,
+            timestamp_tolerance: self.timestamp_tolerance,
         }
     }
 }
@@ -4013,6 +4021,7 @@ mod tests {
                 move_acl: Some("reinherit".to_string()),
                 preserve_dir_timestamps: Some(true),
                 unattended: Some(UnattendedPolicy::Skip.as_config_str().to_string()),
+                timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
@@ -4118,6 +4127,7 @@ mod tests {
                 move_acl: None,
                 preserve_dir_timestamps: Some(true),
                 unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
+                timestamp_tolerance_secs: None,
             }),
             ..Default::default()
         };
@@ -4126,6 +4136,44 @@ mod tests {
         assert_eq!(behavior.acl, AclAction::PreserveFromSource);
         assert!(behavior.preserve_dir_timestamps);
         assert_eq!(behavior.unattended, Some(UnattendedPolicy::KeepNewer));
+    }
+
+    /// 更新日時の許容誤差（#1485）も設定 1 世代から解かれ、[`TransferBehavior`] まで届く。
+    ///
+    /// **既定でない値を置いて測る**——既定（2 秒）で測ると、`from_config` が設定を読まずに
+    /// `Default::default()` を入れていても緑のまま通る。
+    ///
+    /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
+    #[test]
+    fn the_behaviour_carries_the_timestamp_tolerance() {
+        use crate::domain::acl::AclAction;
+        use crate::domain::config::{AppConfig, FileOperationsConfig};
+        use crate::domain::timestamp_tolerance::TimestampTolerance;
+
+        let config = AppConfig {
+            file_operations: Some(FileOperationsConfig {
+                copy_acl: None,
+                move_acl: None,
+                preserve_dir_timestamps: None,
+                unattended: None,
+                timestamp_tolerance_secs: Some(0),
+            }),
+            ..Default::default()
+        };
+        let policy = TransferPolicy::from_config(&config);
+        assert_eq!(policy.timestamp_tolerance, TimestampTolerance::STRICT);
+        assert_eq!(
+            policy
+                .behavior(AclAction::SystemDefault)
+                .timestamp_tolerance,
+            TimestampTolerance::STRICT
+        );
+
+        // セクションごと無い旧 config は既定の 2 秒。
+        assert_eq!(
+            TransferPolicy::from_config(&AppConfig::default()).timestamp_tolerance,
+            TimestampTolerance::default()
+        );
     }
 
     #[test]

@@ -229,6 +229,7 @@ fn run(
             acl: action,
             preserve_dir_timestamps: false,
             unattended: None,
+            timestamp_tolerance: Default::default(),
         }
         .execute(&ctx)
     } else {
@@ -240,6 +241,7 @@ fn run(
             acl: action,
             preserve_dir_timestamps: false,
             unattended: None,
+            timestamp_tolerance: Default::default(),
         }
         .execute(&ctx)
     };

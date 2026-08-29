@@ -1224,6 +1224,8 @@ settings-startup-home = Open Home
 settings-startup-browse = Browse...
 
 dialog-settings-category-file-operations = File operations
+dialog-settings-category-file-operations-acl = Permissions
+dialog-settings-category-file-operations-timestamps = Timestamps
 settings-file-operations-description = Choose how copying and moving treat access control (NTFS permissions). Both defaults match Windows. Changing a setting rewrites the permissions of the transferred items once the transfer is done. This applies between local folders on the same drive only — cloud and network locations ignore it.
 settings-file-operations-copy-acl-label = Permissions on copies and duplicates
 settings-file-operations-copy-acl-inherit = Inherit from the destination folder (same as Windows)
@@ -1233,6 +1235,8 @@ settings-file-operations-move-acl-keep = Keep the permissions they came with (sa
 settings-file-operations-move-acl-reinherit = Inherit from the destination folder again
 settings-file-operations-preserve-dir-timestamps = Keep folder modified dates when copying and moving
 settings-file-operations-preserve-dir-timestamps-description = Sets the modified date of each transferred folder back to the source folder's. When off, it becomes the time the contents were written. If you merge into a folder that already exists, that folder's own modified date takes the source's date too. Cloud and remote locations follow this only where they support changing dates.
+settings-timestamps-tolerance-label = Modified date tolerance (seconds)
+settings-timestamps-tolerance-description = Treats two modified dates as the same when they differ by no more than this many seconds. Leave it blank for 2 seconds. USB sticks (FAT / exFAT) and archives can only store dates in 2-second steps, and a round trip through cloud storage rounds off the sub-second part, so identical files keep showing up as "newer" without this. It applies in three places: Mark by Folder Comparison, Synchronize Folders, and the "newer" marker in the overwrite prompt. Enter 0 to tell apart differences below one second. Enter 3600 for places that shift by an hour with daylight saving. It does not apply to the unattended "keep the newer copy" policy, which Windows decides on its own.
 dialog-settings-category-confirm-automation = Confirmations
 dialog-settings-category-confirm-before = Before acting
 dialog-settings-category-confirm-unattended = Unattended

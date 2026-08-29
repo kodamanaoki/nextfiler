@@ -83,6 +83,15 @@ pub struct ConflictInfo {
     pub source: ConflictSide,
     /// 既に宛先にある側。
     pub dest: ConflictSide,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。ダイアログが「新しい」印を付ける判定に使う。
+    ///
+    /// **刻むのは [`ConflictResolver`] の 1 か所**（delegate へ尋ねる直前）。競合を検出する経路は
+    /// FS ごとに散っており（クラウド・WebDAV・S3・FS 跨ぎ）、そこに設定は届いていない——
+    /// 全経路へ運ぶより、どの経路も必ず通るリゾルバで刻むほうが取りこぼしが無い。
+    ///
+    /// 既定はここも設定の既定（2 秒）。刻まれなかった `ConflictInfo` は「設定を触っていない
+    /// 利用者と同じ扱い」になるだけで、判定が壊れる向きには倒れない。
+    pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl ConflictInfo {
@@ -104,7 +113,17 @@ impl ConflictInfo {
             dest_name: None,
             source,
             dest,
+            timestamp_tolerance: Default::default(),
         }
+    }
+
+    /// 更新日時の許容差を刻む（#1485）。[`ConflictResolver`] が delegate へ尋ねる直前に呼ぶ。
+    pub fn with_timestamp_tolerance(
+        mut self,
+        tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    ) -> Self {
+        self.timestamp_tolerance = tolerance;
+        self
     }
 
     /// 宛先に実在する項目の名前を添える。
@@ -231,6 +250,11 @@ pub struct ConflictResolver<'a> {
     /// ローカルのネイティブ転送）はどれも既に `&mut ConflictResolver` を受け取っているので、
     /// FS の署名を 1 つも変えずに方針が全経路へ届く。
     unattended: Option<UnattendedPolicy>,
+    /// 更新日時を「同時刻」とみなす許容差（#1485）。delegate へ尋ねる直前に
+    /// [`ConflictInfo`] へ刻み、ダイアログの「新しい」印がこれに従う。
+    ///
+    /// **無人モードの [`UnattendedPolicy::KeepNewer`] はこれを見ない**（[`keep_newer`] 参照）。
+    timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
 }
 
 impl<'a> ConflictResolver<'a> {
@@ -245,6 +269,7 @@ impl<'a> ConflictResolver<'a> {
             overwrote: false,
             preapproved: false,
             unattended: None,
+            timestamp_tolerance: Default::default(),
         }
     }
 
@@ -264,18 +289,25 @@ impl<'a> ConflictResolver<'a> {
         }
     }
 
-    /// 設定から解いた方針でリゾルバを作る。`None` なら [`new`](Self::new) と同じ。
+    /// 設定から解いた方針と許容差でリゾルバを作る。`policy` が `None` なら
+    /// [`new`](Self::new) と同じ振る舞い。
     ///
     /// 「無人モードか否か」の分岐をここ 1 か所に閉じる——`CopyJob` と `MoveJob` で同じ
-    /// `match` を書くと、片方だけ既定の向きを変えられる。
+    /// `match` を書くと、片方だけ既定の向きを変えられる。`timestamp_tolerance`（#1485）も
+    /// 同じ理由でここから配る。
     pub fn for_policy(
         delegate: &'a dyn JobUiDelegate,
         multiple: bool,
         policy: Option<UnattendedPolicy>,
+        timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
     ) -> Self {
-        match policy {
+        let base = match policy {
             Some(policy) => Self::with_unattended(delegate, multiple, policy),
             None => Self::new(delegate, multiple),
+        };
+        Self {
+            timestamp_tolerance,
+            ..base
         }
     }
 
@@ -297,6 +329,9 @@ impl<'a> ConflictResolver<'a> {
             keep_both_all: false,
             overwrote: false,
             preapproved: true,
+            // 事前承認は delegate へ尋ねないので、刻む先のダイアログが無い（#1485）。差分の
+            // 判定は走査（`SyncScanJob`）が済ませており、そこには設定が届いている。
+            timestamp_tolerance: Default::default(),
             // 同期は**尋ねずに上書きする**点で無人モードと似ているが、根拠が違う——
             // あちらは利用者が事前に一覧を承認した結果で、こちらは設定に書かれた既定。
             // ここへ `Overwrite` を入れると、同期がローカルのフラグ写像で無人モードと
@@ -377,7 +412,12 @@ impl<'a> ConflictResolver<'a> {
         if self.overwrite_all {
             return ConflictResolution::Overwrite;
         }
-        match self.delegate.ask_overwrite(conflict, self.multiple) {
+        // 許容差はここで刻む（#1485）。競合を作る側（FS 実装）に設定は届いていないので、
+        // **どの経路も必ず通るこの 1 点**で足す。clone が起きるのは実際に尋ねる枝だけ。
+        let conflict = conflict
+            .clone()
+            .with_timestamp_tolerance(self.timestamp_tolerance);
+        match self.delegate.ask_overwrite(&conflict, self.multiple) {
             OverwriteChoice::Overwrite => ConflictResolution::Overwrite,
             OverwriteChoice::OverwriteAll => {
                 self.overwrite_all = true;
@@ -403,6 +443,17 @@ impl<'a> ConflictResolver<'a> {
 /// **出所が厳密に新しいときだけ上書き**する。同時刻は上書きしない——内容が同じとは限らないが、
 /// 無人モードで尋ねられない以上、書き換えない側に倒すほうが失うものが無い。片方でも更新日時が
 /// 取れない FS（アーカイブ内・一部のクラウド）でも同じ理由でスキップする。
+///
+/// # 許容差（#1485）を**見ない**理由
+///
+/// ローカルのネイティブ転送はこの方針をシェルの `FOFX_KEEPNEWERFILE` に預けており、許容差を
+/// 渡す手段が無い（フラグは日時の比較そのものを OS がやる）。ここだけ緩めると、**同じ設定・
+/// 同じ操作が宛先の種類で別物になる**——1 秒新しいファイルがローカルでは上書きされ、クラウドでは
+/// スキップされる。`local_filesystem::transfer::expand_colliding_folders` がフォルダー衝突の
+/// 粒度をわざわざ揃えているのと同じ理由で、ここは割らない。
+///
+/// 許容差が効くのは**表示側**（上書き確認ダイアログの「新しい」印）と比較・同期の判定で、
+/// そこは NextFiler が自分で比べているので全 FS で同じ規則にできる。
 fn keep_newer(conflict: &ConflictInfo) -> ConflictResolution {
     match (conflict.source.modified, conflict.dest.modified) {
         (Some(src), Some(dest)) if src > dest => ConflictResolution::Overwrite,
@@ -798,13 +849,81 @@ mod tests {
     #[test]
     fn for_policy_falls_back_to_asking() {
         let d = delegate(OverwriteChoice::Overwrite);
-        let mut ask = ConflictResolver::for_policy(&d, true, None);
+        let mut ask = ConflictResolver::for_policy(&d, true, None, Default::default());
         assert_eq!(ask.resolve(&info("a")), ConflictResolution::Overwrite);
         assert_eq!(d.calls.load(Ordering::Relaxed), 1, "尋ねていない");
         assert_eq!(ask.unattended(), None);
 
-        let policy = ConflictResolver::for_policy(&d, true, Some(UnattendedPolicy::Skip));
+        let policy = ConflictResolver::for_policy(
+            &d,
+            true,
+            Some(UnattendedPolicy::Skip),
+            Default::default(),
+        );
         assert_eq!(policy.unattended(), Some(UnattendedPolicy::Skip));
+    }
+
+    /// 更新日時の許容差はリゾルバが `ConflictInfo` へ刻んでからダイアログへ渡す（#1485）。
+    ///
+    /// 競合を作るのは FS 実装で、そこに設定は届いていない——**尋ねる直前の 1 点**で足す形が
+    /// 崩れると、ダイアログの「新しい」印だけが設定を無視する。届いた値そのものを見るのは、
+    /// 「新しい」印の出方を見るテストでは**刻み忘れと許容差 0 の設定が区別できない**ため。
+    #[test]
+    fn the_resolver_stamps_the_tolerance_onto_the_conflict_it_asks_about() {
+        use crate::domain::timestamp_tolerance::TimestampTolerance;
+        use std::sync::Mutex;
+
+        struct Recording(Mutex<Vec<ConflictInfo>>);
+        impl JobUiDelegate for Recording {
+            fn ask_overwrite(&self, conflict: &ConflictInfo, _multiple: bool) -> OverwriteChoice {
+                self.0.lock().unwrap().push(conflict.clone());
+                OverwriteChoice::Skip
+            }
+        }
+
+        let d = Recording(Mutex::new(Vec::new()));
+        let tolerance = TimestampTolerance::from_secs(3600);
+        let mut r = ConflictResolver::for_policy(&d, true, None, tolerance);
+        // 競合そのものは既定の許容差を持って作られる（FS 実装は設定を知らない）。
+        let raw = timed(Some(200), Some(100));
+        assert_eq!(raw.timestamp_tolerance, TimestampTolerance::default());
+        assert_eq!(r.resolve(&raw), ConflictResolution::Skip);
+
+        let seen = d.0.lock().unwrap();
+        assert_eq!(seen.len(), 1, "尋ねていない");
+        assert_eq!(seen[0].timestamp_tolerance, tolerance, "刻まれていない");
+        // 刻んだのは許容差だけで、比較材料は素通り。
+        assert_eq!(seen[0].source, raw.source);
+        assert_eq!(seen[0].dest, raw.dest);
+        assert_eq!(seen[0].name, raw.name);
+    }
+
+    /// 「新しい方を残す」は許容差を**見ない**（#1485）。
+    ///
+    /// ローカル同士は `FOFX_KEEPNEWERFILE` に預けており日時を比べるのは Windows 側で、ここだけ
+    /// 緩めると同じ設定・同じ操作が宛先の種類で別物になる。緩い許容差を渡しても 1 秒差で
+    /// 上書きへ倒れることを固定する。
+    #[test]
+    fn keep_newer_ignores_the_timestamp_tolerance() {
+        use crate::domain::timestamp_tolerance::TimestampTolerance;
+
+        let d = delegate(OverwriteChoice::Cancel);
+        let mut r = ConflictResolver::for_policy(
+            &d,
+            true,
+            Some(UnattendedPolicy::KeepNewer),
+            TimestampTolerance::from_secs(3600),
+        );
+        assert_eq!(
+            r.resolve(&timed(Some(101), Some(100))),
+            ConflictResolution::Overwrite,
+            "1 秒新しいだけで上書きする（許容差に従っていない）"
+        );
+        assert_eq!(
+            r.resolve(&timed(Some(100), Some(101))),
+            ConflictResolution::Skip
+        );
+        assert_eq!(d.calls.load(Ordering::Relaxed), 0, "尋ねている");
     }
 
     /// 綴りと方針が 1 対 1 で往復する。保存側と読み側を別々に書くと、値を 1 つ足した瞬間に

@@ -295,6 +295,7 @@ mod tests {
             move_acl: None,
             preserve_dir_timestamps: None,
             unattended: Some(UnattendedPolicy::KeepNewer.as_config_str().to_string()),
+            timestamp_tolerance_secs: None,
         };
         assert_eq!(
             unattended_index(saved.unattended.as_deref()),
