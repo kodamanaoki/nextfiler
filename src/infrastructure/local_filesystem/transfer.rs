@@ -147,9 +147,16 @@ impl ConflictHandling {
 ///
 /// # スキップに対応するフラグは無い
 ///
-/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに [`skip_existing`] が
-/// **シェルへ渡す前に**衝突した項目を外す。既存フォルダーへは配下をマージするので、外れるのは
-/// 衝突した個々のファイルであってフォルダーごとではない（詳細はそちらのドキュメント）。
+/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに
+/// [`expand_colliding_folders`] が**シェルへ渡す前に**衝突した項目を外す。
+///
+/// # 「両方残す」はフォルダーをマージしない
+///
+/// `FOF_RENAMEONCOLLISION` は衝突したフォルダーを丸ごと別名で作り、既存のフォルダーには 1 件も
+/// 足さない（実 FS で確認済み）。ファイル単位の改名に落とすのも
+/// [`expand_colliding_folders`] の役目。付く別名の綴りは OS とロケールが決めるので、
+/// **こちらから綴りを約束しない**——日本語 Windows の実測は `dup - コピー.txt` で、同じ環境の
+/// OS 確認ダイアログが名乗る `dup (2).txt` とすら違った。
 fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
     let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
     // 同期（#940）と無人モード（#1448）は**別々に見る**。片方を消しても他方が確認を抑止し
@@ -165,9 +172,10 @@ fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
         flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
         match policy {
             UnattendedPolicy::Overwrite | UnattendedPolicy::Skip => {}
-            // シェルの自動改名（`foo (2).txt`）になる。他の FS の `foo~1.txt`（#801）とは
-            // 綴りが違うが、OS の確認ダイアログで「両方保持」を選んだときと同じ命名なので
-            // ローカルの現行挙動とは揃う。
+            // シェルの自動改名。付く綴りは OS とロケールが決める（実測: 日本語 Windows は
+            // `dup - コピー.txt`）ので、他の FS の `foo~1.txt`（#801）とも、同じ環境の OS 確認
+            // ダイアログが名乗る `dup (2).txt` とも一致しない。**どこにも綴りを書かない。**
+            // フォルダー衝突をマージしないぶんは `expand_colliding_folders` が開く。
             UnattendedPolicy::KeepBoth => flags |= FOF_RENAMEONCOLLISION,
             UnattendedPolicy::KeepNewer => flags |= FOFX_KEEPNEWERFILE,
         }
@@ -184,32 +192,48 @@ fn is_plain_dir(path: &Path) -> bool {
         .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
 
-/// 「スキップ」方針で、シェルへ渡す項目を組み直す（#1448）。
+/// 衝突したフォルダーへ降りて、シェルへ渡す項目を組み直す（#1448）。
 ///
 /// `intended` は転送前スナップショットなので、`pre_existed` がそのまま「衝突する」を意味する。
-/// 衝突しない項目はそのまま通し、衝突した項目は次のように扱う:
 ///
-/// - **両側ともフォルダーなら中へ降りる。** 宛先に既にあるフォルダーへ配下をマージするのが
-///   コピー / 移動の意味で、「スキップ」が指すのは衝突した**個々のファイル**である——クロス FS
-///   のストリーミング経路が `create_dir` でマージしてファイル単位に `Skip` を適用するのと同じ
-///   粒度に揃える。ここでフォルダーごと落とすと、宛先に同名フォルダーが在るというだけで配下
-///   900 件が 1 件も運ばれないまま**成功で返る**（しかも同じ操作を宛先クラウドで行えば 899 件は
-///   運ばれる＝経路で意味が変わる）。
-/// - それ以外（ファイル同士・片方だけフォルダー・降りられない reparse point）は落とす。
+/// # なぜ降りるのか
+///
+/// 宛先に既にあるフォルダーへは**配下をマージする**のがコピー / 移動の意味で、方針が効くのは
+/// 衝突した**個々のファイル**である。クロス FS のストリーミング経路が `create_dir` でマージして
+/// ファイル単位に解決するのと同じ粒度に揃える——揃えないと、同じ設定・同じ操作が宛先の種類で
+/// 別物になる。
+///
+/// # 方針ごとに要るか
+///
+/// シェルの側でマージが成立する方針は触らない:
+///
+/// - **上書き**（`FOF_NOCONFIRMATION`）と**新しい方を残す**（`FOFX_KEEPNEWERFILE`）はマージの
+///   中でファイル単位に効く（実 FS で確認済み）。
+/// - **スキップ**は対応するフラグが無いので、衝突した葉をここで落とす。降りずにトップレベルの
+///   フォルダーごと落とすと、宛先に同名フォルダーが在るというだけで配下 900 件が 1 件も運ばれ
+///   ないまま**成功で返る**。
+/// - **両方残す**（`FOF_RENAMEONCOLLISION`）は**フォルダーをマージせず丸ごと別名で作る**
+///   （実 FS で確認済み。`box` が在ると `box - コピー` ができ、既存の `box` には 1 件も足さない）。
+///   そこで衝突したフォルダーだけをここで開き、シェルには葉を渡して**ファイルだけを改名させる**。
 ///
 /// 降りるのは**両側にフォルダーがあるときだけ**なので、この関数が宛先のフォルダーを作ることは
-/// 無い（降りた先の親は必ず既存）。
+/// 無い（降りた先の親は必ず既存）。出所の reparse point には降りない（#1516 と同じ規約。
+/// 自分の祖先を指すジャンクションで際限なく深くなる）。
 ///
 /// 第 2 の戻り値は**運ぶつもりだったのに渡せなかった**項目——列挙に失敗したフォルダーと、
 /// シェルで指せない名前の子（[`transfer_items`] の冒頭が top-level に対して行うのと同じ選別）。
 /// これは `ItemsNotTransferred`（#1720）の対象で、**方針どおりスキップした項目とは別に数える**。
-fn skip_existing(
+fn expand_colliding_folders(
     handling: ConflictHandling,
     intended: Vec<IntendedItem>,
 ) -> (Vec<IntendedItem>, Vec<PathBuf>) {
-    if handling.unattended != Some(UnattendedPolicy::Skip) {
-        return (intended, Vec::new());
-    }
+    // 降りきった先（フォルダーでない衝突）をシェルへ渡すか、落とすか。
+    let drop_leaves = match handling.unattended {
+        Some(UnattendedPolicy::Skip) => true,
+        Some(UnattendedPolicy::KeepBoth) => false,
+        // 上書き・新しい方はシェルがマージの中でファイル単位に適用する。既定と事前承認も同じ。
+        _ => return (intended, Vec::new()),
+    };
     let mut kept = Vec::new();
     let mut unresolved = Vec::new();
     // 明示スタックで降りる。再帰にすると呼び出し段数が階層の深さになる。
@@ -221,7 +245,12 @@ fn skip_existing(
             continue;
         }
         if !(is_plain_dir(&item.src) && item.intended_dest.is_dir()) {
-            log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+            // 降りられない衝突。スキップは落とし、両方残すはシェルへ渡して改名させる。
+            if drop_leaves {
+                log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
+            } else {
+                kept.push(item);
+            }
             continue;
         }
         let mut children = Vec::new();
@@ -376,7 +405,8 @@ pub fn move_items_partial(
 /// で運ぶ。通常のコピー/移動は従来どおり確認が出る。
 ///
 /// `handling.unattended` は無人モードの既定動作（#1448）。翻訳は [`native_flags`]（フラグへ
-/// 写せる 3 方針）と [`skip_existing`]（写せないスキップ）が持つ。
+/// 写せる 3 方針）と [`expand_colliding_folders`]（写せないスキップと、フォルダーをマージ
+/// しない「両方残す」）が持つ。
 ///
 /// 一方 `FOF_SILENT` は常に指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
 /// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
@@ -450,11 +480,12 @@ fn transfer_items(
         })
         .collect();
 
-    // 無人モードの「スキップ」はここで組み直す（#1448。フラグに写せない。[`skip_existing`] 参照）。
+    // 衝突したフォルダーはここで開く（#1448。シェルがマージしない方針だけ。
+    // [`expand_colliding_folders`] 参照）。
     // **方針どおり落とした項目は `unresolved` へ入れない**——利用者が選んだとおりに転送しなかった
     // のであって、「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。運ぶ
     // つもりで渡せなかったぶんだけが第 2 の戻り値で返る。
-    let (intended, undeliverable) = skip_existing(handling, intended);
+    let (intended, undeliverable) = expand_colliding_folders(handling, intended);
     unresolved.extend(undeliverable);
     // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
     // 突き合わせ（`build_outcomes`）が黙ってずれる。
@@ -922,7 +953,7 @@ mod tests {
             intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
         ];
         let (kept, undeliverable) =
-            skip_existing(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
+            expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
         assert!(
@@ -951,7 +982,7 @@ mod tests {
                 intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
             ];
             assert_eq!(
-                skip_existing(handling, items).0.len(),
+                expand_colliding_folders(handling, items).0.len(),
                 2,
                 "{handling:?} が項目を落としている"
             );

@@ -734,6 +734,129 @@ fn unattended_policies_merge_into_an_existing_folder() {
     assert!(dest_box.join("fresh.txt").exists());
 }
 
+/// 「両方残す」も既存フォルダーへマージし、**改名されるのはファイルだけ**（#1448）。
+///
+/// `FOF_RENAMEONCOLLISION` は素で渡すと**フォルダーを丸ごと別名で作り、既存には 1 件も
+/// 足さない**（実機実測で発覚。`box` が在ると `box - コピー` ができて `box\fresh.txt` は
+/// 作られない）。`expand_colliding_folders` が衝突したフォルダーを開いて葉をシェルへ渡す
+/// ことで、他の方針と同じマージ粒度へ揃えている。
+///
+/// **別名の綴りは照合しない。** OS とロケールが決めるもので、日本語 Windows の実測は
+/// `dup - コピー.txt`、同じ環境の OS 確認ダイアログが名乗る綴りは `dup (2).txt` と、
+/// 両者すら一致しなかった。見るのは「既存はそのまま」「マージされた」「1 件増えた」の 3 点。
+#[test]
+fn keep_both_merges_and_renames_only_the_colliding_file() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    std::fs::write(dest_box.join("dup.txt"), b"OLD").expect("write dest dup");
+    std::fs::write(src_box.join("dup.txt"), b"NEW").expect("write src dup");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepBoth),
+    )
+    .expect("keep both");
+
+    assert_eq!(
+        std::fs::read(dest_box.join("dup.txt")).expect("read dup"),
+        b"OLD",
+        "既存を上書きしている"
+    );
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "既存フォルダーへマージしていない（フォルダーごと別名にしていないか）"
+    );
+    let folders = std::fs::read_dir(&dest_dir)
+        .expect("read dest")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(folders, 1, "フォルダーを別名で増やしている");
+    // 衝突した `dup.txt` のぶんだけ増える（既存 1 + 改名 1 + 新規 1）。
+    let files = std::fs::read_dir(&dest_box)
+        .expect("read dest box")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .count();
+    assert_eq!(files, 3, "衝突したファイルが別名で残っていない");
+}
+
+/// 「新しい方を残す」は**マージする**（#1448。上と対にして粒度の違いを固定する）。
+///
+/// `FOFX_KEEPNEWERFILE` は改名ではなく日時比較なので、既存フォルダーへ配下を混ぜたうえで
+/// ファイルごとに新しい側を残す。ここが `FOF_RENAMEONCOLLISION` と同じ挙動なら、方針の
+/// 写像が 1 つに畳まれている。
+#[test]
+fn keep_newer_merges_into_a_colliding_folder() {
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let _com = ComScope::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let src_box = temp_dir.path().join("source").join("box");
+    let dest_dir = temp_dir.path().join("dest");
+    let dest_box = dest_dir.join("box");
+    std::fs::create_dir_all(&src_box).expect("source box");
+    std::fs::create_dir_all(&dest_box).expect("dest box");
+    let dest_dup = dest_box.join("dup.txt");
+    let src_dup = src_box.join("dup.txt");
+    std::fs::write(&dest_dup, b"OLD").expect("write dest dup");
+    std::fs::write(&src_dup, b"NEW").expect("write src dup");
+    std::fs::write(src_box.join("fresh.txt"), b"NEW").expect("write src fresh");
+    // 日時は明示的に離す（書く順に頼ると同じ日時になりうる。同ファイルの他のテスト参照）。
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(&dest_dup)
+        .expect("open dest dup")
+        .set_modified(now - day * 2)
+        .expect("set dest mtime");
+    std::fs::File::options()
+        .write(true)
+        .open(&src_dup)
+        .expect("open src dup")
+        .set_modified(now - day)
+        .expect("set src mtime");
+
+    transfer::copy_items(
+        std::slice::from_ref(&src_box),
+        &dest_dir,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(UnattendedPolicy::KeepNewer),
+    )
+    .expect("keep newer");
+
+    assert_eq!(
+        std::fs::read(&dest_dup).expect("read dup"),
+        b"NEW",
+        "出所のほうが新しいのに残っていない"
+    );
+    assert!(
+        dest_box.join("fresh.txt").exists(),
+        "既存フォルダーへマージしていない"
+    );
+    let folders = std::fs::read_dir(&dest_dir)
+        .expect("read dest")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(folders, 1, "フォルダーを別名で増やしている");
+}
+
 /// 移動でも同じ方針が効く（#1448）。フラグ写像は copy と共有だが、`move_items` の経路が
 /// 方針を渡していなければここで落ちる。
 ///
