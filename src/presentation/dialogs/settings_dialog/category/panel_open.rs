@@ -38,15 +38,15 @@ use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
 // コントロール id はパネルごとに 100 番台の帯を分ける（`WM_COMMAND` をダイアログ本体へ
 // 転送するパネルでは、id がダイアログ全体で一意でないと `DialogState::on_command` の
-// パネル走査が別パネルの id を掴む）。
-pub const ID_OPEN_DESC_LABEL: i32 = 2100;
-pub const ID_OPEN_RULES_LABEL: i32 = 2101;
-pub const ID_OPEN_RULES_LISTBOX: i32 = 2102;
-pub const ID_OPEN_BTN_RULE_ADD: i32 = 2103;
-pub const ID_OPEN_BTN_RULE_EDIT: i32 = 2104;
-pub const ID_OPEN_BTN_RULE_DELETE: i32 = 2105;
-pub const ID_OPEN_BTN_RULE_UP: i32 = 2106;
-pub const ID_OPEN_BTN_RULE_DOWN: i32 = 2107;
+// パネル走査が別パネルの id を掴む）。2100 番台は `panel_timestamps`（#1485）が使用中。
+pub const ID_OPEN_DESC_LABEL: i32 = 2200;
+pub const ID_OPEN_RULES_LABEL: i32 = 2201;
+pub const ID_OPEN_RULES_LISTBOX: i32 = 2202;
+pub const ID_OPEN_BTN_RULE_ADD: i32 = 2203;
+pub const ID_OPEN_BTN_RULE_EDIT: i32 = 2204;
+pub const ID_OPEN_BTN_RULE_DELETE: i32 = 2205;
+pub const ID_OPEN_BTN_RULE_UP: i32 = 2206;
+pub const ID_OPEN_BTN_RULE_DOWN: i32 = 2207;
 
 // 折り返すラベルの高さは `LABEL_LINE_H`（96dpi で 20px）の整数倍で取る。取り足りないと
 // 溢れた行が枠の下へ静かに切れるので、行数は `label_heights_fit_both_languages` が縛る。
