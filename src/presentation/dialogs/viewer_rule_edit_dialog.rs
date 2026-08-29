@@ -137,6 +137,11 @@ fn hint_text() -> String {
 struct DialogState {
     result: Option<ViewerRuleConfig>,
     initial: ViewerRuleConfig,
+    /// この窓のタイトル（追加 / 編集）。入力を拒むときのモーダルにも**同じもの**を使う。
+    ///
+    /// `show()` が出し分けた値をここへ持たせるのは、`reject()` が片方のキーを決め打ちすると
+    /// 追加中に「振り分けの編集」というタイトルのエラーが出るため（実機で確認済み）。
+    title: String,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -235,7 +240,7 @@ impl DialogState {
     fn reject(&self, window: HWND, ctrl_id: i32) {
         DialogHelper::show_error_message(
             window,
-            &crate::fl!("viewer-rule-edit-title-edit"),
+            &self.title,
             &crate::fl!("viewer-rule-edit-error-required"),
         );
         unsafe {
@@ -395,6 +400,7 @@ impl ViewerRuleEditDialog {
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             initial: initial.cloned().unwrap_or_default(),
+            title: title.clone(),
             h_font,
             owned_font: None,
             dpi,
