@@ -54,6 +54,12 @@ use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
 const SPACE: u16 = b' ' as u16;
 
+/// `CreateProcessW` の `lpCommandLine` の上限（終端 NUL を含む UTF-16 文字数）。
+///
+/// 公開契約の値そのもの。超えるとプロセス生成自体が失敗するので、**組み立てる前ではなく
+/// 組み立てた結果**で測る必要がある（前置きの長さも引用符もパス区切りも数に入る）。
+pub const MAX_COMMAND_LINE: usize = 32_767;
+
 /// `command`（前置き）で `paths` を開くためのコマンドライン（NUL 終端）。
 ///
 /// パスは `String` を経由せず **UTF-16 のまま**組み立てる（理由は
@@ -66,6 +72,21 @@ fn command_line_for(command: &str, paths: &[PathBuf]) -> Vec<u16> {
     }
     command_line.push(0);
     command_line
+}
+
+/// この 1 回の起動が `CreateProcessW` の長さ制限に収まるか（#1490 の PR レビュー P2）。
+///
+/// **判定は実際に組み立てて測る。** 「パス長の合計 + α」のような見積もりを別に書くと、
+/// 引用規則を変えたとき（末尾の `\` を倍にする、区切りを変える）に見積もりだけが古くなり、
+/// 「収まると判定したのに起動に失敗する」がずれて出る。組み立ては打鍵 1 回につき 2 回走るが、
+/// 数万文字の `Vec<u16>` 1 本ぶんで、正しさと引き換えにする価値はない。
+///
+/// 呼び出し側はこれが偽なら**起動を試みずに**専用の理由で断ること。試みると
+/// `CreateProcessW` は失敗し、[`AppError::ExternalOpenFailed`] は前置きを差し込むので
+/// 「登録したエディターが悪い」という**原因の違う案内**になる（実機で確認済み——
+/// 200 件の長いパスで 1 件も開かず「外部アプリで開けませんでした（…）」だけが出た）。
+pub fn fits_command_line(command: &str, paths: &[PathBuf]) -> bool {
+    command_line_for(command, paths).len() <= MAX_COMMAND_LINE
 }
 
 /// 登録済みの外部アプリ `command` で `paths` を開く（1 プロセス）。
@@ -179,6 +200,73 @@ mod tests {
         assert_eq!(
             text(&command_line),
             r#"code.exe -n "C:\work\a.txt" "C:\My Documents\b c.txt" "C:\work\d.txt""#
+        );
+    }
+
+    /// 長さの判定は**終端 NUL を含めて** `MAX_COMMAND_LINE` ちょうどまでを通す（#1490 の
+    /// PR レビュー P2）。
+    ///
+    /// 境界で測るのは、`CreateProcessW` の契約が「終端 NUL を含めて 32,767 文字」だから——
+    /// NUL を数え忘れると 1 文字ぶん甘くなり、**ちょうど上限のときだけ**起動に失敗する。
+    /// パスの長さから逆算して、ちょうど収まる並びと 1 文字だけ超える並びの両方を作る。
+    #[test]
+    fn the_command_line_limit_is_checked_inclusive_of_the_terminating_nul() {
+        let command = "code.exe";
+        // 1 本のパスを渡したときの長さは「前置き + 空白 + 引用符 2 つ + パス + NUL」。
+        // 逆算してちょうど上限に並ぶパスを作る（末尾に `\` が無いので倍化は起きない）。
+        let overhead = command.len() + 4;
+        let exact = PathBuf::from("x".repeat(MAX_COMMAND_LINE - overhead));
+
+        assert_eq!(
+            command_line_for(command, std::slice::from_ref(&exact)).len(),
+            MAX_COMMAND_LINE,
+            "ちょうど上限に並べられていること"
+        );
+        assert!(
+            fits_command_line(command, std::slice::from_ref(&exact)),
+            "終端 NUL を含めてちょうど上限なら通す"
+        );
+
+        // 1 文字だけ超える。ここを `<` で書くと**ちょうど上限のときだけ**余計に断る。
+        let mut over = exact.clone().into_os_string();
+        over.push("x");
+        let over = [PathBuf::from(over)];
+        assert_eq!(command_line_for(command, &over).len(), MAX_COMMAND_LINE + 1);
+        assert!(
+            !fits_command_line(command, &over),
+            "1 文字でも超えたら通さない"
+        );
+    }
+
+    /// 判定は**組み立てた結果**を測るので、パスを増やしたぶんの引用符と区切りも数に入る
+    /// （PR #1902 レビュー P2）。
+    ///
+    /// 「パス長の合計」だけで見積もる実装だと、1 本あたり 3 文字（空白と引用符 2 つ）を
+    /// 取りこぼす。数万文字の並びでは数百文字ぶんずれ、境界で判定が食い違う。
+    #[test]
+    fn the_limit_counts_the_quoting_added_per_path() {
+        let command = "code.exe";
+        // 「前置き + 素のパス長の合計 + NUL」がちょうど上限に収まる 2 本を並べる。
+        // 1 本あたり 3 文字（空白 + 引用符 2 つ）を数えなければ通ってしまう境界。
+        let budget = MAX_COMMAND_LINE - command.len() - 1;
+        let paths = vec![
+            PathBuf::from("x".repeat(budget / 2)),
+            PathBuf::from("x".repeat(budget - budget / 2)),
+        ];
+
+        let raw: usize = paths.iter().map(|p| p.as_os_str().len()).sum();
+        assert_eq!(
+            raw + command.len() + 1,
+            MAX_COMMAND_LINE,
+            "素のパス長の合計だけならちょうど収まる並びであること"
+        );
+        assert!(
+            command_line_for(command, &paths).len() > MAX_COMMAND_LINE,
+            "引用符と区切りを足すと超えること"
+        );
+        assert!(
+            !fits_command_line(command, &paths),
+            "組み立てた結果で測っていれば断る"
         );
     }
 

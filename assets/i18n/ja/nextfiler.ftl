@@ -61,6 +61,7 @@ toast-viewer-file-only = ビューアーで開けるのはファイルだけで�
 toast-viewer-local-only = ビューアーで開けるのはローカルファイルだけです
 toast-edit-file-only = 編集で開けるのはファイルだけです
 toast-edit-local-only = 編集で開けるのはローカルファイルだけです
+toast-edit-too-long = 多すぎて一度に開けません。選択を減らしてください
 toast-user-command-not-configured = 外部コマンドが登録されていません
 toast-user-command-local-only = 外部コマンドに渡せるのはローカル項目だけです
 toast-user-command-missing-value = { $macro_name } に渡せる対象がありません

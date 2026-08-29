@@ -151,6 +151,12 @@ enum EditBlocked {
     /// まで見る。利用者へ返す文言（「編集で開けるのはローカルファイルだけです」）はどちらでも
     /// 同じなので、理由は 1 つのままにしてある。
     NotShellActionable,
+    /// 明示指定のエディターへ渡すコマンドラインが `CreateProcessW` の上限を超える（#1490 の
+    /// PR レビュー P2）。`"together"` で長いパスを大量に選んだときに届く。
+    ///
+    /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者が取れる行動が
+    /// 違うから——選択を減らせば開ける。`edit` 動詞の経路には無い（1 件ずつ渡すため）。
+    CommandLineTooLong,
     /// 横断集約一覧の行から**出所 FS を解決できなかった**（サインアウト・未対応スキーム）。
     /// [`NotShellActionable`](Self::NotShellActionable) と分けるのは、利用者に返す理由が
     /// 違うから——「ローカルファイルだけです」は解決できなかった行への案内にならない。
@@ -189,6 +195,12 @@ impl FileExecuteController {
                 }
                 EditBlocked::NotShellActionable => {
                     Self::show_warning(state, crate::fl!("toast-edit-local-only"));
+                }
+                // 文言を短く保つ。トーストの幅は固定（実測 480px @144dpi）で、超えた分は
+                // 省略記号で切られる——「登録場所へ誘導する 1 文」を足して肝心の助言が
+                // 読めなくなったのが #855 の失敗。
+                EditBlocked::CommandLineTooLong => {
+                    Self::show_warning(state, crate::fl!("toast-edit-too-long"));
                 }
                 // 文言も経路も `open_file_item` と共有する。同じ項目に `X` と `E` を押して
                 // 別のことを言われる状態を作らない。
@@ -368,10 +380,23 @@ impl FileExecuteController {
                     return EditAction::Warn(EditBlocked::NotShellActionable);
                 }
                 let paths: Vec<_> = targets.into_iter().map(|(_, path)| path).collect();
-                let launches = match mode {
+                let launches: Vec<Vec<_>> = match mode {
                     EditorMultiple::Together => vec![paths],
                     _ => paths.into_iter().map(|path| vec![path]).collect(),
                 };
+                // `CreateProcessW` の長さ制限を**起動する前に**見る（PR #1902 レビュー P2）。
+                // 超えたまま渡すとプロセス生成そのものが失敗し、1 件も開かないうえに
+                // `ExternalOpenFailed` が前置きを差し込むので「登録したエディターが悪い」と
+                // 読める——原因の違う案内になる（実機で確認: 200 件の長いパスで
+                // 「外部アプリで開けませんでした（pwsh.exe …」だけが出た）。
+                //
+                // 関門（確認ダイアログ）より手前に置く。件数を確認させてから断るのは、
+                // 利用者に無駄な判断をさせることになる。
+                if launches.iter().any(|paths| {
+                    !crate::infrastructure::external_app_launch::fits_command_line(&command, paths)
+                }) {
+                    return EditAction::Warn(EditBlocked::CommandLineTooLong);
+                }
                 EditLaunch::Editor { command, launches }
             }
             // 明示指定が無ければ `edit` 動詞。**`mode` はここでは見ない**——`ShellExecuteW` は
@@ -2980,6 +3005,89 @@ mod tests {
                 .count();
             assert_eq!(edits, expected, "確認の答えが {answer} のときの起動回数");
         }
+    }
+
+    /// `CreateProcessW` の長さ制限を超える並びは、**起動を試みずに**専用の理由で断る
+    /// （PR #1902 レビュー P2）。
+    ///
+    /// 実機で確認した壊れ方は「1 件も開かないうえ、トーストが『外部アプリで開けませんでした
+    /// （pwsh.exe …』——つまり**登録したエディターが悪い**と読める案内」だった。長さが原因だと
+    /// 分かる術が利用者に無い。
+    ///
+    /// **対照は「同じ件数で短いパス」**にする。件数を減らして通ることを見ても、落ちた原因が
+    /// 件数なのか長さなのか区別が付かない——実機でもこの対照で初めて長さだと確定した。
+    #[test]
+    fn a_command_line_over_the_limit_is_refused_before_launching() {
+        use crate::infrastructure::external_app_launch::MAX_COMMAND_LINE;
+
+        let command = "code.exe";
+        // 1 本で上限の 1/4 ほどを占める長さにして、4 本で確実に超えるようにする。
+        let long = "x".repeat(MAX_COMMAND_LINE / 4);
+        let long_items: Vec<_> = (0..4)
+            .map(|i| {
+                crate::domain::FileItem::new(
+                    format!("{i}{long}.txt"),
+                    PathBuf::from(format!(r"C:\{i}{long}.txt")),
+                    crate::domain::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+
+        let mut state = local_state();
+        set_editor(&mut state, Some(command), Some("together"), None);
+        check_items(&mut state, long_items.clone());
+        assert_eq!(refusal(&mut state), Some(EditBlocked::CommandLineTooLong));
+
+        // 対照: 件数も操作も同じで、パスだけが短ければ通る。
+        let mut state = local_state();
+        set_editor(&mut state, Some(command), Some("together"), None);
+        check_items(
+            &mut state,
+            vec![
+                file_item("a.txt"),
+                file_item("b.txt"),
+                file_item("c.txt"),
+                file_item("d.txt"),
+            ],
+        );
+        assert_eq!(launches(&mut state).len(), 1, "短ければ 1 回で開ける");
+    }
+
+    /// 長さの検査は**起動 1 回ぶんごと**に効くので、`"separate"` なら同じ並びでも通る
+    /// （PR #1902 レビュー P2）。
+    ///
+    /// 合計で見る実装だと、1 件ずつ開けば収まる並びまで断ってしまう。利用者への助言
+    /// （「選択を減らす」「1 件ずつ開く」）が成立する根拠がこれ。
+    #[test]
+    fn the_limit_applies_per_launch_not_to_the_whole_selection() {
+        use crate::infrastructure::external_app_launch::MAX_COMMAND_LINE;
+
+        let long = "x".repeat(MAX_COMMAND_LINE / 4);
+        let items: Vec<_> = (0..4)
+            .map(|i| {
+                crate::domain::FileItem::new(
+                    format!("{i}{long}.txt"),
+                    PathBuf::from(format!(r"C:\{i}{long}.txt")),
+                    crate::domain::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect();
+
+        let mut state = local_state();
+        set_editor(&mut state, Some("code.exe"), Some("separate"), None);
+        check_items(&mut state, items);
+
+        assert_eq!(
+            launches(&mut state).len(),
+            4,
+            "1 件ずつなら 1 回ぶんは収まるので開ける"
+        );
     }
 
     /// 1 件が失敗しても残りは開き、通知は 1 本だけ出す（#1490）。

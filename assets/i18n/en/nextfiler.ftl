@@ -61,6 +61,7 @@ toast-viewer-file-only = Only files can be opened in the viewer
 toast-viewer-local-only = Only local files can be opened in the viewer
 toast-edit-file-only = Only files can be opened for editing
 toast-edit-local-only = Only local files can be opened for editing
+toast-edit-too-long = Too many to open at once. Select fewer files.
 toast-user-command-not-configured = No external command is registered
 toast-user-command-local-only = Only local items can be passed to external commands
 toast-user-command-missing-value = No target available for { $macro_name }
