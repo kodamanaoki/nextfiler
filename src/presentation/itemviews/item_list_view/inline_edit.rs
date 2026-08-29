@@ -393,17 +393,26 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
 /// 画面のためだけではない: 動かさないと `Tab` で送った後に `Esc` で抜けたとき、カーソルが
 /// 編集していた行ではなく最初の行に残り、以後の `Delete` などが別の行に当たる。
 fn reveal_and_begin(hwnd: HWND, index: usize) {
-    {
+    let scrolled = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
         state.selection.select_single(index);
         let offset = state.layouter.offset_to_reveal(index);
-        if offset != state.layouter.scroll_offset() {
+        let scrolled = offset != state.layouter.scroll_offset();
+        if scrolled {
             state.layouter.set_scroll_offset(offset);
             // スクロールバーの反映と再描画。`begin` の `edit_rect` はこの後の位置で計算される。
             sync_scroll_pos(hwnd, state);
         }
+        scrolled
+    };
+    // 借用の外で、可視範囲が動いたことを親へ知らせる（#1116）。`sync_scroll_pos` が合わせるのは
+    // スクロールバーと再描画だけで、通知は送らない。送らないと `Tab` を繰り返して初期の先読み
+    // 範囲より先へ出たとき、新しく現れた行のアイコン／サムネイルが投入されず仮表示のまま残る。
+    // 遅延経路も同じ理由で `update_roles_viewport_for_active_tab` を明示的に呼んでいる。
+    if scrolled {
+        notify_viewport_changed(hwnd);
     }
     begin(hwnd, index);
 }
