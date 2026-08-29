@@ -36,13 +36,14 @@ use windows::Win32::UI::Controls::{
     WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE, CBS_DROPDOWN, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SW_HIDE, SW_SHOW,
-    SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    CB_RESETCONTENT, CB_SETCURSEL, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBS_DROPDOWN,
+    EN_CHANGE, ES_AUTOHSCROLL, ES_NUMBER, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
+    SW_HIDE, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -675,6 +676,19 @@ fn sanitize_presets(presets: Vec<BatchRenamePresetConfig>) -> Vec<BatchRenamePre
     out
 }
 
+/// 名前の欄の内容から「保存」「削除」を押せるかを決める。戻り値は `(保存, 削除)`。
+///
+/// 保存は名前が要る——空欄で登録すると、一覧に出せない（＝二度と呼び出せない）ものが増える。
+/// 削除は**その名前の登録が実在するときだけ**——打ちかけの名前で押せてしまうと、何が消えるのか
+/// 押す前に分からない。
+///
+/// HWND を持たないのは、この 2 つが docs に書いた仕様そのものだからである。コントロールの
+/// 有効/無効として直に書くと、述語が反転しても実機を触るまで誰も気づかない。
+fn preset_button_states(presets: &[BatchRenamePresetConfig], raw_name: &str) -> (bool, bool) {
+    let name = normalize_preset_name(raw_name);
+    (!name.is_empty(), find_preset(presets, &name).is_some())
+}
+
 /// プリセットを登録する。同名があれば**その位置のまま**中身だけ差し替える
 /// （並び順＝保存順なので、上書きで末尾へ飛ばさない）。
 fn upsert_preset(presets: &mut Vec<BatchRenamePresetConfig>, preset: BatchRenamePresetConfig) {
@@ -862,8 +876,16 @@ fn select_radio(window: HWND, ids: &[i32], selected: i32) {
     }
 }
 
-/// プリセットのコンボの候補を作り直す。編集欄のテキストは触らない
-/// （名前を打っている途中に候補を入れ替えても入力が消えないようにする）。
+/// プリセットのコンボの候補を作り直す。
+///
+/// **`CB_RESETCONTENT` はリストだけでなく編集欄も空にする。** 呼び出し側は必ず名前を
+/// 書き戻すこと（`CB_SETCURSEL` か [`set_control_text`]）——これを契約にしておかないと、
+/// 「打鍵の途中で候補だけ作り直す」呼び出しを足したときに、そこで初めて名前が消える。
+///
+/// 候補の並びは `presets` の並びそのもので、[`preset_combo_selection`] が返す index を
+/// `presets` へ直に引ける前提を作る。名前が空の登録が混ざるとこの 1:1 が崩れる（1 件飛ばした
+/// 時点で別のプリセットを呼び出す）が、そこへ入るのは [`sanitize_presets`] と
+/// [`upsert_preset`] を通ったものだけなので、飛ばす分岐は置かず `debug_assert!` で縛る。
 fn fill_preset_combo(window: HWND, presets: &[BatchRenamePresetConfig]) {
     unsafe {
         let Ok(combo) = GetDlgItem(Some(window), ID_PRESET_COMBO) else {
@@ -871,9 +893,11 @@ fn fill_preset_combo(window: HWND, presets: &[BatchRenamePresetConfig]) {
         };
         SendMessageW(combo, CB_RESETCONTENT, None, None);
         for preset in presets {
-            let Some(name) = preset.name.as_deref() else {
-                continue;
-            };
+            debug_assert!(
+                preset.name.as_deref().is_some_and(|n| !n.is_empty()),
+                "名前の無いプリセットが一覧に入っている（sanitize_presets を通していない）"
+            );
+            let name = preset.name.as_deref().unwrap_or_default();
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             SendMessageW(
                 combo,
@@ -901,6 +925,25 @@ fn set_preset_combo_selection(window: HWND, index: Option<usize>) {
             // `CB_SETCURSEL` に `usize::MAX`（= `-1` の符号なし表現）を渡すと選択が外れる。
             let wparam = index.unwrap_or(usize::MAX);
             SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(wparam)), Some(LPARAM(0)));
+        }
+    }
+}
+
+/// 指定 ID のコントロールがキーボードフォーカスを持っているか。
+fn is_focused(window: HWND, ctrl_id: i32) -> bool {
+    unsafe {
+        let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) else {
+            return false;
+        };
+        GetFocus() == ctrl
+    }
+}
+
+/// 指定 ID へキーボードフォーカスを移す。
+fn focus_control(window: HWND, ctrl_id: i32) {
+    unsafe {
+        if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+            let _ = SetFocus(Some(ctrl));
         }
     }
 }
@@ -1653,13 +1696,12 @@ impl DialogState {
         let Some(preset) = self.presets.get(index) else {
             return;
         };
-        // 名前の欄を明示的に合わせる。`CBN_SELCHANGE` が届く時点で編集欄が更新済みかは
-        // Win32 が保証しないので、**読む前に自分で書く**——ここが古いままだと、直後の
-        // [`refresh_preset_buttons`](Self::refresh_preset_buttons) が前の名前で有効/無効を
-        // 決めてしまう（呼び出したばかりの登録なのに「削除」が押せない）。
-        if let Some(name) = preset.name.clone() {
-            set_control_text(window, ID_PRESET_COMBO, &name);
-        }
+        // ボタンの有効/無効は**その登録の名前から直に**決める。コンボの編集欄を読み直すと、
+        // `CBN_SELCHANGE` が届く時点で編集欄が更新済みかを Win32 が保証しないぶん古い名前を
+        // 引きうる（呼び出したばかりの登録なのに「削除」が押せない）。名前の欄そのものは
+        // コンボが自分で更新するので、こちらからは書かない——ドロップダウンが開いている間に
+        // 届く通知（`CBN_SELENDOK`）でも同じ経路を通るため、開いている最中に編集欄へ書かない。
+        let name = preset.name.clone().unwrap_or_default();
         let (inputs, scope) = RuleInputs::from_preset(preset);
         self.inputs = inputs;
         self.scope = scope;
@@ -1667,6 +1709,7 @@ impl DialogState {
         // 復元した値でプレビューを取り直す。`refresh_preview` はコントロールを読み直すので、
         // `write_inputs` で書いた値がそのまま読み戻る（＝丸めの後の値で揃う）。
         self.refresh_preview(window);
+        self.apply_preset_button_states(window, &name);
     }
 
     /// 「保存」。コンボの編集欄の名前で、いまの入力一式を登録する。
@@ -1725,17 +1768,28 @@ impl DialogState {
     }
 
     /// 「保存」「削除」の有効/無効を、コンボの編集欄の名前から決める。
-    ///
-    /// 保存は名前が要る（空欄では呼び出せない登録になる）。削除は**その名前の登録が実在する
-    /// ときだけ**——打ちかけの名前で押せてしまうと、何が消えるのか押す前に分からない。
     fn refresh_preset_buttons(&self, window: HWND) {
-        let name = normalize_preset_name(&edit_text(window, ID_PRESET_COMBO));
-        enable_control(window, ID_PRESET_SAVE, !name.is_empty());
-        enable_control(
-            window,
-            ID_PRESET_DELETE,
-            find_preset(&self.presets, &name).is_some(),
-        );
+        let name = edit_text(window, ID_PRESET_COMBO);
+        self.apply_preset_button_states(window, &name);
+    }
+
+    /// 与えた名前で「保存」「削除」の有効/無効を決める（判定は
+    /// [`preset_button_states`]）。
+    ///
+    /// **無効にする前にフォーカスを名前の欄へ逃がす。** `EnableWindow(FALSE)` は、対象が
+    /// フォーカスを持っているとフォーカスを NULL にする。マウスで「削除」を押した直後は
+    /// まさにそのボタンがフォーカスを持っているので、そのまま無効化すると
+    /// `IsDialogMessageW` の巡回対象が消え、以降 Tab も Esc も Enter も効かなくなる
+    /// （どこかをクリックするまでキーボードで操作できない）。逃がす先は名前の欄——削除しても
+    /// 文字を残す仕様なので、そのまま打ち直せる場所である。
+    fn apply_preset_button_states(&self, window: HWND, name: &str) {
+        let (can_save, can_delete) = preset_button_states(&self.presets, name);
+        for (ctrl_id, enabled) in [(ID_PRESET_SAVE, can_save), (ID_PRESET_DELETE, can_delete)] {
+            if !enabled && is_focused(window, ctrl_id) {
+                focus_control(window, ID_PRESET_COMBO);
+            }
+            enable_control(window, ctrl_id, enabled);
+        }
     }
 
     /// 選択中の操作に応じてパラメーター行を出し分け、意味を持たない欄を無効化する。
@@ -1930,6 +1984,17 @@ impl DialogHandler for DialogState {
                 self.on_preset_delete(window);
             }
             id::ID_OK => {
+                // 名前の欄で押した Enter は「保存」にする（#1452）。
+                //
+                // このダイアログは実ダイアログではないので `DM_GETDEFID` に答えられず、
+                // `IsDialogMessageW` は VK_RETURN を無条件で `WM_COMMAND(IDOK)` へ落とす
+                // （下の「既定ボタンが無効でも届きうる」と同じ経路）。畳まないと、
+                // **プリセット名を打って保存のつもりで押した Enter で一括リネームが走る。**
+                // Undo できるとはいえ、保存の打鍵で破壊的操作が起きるのは驚きである。
+                if is_focused(window, ID_PRESET_COMBO) {
+                    self.on_preset_save(window);
+                    return LRESULT(0);
+                }
                 // Enter キーは既定ボタンが無効でも WM_COMMAND(IDOK) を届けうるため、
                 // 実行可否をここで必ず再確認する。
                 if self.can_execute() {
@@ -1967,11 +2032,22 @@ impl DialogHandler for DialogState {
             if ctrl_id == ID_PRESET_COMBO {
                 match notify {
                     // 候補を選んだ: そのプリセットを呼び出す。
-                    CBN_SELCHANGE => {
+                    //
+                    // **`CBN_SELCHANGE` だけでは足りない。** これは選択が「変わった」ときにしか
+                    // 飛ばないので、呼び出した後に欄を手でいじってから同じ項目を選び直す
+                    // ——つまり「元に戻したい」という一番自然な操作——で何も起きない。
+                    // 利用者からは、名前は出ているのに戻らないようにしか見えない。
+                    // 選択の確定そのものを表す `CBN_SELENDOK` も同じ経路へ通す。両方届いても
+                    // [`apply_preset`](DialogState::apply_preset) は同じ値を書くだけなので
+                    // 二重に効いても結果は変わらない。**取り消し（Esc）で飛ぶ
+                    // `CBN_SELENDCANCEL` / `CBN_CLOSEUP` は拾わない**——そちらで拾うと、
+                    // 選ぶのをやめただけで編集中の値が消える。
+                    CBN_SELCHANGE | CBN_SELENDOK => {
                         if let Some(index) = preset_combo_selection(window) {
                             self.apply_preset(window, index);
+                        } else {
+                            self.refresh_preset_buttons(window);
                         }
-                        self.refresh_preset_buttons(window);
                         return Some(LRESULT(0));
                     }
                     // 名前を打った: 呼び出しはせず、ボタンの有効/無効だけ追随させる。
@@ -2768,6 +2844,32 @@ mod tests {
         };
         let (restored, _) = RuleInputs::from_preset(&preset);
         assert_eq!(restored.pad_target, NumberTarget::Nth(1));
+    }
+
+    /// 「保存」「削除」を押せる条件（docs が仕様として書いた 2 点）。
+    ///
+    /// 述語をコントロールの有効/無効として直に書くと、反転しても実機を触るまで誰も
+    /// 気づかない——`preset_button_states` へ切り出してあるのはここで測るためである。
+    #[test]
+    fn preset_button_states_follow_the_typed_name() {
+        let presets = vec![preset_named("photos"), preset_named("docs")];
+        // 空欄・空白だけ: どちらも押せない（空名の登録は呼び出せないものになる）。
+        for empty in ["", "   ", "\t"] {
+            assert_eq!(
+                preset_button_states(&presets, empty),
+                (false, false),
+                "{empty:?}"
+            );
+        }
+        // 打ちかけの名前: 保存はできるが、消すものが無いので削除は押せない。
+        assert_eq!(preset_button_states(&presets, "pho"), (true, false));
+        // 実在する名前: どちらも押せる。前後の空白は無視する。
+        assert_eq!(preset_button_states(&presets, "photos"), (true, true));
+        assert_eq!(preset_button_states(&presets, "  photos "), (true, true));
+        // 大文字小文字は別の名前（保存はできるが、その名前の登録は無いので削除は不可）。
+        assert_eq!(preset_button_states(&presets, "Photos"), (true, false));
+        // 登録 0 件なら、名前を打っても削除は押せない。
+        assert_eq!(preset_button_states(&[], "photos"), (true, false));
     }
 
     /// 名前は前後の空白だけ落とす。大文字小文字は別の名前として扱う。
