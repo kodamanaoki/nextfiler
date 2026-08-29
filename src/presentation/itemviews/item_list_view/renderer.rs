@@ -2943,7 +2943,11 @@ mod tests {
     #[test]
     fn the_name_cell_fixed_offset_matches_the_measured_constant() {
         assert_eq!(name_cell_fixed_width(96), 4 + 13 + 4 + 16 + 4);
-        assert_eq!(name_cell_fixed_width(144), 55, "144 DPI: 4 + 19 + 4 + 24 + 4");
+        assert_eq!(
+            name_cell_fixed_width(144),
+            55,
+            "144 DPI: 4 + 19 + 4 + 24 + 4"
+        );
     }
 
     /// 深い階層でもインデントは名前テキストを食い尽くさない（#1907）。
@@ -2969,7 +2973,11 @@ mod tests {
             );
             // 収まる階層は素のインデントのまま（浅い側で段差が読めなくならない）。
             if raw <= cap {
-                assert_eq!(raw.min(cap), raw, "level {level}: 収まる階層まで頭打ちにした");
+                assert_eq!(
+                    raw.min(cap),
+                    raw,
+                    "level {level}: 収まる階層まで頭打ちにした"
+                );
             }
         }
 
@@ -2979,7 +2987,10 @@ mod tests {
             text_width(11 * indent_per) <= 0,
             "level 11 の素のインデントは残り幅を 0 以下にする（実測と一致）"
         );
-        assert!(text_width(10 * indent_per) < min_text, "level 10 は「…」だけ");
+        assert!(
+            text_width(10 * indent_per) < min_text,
+            "level 10 は「…」だけ"
+        );
     }
 
     /// 名前列が固定分＋最小テキスト幅に満たないときも、インデントは負にならない（#1907）。
