@@ -88,6 +88,6 @@ pub use tag_controller::TagController;
 pub use transfer_report_controller::{PendingTransferReport, TransferReportController};
 pub use tree_controller::TreeController;
 pub use undo_controller::{OperationRecord, UndoController};
-pub use user_command_controller::{MacroTarget, UserCommandController};
+pub use user_command_controller::{MacroTarget, MenuEntries, UserCommandController};
 pub use view_settings_controller::ViewSettingsController;
 pub use watch_state::WatchState;

@@ -410,7 +410,7 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| Self::build_list_context_menu(state, window, hwnd_target, idx, origin),
-                |state, cmd, user_command_config| {
+                |state, cmd, user_entries| {
                     // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
                     // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
                     // 出しうる＝また `wnd_proc` へ再入する（#1725）。
@@ -429,10 +429,7 @@ impl MainWindowActions {
                     // のは `CreateProcessW` が `wnd_proc` へ再入しないため（シェル項目・
                     // `WM_COMMAND` との違い）。
                     let is_user_command = !is_shell && menu::user_cmd_index(cmd).is_some();
-                    if is_user_command
-                        && let Some(entry) =
-                            UserCommandController::entry_for_command_id(&user_command_config, cmd)
-                    {
+                    if is_user_command && let Some(entry) = user_entries.entry_for_command_id(cmd) {
                         UserCommandController::run_entry(state, entry, MacroTarget::ActivePane);
                     }
 
@@ -462,7 +459,7 @@ impl MainWindowActions {
         hwnd_target: HWND,
         idx: usize,
         origin: ContextMenuOrigin,
-    ) -> Option<PopupRequest<crate::domain::config::AppConfig>> {
+    ) -> Option<PopupRequest<crate::presentation::windows::window_state::MenuEntries>> {
         unsafe {
             // メニューを開くスクリーン座標。**対象の行を決めるヒットテストとは別物**（#1753）
             // ——キーボード由来は押した場所が無いので、位置だけカーソルへ落とす。
@@ -903,14 +900,14 @@ impl MainWindowActions {
                 // 「この名前のときだけ出す」と明示的に書いた条件である。余白（対象なし）では
                 // `patterns` を書いた登録は出ない。
                 let user_command_config = UserCommandController::config(state);
-                let user_items = UserCommandController::context_menu_items(
+                let user_entries = UserCommandController::context_menu_entries(
                     &user_command_config,
                     scope,
                     target_name.as_deref(),
                 );
-                if !user_items.is_empty() {
+                if !user_entries.is_empty() {
                     builder = builder.add_separator();
-                    for (id, name) in &user_items {
+                    for (id, name) in &user_entries.items() {
                         builder = builder.add_item(*id, name);
                     }
                 }
@@ -964,11 +961,9 @@ impl MainWindowActions {
                     hwnd_target
                 };
 
-                // 起動対象を決めるための設定スナップショットを、選択の確定まで持ち越す（#1440）。
-                Some(
-                    PopupRequest::new(builder, owner, (point.x, point.y))
-                        .with_data(user_command_config),
-                )
+                // 起動対象を決めるための**並べた登録そのもの**を、選択の確定まで持ち越す
+                // （#1440 / PR #1923 レビュー P3）。
+                Some(PopupRequest::new(builder, owner, (point.x, point.y)).with_data(user_entries))
             }
         }
     }
@@ -1095,21 +1090,21 @@ impl MainWindowActions {
                     // 一致させる意味が無い）。
                     let user_command_config = UserCommandController::config(state);
                     let node_name = vpath.file_name();
-                    let user_items = UserCommandController::context_menu_items(
+                    let user_entries = UserCommandController::context_menu_entries(
                         &user_command_config,
                         crate::domain::user_command::ContextMenuScope::Tree,
                         node_name.as_deref(),
                     );
-                    if !user_items.is_empty() {
+                    if !user_entries.is_empty() {
                         builder = builder.add_separator();
-                        for (id, name) in &user_items {
+                        for (id, name) in &user_entries.items() {
                             builder = builder.add_item(*id, name);
                         }
                     }
 
                     Some(
                         PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
-                            .with_data(Some((user_command_config, vpath))),
+                            .with_data(Some((user_entries, vpath))),
                     )
                 },
                 |state, cmd, data| {
@@ -1121,9 +1116,8 @@ impl MainWindowActions {
                     // ここは素通りして `WM_COMMAND` へ流れる。
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
                     if is_user_command
-                        && let Some((user_command_config, vpath)) = data
-                        && let Some(entry) =
-                            UserCommandController::entry_for_command_id(&user_command_config, cmd)
+                        && let Some((user_entries, vpath)) = data
+                        && let Some(entry) = user_entries.entry_for_command_id(cmd)
                     {
                         UserCommandController::run_entry(
                             state,
