@@ -71,12 +71,16 @@ fn choice_label(choice: Option<UnattendedPolicy>) -> String {
 // 行送りは 96dpi 換算で 20px（他のパネルと同じ見積もり）。説明は 5 行ぶん取る——幅 460 は
 // 全角およそ 30 文字で、ja の文面は実測 3 行・en はそれより長い。
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
-const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 20);
+// **2 行ぶん取る。** en の文言（`Unattended mode (what to do when an item has the same name)`）が
+// このパネルで最長で、実測（144DPI / Yu Gothic UI）では幅ちょうど 1 行に収まったが**余裕が
+// 0px** だった。文言を数文字足すか UI フォントが 1 段大きい環境では 2 行になり、STATIC は
+// 溢れた行を黙って切る。
+const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 40);
 // コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
-const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 142, 460, 200);
+const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, 460, 200);
 // 説明はコンボの**閉じた**高さぶんを空けた下。7 行ぶん取るのは「ファイル操作」パネルと同じ
-// 理由で、STATIC は余った高さを描かないが足りない行は黙って切る。
-const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 176, 460, 140);
+// 理由で、STATIC は余った高さを描かないが足りない行は黙って切る（en は実測でちょうど 7 行）。
+const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, 460, 140);
 
 const ALL_IDS: [i32; 4] = [
     ID_CONFIRM_DESC_LABEL,
