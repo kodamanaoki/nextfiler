@@ -70,11 +70,14 @@ pwsh -NoProfile -File tools/probe_tree_rows.ps1 -AttachPid 1234 -TreeRow 0 -Expa
 | `CELL_PADDING` | 4 | **4**（後述） |
 
 行 `n` の矩形は
-[`Layouter::rect_of_row`](../../../src/presentation/itemviews/layouter.rs) より
+[`Layouter::row_rect`](../../../src/presentation/itemviews/layouter.rs) より
 
 ```
 y = header_height + n * row_height - scroll_offset
 ```
+
+この式そのものは、`row_rect` が表示順 → 行番号を解いてから呼ぶ内部の `rect_of_row` にあります。
+`rect_of_row` は private なので、ソースを引くときの入口は `row_rect` です。
 
 展開トグル glyph はチェックボックスと同じ矩形
 （[`renderer::checkbox_rect`](../../../src/presentation/itemviews/item_list_view/renderer.rs)）で、
