@@ -543,6 +543,9 @@ fn run_delete_into(
     if !shell_paths.is_empty() {
         let delete_capture = Some(TransferCapture {
             captured: captured.clone(),
+            // 削除は `capture_delete` 経由で、届かなかった項目の顛末（#1904）を使わない。
+            // 削除の取りこぼしは「まだ在るか」で判定する（`run_delete` の末尾）。
+            verdicts: Rc::new(RefCell::new(Vec::new())),
         });
 
         let owner_hwnd = owner

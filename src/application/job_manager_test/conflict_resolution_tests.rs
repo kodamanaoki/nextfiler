@@ -19,8 +19,9 @@ fn run_cross_fs_copy(
 ) -> Result<(), AppError> {
     let ui = FixedChoiceDelegate(choice);
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         src_fs,
         dest_dir,
         dest_fs,
@@ -271,8 +272,9 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
         seen: std::sync::Mutex::new(Vec::new()),
     };
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![file_path],
+        None,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -366,8 +368,9 @@ fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
         seen: std::sync::Mutex::new(Vec::new()),
     };
     let mut conflict = ConflictResolver::new(&ui, false);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![file_path],
+        None,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -657,6 +660,7 @@ fn run_unattended_transfer_timed(
         cancellation_token: &cancel,
         ui: &ui as &dyn crate::domain::job_ui::JobUiDelegate,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let result = job.execute(&ctx);
     let asked = ui.0.load(std::sync::atomic::Ordering::Relaxed);

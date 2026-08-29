@@ -3,7 +3,8 @@ use crate::application::job_manager::{
     FolderSizeNotifier, FolderSizeUpdate, JobId, ListDirCompletion, ListDirPartial,
     ListDirectoryNotifier, PreviewReadyNotifier, PreviewReadyPayload, RoleResolvedNotifier,
     RoleResolvedPayload, ShortcutResolvedNotifier, ShortcutResolvedPayload, SortDoneCompletion,
-    SortDoneNotifier, TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
+    SortDoneNotifier, TransferReport, TransferUndoInfo, TreeExpansionCompletion,
+    TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
@@ -29,6 +30,9 @@ pub struct CompletePayload {
     pub result: Result<(), AppError>,
     /// copy/move ジョブが捕捉した「実際に作られた宛先」（Undo 基盤 #560）。他操作は `None`。
     pub transfer_undo: Option<TransferUndoInfo>,
+    /// copy/move ジョブで**運ばれなかった項目**の一覧（#1904）。報せることが無ければ `None`
+    /// ——受け取り側はこれを「完了時に一覧を出すか」の合図に使う。他操作は常に `None`。
+    pub transfer_report: Option<TransferReport>,
 }
 
 pub struct FileOperationWindowsNotifier {
@@ -92,6 +96,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         op_type: usize,
         result: Result<(), AppError>,
         transfer_undo: Option<TransferUndoInfo>,
+        transfer_report: Option<TransferReport>,
     ) {
         // エラー・キャンセルで最終進捗（is_complete）が届かないままここへ来ても
         // スロットリング状態が残らないよう、当該ジョブのエントリを必ず解放する。
@@ -112,6 +117,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
                 op_type,
                 result,
                 transfer_undo,
+                transfer_report,
             }),
         );
     }

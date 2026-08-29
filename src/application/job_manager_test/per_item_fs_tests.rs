@@ -71,6 +71,7 @@ fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
         cancellation_token: &cancel,
         ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     job.execute(&ctx)
 }
@@ -88,6 +89,7 @@ fn run_job_capture(
         cancellation_token: &cancel,
         ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let res = job.execute(&ctx);
     let undo = ctx.transfer_undo.borrow_mut().take();
@@ -214,9 +216,9 @@ impl WritableFileSystem for PartialFailureFs {
         _conflict: &mut ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
         (
-            vec![self.transferred.clone()],
+            NativeCopyOutcome::from_dests(vec![self.transferred.clone()]),
             Err(AppError::ItemsNotTransferred("dot.".into())),
         )
     }
@@ -640,8 +642,9 @@ fn cross_fs_records_per_item_outcomes() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
     let mut conflict = ConflictResolver::new(&ui, true);
-    let (outcomes, result) = cross_fs_copy_items(
+    let (outcomes, _unfinished, result) = cross_fs_copy_items(
         vec![dup.clone(), fresh.clone()],
+        None,
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -704,6 +707,7 @@ fn cross_fs_move_emits_clean_transfer_undo() {
         cancellation_token: &cancel,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let res = job.execute(&ctx);
     assert!(res.is_ok(), "cross-fs move failed: {:?}", res);

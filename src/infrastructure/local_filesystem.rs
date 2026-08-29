@@ -23,6 +23,10 @@ pub mod shell_action;
 mod shell_action_delete_probe;
 pub mod total_bytes;
 pub mod transfer;
+// `IFileOperation` が項目ごとの成否をどこまで名乗るかを実際に測るライブ検証
+// （`#[ignore]`、CI 非対象。#1904）。
+#[cfg(test)]
+mod transfer_outcome_probe;
 pub mod validation;
 pub mod win32_error_codes;
 
@@ -353,7 +357,7 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        let (dests, result) = copy_items_with_logging(
+        let (outcome, result) = copy_items_with_logging(
             srcs,
             dest,
             owner,
@@ -361,7 +365,7 @@ impl WritableFileSystem for LocalFileSystem {
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
         );
-        result.map(|()| dests)
+        result.map(|()| outcome.dests)
     }
 
     /// 失敗しても転送済みの実績を返す（#1720）。ジョブ層はこちらを呼ぶ——`copy_items` は
@@ -381,15 +385,14 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
-        let (dests, result) = copy_items_with_logging(
+        copy_items_with_logging(
             srcs,
             dest,
             owner,
             progress_callback,
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
-        );
-        (NativeCopyOutcome::from_dests(dests), result)
+        )
     }
 
     fn move_items(
@@ -402,7 +405,7 @@ impl WritableFileSystem for LocalFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        let (dests, result) = move_items_with_logging(
+        let (outcome, result) = move_items_with_logging(
             srcs,
             dest,
             owner,
@@ -410,7 +413,7 @@ impl WritableFileSystem for LocalFileSystem {
             cancellation_token,
             transfer::ConflictHandling::of(conflict),
         );
-        result.map(|()| dests)
+        result.map(|()| outcome.dests)
     }
 
     /// 失敗しても転送済みの実績を返す（#1720）。意図は [`copy_items_partial`] と同じ。
@@ -425,7 +428,7 @@ impl WritableFileSystem for LocalFileSystem {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> (Vec<TransferDest>, Result<(), AppError>) {
+    ) -> (NativeCopyOutcome, Result<(), AppError>) {
         move_items_with_logging(
             srcs,
             dest,
@@ -621,13 +624,13 @@ fn copy_items_with_logging(
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: transfer::ConflictHandling,
-) -> (Vec<TransferDest>, Result<(), AppError>) {
+) -> (NativeCopyOutcome, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    let (dests, result) = transfer::copy_items_partial(
+    let (outcome, result) = transfer::copy_items_partial(
         srcs,
         dest,
         owner,
@@ -641,10 +644,10 @@ fn copy_items_with_logging(
         Err(e) => log::error!(
             "LocalFileSystem::copy_items: Failed - {} ({} 件は転送済み)",
             e,
-            dests.len()
+            outcome.dests.len()
         ),
     }
-    (dests, result)
+    (outcome, result)
 }
 
 fn move_items_with_logging(
@@ -654,13 +657,13 @@ fn move_items_with_logging(
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     handling: transfer::ConflictHandling,
-) -> (Vec<TransferDest>, Result<(), AppError>) {
+) -> (NativeCopyOutcome, Result<(), AppError>) {
     log::info!(
         "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    let (dests, result) = transfer::move_items_partial(
+    let (outcome, result) = transfer::move_items_partial(
         srcs,
         dest,
         owner,
@@ -673,8 +676,8 @@ fn move_items_with_logging(
         Err(e) => log::error!(
             "LocalFileSystem::move_items: Failed - {} ({} 件は転送済み)",
             e,
-            dests.len()
+            outcome.dests.len()
         ),
     }
-    (dests, result)
+    (outcome, result)
 }

@@ -62,6 +62,7 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
         cancellation_token: &token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     job.execute(&ctx)
 }
@@ -84,6 +85,7 @@ fn run_job_capturing_undo(
         cancellation_token: &token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let result = job.execute(&ctx);
     let undo = ctx.transfer_undo.borrow_mut().take();
@@ -717,6 +719,7 @@ fn run_preview_job(cancelled: bool) -> usize {
         cancellation_token: &token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     job.execute(&ctx).unwrap();
     notifier.count.load(std::sync::atomic::Ordering::Relaxed)

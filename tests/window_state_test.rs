@@ -106,6 +106,7 @@ fn test_handle_file_op_complete_success() {
         op_type: file_op::DELETE_ITEMS,
         result: Ok(()),
         transfer_undo: None,
+        transfer_report: None,
     };
     FileOperationController::handle_file_op_complete(
         &mut state,
@@ -130,6 +131,7 @@ fn test_handle_file_op_complete_error() {
         op_type: file_op::DELETE_ITEMS,
         result: Err(error),
         transfer_undo: None,
+        transfer_report: None,
     };
 
     FileOperationController::handle_file_op_complete(

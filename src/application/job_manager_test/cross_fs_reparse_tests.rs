@@ -63,7 +63,11 @@ fn copy_from_local(
     srcs: Vec<PathBuf>,
     dest: &Arc<MockFileSystem>,
     secs: u64,
-) -> (Vec<ItemOutcome>, Result<(), AppError>) {
+) -> (
+    Vec<ItemOutcome>,
+    Vec<crate::domain::file_system::UnfinishedItem>,
+    Result<(), AppError>,
+) {
     let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest.clone()));
 
@@ -73,6 +77,7 @@ fn copy_from_local(
         let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
         let out = cross_fs_copy_items(
             srcs,
+            None,
             src_fs,
             PathBuf::from(DEST_ROOT),
             dest_fs,
@@ -132,7 +137,7 @@ fn a_junction_inside_the_tree_is_not_followed() {
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
     // 結果種別は `skipping_a_link_keeps_the_move_source` が受け持つ。ここは走査だけを見る。
-    let (_outcomes, result) = copy_from_local(vec![tree.clone()], &dest, 60);
+    let (_outcomes, _unfinished, result) = copy_from_local(vec![tree.clone()], &dest, 60);
     assert!(result.is_ok(), "コピーが失敗した: {result:?}");
 
     // ジャンクションの中へは降りない＝宛先に `loop` は作られない。
@@ -178,7 +183,7 @@ fn skipping_a_link_keeps_the_move_source() {
     make_junction(&tree.join("link"), &target);
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
-    let (outcomes, result) = copy_from_local(vec![tree.clone()], &dest, 60);
+    let (outcomes, _unfinished, result) = copy_from_local(vec![tree.clone()], &dest, 60);
     assert!(result.is_ok(), "コピーが失敗した: {result:?}");
 
     assert!(
@@ -226,7 +231,7 @@ fn a_file_symlink_inside_the_tree_is_not_followed() {
     }
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
-    let (outcomes, result) = copy_from_local(vec![tree.clone()], &dest, 60);
+    let (outcomes, _unfinished, result) = copy_from_local(vec![tree.clone()], &dest, 60);
     assert!(result.is_ok(), "コピーが失敗した: {result:?}");
 
     assert_eq!(
@@ -267,7 +272,7 @@ fn the_selected_root_is_descended_once_even_if_it_is_a_junction() {
     make_junction(&link, &target);
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
-    let (outcomes, result) = copy_from_local(vec![link.clone()], &dest, 60);
+    let (outcomes, _unfinished, result) = copy_from_local(vec![link.clone()], &dest, 60);
     assert!(result.is_ok(), "コピーが失敗した: {result:?}");
 
     assert_eq!(

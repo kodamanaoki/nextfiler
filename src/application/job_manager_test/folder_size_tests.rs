@@ -102,6 +102,7 @@ fn run(job: &dyn FileJob, token: &AtomicBool) -> Result<(), AppError> {
         cancellation_token: token,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     job.execute(&ctx)
 }

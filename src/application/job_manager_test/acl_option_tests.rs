@@ -212,6 +212,7 @@ fn run(
         cancellation_token: &cancel,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let items = TransferSource::all_from(
         vec![PathBuf::from("C:\\src\\a.txt")],
@@ -337,6 +338,7 @@ fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
         cancellation_token: &cancel,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     DuplicateJob {
         items: vec![crate::application::job_manager::DuplicateItem {

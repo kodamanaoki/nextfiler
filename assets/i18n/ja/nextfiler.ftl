@@ -1567,3 +1567,20 @@ s3-connect-dialog-error-empty-secret-key = シークレットアクセスキー�
 menu-s3-connect = S3 ストレージへ接続(&3)...
 s3-connect-error-title = S3 接続エラー
 s3-connect-error-failed = 接続に失敗しました: { $message }
+# 転送で運ばれなかった項目の一覧（#1904）。コピーと移動で見出しを分けるのは、
+# 移動では「運ばれなかった＝出所に残っている」という含みが増えるため。
+transfer-report-title-copy = コピーされなかった項目
+transfer-report-title-move = 移動されなかった項目
+transfer-report-col-name = 名前
+# 出所には親フォルダーを出す。一覧にはトップレベル以外（配下の葉）も並ぶため、
+# 名前だけでは同名の項目を見分けられない。
+transfer-report-col-location = 出所
+transfer-report-col-reason = 理由
+transfer-report-reason-skipped = スキップ
+transfer-report-reason-failed = 失敗
+# 「運ばれたかどうかが分からない」。スキップと畳まないのは、こちらが断定できないため。
+transfer-report-reason-unknown = 不明
+transfer-report-summary = { $count } 件が運ばれませんでした。再試行する項目にチェックを付けてください。
+transfer-report-retry = 再試行(&R)
+# シェルへ渡す前に外した／渡せなかった項目の理由。
+transfer-report-detail-not-queued = 転送を開始できませんでした

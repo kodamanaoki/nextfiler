@@ -422,6 +422,14 @@ pub struct JobContext<'a> {
     /// copy/move ジョブが「実際に作られた宛先」を記録して返す出力枠（#560）。
     /// `run_job` が実行後に取り出し、完了通知へ載せる。それ以外のジョブは触らない。
     pub transfer_undo: std::cell::RefCell<Option<super::TransferUndoInfo>>,
+    /// copy/move ジョブが「**運ばれなかった項目**」を記録して返す出力枠（#1904）。
+    /// `transfer_undo` と同じ形で `run_job` が取り出し、完了通知へ載せる。
+    ///
+    /// `transfer_undo` に相乗りさせないのは、**残る条件が違う**から。Undo の記録は可逆な
+    /// 転送でしか作られない（上書きが 1 件でもあれば丸ごと落ちる）が、一覧は上書きした
+    /// 転送でも出す必要がある——というより、**そういう転送でこそ何が運ばれなかったかを
+    /// 見たい**。同じ枠に入れると、片方の都合でもう片方が消える。
+    pub transfer_report: std::cell::RefCell<Option<super::TransferReport>>,
 }
 
 /// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
@@ -971,6 +979,9 @@ impl FileJob for CopyJob {
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
         // またがる場合は同一 FS で完結していないため非可逆扱いにする。
         let mut undo = TransferUndoAccumulator::new();
+        // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
+        // 失敗した転送でこそ「どれが残ったか」が要る。
+        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
         let groups = group_transfer_items(&self.items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ。ジョブ全体で共有し、
@@ -1030,7 +1041,9 @@ impl FileJob for CopyJob {
                     let NativeCopyOutcome {
                         dests,
                         reproduced_dir_times,
+                        unfinished: not_transferred,
                     } = outcome;
+                    unfinished.extend(not_transferred);
                     // アクセス権の調整（#1583）は**転送し終えた実績に対して**行う。転送が
                     // 途中で失敗していても、運べたぶんの宛先はもう存在するので同じ扱い。
                     let (_snapshots, acl_res) =
@@ -1053,8 +1066,9 @@ impl FileJob for CopyJob {
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                     // 名前は cross_fs 側が FileItem から取得するため不要。
-                    let (outcomes, res) = cross_fs_copy_items(
+                    let (outcomes, not_transferred, res) = cross_fs_copy_items(
                         paths,
+                        Some(&names),
                         src_fs,
                         dest,
                         self.dest_fs.clone(),
@@ -1064,6 +1078,7 @@ impl FileJob for CopyJob {
                         self.preserve_dir_timestamps,
                     );
                     undo.add_streaming(&outcomes);
+                    unfinished.extend(not_transferred);
                     res?;
                 }
             }
@@ -1071,6 +1086,9 @@ impl FileJob for CopyJob {
         })();
 
         undo.finish(&conflict, ctx);
+        // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
+        // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
+        *ctx.transfer_report.borrow_mut() = Some(super::TransferReport { unfinished });
         result
     }
 }
@@ -1105,6 +1123,9 @@ impl FileJob for MoveJob {
 
         // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
         let mut undo = TransferUndoAccumulator::new();
+        // 運ばれなかった項目の一覧（#1904）。**成否に関わらず ctx へ書き出す**——
+        // 失敗した転送でこそ「どれが残ったか」が要る。
+        let mut unfinished: Vec<crate::domain::file_system::UnfinishedItem> = Vec::new();
         let groups = group_transfer_items(&self.items);
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // 階層再現（#1645）で作った中間フォルダーの作成先キャッシュ（Copy と同様）。
@@ -1142,7 +1163,7 @@ impl FileJob for MoveJob {
                     //
                     // Copy と同じく**失敗しても実績を先に取り込む**（#1720）。move は取りこぼしが
                     // あっても他の項目は実際に動いているので、履歴に載らないと戻す手段が消える。
-                    let (dests, res) = src_fs
+                    let (outcome, res) = src_fs
                         .as_writable()
                         .map(|w| {
                             w.move_items_partial(
@@ -1155,7 +1176,16 @@ impl FileJob for MoveJob {
                                 Some(ctx.cancellation_token),
                             )
                         })
-                        .unwrap_or_else(|| (Vec::new(), Err(unsupported_write_err())));
+                        .unwrap_or_else(|| {
+                            (NativeCopyOutcome::default(), Err(unsupported_write_err()))
+                        });
+                    // 移動では `reproduced_dir_times` は常に空（器を作り直さない）。
+                    let NativeCopyOutcome {
+                        dests,
+                        unfinished: not_transferred,
+                        ..
+                    } = outcome;
+                    unfinished.extend(not_transferred);
                     // アクセス権の調整（#1583）。移動は**同じオブジェクトの付け替え**なので、
                     // 調整前の状態を控えて履歴へ運ぶ——戻し転送では権限が戻らないため。
                     let (snapshots, acl_res) =
@@ -1172,9 +1202,13 @@ impl FileJob for MoveJob {
                     // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
                     let name_by_path: std::collections::HashMap<PathBuf, String> =
                         pairs.iter().cloned().collect();
+                    // 一覧（#1904）の名前欄。**`paths` と同じ並び**で渡す必要があるので、
+                    // `name_by_path`（順序を持たない）ではなく `pairs` から直に切る。
+                    let names: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
                     let paths: Vec<PathBuf> = pairs.into_iter().map(|(p, _)| p).collect();
-                    let (outcomes, copy_res) = cross_fs_copy_items(
+                    let (outcomes, not_transferred, copy_res) = cross_fs_copy_items(
                         paths,
+                        Some(&names),
                         src_fs.clone(),
                         dest,
                         self.dest_fs.clone(),
@@ -1185,6 +1219,7 @@ impl FileJob for MoveJob {
                     );
 
                     undo.add_streaming(&outcomes);
+                    unfinished.extend(not_transferred);
 
                     // 変換して書き出した項目が 1 つでもあれば、この Move は「宛先はできたが
                     // 出所も残る」中間状態になる（#1874）。出所削除に失敗したときと同じ状態
@@ -1243,6 +1278,9 @@ impl FileJob for MoveJob {
         })();
 
         undo.finish(&conflict, ctx);
+        // 一覧は Undo の記録とは**別の枠**へ書く（#1904）。`undo.finish` は上書きが 1 件でも
+        // あれば記録を落とすが、一覧はそういう転送でこそ出す必要がある。
+        *ctx.transfer_report.borrow_mut() = Some(super::TransferReport { unfinished });
         result
     }
 }
@@ -2549,8 +2587,12 @@ impl SyncApplyJob {
                     .unwrap_or_else(|| Err(unsupported_write_err()))?;
             } else {
                 let count = srcs.len();
-                let (_, res) = cross_fs_copy_items(
+                // フォルダー同期は自前のプレビュー・確認フローを持つので、転送の一覧
+                // （#1904）はここでは組まない（`preserve_dir_timestamps` と同じ理由）。
+                let (_, _, res) = cross_fs_copy_items(
                     srcs,
+                    // 同期は一覧を組まないので表示名も要らない。
+                    None,
                     self.source_fs.clone(),
                     dest,
                     self.target_fs.clone(),

@@ -153,6 +153,7 @@ fn run_copy(
         cancellation_token: &cancel,
         ui: &ui,
         transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
     };
     let job = CopyJob {
         acl: Default::default(),

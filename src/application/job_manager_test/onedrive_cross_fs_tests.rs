@@ -140,8 +140,9 @@ fn run_od_copy(
 ) -> Result<(), AppError> {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
-    let (_outcomes, result) = cross_fs_copy_items(
+    let (_outcomes, _unfinished, result) = cross_fs_copy_items(
         srcs,
+        None,
         src_fs,
         dest_dir,
         dest_fs,

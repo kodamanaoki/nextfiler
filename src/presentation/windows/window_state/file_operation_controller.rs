@@ -92,6 +92,7 @@ impl FileOperationController {
             op_type,
             result,
             transfer_undo,
+            transfer_report,
         } = payload;
 
         // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
@@ -142,6 +143,11 @@ impl FileOperationController {
         // ファイル検証（#643）の計算完了。結果ダイアログも同期プレビューと同じ理由で、
         // 進捗ダイアログを閉じたあと（この関数の末尾）に出す。取り出しはどの結末でも行う。
         let hashed = state.ui.pending_file_verify.remove(&job_id);
+
+        // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
+        // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
+        // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
+        let transfer_pending = state.ui.pending_transfer_report.remove(&job_id);
 
         // 重複ファイル検索（#879）の走査完了。同上。
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
@@ -203,8 +209,17 @@ impl FileOperationController {
         state.ui.pending_op_labels.remove(&job_id);
         StatusUiController::update_status_bar(state);
 
+        // 運ばれなかった項目の一覧（#1904）をこの後に出すなら、**同じことを言うモーダルを
+        // 先に重ねない**。`ItemsNotTransferred` は名前を畳んだ 1 行だが、一覧は同じ項目を
+        // 理由つきで並べ、そこから再試行までできる——厳密に上位の情報なので、2 枚出すと
+        // 「無人運転なのに確認を 2 回押す」ことになり `FOF_NOERRORUI` を足した意味が薄れる。
+        //
+        // 抑止するのは**一覧を実際に出すときだけ**。報告する先が無ければ従来どおりモーダルを
+        // 出す（黙って飲み込まない）。
+        let report_will_explain = transfer_pending.is_some() && transfer_report.is_some();
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
+            && !report_will_explain
         {
             Self::handle_error(state, window, op_type, error);
         }
@@ -245,6 +260,23 @@ impl FileOperationController {
             && result.is_ok()
         {
             super::FileVerifyController::on_hash_complete(state, window, pending);
+        }
+
+        // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
+        // なのは同期プレビュー・ファイル検証と同じ理由。
+        //
+        // **`is_ok()` では絞らない。** 一覧を出す条件は「報せることがあるか」だけで、そこは
+        // `transfer_report` が `Some` かどうかがすでに表している（`run_job` が空の報告を
+        // 落としている）。`is_ok()` で絞ると、**取りこぼしがあったからこそ `Err` になった
+        // 転送**——`ItemsNotTransferred` を返す経路そのもの——で一覧が出なくなる。
+        //
+        // **キャンセルだけは例外**。利用者が自分で止めた直後にモーダルを出すのは、止めた操作を
+        // もう一度確認させることになる。止めた時点までにスキップした項目は報せる相手が
+        // 求めていない情報で、ログには残る。
+        if let (Some(pending), Some(report)) = (transfer_pending, transfer_report)
+            && !matches!(result, Err(AppError::OperationCancelled))
+        {
+            super::TransferReportController::on_transfer_complete(state, window, pending, report);
         }
 
         // 重複ファイル検索（#879）の走査が終わっていれば結果を出す。`is_ok()` の意味は
@@ -820,6 +852,7 @@ mod tests {
             pending_apply_view_props: Default::default(),
             pending_folder_sync: Default::default(),
             pending_file_verify: Default::default(),
+            pending_transfer_report: Default::default(),
             folder_size: None,
             pending_duplicate_scan: Default::default(),
             pending_paste_move: Default::default(),
@@ -1441,6 +1474,7 @@ mod tests {
                     deleted_paths: Vec::new(),
                     acl_snapshots: Vec::new(),
                 }),
+                transfer_report: None,
             },
         );
 
@@ -1480,6 +1514,7 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Err(AppError::Unknown("already exists".to_string().into())),
                 transfer_undo: None,
+                transfer_report: None,
             },
         );
 
@@ -1515,6 +1550,7 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 result: Ok(()),
                 transfer_undo: None,
+                transfer_report: None,
             },
         );
 
@@ -1647,6 +1683,7 @@ mod tests {
                             acl_snapshots: Vec::new(),
                         }
                     }),
+                    transfer_report: None,
                 },
             );
         }
@@ -3987,6 +4024,72 @@ mod tests {
         assert_eq!(policy.unattended, Some(UnattendedPolicy::Skip));
     }
 
+    /// **完了一覧からの再試行も操作前の確認（#1484）を通る**（PR#1915 レビューの 2 つめの P2）。
+    ///
+    /// 再試行は無人モードだけを外して [`FileOperationController::submit_transfer_with_policy`]
+    /// を直接呼ぶ。確認ゲートを薄い包み（`submit_transfer`）の側に置いていたときは、
+    /// **`before_copy = true` を明示した利用者にも確認なしで再転送が始まっていた**。
+    ///
+    /// **通常の転送を通すテストではこの回帰を捕まえられない**——あちらは包みから入るので、
+    /// ゲートがどちらに在っても通る。だから再試行が通る関数を直に叩く。
+    ///
+    /// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録**で見る。モックの既定の
+    /// 戻り値は `false` なので、投入されなかったことだけでは「出して断られた」と「そもそも
+    /// 投入しなかった」を区別できない。
+    #[test]
+    fn a_retry_from_the_report_still_asks_for_confirmation() {
+        use crate::domain::file_system::TransferSource;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.0.lock().unwrap();
+            config.confirmations = Some(crate::domain::config::ConfirmationsConfig {
+                before_copy: Some(true),
+                ..Default::default()
+            });
+        }
+        state.services.config_repository = Some(config_store.clone());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        let dest = crate::domain::virtual_path::VirtualPath::from_physical(
+            std::path::PathBuf::from("C:\\dest"),
+        );
+        let sources = vec![TransferSource {
+            path: std::path::PathBuf::from("C:\\src\\a.txt"),
+            name: "a.txt".to_string(),
+            fs: fs.clone(),
+            rel_dir: Vec::new(),
+        }];
+        // 再試行と同じ形——無人モードだけ外し、それ以外は設定どおり。
+        let mut policy = transfer_policy(&state);
+        policy.unattended = None;
+
+        let job = FileOperationController::submit_transfer_with_policy(
+            &mut state,
+            false,
+            sources,
+            dest,
+            fs.clone(),
+            window,
+            None,
+            None,
+            policy,
+        );
+
+        assert_eq!(
+            dialog_service.confirm_calls.lock().unwrap().len(),
+            1,
+            "再試行が操作前の確認を迂回している"
+        );
+        assert!(job.is_none(), "断られたのに転送が投入された");
+    }
+
     /// 設定の無い利用者は**全項目が現行挙動**。ここが片方でも倒れると、設定を触っていない
     /// 人の転送が権限を書き換えたり、確認なしで上書きしたりする。
     #[test]
@@ -4122,6 +4225,7 @@ mod tests {
                     op_type: *op_type,
                     result: Ok(()),
                     transfer_undo: None,
+                    transfer_report: None,
                 },
             );
 

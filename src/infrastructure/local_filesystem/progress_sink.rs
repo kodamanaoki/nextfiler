@@ -1,6 +1,7 @@
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use crate::infrastructure::local_filesystem::total_bytes::{ScanStatus, TotalBytesScan};
 use crate::infrastructure::local_filesystem::win32_error_codes;
+use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -25,12 +26,40 @@ struct SinkState {
     current_item_name: String,
 }
 
-/// ネイティブ copy/move で実宛先を捕捉する設定（#560）。
+/// ネイティブ copy/move で実宛先を捕捉する設定（#560 / #1904）。
 ///
 /// `captured` は成功した PostCopy/PostMove ごとに `(src, 実宛先)` を貯める共有バッファ。
 /// トップレベルの絞り込みと src 照合（短縮名↔長形のロングパス正規化を含む）は transfer 側が行う。
+///
+/// `verdicts` は**届かなかった項目**を貯める共有バッファ（#1904）。`(src, 顛末, hr)` を
+/// 到着順にそのまま積む——**畳むのは transfer 側**。同じ項目に複数のイベントが来る
+/// （`COPYENGINE_S_PENDING` の後に本当の結末が来る。実測）ので、ここで上書きすると
+/// 「最後のイベントで判定する」という規約を sink 側とバッファ側に割ってしまう。
 pub struct TransferCapture {
     pub captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
+    /// 届かなかった項目の顛末（#1904）。到着順・重複あり。
+    pub verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>>,
+}
+
+impl TransferCapture {
+    /// Post イベント 1 件を振り分ける。**COM に触れないので単体で測れる**——
+    /// `capture_event` はパスの取り出しだけを担い、規約はこちらに置く。
+    ///
+    /// **すべてのイベントを顛末バッファへ入れる**（運べた項目も）。畳み込みは
+    /// 「項目ごとの最後のイベントが本当の結末」という規約に乗っており、1 種類でも
+    /// 入れ損ねるとその規約が壊れる。実際、成功だけを `captured` へ回して顛末を記録
+    /// しなかったとき、OS の上書き確認を経て**「コピーして置き換える」で運べた項目が
+    /// 理由「不明」で一覧に並んだ**——`COPYENGINE_S_PENDING`（確認 UI の表示中）が残った
+    /// まま、後から来た成功がそれを上書きしなかったため（PR#1915 の実機検証で発覚）。
+    ///
+    /// 運べた項目を一覧から外すのは、畳んだ**後**（`unfinished_from_verdicts`）。
+    pub fn record(&self, src: PathBuf, dest: PathBuf, hr: u32) {
+        let verdict = win32_error_codes::classify_post_item(hr, !dest.as_os_str().is_empty());
+        if verdict == PostItemVerdict::Transferred {
+            self.captured.borrow_mut().push((src.clone(), dest));
+        }
+        self.verdicts.borrow_mut().push((src, verdict, hr));
+    }
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -70,8 +99,12 @@ impl ProgressSink {
         }
     }
 
-    /// PostCopyItem/PostMoveItem 共通: 成功イベントの `(src, 実宛先)` を捕捉する。
+    /// PostCopyItem/PostMoveItem 共通: `(src, 実宛先)` と**届かなかった項目の顛末**を捕捉する。
     /// トップレベル絞り込みは transfer 側が src 照合で行う（ここでは全件貯める）。
+    ///
+    /// **判定は [`classify_post_item`] の 1 本に預ける**（#1904）。ここで `hr.is_err()` を
+    /// 書き直すと、成功コードのスキップ（`COPYENGINE_S_USER_IGNORED`）を「運べた」側へ
+    /// 落とす現行の穴が sink 側だけに戻る。
     fn capture_event(
         &self,
         src_item: windows::core::Result<&IShellItem>,
@@ -79,17 +112,17 @@ impl ProgressSink {
         hr: HRESULT,
     ) {
         let Some(cap) = &self.capture else { return };
-        if hr.is_err() {
-            return;
-        }
         let src_path = Self::get_item_path(src_item);
-        let dest_path = Self::get_item_path(new_item);
-        if src_path.is_empty() || dest_path.is_empty() {
+        // src が取れないイベントはどちらのバッファにも入れられない（照合キーが無い）。
+        if src_path.is_empty() {
             return;
         }
-        cap.captured
-            .borrow_mut()
-            .push((PathBuf::from(src_path), PathBuf::from(dest_path)));
+        // 振り分けの規約は [`TransferCapture::record`] に置いてある（COM 抜きで測れるように）。
+        cap.record(
+            PathBuf::from(src_path),
+            PathBuf::from(Self::get_item_path(new_item)),
+            hr.0 as u32,
+        );
     }
 
     /// PostDeleteItem 用: 成功削除の `(元パス, ごみ箱内パス)` を捕捉する（#563）。
@@ -402,6 +435,82 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 mod tests {
     use super::*;
     use crate::infrastructure::local_filesystem::total_bytes::{scanning_handle, settled_handle};
+
+    fn capture() -> TransferCapture {
+        TransferCapture {
+            captured: Rc::new(RefCell::new(Vec::new())),
+            verdicts: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// **運べた項目も顛末バッファへ入る**（#1904 / PR#1915 の実機検証で見つかった穴の回帰）。
+    ///
+    /// 畳み込みは「項目ごとの最後のイベントが本当の結末」で判定する。成功を `captured` へ
+    /// 回すだけで顛末を記録しないと、確認 UI 表示中の `COPYENGINE_S_PENDING` が最後のまま
+    /// 残り、**上書きできた項目が理由「不明」で一覧に並ぶ**。
+    #[test]
+    fn a_transferred_event_is_recorded_in_both_buffers() {
+        let cap = capture();
+        cap.record(
+            PathBuf::from("C:\\s\\a.txt"),
+            PathBuf::from("C:\\d\\a.txt"),
+            0,
+        );
+        assert_eq!(
+            cap.captured.borrow().len(),
+            1,
+            "実宛先の捕捉（Undo の材料）が落ちている"
+        );
+        let verdicts = cap.verdicts.borrow();
+        assert_eq!(
+            verdicts.len(),
+            1,
+            "運べた項目の顛末が記録されていない（`Pending` を上書きできなくなる）"
+        );
+        assert_eq!(verdicts[0].1, PostItemVerdict::Transferred);
+    }
+
+    /// 上書き確認を経た項目の並び。**保留 → 成功**の順で 2 件記録され、後から畳めば
+    /// 結末は成功になる。ここが 1 件（保留だけ）だと一覧に「不明」が出る。
+    #[test]
+    fn a_pending_event_is_followed_by_its_real_outcome() {
+        let cap = capture();
+        let src = PathBuf::from("C:\\s\\dup.txt");
+        // 確認 UI の表示中（COPYENGINE_S_PENDING）。実宛先はまだ無い。
+        cap.record(src.clone(), PathBuf::new(), 0x0027_000B);
+        // 「コピーして置き換える」を選んだ後の成功。
+        cap.record(src.clone(), PathBuf::from("C:\\d\\dup.txt"), 0);
+
+        let verdicts = cap.verdicts.borrow();
+        assert_eq!(
+            verdicts.len(),
+            2,
+            "保留と結末の両方が残ること: {verdicts:?}"
+        );
+        assert_eq!(verdicts[0].1, PostItemVerdict::Pending);
+        assert_eq!(
+            verdicts[1].1,
+            PostItemVerdict::Transferred,
+            "結末が顛末バッファへ入っていない（保留が最後のまま残る）"
+        );
+    }
+
+    /// 届かなかった項目は `captured` に入らない。**両方へ入れる変異**を検出する
+    /// ——入ると、運べていない項目が Undo の材料（実宛先）として履歴へ載る。
+    #[test]
+    fn a_skipped_event_never_reaches_the_destination_buffer() {
+        let cap = capture();
+        cap.record(
+            PathBuf::from("C:\\s\\kept.txt"),
+            PathBuf::new(),
+            0x0027_0005, // COPYENGINE_S_USER_IGNORED
+        );
+        assert!(
+            cap.captured.borrow().is_empty(),
+            "運べていない項目が実宛先の捕捉に混ざっている"
+        );
+        assert_eq!(cap.verdicts.borrow()[0].1, PostItemVerdict::Skipped);
+    }
 
     fn sink(scan: Option<Arc<TotalBytesScan>>) -> ProgressSink {
         ProgressSink::with_capture(None, None, None, scan)

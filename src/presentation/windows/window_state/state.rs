@@ -273,6 +273,12 @@ pub struct UIState {
     /// （`op_type = HASH_FILES`）でこのエントリを引き、結果ダイアログを出す。
     pub pending_file_verify:
         HashMap<JobId, crate::presentation::windows::window_state::PendingVerify>,
+    /// 実行中のコピー / 移動ジョブ（#1904）ごとの、投入した項目列と宛先。完了通知が
+    /// 運ばれなかった項目を載せてきたら、このエントリを引いて一覧ダイアログを出し、
+    /// 選ばれたぶんを再投入する。**完了通知は「どこへ向かう転送だったか」を運ばない**ので、
+    /// 再投入の材料は投入時にしか採れない（`pending_folder_sync` と同じ形）。
+    pub pending_transfer_report:
+        HashMap<JobId, crate::presentation::windows::window_state::PendingTransferReport>,
     /// 進行中／直前のフォルダーサイズ計算（#39）。同時に走らせるのは 1 本だけで、押し直しと
     /// 移動が前の計算を捨てる。ステータスバーはここを読んで「計算中」と結果を出し分ける。
     pub folder_size: Option<crate::presentation::windows::window_state::FolderSizeState>,

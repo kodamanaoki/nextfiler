@@ -84,6 +84,7 @@ fn run_with(
             cancellation_token: token,
             ui: &ui,
             transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
         };
         job.execute(&ctx)
     };

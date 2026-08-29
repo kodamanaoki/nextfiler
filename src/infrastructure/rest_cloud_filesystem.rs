@@ -1769,6 +1769,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 NativeCopyOutcome {
                     dests: Vec::new(),
                     reproduced_dir_times,
+                    // サーバーサイド転送は項目ごとの顛末を返さない（#1904）。空は
+                    // 「全部運べた」ではなく「取れなかった」——`copy_all` の `Err` が
+                    // 何が起きたかを語る唯一の口で、そこを一覧が肩代わりすることはない。
+                    unfinished: Vec::new(),
                 },
                 result,
             ),
