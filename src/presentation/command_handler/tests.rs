@@ -3464,7 +3464,8 @@ fn a_tree_focus_bypasses_only_the_focus_following_commands() {
     for (id, target) in super::MARK_CONSUMING_COMMANDS {
         let passed = super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id);
         match target {
-            MarkTarget::FollowsFocus => assert!(
+            // 書庫の外なので、書庫の中だけ一覧固定になるものはフォーカス追随と同じ扱い。
+            MarkTarget::FollowsFocus | MarkTarget::ListOnlyInArchive => assert!(
                 passed,
                 "id={id} はフォーカス追随なのにツリーフォーカスで止められた"
             ),
@@ -3479,6 +3480,52 @@ fn a_tree_focus_bypasses_only_the_focus_following_commands() {
         checked_rows(&setup).is_empty(),
         "「何もしない」がマークを付けた"
     );
+
+    // カレントを書庫の中へ移すと、`ListOnlyInArchive` は一覧固定側へ変わる（#1364）。
+    // `handle_extract_paths` はここで `extract_from_open_archive` へ分岐し、そちらは
+    // `pane_selection_entries`＝一覧固定なので、素通りさせると書庫の中のカーソル項目が
+    // マーク無しで取り出される（PR#1914 の 2 巡目の指摘）。
+    open_an_archive_in_the_active_pane(&mut setup);
+    for (id, target) in super::MARK_CONSUMING_COMMANDS {
+        let passed = super::CommandHandler::passes_unmarked_gate(&mut setup.state, *id);
+        match target {
+            MarkTarget::FollowsFocus => {
+                assert!(passed, "id={id} はフォーカス追随なのに書庫の中で止められた")
+            }
+            MarkTarget::ListOnly | MarkTarget::ListOnlyInArchive => assert!(
+                !passed,
+                "id={id} は書庫の中では対象が一覧固定なのに素通りした"
+            ),
+        }
+    }
+    assert!(
+        checked_rows(&setup).is_empty(),
+        "「何もしない」がマークを付けた（書庫の中）"
+    );
+}
+
+/// アクティブペインのカレントを書庫の中（`archive://`）へ移す。
+///
+/// 実体は要らない——門番が見るのは `VirtualPath::is_in_archive()` だけで、`handle_extract_paths`
+/// が分岐に使うのと同じ値。`internal_path` を空にすると「書庫のルート」になる。
+fn open_an_archive_in_the_active_pane(setup: &mut TestSetup) {
+    let inside = VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
+            "C:\\test_dir\\a.zip",
+        ))),
+        internal_path: std::path::PathBuf::new(),
+    };
+    let active = setup.state.ui.pane_manager.active_pane_index();
+    setup.state.ui.pane_manager.panes[active]
+        .active_tab_mut()
+        .navigator
+        .set_current_path_for_test(inside);
+    assert!(
+        setup.state.ui.pane_manager.panes[active]
+            .get_current_path()
+            .is_in_archive(),
+        "書庫の中へ移せていない"
+    );
 }
 
 /// 分類が両方とも実在すること（#1484）。
@@ -3490,7 +3537,11 @@ fn a_tree_focus_bypasses_only_the_focus_following_commands() {
 fn both_mark_target_kinds_are_represented() {
     use crate::presentation::command_handler::MarkTarget;
 
-    for kind in [MarkTarget::FollowsFocus, MarkTarget::ListOnly] {
+    for kind in [
+        MarkTarget::FollowsFocus,
+        MarkTarget::ListOnly,
+        MarkTarget::ListOnlyInArchive,
+    ] {
         assert!(
             super::MARK_CONSUMING_COMMANDS
                 .iter()

@@ -69,8 +69,9 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
     // 作る / 変える
     (menu::IDM_FILE_CREATE_SHORTCUT, MarkTarget::FollowsFocus),
     (menu::IDM_FILE_COMPRESS, MarkTarget::FollowsFocus),
-    (menu::IDM_FILE_EXTRACT, MarkTarget::FollowsFocus),
     (menu::IDM_BATCH_RENAME, MarkTarget::FollowsFocus),
+    // 展開だけは**カレントが書庫の中かどうかで対象の採り方が変わる**（#1364）。
+    (menu::IDM_FILE_EXTRACT, MarkTarget::ListOnlyInArchive),
     // ここから下は**フォーカスを見ない**。どれもアクティブペインの一覧から対象を採る。
     (menu::IDM_FILE_DUPLICATE, MarkTarget::ListOnly),
     (menu::IDM_FILE_SPLIT, MarkTarget::ListOnly),
@@ -92,10 +93,16 @@ pub const MARK_CONSUMING_COMMANDS: &[(usize, MarkTarget)] = &[
 ///
 /// ハンドラーが対象を採る式を見る。`FileOperationController::get_selected_*` /
 /// `selection_operation_*`（`last_focused_pane` で分岐する）なら [`FollowsFocus`]、
-/// `panes[active_idx]` を直に引いて `Pane::get_selected_*` を呼ぶなら [`ListOnly`]。
+/// `panes[active_idx]` を直に引いて `Pane::get_selected_*` / `pane_selection_entries` を
+/// 呼ぶなら [`ListOnly`]。
+///
+/// **コマンド 1 つに対して式が 1 つとは限らない。** ハンドラーが文脈で分岐して両方を持つなら、
+/// その分岐を写した変種（[`ListOnlyInArchive`]）にする——片方だけ見て分類すると、もう片方の
+/// 文脈で門番が実際の対象採取とずれる（PR#1914 の 2 巡目の指摘）。
 ///
 /// [`FollowsFocus`]: Self::FollowsFocus
 /// [`ListOnly`]: Self::ListOnly
+/// [`ListOnlyInArchive`]: Self::ListOnlyInArchive
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkTarget {
     /// 対象がフォーカスに追随する。ツリーにフォーカスがあるときの対象はツリーのノードで、
@@ -104,6 +111,15 @@ pub enum MarkTarget {
     /// フォーカスに関係なく、対象は常にアクティブペインの一覧の選択。ツリーにフォーカスが
     /// あっても消費するのはマーク集合なので、**門番は常に効く**。
     ListOnly,
+    /// **アクティブペインが書庫の中にいるときだけ**一覧固定（#1364）。
+    ///
+    /// 展開（`handle_extract_paths`）がこれ。カレントが書庫なら `extract_from_open_archive`
+    /// へ分岐し、そこは `pane_selection_entries`＝一覧固定（ツリーは書庫の外のフォルダーを
+    /// 指しうるので、あちらから引くと「展開」が別の場所のコピーに化けるため）。書庫の外では
+    /// `get_selected_paths` を通るので [`FollowsFocus`] と同じ。
+    ///
+    /// [`FollowsFocus`]: Self::FollowsFocus
+    ListOnlyInArchive,
 }
 
 /// コマンド id ごとの分岐と、その id 一覧 `HANDLED_IDS` を同じ入力から生成する（#1197）。
@@ -262,15 +278,32 @@ impl CommandHandler {
     /// カーソルは進めない。`Space` が進めるのは連続してマークを付けるためで、こちらは
     /// 「押した操作をマークに読み替える」——進めると、もう一度同じキーを押したときの対象が
     /// 目で見ている行とずれる。
+    /// アクティブペインが書庫の中を開いているか（[`MarkTarget::ListOnlyInArchive`] の判定材料）。
+    ///
+    /// 見るのは**アクティブペインのカレント**。`handle_extract_paths` が分岐に使うのと同じ値で、
+    /// フォーカスの所在とは無関係——ツリーにフォーカスがあっても、展開が書庫の中の分岐へ入るかは
+    /// 一覧が今どこを開いているかで決まる。
+    fn active_pane_is_in_archive(state: &WindowState) -> bool {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index())
+            .is_some_and(|pane| pane.get_current_path().is_in_archive())
+    }
+
     fn passes_unmarked_gate(state: &mut WindowState, id: usize) -> bool {
         use crate::domain::confirm_policy::UnmarkedAction;
 
         let Some((_, target)) = MARK_CONSUMING_COMMANDS.iter().find(|(cmd, _)| *cmd == id) else {
             return true;
         };
-        if *target == MarkTarget::FollowsFocus
-            && state.ui.layout_state.last_focused_pane != FocusedPane::ListView
-        {
+        let follows_focus = match target {
+            MarkTarget::FollowsFocus => true,
+            MarkTarget::ListOnly => false,
+            MarkTarget::ListOnlyInArchive => !Self::active_pane_is_in_archive(state),
+        };
+        if follows_focus && state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
             return true;
         }
         let action = state.confirmation_policy().unmarked;
