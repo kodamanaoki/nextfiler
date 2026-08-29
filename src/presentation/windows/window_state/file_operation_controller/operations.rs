@@ -17,6 +17,7 @@ use crate::presentation::itemviews::clipboard::path_text::{
     PathFormat, PathFormatter, PathTextKind, SelectedEntry,
 };
 use crate::presentation::windows::window_state::FocusedPane;
+use crate::presentation::windows::window_state::PendingInlineEdit;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::{
     FrozenDragSource, PendingEnterCreatedDir, PendingMoveIntoNewDir, PendingPasteMove,
@@ -1002,7 +1003,7 @@ impl FileOperationController {
         // 生成直後に名前を打ち換えられる。
         state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
-            .pending_create_rename = Some(name);
+            .pending_inline_rename = Some(PendingInlineEdit::by_name(name));
     }
 
     /// テンプレート作成（#884）の Undo/Redo レコードを組み立てる。
@@ -1065,7 +1066,8 @@ impl FileOperationController {
         name
     }
 
-    /// 一覧が更新されたとき、新規作成物（#884）が現れていればその場編集を開始する。
+    /// 一覧が更新されたとき、保留していた行（新規作成物 #884 / `Tab` の移動先 #1453）が
+    /// 現れていればその場編集を開始する。
     ///
     /// 呼ぶのは列挙完了処理（`handle_list_dir_complete`）の**末尾**だけ。一覧が動く経路は他にも
     /// あるが、そのどれで始めても直後に踏み潰されて編集が消える——実機で確認した:
@@ -1081,7 +1083,7 @@ impl FileOperationController {
     /// 監視イベントの stat が背景で走っている間も見送る (#1206)。その結果が戻ると差分がモデルを
     /// 触るので、ここで始めても踏み潰される。stat 完了側（`handle_fs_events_statted`）が差分適用の
     /// **後**に呼び直す。
-    pub(in crate::presentation::windows::window_state) fn try_begin_pending_create_rename(
+    pub(in crate::presentation::windows::window_state) fn try_begin_pending_inline_rename(
         state: &mut WindowState,
         pane_index: usize,
     ) {
@@ -1093,7 +1095,7 @@ impl FileOperationController {
             return;
         };
         let tab = pane.active_tab();
-        let Some(name) = tab.pending_create_rename.clone() else {
+        let Some(pending) = tab.pending_inline_rename.clone() else {
             return;
         };
         let Some(lv) = tab.list_view.as_ref() else {
@@ -1101,7 +1103,7 @@ impl FileOperationController {
         };
         let mut found: Option<i32> = None;
         lv.for_each_item(&mut |index, _stable_id, item| {
-            if found.is_none() && item.name == name {
+            if found.is_none() && pending.matches(item) {
                 found = Some(index as i32);
             }
         });
@@ -1114,14 +1116,17 @@ impl FileOperationController {
         // 行は見つかったので、開始できてもできなくても保留は使い切る。残すと次の再列挙で
         // 何度も編集が始まってしまう。
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            pane.active_tab_mut().pending_create_rename = None;
+            pane.active_tab_mut().pending_inline_rename = None;
         }
         // 新規作成物が一覧の末尾寄りに並ぶと `ensure_visible` の飛距離が大きい。ビューはこの
         // プログラム的スクロールを親へ通知しないため、現れた行のロール解決をここで投入する
         // （#1116）。直前の列挙完了時の seed はスクロール前の可視範囲で投入済み。
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         if started != InlineRenameStart::Started {
-            log::debug!("新規作成物 {name} のその場編集を開始できなかった（選択のみ）");
+            log::debug!(
+                "{} のその場編集を開始できなかった（選択のみ）",
+                pending.name
+            );
         }
     }
 
@@ -1571,15 +1576,20 @@ impl FileOperationController {
     /// 対象パスと FS は **通知元ペイン**（`pane_index`）から取る。フォーカス喪失で確定する経路では
     /// ユーザーが既に別ペインを選んでいることがあり、アクティブペインの FS を使うと別 FS へ改名を
     /// 投げてしまう。
+    ///
+    /// 戻り値は**改名ジョブを実際に投入したか**。空振り（ペイン不在・行が引けない・空/無変更の
+    /// 名前）では再列挙が起きないため、それを当てにする後処理——`Tab` の続行（#1453）——を
+    /// 呼び出し側が取り止められるようにする。積んだまま空振りすると、無関係な後続の再列挙で
+    /// 不意にその場編集が始まる。
     pub fn commit_inline_rename(
         state: &mut WindowState,
         window: HWND,
         pane_index: usize,
         index: usize,
         new_name: String,
-    ) {
+    ) -> bool {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
+            return false;
         };
         let fs = pane.get_current_fs();
         let Some(item) = pane
@@ -1588,7 +1598,7 @@ impl FileOperationController {
             .as_ref()
             .and_then(|lv| lv.item_at(index))
         else {
-            return;
+            return false;
         };
         // 編集開始から確定までの間に一覧が入れ替わった場合に備え、確定時点の行を真とする。
         // 一覧差分（`apply_diff`）はインライン編集を畳むため、ここへ来るのは同一行のまま。
@@ -1606,7 +1616,7 @@ impl FileOperationController {
             new_name,
             fs,
             old_key,
-        );
+        )
     }
 
     /// ツリーのインラインリネーム（#1050）の確定。ノードハンドルからパス・表示名・FS を解決し、
@@ -1754,10 +1764,10 @@ impl FileOperationController {
         new_name: String,
         fs: std::sync::Arc<dyn crate::domain::file_system::FileSystem>,
         old_key: Option<String>,
-    ) {
+    ) -> bool {
         let new_name_trimmed = new_name.trim();
         if new_name_trimmed.is_empty() || new_name_trimmed == current_name {
-            return;
+            return false;
         }
         let new_name = new_name_trimmed.to_string();
         // #1049: 完了後の再列挙でカーソルを**改名後の名前**へ合わせる。リネームは並び順も変える
@@ -1795,6 +1805,7 @@ impl FileOperationController {
         if let (Some(id), Some(plan)) = (job_id, follow) {
             UndoController::register_tag_follow(state, id, plan);
         }
+        true
     }
 
     /// 一括リネーム（#935、親 #43）の入口。現在の選択を対象にダイアログを開く。
@@ -5375,7 +5386,7 @@ mod tests {
 
     /// 新規作成物が一覧に現れたら、その行を選んでその場編集を始める（#884）。
     #[test]
-    fn pending_create_rename_starts_inline_edit_when_row_appears() {
+    fn pending_inline_rename_starts_inline_edit_when_row_appears() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use crate::tests::mocks::MockListView;
@@ -5404,21 +5415,66 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("新しいテキスト ドキュメント.txt".to_string());
+            .pending_inline_rename = Some(PendingInlineEdit::by_name(
+            "新しいテキスト ドキュメント.txt".to_string(),
+        ));
 
-        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert_eq!(
             *started.lock().unwrap(),
             Some(2),
             "作成物の行で編集が始まる"
         );
-        assert_eq!(
+        assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
-                .pending_create_rename,
-            None,
+                .pending_inline_rename
+                .is_none(),
             "保留は使い切る（次の再列挙で再び編集が始まらないように）"
+        );
+    }
+
+    /// 続行先にパスが付いていれば、**同名の行が並んでいてもそのパスの行**で編集が始まる
+    /// （#1453）。
+    ///
+    /// 検索結果（`search://`）やタグの横断集約は複数フォルダーを平坦化するので、同名の行が
+    /// 普通に並ぶ。名前だけで探すと先頭の一致（別フォルダーの同名ファイル）で編集が始まり、
+    /// 利用者は隣の行のつもりで違うファイルを改名する。パスを落とす変異はこのテストで落ちる。
+    #[test]
+    fn a_pending_inline_edit_with_a_path_picks_that_row_among_same_named_ones() {
+        use crate::domain::file_system::{FileItem, FileType};
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockListView;
+
+        let mut state = create_test_state();
+        let lv = MockListView::new();
+        let started = lv.inline_rename_at.clone();
+        for dir in ["A", "B"] {
+            lv.model_items.lock().unwrap().push(FileItem::new(
+                "index.js".to_string(),
+                PathBuf::from(format!("C:\\{dir}\\index.js")),
+                FileType::File,
+                0,
+                None,
+                0,
+            ));
+        }
+        *lv.item_count.lock().unwrap() = 2;
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .pending_inline_rename = Some(PendingInlineEdit::by_item(
+            "index.js".to_string(),
+            PathBuf::from("C:\\B\\index.js"),
+        ));
+
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
+
+        assert_eq!(
+            *started.lock().unwrap(),
+            Some(1),
+            "パスで同定するので 2 行目（C:\\B\\index.js）で編集が始まる"
         );
     }
 
@@ -5427,7 +5483,7 @@ mod tests {
     /// 大きく、バッファ（10 件）では届かない。列挙完了時の seed はスクロール前の可視範囲で
     /// 投入済みなので、ここで投入しないとユーザーが手でスクロールするまで仮アイコンが残る。
     #[test]
-    fn pending_create_rename_submits_role_resolve_for_revealed_row() {
+    fn pending_inline_rename_submits_role_resolve_for_revealed_row() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::pane_test_support::{
             create_test_state, icon_role_submitted, seed_list_with_viewport,
@@ -5463,9 +5519,9 @@ mod tests {
         );
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("zebra.txt".to_string());
+            .pending_inline_rename = Some(PendingInlineEdit::by_name("zebra.txt".to_string()));
 
-        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert!(
             icon_role_submitted(&state, 100),
@@ -5478,7 +5534,7 @@ mod tests {
     /// 作成ジョブの完了と一覧更新の順序は保証されない。ここで消費すると、監視差分が行を挿す前に
     /// 走った再列挙で保留が消え、編集が始まらないまま終わる。
     #[test]
-    fn pending_create_rename_survives_until_the_row_shows_up() {
+    fn pending_inline_rename_survives_until_the_row_shows_up() {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
         use crate::tests::mocks::MockListView;
@@ -5498,15 +5554,17 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("新しいテキスト ドキュメント.txt".to_string());
+            .pending_inline_rename = Some(PendingInlineEdit::by_name(
+            "新しいテキスト ドキュメント.txt".to_string(),
+        ));
 
-        FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert_eq!(*started.lock().unwrap(), None, "編集は始まらない");
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
-                .pending_create_rename
+                .pending_inline_rename
                 .is_some(),
             "保留は残る"
         );

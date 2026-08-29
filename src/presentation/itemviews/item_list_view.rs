@@ -353,8 +353,9 @@ const ILVM_DRAG_OVER: u32 = WM_USER + 0x100;
 /// ドラッグがビューから外れた / 終了した。対象はハイライトを消去する。
 const ILVM_DRAG_LEAVE: u32 = WM_USER + 0x101;
 
-/// インラインリネーム（#899）の終了要求。重ねた EDIT のサブクラスが `Enter` / `Esc` /
-/// フォーカス喪失で**自ビューへポスト**する（`wparam != 0` で確定、0 で取消）。EDIT を自身の
+/// インラインリネーム（#899）の終了要求。重ねた EDIT のサブクラスが `Enter` / `Esc` / `Tab` /
+/// フォーカス喪失で**自ビューへポスト**する（`wparam != 0` で確定、0 で取消。`lparam` は `Tab`
+/// の続行要求で、`0` = 移らない / 正 = 次の行 / 負 = 前の行、#1453）。EDIT を自身の
 /// メッセージハンドラー内で破棄しないための緩衝。
 const ILVM_INLINE_FINISH: u32 = WM_USER + 0x102;
 
@@ -1709,6 +1710,14 @@ impl ItemListView {
         inline_edit::take_pending(state)
     }
 
+    /// `Tab` / `Shift+Tab` で続けて編集したい隣の行の**表示 index** を取り出す（取り出すと
+    /// クリア、#1453）。`ILVN_RENAME_COMMIT` 受信時に確定内容と対で引き取り、呼び出し側が
+    /// その場で名前と実体パスへ解決する。
+    pub fn take_pending_advance(&self) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        inline_edit::take_pending_advance(state)
+    }
+
     /// スプリング遷移（#902）の遷移先の表示インデックスを取り出す（取り出すとクリア）。
     /// `ILVN_SPRING_NAVIGATE` 受信時に呼ぶ。
     pub fn take_pending_spring(&self) -> Option<usize> {
@@ -2230,7 +2239,7 @@ unsafe extern "system" fn dispatch(
             }
             // インラインリネームの終了要求（EDIT のサブクラスがポストする）。
             ILVM_INLINE_FINISH => {
-                inline_edit::finish(hwnd, wparam.0 != 0);
+                inline_edit::finish(hwnd, wparam.0 != 0, lparam.0 as i32);
                 LRESULT(0)
             }
             WM_SIZE => {

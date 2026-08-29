@@ -785,7 +785,7 @@ impl DirWatcherController {
         DirWatcherController::apply_fs_events(state, window, pane_index);
         // モデルが落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。列挙完了時点
         // （`handle_list_dir_complete` の末尾）では stat 待ちのため見送っている。
-        super::FileOperationController::try_begin_pending_create_rename(state, pane_index);
+        super::FileOperationController::try_begin_pending_inline_rename(state, pane_index);
     }
 
     /// 背景 stat の結果を今の表示へ当ててよいか (#1206)。
@@ -1651,7 +1651,7 @@ mod tests {
     /// 差分適用は `apply_diff` でインライン編集を畳む。列挙完了の時点で始めてしまうと、遅れて
     /// 届く stat 結果の差分に踏み潰される。結果を受けた側が差分適用の**後**に呼び直す。
     #[test]
-    fn pending_create_rename_waits_for_background_stat() {
+    fn pending_inline_rename_waits_for_background_stat() {
         use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
 
         let mut state = create_test_state();
@@ -1664,12 +1664,16 @@ mod tests {
         );
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
-            .pending_create_rename = Some("new.txt".to_string());
+            .pending_inline_rename = Some(
+            crate::presentation::windows::window_state::PendingInlineEdit::by_name(
+                "new.txt".to_string(),
+            ),
+        );
 
         // stat 進行中の印を立てたまま呼ぶ（引換券を持ち続ける＝ワーカーが走っている状態）。
         let ticket = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0));
         assert!(ticket.is_some());
-        super::super::FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        super::super::FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert!(
             inline_rename_at.lock().unwrap().is_none(),
@@ -1678,15 +1682,16 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
-                .pending_create_rename
-                .as_deref(),
+                .pending_inline_rename
+                .as_ref()
+                .map(|p| p.name.as_str()),
             Some("new.txt"),
             "保留値は使い切らず、stat 完了後に始め直せるよう残す"
         );
 
         // 印が下りれば従来どおり始まる。
         drop(ticket);
-        super::super::FileOperationController::try_begin_pending_create_rename(&mut state, 0);
+        super::super::FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
         assert_eq!(*inline_rename_at.lock().unwrap(), Some(0));
     }
 

@@ -1146,7 +1146,7 @@ impl DirectoryListingController {
 
         // 一覧が落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。ここより前だと
         // 直後の `apply_fs_events`（作成イベントの遅延適用）が差分でモデルを触って編集を畳む。
-        FileOperationController::try_begin_pending_create_rename(state, pane_idx);
+        FileOperationController::try_begin_pending_inline_rename(state, pane_idx);
     }
 
     /// `AppMessage::ListDirPartial` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
