@@ -382,18 +382,25 @@ impl TypeAliases {
     ///
     /// **輪を踏んでも止まる**（`type A = B; type B = A;`）。訪れた綴りを覚えて、2 度目で抜ける。
     fn resolve(&self, scope: &[String], spelled: &str) -> String {
-        self.resolve_with(scope, spelled, true)
+        self.resolve_guarded(scope, spelled, &mut BTreeSet::new())
     }
 
     /// [`resolve`](TypeAliases::resolve) の本体。
     ///
-    /// `last_resort` が false なら[最後の手](TypeAliases::any_temp_dir)を使わない。**その手の
-    /// 中から呼ぶため**にこの区別が要る——使うと相互再帰になる。
-    fn resolve_with(&self, scope: &[String], spelled: &str, last_resort: bool) -> String {
+    /// `visiting` は[最後の手](TypeAliases::any_temp_dir)がいま解決中の名前。**その手の中から
+    /// ここへ戻ってくる**ので再入を止める必要があるが、**一律に止めてはいけない**——多段の
+    /// 別名の途中が glob 由来だと、そこで解決が止まって素の型の候補が脱落する（レビュー P2）。
+    /// 止めるのは**同じ名前への**再入だけにする。
+    fn resolve_guarded(
+        &self,
+        scope: &[String],
+        spelled: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> String {
         let mut current = spelled.to_string();
         let mut seen = BTreeSet::new();
         while seen.insert(current.clone()) {
-            match self.lookup_with(scope, &current, last_resort) {
+            match self.lookup_guarded(scope, &current, visiting) {
                 Some(next) => current = next,
                 None => break,
             }
@@ -411,7 +418,12 @@ impl TypeAliases {
     /// このファイルの外を指す `crate::…` のためのもので、**赤くなる側へ倒す**（掃き出す型を
     /// 返せと言われるだけ）。スコープで解けた回はここまで来ないので、別スコープの同名を
     /// 取り違えることはない（レビュー P2）。
-    fn lookup_with(&self, scope: &[String], name: &str, last_resort: bool) -> Option<String> {
+    fn lookup_guarded(
+        &self,
+        scope: &[String],
+        name: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> Option<String> {
         let Some((path, ident)) = name.rsplit_once("::") else {
             let mut at = scope.to_vec();
             loop {
@@ -423,7 +435,7 @@ impl TypeAliases {
                 }
                 at.pop();
             }
-            return last_resort.then(|| self.any_temp_dir(name)).flatten();
+            return self.any_temp_dir(name, visiting);
         };
 
         let segments: Scope = path.split("::").map(str::to_string).collect();
@@ -432,7 +444,7 @@ impl TypeAliases {
                 return Some(found.clone());
             }
         }
-        last_resort.then(|| self.any_temp_dir(ident)).flatten()
+        self.any_temp_dir(ident, visiting)
     }
 
     /// スコープを問わず `name` を名乗る別名のうち、一時ディレクトリを指すもの。
@@ -446,16 +458,28 @@ impl TypeAliases {
     /// 掃き出す型と素の型が並んだときに `BTreeMap` の順で安全な方を拾う。**「最後の手は
     /// 赤くなる側へ倒す」は、候補を 1 件だけ選んだ時点で成り立たない**（同じくレビュー P2）。
     ///
-    /// 候補の解決は[最後の手を使わない形](TypeAliases::resolve_with)で行う。使うとここへ
-    /// 戻ってきて相互再帰になる。
-    fn any_temp_dir(&self, name: &str) -> Option<String> {
-        let candidates: Vec<String> = self
+    /// **再入は「同じ名前へ」だけ止める。** 候補の解決からここへ戻ってくるので止める必要は
+    /// あるが、`last_resort` のような一律の無効化にすると、多段の別名の途中が glob 由来の
+    /// ときに解決が止まり、素の型の候補がまた脱落する（レビュー P2）。`visiting` に名前を
+    /// 積んで、その名前だけを外す。
+    fn any_temp_dir(&self, name: &str, visiting: &mut BTreeSet<String>) -> Option<String> {
+        if !visiting.insert(name.to_string()) {
+            return None;
+        }
+        // 走査中に `self` を借りたまま解決へ入らないよう、先に控えを取る。
+        let entries: Vec<(Scope, String)> = self
             .by_scope
             .iter()
             .filter(|((_, key), _)| key == name)
-            .map(|((scope, _), value)| self.resolve_with(scope, value, false))
+            .map(|((scope, _), value)| (scope.clone(), value.clone()))
+            .collect();
+        let candidates: Vec<String> = entries
+            .into_iter()
+            .map(|(scope, value)| self.resolve_guarded(&scope, &value, visiting))
             .filter(|resolved| resolved.contains(TEMP_DIR_TYPE))
             .collect();
+        visiting.remove(name);
+
         candidates
             .iter()
             .find(|resolved| !resolved.contains(SWEPT_TYPE))
@@ -812,7 +836,7 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
     let swept = SWEPT_TYPE.to_string();
     let plain = format!("{}{}", "tempfile::", "TempDir");
 
-    let cases: [(&str, String, Vec<String>); 28] = [
+    let cases: [(&str, String, Vec<String>); 29] = [
         (
             "掃き出す型を返す公開の入口",
             format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
@@ -977,6 +1001,17 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
             format!(
                 "mod a {{\n    pub type D = {swept};\n}}\n\
                  mod b {{\n    pub type Plain = {plain};\n    pub type D = Plain;\n}}\n\
+                 use b::*;\n\
+                 pub fn plain_temp_dir() -> D {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "同じ形で多段の途中が glob 由来（再入を一律に止めると候補が脱落する）",
+            format!(
+                "mod a {{\n    pub type D = {swept};\n}}\n\
+                 mod c {{\n    pub type Plain = {plain};\n}}\n\
+                 mod b {{\n    use super::c::*;\n    pub type D = Plain;\n}}\n\
                  use b::*;\n\
                  pub fn plain_temp_dir() -> D {{\n    todo!()\n}}"
             ),
