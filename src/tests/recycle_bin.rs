@@ -244,6 +244,11 @@ fn reap_orphans() {
 /// **ディレクトリ自体は残す。** [`reap_orphans`] が `$R` を名指しする材料は「`%TEMP%` に在る
 /// 目印付きディレクトリ」なので、先に消すと次の段が突き合わせる相手を失う。
 ///
+/// **空にできなかった回は復元へ進まない。** 消し残しがあるまま `undelete` すると、防ごうと
+/// していたモーダルがそのまま出る（アクセス拒否、別プロセスの非共有ハンドル）。しかも
+/// 止まるのは `temp_dir()` を呼んだテスト実行なので、後段の [`remove_dir_complaint`] にも
+/// 到達しない。**残骸を 1 回見送るほうが、誰も操作しないダイアログで CI を止めるより軽い。**
+///
 /// # 戻せなかった回はディレクトリを残す
 ///
 /// 上と同じ理由で、復元が `Err` のときに撤去してしまうと、ごみ箱に残った `$R` を
@@ -252,7 +257,13 @@ fn reap_orphans() {
 ///
 /// 失敗しても panic しない（呼ばれるのは `temp_dir()` の中＝テスト本体の途中）。
 fn reap_one(dir: &Path) {
-    clear_dir_contents(dir);
+    if let Some(complaint) = clear_dir_complaint(dir) {
+        eprintln!(
+            "{FAILURE_MARKER} 落ちた回の残骸を空にできなかったので復元を見送った\
+             （次の実行で再試行する）: {complaint}"
+        );
+        return;
+    }
     let (tried, result) = shell_action::restore_items_deleted_under(dir, None);
     if let Err(e) = result {
         eprintln!(
@@ -267,28 +278,54 @@ fn reap_one(dir: &Path) {
     }
 }
 
-/// ディレクトリの**中身だけ**を消す（ディレクトリ自身は残す）。
+/// ディレクトリの**中身だけ**を消す（ディレクトリ自身は残す）。**空にできなければ苦情を返す。**
 ///
-/// 失敗しても報告しない——ここで消せなかったものは、直後の復元で衝突するか、最後の
-/// [`remove_dir_complaint`] が拾う。**消せたぶんだけ衝突が減れば目的は足りている。**
-fn clear_dir_contents(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// # 消した結果は読み直して確かめる
+///
+/// 各 `remove_*` の戻り値ではなく、**もう一度列挙して残りが無いこと**で測る。呼び出し側が
+/// この答えに賭けているのは「同名の実体がもう無い」という一点で、それは削除が成功したかでは
+/// なく**いま在るか**である（[`in_bin`] や `shell_action::vanished` と同じ規則）。
+///
+/// 「もう無い」（`NotFound`）は空と同じに扱う。列挙そのものに失敗した回は**空だと言い切れない**
+/// ので苦情にする——測れなかったことを「大丈夫」へ畳まない。
+fn clear_dir_complaint(dir: &Path) -> Option<String> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                remove_entry(&entry.path());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("中身を列挙できなかった: {} ({e})", dir.display())),
+    }
+    match std::fs::read_dir(dir) {
+        Ok(rest) => {
+            let left: Vec<PathBuf> = rest.flatten().map(|e| e.path()).collect();
+            (!left.is_empty())
+                .then(|| format!("消せなかった中身が残っている: {left:?} / {}", dir.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!(
+            "空になったか確かめられなかった: {} ({e})",
+            dir.display()
+        )),
+    }
+}
+
+/// 1 項目を種別に応じて消す。失敗は握る——空になったかは [`clear_dir_complaint`] が読み直す。
+///
+/// 種別は `symlink_metadata` で見る（リンクを辿ると実体を巻き込む。#1402）。
+fn remove_entry(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // 種別は `symlink_metadata` で見る（リンクを辿ると実体を巻き込む。#1402）。
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let _ = if meta.file_type().is_symlink() {
-            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))
-        } else if meta.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-    }
+    let _ = if meta.file_type().is_symlink() {
+        std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+    } else if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
 }
 
 /// `<TEMP_DIR_PREFIX><pid>_<乱数>` から PID を取り出す。この形でなければ `None`。
@@ -859,6 +896,51 @@ mod tests {
             remove_dir_complaint(dir.path()),
             None,
             "既に無いのは失敗ではない（2 回消しても苦情にならない）"
+        );
+    }
+
+    /// 中身を空にできなければ**苦情を返す**（復元へ進ませないため）。
+    ///
+    /// 消し残しがあるまま `undelete` すると、防ごうとしていた上書き確認モーダルがそのまま
+    /// 出て `cargo test` が止まる。**各 `remove_*` の戻り値ではなく読み直しで測る**ので、
+    /// 「消したつもり」で通す形にはならない。
+    #[test]
+    fn a_directory_that_cannot_be_emptied_comes_back_as_a_complaint() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("sub");
+        std::fs::create_dir(&nested).expect("create_dir");
+        std::fs::write(nested.join("deep.txt"), b"x").expect("write");
+        let locked = dir.path().join("locked.txt");
+        std::fs::write(&locked, b"x").expect("write");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .expect("共有なしで開ける");
+
+        let complaint = clear_dir_complaint(dir.path()).expect("空にできないのに苦情が出ていない");
+        assert!(
+            complaint.contains("locked.txt"),
+            "残ったものを名指ししていない: {complaint}"
+        );
+        assert!(
+            !nested.exists(),
+            "消せるものまで諦めている（1 件の失敗で打ち切っている）"
+        );
+
+        drop(held);
+        assert_eq!(
+            clear_dir_complaint(dir.path()),
+            None,
+            "空にできたのに苦情が出ている"
+        );
+        assert!(dir.path().exists(), "ディレクトリ自体を消している");
+        assert_eq!(
+            clear_dir_complaint(&dir.path().join("gone")),
+            None,
+            "もう無いのは失敗ではない"
         );
     }
 
