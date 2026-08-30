@@ -103,6 +103,31 @@ pub(super) fn brush(state: &ViewState) -> Option<HBRUSH> {
     state.inline.brush
 }
 
+/// 編集中の `EDIT` が乗る**その行の地**（#1430）。交互行色で帯を敷いた行なら帯の色。
+///
+/// # ブラシと DC の背景色の両方がこれを使う
+///
+/// `WM_CTLCOLOREDIT` は**戻り値のブラシ**と `SetBkColor` で入れた**DC の背景色**の 2 つを返す。
+/// EDIT は文字を不透明背景で描くので、行矩形のほぼ全面を塗るのは**後者**であり、ブラシの色は
+/// 文字の下端にわずかに残るだけになる。片方だけ帯の色にすると「ブラシは正しいのに枠の中だけ
+/// 地色に戻る」という形で静かに外れる（#1430 の実機検証で実際に踏み、EDIT 3980 画素のうち
+/// 帯の色は 199 画素＝走査線 1 本ぶんしか残っていなかった）。**採る口をここ 1 つにする。**
+pub(super) fn ground(state: &ViewState) -> COLORREF {
+    row_ground(
+        renderer::view_stripe_color(state.mode, state.alternating_fill),
+        state.inline.index,
+        state.palette.bg,
+    )
+}
+
+/// [`ground`] の判断そのもの（Win32 非依存）。`stripe` は
+/// [`renderer::view_stripe_color`] の結果で、`None` は帯を敷かないビュー。
+fn row_ground(stripe: Option<COLORREF>, index: usize, bg: COLORREF) -> COLORREF {
+    stripe
+        .filter(|_| renderer::row_is_striped(index))
+        .unwrap_or(bg)
+}
+
 /// 背景ブラシの所有権を取り出す（`WM_DESTROY` での解放用）。編集中にビューが破棄されると
 /// [`finish`] を通らないため、破棄側がここで引き取って `DeleteObject` する。
 pub(super) fn take_brush(state: &mut ViewState) -> Option<HBRUSH> {
@@ -253,12 +278,9 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     state.inline.cycle = 0;
     state.inline.original = roles.name;
     state.inline.finishing = false;
-    // `EDIT` の地は**その行の地**（#1430）。交互行色で帯を敷いた行を編集し始めたとき、
-    // ビュー共通の `Palette::bg` を使うと編集枠の中だけ帯が消えて地色に戻る。
-    let ground = renderer::view_stripe_color(state.mode, state.alternating_fill)
-        .filter(|_| renderer::row_is_striped(index))
-        .unwrap_or(state.palette.bg);
-    state.inline.brush = Some(unsafe { CreateSolidBrush(ground) });
+    // `EDIT` の地は**その行の地**（#1430）。`state.inline.index` は上で入れてあるので
+    // `ground` がそこから引く（`WM_CTLCOLOREDIT` の `SetBkColor` も同じ口を使う）。
+    state.inline.brush = Some(unsafe { CreateSolidBrush(ground(state)) });
 
     // ここから先は [`ViewState`] の借用を手放してから。`SetFocus` はリストビューへ
     // `WM_KILLFOCUS` を**同期で**送り、その中で `state_mut` が再取得される。
@@ -775,9 +797,32 @@ fn cycle_selection(edit: HWND) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdvancePlan, FocusLoss, ROW_HEIGHT, advance_index, advance_plan, basename_selection_end,
-        focus_loss, grid_edit_height, selection_cycle,
+        AdvancePlan, COLORREF, FocusLoss, ROW_HEIGHT, advance_index, advance_plan,
+        basename_selection_end, focus_loss, grid_edit_height, row_ground, selection_cycle,
     };
+
+    /// #1430: 編集枠の地は**その行の地**。帯の行なら帯の色、それ以外はビューの地。
+    ///
+    /// この値は `WM_CTLCOLOREDIT` が返すブラシと、そこで `SetBkColor` へ入れる DC の背景色の
+    /// **両方**が使う。実機では後者が行矩形のほぼ全面を塗るので、片方だけ地色に戻すと
+    /// 「帯の行で編集枠の中だけ白く抜ける」という形で外れる（実測で確認済み）。採る口を
+    /// 1 つにしてある以上、ここが正しければ両方が正しい。
+    #[test]
+    fn the_edit_box_sits_on_the_ground_of_its_own_row() {
+        const BG: COLORREF = COLORREF(0x00F9_F9F9);
+        const STRIPE: COLORREF = COLORREF(0x00F0_F0F0);
+
+        // 帯を敷くビュー: 奇数行は帯、偶数行は地。
+        assert_eq!(row_ground(Some(STRIPE), 1, BG), STRIPE);
+        assert_eq!(row_ground(Some(STRIPE), 3, BG), STRIPE);
+        assert_eq!(row_ground(Some(STRIPE), 0, BG), BG);
+        assert_eq!(row_ground(Some(STRIPE), 2, BG), BG);
+
+        // 帯を敷かないビュー（設定オフ・グリッド・ツリー）はどの行も地。
+        for index in 0..4 {
+            assert_eq!(row_ground(None, index, BG), BG, "index={index}");
+        }
+    }
 
     /// グリッドの `EDIT` 高がラベルの行高に追随する（#1624）。
     ///

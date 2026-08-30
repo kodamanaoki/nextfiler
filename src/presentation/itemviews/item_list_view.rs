@@ -2258,9 +2258,14 @@ unsafe extern "system" fn dispatch(
             }
             // インラインリネーム（#899）の EDIT 背景・文字色。EDIT は自前描画しないため、
             // ダーク/ライトの追随はこのブラシと文字色で行う。
+            //
+            // 地は `Palette::bg` ではなく [`inline_edit::ground`]（#1430）。EDIT は文字を不透明
+            // 背景で描くので、行矩形を実際に塗るのは**ブラシではなくここの `SetBkColor`** で、
+            // ここだけ地色のままにすると交互行色の帯の行で編集枠の中だけ白く抜ける。
             WM_CTLCOLOREDIT => {
-                let colors = state_mut(hwnd)
-                    .and_then(|s| inline_edit::brush(s).map(|b| (b, s.palette.text, s.palette.bg)));
+                let colors = state_mut(hwnd).and_then(|s| {
+                    inline_edit::brush(s).map(|b| (b, s.palette.text, inline_edit::ground(s)))
+                });
                 match colors {
                     Some((brush, text, bg)) => {
                         let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
