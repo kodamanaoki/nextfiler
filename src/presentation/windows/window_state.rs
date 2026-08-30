@@ -26,6 +26,7 @@ pub mod locale_controller;
 pub mod migemo_state;
 pub mod navigation_controller;
 pub mod omnibar_controller;
+pub mod open_with_menu;
 pub mod overlay_controller;
 pub mod pane_controller;
 pub mod pane_lifecycle_controller;

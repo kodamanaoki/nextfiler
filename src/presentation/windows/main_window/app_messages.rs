@@ -541,6 +541,9 @@ pub unsafe fn handle(
                     }
                 }
             },
+            AppMessage::ShowOpenWithMenu(request) => unsafe {
+                crate::presentation::windows::window_state::open_with_menu::open(hwnd, request);
+            },
 
             // --- パンくず（#676）---
             AppMessage::BreadcrumbSegmentClicked { segment_index } => {

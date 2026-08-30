@@ -698,6 +698,35 @@ pub fn archive_encoding_cmd_index(id: usize) -> Option<usize> {
 pub const ARCHIVE_ENCODING_CMD_CAPACITY: usize =
     ARCHIVE_ENCODING_CMD_LAST - ARCHIVE_ENCODING_CMD_FIRST + 1;
 
+/// 開くアプリの選択メニュー（#1919）に貸し出すコマンド id 帯の先頭。
+///
+/// 1 行に複数の前置きを書いた振り分け（`[[open_rules]]` / `[[viewer.rules]]`）に一致した
+/// ファイルを開くとき、どれで開くかをその場で選ばせるポップアップに使う。候補は設定の内容で
+/// 件数も並びも変わるため固定 id を振れない。
+///
+/// **この帯の id は `WM_COMMAND` へ流さない。** 候補の並びは活性化した瞬間に確定させて
+/// ポップアップへ持ち回る（`PopupRequest` の `data`）ので、選択の解決はポップアップを閉じた
+/// 直後のその場で終わる。id だけを `WM_COMMAND` で投げると受信側は設定を読み直すしかなく、
+/// 開いている隙に設定が変わっていれば**選んだのと違う外部プロセスが起動する**（#1440 /
+/// #1358 で 2 度踏んだ形）。
+///
+/// 帯は他のどの帯とも重ならない位置に置く（`command_bands_are_mutually_disjoint`）。
+pub const OPEN_WITH_CMD_FIRST: usize = 0x7000;
+/// 開くアプリ選択帯の末尾（64 枠）。1 つのポップアップに並べて選ぶものなので、ユーザー定義
+/// コマンド帯・タグ帯と同じ広さで足りる。溢れた分は載せず、**省略した件数をポップアップに
+/// 明示する**（黙って消すと「全部出ている」と誤読される）。
+pub const OPEN_WITH_CMD_LAST: usize = OPEN_WITH_CMD_FIRST + 0x3F;
+
+/// コマンド id が開くアプリ選択帯に属するなら、その index を返す（#1919）。
+pub fn open_with_cmd_index(id: usize) -> Option<usize> {
+    (OPEN_WITH_CMD_FIRST..=OPEN_WITH_CMD_LAST)
+        .contains(&id)
+        .then(|| id - OPEN_WITH_CMD_FIRST)
+}
+
+/// 帯に載せられる開くアプリ候補の最大件数（#1919）。
+pub const OPEN_WITH_CMD_CAPACITY: usize = OPEN_WITH_CMD_LAST - OPEN_WITH_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 pub enum MenuNode {
@@ -1078,6 +1107,7 @@ mod tests {
                 ARCHIVE_ENCODING_CMD_FIRST,
                 ARCHIVE_ENCODING_CMD_LAST,
             ),
+            ("開くアプリ選択帯", OPEN_WITH_CMD_FIRST, OPEN_WITH_CMD_LAST),
         ];
 
         for &(band, first, last) in &bands {
@@ -1235,6 +1265,28 @@ mod tests {
         // 名指し帯（#1344）は「並び順 index」ではなく「エイリアスの slot」なので、
         // 取り違えると並べ替え耐性のある側と無い側が入れ替わる。
         assert_eq!(user_cmd_index(USER_ALIAS_CMD_FIRST), None);
+        assert_eq!(user_cmd_index(OPEN_WITH_CMD_FIRST), None);
+    }
+
+    /// 開くアプリ選択帯（#1919）も id ↔ index が往復すること。
+    ///
+    /// ずれると「メニューで選んだのと違うアプリでファイルが開く」形で現れる。他の帯の id を
+    /// index として読まないことも一緒に押さえる——この帯の index は**そのポップアップに
+    /// 並べた候補の位置**でしかなく、別の帯の意味づけとは互換が無い。
+    #[test]
+    fn open_with_cmd_index_round_trips() {
+        assert_eq!(open_with_cmd_index(OPEN_WITH_CMD_FIRST), Some(0));
+        assert_eq!(
+            open_with_cmd_index(OPEN_WITH_CMD_LAST),
+            Some(OPEN_WITH_CMD_CAPACITY - 1)
+        );
+        assert_eq!(open_with_cmd_index(OPEN_WITH_CMD_FIRST - 1), None);
+        assert_eq!(open_with_cmd_index(OPEN_WITH_CMD_LAST + 1), None);
+        assert_eq!(open_with_cmd_index(USER_CMD_FIRST), None);
+        assert_eq!(open_with_cmd_index(TAG_CMD_FIRST), None);
+        assert_eq!(open_with_cmd_index(ARCHIVE_ENCODING_CMD_FIRST), None);
+        // 未選択（0）を index 0 と読まない。`TrackPopupMenu` は「選ばれなかった」を 0 で返す。
+        assert_eq!(open_with_cmd_index(0), None);
     }
 
     /// ユーザー定義コマンド名指し帯（#1344）も id ↔ slot が往復すること。

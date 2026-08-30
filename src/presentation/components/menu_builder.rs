@@ -13,6 +13,27 @@ use crate::presentation::components::popup_menu::{self, MenuPopupStyle, PopupIte
 use crate::presentation::glyph_icon;
 use crate::presentation::theme::ColorTokens;
 
+/// 動的に並べる項目 1 件のラベル（#1410 / #1919）。先頭 9 件に数字キーのアクセラレータを付ける。
+///
+/// 自前ポップアップは `DT_HIDEPREFIX` で描くので `&` は画面に出ず、「`1 作業中`」のように番号
+/// だけが見える。**10 件目以降に番号を振らない**のは、`10` の 1 打鍵目が `1` と区別できず先頭
+/// 9 件と取り合いになるため（打鍵で即決まる範囲だけを番号にする）。
+///
+/// **名前の中の `&` は `&&` へ逃がす。** 逃がさないと名前の一部が画面から消え（`A&B` → `AB`）、
+/// 消えた文字がそのままアクセラレータとして横取りされる。ここへ渡るのはタグ名や外部アプリの
+/// コマンドライン前置きなど**利用者が書いた文字列**なので、`&` は普通に入りうる。
+///
+/// 番号を付けない側の項目は `&` を持たないため、アクセラレータは
+/// [`mnemonic`](crate::presentation::components::popup_menu::layout) の既定どおり名前の先頭
+/// 文字になる（従来のサブメニューと同じ）。
+pub fn numbered_label(index: usize, name: &str) -> String {
+    let escaped = name.replace('&', "&&");
+    match index {
+        0..=8 => format!("&{} {escaped}", index + 1),
+        _ => escaped,
+    }
+}
+
 /// メニュー項目のアイコン（#678）の描き方。色は焼き込みなので**項目の選択状態に依らず 1 色**。
 ///
 /// [`from_tokens`](Self::from_tokens) が唯一の作り方で、ハイコントラストでは `None` を返す

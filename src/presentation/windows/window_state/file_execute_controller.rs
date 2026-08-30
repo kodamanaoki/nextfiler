@@ -39,6 +39,15 @@ enum ViewerAction {
         command: String,
         path: std::path::PathBuf,
     },
+    /// 一致した行が**開き先を 2 件以上**持つので、実行時に選ばせる（#1919）。
+    ///
+    /// `X` / Enter 側（[`OpenRuleAction::Choose`]）とまったく同じ意味にしてある。器が違っても
+    /// 行の読み方は 1 つ、という共有型の前提を `V` だけ破ると、同じ編集ダイアログで足した
+    /// 2 件目が片方でしか効かない。
+    Choose {
+        candidates: Vec<String>,
+        path: std::path::PathBuf,
+    },
     /// 起動できない理由をトーストで知らせる。
     Warn(ViewerBlocked),
     /// 対象そのものが無い（フォーカス行なし）。コマンドは無効化済みなので黙って戻る。
@@ -86,6 +95,12 @@ enum ViewerBlocked {
 enum OpenRuleAction {
     /// 一致した行の前置きで起動する。
     Launch(String),
+    /// 一致した行が**開き先を 2 件以上**持つので、実行時に選ばせる（#1919）。
+    ///
+    /// 並びは登録順そのままで、これがメニューの並びになる。長さ超過の判定を**ここでしない**
+    /// のは、候補ごとに結果が違ううえ、並べる前に落とすと「登録したはずのアプリがメニューに
+    /// 出ない」という原因の読み取れない消え方になるため（判定は選択後、`open_with_menu`）。
+    Choose(Vec<String>),
     /// 一致はしたが、組み立てたコマンドラインが `CreateProcessW` の長さ上限を超える。
     ///
     /// **関連付けへ落とさずトーストで知らせる。** 落とすと「振り分けを書いたのに既定のアプリで
@@ -491,6 +506,9 @@ impl FileExecuteController {
     /// のに対し、こちらは拡張子に関係なく常に同じ登録アプリへ渡す。FD / あふ系ファイラーの
     /// `V` = View に相当し、「中身をざっと見る」ためのアプリを 1 つ決め打ちできる。
     ///
+    /// 一致した行が**開き先を 2 件以上**持つときだけは起動せず、選択メニューを投函する
+    /// （#1919。`X` / Enter 側と同じ枠へ合流する）。
+    ///
     /// 起動は速い（`CreateProcessW` 1 回で、`.lnk` 解決のようなネットワーク I/O を伴う読み取りは
     /// 挟まらない）ので UI スレッドで呼ぶ。#877 のターミナル起動と同じ扱い。
     ///
@@ -515,6 +533,12 @@ impl FileExecuteController {
                     Self::notify_error(state, window, &error);
                 }
             }
+            ViewerAction::Choose { candidates, path } => Self::request_open_with_menu(
+                window,
+                path,
+                candidates,
+                crate::presentation::windows::window_state::open_with_menu::OpenWithOrigin::View,
+            ),
             ViewerAction::Warn(reason) => {
                 let message = match reason {
                     ViewerBlocked::NotConfigured => crate::fl!("toast-viewer-not-configured"),
@@ -584,10 +608,18 @@ impl FileExecuteController {
 
         // 振り分けの解決は**拒否条件をすべて通ってから**。フォルダーや非ローカルの項目に
         // 「一致する行がありません」と返すと、直す先がパターンだと誤って読める。
-        let Some(command) = dispatch.resolve(&name) else {
+        let Some(commands) = dispatch.resolve(&name) else {
             return ViewerAction::Warn(ViewerBlocked::NoRuleMatched);
         };
-        let command = command.to_string();
+        // 2 件以上ある行は実行時に選ばせる（#1919）。長さの検査は候補ごとに違う結果になるので
+        // 選択の後（`open_with_menu`）へ回す。
+        let [command] = commands else {
+            return ViewerAction::Choose {
+                candidates: commands.to_vec(),
+                path,
+            };
+        };
+        let command = command.clone();
 
         // 長さは**組み立てた結果**で、起動 1 回ぶんごとに測る（#1490）。`V` が渡すのは常に
         // 1 件だが、前置きは自由記述なのでここだけで上限に届きうる。
@@ -743,6 +775,15 @@ impl FileExecuteController {
                 }
                 true
             }
+            OpenRuleAction::Choose(candidates) => {
+                Self::request_open_with_menu(
+                    window,
+                    path,
+                    candidates,
+                    crate::presentation::windows::window_state::open_with_menu::OpenWithOrigin::Open,
+                );
+                true
+            }
             OpenRuleAction::TooLong => {
                 if let Some(toast) = &mut state.ui.toast_manager {
                     toast.show(ToastOptions::warning(crate::fl!(
@@ -773,8 +814,13 @@ impl FileExecuteController {
             return OpenRuleAction::Fallthrough;
         }
         let rules = crate::application::launch_rules::LaunchRules::from_rules(config.open_rules());
-        let Some(command) = rules.resolve(name) else {
+        let Some(commands) = rules.resolve(name) else {
             return OpenRuleAction::Fallthrough;
+        };
+        // 2 件以上ある行は実行時に選ばせる（#1919）。長さの検査は候補ごとに違う結果になるので
+        // 選択の後（`open_with_menu`）へ回す。
+        let [command] = commands else {
+            return OpenRuleAction::Choose(commands.to_vec());
         };
         if !crate::infrastructure::external_app_launch::fits_command_line(
             command,
@@ -782,7 +828,37 @@ impl FileExecuteController {
         ) {
             return OpenRuleAction::TooLong;
         }
-        OpenRuleAction::Launch(command.to_string())
+        OpenRuleAction::Launch(command.clone())
+    }
+
+    /// 開くアプリの選択メニュー（#1919）を投函する。
+    ///
+    /// **同期で開けない。** ここへ来る合流点（[`open_directly`](Self::open_directly) /
+    /// [`handle_view_file`](Self::handle_view_file)）は `&mut WindowState` を握ったまま呼ばれ、
+    /// ポップアップのモーダルループ中に届く `AppMessage` が同じ窓から別の `&mut WindowState` を
+    /// 作って再入する（#1725）。借用を閉じてから開けるよう、`PostMessageW` で自窓へ投げ直す。
+    ///
+    /// **候補はここで確定して載せる。** 受信側で設定を引き直させると、開いている隙に設定が
+    /// 変わったときに選んだのと違う外部プロセスが起動する（#1440 / #1358 と同じ壊れ方）。
+    fn request_open_with_menu(
+        window: HWND,
+        path: std::path::PathBuf,
+        candidates: Vec<String>,
+        origin: crate::presentation::windows::window_state::open_with_menu::OpenWithOrigin,
+    ) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        use crate::presentation::windows::window_state::open_with_menu::OpenWithRequest;
+
+        post_app_message(
+            window,
+            AppMessage::ShowOpenWithMenu(OpenWithRequest {
+                path,
+                candidates,
+                origin,
+            }),
+        );
     }
 
     /// 項目を開くときに使う **FS と、その FS へ渡すパス**を決める（#1318）。
@@ -1076,7 +1152,12 @@ impl FileExecuteController {
             .unwrap_or(false)
     }
 
-    fn notify_error(state: &mut WindowState, window: HWND, error: &AppError) {
+    /// 起動系の失敗をこのコマンド群と同じ体裁で知らせる。
+    ///
+    /// `pub(crate)` なのは開くアプリの選択メニュー（#1919、`open_with_menu`）が同じ体裁で
+    /// 返す必要があるため。あちらが自前の写しを持つと、同じ「外部アプリで開けませんでした」
+    /// が経路によって別のタイトル・別の出し方になる。
+    pub(crate) fn notify_error(state: &mut WindowState, window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
         crate::presentation::error_notification::ErrorPresenter::notify(
             state.services.dialog_service.as_ref(),
@@ -2447,6 +2528,7 @@ mod tests {
                     .map(|(patterns, command)| LaunchRuleConfig {
                         patterns: Some((*patterns).to_string()),
                         command: Some((*command).to_string()),
+                        commands: None,
                     })
                     .collect()
             }),
@@ -2578,6 +2660,39 @@ mod tests {
                 "{name} は {expected} で開くべき"
             );
         }
+    }
+
+    /// `[[viewer.rules]]` の行が 2 つ以上の前置きを持つなら、`V` も**選ばせる**（#1919）。
+    ///
+    /// `X` / Enter 側（`OpenRuleAction::Choose`）と同じ意味であることをここで押さえる。器が
+    /// 違っても行の読み方は 1 つ、という共有型の前提が崩れると、同じ編集ダイアログで足した
+    /// 2 件目が `V` でだけ黙って無視される。
+    #[test]
+    fn viewer_action_asks_which_one_to_use_when_the_rule_carries_several_commands() {
+        use crate::domain::config::{LaunchRuleConfig, ViewerConfig};
+
+        let mut state = local_state();
+        let config = crate::domain::config::AppConfig {
+            viewer: Some(ViewerConfig {
+                command: Some("fallback.exe".to_string()),
+                rules: Some(vec![LaunchRuleConfig {
+                    patterns: Some("*.log".to_string()),
+                    command: Some("tail.exe".to_string()),
+                    commands: Some(vec!["hex.exe".to_string()]),
+                }]),
+            }),
+            ..Default::default()
+        };
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
+        focus_item(&mut state, file_item("app.log"));
+
+        assert_eq!(
+            FileExecuteController::viewer_action(&state, 0),
+            ViewerAction::Choose {
+                candidates: vec!["tail.exe".to_string(), "hex.exe".to_string()],
+                path: PathBuf::from(r"C:\app.log"),
+            }
+        );
     }
 
     /// どの行にも一致しなければ `[viewer] command` へ落ちる（#855 の登録がそのまま生きる）。
@@ -3525,6 +3640,7 @@ mod tests {
                         |(patterns, command)| crate::domain::config::LaunchRuleConfig {
                             patterns: Some((*patterns).to_string()),
                             command: Some((*command).to_string()),
+                            commands: None,
                         },
                     )
                     .collect()
@@ -3665,6 +3781,89 @@ mod tests {
             pane_fs.get_calls().contains(&CallLog::Execute(path)),
             "一致しない名前は関連付けへ落ちるべき: {:?}",
             pane_fs.get_calls()
+        );
+    }
+
+    /// 1 行に 2 つ以上書いた行に当たったら、起動せず**選ばせる**（#1919）。
+    ///
+    /// 並びは登録順そのまま（`command` が先頭、`commands` がその後ろ）で、これがメニューの
+    /// 並びになる。ここが入れ替わると、利用者が「1 つ目」と思って書いたものが 2 番目に出る。
+    #[test]
+    fn an_open_rule_with_several_commands_asks_which_one_to_use() {
+        let config = crate::domain::config::AppConfig {
+            open_rules: Some(vec![crate::domain::config::LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some("md.exe".to_string()),
+                commands: Some(vec!["code.exe".to_string(), "notepad.exe".to_string()]),
+            }]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                true,
+                Path::new(r"C:\readme.md"),
+                "readme.md"
+            ),
+            OpenRuleAction::Choose(vec![
+                "md.exe".to_string(),
+                "code.exe".to_string(),
+                "notepad.exe".to_string(),
+            ])
+        );
+    }
+
+    /// 候補が 2 つ以上あるときは、**長さ超過でも選択メニューを先に出す**（#1919）。
+    ///
+    /// 長さは候補ごとに違う結果になるので、並べる前に判定してしまうと「1 つが長い」という
+    /// 理由で残りの候補ごと断ることになる。判定は選択の後（`open_with_menu`）。
+    #[test]
+    fn an_overlong_candidate_does_not_stop_the_menu_from_appearing() {
+        let long = "x".repeat(crate::infrastructure::external_app_launch::MAX_COMMAND_LINE);
+        let config = crate::domain::config::AppConfig {
+            open_rules: Some(vec![crate::domain::config::LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some(long.clone()),
+                commands: Some(vec!["code.exe".to_string()]),
+            }]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                true,
+                Path::new(r"C:\readme.md"),
+                "readme.md"
+            ),
+            OpenRuleAction::Choose(vec![long, "code.exe".to_string()])
+        );
+    }
+
+    /// 外部プロセスへ渡せない項目では、複数候補の行でも**メニューを出さない**（#1919）。
+    ///
+    /// 引かない条件は候補の数に依らない。ここが漏れると、クラウド上のファイルで選択肢が
+    /// 出たのに何を選んでも起動できない、という行き止まりができる。
+    #[test]
+    fn an_unpassable_item_never_opens_the_choice_menu() {
+        let config = crate::domain::config::AppConfig {
+            open_rules: Some(vec![crate::domain::config::LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some("md.exe".to_string()),
+                commands: Some(vec!["code.exe".to_string()]),
+            }]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            FileExecuteController::open_rule_action(
+                &config,
+                false,
+                Path::new("gdrive://abc123"),
+                "readme.md"
+            ),
+            OpenRuleAction::Fallthrough
         );
     }
 }

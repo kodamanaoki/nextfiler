@@ -24,9 +24,9 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GetDlgItem, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -63,14 +63,20 @@ const FIELD_GAP: i32 = 12;
 const BROWSE_W: i32 = 88;
 /// 前置きの欄だけは右隣に「参照…」ボタンを置くぶん狭い。
 const COMMAND_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
+/// 前置きの欄に見えている行数（#1919）。
+///
+/// 1 行に 1 つの前置きを書き、2 つ以上書くと開くときに選択メニューが出る。**1 行しか見えない
+/// と「複数書ける」ことが画面から分からない**ので、既定で数行ぶんの高さを取る。
+const COMMAND_EDIT_LINES: i32 = 4;
+const COMMAND_EDIT_H: i32 = EDIT_H * COMMAND_EDIT_LINES;
 
 const PATTERNS_LABEL_Y: i32 = 12;
 const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const COMMAND_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
 const COMMAND_EDIT_Y: i32 = COMMAND_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-const HINT_Y: i32 = COMMAND_EDIT_Y + EDIT_H + FIELD_GAP;
+const HINT_Y: i32 = COMMAND_EDIT_Y + COMMAND_EDIT_H + FIELD_GAP;
 /// ヒントの論理行数。[`hint_text`] が `\r\n` で連結する本数と**同じ数**にする。
-const HINT_LINES: i32 = 3;
+const HINT_LINES: i32 = 4;
 /// 論理 1 行が折り返して占めうる最大の行数。
 ///
 /// **明示的な改行の数を数えるだけでは足りない。** 1 本が [`FIELD_W`] に収まらなければ
@@ -101,7 +107,7 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
         FIELD_X,
         COMMAND_EDIT_Y,
         COMMAND_EDIT_W,
-        EDIT_H,
+        COMMAND_EDIT_H,
     ),
     (
         ID_COMMAND_BROWSE,
@@ -129,6 +135,7 @@ const HINT_KEYS: [&str; HINT_LINES as usize] = [
     "launch-rule-edit-hint-example",
     "launch-rule-edit-hint-mask",
     "launch-rule-edit-hint-substring",
+    "launch-rule-edit-hint-multiple",
 ];
 
 /// パターンの書き方の説明（[`HINT_LINES`] 本を改行で連結）。
@@ -140,11 +147,31 @@ fn hint_text() -> String {
         .join("\r\n")
 }
 
+/// 前置きの欄のテキストを 1 行 1 件の並びへ割る（#1919）。空行と空白のみの行は落とす。
+///
+/// 読み方は自動更新の除外・アイコンの拡張子指定（`panel_watch` / `panel_icons`）と同じ規約に
+/// 揃えてある——**複数行の欄は「1 行 1 件、空行は無視」**。ここだけ別の割り方にすると、同じ
+/// 見た目の欄が場所によって違う意味を持つ。
+fn commands_from_text(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 振り分け 1 件を前置きの欄へ出す文字列にする（#1919）。[`commands_from_text`] の逆。
+///
+/// EDIT へ渡すので改行は `\r\n`。`\n` だけを渡すと 1 行に潰れて表示される。
+fn text_from_commands(rule: &LaunchRuleConfig) -> String {
+    rule.commands().join("\r\n")
+}
+
 /// 入力欄の 2 つの値から 1 件の振り分けを組む。組めなければ**足りない欄の id** を返す。
 ///
 /// 両方の欄が必須。片方でも欠けたまま保存すると、その行は `AppConfig::viewer_rules()` が
 /// 実行時に落とすので**振り分けが効かない**——「保存できたのに効かない」を作らないよう、
-/// ここで止めて理由を出す。
+/// ここで止めて理由を出す。前置きの欄は**使える行が 1 つも無ければ**空欄と同じ扱い。
 ///
 /// **空白のみは「空」として扱い、保存する値も trim する。** 値はここへ来る前に
 /// [`read_edit`] が trim しているが、その保証を別モジュールに預けたままにすると、あちらが
@@ -152,16 +179,24 @@ fn hint_text() -> String {
 /// 判定と保存する値をこの 1 か所で揃えておけば、`read_edit` の実装に関わらず成立する。
 /// 間の空白は引数の区切りなので残す。
 ///
+/// 2 行目以降は `commands` へ入れる（#1919）。**1 行しか書かなかったときは `commands` を
+/// `None` にする**——`Some(vec![])` を書くと、1 件しか登録していない行の TOML が #1358 の
+/// ときと変わってしまう。
+///
 /// コントロールを作らずに検証できるよう、`HWND` を受け取らない純粋な関数にしてある。
-fn rule_from_inputs(patterns: &str, command: &str) -> Result<LaunchRuleConfig, i32> {
-    for (value, ctrl_id) in [(patterns, ID_PATTERNS_EDIT), (command, ID_COMMAND_EDIT)] {
-        if value.trim().is_empty() {
-            return Err(ctrl_id);
-        }
+fn rule_from_inputs(patterns: &str, commands_text: &str) -> Result<LaunchRuleConfig, i32> {
+    if patterns.trim().is_empty() {
+        return Err(ID_PATTERNS_EDIT);
     }
+    let mut commands = commands_from_text(commands_text).into_iter();
+    let Some(first) = commands.next() else {
+        return Err(ID_COMMAND_EDIT);
+    };
+    let rest: Vec<String> = commands.collect();
     Ok(LaunchRuleConfig {
         patterns: Some(patterns.trim().to_string()),
-        command: Some(command.trim().to_string()),
+        command: Some(first),
+        commands: (!rest.is_empty()).then_some(rest),
     })
 }
 
@@ -183,6 +218,12 @@ impl DialogState {
         // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
         // 長いパスと引数を扱うのでどちらの欄にも要る。
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        // 前置きの欄は 1 行 1 件の複数行（#1919）。**ES_WANTRETURN が無いと Enter が既定
+        // ボタン（OK）へ行き、改行を入れられない**（`panel_icons` の拡張子欄と同じ）。
+        let command_edit_style = edit_style
+            | WS_VSCROLL
+            | WINDOW_STYLE(ES_MULTILINE as u32)
+            | WINDOW_STYLE(ES_WANTRETURN as u32);
 
         for (ctrl_id, x, y, w, h) in FIELD_LAYOUT.iter().copied() {
             let text = match ctrl_id {
@@ -197,10 +238,14 @@ impl DialogState {
                 .rect(x, y, w, h)
                 .id(ctrl_id);
             builder = match ctrl_id {
-                ID_PATTERNS_EDIT | ID_COMMAND_EDIT => builder
+                ID_PATTERNS_EDIT => builder
                     .class(w!("EDIT"))
                     .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
                     .style(edit_style),
+                ID_COMMAND_EDIT => builder
+                    .class(w!("EDIT"))
+                    .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+                    .style(command_edit_style),
                 ID_COMMAND_BROWSE => builder.class(w!("BUTTON")).style(WS_CHILD | WS_VISIBLE),
                 _ => builder,
             };
@@ -294,11 +339,9 @@ impl DialogHandler for DialogState {
             ID_PATTERNS_EDIT,
             initial.patterns.as_deref().unwrap_or(""),
         );
-        Self::set_text(
-            window,
-            ID_COMMAND_EDIT,
-            initial.command.as_deref().unwrap_or(""),
-        );
+        // 前置きは 1 行 1 件で出す（#1919）。`command` だけを出すと、2 件目以降を持つ行を
+        // 開いて OK した瞬間にそれが消える。
+        Self::set_text(window, ID_COMMAND_EDIT, &text_from_commands(&initial));
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_PATTERNS_EDIT) {
                 let _ = SetFocus(Some(ctrl));
@@ -322,7 +365,13 @@ impl DialogHandler for DialogState {
                 {
                     // 前置きは起動時にそのまま先頭へ置かれるので、空白を含むパスは
                     // ここで囲んでおく（フォールバックの欄と同じ扱い）。
-                    Self::set_text(window, ID_COMMAND_EDIT, &quote_if_needed(&path));
+                    //
+                    // **既にある行は消さず、末尾へ 1 行足す**（#1919）。欄ごと置き換えると、
+                    // 2 つ目のアプリを選ぶつもりで押した「参照…」が 1 つ目を消す。空欄なら
+                    // 足した 1 行がそのまま全体になるので、1 件だけ登録する使い方は変わらない。
+                    let mut commands = commands_from_text(&Self::get_text(window, ID_COMMAND_EDIT));
+                    commands.push(quote_if_needed(&path));
+                    Self::set_text(window, ID_COMMAND_EDIT, &commands.join("\r\n"));
                 }
             }
             _ => {}
@@ -565,8 +614,88 @@ mod tests {
             Ok(LaunchRuleConfig {
                 patterns: Some("*.log;*.txt".to_string()),
                 command: Some(r#""C:\a b\v.exe" -readonly"#.to_string()),
+                commands: None,
             })
         );
+    }
+
+    /// 前置きの欄は 1 行 1 件（#1919）。2 行目以降が `commands` へ入る。
+    ///
+    /// 各行の前後の空白は落とし、空行は飛ばす。**1 行しか書かなければ `commands` は
+    /// `None`** ——`Some(vec![])` を書くと、1 件だけ登録している行の TOML が #1358 の
+    /// ときと変わってしまう。
+    #[test]
+    fn several_lines_become_the_second_and_later_commands() {
+        assert_eq!(
+            rule_from_inputs("*.md", "  md.exe  \r\n\r\n  code.exe\r\nnotepad.exe  "),
+            Ok(LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some("md.exe".to_string()),
+                commands: Some(vec!["code.exe".to_string(), "notepad.exe".to_string()]),
+            })
+        );
+
+        assert_eq!(
+            rule_from_inputs("*.md", "md.exe"),
+            Ok(LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some("md.exe".to_string()),
+                commands: None,
+            }),
+            "1 行だけなら `commands` は書かない"
+        );
+    }
+
+    /// 空行しか無い前置きの欄は「空欄」と同じ扱い（#1919）。
+    ///
+    /// 改行があるぶん `trim` では空にならないので、**行へ割ってから数える**必要がある。
+    /// ここを取り違えると、改行だけの欄が「1 件書いてある」と通って実行時に落ちる行になる。
+    #[test]
+    fn a_command_field_of_blank_lines_is_rejected() {
+        for text in ["\r\n\r\n", "  \r\n\t\r\n\u{3000}"] {
+            assert_eq!(
+                rule_from_inputs("*.md", text),
+                Err(ID_COMMAND_EDIT),
+                "{text:?} は空欄と同じ"
+            );
+        }
+    }
+
+    /// 編集で開いた行は、**2 件目以降を持ったまま**欄へ出て往復する（#1919）。
+    ///
+    /// `command` だけを出していると、複数登録した行を開いて OK した瞬間に 2 件目以降が
+    /// 消える（`rule_from_inputs` は欄に見えているものしか組み立てられない）。
+    #[test]
+    fn editing_a_multi_command_rule_round_trips_through_the_field() {
+        let rule = LaunchRuleConfig {
+            patterns: Some("*.md".to_string()),
+            command: Some("md.exe".to_string()),
+            commands: Some(vec!["code.exe".to_string()]),
+        };
+
+        let text = text_from_commands(&rule);
+        assert_eq!(text, "md.exe\r\ncode.exe");
+        assert_eq!(rule_from_inputs("*.md", &text), Ok(rule));
+    }
+
+    /// 「参照…」は欄を置き換えず、末尾へ 1 行足す（#1919）。
+    ///
+    /// 欄ごと置き換えると、2 つ目のアプリを選ぶつもりで押した「参照…」が 1 つ目を消す。
+    /// ここでは足し方の規則だけを押さえる（ファイル選択そのものはモーダルなので実機の領分）。
+    #[test]
+    fn browsing_appends_a_line_instead_of_replacing_the_field() {
+        let mut commands = commands_from_text("md.exe\r\ncode.exe");
+        commands.push(quote_if_needed(r"C:\a b\notepad.exe"));
+
+        assert_eq!(
+            commands.join("\r\n"),
+            "md.exe\r\ncode.exe\r\n\"C:\\a b\\notepad.exe\""
+        );
+
+        // 空欄なら足した 1 行がそのまま全体になる（1 件だけ登録する使い方は変わらない）。
+        let mut from_empty = commands_from_text("");
+        from_empty.push(quote_if_needed(r"C:\tools\v.exe"));
+        assert_eq!(from_empty.join("\r\n"), r"C:\tools\v.exe");
     }
 
     /// ダイアログのコントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。

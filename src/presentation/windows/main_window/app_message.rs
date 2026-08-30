@@ -201,6 +201,14 @@ pub enum AppMessage {
     /// `GWLP_USERDATA` から作る `&mut WindowState` と重なる。投函すればコマンドの処理が
     /// 終わってから開くので、そのときは借用が 1 つも生きていない。
     ShowPopupMenu(PopupMenuKind),
+    /// 同じ名前に複数の「開くアプリ」を割り当てた行に一致したので、どれで開くか選ばせる
+    /// （#1919）。`X` / Enter / ダブルクリックと `V` の両方から届く。
+    ///
+    /// **候補は活性化した瞬間に確定させてここへ載せる。** 受信側で設定を引き直すと、
+    /// ポップアップを開いている隙に設定が変わったときに選んだのと違うものが起動する。
+    /// [`ShowPopupMenu`](Self::ShowPopupMenu) と別のバリアントなのはそのため——あちらは
+    /// 種別だけを運び、中身は開く側がその場で組み直す。
+    ShowOpenWithMenu(crate::presentation::windows::window_state::open_with_menu::OpenWithRequest),
     /// パンくずのセグメントがクリックされた（#676）。`segment_index` は
     /// `BreadcrumbBarOperation::segment_target` へ渡して移動先を引く。
     BreadcrumbSegmentClicked {

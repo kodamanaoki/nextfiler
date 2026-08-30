@@ -52,9 +52,13 @@ pub const ID_OPEN_BTN_RULE_DOWN: i32 = 2207;
 // 溢れた行が枠の下へ静かに切れるので、行数は `label_heights_fit_both_languages` が縛る。
 /// 説明は 5 行ぶん（**ja が 5 行**必要。en は 4 行に収まる）。
 const DESC: (i32, i32, i32, i32) = (16, 12, 488, LABEL_LINE_H * 5);
-/// 振り分けの見出しは 2 行ぶん。
-const RULES_LABEL: (i32, i32, i32, i32) = (16, 120, 488, LABEL_LINE_H * 2);
-const LISTBOX: (i32, i32, i32, i32) = (16, 168, 488, 180);
+/// 振り分けの見出しは 3 行ぶん（**ja が 3 行**必要。en は 2 行に収まる）。
+///
+/// #1919 で「1 行に 2 つ以上書くと選択メニューが出る」を足したぶん伸びた。**伸ばしたぶんは
+/// リストの高さから借りる**ので、ボタン帯から下の位置は変わらない
+/// （`buttons_stay_inside_the_panel` / `label_heights_fit_both_languages` が両端を見張る）。
+const RULES_LABEL: (i32, i32, i32, i32) = (16, 120, 488, LABEL_LINE_H * 3);
+const LISTBOX: (i32, i32, i32, i32) = (16, 188, 488, 160);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 356
 const BTN_H: i32 = 30;
 const BTN_W: i32 = 96;
@@ -284,8 +288,15 @@ impl OpenPanel {
 fn list_label(rule: &LaunchRuleConfig) -> String {
     let unset = crate::fl!("settings-viewer-rules-unset");
     let patterns = rule.patterns().unwrap_or(&unset);
-    let command = rule.command().unwrap_or(&unset);
-    format!("{patterns}  →  {command}")
+    // 開き先は 1 件とは限らない（#1919）。**`command()` ではなく `commands()` を引く**
+    // ——`command` を空にして 2 件目以降だけを書いた行は、前者では「未設定」に見えてしまう。
+    let commands = rule.commands();
+    let first = commands.first().copied().unwrap_or(&unset);
+    match commands.len() {
+        0 | 1 => format!("{patterns}  →  {first}"),
+        // 全部並べるとリストの幅を超えて読めなくなるので、1 つ目と残りの件数だけを出す。
+        n => format!("{patterns}  →  {first}  (+{})", n - 1),
+    }
 }
 
 impl SettingsPanel for OpenPanel {
@@ -365,6 +376,7 @@ mod tests {
         LaunchRuleConfig {
             patterns: patterns.map(str::to_string),
             command: command.map(str::to_string),
+            commands: None,
         }
     }
 

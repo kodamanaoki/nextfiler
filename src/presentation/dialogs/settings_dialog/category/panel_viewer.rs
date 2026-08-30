@@ -327,8 +327,13 @@ impl ViewerPanel {
 fn list_label(rule: &LaunchRuleConfig) -> String {
     let unset = crate::fl!("settings-viewer-rules-unset");
     let patterns = rule.patterns().unwrap_or(&unset);
-    let command = rule.command().unwrap_or(&unset);
-    format!("{patterns}  →  {command}")
+    // 開き先は 1 件とは限らない（#1919）。読み方は「開くアプリ」パネルと同じ。
+    let commands = rule.commands();
+    let first = commands.first().copied().unwrap_or(&unset);
+    match commands.len() {
+        0 | 1 => format!("{patterns}  →  {first}"),
+        n => format!("{patterns}  →  {first}  (+{})", n - 1),
+    }
 }
 
 impl SettingsPanel for ViewerPanel {
@@ -426,6 +431,7 @@ mod tests {
         LaunchRuleConfig {
             patterns: patterns.map(str::to_string),
             command: command.map(str::to_string),
+            commands: None,
         }
     }
 
