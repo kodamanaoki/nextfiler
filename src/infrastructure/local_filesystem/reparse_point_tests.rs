@@ -13,15 +13,14 @@ use crate::infrastructure::com_scope::ComScope;
 use crate::tests::links::{
     is_reparse_point, link_is_gone, make_junction, try_dir_symlink, try_file_symlink,
 };
-use crate::tests::recycle_bin::{Recycled, temp_dir};
+use crate::tests::recycle_bin::{Recycled, SweptTempDir, temp_dir};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
-use tempfile::TempDir;
 
 /// リンク先の実体一式。`target_dir/payload.txt` と `target_file` が無傷かどうかで
 /// 「リンクを辿って壊したか」を判定する。
 struct Fixture {
-    _temp: TempDir,
+    _temp: SweptTempDir,
     root: PathBuf,
     target_dir: PathBuf,
     target_file: PathBuf,

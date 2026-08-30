@@ -117,7 +117,7 @@ fn answer_confirm_dialog(
 /// ガードは `Drop` でごみ箱から回収する（#1786）。**恒久削除できた回は既に `$R` が無く何も
 /// しない**ので、「はい」を押す側でも同じ形で受け取れる。タプルの束縛は逆順に落ちるため、
 /// ガードを 2 番目に置けば `temp` より先に落ちる（＝復元先の一時ディレクトリがまだ在る）。
-fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, Recycled, PathBuf, Vec<PathBuf>) {
+fn recycled_probe_file(tag: &str) -> (recycle_bin::SweptTempDir, Recycled, PathBuf, Vec<PathBuf>) {
     recycled_probe_file_named(std::ffi::OsString::from(format!(
         "nextfiler_delete_probe_{tag}_{}.txt",
         std::process::id()
@@ -127,7 +127,7 @@ fn recycled_probe_file(tag: &str) -> (tempfile::TempDir, Recycled, PathBuf, Vec<
 /// 名前を指定してごみ箱へ送る。妥当な UTF-16 でない名前（#1785）を渡すために分けてある。
 fn recycled_probe_file_named(
     name: std::ffi::OsString,
-) -> (tempfile::TempDir, Recycled, PathBuf, Vec<PathBuf>) {
+) -> (recycle_bin::SweptTempDir, Recycled, PathBuf, Vec<PathBuf>) {
     let dir = recycle_bin::temp_dir();
     let file = dir.path().join(name);
     std::fs::write(&file, b"probe").expect("write");
