@@ -130,24 +130,11 @@ impl TagController {
 
     /// ポップアップ / サブメニューに出すタグ 1 件のラベル（#1410）。
     ///
-    /// 先頭 9 件には数字キーのアクセラレータ（`&1`〜`&9`）を付ける。自前ポップアップは
-    /// `DT_HIDEPREFIX` で描くので `&` は画面に出ず、「`1 作業中`」のように番号だけが見える。
-    /// **10 件目以降に番号を振らない**のは、`10` の 1 打鍵目が `1` と区別できず、先頭 9 件と
-    /// 取り合いになるため（打鍵で即決まる範囲だけを番号にする）。
-    ///
-    /// **タグ名の中の `&` は `&&` へ逃がす。** 逃がさないと名前の一部が画面から消え
-    /// （`A&B` → `AB`）、消えた文字がそのままアクセラレータとして横取りされる。名前は利用者が
-    /// 付けるので、`&` は普通に入りうる。
-    ///
-    /// 番号を付けない側の項目は `&` を持たないため、アクセラレータは
-    /// [`mnemonic`](crate::presentation::components::popup_menu::layout) の既定どおり名前の
-    /// 先頭文字になる（従来のサブメニューと同じ）。
+    /// 番号付けと `&` の逃がし方は**動的に並べるポップアップで共通**なので
+    /// [`numbered_label`](crate::presentation::components::menu_builder::numbered_label) が
+    /// 単独で持つ（開くアプリの選択メニュー #1919 と同じ規約で並べる）。
     pub fn menu_label(index: usize, name: &str) -> String {
-        let escaped = name.replace('&', "&&");
-        match index {
-            0..=8 => format!("&{} {escaped}", index + 1),
-            _ => escaped,
-        }
+        crate::presentation::components::menu_builder::numbered_label(index, name)
     }
 
     /// タグのクイック付与ポップアップを開く（#1410）。

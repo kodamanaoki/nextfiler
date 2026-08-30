@@ -47,7 +47,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
 | `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
-| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
+| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
 | `user_commands` | `Option<Vec<UserCommandConfig>>` | `Shift+X` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ並ぶ。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
 | `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分けと隠しファイルの淡色表示。詳細は [1.8](#18-拡張子別の色分けfile_colors) |
 | `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
@@ -371,7 +371,8 @@ recent_enabled = false
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `patterns` | `Option<String>` | 対象のファイル名パターン。マスク（`*` / `?` を含む書き方）なら `;` 区切りで複数書ける |
-| `command` | `Option<String>` | この行に一致したときの前置き。書き方は `[viewer] command` と同一 |
+| `command` | `Option<String>` | この行に一致したときの**1 つ目**の前置き。書き方は `[viewer] command` と同一 |
+| `commands` | `Option<Vec<String>>` | **2 つ目以降**の前置き（#1919）。`command` の後ろへ並ぶ。合わせて 2 件以上になる行は、開くときに選択メニューが出る。未設定と空配列は同じ意味（書き出しではキーごと消える） |
 
 ```toml
 [viewer]
@@ -384,10 +385,18 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 [[viewer.rules]]
 patterns = "*.bin;*.dat"
 command = '"C:\tools\hexedit.exe"'
+# 2 つ目以降を書くと、`V` を押したときにどちらで開くかのメニューが出る（#1919）。
+commands = ['"C:\tools\binviewer.exe"']
 ```
 
 - **解決順**は「`rules` を先頭から見て最初に一致した行 → `command`」。判定は
   `ViewerDispatch`（`src/application/viewer_rules.rs`）が単独で持ち、config 側は生の値を運ぶだけ。
+- **一致した行が 2 件以上の前置きを持つなら、実行時に選択メニューが出る**（#1919）。並びは
+  `command` → `commands` の順そのままで、これがメニューの並びになる。`X` / Enter 側
+  （[1.23](#123-開くアプリの振り分けopen_rules)）と**まったく同じ意味**——器は分かれていても
+  行の読み方は 1 つなので、共有の編集ダイアログで足した 2 件目が片方でしか効かない、という
+  差を作らない。フォールバック（`[viewer] command`）は 1 本しか書けないので、どの行にも
+  一致しなかったときにメニューが出ることはない。
 - **パターンの読み方は即時フィルター（`/`）と同一**（`NameMatcher`）。`*` / `?` を含めば
   ファイル名**全体**に対するマスクで、`;` 区切りの複数マスクを OR で見る。含まなければ
   **書いたとおりの部分一致**になる。ここだけ別の読み方にすると、同じ `img[0-9]?.txt` が
@@ -1409,12 +1418,15 @@ extension_scope = "full-name"
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
 | `patterns` | `Option<String>` | 対象のファイル名パターン。マスク（`*` / `?` を含む書き方）なら `;` 区切りで複数書ける |
-| `command` | `Option<String>` | この行に一致したときの前置き。書き方は `[viewer] command` と同一 |
+| `command` | `Option<String>` | この行に一致したときの**1 つ目**の前置き。書き方は `[viewer] command` と同一 |
+| `commands` | `Option<Vec<String>>` | **2 つ目以降**の前置き（#1919）。`command` の後ろへ並ぶ。合わせて 2 件以上になる行は、開くときに選択メニューが出る。未設定と空配列は同じ意味（書き出しではキーごと消える） |
 
 ```toml
 [[open_rules]]
 patterns = "*.md;*.markdown"
 command = '"C:\tools\marktext.exe"'
+# 2 つ目以降を書くと、開くときにどれで開くかのメニューが出る（#1919）。
+commands = ['"C:\Program Files\Microsoft VS Code\Code.exe"', 'notepad.exe']
 
 [[open_rules]]
 patterns = "*.log;*.txt"
@@ -1425,6 +1437,18 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
   （`src/application/launch_rules.rs`）が単独で持ち、ビューアーの振り分け（[1.6](#16-ビューアーviewer)）と
   **同じ表**である。パターンの読み方（`NameMatcher`・`;` 区切り・ワイルドカードなしは部分一致）も
   そこに書いたとおりで、`log` と書くと `catalog.txt` にも当たる。
+- **一致した行が 2 件以上の前置きを持つなら、実行時に選択メニューが出る**（#1919）。並びは
+  `command` → `commands` の順そのまま。
+  - **「一致した行を全部集める」形にはしない。** パターンはワイルドカードを含まなければ
+    部分一致なので、`log` の行と `*.txt` の行のように**互いに無関係な 2 行が同じ名前に当たる**
+    ことが普通に起きる——集める形にすると、`catalog.txt` を開くたびに書いた覚えのない 2 択が
+    出る。行の中に並べる形なら、選ばせたい組み合わせを書いたときだけメニューが出る。
+  - 長さ超過（下記）の判定は**選んだ後**に候補ごとに行う。並べる前に落とすと「登録したはず
+    のアプリがメニューに出ない」という、原因が読み取れない消え方になる。
+  - メニューは**アクティブペインの一覧の左上**に出る（キーボードからも開くので、カーソル
+    位置には出さない）。先頭 9 件には数字キーが振られる。`Esc` で閉じれば何も起動しない。
+  - 候補が 64 件（コマンド id 帯の広さ）を超える分は載せず、**省略した件数をメニューに明示
+    する**。
 - **フォールバックの欄が無い**のがビューアーとの違い。`V` は専用の枠なので一致しなければ
   `[viewer] command` へ落ちるしかないが、こちらの落ちる先は Windows の関連付け＝設定の外側で、
   入力させる欄そのものが要らない。
@@ -1445,8 +1469,10 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 - 組み立てたコマンドラインが `CreateProcessW` の 32,767 文字の上限を超えるときは、**関連付けへ
   落とさずトーストで知らせる**。落とすと「振り分けを書いたのに既定のアプリで開いた」になり、
   設定が効いていないのと区別が付かない（#1490 / #1384 と同じ規約）。
-- `patterns` か `command` を欠く行は `AppConfig::open_rules()` が落とす（config からは消さない）。
-  理由は [1.6](#16-ビューアーviewer) と同じ。
+- `patterns` を欠く行と、**使える前置きが 1 件も無い行**は `AppConfig::open_rules()` が落とす
+  （config からは消さない）。理由は [1.6](#16-ビューアーviewer) と同じ。判定を `command` の
+  有無で行わないのは、`command` を空にして `commands` にだけ書いた行も開き先を持っているため
+  （#1919）。
 - 設定ダイアログで振り分けを全部消すと `open_rules = []` として保存される（キーごと消すと旧値が
   残ってしまうため）。
 - フォルダーには効かない。`X` でフォルダーにカーソルがあるときはその中へ移動する（[コマンド仕様の
@@ -1458,7 +1484,11 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 
 実装: `src/application/launch_rules.rs`（振り分けの表。ビューアーと共有）・
 `src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。ビューアー / エディターと共有）・
-`src/presentation/windows/window_state/file_execute_controller.rs`（`open_directly` の 1 か所で判定）・
+`src/presentation/windows/window_state/file_execute_controller.rs`（判定は `open_rule_action`。
+呼ぶのは `launch_by_open_rule` の 1 か所で、そこへ入る経路は `open_directly`（`X` / Enter /
+ダブルクリック / 右クリック「開く」）と、リモート FS 上の `.lnk` の参照先を直接実行する
+`handle_shortcut_resolved` の枝（#1062）の 2 つ）・
+`src/presentation/windows/window_state/open_with_menu.rs`（2 件以上のときの選択メニュー、#1919）・
 `src/presentation/dialogs/settings_dialog/category/panel_open.rs`（設定 UI）・
 `src/presentation/dialogs/launch_rule_edit_dialog.rs`（振り分け 1 件の編集。ビューアーと共有）。
 

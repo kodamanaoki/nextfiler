@@ -1431,7 +1431,11 @@ pub struct ViewerConfig {
     pub rules: Option<Vec<LaunchRuleConfig>>,
 }
 
-/// 起動の振り分け 1 件（#1384 / #1358）。`[[viewer.rules]]` と `[[open_rules]]` の 1 要素。
+/// 起動の振り分け 1 件（#1384 / #1358 / #1919）。`[[viewer.rules]]` と `[[open_rules]]` の 1 要素。
+///
+/// 1 行が持つ開き先は **1 件とは限らない**（#1919）。`command` に続けて `commands` を書くと、
+/// その行に一致したファイルは実行時に選択メニューで開き先を選ぶ。並びは
+/// [`commands`](Self::commands) が 1 か所で組む。
 ///
 /// **器は共有しないが、行の型は共有する。** `V` の開き先を決める場所（`[viewer]`）と `X` /
 /// Enter の開き先を決める場所（`[[open_rules]]`）は別々でなければならない（[`ViewerConfig`]
@@ -1440,7 +1444,9 @@ pub struct ViewerConfig {
 /// `Viewer` を残さないのはそのためで、serde が見るキー（`patterns` / `command`）は
 /// #1384 のまま変わらない。
 ///
-/// パターンと前置きの**どちらかを欠く行は実行対象から落とす**（[`is_runnable`](Self::is_runnable)）。
+/// パターンを欠く行と、**使える前置きが 1 件も無い行は実行対象から落とす**
+/// （[`is_runnable`](Self::is_runnable)）。`command` の有無では見ない——`command` を空にして
+/// `commands` にだけ書いた行も開き先を持っている（#1919）。
 /// 設定ダイアログは打ちかけの登録もそのまま保存できる（編集途中の行を消さない）ので、
 /// 「選べない登録が振り分けに効いてしまう」のを防ぐ判定は
 /// [`AppConfig::viewer_rules`] / [`AppConfig::open_rules`] へ寄せて 1 か所にする
@@ -1461,8 +1467,38 @@ pub struct LaunchRuleConfig {
     /// この行に一致したときに起動するコマンドラインの**前置き**。書き方は
     /// [`ViewerConfig::command`] と同一（引数付きで書ける／前置き側の引用は利用者の責任／
     /// 末尾へ引用符付きの対象パスが足される）。
+    ///
+    /// 2 件目以降は [`commands`](Self::commands) が持つ。**この欄は 1 つ目**で、
+    /// 1 件しか登録しない行は #1358 のときとまったく同じ TOML になる。
     #[serde(default)]
     pub command: Option<String>,
+    /// 同じ行に割り当てた **2 つ目以降**の前置き（#1919）。書き方は
+    /// [`command`](Self::command) と同一。
+    ///
+    /// 2 件以上あるとき、その行に一致したファイルは**実行時に選択メニュー**で開き先を選ぶ
+    /// （`X` / Enter / ダブルクリックも `V` も同じ）。並びがメニューの並びで、
+    /// [`command`](Self::command) が常に先頭に来る。
+    ///
+    /// **`command` を置き換えるのではなく後ろへ続く。** どちらか一方だけを見る形にすると、
+    /// 両方書いた行で片方が黙って無視される——「書いたのに効かない」を作らないため、
+    /// 開き先の並びは [`commands`](Self::commands) が 1 か所で組む。
+    ///
+    /// 未設定と空配列は同じ意味（追加の開き先が無い）なので、書き出しではキーごと消す
+    /// （[`is_blank_command_list`]）。**`Option::is_none` では足りない**——手で
+    /// `commands = []` と書いた config を設定ダイアログで開いて保存すると、意味を持たない
+    /// キーがそのまま残る。
+    #[serde(default, skip_serializing_if = "is_blank_command_list")]
+    pub commands: Option<Vec<String>>,
+}
+
+/// 書き出しで `commands` のキーごと省くか（#1919）。未設定と空配列のどちらも省く。
+///
+/// 空配列を省いてよいのは、この欄が**追加の開き先しか運ばない**ため。`[[open_rules]]` の
+/// 配列そのもの（`AppConfig::open_rules`）を空で書き出すのとは事情が違う——あちらは
+/// 「全部消した」と「一度も書いていない」を区別する必要があるが（キーごと消すと旧値が残る）、
+/// こちらは行を丸ごと書き直すので、キーが無い＝追加の開き先が無い、で一意に読める。
+fn is_blank_command_list(commands: &Option<Vec<String>>) -> bool {
+    commands.as_ref().is_none_or(Vec::is_empty)
 }
 
 impl LaunchRuleConfig {
@@ -1471,14 +1507,41 @@ impl LaunchRuleConfig {
         Self::non_empty(self.patterns.as_deref())
     }
 
-    /// 前後の空白を落とした前置き。空欄・空白のみは `None`。間の空白は引数の区切りなので残す。
+    /// 前後の空白を落とした 1 つ目の前置き。空欄・空白のみは `None`。間の空白は引数の
+    /// 区切りなので残す。
+    ///
+    /// 2 件目以降も含めた並びが要るときは [`commands`](Self::commands) を使うこと。
     pub fn command(&self) -> Option<&str> {
         Self::non_empty(self.command.as_deref())
     }
 
-    /// この行を振り分けに使えるか（パターンと前置きが揃っているか）。
+    /// この行が開ける先の**並び**（#1919）。[`command`](Self::command) が先頭で、
+    /// [`commands`](Self::commands) フィールドの各要素がその後ろに続く。
+    ///
+    /// 空欄・空白のみの要素は落とす（`command` と同じ規約）ので、返るのは**使える前置き
+    /// だけ**である。2 件以上なら実行時に選択メニューが出る、という判断はこの並びの長さで
+    /// 決まる——空白だけの行を数えてしまうと「1 件しか書いていないのにメニューが出る」に
+    /// なるため、除去はここ 1 か所で済ませる。
+    pub fn commands(&self) -> Vec<&str> {
+        self.command()
+            .into_iter()
+            .chain(
+                self.commands
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|command| Self::non_empty(Some(command.as_str()))),
+            )
+            .collect()
+    }
+
+    /// この行を振り分けに使えるか（パターンと、使える前置きが 1 件以上あるか）。
+    ///
+    /// **`command` の有無では見ない。** 2 件目以降だけを書いた行（`command` を空にして
+    /// `commands` に並べた形）も開き先を持っているので、落とすと「保存できたのに効かない」
+    /// になる。
     pub fn is_runnable(&self) -> bool {
-        self.patterns().is_some() && self.command().is_some()
+        self.patterns().is_some() && !self.commands().is_empty()
     }
 
     fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -3002,10 +3065,12 @@ label = "旧ラベル"
                 LaunchRuleConfig {
                     patterns: Some("*.md".to_string()),
                     command: Some(r#""C:\tools\md.exe" --preview"#.to_string()),
+                    commands: None,
                 },
                 LaunchRuleConfig {
                     patterns: Some("*.log;*.txt".to_string()),
                     command: Some("tail.exe".to_string()),
+                    commands: None,
                 },
             ]),
             ..Default::default()
@@ -3034,14 +3099,17 @@ label = "旧ラベル"
                 LaunchRuleConfig {
                     patterns: Some("  ".to_string()),
                     command: Some("blank-pattern.exe".to_string()),
+                    commands: None,
                 },
                 LaunchRuleConfig {
                     patterns: Some("*.md".to_string()),
                     command: None,
+                    commands: None,
                 },
                 LaunchRuleConfig {
                     patterns: Some("*.log".to_string()),
                     command: Some("tail.exe".to_string()),
+                    commands: None,
                 },
             ]),
             ..Default::default()
@@ -3055,6 +3123,110 @@ label = "旧ラベル"
             Some(3),
             "config からは消さない（保存したのに開き直したら無くなった、を作らない）"
         );
+    }
+
+    /// 1 行の開き先は `command` → `commands` の順に並ぶ（#1919）。空白のみの要素は落ちる。
+    ///
+    /// この並びがそのまま選択メニューの並びになるので、入れ替わると利用者が「1 つ目」と
+    /// 思って書いたものが 2 番目に出る。
+    #[test]
+    fn a_launch_rule_lists_its_commands_in_written_order() {
+        let rule = LaunchRuleConfig {
+            patterns: Some("*.md".to_string()),
+            command: Some("  md.exe  ".to_string()),
+            commands: Some(vec![
+                "  code.exe  ".to_string(),
+                "   ".to_string(),
+                "notepad.exe".to_string(),
+            ]),
+        };
+
+        assert_eq!(rule.commands(), vec!["md.exe", "code.exe", "notepad.exe"]);
+        assert_eq!(rule.command(), Some("md.exe"), "1 つ目は従来どおり引ける");
+    }
+
+    /// `command` を空にして `commands` にだけ書いた行も**使える行**（#1919）。
+    ///
+    /// `is_runnable` を `command` の有無で見ていると、この形が「打ちかけの行」と誤判定されて
+    /// 実行時に落ち、「保存できたのに効かない」になる。
+    #[test]
+    fn a_rule_with_only_extra_commands_is_runnable() {
+        let config = AppConfig {
+            open_rules: Some(vec![
+                LaunchRuleConfig {
+                    patterns: Some("*.md".to_string()),
+                    command: None,
+                    commands: Some(vec!["code.exe".to_string()]),
+                },
+                LaunchRuleConfig {
+                    patterns: Some("*.log".to_string()),
+                    command: None,
+                    commands: Some(vec!["   ".to_string()]),
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let rules = config.open_rules();
+        assert_eq!(rules.len(), 1, "使える前置きが 1 件も無い行だけが落ちる");
+        assert_eq!(rules[0].patterns(), Some("*.md"));
+        assert_eq!(rules[0].commands(), vec!["code.exe"]);
+    }
+
+    /// `commands` は TOML を往復しても並びが変わらない（#1919）。
+    ///
+    /// **1 件しか書いていない行は `commands` のキーごと出ない**（`skip_serializing_if`）。
+    /// 出てしまうと、#1358 のまま 1 件で使っている利用者の `config.toml` が、設定ダイアログを
+    /// 開いて閉じただけで書き換わる。
+    #[test]
+    fn open_rules_survive_a_toml_roundtrip_with_several_commands() {
+        let config = AppConfig {
+            open_rules: Some(vec![
+                LaunchRuleConfig {
+                    patterns: Some("*.md".to_string()),
+                    command: Some("md.exe".to_string()),
+                    commands: Some(vec!["code.exe".to_string(), "notepad.exe".to_string()]),
+                },
+                LaunchRuleConfig {
+                    patterns: Some("*.log".to_string()),
+                    command: Some("tail.exe".to_string()),
+                    commands: None,
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string_pretty(&config).expect("serialize");
+        assert_eq!(
+            toml_str.matches("commands").count(),
+            1,
+            "1 件だけの行には `commands` を書かない: {toml_str}"
+        );
+
+        // 手で `commands = []` と書いた行も、意味が無いのでキーごと消える。`Option::is_none`
+        // だけを見ていると、ここが `commands = []` のまま残る。
+        let empty = AppConfig {
+            open_rules: Some(vec![LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some("md.exe".to_string()),
+                commands: Some(Vec::new()),
+            }]),
+            ..Default::default()
+        };
+        let empty_toml = toml::to_string_pretty(&empty).expect("serialize");
+        assert!(
+            !empty_toml.contains("commands"),
+            "空配列は書き出さない: {empty_toml}"
+        );
+
+        let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(parsed.open_rules, config.open_rules);
+        let rules = parsed.open_rules();
+        assert_eq!(
+            rules[0].commands(),
+            vec!["md.exe", "code.exe", "notepad.exe"]
+        );
+        assert_eq!(rules[1].commands(), vec!["tail.exe"]);
     }
 
     /// `patterns` を書いていない登録は絞り込みなし（#1358 以前の設定が無変更で動く）。
@@ -3112,10 +3284,12 @@ label = "旧ラベル"
                     LaunchRuleConfig {
                         patterns: Some("*.log;*.txt".to_string()),
                         command: Some(r#""C:\tools\tail.exe" -f"#.to_string()),
+                        commands: None,
                     },
                     LaunchRuleConfig {
                         patterns: Some("*.bin".to_string()),
                         command: Some("hex.exe".to_string()),
+                        commands: None,
                     },
                 ]),
             }),
@@ -3147,18 +3321,22 @@ label = "旧ラベル"
                     LaunchRuleConfig {
                         patterns: Some("  ".to_string()),
                         command: Some("v.exe".to_string()),
+                        commands: None,
                     },
                     LaunchRuleConfig {
                         patterns: Some("*.log".to_string()),
                         command: Some("  ".to_string()),
+                        commands: None,
                     },
                     LaunchRuleConfig {
                         patterns: None,
                         command: None,
+                        commands: None,
                     },
                     LaunchRuleConfig {
                         patterns: Some("  *.bin  ".to_string()),
                         command: Some("  hex.exe  ".to_string()),
+                        commands: None,
                     },
                 ]),
             }),
