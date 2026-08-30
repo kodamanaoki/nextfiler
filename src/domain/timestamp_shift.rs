@@ -117,7 +117,13 @@ impl TimestampShift {
     /// 「1 か月と 1 日後」は「月末へ丸めた翌月の日付の翌日」になる。
     pub fn apply(&self, base: SystemTime) -> Option<SystemTime> {
         let dt: DateTime<Local> = base.into();
+        Some(self.apply_at(dt)?.into())
+    }
 
+    /// [`Self::apply`] の中身。タイムゾーンを型で受けるので、夏時間を持つ地域の挙動を
+    /// テストから測れる（開発機のタイムゾーンが日本＝夏時間なしなので、`Local` のままでは
+    /// 切り替え前後の分岐を一度も通らない）。
+    fn apply_at<Tz: TimeZone>(&self, dt: DateTime<Tz>) -> Option<DateTime<Tz>> {
         let dt = add_months(dt, self.months)?;
         let dt = add_days(dt, self.days)?;
         let dt = dt.checked_add_signed(TimeDelta::try_seconds(self.seconds)?)?;
@@ -125,7 +131,7 @@ impl TimestampShift {
         if dt.year() < MIN_YEAR || dt.year() > MAX_YEAR {
             return None;
         }
-        Some(dt.into())
+        Some(dt)
     }
 }
 
@@ -159,43 +165,53 @@ fn parse_group(group: &str) -> Option<(i64, [u32; 3])> {
 }
 
 /// 暦の月を足す（負なら引く）。存在しない日は月末へ丸められる（chrono の `Months` の規約）。
-fn add_months(dt: DateTime<Local>, months: i64) -> Option<DateTime<Local>> {
+fn add_months<Tz: TimeZone>(dt: DateTime<Tz>, months: i64) -> Option<DateTime<Tz>> {
+    if months == 0 {
+        return Some(dt);
+    }
     let count = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
     let naive = if months < 0 {
         dt.naive_local().checked_sub_months(count)
     } else {
         dt.naive_local().checked_add_months(count)
     }?;
-    resolve_local(naive)
+    resolve_local(&dt.timezone(), naive)
 }
 
 /// 暦の日を足す（負なら引く）。24 時間ではなく「翌日の同じ時刻」。
-fn add_days(dt: DateTime<Local>, days: i64) -> Option<DateTime<Local>> {
+fn add_days<Tz: TimeZone>(dt: DateTime<Tz>, days: i64) -> Option<DateTime<Tz>> {
+    if days == 0 {
+        return Some(dt);
+    }
     let count = Days::new(days.unsigned_abs());
     let naive = if days < 0 {
         dt.naive_local().checked_sub_days(count)
     } else {
         dt.naive_local().checked_add_days(count)
     }?;
-    resolve_local(naive)
+    resolve_local(&dt.timezone(), naive)
 }
 
 /// 暦の上で決めた壁時計をローカル時刻へ戻す。
 ///
 /// **2 回現れる時刻は早いほうを採り、`None` にするのは本当に存在しない時刻だけ。**
-/// `DateTime::<Local>::checked_add_days` などが内部で呼ぶ `.single()` は、夏時間の戻る側
-/// （同じ時刻が 2 回来る 1 時間）でも `None` を返す。そのまま使うと、その 1 時間に撮った写真
-/// だけが「ずらせない項目」として黙って除外される——**その瞬間は実在する**ので拒む理由が無い。
+/// chrono の `checked_add_days` などが内部で呼ぶ `.single()` は、夏時間の戻る側（同じ時刻が
+/// 2 回来る 1 時間）でも `None` を返す。そのまま使うと、その 1 時間に撮った写真だけが
+/// 「ずらせない項目」として黙って除外される——**その瞬間は実在する**ので拒む理由が無い。
 ///
-/// 夏時間を持たない地域（日本など）ではどちらの分岐も通らないため、この違いは現れない。
-fn resolve_local(naive: chrono::NaiveDateTime) -> Option<DateTime<Local>> {
-    Local.from_local_datetime(&naive).earliest()
+/// **壁時計を経由してよいのは、暦の成分を実際に動かすときだけ。** 動かさないのに
+/// `naive_local()` から解き直すと、曖昧な 1 時間の**後半**に居た瞬間が前半へ 1 時間巻き戻る
+/// ——時刻部だけのシフト（`+0:30:00`）で「30 分進める」が「30 分戻す」になりうる。
+/// [`add_months`] / [`add_days`] が 0 を素通しするのはそのため（chrono 自身の
+/// `checked_add_days` も同じ理由で `Days::new(0)` を早期に返している）。
+fn resolve_local<Tz: TimeZone>(tz: &Tz, naive: chrono::NaiveDateTime) -> Option<DateTime<Tz>> {
+    tz.from_local_datetime(&naive).earliest()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Timelike};
+    use chrono::{FixedOffset, MappedLocalTime, TimeZone, Timelike};
 
     /// ローカル時刻から `SystemTime` を作る（テストの基準日時）。
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> SystemTime {
@@ -382,6 +398,173 @@ mod tests {
         assert_eq!(
             shift.apply(at(9998, 6, 15, 10, 0, 0)).map(parts),
             Some((9999, 6, 15, 10, 0, 0))
+        );
+    }
+
+    // ─── 夏時間のある地域（検証用タイムゾーン） ──────────────────────────────
+    //
+    // 開発機のタイムゾーンは日本＝夏時間が無いので、`Local` のままでは切り替え前後の分岐を
+    // 一度も通らない。**「日本で緑だから正しい」と言えない場所**なので、地域そのものを
+    // 型で差し込んで測る（[`TimestampShift::apply_at`]）。
+
+    /// 標準時のオフセット（秒）。US Eastern の EST 相当。
+    const STANDARD_OFFSET: i32 = -5 * 3600;
+    /// 夏時間のオフセット（秒）。EDT 相当。
+    const DAYLIGHT_OFFSET: i32 = -4 * 3600;
+
+    /// 夏時間を持つ地域を模した検証用タイムゾーン。2026 年の切り替えだけを持つ。
+    ///
+    /// - 進む: 2026-03-08 07:00 UTC（現地 02:00 → 03:00。**02:00〜03:00 は存在しない**）
+    /// - 戻る: 2026-11-01 06:00 UTC（現地 02:00 → 01:00。**01:00〜02:00 が 2 回来る**）
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct DstZone;
+
+    impl DstZone {
+        fn standard() -> FixedOffset {
+            FixedOffset::east_opt(STANDARD_OFFSET).expect("標準時のオフセット")
+        }
+
+        fn daylight() -> FixedOffset {
+            FixedOffset::east_opt(DAYLIGHT_OFFSET).expect("夏時間のオフセット")
+        }
+
+        fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> chrono::NaiveDateTime {
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .and_then(|date| date.and_hms_opt(h, mi, 0))
+                .expect("境界の日時")
+        }
+    }
+
+    impl TimeZone for DstZone {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &FixedOffset) -> Self {
+            DstZone
+        }
+
+        fn offset_from_local_date(
+            &self,
+            _local: &chrono::NaiveDate,
+        ) -> MappedLocalTime<FixedOffset> {
+            // 日付だけの API はこのテストで使わない。
+            MappedLocalTime::Single(Self::standard())
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> MappedLocalTime<FixedOffset> {
+            if *local >= Self::naive(2026, 3, 8, 2, 0) && *local < Self::naive(2026, 3, 8, 3, 0) {
+                // 飛んだ 1 時間。この壁時計は存在しない。
+                return MappedLocalTime::None;
+            }
+            if *local >= Self::naive(2026, 11, 1, 1, 0) && *local < Self::naive(2026, 11, 1, 2, 0) {
+                // 2 回来る 1 時間。先に来るのは夏時間側（UTC = 現地 + 4 時間）。
+                return MappedLocalTime::Ambiguous(Self::daylight(), Self::standard());
+            }
+            let daylight =
+                *local >= Self::naive(2026, 3, 8, 3, 0) && *local < Self::naive(2026, 11, 1, 1, 0);
+            MappedLocalTime::Single(if daylight {
+                Self::daylight()
+            } else {
+                Self::standard()
+            })
+        }
+
+        fn offset_from_utc_date(&self, _utc: &chrono::NaiveDate) -> FixedOffset {
+            Self::standard()
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> FixedOffset {
+            let daylight =
+                *utc >= Self::naive(2026, 3, 8, 7, 0) && *utc < Self::naive(2026, 11, 1, 6, 0);
+            if daylight {
+                Self::daylight()
+            } else {
+                Self::standard()
+            }
+        }
+    }
+
+    /// UTC の瞬間から `DstZone` の日時を作る。曖昧な壁時計の**どちら側か**を指定できる
+    /// 唯一の入口なので、境界のテストはここから組む。
+    fn dst_at_utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<DstZone> {
+        DstZone.from_utc_datetime(&DstZone::naive(y, mo, d, h, mi))
+    }
+
+    /// `DateTime` を (年, 月, 日, 時, 分, オフセット秒) へ開く。
+    fn dst_parts(dt: DateTime<DstZone>) -> (i32, u32, u32, u32, u32, i32) {
+        (
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.offset().local_minus_utc(),
+        )
+    }
+
+    /// 時刻部だけのシフトは、曖昧な 1 時間の**後半**に居る瞬間をそのまま基準にする。
+    ///
+    /// 暦の成分を動かさないのに壁時計から解き直すと、後半（標準時側）に居た瞬間が前半
+    /// （夏時間側）へ 1 時間巻き戻る。そこから 30 分進めると **01:00** に着き、
+    /// 「30 分進める」つもりの指定が 30 分戻す形になる——時計ズレ補正の向きが逆転する。
+    #[test]
+    fn a_time_only_shift_keeps_the_later_side_of_an_ambiguous_hour() {
+        // 2026-11-01 06:30 UTC ＝ 現地 01:30 の**2 回目**（標準時側）。
+        let base = dst_at_utc(2026, 11, 1, 6, 30);
+        assert_eq!(
+            dst_parts(base),
+            (2026, 11, 1, 1, 30, STANDARD_OFFSET),
+            "基準が曖昧な 1 時間の後半になっていない（テストの前提）"
+        );
+
+        let shifted = TimestampShift::parse("+0:30:00")
+            .expect("読める")
+            .apply_at(base)
+            .expect("30 分進めるだけなので必ず求まる");
+
+        assert_eq!(
+            dst_parts(shifted),
+            (2026, 11, 1, 2, 0, STANDARD_OFFSET),
+            "後半側の 01:30 の 30 分後は 02:00。前半側へ巻き戻ると 01:00 になる"
+        );
+    }
+
+    /// 曖昧な 1 時間へ**着地する**シフトは、早いほう（1 回目）を採って通す。
+    ///
+    /// `.single()` のままだとここが `None` になり、その 1 時間に撮った項目だけが黙って
+    /// 「ずらせない」に落ちる。実在する瞬間なので拒まない。
+    #[test]
+    fn a_shift_landing_on_an_ambiguous_hour_takes_the_earlier_one() {
+        // 前日の 01:30（曖昧でない）から 1 日進めて、2 回来る 01:30 へ着地させる。
+        let base = dst_at_utc(2026, 10, 31, 5, 30);
+        assert_eq!(dst_parts(base), (2026, 10, 31, 1, 30, DAYLIGHT_OFFSET));
+
+        let shifted = TimestampShift::parse("0:0:1 0:0:0")
+            .expect("読める")
+            .apply_at(base)
+            .expect("2 回来る時刻でも拒まない");
+
+        assert_eq!(
+            dst_parts(shifted),
+            (2026, 11, 1, 1, 30, DAYLIGHT_OFFSET),
+            "早いほう（夏時間側）に着地すべき"
+        );
+    }
+
+    /// 存在しない 1 時間へ着地するシフトは通さない（`None` にするのはここだけ）。
+    #[test]
+    fn a_shift_landing_on_a_nonexistent_hour_is_refused() {
+        let base = dst_at_utc(2026, 3, 7, 7, 30); // 現地 2026-03-07 02:30
+        assert_eq!(dst_parts(base), (2026, 3, 7, 2, 30, STANDARD_OFFSET));
+
+        assert_eq!(
+            TimestampShift::parse("0:0:1 0:0:0")
+                .expect("読める")
+                .apply_at(base),
+            None,
+            "2026-03-08 02:30 はこの地域に存在しない"
         );
     }
 }
