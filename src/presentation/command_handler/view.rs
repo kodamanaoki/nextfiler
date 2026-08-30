@@ -1,6 +1,10 @@
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
+use crate::presentation::windows::window_state::popup_host;
 use crate::presentation::windows::window_state::{NavigationController, ViewSettingsController};
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController,
@@ -14,16 +18,9 @@ dispatch_commands! {
     ViewHandler(window, state, id_val);
 
     menu::IDM_SETTINGS_OPEN => {
-        let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
-        if let Some(repo) = &state.services.config_repository {
-            let dialog = SettingsDialog::new(
-                window,
-                repo.clone(),
-                state.services.registered_folder_manager.clone(),
-                state.ui.migemo.clone(),
-            );
-            let _ = dialog.show(ui_font);
-        }
+        // 開くのは投函してから（#1940）。この腕は `&mut WindowState` を握っている最中で、
+        // ダイアログのモーダルループはその借用と重なる。以降のダイアログも同じ。
+        Self::post_modal(window, ModalDialogKind::Settings);
     }
 
     menu::IDM_SETTINGS_EXPORT => {
@@ -47,11 +44,7 @@ dispatch_commands! {
         // キーボードショートカット一覧（#906、`F1` / ヘルプメニュー / コマンドパレット）。
         // 中身は束縛テーブルとコマンドレジストリから毎回組み立てるので、開くたびに
         // 現在の割当（`config.toml` の `[keybindings]` 込み）が出る。
-        use crate::presentation::dialogs::shortcut_help_dialog::ShortcutHelpDialog;
-        let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
-        if let Err(e) = ShortcutHelpDialog::new(window).show(ui_font) {
-            log::error!("ショートカット一覧ダイアログの表示に失敗: {e}");
-        }
+        Self::post_modal(window, ModalDialogKind::ShortcutHelp);
     }
 
     menu::IDM_TOOLS_NOTIFICATIONS => {
@@ -62,21 +55,14 @@ dispatch_commands! {
         // 回すと、再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と
         // 重なる。**行を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
         // 投函すればコマンドの処理が終わってから開く＝そのときは借用が 1 つも生きていない。
-        crate::presentation::windows::main_window::app_message::post_app_message(
-            window,
-            crate::presentation::windows::main_window::app_message::AppMessage::ShowNotificationHistory,
-        );
+        Self::post_modal(window, ModalDialogKind::NotificationHistory);
     }
 
     menu::IDM_HELP_ABOUT => {
         // バージョン情報（#1183、メニュー専用）。id 定義・メニューバー掲載・コマンド
         // レジストリ登録はあったのに、ここが無かったので押しても何も起きなかった。
         // 同じ抜けは `every_command_id_reaches_a_handler`（#1197）が見張る。
-        use crate::presentation::dialogs::about_dialog::AboutDialog;
-        let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
-        if let Err(e) = AboutDialog::new(window).show(ui_font) {
-            log::error!("バージョン情報ダイアログの表示に失敗: {e}");
-        }
+        Self::post_modal(window, ModalDialogKind::About);
     }
 
     menu::IDM_VIEW_REFRESH => {
@@ -327,6 +313,79 @@ dispatch_commands! {
 }
 
 impl ViewHandler {
+    /// モーダルダイアログの要求を投函する（#1940）。
+    ///
+    /// `dispatch_commands!` の腕は `&mut WindowState` を握っているので、ここで開いてはいけない。
+    /// 投函すればコマンドの処理が終わってから開く＝そのときは借用が 1 つも生きていない。
+    fn post_modal(window: HWND, kind: ModalDialogKind) {
+        post_app_message(window, AppMessage::ShowModalDialog(kind));
+    }
+
+    /// 設定ダイアログを開く（[`ModalDialogKind::Settings`] の配送先）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——リポジトリ・フォルダー管理・migemo の `Arc` とフォントを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——何もしない（設定の反映は `SettingsDialog` 自身が保存経由で行う）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_settings(window: HWND) {
+        // 区間 1。
+        let Some((repo, folders, migemo, ui_font)) = (unsafe { popup_host::state_of(window) })
+            .and_then(|state| {
+                let repo = state.services.config_repository.clone()?;
+                Some((
+                    repo,
+                    state.services.registered_folder_manager.clone(),
+                    state.ui.migemo.clone(),
+                    state.ui.theme_state.ui_font.unwrap_or_default(),
+                ))
+            })
+        else {
+            return;
+        };
+        // 区間 2。
+        let _ = SettingsDialog::new(window, repo, folders, migemo).show(ui_font);
+    }
+
+    /// ショートカット一覧を開く（[`ModalDialogKind::ShortcutHelp`] の配送先）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_shortcut_help(window: HWND) {
+        use crate::presentation::dialogs::shortcut_help_dialog::ShortcutHelpDialog;
+
+        let Some(ui_font) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
+        else {
+            return;
+        };
+        if let Err(e) = ShortcutHelpDialog::new(window).show(ui_font) {
+            log::error!("ショートカット一覧ダイアログの表示に失敗: {e}");
+        }
+    }
+
+    /// バージョン情報を開く（[`ModalDialogKind::About`] の配送先）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_about(window: HWND) {
+        use crate::presentation::dialogs::about_dialog::AboutDialog;
+
+        let Some(ui_font) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
+        else {
+            return;
+        };
+        if let Err(e) = AboutDialog::new(window).show(ui_font) {
+            log::error!("バージョン情報ダイアログの表示に失敗: {e}");
+        }
+    }
+
     /// ツールバーを隠すときに、帯へ乗っていたフォーカスをコンテンツへ戻す（#1505）。
     ///
     /// コマンドバーは自前描画の 1 枚窓で `WS_TABSTOP` を持つ。`ShowWindow(SW_HIDE)` しても

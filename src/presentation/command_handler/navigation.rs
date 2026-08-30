@@ -23,7 +23,7 @@ dispatch_commands! {
     // Goto（L）・ルート（\）は Enter の handle_return_key と経路を共有するため、
     // 実装はキーボードモジュール側に置き、ここからは委譲する。
     menu::IDM_NAV_GOTO => {
-        crate::presentation::keyboard::KeyboardHandler::open_goto_dialog(state, window);
+        crate::presentation::keyboard::KeyboardHandler::request_goto_dialog(window);
     }
     menu::IDM_NAV_ROOT => {
         crate::presentation::keyboard::KeyboardHandler::navigate_to_drive_root(state, window);

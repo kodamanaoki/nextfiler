@@ -303,14 +303,56 @@ impl TagController {
         Self::toast(state, ToastOptions::warning(message));
     }
 
-    /// タグの管理（作成・改名・色変更・削除）ダイアログを開く。
+    /// タグの管理（作成・改名・色変更・削除）ダイアログを要求する。
+    ///
+    /// **ここでは開かず投函する**（#1940）。この関数は `&mut WindowState` を握っており、
+    /// ダイアログのモーダルループはその借用と重なる。開くのは [`Self::open_manage`]。
+    /// タグが無効なら投函しない（開いても中身が無い）。
     pub fn handle_manage_tags(state: &mut WindowState, window: HWND) {
-        let Some(store) = state.ui.tags.store().cloned() else {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, ModalDialogKind, post_app_message,
+        };
+
+        if state.ui.tags.store().is_none() {
+            return;
+        }
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::TagManage),
+        );
+    }
+
+    /// タグ管理ダイアログを開く（[`ModalDialogKind::TagManage`] の配送先, #1940）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——ストア（`Rc`/`Arc` の写し）とフォントを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、変更があれば保存と再描画をする。
+    ///
+    /// [`ModalDialogKind::TagManage`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TagManage
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_manage(window: HWND) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some((store, h_font)) = (unsafe { popup_host::state_of(window) }).and_then(|state| {
+            Some((
+                state.ui.tags.store().cloned()?,
+                state.ui.theme_state.h_font.unwrap_or_default(),
+            ))
+        }) else {
             return;
         };
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        // 区間 2。
         let changed = crate::presentation::dialogs::tag_manage_dialog::show(window, &store, h_font);
-        if changed {
+        if !changed {
+            return;
+        }
+        // 区間 3。窓が壊れていれば取り直しで止まる。
+        if let Some(state) = unsafe { popup_host::state_of(window) } {
             Self::persist_and_refresh(state);
         }
     }

@@ -39,11 +39,15 @@ Infrastructure 層
 
 ### 2.1 新規接続
 
+ダイアログは **`AppMessage::ShowModalDialog(ModalDialogKind::SmbConnect { .. })` を投函してから**開く（#1940）。メニューの腕もアドレスバー Enter も `&mut WindowState` を握っている最中で、`run_modal_loop` はその借用と重なるため。
+
 ```
+NetworkHandler::post_modal(ModalDialogKind::SmbConnect { .. })   ← メニュー / アドレスバー Enter / 移動先ダイアログ
+    ↓ 配送（ここで借用は 1 つも生きていない）
+NetworkHandler::open_smb_connect()
+    ↓
 SmbConnectDialog::show()
     ↓ SmbConnectResult (server, share, credential: Option<Credential>, save_credentials)
-NetworkHandler::handle_smb_connect()
-    ↓
 SmbConnectionManager::connect()        ← Win32 WNetAddConnection2W
     ↓ 成功
 SmbConnectionService::add()

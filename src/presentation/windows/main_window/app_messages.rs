@@ -544,8 +544,11 @@ pub unsafe fn handle(
             AppMessage::ShowOpenWithMenu(request) => unsafe {
                 crate::presentation::windows::window_state::open_with_menu::open(hwnd, request);
             },
-            AppMessage::ShowNotificationHistory => unsafe {
-                open_notification_history(hwnd, state_ptr);
+            // モーダルダイアログを開くアームも同じ理由で `&mut *state_ptr` を渡さない（#1940）。
+            // 各ハンドラーは `hwnd`（と押した時点で確定した値）だけを受け取り、借用を
+            // 「開く前 / モーダル中 / 閉じた後」の 3 区間へ自分で割る。
+            AppMessage::ShowModalDialog(kind) => unsafe {
+                open_modal_dialog(hwnd, state_ptr, kind);
             },
             AppMessage::ShowMarkPresetMenu(request) => unsafe {
                 crate::presentation::windows::window_state::mark_preset_menu::open(hwnd, request);
@@ -759,6 +762,111 @@ pub unsafe fn handle(
                 .with_duration(UPDATE_TOAST_DURATION_MS)
                 .with_click_uri(release.html_url),
         );
+    }
+
+    /// [`AppMessage::ShowModalDialog`] の配送先（#1940）。
+    ///
+    /// **どのハンドラーへも `&mut WindowState` を渡さない。** 渡した時点でここが借用を握った
+    /// ままになり、モーダルループ中に再入した `wnd_proc` が `GWLP_USERDATA` から作る
+    /// `&mut WindowState` と重なる（`popup_host` のモジュールコメント「関数の中を直しても
+    /// 呼び出し元が握っていれば閉じない」）。借用の区間割りは各ハンドラーが自分で行う。
+    ///
+    /// # Safety
+    ///
+    /// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+    unsafe fn open_modal_dialog(
+        hwnd: HWND,
+        state_ptr: *mut WindowState,
+        kind: crate::presentation::windows::main_window::app_message::ModalDialogKind,
+    ) {
+        use crate::presentation::command_handler::network::NetworkHandler;
+        use crate::presentation::command_handler::view::ViewHandler;
+        use crate::presentation::keyboard::KeyboardHandler;
+        use crate::presentation::windows::main_window::app_message::ModalDialogKind as Kind;
+        use crate::presentation::windows::window_state::{
+            FilePropertiesController, TagController, TransferReportController, TreeController,
+        };
+
+        unsafe {
+            match kind {
+                Kind::Settings => ViewHandler::open_settings(hwnd),
+                Kind::ShortcutHelp => ViewHandler::open_shortcut_help(hwnd),
+                Kind::About => ViewHandler::open_about(hwnd),
+                Kind::NotificationHistory => open_notification_history(hwnd, state_ptr),
+                Kind::TagManage => TagController::open_manage(hwnd),
+                Kind::GoTo => KeyboardHandler::open_goto(hwnd),
+                Kind::SmbConnect {
+                    server,
+                    share,
+                    navigate_to,
+                } => NetworkHandler::open_smb_connect(
+                    hwnd,
+                    server.as_deref(),
+                    share.as_deref(),
+                    navigate_to.as_deref(),
+                ),
+                Kind::SmbConnections => NetworkHandler::open_smb_connections(hwnd),
+                Kind::SftpConnect { host, port, user } => {
+                    NetworkHandler::open_sftp_connect(hwnd, host.as_deref(), port, user.as_deref())
+                }
+                Kind::FtpConnect {
+                    host,
+                    port,
+                    user,
+                    secure,
+                } => NetworkHandler::open_ftp_connect(
+                    hwnd,
+                    host.as_deref(),
+                    port,
+                    user.as_deref(),
+                    secure,
+                ),
+                Kind::WebDavConnect {
+                    host,
+                    port,
+                    path,
+                    user,
+                    secure,
+                } => NetworkHandler::open_webdav_connect(
+                    hwnd,
+                    host.as_deref(),
+                    port,
+                    path.as_deref(),
+                    user.as_deref(),
+                    secure,
+                ),
+                Kind::S3Connect {
+                    host,
+                    port,
+                    path,
+                    access_key_id,
+                    secure,
+                } => NetworkHandler::open_s3_connect(
+                    hwnd,
+                    host.as_deref(),
+                    port,
+                    path.as_deref(),
+                    access_key_id.as_deref(),
+                    secure,
+                ),
+                Kind::ConnectionsManage => NetworkHandler::open_connections_manage(hwnd),
+                Kind::CloudManage => NetworkHandler::open_cloud_manage(hwnd),
+                Kind::SharepointSite => TreeController::open_sharepoint_site(hwnd),
+                Kind::TransferReport { pending, report } => {
+                    TransferReportController::open_report(hwnd, *pending, *report)
+                }
+                Kind::AttributeChange { active_fs, items } => {
+                    FilePropertiesController::open_attribute_change(hwnd, active_fs, items)
+                }
+                Kind::TimestampChange {
+                    active_fs,
+                    items,
+                    focused,
+                } => {
+                    FilePropertiesController::open_timestamp_change(hwnd, active_fs, items, focused)
+                }
+            }
+        }
     }
 
     /// 通知履歴の一覧を開く（#1411）。

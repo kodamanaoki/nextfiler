@@ -318,8 +318,18 @@ wnd_proc()
 > **門番**: `tests/self_send_reentrancy_test.rs` が、`WM_COMMAND` / `WM_SIZE` を同期送信する関数から
 > **呼び出しを遡った推移閉包**に `WindowState` を借用で受け取る関数が無いことを走査で固定している。
 > 1 段だけの検査では、`HWND` しか取らないヘルパー越しに送る形（上の 2 つがまさにそれ）を
-> 判別できない。同じ族の別種（ポップアップのモーダルループ, #1725）は
-> `tests/popup_state_borrow_test.rs` が見張っており、走査器は `tests/common/fn_scan.rs` で共有する。
+> 判別できない。同じ族が 3 本あり、走査器は `tests/common/fn_scan.rs` で共有する
+> （違うのは起点の作り方だけで、そこから先は `state_borrowers_reaching` に集めてある）:
+>
+> | 検査 | 再入させるもの |
+> | --- | --- |
+> | `tests/self_send_reentrancy_test.rs` | 自窓への同期 `SendMessageW`（#1896） |
+> | `tests/popup_state_borrow_test.rs` | ポップアップのモーダルループ（#1725） |
+> | `tests/modal_dialog_borrow_test.rs` | ダイアログの `DialogHelper::run_modal_loop`（#1940） |
+>
+> 走査器そのものの穴は「少なく拾う側」へ倒れて**赤くならない形で緩む**ので、変異で試した結果を
+> 各検査に固定してある（完全修飾パスの解決・`dispatch_commands!` の腕・スレッド境界）。
+> `DialogService` 越しに開くダイアログはまだ 3 本目の対象外（#1942）。
 
 ---
 

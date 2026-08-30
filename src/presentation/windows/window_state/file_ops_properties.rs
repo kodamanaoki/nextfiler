@@ -18,6 +18,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
+/// モーダルダイアログの要求を投函する（#1940）。
+///
+/// この controller の入口はどれも `&mut WindowState` を握っているので、そこで開いてはいけない。
+fn post_modal(
+    window: HWND,
+    kind: crate::presentation::windows::main_window::app_message::ModalDialogKind,
+) {
+    use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+    post_app_message(window, AppMessage::ShowModalDialog(kind));
+}
+
+use crate::presentation::windows::main_window::app_message::ModalDialogKind;
+
 pub struct FilePropertiesController;
 
 impl FilePropertiesController {
@@ -225,16 +238,53 @@ impl FilePropertiesController {
             LayoutController::restore_focus(state);
             return;
         }
+        // **ダイアログはここで開かず投函する**（#1940）。この関数は `&mut WindowState` を
+        // 握っており、`run_modal_loop` はその借用と重なる。対象（`items`）は押した時点で
+        // 確定させるので、そのまま連れていく。開くのは [`Self::open_attribute_change`]。
+        post_modal(
+            window,
+            ModalDialogKind::AttributeChange { active_fs, items },
+        );
+    }
 
+    /// 属性変更ダイアログを開く（[`ModalDialogKind::AttributeChange`] の配送先, #1940）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——フォントだけを**値で**取る（対象は投函元が確定させている）。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、ジョブ投入と Undo 記録へ進む。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_attribute_change(
+        window: HWND,
+        active_fs: Arc<dyn FileSystem>,
+        items: Vec<FileItem>,
+    ) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
         let target_label = if items.len() == 1 {
             items[0].name.clone()
         } else {
             crate::fl!("dialog-attr-target-multiple", count = items.len())
         };
-        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
+        let Some(h_font) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
+        else {
+            return;
+        };
 
+        // 区間 2。
         let dialog = PropertyDialog::new(window);
-        let Ok(Some(change)) = dialog.show(&target_label, h_font) else {
+        let result = dialog.show(&target_label, h_font);
+
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Ok(Some(change)) = result else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -427,11 +477,54 @@ impl FilePropertiesController {
             return;
         }
 
-        let initial = Self::prefill_timestamps(&active_fs, focused.as_ref(), support);
-        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
+        // **ダイアログはここで開かず投函する**（#1940、属性変更と同じ理由）。
+        post_modal(
+            window,
+            ModalDialogKind::TimestampChange {
+                active_fs,
+                items,
+                focused,
+            },
+        );
+    }
 
+    /// 日時変更ダイアログを開く（[`ModalDialogKind::TimestampChange`] の配送先, #1940）。
+    ///
+    /// 能力判定と対象の確定は投函元（[`Self::apply_timestamp_change`]）が済ませているので、
+    /// ここは「初期値を組む → 開く → 投入する」の 3 区間だけを持つ。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_timestamp_change(
+        window: HWND,
+        active_fs: Arc<dyn FileSystem>,
+        items: Vec<FileItem>,
+        focused: Option<FileItem>,
+    ) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        let support = active_fs
+            .as_writable()
+            .map(|w| w.timestamp_change_support())
+            .unwrap_or(TimestampSupport::None);
+        // 区間 1。
+        let initial = Self::prefill_timestamps(&active_fs, focused.as_ref(), support);
+        let Some(h_font) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
+        else {
+            return;
+        };
+
+        // 区間 2。
         let dialog = TimestampDialog::new(window);
-        let Ok(Some(spec)) = dialog.show(initial, support, h_font) else {
+        let result = dialog.show(initial, support, h_font);
+
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let Ok(Some(spec)) = result else {
             LayoutController::restore_focus(state);
             return;
         };
