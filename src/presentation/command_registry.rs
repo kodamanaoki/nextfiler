@@ -1140,6 +1140,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: needs_items,
         checked: None,
     },
+    // 名前付きプリセット（#1487）。登録が 0 件でもハンドラーがトーストで知らせるため、
+    // 有効条件は他のマーク系と同じ `needs_items` に揃える。
+    Command {
+        id: menu::IDM_MARK_PATTERN_PRESET,
+        name: "mark-pattern-preset",
+        name_key: "cmd-mark-pattern-preset",
+        menu_key: Some("menu-mark-pattern-preset"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["preset"],
+        in_palette: true,
+        scope: Scope::List,
+        category: Category::Selection,
+        enabled: needs_items,
+        checked: None,
+    },
     Command {
         id: menu::IDM_MARK_PATTERN_TOGGLE,
         name: "mark-pattern-toggle",

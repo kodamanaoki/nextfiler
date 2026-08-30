@@ -55,7 +55,14 @@ use crate::application::batch_rename::{
 };
 use crate::domain::FileSystem;
 use crate::domain::config::BatchRenamePresetConfig;
+// 名前付き登録一覧の作法（空名は登録しない・同名は上書き・並び順は保存順）は
+// `domain::named_presets` が持つ（#1487 でパターンマークのプリセットが 2 つ目の利用者に
+// なった時点で抽出した）。ここでは呼び名だけを合わせる。
 use crate::domain::file_system::NameEquivalence;
+use crate::domain::named_presets::{
+    button_states as preset_button_states, find as find_preset,
+    normalize_name as normalize_preset_name, sanitize as sanitize_presets, upsert as upsert_preset,
+};
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::{
@@ -646,58 +653,6 @@ const ALL_PAD_TARGETS: [NumberTarget; 4] = [
     NumberTarget::Last,
     NumberTarget::Nth(1),
 ];
-
-/// プリセット名を正規化する。前後の空白を落とすだけで、**大文字小文字は区別する**
-/// （利用者が付けた表示名なので、`Photos` と `photos` を同じ名前とは決めない）。
-fn normalize_preset_name(raw: &str) -> String {
-    raw.trim().to_string()
-}
-
-/// 名前が完全一致する登録の位置。
-fn find_preset(presets: &[BatchRenamePresetConfig], name: &str) -> Option<usize> {
-    presets.iter().position(|p| p.name.as_deref() == Some(name))
-}
-
-/// 設定から読んだ一覧を、ドロップダウンに出せる形へ整える。
-///
-/// 名前の無い（または空白だけの）登録は落とす——選べない項目になるため。同名が複数ある
-/// 設定（手で書けば作れる）は先勝ちで 1 件に畳む——同じ名前が 2 行並ぶと、消したつもりの
-/// 登録が残る。**整えた結果を設定へ書き戻すのは、利用者が保存・削除したときだけ**で、
-/// ダイアログを開いただけでは原本に触らない。
-fn sanitize_presets(presets: Vec<BatchRenamePresetConfig>) -> Vec<BatchRenamePresetConfig> {
-    let mut out: Vec<BatchRenamePresetConfig> = Vec::new();
-    for mut p in presets {
-        let name = normalize_preset_name(p.name.as_deref().unwrap_or(""));
-        if name.is_empty() || find_preset(&out, &name).is_some() {
-            continue;
-        }
-        p.name = Some(name);
-        out.push(p);
-    }
-    out
-}
-
-/// 名前の欄の内容から「保存」「削除」を押せるかを決める。戻り値は `(保存, 削除)`。
-///
-/// 保存は名前が要る——空欄で登録すると、一覧に出せない（＝二度と呼び出せない）ものが増える。
-/// 削除は**その名前の登録が実在するときだけ**——打ちかけの名前で押せてしまうと、何が消えるのか
-/// 押す前に分からない。
-///
-/// HWND を持たないのは、この 2 つが docs に書いた仕様そのものだからである。コントロールの
-/// 有効/無効として直に書くと、述語が反転しても実機を触るまで誰も気づかない。
-fn preset_button_states(presets: &[BatchRenamePresetConfig], raw_name: &str) -> (bool, bool) {
-    let name = normalize_preset_name(raw_name);
-    (!name.is_empty(), find_preset(presets, &name).is_some())
-}
-
-/// プリセットを登録する。同名があれば**その位置のまま**中身だけ差し替える
-/// （並び順＝保存順なので、上書きで末尾へ飛ばさない）。
-fn upsert_preset(presets: &mut Vec<BatchRenamePresetConfig>, preset: BatchRenamePresetConfig) {
-    match preset.name.as_deref().and_then(|n| find_preset(presets, n)) {
-        Some(i) => presets[i] = preset,
-        None => presets.push(preset),
-    }
-}
 
 impl RuleInputs {
     /// 現在の入力一式を、設定へ書ける形（[`BatchRenamePresetConfig`]）にする。
@@ -2201,14 +2156,6 @@ mod tests {
             .collect()
     }
 
-    /// 名前だけを持つプリセット（一覧の並び・同名判定を見るテスト用）。
-    fn preset_named(name: &str) -> BatchRenamePresetConfig {
-        BatchRenamePresetConfig {
-            name: Some(name.to_string()),
-            ..BatchRenamePresetConfig::default()
-        }
-    }
-
     /// 状態表示は全バリアントを網羅し、未対応で空文字になる列を作らない。
     #[test]
     fn status_text_covers_all_variants() {
@@ -2853,81 +2800,9 @@ mod tests {
         assert_eq!(restored.pad_target, NumberTarget::Nth(1));
     }
 
-    /// 「保存」「削除」を押せる条件（docs が仕様として書いた 2 点）。
-    ///
-    /// 述語をコントロールの有効/無効として直に書くと、反転しても実機を触るまで誰も
-    /// 気づかない——`preset_button_states` へ切り出してあるのはここで測るためである。
-    #[test]
-    fn preset_button_states_follow_the_typed_name() {
-        let presets = vec![preset_named("photos"), preset_named("docs")];
-        // 空欄・空白だけ: どちらも押せない（空名の登録は呼び出せないものになる）。
-        for empty in ["", "   ", "\t"] {
-            assert_eq!(
-                preset_button_states(&presets, empty),
-                (false, false),
-                "{empty:?}"
-            );
-        }
-        // 打ちかけの名前: 保存はできるが、消すものが無いので削除は押せない。
-        assert_eq!(preset_button_states(&presets, "pho"), (true, false));
-        // 実在する名前: どちらも押せる。前後の空白は無視する。
-        assert_eq!(preset_button_states(&presets, "photos"), (true, true));
-        assert_eq!(preset_button_states(&presets, "  photos "), (true, true));
-        // 大文字小文字は別の名前（保存はできるが、その名前の登録は無いので削除は不可）。
-        assert_eq!(preset_button_states(&presets, "Photos"), (true, false));
-        // 登録 0 件なら、名前を打っても削除は押せない。
-        assert_eq!(preset_button_states(&[], "photos"), (true, false));
-    }
-
-    /// 名前は前後の空白だけ落とす。大文字小文字は別の名前として扱う。
-    #[test]
-    fn preset_names_trim_but_keep_case() {
-        assert_eq!(normalize_preset_name("  photos \t"), "photos");
-        assert_eq!(normalize_preset_name("   "), "");
-        let presets = vec![preset_named("Photos")];
-        assert_eq!(find_preset(&presets, "Photos"), Some(0));
-        assert_eq!(find_preset(&presets, "photos"), None);
-    }
-
-    /// 設定から読んだ一覧は、名前の無いものを落とし、同名を先勝ちで 1 件に畳む。
-    #[test]
-    fn sanitize_presets_drops_nameless_and_duplicates() {
-        let nameless = BatchRenamePresetConfig::default();
-        let blank = BatchRenamePresetConfig {
-            name: Some("   ".to_string()),
-            ..BatchRenamePresetConfig::default()
-        };
-        let mut second_a = preset_named("a");
-        second_a.search = Some("後から来たほう".to_string());
-        let padded = BatchRenamePresetConfig {
-            name: Some("  b  ".to_string()),
-            ..BatchRenamePresetConfig::default()
-        };
-
-        let out = sanitize_presets(vec![preset_named("a"), nameless, blank, second_a, padded]);
-
-        let names: Vec<&str> = out.iter().filter_map(|p| p.name.as_deref()).collect();
-        assert_eq!(names, vec!["a", "b"], "名前は保存順・空白は落として畳む");
-        // 先勝ち＝最初の "a" が残る。
-        assert_eq!(out[0].search, None);
-    }
-
-    /// 同名の保存は**その位置のまま**中身だけ差し替える（並び順＝保存順を崩さない）。
-    #[test]
-    fn upsert_preset_replaces_in_place() {
-        let mut presets = vec![preset_named("a"), preset_named("b"), preset_named("c")];
-        let mut updated = preset_named("b");
-        updated.search = Some("new".to_string());
-        upsert_preset(&mut presets, updated);
-
-        let names: Vec<&str> = presets.iter().filter_map(|p| p.name.as_deref()).collect();
-        assert_eq!(names, vec!["a", "b", "c"], "上書きで末尾へ飛ばさない");
-        assert_eq!(presets[1].search.as_deref(), Some("new"));
-
-        upsert_preset(&mut presets, preset_named("d"));
-        assert_eq!(presets.len(), 4);
-        assert_eq!(presets[3].name.as_deref(), Some("d"));
-    }
+    // 名前付き登録一覧の作法そのもの（名前の正規化・空名の除外・同名の畳み込み・上書きの
+    // 位置・「保存」「削除」を押せる条件）は `domain::named_presets` の単体テストが持つ
+    // （#1487 で抽出）。ここではダイアログ固有の配線だけを見る。
 
     /// 「拡張子も対象にする」は連番のときだけ文言が変わる（拡張子が消えるため）。
     #[test]

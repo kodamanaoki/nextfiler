@@ -19,6 +19,7 @@ pub mod item_model;
 pub mod job_manager;
 pub mod jump_list;
 pub mod launch_rules;
+pub mod mark_pattern;
 pub mod migemo;
 pub mod name_matcher;
 pub mod name_sort;

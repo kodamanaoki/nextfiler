@@ -321,6 +321,9 @@ define_menu_ids! {
     /// そうでなければ付与。パターン未確定なら no-op。既定キーは持たない——#1525 で `End` を
     /// 手放し、ItemListView 既定の末尾移動へ戻した（メニューとコマンドパレットから起動する）。
     IDM_MARK_PATTERN_TOGGLE;
+    /// 名前付きプリセットのポップアップから選んでマークする（#1487）。登録は設定ダイアログの
+    /// 「一般 > パターンマーク」。既定キーは持たない（メニューとコマンドパレットから起動する）。
+    IDM_MARK_PATTERN_PRESET;
     /// `L`: 移動先ダイアログ（Goto）を開く。
     IDM_NAV_GOTO;
     /// `\`（BACKSLASH）: カレントドライブのルートへ移動。
@@ -734,6 +737,31 @@ pub fn open_with_cmd_index(id: usize) -> Option<usize> {
 /// 帯に載せられる開くアプリ候補の最大件数（#1919）。
 pub const OPEN_WITH_CMD_CAPACITY: usize = OPEN_WITH_CMD_LAST - OPEN_WITH_CMD_FIRST + 1;
 
+/// パターンマークのプリセット選択帯の先頭（#1487）。
+///
+/// `[[mark_pattern_presets]]` に登録したパターンを名前で呼び出すポップアップに使う。件数も
+/// 並びも設定で変わるため固定 id を振れない。
+///
+/// **この帯の id は `WM_COMMAND` へ流さない。** 理由は [`OPEN_WITH_CMD_FIRST`] と同一
+/// ——候補は活性化した瞬間に確定させてポップアップへ持ち回り（`PopupRequest` の `data`）、
+/// 選択の解決は閉じた直後のその場で終わらせる。id だけを投げると受信側は設定を読み直す
+/// しかなく、開いている隙に設定が変わっていれば**選んだのと違うパターンでマークが走る**。
+pub const MARK_PRESET_CMD_FIRST: usize = 0x7100;
+/// パターンマークのプリセット選択帯の末尾（64 枠）。**あふw の 32 件より広く取ってある**
+/// ——出典の上限に合わせる理由が無く、他の帯と同じ広さにしておけば帯の管理が 1 種類で済む。
+/// 溢れた分は載せず、省略した件数をポップアップに明示する。
+pub const MARK_PRESET_CMD_LAST: usize = MARK_PRESET_CMD_FIRST + 0x3F;
+
+/// コマンド id がパターンマークのプリセット帯に属するなら、その index を返す（#1487）。
+pub fn mark_preset_cmd_index(id: usize) -> Option<usize> {
+    (MARK_PRESET_CMD_FIRST..=MARK_PRESET_CMD_LAST)
+        .contains(&id)
+        .then(|| id - MARK_PRESET_CMD_FIRST)
+}
+
+/// 帯に載せられるプリセットの最大件数（#1487）。
+pub const MARK_PRESET_CMD_CAPACITY: usize = MARK_PRESET_CMD_LAST - MARK_PRESET_CMD_FIRST + 1;
+
 /// メニューバー 1 項目のレイアウト要素。ラベルはコマンド id からレジストリ
 /// （[`command_registry`](crate::presentation::command_registry)）の `menu_key` を引く。
 pub enum MenuNode {
@@ -854,6 +882,7 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Separator,
             MenuNode::Item(IDM_EDIT_SELECT_ALL),
             MenuNode::Item(IDM_MARK_PATTERN),
+            MenuNode::Item(IDM_MARK_PATTERN_PRESET),
             MenuNode::Item(IDM_MARK_PATTERN_TOGGLE),
             MenuNode::Item(IDM_MARK_INVERT),
             MenuNode::Item(IDM_COMPARE_MARK),
@@ -1121,6 +1150,11 @@ mod tests {
                 ARCHIVE_ENCODING_CMD_LAST,
             ),
             ("開くアプリ選択帯", OPEN_WITH_CMD_FIRST, OPEN_WITH_CMD_LAST),
+            (
+                "パターンマークのプリセット帯",
+                MARK_PRESET_CMD_FIRST,
+                MARK_PRESET_CMD_LAST,
+            ),
         ];
 
         for &(band, first, last) in &bands {

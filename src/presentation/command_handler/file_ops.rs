@@ -293,6 +293,27 @@ dispatch_commands! {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::activate_mark(state, window);
     }
+    // 名前付きプリセット（#1487）。候補は**ここで確定して**投函する——受信側で設定を引き直すと、
+    // ポップアップを開いている隙に設定が変わったときに選んだのと違うパターンでマークが走る
+    // （#1440 / #1358 と同じ壊れ方）。登録が 0 件なら開かずに知らせる（空のポップアップは
+    // 「壊れている」と読まれる）。
+    menu::IDM_MARK_PATTERN_PRESET => {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        use crate::presentation::windows::window_state::OmnibarController;
+        use crate::presentation::windows::window_state::mark_preset_menu::MarkPresetRequest;
+
+        let presets = OmnibarController::resolve_mark_presets(state);
+        if presets.is_empty() {
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::info(crate::fl!("toast-mark-preset-none")));
+            }
+        } else {
+            post_app_message(window, AppMessage::ShowMarkPresetMenu(MarkPresetRequest { presets }));
+        }
+    }
     menu::IDM_MARK_PATTERN_TOGGLE => {
         use crate::presentation::windows::window_state::OmnibarController;
         OmnibarController::toggle_mark_with_last_pattern(state);

@@ -547,6 +547,9 @@ pub unsafe fn handle(
             AppMessage::ShowNotificationHistory => unsafe {
                 open_notification_history(hwnd, state_ptr);
             },
+            AppMessage::ShowMarkPresetMenu(request) => unsafe {
+                crate::presentation::windows::window_state::mark_preset_menu::open(hwnd, request);
+            },
 
             // --- パンくず（#676）---
             AppMessage::BreadcrumbSegmentClicked { segment_index } => {

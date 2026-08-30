@@ -95,9 +95,19 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートは編集モードのみ（フィルター/コマンド/検索中は対象外）。
-            // パンくずモードでは COMBOBOX 自体が隠れているため通知が来ない（#676）。
-            if code == CBN_SELCHANGE && !filter_mode && !command_mode && !search_mode {
+            // 履歴選択によるナビゲートは編集モードのみ（フィルター/コマンド/検索/マーク中は
+            // 対象外）。パンくずモードでは COMBOBOX 自体が隠れているため通知が来ない（#676）。
+            //
+            // **除外を並べるのではなく、許す姿を書く**（#1487）。モードを足すたびにここへ
+            // `!xxx_mode` を書き足す形だと、書き忘れた新モードのドロップダウンが「選んだら
+            // どこかへ移動する」帯になる——マークモードは、キーでは開けないものの帯には
+            // 履歴が載ったままで、実際にその状態で残っていた。
+            if code == CBN_SELCHANGE
+                && matches!(
+                    state.ui.ui_components.omnibar_mode,
+                    OmnibarMode::Edit | OmnibarMode::Breadcrumb
+                )
+            {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {

@@ -10,7 +10,7 @@
 
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::ItemModel;
-use crate::application::name_matcher::NameMatcher;
+use crate::application::mark_pattern::{MarkAction, MarkPatternSpec};
 use crate::presentation::itemviews::selection_manager::{
     ItemChanges, SelectionManager, SelectionSnapshot,
 };
@@ -314,18 +314,26 @@ impl ItemListController {
         sel.toggle_check(index);
     }
 
-    /// パターン一括マーク（#860、`G` の確定）。該当行を**必ずチェックする**。
+    /// パターン一括マーク（#860、`G` の確定）。該当行のチェックを `spec` の動作どおりに動かす。
     ///
-    /// 既存のチェックは保持したまま該当分を足す（`*.txt` に続けて `*.bak` と打てば両方が
-    /// マークされる）。既に全部マークされていれば何も変わらない。解除は
-    /// [`on_toggle_mark_by_pattern`](Self::on_toggle_mark_by_pattern) が担う。
+    /// 既定（スイッチ無し）は**必ずチェックする**で、既存のチェックは保持したまま該当分を足す
+    /// （`*.txt` に続けて `*.bak` と打てば両方がマークされる）。`-U` は該当行のチェックを外し、
+    /// `-!` は該当行を**行ごとに反転**する（#1487）。
+    ///
+    /// `-!` の反転は [`on_toggle_mark_by_pattern`](Self::on_toggle_mark_by_pattern) の**集合**
+    /// トグルとは別物である。あちらは「該当行が全部チェック済みなら解除、そうでなければ付与」で、
+    /// 該当行のチェック状態を揃える方向へ動く。
     pub fn on_mark_by_pattern(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
-        matcher: &NameMatcher,
+        spec: &MarkPatternSpec,
     ) {
-        for index in matched_indices(sel, model, matcher) {
-            sel.set_checked(index, true);
+        for index in matched_indices(sel, model, spec) {
+            match spec.action() {
+                MarkAction::Mark => sel.set_checked(index, true),
+                MarkAction::Unmark => sel.set_checked(index, false),
+                MarkAction::Invert => sel.toggle_check(index),
+            }
         }
     }
 
@@ -336,12 +344,17 @@ impl ItemListController {
     /// あれば全解除」なのと判定が逆なのは意図的で、こちらは該当行が部分的にチェック済みの
     /// 状態では**不足分を埋める側**へ倒す（直前に付けたマークの取り消しが主用途で、
     /// 手作業で外した 1 行のせいで全部消える方が驚きが大きいため）。
+    ///
+    /// **`spec` の動作スイッチ（`-U` / `-!`）は見ない**（#1487）。このコマンドの意味は「直前の
+    /// パターンで付けたマークを畳む / 戻す」で、動作はコマンドの側が決めている——`-U` を含む
+    /// 入力を確定したあとにこれを押したとき「解除の解除」が何を指すかは決められない。対象の
+    /// 絞り込み（`-D` / `-F` と照合器）だけを引き継ぐ。
     pub fn on_toggle_mark_by_pattern(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
-        matcher: &NameMatcher,
+        spec: &MarkPatternSpec,
     ) {
-        let matched = matched_indices(sel, model, matcher);
+        let matched = matched_indices(sel, model, spec);
         if matched.is_empty() {
             return;
         }
@@ -430,21 +443,24 @@ impl ItemListController {
     }
 }
 
-/// `matcher` に該当する行（`..` を除く）の表示順インデックス（#860）。
+/// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487）。
 ///
 /// 照合対象は**表示中の行だけ**（即時フィルターで隠れている行は該当しない）。見えていない行が
 /// マークされると、その後のファイル操作の対象が画面から読み取れなくなるため。
+///
+/// 名前は**小文字化せずそのまま渡す**（#1487）。小文字化が要る照合器は
+/// [`MarkPatternSpec::matches`] の内側で行う——ここで先に潰すと正規表現が大文字を見られない。
 fn matched_indices(
     sel: &SelectionManager,
     model: &dyn ItemModel,
-    matcher: &NameMatcher,
+    spec: &MarkPatternSpec,
 ) -> Vec<usize> {
     (0..sel.count())
         .filter(|&index| !is_protected(model, index))
         .filter(|&index| {
             model
                 .data(index)
-                .is_some_and(|roles| matcher.matches(&roles.name.to_lowercase()))
+                .is_some_and(|roles| spec.matches(&roles.name, roles.is_dir))
         })
         .collect()
 }
@@ -502,28 +518,34 @@ mod tests {
         (sel, TestModel { count })
     }
 
-    /// `..` を先頭に、任意の名前を並べたモデル（パターン一括マーク #860 の照合用）。
+    /// `..` を先頭に、任意の名前と種別を並べたモデル（パターン一括マーク #860 / #1487 の照合用）。
     struct NamedModel {
-        names: Vec<String>,
+        rows: Vec<(String, bool)>,
     }
 
     impl NamedModel {
-        /// 表示順 0 に `..` を足したモデルを作る。
+        /// 表示順 0 に `..` を足したモデルを作る。名前だけを与えた行はすべてファイル扱い。
         fn new(names: &[&str]) -> Self {
-            let mut all = vec!["..".to_string()];
-            all.extend(names.iter().map(|n| n.to_string()));
-            Self { names: all }
+            Self::with_kinds(&names.iter().map(|n| (*n, false)).collect::<Vec<_>>())
+        }
+
+        /// 種別（`is_dir`）まで指定して作る（#1487 の `-D` / `-F`）。
+        fn with_kinds(rows: &[(&str, bool)]) -> Self {
+            let mut all = vec![("..".to_string(), true)];
+            all.extend(rows.iter().map(|(n, d)| ((*n).to_string(), *d)));
+            Self { rows: all }
         }
     }
 
     impl ItemModel for NamedModel {
         fn count(&self) -> usize {
-            self.names.len()
+            self.rows.len()
         }
         fn data(&self, index: usize) -> Option<ItemRoles> {
+            let (name, is_dir) = self.rows.get(index)?;
             Some(ItemRoles {
-                name: self.names.get(index)?.clone(),
-                is_dir: index == 0,
+                name: name.clone(),
+                is_dir: *is_dir,
                 ..Default::default()
             })
         }
@@ -538,14 +560,22 @@ mod tests {
     }
 
     fn setup_named(names: &[&str]) -> (SelectionManager, NamedModel) {
-        let model = NamedModel::new(names);
+        with_model(NamedModel::new(names))
+    }
+
+    /// 種別まで指定した一覧で始める（#1487）。
+    fn setup_kinds(rows: &[(&str, bool)]) -> (SelectionManager, NamedModel) {
+        with_model(NamedModel::with_kinds(rows))
+    }
+
+    fn with_model(model: NamedModel) -> (SelectionManager, NamedModel) {
         let mut sel = SelectionManager::new();
         sel.set_count(model.count());
         (sel, model)
     }
 
-    fn matcher(pattern: &str) -> NameMatcher {
-        NameMatcher::parse(pattern).expect("空でないパターン")
+    fn matcher(pattern: &str) -> MarkPatternSpec {
+        MarkPatternSpec::parse(pattern).expect("空でないパターン")
     }
 
     #[test]
@@ -888,6 +918,79 @@ mod tests {
         sel.set_checked(1, true);
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("*.zzz"));
         assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    // ─── スイッチ（#1487） ─────────────────────────────────────────────────
+
+    #[test]
+    fn the_kind_switch_limits_which_rows_are_touched() {
+        // 0: ".." / 1: docs(dir) / 2: a.txt / 3: img(dir)
+        let rows = &[("docs", true), ("a.txt", false), ("img", true)];
+        let (mut sel, m) = setup_kinds(rows);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-D *"));
+        assert_eq!(sel.checked_indices(), vec![1, 3]);
+
+        let (mut sel, m) = setup_kinds(rows);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-F *"));
+        assert_eq!(sel.checked_indices(), vec![2]);
+    }
+
+    #[test]
+    fn the_unmark_switch_only_clears_the_matches() {
+        let (mut sel, m) = setup_named(&["a.txt", "b.txt", "c.bak"]);
+        ItemListController::on_select_all(&mut sel, &m, true);
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-U *.txt"));
+        // 該当分だけが外れ、無関係な c.bak は残る。
+        assert_eq!(sel.checked_indices(), vec![3]);
+    }
+
+    #[test]
+    fn the_invert_switch_flips_each_matching_row_on_its_own() {
+        // 半分マーク済みの状態に当てると、付いていた分と付いていなかった分が入れ替わる。
+        // 集合トグル（`on_toggle_mark_by_pattern`）はここで「不足分を埋める」側へ倒すので、
+        // この 2 つは同じ入力に対して別の結果になる。
+        let (mut sel, m) = setup_named(&["a.txt", "b.txt", "c.bak"]);
+        sel.set_checked(1, true);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-! *.txt"));
+        assert_eq!(sel.checked_indices(), vec![2]);
+
+        let (mut sel, m) = setup_named(&["a.txt", "b.txt", "c.bak"]);
+        sel.set_checked(1, true);
+        ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
+    }
+
+    #[test]
+    fn no_switch_can_reach_the_parent_dir() {
+        // `..` はフォルダーなので `-D` の対象に見えるが、チェック対象からは常に外れる。
+        let (mut sel, m) = setup_kinds(&[("docs", true)]);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-D *"));
+        assert_eq!(sel.checked_indices(), vec![1]);
+        // 反転でも解除でも同じ（`..` は一度もマークされないので外しようもない）。
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-! *"));
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn a_regex_pattern_marks_by_the_untouched_name() {
+        // 小文字化済みの名前で照合していたら `(?-i)` の区別が作れない（#1487）。
+        let (mut sel, m) = setup_named(&["IMG_0001.jpg", "img_0002.jpg", "notes.txt"]);
+        ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("m/(?-i)^IMG_/"));
+        assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    #[test]
+    fn the_last_pattern_toggle_ignores_the_action_switch_but_keeps_the_target() {
+        // 動作（付与 / 解除 / 反転）はコマンドの側が決めるが、対象の絞り込みは引き継ぐ。
+        let rows = &[("docs", true), ("a.txt", false)];
+        let (mut sel, m) = setup_kinds(rows);
+        // `-U` を含む入力でも、トグルは「該当が全部マーク済みでなければ付与」で動く。
+        ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("-D -U *"));
+        assert_eq!(sel.checked_indices(), vec![1], "`-D` の絞り込みは効く");
+        // 該当が全部マーク済みになったので、次は解除。
+        ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("-D -U *"));
+        assert!(!sel.has_any_checked());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
+use crate::domain::named_presets::NamedPreset;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -353,6 +354,13 @@ pub struct AppConfig {
     /// 設定ダイアログには出さず、一括リネームダイアログで保存・削除したときだけ更新される。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_rename_presets: Option<Vec<BatchRenamePresetConfig>>,
+    /// パターンマークの名前付きプリセット（#1487）。`[[mark_pattern_presets]]` の配列で、
+    /// **並び順が「プリセットでマーク」のポップアップの並び順**。
+    ///
+    /// セクションごと無い旧 config は「登録 0 件」として扱う（ドロップダウンが空になるだけ）。
+    /// 設定ダイアログの「パターンマーク」で保存・削除したときだけ更新される。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_pattern_presets: Option<Vec<MarkPatternPresetConfig>>,
     /// 起動時の更新チェック（#803）。セクションごと無い旧 config は既定（有効・未チェック）
     /// として扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1659,11 +1667,12 @@ impl EditorMultiple {
 /// 既定へのフォールバックは、この値を実際に使う一括リネームダイアログ側が持つ——どの綴りが
 /// 有効かはダイアログの選択肢そのものなので、domain 側は文字列を預かるだけにする。
 ///
-/// なお **#1487（パターンマークのプリセット）・#1451（保存可能フィルター）とは器を共有しない。**
+/// なお **[`MarkPatternPresetConfig`]（#1487）・#1451（保存可能フィルター）とは器を共有しない。**
 /// 3 者に共通するのは「名前」だけで、中身（この構造体 / パターン文字列＋スイッチ / 検索条件式）
 /// は互いに無関係である。1 つの配列へ混ぜると片方のスキーマ変更が他方の読み込みを巻き込む
 /// （上記 #1446 の面が広がる）。名前付き一覧の作法（空名は登録しない・同名は上書き・
-/// 並び順は保存順）だけは 3 者で揃うので、2 つ目の要求が来た時点でその作法を抽出する。
+/// 並び順は保存順）だけは 3 者で揃うので、2 つ目の要求（#1487）が来た時点で
+/// [`named_presets`](crate::domain::named_presets) へ抽出した。
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct BatchRenamePresetConfig {
@@ -1718,6 +1727,53 @@ pub struct BatchRenamePresetConfig {
     /// 大文字小文字変換の種類（`"upper"` / `"lower"` / `"title"`）。未設定・未知は `"upper"` 扱い。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_mode: Option<String>,
+}
+
+impl NamedPreset for BatchRenamePresetConfig {
+    fn preset_name(&self) -> &str {
+        self.name.as_deref().unwrap_or_default()
+    }
+    fn set_preset_name(&mut self, name: String) {
+        self.name = Some(name);
+    }
+}
+
+/// パターンマークの名前付きプリセット 1 件（#1487）。`[[mark_pattern_presets]]` の 1 要素。
+///
+/// 中身は `G` の入力欄へ打つのと同じ**生の 1 行**（スイッチ込み）。解析結果を分解して持たない
+/// のは、書式を足したときに config 側のスキーマを追いかけずに済むからで、書き方の妥当性は
+/// 呼び出したときに [`MarkPatternSpec`] が判定する——**設定に書けること**と**実行できること**を
+/// 分けておけば、書式が読めない登録があっても一覧そのものは開ける。
+///
+/// 器を [`BatchRenamePresetConfig`] と共有しない理由はそちらの注記を参照。名前の扱い
+/// （空名は登録しない・同名は上書き・並び順は保存順）だけは
+/// [`named_presets`](crate::domain::named_presets) で共通化してある。
+///
+/// [`MarkPatternSpec`]: crate::application::mark_pattern::MarkPatternSpec
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct MarkPatternPresetConfig {
+    /// ポップアップに出す名前。空欄の登録は出さない（選べない項目になるため）。
+    pub name: Option<String>,
+    /// 適用するパターン 1 行（`-D *.txt` / `m/^img\d+/` など）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+impl MarkPatternPresetConfig {
+    /// 入力欄へ入れる 1 行（未設定は空文字）。
+    pub fn pattern(&self) -> &str {
+        self.pattern.as_deref().unwrap_or_default()
+    }
+}
+
+impl NamedPreset for MarkPatternPresetConfig {
+    fn preset_name(&self) -> &str {
+        self.name.as_deref().unwrap_or_default()
+    }
+    fn set_preset_name(&mut self, name: String) {
+        self.name = Some(name);
+    }
 }
 
 /// ユーザー定義外部コマンド 1 件の登録（#867）。`[[user_commands]]` の 1 要素。
@@ -2706,6 +2762,69 @@ show_tree_view = true
         assert_eq!(presets[0].operation, None);
         // 未知の綴りも文字列として素通しする（捨てるのも既定へ倒すのも読み替え側の仕事）。
         assert_eq!(presets[1].operation.as_deref(), Some("teleport"));
+        assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
+    }
+
+    /// パターンマークのプリセット（#1487）が TOML を往復する。
+    #[test]
+    fn test_mark_pattern_presets_roundtrip() {
+        let config = AppConfig {
+            mark_pattern_presets: Some(vec![
+                MarkPatternPresetConfig {
+                    name: Some("画像だけ".to_string()),
+                    pattern: Some("-F *.jpg;*.png".to_string()),
+                },
+                MarkPatternPresetConfig {
+                    name: Some("連番の写真".to_string()),
+                    pattern: Some(r"m/^img\d+\.jpg$/".to_string()),
+                },
+            ]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(
+            loaded.mark_pattern_presets, config.mark_pattern_presets,
+            "プリセットが TOML を往復しない"
+        );
+    }
+
+    /// 未設定は「登録 0 件」。パターンを欠く登録も**他のキーを巻き添えにせず**読める。
+    ///
+    /// 中身を解析結果へ分解せず生の 1 行で持っている理由そのものの検証（#1487）。書式が
+    /// 読めない登録が 1 つあっても、config の解析は落ちず一覧は開ける。
+    #[test]
+    fn test_mark_pattern_presets_tolerate_partial_and_unreadable_entries() {
+        assert_eq!(
+            AppConfig::default().mark_pattern_presets,
+            None,
+            "未設定は None（登録 0 件）"
+        );
+
+        let toml_str = r#"
+[[mark_pattern_presets]]
+name = "名前だけ"
+
+[[mark_pattern_presets]]
+name = "閉じていない正規表現"
+pattern = "m/^img"
+
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+"#;
+        let loaded: AppConfig = toml::from_str(toml_str).expect("書式が読めなくても解析できるべき");
+        let presets = loaded.mark_pattern_presets.expect("登録が読めるべき");
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name.as_deref(), Some("名前だけ"));
+        assert_eq!(presets[0].pattern(), "", "書かれていない項目は空文字");
+        // 実行できない書式も文字列として素通しする（読めるかを決めるのは実行時）。
+        assert_eq!(presets[1].pattern(), "m/^img");
         assert_eq!(loaded.window.width, 1024, "全体フォールバック禁止");
     }
 

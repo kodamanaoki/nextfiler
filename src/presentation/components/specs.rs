@@ -1,4 +1,5 @@
 use crate::application::item_model::{IconRef, ItemModel, SortRole};
+use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
@@ -391,12 +392,15 @@ pub trait ListViewOperation {
     /// 即時フィルター（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
     /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
     fn set_filter(&self, _query: Option<&str>) {}
-    /// パターン一括マーク（#860）。`pattern` に該当する表示中の行をまとめてチェックする
-    /// （既存のチェックは保持）。照合規則は即時フィルターと共通。既定 no-op。
-    fn mark_by_pattern(&self, _pattern: &str) {}
+    /// パターン一括マーク（#860 / #1487）。`spec` に該当する表示中の行のチェックを、`spec` の
+    /// 動作（付与 / 解除 / 反転）どおりに動かす。既定 no-op。
+    ///
+    /// 入力の解析は呼び出し側（Omnibar）が済ませてある——書式の誤りは利用者へ知らせる必要が
+    /// あり、それができるのは解析した場所だけだから。
+    fn mark_by_pattern(&self, _spec: &MarkPatternSpec) {}
     /// パターン一括マークのトグル（#860）。該当行が全てチェック済みなら解除、そうでなければ
-    /// 付与する。既定 no-op。
-    fn toggle_mark_by_pattern(&self, _pattern: &str) {}
+    /// 付与する。`spec` の動作スイッチは見ない（対象の絞り込みだけを使う）。既定 no-op。
+    fn toggle_mark_by_pattern(&self, _spec: &MarkPatternSpec) {}
     /// チェック反転（#860）。`..` を除く全行のチェックを各々反転する。既定 no-op。
     fn invert_checks(&self) {}
     /// フォルダー比較マーク（#861）。逆ペインの索引 `other` と突き合わせ、`criteria` に該当する

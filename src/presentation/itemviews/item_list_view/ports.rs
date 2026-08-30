@@ -258,11 +258,11 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_placeholder(&self, placeholder: ViewPlaceholder) {
         self.set_placeholder(placeholder);
     }
-    fn mark_by_pattern(&self, pattern: &str) {
-        self.mark_by_pattern(pattern);
+    fn mark_by_pattern(&self, spec: &MarkPatternSpec) {
+        self.mark_by_pattern(spec);
     }
-    fn toggle_mark_by_pattern(&self, pattern: &str) {
-        self.toggle_mark_by_pattern(pattern);
+    fn toggle_mark_by_pattern(&self, spec: &MarkPatternSpec) {
+        self.toggle_mark_by_pattern(spec);
     }
     fn invert_checks(&self) {
         self.invert_checks();
