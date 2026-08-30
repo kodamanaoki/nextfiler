@@ -158,15 +158,15 @@ impl TagCondition {
             // 確かめられないものは除外する（[`ItemFilter::unverifiable`] と同じ倒し方）。
             return false;
         };
-        // ルールの「場所」の限定は**所在**で判定する（#1455。同一性キーでは Google Drive /
-        // Box の祖先を辿れない）。ここも一覧のバッジと同じ導出を通す。
-        let location = crate::application::navigator::item_canonical_url(&self.listing, item)
-            .unwrap_or_else(|| key.clone());
+        // ルールの「場所」の限定は**祖先の証人**で判定する（#1455。同一性キーでは
+        // Google Drive / Box の祖先を辿れず、検索結果では所在も祖先を失う）。ここも一覧の
+        // バッジと同じ導出を通す。
+        let scope = crate::application::navigator::scope_witness(&self.listing, item);
         // 一覧のバッジと**同じ口**（ルール由来を含む, #1455）。別の口を通すと「バッジが
         // 出ているのに `tag:` で絞ると消える」という食い違いが起きる。
         let names: Vec<String> = self
             .store
-            .tags_for_item(&key, &location, item)
+            .tags_for_item(&key, scope.as_deref(), item)
             .into_iter()
             .map(|t| t.name.to_lowercase())
             .collect();

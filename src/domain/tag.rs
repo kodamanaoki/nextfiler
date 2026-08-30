@@ -148,16 +148,16 @@ pub trait TagStore: Send + Sync {
     /// 引数が 3 つあるのは、ルールが**同一性**と**所在**の両方を見るため:
     ///
     /// - `key` は付与表の同一性キー（`item_identity_key`）。手動付与を引くのはこちら。
-    /// - `location` は項目の**所在**（`item_canonical_url`）。ルールの「場所」の限定はこちらで
-    ///   判定する。Google Drive / Box では 2 つが**別物**で、同一性キーは項目自身の不透明 ID
-    ///   （`gdrive://abc123`）＝祖先を持たない。それで祖先判定をすると、場所を限定したルールが
-    ///   直下の項目にも子孫にも一致しない。所在のほうは祖先と表示名を連ねた形なので判定できる。
-    ///   階層パスの FS では 2 つは同じ値になる。
+    /// - `scope` はルールの「場所」の限定を判定する**祖先の証人**（`scope_witness`）。同一性
+    ///   キーで代用できないのは、Google Drive / Box のそれが項目自身の不透明 ID
+    ///   （`gdrive://abc123`）＝祖先を持たないためで、そちらで祖先を辿ると場所を限定した
+    ///   ルールが全件外れる。判定材料が無い場所では `None`——場所つきのルールだけが effect を
+    ///   失い、場所を持たないルールは通常どおり効く。
     /// - `item` は種別・更新日時の条件に要る。
     ///
     /// **既定実装は [`tags_for`](Self::tags_for) へ委譲する**ので、ルールを持たない実装
     /// （テストのスタブ）は何も書かなくてよい。
-    fn tags_for_item(&self, key: &str, _location: &str, _item: &FileItem) -> Vec<Tag> {
+    fn tags_for_item(&self, key: &str, _scope: Option<&str>, _item: &FileItem) -> Vec<Tag> {
         self.tags_for(key)
     }
 

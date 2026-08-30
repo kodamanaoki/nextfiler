@@ -32,7 +32,7 @@
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
-use crate::application::navigator::{item_canonical_url, item_identity_key};
+use crate::application::navigator::{item_identity_key, scope_witness};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
 use crate::domain::tag::{Tag, TagId, TagStore};
@@ -71,8 +71,9 @@ impl TagController {
     /// タグの件数ぶん呼び直すと選択数 × タグ数の導出になる（大きなフォルダーで全選択して
     /// 右クリックすると体感で止まる）。
     ///
-    /// キーだけでなく所在と項目そのものを持つのは、自動付与ルール（#1455）が場所の限定を
-    /// 所在で、種別・更新日時を項目で判定するため。キーだけではルールが配るタグを引けない。
+    /// キーだけでなく証人と項目そのものを持つのは、自動付与ルール（#1455）が場所の限定を
+    /// 祖先の証人で、種別・更新日時を項目で判定するため。キーだけではルールが配るタグを
+    /// 引けない。
     pub fn selected_targets(state: &WindowState) -> Vec<TagTarget> {
         let idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[idx];
@@ -82,12 +83,8 @@ impl TagController {
             if let Some(key) = item_identity_key(&current, &item)
                 && !targets.iter().any(|t| t.key == key)
             {
-                let location = item_canonical_url(&current, &item).unwrap_or_else(|| key.clone());
-                targets.push(TagTarget {
-                    key,
-                    location,
-                    item,
-                });
+                let scope = scope_witness(&current, &item);
+                targets.push(TagTarget { key, scope, item });
             }
         }
         targets
@@ -140,7 +137,7 @@ impl TagController {
         // いるのに、押すと「付ける側」へ倒れて何も変わらない（#1455）。
         let remove = targets.iter().all(|t| {
             store
-                .tags_for_item(&t.key, &t.location, &t.item)
+                .tags_for_item(&t.key, t.scope.as_deref(), &t.item)
                 .iter()
                 .any(|x| x.id == tag.id)
         });
@@ -578,7 +575,7 @@ fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> Tag
             continue;
         }
         let by_rule = store
-            .rule_ids_for_item(&target.location, &target.item)
+            .rule_ids_for_item(target.scope.as_deref(), &target.item)
             .contains(tag);
         if !manual && !by_rule {
             return TagMenuState {
@@ -602,11 +599,11 @@ fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> Tag
 pub struct TagTarget {
     /// 付与表と同じ同一性キー（正規 URL）。手動付与を引くのはこちら。
     pub key: String,
-    /// 項目の**所在**（`item_canonical_url`）。ルールの「場所」の限定はこちらで判定する
-    /// ——Google Drive / Box の同一性キーは祖先を持たない不透明 ID なので、そちらで祖先を
-    /// 辿ると場所を限定したルールが全件外れる。階層パスの FS では [`key`](Self::key) と
-    /// 同じ値になる。
-    pub location: String,
+    /// ルールの「場所」の限定を判定する**祖先の証人**（`scope_witness`）。Google Drive / Box
+    /// の同一性キーは祖先を持たない不透明 ID なので、そちらで祖先を辿ると場所を限定した
+    /// ルールが全件外れる。階層パスの FS では [`key`](Self::key) と同じ値になる。
+    /// 判定材料が無い場所では `None`。
+    pub scope: Option<String>,
     /// 行そのもの。
     pub item: FileItem,
 }
@@ -667,8 +664,8 @@ mod tests {
         let path = PathBuf::from(format!(r"C:\work\{name}"));
         let key = VirtualPath::Physical(path.clone()).to_canonical_url();
         TagTarget {
-            // 階層パスの FS では所在と同一性キーが同じ値になる。
-            location: key.clone(),
+            // 階層パスの FS では証人と同一性キーが同じ値になる。
+            scope: Some(key.clone()),
             key,
             item: FileItem::new(name.to_string(), path, FileType::File, 0, None, 0),
         }

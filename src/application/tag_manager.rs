@@ -185,10 +185,10 @@ impl TagManager {
     ///
     /// 表示順に整えず ID のまま返すのは、問いが「付いているか」の可否だけだから。
     ///
-    /// 受け取るのは同一性キーではなく項目の**所在**（`item_canonical_url`）。理由は
-    /// [`TagRuleSet::tags_for`](crate::application::tag_rule::TagRuleSet::tags_for) の doc。
-    pub fn rule_ids_for_item(&self, location: &str, item: &FileItem) -> Vec<TagId> {
-        self.rule_set().tags_for(location, item)
+    /// 受け取るのは同一性キーではなく場所の限定を判定する**祖先の証人**（`scope_witness`）。
+    /// 理由は [`TagRuleSet::tags_for`](crate::application::tag_rule::TagRuleSet::tags_for) の doc。
+    pub fn rule_ids_for_item(&self, scope: Option<&str>, item: &FileItem) -> Vec<TagId> {
+        self.rule_set().tags_for(scope, item)
     }
 
     /// 評価すべき自動付与ルールを持っているか。
@@ -367,12 +367,12 @@ impl TagStore for TagManager {
     ///
     /// ルールの評価は**ロックを離してから**行う。行の装飾は可視行ごと・再描画ごとに走るので、
     /// ここで握ったままだと、スクロール中は付け外しも保存も待たされる。
-    fn tags_for_item(&self, key: &str, location: &str, item: &FileItem) -> Vec<Tag> {
+    fn tags_for_item(&self, key: &str, scope: Option<&str>, item: &FileItem) -> Vec<Tag> {
         let rules = self.rule_set();
         if rules.is_empty() {
             return self.tags_for(key); // ルールが無いなら付与表だけ（既定実装と同じ道）。
         }
-        let from_rules = rules.tags_for(location, item);
+        let from_rules = rules.tags_for(scope, item);
         let guard = self.lock();
         let assigned = guard.assignments.get(key);
         // 並びは**定義順**。手動とルールで別の並びにすると、同じタグの組でも「どちらで
@@ -701,7 +701,10 @@ mod tests {
         let (mgr, red, _blue) = manager_with_two_tags();
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
-        assert_eq!(names(&mgr.tags_for_item(KEY, KEY, &item())), vec!["作業中"]);
+        assert_eq!(
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            vec!["作業中"]
+        );
         assert!(mgr.tags_for(KEY).is_empty(), "付与表は空のまま");
         assert!(mgr.assigned_keys().is_empty());
         assert!(mgr.items_with(&red).is_empty(), "集約ビューには出ない");
@@ -716,7 +719,7 @@ mod tests {
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
         assert_eq!(
-            names(&mgr.tags_for_item(KEY, KEY, &item())),
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
             vec!["作業中", "あとで読む"]
         );
     }
@@ -728,7 +731,10 @@ mod tests {
         mgr.assign(KEY, &red);
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
-        assert_eq!(names(&mgr.tags_for_item(KEY, KEY, &item())), vec!["作業中"]);
+        assert_eq!(
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            vec!["作業中"]
+        );
     }
 
     /// 定義に無いタグを指すルールは受け付けない。受け付けると `tags.toml` にけっして効かない
@@ -750,7 +756,7 @@ mod tests {
         assert_eq!(mgr.rules().len(), 1);
         assert_eq!(mgr.rules()[0].tag, blue);
         assert!(
-            mgr.tags_for_item(KEY, KEY, &item()).is_empty(),
+            mgr.tags_for_item(KEY, Some(KEY), &item()).is_empty(),
             "消したタグはもう配られない"
         );
     }
@@ -785,7 +791,10 @@ mod tests {
         mgr.load_state(snapshot);
 
         assert!(mgr.has_rules());
-        assert_eq!(names(&mgr.tags_for_item(KEY, KEY, &item())), vec!["作業中"]);
+        assert_eq!(
+            names(&mgr.tags_for_item(KEY, Some(KEY), &item())),
+            vec!["作業中"]
+        );
     }
 
     /// 装飾器の早期打ち切り（`is_empty`）はルールも数える。付与が 0 件でもルールだけで

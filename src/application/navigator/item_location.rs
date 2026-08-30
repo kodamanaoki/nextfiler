@@ -86,6 +86,45 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
     })
 }
 
+/// 自動付与ルールの「場所」の限定（#1455）を判定するための**祖先の証人**。
+/// 判定できる材料が無いなら `None`。
+///
+/// 普通は項目の所在（[`item_canonical_url`]）そのもの。これが同一性キーでは駄目なのは、
+/// フラット ID のクラウド（Google Drive / Box）の同一性キーが項目自身の不透明 ID
+/// （`gdrive://abc123`）＝祖先を持たないためで、そちらで祖先を辿ると場所を限定したルールが
+/// 全件外れる。
+///
+/// # 検索結果では所在も祖先を失う
+///
+/// 検索結果の行から所在を組むと [`VirtualPath::sibling_from_fs_path`] を通るが、フラット ID の
+/// クラウドはそこで `from_string("gdrive://{id}")` へ落ちる——**行の `path` に祖先が無く、
+/// 走査が降りた道は `FileItem` に残らない**（[`RelativeLocation`] が持つのは名前の連なりで、
+/// GDrive の正規 URL が要求する `id:name` の対には足りない）。
+///
+/// そこで**基点で代表する**。再帰列挙が返す項目はすべて基点の配下なので、基点が限定の配下に
+/// あるなら項目もすべてそうである。逆に基点が限定の配下でなければ、限定のほうが深い場合に
+/// 一致しうる項目を落とすが、それは**確かめられないものを除外する**という更新日時と同じ
+/// 倒し方で、過剰に付けるより安全である。
+///
+/// [`RelativeLocation`]: crate::domain::file_system::RelativeLocation
+///
+/// # 証人が無い場合
+///
+/// 横断集約（`tag://{id}`）やピン留めの一覧は、項目ごとに出所が違って基点が無い。行の値が
+/// フラット ID なら祖先を辿る手が無く、`None`（場所つきルールは一致しない）になる。場所を
+/// 持たないルールはこの値を見ないので、そちらは通常どおり効く。
+pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
+    if let VirtualPath::Search { base, .. } = current
+        && matches!(
+            **base,
+            VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+        )
+    {
+        return Some(base.to_canonical_url());
+    }
+    item_canonical_url(current, item)
+}
+
 /// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果 / `tag://{id}`）。
 ///
 /// 足し忘れると、集約ビュー上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では
@@ -299,6 +338,71 @@ fn flat_id_child(current: &VirtualPath, name: &str, path: &Path, scheme: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 場所の限定の「祖先の証人」（#1455）----
+
+    /// 普通の一覧では、証人は項目の所在そのもの。
+    #[test]
+    fn a_witness_in_a_normal_listing_is_the_item_location() {
+        let current = VirtualPath::from_string(r"C:\work");
+        let row = item("a.txt", r"C:\work\a.txt");
+        assert_eq!(
+            scope_witness(&current, &row),
+            item_canonical_url(&current, &row)
+        );
+    }
+
+    /// フラット ID のクラウドを普通に辿っているときは、所在が祖先と表示名を連ねた形になる
+    /// ので、そのまま証人になる。
+    #[test]
+    fn a_witness_on_a_flat_id_cloud_listing_keeps_the_ancestors() {
+        let current = VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告");
+        let row = item("a.txt", "gdrive://abc123");
+        let witness = scope_witness(&current, &row).expect("導出できる");
+        assert!(
+            witness.starts_with(&current.to_canonical_url()),
+            "祖先を含んでいない: {witness}"
+        );
+    }
+
+    /// **フラット ID のクラウドを基点にした検索では、行から祖先を復元できない。**
+    ///
+    /// `sibling_from_fs_path` が `gdrive://{id}` へ落とすためで、そのまま渡すと場所を
+    /// 限定したルールが検索結果でだけ一致しなくなる（通常の一覧では一致するのに）。
+    /// 再帰列挙の項目はすべて基点の配下なので、**基点で代表する**。
+    #[test]
+    fn a_witness_in_a_search_over_a_flat_id_cloud_falls_back_to_the_base() {
+        let base = VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告");
+        let current = VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: crate::domain::virtual_path::SearchQuery::new("a"),
+        };
+        let row = item("a.txt", "gdrive://abc123");
+
+        // 素の所在は祖先を失っている（ここが穴だった）。
+        assert_eq!(
+            item_canonical_url(&current, &row).as_deref(),
+            Some("gdrive://abc123")
+        );
+        // 証人は基点。
+        assert_eq!(scope_witness(&current, &row), Some(base.to_canonical_url()));
+    }
+
+    /// 階層パスの FS を基点にした検索では、行の所在が完全なので基点へ倒さない。倒すと、
+    /// 基点より深いフォルダーを指定したルールが配下の全項目へ広がってしまう。
+    #[test]
+    fn a_witness_in_a_search_over_a_hierarchical_fs_stays_on_the_item() {
+        let current = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string(r"C:\work")),
+            query: crate::domain::virtual_path::SearchQuery::new("a"),
+        };
+        let row = item("a.txt", r"C:\work\docs\a.txt");
+        assert_eq!(
+            scope_witness(&current, &row),
+            Some(VirtualPath::from_string(r"C:\work\docs\a.txt").to_canonical_url())
+        );
+    }
+
     use crate::domain::file_system::FileType;
     use std::path::PathBuf;
 

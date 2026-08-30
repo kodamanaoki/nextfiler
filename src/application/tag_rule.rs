@@ -216,16 +216,17 @@ impl TagRuleSet {
 
     /// この項目へルールが配るタグ ID を、**ルールの定義順**で返す（重複は畳む）。
     ///
-    /// `location` は項目の**所在**（`item_canonical_url` の正規 URL）。場所の限定はこれで
-    /// 判定する。項目の `path` は FS 境界パスなのでクラウドでは所在の比較に使えず、付与表の
-    /// **同一性キーでも駄目**——Google Drive / Box のそれは項目自身の不透明 ID
-    /// （`gdrive://abc123`）で祖先を持たないため、祖先判定が全件外れる。所在のほうは
-    /// 祖先と表示名を連ねた形（`gdrive://root:Drive/abc:報告書`）なので判定できる。
+    /// `scope` は場所の限定を判定する**祖先の証人**（`scope_witness` が組む）。項目の `path`
+    /// は FS 境界パスなのでクラウドでは使えず、付与表の**同一性キーでも駄目**——Google Drive /
+    /// Box のそれは項目自身の不透明 ID（`gdrive://abc123`）で祖先を持たないため、祖先判定が
+    /// 全件外れる。判定材料が無い場所では `None` で、そのとき**場所つきのルールは一致しない**
+    /// （確かめられないものは除外する、という更新日時と同じ倒し方）。場所を持たないルールは
+    /// `None` でも通常どおり効く。
     ///
     /// **安い判定から順に当てる**（場所 → 名前 → その他の条件）。最後の
     /// [`SearchQuery::matcher`] だけは項目ごとに組むことになる（照合器はクエリを借りるので
     /// ここへ持てない）ので、そこへ届く前に落ちる行が多いほど安く済む。
-    pub fn tags_for(&self, location: &str, item: &FileItem) -> Vec<TagId> {
+    pub fn tags_for(&self, scope: Option<&str>, item: &FileItem) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
         // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。
         // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。
@@ -235,7 +236,7 @@ impl TagRuleSet {
                 continue; // 同じタグを配る 2 本目は評価するまでもない。
             }
             if let Some(under) = &rule.under
-                && !is_key_at_or_under(location, under)
+                && !scope.is_some_and(|s| is_key_at_or_under(s, under))
             {
                 continue;
             }
@@ -287,7 +288,7 @@ mod tests {
     }
 
     fn applied(rules: &[TagRule], name: &str) -> Vec<TagId> {
-        TagRuleSet::compile(rules).tags_for(&key(name), &item(name))
+        TagRuleSet::compile(rules).tags_for(Some(&key(name)), &item(name))
     }
 
     // ---- 名前パターン ----
@@ -364,9 +365,9 @@ mod tests {
         let mut fresh = item("a.txt");
         fresh.last_modified = Some(SystemTime::now());
         let set = TagRuleSet::compile(&rules);
-        assert_eq!(set.tags_for(&key("a.txt"), &fresh), vec![tag("t1")]);
+        assert_eq!(set.tags_for(Some(&key("a.txt")), &fresh), vec![tag("t1")]);
         // 更新日時が取れない項目は「条件を満たすと確認できない」ので落とす（検索と同じ倒し方）。
-        assert!(set.tags_for(&key("a.txt"), &item("a.txt")).is_empty());
+        assert!(set.tags_for(Some(&key("a.txt")), &item("a.txt")).is_empty());
     }
 
     /// 名前と条件は AND。片方だけ通った項目に付けてはいけない。
@@ -430,14 +431,14 @@ mod tests {
         for path in [r"C:\a.txt", r"C:\work\a.txt", r"C:\work\docs\a.txt"] {
             let key = VirtualPath::from_string(path).to_canonical_url();
             assert_eq!(
-                set.tags_for(&key, &item("a.txt")),
+                set.tags_for(Some(&key), &item("a.txt")),
                 vec![tag("t1")],
                 "{path} が対象から外れている"
             );
         }
         // 別のドライブは対象外（区切りを足す判定がそのまま効く）。
         let other = VirtualPath::from_string(r"D:\a.txt").to_canonical_url();
-        assert!(set.tags_for(&other, &item("a.txt")).is_empty());
+        assert!(set.tags_for(Some(&other), &item("a.txt")).is_empty());
     }
 
     /// 末尾に区切りを付けて書いても同じ場所として扱う（貼り付けで普通に起きる形）。
@@ -464,8 +465,8 @@ mod tests {
         let set = TagRuleSet::compile(&[rule("*.txt", r"C:\work")]);
         let inside = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
         let sibling = VirtualPath::from_string(r"C:\work2\a.txt").to_canonical_url();
-        assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
-        assert!(set.tags_for(&sibling, &item("a.txt")).is_empty());
+        assert_eq!(set.tags_for(Some(&inside), &item("a.txt")), vec![tag("t1")]);
+        assert!(set.tags_for(Some(&sibling), &item("a.txt")).is_empty());
     }
 
     /// **フラット ID のクラウドでも場所の限定が効く。** 判定材料に付与表の同一性キー
@@ -478,15 +479,29 @@ mod tests {
 
         // 所在は祖先と表示名を連ねた形なので、接頭辞 + 区切りの判定に乗る。
         let inside = format!("{}/abc123:a.txt", folder.to_canonical_url());
-        assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
+        assert_eq!(set.tags_for(Some(&inside), &item("a.txt")), vec![tag("t1")]);
 
         // 同じ項目の**同一性キー**は不透明 ID 単体。これを渡すと一致しない——ここが
         // 取り違えると場所限定ルールが全件外れる分岐である。
-        assert!(set.tags_for("gdrive://abc123", &item("a.txt")).is_empty());
+        assert!(
+            set.tags_for(Some("gdrive://abc123"), &item("a.txt"))
+                .is_empty()
+        );
 
         // 別フォルダーの配下は対象外（区切りを足す判定がそのまま効く）。
         let outside = "gdrive://root:Google%20Drive/other:別/def456:a.txt";
-        assert!(set.tags_for(outside, &item("a.txt")).is_empty());
+        assert!(set.tags_for(Some(outside), &item("a.txt")).is_empty());
+    }
+
+    /// 証人が無い場所（横断集約のフラット ID 行など）では、**場所つきのルールだけ**が
+    /// 一致しなくなる。確かめられないものを除外する倒し方で、場所を持たないルールは通常
+    /// どおり効く——ここを「全部一致」にすると、限定したはずのタグが無関係な場所へ広がる。
+    #[test]
+    fn without_a_witness_only_the_scoped_rules_stop_matching() {
+        let scoped = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
+        let unscoped = TagRule::new(tag("t2"), "*.txt", "", true);
+        let set = TagRuleSet::compile(&[scoped, unscoped]);
+        assert_eq!(set.tags_for(None, &item("a.txt")), vec![tag("t2")]);
     }
 
     /// 場所だけのルールは意味がある（「この配下は全部このタグ」）ので落とさない。
@@ -496,7 +511,7 @@ mod tests {
         assert!(!rule.is_unbounded());
         let set = TagRuleSet::compile(&[rule]);
         let inside = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
-        assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
+        assert_eq!(set.tags_for(Some(&inside), &item("a.txt")), vec![tag("t1")]);
     }
 
     // ---- 評価しないルール ----
@@ -558,6 +573,6 @@ mod tests {
         let set = TagRuleSet::compile(&rules);
         let mut old = item("a.txt");
         old.last_modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000));
-        assert!(set.tags_for(&key("a.txt"), &old).is_empty());
+        assert!(set.tags_for(Some(&key("a.txt")), &old).is_empty());
     }
 }
