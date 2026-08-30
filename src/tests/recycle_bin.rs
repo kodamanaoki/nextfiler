@@ -226,21 +226,68 @@ fn reap_orphans() {
     }
 }
 
-/// 残骸 1 つぶんの回収——ごみ箱から戻し、ディレクトリごと消す。
+/// 残骸 1 つぶんの回収——**中身を空にしてから**ごみ箱の分を戻し、ディレクトリごと消す。
 ///
-/// [`SweptTempDir::drop`] と同じ 2 手だが、あちらは自分が持つ `TempDir` を相手にするのに対し
-/// こちらは他人（もう居ない回）のディレクトリを相手にする。失敗しても panic しない
-/// （呼ばれるのは `temp_dir()` の中＝テスト本体の途中）——[`FAILURE_MARKER`] を付けて出す。
+/// [`SweptTempDir::drop`] と同じ「戻す → 消す」だが、あちらは自分が持つ `TempDir` を相手に
+/// するのに対し、こちらは**落ちた回が残した任意の状態**を相手にする。その違いが 2 つの
+/// 手当てを要求する。
+///
+/// # 先に空にするのは、確認ダイアログを出さないため
+///
+/// `restore_items_deleted_under` の doc が名指ししているとおり、**元の場所に同名が
+/// 再作成されていると、シェルの上書き確認がデスクトップ所有のモーダルとして出る**。
+/// あちらは「一時ディレクトリごと消える前提」で成り立っていたが、こちらにその前提は無い
+/// ——落ちた回は「送ったあと同じ名前を作り直した」状態でも止まりうる。そこで**復元より前に
+/// 中身を空にして、衝突する相手を消しておく**。誰も操作しないダイアログの前で `cargo test`
+/// が止まる（#1922 と同じ形）のを、順序だけで防げる。
+///
+/// **ディレクトリ自体は残す。** [`reap_orphans`] が `$R` を名指しする材料は「`%TEMP%` に在る
+/// 目印付きディレクトリ」なので、先に消すと次の段が突き合わせる相手を失う。
+///
+/// # 戻せなかった回はディレクトリを残す
+///
+/// 上と同じ理由で、復元が `Err` のときに撤去してしまうと、ごみ箱に残った `$R` を
+/// **次回以降どの段からも拾えなくなる**（[`FAILURE_MARKER`] の 1 行だけが残る）。シェルが
+/// 一時的に忙しかっただけの回もあるので、名指しする材料は次の実行のために置いていく。
+///
+/// 失敗しても panic しない（呼ばれるのは `temp_dir()` の中＝テスト本体の途中）。
 fn reap_one(dir: &Path) {
+    clear_dir_contents(dir);
     let (tried, result) = shell_action::restore_items_deleted_under(dir, None);
     if let Err(e) = result {
         eprintln!(
-            "{FAILURE_MARKER} 落ちた回の残骸をごみ箱から戻せなかった: {e:?} / {tried} 件中 / {}",
+            "{FAILURE_MARKER} 落ちた回の残骸をごみ箱から戻せなかった（次の実行で再試行する）: \
+             {e:?} / {tried} 件中 / {}",
             dir.display()
         );
+        return;
     }
     if let Some(complaint) = remove_dir_complaint(dir) {
         eprintln!("{FAILURE_MARKER} 落ちた回の{complaint}");
+    }
+}
+
+/// ディレクトリの**中身だけ**を消す（ディレクトリ自身は残す）。
+///
+/// 失敗しても報告しない——ここで消せなかったものは、直後の復元で衝突するか、最後の
+/// [`remove_dir_complaint`] が拾う。**消せたぶんだけ衝突が減れば目的は足りている。**
+fn clear_dir_contents(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // 種別は `symlink_metadata` で見る（リンクを辿ると実体を巻き込む。#1402）。
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let _ = if meta.file_type().is_symlink() {
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))
+        } else if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
     }
 }
 
@@ -836,35 +883,64 @@ mod tests {
         assert_eq!(orphan_pid(".tmpAbCdEf"), None, "素の一時ディレクトリ");
     }
 
-    /// 自分のプロセスは存在する。存在しない PID は存在しないと答える。
+    /// 掃除役を直接呼ぶテストを直列化する関門。
+    ///
+    /// [`reap_orphans`] は `%TEMP%` **全域**を相手に「死んだ PID のディレクトリ」を消す。
+    /// 掃除役を呼ぶテストと、掃除役に見せるための残骸を組み立てるテストが並行に走ると、
+    /// **組み立ての途中で相手に消される**（`write` が `NotFound` で落ちる）。共有資源を
+    /// 握る側を数える形にはできない（`%TEMP%` は誰のものでもない）ので、呼ぶ側を並べない。
+    fn reaper_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// **開けたことは走っている証拠にならない**（#1935）。
+    ///
+    /// 終了したプロセスでも、プロセスオブジェクトへのハンドルが誰かに残っている間は
+    /// `OpenProcess` が成功する。`Child` を**落とさずに握ったまま**測ることで、その状態を
+    /// 確定的に作る——`Ok(handle) => true`（終了コードを見ない）という変異はここで落ちる。
     ///
     /// **`0` を使わない**——`OpenProcess(0)` は `ERROR_INVALID_PARAMETER` を返すが、それは
-    /// 「PID 0 は不正」であって「居ない PID の答え」の標本にならない。終了させた実プロセスの
-    /// PID で測る。
+    /// 「PID 0 は不正」であって「居ない PID の答え」の標本にならない。
     #[test]
     fn a_finished_process_is_not_reported_as_running() {
         assert!(process_exists(std::process::id()), "自分が居ない");
 
-        let dead = finished_process_id();
+        let (finished, pid) = finished_process();
         assert!(
-            !process_exists(dead),
+            !process_exists(pid),
             "終了したプロセスが居ることになっている"
         );
+        drop(finished);
     }
 
-    /// 終了済みのプロセスの PID。
+    /// 終了済みのプロセスと、その PID。
     ///
-    /// PID は再利用されうるので、返した直後に別のプロセスが同じ番号を取ると判定が変わる。
-    /// 実測では起きないが、起きたら**掃除を見送る側**へ倒れる（[`process_exists`]）ので、
-    /// 事故ではなくテストの失敗として出る。
-    fn finished_process_id() -> u32 {
+    /// **返した `Child` を握っている間はプロセスオブジェクトが解放されない。** 落とすまでは
+    /// 「ハンドルは開けるが走っていない」標本であり続ける。PID の再利用も、握っている間は
+    /// 起きない。
+    fn finished_process() -> (std::process::Child, u32) {
         let mut child = std::process::Command::new("cmd")
             .args(["/c", "exit"])
             .spawn()
             .expect("cmd を起動できる");
         let pid = child.id();
         child.wait().expect("終了を待てる");
-        pid
+        (child, pid)
+    }
+
+    /// 走り続けるプロセスと、その PID。標本を使い終えたら [`std::process::Child::kill`]。
+    ///
+    /// `pause` は標準入力を待つので、パイプを繋いだまま握っていれば終わらない。
+    fn running_process() -> (std::process::Child, u32) {
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("cmd を起動できる");
+        let pid = child.id();
+        (child, pid)
     }
 
     /// **落ちた回の残骸を、次の実行が回収する**（#1935）。
@@ -878,9 +954,12 @@ mod tests {
     #[test]
     fn the_reaper_takes_back_what_a_run_that_died_left_behind() {
         let _com = ComScope::new();
-        let dead = finished_process_id();
-        assert!(!process_exists(dead), "前提: PID が再利用されていない");
+        // 組み立てる前に `Once` を撃たせる。掃除役はプロセスにつき 1 回、最初の `temp_dir()`
+        // で走るので、残骸を置いてから撃たれると組み立ての途中で消される。
+        drop(temp_dir());
+        let _serial = reaper_lock();
 
+        let (finished, dead) = finished_process();
         let orphan = std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{dead}_reapprobe"));
         std::fs::create_dir_all(&orphan).expect("create_dir_all");
         let file = orphan.join("reap_probe.txt");
@@ -891,6 +970,8 @@ mod tests {
         let trash = guard.trash_paths();
         assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
 
+        // ここで手放す。掃除役は「居ない」と確かめられて初めて拾う。
+        drop(finished);
         reap_orphans();
 
         assert_eq!(
@@ -906,22 +987,33 @@ mod tests {
         );
     }
 
-    /// **走っている回には触らない。**
+    /// **走っている回には触らない**——判定材料は PID の生死である。
     ///
     /// 他のセッションの `cargo test` と同じごみ箱・同じ `%TEMP%` を共有するので、生死を
-    /// 見ずに目印だけで掃除すると**実行中のテストを壊す**。自分自身の一時ディレクトリで
-    /// その境界を見る（自分は必ず生きている）。
+    /// 見ずに目印だけで掃除すると**実行中のテストを壊す**。守っているのは
+    /// [`process_exists`] なので、**自分以外で・生きている** PID で測る——自分の PID だと
+    /// 手前の `pid == std::process::id()` で短絡し、生死判定を丸ごと外す変異が素通りする。
     #[test]
     fn the_reaper_leaves_a_running_run_alone() {
         let _com = ComScope::new();
-        let dir = temp_dir();
-        let file = dir.path().join("alive_probe.txt");
+        drop(temp_dir());
+        let _serial = reaper_lock();
+
+        let (mut running, alive) = running_process();
+        assert_ne!(alive, std::process::id(), "前提: 自分ではない PID");
+        let theirs = std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{alive}_aliveprobe"));
+        std::fs::create_dir_all(&theirs).expect("create_dir_all");
+        let file = theirs.join("alive_probe.txt");
         std::fs::write(&file, b"x").expect("write");
 
         reap_orphans();
 
+        let survived = file.exists();
+        let _ = running.kill();
+        let _ = running.wait();
+        let _ = std::fs::remove_dir_all(&theirs);
         assert!(
-            file.exists(),
+            survived,
             "走っている回の一時ディレクトリを消した: {}",
             file.display()
         );
