@@ -898,27 +898,6 @@ mod tests {
         }
     }
 
-    /// #1430: 帯は hover より弱い。逆転すると、行を追う補助であるはずの帯が状態表示を覆う。
-    #[test]
-    fn the_stripe_stays_weaker_than_the_hover_fill() {
-        for is_dark in [false, true] {
-            let theme = alternating_theme(alternating_on(), is_dark, false);
-            let distance = |c: COLORREF| {
-                let ground = theme.colors().layer_fill_default;
-                let ch = |v: u32, shift: u32| ((v >> shift) & 0xFF) as i32;
-                (0..3)
-                    .map(|i| (ch(c.0, i * 8) - ch(ground.0, i * 8)).abs())
-                    .sum::<i32>()
-            };
-            let stripe = distance(theme.alternating_row_fill().expect("オンなら色が出る"));
-            let hover = distance(theme.colors().list_hover_fill);
-            assert!(
-                stripe < hover,
-                "is_dark={is_dark}: 帯 {stripe} が hover {hover} より強い"
-            );
-        }
-    }
-
     /// #1430: ハイコントラストでは設定に関わらず敷かない（#905 / #865 / #1429 と同じ判断）。
     /// 上書きの色を書いてあっても同じ——システムの想定外の色を混ぜない。
     #[test]

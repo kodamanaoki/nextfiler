@@ -582,8 +582,9 @@ fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
 /// **必ず書き出される**——「オフへ戻したらキーごと消えて旧 `true` が生き残る」（#1429 が
 /// `Some(false)` を明示的に書いて避けている穴）が型の側で起こり得ない。
 ///
-/// 既に `[theme]` を持つ config では**そのセクションの他のキーを巻き添えにしない**（テーマ
-/// パネルが書くモード・フォント・描画効果は残る）。
+/// 既に `[theme]` を持つ config では**そのセクションの他のキーを巻き添えにしない**。`[theme]` は
+/// テーマパネル（モード・描画効果）・フォントパネル（`font_family` / `font_size`）・この表示
+/// パネル（交互行色）の**3 つ**が書く唯一のセクションで、3 つとも clone-modify-write する。
 ///
 /// [`ThemeConfig::alternating_rows`]: crate::domain::config::ThemeConfig::alternating_rows
 fn write_alternating_rows(config: &mut Config, checked: bool) {

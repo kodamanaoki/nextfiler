@@ -980,6 +980,80 @@ mod tests {
         }
     }
 
+    /// #1430: 帯は hover より弱い——**アクセントが実際に色味を持つ限りは**。
+    ///
+    /// 帯は「行の位置を追う地」なので、状態表示である hover より強いと状態が読めなくなる。
+    /// ただしライトの hover は `accent_wash` 由来で、**無彩色のアクセントでは白へ潰れる**
+    /// （正規化で V=100% にすると `#FFFFFF` になり、そこから 10% 薄めても白のまま）。実測の
+    /// 地からの距離（|ΔR|+|ΔG|+|ΔB|）:
+    ///
+    /// | アクセント | ライト hover | ライト帯 | ダーク hover | ダーク帯 |
+    /// | --- | ---: | ---: | ---: | ---: |
+    /// | 既定 `#0078D4` | 31 | 27 | 111 | 39 |
+    /// | 赤 `#D13438` | 33 | 27 | 111 | 39 |
+    /// | 灰 `#808080` | **18** | 27 | 111 | 39 |
+    ///
+    /// 灰では大小が逆転する。これは帯の問題ではなく、**無彩色アクセントではライトの hover
+    /// 自体がほぼ見えない**という #1430 以前からの `accent_wash` の穴で、帯を敷かなくても
+    /// hover は地と 18 しか違わない。帯をアクセントへ追随させて解くと
+    /// [`the_alternating_fill_stays_at_its_documented_values`] が固定している「帯は無彩色の
+    /// 薄膜」という性質を壊すので、ここでは**退化する側も含めて実測を固定するに留める**。
+    /// 逆転が解消するとしたら `accent_wash` を直したときで、そのときこのテストが気付かせる。
+    #[test]
+    fn the_stripe_stays_weaker_than_the_hover_fill_for_a_tinted_accent() {
+        let distance = |c: COLORREF, ground: COLORREF| {
+            let ch = |v: u32, shift: u32| ((v >> shift) & 0xFF) as i32;
+            (0..3)
+                .map(|i| (ch(c.0, i * 8) - ch(ground.0, i * 8)).abs())
+                .sum::<i32>()
+        };
+        let measure = |accent_rgb: u32, is_dark: bool| {
+            let accent = AccentColors {
+                accent: accent_rgb,
+                ..AccentColors::DEFAULT
+            };
+            let t = ColorTokens::new(is_dark, accent);
+            (
+                distance(t.list_hover_fill, t.layer_fill_default),
+                distance(t.list_alternating_fill, t.layer_fill_default),
+            )
+        };
+
+        for (name, accent) in [("既定", 0x0078D4), ("赤", 0xD13438)] {
+            for is_dark in [false, true] {
+                let (hover, stripe) = measure(accent, is_dark);
+                assert!(
+                    stripe < hover,
+                    "{name} / is_dark={is_dark}: 帯 {stripe} が hover {hover} より強い"
+                );
+            }
+        }
+
+        // 無彩色アクセントのライトだけは逆転する（hover が白へ潰れるため）。値ごと固定して
+        // おき、`accent_wash` を直したときに気付けるようにする。
+        assert_eq!(measure(0x808080, false), (18, 27), "灰アクセント / ライト");
+        assert_eq!(measure(0xFFFFFF, false), (18, 27), "白アクセント / ライト");
+        // ダークの hover はアクセントに依存しない固定値なので、どのアクセントでも逆転しない。
+        assert_eq!(measure(0x808080, true), (111, 39), "灰アクセント / ダーク");
+    }
+
+    /// 設定から色を受ける口（#865 の `[file_colors]` と #1430 の交互行色が共有）の綴りの
+    /// 受け付け方。**読めない値は `None` を返して呼び出し側がそのキーだけを捨てる**のが前提で、
+    /// ここが甘くなると誤った色が既定を置き換える。
+    #[test]
+    fn hex_parsing_accepts_both_spellings_and_rejects_garbage() {
+        assert_eq!(parse_hex_rgb("#A1B2C3"), Some(0xA1B2C3));
+        assert_eq!(parse_hex_rgb("a1b2c3"), Some(0xA1B2C3));
+        assert_eq!(parse_hex_rgb("  #A1B2C3 "), Some(0xA1B2C3));
+        assert_eq!(parse_hex_rgb("#ABC"), None);
+        assert_eq!(parse_hex_rgb("#A1B2C3D4"), None);
+        assert_eq!(parse_hex_rgb("#GGHHII"), None);
+        assert_eq!(parse_hex_rgb(""), None);
+        // COLORREF は 0x00BBGGRR。R と B を取り違えると赤と青が入れ替わる。
+        assert_eq!(to_colorref(0xFF0000), COLORREF(0x0000_00FF));
+        assert_eq!(to_colorref(0x0000FF), COLORREF(0x00FF_0000));
+    }
+
     #[test]
     fn high_contrast_flattens_the_hover_backplate_into_the_ground() {
         // hover は枠で示すため、面は地へ潰しておく（塗ってしまう描画箇所が残っていても

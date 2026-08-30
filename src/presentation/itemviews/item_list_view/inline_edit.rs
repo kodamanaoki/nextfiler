@@ -253,7 +253,12 @@ pub(super) fn begin(hwnd: HWND, index: usize) -> bool {
     state.inline.cycle = 0;
     state.inline.original = roles.name;
     state.inline.finishing = false;
-    state.inline.brush = Some(unsafe { CreateSolidBrush(state.palette.bg) });
+    // `EDIT` の地は**その行の地**（#1430）。交互行色で帯を敷いた行を編集し始めたとき、
+    // ビュー共通の `Palette::bg` を使うと編集枠の中だけ帯が消えて地色に戻る。
+    let ground = renderer::view_stripe_color(state.mode, state.alternating_fill)
+        .filter(|_| renderer::row_is_striped(index))
+        .unwrap_or(state.palette.bg);
+    state.inline.brush = Some(unsafe { CreateSolidBrush(ground) });
 
     // ここから先は [`ViewState`] の借用を手放してから。`SetFocus` はリストビューへ
     // `WM_KILLFOCUS` を**同期で**送り、その中で `state_mut` が再取得される。

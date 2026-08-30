@@ -558,17 +558,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hex_parsing_accepts_both_spellings_and_rejects_garbage() {
-        assert_eq!(parse_hex_rgb("#A1B2C3"), Some(0xA1B2C3));
-        assert_eq!(parse_hex_rgb("a1b2c3"), Some(0xA1B2C3));
-        assert_eq!(parse_hex_rgb("  #A1B2C3 "), Some(0xA1B2C3));
-        assert_eq!(parse_hex_rgb("#ABC"), None);
-        assert_eq!(parse_hex_rgb("#A1B2C3D4"), None);
-        assert_eq!(parse_hex_rgb("#GGHHII"), None);
-        assert_eq!(parse_hex_rgb(""), None);
-    }
-
+    /// `parse_hex_rgb` / `to_colorref` の綴りの受け付け方そのものは、実装のある
+    /// `theme::color_tokens` 側で固定してある（#1430 で共有した）。ここは**この モジュール固有の
+    /// `colorref_to_rgb` との往復**だけを見る。
     #[test]
     fn colorref_conversion_round_trips() {
         // COLORREF は 0x00BBGGRR。R と B を取り違えると赤と青が入れ替わる。

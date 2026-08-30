@@ -3725,8 +3725,102 @@ fn removal_focus_neighbor(old_pos: usize, count: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+impl ItemListView {
+    /// 交互行色（#1430）でこのビューが敷く帯の色。`None` は敷かない。
+    ///
+    /// **配る口を持たない設計の検査点。** 値は `Theme` が運び、`new` と `apply_theme` の
+    /// 2 か所で取り込む。そのどちらが欠けても実機では静かに壊れる（新しいタブだけ帯が
+    /// 出ない／設定を変えても再起動まで変わらない）ので、読み出しだけ試験用に開ける。
+    fn alternating_fill_for_test(&self) -> Option<COLORREF> {
+        unsafe { state_mut(self.handle) }.and_then(|s| s.alternating_fill)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1430: 帯の色を `Theme` から取り込む 2 経路（生成・テーマ再適用）が両方とも生きている。
+    ///
+    /// この機能は #1429 の `set_inactive_dim` のような「配る口」を持たず、`ItemListView::new` と
+    /// `apply_theme` が**どちらも `&Theme` から取る**ことだけで全経路を覆う設計にしてある。
+    /// 裏返すと、片方の代入が消えてもコンパイルは通り、他のテストも緑のままになる:
+    ///
+    /// - `new` 側が消える → **新しく作ったタブだけ帯が出ない**（#1429 が
+    ///   `PaneManager::apply_inactive_dim` の doc で認めている穴と同じ形）
+    /// - `apply_theme` 側が消える → **設定で切り替えても再起動するまで変わらない**
+    ///
+    /// どちらも「設計の主張」そのものなので、ここで両方を潰しておく。
+    #[test]
+    fn the_stripe_color_is_taken_from_the_theme_at_creation_and_on_reapply() {
+        use crate::domain::config::ThemeConfig;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let theme_with = |on: bool| {
+            Theme::new(&Some(ThemeConfig {
+                alternating_rows: on,
+                // 実機のテーマ解決（`ThemeMode::System`）に依存しないよう色を固定する。
+                // ハイコントラストの開発機では `alternating_row_fill` が `None` を返すので、
+                // その場合はこのテスト自体を飛ばす（下の early return）。
+                alternating_row_light: Some("#123456".into()),
+                alternating_row_dark: Some("#123456".into()),
+                ..Default::default()
+            }))
+        };
+
+        let on = theme_with(true);
+        let Some(expected) = on.alternating_row_fill() else {
+            // ハイコントラスト表示中の開発機。敷かないのが正しい挙動で、それは
+            // `high_contrast_never_stripes_even_when_a_color_is_pinned` が別に固定している。
+            return;
+        };
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("検証用ウィンドウを作れない");
+
+        let view = ItemListView::new(host, 1, &on).expect("一覧ビューを作れない");
+        assert_eq!(
+            view.alternating_fill_for_test(),
+            Some(expected),
+            "生成時に `Theme` から取り込んでいない（新しいタブだけ帯が出ない）"
+        );
+
+        view.apply_theme(&theme_with(false));
+        assert_eq!(
+            view.alternating_fill_for_test(),
+            None,
+            "テーマ再適用でオフを取り込んでいない（設定で切っても消えない）"
+        );
+
+        view.apply_theme(&on);
+        assert_eq!(
+            view.alternating_fill_for_test(),
+            Some(expected),
+            "テーマ再適用でオンを取り込んでいない（設定で入れても再起動まで出ない）"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
 
     /// ドラッグ開始の門番（#656）が拒む種類と、ピン行の例外（#1899）。
     ///
