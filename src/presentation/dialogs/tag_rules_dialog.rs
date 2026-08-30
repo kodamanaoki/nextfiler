@@ -85,7 +85,7 @@ const MARGIN: i32 = 12;
 const LIST_X: i32 = MARGIN;
 const LIST_Y: i32 = MARGIN;
 const LIST_W: i32 = 300;
-const LIST_H: i32 = 240;
+const LIST_H: i32 = 312;
 const FIELD_X: i32 = LIST_X + LIST_W + MARGIN; // 324
 const FIELD_W: i32 = 240;
 const LABEL_H: i32 = 18;
@@ -100,21 +100,32 @@ const UNDER_LABEL_Y: i32 = CONDITION_EDIT_Y + EDIT_H + 8; // 116
 const UNDER_EDIT_Y: i32 = UNDER_LABEL_Y + LABEL_H + 2; // 136
 const CHECK_Y: i32 = UNDER_EDIT_Y + EDIT_H + 8; // 168
 const CHECK_H: i32 = 20;
-/// 使えるトークンの案内。**2 行ぶんの高さを取る**——`STATIC` は `SS_LEFT` で折り返すので
-/// （#967）、1 行ぶんしか確保しないと 2 行目が黙って切れる（#1384 と同じ罠）。
+/// 使えるトークンの案内。**5 行ぶんの高さを取る。**
+///
+/// `STATIC` は `SS_LEFT` で折り返す（#967）が `SS_ENDELLIPSIS` を持たないので、足りない
+/// 行は省略記号も出さずに**黙って消える**（#1384 と同じ罠）。実機で数えると
+/// [`FIELD_W`] = 240 論理 px に載るのは**全角およそ 18 文字**で、この文面は 3 行前後になる。
+/// 2 行ぶんしか確保していなかったときは、後半の「`content:` / `empty:` / `tag:` は不可」が
+/// 丸ごと画面から消えていた——ダイアログが事前に伝えるべき制約が、そこだけ読めない状態
+/// だった。行数を見積もる代わりに**倍の余白を積む**のが、字幅の見積もりを外しても
+/// 文が消えない唯一の形である（ラベル側は逆に、1 行に収まる短さへ文面を詰めた）。
 const HINT_Y: i32 = CHECK_Y + CHECK_H + 8; // 196
-const HINT_H: i32 = LABEL_H * 2;
+const HINT_H: i32 = LABEL_H * 5;
 const SMALL_BTN_GAP: i32 = 4;
 const SMALL_BTN_W: i32 = (FIELD_W - SMALL_BTN_GAP * 2) / 3; // 77
 const SMALL_BTN_H: i32 = 28;
-const SMALL_BTN_Y: i32 = HINT_Y + HINT_H + 8; // 240
+const SMALL_BTN_Y: i32 = HINT_Y + HINT_H + 8; // 294
 const DIALOG_CLIENT_W: i32 = FIELD_X + FIELD_W + MARGIN; // 576
-const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 264
+const BUTTON_AREA_TOP: i32 = LIST_Y + LIST_H + MARGIN; // 336
 const BTN_W: i32 = 96;
 const BTN_H: i32 = 30;
-const BUTTON_Y: i32 = BUTTON_AREA_TOP + MARGIN; // 276
+const BUTTON_Y: i32 = BUTTON_AREA_TOP + MARGIN; // 348
 const BTN_CLOSE_X: i32 = DIALOG_CLIENT_W - MARGIN - BTN_W; // 468
-const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 318
+const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 390
+
+/// 右の編集欄がボタン帯より下へはみ出していないこと。レイアウト定数を 1 つ動かすと
+/// 静かに崩れる関係なので、定数側で縛っておく。
+const _: () = assert!(SMALL_BTN_Y + SMALL_BTN_H <= LIST_Y + LIST_H);
 
 fn s(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
