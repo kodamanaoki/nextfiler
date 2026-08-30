@@ -76,7 +76,7 @@
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
 
 /// 集約先。ここだけは素の呼び出しを持つ（持たないと何もできない）。
@@ -289,27 +289,75 @@ fn type_spelling(ty: &syn::Type) -> String {
     idents.0.join("::")
 }
 
-/// 一時ディレクトリを別名で配る型エイリアス（`type PlainDir = tempfile::TempDir;`）。
+/// 型に付いた別名（別名 → 1 段解決した綴り）。
 ///
 /// **別名を挟めば綴りの検査は素通しできる。** 許可リストを名前の形で書くと入口が 1 つ増える
-/// たびに黙る（#1663）ので、エイリアスは辿って**解決後の綴り**に直す。逆向き
+/// たびに黙る（#1663）ので、別名は辿って**解決後の綴り**に直す。逆向き
 /// （`type X = SweptTempDir;`）も同じ経路で解けるので、正当な別名を違反に挙げることもない。
+///
+/// # 集めるのは 2 種類、絞り込みはしない
+///
+/// - `type PlainDir = tempfile::TempDir;`（`ItemType`）
+/// - `use tempfile::TempDir as PlainDir;`（`ItemUse` の `Rename`。**こちらは `ItemType` では
+///   拾えない**——PR#1931 レビュー P2 の指摘）
+///
+/// **「一時ディレクトリを指すものだけ」に絞ってはいけない。** 絞ると多段の別名
+/// （`type Plain = tempfile::TempDir; type Indirect = Plain;`）の 2 段目が地図に入らず、
+/// `Indirect` を返す入口が丸ごと消える。全部集めて[解決](TypeAliases::resolve)で辿る。
+///
+/// 非公開モジュールの中も集める。多めに拾う側の誤りは「掃き出す型を返せ」と赤くなるだけだが、
+/// 少なく拾う側の誤りは**黙って緩む**（#1916 と同じ非対称）。
 #[derive(Default)]
-struct TempDirAliases(BTreeMap<String, String>);
+struct TypeAliases(BTreeMap<String, String>);
 
-impl<'ast> Visit<'ast> for TempDirAliases {
-    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
-        let spelled = type_spelling(&node.ty);
-        if spelled.contains(TEMP_DIR_TYPE) {
-            self.0.insert(node.ident.to_string(), spelled);
+impl TypeAliases {
+    /// 別名を辿り切った綴り。
+    ///
+    /// **輪を踏んでも止まる**（`type A = B; type B = A;`）。訪れた綴りを覚えて、2 度目で抜ける。
+    fn resolve(&self, spelled: &str) -> String {
+        let mut current = spelled.to_string();
+        let mut seen = BTreeSet::new();
+        while seen.insert(current.clone()) {
+            match self.0.get(&current) {
+                Some(next) => current = next.clone(),
+                None => break,
+            }
         }
+        current
     }
 
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if matches!(node.vis, syn::Visibility::Inherited) {
-            return;
+    /// `use` の木を辿って `… as NAME` を集める。`prefix` はここまでの経路。
+    fn collect_use(&mut self, tree: &syn::UseTree, prefix: &[String]) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                let mut next = prefix.to_vec();
+                next.push(path.ident.to_string());
+                self.collect_use(&path.tree, &next);
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.collect_use(item, prefix);
+                }
+            }
+            syn::UseTree::Rename(rename) => {
+                let mut full = prefix.to_vec();
+                full.push(rename.ident.to_string());
+                self.0.insert(rename.rename.to_string(), full.join("::"));
+            }
+            // 名前をそのまま持ち込む形と `*` は別名を作らない。
+            syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
         }
-        syn::visit::visit_item_mod(self, node);
+    }
+}
+
+impl<'ast> Visit<'ast> for TypeAliases {
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        self.0
+            .insert(node.ident.to_string(), type_spelling(&node.ty));
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        self.collect_use(&node.tree, &[]);
     }
 }
 
@@ -335,10 +383,10 @@ impl<'ast> Visit<'ast> for TempDirAliases {
 /// （集約先の `#[cfg(test)] mod tests` がこれに当たる）。
 fn public_temp_dir_returns(code: &str) -> Vec<String> {
     let ast = syn::parse_file(code).expect("集約先を Rust として解析できること");
-    let mut aliases = TempDirAliases::default();
+    let mut aliases = TypeAliases::default();
     aliases.visit_file(&ast);
     let mut factories = TempDirFactories {
-        aliases: aliases.0,
+        aliases,
         returns: Vec::new(),
         in_trait_impl: false,
     };
@@ -347,21 +395,20 @@ fn public_temp_dir_returns(code: &str) -> Vec<String> {
 }
 
 struct TempDirFactories {
-    /// 一時ディレクトリを指す型エイリアス（別名 → 解決後の綴り）。
-    aliases: BTreeMap<String, String>,
+    /// このファイルに現れる型の別名。
+    aliases: TypeAliases,
     returns: Vec<String>,
     /// いま辿っている `impl` が trait impl か。
     in_trait_impl: bool,
 }
 
 impl TempDirFactories {
-    /// 戻り値が一時ディレクトリなら、その綴りを控える。
+    /// 戻り値が一時ディレクトリなら、**別名を辿り切った**綴りを控える。
     fn record(&mut self, output: &syn::ReturnType) {
         let syn::ReturnType::Type(_, ty) = output else {
             return;
         };
-        let spelled = type_spelling(ty);
-        let resolved = self.aliases.get(&spelled).cloned().unwrap_or(spelled);
+        let resolved = self.aliases.resolve(&type_spelling(ty));
         if resolved.contains(TEMP_DIR_TYPE) {
             self.returns.push(resolved);
         }
@@ -598,7 +645,7 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
     let swept = SWEPT_TYPE.to_string();
     let plain = format!("{}{}", "tempfile::", "TempDir");
 
-    let cases: [(&str, String, Vec<String>); 13] = [
+    let cases: [(&str, String, Vec<String>); 17] = [
         (
             "掃き出す型を返す公開の入口",
             format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
@@ -648,6 +695,37 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
                  pub fn plain_temp_dir() -> PlainDir {{\n    todo!()\n}}"
             ),
             vec![plain.clone()],
+        ),
+        (
+            "`use … as` で綴りを隠した形（`ItemType` では拾えない。レビュー P2）",
+            format!(
+                "use {plain} as PlainDir;\n\
+                 pub fn plain_temp_dir() -> PlainDir {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "`use` のグループの中の別名",
+            format!(
+                "use tempfile::{{Builder, {} as PlainDir}};\n\
+                 pub fn plain_temp_dir() -> PlainDir {{\n    todo!()\n}}",
+                TEMP_DIR_TYPE
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "多段の別名（1 段目で絞ると 2 段目が地図から落ちる。レビュー P2）",
+            format!(
+                "type Plain = {plain};\n\
+                 type Indirect = Plain;\n\
+                 pub fn plain_temp_dir() -> Indirect {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "輪になった別名（解決が止まること）",
+            "type A = B;\ntype B = A;\npub fn f() -> A {\n    todo!()\n}".to_string(),
+            Vec::new(),
         ),
         (
             "掃き出す型の別名（正当な形を違反に挙げない）",
