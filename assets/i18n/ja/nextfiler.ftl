@@ -73,6 +73,8 @@ toast-user-command-failed = 外部コマンドを起動できませんでした
 toast-user-command-unknown-alias = 割り当て先のユーザーコマンドが見つかりません
 user-commands-truncated = ほか { $count } 件は表示していません
 open-with-truncated = ほか { $count } 件は表示していません
+# パターンマークのプリセット（#1487）
+mark-preset-truncated = ほか { $count } 件は表示していません
 toast-preview-encoding-unavailable = 文字コードを指定できるのはテキストを表示しているときだけです
 toast-archive-encoding-no-target = 書庫を 1 つ選ぶか、書庫の中で実行してください
 toast-archive-encoding-unsupported = この形式はファイル名の文字コードを書庫の中に持っています
@@ -122,6 +124,7 @@ menu-edit-undo = 取り消し(&Z)
 menu-edit-redo = やり直し(&Y)
 menu-edit-select-all = すべて選択(&A)
 menu-mark-pattern = パターンでマーク(&G)...
+menu-mark-pattern-preset = プリセットでマーク(&Q)...
 menu-mark-pattern-toggle = 直前パターンのマークを切り替え(&O)
 menu-mark-invert = マークを反転(&I)
 menu-compare-mark = フォルダー比較でマーク(&W)...
@@ -207,6 +210,7 @@ omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
 # パターンマークの書式エラー（#1487）
 toast-mark-pattern-missing = マークするパターンが指定されていません
+toast-mark-preset-none = プリセットが登録されていません（設定の「一般 > パターンマーク」で登録します）
 toast-mark-pattern-unterminated-regex = 正規表現が閉じていません（m/…/ の形で書いてください）
 toast-mark-pattern-invalid-regex = 正規表現を読めません: {$reason}
 # パンくずのシェブロンから開くフライアウト（#825）。無効項目として並べる 2 つで、
@@ -367,6 +371,7 @@ cmd-nav-prev-drive = 前のドライブへ
 cmd-nav-next-drive = 次のドライブへ
 cmd-edit-select-all = すべて選択
 cmd-mark-pattern = パターンでマーク
+cmd-mark-pattern-preset = プリセットでマーク
 cmd-mark-pattern-toggle = 直前パターンのマークを切り替え
 cmd-mark-invert = マークを反転
 cmd-compare-mark = フォルダー比較でマーク
@@ -1308,10 +1313,8 @@ dialog-settings-category-mark-presets = パターンマーク
 settings-mark-presets-name-label = 名前
 settings-mark-presets-pattern-label = パターン
 settings-mark-presets-btn-save = 保存
-settings-mark-presets-hint = ここで登録したパターンは、パターンでマーク（G）のドロップダウンに並びます。名前を打って「保存」で追加、同じ名前で上書き。並び順がそのままドロップダウンの並び順です。
-    パターンの書式: [スイッチ] パターン
-    -D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- ここでスイッチを終える
-    m/…/ と書くと正規表現（大文字小文字は無視。区別するには (?-i) を先頭に付けます）。それ以外は即時フィルターと同じ規則で、* や ? を含めばマスクの全体一致、含まなければ部分一致になります。
+settings-mark-presets-hint = ここで登録したパターンは「プリセットでマーク」で呼び出せます。名前を打って「保存」で追加し、同じ名前なら上書きします。並び順がそのままメニューの並び順です。
+settings-mark-presets-syntax = 書式は [スイッチ] パターン。-D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- スイッチの終わり。m/…/ で正規表現（大文字小文字は無視。区別するには (?-i)）。
 
 # 設定の書き出しと読み込み（#1504）
 dialog-settings-category-settings-transfer = 書き出しと読み込み

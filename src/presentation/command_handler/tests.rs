@@ -606,61 +606,68 @@ fn test_handle_control_events_address_bar() {
     assert_eq!(res.unwrap(), LRESULT(0));
 }
 
-/// マークモード中のドロップダウン選択は、**プリセットのパターンを入力欄へ入れるだけ**で
-/// 履歴ナビゲートを起こさないこと（#1487）。
+/// マークモード中に COMBOBOX の選択通知が来ても、履歴ナビゲートを起こさないこと（#1487）。
+///
+/// マークモードでは `F4` / `↑` / `↓` が握り潰される（`FilterInputKeyHandler`）ので普段は
+/// 開かないが、ドロップダウンのボタンはマウスで押せて**帯には履歴が載ったまま**である。
 ///
 /// 履歴ナビゲートの側は「編集モードとパンくずモードのときだけ」という**許す姿**で書いてある。
 /// 除外を `!filter_mode && !command_mode && …` と並べる形だと、モードを足したときに書き足し
-/// 忘れた新モードのドロップダウンが「選んだらどこかへ移動する」帯になる——マークモードは
-/// #1487 でプリセットを載せるまで、まさにその状態で残っていた。
+/// 忘れた新モードのドロップダウンが「選んだらどこかへ移動する」帯になる。
 #[test]
-fn mark_mode_dropdown_fills_the_pattern_instead_of_navigating() {
-    use crate::domain::config::{ConfigStore, MarkPatternPresetConfig};
+fn mark_mode_swallows_the_dropdown_selection_instead_of_navigating() {
+    use crate::presentation::components::omnibar::OmnibarMode;
     use crate::presentation::windows::window_state::OmnibarController;
     use crate::tests::mocks::MockAddressBar;
-
-    struct FixedConfigStore(AppConfig);
-    impl ConfigStore for FixedConfigStore {
-        fn load(&self) -> AppConfig {
-            self.0.clone()
-        }
-        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
-            Ok(())
-        }
-    }
 
     let mut setup = TestSetup::new();
     let window = HWND(std::ptr::null_mut());
     let address_bar = MockAddressBar::new();
     setup.state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
-    setup.state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
-        mark_pattern_presets: Some(vec![MarkPatternPresetConfig {
-            name: Some("画像だけ".to_string()),
-            pattern: Some("-F *.jpg".to_string()),
-        }]),
-        ..Default::default()
-    })));
     // 抑止が外れたときに実際に動く先を用意しておく（無いと「移動しない」を測れない）。
-    address_bar.select_history("C:\\other_dir");
+    address_bar.select_history(r"C:\other_dir");
 
     OmnibarController::activate_mark(&mut setup.state, window);
-    address_bar.select_item(0);
+    assert_eq!(setup.state.ui.ui_components.omnibar_mode, OmnibarMode::Mark);
 
-    let res = ControlEventHandler::handle(
+    ControlEventHandler::handle(
         window,
         &mut setup.state,
         crate::presentation::constants::id::ADDRESS_BAR as u32,
         windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE,
     );
 
-    assert_eq!(res, Some(LRESULT(0)));
-    assert_eq!(address_bar.path(), "-F *.jpg");
+    // 見るのは**戻り値ではなく起きなかったこと**。門番は「移動を起こす枝へ入らない」形で
+    // 書いてあり、通知そのものはフィルター / 検索モードと同じく素通しする。
     assert!(
         setup.state.ui.pane_manager.panes[0]
             .active_tab()
             .in_flight_listing
             .is_none(),
         "履歴の選択でナビゲートしてはいけない"
+    );
+    assert_eq!(
+        setup.state.ui.ui_components.omnibar_mode,
+        OmnibarMode::Mark,
+        "モードも変えない"
+    );
+
+    // 対照: 編集モードなら同じ通知で実際に移動する（＝上の assert が空振りしていない）。
+    OmnibarController::deactivate_mark(&mut setup.state, window);
+    OmnibarController::activate_edit(&mut setup.state, window);
+    setup.attach_job_manager();
+    ControlEventHandler::handle(
+        window,
+        &mut setup.state,
+        crate::presentation::constants::id::ADDRESS_BAR as u32,
+        windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE,
+    );
+    assert!(
+        setup.state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .is_some(),
+        "編集モードでは履歴の選択で移動する"
     );
 }
 

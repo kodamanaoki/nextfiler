@@ -1,8 +1,11 @@
 //! パターンマークのプリセット（#1487）を登録・削除・並べ替えるパネル。
 //!
-//! 呼び出しは `G`（パターンでマーク）のドロップダウンで、ここは**登録側**だけを持つ。
-//! 一括リネームのプリセット（#1452）がダイアログの中で保存・削除するのに対しこちらを設定へ
-//! 置くのは、`G` の入力欄が Omnibar の 1 行しかなく、登録用の欄を並べる場所が無いためである。
+//! 呼び出しは「プリセットでマーク」のポップアップ（[`mark_preset_menu`]）で、ここは
+//! **登録側**だけを持つ。一括リネームのプリセット（#1452）がダイアログの中で保存・削除する
+//! のに対しこちらを設定へ置くのは、`G` の入力欄が Omnibar の 1 行しかなく、登録用の欄を
+//! 並べる場所が無いためである。
+//!
+//! [`mark_preset_menu`]: crate::presentation::windows::window_state::mark_preset_menu
 //!
 //! 名前の扱い（空名は登録しない・同名は上書き・並び順は保存順）は
 //! [`named_presets`](crate::domain::named_presets) が持つ——一括リネームのプリセットと
@@ -24,6 +27,7 @@ use crate::domain::config::{AppConfig as Config, MarkPatternPresetConfig};
 use crate::domain::named_presets::{self, NamedPreset};
 use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
@@ -37,6 +41,7 @@ pub const ID_MP_BTN_DELETE: i32 = 2306;
 pub const ID_MP_BTN_UP: i32 = 2307;
 pub const ID_MP_BTN_DOWN: i32 = 2308;
 pub const ID_MP_HINT: i32 = 2309;
+pub const ID_MP_SYNTAX: i32 = 2310;
 
 /// `LBS_NOTIFY`。選択が変わったことを `WM_COMMAND` で受け取るために要る。
 const LBS_NOTIFY: u32 = 0x0100;
@@ -47,15 +52,17 @@ const SS_LEFT: u32 = 0x0000;
 const MARGIN: i32 = 16;
 const CONTENT_W: i32 = 488;
 const LIST_Y: i32 = 16;
-const LIST_H: i32 = 180;
+/// 一覧の高さ。**説明の 2 本に要る高さを先に取り、残りをここへ回す**（#1384）。説明は折り返す
+/// ので、足りないと**溢れた行が枠の下へ静かに切れる**——一覧は 1 行足りなくてもスクロールする。
+const LIST_H: i32 = 120;
 const ROW_H: i32 = 24;
 const LABEL_W: i32 = 84;
 const FIELD_X: i32 = MARGIN + LABEL_W; // 100
-const NAME_Y: i32 = LIST_Y + LIST_H + 12; // 208
+const NAME_Y: i32 = LIST_Y + LIST_H + 12; // 148
 const NAME_W: i32 = 200;
-const PATTERN_Y: i32 = NAME_Y + ROW_H + 8; // 240
+const PATTERN_Y: i32 = NAME_Y + ROW_H + 8; // 180
 const PATTERN_W: i32 = CONTENT_W - LABEL_W; // 404
-const BTN_Y: i32 = PATTERN_Y + ROW_H + 12; // 276
+const BTN_Y: i32 = PATTERN_Y + ROW_H + 12; // 216
 const BTN_H: i32 = 30;
 const BTN_SAVE_X: i32 = MARGIN;
 const BTN_SAVE_W: i32 = 96;
@@ -65,12 +72,17 @@ const BTN_UP_X: i32 = BTN_DELETE_X + BTN_DELETE_W + 8; // 224
 const BTN_UP_W: i32 = 40;
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_UP_W + 8; // 272
 const BTN_DOWN_W: i32 = 40;
-const HINT_Y: i32 = BTN_Y + BTN_H + 12; // 318
-/// 説明文の予約高さ。**行数を数えて決めない**（#1384）——ja / en で必要な行数が違い、
-/// 折り返しは STATIC が勝手に決める。パネルの残りをそのまま渡し、溢れる余地を残さない。
-const HINT_H: i32 = 112;
+/// 説明は 2 本に分けてある。**1 本にまとめない**——`ftl_message`（行数の見積もりが読む口）は
+/// 1 行で書かれた `key = value` しか扱えないので、複数行の Fluent 値にすると
+/// [`label_heights_fit_both_languages`] が測れなくなり、溢れを見張れなくなる。
+const HINT_Y: i32 = BTN_Y + BTN_H + 12; // 258
+/// 概要は 4 行ぶん（ja / en とも 3 行必要。1 行ぶんを余白として持つ）。
+const HINT_H: i32 = LABEL_LINE_H * 4;
+const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4; // 342
+/// 書式の説明も 4 行ぶん（ja / en とも 3 行必要）。
+const SYNTAX_H: i32 = LABEL_LINE_H * 4;
 
-const ALL_IDS: [i32; 10] = [
+const ALL_IDS: [i32; 11] = [
     ID_MP_LISTBOX,
     ID_MP_NAME_LABEL,
     ID_MP_NAME_EDIT,
@@ -81,10 +93,11 @@ const ALL_IDS: [i32; 10] = [
     ID_MP_BTN_UP,
     ID_MP_BTN_DOWN,
     ID_MP_HINT,
+    ID_MP_SYNTAX,
 ];
 
 /// 位置とサイズを 1 か所で持つ（生成と DPI 変更時の再配置で同じ値を使う）。
-const RECTS: [(i32, i32, i32, i32, i32); 10] = [
+const RECTS: [(i32, i32, i32, i32, i32); 11] = [
     (ID_MP_LISTBOX, MARGIN, LIST_Y, CONTENT_W, LIST_H),
     (ID_MP_NAME_LABEL, MARGIN, NAME_Y + 4, LABEL_W, 20),
     (ID_MP_NAME_EDIT, FIELD_X, NAME_Y, NAME_W, ROW_H),
@@ -95,6 +108,7 @@ const RECTS: [(i32, i32, i32, i32, i32); 10] = [
     (ID_MP_BTN_UP, BTN_UP_X, BTN_Y, BTN_UP_W, BTN_H),
     (ID_MP_BTN_DOWN, BTN_DOWN_X, BTN_Y, BTN_DOWN_W, BTN_H),
     (ID_MP_HINT, MARGIN, HINT_Y, CONTENT_W, HINT_H),
+    (ID_MP_SYNTAX, MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H),
 ];
 
 /// パターンマークのプリセットを編集するパネル。
@@ -189,12 +203,27 @@ pub fn create(
             .build()?;
     }
 
-    ControlBuilder::new(parent, dpi)
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT))
-        .text(&crate::fl!("settings-mark-presets-hint"))
-        .rect(MARGIN, HINT_Y, CONTENT_W, HINT_H)
-        .id(ID_MP_HINT)
-        .build()?;
+    for (id, text, y, height) in [
+        (
+            ID_MP_HINT,
+            crate::fl!("settings-mark-presets-hint"),
+            HINT_Y,
+            HINT_H,
+        ),
+        (
+            ID_MP_SYNTAX,
+            crate::fl!("settings-mark-presets-syntax"),
+            SYNTAX_Y,
+            SYNTAX_H,
+        ),
+    ] {
+        ControlBuilder::new(parent, dpi)
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT))
+            .text(&text)
+            .rect(MARGIN, y, CONTENT_W, height)
+            .id(id)
+            .build()?;
+    }
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
@@ -332,8 +361,8 @@ impl MarkPresetsPanel {
         self.load_selected_into_fields();
     }
 
-    /// 選択行を `delta` だけ動かす（`-1` で上へ、`1` で下へ）。並び順がそのまま `G` の
-    /// ドロップダウンの並び順になる。
+    /// 選択行を `delta` だけ動かす（`-1` で上へ、`1` で下へ）。並び順がそのまま
+    /// 「プリセットでマーク」のポップアップの並び順になる。
     fn move_by(&self, delta: isize) {
         let Some(index) = selected_index(self.listbox) else {
             return;
@@ -378,7 +407,7 @@ impl MarkPresetsPanel {
     }
 }
 
-/// 一覧を登録で組み直す。行は `名前 — パターン`（`G` のドロップダウンと同じ姿）。
+/// 一覧を登録で組み直す。行は `名前 — パターン`（呼び出し側のポップアップと同じ姿）。
 fn populate(listbox: HWND, presets: &[MarkPatternPresetConfig]) {
     unsafe {
         let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
@@ -429,18 +458,45 @@ fn set_text(hwnd: HWND, text: &str) {
 mod tests {
     use super::*;
 
+    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる。
+    ///
+    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
+    /// 必要な行数は言語で違うので、片方だけ測っても意味がない（#1384 の教訓）。
+    #[test]
+    fn label_heights_fit_both_languages() {
+        use crate::presentation::dialogs::layout_constants::{
+            estimated_label_rows, ftl_message, reserved_label_rows,
+        };
+
+        let labels = [
+            ("settings-mark-presets-hint", HINT_H, "概要"),
+            ("settings-mark-presets-syntax", SYNTAX_H, "書式の説明"),
+        ];
+
+        for locale in ["ja", "en"] {
+            for (key, height, what) in labels {
+                let text = ftl_message(locale, key);
+                let needed = estimated_label_rows(&text, CONTENT_W);
+                let reserved = reserved_label_rows(height);
+                assert!(
+                    needed <= reserved,
+                    "{locale} の{what}が {needed} 行必要なのに {reserved} 行しか取っていない: {text}"
+                );
+            }
+        }
+    }
+
     /// レイアウトがパネルの中に収まっていること。
     ///
-    /// 説明文（[`HINT_H`]）はいちばん下にあり、行数を数えずに残りを渡している。ここが
-    /// ボタン帯（`BUTTON_AREA_TOP`）へ食い込むと、実機では**説明の末尾だけが静かに切れる**
-    /// （#1384 と同じ壊れ方で、テストは何も言わない）。
+    /// 説明はいちばん下にあり、ボタン帯（`BUTTON_AREA_TOP`）へ食い込むと実機では
+    /// **説明の末尾だけが静かに切れる**（#1384 と同じ壊れ方で、目視しないと気付けない）。
     #[test]
     fn the_panel_fits_above_the_button_row() {
         use crate::presentation::dialogs::settings_dialog::layout::{
             BUTTON_AREA_TOP, DIALOG_CLIENT_WIDTH, LEFT_PANE_WIDTH,
         };
 
-        let bottom = HINT_Y + HINT_H;
+        let bottom = SYNTAX_Y + SYNTAX_H;
         assert!(
             bottom <= BUTTON_AREA_TOP,
             "パネルの下端 {bottom} が OK / キャンセルの帯 {BUTTON_AREA_TOP} へ食い込んでいる"

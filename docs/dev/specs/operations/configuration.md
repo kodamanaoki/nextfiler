@@ -43,7 +43,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `last_create_dir_enter_created` | `Option<bool>` | 新規フォルダー作成コマンドで前回チェックが入っていたか（「作成後にこのフォルダーを開く」）。次回の初期値に使う。未設定は偽＝従来どおり作った場所に留まる。設定ダイアログには出さず、フォルダーを作成して値が変わったときだけ更新される。詳細は [作成したフォルダーへ進入](commands.md#作成したフォルダーへ進入) |
 | `last_extract_skip_single_root` | `Option<bool>` | 展開コマンドで前回チェックが入っていたか（「中身が単一のフォルダーなら、その階層を作らない」）。次回の初期値に使う。未設定は偽＝従来どおり階層を作る。設定ダイアログには出さず、展開を実行して値が変わったときだけ更新される。**剥がせる書庫かどうかの判定は展開側が持つ**ので、ここに入るのは利用者の意思だけである。詳細は [展開コマンド](commands.md#展開) |
 | `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | 一括リネームダイアログの名前付きプリセット（配列＝ドロップダウンの並び順＝保存順）。設定ダイアログには出さず、ダイアログで保存・削除したときだけ更新される。詳細は [1.22](#122-一括リネームのプリセットbatch_rename_presets) |
-| `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | パターンでマーク（`G`）の名前付きプリセット（配列＝ドロップダウンの並び順＝保存順）。詳細は [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
+| `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | パターンでマーク（`G`）の名前付きプリセット（配列＝ポップアップの並び順＝保存順）。詳細は [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
 | `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
 | `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
 | `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
@@ -1556,8 +1556,8 @@ alternating_row_dark  = "#353535"
 [`Theme`]: ../ui/theme.md
 ### 1.25 パターンマークのプリセット（mark_pattern_presets）
 
-[パターンでマーク](commands.md#パターンでマーク)（`G`）の入力に名前を付けて登録し、入力欄の
-ドロップダウンから呼び出せるようにする（#1487）。
+[パターンでマーク](commands.md#パターンでマーク)（`G`）の入力に名前を付けて登録し、
+[プリセットでマーク](commands.md#プリセットでマーク)のポップアップから呼び出せるようにする（#1487）。
 
 ```toml
 [[mark_pattern_presets]]
@@ -1572,7 +1572,7 @@ pattern = 'm/^img\d+\.jpg$/'
 | キー | 型 | 意味 |
 | --- | --- | --- |
 | `name` | `Option<String>` | 一覧に出す名前。**空欄の登録は一覧に出さない**（選べない項目になるため） |
-| `pattern` | `Option<String>` | `G` の入力欄へそのまま入る 1 行（スイッチ込み）。書式は[パターンでマーク](commands.md#パターンでマーク)を参照 |
+| `pattern` | `Option<String>` | `G` の入力欄へ打つのと同じ 1 行（スイッチ込み）。書式は[パターンでマーク](commands.md#パターンでマーク)を参照 |
 
 **規約**
 

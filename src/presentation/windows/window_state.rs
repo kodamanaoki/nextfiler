@@ -23,6 +23,7 @@ mod initialization;
 pub mod jump_list_controller;
 pub mod layout_controller;
 pub mod locale_controller;
+pub mod mark_preset_menu;
 pub mod migemo_state;
 pub mod navigation_controller;
 pub mod omnibar_controller;

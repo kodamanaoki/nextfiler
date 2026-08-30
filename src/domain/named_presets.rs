@@ -26,8 +26,17 @@ pub fn normalize_name(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-/// 名前が完全一致する登録の位置。
+/// 名前が完全一致する登録の位置。**空の名前はどの登録にも当たらない**。
+///
+/// [`NamedPreset::preset_name`] は「名前が未設定」を空文字へ潰す（config の型はどれも
+/// `Option<String>` で持つ）ので、空文字で引けると**名前の無い登録に当たってしまう**。
+/// [`sanitize`] を通した一覧にはそもそも入っていないが、それを暗黙の前提にすると
+/// [`button_states`] が空欄の名前で「削除」を有効にしうる形になる。ここで弾いておけば
+/// 前提が要らない。
 pub fn find<T: NamedPreset>(presets: &[T], name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
     presets.iter().position(|p| p.preset_name() == name)
 }
 
@@ -36,8 +45,11 @@ pub fn find<T: NamedPreset>(presets: &[T], name: &str) -> Option<usize> {
 /// 名前の無い（または空白だけの）登録は落とす。同名が複数ある設定（手で書けば作れる）は
 /// **先勝ち**で 1 件に畳む——同じ名前が 2 行並ぶと、消したつもりの登録が残る。
 ///
-/// **整えた結果を設定へ書き戻すのは、利用者が保存・削除したときだけ**で、一覧を開いただけでは
-/// 原本に触らない。
+/// **整えるのは読み込んだ側の持ち物だけ**で、この関数は設定を書き戻さない。書き戻しがいつ
+/// 起きるかは呼び出し側で違う——一括リネームのダイアログは保存・削除の操作をしたときだけ、
+/// パターンマークの設定パネルは**そのパネルを触らずに OK を押しても**（設定ダイアログは
+/// 全パネルの `write_to_config` を毎回走らせる）。後者では、手で書いた同名・空名の登録が
+/// OK 一発で畳まれる。
 pub fn sanitize<T: NamedPreset>(presets: Vec<T>) -> Vec<T> {
     let mut out: Vec<T> = Vec::new();
     for mut p in presets {
@@ -168,5 +180,15 @@ mod tests {
         assert_eq!(button_states(&list, "ab"), (true, false));
         // 名前が空なら保存もできない。
         assert_eq!(button_states(&list, "   "), (false, false));
+    }
+
+    #[test]
+    fn an_empty_name_matches_nothing_even_when_one_is_stored() {
+        // `preset_name()` は「名前が未設定」を空文字へ潰すので、空文字で引けてしまうと
+        // 名前の無い登録に当たる。`sanitize` を通す前の一覧でも当たらないことを固定する。
+        let list = vec![Entry::new("", "nameless"), Entry::new("a", "1")];
+        assert_eq!(find(&list, ""), None);
+        assert_eq!(find(&list, "a"), Some(1));
+        assert_eq!(button_states(&list, ""), (false, false));
     }
 }

@@ -73,6 +73,8 @@ toast-user-command-failed = Failed to start the external command
 toast-user-command-unknown-alias = The user command bound to this key no longer exists
 user-commands-truncated = { $count } more not shown
 open-with-truncated = { $count } more not shown
+# Pattern mark presets (#1487)
+mark-preset-truncated = { $count } more not shown
 toast-preview-encoding-unavailable = A text encoding can only be picked while text is shown
 toast-archive-encoding-no-target = Select one archive, or run this inside an archive
 toast-archive-encoding-unsupported = This format stores the encoding of its file names
@@ -122,6 +124,7 @@ menu-edit-undo = Undo(&Z)
 menu-edit-redo = Redo(&Y)
 menu-edit-select-all = Select All(&A)
 menu-mark-pattern = Mark by Pattern(&G)...
+menu-mark-pattern-preset = Mark by Preset(&Q)...
 menu-mark-pattern-toggle = Toggle Last Pattern Mark(&O)
 menu-mark-invert = Invert Marks(&I)
 menu-compare-mark = Mark by Folder Comparison(&W)...
@@ -209,6 +212,7 @@ omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
 # Pattern mark syntax errors (#1487)
 toast-mark-pattern-missing = No pattern was given to mark with
+toast-mark-preset-none = No presets are registered (add them under Settings > General > Pattern Marks)
 toast-mark-pattern-unterminated-regex = The regular expression is not closed (write it as m/…/)
 toast-mark-pattern-invalid-regex = Cannot read the regular expression: {$reason}
 # The flyout opened from a breadcrumb chevron (#825). Both are disabled entries, there so that
@@ -370,6 +374,7 @@ cmd-nav-prev-drive = Previous Drive
 cmd-nav-next-drive = Next Drive
 cmd-edit-select-all = Select All
 cmd-mark-pattern = Mark by pattern
+cmd-mark-pattern-preset = Mark by preset
 cmd-mark-pattern-toggle = Toggle last pattern mark
 cmd-mark-invert = Invert marks
 cmd-compare-mark = Mark by folder comparison
@@ -1318,10 +1323,8 @@ dialog-settings-category-mark-presets = Pattern Marks
 settings-mark-presets-name-label = Name
 settings-mark-presets-pattern-label = Pattern
 settings-mark-presets-btn-save = Save
-settings-mark-presets-hint = Patterns registered here appear in the drop-down of Mark by Pattern (G). Type a name and press Save to add it; saving under an existing name replaces it. The order here is the order in the drop-down.
-    Pattern syntax: [switches] pattern
-    -D folders only / -F files only / -U clear the marks / -! invert the marks / -- end the switches here
-    Write m/…/ for a regular expression (case is ignored; start it with (?-i) to make case matter). Anything else follows the same rules as the instant filter: with * or ? it is a mask matched against the whole name, otherwise it is a substring.
+settings-mark-presets-hint = Patterns registered here can be recalled from Mark by Preset. Type a name and press Save to add one; an existing name is replaced. The order here is the order in the menu.
+settings-mark-presets-syntax = The format is [switches] pattern. -D folders only / -F files only / -U clear marks / -! invert marks / -- end of switches. Write m/…/ for a regular expression (case is ignored; use (?-i) to make it matter).
 
 # Settings export / import (#1504)
 dialog-settings-category-settings-transfer = Export & Import

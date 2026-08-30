@@ -222,6 +222,15 @@ pub enum AppMessage {
     /// [`ShowPopupMenu`](Self::ShowPopupMenu) と別のバリアントなのはそのため——あちらは
     /// 種別だけを運び、中身は開く側がその場で組み直す。
     ShowOpenWithMenu(crate::presentation::windows::window_state::open_with_menu::OpenWithRequest),
+    /// パターンマークの名前付きプリセットを選ぶポップアップを開く（#1487）。
+    ///
+    /// [`ShowOpenWithMenu`](Self::ShowOpenWithMenu) と同じ理由で候補を値で運ぶ（受信側で設定を
+    /// 引き直すと、開いている隙に設定が変わったときに選んだのと違うパターンでマークが走る）。
+    /// 投函を挟むのは、起動元（`FileOpsHandler`）が `&mut WindowState` を握ったまま呼ばれる
+    /// ため（#1725）。
+    ShowMarkPresetMenu(
+        crate::presentation::windows::window_state::mark_preset_menu::MarkPresetRequest,
+    ),
     /// パンくずのセグメントがクリックされた（#676）。`segment_index` は
     /// `BreadcrumbBarOperation::segment_target` へ渡して移動先を引く。
     BreadcrumbSegmentClicked {

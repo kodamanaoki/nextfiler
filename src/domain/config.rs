@@ -355,7 +355,7 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_rename_presets: Option<Vec<BatchRenamePresetConfig>>,
     /// パターンマークの名前付きプリセット（#1487）。`[[mark_pattern_presets]]` の配列で、
-    /// **並び順が `G` のドロップダウンの並び順**。
+    /// **並び順が「プリセットでマーク」のポップアップの並び順**。
     ///
     /// セクションごと無い旧 config は「登録 0 件」として扱う（ドロップダウンが空になるだけ）。
     /// 設定ダイアログの「パターンマーク」で保存・削除したときだけ更新される。
@@ -1740,7 +1740,7 @@ impl NamedPreset for BatchRenamePresetConfig {
 
 /// パターンマークの名前付きプリセット 1 件（#1487）。`[[mark_pattern_presets]]` の 1 要素。
 ///
-/// 中身は `G` の入力欄へそのまま入る**生の 1 行**（スイッチ込み）。解析結果を分解して持たない
+/// 中身は `G` の入力欄へ打つのと同じ**生の 1 行**（スイッチ込み）。解析結果を分解して持たない
 /// のは、書式を足したときに config 側のスキーマを追いかけずに済むからで、書き方の妥当性は
 /// 呼び出したときに [`MarkPatternSpec`] が判定する——**設定に書けること**と**実行できること**を
 /// 分けておけば、書式が読めない登録があっても一覧そのものは開ける。
@@ -1753,9 +1753,9 @@ impl NamedPreset for BatchRenamePresetConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct MarkPatternPresetConfig {
-    /// 一覧に出す名前。空欄の登録は一覧に出さない（選べない項目になるため）。
+    /// ポップアップに出す名前。空欄の登録は出さない（選べない項目になるため）。
     pub name: Option<String>,
-    /// `G` の入力欄へ入れる 1 行（`-D *.txt` / `m/^img\d+/` など）。
+    /// 適用するパターン 1 行（`-D *.txt` / `m/^img\d+/` など）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
 }

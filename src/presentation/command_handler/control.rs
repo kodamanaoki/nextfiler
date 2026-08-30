@@ -46,24 +46,6 @@ impl ControlEventHandler {
             let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
             // 検索モード（#649）中は COMBOBOX の意味が「検索語入力」になる。
             let search_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Search;
-            // マークモード（#860）中は COMBOBOX の意味が「マークするパターン入力」になり、
-            // ドロップダウンはプリセット一覧（#1487）になる。
-            let mark_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Mark;
-
-            // マークモード: リストから選んだプリセットのパターンを入力欄へ入れる。適用は
-            // しない（確定は Enter のまま）。矢印での選択変更（CBN_SELCHANGE）でも入れるのは、
-            // COMBOBOX がそのタイミングで行の見出しを入力欄へ写してしまうためで、
-            // ここで上書きしないと `名前 — パターン` がそのまま確定対象になる。
-            if mark_mode {
-                match code {
-                    CBN_SELENDOK | CBN_SELCHANGE => {
-                        OmnibarController::apply_selected_mark_preset(state);
-                        return Some(LRESULT(0));
-                    }
-                    CBN_SETFOCUS => return Some(LRESULT(0)),
-                    _ => {}
-                }
-            }
 
             // コマンドモード: 入力でコマンド候補を絞り込み、リスト確定（クリック/Enter-in-list）で実行。
             if command_mode {
@@ -118,8 +100,8 @@ impl ControlEventHandler {
             //
             // **除外を並べるのではなく、許す姿を書く**（#1487）。モードを足すたびにここへ
             // `!xxx_mode` を書き足す形だと、書き忘れた新モードのドロップダウンが「選んだら
-            // どこかへ移動する」帯になる——マークモードは #1487 でプリセットを載せるまで、
-            // まさにその状態で残っていた。
+            // どこかへ移動する」帯になる——マークモードは、キーでは開けないものの帯には
+            // 履歴が載ったままで、実際にその状態で残っていた。
             if code == CBN_SELCHANGE
                 && matches!(
                     state.ui.ui_components.omnibar_mode,

@@ -226,7 +226,29 @@ fn parse_matcher(pattern: &str) -> Result<MarkMatcher, MarkPatternError> {
         .case_insensitive(true)
         .build()
         .map(MarkMatcher::Regex)
-        .map_err(|e| MarkPatternError::InvalidRegex(e.to_string()))
+        .map_err(|e| MarkPatternError::InvalidRegex(reason_of(&e.to_string())))
+}
+
+/// regex クレートのエラーから、**利用者に見せる 1 行**を取り出す。
+///
+/// あちらのメッセージは複数行で、肝心の理由は最終行にある:
+///
+/// ```text
+/// regex parse error:
+///     [a-
+///     ^^
+/// error: unclosed character class
+/// ```
+///
+/// これをそのままトーストへ渡すと、固定幅 1 行・末尾省略で描かれるので
+/// `regex parse error:…` で切れ、**理由だけが確実に消える**。行そのものを選び直す。
+fn reason_of(message: &str) -> String {
+    message
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or(message)
+        .to_string()
 }
 
 #[cfg(test)]
@@ -383,7 +405,21 @@ mod tests {
         let MarkPatternError::InvalidRegex(message) = err("m/[a-/") else {
             panic!("正規表現の誤りとして報告されるべき");
         };
-        assert!(!message.is_empty(), "理由を持たない報告は直しようがない");
+        // 空でないことだけを見ると、`regex parse error:` の 1 行目でも通ってしまう
+        // ——トーストは 1 行・末尾省略で描くので、それでは理由が届かない。
+        assert_eq!(message, "error: unclosed character class");
+        assert!(!message.contains('\n'), "トーストは 1 行しか描かない");
+    }
+
+    #[test]
+    fn the_reason_is_the_last_line_of_a_multi_line_error() {
+        // regex クレートの書式そのもの（理由は最終行にある）。
+        let raw = "regex parse error:\n    [a-\n    ^^\nerror: unclosed character class\n";
+        assert_eq!(reason_of(raw), "error: unclosed character class");
+        // 1 行しか無いメッセージはそのまま。
+        assert_eq!(reason_of("boom"), "boom");
+        // 空なら元の文字列へ落ちる（理由を失って空文字を出さない）。
+        assert_eq!(reason_of("   "), "   ");
     }
 
     #[test]
