@@ -210,9 +210,9 @@ omnibar-search-placeholder = 検索
 omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
 # パターンマークの書式エラー（#1487）
 toast-mark-pattern-missing = マークするパターンが指定されていません
-toast-mark-preset-none = プリセットが登録されていません（設定の「一般 > パターンマーク」で登録します）
-toast-mark-pattern-unterminated-regex = 正規表現が閉じていません（m/…/ の形で書いてください）
-toast-mark-pattern-invalid-regex = 正規表現を読めません: {$reason}
+toast-mark-preset-none = プリセットが登録されていません
+toast-mark-pattern-unterminated-regex = 正規表現を m/…/ で閉じてください
+toast-mark-pattern-invalid-regex = 正規表現の誤り: {$reason}
 # パンくずのシェブロンから開くフライアウト（#825）。無効項目として並べる 2 つで、
 # 「開いたのに何も無い」「上限で切った」を黙らせないためにある。
 breadcrumb-flyout-empty = サブフォルダーはありません

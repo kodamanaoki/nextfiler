@@ -212,9 +212,9 @@ omnibar-search-placeholder = Search
 omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
 # Pattern mark syntax errors (#1487)
 toast-mark-pattern-missing = No pattern was given to mark with
-toast-mark-preset-none = No presets are registered (add them under Settings > General > Pattern Marks)
-toast-mark-pattern-unterminated-regex = The regular expression is not closed (write it as m/…/)
-toast-mark-pattern-invalid-regex = Cannot read the regular expression: {$reason}
+toast-mark-preset-none = No presets are registered
+toast-mark-pattern-unterminated-regex = Close the regular expression with m/…/
+toast-mark-pattern-invalid-regex = Bad regular expression: {$reason}
 # The flyout opened from a breadcrumb chevron (#825). Both are disabled entries, there so that
 # "opened but nothing in it" and "cut off at the cap" are never silent.
 breadcrumb-flyout-empty = No subfolders

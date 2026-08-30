@@ -761,6 +761,51 @@ mod tests {
         assert!(text_left_padding(true) + TOAST_TEXT_RIGHT_PADDING < TOAST_WIDTH);
     }
 
+    /// パターンマーク（#1487）のトーストが、**1 行に収まる**こと。
+    ///
+    /// トーストは固定幅・`DT_SINGLELINE | DT_END_ELLIPSIS` で描くので、長すぎる文言は
+    /// **末尾が黙って `…` に化ける**。実機検証で ja の「正規表現が閉じていません（m/…/ の形で
+    /// 書いてください）」が「…書いてくださ…」になり、**書き方の案内である括弧の中が消えて
+    /// いた**——設定パネルのラベルが枠の下で切れるのと同じ壊れ方（#1384）で、こちらは
+    /// エラーにも警告にもならない。
+    ///
+    /// 幅はハイコントラスト（グリフのぶんテキスト領域が狭い）で測る。両方の姿で収まる。
+    ///
+    /// **対象を #1487 の 4 本に絞っている**のは、既存のトーストにこの検査を一斉に掛けると
+    /// 今回の変更と無関係な文言まで巻き込むため。次に足す人がここへ 1 行足せる形にしてある。
+    #[test]
+    fn the_pattern_mark_toasts_fit_on_one_line() {
+        use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
+
+        // 置換の入る文言は**前置きだけ**を測る（差し込む値の長さは決められない）。
+        let keys = [
+            ("toast-mark-pattern-missing", false),
+            ("toast-mark-preset-none", false),
+            ("toast-mark-pattern-unterminated-regex", false),
+            ("toast-mark-pattern-invalid-regex", true),
+        ];
+        let width = TOAST_WIDTH - text_left_padding(true) - TOAST_TEXT_RIGHT_PADDING;
+
+        for locale in ["ja", "en"] {
+            for (key, has_placeholder) in keys {
+                let text = ftl_message(locale, key);
+                let measured = match has_placeholder {
+                    true => text
+                        .split_once('{')
+                        .unwrap_or_else(|| panic!("{key} に置換が無い（表の側を直す）"))
+                        .0
+                        .to_string(),
+                    false => text,
+                };
+                assert_eq!(
+                    estimated_label_rows(&measured, width),
+                    1,
+                    "{locale} の {key} が 1 行に収まらない（末尾が `…` に化ける）: {measured}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn kind_glyphs_are_all_distinct() {
         for (i, a) in KINDS.iter().enumerate() {
