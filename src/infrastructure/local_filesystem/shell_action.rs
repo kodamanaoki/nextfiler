@@ -502,7 +502,7 @@ pub(crate) fn restore_items_deleted_under(
 ///
 /// **COM 初期化を要求する**（未初期化だと `CO_E_NOTINITIALIZED`。実測）。掃き出しを使う側は
 /// これを**構築時に**引いて、COM を張り忘れた回をその場で赤くする
-/// （[`swept_temp_dir`](crate::tests::recycle_bin::swept_temp_dir)）——`Drop` の中で気付いても
+/// （[`temp_dir`](crate::tests::recycle_bin::temp_dir)）——`Drop` の中で気付いても
 /// 報告できるのは `eprintln!` だけで、残骸が黙って増える側へ倒れる。
 pub(crate) fn deleted_from_key() -> Result<PROPERTYKEY, AppError> {
     let mut key = PROPERTYKEY::default();

@@ -34,6 +34,21 @@
 //! 構築形が増えても・`let fs: LocalFileSystem = Default::default();` のように構築式に型名が
 //! 出なくても、束縛は結び付く。
 //!
+//! # 掃き出しは選べないこと（#1929）
+//!
+//! 上の規則が縛れるのは「テストが自分で書いたごみ箱送り」だけで、**被テストの内部**で起きる
+//! ごみ箱送り（FS 跨ぎ move の出所削除）には届かない。そちらは `recycle_bin::temp_dir` の
+//! 掃き出しが受け持つが、#1920 ではそれを**別の関数で opt-in**にしていた——素の一時
+//! ディレクトリを選んだテストは掃き出されず、走査も下の
+//! [`the_sanctioned_guard_is_alive`] も反応しないまま残骸が単調に増える。#1920 自身が
+//! その形で 149 件まで進んでいた。
+//!
+//! いま入口は 1 つで、返るのは常に掃き出す型である。**その状態を機械で保つ**のが
+//! [`the_sanctioned_guard_is_alive`] の後半で、集約先が「掃き出さない一時ディレクトリ」を
+//! 公開していないことを見る。名前で 1 つずつ数えるのではなく `pub fn … -> …TempDir` を
+//! **全部集めて**綴りを検査するので、`temp_dir` を素の型へ戻しても・素の型を返す 2 本目を
+//! 足しても、どちらも赤くなる。
+//!
 //! # 届かないところ
 //!
 //! 字句だけで見ているので、**受け手の型を関数の戻り値から辿ることはできない**——
@@ -246,6 +261,35 @@ fn tests_never_send_to_the_real_recycle_bin_without_a_guard() {
     );
 }
 
+/// 掃き出しを持つ一時ディレクトリの型名。
+///
+/// 集約先が公開する「一時ディレクトリを配る入口」は、すべてこの型を返さなければならない。
+fn swept_type() -> String {
+    format!("{}{}", "Swept", "TempDir")
+}
+
+/// `code` の中の `pub fn … -> T` のうち、`T` が一時ディレクトリを名乗るものの**戻り値の綴り**。
+///
+/// **名前で 1 つずつ数えない。** 「`temp_dir` が掃き出す型を返すこと」だけを見ると、素の型を
+/// 返す 2 本目の入口を足された回に黙る——それは #1929 で外した opt-in がそのまま戻る形である。
+/// `pub fn` を全部集めて綴りを検査すれば、どちらの戻り方も同じ 1 つで拾える。
+fn public_temp_dir_returns(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("pub fn ") {
+        let rest = &code[at..];
+        // 本体の手前までが署名。`->` が無ければ戻り値は `()` なので対象外。
+        let Some(body) = rest.find('{') else { continue };
+        let Some(arrow) = rest[..body].find("->") else {
+            continue;
+        };
+        let ret = rest[arrow + 2..body].trim();
+        if ret.contains("TempDir") {
+            out.push(ret.to_string());
+        }
+    }
+    out
+}
+
 /// 集約先が生きていること。
 ///
 /// 上の検査は「禁じた形が無い」しか言わないので、`recycle_bin.rs` を消しても緑になる。
@@ -279,6 +323,24 @@ fn the_sanctioned_guard_is_alive() {
             "{OWNER} の実装に `{name}` が見当たらない。集約先が空振りしている"
         );
     }
+
+    // **掃き出しを opt-in へ戻せないこと**（#1929）。集約先が配る一時ディレクトリは全部が
+    // 掃き出す型でなければならない——素の型を返す入口が 1 本でも在れば、それを選んだテストの
+    // 残骸は誰にも拾われず、ここまでの検査は全部緑のまま通る。
+    let swept = swept_type();
+    let returns = public_temp_dir_returns(&code);
+    assert!(
+        !returns.is_empty(),
+        "{OWNER} が一時ディレクトリを配っていない。入口が移動したならこの検査を更新すること"
+    );
+    let plain: Vec<&String> = returns.iter().filter(|r| !r.contains(&swept)).collect();
+    assert!(
+        plain.is_empty(),
+        "{OWNER} が掃き出さない一時ディレクトリを公開している（#1929 の opt-in が戻っている）: \
+         {plain:?}\n\
+         被テストの内部で起きるごみ箱送りは走査で縛れないので、選べる形にすると\
+         選び損ねた回が黙って残骸を増やす。"
+    );
 }
 
 /// 走査器の固定テスト。
@@ -406,4 +468,65 @@ fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
     // 同じファイルに複数あれば全部を行番号付きで挙げること（1 件で打ち切らない）。
     let two = format!("let fs = {new};\nfs.{trash}a);\nfs.{trash}b);\n");
     assert_eq!(offending_lines(&two), vec![2, 3]);
+}
+
+/// 「掃き出さない入口が無い」を見る側の固定テスト（#1929）。
+///
+/// この検査も「違反ゼロ」を主張するだけなので、集め方を壊しても本体は緑のまま通る。
+/// **拾うべき形を拾うこと**と**拾ってはいけない形を拾わないこと**の両方を組み立てた入力で
+/// 固定する。とくに `pub` でない入口を拾ってしまうと、集約先の中だけで使う素の
+/// `marked_temp_dir` が違反に化けて、検査が使い物にならなくなる。
+#[test]
+fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
+    let swept = swept_type();
+    let plain = format!("{}{}", "tempfile::", "TempDir");
+
+    let cases: [(&str, String, Vec<String>); 7] = [
+        (
+            "掃き出す型を返す公開の入口",
+            format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
+            vec![swept.clone()],
+        ),
+        (
+            "素の型へ戻された公開の入口（#1929 の opt-in の復活）",
+            format!("pub fn temp_dir() -> {plain} {{\n    todo!()\n}}"),
+            vec![plain.clone()],
+        ),
+        (
+            "素の型を返す 2 本目を足した形（名前で数えると見落とす）",
+            format!(
+                "pub fn temp_dir() -> {swept} {{\n    todo!()\n}}\n\
+                 pub fn plain_temp_dir() -> {plain} {{\n    todo!()\n}}"
+            ),
+            vec![swept.clone(), plain.clone()],
+        ),
+        (
+            "公開していない入口（集約先の中だけで使う素の一時ディレクトリ）",
+            format!("fn marked_temp_dir() -> {plain} {{\n    todo!()\n}}"),
+            Vec::new(),
+        ),
+        (
+            "一時ディレクトリを返さない公開関数",
+            "pub fn path(&self) -> &Path {\n    self.temp.path()\n}".to_string(),
+            Vec::new(),
+        ),
+        (
+            "戻り値の無い公開関数",
+            "pub fn drop_it(&mut self) {\n    todo!()\n}".to_string(),
+            Vec::new(),
+        ),
+        (
+            "署名が行をまたぐ形（整形で普通に起きる）",
+            format!("pub fn temp_dir(\n) -> {swept} {{\n    todo!()\n}}"),
+            vec![swept.clone()],
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        assert_eq!(
+            public_temp_dir_returns(&src),
+            expected,
+            "{name}: 集めた戻り値が期待と違う（入力: {src}）"
+        );
+    }
 }

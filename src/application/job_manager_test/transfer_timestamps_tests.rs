@@ -204,8 +204,8 @@ fn streaming_copy_restores_folder_modified_times() {
 #[test]
 fn streaming_move_restores_folder_modified_times() {
     let _com = ComScope::new();
-    // 出所削除はジョブ内部の**ごみ箱送り**なので、掃き出すディレクトリを使う（#1920）。
-    let temp = recycle_bin::swept_temp_dir();
+    // 出所削除はジョブ内部の**ごみ箱送り**。`temp_dir` の掃き出しが引き受ける（#1920 / #1929）。
+    let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
     let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
@@ -323,8 +323,8 @@ fn streaming_copy_restores_file_modified_time_for_an_empty_file() {
 #[test]
 fn streaming_move_restores_file_modified_time() {
     let _com = ComScope::new();
-    // 出所削除はジョブ内部の**ごみ箱送り**なので、掃き出すディレクトリを使う（#1920）。
-    let temp = recycle_bin::swept_temp_dir();
+    // 出所削除はジョブ内部の**ごみ箱送り**。`temp_dir` の掃き出しが引き受ける（#1920 / #1929）。
+    let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
     let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
