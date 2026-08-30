@@ -37,6 +37,7 @@ toast-join-not-a-part = 連番のパート（.001 / .002 …）ではありま�
 toast-attr-unsupported = この場所は属性変更に対応していません
 toast-properties-unsupported = この場所はプロパティの表示に対応していません
 toast-timestamp-unsupported = この場所はタイムスタンプ変更に対応していません
+toast-timestamp-shift-skipped = {$count} 個の項目をずらせませんでした（元の日時が分からないか、ずらした先が扱える範囲を超えます）
 toast-undo-nothing = これ以上取り消す操作はありません
 toast-redo-nothing = これ以上やり直す操作はありません
 toast-undo-not-reversible = 直前の操作は取り消せません
@@ -530,6 +531,10 @@ dialog-timestamp-title = タイムスタンプ変更
 dialog-timestamp-created = 作成日時を変更
 dialog-timestamp-modified = 更新日時を変更
 dialog-timestamp-accessed = アクセス日時を変更
+dialog-timestamp-mode-absolute = 日時を指定
+dialog-timestamp-mode-relative = 日時をずらす
+dialog-timestamp-shift-hint = 年:月:日 時:分:秒（時刻だけなら 時:分:秒）。符号は組ごとに付きます。例: -0:0:1 -1:0:0 ＝ 1 日と 1 時間前
+dialog-timestamp-shift-invalid = ずらす量の書き方が正しくありません。年:月:日 時:分:秒 の形で、各組とも 3 つの数を : で区切って入力してください。
 dialog-attr-target-multiple = {$count} 個の項目
 
 # ファイルタグ（#641 / #1317）

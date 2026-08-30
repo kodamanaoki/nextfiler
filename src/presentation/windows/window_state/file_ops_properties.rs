@@ -2,10 +2,11 @@ use super::WindowState;
 use crate::domain::FileItem;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileTimestamps, TimestampSupport};
+use crate::domain::file_system::{FileTimestamps, TimestampKinds, TimestampSupport};
+use crate::domain::timestamp_shift::TimestampShift;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::property_dialog::PropertyDialog;
-use crate::presentation::dialogs::timestamp_dialog::TimestampDialog;
+use crate::presentation::dialogs::timestamp_dialog::{TimestampChangeSpec, TimestampDialog};
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::undo_controller::{
     AttrChangeItem, JobHistoryContext, OperationRecord, TimestampChangeItem,
@@ -434,22 +435,65 @@ impl FilePropertiesController {
             LayoutController::restore_focus(state);
             return;
         };
-        if spec.created.is_none() && spec.modified.is_none() && spec.accessed.is_none() {
+        Self::submit_timestamp_change(state, active_fs, items, spec, window);
+    }
+
+    /// ダイアログが確定した指定を、対象ごとの新日時へ展開してジョブへ投入する（#1465）。
+    ///
+    /// ダイアログを開く手前（能力判定・対象の決定）と切り離してあるのは、**モードによって
+    /// 分かれるのは新日時の作り方だけ**で、旧日時の捕捉も履歴の登録も投入も共通だから。
+    /// ここだけを直接呼べばモーダルを開かずに展開を測れる。
+    fn submit_timestamp_change(
+        state: &mut WindowState,
+        active_fs: Arc<dyn FileSystem>,
+        items: Vec<FileItem>,
+        spec: TimestampChangeSpec,
+        window: HWND,
+    ) {
+        if spec.is_no_change() {
             LayoutController::restore_focus(state);
             return;
         }
+        let kinds = spec.kinds();
 
-        // 各項目に一様な新日時を適用する。旧日時は変更する種別のみ捕捉して Undo に使う。
+        // 旧日時は変更する種別のみ捕捉する。Undo に使うのはどちらのモードでも同じで、
+        // 相対シフトではこれが**新日時の基準**そのものになる。
         let mut undo_items = Vec::with_capacity(items.len());
         let mut entries: Vec<(PathBuf, FileTimestamps)> = Vec::with_capacity(items.len());
+        let mut skipped = 0usize;
         for item in &items {
-            let old = Self::capture_old_timestamps(&active_fs, item, &spec);
+            let old = Self::capture_old_timestamps(&active_fs, item, kinds);
+            let new = match spec {
+                TimestampChangeSpec::Absolute(ts) => ts,
+                // 元の日時を求められない項目は**その項目ごと**対象から外す。種別ごとに落とすと、
+                // チェックしたのに動かなかった日時が黙って残る（#1621 が嫌ったのと同じ形）。
+                TimestampChangeSpec::Relative { shift, .. } => {
+                    match Self::shifted_timestamps(&old, kinds, &shift) {
+                        Some(new) => new,
+                        None => {
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+            };
             undo_items.push(TimestampChangeItem {
                 path: item.path.clone(),
                 old,
-                new: spec,
+                new,
             });
-            entries.push((item.path.clone(), spec));
+            entries.push((item.path.clone(), new));
+        }
+
+        if skipped > 0 {
+            Self::toast_warn(
+                state,
+                crate::fl!("toast-timestamp-shift-skipped", count = skipped),
+            );
+        }
+        if entries.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
         }
 
         // 属性変更と同じく、実際に適用できた subset だけを履歴へ載せる（#939）。
@@ -515,22 +559,46 @@ impl FilePropertiesController {
     fn capture_old_timestamps(
         fs: &Arc<dyn FileSystem>,
         item: &FileItem,
-        spec: &FileTimestamps,
+        kinds: TimestampKinds,
     ) -> FileTimestamps {
         let read = fs
             .as_writable()
             .and_then(|w| w.read_timestamps(&item.path).ok());
         let mut old = FileTimestamps::default();
-        if spec.created.is_some() {
+        if kinds.created {
             old.created = read.and_then(|r| r.created);
         }
-        if spec.modified.is_some() {
+        if kinds.modified {
             old.modified = read.and_then(|r| r.modified).or(item.last_modified);
         }
-        if spec.accessed.is_some() {
+        if kinds.accessed {
             old.accessed = read.and_then(|r| r.accessed);
         }
         old
+    }
+
+    /// 旧日時をシフトして新日時を作る（#1465）。変更する種別のうち **1 つでも**基準を取れない、
+    /// あるいはシフト結果が表現できる範囲を外れるなら `None`＝この項目は対象から外す。
+    ///
+    /// 全か無かにするのは、種別ごとに落とすと「作成日時だけずれて更新日時は元のまま」という
+    /// 中途半端な結果が黙って残るため。件数は呼び出し側がトーストで知らせる。
+    fn shifted_timestamps(
+        old: &FileTimestamps,
+        kinds: TimestampKinds,
+        shift: &TimestampShift,
+    ) -> Option<FileTimestamps> {
+        let mut new = FileTimestamps::default();
+        for (wanted, base, slot) in [
+            (kinds.created, old.created, &mut new.created),
+            (kinds.modified, old.modified, &mut new.modified),
+            (kinds.accessed, old.accessed, &mut new.accessed),
+        ] {
+            if !wanted {
+                continue;
+            }
+            *slot = Some(shift.apply(base?)?);
+        }
+        Some(new)
     }
 
     fn toast_warn(state: &mut WindowState, message: String) {
@@ -1128,7 +1196,7 @@ mod tests {
         with_old.last_modified = Some(stamp);
 
         let record = |item: &FileItem| {
-            let old = FilePropertiesController::capture_old_timestamps(&fs, item, &spec);
+            let old = FilePropertiesController::capture_old_timestamps(&fs, item, spec.kinds());
             OperationRecord::UpdateTimestamps {
                 fs: fs.clone(),
                 items: vec![TimestampChangeItem {
@@ -1140,7 +1208,8 @@ mod tests {
         };
 
         assert_eq!(
-            FilePropertiesController::capture_old_timestamps(&fs, &without_old, &spec).modified,
+            FilePropertiesController::capture_old_timestamps(&fs, &without_old, spec.kinds())
+                .modified,
             None,
             "旧値の供給元が無い（read_timestamps 非対応 かつ last_modified が空）"
         );
@@ -1175,6 +1244,304 @@ mod tests {
             shown_properties(&local_fs).is_empty(),
             "ローカル FS を引いてはならない: {:?}",
             local_fs.get_calls()
+        );
+    }
+
+    // ─── 相対シフト（#1465） ──────────────────────────────────────────────
+
+    /// ローカル時刻から `SystemTime` を作る。
+    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> std::time::SystemTime {
+        use chrono::TimeZone;
+        chrono::Local
+            .with_ymd_and_hms(y, mo, d, h, mi, s)
+            .single()
+            .expect("基準日時を作れない")
+            .into()
+    }
+
+    /// `SystemTime` をローカルの年月日時分秒へ戻す（比較用）。
+    fn parts(t: std::time::SystemTime) -> (i32, u32, u32, u32, u32, u32) {
+        use chrono::{Datelike, Timelike};
+        let dt: chrono::DateTime<chrono::Local> = t.into();
+        (
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+        )
+    }
+
+    /// 更新日時を持つ項目（`ModifiedOnly` の FS では、これが旧日時の唯一の供給元）。
+    fn item_modified_at(name: &str, path: &str, modified: std::time::SystemTime) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            FileType::File,
+            0,
+            Some(modified),
+            0,
+        )
+    }
+
+    /// 更新日時だけを変更する指定。
+    fn modified_only() -> crate::domain::file_system::TimestampKinds {
+        TimestampKinds {
+            modified: true,
+            ..Default::default()
+        }
+    }
+
+    /// 相対シフトを投入できる状態（ジョブマネージャー付き）と FS を作る。
+    fn state_for_shift() -> (WindowState, Arc<MockFileSystem>) {
+        let fs = Arc::new(
+            MockFileSystem::new(vec!["C:\\dir\\a.txt", "C:\\dir\\b.txt"])
+                .timestamp_support(TimestampSupport::ModifiedOnly),
+        );
+        let mut state = create_test_state_with_fs(fs.clone());
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        (state, fs)
+    }
+
+    /// 投入した一括変更の内訳（Undo 用に控えた旧日時と新日時）を取り出す。
+    fn submitted_timestamp_items(
+        state: &WindowState,
+    ) -> Vec<(PathBuf, FileTimestamps, FileTimestamps)> {
+        state
+            .ui
+            .undo
+            .pending
+            .values()
+            .find_map(|ctx| match ctx {
+                JobHistoryContext::ForwardBulkChange(OperationRecord::UpdateTimestamps {
+                    items,
+                    ..
+                }) => Some(
+                    items
+                        .iter()
+                        .map(|i| (i.path.clone(), i.old, i.new))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// #1465: 相対シフトの新日時は**項目ごとにその項目の旧日時から**求める。
+    ///
+    /// 絶対指定は全項目へ同じ値を配れるが、相対シフトで同じことをすると（例えばフォーカス行の
+    /// 日時を全員に配ると）、選択した全ファイルの日時が 1 つに揃ってしまう——時計ズレ補正が
+    /// 壊すのは、まさに残したいはずの撮影順序になる。
+    #[test]
+    fn a_relative_shift_starts_from_each_item_own_timestamp() {
+        let (mut state, fs) = state_for_shift();
+        let items = vec![
+            item_modified_at("a.txt", "C:\\dir\\a.txt", at(2026, 8, 30, 10, 0, 0)),
+            item_modified_at("b.txt", "C:\\dir\\b.txt", at(2020, 2, 29, 23, 30, 0)),
+        ];
+
+        FilePropertiesController::submit_timestamp_change(
+            &mut state,
+            fs.clone(),
+            items,
+            TimestampChangeSpec::Relative {
+                kinds: modified_only(),
+                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("読める"),
+            },
+            null_window(),
+        );
+
+        let submitted = submitted_timestamp_items(&state);
+        assert_eq!(submitted.len(), 2, "2 件とも投入されるべき");
+        assert_eq!(
+            submitted
+                .iter()
+                .map(|(path, _, new)| (path.clone(), parts(new.modified.expect("新日時が無い"))))
+                .collect::<Vec<_>>(),
+            vec![
+                (PathBuf::from("C:\\dir\\a.txt"), (2026, 8, 29, 10, 0, 0)),
+                (PathBuf::from("C:\\dir\\b.txt"), (2020, 2, 28, 23, 30, 0)),
+            ],
+            "各項目の旧日時から 1 日戻した値になっていない"
+        );
+        assert_eq!(
+            submitted[0].1.modified.map(parts),
+            Some((2026, 8, 30, 10, 0, 0)),
+            "旧日時は控えたまま（Undo はこれを書き戻す）"
+        );
+    }
+
+    /// #1465: 元の日時を求められない項目は**その項目ごと**外し、投入は残りだけで続ける。
+    ///
+    /// 種別ごとに落とすと「チェックしたのに動かなかった日時」が黙って残る（#1621 が嫌った
+    /// 黙った no-op と同じ形）。一方で、ツリー（#1527）のように「1 件でも欠けたら始めない」には
+    /// しない——リスト入口は対象が複数あるので、旧日時を取れた項目まで巻き込んで止めるのは
+    /// 行き過ぎになる（#1621 の可逆性判定と同じ按分）。件数はトーストで知らせる。
+    #[test]
+    fn an_item_without_a_readable_timestamp_is_left_out_of_the_shift() {
+        let (mut state, fs) = state_for_shift();
+        let items = vec![
+            item_modified_at("a.txt", "C:\\dir\\a.txt", at(2026, 8, 30, 10, 0, 0)),
+            // `ModifiedOnly` の FS は `read_timestamps` を持たないので、`last_modified` の
+            // 無い項目には旧日時の供給元が 1 つも無い。
+            file_item("b.txt", "C:\\dir\\b.txt"),
+        ];
+
+        FilePropertiesController::submit_timestamp_change(
+            &mut state,
+            fs.clone(),
+            items,
+            TimestampChangeSpec::Relative {
+                kinds: modified_only(),
+                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("読める"),
+            },
+            null_window(),
+        );
+
+        let submitted = submitted_timestamp_items(&state);
+        assert_eq!(
+            submitted
+                .iter()
+                .map(|(p, _, _)| p.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("C:\\dir\\a.txt")],
+            "旧日時を取れない項目を投入してはならない"
+        );
+    }
+
+    /// #1465: 1 件も基準を取れなければジョブを投入しない（履歴も残さない）。
+    ///
+    /// 空の `entries` を投げても `request_update_timestamps` は `None` を返すが、その手前で
+    /// 止めておかないと「何も起きないのに操作が 1 つ進んだ」ように見える。
+    #[test]
+    fn a_shift_with_no_readable_item_submits_nothing() {
+        let (mut state, fs) = state_for_shift();
+
+        FilePropertiesController::submit_timestamp_change(
+            &mut state,
+            fs.clone(),
+            vec![file_item("a.txt", "C:\\dir\\a.txt")],
+            TimestampChangeSpec::Relative {
+                kinds: modified_only(),
+                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("読める"),
+            },
+            null_window(),
+        );
+
+        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブを投入している");
+        assert!(
+            submitted_timestamp_items(&state).is_empty(),
+            "履歴へ載せてはならない"
+        );
+    }
+
+    /// #1465: 量が 0 の相対シフトは、種別を 1 つもチェックしていない絶対指定と同じ扱い。
+    #[test]
+    fn a_zero_shift_submits_nothing() {
+        let (mut state, fs) = state_for_shift();
+
+        FilePropertiesController::submit_timestamp_change(
+            &mut state,
+            fs.clone(),
+            vec![item_modified_at(
+                "a.txt",
+                "C:\\dir\\a.txt",
+                at(2026, 8, 30, 10, 0, 0),
+            )],
+            TimestampChangeSpec::Relative {
+                kinds: modified_only(),
+                shift: TimestampShift::parse("0:0:0 0:0:0").expect("読める"),
+            },
+            null_window(),
+        );
+
+        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブを投入している");
+    }
+
+    /// #1465: 絶対指定は従来どおり**全項目へ同じ新日時**を配る（非回帰）。
+    #[test]
+    fn an_absolute_specification_still_gives_every_item_the_same_value() {
+        let (mut state, fs) = state_for_shift();
+        let target = at(2000, 1, 1, 0, 0, 0);
+        let items = vec![
+            item_modified_at("a.txt", "C:\\dir\\a.txt", at(2026, 8, 30, 10, 0, 0)),
+            item_modified_at("b.txt", "C:\\dir\\b.txt", at(2020, 2, 29, 23, 30, 0)),
+        ];
+
+        FilePropertiesController::submit_timestamp_change(
+            &mut state,
+            fs.clone(),
+            items,
+            TimestampChangeSpec::Absolute(FileTimestamps {
+                modified: Some(target),
+                ..Default::default()
+            }),
+            null_window(),
+        );
+
+        let submitted = submitted_timestamp_items(&state);
+        assert_eq!(submitted.len(), 2);
+        for (path, _, new) in &submitted {
+            assert_eq!(
+                new.modified,
+                Some(target),
+                "{} に別の値が配られた",
+                path.display()
+            );
+        }
+    }
+
+    /// #1465: シフトの全か無か。変更する種別のうち 1 つでも基準が無ければ項目ごと外す。
+    ///
+    /// 種別ごとに落とすと「作成日時だけずれて更新日時は元のまま」という中途半端な結果が
+    /// 黙って残る。表現できる範囲を外れる結果も同じ扱いで、書けても直せない日時を作らない。
+    #[test]
+    fn a_shift_is_all_or_nothing_within_one_item() {
+        let both = TimestampKinds {
+            created: true,
+            modified: true,
+            ..Default::default()
+        };
+        let one_day = TimestampShift::parse("0:0:1 0:0:0").expect("読める");
+        let old_both = FileTimestamps {
+            created: Some(at(2026, 8, 30, 9, 0, 0)),
+            modified: Some(at(2026, 8, 30, 10, 0, 0)),
+            ..Default::default()
+        };
+
+        let shifted = FilePropertiesController::shifted_timestamps(&old_both, both, &one_day)
+            .expect("両方に基準があるので求まる");
+        assert_eq!(
+            (
+                shifted.created.map(parts),
+                shifted.modified.map(parts),
+                shifted.accessed
+            ),
+            (
+                Some((2026, 8, 31, 9, 0, 0)),
+                Some((2026, 8, 31, 10, 0, 0)),
+                None
+            ),
+            "チェックした種別だけをずらすべき"
+        );
+
+        let missing_created = FileTimestamps {
+            created: None,
+            ..old_both
+        };
+        assert!(
+            FilePropertiesController::shifted_timestamps(&missing_created, both, &one_day)
+                .is_none(),
+            "作成日時の基準が無いのに更新日時だけずらしてはならない"
+        );
+
+        let out_of_range = TimestampShift::parse("9999:0:0 0:0:0").expect("読める");
+        assert!(
+            FilePropertiesController::shifted_timestamps(&old_both, both, &out_of_range).is_none(),
+            "表現できる範囲を外れる結果を投入してはならない"
         );
     }
 }

@@ -516,6 +516,38 @@ pub struct FileTimestamps {
     pub accessed: Option<SystemTime>,
 }
 
+impl FileTimestamps {
+    /// 値を持つ種別の集合。絶対指定では「新しい値がある種別」＝「変更する種別」なので、
+    /// [`TimestampKinds`] を要求する側へはここから渡す（判定を呼び出し側で書き直さない）。
+    pub fn kinds(&self) -> TimestampKinds {
+        TimestampKinds {
+            created: self.created.is_some(),
+            modified: self.modified.is_some(),
+            accessed: self.accessed.is_some(),
+        }
+    }
+}
+
+/// **どの日時を変更するか**の集合（#1465）。
+///
+/// [`FileTimestamps`] の `Option` は「入れる値」なので、値が決まる前——相対シフトのように
+/// 項目ごとに新日時が変わる指定——では変更対象を表せない。「変えるかどうか」と「何を入れるか」
+/// を別の型に分けておくと、旧日時の捕捉（Undo 用）のように**どちらのモードでも同じ**処理が
+/// 1 つで済む。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimestampKinds {
+    pub created: bool,
+    pub modified: bool,
+    pub accessed: bool,
+}
+
+impl TimestampKinds {
+    /// 1 つでも変更する種別があるか。1 つも無ければ操作そのものが no-op になる。
+    pub fn any(&self) -> bool {
+        self.created || self.modified || self.accessed
+    }
+}
+
 /// 列挙された項目のバッチ受け取り先。
 ///
 /// `list_directory` は走査を進めながら、得られた項目を 1 回以上の
