@@ -43,11 +43,15 @@
 //! [`the_sanctioned_guard_is_alive`] も反応しないまま残骸が単調に増える。#1920 自身が
 //! その形で 149 件まで進んでいた。
 //!
-//! いま入口は 1 つで、返るのは常に掃き出す型である。**その状態を機械で保つ**のが
+//! いま集約先が配る入口は 1 つで、返るのは常に掃き出す型である。**その状態を機械で保つ**のが
 //! [`the_sanctioned_guard_is_alive`] の後半で、集約先が「掃き出さない一時ディレクトリ」を
-//! 公開していないことを見る。名前で 1 つずつ数えるのではなく `pub fn … -> …TempDir` を
-//! **全部集めて**綴りを検査するので、`temp_dir` を素の型へ戻しても・素の型を返す 2 本目を
-//! 足しても、どちらも赤くなる。
+//! 公開していないことを見る。名前で 1 つずつ数えるのではなく、**外から選べる入口を全部集めて**
+//! 戻り値の綴りを検査するので、`temp_dir` を素の型へ戻しても・素の型を返す 2 本目を足しても、
+//! どちらも赤くなる。可視性は `syn` の AST で見る——字句で `pub fn` を探す形は `pub(crate)` の
+//! 2 本目を素通しした（#1916 が同じ理由で踏んだ穴）。
+//!
+//! **縛れているのは集約先が配る入口だけ**である。素の `tempfile::tempdir()` を呼ぶ経路には
+//! 届かない（`src/tests/recycle_bin.rs` の「それでも残る穴」）。
 //!
 //! # 届かないところ
 //!
@@ -72,6 +76,8 @@
 
 mod common;
 use common::{lex, line_of, rel, rust_files};
+use std::collections::BTreeMap;
+use syn::visit::Visit;
 
 /// 集約先。ここだけは素の呼び出しを持つ（持たないと何もできない）。
 const OWNER: &str = "src/tests/recycle_bin.rs";
@@ -262,32 +268,137 @@ fn tests_never_send_to_the_real_recycle_bin_without_a_guard() {
 }
 
 /// 掃き出しを持つ一時ディレクトリの型名。
+const SWEPT_TYPE: &str = "SweptTempDir";
+
+/// 一時ディレクトリの型を名乗る目印。`SWEPT_TYPE` もこれを含む。
+const TEMP_DIR_TYPE: &str = "TempDir";
+
+/// 型に現れる識別子を `::` でつないだ綴り（`tempfile::TempDir` → `tempfile::TempDir`）。
 ///
-/// 集約先が公開する「一時ディレクトリを配る入口」は、すべてこの型を返さなければならない。
-fn swept_type() -> String {
-    format!("{}{}", "Swept", "TempDir")
+/// `syn` の `printing` は `quote` を要求するので、**識別子だけを拾って組み直す**。参照や
+/// ジェネリクスに包まれた形は綴りが崩れるが、崩れるのは既に違反の側だけである。
+fn type_spelling(ty: &syn::Type) -> String {
+    struct Idents(Vec<String>);
+    impl<'ast> Visit<'ast> for Idents {
+        fn visit_ident(&mut self, node: &'ast syn::Ident) {
+            self.0.push(node.to_string());
+        }
+    }
+    let mut idents = Idents(Vec::new());
+    idents.visit_type(ty);
+    idents.0.join("::")
 }
 
-/// `code` の中の `pub fn … -> T` のうち、`T` が一時ディレクトリを名乗るものの**戻り値の綴り**。
+/// 一時ディレクトリを別名で配る型エイリアス（`type PlainDir = tempfile::TempDir;`）。
+///
+/// **別名を挟めば綴りの検査は素通しできる。** 許可リストを名前の形で書くと入口が 1 つ増える
+/// たびに黙る（#1663）ので、エイリアスは辿って**解決後の綴り**に直す。逆向き
+/// （`type X = SweptTempDir;`）も同じ経路で解けるので、正当な別名を違反に挙げることもない。
+#[derive(Default)]
+struct TempDirAliases(BTreeMap<String, String>);
+
+impl<'ast> Visit<'ast> for TempDirAliases {
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        let spelled = type_spelling(&node.ty);
+        if spelled.contains(TEMP_DIR_TYPE) {
+            self.0.insert(node.ident.to_string(), spelled);
+        }
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if matches!(node.vis, syn::Visibility::Inherited) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, node);
+    }
+}
+
+/// 集約先が**外から選べる形で**配っている一時ディレクトリの、戻り値の綴り。
 ///
 /// **名前で 1 つずつ数えない。** 「`temp_dir` が掃き出す型を返すこと」だけを見ると、素の型を
 /// 返す 2 本目の入口を足された回に黙る——それは #1929 で外した opt-in がそのまま戻る形である。
-/// `pub fn` を全部集めて綴りを検査すれば、どちらの戻り方も同じ 1 つで拾える。
+/// 配る入口を全部集めて綴りを検査すれば、どちらの戻り方も同じ 1 つで拾える。
+///
+/// # 「外から選べる」の判定（#1916 と同じ 2 つの罠）
+///
+/// 字句で `pub fn` を探す形は狭すぎる。**少なく拾う側の誤りは黙って緩む**ので、実際の AST の
+/// 可視性で見る:
+///
+/// - `Visibility::Public` だけだと `pub(crate)` / `pub(super)` / `pub(in …)` が漏れる。
+///   `temp_dir()` の呼び出しは 1 か所を除いて同じクレートの中なので、`pub(crate)` の 2 本目は
+///   **ほぼ全部の呼び出し側から普通に選べる完全な opt-in の入口**になる。
+/// - `Visibility::Inherited` を一律 private と見なすと、**trait impl のメソッドが漏れる**。
+///   trait impl に可視性修飾は構文として書けず常に `Inherited` になるが、公開 trait の実装なら
+///   trait が見えるところから呼べる。
+///
+/// 非公開モジュールの中は辿らない。外のファイルからは選べないので入口ではない
+/// （集約先の `#[cfg(test)] mod tests` がこれに当たる）。
 fn public_temp_dir_returns(code: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (at, _) in code.match_indices("pub fn ") {
-        let rest = &code[at..];
-        // 本体の手前までが署名。`->` が無ければ戻り値は `()` なので対象外。
-        let Some(body) = rest.find('{') else { continue };
-        let Some(arrow) = rest[..body].find("->") else {
-            continue;
+    let ast = syn::parse_file(code).expect("集約先を Rust として解析できること");
+    let mut aliases = TempDirAliases::default();
+    aliases.visit_file(&ast);
+    let mut factories = TempDirFactories {
+        aliases: aliases.0,
+        returns: Vec::new(),
+        in_trait_impl: false,
+    };
+    factories.visit_file(&ast);
+    factories.returns
+}
+
+struct TempDirFactories {
+    /// 一時ディレクトリを指す型エイリアス（別名 → 解決後の綴り）。
+    aliases: BTreeMap<String, String>,
+    returns: Vec<String>,
+    /// いま辿っている `impl` が trait impl か。
+    in_trait_impl: bool,
+}
+
+impl TempDirFactories {
+    /// 戻り値が一時ディレクトリなら、その綴りを控える。
+    fn record(&mut self, output: &syn::ReturnType) {
+        let syn::ReturnType::Type(_, ty) = output else {
+            return;
         };
-        let ret = rest[arrow + 2..body].trim();
-        if ret.contains("TempDir") {
-            out.push(ret.to_string());
+        let spelled = type_spelling(ty);
+        let resolved = self.aliases.get(&spelled).cloned().unwrap_or(spelled);
+        if resolved.contains(TEMP_DIR_TYPE) {
+            self.returns.push(resolved);
         }
     }
-    out
+}
+
+impl<'ast> Visit<'ast> for TempDirFactories {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        syn::visit::visit_item_fn(self, node);
+        if matches!(node.vis, syn::Visibility::Inherited) {
+            return;
+        }
+        self.record(&node.sig.output);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // 入れ子の `impl`（関数本体の中など）から戻れるよう、退避して復元する。
+        let outer = self.in_trait_impl;
+        self.in_trait_impl = node.trait_.is_some();
+        syn::visit::visit_item_impl(self, node);
+        self.in_trait_impl = outer;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        syn::visit::visit_impl_item_fn(self, node);
+        if matches!(node.vis, syn::Visibility::Inherited) && !self.in_trait_impl {
+            return;
+        }
+        self.record(&node.sig.output);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if matches!(node.vis, syn::Visibility::Inherited) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, node);
+    }
 }
 
 /// 集約先が生きていること。
@@ -327,13 +438,15 @@ fn the_sanctioned_guard_is_alive() {
     // **掃き出しを opt-in へ戻せないこと**（#1929）。集約先が配る一時ディレクトリは全部が
     // 掃き出す型でなければならない——素の型を返す入口が 1 本でも在れば、それを選んだテストの
     // 残骸は誰にも拾われず、ここまでの検査は全部緑のまま通る。
-    let swept = swept_type();
-    let returns = public_temp_dir_returns(&code);
+    //
+    // **こちらは `masked` ではなく素の本文を渡す。** `syn` は自分でコメントと文字列を扱うので、
+    // 空白へ潰した本文を渡すと解析そのものが壊れる。
+    let returns = public_temp_dir_returns(&src);
     assert!(
         !returns.is_empty(),
         "{OWNER} が一時ディレクトリを配っていない。入口が移動したならこの検査を更新すること"
     );
-    let plain: Vec<&String> = returns.iter().filter(|r| !r.contains(&swept)).collect();
+    let plain: Vec<&String> = returns.iter().filter(|r| !r.contains(SWEPT_TYPE)).collect();
     assert!(
         plain.is_empty(),
         "{OWNER} が掃き出さない一時ディレクトリを公開している（#1929 の opt-in が戻っている）: \
@@ -476,12 +589,16 @@ fn the_scanner_separates_the_banned_form_from_the_allowed_ones() {
 /// **拾うべき形を拾うこと**と**拾ってはいけない形を拾わないこと**の両方を組み立てた入力で
 /// 固定する。とくに `pub` でない入口を拾ってしまうと、集約先の中だけで使う素の
 /// `marked_temp_dir` が違反に化けて、検査が使い物にならなくなる。
+///
+/// **可視性の 3 形と別名を並べる。** 一度は字句で `pub fn` を探していたが、それだと
+/// `pub(crate)` の 2 本目を素通しした（PR レビューの指摘）。**少なく拾う側の誤りは黙って
+/// 緩む**ので、漏れた形をここへ入れて固定する。
 #[test]
 fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
-    let swept = swept_type();
+    let swept = SWEPT_TYPE.to_string();
     let plain = format!("{}{}", "tempfile::", "TempDir");
 
-    let cases: [(&str, String, Vec<String>); 7] = [
+    let cases: [(&str, String, Vec<String>); 13] = [
         (
             "掃き出す型を返す公開の入口",
             format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
@@ -501,24 +618,71 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
             vec![swept.clone(), plain.clone()],
         ),
         (
+            "`pub(crate)` の 2 本目（呼び出し側はほぼ全部同じクレートの中にある）",
+            format!("pub(crate) fn plain_temp_dir() -> {plain} {{\n    todo!()\n}}"),
+            vec![plain.clone()],
+        ),
+        (
+            "`pub(super)` の 2 本目",
+            format!("pub(super) fn plain_temp_dir() -> {plain} {{\n    todo!()\n}}"),
+            vec![plain.clone()],
+        ),
+        (
+            "trait impl のメソッド（可視性修飾を構文として書けず常に Inherited）",
+            format!(
+                "impl MakeDir for Factory {{\n    fn make(&self) -> {plain} {{\n        todo!()\n    }}\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "inherent impl の非公開メソッド",
+            format!(
+                "impl Factory {{\n    fn make(&self) -> {plain} {{\n        todo!()\n    }}\n}}"
+            ),
+            Vec::new(),
+        ),
+        (
+            "型エイリアスで綴りを隠した形",
+            format!(
+                "pub type PlainDir = {plain};\n\
+                 pub fn plain_temp_dir() -> PlainDir {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "掃き出す型の別名（正当な形を違反に挙げない）",
+            format!(
+                "pub type Swept = {swept};\n\
+                 pub fn temp_dir() -> Swept {{\n    todo!()\n}}"
+            ),
+            vec![swept.clone()],
+        ),
+        (
             "公開していない入口（集約先の中だけで使う素の一時ディレクトリ）",
             format!("fn marked_temp_dir() -> {plain} {{\n    todo!()\n}}"),
             Vec::new(),
         ),
         (
+            "非公開モジュールの中（外のファイルからは選べない）",
+            format!(
+                "mod tests {{\n    pub fn plain_temp_dir() -> {plain} {{\n        todo!()\n    }}\n}}"
+            ),
+            Vec::new(),
+        ),
+        (
             "一時ディレクトリを返さない公開関数",
-            "pub fn path(&self) -> &Path {\n    self.temp.path()\n}".to_string(),
+            "impl Factory {\n    pub fn path(&self) -> &Path {\n        self.temp.path()\n    }\n}"
+                .to_string(),
             Vec::new(),
         ),
         (
-            "戻り値の無い公開関数",
-            "pub fn drop_it(&mut self) {\n    todo!()\n}".to_string(),
+            "コメントと文字列リテラル中の言及（`syn` が構文として除く）",
+            format!(
+                "// pub fn plain_temp_dir() -> {plain} {{}}\n\
+                 pub fn describe() -> &'static str {{\n    \
+                 \"pub fn plain_temp_dir() -> {plain}\"\n}}"
+            ),
             Vec::new(),
-        ),
-        (
-            "署名が行をまたぐ形（整形で普通に起きる）",
-            format!("pub fn temp_dir(\n) -> {swept} {{\n    todo!()\n}}"),
-            vec![swept.clone()],
         ),
     ];
 
