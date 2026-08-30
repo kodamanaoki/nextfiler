@@ -25,6 +25,12 @@
 //! `String` のため）。表示中のトーストが作成時の配色を凍結する（#1108）のと同じ扱いで、
 //! ロケールを切り替えても既に積んだ行の言語は変わらない。
 //!
+//! [`ToastOptions::click_uri`] も控えない。更新通知（#803）と設定フォールバック通知（#1290）は
+//! クリックで開く先（リリースページ／退避先フォルダー）を持つが、**履歴からはそこへ行けない**
+//! ——読めるのは本文だけ。
+//!
+//! [`ToastOptions::click_uri`]: super::toast_notification::ToastOptions::click_uri
+//!
 //! [`ToastManager::show`]: super::toast_notification::ToastManager::show
 //! [`ToastOptions`]: super::toast_notification::ToastOptions
 //! [`notification_history_dialog`]: crate::presentation::dialogs::notification_history_dialog
@@ -93,16 +99,6 @@ impl NotificationHistory {
             message: message.into(),
             at,
         });
-    }
-
-    /// 保持している件数。
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// 1 件も無いか。
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// 新しい順に走査する（一覧の並び順）。
@@ -185,7 +181,6 @@ mod tests {
         for index in 0..NOTIFICATION_HISTORY_CAPACITY {
             history.push_at(ToastKind::Info, format!("{index}"), at(0));
         }
-        assert_eq!(history.len(), NOTIFICATION_HISTORY_CAPACITY);
         let rows = history_rows(&history, &labels());
         assert_eq!(rows.len(), NOTIFICATION_HISTORY_CAPACITY);
         // 最古（"0"）がまだ居る＝上限ちょうどでは落とさない。
@@ -199,15 +194,15 @@ mod tests {
         for index in 0..=NOTIFICATION_HISTORY_CAPACITY {
             history.push_at(ToastKind::Info, format!("{index}"), at(0));
         }
-        assert_eq!(
-            history.len(),
-            NOTIFICATION_HISTORY_CAPACITY,
-            "上限を超えても件数は上限のまま"
-        );
         let messages: Vec<String> = history_rows(&history, &labels())
             .into_iter()
             .map(|r| r.message)
             .collect();
+        assert_eq!(
+            messages.len(),
+            NOTIFICATION_HISTORY_CAPACITY,
+            "上限を超えても件数は上限のまま"
+        );
         assert!(
             !messages.contains(&"0".to_string()),
             "最古の 1 件が落ちていない: {messages:?}"
@@ -274,8 +269,6 @@ mod tests {
     #[test]
     fn an_empty_history_produces_no_rows() {
         let history = NotificationHistory::new();
-        assert!(history.is_empty());
-        assert_eq!(history.len(), 0);
         assert!(history_rows(&history, &labels()).is_empty());
     }
 }

@@ -45,7 +45,12 @@ const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
 /// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける
-/// （`about_dialog` と同じ扱い）。読むだけの画面なので `BS_DEFPUSHBUTTON` を付けて Enter でも閉じる。
+/// （`about_dialog` と同じ扱い）。
+///
+/// `BS_DEFPUSHBUTTON` を付けても **Enter がこの id で届くとは限らない**。カスタムクラスの窓は
+/// `DM_GETDEFID` に答えないので、`IsDialogMessageW` は既定ボタンを引けず `IDOK` へ倒す
+/// （ボタン自身にフォーカスがあるときだけ `IDCANCEL` が届く）。読むだけの画面で Enter が
+/// 何も起こさないのは不親切なので、`on_command` は [`id::ID_OK`] も閉じる側で受ける。
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
 // レイアウト（96 DPI 基準）。幅は `transfer_report_dialog` / `file_verify_dialog` に揃える
@@ -225,7 +230,9 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32) -> LRESULT {
-        if ctrl_id == ID_BTN_CLOSE {
+        // `Esc` は `IDCANCEL`、`Enter` は `IDOK`（[`ID_BTN_CLOSE`] の doc を参照）。
+        // 読むだけの画面なのでどちらも閉じるだけ。
+        if ctrl_id == ID_BTN_CLOSE || ctrl_id == id::ID_OK {
             DialogHelper::restore_parent_and_close(window);
         }
         LRESULT(0)
@@ -236,16 +243,15 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 通知履歴の一覧を開く（モーダル）。
+/// 履歴から表示行を組む。種別の文言は**呼ぶたびに**現在のロケールで解決する（#1652）。
 ///
-/// 履歴は開いた時点の写しを取る——モーダルの間は新しいトーストも出うるが、目の前の一覧が
-/// 勝手に伸びるほうが読みづらい。次に開けば最新の状態になる。
-pub fn show(parent: HWND, history: &NotificationHistory, h_font: HFONT) {
-    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
-    let dpi = unsafe { GetDpiForWindow(parent) };
-    let dpi = if dpi == 0 { 96 } else { dpi };
-
-    let rows = history_rows(
+/// [`show`] と分けてあるのは、**履歴の借用をモーダルループへ持ち込まないため**。`show` が
+/// `&NotificationHistory` を受け取る形だと、その借用は `run_modal_loop` の中まで生き続ける
+/// 一方、ループ中に届く `AppMessage` が `GWLP_USERDATA` から `&mut WindowState` を作り直して
+/// `ToastManager::show()` → `history.push()` を走らせうる（＝同じ `VecDeque` へ `&` と `&mut`
+/// が同時に立つ）。呼び出し側でここを通して所有値にしてから開けば、その重なりが構造的に消える。
+pub fn rows_for(history: &NotificationHistory) -> Vec<HistoryRow> {
+    history_rows(
         history,
         &KindLabels {
             info: &crate::fl!("notification-kind-info"),
@@ -253,7 +259,18 @@ pub fn show(parent: HWND, history: &NotificationHistory, h_font: HFONT) {
             warning: &crate::fl!("notification-kind-warning"),
             error: &crate::fl!("notification-kind-error"),
         },
-    );
+    )
+}
+
+/// 通知履歴の一覧を開く（モーダル）。
+///
+/// 行は開いた時点の写し（[`rows_for`]）で、モーダルの間に新しいトーストが出ても伸びない
+/// ——目の前の一覧が勝手に動くほうが読みづらい。次に開けば最新の状態になる。
+pub fn show(parent: HWND, rows: Vec<HistoryRow>, h_font: HFONT) {
+    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    let dpi = unsafe { GetDpiForWindow(parent) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+
     let state = Rc::new(RefCell::new(DialogState { rows, h_font, dpi }));
     let state_ptr = Rc::into_raw(state);
 

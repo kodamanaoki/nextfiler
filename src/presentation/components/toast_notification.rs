@@ -585,6 +585,70 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// このモジュールのソース。配線の検査（下記 2 本）が読む。
+    ///
+    /// **改行を LF へ均してから使う。** リポジトリの作業ツリーは CRLF（`core.autocrlf`）で、
+    /// `include_str!` はバイト列をそのまま渡すため、`"\n    }\n"` のような LF 前提のパターンは
+    /// 何にも当たらない。そのとき落ちるのは検査対象ではなく `expect` のほうなので、
+    /// 「壊れていることには気付けるが理由が分からない」形になる。
+    fn source() -> String {
+        include_str!("toast_notification.rs").replace("\r\n", "\n")
+    }
+
+    /// `#[cfg(test)]` より前＝製品コードの部分。
+    fn production() -> String {
+        let source = source();
+        let cut = source
+            .find("#[cfg(test)]")
+            .expect("テストモジュールの境界が見つからない");
+        source[..cut].to_string()
+    }
+
+    /// `show` の本体（`pub fn show` から次の同インデントの `}` まで）。
+    fn show_body(production: &str) -> &str {
+        let at = production
+            .find("    pub fn show(&mut self, options: ToastOptions) {")
+            .expect("`show` の綴りが変わった。この 2 本の検査が空振りしている");
+        let rest = &production[at..];
+        let end = rest
+            .find("\n    }\n")
+            .expect("`show` の終わりを見つけられない");
+        &rest[..end]
+    }
+
+    /// **トーストの窓を建てるのは `show` の中だけ**（#1411）。
+    ///
+    /// 履歴（`NotificationHistory`）は `show` の 1 か所で積んでいる。その前提は
+    /// 「トーストを出す経路が `show` しかない」ことに全面的に乗っているので、別の場所が
+    /// `NextFilerToast` の窓を直に建て始めたら、その通知は**黙って履歴から漏れる**
+    /// （画面には出るので、抜けに気付く手掛かりが無い）。
+    #[test]
+    fn a_toast_window_is_created_only_inside_show() {
+        let production = production();
+        let total = production.matches("CreateWindowExW(").count();
+        assert_eq!(
+            total, 1,
+            "`CreateWindowExW` の呼び出しが {total} か所ある。トーストの窓を建てる場所が              増えたなら、履歴（#1411）もそこで積むか、`show` へ合流させること"
+        );
+        assert!(
+            show_body(&production).contains("CreateWindowExW("),
+            "唯一の `CreateWindowExW` が `show` の外にある"
+        );
+    }
+
+    /// **`show` は履歴へ積む**（#1411）。
+    ///
+    /// 積む行を消しても既存のテストは 1 つも落ちない——トーストは今までどおり出るし、
+    /// リングバッファ自体のテストは `NotificationHistory` を直に叩いているため。
+    /// 一覧が常に空になったことに気付くのは実機で開いたときだけなので、ここで固定する。
+    #[test]
+    fn show_records_the_notification_into_the_history() {
+        assert!(
+            show_body(&production()).contains("self.history.push("),
+            "`show` が履歴へ積んでいない。通知履歴（#1411）が常に空になる"
+        );
+    }
     use crate::presentation::theme::{AccentColors, SystemColors};
     use windows::Win32::UI::WindowsAndMessaging::GetClassInfoW;
 
