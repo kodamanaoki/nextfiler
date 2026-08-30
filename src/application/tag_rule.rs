@@ -106,9 +106,9 @@ impl TagRule {
 
 /// 場所の指定を正規 URL へ揃える。空欄は `None`。
 ///
-/// 付与表のキーと同じ [`VirtualPath::to_canonical_url`] を通すのは、比較相手が付与表と同じ
-/// 同一性キーだから。ここは**利用者が手で打つ唯一の同一性キー**なので、素の変換だけでは
-/// 足りず 2 段の始末が要る。どちらも欠くと、一覧にも `tags.toml` にも正しく見えるのに
+/// [`VirtualPath::to_canonical_url`] を通すのは、比較相手が項目の**所在**（`item_canonical_url`）
+/// だから。ここは**利用者が手で打つ唯一のロケーション**なので、素の変換だけでは足りず
+/// 2 段の始末が要る。どちらも欠くと、一覧にも `tags.toml` にも正しく見えるのに
 /// **1 件も一致しないルール**ができ、原因が画面から一切読めない。
 ///
 /// 1. [`normalize`](VirtualPath::normalize) を通す。末尾の区切り（`C:\work\` →
@@ -119,7 +119,7 @@ impl TagRule {
 ///    残っていると子（`file:///C:/a.txt`）が**必ず外れる**——ドライブ全体を対象にするルールが
 ///    絶対に発火しない。落とせば `file:///C:` になり、区切りを足す判定にそのまま乗る。
 ///
-/// **大文字小文字は畳まない。** `is_key_at_or_under` はバイト比較で、付与表のキーも一覧が
+/// **大文字小文字は畳まない。** `is_key_at_or_under` はバイト比較で、項目の所在も一覧が
 /// 辿った経路の綴りをそのまま持つ（アプリのどこにもドライブレターを揃える処理は無い）。
 /// ここだけ揃えると、小文字で辿っている一覧に対して**新たに**一致しなくなる。
 fn normalize_under(under: &str) -> Option<String> {
@@ -216,13 +216,16 @@ impl TagRuleSet {
 
     /// この項目へルールが配るタグ ID を、**ルールの定義順**で返す（重複は畳む）。
     ///
-    /// `key` は付与表と同じ同一性キー（正規 URL）。場所の限定はこれで判定する——項目の
-    /// `path` は FS 境界パスなので、クラウドでは所在の比較に使えない。
+    /// `location` は項目の**所在**（`item_canonical_url` の正規 URL）。場所の限定はこれで
+    /// 判定する。項目の `path` は FS 境界パスなのでクラウドでは所在の比較に使えず、付与表の
+    /// **同一性キーでも駄目**——Google Drive / Box のそれは項目自身の不透明 ID
+    /// （`gdrive://abc123`）で祖先を持たないため、祖先判定が全件外れる。所在のほうは
+    /// 祖先と表示名を連ねた形（`gdrive://root:Drive/abc:報告書`）なので判定できる。
     ///
     /// **安い判定から順に当てる**（場所 → 名前 → その他の条件）。最後の
     /// [`SearchQuery::matcher`] だけは項目ごとに組むことになる（照合器はクエリを借りるので
     /// ここへ持てない）ので、そこへ届く前に落ちる行が多いほど安く済む。
-    pub fn tags_for(&self, key: &str, item: &FileItem) -> Vec<TagId> {
+    pub fn tags_for(&self, location: &str, item: &FileItem) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
         // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。
         // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。
@@ -232,7 +235,7 @@ impl TagRuleSet {
                 continue; // 同じタグを配る 2 本目は評価するまでもない。
             }
             if let Some(under) = &rule.under
-                && !is_key_at_or_under(key, under)
+                && !is_key_at_or_under(location, under)
             {
                 continue;
             }
@@ -463,6 +466,27 @@ mod tests {
         let sibling = VirtualPath::from_string(r"C:\work2\a.txt").to_canonical_url();
         assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
         assert!(set.tags_for(&sibling, &item("a.txt")).is_empty());
+    }
+
+    /// **フラット ID のクラウドでも場所の限定が効く。** 判定材料に付与表の同一性キー
+    /// （Google Drive なら `gdrive://abc123` ＝祖先を持たない不透明 ID）を使うと、直下の項目に
+    /// も子孫にも一致しない。所在（`item_canonical_url` の形）を渡すことが要件そのもの。
+    #[test]
+    fn a_scope_works_on_a_flat_id_cloud() {
+        let folder = VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告");
+        let set = TagRuleSet::compile(&[rule("*.txt", &folder.to_canonical_url())]);
+
+        // 所在は祖先と表示名を連ねた形なので、接頭辞 + 区切りの判定に乗る。
+        let inside = format!("{}/abc123:a.txt", folder.to_canonical_url());
+        assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
+
+        // 同じ項目の**同一性キー**は不透明 ID 単体。これを渡すと一致しない——ここが
+        // 取り違えると場所限定ルールが全件外れる分岐である。
+        assert!(set.tags_for("gdrive://abc123", &item("a.txt")).is_empty());
+
+        // 別フォルダーの配下は対象外（区切りを足す判定がそのまま効く）。
+        let outside = "gdrive://root:Google%20Drive/other:別/def456:a.txt";
+        assert!(set.tags_for(outside, &item("a.txt")).is_empty());
     }
 
     /// 場所だけのルールは意味がある（「この配下は全部このタグ」）ので落とさない。

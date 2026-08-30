@@ -32,10 +32,11 @@
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
-use crate::application::navigator::item_identity_key;
+use crate::application::navigator::{item_canonical_url, item_identity_key};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
 use crate::domain::tag::{Tag, TagId, TagStore};
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -70,8 +71,8 @@ impl TagController {
     /// タグの件数ぶん呼び直すと選択数 × タグ数の導出になる（大きなフォルダーで全選択して
     /// 右クリックすると体感で止まる）。
     ///
-    /// キーだけでなく項目そのものを持つのは、自動付与ルール（#1455）の条件が種別・更新日時も
-    /// 見るため。キーだけではルールが配るタグを引けない。
+    /// キーだけでなく所在と項目そのものを持つのは、自動付与ルール（#1455）が場所の限定を
+    /// 所在で、種別・更新日時を項目で判定するため。キーだけではルールが配るタグを引けない。
     pub fn selected_targets(state: &WindowState) -> Vec<TagTarget> {
         let idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[idx];
@@ -81,7 +82,12 @@ impl TagController {
             if let Some(key) = item_identity_key(&current, &item)
                 && !targets.iter().any(|t| t.key == key)
             {
-                targets.push(TagTarget { key, item });
+                let location = item_canonical_url(&current, &item).unwrap_or_else(|| key.clone());
+                targets.push(TagTarget {
+                    key,
+                    location,
+                    item,
+                });
             }
         }
         targets
@@ -134,7 +140,7 @@ impl TagController {
         // いるのに、押すと「付ける側」へ倒れて何も変わらない（#1455）。
         let remove = targets.iter().all(|t| {
             store
-                .tags_for_item(&t.key, &t.item)
+                .tags_for_item(&t.key, &t.location, &t.item)
                 .iter()
                 .any(|x| x.id == tag.id)
         });
@@ -516,15 +522,25 @@ impl TagController {
         Self::refresh_tag_views(state);
     }
 
-    /// タグを**行の集合として**見せている場所を追従させる（#1318）。
+    /// タグを**行の集合として**見せている場所を追従させる（#1318 / #1455）。
     ///
-    /// 対象は 2 つ——「タグ」見出しとその配下（`tag://` / `tag://{id}`）を開いているペインと、
-    /// ツリーの「タグ」セクションの子。どちらも合成ビューでファイル監視が効かない。
+    /// 対象は 3 つ——「タグ」見出しとその配下（`tag://` / `tag://{id}`）を開いているペイン、
+    /// **`tag:` 条件を持つ検索結果**（`search://…&tag=…`）を開いているペイン、ツリーの
+    /// 「タグ」セクションの子。いずれも合成ビューでファイル監視が効かない。
+    ///
+    /// **検索結果を落とすと行集合が古いまま残る。** `tag:` の一致判定は `SearchFileSystem` の
+    /// **列挙時**に行われるので、`invalidate_all_list_views` が描き直しても行は入れ替わらない
+    /// ——開いている `tag:要整理` に、新たに一致した項目が現れず、外れた項目が残る。自動付与
+    /// ルール（#1455）はこれを一度に多くの行へ起こすので目に見えるが、手での付け外しでも
+    /// 同じことが起きる（どちらも同じ [`persist_and_refresh`](Self::persist_and_refresh) を
+    /// 通る）。
     fn refresh_tag_views(state: &mut WindowState) {
         let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
             .filter(|&i| {
                 let current = state.ui.pane_manager.panes[i].get_current_path();
-                current.is_tag_query() || crate::presentation::utils::is_tag_root(current)
+                current.is_tag_query()
+                    || crate::presentation::utils::is_tag_root(current)
+                    || is_tag_filtered_search(current)
             })
             .collect();
         for i in targets {
@@ -532,6 +548,14 @@ impl TagController {
         }
         super::TreeController::refresh_tag_section(state);
     }
+}
+
+/// `tag:` 条件を持つ検索結果のロケーションか（#1455）。
+///
+/// タグ条件を持たない検索（`search://…?q=報告`）は対象外。付け外しで行集合が変わらないので
+/// 再列挙は無駄な走査にしかならず、大きな配下を開いていると付け外しのたびに固まる。
+fn is_tag_filtered_search(location: &VirtualPath) -> bool {
+    matches!(location, VirtualPath::Search { query, .. } if !query.tags.is_empty())
 }
 
 /// [`TagController::menu_state`] の判定そのもの。
@@ -554,7 +578,7 @@ fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> Tag
             continue;
         }
         let by_rule = store
-            .rule_ids_for_item(&target.key, &target.item)
+            .rule_ids_for_item(&target.location, &target.item)
             .contains(tag);
         if !manual && !by_rule {
             return TagMenuState {
@@ -576,8 +600,13 @@ fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> Tag
 /// キー（正規 URL）で、名前・種別・更新日時は項目で判定する。
 #[derive(Clone)]
 pub struct TagTarget {
-    /// 付与表と同じ同一性キー（正規 URL）。
+    /// 付与表と同じ同一性キー（正規 URL）。手動付与を引くのはこちら。
     pub key: String,
+    /// 項目の**所在**（`item_canonical_url`）。ルールの「場所」の限定はこちらで判定する
+    /// ——Google Drive / Box の同一性キーは祖先を持たない不透明 ID なので、そちらで祖先を
+    /// 辿ると場所を限定したルールが全件外れる。階層パスの FS では [`key`](Self::key) と
+    /// 同じ値になる。
+    pub location: String,
     /// 行そのもの。
     pub item: FileItem,
 }
@@ -630,14 +659,17 @@ mod tests {
     use crate::application::tag_rule::TagRule;
     use crate::domain::file_system::{FileItem, FileType};
     use crate::domain::tag::{TagColor, TagId, TagStore};
+    use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::components::popup_menu::layout;
     use std::path::PathBuf;
 
     fn target(name: &str) -> TagTarget {
         let path = PathBuf::from(format!(r"C:\work\{name}"));
+        let key = VirtualPath::Physical(path.clone()).to_canonical_url();
         TagTarget {
-            key: crate::domain::virtual_path::VirtualPath::Physical(path.clone())
-                .to_canonical_url(),
+            // 階層パスの FS では所在と同一性キーが同じ値になる。
+            location: key.clone(),
+            key,
             item: FileItem::new(name.to_string(), path, FileType::File, 0, None, 0),
         }
     }
@@ -691,6 +723,43 @@ mod tests {
         let plain = TagController::menu_label(9, "A&B");
         assert_eq!(plain, "A&&B");
         assert_eq!(layout::mnemonic(&plain), Some('A'));
+    }
+
+    // ---- 変更後に再列挙する場所（#1455）----
+
+    /// `tag:` 条件を持つ検索は再列挙の対象。`tag:` の一致判定は列挙時に行われるので、
+    /// ここを落とすと開いている検索の行集合が古いまま残る（新たに一致した項目が現れず、
+    /// 外れた項目が残る）。
+    #[test]
+    fn a_tag_filtered_search_is_refreshed() {
+        let query = crate::domain::virtual_path::SearchQuery {
+            tags: vec![vec!["作業中".to_string()]],
+            ..Default::default()
+        };
+        let location = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string(r"C:\work")),
+            query,
+        };
+        assert!(super::is_tag_filtered_search(&location));
+    }
+
+    /// タグ条件を持たない検索は対象外。付け外しで行集合が変わらないので、再列挙は無駄な
+    /// 走査にしかならない——大きな配下を開いていると付け外しのたびに固まる。
+    #[test]
+    fn a_plain_search_is_not_refreshed() {
+        let location = VirtualPath::Search {
+            base: Box::new(VirtualPath::from_string(r"C:\work")),
+            query: crate::domain::virtual_path::SearchQuery::new("報告"),
+        };
+        assert!(!super::is_tag_filtered_search(&location));
+    }
+
+    /// 普通のフォルダーも対象外（ファイル監視が効く場所まで再列挙しない）。
+    #[test]
+    fn a_plain_folder_is_not_refreshed() {
+        assert!(!super::is_tag_filtered_search(&VirtualPath::from_string(
+            r"C:\work"
+        )));
     }
 
     // ---- メニューの見え方と自動付与ルール（#1455）----

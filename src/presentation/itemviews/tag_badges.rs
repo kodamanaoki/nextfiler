@@ -49,7 +49,7 @@ use windows::Win32::Foundation::COLORREF;
 use crate::application::item_model::{
     ItemRoles, OverlayCorner, OverlayKind, RowDecorator, RowOverlay,
 };
-use crate::application::navigator::item_identity_key;
+use crate::application::navigator::{item_canonical_url, item_identity_key};
 use crate::application::tag_manager::TagManager;
 use crate::domain::config::AppConfig;
 use crate::domain::file_system::{FileItem, FileType};
@@ -177,9 +177,13 @@ impl RowDecorator for TagDecorator {
         let Some(key) = item_identity_key(&self.dir, item) else {
             return; // セクション見出しの配下など、覚えられない場所。
         };
+        // 自動付与ルールの「場所」の限定は**所在**で判定する（#1455）。同一性キーで代用
+        // できないのは、Google Drive / Box のそれが祖先を持たない不透明 ID だから。
+        // 階層パスの FS では同じ値になるので、導出が 2 本走るのはクラウドのためだけである。
+        let location = item_canonical_url(&self.dir, item).unwrap_or_else(|| key.clone());
         // ルール由来（#1455）も含めて引く。手動付与とルールで別の口を通すと、片方だけ
         // バッジに出て片方が「タグ」列にしか出ない、といった食い違いが生まれる。
-        let tags = store.tags_for_item(&key, item);
+        let tags = store.tags_for_item(&key, &location, item);
         if tags.is_empty() {
             return;
         }
