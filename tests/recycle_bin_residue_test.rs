@@ -48,7 +48,10 @@
 //! 公開していないことを見る。名前で 1 つずつ数えるのではなく、**外から選べる入口を全部集めて**
 //! 戻り値の綴りを検査するので、`temp_dir` を素の型へ戻しても・素の型を返す 2 本目を足しても、
 //! どちらも赤くなる。可視性は `syn` の AST で見る——字句で `pub fn` を探す形は `pub(crate)` の
-//! 2 本目を素通しした（#1916 が同じ理由で踏んだ穴）。
+//! 2 本目を素通しした（#1916 が同じ理由で踏んだ穴）。型の別名も辿るが、**地図の鍵には
+//! モジュール経路が要る**：識別子だけを鍵にすると別スコープの同名が上書きし合い、`mod tests`
+//! の `type D = SweptTempDir;` が top-level の `type D = tempfile::TempDir;` を消して門番が
+//! 緑になる（実測。どちらも PR#1931 のレビュー指摘）。
 //!
 //! **縛れているのは集約先が配る入口だけ**である。素の `tempfile::tempdir()` を呼ぶ経路には
 //! 届かない（`src/tests/recycle_bin.rs` の「それでも残る穴」）。
@@ -289,44 +292,94 @@ fn type_spelling(ty: &syn::Type) -> String {
     idents.0.join("::")
 }
 
-/// 型に付いた別名（別名 → 1 段解決した綴り）。
+/// モジュールの経路。ファイル直下は空。
+type Scope = Vec<String>;
+
+/// 型に付いた別名（(モジュール経路, 別名) → 1 段解決した綴り）。
 ///
 /// **別名を挟めば綴りの検査は素通しできる。** 許可リストを名前の形で書くと入口が 1 つ増える
 /// たびに黙る（#1663）ので、別名は辿って**解決後の綴り**に直す。逆向き
 /// （`type X = SweptTempDir;`）も同じ経路で解けるので、正当な別名を違反に挙げることもない。
 ///
-/// # 集めるのは 2 種類、絞り込みはしない
+/// # 集めるのは 3 種類、絞り込みはしない
 ///
 /// - `type PlainDir = tempfile::TempDir;`（`ItemType`）
-/// - `use tempfile::TempDir as PlainDir;`（`ItemUse` の `Rename`。**こちらは `ItemType` では
-///   拾えない**——PR#1931 レビュー P2 の指摘）
+/// - `use tempfile::TempDir as PlainDir;`（`ItemUse` の `Rename`。**`ItemType` では拾えない**）
+/// - `use inner::D;`（`Name`。別名を作らないが、**別のモジュールで定義した別名の持ち込み**に
+///   なるので経路つきで控える）
 ///
 /// **「一時ディレクトリを指すものだけ」に絞ってはいけない。** 絞ると多段の別名
 /// （`type Plain = tempfile::TempDir; type Indirect = Plain;`）の 2 段目が地図に入らず、
-/// `Indirect` を返す入口が丸ごと消える。全部集めて[解決](TypeAliases::resolve)で辿る。
+/// `Indirect` を返す入口が丸ごと消える（PR#1931 レビュー P2）。
 ///
-/// 非公開モジュールの中も集める。多めに拾う側の誤りは「掃き出す型を返せ」と赤くなるだけだが、
-/// 少なく拾う側の誤りは**黙って緩む**（#1916 と同じ非対称）。
+/// # 鍵にモジュール経路が要る
+///
+/// 識別子だけを鍵にすると、**別スコープの同名が上書きし合う**。top-level の
+/// `type D = tempfile::TempDir;` を `mod tests` の `type D = SweptTempDir;` が置き換えると、
+/// `D` を返す公開の入口が「掃き出す型を返している」と誤認されて門番が緑になる（同じくレビュー
+/// P2）。**「多めに拾う側の誤りは赤くなるだけ」はスコープを潰した地図では成り立たない**
+/// ——潰した時点で、少なく拾う側へ倒れる経路ができている。
+///
+/// [解決](TypeAliases::resolve)は入口と同じスコープから外側へ辿る。
 #[derive(Default)]
-struct TypeAliases(BTreeMap<String, String>);
+struct TypeAliases {
+    by_scope: BTreeMap<(Scope, String), String>,
+    /// 収集中の位置。
+    scope: Scope,
+}
 
 impl TypeAliases {
-    /// 別名を辿り切った綴り。
+    /// `scope` から見た `spelled` を、別名を辿り切った綴りに直す。
     ///
     /// **輪を踏んでも止まる**（`type A = B; type B = A;`）。訪れた綴りを覚えて、2 度目で抜ける。
-    fn resolve(&self, spelled: &str) -> String {
+    fn resolve(&self, scope: &[String], spelled: &str) -> String {
         let mut current = spelled.to_string();
         let mut seen = BTreeSet::new();
         while seen.insert(current.clone()) {
-            match self.0.get(&current) {
-                Some(next) => current = next.clone(),
+            match self.lookup(scope, &current) {
+                Some(next) => current = next,
                 None => break,
             }
         }
         current
     }
 
-    /// `use` の木を辿って `… as NAME` を集める。`prefix` はここまでの経路。
+    /// `scope` から見える `name` の中身。
+    ///
+    /// 順に 3 つ試す。**上ほど確かなので上を優先する**——最後の 1 つは当てずっぽうなので、
+    /// スコープで解ける限り出番が無い:
+    ///
+    /// 1. 自分のスコープから外側へ 1 段ずつ（Rust の見え方に一番近い）
+    /// 2. 経路つきの綴り（`inner::D` を「`mod inner` の `D`」として引く）
+    /// 3. どこかのスコープにある同名のうち、一時ディレクトリを指すもの。`use inner::*;` の
+    ///    ように経路が辿れない形のための最後の手で、**赤くなる側へ倒す**。1・2 で解けた回は
+    ///    ここまで来ないので、上書きの取り違え（レビュー P2）は起きない
+    fn lookup(&self, scope: &[String], name: &str) -> Option<String> {
+        let mut at = scope.to_vec();
+        loop {
+            if let Some(found) = self.by_scope.get(&(at.clone(), name.to_string())) {
+                return Some(found.clone());
+            }
+            if at.is_empty() {
+                break;
+            }
+            at.pop();
+        }
+
+        if let Some((path, ident)) = name.rsplit_once("::") {
+            let segments: Scope = path.split("::").map(str::to_string).collect();
+            if let Some(found) = self.by_scope.get(&(segments, ident.to_string())) {
+                return Some(found.clone());
+            }
+        }
+
+        self.by_scope
+            .iter()
+            .find(|((_, key), value)| key == name && value.contains(TEMP_DIR_TYPE))
+            .map(|(_, value)| value.clone())
+    }
+
+    /// `use` の木を辿る。`prefix` はここまでの経路。
     fn collect_use(&mut self, tree: &syn::UseTree, prefix: &[String]) {
         match tree {
             syn::UseTree::Path(path) => {
@@ -342,22 +395,47 @@ impl TypeAliases {
             syn::UseTree::Rename(rename) => {
                 let mut full = prefix.to_vec();
                 full.push(rename.ident.to_string());
-                self.0.insert(rename.rename.to_string(), full.join("::"));
+                self.record(rename.rename.to_string(), full.join("::"));
             }
-            // 名前をそのまま持ち込む形と `*` は別名を作らない。
-            syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+            syn::UseTree::Name(name) => {
+                let mut full = prefix.to_vec();
+                full.push(name.ident.to_string());
+                self.record(name.ident.to_string(), full.join("::"));
+            }
+            // `*` は何が入ってくるか綴りから決まらない。`lookup` の 3 つ目が受け持つ。
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
+    fn record(&mut self, name: String, spelled: String) {
+        // 自分自身へ解決する形（`use tempfile::TempDir;` の `TempDir`）は輪になるだけなので
+        // 入れない。`resolve` は輪でも止まるが、地図に置く意味が無い。
+        if name != spelled {
+            self.by_scope.insert((self.scope.clone(), name), spelled);
         }
     }
 }
 
 impl<'ast> Visit<'ast> for TypeAliases {
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
-        self.0
-            .insert(node.ident.to_string(), type_spelling(&node.ty));
+        self.record(node.ident.to_string(), type_spelling(&node.ty));
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         self.collect_use(&node.tree, &[]);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        // 非公開モジュールの中も集める。入口として数えないだけで、**そこに在る別名は
+        // 別スコープの同名として区別しておく**必要がある（区別しないと上書きし合う）。
+        self.scope.push(node.ident.to_string());
+        syn::visit::visit_item_mod(self, node);
+        self.scope.pop();
+    }
+
+    fn visit_block(&mut self, _node: &'ast syn::Block) {
+        // 関数の中の `type` / `use` は署名からは使えない。拾うと、同じモジュールの別名を
+        // 上書きする側にしかならない。
     }
 }
 
@@ -389,6 +467,7 @@ fn public_temp_dir_returns(code: &str) -> Vec<String> {
         aliases,
         returns: Vec::new(),
         in_trait_impl: false,
+        scope: Scope::new(),
     };
     factories.visit_file(&ast);
     factories.returns
@@ -400,6 +479,8 @@ struct TempDirFactories {
     returns: Vec<String>,
     /// いま辿っている `impl` が trait impl か。
     in_trait_impl: bool,
+    /// いま辿っているモジュールの経路。別名を**この位置から**解決する。
+    scope: Scope,
 }
 
 impl TempDirFactories {
@@ -408,7 +489,7 @@ impl TempDirFactories {
         let syn::ReturnType::Type(_, ty) = output else {
             return;
         };
-        let resolved = self.aliases.resolve(&type_spelling(ty));
+        let resolved = self.aliases.resolve(&self.scope, &type_spelling(ty));
         if resolved.contains(TEMP_DIR_TYPE) {
             self.returns.push(resolved);
         }
@@ -444,7 +525,9 @@ impl<'ast> Visit<'ast> for TempDirFactories {
         if matches!(node.vis, syn::Visibility::Inherited) {
             return;
         }
+        self.scope.push(node.ident.to_string());
         syn::visit::visit_item_mod(self, node);
+        self.scope.pop();
     }
 }
 
@@ -645,7 +728,7 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
     let swept = SWEPT_TYPE.to_string();
     let plain = format!("{}{}", "tempfile::", "TempDir");
 
-    let cases: [(&str, String, Vec<String>); 17] = [
+    let cases: [(&str, String, Vec<String>); 22] = [
         (
             "掃き出す型を返す公開の入口",
             format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
@@ -726,6 +809,49 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
             "輪になった別名（解決が止まること）",
             "type A = B;\ntype B = A;\npub fn f() -> A {\n    todo!()\n}".to_string(),
             Vec::new(),
+        ),
+        (
+            "非公開モジュールの同名の別名が外側を上書きしない（レビュー P2）",
+            format!(
+                "type D = {plain};\n\
+                 pub fn plain_temp_dir() -> D {{\n    todo!()\n}}\n\
+                 mod tests {{\n    type D = {swept};\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "外側の別名が内側からも見える（スコープを外へ辿る）",
+            format!(
+                "type D = {plain};\n\
+                 pub mod inner {{\n    pub fn plain_temp_dir() -> D {{\n        todo!()\n    }}\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "別のモジュールの別名を `use` で持ち込む形（経路つきで引く）",
+            format!(
+                "mod inner {{\n    pub type D = {plain};\n}}\n\
+                 use inner::D;\n\
+                 pub fn plain_temp_dir() -> D {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "`use inner::*;`（経路が辿れないので赤くなる側へ倒す）",
+            format!(
+                "mod inner {{\n    pub type D = {plain};\n}}\n\
+                 use inner::*;\n\
+                 pub fn plain_temp_dir() -> D {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "関数の中の別名は署名から使えないので集めない",
+            format!(
+                "type D = {swept};\n\
+                 pub fn temp_dir() -> D {{\n    type D = {plain};\n    todo!()\n}}"
+            ),
+            vec![swept.clone()],
         ),
         (
             "掃き出す型の別名（正当な形を違反に挙げない）",
