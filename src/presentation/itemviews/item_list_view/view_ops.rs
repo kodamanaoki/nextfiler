@@ -213,6 +213,9 @@ impl ItemListView {
             if let Some(col) =
                 columns::column_by_config_str(key).filter(|c| *c != columns::LOCATION)
             {
+                // 壊れた値（0・負）を保存値として持ち込まないための床。**実効の下限はここでは
+                // 決まらない**——列ごとの下限は `apply_width_overrides` が device px で当てる
+                // （#1911 の `col_min_width`）。
                 overrides.insert(col, w.max(COL_MIN_WIDTH));
             }
         }

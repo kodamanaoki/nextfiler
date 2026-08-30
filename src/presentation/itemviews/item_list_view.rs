@@ -160,7 +160,25 @@ fn default_visible_columns() -> Vec<ColumnId> {
 /// カーソルがあれば「境界を掴んだ」とみなしてリサイズを開始する（Explorer 相当の当たり判定）。
 const COL_RESIZE_GRIP: i32 = 5;
 /// 列をドラッグで縮められる下限幅（96 DPI 基準, #834）。0/負幅で列が消えるのを防ぐ。
+/// **名前列だけは別の下限**を使う（[`col_min_width`]）。
 const COL_MIN_WIDTH: i32 = 40;
+
+/// 列 `column` を縮められる下限幅（device px, #1911）。
+///
+/// 名前列は [`renderer::name_col_min_width`]（固定分＋最小テキスト幅）、他の列は
+/// [`COL_MIN_WIDTH`] をスケールした値。名前セルはチェックボックスとアイコンのぶんだけ左端が
+/// 内側から始まるので、テキストが左端から始まる列と同じ下限を当てるとテキスト矩形が潰れる。
+///
+/// **列ごとの下限を引くのはここ 1 か所**にして、幅が入る 3 経路——ドラッグ
+/// （[`update_column_resize`]）・保存値の適用（[`apply_width_overrides`]）・オートフィット
+/// （[`autofit`]）——から呼ぶ。下限の定義が経路ごとに割れると、片方だけ直しても気付けない。
+fn col_min_width(column: ColumnId, dpi: u32) -> i32 {
+    if column == columns::NAME {
+        renderer::name_col_min_width(dpi)
+    } else {
+        (COL_MIN_WIDTH * dpi as i32 / 96).max(1)
+    }
+}
 
 // ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535 / #883）----
 //
@@ -1143,7 +1161,10 @@ fn apply_width_overrides(specs: &mut [ColumnSpec], overrides: &HashMap<ColumnId,
     }
     for spec in specs.iter_mut() {
         if let Some(&logical) = overrides.get(&spec.column) {
-            spec.width = (logical.max(COL_MIN_WIDTH)) * dpi as i32 / 96;
+            // クランプは **device px で**行う（#1911）。名前列の下限は固定分（チェックボックス＋
+            // アイコン）を含み、その固定分は DPI に比例しないので、論理 px で挟むと DPI ごとに
+            // 1px ずれる。
+            spec.width = (logical * dpi as i32 / 96).max(col_min_width(spec.column, dpi));
         }
     }
 }
@@ -3397,7 +3418,15 @@ fn update_column_resize(hwnd: HWND, x: i32) {
     let Some(resize) = state.columns.resize else {
         return;
     };
-    let min_w = (COL_MIN_WIDTH * state.dpi as i32 / 96).max(1);
+    let Some(column) = state
+        .metrics
+        .columns
+        .get(resize.col_index)
+        .map(|s| s.column)
+    else {
+        return; // 対象列が消えた（列構成の入れ替え）。
+    };
+    let min_w = col_min_width(column, state.dpi);
     let new_w = (resize.orig_width + (x - resize.start_x)).max(min_w);
     match state.metrics.columns.get_mut(resize.col_index) {
         Some(spec) if spec.width != new_w => spec.width = new_w,
@@ -4294,6 +4323,44 @@ mod tests {
             cols[3].width,
             columns::default_width(columns::MODIFIED) * 144 / 96
         );
+    }
+
+    /// 名前列の下限は他の列より広く、保存値がそれを割っていれば引き上げる（#1911）。
+    ///
+    /// 名前列を [`COL_MIN_WIDTH`] まで縮めた config は**この修正より前に実際に保存できた**ので、
+    /// 復元経路（`apply_saved_column_widths` → ここ）が入口として残る。
+    #[test]
+    fn apply_width_overrides_raises_the_name_column_to_its_own_minimum() {
+        // 期待値は `col_min_width` から引かず**実測の内訳で書く**（引くと、下限の実装ごと
+        // 壊れても等式が付いてきて緑のままになる）。96: 4+41+40 / 144: 4+55+60。
+        for (dpi, expected) in [(96u32, 85), (144u32, 119)] {
+            let mut cols = build_metrics(dpi, false, None).columns;
+            let overrides = HashMap::from([(columns::NAME, COL_MIN_WIDTH), (columns::SIZE, 5)]);
+            apply_width_overrides(&mut cols, &overrides, dpi);
+            assert_eq!(
+                cols[0].width, expected,
+                "dpi={dpi}: 名前列が汎用の下限のまま残った"
+            );
+            // 他の列は従来どおり COL_MIN_WIDTH（名前列だけを特別扱いしている）。
+            assert_eq!(cols[1].width, COL_MIN_WIDTH * dpi as i32 / 96);
+        }
+    }
+
+    /// 列ごとの下限（#1911）。名前列だけが固定分＋最小テキスト幅ぶん広い。
+    #[test]
+    fn col_min_width_is_wider_for_the_name_column() {
+        // 96 DPI: 4(padding) + 41(checkbox/icon まわりの固定分) + 40(最小テキスト幅)。
+        assert_eq!(col_min_width(columns::NAME, 96), 85);
+        assert_eq!(col_min_width(columns::SIZE, 96), COL_MIN_WIDTH);
+        // 144 DPI: 固定分は DPI に比例しない CELL_PADDING を含むので単純な 1.5 倍にはならない。
+        assert_eq!(col_min_width(columns::NAME, 144), 4 + 55 + 60);
+        assert_eq!(col_min_width(columns::SIZE, 144), COL_MIN_WIDTH * 144 / 96);
+        // どの列・どの DPI でも 1px 以上（`clamp_width` の min > max パニックを避ける前提）。
+        for dpi in [96u32, 120, 144, 192] {
+            for col in [columns::NAME, columns::SIZE, columns::MODIFIED] {
+                assert!(col_min_width(col, dpi) >= 1, "col={col:?} dpi={dpi}");
+            }
+        }
     }
 
     #[test]

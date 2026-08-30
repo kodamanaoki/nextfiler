@@ -280,7 +280,7 @@ fn collect_candidates(
 /// 削られるため、「合わせた直後は入っていたのに並べ替えたら…になる」を避ける。
 ///
 /// 上限はクライアント幅。1 件の極端に長い名前で列が画面外まで伸び、他の列へ手が届かなくなる
-/// のを防ぐ。下限は列ドラッグと同じ [`COL_MIN_WIDTH`](super::COL_MIN_WIDTH)。
+/// のを防ぐ。下限は列ドラッグと同じ [`col_min_width`](super::col_min_width)（名前列だけ広い・#1911）。
 fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<String>) -> i32 {
     let scale = |v: i32| v * state.dpi as i32 / 96;
     let Some(spec) = state.metrics.columns.get(index) else {
@@ -311,7 +311,11 @@ fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<Strin
         widest = widest.max(w);
     }
 
-    clamp_width(widest, scale(super::COL_MIN_WIDTH), state.client_width)
+    clamp_width(
+        widest,
+        super::col_min_width(spec.column, state.dpi),
+        state.client_width,
+    )
 }
 
 /// 求めた内容幅を列幅の下限・上限で挟む（#1499）。
