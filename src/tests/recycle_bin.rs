@@ -24,6 +24,19 @@
 //!
 //! この規則は `tests/recycle_bin_residue_test.rs` が走査で縛っている。
 //!
+//! # 走査で縛れないところ（#1920）
+//!
+//! **ごみ箱送りがテストの外——被テストの内部で起きる形には、この規則も走査も届かない。**
+//! FS 跨ぎの move は「コピーしてから出所を削除」で、その削除は `JobManager` の内部
+//! （`jobs.rs`）の `delete_items` ＝ ごみ箱送りである。プロダクションコードなので走査の対象に
+//! できないし（対象にすれば製品の実装そのものが違反になる）、捕捉した `$R` パスはそこで
+//! 捨てられるので [`Recycled`] に渡す材料も無い。実測では、更新日時保持のテスト 2 本が
+//! この経路で `top` と `a.txt` を 63 個ずつ実ごみ箱に残していた。
+//!
+//! そちらは [`SweptTempDir`] が受け持つ——握る材料の代わりに、ごみ箱側の「元の場所」が
+//! 自分の一時ディレクトリ配下かで突き合わせる。**入口を数えて塞ぐのではなく、出口
+//! （＝残骸の在り処）で塞ぐ**形なので、同じ抜け道が別の経路に増えても同じ 1 つで拾える。
+//!
 //! # プロセスごと kill された回
 //!
 //! `Drop` はプロセスの強制終了までは救えない（タイムアウトでの kill 等）。**原理的に片付かない
@@ -52,7 +65,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     DeleteOutcome, ShellActionFileSystem, TrashedItem, WritableFileSystem,
 };
-use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::infrastructure::local_filesystem::{LocalFileSystem, shell_action};
 
 /// ごみ箱を使うテストの一時ディレクトリ名に入れる目印。
 ///
@@ -69,6 +82,88 @@ pub fn temp_dir() -> tempfile::TempDir {
         .prefix(&format!("{TEMP_DIR_PREFIX}{}_", std::process::id()))
         .tempdir()
         .expect("テスト用一時ディレクトリの作成に失敗しました")
+}
+
+/// ごみ箱送りが**被テストの内部**で起きるテスト用の一時ディレクトリ（#1920）。
+///
+/// [`temp_dir`] と同じ一時ディレクトリを持ち、落ちるときに**この下から**ごみ箱へ入った項目を
+/// 掃き出す。
+///
+/// # なぜ [`Recycled`] では足りないのか
+///
+/// [`Recycled`] は**テスト自身が呼んだ** `delete_items` の戻り値（`$R` パス）を握る。だが
+/// FS 跨ぎの move は「コピーしてから出所を削除」で、その削除は `JobManager` の内部
+/// （`jobs.rs`）で起きる——しかもコメントのとおり「ごみ箱内パスは Undo に使わない」ので
+/// **捕捉結果はそこで捨てられる**。テストの側には握るものが何も渡ってこない。
+///
+/// `tests/recycle_bin_residue_test.rs` の走査も届かない。あれは「テストが素の `delete_items` を
+/// 書いていない」ことを見るもので、プロダクションコードの中の呼び出しは対象外である
+/// （対象にすれば製品の実装そのものが違反になる）。**#1786 の網の、既知でなかった抜け道**で、
+/// 実測では `top` と `a.txt` が 63 個ずつ実ごみ箱に溜まっていた。
+///
+/// # 突き合わせは「元の場所」
+///
+/// 握る材料が無いので、代わりにごみ箱側の「元の場所」（`System.Recycle.DeletedFrom`）が
+/// この一時ディレクトリの配下かで選ぶ。名前に [`TEMP_DIR_PREFIX`] と PID が入っている
+/// （#1786）ので、**利用者の項目を巻き込む余地は無い**——実測でも、同じごみ箱に入っていた
+/// 利用者自身の 48 件は範囲の外だった。
+///
+/// # 順序は構造で決める
+///
+/// 掃き出しは**復元**なので、戻ってきた実体を誰かが消さなければ残骸が `%TEMP%` へ移るだけに
+/// なる（#1708 に戻る）。[`Recycled`] はそれを自前の削除で解いたが、こちらは
+/// **`TempDir` を自分のフィールドに持つ**ことで解く——自分の `Drop::drop` はフィールドより
+/// 先に走るので、「掃き出す → `TempDir` が中身ごと消す」の順序が言語規則で決まる。
+/// ローカル変数の宣言順（逆順に落ちる）に依存しないので、使う側が並べ方を間違えられない。
+///
+/// # COM 初期化が要る
+///
+/// 掃き出しはごみ箱の列挙とプロパティ読み出しを通るので、**`ComScope` を張ったテストで
+/// 使うこと**（プロパティキーの解決からして `CO_E_NOTINITIALIZED` で落ちる。実測）。
+///
+/// 張り忘れは [`swept_temp_dir`] が**構築の時点で panic** させる。`Drop` の中まで持ち越すと
+/// 報告できるのは [`FAILURE_MARKER`] の `eprintln!` だけで、**残骸が黙って増える**側へ倒れる
+/// ——それは #1786 / #1920 とまったく同じ結末なので、赤くできる場所で赤くする。
+///
+/// # `Drop` で panic しないこと
+///
+/// [`Recycled`] と同じ。失敗しても [`FAILURE_MARKER`] を付けて `eprintln!` するだけにする。
+pub struct SweptTempDir {
+    temp: tempfile::TempDir,
+}
+
+impl SweptTempDir {
+    /// 一時ディレクトリのパス。[`tempfile::TempDir::path`] と同じもの。
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+}
+
+impl Drop for SweptTempDir {
+    fn drop(&mut self) {
+        let root = self.temp.path();
+        let (tried, result) = shell_action::restore_items_deleted_under(root, None);
+        if let Err(e) = result {
+            eprintln!(
+                "{FAILURE_MARKER} ごみ箱から掃き出せなかった（残骸がごみ箱に残る）: {e:?} / \
+                 {tried} 件中 / {}",
+                root.display()
+            );
+        }
+        // 戻ってきた実体はここでは消さない。この直後に `temp` フィールドが落ちて丸ごと消える。
+    }
+}
+
+/// ごみ箱送りが被テストの内部で起きるテスト用の一時ディレクトリを作る（#1920）。
+///
+/// テストが自分でごみ箱へ送るだけなら [`Recycled`] で足りる。両方が起きるなら両方使ってよい
+/// ——掃き出しは「まだごみ箱に在るもの」しか動かさないので、先に落ちた [`Recycled`] が戻した
+/// 分は対象にならない。
+pub fn swept_temp_dir() -> SweptTempDir {
+    // COM を張り忘れた回を**ここで**落とす。`Drop` まで持ち越すと `eprintln!` しか出せない。
+    shell_action::deleted_from_key()
+        .expect("掃き出しの下準備に失敗しました（`ComScope` を張っていますか）");
+    SweptTempDir { temp: temp_dir() }
 }
 
 /// ごみ箱へ送った項目を握り、`Drop` で必ず回収するガード。
@@ -289,6 +384,117 @@ mod tests {
             trash[0]
         );
         assert!(!file.exists(), "戻した実体を消していない");
+    }
+
+    /// **ガードを渡さずに**送られた項目も、一時ディレクトリの側が掃き出す（#1920）。
+    ///
+    /// ここでの素の `delete_items` は違反の再現ではなく、**被テストの内部で起きるごみ箱送り**
+    /// （`jobs.rs` の FS 跨ぎ move の出所削除）の再現である。テスト側に `$R` パスが渡って
+    /// こない形を、このファイルの中だけで作れる最小の形にした。
+    ///
+    /// 直下と入れ子の両方を送る。`is_under` は「同じ」と「配下」の 2 つの枝を持つので、
+    /// 片方だけだともう片方を落とした実装が緑のまま通る。
+    ///
+    /// **一時ディレクトリが残っていないことも見る。** 復元は元の場所を作り直すので、掃き出しが
+    /// `TempDir` より**後**に走る形（＝順序を構造で決めていない形）だと、残骸はごみ箱から
+    /// `%TEMP%` へ移るだけになる（#1708 に戻る）。ごみ箱側しか見ないと、その付け替えが緑で通る。
+    #[test]
+    fn the_sweep_takes_back_what_the_code_under_test_recycled() {
+        let _com = ComScope::new();
+        let root;
+        let trash = {
+            let swept = swept_temp_dir();
+            root = swept.path().to_path_buf();
+            let nested = swept.path().join("src");
+            std::fs::create_dir(&nested).expect("create_dir");
+            let at_root = swept.path().join("sweep_probe.txt");
+            let in_nested = nested.join("sweep_probe.txt");
+            std::fs::write(&at_root, b"x").expect("write");
+            std::fs::write(&in_nested, b"x").expect("write");
+
+            let trashed = LocalFileSystem::new()
+                .delete_items(&[at_root, in_nested], None, None, None, None)
+                .expect("ごみ箱へ送れる");
+            assert_eq!(trashed.len(), 2, "ごみ箱内パスを捕捉できていない（#563）");
+            let trash: Vec<PathBuf> = trashed.iter().map(|t| t.trash.clone()).collect();
+            assert!(
+                trash.iter().all(|p| p.exists()),
+                "前提: $R がごみ箱にある: {trash:?}"
+            );
+            trash
+        };
+
+        let left: Vec<&PathBuf> = trash.iter().filter(|p| p.exists()).collect();
+        assert!(
+            left.is_empty(),
+            "掃き出しが落ちてもごみ箱に残っている: {left:?}"
+        );
+        assert!(
+            !root.exists(),
+            "戻した実体が %TEMP% に残っている（掃き出しが TempDir より後に走った）: {}",
+            root.display()
+        );
+    }
+
+    /// panic で巻き戻っても掃き出す（[`Recycled`] と同じ理由・同じ形）。
+    ///
+    /// **意図した panic を 1 回起こすので、`--nocapture` だと panic の行が出力に混ざる。**
+    #[test]
+    fn the_sweep_runs_even_when_the_test_panics() {
+        let _com = ComScope::new();
+        let trash = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&trash);
+        let caught = std::panic::catch_unwind(move || {
+            let swept = swept_temp_dir();
+            let file = swept.path().join("sweep_panic_probe.txt");
+            std::fs::write(&file, b"x").expect("write");
+            let trashed = LocalFileSystem::new()
+                .delete_items(std::slice::from_ref(&file), None, None, None, None)
+                .expect("ごみ箱へ送れる");
+            *seen.lock().expect("lock") = trashed.iter().map(|t| t.trash.clone()).collect();
+            panic!("意図した panic（#1920 の掃き出しが drop で走ることの検査）。赤ではない");
+        });
+        assert!(caught.is_err(), "前提: panic している");
+
+        let trash = trash.lock().expect("lock").clone();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+        assert!(
+            !trash[0].exists(),
+            "panic で巻き戻ったのにごみ箱に残っている: {:?}",
+            trash[0]
+        );
+    }
+
+    /// **範囲の外には触らない。**
+    ///
+    /// 掃き出しは利用者の実ごみ箱を相手にする。実測でも、テスト残骸 127 件と同じごみ箱に
+    /// 利用者自身の項目が 48 件入っていた。**フィルターが効かず全件掃く**型の変異
+    /// （`is_under` を握り潰す・`root` を無視する）は、他の 2 本では捕まらない——あちらは
+    /// 掃き出しが効きすぎても緑になる。
+    ///
+    /// 一方、接頭辞の取り違えのような**範囲の境界**の変異はここでは捕まらない
+    /// （`temp_dir` の兄弟同士は名前の長さが揃うので接頭辞関係にならない）。そちらは
+    /// `shell_action` の `sweep_tests::the_scope_is_the_directory_itself_and_below_it_only` が持つ。
+    #[test]
+    fn the_sweep_leaves_everything_outside_its_own_directory() {
+        let _com = ComScope::new();
+        // 別の一時ディレクトリから送る。後始末は [`Recycled`] が持つので、掃き出しが
+        // 何もしなくても残骸にはならない。
+        let outside = temp_dir();
+        let file = outside.path().join("outsider.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let (guard, result) = Recycled::send(&LocalFileSystem::new(), std::slice::from_ref(&file));
+        result.expect("ごみ箱へ送れる");
+        let trash = guard.trash_paths();
+        assert_eq!(trash.len(), 1, "ごみ箱内パスを捕捉できていない");
+
+        drop(swept_temp_dir());
+
+        assert!(
+            trash[0].exists(),
+            "自分の一時ディレクトリの外の項目を掃き出した: {:?}",
+            trash[0]
+        );
     }
 
     /// 一時ディレクトリ名に目印と PID が入る（kill で残った回の出所を辿るため）。
