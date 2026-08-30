@@ -222,6 +222,11 @@ confirm-transfer-move-one = 「{ $name }」を「{ $dest }」へ移動します�
 confirm-transfer-copy = { $count } 件を「{ $dest }」へコピーします。よろしいですか？
 confirm-transfer-move = { $count } 件を「{ $dest }」へ移動します。よろしいですか？
 
+# 複製の実行前確認（#1924）。コピーのトグル（before_copy）で出す。宛先は常に同じフォルダー
+# なので書かない。1 件のときは名前入力ダイアログが承認を兼ねるので、これは出ない。
+confirm-duplicate-title = 複製の確認
+confirm-duplicate = { $count } 件を複製します。よろしいですか？
+
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
 cmd-file-properties = 属性の変更
@@ -1242,7 +1247,7 @@ settings-confirm-before-copy = コピーを始める前に確認する
 settings-confirm-before-move = 移動を始める前に確認する
 settings-confirm-before-delete = 削除（ごみ箱へ送る）の前に確認する
 settings-confirm-before-delete-permanent = 恒久削除（ごみ箱を経由しない）の前に確認する
-settings-confirm-before-checks-description = 削除の 2 つは既定でオンです。オフにすると確認なしで消えます。コピーと移動の確認は、ドラッグ＆ドロップと貼り付けにも出ますが、取り消しの戻し転送には出ません。
+settings-confirm-before-checks-description = 削除の 2 つは既定でオンです。オフにすると確認なしで消えます。コピーと移動の確認は、ドラッグ＆ドロップと貼り付けにも出ますが、取り消しの戻し転送には出ません。複数選んだときの複製に出るのは、コピーの確認だけです。
 settings-confirm-before-unmarked-label = マークが 1 つも無いまま操作キーを押したとき
 settings-confirm-before-unmarked-operate = カーソル位置の項目を対象にする（既定）
 settings-confirm-before-unmarked-mark = カーソル位置の項目をマークする（操作はしない）

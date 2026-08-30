@@ -224,6 +224,12 @@ confirm-transfer-move-one = Move "{ $name }" to "{ $dest }"?
 confirm-transfer-copy = Copy { $count } item(s) to "{ $dest }"?
 confirm-transfer-move = Move { $count } item(s) to "{ $dest }"?
 
+# Confirmation shown before a duplicate runs (#1924). Gated by the copy toggle (before_copy).
+# No destination is shown - it is always the same folder. Not shown for a single item, where
+# the name input dialog already asks.
+confirm-duplicate-title = Confirm duplicate
+confirm-duplicate = Duplicate { $count } item(s)?
+
 # Command palette (#42) command display names
 cmd-file-open = Open
 cmd-file-properties = Change Attributes
@@ -1251,7 +1257,7 @@ settings-confirm-before-copy = Ask before a copy starts
 settings-confirm-before-move = Ask before a move starts
 settings-confirm-before-delete = Ask before deleting to the Recycle Bin
 settings-confirm-before-delete-permanent = Ask before deleting permanently (no Recycle Bin)
-settings-confirm-before-checks-description = The two delete options are on by default; turning one off makes that delete run without asking. Copy and move also ask for drag and drop and for paste, but never for undo's restore transfer.
+settings-confirm-before-checks-description = The two delete options are on by default; turning one off makes that delete run without asking. Copy and move also ask for drag and drop and for paste, never for undo's restore transfer. Duplicating several items asks only when copy is on.
 settings-confirm-before-unmarked-label = When an operation key is pressed with nothing marked
 settings-confirm-before-unmarked-operate = Act on the item under the cursor (default)
 settings-confirm-before-unmarked-mark = Mark the item under the cursor (do not act)
