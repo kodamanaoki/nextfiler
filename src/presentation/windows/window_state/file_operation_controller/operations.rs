@@ -380,7 +380,9 @@ impl FileOperationController {
         // 2. **フォルダーの同期**（`FolderSyncController::on_scan_complete`）。実行内容が
         //    `(sources, dest)` に落ちないので寄せられない。**恒久的な例外と決めた**（#1916）。
         // 3. **複製**（`Self::handle_duplicate_name_resolved`）。宛先がカレント固定の別コマンド
-        //    で、1 件のときだけ名前入力が承認を兼ねる（複数件は無確認。未決。#1924）。
+        //    で、`(sources, dest)` ではなく「項目ごとの新しい名前」を運ぶので寄せられない。
+        //    **操作前の確認だけは投入元へ足した**（#1924）——承認は `Self::confirm_duplicate`
+        //    の 1 か所で、1 件は名前入力が兼ね、複数件は `before_copy` を引く。
         //
         // 2 と 3 は投入地点のコメントに理由の全文がある。
         //
@@ -4301,7 +4303,7 @@ impl FileOperationController {
             return;
         }
 
-        let items = match Self::confirm_duplicate_names(state, window, payload.items) {
+        let items = match Self::confirm_duplicate(state, window, payload.items) {
             Some(items) => items,
             None => {
                 LayoutController::restore_focus(state);
@@ -4329,11 +4331,12 @@ impl FileOperationController {
         // 更新日時（#1486）は複製には効かない——複製は `duplicate_item` という別経路で、
         // Issue のスコープも「コピー / 移動」。
         //
-        // **同じ理由でここは転送の合流点（`submit_transfer_with_policy`）も通らない**ので、
-        // 操作前の確認（#1484）も出ない。1 件のときは直前の `confirm_duplicate_names` が名前を
-        // 訊いていて承認を兼ねるが、**複数件では何も訊かない**——決めきれていない状態なので
-        // #1924 で扱う。なおタグ追従（#1319）は動詞ごとの合流点に置く決まりなので、この経路
-        // には既に手当てがある（数行下の `register_tag_follow`）。合流点を通らない経路の一覧は
+        // **同じ理由でここは転送の合流点（`submit_transfer_with_policy`）も通らない**。
+        // 操作前の確認（#1484）は合流点に頼らず、直前の `confirm_duplicate` が受け持つ
+        // （#1924）——1 件は名前入力が承認を兼ね、複数件は `before_copy` を引いて訊く。門番を
+        // ここへ足すのではなく承認の関数へ入れたのは、「承認を出す場所は 1 か所」を保つため。
+        // なおタグ追従（#1319）は動詞ごとの合流点に置く決まりなので、この経路には別に手当てが
+        // ある（数行下の `register_tag_follow`）。合流点を通らない経路の一覧は
         // `submit_transfer_with_policy` 本体先頭のコメントにあり、
         // `tests/transfer_convergence_test.rs` が縛っている。
         let copy_acl = super::transfer_policy(state).copy_acl;
@@ -4386,18 +4389,45 @@ impl FileOperationController {
         })
     }
 
-    /// 複製する名前を確定する（#1427）。投入するものが無ければ `None`。
+    /// 複製の**承認を取り、名前を確定する**（#1427 / #1924）。投入するものが無ければ `None`。
     ///
-    /// 1 件なら入力ダイアログで訊き、複数なら解決済みの名前をそのまま使う。ダイアログを
-    /// 閉じた（キャンセル）・空にした・元の名前のまま確定した場合は `None`——最後の 1 つが
-    /// 「複製先のファイル名が複製元と同じ場合、何もしない」という既存の契約である。
-    fn confirm_duplicate_names(
+    /// **承認を出す場所はこの 1 か所**。複製は転送の合流点
+    /// （[`Self::submit_transfer_with_policy`]）を通らないので、操作前の確認（#1484）もここが
+    /// 受け持つ。件数で形が変わって見えるが、決めているのは件数ではなく**承認を兼ねる
+    /// ダイアログが出るかどうか**である。
+    ///
+    /// - **1 件**: 入力ダイアログで名前を訊く。これが承認を兼ねるので `before_copy` の確認は
+    ///   重ねない——展開 / 圧縮に専用トグルを置かないのと同じ理由で、重ねると同じ問いが 2 回に
+    ///   なる（`configuration.md` 1.19）。ダイアログを閉じた（キャンセル）・空にした・元の名前の
+    ///   まま確定した場合は `None`——最後の 1 つが「複製先のファイル名が複製元と同じ場合、
+    ///   何もしない」という既存の契約である。
+    /// - **複数件**: 名前は訊かず解決済みの名前（`foo~1.txt`）をそのまま使うので、承認を兼ねる
+    ///   ダイアログが 1 つも無い。`before_copy` が on のときだけ「N 件を複製します」と訊く
+    ///   （#1924。それまでは**件数が多い側だけ無確認**で始まっていた）。引くトグルをコピーの
+    ///   ものにするのは、複製が内部でもコピーとして扱われているため——進捗ラベル
+    ///   （`progress-operation-copy`）・`copy_acl`・タグ追従の `is_move: false` が全部そうなって
+    ///   いる。**既定は off ＝現行挙動**なので、設定を触っていない利用者の複製は変わらない。
+    fn confirm_duplicate(
         state: &mut WindowState,
         window: HWND,
         items: Vec<crate::application::job_manager::DuplicateItem>,
     ) -> Option<Vec<crate::application::job_manager::DuplicateItem>> {
         let [single] = items.as_slice() else {
-            return (!items.is_empty()).then_some(items);
+            if items.is_empty() {
+                return None;
+            }
+            if !state.confirmation_policy().before(ConfirmableOp::Copy) {
+                return Some(items);
+            }
+            // 文言を組むのは出すと決まってから（[`Self::confirm_transfer`] と同じ作法）。
+            // 宛先は書かない——複製先は常に対象と同じフォルダーで、書いても選べる情報ではない。
+            let title = crate::fl!("confirm-duplicate-title");
+            let message = crate::fl!("confirm-duplicate", count = items.len().to_string());
+            return state
+                .services
+                .dialog_service
+                .show_confirm_dialog(Some(window), &title, &message)
+                .then_some(items);
         };
         let ctx = OperationContext::from_state(state);
         let title = crate::fl!("op-duplicate-title");

@@ -224,6 +224,12 @@ confirm-transfer-move-one = Move "{ $name }" to "{ $dest }"?
 confirm-transfer-copy = Copy { $count } item(s) to "{ $dest }"?
 confirm-transfer-move = Move { $count } item(s) to "{ $dest }"?
 
+# Confirmation shown before a duplicate runs (#1924). Gated by the copy toggle (before_copy).
+# No destination is shown - it is always the same folder. Not shown for a single item, where
+# the name input dialog already asks.
+confirm-duplicate-title = Confirm duplicate
+confirm-duplicate = Duplicate { $count } item(s)?
+
 # Command palette (#42) command display names
 cmd-file-open = Open
 cmd-file-properties = Change Attributes

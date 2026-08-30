@@ -2786,9 +2786,127 @@ mod tests {
             dialog_service.input_calls.lock().unwrap().is_empty(),
             "複数選択では名前を訊かない"
         );
+        // #1924: **既定（`before_copy` 未設定）では確認も出さない**。ここを固定しないと、
+        // 新しい門番が「設定を触っていない利用者の複製も止める」側へ倒れても緑のままになる。
+        assert!(
+            dialog_service.confirm_calls.lock().unwrap().is_empty(),
+            "既定では複製の確認も出さない（現行挙動）"
+        );
         let items = pending_duplicate_items(&state);
         let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
         assert_eq!(names, vec!["foo~1.txt", "bar~1.txt"], "全件を投入すべき");
+    }
+
+    /// `before_copy = true` を設定した状態を組む（#1924）。
+    fn enable_before_copy(state: &mut WindowState) {
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+
+        let config_store = Arc::new(RecordingConfigStore::new());
+        {
+            let mut config = config_store.0.lock().unwrap();
+            config.confirmations = Some(crate::domain::config::ConfirmationsConfig {
+                before_copy: Some(true),
+                ..Default::default()
+            });
+        }
+        state.services.config_repository = Some(config_store);
+    }
+
+    /// #1924: `before_copy = true` なら、**複数件の複製でも**始める前に訊く。
+    ///
+    /// 複製は転送の合流点を通らないので、#1484 の門番はここまで届いていなかった。しかも
+    /// 訊かないのは**件数の多い側**——1 件のときは名前入力ダイアログが承認を兼ねるので、
+    /// `before_copy = true` を明示した利用者が複数選択のときだけ無確認で始めていた。
+    ///
+    /// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録**で見る。モックの既定の
+    /// 戻り値は `false` なので、投入されなかったことだけでは「出して断られた」と「そもそも
+    /// 投入しなかった」を区別できない（`a_retry_from_the_report_still_asks_for_confirmation`
+    /// と同じ作法）。
+    #[test]
+    fn duplicate_of_multiple_items_asks_before_copy_when_enabled() {
+        use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
+
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        enable_before_copy(&mut state);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload_for(&state, job_id, fs.clone(), &["foo.txt", "bar.txt"]);
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        assert_eq!(
+            dialog_service.confirm_calls.lock().unwrap().len(),
+            1,
+            "複数件の複製でも `before_copy` の確認を出すべき"
+        );
+        assert!(
+            !state
+                .ui
+                .undo
+                .pending
+                .values()
+                .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
+            "断られたら投入しない"
+        );
+    }
+
+    /// #1924: 確認を承諾したら、解決済みの名前で**全件**投入する（訊くだけで止まらない）。
+    #[test]
+    fn duplicate_of_multiple_items_submits_all_after_the_confirmation() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        enable_before_copy(&mut state);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        dialog_service.push_confirm_result(true);
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload_for(&state, job_id, fs.clone(), &["foo.txt", "bar.txt"]);
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        let items = pending_duplicate_items(&state);
+        let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
+        assert_eq!(names, vec!["foo~1.txt", "bar~1.txt"], "承諾したら全件投入");
+    }
+
+    /// #1924: **1 件のときは確認を重ねない**。名前入力ダイアログが承認を兼ねるので、
+    /// 展開 / 圧縮に専用トグルを置かないのと同じ理由で同じ問いが 2 回になる。
+    ///
+    /// 決めているのは件数ではなく「承認を兼ねるダイアログが出るか」なので、ここが崩れると
+    /// 規則の言い分（`confirm_duplicate` の doc）と実装がずれる。
+    #[test]
+    fn duplicate_of_a_single_item_does_not_stack_the_confirmation() {
+        let (mut state, dialog_service, fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+        enable_before_copy(&mut state);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        dialog_service.push_input_result(Some("renamed.txt".to_string()));
+        let job_id = crate::application::job_manager::JobId::from_raw(1);
+        state.ui.in_flight_duplicate_name = Some((0, job_id));
+        let payload = duplicate_payload(&state, job_id, fs.clone());
+
+        FileOperationController::handle_duplicate_name_resolved(&mut state, window, payload);
+
+        assert_eq!(
+            dialog_service.input_calls.lock().unwrap().len(),
+            1,
+            "1 件では名前入力ダイアログが出る"
+        );
+        assert!(
+            dialog_service.confirm_calls.lock().unwrap().is_empty(),
+            "名前入力が承認を兼ねるので確認を重ねない"
+        );
+        let items = pending_duplicate_items(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].new_name, "renamed.txt");
     }
 
     /// #1427: ダイアログで元の名前のまま確定した／空にした／閉じた場合は何も投入しない

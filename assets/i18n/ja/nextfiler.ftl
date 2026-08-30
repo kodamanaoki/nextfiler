@@ -222,6 +222,11 @@ confirm-transfer-move-one = 「{ $name }」を「{ $dest }」へ移動します�
 confirm-transfer-copy = { $count } 件を「{ $dest }」へコピーします。よろしいですか？
 confirm-transfer-move = { $count } 件を「{ $dest }」へ移動します。よろしいですか？
 
+# 複製の実行前確認（#1924）。コピーのトグル（before_copy）で出す。宛先は常に同じフォルダー
+# なので書かない。1 件のときは名前入力ダイアログが承認を兼ねるので、これは出ない。
+confirm-duplicate-title = 複製の確認
+confirm-duplicate = { $count } 件を複製します。よろしいですか？
+
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
 cmd-file-properties = 属性の変更
