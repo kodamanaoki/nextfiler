@@ -300,16 +300,19 @@ type Scope = Vec<String>;
 /// **経路は現在位置からの相対で書かれる**（レビュー P2）。`super::D` を root からの
 /// `["super"]` として引くと当たらず、掃き出さない公開の入口が門番を通り抜ける。
 ///
-/// - `crate::…` — このファイルの根から。**走査が見ているのは 1 ファイルだけ**なので、
-///   `crate::tests::recycle_bin::D` のような クレート全体の経路は当たらない。当たらなかった分は
-///   [`TypeAliases::any_temp_dir`] が赤くなる側で受ける
+/// - `crate::…` — **走査が見ているのは 1 ファイルだけ**なので、クレートの根からの経路は
+///   このファイルの外を通る（`crate::tests::recycle_bin::inner::D`）。先頭から順に切り詰めて、
+///   このファイルの中のモジュールに当たるところを長い方から探す
 /// - `self::…` — 現在位置の下
 /// - `super::…` — `super` の数だけ外へ出た位置の下。根を越えたら候補なし
 /// - それ以外 — 現在位置の下から外へ 1 段ずつ、最後は根から。`mod inner` が自分の下にあっても
 ///   兄弟の位置にあっても同じ 1 つで拾える
 fn relative_scopes(scope: &[String], segments: &[String]) -> Vec<Scope> {
     match segments.first().map(String::as_str) {
-        Some("crate") => vec![segments[1..].to_vec()],
+        Some("crate") => {
+            let rest = &segments[1..];
+            (0..=rest.len()).map(|skip| rest[skip..].to_vec()).collect()
+        }
         Some("self") => {
             let mut at = scope.to_vec();
             at.extend_from_slice(&segments[1..]);
@@ -425,11 +428,24 @@ impl TypeAliases {
     }
 
     /// スコープを問わず `name` を名乗る別名のうち、一時ディレクトリを指すもの。
+    ///
+    /// **掃き出さない候補があればそちらを返す。** 最初に見つかった 1 件で済ませると、同じ名前で
+    /// 掃き出す型と素の型が並んだとき（`mod a { type D = SweptTempDir; }` と
+    /// `mod b { type D = tempfile::TempDir; }`）に `BTreeMap` の順で安全な方を拾い、素の型を
+    /// 返す入口が検査から漏れる（レビュー P2）。**「最後の手は赤くなる側へ倒す」は、候補を
+    /// 1 件だけ選んだ時点で成り立たない。**
     fn any_temp_dir(&self, name: &str) -> Option<String> {
-        self.by_scope
+        let candidates: Vec<&String> = self
+            .by_scope
             .iter()
-            .find(|((_, key), value)| key == name && value.contains(TEMP_DIR_TYPE))
-            .map(|(_, value)| value.clone())
+            .filter(|((_, key), value)| key == name && value.contains(TEMP_DIR_TYPE))
+            .map(|(_, value)| value)
+            .collect();
+        candidates
+            .iter()
+            .find(|value| !value.contains(SWEPT_TYPE))
+            .or(candidates.first())
+            .map(|value| (*value).clone())
     }
 
     /// `use` の木を辿る。`prefix` はここまでの経路。
@@ -781,7 +797,7 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
     let swept = SWEPT_TYPE.to_string();
     let plain = format!("{}{}", "tempfile::", "TempDir");
 
-    let cases: [(&str, String, Vec<String>); 26] = [
+    let cases: [(&str, String, Vec<String>); 27] = [
         (
             "掃き出す型を返す公開の入口",
             format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
@@ -923,10 +939,21 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
             vec![plain.clone()],
         ),
         (
-            "このファイルの外を指す `crate::` 経路（最後の手で赤くなる側へ倒す）",
+            "このファイルの外を指す `crate::` 経路（先頭を切り詰めて中のモジュールに当てる）",
             format!(
-                "pub type D = {plain};\n\
-                 pub fn plain_temp_dir() -> crate::tests::recycle_bin::D {{\n    todo!()\n}}"
+                "pub type D = {swept};\n\
+                 pub mod inner {{\n    pub type D = {plain};\n}}\n\
+                 pub fn plain_temp_dir() -> crate::tests::recycle_bin::inner::D {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "スコープで解けず、同名に掃き出す型と素の型が並ぶ形（素の型へ倒す）",
+            format!(
+                "mod a {{\n    pub type D = {swept};\n}}\n\
+                 mod b {{\n    pub type D = {plain};\n}}\n\
+                 use b::*;\n\
+                 pub fn plain_temp_dir() -> D {{\n    todo!()\n}}"
             ),
             vec![plain.clone()],
         ),
