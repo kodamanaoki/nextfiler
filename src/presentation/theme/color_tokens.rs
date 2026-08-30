@@ -96,11 +96,24 @@ const fn accent_wash(accent_rgb: u32, alpha: u32) -> u32 {
 /// [`accent_wash`] の正規化後、最暗チャンネルに許す上限（40%）。超えた分は全チャンネルから
 /// 一律に引き、白へ潰れたぶんの色味を明度で補う。
 ///
-/// 有彩色のアクセントはこの下に収まるので**1 bit も動かない**（既定 #0078D4 の正規化は最暗 0、
-/// 赤 #D13438 で 63、#C30052 で 0）。値は「無彩色アクセントのライト hover が地 #F9F9F9 から
-/// 有彩色アクセントと同程度（|ΔR|+|ΔG|+|ΔB| で 30。既定 31 / 赤 33）離れ、かつ選択
-/// （#E0E0E0）が非アクティブ塗り [`LIST_SELECTION_INACTIVE_LIGHT`] と潰れない」ところから
-/// 採った。下げすぎると選択が非アクティブと一致する（0x40 でちょうど #D9D9D9）。
+/// **動くのは正規化後の最暗チャンネルがこの上限を超えるアクセント**＝彩度（`min / max`）が
+/// 40% を割る側で、無彩色はその極。**「無彩色だけの話」ではない**——彩度が低ければ色味を
+/// 持つアクセントも動く（#69797E のライト hover は #FBFEFF → #EFF3F4）。彩度が 40% 以上の
+/// アクセントは 1 bit も動かない（正規化後の最暗チャンネルは既定 #0078D4 で 0、赤 #D13438 で
+/// 63、#C30052 で 0）。
+///
+/// 値は「無彩色アクセントのライト hover が地 #F9F9F9 から彩度のあるアクセントと同程度
+/// （|ΔR|+|ΔG|+|ΔB| で 30。既定 31 / 赤 33）離れ、かつ選択（#E0E0E0）が非アクティブ塗り
+/// [`LIST_SELECTION_INACTIVE_LIGHT`] と潰れない」ところから採った。
+///
+/// **無彩色では「選択 + hover」#D8D8D8 が非アクティブ塗り #D9D9D9 の隣（距離 3）に着く。**
+/// これは上限では解けない。上げれば選択が地へ寄って見えなくなり（0x80 で選択の距離 57・
+/// 0x50 では選択自身が非アクティブと距離 9）、非アクティブ塗りの**下**へ確実に抜けるまで
+/// 下げると（0x20 で「選択 + hover」の距離 42）今度は hover 51 / 選択 117 になって、
+/// 彩度のあるアクセント（31 / 67）と強さが揃わなくなる。#D9D9D9 はアクセント非依存の
+/// Explorer 実測値（#731）なので、無彩色では「地 249 〜 非アクティブ 217」の狭い帯に
+/// hover・選択・選択 + hover を並べるほかない。詰めきれないものとして
+/// [`tests::an_achromatic_accent_still_paints_a_visible_hover_and_selection`] が値ごと固定する。
 const WASH_DARKEST_CHANNEL_CAP: u32 = 0x66;
 
 // ============================================================
@@ -860,6 +873,19 @@ mod tests {
                 t.selection_fill, t.selection_fill_inactive,
                 "{name}: アクティブと非アクティブの選択が同色"
             );
+            // 「選択 + hover」だけは非アクティブ塗りの隣に着く（距離 3）。上限では解けない
+            // 割り切りなので、値ごと固定して動かしたときに気付けるようにする（理由は
+            // [`WASH_DARKEST_CHANNEL_CAP`] の doc）。
+            assert_eq!(
+                t.selection_hover_fill,
+                to_colorref(0xD8D8D8),
+                "{name}: 選択 + hover"
+            );
+            assert_eq!(
+                channel_distance(t.selection_hover_fill, t.selection_fill_inactive),
+                3,
+                "{name}: 選択 + hover と非アクティブ塗りの距離"
+            );
         }
     }
 
@@ -1089,12 +1115,6 @@ mod tests {
     /// アクセントなら色相で分かれるので、この窮屈さは無彩色に限った話。
     #[test]
     fn the_stripe_stays_weaker_than_the_hover_fill() {
-        let distance = |c: COLORREF, ground: COLORREF| {
-            let ch = |v: u32, shift: u32| ((v >> shift) & 0xFF) as i32;
-            (0..3)
-                .map(|i| (ch(c.0, i * 8) - ch(ground.0, i * 8)).abs())
-                .sum::<i32>()
-        };
         let measure = |accent_rgb: u32, is_dark: bool| {
             let accent = AccentColors {
                 accent: accent_rgb,
@@ -1102,8 +1122,8 @@ mod tests {
             };
             let t = ColorTokens::new(is_dark, accent);
             (
-                distance(t.list_hover_fill, t.layer_fill_default),
-                distance(t.list_alternating_fill, t.layer_fill_default),
+                channel_distance(t.list_hover_fill, t.layer_fill_default),
+                channel_distance(t.list_alternating_fill, t.layer_fill_default),
             )
         };
 
