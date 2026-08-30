@@ -3443,6 +3443,80 @@ fn an_existing_mark_lets_the_command_through() {
     }
 }
 
+/// 設定を解くのは、チェックが 1 件も無いと分かってからにする（#1917）。
+///
+/// マーク済みの通常経路——コピー・移動・削除のほぼ全部——は `has_any_checked()` で素通り
+/// するので、そこで `ConfigStore::load()`（＝ファイル読み + TOML 解析）を払う理由が無い。
+///
+/// **対照（マーク無し）と対で測る**。`load` を 1 度も呼ばない実装でも「0 回」は成立するので、
+/// 止まる側で回数が伸びることまで見ないと、この検査は空振りしたまま緑になる。
+///
+/// 数える口を `state.services.config_repository` へ据えるのは、そこが
+/// `WindowState::confirmation_policy` の読む先そのものだから——`WindowState::new` へ渡す
+/// `AppConfig` は起動時の復元に使われるだけで、こちらの経路には現れない。
+#[test]
+fn a_marked_command_never_reads_the_config() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingConfigStore {
+        config: AppConfig,
+        loads: Arc<AtomicUsize>,
+    }
+
+    impl crate::domain::config::ConfigStore for CountingConfigStore {
+        fn load(&self) -> AppConfig {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.config.clone()
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    /// `unmarked_action = "nothing"` を返す数え口を据え、`load` の回数を返す。
+    fn count_loads(setup: &mut TestSetup) -> Arc<AtomicUsize> {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let config = AppConfig {
+            confirmations: Some(crate::domain::config::ConfirmationsConfig {
+                unmarked_action: Some("nothing".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        setup.state.services.config_repository = Some(Arc::new(CountingConfigStore {
+            config,
+            loads: Arc::clone(&loads),
+        }));
+        loads
+    }
+
+    let mut setup = TestSetup::new();
+    seed_list_for_gate(&mut setup, two_files(), 0, &[1]);
+    let loads = count_loads(&mut setup);
+    assert!(
+        super::CommandHandler::passes_unmarked_gate(&mut setup.state, menu::IDM_EDIT_DELETE),
+        "マーク済みなのに止められた"
+    );
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        0,
+        "マーク済みの通常経路で設定を読んでいる"
+    );
+
+    // 対照：マークが無ければ止まり、**そのときは**設定を読む。
+    let mut setup = TestSetup::new();
+    seed_list_for_gate(&mut setup, two_files(), 0, &[]);
+    let loads = count_loads(&mut setup);
+    assert!(
+        !super::CommandHandler::passes_unmarked_gate(&mut setup.state, menu::IDM_EDIT_DELETE),
+        "マーク無しで `nothing` なのに通った"
+    );
+    assert!(
+        loads.load(Ordering::SeqCst) >= 1,
+        "設定を読まずに止めた——この検査は `load` を数えられていない"
+    );
+}
+
 /// ツリーにフォーカスがあるとき、**素通りするのは対象がフォーカスに追随するコマンドだけ**
 /// （#1484 / PR#1914 のレビュー指摘）。
 ///

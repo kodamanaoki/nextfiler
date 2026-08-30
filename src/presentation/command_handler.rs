@@ -250,9 +250,10 @@ command_chain! {
 impl CommandHandler {
     /// マークが 1 件も無いまま [`MARK_CONSUMING_COMMANDS`] のコマンドが来たときの門番（#1484）。
     ///
-    /// `false` を返したらコマンドは実行されない。設定が `Operate`（既定・現行挙動）なら
-    /// **一覧にも設定にも触らずに真**——設定を使っていない利用者のディスパッチに、コマンド 1 回
-    /// ごとの TOML 解析を負わせない。
+    /// `false` を返したらコマンドは実行されない。**設定を解くのは、チェックが 1 件も無いと
+    /// 分かってから**——マーク済みの通常経路（＝コピー・移動・削除のほぼ全部）のディスパッチに、
+    /// コマンド 1 回ごとの TOML 解析を負わせない（#1917）。設定を使っていない利用者も、
+    /// 既定の `Operate` へ辿り着く前に払うのはチェック集合の空判定だけで、これは `O(1)`。
     ///
     /// # 見る順序
     ///
@@ -262,8 +263,8 @@ impl CommandHandler {
     ///    ツリーで押した削除が「マークが無い」で黙って死ぬ。**[`MarkTarget::ListOnly`] は
     ///    素通りさせない**。あちらの対象はフォーカスに関係なく一覧のマーク集合なので、
     ///    素通りするとツリーを選んだまま押した複製が未マークのカーソル行を複製する。
-    /// 3. 設定を解く。
-    /// 4. チェックが 1 件でもあれば素通り（＝マーク有りの通常経路）。
+    /// 3. チェックが 1 件でもあれば素通り（＝マーク有りの通常経路）。
+    /// 4. 設定を解く。
     ///
     /// `Mark` でカーソル行をチェックするのは `Space`（`IDM_SELECT_TOGGLE`）と**同じ
     /// `toggle_selection`**。チェック 0 件のときしかここへ来ないので、トグルは必ず「付ける」
@@ -306,10 +307,6 @@ impl CommandHandler {
         if follows_focus && state.ui.layout_state.last_focused_pane != FocusedPane::ListView {
             return true;
         }
-        let action = state.confirmation_policy().unmarked;
-        if action == UnmarkedAction::Operate {
-            return true;
-        }
         let active_idx = state.ui.pane_manager.active_pane_index();
         let Some(list_view) = state
             .ui
@@ -321,6 +318,10 @@ impl CommandHandler {
             return true;
         };
         if list_view.has_any_checked() {
+            return true;
+        }
+        let action = state.confirmation_policy().unmarked;
+        if action == UnmarkedAction::Operate {
             return true;
         }
         if action == UnmarkedAction::Mark
