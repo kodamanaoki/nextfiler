@@ -295,6 +295,52 @@ fn type_spelling(ty: &syn::Type) -> String {
 /// モジュールの経路。ファイル直下は空。
 type Scope = Vec<String>;
 
+/// `scope` に居るコードが書いた経路 `segments` が指しうるモジュールを、確からしい順に並べる。
+///
+/// **経路は現在位置からの相対で書かれる**（レビュー P2）。`super::D` を root からの
+/// `["super"]` として引くと当たらず、掃き出さない公開の入口が門番を通り抜ける。
+///
+/// - `crate::…` — このファイルの根から。**走査が見ているのは 1 ファイルだけ**なので、
+///   `crate::tests::recycle_bin::D` のような クレート全体の経路は当たらない。当たらなかった分は
+///   [`TypeAliases::any_temp_dir`] が赤くなる側で受ける
+/// - `self::…` — 現在位置の下
+/// - `super::…` — `super` の数だけ外へ出た位置の下。根を越えたら候補なし
+/// - それ以外 — 現在位置の下から外へ 1 段ずつ、最後は根から。`mod inner` が自分の下にあっても
+///   兄弟の位置にあっても同じ 1 つで拾える
+fn relative_scopes(scope: &[String], segments: &[String]) -> Vec<Scope> {
+    match segments.first().map(String::as_str) {
+        Some("crate") => vec![segments[1..].to_vec()],
+        Some("self") => {
+            let mut at = scope.to_vec();
+            at.extend_from_slice(&segments[1..]);
+            vec![at]
+        }
+        Some("super") => {
+            let ups = segments.iter().take_while(|s| *s == "super").count();
+            if ups > scope.len() {
+                return Vec::new();
+            }
+            let mut at = scope[..scope.len() - ups].to_vec();
+            at.extend_from_slice(&segments[ups..]);
+            vec![at]
+        }
+        _ => {
+            let mut candidates = Vec::new();
+            let mut base = scope.to_vec();
+            loop {
+                let mut candidate = base.clone();
+                candidate.extend_from_slice(segments);
+                candidates.push(candidate);
+                if base.is_empty() {
+                    break;
+                }
+                base.pop();
+            }
+            candidates
+        }
+    }
+}
+
 /// 型に付いた別名（(モジュール経路, 別名) → 1 段解決した綴り）。
 ///
 /// **別名を挟めば綴りの検査は素通しできる。** 許可リストを名前の形で書くと入口が 1 つ増える
@@ -346,33 +392,40 @@ impl TypeAliases {
 
     /// `scope` から見える `name` の中身。
     ///
-    /// 順に 3 つ試す。**上ほど確かなので上を優先する**——最後の 1 つは当てずっぽうなので、
-    /// スコープで解ける限り出番が無い:
+    /// **経路の無い名前**は、自分のスコープから外側へ 1 段ずつ辿る（Rust の見え方に一番近い）。
+    /// **経路つきの名前**は[現在位置から正規化](relative_scopes)して引く。
     ///
-    /// 1. 自分のスコープから外側へ 1 段ずつ（Rust の見え方に一番近い）
-    /// 2. 経路つきの綴り（`inner::D` を「`mod inner` の `D`」として引く）
-    /// 3. どこかのスコープにある同名のうち、一時ディレクトリを指すもの。`use inner::*;` の
-    ///    ように経路が辿れない形のための最後の手で、**赤くなる側へ倒す**。1・2 で解けた回は
-    ///    ここまで来ないので、上書きの取り違え（レビュー P2）は起きない
+    /// どちらも外したときだけ、最後の手として「どこかのスコープにある同名のうち一時
+    /// ディレクトリを指すもの」へ倒す。`use inner::*;` のように綴りから経路が決まらない形と、
+    /// このファイルの外を指す `crate::…` のためのもので、**赤くなる側へ倒す**（掃き出す型を
+    /// 返せと言われるだけ）。スコープで解けた回はここまで来ないので、別スコープの同名を
+    /// 取り違えることはない（レビュー P2）。
     fn lookup(&self, scope: &[String], name: &str) -> Option<String> {
-        let mut at = scope.to_vec();
-        loop {
-            if let Some(found) = self.by_scope.get(&(at.clone(), name.to_string())) {
+        let Some((path, ident)) = name.rsplit_once("::") else {
+            let mut at = scope.to_vec();
+            loop {
+                if let Some(found) = self.by_scope.get(&(at.clone(), name.to_string())) {
+                    return Some(found.clone());
+                }
+                if at.is_empty() {
+                    break;
+                }
+                at.pop();
+            }
+            return self.any_temp_dir(name);
+        };
+
+        let segments: Scope = path.split("::").map(str::to_string).collect();
+        for candidate in relative_scopes(scope, &segments) {
+            if let Some(found) = self.by_scope.get(&(candidate, ident.to_string())) {
                 return Some(found.clone());
             }
-            if at.is_empty() {
-                break;
-            }
-            at.pop();
         }
+        self.any_temp_dir(ident)
+    }
 
-        if let Some((path, ident)) = name.rsplit_once("::") {
-            let segments: Scope = path.split("::").map(str::to_string).collect();
-            if let Some(found) = self.by_scope.get(&(segments, ident.to_string())) {
-                return Some(found.clone());
-            }
-        }
-
+    /// スコープを問わず `name` を名乗る別名のうち、一時ディレクトリを指すもの。
+    fn any_temp_dir(&self, name: &str) -> Option<String> {
         self.by_scope
             .iter()
             .find(|((_, key), value)| key == name && value.contains(TEMP_DIR_TYPE))
@@ -728,7 +781,7 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
     let swept = SWEPT_TYPE.to_string();
     let plain = format!("{}{}", "tempfile::", "TempDir");
 
-    let cases: [(&str, String, Vec<String>); 22] = [
+    let cases: [(&str, String, Vec<String>); 26] = [
         (
             "掃き出す型を返す公開の入口",
             format!("pub fn temp_dir() -> {swept} {{\n    todo!()\n}}"),
@@ -842,6 +895,38 @@ fn the_factory_check_separates_the_swept_type_from_the_plain_one() {
                 "mod inner {{\n    pub type D = {plain};\n}}\n\
                  use inner::*;\n\
                  pub fn plain_temp_dir() -> D {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "`super::` の相対経路（root からの `[\"super\"]` として引くと当たらない）",
+            format!(
+                "pub type D = {plain};\n\
+                 pub mod inner {{\n    pub fn plain_temp_dir() -> super::D {{\n        todo!()\n    }}\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "`super::super::` で 2 段外へ",
+            format!(
+                "pub type D = {plain};\n\
+                 pub mod a {{\n    pub mod b {{\n        pub fn plain_temp_dir() -> super::super::D {{\n            todo!()\n        }}\n    }}\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "`self::` の相対経路",
+            format!(
+                "pub type D = {plain};\n\
+                 pub fn plain_temp_dir() -> self::D {{\n    todo!()\n}}"
+            ),
+            vec![plain.clone()],
+        ),
+        (
+            "このファイルの外を指す `crate::` 経路（最後の手で赤くなる側へ倒す）",
+            format!(
+                "pub type D = {plain};\n\
+                 pub fn plain_temp_dir() -> crate::tests::recycle_bin::D {{\n    todo!()\n}}"
             ),
             vec![plain.clone()],
         ),
