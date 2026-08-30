@@ -1,19 +1,28 @@
 //! 転送ジョブを**投入する場所**を数え、合流点を通らない経路の一覧を固定する（#1916）。
 //!
-//! 操作前の確認（#1484）・無人モード（#1448）・タグ追従（#1319）・完了一覧（#1904）は、
-//! どれも転送の合流点 `FileOperationController::submit_transfer_with_policy` に置いてある。
-//! 「入口ごとに置くと入口を足すたびに取りこぼしが再発する」（#1672）を避けるための形で、
-//! メニュー / キー・内部 / 外部 D&D・貼り付け・登録フォルダー・#1412・#1904 の再試行は
-//! 全部そこへ合流する。
+//! コピー / 移動の操作前確認（#1484）と完了一覧（#1904）は、転送の合流点
+//! `FileOperationController::submit_transfer_with_policy` に置いてある。「入口ごとに置くと
+//! 入口を足すたびに取りこぼしが再発する」（#1672）を避けるための形で、メニュー / キー・
+//! 内部 / 外部 D&D・貼り付け・登録フォルダー・#1412・#1904 の再試行は全部そこへ合流する。
 //!
-//! **ところが「合流点は 1 つ」ではなかった。** #1484 は同期（#940）が通らないことを docs に
-//! 書いて済ませたが、#1916 で投入地点を数え直すと**通らない経路は 3 本**あり、うち複製は
+//! **同じ「合流点」でも、門番ごとに置き場所は違う。** 次の門番を足す人が探す先を間違えない
+//! よう、実装を読んで確かめた現状を書いておく:
+//!
+//! - **#1448（無人モード）は薄い包み `submit_transfer` の側**。そこで設定を解いて方針を
+//!   引数で渡すので、方針を差し替える再試行（#1904）は**意図的に無人モードを外して**
+//!   `submit_transfer_with_policy` を直に呼ぶ。#1484 は通るが #1448 は通らない経路がある。
+//! - **#1319（タグ追従）は動詞ごとの合流点**（`submit_transfer` / `submit_delete` /
+//!   `submit_single_rename` / `submit_batch_rename` / 複製の投入）。転送の合流点だけではない
+//!   ので、下の例外のうち複製には**既に手当てがある**（`docs/dev/specs/ui/tags.md`）。
+//!
+//! **そして「転送の合流点は 1 つ」ではなかった。** #1484 は同期（#940）が通らないことを docs
+//! に書いて済ませたが、#1916 で投入地点を数え直すと**通らない経路は 3 本**あり、うち複製は
 //! docs にも書かれていなかった（→ #1924）。合流点に次の門番を足す人が、その 3 本を見ないまま
 //! 足すと、同じ設定が経路ごとに違う意味を持つ。
 //!
 //! だからここでは**例外の集合そのものを固定する**。4 本目が生えたらテストが赤くなるので、
 //! 「一覧へ足す」か「合流点へ寄せる」かを決めてからでないと通らない。決めた理由は
-//! `submit_transfer_with_policy` の doc（一覧の表）と、各例外の投入地点のコメントにある。
+//! `submit_transfer_with_policy` の本体先頭のコメント（一覧）と、各例外の投入地点にある。
 //!
 //! # なぜ実際の Rust パーサーを使うか
 //!
@@ -33,19 +42,60 @@ const SRC_DIR: &str = "src";
 
 /// 「転送を投入する」と見なす `JobManager` のメソッド。
 ///
-/// **新しい場所へ実体を作る（＝出所と別の宛先を持つ）ものだけ**を載せる。載せる / 載せないは
-/// 合流点の主張が及ぶ範囲そのものなので、足すときは理由をここへ書くこと。
-///
-/// - `request_restore_items` / `request_restore_all_items`（ごみ箱からの復元）は載せない。
-///   宛先は「元あった場所」で、利用者が選ぶ新しい宛先を持たない。運ぶ先を訊く意味が無いので
-///   「転送の合流点」の主張がそもそも及ばない。
-/// - `request_compress_items` / `request_extract_items` も載せない。どちらも実行前に宛先入力
-///   ダイアログが必ず出て、それが承認を兼ねる（`configuration.md` 1.19 の扱い）。
+/// **既存の実体を、利用者が選んだ別の場所へ運ぶもの**だけを載せる。載せる / 載せないは
+/// 合流点の主張が及ぶ範囲そのものなので、[`NON_TRANSFER_REQUESTS`] と対で全体を覆う。
 const TRANSFER_REQUESTS: [&str; 4] = [
     "request_copy_items",
     "request_move_items",
     "request_duplicate_items",
     "request_sync_apply",
+];
+
+/// 転送ではない `request_*`。**理由を添えて全部並べる**。
+///
+/// [`TRANSFER_REQUESTS`] と合わせて `JobManager` の `pub fn request_*` を覆い、
+/// [`every_job_request_is_classified`] が実装と突き合わせる。**新しい `request_*` を足した人は
+/// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
+/// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
+/// この検査の触れ込みが嘘になる）。
+const NON_TRANSFER_REQUESTS: [&str; 30] = [
+    // 読み取り・解決だけで、何も作らない。
+    "request_cancel",
+    "request_list_directory",
+    "request_tree_expansion",
+    "request_tree_expansion_custom",
+    "request_role_resolve",
+    "request_sort",
+    "request_apply_view_props",
+    "request_preview",
+    "request_file_hashes",
+    "request_folder_size",
+    "request_duplicate_scan",
+    "request_resolve_shortcut",
+    "request_resolve_duplicate_name",
+    "request_sync_scan",
+    // その場で作る・名前や属性を変える。運ぶ先が無い。
+    "request_create_dir",
+    "request_create_file",
+    "request_create_from_template",
+    "request_rename",
+    "request_batch_rename",
+    "request_change_attributes",
+    "request_update_timestamps",
+    // 削除。宛先を持たず、確認は `submit_delete` 側の門番が受け持つ（#1484 の削除 2 種）。
+    "request_delete_items",
+    "request_delete_items_permanently",
+    // ごみ箱からの復元。宛先は「元あった場所」で、利用者が選ぶ新しい宛先を持たない。
+    "request_restore_items",
+    "request_restore_all_items",
+    // 実体を運ばず参照（`.lnk`）を作るだけ。出所は増えも減りもしない。
+    "request_create_shortcuts",
+    // 出力先はカレントで、実行前に必ず名前 / 出力の入力ダイアログが出て承認を兼ねる
+    // （`configuration.md` 1.19 が圧縮 / 展開に専用トグルを置かないのと同じ理由）。
+    "request_compress_items",
+    "request_extract_items",
+    "request_split_file",
+    "request_join_files",
 ];
 
 /// 転送を投入してよい `(ファイル, 囲っている関数, メソッド)` の全体。
@@ -64,19 +114,19 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
         "submit_transfer_with_policy",
         "request_move_items",
     ),
-    // 例外 1: 複製（#1427）。宛先がカレント固定の別コマンド。未決（#1924）。
+    // 例外（複製 #1427）。宛先がカレント固定の別コマンド。未決（#1924）。
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "handle_duplicate_name_resolved",
         "request_duplicate_items",
     ),
-    // 例外 2: フォルダーの同期（#940）。恒久的な例外と決めた（#1916）。
+    // 例外（フォルダーの同期 #940）。恒久的な例外と決めた（#1916）。
     (
         "src/presentation/windows/window_state/folder_sync_controller.rs",
         "on_scan_complete",
         "request_sync_apply",
     ),
-    // 例外 3: Undo / Redo（#560）。利用者が既に一度答えた操作の巻き戻し。
+    // 例外（Undo / Redo #560）。利用者が既に一度答えた操作の巻き戻し。
     (
         "src/presentation/windows/window_state/undo_controller.rs",
         "submit_reverse",
@@ -119,7 +169,7 @@ fn every_transfer_submission_is_the_convergence_point_or_a_written_exception() {
         unexpected.is_empty(),
         "転送ジョブを直に投入する経路が増えている（#1916）。\n\
          合流点 `submit_transfer_with_policy` へ寄せるか、寄せられないなら\n\
-         (1) その投入地点に理由を書き、(2) `submit_transfer_with_policy` の doc の一覧へ足し、\n\
+         (1) その投入地点に理由を書き、(2) `submit_transfer_with_policy` 本体先頭の一覧へ足し、\n\
          (3) `ALLOWED_SUBMISSIONS` へ足すこと。**合流点に置いた門番が効かない経路が増える**ので、\n\
          既存の門番（操作前の確認 #1484 / 無人モード #1448 / タグ追従 #1319 / 完了一覧 #1904）が\n\
          それぞれ要るかどうかも判断すること。\n{}",
@@ -128,11 +178,95 @@ fn every_transfer_submission_is_the_convergence_point_or_a_written_exception() {
     assert!(
         missing.is_empty(),
         "`ALLOWED_SUBMISSIONS` に載っている投入地点が見つからない（#1916）。\n\
-         関数名を変えた・経路を畳んだなら、`submit_transfer_with_policy` の doc の一覧と\n\
+         関数名を変えた・経路を畳んだなら、`submit_transfer_with_policy` 本体先頭の一覧と\n\
          投入地点のコメントも一緒に直すこと——**一覧だけが古くなると、次に門番を足す人が\n\
          存在しない経路を数える**。\n{}",
         missing.join("\n")
     );
+}
+
+/// `JobManager` の `request_*` が**1 つ残らず分類されている**こと。
+///
+/// これが無いと、上の検査は決め打ちの 4 つの綴りにしか反応しない——新しい転送系ジョブが
+/// `request_*` として足されると、合流点を通らない 4 本目の経路ができても緑のままになる。
+/// ここで全体集合を鏡写しにしておくと、`request_*` を 1 つ足した時点で
+/// 「これは転送か」を決めないとテストが通らない。
+#[test]
+fn every_job_request_is_classified() {
+    const JOB_MANAGER: &str = "src/application/job_manager.rs";
+
+    let text = fs::read_to_string(JOB_MANAGER).expect("job_manager.rs を読めること");
+    let ast = syn::parse_file(&text).expect("job_manager.rs を Rust として解析できること");
+    let mut declared = DeclaredRequests {
+        names: BTreeSet::new(),
+    };
+    declared.visit_file(&ast);
+
+    let classified: BTreeSet<String> = TRANSFER_REQUESTS
+        .iter()
+        .chain(NON_TRANSFER_REQUESTS.iter())
+        .map(|s| (*s).to_string())
+        .collect();
+
+    assert_eq!(
+        classified.len(),
+        TRANSFER_REQUESTS.len() + NON_TRANSFER_REQUESTS.len(),
+        "分類の 2 つの表に同じ綴りが重複している"
+    );
+
+    // **差分だけを出す。** 34 個の集合を 2 つ並べても、どれが増えたのかを読み取れない。
+    let unclassified: Vec<&String> = declared.names.difference(&classified).collect();
+    let stale: Vec<&String> = classified.difference(&declared.names).collect();
+
+    assert!(
+        unclassified.is_empty(),
+        "`JobManager` に分類されていない `request_*` がある（#1916）: {unclassified:?}\n\
+         `TRANSFER_REQUESTS`（既存の実体を利用者が選んだ別の場所へ運ぶ）か\n\
+         `NON_TRANSFER_REQUESTS`（それ以外。理由を添える）のどちらかへ入れること。\n\
+         転送なら、その投入地点が合流点 `submit_transfer_with_policy` を通るかどうかも\n\
+         `ALLOWED_SUBMISSIONS` で答えることになる。"
+    );
+    assert!(
+        stale.is_empty(),
+        "分類の表に、実装に無い `request_*` が残っている（#1916）: {stale:?}\n\
+         消したか改名したなら表からも外すこと。"
+    );
+}
+
+/// 走査が**製品コードだけ**を見ていること。
+///
+/// `#[cfg(test)]` の別ファイルを外し損ねると、テストが `request_*` を直に呼んだだけで
+/// [`ALLOWED_SUBMISSIONS`] が赤くなり、指示どおり直すと例外一覧にテストコードの行が載る。
+/// 除外はファイル名の綴りに頼っているので、**実在のファイルで固定する**——名前の付け方が
+/// 変わったら、ここが落ちて気付ける。
+#[test]
+fn the_scan_covers_production_code_only() {
+    let files: BTreeSet<String> = rust_sources(Path::new(SRC_DIR))
+        .into_iter()
+        .map(|p| p.display().to_string().replace('\\', "/"))
+        .collect();
+
+    for included in [
+        "src/presentation/windows/window_state/folder_sync_controller.rs",
+        "src/presentation/windows/window_state/transfer_report_controller.rs",
+        "src/application/job_manager.rs",
+    ] {
+        assert!(
+            files.contains(included),
+            "製品コードが走査から漏れた: {included}"
+        );
+    }
+    // 3 つの置き方（`<module>/tests.rs` / `*_tests.rs` / `*_test/` ディレクトリ）を 1 つずつ。
+    for excluded in [
+        "src/domain/virtual_path/tests.rs",
+        "src/presentation/windows/window_state/transfer_report_controller_tests.rs",
+        "src/application/job_manager_test/folder_sync_tests.rs",
+    ] {
+        assert!(
+            !files.contains(excluded),
+            "`#[cfg(test)]` の別ファイルが走査に入っている: {excluded}"
+        );
+    }
 }
 
 /// 合流点が**実ツリーに実在して 1 つ**であること（#1663 の「常に真」を作らないための対）。
@@ -321,6 +455,36 @@ impl<'ast> Visit<'ast> for SubmissionVisitor {
     }
 }
 
+/// `JobManager` が公開している `request_*` の綴り。
+///
+/// `pub` に限る——private なヘルパー（`submit_delete` など）は外から投入できないので、
+/// 分類の対象にならない。
+#[derive(Debug, PartialEq, Eq)]
+struct DeclaredRequests {
+    names: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for DeclaredRequests {
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        syn::visit::visit_impl_item_fn(self, node);
+
+        if !matches!(node.vis, syn::Visibility::Public(_)) {
+            return;
+        }
+        let name = node.sig.ident.to_string();
+        if name.starts_with("request_") {
+            self.names.insert(name);
+        }
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if node.attrs.iter().any(is_cfg_test) {
+            return;
+        }
+        syn::visit::visit_item_mod(self, node);
+    }
+}
+
 fn is_cfg_test(attr: &syn::Attribute) -> bool {
     if !attr.path().is_ident("cfg") {
         return false;
@@ -333,23 +497,38 @@ fn is_cfg_test(attr: &syn::Attribute) -> bool {
     found
 }
 
-/// `dir` 配下の `.rs` を全部集める。
+/// `dir` 配下の**製品コードの** `.rs` を集める。
 ///
-/// `#[cfg(test)]` の**別ファイル**（`job_manager_test/`）も読む。中身は上の
-/// `visit_item_mod` では落とせないが、そこにある呼び出しは製品コードの投入地点ではないので
-/// ディレクトリ名で外す——`mod` 宣言側の属性はこのファイルからは見えないため。
+/// `#[cfg(test)]` が**別ファイル**に置かれている形は、属性が親の `mod` 宣言側に付くので上の
+/// [`SubmissionVisitor::visit_item_mod`] では落とせない。そこにある呼び出しは製品コードの
+/// 投入地点ではないので、**このリポジトリで実際に使われている 3 つの置き方すべて**を名前で
+/// 外す（実測: `<module>/tests.rs` が 14 件、`*_tests.rs` が 14 件、`*_test/` ディレクトリが
+/// 1 件）。外し漏らすと、テストが `request_copy_items` を直に呼んだだけで
+/// [`ALLOWED_SUBMISSIONS`] が赤くなり、指示どおり直すと**テストコードの行が例外一覧に載る**
+/// ——「例外の一覧がテストの都合で膨らむ」という、ここが避けたかった状態そのものになる。
+///
+/// `tests/common/fn_scan.rs` の走査器とは共有しない。あちらは `src/presentation` 限定で
+/// 呼び出しの閉包を作るためのもので、除外もしない——目的が違う 2 つを 1 つにすると、
+/// 片方の都合（ここのテスト除外）がもう片方の検査範囲を黙って狭める。
 fn rust_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("{} を読めない: {e}", dir.display()));
     for entry in entries {
         let path = entry.expect("ディレクトリ項目").path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if path.is_dir() {
             if name.ends_with("_test") || name.ends_with("_tests") {
                 continue;
             }
             out.extend(rust_sources(&path));
         } else if path.extension().is_some_and(|e| e == "rs") {
+            if name == "tests.rs" || name.ends_with("_tests.rs") || name.ends_with("_test.rs") {
+                continue;
+            }
             out.push(path);
         }
     }

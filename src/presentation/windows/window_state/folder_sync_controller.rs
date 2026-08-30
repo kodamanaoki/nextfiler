@@ -170,9 +170,19 @@ impl FolderSyncController {
         // 一覧で見せて承認を取る**——「N 件をコピーします」より強い確認で、重ねると同じ問いが
         // 2 回になる（展開 / 圧縮の宛先入力ダイアログを確認の代わりと見なすのと同じ扱い）。
         //
-        // **合流点に門番を足す人へ**: この経路にも要るかを判断すること。要らないと決めたなら
-        // その理由をここへ書き足す。合流点を通らない経路の一覧と、それを縛るテストは
-        // `submit_transfer_with_policy` の doc と `tests/transfer_convergence_test.rs` にある。
+        // **恒久的な例外なのは合流点を通ることについてで、個々の門番は 1 つずつ判断する。**
+        // 既に決まっている分:
+        //
+        // - **無人モード（#1448）は効かない。** `SyncApplyJob::copy_differences` は想定外の
+        //   衝突のリゾルバへ無人ポリシーを渡さない（`ConflictResolver::for_policy(.., None, ..)`）。
+        //   承認済みの上書きは尋ねないので、残る問いは「プレビューに無かった衝突」だけ。
+        // - **完了一覧（#1904）は組まない。** 同期は自前のプレビューで結果を見せる
+        //   （`jobs.rs` の `cross_fs_copy_items` へ表示名を渡していない）。
+        //
+        // **合流点に次の門番を足す人へ**: この経路にも要るかを判断し、要らないと決めたなら
+        // 上の形で理由をここへ書き足すこと。合流点を通らない経路の一覧と、それを縛るテストは
+        // `submit_transfer_with_policy` 本体先頭のコメントと
+        // `tests/transfer_convergence_test.rs` にある。
         FileOperationController::with_job_manager_history(state, None, |jm| {
             jm.request_sync_apply(
                 plan,

@@ -4332,8 +4332,10 @@ impl FileOperationController {
         // **同じ理由でここは転送の合流点（`submit_transfer_with_policy`）も通らない**ので、
         // 操作前の確認（#1484）も出ない。1 件のときは直前の `confirm_duplicate_names` が名前を
         // 訊いていて承認を兼ねるが、**複数件では何も訊かない**——決めきれていない状態なので
-        // #1924 で扱う。合流点を通らない経路の一覧は `submit_transfer_with_policy` の doc に
-        // あり、`tests/transfer_convergence_test.rs` が縛っている。
+        // #1924 で扱う。なおタグ追従（#1319）は動詞ごとの合流点に置く決まりなので、この経路
+        // には既に手当てがある（数行下の `register_tag_follow`）。合流点を通らない経路の一覧は
+        // `submit_transfer_with_policy` 本体先頭のコメントにあり、
+        // `tests/transfer_convergence_test.rs` が縛っている。
         let copy_acl = super::transfer_policy(state).copy_acl;
         let job_id = Self::with_job_manager_history(
             state,
