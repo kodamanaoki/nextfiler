@@ -158,6 +158,21 @@ impl FolderSyncController {
         state.ui.ui_components.sync_mode = Some(plan.mode);
 
         state.ui.current_op_label = Some(crate::fl!("progress-operation-sync-apply"));
+        // **同期は転送の合流点（`submit_transfer_with_policy`）を通らない。恒久的な例外**（#1916）。
+        //
+        // 寄せられない理由は、実行内容が `(sources, dest)` に落ちないこと。プランは「宛先ごとに
+        // 分かれたコピー群 ＋ ミラーの削除群」で、しかも**削除を先に流す順序**に意味がある
+        // （種別違いの置き換えで順序が逆になると、置いたばかりのファイルを削除が持っていく。
+        // `SyncApplyJob::execute`）。合流点は宛先 1 つの転送しか表せないので、寄せるには N ジョブ
+        // へ割ることになり、通し進捗・キャンセル・その順序保証がまとめて壊れる。
+        //
+        // 操作前の確認（#1484）を重ねないのもここで決めている。同期は実行前に**差分の全件を
+        // 一覧で見せて承認を取る**——「N 件をコピーします」より強い確認で、重ねると同じ問いが
+        // 2 回になる（展開 / 圧縮の宛先入力ダイアログを確認の代わりと見なすのと同じ扱い）。
+        //
+        // **合流点に門番を足す人へ**: この経路にも要るかを判断すること。要らないと決めたなら
+        // その理由をここへ書き足す。合流点を通らない経路の一覧と、それを縛るテストは
+        // `submit_transfer_with_policy` の doc と `tests/transfer_convergence_test.rs` にある。
         FileOperationController::with_job_manager_history(state, None, |jm| {
             jm.request_sync_apply(
                 plan,
