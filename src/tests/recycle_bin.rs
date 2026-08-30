@@ -299,17 +299,39 @@ fn clear_dir_complaint(dir: &Path) -> Option<String> {
         Err(e) => return Some(format!("中身を列挙できなかった: {} ({e})", dir.display())),
     }
     match std::fs::read_dir(dir) {
-        Ok(rest) => {
-            let left: Vec<PathBuf> = rest.flatten().map(|e| e.path()).collect();
-            (!left.is_empty())
-                .then(|| format!("消せなかった中身が残っている: {left:?} / {}", dir.display()))
-        }
+        Ok(rest) => leftover_complaint(dir, rest.map(|e| e.map(|e| e.path()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => Some(format!(
             "空になったか確かめられなかった: {} ({e})",
             dir.display()
         )),
     }
+}
+
+/// 読み直した中身から苦情を決める（FS を起こさない純粋部分）。
+///
+/// **entry ごとの `Err` を捨てない。** `flatten()` で畳むと、列挙の開始には成功したが途中の
+/// entry で失敗した回が「0 件だった」＝空になったと読まれ、**同名の実体が残ったまま復元へ
+/// 進む**——[`reap_one`] が避けようとしている上書き確認モーダルがそのまま出る。ここも
+/// 「測れなかった」を「大丈夫」へ畳まない側に倒す。
+fn leftover_complaint(
+    dir: &Path,
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+) -> Option<String> {
+    let mut left = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(path) => left.push(path),
+            Err(e) => {
+                return Some(format!(
+                    "中身を最後まで列挙できなかった: {} ({e})",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    (!left.is_empty())
+        .then(|| format!("消せなかった中身が残っている: {left:?} / {}", dir.display()))
 }
 
 /// 1 項目を種別に応じて消す。失敗は握る——空になったかは [`clear_dir_complaint`] が読み直す。
@@ -941,6 +963,35 @@ mod tests {
             clear_dir_complaint(&dir.path().join("gone")),
             None,
             "もう無いのは失敗ではない"
+        );
+    }
+
+    /// **列挙の途中で失敗した回を「空だった」と読まない。**
+    ///
+    /// `read_dir` の開始が成功しても、各 entry の取得は失敗しうる。`flatten()` で畳むと
+    /// その回は 0 件＝空と読まれ、同名の実体が残ったまま復元へ進んで上書き確認モーダルが
+    /// 出る。ロックされたファイルのテストが固定しているのは**削除の失敗**の枝なので、
+    /// この枝はここで固定する（実 FS で entry ごとの失敗を作り出せないため、判定だけを
+    /// 純粋部分に切り出してある）。
+    #[test]
+    fn a_listing_that_breaks_midway_is_not_read_as_empty() {
+        let dir = Path::new("C:\\probe");
+        let err = || std::io::Error::other("列挙に失敗");
+
+        assert_eq!(leftover_complaint(dir, std::iter::empty()), None, "空は空");
+        assert!(
+            leftover_complaint(dir, [Ok(dir.join("a.txt"))].into_iter())
+                .is_some_and(|c| c.contains("a.txt")),
+            "残ったものを名指ししていない"
+        );
+        // **失敗だけの回**——`flatten()` に畳む変異はここで `None` を返して落ちる。
+        assert!(
+            leftover_complaint(dir, [Err(err())].into_iter()).is_some(),
+            "列挙に失敗したのを「空」と読んでいる"
+        );
+        assert!(
+            leftover_complaint(dir, [Ok(dir.join("a.txt")), Err(err())].into_iter()).is_some(),
+            "途中で失敗したのに苦情が出ていない"
         );
     }
 
