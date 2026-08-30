@@ -19,14 +19,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LRESULT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
+use windows::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GetDlgItem, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -283,6 +285,21 @@ impl DialogState {
         }
     }
 
+    /// 複数行の欄の**末尾が見える位置**までスクロールする（#1919）。
+    ///
+    /// `SetWindowTextW` はスクロール位置を先頭へ戻すので、[`COMMAND_EDIT_LINES`] 行を超えた
+    /// 状態で「参照…」を押すと、足した行が枠の外に隠れて**何も起きていないように見える**。
+    /// キャレットを末尾へ置いてから見える位置まで送る。
+    fn scroll_to_end(window: HWND, ctrl_id: i32) {
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
+                // `EM_SETSEL` の (-1, -1) は「選択なしで末尾へ」。
+                let _ = SendMessageW(ctrl, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+                let _ = SendMessageW(ctrl, EM_SCROLLCARET, None, None);
+            }
+        }
+    }
+
     fn get_text(window: HWND, ctrl_id: i32) -> String {
         unsafe {
             GetDlgItem(Some(window), ctrl_id)
@@ -372,6 +389,7 @@ impl DialogHandler for DialogState {
                     let mut commands = commands_from_text(&Self::get_text(window, ID_COMMAND_EDIT));
                     commands.push(quote_if_needed(&path));
                     Self::set_text(window, ID_COMMAND_EDIT, &commands.join("\r\n"));
+                    Self::scroll_to_end(window, ID_COMMAND_EDIT);
                 }
             }
             _ => {}

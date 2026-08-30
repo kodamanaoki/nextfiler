@@ -125,8 +125,12 @@ pub unsafe fn open(window: HWND, request: OpenWithRequest) {
                     }
                     OpenWithChoice::Nothing => {}
                 }
-                // 起動は `CreateProcessW` 1 回で `wnd_proc` へ再入しないため、`act` の中で
-                // 済ませてよい（ツリーの右クリックがユーザーコマンドを起こすのと同じ）。
+                // ここで済ませてよいのは、どの枝も `wnd_proc` へ再入しないから
+                // ——起動は `CreateProcessW` 1 回、断りはトースト（自前の重ね描き）。
+                // 失敗の通知だけは `ErrorPresenter` がトーストマネージャーを持たないときに
+                // モーダルへ落ちるが、それが無いのは起動直後とヘッドレスだけで、この
+                // ポップアップはそこからは開けない。ツリーの右クリックがユーザーコマンドを
+                // 起こすのと同じ扱い。
                 || {}
             },
         );
@@ -327,6 +331,31 @@ mod tests {
         assert!(label.contains('…'), "{label}");
         assert!(label.starts_with(r#""C:\dd"#), "{label}");
         assert!(label.ends_with("-readonly"), "{label}");
+    }
+
+    /// 断りの文言は**出したコマンドで変わる**（#1919）。
+    ///
+    /// [`OpenWithOrigin`] が存在する理由はこの 1 点だけなので、対応が入れ替わっても他の
+    /// テストは緑のまま——`X` を押したのに「ビューアーを起動できません」と言われる、という
+    /// 見え方でしか気付けない。
+    #[test]
+    fn the_refusal_names_the_command_the_menu_came_from() {
+        use crate::presentation::dialogs::layout_constants::ftl_message;
+
+        for locale in ["ja", "en"] {
+            let open = ftl_message(locale, "toast-open-rule-command-too-long");
+            let view = ftl_message(locale, "toast-viewer-command-too-long");
+            assert_ne!(open, view, "{locale}: 2 つの文言は別物であること");
+        }
+
+        assert_eq!(
+            too_long_message(OpenWithOrigin::Open),
+            crate::fl!("toast-open-rule-command-too-long")
+        );
+        assert_eq!(
+            too_long_message(OpenWithOrigin::View),
+            crate::fl!("toast-viewer-command-too-long")
+        );
     }
 
     /// 上限ちょうどまでは省略しない（境界）。

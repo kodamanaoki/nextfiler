@@ -1444,7 +1444,9 @@ pub struct ViewerConfig {
 /// `Viewer` を残さないのはそのためで、serde が見るキー（`patterns` / `command`）は
 /// #1384 のまま変わらない。
 ///
-/// パターンと前置きの**どちらかを欠く行は実行対象から落とす**（[`is_runnable`](Self::is_runnable)）。
+/// パターンを欠く行と、**使える前置きが 1 件も無い行は実行対象から落とす**
+/// （[`is_runnable`](Self::is_runnable)）。`command` の有無では見ない——`command` を空にして
+/// `commands` にだけ書いた行も開き先を持っている（#1919）。
 /// 設定ダイアログは打ちかけの登録もそのまま保存できる（編集途中の行を消さない）ので、
 /// 「選べない登録が振り分けに効いてしまう」のを防ぐ判定は
 /// [`AppConfig::viewer_rules`] / [`AppConfig::open_rules`] へ寄せて 1 か所にする
@@ -1481,9 +1483,22 @@ pub struct LaunchRuleConfig {
     /// 両方書いた行で片方が黙って無視される——「書いたのに効かない」を作らないため、
     /// 開き先の並びは [`commands`](Self::commands) が 1 か所で組む。
     ///
-    /// 未設定と空配列は同じ意味（追加の開き先が無い）なので、書き出しではキーごと消す。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 未設定と空配列は同じ意味（追加の開き先が無い）なので、書き出しではキーごと消す
+    /// （[`is_blank_command_list`]）。**`Option::is_none` では足りない**——手で
+    /// `commands = []` と書いた config を設定ダイアログで開いて保存すると、意味を持たない
+    /// キーがそのまま残る。
+    #[serde(default, skip_serializing_if = "is_blank_command_list")]
     pub commands: Option<Vec<String>>,
+}
+
+/// 書き出しで `commands` のキーごと省くか（#1919）。未設定と空配列のどちらも省く。
+///
+/// 空配列を省いてよいのは、この欄が**追加の開き先しか運ばない**ため。`[[open_rules]]` の
+/// 配列そのもの（`AppConfig::open_rules`）を空で書き出すのとは事情が違う——あちらは
+/// 「全部消した」と「一度も書いていない」を区別する必要があるが（キーごと消すと旧値が残る）、
+/// こちらは行を丸ごと書き直すので、キーが無い＝追加の開き先が無い、で一意に読める。
+fn is_blank_command_list(commands: &Option<Vec<String>>) -> bool {
+    commands.as_ref().is_none_or(Vec::is_empty)
 }
 
 impl LaunchRuleConfig {
@@ -3186,6 +3201,22 @@ label = "旧ラベル"
             toml_str.matches("commands").count(),
             1,
             "1 件だけの行には `commands` を書かない: {toml_str}"
+        );
+
+        // 手で `commands = []` と書いた行も、意味が無いのでキーごと消える。`Option::is_none`
+        // だけを見ていると、ここが `commands = []` のまま残る。
+        let empty = AppConfig {
+            open_rules: Some(vec![LaunchRuleConfig {
+                patterns: Some("*.md".to_string()),
+                command: Some("md.exe".to_string()),
+                commands: Some(Vec::new()),
+            }]),
+            ..Default::default()
+        };
+        let empty_toml = toml::to_string_pretty(&empty).expect("serialize");
+        assert!(
+            !empty_toml.contains("commands"),
+            "空配列は書き出さない: {empty_toml}"
         );
 
         let parsed: AppConfig = toml::from_str(&toml_str).expect("deserialize");
