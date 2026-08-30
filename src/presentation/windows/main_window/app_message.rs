@@ -401,10 +401,12 @@ pub enum ModalDialogKind {
     /// クラウドの登録先管理。
     CloudManage,
     /// SharePoint のサイト URL 入力（登録済みサイトが 0 件のときのツリー展開）。
-    /// `node` は展開しようとしたツリーノード——取り消しならここを折り畳んで未ロードへ戻す。
-    SharepointSite {
-        node: crate::presentation::windows::window_state::tree_view_state::NodeHandle,
-    },
+    ///
+    /// **展開しようとしたノードは載せない。** `NodeHandle` はアリーナの index で、親の取り直しや
+    /// ツリー再構築で無効化・再利用される（`tree_view_state.rs` の `pending_parent_reloads` の
+    /// 規約）。モーダル中は監視イベントもナビゲーションも配送されるので、閉じた後に同じ index が
+    /// 別ノードを指しうる。配送先が `SHAREPOINT_ROOT_PATH` から引き直す。
+    SharepointSite,
     /// 転送結果の一覧（#1904）。選ばれた出所を再試行へ回すため、投入時の情報ごと連れていく。
     TransferReport {
         pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,

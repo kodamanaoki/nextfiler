@@ -45,12 +45,20 @@ null になり、そこで止まれる）。`act` は「後でやること」を
 組み直すのに対し、こちらは**候補の並びと対象パスを値で運ぶ**必要がある（受信側で設定を引き直すと、
 開いている隙に設定が変わったときに選んだのと違うものが起動する）。
 
+**モーダルダイアログも同じ理由で投函する**（`AppMessage::ShowModalDialog(ModalDialogKind)`, #1940）。
+`DialogHelper::run_modal_loop` もポップアップと同じく自分が消費しないメッセージを配送するため、
+ディスパッチ経路の `&mut WindowState` を握ったまま開けない。配送先は `&mut WindowState` を引数に
+**取らず**、`popup_host::state_of` で借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る
+——引数に取った時点で呼び出し元が握ったままになるので閉じない。
+
 > **門番**: `tests/popup_state_borrow_test.rs` が、(1) `.show_popup(` が `popup_host.rs` の外に
 > 現れないこと、(2) ポップアップを開く関数から**呼び出しを遡った推移閉包**に `WindowState` を
 > 参照で受け取る関数が無いこと、の 2 つを走査で固定している。関数 1 つを直しても呼び出し元が
 > 握っていれば借用は閉じないため、1 段だけの検査では足りない。同じ族の別種——**ポップアップを
-> 介さず自窓へ `WM_COMMAND` / `WM_SIZE` を同期送信する形**（#1896）——は
-> `tests/self_send_reentrancy_test.rs` が同じ走査器（`tests/common/fn_scan.rs`）で見張る。
+> 介さず自窓へ `WM_COMMAND` / `WM_SIZE` を同期送信する形**（#1896）と、**ダイアログの
+> `DialogHelper::run_modal_loop`**（#1940。`run_modal_loop` もポップアップと同じく自分が
+> 消費しないメッセージを配送する）——は `tests/self_send_reentrancy_test.rs` /
+> `tests/modal_dialog_borrow_test.rs` が同じ走査器（`tests/common/fn_scan.rs`）で見張る。
 > 詳細は [非同期メッセージフロー](../../architecture/async_message_flow.md) を参照。
 
 ### なぜ `HMENU` を残しているのか

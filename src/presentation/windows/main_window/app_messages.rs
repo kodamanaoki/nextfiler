@@ -851,7 +851,7 @@ pub unsafe fn handle(
                 ),
                 Kind::ConnectionsManage => NetworkHandler::open_connections_manage(hwnd),
                 Kind::CloudManage => NetworkHandler::open_cloud_manage(hwnd),
-                Kind::SharepointSite { node } => TreeController::open_sharepoint_site(hwnd, node),
+                Kind::SharepointSite => TreeController::open_sharepoint_site(hwnd),
                 Kind::TransferReport { pending, report } => {
                     TransferReportController::open_report(hwnd, *pending, *report)
                 }

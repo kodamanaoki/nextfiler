@@ -1915,12 +1915,20 @@ impl TreeController {
     /// 3. **閉じた後**——取り直して、登録して展開し直す（取り消しなら折り畳んで未ロードへ戻す
     ///    ——展開ボタンを残すため）。
     ///
+    /// # 対象ノードは投函元から運ばず、閉じた後に引き直す
+    ///
+    /// `NodeHandle` はアリーナの index で、親の取り直しやツリー再構築で無効化・再利用される
+    /// （`tree_view_state.rs` の `pending_parent_reloads` の規約）。モーダル中は監視イベントも
+    /// ナビゲーションも配送されるので、開く前の index を持ち回ると**閉じた後に別ノードを
+    /// 折り畳む**。`SHAREPOINT_ROOT_PATH` から引き直すのは、ログイン後の再 populate
+    /// （`app_messages.rs`）が採っているのと同じ形。
+    ///
     /// [`ModalDialogKind::SharepointSite`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SharepointSite
     ///
     /// # Safety
     ///
     /// `hwnd` はメインウィンドウで、UI スレッドから呼ぶこと。
-    pub unsafe fn open_sharepoint_site(hwnd: HWND, h_item: NodeHandle) {
+    pub unsafe fn open_sharepoint_site(hwnd: HWND) {
         use crate::presentation::windows::window_state::popup_host;
 
         // 区間 1。
@@ -1934,8 +1942,13 @@ impl TreeController {
             crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(
                 hwnd, h_font,
             );
-        // 区間 3。
+        // 区間 3。ノードはここで引き直す（上の doc を参照）。見つからない＝モーダル中に
+        // SP ルートごと消えた、なので折り畳む先も展開する先も無い。
         let Some(state) = (unsafe { popup_host::state_of(hwnd) }) else {
+            return;
+        };
+        let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+        let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &sp_root) else {
             return;
         };
         let Some((url, label)) = result else {
@@ -2025,15 +2038,15 @@ impl TreeController {
         //
         // **ここでは開かず投函する**（#1940）。この関数は `&mut WindowState` を握っており、
         // ダイアログのモーダルループはその借用と重なる。開くのは [`Self::open_sharepoint_site`]。
-        // 展開しようとしたノードは連れていく——取り消したときに折り畳んで戻す先で、開くまでに
-        // ツリーが動いても同じノードを指す必要がある。
+        // **`h_item` は連れていかない**——`NodeHandle` はモーダル中のツリー再構築で無効化・
+        // 再利用されるので、閉じた後に配送先が引き直す（あちらの doc を参照）。
         if folders.is_empty() {
             use crate::presentation::windows::main_window::app_message::{
                 AppMessage, ModalDialogKind, post_app_message,
             };
             post_app_message(
                 hwnd,
-                AppMessage::ShowModalDialog(ModalDialogKind::SharepointSite { node: h_item }),
+                AppMessage::ShowModalDialog(ModalDialogKind::SharepointSite),
             );
             return;
         }
