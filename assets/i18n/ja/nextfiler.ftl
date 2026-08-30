@@ -204,7 +204,11 @@ drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = フィルター
 omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
-omnibar-mark-placeholder = マークするパターン (*.txt)
+omnibar-mark-placeholder = マークするパターン (*.txt、-D や m/…/ も可)
+# パターンマークの書式エラー（#1487）
+toast-mark-pattern-missing = マークするパターンが指定されていません
+toast-mark-pattern-unterminated-regex = 正規表現が閉じていません（m/…/ の形で書いてください）
+toast-mark-pattern-invalid-regex = 正規表現を読めません: {$reason}
 # パンくずのシェブロンから開くフライアウト（#825）。無効項目として並べる 2 つで、
 # 「開いたのに何も無い」「上限で切った」を黙らせないためにある。
 breadcrumb-flyout-empty = サブフォルダーはありません
@@ -1298,6 +1302,16 @@ settings-theme-effects-description = チェックを外すと背景を不透明�
 settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
+
+# パターンマークのプリセット（#1487）
+dialog-settings-category-mark-presets = パターンマーク
+settings-mark-presets-name-label = 名前
+settings-mark-presets-pattern-label = パターン
+settings-mark-presets-btn-save = 保存
+settings-mark-presets-hint = ここで登録したパターンは、パターンでマーク（G）のドロップダウンに並びます。名前を打って「保存」で追加、同じ名前で上書き。並び順がそのままドロップダウンの並び順です。
+    パターンの書式: [スイッチ] パターン
+    -D フォルダーのみ / -F ファイルのみ / -U マークを外す / -! マークを反転 / -- ここでスイッチを終える
+    m/…/ と書くと正規表現（大文字小文字は無視。区別するには (?-i) を先頭に付けます）。それ以外は即時フィルターと同じ規則で、* や ? を含めばマスクの全体一致、含まなければ部分一致になります。
 
 # 設定の書き出しと読み込み（#1504）
 dialog-settings-category-settings-transfer = 書き出しと読み込み

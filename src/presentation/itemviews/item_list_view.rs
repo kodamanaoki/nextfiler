@@ -16,7 +16,7 @@
 
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::{GroupKey, GroupSpan, IconRef, ItemModel, SortRole};
-use crate::application::name_matcher::NameMatcher;
+use crate::application::mark_pattern::MarkPatternSpec;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::presentation::components::info_tip::{self, InfoTip, TipPalette};

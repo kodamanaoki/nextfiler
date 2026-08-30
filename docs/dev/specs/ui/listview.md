@@ -315,8 +315,8 @@
 
 | メソッド | 機能 |
 | --- | --- |
-| `mark_by_pattern(pattern)` | パターン該当行をまとめてチェック（既存のチェックは保持, #860） |
-| `toggle_mark_by_pattern(pattern)` | 該当行が全てチェック済みなら解除、そうでなければ付与（#860） |
+| `mark_by_pattern(spec)` | パターン該当行のチェックを `spec` の動作どおりに動かす（既定は既存のチェックを保持した付与, #860 / #1487） |
+| `toggle_mark_by_pattern(spec)` | 該当行が全てチェック済みなら解除、そうでなければ付与（#860。`spec` の動作スイッチは見ず、対象の絞り込みだけを使う） |
 | `invert_checks()` | `..` を除く全行のチェックを反転（#860） |
 | `mark_by_compare(other, criteria)` | 逆ペインの索引と突き合わせて該当行をチェック（#861） |
 
@@ -745,7 +745,7 @@ hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶ
 | `is_selected(index)` | チェック状態を返す |
 | `toggle_selection(index)` / `select_all(select)` / `has_any_checked()` | チェックの切替／全チェック・全解除／有無 |
 | `checked_paths()` / `set_checks_by_path(paths)` | チェック中の行の実体パスの採取／パスで指定した行だけをチェックした状態にする（#1407。再列挙をまたぐマークの持ち越し。後者は加算ではなく置き換え） |
-| `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | パターン一括マークとチェック反転（#860） |
+| `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | パターン一括マークとチェック反転（#860 / #1487）。入力の解析（スイッチ・正規表現）は呼び出し側（Omnibar）が済ませ、ここへは `MarkPatternSpec` が渡る——書式の誤りは利用者へ知らせる必要があり、それができるのは解析した場所だけである |
 | `mark_by_compare(other, criteria)` | フォルダー比較マーク（#861） |
 | `selection_summary()` | 選択の件数・サイズ合計・ファイル有無（#680） |
 

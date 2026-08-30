@@ -44,6 +44,7 @@ pub mod panel_font;
 pub mod panel_google_drive;
 pub mod panel_icons;
 pub mod panel_language;
+pub mod panel_mark_presets;
 pub mod panel_migemo;
 pub mod panel_open;
 pub mod panel_settings_transfer;
@@ -128,6 +129,17 @@ pub const CATEGORIES: &[CategorySpec] = &[
         parent: Some("general"),
         make_panel: Some(|hwnd, font, dpi, deps| {
             panel_startup::create(hwnd, font, dpi, deps.config)
+        }),
+    },
+    // パターンマーク（#1487）。`G` のドロップダウンへ並べる名前付きプリセットの登録先。
+    // 「起動」の隣に置くのは、どちらも**一覧の見え方ではなく操作の下ごしらえ**だから。
+    // 呼び出しは Omnibar 側にあり、ここは登録するだけの場所である。
+    CategorySpec {
+        id: "mark-presets",
+        i18n_key: "dialog-settings-category-mark-presets",
+        parent: Some("general"),
+        make_panel: Some(|hwnd, font, dpi, deps| {
+            panel_mark_presets::create(hwnd, font, dpi, deps.config)
         }),
     },
     // ファイル操作（#1583 / #1486 / #1485）。「運ぶときに何を保つか」をまとめる場所。

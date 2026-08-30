@@ -111,36 +111,33 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// パターンに該当する行をまとめてチェックする（#860、`G` の確定）。既存のチェックは保持する。
-    /// `pattern` が空白のみなら何もしない。
-    pub fn mark_by_pattern(&self, pattern: &str) {
-        self.with_matcher(pattern, ItemListController::on_mark_by_pattern);
+    /// パターンに該当する行のチェックを `spec` の動作どおりに動かす（#860 / #1487、`G` の確定）。
+    /// 既定（スイッチ無し）は加算的な付与で、既存のチェックは保持する。
+    pub fn mark_by_pattern(&self, spec: &MarkPatternSpec) {
+        self.with_spec(spec, ItemListController::on_mark_by_pattern);
     }
 
     /// パターンに該当する行のチェックをトグルする（#860、`mark-pattern-toggle`）。該当が全てチェック済みなら
-    /// 解除、そうでなければ付与。`pattern` が空白のみなら何もしない。
-    pub fn toggle_mark_by_pattern(&self, pattern: &str) {
-        self.with_matcher(pattern, ItemListController::on_toggle_mark_by_pattern);
+    /// 解除、そうでなければ付与。`spec` の動作スイッチは見ない。
+    pub fn toggle_mark_by_pattern(&self, spec: &MarkPatternSpec) {
+        self.with_spec(spec, ItemListController::on_toggle_mark_by_pattern);
     }
 
     /// [`mark_by_pattern`](Self::mark_by_pattern) /
-    /// [`toggle_mark_by_pattern`](Self::toggle_mark_by_pattern) の共通部。照合器を組み、
-    /// モデルとともにコントローラーの `op` へ渡して再描画する。
-    fn with_matcher(
+    /// [`toggle_mark_by_pattern`](Self::toggle_mark_by_pattern) の共通部。モデルとともに
+    /// コントローラーの `op` へ渡して再描画する。
+    fn with_spec(
         &self,
-        pattern: &str,
-        op: fn(&mut SelectionManager, &dyn ItemModel, &NameMatcher),
+        spec: &MarkPatternSpec,
+        op: fn(&mut SelectionManager, &dyn ItemModel, &MarkPatternSpec),
     ) {
-        let Some(matcher) = NameMatcher::parse(pattern) else {
-            return;
-        };
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
         let Some(model) = state.model.as_deref() else {
             return;
         };
-        op(&mut state.selection, model, &matcher);
+        op(&mut state.selection, model, spec);
         self.invalidate();
     }
 

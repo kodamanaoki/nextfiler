@@ -27,12 +27,16 @@ use super::popup_host::{self, PopupRequest};
 use super::ui_components::BreadcrumbFlyoutPending;
 use super::{LayoutController, WindowState};
 use crate::application::job_manager::ExpansionTarget;
+use crate::application::mark_pattern::{MarkPatternError, MarkPatternSpec};
+use crate::domain::config::MarkPatternPresetConfig;
+use crate::domain::named_presets::{self, NamedPreset};
 use crate::presentation::breadcrumb::{
     FLYOUT_ITEM_LIMIT, FlyoutChildren, FlyoutEntry, flyout_children,
 };
 use crate::presentation::command_registry;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::BreadcrumbBarOperation;
+use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::windows::window_state::{
     DirectoryListingController, NavigationController, RolesController, StatusUiController,
     TreeController,
@@ -899,6 +903,9 @@ impl OmnibarController {
     /// 記憶したパターンを入力欄という見える場所へ出すことで、`mark-pattern-toggle` が何に
     /// 効くかをここで確認できる。既にマークモードなら入力欄へフォーカスを戻すだけ（入力中の
     /// パターンを保持する）。
+    ///
+    /// 登録済みのプリセット（#1487）はドロップダウンへ入れる。**候補が 1 件も無ければ開かない**
+    /// ——空のリストを出しても選べるものが無く、復元したパターンを隠すだけになる。
     pub fn activate_mark(state: &mut WindowState, window: HWND) {
         // 他モードから直接来た場合に前モードの後始末を飛ばさない（activate_search と同方針）。
         Self::dismiss_if_active(state, window);
@@ -910,22 +917,42 @@ impl OmnibarController {
         if !already {
             state.ui.ui_components.omnibar_mark_origin = Self::active_pane_canonical(state);
         }
+        // 設定は**開いたときに 1 度だけ**読む（`resolve_user_commands` と同じ理由——
+        // `ConfigRepository::load` はキャッシュを持たず、打鍵ごとに呼ぶと UI スレッドで
+        // config.toml の解析が走る）。
+        if !already {
+            state.ui.ui_components.omnibar_mark_presets = Self::resolve_mark_presets(state);
+        }
         let previous = state.ui.ui_components.omnibar_mark_pattern.clone();
+        let has_presets = !state.ui.ui_components.omnibar_mark_presets.is_empty();
+        let labels = Self::mark_preset_labels(state);
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
         };
         if !already {
             ab.set_path(previous.as_deref().unwrap_or(""));
             ab.set_cue_banner(Some(&crate::fl!("omnibar-mark-placeholder")));
-            // パターン入力中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
-            ab.close_dropdown();
+            // 履歴の代わりにプリセットを並べる（#1487）。登録が無ければ、パターン入力中に
+            // 履歴ドロップダウンが出ないよう閉じるだけ（意味衝突の抑止）。
+            ab.clear_items();
+            for label in &labels {
+                ab.add_plain_item(label);
+            }
+            if has_presets {
+                ab.show_dropdown();
+            } else {
+                ab.close_dropdown();
+            }
         }
         ab.set_focus();
         ab.select_all();
     }
 
-    /// 入力中のパターンでマークを確定する（Enter）。該当行を**必ずマークし**、パターンを
-    /// 記憶してからモードを畳む。空入力なら何も適用せず解除だけ行う（記憶も変えない）。
+    /// 入力中のパターンでマークを確定する（Enter）。該当行を `spec` の動作どおりに動かし、
+    /// 入力を**そのまま**（スイッチ込みで）記憶してからモードを畳む。
+    ///
+    /// 空入力なら何も適用せず解除だけ行う（記憶も変えない）。書式が読めない入力は
+    /// トーストで知らせ、**モードを畳まない**——畳むと打ち直しにもう一度 `G` が要る。
     pub fn execute_mark(state: &mut WindowState, window: HWND) {
         let pattern = state
             .ui
@@ -935,12 +962,20 @@ impl OmnibarController {
             .map(|ab| ab.get_path())
             .unwrap_or_default();
         let pattern = pattern.trim().to_string();
-        if pattern.is_empty() {
-            Self::deactivate_mark(state, window);
-            return;
-        }
+        let spec = match MarkPatternSpec::parse(&pattern) {
+            Ok(spec) => spec,
+            // 空入力は「何も打っていない」なので黙って畳む（#860 からの挙動）。
+            Err(MarkPatternError::Blank) => {
+                Self::deactivate_mark(state, window);
+                return;
+            }
+            Err(e) => {
+                Self::toast_mark_error(state, &e);
+                return;
+            }
+        };
         if let Some(lv) = Self::active_list_view(state) {
-            lv.mark_by_pattern(&pattern);
+            lv.mark_by_pattern(&spec);
         }
         state.ui.ui_components.omnibar_mark_pattern = Some(pattern);
         Self::deactivate_mark(state, window);
@@ -949,20 +984,95 @@ impl OmnibarController {
 
     /// 直前に確定したパターンでマークをトグルする（`mark-pattern-toggle`）。該当行が全てマーク済みなら解除、
     /// そうでなければ付与。記憶が無ければ何もしない（モードにも入らない）。
+    ///
+    /// 記憶はスイッチ込みの生入力なので、対象の絞り込み（`-D` / `-F`）は引き継がれる。動作
+    /// スイッチ（`-U` / `-!`）を見ないのはコントローラー側の規約（`on_toggle_mark_by_pattern`）。
+    /// 解析できない記憶は残らない（`execute_mark` が確定時に弾く）ので、ここで失敗したら黙って
+    /// 何もしない。
     pub fn toggle_mark_with_last_pattern(state: &mut WindowState) {
         let Some(pattern) = state.ui.ui_components.omnibar_mark_pattern.clone() else {
             return;
         };
+        let Ok(spec) = MarkPatternSpec::parse(&pattern) else {
+            return;
+        };
         if let Some(lv) = Self::active_list_view(state) {
-            lv.toggle_mark_by_pattern(&pattern);
+            lv.toggle_mark_by_pattern(&spec);
         }
         StatusUiController::update_status_bar(state);
+    }
+
+    /// ドロップダウンで選んだプリセット（#1487）のパターンを入力欄へ入れる。
+    ///
+    /// COMBOBOX は選択した**行の文字列**を勝手に入力欄へ写すので、`名前 — パターン` という
+    /// 見出しがそのままパターンとして残らないよう、必ずここで上書きする。適用はしない
+    /// ——確定を Enter に残しておけば、呼び出したパターンをその場で書き足せる。
+    pub fn apply_selected_mark_preset(state: &mut WindowState) {
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        // 並び順 index ではなく、開いた時点の一覧から**その位置の登録**を引く（#1344 と同じ
+        // 理由で、config が外部編集されても画面で選んだものと食い違わない）。
+        let Some(preset) = ab
+            .get_cur_sel()
+            .and_then(|sel| state.ui.ui_components.omnibar_mark_presets.get(sel))
+        else {
+            return;
+        };
+        let pattern = preset.pattern().to_string();
+        ab.set_path(&pattern);
+        ab.set_focus();
+        ab.select_all();
+    }
+
+    /// マークモードのドロップダウンに出す行（`名前 — パターン`）。
+    ///
+    /// 名前だけだと「その名前が何に効くか」を思い出せず、パターンだけだと登録の意味が消える。
+    fn mark_preset_labels(state: &WindowState) -> Vec<String> {
+        state
+            .ui
+            .ui_components
+            .omnibar_mark_presets
+            .iter()
+            .map(|p| format!("{} — {}", p.preset_name(), p.pattern()))
+            .collect()
+    }
+
+    /// 設定からパターンマークのプリセット（#1487）を読み、一覧に出せる形へ整える。
+    ///
+    /// 整えた結果を設定へ書き戻すことはしない（`G` を押しただけで原本に触らない）。
+    fn resolve_mark_presets(state: &WindowState) -> Vec<MarkPatternPresetConfig> {
+        let Some(repo) = state.services.config_repository.as_ref() else {
+            return Vec::new();
+        };
+        named_presets::sanitize(repo.load().mark_pattern_presets.unwrap_or_default())
+    }
+
+    /// 書式が読めなかったことを利用者へ知らせる（#1487）。
+    fn toast_mark_error(state: &mut WindowState, error: &MarkPatternError) {
+        let message = match error {
+            // 呼び出し側が先に畳むので、ここへは来ない。
+            MarkPatternError::Blank => return,
+            MarkPatternError::MissingPattern => crate::fl!("toast-mark-pattern-missing"),
+            MarkPatternError::UnterminatedRegex => {
+                crate::fl!("toast-mark-pattern-unterminated-regex")
+            }
+            MarkPatternError::InvalidRegex(reason) => {
+                crate::fl!("toast-mark-pattern-invalid-regex", reason = reason.clone())
+            }
+        };
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
     }
 
     /// マークモードを抜けてパンくずモードへ戻す。
     pub fn deactivate_mark(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_mark_origin = None;
+        state.ui.ui_components.omnibar_mark_presets.clear();
+        // プリセットで差し替えたリストを片付け、履歴ドロップダウンを復元する（#1487）。
+        Self::rebuild_history_items(state);
         Self::restore_path_mode(state);
     }
 
@@ -1136,12 +1246,201 @@ fn search_target(
 #[cfg(test)]
 mod tests {
     use super::{OmnibarController, search_target};
+    use crate::domain::config::{AppConfig, ConfigStore, MarkPatternPresetConfig};
     use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    use crate::presentation::components::omnibar::OmnibarMode;
+    use crate::presentation::components::specs::AddressBarOperation;
+    use crate::presentation::windows::window_state::WindowState;
     use crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs;
     use crate::tests::mocks::{MockAddressBar, MockFileSystem};
     use std::path::PathBuf;
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;
+
+    /// 固定の `AppConfig` を返す `ConfigStore`（`user_command_controller` のテストと同じ流儀）。
+    struct FixedConfigStore(AppConfig);
+
+    impl ConfigStore for FixedConfigStore {
+        fn load(&self) -> AppConfig {
+            self.0.clone()
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    fn preset(name: &str, pattern: &str) -> MarkPatternPresetConfig {
+        MarkPatternPresetConfig {
+            name: Some(name.to_string()),
+            pattern: Some(pattern.to_string()),
+        }
+    }
+
+    /// アドレスバーのモックと、指定したプリセットを持つ設定を差した状態を作る。
+    fn state_with_presets(presets: Vec<MarkPatternPresetConfig>) -> (WindowState, MockAddressBar) {
+        let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_physical(PathBuf::from(r"C:\work")));
+        let address_bar = MockAddressBar::new();
+        state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
+        state.services.config_repository = Some(Arc::new(FixedConfigStore(AppConfig {
+            mark_pattern_presets: (!presets.is_empty()).then_some(presets),
+            ..Default::default()
+        })));
+        (state, address_bar)
+    }
+
+    /// マークモードへ入ると、登録済みプリセットが `名前 — パターン` で並び、ドロップダウンが
+    /// 開くこと（#1487）。
+    #[test]
+    fn activate_mark_lists_the_registered_presets() {
+        let (mut state, ab) = state_with_presets(vec![
+            preset("画像だけ", "-F *.jpg;*.png"),
+            preset("連番の写真", r"m/^img\d+\.jpg$/"),
+        ]);
+
+        OmnibarController::activate_mark(&mut state, HWND::default());
+
+        assert_eq!(
+            ab.items(),
+            vec![
+                "画像だけ — -F *.jpg;*.png".to_string(),
+                r"連番の写真 — m/^img\d+\.jpg$/".to_string(),
+            ]
+        );
+        assert!(ab.dropdown_open(), "候補があるなら開く");
+    }
+
+    /// 登録が 0 件ならドロップダウンは開かない（#1487）。開くと、復元した直前パターンを
+    /// 選べない空のリストで隠すだけになる。
+    #[test]
+    fn activate_mark_keeps_the_dropdown_closed_without_presets() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        state.ui.ui_components.omnibar_mark_pattern = Some("*.txt".to_string());
+
+        OmnibarController::activate_mark(&mut state, HWND::default());
+
+        assert!(ab.items().is_empty());
+        assert!(!ab.dropdown_open());
+        assert_eq!(ab.path(), "*.txt", "直前のパターンは復元される");
+    }
+
+    /// 名前の無い登録は一覧に出さず、**残った登録と index がずれない**こと（#1487）。
+    ///
+    /// ここがずれると、画面で選んだ行と入力欄へ入るパターンが 1 つずつ食い違う。
+    #[test]
+    fn nameless_presets_do_not_shift_the_selection() {
+        let (mut state, ab) = state_with_presets(vec![
+            MarkPatternPresetConfig {
+                name: None,
+                pattern: Some("*.tmp".to_string()),
+            },
+            preset("画像だけ", "-F *.jpg"),
+        ]);
+
+        OmnibarController::activate_mark(&mut state, HWND::default());
+        assert_eq!(ab.items(), vec!["画像だけ — -F *.jpg".to_string()]);
+
+        ab.select_item(0);
+        OmnibarController::apply_selected_mark_preset(&mut state);
+        assert_eq!(ab.path(), "-F *.jpg");
+    }
+
+    /// 選んだプリセットは**パターンだけ**が入力欄へ入る（行の見出しがそのまま残らない）。
+    /// 適用はせず、確定は `Enter` に残す（#1487）。
+    #[test]
+    fn choosing_a_preset_fills_the_pattern_and_selects_it() {
+        let (mut state, ab) = state_with_presets(vec![
+            preset("画像だけ", "-F *.jpg"),
+            preset("フォルダーだけ", "-D *"),
+        ]);
+        OmnibarController::activate_mark(&mut state, HWND::default());
+
+        ab.select_item(1);
+        OmnibarController::apply_selected_mark_preset(&mut state);
+
+        assert_eq!(ab.path(), "-D *");
+        assert_eq!(
+            ab.selection(),
+            (0, "-D *".encode_utf16().count()),
+            "打ち始めれば置き換わるよう全選択しておく"
+        );
+        assert!(
+            OmnibarController::is_mark_active(&state),
+            "選んだだけではモードを畳まない"
+        );
+    }
+
+    /// 確定するとスイッチ込みの入力がそのまま記憶され、モードが畳まれる（#1487）。
+    #[test]
+    fn executing_remembers_the_input_with_its_switches() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        ab.set_path("-D *.txt");
+
+        OmnibarController::execute_mark(&mut state, HWND::default());
+
+        assert_eq!(
+            state.ui.ui_components.omnibar_mark_pattern.as_deref(),
+            Some("-D *.txt"),
+            "スイッチを落として覚えると、直前パターンのトグルが別の対象へ効く"
+        );
+        assert!(!OmnibarController::is_mark_active(&state));
+    }
+
+    /// 書式が読めない入力はモードを畳まない（打ち直せるように）。記憶も変えない（#1487）。
+    #[test]
+    fn an_unreadable_input_keeps_the_mode_open() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        state.ui.ui_components.omnibar_mark_pattern = Some("*.txt".to_string());
+        OmnibarController::activate_mark(&mut state, HWND::default());
+
+        for bad in ["-D", "m/^img", "m/[a-/"] {
+            ab.set_path(bad);
+            OmnibarController::execute_mark(&mut state, HWND::default());
+            assert!(
+                OmnibarController::is_mark_active(&state),
+                "`{bad}` で畳まれてしまうと、打ち直しにもう一度 G が要る"
+            );
+            assert_eq!(
+                state.ui.ui_components.omnibar_mark_pattern.as_deref(),
+                Some("*.txt"),
+                "`{bad}` は記憶を書き換えない"
+            );
+        }
+    }
+
+    /// 空入力は黙って畳む（#860 からの挙動）。記憶も変えない。
+    #[test]
+    fn a_blank_input_just_closes_the_mode() {
+        let (mut state, ab) = state_with_presets(vec![]);
+        state.ui.ui_components.omnibar_mark_pattern = Some("*.txt".to_string());
+        OmnibarController::activate_mark(&mut state, HWND::default());
+        ab.set_path("   ");
+
+        OmnibarController::execute_mark(&mut state, HWND::default());
+
+        assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
+        assert_eq!(
+            state.ui.ui_components.omnibar_mark_pattern.as_deref(),
+            Some("*.txt")
+        );
+    }
+
+    /// モードを畳んだらプリセットのスナップショットを捨てる（#1487）。
+    ///
+    /// 残すと、次に開いた帯（履歴ドロップダウン）の index を古い一覧へ引ける形が残る。
+    #[test]
+    fn leaving_mark_mode_drops_the_preset_snapshot() {
+        let (mut state, _ab) = state_with_presets(vec![preset("画像だけ", "-F *.jpg")]);
+        OmnibarController::activate_mark(&mut state, HWND::default());
+        assert!(!state.ui.ui_components.omnibar_mark_presets.is_empty());
+
+        OmnibarController::deactivate_mark(&mut state, HWND::default());
+
+        assert!(state.ui.ui_components.omnibar_mark_presets.is_empty());
+    }
 
     /// 編集モードへ入ったら、流し込まれた現在パスが**全選択**で残ること（#1547）。
     ///

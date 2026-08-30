@@ -206,7 +206,11 @@ drive-bar-tooltip = {$drive}  —  {$capacity}
 omnibar-filter-placeholder = Filter
 omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
-omnibar-mark-placeholder = Pattern to mark (*.txt)
+omnibar-mark-placeholder = Pattern to mark (*.txt, -D and m/…/ work too)
+# Pattern mark syntax errors (#1487)
+toast-mark-pattern-missing = No pattern was given to mark with
+toast-mark-pattern-unterminated-regex = The regular expression is not closed (write it as m/…/)
+toast-mark-pattern-invalid-regex = Cannot read the regular expression: {$reason}
 # The flyout opened from a breadcrumb chevron (#825). Both are disabled entries, there so that
 # "opened but nothing in it" and "cut off at the cap" are never silent.
 breadcrumb-flyout-empty = No subfolders
@@ -1308,6 +1312,16 @@ settings-theme-effects-description = Clearing a box paints backgrounds opaque an
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
+
+# Pattern mark presets (#1487)
+dialog-settings-category-mark-presets = Pattern Marks
+settings-mark-presets-name-label = Name
+settings-mark-presets-pattern-label = Pattern
+settings-mark-presets-btn-save = Save
+settings-mark-presets-hint = Patterns registered here appear in the drop-down of Mark by Pattern (G). Type a name and press Save to add it; saving under an existing name replaces it. The order here is the order in the drop-down.
+    Pattern syntax: [switches] pattern
+    -D folders only / -F files only / -U clear the marks / -! invert the marks / -- end the switches here
+    Write m/…/ for a regular expression (case is ignored; start it with (?-i) to make case matter). Anything else follows the same rules as the instant filter: with * or ? it is a mask matched against the whole name, otherwise it is a substring.
 
 # Settings export / import (#1504)
 dialog-settings-category-settings-transfer = Export & Import

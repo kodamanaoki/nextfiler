@@ -27,6 +27,7 @@ pub mod archive_format;
 pub mod archive_provider;
 pub mod internet_shortcut;
 pub mod jump_list;
+pub mod named_presets;
 pub mod office_uri;
 pub mod onedrive_models;
 pub mod overlay_state;

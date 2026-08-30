@@ -1044,11 +1044,43 @@ pub struct MockAddressBar {
     /// （`IAccPropServices`）で名前を持ち、クロスプロセスでは読めないため、配線の有無は
     /// ここで固定する。
     pub accessible_name_calls: Arc<Mutex<usize>>,
+    /// ドロップダウンに投入されている行（`clear_items` / `add_plain_item` の結果）。
+    /// コマンドパレット（#42）とパターンマークのプリセット（#1487）が並べる候補にあたる。
+    items: Arc<Mutex<Vec<String>>>,
+    /// ドロップダウンが開いているか。`show_dropdown` / `close_dropdown` の最後の呼び出しを写す。
+    dropdown_open: Arc<Mutex<bool>>,
+    /// ドロップダウンで選ばれている行（`get_cur_sel`）。既定は「未選択」。
+    cur_sel: Arc<Mutex<Option<usize>>>,
+    /// 履歴ドロップダウンで選ばれている移動先（`get_selected_history`）。既定は「未選択」。
+    history_selection: Arc<Mutex<Option<String>>>,
 }
 
 impl MockAddressBar {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// ドロップダウンへ投入された行（表示順）。
+    pub fn items(&self) -> Vec<String> {
+        self.items.lock().unwrap().clone()
+    }
+
+    /// ドロップダウンが開いているか。
+    pub fn dropdown_open(&self) -> bool {
+        *self.dropdown_open.lock().unwrap()
+    }
+
+    /// ドロップダウンの `index` 行目を選ぶ（本物で矢印キー / クリックが起こす状態）。
+    pub fn select_item(&self, index: usize) {
+        *self.cur_sel.lock().unwrap() = Some(index);
+    }
+
+    /// 履歴ドロップダウンで移動先が選ばれている状態にする。
+    ///
+    /// 既定の「常に `None`」のままだと、**履歴ナビゲートを抑止しているかを測れない**
+    /// ——抑止が外れていても移動先が無いので何も起きず、テストは緑のまま通る（#1487）。
+    pub fn select_history(&self, path: &str) {
+        *self.history_selection.lock().unwrap() = Some(path.to_string());
     }
 
     /// 最後に `set_path` で設定された文字列。トレイトの `get_path` と同じ値を、
@@ -1088,9 +1120,28 @@ impl AddressBarOperation for MockAddressBar {
         self.path.lock().unwrap().clone()
     }
     fn get_selected_history(&self) -> Option<String> {
-        None
+        self.history_selection.lock().unwrap().clone()
     }
     fn add_history(&self, _: &str) {}
+    /// 候補リストの投入は本物と同じく「全部消してから足す」。選択も一緒に落ちる
+    /// （`CB_RESETCONTENT` の挙動）——落とさないと、前のモードで選んでいた index が
+    /// 残ったまま次のモードの一覧を引ける形になり、実機に無い状態でテストが通る。
+    fn clear_items(&self) {
+        self.items.lock().unwrap().clear();
+        *self.cur_sel.lock().unwrap() = None;
+    }
+    fn add_plain_item(&self, text: &str) {
+        self.items.lock().unwrap().push(text.to_string());
+    }
+    fn show_dropdown(&self) {
+        *self.dropdown_open.lock().unwrap() = true;
+    }
+    fn close_dropdown(&self) {
+        *self.dropdown_open.lock().unwrap() = false;
+    }
+    fn get_cur_sel(&self) -> Option<usize> {
+        *self.cur_sel.lock().unwrap()
+    }
     fn select_all(&self) {
         // `path` と `selection` を同時に握らない（`delete_word_backwards` と逆順に取ると
         // デッドロックの余地が残る）。長さを先に確定させてからロックを取り直す。

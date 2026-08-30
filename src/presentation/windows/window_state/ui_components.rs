@@ -42,6 +42,14 @@ pub struct UIComponents {
     /// フォルダーを移動しても捨てない。トグルは「記憶したパターンを今のリストへ適用する」
     /// 意味なので、別フォルダーで同じマスクを使い回せた方が有用で、陳腐化もしない。
     pub omnibar_mark_pattern: Option<String>,
+    /// マークモードのドロップダウンに出しているプリセット（#1487）。表示順そのもので、
+    /// [`AddressBarOperation::get_cur_sel`] が返す index をこれへ直に引ける前提を作る。
+    ///
+    /// モードへ入った時点の設定のスナップショットで、畳むときに空にする。設定を読み直さずに
+    /// ここへ持っておくのは、選んだ行と適用するパターンを**同じ一覧から**引くため
+    /// （#1344 と同じ理由——並び順 index を config へ引き直すと、開いている間に外部編集
+    /// されたときに画面で選んだのとは別の登録が入る）。
+    pub omnibar_mark_presets: Vec<crate::domain::config::MarkPatternPresetConfig>,
     /// 直前に選んだフォルダー比較の条件（#861）。次に `compare-mark` を実行したときのチェック
     /// ボックス初期値に使う。`None`（まだ一度も使っていない）なら
     /// [`CompareCriteria::default`] で開く。
