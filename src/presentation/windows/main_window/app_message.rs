@@ -201,6 +201,19 @@ pub enum AppMessage {
     /// `GWLP_USERDATA` から作る `&mut WindowState` と重なる。投函すればコマンドの処理が
     /// 終わってから開くので、そのときは借用が 1 つも生きていない。
     ShowPopupMenu(PopupMenuKind),
+    /// コマンド（`WM_COMMAND`）から要求された通知履歴の一覧を開く（#1411）。
+    ///
+    /// [`ShowPopupMenu`](Self::ShowPopupMenu) と**同じ理由**で投函する。ダイアログの
+    /// `run_modal_loop` もポップアップと同じく自分が消費しないメッセージを配送するので、
+    /// `dispatch_commands!` が渡す `&mut WindowState` を握ったまま開くと、再入した
+    /// `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と重なる。一覧に出す行を
+    /// 値へ写しても**外側の可変参照は生きたまま**なので、写しでは閉じない。
+    ///
+    /// 行はここに載せず、受け取ってから組む——投函から配送までの間に出たトーストも含めた
+    /// 最新の状態で開くほうが「いま見返す」という用途に合う（候補を活性化の瞬間に確定させる
+    /// [`ShowOpenWithMenu`](Self::ShowOpenWithMenu) とはそこが逆で、こちらは開くまでに
+    /// 増えても困らない）。
+    ShowNotificationHistory,
     /// 同じ名前に複数の「開くアプリ」を割り当てた行に一致したので、どれで開くか選ばせる
     /// （#1919）。`X` / Enter / ダブルクリックと `V` の両方から届く。
     ///

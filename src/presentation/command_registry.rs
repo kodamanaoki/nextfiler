@@ -2491,6 +2491,22 @@ pub const COMMANDS: &[Command] = &[
         enabled: always,
         checked: None,
     },
+    // 通知履歴の一覧（#1411）。自動消去されたトーストを後から見返す。既定キーは持たない
+    // （メニューとコマンドパレットから起動。`[keybindings]` で任意に割り当てられる）。
+    Command {
+        id: menu::IDM_TOOLS_NOTIFICATIONS,
+        name: "notifications",
+        name_key: "cmd-notifications",
+        menu_key: Some("menu-notifications"),
+        glyph: None,
+        accel_key: None,
+        aliases: &["notification-history", "toasts"],
+        in_palette: true,
+        scope: Scope::Any,
+        category: Category::Misc,
+        enabled: always,
+        checked: None,
+    },
     // ウィンドウを主モニター中央へ（#1419）。モニター構成が変わってウィンドウを見失ったときの
     // 手動の復帰手段。既定キーは持たない（`[keybindings]` で割り当てられる）。
     Command {

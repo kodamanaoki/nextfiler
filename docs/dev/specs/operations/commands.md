@@ -283,6 +283,7 @@ args = "$D $O"
 | `about` | — | バージョン情報 | — |
 | `shortcuts` | `keys` `keyboard` `cheatsheet` `help` | キーボードショートカット一覧 | ○ |
 | `center-window` | `center` `recenter` | ウィンドウを中央へ | ○ |
+| `notifications` | `notification-history` `toasts` | 通知履歴（消えたトーストの一覧） | ○ |
 
 #### ネットワーク / クラウド
 

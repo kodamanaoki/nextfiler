@@ -23,6 +23,7 @@ pub struct ToastManager {
     dpi: u32,
     colors: ToastColors,
     active_toasts: Vec<HWND>,
+    history: NotificationHistory,
 }
 
 pub struct ToastOptions {
@@ -53,6 +54,7 @@ pub struct ToastColors {
 | `dpi` | `u32` | 現在の DPI。生成時に `GetDpiForWindow(parent)` から採り、以後は `WM_DPICHANGED` が `update_dpi` で差し替える |
 | `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
 | `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
+| `history` | `NotificationHistory` | 出した通知の控え（#1411）。§10 |
 
 ---
 
@@ -118,6 +120,7 @@ pub struct ToastColors {
 | `apply_theme(colors)` | テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から） |
 | `ToastColors::from_tokens(&ColorTokens)` | カラートークンからトースト配色を導出する |
 | `show(options)` | トーストを表示する |
+| `history()` | 出した通知の履歴を返す（#1411）。§10 |
 | `ToastOptions::info(msg)` | Info トーストのオプションを生成する |
 | `ToastOptions::success(msg)` | Success トーストのオプションを生成する |
 | `ToastOptions::warning(msg)` | Warning トーストのオプションを生成する |
@@ -165,6 +168,8 @@ pub struct ToastColors {
 | `presentation/text_draw.rs` | メッセージ描画（`draw_text_wide`）。空文字列を `DrawTextW` へ渡すとプロセスごと落ちるため、直接呼ばずここを通す（#1073） |
 | `presentation/glyph_icon.rs` | ハイコントラストの種別グリフ（`icon_font` + `DrawTextW`。1 文字の配列リテラルなので空になり得ず、`text_draw` は経由しない） |
 | `infrastructure/external_open.rs` | `click_uri` を既定のハンドラーで開く（`ShellExecuteW`） |
+| `components/notification_history.rs` | 出した通知の控え（#1411）。`show()` が積み、`NotificationHistory` が直近 50 件を保持する |
+| `dialogs/notification_history_dialog.rs` | 控えを一覧に出す読むだけのダイアログ（#1411） |
 
 ---
 
@@ -174,3 +179,56 @@ pub struct ToastColors {
 - `ToastManager` の `Drop`（メインウィンドウ終了時）では、`active_toasts` に残るハンドルを `IsWindow` で確認して `DestroyWindow` します（`ToastManager` 側からまとめて閉じるのはこの経路だけです）。
 - `GWLP_USERDATA` に格納した `Box<ToastState>` ポインタは `WM_DESTROY` 内で `Box::from_raw` により再構築・解放します。
 - カスタムウィンドウクラス `"NextFilerToast"` は `std::sync::Once` で一度だけ登録します。
+
+---
+
+## 10. 通知履歴（#1411）
+
+トーストは既定 3 秒で自動消去されるため、見逃した通知を後から確かめる手段がありませんでした。`ToastManager` は表示と同時に **種別・本文・発生時刻** の組を [`NotificationHistory`](../../../../src/presentation/components/notification_history.rs) へ控え、[通知履歴ダイアログ](../../../../src/presentation/dialogs/notification_history_dialog.rs)（メニューバー「ツール > 通知履歴」／コマンドパレット `notifications`）が新しい順に一覧へ出します。
+
+| 事項 | 決め |
+| --- | --- |
+| 保持件数 | 固定 50 件（`NOTIFICATION_HISTORY_CAPACITY`）。溢れたら最古から落とす |
+| 永続化 | しない（セッション内のみ）。プロセスを終えれば消える |
+| 記録点 | `ToastManager::show()` の先頭 1 か所 |
+| 既定キー | 持たない。`[keybindings]` で任意に割り当てられる |
+| 一覧からの操作 | 無い（読むだけ。履歴の消去も持たない） |
+
+### 記録点が 1 つで足りる理由
+
+トーストのウィンドウを作るのは `show()` の `CreateWindowExW` だけで、ウィンドウクラス `NextFilerToast` もこのモジュールに閉じています。約 50 か所ある呼び出し元はすべて `show()` を通るため、記録もそこ 1 か所で足ります。入口の数だけ記録を散らすと、次に足された呼び出し元が黙って履歴から漏れます。
+
+記録は **ウィンドウの生成可否より前** に行います。`CreateWindowExW` が失敗した通知こそ利用者は一度も見ていないので、成功したものだけ残すのは逆向きです。
+
+### 履歴に載らないもの
+
+**トーストとして出なかったものは履歴にも載りません。** 履歴は「消えたトーストの控え」であって、通知の全記録ではありません（Undo 対象外の操作まで含む永続的な操作ログは #1449 の担当）。載らないものは 2 種類あります。
+
+**(a) そもそもトーストを使わない経路。** `toast_manager` の状態に関わらず、常にモーダルです。
+
+| 経路 | 見せ方 | 履歴 |
+| --- | --- | --- |
+| `ErrorPresenter::notify`（`ErrorSeverity::Blocking`） | 常にモーダルダイアログ（§5 の severity 分岐） | 載らない |
+| `ErrorPresenter::show_error` / `show_error_with_default_title` | 常にモーダルダイアログ | 載らない |
+
+**(b) `toast_manager` の初期化前。** 親 `HWND` の確定後に初期化されるため、それより前の通知は `show()` を通りません。
+
+| 経路 | `toast_manager` 未設定時の振る舞い | 履歴 |
+| --- | --- | --- |
+| `ErrorPresenter::notify`（`Notice` / `Recoverable`） | モーダルダイアログへフォールバック | 載らない |
+| 更新通知（#803） | `log::info!` だけ残して返る | 載らない |
+| 設定フォールバック通知（#1290） | `log::warn!` だけ残して返る | 載らない |
+
+(b) は起動直後のごく短い窓で、実際の 2 件（#803 / #1290）はどちらも `AppMessage` として `ToastManager` の初期化後に届くため、通常はトースト＝履歴へ載ります。
+
+### 本文は記録時のロケールで凍る
+
+控えるのは解決済みの文字列で、メッセージキーと引数は持ちません（`ToastOptions` が受け取るのが `String` のため）。表示中のトーストが作成時の配色を凍結する（§4）のと同じ扱いで、ロケールを切り替えても既に積んだ行の言語は変わりません。次に出る通知から新しいロケールになります。
+
+### クリック先は控えない
+
+`ToastOptions::click_uri`（§5）は記録しません。更新通知（#803）はリリースページ、設定フォールバック通知（#1290）は退避先フォルダーをクリックで開きますが、**履歴からはそこへ行けません**——読めるのは本文だけです。
+
+### 時刻の書式
+
+`%Y/%m/%d %H:%M:%S`。アプリ全体の日時表示（更新日時の列・プロパティ・プレビュー）は `%Y/%m/%d %H:%M` で揃えてありますが、ここだけ **秒まで** 出します。同じ 1 分の中に複数のトーストが出るのは普通で、分までだと同時刻の行が並んで前後関係が読めなくなるためです。

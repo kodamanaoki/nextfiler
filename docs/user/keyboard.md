@@ -160,6 +160,7 @@ NextFiler はキーボードだけで操作できるように作られていま�
 | ごみ箱を空にする | `empty-recycle-bin` |
 | アドレスバーへフォーカス | `focus-address-bar` |
 | ウィンドウを画面の中央へ戻す | `center-window` |
+| 通知履歴を開く（消えたトーストを見返す） | `notifications` |
 | タグを付ける（数字キーで選ぶポップアップ） | `tag-items` |
 | タグをすべて外す | `clear-tags` |
 | ツリーをいま開いているフォルダーまで展開 | `tree-reveal-current` |

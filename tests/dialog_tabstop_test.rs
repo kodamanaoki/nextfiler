@@ -59,6 +59,28 @@ const BUTTON_ROW_MARKER: &str = "calc_right_aligned_buttons";
 /// それを呼んでいるファイルは自分で書く必要が無い。
 const BUTTON_ROW_DECLARATIONS: [&str; 2] = ["GroupMember::Button", "create_ok_cancel_buttons"];
 
+/// [`BUTTON_ROW_MARKER`] を使わず、x 座標を自前で計算してボタンを並べているダイアログ。
+///
+/// マーカーで拾えないので名指しで押さえる。**この一覧は「拾い漏らす側」へ倒れる**
+/// （新しく手組みの帯を作った人が足し忘れると無検査になる）ため、
+/// [`a_row_of_buttons_declares_which_ones_continue_the_group`] のほうで「マーカーで拾えた
+/// ファイル数」の下限も併せて見て、走査そのものが死んだ場合に気付けるようにしてある。
+///
+/// 幅の揃わない帯（`about_dialog` の「リポジトリを開く」＋「閉じる」）や、本体の帯とは別に
+/// 小さなボタンを横並びにするもの（`tag_manage_dialog`）がここに入る。
+const MANUAL_BUTTON_ROWS: [&str; 3] = [
+    "about_dialog.rs",
+    "registered_folder_dialog.rs",
+    "tag_manage_dialog.rs",
+];
+
+/// [`BUTTON_ROW_MARKER`] で帯と判定できるファイル数の下限（実測 25）。
+///
+/// 陽性対照。`only_in_comment` の行境界計算が壊れて全ファイルが「帯ではない」に倒れても、
+/// `offenders.is_empty()` だけでは緑のまま通ってしまう（#1411 でこの検査の拾う範囲を
+/// **狭める**変更を入れたので、次に触るときの安全網として置く）。
+const MIN_DETECTED_BUTTON_ROWS: usize = 20;
+
 /// `.class()` へ渡してよい値。ビルダーは**クラス名**で巡回対象かを決めるので、
 /// ここに無い形（変数渡しなど）が現れたら判断が効かなくなる。増やすときは
 /// `control_builder.rs` の `TAB_STOP_CLASSES` を一緒に見直すこと。
@@ -209,21 +231,49 @@ fn every_class_is_one_the_builder_can_judge() {
 /// 数え方は `calc_right_aligned_buttons` の**個数引数**——帯を右揃えに置く唯一の関数なので、
 /// 場所を名指しせずに「帯を作ったファイル」を拾える。
 ///
-/// この検査が届かないのは、この関数を使わずに x 座標を自前で計算する帯（`about_dialog` の
-/// ように幅が不揃いなもの）。そちらは `GroupMember::Button` を書いてあることを目視で確かめる。
+/// この関数を使わずに x 座標を自前で計算する帯（`about_dialog` のように幅が不揃いなもの）は
+/// マーカーで拾えないので、[`MANUAL_BUTTON_ROWS`] に名指しで並べて同じ宣言を要求する。
+///
+/// **文書としての言及は帯ではない**（#1411）。`BUTTON_W` の doc コメントはこの関数を
+/// 名指しして「幅を 2 か所に持つな」と書いてあるが、そこにも綴りが現れる。その位置では
+/// `button_count_arg` が個数を取り出せず `None`（= 1 個ではない）に倒れるため、
+/// **ボタンが 1 個しかないダイアログまで帯と誤認**していた。他の 2 つの検査と同じく
+/// [`only_in_comment`] を通す——落とすのはコメント中の綴りだけなので、実際の呼び出しは
+/// 従来どおり全部見る。
+///
+/// ただしこの除外で `about_dialog` は「帯を持つファイル」の集合から外れた。以前は
+/// **doc コメントの言及だけで偶然拾われていた**（`GroupMember::Button` を消せば赤になった）
+/// ので、名指しの一覧はその偶然を意図に置き換えたもの。走査そのものが死んだ場合に
+/// 気付けるよう、拾えたファイル数の下限（[`MIN_DETECTED_BUTTON_ROWS`]）も併せて見る。
 #[test]
 fn a_row_of_buttons_declares_which_ones_continue_the_group() {
     let mut offenders = Vec::new();
+    let mut detected = 0usize;
+    let mut seen_manual = Vec::new();
 
     for (name, text) in dialog_sources() {
         if name == "dialog_helper.rs" {
             continue; // 帯を組む関数そのもの（個数は呼び出し側が決める）
         }
         let production = production_part(&text).join("\n");
-        let has_row = production
-            .match_indices(BUTTON_ROW_MARKER)
-            .any(|(at, _)| button_count_arg(&production[at..]).is_none_or(|count| count != "1"));
-        if !has_row {
+        let has_marker_row = production.match_indices(BUTTON_ROW_MARKER).any(|(at, _)| {
+            let line_start = production[..at].rfind('\n').map_or(0, |n| n + 1);
+            let line_end = production[at..]
+                .find('\n')
+                .map_or(production.len(), |n| at + n);
+            if only_in_comment(&production[line_start..line_end], at - line_start) {
+                return false;
+            }
+            button_count_arg(&production[at..]).is_none_or(|count| count != "1")
+        });
+        if has_marker_row {
+            detected += 1;
+        }
+        let is_manual = MANUAL_BUTTON_ROWS.contains(&name.as_str());
+        if is_manual {
+            seen_manual.push(name.clone());
+        }
+        if !has_marker_row && !is_manual {
             continue;
         }
         if BUTTON_ROW_DECLARATIONS
@@ -240,6 +290,21 @@ fn a_row_of_buttons_declares_which_ones_continue_the_group() {
         "ボタンを 2 個以上並べているのに、2 個目以降の `.group_member(GroupMember::Button)` が \
          書かれていない（矢印キーで隣のボタンへ移れなくなる。#1697）:\n{}",
         offenders.join("\n")
+    );
+    // 名指しの一覧が実在のファイルを指していること。改名・移設で綴りが外れると、
+    // そのファイルは黙って無検査になる。
+    seen_manual.sort();
+    let mut expected: Vec<String> = MANUAL_BUTTON_ROWS.iter().map(|s| s.to_string()).collect();
+    expected.sort();
+    assert_eq!(
+        seen_manual, expected,
+        "`MANUAL_BUTTON_ROWS` が実在しないファイルを指している（改名・移設の取り残し）"
+    );
+    // 陽性対照。走査が壊れて全ファイルが「帯ではない」に倒れても上の assert は緑になる。
+    assert!(
+        detected >= MIN_DETECTED_BUTTON_ROWS,
+        "マーカーで帯と判定できたのが {detected} 件しかない（下限 {MIN_DETECTED_BUTTON_ROWS}）。\
+         走査が壊れて何も見ていない可能性がある"
     );
 }
 

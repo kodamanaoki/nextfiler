@@ -544,6 +544,9 @@ pub unsafe fn handle(
             AppMessage::ShowOpenWithMenu(request) => unsafe {
                 crate::presentation::windows::window_state::open_with_menu::open(hwnd, request);
             },
+            AppMessage::ShowNotificationHistory => unsafe {
+                open_notification_history(hwnd, state_ptr);
+            },
 
             // --- パンくず（#676）---
             AppMessage::BreadcrumbSegmentClicked { segment_index } => {
@@ -753,6 +756,45 @@ pub unsafe fn handle(
                 .with_duration(UPDATE_TOAST_DURATION_MS)
                 .with_click_uri(release.html_url),
         );
+    }
+
+    /// 通知履歴の一覧を開く（#1411）。
+    ///
+    /// **`WindowState` の借用をモーダルループへ持ち込まない**（#1725 と同じ規約）。
+    /// `run_modal_loop` は自分が消費しないメッセージを配送するので、開いている間に届いた
+    /// `AppMessage` が `GWLP_USERDATA` から別の `&mut WindowState` を作る。借用を 3 つの区間へ
+    /// 割るのは `popup_host` と同じ形で、ここでは
+    ///
+    /// 1. **開く前**——行と UI フォントを**値で**取り出す（借用はこのブロックで閉じる）。
+    /// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
+    /// 3. **閉じた後**——何も触らない（この画面は読むだけで、持ち帰る結果が無い）。
+    ///
+    /// ここが `hwnd` と生ポインタを受け取るのは、`&mut WindowState` を引数に取った時点で
+    /// **呼び出し元が握ったまま**になるため（#1725 の「関数の中を直しても閉じない」）。
+    ///
+    /// # Safety
+    ///
+    /// `state_ptr` は有効な `WindowState` を指すか null であること。
+    unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
+        use crate::presentation::dialogs::notification_history_dialog as history_dialog;
+
+        if state_ptr.is_null() {
+            return;
+        }
+        // 区間 1。`ui_font` は `Copy`、行は `String` の写しなので、どちらも `WindowState` を
+        // 借りていない値になる。
+        let (rows, ui_font) = {
+            let state = unsafe { &*state_ptr };
+            let rows = state
+                .ui
+                .toast_manager
+                .as_ref()
+                .map(|toast| history_dialog::rows_for(toast.history()))
+                .unwrap_or_default();
+            (rows, state.ui.theme_state.ui_font.unwrap_or_default())
+        };
+        // 区間 2。借用は 1 つも生きていない。
+        history_dialog::show(hwnd, rows, ui_font);
     }
 
     /// 設定ファイルを読めず全体が既定へ落ちたことを知らせる（#1290）。

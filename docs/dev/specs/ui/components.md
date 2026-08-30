@@ -30,6 +30,7 @@ UI コンポーネントの一覧です。多くは `src/presentation/components
 | DateTimeField（#996） | `components/date_time_field.rs` | [dialogs/properties.md](dialogs/properties.md) | 自前 `NextFilerDateTimeField` | `DateTimeFieldOperation` |
 
 - ウィンドウクラス名はクラス登録時に渡している実文字列で、すべて `NextFiler` 接頭辞に揃えてあります（#1662。綴りは `tests/product_name_test.rs` が機械で固定しています）。
+- **窓を持たないものはこの表に載せません。** `components/notification_history.rs`（#1411。`ToastManager` が抱える通知の控え）は `src/presentation/components/` 以下にありますが、描画も入力も担わない純データなので、下の所有関係の図にだけ現れます。
 - **トレイトを実装していても差し替えられるとは限りません。** `Box<dyn ...>` として保持しているのは ListView / TreeView / TabControl / AddressBar / Toolbar の 5 つだけです。BreadcrumbBar・StatusBar・DateTimeField は保持側が具象型なので、トレイトはインターフェースの宣言にとどまり、テスト用モックへ差し替える余地はありません（DriveBar は `ToolbarOperation::get_drive_bar` が `&dyn DriveBarOperation` として公開するため、Toolbar ごと差し替えれば届きます）。
 
 ---
@@ -62,6 +63,7 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         ├─ tree_view_state: TreeViewState
         │   └─ view: Box<dyn TreeViewOperation> → ItemListView（ツリーモード）
         ├─ toast_manager: ToastManager → NextFilerToast ×N
+        │   └─ history: NotificationHistory（#1411。出した通知の控え。窓は持たない）
         └─ panels: Vec<Box<dyn Panel>>（#483。AddressBarPanel / TreeViewPanel）
 ```
 

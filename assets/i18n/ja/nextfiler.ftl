@@ -174,6 +174,8 @@ menu-file-extract = 展開(&U)...
 menu-file-split = ファイルの分割(&S)...
 menu-file-join = ファイルの結合(&J)...
 menu-user-commands = ユーザーコマンド(&U)...
+# 通知履歴の一覧（#1411）。ツールメニューで空いているニーモニックは N。
+menu-notifications = 通知履歴(&N)...
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
 menu-settings-export = 設定を書き出す(&E)...
@@ -335,6 +337,7 @@ cmd-settings-open = 設定
 cmd-settings-export = 設定を書き出す
 cmd-settings-import = 設定を読み込む
 cmd-window-center = ウィンドウを中央へ
+cmd-notifications = 通知履歴
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧
 cmd-sftp-connect = SFTP 接続
@@ -1602,3 +1605,18 @@ transfer-report-summary = { $count } 件が運ばれませんでした。再試�
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
+
+# 通知履歴の一覧（#1411）。自動消去されたトーストをセッション内の直近 50 件まで見返す。
+notification-history-title = 通知履歴
+notification-history-col-time = 時刻
+notification-history-col-kind = 種別
+notification-history-col-message = 内容
+notification-history-summary = 直近の { $count } 件を新しい順に表示しています。
+# 0 件は件数ではなく専用の文言を出す。「まだ何も出ていない」と「壊れて出せていない」の
+# 区別が付かないため。
+notification-history-empty = 表示された通知はまだありません。
+# トーストの種別（`ToastKind`）。一覧の「種別」列に出る。
+notification-kind-info = 情報
+notification-kind-success = 成功
+notification-kind-warning = 警告
+notification-kind-error = エラー

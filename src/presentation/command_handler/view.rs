@@ -54,6 +54,20 @@ dispatch_commands! {
         }
     }
 
+    menu::IDM_TOOLS_NOTIFICATIONS => {
+        // 通知履歴（#1411、ツールメニュー / コマンドパレット）。
+        //
+        // **ここでは開かず投函する**（#1725 と同じ理由）。`dispatch_commands!` は
+        // `&mut WindowState` を各ハンドラーへ渡すので、この中でダイアログのモーダルループを
+        // 回すと、再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と
+        // 重なる。**行を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
+        // 投函すればコマンドの処理が終わってから開く＝そのときは借用が 1 つも生きていない。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowNotificationHistory,
+        );
+    }
+
     menu::IDM_HELP_ABOUT => {
         // バージョン情報（#1183、メニュー専用）。id 定義・メニューバー掲載・コマンド
         // レジストリ登録はあったのに、ここが無かったので押しても何も起きなかった。
