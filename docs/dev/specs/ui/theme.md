@@ -142,6 +142,7 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | 選択面の上の前景（`selection_text` / `selection_stroke`） | `COLOR_HIGHLIGHTTEXT`（枠も、自分が乗る面ではなくその面の文字色から採る） |
 | hover の枠（`hover_stroke`） | `COLOR_HOTLIGHT` |
 | hover の面（`list_hover_fill` / `subtle_fill_*`） | 地と同色（＝塗っても何も出ない） |
+| 交互行色の帯（`list_alternating_fill`, #1430） | 地と同色。そもそも `Theme::alternating_row_fill` が `None` を返して描かないが、塗る経路が残っても「何も出ない」側へ倒す |
 | 状態を示す 4 色（`system_fill_critical` / `success` / `caution` / `attention`） | 4 本とも `COLOR_HOTLIGHT`（＝色では分かれない） |
 
 `SystemFillColor*` の 4 本（WinUI の InfoBar / InfoBadge と同じ用途。ライト / ダークは対の実値を持つ）は、ハイコントラストでは同値へ潰してあります。「見える／見えない」の 2 値で組まれた配色に、4 種を塗り分ける中間色が無いためです。この 4 色に頼る表現は**色以外の軸**で区別を作る必要があり、トースト（#1108）は種別グリフの形で区別しています。
@@ -173,6 +174,7 @@ Fluent の自前パレットを捨ててシステム配色へ切り替える。�
 | 角丸（バックプレート・タブ上辺・DriveBar の島） | 半径 0 |
 | hover / pressed のバックプレート（ツールバー・パンくず・タブ・DriveBar・一覧の未選択行） | 塗らず、`hover_stroke` の 1px 枠で示す |
 | 選択行 / 選択タブ | 面は残す（`COLOR_HIGHLIGHT`）。前景は `selection_text` / `tab_selected_text_color` へ切り替える |
+| 交互行色（#1430、オプトイン） | 敷かない。設定でオンにしていても、色を明示的に書いてあっても同じ（`Theme::alternating_row_fill` が `None`）。淡い帯は行を追う手掛かりを増やさずコントラストだけを削る |
 | フォーカス枠 | `COLOR_WINDOWTEXT` の実線・半径 0 |
 | トーストの種別アクセントバー（#1108） | 描かない。同じ位置に種別グリフを `COLOR_WINDOWTEXT` で描き、色ではなく形で区別する |
 | メニュー項目のアイコン（#678） | 付けない。`MenuIconStyle::from_tokens` が `None` を返し、項目は文言・ID・動作を変えずに素の項目になる（#1110。理由は 2.5.5） |

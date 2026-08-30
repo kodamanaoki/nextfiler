@@ -1156,6 +1156,7 @@ settings-display-tree-view = Tree View
 settings-display-toolbar = Show the toolbar
 settings-display-status-bar = Show the status bar
 settings-display-dim-inactive-pane = Dim the inactive pane
+settings-display-alternating-rows = Shade every other row in the details view
 settings-display-new-tab-label = New tabs open at
 settings-display-new-tab-current = Current folder
 settings-display-new-tab-home = Home

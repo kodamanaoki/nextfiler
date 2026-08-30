@@ -1216,6 +1216,22 @@ pub struct ThemeConfig {
     /// `"auto"` でもシステム設定（`SPI_GETCLIENTAREAANIMATION`）とハイコントラストでは
     /// 自動的に止まる（同 §5.5.5）。
     pub animations: String,
+    /// 詳細（List）表示で 1 行おきに帯を敷くか（#1430）。**既定はオフ**（オプトイン）。
+    ///
+    /// 型が `Option<bool>` ではなく素の `bool` なのは、`skip_serializing_if` を持たない
+    /// このセクションでは**必ず書き出される**ため。オンからオフへ戻したときにキーごと消えて
+    /// 旧 `true` が生き残る事故（#1429 が `Some(false)` を明示的に書いて避けているもの）が、
+    /// 型の側で起こり得なくなる。
+    pub alternating_rows: bool,
+    /// 交互行色の帯をライトテーマで上書きする色（`"#RRGGBB"`）。`None` はトークンからの導出色。
+    ///
+    /// 色を文字列で持つのは [`AppConfig::file_colors`] と同じ理由——型で持つと綴り 1 つの
+    /// 誤りで `AppConfig` 全体のデシリアライズが失敗し、設定がまるごと既定へ戻る。読めない値は
+    /// **そのキーだけ**を捨てて導出色へ落ちる。
+    pub alternating_row_light: Option<String>,
+    /// 交互行色の帯をダークテーマで上書きする色（`"#RRGGBB"`）。形式は
+    /// [`alternating_row_light`](Self::alternating_row_light) と同じ。
+    pub alternating_row_dark: Option<String>,
 }
 
 /// 描画効果の手動制御（#1421）で「無効」を意味する唯一の綴り。
@@ -2920,6 +2936,72 @@ animations = "off"
         assert!(!theme.backdrop_allowed());
         assert!(!theme.animations_allowed());
         assert_eq!(theme.mode, "", "書いていないキーはそのフィールドだけが既定");
+    }
+
+    /// #1430: 交互行色だけを書いた設定ファイルが**実 `load()` 経路**を通り、他のキーを既定へ
+    /// 落とさない。色の上書きは書かなければ `None`（＝導出色）のまま。
+    #[test]
+    fn alternating_rows_survive_a_config_file_without_the_other_theme_keys() {
+        let toml_str = r##"
+version = 1
+language = "ja"
+
+[theme]
+alternating_rows = true
+alternating_row_light = "#F0F0F0"
+"##;
+        let value: toml::Value = toml::from_str(toml_str).expect("TOML として読めること");
+        let config: AppConfig = value.try_into().expect("AppConfig へ変換できること");
+
+        assert_eq!(
+            config.language,
+            Some("ja".to_string()),
+            "他のキーが既定へ落ちていない"
+        );
+        let theme = config.theme.expect("[theme] が読めること");
+        assert!(theme.alternating_rows);
+        assert_eq!(theme.alternating_row_light.as_deref(), Some("#F0F0F0"));
+        assert_eq!(theme.alternating_row_dark, None);
+        assert!(
+            theme.backdrop_allowed() && theme.animations_allowed(),
+            "描画効果は書いていないので自動判定のまま"
+        );
+    }
+
+    /// #1430: 既定はオフ。`[theme]` セクションごと無い設定ファイルでも読める。
+    #[test]
+    fn alternating_rows_default_to_off() {
+        assert!(!ThemeConfig::default().alternating_rows);
+        let config: AppConfig = toml::from_str("version = 1").expect("deserialize");
+        assert!(config.theme.is_none_or(|t| !t.alternating_rows));
+    }
+
+    /// #1430: TOML 往復で設定が保たれる（再起動後も効く）。
+    ///
+    /// `alternating_rows` は `Option<bool>` ではなく素の `bool` なので、**オフも必ず書き出される**
+    /// ——オンからオフへ戻したときにキーごと消えて旧 `true` が生き残る事故（#1429 が
+    /// `Some(false)` を明示的に書いて避けているもの）が型の側で起こり得ない。
+    #[test]
+    fn test_alternating_rows_toml_roundtrip() {
+        for on in [true, false] {
+            let config = AppConfig {
+                theme: Some(ThemeConfig {
+                    alternating_rows: on,
+                    alternating_row_dark: Some("#343434".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let toml_str = toml::to_string(&config).expect("serialize");
+            assert!(
+                toml_str.contains(&format!("alternating_rows = {on}")),
+                "オフでもキーが残ること: {toml_str}"
+            );
+            let parsed = roundtrip(config);
+            let theme = parsed.theme.expect("[theme] が残る");
+            assert_eq!(theme.alternating_rows, on);
+            assert_eq!(theme.alternating_row_dark.as_deref(), Some("#343434"));
+        }
     }
 
     #[test]

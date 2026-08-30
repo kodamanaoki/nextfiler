@@ -329,6 +329,15 @@ pub struct Theme {
     /// 実際に動くかはシステム設定とハイコントラストにも依るため、
     /// [`motion`](crate::presentation::motion) 側の写しと掛け合わせて決まる。
     animations_allowed: bool,
+    /// 利用者が `[theme] alternating_rows` で交互行色を求めているか（#1430）。
+    /// ハイコントラストとの掛け合わせは
+    /// [`alternating_row_fill`](Self::alternating_row_fill) が持つ。
+    alternating_rows: bool,
+    /// `[theme] alternating_row_light` / `_dark` の解釈済みの色（#1430）。読めない綴りは
+    /// **構築時に捨てて** `None` にする——描画のたびに解釈し直すと、可視行ごとに走る経路へ
+    /// 文字列処理が乗る。
+    alternating_light: Option<COLORREF>,
+    alternating_dark: Option<COLORREF>,
 }
 
 impl Theme {
@@ -339,6 +348,17 @@ impl Theme {
         let config = config.clone().unwrap_or_default();
         let (backdrop_allowed, animations_allowed) =
             (config.backdrop_allowed(), config.animations_allowed());
+        // 交互行色の上書き（#1430）はここで一度だけ解釈する。読めない綴りはそのキーだけを
+        // 捨てて導出色へ落ちる（`[file_colors]` と同じ規約）。
+        let parse = |text: &Option<String>| {
+            text.as_deref()
+                .and_then(color_tokens::parse_hex_rgb)
+                .map(color_tokens::to_colorref)
+        };
+        let (alternating_light, alternating_dark) = (
+            parse(&config.alternating_row_light),
+            parse(&config.alternating_row_dark),
+        );
         let mut theme = Self {
             mode: ThemeMode::from(config.mode.as_str()),
             font_family: config.font_family,
@@ -348,6 +368,9 @@ impl Theme {
             high_contrast: false,
             backdrop_allowed,
             animations_allowed,
+            alternating_rows: config.alternating_rows,
+            alternating_light,
+            alternating_dark,
         };
         theme.refresh_colors();
         theme
@@ -390,6 +413,34 @@ impl Theme {
     /// ここはその写しへ配る値（`LayoutController::apply_theme_all` が publish する）。
     pub fn animations_allowed(&self) -> bool {
         self.animations_allowed
+    }
+
+    /// 詳細（List）表示で 1 行おきに敷く帯の色（#1430）。`None` は**帯を描かない**。
+    ///
+    /// # 値を `Theme` が運ぶ理由
+    ///
+    /// ビューを作る [`ItemListView::new`] とテーマを当て直す `ItemListView::apply_theme` は
+    /// **どちらも `&Theme` を受け取る**。ここへ載せておけば、ビューの生成・テーマ再適用・設定
+    /// 変更（`AppMessage::SettingsChanged` が `Theme::new` を作り直す）のすべてが自動で覆われる。
+    /// 値を別経路で配ると、新しく作ったタブだけ設定が効かないまま残る（#1429 の
+    /// `PaneManager::apply_inactive_dim` が「新しく作ったビューは 0 で始まる」と断っているのと
+    /// 同じ穴で、そちらは配り直す口を別に要する）。
+    ///
+    /// **ハイコントラストでは常に `None`。** 「見える／見えない」の 2 値で組まれた配色へ淡い帯を
+    /// 足しても、行を追う手掛かりは増えずコントラストだけが落ちる（#905 / #865 / #1429 と同じ
+    /// 判断。`docs/dev/specs/ui/theme.md` §2.5.1）。
+    ///
+    /// [`ItemListView::new`]: crate::presentation::itemviews::item_list_view::ItemListView::new
+    pub fn alternating_row_fill(&self) -> Option<COLORREF> {
+        if !self.alternating_rows || self.high_contrast {
+            return None;
+        }
+        let overridden = if self.get_current_mode() == ThemeMode::Dark {
+            self.alternating_dark
+        } else {
+            self.alternating_light
+        };
+        Some(overridden.unwrap_or(self.colors.list_alternating_fill))
     }
 
     /// 現在の配色トークン。アプリ内の描画色はすべてここから導出する。
@@ -729,6 +780,7 @@ pub fn is_high_contrast() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::config::ThemeConfig;
 
     #[test]
     fn system_mode_resolves_from_the_os_setting() {
@@ -770,6 +822,160 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #1430 のテスト用に、OS の状態へ依存しない `Theme` を組む。
+    ///
+    /// `Theme::new` は `refresh_colors()` でシステムのハイコントラスト設定とダークモードを
+    /// 読む。判定そのものを測りたいので、読み終えた値をここで決め打ちへ置き換える。
+    fn alternating_theme(config: ThemeConfig, is_dark: bool, high_contrast: bool) -> Theme {
+        let mut theme = Theme::new(&Some(config));
+        theme.mode = if is_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        theme.high_contrast = high_contrast;
+        theme.colors = if high_contrast {
+            ColorTokens::high_contrast(SystemColors {
+                window: COLORREF(0x0000_0000),
+                window_text: COLORREF(0x00FF_FFFF),
+                highlight: COLORREF(0x00FF_FF00),
+                highlight_text: COLORREF(0x0000_0000),
+                gray_text: COLORREF(0x0080_8080),
+                hotlight: COLORREF(0x0000_FFFF),
+            })
+        } else {
+            ColorTokens::new(is_dark, AccentColors::DEFAULT)
+        };
+        theme
+    }
+
+    fn alternating_on() -> ThemeConfig {
+        ThemeConfig {
+            alternating_rows: true,
+            ..Default::default()
+        }
+    }
+
+    /// #1430: 既定はオフ。`[theme]` セクションごと無い config でも帯を敷かない。
+    #[test]
+    fn alternating_rows_are_off_until_asked_for() {
+        assert_eq!(Theme::new(&None).alternating_row_fill(), None);
+        assert_eq!(
+            alternating_theme(ThemeConfig::default(), false, false).alternating_row_fill(),
+            None
+        );
+    }
+
+    /// #1430: オンならトークンからの導出色。**ライトは地より暗く・ダークは地より明るく**なる。
+    ///
+    /// 方向まで測るのは、下地をレイヤー色ではなく地（`base`）へ取り違えると、ライトで
+    /// 「わずかに明るい」側の色が出てしまい、帯が消えるか逆向きになるため。
+    #[test]
+    fn the_derived_stripe_moves_away_from_the_list_background() {
+        for is_dark in [false, true] {
+            let theme = alternating_theme(alternating_on(), is_dark, false);
+            let fill = theme.alternating_row_fill().expect("オンなら色が出る");
+            assert_eq!(
+                fill,
+                theme.colors().list_alternating_fill,
+                "is_dark={is_dark}: 導出色が使われていない"
+            );
+
+            let luminance = |c: COLORREF| {
+                let (b, g, r) = ((c.0 >> 16) & 0xFF, (c.0 >> 8) & 0xFF, c.0 & 0xFF);
+                r + g + b
+            };
+            let ground = luminance(theme.colors().layer_fill_default);
+            let stripe = luminance(fill);
+            assert_ne!(stripe, ground, "is_dark={is_dark}: 地と同色で帯が見えない");
+            if is_dark {
+                assert!(stripe > ground, "ダークは地よりわずかに明るく: {fill:?}");
+            } else {
+                assert!(stripe < ground, "ライトは地よりわずかに暗く: {fill:?}");
+            }
+        }
+    }
+
+    /// #1430: ハイコントラストでは設定に関わらず敷かない（#905 / #865 / #1429 と同じ判断）。
+    /// 上書きの色を書いてあっても同じ——システムの想定外の色を混ぜない。
+    #[test]
+    fn high_contrast_never_stripes_even_when_a_color_is_pinned() {
+        let config = ThemeConfig {
+            alternating_rows: true,
+            alternating_row_light: Some("#123456".into()),
+            alternating_row_dark: Some("#654321".into()),
+            ..Default::default()
+        };
+        for is_dark in [false, true] {
+            assert_eq!(
+                alternating_theme(config.clone(), is_dark, true).alternating_row_fill(),
+                None,
+                "is_dark={is_dark}"
+            );
+        }
+    }
+
+    /// #1430: 上書きはテーマごとに効き、書いていない側は導出色のまま。
+    #[test]
+    fn the_override_applies_to_the_theme_it_was_written_for() {
+        let config = ThemeConfig {
+            alternating_rows: true,
+            alternating_row_light: Some("#123456".into()),
+            ..Default::default()
+        };
+        let light = alternating_theme(config.clone(), false, false);
+        assert_eq!(
+            light.alternating_row_fill(),
+            Some(color_tokens::to_colorref(0x123456))
+        );
+        let dark = alternating_theme(config, true, false);
+        assert_eq!(
+            dark.alternating_row_fill(),
+            Some(dark.colors().list_alternating_fill),
+            "ダーク側を書いていないので導出色のまま"
+        );
+    }
+
+    /// #1430: 読めない綴りは**そのキーだけ**を捨てて導出色へ落ちる。
+    ///
+    /// 色を型で持つと綴り 1 つの誤りで `AppConfig` 全体のデシリアライズが失敗し、設定が
+    /// まるごと既定へ戻る（`[file_colors]` と同じ理由）。落ち方は「帯が出ない」ではなく
+    /// 「既定の帯が出る」であること。
+    #[test]
+    fn an_unreadable_color_falls_back_to_the_derived_stripe() {
+        for spelling in ["", "#ABC", "#GGHHII", "123456789", "rebeccapurple"] {
+            let theme = alternating_theme(
+                ThemeConfig {
+                    alternating_rows: true,
+                    alternating_row_light: Some(spelling.into()),
+                    ..Default::default()
+                },
+                false,
+                false,
+            );
+            assert_eq!(
+                theme.alternating_row_fill(),
+                Some(theme.colors().list_alternating_fill),
+                "{spelling:?} で導出色へ落ちていない"
+            );
+        }
+    }
+
+    /// #1430: 色だけ書いてもオンにはならない（スイッチは `alternating_rows` の 1 本）。
+    #[test]
+    fn pinning_a_color_does_not_switch_the_feature_on() {
+        let theme = alternating_theme(
+            ThemeConfig {
+                alternating_row_light: Some("#123456".into()),
+                alternating_row_dark: Some("#654321".into()),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(theme.alternating_row_fill(), None);
     }
 
     #[test]

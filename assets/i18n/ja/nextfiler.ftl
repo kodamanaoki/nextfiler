@@ -1146,6 +1146,7 @@ settings-display-tree-view = ツリービュー表示
 settings-display-toolbar = ツールバーを表示する
 settings-display-status-bar = ステータスバーを表示する
 settings-display-dim-inactive-pane = 非アクティブペインを減光する
+settings-display-alternating-rows = 詳細表示で 1 行おきに背景色を変える
 settings-display-new-tab-label = 新規タブで開く場所
 settings-display-new-tab-current = 現在のフォルダー
 settings-display-new-tab-home = ホーム

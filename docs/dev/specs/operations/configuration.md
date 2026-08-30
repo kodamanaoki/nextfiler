@@ -25,7 +25,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `version` | `u32` | 設定スキーマのバージョン番号。欠如時は `0`（version 導入前）とみなす。詳細は [2.3](#23-スキーマバージョニング) |
 | `window` | `WindowConfig` | ウィンドウの位置・サイズ・ペイン／タブの状態。`Option` ではないが `[window]` セクションを省略してよい（欠けたキーは既定値。[2.2](#22-読み書きフロー) の「エラーハンドリング方針」） |
 | `language` | `Option<String>` | UI 言語コード（`"ja"` / `"en"`）。`None` ならシステムロケールから決定 |
-| `theme` | `Option<ThemeConfig>` | テーマ（配色モード）とフォント設定 |
+| `theme` | `Option<ThemeConfig>` | テーマ（配色モード）とフォント設定、描画効果（#1421）と交互行色（#1430） |
 | `history` | `Option<HistoryConfig>` | ナビゲーション履歴・アドレスバー入力履歴 |
 | `sharepoint` | `Option<SharePointConfig>` | SharePoint の OAuth クライアント情報 |
 | `onedrive` | `Option<OneDriveConfig>` | OneDrive の OAuth クライアント情報 |
@@ -102,6 +102,9 @@ TOML へ直接シリアライズ／デシリアライズされる。
 | `font_size` | `Option<i32>` | フォントサイズ（pt）。`None` ならタイプランプ既定（`TextStyle` ごとの px サイズ）。詳細は [テーマ仕様](../ui/theme.md) |
 | `backdrop` | `String` | 半透明のバックドロップ（Mica ＋ ポップアップメニューの Acrylic）を張るか。`"auto"`（既定）/ `"off"`。#1421 |
 | `animations` | `String` | アプリ内アニメーション（hover のフェード / タブのスピナー）を動かすか。`"auto"`（既定）/ `"off"`。#1421 |
+| `alternating_rows` | `bool` | 詳細（List）表示で 1 行おきに帯を敷くか。既定 `false`（オプトイン）。詳細は [1.24](#124-交互行色alternating_rows) |
+| `alternating_row_light` | `Option<String>` | 帯の色をライトテーマで上書きする（`"#RRGGBB"`）。`None` はトークンからの導出色 |
+| `alternating_row_dark` | `Option<String>` | 帯の色をダークテーマで上書きする。形式は `alternating_row_light` と同じ |
 
 `backdrop` / `animations` は **`"off"`（大小文字は無視）だけが無効**で、空文字・`"auto"`・未知の
 綴りはすべて自動判定へ倒す（`mode` と同じ規約）。`"auto"` でもハイコントラスト・非対応 OS・
@@ -1491,6 +1494,65 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 `src/presentation/windows/window_state/open_with_menu.rs`（2 件以上のときの選択メニュー、#1919）・
 `src/presentation/dialogs/settings_dialog/category/panel_open.rs`（設定 UI）・
 `src/presentation/dialogs/launch_rule_edit_dialog.rs`（振り分け 1 件の編集。ビューアーと共有）。
+
+### 1.24 交互行色（alternating_rows）
+
+詳細（List）表示で **1 行おきに薄い帯を敷き**、横に長い行を目で追いやすくする（#1430）。
+`[theme]` セクションのキーで、セクションごと無い設定ファイルは既定（敷かない）として扱う。
+
+| フィールド | 型 | 意味 |
+| --- | --- | --- |
+| `alternating_rows` | `bool` | 帯を敷くか。未設定は**無効**（オプトイン） |
+| `alternating_row_light` | `Option<String>` | ライトテーマでの帯の色（`"#RRGGBB"`）。未設定はトークンからの導出色 |
+| `alternating_row_dark` | `Option<String>` | ダークテーマでの帯の色。形式は同上 |
+
+```toml
+[theme]
+alternating_rows = true
+alternating_row_light = "#F0F0F0"
+alternating_row_dark  = "#353535"
+```
+
+- **既定はオフ。** 現行の見た目を変えずに済むオプトインにしてある（#1429 と同じ判断）。
+  ON/OFF は設定ダイアログの「表示」にチェックボックスがあり、色の微調整は `config.toml` を
+  直接編集する（`file_colors` の色上書き・`[panes] inactive_opacity` と同じ扱い）。
+- **適用は詳細（List）表示だけ。** グリッドはセルが格子に並ぶので「1 行おき」に対応する単位が
+  無く、ツリーは階層をインデントで読ませる場所なので、1 行おきの帯は親子関係と無関係な縞を
+  重ねるだけになる（File Pilot も list / column view に限り grid view を外している）。
+- **ハイコントラスト表示中は、この設定に関わらず敷かない**（#905 / #865 / #1429 と同じ判断）。
+  色の上書きを書いてあっても同じ——システムの想定外の色を混ぜない。
+- 色を書かなければ `ColorTokens::list_alternating_fill`（コンテンツレイヤーへ
+  `SubtleFillColorSecondary` を 1 枚重ねた色）を使う。**ライトはわずかに暗く・ダークはわずかに
+  明るく**なり、既定アクセントで `#F0F0F0`（地 `#F9F9F9`）/ `#353535`（地 `#282828`）。
+  アクセントには追随しない（帯は無彩色の薄膜で、アクセントの淡色を使う選択・hover とは別系統）。
+  帯は hover より弱い——ただし**無彩色のアクセントではライトの hover が白へ潰れて逆転する**。
+  詳細と実測値は [ListView 仕様の「描画」](../ui/listview.md#9-描画)。
+- 色は文字列で持ち、**読めない綴りはそのキーだけを捨てて**導出色へ落ちる（`file_colors` と
+  同じ理由——型で持つと値 1 つの誤りで `AppConfig` 全体のデシリアライズが失敗し、
+  `ConfigRepository::load` が設定をまるごと既定へ戻す）。
+- `alternating_rows` が `Option<bool>` ではなく素の `bool` なのは、`skip_serializing_if` を
+  持たないこのセクションでは**必ず書き出される**ため。オンからオフへ戻したときにキーごと
+  消えて旧 `true` が生き残る事故（#1429 が `Some(false)` を明示的に書いて避けているもの）が、
+  型の側で起こり得なくなる。
+- **`[theme]` は 3 つのパネルが書く唯一のセクション**（テーマ＝モードと描画効果／フォント＝
+  `font_family` と `font_size`／表示＝交互行色）。3 つとも既存の値を読んでから自分のキーだけを
+  差し替える（clone-modify-write）ので、保存順に関わらず値は失われない。**次にここを触る人は
+  この 3 つを数え直すこと**——安全性の根拠が列挙である以上、列挙が 1 つ欠ければ主張は未検証に
+  なる。パネルは全カテゴリぶんが `on_create` で作られ、表示していないパネルも OK で
+  `write_to_config` が走る。
+- 反映は値を [`Theme`] が運ぶことで済む。ビューを作る `ItemListView::new` とテーマを当て直す
+  `ItemListView::apply_theme` が**どちらも `&Theme` を受け取る**ため、ビューの生成・テーマ
+  再適用・設定変更（`Theme` ごと作り直される）・ハイコントラスト切替がすべて自動で覆われる。
+  値を別経路で配ると、新しく作ったタブだけ設定が効かないまま残る。
+- 重なりの優先順位（選択・hover・カーソル行との関係）は
+  [ListView 仕様の「描画」](../ui/listview.md#9-描画)。
+
+実装: `src/domain/config.rs`（`ThemeConfig` の 3 キー）・
+`src/presentation/theme/color_tokens.rs`（`list_alternating_fill` の導出）・
+`src/presentation/theme.rs`（`Theme::alternating_row_fill` — オフ / ハイコントラスト / 上書きの
+掛け合わせ）・`src/presentation/itemviews/item_list_view/renderer.rs`（帯の描画と当たり判定）。
+
+[`Theme`]: ../ui/theme.md
 
 ## 2. 永続化フォーマット
 

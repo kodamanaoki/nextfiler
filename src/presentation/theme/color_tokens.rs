@@ -34,8 +34,24 @@ const fn composite_rgb(argb: u32, base_rgb: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+/// 設定ファイルに書かれた `"#RRGGBB"` / `"RRGGBB"` を 0xRRGGBB へ解釈する。読めなければ `None`。
+///
+/// **設定由来の色を受ける口はここ 1 か所にする。** 拡張子別の色分け（#865）と交互行色（#1430）が
+/// 同じ綴りを受け付けるのは利用者から見て当然だが、解釈器を各所に置くと受け付ける形が少しずつ
+/// ずれていく（`effect_allowed` の綴りを 1 か所に閉じているのと同じ理由）。
+///
+/// 色を `u32` の文字列として持ち、読めない 1 行だけを捨てるのは、型で持つと値 1 つの誤りで
+/// `AppConfig` 全体のデシリアライズが失敗して**設定がまるごと既定へ戻る**ため。
+pub fn parse_hex_rgb(text: &str) -> Option<u32> {
+    let body = text.trim().trim_start_matches('#');
+    if body.len() != 6 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(body, 16).ok()
+}
+
 /// 0xRRGGBB を `COLORREF`（0x00BBGGRR）へ変換する。
-const fn to_colorref(rgb: u32) -> COLORREF {
+pub const fn to_colorref(rgb: u32) -> COLORREF {
     let r = (rgb >> 16) & 0xFF;
     let g = (rgb >> 8) & 0xFF;
     let b = rgb & 0xFF;
@@ -328,6 +344,18 @@ pub struct ColorTokens {
     pub selection_stroke: COLORREF,
     /// リスト hover 行の背景。ライトはアクセント淡色（≈#E5F3FF）/ ダーク #4D4D4D（Explorer 実測）。
     pub list_hover_fill: COLORREF,
+    /// 交互行色（#1430）で 1 行おきに敷く帯の色。詳細表示のオプトイン設定でのみ使う。
+    ///
+    /// コンテンツレイヤー（[`layer_fill_default`](Self::layer_fill_default)）へ
+    /// `SubtleFillColorSecondary` を 1 枚重ねた色で、**ライトはわずかに暗く・ダークはわずかに
+    /// 明るく**なる（同じトークンがライトでは黒・ダークでは白の薄膜だから、方向は自動で反転する）。
+    /// 下地をレイヤー色にするのは [`control_stroke_on_layer`](Self::control_stroke_on_layer) と
+    /// 同じ理由——地（base）へ合成した [`subtle_fill_secondary`](Self::subtle_fill_secondary) は
+    /// 一覧の面の上では色が合わない。
+    ///
+    /// hover（[`list_hover_fill`](Self::list_hover_fill)）より必ず弱い。帯は「行の位置を追う
+    /// 補助線」で、hover と選択はその上に載る状態表示だから、逆転すると状態が読めなくなる。
+    pub list_alternating_fill: COLORREF,
     /// キーボードフォーカス行（カレント行）の 1px 実線枠。ライト黒 / ダーク #C3C3C3（Explorer 実測）。
     pub focus_stroke: COLORREF,
     /// hover を**枠**で示すときの線色（#905）。ハイコントラストでは hover の淡色バックプレートを
@@ -531,6 +559,8 @@ impl ColorTokens {
             } else {
                 accent_wash(accent.accent, LIST_HOVER_WASH_ALPHA)
             }),
+            // 交互行色（#1430）。ツリー選択と同じく一覧の面の上に載るので、下地はレイヤー色。
+            list_alternating_fill: composite(subtle_secondary, layer_rgb),
             focus_stroke,
             // hover は淡色バックプレートで示すので枠線は使わない。ハイコントラストで初めて
             // 意味を持つトークンなので、ここではフォーカス枠と同値の無害な値を入れておく。
@@ -595,6 +625,9 @@ impl ColorTokens {
             // 選択面の上に引く枠なので、面ではなく面の文字色から見分けが付く色を採る。
             selection_stroke: sys.highlight_text,
             list_hover_fill: sys.window,
+            // 交互行色（#1430）はハイコントラストでは描かない（`Theme::alternating_row_fill` が
+            // `None` を返す）。ここは hover の面と同じく地と同色＝塗っても何も出ない値を置く。
+            list_alternating_fill: sys.window,
             focus_stroke: sys.window_text,
             hover_stroke: sys.hotlight,
             tree_selection_fill: sys.highlight,
@@ -860,7 +893,7 @@ mod tests {
             sys.gray_text,
             sys.hotlight,
         ];
-        let tokens: [(&str, COLORREF); 25] = [
+        let tokens: [(&str, COLORREF); 26] = [
             ("solid_background_base", t.solid_background_base),
             ("layer_fill_default", t.layer_fill_default),
             ("text_primary", t.text_primary),
@@ -886,6 +919,7 @@ mod tests {
             ),
             ("selection_stroke", t.selection_stroke),
             ("list_hover_fill", t.list_hover_fill),
+            ("list_alternating_fill", t.list_alternating_fill),
             ("focus_stroke", t.focus_stroke),
             ("hover_stroke", t.hover_stroke),
             ("tree_selection_fill", t.tree_selection_fill),
@@ -916,12 +950,119 @@ mod tests {
         assert_ne!(t.selection_stroke, t.selection_fill);
     }
 
+    /// #1430: 交互行色の帯の実値。**`config.toml.example` が上書きの例として挙げる色でもある**
+    /// ので、導出を変えたらそちらのコメントも直す（`[file_colors]` の既定色と同じ縛り方）。
+    ///
+    /// アクセントに依らない（帯は無彩色の薄膜で、アクセントの淡色を使う選択・hover とは別系統）。
+    #[test]
+    fn the_alternating_fill_stays_at_its_documented_values() {
+        assert_eq!(
+            ColorTokens::new(false, AccentColors::DEFAULT).list_alternating_fill,
+            to_colorref(0xF0F0F0),
+            "ライト: 地 #F9F9F9 からわずかに暗い側へ"
+        );
+        assert_eq!(
+            ColorTokens::new(true, AccentColors::DEFAULT).list_alternating_fill,
+            to_colorref(0x353535),
+            "ダーク: 地 #282828 からわずかに明るい側へ"
+        );
+        // アクセントを変えても帯は動かない。
+        let other = AccentColors {
+            accent: 0xD13438,
+            ..AccentColors::DEFAULT
+        };
+        for is_dark in [false, true] {
+            assert_eq!(
+                ColorTokens::new(is_dark, other).list_alternating_fill,
+                ColorTokens::new(is_dark, AccentColors::DEFAULT).list_alternating_fill,
+                "is_dark={is_dark}: 帯がアクセントに追随している"
+            );
+        }
+    }
+
+    /// #1430: 帯は hover より弱い——**アクセントが実際に色味を持つ限りは**。
+    ///
+    /// 帯は「行の位置を追う地」なので、状態表示である hover より強いと状態が読めなくなる。
+    /// ただしライトの hover は `accent_wash` 由来で、**無彩色のアクセントでは白へ潰れる**
+    /// （正規化で V=100% にすると `#FFFFFF` になり、そこから 10% 薄めても白のまま）。実測の
+    /// 地からの距離（|ΔR|+|ΔG|+|ΔB|）:
+    ///
+    /// | アクセント | ライト hover | ライト帯 | ダーク hover | ダーク帯 |
+    /// | --- | ---: | ---: | ---: | ---: |
+    /// | 既定 `#0078D4` | 31 | 27 | 111 | 39 |
+    /// | 赤 `#D13438` | 33 | 27 | 111 | 39 |
+    /// | 灰 `#808080` | **18** | 27 | 111 | 39 |
+    ///
+    /// 灰では大小が逆転する。これは帯の問題ではなく、**無彩色アクセントではライトの hover
+    /// 自体がほぼ見えない**という #1430 以前からの `accent_wash` の穴で、帯を敷かなくても
+    /// hover は地と 18 しか違わない。帯をアクセントへ追随させて解くと
+    /// [`the_alternating_fill_stays_at_its_documented_values`] が固定している「帯は無彩色の
+    /// 薄膜」という性質を壊すので、ここでは**退化する側も含めて実測を固定するに留める**。
+    /// 逆転が解消するとしたら `accent_wash` を直したときで、そのときこのテストが気付かせる。
+    #[test]
+    fn the_stripe_stays_weaker_than_the_hover_fill_for_a_tinted_accent() {
+        let distance = |c: COLORREF, ground: COLORREF| {
+            let ch = |v: u32, shift: u32| ((v >> shift) & 0xFF) as i32;
+            (0..3)
+                .map(|i| (ch(c.0, i * 8) - ch(ground.0, i * 8)).abs())
+                .sum::<i32>()
+        };
+        let measure = |accent_rgb: u32, is_dark: bool| {
+            let accent = AccentColors {
+                accent: accent_rgb,
+                ..AccentColors::DEFAULT
+            };
+            let t = ColorTokens::new(is_dark, accent);
+            (
+                distance(t.list_hover_fill, t.layer_fill_default),
+                distance(t.list_alternating_fill, t.layer_fill_default),
+            )
+        };
+
+        for (name, accent) in [("既定", 0x0078D4), ("赤", 0xD13438)] {
+            for is_dark in [false, true] {
+                let (hover, stripe) = measure(accent, is_dark);
+                assert!(
+                    stripe < hover,
+                    "{name} / is_dark={is_dark}: 帯 {stripe} が hover {hover} より強い"
+                );
+            }
+        }
+
+        // 無彩色アクセントのライトだけは逆転する（hover が白へ潰れるため）。値ごと固定して
+        // おき、`accent_wash` を直したときに気付けるようにする。
+        assert_eq!(measure(0x808080, false), (18, 27), "灰アクセント / ライト");
+        assert_eq!(measure(0xFFFFFF, false), (18, 27), "白アクセント / ライト");
+        // ダークの hover はアクセントに依存しない固定値なので、どのアクセントでも逆転しない。
+        assert_eq!(measure(0x808080, true), (111, 39), "灰アクセント / ダーク");
+    }
+
+    /// 設定から色を受ける口（#865 の `[file_colors]` と #1430 の交互行色が共有）の綴りの
+    /// 受け付け方。**読めない値は `None` を返して呼び出し側がそのキーだけを捨てる**のが前提で、
+    /// ここが甘くなると誤った色が既定を置き換える。
+    #[test]
+    fn hex_parsing_accepts_both_spellings_and_rejects_garbage() {
+        assert_eq!(parse_hex_rgb("#A1B2C3"), Some(0xA1B2C3));
+        assert_eq!(parse_hex_rgb("a1b2c3"), Some(0xA1B2C3));
+        assert_eq!(parse_hex_rgb("  #A1B2C3 "), Some(0xA1B2C3));
+        assert_eq!(parse_hex_rgb("#ABC"), None);
+        assert_eq!(parse_hex_rgb("#A1B2C3D4"), None);
+        assert_eq!(parse_hex_rgb("#GGHHII"), None);
+        assert_eq!(parse_hex_rgb(""), None);
+        // COLORREF は 0x00BBGGRR。R と B を取り違えると赤と青が入れ替わる。
+        assert_eq!(to_colorref(0xFF0000), COLORREF(0x0000_00FF));
+        assert_eq!(to_colorref(0x0000FF), COLORREF(0x00FF_0000));
+    }
+
     #[test]
     fn high_contrast_flattens_the_hover_backplate_into_the_ground() {
         // hover は枠で示すため、面は地へ潰しておく（塗ってしまう描画箇所が残っていても
         // 「装飾が出ない」側へ倒れる）。
         let t = ColorTokens::high_contrast(hc_black());
         assert_eq!(t.list_hover_fill, t.layer_fill_default);
+        // 交互行色（#1430）も同じ扱い。`Theme::alternating_row_fill` が `None` を返すので
+        // そもそも描かないが、万一塗る経路が残っても地と同色で「何も出ない」側へ倒れる。
+        assert_eq!(t.list_alternating_fill, t.layer_fill_default);
         assert_eq!(t.subtle_fill_secondary, t.solid_background_base);
         assert_eq!(t.subtle_fill_tertiary, t.solid_background_base);
     }
