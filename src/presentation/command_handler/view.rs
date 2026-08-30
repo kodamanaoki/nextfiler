@@ -55,23 +55,17 @@ dispatch_commands! {
     }
 
     menu::IDM_TOOLS_NOTIFICATIONS => {
-        // 通知履歴（#1411、ツールメニュー / コマンドパレット）。控えは `ToastManager` が
-        // 持つ。未初期化（親 HWND 確定前）なら 0 行で開く——その状態ではトーストが 1 件も
-        // 出ていないので中身は同じだが、**押しても何も開かない**状態を作らないため
-        // （id 定義・掲載・登録が揃っていてハンドラーだけ無反応だった #1183 と同じ形になる）。
+        // 通知履歴（#1411、ツールメニュー / コマンドパレット）。
         //
-        // 行はここで組んで**所有値**を渡す。`&NotificationHistory` のまま渡すと、その借用が
-        // モーダルループの中まで生き、ループ中に届く通知が同じ `VecDeque` を押す
-        // （`rows_for` の doc を参照）。
-        use crate::presentation::dialogs::notification_history_dialog as history_dialog;
-        let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
-        let rows = state
-            .ui
-            .toast_manager
-            .as_ref()
-            .map(|toast| history_dialog::rows_for(toast.history()))
-            .unwrap_or_default();
-        history_dialog::show(window, rows, ui_font);
+        // **ここでは開かず投函する**（#1725 と同じ理由）。`dispatch_commands!` は
+        // `&mut WindowState` を各ハンドラーへ渡すので、この中でダイアログのモーダルループを
+        // 回すと、再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と
+        // 重なる。**行を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
+        // 投函すればコマンドの処理が終わってから開く＝そのときは借用が 1 つも生きていない。
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::ShowNotificationHistory,
+        );
     }
 
     menu::IDM_HELP_ABOUT => {
