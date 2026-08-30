@@ -201,19 +201,14 @@ pub enum AppMessage {
     /// `GWLP_USERDATA` から作る `&mut WindowState` と重なる。投函すればコマンドの処理が
     /// 終わってから開くので、そのときは借用が 1 つも生きていない。
     ShowPopupMenu(PopupMenuKind),
-    /// コマンド（`WM_COMMAND`）から要求された通知履歴の一覧を開く（#1411）。
+    /// `WindowState` を借用している最中に要求されたモーダルダイアログを開く（#1940）。
     ///
     /// [`ShowPopupMenu`](Self::ShowPopupMenu) と**同じ理由**で投函する。ダイアログの
     /// `run_modal_loop` もポップアップと同じく自分が消費しないメッセージを配送するので、
-    /// `dispatch_commands!` が渡す `&mut WindowState` を握ったまま開くと、再入した
-    /// `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と重なる。一覧に出す行を
-    /// 値へ写しても**外側の可変参照は生きたまま**なので、写しでは閉じない。
-    ///
-    /// 行はここに載せず、受け取ってから組む——投函から配送までの間に出たトーストも含めた
-    /// 最新の状態で開くほうが「いま見返す」という用途に合う（候補を活性化の瞬間に確定させる
-    /// [`ShowOpenWithMenu`](Self::ShowOpenWithMenu) とはそこが逆で、こちらは開くまでに
-    /// 増えても困らない）。
-    ShowNotificationHistory,
+    /// `dispatch_commands!` やコントローラーが持つ `&mut WindowState` を握ったまま開くと、
+    /// 再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と重なる。
+    /// **中身を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
+    ShowModalDialog(ModalDialogKind),
     /// 同じ名前に複数の「開くアプリ」を割り当てた行に一致したので、どれで開くか選ばせる
     /// （#1919）。`X` / Enter / ダブルクリックと `V` の両方から届く。
     ///
@@ -336,6 +331,96 @@ pub enum PopupMenuKind {
     UserCommandLauncher,
     /// タグのクイック付与（#1410）。数字キー付きのタグ一覧。
     TagQuickAssign,
+}
+
+/// [`AppMessage::ShowModalDialog`] で開けるモーダルダイアログ（#1940）。
+///
+/// **`WindowState` から取り直せるものはここに載せない。** 載せるのは「押した時点で決まった
+/// 対象」だけ——選択やツリーのノードは開くまでに変わりうるので、値で連れていかないと別の
+/// ものへ効いてしまう。逆に一覧の中身（通知履歴・登録済みサイト）は開くときの最新でよい
+/// （[`AppMessage::ShowNotificationHistory`] 時代からの判断。`ShowOpenWithMenu` が候補を
+/// 活性化の瞬間に確定させるのとはそこが逆）。
+///
+/// [`AppMessage::ShowNotificationHistory`]: AppMessage::ShowModalDialog
+pub enum ModalDialogKind {
+    /// 設定（#670 ほか）。
+    Settings,
+    /// キーボードショートカット一覧（#906）。
+    ShortcutHelp,
+    /// バージョン情報（#1183）。
+    About,
+    /// 通知履歴の一覧（#1411）。
+    NotificationHistory,
+    /// タグの管理（作成・改名・色変更・削除, #1317）。
+    TagManage,
+    /// 移動先（Goto）ダイアログ（#878）。入力後の接続確認・逆解決まで受信側が続ける。
+    GoTo,
+    /// SMB 接続（`\\server\share`）。`server` / `share` はアドレスバー・移動先ダイアログから
+    /// 自動接続に失敗して落ちてきたときの初期値で、メニュー起動時は `None`。
+    ///
+    /// `navigate_to` が `Some` なら、接続できた後にそのパスへ移動する（Enter / 移動先ダイアログ
+    /// から来た経路。メニュー起動は接続先そのものへ移動するので `None`）。
+    SmbConnect {
+        server: Option<String>,
+        share: Option<String>,
+        navigate_to: Option<String>,
+    },
+    /// SMB の接続一覧。
+    SmbConnections,
+    /// SFTP 接続（#539）。`initial_*` はアドレスバーからのフォールバック起動の初期値。
+    SftpConnect {
+        host: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+    },
+    /// FTP / FTPS 接続（#871）。
+    FtpConnect {
+        host: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+        secure: Option<bool>,
+    },
+    /// WebDAV 接続（#870）。
+    WebDavConnect {
+        host: Option<String>,
+        port: Option<u16>,
+        path: Option<String>,
+        user: Option<String>,
+        secure: Option<bool>,
+    },
+    /// S3 / S3 互換ストレージ接続（#407）。
+    S3Connect {
+        host: Option<String>,
+        port: Option<u16>,
+        path: Option<String>,
+        access_key_id: Option<String>,
+        secure: Option<bool>,
+    },
+    /// 接続管理（#1329）。
+    ConnectionsManage,
+    /// クラウドの登録先管理。
+    CloudManage,
+    /// SharePoint のサイト URL 入力（登録済みサイトが 0 件のときのツリー展開）。
+    /// `node` は展開しようとしたツリーノード——取り消しならここを折り畳んで未ロードへ戻す。
+    SharepointSite {
+        node: crate::presentation::windows::window_state::tree_view_state::NodeHandle,
+    },
+    /// 転送結果の一覧（#1904）。選ばれた出所を再試行へ回すため、投入時の情報ごと連れていく。
+    TransferReport {
+        pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,
+        report: Box<crate::application::job_manager::TransferReport>,
+    },
+    /// 属性変更（#1620）。対象は押した時点の選択で確定させる。
+    AttributeChange {
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        items: Vec<crate::domain::FileItem>,
+    },
+    /// 日時変更（#1465）。`focused` はダイアログの初期値を引く行。
+    TimestampChange {
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        items: Vec<crate::domain::FileItem>,
+        focused: Option<crate::domain::FileItem>,
+    },
 }
 
 /// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。

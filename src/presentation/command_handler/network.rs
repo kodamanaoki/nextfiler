@@ -9,6 +9,9 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
 use crate::presentation::error_notification::ErrorPresenter;
+use crate::presentation::windows::main_window::app_message::{
+    AppMessage, ModalDialogKind, post_app_message,
+};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{FsInvalidation, FsInvalidationController};
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
@@ -24,19 +27,48 @@ dispatch_commands! {
     /// `WM_INITMENUPOPUP`）、両方の id を持つ。
     NetworkHandler(window, state, id_val);
 
-    menu::IDM_NET_SMB_CONNECT => { Self::handle_smb_connect(window, state); }
-    menu::IDM_NET_SMB_CONNECTIONS => { Self::handle_smb_connections(window, state); }
+    // 接続ダイアログはどれも投函してから開く（#1940）。この腕は `&mut WindowState` を
+    // 握っている最中で、`run_modal_loop` はその借用と重なる。
+    menu::IDM_NET_SMB_CONNECT => {
+        Self::post_modal(window, ModalDialogKind::SmbConnect {
+            server: None,
+            share: None,
+            navigate_to: None,
+        });
+    }
+    menu::IDM_NET_SMB_CONNECTIONS => { Self::post_modal(window, ModalDialogKind::SmbConnections); }
     menu::IDM_NET_SFTP_CONNECT => {
-        Self::handle_sftp_connect(window, state, None, None, None);
+        Self::post_modal(window, ModalDialogKind::SftpConnect {
+            host: None,
+            port: None,
+            user: None,
+        });
     }
     menu::IDM_NET_FTP_CONNECT => {
-        Self::handle_ftp_connect(window, state, None, None, None, None);
+        Self::post_modal(window, ModalDialogKind::FtpConnect {
+            host: None,
+            port: None,
+            user: None,
+            secure: None,
+        });
     }
     menu::IDM_NET_WEBDAV_CONNECT => {
-        Self::handle_webdav_connect(window, state, None, None, None, None, None);
+        Self::post_modal(window, ModalDialogKind::WebDavConnect {
+            host: None,
+            port: None,
+            path: None,
+            user: None,
+            secure: None,
+        });
     }
     menu::IDM_NET_S3_CONNECT => {
-        Self::handle_s3_connect(window, state, None, None, None, None, None);
+        Self::post_modal(window, ModalDialogKind::S3Connect {
+            host: None,
+            port: None,
+            path: None,
+            access_key_id: None,
+            secure: None,
+        });
     }
 
     menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
@@ -50,8 +82,8 @@ dispatch_commands! {
     menu::IDM_NET_BOX_LOGIN => { Self::handle_box_login(window, state); }
     menu::IDM_NET_BOX_LOGOUT => { Self::handle_box_logout(window, state); }
 
-    menu::IDM_CLOUD_MANAGE => { Self::handle_cloud_manage(window, state); }
-    menu::IDM_NET_CONNECTIONS => { Self::handle_connections_manage(window, state); }
+    menu::IDM_CLOUD_MANAGE => { Self::post_modal(window, ModalDialogKind::CloudManage); }
+    menu::IDM_NET_CONNECTIONS => { Self::post_modal(window, ModalDialogKind::ConnectionsManage); }
 }
 
 impl NetworkHandler {
@@ -148,11 +180,50 @@ impl NetworkHandler {
         }
     }
 
-    fn handle_smb_connect(window: HWND, state: &mut WindowState) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(result) = SmbConnectDialog::show(window, h_font, None, None) else {
+    /// モーダルダイアログの要求を投函する（#1940）。
+    ///
+    /// `dispatch_commands!` の腕も各 `handle_*` も `&mut WindowState` を握っているので、
+    /// そこで開いてはいけない。投函すれば処理が終わってから開く＝そのときは借用が 1 つも
+    /// 生きていない。
+    pub(crate) fn post_modal(window: HWND, kind: ModalDialogKind) {
+        post_app_message(window, AppMessage::ShowModalDialog(kind));
+    }
+
+    /// SMB 接続ダイアログを開く（[`ModalDialogKind::SmbConnect`] の配送先, #1940）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——フォントだけを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。接続そのもの（`SmbConnectionManager::connect`）も
+    ///    `WindowState` を要らないので、ここに入れて借用を作らずに済ませる。
+    /// 3. **閉じた後**——取り直して接続先へ移動する。
+    ///
+    /// `navigate_to` が `Some` なら、そのパスへ移動する（アドレスバー / 移動先ダイアログで
+    /// UNC を開こうとして自動接続に失敗した経路。入力どおりの深さへ戻す）。`None` なら
+    /// 接続した共有そのものへ移動する（メニュー起動）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_smb_connect(
+        window: HWND,
+        server: Option<&str>,
+        share: Option<&str>,
+        navigate_to: Option<&str>,
+    ) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some(h_font) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.ui.theme_state.h_font.unwrap_or_default())
+        else {
+            return;
+        };
+        // 区間 2。
+        let Some(result) = SmbConnectDialog::show(window, h_font, server, share) else {
             use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
+            if let Some(state) = unsafe { popup_host::state_of(window) } {
+                LayoutController::restore_active_pane_focus(state);
+            }
             return;
         };
 
@@ -167,9 +238,19 @@ impl NetworkHandler {
                 if let Err(e) = SmbConnectionService::add(&result) {
                     log::error!("Failed to persist SMB connection: {}", e);
                 }
-                // 接続した UNC パスへナビゲートする
-                let vpath = crate::domain::virtual_path::VirtualPath::from_string(&unc);
+                // 区間 3。接続した UNC パス（または入力されたパス）へナビゲートする。
+                let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+                    return;
+                };
+                let target = navigate_to.unwrap_or(unc.as_str());
+                let vpath = crate::domain::virtual_path::VirtualPath::from_string(target);
                 let active_idx = state.ui.pane_manager.active_pane_index();
+                // 入力経路（`navigate_to`）は書庫内パスを手入力されうるので、Enter と同じ
+                // 昇格を通す（#1212 / #1217）。メニュー経路は共有ルートなので素通りする。
+                let vpath =
+                    crate::presentation::keyboard::KeyboardHandler::resolve_native_archive_path(
+                        state, active_idx, vpath,
+                    );
                 // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
                 NavigationController::navigate_to_path(state, window, active_idx, vpath, None);
             }
@@ -188,8 +269,16 @@ impl NetworkHandler {
                         )
                     ),
                 );
-                // 認証エラー時はダイアログを再度表示して再入力を促す
-                Self::handle_smb_connect(window, state);
+                // 認証エラー時はダイアログを再度表示して再入力を促す。**直に開かず投函する**
+                // ——ここは配送中で、直に開くと 2 枚目のモーダルループがこのループの中で回る。
+                Self::post_modal(
+                    window,
+                    ModalDialogKind::SmbConnect {
+                        server: server.map(str::to_string),
+                        share: share.map(str::to_string),
+                        navigate_to: navigate_to.map(str::to_string),
+                    },
+                );
             }
             Err(e) => {
                 // 本文は `ErrorPresenter::localize` を通す（#1652）。`e.to_string()` は
@@ -211,15 +300,19 @@ impl NetworkHandler {
     ///
     /// `initial_*` はアドレスバーで `sftp://user@host:port` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
-    pub(crate) fn handle_sftp_connect(
+    pub(crate) unsafe fn open_sftp_connect(
         window: HWND,
-        state: &mut WindowState,
         initial_host: Option<&str>,
         initial_port: Option<u16>,
         initial_user: Option<&str>,
     ) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let connections = state.services.sftp_connections.clone();
+        // 区間 1。
+        let Some((h_font, connections)) =
+            (unsafe { Self::font_and(window, |s| s.services.sftp_connections.clone()) })
+        else {
+            return;
+        };
+        // 区間 2。
         let outcome = ConnectFlow::connect_sftp(
             window,
             h_font,
@@ -228,15 +321,43 @@ impl NetworkHandler {
             initial_port,
             initial_user,
         );
-        Self::navigate_after_connect(window, state, outcome);
+        // 区間 3。
+        unsafe { Self::navigate_after_connect(window, outcome) };
+    }
+
+    /// 区間 1 の定型——フォントと、接続フローが要る値を**同時に値で**取り出す。
+    ///
+    /// 4 つの接続フロー（SFTP / FTP / WebDAV / S3）で形が同じなので 1 か所にする。返った時点で
+    /// 借用は閉じている（`f` が返せるのは `WindowState` を借りていない値だけ——返り値の型は
+    /// 呼び出し側が先に決めるので、借りたものには型が付かない）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn font_and<T>(
+        window: HWND,
+        f: impl FnOnce(&WindowState) -> T,
+    ) -> Option<(windows::Win32::Graphics::Gdi::HFONT, T)> {
+        use crate::presentation::windows::window_state::popup_host;
+
+        let state = unsafe { popup_host::state_of(window) }?;
+        Some((state.ui.theme_state.h_font.unwrap_or_default(), f(state)))
     }
 
     /// 接続フローの結果を受けて、成功なら接続先へ移動し、取り消し・失敗ならフォーカスを戻す。
-    fn navigate_after_connect(
-        window: HWND,
-        state: &mut WindowState,
-        outcome: Option<ConnectOutcome>,
-    ) {
+    ///
+    /// **モーダルが閉じた後の区間**。`&mut WindowState` を引数に取らず、ここで取り直す
+    /// （取ると呼び出し元がモーダル中も握ったままになる, #1940）。窓が壊れていれば `None` で止まる。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    unsafe fn navigate_after_connect(window: HWND, outcome: Option<ConnectOutcome>) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         let Some(outcome) = outcome else {
             // 取り消し（またはフロー内でエラー提示済み）。エラー表示は ConnectFlow が担う。
             LayoutController::restore_active_pane_focus(state);
@@ -251,16 +372,18 @@ impl NetworkHandler {
     ///
     /// `initial_*` はアドレスバーで `ftp://` / `ftps://` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
-    pub(crate) fn handle_ftp_connect(
+    pub(crate) unsafe fn open_ftp_connect(
         window: HWND,
-        state: &mut WindowState,
         initial_host: Option<&str>,
         initial_port: Option<u16>,
         initial_user: Option<&str>,
         initial_secure: Option<bool>,
     ) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let connections = state.services.ftp_connections.clone();
+        let Some((h_font, connections)) =
+            (unsafe { Self::font_and(window, |s| s.services.ftp_connections.clone()) })
+        else {
+            return;
+        };
         let outcome = ConnectFlow::connect_ftp(
             window,
             h_font,
@@ -270,7 +393,7 @@ impl NetworkHandler {
             initial_user,
             initial_secure,
         );
-        Self::navigate_after_connect(window, state, outcome);
+        unsafe { Self::navigate_after_connect(window, outcome) };
     }
 
     /// WebDAV 接続フロー（[`ConnectFlow::connect_webdav`]）を実行し、成功したら接続先へ移動する。
@@ -278,17 +401,19 @@ impl NetworkHandler {
     /// `initial_*` はアドレスバーで `webdav://` / `davs://` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_webdav_connect(
+    pub(crate) unsafe fn open_webdav_connect(
         window: HWND,
-        state: &mut WindowState,
         initial_host: Option<&str>,
         initial_port: Option<u16>,
         initial_path: Option<&str>,
         initial_user: Option<&str>,
         initial_secure: Option<bool>,
     ) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let connections = state.services.webdav_connections.clone();
+        let Some((h_font, connections)) =
+            (unsafe { Self::font_and(window, |s| s.services.webdav_connections.clone()) })
+        else {
+            return;
+        };
         let outcome = ConnectFlow::connect_webdav(
             window,
             h_font,
@@ -299,7 +424,7 @@ impl NetworkHandler {
             initial_user,
             initial_secure,
         );
-        Self::navigate_after_connect(window, state, outcome);
+        unsafe { Self::navigate_after_connect(window, outcome) };
     }
 
     /// S3 / S3 互換ストレージ接続フロー（[`ConnectFlow::connect_s3`]）を実行し、成功したら
@@ -308,17 +433,19 @@ impl NetworkHandler {
     /// `initial_*` はアドレスバーで `s3://` / `s3http://` を開こうとして未接続だった場合の
     /// フォールバック起動でダイアログの初期値に使う（メニュー起動時は `None`）。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_s3_connect(
+    pub(crate) unsafe fn open_s3_connect(
         window: HWND,
-        state: &mut WindowState,
         initial_host: Option<&str>,
         initial_port: Option<u16>,
         initial_path: Option<&str>,
         initial_access_key_id: Option<&str>,
         initial_secure: Option<bool>,
     ) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let connections = state.services.s3_connections.clone();
+        let Some((h_font, connections)) =
+            (unsafe { Self::font_and(window, |s| s.services.s3_connections.clone()) })
+        else {
+            return;
+        };
         let outcome = ConnectFlow::connect_s3(
             window,
             h_font,
@@ -329,35 +456,57 @@ impl NetworkHandler {
             initial_access_key_id,
             initial_secure,
         );
-        Self::navigate_after_connect(window, state, outcome);
+        unsafe { Self::navigate_after_connect(window, outcome) };
     }
 
     /// 接続管理ダイアログ（#1329）を開き、手放した接続を開いているタブを退避させたうえで、
     /// 新規接続した場合はその接続先へ移動する。
-    fn handle_connections_manage(window: HWND, state: &mut WindowState) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let holders = ConnectionHolders {
-            sftp: state.services.sftp_connections.clone(),
-            ftp: state.services.ftp_connections.clone(),
-            webdav: state.services.webdav_connections.clone(),
-            s3: state.services.s3_connections.clone(),
+    pub(crate) unsafe fn open_connections_manage(window: HWND) {
+        // 区間 1。
+        let Some((h_font, holders)) = (unsafe {
+            Self::font_and(window, |s| ConnectionHolders {
+                sftp: s.services.sftp_connections.clone(),
+                ftp: s.services.ftp_connections.clone(),
+                webdav: s.services.webdav_connections.clone(),
+                s3: s.services.s3_connections.clone(),
+            })
+        }) else {
+            return;
         };
+        // 区間 2。
         let result = ConnectionsDialog::show(window, h_font, holders);
+        // 区間 3。掃き出しと移動で 2 回借りるが、どちらも `run_modal_loop` を跨がない。
         if !result.invalidated.is_empty() {
-            FsInvalidationController::invalidate(
-                state,
-                window,
-                &FsInvalidation::Endpoints(result.invalidated),
-            );
+            use crate::presentation::windows::window_state::popup_host;
+            if let Some(state) = unsafe { popup_host::state_of(window) } {
+                FsInvalidationController::invalidate(
+                    state,
+                    window,
+                    &FsInvalidation::Endpoints(result.invalidated),
+                );
+            }
         }
-        Self::navigate_after_connect(window, state, result.outcome);
+        unsafe { Self::navigate_after_connect(window, result.outcome) };
     }
 
-    fn handle_smb_connections(window: HWND, state: &mut WindowState) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+    /// SMB の接続一覧を開く（[`ModalDialogKind::SmbConnections`] の配送先, #1940）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub(crate) unsafe fn open_smb_connections(window: HWND) {
+        use crate::presentation::windows::window_state::{LayoutController, popup_host};
+
+        // 区間 1。
+        let Some((h_font, ())) = (unsafe { Self::font_and(window, |_| ()) }) else {
+            return;
+        };
+        // 区間 2。
         SmbConnectionsDialog::show(window, h_font);
-        use crate::presentation::windows::window_state::LayoutController;
-        LayoutController::restore_active_pane_focus(state);
+        // 区間 3。
+        if let Some(state) = unsafe { popup_host::state_of(window) } {
+            LayoutController::restore_active_pane_focus(state);
+        }
     }
 
     fn handle_odp_logout(window: HWND, state: &mut WindowState) {
@@ -427,10 +576,26 @@ impl NetworkHandler {
         }
     }
 
-    fn handle_cloud_manage(window: HWND, state: &mut WindowState) {
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let changed =
-            CloudConnectionsDialog::show(window, h_font, &state.services.registered_folder_manager);
+    /// クラウドの登録先管理を開く（[`ModalDialogKind::CloudManage`] の配送先, #1940）。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub(crate) unsafe fn open_cloud_manage(window: HWND) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。フォルダー管理は `Arc` の写しなので `WindowState` を借りない。
+        let Some((h_font, folders)) =
+            (unsafe { Self::font_and(window, |s| s.services.registered_folder_manager.clone()) })
+        else {
+            return;
+        };
+        // 区間 2。
+        let changed = CloudConnectionsDialog::show(window, h_font, &folders);
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         if changed {
             LayoutController::save_config(state, None);
             TreeController::refresh_cloud_roots(state);

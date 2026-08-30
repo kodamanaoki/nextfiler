@@ -137,7 +137,7 @@ pub enum MarkTarget {
 ///         let active_idx = state.ui.pane_manager.active_pane_index();
 ///     }
 ///     // アームの説明は `//` で書く（`///` は match アームには付かず `unused_doc_comments` になる）。
-///     menu::IDM_NET_SMB_CONNECT => { Self::handle_smb_connect(window, state); }
+///     menu::IDM_NET_M365_LOGIN => { Self::handle_m365_login(window, state); }
 ///     // 同じ処理へ合流する id は `|` で並べる（どちらも HANDLED_IDS に載る）。
 ///     menu::IDM_EDIT_MOVE | menu::IDM_EDIT_CUT => { Self::transfer(state, window, true); }
 /// }

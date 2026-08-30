@@ -28,7 +28,6 @@ use crate::domain::file_system::{
     FailureDetail, FileSystem, TransferSource, UnfinishedItem, UnfinishedKind,
 };
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::windows::window_state::WindowState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -172,19 +171,66 @@ impl TransferReportController {
     ///
     /// 進捗ダイアログを閉じた**後**に呼ぶ（`sync_preview` / `file_verify` と同じ理由——
     /// 先に出すと転送の進捗ダイアログの上に重なる）。
+    ///
+    /// **ここでは開かず投函する**（#1940）。呼び出し元（`FileOperationController` の完了処理）は
+    /// `&mut WindowState` を握っており、ダイアログのモーダルループはその借用と重なる
+    /// ——`&mut WindowState` を引数から外しただけでは閉じないので、開く場所ごと
+    /// [`Self::open_report`] へ移してある。一覧の中身（`report`）は完了時点で確定しているので、
+    /// そのまま連れていく。
     pub fn on_transfer_complete(
-        state: &mut WindowState,
         window: HWND,
         pending: PendingTransferReport,
         report: TransferReport,
     ) {
-        let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, ModalDialogKind, post_app_message,
+        };
+
+        post_app_message(
+            window,
+            AppMessage::ShowModalDialog(ModalDialogKind::TransferReport {
+                pending: Box::new(pending),
+                report: Box::new(report),
+            }),
+        );
+    }
+
+    /// 転送結果の一覧を開く（[`ModalDialogKind::TransferReport`] の配送先, #1940）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——フォントだけを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、選ばれた出所を再試行として投入する。
+    ///
+    /// [`ModalDialogKind::TransferReport`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TransferReport
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_report(
+        window: HWND,
+        pending: PendingTransferReport,
+        report: TransferReport,
+    ) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some(h_font) = (unsafe { popup_host::state_of(window) })
+            .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
+        else {
+            return;
+        };
+        // 区間 2。
         let selected = crate::presentation::dialogs::transfer_report_dialog::show(
             window,
             &report.unfinished,
             pending.is_move,
             h_font,
         );
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
         if selected.is_empty() {
             return;
         }

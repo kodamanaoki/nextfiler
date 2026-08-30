@@ -260,7 +260,7 @@ C:\work\src.zip                       →  Physical(C:\work\src.zip)（分割し
 
 - **末尾コンポーネントがアーカイブの場合は分割しない。** 「アーカイブファイルという 1 項目」を指しているので、`ShowItems` が親フォルダーを開いてそれを選択する従来の扱いが正しい。
   - 末尾も「場所」として扱う入口には変種 **`from_physical_entering_archives()`**（#1212）を使う。アドレスバーの編集初期値は `address_bar_path()` のネイティブ表記で、アーカイブのルートを表示中は**アーカイブファイル自身のパス**（`C:\work\src.zip`）になる。Enter 側（`KeyboardHandler::handle_return_key`）はこちらを通し、その中身ルート `Archive { Physical(...), "" }` へ入る（`archive://` ルート URL の解析結果と同形）。判定規則は共通で、末尾の扱いだけが違う。
-  - **「その場所へ行く」入口はすべてこちらを通す。** アドレスバー Enter に加えて移動先（Goto）ダイアログ（`KeyboardHandler::open_goto_dialog`、#1217）も対象で、両者は `KeyboardHandler::resolve_native_archive_path()` を共有する。Goto は初期値が `to_input_default()` の正規 `archive://` URL なので穴が開くのは**手入力時だけ**だった。クラウド表示パスの逆解決（`Physical` にならない）は素通りし、相対パス入力を現在パスへ `join` した結果も同じ解決を通る。
+  - **「その場所へ行く」入口はすべてこちらを通す。** アドレスバー Enter に加えて移動先（Goto）ダイアログ（`KeyboardHandler::open_goto`、#1217。要求を出すのは `request_goto_dialog` で、開くのは投函後の配送先, #1940）も対象で、両者は `KeyboardHandler::resolve_native_archive_path()` を共有する。Goto は初期値が `to_input_default()` の正規 `archive://` URL なので穴が開くのは**手入力時だけ**だった。クラウド表示パスの逆解決（`Physical` にならない）は素通りし、相対パス入力を現在パスへ `join` した結果も同じ解決を通る。
 - `is_archive_file` は「その候補が**実体としてアーカイブファイル**か」の判定を呼び出し側から注入する（本番は `FileSystemRouter::is_archive_file`。物理は `local_fs`、アーカイブ内は親アーカイブのエントリ種別を引く）。**拡張子だけで判定してはいけない。**
   - 物理側: `foo.zip` という名前の**ディレクトリ**は作れる。
   - アーカイブ内側: ZIP の中に `assets.zip/` という**ディレクトリ**があり得る。

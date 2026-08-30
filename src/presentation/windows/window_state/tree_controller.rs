@@ -1906,8 +1906,59 @@ impl TreeController {
         state.ui.tree_view_state.bump_population_generation(h_item);
     }
 
+    /// SharePoint のサイト URL 入力ダイアログを開く（[`ModalDialogKind::SharepointSite`] の
+    /// 配送先, #1940）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——フォントだけを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、登録して展開し直す（取り消しなら折り畳んで未ロードへ戻す
+    ///    ——展開ボタンを残すため）。
+    ///
+    /// [`ModalDialogKind::SharepointSite`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SharepointSite
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub unsafe fn open_sharepoint_site(hwnd: HWND, h_item: NodeHandle) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some(h_font) = (unsafe { popup_host::state_of(hwnd) })
+            .map(|state| state.ui.theme_state.h_font.unwrap_or_default())
+        else {
+            return;
+        };
+        // 区間 2。
+        let result =
+            crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(
+                hwnd, h_font,
+            );
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(hwnd) }) else {
+            return;
+        };
+        let Some((url, label)) = result else {
+            // キャンセル: 折り畳み・未ロードへ戻して展開ボタンを維持する
+            Self::collapse_to_unloaded(state, h_item);
+            return;
+        };
+        let label_opt = if label.is_empty() || label == url {
+            None
+        } else {
+            Some(label)
+        };
+        state
+            .services
+            .registered_folder_manager
+            .add_with_label(url, label_opt);
+        crate::presentation::windows::window_state::LayoutController::save_config(state, None);
+        Self::populate_sharepoint_root_children(state, hwnd, h_item);
+    }
+
     /// SharePoint 親ノードの子要素を同期的に挿入する。
-    /// - 登録済みサイトが0件かつ未認証: URL 入力ダイアログを表示してログインを促す
+    /// - 登録済みサイトが0件かつ未認証: ログインを促す（確認は `MessageBox`）
+    /// - 登録済みサイトが0件で認証済み: URL 入力ダイアログを**投函して**開く（#1940）
     /// - デフォルトサイト（/sites/ なし）: ライブラリを SP 直下に配置
     /// - 通常サイト: サイトノード（sharepoint-site://）を挿入し、ライブラリはその下に遅延展開
     pub fn populate_sharepoint_root_children(
@@ -1971,28 +2022,19 @@ impl TreeController {
             .collect();
 
         // 登録済みサイトが0件のとき: URL 入力ダイアログを表示
+        //
+        // **ここでは開かず投函する**（#1940）。この関数は `&mut WindowState` を握っており、
+        // ダイアログのモーダルループはその借用と重なる。開くのは [`Self::open_sharepoint_site`]。
+        // 展開しようとしたノードは連れていく——取り消したときに折り畳んで戻す先で、開くまでに
+        // ツリーが動いても同じノードを指す必要がある。
         if folders.is_empty() {
-            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-            let result =
-                crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(
-                    hwnd, h_font,
-                );
-            let Some((url, label)) = result else {
-                // キャンセル: 折り畳み・未ロードへ戻して展開ボタンを維持する
-                Self::collapse_to_unloaded(state, h_item);
-                return;
+            use crate::presentation::windows::main_window::app_message::{
+                AppMessage, ModalDialogKind, post_app_message,
             };
-            let label_opt = if label.is_empty() || label == url {
-                None
-            } else {
-                Some(label)
-            };
-            state
-                .services
-                .registered_folder_manager
-                .add_with_label(url, label_opt);
-            crate::presentation::windows::window_state::LayoutController::save_config(state, None);
-            Self::populate_sharepoint_root_children(state, hwnd, h_item);
+            post_app_message(
+                hwnd,
+                AppMessage::ShowModalDialog(ModalDialogKind::SharepointSite { node: h_item }),
+            );
             return;
         }
 

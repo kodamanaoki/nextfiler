@@ -4,8 +4,8 @@ use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::{VirtualPath, trim_url_body_trailing_slashes, url_scheme};
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
-use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::panels::PanelHost;
+use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::NavigationController;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use std::path::PathBuf;
@@ -112,14 +112,14 @@ impl KeyboardHandler {
             // ユーザー定義コマンドのエイリアスを打鍵即実行する（#1538。TC の Alias 相当）。
             // 判定は `user_entries::address_input_command` の 1 か所に置き、ここは「そう言われたら
             // 起動する」だけにする。**打鍵即実行を許す入口はここ（Omnibar の `Edit`）だけ**で、
-            // 移動先ダイアログ（[`open_goto_dialog`]）・argv / IPC・履歴ドロップダウンは通さない
+            // 移動先ダイアログ（[`open_goto`]）・argv / IPC・履歴ドロップダウンは通さない
             // ——「場所」を受け取る入口だからで、入口を足したときに落ちる方向（起動しない）が
             // 安全側になる。
             //
             // 正規化の**後**に判定するのが肝。1 文字の入力はドライブレター補完（`n` → `N:\`）を
             // 先に受け、語形から外れて起動対象にならない＝パス優先が構造として守られる。
             //
-            // [`open_goto_dialog`]: Self::open_goto_dialog
+            // [`open_goto`]: Self::open_goto
             let alias = if state.ui.ui_components.omnibar_mode == OmnibarMode::Edit {
                 use crate::presentation::command_registry::user_entries;
                 use crate::presentation::windows::window_state::UserCommandController;
@@ -156,8 +156,22 @@ impl KeyboardHandler {
                         return Some(LRESULT(0));
                     }
                     Some((server, share)) => {
-                        if Self::ensure_smb_connected(window, state, &server, &share).is_err() {
-                            return Some(LRESULT(0));
+                        match Self::ensure_smb_connected(window, &server, &share) {
+                            SmbStep::Connected => {}
+                            SmbStep::Failed => return Some(LRESULT(0)),
+                            SmbStep::NeedsDialog => {
+                                // 接続ダイアログは投函して開く（#1940）。繋がった後は入力どおりの
+                                // 深さへ移動するので、入力を連れていく。
+                                Self::post_modal(
+                                    window,
+                                    ModalDialogKind::SmbConnect {
+                                        server: Some(server),
+                                        share: Some(share),
+                                        navigate_to: Some(path_str.clone()),
+                                    },
+                                );
+                                return Some(LRESULT(0));
+                            }
                         }
                     }
                 }
@@ -175,13 +189,13 @@ impl KeyboardHandler {
                     .resolve(&host, port)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_sftp_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    (!user.is_empty()).then_some(user.as_str()),
+                    ModalDialogKind::SftpConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        user: (!user.is_empty()).then_some(user),
+                    },
                 );
                 return Some(LRESULT(0));
             }
@@ -201,14 +215,14 @@ impl KeyboardHandler {
                     .resolve(&host, port, secure)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_ftp_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    (!user.is_empty()).then_some(user.as_str()),
-                    Some(secure),
+                    ModalDialogKind::FtpConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        user: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
                 );
                 return Some(LRESULT(0));
             }
@@ -228,15 +242,15 @@ impl KeyboardHandler {
                     .resolve(&host, port, secure)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_webdav_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    Some(path.as_str()),
-                    (!user.is_empty()).then_some(user.as_str()),
-                    Some(secure),
+                    ModalDialogKind::WebDavConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        path: Some(path),
+                        user: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
                 );
                 return Some(LRESULT(0));
             }
@@ -256,15 +270,15 @@ impl KeyboardHandler {
                     .resolve(&host, port, &user, secure)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_s3_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    Some(path.as_str()),
-                    (!user.is_empty()).then_some(user.as_str()),
-                    Some(secure),
+                    ModalDialogKind::S3Connect {
+                        host: Some(host),
+                        port: Some(port),
+                        path: Some(path),
+                        access_key_id: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
                 );
                 return Some(LRESULT(0));
             }
@@ -358,7 +372,7 @@ impl KeyboardHandler {
     /// なので、`foo.zip` という名前のディレクトリは昇格しない。
     ///
     /// `Physical` 以外（正規 `archive://` URL・クラウド・リモート）はそのまま返す。
-    fn resolve_native_archive_path(
+    pub(crate) fn resolve_native_archive_path(
         state: &WindowState,
         active_idx: usize,
         virtual_path: VirtualPath,
@@ -433,16 +447,23 @@ impl KeyboardHandler {
 
     /// UNCパスへの接続を保証する。
     /// 未接続の場合、まず認証情報なしで自動接続を試みる。
-    /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）の場合は接続ダイアログを表示する。
-    /// 接続済みまたは接続成功時は `Ok(())`、接続不可またはキャンセル時は `Err(())` を返す。
-    fn ensure_smb_connected(
-        window: HWND,
-        state: &mut WindowState,
-        server: &str,
-        share: &str,
-    ) -> Result<(), ()> {
+    /// 接続済みまたは接続成功時は [`SmbStep::Connected`]、到達不可などで接続できないときは
+    /// [`SmbStep::Failed`]（エラーは提示済み）。
+    ///
+    /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）や共有名の誤りでは
+    /// [`SmbStep::NeedsDialog`] を返し、**接続ダイアログはここで開かない**（#1940）。ここは
+    /// `&mut WindowState` を握った経路の途中で、`run_modal_loop` はその借用と重なる。開くのは
+    /// 呼び出し側が [`ModalDialogKind::SmbConnect`] を投函した先
+    /// （[`NetworkHandler::open_smb_connect`]）で、接続後の移動もそちらが続ける。
+    ///
+    /// **自動接続だけで済む道はここに残す。** 投函へ倒すと、つながっている共有を開くたびに
+    /// 移動が 1 メッセージ遅れる。
+    ///
+    /// [`ModalDialogKind::SmbConnect`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SmbConnect
+    /// [`NetworkHandler::open_smb_connect`]: crate::presentation::command_handler::network::NetworkHandler::open_smb_connect
+    fn ensure_smb_connected(window: HWND, server: &str, share: &str) -> SmbStep {
         if SmbConnectionManager::is_connected(server, share) {
-            return Ok(());
+            return SmbStep::Connected;
         }
 
         // 認証情報なしで自動接続を試みる
@@ -463,7 +484,7 @@ impl KeyboardHandler {
                 if let Err(e) = SmbConnectionService::add(&result) {
                     log::error!("Failed to persist SMB connection: {}", e);
                 }
-                return Ok(());
+                return SmbStep::Connected;
             }
             Err(crate::domain::error::AppError::SmbAuthError { .. })
             | Err(crate::domain::error::AppError::SmbConnectionError {
@@ -492,41 +513,12 @@ impl KeyboardHandler {
                             crate::presentation::error_notification::ErrorPresenter::localize(&e)
                     ),
                 );
-                return Err(());
+                return SmbStep::Failed;
             }
         }
 
-        // 接続ダイアログを表示
-        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(connect_result) =
-            SmbConnectDialog::show(window, h_font, Some(server), Some(share))
-        else {
-            return Err(());
-        };
-        match SmbConnectionManager::connect(
-            &connect_result.server,
-            &connect_result.share,
-            connect_result.credential.as_ref(),
-        ) {
-            Ok(()) => {
-                if let Err(e) = SmbConnectionService::add(&connect_result) {
-                    log::error!("Failed to persist SMB connection: {}", e);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                DialogHelper::show_error_message(
-                    window,
-                    &crate::fl!("smb-connect-dialog-title"),
-                    &crate::fl!(
-                        "unc-connect-failed",
-                        message =
-                            crate::presentation::error_notification::ErrorPresenter::localize(&e)
-                    ),
-                );
-                Err(())
-            }
-        }
+        // 資格情報が要る。接続ダイアログは呼び出し側が投函して開く（#1940）。
+        SmbStep::NeedsDialog
     }
 
     /// 入力を「場所」として解釈する前に、前後の空白（タブ・全角空白を含む）を落とす（#1894）。
@@ -662,34 +654,82 @@ impl KeyboardHandler {
     /// 移動先（Goto）ダイアログを開き、入力パスへナビゲートする。UNC の SMB 接続確認や
     /// クラウド表示パスの逆解決を [`Self::handle_return_key`]（Enter）と共有するため、
     /// キーボードモジュール側に置いたまま `WM_COMMAND` 経路から呼び出す（#878）。
-    pub(crate) fn open_goto_dialog(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        let active_idx = state.ui.pane_manager.active_pane_index();
-        let current_path_str = state.ui.pane_manager.panes[active_idx]
-            .active_tab()
-            .navigator
-            .get_current_path()
-            .to_input_default();
+    pub(crate) fn request_goto_dialog(window: HWND) {
+        // **ここでは開かず投函する**（#1940）。呼び出し元（`WM_COMMAND` のディスパッチ）は
+        // `&mut WindowState` を握っているので、ここでモーダルループを回すと再入した `wnd_proc`
+        // が作る借用と重なる。開くのは [`Self::open_goto`]。
+        Self::post_modal(window, ModalDialogKind::GoTo);
+    }
+
+    /// モーダルダイアログの要求を投函する（#1940）。
+    fn post_modal(window: HWND, kind: ModalDialogKind) {
+        use crate::presentation::windows::main_window::app_message::{
+            AppMessage, post_app_message,
+        };
+        post_app_message(window, AppMessage::ShowModalDialog(kind));
+    }
+
+    /// 移動先（Goto）ダイアログを開く（[`ModalDialogKind::GoTo`] の配送先, #1940）。
+    ///
+    /// 借用は 3 区間（`popup_host` と同じ形）:
+    /// 1. **開く前**——現在地の文字列・履歴・フォルダー管理・フォントを**値で**取る。
+    /// 2. **モーダル中**——借用ゼロ。
+    /// 3. **閉じた後**——取り直して、入力を場所として解決し移動する。**この区間からさらに
+    ///    モーダルが要るとき**（UNC の資格情報・未接続の SFTP など）は、そこでまた投函して
+    ///    区間を終える——直に開くとこのループの中で 2 枚目が回る。
+    ///
+    /// # Safety
+    ///
+    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    pub(crate) unsafe fn open_goto(window: HWND) {
+        use crate::presentation::windows::window_state::popup_host;
+
+        // 区間 1。
+        let Some((current_path_str, history_manager, folders, history, ui_font)) =
+            (unsafe { popup_host::state_of(window) }).map(|state| {
+                let active_idx = state.ui.pane_manager.active_pane_index();
+                (
+                    state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .to_input_default(),
+                    state.services.history_manager.clone(),
+                    state.services.registered_folder_manager.clone(),
+                    state
+                        .services
+                        .history_manager
+                        .get_history()
+                        .unwrap_or_default(),
+                    state.ui.theme_state.ui_font.unwrap_or_default(),
+                )
+            })
+        else {
+            return;
+        };
+        // 区間 2。
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             window,
-            state.services.history_manager.clone(),
-            state.services.registered_folder_manager.clone(),
+            history_manager,
+            folders,
         );
-        if let Some(raw_path) = dialog
+        let raw_path = dialog
             .show(
                 &crate::fl!("op-goto-title"),
                 &current_path_str,
-                state
-                    .services
-                    .history_manager
-                    .get_history()
-                    .unwrap_or_default(),
-                state.ui.theme_state.ui_font.unwrap_or_default(),
+                history,
+                ui_font,
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None
-            })
-        {
+            });
+        // 区間 3。
+        let Some(state) = (unsafe { popup_host::state_of(window) }) else {
+            return;
+        };
+        let active_idx = state.ui.pane_manager.active_pane_index();
+        if let Some(raw_path) = raw_path {
             let target_path = Self::normalize_goto_input(&raw_path);
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
@@ -704,12 +744,28 @@ impl KeyboardHandler {
                             &crate::fl!("unc-path-missing-share"),
                         );
                         LayoutController::restore_active_pane_focus(state);
-                        return Some(LRESULT(0));
+                        return;
                     }
                     Some((server, share)) => {
-                        if Self::ensure_smb_connected(window, state, &server, &share).is_err() {
-                            LayoutController::restore_active_pane_focus(state);
-                            return Some(LRESULT(0));
+                        match Self::ensure_smb_connected(window, &server, &share) {
+                            SmbStep::Connected => {}
+                            SmbStep::Failed => {
+                                LayoutController::restore_active_pane_focus(state);
+                                return;
+                            }
+                            SmbStep::NeedsDialog => {
+                                // 区間 3 からもう一度投函する（#1940）。ここで開くと、いま
+                                // 閉じたばかりのループの中で 2 枚目のモーダルが回る。
+                                Self::post_modal(
+                                    window,
+                                    ModalDialogKind::SmbConnect {
+                                        server: Some(server),
+                                        share: Some(share),
+                                        navigate_to: Some(target_path.clone()),
+                                    },
+                                );
+                                return;
+                            }
                         }
                     }
                 }
@@ -726,15 +782,15 @@ impl KeyboardHandler {
                     .resolve(&host, port)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_sftp_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    (!user.is_empty()).then_some(user.as_str()),
+                    ModalDialogKind::SftpConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        user: (!user.is_empty()).then_some(user),
+                    },
                 );
-                return Some(LRESULT(0));
+                return;
             }
 
             // ftp:// / ftps:// で未接続なら接続ダイアログへ誘導する（同上）。
@@ -752,16 +808,16 @@ impl KeyboardHandler {
                     .resolve(&host, port, secure)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_ftp_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    (!user.is_empty()).then_some(user.as_str()),
-                    Some(secure),
+                    ModalDialogKind::FtpConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        user: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
                 );
-                return Some(LRESULT(0));
+                return;
             }
 
             // webdav:// / davs:// で未接続なら接続ダイアログへ誘導する（同上）。
@@ -779,17 +835,17 @@ impl KeyboardHandler {
                     .resolve(&host, port, secure)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_webdav_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    Some(path.as_str()),
-                    (!user.is_empty()).then_some(user.as_str()),
-                    Some(secure),
+                    ModalDialogKind::WebDavConnect {
+                        host: Some(host),
+                        port: Some(port),
+                        path: Some(path),
+                        user: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
                 );
-                return Some(LRESULT(0));
+                return;
             }
 
             // s3:// / s3http:// で未接続なら接続ダイアログへ誘導する（同上）。
@@ -807,17 +863,17 @@ impl KeyboardHandler {
                     .resolve(&host, port, &user, secure)
                     .is_err()
             {
-                use crate::presentation::command_handler::network::NetworkHandler;
-                NetworkHandler::handle_s3_connect(
+                Self::post_modal(
                     window,
-                    state,
-                    Some(&host),
-                    Some(port),
-                    Some(path.as_str()),
-                    (!user.is_empty()).then_some(user.as_str()),
-                    Some(secure),
+                    ModalDialogKind::S3Connect {
+                        host: Some(host),
+                        port: Some(port),
+                        path: Some(path),
+                        access_key_id: (!user.is_empty()).then_some(user),
+                        secure: Some(secure),
+                    },
                 );
-                return Some(LRESULT(0));
+                return;
             }
 
             let virtual_path = {
@@ -856,7 +912,7 @@ impl KeyboardHandler {
                             // エラーで止めた後はペインへフォーカスを戻す（上の UNC の
                             // 「共有名なし」と同じ形）。
                             LayoutController::restore_active_pane_focus(state);
-                            return Some(LRESULT(0));
+                            return;
                         };
                         joined
                     } else {
@@ -874,7 +930,6 @@ impl KeyboardHandler {
             NavigationController::navigate_to_path(state, window, active_idx, virtual_path, None);
         }
         LayoutController::restore_active_pane_focus(state);
-        Some(LRESULT(0))
     }
 
     /// `\`（[`menu::IDM_NAV_ROOT`](crate::presentation::components::menu::IDM_NAV_ROOT)）:
@@ -1233,6 +1288,22 @@ impl TabCycle {
                 .copied(),
         }
     }
+}
+
+/// UNC の自動接続（[`KeyboardHandler::ensure_smb_connected`]）の結果（#1940）。
+///
+/// 「接続ダイアログが要る」を**戻り値で返す**のが肝。そこで開くと、呼び出し元が握っている
+/// `&mut WindowState` をモーダルループが跨いでしまう。呼び出し側は `NeedsDialog` を受けたら
+/// [`ModalDialogKind::SmbConnect`] を投函して、その場の処理を終える。
+///
+/// [`ModalDialogKind::SmbConnect`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SmbConnect
+enum SmbStep {
+    /// 接続済み、または資格情報なしの自動接続で繋がった。そのまま進んでよい。
+    Connected,
+    /// 到達不可・タイムアウト等で繋がらない。エラーは提示済み。
+    Failed,
+    /// 資格情報が要る（または共有名が誤っている）。接続ダイアログを投函すること。
+    NeedsDialog,
 }
 
 /// [`KeyboardHandler::try_resolve_id_cloud_display`] の結果。表示形式パス
@@ -1924,7 +1995,7 @@ mod tests {
     /// 移動先（Goto）ダイアログで、**前後に空白の付いた URL** が #1892 のゲートを素通りしない
     /// こと（#1894）。
     ///
-    /// 順序は本番（`open_goto_dialog`）と同じ「正規化 → 判定」で測る。`normalize_goto_input` が
+    /// 順序は本番（`open_goto`）と同じ「正規化 → 判定」で測る。`normalize_goto_input` が
     /// 空白を落とさないと `url_scheme(" https://…")` が `None` を返し、絶対 URL が現在地の子の
     /// 名前として `join` される——落ちる先は「無効なファイル名です」で、入力が URL だったことに
     /// 触れない。

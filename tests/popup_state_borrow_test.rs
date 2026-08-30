@@ -47,7 +47,9 @@ use std::collections::BTreeSet;
 
 mod common;
 
-use common::fn_scan::{all_functions, caller_closure, code_part, production_part, sources};
+use common::fn_scan::{
+    all_functions, code_part, production_part, sources, state_borrowers_reaching,
+};
 
 /// `MenuBuilder::show_popup` を呼んでよい唯一の場所（合流点の実装そのもの）。
 const POPUP_OWNER: &str = "windows/window_state/popup_host.rs";
@@ -177,18 +179,11 @@ fn nothing_holds_window_state_across_a_popup() {
         .filter(|(_, f)| f.file != POPUP_OWNER && POPUP_ENTRIES.iter().any(|e| f.body.contains(e)))
         .map(|(i, _)| i)
         .collect();
-    assert!(
-        seeds.len() >= 8,
-        "ポップアップを開く関数が {} 件しか見つからない。走査が壊れている",
-        seeds.len()
-    );
-
-    let offenders: Vec<String> = caller_closure(&funcs, seeds)
-        .iter()
-        .map(|&i| &funcs[i])
-        .filter(|f| f.borrows_state())
-        .map(|f| format!("{}: {}", f.file, f.signature.trim()))
-        .collect();
+    let offenders: Vec<String> =
+        state_borrowers_reaching(&funcs, seeds, 8, "ポップアップを開く関数")
+            .into_iter()
+            .map(|i| format!("{}: {}", funcs[i].file, funcs[i].signature.trim()))
+            .collect();
 
     assert!(
         offenders.is_empty(),

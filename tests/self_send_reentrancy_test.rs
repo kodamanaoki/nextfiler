@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 
 mod common;
 
-use common::fn_scan::{Func, all_functions, caller_closure};
+use common::fn_scan::{Func, all_functions, state_borrowers_reaching};
 
 /// 受け側の腕が `&mut WindowState` を作るメッセージ。
 const REENTRANT_MESSAGES: [&str; 2] = ["WM_COMMAND", "WM_SIZE"];
@@ -139,23 +139,17 @@ fn nothing_holds_window_state_across_a_self_send() {
         .filter(|(_, f)| sends_reentrant_message(f).is_some())
         .map(|(i, _)| i)
         .collect();
-    assert!(
-        seeds.len() >= 5,
-        "再入メッセージを送る関数が {} 件しか見つからない。走査が壊れている",
-        seeds.len()
-    );
-
-    let offenders: Vec<String> = caller_closure(&funcs, seeds)
-        .iter()
-        .map(|&i| &funcs[i])
-        .filter(|f| f.borrows_state())
-        .map(|f| {
-            let via = sends_reentrant_message(f)
-                .map(|m| format!("（{m} を直接送っている）"))
-                .unwrap_or_else(|| "（送る関数を呼んでいる）".to_string());
-            format!("{}: {}{via}", f.file, f.signature.trim())
-        })
-        .collect();
+    let offenders: Vec<String> =
+        state_borrowers_reaching(&funcs, seeds, 5, "再入メッセージを送る関数")
+            .into_iter()
+            .map(|i| &funcs[i])
+            .map(|f| {
+                let via = sends_reentrant_message(f)
+                    .map(|m| format!("（{m} を直接送っている）"))
+                    .unwrap_or_else(|| "（送る関数を呼んでいる）".to_string());
+                format!("{}: {}{via}", f.file, f.signature.trim())
+            })
+            .collect();
 
     assert!(
         offenders.is_empty(),

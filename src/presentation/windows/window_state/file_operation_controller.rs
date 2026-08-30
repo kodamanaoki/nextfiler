@@ -284,7 +284,7 @@ impl FileOperationController {
         if let (Some(pending), Some(report)) = (transfer_pending, transfer_report)
             && !matches!(result, Err(AppError::OperationCancelled))
         {
-            super::TransferReportController::on_transfer_complete(state, window, pending, report);
+            super::TransferReportController::on_transfer_complete(window, pending, report);
         }
 
         // 重複ファイル検索（#879）の走査が終わっていれば結果を出す。`is_ok()` の意味は

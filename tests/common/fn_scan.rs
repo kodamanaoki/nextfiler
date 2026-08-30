@@ -3,19 +3,30 @@
 //! # なぜ共有するか
 //!
 //! 「`WindowState` の排他参照を握ったまま `wnd_proc` へ再入しない」を書き方の側で縛る検査が
-//! 2 本ある。どちらも**同じ形の走査**を要る——1 段だけ見る検査では、借用を持たない中間関数
-//! （メニューを組む関数・`WM_COMMAND` を親へ回すヘルパー）がそのまま素通りするため。
+//! 3 本ある。どれも**同じ形の走査**を要る——1 段だけ見る検査では、借用を持たない中間関数
+//! （メニューを組む関数・`WM_COMMAND` を親へ回すヘルパー・ダイアログの `show`）がそのまま
+//! 素通りするため。
 //!
 //! - [`tests/popup_state_borrow_test.rs`] — ポップアップのモーダルループ（#1725）
 //! - [`tests/self_send_reentrancy_test.rs`] — 自窓への同期 `SendMessageW`（#1896）
+//! - [`tests/modal_dialog_borrow_test.rs`] — モーダルダイアログのループ（#1940）
 //!
 //! 複製すると片方だけ直したときにもう片方が黙って緩む（`tests/common/mod.rs` の冒頭と同じ
-//! 理由）。走査器そのものの固定は `tests/self_send_reentrancy_test.rs` の
-//! `the_scanner_resolves_fully_qualified_calls` にある——ここが取りこぼすと、どちらの検査も
-//! 「赤くならない」形で緩む。
+//! 理由）。**違うのは起点の作り方だけ**なので、そこから先は [`state_borrowers_reaching`] に
+//! 集めてある。
+//!
+//! # 走査器そのものの固定
+//!
+//! ここが取りこぼすと、どの検査も「赤くならない」形で緩む（#1929）。変異で試した結果を
+//! 各検査に置いてある:
+//!
+//! - 完全修飾パスの解決 — `self_send_reentrancy_test::the_scanner_resolves_fully_qualified_calls`
+//! - `dispatch_commands!` の腕 — `modal_dialog_borrow_test::the_scanner_sees_dispatch_command_arms`
+//! - スレッド境界 — `modal_dialog_borrow_test::the_scanner_stops_at_thread_boundaries`
 //!
 //! [`tests/popup_state_borrow_test.rs`]: ../popup_state_borrow_test.rs
 //! [`tests/self_send_reentrancy_test.rs`]: ../self_send_reentrancy_test.rs
+//! [`tests/modal_dialog_borrow_test.rs`]: ../modal_dialog_borrow_test.rs
 
 // テストバイナリごとに別々にコンパイルされるので、使わない側では `dead_code` になる。
 #![allow(dead_code)]
@@ -117,7 +128,8 @@ impl Func {
     /// `crate::presentation::windows::window_state::popup_host::forward_as_command(…)` が
     /// 素通りしていた）。
     pub fn calls(&self) -> Vec<(Option<String>, String)> {
-        let bytes: Vec<char> = self.body.chars().collect();
+        let body = without_spawned_threads(&self.body);
+        let bytes: Vec<char> = body.chars().collect();
         let mut out = Vec::new();
         let mut i = 0;
         while i < bytes.len() {
@@ -152,10 +164,77 @@ impl Func {
         out
     }
 
+    /// **UI スレッドで走る部分だけ**の本体（`thread::spawn(…)` の実引数を落とす）。
+    ///
+    /// 再入の検査（`WindowState` の借用を跨がせない）は「main の `wnd_proc` へ戻ってくるか」を
+    /// 見るものなので、起点を探すときも [`calls`](Self::calls) と同じ切り方をする。生の
+    /// [`body`](Self::body) を見ると、`command_handler/auth_orchestrator.rs` の `run_login` が
+    /// spawn の中で開く `AuthWaitDialog` を「この関数がモーダルを開く」と数えてしまい、そこから
+    /// 呼び出し元（`&mut WindowState` を持つ）まで遡って偽陽性になる。
+    pub fn ui_body(&self) -> String {
+        without_spawned_threads(&self.body)
+    }
+
     /// 借用で `WindowState` を受け取っているか。
     pub fn borrows_state(&self) -> bool {
         BORROWED_STATE.iter().any(|s| self.signature.contains(s))
     }
+}
+
+/// スレッド境界の目印。`std::thread::spawn` の実引数（＝クロージャ本体）は**別スレッド**で走る。
+const THREAD_SPAWN: &str = "thread::spawn(";
+
+/// `thread::spawn(…)` の実引数を落とす。
+///
+/// [`Func::body`] はクロージャの中身も畳んで持つので、素朴に呼び出しを拾うと**別スレッドで
+/// 走るコード**まで呼び出し元の続きとして数えてしまう。再入の検査（`WindowState` の借用を
+/// 跨がせない）は「main の `wnd_proc` へ戻ってくるか」を見るものなので、そこは切る必要がある
+/// ——`GetMessageW` は**呼んだスレッドのキュー**を回すし、`WindowState` は `Send` でないので
+/// 借用がスレッドを越えることもない。実例は `command_handler/auth_orchestrator.rs` の
+/// `run_login`：`AuthWaitDialog::show`（モーダルループ）を spawn の中で呼び、`run_login` 自身は
+/// 直後に戻る。ここを切らないと `&mut WindowState` を持つ呼び出し元まで遡って**偽陽性**になる。
+///
+/// 括弧の対応が取れないとき（文字列リテラル中の括弧など）は**何も落とさない**——閉包が実際より
+/// 広くなる方向の誤差で、検査としては安全側（#1929 の「走査器の穴は少なく拾う側へ倒れる」）。
+fn without_spawned_threads(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().take(THREAD_SPAWN.len()).collect();
+        if rest != THREAD_SPAWN {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // `spawn(` までは残し、対応する `)` までを落とす。
+        out.push_str(THREAD_SPAWN);
+        let mut j = i + THREAD_SPAWN.len();
+        let mut depth = 1usize;
+        let mut in_str = false;
+        while j < chars.len() {
+            match chars[j] {
+                '\\' if in_str => j += 1,
+                '"' => in_str = !in_str,
+                '(' if !in_str => depth += 1,
+                ')' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            // 対応が取れない。落とさずそのまま読み進める（安全側）。
+            i += THREAD_SPAWN.len();
+            continue;
+        }
+        i = j;
+    }
+    out
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -215,12 +294,69 @@ fn parse_impl_ty(line: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// `dispatch_commands!` が生成する関数の名前（`src/presentation/command_handler.rs` の
+/// `macro_rules!` を参照）。
+const DISPATCH_MACRO: &str = "dispatch_commands!";
+
+/// `dispatch_commands! { … }` を 1 つの関数として拾う。
+///
+/// このマクロはコマンド id ごとの本体を**`pub fn handle(window, state: &mut WindowState, …)` の
+/// `match` の腕**へ展開する。つまり腕の中は `&mut WindowState` を握った文脈なのだが、`fn` が
+/// テキストに現れないので、素朴な走査では**丸ごと見えない**——`command_handler/view.rs` の
+/// 「設定 / ショートカット一覧 / バージョン情報」を開く 3 か所がそれで、#1940 の起票時に
+/// grep では挙がったのに検査が拾わなかった。
+///
+/// 展開後と同じシグネチャを持つ疑似関数を 1 つ作り、マクロの中身をまとめて本体にする。腕ごとに
+/// 分けないのは、腕の境界が分かっても借用の話は変わらないため（どの腕も同じ `&mut` の中）。
+fn dispatch_macro_fn(file: &str, lines: &[&str], at: usize) -> Option<(Func, usize)> {
+    // 次に来る `Handler(window, state, id_val);` から型名を取る（doc コメントを挟みうる）。
+    let handler = lines[at + 1..]
+        .iter()
+        .take(8)
+        .find_map(|l| {
+            let t = code_part(l).trim();
+            let name = t.split('(').next()?.trim();
+            (t.ends_with(");") && !name.is_empty() && name.chars().all(is_ident_char))
+                .then(|| name.to_string())
+        })
+        .filter(|n| n.starts_with(|c: char| c.is_ascii_uppercase()))?;
+
+    let mut body = String::new();
+    let mut end = lines.len();
+    for (k, line) in lines.iter().enumerate().skip(at + 1) {
+        if line.trim_end() == "}" {
+            end = k;
+            break;
+        }
+        body.push_str(code_part(line));
+        body.push('\n');
+    }
+    let func = Func {
+        file: file.to_string(),
+        impl_ty: Some(handler),
+        name: "handle".to_string(),
+        // 展開後のシグネチャ。`borrows_state()` はここを見る。
+        signature:
+            " pub fn handle(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {"
+                .to_string(),
+        body,
+    };
+    Some((func, end))
+}
+
 /// 1 ファイルから関数を拾う。本体の終端は**同じインデントの `}`**（rustfmt 済みの前提）。
 fn functions_in(file: &str, lines: &[&str]) -> Vec<Func> {
     let mut out = Vec::new();
     let mut impl_ty: Option<String> = None;
     let mut i = 0;
     while i < lines.len() {
+        if code_part(lines[i]).trim_start().starts_with(DISPATCH_MACRO)
+            && let Some((func, end)) = dispatch_macro_fn(file, lines, i)
+        {
+            out.push(func);
+            i = end + 1;
+            continue;
+        }
         if let Some(ty) = parse_impl_ty(lines[i]) {
             impl_ty = Some(ty);
         }
@@ -333,4 +469,30 @@ pub fn caller_closure(funcs: &[Func], seeds: BTreeSet<usize>) -> BTreeSet<usize>
         }
     }
     set
+}
+
+/// 「再入する処理へ届く経路が `WindowState` を借用で受け取っていないこと」を見る 3 本の検査で
+/// 共通の判定（起点の健全性 → 推移閉包 → 借用を持つ関数の抽出）。
+///
+/// 起点の作り方だけが検査ごとに違う（ポップアップ = 合流点の呼び出し・自窓への同期送信 =
+/// `SendMessageW` の引数・モーダルダイアログ = `run_modal_loop` の呼び出し）。そこから先を
+/// 各テストへ書き写すと、片方だけ直したときにもう片方が黙って緩む。
+///
+/// `min_seeds` は**走査が壊れたら赤くする**ための下限。起点が 0 件でも「違反なし」で緑になる
+/// ので、これが無いと検査そのものの死亡に気づけない。
+pub fn state_borrowers_reaching(
+    funcs: &[Func],
+    seeds: BTreeSet<usize>,
+    min_seeds: usize,
+    what: &str,
+) -> Vec<usize> {
+    assert!(
+        seeds.len() >= min_seeds,
+        "{what}の起点が {} 件しか見つからない（下限 {min_seeds}）。走査が壊れている",
+        seeds.len()
+    );
+    caller_closure(funcs, seeds)
+        .into_iter()
+        .filter(|&i| funcs[i].borrows_state())
+        .collect()
 }
