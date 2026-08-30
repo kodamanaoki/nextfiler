@@ -861,8 +861,8 @@ mod tests {
             );
             assert_eq!(t.list_hover_fill, to_colorref(0xEFEFEF), "{name}: hover");
             assert_eq!(t.selection_fill, to_colorref(0xE0E0E0), "{name}: 選択");
-            // 地・非アクティブ塗り・互いのいずれとも潰れない。地からの距離は有彩色の
-            // アクセント（既定 31 / 赤 33）と同程度に採ってある。
+            // 地・非アクティブ塗り・互いのいずれとも潰れない。地からの距離は彩度の高い
+            // アクセント（既定 #0078D4 で 31 / 赤 #D13438 で 33）と同程度に採ってある。
             assert!(
                 channel_distance(t.list_hover_fill, t.layer_fill_default) >= 30,
                 "{name}: hover が地に沈んでいる"
@@ -891,7 +891,9 @@ mod tests {
         }
     }
 
-    /// 下限は「白へ潰れるぶん」にだけ効く——色味のあるアクセントは 1 bit も動かさない。
+    /// 下限は「白へ潰れるぶん」にだけ効く——HSV 彩度（`S = 1 - min / max`）が 60% 以上の
+    /// アクセントは 1 bit も動かさない。**色味があるかどうかではなく彩度で決まる**ので、
+    /// 境界を割れば色を持つアクセントも動く（S = 50% の #8080FF）。
     #[test]
     fn the_tint_floor_spares_saturated_accents_and_keeps_a_faint_hue() {
         // Explorer 実測（#731）を固定しているアクセントは下限の前後で不変。
