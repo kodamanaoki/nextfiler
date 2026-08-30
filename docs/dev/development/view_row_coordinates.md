@@ -108,6 +108,15 @@ min_text   = NAME_MIN_TEXT_WIDTH(40) * dpi / 96
 `NAME_MIN_TEXT_WIDTH` です（値は `COL_MIN_WIDTH` を借りた 40 ですが、`COL_MIN_WIDTH` の側は
 **列ドラッグの下限幅**で用途が別。頭打ちを追うなら前者を引きます）。
 
+この 2 つから、**名前列そのものの下限幅**が導かれます（`renderer::name_col_min_width` /
+`item_list_view::col_min_width`・#1911）——`CELL_PADDING + fixed + min_text` は `max_indent` が
+0 になる境界そのもので、96dpi なら 85px・144dpi なら 119px です。詳細表示ではここが列ドラッグ・
+保存値の復元・オートフィットの下限になります。**ツリーは `col_width = client_width` なので
+この下限を掛けられません**。そこは `name_text_right` が `right = max(right, left)` で反転だけを
+防ぎます——潰れた側は幅 0 の矩形になり、名前は 1px も描かれず、インラインリネームの `EDIT` は
+`2 * EDIT_PAD_X`（96dpi で 4px）まで縮みます。**「出ない」ではなく「読めない大きさで出る」**
+（負の幅を `CreateWindowExW` へ渡さないことだけが保証です）。
+
 144dpi・ツリー幅 318px なら `max_indent = 318 - 4 - 55 - 60 = 199`、つまり **level 9 から頭打ち**
 （level 8 の 192 までは素の値）。修正前は level 10 が「…」だけ・level 11 以降は名前が 1px も
 描かれず、level 13 では**展開トグル自体が画面の外**でした（同条件で実測）。

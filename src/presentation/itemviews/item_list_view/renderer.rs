@@ -1844,8 +1844,8 @@ pub(super) struct NameCellGeometry {
 ///
 /// 値は列ドラッグで作れる最小の列幅（[`COL_MIN_WIDTH`]）を借りる。同じ桁の「これ以上狭いセルは
 /// 作らない」下限が既にあるのだから、定数をもう 1 つ増やさない——という以上の意味は持たせない。
-/// **`COL_MIN_WIDTH` の側は列全体の下限で、こちらはテキスト矩形の下限**（名前列を下限幅まで
-/// ドラッグすればテキスト幅は負になる。そちらの入口は #1907 の範囲外）。
+/// **`COL_MIN_WIDTH` の側は列全体の下限で、こちらはテキスト矩形の下限**。名前列の下限幅は
+/// この 2 つから [`name_col_min_width`] が導く（#1911）。
 ///
 /// [`sync_tree_column_width`]: super::sync_tree_column_width
 const NAME_MIN_TEXT_WIDTH: i32 = COL_MIN_WIDTH;
@@ -1868,6 +1868,37 @@ fn name_cell_fixed_width(dpi: u32) -> i32 {
 /// 満たないときは 0＝インデントを付けない（負のインデントで左へはみ出させない）。
 fn max_name_indent(col_width: i32, fixed: i32, min_text: i32) -> i32 {
     (col_width - CELL_PADDING - fixed - min_text).max(0)
+}
+
+/// 名前列を縮められる下限幅（device px, #1911）。[`max_name_indent`] が 0 を返す境界そのもので、
+/// この幅ちょうどでインデント 0・テキスト幅 = `min_text` になる。
+///
+/// 名前セルの左端は**チェックボックスとアイコンのぶんだけ内側**から始まるので、テキストが左端から
+/// 始まる列と同じ [`COL_MIN_WIDTH`] を当てると矩形が反転する。96 DPI・列幅 40 の実測では
+/// `text = [41, 36)`＝幅 −5 で、名前ラベルは 1px も出ず（`draw_name_text` が `right <= left` で
+/// 打ち切る）インラインリネームの `EDIT` は**幅 0** で作られた（`CreateWindowExW` に −1 が渡る）。
+/// 144 DPI では下限が 60px になるぶん反転こそしないが、テキスト幅 1px・`EDIT` 幅 7px で
+/// 読めないことに変わりはない。
+///
+/// 呼ぶのは [`col_min_width`](super::col_min_width) だけ——列幅が入る 3 経路の下限をそこ 1 か所へ
+/// 集めている。
+pub(super) fn name_col_min_width(dpi: u32) -> i32 {
+    let min_text = NAME_MIN_TEXT_WIDTH * dpi as i32 / 96;
+    CELL_PADDING + name_cell_fixed_width(dpi) + min_text
+}
+
+/// 名前テキスト矩形の右端。列が [`name_col_min_width`] に満たなくても**反転した矩形を配らない**
+/// （#1911）。
+///
+/// 列幅を下限で押さえられない経路が 1 つ残る——ツリーは横スクロールを持たず
+/// [`sync_tree_column_width`](super::sync_tree_column_width) が `col_width = client_width` を
+/// 入れるため、列幅の側からは止められない。**そこが実際に反転まで届くかは測っていない**
+/// （窓幅とプレビュー幅の組み合わせ次第）。ここが保証するのは到達性ではなく「どう呼ばれても
+/// 反転した矩形は返さない」ことだけで、潰れた側は幅 0 の矩形になる——
+/// [`draw_name_text`] は描画を打ち切り、`inline_edit::edit_rect` の `EDIT` は
+/// **`2 * EDIT_PAD_X`**（96 DPI で 4px）になる。読めないが、`CreateWindowExW` へ負の幅は渡らない。
+fn name_text_right(col_x: i32, col_width: i32, text_left: i32) -> i32 {
+    (col_x + col_width - CELL_PADDING).max(text_left)
 }
 
 /// 名前セルが実際に使うインデント（px）。[`name_cell_geometry`] が通す唯一の経路で、
@@ -1901,10 +1932,11 @@ pub(super) fn name_cell_geometry(
     let glyph = checkbox_rect(state, col_x, row_y, row_h, indent);
     let icon_x = glyph.right + CELL_PADDING;
     let icon_y = row_y + (row_h - icon) / 2;
+    let text_left = icon_x + icon + CELL_PADDING;
     let text = RECT {
-        left: icon_x + icon + CELL_PADDING,
+        left: text_left,
         top: row_y,
-        right: col_x + col_width - CELL_PADDING,
+        right: name_text_right(col_x, col_width, text_left),
         bottom: row_y + row_h,
     };
     // `fixed` は上の積み上げを畳んだ値。片方だけ動かすと頭打ちの位置が静かにずれる。
@@ -2238,8 +2270,8 @@ mod tests {
     use super::{
         BackplateColors, CELL_PADDING, INDENT_PER_LEVEL, NAME_MIN_TEXT_WIDTH, PaintArea, Rect,
         ScrollGuards, ScrollShift, dim_toward, dirty_rect, fit_name_for_width, grid_label_format,
-        grid_overlay_rect, name_cell_fixed_width, name_cell_indent, overlay_badge_rect,
-        overlay_bleed, overlay_step, scroll_shift, touches,
+        grid_overlay_rect, name_cell_fixed_width, name_cell_indent, name_col_min_width,
+        name_text_right, overlay_badge_rect, overlay_bleed, overlay_step, scroll_shift, touches,
     };
     use crate::presentation::theme::TextStyle;
     use crate::presentation::theme::typography::create_font;
@@ -3022,5 +3054,65 @@ mod tests {
         assert_eq!(name_cell_indent(96, 200, 10 * INDENT_PER_LEVEL), 115);
         // 上限より浅い階層はそのまま。
         assert_eq!(name_cell_indent(96, 200, 3 * INDENT_PER_LEVEL), 48);
+    }
+
+    /// 名前列の下限幅ちょうどで、テキストへ最小幅がまるごと残る（#1911）。
+    ///
+    /// 下限を 1px 割ると最小幅を満たせない——**その 1px が「借りてきた `COL_MIN_WIDTH`」と
+    /// 「名前セルの下限」を別物にしている**ことの検査。実測（96 DPI・列幅 40）ではここが
+    /// 一致しておらず、テキスト幅が −5 になって名前ラベルも `EDIT` も出なかった。
+    #[test]
+    fn the_name_column_minimum_width_leaves_the_whole_minimum_text_width() {
+        for dpi in [96u32, 120, 144, 192] {
+            let d = dpi as i32;
+            let min_w = name_col_min_width(dpi);
+            let min_text = NAME_MIN_TEXT_WIDTH * d / 96;
+            // `name_cell_geometry` の text.left / text.right と同じ引き算。
+            let text_width = |col_width: i32| {
+                col_width
+                    - CELL_PADDING
+                    - name_cell_fixed_width(dpi)
+                    - name_cell_indent(dpi, col_width, 0)
+            };
+            assert_eq!(
+                text_width(min_w),
+                min_text,
+                "dpi={dpi}: 下限幅でテキストへ最小幅が残らない"
+            );
+            assert!(
+                text_width(min_w - 1) < min_text,
+                "dpi={dpi}: 下限が 1px 緩い（もっと狭くても最小幅を満たしている）"
+            );
+            // 深い階層でも下限幅ならインデントは付かない（頭打ちの境界と同じ点・#1907）。
+            assert_eq!(
+                name_cell_indent(dpi, min_w, 10 * INDENT_PER_LEVEL * d / 96),
+                0
+            );
+        }
+        // 96 DPI の実測値を式で固定する: 4(padding) + 41(fixed) + 40(min_text)。
+        assert_eq!(name_col_min_width(96), 85);
+    }
+
+    /// 列幅が下限に満たなくても、名前テキストの矩形は反転しない（#1911）。
+    ///
+    /// 列幅を押さえられない経路がツリーに残る（`col_width = client_width`）ので、幾何の側でも
+    /// 受ける。反転した矩形は `draw_name_text` が捨てるだけで済まず、
+    /// [`inline_edit::edit_rect`] 経由で `CreateWindowExW` に**負の幅**が渡る
+    /// （実測: 96 DPI・列幅 40 で `EDIT` の幅が 0 になった）。
+    ///
+    /// [`inline_edit::edit_rect`]: super::super::inline_edit
+    #[test]
+    fn a_narrow_name_column_never_yields_an_inverted_text_rect() {
+        const TEXT_LEFT: i32 = 41; // 96 DPI の fixed（level 0・col_x = 0）
+        for col_width in 0..=120 {
+            let right = name_text_right(0, col_width, TEXT_LEFT);
+            assert!(
+                right >= TEXT_LEFT,
+                "col_width={col_width}: 矩形が反転した（right={right} < left={TEXT_LEFT}）"
+            );
+        }
+        // 余地があるときは素の右端のまま（正規化が広い側まで食い込まない）。
+        assert_eq!(name_text_right(0, 240, TEXT_LEFT), 236);
+        assert_eq!(name_text_right(100, 240, TEXT_LEFT), 336);
     }
 }
