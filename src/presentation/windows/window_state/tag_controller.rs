@@ -33,6 +33,7 @@
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
 use crate::application::navigator::item_identity_key;
+use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::FileItem;
 use crate::domain::tag::{Tag, TagId, TagStore};
 use crate::presentation::components::toast_notification::ToastOptions;
@@ -86,26 +87,23 @@ impl TagController {
         targets
     }
 
-    /// [`selected_targets`](Self::selected_targets) のキーだけ。付け外しのように項目を
-    /// 要さない経路で使う。
-    pub fn selected_keys(state: &WindowState) -> Vec<String> {
-        Self::selected_targets(state)
-            .into_iter()
-            .map(|t| t.key)
-            .collect()
-    }
-
     /// メニューに並べるタグ 1 件の見え方（#1455）。
     ///
     /// - **チェック**は「見えている状態」——選択の全部にそのタグが付いているか。手動付与か
     ///   ルール由来かは問わない。バッジが出ているのにメニューが空欄では、見えているものと
     ///   メニューが食い違う。
-    /// - **可否**は「押したら見えているものが変わるか」。選択の**全部が**ルールでそのタグを
-    ///   得ている項目は、付けても外しても表示は変わらない（外しても手動付与が無く、付けても
-    ///   既に出ている）ので押せなくする。
+    /// - **可否**は「押したら**見えているものが変わるか**」。
     ///
-    /// 一部の項目だけがルール由来のときは**押せるままにする**。残りの項目には効くので、
-    /// 「押しても何も起きない」にはならない。
+    /// 押した結果は 2 通りしかない（[`handle_toggle_tag`](Self::handle_toggle_tag)）。全部に
+    /// 付いていれば手動付与を外し、そうでなければ全部に付ける。後者は「付いていない対象が
+    /// ある」が前提なので必ず変わる。前者で変わるのは**手動で付いていて、かつルールが
+    /// 配っていない**対象があるときだけ——ルールも配っている対象は、手動付与を落としても
+    /// バッジが残る。
+    ///
+    /// だから手動付与とルールが**重なっている**対象しか無いときも押せない。そこで押せると、
+    /// 見た目が何も変わらないまま手動付与だけが消え、以後そのタグは「ルール由来のみ」に
+    /// なってメニューから戻せなくなる（横断集約ビューからも黙って外れる）。重複した手動付与を
+    /// 落としたいときは「すべてのタグを外す」を使う——あちらは手動付与だけを見て可否を決める。
     ///
     /// `targets` が空なら「チェックなし・押せない」。空をチェック済みにすると、何も選んで
     /// いないのに全項目付与済みに見える。
@@ -316,7 +314,7 @@ impl TagController {
     ///
     /// **可否とキーを 1 つの呼び出しで返す**のが肝。可否だけを返す形にすると、呼び出し側が
     /// キーをもう一度求めることになり、1 回開くごとに選択数 × 2 の導出になる
-    /// （[`selected_keys`](Self::selected_keys) の doc）。
+    /// （[`selected_targets`](Self::selected_targets) の doc）。
     ///
     /// **押せる場所（コマンドパレット・`[keybindings]`）からは黙って落とさない。** 右クリックの
     /// サブメニューは条件が揃わなければ**出ない**ので理由が要らないが、キーやパレットからは
@@ -540,23 +538,35 @@ impl TagController {
 ///
 /// `WindowState` を要さない形に切り出してあるのは、ここが**押した結果と見えている状態を
 /// 一致させる**規則の本体だから。ウィンドウを組まずに直接検査できる。
-fn menu_state_for(store: &dyn TagStore, targets: &[TagTarget], tag: &TagId) -> TagMenuState {
+fn menu_state_for(store: &TagManager, targets: &[TagTarget], tag: &TagId) -> TagMenuState {
     if targets.is_empty() {
         return TagMenuState::default();
     }
-    let mut checked = true;
-    let mut all_from_rule = true;
+    // 1 件でも付いていなければ「付ける側」で確定するので、そこで打ち切る。右クリックは
+    // タグ件数 × 選択数の走査になり、1 万件を全選択して開く経路が実在する
+    // （[`TagController::selected_targets`] の doc）。
+    let mut removable = false;
     for target in targets {
-        let effective = store
-            .tags_for_item(&target.key, &target.item)
-            .iter()
-            .any(|t| &t.id == tag);
-        checked &= effective;
-        all_from_rule &= effective && !store.tags_for(&target.key).iter().any(|t| &t.id == tag);
+        let manual = store.assigned_ids(&target.key).contains(tag);
+        if manual && removable {
+            // 実効では付いており、外して表示が変わる対象はもう見つかっている。ルールを
+            // 引き直しても結論は動かない。
+            continue;
+        }
+        let by_rule = store
+            .rule_ids_for_item(&target.key, &target.item)
+            .contains(tag);
+        if !manual && !by_rule {
+            return TagMenuState {
+                checked: false,
+                enabled: true,
+            };
+        }
+        removable |= manual && !by_rule;
     }
     TagMenuState {
-        checked,
-        enabled: !all_from_rule,
+        checked: true,
+        enabled: removable,
     }
 }
 
@@ -720,8 +730,8 @@ mod tests {
         assert!(!shape.enabled);
     }
 
-    /// 一部の項目だけがルール由来なら**押せるまま**。残りの項目には効くので、押しても
-    /// 何も起きないことにはならない。
+    /// 一部の項目だけがルール由来なら**押せるまま**。ルールの当たらない項目は手動付与を
+    /// 外せるので、押しても何も起きないことにはならない。
     #[test]
     fn a_partly_rule_granted_tag_is_still_togglable() {
         let (store, red) = store_with_a_tag();
@@ -735,16 +745,34 @@ mod tests {
         assert!(shape.enabled);
     }
 
-    /// 手動付与とルールが重なっている項目も「ルールでしか付いていない」ではない——手動の
-    /// ぶんは外せるので押せる。
+    /// 手動付与とルールが**重なっている**項目も押せない。押せると、見た目が何も変わらない
+    /// まま手動付与だけが消え、以後そのタグは「ルール由来のみ」になってメニューから戻せない
+    /// （横断集約ビューからも黙って外れる）。
     #[test]
-    fn a_tag_granted_both_ways_is_togglable() {
+    fn a_tag_granted_both_ways_is_not_togglable() {
         let (store, red) = store_with_a_tag();
         store.set_rules(vec![TagRule::new(red.clone(), "*.txt", "", true)]);
         let t = target("a.txt");
         store.assign(&t.key, &red);
 
         let shape = menu_state_for(&store, std::slice::from_ref(&t), &red);
+        assert!(shape.checked, "バッジが出ている状態と一致させる");
+        assert!(!shape.enabled);
+        // 手動付与そのものは残る（「すべてのタグを外す」で落とせる逃げ道）。
+        assert!(store.assigned_ids(&t.key).contains(&red));
+    }
+
+    /// ルールが配っていない項目が 1 つでも手動で付いていれば押せる（その項目の表示は変わる）。
+    #[test]
+    fn a_manual_assignment_outside_the_rule_keeps_the_item_togglable() {
+        let (store, red) = store_with_a_tag();
+        store.set_rules(vec![TagRule::new(red.clone(), "*.bak", "", true)]);
+        let overlapped = target("a.bak");
+        let manual_only = target("b.txt");
+        store.assign(&overlapped.key, &red);
+        store.assign(&manual_only.key, &red);
+
+        let shape = menu_state_for(&store, &[overlapped, manual_only], &red);
         assert!(shape.checked);
         assert!(shape.enabled);
     }

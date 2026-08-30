@@ -43,25 +43,24 @@
 //!
 //! # 名前パターン
 //!
-//! 名前条件は [`SearchQuery::term`] に載る。`*` / `?` / `[` を含むときだけ
-//! [`wildcard_to_regex`] の**全体一致**として読み、含まなければ検索と同じ**部分一致**にする。
-//! `*.bak` と打って `.bak` で終わるものだけに当たるのが自然で、かつワイルドカードを使わない
-//! 利用者には検索と同じ意味のままにしておきたいための切り分けである。
+//! 名前条件は [`SearchQuery::term`] に載り、照合は**即時フィルター（#642 / #859）・パターン
+//! 一括マーク（#860）と同じ [`NameMatcher`]** に委ねる。`*` / `?` を含めばワイルドカード
+//! マスクの全体一致、含まなければ部分一致で、`;` 区切りは OR——**読み方をここで再実装しない**。
 //!
-//! **この解釈はここだけに置き、[`SearchQuery::matcher`] は触らない。** 検索の `term` は
-//! #650 から一貫して部分一致で、そちらの意味を変えると既存の検索が黙って別物になる。
-//! ワイルドカードの読み方（`*` / `?` / `[...]`）自体は一括リネーム・ファイルマスクと同じ
-//! [`crate::application::wildcard`] を通すので、アプリ全体で 1 つに保たれる。
+//! 独自に判定を書くと、同じ `[2024]報告` がフィルターでは部分一致、ルールでは文字集合と
+//! 読まれる、という食い違いが生まれる（`NameMatcher` がモード切替の目印を `*` / `?` に
+//! 限っているのはまさにその理由で、角括弧を目印に足すとそういう名前のファイルを部分一致で
+//! 探せなくなる）。
+//!
+//! **[`SearchQuery::matcher`] のほうは触らない。** 検索の `term` は #650 から一貫して部分
+//! 一致で、そちらの意味を変えると既存の検索が黙って別物になる。ルールだけがマスクを読むのは、
+//! 「`*.bak` に印を付ける」がルールの主用途だからである。
 
+use crate::application::name_matcher::NameMatcher;
 use crate::application::navigator::is_key_at_or_under;
-use crate::application::wildcard::wildcard_to_regex;
 use crate::domain::file_system::FileItem;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
-use regex::Regex;
-
-/// 名前パターンをワイルドカードとして読むかを決める文字。1 つでも含めば全体一致になる。
-const WILDCARD_CHARS: [char; 3] = ['*', '?', '['];
 
 /// ルール 1 件。
 ///
@@ -108,10 +107,30 @@ impl TagRule {
 /// 場所の指定を正規 URL へ揃える。空欄は `None`。
 ///
 /// 付与表のキーと同じ [`VirtualPath::to_canonical_url`] を通すのは、比較相手が付与表と同じ
-/// 同一性キーだから。生のパス（`C:\work`）を打たれてもここで揃う。
+/// 同一性キーだから。ここは**利用者が手で打つ唯一の同一性キー**なので、素の変換だけでは
+/// 足りず 2 段の始末が要る。どちらも欠くと、一覧にも `tags.toml` にも正しく見えるのに
+/// **1 件も一致しないルール**ができ、原因が画面から一切読めない。
+///
+/// 1. [`normalize`](VirtualPath::normalize) を通す。末尾の区切り（`C:\work\` →
+///    `file:///C:/work/`）とスラッシュ区切り（`C:/work` → `file:///C%3A%2Fwork`）は、
+///    素の変換では別物の文字列になる。どちらもエクスプローラーからの貼り付けで普通に起きる。
+/// 2. **末尾の `/` を 1 つ落とす。** ドライブルート（`C:\`）の正規 URL は `file:///C:/` で、
+///    配下の判定（[`is_key_at_or_under`]）は「接頭辞一致かつ直後が `/`」なので、末尾に `/` が
+///    残っていると子（`file:///C:/a.txt`）が**必ず外れる**——ドライブ全体を対象にするルールが
+///    絶対に発火しない。落とせば `file:///C:` になり、区切りを足す判定にそのまま乗る。
+///
+/// **大文字小文字は畳まない。** `is_key_at_or_under` はバイト比較で、付与表のキーも一覧が
+/// 辿った経路の綴りをそのまま持つ（アプリのどこにもドライブレターを揃える処理は無い）。
+/// ここだけ揃えると、小文字で辿っている一覧に対して**新たに**一致しなくなる。
 fn normalize_under(under: &str) -> Option<String> {
     let trimmed = under.trim();
-    (!trimmed.is_empty()).then(|| VirtualPath::from_string(trimmed).to_canonical_url())
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = VirtualPath::from_string(trimmed)
+        .normalize()
+        .to_canonical_url();
+    Some(url.strip_suffix('/').unwrap_or(&url).to_string())
 }
 
 /// [`parse_condition`] の結果。落としたトークンを添えて返す。
@@ -145,52 +164,11 @@ pub fn parse_condition(text: &str) -> ParsedCondition {
     ParsedCondition { query, dropped }
 }
 
-/// 名前条件の読み方。
-enum NameMatch {
-    /// 名前で絞らない。
-    Any,
-    /// 部分一致（小文字化済み）。検索の `term` と同じ意味。
-    Substring(String),
-    /// ワイルドカードの全体一致（大文字小文字を区別しない）。
-    Wildcard(Regex),
-}
-
-impl NameMatch {
-    fn compile(term: &str) -> Self {
-        if term.is_empty() {
-            return Self::Any;
-        }
-        if !term.contains(WILDCARD_CHARS) {
-            return Self::Substring(term.to_lowercase());
-        }
-        let (pattern, _) = wildcard_to_regex(term);
-        // `wildcard_to_regex` はリテラルを escape し、成立しない文字集合も literal へ落とすので
-        // 失敗はまず起きない。それでも駄目なら部分一致へ倒す——一致しない側へ倒すと、
-        // ルールが黙って効かなくなって気づけない。
-        match Regex::new(&format!("(?i){pattern}")) {
-            Ok(re) => Self::Wildcard(re),
-            Err(e) => {
-                log::warn!(
-                    "Tag rule name pattern {term:?} did not compile ({e}); matching as a substring"
-                );
-                Self::Substring(term.to_lowercase())
-            }
-        }
-    }
-
-    fn matches(&self, name: &str) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Substring(needle) => name.to_lowercase().contains(needle),
-            Self::Wildcard(re) => re.is_match(name),
-        }
-    }
-}
-
 /// 前処理済みのルール 1 件。
 struct CompiledRule {
     tag: TagId,
-    name: NameMatch,
+    /// 名前条件。`None` なら名前で絞らない。読み方は即時フィルターと共通（#859）。
+    name: Option<NameMatcher>,
     /// 名前条件を抜いた残り（`type:` / `after:` …）。#1356 が足すトークンもここを通る。
     /// 条件が残っていなければ `None` で、その場合は照合器を組まない。
     rest: Option<SearchQuery>,
@@ -222,7 +200,7 @@ impl TagRuleSet {
                     rest.term = String::new();
                     CompiledRule {
                         tag: r.tag.clone(),
-                        name: NameMatch::compile(&r.query.term),
+                        name: NameMatcher::parse(&r.query.term),
                         rest: (!rest.is_empty()).then_some(rest),
                         under: r.under.clone(),
                     }
@@ -246,6 +224,9 @@ impl TagRuleSet {
     /// ここへ持てない）ので、そこへ届く前に落ちる行が多いほど安く済む。
     pub fn tags_for(&self, key: &str, item: &FileItem) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
+        // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。
+        // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。
+        let mut name_lower: Option<String> = None;
         for rule in &self.rules {
             if out.contains(&rule.tag) {
                 continue; // 同じタグを配る 2 本目は評価するまでもない。
@@ -255,8 +236,11 @@ impl TagRuleSet {
             {
                 continue;
             }
-            if !rule.name.matches(&item.name) {
-                continue;
+            if let Some(name) = &rule.name {
+                let lower = name_lower.get_or_insert_with(|| item.name.to_lowercase());
+                if !name.matches(lower) {
+                    continue;
+                }
             }
             if let Some(rest) = &rule.rest
                 && !rest.matcher().matches(item)
@@ -330,11 +314,34 @@ mod tests {
         );
     }
 
+    /// 文字集合はマスクの**中で**だけ効く。`*` / `?` が無ければ角括弧だけでマスクへ倒さない。
     #[test]
-    fn a_character_class_pattern_works() {
-        let rules = [rule("img[0-9].png", "")];
-        assert_eq!(applied(&rules, "img3.png"), vec![tag("t1")]);
-        assert!(applied(&rules, "imgx.png").is_empty());
+    fn a_character_class_works_inside_a_mask() {
+        let rules = [rule("img[0-9]?.png", "")];
+        assert_eq!(applied(&rules, "img3a.png"), vec![tag("t1")]);
+        assert!(applied(&rules, "imgxa.png").is_empty());
+    }
+
+    /// **角括弧だけではマスクにしない**（`NameMatcher` #859 と同じ判断）。ここを揃えないと、
+    /// 同じ `[2024]報告` が即時フィルターでは部分一致で引けるのにルールでは文字集合と読まれ、
+    /// `[2024]報告書.xlsx` に一生当たらない。
+    #[test]
+    fn brackets_alone_do_not_switch_to_mask_mode() {
+        let rules = [rule("[2024]報告", "")];
+        assert_eq!(applied(&rules, "[2024]報告書.xlsx"), vec![tag("t1")]);
+        assert!(
+            applied(&rules, "2報告").is_empty(),
+            "文字集合として読んでいない"
+        );
+    }
+
+    /// `;` 区切りの OR も即時フィルターと同じに効く（読み方を `NameMatcher` へ委ねた結果）。
+    #[test]
+    fn semicolon_separated_masks_are_ored() {
+        let rules = [rule("*.jpg;*.png", "")];
+        assert_eq!(applied(&rules, "a.jpg"), vec![tag("t1")]);
+        assert_eq!(applied(&rules, "a.png"), vec![tag("t1")]);
+        assert!(applied(&rules, "a.gif").is_empty());
     }
 
     // ---- 条件トークン ----
@@ -409,6 +416,42 @@ mod tests {
             rule.under,
             Some(VirtualPath::from_string(r"C:\work").to_canonical_url())
         );
+    }
+
+    /// **ドライブルートを対象にできる。** 素の正規 URL は `file:///C:/` で末尾に `/` が残り、
+    /// 「接頭辞一致かつ直後が `/`」の配下判定から子が必ず外れる——ドライブ全体のルールが
+    /// 絶対に発火しない状態になっていた。
+    #[test]
+    fn a_drive_root_scope_matches_everything_on_that_drive() {
+        let set = TagRuleSet::compile(&[rule("*.txt", r"C:\")]);
+        for path in [r"C:\a.txt", r"C:\work\a.txt", r"C:\work\docs\a.txt"] {
+            let key = VirtualPath::from_string(path).to_canonical_url();
+            assert_eq!(
+                set.tags_for(&key, &item("a.txt")),
+                vec![tag("t1")],
+                "{path} が対象から外れている"
+            );
+        }
+        // 別のドライブは対象外（区切りを足す判定がそのまま効く）。
+        let other = VirtualPath::from_string(r"D:\a.txt").to_canonical_url();
+        assert!(set.tags_for(&other, &item("a.txt")).is_empty());
+    }
+
+    /// 末尾に区切りを付けて書いても同じ場所として扱う（貼り付けで普通に起きる形）。
+    #[test]
+    fn a_trailing_separator_in_the_scope_is_ignored() {
+        let with = TagRule::new(tag("t1"), "*.txt", r"C:\work\", true);
+        let without = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
+        assert_eq!(with.under, without.under);
+    }
+
+    /// スラッシュ区切りで書いても同じ場所として扱う。素の変換ではセグメント全体が
+    /// パーセントエンコードされて（`file:///C%3A%2Fwork`）別物になる。
+    #[test]
+    fn a_forward_slash_scope_resolves_to_the_same_place() {
+        let slash = TagRule::new(tag("t1"), "*.txt", "C:/work", true);
+        let backslash = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
+        assert_eq!(slash.under, backslash.under);
     }
 
     /// 配下の判定は区切りを足して行う。足さないと `C:\work2` が `C:\work` の配下に見え、

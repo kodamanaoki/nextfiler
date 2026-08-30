@@ -175,6 +175,19 @@ impl TagManager {
         self.rebuild_rules();
     }
 
+    /// この項目へ**自動付与ルールだけ**が配るタグ ID を返す（#1455）。手動付与は含まない。
+    ///
+    /// [`TagStore::tags_for_item`] が返す実効の付与と、[`assigned_ids`](Self::assigned_ids) が
+    /// 返す手動付与だけでは、「手動で付いていて、かつルールも配っている」対象を見分けられない
+    /// （どちらの口でも真になる）。その区別が要るのはメニューの可否
+    /// （`TagController::menu_state`）で、**手動付与を外しても表示が変わらない対象**を
+    /// 押せなくするために引く。
+    ///
+    /// 表示順に整えず ID のまま返すのは、問いが「付いているか」の可否だけだから。
+    pub fn rule_ids_for_item(&self, key: &str, item: &FileItem) -> Vec<TagId> {
+        self.rule_set().tags_for(key, item)
+    }
+
     /// 評価すべき自動付与ルールを持っているか。
     ///
     /// 無効なルールと条件の無いルールは数えない（[`TagRuleSet::compile`] が落とす）ので、
