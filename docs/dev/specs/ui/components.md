@@ -62,6 +62,7 @@ MainWindow（HWND / GWLP_USERDATA → WindowState）
         ├─ tree_view_state: TreeViewState
         │   └─ view: Box<dyn TreeViewOperation> → ItemListView（ツリーモード）
         ├─ toast_manager: ToastManager → NextFilerToast ×N
+        │   └─ history: NotificationHistory（#1411。出した通知の控え。窓は持たない）
         └─ panels: Vec<Box<dyn Panel>>（#483。AddressBarPanel / TreeViewPanel）
 ```
 

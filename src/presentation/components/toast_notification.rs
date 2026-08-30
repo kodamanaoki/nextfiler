@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use super::notification_history::NotificationHistory;
 use crate::presentation::glyph_icon::{self, glyph};
 use crate::presentation::theme::ColorTokens;
 
@@ -65,7 +66,7 @@ static TOAST_CLASS_ONCE: Once = Once::new();
 
 /// トーストの種類。ライト/ダークでは左端のアクセントバーの色に、ハイコントラストでは
 /// 左端のグリフの形に反映される（#1108）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     /// 情報（`SystemFillColorAttention` = 青）
     Info,
@@ -193,6 +194,8 @@ pub struct ToastManager {
     colors: ToastColors,
     /// 現在表示中のトースト HWND 一覧（下から上へ積み上げ）
     active_toasts: Vec<HWND>,
+    /// 出した通知の履歴（#1411）。自動消去されたトーストを後から見返すための控え。
+    history: NotificationHistory,
 }
 
 impl ToastManager {
@@ -207,6 +210,7 @@ impl ToastManager {
             dpi,
             colors,
             active_toasts: Vec::new(),
+            history: NotificationHistory::new(),
         }
     }
 
@@ -236,8 +240,18 @@ impl ToastManager {
         px * self.dpi as i32 / 96
     }
 
+    /// 出した通知の履歴（#1411）。一覧ダイアログが読む。
+    pub fn history(&self) -> &NotificationHistory {
+        &self.history
+    }
+
     /// トーストを表示する。同時に複数表示した場合は下から上へ積み上がる。
     pub fn show(&mut self, options: ToastOptions) {
+        // 履歴へ控える（#1411）。**ウィンドウの生成可否より前に**記録するのは、ここが
+        // 「通知を出す」という動詞の唯一の合流点だから——`CreateWindowExW` が失敗した
+        // 通知こそ利用者は一度も見ていないので、成功したものだけ残すのは逆向きになる。
+        self.history.push(options.kind, options.message.clone());
+
         // 既に閉じられたウィンドウを除去
         self.active_toasts
             .retain(|&hwnd| unsafe { IsWindow(Some(hwnd)).as_bool() });

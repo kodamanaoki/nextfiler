@@ -211,6 +211,13 @@ fn every_class_is_one_the_builder_can_judge() {
 ///
 /// この検査が届かないのは、この関数を使わずに x 座標を自前で計算する帯（`about_dialog` の
 /// ように幅が不揃いなもの）。そちらは `GroupMember::Button` を書いてあることを目視で確かめる。
+///
+/// **文書としての言及は帯ではない**（#1411）。`BUTTON_W` の doc コメントはこの関数を
+/// 名指しして「幅を 2 か所に持つな」と書いてあるが、そこにも綴りが現れる。その位置では
+/// `button_count_arg` が個数を取り出せず `None`（= 1 個ではない）に倒れるため、
+/// **ボタンが 1 個しかないダイアログまで帯と誤認**していた。他の 2 つの検査と同じく
+/// [`only_in_comment`] を通す——落とすのはコメント中の綴りだけなので、実際の呼び出しは
+/// 従来どおり全部見る。
 #[test]
 fn a_row_of_buttons_declares_which_ones_continue_the_group() {
     let mut offenders = Vec::new();
@@ -220,9 +227,16 @@ fn a_row_of_buttons_declares_which_ones_continue_the_group() {
             continue; // 帯を組む関数そのもの（個数は呼び出し側が決める）
         }
         let production = production_part(&text).join("\n");
-        let has_row = production
-            .match_indices(BUTTON_ROW_MARKER)
-            .any(|(at, _)| button_count_arg(&production[at..]).is_none_or(|count| count != "1"));
+        let has_row = production.match_indices(BUTTON_ROW_MARKER).any(|(at, _)| {
+            let line_start = production[..at].rfind('\n').map_or(0, |n| n + 1);
+            let line_end = production[at..]
+                .find('\n')
+                .map_or(production.len(), |n| at + n);
+            if only_in_comment(&production[line_start..line_end], at - line_start) {
+                return false;
+            }
+            button_count_arg(&production[at..]).is_none_or(|count| count != "1")
+        });
         if !has_row {
             continue;
         }

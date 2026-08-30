@@ -7,6 +7,7 @@ pub mod home_view;
 pub mod info_tip;
 pub mod menu;
 pub mod menu_builder;
+pub mod notification_history;
 pub mod omnibar;
 pub mod pane;
 pub mod popup_menu;

@@ -54,6 +54,22 @@ dispatch_commands! {
         }
     }
 
+    menu::IDM_TOOLS_NOTIFICATIONS => {
+        // 通知履歴（#1411、ツールメニュー / コマンドパレット）。控えは `ToastManager` が
+        // 持つ。それが未初期化（親 HWND 確定前）なら空の履歴で開く——その状態ではトーストが
+        // 1 件も出ていないので中身は同じだが、**押しても何も開かない**状態を作らないため
+        // （id 定義・掲載・登録が揃っていてハンドラーだけ無反応だった #1183 と同じ形になる）。
+        use crate::presentation::components::notification_history::NotificationHistory;
+        let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
+        let empty = NotificationHistory::new();
+        let history = state
+            .ui
+            .toast_manager
+            .as_ref()
+            .map_or(&empty, |toast| toast.history());
+        crate::presentation::dialogs::notification_history_dialog::show(window, history, ui_font);
+    }
+
     menu::IDM_HELP_ABOUT => {
         // バージョン情報（#1183、メニュー専用）。id 定義・メニューバー掲載・コマンド
         // レジストリ登録はあったのに、ここが無かったので押しても何も起きなかった。

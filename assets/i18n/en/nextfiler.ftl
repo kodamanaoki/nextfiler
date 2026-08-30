@@ -175,6 +175,8 @@ menu-file-extract = Extract(&U)...
 menu-file-split = Split File(&S)...
 menu-file-join = Join Files(&J)...
 menu-user-commands = User Commands(&U)...
+# Notification history (#1411). N is the mnemonic still free in the Tools menu.
+menu-notifications = Notification History(&N)...
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
 menu-settings-export = Export Settings(&E)...
@@ -338,6 +340,7 @@ cmd-settings-open = Settings
 cmd-settings-export = Export Settings
 cmd-settings-import = Import Settings
 cmd-window-center = Center Window
+cmd-notifications = Notification History
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections
 cmd-sftp-connect = SFTP Connect
@@ -1612,3 +1615,18 @@ transfer-report-summary = { $count } item(s) were not transferred. Check the one
 transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
+
+# Notification history (#1411). Look back at the last 50 toasts of this session.
+notification-history-title = Notification History
+notification-history-col-time = Time
+notification-history-col-kind = Kind
+notification-history-col-message = Message
+notification-history-summary = Showing the { $count } most recent notification(s), newest first.
+# An empty history gets its own wording rather than a count of zero, which would not tell
+# "nothing has been shown yet" apart from "something is broken".
+notification-history-empty = No notifications have been shown yet.
+# Toast kinds (`ToastKind`), shown in the Kind column.
+notification-kind-info = Info
+notification-kind-success = Success
+notification-kind-warning = Warning
+notification-kind-error = Error

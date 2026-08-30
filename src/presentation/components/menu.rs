@@ -502,6 +502,13 @@ define_menu_ids! {
     /// 繋がる。既定キーは持たない（メニューとコマンドパレットから起動）。
     IDM_TOOLS_FIND_DUPLICATES;
 
+    /// 通知履歴の一覧（#1411）。自動消去されたトーストを種別・本文・発生時刻の組で新しい順に
+    /// 出す読むだけのダイアログ。控えているのは
+    /// [`NotificationHistory`](crate::presentation::components::notification_history::NotificationHistory)
+    /// で、セッション内の直近 50 件のみ（永続化しない）。既定キーは持たない
+    /// （メニューとコマンドパレットから起動。`[keybindings]` で任意に割り当てられる）。
+    IDM_TOOLS_NOTIFICATIONS;
+
     /// タグの管理（#1317）。作成・改名・色変更・削除を行うダイアログを開く。付与/解除そのものは
     /// タグ一覧の帯（[`TAG_CMD_FIRST`]）が受け持つ。
     IDM_TAGS_MANAGE;
@@ -927,6 +934,12 @@ const MENUBAR: &[MenuSection] = &[
             // ポップアップへ載せる——メニューバーは起動時に 1 度だけ組み立てるので、設定を
             // 変えたのに次の起動まで反映されない状態になる。
             MenuNode::Item(IDM_TOOLS_USER_COMMANDS),
+            MenuNode::Separator,
+            // 通知履歴（#1411）。ヘルプ（アプリの使い方の説明）でも表示メニュー（窓の部品と
+            // 表示モードのトグル帯）でもなく、単発で開く実用ダイアログの帯であるここへ置く。
+            // 既定キーを持たないので、メニューが唯一の常設の入口（ほかはパレットと
+            // `[keybindings]` での任意割当）。
+            MenuNode::Item(IDM_TOOLS_NOTIFICATIONS),
         ],
     },
     MenuSection {
