@@ -1,20 +1,24 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{DeleteOutcome, RestoreOutcome};
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    GPS_FASTPROPERTIESONLY, IPropertyStore, PSGetPropertyKeyFromName,
+};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu,
-    IEnumShellItems, ILFree, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
-    SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW, SHEmptyRecycleBinW,
-    SHGetIDListFromObject, SHParseDisplayName, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW, ShellExecuteW,
+    IEnumShellItems, ILFree, IShellItem, IShellItem2, SEE_MASK_INVOKEIDLIST,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHELLEXECUTEINFOW,
+    SHEmptyRecycleBinW, SHGetIDListFromObject, SHParseDisplayName, SIGDN,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellExecuteExW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, SW_SHOW, SW_SHOWNORMAL,
 };
-use windows::core::{PCSTR, PCWSTR};
+use windows::core::{BSTR, Interface, PCSTR, PCWSTR, w};
 
 use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
 
@@ -401,6 +405,133 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
         return (outcome, Err(AppError::RestoreFailed(failed)));
     }
     (outcome, Ok(()))
+}
+
+/// 「元の場所」が `root` 配下にあるごみ箱項目だけを復元する（#1920。**テストの掃き出し専用**）。
+///
+/// 戻り値は `(復元を試みた件数, 結果)`。1 件も当たらなければ `(0, Ok(()))`。
+///
+/// # なぜ `$R` パスでなく「元の場所」で選ぶのか
+///
+/// [`restore_items`] は削除時に捕捉した `$R` パスで突き合わせる。テストが自分で送った分は
+/// それで足りる（#1786 の `Recycled`）が、**ジョブの内部で起きるごみ箱送り**——FS 跨ぎ move の
+/// 出所削除（`jobs.rs`）——は捕捉結果を捨てるので、テストへは何も届かない。届く材料は
+/// 「出所が自分の一時ディレクトリの下にあった」ことだけなので、突き合わせをそちらへ移す。
+///
+/// 目印は `TEMP_DIR_PREFIX` と PID が入った一時ディレクトリ名（#1786）なので、`root` を渡す側が
+/// 他人の項目を巻き込む余地は無い。**`root` に広いパスを渡してはならない**——この関数は
+/// 渡された範囲を無条件に掃き出す。
+///
+/// # 列挙は 1 回
+///
+/// 「元の場所で選ぶ → [`restore_items`] へ `$R` パスを渡す」と書くと、選ぶときと突き合わせる
+/// ときで**ごみ箱を 2 回列挙する**。ごみ箱の列挙は中身に比例する（実測 8170 件で数百 ms〜秒。
+/// #1571）ので、ここは選んだその場で [`invoke_undelete`] する。
+///
+/// # 元の場所は `System.Recycle.DeletedFrom`
+///
+/// PKEY 定数は windows-rs に無いので [`PSGetPropertyKeyFromName`] で名前から引く。GUID を
+/// ソースへ書き写すと**綴りを間違えても静かに 0 件**になる（＝掃き出しが効かないまま緑）が、
+/// 名前で引けば失敗が `Err` で出る。
+pub(crate) fn restore_items_deleted_under(
+    root: &Path,
+    window: Option<isize>,
+) -> (usize, Result<(), AppError>) {
+    let hwnd = window
+        .map(|w| HWND(w as *mut _))
+        .unwrap_or(HWND(std::ptr::null_mut()));
+
+    let key = match deleted_from_key() {
+        Ok(k) => k,
+        Err(e) => return (0, Err(e)),
+    };
+    let children = match enumerate_recycle_bin() {
+        Ok(v) => v,
+        Err(e) => return (0, Err(e)),
+    };
+
+    let mut tried = 0usize;
+    let mut failed = 0usize;
+    for child in children {
+        // SAFETY: `child` は列挙が返した有効な IShellItem。COM は呼び出し側で初期化済み。
+        let Some(from) = (unsafe { deleted_from(&child, &key) }) else {
+            continue;
+        };
+        if !is_under(&from, root) {
+            continue;
+        }
+        tried += 1;
+        // **1 件の失敗で打ち切らない**（[`restore_all_items`] と同じ理由）。打ち切ると後続の
+        // 戻せる項目まで巻き添えになり、残骸が減らない。
+        if let Err(e) = invoke_undelete(&child, hwnd) {
+            log::warn!("掃き出しの復元に失敗しました（{}）: {e}", from.display());
+            failed += 1;
+        }
+    }
+
+    if failed > 0 {
+        return (tried, Err(AppError::RestoreFailed(failed)));
+    }
+    (tried, Ok(()))
+}
+
+/// `System.Recycle.DeletedFrom` の [`PROPERTYKEY`]。
+fn deleted_from_key() -> Result<PROPERTYKEY, AppError> {
+    let mut key = PROPERTYKEY::default();
+    // SAFETY: 名前は静的な null 終端 UTF-16。`key` は有効な書き込み先。
+    unsafe { PSGetPropertyKeyFromName(w!("System.Recycle.DeletedFrom"), &mut key) }.map_err(
+        |e| {
+            AppError::Io(std::io::Error::other(format!(
+                "Failed to resolve System.Recycle.DeletedFrom: {}",
+                e
+            )))
+        },
+    )?;
+    Ok(key)
+}
+
+/// ごみ箱項目の「元の場所」（削除前の**親フォルダー**）。取れなければ `None`。
+///
+/// 綴りは **`OsString` で無損失に**取る（#1789）。妥当な UTF-16 でない名前（#1563）を含む
+/// パスを lossy へ畳むと、`root` 配下の判定が別のパスの判定に化ける。
+///
+/// 読み出しは [`GPS_FASTPROPERTIESONLY`]。`GPS_DEFAULT` は値を持たない項目に対して**実体へ
+/// 問い合わせに行く**ので、到達できないドライブ 1 件で 513ms ブロックする（`shell_filesystem`
+/// の実測）。ごみ箱の項目数ぶん回るループの中なので、ここで遅いハンドラーを踏んではならない。
+///
+/// # Safety
+/// `item` は有効な `IShellItem` で、COM は初期化済みでなければならない。
+unsafe fn deleted_from(item: &IShellItem, key: &PROPERTYKEY) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: 呼び出し側の契約により `item` は有効で COM は初期化済み。`cast` /
+    //         `GetPropertyStore` / `GetValue` は失敗を `Result` で返すため、この
+    //         プロパティを持たない項目でも `None` へ落ちるだけ。`PROPVARIANT` と `BSTR` は
+    //         どちらも RAII で解放される。
+    unsafe {
+        let item2 = item.cast::<IShellItem2>().ok()?;
+        let store = item2
+            .GetPropertyStore::<IPropertyStore>(GPS_FASTPROPERTIESONLY)
+            .ok()?;
+        let value = store.GetValue(key).ok().filter(|v| !v.is_empty())?;
+        // `PropVariantToBSTR` 経由。`VT_LPWSTR` で入っている値もここで文字列へ寄る。
+        let text = BSTR::try_from(&value).ok()?;
+        // `BSTR` は `[u16]` へ `Deref` する。**`String` へは寄せない**——`to_string()` は
+        // 妥当な UTF-16 でない綴りを潰す（#1789 と同じ罠）。
+        let os = std::ffi::OsString::from_wide(&text);
+        (!os.is_empty()).then(|| PathBuf::from(os))
+    }
+}
+
+/// `path` が `root` と同じか、その配下か。
+///
+/// 判定は祖先を 1 段ずつ [`same_path`] で比べる。文字列の接頭辞で見ると
+/// `…\nextfiler_test_1_a` が `…\nextfiler_test_1_ab` の配下に見えるし、区切り文字を足す形に
+/// しても大小の非区別を自前で書く羽目になる。
+///
+/// [`same_path`]: crate::infrastructure::path_identity::same_path
+fn is_under(path: &Path, root: &Path) -> bool {
+    path.ancestors()
+        .any(|a| crate::infrastructure::path_identity::same_path(a, root))
 }
 
 /// ごみ箱を空にする（#1326）。
@@ -1160,6 +1291,65 @@ mod match_tests {
         let remaining = remaining_of(std::slice::from_ref(&stored));
 
         assert_eq!(match_position(&remaining, &[name_of(&other), None]), None);
+    }
+}
+
+/// 掃き出しの範囲判定（#1920）。
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    /// 範囲は「同じ」と「配下」の 2 つ。**兄弟の名前が接頭辞になっている形を配下と読まない。**
+    ///
+    /// 一時ディレクトリ名は `nextfiler_test_<PID>_<乱数>` で、同じ PID の別のテストが
+    /// `…_7316_13wNE0` と `…_7316_13wNE0x` を同時に持ちうる。素の文字列接頭辞で見ると
+    /// **他のテストが送った項目まで掃き出す**——そちらのガードが復元しようとして失敗し、
+    /// 無関係な赤になる。
+    #[test]
+    fn the_scope_is_the_directory_itself_and_below_it_only() {
+        let root = Path::new(r"C:\Temp\nextfiler_test_1_a");
+
+        assert!(is_under(root, root), "自分自身は範囲の内");
+        assert!(is_under(Path::new(r"C:\Temp\nextfiler_test_1_a\src"), root));
+        assert!(is_under(
+            Path::new(r"C:\Temp\nextfiler_test_1_a\src\deep"),
+            root
+        ));
+
+        assert!(
+            !is_under(Path::new(r"C:\Temp\nextfiler_test_1_ab"), root),
+            "名前が接頭辞なだけの兄弟を配下と読んではならない"
+        );
+        assert!(
+            !is_under(Path::new(r"C:\Temp\nextfiler_test_1_ab\src"), root),
+            "その配下も同じ"
+        );
+        assert!(!is_under(Path::new(r"C:\Temp"), root), "親は範囲の外");
+        assert!(!is_under(Path::new(r"D:\Temp\nextfiler_test_1_a"), root));
+    }
+
+    /// 大文字小文字は区別しない（シェルが返す綴りと `TempDir` の綴りが揃う保証は無い）。
+    #[test]
+    fn the_scope_ignores_case() {
+        assert!(is_under(
+            Path::new(r"C:\TEMP\NEXTFILER_TEST_1_A\SRC"),
+            Path::new(r"C:\Temp\nextfiler_test_1_a")
+        ));
+    }
+
+    /// プロパティ名が実在すること。
+    ///
+    /// 名前を間違えても**コンパイルは通る**（文字列なので）。間違えたまま気付かないと
+    /// 掃き出しは常に 0 件になり、残骸が戻ったことに誰も気付かない——`verb` 名を定数で
+    /// 共有している理由（[`UNDELETE_VERB`]）と同じ性質。
+    ///
+    /// `PSGetPropertyKeyFromName` は **COM 初期化を要求する**（未初期化だと
+    /// `CO_E_NOTINITIALIZED` を返す。実測）。掃き出しを使う側も同じなので、
+    /// [`SweptTempDir`](crate::tests::recycle_bin::SweptTempDir) は `ComScope` と併せて使う。
+    #[test]
+    fn the_deleted_from_property_name_resolves() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        deleted_from_key().expect("System.Recycle.DeletedFrom が引けない");
     }
 }
 

@@ -262,10 +262,17 @@ fn the_sanctioned_guard_is_alive() {
     let src = std::fs::read_to_string(&owner).expect("集約先を読めない");
     let code = lex(&src).masked;
     // 「送る入口」「drop で回収する」「復元を実際に呼ぶ」の 3 つが揃って初めて機構になる。
+    //
+    // 掃き出し（#1920）も同じ 3 つで見る。あちらは**テストが送っていない**項目を相手にする
+    // ので、中身を空にしても「送った項目が残っていない」型の検査には掛からない——
+    // `SweptTempDir` を持つテストが緑のまま、実ごみ箱に残骸が戻る。
     for name in [
         "struct Recycled",
         "impl Drop for Recycled",
         "restore_items(",
+        "struct SweptTempDir",
+        "impl Drop for SweptTempDir",
+        "restore_items_deleted_under(",
     ] {
         assert!(
             code.contains(name),
