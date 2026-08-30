@@ -66,19 +66,57 @@ const fn composite(argb: u32, base_rgb: u32) -> COLORREF {
 /// アクセントを明度最大（HSV の V=100%）へ正規化し、白地へ `alpha`（0..=255）で薄めた
 /// 「アクセントの淡色」を返す。Explorer ライトテーマのリスト選択 #CCE8FF / hover #E5F3FF は、
 /// 既定アクセント #0078D4 に対しこの式（alpha 20% / 10%）で ±1/255 に一致する（#731 実測）。
+///
+/// 白地を薄く染める力は「白からどれだけ引けるか」＝正規化後の**最暗チャンネルの深さ**で決まる。
+/// 彩度の低いアクセントは正規化で白へ寄り、無彩色（灰・白）はちょうど #FFFFFF になるので、
+/// そのまま薄めても白のまま——**選択も hover も塗った痕跡が残らない**。染める色味が足りない分は
+/// [`WASH_DARKEST_CHANNEL_CAP`] で明度へ振り替える。
 const fn accent_wash(accent_rgb: u32, alpha: u32) -> u32 {
     let r = (accent_rgb >> 16) & 0xFF;
     let g = (accent_rgb >> 8) & 0xFF;
     let b = accent_rgb & 0xFF;
     let max = if r > g { r } else { g };
     let max = if max > b { max } else { b };
-    if max == 0 {
-        // 黒アクセント（実際には設定不可）は無彩色へ退避。
-        return composite_rgb((alpha << 24) | 0x808080, 0xFFFFFF);
-    }
-    let scaled = ((r * 255 / max) << 16) | ((g * 255 / max) << 8) | (b * 255 / max);
+    // 黒アクセント（実際には設定不可）は正規化の分母が無い。色味ゼロという意味では無彩色と
+    // 同じなので白へ読み替え、下限の振り替えに任せる（結果は灰アクセントと同じ淡色）。
+    let (r, g, b, max) = if max == 0 {
+        (0xFF, 0xFF, 0xFF, 0xFF)
+    } else {
+        (r, g, b, max)
+    };
+    let (r, g, b) = (r * 255 / max, g * 255 / max, b * 255 / max);
+    let min = if r < g { r } else { g };
+    let min = if min < b { min } else { b };
+    // 全チャンネルから一律に引くので、チャンネル間の差＝色味はそのまま残る。
+    let dim = min.saturating_sub(WASH_DARKEST_CHANNEL_CAP);
+    let scaled = ((r - dim) << 16) | ((g - dim) << 8) | (b - dim);
     composite_rgb((alpha << 24) | scaled, 0xFFFFFF)
 }
+
+/// [`accent_wash`] の正規化後、最暗チャンネルに許す上限（40%）。超えた分は全チャンネルから
+/// 一律に引き、白へ潰れたぶんの色味を明度で補う。
+///
+/// **動くのは正規化後の最暗チャンネル（元色の `min / max` × 255）がこの上限を超えるアクセント**
+/// ＝ HSV 彩度 `S = 1 - min / max` が **60% を割る**側で、無彩色（S = 0%）はその極。
+/// **「無彩色だけの話」ではない**——S が 60% を割れば色味を持つアクセントも動く（S = 50% の
+/// #8080FF はライト hover が #F2F2FF → #EFEFFC、S = 17% の #69797E は #FBFEFF → #EFF3F4）。
+/// S が 60% 以上なら 1 bit も動かない（既定 #0078D4 は S = 100% で正規化後の最暗 0、赤
+/// #D13438 は S = 75% で 63、#C30052 は S = 100% で 0、境界ちょうどの #6666FF は S = 60% で
+/// 102＝上限と同値なので引かれない）。
+///
+/// 値は「無彩色アクセントのライト hover が地 #F9F9F9 から彩度のあるアクセントと同程度
+/// （|ΔR|+|ΔG|+|ΔB| で 30。既定 31 / 赤 33）離れ、かつ選択（#E0E0E0）が非アクティブ塗り
+/// [`LIST_SELECTION_INACTIVE_LIGHT`] と潰れない」ところから採った。
+///
+/// **無彩色では「選択 + hover」#D8D8D8 が非アクティブ塗り #D9D9D9 の隣（距離 3）に着く。**
+/// これは上限では解けない。上げれば選択が地へ寄って見えなくなり（0x80 で選択の距離 57・
+/// 0x50 では選択自身が非アクティブと距離 9）、非アクティブ塗りの**下**へ確実に抜けるまで
+/// 下げると（0x20 で「選択 + hover」の距離 42）今度は hover 51 / 選択 117 になって、
+/// 彩度のあるアクセント（31 / 67）と強さが揃わなくなる。#D9D9D9 はアクセント非依存の
+/// Explorer 実測値（#731）なので、無彩色では「地 249 〜 非アクティブ 217」の狭い帯に
+/// hover・選択・選択 + hover を並べるほかない。詰めきれないものとして
+/// [`tests::an_achromatic_accent_still_paints_a_visible_hover_and_selection`] が値ごと固定する。
+const WASH_DARKEST_CHANNEL_CAP: u32 = 0x66;
 
 // ============================================================
 // アクセントカラー
@@ -799,9 +837,103 @@ mod tests {
         assert_eq!(dark.selection_stroke, to_colorref(0xFF6FB6));
     }
 
+    /// 無彩色のアクセントでも、ライトの選択・hover が地から離れる。
+    ///
+    /// `accent_wash` の正規化（V=100%）は無彩色を #FFFFFF にしてしまうので、下限が無いと
+    /// **選択も hover も白のまま**になり、両者が同色になって選択を面で示せなくなる
+    /// （実機実測: アクセント #767676 で地 #F9F9F9・選択 #FFFFFF・hover #FFFFFF。
+    /// 見えていたのはフォーカス枠だけで、複数選択の非フォーカス行には手掛かりが残らない）。
+    /// 黒は設定できないが、正規化の分母が無い側も同じ淡色へ着くことを一緒に固定する。
+    #[test]
+    fn an_achromatic_accent_still_paints_a_visible_hover_and_selection() {
+        for (name, accent) in [
+            ("灰", 0x808080),
+            ("白", 0xFFFFFF),
+            ("Win11 グレー", 0x767676),
+            ("黒", 0x000000),
+        ] {
+            let t = ColorTokens::new(
+                false,
+                AccentColors {
+                    accent,
+                    ..AccentColors::DEFAULT
+                },
+            );
+            assert_eq!(t.list_hover_fill, to_colorref(0xEFEFEF), "{name}: hover");
+            assert_eq!(t.selection_fill, to_colorref(0xE0E0E0), "{name}: 選択");
+            // 地・非アクティブ塗り・互いのいずれとも潰れない。地からの距離は彩度の高い
+            // アクセント（既定 #0078D4 で 31 / 赤 #D13438 で 33）と同程度に採ってある。
+            assert!(
+                channel_distance(t.list_hover_fill, t.layer_fill_default) >= 30,
+                "{name}: hover が地に沈んでいる"
+            );
+            assert_ne!(
+                t.selection_fill, t.list_hover_fill,
+                "{name}: 選択と hover が同色"
+            );
+            assert_ne!(
+                t.selection_fill, t.selection_fill_inactive,
+                "{name}: アクティブと非アクティブの選択が同色"
+            );
+            // 「選択 + hover」だけは非アクティブ塗りの隣に着く（距離 3）。上限では解けない
+            // 割り切りなので、値ごと固定して動かしたときに気付けるようにする（理由は
+            // [`WASH_DARKEST_CHANNEL_CAP`] の doc）。
+            assert_eq!(
+                t.selection_hover_fill,
+                to_colorref(0xD8D8D8),
+                "{name}: 選択 + hover"
+            );
+            assert_eq!(
+                channel_distance(t.selection_hover_fill, t.selection_fill_inactive),
+                3,
+                "{name}: 選択 + hover と非アクティブ塗りの距離"
+            );
+        }
+    }
+
+    /// 下限は「白へ潰れるぶん」にだけ効く——HSV 彩度（`S = 1 - min / max`）が 60% 以上の
+    /// アクセントは 1 bit も動かさない。**色味があるかどうかではなく彩度で決まる**ので、
+    /// 境界を割れば色を持つアクセントも動く（S = 50% の #8080FF）。
+    #[test]
+    fn the_tint_floor_spares_saturated_accents_and_keeps_a_faint_hue() {
+        // Explorer 実測（#731）を固定しているアクセントは下限の前後で不変。
+        // 正規化後の最暗チャンネルは既定 #0078D4 が 0、赤 #D13438 が 63、#C30052 が 0。
+        assert_eq!(accent_wash(0x0078D4, LIST_HOVER_WASH_ALPHA), 0xE5F4FF);
+        assert_eq!(accent_wash(0x0078D4, LIST_SELECTION_WASH_ALPHA), 0xCCE9FF);
+        assert_eq!(accent_wash(0xD13438, LIST_HOVER_WASH_ALPHA), 0xFFEBEC);
+        assert_eq!(accent_wash(0xC30052, LIST_HOVER_WASH_ALPHA), 0xFFE5F0);
+
+        // 境界は HSV 彩度 60%（正規化後の最暗チャンネル = 上限 0x66）。ちょうど 60% の
+        // #6666FF は引かれず、50% の #8080FF は引かれる——**色味を持っていても動く側がある**。
+        assert_eq!(
+            accent_wash(0x6666FF, LIST_HOVER_WASH_ALPHA),
+            0xEFEFFF,
+            "S=60%（境界）"
+        );
+        assert_eq!(
+            accent_wash(0x8080FF, LIST_HOVER_WASH_ALPHA),
+            0xEFEFFC,
+            "S=50%"
+        );
+
+        // 彩度が低いだけのアクセントは、白へ潰れきる手前で下限に掛かる。引くのは全
+        // チャンネル一律なので、チャンネル間の差＝色味の順序はそのまま残る。
+        let hover = accent_wash(0x69797E, LIST_HOVER_WASH_ALPHA);
+        assert_eq!(hover, 0xEFF3F4);
+        let (r, g, b) = ((hover >> 16) & 0xFF, (hover >> 8) & 0xFF, hover & 0xFF);
+        assert!(r < g && g < b, "色味の順序が失われている: {hover:#08X}");
+    }
+
     /// 0x00BBGGRR の COLORREF から輝度の目安（R+G+B）を出す。順序比較にのみ使う。
     fn brightness(c: COLORREF) -> u32 {
         (c.0 & 0xFF) + ((c.0 >> 8) & 0xFF) + ((c.0 >> 16) & 0xFF)
+    }
+
+    /// 2 色のチャンネル差の総和（|ΔR|+|ΔG|+|ΔB|）。「地から離れているか」の目安に使う。
+    fn channel_distance(a: COLORREF, b: COLORREF) -> u32 {
+        (0..3)
+            .map(|i| ((a.0 >> (i * 8)) & 0xFF).abs_diff((b.0 >> (i * 8)) & 0xFF))
+            .sum()
     }
 
     #[test]
@@ -980,33 +1112,26 @@ mod tests {
         }
     }
 
-    /// #1430: 帯は hover より弱い——**アクセントが実際に色味を持つ限りは**。
+    /// #1430: 帯は hover より弱い。
     ///
     /// 帯は「行の位置を追う地」なので、状態表示である hover より強いと状態が読めなくなる。
-    /// ただしライトの hover は `accent_wash` 由来で、**無彩色のアクセントでは白へ潰れる**
-    /// （正規化で V=100% にすると `#FFFFFF` になり、そこから 10% 薄めても白のまま）。実測の
-    /// 地からの距離（|ΔR|+|ΔG|+|ΔB|）:
+    /// 実測の地からの距離（|ΔR|+|ΔG|+|ΔB|）:
     ///
     /// | アクセント | ライト hover | ライト帯 | ダーク hover | ダーク帯 |
     /// | --- | ---: | ---: | ---: | ---: |
     /// | 既定 `#0078D4` | 31 | 27 | 111 | 39 |
     /// | 赤 `#D13438` | 33 | 27 | 111 | 39 |
-    /// | 灰 `#808080` | **18** | 27 | 111 | 39 |
+    /// | 灰 `#808080` | 30 | 27 | 111 | 39 |
     ///
-    /// 灰では大小が逆転する。これは帯の問題ではなく、**無彩色アクセントではライトの hover
-    /// 自体がほぼ見えない**という #1430 以前からの `accent_wash` の穴で、帯を敷かなくても
-    /// hover は地と 18 しか違わない。帯をアクセントへ追随させて解くと
-    /// [`the_alternating_fill_stays_at_its_documented_values`] が固定している「帯は無彩色の
-    /// 薄膜」という性質を壊すので、ここでは**退化する側も含めて実測を固定するに留める**。
-    /// 逆転が解消するとしたら `accent_wash` を直したときで、そのときこのテストが気付かせる。
+    /// 灰の側は #1430 の時点では **18** で、帯 27 と逆転していた（`accent_wash` の正規化
+    /// （V=100%）が無彩色を白へ潰していた #1430 以前からの穴。#1937 で正規化に色味の下限
+    /// [`WASH_DARKEST_CHANNEL_CAP`] を入れて解消）。**ただし差は 3 しかない**——無彩色では
+    /// 帯 `#F0F0F0` と hover `#EFEFEF` が 1 チャンネルあたり 1/255 差で、大小は正しくても
+    /// 実質は同値になる。帯の上の hover まで読ませたいなら、帯を一段弱めるか下限を下げる
+    /// 必要がある（下げると今度は選択が非アクティブ塗り `#D9D9D9` へ近づく）。有彩色の
+    /// アクセントなら色相で分かれるので、この窮屈さは無彩色に限った話。
     #[test]
-    fn the_stripe_stays_weaker_than_the_hover_fill_for_a_tinted_accent() {
-        let distance = |c: COLORREF, ground: COLORREF| {
-            let ch = |v: u32, shift: u32| ((v >> shift) & 0xFF) as i32;
-            (0..3)
-                .map(|i| (ch(c.0, i * 8) - ch(ground.0, i * 8)).abs())
-                .sum::<i32>()
-        };
+    fn the_stripe_stays_weaker_than_the_hover_fill() {
         let measure = |accent_rgb: u32, is_dark: bool| {
             let accent = AccentColors {
                 accent: accent_rgb,
@@ -1014,12 +1139,17 @@ mod tests {
             };
             let t = ColorTokens::new(is_dark, accent);
             (
-                distance(t.list_hover_fill, t.layer_fill_default),
-                distance(t.list_alternating_fill, t.layer_fill_default),
+                channel_distance(t.list_hover_fill, t.layer_fill_default),
+                channel_distance(t.list_alternating_fill, t.layer_fill_default),
             )
         };
 
-        for (name, accent) in [("既定", 0x0078D4), ("赤", 0xD13438)] {
+        for (name, accent) in [
+            ("既定", 0x0078D4),
+            ("赤", 0xD13438),
+            ("灰", 0x808080),
+            ("白", 0xFFFFFF),
+        ] {
             for is_dark in [false, true] {
                 let (hover, stripe) = measure(accent, is_dark);
                 assert!(
@@ -1029,10 +1159,10 @@ mod tests {
             }
         }
 
-        // 無彩色アクセントのライトだけは逆転する（hover が白へ潰れるため）。値ごと固定して
-        // おき、`accent_wash` を直したときに気付けるようにする。
-        assert_eq!(measure(0x808080, false), (18, 27), "灰アクセント / ライト");
-        assert_eq!(measure(0xFFFFFF, false), (18, 27), "白アクセント / ライト");
+        // 無彩色アクセントのライトは差が 3 しかない。値ごと固定して、下限（#1937）や帯の
+        // 導出を動かしたときに詰まり具合が見えるようにしておく。
+        assert_eq!(measure(0x808080, false), (30, 27), "灰アクセント / ライト");
+        assert_eq!(measure(0xFFFFFF, false), (30, 27), "白アクセント / ライト");
         // ダークの hover はアクセントに依存しない固定値なので、どのアクセントでも逆転しない。
         assert_eq!(measure(0x808080, true), (111, 39), "灰アクセント / ダーク");
     }
