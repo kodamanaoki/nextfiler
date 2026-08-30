@@ -846,7 +846,10 @@ mod tests {
         assert!(process_exists(std::process::id()), "自分が居ない");
 
         let dead = finished_process_id();
-        assert!(!process_exists(dead), "終了したプロセスが居ることになっている");
+        assert!(
+            !process_exists(dead),
+            "終了したプロセスが居ることになっている"
+        );
     }
 
     /// 終了済みのプロセスの PID。

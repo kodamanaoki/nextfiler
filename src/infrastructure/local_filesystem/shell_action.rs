@@ -1392,7 +1392,11 @@ mod apply_to_all_tests {
     fn a_failure_in_the_middle_does_not_stop_the_rest() {
         let (failed, seen) = run_over(&[true, false, true]);
         assert_eq!(failed, 1, "失敗件数");
-        assert_eq!(seen.len(), 3, "失敗の後ろが適用されていない（打ち切っている）");
+        assert_eq!(
+            seen.len(),
+            3,
+            "失敗の後ろが適用されていない（打ち切っている）"
+        );
     }
 
     /// 全部失敗しても全件に適用し、件数はその総数になる。
