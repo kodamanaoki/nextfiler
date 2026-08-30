@@ -53,7 +53,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 
 /// 転送ではない `request_*`。**理由を添えて全部並べる**。
 ///
-/// [`TRANSFER_REQUESTS`] と合わせて `JobManager` の `pub fn request_*` を覆い、
+/// [`TRANSFER_REQUESTS`] と合わせて `JobManager` が外から呼べる形で持つ `request_*` を覆い、
 /// [`every_job_request_is_classified`] が実装と突き合わせる。**新しい `request_*` を足した人は
 /// どちらかへ分類しないと通らない**——4 つの綴りを決め打ちしただけでは、新しい転送系ジョブが
 /// 生えたときに投入地点の検査が黙って素通りする（それでは「4 本目が生えたら赤になる」という
@@ -328,6 +328,16 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
                 }
             }
 
+            fn ufcs(&self) {
+                // 完全修飾。メソッド呼び出しではなく `ExprCall` になる。
+                JobManager::request_copy_items(&jm, a, b);
+            }
+
+            fn ufcs_fully_qualified(&self) {
+                <JobManager>::request_move_items(&jm, a);
+                crate::application::job_manager::JobManager::request_sync_apply(&jm, plan);
+            }
+
             fn not_a_transfer(&self) {
                 jm.request_restore_items(paths);
                 // これも数えない（名前が似ているだけの別メソッド）。
@@ -347,9 +357,52 @@ fn the_parser_finds_calls_regardless_of_how_they_are_written() {
             "inner:request_duplicate_items",
             "inside_a_closure:request_sync_apply",
             "one_liner:request_copy_items",
+            "ufcs:request_copy_items",
+            "ufcs_fully_qualified:request_move_items",
+            "ufcs_fully_qualified:request_sync_apply",
             "wrapped:request_move_items",
         ],
-        "1 行・複数行・クロージャの中・入れ子関数の 4 形を拾い、doc コメントと別名は拾わないこと"
+        "1 行・複数行・クロージャの中・入れ子関数・完全修飾（3 形）を拾い、\
+         doc コメントと別名は拾わないこと"
+    );
+}
+
+/// 制限付き公開（`pub(crate)` など）の `request_*` も分類の対象に入ること。
+///
+/// `Visibility::Public` だけを見ていると、`pub(crate) fn request_*` で足された新しい転送が
+/// 分類も呼び出し走査もすり抜ける。実ツリーに今その形が無いので、見本で固定する。
+#[test]
+fn restricted_visibility_requests_are_still_declared() {
+    const SAMPLE: &str = r#"
+        impl JobManager {
+            pub fn request_public(&self) {}
+            pub(crate) fn request_crate(&self) {}
+            pub(super) fn request_super(&self) {}
+            pub(in crate::application) fn request_in_path(&self) {}
+            fn request_private(&self) {}
+            pub fn submit_something(&self) {}
+        }
+    "#;
+
+    let ast = syn::parse_file(SAMPLE).expect("見本を解析できること");
+    let mut declared = DeclaredRequests {
+        names: BTreeSet::new(),
+    };
+    declared.visit_file(&ast);
+
+    assert_eq!(
+        declared
+            .names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "request_crate",
+            "request_in_path",
+            "request_public",
+            "request_super",
+        ],
+        "private だけを落とし、制限付き公開は分類の対象に入れること"
     );
 }
 
@@ -436,8 +489,31 @@ impl<'ast> Visit<'ast> for SubmissionVisitor {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         syn::visit::visit_expr_method_call(self, node);
+        self.note(&node.method.to_string());
+    }
 
-        if !TRANSFER_REQUESTS.iter().any(|m| node.method == m) {
+    /// **完全修飾の呼び出しも拾う。** `JobManager::request_copy_items(&jm, …)` /
+    /// `<JobManager>::request_copy_items(…)` はメソッド呼び出しではなく `ExprCall` になるので、
+    /// `ExprMethodCall` だけを見ていると合流点を通らない 4 本目を足しても緑のままになる
+    /// （`tests/common/fn_scan.rs` が #1896 の変異検証で同じ穴を踏んでいる）。
+    ///
+    /// 照合は**パスの末尾 1 段だけ**。手前の段は `crate::…::JobManager` のように書き方で
+    /// 変わるので、そこまで見ると書き方の揺れで落ちる。
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        syn::visit::visit_expr_call(self, node);
+
+        if let syn::Expr::Path(path) = node.func.as_ref()
+            && let Some(last) = path.path.segments.last()
+        {
+            self.note(&last.ident.to_string());
+        }
+    }
+}
+
+impl SubmissionVisitor {
+    /// 呼ばれた名前が転送の投入なら、囲っている関数とともに控える。
+    fn note(&mut self, method: &str) {
+        if !TRANSFER_REQUESTS.contains(&method) {
             return;
         }
         // トップレベルの `const` 初期化子などに現れることは無いが、関数の外なら数えようが
@@ -450,15 +526,18 @@ impl<'ast> Visit<'ast> for SubmissionVisitor {
         self.found.push(Submission {
             file: self.file.clone(),
             function,
-            method: node.method.to_string(),
+            method: method.to_string(),
         });
     }
 }
 
-/// `JobManager` が公開している `request_*` の綴り。
+/// `JobManager` が外から呼べる形で持っている `request_*` の綴り。
 ///
-/// `pub` に限る——private なヘルパー（`submit_delete` など）は外から投入できないので、
-/// 分類の対象にならない。
+/// 落とすのは**private だけ**（`Visibility::Inherited`）。`pub` に限ると
+/// `pub(crate)` / `pub(super)` / `pub(in …)` が漏れ、その可視性で新しい転送 request を足すと
+/// `declared` に入らない＝分類も要求されず、`TRANSFER_REQUESTS` に無いので呼び出しの走査にも
+/// 出ない——「新しい `request_*` は分類しないと通らない」という契約をすり抜ける。
+/// presentation は同じクレートなので `pub(crate)` でも投入できる。
 #[derive(Debug, PartialEq, Eq)]
 struct DeclaredRequests {
     names: BTreeSet<String>,
@@ -468,7 +547,7 @@ impl<'ast> Visit<'ast> for DeclaredRequests {
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         syn::visit::visit_impl_item_fn(self, node);
 
-        if !matches!(node.vis, syn::Visibility::Public(_)) {
+        if matches!(node.vis, syn::Visibility::Inherited) {
             return;
         }
         let name = node.sig.ident.to_string();
