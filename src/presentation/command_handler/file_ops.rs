@@ -392,6 +392,10 @@ dispatch_commands! {
         TagController::handle_manage_tags(state, window);
     }
 
+    menu::IDM_TAGS_RULES => {
+        TagController::handle_tag_rules(state, window);
+    }
+
     menu::IDM_TAGS_SWEEP => {
         TagController::handle_sweep_missing(state, window);
     }

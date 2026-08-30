@@ -158,9 +158,11 @@ impl TagCondition {
             // 確かめられないものは除外する（[`ItemFilter::unverifiable`] と同じ倒し方）。
             return false;
         };
+        // 一覧のバッジと**同じ口**（ルール由来を含む, #1455）。別の口を通すと「バッジが
+        // 出ているのに `tag:` で絞ると消える」という食い違いが起きる。
         let names: Vec<String> = self
             .store
-            .tags_for(&key)
+            .tags_for_item(&key, item)
             .into_iter()
             .map(|t| t.name.to_lowercase())
             .collect();
@@ -1043,6 +1045,51 @@ mod tests {
         // 他の条件（名前）とも AND で重なる。
         let fs_mixed = make_tag_filtered_fs(base, "a tag:重要", Some(store));
         assert_eq!(found_names(&fs_mixed), vec!["a.txt"]);
+    }
+
+    /// 自動付与ルール（#1455）で付いたタグも `tag:` で絞り込める。
+    ///
+    /// 一覧のバッジと**同じ口**（`tags_for_item`）を通すことがここの要件で、通さないと
+    /// 「バッジは出ているのに `tag:` で絞ると消える」という食い違いになる。
+    #[test]
+    fn a_tag_condition_matches_a_rule_granted_tag() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagColor;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        for name in ["a.bak", "b.txt", "c.bak"] {
+            fs::write(base.join(name), b"x").unwrap();
+        }
+        let store = TagManager::new();
+        let red = store.create("要整理", TagColor::Red).id;
+        // `c.bak` だけは手でも付けておく。手動とルールが同じ口へ合流することを見る。
+        let manual = VirtualPath::Physical(base.join("c.bak")).to_canonical_url();
+        crate::domain::tag::TagStore::assign(&store, &manual, &red);
+        store.set_rules(vec![TagRule::new(red, "*.bak", "", true)]);
+
+        let fs = make_tag_filtered_fs(base, "tag:要整理", Some(Arc::new(store)));
+        assert_eq!(found_names(&fs), vec!["a.bak", "c.bak"]);
+    }
+
+    /// 無効なルールは `tag:` にも効かない。表示と検索で有効/無効の解釈が割れると、
+    /// 一覧に出ていないものが検索でだけ引ける。
+    #[test]
+    fn a_disabled_rule_does_not_match_a_tag_condition() {
+        use crate::application::tag_manager::TagManager;
+        use crate::application::tag_rule::TagRule;
+        use crate::domain::tag::TagColor;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("a.bak"), b"x").unwrap();
+        let store = TagManager::new();
+        let red = store.create("要整理", TagColor::Red).id;
+        store.set_rules(vec![TagRule::new(red, "*.bak", "", false)]);
+
+        let fs = make_tag_filtered_fs(base, "tag:要整理", Some(Arc::new(store)));
+        assert!(found_names(&fs).is_empty());
     }
 
     /// **`tag:` の照合キーが、通常閲覧で付けたキーと一致する**（#1774）。

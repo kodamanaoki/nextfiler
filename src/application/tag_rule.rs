@@ -1,0 +1,496 @@
+//! タグの自動付与ルール（#1455）。
+//!
+//! 名前パターンや条件（`type:` / `after:` …）に一致した項目へ、手で付けたのと同じタグを
+//! **その場で**足す。Directory Opus の Label Assignments に相当する（調査 #1338）。
+//!
+//! # 付与表には書かない
+//!
+//! ルールが配るタグは**評価のたびに導く派生値**で、`tags.toml` の `[assignments]` には
+//! 一切書かない。材料化（一致した時点で付与表へ書き込む形）を採らないのは 3 つの理由による:
+//!
+//! - **発火点が列挙しか無い。** NAS やクラウドのフォルダーを一度眺めただけで数千行の付与が
+//!   書き込まれ、`tags.toml` が際限なく育つ。
+//! - **ルールを直した瞬間に古くなる。** 書き込んだ付与は条件の変更に追随しないので、
+//!   「前の条件で付いた分」を消して回る清算パスが別途要る。派生なら常に今の条件に一致する。
+//!   `enabled = false` で止めた瞬間にきれいに消えるのも同じ性質。
+//! - **移動の追従（#1319）と掃除が巻き込む。** [`TagFollowPlan`] はコピー先へも付与を複製し、
+//!   「見つからない付与の掃除」は付与表を走査する。ルール由来を混ぜると、条件から外れた
+//!   コピー先にタグが焼き付いたり、掃除の件数にルール由来が混ざったりする。
+//!
+//! [`TagFollowPlan`]: crate::application::tag_follow::TagFollowPlan
+//!
+//! **その代わり、横断集約ビュー（`tag://{id}`, #1318）にはルール由来の項目が出ない。**
+//! 集約の供給元は付与表（[`TagManager::items_with`]）で、ルールには「どこを走査すれば
+//! 一致する項目が見つかるか」という起点が無いためである（全ドライブ・全クラウドを舐めるしか
+//! 手が無い）。検索の `tag:`（#1319）は歩いている項目ごとに評価するので、そちらは効く。
+//!
+//! [`TagManager::items_with`]: crate::application::tag_manager::TagManager::items_with
+//!
+//! # 条件は [`SearchQuery`] をそのまま持つ
+//!
+//! 検索のトークン文法（#650 / #800 / #941 / #1319）を流用する。独自の文法を建てないので、
+//! 利用者が検索で覚えた `type:image` や `after:2026-01-01` がそのまま書ける。#1356 が
+//! `size:` / `before:` / `attr:` を [`SearchQuery`] へ足せば、ルール側は何もせず追随する。
+//!
+//! ただし**評価に I/O や走査が要るトークンは読み込み時に落とす**（[`parse_condition`]）。
+//! 行の装飾は可視行ごと・再描画ごとに走るので、そこで中身を読んだり配下を数えたりはできない:
+//!
+//! | 落とすもの | 理由 |
+//! | --- | --- |
+//! | `content:` | 行を描くたびにファイルの中身を読むことになる |
+//! | `empty:` | 配下の再帰走査が要る（1 行の描画で済む量ではない） |
+//! | `tag:` | ルールがタグを参照すると、ルールの評価がルールの評価を呼んで循環する |
+//!
+//! # 名前パターン
+//!
+//! 名前条件は [`SearchQuery::term`] に載る。`*` / `?` / `[` を含むときだけ
+//! [`wildcard_to_regex`] の**全体一致**として読み、含まなければ検索と同じ**部分一致**にする。
+//! `*.bak` と打って `.bak` で終わるものだけに当たるのが自然で、かつワイルドカードを使わない
+//! 利用者には検索と同じ意味のままにしておきたいための切り分けである。
+//!
+//! **この解釈はここだけに置き、[`SearchQuery::matcher`] は触らない。** 検索の `term` は
+//! #650 から一貫して部分一致で、そちらの意味を変えると既存の検索が黙って別物になる。
+//! ワイルドカードの読み方（`*` / `?` / `[...]`）自体は一括リネーム・ファイルマスクと同じ
+//! [`crate::application::wildcard`] を通すので、アプリ全体で 1 つに保たれる。
+
+use crate::application::navigator::is_key_at_or_under;
+use crate::application::wildcard::wildcard_to_regex;
+use crate::domain::file_system::FileItem;
+use crate::domain::tag::TagId;
+use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+use regex::Regex;
+
+/// 名前パターンをワイルドカードとして読むかを決める文字。1 つでも含めば全体一致になる。
+const WILDCARD_CHARS: [char; 3] = ['*', '?', '['];
+
+/// ルール 1 件。
+///
+/// 参照するのは [`TagId`] であって名前ではない（付与表と同じ理由——改名で迷子にならない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRule {
+    /// 配るタグ。定義に無い ID のルールは評価時に無視される。
+    pub tag: TagId,
+    /// 一致条件。[`parse_condition`] を通ったもの（I/O トークンは含まない）。
+    pub query: SearchQuery,
+    /// 場所の限定。この正規 URL の**配下**（自身を含む）だけを対象にする。`None` なら場所で
+    /// 絞らない。DOpus の「特定フォルダー限定ルール」に相当する。
+    pub under: Option<String>,
+    /// 有効か。偽なら評価しない（条件を消さずに一時的に止められる）。
+    pub enabled: bool,
+}
+
+impl TagRule {
+    /// 条件文字列と場所から組む。どちらも解釈・正規化を通す。
+    pub fn new(tag: TagId, condition: &str, under: &str, enabled: bool) -> Self {
+        Self {
+            tag,
+            query: parse_condition(condition).query,
+            under: normalize_under(under),
+            enabled,
+        }
+    }
+
+    /// 条件の表記（[`parse_condition`] で元へ戻る）。ダイアログの編集欄と `tags.toml` が使う。
+    pub fn condition_text(&self) -> String {
+        self.query.to_omnibar_text()
+    }
+
+    /// 条件も場所も無いか。真なら**すべての項目に一致してしまう**ので評価しない。
+    ///
+    /// 検索が「条件が 1 つも無ければ走査を打ち切る」（[`SearchQuery::is_empty`]）のと同じ
+    /// 判断。場所だけのルール（`under` のみ）は「このフォルダー配下は全部このタグ」という
+    /// 意味のある指定なので、こちらは残す。
+    pub fn is_unbounded(&self) -> bool {
+        self.query.is_empty() && self.under.is_none()
+    }
+}
+
+/// 場所の指定を正規 URL へ揃える。空欄は `None`。
+///
+/// 付与表のキーと同じ [`VirtualPath::to_canonical_url`] を通すのは、比較相手が付与表と同じ
+/// 同一性キーだから。生のパス（`C:\work`）を打たれてもここで揃う。
+fn normalize_under(under: &str) -> Option<String> {
+    let trimmed = under.trim();
+    (!trimmed.is_empty()).then(|| VirtualPath::from_string(trimmed).to_canonical_url())
+}
+
+/// [`parse_condition`] の結果。落としたトークンを添えて返す。
+pub struct ParsedCondition {
+    /// 評価できる条件だけになったクエリ。
+    pub query: SearchQuery,
+    /// 落としたトークンのキー（`content` / `empty` / `tag`）。編集 UI が理由を出すために使う。
+    /// 落とさなかったときは空。
+    pub dropped: Vec<&'static str>,
+}
+
+/// 条件文字列を解釈し、**評価に I/O や走査が要るトークンを落とす**。
+///
+/// 黙って落とさずキーを返すのは、編集した利用者に「書いたのに効かない条件」を伝えるため。
+/// 保存されるのは落とした後の形なので、`tags.toml` には評価できる条件しか残らない。
+pub fn parse_condition(text: &str) -> ParsedCondition {
+    let mut query = SearchQuery::parse_omnibar_text(text);
+    let mut dropped = Vec::new();
+    if !query.content.is_empty() {
+        query.content = String::new();
+        dropped.push("content");
+    }
+    if query.empty_folders {
+        query.empty_folders = false;
+        dropped.push("empty");
+    }
+    if !query.tags.is_empty() {
+        query.tags = Vec::new();
+        dropped.push("tag");
+    }
+    ParsedCondition { query, dropped }
+}
+
+/// 名前条件の読み方。
+enum NameMatch {
+    /// 名前で絞らない。
+    Any,
+    /// 部分一致（小文字化済み）。検索の `term` と同じ意味。
+    Substring(String),
+    /// ワイルドカードの全体一致（大文字小文字を区別しない）。
+    Wildcard(Regex),
+}
+
+impl NameMatch {
+    fn compile(term: &str) -> Self {
+        if term.is_empty() {
+            return Self::Any;
+        }
+        if !term.contains(WILDCARD_CHARS) {
+            return Self::Substring(term.to_lowercase());
+        }
+        let (pattern, _) = wildcard_to_regex(term);
+        // `wildcard_to_regex` はリテラルを escape し、成立しない文字集合も literal へ落とすので
+        // 失敗はまず起きない。それでも駄目なら部分一致へ倒す——一致しない側へ倒すと、
+        // ルールが黙って効かなくなって気づけない。
+        match Regex::new(&format!("(?i){pattern}")) {
+            Ok(re) => Self::Wildcard(re),
+            Err(e) => {
+                log::warn!(
+                    "Tag rule name pattern {term:?} did not compile ({e}); matching as a substring"
+                );
+                Self::Substring(term.to_lowercase())
+            }
+        }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Substring(needle) => name.to_lowercase().contains(needle),
+            Self::Wildcard(re) => re.is_match(name),
+        }
+    }
+}
+
+/// 前処理済みのルール 1 件。
+struct CompiledRule {
+    tag: TagId,
+    name: NameMatch,
+    /// 名前条件を抜いた残り（`type:` / `after:` …）。#1356 が足すトークンもここを通る。
+    /// 条件が残っていなければ `None` で、その場合は照合器を組まない。
+    rest: Option<SearchQuery>,
+    under: Option<String>,
+}
+
+/// ルールを 1 度だけ前処理して持つ。正規表現のコンパイルを項目ごとに繰り返さないための形。
+///
+/// 行の装飾は可視行ごと・再描画ごとに走るので、ここを都度組むと打鍵のたびに正規表現を
+/// コンパイルすることになる。組み直すのは
+/// [`TagManager`](crate::application::tag_manager::TagManager) がルールを差し替えたときだけ。
+#[derive(Default)]
+pub struct TagRuleSet {
+    rules: Vec<CompiledRule>,
+}
+
+impl TagRuleSet {
+    /// 有効で意味のあるルールだけを前処理して持つ。
+    ///
+    /// 無効なルールと[条件の無いルール](TagRule::is_unbounded)はここで落とすので、
+    /// [`is_empty`](Self::is_empty) は「評価すべきものが 1 つも無い」を意味する。
+    pub fn compile(rules: &[TagRule]) -> Self {
+        Self {
+            rules: rules
+                .iter()
+                .filter(|r| r.enabled && !r.is_unbounded())
+                .map(|r| {
+                    let mut rest = r.query.clone();
+                    rest.term = String::new();
+                    CompiledRule {
+                        tag: r.tag.clone(),
+                        name: NameMatch::compile(&r.query.term),
+                        rest: (!rest.is_empty()).then_some(rest),
+                        under: r.under.clone(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// 評価すべきルールが 1 つも無いか。真なら呼び出し側は同一性キーを組む前に抜けられる。
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// この項目へルールが配るタグ ID を、**ルールの定義順**で返す（重複は畳む）。
+    ///
+    /// `key` は付与表と同じ同一性キー（正規 URL）。場所の限定はこれで判定する——項目の
+    /// `path` は FS 境界パスなので、クラウドでは所在の比較に使えない。
+    ///
+    /// **安い判定から順に当てる**（場所 → 名前 → その他の条件）。最後の
+    /// [`SearchQuery::matcher`] だけは項目ごとに組むことになる（照合器はクエリを借りるので
+    /// ここへ持てない）ので、そこへ届く前に落ちる行が多いほど安く済む。
+    pub fn tags_for(&self, key: &str, item: &FileItem) -> Vec<TagId> {
+        let mut out: Vec<TagId> = Vec::new();
+        for rule in &self.rules {
+            if out.contains(&rule.tag) {
+                continue; // 同じタグを配る 2 本目は評価するまでもない。
+            }
+            if let Some(under) = &rule.under
+                && !is_key_at_or_under(key, under)
+            {
+                continue;
+            }
+            if !rule.name.matches(&item.name) {
+                continue;
+            }
+            if let Some(rest) = &rule.rest
+                && !rest.matcher().matches(item)
+            {
+                continue;
+            }
+            out.push(rule.tag.clone());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::{FileItem, FileType};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    fn tag(id: &str) -> TagId {
+        TagId::new(id)
+    }
+
+    fn item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!(r"C:\work\{name}")),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn key(name: &str) -> String {
+        VirtualPath::from_string(&format!(r"C:\work\{name}")).to_canonical_url()
+    }
+
+    fn rule(condition: &str, under: &str) -> TagRule {
+        TagRule::new(tag("t1"), condition, under, true)
+    }
+
+    fn applied(rules: &[TagRule], name: &str) -> Vec<TagId> {
+        TagRuleSet::compile(rules).tags_for(&key(name), &item(name))
+    }
+
+    // ---- 名前パターン ----
+
+    /// ワイルドカードは**全体一致**。部分一致のままだと `*.bak` が `a.bak.txt` にも当たる。
+    #[test]
+    fn a_wildcard_pattern_matches_the_whole_name() {
+        let rules = [rule("*.bak", "")];
+        assert_eq!(applied(&rules, "report.bak"), vec![tag("t1")]);
+        assert!(applied(&rules, "report.bak.txt").is_empty());
+    }
+
+    /// ワイルドカードを含まない語は検索と同じ**部分一致**。`term` の意味を変えないための
+    /// 切り分けそのものを固定する。
+    #[test]
+    fn a_plain_term_still_matches_a_substring() {
+        let rules = [rule("report", "")];
+        assert_eq!(applied(&rules, "monthly report v2.txt"), vec![tag("t1")]);
+    }
+
+    #[test]
+    fn name_matching_ignores_case_in_both_modes() {
+        assert_eq!(applied(&[rule("*.BAK", "")], "report.bak"), vec![tag("t1")]);
+        assert_eq!(
+            applied(&[rule("REPORT", "")], "report.txt"),
+            vec![tag("t1")]
+        );
+    }
+
+    #[test]
+    fn a_character_class_pattern_works() {
+        let rules = [rule("img[0-9].png", "")];
+        assert_eq!(applied(&rules, "img3.png"), vec![tag("t1")]);
+        assert!(applied(&rules, "imgx.png").is_empty());
+    }
+
+    // ---- 条件トークン ----
+
+    /// `type:` は [`SearchQuery`] の解釈をそのまま使う。ここが通れば #1356 が足すトークンも
+    /// 同じ経路で効く。
+    #[test]
+    fn the_type_token_is_evaluated_through_the_search_query() {
+        let rules = [rule("type:png", "")];
+        assert_eq!(applied(&rules, "a.png"), vec![tag("t1")]);
+        assert!(applied(&rules, "a.txt").is_empty());
+    }
+
+    #[test]
+    fn the_after_token_excludes_items_without_a_timestamp() {
+        let rules = [rule("after:2020-01-01", "")];
+        let mut fresh = item("a.txt");
+        fresh.last_modified = Some(SystemTime::now());
+        let set = TagRuleSet::compile(&rules);
+        assert_eq!(set.tags_for(&key("a.txt"), &fresh), vec![tag("t1")]);
+        // 更新日時が取れない項目は「条件を満たすと確認できない」ので落とす（検索と同じ倒し方）。
+        assert!(set.tags_for(&key("a.txt"), &item("a.txt")).is_empty());
+    }
+
+    /// 名前と条件は AND。片方だけ通った項目に付けてはいけない。
+    #[test]
+    fn the_name_and_the_other_conditions_are_anded() {
+        let rules = [rule("report type:txt", "")];
+        assert_eq!(applied(&rules, "report.txt"), vec![tag("t1")]);
+        assert!(applied(&rules, "report.png").is_empty());
+        assert!(applied(&rules, "notes.txt").is_empty());
+    }
+
+    // ---- 落とすトークン ----
+
+    /// 評価に I/O や走査が要るトークンは保存前に落とす。残すと行の描画でファイルを読む
+    /// ことになり、`tag:` は評価の循環になる。
+    #[test]
+    fn conditions_that_need_io_or_recursion_are_dropped() {
+        let parsed = parse_condition("report content:secret empty:folders tag:作業中");
+        assert!(parsed.query.content.is_empty());
+        assert!(!parsed.query.empty_folders);
+        assert!(parsed.query.tags.is_empty());
+        assert_eq!(parsed.dropped, vec!["content", "empty", "tag"]);
+        // 落ちるのは 3 つだけ。残りはそのまま効く。
+        assert_eq!(parsed.query.term, "report");
+    }
+
+    #[test]
+    fn a_clean_condition_drops_nothing() {
+        let parsed = parse_condition("*.bak type:txt after:2026-01-01");
+        assert!(parsed.dropped.is_empty());
+    }
+
+    /// 保存される形（[`TagRule::condition_text`]）は解釈で元へ戻る。戻らないと、開いて
+    /// 保存しただけで条件が変わる。
+    #[test]
+    fn the_stored_condition_round_trips() {
+        let original = "*.bak type:txt after:2026-01-01";
+        let rule = TagRule::new(tag("t1"), original, "", true);
+        let again = TagRule::new(tag("t1"), &rule.condition_text(), "", true);
+        assert_eq!(rule.query, again.query);
+    }
+
+    // ---- 場所の限定 ----
+
+    /// 生のパスで書かれた場所も付与表と同じ正規 URL へ揃える。揃えないと一生一致しない。
+    #[test]
+    fn the_scope_is_normalized_to_a_canonical_url() {
+        let rule = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
+        assert_eq!(
+            rule.under,
+            Some(VirtualPath::from_string(r"C:\work").to_canonical_url())
+        );
+    }
+
+    /// 配下の判定は区切りを足して行う。足さないと `C:\work2` が `C:\work` の配下に見え、
+    /// 隣のフォルダーまでルールが効く（#1319 の追従と同じ罠）。
+    #[test]
+    fn the_scope_does_not_leak_into_a_sibling_with_a_shared_prefix() {
+        let set = TagRuleSet::compile(&[rule("*.txt", r"C:\work")]);
+        let inside = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
+        let sibling = VirtualPath::from_string(r"C:\work2\a.txt").to_canonical_url();
+        assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
+        assert!(set.tags_for(&sibling, &item("a.txt")).is_empty());
+    }
+
+    /// 場所だけのルールは意味がある（「この配下は全部このタグ」）ので落とさない。
+    #[test]
+    fn a_scope_only_rule_is_kept() {
+        let rule = TagRule::new(tag("t1"), "", r"C:\work", true);
+        assert!(!rule.is_unbounded());
+        let set = TagRuleSet::compile(&[rule]);
+        let inside = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
+        assert_eq!(set.tags_for(&inside, &item("a.txt")), vec![tag("t1")]);
+    }
+
+    // ---- 評価しないルール ----
+
+    /// 条件も場所も無いルールは**全項目に当たってしまう**ので評価しない。打ちかけのルールを
+    /// 保存しただけで一覧が一色になるのを防ぐ。
+    #[test]
+    fn a_rule_with_no_condition_at_all_is_not_evaluated() {
+        let rule = TagRule::new(tag("t1"), "", "", true);
+        assert!(rule.is_unbounded());
+        assert!(TagRuleSet::compile(&[rule]).is_empty());
+    }
+
+    #[test]
+    fn a_disabled_rule_is_not_evaluated() {
+        let rule = TagRule::new(tag("t1"), "*.txt", "", false);
+        assert!(TagRuleSet::compile(&[rule]).is_empty());
+    }
+
+    /// 解釈で条件が空になる指定（`after:tomorrow` のような不正値）も、結果として全項目に
+    /// 当たる形なので落とす。
+    #[test]
+    fn a_condition_that_parses_to_nothing_is_not_evaluated() {
+        assert!(TagRuleSet::compile(&[rule("after:tomorrow", "")]).is_empty());
+    }
+
+    // ---- 複数ルール ----
+
+    /// 複数のタグを重ね掛けできる（DOpus と同じ）。並びはルールの定義順。
+    #[test]
+    fn several_rules_can_stack_their_tags_on_one_item() {
+        let rules = [
+            TagRule::new(tag("t1"), "*.txt", "", true),
+            TagRule::new(tag("t2"), "report*", "", true),
+        ];
+        assert_eq!(applied(&rules, "report.txt"), vec![tag("t1"), tag("t2")]);
+    }
+
+    /// 同じタグを配るルールが 2 本あっても 1 つに畳む。畳まないとバッジが二重に描かれ、
+    /// 「タグ」列に同じ名前が 2 度出る。
+    #[test]
+    fn two_rules_granting_the_same_tag_yield_it_once() {
+        let rules = [
+            TagRule::new(tag("t1"), "*.txt", "", true),
+            TagRule::new(tag("t1"), "report*", "", true),
+        ];
+        assert_eq!(applied(&rules, "report.txt"), vec![tag("t1")]);
+    }
+
+    /// 一致しない項目には何も配らない（`term` が空でないルールで `contains("")` に落ちない）。
+    #[test]
+    fn an_item_matching_nothing_gets_no_tag() {
+        assert!(applied(&[rule("*.bak", "")], "report.txt").is_empty());
+    }
+
+    #[test]
+    fn a_time_based_rule_uses_the_items_own_timestamp() {
+        let rules = [rule("after:2026-01-01", "")];
+        let set = TagRuleSet::compile(&rules);
+        let mut old = item("a.txt");
+        old.last_modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000));
+        assert!(set.tags_for(&key("a.txt"), &old).is_empty());
+    }
+}
